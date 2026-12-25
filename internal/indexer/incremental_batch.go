@@ -216,11 +216,13 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		for path := range prior {
 			forced[path] = struct{}{}
 		}
+		idx.deletionImporters = make(map[string]struct{}, len(importers))
 		for _, path := range importers {
 			forced[path] = struct{}{}
+			idx.deletionImporters[idx.prefixPath(idx.relKey(path))] = struct{}{}
 		}
 		idx.forcedReparse = forced
-		defer func() { idx.forcedReparse = prior }()
+		defer func() { idx.forcedReparse, idx.deletionImporters = prior, nil }()
 	}
 	// A reference recorded in a file this batch re-derives from source is not
 	// parked by the deletion: the reparse re-emits it from the extractor, and
@@ -966,14 +968,15 @@ func (idx *Indexer) commitIncrementalStages(
 		}
 		// The importer of a deleted file is re-derived because what its
 		// references bind to changed: neither the prior resolutions nor the
-		// references the deletion just parked may short-cut its resolution.
+		// references the deletion just parked may short-cut its resolution. A
+		// Rust file keeps its proven links to what neither goes nor changes.
 		if len(stage.legacyIDs) > 0 {
 			stage.reuse, stage.priorPending = nil, nil
 			stage.metadataOnly = false
 		}
 		if idx.forceReparse(stage.absPath) {
 			if idx.forceReparseDropsResolutions(stage.absPath) {
-				stage.reuse, stage.priorPending = nil, nil
+				stage.reuse, stage.priorPending = idx.linksOfDeletionImporter(stage), nil
 			} else {
 				// A per-file delta's change set (reparseKeepingResolutions).
 				pruneBuiltinReuse(stage.reuse)
@@ -982,7 +985,7 @@ func (idx *Indexer) commitIncrementalStages(
 		} else {
 			stripReuseSemanticMeta(stage.reuse)
 		}
-		if stage.reuse == nil {
+		if stage.reuse == nil || idx.forceReparseDropsResolutions(stage.absPath) {
 			reopened = append(reopened, stage.graphPath)
 		}
 		pruneJSReuseForStage(stage.graphPath, stage.reuse, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result), nuxtCheck)
