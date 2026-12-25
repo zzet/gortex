@@ -31,6 +31,7 @@ import (
 	"github.com/zzet/gortex/internal/fixtures"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/intern"
 	"github.com/zzet/gortex/internal/killpoint"
 	"github.com/zzet/gortex/internal/licenses"
@@ -11196,31 +11197,38 @@ func rootManifests() []rootManifest {
 // Import-node → module-node edges (per the broader coverage spec)
 // are deferred to v2; the v1 file-level edge is already enough for
 // agents asking "what does this repo depend on".
-func (idx *Indexer) extractExternalModules() {
+func (idx *Indexer) extractExternalModules() error {
 	if !idx.config.Coverage.IsEnabled("modules") {
-		return
+		return nil
 	}
 	for _, m := range rootManifests() {
-		idx.extractOneModuleManifest(m.path, m.parse, m.ownPathFromSrc)
+		if err := idx.extractOneModuleManifest(m.path, m.parse, m.ownPathFromSrc); err != nil {
+			return err
+		}
 	}
 
 	// After per-manifest module extraction, detect whether this repo's
 	// root is a package-manager workspace and materialise its
 	// root→member edges.
 	idx.extractPackageWorkspace()
+	return nil
 }
 
 // extractOneModuleManifest reads a single manifest file from the
 // repo root, parses it via the supplied parser, and writes the
 // resulting nodes/edges + import-link edges into the graph. Used
 // from extractExternalModules's per-manifest dispatch.
-func (idx *Indexer) extractOneModuleManifest(relPath string, parse func([]byte) []modules.Spec, ownPathFromSrc func([]byte) string) {
+func (idx *Indexer) extractOneModuleManifest(relPath string, parse func([]byte) []modules.Spec, ownPathFromSrc func([]byte) string) error {
 	manifestAbs := filepath.Join(idx.rootPath, relPath)
 	src, err := idx.readFileContent(manifestAbs)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, source.ErrNotInSource) {
+		return nil
+	}
 	if err != nil {
-		return
+		return fmt.Errorf("reading module manifest %s: %w", relPath, err)
 	}
 	idx.extractOneModuleManifestSource(relPath, src, parse, ownPathFromSrc)
+	return nil
 }
 
 // extractOneModuleManifestSource materialises a manifest from caller-owned

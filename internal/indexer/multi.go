@@ -4951,7 +4951,9 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			if marker.row.HasPass(graph.DeferredPassModules) {
 				// The reconciled graph already holds the imports. Only the
 				// manifests need reading, with no workspace pass to re-arm.
-				idx.extractExternalModules()
+				if err := idx.extractExternalModules(); err != nil {
+					return fmt.Errorf("restoring module links for %s: %w", prefix, err)
+				}
 				idx.clearDeferredPass(graph.DeferredPassModules)
 				marker.rearm = withoutPass(marker.rearm, graph.DeferredPassModules)
 			}

@@ -4,9 +4,12 @@ package indexer
 
 import (
 	"fmt"
+	"io"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -16,6 +19,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
@@ -30,6 +34,40 @@ func batchModuleIndexer(t *testing.T, store *store_sqlite.Store, entries ...conf
 	mi := NewMultiIndexer(graph.Store(store), reg, search.NewNull(), cm, zap.NewNop())
 	mi.SetContractCoreRuntime(ContractCoreRuntimeHooks{})
 	return mi
+}
+
+type moduleRestartSource struct {
+	source.ContentSource
+	sourceOpens   atomic.Int64
+	manifestOpens atomic.Int64
+	failPackage   bool
+}
+
+func (s *moduleRestartSource) Open(path string) (io.ReadCloser, source.FileMeta, error) {
+	switch filepath.Ext(path) {
+	case ".go", ".py", ".ts":
+		s.sourceOpens.Add(1)
+	}
+	if path == "package.json" || path == "pyproject.toml" {
+		if s.manifestOpens.Add(1) == 1 && s.failPackage {
+			return nil, source.FileMeta{}, syscall.EIO
+		}
+	}
+	return s.ContentSource.Open(path)
+}
+
+func observeModuleRestart(t *testing.T, mi *MultiIndexer, entry config.RepoEntry) *moduleRestartSource {
+	t.Helper()
+	fs, err := source.NewFilesystemSource(entry.Path)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, fs.Close()) })
+	src := &moduleRestartSource{ContentSource: fs}
+	mi.newIndexer = func(g graph.Store, reg *parser.Registry, cfg config.IndexConfig, log *zap.Logger) *Indexer {
+		idx := New(g, reg, cfg, log)
+		idx.SetContentSource(src)
+		return idx
+	}
+	return src
 }
 
 // batchModuleLinks lists the module links of one repository.
@@ -97,7 +135,8 @@ func TestBatchStartLinksModulesOfEveryPackageFile(t *testing.T) {
 	}
 	require.NoError(t, mi.RunPreEnrichResolve(ctx, nil, nil))
 
-	t.Run("graceful stop before module census", func(t *testing.T) {
+	stopBeforeModules := func(t *testing.T) *store_sqlite.Store {
+		t.Helper()
 		interrupted := openTestSqlite(t)
 		first := batchModuleIndexer(t, interrupted, entries...)
 		first.BeginParallelBatch()
@@ -108,6 +147,56 @@ func TestBatchStartLinksModulesOfEveryPackageFile(t *testing.T) {
 		require.NoError(t, first.RunPreEnrichResolve(ctx, nil, nil))
 		require.Equal(t, len(entries), first.SettleContractBitsOnGracefulStop())
 		first.ResetBatch()
+		return interrupted
+	}
+
+	t.Run("module recovery opens no extra source files", func(t *testing.T) {
+		// A ContentSource uses snapshot receipts, so keep the working-tree
+		// restart and its mtime checks on a separate store.
+		interrupted := stopBeforeModules(t)
+		// Measure the same unchanged graph with only the modules bit removed.
+		control := batchModuleIndexer(t, interrupted, entries...)
+		control.BeginParallelBatch()
+		baseline := make(map[string]int64)
+		for _, entry := range entries {
+			row, ok := graph.FindRepoWork(interrupted.RepoWork(entry.Name), graph.RepoWorkDeferredPasses)
+			require.True(t, ok && row.HasPass(graph.DeferredPassModules))
+			require.NoError(t, interrupted.ClearRepoWorkPasses(entry.Name, row.Kind, graph.DeferredPassModules))
+			src := observeModuleRestart(t, control, entry)
+			_, err := control.ReconcileRepoCtx(ctx, entry, interrupted.LoadFileMtimes(entry.Name))
+			require.NoError(t, err)
+			baseline[entry.Name] = src.sourceOpens.Load()
+			require.NoError(t, interrupted.BeginRepoWork(row))
+		}
+		control.ResetBatch()
+
+		next := batchModuleIndexer(t, interrupted, entries...)
+		next.BeginParallelBatch()
+		for _, entry := range entries {
+			src := observeModuleRestart(t, next, entry)
+			_, err := next.ReconcileRepoCtx(ctx, entry, interrupted.LoadFileMtimes(entry.Name))
+			require.NoError(t, err)
+			assert.Positive(t, src.manifestOpens.Load(), entry.Name)
+			assert.Equal(t, baseline[entry.Name], src.sourceOpens.Load(), entry.Name)
+			assert.Equal(t, want[entry.Name], batchModuleLinks(interrupted, entry.Name), entry.Name)
+			t.Logf("%s source opens: control=%d recovery=%d", entry.Name, baseline[entry.Name], src.sourceOpens.Load())
+		}
+		next.ResetBatch()
+	})
+
+	t.Run("graceful stop before module census", func(t *testing.T) {
+		interrupted := stopBeforeModules(t)
+		node := entries[0]
+		mtimes := interrupted.LoadFileMtimes(node.Name)
+		failed := batchModuleIndexer(t, interrupted, entries...)
+		failed.BeginParallelBatch()
+		observeModuleRestart(t, failed, node).failPackage = true
+		_, err := failed.ReconcileRepoCtx(ctx, node, mtimes)
+		failed.ResetBatch()
+		require.ErrorIs(t, err, syscall.EIO)
+		row, ok := graph.FindRepoWork(interrupted.RepoWork(node.Name), graph.RepoWorkDeferredPasses)
+		require.True(t, ok && row.HasPass(graph.DeferredPassModules))
+		require.Equal(t, mtimes, interrupted.LoadFileMtimes(node.Name))
 
 		next := batchModuleIndexer(t, interrupted, entries...)
 		next.BeginParallelBatch()
