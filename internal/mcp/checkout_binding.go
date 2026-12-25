@@ -50,6 +50,35 @@ var requestFreshnessArgKeys = func() map[string]struct{} {
 	return keys
 }()
 
+// requestFreshnessSchemaProperties is the schema description of the
+// request-level consistency controls. Capability operation schemas publish it
+// wherever dispatch reads the controls (top level, options/arguments, view) so
+// a caller validating against capabilities(detail:"schema") accepts what the
+// server accepts. tools/list stays compact and omits them; see the allowlist
+// comment above.
+func requestFreshnessSchemaProperties() map[string]any {
+	return map[string]any{
+		requireExactArgName: map[string]any{
+			"type":        "boolean",
+			"description": "Reject view substitution instead of answering from a fallback.",
+		},
+		requireFreshArgName: map[string]any{
+			"type":        "boolean",
+			"description": "Wait for the selected worktree route to reflect current filesystem state.",
+		},
+		waitDeadlineArgName: map[string]any{
+			"type":        "string",
+			"format":      "date-time",
+			"description": "Absolute RFC3339 deadline bounding a require_fresh wait; must be in the future.",
+		},
+		freshnessScopeArgName: map[string]any{
+			"type":        "string",
+			"enum":        []string{"file", "relations", "derived"},
+			"description": "Freshness tier a require_fresh wait must certify.",
+		},
+	}
+}
+
 // freshnessArgContainers are the envelopes a facade caller may nest a
 // request-level knob inside. The top level is read first; these mirror the
 // shape require_exact has always accepted. A view carries them until

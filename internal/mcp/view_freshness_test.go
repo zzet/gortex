@@ -93,9 +93,10 @@ func TestViewsGuideStatesTheRequestLevelFreshnessContract(t *testing.T) {
 		requireExactArgName,
 		requireFreshArgName,
 		waitDeadlineArgName,
-		"request-level arguments",             // where they are sent
-		"published in no tool's input schema", // why tools/list does not show them
-		freshReasonCommittedBaseAdvance,       // the limitation the rider reports
+		"request-level arguments", // where they are sent
+		"tools/list",              // why the compact surface does not show them
+		"publishes them on each operation's input schema",
+		freshReasonCommittedBaseAdvance, // the limitation the rider reports
 		freshReasonDeadlineExceeded,
 		freshReasonInterrupted,
 		freshReasonCoordinatorUnavailable,

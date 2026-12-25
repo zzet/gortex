@@ -397,6 +397,18 @@ var viewSelectorFields = map[string]bool{
 // selector. Each branch mirrors ParseSelector's field ownership, so clients
 // can construct a valid selector without guessing which identifiers combine.
 func viewSelectorSchema() map[string]any {
+	return buildViewSelectorSchema(true)
+}
+
+// viewSelectorSchemaFor publishes the selector schema advertised by one
+// operation. change_session refuses the request-level freshness controls
+// because it runs its own bounded wait, so its view schema must not offer
+// them; every other operation accepts them inside the selector.
+func viewSelectorSchemaFor(spec facadeOperationSpec) map[string]any {
+	return buildViewSelectorSchema(publishRequestFreshnessControls(spec))
+}
+
+func buildViewSelectorSchema(withFreshness bool) map[string]any {
 	kind := func(value string) map[string]any {
 		return map[string]any{"type": "string", "const": value}
 	}
@@ -404,6 +416,11 @@ func viewSelectorSchema() map[string]any {
 		return map[string]any{"type": "string", "minLength": 1, "description": description}
 	}
 	object := func(properties map[string]any, required ...string) map[string]any {
+		if withFreshness {
+			for name, property := range requestFreshnessSchemaProperties() {
+				properties[name] = property
+			}
+		}
 		schema := map[string]any{
 			"type":                 "object",
 			"properties":           properties,
@@ -414,9 +431,13 @@ func viewSelectorSchema() map[string]any {
 		}
 		return schema
 	}
+	description := "Select the graph view for this request; omit it (or use auto) to resolve from the session workspace. Dedicated checkout CWDs read the indexed corpus; require_exact alone does not require working-copy freshness."
+	if withFreshness {
+		description += " The request-level freshness controls require_exact, require_fresh, freshness_scope, and wait_deadline are also accepted inside the selector."
+	}
 	return map[string]any{
 		"type":        "object",
-		"description": "Select the graph view for this request; omit it (or use auto) to resolve from the session workspace. Dedicated checkout CWDs read the indexed corpus; require_exact alone does not require working-copy freshness.",
+		"description": description,
 		"oneOf": []any{
 			object(map[string]any{"kind": kind(string(graphview.SelectorAuto))}),
 			object(map[string]any{

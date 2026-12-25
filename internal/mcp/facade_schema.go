@@ -13,6 +13,49 @@ type facadePublicPath struct {
 	field     string
 }
 
+// publishRequestFreshnessControls reports whether an operation's public
+// capability schema should advertise the request-level freshness controls.
+// change_session refuses them because it runs its own bounded wait; session
+// subscription schemas stay minimal and open, so they neither reject nor need
+// the properties.
+func publishRequestFreshnessControls(spec facadeOperationSpec) bool {
+	if spec.Legacy == changeToolName {
+		return false
+	}
+	return !(spec.Facade == "session" && (spec.Operation == "subscribe" || spec.Operation == "unsubscribe"))
+}
+
+// publishCapabilityRequestFreshnessSchema adds the request-level freshness
+// controls to an operation's public capability schema in every location the
+// middleware reads them from: the top level and any object options/arguments
+// envelope the schema publishes. The view selector carries them through
+// viewSelectorSchemaFor.
+func publishCapabilityRequestFreshnessSchema(schema map[string]any, spec facadeOperationSpec) {
+	if schema == nil || !publishRequestFreshnessControls(spec) {
+		return
+	}
+	properties, _ := schema["properties"].(map[string]any)
+	if properties == nil {
+		return
+	}
+	for name, property := range requestFreshnessSchemaProperties() {
+		properties[name] = property
+	}
+	for _, containerName := range []string{"options", "arguments"} {
+		container, _ := properties[containerName].(map[string]any)
+		if container == nil {
+			continue
+		}
+		containerProperties, _ := container["properties"].(map[string]any)
+		if containerProperties == nil {
+			continue
+		}
+		for name, property := range requestFreshnessSchemaProperties() {
+			containerProperties[name] = property
+		}
+	}
+}
+
 func (p facadePublicPath) key() string {
 	if p.container == "" {
 		return p.field
@@ -282,7 +325,7 @@ func facadePublicCapabilitySchema(
 	// View selection is universal request context, so it is absent from legacy
 	// handler schemas and operation examples. Publish it explicitly here just
 	// as facadeToolDefinition does for the static tools/list contract.
-	properties[viewArgName] = viewSelectorSchema()
+	properties[viewArgName] = viewSelectorSchemaFor(spec)
 
 	schema := map[string]any{
 		"type":                 "object",

@@ -122,7 +122,11 @@ func assertFacadeSchemaWithinStatic(t *testing.T, public, static map[string]any,
 	}
 	publicProperties, _ := public["properties"].(map[string]any)
 	staticProperties, _ := static["properties"].(map[string]any)
-	staticAdditional, _ := static["additionalProperties"].(bool)
+	// JSON Schema's default is open when additionalProperties is absent.
+	staticAdditional := true
+	if additional, ok := static["additionalProperties"].(bool); ok {
+		staticAdditional = additional
+	}
 	for field, raw := range publicProperties {
 		staticRaw, declared := staticProperties[field]
 		if !declared {
