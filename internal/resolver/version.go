@@ -97,7 +97,9 @@ import (
 // Taking a guessed call back keeps another call's link in the same row.
 // Go imports in a module with replace directives or a go.work bind only to the
 // package they name, not to a folder sharing the last path segment.
-const ResolutionSemanticsVersion = 27
+// A Python call on a value of a built-in type never binds to a method of the
+// project.
+const ResolutionSemanticsVersion = 28
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

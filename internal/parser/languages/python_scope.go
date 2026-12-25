@@ -1,0 +1,474 @@
+package languages
+
+import (
+	"strings"
+
+	sitter "github.com/zzet/gortex/internal/parser/tsitter"
+)
+
+// pyScope holds the names one module, class, function, lambda or
+// comprehension binds. What a name means at a call is decided here, by
+// Python's own rule: the innermost scope that binds it, passing over the
+// classes around a function. A file-wide table gives another function's
+// import or value to a parameter of the same name.
+type pyScope struct {
+	parent *pyScope
+	kind   pyScopeKind
+	names  map[string]*pyName
+	// outer sends a name declared `global` or `nonlocal` to its scope.
+	outer map[string]*pyScope
+}
+
+type pyScopeKind int
+
+const (
+	pyFunctionScope pyScopeKind = iota // also module and lambda
+	pyClassScope
+	pyComprehensionScope
+)
+
+// pyName is everything one scope binds a name to. The scope is read without
+// following the control flow, so an import wins over other bindings beside it
+// (`try: import x` / `except ImportError: x = None`).
+type pyName struct {
+	importPath string // dotted path an absolute import binds
+	relative   bool   // a relative import binds it
+	values     []pyValue
+	builtin    *string // cached builtinType
+}
+
+// pyValue is one binding that isn't an import. With neither a type nor a
+// value that says more, the name can hold any object.
+type pyValue struct {
+	scope   *pyScope
+	typ     *sitter.Node // written annotation
+	value   *sitter.Node // assigned expression
+	builtin string       // type the syntax fixes: *args, **kwargs
+}
+
+// pyScopes tells the scope each call of a file runs in.
+type pyScopes struct {
+	module *pyScope
+	calls  map[uintptr]*pyScope // by node ID
+}
+
+func buildPyScopes(root *sitter.Node, src []byte) *pyScopes {
+	scopes := &pyScopes{module: newPyScope(nil, pyFunctionScope), calls: map[uintptr]*pyScope{}}
+	if root != nil {
+		(&pyScopeWalk{src: src, calls: scopes.calls}).children(root, scopes.module)
+	}
+	return scopes
+}
+
+// of returns the scope of a call. One the walk didn't reach, in code with a
+// syntax error, sees the names of the module.
+func (p *pyScopes) of(call *sitter.Node) *pyScope {
+	if s := p.calls[call.Id()]; s != nil {
+		return s
+	}
+	return p.module
+}
+
+func newPyScope(parent *pyScope, kind pyScopeKind) *pyScope {
+	return &pyScope{parent: parent, kind: kind, names: map[string]*pyName{}}
+}
+
+// lookup returns what name is bound to where scope s runs, nil for a built-in
+// name and for one the file doesn't bind.
+func (s *pyScope) lookup(name string) *pyName {
+	for cur := s; cur != nil; cur = cur.parent {
+		if cur != s && cur.kind == pyClassScope {
+			continue
+		}
+		if o := cur.outer[name]; o != nil {
+			return o.lookup(name)
+		}
+		if n := cur.names[name]; n != nil {
+			return n
+		}
+	}
+	return nil
+}
+
+// lookupImport returns the module path behind a call's receiver or name. Only
+// the first part of a dotted receiver (`os.path`) is a name.
+func (s *pyScope) lookupImport(receiver string) (string, bool) {
+	head, _, _ := strings.Cut(receiver, ".")
+	if n := s.lookup(head); n != nil && n.importPath != "" {
+		return n.importPath, true
+	}
+	return "", false
+}
+
+// isRelativeImport reports whether a relative import binds the receiver.
+func (s *pyScope) isRelativeImport(receiver string) bool {
+	head, _, _ := strings.Cut(receiver, ".")
+	n := s.lookup(head)
+	return n != nil && n.relative
+}
+
+func (s *pyScope) name(name string) *pyName {
+	if o := s.outer[name]; o != nil {
+		s = o
+	}
+	n := s.names[name]
+	if n == nil {
+		n = &pyName{}
+		s.names[name] = n
+	}
+	return n
+}
+
+func (s *pyScope) bind(name string, v pyValue) {
+	if name == "" {
+		return
+	}
+	v.scope = s
+	n := s.name(name)
+	n.values = append(n.values, v)
+}
+
+type pyScopeWalk struct {
+	src   []byte
+	calls map[uintptr]*pyScope
+}
+
+func (w *pyScopeWalk) children(n *sitter.Node, s *pyScope) {
+	for i, nc := 0, int(n.NamedChildCount()); i < nc; i++ {
+		w.visit(n.NamedChild(i), s)
+	}
+}
+
+func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
+	if n == nil {
+		return
+	}
+	switch n.Type() {
+	case "call":
+		w.calls[n.Id()] = s
+	case "function_definition":
+		w.targets(n.ChildByFieldName("name"), s, pyValue{})
+		inner := newPyScope(s, pyFunctionScope)
+		w.params(n.ChildByFieldName("parameters"), s, inner)
+		w.visit(n.ChildByFieldName("return_type"), s)
+		w.visit(n.ChildByFieldName("body"), inner)
+		return
+	case "lambda":
+		inner := newPyScope(s, pyFunctionScope)
+		w.params(n.ChildByFieldName("parameters"), s, inner)
+		w.visit(n.ChildByFieldName("body"), inner)
+		return
+	case "class_definition":
+		w.targets(n.ChildByFieldName("name"), s, pyValue{})
+		w.visit(n.ChildByFieldName("superclasses"), s)
+		w.visit(n.ChildByFieldName("body"), newPyScope(s, pyClassScope))
+		return
+	case "list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression":
+		w.comprehension(n, s)
+		return
+	case "assignment":
+		left := n.ChildByFieldName("left")
+		w.targets(left, s, pyValue{typ: n.ChildByFieldName("type"), value: n.ChildByFieldName("right")})
+	case "named_expression":
+		// A walrus in a comprehension binds in the function around it.
+		owner := s
+		for owner.kind == pyComprehensionScope {
+			owner = owner.parent
+		}
+		w.targets(n.ChildByFieldName("name"), owner, pyValue{value: n.ChildByFieldName("value")})
+	case "for_statement":
+		w.targets(n.ChildByFieldName("left"), s, pyValue{})
+	case "as_pattern", "except_clause":
+		w.targets(n.ChildByFieldName("alias"), s, pyValue{})
+	case "case_pattern", "keyword_pattern", "splat_pattern":
+		// A bare name in a pattern captures; a dotted one is a constant.
+		for i, nc := 0, int(n.NamedChildCount()); i < nc; i++ {
+			c := n.NamedChild(i)
+			if c == nil || (c.Type() != "dotted_name" && (c.Type() != "identifier" || n.Type() == "keyword_pattern")) {
+				continue
+			}
+			if name := c.Content(w.src); !strings.Contains(name, ".") {
+				s.bind(name, pyValue{})
+			}
+		}
+	case "global_statement", "nonlocal_statement":
+		w.declareOuter(n, s)
+		return
+	case "import_statement", "import_from_statement":
+		w.imports(n, s)
+		return
+	}
+	w.children(n, s)
+}
+
+func (w *pyScopeWalk) comprehension(n *sitter.Node, s *pyScope) {
+	inner := newPyScope(s, pyComprehensionScope)
+	first := true
+	for i, nc := 0, int(n.NamedChildCount()); i < nc; i++ {
+		c := n.NamedChild(i)
+		if c == nil {
+			continue
+		}
+		if c.Type() != "for_in_clause" {
+			w.visit(c, inner)
+			continue
+		}
+		w.targets(c.ChildByFieldName("left"), inner, pyValue{})
+		// The first iterable is evaluated outside the comprehension.
+		in := inner
+		if first {
+			in, first = s, false
+		}
+		w.visit(c.ChildByFieldName("right"), in)
+	}
+}
+
+// params binds a parameter list in inner. Defaults and annotations are
+// evaluated in the scope around the function.
+func (w *pyScopeWalk) params(params *sitter.Node, s, inner *pyScope) {
+	if params == nil {
+		return
+	}
+	for i, nc := 0, int(params.NamedChildCount()); i < nc; i++ {
+		p := params.NamedChild(i)
+		if p == nil {
+			continue
+		}
+		target, v := p, pyValue{typ: p.ChildByFieldName("type")}
+		switch p.Type() {
+		case "default_parameter", "typed_default_parameter":
+			target = p.ChildByFieldName("name")
+		case "typed_parameter":
+			target = p.NamedChild(0)
+		}
+		if target == nil {
+			continue
+		}
+		switch target.Type() {
+		case "list_splat_pattern":
+			// The annotation is the type of one argument.
+			target, v = target.NamedChild(0), pyValue{builtin: "tuple"}
+		case "dictionary_splat_pattern":
+			target, v = target.NamedChild(0), pyValue{builtin: "dict"}
+		}
+		w.targets(target, inner, v)
+		w.visit(p.ChildByFieldName("type"), s)
+		w.visit(p.ChildByFieldName("value"), s)
+	}
+}
+
+// targets binds the names of an assignment target. Only a single name takes
+// the value as it is; unpacking hands out parts nobody knows the type of.
+func (w *pyScopeWalk) targets(n *sitter.Node, s *pyScope, v pyValue) {
+	if n == nil {
+		return
+	}
+	switch n.Type() {
+	case "identifier":
+		s.bind(n.Content(w.src), v)
+	case "pattern_list", "tuple_pattern", "list_pattern", "tuple", "list", "expression_list",
+		"parenthesized_expression", "list_splat_pattern", "as_pattern_target":
+		for i, nc := 0, int(n.NamedChildCount()); i < nc; i++ {
+			w.targets(n.NamedChild(i), s, pyValue{})
+		}
+	}
+}
+
+func (w *pyScopeWalk) declareOuter(n *sitter.Node, s *pyScope) {
+	owner := s.parent
+	if n.Type() == "global_statement" {
+		for owner != nil && owner.parent != nil {
+			owner = owner.parent
+		}
+	} else {
+		for owner != nil && owner.kind == pyClassScope {
+			owner = owner.parent
+		}
+	}
+	if owner == nil {
+		return
+	}
+	if s.outer == nil {
+		s.outer = map[string]*pyScope{}
+	}
+	for i, nc := 0, int(n.NamedChildCount()); i < nc; i++ {
+		if c := n.NamedChild(i); c != nil && c.Type() == "identifier" {
+			s.outer[c.Content(w.src)] = owner
+		}
+	}
+}
+
+func (w *pyScopeWalk) imports(n *sitter.Node, s *pyScope) {
+	module := n.ChildByFieldName("module_name")
+	prefix, relative := "", false
+	if module != nil {
+		relative = module.Type() == "relative_import"
+		prefix = module.Content(w.src) + "."
+	}
+	for i, nc := 0, int(n.NamedChildCount()); i < nc; i++ {
+		c := n.NamedChild(i)
+		if c == nil || (module != nil && c.Equal(module)) {
+			continue
+		}
+		var path, name string
+		switch c.Type() {
+		case "dotted_name":
+			path = c.Content(w.src)
+			name, _, _ = strings.Cut(path, ".") // `import os.path` binds `os`
+		case "aliased_import":
+			if p, a := c.ChildByFieldName("name"), c.ChildByFieldName("alias"); p != nil && a != nil {
+				path, name = p.Content(w.src), a.Content(w.src)
+			}
+		}
+		if name == "" {
+			continue
+		}
+		b := s.name(name)
+		if b.relative = relative; relative {
+			b.importPath = ""
+		} else {
+			b.importPath = prefix + path
+		}
+	}
+}
+
+// pyBuiltinTypes are the built-in types whose methods a project can't define.
+var pyBuiltinTypes = map[string]bool{
+	"dict": true, "list": true, "set": true, "frozenset": true, "tuple": true,
+	"str": true, "bytes": true, "bytearray": true,
+	"int": true, "float": true, "complex": true, "bool": true,
+}
+
+// pyTypingBuiltins are the names typing gives to some of them. Mapping,
+// Sequence and the like stay out: a class of the project can be one.
+var pyTypingBuiltins = map[string]string{
+	"typing.Dict": "dict", "typing.List": "list", "typing.Set": "set",
+	"typing.FrozenSet": "frozenset", "typing.Tuple": "tuple",
+}
+
+// receiverBuiltin returns the built-in type a call's receiver certainly has,
+// or "": a literal, or a name that the file declares as one or only ever
+// gives such values.
+func (s *pyScope) receiverBuiltin(receiver *sitter.Node, src []byte) string {
+	if receiver == nil {
+		return ""
+	}
+	if receiver.Type() != "identifier" {
+		return s.valueBuiltin(receiver, src)
+	}
+	n := s.lookup(receiver.Content(src))
+	if n == nil || n.importPath != "" || n.relative {
+		return ""
+	}
+	if n.builtin == nil {
+		t := n.builtinType(src)
+		n.builtin = &t
+	}
+	return *n.builtin
+}
+
+func (n *pyName) builtinType(src []byte) string {
+	var declared, assigned []string
+	for _, v := range n.values {
+		switch {
+		case v.typ != nil:
+			declared = append(declared, v.scope.annotationBuiltin(v.typ.Content(src)))
+		case v.builtin != "":
+			assigned = append(assigned, v.builtin)
+		default:
+			assigned = append(assigned, v.scope.valueBuiltin(v.value, src))
+		}
+	}
+	// A declaration says what every value is.
+	if len(declared) > 0 {
+		return pySameType(declared)
+	}
+	return pySameType(assigned)
+}
+
+func pySameType(types []string) string {
+	if len(types) == 0 {
+		return ""
+	}
+	for _, t := range types[1:] {
+		if t != types[0] {
+			return ""
+		}
+	}
+	return types[0]
+}
+
+func (s *pyScope) valueBuiltin(n *sitter.Node, src []byte) string {
+	if n == nil {
+		return ""
+	}
+	switch n.Type() {
+	case "dictionary", "dictionary_comprehension":
+		return "dict"
+	case "list", "list_comprehension":
+		return "list"
+	case "set", "set_comprehension":
+		return "set"
+	case "tuple":
+		return "tuple"
+	case "string", "concatenated_string":
+		text := n.Content(src)
+		if i := strings.IndexAny(text, `"'`); i > 0 && strings.ContainsAny(text[:i], "bB") {
+			return "bytes"
+		}
+		return "str"
+	case "call":
+		if fn := n.ChildByFieldName("function"); fn != nil && fn.Type() == "identifier" {
+			return s.builtinNamed(fn.Content(src))
+		}
+	}
+	return ""
+}
+
+// annotationBuiltin reads a written type. Optional and `| None` keep the
+// type of the value; a union of two types has no single one.
+func (s *pyScope) annotationBuiltin(t string) string {
+	t = strings.TrimSpace(t)
+	if len(t) >= 2 && (t[0] == '"' || t[0] == '\'') && t[len(t)-1] == t[0] {
+		t = strings.TrimSpace(t[1 : len(t)-1])
+	}
+	union := splitPyTopLevel(t, '|')
+	if len(union) == 1 {
+		open := strings.IndexByte(t, '[')
+		if open < 0 || !strings.HasSuffix(t, "]") {
+			return s.builtinNamed(t)
+		}
+		args := splitPyTopLevel(t[open+1:len(t)-1], ',')
+		switch pyUnqualified(strings.TrimSpace(t[:open])) {
+		case "Optional", "Final", "ClassVar", "Annotated":
+			return s.annotationBuiltin(args[0])
+		case "Union":
+			union = args
+		default:
+			return s.builtinNamed(strings.TrimSpace(t[:open]))
+		}
+	}
+	var types []string
+	for _, part := range union {
+		if part = strings.TrimSpace(part); part != "" && part != "None" {
+			types = append(types, s.annotationBuiltin(part))
+		}
+	}
+	return pySameType(types)
+}
+
+// builtinNamed returns the built-in type a type name stands for in scope s. A
+// class or import of the same name takes its place.
+func (s *pyScope) builtinNamed(name string) string {
+	head, rest, dotted := strings.Cut(name, ".")
+	n := s.lookup(head)
+	switch {
+	case n == nil && !dotted && pyBuiltinTypes[name]:
+		return name
+	case n == nil || n.importPath == "":
+		return ""
+	case dotted:
+		return pyTypingBuiltins[n.importPath+"."+rest]
+	}
+	return pyTypingBuiltins[n.importPath]
+}

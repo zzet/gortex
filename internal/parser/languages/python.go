@@ -92,7 +92,8 @@ func (e *PythonExtractor) Extensions() []string { return []string{".py"} }
 
 type pyDeferredCall struct {
 	name     string
-	receiver string // attribute receiver text
+	receiver string       // attribute receiver text
+	recvNode *sitter.Node // attribute receiver node
 	line     int
 	isAttr   bool
 	expr     *sitter.Node // for FastAPI Depends() arg lookup
@@ -168,10 +169,6 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	annotationSeen := make(map[string]bool)
 	imports := map[string]string{} // alias → module path
 	types := make(paramTypeDecls)
-	// relBound holds the names a relative import binds (`from . import a`,
-	// `from .pkg import b as c`). A call through one (`a.f()`) is
-	// module-qualified; any other unbound attribute call is on an object.
-	relBound := map[string]bool{}
 	// Name→type bindings are collected flat here and bucketed into
 	// per-function scopes once the function ranges exist — the query walk
 	// runs in document order, before any function node is available to
@@ -199,13 +196,14 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			e.emitImportFrom(m, filePath, fileID, src, result, imports)
 
 		case m.Captures["importfrom_rel.def"] != nil:
-			e.emitImportFromRelative(m, filePath, fileID, src, result, relBound)
+			e.emitImportFromRelative(m, filePath, fileID, src, result)
 
 		case m.Captures["callattr.expr"] != nil:
 			expr := m.Captures["callattr.expr"]
 			calls = append(calls, pyDeferredCall{
 				name:        m.Captures["callattr.method"].Text,
 				receiver:    m.Captures["callattr.receiver"].Text,
+				recvNode:    m.Captures["callattr.receiver"].Node,
 				line:        expr.StartLine + 1,
 				isAttr:      true,
 				expr:        expr.Node,
@@ -325,6 +323,8 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	// access, and decorator references to Capitalized type names.
 	emitPythonReferenceForms(root, src, filePath, fileID, funcRanges, result)
 
+	scopes := buildPyScopes(root, src)
+
 	for _, c := range calls {
 		ownerFunc := findEnclosingFunc(funcRanges, c.line)
 		callerID := ownerFunc
@@ -359,10 +359,11 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			result.Edges = append(result.Edges, edge)
 			continue
 		}
+		scope := scopes.of(c.expr)
 		if c.isAttr {
 			// Module-qualified call (requests.get, np.array, os.path.join):
 			// attach the import path so resolver can classify externally.
-			if importPath, ok := lookupPyImport(c.receiver, imports); ok {
+			if importPath, ok := scope.lookupImport(c.receiver); ok {
 				edge := &graph.Edge{
 					From: callerID, To: "unresolved::extern::" + importPath + "::" + c.name,
 					Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
@@ -388,7 +389,10 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 					edge.Meta = map[string]any{"receiver_type": cls}
 				}
 			default:
-				if recvType, ok := scoped.lookup(ownerFunc, c.receiver); ok {
+				if builtin := scope.receiverBuiltin(c.recvNode, src); builtin != "" {
+					// The resolver keeps the call off the project's methods.
+					edge.Meta = map[string]any{"receiver_builtin": builtin}
+				} else if recvType, ok := scoped.lookup(ownerFunc, c.receiver); ok {
 					edge.Meta = map[string]any{"receiver_type": recvType}
 				} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 					stampFactoryChainReceiver(edge, c.receiver,
@@ -401,7 +405,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			// object, whose attribute is never a free function of some
 			// module; mark it so the resolver's name-only fallbacks keep
 			// `d.get()` off a module-level `get`.
-			if head, _, _ := strings.Cut(c.receiver, "."); !relBound[head] {
+			if !scope.isRelativeImport(c.receiver) {
 				if edge.Meta == nil {
 					edge.Meta = map[string]any{}
 				}
@@ -419,7 +423,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		// what makes `from numpy import array; array(...)` and
 		// `import numpy as np; np.array(...)` both attribute to
 		// numpy after the resolver post-pass.
-		if importPath, ok := lookupPyImport(c.name, imports); ok {
+		if importPath, ok := scope.lookupImport(c.name); ok {
 			edge := &graph.Edge{
 				From: callerID, To: "unresolved::extern::" + importPath + "::" + c.name,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
@@ -948,7 +952,7 @@ func (e *PythonExtractor) emitImport(m parser.QueryResult, filePath, fileID stri
 // emitImportFrom handles `from X import Y`, `from X import Y as Z`, and
 // `from X import Y, Z`. Each imported name is registered in the per-
 // file alias map so attribute-style calls (`Y(...)`) — and any later
-// `Z(...)` aliases — resolve through `lookupPyImport` to the right
+// `Z(...)` aliases — resolve through `pyScope.lookupImport` to the right
 // dotted module path. Without this, every `from`-imported name fell
 // through to the bare-call branch and never attributed to its module.
 func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, imports map[string]string) {
@@ -1033,11 +1037,8 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 //
 // The handler maps the relative reference to a project-rooted file-path
 // stem so the resolver post-pass `resolveRelativeImports` can land the
-// edge on the actual `KindFile` node. The names the statement binds are
-// recorded in relBound, so the call-resolution loop in Extract can tell an
-// attribute call through one (`util.f()`) from a call on an object, which it
-// marks `py_object_receiver` for the resolver.
-func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, relBound map[string]bool) {
+// edge on the actual `KindFile` node.
+func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult) {
 	relCap := m.Captures["importfrom.rel"]
 	if relCap.Node == nil {
 		return
@@ -1126,9 +1127,6 @@ func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath,
 				continue
 			}
 			name := child.Content(src)
-			if name != "" {
-				relBound[name] = true
-			}
 			emitSubmodule(name, "")
 		case "aliased_import":
 			var importedName, alias string
@@ -1140,11 +1138,6 @@ func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath,
 				case "identifier":
 					alias = cc.Content(src)
 				}
-			}
-			if alias != "" {
-				relBound[alias] = true
-			} else if importedName != "" {
-				relBound[importedName] = true
 			}
 			emitSubmodule(importedName, alias)
 		}
@@ -1394,26 +1387,4 @@ func normalizePyTypeName(t string) string {
 		return ""
 	}
 	return t
-}
-
-// lookupPyImport resolves a dotted Python receiver to an import path.
-// Tries the full receiver first, then progressively shorter prefixes
-// (os.path → os), so `os.path.join(x)` with `import os.path` finds the
-// right module.
-func lookupPyImport(receiver string, imports map[string]string) (string, bool) {
-	if p, ok := imports[receiver]; ok {
-		return p, true
-	}
-	for i := strings.LastIndex(receiver, "."); i > 0; i = strings.LastIndex(receiver[:i], ".") {
-		prefix := receiver[:i]
-		if p, ok := imports[prefix]; ok {
-			return p, true
-		}
-	}
-	if i := strings.Index(receiver, "."); i > 0 {
-		if p, ok := imports[receiver[:i]]; ok {
-			return p, true
-		}
-	}
-	return "", false
 }

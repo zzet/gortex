@@ -38,6 +38,14 @@ func pythonObjectReceiverCall(e *graph.Edge) bool {
 	return v
 }
 
+// pythonBuiltinReceiverCall reports whether e is a Python call on a value of a
+// built-in type (`options.get()` with `options: dict`). No method or function
+// of a project can be its target, however well the name fits.
+func pythonBuiltinReceiverCall(e *graph.Edge) bool {
+	v, _ := e.Meta["receiver_builtin"].(string)
+	return v != "" && pythonObjectReceiverCall(e)
+}
+
 // isDottedPythonModule reports whether importPath is shaped like a Python
 // module path (dotted identifiers, no slashes).
 func isDottedPythonModule(importPath string) bool {
