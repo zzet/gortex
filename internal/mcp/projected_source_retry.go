@@ -320,7 +320,8 @@ func checkedProjectionChange(ctx context.Context) bool {
 
 // Audited reads retry once after a checked version transition; source retains
 // its typed byte-mismatch retry. Every attempt has fresh facts/layers/leases
-// under the original shared deadline and two-attempt allowance.
+// under the original shared deadline and two-attempt allowance. The second
+// attempt of a usage read gets a window of its own.
 func (s *Server) retryProjectedSymbolSource(attempt mcpserver.ToolHandlerFunc) mcpserver.ToolHandlerFunc {
 	return func(ctx context.Context, req mcplib.CallToolRequest) (result *mcplib.CallToolResult, err error) {
 		defer func() { attachPredicateDiagnostic(ctx, result) }()
@@ -359,6 +360,12 @@ func (s *Server) retryProjectedSymbolSource(attempt mcpserver.ToolHandlerFunc) m
 			// A caller-owned selection cannot be rebound by this nested invocation.
 			if ctx.Value(requestProjectionFactsKey{}) != nil {
 				return mcplib.NewToolResultError(errProjectedSourceMoved.Error()), nil
+			}
+			if allowance.tool == "find_usages" {
+				// The query can outlast the window. In what is left of it the next
+				// attempt could not bind the pending files, and its answer could be
+				// older than the refused one.
+				rearmProjectedReadBudget(ctx)
 			}
 		}
 	}
