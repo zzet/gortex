@@ -624,6 +624,9 @@ type Resolver struct {
 	// a failing store does not log one Warn line per edge.
 	namesMissFailLogged atomic.Bool
 
+	// Shared by parallel resolution workers and the subsequent guard jobs.
+	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
+
 	// Page-local JS/TS binding and file evidence. Adjacency is prefetched
 	// for callers and loaded on demand for barrels outside that frontier.
 	importsByCaller map[string]*callerImportEvidence
@@ -926,6 +929,7 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	r.pendingTailRetryAll = false
 	r.pendingTailRetryScopes = nil
 	r.pendingAttribFiles = nil
+	r.goImportsByFile.Clear()
 	r.clearImportEvidence()
 	if oldMu != nil {
 		oldMu.Unlock()
@@ -3928,6 +3932,7 @@ func (r *Resolver) buildPassIndexes() (clear func()) {
 }
 
 func (r *Resolver) clearPassIndexes() {
+	r.goImportsByFile.Clear()
 	r.passLSPHelper = nil
 	r.clearGoPackageOwnership()
 	r.clearImportEvidence()
@@ -5986,6 +5991,9 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod && c.Kind != graph.KindType && c.Kind != graph.KindInterface {
 			continue
 		}
+		if strings.HasSuffix(e.FilePath, ".go") && goExternalTestPackage(c.FilePath, r.goPackageForNode(c)) {
+			continue // a Go import cannot target an external *_test package
+		}
 		if !goOwnership.retainNode(c) {
 			continue
 		}
@@ -6518,7 +6526,13 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 	callerRepo := r.callerRepoPrefix(e)
 	candidates := withoutReExportForwarders(r.cachedFindNodesByNameInRepoForEdge(funcName, callerRepo, e))
-	if foreign := func(n *graph.Node) bool { return !bareGoNameMeans(e, funcName, n) }; slices.ContainsFunc(candidates, foreign) {
+	isGoCaller := strings.HasSuffix(e.FilePath, ".go")
+	var callerGoPkg string
+	if isGoCaller {
+		callerGoPkg = r.goPackageForEdge(e)
+	}
+	foreign := func(n *graph.Node) bool { return !r.bareGoNameMeans(e, funcName, callerGoPkg, n) }
+	if slices.ContainsFunc(candidates, foreign) {
 		candidates = slices.DeleteFunc(slices.Clone(candidates), foreign)
 	}
 	rustBare := e.Kind == graph.EdgeCalls && e.Meta["rust_bare_call"] == true
@@ -6714,7 +6728,8 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 			continue
 		}
 		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) &&
-			r.dirFor(c.FilePath) == callerDir {
+			r.dirFor(c.FilePath) == callerDir &&
+			(!isGoCaller || !goPackagesConflict(callerGoPkg, r.goPackageForNode(c))) {
 			if samePkg == nil {
 				samePkg = c
 			}
@@ -6802,21 +6817,188 @@ func withoutReExportForwarders(candidates []*graph.Node) []*graph.Node {
 	return out
 }
 
-// bareGoNameMeans reports whether e's target, if it is a bare name in a Go
+// nodeGoPackage returns the declaring Go package clause recorded on n, or "".
+func nodeGoPackage(n *graph.Node) string {
+	if n == nil || n.Meta == nil {
+		return ""
+	}
+	pkg, _ := n.Meta[graph.MetaGoPackage].(string)
+	return pkg
+}
+
+func goExternalTestPackage(filePath, pkg string) bool {
+	return strings.HasSuffix(filePath, "_test.go") && strings.HasSuffix(pkg, "_test")
+}
+
+// goPackagesConflict reports whether two Go package clauses are both known and
+// belong to different packages (such as foo and foo_test in the same folder).
+func goPackagesConflict(callerPkg, targetPkg string) bool {
+	return callerPkg != "" && targetPkg != "" && callerPkg != targetPkg
+}
+
+func (r *Resolver) goPackageForNode(n *graph.Node) string {
+	if pkg := nodeGoPackage(n); pkg != "" {
+		return pkg
+	}
+	if n != nil && n.FilePath != "" && n.FilePath != n.ID {
+		return nodeGoPackage(r.cachedGetNode(n.FilePath))
+	}
+	return ""
+}
+
+func (r *Resolver) goPackageForEdge(e *graph.Edge) string {
+	if e == nil {
+		return ""
+	}
+	if pkg := nodeGoPackage(r.cachedGetNode(e.From)); pkg != "" {
+		return pkg
+	}
+	if e.FilePath != "" && e.FilePath != e.From {
+		return nodeGoPackage(r.cachedGetNode(e.FilePath))
+	}
+	return ""
+}
+
+// goImportPathMatchesDir reports whether a Go importPath declared in a file
+// belonging to callerRepo targets targetDir.
+func (r *Resolver) goImportPathMatchesDir(callerRepo, importPath, targetDir string) bool {
+	if importPath == "" || targetDir == "" {
+		return false
+	}
+	ownModule := r.goModules[callerRepo]
+	if ownModule != "" {
+		if importPath == ownModule || strings.HasPrefix(importPath, ownModule+"/") {
+			rel := strings.TrimPrefix(importPath, ownModule)
+			ownDir := callerRepo + rel
+			if callerRepo == "" {
+				ownDir = strings.TrimPrefix(rel, "/")
+			}
+			return ownDir == targetDir
+		}
+		return false
+	}
+	return dirMatchesImport(targetDir, importPath)
+}
+
+type goFileImports struct {
+	repo        string
+	paths, dirs map[string]bool // value is true for a dot import
+}
+
+// Read the file and its import nodes in one batch, never the functions,
+// types or variables the same file contains. Keep negative answers too.
+func (r *Resolver) readGoFileImports(file string) goFileImports {
+	edges := r.callerOutEdges(file)
+	ids := []string{file}
+	for _, e := range edges {
+		if e != nil && e.Kind == graph.EdgeContains && strings.HasPrefix(e.To, file+"::import::") {
+			ids = append(ids, e.To)
+		}
+	}
+	nodes := r.graph.GetNodesByIDs(ids)
+	imports := goFileImports{paths: map[string]bool{}, dirs: map[string]bool{}}
+	if n := nodes[file]; n != nil {
+		imports.repo = n.RepoPrefix
+	}
+	dotLines := map[int]bool{}
+	for _, e := range edges {
+		if e == nil || e.Kind != graph.EdgeContains {
+			continue
+		}
+		n := nodes[e.To]
+		if n == nil || n.Kind != graph.KindImport {
+			continue
+		}
+		dot := n.Meta["alias"] == "."
+		if dot {
+			dotLines[e.Line] = true
+		}
+		if path, _ := n.Meta["path"].(string); path != "" {
+			imports.paths[path] = imports.paths[path] || dot
+		}
+	}
+	for _, e := range edges {
+		if e != nil && e.Kind == graph.EdgeImports && !graph.IsUnresolvedTarget(e.To) {
+			dir := filePathDir(e.To)
+			imports.dirs[dir] = imports.dirs[dir] || dotLines[e.Line]
+		}
+	}
+	return imports
+}
+
+func (r *Resolver) goFileImportsDir(file, targetDir string, dotOnly bool) bool {
+	if file == "" || targetDir == "" {
+		return false
+	}
+	get, ok := r.goImportsByFile.Load(file)
+	if !ok {
+		get, _ = r.goImportsByFile.LoadOrStore(file, sync.OnceValue(func() goFileImports { return r.readGoFileImports(file) }))
+	}
+	imports := get.(func() goFileImports)()
+	if dot, ok := imports.dirs[targetDir]; ok && (!dotOnly || dot) {
+		return true
+	}
+	for path, dot := range imports.paths {
+		if (!dotOnly || dot) && r.goImportPathMatchesDir(imports.repo, path, targetDir) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Resolver) goFileDotImportsDir(filePath, targetDir string) bool {
+	return r.goFileImportsDir(filePath, targetDir, true)
+}
+
+func (r *Resolver) goFileExplicitlyImportsDir(filePath, targetDir string) bool {
+	return r.goFileImportsDir(filePath, targetDir, false)
+}
+
+// bareGoNameMeansInPackage reports whether e's target, if it is a bare name in a Go
 // file, can mean the function or method n. A method needs a receiver:
 // `append(ids, id)` is the builtin, whatever methods named append there are,
 // and `wait` passed to a call is the caller's own variable. A function of
-// another package needs that package's name, or a dot import, which reaches
-// exported ones. Those stay for the links a save parks (`pkg.Load()` waits as
-// `Load` while the file of Load is replaced), and the cross-package guard
-// checks them. It does not see data flow, whose links never wait:
+// another package (including a different Go package clause in the same folder,
+// such as foo vs foo_test) needs that package's name or a dot import, which
+// reaches exported ones. An external test package is never importable.
+// Cross-folder exported candidates stay for links a save parks (`pkg.Load()`
+// waits as `Load` while the file of Load is replaced), and the cross-package
+// guard checks them. It does not see data flow, whose links never wait:
 // bindDataflowCalleeEdge gives an argument the function its call reached.
-func bareGoNameMeans(e *graph.Edge, name string, n *graph.Node) bool {
+func bareGoNameMeansInPackage(
+	e *graph.Edge, name string, n *graph.Node,
+	callerPkg, targetPkg string,
+	dotImportsSameDir func(filePath, targetDir string) bool,
+) bool {
 	if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod || !strings.HasSuffix(e.FilePath, ".go") || !isGoIdentifier(name) {
 		return true
 	}
-	return n.Kind == graph.KindFunction && (filePathDir(n.FilePath) == filePathDir(e.FilePath) ||
-		isExportedGoName(name) && graph.IsResolvableRefEdge(e.Kind))
+	if n.Kind != graph.KindFunction {
+		return false
+	}
+	sameDir := filePathDir(n.FilePath) == filePathDir(e.FilePath)
+	conflict := goPackagesConflict(callerPkg, targetPkg)
+	if sameDir && !conflict {
+		return true
+	}
+	// An external *_test package cannot be imported by any other Go package.
+	if conflict && goExternalTestPackage(n.FilePath, targetPkg) {
+		return false
+	}
+	if !isExportedGoName(name) || !graph.IsResolvableRefEdge(e.Kind) {
+		return false
+	}
+	if sameDir {
+		return graph.HasRestubProvenance(e) || (dotImportsSameDir != nil && dotImportsSameDir(e.FilePath, filePathDir(n.FilePath)))
+	}
+	return true
+}
+
+func (r *Resolver) bareGoNameMeans(e *graph.Edge, name, callerGoPkg string, n *graph.Node) bool {
+	if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod || !strings.HasSuffix(e.FilePath, ".go") || !isGoIdentifier(name) {
+		return true
+	}
+	return bareGoNameMeansInPackage(e, name, n, callerGoPkg, r.goPackageForNode(n), r.goFileDotImportsDir)
 }
 
 // pickTopLevelValueCallee returns the variable/constant candidate a JS/TS
@@ -6909,9 +7091,14 @@ func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveS
 	}
 
 	// If no type found, try as function (e.g., bare function name passed as value).
+	isGoCaller := strings.HasSuffix(e.FilePath, ".go")
+	var callerGoPkg string
+	if isGoCaller {
+		callerGoPkg = r.goPackageForEdge(e)
+	}
 	for _, c := range candidates {
-		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) && bareGoNameMeans(e, name, c) {
-			if r.dirFor(c.FilePath) == callerDir {
+		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) && r.bareGoNameMeans(e, name, callerGoPkg, c) {
+			if r.dirFor(c.FilePath) == callerDir && (!isGoCaller || !goPackagesConflict(callerGoPkg, r.goPackageForNode(c))) {
 				e.To = c.ID
 				stats.Resolved++
 				return
@@ -6919,7 +7106,7 @@ func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveS
 		}
 	}
 	for _, c := range candidates {
-		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) && bareGoNameMeans(e, name, c) {
+		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) && r.bareGoNameMeans(e, name, callerGoPkg, c) {
 			e.To = c.ID
 			stats.Resolved++
 			return

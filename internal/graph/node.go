@@ -32,8 +32,9 @@ const (
 	// MetaParamTypeImport preserves a Go parameter's package import, which
 	// normalization drops from the type name used by typed_as.
 	MetaParamTypeImport = "param_type_import"
-	// MetaGoPackage is the declaring file's package clause on Go types
-	// and parameters with qualified types, not the imported package.
+	// MetaGoPackage is the declaring file's package clause on Go files,
+	// functions, methods, types, and parameters with qualified types, not
+	// the imported package.
 	MetaGoPackage = "go_package"
 	// MetaFileScopeType distinguishes a unique top-level Java declaration
 	// from nested types whose graph IDs also use the unqualified name.
