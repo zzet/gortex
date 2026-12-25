@@ -6273,6 +6273,10 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	if source != nil {
 		callerLanguage = source.Language
 	}
+	var goImport *goForeignImport
+	if strings.HasSuffix(e.FilePath, ".go") {
+		goImport = newGoForeignImport(importPath, callerRepo, r.goModules, r.goModulePaths, r.goModuleReplacements)
+	}
 	const (
 		fallback = iota
 		folderMatch
@@ -6330,6 +6334,9 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		// the last path component only, so without this gate an import
 		// of `.../tree-sitter-c/bindings/go` would resolve to whichever
 		// `*/bindings/go` directory sorts first.
+		if goImport != nil && !goImport.admits(file) {
+			return
+		}
 		if !crossRepoFound && dirMatchesImport(filePathDir(file.FilePath), bareMod) {
 			crossRepoFile, crossRepoFound = file, true
 		}
@@ -6399,6 +6406,13 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 			e.To, e.CrossRepo = manifest.ID, true
 			stats.Resolved++
 			return
+		}
+	}
+	if goImport != nil {
+		// The module path finds a package the folder name cannot: one in the
+		// root folder, or in a repository tracked under another name.
+		if file, ok := goImport.file(r.dirIndex, callerWorkspace, r.crossWorkspaceLookup); ok {
+			crossRepoFile, crossRepoFound = file, true
 		}
 	}
 	if crossRepoFound {

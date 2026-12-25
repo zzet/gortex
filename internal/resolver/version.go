@@ -127,7 +127,9 @@ import (
 // with a prefix.
 // A Python call to a module function declared with `@overload` stubs binds to
 // the one implementation in that file.
-const ResolutionSemanticsVersion = 31
+// A Go import of a package in another tracked repository binds by the module
+// path of that repository's go.mod, not by the names of its folders.
+const ResolutionSemanticsVersion = 32
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
