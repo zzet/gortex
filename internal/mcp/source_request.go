@@ -144,18 +144,20 @@ func (s *Server) resolveSourceRequestView(ctx context.Context, selector graphvie
 		declared:           graphview.Completeness{graphview.CapSourceSnapshot: graphview.StateComplete},
 	}
 	viewCtx := withRequestView(ctx, view)
-	pf := s.resolvePathFilter(viewCtx, *req, fq)
-	if pf.err != nil && scope != "file" {
-		// The primary answers for an unrouted cwd checkout, so its handler decides.
-		if selector.Kind == graphview.SelectorAuto && (control.Route == nil || !graphview.RouteReady(*control.Route)) {
+	// A file read names its file directly. Only searches take a path filter, so
+	// a read (an edit's read-back among them) skips its catalog lookups.
+	if scope != "file" {
+		pf := s.resolvePathFilter(viewCtx, *req, fq)
+		if pf.err != nil {
+			// The primary answers for an unrouted cwd checkout, so its handler decides.
+			if selector.Kind == graphview.SelectorAuto && (control.Route == nil || !graphview.RouteReady(*control.Route)) {
+				return nil, nil
+			}
+			return nil, pf.err
+		}
+		if !graphPending && len(pf.paths) == 0 {
 			return nil, nil
 		}
-		return nil, pf.err
-	}
-	if scope != "file" && !graphPending && len(pf.paths) == 0 {
-		return nil, nil
-	}
-	if scope != "file" {
 		resolved, err := s.resolveScopeForRequest(viewCtx, *req, IntentLocate, pf.hasForeign)
 		if err != nil {
 			return nil, err
