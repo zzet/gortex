@@ -656,7 +656,7 @@ func rulePreamble() string {
 		"Before mutation call `change(operation:\"impact\")`; " +
 		"for a signature change also call `change(operation:\"verify\")` with the proposed signature. " +
 		"Mutate with `edit` or `refactor`. After mutation call `change(operation:\"detect\")`; " +
-		"use the returned symbol IDs with `change` operations `tests` and `contract`. " +
+		"pass nonempty `impact_seed_ids` as `target.symbols` to `change` operations `tests` and `contract` for declaration-level checks. " +
 		"Call `capabilities` only when exact operation fields are unknown.\n" +
 		toolref.MCPRequiredLine() +
 		"\n### Worktree and branch routing\n\n" + profiles.WorktreeBranchRoutingPolicy

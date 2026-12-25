@@ -412,9 +412,15 @@ it never falls back to the whole diff. Its `file_state` says why: `absent`
 with `file_state: "absent"` and `total_affected: 0`, but also with
 `risk: "UNKNOWN"` and `complete: false`: the server cannot tell a new file
 from a mistyped path. For only the changed definitions,
-pass the symbol IDs returned by `detect`.
+pass `detect`'s nonempty `impact_seed_ids` as `target.symbols`.
 
-The `change` facade applies equally to mutations made through `edit`, `refactor`, `apply_patch`, an IDE, or another tool. After mutation, run `detect` and use its symbol IDs with `tests` and `contract`. Run `verify` before a signature mutation with the proposed signature. Use `capabilities` when an exact operation schema is needed.
+`detect` returns the distinct IDs used for impact analysis, in inventory
+order. `changed_symbols` keeps the full inventory, including locals,
+parameters and untracked symbols that do not seed impact. An empty
+`impact_seed_ids` array does not mean the tree is clean: check
+`changed_files` and `complete` before drawing that conclusion.
+
+The `change` facade applies equally to mutations made through `edit`, `refactor`, `apply_patch`, an IDE, or another tool. After mutation, run `detect` and use `impact_seed_ids` for declaration-level `tests` and `contract` checks. Run `verify` before a signature mutation with the proposed signature. Use `capabilities` when an exact operation schema is needed.
 
 ## 9. Capability discovery
 
