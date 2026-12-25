@@ -15,8 +15,9 @@ import (
 // of the files a save changed. An incoming pass therefore decides the open ones
 // that other files make of the names its files declare, or no longer declare. It
 // never moves a call that is bound. One that had no link binds only to a declaration
-// that the save adds. If another one of the name has gone, that says nothing about
-// which of the two the call means: it was open before because of that.
+// that the save adds, or to the one whose module its path names. If another one of the
+// name has gone, that alone says nothing about which of the two the call means: it was
+// open before because of that.
 //
 // It decides them by the rules of the Rust pass itself (rustScopeIndex.resolve),
 // over the rows they read for these calls instead of the whole graph. The rules
@@ -50,11 +51,10 @@ func openRustPathCall(e *graph.Edge) (path []string, name string) {
 // leadsTo reports whether the path of a call can lead to the target that the rules
 // of idx have just found. They go by names, and a link stays: a new spawn would
 // collect the thread::spawn of every unchanged file, and a type that is gone for a
-// while would lose its calls to one of another crate.
-func (rows *rustCallRows) leadsTo(target *graph.Node, idx *rustScopeIndex, caller *graph.Node, path []string, name string) bool {
-	if target == nil {
-		return false
-	}
+// while would lose its calls to one of another crate. If exactly, the path has to name
+// the module of the target.
+func (rows *rustCallRows) leadsTo(target *graph.Node, idx *rustScopeIndex, caller *graph.Node, path []string, name string, exactly bool) bool {
+	_, from := rustFactoryModule(caller)
 	// Where the path begins says the line that imports its first part, at the root
 	// of the file or else in one of its modules or functions.
 	if idx.typeAliases != nil {
@@ -62,19 +62,51 @@ func (rows *rustCallRows) leadsTo(target *graph.Node, idx *rustScopeIndex, calle
 		root, imported := idx.typeAliases.rootUses[rustAliasKey{repo: file.repo, file: file.file, name: path[0]}]
 		if imported && !root.ambiguous {
 			path = append(strings.Split(root.source, "::"), path[1:]...)
+			_, from = rustTraitCrateAndModule(caller.FilePath)
 		} else {
 			for _, use := range idx.typeAliases.uses[file] {
-				if first, _, _ := strings.Cut(use.source, "::"); use.local == path[0] && rustStandardCrate(first) {
+				if first, _, _ := strings.Cut(use.source, "::"); use.local == path[0] && (exactly || rustStandardCrate(first)) {
 					return false
 				}
 			}
 		}
+	}
+	if exactly && !rustPathNames(path, from, caller, target) {
+		return false
 	}
 	if rustStandardCrate(path[0]) || rustCrateKeyword(path[0]) && rustAliasCrate(caller.FilePath) != rustAliasCrate(target.FilePath) {
 		return false
 	}
 	module := path[len(path)-1]
 	return idx.lastReason != "module_path" || rustCrateKeyword(module) || rustDeclaredIn(target, module) || rows.reexported(target, caller, module, name)
+}
+
+// rustPathNames reports whether path, written in the module from of the caller's crate,
+// names the module of target, and its type if that is a method.
+func rustPathNames(path []string, from string, caller, target *graph.Node) bool {
+	crate, module := rustFactoryModule(target)
+	if owner := rustBaseTypeName(nodeReceiverType(target)); owner != "" {
+		module = strings.TrimPrefix(module+"::"+owner, "::")
+	}
+	own, _ := rustFactoryModule(caller)
+	if own != crate {
+		return path[0] == rustCrateName(crate) && strings.Join(path[1:], "::") == module
+	}
+	in := splitRustModulePath(from)
+	for ; len(path) > 0 && rustCrateKeyword(path[0]); path = path[1:] {
+		if path[0] == "crate" {
+			in = nil
+		} else if path[0] == "super" && len(in) > 0 {
+			in = in[:len(in)-1]
+		}
+	}
+	return strings.Join(append(slices.Clip(in), path...), "::") == module
+}
+
+// rustCrateName returns the name that other crates use for one in this folder, unless its
+// manifest says otherwise.
+func rustCrateName(crate string) string {
+	return strings.ReplaceAll(crate[strings.LastIndex(crate, "/")+1:], "-", "_")
 }
 
 func rustStandardCrate(part string) bool {
@@ -179,8 +211,11 @@ func (r *Resolver) linkOpenRustPathCalls(waiting []*graph.Edge, batch []graph.Ed
 			caller := r.cachedGetNode(e.From)
 			to := idx.resolve(e, caller)
 			target := r.cachedGetNode(to)
-			if path, name := openRustPathCall(e); target == nil || !rows.leadsTo(target, idx, caller, path, name) ||
-				graph.LastLink(e).ID == "" && !r.addedBySave(target) {
+			if target == nil {
+				continue
+			}
+			exactly := graph.LastLink(e).ID == "" && !r.addedBySave(target)
+			if path, name := openRustPathCall(e); !rows.leadsTo(target, idx, caller, path, name, exactly) {
 				continue
 			}
 			move := graph.EdgeReindex{Edge: e, OldTo: e.To}
