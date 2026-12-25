@@ -201,7 +201,7 @@ PLUGIN_EVAL_MAX_COST ?= 10
 PLUGIN_EVAL_ARGS     ?=
 
 claude-plugin-eval:
-	go run ./bench/plugin-eval -model $(PLUGIN_EVAL_MODEL) -runs $(PLUGIN_EVAL_RUNS) \
+	go run ./bench/plugin-eval -model=$(PLUGIN_EVAL_MODEL) -runs $(PLUGIN_EVAL_RUNS) \
 		-max-cost-usd $(PLUGIN_EVAL_MAX_COST) -- $(PLUGIN_EVAL_ARGS)
 
 claude-plugin-eval-check:

@@ -7,8 +7,9 @@ run up and prints the result.
 
 ## Running
 
-Needs Claude Code 2.1.299 or later, signed in, plus Git 2.31 and Bash (WSL2 on
-Windows).
+Needs Claude Code 2.1.299 or later, signed in, plus Git 2.31, Bash and `pkill`
+(WSL2 on Windows). Without `pkill`, which some minimal Linux images leave out,
+the daemons a run started stay up.
 
 ```sh
 # Free: builds the plugin and the fixture, then starts the SessionStart hook and
@@ -79,22 +80,6 @@ To read the traces, the command runs with `--keep-temp` and deletes the run
 directories afterwards. Add `--keep-temp` to `PLUGIN_EVAL_ARGS` to keep them. An
 interrupted run can leave some behind as `/tmp/e-*`.
 
-## First result
-
-25 December 2026, Claude Code 2.1.358, Sonnet 5.6, plugin 0.64.14, macOS. All 24
-runs were scored.
-
-| Case | WITH | W/OUT | Result |
-|------|------|-------|--------|
-| `explains-a-flow` | 1.00 | 0.50 | pass |
-| `impact-before-rename` | 0.50 | 0.50 | **FAIL** |
-| `small-edit` | 1.00 | 0.50 | pass |
-| `unrelated-request` | 1.00 | 1.00 | pass |
-
-`impact-before-rename` failed on one grader: the session listed the `impact`
-skill, but Claude called `explore` and `search` (once also `relations`) instead
-in all three runs. It still named all three callers.
-
 ## What it does not prove
 
 - **Most of DELTA is routing, not better answers.** "Skill fired", "`explore`
@@ -102,13 +87,14 @@ in all three runs. It still named all three callers.
   always starts ahead. They count on purpose: Claude Code leaves Skill graders
   out of a two-arm score by default, and a broken description would then change
   nothing.
-- **Most other graders only guard against harm.** Without the plugin, Claude passed
-  `names-the-path`, `names-every-caller`, `file-changed`, `few-greps` and every
-  `unrelated-request` grader in all three runs. On a fixture this small they can
-  show that the plugin makes things worse, not that it makes them better.
-- **`few-reads` is the exception.** Without the plugin, Claude read 4 files to
-  explain the flow; with it, none. It counts calls, so a `Read` the hook refuses
-  may count too.
+- **Most other graders only guard against harm.** In the first full run Claude
+  passed, without the plugin, `names-the-path`, `names-every-caller`,
+  `file-changed`, `few-greps` and every `unrelated-request` grader in all three
+  runs. On a fixture this small they can show that the plugin makes things
+  worse, not that it makes them better.
+- **`few-reads` is the exception.** In that run Claude read 4 files to explain
+  the flow without the plugin and none with it. It counts calls, so a `Read` the
+  hook refuses may count too.
 - Three runs are few. Repeat a surprising result before acting on it.
 - One small Python fixture says nothing about large repositories, other
   languages, a busy daemon or other agents.
