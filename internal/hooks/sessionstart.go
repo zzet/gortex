@@ -646,16 +646,37 @@ func hasPathPrefix(path, prefix string) bool {
 // — this is just enough that an agent in the very first turn knows
 // to reach for graph tools first.
 func rulePreamble() string {
-	return "**Rule:** When Gortex can serve the step: For an explicitly named file that the user asks you to read, review, or summarize, on the first direct file read caused by a new user request call `read(operation:\"file\", target:{file:\"<path>\"}, options:{new_user_task:true})`; do not start localization. " +
-		"For other requests, choose by requested output. For diagnosis, relationship analysis, fixes, or implementation, start with the mounted tool `mcp__gortex__explore` (never a bare `explore`) and `operation:\"task\"` even when the location is unknown. For a location-only answer, when the requested output is files, symbols, or supporting evidence, call `mcp__gortex__explore` (never a bare `explore`) with `operation:\"localize\"`. " +
+	// OMP exposes a command group or an eval namespace. Keep the shared
+	// routing policy separate from the host-specific invocation examples.
+	const mountedExplore = "`mcp__gortex__explore` (never a bare `explore`)"
+	intro := ""
+	readFile := "`read(operation:\"file\", target:{file:\"<path>\"}, options:{new_user_task:true})`"
+	task := "the mounted tool " + mountedExplore + " and `operation:\"task\"`"
+	localize := mountedExplore + " with `operation:\"localize\"`"
+	recoveryLimit := "Do not call host Read, Grep, Glob, or Bash."
+	continuation := localizationHookContinuation
+	impact, verify, detect := "`change(operation:\"impact\")`", "`change(operation:\"verify\")`", "`change(operation:\"detect\")`"
+	if ActiveAgent() == AgentOhMyPi {
+		intro = "In OMP, tool names below refer to Gortex MCP, not shell commands. In `bash`, see `mcp-gortex <command> --help`, e.g. `mcp-gortex explore -j '{\"operation\":\"task\",\"task\":\"...\"}'`. " +
+			"In JS `eval`, use `await gortex.explore({operation:\"task\",task:\"...\"})` (see `help://eval/gortex`). If your host exposes individual MCP tools instead, use their listed names.\n\n"
+		readFile = "`read` with `{\"operation\":\"file\",\"target\":{\"file\":\"<path>\"},\"options\":{\"new_user_task\":true}}`"
+		task = "the `explore` task call shown above"
+		localize = "Gortex MCP `explore` with `operation:\"localize\"`"
+		recoveryLimit = "Do not call host Read, Grep, or Glob. In Bash, use only `mcp-gortex` for recovery."
+		continuation = "For diagnosis or changes, repeat the `explore` call with `operation:\"task\"` and the same request as `task`. Add `\"options\":{\"continue_task\":true}` to its arguments."
+		impact, verify, detect = "`change` with `operation:\"impact\"`", "`change` with `operation:\"verify\"`", "`change` with `operation:\"detect\"`"
+	}
+
+	return intro + "**Rule:** When Gortex can serve the step: For an explicitly named file that the user asks you to read, review, or summarize, on the first direct file read caused by a new user request call " + readFile + "; do not start localization. " +
+		"For other requests, choose by requested output. For diagnosis, relationship analysis, fixes, or implementation, start with " + task + " even when the location is unknown. For a location-only answer, when the requested output is files, symbols, or supporting evidence, call " + localize + ". " +
 		"Its localize task may be concise, but must faithfully preserve the issue title and every user-supplied technical identifier, path, literal, error, symptom, and stated hypothesis; never invent a causal hypothesis. " +
 		"A clearly framed problem section may be restored exactly at execution only for a clearly lossy model task, so evidence can reflect details beyond a concise tool argument. " +
-		"After starting localization, obey `completion.required_action`. For `needs_recovery`, make one accepted, bounded Gortex MCP `search` or `read` call. If Gortex explicitly rejects an overbroad request and preserves the recovery allowance, correct it using only Gortex MCP `search` or `read`; the rejected request does not count as the accepted recovery. Do not call host Read, Grep, Glob, or Bash. At `answer_ready`, respond from `completion.final_response` and stop when the user requested locations only. " + localizationHookContinuation + " Each PRIMARY or SUPPORTING row is one aligned file/symbol tuple; preserve the PRIMARY file and symbol identities in the answer, while SUPPORTING rows are optional context. " +
+		"After starting localization, obey `completion.required_action`. For `needs_recovery`, make one accepted, bounded Gortex MCP `search` or `read` call. If Gortex explicitly rejects an overbroad request and preserves the recovery allowance, correct it using only Gortex MCP `search` or `read`; the rejected request does not count as the accepted recovery. " + recoveryLimit + " At `answer_ready`, respond from `completion.final_response` and stop when the user requested locations only. " + continuation + " Each PRIMARY or SUPPORTING row is one aligned file/symbol tuple; preserve the PRIMARY file and symbol identities in the answer, while SUPPORTING rows are optional context. " +
 		"After `answer_ready`, an ordinary Gortex navigation call for the same task without explicit continuation is intentionally not executed and replays the same retained terminal payload; identical output is expected, not stale or canned output or an integration failure. " +
 		"Inspect indexed code with `search`, `read`, `relations`, or `trace`. " +
-		"Before mutation call `change(operation:\"impact\")`; " +
-		"for a signature change also call `change(operation:\"verify\")` with the proposed signature. " +
-		"Mutate with `edit` or `refactor`. After mutation call `change(operation:\"detect\")`; " +
+		"Before mutation call " + impact + "; " +
+		"for a signature change also call " + verify + " with the proposed signature. " +
+		"Mutate with `edit` or `refactor`. After mutation call " + detect + "; " +
 		"use the returned symbol IDs with `change` operations `tests` and `contract`. " +
 		"Call `capabilities` only when exact operation fields are unknown.\n" +
 		toolref.MCPRequiredLine() +
