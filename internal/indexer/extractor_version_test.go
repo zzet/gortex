@@ -326,14 +326,14 @@ func TestStaleLangsDetection(t *testing.T) {
 			t.Errorf("snapshot stored before named export evidence = %v, want [javascript typescript]", got)
 		}
 		for path, want := range map[string]string{
-			"model.js":     policySalt + "|javascript@10",
-			"model.ts":     policySalt + "|typescript@19",
-			"model.tsx":    policySalt + "|typescript@19",
-			"model.mts":    policySalt + "|typescript@19",
-			"model.cts":    policySalt + "|typescript@19",
-			"App.vue":      policySalt + "|vue@5",
-			"App.svelte":   policySalt + "|svelte@4",
-			"App.astro":    policySalt + "|astro@4",
+			"model.js":     policySalt + "|javascript@11",
+			"model.ts":     policySalt + "|typescript@20",
+			"model.tsx":    policySalt + "|typescript@20",
+			"model.mts":    policySalt + "|typescript@20",
+			"model.cts":    policySalt + "|typescript@20",
+			"App.vue":      policySalt + "|vue@6",
+			"App.svelte":   policySalt + "|svelte@5",
+			"App.astro":    policySalt + "|astro@5",
 			"model.py":     policySalt + "|python@11",
 			"model.pyi":    policySalt + "|python@11",
 			"Model.java":   policySalt + "|java@5",
