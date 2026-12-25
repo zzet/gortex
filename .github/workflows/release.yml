@@ -161,14 +161,17 @@ jobs:
       matrix:
         goarch: [amd64, arm64]
     runs-on: ubuntu-latest
+    # The time limits are on the steps: a step that runs out of time fails this
+    # job, which `release` tolerates. A job that does is cancelled, and GitHub
+    # then skips `release`.
     continue-on-error: true
-    timeout-minutes: 30
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Compile (no publishing)
+        timeout-minutes: 20
         run: |
           mkdir -p "$RUNNER_TEMP/go-build"
           docker run --rm --privileged \
@@ -181,9 +184,11 @@ jobs:
             build --snapshot --clean --single-target
 
       - name: Pack the build cache
+        timeout-minutes: 5
         run: sudo tar -C "$RUNNER_TEMP/go-build" --zstd -cf "$RUNNER_TEMP/go-build-${{ matrix.goarch }}.tzst" .
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        timeout-minutes: 5
         with:
           name: linux-build-cache-${{ matrix.goarch }}
           path: ${{ runner.temp }}/go-build-${{ matrix.goarch }}.tzst
