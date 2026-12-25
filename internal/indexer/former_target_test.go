@@ -388,3 +388,34 @@ func TestReferencesGoBackInTheirWorktreeOnly(t *testing.T) {
 	require.NotEqual(t, before, save(strings.ReplaceAll(area, "helper", "helped")))
 	require.Equal(t, before, save(area+"pub fn more() {}\n"))
 }
+
+// A save that changes the parameters of a function changes nothing about the links to it, not
+// even how sure they are. The calls here have no origin. find_usages hides a call by a bare
+// name next to a proven one, but not a call without an origin.
+func TestSavesKeepTheOriginOfLinks(t *testing.T) {
+	const area = "def register(x):\n    return x\n\n\ndef other():\n    return [1, 2]\n"
+	w := newStartWorkspace(t, map[string]string{
+		"app/pkg/__init__.py": "", "app/pkg/area.py": area, "app/far/__init__.py": "",
+		"app/far/one.py": "from pkg.area import register\n\n\ndef one():\n    return register(1)\n",
+		"app/far/two.py": "from pkg import area\n\n\ndef two():\n    area.register(1)\n    return area.register(2)\n",
+	}, languages.NewPythonExtractor())
+	links := func() []string {
+		var found []string
+		for _, e := range w.store.AllEdges() {
+			if e.To == "app/pkg/area.py::register" && e.Kind == graph.EdgeCalls {
+				found = append(found, fmt.Sprintf("%s:%d origin %q, tier %q, confidence %v", e.From, e.Line, e.Origin, e.Tier, e.Confidence))
+			}
+		}
+		slices.Sort(found)
+		return found
+	}
+	before := links()
+	require.Len(t, before, 3)
+	file := filepath.Join(w.repos[0].Path, "pkg", "area.py")
+	for _, content := range []string{strings.Replace(area, "(x)", "(x, y=1)", 1), area, strings.Replace(area, "2]", "2", 1), area} {
+		bumpMtime(t, file, content)
+		_, err := w.mi.IncrementalReindexRepo("app", []string{file})
+		require.NoError(t, err)
+		require.Equal(t, before, links(), content)
+	}
+}
