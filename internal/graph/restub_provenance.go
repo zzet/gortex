@@ -31,6 +31,9 @@ const (
 	metaRecordedOnObject = "recorded_on_object"
 )
 
+// RecordObjectCallForm marks the edges whose parsed target is `*.name`, a call
+// or access on an object. Only the indexer's restubStubForEdge reads the mark.
+// Edges stored before it existed have none until their file is parsed again.
 func RecordObjectCallForm(edges []*Edge) {
 	for _, e := range edges {
 		if e == nil || !strings.HasPrefix(UnresolvedName(e.To), "*.") {
@@ -45,6 +48,7 @@ func RecordObjectCallForm(edges []*Edge) {
 	}
 }
 
+// RecordedOnObject reports whether RecordObjectCallForm marked e.
 func RecordedOnObject(e *Edge) bool {
 	if e == nil || e.Meta == nil {
 		return false

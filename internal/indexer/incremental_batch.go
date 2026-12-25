@@ -1799,7 +1799,8 @@ func parkMarkdownPathLinks(edges []*graph.Edge, fileID string, evicted map[strin
 // An edge the parser recorded as `*.name` keeps that form. A Go call, launch,
 // write or value of a method and any read or write of a field take it too. Under
 // the bare name the first would never bind to a method again, and a bare name is
-// never looked up among the fields.
+// never looked up among the fields. An edge stored before the form was recorded
+// follows only these rules.
 func restubStubForEdge(edge *graph.Edge, node *graph.Node, defaultStub string) (string, bool) {
 	if edge != nil && edge.Meta != nil {
 		if local, _ := edge.Meta[graph.JSLexicalRequireLocalMeta].(string); local != "" {
