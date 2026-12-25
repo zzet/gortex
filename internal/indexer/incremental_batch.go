@@ -986,7 +986,7 @@ func (idx *Indexer) commitIncrementalStages(
 			reopened = append(reopened, stage.graphPath)
 		}
 		pruneJSReuseForStage(stage.graphPath, stage.reuse, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result), nuxtCheck)
-		dropReuseOfAddedNames(stage.reuse, addedNames)
+		dropReuseOfAddedNames(stage.reuse, addedNames, extractionEdges(stage.result))
 		stage.priorPending = pendingWithoutAddedNames(stage.priorPending, addedNames)
 	}
 	markerBatch.reopenFiles(reopened)
