@@ -1063,9 +1063,12 @@ func (idx *Indexer) commitIncrementalStages(
 					stage.priorPending = nil
 				}
 				// A per-file delta keeps confirmation provenance on its change
-				// set. Ordinary watch saves, and a deletion importer re-read
-				// outside that change set, strip it like the non-forced path
-				// below. inertReparsed is set only while a per-file delta runs.
+				// set. This forced branch re-reads a file whose prior
+				// resolutions are kept, including a deletion importer. It is
+				// not an ordinary watch save. Outside a per-file delta,
+				// provenance is stripped like the non-forced path below.
+				// inertReparsed == nil means this reparse is not inside a
+				// per-file delta.
 				pruneBuiltinReuse(stage.reuse)
 				if !idx.keepsReparseResolutions(stage.absPath) && idx.inertReparsed == nil {
 					stripReuseSemanticMeta(stage.reuse)
@@ -1396,7 +1399,7 @@ func captureIncrementalStateFromView(
 				poisonUnresolvedJSReuseEdge(reuse, edge)
 				continue
 			}
-			if !reuseKeyClaimant(edge) || isShadowedOverrideDispatchFanout(edge, confirmed, nodesByID) {
+			if !reuseKeyClaimant(edge) || isShadowedOverrideDispatchFanout(edge, confirmed, nodesByID) || overrideFanoutBesideBoundCall(edge, outByNode[node.ID], nodesByID, src) {
 				continue
 			}
 			target := nodesByID[edge.To]

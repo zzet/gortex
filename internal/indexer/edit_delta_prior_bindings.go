@@ -133,7 +133,11 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 					continue
 				}
 				if edge.To == "" || graph.IsUnresolvedTarget(edge.To) || graph.IsStub(edge.To) ||
-					rustImportedCall(edge) || isShadowedOverrideDispatchFanout(edge, confirmed, view.nodesByID) {
+					rustImportedCall(edge) || isShadowedOverrideDispatchFanout(edge, confirmed, view.nodesByID) ||
+					overrideFanoutBesideBoundCall(edge, view.outByNode[node.ID], view.nodesByID, priorCallSource(
+						stage.storedGraph.semantic != "" && stage.probe.fingerprints.semantic == stage.storedGraph.semantic,
+						stage.src,
+					)) {
 					continue
 				}
 				// Prior lexical shadows, module shadows, and local require() bindings

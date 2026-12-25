@@ -219,7 +219,7 @@ func (idx *Indexer) poisonDeletionTypeReceivers(importers []string, importerGrap
 				if _, gone := deletedNodes[edge.To]; gone || namedDeleted {
 					continue
 				}
-				if isShadowedOverrideDispatchFanout(edge, confirmed, nodesByID) || !reusableResolvedEdge(edge) {
+				if isShadowedOverrideDispatchFanout(edge, confirmed, nodesByID) || overrideFanoutBesideBoundCall(edge, outByNode[node.ID], nodesByID, src) || !reusableResolvedEdge(edge) {
 					continue
 				}
 				recv := lineReuseRecv(edge)

@@ -55,7 +55,92 @@ func (r *Resolver) ResolvePHPOverrideDispatchInFiles(files []string) int {
 	if heuristic := r.heuristicPHPDispatchEdges(); len(heuristic) > 0 {
 		n += r.resolvePHPOverrideDispatchCandidates(overrideDispatchCandidates{exact: true, direct: heuristic})
 	}
+	n += r.restorePHPInterfaceOverrideSiblings()
 	return n
+}
+
+// restorePHPInterfaceOverrideSiblings adds the override fan-out a full index
+// records for a call that incremental resolution already bound through an
+// interface property. The first resolve can leave that call unresolved, so
+// dispatch fans it out; a deletion reparse sees the finished hierarchy, binds
+// the interface method, and the unresolved census then skips the call. The
+// confirmed or property bind stays, and a sibling is added only when this
+// caller does not already have that target, which is the whole-graph
+// idempotency rule.
+func (r *Resolver) restorePHPInterfaceOverrideSiblings() int {
+	if r == nil || r.graph == nil || len(r.phpDispatchFiles) == 0 {
+		return 0
+	}
+	_, closure := r.phpTypeHierarchy()
+	var ids []string
+	for file := range r.phpDispatchFiles {
+		for _, node := range r.graph.GetFileNodes(file) {
+			if node != nil && node.ID != "" {
+				ids = append(ids, node.ID)
+			}
+		}
+	}
+	n := 0
+	for _, outs := range graph.OutEdgesForNodes(r.graph, ids) {
+		for _, edge := range outs {
+			if edge == nil || edge.Kind != graph.EdgeCalls || edge.IsSpeculative() || edge.Line <= 0 {
+				continue
+			}
+			if graph.IsUnresolvedTarget(edge.To) {
+				continue
+			}
+			target := r.cachedGetNode(edge.To)
+			if target == nil || target.Kind != graph.KindMethod || target.Name == "" {
+				continue
+			}
+			if !r.phpReceiverIsInterface(target) {
+				continue
+			}
+			repo := r.callerRepoPrefix(edge)
+			cands := phpOverrideCandidates(r.cachedFindNodesByNameInRepo(target.Name, repo))
+			if len(cands) < 2 || len(cands) > phpOverrideDispatchCap || !javaOverridesRelated(cands, closure) {
+				continue
+			}
+			for _, cand := range cands {
+				if cand.ID == edge.To || phpEdgeExists(r.graph, edge.From, cand.ID, edge.Line, false) {
+					continue
+				}
+				meta := map[string]any{"dispatch": "override"}
+				if path := phpEdgeMetaString(edge, "php_property_path"); path != "" {
+					meta["php_property_path"] = path
+				}
+				if root := phpEdgeMetaString(edge, "php_property_root"); root != "" {
+					meta["php_property_root"] = root
+				}
+				r.graph.AddEdge(&graph.Edge{
+					From: edge.From, To: cand.ID, Kind: graph.EdgeCalls,
+					FilePath: edge.FilePath, Line: edge.Line,
+					Origin:     graph.OriginASTInferred,
+					Confidence: phpDispatchConfidence,
+					Meta:       meta,
+				})
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func (r *Resolver) phpReceiverIsInterface(method *graph.Node) bool {
+	if method == nil {
+		return false
+	}
+	recv := nodeReceiverType(method)
+	if recv == "" {
+		return false
+	}
+	repo := method.RepoPrefix
+	for _, node := range r.cachedFindNodesByNameInRepo(recv, repo) {
+		if node != nil && node.Kind == graph.KindInterface && node.Name == recv {
+			return true
+		}
+	}
+	return false
 }
 
 // heuristicPHPDispatchEdges returns resolved PHP member calls in the scoped

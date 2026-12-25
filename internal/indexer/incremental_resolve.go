@@ -570,6 +570,48 @@ func isShadowedOverrideDispatchFanout(e *graph.Edge, confirmed map[confirmedCall
 	return ok
 }
 
+// overrideFanoutBesideBoundCall reports an unconfirmed override fan-out that
+// shares a call with a resolved bind of the same method and property path.
+// A deletion reparse can restore those siblings after the surviving bind has
+// lost semantic confirmation. The siblings must not poison the plain reuse
+// key, or the next save drops the bind. A line with two calls of that name
+// keeps the fan-out, and a fan-out whose property path differs stays visible
+// so an untyped call on the same line still re-resolves.
+func overrideFanoutBesideBoundCall(e *graph.Edge, outs []*graph.Edge, nodesByID map[string]*graph.Node, src []byte) bool {
+	if e == nil || e.Kind != graph.EdgeCalls || e.Line <= 0 || e.Meta == nil {
+		return false
+	}
+	if e.Meta["dispatch"] != "override" || isSemanticConfirmedCall(e) {
+		return false
+	}
+	name := lineReuseName(e, nodesByID[e.To])
+	path := stringMeta(e.Meta, "php_property_path")
+	if name == "" || path == "" {
+		return false
+	}
+	if src != nil && sourceMethodCallCount(src, e.Line, name) != 1 {
+		return false
+	}
+	for _, other := range outs {
+		if other == nil || other == e || other.Kind != graph.EdgeCalls || other.From != e.From || other.Line != e.Line {
+			continue
+		}
+		if graph.IsUnresolvedTarget(other.To) {
+			continue
+		}
+		if other.Meta != nil && other.Meta["dispatch"] == "override" && !isSemanticConfirmedCall(other) {
+			continue
+		}
+		if lineReuseName(other, nodesByID[other.To]) != name {
+			continue
+		}
+		if other.Meta != nil && stringMeta(other.Meta, "php_property_path") == path {
+			return true
+		}
+	}
+	return false
+}
+
 func sourceMethodCallCount(src []byte, line int, name string) int {
 	text := sourceLine(src, line)
 	if text == "" || name == "" {
@@ -711,7 +753,7 @@ func captureIncrementalStateSrc(g graph.Store, graphPath string, src []byte) (re
 				poisonUnresolvedJSReuseEdge(reuse, e)
 				continue
 			}
-			if !reuseKeyClaimant(e) || isShadowedOverrideDispatchFanout(e, confirmed, targets) {
+			if !reuseKeyClaimant(e) || isShadowedOverrideDispatchFanout(e, confirmed, targets) || overrideFanoutBesideBoundCall(e, byNode[n.ID], targets, src) {
 				continue
 			}
 			tgt := targets[e.To]

@@ -924,3 +924,52 @@ class Runner {
 	require.Equal(t, callEdgesOnLine(clean, runID, line), callEdgesOnLine(store, runID, line),
 		"a line with two note calls must keep the same edges, speculative fan-out included, as a fresh index")
 }
+
+// TestDeletionImporterRestoresInterfaceCallFanout covers a confirmed
+// interface call whose override siblings a fresh index still records.
+// Re-reading the importer must not keep only the bound interface method.
+func TestDeletionImporterRestoresInterfaceCallFanout(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	builderIsolateGit(t)
+	repo := builderTempDir(t, "php-interface-fanout")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	builderWriteTree(t, repo, map[string]string{
+		"App/Log/Logger.php":     "<?php\nnamespace App\\Log;\ninterface Logger { public function flush(): void; }\n",
+		"App/Log/FileLogger.php": "<?php\nnamespace App\\Log;\nclass FileLogger implements Logger { public function flush(): void {} }\n",
+		"App/Log/NullLogger.php": "<?php\nnamespace App\\Log;\nclass NullLogger implements Logger { public function flush(): void {} }\n",
+		"App/Util/Helper.php":    "<?php\nnamespace App\\Util;\nclass Helper { public function tidy(string $text): string { return trim($text); } }\n",
+		"App/Run/Runner.php": `<?php
+namespace App\Run;
+use App\Log\Logger;
+use App\Util\Helper;
+class Runner {
+    /** @var Logger */
+    protected $log;
+    private Helper $helper;
+    public function __construct(Logger $log, Helper $helper) { $this->log = $log; $this->helper = $helper; }
+    public function run(): void {
+        $this->log->flush();
+        $this->helper->tidy("x");
+    }
+}
+`,
+	})
+	store := builderOpenStore(t, "php-interface-fanout")
+	idx := newPHPDeletionTestIndexer(t, store)
+	_, err := idx.Index(repo)
+	require.NoError(t, err)
+
+	require.NoError(t, os.Remove(filepath.Join(repo, "App/Util/Helper.php")))
+	_, err = idx.IncrementalReindexPaths(repo, []string{"App/Util/Helper.php"})
+	require.NoError(t, err)
+
+	clean := builderOpenStore(t, "php-interface-fanout-clean")
+	cleanIdx := newPHPDeletionTestIndexer(t, clean)
+	_, err = cleanIdx.Index(repo)
+	require.NoError(t, err)
+
+	runID := builderRepoPrefix + "/App/Run/Runner.php::Runner.run"
+	line := sourceLineNumber(t, repo, "App/Run/Runner.php", `$this->log->flush();`)
+	require.Equal(t, callEdgesOnLine(clean, runID, line), callEdgesOnLine(store, runID, line),
+		"a confirmed interface call must keep the same override edges a fresh index records")
+}
