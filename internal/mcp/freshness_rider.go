@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1281,8 +1282,12 @@ type diffContextTrimHint struct {
 	orderSig             string
 	totalSymbols         int
 	resortsToPathOnSplit bool
+	orderedSyms          []diffWindowSymLoc
+	pathOrderedSyms      []diffWindowSymLoc
 	nextOffset           func(kept int) int
 	pathNextOffset       func(kept int) int
+	omittedFiles         func(kept int) int
+	pathOmittedFiles     func(kept int) int
 }
 
 func withDiffContextTrimHint(ctx context.Context) context.Context {
@@ -1316,12 +1321,7 @@ func fitDiffContextFreshnessJSON(ctx context.Context, fields map[string]any, req
 	hint := diffContextTrimHintFromContext(ctx)
 	useHint := hint != nil && hint.populated && hint.nextOffset != nil
 
-	offset, cursorSig := decodeTaggedCursor(req.GetString("cursor", ""))
-	if !useHint && cursorSig == "" {
-		if nextStr, _ := fields["next_cursor"].(string); nextStr != "" {
-			_, cursorSig = decodeTaggedCursor(nextStr)
-		}
-	}
+	var cursorSig string
 	intField := func(key string) (int, bool) {
 		switch v := fields[key].(type) {
 		case float64:
@@ -1332,8 +1332,20 @@ func fitDiffContextFreshnessJSON(ctx context.Context, fields map[string]any, req
 			return 0, false
 		}
 	}
-	totalSymbols, _ := intField("total_symbols")
-	origOmitted, hasOmittedFiles := intField("omitted_files")
+	totalSymbols, hasTotal := intField("total_symbols")
+	_, hasOmittedFiles := intField("omitted_files")
+
+	// Without a handler context hint, only a complete single-page diff starting
+	// at offset 0 carries enough information to derive global round-robin slots
+	// and unseen-file counts accurately. Refuse to trim partial/offset pages
+	// instead of interleaving page-locally.
+	if !useHint {
+		nextCursor, _ := fields["next_cursor"].(string)
+		truncated, _ := fields["truncated"].(bool)
+		if req.GetString("cursor", "") != "" || nextCursor != "" || truncated || !hasTotal || totalSymbols <= 0 {
+			return nil, false
+		}
+	}
 
 	// Build symbol-stripped copy of file groups first (only if groups carry symbols).
 	type fileEntry struct {
@@ -1371,48 +1383,60 @@ func fitDiffContextFreshnessJSON(ctx context.Context, fields map[string]any, req
 	if pageSyms == 0 {
 		return nil, false
 	}
+	if !useHint && pageSyms != totalSymbols {
+		return nil, false
+	}
 
-	var nextOffsetForKept func(int) int
+	var (
+		orderedSyms         []diffWindowSymLoc
+		nextOffsetForKept   func(int) int
+		omittedFilesForKept func(int) int
+	)
 	resortsToPathOnSplit := false
 	if useHint {
 		cursorSig = hint.orderSig
 		totalSymbols = hint.totalSymbols
+		orderedSyms = hint.orderedSyms
 		nextOffsetForKept = hint.nextOffset
-		resortsToPathOnSplit = hint.resortsToPathOnSplit && hint.pathNextOffset != nil
+		omittedFilesForKept = hint.omittedFiles
+		if len(orderedSyms) != pageSyms || (hasOmittedFiles && omittedFilesForKept == nil) {
+			return nil, false
+		}
+		resortsToPathOnSplit = hint.resortsToPathOnSplit
 	} else {
-		if totalSymbols < offset+pageSyms {
-			totalSymbols = offset + pageSyms
+		// Standalone complete single-page JSON fallback (no handler context
+		// hint, offset == 0, pageSyms == totalSymbols): keep risk order ("r2:")
+		// when complete, matching handleDiffContext's upfrontComplete
+		// condition, or switch to canonical file_path order ("p2:") otherwise.
+		mode := diffCursorModePath
+		if complete, ok := fields["complete"].(bool); ok && complete {
+			mode = diffCursorModeRisk
+		} else {
+			slices.SortFunc(entries, func(a, b fileEntry) int {
+				ap, _ := a.group["file_path"].(string)
+				bp, _ := b.group["file_path"].(string)
+				return strings.Compare(ap, bp)
+			})
 		}
-		if cursorSig == "" && offset == 0 && pageSyms == totalSymbols {
-			// Standalone wire-JSON fallback (no handler context hint): keep
-			// risk order ("r:") when complete, matching handleDiffContext's
-			// upfrontComplete condition, or switch to canonical file_path order
-			// ("p:") otherwise.
-			mode := diffCursorModePath
-			if complete, ok := fields["complete"].(bool); ok && complete {
-				mode = diffCursorModeRisk
-			} else {
-				slices.SortFunc(entries, func(a, b fileEntry) int {
-					ap, _ := a.group["file_path"].(string)
-					bp, _ := b.group["file_path"].(string)
-					return strings.Compare(ap, bp)
-				})
-			}
-			fpGroups := make([]diffFingerprintGroup, len(entries))
-			for i, e := range entries {
-				fp, _ := e.group["file_path"].(string)
-				ids := make([]string, 0, len(e.syms))
-				for _, sItem := range e.syms {
-					if sm, ok := sItem.(map[string]any); ok {
-						id, _ := sm["id"].(string)
-						ids = append(ids, id)
-					}
+		fpGroups := make([]diffFingerprintGroup, len(entries))
+		for i, e := range entries {
+			fp, _ := e.group["file_path"].(string)
+			ids := make([]string, 0, len(e.syms))
+			for _, sItem := range e.syms {
+				if sm, ok := sItem.(map[string]any); ok {
+					id, _ := sm["id"].(string)
+					ids = append(ids, id)
 				}
-				fpGroups[i] = diffFingerprintGroup{filePath: fp, ids: ids}
 			}
-			cursorSig = diffGroupsFingerprint(mode, fpGroups)
+			fpGroups[i] = diffFingerprintGroup{filePath: fp, ids: ids}
 		}
-		nextOffsetForKept = func(keep int) int { return offset + keep }
+		cursorSig = diffGroupsFingerprint(mode, fpGroups)
+		orderedSyms = make([]diffWindowSymLoc, 0, pageSyms)
+		count := func(i int) int { return len(entries[i].syms) }
+		walkDiffRounds(0, len(entries), count, func(i, _ int) {
+			orderedSyms = append(orderedSyms, diffWindowSymLoc{groupPos: i, upfrontOffset: len(orderedSyms)})
+		})
+		nextOffsetForKept = func(keep int) int { return keep }
 	}
 
 	buildCandidate := func(keep int) ([]byte, bool) {
@@ -1422,23 +1446,39 @@ func fitDiffContextFreshnessJSON(ctx context.Context, fields map[string]any, req
 		}
 		cand[budgetTruncatedKey] = true
 		outFiles := make([]any, 0, len(entries))
-		rem := keep
-		for _, e := range entries {
-			if rem <= 0 {
-				break
+		if keep > 0 {
+			counts := make([]int, len(entries))
+			limit := min(keep, len(orderedSyms))
+			for _, loc := range orderedSyms[:limit] {
+				if loc.groupPos >= 0 && loc.groupPos < len(counts) {
+					counts[loc.groupPos]++
+				}
 			}
-			take := min(len(e.syms), rem)
-			if take == 0 {
-				continue
+			for i, e := range entries {
+				take := min(len(e.syms), counts[i])
+				if take == 0 {
+					continue
+				}
+				g := maps.Clone(e.group)
+				g["symbols"] = e.syms[:take]
+				outFiles = append(outFiles, g)
 			}
-			g := maps.Clone(e.group)
-			g["symbols"] = e.syms[:take]
-			outFiles = append(outFiles, g)
-			rem -= take
 		}
 		cand["files"] = outFiles
 		if hasOmittedFiles {
-			cand["omitted_files"] = max(0, origOmitted+(len(entries)-len(outFiles)))
+			if omittedFilesForKept != nil {
+				cand["omitted_files"] = max(0, omittedFilesForKept(keep))
+			} else {
+				// Standalone complete single-page fallback: every non-empty
+				// file not in outFiles has its first slot at or after keep.
+				nonEmpty := 0
+				for _, e := range entries {
+					if len(e.syms) > 0 {
+						nonEmpty++
+					}
+				}
+				cand["omitted_files"] = max(0, nonEmpty-len(outFiles))
+			}
 		}
 		nextOff := nextOffsetForKept(keep)
 		truncated := nextOff < totalSymbols
@@ -1466,7 +1506,12 @@ func fitDiffContextFreshnessJSON(ctx context.Context, fields map[string]any, req
 			bp, _ := b.group["file_path"].(string)
 			return strings.Compare(ap, bp)
 		})
+		if hint.pathNextOffset == nil || hint.pathOmittedFiles == nil || len(hint.pathOrderedSyms) != pageSyms {
+			return nil, false
+		}
 		nextOffsetForKept = hint.pathNextOffset
+		omittedFilesForKept = hint.pathOmittedFiles
+		orderedSyms = hint.pathOrderedSyms
 	}
 	// Binary-search the largest symbol prefix [0..pageSyms-1] that fits.
 	lo, hi := 0, pageSyms-1
@@ -1629,12 +1674,14 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 		// Never generically discard committed v:2 search_symbols rows; diff_context trims
 		// trailing symbols cleanly with an adjusted cursor before falling back.
 		if isCommittedSymbolPage(req, fields) {
-			return mcp.NewToolResultError("freshness exceeds max_bytes")
+			encoded, _ := json.Marshal(fields)
+			return responseBudgetError(len(encoded), budget)
 		}
 		if req.Params.Name == "diff_context" {
 			if encoded, ok := fitDiffContextFreshnessJSON(ctx, fields, req, budget); ok {
 				return rebuildTextResult(res, string(encoded))
 			}
+			return mcp.NewToolResultError("freshness exceeds max_bytes")
 		} else if key := offsetCursorListKey(ctx, req); key != "" {
 			// Step 2: offset-paginated tools reuse the unified prefix fitter so next_cursor stays exact.
 			reserve := tokenBudgetDecorationReserve(req)
@@ -1653,21 +1700,29 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 		if wrapped, ok := fitWrappedTextJSON(fields, budget); ok {
 			return rebuildTextResult(res, string(wrapped))
 		}
-		// Step 4: indivisible scalar fallback keeping compact freshness metadata.
+		// Step 4: drop the largest values, keeping small answer fields such as
+		// a verdict or a count next to the compact freshness metadata.
+		if !hasCursorPaging(ctx, req, fields) {
+			if encoded, ok := dropLargestFields(fields, budget); ok {
+				return rebuildTextResult(res, string(encoded))
+			}
+		}
+		// Step 5: indivisible scalar fallback keeping compact freshness metadata.
 		minimal := map[string]any{"freshness": maps.Clone(rider), budgetTruncatedKey: true}
 		minimalRider := minimal["freshness"].(map[string]any)
 		delete(minimalRider, "pending_files")
-		if encoded, err := json.Marshal(minimal); err == nil && len(encoded) <= budget {
+		encoded, err := json.Marshal(minimal)
+		if err == nil && len(encoded) <= budget {
 			return rebuildTextResult(res, string(encoded))
 		}
-		return mcp.NewToolResultError("freshness exceeds max_bytes")
+		return responseBudgetError(len(encoded), budget)
 	}
 	if strings.HasPrefix(body, wire.Tag) {
-		trimmed, _ := trimGCXBytes([]byte(body), budget)
+		trimmed := trimGCXSections([]byte(body), budget, true)
 		if len(trimmed) <= budget {
 			return rebuildTextResult(res, string(trimmed))
 		}
-		return mcp.NewToolResultError("freshness exceeds max_bytes")
+		return responseBudgetError(len(trimmed), budget)
 	}
 	isTextRead := strings.EqualFold(req.GetString("format", ""), "text") || textLineMode || tb.textLineMode
 	var riderPrefix, rest string
@@ -1725,7 +1780,87 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 	if len(firstLine) <= budget {
 		return mcp.NewToolResultError(firstLine)
 	}
-	return mcp.NewToolResultError("freshness exceeds max_bytes")
+	return responseBudgetError(len(body), budget)
+}
+
+// responseBudgetError refuses a reply that no trim can bring under the cap,
+// naming the size that would work.
+func responseBudgetError(needed, budget int) *mcp.CallToolResult {
+	return mcp.NewToolResultError(fmt.Sprintf(
+		"response does not fit the output budget of %d bytes; retry with max_bytes of at least %d, or 0 for no limit", budget, needed))
+}
+
+// keptWhenDroppingFields are the fields dropLargestFields never removes: the
+// answer's verdict, the flags whose absence reads as "false", and the offset
+// paging fields, which must describe the rows actually sent.
+var keptWhenDroppingFields = map[string]bool{
+	"freshness": true, budgetTruncatedKey: true,
+	"risk": true, "verdict": true, "total_affected": true,
+	"complete": true, "truncated": true, "lower_bound": true,
+	"unverified_parameter_type": true, "unresolved_dispatch": true,
+	"by_depth_offset": true, "by_depth_returned": true, "by_depth_truncated": true,
+}
+
+// hasCursorPaging reports whether a reply continues through next_cursor. Its
+// cursor points past the page, so the page's rows may only be cut by a fitter
+// that also moves the cursor.
+func hasCursorPaging(ctx context.Context, req mcp.CallToolRequest, fields map[string]any) bool {
+	_, hasNext := fields["next_cursor"]
+	return hasNext || req.Params.Name == "diff_context" || offsetCursorListKey(ctx, req) != ""
+}
+
+// dropLargestFields removes the largest top-level values until the object
+// fits, and lists what it removed in _omitted_fields. It gives up when only
+// keptWhenDroppingFields are left. Not for cursor-paged replies.
+func dropLargestFields(fields map[string]any, budget int) ([]byte, bool) {
+	type field struct {
+		key  string
+		size int
+	}
+	kept := maps.Clone(fields)
+	kept[budgetTruncatedKey] = true
+	var droppable []field
+	for key, value := range kept {
+		if keptWhenDroppingFields[key] {
+			continue
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return nil, false
+		}
+		droppable = append(droppable, field{key, len(encoded)})
+	}
+	slices.SortFunc(droppable, func(a, b field) int {
+		return cmp.Or(cmp.Compare(b.size, a.size), strings.Compare(a.key, b.key))
+	})
+	encoded, err := json.Marshal(kept)
+	if err != nil {
+		return nil, false
+	}
+	// remaining excludes what _omitted_fields adds, so it never overstates.
+	remaining := len(encoded)
+	omitted := make([]string, 0, len(droppable))
+	for _, f := range droppable {
+		delete(kept, f.key)
+		remaining -= len(f.key) + f.size + len(`"":,`)
+		omitted = append(omitted, f.key)
+		if f.key == "by_depth" {
+			// None of the page's rows are sent: continue from the same offset.
+			if _, paged := kept["by_depth_offset"]; !paged {
+				kept["by_depth_offset"] = 0
+			}
+			kept["by_depth_returned"] = 0
+			kept["by_depth_truncated"] = true
+		}
+		if remaining > budget {
+			continue
+		}
+		kept["_omitted_fields"] = omitted
+		if encoded, err := json.Marshal(kept); err == nil && len(encoded) <= budget {
+			return encoded, true
+		}
+	}
+	return nil, false
 }
 
 func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp.CallToolRequest, freshness requestFreshness) *mcp.CallToolResult {
@@ -1866,6 +2001,8 @@ func attachMutationTierState(payload map[string]any, tiers indexer.MutationTierS
 		}
 		if tiers.Failed {
 			state = "failed"
+		} else if tiers.Superseded {
+			state = "superseded"
 		} else if name == "derived" && tiers.Partial {
 			state = "partial"
 		}

@@ -47,10 +47,10 @@ func TestSearchTextFindsNewTrigramOnFirstLocalACKBeforeBasePublication(t *testin
 	_, err = idx.Index(root)
 	require.NoError(t, err)
 	for range 4 {
-		require.Len(t, idx.GrepText("func "+oldName+"(", 10), 1)
+		require.Len(t, idx.GrepText(t.Context(), "func "+oldName+"(", 10), 1)
 	}
 	require.NoError(t, os.WriteFile(path, updated, 0o600))
-	require.Empty(t, idx.GrepText("func "+newName+"(", 10), "unannounced new trigram must be absent: a streaming fallback cannot establish this native-cache control")
+	require.Empty(t, idx.GrepText(t.Context(), "func "+newName+"(", 10), "unannounced new trigram must be absent: a streaming fallback cannot establish this native-cache control")
 	require.NoError(t, os.WriteFile(path, original, 0o600))
 	require.NoError(t, os.Chtimes(path, stamp.ModTime(), stamp.ModTime()))
 	server := NewServer(query.NewEngine(store), store, idx, nil, zap.NewNop(), nil, MultiRepoOptions{EditAckMode: config.EditAckLocal})

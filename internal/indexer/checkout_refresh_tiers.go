@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"time"
@@ -60,7 +61,8 @@ func stampCheckoutPublicationTiers(ticket *MutationTicket, err error, derivedOwe
 	}
 	at := time.Now()
 	if err != nil {
-		state.Failed = true
+		state.Superseded = errors.Is(err, ErrCheckoutRefreshSuperseded)
+		state.Failed = !state.Superseded
 		state.failedAt = at
 		return
 	}

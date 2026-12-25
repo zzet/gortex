@@ -129,9 +129,15 @@ remain protected against that rebind.
 The skipped entry does not replace the owner's workspace, excludes, gitignore
 root, or catalog graph. For an already configured path, CLI `--name`, MCP `name`
 and control `Track` refuse a different name rather than accepting a rename that
-would disappear on restart. Set `name:` in the global config and run
-`gortex daemon reload`. Tracking a configured but unloaded root without a name
-keeps its configured name.
+would disappear on restart. A skipped entry is not loaded yet: set a unique
+`name:` for it in the global config and run `gortex daemon reload`. Do not change
+the `name:` of a checkout that is loaded, because its graph, notes and memories
+are stored under the old name, and after a restart requests about it can fail. If
+that has happened, set the old name again and restart. To give such a checkout
+another name, run `gortex untrack <path> --confirm`, then
+`gortex track --name <name> <path>`. This indexes it again; notes and memories
+are not deleted, but are only found under the old name. Tracking a configured
+but unloaded root without a name keeps its configured name.
 
 Collisions use the `prefix_collision` code across control, MCP and probe
 responses, with the prefix, owner path and captured owner state. A missing
@@ -312,6 +318,7 @@ Environment variables:
 - `GORTEX_SAVINGS_FLUSH_INTERVAL` — how long the token-savings ledger buffers observations before committing them to the sidecar database. Default `60s` in the daemon (`5s` in a one-shot `gortex mcp`); any Go duration string (e.g. `200ms`); `0` commits every observation on its own. An explicit value is never overridden. See [When new events show up](savings.md#when-new-events-show-up).
 - `GORTEX_TRIGRAM_MAX_MB` — ceiling on the summed estimated heap of every live trigram searcher (default `256`; `0` disables the byte ceiling). The trigram index is the in-memory literal-search structure behind `search_text` / `find_declaration`, built lazily per repo on first use. A count cap alone does not bound it — three indexes of an arbitrarily large repo is still arbitrarily large — so this is the rule that makes the worst case a number. `gortex daemon status` prints a `trigram` line with the live count, current heap and the active budget.
 - `GORTEX_EDIT_DELTA_CACHE_MAX_MB` — total byte ceiling across all edit-delta per-stack caches (projection, prior-view, below-rows, provides, callee parameter index, dependency contracts, contract registry, and Go file inventory; default `512` MiB). Each stack's `BaseProjectionCache` ceiling is uniformly half the total budget (`limit / 2`) across all positive values so sibling caches and at least two active worktrees stay warm concurrently without ping-pong eviction. Interactive edits evict the stack's own least-recently-used entries when a per-stack or edge sub-cap is reached, while speculative background pre-warming never evicts cached entries. When positive, `ChainLayerRows` retains its independent 64-layer / 300k-row (~150 MiB/store) cap; setting `GORTEX_EDIT_DELTA_CACHE_MAX_MB <= 0` disables all edit-delta stack caching including `ChainLayerRows`, prior-fingerprint, and Go ownership lookup caches, as well as background stack pre-warming.
+- `GORTEX_SQLITE_EDGE_TEXTS_MB` — memory limit for the node IDs and file paths of graph edges that the daemon keeps in memory (default `64`; `0` keeps none). The store writes each of these texts once and its edges as numbers, so a read that finds them in memory does not look them up on disk. The default holds about 1.3 million texts. A larger graph still answers every query the same way: the texts over the limit are read from the store. They are loaded in the background once queries ask for enough of them.
 - `GORTEX_TRIGRAM_MAX_LIVE` — how many repos may hold a built trigram index at once (default `3`). `0` means never build one: every text search then streams over the repo's known file list, holding no index state at the cost of scan latency. Binary files are excluded from the index and from literal search regardless of these settings.
 - `GORTEX_TRIGRAM_IDLE_TTL` — how long an unused trigram index is kept before it is dropped (default `10m`, any Go duration string). A repo being actively grepped re-touches its entry on every query, so the TTL only reclaims repos that have gone quiet.
 - `GORTEX_WATCHER_STARTUP_BARRIER_TIMEOUT` — how long a repository watcher waits at startup for its native backend to become ready (and, on macOS, for FSEvents to hand back its handshake marker proving the stream is live and ordered). Default is a flat `5s` at startup regardless of repository count so a degraded repository never stretches daemon startup; any positive Go duration string overrides it verbatim. On timeout the watcher falls back to the adaptive poller, surfaces the fallback in `gortex daemon status` and `/v1/health`, and retries promoting back to the live watcher in the background with jittered exponential backoff and an adaptive promotion budget scaled by promotion concurrency and repository file count (up to `30s`).
@@ -388,8 +395,11 @@ through the build gate, for every one at startup — most of them never read. So
 automatic checkout the startup inventory sees keeps only its catalog row until a
 session or query selects it; the first selection wakes its coordinator, and the
 retry that follows finds the composed view built. A worktree already being served
-is answered from its persisted route after a restart, with no coordinator until it
-is selected again. A `git worktree add` performed
+is answered from its persisted route after a restart. The first question in it
+once warmup has completed starts its coordinator in the background, which picks
+up what was saved while nothing watched the worktree, so an answer can miss such
+a save until that build is done; a `search_text` needs the coordinator, starts it
+at any time and waits up to five seconds for it. A `git worktree add` performed
 while the daemon is running is built eagerly on discovery by default — set
 `views.lazy_worktree_activation: true` (or `GORTEX_WORKTREE_LAZY_ACTIVATION=1`,
 which overrides the file either way) to defer those too, for worktree-heavy trees
@@ -428,8 +438,8 @@ The [ref-view and checkout byte limits](configuration.md#views) use indexed
 payload estimates, not source sizes. Ref views default to **24 GiB per graph**.
 Unrouted checkout layers share **2 GiB across all checkouts**; a physical
 generation shared by several worktrees counts once. [Review custom limits
-on upgrade](upgrade-v0.64.15.md#retained-cache-byte-limits): indexed size was
-about 58 times the source size in one sample. When row counts are unavailable
+on upgrade](upgrade-v0.64.15.md#retained-cache-byte-limits): the indexed size is
+often tens of times the source size. When row counts are unavailable
 (for example, while seeding or with `GORTEX_SQLITE_ROW_COUNTERS=0`), only
 count and age limits apply. There is no source-size fallback.
 
@@ -474,7 +484,11 @@ after a start (or the shortest configured interval, if that is shorter).
 `idle_checkout_days`, in that order; `0` disables the release either way.
 
 Persisting last use adds a table to the store. A store opened by this version
-cannot be opened by an older one; to downgrade, delete the store and re-index.
+cannot be opened by an older one. Before the daemon upgrades a store, it writes a
+copy to `<store>.v<old version>.backup` if the disk has room for it, and keeps
+that copy for 14 days. To go back, stop the daemon, delete the store with its
+`-wal` and `-shm` files, and give the copy the name of the store. Without a copy,
+delete the store and index again.
 
 Each is "unset" at zero (or at an unparseable duration, which is logged) and
 takes the shipped bound; a cap of zero would evict a generation the moment it
@@ -589,6 +603,13 @@ job starts. An ordinary read in a worktree
 whose analysis is waiting does not block: it answers from the worktree's last
 published contract analysis, with `contract_analysis.state` `building` and
 reason `contract_analysis_pending`, or reports that there is no attachment yet.
+
+`explain_change_impact` also has a time limit of its own. When it runs out
+before the contract section is done, the answer is marked `truncated`, and
+`contract_analysis`, if it was consulted, has `state` `incomplete` and reason
+`deadline_exceeded`. A call that requires the contracts capability is refused
+instead, with `required_capability_incomplete` and the same reason; it can be
+retried.
 
 ```yaml
 # the daemon's own config file

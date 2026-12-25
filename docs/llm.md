@@ -189,6 +189,7 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `cheapaimodel` | `https://api.cheapaimodel.ai/v1` | `deepseek-v4-1-flash` | `CHEAPAIMODEL_API_KEY` | `frontier` |
 | `cheaperinference` | `https://api.cheaperinference.com/v1` | `gpt-5.4-mini` | `CHEAPER_INFERENCE_API_KEY` | `frontier` |
 | `cloudgpu` | `https://cloudgpu.app/v1` | `deepseek-v4.1-flash` | `CLOUDGPU_API_KEY` | `frontier` |
+| `flatkey` | `https://router.flatkey.ai/v1` | `deepseek-v4-1-flash-1214` | `FLATKEY_API_KEY` | `frontier` |
 | `fluence` | `https://api.fluence.cloud/v1` | `openai/gpt-4.1-mini` | `FLUENCE_API_KEY` | `frontier` |
 | `hopscotch` | `https://api.hopscotchlabs.ai/v1` | `anthropic/claude-haiku-5-5` | `HOPSCOTCH_API_KEY` | `frontier` |
 | `impact-relay` | `https://api.impact-relay.com/v1` | `deepseek-v4.1-flash-free` | `IMPACT_RELAY_API_KEY` | `frontier` |
@@ -196,6 +197,7 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `kunavo` | `https://api.kunavo.com/v1` | `claude-haiku-4-5` | `KUNAVO_API_KEY` | `frontier` |
 | `llm-buzz` | `https://api.llm.buzz/api/v1` | `openai/gpt-5.4-mini` | `LLM_BUZZ_API_KEY` | `frontier` |
 | `llmtr` | `https://llmtr.com/v1` | `qwen/qwen3.8-flash` | `LLMTR_API_KEY` | `frontier` |
+| `martllm` | `https://api.martllm.com/v1` | `deepseek/deepseek-v4-flash` | `MARTLLM_API_KEY` | `frontier` |
 | `morse` | `https://inference.trymorse.ai/v1` | `deepseek-ai/deepseek-v4.1-flash-uncensored` | `MORSE_API_KEY` | `frontier` |
 | `notholy` | `https://api.notholy.com/v1` | `notholy-vector-1214` | `NOTHOLY_API_KEY` | `frontier` |
 | `opendesign-router` | `https://amr-link.open-design.ai/v1` | `deepseek-v4.1-flash` | `OPENDESIGN_ROUTER_API_KEY` | `frontier` |
@@ -205,7 +207,6 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 | `scrokroad` | `https://api.scrokroad.com/v1` | `deepseek-v4.1-flash-uncensored` | `SCROKROAD_API_KEY` | `frontier` |
 | `standardcompute` | `https://api.stdcmpt.com/v1` (US: `https://us.stdcmpt.com/v1`) | `deepseek/deepseek-v4-flash` | `STANDARDCOMPUTE_API_KEY` | `frontier` |
 | `teamorouter` | `https://api.teamorouter.com/v1` | `deepseek-v4-flash` | `TEAMOROUTER_API_KEY` | `frontier` |
-| `uberllm` | `https://api.uberllm.dev/v1` | `deepseek/deepseek-v4-flash` | `UBERLLM_API_KEY` | `frontier` |
 | `worldrouter` | `https://inference-api.worldrouter.ai/v1` | `claude-sonnet-4-6:value-lite` | `WORLDROUTER_API_KEY` | `frontier` |
 | `xindu` | `https://xindu.xyz/v1` | `gpt-6.1-sol` | `XINDU_API_KEY` | `frontier` |
 
@@ -224,7 +225,7 @@ The `hopscotch` preset uses `schema_mode: prompt` for the same reason: with `jso
 
 Hopscotch also serves embeddings through the same base URL and key. Pass `--embeddings-url https://api.hopscotchlabs.ai/v1 --embeddings-model cohere/embed-english-v3.0` (or set `embedding.provider: api` with that `api_url` and `api_model`) and put the Hopscotch key in `GORTEX_EMBEDDINGS_API_KEY`. Embedding model ids are the ones in `GET /v1/models` whose `uniblock.endpoint_families` includes `embeddings`.
 
-The `cheapaimodel`, `impact-relay`, `notholy`, `scrokroad` and `teamorouter` presets also send `reasoning_effort: none`: their default models reason by default, and the reasoning can use up the small output budget of the `assist` passes before any JSON is written. Kimi models accept `none` too. GLM models always reason: with `none` they returned HTTP 400 or an empty answer, and with the default effort they used up the 192-token expand budget, so they are not a good fit for `assist`.
+The `cheapaimodel`, `flatkey`, `impact-relay`, `notholy`, `scrokroad` and `teamorouter` presets also send `reasoning_effort: none`: their default models reason by default, and the reasoning can use up the small output budget of the `assist` passes before any JSON is written. Kimi models accept `none` too. GLM models always reason: with `none` they returned HTTP 400 or an empty answer, and with the default effort they used up the 192-token expand budget, so they are not a good fit for `assist`.
 
 When `llm.provider` names `X`, gortex resolves it in this order: a true built-in provider `X` → your custom provider `X` (global `providers.json`, the opt-in repo-local one, or inline `llm.custom.X`) → the preset `X`. Your own entry always wins over a same-named preset, as a whole — no preset field leaks into it. `GORTEX_LLM_MODEL` / `GORTEX_LLM_EFFORT` apply on top of whichever entry is resolved.
 

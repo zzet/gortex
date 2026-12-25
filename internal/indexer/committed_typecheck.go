@@ -306,13 +306,15 @@ func treeHoldsGoFilesUnder(ctx context.Context, root, treeOID, dir string) (bool
 
 // copiedCorpusTypes is what a dedicated base copied from the corpus carries
 // of the type checker's rows: complete when the corpus's whole-repository
-// enrichment finished at the base's commit, and incomplete otherwise.
+// enrichment finished at the base's commit and none is owed since, and
+// incomplete otherwise.
 func (b *SparseGenerationBuilder) copiedCorpusTypes(repoPrefix, commit string) committedTypesCarried {
 	if b.Semantic == nil || b.Store == nil {
 		return committedTypesCarried{set: true, reason: "no semantic enrichment manager is installed"}
 	}
 	current, persisted := b.Semantic.RepoEnrichmentMarkerState(b.Store, repoPrefix, commit)
-	if current && persisted {
+	work, _ := graph.FindRepoWork(b.Store.RepoWork(repoPrefix), graph.RepoWorkDeferredPasses)
+	if current && persisted && !work.HasPass(graph.DeferredPassEnrich) {
 		return committedTypesCarried{set: true, complete: true}
 	}
 	return committedTypesCarried{set: true,

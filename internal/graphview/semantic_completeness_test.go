@@ -62,3 +62,71 @@ func TestSemanticCompletenessFollowsTheOrdinaryRule(t *testing.T) {
 		}
 	})
 }
+
+// TestSemanticCompletenessAfterALaterPass pins which incomplete layers stop
+// counting once complete layers above cover their files: one owed to the
+// follow-up, and one whose Go pass failed. Any other reason lasts.
+func TestSemanticCompletenessAfterALaterPass(t *testing.T) {
+	type layer struct {
+		reason string // empty: complete
+		files  []string
+	}
+	both := []string{stackEditFile, stackKeepFile}
+	for _, tc := range []struct {
+		name   string
+		layers []layer
+		want   CapabilityState
+	}{
+		{"failed, nothing above", []layer{{ReasonGoTypecheckFailed, both}}, StateIncomplete},
+		{"failed, one file checked again", []layer{{ReasonGoTypecheckFailed, both}, {"", both[:1]}}, StateIncomplete},
+		{"failed, both files checked again", []layer{{ReasonGoTypecheckFailed, both}, {"", both[:1]}, {"", both[1:]}}, StateComplete},
+		{"failed again above", []layer{{ReasonGoTypecheckFailed, both}, {ReasonGoTypecheckFailed, both}}, StateIncomplete},
+		{"failed above the pass", []layer{{"", both}, {ReasonGoTypecheckFailed, both}}, StateIncomplete},
+		{"owed, then failed, then checked", []layer{{ReasonDeferredToFollowup, both}, {ReasonGoTypecheckFailed, both}, {"", both}}, StateComplete},
+		{"another reason", []layer{{"the build ran no type checker's stage", both}, {"", both}}, StateIncomplete},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := openStackStore(t, "semantic-later-pass")
+			ctx := context.Background()
+			var base int64
+			var handles []*store_sqlite.Store
+			for _, l := range tc.layers {
+				id, handle, err := store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
+					OwnerKind: "dedicated_graph", GraphID: testGraphID, LayerID: stackDirtyLayerID,
+					CheckoutID: testCheckoutID, GenerationKind: "dirty", BaseGenerationID: base,
+					TreeOID: "later-pass", CreatedAt: 1000,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var masks []store_sqlite.FileMask
+				for _, file := range l.files {
+					handle.AddNode(stackFileNode(file, 1))
+					masks = append(masks, store_sqlite.FileMask{RepoPrefix: stackRepo, FilePath: file, Mode: store_sqlite.OwnershipReplace})
+				}
+				if err := handle.SetFileMasks(masks); err != nil {
+					t.Fatal(err)
+				}
+				row := store_sqlite.ProducerCompleteness{Producer: string(CapSemantic), State: store_sqlite.ProducerStateComplete, Reason: l.reason}
+				if l.reason != "" {
+					row.State = store_sqlite.ProducerStateIncomplete
+				}
+				if err := handle.SetProducerState(row); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.PublishPayloadGeneration(ctx, id, 1001); err != nil {
+					t.Fatal(err)
+				}
+				base = id
+				handles = append(handles, store.AtGeneration(id))
+			}
+			got, err := newTestMaterializer(store).completeness(handles)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.State(CapSemantic) != tc.want {
+				t.Fatalf("%s = %q, want %q", CapSemantic, got.State(CapSemantic), tc.want)
+			}
+		})
+	}
+}

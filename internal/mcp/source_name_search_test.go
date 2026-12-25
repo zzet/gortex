@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -76,6 +77,71 @@ func TestSourceNameSearchShortCallerDeadline(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, res.IsError, viewResultText(t, res))
 	require.Contains(t, viewResultText(t, res), "main.go::helper")
+}
+
+// In a large repository, parsing every file that may hold a name takes longer
+// than the default wait. Only a deadline the caller asked for ends it, and then
+// the file in which the index knows the name is still parsed.
+func TestSourceNameSearchParsesPastTheDefaultWait(t *testing.T) {
+	// The process-wide idle-heap release would still run when the bubble ends.
+	t.Setenv("GORTEX_DAEMON_MEMRELEASE", "0")
+	reg := parser.NewRegistry()
+	languages.RegisterAll(reg)
+	synctest.Test(t, func(t *testing.T) {
+		srv, root := setupTestServerWithRegistry(t, reg)
+		t.Cleanup(srv.DrainBackground)
+		require.NoError(t, os.WriteFile(filepath.Join(root, "a.go"), []byte("package main\nfunc helperOne() {}\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "b.go"), []byte("package main\n// See helper.\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "other.go"), []byte("package main\nfunc helperTwo() {}\n"), 0o644))
+		extractor, ok := srv.indexer.Registry().GetByLanguage("go")
+		require.True(t, ok)
+		srv.indexer.Registry().Register(&sourceNameCountingExtractor{Extractor: extractor, wait: 2 * freshnessDefaultWait / 3})
+		for _, tc := range []struct {
+			name string
+			ask  func(ctx context.Context, view *requestView, deadline time.Time) context.Context
+		}{
+			{"nothing", nil},
+			{"require_fresh", func(ctx context.Context, view *requestView, deadline time.Time) context.Context {
+				view.freshness = &requestFreshnessOutcome{deadline: deadline}
+				return ctx
+			}},
+			{"wait_deadline", func(ctx context.Context, view *requestView, deadline time.Time) context.Context {
+				view.sourceRequestFreshness = requestFreshness{deadline: deadline, hasDeadline: true}
+				return ctx
+			}},
+			{"require_fresh and require_exact", func(ctx context.Context, view *requestView, deadline time.Time) context.Context {
+				view.sourceRequestFreshness = requestFreshness{requireFresh: true, requireExact: true}
+				return context.WithValue(ctx, freshSymbolDeadlineKey{}, deadline)
+			}},
+		} {
+			view := &requestView{sourceScope: "declarations", viewRoot: root}
+			ctx := withRequestView(t.Context(), view)
+			if tc.ask != nil {
+				ctx = tc.ask(ctx, view, time.Now().Add(freshnessDefaultWait))
+			}
+			req := makeReq("search_symbols", map[string]any{"query": "helper", "format": "json"})
+			res, err := srv.handleSourceSearchSymbols(ctx, req, view, "helper", pathFilterResult{}, ResolvedScope{})
+			require.NoError(t, err, tc.name)
+			text := viewResultText(t, res)
+			if view.sourceRequestFreshness.requireExact {
+				require.True(t, res.IsError, "%s: %s", tc.name, text)
+				require.Contains(t, text, "search_symbols: context deadline exceeded, files parsed: 2;", tc.name)
+				continue
+			}
+			answer := resultJSON(t, res)
+			require.Contains(t, text, "a.go::helperOne", tc.name)
+			require.Contains(t, text, "main.go::helper", tc.name)
+			evidence := answer["source_evidence"].(map[string]any)
+			if tc.ask == nil {
+				require.Contains(t, text, "other.go::helperTwo")
+				require.Equal(t, "complete", evidence["coverage"])
+				continue
+			}
+			require.NotContains(t, text, "other.go::helperTwo", tc.name)
+			require.Equal(t, "partial", evidence["coverage"], tc.name)
+			require.Equal(t, float64(3), evidence["files_parsed"], tc.name)
+		}
+	})
 }
 
 func TestSourceNameSearchCoverage(t *testing.T) {

@@ -451,30 +451,29 @@ func (c *CheckoutCoordinator) setPreferredDirtyParent(generationID int64, why st
 		zap.Int64("generation", generationID), zap.String("why", why))
 }
 
-// restorePreferredDirtyParent gives back the parent a build took when a writer
-// interrupted that build. The route's working-tree slot is empty since the first
-// edit, so without it the next build would start over from the commit. A parent
-// recorded meanwhile wins.
-func (c *CheckoutCoordinator) restorePreferredDirtyParent(ctx context.Context, generationID int64) {
-	if generationID <= 0 || context.Cause(ctx) != errByteMutationHandoff {
-		return
-	}
-	c.compaction.mu.Lock()
-	defer c.compaction.mu.Unlock()
-	if c.compaction.preferred == 0 {
-		c.compaction.preferred = generationID
-	}
-}
-
 // takePreferredDirtyParent returns and forgets the preferred parent. It is
-// tried by exactly one build, unless a writer interrupts that build
-// (restorePreferredDirtyParent).
+// tried by exactly one build that runs to its end (returnDirtyParent).
 func (c *CheckoutCoordinator) takePreferredDirtyParent() int64 {
 	c.compaction.mu.Lock()
 	defer c.compaction.mu.Unlock()
 	preferred := c.compaction.preferred
 	c.compaction.preferred = 0
 	return preferred
+}
+
+// returnDirtyParent gives back what a build took before it was stopped or
+// torn: the preferred parent, unless a newer one was set meanwhile, or the
+// order to build direct. Without the parent the next build would start over
+// with every changed file.
+func (c *CheckoutCoordinator) returnDirtyParent(selection dirtyParentSelection, taken int64) {
+	if selection.Reason == dirtyChainFallbackFoldUnverified {
+		c.compaction.forceDirect.Store(true)
+	}
+	c.compaction.mu.Lock()
+	defer c.compaction.mu.Unlock()
+	if c.compaction.preferred == 0 {
+		c.compaction.preferred = taken
+	}
 }
 
 // selectDirtyParentForSlot is reportDirtyParent honoring the preferred parent:
@@ -496,6 +495,7 @@ func (c *CheckoutCoordinator) selectDirtyParentForSlot(
 	}
 	atBound := route
 	if preferred := c.takePreferredDirtyParent(); preferred > 0 && preferred != route.DirtyGenerationID {
+		out.dirtyParentTaken = preferred
 		alternative := route
 		alternative.DirtyGenerationID = preferred
 		selection := c.reportDirtyParent(ctx, alternative, commitGeneration, sample, out)
@@ -526,6 +526,7 @@ func (c *CheckoutCoordinator) selectDirtyParentForSlot(
 			folded = c.foldChainAtBound(ctx, atBound, commitGeneration)
 		}
 		if folded > 0 {
+			out.dirtyParentTaken = folded
 			alternative := route
 			alternative.DirtyGenerationID = folded
 			if refold := c.reportDirtyParent(ctx, alternative, commitGeneration, sample, out); refold.Parent > 0 {

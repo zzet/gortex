@@ -88,6 +88,7 @@ func (h *HTTPExtractor) detectClientAliasConsumers(
 	lang string,
 	tree *parser.ParseTree,
 	fileConsts *sameFileURLConsts,
+	syntax *jsSyntax,
 ) []Contract {
 	var out []Contract
 	seen := make(map[string]bool) // de-dupe (contractID, line) within the file
@@ -119,7 +120,7 @@ func (h *HTTPExtractor) detectClientAliasConsumers(
 		for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
 			// m[2]:m[3] is the captured argument-list head (everything
 			// from the opening paren to a reasonable bound).
-			if len(m) < 4 || m[2] < 0 {
+			if len(m) < 4 || m[2] < 0 || syntax.inComment(m[2]-1) {
 				continue
 			}
 			args := text[m[2]:m[3]]

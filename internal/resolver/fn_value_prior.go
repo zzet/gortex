@@ -44,6 +44,9 @@ type FnValuePrior struct {
 	// landed, whoever registered them: what a candidate whose registering
 	// function was renamed resolves to.
 	groups map[string]*fnValueGroup
+	// goPackages is, per Go file, the folders its imports led to: a selector
+	// binds only into those (fnValueGoPackages).
+	goPackages map[string]string
 }
 
 // fnValueGroup is the candidates of one file capturing one name in one form.
@@ -132,6 +135,7 @@ func NewFnValuePrior() *FnValuePrior {
 		registrations: make(map[string][]*graph.Edge),
 		callables:     make(map[string]map[string]struct{}),
 		groups:        make(map[string]*fnValueGroup),
+		goPackages:    make(map[string]string),
 	}
 }
 
@@ -153,6 +157,9 @@ func (p *FnValuePrior) AddFile(graphPath string, nodes []*graph.Node, outByNode 
 		return
 	}
 	p.Files[graphPath] = struct{}{}
+	if strings.HasSuffix(graphPath, ".go") {
+		p.goPackages[graphPath] = goImportFoldersKey(goImportFolders(outByNode[graphPath]))
+	}
 	for _, node := range nodes {
 		if node == nil || node.ID == "" {
 			continue
@@ -230,6 +237,9 @@ func (p *FnValuePrior) Merge(other *FnValuePrior) *FnValuePrior {
 	}
 	for f := range other.Files {
 		p.Files[f] = struct{}{}
+	}
+	for f, folders := range other.goPackages {
+		p.goPackages[f] = folders
 	}
 	for k, v := range other.candidates {
 		if old, seen := p.candidates[k]; seen && old != v {
@@ -386,7 +396,7 @@ func (p *FnValuePrior) reusable(edge *graph.Edge, name string, changed map[strin
 // read stays reusable only while the save wrote that read again: once
 // `use(Handle)` became `fn := Handle`, nothing but the registration refers to
 // Handle, so the candidate is resolved.
-func (p *FnValuePrior) reusableRegistrations(g graph.Store, candidates []*graph.Edge, changed map[string]struct{}) map[int][]*graph.Edge {
+func (p *FnValuePrior) reusableRegistrations(g graph.Store, candidates []*graph.Edge, changed map[string]struct{}, goPackages *fnValueGoPackages) map[int][]*graph.Edge {
 	reusable := make(map[int][]*graph.Edge, len(candidates))
 	var reads []graph.EdgeIdentity
 	for i, edge := range candidates {
@@ -394,6 +404,9 @@ func (p *FnValuePrior) reusableRegistrations(g graph.Store, candidates []*graph.
 		regs, ok := p.reusable(edge, name, changed)
 		if !ok {
 			continue
+		}
+		if isUngatedGoFnValue(edge) && p.goPackages[edge.FilePath] != goImportFoldersKey(goPackages.imported(edge.FilePath)) {
+			continue // the save changed what the file imports
 		}
 		reusable[i] = regs
 		for _, reg := range regs {
@@ -491,5 +504,5 @@ func ResolveFnValueCallbacksForFiles(g graph.Store, files []string, prior *FnVal
 			candidates = append(candidates, edge)
 		}
 	}
-	return resolveFnValueCandidates(g, candidates, prior)
+	return resolveFnValueCandidates(g, candidates, prior, goPackagesFromRows(g, files, outByNode))
 }

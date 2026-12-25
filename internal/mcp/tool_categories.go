@@ -76,6 +76,7 @@ var toolCategoryOverrides = map[string]string{
 	"compare_with_overlay": toolCatOverlay, "change_contract": toolCatOverlay,
 	"symbols_for_ranges": toolCatOverlay, "verify_change": toolCatOverlay,
 	"explain_change_impact": toolCatOverlay, "detect_changes": toolCatOverlay,
+	"change_session": toolCatOverlay,
 	// workspace
 	"list_repos": toolCatWorkspace, "workspace_info": toolCatWorkspace,
 	"get_active_project": toolCatWorkspace, "set_active_project": toolCatWorkspace,

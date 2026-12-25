@@ -3,121 +3,224 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
-	"errors"
-	"math"
+	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// repoCouplingPageEdges is how many edges one page of the whole-store coupling
-// read visits.
-const repoCouplingPageEdges = 20000
+// repoCouplingPageRows is how many rows one page of the whole-store coupling
+// read returns.
+const repoCouplingPageRows = 20000
 
-// repoCouplingPageEndSQL finds the last edge id of the page after an id, in
-// the generation index alone.
-const repoCouplingPageEndSQL = `
-SELECT id FROM edges INDEXED BY edges_by_generation
-WHERE view_gen = ? AND id > ? ORDER BY id LIMIT 1 OFFSET ?`
+const (
+	// symbolReposSQL reads the key and the repository of the nodes that have
+	// edges, by node id.
+	symbolReposSQL = `
+SELECT n.id, s.key, n.repo_prefix
+FROM nodes n INDEXED BY nodes_by_generation
+CROSS JOIN symbol_ids s ON s.text = n.id
+WHERE n.view_gen = ? AND n.id > ? ORDER BY n.id LIMIT ?`
 
-// repoCouplingPairsSQL lists the distinct (source, target) repository pairs an
-// edge of one page, a range of edge ids, joins. An empty prefix stands for
-// nodes no repository owns; such a target counts only when it has edges of its
-// own, since only then can a path run through it from one repository into
-// another. Edges whose endpoints share a plain leading "<prefix>/" segment
-// belong to one repository and are skipped before the node joins. The
-// generation index names the page's rows in table order and skips those of
-// every other generation; CROSS JOIN keeps the page the driving loop.
-const repoCouplingPairsSQL = `
-SELECT DISTINCT nf.repo_prefix, nt.repo_prefix
-FROM edges e INDEXED BY edges_by_generation
-CROSS JOIN nodes nf ON nf.id = e.from_id AND nf.view_gen = e.view_gen
-CROSS JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
-WHERE e.view_gen = ? AND e.id > ? AND e.id <= ?
-  AND NOT (instr(e.from_id, '/') > 1
-       AND instr(substr(e.from_id, 1, instr(e.from_id, '/')), ':') = 0
-       AND substr(e.to_id, 1, instr(e.from_id, '/')) = substr(e.from_id, 1, instr(e.from_id, '/')))
-  AND nf.repo_prefix <> nt.repo_prefix
-  AND (nt.repo_prefix <> '' OR EXISTS (
-       SELECT 1 FROM edges o WHERE o.view_gen = e.view_gen AND o.from_id = e.to_id))`
+	// joinedSymbolsSQL reads which symbols the edges join, by source, in an index
+	// that holds both keys.
+	joinedSymbolsSQL = `
+SELECT DISTINCT from_key, to_key FROM edges INDEXED BY edges_by_from_to
+WHERE view_gen = ? AND (from_key, to_key) > (?, ?) ORDER BY from_key, to_key LIMIT ?`
+)
 
-// repoCouplingPairsForFilesSQL is repoCouplingPairsSQL over the edges sited in
-// a list of files or incident to their nodes. CROSS JOIN keeps that frontier
-// the driving loop, as in the cross-repository candidate query. An unowned
-// node with an edge into the frontier may have just gained its first one, so
-// the repositories with edges into it are listed as coupled with it too.
+// repoCouplingEndsSQL joins the IDs and the nodes of the two ends of an edge e.
+// CROSS JOIN and the primary keys keep each of them one seek per edge under any
+// statistics; the planner may otherwise read every node of the generation, as it
+// did in the cross-repository candidate query.
+const repoCouplingEndsSQL = `
+CROSS JOIN symbol_ids sf ON sf.key = e.from_key
+CROSS JOIN symbol_ids st ON st.key = e.to_key
+CROSS JOIN nodes nf INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON nf.id = sf.text AND nf.view_gen = e.view_gen
+CROSS JOIN nodes nt INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON nt.id = st.text AND nt.view_gen = e.view_gen`
+
+// repoCouplingOwnLinkSQL holds for an edge whose two ends one repository owns,
+// judged by their IDs: they share a plain leading "<prefix>/" segment. Nodes no
+// repository owns have none, since their IDs start with a namespace such as
+// "dep::". A repository's name may contain a slash itself, and then the segment
+// does not tell "team/api" from "team/web", so it says nothing while the store
+// has such a name. Every query looks for one again, by seeking from each name to
+// the next.
+const repoCouplingOwnLinkSQL = `(instr(sf.text, '/') > 1
+       AND instr(substr(sf.text, 1, instr(sf.text, '/')), ':') = 0
+       AND substr(st.text, 1, instr(sf.text, '/')) = substr(sf.text, 1, instr(sf.text, '/'))
+       AND NOT EXISTS (WITH RECURSIVE ` + repoPrefixWalkSQL + `
+            SELECT 1 FROM next_prefix WHERE instr(p, '/') > 0))`
+
+// repoCouplingPairsForFilesSQL lists the repository pairs of the edges sited in
+// a list of files or incident to their nodes. Those of one repository are
+// skipped before the node joins; what joins two is kept in joined, which both
+// parts of the result read. An unowned node with an edge into the frontier may
+// have just gained its first one, so the repositories with edges into it are
+// listed as coupled with it too. CROSS JOIN fixes the order of every join, from
+// the files to their edges to the nodes: left to the planner, the last part
+// started at every node of the generation, 10 s for one file of a store with
+// 377,000 nodes.
+// +e.id keeps the UNION from taking its id order off edges_by_generation, which
+// would read the whole generation.
 const repoCouplingPairsForFilesSQL = `
 WITH frontier(id) AS (
-  SELECT e.id FROM edges e
-  WHERE e.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+  SELECT +e.id FROM edges e
+  WHERE e.file_key IN (SELECT key FROM edge_paths WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?))) AND e.view_gen = ?
   UNION
-  SELECT e.id FROM nodes n JOIN edges e ON e.from_id = n.id AND e.view_gen = n.view_gen
+  SELECT e.id FROM nodes n CROSS JOIN edges e ON e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen
   WHERE n.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
   UNION
-  SELECT e.id FROM nodes n JOIN edges e ON e.to_id = n.id AND e.view_gen = n.view_gen
+  SELECT e.id FROM nodes n CROSS JOIN edges e ON e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen
   WHERE n.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
 ),
-joined(from_id, to_id, from_repo, to_repo) AS (
-  SELECT e.from_id, e.to_id, nf.repo_prefix, nt.repo_prefix
-  FROM frontier f CROSS JOIN edges e ON e.id = f.id
-  JOIN nodes nf ON nf.id = e.from_id AND nf.view_gen = e.view_gen
-  JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
-  WHERE e.view_gen = ? AND nf.repo_prefix <> nt.repo_prefix
+joined(from_key, to_key, from_repo, to_repo) AS MATERIALIZED (
+  SELECT e.from_key, e.to_key, nf.repo_prefix, nt.repo_prefix
+  FROM frontier f CROSS JOIN edges e ON e.id = f.id` + repoCouplingEndsSQL + `
+  WHERE e.view_gen = ? AND NOT ` + repoCouplingOwnLinkSQL + `
+    AND nf.repo_prefix <> nt.repo_prefix
 )
 SELECT from_repo, to_repo FROM joined j
-WHERE j.to_repo <> '' OR EXISTS (SELECT 1 FROM edges o WHERE o.view_gen = ? AND o.from_id = j.to_id)
+WHERE j.to_repo <> '' OR EXISTS (SELECT 1 FROM edges o WHERE o.view_gen = ? AND o.from_key = j.to_key)
 UNION
 SELECT ni.repo_prefix, ''
 FROM joined j
-JOIN edges i ON i.to_id = j.from_id AND i.view_gen = ?
-JOIN nodes ni ON ni.id = i.from_id AND ni.view_gen = i.view_gen
+CROSS JOIN edges i ON i.to_key = j.from_key AND i.view_gen = ?
+CROSS JOIN symbol_ids si ON si.key = i.from_key
+CROSS JOIN nodes ni INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON ni.id = si.text AND ni.view_gen = i.view_gen
 WHERE j.from_repo = '' AND ni.repo_prefix <> ''`
 
+// repoCouplingReposSQL pairs every repository of one generation with itself.
+const repoCouplingReposSQL = `SELECT p, p FROM (` + repoPrefixesSQL + `)`
+
 // RepoCouplingPairs reports which repositories the graph's edges join, so the
-// reach index can tell which repositories a mutation of one may affect. It
-// reads every edge of the handle's generation, in pages that each take their
-// own snapshot, so a long read holds back neither the WAL nor a connection of
-// the interactive pool. Edge ids only grow: an edge written during the read is
-// on a later page, or the mutation that wrote it reports it through
-// RepoCouplingPairsForFiles, as it would beside a single snapshot.
+// reach index can tell which repositories a mutation of one may affect. An empty
+// prefix stands for nodes no repository owns; such a target counts only when it
+// has edges of its own, since only then can a path run through it from one
+// repository into another. Each repository is also paired with itself, which
+// makes one that nothing joins known.
+//
+// It reads the repository of every symbol and then the symbols every edge of the
+// handle's generation joins, in pages that each take their own snapshot, so a
+// long read holds back neither the WAL nor a connection of the interactive pool.
+// It can miss what is written meanwhile: the mutation that wrote it reports it
+// through RepoCouplingPairsForFiles, as it would beside a single snapshot.
+//
+// The edges of a store with one repository are not read. They can join it only
+// with the nodes no repository owns, and that is reported whether or not they
+// do: a second repository linked with such a node later then counts as coupled
+// with the first.
 func (s *Store) RepoCouplingPairs(ctx context.Context) ([][2]string, error) {
-	return s.repoCouplingPairsPaged(ctx, repoCouplingPageEdges)
+	return s.repoCouplingPairsPaged(ctx, repoCouplingPageRows)
 }
 
-func (s *Store) repoCouplingPairsPaged(ctx context.Context, pageEdges int) ([][2]string, error) {
+func (s *Store) repoCouplingPairsPaged(ctx context.Context, pageRows int) ([][2]string, error) {
 	db := s.WithReadContext(graph.WithBackgroundReadPool(ctx)).readPool()
-	seen := make(map[[2]string]struct{})
-	var pairs [][2]string
-	for after, last := int64(0), false; !last; {
-		var end int64
-		err := db.QueryRowContext(ctx, repoCouplingPageEndSQL, s.viewGen, after, pageEdges-1).Scan(&end)
-		if errors.Is(err, sql.ErrNoRows) {
-			end, last = math.MaxInt64, true
-		} else if err != nil {
-			return nil, err
-		}
-		page, err := repoCouplingPairs(ctx, db, repoCouplingPairsSQL, s.viewGen, after, end)
+	pairs, err := repoCouplingPairs(ctx, db, repoCouplingReposSQL, s.viewGen)
+	if err != nil {
+		return nil, err
+	}
+	if len(pairs) == 1 {
+		return append(pairs, [2]string{pairs[0][0], ""}), nil
+	}
+	var last int64
+	if err := db.QueryRowContext(ctx, `SELECT coalesce(max(key), 0) FROM symbol_ids`).Scan(&last); err != nil {
+		return nil, err
+	}
+
+	// repoOf holds a number for the repository of each symbol, 0 for one that is
+	// no node of this generation.
+	var (
+		repoOf  = make([]int32, last+1)
+		names   = []string{""}
+		numbers = make(map[string]int32)
+	)
+	for id, rows := "", pageRows; rows == pageRows; {
+		var (
+			key  int64
+			repo string
+			err  error
+		)
+		rows, err = scanPage(ctx, db, symbolReposSQL, []any{s.viewGen, id, pageRows}, []any{&id, &key, &repo}, func() {
+			number, known := numbers[repo]
+			if !known {
+				number = int32(len(names))
+				numbers[repo], names = number, append(names, repo)
+			}
+			if key <= last {
+				repoOf[key] = number
+			}
+		})
 		if err != nil {
 			return nil, err
 		}
-		for _, pair := range page {
-			if _, dup := seen[pair]; !dup {
-				seen[pair] = struct{}{}
-				pairs = append(pairs, pair)
+	}
+
+	var (
+		joined  = make(map[[2]int32]struct{})
+		sources = newKeySet(last)
+		into    = make(map[int64][]int32) // the repositories with edges into a node nobody owns
+	)
+	for from, to, rows := int64(0), int64(0), pageRows; rows == pageRows; {
+		var err error
+		rows, err = scanPage(ctx, db, joinedSymbolsSQL, []any{s.viewGen, from, to, pageRows}, []any{&from, &to}, func() {
+			if from > last || to > last {
+				return
+			}
+			sources.add(from)
+			source, target := repoOf[from], repoOf[to]
+			switch {
+			case source == target || source == 0 || target == 0:
+			case names[target] != "":
+				joined[[2]int32{source, target}] = struct{}{}
+			case !slices.Contains(into[to], source):
+				into[to] = append(into[to], source)
+			}
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	for target, repos := range into {
+		if sources.has(target) {
+			for _, source := range repos {
+				joined[[2]int32{source, repoOf[target]}] = struct{}{}
 			}
 		}
-		after = end
+	}
+	for pair := range joined {
+		pairs = append(pairs, [2]string{names[pair[0]], names[pair[1]]})
 	}
 	return pairs, nil
 }
 
+// scanPage scans each row of a query into the targets, calls yield for it, and
+// returns the number of rows.
+func scanPage(ctx context.Context, db *sql.DB, query string, args, targets []any, yield func()) (int, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = rows.Close() }()
+	count := 0
+	for rows.Next() {
+		if err := rows.Scan(targets...); err != nil {
+			return 0, err
+		}
+		count++
+		yield()
+	}
+	return count, rows.Err()
+}
+
 // RepoCouplingPairsForFiles is RepoCouplingPairs for the edges a mutation of
-// the given files can have added or rebound.
+// the given files can have added or rebound, without the pairs of a repository
+// with itself.
 func (s *Store) RepoCouplingPairsForFiles(ctx context.Context, files []string) ([][2]string, error) {
 	scope, ok := projectionJSON(files)
 	if !ok {
 		return nil, nil
 	}
-	return repoCouplingPairs(ctx, s.db, repoCouplingPairsForFilesSQL, scope, scope, scope, s.viewGen, s.viewGen, s.viewGen)
+	return repoCouplingPairs(ctx, s.db, repoCouplingPairsForFilesSQL, scope, s.viewGen, scope, scope, s.viewGen, s.viewGen, s.viewGen)
 }
 
 func repoCouplingPairs(ctx context.Context, db *sql.DB, query string, args ...any) ([][2]string, error) {

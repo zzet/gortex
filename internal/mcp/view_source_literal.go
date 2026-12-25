@@ -16,9 +16,7 @@ import (
 // that renamed or deleted a name the canonical checkout still holds then got
 // the canonical line back, attributed to the worktree's view and labelled
 // exact and fresh, while search_text through the same view correctly found
-// nothing. The answer here is the one search_text gives (view_search_text.go):
-// the view's own working copy, or nothing when the view has no working copy to
-// search. It never falls through to the canonical searchers.
+// nothing. Secondary lookups require the selected index and never fall back.
 //
 // Buffer overlays are not composed in: search_text through a view does not
 // compose them either, and the two lanes must report the same bytes.
@@ -40,22 +38,25 @@ func (s *Server) searchSourceLiteralInView(
 		result.incomplete = true
 		return result
 	}
-	matches, served, err := s.lifecycle.GrepCheckout(ctx, indexer.CheckoutTextQuery{
+	answer, err := s.lifecycle.SearchCheckoutText(ctx, indexer.CheckoutTextQuery{
 		CheckoutID: viewCheckoutID(view),
 		Query:      term,
 		Limit:      maxHits + 1,
+		Since:      toolReceivedAt(ctx),
 	})
 	switch {
 	case err != nil:
 		result.err = err
 		result.incomplete = true
 		return result
-	case !served:
+	case !answer.Served:
 		result.backend = "view-unavailable"
 		result.incomplete = true
 		return result
 	}
+	view.noteTextLook(answer.LookEpoch)
 	noteWorktreeRouteDrift(ctx, view, graphview.CapSearchText)
+	matches := answer.Matches
 	if len(matches) > maxHits {
 		matches = matches[:maxHits]
 		result.incomplete = true

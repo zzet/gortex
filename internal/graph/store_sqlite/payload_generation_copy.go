@@ -7,6 +7,8 @@ import (
 	"log"
 	"strings"
 	"time"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // GenerationCopyCounts is what one row-level generation copy moved.
@@ -71,6 +73,9 @@ const generationCopyFTSChunk = 100
 // carry none and are copied whole — they cannot exist at generation zero at all
 // (the mask write path refuses the base generation, ErrMasksAtBaseGeneration),
 // which is the only source a committed base is ever copied from.
+//
+// The repository's links also reach symbols that no repository owns, such as a
+// function of the standard library; copyGenerationSharedTx takes those too.
 //
 // # What it refuses
 //
@@ -204,7 +209,9 @@ func (s *Store) copyPayloadGeneration(ctx context.Context, from, to int64, repoP
 
 // copyGenerationPayloadTx is the whole move, in the order a reader of the
 // destination needs it: nodes first (edges are scoped by their source node),
-// then edges, then every sidecar and mask, then the FTS projections.
+// then edges, then the shared rows those edges need, then every sidecar and
+// mask, then the FTS projections. Nodes and Edges count only what the
+// repository owns, because they become the copy's index state.
 func copyGenerationPayloadTx(ctx context.Context, tx *sql.Tx, from, to int64, repoPrefix string) (GenerationCopyCounts, error) {
 	var counts GenerationCopyCounts
 	nodes, err := copyGenerationTableTx(ctx, tx, "nodes", from, to, repoPrefix)
@@ -218,6 +225,12 @@ func copyGenerationPayloadTx(ctx context.Context, tx *sql.Tx, from, to int64, re
 		return counts, err
 	}
 	counts.Edges, counts.Rows = edges, counts.Rows+edges
+
+	shared, err := copyGenerationSharedTx(ctx, tx, from, to, repoPrefix)
+	if err != nil {
+		return counts, err
+	}
+	counts.Rows += shared
 
 	// The docid maps are driven by the FTS pass below, which has to mint new
 	// docids rather than carry generation zero's: an FTS5 docid names one row
@@ -251,9 +264,8 @@ func copyGenerationPayloadTx(ctx context.Context, tx *sql.Tx, from, to int64, re
 // generationCopyColumns reads a table's writable columns from the schema.
 //
 // hidden = 0 excludes both a virtual table's hidden columns and every GENERATED
-// column, which is what makes this safe on `edges` — its is_unresolved /
-// member_receiver / from_repo / to_repo_unresolved projections are VIRTUAL and
-// refuse to be written — and on the FTS5 vtables, whose `rank` and
+// column, which refuses to be written; that is what makes this safe on
+// `nodes` — its file_dir projection is VIRTUAL — and on the FTS5 vtables, whose `rank` and
 // table-named columns are hidden. Reading the list rather than naming it is
 // what keeps a column added by a later migration inside the copy without a
 // second edit here.
@@ -346,47 +358,116 @@ SELECT ` + strings.Join(projection, ", ") + ` FROM ` + table + ` WHERE ` + viewG
 const generationCopyEdgesFromSQL = `
   FROM nodes n
  CROSS JOIN edges e INDEXED BY edges_by_from
-    ON n.id = e.from_id AND n.` + viewGenColumnName + ` = e.` + viewGenColumnName + `
+    ON e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND n.` + viewGenColumnName + ` = e.` + viewGenColumnName + `
  WHERE n.` + viewGenColumnName + ` = ? AND n.repo_prefix = ?`
 
 func copyGenerationEdgesTx(ctx context.Context, tx *sql.Tx, from, to int64, repoPrefix string) (int64, error) {
-	columns, err := generationCopyColumns(ctx, tx, "edges")
+	return copyGenerationSelectionTx(ctx, tx, "edges", "e", generationCopyEdgesFromSQL, to, from, repoPrefix)
+}
+
+// Some rows a repository's links need belong to no repository, because every
+// repository in the store shares them: a function of the standard library or of
+// a dependency, and the module it comes from. A copy scoped by repo_prefix left
+// them behind, so a view on it knew no `errors.New` and none of its callers.
+//
+// ?1 is the destination, ?2 the source and ?3 the repository.
+const (
+	// A shared symbol `o` keeps its own links, written at the symbol's own
+	// place, and those in this repository's files. Its links in the files of
+	// another repository belong to that repository.
+	generationCopySharedLinkSQL = `(e.file_key = (SELECT key FROM edge_paths WHERE text = o.file_path) OR EXISTS (
+	SELECT 1 FROM edge_paths p CROSS JOIN nodes f ON f.id = p.text AND f.view_gen = ?2 WHERE p.key = e.file_key AND f.repo_prefix = ?3))`
+
+	// The shared symbols the copied links lead to and those a link in this
+	// repository's files starts at, then the ones these lead to.
+	generationCopySharedNodesSQL = `
+  FROM (WITH RECURSIVE shared(id, file_path) AS (
+	SELECT n.id, n.file_path
+	  FROM (SELECT DISTINCT to_key FROM edges INDEXED BY edges_by_to WHERE view_gen = ?1) t
+	 CROSS JOIN symbol_ids s ON s.key = t.to_key
+	 CROSS JOIN nodes n ON n.id = s.text AND n.view_gen = ?2
+	 WHERE n.repo_prefix = ''
+	UNION
+	SELECT o.id, o.file_path
+	  FROM nodes o INDEXED BY nodes_by_repo
+	 CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_key = (SELECT key FROM symbol_ids WHERE text = o.id) AND e.view_gen = ?2
+	 CROSS JOIN edge_paths p ON p.key = e.file_key
+	 CROSS JOIN nodes f ON f.id = p.text AND f.view_gen = ?2
+	 WHERE o.repo_prefix = '' AND o.view_gen = ?2 AND f.repo_prefix = ?3
+	UNION
+	SELECT n.id, n.file_path
+	  FROM shared o
+	 CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_key = (SELECT key FROM symbol_ids WHERE text = o.id) AND e.view_gen = ?2
+	 CROSS JOIN symbol_ids s ON s.key = e.to_key
+	 CROSS JOIN nodes n ON n.id = s.text AND n.view_gen = ?2
+	 WHERE n.repo_prefix = '' AND ` + generationCopySharedLinkSQL + `
+  ) SELECT id FROM shared) o
+ CROSS JOIN nodes n ON n.id = o.id AND n.view_gen = ?2`
+
+	generationCopySharedEdgesSQL = `
+  FROM nodes o INDEXED BY nodes_by_repo
+ CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_key = (SELECT key FROM symbol_ids WHERE text = o.id) AND e.view_gen = ?2
+ WHERE o.repo_prefix = '' AND o.view_gen = ?1 AND ` + generationCopySharedLinkSQL
+
+	// A link can also start at a name nothing resolved. The name carries the
+	// repository's path and has no row in nodes.
+	generationCopyUnresolvedEdgesSQL = `
+  FROM symbol_ids s
+ CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_key = s.key AND e.view_gen = ?2
+ WHERE s.text >= ?3 || '/` + graph.UnresolvedMarker + `' AND s.text < ?3 || '/unresolved:;'
+   AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.text AND n.view_gen = ?2)`
+)
+
+// copyGenerationSharedTx copies what the repository's links need beyond the
+// rows it owns. It runs after them, because it starts from the copied links.
+func copyGenerationSharedTx(ctx context.Context, tx *sql.Tx, from, to int64, repoPrefix string) (int64, error) {
+	var total int64
+	for _, step := range []struct{ table, alias, fromSQL string }{
+		{"edges", "e", generationCopyUnresolvedEdgesSQL},
+		{"nodes", "n", generationCopySharedNodesSQL},
+		{"edges", "e", generationCopySharedEdgesSQL},
+	} {
+		moved, err := copyGenerationSelectionTx(ctx, tx, step.table, step.alias, step.fromSQL, to, from, repoPrefix)
+		if err != nil {
+			return total, err
+		}
+		total += moved
+	}
+	return total, nil
+}
+
+// copyGenerationSelectionTx copies the rows of one table that fromSQL selects
+// under alias. The destination is the statement's first parameter.
+func copyGenerationSelectionTx(ctx context.Context, tx *sql.Tx, table, alias, fromSQL string, to, from int64, repoPrefix string) (int64, error) {
+	columns, err := generationCopyColumns(ctx, tx, table)
 	if err != nil {
 		return 0, err
 	}
 	insert := make([]string, 0, len(columns))
 	projection := make([]string, 0, len(columns))
-	args := make([]any, 0, 3)
 	generationKeyed := false
 	for _, column := range columns {
-		if column == "id" {
+		if table == "edges" && column == "id" {
 			continue
 		}
 		insert = append(insert, column)
 		if column == viewGenColumnName {
 			generationKeyed = true
-			projection = append(projection, "?")
-			args = append(args, to)
+			projection = append(projection, "?1")
 			continue
 		}
-		projection = append(projection, "e."+column)
+		projection = append(projection, alias+"."+column)
 	}
 	if !generationKeyed {
-		return 0, fmt.Errorf("store_sqlite: edges is not generation-keyed, so a generation copy cannot scope it")
+		return 0, fmt.Errorf("store_sqlite: %s is not generation-keyed, so a generation copy cannot scope it", table)
 	}
-	query := `INSERT INTO edges (` + strings.Join(insert, ", ") + `)
-SELECT ` + strings.Join(projection, ", ") + `
-` + generationCopyEdgesFromSQL
-	args = append(args, from, repoPrefix)
-	result, err := countEdgeWrite(tx.ExecContext(ctx, query, args...))
+	result, err := tx.ExecContext(ctx, `INSERT INTO `+table+` (`+strings.Join(insert, ", ")+`)
+SELECT `+strings.Join(projection, ", ")+fromSQL, to, from, repoPrefix)
+	noteTableRows(table, result, err)
 	if err != nil {
-		return 0, fmt.Errorf("store_sqlite: copy edges from generation %d to %d: %w", from, to, err)
+		return 0, fmt.Errorf("store_sqlite: copy %s from generation %d to %d: %w", table, from, to, err)
 	}
-	moved, err := result.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	return moved, nil
+	return result.RowsAffected()
 }
 
 // copyGenerationFTSTx copies one FTS5 projection and its docid map.

@@ -78,6 +78,12 @@ func (r *Resolver) pendingGoModuleExtern(e *graph.Edge) bool {
 	}
 	importPath := spec[:sep]
 	caller := r.callerRepoPrefix(e)
+	if caller == "" && r.cachedGetNode(e.From) == nil {
+		// An argument's source is a placeholder until it resolves, so it has no
+		// node to name the repository. Without one, the caller's own module
+		// would look like another repository's.
+		caller = r.recordingRepo(e)
+	}
 	ownModule := r.goModules[caller]
 	longest := r.goModulePaths.longest(importPath)
 	if len(longest) > len(ownModule) {
@@ -87,6 +93,16 @@ func (r *Resolver) pendingGoModuleExtern(e *graph.Edge) bool {
 		return false // the cold shadow already contains the caller's whole module
 	}
 	return longest != ""
+}
+
+// recordingRepo is the repository of the Go module whose file e was read from.
+// It is all there is when e's source names none, as an argument does that is
+// the result of a call into another module.
+func (r *Resolver) recordingRepo(e *graph.Edge) string {
+	if prefix := graph.RepoPrefixOfID(e.FilePath); r.goModules[prefix] != "" {
+		return prefix
+	}
+	return ""
 }
 
 func (r *Resolver) externWorkspaceEligible(e *graph.Edge, candidate *graph.Node, importPath string) bool {
@@ -174,7 +190,7 @@ func goModulePreciseLocal(modules map[string]string, importPath string, candidat
 	// Only precise same-repo forms outrank a tracked module identity. Methods
 	// are not package-level declarations: a package selector cannot name one.
 	for _, c := range candidates {
-		if c == nil || c.RepoPrefix != callerRepo || (c.Language != "" && c.Language != "go") || !goPackageLevelKind(c.Kind) {
+		if c == nil || c.RepoPrefix != callerRepo || (c.Language != "" && c.Language != "go") || !goPackageLevelKind(c.Kind) || goExternalTestPackage(c.FilePath, nodeGoPackage(c)) {
 			continue
 		}
 		dir := filePathDir(c.FilePath)
@@ -215,8 +231,8 @@ func goModuleCandidate(modules map[string]string, importPath string, candidates 
 	ambiguous := false
 	priority := -1
 	for _, c := range candidates {
-		if (c.Language != "" && c.Language != "go") || (c.Kind != graph.KindFunction && c.Kind != graph.KindType && c.Kind != graph.KindInterface) {
-			continue // a package selector does not name a receiver method
+		if (c.Language != "" && c.Language != "go") || (c.Kind != graph.KindFunction && c.Kind != graph.KindType && c.Kind != graph.KindInterface) || goExternalTestPackage(c.FilePath, nodeGoPackage(c)) {
+			continue // a package selector does not name a receiver method or an external *_test package
 		}
 		module := modules[c.RepoPrefix]
 		if module == "" || (importPath != module && !strings.HasPrefix(importPath, module+"/")) {
@@ -405,6 +421,41 @@ func (r *Resolver) noteDeferredGoModuleEdge(e *graph.Edge) {
 	copy := *e
 	copy.Meta = maps.Clone(e.Meta)
 	r.deferredGoEdges[graph.EdgeIdentityFor(e)] = &copy
+}
+
+// refreshDeferredGoSources re-reads the argument edges that were deferred with
+// a placeholder source. The pass replaces such a source once it resolves, and
+// the later pass drops an edge whose source is no longer in the store.
+func (r *Resolver) refreshDeferredGoSources() {
+	type site struct {
+		to, filePath string
+		line         int
+		kind         graph.EdgeKind
+	}
+	sites := make(map[site]struct{})
+	var targets []string
+	r.deferredGoMu.Lock()
+	if r.deferGoModuleMisses {
+		for identity := range r.deferredGoEdges {
+			if !graph.PlaceholderSourceKind(identity.Kind) || !strings.Contains(identity.From, graph.UnresolvedMarker) {
+				continue
+			}
+			delete(r.deferredGoEdges, identity)
+			sites[site{identity.To, identity.FilePath, identity.Line, identity.Kind}] = struct{}{}
+			targets = append(targets, identity.To)
+		}
+	}
+	r.deferredGoMu.Unlock()
+	if len(targets) == 0 {
+		return
+	}
+	for _, edges := range r.graph.GetInEdgesByNodeIDs(targets) {
+		for _, e := range edges {
+			if _, deferred := sites[site{e.To, e.FilePath, e.Line, e.Kind}]; deferred {
+				r.noteDeferredGoModuleEdge(e)
+			}
+		}
+	}
 }
 
 // SetGoModuleReplacementLookup supplies immutable caller-local replacement restrictions.

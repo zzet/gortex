@@ -157,7 +157,37 @@ func TestSummarizeEditProbeAccountingStatesCountsEveryState(t *testing.T) {
 			t.Fatalf("accounting_states[%s] = %v, want 1 (all: %v)", state, states[state], states)
 		}
 	}
+	for _, key := range []string{"move_accounting_states", "graph_terminal_bases"} {
+		if _, ok := summary[key]; ok {
+			t.Fatalf("unexpected %s on non-move records", key)
+		}
+	}
 	if len(states) != 4 || len(unavailable) != 1 || unavailable["serving_attempt_binding_mismatch|checkout_refresh_cycle"] != float64(1) {
 		t.Fatalf("accounting_states = %v accounting_unavailable = %v", states, unavailable)
+	}
+}
+
+func TestSummarizeEditProbeMoveAccountingAndGraphCredit(t *testing.T) {
+	const queued = "qualified_queued_ack_write_only"
+	const shared = "observed_move_shared_owner_windows_checks_pass"
+	records := []editProbeRecord{
+		{Route: "linked", Outcome: "complete", MoveAccounting: &editProbeMoveAccounting{State: queued}, GraphTerminal: true, GraphTerminalBasis: queuedMoveGraphBasis},
+		{Route: "linked", Outcome: "diagnostic_failure", MoveAccounting: &editProbeMoveAccounting{State: queued}},
+		{Route: "main", Outcome: "complete", MoveAccounting: &editProbeMoveAccounting{State: shared}, GraphTerminal: true, GraphTerminalBasis: "original_move_files_actual_shared_execution"},
+		{Route: "main", Outcome: "complete", GraphTerminalBasis: "baseline_complete_public_move_facts_no_receipt_proof"},
+	}
+	summary := encodeForTest(t, summarizeEditProbe(records, 42))
+	states, _ := summary["move_accounting_states"].(map[string]any)
+	bases, _ := summary["graph_terminal_bases"].(map[string]any)
+	if len(states) != 2 || states[queued] != float64(2) || states[shared] != float64(1) {
+		t.Fatalf("move accounting states = %v", states)
+	}
+	if len(bases) != 2 || bases[queuedMoveGraphBasis] != float64(1) || bases["original_move_files_actual_shared_execution"] != float64(1) {
+		t.Fatalf("terminal graph bases = %v", bases)
+	}
+	plan := editProbePlan{LinkedWorktrees: 1, Routes: []editProbeRoute{{ID: "main"}, {ID: "linked"}}}
+	split := summarizeEditProbeByCheckoutRole(plan, records, 42)
+	if w := split["worktree"]; w == nil || w.MoveAccountingStates[queued] != 2 || w.GraphTerminalBases[queuedMoveGraphBasis] != 1 || w.MoveAccountingStates[shared] != 0 {
+		t.Fatalf("worktree summary = %+v", w)
 	}
 }

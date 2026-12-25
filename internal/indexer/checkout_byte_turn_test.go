@@ -328,10 +328,16 @@ func TestByteTurnBuildsACommitLayerBesideWriters(t *testing.T) {
 	})
 	before := f.route().CommitGenerationID
 	started, release := make(chan struct{}, 8), make(chan struct{})
+	// Only a turn gets through here: without it the second build in a row would
+	// be held until it is done (holdCommitBuild). A turn needs no such hold.
+	c.cycleBarrier = func(ctx context.Context) { c.commitStopped = byteTurnFrom(ctx) != nil }
 	c.commitBuildBarrier = func(ctx context.Context) {
 		if byteTurnFrom(ctx) == nil {
 			<-ctx.Done() // never fits between two writes
 			return
+		}
+		if c.overdueCommitBuild() != nil || byteMutationWanted(ctx) {
+			t.Error("the build is treated as if writers waited for it")
 		}
 		started <- struct{}{}
 		select {
@@ -562,6 +568,40 @@ func TestWaitingWritersGoBeforeTheNextByteTurn(t *testing.T) {
 		finish()
 		require.True(t, c.byteHeldSince.IsZero(), "no refresh waits any more")
 	})
+}
+
+// A build in a turn knows of the writers that wait, so it leaves the enrichment to
+// the follow-up, but they stop it only at the limit, and a pass that has begun
+// ends even then.
+func TestByteTurnAndTheHoldOfAPass(t *testing.T) {
+	for _, inPass := range []bool{false, true} {
+		inByteTurnClock(t, func(t *testing.T, c byteTurnClock) {
+			c.awaitTurn()
+			turn, finish, ok := c.begin()
+			require.True(t, ok)
+			require.NotNil(t, turn)
+			defer finish()
+			ctx := context.WithValue(turn.ctx, byteMutationAttemptKey{}, turn)
+			c.holdWriters(turn)
+			c.limitTurn(turn)
+			require.False(t, byteMutationWanted(ctx))
+			c.acquirePhysicalDemand()
+			defer c.decrementByteDemand()
+			require.True(t, byteMutationWanted(ctx))
+			require.NoError(t, holdByteMutation(ctx, true))
+			waiting, _ := openToByteMutation(ctx)
+			require.True(t, waiting, "the enrichment must be skipped")
+			if !inPass {
+				require.NoError(t, holdByteMutation(ctx, false), "the turn is not over")
+			}
+			time.Sleep(byteTurnLimit + time.Millisecond)
+			if inPass {
+				require.NoError(t, ctx.Err(), "the pass that has begun must end")
+				require.Error(t, holdByteMutation(ctx, false))
+			}
+			require.ErrorIs(t, context.Cause(ctx), errByteMutationHandoff)
+		})
+	}
 }
 
 // Every turn is followed by an undisturbed pause for the writers. It doubles with

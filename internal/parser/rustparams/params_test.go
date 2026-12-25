@@ -20,6 +20,32 @@ func TestTypeTokens(t *testing.T) {
 	require.NotEqual(t, parse(`Tag<{"a  b"}>`), parse(`Tag<{"a b"}>`))
 }
 
+func TestParseWithImports(t *testing.T) {
+	imports := map[string]string{"View": "aitash_policy::CaseRef", "policy": "aitash_policy", "Item": "other::Item"}
+	parse := func(sig string, bindings map[string]string) Shape {
+		t.Helper()
+		shape, ok := ParseWithImports(sig, false, bindings)
+		require.True(t, ok, sig)
+		return shape
+	}
+	// The function's own generic shadows the alias, but parsing it must
+	// not hide the import from the next declaration in the same scope.
+	generic := parse("fn f<View: Clone>(x: View)", imports)
+	qualified := parse("fn f(x: aitash_policy::CaseRef)", nil)
+	require.NotEqual(t, qualified.Keys, generic.Keys)
+	require.Equal(t, qualified.Keys, parse("fn f(x: View)", imports).Keys)
+	require.Equal(t, qualified.Keys, parse("fn f(x: policy::CaseRef)", imports).Keys)
+
+	const typ = "&'a mut Vec</* element */ View>"
+	got := parse("fn f<'a>(&self, x: "+typ+")", imports)
+	require.Equal(t, []string{typ}, got.Types)
+	require.Equal(t, parse("fn f<'a>(x: &'a mut Vec<aitash_policy::CaseRef>)", nil).Keys, got.Keys)
+	require.NotEqual(t, parse("fn f<'a>(x: &'a Vec<aitash_policy::CaseRef>)", nil).Keys, got.Keys)
+	require.NotEqual(t, parse("fn f<'a>(x: &'a mut Vec<other::CaseRef>)", nil).Keys, got.Keys)
+	require.Equal(t, parse("fn f(x: impl Iterator<Item = other::View>)", nil).Keys,
+		parse("fn f(x: impl Iterator<Item = other::View>)", imports).Keys)
+}
+
 func TestParse(t *testing.T) {
 	const mapper = "Box<dyn Fn((T, U)) -> Result<V, E>>"
 	for _, tc := range []struct {

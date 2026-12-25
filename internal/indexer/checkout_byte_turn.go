@@ -17,13 +17,15 @@ import (
 //
 //   - the turn is one cycle. Until byteTurnLimit it is not interrupted, and
 //     writers that arrive wait for it; past the limit they interrupt it like
-//     any build;
+//     any build, so a working-tree pass that has begun still ends and is
+//     published (holdByteMutation);
 //   - the next turn is at least byteTurnAfter after the end of this one, and as
 //     many writers as wait at its end go first. A turn that kept nothing doubles
 //     that pause, up to byteTurnMaxPause. Only progress ends the backoff, in a
 //     turn or in a build that ran while nobody edited. A break alone does not;
 //   - what a turn does is kept. A commit layer does not depend on the working
-//     tree, so it is built while writers pass and routed by the next turn. A
+//     tree, so it is built while writers pass and routed by the next turn. They
+//     do not wait for it, so it needs no holdCommitBuild. A
 //     working tree is built in steps: one that took too long makes the next one
 //     smaller, one that left room lets it grow again.
 var (
@@ -31,7 +33,7 @@ var (
 	// byteTurnMaxPause bounds what turns that never fit cost the writers: on a
 	// repository of 10,000 files about 1% of the time, as long as no build gets
 	// through. Each one that does, in a break, starts the pauses over: with a
-	// 30 s break after every minute or two of edits that is about 10%.
+	// 30 s break after every minute or two of edits that is up to about 10%.
 	byteTurnMaxPause = 5 * time.Minute
 	// byteTurnLimit is not the longest hold. A build notices the interruption
 	// only between its larger reads, up to 2 s later on a repository of 10,000
@@ -191,6 +193,9 @@ func (c *CheckoutCoordinator) holdWriters(turn *byteMutationAttempt) {
 	}
 	c.byteMu.Lock()
 	turn.holding = true
+	if c.byteDemand > 0 {
+		turn.interrupt() // cancels nothing before the limit
+	}
 	c.byteMu.Unlock()
 }
 
@@ -206,7 +211,9 @@ func (c *CheckoutCoordinator) limitTurn(turn *byteMutationAttempt) {
 		if c.byteAttempt != turn || !turn.holding {
 			return
 		}
+		turn.mu.Lock()
 		turn.expired = true
+		turn.mu.Unlock()
 		if c.byteDemand > 0 {
 			turn.interrupt()
 		}
@@ -242,6 +249,9 @@ func (c *CheckoutCoordinator) letWritersPass(ctx context.Context) bool {
 	}
 	turn.holding = false
 	turn.limit.Stop()
+	turn.mu.Lock()
+	turn.wanted = false // nobody waits for this build any more
+	turn.mu.Unlock()
 	c.byteMu.Unlock()
 	unlock()
 	turn.release()

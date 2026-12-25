@@ -182,7 +182,7 @@ func emitCppInheritance(clause *sitter.Node, src []byte, filePath string, result
 
 // cppEnclosingTypeID returns the node ID of the class/struct that owns a
 // base_class_clause — its parent class_specifier/struct_specifier's name
-// field, formed as filePath::Name to match emitClass / emitStruct.
+// field, formed as filePath::Name to match emitClass.
 func cppEnclosingTypeID(clause *sitter.Node, src []byte, filePath string) string {
 	parent := clause.Parent()
 	if parent == nil {

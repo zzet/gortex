@@ -1,6 +1,9 @@
 package graph
 
-import "maps"
+import (
+	"maps"
+	"strings"
+)
 
 // Restub provenance handoff.
 //
@@ -25,7 +28,34 @@ const (
 	metaRestubPrevTier   = "restub_prev_tier"
 	metaRestubPrevConf   = "restub_prev_conf"
 	metaParkedPrevTo     = "parked_prev_to"
+	metaRecordedOnObject = "recorded_on_object"
 )
+
+// RecordObjectCallForm marks the edges whose parsed target is `*.name`, a call
+// or access on an object. Only the indexer's restubStubForEdge reads the mark.
+// Edges stored before it existed have none until their file is parsed again.
+func RecordObjectCallForm(edges []*Edge) {
+	for _, e := range edges {
+		if e == nil || !strings.HasPrefix(UnresolvedName(e.To), "*.") {
+			continue
+		}
+		meta := maps.Clone(e.Meta)
+		if meta == nil {
+			meta = map[string]any{}
+		}
+		meta[metaRecordedOnObject] = true
+		e.Meta = meta
+	}
+}
+
+// RecordedOnObject reports whether RecordObjectCallForm marked e.
+func RecordedOnObject(e *Edge) bool {
+	if e == nil || e.Meta == nil {
+		return false
+	}
+	recorded, _ := e.Meta[metaRecordedOnObject].(bool)
+	return recorded
+}
 
 // StashRestubProvenance records e's current target + resolved provenance in its
 // Meta and clears the live provenance, so a restubbed edge no longer advertises

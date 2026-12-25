@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"fmt"
 	"iter"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -217,6 +218,33 @@ func TestFileLocationsPlanLock(t *testing.T) {
 					require.NotContains(t, plan, banned, "generation %d plan:\n%s", g, plan)
 				}
 			}
+		})
+	}
+}
+
+// The directory index behind import resolution reads every file of the base
+// generation. It must not fetch the wide node rows, and must return the rows
+// and order of the paged read.
+func TestBaseFileIdentitiesReadTheCoveringIndex(t *testing.T) {
+	s := openScopedProjectionTestStore(t)
+	s.stopCheckpointLoop()
+	s.stopMaintenanceLane()
+	for _, g := range []int64{0, 31} {
+		writeFileLocationFixture(t, s, g, scopedProjectionPage+1)
+	}
+	for name, repos := range map[string][]string{"all": nil, "none": {}, "one": {"b"}, "several": {"b", "", "a", "b"}} {
+		t.Run(name, func(t *testing.T) {
+			read := func() []graph.FileNodeIdentity { return slices.Collect(s.FileNodeIdentitiesSeq(repos)) }
+			var got []graph.FileNodeIdentity
+			statements := observeReadStatements(t, func() { got = read() })
+			for _, q := range statements {
+				require.Contains(t, q, "INDEXED BY nodes_repo_files")
+			}
+			prev := fileLocationCensusCap
+			fileLocationCensusCap = 0
+			defer func() { fileLocationCensusCap = prev }()
+			require.Equal(t, read(), got)
+			require.Equal(t, name == "none", len(got) == 0)
 		})
 	}
 }

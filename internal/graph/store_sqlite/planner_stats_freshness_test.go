@@ -1008,7 +1008,7 @@ func TestEnsurePlannerStatsFresh_RefreshesOnlyTheNamedFamily(t *testing.T) {
 		t.Fatalf("fixture was not fresh: refreshed=%v reason=%q", first.Refreshed, first.Reason)
 	}
 
-	edgeIndexes := []string{"edges_by_kind", "edges_by_from_line", "edges_by_from_line_kind"}
+	edgeIndexes := []string{"edges_by_kind", "edges_by_from_line_kind"}
 	before := map[string]string{}
 	for _, idx := range edgeIndexes {
 		stat, ok := statRowFor(t, s, idx)
@@ -1256,7 +1256,7 @@ func TestStampPlannerStatsRefresh_SkipsTheCounterReadOnASharedHandle(t *testing.
 // of any store fixture.
 func TestPlannerStatsWorkList(t *testing.T) {
 	present := []string{
-		"edges_by_from_line", "edges_by_from_line_kind", "edges_by_kind",
+		"edges_by_from_line_kind", "edges_by_kind",
 		"nodes_by_file", "nodes_by_kind", "nodes_go_receiver_type",
 	}
 	for _, tc := range []struct {
@@ -1284,20 +1284,20 @@ func TestPlannerStatsWorkList(t *testing.T) {
 		{
 			name:   "edges growth takes the named index first, then its family",
 			reason: "growth:edges_by_kind believed=100 actual=300 base=100",
-			want:   []string{"edges_by_kind", "edges_by_from_line", "edges_by_from_line_kind"},
+			want:   []string{"edges_by_kind", "edges_by_from_line_kind"},
 		},
 		{
 			name:    "a missing row backfills every index without statistics, named one first",
 			reason:  "missing:nodes_go_receiver_type",
 			hasStat: map[string]bool{"edges_by_kind": true, "nodes_by_kind": true},
-			want:    []string{"nodes_go_receiver_type", "edges_by_from_line", "edges_by_from_line_kind", "nodes_by_file"},
+			want:    []string{"nodes_go_receiver_type", "edges_by_from_line_kind", "nodes_by_file"},
 		},
 		{
 			name:   "a store with no statistics at all backfills everything present",
 			reason: "missing:nodes_by_kind",
 			want: []string{
 				"nodes_by_kind",
-				"edges_by_from_line", "edges_by_from_line_kind", "edges_by_kind",
+				"edges_by_from_line_kind", "edges_by_kind",
 				"nodes_by_file", "nodes_go_receiver_type",
 			},
 		},
@@ -1312,7 +1312,7 @@ func TestPlannerStatsWorkList(t *testing.T) {
 			name:   "a missing verdict always re-analyzes the index it named",
 			reason: "missing:nodes_by_kind",
 			hasStat: map[string]bool{
-				"edges_by_from_line": true, "edges_by_from_line_kind": true, "edges_by_kind": true,
+				"edges_by_from_line_kind": true, "edges_by_kind": true,
 				"nodes_by_file": true, "nodes_by_kind": true, "nodes_go_receiver_type": true,
 			},
 			want: []string{"nodes_by_kind"},
@@ -1325,7 +1325,7 @@ func TestPlannerStatsWorkList(t *testing.T) {
 			name:   "an index absent from the schema is never scheduled",
 			reason: "missing:nodes_by_repo",
 			hasStat: map[string]bool{
-				"edges_by_from_line": true, "edges_by_from_line_kind": true, "edges_by_kind": true,
+				"edges_by_from_line_kind": true, "edges_by_kind": true,
 				"nodes_by_file": true, "nodes_by_kind": true, "nodes_go_receiver_type": true,
 			},
 			want: nil,
@@ -1760,7 +1760,7 @@ func TestEnsurePlannerStatsFresh_RepairsAReceiverOnlyVerdict(t *testing.T) {
 // and stop at the first hit, so the nodes verdict always wins and its pass
 // rebuilds only the indexes on nodes. Move the edges component of the anchor as
 // well and it lands on exactly the total that was about to produce the edges
-// verdict — so edges_by_kind, edges_by_from_line and edges_by_from_line_kind
+// verdict — so edges_by_kind and edges_by_from_line_kind
 // keep the figures the cold load gave them for the life of a proportionally
 // growing store, and nothing at Open repairs a row that believes 100 over 400.
 // Those are the rows the receiver/edge joins issue #651 is about are costed
@@ -2251,7 +2251,7 @@ func TestEnsurePlannerStatsFresh_UnanchoredFamilyConvergesAcrossADeferral(t *tes
 		if !done.Refreshed {
 			t.Fatalf("the boundary after the deferral was quiet (stale=%v reason=%q): the unanchored "+
 				"edges verdict cleared itself against the row the deferred pass had just rewritten, and "+
-				"edges_by_from_line / edges_by_from_line_kind keep their cold-load figures", done.Stale, done.Reason)
+				"edges_by_from_line_kind keep their cold-load figures", done.Stale, done.Reason)
 		}
 		if got, want := s.plannerStatsGateHolds.Load()-holds, int64(len(work)-1); got != want {
 			t.Errorf("the resumed pass took the write gate %d time(s) for %d remaining index(es) (%v)",

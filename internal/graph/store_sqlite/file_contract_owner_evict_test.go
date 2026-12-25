@@ -243,7 +243,7 @@ func sqliteContractFileHistoricalRows(t *testing.T, db *sql.DB) map[string][]str
 	result := make(map[string][]string)
 	for _, query := range []struct{ table, order string }{
 		{"nodes", "id"},
-		{"edges", "from_id, to_id, kind, file_path, line"},
+		{"edges", "from_key, to_key, kind, file_key, line"},
 	} {
 		rows, err := db.Query("SELECT * FROM " + query.table + " WHERE view_gen = 7 ORDER BY " + query.order)
 		require.NoError(t, err)
@@ -351,20 +351,20 @@ func TestSQLiteContractFileEvictionQueryPlans(t *testing.T) {
 		{"affected_contracts", `SELECT * FROM nodes WHERE view_gen = ? AND kind = ? AND id IN (
 SELECT id FROM nodes WHERE file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND view_gen = ?
 UNION
-SELECT to_id FROM edges WHERE from_id IN (SELECT id FROM nodes WHERE file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND view_gen = ?)
+SELECT (SELECT text FROM symbol_ids WHERE key = to_key) FROM edges WHERE from_key IN (SELECT key FROM symbol_ids WHERE text IN (SELECT id FROM nodes WHERE file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND view_gen = ?))
 AND view_gen = ? AND kind IN (?, ?, ?))`,
 			[]any{int64(0), string(graph.KindContract), string(files), int64(0), string(files), int64(0), int64(0), string(graph.EdgeProvides), string(graph.EdgeConsumes), string(graph.EdgeHandlesRoute)},
 			[]string{"nodes", "edges"}},
-		{"surviving_owners", `SELECT owner.to_id, owner.from_id, source.repo_prefix, owner.meta FROM edges AS owner
-JOIN nodes AS source ON source.id = owner.from_id AND source.view_gen = ?
-WHERE owner.to_id IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+		{"surviving_owners", `SELECT (SELECT text FROM symbol_ids WHERE key = owner.to_key), (SELECT text FROM symbol_ids WHERE key = owner.from_key), source.repo_prefix, owner.meta FROM edges AS owner
+CROSS JOIN nodes AS source ON source.id = (SELECT text FROM symbol_ids WHERE key = owner.from_key) AND source.view_gen = ?
+WHERE owner.to_key IN (SELECT key FROM symbol_ids WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))
 AND owner.view_gen = ? AND owner.kind IN (?, ?, ?)
 AND source.file_path NOT IN (SELECT CAST(value AS TEXT) FROM json_each(?))
-AND owner.file_path NOT IN (SELECT CAST(value AS TEXT) FROM json_each(?))`,
+AND owner.file_key NOT IN (SELECT key FROM edge_paths WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))`,
 			[]any{int64(0), string(ids), int64(0), string(graph.EdgeProvides), string(graph.EdgeConsumes), string(graph.EdgeHandlesRoute), string(files), string(files)},
 			[]string{"owner", "source"}},
-		{"incident_closure_ids", `SELECT DISTINCT to_id FROM edges
-WHERE from_id IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+		{"incident_closure_ids", `SELECT DISTINCT to_key FROM edges
+WHERE from_key IN (SELECT key FROM symbol_ids WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))
 AND view_gen = ? AND kind IN (?, ?, ?)`,
 			[]any{string(ids), int64(0), string(graph.EdgeProvides), string(graph.EdgeConsumes), string(graph.EdgeHandlesRoute)},
 			[]string{"edges"}},
@@ -374,14 +374,14 @@ AND id IN (SELECT CAST(value AS TEXT) FROM json_each(?))`,
 			[]string{"nodes"}},
 	}
 	nodeScoped := `((file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND view_gen = ?) AND kind <> ?) OR (id IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND kind = ? AND view_gen = ?)`
-	for _, column := range []string{"from_id", "to_id"} {
+	for _, column := range []string{"from_key", "to_key"} {
 		queries = append(queries, struct {
 			name, sql  string
 			args       []any
 			mustSearch []string
 		}{
 			"delete_" + column,
-			`DELETE FROM edges WHERE ` + column + ` IN (SELECT id FROM nodes WHERE ` + nodeScoped + `) AND view_gen = ?`,
+			`DELETE FROM edges WHERE ` + column + ` IN (SELECT key FROM symbol_ids WHERE text IN (SELECT id FROM nodes WHERE ` + nodeScoped + `)) AND view_gen = ?`,
 			[]any{string(files), int64(0), string(graph.KindContract), string(ids), string(graph.KindContract), int64(0), int64(0)},
 			[]string{"edges", "nodes"},
 		})

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -23,6 +24,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer/source"
+	"github.com/zzet/gortex/internal/semantic"
 )
 
 // staleDerivationTreeA is the committed state the base corpus indexes: a
@@ -68,23 +70,30 @@ type staleDerivationFixture struct {
 // derived fingerprints.
 func newStaleDerivationFixture(t *testing.T) staleDerivationFixture {
 	t.Helper()
+	return newStaleDerivationFixtureOf(t, staleDerivationTreeA(), staleDerivationTreeB(), nil, nil)
+}
+
+// newStaleDerivationFixtureOf is newStaleDerivationFixture over other trees,
+// with the go/types pass when semantics is set and with the given stamps.
+func newStaleDerivationFixtureOf(t *testing.T, a, b map[string]string, semantics *semantic.Manager, stamps map[string]int) staleDerivationFixture {
+	t.Helper()
 	builderIsolateGit(t)
 	repoDir := builderTempDir(t, "stale-repo")
 	builderGit(t, repoDir, "init", "--initial-branch=main")
-	builderWriteTree(t, repoDir, staleDerivationTreeA())
+	builderWriteTree(t, repoDir, a)
 	builderGit(t, repoDir, "add", "-A")
 	builderGit(t, repoDir, "commit", "-m", "A")
 	treeA := builderGit(t, repoDir, "rev-parse", "HEAD^{tree}")
 	baseDir := builderTempDir(t, "stale-base")
-	builderWriteTree(t, baseDir, staleDerivationTreeA())
-	builderWriteTree(t, repoDir, staleDerivationTreeB())
+	builderWriteTree(t, baseDir, a)
+	builderWriteTree(t, repoDir, b)
 	builderGit(t, repoDir, "add", "-A")
 	builderGit(t, repoDir, "commit", "-m", "B")
 	treeB := builderGit(t, repoDir, "rev-parse", "HEAD^{tree}")
 	commitB := builderGit(t, repoDir, "rev-parse", "HEAD")
 
 	store := builderOpenStore(t, "stale-base")
-	builderIndex(t, store, baseDir)
+	builderIndexSemantic(semantics)(t, store, baseDir)
 	ctx := context.Background()
 	changes, err := diffTreeChanges(ctx, repoDir, treeA, treeB)
 	if err != nil {
@@ -97,9 +106,11 @@ func newStaleDerivationFixture(t *testing.T) staleDerivationFixture {
 	t.Cleanup(func() { _ = target.Close() })
 
 	saved := derivationStampsForBuild
-	derivationStampsForBuild = func() map[string]int { return nil }
+	derivationStampsForBuild = func() map[string]int { return stamps }
 	defer func() { derivationStampsForBuild = saved }()
-	generationID, _, err := builderNewBuilder(store).Build(ctx, BuildRequest{
+	builder := builderNewBuilder(store)
+	builder.Semantic = semantics
+	req := BuildRequest{
 		Identity: GenerationIdentity{
 			OwnerKind: "dedicated_graph", GraphID: "graph-stale", LayerID: "layer-" + treeB,
 			CheckoutID: "checkout-stale", GenerationKind: CommitLayerGenerationKind,
@@ -110,7 +121,11 @@ func newStaleDerivationFixture(t *testing.T) staleDerivationFixture {
 		PrePublish: func(ctx context.Context, generationID int64) error {
 			return makeGenerationStale(store.AtGeneration(generationID))
 		},
-	})
+	}
+	if semantics != nil {
+		req.RootPath, req.committedTypecheck = repoDir, &committedTypecheckStage{CheckoutID: "checkout-stale"}
+	}
+	generationID, _, err := builder.Build(ctx, req)
 	if err != nil {
 		t.Fatalf("build the commit layer: %v", err)
 	}
@@ -292,6 +307,81 @@ func TestStartupCorrectionMakesAStaleBaseAWholeIndex(t *testing.T) {
 	}
 	if !seen {
 		t.Fatal("no derived pass ran for the save")
+	}
+}
+
+// An index written before the capability pass read the calls the Go type checker
+// confirmed gets their executes_process links from the startup correction. It
+// reads the stored call edges, so no file is parsed again.
+func TestStartupCorrectionLinksProcessCallsTheGoTypeCheckerConfirmed(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0") // the fixture is below the enrichment admission floor
+	treeA := map[string]string{
+		"go.mod":  "module example.com/sample\n\ngo 1.22\n",
+		"main.go": "package main\n\nfunc main() {}\n",
+	}
+	treeB := map[string]string{
+		"go.mod":  treeA["go.mod"],
+		"main.go": "package main\n\nfunc main() { _ = list() }\n",
+		"start.go": `package main
+
+import (
+	"os/exec"
+	"syscall"
+)
+
+func list() error { return exec.Command("ls").Run() }
+
+func replace() error { return syscall.Exec("/bin/ls", nil, nil) }
+`,
+	}
+	f := newStaleDerivationFixtureOf(t, treeA, treeB, goTypesManager(t), map[string]int{
+		derivationPassCapability:       1, // the version that left the links out
+		derivationPassFileFingerprints: fileFingerprintDerivationVersion,
+	})
+	own := f.store.AtGeneration(f.generation)
+	for from, call := range map[string]string{
+		builderRepoPrefix + "/start.go::list":    "ext::go:os/exec::Command",
+		builderRepoPrefix + "/start.go::replace": "ext::go:syscall::Exec",
+	} {
+		confirmed := false
+		for _, edge := range own.GetOutEdges(from) {
+			confirmed = confirmed || edge.Kind == graph.EdgeCalls && edge.To == call
+		}
+		if !confirmed {
+			t.Fatalf("fixture: %s has no call to %s", from, call)
+		}
+	}
+	links := func() map[string]string {
+		got := map[string]string{}
+		for edge := range own.EdgesByKind(graph.EdgeExecutesProcess) {
+			got[edge.From] = edge.To
+		}
+		return got
+	}
+	if got := links(); len(got) != 0 {
+		t.Fatalf("fixture: the stale layer already has links: %v", got)
+	}
+
+	env := f.env(t)
+	env.parser = func() *Indexer {
+		t.Error("the correction parses the files again")
+		return nil
+	}
+	lifecycle := newGenerationRetirementLifecycle(f.store, time.Now())
+	lifecycle.derivationEnvHook = func(store_sqlite.ViewGeneration) (derivationEnv, bool) { return env, true }
+	report, err := lifecycle.CorrectStaleDerivations(context.Background())
+	if err != nil {
+		t.Fatalf("correct: %v", err)
+	}
+	if report.Corrected != 1 {
+		t.Fatalf("correction report = %+v; want the capability pass of the one generation corrected", report)
+	}
+	want := map[string]string{
+		builderRepoPrefix + "/start.go::list":    "string::process::exec.Command",
+		builderRepoPrefix + "/start.go::replace": "string::process::syscall.Exec",
+	}
+	if got := links(); !maps.Equal(got, want) {
+		t.Fatalf("links after the correction = %v, want %v", got, want)
 	}
 }
 

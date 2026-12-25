@@ -163,7 +163,7 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 		"changed_symbols": []any{}, "changed_files": []string{}, "file_changes": []any{},
 		"files_pending": true, "risk": riskUnknown, "complete": false, "graph_status": "pending",
 		"summary": "the full answer was not ready by answer_deadline; this names the tree being diffed",
-		"scope":   req.GetString("scope", "unstaged"), "repo": target.prefix, "repo_root": target.root,
+		"scope":   target.scope, "repo": target.prefix, "repo_root": target.root,
 	}
 	if target.file != "" {
 		pending["target_file"] = target.file

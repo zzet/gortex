@@ -20,7 +20,9 @@ the operational side.
   session keeps its binding when another worktree is created; to use the new
   worktree, start a new session in it or select its view explicitly with
   `view:{kind:"worktree",path:"/absolute/path/to/worktree"}`. Do not track or
-  restart the daemon to make a worktree visible.
+  restart the daemon to make a worktree visible. On Linux and macOS, a session
+  moves along when the agent itself changes its working directory, for example
+  into a new worktree.
 
 ## Recommended setup for a new worktree
 

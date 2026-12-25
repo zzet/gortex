@@ -1,6 +1,8 @@
 package indexer
 
 import (
+	"context"
+	"path"
 	"sort"
 	"strings"
 
@@ -54,13 +56,25 @@ var knownExecSchemes = map[string]bool{
 // against the exec tables. The resolver may leave a call unresolved
 // (unresolved::exec.Command), resolve it onto a fully-qualified external
 // node ID (stdlib::os/exec::Command, optionally <repo>::-prefixed), or
-// keep a Rust-style path spelling (Command::new). Returning both the
-// as-written form and the collapsed pkg.Symbol form lets one matcher
-// cover all of them — so Go os/exec calls (the common case) produce an
-// executes_process edge whether or not the import resolved.
+// keep a Rust-style path spelling (Command::new). The Go type checker
+// moves the calls it confirms onto a node ID of its own
+// (ext::go:os/exec::Command). Returning both the as-written form and the
+// collapsed pkg.Symbol form lets one matcher cover all of them — so Go
+// os/exec calls (the common case) produce an executes_process edge
+// whether or not the import resolved.
 func execCalleeCandidates(to string) []string {
 	to = strings.TrimPrefix(to, "unresolved::")
 	cands := []string{to}
+	if target, ok := strings.CutPrefix(to, goExternalSymbolPrefix); ok {
+		// The type checker names the exact package, so the exec package of
+		// another module is not taken for os/exec.
+		pkg, sym, _ := strings.Cut(target, "::")
+		switch pkg {
+		case "os/exec", "os", "syscall":
+			cands = append(cands, path.Base(pkg)+"."+sym)
+		}
+		return cands
+	}
 	segs := strings.Split(to, "::")
 	for i, s := range segs {
 		if !knownExecSchemes[s] {
@@ -128,6 +142,11 @@ func synthesizeCapabilityEdges(g graph.Store) (readsEnv, execProc, fieldAccess i
 	return synthesizeCapabilityEdgesScoped(g, nil)
 }
 
+// synthesizeCapabilityEdgesContext is synthesizeCapabilityEdges that writes nothing when ctx is cancelled first.
+func synthesizeCapabilityEdgesContext(ctx context.Context, g graph.Store) (readsEnv, execProc, fieldAccess int, err error) {
+	return synthesizeCapabilityEdgesScopedContext(ctx, g, nil)
+}
+
 // synthesizeCapabilityEdgesScoped is synthesizeCapabilityEdges restricted to the
 // changed repos in an end-of-batch pass. A nil scope runs the whole-graph pass,
 // so the fresh-index / single-repo path is byte-identical.
@@ -145,13 +164,20 @@ func synthesizeCapabilityEdges(g graph.Store) (readsEnv, execProc, fieldAccess i
 // file this pass does not own) and re-affirming an unchanged repo's indirect
 // edges is idempotent via the add() dedup.
 func synthesizeCapabilityEdgesScoped(g graph.Store, changedPrefixes map[string]bool, changedFiles ...string) (readsEnv, execProc, fieldAccess int) {
+	readsEnv, execProc, fieldAccess, _ = synthesizeCapabilityEdgesScopedContext(context.Background(), g, changedPrefixes, changedFiles...)
+	return readsEnv, execProc, fieldAccess
+}
+
+// synthesizeCapabilityEdgesScopedContext is synthesizeCapabilityEdgesScoped with cancellation; an exact-file run is not interrupted.
+func synthesizeCapabilityEdgesScopedContext(ctx context.Context, g graph.Store, changedPrefixes map[string]bool, changedFiles ...string) (readsEnv, execProc, fieldAccess int, err error) {
 	if g == nil {
-		return 0, 0, 0
+		return 0, 0, 0, ctx.Err()
 	}
 	g.ResolveMutex().Lock()
 	defer g.ResolveMutex().Unlock()
 	if len(changedFiles) > 0 {
-		return synthesizeCapabilityEdgesForFiles(g, changedFiles)
+		readsEnv, execProc, fieldAccess = synthesizeCapabilityEdgesForFiles(g, changedFiles)
+		return readsEnv, execProc, fieldAccess, nil
 	}
 
 	type edgeKey struct {
@@ -225,6 +251,9 @@ func synthesizeCapabilityEdgesScoped(g graph.Store, changedPrefixes map[string]b
 	// confidence, provenance, or Meta. The fallback preserves adapter behavior.
 	baseByKey := make(map[edgeKey]baseSpec)
 	graph.ScanRepoCapabilityEdges(g, repoPrefixes, 0, func(page []graph.RepoCapabilityEdge) bool {
+		if ctx.Err() != nil {
+			return false
+		}
 		for _, row := range page {
 			input := row.Identity
 			candidate := baseSpec{
@@ -270,6 +299,9 @@ func synthesizeCapabilityEdgesScoped(g graph.Store, changedPrefixes map[string]b
 		}
 		return true
 	})
+	if err := ctx.Err(); err != nil {
+		return 0, 0, 0, err
+	}
 
 	base := make([]baseSpec, 0, len(baseByKey))
 	for _, candidate := range baseByKey {
@@ -311,6 +343,9 @@ func synthesizeCapabilityEdgesScoped(g graph.Store, changedPrefixes map[string]b
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return 0, 0, 0, err
+	}
 	nodes := make([]*graph.Node, 0, len(procNodes))
 	for _, n := range procNodes {
 		nodes = append(nodes, n)
@@ -323,5 +358,5 @@ func synthesizeCapabilityEdgesScoped(g graph.Store, changedPrefixes map[string]b
 		})
 	}
 	g.AddBatch(nodes, collapseCapabilityIdentities(edges))
-	return readsEnv, execProc, fieldAccess
+	return readsEnv, execProc, fieldAccess, nil
 }

@@ -422,6 +422,7 @@ func TestDetectLoweringComposesUntrackedTruncation(t *testing.T) {
 	})
 	req := budgetDetectRequest(map[string]any{
 		"scope":           "unstaged",
+		"base_ref":        "",
 		"answer_deadline": time.Now().Add(2 * time.Second).Format(time.RFC3339Nano),
 	})
 	result, err := f.server.handleDetectChanges(t.Context(), req)

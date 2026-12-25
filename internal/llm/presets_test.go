@@ -87,6 +87,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("atlara preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(atl))
 	}
 
+	fk := Config{Provider: "flatkey"}
+	cp, ok = fk.ActiveCustom()
+	if !ok || cp.BaseURL != "https://router.flatkey.ai/v1" || cp.Model != "deepseek-v4-1-flash-1214" || cp.APIKeyEnv != "FLATKEY_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(fk) != ProfileFrontier {
+		t.Errorf("flatkey preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(fk))
+	}
+
 	flu := Config{Provider: "fluence"}
 	cp, ok = flu.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.fluence.cloud/v1" || cp.Model != "openai/gpt-4.1-mini" || cp.APIKeyEnv != "FLUENCE_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "" || ProfileFor(flu) != ProfileFrontier {
@@ -195,10 +201,10 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("teamorouter preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(tr))
 	}
 
-	ul := Config{Provider: "uberllm"}
-	cp, ok = ul.ActiveCustom()
-	if !ok || cp.BaseURL != "https://api.uberllm.dev/v1" || cp.Model != "deepseek/deepseek-v4-flash" || cp.APIKeyEnv != "UBERLLM_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(ul) != ProfileFrontier {
-		t.Errorf("uberllm preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ul))
+	ml := Config{Provider: "martllm"}
+	cp, ok = ml.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.martllm.com/v1" || cp.Model != "deepseek/deepseek-v4-flash" || cp.APIKeyEnv != "MARTLLM_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(ml) != ProfileFrontier {
+		t.Errorf("martllm preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ml))
 	}
 
 	wr := Config{Provider: "worldrouter"}

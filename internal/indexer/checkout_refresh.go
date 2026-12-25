@@ -299,6 +299,13 @@ func (l *CheckoutLifecycle) RequestBoundCheckoutRefresh(ctx context.Context, che
 	return l.requestBoundCheckoutRefresh(ctx, checkoutID, expectedRoot)
 }
 
+// RequestCommittedCheckoutRefresh is RequestBoundCheckoutRefresh for bytes
+// already on disk: a dormant checkout is started and waited for, not refused.
+func (l *CheckoutLifecycle) RequestCommittedCheckoutRefresh(ctx context.Context, checkoutID, expectedRoot string) (*CheckoutRefreshTicket, error) {
+	l.awaitMutationCoordinator(ctx, checkoutID)
+	return l.requestBoundCheckoutRefresh(ctx, checkoutID, expectedRoot)
+}
+
 // requestBoundCheckoutRefresh is RequestCheckoutRefresh admitting the ticket
 // without a working-copy sample (bindAtCompletion, HEAD unbound): the caller's
 // promise — the route describes the working copy at some instant after its
@@ -516,6 +523,14 @@ func (c *CheckoutCoordinator) reportCheckoutCycle(ctx context.Context, through u
 	if a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt); a != nil {
 		out = a.outcome(out)
 	}
+	// A commit layer that is still missing stays noted only if another cycle
+	// follows by itself: this one was held, interrupted or stepped aside, or
+	// waits for WAL headroom. A base copy that starts in between fills the log
+	// and takes the memory the next try needs. A deferred cycle may wait for
+	// the base itself.
+	if c.commitLayerCurrent.Load() || !out.Rescheduled && !errors.Is(out.Err, store_sqlite.ErrWarmupWALPressure) {
+		c.noteCommitLayer(false)
+	}
 	if out.Rescheduled && out.YieldedTo == "byte_mutation" {
 		viewmetrics.Count(viewmetrics.CheckoutByteHandoffTotal, viewmetrics.ByteHandoffInterrupted)
 		if c.logger != nil {
@@ -546,6 +561,7 @@ func (c *CheckoutCoordinator) guardCheckoutRefreshCycle(ctx context.Context, thr
 	if c.logger != nil {
 		c.logger.Warn("checkout coordinator: storage failure", zap.String("checkout", c.checkoutID), zap.Error(err))
 	}
+	c.noteCommitLayer(false)
 	c.completeCheckoutRefreshTickets(ctx, through, CheckoutCycle{Err: err})
 }
 

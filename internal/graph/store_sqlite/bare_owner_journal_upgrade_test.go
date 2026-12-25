@@ -32,6 +32,9 @@ func TestOpenReconcilesBareOwnerJournal(t *testing.T) {
 			}
 			intents, err := f.c.ListTrackingIntents(ctx, observation.Target.CheckoutID)
 			require.NoError(t, err)
+			if tc.version < currentSchemaVersion {
+				useTextEdges(t, f.store.writerDB)
+			}
 			require.NoError(t, setUserVersion(f.store.writerDB, tc.version))
 			require.NoError(t, f.store.Close())
 
