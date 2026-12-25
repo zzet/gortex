@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -82,8 +83,15 @@ func (r *Resolver) attributeNonGoModuleImports() {
 func (r *Resolver) attributeNonGoModuleImportsForFiles(nodesByFile map[string][]*graph.Node) {
 	var plan moduleImportPlan
 	existingDepends := make(map[string]map[string]struct{})
-	for _, nodes := range nodesByFile {
-		for _, file := range nodes {
+	// Sorted, so the import that names a module node does not depend on map
+	// order when two saved files import it in different forms.
+	paths := make([]string, 0, len(nodesByFile))
+	for path := range nodesByFile {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		for _, file := range nodesByFile[path] {
 			if file == nil || file.Kind != graph.KindFile || (file.Language != "python" && file.Language != "dart") {
 				continue
 			}
