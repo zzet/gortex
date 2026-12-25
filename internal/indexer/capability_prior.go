@@ -296,6 +296,19 @@ func captureCapabilityPrior(
 	return prior
 }
 
+// restoreSourcesOf adds the sources of parked field uses whose former target,
+// and with it their accesses_field row, stays in the graph.
+func (p *capabilityPrior) restoreSourcesOf(parked []graph.EdgeReindex) {
+	for _, move := range parked {
+		if move.Edge.Kind != graph.EdgeReads && move.Edge.Kind != graph.EdgeWrites {
+			continue
+		}
+		if _, replaced := p.priorIDs[move.OldTo]; !replaced && p.restoration[move.Edge.From] == nil {
+			p.restoration[move.Edge.From] = make(map[string]struct{})
+		}
+	}
+}
+
 func (p *capabilityPrior) merge(other *capabilityPrior) *capabilityPrior {
 	if other == nil {
 		return p
