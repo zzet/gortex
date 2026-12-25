@@ -215,7 +215,7 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 					continue
 				}
 				target := targets[candidate.target]
-				if target == nil || target.Name != name || otherGoForm(edge, target) {
+				if target == nil || target.Name != name || otherGoForm(edge, target) || otherGoPackage(edge, candidate.edge.Meta) {
 					continue
 				}
 				if _, inReparsed := reparsed[target.FilePath]; inReparsed {

@@ -75,9 +75,9 @@ type reuseVal struct {
 	resolution string
 	// semanticMeta is the provenance a semantic confirmation stamped on the
 	// captured bind (confirmed_from_origin, semantic_source) plus the
-	// importer-owned markers in reuseCarriedMetaKeys (go_import). Only a
-	// per-file delta's change set keeps the provenance (pruneBuiltinReuse);
-	// every other caller strips it and keeps the markers.
+	// importer-owned markers in reuseCarriedMetaKeys (go_import, go_selector).
+	// Only a per-file delta's change set keeps the provenance
+	// (pruneBuiltinReuse); every other caller strips it and keeps the markers.
 	semanticMeta map[string]any
 	// jsBindingName / jsBindingModule restore an exact JS/TS bind's binding
 	// evidence (JSBindingNameMeta, JSBindingModuleMeta), which the reverse
@@ -176,9 +176,11 @@ func poisonUnresolvedJSReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge) {
 // includeSemanticMeta keeps the bind's confirmation provenance; only a
 // caller that later strips or prunes it per stage passes true.
 func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.Node, includeSemanticMeta bool) {
-	var semMeta map[string]any
-	if includeSemanticMeta {
-		semMeta = reuseSemanticMeta(e)
+	semMeta := reuseSemanticMeta(e)
+	if !includeSemanticMeta {
+		for _, key := range reuseSemanticMetaKeys {
+			delete(semMeta, key)
+		}
 	}
 	k := reuseKey{from: e.From, kind: e.Kind, recv: edgeReceiverType(e), qualifier: edgeBindingQualifier(e).reuseKey(), name: target.Name}
 	if !reusableResolvedEdge(e) {
@@ -338,7 +340,7 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 		return nil
 	}
 	v := reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
-	if v != nil && otherGoForm(e, v.target) {
+	if v != nil && (otherGoForm(e, v.target) || otherGoPackage(e, v.semanticMeta)) {
 		return nil
 	}
 	return v
@@ -366,6 +368,19 @@ func otherGoForm(e *graph.Edge, target *graph.Node) bool {
 }
 
 // applyReuseVal points a pending edge at a captured resolution.
+// otherGoPackage reports a pending Go reference that is not the call a bound
+// link was written as. The resolver notes the import path and the name of a
+// call like errs.Error() on its link. Neither err.Error() nor errs.Error() of
+// another import means that link's target.
+func otherGoPackage(e *graph.Edge, bound map[string]any) bool {
+	spec := stringMeta(bound, "go_selector")
+	if spec == "" {
+		spec = stringMeta(bound, "go_import")
+	}
+	name := graph.UnresolvedName(e.To)
+	return spec != "" && (strings.HasPrefix(name, "*.") || strings.HasPrefix(name, "extern::")) && name != "extern::"+spec
+}
+
 func applyReuseVal(e *graph.Edge, v *reuseVal) {
 	e.To = v.to
 	e.Confidence = v.confidence
@@ -456,7 +471,7 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 				continue
 			}
 			// Neither indexFile nor the metadata refresh strips confirmation
-			// provenance, so it is not captured here.
+			// provenance, so only the binding markers are captured here.
 			recordReuseEdge(reuse, e, tgt, false)
 		}
 	}

@@ -5,6 +5,7 @@ package indexer
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -14,6 +15,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/semantic"
 )
 
 // A call can wait for a save of another file: its function is written later, or
@@ -107,6 +109,132 @@ func TestSavesKeepMembersApartFromBareNames(t *testing.T) {
 			r.requireEdge("repo/use.go::Edit -calls-> repo/use.go::help")
 		}
 		r.requireFresh()
+	}
+}
+
+// A function may call errs.Error() next to err.Error(). Saves keep the two
+// apart, on one line as well, and when the package call goes or gets another
+// import. A right link that the Go check confirmed stays confirmed, also for a
+// package that has another name than its folder.
+func TestSavesKeepPackageCallsApartFromMembers(t *testing.T) {
+	const (
+		mail = "repo/go-mail/mail.go::Send"
+		use  = `package use
+
+import (
+	errs "example.test/use/errs"
+	"example.test/use/go-mail"
+	"example.test/use/other"
+)
+
+func Use(err error) error {
+	show(err.Error())
+	return errs.Error(1, err)
+}
+
+func Line(err error) error {
+	_ = other.Error(1, err)
+	return errs.Error(2, show(err.Error()))
+}
+
+func Other(err error) error { return errs.Error(3, err) }
+
+func Mail() { mail.Send() }
+
+func Value() { run(errs.Error) }
+
+func run(f func(int, error) error) {}
+
+func show(s string) error { return nil }
+`
+		gone = "package use\n\nimport \"example.test/use/errs\"\n\nfunc Gone(err error) string {\n\t_ = errs.Error(1, err)\n\treturn err.Error()\n}\n"
+	)
+	files := map[string]string{
+		"go.mod": "module example.test/use\n\ngo 1.24\n", "use.go": use, "gone.go": gone,
+		"errs/errs.go":    "package errs\n\nfunc Error(code int, err error) error { return err }\n",
+		"other/other.go":  "package other\n\nfunc Error(code int, err error) error { return err }\n",
+		"go-mail/mail.go": "package mail\n\nfunc Send() {}\n",
+	}
+	saves := []struct{ name, file, old, new string }{
+		{"comment", "use.go", "\nfunc run", "\n// note\nfunc run"},
+		{"second comment", "use.go", "\nfunc run", "\n// again\nfunc run"},
+		{"line in the body", "use.go", "error {\n\tshow(", "error {\n\tshow(\"\")\n\tshow("},
+		{"package call gone", "use.go", "return errs.Error(1, err)", "return nil"},
+		{"call of another package", "use.go", "errs.Error(3", "other.Error(3"},
+		{"another import under the name", "use.go", `errs "example.test/use/errs"`, `errs "example.test/use/other"`},
+		{"comment in the other file", "gone.go", "\nfunc", "\n// note\nfunc"},
+		{"package call and import gone", "gone.go", "import \"example.test/use/errs\"\n\n// note\nfunc Gone(err error) string {\n\t_ = errs.Error(1, err)\n", "func Gone(err error) string {\n"},
+	}
+	calls := func(r *linkRepo) (out []string) {
+		for _, e := range r.edges() {
+			for _, from := range []string{"Use", "Line", "Other", "Value"} {
+				if strings.HasPrefix(e, "repo/use.go::"+from+" -calls-> ") || strings.HasPrefix(e, "repo/use.go::"+from+" -references-> ") {
+					out = append(out, e)
+				}
+			}
+			if strings.HasPrefix(e, "repo/gone.go::Gone -calls-> ") {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	want := map[string][]string{}
+	for way, save := range map[string]func(r *linkRepo, path string) error{
+		"batch": func(r *linkRepo, path string) error {
+			_, err := r.mi.IncrementalReindexRepo("repo", []string{path})
+			return err
+		},
+		"watched": func(r *linkRepo, path string) error {
+			_, err := r.mi.GetIndexer("repo").incrementalPointWatcherPath(r.root, path)
+			return err
+		},
+		"single file": func(r *linkRepo, path string) error { return r.mi.GetIndexer("repo").IndexFile(path) },
+	} {
+		t.Run(way, func(t *testing.T) {
+			r := newLinkRepo(t, files)
+			var confirmed []graph.EdgeReindex
+			for _, e := range r.store.AllEdges() {
+				oldTo := e.To
+				if e.Kind == graph.EdgeCalls && e.From == "repo/use.go::Mail" {
+					e.To = mail
+				}
+				if e.Kind == graph.EdgeCalls && (e.To == mail || !graph.IsUnresolvedTarget(e.To) && strings.HasSuffix(e.To, "::Error")) {
+					semantic.ConfirmEdge(e, "go-types")
+					confirmed = append(confirmed, graph.EdgeReindex{Edge: e, OldTo: oldTo})
+				}
+			}
+			require.Len(t, confirmed, 6)
+			r.store.ReindexEdges(confirmed)
+			requireConfirmed := func(from, to, selector string) {
+				t.Helper()
+				for _, e := range r.store.GetOutEdges(from) {
+					if e.Kind == graph.EdgeCalls && e.To == to {
+						require.Equal(t, graph.OriginLSPResolved, e.Origin)
+						require.Equal(t, selector, stringMeta(e.Meta, "go_selector"))
+						return
+					}
+				}
+				t.Fatalf("%s does not call %s", from, to)
+			}
+			for i, s := range saves {
+				require.Contains(t, r.files[s.file], s.old, s.name)
+				r.files[s.file] = strings.Replace(r.files[s.file], s.old, s.new, 1)
+				r.write(s.file)
+				require.NoError(t, save(r, filepath.Join(r.root, s.file)), s.name)
+				if want[s.name] == nil {
+					want[s.name] = calls(newLinkRepo(t, r.files))
+				}
+				require.Equal(t, want[s.name], calls(r), s.name)
+				requireConfirmed("repo/use.go::Mail", mail, "")
+				if i < 3 {
+					requireConfirmed("repo/use.go::Use", "repo/errs/errs.go::Error", "example.test/use/errs::Error")
+				}
+			}
+			r.requireEdge("repo/use.go::Use -calls-> unresolved::*.Error")
+			r.requireEdge("repo/use.go::Line -calls-> unresolved::*.Error")
+			r.requireEdge("repo/use.go::Other -calls-> repo/other/other.go::Error")
+			r.requireEdge("repo/gone.go::Gone -calls-> unresolved::*.Error")
+		})
 	}
 }
 
