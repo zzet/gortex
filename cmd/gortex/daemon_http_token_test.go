@@ -57,6 +57,76 @@ func TestLoadOrCreateHTTPToken(t *testing.T) {
 	require.Empty(t, token)
 }
 
+func TestCreateHTTPTokenFailureLeavesNoFile(t *testing.T) {
+	previous := openNewHTTPTokenFile
+	t.Cleanup(func() { openNewHTTPTokenFile = previous })
+	for _, tc := range []struct {
+		name, want string
+		spoil      func(path string, f *os.File) (*os.File, error)
+	}{
+		{"modes are not kept", "set GORTEX_DAEMON_HTTP_TOKEN", func(_ string, f *os.File) (*os.File, error) {
+			return f, f.Chmod(0o777)
+		}},
+		{"write fails", "http-token", func(path string, f *os.File) (*os.File, error) {
+			if err := f.Close(); err != nil {
+				return nil, err
+			}
+			return os.Open(path)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" && tc.name == "modes are not kept" {
+				t.Skip("Windows reports no such modes")
+			}
+			openNewHTTPTokenFile = func(path string) (*os.File, error) {
+				f, err := previous(path)
+				if err != nil {
+					return nil, err
+				}
+				return tc.spoil(path, f)
+			}
+			path := filepath.Join(t.TempDir(), "http-token")
+			token, err := loadOrCreateHTTPToken(path)
+			require.ErrorContains(t, err, tc.want)
+			require.Empty(t, token)
+			require.NoFileExists(t, path)
+		})
+	}
+}
+
+func TestLoadOrCreateHTTPTokenRefusesLink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating links needs a privilege on Windows")
+	}
+	dir := t.TempDir()
+	target, link := filepath.Join(dir, "target"), filepath.Join(dir, "http-token")
+	require.NoError(t, os.Symlink(target, link))
+	token, err := loadOrCreateHTTPToken(link)
+	require.ErrorContains(t, err, "not a regular file")
+	require.Empty(t, token)
+	require.NoFileExists(t, target, "a dangling link must not choose where the token goes")
+
+	require.NoError(t, os.WriteFile(target, []byte("planted\n"), 0o600))
+	token, err = loadOrCreateHTTPToken(link)
+	require.ErrorContains(t, err, "not a regular file")
+	require.Empty(t, token)
+}
+
+func TestDaemonHTTPTokenSourceWithoutHome(t *testing.T) {
+	testenv.Sandbox(t)
+	for _, key := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GORTEX_DAEMON_HTTP_TOKEN"} {
+		t.Setenv(key, "")
+	}
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(key, t.TempDir())
+	}
+	source, file, err := daemonHTTPTokenSource(zap.NewNop())
+	require.ErrorContains(t, err, "no home directory")
+	require.Empty(t, file)
+	require.Empty(t, source())
+	require.NoFileExists(t, daemonHTTPTokenFile())
+}
+
 func TestDaemonHTTPTokenSource(t *testing.T) {
 	testenv.Sandbox(t)
 	previous := daemonHTTPAuthToken

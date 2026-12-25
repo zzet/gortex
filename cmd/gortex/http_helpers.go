@@ -75,7 +75,9 @@ func daemonHTTPTokenSource(logger *zap.Logger) (source func() string, file strin
 	var stored string
 	if configuredDaemonHTTPToken() == "" {
 		path := daemonHTTPTokenFile()
-		stored, refused = loadOrCreateHTTPToken(path)
+		if refused = httpTokenHomeError(); refused == nil {
+			stored, refused = loadOrCreateHTTPToken(path)
+		}
 		if refused != nil {
 			logger.Error("daemon: no usable HTTP token; /mcp and /v1 refuse every request", zap.Error(refused))
 		} else {
@@ -91,12 +93,20 @@ func daemonHTTPTokenSource(logger *zap.Logger) (source func() string, file strin
 	}, file, refused
 }
 
+// httpTokenHomeError refuses a token file when no home directory is known: the
+// config directory then lies in the temp directory other users share.
+func httpTokenHomeError() error {
+	if _, err := os.UserHomeDir(); err != nil && !filepath.IsAbs(os.Getenv("XDG_CONFIG_HOME")) {
+		return fmt.Errorf("no home directory for the HTTP token file (%w); set GORTEX_DAEMON_HTTP_TOKEN", err)
+	}
+	return nil
+}
+
 // loadOrCreateHTTPToken returns the token in path, creating the file with a
-// random one when it does not exist. A file other users can access is refused
-// rather than repaired: its token may already be known. Windows reports no such
-// mode; there the profile directory's permissions protect the file.
+// random one when it does not exist. A link is refused, and so is a file other
+// users can access: its token may already be known, so it is not repaired.
 func loadOrCreateHTTPToken(path string) (string, error) {
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return createHTTPToken(path)
 	}
@@ -106,8 +116,8 @@ func loadOrCreateHTTPToken(path string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("HTTP token file %s is not a regular file", path)
 	}
-	if perm := info.Mode().Perm(); runtime.GOOS != "windows" && perm&0o077 != 0 {
-		return "", fmt.Errorf("HTTP token file %s is accessible to other users (mode %04o); delete it and restart the daemon for a new token", path, perm)
+	if !privateHTTPTokenMode(info.Mode()) {
+		return "", fmt.Errorf("HTTP token file %s is accessible to other users (mode %04o); delete it and restart the daemon for a new token, or set GORTEX_DAEMON_HTTP_TOKEN", path, info.Mode().Perm())
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -120,6 +130,18 @@ func loadOrCreateHTTPToken(path string) (string, error) {
 	return token, nil
 }
 
+// privateHTTPTokenMode reports whether mode keeps other users out. Windows
+// reports no such mode; there the directory's permissions protect the file.
+func privateHTTPTokenMode(mode fs.FileMode) bool {
+	return runtime.GOOS == "windows" || mode.Perm()&0o077 == 0
+}
+
+// openNewHTTPTokenFile is a variable so tests can stand in for a filesystem
+// that does not keep modes or fails a write.
+var openNewHTTPTokenFile = func(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+}
+
 func createHTTPToken(path string) (string, error) {
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -129,19 +151,33 @@ func createHTTPToken(path string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", fmt.Errorf("create HTTP token directory: %w", err)
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := openNewHTTPTokenFile(path)
 	if err != nil {
 		return "", fmt.Errorf("create HTTP token file: %w", err)
 	}
-	_, err = f.WriteString(token + "\n")
+	err = writeHTTPToken(f, token)
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		_ = os.Remove(path)
-		return "", fmt.Errorf("write HTTP token file: %w", err)
+		return "", fmt.Errorf("create HTTP token file %s: %w", path, err)
 	}
 	return token, nil
+}
+
+// writeHTTPToken checks the mode the new file really got before the token goes
+// in. On a mount that keeps no modes, the next start would refuse the file.
+func writeHTTPToken(f *os.File, token string) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !privateHTTPTokenMode(info.Mode()) {
+		return fmt.Errorf("this location does not keep the file private (mode %04o); set GORTEX_DAEMON_HTTP_TOKEN instead", info.Mode().Perm())
+	}
+	_, err = f.WriteString(token + "\n")
+	return err
 }
 
 // resolveServerID loads or creates the per-machine server id. When
