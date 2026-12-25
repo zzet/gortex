@@ -603,6 +603,12 @@ type SymbolHit struct {
 	Score  float64
 }
 
+// SymbolExactNameScore is the fixed score of an exact-name hit. A symbol
+// search over a corpus that holds an admissible symbol of the queried name
+// answers with those hits alone, each scored this, and skips full-text
+// ranking.
+const SymbolExactNameScore = 100.0
+
 // SymbolFTSItem is the payload BulkUpsertSymbolFTS takes per node:
 // the node's ID and its pre-tokenised text. Reused so the indexer
 // can preallocate one slice and the backend can iterate without
