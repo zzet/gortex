@@ -34,7 +34,7 @@ func runChainFoldInterruptedPagesReduceOnlyAfterTransactionWork(t *testing.T, ch
 		require.NoError(t, store.Catalog().SetViewGenerationState(ctx, id, ViewGenerationReady, ViewGenerationBuilding))
 	}
 	reference := reservedGeneration(t, store, "budget-reference")
-	_, err := store.FlattenGenerationChain(ctx, []int64{bottom, upper}, reference)
+	_, err := store.FlattenGenerationChain(ctx, []int64{bottom, upper}, reference, nil)
 	require.NoError(t, err)
 	maskQuantumBudget(t)
 	target := reservedGeneration(t, store, "budget-interrupted")

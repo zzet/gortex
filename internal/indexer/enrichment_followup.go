@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"sort"
@@ -33,7 +34,10 @@ import (
 // generations' file masks: derivedDebt reads it off the routed chain
 // bottom-up, so a restart, an undo, a fold and a HEAD move follow from the
 // one rule. A view counts a deferred layer satisfied when a complete layer
-// above it covers its paths (graphview.followupSatisfied).
+// above it covers its paths (graphview.followupSatisfied). A fold drops the
+// rows of the layers that are satisfied within it and keeps a debt that is
+// still open (carryOpenDebt); it has one row for all its paths, so a debt on
+// one of them becomes a debt on all of them.
 //
 // No edit waits for a follow-up: the follow-up takes the build lane at
 // background priority and yields to the checkout's foreground work
@@ -146,7 +150,8 @@ type derivedDebtLayer struct {
 // derivedDebt is the debt of a routed chain, per producer, bottom-up:
 //
 //	debt[p] = debt[p] − deleted(g)   always (a removed file owes nothing)
-//	debt[p] = debt[p] − covered(g)   when g records p complete
+//	debt[p] = debt[p] − covered(g)   when g records p complete, or is a
+//	                                 follow-up that found no type checker
 //	debt[p] = debt[p] ∪ covered(g)   when g records p incomplete with the token
 //	debt[p] unchanged                otherwise (no row, or incomplete for good)
 //
@@ -167,7 +172,8 @@ func derivedDebt(layers []derivedDebtLayer) map[graphview.CapabilityID]DerivedDe
 				continue
 			}
 			switch {
-			case row.State == store_sqlite.ProducerStateComplete:
+			case row.State == store_sqlite.ProducerStateComplete,
+				row.State == store_sqlite.ProducerStateIncomplete && row.Reason == graphview.ReasonGoTypecheckNotRun:
 				for _, p := range g.covered {
 					delete(owed, p)
 				}
@@ -199,6 +205,11 @@ func derivedDebt(layers []derivedDebtLayer) map[graphview.CapabilityID]DerivedDe
 func (c *CheckoutCoordinator) derivedDebtLayers(ctx context.Context, top int64) ([]derivedDebtLayer, error) {
 	chain := c.dirtyChainMembers(ctx, top)
 	slices.Reverse(chain)
+	return c.debtLayersOf(ctx, chain)
+}
+
+// debtLayersOf reads the generations of chain, in its order.
+func (c *CheckoutCoordinator) debtLayersOf(ctx context.Context, chain []int64) ([]derivedDebtLayer, error) {
 	out := make([]derivedDebtLayer, 0, len(chain))
 	for _, id := range chain {
 		handle := c.store.AtGeneration(id)
@@ -227,6 +238,31 @@ func (c *CheckoutCoordinator) derivedDebtLayers(ctx context.Context, top int64) 
 		out = append(out, layer)
 	}
 	return out, nil
+}
+
+// carryOpenDebt records on folded, the copy of chain (oldest first), what the
+// chain still owes the follow-up. The copy keeps a producer's topmost
+// incomplete row, and one that is incomplete for good hides an owed row below
+// it, the only record of that debt.
+//
+// The owed row takes the place of the lasting one, as it does in the copy when
+// the owed layer is on top. It stands for every path of the fold, so the
+// follow-up derives the paths of the lasting gap again too.
+func (c *CheckoutCoordinator) carryOpenDebt(ctx context.Context, chain []int64, folded *store_sqlite.Store) error {
+	layers, err := c.debtLayersOf(ctx, chain)
+	if err != nil {
+		return fmt.Errorf("indexer: read the debt of the folded chain: %w", err)
+	}
+	var rows []store_sqlite.ProducerCompleteness
+	for producer := range derivedDebt(layers) {
+		rows = append(rows, store_sqlite.ProducerCompleteness{
+			Producer: string(producer), State: store_sqlite.ProducerStateIncomplete, Reason: graphview.ReasonDeferredToFollowup,
+		})
+	}
+	if err := folded.SetProducerStates(rows); err != nil {
+		return fmt.Errorf("indexer: record the debt of the folded chain: %w", err)
+	}
+	return nil
 }
 
 // PendingDerived reports, per producer, the paths the checkout's routed

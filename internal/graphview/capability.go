@@ -38,7 +38,8 @@ const (
 	// symbols and node stamps. A working-tree edit may publish before it
 	// (enrichment after publication): its generation then records the
 	// producer incomplete with ReasonDeferredToFollowup, and the follow-up
-	// generation that enriches the same paths records it complete.
+	// generation that enriches the same paths records it complete, or
+	// incomplete with ReasonGoTypecheckNotRun when no type checker ran.
 	CapSemantic CapabilityID = "graph.semantic"
 	// CapContracts reads persisted contract ownership, matching and schema
 	// analysis for the selected view. Its producer can finish independently

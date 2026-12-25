@@ -21,3 +21,11 @@ const ReasonContractsPending = "contracts_pending"
 // result, so the generation stays reusable; code tells it from a truncated
 // closure, which a new build may complete, by this fixed token.
 const ReasonExtendedConfigMissing = "extended_config_missing"
+
+// ReasonGoTypecheckNotRun is the reason of the incomplete graph.semantic row
+// of a follow-up that carries Go code but ran no Go type checker, because none
+// was available or none was admitted. Its paths are not owed again: a new
+// follow-up after every edit would mostly end the same way. A view reads the
+// generation incomplete until complete layers above cover its paths, which a
+// later edit of the same files can still bring.
+const ReasonGoTypecheckNotRun = "go_typecheck_not_run"
