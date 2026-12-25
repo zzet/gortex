@@ -108,7 +108,9 @@ import (
 // declares it.
 // A Go receiver assigned from a constructor has the type the constructor returns,
 // not the type its name suggests.
-const ResolutionSemanticsVersion = 28
+// A Go selector used as a value binds only to a declaration of its own package or
+// of one the file imports, and other repositories don't decide what is unique.
+const ResolutionSemanticsVersion = 29
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

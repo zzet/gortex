@@ -158,6 +158,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 	// negative lookups to one bounded store query per distinct global name.
 	nameMemo := make(map[string][]*graph.Node)
 	prefetchCertainFnValueNames(g, candidates, nameMemo)
+	goPackages := newFnValueGoPackages(g, candidates)
 	for _, edge := range candidates {
 		name, _ := edge.Meta[metaFnValueName].(string)
 		// Resolution scope depends on the captured form. A special form's
@@ -195,7 +196,11 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 		default:
 			targets = appendTarget(nil, sameFileTarget(edge.FilePath, name))
 			if len(targets) == 0 && ungated {
-				targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, name, nameMemo))
+				if isGoFnValue(edge) {
+					targets = appendTarget(nil, goPackages.resolve(edge, name, nameMemo))
+				} else {
+					targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, name, nameMemo))
+				}
 				conf = 0.45
 			}
 		}
