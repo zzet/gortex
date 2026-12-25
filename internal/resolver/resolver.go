@@ -697,8 +697,9 @@ type Resolver struct {
 	priorDeclarations map[string]DeclarationSurface
 	incomingCarried   *incomingCarry
 	// incomingRepos are the repositories whose files the running incoming pass is
-	// about; nil for any.
+	// about; nil for any. incomingFiles are the files, if it knows them.
 	incomingRepos map[string]struct{}
+	incomingFiles []string
 	// evidenceScopingOff is the configuration turning evidence scoping off
 	// (SetEvidenceScoping(false)); the zero value is on. EvidenceScopeEnv
 	// overrides it.
@@ -4030,8 +4031,8 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	// for the whole duration.
 	pendingStarted := time.Now()
 	frontier := r.collectIncrementalFileFrontier([]string{filePath})
-	r.incomingCarried, r.incomingRepos = frontier.carry, frontier.reposOf()
-	defer func() { r.incomingCarried, r.incomingRepos = nil, nil }()
+	r.incomingCarried, r.incomingRepos, r.incomingFiles = frontier.carry, frontier.reposOf(), frontier.paths
+	defer func() { r.incomingCarried, r.incomingRepos, r.incomingFiles = nil, nil, nil }()
 	pending := frontier.pending
 	pendingDuration := time.Since(pendingStarted)
 	// The bound is a fact about THIS save before it is anything else. A refused
@@ -4517,8 +4518,8 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	for _, path := range frontier.paths {
 		stats.ownFiles[path] = struct{}{}
 	}
-	r.incomingCarried, r.incomingRepos = frontier.carry, frontier.reposOf()
-	defer func() { r.incomingCarried, r.incomingRepos = nil, nil }()
+	r.incomingCarried, r.incomingRepos, r.incomingFiles = frontier.carry, frontier.reposOf(), frontier.paths
+	defer func() { r.incomingCarried, r.incomingRepos, r.incomingFiles = nil, nil, nil }()
 	pendingDuration = finish(
 		zap.Int("files", len(frontier.paths)),
 		zap.Int("outgoing_pending", frontier.outgoingPending),

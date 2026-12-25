@@ -3,6 +3,7 @@ package resolver
 import (
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -124,10 +125,10 @@ func rustTypesInCrate(nodes []*graph.Node, file string) []*graph.Node {
 // It also decides which calls the rules for names may link. If its file does not have the
 // type any longer, also not by another name, those would find a method of another one.
 type RustMoves struct {
-	g     graph.Store
-	fresh *parser.ExtractionResult   // of the file with the methods; nil if it goes
-	saved []*parser.ExtractionResult // of all files in the save
-	types map[string]rustMove        // by name
+	g       graph.Store
+	fresh   *parser.ExtractionResult      // of the file with the methods; nil if it goes
+	renames func(file, owner string) bool // see RustRenames
+	types   map[string]rustMove           // by name
 }
 
 type rustMove struct {
@@ -135,10 +136,38 @@ type rustMove struct {
 	away, leaves bool
 }
 
-// NewRustMoves returns the RustMoves of one file in a save of these files, which has fresh
-// from now on.
-func NewRustMoves(g graph.Store, fresh *parser.ExtractionResult, saved []*parser.ExtractionResult) *RustMoves {
-	return &RustMoves{g: g, fresh: fresh, saved: saved, types: make(map[string]rustMove)}
+// NewRustMoves returns the RustMoves of a file which has fresh from now on. The files of
+// one save share renames.
+func NewRustMoves(g graph.Store, fresh *parser.ExtractionResult, renames func(file, owner string) bool) *RustMoves {
+	return &RustMoves{g: g, fresh: fresh, renames: renames, types: make(map[string]rustMove)}
+}
+
+// RustRenames returns a function that reports whether one of the saved files, by path,
+// re-exports something under the name owner that has another one, in the crate of file.
+// It reads them when it is first called.
+func RustRenames(saved map[string]*parser.ExtractionResult) func(file, owner string) bool {
+	type name struct{ crate, local string }
+	names := sync.OnceValue(func() map[name]bool {
+		names := make(map[name]bool)
+		for path, result := range saved {
+			if result == nil || !strings.HasSuffix(path, ".rs") {
+				continue
+			}
+			for _, e := range result.Edges {
+				if e.Kind != graph.EdgeImports || e.Meta["reexport"] != true {
+					continue
+				}
+				source, _ := e.Meta["rust_source_use_path"].(string)
+				for _, use := range parseRustUseBindings(source) {
+					if rustUseBindingName(use.source) != use.local {
+						names[name{rustAliasCrate(path), use.local}] = true
+					}
+				}
+			}
+		}
+		return names
+	})
+	return func(file, owner string) bool { return names()[name{rustAliasCrate(file), owner}] }
 }
 
 // Park notes on e, which the save has just parked, how far it may go from method, its
@@ -151,7 +180,7 @@ func (m *RustMoves) Park(e *graph.Edge, method *graph.Node) {
 	move, known := m.types[owner]
 	if !known {
 		before := m.g.GetFileNodes(method.FilePath)
-		gone, renamed := m.now(owner, before)
+		gone, renamed := m.now(owner, method.FilePath, before)
 		move = rustMove{others: m.others(owner, method, before, renamed), away: gone && !renamed}
 		move.leaves = move.away && m.leaves(owner, method, before)
 		m.types[owner] = move
@@ -163,9 +192,9 @@ func (m *RustMoves) Park(e *graph.Edge, method *graph.Node) {
 
 // now reports whether the file, which had the nodes before, declares the type owner no
 // longer, and whether it has the type under another name instead: a new one with the same
-// members, or one that a file of the save re-exports under the old name. If nothing tells,
-// the calls of unchanged files wait until their own file is saved.
-func (m *RustMoves) now(owner string, before []*graph.Node) (gone, renamed bool) {
+// members, or one that a file of its crate re-exports under the old name in this save. If
+// nothing tells, the calls of unchanged files wait until their own file is saved.
+func (m *RustMoves) now(owner, file string, before []*graph.Node) (gone, renamed bool) {
 	if m.fresh == nil {
 		return true, false
 	}
@@ -179,14 +208,7 @@ func (m *RustMoves) now(owner string, before []*graph.Node) (gone, renamed bool)
 			return true, true
 		}
 	}
-	return true, slices.ContainsFunc(m.saved, func(saved *parser.ExtractionResult) bool {
-		return saved != nil && slices.ContainsFunc(saved.Edges, func(e *graph.Edge) bool {
-			source, _ := e.Meta["rust_source_use_path"].(string)
-			return e.Kind == graph.EdgeImports && e.Meta["reexport"] == true && slices.ContainsFunc(parseRustUseBindings(source), func(use rustUseBinding) bool {
-				return use.local == owner && rustUseBindingName(use.source) != owner
-			})
-		})
-	})
+	return true, m.renames(file, owner)
 }
 
 // others returns the files with the other types of the name owner in the crate of method,

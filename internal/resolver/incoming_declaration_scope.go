@@ -3,6 +3,7 @@ package resolver
 import (
 	"encoding/json"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -147,6 +148,11 @@ func DeclarationSurfaceOf(nodes []*graph.Node) DeclarationSurface {
 		surface[key] = strings.Join(digests, "\x1e")
 	}
 	return surface
+}
+
+// declares reports whether a declaration with this ID owns key.
+func (s DeclarationSurface) declares(key, id string) bool {
+	return slices.ContainsFunc(strings.Split(s[key], "\x1e"), func(digest string) bool { return strings.HasPrefix(digest, id+"\x1f") })
 }
 
 // declarationDigest renders every field of a declaration that candidate

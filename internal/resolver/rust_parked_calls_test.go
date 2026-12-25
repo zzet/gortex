@@ -124,7 +124,7 @@ func TestRustMovesKeepsCallsFromAnotherType(t *testing.T) {
 			call := &graph.Edge{From: run.ID, To: method.ID, Kind: graph.EdgeCalls, FilePath: run.FilePath}
 			graph.StashRestubProvenance(call)
 			call.To = graph.UnresolvedMarker + "long"
-			NewRustMoves(g, &parser.ExtractionResult{Edges: tc.fresh}, nil).Park(call, method)
+			NewRustMoves(g, &parser.ExtractionResult{Edges: tc.fresh}, RustRenames(nil)).Park(call, method)
 			require.Equal(t, tc.free, !graph.RestubConfined(call))
 			g.EvictFile(here)
 			require.Equal(t, tc.free && len(tc.nodes) > 1, New(g).followParkedRustCall(call, &ResolveStats{}), call.To)
