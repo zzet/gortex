@@ -411,7 +411,8 @@ const (
 
 	// A link can also start at a name no symbol carries: one nothing resolved,
 	// or a type a file only extends. The name carries the repository's path and
-	// has no row in nodes.
+	// has no row in nodes. '0' is the character right after '/', so the range is
+	// every name under the repository's path.
 	generationCopySourcelessEdgesSQL = `
   FROM symbol_ids s
  CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_key = s.key AND e.view_gen = ?2
