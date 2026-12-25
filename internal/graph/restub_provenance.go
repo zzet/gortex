@@ -5,6 +5,10 @@ import (
 	"strings"
 )
 
+// FormerTargetMeta is the key of the link that an edge remembers for later saves. It is
+// a note of the passes over the graph and nothing that a reader of the edge is told.
+const FormerTargetMeta = "former_target"
+
 // Restub provenance handoff.
 //
 // When a file is re-parsed, its symbols are evicted and every incoming
@@ -16,10 +20,6 @@ import (
 // stub advertising a compiler-grade tier, and a rebind to a *different* target
 // inherits the old tier it never earned.
 //
-// FormerTargetMeta is the key of the link that an edge remembers for later saves. It is
-// a note of the passes over the graph and nothing that a reader of the edge is told.
-const FormerTargetMeta = "former_target"
-
 // StashRestubProvenance clears the live provenance and records it in the edge's
 // Meta; RestoreRestubProvenance re-applies it only when the stub rebinds to the
 // exact same target (an idempotent re-parse: unchanged binding, unchanged

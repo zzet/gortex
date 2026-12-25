@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"cmp"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -131,4 +132,41 @@ func TestReferenceForgetsATargetInAnotherFile(t *testing.T) {
 	g.AddNode(second)
 	require.True(t, New(g).linkFormerTarget(call, &ResolveStats{}))
 	require.Equal(t, second.ID, call.To)
+}
+
+// The guard takes a proven link back only from a Go call that remembers the method of
+// another type.
+func TestGuardLeavesProvenLinksWithoutMemory(t *testing.T) {
+	const one, two, use = "app/one/one.go", "app/two/two.go", "app/use/use.go"
+	node := func(kind graph.NodeKind, file, id, name string) *graph.Node {
+		return &graph.Node{ID: file + "::" + id, Kind: kind, Name: name, FilePath: file, Language: "go", RepoPrefix: "app", Meta: map[string]any{}}
+	}
+	for _, tc := range []struct {
+		name, was, origin string
+		stays             bool
+	}{
+		{"without memory", "", graph.OriginASTResolved, true},
+		{"of another type", one + "::Config.Check", graph.OriginASTResolved, false},
+		{"of another type, confirmed by a language server", one + "::Config.Check", graph.OriginLSPResolved, true},
+		{"of the same method", two + "::Config.Check", graph.OriginASTResolved, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			method := node(graph.KindMethod, two, "Config.Check", "Check")
+			method.Meta["receiver"] = "Config"
+			call := &graph.Edge{From: use + "::Keep", To: cmp.Or(tc.was, "unresolved::*.Check"), Kind: graph.EdgeCalls, FilePath: use, Line: 5, Origin: tc.origin, Meta: map[string]any{}}
+			if tc.was != "" {
+				graph.StashRestubProvenance(call)
+				graph.MarkRestub(call, "mark", one)
+				call.To = "unresolved::*.Check"
+				graph.RestoreRestubProvenance(call)
+			}
+			call.To, call.Origin, call.Confidence = method.ID, tc.origin, 0.9
+			g.AddBatch([]*graph.Node{node(graph.KindType, one, "Config", "Config"), node(graph.KindType, two, "Config", "Config"), method, node(graph.KindFunction, use, "Keep", "Keep")}, []*graph.Edge{call})
+			job := reindexJob{edge: call, kind: call.Kind, oldTo: "unresolved::*.Check", newTo: method.ID, origin: tc.origin, confidence: 0.9}
+			require.Equal(t, tc.was != "", guardCandidateJob(&job))
+			New(g).guardCrossPackageCallEdges([]reindexJob{job}, map[string]map[string]struct{}{use: {"app/use": {}}})
+			require.Equal(t, tc.stays, call.To == method.ID, call.To)
+		})
+	}
 }

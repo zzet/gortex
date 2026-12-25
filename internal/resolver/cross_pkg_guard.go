@@ -983,7 +983,9 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		if origin == "" {
 			origin = graph.DefaultOriginFor(j.kind, j.confidence, "")
 		}
-		if origin != graph.OriginTextMatched && origin != graph.OriginASTInferred {
+		another := len(graph.FormerTargets(j.edge)) > 0 && graph.OriginRank(origin) <= graph.OriginRank(graph.OriginASTResolved) &&
+			r.remembersAnotherMethod(j.edge, r.cachedGetNode(j.newTo))
+		if origin != graph.OriginTextMatched && origin != graph.OriginASTInferred && !another {
 			continue
 		}
 		// The pre-resolution target must be a bare-name placeholder —
@@ -1002,7 +1004,7 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		if callerFile == "" || target == nil {
 			continue
 		}
-		if r.targetImportReachable(callerFile, callerNode, target, closure) {
+		if !another && r.targetImportReachable(callerFile, callerNode, target, closure) {
 			continue
 		}
 		// A member call whose only in-repo definition of the name is this
@@ -1012,7 +1014,7 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		// receivers (owner.foo() → BaseType.foo two packages up) never name the
 		// declaring package, so the import closure structurally misses them.
 		// Keep the resolution.
-		if r.loneMemberDefnKeep(target, j.edge, j.oldTo, callerFile) {
+		if !another && r.loneMemberDefnKeep(target, j.edge, j.oldTo, callerFile) {
 			continue
 		}
 		// A C# extension-method bind is corroborated by namespace
@@ -1348,7 +1350,7 @@ func (r *Resolver) loneMemberDefnKeep(target *graph.Node, e *graph.Edge, oldTo, 
 		return false
 	}
 	name := strings.TrimPrefix(bareName, "*.")
-	if name == "" || r.remembersAnotherMethod(e, target) {
+	if name == "" {
 		return false
 	}
 	repo := r.callerRepoPrefix(e)
