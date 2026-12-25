@@ -1083,7 +1083,13 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 		case skipVectorChannel:
 			textStart := time.Now()
 			var err error
-			textResults, err = requestTextSearchErr(ctx, backend, query, fetchLimit*2)
+			if viewLayered {
+				// The plain search fuses the vector channel in, which a
+				// composed view must not rank from.
+				textResults, err = requestRawTextSearchErr(ctx, backend, query, fetchLimit*2)
+			} else {
+				textResults, err = requestTextSearchErr(ctx, backend, query, fetchLimit*2)
+			}
 			if err != nil {
 				return nil, err
 			}
