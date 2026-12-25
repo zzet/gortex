@@ -235,48 +235,15 @@ func TestSteadyWriterDoesNotStallALargeImport(t *testing.T) {
 	log.requireBounded(t, 2*time.Second)
 }
 
-// fixtureGoMod in a step sends its build through the closure builder. Unlike a pass
-// over the changed files (holdByteMutation), that one does stop for a writer.
-const fixtureGoMod = "module example.invalid/fixture\n\ngo 1.24\n"
-
-// unheld reports whether a waiting writer can stop the build.
-func (a *byteMutationAttempt) unheld() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return !a.held
-}
-
-// A pass that has begun ends even past the limit, and the refresh completes on it.
-// The next step is smaller and comes after a longer pause.
-func TestByteTurnPublishesAPassThatRunsPastTheLimit(t *testing.T) {
-	shortenByteTurns(t, 100*time.Millisecond, 200*time.Millisecond)
-	f, c, l, log := newByteTurnFixture(t, nil)
-	overran := 0
-	c.dirtyBarrier = func() {
-		c.byteMu.Lock()
-		a := c.byteAttempt
-		c.byteMu.Unlock()
-		if a != nil && a.turn && overran < 2 {
-			overran++
-			time.Sleep(2 * byteTurnLimit)
-			if err := a.ctx.Err(); err != nil {
-				t.Errorf("the pass was interrupted: %v", err)
-			}
-		}
-	}
-	w := startSteadyWriters(t, f, l, 4, func(writer int) string { return fmt.Sprintf("steady%d.go", writer) })
-	ticket := editOnce(t, f, l, "earlier.go", "package fixture\nfunc Earlier() {}\n")
-	awaitRefreshed(t, ticket, 15*time.Second, "the refresh never completed")
-	require.Eventually(t, func() bool { return len(log.turns()) >= 3 }, 15*time.Second, 20*time.Millisecond)
-	w.stop()
-	log.requireBounded(t, 2*time.Second)
-	turns := log.turns()
-	for i, turn := range turns[:2] {
-		require.False(t, turn.lost)
-		require.Equal(t, "checkout coordinator: build turn between writers ran past its limit", turn.message)
-		require.Greater(t, turn.end.Sub(turn.start), byteTurnLimit)
-		require.Equal(t, turn.files/byteTurnShrink, turns[i+1].files, "the step after an overrun must be smaller")
-		require.Greater(t, turns[i+1].start.Sub(turn.end), byteTurnAfter*time.Duration(2<<i)-50*time.Millisecond, "the pause after an overrun must be longer")
+// awaitInterruption blocks a build until a writer stops it. A pass over the changed
+// files that no writer can stop (holdByteMutation) fails the test.
+func awaitInterruption(t *testing.T, a *byteMutationAttempt) {
+	t.Helper()
+	select {
+	case <-a.ctx.Done():
+	case <-t.Context().Done():
+	case <-time.After(10 * time.Second):
+		t.Error("no writer could stop the pass")
 	}
 }
 
@@ -311,12 +278,11 @@ func TestByteTurnShrinksAStepThatDoesNotFit(t *testing.T) {
 		c.byteMu.Lock()
 		a := c.byteAttempt
 		c.byteMu.Unlock()
-		if a != nil && a.turn && a.files > 2 && tooLong > 0 && a.unheld() {
+		if a != nil && a.turn && a.files > 2 && tooLong > 0 {
 			tooLong--
-			<-a.ctx.Done()
+			awaitInterruption(t, a)
 		}
 	}
-	builderWriteFile(t, f.worktree, "go.mod", fixtureGoMod)
 	for i := range 6 {
 		builderWriteFile(t, f.worktree, fmt.Sprintf("wide%d.go", i), fmt.Sprintf("package fixture\nfunc Wide%d() {}\n", i))
 	}
@@ -327,8 +293,12 @@ func TestByteTurnShrinksAStepThatDoesNotFit(t *testing.T) {
 	log.requireBounded(t, 2*time.Second)
 	turns := log.turns()
 	require.Greater(t, len(turns), 3)
-	require.True(t, turns[0].lost)
 	require.Equal(t, importInteractivePaths, turns[0].files)
+	for i, turn := range turns[:2] {
+		require.True(t, turn.lost)
+		require.GreaterOrEqual(t, turn.end.Sub(turn.start), byteTurnLimit-time.Millisecond, "nothing stops a turn before its limit")
+		require.Greater(t, turns[i+1].start.Sub(turn.end), byteTurnAfter*time.Duration(2<<i)-50*time.Millisecond, "the pause after an overrun must be longer")
+	}
 	for i, turn := range turns[1:] {
 		if turns[i].lost { // a slow machine can lose a turn whose step would fit, too
 			require.LessOrEqual(t, turn.files, max(1, turns[i].files-1), "the step after an overrun must be smaller")
@@ -348,15 +318,19 @@ func TestByteTurnShrinksAStepThatDoesNotFit(t *testing.T) {
 func TestByteTurnReportsAStepThatNeverFits(t *testing.T) {
 	shortenByteTurns(t, 50*time.Millisecond, 100*time.Millisecond)
 	f, c, l, log := newByteTurnFixture(t, nil)
+	c.cycleBarrier = func(ctx context.Context) {
+		if byteTurnFrom(ctx) == nil {
+			<-ctx.Done() // between two writes no build gets as far as its pass
+		}
+	}
 	c.dirtyBarrier = func() {
 		c.byteMu.Lock()
 		a := c.byteAttempt
 		c.byteMu.Unlock()
-		if a != nil {
-			<-a.ctx.Done()
+		if a != nil && a.turn {
+			awaitInterruption(t, a)
 		}
 	}
-	builderWriteFile(t, f.worktree, "go.mod", fixtureGoMod) // first in every step
 	startSteadyWriters(t, f, l, 1, func(int) string { return "steady.go" })
 	editOnce(t, f, l, "earlier.go", "package fixture\nfunc Earlier() {}\n")
 	require.Eventually(t, func() bool { return len(log.turns()) >= 5 }, 20*time.Second, 20*time.Millisecond)
@@ -364,7 +338,7 @@ func TestByteTurnReportsAStepThatNeverFits(t *testing.T) {
 	require.Greater(t, turns[4].start.Sub(turns[3].end), 4*byteTurnAfter, "turns that keep nothing must become rare")
 	last := turns[4]
 	require.Equal(t, "checkout coordinator: refresh is stuck, a single build step does not fit between writers", last.message)
-	require.Equal(t, []any{"go.mod"}, last.paths)
+	require.Len(t, last.paths, 1)
 	stall, stalled := c.publicationStall(time.Now())
 	require.True(t, stalled)
 	require.Regexp(t, "^"+stallReasonTurnPrefix+"(planning|working_tree:[a-z_]+)$", stall.StallReason)
@@ -556,8 +530,8 @@ func (c byteTurnClock) awaitTurn() time.Duration {
 }
 
 // run holds the writers for one turn that works for as long as it is told, or
-// until it is interrupted, and returns its step size. One that publishes is a
-// pass over the changed files, which is not interrupted.
+// until it is interrupted, and returns its step size. One that publishes past
+// the limit committed its step in time, such as before a chain fold.
 func (c byteTurnClock) run(lane bool, work time.Duration, publishes bool) int {
 	c.awaitTurn()
 	turn, finish, ok := c.begin()
@@ -570,16 +544,16 @@ func (c byteTurnClock) run(lane bool, work time.Duration, publishes bool) int {
 	if lane {
 		c.startTurnStep(turn.ctx, turn)
 	}
-	ctx := context.WithValue(turn.ctx, byteMutationAttemptKey{}, turn)
-	_ = holdByteMutation(ctx, publishes)
-	select {
-	case <-time.After(work):
-		if publishes {
-			turn.commit()
+	if publishes {
+		time.Sleep(min(work, byteTurnLimit/2))
+		turn.commit()
+		time.Sleep(max(0, work-byteTurnLimit/2))
+	} else {
+		select {
+		case <-time.After(work):
+		case <-turn.ctx.Done():
 		}
-	case <-turn.ctx.Done():
 	}
-	_ = holdByteMutation(ctx, false)
 	finish()
 	c.decrementByteDemand()
 	return turn.files
@@ -633,10 +607,10 @@ func TestWaitingWritersGoBeforeTheNextByteTurn(t *testing.T) {
 }
 
 // A build in a turn knows of the writers that wait, so it leaves the enrichment to
-// the follow-up, but they stop it only at the limit, and a pass that has begun
-// ends even then.
-func TestByteTurnAndTheHoldOfAPass(t *testing.T) {
-	for _, inPass := range []bool{false, true} {
+// the follow-up. They stop it only at the limit, but then also in a pass that has
+// begun: a turn is not held like an ordinary build.
+func TestByteTurnPassIsNotHeldPastTheLimit(t *testing.T) {
+	for _, writerWaits := range []bool{true, false} {
 		inByteTurnClock(t, func(t *testing.T, c byteTurnClock) {
 			c.awaitTurn()
 			turn, finish, ok := c.begin()
@@ -646,20 +620,23 @@ func TestByteTurnAndTheHoldOfAPass(t *testing.T) {
 			ctx := context.WithValue(turn.ctx, byteMutationAttemptKey{}, turn)
 			c.holdWriters(turn)
 			c.limitTurn(turn)
-			require.False(t, byteMutationWanted(ctx))
-			c.acquirePhysicalDemand()
-			defer c.decrementByteDemand()
-			require.True(t, byteMutationWanted(ctx))
 			require.NoError(t, holdByteMutation(ctx, true))
-			waiting, _ := openToByteMutation(ctx)
-			require.True(t, waiting, "the enrichment must be skipped")
-			if !inPass {
-				require.NoError(t, holdByteMutation(ctx, false), "the turn is not over")
+			waiting, resume := openToByteMutation(ctx)
+			require.False(t, waiting, "nobody waits: the enrichment runs")
+			resume()
+			if writerWaits {
+				c.acquirePhysicalDemand()
+				defer c.decrementByteDemand()
+				waiting, _ = openToByteMutation(ctx)
+				require.True(t, waiting, "the enrichment must be skipped")
 			}
-			time.Sleep(byteTurnLimit + time.Millisecond)
-			if inPass {
-				require.NoError(t, ctx.Err(), "the pass that has begun must end")
-				require.Error(t, holdByteMutation(ctx, false))
+			time.Sleep(byteTurnLimit - time.Millisecond)
+			require.NoError(t, ctx.Err(), "the turn is not over")
+			time.Sleep(2 * time.Millisecond)
+			if !writerWaits {
+				require.NoError(t, ctx.Err(), "nobody waits: the turn goes on")
+				c.acquirePhysicalDemand()
+				defer c.decrementByteDemand()
 			}
 			require.ErrorIs(t, context.Cause(ctx), errByteMutationHandoff)
 		})

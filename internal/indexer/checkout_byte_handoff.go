@@ -141,8 +141,8 @@ func (a *byteMutationAttempt) release() { a.doneOnce.Do(func() { close(a.done) }
 
 // acquirePhysicalDemand claims cycleMu immediately when the coordinator is idle
 // with no active byte attempt or demand. Otherwise it increments byteDemand,
-// interrupts any uncommitted attempt that is not a turn (one held by
-// holdByteMutation finishes first), and returns its completion channel so the
+// interrupts any uncommitted attempt (a turn at its limit, one held by
+// holdByteMutation once it is finished), and returns its completion channel so the
 // caller can wait before taking cycleMu.
 func (c *CheckoutCoordinator) acquirePhysicalDemand() (idle bool, attemptDone <-chan struct{}) {
 	oldest := c.oldestCheckoutRefresh()
@@ -193,10 +193,13 @@ func (c *CheckoutCoordinator) wakeAfterPhysicalDemand(refreshQueued bool) {
 // the mutation waits for the pass either way: canceled, the finished build
 // would be thrown away, and a stream of saves would leave none to publish. The
 // end of the hold lets a mutation that waits go first.
+//
+// A turn is not held. Its writers were promised a limit, and on a large repository
+// a pass can take a minute; some of its larger stages do look at the context.
 func holdByteMutation(ctx context.Context, hold bool) error {
 	if a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt); a != nil {
 		a.mu.Lock()
-		a.held = hold
+		a.held = hold && !a.turn
 		a.yieldLocked()
 		a.mu.Unlock()
 	}
@@ -257,7 +260,8 @@ func byteMutationWanted(ctx context.Context) bool {
 
 // openToByteMutation suspends a hold for a stage that does stop when it is
 // canceled; resume restores the hold after it. waiting reports a mutation that
-// waits already: the hold stays, and the caller skips the stage.
+// waits already: the caller skips the stage, and a hold stays. In a turn, which
+// has no hold, it still says so.
 func openToByteMutation(ctx context.Context) (waiting bool, resume func()) {
 	a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt)
 	if a == nil {
@@ -266,10 +270,12 @@ func openToByteMutation(ctx context.Context) (waiting bool, resume func()) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	switch {
-	case !a.held:
+	case !a.held && !a.turn:
 		return false, func() {}
 	case a.wanted:
 		return true, func() {}
+	case !a.held:
+		return false, func() {}
 	}
 	a.held = false
 	return false, func() { _ = holdByteMutation(ctx, true) }

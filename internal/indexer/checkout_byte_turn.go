@@ -16,9 +16,8 @@ import (
 // gets a turn between them:
 //
 //   - the turn is one cycle. Until byteTurnLimit it is not interrupted, and
-//     writers that arrive wait for it; past the limit they interrupt it like
-//     any build, so a working-tree pass that has begun still ends and is
-//     published (holdByteMutation);
+//     writers that arrive wait for it; past the limit they interrupt it, also
+//     in a working-tree pass that has begun (holdByteMutation does not apply);
 //   - the next turn is at least byteTurnAfter after the end of this one, and as
 //     many writers as wait at its end go first. A turn that kept nothing or ran
 //     past its limit doubles that pause, up to byteTurnMaxPause. Only a step that
