@@ -10,6 +10,146 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
+func TestParseUnifiedDiff_ReviewPatchRawSlices(t *testing.T) {
+	header := "diff --git \"a/caf\\303\\251 file\" \"b/caf\\303\\251 file\"\r\n" +
+		"index a01..b02 100644\r\n--- \"a/caf\\303\\251 file\"\r\n+++ \"b/caf\\303\\251 file\"\r\n"
+	first := "@@ -1,3 +1,3 @@ heading  \r\n \t  \r\n--- old separator\r\n+++ new separator\r\n \r\n"
+	second := "@@ -9 +9 @@\n-\t \r\n\\ No newline at end of file\n+   \n\\ No newline at end of file\r\n"
+	repeated := "--- café file\t2026-01-01\n+++ café file\t2026-01-02\n"
+	last := "@@ -6,0 +7 @@\n+no line terminator  "
+	text := header + first + second + repeated + last
+
+	files, err := ParseReviewPatch(text)
+	require.NoError(t, err)
+	require.Len(t, files, 2)
+	require.Equal(t, "café file", files[0].Path())
+	require.Equal(t, header, files[0].RawHeader)
+	require.Len(t, files[0].Hunks, 2)
+	require.Equal(t, first, files[0].Hunks[0].RawDiff)
+	require.Equal(t, second, files[0].Hunks[1].RawDiff)
+	require.True(t, files[0].Hunks[1].OldNoNewline)
+	require.True(t, files[0].Hunks[1].NewNoNewline)
+	require.Equal(t, "café file", files[1].Path())
+	require.Equal(t, repeated, files[1].RawHeader)
+	require.Len(t, files[1].Hunks, 1)
+	h := files[1].Hunks[0]
+	require.Equal(t, last, h.RawDiff)
+	require.Equal(t, []int{6, 0, 7, 1}, []int{h.OldStart, h.OldCount, h.NewStart, h.NewCount})
+
+	// Existing analysis callers don't request or serialize the raw sections.
+	legacy := ParseUnifiedDiff(text)
+	require.Empty(t, legacy[0].RawHeader)
+	require.Empty(t, legacy[0].Hunks[0].RawDiff)
+}
+
+func TestParseUnifiedDiff_ReviewPatchMetadata(t *testing.T) {
+	files, err := ParseReviewPatch("")
+	require.NoError(t, err)
+	require.Empty(t, files)
+
+	headers := []string{
+		"diff --git a/bin b/bin\nindex a..f 100644\nBinary files a/bin and b/bin differ\n",
+		"diff --git a/empty b/empty\nnew file mode 100644\nindex 0000000..e69de29\n",
+		"diff --git a/tool b/tool\r\nold mode 100644\r\nnew mode 100755\r\n",
+		"diff --git a/old name b/new name\nsimilarity index 100%\nrename from old name\nrename to new name\n",
+		"diff --git a/src b/dst\ncopy from src\ncopy to dst\n",
+		"diff --git a/empty b/empty\ndeleted file mode 100644\nindex e69de29..0000000\n",
+		"diff --git \"a/caf\\303\\251.png\" \"b/caf\\303\\251.png\"\nnew file mode 100644\nBinary files /dev/null and \"b/caf\\303\\251.png\" differ",
+	}
+	files, err = ParseReviewPatch(strings.Join(headers, ""))
+	require.NoError(t, err)
+	require.Len(t, files, len(headers))
+	for i, header := range headers {
+		require.Equal(t, header, files[i].RawHeader)
+		require.Empty(t, files[i].Hunks)
+	}
+	require.True(t, files[0].Binary)
+	require.Equal(t, FileAdded, files[1].Kind)
+	require.True(t, files[2].ModeChange)
+	require.Equal(t, FileRenamed, files[3].Kind)
+	require.Equal(t, "old name", files[3].OldPath)
+	require.Equal(t, "new name", files[3].NewPath)
+	require.True(t, files[4].Copied)
+	require.Equal(t, "src", files[4].OldPath)
+	require.Equal(t, "dst", files[4].NewPath)
+	require.Equal(t, FileDeleted, files[5].Kind)
+	require.True(t, files[6].Binary)
+	require.Equal(t, "café.png", files[6].Path())
+}
+
+func TestParseUnifiedDiff_ReviewPatchMetadataWithHunks(t *testing.T) {
+	copyHeader := "diff --git a/src b/dst\nsimilarity index 80%\ncopy from src\ncopy to dst\nindex 1..2 100644\n--- a/src\n+++ b/dst\n"
+	copyHunk := "@@ -8 +8 @@\n-old\n+new\n"
+	gitlink := "diff --git a/sub b/sub\nindex aba..bab 160000\n--- a/sub\n+++ b/sub\n"
+	gitlinkHunk := "@@ -1 +1 @@\n-Subproject commit aba\n+Subproject commit bab\n"
+	deleted := "--- a/file\n+++ /dev/null\n"
+	deletion := "@@ -1 +0,0 @@\n-old\n"
+	files, err := ParseReviewPatch(copyHeader + copyHunk + gitlink + gitlinkHunk + deleted + deletion)
+	require.NoError(t, err)
+	require.Len(t, files, 3)
+	require.True(t, files[0].Copied)
+	require.True(t, files[1].IsSubmodule)
+	require.Equal(t, FileDeleted, files[2].Kind)
+	for i, pair := range [][2]string{{copyHeader, copyHunk}, {gitlink, gitlinkHunk}, {deleted, deletion}} {
+		require.Equal(t, pair[0], files[i].RawHeader)
+		require.Len(t, files[i].Hunks, 1)
+		require.Equal(t, pair[1], files[i].Hunks[0].RawDiff)
+	}
+}
+
+func TestParseUnifiedDiff_ReviewPatchRejectsIncompleteInput(t *testing.T) {
+	const git = "diff --git a/x b/x\n"
+	const header = "--- a/x\n+++ b/x\n"
+	const hunk = "@@ -1 +1 @@\n-a\n+b\n"
+	const valid = header + hunk
+	for name, text := range map[string]string{
+		"blank":                       "\n",
+		"preamble":                    "unrelated text\n" + valid,
+		"trailer":                     valid + "-- \n2.42\n",
+		"unsupported entry":           valid + "diff --cc y\n" + valid,
+		"orphan":                      valid + "--- a/y\n",
+		"missing headers":             git + hunk,
+		"nonadjacent headers":         git + "--- a/x\nindex 1..2\n+++ b/x\n" + hunk,
+		"truncated entry":             valid + git,
+		"truncated hunk":              valid + header + "@@ -1 +1 @@\n-a\n",
+		"overlong hunk":               valid + "+unexpected\n",
+		"unknown hunk text":           valid + "omitted lines\n" + hunk,
+		"misplaced metadata":          valid + "new file mode 100644\n",
+		"overlap":                     valid + hunk,
+		"context only":                header + "@@ -1 +1 @@\n x\n",
+		"incomplete addition":         "--- /dev/null\n+++ b/x\n@@ -0,0 +3 @@\n+tail\n",
+		"false marker":                valid + "\\ not a newline marker\n",
+		"early marker":                header + "@@ -1,2 +1 @@\n-a\n\\ No newline at end of file\n-b\n+c\n",
+		"doubled marker":              valid + strings.Repeat("\\ No newline at end of file\n", 2),
+		"unknown metadata":            git + "mystery metadata\n" + valid,
+		"invalid mode":                git + "new file mode nonsense\n",
+		"duplicate mode":              git + strings.Repeat("new file mode 100644\n", 2),
+		"unpaired mode":               git + "old mode 100644\n" + valid,
+		"bad index":                   git + "index 123..456 100644 extra\n" + valid,
+		"nonempty blob without body":  git + "new file mode 100644\nindex 0000000..0123456\n",
+		"partial rename without body": "diff --git a/x b/y\nsimilarity index 90%\nrename from x\nrename to y\n",
+		"ambiguous metadata":          "diff --git a/x b/y\nold mode 100644\nnew mode 100755\n",
+		"binary payload":              git + "GIT binary patch\nliteral 4\n",
+		"binary trailer":              git + "Binary files a/x and b/x differ\ntrailer\n",
+		"binary mismatch":             git + "Binary files a/x and b/../y differ\n",
+		"unsafe old":                  "--- a/../old\n+++ b/x\n" + hunk,
+		"unsafe new":                  "--- a/x\n+++ b/C:/outside\n" + hunk,
+		"unsafe quoted":               "--- \"a/\\056\\056/old\"\n+++ b/x\n" + hunk,
+		"shadowed git path":           "diff --git a/../x b/x\n" + valid,
+		"shadowed copy path":          git + "copy from ../x\ncopy to x\n" + valid,
+		"invalid UTF-8":               header + "@@ -1 +1 @@\n-a\n+\xff\n",
+		"invalid decoded path":        "--- \"a/\\377.txt\"\n+++ \"b/\\377.txt\"\n" + hunk,
+		"no mode change":              git + "old mode 100644\nnew mode 100644\n",
+		"NUL":                         header + "@@ -1 +1 @@\n-a\n+b\x00\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			files, err := ParseReviewPatch(text)
+			require.Error(t, err)
+			require.Nil(t, files, "must not expose a partial result")
+		})
+	}
+}
+
 func TestParseUnifiedDiff_PlainDiffUAndSpacesAndNoPrefix(t *testing.T) {
 	t.Run("plain_diff_u_with_tab_timestamps_and_spaces", func(t *testing.T) {
 		diff := "--- my dir/foo bar.go\t2026-01-01 00:00:00 +0000\n" +

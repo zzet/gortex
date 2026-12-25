@@ -35,7 +35,7 @@ var facadeDescriptions = map[string]string{
 	"change":          "Assess changes.",
 	"edit":            `Guarded edits. batch changes:[{op:"edit_file",path,old_string,new_string}].`,
 	"refactor":        "Semantic refactors.",
-	"review":          "Build or critique reviews.",
+	"review":          "Read patches or review code.",
 	"publish_review":  "Publish a forge review.",
 	"pr":              "Inspect PRs.",
 	"recall":          "Read notes/memories.",
@@ -3674,7 +3674,13 @@ func facadeRequestShape(spec facadeOperationSpec, properties map[string]any, req
 			args["source"] = source
 		}
 	case "review":
-		args["source"] = map[string]any{}
+		if spec.Operation == "patch" {
+			args["source"] = map[string]any{"base": "HEAD^", "head": "HEAD"}
+			args["options"] = map[string]any{"paths": []string{"internal/**/*.go"}, "context_lines": 3, "max_tokens": 5000}
+			args["output"] = map[string]any{"format": "gcx"}
+		} else {
+			args["source"] = map[string]any{}
+		}
 	case "edit":
 		switch spec.Operation {
 		case "file":

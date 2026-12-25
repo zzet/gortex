@@ -136,7 +136,7 @@ The compact surface defines 21 public tools. The effect is a property of the too
 | `change` | read | Change detection, diagnostics, impact, planning, preview, and verification | `contract`, `detect`, `diagnostics`, `impact`, `preview`, `simulate`, `verify`, `guards`, `tests`, `code_actions`, overlay comparisons |
 | `edit` | local write | Textual/file mutation and application of generated or overlay content | `file`, `symbol`, `write`, `batch`, `scaffold`, `docs`, `skill`, `wiki`, `export_graph`, `apply_overlay` |
 | `refactor` | local write | Semantic or LSP-backed mutation | `rename`, `move`, `inline`, `delete`, `apply_code_action`, `fix_all` |
-| `review` | read, open-world | Review and review context | `run`, `pack`, `critique`, `diff_context`, `sibling_context`, `pr_context`, `questions` |
+| `review` | read, open-world | Read exact patches, run reviews, or inspect review context | `patch`, `run`, `pack`, `critique`, `diff_context`, `sibling_context`, `pr_context`, `questions` |
 | `publish_review` | external write | Publish review results to a forge | `post` |
 | `pr` | read, open-world | Read and analyze forge pull requests | `list`, `impact`, `risk`, `triage`, `conflicts`, `reviewers` |
 | `recall` | read | Read notes, memories, and notebooks | `memories`, `surface`, `notes`, `notebook_find`, `notebook_list`, `notebook_show`, `onboarding`, `distill` |
@@ -724,7 +724,7 @@ This table is grouped by destination operation family. The operation registry is
 | `api_impact`, `get_code_actions`, `compare_branches`, `compare_with_overlay`, `change_contract`, `detect_changes`, `get_diagnostics`, `get_edit_plan`, `check_guards`, `explain_change_impact`, `overlay_branches`, `overlay_list`, `suggest_pattern`, `preview_edit`, `symbols_for_ranges`, `get_test_targets`, `verify_change`, `simulate_chain` | `change` | Read operations; `simulate` fixes `keep=false`, and `contract` fixes `ack=false` |
 | `overlay_merge`, `batch_edit`, `generate_docs`, `export_graph`, `edit_file`, `scaffold`, `generate_skill`, `edit_symbol`, `generate_wiki`, `write_file` | `edit` | Operations: `apply_overlay`, `batch`, `docs`, `export_graph`, `file`, `scaffold`, `skill`, `symbol`, `wiki`, `write`; `apply_overlay` fixes `to_disk=true` |
 | `apply_code_action`, `safe_delete_symbol`, `fix_all_in_file`, `inline_symbol`, `move_symbol`, `rename_symbol` | `refactor` | Operations: `apply_code_action`, `delete`, `fix_all`, `inline`, `move`, `rename` |
-| `critique_review`, `diff_context`, `review_pack`, `pr_review_context`, `suggested_review_questions`, `review`, `sibling_diff_context` | `review` | Operations: `critique`, `diff_context`, `pack`, `pr_context`, `questions`, `run`, `sibling_context` |
+| `critique_review`, `diff_context`, `review_pack`, `review_patch`, `pr_review_context`, `suggested_review_questions`, `review`, `sibling_diff_context` | `review` | Operations: `critique`, `diff_context`, `pack`, `patch`, `pr_context`, `questions`, `run`, `sibling_context` |
 | `post_review` | `publish_review(operation="post")` | Separate external-write authorization boundary |
 | `conflicts_prs`, `get_pr_impact`, `list_prs`, `suggest_reviewers`, `pr_risk`, `triage_prs` | `pr` | Operations: `conflicts`, `impact`, `list`, `reviewers`, `risk`, `triage` |
 | `distill_session`, `query_memories`, `notebook_find`, `notebook_list`, `notebook_show`, `query_notes`, `check_onboarding_performed`, `surface_memories` | `recall` | Operations: `distill`, `memories`, notebook reads, `notes`, `onboarding`, `surface` |

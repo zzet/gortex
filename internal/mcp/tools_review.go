@@ -68,8 +68,29 @@ func (s *Server) registerReviewTools() {
 	)
 
 	s.addTool(
+		mcp.NewTool("review_patch",
+			mcp.WithDescription("Read exact unified-diff hunks, including removed lines, without running review gates. Filter by path or hunk ID; follow next_cursor until patch.complete."),
+			mcp.WithString("scope", mcp.Enum("unstaged", "staged", "all", "compare"), mcp.Description("Git diff scope (default unstaged). Untracked files are not included.")),
+			mcp.WithString("base", mcp.Description("Compare from the merge base of this Git ref and head.")),
+			mcp.WithString("head", mcp.Description("Compare endpoint (default HEAD).")),
+			mcp.WithString("base_ref", mcp.Description("Alternative to base. Omit scope or use compare.")),
+			mcp.WithString("diff", mcp.Description("Pasted unified diff instead of Git. Omit Git selectors and context_lines.")),
+			mcp.WithString("repo", mcp.Description("Repository prefix or path.")),
+			mcp.WithArray("paths", mcp.Description("Repo-relative paths or globs (* within a component, ** across components). Either rename path matches."), mcp.WithStringItems()),
+			mcp.WithArray("exclude_paths", mcp.Description("Path patterns to exclude; exclusions win."), mcp.WithStringItems()),
+			mcp.WithArray("hunk_ids", mcp.Description("Select these hunk IDs from the same changeset, intersected with paths."), mcp.WithStringItems()),
+			mcp.WithNumber("context_lines", mcp.Description("Git context lines per side (default 3; 0 for none).")),
+			mcp.WithString("cursor", mcp.Description("Resume from next_cursor with the same source and filters.")),
+			mcp.WithNumber("max_tokens", mcp.Description("Token budget per page.")),
+			mcp.WithString("format", mcp.Enum("json", "gcx", "toon"), mcp.Description("Output format.")),
+			mcp.WithNumber("max_bytes", mcp.Description("Byte budget per page.")),
+		),
+		s.handleReviewPatch,
+	)
+
+	s.addTool(
 		mcp.NewTool("review_pack",
-			mcp.WithDescription("Run the whole PR-review gate set over a changeset and fold the result into ONE packaged envelope. Composes the deterministic graph-grounded review (verdict + line-anchored findings), per-symbol semantic classification (feature/fix/refactor/test/config), per-file risk ranking, contract-impact + guard/architecture checks, and the impacted test targets — then derives a concrete `verification_command` to run and a privacy-safe risk receipt. The verdict is the worst-of the review report, upgraded to BLOCK when a contract breaks or a guard/architecture rule is violated. Pass `base`/`scope` to select the changeset (or a pasted `diff`); `include_pack` adds the tiered diff-hunk pack; `scrub` strips any path/symbol/email from the receipt. Use as the single entrypoint for an AST-grounded PR review."),
+			mcp.WithDescription("Run PR-review gates over a changeset; use review.patch for exact changed lines. Composes the deterministic graph-grounded review (verdict + line-anchored findings), per-symbol semantic classification (feature/fix/refactor/test/config), per-file risk ranking, contract-impact + guard/architecture checks, and the impacted test targets — then derives a concrete `verification_command` to run and a privacy-safe risk receipt. The verdict is the worst-of the review report, upgraded to BLOCK when a contract breaks or a guard/architecture rule is violated. Pass `base`/`scope` to select the changeset (or a pasted `diff`); `include_pack` adds the tiered diff-hunk pack; `scrub` strips any path/symbol/email from the receipt. Use as the single entrypoint for an AST-grounded PR review."),
 			mcp.WithString("base", mcp.Description("Base git ref (e.g. main). Selects the changeset as `git diff base...HEAD`. Alias for scope=compare + base_ref=base.")),
 			mcp.WithString("base_ref", mcp.Description("Base ref to compare with (default: main); omit scope or use compare. `base` takes precedence when both are set.")),
 			mcp.WithString("scope", mcp.Description("Changeset scope: unstaged (default), staged, all, or compare. Ignored when `base` or `diff` is set.")),
