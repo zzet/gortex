@@ -277,9 +277,10 @@ func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool
 // declaration of the name the resolver often leaves the reference open, and a
 // save does not check the types again. That ends where the added declaration
 // may be meant: its type is the receiver, a call can reach it through another
-// type (addPromotedNames), or the function has references of this kind on more
-// lines in fresh than were confirmed, and nothing here tells which one is new.
-// Other languages have more ways to mean it, such as overloads.
+// type (addPromotedNames), the file imports the name from another package now,
+// or the function has references of this kind on more lines in fresh than were
+// confirmed, and nothing here tells which one is new. Other languages have more
+// ways to mean it, such as overloads.
 func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct{}, fresh []*graph.Edge) {
 	if len(added) == 0 {
 		return
@@ -289,10 +290,7 @@ func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct
 		if _, ok := added[key.name]; !ok {
 			continue
 		}
-		_, own := added[addedMember(key.recv, key.name)]
-		_, promoted := added[addedMember(anyReceiver, key.name)]
-		file, _, _ := strings.Cut(key.from, "::")
-		if bind != nil && bind.origin == graph.OriginLSPResolved && strings.HasSuffix(file, ".go") && !own && !promoted {
+		if bind != nil && bind.origin == graph.OriginLSPResolved && !mayMeanAddedMember(key, bind, added) {
 			confirmed[bind] = key
 			continue
 		}
@@ -314,6 +312,10 @@ func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct
 		if bind == nil {
 			continue
 		}
+		if key, ok := confirmed[bind]; ok && importedFromElsewhere(e, bind.to) {
+			poisonReuse(reuse, key)
+			continue
+		}
 		at := place{bind, e.Line}
 		if _, ok := counted[at]; !ok {
 			counted[at] = struct{}{}
@@ -333,6 +335,38 @@ func addedMember(receiver, name string) string { return receiver + "\x00" + name
 // anyReceiver makes addedMember the entry of addPromotedNames.
 const anyReceiver = "*"
 
+// mayMeanAddedMember reports whether a reference with this key, which was
+// confirmed to mean bind, may mean a member that was added. Outside Go the
+// answer is always yes.
+func mayMeanAddedMember(key reuseKey, bind *reuseVal, added map[string]struct{}) bool {
+	if file, _, _ := strings.Cut(key.from, "::"); !strings.HasSuffix(file, ".go") {
+		return true
+	}
+	if _, own := added[addedMember(key.recv, key.name)]; own {
+		return true
+	}
+	// Only a member can give way to a promoted one, never `strings.ToUpper`.
+	if bind.target != nil && bind.target.Kind != graph.KindMethod && bind.target.Kind != graph.KindField {
+		return false
+	}
+	_, promoted := added[addedMember(anyReceiver, key.name)]
+	return promoted
+}
+
+// importedFromElsewhere reports whether a Go reference names another package
+// than the one of to, a declaration in another module. The code may read as
+// before: `errors.Wrap` after the import of errors has changed.
+func importedFromElsewhere(e *graph.Edge, to string) bool {
+	spec, qualified := strings.CutPrefix(graph.UnresolvedName(e.To), "extern::")
+	had, external := strings.CutPrefix(to, "ext::go:")
+	if !qualified || !external {
+		return false
+	}
+	now, _, _ := strings.Cut(spec, "::")
+	had, _, _ = strings.Cut(had, "::")
+	return now != had
+}
+
 // reparsedFile is a file as a save has just read it.
 type reparsedFile struct {
 	path  string // as in the store
@@ -343,9 +377,10 @@ type reparsedFile struct {
 // addPromotedNames adds to names, which collectAddedNames has filled, an entry
 // for every added member of a Go type that embeds another one or is embedded
 // itself: a call on any type may reach such a member. It has to run while g
-// still holds the files as they were, because a type may be declared in a file
-// that is not among the reparsed ones, or lose what it embeds in this save. A
-// type that is not found counts as embedded.
+// still holds the files as they were: a type may be declared in a file that is
+// not among the reparsed ones, and only one that embedded another before this
+// save can have led a call to that one's member. A type that is not found
+// counts as embedded.
 func addPromotedNames(g graph.Store, repoPrefix string, names map[string]struct{}, files []reparsedFile) {
 	gained := make(map[goTypeKey][]string)
 	var receivers []string
@@ -381,19 +416,13 @@ func addPromotedNames(g graph.Store, repoPrefix string, names map[string]struct{
 		return n != nil && n.Language == "go" && (n.Kind == graph.KindType || n.Kind == graph.KindInterface)
 	}
 	for _, file := range files {
-		types := make(map[string]goTypeKey)
 		for _, n := range file.nodes {
 			if isType(n) {
-				types[n.ID] = goTypeKeyOf(file.path, n.Name)
-				found[types[n.ID]] = true
+				found[goTypeKeyOf(file.path, n.Name)] = true
 			}
 		}
 		for _, e := range file.edges {
-			if e == nil || !slices.Contains(kinds, e.Kind) {
-				continue
-			}
-			if key, ok := types[e.From]; ok {
-				embeds[key] = true
+			if e != nil && slices.Contains(kinds, e.Kind) {
 				embedded[e.To[strings.LastIndexAny(e.To, ":.")+1:]] = true
 			}
 		}
