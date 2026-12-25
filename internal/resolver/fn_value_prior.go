@@ -385,7 +385,10 @@ func (p *FnValuePrior) reusable(edge *graph.Edge, name string, changed map[strin
 // candidate that is reusable. One whose registration gave way to a promoted
 // read stays reusable only while the save wrote that read again: once
 // `use(Handle)` became `fn := Handle`, nothing but the registration refers to
-// Handle, so the candidate is resolved.
+// Handle, so the candidate is resolved. A read of anything but a function or
+// method kept no registration from being stored: the type check linked
+// `res.StatusCode` to the field, and its placeholder is back until the next
+// check. Resolved by name, it would lead to any method called StatusCode.
 func (p *FnValuePrior) reusableRegistrations(g graph.Store, candidates []*graph.Edge, changed map[string]struct{}) map[int][]*graph.Edge {
 	reusable := make(map[int][]*graph.Edge, len(candidates))
 	var reads []graph.EdgeIdentity
@@ -406,9 +409,23 @@ func (p *FnValuePrior) reusableRegistrations(g graph.Store, candidates []*graph.
 		return reusable
 	}
 	current := findFrameworkEdgesByIdentities(g, reads)
+	gone := make(map[int][]string)
+	var targets []string
 	for i, regs := range reusable {
 		for _, reg := range regs {
 			if !isFnValueRegistration(reg) && current[fnValueRegistrationIdentity(candidates[i], reg.To)] == nil {
+				gone[i] = append(gone[i], reg.To)
+				targets = append(targets, reg.To)
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return reusable
+	}
+	nodes := g.GetNodesByIDs(targets)
+	for i, ids := range gone {
+		for _, id := range ids {
+			if n := nodes[id]; n != nil && (n.Kind == graph.KindFunction || n.Kind == graph.KindMethod) {
 				delete(reusable, i)
 				break
 			}
