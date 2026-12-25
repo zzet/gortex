@@ -1355,12 +1355,15 @@ func dedupeGoFieldEdges(result *parser.ExtractionResult) {
 		kind     graph.EdgeKind
 		line     int
 	}
-	idx := map[key]int{}
+	var idx map[key]int // created on the first unresolved::*. edge
 	out := result.Edges[:0]
 	for _, ed := range result.Edges {
 		if !strings.HasPrefix(ed.To, "unresolved::*.") {
 			out = append(out, ed)
 			continue
+		}
+		if idx == nil {
+			idx = map[key]int{}
 		}
 		k := key{ed.From, ed.To, ed.Kind, ed.Line}
 		i, ok := idx[k]
@@ -1370,7 +1373,7 @@ func dedupeGoFieldEdges(result *parser.ExtractionResult) {
 			continue
 		}
 		if _, has := out[i].Meta["receiver_type"]; !has {
-			if _, new := ed.Meta["receiver_type"]; new {
+			if _, typed := ed.Meta["receiver_type"]; typed {
 				out[i] = ed
 			}
 		}
