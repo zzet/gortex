@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -33,7 +34,14 @@ func TestAddedDeclarationKeepsConfirmedCalls(t *testing.T) {
 		named    = embedded + "func Use(o Outer) error {\n\treturn o.Close()\n}\n"
 		unnamed  = embedded + "func Use(w any) error {\n\treturn w.(Outer).Close()\n}\n"
 		twice    = "package p\n\nimport \"strings\"\n\nfunc Use(a, b string) string {\n\treturn strings.ToUpper(a) + strings.ToUpper(b)\n}\n"
-		guessed  = "package p\n\ntype Mine struct{}\n\nfunc Use() {\n\tvar m Mine\n\tm.Close()\n}\n"
+		// Two ways to reach what an embedded type gained: the receiver embeds the
+		// type that embeds the method's own, and the type that gained it is
+		// embedded next to a deeper one.
+		types     = "package p\n\ntype Inner struct{}\n\nfunc (Inner) Close() error { return nil }\n\ntype Outer struct{ Inner }\n"
+		elsewhere = "package p\n\nfunc Use(w any) error {\n\treturn w.(Outer).Close()\n}\n"
+		levels    = types + "\ntype Big struct{ Outer }\n\nfunc Use(b Big) error {\n\treturn b.Close()\n}\n"
+		beside    = types + "\ntype Late struct{}\n\ntype Big struct {\n\tOuter\n\tLate\n}\n\nfunc Use(b Big) error {\n\treturn b.Close()\n}\n"
+		guessed   = "package p\n\ntype Mine struct{}\n\nfunc Use() {\n\tvar m Mine\n\tm.Close()\n}\n"
 
 		file  = "8 repo/p.go::file.Close lsp_resolved"
 		inner = "10 repo/p.go::Inner.Close lsp_resolved"
@@ -54,15 +62,23 @@ func TestAddedDeclarationKeepsConfirmedCalls(t *testing.T) {
 		{"a function", asserted, asserted + "\nfunc Close() {}\n", stays, file, []string{file}},
 		{"a field", asserted, asserted + "\ntype late struct{ Close int }\n", stays, file, []string{file}},
 		{"another type in another file", asserted, asserted + "\nfunc More() {}\n", grows, file, []string{file}},
+		{"another type that another file declares", asserted, asserted + "\nfunc (*late) Close() error { return nil }\n",
+			[]string{other + "\ntype late struct{}\n", other + "\ntype late struct{}\n"}, file, []string{file}},
 		{"called twice on one line, in another module", twice, twice + "\ntype late struct{}\n\nfunc (late) ToUpper() {}\n", nil,
 			upper, []string{upper}},
 		{"called in the same function", asserted, asserted[:len(asserted)-2] + "\tw.(*late).Close()\n}\n" + late, stays,
 			file, []string{"8 unresolved::*.Close ", "9 unresolved::*.Close "}},
 		{"the type's own in place of an embedded one", named, named + own, nil,
 			inner, []string{"10 repo/p.go::Outer.Close ast_resolved"}},
-		// Not what the code means any more: nothing here names the receiver. The
-		// next type check adds the right link, but does not take this one away.
-		{"the same where nothing names the type", unnamed, unnamed + own, nil, inner, []string{inner}},
+		{"the same where nothing names the type", unnamed, unnamed + own, nil, inner, []string{"10 unresolved::*.Close "}},
+		{"the same with a type that embeds nothing any more", unnamed, strings.Replace(unnamed, "{ Inner }", "{ in Inner }", 1) + own, nil,
+			inner, []string{"10 unresolved::*.Close "}},
+		{"the same where another file declares the types", elsewhere, elsewhere + own, []string{types, types},
+			"4 repo/other.go::Inner.Close lsp_resolved", []string{"4 unresolved::*.Close "}},
+		{"an embedded type's own", levels, levels + own, nil,
+			"12 repo/p.go::Inner.Close lsp_resolved", []string{"12 unresolved::*.Close "}},
+		{"a type's that is embedded next to a deeper one", beside, beside + "\nfunc (Late) Close() error { return nil }\n", nil,
+			"17 repo/p.go::Inner.Close lsp_resolved", []string{"17 unresolved::*.Close "}},
 		{"the one a guess stood for", guessed, guessed + "\nfunc (Mine) Close() {}\n", stays,
 			guess, []string{"7 repo/p.go::Mine.Close ast_resolved"}},
 	} {
@@ -114,6 +130,22 @@ func TestAddedDeclarationKeepsConfirmedCalls(t *testing.T) {
 					require.Equal(t, tc.after, calls())
 				}
 			})
+		}
+	}
+}
+
+// Other languages have ways to mean an added declaration that nothing here
+// looks for, such as overloads: there the resolver decides again.
+func TestAddedDeclarationKeepsConfirmedCallsOnlyInGo(t *testing.T) {
+	for file, kept := range map[string]bool{"p.go": true, "p.ts": false, "p.py": false} {
+		reuse := make(map[reuseKey]*reuseVal)
+		target := &graph.Node{ID: "repo/" + file + "::Base.start", Kind: graph.KindMethod, Name: "start", FilePath: "repo/" + file}
+		call := &graph.Edge{From: "repo/" + file + "::Child.run", To: target.ID, Kind: graph.EdgeCalls, FilePath: target.FilePath, Origin: graph.OriginLSPResolved}
+		recordReuseEdge(reuse, call, target, false)
+		require.Len(t, reuse, 1)
+		dropReuseOfAddedNames(reuse, map[string]struct{}{"start": {}}, nil)
+		for _, bind := range reuse {
+			require.Equal(t, kept, bind != nil, file)
 		}
 	}
 }

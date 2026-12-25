@@ -6175,6 +6175,7 @@ func (idx *Indexer) indexFile(
 	var priorUnresolved []*graph.Edge
 	var priorDeclarations resolver.DeclarationSurface
 	var priorVis csharpVisibilityStamp
+	addedNames := make(map[string]struct{})
 	visCaptured := false
 	if (resolve || deferredResolverCatchup) && !idx.deferGlobalPasses.Load() && !skipped {
 		snapshotStarted := time.Now()
@@ -6188,6 +6189,8 @@ func (idx *Indexer) indexFile(
 		// The declaration surface the incoming leg compares against: which
 		// stub keys this save leaves with identical declarations.
 		priorDeclarations = resolver.DeclarationSurfaceOf(idx.graph.GetFileNodes(graphPath))
+		collectAddedNames(addedNames, priorNodes, result.Nodes)
+		addPromotedNames(idx.graph, idx.repoPrefix, addedNames, []reparsedFile{{graphPath, result.Nodes, result.Edges}})
 		visCaptured = true
 		snapshotDuration = time.Since(snapshotStarted)
 	}
@@ -6275,7 +6278,6 @@ func (idx *Indexer) indexFile(
 		markerBatch.reopenFiles([]string{graphPath})
 	}
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
-	addedNames := make(map[string]struct{})
 	collectAddedNames(addedNames, priorNodes, result.Nodes)
 	dropReuseOfAddedNames(reuseIdx, addedNames, result.Edges)
 	priorUnresolved = pendingWithoutAddedNames(priorUnresolved, addedNames)

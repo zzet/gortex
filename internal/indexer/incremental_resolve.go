@@ -273,11 +273,13 @@ func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool
 // guess: a call to a method its type did not declare yet binds to another
 // type's method of that name.
 //
-// What a type check confirmed was no guess and stays: with one more declaration
-// of the name the resolver often leaves the reference open, and a save does not
-// check the types again. That ends where the added declaration may be meant:
-// its type is the receiver, or the function has references of this kind on more
+// What a type check confirmed in Go was no guess and stays: with one more
+// declaration of the name the resolver often leaves the reference open, and a
+// save does not check the types again. That ends where the added declaration
+// may be meant: its type is the receiver, a call can reach it through another
+// type (addPromotedNames), or the function has references of this kind on more
 // lines in fresh than were confirmed, and nothing here tells which one is new.
+// Other languages have more ways to mean it, such as overloads.
 func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct{}, fresh []*graph.Edge) {
 	if len(added) == 0 {
 		return
@@ -288,7 +290,9 @@ func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct
 			continue
 		}
 		_, own := added[addedMember(key.recv, key.name)]
-		if bind != nil && bind.origin == graph.OriginLSPResolved && !own {
+		_, promoted := added[addedMember(anyReceiver, key.name)]
+		file, _, _ := strings.Cut(key.from, "::")
+		if bind != nil && bind.origin == graph.OriginLSPResolved && strings.HasSuffix(file, ".go") && !own && !promoted {
 			confirmed[bind] = key
 			continue
 		}
@@ -325,6 +329,111 @@ func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct
 
 // addedMember is the entry of collectAddedNames for a member of a known type.
 func addedMember(receiver, name string) string { return receiver + "\x00" + name }
+
+// anyReceiver makes addedMember the entry of addPromotedNames.
+const anyReceiver = "*"
+
+// reparsedFile is a file as a save has just read it.
+type reparsedFile struct {
+	path  string // as in the store
+	nodes []*graph.Node
+	edges []*graph.Edge
+}
+
+// addPromotedNames adds to names, which collectAddedNames has filled, an entry
+// for every added member of a Go type that embeds another one or is embedded
+// itself: a call on any type may reach such a member. It has to run while g
+// still holds the files as they were, because a type may be declared in a file
+// that is not among the reparsed ones, or lose what it embeds in this save. A
+// type that is not found counts as embedded.
+func addPromotedNames(g graph.Store, repoPrefix string, names map[string]struct{}, files []reparsedFile) {
+	gained := make(map[goTypeKey][]string)
+	var receivers []string
+	for _, file := range files {
+		if !strings.HasSuffix(file.path, ".go") {
+			continue
+		}
+		for _, n := range file.nodes {
+			if n == nil || !graph.IsReferenceableSymbol(n.Kind) {
+				continue
+			}
+			receiver := stringMeta(n.Meta, "receiver")
+			if _, added := names[addedMember(receiver, n.Name)]; !added || receiver == "" {
+				continue
+			}
+			key := goTypeKeyOf(file.path, receiver)
+			gained[key] = append(gained[key], n.Name)
+			receivers = append(receivers, receiver)
+		}
+	}
+	if len(gained) == 0 {
+		return
+	}
+	slices.Sort(receivers)
+	receivers = slices.Compact(receivers)
+
+	// An unresolved link to an embedded type has only the type's name, and a
+	// resolved one may lead to another type of that name. So embedded has no
+	// directory.
+	found, embeds, embedded := make(map[goTypeKey]bool), make(map[goTypeKey]bool), make(map[string]bool)
+	kinds := []graph.EdgeKind{graph.EdgeComposes, graph.EdgeExtends, graph.EdgeAliases}
+	isType := func(n *graph.Node) bool {
+		return n != nil && n.Language == "go" && (n.Kind == graph.KindType || n.Kind == graph.KindInterface)
+	}
+	for _, file := range files {
+		types := make(map[string]goTypeKey)
+		for _, n := range file.nodes {
+			if isType(n) {
+				types[n.ID] = goTypeKeyOf(file.path, n.Name)
+				found[types[n.ID]] = true
+			}
+		}
+		for _, e := range file.edges {
+			if e == nil || !slices.Contains(kinds, e.Kind) {
+				continue
+			}
+			if key, ok := types[e.From]; ok {
+				embeds[key] = true
+				embedded[e.To[strings.LastIndexAny(e.To, ":.")+1:]] = true
+			}
+		}
+	}
+	types := make(map[string]goTypeKey)
+	targets := make(map[string]string) // what a link to an embedded type may lead to, and the type's name
+	for _, name := range receivers {
+		for _, id := range graph.UnresolvedNameCandidateIDsForName(name, repoPrefix) {
+			targets[id] = name
+		}
+	}
+	for name, nodes := range nodesNamedInRepo(g, receivers, repoPrefix) {
+		for _, n := range nodes {
+			if isType(n) && n.RepoPrefix == repoPrefix {
+				types[n.ID] = goTypeKeyOf(n.FilePath, name)
+				found[types[n.ID]] = true
+				targets[n.ID] = name
+			}
+		}
+	}
+	for id, edges := range graph.OutEdgesByNodeIDsOfKinds(g, slices.Collect(maps.Keys(types)), kinds) {
+		if len(edges) > 0 {
+			embeds[types[id]] = true
+		}
+	}
+	for id, edges := range graph.InEdgesByNodeIDsOfKinds(g, slices.Collect(maps.Keys(targets)), kinds) {
+		if len(edges) > 0 {
+			embedded[targets[id]] = true
+		}
+	}
+
+	for key, members := range gained {
+		if found[key] && !embeds[key] && !embedded[key.name] {
+			continue
+		}
+		for _, name := range members {
+			names[addedMember(anyReceiver, name)] = struct{}{}
+		}
+	}
+}
 
 // pendingWithoutAddedNames does the same for the references that were open
 // before the reparse. The forward pass skips what looks like one of them, by

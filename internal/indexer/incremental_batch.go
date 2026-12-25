@@ -941,10 +941,13 @@ func (idx *Indexer) commitIncrementalStages(
 	nuxtCheck := idx.nuxtBindingChecker()
 	addedNames := make(map[string]struct{})
 	stagedFiles := make([]string, 0, len(stages))
+	reparsed := make([]reparsedFile, 0, len(stages))
 	for _, stage := range stages {
 		collectAddedNames(addedNames, stage.priorNodes, extractionNodes(stage.result))
 		stagedFiles = append(stagedFiles, stage.graphPath)
+		reparsed = append(reparsed, reparsedFile{stage.graphPath, extractionNodes(stage.result), extractionEdges(stage.result)})
 	}
+	addPromotedNames(idx.graph, idx.repoPrefix, addedNames, reparsed)
 	markerBatch.reopenAddedNames(stagedFiles, addedNames)
 	var reopened []string
 	for _, stage := range stages {
