@@ -1345,8 +1345,8 @@ func edgeKindIn(k graph.EdgeKind, kinds []graph.EdgeKind) bool {
 // reports whether the type came from the seed (a heuristic, graded at the
 // inferred confidence band) rather than a grounded in-repo return type.
 // The in-repo callable whose declared result answered is recorded in
-// through (see graph.MetaReceiverResults).
-func (a *applier) callableReturnType(idx *fileIndex, callee string, through map[string]any) (string, bool) {
+// through (see graph.MetaReceiverResults), allocated on first record.
+func (a *applier) callableReturnType(idx *fileIndex, callee string, through *map[string]any) (string, bool) {
 	var match *graph.Node
 	for _, n := range idx.funcs {
 		if n.Name == callee {
@@ -1379,7 +1379,10 @@ func (a *applier) callableReturnType(idx *fileIndex, callee string, through map[
 			return "", false
 		}
 		rt, _ := match.Meta["return_type"].(string)
-		through[match.ID] = rt
+		if *through == nil {
+			*through = make(map[string]any, 1)
+		}
+		(*through)[match.ID] = rt
 		return a.spec.normalize(rt), false
 	}
 	// No in-repo function carries this name: fall back to the curated
@@ -1434,8 +1437,10 @@ func authoredOwner(owners []*graph.Node, author string) *graph.Node {
 // --- Call application -------------------------------------------------
 
 func (a *applier) applyCall(idx *fileIndex, cf callFact, res *semantic.EnrichResult) {
-	through := map[string]any{}
-	typeNode, inferred := a.callReceiverType(idx, &cf, through)
+	// through stays nil unless a callable is recorded: it escapes into
+	// e.Meta, and most calls record nothing.
+	var through map[string]any
+	typeNode, inferred := a.callReceiverType(idx, &cf, &through)
 	if typeNode == nil {
 		return
 	}
@@ -1539,8 +1544,8 @@ func (a *applier) applyCall(idx *fileIndex, cf callFact, res *semantic.EnrichRes
 // return-type rewrite — rather than a direct binding; an inferred
 // receiver lands its call edge at the graded confidence band. Every
 // in-repo callable whose declared result the type went through is
-// recorded in through, with the return type it declared.
-func (a *applier) callReceiverType(idx *fileIndex, cf *callFact, through map[string]any) (*graph.Node, bool) {
+// recorded in *through, with the return type it declared.
+func (a *applier) callReceiverType(idx *fileIndex, cf *callFact, through *map[string]any) (*graph.Node, bool) {
 	if cf.recvChain != nil {
 		return a.chainReturnType(idx, cf.recvChain, through), true
 	}
@@ -1574,7 +1579,7 @@ func (a *applier) callReceiverType(idx *fileIndex, cf *callFact, through map[str
 // self / trait return rewrite so a trait method returning the trait type,
 // called on a using class, types as that class. Returns nil when any link
 // fails to ground — a missing edge beats a wrong one.
-func (a *applier) chainReturnType(idx *fileIndex, inner *callFact, through map[string]any) *graph.Node {
+func (a *applier) chainReturnType(idx *fileIndex, inner *callFact, through *map[string]any) *graph.Node {
 	// Stdlib element access on a typed collection builder:
 	// `mutableListOf<Foo>().first()` types to Foo. Consulted before the
 	// real-member path so the captured element type is preferred over the
@@ -1603,7 +1608,10 @@ func (a *applier) chainReturnType(idx *fileIndex, inner *callFact, through map[s
 		}
 		return nil
 	}
-	through[m.ID] = methodReturnTypeName(m)
+	if *through == nil {
+		*through = make(map[string]any, 1)
+	}
+	(*through)[m.ID] = methodReturnTypeName(m)
 	return a.effectiveReturnType(idx, m, recv)
 }
 
