@@ -17,10 +17,10 @@ import (
 // the pass over the waiting references has linked them again.
 
 // outlivesRefusal reports whether e is looked at even if too many references wait for
-// the names of a save: if a target that it had is back, and for Rust also if the save
-// has parked it, because no later pass links it by its name alone.
+// the names of a save: if a target that it had is back, and for Rust also if this save
+// or an earlier one has parked it. It can have moved, and no name alone tells.
 func outlivesRefusal(e *graph.Edge, back map[string]*graph.Node) bool {
-	return graph.HasRestubProvenance(e) && strings.HasSuffix(e.FilePath, ".rs") ||
+	return graph.LastLink(e).ID != "" && strings.HasSuffix(e.FilePath, ".rs") ||
 		slices.ContainsFunc(graph.FormerTargets(e), func(link graph.FormerTarget) bool { return back[link.ID] != nil })
 }
 

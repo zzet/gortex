@@ -2083,8 +2083,9 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 		e.To = byName
 	}
 	// Shared with the master resolver: a derived tests clone is never
-	// bound independently on any path (see resolutionExempt).
-	if resolutionExempt(e) {
+	// bound independently on any path (see resolutionExempt). A Rust call whose type is
+	// away waits for it, as in the master resolver.
+	if resolutionExempt(e) || graph.RestubWaits(e) {
 		stats.Unresolved++
 		return ""
 	}

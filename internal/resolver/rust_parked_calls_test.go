@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser"
 )
 
 // A parked call follows its method to where the crate declares it now, whatever its
@@ -53,14 +54,21 @@ func TestParkedRustCallFollowsItsMethod(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			for form, meta := range map[string]map[string]any{
 				"on an expression": {"rust_recv_expr": "Arg::new(1)"}, "on a value of a known type": {"receiver_type": "Arg", "rust_recv": "arg"}, "without a mark": {},
+				"with a save in between": {"rust_recv_expr": "Arg::new(1)"},
 			} {
 				g := graph.New()
 				call := &graph.Edge{From: calls + "::run", To: tc.was, Kind: graph.EdgeCalls, FilePath: calls, Line: 3, Origin: tc.origin, Confidence: 0.8, Meta: meta}
 				graph.StashRestubProvenance(call)
 				call.To = graph.UnresolvedMarker + "long"
+				between := form == "with a save in between"
+				if between {
+					graph.MarkRestub(call, "mark", old)
+					graph.RestoreRestubProvenance(call) // as after a pass that has not found it
+				}
 				g.AddBatch(append(tc.nodes, other(graph.KindFunction, calls, "run", "")), []*graph.Edge{call})
 				require.Equal(t, tc.to != "", New(g).followParkedRustCall(call, &ResolveStats{}), "%s: %s", form, call.To)
-				require.Equal(t, tc.to == "", graph.HasRestubProvenance(call), form)
+				require.Equal(t, tc.to == "" && !between, graph.HasRestubProvenance(call), form)
+				require.Equal(t, tc.to == "", graph.LastLink(call).ID == tc.was, form)
 				if tc.to != "" {
 					require.Equal(t, tc.to, call.To, form)
 					require.Equal(t, cmp.Or(tc.now, tc.origin), call.Origin, form)
@@ -115,12 +123,12 @@ func TestRustMovesKeepsCallsFromAnotherType(t *testing.T) {
 			call := &graph.Edge{From: run.ID, To: method.ID, Kind: graph.EdgeCalls, FilePath: run.FilePath}
 			graph.StashRestubProvenance(call)
 			call.To = graph.UnresolvedMarker + "long"
-			NewRustMoves(g).Park(call, method, tc.fresh)
+			NewRustMoves(g, &parser.ExtractionResult{Edges: tc.fresh}).Park(call, method)
 			require.Equal(t, tc.free, !graph.RestubConfined(call))
 			g.EvictFile(here)
 			require.Equal(t, tc.free && len(tc.nodes) > 1, New(g).followParkedRustCall(call, &ResolveStats{}), call.To)
 			graph.RestoreRestubProvenance(call)
-			require.Empty(t, call.Meta, "the note goes with the mark")
+			require.Empty(t, call.Meta, "the note goes with the memory")
 		})
 	}
 }

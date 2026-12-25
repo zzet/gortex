@@ -5712,6 +5712,11 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 	switch {
 	case r.linkFormerTarget(e, stats):
 	case r.followParkedRustCall(e, stats):
+	case graph.RestubWaits(e):
+		// The type that it was linked to is away. The rules below would take another
+		// method of that name, and a link stays.
+		stats.Unresolved++
+		return oldTo, false
 	case r.tryResolvePreservedGoSelector(e, target, stats):
 		// A proven same-module selector restored from restub metadata re-enters
 		// the module binder with the same proof a cold index records.
