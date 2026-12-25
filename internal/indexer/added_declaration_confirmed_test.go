@@ -41,6 +41,8 @@ func TestAddedDeclarationKeepsConfirmedCalls(t *testing.T) {
 		elsewhere = "package p\n\nfunc Use(w any) error {\n\treturn w.(Outer).Close()\n}\n"
 		levels    = types + "\ntype Big struct{ Outer }\n\nfunc Use(b Big) error {\n\treturn b.Close()\n}\n"
 		beside    = types + "\ntype Late struct{}\n\ntype Big struct {\n\tOuter\n\tLate\n}\n\nfunc Use(b Big) error {\n\treturn b.Close()\n}\n"
+		outside   = "package p\n\nimport \"io\"\n\ntype Outer struct{ io.Closer }\n\nfunc Use(w any) error { return w.(Outer).Close() }\n"
+		hidden    = "package p\n\nimport (\n\t\"bytes\"\n\t\"strings\"\n)\n\nvar _ bytes.Buffer\n\nfunc Use(s string) int {\n\tbytes := strings.NewReader(s)\n\treturn bytes.Len()\n}\n"
 		guessed   = "package p\n\ntype Mine struct{}\n\nfunc Use() {\n\tvar m Mine\n\tm.Close()\n}\n"
 
 		file  = "8 repo/p.go::file.Close lsp_resolved"
@@ -66,6 +68,14 @@ func TestAddedDeclarationKeepsConfirmedCalls(t *testing.T) {
 			[]string{other + "\ntype late struct{}\n", other + "\ntype late struct{}\n"}, file, []string{file}},
 		{"called twice on one line, in another module", twice, twice + "\ntype late struct{}\n\nfunc (late) ToUpper() {}\n", nil,
 			upper, []string{upper}},
+		{"called in another module, by the name of an embedded type's method", twice,
+			twice + "\ntype Inner struct{}\n\ntype late struct{ Inner }\n\nfunc (late) ToUpper() {}\n\ntype Big struct{ late }\n", nil,
+			upper, []string{upper}},
+		{"the same where the call means another module's method", outside, outside + own, nil,
+			"7 ext::go:io::Closer.Close lsp_resolved", []string{"7 unresolved::*.Close "}},
+		{"called on a variable with the name of an import", hidden,
+			hidden + "\ntype late struct{}\n\nfunc (late) Len() int { return 0 }\n\nfunc Len() int { return 0 }\n", nil,
+			"12 ext::go:strings::Reader.Len lsp_resolved", []string{"11 ext::go:strings::NewReader lsp_resolved", "12 ext::go:strings::Reader.Len lsp_resolved"}},
 		{"called in the same function", asserted, asserted[:len(asserted)-2] + "\tw.(*late).Close()\n}\n" + late, stays,
 			file, []string{"8 unresolved::*.Close ", "9 unresolved::*.Close "}},
 		{"the type's own in place of an embedded one", named, named + own, nil,
@@ -79,6 +89,8 @@ func TestAddedDeclarationKeepsConfirmedCalls(t *testing.T) {
 			"12 repo/p.go::Inner.Close lsp_resolved", []string{"12 unresolved::*.Close "}},
 		{"a type's that is embedded next to a deeper one", beside, beside + "\nfunc (Late) Close() error { return nil }\n", nil,
 			"17 repo/p.go::Inner.Close lsp_resolved", []string{"17 unresolved::*.Close "}},
+		{"a type's that the save embeds next to a deeper one", strings.Replace(beside, "\tLate\n", "", 1), beside + "\nfunc (Late) Close() error { return nil }\n", nil,
+			"16 repo/p.go::Inner.Close lsp_resolved", []string{"17 unresolved::*.Close "}},
 		{"the one a guess stood for", guessed, guessed + "\nfunc (Mine) Close() {}\n", stays,
 			guess, []string{"7 repo/p.go::Mine.Close ast_resolved"}},
 	} {
