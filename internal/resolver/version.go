@@ -127,7 +127,10 @@ import (
 // with a prefix.
 // A Python call to a module function declared with `@overload` stubs binds to
 // the one implementation in that file.
-const ResolutionSemanticsVersion = 31
+// A commit or working-tree layer no longer hides the outgoing links that other
+// files record at a builtin or at an external symbol of the type checker, so
+// stored layers that hide them must rebuild.
+const ResolutionSemanticsVersion = 32
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
