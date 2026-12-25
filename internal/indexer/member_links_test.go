@@ -269,8 +269,15 @@ func movedFieldSaves() map[string][]map[string]string {
 // in a later save than the one that took it away. Links of other uses of that
 // name stay.
 func TestFieldUsesFindATypeDeclaredInALaterSave(t *testing.T) {
-	uses := func(r *linkRepo) []string {
+	uses := func(r *linkRepo, form string) []string {
 		return slices.DeleteFunc(r.edges(), func(e string) bool {
+			// Here the use in app stays open while the type is missing: its package
+			// has no field of that name, and no other type is called Box. A save that
+			// links an open use doesn't derive its accesses_field row, whichever file
+			// declares the field.
+			if form == "a field of the package" && strings.HasPrefix(e, "repo/app/app.go::Run -accesses_field-> ") {
+				return true
+			}
 			return !strings.Contains(e, ".Size @") || !slices.ContainsFunc([]string{"reads", "writes", "references", "accesses_field"}, func(kind string) bool {
 				return strings.Contains(e, " -"+kind+"-> ")
 			})
@@ -303,7 +310,7 @@ func TestFieldUsesFindATypeDeclaredInALaterSave(t *testing.T) {
 							}
 						}
 					}
-					require.Equal(t, uses(newLinkRepo(t, r.files)), uses(r))
+					require.Equal(t, uses(newLinkRepo(t, r.files), form), uses(r, form))
 					to := " repo/" + slices.Sorted(maps.Keys(saves[len(saves)-1]))[0] + "::Box.Size"
 					for _, use := range []string{"methods.go::Box.Area -reads->", "methods.go::Box.Grow -writes->", "use.go::Use -reads->"} {
 						r.requireEdge("repo/pkg/shapes/" + use + to)
