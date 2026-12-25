@@ -124,16 +124,36 @@ func linkedByMemory(e *graph.Edge, stashed, former bool) bool {
 
 // remembersAnotherMethod reports whether a Go call was linked to the method of another
 // type in another directory than target until a save took that away: then target is not
-// the only method that the call could mean. If the type has embedded the one of target
-// since, it is.
+// the method that the call means, although it is the only one of the name or its type has
+// the same one. It is if the old type is only another name for that one now or embeds it,
+// or if it is gone, because it has moved. But where the caller names it with its package,
+// it has not: its file may just be half written.
 func (r *Resolver) remembersAnotherMethod(e *graph.Edge, target *graph.Node) bool {
-	of := nodeReceiverType(target)
-	return target.Language == "go" && slices.ContainsFunc(graph.FormerTargets(e), func(link graph.FormerTarget) bool {
+	if target == nil || target.Language != "go" {
+		return false
+	}
+	of, dir := nodeReceiverType(target), path.Dir(target.FilePath)
+	return slices.ContainsFunc(graph.FormerTargets(e), func(link graph.FormerTarget) bool {
 		owner, method := strings.CutSuffix(link.ID, "."+target.Name)
 		file, name, found := strings.Cut(owner, "::")
-		return found && method && name != of && path.Dir(file) != path.Dir(target.FilePath) &&
-			!slices.ContainsFunc(r.graph.GetOutEdges(owner), func(up *graph.Edge) bool {
-				return up.Kind == graph.EdgeComposes && strings.HasSuffix(up.To, "::"+of)
-			})
+		if !found || !method || path.Dir(file) == dir {
+			return false
+		}
+		if slices.ContainsFunc(r.graph.GetOutEdges(owner), func(up *graph.Edge) bool {
+			return up.Kind == graph.EdgeComposes && strings.HasSuffix(up.To, "::"+of)
+		}) {
+			return false
+		}
+		if old := r.cachedGetNode(owner); old != nil || name != of {
+			return old == nil || name != of || old.Meta["type_flavor"] != "type_alias"
+		}
+		return edgeReceiverType(e) == name && r.importsFrom(e.FilePath, path.Dir(file)) && !r.importsFrom(e.FilePath, dir)
+	})
+}
+
+// importsFrom reports whether a file imports something of this directory.
+func (r *Resolver) importsFrom(file, dir string) bool {
+	return slices.ContainsFunc(r.graph.GetOutEdges(file), func(up *graph.Edge) bool {
+		return up.Kind == graph.EdgeImports && (up.To == dir || path.Dir(up.To) == dir)
 	})
 }
