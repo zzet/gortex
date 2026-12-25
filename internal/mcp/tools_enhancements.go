@@ -241,7 +241,7 @@ func (s *Server) registerEnhancementTools() {
 	// batch_edit
 	s.addTool(
 		mcp.NewTool("batch_edit",
-			mcp.WithDescription("Atomically applies a dependency-ordered edit set. Every guard and replacement is evaluated against one locked snapshot before any file is written; a commit failure restores all touched files. The durable transaction receipt survives response loss and daemon restart. Set transaction_id to recover if no reply arrives (else use the returned ID). Omit edits to query status; replay the same ID and edits only to recover. Each edit is one of four operations selected by `op`:\n  • edit_symbol (default): {id, old_source, new_source} — replace a fragment inside a symbol's body.\n  • edit_file: {op:\"edit_file\", path, old_string, new_string, replace_all?} — replace a string in any file (imports, config, comments).\n  • move_file: {op:\"move_file\", source, destination, expected_sha256?} — move one regular file without overwriting the destination.\n  • delete_file: {op:\"delete_file\", path, expected_sha256?} — delete one regular file.\nPass `edits` as a JSON array of objects (a JSON-encoded string is accepted for compatibility)."),
+			mcp.WithDescription("Applies a dependency-ordered edit set as one recoverable transaction, not a simultaneous filesystem change. Guards and replacements are evaluated against a locked snapshot before writing. Recovery rolls back only proven installs while authority holds; recovery_conflict may leave partial changes and retained backups requiring manual recovery. The durable transaction receipt survives response loss and daemon restart. Set transaction_id to recover if no reply arrives (else use the returned ID). Omit edits to query status; replay the same ID and edits only to recover. Each edit is one of four operations selected by `op`:\n  • edit_symbol (default): {id, old_source, new_source} — replace a fragment inside a symbol's body.\n  • edit_file: {op:\"edit_file\", path, old_string, new_string, replace_all?} — replace a string in any file (imports, config, comments).\n  • move_file: {op:\"move_file\", source, destination, expected_sha256?} — move one regular file without overwriting the destination.\n  • delete_file: {op:\"delete_file\", path, expected_sha256?} — delete one regular file.\nPass `edits` as a JSON array of objects (a JSON-encoded string is accepted for compatibility)."),
 			mcp.WithArray("edits",
 				mcp.Description("Required for execution; omit to query transaction status."),
 				mcp.Items(batchEditItemsSchema()),
@@ -5440,6 +5440,20 @@ func parseBatchEdits(raw any) ([]batchEditItem, error) {
 		if err := json.Unmarshal(rawItem, &fields); err != nil {
 			return nil, &batchEditArgumentError{index: i, reason: "item must be an object: " + err.Error()}
 		}
+		// json.Unmarshal accepts null for a string or bool and silently
+		// leaves the zero value. An explicit empty string is meaningful.
+		for name, raw := range fields {
+			switch name {
+			case "replace_all":
+				if raw[0] != 't' && raw[0] != 'f' {
+					return nil, &batchEditArgumentError{index: i, reason: "replace_all must be a boolean"}
+				}
+			case "op", "path", "old_string", "new_string", "id", "old_source", "new_source", "source", "destination", "expected_sha256":
+				if raw[0] != '"' {
+					return nil, &batchEditArgumentError{index: i, reason: name + " must be a string"}
+				}
+			}
+		}
 		var edit batchEditItem
 		if err := json.Unmarshal(rawItem, &edit); err != nil {
 			return nil, &batchEditArgumentError{index: i, reason: "invalid item fields: " + err.Error()}
@@ -5447,6 +5461,18 @@ func parseBatchEdits(raw any) ([]batchEditItem, error) {
 		kind, err := classifyBatchEditItem(fields, edit.Op)
 		if err != nil {
 			return nil, &batchEditArgumentError{index: i, reason: err.Error()}
+		}
+		if kind == "edit_file" {
+			if strings.TrimSpace(edit.Path) == "" || len(edit.Path) > 4096 || strings.ContainsAny(edit.Path, "\x00*?\n\r") || strings.Contains(edit.Path, "::") {
+				return nil, &batchEditArgumentError{index: i, reason: "edit_file requires a concrete path"}
+			}
+			for name := range fields {
+				switch name {
+				case "op", "path", "old_string", "new_string", "replace_all":
+				default:
+					return nil, &batchEditArgumentError{index: i, reason: "unknown edit_file field " + name}
+				}
+			}
 		}
 		edit.Op = kind
 		edits = append(edits, edit)

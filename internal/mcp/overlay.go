@@ -269,9 +269,17 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		ctx = withPendingSymbolCapture(ctx, legacyName)
 		auditedProjectionRead := auditedProjectionReadRetry(legacyName, req)
 		controlOperation := checkoutControlOperationName(legacyName)
-		batchContinuation := s.isBatchContinuation(legacyName, &req)
-		if batchContinuation {
-			controlOperation = "mutation_status"
+		var batch *batchRequest
+		if legacyName == "batch_edit" {
+			var refusal *mcp.CallToolResult
+			ctx, batch, refusal = s.withBatchRequest(ctx, &req)
+			if refusal != nil {
+				return refusal, nil
+			}
+			if s.isBatchContinuation(batch) {
+				controlOperation = "mutation_status"
+				ctx = context.WithValue(ctx, batchContinuationKey{}, true)
+			}
 		}
 		if controlOperation != "" && !change.unbound {
 			control, controlErr := s.resolveCheckoutControlScope(change.from(ctx), selector, &req)
@@ -292,13 +300,21 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			ctx = withBareOwnerExclusions(ctx, excluded)
 		}
 		ctx = s.withMutationPublicationStamps(ctx, req.Params.Name)
-		byteCtx, byteView, releaseByte, byteRefusal := s.prepareByteEditAuthority(ctx, &req, selector, freshness, capabilities)
-		if byteRefusal != nil {
-			return byteRefusal, nil
+		var view *requestView
+		var forward *batchForward
+		if !viewless {
+			byteCtx, byteView, releaseByte, byteRefusal := s.prepareByteEditAuthority(ctx, &req, selector, freshness, capabilities, batch)
+			if byteRefusal != nil {
+				return byteRefusal, nil
+			}
+			if batch != nil && batch.mode == batchExecute {
+				forward = &batchForward{catalog: ctx, releaseByte: releaseByte}
+				defer forward.close()
+			} else {
+				defer releaseByte()
+			}
+			ctx, view = byteCtx, byteView
 		}
-		ctx = byteCtx
-		defer releaseByte()
-		view := byteView
 		if !viewless && view == nil {
 			var viewErr error
 			view, viewErr = s.resolveSourceRequestView(ctx, selector, &req, legacyName, freshness, capabilities)
@@ -327,12 +343,20 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			view.requestedSelector = selector
 			view.sourceCapabilities = capabilities
 			ctx = withRequestView(ctx, view)
-			defer view.close()
+			if forward != nil {
+				forward.view = view
+			} else {
+				defer view.close()
+			}
 		}
 		// The selected route identifies whether this handler writes the view
 		// store. File-only canonical edits never announce a store writer.
 		ctx, releaseWriteIntent := s.withSourceMutationWriteIntent(ctx, legacyName)
-		defer releaseWriteIntent()
+		if forward != nil {
+			forward.releaseIntent = releaseWriteIntent
+		} else {
+			defer releaseWriteIntent()
+		}
 		indexer.StampPublicationPhase(ctx, indexer.PublicationViewResolved)
 		// Tell the deadline firewall what this call is reading and what
 		// repositories it is admitted to. If it stops waiting for this handler
@@ -365,7 +389,14 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if reselected := requestViewFromContext(ctx); reselected != nil {
 			view = reselected
 		}
-		defer releaseMutation()
+		if forward != nil {
+			forward.releaseMutation = releaseMutation
+			if checkoutMutationFromContext(ctx) != nil {
+				ctx = context.WithValue(ctx, batchForwardKey{}, forward)
+			}
+		} else {
+			defer releaseMutation()
+		}
 		if refused := s.refuseRoutedViewMutation(ctx, req.Params.Name); refused != nil {
 			return refused, nil
 		}

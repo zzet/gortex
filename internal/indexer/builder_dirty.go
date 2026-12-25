@@ -147,16 +147,9 @@ type DirtyLayerRequest struct {
 	// reported as the plan's first preparation stage.
 	baseOpen time.Duration
 
-	// importLarge imports a change set past importInteractivePaths file by
-	// file (checkout_import.go): this build carries importBatchFiles of it
-	// over its parent, and the next cycle carries the next file. It is the
-	// coordinator's choice, never the builder's default: a caller that asks
-	// for one generation of the whole state (a direct build a test composes a
-	// chain over) gets exactly that, as one delta. The import is judged on
-	// the change set this build actually carries, so a delta over a parent
-	// that already covers the working tree's dirty set stays one delta
-	// however large the dirty set is.
-	importLarge bool
+	// importBatchSize bounds each link by the actual delta over the parent,
+	// not the whole dirty set. Nil requests a single generation.
+	importBatchSize func(context.Context, []LayerPathChange) int
 	// priorPartialFingerprint identifies the previous import batch even if the planner refused its parent.
 	priorPartialFingerprint string
 	// narrowMotion, when set, is told the paths a batched build actually
@@ -330,15 +323,12 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 		}
 	}
 	clock.lap("prepare_disk_truth")
-	// A change set past the interactive bound is imported: this generation
-	// carries the first file of the change set over its parent and says so
-	// (a partial identity, a manifest describing exactly commit + what it
-	// built), and the next cycle carries the next file over it as an ordinary
-	// chained delta. Each link is short, preemptible between links, and never
-	// lost to a yield or a movement abort of a later one.
+	// Each partial generation describes only the batch it built over its
+	// parent. The next cycle carries on even when the remaining delta fits
+	// under the interactive threshold.
 	remaining := 0
 	continueImport := req.priorPartialFingerprint != "" && (req.parent > 0 || req.chainFallbackReason == dirtyChainFallbackDependencyManifestChanged)
-	importBatch := req.importLarge && (len(changes) > importInteractivePaths || continueImport)
+	importBatch := req.importBatchSize != nil && (len(changes) > importInteractivePaths || continueImport)
 	if importBatch && req.parent == 0 {
 		// Git still reports staged paths whose working bytes match HEAD.
 		changes = slices.DeleteFunc(changes, func(change LayerPathChange) bool {
@@ -346,11 +336,15 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 			return !dirty
 		})
 	}
+	var batchSize int
+	if importBatch {
+		batchSize = req.importBatchSize(ctx, changes)
+	}
 	proof := newBuildContentProof(req.CheckoutRoot, before)
 	var resolution *resolutionInputs
 	var importPrefix string
 	partialParent := req.parent > 0 && strings.HasPrefix(req.parentManifest.fingerprint, "partial:")
-	if partialParent || (importBatch && len(changes) > importBatchFiles) {
+	if partialParent || (importBatch && len(changes) > batchSize) {
 		resolution, err = importResolutionInputs(ctx, req, changes, before, proof)
 		if err != nil {
 			return 0, BuildReport{}, err
@@ -365,7 +359,7 @@ func (b *SparseGenerationBuilder) BuildDirtyLayer(
 		}
 	}
 	if importBatch {
-		if batch := selectWorkingTreeBatch(changes, importBatchFiles); len(batch) < len(changes) {
+		if batch := selectWorkingTreeBatch(changes, batchSize); len(batch) < len(changes) {
 			remaining = len(changes) - len(batch)
 			changes = batch
 			// A direct restart on the same sample and policy would replay the import from its first file.

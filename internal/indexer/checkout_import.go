@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 
 	"go.uber.org/zap"
@@ -9,30 +10,70 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
-// The file-by-file import of a large working-tree change.
-//
-// A working tree whose change set exceeds importInteractivePaths — a `git
-// checkout <branch> -- <paths>`, a restore, a mass edit, the first cycle after
-// a restart that found hundreds of edited files — is not built as one direct
-// generation, nor in a handful of large batches. Each cycle imports ONE file as
-// a chained generation over the previous one and hands the build lane back:
-// an interactive build waits at most for one file, and progress survives every
-// yield, abort and restart. Whenever the chain reaches the compaction depth it
-// is folded by copy (dirty_chain_flatten.go), so the next file always chains
-// and nothing already imported is ever re-parsed. The last file's generation
-// describes the working tree and completes the import like any other cycle.
-//
-// A change set of at most importInteractivePaths is one delta.
-//
-// A HEAD move's committed half is not imported this way yet: the commit layer
-// of the new tree is still one build of diff(base, new tree).
+// A large working-tree delta is imported in chained generations. Each link
+// hands the build lane back, and progress survives a yield, abort or restart.
+// The chain is folded by copy at the compaction depth. Only the last
+// generation describes the entire working tree.
+// A HEAD move's committed half is still one build of diff(base, new tree).
 
-// importBatchFiles is how many working-tree files one import cycle builds.
+// Background imports (branch switches, restores, startup) yield between files.
 var importBatchFiles = 1
 
-// importInteractivePaths is the largest working-tree change built as one
-// delta; a larger one is imported file by file.
+// importInteractivePaths bounds one interactive delta. A group of small
+// committed batches may share a publication, but not an unbounded lane hold.
 var importInteractivePaths = 32
+
+func (c *CheckoutCoordinator) workingTreeImportSize(ctx context.Context, changes []LayerPathChange) int {
+	// Use the ticket cohort that took the lane, not a rider that arrived
+	// during a background build. The rider can accelerate the next cycle.
+	target, ok := ctx.Value(publicationTargetKey{}).(publicationTarget)
+	if !ok {
+		return importBatchFiles
+	}
+	// Avoid routing a chain of partial generations for one burst of edits.
+	// A link of a burst takes up to four ordinary chunks, so a larger burst
+	// yields the lane between those; a delta containing unrelated work still
+	// yields at the ordinary limit. The incremental parser keeps its own
+	// chunk caps.
+	limit := importInteractivePaths
+	if target.checkoutID != c.checkoutID || len(changes) <= limit {
+		return limit
+	}
+	// This selects a scheduling budget only. Neither ticket membership nor
+	// a path match is evidence for publication or ticket completion.
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	eligible := func(seq uint64, request *checkoutRefreshRequest) bool {
+		return seq <= target.through && request.physicalBatch != nil && len(request.batchFiles) <= limit
+	}
+	// Most large imports are unrelated work: tickets that name fewer paths
+	// than the import has cannot cover it, and this runs on every link.
+	named := 0
+	for seq, request := range c.refreshWaiters {
+		if eligible(seq, request) {
+			named += len(request.batchFiles)
+		}
+	}
+	if named < len(changes) {
+		return limit
+	}
+	remaining := make(map[string]struct{}, len(changes))
+	for _, change := range changes {
+		remaining[filepath.Join(c.root, change.Path)] = struct{}{}
+	}
+	for seq, request := range c.refreshWaiters {
+		if !eligible(seq, request) {
+			continue
+		}
+		for _, file := range request.batchFiles {
+			delete(remaining, file.Path)
+		}
+		if len(remaining) == 0 {
+			return min(len(changes), 4*limit)
+		}
+	}
+	return limit
+}
 
 // foldImportChain folds the chain an import cycle just extended when it has
 // reached the compaction depth, and routes the fold in the cycle's own route
@@ -65,7 +106,9 @@ func (c *CheckoutCoordinator) foldImportChain(
 		defer func() {
 			// Every live decline restores the caller's ownership. Keep the
 			// preparation slot and any ancestry lease through that reentry.
-			if ctx.Err() == nil {
+			// A routed fold leaves the caller nothing to write, so it must
+			// not queue for the lane while it holds them.
+			if ctx.Err() == nil && !out.ImportFolded {
 				_, _ = lane.reenter(ctx, false)
 			}
 			releasePreparation()

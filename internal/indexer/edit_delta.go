@@ -159,7 +159,7 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 		req.contentProof.disable()
 	}
 	// A partial import may have pinned resolution using the entire dirty
-	// sample. Its one-file batch can omit the JS/TS paths that needed it.
+	// sample. A batch can omit the JS/TS paths that needed it.
 	mayUseAliases := req.deltaResolution != nil
 	var err error
 	if !mayUseAliases {
