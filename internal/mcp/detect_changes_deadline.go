@@ -95,6 +95,12 @@ func detectAnswerDeadline(req mcp.CallToolRequest) (time.Time, bool) {
 // when the caller did not ask. Both answers use the same resolved target.
 func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRequest, target detectTarget) (result *mcp.CallToolResult, answered bool) {
 	deadline, ok := detectAnswerDeadline(req)
+	if publication, _ := ctx.Value(detectPublicationKey{}).(*detectPublication); publication != nil && !publication.answerBy.IsZero() {
+		deadline, ok = publication.answerBy, true
+		if !time.Now().Before(deadline) {
+			return s.detectDeadlinePending(ctx, req, target), true
+		}
+	}
 	if !ok {
 		return nil, false
 	}
@@ -159,6 +165,10 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 	if err := ctx.Err(); err != nil {
 		return mcp.NewToolResultError(err.Error()), true
 	}
+	return s.detectDeadlinePending(ctx, req, target), true
+}
+
+func (s *Server) detectDeadlinePending(ctx context.Context, req mcp.CallToolRequest, target detectTarget) *mcp.CallToolResult {
 	pending := map[string]any{
 		"changed_symbols": []any{}, "changed_files": []string{}, "file_changes": []any{},
 		"impact_seed_ids": []string{},
@@ -166,15 +176,17 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 		"summary": "the full answer was not ready by answer_deadline; this names the tree being diffed",
 		"scope":   target.scope, "repo": target.prefix, "repo_root": target.root,
 	}
+	publication, _ := ctx.Value(detectPublicationKey{}).(*detectPublication)
+	publication.apply(pending)
 	if target.file != "" {
 		pending["target_file"] = target.file
 	}
 	if isCompact(req) {
-		return mcp.NewToolResultText(compactDetectConsumer(pending, nil, nil, relationFreshness{})), true
+		return mcp.NewToolResultText(compactDetectConsumer(pending, nil, nil, relationFreshness{}))
 	}
 	res, err := s.respondJSONOrTOON(ctx, req, pending)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), true
+		return mcp.NewToolResultError(err.Error())
 	}
-	return res, true
+	return res
 }

@@ -72,6 +72,8 @@ func (s *Server) registerAnalysisTools() {
 			mcp.WithBoolean("summary_only", mcp.Description("Return only by_depth_counts and drop the per-depth row lists — the cheapest blast-radius shape.")),
 			mcp.WithNumber("offset", mcp.Description("Skip this many affected rows (depth order) before returning by_depth — pairs with limit to page a large blast radius.")),
 			mcp.WithNumber("limit", mcp.Description("Max affected rows to return in by_depth (default 100). by_depth_counts always reports the full per-depth totals.")),
+			mcp.WithString("after_receipt", mcp.Description("Wait for this edit's mutation_receipt or reindex_receipt before mapping symbols. Bounded by wait_deadline (default 5s); excludes after_transaction.")),
+			mcp.WithString("after_transaction", mcp.Description("Wait for publication of this edit.batch transaction_id in the selected repo and checkout. Same bound; excludes after_receipt.")),
 			mcp.WithString("answer_deadline", mcp.Description("Opt-in RFC3339 deadline: past it, return a partial (complete:false, files_pending:true) and cancel. Set after wait_deadline.")),
 			withCompactParam(),
 		),
@@ -391,6 +393,25 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	if err != nil {
 		return NewStructuredErrorResult(StructuredError{ErrorCode: ErrCodeInvalidArgument, Message: err.Error()}), nil
 	}
+	if detectPublicationRequested(req) {
+		publication, _ := ctx.Value(detectPublicationKey{}).(*detectPublication)
+		if publication == nil {
+			// Embedded handlers can run without request middleware. Never wait
+			// through an already selected reader on that path.
+			if requestViewFromContext(ctx) != nil {
+				return invalidDetectPublication("publication must be awaited before view selection"), nil
+			}
+			var refusal *mcp.CallToolResult
+			publication, refusal = s.prepareDetectPublication(ctx, req, takeRequestFreshness(&req))
+			if refusal != nil {
+				return refusal, nil
+			}
+			ctx = context.WithValue(ctx, detectPublicationKey{}, publication)
+		}
+		if target != publication.target || !s.detectPublicationScopeCurrent(ctx) {
+			return invalidDetectPublication("selected repository or checkout changed during the publication wait"), nil
+		}
+	}
 	if result, answered := s.detectChangesByDeadline(ctx, req, target); answered {
 		return result, nil
 	}
@@ -451,8 +472,12 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	budget := newDetectBudget(ctx)
 	control := checkoutControlFromContext(ctx)
 	checkoutScoped := control != nil && control.CheckoutScoped
+	publication, _ := ctx.Value(detectPublicationKey{}).(*detectPublication)
 	var freshness requestFreshness
-	if !checkoutScoped {
+	if publication != nil {
+		freshness = publication.freshness
+		budget.add(detectPhaseFreshness, publication.waited)
+	} else if !checkoutScoped {
 		// Capture the admitted deadline before Git discovery or diffing can outlast it.
 		freshness = takeRequestFreshness(&req)
 	}
@@ -467,7 +492,13 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	var relationsBy time.Time
 	var diff *analysis.DiffResult
 	var err error
-	if checkoutScoped {
+	if publication != nil && publication.status != mutationGraphFresh {
+		// The requested write did not publish. Only Git can answer.
+		pending = publication.status == mutationGraphPending
+		if !pending {
+			freshnessErr = fmt.Errorf("requested publication %s", publication.status)
+		}
+	} else if checkoutScoped {
 		started := time.Now()
 		pending, freshnessErr = s.mutationFreshnessSummaryForRepos(ctx, repoPrefix)
 		budget.record(detectPhaseFreshness, started)
@@ -534,6 +565,9 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	}
 	reader := s.readerFor(ctx)
 	graphStatus, graphDetail := checkoutGraphStatus(ctx, pending, freshnessErr)
+	if publication != nil && publication.status == mutationGraphPending {
+		graphDetail = "requested publication is still pending at the wait deadline"
+	}
 	if graphStatus != "ready" {
 		// Git can still report file changes, but stale/base symbols must not
 		// impersonate the selected checkout's changed symbols or impact.
@@ -596,10 +630,14 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		}
 	}
 	if graphStatus != "ready" {
+		summary := "Git file changes are available; symbol mapping and impact await an exact published graph"
+		if publication != nil && graphStatus == "failed" {
+			summary = "Git file changes are available; publication failed or was superseded, so symbols and impact were not computed"
+		}
 		return respond(map[string]any{
 			"changed_symbols": []any{}, "changed_files": changedFiles, "file_changes": fileChanges,
 			"risk": "UNKNOWN", "complete": false, "graph_status": graphStatus,
-			"summary": "Git file changes are available; symbol mapping and impact await an exact published graph",
+			"summary": summary,
 			"detail":  graphDetail, "scope": scope, "repo": repoPrefix, "repo_root": repoRoot,
 			"counts": counts(0),
 		})

@@ -45,6 +45,8 @@ func TestEditConsumerCompactCensusAndScope(t *testing.T) {
 		"rename_wrote_during_dry_run":          {"refactor.rename", "rename_v1\t\"a\"\t\"b\"\ttrue\t0\nrename_status\t\"would_apply\"\ttrue\n", false},
 		"rename_quoted_multiline":              {"refactor.rename", "rename_v1\t\"a\"\t\"b\"\ttrue\t1\nedit\t\"main.go\"\t3\t\"a()\\n\\t\\\"x\\\"\"\t\"b()\\n\\t\\\"x\\\"\"\t\"high\"\t\"reference\"\nrename_status\t\"would_apply\"\tfalse\n", true},
 		"checkout_unavailable":                 {"change.detect", "detect_v1\t\"unstaged\"\t1\t0\nchanged_file\t\"main.go\"\ncomplete\tfalse\ngraph_status\t\"pending\"\n", true},
+		"publication_deadline":                 {"change.detect", "detect_v1\t\"unstaged\"\t0\t0\npublication\t\"pending\"\t100\ncomplete\tfalse\n", true},
+		"publication_contradiction":            {"change.detect", "detect_v1\t\"unstaged\"\t0\t0\npublication\t\"superseded\"\t0\ncomplete\ttrue\n", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			body, err := decodeEditProbeOutput(outputWire(tc.text, nil), "compact", tc.operation)

@@ -94,6 +94,7 @@ type mutationReceipt struct {
 	mu                         sync.RWMutex
 	result                     indexer.MutationResult
 	completed                  bool
+	repaired                   bool // current view recovered, original publication failed
 	ticket                     *indexer.MutationTicket
 	reconcileCommitSeq         uint64 // canonical fallback, never a watcher generation
 	reconcileBlob              string
@@ -491,6 +492,7 @@ func (s *Server) resolveSupersededFailedReceipts(succeeded *mutationReceipt, app
 		}
 		other.mu.Lock()
 		if other.completed && (other.result.Err != nil || !other.result.Reindexed) {
+			other.repaired = true
 			other.result = indexer.MutationResult{
 				RequestedGeneration: other.generation,
 				AppliedGeneration:   applied.AppliedGeneration,
@@ -578,6 +580,7 @@ func (s *Server) resolveReindexedPathReceipts(reindexedPath string, eligible map
 			// bounded-derived verdict is not this receipt's to publish. The
 			// consumer then renders no fan-out key, which is an absent verdict
 			// rather than a wrong one.
+			receipt.repaired = true
 			receipt.result = indexer.MutationResult{
 				RequestedGeneration: receipt.generation,
 				AppliedGeneration:   receipt.generation,
