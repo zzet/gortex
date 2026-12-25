@@ -35,6 +35,16 @@ func pythonModuleKey(path string) string {
 	return strings.TrimSuffix(path, ".py")
 }
 
+// isPythonOverloadNode reports whether n was marked as a `@overload` stub by
+// the Python extractor.
+func isPythonOverloadNode(n *graph.Node) bool {
+	if n == nil || n.Meta == nil {
+		return false
+	}
+	v, _ := n.Meta["py_overload"].(bool)
+	return v
+}
+
 // pythonObjectReceiverCall reports whether e is a Python attribute call the
 // extractor marked as made on an object rather than a module
 // (py_object_receiver). Such a call can only reach a method, or a callable
@@ -143,13 +153,65 @@ func (r *Resolver) pythonModuleInRepo(e *graph.Edge, module string) bool {
 	}
 }
 
+// matchPythonModuleNode picks the unique module-level function or class from
+// candidates whose FilePath satisfies matchFile, preferring the caller's own
+// repository over another checkout. When multiple candidates live in the same
+// file and only one is not marked `@overload`, that implementation body wins.
+func matchPythonModuleNode(candidates []*graph.Node, matchFile func(string) bool, callerRepo string) *graph.Node {
+	var local, foreign []*graph.Node
+	for _, c := range candidates {
+		if c.Kind != graph.KindFunction && c.Kind != graph.KindType {
+			continue
+		}
+		if !matchFile(c.FilePath) {
+			continue
+		}
+		if c.RepoPrefix == callerRepo {
+			local = append(local, c)
+		} else {
+			foreign = append(foreign, c)
+		}
+	}
+	matched := local
+	if len(matched) == 0 {
+		matched = foreign
+	}
+	if len(matched) == 0 {
+		return nil
+	}
+	if len(matched) == 1 {
+		if isPythonOverloadNode(matched[0]) {
+			return nil
+		}
+		return matched[0]
+	}
+	// Multiple definitions in the same file: resolve PEP 484 @overload stubs
+	// to the single implementation with a body, while keeping cross-file or
+	// multi-implementation ambiguity untouched.
+	firstFile, firstRepo := matched[0].FilePath, matched[0].RepoPrefix
+	var impl *graph.Node
+	for _, c := range matched {
+		if c.FilePath != firstFile || c.RepoPrefix != firstRepo {
+			return nil
+		}
+		if isPythonOverloadNode(c) {
+			continue
+		}
+		if impl != nil {
+			return nil
+		}
+		impl = c
+	}
+	return impl
+}
+
 // resolvePythonModuleExtern resolves a Python caller's extern edge onto the
 // module-level function or class it imports. It tries the two readings of a
 // dotted import path in turn — the symbol defined in the module importPath
 // names (`m.f()`), then the path's last segment defined in its parent module
-// (`from a.b import f [as g]`) — and resolves only on a unique match, so an
-// ambiguous layout keeps the previous behaviour. Methods never match: an
-// import binds module attributes, not class members.
+// (`from a.b import f [as g]`) — and resolves only on a unique match (with
+// `@overload` stubs yielding to the function with a body). Methods never
+// match: an import binds module attributes, not class members.
 func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, callerRepo string, stats *ResolveStats) bool {
 	if !isPythonSourcePath(e.FilePath) || !isDottedPythonModule(importPath) {
 		return false
@@ -164,27 +226,10 @@ func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, 
 		if err != nil {
 			return false
 		}
-		var match *graph.Node
-		ambiguous := false
-		for _, c := range candidates {
-			if c.Kind != graph.KindFunction && c.Kind != graph.KindType {
-				continue
-			}
-			if !pythonModuleFileMatches(c.FilePath, rd.module) {
-				continue
-			}
-			switch {
-			case match == nil:
-				match = c
-			case match.RepoPrefix != callerRepo && c.RepoPrefix == callerRepo:
-				// Prefer the caller's own repo over another checkout of
-				// the same module path.
-				match, ambiguous = c, false
-			case (match.RepoPrefix == callerRepo) == (c.RepoPrefix == callerRepo):
-				ambiguous = true
-			}
-		}
-		if match == nil || ambiguous {
+		match := matchPythonModuleNode(candidates, func(fp string) bool {
+			return pythonModuleFileMatches(fp, rd.module)
+		}, callerRepo)
+		if match == nil {
 			continue
 		}
 		e.To = match.ID
