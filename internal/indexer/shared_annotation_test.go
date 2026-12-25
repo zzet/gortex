@@ -166,6 +166,19 @@ func TestSharedAnnotationSurvivesSaves(t *testing.T) {
 					save("new use", third, tc.source("Third", "one", "two", "three"))
 					save("owner drops it", first, tc.plain)
 					save("new owner again", second, tc.comment+r.files[second])
+					rename := func(step, from, to string) {
+						t.Helper()
+						content := r.files[from]
+						if single {
+							r.deleteSingle(from)
+							r.saveSingle(to, content)
+						} else {
+							r.saveBatch(map[string]string{from: "", to: content})
+						}
+						r.requireFresh(step)
+					}
+					rename("owner renamed to the largest path", second, "Zeta"+tc.ext)
+					rename("renamed back to the smallest path", "Zeta"+tc.ext, second)
 					save("smaller file uses it again", first, tc.source("First", "one"))
 					r.saveBatch(map[string]string{first: tc.comment + r.files[first], second: tc.plain})
 					r.requireFresh("batch with the owner")
