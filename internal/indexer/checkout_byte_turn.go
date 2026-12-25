@@ -20,9 +20,10 @@ import (
 //     any build, so a working-tree pass that has begun still ends and is
 //     published (holdByteMutation);
 //   - the next turn is at least byteTurnAfter after the end of this one, and as
-//     many writers as wait at its end go first. A turn that kept nothing doubles
-//     that pause, up to byteTurnMaxPause. Only progress ends the backoff, in a
-//     turn or in a build that ran while nobody edited. A break alone does not;
+//     many writers as wait at its end go first. A turn that kept nothing or ran
+//     past its limit doubles that pause, up to byteTurnMaxPause. Only a step that
+//     fit ends the backoff, or a build that no writer waited for. A break alone
+//     does not;
 //   - what a turn does is kept. A commit layer does not depend on the working
 //     tree, so it is built while writers pass and routed by the next turn. They
 //     do not wait for it, so it needs no holdCommitBuild. A
@@ -93,16 +94,19 @@ func (c *CheckoutCoordinator) byteTurnPauseLocked() time.Duration {
 }
 
 // finishByteTurnLocked settles the turn state at the end of an attempt and
-// reports whether a turn that held writers kept nothing. Caller holds byteMu.
+// reports whether a turn that held writers kept nothing. One that kept its step
+// but ran past the limit is no progress for the pause either: writers would wait
+// for one such step after the other. Caller holds byteMu.
 func (c *CheckoutCoordinator) finishByteTurnLocked(a *byteMutationAttempt, committed bool, oldest time.Time) (lost bool) {
 	if a.turn {
 		c.byteTurnPass = c.byteDemand
-		if committed || a.kept || a.settled {
+		kept := committed || a.kept || a.settled
+		if kept && !a.expired {
 			c.byteTurnsLost = 0
 		} else if a.limit != nil {
 			// Also a turn that began as the writers stopped, built on through
 			// the break and was interrupted by the next edit.
-			c.byteTurnsLost, lost = c.byteTurnsLost+1, true
+			c.byteTurnsLost, lost = c.byteTurnsLost+1, !kept
 		}
 		if a.limit != nil { // it had the cycle lock
 			a.limit.Stop()
@@ -121,7 +125,13 @@ func (c *CheckoutCoordinator) finishByteTurnLocked(a *byteMutationAttempt, commi
 		}
 	}
 	if oldest.IsZero() || committed && !a.turn {
-		c.byteHeldSince, c.byteTurnFiles, c.byteTurnsLost = time.Time{}, 0, 0
+		c.byteHeldSince = time.Time{}
+		// The next edit of a steady writer finds no other refresh waiting if the
+		// last step served them all. That is no reason to forget how long the
+		// step took, so only one that held no writer too long starts over.
+		if a.turn && !a.expired || !a.turn && !a.wanted {
+			c.byteTurnFiles, c.byteTurnsLost = 0, 0
+		}
 	}
 	return lost
 }
@@ -137,12 +147,14 @@ func (c *CheckoutCoordinator) logByteTurn(a *byteMutationAttempt, lost bool, tur
 		zap.String("phase", a.build.progressPhase()), zap.Int("step_files", a.files),
 		zap.Int("paths", a.carried), zap.Strings("first_paths", a.paths),
 	}
-	if !lost {
+	if !lost && !a.expired {
 		c.logger.Debug("checkout coordinator: build turn between writers ended", fields...)
 		return
 	}
-	fields = append(fields, zap.Int("turns_without_progress", turnsLost), zap.Duration("next_turn_in", pause))
+	fields = append(fields, zap.Bool("kept", !lost), zap.Int("turns_that_did_not_fit", turnsLost), zap.Duration("next_turn_in", pause))
 	switch {
+	case !lost:
+		c.logger.Info("checkout coordinator: build turn between writers ran past its limit", fields...)
 	case a.started.IsZero():
 		c.logger.Info("checkout coordinator: build turn between writers did not get the build lane", fields...)
 	case !a.expired:
