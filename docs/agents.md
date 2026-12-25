@@ -359,6 +359,33 @@ runs in. Otherwise doctor uses the value from that shell.
 > live. Enforcement resumes automatically on the next tool call once the
 > daemon is back.
 
+#### When Claude Code's `deny` posture blocks a call
+
+`--mode=deny` returns `permissionDecision: "deny"` for a native `Read`,
+`Grep` or `Glob` only when all of these hold (the localization terminal deny is
+separate and ignores the posture):
+
+- **The target is source code the daemon confirms is indexed.** The hook asks
+  the daemon on each call.
+- **Its repository is ready.** While it is loading or could not be loaded,
+  native reads and searches are allowed.
+- **The session has Gortex's MCP tools.** If the daemon reports no agent MCP
+  session for the workspace, and the hook has not seen a Gortex tool call from
+  this session, the hook allows the call and says so once per session.
+
+If the daemon is reachable but does not answer in time, or it tracks the file
+but has not indexed it yet, `Read` gets advice in `additionalContext` with no
+`permissionDecision`. This is the same text in `deny`, `enrich`,
+`consult-unlock` and `nudge`, because the postures only change what happens to
+a call that would be denied. A busy daemon can therefore make the postures look
+identical.
+
+To compare postures by hand, wait until `gortex daemon status` reports
+`ready`. Then use a new `session_id` for each posture, and first send it a
+`PreToolUse` event for a Gortex MCP tool with `--mode=deny`. Without that event,
+`deny` stands down when no agent is connected; sending it with
+`--mode=consult-unlock` would unlock native reads.
+
 ### aider
 
 Aider has no native MCP client today. We install an `.aiderignore`
