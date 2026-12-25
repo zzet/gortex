@@ -41,10 +41,14 @@ func goFolderHolds(dir, repoPrefix, module, importPath string) bool {
 
 // commonTrailingSegments counts the path segments a and b end with alike.
 func commonTrailingSegments(a, b string) int {
-	as, bs := strings.Split(a, "/"), strings.Split(b, "/")
-	n := 0
-	for n < len(as) && n < len(bs) && as[len(as)-1-n] == bs[len(bs)-1-n] {
+	n, i, j := 0, len(a), len(b)
+	for i >= 0 && j >= 0 {
+		as, bs := strings.LastIndexByte(a[:i], '/'), strings.LastIndexByte(b[:j], '/')
+		if a[as+1:i] != b[bs+1:j] {
+			break
+		}
 		n++
+		i, j = as, bs
 	}
 	return n
 }
@@ -59,6 +63,9 @@ func (r *Resolver) goImportFolder(candidates []*graph.Node, callerRepo, importPa
 	module := r.goModules[callerRepo]
 	own := importPath == module || strings.HasPrefix(importPath, module+"/")
 	guess := !isGoStdlibImport(importPath) && (module == "" || gate.lookup == nil && !own)
+	if !guess && gate.lookup == nil {
+		return "" // nothing below could score
+	}
 	best, folder := 0, ""
 	for _, c := range candidates {
 		if c == nil || callerRepo != "" && c.RepoPrefix != "" && c.RepoPrefix != callerRepo {

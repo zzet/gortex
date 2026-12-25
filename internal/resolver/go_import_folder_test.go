@@ -67,3 +67,21 @@ func TestGoExternMatchesWholeFolderNames(t *testing.T) {
 		}
 	}
 }
+
+func TestCommonTrailingSegments(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want int
+	}{
+		{"internal/graph", "example.com/p/internal/graph", 2},
+		{"graph", "graph", 1},
+		{"a/graph", "b/graph", 1},
+		{"internal/graphpath", "path", 0},
+		{"path", "graph/path/x", 0},
+		{"", "path", 0},
+	} {
+		if got := commonTrailingSegments(tc.a, tc.b); got != tc.want {
+			t.Errorf("commonTrailingSegments(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
