@@ -29,7 +29,7 @@ func TestFacadeRegistryCoversRegisteredLegacyCatalog(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	var missing []string
 	for _, descriptor := range srv.ToolDescriptors() {
-		if isFacadeToolName(descriptor.Name) {
+		if isDedicatedFacadeTool(descriptor.Name) {
 			continue
 		}
 		if len(srv.facades.byLegacy[descriptor.Name]) == 0 {
@@ -37,7 +37,9 @@ func TestFacadeRegistryCoversRegisteredLegacyCatalog(t *testing.T) {
 		}
 	}
 	require.Empty(t, missing, "every registered legacy tool must map into facade-v1")
-	require.Len(t, srv.facades.byLegacy, 181, "facade-v1 migration table must cover the full legacy catalog")
+	// The v1 migration table also covers optional handlers absent from this
+	// server. Guard its compatibility floor without blocking new tools.
+	require.GreaterOrEqual(t, len(srv.facades.byLegacy), 182, "facade-v1 must retain the legacy catalogue")
 	require.Len(t, facadeToolNames(), 21)
 	for _, name := range facadeToolNames() {
 		if name == "capabilities" {

@@ -1183,12 +1183,27 @@ The review gate is AST-grounded — the deterministic correctness rulepack runs 
 | `pr_review_context` | Deterministic, LLM-free PR-review rollup in one call — composes `diff_context`, `verify_change`, `simulate_chain` (gated on an explicit overlay session), and `audit_agent_config` into a composite PASS / WARN / BLOCK verdict. The cheap counterpart to `review_pack` |
 | `sibling_diff_context` | Raw unified diff of the OTHER changed files in a changeset — the sibling changes a per-symbol / per-file review view filters out, ranked by relatedness to the focus (shared community/process → co-change → directory proximity) |
 | `review` | Review a changeset → line-anchored inline comments + a BLOCK/REVIEW/APPROVE verdict. Runs the deterministic correctness rulepack (graph-grounded to drop false positives) over the changeset (`base` / `scope`, or a pasted `diff`); `use_llm` folds in LLM findings relocated to exact lines |
+| `review_patch` | Read exact unified-diff hunks from Git or a pasted diff without running review gates. Filter with `paths` and `exclude_paths`; pass `next_cursor` back as `cursor` while present. |
 | `review_pack` | The single AST-grounded PR-review entrypoint — folds the graph-grounded review, per-symbol semantic classification, per-file risk, contract-impact + guard/architecture checks, and impacted test targets into one envelope, with a derived `verification_command` and a privacy-safe receipt |
 | `critique_review` | Second, adversarial self-critique pass over a prior review's findings — asks the LLM (grounded in the diff) which findings are genuine vs false positives, returns the kept set, the dropped set each with a reason, and a revised verdict. Conservative: a disabled LLM keeps everything |
 | `post_review` | Post review findings as inline comments on a GitHub PR / GitLab MR — each anchored to its file + line, batched into one review. Every body is secret-redacted before any payload is built; public / fork PRs require `confirm_public: true`; `dry_run: true` returns the would-post payloads with no network call |
 | `suppress_finding` | Durably silence a review finding as a false positive (or `list` / `remove`) for the current repo — keyed over rule / category / symbol / file / source text so it survives the finding shifting lines. A permanent per-repo never-flag-again list (sidecar-backed) |
 
 `analyze` also takes `kind: "review"` — the idiomatic/correctness rulepack (NPE / thread-safety check-then-act / N+1 / logic-error, Go + Python) with the same graph-grounded false-positive-reduction post-pass that backs the `review` tool.
+
+On the compact surface, call `review(operation:"patch")` with `options.paths`,
+`options.exclude_paths` and `options.cursor`. Classic clients call `review_patch`
+with those fields at the top level. Patterns match as in `find_files`: `*.go`
+matches basenames at any depth, and `src` or `src/*` selects the subtree.
+Either side of a rename can match; exclusions win. Pasted input starts at
+`diff --git` or `---`, without a commit message or mail headers.
+
+Follow `next_cursor` until absent. `patch.returned_files` counts files on
+**this page**, so a continued file can appear on multiple pages. Use
+`patch.total_files` for the selection. A conflict, malformed entry or
+non-UTF-8 diff is listed without hunks and with an `unavailable_reason`.
+If `patch.unavailable_files` is nonzero, `patch.complete` stays false even
+on the last page. Resolve or exclude those files to read a complete selection.
 
 When graph impact sets a HIGH or CRITICAL file tier, `risk_driver` in
 `file_risk` identifies the changed symbol that accounts for the tier and shows

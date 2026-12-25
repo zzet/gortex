@@ -203,7 +203,7 @@ func (s *Server) registerEnhancementTools() {
 	// diff_context
 	s.addTool(
 		mcp.NewTool("diff_context",
-			mcp.WithDescription("Returns graph-enriched context for symbols affected by a git diff: source, callers, callees, community, processes, and per-file risk. Implementation pages come first; generated_summary counts generated files and symbols, with details on subsequent pages via next_cursor."),
+			mcp.WithDescription("Git diff symbol context; for exact lines use review_patch (compact: review.patch). Source, callers, callees, community, processes and file risk. Implementation first; generated_summary counts generated files and symbols. Follow next_cursor for details."),
 			mcp.WithString("scope", mcp.Description("unstaged, staged, all, or compare. Defaults to compare with base_ref, otherwise unstaged.")),
 			mcp.WithString("base_ref", mcp.Description("Git ref for base_ref...HEAD (default: main). Omit scope or set it to compare.")),
 			mcp.WithString("cursor", mcp.Description("Opaque pagination cursor from a previous `next_cursor` to fetch the next page.")),
