@@ -653,7 +653,8 @@ func eventEvidence(events testEvents, pkg, raw string) string {
 // restBatched are rest packages whose tests run serially for longer than the
 // rest of the job takes on its workers: one test process spends most of the
 // budget alone. They run after the other rest packages, split into batches
-// across the workers like the large packages.
+// across the workers like the large packages. Where tstypes has a job of its
+// own, the rest job does not list it.
 var restBatched = []string{"/internal/semantic/tstypes"}
 
 // splitBatched separates the restBatched packages from the others, keeping
@@ -846,7 +847,7 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 	}
 	large := map[string]string{}
 	all := newSet(packages)
-	for group, suffix := range policy.Groups {
+	for group, suffix := range policy.groupsFor(opts.Target) {
 		large[group] = module + suffix
 		if !all.has(large[group]) {
 			return report, fmt.Errorf("missing large package %s", large[group])
@@ -976,12 +977,12 @@ func (f restFilter) skips(pkg string) bool {
 // restPackages lists the rest group's packages: every package outside the
 // large groups (and outside the CLI-and-bench job where it is split off).
 func (f restFilter) restPackages(packages []string, large map[string]string, selected set, split bool) []string {
-	rest := []string{}
+	rest, grouped := []string{}, newSet(slices.Collect(maps.Values(large)))
 	for _, pkg := range packages {
 		if split && restCLIBenchOwns(f.module, pkg) || f.skips(pkg) {
 			continue
 		}
-		if !slices.ContainsFunc([]string{"indexer", "mcp", "store"}, func(group string) bool { return large[group] == pkg }) && (selected == nil || selected.has(pkg)) {
+		if !grouped.has(pkg) && (selected == nil || selected.has(pkg)) {
 			rest = append(rest, pkg)
 		}
 	}
