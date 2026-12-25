@@ -536,6 +536,7 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	doc := pyDocstringFromDef(def.Node, src)
 	visibility := VisibilityByUnderscore(name)
 	decorators := pyDecoratorNodes(def.Node)
+	isOverload := pyHasOverloadDecorator(decorators, src)
 	complexity, cognitive, loopDepth := 0, 0, 0
 	if def.Node != nil {
 		if body := def.Node.ChildByFieldName("body"); body != nil {
@@ -560,6 +561,9 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 		}
 		if doc != "" {
 			node.Meta["doc"] = doc
+		}
+		if isOverload {
+			node.Meta["py_overload"] = true
 		}
 		ApplyComplexityMeta(node.Meta, complexity, cognitive, loopDepth)
 		if def.Node != nil {
@@ -592,6 +596,9 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	}
 	if doc != "" {
 		meta["doc"] = doc
+	}
+	if isOverload {
+		meta["py_overload"] = true
 	}
 	ApplyComplexityMeta(meta, complexity, cognitive, loopDepth)
 	result.Nodes = append(result.Nodes, &graph.Node{
@@ -835,6 +842,18 @@ func pyDecoratorNodes(defNode *sitter.Node) []*sitter.Node {
 	return out
 }
 
+// pyHasOverloadDecorator reports whether any decorator on a function or method
+// is typing.overload (`@overload`, `@t.overload`, `@typing.overload`).
+func pyHasOverloadDecorator(decorators []*sitter.Node, src []byte) bool {
+	for _, dec := range decorators {
+		name, _ := pyDecoratorNameAndArgs(dec, src)
+		if name == "overload" || strings.HasSuffix(name, ".overload") {
+			return true
+		}
+	}
+	return false
+}
+
 // emitPyAnnotationEdges emits an EdgeAnnotated edge per decorator node
 // applied to the function/class identified by `fromID`. The decorator
 // expression after the `@` is taken as-is; identifier-only decorators
@@ -957,11 +976,11 @@ func (e *PythonExtractor) emitImport(m parser.QueryResult, filePath, fileID stri
 		switch child.Type() {
 		case "dotted_name":
 			dotted := child.Content(src)
-			bind := dotted
+			imports[dotted] = dotted
 			if j := strings.Index(dotted, "."); j >= 0 {
-				bind = dotted[:j] // `import os.path` binds `os`
+				bind := dotted[:j] // `import os.path` binds `os`
+				imports[bind] = bind
 			}
-			imports[bind] = dotted
 			emit(dotted, "", line)
 		case "aliased_import":
 			var modulePath, alias string
@@ -1125,12 +1144,14 @@ func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath,
 	// `from numpy import array` path uses (one import edge to the
 	// originating module) — the only difference is that for `from .
 	// import X` the module name comes from the import list.
+	var modEdge *graph.Edge
 	if modPath != "" {
 		pyEmitImportNode(filePath, fileID, modPath, "", importLine, result)
-		result.Edges = append(result.Edges, &graph.Edge{
+		modEdge = &graph.Edge{
 			From: fileID, To: "unresolved::pyrel::" + stem,
 			Kind: graph.EdgeImports, FilePath: filePath, Line: importLine,
-		})
+		}
+		result.Edges = append(result.Edges, modEdge)
 	}
 
 	def, ok := m.Captures["importfrom_rel.def"]
@@ -1140,6 +1161,17 @@ func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath,
 	stmt := def.Node
 	moduleSeen := false
 	emittedSub := map[string]bool{}
+	var pyBindings map[string]any
+	wildcard := false
+	recordBinding := func(exported, original string) {
+		if modEdge == nil || exported == "" || original == "" {
+			return
+		}
+		if pyBindings == nil {
+			pyBindings = map[string]any{}
+		}
+		pyBindings[exported] = original
+	}
 	emitSubmodule := func(name, alias string) {
 		if modPath != "" || name == "" {
 			return
@@ -1150,10 +1182,15 @@ func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath,
 		}
 		emittedSub[subStem] = true
 		pyEmitImportNode(filePath, fileID, name, alias, importLine, result)
-		result.Edges = append(result.Edges, &graph.Edge{
+		edge := &graph.Edge{
 			From: fileID, To: "unresolved::pyrel::" + subStem,
 			Kind: graph.EdgeImports, FilePath: filePath, Line: importLine,
-		})
+		}
+		if alias != "" && alias != name {
+			edge.Alias = alias
+			edge.Meta = map[string]any{"import_alias": alias}
+		}
+		result.Edges = append(result.Edges, edge)
 	}
 	for i, _nc := 0, int(stmt.NamedChildCount()); i < _nc; i++ {
 		child := stmt.NamedChild(i)
@@ -1161,6 +1198,8 @@ func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath,
 		case "relative_import":
 			moduleSeen = true
 			continue
+		case "wildcard_import":
+			wildcard = true
 		case "dotted_name":
 			if !moduleSeen {
 				moduleSeen = true
@@ -1169,6 +1208,7 @@ func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath,
 			name := child.Content(src)
 			if name != "" {
 				relBound[name] = true
+				recordBinding(name, name)
 			}
 			emitSubmodule(name, "")
 		case "aliased_import":
@@ -1184,10 +1224,21 @@ func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath,
 			}
 			if alias != "" {
 				relBound[alias] = true
+				recordBinding(alias, importedName)
 			} else if importedName != "" {
 				relBound[importedName] = true
+				recordBinding(importedName, importedName)
 			}
 			emitSubmodule(importedName, alias)
+		}
+	}
+	if modEdge != nil && (len(pyBindings) > 0 || wildcard) {
+		modEdge.Meta = map[string]any{}
+		if len(pyBindings) > 0 {
+			modEdge.Meta["py_bindings"] = pyBindings
+		}
+		if wildcard {
+			modEdge.Meta["py_wildcard"] = true
 		}
 	}
 }
@@ -1438,9 +1489,9 @@ func normalizePyTypeName(t string) string {
 }
 
 // lookupPyImport resolves a dotted Python receiver to an import path.
-// Tries the full receiver first, then progressively shorter prefixes
-// (os.path → os), so `os.path.join(x)` with `import os.path` finds the
-// right module.
+// Tries the full receiver first, then progressively shorter prefixes, keeping
+// any trailing submodule segments (`import flask; flask.json.dumps` maps
+// receiver `flask.json` to `flask.json` rather than dropping `.json`).
 func lookupPyImport(receiver string, imports map[string]string) (string, bool) {
 	if p, ok := imports[receiver]; ok {
 		return p, true
@@ -1448,12 +1499,7 @@ func lookupPyImport(receiver string, imports map[string]string) (string, bool) {
 	for i := strings.LastIndex(receiver, "."); i > 0; i = strings.LastIndex(receiver[:i], ".") {
 		prefix := receiver[:i]
 		if p, ok := imports[prefix]; ok {
-			return p, true
-		}
-	}
-	if i := strings.Index(receiver, "."); i > 0 {
-		if p, ok := imports[receiver[:i]]; ok {
-			return p, true
+			return p + receiver[i:], true
 		}
 	}
 	return "", false

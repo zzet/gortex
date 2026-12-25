@@ -5894,6 +5894,14 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 		stats.External++
 		return
 	}
+	// A Python call targeting a module that lives in the caller's repository
+	// must stay unresolved when no definition can be found, rather than being
+	// recorded as a third-party dependency or stdlib package.
+	if isPythonSourcePath(e.FilePath) && isDottedPythonModule(importPath) &&
+		r.ensurePendingDirIndex() && r.pythonModuleInRepo(e, importPath) {
+		stats.Unresolved++
+		return
+	}
 	goOwnership := r.goImportGateForEdge(e, importPath)
 
 	// Pass 1: does the symbol live in a file under this import path?
