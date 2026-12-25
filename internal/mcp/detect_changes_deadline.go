@@ -161,7 +161,8 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 	}
 	pending := map[string]any{
 		"changed_symbols": []any{}, "changed_files": []string{}, "file_changes": []any{},
-		"files_pending": true, "risk": riskUnknown, "complete": false, "graph_status": "pending",
+		"impact_seed_ids": []string{},
+		"files_pending":   true, "risk": riskUnknown, "complete": false, "graph_status": "pending",
 		"summary": "the full answer was not ready by answer_deadline; this names the tree being diffed",
 		"scope":   target.scope, "repo": target.prefix, "repo_root": target.root,
 	}

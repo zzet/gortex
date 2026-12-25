@@ -511,6 +511,11 @@
         "path": "internal/beta/c.go"
       }
     ],
+    "impact_seed_ids": [
+      "internal/alpha/a.go::Alpha",
+      "internal/alpha/b.go::Beta",
+      "internal/beta/c.go::Gamma"
+    ],
     "inferred_count": 0,
     "lower_bound": false,
     "reach_mode": "index",
@@ -537,6 +542,7 @@
       "seed_symbols": 0
     },
     "file_changes": [],
+    "impact_seed_ids": [],
     "note": "ignored files are not observed; staged and compare scopes read tracked git diff entries only",
     "repo": "",
     "repo_root": "$ROOT",
