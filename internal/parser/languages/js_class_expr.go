@@ -12,6 +12,9 @@ type jsClassExprs struct {
 }
 
 func nameClassExpressions(filePath string, src []byte, exprs []*parser.CapturedNode, nodes []*graph.Node, varNames []string) jsClassExprs {
+	if len(exprs) == 0 {
+		return jsClassExprs{}
+	}
 	named := jsClassExprs{ids: map[uint32]string{}, bound: map[string]*sitter.Node{}}
 	taken := make(map[string]bool, len(nodes))
 	for _, n := range nodes {

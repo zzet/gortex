@@ -167,3 +167,20 @@ export const Kept = class Kept {};
 		}
 	}
 }
+
+func TestClassExpression_ImplementsStartsAtTheClass(t *testing.T) {
+	src := []byte("interface Cmd {}\nregister(class Save implements Cmd {});\n")
+	result, err := NewTypeScriptExtractor().Extract("a.ts", src)
+	require.NoError(t, err)
+
+	var links []string
+	for _, e := range result.Edges {
+		if e.Kind == graph.EdgeImplements {
+			links = append(links, e.From+" -> "+e.To)
+		}
+	}
+	assert.Equal(t, []string{"a.ts::Save -> unresolved::Cmd"}, links)
+	assert.True(t, slices.ContainsFunc(result.Nodes, func(n *graph.Node) bool {
+		return n.ID == "a.ts::Save" && n.Kind == graph.KindType
+	}))
+}
