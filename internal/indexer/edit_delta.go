@@ -16,6 +16,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/search"
 )
@@ -1015,14 +1016,14 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	// content hash among them), which an inert save leaves unwritten.
 	// The resolver catch-up is the engine's largest phase with no log of its
 	// own; the delta times it and counts the pages it brings in.
-	idx.incrementalResolveFilesHook = func(frontier []string) []string {
+	idx.incrementalResolveFilesHook = func(frontier []string) *resolver.ResolveStats {
 		started, io := time.Now(), editDeltaProcessIO()
 		stats := idx.resolver.ResolveFilesAndIncoming(frontier)
 		used := editDeltaProcessIO().since(io)
 		out.ResolveFrontier += len(frontier)
 		out.ResolveDuration += time.Since(started)
 		out.ResolveFaults += used.majorFaults
-		return stats.DroppedFiles
+		return stats
 	}
 	// Each engine pass is split into the stages the engine announces
 	// (observeIncrementalCatchup): the reconcile before the resolver, then
