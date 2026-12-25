@@ -352,3 +352,80 @@ def test_constructors():
 	assert.Equal(t, []string{"pkg/models.py::Uncalled.__init__"}, flagged,
 		"Direct.__init__ and inherited Base.__init__ must be covered by constructor calls, while type-annotated Uncalled.__init__ stays uncovered")
 }
+
+func TestGetUntestedSymbols_PythonBaseInitIncrementalReindex(t *testing.T) {
+	dir := t.TempDir()
+	basePath := filepath.Join(dir, "pkg", "base.py")
+	files := map[string]string{
+		"pkg/__init__.py": "",
+		"pkg/base.py": `class Base:
+    def __init__(self, label=""):
+        self.label = label
+
+
+class LaterBase:
+    pass
+`,
+		"pkg/child.py": `from pkg.base import Base, LaterBase
+
+
+class Child(Base):
+    def describe(self):
+        return self.label
+
+
+class LaterChild(LaterBase):
+    def ping(self):
+        return 1
+`,
+		"pkg/tests/test_child.py": `from pkg.child import Child, LaterChild
+
+
+def test_subclasses():
+    c = Child("ok")
+    assert c.describe() == "ok"
+    lc = LaterChild()
+    assert lc.ping() == 1
+`,
+	}
+	for name, body := range files {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, []byte(body), 0o644))
+	}
+
+	g := graph.New()
+	idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
+
+	before := decodeUntested(t, callTool(t, srv, "get_untested_symbols", nil))
+	assert.Empty(t, before.Untested, "Base.__init__ should be covered via Child() on initial index")
+
+	// Modify Base.__init__ and add LaterBase.__init__ in pkg/base.py only, then
+	// run an incremental re-index of pkg/base.py.
+	updatedBase := `class Base:
+    def __init__(self, label="", tag="v2"):
+        self.label = label
+        self.tag = tag
+
+
+class LaterBase:
+    def __init__(self):
+        self.ready = True
+`
+	require.NoError(t, os.WriteFile(basePath, []byte(updatedBase), 0o644))
+	_, err = idx.IncrementalReindexPaths(dir, []string{basePath})
+	require.NoError(t, err)
+	require.NotNil(t, g.GetNode("pkg/base.py::Base.__init__"))
+	require.NotNil(t, g.GetNode("pkg/base.py::LaterBase.__init__"))
+
+	after := decodeUntested(t, callTool(t, srv, "get_untested_symbols", nil))
+	var flagged []string
+	for _, e := range after.Untested {
+		flagged = append(flagged, e.ID)
+	}
+	assert.Empty(t, flagged,
+		"incremental re-index of pkg/base.py must preserve Base.__init__ coverage and synthesize LaterBase.__init__ coverage from unchanged subclass callers")
+}
