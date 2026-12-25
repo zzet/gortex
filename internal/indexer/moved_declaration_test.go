@@ -22,11 +22,14 @@ import (
 func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 	type files = map[string]string
 	const (
-		conf   = "pub struct Config {\n    pub v: u8,\n}\nimpl Config {\n    pub fn new() -> Self {\n        Config { v: 1 }\n    }\n    pub fn load(&self) -> u8 {\n        self.v\n    }\n}\n"
-		twin   = "pub struct Config {\n    pub name: String,\n    pub deep: bool,\n}\nimpl Config {\n    pub fn new() -> Self {\n        todo!()\n    }\n    pub fn other(&self) {}\n}\n"
-		useOne = "use one::Config;\npub fn go(c: Config) {\n    c.load();\n    Config::new();\n    one::Config::new().load();\n}\n"
-		toml   = "[package]\nname = \"one\"\nversion = \"0.1.0\"\n"
-		inner  = "mod inner;\npub use inner::Config;\n"
+		conf     = "pub struct Config {\n    pub v: u8,\n}\nimpl Config {\n    pub fn new() -> Self {\n        Config { v: 1 }\n    }\n    pub fn load(&self) -> u8 {\n        self.v\n    }\n}\n"
+		twin     = "pub struct Config {\n    pub name: String,\n    pub deep: bool,\n}\nimpl Config {\n    pub fn new() -> Self {\n        todo!()\n    }\n    pub fn other(&self) {}\n}\n"
+		useOne   = "use one::Config;\npub fn go(c: Config) {\n    c.load();\n    Config::new();\n    one::Config::new().load();\n}\n"
+		toml     = "[package]\nname = \"one\"\nversion = \"0.1.0\"\n"
+		inner    = "mod inner;\npub use inner::Config;\n"
+		split    = "use crate::x::Config;\nimpl Config {\n    pub fn new() -> Self {\n        Config\n    }\n    pub fn load(&self) -> u8 {\n        1\n    }\n}\n"
+		useSplit = "use crate::x::Config;\npub fn go(c: Config) {\n    c.load();\n    Config::load(&c);\n    crate::x::Config::new();\n}\n"
+		staysInA = "3 src/a.rs::Config.load, 4 src/a.rs::Config.new, 5 src/a.rs::Config.new, 6 open, 6 src/a.rs::Config.new"
 		// The functions of two files and the calls of the one that the crate exports.
 		rs, rs2, rsNone = "pub fn area(w: u16) -> u16 {\n    w\n}\n", "pub fn area(w: u16, h: u16) -> u16 {\n    w * h\n}\n", "// nothing\n"
 		pyNone          = "# nothing\n"
@@ -52,6 +55,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 	only := func(name, more string) string {
 		return "pub struct " + name + ";\nimpl " + name + " {\n    pub fn new() -> Self {\n        " + name + "\n    }\n" + more + "}\n"
 	}
+	cargo := func(name string) string { return strings.Replace(toml, "one", name, 1) }
 	two := files{"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\n", "src/a.rs": conf, "src/b.rs": twin, "src/user.rs": use("crate::a")}
 	for _, tc := range []struct {
 		name  string
@@ -82,7 +86,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		{"a crate to another folder", files{"one/Cargo.toml": toml, "one/src/lib.rs": conf, "two/src/lib.rs": "pub mod user;\n", "two/src/user.rs": useOne},
 			[]files{{"one/src/lib.rs": ""}, {"crates/one/Cargo.toml": toml, "crates/one/src/lib.rs": conf}},
 			[]string{"3 open, 4 open, 5 open, 5 open", "3 crates/one/src/lib.rs::Config.load, 4 crates/one/src/lib.rs::Config.new, 5 crates/one/src/lib.rs::Config.new, 5 open"}},
-		{"to another crate, exported from the old one", files{"one/Cargo.toml": toml, "one/src/lib.rs": conf, "core/Cargo.toml": strings.Replace(toml, "one", "core", 1), "core/src/lib.rs": rsNone, "two/src/lib.rs": "pub mod user;\n", "two/src/user.rs": useOne},
+		{"to another crate, exported from the old one", files{"one/Cargo.toml": toml, "one/src/lib.rs": conf, "core/Cargo.toml": cargo("core"), "core/src/lib.rs": rsNone, "two/src/lib.rs": "pub mod user;\n", "two/src/user.rs": useOne},
 			[]files{{"one/src/lib.rs": "pub use core::Config;\n", "core/src/lib.rs": conf}},
 			[]string{"3 core/src/lib.rs::Config.load, 4 core/src/lib.rs::Config.new, 5 core/src/lib.rs::Config.new, 5 open"}},
 		{"another name and a new method, exported under the old name", files{"src/lib.rs": "pub mod a;\npub mod user;\npub use a::Config;\n", "src/a.rs": conf, "src/user.rs": use("crate")},
@@ -96,6 +100,46 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 			"two/src/lib.rs": "pub mod x;\n", "two/src/x.rs": only("Mode", "")},
 			[]files{{"one/src/a.rs": "mod inner;\npub use inner::Config;\n" + only("Other", "    pub fn load(&self) {}\n"), "two/src/lib.rs": "pub mod x;\npub use x::Mode as Config;\n"}, {"one/src/a/inner.rs": conf}},
 			[]string{"3 open, 4 open", "3 one/src/a/inner.rs::Config.load, 4 one/src/a/inner.rs::Config.new"}},
+		{"beside a crate with the same type, first the old file", files{"one/Cargo.toml": toml, "one/src/lib.rs": "pub mod a;\npub mod user;\n", "one/src/a.rs": conf, "one/src/user.rs": use("crate::a"), "two/Cargo.toml": cargo("two"), "two/src/lib.rs": conf},
+			[]files{{"one/src/a.rs": inner}, {"one/src/a/inner.rs": conf}},
+			[]string{"3 open, 4 open, 5 open, 6 open, 6 open",
+				"3 one/src/a/inner.rs::Config.load, 4 one/src/a/inner.rs::Config.new, 5 one/src/a/inner.rs::Config.new, 6 one/src/a/inner.rs::Config.load, 6 one/src/a/inner.rs::Config.new"}},
+		{"only the methods, beside another type of the name", files{"src/lib.rs": "pub mod x;\npub mod y;\npub mod a;\npub mod user;\n", "src/x.rs": "pub struct Config;\n", "src/y.rs": "pub struct Config { pub deep: bool }\nimpl Config {\n    pub fn other(&self) {}\n}\n", "src/a.rs": split, "src/user.rs": useSplit},
+			[]files{{"src/a.rs": rsNone, "src/c.rs": split}, {"src/pad1.rs": "pub fn load() {}\n"}},
+			[]string{"3 src/c.rs::Config.load, 4 src/c.rs::Config.load, 5 src/c.rs::Config.new", ""}},
+		{"only the methods", files{"src/lib.rs": "pub mod x;\npub mod a;\npub mod user;\n", "src/x.rs": "pub struct Config;\n", "src/a.rs": split, "src/user.rs": useSplit},
+			[]files{{"src/a.rs": rsNone, "src/c.rs": split}},
+			[]string{"3 src/c.rs::Config.load, 4 src/c.rs::Config.load, 5 src/c.rs::Config.new"}},
+		{"away while another crate gets a type of the name", files{"one/Cargo.toml": toml, "one/src/lib.rs": "pub mod a;\npub mod user;\n", "one/src/a.rs": conf, "one/src/user.rs": use("crate::a"), "two/Cargo.toml": cargo("two"), "two/src/lib.rs": rsNone},
+			[]files{{"one/src/a.rs": ""}, {"two/src/lib.rs": twin}, {"one/src/a.rs": conf}},
+			[]string{"3 open, 4 open, 5 open, 6 open, 6 open", "", "3 one/src/a.rs::Config.load, 4 one/src/a.rs::Config.new, 5 one/src/a.rs::Config.new, 6 one/src/a.rs::Config.load, 6 one/src/a.rs::Config.new"}},
+		{"away from a file that exports another module, while another crate gets a type of the name", files{"one/Cargo.toml": toml, "one/src/lib.rs": "pub mod a;\npub mod user;\n", "one/src/a.rs": conf, "one/src/user.rs": use("crate::a"), "two/Cargo.toml": cargo("two"), "two/src/lib.rs": rsNone},
+			[]files{{"one/src/a.rs": "pub use crate::user::*;\n"}, {"two/src/lib.rs": twin}, {"one/src/a.rs": conf}},
+			[]string{"3 open, 4 open, 5 open, 6 open, 6 open", "", "3 one/src/a.rs::Config.load, 4 one/src/a.rs::Config.new, 5 one/src/a.rs::Config.new, 6 one/src/a.rs::Config.load, 6 one/src/a.rs::Config.new"}},
+		// The deletion sends two calls to the third crate, as in a new index.
+		{"a crate to another folder, beside a third one with another type of the name", files{"one/Cargo.toml": toml, "one/src/lib.rs": conf, "two/src/lib.rs": "pub mod user;\n", "two/src/user.rs": useOne, "three/Cargo.toml": cargo("three"), "three/src/lib.rs": twin},
+			[]files{{"one/src/lib.rs": ""}, {"crates/one/Cargo.toml": toml, "crates/one/src/lib.rs": conf}},
+			[]string{"3 open, 4 three/src/lib.rs::Config.new, 5 open, 5 three/src/lib.rs::Config.new", "3 crates/one/src/lib.rs::Config.load, 4 three/src/lib.rs::Config.new, 5 open, 5 three/src/lib.rs::Config.new"}},
+		{"a trait method gets another signature, the calling file has a function of the name", files{"src/lib.rs": "pub mod a;\npub mod x;\npub mod user;\n", "src/x.rs": "pub struct X;\n", "src/a.rs": "pub trait Parse { fn parse(&self); }\nimpl Parse for crate::x::X {\n    fn parse(&self) {}\n}\n",
+			"src/user.rs": "use crate::a::Parse;\nuse crate::x::X;\npub fn go(x: X) {\n    x.parse();\n    build().parse();\n}\npub fn parse() {}\n"},
+			[]files{{"src/a.rs": "pub trait Parse { fn parse(&self, deep: bool); }\nimpl Parse for crate::x::X {\n    fn parse(&self, deep: bool) {}\n}\n"}, {"src/a.rs": "pub trait Parse { fn parse(&self, deep: bool); }\n"}},
+			[]string{"4 src/a.rs::Parse.parse, 5 open, 5 open", "4 src/a.rs::Parse.parse, 5 open, 5 src/a.rs::Parse.parse"}},
+		{"two of one name to mod.rs in one save", two,
+			[]files{{"src/a.rs": "", "src/b.rs": "", "src/a/mod.rs": conf, "src/b/mod.rs": twin}},
+			[]string{"3 src/a/mod.rs::Config.load, 4 open, 5 src/a/mod.rs::Config.new, 6 open, 6 open"}},
+		{"two of one name behind re-exports in one save", two,
+			[]files{{"src/a.rs": inner, "src/b.rs": inner, "src/a/inner.rs": conf, "src/b/inner.rs": twin}},
+			[]string{"3 src/a/inner.rs::Config.load, 4 open, 5 src/a/inner.rs::Config.new, 6 open, 6 open"}},
+		{"two of one name to mod.rs, first the old files", two,
+			[]files{{"src/b.rs": "", "src/a.rs": ""}, {"src/a/mod.rs": conf, "src/b/mod.rs": twin}},
+			[]string{"3 open, 4 open, 5 open, 6 open, 6 open", "3 src/a/mod.rs::Config.load, 4 open, 5 src/a/mod.rs::Config.new, 6 open, 6 open"}},
+		// The path names the module of the type that stays, so what was open is not any more.
+		{"the other one of two goes, its file exports the first", two, []files{{"src/b.rs": "pub use crate::a::Config;\n"}}, []string{staysInA}},
+		{"the other one of two goes", two, []files{{"src/b.rs": ""}}, []string{staysInA}},
+		{"the other one of two gets another name", two, []files{{"src/b.rs": strings.ReplaceAll(twin, "Config", "Options")}}, []string{staysInA}},
+		{"the function of the other one gets another name", two, []files{{"src/b.rs": strings.ReplaceAll(twin, "new()", "with_defaults()")}}, []string{staysInA}},
+		{"the other function goes", files{"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\n", "src/a.rs": rs, "src/b.rs": rs, "src/user.rs": "use crate::a;\npub fn go() {\n    crate::a::area(1);\n    a::area(2);\n    super::a::area(3);\n}\n"},
+			[]files{{"src/b.rs": rsNone}}, []string{"3 src/a.rs::area, 4 src/a.rs::area, 5 src/a.rs::area"}},
 		{"python: two others have it, the package exports one", files{"pkg/__init__.py": "from .first import Rect\n", "pkg/first.py": rect("w"), "pkg/second.py": pyNone, "pkg/third.py": pyNone, "user.py": "from pkg import Rect\n\n\ndef go(r: Rect):\n    return r.area(1)\n"},
 			[]files{{"pkg/first.py": pyNone, "pkg/second.py": rect("w"), "pkg/third.py": rect("w"), "pkg/__init__.py": "from .second import Rect\n"}, {"pkg/first.py": rect("w")}},
 			[]string{"5 pkg/second.py::Rect.area", ""}},
