@@ -402,9 +402,11 @@ func (e *TypeScriptExtractor) extractWithGrammar(filePath string, src []byte, la
 	})
 
 	var varNames []string
-	for _, v := range vars {
-		if v.defNode != nil && jsIsTopLevelDeclaration(v.defNode) {
-			varNames = append(varNames, v.name)
+	if len(classExprs) > 0 {
+		for _, v := range vars {
+			if v.defNode != nil && jsIsTopLevelDeclaration(v.defNode) {
+				varNames = append(varNames, v.name)
+			}
 		}
 	}
 	classExprNames := nameClassExpressions(filePath, src, classExprs, result.Nodes, varNames)

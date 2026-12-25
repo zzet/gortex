@@ -297,9 +297,11 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	})
 
 	var varNames []string
-	for _, v := range vars {
-		if jsIsTopLevelDeclaration(v.defNode) {
-			varNames = append(varNames, v.name)
+	if len(classExprs) > 0 {
+		for _, v := range vars {
+			if jsIsTopLevelDeclaration(v.defNode) {
+				varNames = append(varNames, v.name)
+			}
 		}
 	}
 	classExprNames := nameClassExpressions(filePath, src, classExprs, result.Nodes, varNames)
