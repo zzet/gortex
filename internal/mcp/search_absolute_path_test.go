@@ -215,6 +215,26 @@ func TestAbsolutePathFilterInAnotherWorktreeNamesItsView(t *testing.T) {
 	}
 }
 
+// A worktree of a repository outside the session's workspace is not refused by
+// name: refusing would tell the session where that worktree is. The filter
+// keeps its spelling and matches nothing.
+func TestAbsolutePathFilterInAWorktreeOutsideTheSessionShowsNothing(t *testing.T) {
+	stack := newViewStackWithSibling(t)
+	for _, tool := range absolutePathTools(stack.srv) {
+		for kind, path := range map[string]string{"file": filepath.Join(stack.worktreeRoot, "keep.go"), "root": stack.worktreeRoot} {
+			t.Run(tool.name+"/"+kind, func(t *testing.T) {
+				res, err := stack.callHandler(t, stack.otherRoot, tool.name,
+					cloneArgsWith(tool.args, map[string]any{"path": path, "format": "json"}), tool.handler)
+				require.NoError(t, err)
+				text := viewResultText(t, res)
+				require.NotContains(t, text, string(graphview.CodeSelectorConflict))
+				require.NotContains(t, text, worktreeViewHint(stack.worktreeRoot))
+				require.NotContains(t, text, "repo/keep.go")
+			})
+		}
+	}
+}
+
 func TestAbsolutePathFilterInThePrimaryNamesItsGraphFromAWorktree(t *testing.T) {
 	stack := newViewStackWithSibling(t)
 	call := func(t *testing.T, tool absolutePathTool, path string, extra map[string]any) (bool, string) {
