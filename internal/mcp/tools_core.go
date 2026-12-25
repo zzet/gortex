@@ -663,14 +663,35 @@ func subGraphToTOON(sg *query.SubGraph, g graph.NodeGetter) string {
 // saved-scope filter and are reserved (never saved-scope names).
 var gitDiffScopes = map[string]bool{"unstaged": true, "staged": true, "all": true, "compare": true}
 
+// requestDiffScope resolves what a request compares from its `scope` and
+// `base_ref`. Only compare reads a base ref, so a base ref alone selects it,
+// and one next to a working-tree scope is an error: git would ignore the ref
+// and answer for the wrong changes. A saved scope name selects no diff.
+func requestDiffScope(req mcp.CallToolRequest) (scope, baseRef string, err error) {
+	scope = strings.TrimSpace(req.GetString("scope", ""))
+	baseRef = strings.TrimSpace(req.GetString("base_ref", ""))
+	switch {
+	case baseRef == "":
+		baseRef = "main"
+		if scope == "" {
+			scope = "unstaged"
+		}
+	case gitDiffScopes[scope] && scope != "compare":
+		err = fmt.Errorf("base_ref requires scope=compare, not %q; omit scope to compare", scope)
+	default:
+		scope = "compare"
+	}
+	return scope, baseRef, err
+}
+
 // For an unbound session (embedded stdio / `gortex server
 // --workspace` / legacy) it falls back to resolveRepoFilterArgs with
 // the active-project default applied. A nil result there still means
 // "no filter — all repos".
-func (s *Server) resolveRepoFilter(ctx context.Context, req mcp.CallToolRequest) (map[string]bool, error) {
+func (s *Server) resolveRepoFilter(ctx context.Context, req mcp.CallToolRequest) (map[string]bool, bool, error) {
 	repo := strings.TrimSpace(req.GetString("repo", ""))
 	if repo != "*" {
-		if p := s.resolveRepoPrefix(repo); p != "" {
+		if p := s.resolveRepoPrefixForRequest(ctx, repo); p != "" {
 			repo = p
 		}
 	}
@@ -682,66 +703,70 @@ func (s *Server) resolveRepoFilter(ctx context.Context, req mcp.CallToolRequest)
 	if gitDiffScopes[scopeArg] {
 		scopeArg = ""
 	}
+	explicit := repo != "" || project != "" || ref != "" || scopeArg != ""
 	var scopeRepos map[string]bool
 	if scopeArg != "" && repo == "" && project == "" && ref == "" {
 		sc, ok := s.lookupScope(scopeArg)
 		if !ok {
-			return nil, fmt.Errorf("unknown scope %q — run list_scopes to see saved scopes, or create one with save_scope", scopeArg)
+			return nil, explicit, fmt.Errorf("unknown scope %q — run list_scopes to see saved scopes, or create one with save_scope", scopeArg)
 		}
 		scopeRepos = s.scopeRepoSet(sc)
 		if len(scopeRepos) == 0 {
-			return nil, fmt.Errorf("saved scope %q names no repositories", scopeArg)
+			return nil, explicit, fmt.Errorf("saved scope %q names no repositories", scopeArg)
 		}
 	}
 
 	if sessWS, _, bound := s.sessionScope(ctx); bound {
 		if workspaceArg != "" && workspaceArg != sessWS {
-			return nil, fmt.Errorf(
+			return nil, explicit, fmt.Errorf(
 				"workspace %q is outside the active workspace %q; cross-workspace queries are not permitted",
 				workspaceArg, sessWS)
 		}
-		wsRepos := map[string]bool{}
-		if s.multiIndexer != nil {
+		// A parent spanning workspaces has no single slug. Its contained
+		// repos are the ceiling; a regular workspace binding keeps its peers.
+		wsRepos := s.sessionRepoCeiling(ctx)
+		if wsRepos == nil && s.multiIndexer != nil {
 			wsRepos = s.multiIndexer.ReposInWorkspace(sessWS)
 		}
 		if scopeRepos != nil {
 			intersected := intersectRepoSets(scopeRepos, wsRepos)
 			if len(intersected) == 0 {
-				return nil, fmt.Errorf(
+				return nil, explicit, fmt.Errorf(
 					"saved scope %q resolves to nothing inside the active workspace %q",
 					scopeArg, sessWS)
 			}
-			return intersected, nil
+			return intersected, explicit, nil
 		}
 		if repo == "*" {
 			repo = ""
 		}
 		if repo == "" && project == "" && ref == "" {
-			return wsRepos, nil
+			return wsRepos, explicit, nil
 		}
 		narrowed, err := s.resolveRepoFilterArgs(repo, project, ref, false)
 		if err != nil {
-			return nil, err
+			return nil, explicit, err
 		}
 		if narrowed == nil {
-			return wsRepos, nil
+			return wsRepos, explicit, nil
 		}
 		intersected := intersectRepoSets(narrowed, wsRepos)
 		if len(intersected) == 0 {
-			return nil, fmt.Errorf(
+			return nil, explicit, fmt.Errorf(
 				"repo/project/ref filter resolves to nothing inside the active workspace %q; cross-workspace queries are not permitted",
 				sessWS)
 		}
-		return intersected, nil
+		return intersected, explicit, nil
 	}
 
 	if scopeRepos != nil {
-		return scopeRepos, nil
+		return scopeRepos, explicit, nil
 	}
 	if repo == "*" {
 		repo = ""
 	}
-	return s.resolveRepoFilterArgs(repo, project, ref, true)
+	allowed, err := s.resolveRepoFilterArgs(repo, project, ref, true)
+	return allowed, explicit, err
 }
 
 // resolveRepoFilterArgs folds explicit repo/project/ref args into a
@@ -1627,7 +1652,9 @@ func (s *Server) handleReindexRepository(ctx context.Context, req mcp.CallToolRe
 
 	pathArg := req.GetString("path", "")
 	if control := checkoutControlFromContext(ctx); control != nil {
-		if err := control.validateReindexPaths(pathArg, paths); err != nil {
+		var err error
+		paths, err = s.normalizeAndValidateReindexPaths(ctx, control, pathArg, paths)
+		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		if control.CheckoutScoped {
@@ -1816,13 +1843,13 @@ func reindexedReceiptPath(paths []string, root string, result *indexer.IndexResu
 }
 
 func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	rawID, err := req.RequireString("id")
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}
-
-	if parts := strings.SplitN(id, "::", 2); len(parts) == 2 {
-		ctx, err = s.ensureProjected(ctx, []string{parts[0]})
+	_, diskFile := s.projectionTarget(ctx, rawID)
+	if diskFile != "" {
+		ctx, err = s.ensureProjected(ctx, []string{diskFile})
 		if err != nil {
 			if errors.Is(err, errProjectedSourceMoved) {
 				return nil, err
@@ -1830,6 +1857,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 			return s.metadataReadError(ctx, req, err), nil
 		}
 	}
+	id, _ := s.lookupSymbolID(ctx, rawID)
 
 	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil {
@@ -1840,7 +1868,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 		if removed {
 			return removedProjectedSymbolGuidance(id), nil
 		}
-		return symbolNotFoundGuidance(id), nil
+		return symbolLookupMiss(rawID, id), nil
 	}
 
 	resolved, errResult := s.resolveScope(ctx, req, toolIntentForName(req.Params.Name))
@@ -1848,7 +1876,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 		return errResult, nil
 	}
 	if !s.contractScopeAllowsNode(ctx, resolved, node) {
-		return symbolNotFoundGuidance(id), nil
+		return symbolLookupMiss(rawID, id), nil
 	}
 
 	sess := s.sessionFor(ctx)
@@ -1876,6 +1904,28 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 	}, resolved)
 }
 
+func (s *Server) resolveSymbolSearchScope(ctx context.Context, req mcp.CallToolRequest, rawFQ fieldQuery) (ResolvedScope, pathFilterResult, *mcp.CallToolResult, error) {
+	pf := s.resolvePathFilter(ctx, req, rawFQ)
+	resolved, refusal := s.resolveScope(ctx, requestWithInlineScopeClauses(req, pf.fq), IntentLocate, pf.hasForeign)
+	if refusal != nil || !applyPinnedRepo(&resolved, pf.pinnedRepo) {
+		return resolved, pf, refusal, nil
+	}
+	if isCompact(req) {
+		return resolved, pf, decorateResultWithScope(mcp.NewToolResultText(""), resolved), nil
+	}
+	if s.isGCX(ctx, req) {
+		res, err := s.gcxResponseWithBudget(req)(encodeSearchSymbols(nil, 0, 0))
+		res, err = withScopeResult(res, err, resolved)
+		return resolved, pf, res, err
+	}
+	resp := map[string]any{"results": []map[string]any{}, "total": 0, "truncated": false, "query_class": rerank.ClassifyQuery(pf.fq.Text).String()}
+	if len(resolved.RepoAllow) > 0 {
+		resp["scope_note"] = scopeZeroNote(resolved, -1)
+	}
+	res, err := s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
+	return resolved, pf, res, err
+}
+
 func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	if result, err, handled := s.continueSymbolPage(ctx, req); handled {
 		return result, err
@@ -1885,12 +1935,11 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 		return mcp.NewToolResultError("query is required"), nil
 	}
 	if view := sourceRequestView(ctx); view != nil && view.sourceScope == "declarations" {
-		fq := parseFieldQuery(q)
-		resolved, refusal := s.resolveScope(ctx, requestWithInlineScopeClauses(req, fq), IntentLocate)
-		if refusal != nil {
-			return refusal, nil
+		resolved, pf, short, serr := s.resolveSymbolSearchScope(ctx, req, parseFieldQuery(q))
+		if short != nil || serr != nil {
+			return short, serr
 		}
-		return s.handleSourceSearchSymbols(ctx, req, view, fq.Text, fq, resolved)
+		return s.handleSourceSearchSymbols(ctx, req, view, pf.fq.Text, pf, resolved)
 	}
 	limit := req.GetInt("limit", 20)
 	offset, cursorTag := decodeTaggedCursor(req.GetString("cursor", ""))
@@ -1925,7 +1974,11 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	// residual free text drives search, rerank, and classification;
 	// the clauses become post-filters and scope, merged with the
 	// explicit kind / repo / project arguments.
-	fq := parseFieldQuery(q)
+	resolved, pf, short, serr := s.resolveSymbolSearchScope(ctx, req, parseFieldQuery(q))
+	if short != nil || serr != nil {
+		return short, serr
+	}
+	fq := pf.fq
 	q = fq.Text
 	// A field-only name query still needs a retrieval needle on native
 	// backends, which reject empty text. Keep the residual query unchanged
@@ -1934,18 +1987,7 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	if candidateQuery == "" && fq.Name != "" {
 		candidateQuery = fq.Name
 	}
-	scopeReq := requestWithInlineScopeClauses(req, fq)
-
-	// Apply server-default scope merged with caller args. `workspace`
-	// / `project` args win per-field; empty falls through to the
-	// server's --workspace flag. SearchSymbolsScoped over-fetches and
-	// post-filters, so ranking is preserved while results stay inside
-	// the boundary. With pagination we over-fetch to (offset + limit
-	// + 10) so the post-filter slack still leaves a full page.
-	resolved, errResult := s.resolveScope(ctx, scopeReq, IntentLocate)
-	if errResult != nil {
-		return errResult, nil
-	}
+	pathFilter := pf.paths
 	ctx, err = s.bindPendingSearch(ctx)
 	if err != nil {
 		if errors.Is(err, projectionSuperseded) {
@@ -1976,13 +2018,10 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	if offset == 0 && !isCompact(req) && !s.isGCX(ctx, req) && !s.isTOON(ctx, req) {
 		scope.SymbolSearchStats = &query.SymbolSearchStats{}
 	}
-	pathFilter := s.resolvePathFilter(req, fq)
+	activeRepos := scopedRepoPrefixes(pf.tracked, resolved.RepoAllow)
 	if prefixes := normalizePathPrefixes(pathFilter); len(prefixes) > 0 {
-		scope.SearchPathPrefixes = prefixes
 		scope.SymbolSearchStats = &query.SymbolSearchStats{}
-		scope.SearchNodeFilter = func(n *graph.Node) bool {
-			return pathMatchesAnyPrefix(repoRelativePath(n), prefixes)
-		}
+		applySearchPathFilter(&scope, prefixes, activeRepos)
 	}
 	var coreContractFilter func(*graph.Node) bool
 	if status := contractConsumerStatusFromContext(ctx); status != nil && status.mode == contractConsumerOptional {
@@ -2321,7 +2360,7 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 		// substring match in applyFieldFilters -- this is a
 		// directory-boundary anchored prefix test.
 		if len(pathFilter) > 0 {
-			cands = applyPathFilter(cands, pathFilter)
+			cands = applyPathFilter(cands, pathFilter, activeRepos...)
 		}
 		cands = filterNodesByCorpus(cands, corpus)
 		return cands
@@ -2692,7 +2731,11 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	// contract check.
 	if (total == 0 || decomposed) && kindArg == "" && flavorArg == "" {
 		if term, identifier := searchSymbolsContentFallbackTerm(q); identifier {
-			if section := s.searchSymbolsContentFallback(ctx, term, resolved, scope); section != nil {
+			section := s.searchSymbolsContentFallback(ctx, term, resolved, scope)
+			if result, again, err := s.searchAgainAfterFirstLook(ctx, req, s.handleSearchSymbols); again {
+				return result, err
+			}
+			if section != nil {
 				resp["content_matches"] = section
 			}
 		}
@@ -2995,7 +3038,7 @@ func (s *Server) handleGetFileSummary(ctx context.Context, req mcp.CallToolReque
 	}
 
 	// Apply repo/project/ref filter.
-	allowed, filterErr := s.resolveRepoFilter(ctx, req)
+	allowed, _, filterErr := s.resolveRepoFilter(ctx, req)
 	if filterErr != nil {
 		return mcp.NewToolResultError(filterErr.Error()), nil
 	}
@@ -3309,11 +3352,7 @@ func (s *Server) handleGetCallers(ctx context.Context, req mcp.CallToolRequest) 
 		// Classification reads the same request-scoped view the query
 		// ran on: the base graph misreports overlay-only symbols and
 		// still counts callers an overlay tombstone removed.
-		if node != nil {
-			sg.Caveat = graph.CaveatForZeroEdgeResolved(s.readerFor(ctx), id)
-		} else {
-			sg.Caveat = graph.CaveatForZeroEdge(s.readerFor(ctx), id)
-		}
+		sg.Caveat = s.zeroEdgeCaveat(ctx, node, id)
 	} else if len(direct) > 0 && graph.WeakUsageEvidenceOnly(direct) {
 		// Populated, but every direct caller is a bare-name match — the
 		// shape a common method name (`Get`, `Run`, `Close`) produces.
@@ -3530,6 +3569,17 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}
+	// A usage added or removed by an acknowledged edit lives in the edited
+	// file, not the target's. Bind every pending file of this checkout first,
+	// as get_callers does, so the target lookup, the query, the on-demand
+	// reference check and the caveat reader below all read the same overlay.
+	// No audited replay owns a moved projection here, so every bind failure is
+	// answered as a metadata read error, as get_call_chain answers it.
+	var bindErr error
+	ctx, bindErr = s.bindPendingRelationReads(ctx)
+	if bindErr != nil {
+		return s.metadataReadError(ctx, req, bindErr), nil
+	}
 	id, candidates := s.resolveSymbolTarget(ctx, target)
 	if len(candidates) > 0 {
 		return s.symbolDisambiguationResult(ctx, req, "find_usages", target, candidates)
@@ -3656,11 +3706,7 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 		// A node the request's view resolved (an overlay-served symbol
 		// among them) is never a mistyped id. Classification reads the
 		// same request-scoped view the query ran on, never the base graph.
-		if node != nil {
-			sg.Caveat = graph.CaveatForZeroEdgeResolved(s.readerFor(ctx), id)
-		} else {
-			sg.Caveat = graph.CaveatForZeroEdge(s.readerFor(ctx), id)
-		}
+		sg.Caveat = s.zeroEdgeCaveat(ctx, node, id)
 	} else if len(sg.Edges) > 0 && graph.WeakUsageEvidenceOnly(sg.Edges) {
 		// Populated, but every usage is a name-only match — the shape a
 		// common symbol name produces. Left uncaveated this reads as proof
@@ -3734,20 +3780,16 @@ type usageResponse struct {
 	Nodes []usageNode `json:"nodes"`
 }
 
-// attachSuppressionCaveat adds a human-readable rider to sg when the adaptive
-// default hid bound rows AND the target's file is in the
-// re-parsed-but-not-re-enriched window (see suppressionMayBeStale) — so a
-// hidden-but-real usage is diagnosable instead of silently dropped. No-op when
-// nothing was hidden or the file is not stale; the heuristic_suppressed count
-// carries the total hidden count in every response either way.
+// attachSuppressionCaveat adds one sentence to sg when the adaptive default
+// hid bound rows: how many, and how to get them. When the target's file is in
+// the re-parsed-but-not-re-enriched window (see suppressionMayBeStale) it warns
+// that they still wait for verification, so a hidden-but-real usage is
+// diagnosable instead of silently dropped. No-op when nothing was hidden.
 func (s *Server) attachSuppressionCaveat(ctx context.Context, sg *query.SubGraph, id string) {
 	if sg == nil || sg.HeuristicSuppressed == 0 {
 		return
 	}
-	if !s.suppressionMayBeStale(ctx, id) {
-		return
-	}
-	sg.SuppressionCaveat = query.SuppressionCaveatMessage(sg.HeuristicSuppressed)
+	sg.SuppressionCaveat = query.SuppressionCaveatMessage(sg.HeuristicSuppressed, s.suppressionMayBeStale(ctx, id))
 }
 
 // suppressionMayBeStale reports whether id's file was re-parsed on the live
@@ -4072,7 +4114,7 @@ func truncateUsageRows(sg *query.SubGraph, limit int, targetID string) {
 }
 
 func (s *Server) handleGetCluster(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := req.RequireString("id")
+	id, err := s.symbolIDArg(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}

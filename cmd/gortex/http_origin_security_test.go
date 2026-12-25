@@ -215,8 +215,7 @@ var blockedBrowserContexts = []browserContext{
 }
 
 // localBrowserContexts are local clients that must keep working: CLI and
-// MCP clients (no fetch metadata) on each loopback spelling, a container
-// reaching the host through Docker's names, an HTTP/1.0 health check with no
+// MCP clients (no fetch metadata) on each loopback spelling, an HTTP/1.0 health check with no
 // Host, a user typing the URL into the address bar (Sec-Fetch-Site: none),
 // and a link the user follows to it from another site (a top-level
 // navigation, whose response the linking page cannot read).
@@ -225,9 +224,6 @@ var localBrowserContexts = []browserContext{
 	{name: "localhost", host: "localhost:7411"},
 	{name: "localhost trailing dot", host: "localhost.:7411"},
 	{name: "ipv6 loopback", host: "[::1]:7411"},
-	{name: "docker host", host: "host.docker.internal:7411"},
-	{name: "docker gateway", host: "gateway.docker.internal:7411"},
-	{name: "docker host trailing dot", host: "host.docker.internal.:7411"},
 	{name: "no Host", host: hostAbsent},
 	{name: "address bar", fetchSite: "none"},
 	{name: "same-origin page", fetchSite: "same-origin"},
@@ -282,7 +278,12 @@ func TestHTTPBrowserOriginPolicy(t *testing.T) {
 				{name: "address bar", fetchSite: "none", want: http.StatusOK},
 				{name: "trusted cross-site", origin: trusted, fetchSite: "cross-site", cors: trusted, allowed: []string{trusted}, want: http.StatusOK},
 				{name: "null allowlist entry does not admit null", origin: "null", cors: "null", allowed: []string{"null"}, want: http.StatusForbidden},
-				{name: "docker host", host: "host.docker.internal:7411", want: http.StatusOK},
+				{name: "docker host needs explicit trust", host: "host.docker.internal:7411", want: http.StatusForbidden},
+				{name: "docker host trailing dot needs explicit trust", host: "host.docker.internal.:7411", want: http.StatusForbidden},
+				{name: "docker gateway needs explicit trust", host: "gateway.docker.internal:7411", want: http.StatusForbidden},
+				{name: "docker gateway trailing dot needs explicit trust", host: "gateway.docker.internal.:7411", want: http.StatusForbidden},
+				{name: "explicit docker host", host: "host.docker.internal:7411", allowedHosts: []string{"host.docker.internal"}, want: http.StatusOK},
+				{name: "authenticated docker host", host: "host.docker.internal:7411", token: "secret", authorization: "Bearer secret", want: http.StatusOK},
 				{name: "localhost trailing dot", host: "localhost.", want: http.StatusOK},
 				{name: "no Host", host: hostAbsent, want: http.StatusOK},
 				{name: "allowed host", host: "box.local:7411", allowedHosts: []string{"box.local"}, want: http.StatusOK},

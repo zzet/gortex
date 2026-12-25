@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -42,6 +43,10 @@ var errPathUnresolved = errors.New("path is not absolute and no indexed repo cou
 // responsible for the location.
 var errPathEscape = errors.New("relative path escapes the indexed repo root")
 
+// errPathRepoLoading replaces errPathEscape while warmup has yet to admit the
+// configured repository, or its linked worktree, that holds the path.
+var errPathRepoLoading = errors.New("repository is still loading")
+
 // errPathAmbiguousCheckout is returned when an unrouted path resolves to
 // existing files in both the main checkout and a linked worktree. Silently
 // preferring main here is the 2026-09-24 live incident: an unrouted mutation
@@ -52,6 +57,8 @@ var errPathAmbiguousCheckout = errors.New("path exists in more than one active c
 // path the write should target. Accepts:
 //   - absolute paths (still confined: refused if outside every repo root)
 //   - repo-prefixed paths (e.g. "gortex/internal/foo.go" in multi-repo mode)
+//   - repo-prefixed paths into a sibling linked worktree, read from the session directory
+//   - unambiguous paths starting with a tracked folder in the session directory
 //   - paths relative to the single indexer's root (single-repo mode only)
 //
 // Returns the absolute path, the repo-relative form for session
@@ -77,6 +84,7 @@ var errPathAmbiguousCheckout = errors.New("path exists in more than one active c
 // routed to a worktree view reads that checkout's working copy, every other
 // request the canonical one. An absolute input names a location outright and is
 // never moved between checkouts.
+// Exception: a prefixed path into a sibling linked worktree resolves from the session directory.
 func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, relPath string, err error) {
 	// Post-resolution confinement (the SECURITY.md "confined to indexed
 	// repository roots" invariant): whatever path the body resolves below —
@@ -85,11 +93,21 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 	// central choke point; no caller, read or write, may bypass it. It is a
 	// no-op for control clients that have no known roots (the same posture
 	// guardSymlinkWithinRepo takes on the read path).
+	activeView := requestViewPathRoot(ctx)
+	if requestReadsCommittedTree(ctx) {
+		activeView = viewPathRoot{}
+	}
 	defer func() {
-		if err == nil {
-			if guardErr := s.guardSymlinkWithinRepo(ctx, absPath); guardErr != nil {
-				absPath, relPath, err = "", "", guardErr
-			}
+		if err != nil {
+			return
+		}
+		if activeView.root != "" {
+			err = s.guardViewPathConfinement(ctx, absPath)
+		} else {
+			err = s.guardSymlinkWithinRepo(ctx, absPath)
+		}
+		if err != nil {
+			absPath, relPath = "", ""
 		}
 	}()
 	if rawPath == "" {
@@ -97,24 +115,37 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 	}
 
 	if filepath.IsAbs(rawPath) {
+		if requestReadsCommittedTree(ctx) {
+			return "", "", errViewHasNoWorkingCopy
+		}
 		abs := filepath.Clean(rawPath)
-		return abs, s.repoRelative(abs), nil
+		if pathguard.IsNetworkOrDevicePath(abs) {
+			if err := refuseUnrootedNetworkPath(s.guardRepoRoots(ctx), true, abs); err != nil {
+				return "", "", err
+			}
+		}
+		// Compute the graph spelling lexically on the common path. The
+		// deferred check still resolves links before releasing either path.
+		if activeView.root != "" && pathContainedIn(abs, activeView.root) {
+			rel, _ := filepath.Rel(activeView.root, abs)
+			return abs, joinRepoPrefix(activeView.repoPrefix, filepath.ToSlash(rel)), nil
+		}
+		return abs, s.repoRelativeForRequest(ctx, abs), nil
+	}
+
+	if activeView.root != "" && (s.multiIndexer != nil || s.indexer != nil) {
+		abs, rel, foreign, err := s.resolveViewRelativePath(ctx, activeView, rawPath)
+		if err != nil || foreign == "" {
+			return abs, rel, err
+		}
+		rawPath = foreign
 	}
 
 	if s.multiIndexer != nil {
-		// A repo-prefixed path resolves directly. A bare-relative path is
-		// ambiguous across several tracked repos and must be refused rather
-		// than fall through to the daemon process CWD — but with exactly one
-		// tracked repo there is nothing to be ambiguous about, so it anchors
-		// to that repo's root. This is what lets an agent (or a hook, or the
-		// review pack) name `internal/foo.go` in a solo workspace without
-		// first learning the prefix, including for a file it is about to
-		// create.
-		prefix := matchedRepoPrefix(s.multiIndexer, rawPath)
+		slashRaw := filepath.ToSlash(rawPath)
+		prefix := matchedRepoPrefix(s.multiIndexer, slashRaw)
 		if prefix == "" {
-			// Infer bare paths only within the session's workspace. Keep
-			// checkout-family lookups intact so their ambiguity guards still
-			// apply; unbound control clients retain the global lookup.
+			// Infer bare paths only within the session's workspace.
 			var inferredRepos multiRepoLookup = s.multiIndexer
 			if allowed, bound := s.sessionWorkspaceRepoSet(ctx); bound {
 				prefixes := make([]string, 0, len(allowed))
@@ -125,38 +156,29 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 				}
 				inferredRepos = filePathRepoScope{s.multiIndexer, prefixes}
 			}
+			if abs, rel, ok, err := s.workspaceFolderPath(ctx, inferredRepos, rawPath); ok {
+				return abs, rel, err
+			}
 			if soleRepo, root, ok := soleTrackedRepo(inferredRepos); ok {
 				abs := filepath.Clean(filepath.Join(root, rawPath))
 				if !pathContainedIn(abs, root) {
 					return "", "", fmt.Errorf("%w: %q resolves to %q, outside repo root %q", errPathEscape, rawPath, abs, root)
 				}
 				var rootErr error
-				// refuseAmbiguous=true: rawPath carries no explicit repo
-				// prefix here, so the anchoring to soleRepo is inferred,
-				// not caller-stated — exactly the 2026-09-24 incident
-				// shape (an unrouted, unprefixed edit that can silently
-				// land in main while a ready worktree also has the file).
+				// An inferred repo is not an explicit checkout choice. Refuse
+				// ambiguity: otherwise an unprefixed edit can silently land in
+				// main when a linked worktree also has the file (2026-09-24).
 				abs, rootErr = s.checkoutRootedPath(ctx, abs, root, soleRepo, true)
 				if rootErr != nil {
 					return "", "", rootErr
 				}
-				// relPath is the GRAPH's spelling, not the caller's: it is
-				// what downstream node lookups (get_file_summary, savings
-				// recording, session bookkeeping) key on, and graph file
-				// keys are prefixed. Echoing the bare input back resolved
-				// the bytes correctly and then reported file_not_indexed
-				// for a file that was indexed.
+				// Return the graph spelling, not the caller's bare path, or
+				// downstream lookups report file_not_indexed for indexed bytes.
 				return abs, soleRepo + "/" + rawPath, nil
 			}
-			// No matched prefix and no lone repo: an unprefixed path is
-			// normally ambiguous across tracked repos. But when it names
-			// an existing file under exactly one repo there is no
-			// ambiguity — anchor it there, so an agent can edit
-			// gortex/internal/x.go as internal/x.go without first
-			// learning the prefix. A brand-new file (matches == 0) still
-			// requires an explicit prefix; a path present in several
-			// repos (matches > 1) is reported as such.
-			abs, rel, matches, anchorErr := anchorUnprefixedExisting(inferredRepos, requestViewPathRoot(ctx), rawPath)
+			// Several repos: only one existing match can disambiguate a bare
+			// path. A new file needs an explicit prefix, never the daemon cwd.
+			abs, rel, matches, anchorErr := anchorUnprefixedExisting(inferredRepos, activeView, rawPath)
 			if anchorErr != nil {
 				return "", "", anchorErr
 			}
@@ -166,43 +188,33 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 				return "", "", fmt.Errorf("%w: path %q names a file in multiple tracked repos; prefix it with one of: %s/",
 					errPathUnresolved, rawPath, strings.Join(inferredRepos.RepoPrefixes(), "/, "))
 			}
-			prefixes := inferredRepos.RepoPrefixes()
 			return "", "", fmt.Errorf("%w: path %q does not start with a known repo prefix; expected one of: %s/, or an absolute path",
-				errPathUnresolved, rawPath, strings.Join(prefixes, "/, "))
+				errPathUnresolved, rawPath, strings.Join(inferredRepos.RepoPrefixes(), "/, "))
 		}
 		root, ok := s.multiIndexer.RepoRoot(prefix)
 		if !ok {
 			return "", "", fmt.Errorf("%w: repo prefix %q has no root path", errPathUnresolved, prefix)
 		}
-		// A leading segment matching a tracked prefix IS that prefix, and
-		// stripping it is unambiguous. This used to need a stat()-based
-		// collision guard: a lone repo's indexed paths were raw relative
-		// paths, so for a repo "api" containing its own api/ directory,
-		// "api/handlers.go" could mean either the prefixed form or the raw
-		// one, and the guard picked whichever existed on disk. Against
-		// prefixed paths that guard inverts — it would return
-		// <root>/api/handlers.go where the caller meant <root>/handlers.go.
-		abs := filepath.Clean(filepath.Join(root, strings.TrimPrefix(rawPath, prefix+"/")))
+		// Tracked prefixes are graph identity. The old stat-based collision
+		// check could turn api/handlers.go into api/api/handlers.go when the
+		// repo also had an api directory. Only worktree aliases need that check.
+		abs := filepath.Clean(filepath.Join(root, strings.TrimPrefix(slashRaw, prefix+"/")))
 		if !pathContainedIn(abs, root) {
 			return "", "", fmt.Errorf("%w: %q resolves to %q, outside repo root %q", errPathEscape, rawPath, abs, root)
 		}
-		// Re-root the write into the linked worktree the file belongs
-		// to when the resolved root is a main checkout that shares its
-		// index identity with one. relPath stays the repo-prefixed form
-		// for session bookkeeping — the prefix names the same repo
-		// regardless of which worktree the bytes land in.
-		//
-		// refuseAmbiguous=false: prefix came from matchedRepoPrefix
-		// against the caller's OWN rawPath — an explicit, caller-stated
-		// checkout selection, not an inferred one. Refusing here would
-		// break a legitimate "edit this exact named checkout" request
-		// (see TestEditFile_MainCheckoutPrefixStillEditsMainCheckout).
+		if !requestViewPathRoot(ctx).serves(prefix) {
+			if literal, ok := siblingCheckoutPath(ctx, rawPath, prefix, abs, root); ok {
+				return literal, s.repoRelative(literal), nil
+			}
+		}
+		// An explicit prefix is not an inferred target: the same path in a
+		// linked checkout must not prevent a deliberate primary checkout edit.
 		var rootErr error
 		abs, rootErr = s.checkoutRootedPath(ctx, abs, root, prefix, false)
 		if rootErr != nil {
 			return "", "", rootErr
 		}
-		return abs, rawPath, nil
+		return abs, slashRaw, nil
 	}
 
 	if s.indexer != nil {
@@ -211,11 +223,121 @@ func (s *Server) resolveFilePath(ctx context.Context, rawPath string) (absPath, 
 			if !pathContainedIn(abs, root) {
 				return "", "", fmt.Errorf("%w: %q resolves to %q, outside repo root %q", errPathEscape, rawPath, abs, root)
 			}
-			return requestViewPathRoot(ctx).rooted(abs, root), rawPath, nil
+			return activeView.rooted(abs, root), rawPath, nil
 		}
 	}
 
 	return "", "", fmt.Errorf("%w: no indexer is attached and path %q is not absolute", errPathUnresolved, rawPath)
+}
+
+// workspaceFolderPath reads an unprefixed path from the session directory, where a folder can differ from its graph name (.config, app-config).
+func (s *Server) workspaceFolderPath(ctx context.Context, repos multiRepoLookup, rawPath string) (abs, rel string, ok bool, err error) {
+	cwd := SessionCWDFromContext(ctx)
+	if requestReadsCommittedTree(ctx) || !filepath.IsAbs(cwd) || !filepath.IsLocal(rawPath) {
+		return "", "", false, nil
+	}
+	first, suffix, separated := strings.Cut(filepath.ToSlash(filepath.Clean(rawPath)), "/")
+	if !separated {
+		return "", "", false, nil
+	}
+	folder := ""
+	for _, prefix := range repos.RepoPrefixes() {
+		r, found := repos.RepoRoot(prefix)
+		if !found || !pathkey.EqualPaths(filepath.Base(r), first) {
+			continue
+		}
+		dir := filepath.Dir(r)
+		if dir != cwd && !pathkey.EqualPaths(pathkey.CanonicalExistingRoot(dir), pathkey.CanonicalExistingRoot(cwd)) {
+			continue
+		}
+		if folder != "" {
+			return "", "", true, fmt.Errorf("%w: folder %q matches multiple repositories; use a repo prefix or an absolute path", errPathUnresolved, first)
+		}
+		folder = r
+	}
+	if folder == "" {
+		return "", "", false, nil
+	}
+	literal := filepath.Join(folder, suffix)
+	repo := s.multiIndexer.RepoForFile(literal)
+	if repo == "" || !slices.Contains(repos.RepoPrefixes(), repo) {
+		return "", "", false, nil
+	}
+	root, found := repos.RepoRoot(repo)
+	if !found || !pathContainedIn(root, folder) || !pathContainedIn(literal, root) {
+		return "", "", false, nil
+	}
+	exists := func(p string) bool {
+		_, err := os.Lstat(p)
+		return err == nil
+	}
+	literalExists := exists(literal)
+	ambiguous := ""
+	for _, prefix := range repos.RepoPrefixes() {
+		otherRoot, found := repos.RepoRoot(prefix)
+		other := filepath.Join(otherRoot, rawPath)
+		if !found || other == literal {
+			continue
+		}
+		otherExists := exists(other)
+		if otherExists && !literalExists {
+			return "", "", false, nil
+		}
+		// An existing alias file must never turn a package write into an overwrite.
+		if otherExists || isDir(filepath.Join(otherRoot, first)) {
+			ambiguous = other
+		}
+	}
+	if ambiguous != "" {
+		return "", "", true, fmt.Errorf("%w: path %q can mean %q or %q; use a repo prefix or an absolute path",
+			errPathUnresolved, rawPath, literal, ambiguous)
+	}
+	abs, err = s.checkoutRootedPath(ctx, literal, root, repo, true)
+	if err != nil {
+		return "", "", true, err
+	}
+	if abs != literal {
+		return "", "", true, fmt.Errorf("%w: %q would switch from %q to %q", errPathAmbiguousCheckout, rawPath, literal, abs)
+	}
+	return abs, s.repoRelative(literal), true, nil
+}
+
+// siblingCheckoutPath picks the sibling linked worktree a session-relative prefixed path enters, by folder, not by file existence.
+func siblingCheckoutPath(ctx context.Context, rawPath, prefix, rootJoined, root string) (string, bool) {
+	cwd := SessionCWDFromContext(ctx)
+	if cwd == "" {
+		return "", false
+	}
+	base := filepath.Join(cwd, prefix)
+	literal := filepath.Clean(filepath.Join(cwd, rawPath))
+	if literal == rootJoined || !pathContainedIn(literal, base) {
+		return "", false
+	}
+	// base is the repository folder, never its own sibling.
+	for dir := filepath.Dir(literal); dir != base && pathContainedIn(dir, base); dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err != nil {
+			continue
+		}
+		// A submodule or nested clone belongs to the checkout around it, so keep walking.
+		if !indexer.ResolveWorktree(dir).IsWorktree {
+			continue
+		}
+		return literal, sameGitFamily(dir, root)
+	}
+	return "", false
+}
+
+// Bare-clone worktrees each report themselves as MainRepoPath, so compare the common Git directory.
+func sameGitFamily(a, b string) bool {
+	common := func(p string) string {
+		c := indexer.ResolveWorktree(p).GitCommonDir
+		if real, err := filepath.EvalSymlinks(c); err == nil {
+			return real
+		}
+		return filepath.Clean(c)
+	}
+	ca := common(a)
+	return ca != "." && ca == common(b)
 }
 
 // matchedRepoPrefix returns the longest repo prefix that prefixes rawPath
@@ -491,11 +613,20 @@ func refuseUnrootedNetworkPath(roots []string, known bool, absPath string) error
 // root set is resolved once instead of once per path.
 func (s *Server) symlinkGuardForRequest(ctx context.Context) func(absPath string) error {
 	roots, known := s.guardRepoRootSet(ctx)
+	view := requestViewPathRoot(ctx)
+	var realRoot string
+	if view.root != "" {
+		realRoot = guardRealPath(view.root)
+	}
 	return func(absPath string) error {
 		if err := refuseUnrootedNetworkPath(roots, known, absPath); err != nil {
 			return err
 		}
-		return s.guardResolvedPathWithinRoots(ctx, roots, known, absPath, guardRealPath(absPath))
+		real := guardRealPath(absPath)
+		if realRoot != "" && pathContainedIn(absPath, view.root) && !pathContainedIn(real, realRoot) {
+			return fmt.Errorf("%w: %q is outside the selected checkout %q", errPathEscape, absPath, view.root)
+		}
+		return s.guardResolvedPathWithinRoots(ctx, roots, known, absPath, real)
 	}
 }
 
@@ -535,6 +666,9 @@ func (s *Server) readFileWithinRepo(ctx context.Context, absPath string) ([]byte
 // removal deletes the final link itself rather than its target, so only its
 // parent directory has to stay inside.
 func (s *Server) guardMutationWithinRepo(ctx context.Context, absPath string, remove bool) error {
+	if scope, _ := ctx.Value(physicalBatchScopeKey{}).(*physicalBatchScope); scope != nil && scope.recovery {
+		return scope.guardRecoveryPath(ctx, absPath, remove)
+	}
 	if remove {
 		return s.guardSymlinkWithinRepo(ctx, filepath.Dir(absPath))
 	}
@@ -564,6 +698,9 @@ func (s *Server) guardResolvedPathWithinRoots(ctx context.Context, roots []strin
 		if !s.confineCallerPaths(ctx) || (s.multiIndexer == nil && s.indexer == nil) {
 			return nil
 		}
+		if s.pathRepoStillLoading(resolvedPath) {
+			return repoLoadingPathError(requestedPath)
+		}
 		return fmt.Errorf("%w: %q cannot be checked against an indexed repository root: no repository is tracked yet", errPathEscape, requestedPath)
 	}
 	real := filepath.Clean(resolvedPath)
@@ -582,9 +719,32 @@ func (s *Server) guardResolvedPathWithinRoots(ctx context.Context, roots []strin
 	if _, routed, err := s.routedCheckoutForPath(ctx, real); err == nil && routed {
 		return nil
 	}
+	if s.pathRepoStillLoading(real) {
+		return repoLoadingPathError(requestedPath)
+	}
 	// The resolved target is deliberately not echoed: naming it would let a
 	// caller read link targets anywhere on the host one refusal at a time.
 	return fmt.Errorf("%w: %q resolves outside every indexed repository root", errPathEscape, requestedPath)
+}
+
+// pathRepoStillLoading reports whether a path the confinement guard is about
+// to refuse belongs to a configured repository that has not finished loading.
+// A repository registers before its linked worktrees are discovered and routed,
+// so until warmup ends a worktree of a ready repository is still loading too.
+func (s *Server) pathRepoStillLoading(path string) bool {
+	rec, ok := s.multiIndexer.RepoLoadAdmissionForPath(path)
+	if !ok || rec.State == indexer.RepoLoadIdentityPending {
+		return false
+	}
+	// The lookup also matches a directory above a configured root.
+	if pathkey.HasPathPrefix(rec.Root, path) && !pathkey.EqualPaths(rec.Root, path) {
+		return false
+	}
+	return rec.State.Loading() || rec.State.Ready() && s.warmupSnapshot().enrichmentIncomplete()
+}
+
+func repoLoadingPathError(requestedPath string) error {
+	return fmt.Errorf("%w: %q belongs to a configured repository that the daemon has not finished loading; the path is not wrong, retry this call shortly", errPathRepoLoading, requestedPath)
 }
 
 // resolveNearestExistingAncestor symlink-resolves the longest existing prefix
@@ -962,6 +1122,24 @@ func (s *Server) recordPendingSavings(ctx context.Context, pending []pendingSavi
 		stats.creditFile(obs.absPath)
 		stats.record(s.savingsAttributionNode(obs.node), obs.tool, obs.returned, obs.fullFile)
 	}
+}
+
+// repoRelativeForRequest spells a file the way graph keys do, for the checkout
+// this request reads. Edits and the file watcher name files by absolute path.
+// The marks of the request itself (markRequestStoreBusy, deferred projections)
+// carry graph paths, which are already spelled that way and stay as they are:
+// repoRelative would resolve one against the daemon's working directory and, in
+// a daemon started inside a tracked repository, return that repository instead.
+func (s *Server) repoRelativeForRequest(ctx context.Context, path string) string {
+	if !filepath.IsAbs(path) {
+		return graphPathKey(path)
+	}
+	if view := requestViewPathRoot(ctx); view.root != "" && !requestReadsCommittedTree(ctx) {
+		if rel, ok := view.graphPath(path); ok {
+			return rel
+		}
+	}
+	return s.repoRelative(path)
 }
 
 // repoRelative converts an absolute path to a repo-prefixed or root-relative
@@ -1835,18 +2013,12 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		if resolveErr != nil {
 			return mcp.NewToolResultError(resolveErr.Error()), nil
 		}
-		if guardErr := s.guardSymlinkWithinRepo(ctx, absPath); guardErr != nil {
-			return mcp.NewToolResultError(guardErr.Error()), nil
-		}
+		// resolveFilePath has already checked the selected checkout. Recheck
+		// against the opened file's identity below, not the same input again.
 		sourceView := sourceRequestView(ctx)
 		overlayContent, overlayPresent, overlayDeleted, overlayBaseSHA := s.sourceOverlayFile(ctx, absPath)
-		if sourceView != nil {
-			if !requestViewPathRoot(ctx).contains(absPath) {
-				return mcp.NewToolResultError("source path is outside the selected checkout"), nil
-			}
-			if overlayDeleted {
-				return mcp.NewToolResultError("file is deleted in the current editor buffer"), nil
-			}
+		if sourceView != nil && overlayDeleted {
+			return mcp.NewToolResultError("file is deleted in the current editor buffer"), nil
 		}
 		if !overlayPresent {
 			releaseInteractiveRead = s.beginEditedFileRead(ctx, absPath)
@@ -1876,6 +2048,9 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 			// bytes. Re-resolving only absPath is insufficient when a symlink is
 			// retargeted outside the repo for the read and restored afterward.
 			if guardErr := s.guardResolvedPathWithinRepo(ctx, absPath, physicalEvidence.resolvedPath); guardErr != nil {
+				return mcp.NewToolResultError(guardErr.Error()), nil
+			}
+			if guardErr := s.guardViewPathConfinement(ctx, physicalEvidence.resolvedPath); guardErr != nil {
 				return mcp.NewToolResultError(guardErr.Error()), nil
 			}
 			if sourceView != nil && !requestViewPathRoot(ctx).contains(physicalEvidence.resolvedPath) {
@@ -2068,10 +2243,13 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// before scanning or copying rawFull (maybeRedactConfigLeaf enforces both too).
 	if !granted && !isBinary && !allowSecrets && s.redactConfigSecretsEnabled(relPath) {
 		configLeaf := isConfigLeafContent(language, relPath, "")
-		if windowed && !bodiesElided && !salienceTruncated &&
-			int64(len(rawFull)) <= readFileWholeFileRedactionLimit() &&
-			!looksBinary(rawFull) &&
-			secretredact.NeedsWholeFileRedaction(relPath, rawFull, configLeaf) {
+		wholeFileWindow := windowed && !bodiesElided && !salienceTruncated &&
+			int64(len(rawFull)) <= readFileWholeFileRedactionLimit() && !looksBinary(rawFull)
+		if configLeaf && (windowed || bodiesElided || salienceTruncated) && !wholeFileWindow &&
+			secretredact.MayContainMultilineConfig(relPath, rawFull) {
+			return mcp.NewToolResultError("cannot safely redact multiline credentials in this partial file read"), nil
+		}
+		if wholeFileWindow && secretredact.NeedsWholeFileRedaction(relPath, rawFull, configLeaf) {
 			if redFull, did := s.maybeRedactConfigLeaf(language, relPath, allowSecrets, string(rawFull)); did {
 				redWin, _, _, _, _ := windowFileLines([]byte(redFull), requestedOffset, requestedLimit)
 				if !bytes.Equal(redWin, content) {

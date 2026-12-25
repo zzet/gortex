@@ -82,6 +82,11 @@ func markTestSymbolsAndEmitEdges(g graph.Store) (markedTests int, edgesEmitted i
 	return markTestSymbolsAndEmitEdgesScoped(g, nil)
 }
 
+// markTestSymbolsAndEmitEdgesContext is markTestSymbolsAndEmitEdges that stops when ctx is cancelled, before its single write.
+func markTestSymbolsAndEmitEdgesContext(ctx context.Context, g graph.Store) (markedTests, edgesEmitted int, err error) {
+	return markTestSymbolsAndEmitEdgesScopedContext(ctx, g, nil)
+}
+
 // markTestSymbolsAndEmitEdgesScoped is markTestSymbolsAndEmitEdges with an armed
 // changed-repo scope for the end-of-batch pass. A nil scope emits over the whole
 // graph, so the fresh-index / single-repo path is byte-identical.
@@ -93,8 +98,14 @@ func markTestSymbolsAndEmitEdges(g graph.Store) (markedTests int, edgesEmitted i
 // — an EdgeTests edge is FROM a test function, so a changed repo owns exactly
 // the test edges its reindex dropped; an unchanged repo's persist on disk.
 func markTestSymbolsAndEmitEdgesScoped(g graph.Store, changedPrefixes map[string]bool, changedFiles ...string) (markedTests int, edgesEmitted int) {
+	markedTests, edgesEmitted, _ = markTestSymbolsAndEmitEdgesScopedContext(context.Background(), g, changedPrefixes, changedFiles...)
+	return markedTests, edgesEmitted
+}
+
+// markTestSymbolsAndEmitEdgesScopedContext is markTestSymbolsAndEmitEdgesScoped with cancellation; an exact-file run is not interrupted.
+func markTestSymbolsAndEmitEdgesScopedContext(ctx context.Context, g graph.Store, changedPrefixes map[string]bool, changedFiles ...string) (markedTests, edgesEmitted int, err error) {
 	if g == nil {
-		return 0, 0
+		return 0, 0, ctx.Err()
 	}
 	// A normal partial index carries an exact file frontier. Keep its symbol
 	// classification, annotation lookups, and call walk proportional to those
@@ -103,7 +114,7 @@ func markTestSymbolsAndEmitEdgesScoped(g graph.Store, changedPrefixes map[string
 		g.ResolveMutex().Lock()
 		defer g.ResolveMutex().Unlock()
 		markedTests, edgesEmitted, _ = markTestSymbolsAndEmitEdgesForFilesLocked(g, changedFiles)
-		return markedTests, edgesEmitted
+		return markedTests, edgesEmitted, nil
 	}
 	// Serialise Node.Meta mutation against other graph-wide passes
 	// (detectClonesAndEmitEdges, ResolveTemporalCalls, reach.BuildIndex).
@@ -113,16 +124,22 @@ func markTestSymbolsAndEmitEdgesScoped(g graph.Store, changedPrefixes map[string
 	g.ResolveMutex().Lock()
 	defer g.ResolveMutex().Unlock()
 
-	testNodes, markedTests, changedNodes := markTestSymbolsLocked(g)
+	testNodes, markedTests, changedNodes, err := markTestSymbolsLocked(ctx, g)
+	if err != nil {
+		return 0, 0, err
+	}
 	if len(testNodes) == 0 {
 		// Test-file metadata still needs persistence even when the file has no
 		// function or method symbols. There are no test edges to batch with in
 		// this case, so persist just the changed nodes while ResolveMutex is held.
 		g.AddBatch(changedNodes, nil)
-		return markedTests, 0
+		return markedTests, 0, nil
 	}
-	edgesEmitted = emitTestEdgesAndPersistLocked(g, testNodes, changedNodes, changedPrefixes)
-	return markedTests, edgesEmitted
+	edgesEmitted, err = emitTestEdgesAndPersistLockedContext(ctx, g, testNodes, changedNodes, changedPrefixes)
+	if err != nil {
+		return 0, 0, err
+	}
+	return markedTests, edgesEmitted, nil
 }
 
 // markTestSymbolsAndEmitEdgesForFilesLocked is the exact-file partial path.
@@ -332,9 +349,10 @@ func markTestSymbolsAndEmitEdgesForFilesLocked(g graph.Store, changedFiles []str
 			if edge == nil || edge.Kind != graph.EdgeCalls {
 				continue
 			}
-			if _, seen := seenTargets[edge.To]; !seen {
-				seenTargets[edge.To] = struct{}{}
-				targetIDs = append(targetIDs, edge.To)
+			target := testedTarget(edge)
+			if _, seen := seenTargets[target]; !seen {
+				seenTargets[target] = struct{}{}
+				targetIDs = append(targetIDs, target)
 			}
 		}
 	}
@@ -347,20 +365,21 @@ func markTestSymbolsAndEmitEdgesForFilesLocked(g graph.Store, changedFiles []str
 	edges := make([]*graph.Edge, 0)
 	for _, source := range sourceIDs {
 		for _, edge := range sourceAdjacency[source] {
-			if edge == nil || edge.Kind != graph.EdgeCalls || isTestTarget(edge.To) {
+			if edge == nil || edge.Kind != graph.EdgeCalls {
 				continue
 			}
+			target := testedTarget(edge)
 			// Unresolved calls never clone — see emitTestEdgesAndPersistLocked.
-			if graph.IsUnresolvedTarget(edge.To) {
+			if isTestTarget(target) || graph.IsUnresolvedTarget(target) {
 				continue
 			}
-			key := edge.From + "\x00" + edge.To
+			key := edge.From + "\x00" + target
 			if seenEdges[key] {
 				continue
 			}
 			seenEdges[key] = true
 			edges = append(edges, &graph.Edge{
-				From: edge.From, To: edge.To, Kind: graph.EdgeTests,
+				From: edge.From, To: target, Kind: graph.EdgeTests,
 				FilePath: edge.FilePath, Line: edge.Line, Origin: graph.OriginASTInferred,
 			})
 		}
@@ -376,6 +395,16 @@ func markTestSymbolsAndEmitEdgesForFilesLocked(g graph.Store, changedFiles []str
 		return markedTests, 0, err
 	}
 	return markedTests, len(edges), publishTestProjectionLocked(g, changedNodes, edges, localNodes)
+}
+
+// testedTarget is what a call of a test reaches. A Go call into another module
+// is moved to one node for the whole package after the test edges are made, and
+// keeps the function it named.
+func testedTarget(call *graph.Edge) string {
+	if target, _ := call.Meta["go_extern_target"].(string); target != "" {
+		return target
+	}
+	return call.To
 }
 
 func setTestMetadata(n *graph.Node, key string, value any) bool {
@@ -401,10 +430,13 @@ func setTestMetadata(n *graph.Node, key string, value any) bool {
 // may safely fetch the small set of test files, annotation targets, and symbols
 // that actually need full metadata. Production symbols never cross the driver
 // as full graph.Node values.
-func markTestSymbolsProjectedLocked(g graph.Store, scanner graph.TestProjectionScanner) (testNodes map[string]bool, markedTests int, changedNodes []*graph.Node) {
+func markTestSymbolsProjectedLocked(ctx context.Context, g graph.Store, scanner graph.TestProjectionScanner) (testNodes map[string]bool, markedTests int, changedNodes []*graph.Node, err error) {
 	testFiles := make(map[string]bool)
 	fileRunners := make(map[string]string)
 	scanner.ScanTestNodeProjections([]graph.NodeKind{graph.KindFile}, testProjectionPageSize, func(rows []graph.TestNodeProjection) bool {
+		if err = ctx.Err(); err != nil {
+			return false
+		}
 		ids := make([]string, 0, len(rows))
 		for _, row := range rows {
 			if !IsTestFile(row.FilePath) {
@@ -436,6 +468,9 @@ func markTestSymbolsProjectedLocked(g graph.Store, scanner graph.TestProjectionS
 		}
 		return true
 	})
+	if err != nil {
+		return nil, 0, nil, err
+	}
 
 	// Resolve annotation targets in bounded batches. Only endpoint IDs cross
 	// the whole-edge scan; annotation node metadata is fetched on demand.
@@ -479,6 +514,9 @@ func markTestSymbolsProjectedLocked(g graph.Store, scanner graph.TestProjectionS
 		annotationBatch = annotationBatch[:0]
 	}
 	scanner.ScanTestEdgeProjections([]graph.EdgeKind{graph.EdgeAnnotated}, testProjectionPageSize, func(rows []graph.TestEdgeProjection) bool {
+		if err = ctx.Err(); err != nil {
+			return false
+		}
 		for _, row := range rows {
 			annotationBatch = append(annotationBatch, annotationRef{from: row.From, to: row.To})
 			if len(annotationBatch) == cap(annotationBatch) {
@@ -487,10 +525,16 @@ func markTestSymbolsProjectedLocked(g graph.Store, scanner graph.TestProjectionS
 		}
 		return true
 	})
+	if err != nil {
+		return nil, 0, nil, err
+	}
 	flushAnnotations()
 
 	testNodes = make(map[string]bool)
 	scanner.ScanTestNodeProjections([]graph.NodeKind{graph.KindFunction, graph.KindMethod}, testProjectionPageSize, func(rows []graph.TestNodeProjection) bool {
+		if err = ctx.Err(); err != nil {
+			return false
+		}
 		type plannedStamp struct {
 			id, role, runner string
 		}
@@ -536,7 +580,10 @@ func markTestSymbolsProjectedLocked(g graph.Store, scanner graph.TestProjectionS
 		}
 		return true
 	})
-	return testNodes, markedTests, changedNodes
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	return testNodes, markedTests, changedNodes, nil
 }
 
 // markTestSymbolsLocked runs Pass 1: it stamps test Meta on every test symbol
@@ -544,10 +591,11 @@ func markTestSymbolsProjectedLocked(g graph.Store, scanner graph.TestProjectionS
 // node whose test metadata changed. The caller persists changedNodes through
 // the same AddBatch as the derived test edges. The caller must hold
 // g.ResolveMutex(). Always whole-graph — see the scoped entry point for why the
-// set must be complete.
-func markTestSymbolsLocked(g graph.Store) (testNodes map[string]bool, markedTests int, changedNodes []*graph.Node) {
+// set must be complete. A cancelled run saves nothing to the store, but nodes of
+// an in-memory graph that were already stamped keep their marks.
+func markTestSymbolsLocked(ctx context.Context, g graph.Store) (testNodes map[string]bool, markedTests int, changedNodes []*graph.Node, err error) {
 	if scanner, ok := g.(graph.TestProjectionScanner); ok {
-		return markTestSymbolsProjectedLocked(g, scanner)
+		return markTestSymbolsProjectedLocked(ctx, g, scanner)
 	}
 	setMeta := func(n *graph.Node, key string, value any) bool {
 		if n.Meta == nil {
@@ -581,6 +629,9 @@ func markTestSymbolsLocked(g graph.Store) (testNodes map[string]bool, markedTest
 		}
 	}
 	for start := 0; start < len(testFileNodes); start += testMetadataLookupBatchSize {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, nil, err
+		}
 		end := min(start+testMetadataLookupBatchSize, len(testFileNodes))
 		batch := testFileNodes[start:end]
 		ids := make([]string, 0, len(batch))
@@ -654,6 +705,9 @@ func markTestSymbolsLocked(g graph.Store) (testNodes map[string]bool, markedTest
 		}
 		annotationBatch = annotationBatch[:0]
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, nil, err
+	}
 	for e := range g.EdgesByKind(graph.EdgeAnnotated) {
 		if e == nil {
 			continue
@@ -693,6 +747,9 @@ func markTestSymbolsLocked(g graph.Store) (testNodes map[string]bool, markedTest
 		testNodes[n.ID] = true
 		markedTests++
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, nil, err
+	}
 	for n := range g.NodesByKind(graph.KindFunction) {
 		if n != nil {
 			// Test-file membership is the authoritative signal. No
@@ -706,17 +763,20 @@ func markTestSymbolsLocked(g graph.Store) (testNodes map[string]bool, markedTest
 			stampTestSymbol(n)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, nil, err
+	}
 	for n := range g.NodesByKind(graph.KindMethod) {
 		if n != nil {
 			stampTestSymbol(n)
 		}
 	}
-	return testNodes, markedTests, changedNodes
+	return testNodes, markedTests, changedNodes, nil
 }
 
 // emitTestEdgesLocked runs Pass 2: for each (test, non-test) call it emits a
-// parallel EdgeTests, deduped per (From, To) because a single test can call the
-// same subject repeatedly. The testNodes set from Pass 1 is authoritative — no
+// parallel EdgeTests at the first call, deduped per (From, To) because a single
+// test can call the same subject repeatedly. The testNodes set from Pass 1 is authoritative — no
 // inline GetNode is needed because "From must be a test symbol" already enforces
 // the kind filter (only function/method ids land in testNodes). The caller must
 // hold g.ResolveMutex().
@@ -732,7 +792,13 @@ func emitTestEdgesLocked(g graph.Store, testNodes map[string]bool, changedPrefix
 // emitTestEdgesAndPersistLocked additionally persists changedNodes in the same
 // AddBatch as the derived edges so disk-backed stores retain the classification.
 func emitTestEdgesAndPersistLocked(g graph.Store, testNodes map[string]bool, changedNodes []*graph.Node, changedPrefixes map[string]bool) int {
-	seen := make(map[graph.EdgeEndpoint]struct{})
+	emitted, _ := emitTestEdgesAndPersistLockedContext(context.Background(), g, testNodes, changedNodes, changedPrefixes)
+	return emitted
+}
+
+// emitTestEdgesAndPersistLockedContext is emitTestEdgesAndPersistLocked that writes nothing when ctx is cancelled during its scan.
+func emitTestEdgesAndPersistLockedContext(ctx context.Context, g graph.Store, testNodes map[string]bool, changedNodes []*graph.Node, changedPrefixes map[string]bool) (int, error) {
+	seen := make(map[graph.EdgeEndpoint]int)
 	type pending struct {
 		from, to, file string
 		line           int
@@ -753,15 +819,19 @@ func emitTestEdgesAndPersistLocked(g graph.Store, testNodes map[string]bool, cha
 			return
 		}
 		key := graph.EdgeEndpoint{From: from, To: to}
-		if _, duplicate := seen[key]; duplicate {
+		if at, duplicate := seen[key]; duplicate {
+			// The scans yield rows in store order, which edits change.
+			if line < out[at].line {
+				out[at].file, out[at].line = file, line
+			}
 			return
 		}
-		seen[key] = struct{}{}
+		seen[key] = len(out)
 		out = append(out, pending{from: from, to: to, file: file, line: line})
 	}
 	process := func(e *graph.Edge) {
 		if e != nil && e.Kind == graph.EdgeCalls {
-			processFields(e.From, e.To, e.FilePath, e.Line)
+			processFields(e.From, testedTarget(e), e.FilePath, e.Line)
 		}
 	}
 	if changedPrefixes == nil {
@@ -771,6 +841,9 @@ func emitTestEdgesAndPersistLocked(g graph.Store, testNodes map[string]bool, cha
 				sourceIDs = append(sourceIDs, sourceID)
 			}
 			scanner.ScanTestCallProjections(sourceIDs, testCallSourceBatchSize, testProjectionPageSize, func(rows []graph.TestEdgeProjection) bool {
+				if ctx.Err() != nil {
+					return false
+				}
 				for _, row := range rows {
 					processFields(row.From, row.To, row.FilePath, row.Line)
 				}
@@ -778,6 +851,9 @@ func emitTestEdgesAndPersistLocked(g graph.Store, testNodes map[string]bool, cha
 			})
 		} else if scanner, ok := g.(graph.TestProjectionScanner); ok {
 			scanner.ScanTestEdgeProjections([]graph.EdgeKind{graph.EdgeCalls}, testProjectionPageSize, func(rows []graph.TestEdgeProjection) bool {
+				if ctx.Err() != nil {
+					return false
+				}
 				for _, row := range rows {
 					if row.Kind == graph.EdgeCalls {
 						processFields(row.From, row.To, row.FilePath, row.Line)
@@ -802,6 +878,9 @@ func emitTestEdgesAndPersistLocked(g graph.Store, testNodes map[string]bool, cha
 			process(row.Edge)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	edges := make([]*graph.Edge, 0, len(out))
 	for _, p := range out {
 		edges = append(edges, &graph.Edge{
@@ -814,7 +893,7 @@ func emitTestEdgesAndPersistLocked(g graph.Store, testNodes map[string]bool, cha
 		})
 	}
 	g.AddBatch(changedNodes, edges)
-	return len(edges)
+	return len(edges), nil
 }
 
 // detectTestRunnerForFileEdges is the adjacency-prefetched form used by the

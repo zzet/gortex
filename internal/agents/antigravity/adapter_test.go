@@ -439,3 +439,75 @@ func TestAntigravityCommunitiesRoutingPrefersAgentsMD(t *testing.T) {
 		t.Errorf("both files: got %s, want AGENTS.md", p)
 	}
 }
+
+func TestAntigravityEditGuidanceAllowsNativeFallbackAndPrefersSingleFile(t *testing.T) {
+	assertGuidance := func(t *testing.T, label, text string) {
+		t.Helper()
+		if strings.Contains(text, "Mutate only with `edit` or `refactor`") {
+			t.Errorf("%s still forbids native edit fallback:\n%s", label, text)
+		}
+		for _, want := range []string{
+			`edit(operation:"file")`,
+			`operation:"batch"`,
+			"edit_file",
+			"write_file",
+			"argument error",
+			"400",
+			"refactor",
+			"explore",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s missing %q", label, want)
+			}
+		}
+		for _, forbidden := range []string{"./gortex query", "facade-v1", "tools_search", "gortex call ", "daemon start"} {
+			if strings.Contains(text, forbidden) {
+				t.Errorf("%s contains obsolete token %q", label, forbidden)
+			}
+		}
+	}
+
+	// 1. Global install writes Antigravity-tailored guidance to both the KI
+	//    and ~/.gemini/config/plugins/gortex/rules/AGENTS.md.
+	env := globalEnv(t)
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	kiPath := filepath.Join(env.Home, ".gemini", "antigravity", "knowledge", "gortex-workflow", "artifacts", "gortex-instructions.md")
+	kiBytes, err := os.ReadFile(kiPath)
+	if err != nil {
+		t.Fatalf("read KI: %v", err)
+	}
+	assertGuidance(t, "Knowledge Item", string(kiBytes))
+	for _, keep := range []string{`change(operation:"impact")`, `change(operation:"detect")`, `change(operation:"tests")`, `change(operation:"guards")`, `change(operation:"contract")`} {
+		if !strings.Contains(string(kiBytes), keep) {
+			t.Errorf("Knowledge Item lost %q", keep)
+		}
+	}
+
+	rulesBytes, err := os.ReadFile(GlobalInstructionsPath(env.Home))
+	if err != nil {
+		t.Fatalf("read global rules: %v", err)
+	}
+	assertGuidance(t, "global AGENTS.md", string(rulesBytes))
+	for _, keep := range []string{`change(operation:"impact")`, `change(operation:"detect")`, `change(operation:"tests")`, `change(operation:"contract")`} {
+		if !strings.Contains(string(rulesBytes), keep) {
+			t.Errorf("global AGENTS.md lost %q", keep)
+		}
+	}
+
+	// 2. Prior shipped Knowledge Item (built directly from agents.InstructionsBody)
+	//    migrates cleanly in place on upgrade while customized KIs stay untouched.
+	priorEnv, _ := agentstest.NewEnv(t)
+	priorKI := filepath.Join(priorEnv.Home, ".gemini", "antigravity", "knowledge", "gortex-workflow", "artifacts", "gortex-instructions.md")
+	priorShipped := "---\ntype: \"Knowledge Item\"\ndescription: \"Mandatory Gortex public-tool workflow\"\n---\n\n" + agents.InstructionsBody
+	writeTestFile(t, priorKI, priorShipped)
+	if _, err := New().Apply(priorEnv, agents.ApplyOpts{}); err != nil {
+		t.Fatalf("upgrade apply: %v", err)
+	}
+	migrated, err := os.ReadFile(priorKI)
+	if err != nil {
+		t.Fatalf("read migrated KI: %v", err)
+	}
+	assertGuidance(t, "migrated KI", string(migrated))
+}

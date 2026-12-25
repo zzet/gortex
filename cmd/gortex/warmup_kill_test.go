@@ -57,7 +57,7 @@ func TestHelperWarmupKillChild(t *testing.T) {
 	cm, err := config.NewConfigManager(os.Getenv(warmupKillConfigEnv))
 	require.NoError(t, err)
 	reg := parser.NewRegistry()
-	reg.Register(languages.NewGoExtractor())
+	languages.RegisterAll(reg)
 	idx := indexer.New(store, reg, config.Default().Index, logger)
 	mi := indexer.NewMultiIndexer(store, reg, idx.Search(), cm, logger)
 	state := &daemonState{graph: store, indexer: idx, multiIndexer: mi, configManager: cm}
@@ -147,7 +147,7 @@ func readWarmupKillRows(t *testing.T, path string) warmupKillRows {
 	h := sha256.New()
 	for _, q := range []string{
 		`SELECT id, kind, repo_prefix, file_path FROM nodes WHERE view_gen = 0 ORDER BY id`,
-		`SELECT from_id, to_id, kind FROM edges WHERE view_gen = 0 ORDER BY from_id, to_id, kind`,
+		`SELECT from_id, to_id, kind FROM edges_text WHERE view_gen = 0 ORDER BY from_id, to_id, kind`,
 	} {
 		rows, err := db.Query(q)
 		require.NoError(t, err)

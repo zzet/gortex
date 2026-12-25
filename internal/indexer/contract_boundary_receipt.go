@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
+
+	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
@@ -138,10 +141,18 @@ func (idx *Indexer) collectContractBoundaryReceipt(ctx context.Context, path, la
 	}
 	receipt := contractBoundaryReceipt{Version: contractBoundaryReceiptVersion, FilePath: path, Language: language, Source: contractInputHash(src), Policy: policy, Records: fingerprints, HandlerInputs: make(map[string]string), ProducedInputs: make(map[string]string), MatcherInputs: make(map[string]string)}
 	var bodyFacts map[string]contracts.BodyFacts
-	if language == "go" {
-		bodyFacts, err = contracts.GoBodyFactsForFile(ctx, result.Tree, result.Nodes)
+	callable := func(node *graph.Node) bool {
+		return node != nil && (node.Kind == graph.KindFunction || node.Kind == graph.KindMethod)
+	}
+	// A skipped file, such as a binary one, has no tree and no function either.
+	if language == "go" && (result.Tree != nil || slices.ContainsFunc(result.Nodes, callable)) {
+		var unmatched []string
+		bodyFacts, unmatched, err = contracts.GoBodyFactsForFile(ctx, result.Tree, result.Nodes)
 		if err != nil {
 			return contractBoundaryReceipt{}, err
+		}
+		if len(unmatched) > 0 && idx.logger != nil {
+			idx.logger.Warn("contract facts: declarations not matched, compared by source text", zap.String("path", path), zap.Int("declarations", len(unmatched)), zap.Strings("first_symbols", unmatched[:min(len(unmatched), 5)]))
 		}
 	}
 
@@ -197,9 +208,8 @@ func (idx *Indexer) collectContractBoundaryReceipt(ctx context.Context, path, la
 		// name a route constant or a non-Go block. Go body facts and by-name
 		// handler lookups belong only to callables; constant dependencies are
 		// captured separately in ProducedInputs below.
-		callable := node.Kind == graph.KindFunction || node.Kind == graph.KindMethod
-		explicitHandler := byID && (language != "go" || callable)
-		if explicitHandler || (byName && callable) {
+		explicitHandler := byID && (language != "go" || callable(node))
+		if explicitHandler || (byName && callable(node)) {
 			if node.StartLine <= 0 || node.EndLine < node.StartLine || node.EndLine > len(lines) {
 				return contractBoundaryReceipt{}, fmt.Errorf("contract boundary receipt: missing accepted handler span %s", node.ID)
 			}
@@ -210,6 +220,12 @@ func (idx *Indexer) collectContractBoundaryReceipt(ctx context.Context, path, la
 			receipt.HandlerInputs[node.ID] = digest
 			if facts := bodyFacts[node.ID]; facts != nil {
 				contractBoundaryRecordBodyLookups(local, facts)
+			} else if language == "go" {
+				// Without facts, any name in the handler can be one it binds.
+				for _, name := range contractBoundaryNameAliases(strings.Join(lines[node.StartLine-1:node.EndLine], "\n")) {
+					local.noteLookup("type", name)
+					local.noteLookup("symbol", name)
+				}
 			}
 		}
 		switch node.Kind {
@@ -507,13 +523,11 @@ func equalContractBoundaryStrings(a, b *contractBoundaryReceipt) bool {
 
 // Go's established body-facts extractor identifies the serialized/request facts
 // without hashing unrelated computations or comments. For languages without a
-// complete fact extractor, retain a narrow handler-only conservative input.
+// complete fact extractor, and for a Go function without facts, retain a narrow
+// handler-only conservative input.
 func contractBoundaryHandlerInputs(language string, facts contracts.BodyFacts, handler *graph.Node, lines []string) (string, error) {
-	if language != "go" {
+	if language != "go" || facts == nil {
 		return contractInputHash([]byte(strings.Join(lines[handler.StartLine-1:handler.EndLine], "\n"))), nil
-	}
-	if facts == nil {
-		return "", fmt.Errorf("contract boundary receipt: missing accepted body facts %s", handler.ID)
 	}
 	type response struct {
 		Helper, Status, Value string

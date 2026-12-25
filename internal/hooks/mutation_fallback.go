@@ -235,17 +235,20 @@ func mutationMCPOutcome(response any) (text string, failed, known bool) {
 }
 
 func staleMutationRefusalText(text string) bool {
-	// Both checked entry points preserve these exact admission prefixes.
+	// The checked entry points preserve these exact admission prefixes; the
+	// byte one is what daemons before v0.64.15 say for the physical one.
 	admission := strings.HasPrefix(text, "view_read_only: checkout mutation was not admitted; no files were changed:") ||
+		strings.HasPrefix(text, "view_read_only: physical mutation admission refused; no files were changed:") ||
 		strings.HasPrefix(text, "view_read_only: byte mutation admission refused; no files were changed:")
 	return admission && strings.Contains(text, "indexer: checkout mutation view is stale") &&
 		!strings.Contains(text, "indexer: checkout mutation lane is busy") &&
 		!strings.Contains(text, "indexer: checkout mutation refresh is pending")
 }
 
-// This reuses sessionState's existing best-effort persistence. It does not add
-// atomic session updates, a tool-attempt ledger or another policy reconciler.
-// Missing host outcome/checkout/session evidence supplies no new allowance.
+// The update runs under the session-state lock, so a concurrent hook's write
+// to the same session is not lost. It adds no tool-attempt ledger or another
+// policy reconciler. Missing host outcome/checkout/session evidence supplies
+// no new allowance.
 func observeMutationFallback(input postHookInput, now time.Time) bool {
 	if input.SessionID == "" || !gortexMutationHookTool(input.ToolName, input.ToolInput) {
 		return false
@@ -258,24 +261,25 @@ func observeMutationFallback(input postHookInput, now time.Time) bool {
 	if root == "" {
 		return true
 	}
-	st := loadSessionState(input.SessionID)
-	if st.MutationRefusalSession != input.SessionID {
-		st.MutationRefusals = nil
-		st.MutationRefusalSession = strings.Clone(input.SessionID)
-	}
-	for key := range st.MutationRefusals {
-		if !mutationFallbackLive(st, key, now) {
-			delete(st.MutationRefusals, key)
+	updateSessionState(input.SessionID, func(st *sessionState) bool {
+		if st.MutationRefusalSession != input.SessionID {
+			st.MutationRefusals = nil
+			st.MutationRefusalSession = strings.Clone(input.SessionID)
 		}
-	}
-	if failed {
-		if st.MutationRefusals == nil {
-			st.MutationRefusals = make(map[string]int64)
+		for key := range st.MutationRefusals {
+			if !mutationFallbackLive(*st, key, now) {
+				delete(st.MutationRefusals, key)
+			}
 		}
-		st.MutationRefusals[strings.Clone(root)] = now.UnixNano()
-	} else {
-		delete(st.MutationRefusals, root)
-	}
-	saveSessionState(input.SessionID, st)
+		if failed {
+			if st.MutationRefusals == nil {
+				st.MutationRefusals = make(map[string]int64)
+			}
+			st.MutationRefusals[strings.Clone(root)] = now.UnixNano()
+		} else {
+			delete(st.MutationRefusals, root)
+		}
+		return true
+	})
 	return true
 }

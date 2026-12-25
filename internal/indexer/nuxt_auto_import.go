@@ -137,15 +137,17 @@ func jsModuleExportSurface(nodes []*graph.Node) (*graph.Node, map[string]jsExpor
 
 // jsModuleExportDelta is the exact change a reparse made to a JS/TS module's
 // exports. Body, private-helper and signature edits change none of them.
-func jsModuleExportDelta(file string, prior, fresh []*graph.Node, freshEdges []*graph.Edge) jsModuleDelta {
+func jsModuleExportDelta(file string, prior, fresh []*graph.Node, freshEdges []*graph.Edge, resolutionStale bool) jsModuleDelta {
 	if !closureJSTSPath(file) || parseSkipped(fresh) {
 		return jsModuleDelta{}
 	}
 	if len(prior) == 0 || len(fresh) == 0 {
 		return jsModuleDelta{file: file, createdOrDeleted: true, allExportsChanged: true}
 	}
-	if importSurfaceChanged(storedDerivedFingerprints(prior), storedDerivedFingerprints(fresh)) {
-		// The forwarded modules may have changed.
+	// A policy edit can move a forwarded value without changing the source
+	// spelling. Its callers bind past the barrel, even in a different scope.
+	if resolutionStale && slices.ContainsFunc(freshEdges, isValueForwardingEdge) ||
+		importSurfaceChanged(storedDerivedFingerprints(prior), storedDerivedFingerprints(fresh)) {
 		return jsModuleDelta{file: file, allExportsChanged: true}
 	}
 	priorFile, priorMap, priorScope, priorInterop := jsModuleExportSurface(prior)
@@ -282,6 +284,15 @@ func canCarryJSImportEdge(fresh jsFreshImportIndex, node *graph.Node, edge *grap
 		// A module-level import naming a symbol node must re-resolve.
 		return false
 	}
+	id, target := fresh.importTarget(symbol)
+	// Compare id, not target.ID: on the indexFile path the fresh node's
+	// own ID is not yet repository-prefixed while node.ID is.
+	return target != nil && id == node.ID
+}
+
+// importTarget is the node a named import of symbol binds to in this parse,
+// or nil when the import falls back to the file.
+func (fresh jsFreshImportIndex) importTarget(symbol string) (string, *graph.Node) {
 	local := symbol
 	scope, _ := fresh.file.Meta[graph.JSExportScopeMeta].(string)
 	explicit := false
@@ -292,15 +303,15 @@ func canCarryJSImportEdge(fresh jsFreshImportIndex, node *graph.Node, edge *grap
 			explicit = true
 		}
 	}
-	wantID := graph.JSExportID(fresh.file, local)
+	id := graph.JSExportID(fresh.file, local)
 	if fresh.prefixID != nil {
-		wantID = fresh.prefixID(wantID)
+		id = fresh.prefixID(id)
 	}
-	target := fresh.byID[wantID]
-	// Compare wantID, not target.ID: on the indexFile path the fresh node's
-	// own ID is not yet repository-prefixed while node.ID is.
-	return target != nil && wantID == node.ID &&
-		(scope == "" || explicit || target.Meta["visibility"] == "public" || graph.IsReExportNode(target))
+	target := fresh.byID[id]
+	if target == nil || scope != "" && !explicit && target.Meta["visibility"] != "public" && !graph.IsReExportNode(target) {
+		return "", nil
+	}
+	return id, target
 }
 
 // partitionJSImports decides the importers' edges into a node of a re-indexed
@@ -437,6 +448,7 @@ func (idx *Indexer) parkModuleDependents(deltas []jsModuleDelta, priorForwarders
 	if len(changed) == 0 {
 		return nil
 	}
+	batch.recordExportsChanged()
 	var aliases *tsalias.Collection
 	if needAliases {
 		aliases = idx.tsAliasCollection()
@@ -656,6 +668,13 @@ func (b *reparsePendingEnrichmentBatch) priorJSForwardersOf() map[string][]*grap
 		return nil
 	}
 	return b.priorJSForwarders
+}
+
+// recordExportsChanged is nil-safe.
+func (b *reparsePendingEnrichmentBatch) recordExportsChanged() {
+	if b != nil {
+		b.exportsChanged = true
+	}
 }
 
 // dropPriorJSForwarders releases the evicted forwarding edges once the

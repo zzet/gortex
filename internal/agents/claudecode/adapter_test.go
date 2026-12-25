@@ -93,6 +93,65 @@ func TestInstallPermissionsLeavesMalformedPermissions(t *testing.T) {
 	}
 }
 
+// TestInitWarnsAboutSettingsItCannotMerge: init carries on past local settings
+// whose hooks it cannot merge into, or shared settings whose permissions it
+// cannot, leaves the file as it is and says so in the result, which the
+// summary shows where the progress UI drops stderr.
+func TestInitWarnsAboutSettingsItCannotMerge(t *testing.T) {
+	for _, tc := range []struct{ file, before, want string }{
+		{file: "settings.local.json", before: `{"hooks":"x"}`, want: "could not install hook"},
+		{file: "settings.json", before: `{"permissions":"x"}`, want: "could not install permissions"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			env := pluginTestEnv(t)
+			path := filepath.Join(env.Root, ".claude", tc.file)
+			writeSettingsFile(t, path, tc.before)
+
+			res, err := New().Apply(env, agents.ApplyOpts{})
+			if err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], tc.want) || !strings.Contains(res.Warnings[0], path) {
+				t.Errorf("warnings = %q, want one saying %q about %s", res.Warnings, tc.want, path)
+			}
+			if after, _ := os.ReadFile(path); string(after) != tc.before {
+				t.Errorf("%s was rewritten to %s", path, after)
+			}
+		})
+	}
+}
+
+// TestInstallReportsSettingsItCannotMerge: install stops on user settings
+// whose hooks it cannot merge into, and carries on past permissions it cannot
+// merge into, saying so in the result. Both name the file.
+func TestInstallReportsSettingsItCannotMerge(t *testing.T) {
+	for _, tc := range []struct {
+		before, want string
+		stops        bool
+	}{
+		{before: `{"hooks":"x"}`, want: "global hooks: hooks in", stops: true},
+		{before: `{"permissions":"x"}`, want: "could not install global permissions"},
+	} {
+		t.Run(tc.before, func(t *testing.T) {
+			env := pluginTestEnv(t)
+			env.Mode = agents.ModeGlobal
+			path := userSettingsPath(env.Home)
+			writeSettingsFile(t, path, tc.before)
+
+			res, err := New().Apply(env, agents.ApplyOpts{})
+			got := fmt.Sprint(res.Warnings)
+			if err != nil {
+				got = err.Error()
+			} else if len(res.Warnings) == 1 {
+				got = res.Warnings[0]
+			}
+			if (err != nil) != tc.stops || !strings.HasPrefix(got, tc.want) || !strings.Contains(got, path) {
+				t.Errorf("apply: error %v, warnings %q; want stops %v with %q about %s", err, res.Warnings, tc.stops, tc.want, path)
+			}
+		})
+	}
+}
+
 // TestClaudeCodeProjectModeCreatesCanonicalArtifacts is the
 // acceptance test for the most important adapter. It asserts that
 // a fresh project gets:
@@ -1492,19 +1551,33 @@ func TestInitTeamLeavesUnmergeableSettings(t *testing.T) {
 // the plugin on there, .mcp.json is left to it and the permission rule names
 // its tools, and with the plugin kept off there the run writes both for the
 // MCP server. The runner's local and user settings decide only the local
-// hooks, whether they turn the plugin off or turn one on.
+// hooks, whether they turn the plugin off or turn one on. The run warns, and
+// the dry run with it, when those settings would have this clone load Gortex
+// twice: another gortex plugin next to the team's, or a plugin of the
+// runner's own next to the .mcp.json the run adds, which only that run says.
 func TestInitTeamDryRunMatchesRun(t *testing.T) {
 	const off = `{"enabledPlugins":{"gortex@gortex":false}}`
+	const acmeOn = `{"enabledPlugins":{"gortex@acme":true}}`
 	for _, tc := range []struct {
 		name, user, project, local string
 		team, mcp                  agents.ActionKind
 		hooks                      bool
+		warns                      []string
 	}{
 		{name: "plugin on", team: agents.ActionWouldCreate, mcp: agents.ActionSkip},
 		{name: "off in local settings", local: off, team: agents.ActionWouldCreate, mcp: agents.ActionSkip, hooks: true},
-		{name: "kept off in shared settings", project: off, team: agents.ActionSkip, mcp: agents.ActionWouldCreate, hooks: true},
-		{name: "kept off in shared settings, on in local settings", project: off, local: gortexPluginOn, team: agents.ActionSkip, mcp: agents.ActionWouldCreate},
-		{name: "kept off in shared settings, another on in user settings", user: `{"enabledPlugins":{"gortex@acme":true}}`, project: off, team: agents.ActionSkip, mcp: agents.ActionWouldCreate},
+		{name: "kept off in shared settings", project: off, team: agents.ActionSkip, mcp: agents.ActionWouldCreate, hooks: true,
+			warns: []string{"gortex@gortex to false"}},
+		{name: "kept off in shared settings, on in local settings", project: off, local: gortexPluginOn, team: agents.ActionSkip, mcp: agents.ActionWouldCreate,
+			warns: []string{"gortex@gortex to false", "registered twice on this machine"}},
+		{name: "kept off in shared settings, another on in user settings", user: acmeOn, project: off, team: agents.ActionSkip, mcp: agents.ActionWouldCreate,
+			warns: []string{"gortex@gortex to false", "gortex@acme plugin enabled in your own settings, so Gortex is registered twice on this machine"}},
+		{name: "another on in local settings", local: acmeOn, team: agents.ActionWouldCreate, mcp: agents.ActionSkip,
+			warns: []string{"gortex@acme and gortex@gortex are enabled in this clone, so Claude Code would load"}},
+		{name: "another on in user settings", user: `{"enabledPlugins":{"gortex@internal":true}}`, team: agents.ActionWouldCreate, mcp: agents.ActionSkip,
+			warns: []string{"gortex@gortex and gortex@internal are enabled in this clone"}},
+		{name: "another on in user settings, off in local settings", user: acmeOn, local: `{"enabledPlugins":{"gortex@acme":false}}`, team: agents.ActionWouldCreate, mcp: agents.ActionSkip},
+		{name: "another on in user settings, the team's off in local settings", user: acmeOn, local: off, team: agents.ActionWouldCreate, mcp: agents.ActionSkip},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := teamTestEnv(t)
@@ -1538,9 +1611,22 @@ func TestInitTeamDryRunMatchesRun(t *testing.T) {
 			if _, hooks := planned[local]; hooks != tc.hooks {
 				t.Errorf("dry run plans hooks in %s: %v, want %v", local, hooks, tc.hooks)
 			}
+			if len(res.Warnings) != len(tc.warns) {
+				t.Errorf("dry run warnings = %q, want %d", res.Warnings, len(tc.warns))
+			}
+			for i, want := range tc.warns {
+				if i < len(res.Warnings) && !strings.Contains(res.Warnings[i], want) {
+					t.Errorf("dry run warning %d = %q, want one containing %q", i, res.Warnings[i], want)
+				}
+			}
+			planWarnings := res.Warnings
 
-			if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+			res, err = New().Apply(env, agents.ApplyOpts{})
+			if err != nil {
 				t.Fatalf("apply: %v", err)
+			}
+			if !slices.Equal(res.Warnings, planWarnings) {
+				t.Errorf("the run warned %q, the dry run %q", res.Warnings, planWarnings)
 			}
 			if _, err := os.Stat(mcp); (err == nil) != (tc.mcp == agents.ActionWouldCreate) {
 				t.Errorf("the dry run planned %s for .mcp.json, but the run disagreed: %v", tc.mcp, err)
@@ -1560,6 +1646,17 @@ func TestInitTeamDryRunMatchesRun(t *testing.T) {
 			}
 			if hooks := hasGortexHooks(t, local); hooks != tc.hooks {
 				t.Errorf("hooks in %s: %v, want %v", local, hooks, tc.hooks)
+			}
+
+			// Only the run that adds .mcp.json says it is registered twice.
+			res, err = New().Apply(env, agents.ApplyOpts{})
+			if err != nil {
+				t.Fatalf("second apply: %v", err)
+			}
+			for _, warning := range res.Warnings {
+				if strings.Contains(warning, "registered twice on this machine") {
+					t.Errorf("the second run warned again: %q", warning)
+				}
 			}
 		})
 	}

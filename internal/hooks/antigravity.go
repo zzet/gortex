@@ -311,6 +311,15 @@ func captureAntigravityModelHint(event, cwd, model string) {
 	modelhint.Write(cwd, model, "antigravity")
 }
 
+const (
+	sharedSessionStartMutationSentence  = "Mutate with `edit` or `refactor`."
+	antigravitySessionStartEditGuidance = "Use `refactor` for semantic refactors and prefer single flat `edit(operation:\"file\")` calls over `operation:\"batch\"`; if the host reports an argument error or a mid-stream 400, fall back to native `edit_file`/`write_file` while keeping Gortex for exploration, reads, `change` impact/detect/tests/contract, and `refactor`."
+)
+
+func applyAntigravitySessionStartEditGuidance(briefing string) string {
+	return strings.ReplaceAll(briefing, sharedSessionStartMutationSentence, antigravitySessionStartEditGuidance)
+}
+
 func antigravitySessionStart(in antigravityInput, cwd string) (string, int) {
 	started := time.Now()
 	if clearPayload, err := json.Marshal(localizationTerminalHookInput{
@@ -323,7 +332,7 @@ func antigravitySessionStart(in antigravityInput, cwd string) (string, int) {
 		}
 	}
 
-	ctx := buildSessionStartBriefing(cwd)
+	ctx := applyAntigravitySessionStartEditGuidance(buildSessionStartBriefing(cwd))
 	logHookEffectiveness("SessionStart", ctx != "", daemonReachableFn(), 0, time.Since(started))
 	if strings.TrimSpace(ctx) == "" {
 		return "{}", 0

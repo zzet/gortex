@@ -451,6 +451,7 @@ func buildAnalysisWithoutFatal(store *Store, prefix string) (int64, error) {
 // store the shipped v24 build could have written.
 func downgradeAnalysisTablesToV24(t *testing.T, db *sql.DB) {
 	t.Helper()
+	useTextEdges(t, db)
 	execDDL(t, db, `ALTER TABLE analysis_generations DROP COLUMN view_gen`)
 
 	const legacy = "analysis_active_generation_v24"

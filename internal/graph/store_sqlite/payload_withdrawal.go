@@ -72,15 +72,33 @@ func (s *Store) NewWithdrawalSession(producer string) *WithdrawalSession {
 	return &WithdrawalSession{Store: s, producer: producer, remaining: withdrawalWaitBudget}
 }
 
+// ResetWaitBudget refreshes the bounded admission wait allowance for a resumed
+// turn without altering the durable withdrawal fence state.
+func (d *WithdrawalSession) ResetWaitBudget() {
+	if d == nil {
+		return
+	}
+	d.remaining = withdrawalWaitBudget
+}
+
 // Both waits happen without a transaction or write gate. Spend a single
 // allowance across all slices, not a new timeout for each path or phase.
+//
+// A background build and a commit layer (WithStartupWALWait) wait for the log as
+// long as a startup reconcile does, and none of that comes out of the allowance:
+// half a second is too short to copy most logs that are over the mark, and a
+// refusal throws away everything the build has done, minutes of work.
 func (d *WithdrawalSession) admit(ctx context.Context) error {
-	started := time.Now()
 	if d.CompetingWriteWanted() {
+		started := time.Now()
 		yieldToEditWritersWhile(ctx, d.CompetingWriteWanted, d.remaining)
+		d.remaining = max(0, d.remaining-time.Since(started))
 	}
-	wait := max(0, d.remaining-time.Since(started))
-	err := d.awaitWarmupWAL(ctx, wait)
+	if startupWALWaitOf(ctx) != nil {
+		return d.AwaitWarmupWAL(ctx)
+	}
+	started := time.Now()
+	err := d.awaitWarmupWAL(ctx, d.remaining)
 	d.remaining = max(0, d.remaining-time.Since(started))
 	return err
 }
@@ -136,6 +154,15 @@ func (d *WithdrawalSession) withdrawPayloadSlice(ctx context.Context, w *Payload
 		}
 		next.AddNodes, next.AddEdges = w.AddNodes[n:], w.AddEdges[e:]
 	}
+	if consumed := len(w.Edges) - len(next.Edges); consumed > 0 {
+		clear(w.Edges[:consumed])
+	}
+	if consumed := len(w.AddNodes) - len(next.AddNodes); consumed > 0 {
+		clear(w.AddNodes[:consumed])
+	}
+	if consumed := len(w.AddEdges) - len(next.AddEdges); consumed > 0 {
+		clear(w.AddEdges[:consumed])
+	}
 	*w = next
 	if d.AfterCommit != nil {
 		return d.AfterCommit(s)
@@ -149,9 +176,19 @@ func (d *WithdrawalSession) withdrawRows(ctx context.Context, next *PayloadWithd
 		return err
 	}
 	defer s.writeMu.Unlock()
-	// beginWriteContext checks the catalog's building predicate in this very
-	// transaction, including on re-entry after a foreground writer got a turn.
-	tx, err := s.beginWriteContext(ctx)
+	if err := s.refuseSealedPayloadWrite(); err != nil {
+		return err
+	}
+	conn, release, err := s.activeWriteConnLocked(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	// Own the transaction's lifetime under writeMu so SQLite finishes rollback
+	// synchronously before releasing writeMu or a pinned bulkConn, while
+	// keeping admission, the managed-generation building predicate, and every
+	// statement cancellable on ctx.
+	tx, err := s.beginWriteOnWithLifetimeContext(ctx, context.WithoutCancel(ctx), conn)
 	if err != nil {
 		return err
 	}

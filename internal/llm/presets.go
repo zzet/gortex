@@ -107,6 +107,17 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Fluence Inference (https://inference.fluence.cloud) is an
+	// OpenAI-compatible API; model ids are "vendor/model" (list: GET
+	// /v1/models, no key needed). The default model does not reason, so the
+	// 192-token expand budget goes to the JSON.
+	"fluence": {
+		BaseURL:       "https://api.fluence.cloud/v1",
+		Model:         "openai/gpt-4.1-mini",
+		APIKeyEnv:     "FLUENCE_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// Hopscotch (https://docs.hopscotchlabs.ai/integrations/overview) is an
 	// OpenAI-compatible LLM router; model ids are pinned "provider/model"
 	// (a bare id is rejected; list: GET /v1/models, needs the key).
@@ -168,6 +179,16 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// MartLLM (https://martllm.com/docs/quickstart) is an OpenAI-compatible
+	// gateway; model ids carry a vendor prefix (list: GET /v1/models, no key
+	// needed). Existing UberLLM accounts and keys keep working.
+	"martllm": {
+		BaseURL:       "https://api.martllm.com/v1",
+		Model:         "deepseek/deepseek-v4-flash",
+		APIKeyEnv:     "MARTLLM_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
+	},
 	// Morse (https://trymorse.ai/inference/docs) is a private
 	// OpenAI-compatible API whose catalog includes uncensored open-weight
 	// models; model ids carry a vendor prefix (list: GET /v1/models).
@@ -191,6 +212,16 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:      "prompt",
 		PromptProfile:   "frontier",
 		ReasoningEffort: "none",
+	},
+	// OpenDesign Router (https://router.open-design.ai) is an OpenAI-compatible
+	// multi-model gateway serving Claude, GPT, Gemini, DeepSeek and other models
+	// with bare model ids (list: GET /v1/models, needs the key).
+	"opendesign-router": {
+		BaseURL:       "https://amr-link.open-design.ai/v1",
+		Model:         "deepseek-v4.1-flash",
+		APIKeyEnv:     "OPENDESIGN_ROUTER_API_KEY",
+		SchemaMode:    "json_schema",
+		PromptProfile: "frontier",
 	},
 	// Opper (https://docs.opper.ai) is an EU-hosted OpenAI-compatible
 	// gateway at /v3/compat (no /v1); model ids are bare pool names, and a
@@ -222,6 +253,19 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Scrokroad (https://scrokroad.com/docs/quickstart) serves open-weight
+	// models, including uncensored variants, over the OpenAI Chat
+	// Completions API; model ids are bare (list: GET /v1/models, needs a key).
+	// The default model reasons unless told otherwise and accepts "none",
+	// which leaves the 192-token expand budget for the JSON.
+	"scrokroad": {
+		BaseURL:         "https://api.scrokroad.com/v1",
+		Model:           "deepseek-v4.1-flash-uncensored",
+		APIKeyEnv:       "SCROKROAD_API_KEY",
+		SchemaMode:      "prompt",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
+	},
 	// Standard Compute (https://docs.standardcompute.com) is an
 	// OpenAI-compatible gateway; model ids carry a vendor prefix (list:
 	// GET /v1/models). US endpoint: https://us.stdcmpt.com/v1.
@@ -243,15 +287,6 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:      "json_schema",
 		PromptProfile:   "frontier",
 		ReasoningEffort: "none",
-	},
-	// UberLLM (https://uberllm.dev/docs/quickstart) is an OpenAI-compatible
-	// gateway; model ids carry a vendor prefix (list: GET /v1/models).
-	"uberllm": {
-		BaseURL:       "https://api.uberllm.dev/v1",
-		Model:         "deepseek/deepseek-v4-flash",
-		APIKeyEnv:     "UBERLLM_API_KEY",
-		SchemaMode:    "json_schema",
-		PromptProfile: "frontier",
 	},
 	// WorldRouter (https://router.worldclaw.ai) is an OpenAI-compatible
 	// multi-model gateway; model ids are bare (list: GET /v1/models). The
@@ -313,6 +348,16 @@ func (c Config) withLegacyPresetBlock(name string, cp CustomProvider) CustomProv
 		cp.ReasoningEffort = v
 	}
 	return cp
+}
+
+// RetiredPresetHint returns the upgrade hint for a gateway preset that was
+// removed, or "" for any other name, so a config that still selects it
+// is told what to use instead of only "unknown provider".
+func RetiredPresetHint(name string) string {
+	if strings.EqualFold(strings.TrimSpace(name), "uberllm") {
+		return `the "uberllm" preset was removed: UberLLM is now MartLLM, set llm.provider: martllm and MARTLLM_API_KEY (same key), see docs/upgrade-v0.64.15.md`
+	}
+	return ""
 }
 
 // PresetNames returns the gateway preset names, sorted.

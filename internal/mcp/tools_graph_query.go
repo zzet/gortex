@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"iter"
 	"regexp"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -96,7 +98,7 @@ func (s *Server) handleGraphQuery(ctx context.Context, req mcp.CallToolRequest) 
 		}
 	}
 
-	allowed, filterErr := s.resolveRepoFilter(ctx, req)
+	allowed, _, filterErr := s.resolveRepoFilter(ctx, req)
 	if filterErr != nil {
 		return mcp.NewToolResultError(filterErr.Error()), nil
 	}
@@ -347,6 +349,8 @@ func evalGraphQuery(eng *query.Engine, stages []gqStage, limit int) (*query.SubG
 					}
 				}
 			}
+			// A traverse fans out from the seeds in this order.
+			sort.Slice(working, func(i, j int) bool { return working[i].ID < working[j].ID })
 
 		case gqStageFilter:
 			kept := working[:0]
@@ -387,10 +391,13 @@ func evalGraphQuery(eng *query.Engine, stages []gqStage, limit int) (*query.SubG
 				} else {
 					edges = eng.GetInEdges(src.ID)
 				}
+				edges = slices.DeleteFunc(edges, func(e *graph.Edge) bool { return !kindSet[e.Kind] })
+				// The limit keeps the first nodes reached. Stored order
+				// depends on which files were saved last. Sorted even when
+				// this hop stays under the limit: the order it leaves the
+				// working set in decides what a later hop keeps.
+				query.SortEdgesForPage(edges)
 				for _, e := range edges {
-					if !kindSet[e.Kind] {
-						continue
-					}
 					var targetID string
 					if both {
 						if e.From == src.ID {

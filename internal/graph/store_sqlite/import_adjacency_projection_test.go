@@ -23,6 +23,7 @@ func TestImportAdjacencyProjectionUsesCoveringFileIndexes(t *testing.T) {
 	store := openImportProjectionTestStore(t)
 	rows, err := store.db.Query("EXPLAIN QUERY PLAN "+importAdjacencyProjectionSQL,
 		`["pkg/caller.go"]`, string(graph.EdgeImports), baseViewGeneration,
+		string(graph.EdgeImports), baseViewGeneration,
 		string(graph.EdgeImports), baseViewGeneration)
 	if err != nil {
 		t.Fatal(err)
@@ -65,6 +66,7 @@ func TestImportAdjacencyProjectionHotBranchDrivenByRequestedFiles(t *testing.T) 
 	store := openImportProjectionTestStore(t)
 	plan := explainQueryPlanArgs(t, store, importAdjacencyProjectionSQL,
 		`["pkg/caller.go"]`, string(graph.EdgeImports), baseViewGeneration,
+		string(graph.EdgeImports), baseViewGeneration,
 		string(graph.EdgeImports), baseViewGeneration)
 	joined := strings.Join(plan, "\n")
 
@@ -101,8 +103,8 @@ func TestImportAdjacencyProjectionHotBranchDrivenByRequestedFiles(t *testing.T) 
 	if requested >= edgeProbe || edgeProbe >= sourceLookup {
 		t.Fatalf("hot branch join order is not requested -> edges -> source:\n%s", joined)
 	}
-	if edge := hot[edgeProbe]; !strings.Contains(edge, "edges_by_file") || !strings.Contains(edge, "file_path=?") {
-		t.Fatalf("edges are not probed through edges_by_file on file_path:\n%s", joined)
+	if edge := hot[edgeProbe]; !strings.Contains(edge, "edges_by_file") || !strings.Contains(edge, "file_key=?") {
+		t.Fatalf("edges are not probed through edges_by_file on file_key:\n%s", joined)
 	}
 	// Any index that seeks on id is a point lookup (the primary key, or a
 	// covering nodes_by_file / nodes_by_generation probe that carries id);
@@ -112,27 +114,30 @@ func TestImportAdjacencyProjectionHotBranchDrivenByRequestedFiles(t *testing.T) 
 	}
 }
 
-// The malformed-provenance sentinel must probe edges_by_from per node of the
-// requested file, never range over the generation prefix of edges_by_from.
-// The latter reads every edge of the generation once per requested file.
-func TestImportAdjacencyProjectionSentinelProbesEdgesPerNode(t *testing.T) {
+// The sentinels must probe the requested file's own node. Ranging over the
+// generation prefix of edges_by_from reads every edge of the generation once
+// per requested file, and probing each node of the file reads the index entries
+// of all the file's edges.
+func TestImportAdjacencyProjectionSentinelProbesOnlyTheFileNode(t *testing.T) {
 	store := openImportProjectionTestStore(t)
 	plan := explainQueryPlanArgs(t, store, importAdjacencyProjectionSQL,
 		`["pkg/caller.go"]`, string(graph.EdgeImports), baseViewGeneration,
+		string(graph.EdgeImports), baseViewGeneration,
 		string(graph.EdgeImports), baseViewGeneration)
-	var sawSentinelProbe bool
+	probes := 0
 	for _, line := range plan {
-		if !strings.Contains(line, "edges_by_from") {
-			continue
+		if strings.Contains(line, "edges_by_from") {
+			probes++
+			if !strings.Contains(line, "from_key=? AND kind=?") {
+				t.Fatalf("edges_by_from is not probed for one source and kind:\n%s", strings.Join(plan, "\n"))
+			}
 		}
-		if !strings.Contains(line, "from_id=?") {
-			t.Fatalf("edges_by_from is searched without from_id (a generation-wide range):\n%s",
-				strings.Join(plan, "\n"))
+		if strings.Contains(line, " source ") && !strings.Contains(line, "id=?") {
+			t.Fatalf("the projection lists the nodes of a file:\n%s", strings.Join(plan, "\n"))
 		}
-		sawSentinelProbe = true
 	}
-	if !sawSentinelProbe {
-		t.Fatalf("query plan never probes edges_by_from:\n%s", strings.Join(plan, "\n"))
+	if probes != 1 {
+		t.Fatalf("edges_by_from probed in %d places, want 1:\n%s", probes, strings.Join(plan, "\n"))
 	}
 }
 
@@ -197,22 +202,25 @@ func TestImportAdjacencyProjectionRejectsMalformedProvenance(t *testing.T) {
 		}
 	})
 
+	const callerPath = "pkg/caller.go"
+	file := &graph.Node{ID: callerPath, Kind: graph.KindFile, Name: "caller.go", FilePath: callerPath}
+	symbol := &graph.Node{ID: callerPath + "::Caller", Kind: graph.KindFunction, Name: "Caller", FilePath: callerPath}
 	for _, tc := range []struct {
 		name     string
+		source   *graph.Node
 		edgePath string
 	}{
-		{name: "blank edge path", edgePath: ""},
-		{name: "mismatched edge path", edgePath: "other/caller.go"},
+		{name: "blank edge path", source: symbol, edgePath: ""},
+		{name: "blank edge path of the file node", source: file, edgePath: ""},
+		{name: "mismatched edge path", source: file, edgePath: "other/caller.go"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := openImportProjectionTestStore(t)
-			const callerPath = "pkg/caller.go"
-			const callerID = "pkg/caller.go::Caller"
 			store.AddBatch([]*graph.Node{
-				{ID: callerID, Kind: graph.KindFunction, Name: "Caller", FilePath: callerPath},
+				tc.source,
 				{ID: "dep/target.go", Kind: graph.KindFile, Name: "target.go", FilePath: "dep/target.go"},
 			}, []*graph.Edge{{
-				From: callerID, To: "dep/target.go", Kind: graph.EdgeImports, FilePath: tc.edgePath,
+				From: tc.source.ID, To: "dep/target.go", Kind: graph.EdgeImports, FilePath: tc.edgePath,
 			}})
 			if got, complete := store.ProjectImportAdjacency([]string{callerPath}); complete || got != nil {
 				t.Fatalf("projection = %v, complete=%v; want nil/false", got, complete)

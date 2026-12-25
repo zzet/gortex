@@ -16,19 +16,19 @@ func TestResolverScopedProjectionProductionQueriesUseRepoKindIndex(t *testing.T)
 		planClause string
 	}{
 		{
-			name: "high water", query: resolverScopedProjectionQueryForGeneration(resolverScopedProjectionHighWaterQuery, baseViewGeneration, graph.KindFile),
+			name: "high water", query: resolverScopedProjectionHighWaterQuery,
 			args:       []any{"repo", graph.KindFile, baseViewGeneration},
 			planClause: "nodes_by_repo_kind",
 		},
 		{
-			name: "first page", query: resolverScopedProjectionQueryForGeneration(resolverScopedProjectionPageQuery("id, file_path, repo_prefix, workspace_id", false), baseViewGeneration, graph.KindFile),
+			name: "first page", query: resolverScopedProjectionPageQuery("id, file_path, repo_prefix, workspace_id", false),
 			args:       []any{"repo", graph.KindFile, "repo::z", baseViewGeneration, resolverProjectionPageSize},
-			planClause: "SEARCH nodes USING INDEX nodes_by_repo_kind (repo_prefix=? AND kind=? AND id<?)",
+			planClause: "SEARCH nodes USING INDEX nodes_by_repo_kind (repo_prefix=? AND kind=? AND view_gen=? AND id<?)",
 		},
 		{
-			name: "next page", query: resolverScopedProjectionQueryForGeneration(resolverScopedProjectionPageQuery("id, file_path, repo_prefix, workspace_id", true), baseViewGeneration, graph.KindFile),
+			name: "next page", query: resolverScopedProjectionPageQuery("id, file_path, repo_prefix, workspace_id", true),
 			args:       []any{"repo", graph.KindFile, "repo::a", "repo::z", baseViewGeneration, resolverProjectionPageSize},
-			planClause: "SEARCH nodes USING INDEX nodes_by_repo_kind (repo_prefix=? AND kind=? AND id>? AND id<?)",
+			planClause: "SEARCH nodes USING INDEX nodes_by_repo_kind (repo_prefix=? AND kind=? AND view_gen=? AND id>? AND id<?)",
 		},
 	}
 

@@ -3,6 +3,8 @@ package indexer
 import (
 	"context"
 	"errors"
+	"fmt"
+	"iter"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -502,7 +504,10 @@ func (mi *MultiIndexer) RunGlobalResolveContext(ctx context.Context) error {
 // watchers may have started. master reruns the whole-graph master resolve
 // (RunPreEnrichResolve) ahead of the cross-repo pass; the cross-repo pass
 // alone does not replace it, because its same-repo tier matches by name only.
-// Without master it reruns the whole-graph cross-repo catch-up.
+// Without master it reruns the whole-graph cross-repo catch-up. Either way the
+// derived links follow (implements, overrides, tests, capabilities and so on):
+// the startup derived them from the references that were bound by then. A write
+// the store refuses anywhere in this fails the retry.
 //
 // It holds the batch transition gate's write side and the reachability
 // topology writer for the complete pass, as EndBatch does, so every watcher,
@@ -523,19 +528,40 @@ func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) er
 	}
 	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
 	defer finishTopologyMutation(true)
-	if !master {
-		return mi.runCrossRepoResolveContext(ctx, true)
-	}
-	// The gate's write side is held here, so the go.mod drain inside takes
-	// repository lanes only (goModGateHeld): batch admission would wait on
-	// this hold.
-	if err := mi.runPreEnrichResolve(ctx, nil, nil, goModGateHeld); err != nil {
+	refusedBefore := refusedRebinds(mi.graph)
+	if master {
+		// The gate's write side is held here, so the go.mod drain inside takes
+		// repository lanes only (goModGateHeld): batch admission would wait on
+		// this hold.
+		if err := mi.runPreEnrichResolve(ctx, nil, nil, goModGateHeld); err != nil {
+			return err
+		}
+		// RunPreEnrichResolve's cross-repo pass leaves contract bridges to the
+		// later global pass, which a startup retry does not run.
+		mi.ReconcileContractEdges()
+	} else if err := mi.runCrossRepoResolveContext(ctx, true); err != nil {
 		return err
 	}
-	// RunPreEnrichResolve's cross-repo pass leaves contract bridges to the
-	// later global pass, which a startup retry does not run.
-	mi.ReconcileContractEdges()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	mi.runGlobalGraphPassesTopologyHeld(ctx, nil, false)
+	// Those passes do not report a refused write themselves.
+	if refusedRebinds(mi.graph) != refusedBefore {
+		return fmt.Errorf("derive links after the startup resolve: %w", resolver.ErrReindexWriteRefused)
+	}
 	return ctx.Err()
+}
+
+// refusedRebinds samples how many rebind batches the store dropped so far
+// (store_sqlite.Store.RefusedRebinds); a store without that count drops none. The
+// store counts for all its writers, so a step that compares two samples also
+// repeats or fails for a write that another one lost meanwhile.
+func refusedRebinds(g graph.Store) int64 {
+	if counter, ok := g.(interface{ RefusedRebinds() int64 }); ok {
+		return counter.RefusedRebinds()
+	}
+	return 0
 }
 
 // SetResolveRecoveredRepoHookForTest installs a hook on mi that fires inside
@@ -961,6 +987,97 @@ func (mi *MultiIndexer) resolveIncomingGoModulesTracked(repo string) (bool, erro
 	return changed, nil
 }
 
+// resolveReplacedReferences binds the links other repositories keep into repo
+// that were parked while its rows were replaced or while it was untracked. The
+// scan reads the unresolved rows that carry the parking mark.
+func (mi *MultiIndexer) resolveReplacedReferences(ctx context.Context, repo string) (changed bool, err error) {
+	if mi.graph == nil {
+		return false, nil
+	}
+	cr := mi.newCrossRepoResolver()
+	var page []*graph.Edge
+	flush := func() error {
+		stats := cr.ResolveReplacedReferences(page)
+		changed = changed || stats.Resolved > 0
+		page = page[:0]
+		if stats.WriteRefused {
+			return resolver.ErrReindexWriteRefused
+		}
+		return nil
+	}
+	for edge, err := range unresolvedEdgesWithMeta(ctx, mi.graph, graph.ReplacedTargetMeta) {
+		if err != nil {
+			return changed, err
+		}
+		if target, _ := graph.ReplacedTarget(edge); graph.RepoPrefixOfID(target) != repo {
+			continue
+		}
+		if page = append(page, edge); len(page) == 2048 {
+			if err := flush(); err != nil {
+				return changed, err
+			}
+		}
+	}
+	return changed, flush()
+}
+
+// rebindAfterFailedReplacement puts back the parked links into idx's repository
+// whose target survived a replacement that failed with cause. The others wait
+// for the next rebuild. It returns cause with any error of its own.
+func (idx *Indexer) rebindAfterFailedReplacement(cause error) error {
+	mi := idx.repositoryMutationOwner
+	if mi == nil {
+		return cause
+	}
+	_, err := mi.resolveReplacedReferences(context.Background(), idx.repoPrefix)
+	_, goErr := mi.resolveIncomingGoModulesTracked(idx.repoPrefix)
+	return errors.Join(cause, err, goErr)
+}
+
+// unresolvedEdgesWithMeta streams the unresolved edges whose metadata holds
+// key. An error ends the stream.
+func unresolvedEdgesWithMeta(ctx context.Context, store graph.Store, key string) iter.Seq2[*graph.Edge, error] {
+	return func(yield func(*graph.Edge, error) bool) {
+		has := func(e *graph.Edge) bool { return e != nil && e.Meta != nil && e.Meta[key] != nil }
+		pager, ok := store.(graph.UnresolvedEdgePager)
+		if !ok {
+			for e := range store.EdgesWithUnresolvedTarget() {
+				if err := ctx.Err(); err != nil {
+					yield(nil, err)
+					return
+				}
+				if has(e) && !yield(e, nil) {
+					return
+				}
+			}
+			return
+		}
+		scan, err := pager.BeginUnresolvedEdgeScan(ctx)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		scan.MetaContains = key
+		var afterID int64
+		for {
+			page, err := pager.ReadUnresolvedEdgePage(ctx, scan, afterID, 2048, 16<<20)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			for _, e := range page.Edges {
+				if has(e) && !yield(e, nil) {
+					return
+				}
+			}
+			if page.Exhausted || page.NextID <= afterID {
+				return
+			}
+			afterID = page.NextID
+		}
+	}
+}
+
 // postPublishGoModules keeps every full-index caller on the same module tail.
 // New providers need the revision sweep; re-indexes probe their definitions.
 func (mi *MultiIndexer) postPublishGoModules(ctx context.Context, idx *Indexer, newProvider bool) error {
@@ -975,6 +1092,11 @@ func (mi *MultiIndexer) postPublishGoModulesTracked(ctx context.Context, idx *In
 	}
 	if idx.deferResolve.Load() {
 		return changed, nil // the batch's shared pass owns resolution
+	}
+	replacedChanged, err := mi.resolveReplacedReferences(ctx, idx.repoPrefix)
+	changed = changed || replacedChanged
+	if err != nil {
+		return changed, err
 	}
 	incomingChanged, err := mi.resolveIncomingGoModulesTracked(idx.repoPrefix)
 	if incomingChanged {

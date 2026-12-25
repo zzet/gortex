@@ -1474,7 +1474,9 @@ func localizationRecoveryRejectedResult(completion localizationCompletion, facad
 // request may cross it, and the caller must say so explicitly. Localize stages
 // its returned completion; task and explicit direct-read boundaries stage
 // inactive navigation. The old contract remains live until finishLocalize
-// commits the successful replacement.
+// commits the successful replacement. An explicit task continuation crosses
+// that boundary only from answer_ready; with no active contract it is an
+// ordinary task call.
 func (s *localizationTerminalState) beginLocalize(task string, newUserTask bool) (uint64, *mcpgo.CallToolResult) {
 	return s.beginLocalizationBoundary(task, newUserTask, false)
 }
@@ -1492,12 +1494,20 @@ func (s *localizationTerminalState) beginLocalizationBoundary(task string, newUs
 	if s.reservation != nil {
 		return 0, localizationInProgressResult()
 	}
-	if continuation && s.state != localizationStateAnswerReady {
-		return 0, NewStructuredErrorResult(StructuredError{
-			ErrorCode: ErrCodeInvalidArgument,
-			Message:   "options.continue_task requires an answer_ready localization in this session",
-			Data:      map[string]any{"field": "options.continue_task"},
-		})
+	if continuation {
+		switch s.state {
+		case localizationStateAnswerReady:
+			// Cross the terminal contract below through a reservation.
+		case localizationStateInactive:
+			// No localization contract is active: the option is an ordinary task call.
+			return 0, nil
+		default:
+			return 0, NewStructuredErrorResult(StructuredError{
+				ErrorCode: ErrCodeInvalidArgument,
+				Message:   "options.continue_task is valid only after answer_ready or when no localization contract is active; follow completion.required_action",
+				Data:      map[string]any{"field": "options.continue_task"},
+			})
+		}
 	}
 	if s.state != localizationStateInactive && !newUserTask && !continuation {
 		completion := s.completionLocked()
@@ -1590,16 +1600,21 @@ func (s *localizationTerminalState) deferNewUserBoundary(task string) {
 	s.commitLocalizationLocked(newLocalizationOpenCompletion(), fingerprint)
 }
 
+// The holder keeps its reservation until its handler returns, so only a fixed retry hint is possible.
+const localizationInProgressRetryAfterSeconds = 5
+
 func localizationInProgressResult() *mcpgo.CallToolResult {
 	return NewStructuredErrorResult(StructuredError{
 		ErrorCode: ErrCodeLocalizationComplete,
-		Message:   "a localization request is already in progress for this session",
+		Message:   fmt.Sprintf("a localization request is already in progress for this session; retry after %ds", localizationInProgressRetryAfterSeconds),
+		Retriable: true,
 		Data: map[string]any{
 			"completion": map[string]any{
 				"state": "localization_in_progress", "scope": "localization",
 				"required_action": "wait", "allowed_tool_calls": 0,
-				"contract_version": localizationTerminalContractV2,
-				"enforceable":      false,
+				"contract_version":    localizationTerminalContractV2,
+				"enforceable":         false,
+				"retry_after_seconds": localizationInProgressRetryAfterSeconds,
 			},
 			"facade": "explore", "operation": "localize",
 		},

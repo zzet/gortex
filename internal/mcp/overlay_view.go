@@ -159,6 +159,14 @@ func OverlayViewFromContext(ctx context.Context) *graph.OverlaidView {
 // the helper is cheap but the indirection still matters at million-
 // edge scales.
 func (s *Server) readerFor(ctx context.Context) graph.Reader {
+	reader := s.unboundReaderFor(ctx)
+	if graph.CancellableScansRequested(ctx) {
+		return graph.BindReadContext(reader, ctx)
+	}
+	return reader
+}
+
+func (s *Server) unboundReaderFor(ctx context.Context) graph.Reader {
 	if status := contractConsumerStatusFromContext(ctx); status != nil && status.navigate {
 		if reader, err := contractAnalysisFromContext(ctx).composedReader(ctx, s.requestBaseReader(ctx)); err == nil {
 			return reader
@@ -602,34 +610,28 @@ func (s *Server) resolveOverlayAbsPath(p string) (string, error) {
 	return "", nil
 }
 
-// resolveOverlayRequestAbsPath is resolveOverlayAbsPath placed in the checkout
-// this request reads. Every registered indexer root is the repository's
-// canonical checkout, so the legacy resolver always lands in it — which is the
-// wrong tree, and the wrong bytes, for a request routed to a worktree view.
-//
-// Returns ("", nil) exactly where resolveOverlayAbsPath does, and the legacy
-// answer unchanged for every request that is not routed to a working copy.
+// Resolve the same aliases as file operations. Only a foreign tracked prefix
+// still needs the ordinary overlay resolver in a routed working copy.
 func (s *Server) resolveOverlayRequestAbsPath(ctx context.Context, p string) (string, error) {
+	view := requestViewPathRoot(ctx)
+	if p == "" || view.root == "" || requestReadsCommittedTree(ctx) {
+		return s.resolveOverlayAbsPath(p)
+	}
+	if !filepath.IsAbs(p) {
+		abs, _, foreign, err := s.resolveViewRelativePath(ctx, view, p)
+		if err != nil {
+			return "", err
+		}
+		if foreign == "" {
+			return abs, s.guardViewPathConfinement(ctx, abs)
+		}
+		p = foreign
+	}
 	abs, err := s.resolveOverlayAbsPath(p)
 	if err != nil || abs == "" {
 		return abs, err
 	}
-	return s.overlayRequestAbsPath(ctx, abs), nil
-}
-
-// overlayRequestAbsPath moves one already-resolved absolute path into the view's
-// working copy. A path that is already inside it, a request with no working copy
-// of its own, and a repository the view does not serve are all identity.
-func (s *Server) overlayRequestAbsPath(ctx context.Context, abs string) string {
-	view := requestViewPathRoot(ctx)
-	if view.root == "" || abs == "" || view.contains(abs) {
-		return abs
-	}
-	owner := s.pickIndexerForPath(abs)
-	if owner == nil || !view.serves(owner.RepoPrefix()) {
-		return abs
-	}
-	return view.rooted(abs, owner.RootPath())
+	return abs, s.guardViewPathConfinement(ctx, abs)
 }
 
 // overlayOwnerAbsPath is the inverse: an editor that has the routed worktree
@@ -704,15 +706,8 @@ func (s *Server) resolveOverlayGraphPath(p, absPath string) string {
 // registered MultiIndexer root, so the legacy owner lookup cannot derive this
 // identity from the absolute path alone.
 func (s *Server) resolveOverlayGraphPathForRequest(ctx context.Context, p, absPath string) string {
-	view := requestViewPathRoot(ctx)
-	if view.root != "" && view.contains(absPath) {
-		if rel, ok := relativeWithinRoot(view.root, absPath); ok {
-			rel = filepath.ToSlash(rel)
-			if view.repoPrefix != "" {
-				return path.Join(view.repoPrefix, rel)
-			}
-			return rel
-		}
+	if rel, ok := requestViewPathRoot(ctx).graphPath(absPath); ok {
+		return rel
 	}
 	return s.resolveOverlayGraphPath(p, absPath)
 }
@@ -1465,22 +1460,8 @@ func (s *Server) overlayContentFor(ctx context.Context, absPath string) (string,
 	if s == nil || ctx == nil {
 		return "", false
 	}
-	snapshot, ok := overlayRequestSnapshotFromContext(ctx)
-	if !ok || snapshot == nil || !snapshot.canonical {
-		return "", false
-	}
-	cleanedAbs := filepath.Clean(absPath)
-	for _, ov := range snapshot.files {
-		if ov.Deleted {
-			continue
-		}
-		ovAbs, _ := s.resolveOverlayRequestAbsPath(ctx, ov.Path)
-		if ovAbs == "" {
-			continue
-		}
-		if filepath.Clean(ovAbs) == cleanedAbs {
-			return ov.Content, true
-		}
+	if file := s.requestOverlayFile(ctx, absPath); file != nil && !file.Deleted {
+		return file.Content, true
 	}
 	return "", false
 }

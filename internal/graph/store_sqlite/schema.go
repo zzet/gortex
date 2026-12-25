@@ -3,140 +3,9 @@ package store_sqlite
 import (
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 )
-
-// isUnresolvedColumnDDL is the edges.is_unresolved generated column: a
-// VIRTUAL, indexed boolean mirroring graph.IsUnresolvedTarget's two shapes
-// (the bare `unresolved::Name` prefix and the multi-repo COPY-rewrite
-// `<repoPrefix>::unresolved::Name` infix), computed by SQLite itself from
-// to_id — no Go call site has to remember to keep it in sync. VIRTUAL, not
-// STORED: SQLite refuses `ALTER TABLE ADD COLUMN ... STORED` on a non-empty
-// table ("cannot add a STORED column"), which every real installed store is.
-// VIRTUAL has no such restriction and is just as fast here — the read path
-// always goes through the index below, and an index always stores its own
-// materialised key values regardless of whether the underlying column is
-// virtual or stored. Added via ensureEdgeColumns (ALTER TABLE) rather than
-// baked into schemaSQL's CREATE TABLE so one code path handles both a fresh
-// DB (column missing right after CREATE TABLE) and an existing one (column
-// missing from before this was introduced) identically — see
-// ensureNodeColumns for the same pattern on the nodes table.
-//
-// Measured on a real 26-repo store (2.57M edges, 847,684 unresolved, ~33%
-// selectivity): replacing the OR'd `to_id` range/LIKE query with
-// `is_unresolved = 1` cut EdgesWithUnresolvedTarget from 7.96s to 2.95s
-// (2.7x). The prior approach of splitting the OR into two to_id-based
-// queries (one indexed range, one LIKE) was WORSE (13.49s) despite a
-// better-looking EXPLAIN QUERY PLAN: at ~33% selectivity the to_id index's
-// matching rows are ordered by string value, so the mandatory per-row
-// bookmark lookup back into the main table is effectively random I/O. The
-// boolean column's matching rows are all rowid-tie-broken (identical index
-// key), so its bookmark lookups land in ascending rowid order — sequential,
-// not random. Same "SEARCH ... USING INDEX" in EXPLAIN QUERY PLAN either way;
-// only real measurement told them apart.
-const isUnresolvedColumnDDL = `is_unresolved INTEGER GENERATED ALWAYS AS (
-    CASE WHEN (to_id >= 'unresolved::' AND to_id < 'unresolved:;') OR to_id LIKE '%::unresolved::%' THEN 1 ELSE 0 END
-) VIRTUAL`
-
-// memberReceiver* are virtual projections of the final `<file>::<type>`
-// segment carried by a Go member_of edge target. rtrim(X, replace(X, ':',
-// ”)) stops at X's final colon, which gives the final `::` delimiter without
-// a reverse() user function. All graph IDs use colons only as `::`
-// separators, so the two substrings exactly mirror strings.LastIndex(to,
-// "::") in the resolver fallback while remaining indexable by SQLite.
-const (
-	memberReceiverPrefixExpr = `rtrim(to_id, replace(to_id, ':', ''))`
-	memberReceiverFileExpr   = `substr(to_id, 1, length(` + memberReceiverPrefixExpr + `) - 2)`
-	memberReceiverNameExpr   = `substr(to_id, length(` + memberReceiverPrefixExpr + `) + 1)`
-
-	memberReceiverColumnDDL = `member_receiver TEXT GENERATED ALWAYS AS (
-    CASE WHEN kind = 'member_of' AND instr(to_id, '::') > 1
-              AND ` + memberReceiverNameExpr + ` <> ''
-         THEN ` + memberReceiverNameExpr + ` ELSE NULL END
-) VIRTUAL`
-
-	// filepath.Dir for normalized graph paths, expressed with built-in SQLite
-	// string functions so it can back an index on existing databases without
-	// materializing or backfilling another copy of the value. The file
-	// segment is separator-normalized like fileDirColumnDDL so the rebind
-	// join's two sides agree on native-separator stores; changing the
-	// expression needs a schemaMigrations entry, like file_dir.
-	memberReceiverNormFileExpr = `replace(` + memberReceiverFileExpr + `, '\', '/')`
-
-	memberReceiverDirColumnDDL = `member_receiver_dir TEXT GENERATED ALWAYS AS (
-    CASE WHEN kind <> 'member_of' OR instr(to_id, '::') <= 1
-              OR ` + memberReceiverNameExpr + ` = '' THEN NULL
-         WHEN instr(` + memberReceiverNormFileExpr + `, '/') = 0 THEN '.'
-         WHEN rtrim(rtrim(` + memberReceiverNormFileExpr + `,
-                         replace(` + memberReceiverNormFileExpr + `, '/', '')), '/') = '' THEN '/'
-         ELSE rtrim(rtrim(` + memberReceiverNormFileExpr + `,
-                         replace(` + memberReceiverNormFileExpr + `, '/', '')), '/') END
-) VIRTUAL`
-)
-
-// edgeGeneratedColumns is the set of edges.* generated columns ensureEdgeColumns
-// adds to a table created before they existed — which, since none of them are
-// in schemaSQL's CREATE TABLE, includes a freshly created table too.
-// fromRepoColumnDDL mirrors graph.RepoPrefixOfID exactly: the substring
-// before the first '/' when that slash is past position 1, else ” (bare
-// unresolved sentinels and single-repo-mode ids). Same rationale as
-// isUnresolvedColumnDDL: computed by SQLite from from_id, no Go call site
-// can forget to keep it in sync, and the scoped resolver pushdown can test
-// repo membership as a plain column. Parity is asserted against the Go
-// helper by TestEdgeScopeColumnsMirrorGoHelpers.
-const fromRepoColumnDDL = `from_repo TEXT GENERATED ALWAYS AS (
-    CASE WHEN instr(from_id, '/') > 1 THEN substr(from_id, 1, instr(from_id, '/') - 1) ELSE '' END
-) VIRTUAL`
-
-// toRepoUnresolvedColumnDDL mirrors graph.UnresolvedRepoPrefix exactly for
-// the shapes the pending scan can see (is_unresolved = 1 guarantees one of
-// the two unresolved encodings): ” for the bare `unresolved::` prefix form,
-// the leading `<repo>` for the `<repo>::unresolved::` infix form, NULL for
-// anything else. NULL is deliberately fail-open — a consumer predicate must
-// treat it as "load the row and let the Go filter decide".
-const toRepoUnresolvedColumnDDL = `to_repo_unresolved TEXT GENERATED ALWAYS AS (
-    CASE WHEN to_id >= 'unresolved::' AND to_id < 'unresolved:;' THEN ''
-         WHEN instr(to_id, '::unresolved::') > 1 THEN substr(to_id, 1, instr(to_id, '::unresolved::') - 1)
-         ELSE NULL END
-) VIRTUAL`
-
-var edgeGeneratedColumns = []struct {
-	name string
-	ddl  string
-}{
-	{"is_unresolved", isUnresolvedColumnDDL},
-	{"member_receiver", memberReceiverColumnDDL},
-	{"member_receiver_dir", memberReceiverDirColumnDDL},
-	{"from_repo", fromRepoColumnDDL},
-	{"to_repo_unresolved", toRepoUnresolvedColumnDDL},
-}
-
-// edgePromotedColumns lifts the resolver's resolve_terminal /
-// resolve_terminal_reason keys and semantic_source provenance out of Meta
-// into nullable columns — the edge-side sibling of promotedMetaColumns on
-// nodes (see meta_json.go's "promoted edge columns" section for
-// extractPromotedEdgeMeta/restorePromotedEdgeMeta and why a
-// json_extract-derived generated column was tried first and abandoned:
-// encodeMeta's common case is a custom flat binary codec, not JSON, so
-// json_extract/json_valid against a real store's meta blobs evaluates to
-// NULL for effectively every row). Plain (non-generated) columns, so they
-// share ensureEdgeColumns' table_xinfo scan but are ordinary ALTER TABLE ADD
-// COLUMN statements, not GENERATED ALWAYS AS expressions.
-//
-// Exists to let a future bulk classification query (replacing per-edge
-// Go-side classifyTerminal calls in reconcileTerminalStamps) read the
-// CURRENT terminal state as a plain indexed column instead of decoding
-// Meta, and compare it against a freshly computed value to find only the
-// edges whose state actually changed — reconcileTerminalStamps measured
-// only ~1% of examined edges (9,599 of 833,828) ever change state.
-var edgePromotedColumns = []struct {
-	name string
-	ddl  string
-}{
-	{"resolve_terminal", "resolve_terminal INTEGER"},
-	{"resolve_terminal_reason", "resolve_terminal_reason TEXT"},
-	{"semantic_source", "semantic_source TEXT"},
-}
 
 // schemaColumnDB is the write surface the column-reconciling helpers need. It
 // is satisfied by both *sql.DB (Open) and *sql.Tx (a migration step rebuilding
@@ -145,62 +14,6 @@ var edgePromotedColumns = []struct {
 type schemaColumnDB interface {
 	Query(query string, args ...any) (*sql.Rows, error)
 	Exec(query string, args ...any) (sql.Result, error)
-}
-
-// ensureEdgeColumns adds edgeGeneratedColumns + edgePromotedColumns to an
-// edges-shaped table created before they existed. Mirrors ensureNodeColumns'
-// PRAGMA + conditional ALTER pattern, but queries table_xinfo rather than
-// table_info: table_info silently OMITS generated columns from its result
-// set (verified against the pinned modernc.org/sqlite driver — a reopened
-// store's is_unresolved column is invisible to table_info, so the existence
-// check always came back false and every reopen re-ran the ALTER, failing
-// with "duplicate column name"). table_xinfo lists every column, generated
-// ones included, with an extra hidden column table_info doesn't have — and
-// works identically for the plain promoted columns too, so one scan serves
-// both lists.
-//
-// table is a parameter because the v16 rebuild reconciles the replacement
-// table before the rows are copied into it, under its temporary name.
-func ensureEdgeColumns(db schemaColumnDB, table string) error {
-	rows, err := db.Query(`PRAGMA table_xinfo(` + table + `)`)
-	if err != nil {
-		return err
-	}
-	existing := make(map[string]bool)
-	for rows.Next() {
-		var (
-			cid, notnull, pk, hidden int
-			name, ctype              string
-			dflt                     sql.NullString
-		)
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk, &hidden); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		existing[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	_ = rows.Close()
-	for _, c := range edgeGeneratedColumns {
-		if existing[c.name] {
-			continue
-		}
-		if _, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + c.ddl); err != nil {
-			return err
-		}
-	}
-	for _, c := range edgePromotedColumns {
-		if existing[c.name] {
-			continue
-		}
-		if _, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + c.ddl); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // isStubColumnDDL is nodes.is_stub: a VIRTUAL generated column mirroring
@@ -891,30 +704,36 @@ const nodesTableBody = ` (
     data_class    TEXT,
     clone_sig     TEXT,
     meta          BLOB,
-    PRIMARY KEY (id, view_gen)
+    PRIMARY KEY (view_gen, id)
 ) WITHOUT ROWID`
 
-// edgesTableBody is the same arrangement for edges. The synthetic AUTOINCREMENT
-// primary key is unchanged — it names a physical row, not a logical edge — and
-// the logical dedup key gains view_gen, again as its last column, so the same
-// edge may exist once per generation while a five-column identity probe still
-// seeks the key's prefix. The promoted and generated columns are added by
-// ensureEdgeColumns.
+// edgesTableBody stores one row per logical edge and generation. Node ids and
+// the recording file are keys into symbol_ids and edge_paths; see
+// edge_dictionary.go. The synthetic AUTOINCREMENT primary key names a physical
+// row, not a logical edge: the logical key is the unique index
+// edges_by_from_line_kind, which leads with the generation, so the same edge may
+// exist once per generation and one generation's keys are adjacent.
+//
+// is_unresolved is graph.IsUnresolvedTarget of the target's text. An index on
+// edges cannot look into the dictionary, so every write of to_key sets it.
 const edgesTableBody = ` (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    from_id          TEXT NOT NULL,
-    to_id            TEXT NOT NULL,
-    kind             TEXT NOT NULL,
-    file_path        TEXT NOT NULL DEFAULT '',
-    line             INTEGER NOT NULL DEFAULT 0,
-    confidence       REAL NOT NULL DEFAULT 1.0,
-    confidence_label TEXT NOT NULL DEFAULT '',
-    origin           TEXT NOT NULL DEFAULT '',
-    tier             TEXT NOT NULL DEFAULT '',
-    cross_repo       INTEGER NOT NULL DEFAULT 0,
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
     ` + edgeViewGenColumnDDL + `,
-    meta             BLOB,
-    UNIQUE(from_id, to_id, kind, file_path, line, view_gen)
+    from_key                INTEGER NOT NULL,
+    to_key                  INTEGER NOT NULL,
+    kind                    TEXT NOT NULL,
+    file_key                INTEGER NOT NULL DEFAULT 0,
+    line                    INTEGER NOT NULL DEFAULT 0,
+    confidence              REAL NOT NULL DEFAULT 1.0,
+    confidence_label        TEXT NOT NULL DEFAULT '',
+    origin                  TEXT NOT NULL DEFAULT '',
+    tier                    TEXT NOT NULL DEFAULT '',
+    cross_repo              INTEGER NOT NULL DEFAULT 0,
+    is_unresolved           INTEGER NOT NULL DEFAULT 0,
+    resolve_terminal        INTEGER,
+    resolve_terminal_reason TEXT,
+    semantic_source         TEXT,
+    meta                    BLOB
 )`
 
 // nodesByQualIndexSQL backs GetNodeByQualName. Qualified names are
@@ -925,12 +744,33 @@ const edgesTableBody = ` (
 // reach it through INDEXED BY and must fail closed rather than scan the table.
 const nodesByQualIndexSQL = `CREATE INDEX IF NOT EXISTS nodes_by_qual ON nodes(qual_name) WHERE qual_name <> ''`
 
-// edgesExternalIndexSQL is a partial index over exactly the external-call
-// terminals, so ExternalCallCandidateEdges scans a tiny index instead of the
-// full edges table. Built from the shared predicate const so the index WHERE
-// and the query WHERE stay byte-identical — SQLite only uses a partial index
-// when the query's WHERE matches the index's.
-const edgesExternalIndexSQL = `CREATE INDEX IF NOT EXISTS edges_external ON edges(kind) WHERE ` + externalCallTargetPredicate
+// symbolIndexes are the indexes of symbol_ids. A bulk load keeps them: they are
+// sparse, and the table has a row per distinct text, not per edge.
+var symbolIndexes = []string{symbolFnValueIndexDDL, symbolExternalIndexDDL}
+
+// standaloneGraphIndexes are the other core indexes the bulk-load registries
+// leave out.
+var standaloneGraphIndexes = []string{
+	nodesByQualIndexSQL,
+	// Keep this sparse frontier live during bulk loading. It must also be
+	// buildable before the view-generation migration adds view_gen.
+	`CREATE INDEX IF NOT EXISTS nodes_missing_workspace_slugs ON nodes(repo_prefix)
+			WHERE workspace_id = '' OR project_id = ''`,
+}
+
+// graphCoreIndexCount is how many indexes createGraphCoreIndexes creates.
+func graphCoreIndexCount() int {
+	return len(bulkDroppableIndexes) + len(bulkAlwaysLiveIndexes) + len(standaloneGraphIndexes) + len(symbolIndexes)
+}
+
+// graphCoreIndexDDL returns the definitions of the core indexes of nodes and edges.
+func graphCoreIndexDDL() []string {
+	ddl := slices.Clone(standaloneGraphIndexes)
+	for _, idx := range slices.Concat(bulkDroppableIndexes, bulkAlwaysLiveIndexes) {
+		ddl = append(ddl, idx.ddl)
+	}
+	return ddl
+}
 
 // createGraphCoreIndexes builds every secondary index over nodes and edges.
 //
@@ -945,24 +785,24 @@ const edgesExternalIndexSQL = `CREATE INDEX IF NOT EXISTS edges_external ON edge
 // No key here spans view_gen, so this runs unchanged against a store pinned to
 // a schema version older than v16, whose nodes table has no such column.
 func createGraphCoreIndexes(db schemaColumnDB) error {
-	for _, idx := range bulkDroppableIndexes {
+	text, err := textEdges(db)
+	if err != nil {
+		return err
+	}
+	registry := slices.Concat(bulkDroppableIndexes, bulkAlwaysLiveIndexes)
+	standalone := slices.Concat(standaloneGraphIndexes, symbolIndexes)
+	if text {
+		// An upgrade step before the one that converts edges.
+		standalone = standaloneGraphIndexes
+		registry = slices.DeleteFunc(registry, func(idx bulkDroppableIndex) bool { return strings.HasPrefix(idx.name, "edges_") })
+		registry = append(registry, textEdgeIndexes...)
+	}
+	for _, idx := range registry {
 		if _, err := db.Exec(idx.ddl); err != nil {
 			return fmt.Errorf("%s: %w", idx.name, err)
 		}
 	}
-	for _, idx := range bulkAlwaysLiveIndexes {
-		if _, err := db.Exec(idx.ddl); err != nil {
-			return fmt.Errorf("%s: %w", idx.name, err)
-		}
-	}
-	for _, ddl := range []string{
-		nodesByQualIndexSQL,
-		edgesExternalIndexSQL,
-		// Keep this sparse frontier live during bulk loading. It must also be
-		// buildable before the view-generation migration adds view_gen.
-		`CREATE INDEX IF NOT EXISTS nodes_missing_workspace_slugs ON nodes(repo_prefix)
-			WHERE workspace_id = '' OR project_id = ''`,
-	} {
+	for _, ddl := range standalone {
 		if _, err := db.Exec(ddl); err != nil {
 			return err
 		}
@@ -992,18 +832,19 @@ var schemaSQL = graphSchemaSQL + sidecarSchemaSQL + generationMaskSchemaSQL +
 //
 // Schema choices
 //
-//   - (id, view_gen) is the nodes primary key; the upsert conflict target
+//   - (view_gen, id) is the nodes primary key; the upsert conflict target
 //     names both columns, giving idempotent re-adds with last-write-wins on
-//     every other column, matching the in-memory store's behaviour. Every row
-//     a plain index writes sits at generation 0, so one graph behaves exactly
-//     as it did when id alone was the key — down to the query plans, because
-//     id is still the key's leading column.
+//     every other column, matching the in-memory store's behaviour. The
+//     generation leads this key and every key below that a save writes: the
+//     rows of one save are then neighbours on a few pages, where a trailing
+//     generation spread them one per page over the whole table.
 //
-//   - edges has a synthetic INTEGER PRIMARY KEY plus a UNIQUE
-//     constraint over (from_id, to_id, kind, file_path, line, view_gen) --
-//     the logical edge key the in-memory store uses for dedup, taken per
-//     generation. INSERT OR IGNORE on that constraint matches the in-memory
-//     "second AddEdge for the same key is a no-op" semantics.
+//   - edges has a synthetic INTEGER PRIMARY KEY plus a unique index over
+//     (view_gen, from, line, kind, to, file) -- the logical edge key the
+//     in-memory store uses for dedup, taken per generation. INSERT OR IGNORE
+//     on it matches the in-memory "second AddEdge for the same key is a
+//     no-op" semantics. Its texts are keys into symbol_ids and edge_paths;
+//     see edge_dictionary.go.
 //
 //   - meta is a JSON document (see meta_json.go). nil / empty Meta is
 //     stored as NULL. Four universal, hot-read node keys are promoted to
@@ -1024,11 +865,11 @@ var schemaSQL = graphSchemaSQL + sidecarSchemaSQL + generationMaskSchemaSQL +
 //     be pure overhead)
 //     nodes_by_qual      -- GetNodeByQualName; non-unique because a
 //     language-level identity is not a global graph identity
-//     edges_by_from      -- GetOutEdges (kind included so RemoveEdge
-//     can probe by (from, kind) without a
-//     second hop)
+//     edges_by_from_line_kind -- GetOutEdges, exact sites, the dedup key
+//     edges_by_from      -- a source's edges of one kind
+//     edges_by_from_to   -- the edges between two nodes
 //     edges_by_to        -- GetInEdges
-const graphSchemaSQL = `
+var graphSchemaSQL = `
 CREATE TABLE IF NOT EXISTS nodes` + nodesTableBody + `;
 
 -- nodes_by_name / _kind / _file / _repo / _qual are created from
@@ -1037,13 +878,12 @@ CREATE TABLE IF NOT EXISTS nodes` + nodesTableBody + `;
 -- table rebuild leaves the same shape behind.
 
 CREATE TABLE IF NOT EXISTS edges` + edgesTableBody + `;
+` + edgeDictionarySchemaSQL + `
 
 -- edges_by_from / _to / _kind are created from createGraphCoreIndexes too.
 -- edges_by_kind backs EdgesByKind / EdgesByKinds (resolver whole-graph
 -- passes probe single kinds like provides/imports on every file save);
--- without it those are full edges-table scans — edges_by_from/to lead
--- with an id column and the partial edges_external index only covers
--- its own predicate.
+-- without it those are full edges-table scans.
 
 -- The generation-keyed payload sidecars (file_mtimes, files, ref_facts,
 -- vectors, the enrichment tables, the FTS rowid maps, …) are appended from
@@ -1712,8 +1552,15 @@ func buildGenerationMaskSchemaSQL() string {
 	b.WriteString(contractWorkScopeIndexDDL)
 	b.WriteString(contractAttachmentSchemaSQL)
 	b.WriteString(contractAttachmentInputsSchemaSQL)
+	b.WriteString(contractPublishedCohortSchemaSQL)
 	b.WriteString(contractBoundaryKeysFileIndexDDL)
 	b.WriteString(contractBoundaryStampIndexDDL)
+	// contractBoundaryUnacceptedIndexDDL is intentionally omitted from
+	// generationMaskSchemaSQL: Open runs schemaSQL before the migration
+	// registry, so including it here would build the index on existing v50
+	// stores outside the v51 transaction and observer. Fresh, rebuilt, and
+	// in-memory stores and the v51 migration step call
+	// createContractBoundaryUnacceptedIndex explicitly.
 	return b.String()
 }
 

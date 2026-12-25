@@ -44,6 +44,9 @@ type ReadSetConfirmation struct {
 	// payload describes the sample for them, and the working copy has moved
 	// past it.
 	ContentProven int
+	// ControlAbsencesConfirmed counts named paths still absent after their
+	// parent stamps changed, using evidence from the completed payload.
+	ControlAbsencesConfirmed int
 }
 
 // headEvidence is the change identity of the files that decide what HEAD
@@ -65,6 +68,22 @@ func (s *DirtySampler) captureHeadEvidence() headEvidence {
 	if !ok {
 		return headEvidence{}
 	}
+	return captureHeadEvidenceIn(gitDir, commonDir)
+}
+
+// CaptureHeadEvidence checks this resolved pair, not a long-lived sampler's
+// cached choice of Git directories.
+func (m FamilyMarker) CaptureHeadEvidence() HeadEvidence {
+	e := captureHeadEvidenceIn(m.GitDir, m.CommonDir)
+	// A batch lease must not trust a stamp on an intermediate symbolic ref:
+	// the file it points to could change without disturbing any saved stamp.
+	if e.ok && len(e.paths) == 3 && e.present[2] && !isOID(readWorktreeMarker(e.paths[2])) {
+		return HeadEvidence{}
+	}
+	return HeadEvidence{e: e}
+}
+
+func captureHeadEvidenceIn(gitDir, commonDir string) headEvidence {
 	if _, err := os.Lstat(filepath.Join(commonDir, "reftable")); err == nil {
 		return headEvidence{}
 	}
@@ -197,12 +216,12 @@ func resolveGitDirsFromDotGit(root string) (gitDir, commonDir string) {
 // reason, never an error: the caller falls back to a full sample, which is
 // what decides. err is only the context's.
 func (s *DirtySampler) ConfirmReadSet(ctx context.Context, before DirtySnapshot, files, dirs []string) (ReadSetConfirmation, error) {
-	return s.confirmReadSet(ctx, before, files, dirs, nil)
+	return s.confirmReadSet(ctx, before, files, dirs, nil, ReadSetAbsences{})
 }
 
 // confirmReadSet is ConfirmReadSet, and ConfirmReadSetContent when parsed is
 // not nil.
-func (s *DirtySampler) confirmReadSet(ctx context.Context, before DirtySnapshot, files, dirs []string, parsed map[string]string) (ReadSetConfirmation, error) {
+func (s *DirtySampler) confirmReadSet(ctx context.Context, before DirtySnapshot, files, dirs []string, parsed map[string]string, absences ReadSetAbsences) (ReadSetConfirmation, error) {
 	var out ReadSetConfirmation
 	if err := ctx.Err(); err != nil {
 		return out, err
@@ -335,6 +354,22 @@ func (s *DirtySampler) confirmReadSet(ctx context.Context, before DirtySnapshot,
 			// was removed since. The nearest existing ancestor's stamp
 			// decides — a removal moves it.
 			if !s.ancestorSettled(p, settled) {
+				// Only a previously captured, unreported control path
+				// may use absence after an ancestor stamp changed.
+				if captured := absences.parents[p]; !dirty && absences.origin == own && len(captured) != 0 {
+					if root == nil {
+						root, _ = os.OpenRoot(s.root)
+					}
+					if root != nil {
+						current, absent := absentReadSetParents(root, p)
+						liveRoot, rootErr := os.Lstat(s.root)
+						if absent && sameAbsentReadSetParents(captured, current) &&
+							rootErr == nil && liveRoot.IsDir() && os.SameFile(captured[0], liveRoot) {
+							out.ControlAbsencesConfirmed++
+							continue
+						}
+					}
+				}
 				out.Reason = "a read path may have been removed since the sample: " + p
 				return out, nil
 			}

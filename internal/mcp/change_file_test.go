@@ -30,7 +30,11 @@ func TestChangeFileDetectScopesBeforeFreshnessAndImpact(t *testing.T) {
 	pendingFreshnessReceipt(s, "receipt-other", "", other, 1)
 	detect := func(file, scope string) map[string]any {
 		t.Helper()
-		res := changeFileCall(t, s, "detect", file, map[string]any{"scope": scope, "base_ref": "HEAD^"})
+		source := map[string]any{"scope": scope}
+		if scope == "compare" {
+			source["base_ref"] = "HEAD^"
+		}
+		res := changeFileCall(t, s, "detect", file, source)
 		require.False(t, res.IsError, toolResultText(res))
 		return unmarshalResult(t, res)
 	}
@@ -144,9 +148,13 @@ func TestChangeFileDetectWorktreeDeadline(t *testing.T) {
 		args := worktreeViewArgs()
 		args["operation"] = "detect"
 		args["target"] = map[string]any{"file": file}
-		args["options"] = map[string]any{"repo": "repo", "answer_deadline": time.Now().Add(budget).Format(time.RFC3339Nano)}
+		repo := "repo"
+		if filepath.Dir(file) == "wt" {
+			repo = "wt"
+		}
+		args["options"] = map[string]any{"repo": repo, "answer_deadline": time.Now().Add(budget).Format(time.RFC3339Nano)}
 		args["output"] = output
-		res, err := stack.callWithView(t, stack.repoRoot, "change", args, func(ctx context.Context) (*mcp.CallToolResult, error) {
+		res, err := stack.callWithView(t, filepath.Dir(root), "change", args, func(ctx context.Context) (*mcp.CallToolResult, error) {
 			return stack.srv.handleFacade(ctx, "change", makeReq("change", args))
 		})
 		require.NoError(t, err)
@@ -156,7 +164,7 @@ func TestChangeFileDetectWorktreeDeadline(t *testing.T) {
 		t.Helper()
 		return callWithOutput(file, budget, map[string]any{"format": "json"})
 	}
-	for _, path := range []string{"repo/edit.go", "edit.go", edit} {
+	for _, path := range []string{"repo/edit.go", "edit.go", "wt/edit.go", edit} {
 		res := call(path, 10*time.Second)
 		require.False(t, res.IsError, toolResultText(res))
 		p := decodeFileOpsResult(t, res)
@@ -201,7 +209,7 @@ func TestChangeFileDetectWorktreeDeadline(t *testing.T) {
 		require.Contains(t, toolResultText(res), context.Canceled.Error())
 	})
 	require.NoError(t, stack.store.Catalog().DeleteCheckoutRoute(t.Context(), viewTestWorktree))
-	p := decodeFileOpsResult(t, call("repo/edit.go", 10*time.Second))
+	p := decodeFileOpsResult(t, call("wt/edit.go", 10*time.Second))
 	require.Equal(t, []any{"edit.go"}, p["changed_files"])
 	require.Equal(t, "pending", p["graph_status"])
 	require.Empty(t, p["changed_symbols"])

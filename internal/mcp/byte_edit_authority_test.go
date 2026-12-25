@@ -815,7 +815,7 @@ func TestPhysicalEditAndWriteDryRunAcrossBlockedPublicationAndGuards(t *testing.
 		}, stack.srv.handleEditFile)
 		require.NoError(t, err)
 		require.True(t, res.IsError, viewResultText(t, res))
-		require.Contains(t, viewResultText(t, res), "outside selected working copy")
+		require.Contains(t, viewResultText(t, res), "outside the selected checkout")
 
 		// Retired route refuses dry_run with CodeViewBuilding.
 		retireRoute(t, stack)

@@ -137,6 +137,38 @@ func TestCheckoutSelectionPromotesExistingQueuedCoordinator(t *testing.T) {
 	}
 }
 
+// A build that only computes gives the gate no occasion to look for demand. The
+// queued build that is asked for gets the lane all the same. Asking for it again
+// while it runs, or once it is done, interrupts nobody: a long build is
+// interrupted at most once for each build that queues behind it.
+func TestCheckoutSelectionInterruptsAComputingBuildOnce(t *testing.T) {
+	gate := NewViewBuildGate()
+	gate.Open()
+	entered := make(chan string, 3)
+	long, _ := startCheckoutSelectionCycle(t, gate, entered, "long", false)
+	awaitCheckoutSelectionName(t, entered, "long")
+	asked, finishAsked := startCheckoutSelectionCycle(t, gate, entered, "asked", false)
+	awaitCheckoutSelectionQueues(t, gate, 0, 1)
+
+	asked.PrioritizeSelection()
+	awaitCheckoutSelectionName(t, entered, "asked")
+	awaitCheckoutSelectionStopped(t, long)
+
+	startCheckoutSelectionCycle(t, gate, entered, "long again", false)
+	awaitCheckoutSelectionQueues(t, gate, 0, 1)
+	for range 100 {
+		asked.PrioritizeSelection()
+	}
+	finishAsked()
+	awaitCheckoutSelectionName(t, entered, "long again")
+	for range 100 {
+		asked.PrioritizeSelection()
+	}
+	if got := gate.Stats().YieldRequests; got != 1 {
+		t.Fatalf("201 requests for one build interrupted the long one %d times, want once", got)
+	}
+}
+
 func TestCheckoutSelectionBeforeFirstCycleUsesInteractiveAdmission(t *testing.T) {
 	gate := newViewBuildGateWithLimits(2, 2)
 	gate.Open()
@@ -160,6 +192,36 @@ func TestCheckoutSelectionBeforeFirstCycleUsesInteractiveAdmission(t *testing.T)
 	awaitCheckoutSelectionName(t, entered, "new-selection")
 	cancelSelected()
 	awaitCheckoutSelectionStopped(t, selected)
+}
+
+func TestCheckoutPromotionKeepsBackgroundHolder(t *testing.T) {
+	for _, source := range []string{"selection", "refresh_ticket"} {
+		t.Run(source, func(t *testing.T) {
+			gate := NewViewBuildGate()
+			gate.Open()
+			release, err := gate.Acquire(t.Context(), ViewBuildBackground)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			entered := make(chan string, 1)
+			c, cancel := startCheckoutSelectionCycle(t, gate, entered, "promoted", false)
+			defer cancel()
+			awaitCheckoutSelectionQueues(t, gate, 0, 1)
+			c.prioritizeSelection(source)
+			release()
+			awaitCheckoutSelectionName(t, entered, "promoted")
+
+			stats, history := gate.Stats(), gate.RecentBuilds()
+			if stats.AdmittedInteractive != 1 || len(history) != 1 || history[0].PromotedBy != source || history[0].OriginalPriority != "background" {
+				t.Fatalf("missing interactive promotion: %+v history=%+v", stats, history)
+			}
+			lifecycle := &CheckoutLifecycle{gate: gate}
+			if lifecycle.EditCycleActive() || stats.Holder == nil || stats.Holder.Priority != "background" {
+				t.Fatalf("promotion reclassified background work as an edit: %+v", stats.Holder)
+			}
+		})
+	}
 }
 
 func TestCheckoutSelectionDemandCoalescesWithoutSignal(t *testing.T) {

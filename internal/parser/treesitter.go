@@ -63,6 +63,9 @@ type CapturedNode struct {
 // QueryResult represents a single match from a tree-sitter query.
 type QueryResult struct {
 	Captures map[string]*CapturedNode
+	// CaptureNodes is the complete, ordered view from EachMatch, including
+	// repeated names. Like Captures, it is valid only during the callback.
+	CaptureNodes []CapturedNode `json:"-"`
 }
 
 // ErrUTF16Source is returned when the source carries a UTF-16 byte-order
@@ -359,7 +362,7 @@ func EachMatch(pq *PreparedQuery, node *sitter.Node, src []byte, fn func(QueryRe
 			}
 			scratch.captures[name] = &scratch.nodes[i]
 		}
-		fn(QueryResult{Captures: scratch.captures})
+		fn(QueryResult{Captures: scratch.captures, CaptureNodes: scratch.nodes})
 	}
 }
 

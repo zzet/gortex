@@ -19,8 +19,8 @@ func TestEdgesByNodeIDsKindsPlansWithoutStats(t *testing.T) {
 		args  int
 		want  string
 	}{
-		{"out", edgesByNodeIDsKindsQuery(true, 3, 4), 8, "SEARCH edges USING INDEX edges_by_from_line_kind (view_gen=? AND from_id=?)"},
-		{"in", edgesByNodeIDsKindsQuery(false, 3, 2), 6, "SEARCH edges USING INDEX edges_by_to (view_gen=? AND to_id=? AND kind=?)"},
+		{"out", edgesByNodeIDsKindsQuery(true, 3, 4), 8, "SEARCH edges USING INDEX edges_by_from (view_gen=? AND from_key=? AND kind=?)"},
+		{"in", edgesByNodeIDsKindsQuery(false, 3, 2), 6, "SEARCH edges USING INDEX edges_by_to (view_gen=? AND to_key=? AND kind=?)"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -39,6 +40,7 @@ func (s *Store) layerContractRepoProjectionContext(ctx context.Context, repo str
 	if s.coreless() || s.db == nil {
 		return graph.ContractFileProjection{}, sql.ErrConnDone
 	}
+	read := s.newEdgeReader()
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return graph.ContractFileProjection{}, err
@@ -66,7 +68,7 @@ func (s *Store) layerContractRepoProjectionContext(ctx context.Context, repo str
 	// Sparse kind-first ownership projection also retains edge-only physical
 	// generations whose source node is supplied by a lower selected layer.
 	query := contractRepoOwnerRowsQuery()
-	p.OwnerRows, err = s.contractProjectionEdges(ctx, tx, query, []any{s.viewGen, repo, budget + 1}, &budget)
+	p.OwnerRows, err = read.contractProjectionEdges(ctx, tx, query, []any{s.viewGen, repo, budget + 1}, &budget)
 	if err != nil {
 		return graph.ContractFileProjection{}, err
 	}
@@ -76,7 +78,7 @@ func (s *Store) layerContractRepoProjectionContext(ctx context.Context, repo str
 	selected := p.OwnerRows[:0]
 	for _, row := range p.OwnerRows {
 		if row.Edge == nil {
-			return graph.ContractFileProjection{}, graph.ErrContractProjectionIncomplete
+			return graph.ContractFileProjection{}, fmt.Errorf("%w: an ownership row of repository %q has no edge", graph.ErrContractProjectionIncomplete, repo)
 		}
 		if explicit, ok := row.Edge.Meta["contract_owner_repo_prefix"].(string); ok {
 			if explicit != repo {
@@ -98,7 +100,7 @@ func (s *Store) layerContractRepoProjectionContext(ctx context.Context, repo str
 // to this projection. All selected rows, joins and metadata checks are unchanged.
 func contractRepoOwnerRowsQuery() string {
 	return `SELECT COALESCE(n.repo_prefix,''), ` + contractProjectionEdgeColumns() + `
- FROM edges AS e INDEXED BY ` + contractOwnerGenerationIndexName + ` LEFT JOIN nodes AS n ON n.id=e.from_id AND n.view_gen=e.view_gen
+ FROM edges AS e INDEXED BY ` + contractOwnerGenerationIndexName + ` LEFT JOIN nodes AS n ON n.id=(SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen=e.view_gen
  WHERE e.kind IN ` + contractOwnerKindsSQL + ` AND e.view_gen=?
  AND (n.repo_prefix=? OR n.id IS NULL) LIMIT ?`
 }

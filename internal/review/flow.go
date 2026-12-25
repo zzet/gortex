@@ -116,7 +116,7 @@ func Run(ctx context.Context, g graph.Reader, gen LLMGen, opts Options) (*Review
 
 	// COMPRESS: merge the deterministic + LLM findings, dedup, rank per-file
 	// risk, and resolve the worst-of verdict.
-	report := compressWithLLMState(opts, plan, llmFindings, dropped, truncated, llmRan)
+	report := compressWithLLMState(g, opts, plan, llmFindings, dropped, truncated, llmRan)
 	return report, nil
 }
 
@@ -427,10 +427,10 @@ func mainAndRelocate(ctx context.Context, g graph.Reader, gen LLMGen, opts Optio
 // the report with its statistics. The dedup + budget bound is the seam a later
 // rolling-summary compaction hangs off; it is a real bound today, not a stub.
 func compress(opts Options, plan *reviewPlan, llmFindings []Finding, dropped int, truncated bool) *ReviewReport {
-	return compressWithLLMState(opts, plan, llmFindings, dropped, truncated, false)
+	return compressWithLLMState(nil, opts, plan, llmFindings, dropped, truncated, false)
 }
 
-func compressWithLLMState(opts Options, plan *reviewPlan, llmFindings []Finding, dropped int, truncated bool, llmRan bool) *ReviewReport {
+func compressWithLLMState(g graph.ZeroEdgeReader, opts Options, plan *reviewPlan, llmFindings []Finding, dropped int, truncated bool, llmRan bool) *ReviewReport {
 	merged := make([]Finding, 0, len(plan.ruleFinds)+len(llmFindings))
 	merged = append(merged, plan.ruleFinds...)
 	merged = append(merged, llmFindings...)
@@ -446,7 +446,7 @@ func compressWithLLMState(opts Options, plan *reviewPlan, llmFindings []Finding,
 		WithSuppression(opts.Suppressions, opts.RepoKey).
 		Apply(merged)
 
-	fileRisk := rankFileRisk(plan.diff, opts.Impact, merged, opts.RepoPrefix, opts.CoverageKnown)
+	fileRisk := rankFileRiskWithGraph(g, plan.diff, opts.Impact, merged, opts.RepoPrefix, opts.CoverageKnown)
 	riskVerdict := computeVerdict(merged, fileRisk)
 	verdict := riskVerdict
 	checkEscalated := false
@@ -550,7 +550,7 @@ func summarizeWithChecks(
 	riskEscalated := riskVerdict != VerdictApprove && len(fileRisk) > 0
 	if riskEscalated {
 		worst := fileRisk[0].Risk // sorted worst-first
-		n, untested, evaluated := 0, 0, false
+		n, untested, incomplete, evaluated := 0, 0, 0, false
 		for _, fr := range fileRisk {
 			if fr.Symbols > 0 {
 				evaluated = true
@@ -561,10 +561,19 @@ func summarizeWithChecks(
 			n++
 			if fr.Symbols > 0 && fr.Uncovered > 0 {
 				untested++
+				if fr.CoverageIncomplete {
+					incomplete++
+				}
 			}
 		}
 		var base string
 		switch {
+		case untested > 0 && incomplete > 0 && FromRisk(analysis.RiskLevel(worst)) == VerdictBlock && verdict == VerdictReview:
+			base = fmt.Sprintf("%s: no rule findings, but %d of %d changed file(s) carry %s blast-radius risk (%d without covering tests; coverage incomplete — downgraded from BLOCK)",
+				verdict, n, len(fileRisk), worst, untested)
+		case untested > 0 && incomplete > 0:
+			base = fmt.Sprintf("%s: no rule findings, but %d of %d changed file(s) carry %s blast-radius risk (%d without covering tests; coverage incomplete)",
+				verdict, n, len(fileRisk), worst, untested)
 		case untested > 0:
 			base = fmt.Sprintf("%s: no rule findings, but %d of %d changed file(s) carry %s blast-radius risk (%d without covering tests)",
 				verdict, n, len(fileRisk), worst, untested)

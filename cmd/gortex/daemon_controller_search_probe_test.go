@@ -78,6 +78,31 @@ func TestSearchSymbols_ExcludesFileAndImportNodes(t *testing.T) {
 	assert.Empty(t, res.Hits, "file and import nodes must never satisfy a symbol probe")
 }
 
+// TestSearchSymbols_ExcludesSyntheticNodes: a decorator is indexed as a shared
+// synthetic annotation node at its first use site. It defines nothing, so it
+// must not answer a symbol probe, while a real symbol of the same name still
+// does.
+func TestSearchSymbols_ExcludesSyntheticNodes(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{
+		ID: "annotation::python::dataclass", Name: "dataclass", Kind: graph.KindType,
+		FilePath: "state.py", StartLine: 3, Meta: map[string]any{"kind": "annotation", "synthetic": true},
+	})
+
+	c := &realController{graph: g}
+	res, err := c.SearchSymbols(context.Background(), daemon.SearchSymbolsParams{Query: "dataclass"})
+	require.NoError(t, err)
+	assert.Empty(t, res.Hits, "a synthetic annotation node must not satisfy a symbol probe")
+
+	g.AddNode(&graph.Node{
+		ID: "lib.py::dataclass", Name: "dataclass", Kind: graph.KindFunction, FilePath: "lib.py", StartLine: 1,
+	})
+	res, err = c.SearchSymbols(context.Background(), daemon.SearchSymbolsParams{Query: "dataclass"})
+	require.NoError(t, err)
+	require.Len(t, res.Hits, 1)
+	assert.Equal(t, "lib.py", res.Hits[0].FilePath)
+}
+
 // TestSearchSymbols_FileNodesDoNotCrowdOutSymbols is the regression for the
 // bounded-fetch rewrite. Candidates now come from the name index, which cannot
 // express the File/Import filter, so a query matching thousands of file paths

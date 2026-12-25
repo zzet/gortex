@@ -41,9 +41,14 @@ type DeferredRetirementLoop struct {
 	// idle pause early.
 	Wake func() <-chan struct{}
 	// HasPendingDrain, when set, reports drain work owed from elsewhere (such
-	// as a multi-GiB boot freelist that hit the per-pass slice cap), so
-	// OnDrain runs at the next idle point even if no sweep committed work.
+	// as a multi-GiB boot freelist that hit the per-pass slice cap or Windows
+	// physical file truncation deferred until drain), so OnDrain runs at the
+	// next idle point even if no sweep committed work.
 	HasPendingDrain func() bool
+	// HasPendingReclaim, when set, reports slice work owed during pending
+	// backlogs independently of drain-only obligations (such as Windows file
+	// truncation). When nil, pending turns fall back to HasPendingDrain.
+	HasPendingReclaim func() bool
 	// OnDrain, when set, runs once a retirement burst has drained (no error,
 	// nothing pending) after at least one generation was retired, a sweep
 	// committed slice progress, or HasPendingDrain reported owed work: the
@@ -51,6 +56,16 @@ type DeferredRetirementLoop struct {
 	// Returning true asks for another call at the next idle point (bounded
 	// space reclamation continuing across idle pauses).
 	OnDrain func(context.Context) (moreWork bool)
+	// PendingReclaimInterval is the minimum wall-clock cooldown after a
+	// maintenance attempt before another pending-backlog opportunity runs.
+	// Values <= 0 allow every eligible pending pass.
+	PendingReclaimInterval time.Duration
+	// OnPendingReclaim, when set, runs a bounded maintenance opportunity after
+	// a successful sweep with pending == true (after Sweep returns and releases
+	// its fairness permit), when committed retirement work or HasPendingReclaim
+	// (falling back to HasPendingDrain) reports owed work. Returning true keeps
+	// pending reclamation owed for the next cooldown.
+	OnPendingReclaim func(context.Context) (moreWork bool)
 }
 
 // deferredRetirementCommitted counts committed retirement work in this
@@ -83,7 +98,12 @@ func (cfg DeferredRetirementLoop) Run(ctx context.Context) {
 	var retiredSinceLog int
 	var lastLog time.Time
 	// workSinceDrain records committed retirement work OnDrain has not seen.
+	// pendingReclaimOwed tracks owed pending-backlog reclamation independently
+	// so a terminal OnPendingReclaim (false) stops repeated pending probes
+	// without erasing workSinceDrain's OnDrain obligation when the queue empties.
 	workSinceDrain := false
+	pendingReclaimOwed := false
+	var lastPendingReclaim time.Time
 	for {
 		var wake <-chan struct{}
 		if cfg.Wake != nil {
@@ -99,7 +119,9 @@ func (cfg DeferredRetirementLoop) Run(ctx context.Context) {
 		progressed := cfg.Progress != nil && cfg.Progress() != before
 		// Progress catches slices a partial sweep committed even when no
 		// generation finished retiring (one parked on a reference).
-		workSinceDrain = workSinceDrain || retired > 0 || progressed
+		committedWork := retired > 0 || progressed
+		workSinceDrain = workSinceDrain || committedWork
+		pendingReclaimOwed = pendingReclaimOwed || committedWork
 		retiredSinceLog += retired
 		if retiredSinceLog > 0 && (!pending || time.Since(lastLog) >= deferredRetirementProgressLog) {
 			logger.Info("daemon: deferred startup retirement progress", zap.Int("retired_generations", retiredSinceLog), zap.Bool("pending", pending),
@@ -116,18 +138,35 @@ func (cfg DeferredRetirementLoop) Run(ctx context.Context) {
 		case err != nil:
 			pause = errorBackoff
 			errorBackoff = min(2*errorBackoff, maxBackoff)
-		case pending && progressed:
-			errorBackoff = basePause
-			pause = 0
 		case pending:
 			errorBackoff = basePause
+			if progressed {
+				pause = 0
+			}
+			if cfg.OnPendingReclaim != nil && ctx.Err() == nil &&
+				(lastPendingReclaim.IsZero() || cfg.PendingReclaimInterval <= 0 || time.Since(lastPendingReclaim) >= cfg.PendingReclaimInterval) {
+				hasPending := cfg.HasPendingReclaim
+				if hasPending == nil {
+					hasPending = cfg.HasPendingDrain
+				}
+				if !pendingReclaimOwed && hasPending != nil && hasPending() {
+					pendingReclaimOwed = true
+				}
+				if pendingReclaimOwed {
+					pendingReclaimOwed = cfg.OnPendingReclaim(ctx)
+					lastPendingReclaim = time.Now()
+				}
+			}
 		default:
 			errorBackoff = basePause
-			if !workSinceDrain && cfg.HasPendingDrain != nil && cfg.HasPendingDrain() {
+			if !workSinceDrain && (pendingReclaimOwed || (cfg.HasPendingDrain != nil && cfg.HasPendingDrain())) {
 				workSinceDrain = true
 			}
 			if workSinceDrain && cfg.OnDrain != nil && ctx.Err() == nil {
-				workSinceDrain = cfg.OnDrain(ctx)
+				more := cfg.OnDrain(ctx)
+				workSinceDrain = more
+				pendingReclaimOwed = more
+				lastPendingReclaim = time.Now()
 			}
 			if cfg.IdlePause <= 0 {
 				// Direct test/embedding workers retain the original one-shot

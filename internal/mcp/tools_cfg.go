@@ -46,6 +46,7 @@ type symbolCFG struct {
 // out of the owning repo's file (overlay-aware), and builds the CFG.
 // Errors are caller-facing strings, suitable for tool results.
 func (s *Server) buildSymbolCFG(ctx context.Context, id string) (*symbolCFG, error) {
+	id = s.resolveSymbolID(ctx, id)
 	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil {
 		return nil, fmt.Errorf("symbol not found: %s", id)
@@ -85,17 +86,19 @@ func (s *Server) buildSymbolCFG(ctx context.Context, id string) (*symbolCFG, err
 }
 
 func (s *Server) handleGetCFG(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	rawID, err := req.RequireString("id")
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}
-
-	if parts := strings.SplitN(id, "::", 2); len(parts) == 2 {
-		ctx, err = s.ensureProjected(ctx, []string{parts[0]})
+	preID, diskFile := s.projectionTarget(ctx, rawID)
+	ctx = context.WithValue(ctx, indexedSymbolSourceTargetKey{}, preID)
+	if diskFile != "" {
+		ctx, err = s.ensureProjected(ctx, []string{diskFile})
 		if err != nil {
 			return s.metadataReadError(ctx, req, err), nil
 		}
 	}
+	id := s.resolveSymbolID(ctx, rawID)
 
 	sc, buildErr := s.buildSymbolCFG(ctx, id)
 	if buildErr != nil {

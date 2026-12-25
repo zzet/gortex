@@ -535,7 +535,7 @@ func reindexStoredEdgeID(t *testing.T, store *Store, key sqliteReindexKey) int64
 	t.Helper()
 	var id int64
 	err := store.db.QueryRow(
-		`SELECT id FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ?`,
+		`SELECT id FROM edges_text WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ?`,
 		key.fromID, key.toID, key.kind, key.filePath, key.line,
 	).Scan(&id)
 	require.NoError(t, err)

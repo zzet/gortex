@@ -32,6 +32,10 @@ func physicalCheckoutEligible(checkout store_sqlite.Checkout, root, incarnation 
 func (l *CheckoutLifecycle) BeginCheckoutPhysicalMutation(
 	ctx context.Context, checkoutID, root, incarnation string,
 ) (*CheckoutMutation, error) {
+	return l.beginCheckoutPhysicalMutation(ctx, checkoutID, root, incarnation, false)
+}
+
+func (l *CheckoutLifecycle) beginCheckoutPhysicalMutation(ctx context.Context, checkoutID, root, incarnation string, batch bool) (*CheckoutMutation, error) {
 	if l == nil || l.catalog == nil || checkoutID == "" || root == "" || incarnation == "" {
 		return nil, fmt.Errorf("%w: exact checkout identity and root are required", ErrCheckoutMutationStale)
 	}
@@ -68,16 +72,33 @@ func (l *CheckoutLifecycle) BeginCheckoutPhysicalMutation(
 		}
 	}
 
-	c, closing := l.awaitMutationCoordinator(ctx, checkoutID)
-	if c == nil || closing || !sameMutationRoot(c.root, root) {
-		return nil, fmt.Errorf("%w: checkout coordinator is not available; retry after activation", ErrCheckoutMutationStale)
+	var c *CheckoutCoordinator
+	if batch {
+		// A continuation must not wait for a coordinator that is still starting.
+		c, err = l.checkoutRefreshCoordinator(checkoutID, root)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var closing bool
+		c, closing = l.awaitMutationCoordinator(ctx, checkoutID)
+		if c == nil || closing || !sameMutationRoot(c.root, root) {
+			return nil, fmt.Errorf("%w: checkout coordinator is not available; retry after activation", ErrCheckoutMutationStale)
+		}
 	}
 	if !c.admitSourceMutation() {
+		if batch {
+			return nil, ErrCheckoutRefreshStopped
+		}
 		return nil, fmt.Errorf("%w: checkout coordinator is closing", ErrCheckoutMutationStale)
 	}
 	admitted := true
+	var receipt *OutputMutationReceipt
 	defer func() {
 		if admitted {
+			if receipt != nil {
+				receipt.Abandon()
+			}
 			c.releaseSourceMutation()
 		}
 	}()
@@ -102,8 +123,17 @@ func (l *CheckoutLifecycle) BeginCheckoutPhysicalMutation(
 	}()
 	if !idle {
 		if attemptDone != nil {
+			var overdue <-chan struct{}
+			if !batch { // the recovery of a refused batch would end as a conflict
+				overdue = c.overdueCommitBuild()
+			}
 			select {
 			case <-attemptDone:
+			case <-overdue:
+				err := fmt.Errorf("%w: checkout HEAD changed; its commit is still being indexed", ErrCheckoutMutationStale)
+				return nil, l.captureMutationRefusalError(
+					&checkoutMutationObservedRouteError{err: err, route: initialRoute},
+					l.mutationRefusalWitness(initialCheckout, initialRoute.RouteEpoch))
 			case <-waitCtx.Done():
 				return nil, checkoutMutationAdmissionError(waitCtx, "physical mutation attempt drain", waitCtx.Err())
 			}
@@ -141,7 +171,7 @@ func (l *CheckoutLifecycle) BeginCheckoutPhysicalMutation(
 	}
 	if found && route.State == store_sqlite.RouteActive && route.DirtyGenerationID > 0 {
 		m.route = route
-		receipt, err := lifecycleOutputAuthority(l).Begin(waitCtx, OutputEntryCheckoutSourceMutation, OutputMutationTarget{
+		receipt, err = lifecycleOutputAuthority(l).Begin(waitCtx, OutputEntryCheckoutSourceMutation, OutputMutationTarget{
 			Kind:        OutputGenerationCheckout,
 			OwnerKey:    "checkout:" + checkoutID,
 			CheckoutID:  checkoutID,
@@ -154,8 +184,8 @@ func (l *CheckoutLifecycle) BeginCheckoutPhysicalMutation(
 		m.receipt = receipt
 	}
 
-	admitted, demandHeld, cycleOwned = false, false, false
 	StampPublicationPhase(ctx, PublicationMutationAdmitted)
 	l.clearMutationRefusalOnAdmission(l.mutationRefusalWitness(checkout, m.route.RouteEpoch), m)
+	admitted, demandHeld, cycleOwned = false, false, false
 	return m, nil
 }

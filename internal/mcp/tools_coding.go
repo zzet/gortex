@@ -130,6 +130,7 @@ func (s *Server) registerCodingTools() {
 			mcp.WithString("new_source", mcp.Required(), mcp.Description("Replacement source fragment")),
 			mcp.WithString("base_sha", mcp.Description("Optional git blob SHA-1 the caller observed at read time. When set, the call refuses to write if the on-disk file's current SHA differs (drift guard against silent clobbers).")),
 			mcp.WithBoolean("dry_run", mcp.Description("Validate the edit and return a unified-diff preview without writing (status: would_apply). Use to review the change before committing it.")),
+			mcp.WithBoolean("allow_parse_errors", mcp.Description("Bypass the pre-write parse gate. By default an edit that would introduce new tree-sitter parse errors (leaving the file more syntactically broken than before) is refused before the atomic write; set true to write anyway.")),
 			mcp.WithBoolean("physical_evidence", mcp.Description(mutationEvidenceParamDescription)),
 			mcp.WithString("digest", mcp.Description(evidenceDigestParamDescription)),
 			mcp.WithString("mutation_id", mcp.Description(mutationIDParamDescription)),
@@ -192,7 +193,7 @@ func (s *Server) registerCodingTools() {
 
 	s.addTool(
 		mcp.NewTool("mutation_status",
-			mcp.WithDescription("Reports what a file mutation actually did, after the fact. Use it when an edit_file / write_file / edit_symbol call was abandoned at its deadline (\"the work may still complete in the background\"): instead of retrying blindly, ask here. Returns disk_status (committed / not_applied / failed / in_flight) separately from graph_status (fresh / pending / stale / failed; a batch by transaction_id may report untracked: replay it under the same ID), because the bytes reaching disk and the graph catching up are different questions. Only graph_status=pending resolves on its own: graph_status_terminal and graph_note say whether the value can still change, so do not wait on a terminal one. disk_status=committed means the edit is already applied — re-applying it by any route would duplicate it. Select a record by receipt, by mutation_id, or by path; with no argument it lists the most recent mutations. Receipts are retained for 30 minutes."),
+			mcp.WithDescription("Reports what a file mutation actually did, after the fact. Use it when an edit_file / write_file / edit_symbol call was abandoned at its deadline (\"the work may still complete in the background\"): instead of retrying blindly, ask here. Returns disk_status (committed / not_applied / failed / in_flight) separately from graph_status (fresh / pending / stale / failed / superseded; a batch by transaction_id may report untracked: replay it under the same ID), because the bytes reaching disk and the graph catching up are different questions. Only graph_status=pending resolves on its own: graph_status_terminal and graph_note say whether the value can still change, so do not wait on a terminal one. disk_status=committed means the edit is already applied — re-applying it by any route would duplicate it. Select a record by receipt, by mutation_id, or by path; with no argument it lists the most recent mutations. Receipts are retained for 30 minutes."),
 			mcp.WithString("transaction_id", mcp.Description("edit.batch transaction_id (yours or the one returned). Read-only: never replays writes or admits publication.")),
 			mcp.WithString("receipt", mcp.Description("Mutation commit id (`commit-N`) from an edit response (`mutation_receipt`) or the `mutation_commit=` block on an abandoned-call error. Also accepts graph freshness receipt ids (`mutation-N`) printed by freshness refusals.")),
 			mcp.WithString("mutation_id", mcp.Description("Caller-chosen idempotency key passed to the original edit. Also accepts graph freshness receipt ids (`mutation-N`) when no caller key matches; prefer the receipt field for those ids.")),
@@ -670,6 +671,7 @@ func (s *Server) handleFindImportPath(ctx context.Context, req mcp.CallToolReque
 	if err != nil {
 		return mcp.NewToolResultError("path is required"), nil
 	}
+	targetFile = s.graphRelPath(ctx, targetFile)
 
 	// Accept qualified Go names ("graph.Node", "pkg.Sym") by splitting
 	// on the final dot. The first segment carries the package
@@ -759,7 +761,7 @@ func (s *Server) handleFindImportPath(ctx context.Context, req mcp.CallToolReque
 	// `/Users/...` import_path that confuses code generation.
 	importDir := filepath.Dir(best.FilePath)
 	if filepath.IsAbs(importDir) {
-		importDir = s.repoRelative(importDir)
+		importDir = s.repoRelativeForRequest(ctx, importDir)
 	}
 	return s.respondJSONOrTOON(ctx, req, map[string]any{
 		"symbol_id":        best.ID,
@@ -911,18 +913,20 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 		node = view.linkedSymbolSource.node
 		id = node.ID
 		snapshot, _ := overlayRequestSnapshotFromContext(ctx)
-		if req.GetString("id", "") != id || OverlayViewFromContext(ctx) != nil || (snapshot != nil && len(snapshot.files) != 0) {
+		reqID := strings.TrimSpace(req.GetString("id", ""))
+		if (reqID != id && reqID != view.linkedSymbolSource.requestedID) || OverlayViewFromContext(ctx) != nil || (snapshot != nil && len(snapshot.files) != 0) {
 			return linkedSymbolSourcePending(), nil
 		}
 	} else {
-		var err error
-		id, err = s.symbolIDArg(ctx, req)
+		rawID, err := req.RequireString("id")
 		if err != nil {
 			return mcp.NewToolResultError("id is required"), nil
 		}
+		var diskFile string
+		id, diskFile = s.projectionTarget(ctx, rawID)
 		ctx = context.WithValue(ctx, indexedSymbolSourceTargetKey{}, id)
-		if file, _, ok := strings.Cut(id, "::"); ok {
-			ctx, err = s.ensureProjected(ctx, []string{file})
+		if diskFile != "" {
+			ctx, err = s.ensureProjected(ctx, []string{diskFile})
 			if err != nil {
 				if errors.Is(err, errProjectedSourceMoved) {
 					return nil, err
@@ -930,6 +934,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 				return s.metadataReadError(ctx, req, err), nil
 			}
 		}
+		id, _ = s.lookupSymbolID(ctx, rawID)
 		node = s.engineFor(ctx).GetSymbol(id)
 	}
 	if node == nil || !s.nodeInSessionScope(ctx, node) {
@@ -1315,12 +1320,11 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 
 	var files []string
 	seenFiles := make(map[string]bool, len(ids))
-	for i, id := range ids {
-		id = s.resolveSymbolID(ctx, id)
-		ids[i] = id
-		if file, _, ok := strings.Cut(id, "::"); ok && file != "" && !seenFiles[file] {
-			seenFiles[file] = true
-			files = append(files, file)
+	for _, id := range ids {
+		_, diskFile := s.projectionTarget(ctx, id)
+		if diskFile != "" && !seenFiles[diskFile] {
+			seenFiles[diskFile] = true
+			files = append(files, diskFile)
 		}
 	}
 	if len(files) > 0 {
@@ -1332,6 +1336,9 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 			}
 			return s.metadataReadError(ctx, req, err), nil
 		}
+	}
+	for i, id := range ids {
+		ids[i], _ = s.lookupSymbolID(ctx, id)
 	}
 
 	includeSource := false
@@ -1637,22 +1644,24 @@ func (s *Server) collectSymbolTests(ctx context.Context, node *graph.Node, depth
 	return linked
 }
 
-func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	idsStr, err := req.RequireString("ids")
-	if err != nil {
-		return mcp.NewToolResultError("ids is required"), nil
-	}
+// testTarget is one test file and the tests in it that reach the change.
+type testTarget struct {
+	File      string   `json:"file"`
+	Functions []string `json:"functions"`
+}
 
-	ids := splitSymbolIDField(idsStr)
+// testTargetReport is what the graph says about the tests of a change set.
+type testTargetReport struct {
+	targets          []testTarget
+	runCommands      []string
+	uncovered        []string // symbols with no static test link, in request order
+	covered          int      // distinct symbols with one
+	candidates       []inferredTestCandidate
+	inferredCommands []string
+}
 
-	depth := req.GetInt("depth", 3)
-
-	// For each symbol, trace callers and collect test nodes.
-	type testTarget struct {
-		File      string   `json:"file"`
-		Functions []string `json:"functions"`
-	}
-
+// testTargetsFor selects the tests that reach ids within depth caller hops.
+func (s *Server) testTargetsFor(ctx context.Context, ids []string, depth int) testTargetReport {
 	// Map: test file -> set of test function names.
 	testFiles := make(map[string]map[string]bool)
 	// Track which changed symbols are covered.
@@ -1725,6 +1734,27 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 			uncovered = append(uncovered, id)
 		}
 	}
+	return testTargetReport{
+		targets:          targets,
+		runCommands:      runCommands,
+		uncovered:        uncovered,
+		covered:          len(coveredSymbols),
+		candidates:       candidates,
+		inferredCommands: inferredCommands,
+	}
+}
+
+func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	idsStr, err := req.RequireString("ids")
+	if err != nil {
+		return mcp.NewToolResultError("ids is required"), nil
+	}
+
+	ids := splitSymbolIDField(idsStr)
+	for i := range ids {
+		ids[i] = s.resolveSymbolID(ctx, ids[i])
+	}
+	report := s.testTargetsFor(ctx, ids, req.GetInt("depth", 3))
 
 	// Compact text for callers that paste this into a prompt or a hook
 	// briefing — notably the Stop hook, which has always passed compact:true
@@ -1732,47 +1762,47 @@ func (s *Server) handleGetTestTargets(ctx context.Context, req mcp.CallToolReque
 	if isCompact(req) {
 		var b strings.Builder
 		// An empty static set does not suppress inferred candidates below.
-		if len(targets) == 0 {
+		if len(report.targets) == 0 {
 			b.WriteString(noStaticTests + "\n")
 		}
-		for _, t := range targets {
+		for _, t := range report.targets {
 			if len(t.Functions) > 0 {
 				fmt.Fprintf(&b, "static: %s %s\n", compactField(t.File), compactField(strings.Join(t.Functions, " ")))
 			} else {
 				fmt.Fprintf(&b, "static: %s\n", compactField(t.File))
 			}
 		}
-		for _, candidate := range candidates {
+		for _, candidate := range report.candidates {
 			fmt.Fprintf(&b, "inferred: %s — %s (%s)\n", compactField(candidate.File), compactField(candidate.Reason), compactField(candidate.SuggestingSymbol))
 		}
-		for _, c := range runCommands {
+		for _, c := range report.runCommands {
 			fmt.Fprintf(&b, "run: %s\n", c)
 		}
-		for _, c := range inferredCommands {
+		for _, c := range report.inferredCommands {
 			fmt.Fprintf(&b, "inferred run: %s\n", c)
 		}
-		if len(uncovered) > 0 {
-			fmt.Fprintf(&b, "without static links: %s\n", compactField(strings.Join(uncovered, " ")))
+		if len(report.uncovered) > 0 {
+			fmt.Fprintf(&b, "without static links: %s\n", compactField(strings.Join(report.uncovered, " ")))
 		}
 		return mcp.NewToolResultText(b.String()), nil
 	}
 
-	note := fmt.Sprintf("%d/%d changed symbols have statically linked tests", len(coveredSymbols), len(ids))
-	if len(targets) == 0 {
+	note := fmt.Sprintf("%d/%d changed symbols have statically linked tests", report.covered, len(ids))
+	if len(report.targets) == 0 {
 		note += "; " + noStaticTests
 	}
 	result := map[string]any{
-		"test_targets":  targets,
-		"run_commands":  runCommands,
-		"total_files":   len(targets),
-		"uncovered":     uncovered,
+		"test_targets":  report.targets,
+		"run_commands":  report.runCommands,
+		"total_files":   len(report.targets),
+		"uncovered":     report.uncovered,
 		"coverage_note": note,
 	}
-	if len(candidates) != 0 {
-		result["inferred_candidates"] = candidates
+	if len(report.candidates) != 0 {
+		result["inferred_candidates"] = report.candidates
 	}
-	if len(inferredCommands) != 0 {
-		result["inferred_run_commands"] = inferredCommands
+	if len(report.inferredCommands) != 0 {
+		result["inferred_run_commands"] = report.inferredCommands
 	}
 	return s.respondJSONOrTOON(ctx, req, result)
 }
@@ -1821,6 +1851,7 @@ func (s *Server) handleSuggestPattern(ctx context.Context, req mcp.CallToolReque
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}
+	exampleID = s.resolveSymbolID(ctx, exampleID)
 
 	node := s.engineFor(ctx).GetSymbol(exampleID)
 	if node == nil {
@@ -1977,7 +2008,7 @@ func (s *Server) handleGetEditPlan(ctx context.Context, req mcp.CallToolRequest)
 
 	ids := strings.Split(idsStr, ",")
 	for i := range ids {
-		ids[i] = strings.TrimSpace(ids[i])
+		ids[i] = s.resolveSymbolID(ctx, strings.TrimSpace(ids[i]))
 	}
 
 	if err := s.awaitConsumerFreshness(ctx, req, "relations", ids, nil, time.Time{}); err != nil {
@@ -2136,8 +2167,20 @@ func (s *Server) handleGetEditPlan(ctx context.Context, req mcp.CallToolRequest)
 	return label.decorate(res), err
 }
 
-// extractPrefix returns the common prefix of a camelCase/PascalCase name.
-// e.g. "handleGetSymbol" -> "handle", "TestNewServer" -> "Test"
+func (s *Server) entryPointIsForeignRepo(ctx context.Context, entryPoint, ownRepo string) bool {
+	if entryPoint == "" || ownRepo == "" {
+		return false
+	}
+	if node := s.engineFor(ctx).GetSymbol(s.resolveSymbolID(ctx, entryPoint)); node != nil {
+		return node.RepoPrefix != "" && node.RepoPrefix != ownRepo
+	}
+	if s.multiIndexer == nil {
+		return false
+	}
+	p := matchedRepoPrefix(s.multiIndexer, filepath.ToSlash(s.graphRelPath(ctx, entryPoint)))
+	return p != "" && p != ownRepo
+}
+
 func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest) (toolResult *mcp.CallToolResult, retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -2160,26 +2203,33 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	// caller can scope smart_context to a monorepo sub-path the
 	// same way search_symbols does. The residual text drives
 	// keyword extraction.
-	taskFQ := parseFieldQuery(task)
+	pf := s.resolvePathFilter(ctx, req, parseFieldQuery(task))
+	taskFQ := pf.fq
 	if taskFQ.Text != "" {
 		task = taskFQ.Text
 	}
 
 	// Scope candidate retrieval itself: filtering the global search head after
 	// its limit both reads unrelated repositories and can hide the local match.
-	allowed, filterErr := s.resolveRepoFilter(ctx, req)
+	allowed, explicitRepoFilter, filterErr := s.resolveRepoFilter(ctx, requestWithInlineScopeClauses(req, taskFQ))
 	if filterErr != nil {
 		return mcp.NewToolResultError(filterErr.Error()), nil
 	}
-	pathFilter := normalizePathPrefixes(s.resolvePathFilter(req, taskFQ))
-	searchScope := query.QueryOptions{RepoAllow: allowed, SearchPathPrefixes: pathFilter}
-	if len(pathFilter) > 0 {
-		searchScope.SearchNodeFilter = func(n *graph.Node) bool {
-			return pathMatchesAnyPrefix(repoRelativePath(n), pathFilter)
+	entryPoint := req.GetString("entry_point", "")
+	pinnedRepo := pf.pinnedRepo
+	if pinnedRepo == "" && !explicitRepoFilter && taskFQ.Repo == "" && !pf.hasForeign {
+		if view := requestViewPathRoot(ctx); view.root != "" && view.explicit && view.repoPrefix != "" && !requestReadsCommittedTree(ctx) && !s.entryPointIsForeignRepo(ctx, entryPoint, view.repoPrefix) {
+			pinnedRepo = view.repoPrefix
 		}
 	}
-
-	entryPoint := req.GetString("entry_point", "")
+	narrowed, disjoint := narrowRepoAllow(allowed, pinnedRepo)
+	if !disjoint {
+		allowed = narrowed
+	}
+	pathFilter := normalizePathPrefixes(pf.paths)
+	activeRepos := scopedRepoPrefixes(pf.tracked, allowed)
+	searchScope := query.QueryOptions{RepoAllow: allowed}
+	applySearchPathFilter(&searchScope, pathFilter, activeRepos)
 	// Seed count defaults adaptively to repo size — req.GetInt can't
 	// tell an absent argument from an explicit value, so detect
 	// presence on the raw arguments map and only scale when the caller
@@ -2223,7 +2273,7 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	var taskRanked []*rerank.Candidate
 	taskRankedKnown := false
 	for _, kw := range keywords {
-		if len(kw) < 3 {
+		if disjoint || len(kw) < 3 {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -2254,14 +2304,18 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 		}
 	}
 
-	// 3. If entry point given, resolve it and prioritize.
+	// Explicit entries and feedback bypass retrieval, not its scope.
+	inScope := func(n *graph.Node) bool {
+		return n != nil && repoNarrowAdmits(allowed, n.RepoPrefix) && s.nodeInSessionScope(ctx, n) &&
+			(len(pathFilter) == 0 || nodeMatchesPathFilter(n, pathFilter, activeRepos))
+	}
 	var entryNode *graph.Node
-	if entryPoint != "" {
+	if !disjoint && entryPoint != "" {
 		// Try as symbol ID first.
-		entryNode = s.engineFor(ctx).GetSymbol(entryPoint)
+		entryNode = s.engineFor(ctx).GetSymbol(s.resolveSymbolID(ctx, entryPoint))
 		if entryNode == nil {
 			// Try as file path — get the most important symbol in the file.
-			fileSym := s.engineFor(ctx).GetFileSymbols(entryPoint)
+			fileSym := s.engineFor(ctx).GetFileSymbols(s.graphRelPath(ctx, entryPoint))
 			if len(fileSym.Nodes) > 0 && !s.nodeInSessionScope(ctx, fileSym.Nodes[0]) {
 				fileSym = &query.SubGraph{}
 			}
@@ -2274,7 +2328,9 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 				}
 			}
 		}
-		if entryNode != nil && !seen[entryNode.ID] {
+		if !inScope(entryNode) {
+			entryNode = nil
+		} else if !seen[entryNode.ID] {
 			relevantSymbols = append([]*graph.Node{entryNode}, relevantSymbols...)
 			seen[entryNode.ID] = true
 		}
@@ -2286,14 +2342,14 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	// a scope's saved paths narrow smart_context to a monorepo
 	// service slice.
 	if len(pathFilter) > 0 {
-		relevantSymbols = applyPathFilter(relevantSymbols, pathFilter)
+		relevantSymbols = applyPathFilter(relevantSymbols, pathFilter, activeRepos...)
 	}
 
 	// 3c. Fold frequently-missed symbols (that match task keywords)
 	// into the working set before ranking, so feedback can pull a
 	// previously-dropped result back into the embedded slots — not
 	// just append it at the tail.
-	if s.feedback != nil && s.feedback.HasData() {
+	if !disjoint && s.feedback != nil && s.feedback.HasData() {
 		missed := s.feedback.MissedSymbolsForQuery(task, 3)
 		injected := 0
 		for _, missedID := range missed {
@@ -2304,7 +2360,7 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 				continue
 			}
 			missedNode := s.readerFor(ctx).GetNode(missedID)
-			if missedNode == nil {
+			if !inScope(missedNode) {
 				continue
 			}
 			nameLower := strings.ToLower(missedNode.Name)
@@ -2895,9 +2951,9 @@ func hasIdentifierShape(w string) bool {
 }
 
 func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	id, err := s.editedSymbolIDArg(ctx, req)
 	if err != nil {
-		return mcp.NewToolResultError("id is required"), nil
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	newName, err := req.RequireString("new_name")
 	if err != nil {
@@ -2910,9 +2966,13 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil {
 		if recovery := s.unindexedRenameRecovery(ctx, id, newName, dryRun); recovery != nil {
+			symID, _ := recovery["symbol_id"].(string)
+			if id != symID {
+				recovery["requested_id"] = id
+			}
 			return NewStructuredErrorResult(StructuredError{
 				ErrorCode: ErrCodeSymbolNotIndexed,
-				Message:   fmt.Sprintf("semantic rename cannot resolve %s because its file has no indexed symbols", id),
+				Message:   fmt.Sprintf("semantic rename cannot resolve %s%s because its file has no indexed symbols", symID, requestedIDNote(id, symID)),
 				Data:      recovery,
 			}), nil
 		}
@@ -2922,8 +2982,10 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 		}
 	}
 	if node == nil {
-		return mcp.NewToolResultError("symbol not found: " + id), nil
+		canonical := s.graphRelID(ctx, id)
+		return mcp.NewToolResultError("symbol not found: " + canonical + requestedIDNote(id, canonical)), nil
 	}
+	id = node.ID
 
 	oldName := node.Name
 
@@ -2977,7 +3039,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	// line can have a different binding even when the spelling still matches.
 	pendingFiles := make(map[string]bool, len(gaps))
 	for _, gap := range gaps {
-		pendingFiles[s.repoRelative(gap.path)] = true
+		pendingFiles[s.repoRelativeForRequest(ctx, gap.path)] = true
 	}
 
 	// 1b. C++ methods: the in-class declaration (not a graph node) and, for a
@@ -3134,7 +3196,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 			verified = append(verified, edit)
 		}
 	}
-	for _, site := range s.provisionalSites(s.readerFor(ctx), gaps, node) {
+	for _, site := range s.provisionalSites(ctx, s.readerFor(ctx), gaps, node) {
 		key := fmt.Sprintf("%s:%d", site.File, site.Line)
 		if editSeen[key] {
 			continue
@@ -3264,12 +3326,14 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		err   error
 	)
 	if physicalView != nil {
-		rawID, err = req.RequireString("id")
+		if rawID, err = req.RequireString("id"); err != nil {
+			err = errors.New("id is required")
+		}
 	} else {
-		id, err = s.symbolIDArg(ctx, req)
+		id, err = s.editedSymbolIDArg(ctx, req)
 	}
 	if err != nil {
-		return mcp.NewToolResultError("id is required"), nil
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	oldSource, err := req.RequireString("old_source")
 	if err != nil {
@@ -3302,7 +3366,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	)
 	if physicalView != nil {
 		var pathErr error
-		target, pathErr = s.resolvePhysicalSymbolPath(ctx, physicalView, rawID)
+		target, pathErr = s.selectPhysicalSymbolPath(ctx, physicalView, rawID)
 		if pathErr != nil {
 			if errors.Is(pathErr, errPhysicalSymbolNotFound) {
 				return mcp.NewToolResultError("symbol not found: " + rawID), nil
@@ -3322,12 +3386,13 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 				return mcp.NewToolResultError(mutationLockError("edit", waitErr)), nil
 			}
 			if receipt != "" {
-				return symbolEditPendingResult(id, receipt), nil
+				return symbolEditPendingResult(s.graphRelID(ctx, id), receipt), nil
 			}
 		}
 		if node == nil {
 			return mcp.NewToolResultError("symbol not found: " + id + s.suggestSymbolIDs(ctx, id)), nil
 		}
+		id = node.ID
 
 		if node.StartLine == 0 || node.EndLine == 0 {
 			return mcp.NewToolResultError(externalRefusal(node, id, "symbol has no line range: "+id)), nil
@@ -3403,7 +3468,10 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		}
 		if verifyErr != nil {
 			if errors.Is(verifyErr, errPhysicalSymbolNotFound) {
-				return mcp.NewToolResultError("symbol not found: " + id), nil
+				return mcp.NewToolResultError("symbol not found: " + id + s.physicalFolderHint(ctx, physicalView, rawID)), nil
+			}
+			if errors.Is(verifyErr, errSymbolRemoved) {
+				return mcp.NewToolResultError(verifyErr.Error() + s.physicalFolderHint(ctx, physicalView, rawID)), nil
 			}
 			return mcp.NewToolResultError(verifyErr.Error()), nil
 		}
@@ -3476,13 +3544,27 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		return s.respondJSONOrTOON(ctx, req, preview)
 	}
 
+	// The same pre-write parse gate as edit_file: a symbol edit is a write
+	// too. A dry run writes nothing and stays parse-free.
+	var prepared *preparedFileProjection
+	var gate parseGateResult
+	allowParseErrors := req.GetBool("allow_parse_errors", false)
+	if parseGateEnabled() {
+		prepared, gate = s.prepareAcknowledgedProjection(ctx, node.FilePath, absPath, content, newContentBytes)
+		if gate.Blocked && !allowParseErrors {
+			return mcp.NewToolResultError(parseGateError(node.FilePath, gate)), nil
+		}
+		indexer.StampPublicationPhase(ctx, indexer.PublicationParseGated)
+	}
+
 	// Write the file atomically while holding the path mutation lock.
 	perm := os.FileMode(0o644)
 	if info, statErr := os.Stat(absPath); statErr == nil {
 		perm = info.Mode().Perm()
 	}
 	commit, writeErr := s.commitFileMutation(ctx, "edit_symbol", mutationID, fingerprint, node.FilePath, absPath, newContentBytes, perm, sourceMutationOperation{
-		kind: sourceWrite,
+		kind:       sourceWrite,
+		projection: prepared,
 		beforeImage: targetBeforeImage{
 			mode:        beforeImageBytes,
 			raw:         content,
@@ -3523,6 +3605,9 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	if edit.normalized {
 		resp["eol_normalized"] = true
+	}
+	if info := parseGateInfo(gate, allowParseErrors); info != nil {
+		resp["parse_gate"] = info
 	}
 	if reindexOutcome.Err != nil {
 		resp["reindex_error"] = reindexOutcome.Err.Error()

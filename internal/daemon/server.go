@@ -32,6 +32,9 @@ type Server struct {
 	runtimeMu       sync.RWMutex
 	runtimeClosing  bool
 	startupMetadata bool
+	// StartupProgress says how far a store upgrade is while startup metadata is
+	// served, or nothing when none runs. Set it before Listen.
+	StartupProgress func() string
 
 	SocketPath string
 	Version    string
@@ -785,7 +788,13 @@ func (s *Server) handleControl(ctx context.Context, _ *Session, req ControlReque
 		if req.Kind == ControlShutdown {
 			return ControlResponse{OK: true}
 		}
-		return ControlResponse{ErrorCode: ErrRepoLoading, ErrorMsg: "store is opening or migrating; retry", Retryable: true}
+		msg := "store is opening or migrating; retry"
+		if s.StartupProgress != nil {
+			if progress := s.StartupProgress(); progress != "" {
+				msg = "the store is being upgraded and the daemon answers when it is done: " + progress
+			}
+		}
+		return ControlResponse{ErrorCode: ErrRepoLoading, ErrorMsg: msg, Retryable: true}
 	}
 	switch req.Kind {
 	case ControlTrackPreflight:

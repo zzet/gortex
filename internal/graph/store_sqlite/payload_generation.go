@@ -1118,14 +1118,24 @@ func (s *Store) sweepFencedPayloadGeneration(
 	generationID := row.GenerationID
 	pass := budget.begin()
 	pass.state = &seal.sweep
-	if err := s.sweepPayloadGeneration(ctx, generationID, pass); err != nil {
+	started := time.Now()
+	err := s.sweepPayloadGeneration(ctx, generationID, pass)
+	seal.sweep.notePass(pass.rows-pass.companionRows, time.Since(started))
+	if err != nil {
 		err = contextInterrupt(ctx, err)
 		viewmetrics.Count(viewmetrics.GenerationRetireRefusedTotal, retireStopReason(ctx, err))
 		return s.noteRetirementFailure(generationID, err)
 	}
 	// The base comes from the deleting transaction: row was read before the
 	// fence, and a rebase in between moved the "based" reference elsewhere.
-	base, baseSuperseded, err := catalog.deleteViewGeneration(ctx, generationID)
+	var base int64
+	var baseSuperseded bool
+	if pass.retired != nil {
+		base, baseSuperseded = pass.retired.base, pass.retired.baseSuperseded
+		recordRefViewSuperseded(baseSuperseded)
+	} else {
+		base, baseSuperseded, err = catalog.deleteViewGeneration(ctx, generationID)
+	}
 	if err != nil {
 		err = contextInterrupt(ctx, err)
 		reason := retireStopReason(ctx, err)
@@ -1141,20 +1151,14 @@ func (s *Store) sweepFencedPayloadGeneration(
 		viewmetrics.Count(viewmetrics.GenerationRetireRefusedTotal, reason)
 		return s.noteRetirementFailure(generationID, err)
 	}
-	// The removed row's "based" reference on its base went with it.
-	noteGenerationReferencesReleased(GenerationReferenceRelease{Removed: generationID, Released: positiveIDs(base)})
-	s.payloadSeals.CompareAndDelete(generationID, seal)
-	// Generation ids are never reused, so a handle still holding the lane
-	// keeps a mutex nothing new can join rather than sharing one with a later
-	// generation.
-	s.resolveLanes.Delete(generationID)
+	s.finishPayloadRetirement(row, seal, base)
+	s.noteGenerationRetired(row, &seal.sweep)
 	if budget.quantum != nil {
 		budget.quantum.CatalogRemoved = true
 		if baseSuperseded {
 			budget.quantum.ReleasedSupersededBase = base
 		}
 	}
-	viewmetrics.Count(viewmetrics.GenerationRetiredTotal, generationOwner(row.OwnerKind))
 	return nil
 }
 
@@ -1370,7 +1374,9 @@ func (s *Store) deletePayloadChunks(
 			}
 			// An edit's writes go first: the chunk waits (bounded) while an
 			// edit-path mutation is announced or a writer is parked on the gate.
-			s.yieldToEditWriters(ctx)
+			if err := s.yieldToEditWriters(ctx); err != nil {
+				return err
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return err

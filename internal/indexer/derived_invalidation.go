@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -64,24 +65,121 @@ type DerivedInvalidationPlan struct {
 	// derived rows. Files also includes metadata refreshes and deleted/frontier
 	// paths, which must not trigger source-row restatement.
 	structuralFiles []string
+	// callerFiles are the files that joined Files only because references in
+	// them are bound again. They were not re-parsed and kept their own rows.
+	callerFiles []string
 }
 
-// hierarchyUnchanged reports whether every file of the plan left its
+// changedFiles is Files without callerFiles: the files that can have lost or
+// changed the rows derived from them.
+func (p DerivedInvalidationPlan) changedFiles() []string {
+	return filesExcept(p.Files, p.callerFiles)
+}
+
+// joinCallers adds files in which references are bound again.
+func (p *DerivedInvalidationPlan) joinCallers(files []string) {
+	p.Merge(DerivedInvalidationPlan{Files: appendUniqueSorted(nil, files...), callerFiles: appendUniqueSorted(nil, files...)})
+}
+
+// joinRetryFiles adds the files of a retried resolution to the derived pass.
+// The retry does not say what they lost, so no file counts as unchanged or
+// covered any more.
+func (r *IndexResult) joinRetryFiles(files []string) {
+	plan := &r.DerivedInvalidation
+	plan.HierarchyUnchanged, plan.callerFiles, r.capabilityPrior = nil, nil, nil
+	plan.Files = appendUniqueSorted(plan.Files, files...)
+	plan.Flags |= DerivedInvalidatesImports | DerivedInvalidatesTests | DerivedInvalidatesContracts
+}
+
+// filesExcept returns the files that drop does not name.
+func filesExcept(files, drop []string) []string {
+	if len(drop) == 0 {
+		return files
+	}
+	dropped := make(map[string]struct{}, len(drop))
+	for _, f := range drop {
+		dropped[f] = struct{}{}
+	}
+	var kept []string
+	for _, f := range files {
+		if _, ok := dropped[f]; !ok {
+			kept = append(kept, f)
+		}
+	}
+	return kept
+}
+
+// hierarchyUnchanged reports whether every changed file of the plan left its
 // hierarchy as it was.
 func (p DerivedInvalidationPlan) hierarchyUnchanged() bool {
-	if len(p.Files) == 0 || len(p.HierarchyUnchanged) < len(p.Files) {
+	files := p.changedFiles()
+	if len(files) == 0 || len(p.HierarchyUnchanged) < len(files) {
 		return false
 	}
 	unchanged := make(map[string]struct{}, len(p.HierarchyUnchanged))
 	for _, f := range p.HierarchyUnchanged {
 		unchanged[f] = struct{}{}
 	}
-	for _, f := range p.Files {
+	for _, f := range files {
 		if _, ok := unchanged[f]; !ok {
 			return false
 		}
 	}
 	return true
+}
+
+// hierarchyUnchangedByBoth is the files whose hierarchy neither of two
+// successive plans changed.
+func hierarchyUnchangedByBoth(first, second DerivedInvalidationPlan) []string {
+	var out []string
+	inFirst, inSecond := first.changedFiles(), second.changedFiles()
+	for _, f := range appendUniqueSorted(first.HierarchyUnchanged, second.HierarchyUnchanged...) {
+		if (slices.Contains(first.HierarchyUnchanged, f) || !slices.Contains(inFirst, f)) &&
+			(slices.Contains(second.HierarchyUnchanged, f) || !slices.Contains(inSecond, f)) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// rederiveUncovered widens p so that every derived row its re-parsed files
+// lost comes back. The eviction took the rows, and the flags say only what
+// changed: a save that changed nothing a family reads relies on prior to put
+// that family's rows back. Without a prior for all the files (a retry or a
+// later save joined the mutation), the families are derived in full.
+//
+// It also names the types whose hierarchy the files' methods belong to: a
+// type can be declared in a file the mutation never touched.
+func (p DerivedInvalidationPlan) rederiveUncovered(g graph.Store, prior *capabilityPrior) DerivedInvalidationPlan {
+	if len(p.structuralFiles) == 0 {
+		return p
+	}
+	covered := prior.covers(p.changedFiles())
+	if !covered {
+		p.Flags |= DerivedInvalidatesRuntime
+	}
+	if covered && (p.hierarchyUnchanged() || !p.Flags.Has(DerivedInvalidatesDeclarations) && len(prior.hierarchy) == 0) {
+		return p
+	}
+	p.Flags |= DerivedInvalidatesDeclarations
+	var methods []string
+	for _, nodes := range g.GetFileNodesByPaths(p.structuralFiles) {
+		for _, node := range nodes {
+			if node != nil && node.Kind == graph.KindMethod {
+				methods = append(methods, node.ID)
+			}
+		}
+	}
+	var owners []string
+	for _, edges := range g.GetOutEdgesByNodeIDs(methods) {
+		for _, edge := range edges {
+			if edge != nil && edge.Kind == graph.EdgeMemberOf && !graph.IsUnresolvedTarget(edge.To) {
+				owners = append(owners, edge.To)
+			}
+		}
+	}
+	p.TypeIDs = appendUniqueSorted(p.TypeIDs, owners...)
+	return p
 }
 
 func (p DerivedInvalidationPlan) Empty() bool {
@@ -102,7 +200,12 @@ func (p *DerivedInvalidationPlan) Merge(other DerivedInvalidationPlan) {
 	p.InertFiles += other.InertFiles
 	p.LegacyFallback = p.LegacyFallback || other.LegacyFallback
 	p.CSharpHierarchyChanged = p.CSharpHierarchyChanged || other.CSharpHierarchyChanged
-	p.Files = appendUniqueSorted(p.Files, other.Files...)
+	files := appendUniqueSorted(p.Files, other.Files...)
+	if len(p.callerFiles)+len(other.callerFiles) > 0 {
+		// A file one of the plans names as changed is no mere caller.
+		p.callerFiles = filesExcept(files, append(slices.Clone(p.changedFiles()), other.changedFiles()...))
+	}
+	p.Files = files
 	p.structuralFiles = appendUniqueSorted(p.structuralFiles, other.structuralFiles...)
 	p.TypeIDs = appendUniqueSorted(p.TypeIDs, other.TypeIDs...)
 	p.HierarchyUnchanged = appendUniqueSorted(p.HierarchyUnchanged, other.HierarchyUnchanged...)

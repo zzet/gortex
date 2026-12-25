@@ -19,7 +19,8 @@ type TopologyStatus struct {
 	// repositories coupled with its own. "reading" or "unknown": the whole
 	// graph, for each mutation that starts before the read lands. "missed": a
 	// read failed, so every repository mutation holds the whole graph until
-	// the process restarts. "unsupported": the store cannot report its
+	// a later read, which the first mutation past a growing delay starts,
+	// succeeds. "unsupported": the store cannot report its
 	// coupling, so every repository mutation holds the whole graph.
 	Coupling string `json:"coupling"`
 	// LastRead is the last read of the coupling that landed or missed.
@@ -88,7 +89,8 @@ func (w *topologyWriter) admit() {
 
 // FrontierReads is the background reading of finished mutations' frontiers:
 // the files queued, the files the read in flight covers, and the repositories
-// whose mutations queued them.
+// whose mutations queued them. It names no repository for files that are read
+// again after a failed read.
 type FrontierReads struct {
 	QueuedFiles   int      `json:"queued_files"`
 	InFlightFiles int      `json:"in_flight_files"`
@@ -180,12 +182,12 @@ func Topology(g graph.Store, repos ...string) TopologyStatus {
 		status.Coupling = "unsupported"
 	case c.store != g:
 		status.Coupling = "unknown"
-	case c.ready:
+	case c.known(g):
 		status.Coupling = "ready"
-	case c.missed:
-		status.Coupling = "missed"
 	case c.seeding:
 		status.Coupling = "reading"
+	case c.missed || len(c.unread) > 0:
+		status.Coupling = "missed"
 	default:
 		status.Coupling = "unknown"
 	}

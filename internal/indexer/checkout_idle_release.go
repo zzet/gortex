@@ -39,6 +39,9 @@ import (
 // layers stood on) only once the last layer standing on it is gone and no route
 // names it.
 //
+// A checkout with no coordinator whose layers stand on a replaced base past the
+// retention window is released much sooner (checkout_stale_base_release.go).
+//
 // Opening a released checkout again is the dormant-checkout path that exists
 // already: the request finds the route pending, gets the labelled base
 // fallback (an explicit selector gets view_building) and activates the
@@ -55,9 +58,10 @@ import (
 // be the user's, made with no session open).
 //
 // Last use is durable (checkout_use, written at most once per checkout per
-// minute) and is the newest of that record, this process's own record of
-// selections, and the checkout's newest generation. Nothing is parked or
-// released in a short grace after the process starts.
+// minute, and up to checkoutUseMaxDelay later while the store is busy) and is
+// the newest of that record, this process's own record of selections, and the
+// checkout's newest generation. Nothing is parked or released in a short grace
+// after the process starts.
 //
 // The scan asks git only when there is something to give back and the
 // checkout is idle by use: a pending or never-built route with no coordinator
@@ -76,9 +80,9 @@ const (
 	idleCheckoutScanMin = 30 * time.Second
 	idleCheckoutScanMax = time.Hour
 	// idleStartGraceMax is the longest grace after a start during which
-	// nothing is parked or released: sessions reconnect and the last minute of
-	// use before a restart may not have been persisted. A shorter configured
-	// interval shortens it.
+	// nothing is parked or released: sessions reconnect, and the last use before
+	// a restart may not have been persisted (checkoutUseMaxDelay). A shorter
+	// configured interval shortens it.
 	idleStartGraceMax = 10 * time.Minute
 	// idleScanBudget bounds one scan pass; the next pass starts where it
 	// stopped.
@@ -86,6 +90,9 @@ const (
 	// checkoutUseWriteEvery is the least time between two persisted last-use
 	// writes of one checkout.
 	checkoutUseWriteEvery = time.Minute
+	// checkoutUseMaxDelay is how long due last-use writes give way to other
+	// writers of the store before they queue for their turn.
+	checkoutUseMaxDelay = 10 * time.Minute
 	// idleCheckoutFinalFlush bounds the last-use flush Close runs.
 	idleCheckoutFinalFlush = 2 * time.Second
 )
@@ -169,7 +176,11 @@ func (s idleSettings) scanEvery() time.Duration {
 	if shortest <= 0 {
 		return idleCheckoutScanMax
 	}
-	return min(max(shortest/2, idleCheckoutScanMin), idleCheckoutScanMax)
+	every := min(max(shortest/2, idleCheckoutScanMin), idleCheckoutScanMax)
+	if s.releaseAfter > 0 {
+		every = min(every, staleBaseReleaseAfter)
+	}
+	return every
 }
 
 // grace is how long after a start nothing is parked or released.
@@ -209,6 +220,9 @@ type idleCheckoutState struct {
 	persisted map[string]time.Time
 	// pending names the checkouts whose lastUse is due to be written.
 	pending map[string]struct{}
+	// delayedSince is when the due writes first gave way to another writer;
+	// zero when they did not.
+	delayedSince time.Time
 	// cursor is where the next scan pass starts in the sorted checkout list.
 	cursor int
 }
@@ -284,21 +298,61 @@ func (s *idleCheckoutState) restorePending(batch map[string]int64) {
 	}
 }
 
+// delay notes that the due writes gave way to another writer.
+func (s *idleCheckoutState) delay(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.delayedSince.IsZero() {
+		s.delayedSince = now
+	}
+}
+
+// mayDelay reports whether the due writes may still give way to other writers.
+func (s *idleCheckoutState) mayDelay(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.delayedSince.IsZero() || now.Sub(s.delayedSince) < checkoutUseMaxDelay
+}
+
+// flushCheckoutUseWhenFree is flushCheckoutUse for the periodic pass: while
+// another write holds the store the last-use writes stay due, for at most
+// checkoutUseMaxDelay. The running process decides by its own record of
+// selections, so the delay matters only to the next start.
+func (l *CheckoutLifecycle) flushCheckoutUseWhenFree(ctx context.Context) error {
+	now := l.clock()
+	if !l.idle.mayDelay(now) {
+		return l.flushCheckoutUse(ctx)
+	}
+	err := l.writeCheckoutUse(ctx, l.catalog.RecordCheckoutUseUnlessBusy)
+	if errors.Is(err, store_sqlite.ErrWriterBusy) {
+		l.idle.delay(now)
+		return nil
+	}
+	return err
+}
+
 // flushCheckoutUse persists the due last-use writes in one transaction. A
 // failure keeps them due; no request waits on it.
 func (l *CheckoutLifecycle) flushCheckoutUse(ctx context.Context) error {
 	if l == nil || l.catalog == nil {
 		return nil
 	}
+	return l.writeCheckoutUse(ctx, l.catalog.RecordCheckoutUse)
+}
+
+func (l *CheckoutLifecycle) writeCheckoutUse(ctx context.Context, record func(context.Context, map[string]int64) (int, error)) error {
 	batch := l.idle.takePending()
 	if len(batch) == 0 {
 		return nil
 	}
-	written, err := l.catalog.RecordCheckoutUse(ctx, batch)
+	written, err := record(ctx, batch)
 	if err != nil {
 		l.idle.restorePending(batch)
 		return err
 	}
+	l.idle.mu.Lock()
+	l.idle.delayedSince = time.Time{}
+	l.idle.mu.Unlock()
 	for checkoutID, at := range batch {
 		l.idle.notePersisted(checkoutID, time.Unix(at, 0))
 	}
@@ -399,15 +453,15 @@ func decideIdleAction(in idleCheckoutInput, held idleHoldings, s idleSettings, s
 	return idleKeep, reason
 }
 
-// ReleaseIdleCheckouts runs one idle pass: it flushes due last-use writes,
-// then (at most once per scan interval) parks idle coordinators and releases
-// idle checkouts, within one pass budget. It returns the checkouts it
-// released.
+// ReleaseIdleCheckouts runs one idle pass: it flushes due last-use writes
+// unless the store is busy, then (at most once per scan interval) parks idle
+// coordinators and releases idle checkouts, within one pass budget. It returns
+// the checkouts it released.
 func (l *CheckoutLifecycle) ReleaseIdleCheckouts(ctx context.Context) ([]string, error) {
 	if l == nil || l.catalog == nil {
 		return nil, nil
 	}
-	if err := l.flushCheckoutUse(ctx); err != nil {
+	if err := l.flushCheckoutUseWhenFree(ctx); err != nil {
 		l.logger.Debug("checkout lifecycle: last-use flush failed", zap.Error(err))
 	}
 	settings := l.idleSettings()
@@ -458,6 +512,7 @@ func (l *CheckoutLifecycle) ReleaseIdleCheckouts(ctx context.Context) ([]string,
 	start := l.idle.cursor % len(checkouts)
 	l.idle.mu.Unlock()
 	sinceStart := now.Sub(time.Unix(l.buildingRecoveryCutoff, 0))
+	stale := &staleBaseScan{l: l}
 	var released []string
 	visited := 0
 	for ; visited < len(checkouts); visited++ {
@@ -465,7 +520,7 @@ func (l *CheckoutLifecycle) ReleaseIdleCheckouts(ctx context.Context) ([]string,
 			break
 		}
 		checkout := checkouts[(start+visited)%len(checkouts)]
-		action, in, held := l.idleDecision(passCtx, checkout, uses[checkout.CheckoutID], settings, sinceStart, now)
+		action, in, held := l.idleDecision(passCtx, checkout, uses[checkout.CheckoutID], settings, stale, sinceStart, now)
 		switch action {
 		case idleRelease:
 			if l.releaseIdleCheckout(passCtx, checkout, now.Sub(in.LastUse), held) {
@@ -489,7 +544,7 @@ func (l *CheckoutLifecycle) ReleaseIdleCheckouts(ctx context.Context) ([]string,
 // working tree last and only for a checkout idle by use — and decides.
 func (l *CheckoutLifecycle) idleDecision(
 	ctx context.Context, checkout store_sqlite.Checkout, use store_sqlite.CheckoutUse,
-	settings idleSettings, sinceStart time.Duration, now time.Time,
+	settings idleSettings, stale *staleBaseScan, sinceStart time.Duration, now time.Time,
 ) (idleAction, idleCheckoutInput, idleHoldings) {
 	in := idleCheckoutInput{Checkout: checkout}
 	var held idleHoldings
@@ -504,8 +559,11 @@ func (l *CheckoutLifecycle) idleDecision(
 	l.coordMu.Unlock()
 	in.Busy = activating || parking || checkout.ActiveIntentTransitionID != "" ||
 		(held.coordinator != nil && held.coordinator.compactionInFlight())
-	if held.coordinator == nil && !held.parked {
-		route, found, err := l.catalog.GetCheckoutRoute(ctx, checkout.CheckoutID)
+	var route store_sqlite.CheckoutRoute
+	if held.coordinator == nil {
+		var found bool
+		var err error
+		route, found, err = l.catalog.GetCheckoutRoute(ctx, checkout.CheckoutID)
 		if err != nil {
 			return idleKeep, in, held
 		}
@@ -533,6 +591,10 @@ func (l *CheckoutLifecycle) idleDecision(
 		if created := time.Unix(row.CreatedAt, 0); created.After(in.LastUse) {
 			in.LastUse = created
 		}
+	}
+	if held.routed && settings.releaseAfter > staleBaseReleaseAfter && now.Sub(in.LastUse) >= staleBaseReleaseAfter &&
+		stale.holds(ctx, route.GraphID, route.CommitGenerationID) {
+		settings.releaseAfter = staleBaseReleaseAfter
 	}
 	action, reason := decideIdleAction(in, held, settings, sinceStart, now)
 	if action == idleKeep {
@@ -693,6 +755,9 @@ func uncommittedPathTime(root, index, rel string, seen time.Time) (time.Time, er
 // A live coordinator is stopped first: it would rebuild the cleared route on
 // its next cycle. A parked record is drained only after the flip succeeds, so
 // a refused flip leaves it parked.
+//
+// A use that resumed the checkout while its working tree was being sampled
+// wins: its coordinator serves the route being given up.
 func (l *CheckoutLifecycle) releaseIdleCheckout(ctx context.Context, checkout store_sqlite.Checkout, idleFor time.Duration, held idleHoldings) bool {
 	route, found, err := l.catalog.GetCheckoutRoute(ctx, checkout.CheckoutID)
 	if err != nil {
@@ -708,6 +773,9 @@ func (l *CheckoutLifecycle) releaseIdleCheckout(ctx context.Context, checkout st
 		return false
 	}
 	live := held.coordinator != nil
+	if !live && l.checkoutInUseAgain(checkout.CheckoutID) {
+		return false
+	}
 	if live {
 		// Its owed retirements move to the lifecycle.
 		l.stopCoordinator(checkout.CheckoutID, checkout.Incarnation, false)
@@ -737,4 +805,16 @@ func (l *CheckoutLifecycle) releaseIdleCheckout(ctx context.Context, checkout st
 		zap.String("checkout", checkout.CheckoutID), zap.Duration("idle", idleFor),
 		zap.Int64("commit_generation", route.CommitGenerationID), zap.Int64("dirty_generation", route.DirtyGenerationID))
 	return true
+}
+
+// checkoutInUseAgain reports a coordinator registered or being built for a
+// checkout.
+func (l *CheckoutLifecycle) checkoutInUseAgain(checkoutID string) bool {
+	l.coordMu.Lock()
+	defer l.coordMu.Unlock()
+	if l.coordinators[checkoutID] != nil {
+		return true
+	}
+	_, activating := l.coordinatorActivating[checkoutID]
+	return activating
 }

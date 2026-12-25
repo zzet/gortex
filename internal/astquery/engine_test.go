@@ -3,6 +3,7 @@ package astquery
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -132,4 +133,27 @@ func TestRun_InMemorySourceAndUncappedErrorsAndParseErrors(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []byte("package p\n"), b)
 	})
+}
+
+func TestRunRetainsRepeatedCaptureSpans(t *testing.T) {
+	const source = "package p\nfunc f() {\n first()\n second()\n}\n"
+	res, err := RunOnSource(t.Context(), Options{Pattern: `
+		(block
+			(statement_list
+				. (expression_statement (call_expression function: (identifier) @callee))
+				. (expression_statement (call_expression function: (identifier) @callee))
+				.)) @match
+	`}, "example.go", "go", []byte(source))
+	require.NoError(t, err)
+	require.Len(t, res.Matches, 1)
+	match := res.Matches[0]
+	assert.Equal(t, map[string]string{"callee": "second"}, match.Captures)
+	assert.ElementsMatch(t, []LineSpan{{Start: 2, End: 5}, {Start: 3, End: 3}, {Start: 4, End: 4}}, match.CaptureSpans)
+
+	wire, err := json.Marshal(match)
+	require.NoError(t, err)
+	var projected Match
+	require.NoError(t, json.Unmarshal(wire, &projected))
+	assert.Equal(t, match.Captures, projected.Captures)
+	assert.Empty(t, projected.CaptureSpans)
 }

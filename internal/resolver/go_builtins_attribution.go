@@ -240,7 +240,7 @@ func (r *Resolver) attributeGoBuiltinCandidates(candidates []*graph.Edge) {
 		if owner := enclosingFunctionForBinding(e.From); owner != "" {
 			ids[owner] = struct{}{}
 		}
-		if detachedSource(e.From) && e.FilePath != "" {
+		if sourceOutsideRepo(e.From) && e.FilePath != "" {
 			ids[e.FilePath] = struct{}{}
 		}
 	}
@@ -343,7 +343,7 @@ func (r *Resolver) attributeGoBuiltinIdentityCandidates(
 			if owner := enclosingFunctionForBinding(identity.From); owner != "" {
 				ids[owner] = struct{}{}
 			}
-			if detachedSource(identity.From) && identity.FilePath != "" {
+			if sourceOutsideRepo(identity.From) && identity.FilePath != "" {
 				ids[identity.FilePath] = struct{}{}
 			}
 		}
@@ -591,7 +591,7 @@ func tryAttributeGoBuiltin(e *graph.Edge, sourceNodes map[string]*graph.Node, ma
 	if boundarySource == nil {
 		boundarySource = sourceNodes[enclosingFunctionForBinding(e.From)]
 	}
-	if boundarySource == nil && detachedSource(e.From) {
+	if sourceOutsideRepo(e.From) && (boundarySource == nil || boundarySource.RepoPrefix == "") {
 		if file := sourceNodes[e.FilePath]; file != nil && file.Kind == graph.KindFile && file.FilePath == e.FilePath {
 			// A detached source spelling may name a different repository even
 			// when recorded at this site; never borrow that file's boundary.
@@ -631,6 +631,15 @@ func tryAttributeGoBuiltin(e *graph.Edge, sourceNodes map[string]*graph.Node, ma
 	oldTo := e.To
 	e.To = newID
 	return oldTo
+}
+
+// sourceOutsideRepo reports whether a source belongs to no repository by its
+// node: it is no node at all, or a function of another module, which a save can
+// have linked before the builtin its result is passed to. The file that records
+// the edge tells the repository then.
+func sourceOutsideRepo(from string) bool {
+	return graph.DetachedEdgeSource(from) || strings.HasPrefix(from, "dep::") || strings.HasPrefix(from, "ext::") ||
+		strings.HasPrefix(from, "external::") || strings.HasPrefix(from, externalCallPrefix)
 }
 
 // isGoBuiltinName reports whether name is in any of the three builtin

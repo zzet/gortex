@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -34,6 +35,7 @@ type relationFreshness struct {
 	projected         bool   // current request served an exact file-local projection
 	storeBusy         bool   // selected store sections were unavailable
 	publishing        bool   // a graph publication kept the walk waiting until its deadline
+	catchingUp        bool   // the impact walk may cross relations a recent edit still owes
 	fileReason        string // an observed reason the request deferred a file projection
 	scope             string
 	state             string   // Empty is fresh internally; explicit responses may render fresh or unknown.
@@ -242,8 +244,9 @@ func simpleCallBoundaryName(name string) bool {
 // of files (graph-keyed), or its current bytes name one of them as a whole
 // identifier, which is how a call added by an edit the graph has not read yet
 // shows up. An id that does not resolve contributes the file and name its
-// spelling carries, so it narrows the scope instead of widening it.
-func (s *Server) relationScope(ctx context.Context, ids, files []string) func(absPath string) bool {
+// spelling carries, so it narrows the scope instead of widening it. The file is
+// named by absolute path or by graph path.
+func (s *Server) relationScope(ctx context.Context, ids, files []string) func(path string) bool {
 	scoped := make(map[string]bool, len(files)+len(ids))
 	for _, file := range files {
 		scoped[s.graphRelPath(ctx, file)] = true
@@ -255,10 +258,11 @@ func (s *Server) relationScope(ctx context.Context, ids, files []string) func(ab
 		if id == "" {
 			continue
 		}
+		id = s.resolveSymbolID(ctx, id)
 		node := reader.GetNode(id)
 		if node == nil {
 			if file := graph.IDFile(id); file != "" {
-				scoped[file] = true
+				scoped[s.graphRelPath(ctx, file)] = true
 			}
 			names = append(names, identifierName(id[strings.LastIndex(id, ":")+1:]))
 			continue
@@ -282,13 +286,25 @@ func (s *Server) relationScope(ctx context.Context, ids, files []string) func(ab
 		facts.mu.RUnlock()
 	}
 	named := make(map[string]bool)
-	return func(absPath string) bool {
-		rel := s.repoRelative(absPath)
+	return func(path string) bool {
+		rel := s.repoRelativeForRequest(ctx, path)
 		if scoped[rel] {
 			return true
 		}
-		hit, seen := named[absPath]
+		hit, seen := named[path]
 		if !seen && len(names) > 0 {
+			absPath := path
+			if !filepath.IsAbs(path) {
+				// A graph path names a file of the checkout this request reads,
+				// not one below the daemon's working directory. Without such a
+				// file there are no pending bytes, and the graph has decided.
+				resolved, err := s.resolveGraphPath(ctx, path)
+				if err != nil {
+					named[path] = false
+					return false
+				}
+				absPath = resolved
+			}
 			data, err := readRegularFile(absPath)
 			// Unknown pending bytes cannot establish that a new caller is unrelated.
 			hit = err != nil || namesAnyIdentifier(data, names)
@@ -296,7 +312,7 @@ func (s *Server) relationScope(ctx context.Context, ids, files []string) func(ab
 				(s.multiIndexer == nil || boundary.prefix != "" && strings.HasPrefix(rel, boundary.prefix+"/")) {
 				hit = namesAnyIdentifier(data, boundary.names)
 			}
-			named[absPath] = hit
+			named[path] = hit
 		}
 		return hit
 	}
@@ -351,6 +367,9 @@ func (f relationFreshness) requireFreshError() *mcp.CallToolResult {
 	if f.publishing {
 		message += "; a graph publication held the impact walk's read until its deadline"
 	}
+	if f.catchingUp {
+		message += "; relations of recent edits are still being resolved"
+	}
 	return mcp.NewToolResultError(message)
 }
 
@@ -364,6 +383,47 @@ func (f relationFreshness) publicationPending() relationFreshness {
 	}
 	f.publishing = true
 	return f
+}
+
+// relationsPending labels an answer whose impact walk may cross relations a
+// recent edit still owes (analysis.ImpactResult.Pending). The edit can lie
+// outside the direct relation scope the label was taken for.
+func (f relationFreshness) relationsPending() relationFreshness {
+	if f.state == "" || f.state == "fresh" {
+		f.state = "pending"
+	}
+	f.catchingUp = true
+	return f
+}
+
+// withFreshImpactWalks makes a require_fresh request's impact walks wait for
+// relations recent edits still owe. The returned function turns an answer that
+// was read without them into a refusal, unless the call may have had effects.
+func withFreshImpactWalks(ctx context.Context, tool string, req mcp.CallToolRequest, freshness requestFreshness) (context.Context, func(*mcp.CallToolResult, error) *mcp.CallToolResult) {
+	if !freshness.requireFresh {
+		return ctx, func(res *mcp.CallToolResult, _ error) *mcp.CallToolResult { return res }
+	}
+	started := time.Now()
+	ctx, parked := reach.WithParkedWait(ctx, freshness.effectiveDeadline(started, ctx))
+	return ctx, func(res *mcp.CallToolResult, err error) *mcp.CallToolResult {
+		if err != nil || res == nil || res.IsError || !parked() || !impactRefusalIsSafe(tool, req) {
+			return res
+		}
+		label := relationFreshness{scope: "relations", waited: time.Since(started)}
+		return label.relationsPending().requireFreshError()
+	}
+}
+
+// impactRefusalIsSafe is lateExactnessRefusalIsSafe for the impact walk, which
+// also knows the read-only shapes of the two conditional writers that walk.
+func impactRefusalIsSafe(tool string, req mcp.CallToolRequest) bool {
+	switch tool {
+	case "analyze":
+		return req.GetString("kind", "") == "impact"
+	case "change_contract":
+		return !req.GetBool("ack", false)
+	}
+	return lateExactnessRefusalIsSafe(tool)
 }
 
 // impactWalkContext bounds the coordination waits of the impact walk by the
@@ -444,7 +504,7 @@ type provisionalSite struct {
 // is among them it is one site without a line: until that edit publishes, the
 // graph's span of the node may not hold, and a line that names the node there
 // may be a new caller or the definition itself.
-func (s *Server) provisionalSites(g graph.Reader, gaps []*mutationReceipt, node *graph.Node) []provisionalSite {
+func (s *Server) provisionalSites(ctx context.Context, g graph.Reader, gaps []*mutationReceipt, node *graph.Node) []provisionalSite {
 	names := []string{identifierName(node.Name)}
 	known := make(map[string]bool)
 	for _, e := range g.GetInEdges(node.ID) {
@@ -455,7 +515,7 @@ func (s *Server) provisionalSites(g graph.Reader, gaps []*mutationReceipt, node 
 	seen := make(map[string]bool)
 	var sites []provisionalSite
 	for _, receipt := range gaps {
-		file := s.repoRelative(receipt.path)
+		file := s.repoRelativeForRequest(ctx, receipt.path)
 		if seen[file] {
 			continue
 		}

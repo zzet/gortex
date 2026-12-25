@@ -29,23 +29,24 @@ const (
 	IntentAnalyze ToolIntent = "analyze"
 )
 
-func (s *Server) resolveScope(ctx context.Context, req mcp.CallToolRequest, intent ToolIntent) (ResolvedScope, *mcp.CallToolResult) {
-	scope, err := s.resolveScopeForRequest(ctx, req, intent)
+func (s *Server) resolveScope(ctx context.Context, req mcp.CallToolRequest, intent ToolIntent, skipLocateDefault ...bool) (ResolvedScope, *mcp.CallToolResult) {
+	scope, err := s.resolveScopeForRequest(ctx, req, intent, skipLocateDefault...)
 	if err != nil {
 		return ResolvedScope{}, mcp.NewToolResultError(err.Error())
 	}
 	return scope, nil
 }
 
-func (s *Server) resolveScopeForRequest(ctx context.Context, req mcp.CallToolRequest, intent ToolIntent) (ResolvedScope, error) {
+func (s *Server) resolveScopeForRequest(ctx context.Context, req mcp.CallToolRequest, intent ToolIntent, skipLocateDefault ...bool) (ResolvedScope, error) {
 	intent = normalizeToolIntent(intent, req.Params.Name)
+	skipDefault := len(skipLocateDefault) > 0 && skipLocateDefault[0]
 
 	repo := strings.TrimSpace(req.GetString("repo", ""))
 	// The selector may be a filesystem path (the CLI defaults to the
 	// caller's working directory) -- normalize to the tracked prefix so
 	// the filter matches what the workspace knows the repo as.
 	if repo != "*" {
-		if p := s.resolveRepoPrefix(repo); p != "" {
+		if p := s.resolveRepoPrefixForRequest(ctx, repo); p != "" {
 			repo = p
 		}
 	}
@@ -74,9 +75,26 @@ func (s *Server) resolveScopeForRequest(ctx context.Context, req mcp.CallToolReq
 	var resolved ResolvedScope
 	var err error
 	if sessWS, sessProj, bound := s.sessionScope(ctx); bound {
-		resolved, err = s.resolveBoundSessionScope(ctx, sessWS, sessProj, workspaceArg, project, repo, ref, scopeArg, scopeRepos, intent, explicitNarrowing)
+		resolved, err = s.resolveBoundSessionScope(ctx, sessWS, sessProj, workspaceArg, project, repo, ref, scopeArg, scopeRepos, intent, explicitNarrowing, skipDefault)
 	} else {
-		resolved, err = s.resolveUnboundScope(ctx, workspaceArg, project, repo, ref, scopeArg, scopeRepos, intent, explicitNarrowing)
+		resolved, err = s.resolveUnboundScope(ctx, workspaceArg, project, repo, ref, scopeArg, scopeRepos, intent, explicitNarrowing, skipDefault)
+	}
+	if err != nil {
+		return ResolvedScope{}, err
+	}
+	return s.excludeBareOwnerRepos(ctx, resolved), nil
+}
+
+// resolveRepoScope resolves the scope of one repository prefix, for a caller
+// that reads no scope arguments. It applies the session's boundary as
+// resolveScopeForRequest does; an empty prefix takes the intent's default.
+func (s *Server) resolveRepoScope(ctx context.Context, prefix string, intent ToolIntent) (ResolvedScope, error) {
+	var resolved ResolvedScope
+	var err error
+	if sessWS, sessProj, bound := s.sessionScope(ctx); bound {
+		resolved, err = s.resolveBoundSessionScope(ctx, sessWS, sessProj, "", "", prefix, "", "", nil, intent, prefix != "", false)
+	} else {
+		resolved, err = s.resolveUnboundScope(ctx, "", "", prefix, "", "", nil, intent, prefix != "", false)
 	}
 	if err != nil {
 		return ResolvedScope{}, err
@@ -93,7 +111,7 @@ func normalizeToolIntent(intent ToolIntent, toolName string) ToolIntent {
 	}
 }
 
-func (s *Server) resolveBoundSessionScope(ctx context.Context, sessWS, sessProj, workspaceArg, project, repo, ref, scopeArg string, scopeRepos map[string]bool, intent ToolIntent, explicitNarrowing bool) (ResolvedScope, error) {
+func (s *Server) resolveBoundSessionScope(ctx context.Context, sessWS, sessProj, workspaceArg, project, repo, ref, scopeArg string, scopeRepos map[string]bool, intent ToolIntent, explicitNarrowing, skipLocateDefault bool) (ResolvedScope, error) {
 	resolved := ResolvedScope{
 		WorkspaceID: sessWS,
 		ProjectID:   sessProj,
@@ -158,7 +176,7 @@ func (s *Server) resolveBoundSessionScope(ctx context.Context, sessWS, sessProj,
 
 	if !explicitNarrowing {
 		if s.scopeIntentDefaultsEnabled() {
-			return s.applyIntentDefault(ctx, resolved, intent), nil
+			return s.applyIntentDefault(ctx, resolved, intent, skipLocateDefault), nil
 		}
 		// Layer-A compatibility: no explicit narrowing in a bound session
 		// stays on the session project, with the repo allow-set clamped to
@@ -220,7 +238,7 @@ func (s *Server) resolveBoundSessionScope(ctx context.Context, sessWS, sessProj,
 	return resolved, nil
 }
 
-func (s *Server) resolveUnboundScope(ctx context.Context, workspaceArg, project, repo, ref, scopeArg string, scopeRepos map[string]bool, intent ToolIntent, explicitNarrowing bool) (ResolvedScope, error) {
+func (s *Server) resolveUnboundScope(ctx context.Context, workspaceArg, project, repo, ref, scopeArg string, scopeRepos map[string]bool, intent ToolIntent, explicitNarrowing, skipLocateDefault bool) (ResolvedScope, error) {
 	resolved := ResolvedScope{
 		WorkspaceID: s.scopeWorkspace,
 		ProjectID:   s.scopeProject,
@@ -239,7 +257,7 @@ func (s *Server) resolveUnboundScope(ctx context.Context, workspaceArg, project,
 	}
 
 	if !explicitNarrowing && s.scopeIntentDefaultsEnabled() {
-		return s.applyIntentDefault(ctx, resolved, intent), nil
+		return s.applyIntentDefault(ctx, resolved, intent, skipLocateDefault), nil
 	}
 
 	if scopeRepos != nil {
@@ -278,7 +296,7 @@ func (s *Server) scopeIntentDefaultsEnabled() bool {
 	return s.scopeIntentDefaults
 }
 
-func (s *Server) applyIntentDefault(ctx context.Context, resolved ResolvedScope, intent ToolIntent) ResolvedScope {
+func (s *Server) applyIntentDefault(ctx context.Context, resolved ResolvedScope, intent ToolIntent, skipLocateDefault bool) ResolvedScope {
 	resolved.ProjectID = ""
 	// The session repo ceiling is the floor of every intent default, not
 	// an optional extra: for a session bound to the repos its cwd
@@ -290,10 +308,16 @@ func (s *Server) applyIntentDefault(ctx context.Context, resolved ResolvedScope,
 	if len(ceiling) > 0 {
 		resolved.Applied = appliedForRepoSet(ceiling)
 	}
-	if intent != IntentLocate {
+	if intent != IntentLocate || skipLocateDefault {
 		return resolved
 	}
-	repo, _ := s.sessionLocality(ctx)
+	var repo string
+	if view := requestViewPathRoot(ctx); view.root != "" && view.explicit && !requestReadsCommittedTree(ctx) {
+		repo = view.repoPrefix
+	}
+	if repo == "" {
+		repo, _ = s.sessionLocality(ctx)
+	}
 	if repo == "" || (ceiling != nil && !ceiling[repo]) {
 		return resolved
 	}

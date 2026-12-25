@@ -50,6 +50,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -208,6 +209,62 @@ func (c *Collection) FindForFile(relPath string) *Map {
 		}
 	}
 	return nil
+}
+
+// ScopeAt finds the nearest ancestor in a directory-keyed policy table.
+// The empty prefix represents the repository root, as in DirPrefix.
+func ScopeAt[T any](byRoot map[string]T, dir string) T {
+	for dir != "." && dir != "" && dir != "/" {
+		if value, ok := byRoot[dir]; ok {
+			return value
+		}
+		dir = path.Dir(dir)
+	}
+	return byRoot[""]
+}
+
+// Changes compares the two effective policies once at each scope boundary.
+// Retain unchanged child scopes in the table: they mask a changed parent.
+func (c *Collection) Changes(next *Collection) map[string]bool {
+	if c == nil && next == nil {
+		return nil
+	}
+	index := func(coll *Collection) map[string]*Map {
+		byRoot := make(map[string]*Map, len(coll.Maps()))
+		for _, m := range coll.Maps() {
+			if byRoot[m.DirPrefix] == nil {
+				byRoot[m.DirPrefix] = m // first scope wins, as in FindForFile
+			}
+		}
+		return byRoot
+	}
+	before, after := index(c), index(next)
+	changes := make(map[string]bool)
+	anyChanged := false
+	for _, roots := range []map[string]*Map{before, after} {
+		for dir := range roots {
+			if _, seen := changes[dir]; !seen {
+				changes[dir] = !ScopeAt(before, dir).Equal(ScopeAt(after, dir))
+				anyChanged = anyChanged || changes[dir]
+			}
+		}
+	}
+	if !anyChanged {
+		return nil
+	}
+	return changes
+}
+
+// Equal compares the effective alias targets, not the config location or the
+// tree's probe callback. An inheriting child can select the same parent map.
+func (m *Map) Equal(other *Map) bool {
+	if m == nil || other == nil {
+		return m == other
+	}
+	return m.joinTarget("") == other.joinTarget("") && slices.EqualFunc(m.Entries, other.Entries, func(a, b Alias) bool {
+		return a.AliasPrefix == b.AliasPrefix && a.AliasSuffix == b.AliasSuffix && a.HasWildcard == b.HasWildcard &&
+			a.TargetPrefix == b.TargetPrefix && a.TargetSuffix == b.TargetSuffix && slices.Equal(a.Targets, b.Targets)
+	})
 }
 
 // Resolve maps modulePath against m's aliases and returns the
@@ -442,8 +499,40 @@ func underSkippedDir(rel string) bool {
 // multi-target aliases with the same probe set, and order their scopes the
 // same way.
 func LoadTree(t Tree) *Collection {
+	collection, _ := LoadTreeMissing(t)
+	return collection
+}
+
+// MissingParent is a config the tree lacks although a scope config extends it
+// by a relative path, directly or through another parent. The options it would
+// have supplied are unknown, so an alias it declares does not resolve.
+type MissingParent struct {
+	Config string // the scope config, a repo-relative slash path
+	Parent string // the missing file, likewise
+}
+
+// Misses reports whether imports in file could resolve through the options the
+// missing parent would supply. FindForFile decides: the nearest config that
+// sets alias options answers alone, so such a config below p.Config rules the
+// parent out. A nearer config without alias options has no scope, and the
+// lookup passes it by.
+func (c *Collection) Misses(p MissingParent, file string) bool {
+	dir := path.Dir(p.Config)
+	if dir == "." {
+		dir = ""
+	} else if !strings.HasPrefix(file, dir+"/") {
+		return false
+	}
+	nearest := c.FindForFile(path.Dir(file))
+	return nearest == nil || len(nearest.DirPrefix) <= len(dir)
+}
+
+// LoadTreeMissing is LoadTree plus the missing parents of the scope configs.
+// A parent the reader does not need (the child already sets both options) or
+// does not follow (a package specifier, a path outside the root) is not listed.
+func LoadTreeMissing(t Tree) (*Collection, []MissingParent) {
 	if t == nil {
-		return nil
+		return nil, nil
 	}
 	var scopes []*Map
 	configs := configReader{tree: t, docs: make(map[string]*configDocument)}
@@ -459,7 +548,7 @@ func LoadTree(t Tree) *Collection {
 			scopes = append(scopes, m)
 		}
 	})
-	return NewCollection(scopes)
+	return NewCollection(scopes), configs.missing
 }
 
 // Load walks repoRoot for tsconfig.json / jsconfig.json files and
@@ -486,7 +575,7 @@ func LoadObserved(repoRoot string, observe func(rel string, data []byte, found b
 		return nil
 	}
 	defer dir.Close()
-	return LoadTree(dirTree{root: repoRoot, dir: dir, observe: observe})
+	return LoadTree(dirTree{root: repoRoot, dir: dir, observe: observe, boundary: gitstate.NewCheckoutBoundary(repoRoot)})
 }
 
 // IsScopeConfig reports whether a repo-relative slash path is a config the
@@ -510,7 +599,7 @@ func LoadFiles(repoRoot string, rels []string, observe func(rel string, data []b
 	sorted := append([]string(nil), rels...)
 	// WalkDir's order: scopes with equally long prefixes keep visit order.
 	sort.Slice(sorted, func(i, j int) bool { return WalkOrderLess(sorted[i], sorted[j]) })
-	return LoadTree(listedTree{dirTree: dirTree{root: repoRoot, dir: dir, observe: observe}, files: sorted})
+	return LoadTree(listedTree{dirTree: dirTree{root: repoRoot, dir: dir, observe: observe, boundary: gitstate.NewCheckoutBoundary(repoRoot)}, files: sorted})
 }
 
 // WalkOrderLess orders slash paths the way filepath.WalkDir visits them:
@@ -551,7 +640,7 @@ func (t listedTree) Files(visit func(rel string)) {
 // directory. The optional extra has exactly the form "directory/file".
 func WorkingTree(root, extra string, scopeFiles ...string) Tree {
 	dir, file := path.Split(extra)
-	return dirTree{root: root, extraDir: strings.TrimSuffix(dir, "/"), extraFile: file, scopeFiles: scopeFiles}
+	return dirTree{root: root, boundary: gitstate.NewCheckoutBoundary(root), extraDir: strings.TrimSuffix(dir, "/"), extraFile: file, scopeFiles: scopeFiles}
 }
 
 // WorkingTreeVisits reports whether the walk of WorkingTree(root, extra,
@@ -577,6 +666,7 @@ func WorkingTreeVisits(rel, extra string, scopeFiles ...string) bool {
 // dirTree is the working copy at a root: the tree Load reads.
 type dirTree struct {
 	root                string
+	boundary            gitstate.CheckoutBoundary
 	dir                 *os.Root // shared config reads during LoadObserved
 	observe             func(string, []byte, bool)
 	extraDir, extraFile string
@@ -608,6 +698,9 @@ func (t dirTree) Files(visit func(rel string)) {
 				}
 				return filepath.SkipDir
 			}
+			if p != t.root && t.boundary.NestedRoot(p) {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if !IsConfigFileName(d.Name()) && !slices.Contains(t.scopeFiles, d.Name()) {
@@ -623,6 +716,9 @@ func (t dirTree) Files(visit func(rel string)) {
 }
 
 func (t dirTree) Read(rel string) ([]byte, bool) {
+	if t.boundary.NestedFile(rel) {
+		return nil, false
+	}
 	dir := t.dir
 	if dir == nil {
 		var err error
@@ -648,6 +744,7 @@ func (t dirTree) Exists(rel string) bool {
 // parseConfig resolves inherited options and probes targets in the same tree.
 func (r *configReader) parseConfig(rel, dirPrefix string) *Map {
 	var co configOptions
+	r.scope = rel
 	r.inherit(rel, 0, make(map[string]int), &co)
 	if co.baseURL == "" && co.paths == nil {
 		return nil
@@ -703,6 +800,9 @@ type configDocument struct {
 type configReader struct {
 	tree Tree
 	docs map[string]*configDocument // nil for a missing file
+
+	scope   string // the scope config being parsed
+	missing []MissingParent
 }
 
 func (r *configReader) read(rel string) *configDocument {
@@ -724,12 +824,16 @@ func (r *configReader) read(rel string) *configDocument {
 // Visit in precedence order: the child first, then parents right to left.
 // A shallower revisit can reach ancestors cut off by the depth limit.
 func (r *configReader) inherit(rel string, depth int, visited map[string]int, effective *configOptions) {
-	if prev, seen := visited[rel]; depth >= 32 || seen && prev <= depth {
+	prev, seen := visited[rel]
+	if depth >= 32 || seen && prev <= depth {
 		return
 	}
 	visited[rel] = depth
 	raw := r.read(rel)
 	if raw == nil {
+		if depth > 0 && !seen {
+			r.missing = append(r.missing, MissingParent{Config: r.scope, Parent: rel})
+		}
 		return
 	}
 	if effective.baseURL == "" && raw.CompilerOptions.BaseURL != nil {

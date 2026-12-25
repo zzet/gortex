@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -11,15 +12,14 @@ import (
 
 // Relative per-row indexed payload cost weights for generation cost accounting.
 //
-// Each weight approximates the SQLite B-tree table and secondary-index payload
-// weight carried by one row in `nodes` (WITHOUT ROWID table plus secondary
-// indexes and symbol FTS entries) or `edges` (table plus secondary indexes).
+// `generation_row_counts` tracks only nodes and edges, so together the two
+// weights stand for the whole store: an edge pays for its row, its indexes and
+// its texts, and a node for its own and for every other table (symbol FTS,
+// contract state, clone shingles, analysis, `ref_facts`).
 //
 // Important boundaries:
 //   - Generations share B-tree pages across generations.
-//   - Auxiliary tables (`files`, `generation_file_masks`, symbol FTS, contract
-//     state, `ref_facts`, `vectors`) add separate overhead not tracked by
-//     `generation_row_counts`.
+//   - The other tables per node vary with the language and the enrichments.
 //   - Internal page slack and fragmentation vary with write and sweep churn.
 //
 // Therefore these weights produce a comparable relative indexed-payload
@@ -27,19 +27,19 @@ import (
 // immediately reclaimable today.
 const (
 	// IndexedNodeCostBytes is the approximate relative SQLite indexed payload
-	// weight of one row in `nodes` (table plus secondary indexes).
-	// On the representative 3-generation calibration fixture (1,800 nodes,
-	// 3,600 edges; TestGenerationPayloadCostWeightCalibration), live SQLite
-	// page allocation measured ~2,549 B/node (constant ratio ~0.80x).
-	IndexedNodeCostBytes int64 = 2048
+	// weight of one row in `nodes` with everything a store holds besides edges.
+	// Freshly indexed stores of 0.8M to 4M edges hold 2,814 to 4,082 B/node, of
+	// which `nodes` and its indexes take 1,560 to 2,149. With both weights the
+	// estimate is 0.87 to 1.10 times their size, and 0.96 to 1.02 times that of
+	// a store with up to 32 ref views.
+	IndexedNodeCostBytes int64 = 3328
 	// IndexedEdgeCostBytes is the approximate relative SQLite indexed payload
 	// weight of one row in `edges` (table plus secondary indexes).
 	// On the representative 3-generation calibration fixture (1,800 nodes,
 	// 3,600 edges; TestGenerationPayloadCostWeightCalibration), live SQLite
-	// page allocation measured ~515 B/edge (constant ratio ~1.99x). Together
-	// with IndexedNodeCostBytes, 1.29M nodes + 3.81M edges yields ~6.5 GB,
-	// matching the ~6.9 GB order of magnitude observed on production stores.
-	IndexedEdgeCostBytes int64 = 1024
+	// page allocation measured ~184 B/edge (constant ratio ~1.39x). A large
+	// store measures 255 to 270 B/edge with its symbol and path texts.
+	IndexedEdgeCostBytes int64 = 256
 )
 
 // generationCostBatchSize bounds one SQL IN list for GenerationPayloadCosts.
@@ -293,4 +293,59 @@ func generationPayloadCost(id int64, state ViewGenerationState, sourceBytes int6
 		cost.IndexedBytesEstimate = EstimateIndexedPayloadBytes(nodes.Int64, edges.Int64)
 	}
 	return cost
+}
+
+// BaseCorpusCost is what generation zero holds for one repository, by the
+// counts the indexer recorded when it last indexed it. Rows other passes add
+// later (resolution, enrichment) are missing from them.
+type BaseCorpusCost struct {
+	Nodes, Edges         int64
+	IndexedBytesEstimate int64
+}
+
+// BaseCorpusCosts reads generation zero's per-repository counters: one row per
+// indexed repository, never the corpus.
+func (c *Catalog) BaseCorpusCosts(ctx context.Context) (map[string]BaseCorpusCost, error) {
+	if c == nil || c.store.coreless() {
+		return nil, errMaintenanceNoCore
+	}
+	rows, err := c.store.readPool().QueryContext(ctx,
+		`SELECT repo_prefix, node_count, edge_count FROM repo_index_state WHERE view_gen = ?`, baseViewGeneration)
+	if err != nil {
+		return nil, fmt.Errorf("base corpus costs: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]BaseCorpusCost{}
+	for rows.Next() {
+		var prefix string
+		var cost BaseCorpusCost
+		if err := rows.Scan(&prefix, &cost.Nodes, &cost.Edges); err != nil {
+			return nil, fmt.Errorf("base corpus costs: %w", err)
+		}
+		cost.IndexedBytesEstimate = EstimateIndexedPayloadBytes(cost.Nodes, cost.Edges)
+		out[prefix] = cost
+	}
+	return out, rows.Err()
+}
+
+// BaseCorpusTotal reads the maintained count of everything in generation zero,
+// which has no per-repository split. False means the counters are not seeded.
+func (c *Catalog) BaseCorpusTotal(ctx context.Context) (BaseCorpusCost, bool, error) {
+	if c == nil || c.store.coreless() {
+		return BaseCorpusCost{}, false, errMaintenanceNoCore
+	}
+	if !c.store.RowCountersReady() {
+		return BaseCorpusCost{}, false, nil
+	}
+	var cost BaseCorpusCost
+	err := c.store.readPool().QueryRowContext(ctx,
+		`SELECT nodes, edges FROM `+rowCountsTable+` WHERE view_gen = ?`, baseViewGeneration).Scan(&cost.Nodes, &cost.Edges)
+	if errors.Is(err, sql.ErrNoRows) {
+		return BaseCorpusCost{}, true, nil
+	}
+	if err != nil {
+		return BaseCorpusCost{}, false, fmt.Errorf("base corpus total: %w", err)
+	}
+	cost.IndexedBytesEstimate = EstimateIndexedPayloadBytes(cost.Nodes, cost.Edges)
+	return cost, true, nil
 }

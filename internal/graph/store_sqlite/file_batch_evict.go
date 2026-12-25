@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -28,7 +30,7 @@ const (
 )
 
 // EvictFiles removes a bounded file replacement set in one transaction. The
-// two edge deletes deliberately use indexed from_id/to_id predicates instead
+// two edge deletes deliberately use indexed endpoint predicates instead
 // of an OR expression. Ordinary node frontiers stay in SQLite; only affected
 // shared contract records are read to preserve surviving owners.
 func (s *Store) EvictFiles(filePaths []string) (nodesRemoved, edgesRemoved int) {
@@ -78,11 +80,8 @@ func uniqueEvictPaths(filePaths []string) []string {
 // refused write leaves the graph and the digest as they were. A nil error
 // always means the cleared digest is durable.
 //
-// keep names incoming edges the caller re-adds unchanged in its next
-// AddBatch: their rows survive the eviction instead of being deleted and
-// inserted again (AddBatch ignores an edge already present). Each kept edge
-// must target a node the caller re-adds; until then it dangles.
-func (s *Store) EvictFilesWithNodeIDsAndFence(filePaths, nodeIDs []string, fenceRepo string, keep []*graph.Edge) (nodesRemoved, edgesRemoved int, err error) {
+// A caller that has the files' new rows at hand uses ReplaceFiles.
+func (s *Store) EvictFilesWithNodeIDsAndFence(filePaths, nodeIDs []string, fenceRepo string) (nodesRemoved, edgesRemoved int, err error) {
 	paths := uniqueEvictPaths(filePaths)
 	if len(paths) == 0 {
 		return 0, 0, s.SetTSAliasDigest(fenceRepo, "")
@@ -91,19 +90,17 @@ func (s *Store) EvictFilesWithNodeIDsAndFence(filePaths, nodeIDs []string, fence
 	if !ok {
 		return 0, 0, s.SetTSAliasDigest(fenceRepo, "")
 	}
-	keepJSON, err := keptEdgeKeysJSON(keep)
-	if err != nil {
-		return 0, 0, err
-	}
-	return s.evictByPredicateFenced(evictFilesPredicate, pathsJSON, evictThisGeneration, true, fenceRepo, keepJSON, nodeIDs...)
+	return s.evictByPredicateFenced(evictFilesPredicate, pathsJSON, evictThisGeneration, true, fenceRepo, nodeIDs...)
 }
 
 // keptEdgeKeysJSON encodes the logical keys (the edges UNIQUE columns but
-// view_gen) of the edges an eviction keeps; "" for none.
+// view_gen) of the edges an eviction keeps; "" for none. An edge with no file
+// of its own is not kept: a receipt describes it by its source's file, which
+// only the AddBatch reads.
 func keptEdgeKeysJSON(keep []*graph.Edge) (string, error) {
 	keys := make([][5]any, 0, len(keep))
 	for _, e := range keep {
-		if e != nil {
+		if e != nil && e.FilePath != "" {
 			keys = append(keys, [5]any{e.From, e.To, string(e.Kind), e.FilePath, e.Line})
 		}
 	}
@@ -113,6 +110,16 @@ func keptEdgeKeysJSON(keep []*graph.Edge) (string, error) {
 	raw, err := json.Marshal(keys)
 	return string(raw), err
 }
+
+// notKeptEdgeSQL leaves out the edges of keptEdgeKeysJSON. NOT IN would do the
+// same, but it has to tell "not in the list" from "the list has a NULL", which
+// json_extract could return: SQLite then reads the whole list for every edge
+// that isn't in it, over a second for a large file. keptEdgeKeysJSON writes no NULL.
+const notKeptEdgeSQL = ` AND ((from_key, to_key, kind, file_key, line) IN (SELECT source.key, target.key, json_extract(kept.value, '$[2]'), path.key, json_extract(kept.value, '$[4]')
+  FROM json_each(?) AS kept
+  CROSS JOIN symbol_ids AS source ON source.text = json_extract(kept.value, '$[0]')
+  CROSS JOIN symbol_ids AS target ON target.text = json_extract(kept.value, '$[1]')
+  CROSS JOIN edge_paths AS path ON path.text = json_extract(kept.value, '$[3]'))) IS NOT TRUE`
 
 // evictByPredicate is the common SQLite-native scope eviction path. The
 // predicate is always one of the package constants above, never caller SQL.
@@ -139,18 +146,17 @@ func (s *Store) evictByPredicate(predicate string, arg any, scope evictScope) (n
 // the receipt can stay complete instead of forcing the whole-graph fallback
 // resolve.
 func (s *Store) evictByPredicateResult(predicate string, arg any, scope evictScope, extraNodeIDs ...string) (nodesRemoved, edgesRemoved int, retErr error) {
-	return s.evictByPredicateFenced(predicate, arg, scope, false, "", "", extraNodeIDs...)
+	return s.evictByPredicateFenced(predicate, arg, scope, false, "", extraNodeIDs...)
 }
 
 // evictByPredicateFenced is evictByPredicateResult that, when clearAliasFence
 // is set, also clears fenceRepo's ts_alias_state digest in the same
 // transaction. The flag is explicit because a single-repo fenceRepo is "".
-// keepJSON (keptEdgeKeysJSON) lists incoming edges the delete leaves alone.
-func (s *Store) evictByPredicateFenced(predicate string, arg any, scope evictScope, clearAliasFence bool, fenceRepo, keepJSON string, extraNodeIDs ...string) (nodesRemoved, edgesRemoved int, retErr error) {
+func (s *Store) evictByPredicateFenced(predicate string, arg any, scope evictScope, clearAliasFence bool, fenceRepo string, extraNodeIDs ...string) (nodesRemoved, edgesRemoved int, retErr error) {
 	// An administrative sweep changes every view, regardless of the calling
 	// handle. Base invalidation advances every view's mutation witness too.
 	if scope == evictAllGenerations && s.viewGen != baseViewGeneration {
-		return s.atBase().evictByPredicateFenced(predicate, arg, scope, clearAliasFence, fenceRepo, keepJSON, extraNodeIDs...)
+		return s.atBase().evictByPredicateFenced(predicate, arg, scope, clearAliasFence, fenceRepo, extraNodeIDs...)
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -160,14 +166,44 @@ func (s *Store) evictByPredicateFenced(predicate string, arg any, scope evictSco
 		return 0, 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after Commit is a no-op
-	if err := s.runEvictWriteHook(clearAliasFence); err != nil {
+	done, err := s.evictTx(context.Background(), tx, predicate, arg, scope, clearAliasFence, fenceRepo, FileReplacement{NodeIDs: extraNodeIDs})
+	if err != nil {
 		return 0, 0, err
 	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	s.finishEvictionLocked(done)
+	return done.nodesRemoved, done.edgesRemoved, nil
+}
 
-	ctx := context.Background()
+// eviction is what evictTx did, for finishEvictionLocked to publish once its
+// transaction has committed.
+type eviction struct {
+	scope                      evictScope
+	nodesRemoved, edgesRemoved int
+	changed                    bool
+	bindingsChanged            bool
+	invalidatedAnalysis        bool
+	// detached says edges recorded in a replaced file under no node of its
+	// were rewritten.
+	detached bool
+	// receipt describes the change; nil fails active receipts closed.
+	receipt *sqliteMutationReceiptAccumulator
+}
+
+// evictTx runs an eviction's writes in tx, under writeMu. next names the rows
+// of a bounded file eviction that stay in place, if any.
+func (s *Store) evictTx(ctx context.Context, tx *sql.Tx, predicate string, arg any, scope evictScope, clearAliasFence bool, fenceRepo string, next FileReplacement) (done eviction, err error) {
+	done.scope = scope
+	extraNodeIDs := next.NodeIDs
+	replacing := scope == evictThisGeneration && len(next.Nodes) > 0
+	if err := s.runEvictWriteHook(clearAliasFence); err != nil {
+		return done, err
+	}
 	if scope == evictAllGenerations {
 		if err := rejectBareOwnerPrefixRemoval(ctx, tx, arg); err != nil {
-			return 0, 0, err
+			return done, err
 		}
 	}
 	// The fence goes first, ahead of the no-candidate early commit below, so a
@@ -175,7 +211,7 @@ func (s *Store) evictByPredicateFenced(predicate string, arg any, scope evictSco
 	// replaces rows.
 	if clearAliasFence {
 		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO ts_alias_state (view_gen, repo_prefix, digest) VALUES (?, ?, '')`, s.viewGen, fenceRepo); err != nil {
-			return 0, 0, err
+			return done, err
 		}
 	}
 	// A generation-scoped eviction appends the residual conjunct to every
@@ -198,7 +234,7 @@ func (s *Store) evictByPredicateFenced(predicate string, arg any, scope evictSco
 		var ok bool
 		extraJSON, ok = projectionJSON(extraNodeIDs)
 		if !ok || scope != evictThisGeneration {
-			return 0, 0, errors.New("invalid bounded file identity eviction")
+			return done, errors.New("invalid bounded file identity eviction")
 		}
 	}
 	candidateScoped, candidateArgs := fileIdentityEvictionScope(scoped, scopeArgs, extraJSON, s.viewGen)
@@ -207,9 +243,9 @@ func (s *Store) evictByPredicateFenced(predicate string, arg any, scope evictSco
 	// not touch another generation's bindings for the same path.
 	bindingsResult, err := tx.ExecContext(ctx, `DELETE FROM semantic_binding_types WHERE `+scoped, scopeArgs...)
 	if err != nil {
-		return 0, 0, err
+		return done, err
 	}
-	bindingsChanged := semanticBindingWriteChanged(bindingsResult)
+	done.bindingsChanged = semanticBindingWriteChanged(bindingsResult)
 	if extraJSON != "" {
 		// A compiler binding belongs to the physical source file, even when
 		// its old node IDs or scalar path used a native separator spelling.
@@ -218,9 +254,9 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
   (SELECT CAST(value AS TEXT) FROM json_each(?)) AND view_gen = ?) AND view_gen = ?`,
 			extraJSON, s.viewGen, s.viewGen)
 		if err != nil {
-			return 0, 0, err
+			return done, err
 		}
-		bindingsChanged = semanticBindingWriteChanged(result) || bindingsChanged
+		done.bindingsChanged = semanticBindingWriteChanged(result) || done.bindingsChanged
 	}
 	// File eviction is also used while reparsing. Keep its failure ledger until
 	// the indexer confirms that indexing succeeded or the file was deleted.
@@ -230,11 +266,11 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 	// later run could honour it.
 	if predicate == evictRepoPredicate || predicate == evictNonEmptyRepoPredicate {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM file_index_failures WHERE `+scoped, scopeArgs...); err != nil {
-			return 0, 0, err
+			return done, err
 		}
 		// The indexer's resumeUntrusted latch (runDeferredEnrich) relies on this.
 		if _, err := tx.ExecContext(ctx, `DELETE FROM enrichment_resume WHERE `+scoped, scopeArgs...); err != nil {
-			return 0, 0, err
+			return done, err
 		}
 	}
 	// A repository's first cold drain has no existing nodes, but the incoming
@@ -245,21 +281,26 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 	// outlive every candidate node.
 	var hasCandidates bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM nodes WHERE `+candidateScoped+` LIMIT 1)`, candidateArgs...).Scan(&hasCandidates); err != nil {
-		return 0, 0, err
+		return done, err
+	}
+	keep := next.Keep
+	files := append(slices.Clone(next.Paths), next.LegacyPaths...)
+	if replacing {
+		var kept replacedRows
+		if err := s.replaceDetachedEdgesTx(ctx, tx, files, `SELECT id FROM nodes WHERE `+candidateScoped, candidateArgs, next.Edges, &kept); err != nil {
+			return done, err
+		}
+		done.detached = kept.edgesRemoved > 0 || len(kept.edges) > 0
+		done.edgesRemoved += kept.edgesRemoved
+		keep = append(slices.Clone(keep), kept.edges...)
+	}
+	keepJSON, err := keptEdgeKeysJSON(keep)
+	if err != nil {
+		return done, err
 	}
 	if !hasCandidates {
-		if err := tx.Commit(); err != nil {
-			return 0, 0, err
-		}
-		s.finishAnalysisMutationLocked(false)
-		if bindingsChanged {
-			if scope == evictAllGenerations {
-				s.payloadInputAdminRevision.Add(1)
-			} else {
-				s.noteContractUnknownSemanticBindingsLocked()
-			}
-		}
-		return 0, 0, nil
+		done.changed = done.detached
+		return done, nil
 	}
 
 	// File eviction may retain shared canonicals or retire off-file targets
@@ -269,7 +310,7 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 	if scope == evictThisGeneration && (predicate == evictFilePredicate || predicate == evictFilesPredicate) {
 		plan, err = s.planContractFileEvictionTx(tx, predicate, arg, candidateScoped, candidateArgs, extraJSON)
 		if err != nil {
-			return 0, 0, err
+			return done, err
 		}
 		if plan.affectedJSON != "" {
 			nodeScoped = `((` + candidateScoped + `) AND kind <> ?) OR (id IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND kind = ? AND view_gen = ?)`
@@ -324,73 +365,129 @@ WHERE file_path IN (SELECT file_path FROM nodes WHERE id IN
 			_ = rows.Close()
 		}
 		if err == nil {
+			// The re-add finds a kept edge present and records nothing for
+			// it, but the eviction still took whatever was derived from it
+			// (a cross-repository edge beside it, say). Its file is part of
+			// the change exactly as when the edge was deleted and re-added.
+			for _, e := range keep {
+				if e != nil && e.FilePath != "" {
+					recordSQLiteAddedEdge(delta, e, e.FilePath)
+				}
+			}
+			// Resolution binds nothing to or through a row under no node, so the
+			// files that record such rows describe their removal in full.
+			if done.detached {
+				for _, path := range files {
+					delta.changedFiles[path] = struct{}{}
+				}
+			}
 			receiptDelta = delta
 		}
 	}
 	scalarChanges, ownerEdgesRemoved, err := s.applyContractFileEvictionTx(tx, plan)
 	if err != nil {
-		return 0, 0, err
+		return done, err
 	}
-	edgesRemoved += ownerEdgesRemoved
+	done.edgesRemoved += ownerEdgesRemoved
 
 	scopedNodes := `SELECT id FROM nodes WHERE ` + nodeScoped
-	for _, column := range []string{"from_id", "to_id"} {
-		query, args := `DELETE FROM edges WHERE `+column+` IN (`+scopedNodes+`)`+edgeScope, edgeArgs
-		if column == "to_id" && keepJSON != "" {
+	var kept replacedRows
+	if replacing {
+		if err := s.replaceOutgoingEdgesTx(ctx, tx, files, scopedNodes, edgeArgs, next, &kept); err != nil {
+			return done, err
+		}
+		done.edgesRemoved += kept.edgesRemoved
+	}
+	scopedKeys := `SELECT key FROM symbol_ids WHERE text IN (` + scopedNodes + `)`
+	for _, column := range []string{"from_key", "to_key"} {
+		if replacing && column == "from_key" {
+			continue
+		}
+		query, args := incidentEdgesDeleteSQL(column, scopedKeys, edgeScope), edgeArgs
+		if column == "to_key" && keepJSON != "" {
 			// A kept edge's source survives, so only the incoming delete
 			// could reach it.
-			query += ` AND (from_id, to_id, kind, file_path, line) NOT IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
-  json_extract(value, '$[2]'), json_extract(value, '$[3]'), json_extract(value, '$[4]') FROM json_each(?))`
+			query += notKeptEdgeSQL
 			args = append(append([]any(nil), edgeArgs...), keepJSON)
 		}
-		result, err := countEdgeWrite(tx.ExecContext(ctx, query, args...))
+		if replacing {
+			// An edge between two of the files' own nodes was decided above.
+			query += ` AND from_key NOT IN (` + scopedKeys + `)`
+			args = append(append([]any(nil), args...), nodeArgs...)
+			if back, ok := projectionJSON(next.returningFiles()); ok {
+				query += ` AND NOT (kind = ? AND to_key IN (SELECT key FROM symbol_ids WHERE text IN (SELECT value FROM json_each(?))))`
+				args = append(args, string(graph.EdgeCoChange), back)
+			}
+		}
+		result, err := countEdgeWrite(readIndexed(query, func(query string) (sql.Result, error) {
+			return tx.ExecContext(ctx, query, args...)
+		}))
 		if err != nil {
-			return 0, 0, err
+			return done, err
 		}
 		removed, err := result.RowsAffected()
 		if err != nil {
-			return 0, 0, err
+			return done, err
 		}
-		edgesRemoved += int(removed)
+		done.edgesRemoved += int(removed)
 	}
-	result, err := countNodeWrite(tx.ExecContext(ctx, `DELETE FROM nodes WHERE `+nodeScoped, nodeArgs...))
+	nodeDelete, deleteArgs := `DELETE FROM nodes WHERE `+nodeScoped, nodeArgs
+	if replacing {
+		if err := s.keepReplacedNodesTx(ctx, tx, nodeScoped, nodeArgs, next.Nodes, &kept); err != nil {
+			return done, err
+		}
+		if len(kept.nodes) > 0 {
+			keptJSON, err := json.Marshal(slices.Collect(maps.Keys(kept.nodes)))
+			if err != nil {
+				return done, err
+			}
+			nodeDelete = `DELETE FROM nodes WHERE (` + nodeScoped + `) AND id NOT IN (SELECT value FROM json_each(?))`
+			deleteArgs = append(append([]any(nil), nodeArgs...), string(keptJSON))
+		}
+		if receiptDelta != nil {
+			kept.recordReceipt(receiptDelta)
+		}
+	}
+	result, err := countNodeWrite(tx.ExecContext(ctx, nodeDelete, deleteArgs...))
 	if err != nil {
-		return 0, 0, err
+		return done, err
 	}
 	removed, err := result.RowsAffected()
 	if err != nil {
-		return 0, 0, err
+		return done, err
 	}
-	nodesRemoved = int(removed)
-	changed := nodesRemoved > 0 || edgesRemoved > 0 || scalarChanges > 0
-	invalidatedAnalysis := false
-	if changed && s.analysisGenerationPresent {
+	done.nodesRemoved = int(removed)
+	done.changed = done.nodesRemoved > 0 || done.edgesRemoved > 0 || scalarChanges > 0 || len(kept.nodes) > 0 || len(kept.edges) > 0 || done.detached
+	if done.changed && s.analysisGenerationPresent {
 		if err := s.invalidateAnalysisViewTx(tx); err != nil {
-			return 0, 0, err
+			return done, err
 		}
-		invalidatedAnalysis = true
+		done.invalidatedAnalysis = true
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, 0, err
+	if scalarChanges == 0 {
+		done.receipt = receiptDelta
 	}
+	return done, nil
+}
 
-	if invalidatedAnalysis {
+// finishEvictionLocked publishes a committed eviction. Callers hold writeMu.
+func (s *Store) finishEvictionLocked(done eviction) {
+	if done.invalidatedAnalysis {
 		s.analysisGenerationPresent = s.analysisLatchRemaining
 	}
-	s.finishAnalysisMutationLocked(changed)
-	if (changed || bindingsChanged) && scope == evictAllGenerations {
+	s.finishAnalysisMutationLocked(done.changed)
+	if (done.changed || done.bindingsChanged) && done.scope == evictAllGenerations {
 		s.payloadInputAdminRevision.Add(1)
-	} else if bindingsChanged {
+	} else if done.bindingsChanged {
 		s.noteContractUnknownSemanticBindingsLocked()
 	}
-	if changed {
-		if receiptDelta != nil && scalarChanges == 0 {
-			s.mergeMutationReceiptLocked(receiptDelta)
+	if done.changed {
+		if done.receipt != nil {
+			s.mergeMutationReceiptLocked(done.receipt)
 		} else {
 			s.markMutationReceiptsIncompleteLocked()
 		}
 	}
-	return nodesRemoved, edgesRemoved, nil
 }
 
 // recordSQLiteEvictedNode describes one doomed node to a receipt delta. An
@@ -469,7 +566,7 @@ type contractFileEvictionPlan struct {
 func contractFileEvictionFrontierSQL(scoped string) string {
 	affected := `SELECT id FROM nodes WHERE ` + scoped + `
 UNION ALL
-SELECT to_id FROM edges WHERE from_id IN (SELECT id FROM nodes WHERE ` + scoped + `)
+SELECT (SELECT text FROM symbol_ids WHERE key = to_key) FROM edges WHERE from_key IN (SELECT key FROM symbol_ids WHERE text IN (SELECT id FROM nodes WHERE ` + scoped + `))
   AND view_gen = ? AND kind IN (?, ?, ?)`
 	return `SELECT ` + lookupNodeCols + ` FROM nodes
 WHERE view_gen = ? AND kind = ? AND id IN (` + affected + `)`
@@ -482,8 +579,8 @@ WHERE view_gen = ? AND kind = ? AND id IN (` + affected + `)`
 // alone, reading every edge of the generation once per chunk (1.9 s cold on a
 // large store, under 1 ms driven from the ids). The rows carry duplicates when
 // several owners name one target; the caller's discovered set drops them.
-const contractFileEvictionClosureSQL = `SELECT e.to_id FROM json_each(?) AS doomed
-CROSS JOIN edges AS e ON e.from_id = CAST(doomed.value AS TEXT)
+const contractFileEvictionClosureSQL = `SELECT ` + qualifiedToText + ` FROM json_each(?) AS doomed
+CROSS JOIN edges AS e ON e.from_key = (SELECT key FROM symbol_ids WHERE text = CAST(doomed.value AS TEXT))
 WHERE e.view_gen = ? AND e.kind IN (?, ?, ?)`
 
 func (s *Store) planContractFileEvictionTx(tx *sql.Tx, predicate string, arg any, scoped string, scopeArgs []any, extraIDsJSON string) (contractFileEvictionPlan, error) {
@@ -588,13 +685,13 @@ func (s *Store) planContractFileEvictionTx(tx *sql.Tx, predicate string, arg any
 	for len(pending) > 0 {
 		for start := 0; start < len(pending); start += 128 {
 			chunkJSON, _ := projectionJSON(pending[start:min(start+128, len(pending))])
-			rows, err = tx.Query(`SELECT owner.to_id, owner.from_id, source.repo_prefix, owner.meta
+			rows, err = tx.Query(`SELECT (SELECT text FROM symbol_ids WHERE key = owner.to_key), (SELECT text FROM symbol_ids WHERE key = owner.from_key), source.repo_prefix, owner.meta
 FROM edges AS owner
-JOIN nodes AS source ON source.id = owner.from_id AND source.view_gen = ?
-WHERE owner.to_id IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+CROSS JOIN nodes AS source ON source.id = (SELECT text FROM symbol_ids WHERE key = owner.from_key) AND source.view_gen = ?
+WHERE owner.to_key IN (SELECT key FROM symbol_ids WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))
   AND owner.view_gen = ? AND owner.kind IN (?, ?, ?)
   AND source.file_path NOT IN (SELECT CAST(value AS TEXT) FROM json_each(?))
-  AND owner.file_path NOT IN (SELECT CAST(value AS TEXT) FROM json_each(?))`,
+  AND owner.file_key NOT IN (SELECT key FROM edge_paths WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))`,
 				s.viewGen, chunkJSON, s.viewGen,
 				string(graph.EdgeProvides), string(graph.EdgeConsumes), string(graph.EdgeHandlesRoute),
 				plan.filesJSON, plan.filesJSON)
@@ -735,6 +832,14 @@ WHERE view_gen = ? AND kind = ?
 	return plan, nil
 }
 
+// evictedOwnerEdgesDeleteSQL deletes the owner edges of a list of contracts that
+// evicted files record.
+const evictedOwnerEdgesDeleteSQL = `
+DELETE FROM edges` + edgesByToHint + `
+WHERE to_key IN (SELECT key FROM symbol_ids WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))
+  AND file_key IN (SELECT key FROM edge_paths WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))
+  AND view_gen = ? AND kind IN (?, ?, ?)`
+
 func (s *Store) applyContractFileEvictionTx(tx *sql.Tx, plan contractFileEvictionPlan) (nodesChanged, edgesRemoved int, err error) {
 	if plan.affectedJSON == "" {
 		return 0, 0, nil
@@ -751,17 +856,30 @@ func (s *Store) applyContractFileEvictionTx(tx *sql.Tx, plan contractFileEvictio
 	// A retained canonical used to be deleted wholesale. Retire its removed
 	// file's incident owner rows even when their symbolic source survives.
 	// Do not discover unrelated FilePath-only edges outside affectedJSON.
-	result, err := countEdgeWrite(tx.Exec(`DELETE FROM edges
-WHERE to_id IN (SELECT CAST(value AS TEXT) FROM json_each(?))
-  AND file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
-  AND view_gen = ? AND kind IN (?, ?, ?)`,
-		plan.affectedJSON, plan.filesJSON, s.viewGen,
-		string(graph.EdgeProvides), string(graph.EdgeConsumes), string(graph.EdgeHandlesRoute)))
+	result, err := countEdgeWrite(readIndexed(evictedOwnerEdgesDeleteSQL, func(query string) (sql.Result, error) {
+		return tx.Exec(query, plan.affectedJSON, plan.filesJSON, s.viewGen,
+			string(graph.EdgeProvides), string(graph.EdgeConsumes), string(graph.EdgeHandlesRoute))
+	}))
 	if err != nil {
 		return 0, 0, err
 	}
 	count, err := result.RowsAffected()
 	return nodesChanged, int(count), err
+}
+
+// incidentEdgesDeleteSQL deletes the edges whose column is one of the keys a
+// subquery selects. scope is the condition on the generation. Without one a whole
+// repository goes, from every generation: the planner then chooses the index.
+func incidentEdgesDeleteSQL(column, keys, scope string) string {
+	hint := ""
+	switch {
+	case scope == "":
+	case column == "from_key":
+		hint = edgesByFromHint
+	default:
+		hint = edgesByToHint
+	}
+	return `DELETE FROM edges` + hint + ` WHERE ` + column + ` IN (` + keys + `)` + scope
 }
 
 // Keep the two indexed legs separate: a path frontier and a primary-key ID

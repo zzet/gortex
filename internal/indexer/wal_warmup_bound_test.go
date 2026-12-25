@@ -41,12 +41,14 @@ func walBoundCorpus(packages, files, funcs int, variant string) map[string]strin
 	return tree
 }
 
-// walPeakSampler samples the store's -wal file every few milliseconds on a
-// goroutine the case joins: the peak size, the log frames appended (frames
-// across resets count from the reset, a lower bound) and the peak of every log
-// cycle a reset closed. The reclaim resets these logs with a TRUNCATE
-// checkpoint, so a reset shows as the file dropping to under half the size
-// the cycle reached; the cycle is counted in the phase the reset happens in.
+// walPeakSampler samples the store's log every few milliseconds on a goroutine
+// the case joins: the peak size of the -wal file, the log frames appended
+// (frames across resets count from the reset, a lower bound) and the peak of
+// every log cycle a reset closed. A reset is the log starting over, which
+// changes the salt in its header. The reclaim cuts the file to do so; after a
+// copy by the loader of a first index the next write starts at the beginning
+// of the file, which keeps its size. The cycle is counted in the phase the
+// reset happens in.
 type walPeakSampler struct {
 	store   *store_sqlite.Store
 	walPath string
@@ -58,7 +60,7 @@ type walPeakSampler struct {
 	peak    map[string]int64
 	written map[string]int64
 	cycles  map[string][]int64
-	cycle   int64 // peak of the cycle open now
+	cycle   int64 // log bytes the cycle open now has reached
 }
 
 func startWALPeakSampler(store *store_sqlite.Store, dbPath string) *walPeakSampler {
@@ -83,11 +85,11 @@ func startWALPeakSampler(store *store_sqlite.Store, dbPath string) *walPeakSampl
 			s.mu.Lock()
 			s.written[s.phase] += delta.Bytes
 			s.peak[s.phase] = max(s.peak[s.phase], size)
-			if s.cycle > 0 && size < s.cycle/2 {
+			if delta.Reset && s.cycle > 0 {
 				s.cycles[s.phase] = append(s.cycles[s.phase], s.cycle)
 				s.cycle = 0
 			}
-			s.cycle = max(s.cycle, size)
+			s.cycle = max(s.cycle, mark.LogBytes())
 			s.mu.Unlock()
 		}
 	}()
@@ -146,7 +148,7 @@ func TestColdIndexAndResolveKeepWALUnderBound(t *testing.T) {
 	const bound = int64(boundMB) << 20
 	t.Setenv("GORTEX_SQLITE_WAL_RECLAIM_MB", fmt.Sprint(thresholdMB))
 	t.Setenv("GORTEX_SQLITE_WAL_BOUND_MB", fmt.Sprint(boundMB))
-	packages, files, funcs := 10, 40, 30
+	packages, files, funcs := 14, 40, 30
 	if testing.Short() {
 		t.Skip("writes several hundred megabytes of WAL")
 	}
@@ -244,7 +246,7 @@ func TestColdIndexAndResolveKeepWALUnderBound(t *testing.T) {
 	// peak stays under a hard ceiling, and the log is back under the bound
 	// after the cold index (checked above).
 	//
-	// The cold phase's cycles are flat (about 17-22 MB, the index seal's
+	// The cold phase's cycles are flat (about 4-18 MB, the index seal's
 	// last one about 33 MB), so its second half must not sit wholly above
 	// twice the bound and its first half. The generation build's
 	// do climb today, on every platform: each hold that crosses the bound

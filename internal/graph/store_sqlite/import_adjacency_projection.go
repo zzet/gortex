@@ -8,24 +8,28 @@ import (
 	"github.com/zzet/gortex/internal/graphpath"
 )
 
-// importAdjacencyProjectionSQL has two deliberately narrow branches. The
-// first is the hot path: edges_by_file selects only import rows for requested
-// caller files and the node primary key excludes orphan/misattributed edges,
-// matching Store adjacency semantics. The second emits only a sentinel when
-// an import owned by a requested file has blank or mismatched edge provenance;
-// the resolver then falls back to the ordinary node/adjacency path.
+// importAdjacencyProjectionSQL has a hot branch and two sentinel branches. The
+// hot path: edges_by_file selects only import rows for requested caller files
+// and the node lookup excludes orphan/misattributed edges, matching Store
+// adjacency semantics. The sentinels emit a row only when an import owned by a
+// requested file has mismatched or blank edge provenance; the resolver then
+// falls back to the ordinary node/adjacency path.
 //
-// The sentinel branch pins its join order with CROSS JOIN (an inner join
-// SQLite never reorders): the requested file's nodes drive, and each node's
-// import rows are one edges_by_from probe on (view_gen, from_id, kind).
-// Left to the planner, it drove from edges_by_from on the view_gen prefix
-// alone — every edge of the generation, once per requested file — which on a
-// ~900k-edge repository cost ~0.2–3 s per caller file and made the
-// incremental resolver's reachability preparation take minutes.
+// Import edges leave the file node, whose ID is the file's path, so the
+// mismatch sentinel probes edges_by_from for that one source. Probing it for
+// every node of the file read the index entries of all the file's edges: for
+// the 700 callers of a hub file, 80% of the pages of the whole query, and
+// seconds when they were not in memory. The blank sentinel covers any source.
+//
+// Every branch pins its join order with CROSS JOIN (an inner join SQLite never
+// reorders). Left to the planner, the mismatch sentinel once drove from
+// edges_by_from on the view_gen prefix alone, every edge of the generation once
+// per requested file, which on a ~900k-edge repository cost ~0.2–3 s per caller
+// file.
 //
 // The hot branch is pinned the same way, for the same kind of reason: the
 // requested paths drive, each one is an edges_by_file probe, and each import
-// row's source node is a primary-key lookup on (id, view_gen). Unpinned and
+// row's source node is a primary-key lookup on (view_gen, id). Unpinned and
 // without sqlite_stat1 rows — which is the state of a store the resolver runs
 // against straight after a cold direct-to-disk load — the planner read
 // `source.view_gen = ?` as a selective equality and drove the branch from
@@ -36,25 +40,30 @@ const importAdjacencyProjectionSQL = `
 WITH requested(file_path) AS (
     SELECT CAST(value AS TEXT) FROM json_each(?)
 )
-SELECT e.file_path, e.to_id, 0 AS malformed
+SELECT r.file_path, ` + qualifiedToText + `, 0 AS malformed
 FROM requested AS r
 CROSS JOIN edges AS e INDEXED BY edges_by_file
-  ON e.file_path = r.file_path AND e.kind = ? AND e.view_gen = ?
+  ON e.file_key = (SELECT key FROM edge_paths WHERE text = r.file_path) AND e.kind = ? AND e.view_gen = ?
 CROSS JOIN nodes AS source
-  ON source.id = e.from_id AND source.view_gen = e.view_gen AND source.file_path = e.file_path
+  ON source.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND source.view_gen = e.view_gen AND source.file_path = r.file_path
 UNION ALL
 SELECT r.file_path, '', 1 AS malformed
 FROM requested AS r
 WHERE EXISTS (
     SELECT 1
-    FROM nodes AS source INDEXED BY nodes_by_file
-    CROSS JOIN edges AS e INDEXED BY edges_by_from
-      ON e.from_id = source.id AND e.view_gen = source.view_gen
-    WHERE source.file_path = r.file_path
-      AND e.kind = ?
-      AND e.file_path <> source.file_path
-      AND source.view_gen = ?
-)`
+    FROM edges AS e INDEXED BY edges_by_from
+    CROSS JOIN nodes AS source
+      ON source.id = r.file_path AND source.view_gen = e.view_gen AND source.file_path = r.file_path
+    WHERE e.from_key = (SELECT key FROM symbol_ids WHERE text = r.file_path) AND e.kind = ? AND e.view_gen = ?
+      AND e.file_key IS NOT (SELECT key FROM edge_paths WHERE text = r.file_path)
+)
+UNION ALL
+SELECT source.file_path, '', 1 AS malformed
+FROM edges AS e INDEXED BY edges_by_file
+CROSS JOIN nodes AS source
+  ON source.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND source.view_gen = e.view_gen
+WHERE e.file_key = (SELECT key FROM edge_paths WHERE text = '') AND e.kind = ? AND e.view_gen = ?
+  AND source.file_path IN (SELECT file_path FROM requested)`
 
 var _ graph.ImportAdjacencyProjector = (*Store)(nil)
 
@@ -102,6 +111,7 @@ func (s *Store) ProjectImportAdjacency(filePaths []string) (map[string][]string,
 		}
 		rows, err := s.db.Query(importAdjacencyProjectionSQL,
 			string(payload), string(graph.EdgeImports), s.viewGen,
+			string(graph.EdgeImports), s.viewGen,
 			string(graph.EdgeImports), s.viewGen)
 		if err != nil {
 			return nil, false

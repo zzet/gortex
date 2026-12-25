@@ -64,8 +64,14 @@ func TestPlanDeepTierByEvent(t *testing.T) {
 			if _, err := f.planner.Validate(t.Context(), flipped, "", nil); err == nil {
 				t.Fatal("a resealed manifest whose deep flag disagrees with its matrix validated")
 			}
-			if summary := m.Summary(); !strings.Contains(summary, "Deep-only work") {
-				t.Fatalf("summary does not report the deep-only work:\n%s", summary)
+			state := "omitted"
+			if tc.deep {
+				state = "included"
+			}
+			for _, want := range []string{"macOS watcher race job: **" + state, "Bench harness tests: **" + state} {
+				if summary := m.Summary(); !strings.Contains(summary, want) {
+					t.Fatalf("summary lacks %q:\n%s", want, summary)
+				}
 			}
 		})
 	}

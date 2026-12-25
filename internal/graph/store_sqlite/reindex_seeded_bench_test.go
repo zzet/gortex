@@ -106,7 +106,7 @@ func readBackConversions(b *testing.B, store *Store, batch []graph.EdgeReindex) 
 	for _, r := range batch {
 		var n int
 		if err := store.db.QueryRow(
-			`SELECT COUNT(*) FROM edges WHERE to_id = ? AND kind = ?`,
+			`SELECT COUNT(*) FROM edges_text WHERE to_id = ? AND kind = ?`,
 			r.Edge.To, string(r.Edge.Kind)).Scan(&n); err != nil {
 			b.Fatal(err)
 		}
@@ -115,7 +115,7 @@ func readBackConversions(b *testing.B, store *Store, batch []graph.EdgeReindex) 
 		}
 		var conf float64
 		if err := store.db.QueryRow(
-			`SELECT confidence FROM edges WHERE file_path = ? AND line = ?`,
+			`SELECT confidence FROM edges_text WHERE file_path = ? AND line = ?`,
 			r.Edge.FilePath, r.Edge.Line).Scan(&conf); err != nil {
 			b.Fatal(err)
 		}

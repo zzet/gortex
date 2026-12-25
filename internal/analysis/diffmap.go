@@ -25,6 +25,18 @@ import (
 // point the agent at `ranges`, which reads the graph instead of git.
 var ErrNotInWorkTree = errors.New("not inside a git work tree")
 
+// GitDiffRoot preserves path whitespace and reports a non-repository like a failed diff.
+func GitDiffRoot(ctx context.Context, dir string) (string, error) {
+	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		if failure := gitDiffFailure(ctx, dir, err); errors.Is(failure, ErrNotInWorkTree) {
+			return "", failure
+		}
+		return "", fmt.Errorf("git repository discovery failed: %w", err)
+	}
+	return strings.TrimSuffix(string(out), "\n"), nil
+}
+
 // gitDiffFailure classifies a failed diff only when Git positively reports
 // that discovery found no repository under the same directory and environment.
 func gitDiffFailure(ctx context.Context, dir string, diffErr error) error {
@@ -159,6 +171,22 @@ type DiffResult struct {
 	// at least one non-ignored file inside it).
 	UntrackedAtLeast int `json:"untracked_at_least,omitempty"`
 	matchSpans       []MatchSpan
+}
+
+// WriteIdentity writes everything the symbol join reads from the diff. Two
+// diffs that write the same bytes join to the same symbols of the same graph.
+// The report hunks alone do not tell a deleted line from a changed one.
+func (d *DiffResult) WriteIdentity(w io.Writer) {
+	for _, hunk := range d.Hunks {
+		fmt.Fprintf(w, "%#v\n", hunk)
+	}
+	for _, span := range d.matchSpans {
+		fmt.Fprintf(w, "%#v\n", span)
+	}
+	for _, change := range d.FileChanges {
+		fmt.Fprintf(w, "%#v\n", change)
+	}
+	fmt.Fprintf(w, "%t %d\n", d.UntrackedTruncated, d.UntrackedAtLeast)
 }
 
 // MapGitDiff parses git diff output and maps changed lines to symbols in the graph.
@@ -390,18 +418,21 @@ func ancestorRelDirs(rootRel, curRel string) []string {
 	if curRel == "" || curRel == rootRel {
 		return nil
 	}
-	prefix := rootRel + "/"
+	// "." is a repoRoot that is itself untracked; its descendants carry no prefix.
+	prefix, acc := rootRel+"/", rootRel
+	if rootRel == "." {
+		prefix, acc = "", ""
+	}
 	if !strings.HasPrefix(curRel, prefix) {
 		return nil
 	}
 	parts := strings.Split(strings.TrimPrefix(curRel, prefix), "/")
 	out := make([]string, 0, len(parts))
-	acc := rootRel
 	for _, part := range parts {
 		if part == "" {
 			continue
 		}
-		acc = acc + "/" + part
+		acc = path.Join(acc, part)
 		out = append(out, acc)
 	}
 	return out
@@ -686,7 +717,7 @@ func MapGitWorktreeChangesContext(ctx context.Context, g graph.Reader, repoRoot,
 				continue
 			}
 			cleanDir := cleanDiffPath(trimmed)
-			if cleanDir == "" || cleanDir == "." || cleanDir == ".." || strings.HasPrefix(cleanDir, "../") || strings.HasPrefix(cleanDir, "/") || seenDirs[cleanDir] {
+			if cleanDir == "" || cleanDir == ".." || strings.HasPrefix(cleanDir, "../") || strings.HasPrefix(cleanDir, "/") || seenDirs[cleanDir] {
 				continue
 			}
 			seenDirs[cleanDir] = true
@@ -1234,6 +1265,16 @@ func joinHunksToSymbolsContext(ctx context.Context, g graph.Reader, repoPrefix s
 // otherwise silently zero out — every hunk drops, every diff-driven tool
 // reports an empty changeset.
 func GitDiffArgs(scope, baseRef string, unified int) []string {
+	// --relative scopes output and paths to the directory git runs in (the
+	// indexed root, via -C), so a root that is a subfolder of a larger
+	// repository sees only its own changes, with root-relative paths. At the
+	// repository top level it changes nothing.
+	return append(gitDiffScopeArgs(scope, baseRef), fmt.Sprintf("--unified=%d", unified), "--relative")
+}
+
+// gitDiffScopeArgs is the part of the argv that chooses what is compared,
+// without an output format.
+func gitDiffScopeArgs(scope, baseRef string) []string {
 	args := []string{
 		"-c", "diff.mnemonicPrefix=false",
 		"-c", "diff.noprefix=false",
@@ -1258,11 +1299,7 @@ func GitDiffArgs(scope, baseRef string, unified int) []string {
 		args = append(args, baseRef+"...HEAD")
 	default: // unstaged — bare `git diff`
 	}
-	// --relative scopes output and paths to the directory git runs in (the
-	// indexed root, via -C), so a root that is a subfolder of a larger
-	// repository sees only its own changes, with root-relative paths. At the
-	// repository top level it changes nothing.
-	return append(args, fmt.Sprintf("--unified=%d", unified), "--relative")
+	return args
 }
 
 func buildDiffArgs(scope, baseRef string) []string {

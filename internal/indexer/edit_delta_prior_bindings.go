@@ -18,8 +18,9 @@ import (
 //     and the prior reference sat at the same line relative to that
 //     declaration's start (an edit elsewhere in the file shifts both alike);
 //   - the prior reference had the same kind and named the same symbol: its
-//     target's name is the fresh reference's bare name, and exactly one prior
-//     target with the same receiver and qualification evidence matches;
+//     target's name is the fresh reference's bare name, a Go reference can mean
+//     the target as it is written, and exactly one prior target with the same
+//     receiver and qualification evidence matches;
 //   - the target survives: a target in a reparsed file keeps its identity and
 //     its declaration (not among the changed names);
 //   - nothing in the batch can change the candidates: no declaration of the
@@ -123,7 +124,7 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 				if _, ok := priorBindingKinds[edge.Kind]; !ok {
 					continue
 				}
-				if edge.To == "" || graph.IsUnresolvedTarget(edge.To) || graph.IsStub(edge.To) {
+				if edge.To == "" || graph.IsUnresolvedTarget(edge.To) || graph.IsStub(edge.To) || rustImportedCall(edge) {
 					continue
 				}
 				// Prior lexical shadows, module shadows, and local require() bindings
@@ -214,7 +215,7 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 					continue
 				}
 				target := targets[candidate.target]
-				if target == nil || target.Name != name {
+				if target == nil || target.Name != name || otherGoForm(edge, target) {
 					continue
 				}
 				if _, inReparsed := reparsed[target.FilePath]; inReparsed {

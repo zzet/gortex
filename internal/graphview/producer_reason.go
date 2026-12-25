@@ -12,3 +12,12 @@ const ReasonDeferredToFollowup = "deferred_to_followup"
 // publication. Only acknowledgment of its exact work tokens clears the debt;
 // replacing or deleting a file does not establish completion.
 const ReasonContractsPending = "contracts_pending"
+
+// ReasonExtendedConfigMissing is the reason a generation records, with the
+// state incomplete, for local resolution and incoming edges when a tsconfig or
+// jsconfig it resolved through extends a file its tree does not hold, such as
+// a generated config that git ignores. Imports through the aliases that file
+// declares are left unresolved. Building the same tree again gives the same
+// result, so the generation stays reusable; code tells it from a truncated
+// closure, which a new build may complete, by this fixed token.
+const ReasonExtendedConfigMissing = "extended_config_missing"

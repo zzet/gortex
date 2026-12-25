@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"go.uber.org/zap"
+	"maps"
 	"sort"
 	"strings"
 
@@ -51,13 +52,14 @@ func (s *Server) handleFindCoChangingSymbols(ctx context.Context, req mcp.CallTo
 	var targetFile string
 	switch {
 	case symbolID != "":
+		symbolID = s.resolveSymbolID(ctx, symbolID)
 		n := s.readerFor(ctx).GetNode(symbolID)
 		if n == nil {
 			return mcp.NewToolResultError("symbol not found: " + symbolID), nil
 		}
 		targetFile = n.FilePath
 	case filePath != "":
-		targetFile = filePath
+		targetFile = s.graphRelPath(ctx, filePath)
 	default:
 		return mcp.NewToolResultError("one of symbol_id or file_path is required"), nil
 	}
@@ -263,9 +265,11 @@ func (s *Server) coChangeFailure() error {
 	return s.cochangeErr
 }
 
-// mineCoChange populates the co-change caches. It prefers EdgeCoChange
-// edges already present in the graph (an enriched snapshot); only when
-// none exist does it mine `git log`.
+// mineCoChange populates the co-change caches: from the EdgeCoChange edges
+// already present in the graph, and from `git log` for every repository whose
+// history still has to be mined (cochange.Due). That some edges are there does
+// not show that a repository was mined: they can be another repository's, or
+// the few that an older version left when it read the files again.
 //
 // The mine populates the in-memory caches AND persists the mined
 // pairs as EdgeCoChange edges (cochange.AddEdges) so a subsequent daemon
@@ -276,9 +280,9 @@ func (s *Server) coChangeFailure() error {
 // analyze[clusters] partition cache (keyed on NodeCount/EdgeCount/
 // EdgeIdentityRevisions) being invalidated by edge-count drift. That
 // concern was about CONTINUOUS drift; here the persist is bounded —
-// mineCoChange runs once per process (sync.Once) and the fast path skips
-// the mine once edges exist — so the edge count (and the clusters token)
-// moves at most ONCE per graph, triggering a single recompute rather
+// mineCoChange runs once per process (sync.Once) and skips a repository
+// that is marked as mined — so the edge count (and the clusters token)
+// moves at most ONCE per repository, triggering a single recompute rather
 // than per-restart thrash. Co-change edges are partition-irrelevant
 // (edgeWeight 0; both endpoints are KindFile nodes, filtered out of
 // community detection), so that one recompute yields the same partition.
@@ -288,7 +292,7 @@ func (s *Server) coChangeFailure() error {
 // path already persisted via AddEdges; this aligns the lazy daemon path
 // with it. Refreshing stale co-change after a HEAD move is still a manual
 // `gortex enrich cochange` (or a cold reindex) — the lazy path does not
-// auto-re-mine once edges exist.
+// auto-re-mine a repository it has mined.
 func (s *Server) mineCoChange() {
 	ctx, done, ok := s.admitBackground()
 	if !ok {
@@ -321,14 +325,17 @@ func (s *Server) mineCoChangeContext(ctx context.Context) {
 	scores := map[string]map[string]float64{}
 	counts := map[string]map[string]int{}
 
-	if s.coChangeFromEdgesContext(ctx, scores, counts) {
-		if ctx.Err() != nil {
-			return
-		}
+	links := s.coChangeFromEdgesContext(ctx, scores, counts)
+	if ctx.Err() != nil {
+		return
+	}
+	due := s.enrichmentTargets(ctx, "")
+	maps.DeleteFunc(due, func(prefix, _ string) bool { return !cochange.Due(s.graph, prefix, links[prefix]) })
+	if len(due) == 0 {
 		s.storeCoChange(scores, counts)
 		// The co-change graph COULD be refreshed by re-mining git log,
-		// but was NOT: persisted EdgeCoChange edges already exist, so the
-		// lazy path serves them as-is. If history advanced since the last
+		// but was NOT: every repository's history was mined before, so the
+		// lazy path serves the persisted edges as-is. If history advanced since the last
 		// mine these counts are stale until an explicit refresh. Surface
 		// that rather than silently serving possibly-stale data.
 		if s.logger != nil {
@@ -346,10 +353,7 @@ func (s *Server) mineCoChangeContext(ctx context.Context) {
 	// mutation raised lazily from a read path, which the authority could
 	// neither order against a live index mutation nor supersede with a later
 	// run of the same producer.
-	if ctx.Err() != nil {
-		return
-	}
-	for prefix, root := range s.enrichmentTargets(ctx, "") {
+	for prefix, root := range due {
 		if ctx.Err() != nil {
 			return
 		}
@@ -371,15 +375,11 @@ func (s *Server) mineCoChangeContext(ctx context.Context) {
 			out.Abandon()
 			mineErr = errors.Join(mineErr, fmt.Errorf("mine cochange %q: %w", prefix, err))
 			if s.logger != nil && ctx.Err() == nil {
-				s.logger.Warn("co-change mine failed; cache not published", zap.String("prefix", prefix), zap.Error(err))
+				s.logger.Warn("co-change mine failed", zap.String("prefix", prefix), zap.Error(err))
 			}
 			if ctx.Err() != nil {
 				return
 			}
-			continue
-		}
-		if len(res.Pairs) == 0 {
-			out.Abandon()
 			continue
 		}
 		for _, p := range res.Pairs {
@@ -398,9 +398,10 @@ func (s *Server) mineCoChangeContext(ctx context.Context) {
 		// Persist the mined pairs as EdgeCoChange edges so a later daemon
 		// start takes the coChangeFromEdges fast path instead of re-mining
 		// git log (the 5-15s restart cost). Bounded: mineCoChange runs once
-		// per process (sync.Once) and the fast path above skips the mine
-		// once edges exist, so this persist (and its one clusters-cache
-		// token bump) happens at most once per graph, not per restart.
+		// per process (sync.Once) and this call marks the repository as
+		// mined, also when its history gave no pair, so this persist (and
+		// its one clusters-cache token bump) happens at most once per
+		// repository, not per restart.
 		//
 		// Through out.Store, the handle the admitted output names — not the
 		// server's un-selected graph field.
@@ -412,7 +413,7 @@ func (s *Server) mineCoChangeContext(ctx context.Context) {
 			out.Abandon()
 			mineErr = errors.Join(mineErr, fmt.Errorf("write cochange %q: %w", prefix, err))
 			if s.logger != nil && ctx.Err() == nil {
-				s.logger.Warn("co-change write failed; cache not published", zap.String("prefix", prefix), zap.Error(err))
+				s.logger.Warn("co-change write failed", zap.String("prefix", prefix), zap.Error(err))
 			}
 			if ctx.Err() != nil {
 				return
@@ -434,15 +435,16 @@ func (s *Server) mineCoChangeContext(ctx context.Context) {
 				zap.String("prefix", prefix))
 		}
 	}
-	if ctx.Err() == nil && mineErr == nil {
+	// A repository whose history cannot be read (its folder is no Git checkout,
+	// say) does not keep back what is known of the others.
+	if ctx.Err() == nil && (mineErr == nil || len(scores) > 0) {
 		s.storeCoChange(scores, counts)
 	}
 }
 
 // coChangeFromEdges rebuilds the path-keyed caches from EdgeCoChange
-// edges already in the graph. Returns true when at least one edge was
-// found — the signal that an enriched snapshot is loaded and no fresh
-// git mine is needed.
+// edges already in the graph and reports whether there were any.
+// coChangeFromEdgesContext counts them per repository.
 //
 // Reads the base store on purpose: the caches it fills are process-wide
 // and outlive the request that triggered the mine, so they must never be
@@ -454,12 +456,12 @@ func (s *Server) mineCoChangeContext(ctx context.Context) {
 // whole-graph AllEdges materialisation plus the per-edge
 // GetNode trips that loaded the file paths.
 func (s *Server) coChangeFromEdges(scores map[string]map[string]float64, counts map[string]map[string]int) bool {
-	return s.coChangeFromEdgesContext(context.Background(), scores, counts)
+	return len(s.coChangeFromEdgesContext(context.Background(), scores, counts)) > 0
 }
 
-func (s *Server) coChangeFromEdgesContext(ctx context.Context, scores map[string]map[string]float64, counts map[string]map[string]int) bool {
+func (s *Server) coChangeFromEdgesContext(ctx context.Context, scores map[string]map[string]float64, counts map[string]map[string]int) (links map[string]int) {
 	if ctx.Err() != nil {
-		return false
+		return nil
 	}
 	reader := graph.BindReadContext(s.graph, ctx)
 	// First pass: collect CoChange edges + the set of node IDs they
@@ -474,7 +476,7 @@ func (s *Server) coChangeFromEdgesContext(ctx context.Context, scores map[string
 	idSet := make(map[string]struct{})
 	for e := range reader.EdgesByKind(graph.EdgeCoChange) {
 		if ctx.Err() != nil {
-			return false
+			return nil
 		}
 		if e == nil {
 			continue
@@ -501,7 +503,7 @@ func (s *Server) coChangeFromEdgesContext(ctx context.Context, scores map[string
 		idSet[e.To] = struct{}{}
 	}
 	if len(edges) == 0 {
-		return false
+		return nil
 	}
 
 	// Batched endpoint resolution — one batched id-IN query vs.
@@ -512,16 +514,17 @@ func (s *Server) coChangeFromEdgesContext(ctx context.Context, scores map[string
 		ids = append(ids, id)
 	}
 	if ctx.Err() != nil {
-		return false
+		return nil
 	}
 	nodes := reader.GetNodesByIDs(ids)
 	if ctx.Err() != nil {
-		return false
+		return nil
 	}
 
+	links = make(map[string]int)
 	for _, e := range edges {
 		if ctx.Err() != nil {
-			return false
+			return nil
 		}
 		from, ok := nodes[e.from]
 		if !ok || from == nil {
@@ -532,8 +535,9 @@ func (s *Server) coChangeFromEdgesContext(ctx context.Context, scores map[string
 			continue
 		}
 		addCoChangeLink(scores, counts, from.FilePath, to.FilePath, e.score, e.count)
+		links[from.RepoPrefix]++
 	}
-	return true
+	return links
 }
 
 // addCoChangeLink records one directed co-change relationship.

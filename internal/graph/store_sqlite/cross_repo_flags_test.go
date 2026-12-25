@@ -28,7 +28,7 @@ func TestCrossRepoFlagUpdateSeeksRequestedLogicalKeys(t *testing.T) {
 	}
 	require.NoError(t, rows.Err())
 	plan := strings.Join(details, "\n")
-	require.Contains(t, plan, "sqlite_autoindex_edges_1",
+	require.Contains(t, plan, "edges_by_from_line_kind (view_gen=? AND from_key=? AND line=? AND kind=? AND to_key=? AND file_key=?)",
 		"requested logical keys must seek through edges' UNIQUE identity index")
 	require.NotContains(t, plan, "SCAN edges",
 		"one cross-repo batch must not scan the complete edge table")

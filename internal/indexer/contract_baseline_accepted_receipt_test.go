@@ -53,6 +53,7 @@ func TestContractBaselineAcceptedReceiptAcceptsContentSkips(t *testing.T) {
 	reg := parser.NewRegistry()
 	reg.Register(languages.NewMarkdownExtractor())
 	reg.Register(languages.NewCSSExtractor())
+	reg.Register(languages.NewGoExtractor())
 	idx := New(graph.New(), reg, config.Default().Index, zap.NewNop())
 	idx.SetRepoPrefix("fixture")
 	defer idx.Close()
@@ -66,6 +67,12 @@ func TestContractBaselineAcceptedReceiptAcceptsContentSkips(t *testing.T) {
 			// Box-drawing characters mangled into control bytes and NULs.
 			name: "binary", path: "docs/README.md", language: "markdown",
 			src:    []byte("# Tool\n\n```\nsermon-ngx/\n\x1c\x00\x00 src/\n\x02   \x1c\x00\x00 clients/\n```\n"),
+			reason: func(_ string, src []byte) string { return binaryArtifactReason(src) },
+			skip:   binarySkipResult,
+		},
+		{
+			name: "binary go", path: "testdata/nul.go", language: "go",
+			src:    []byte("package fixture\n\x00\nfunc value() {}\n"),
 			reason: func(_ string, src []byte) string { return binaryArtifactReason(src) },
 			skip:   binarySkipResult,
 		},

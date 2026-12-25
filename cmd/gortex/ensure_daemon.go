@@ -387,7 +387,10 @@ func replaceStaleDaemon(observed daemonIdentity) (daemonDecision, daemonIdentity
 	}
 	// A supervised daemon is bounced through its supervisor, as `daemon
 	// restart` does; a manual stop+start would orphan it from the unit.
-	if serviceActive() {
+	deadline := time.Now().Add(serviceProbeBudget)
+	if target, supervised := serviceProgram(); supervised {
+		exe, exeErr := os.Executable()
+		canUpgrade := exeErr == nil && sameServiceBinary(exe, target.program, deadline)
 		// The external supervisor query can outlive a concurrent daemon swap.
 		// Recheck its direction before asking the supervisor to restart it.
 		current := runningDaemonInfo()
@@ -397,14 +400,19 @@ func replaceStaleDaemon(observed daemonIdentity) (daemonDecision, daemonIdentity
 		if current.err != nil && !current.mismatch() {
 			return daemonUnavailable, observedMismatch, daemonHandoffError(identity, "recheck supervised daemon", current.err)
 		}
-		if !current.olderThan(binaryVersion()) {
+		// The selected socket may belong to another daemon running the same executable.
+		ownsSocket := current.peerPID > 0 && target.pid == strconv.Itoa(current.peerPID)
+		if !ownsSocket || !canUpgrade || !current.olderThan(binaryVersion()) {
+			if ownsSocket && !canUpgrade && current.olderThan(binaryVersion()) && target.program != "" && exeErr == nil {
+				fmt.Fprintf(os.Stderr, "[gortex mcp] skipped automatic upgrade: service runs %q, client runs %q. Check the executable path and reload the service definition.\n", target.program, exe)
+			}
 			if current.mismatch() {
 				return daemonReady, observedMismatch, daemonMismatchError(current)
 			}
 			return daemonReady, observedMismatch, nil
 		}
 		identity = current
-		if err := serviceRestart(io.Discard); err != nil {
+		if err := target.restart(io.Discard); err != nil {
 			return daemonReady, observedMismatch, daemonHandoffError(identity, "supervisor restart", err)
 		}
 		current, duringWait, err := waitForReplacementDaemon()

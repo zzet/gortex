@@ -215,3 +215,29 @@ func retryBulkFlushAfterPanic(bl graph.BulkLoader, logger *zap.Logger, repo stri
 			zap.String("repo", repo), zap.Error(err))
 	}
 }
+
+// flushStreamingChunk drains one streaming chunk through a bulk window. A panic
+// closes the window before it goes on: left open, the store would keep a writer
+// at synchronous=OFF and refuse every background checkpoint of its log.
+func (idx *Indexer) flushStreamingChunk(bl graph.BulkLoader, chunk *graph.Graph, disk graph.Store) error {
+	const (
+		persistRows  = 8192
+		persistBytes = 16 << 20
+	)
+	closed := false
+	defer func() {
+		if !closed {
+			retryBulkFlushAfterPanic(bl, idx.logger, idx.RepoPrefix())
+		}
+	}()
+	bl.BeginBulkLoad()
+	for nodes := range chunk.DrainNodeBatches(persistRows, persistBytes) {
+		disk.AddBatch(nodes, nil)
+	}
+	for edges := range chunk.DrainEdgeBatches(persistRows, persistBytes) {
+		disk.AddBatch(nil, edges)
+	}
+	err := bl.FlushBulk()
+	closed = true
+	return err
+}

@@ -98,6 +98,10 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 	var reenter func(context.Context, bool) (context.Context, error)
 	var leave func()
 	req.PrePublish = func(ctx context.Context, generation int64) error {
+		if watcher, _ := ctx.Value(treeMoveCommitKey{}).(*backgroundLaneYield); watcher != nil &&
+			req.captureControlAbsences != nil {
+			req.captureControlAbsences(ctx)
+		}
 		if req.prePublishBarrier != nil {
 			req.prePublishBarrier()
 		}
@@ -181,9 +185,6 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 		}
 		if manifest {
 			req.contentProof.disable()
-			if req.followup && b.Config.Coverage.IsEnabled("clones") {
-				return 0, BuildReport{}, fmt.Errorf("indexer: clone follow-up cannot use the sparse manifest path: %s", change.Path)
-			}
 			var err error
 			ctx, err = resumeImportBuildLane(ctx, true)
 			if err != nil {
@@ -228,9 +229,6 @@ func (b *SparseGenerationBuilder) buildWorkingTreeLayer(ctx context.Context, req
 	var refused *editDeltaRefusedError
 	if err != nil && errors.As(err, &refused) {
 		req.contentProof.disable()
-		if req.followup && b.Config.Coverage.IsEnabled("clones") {
-			return generationID, report, err
-		}
 		if reenter != nil {
 			var admissionErr error
 			ctx, admissionErr = reenter(ctx, true)
@@ -493,6 +491,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		return 0, BuildReport{}, fmt.Errorf("indexer: begin payload generation: %w", err)
 	}
 	report.GenerationID = generationID
+	attemptFrom(ctx).payload(req.Identity, generationID, adopted)
 	flight, leader, ready, err := b.Store.JoinPayloadBuildFlight(ctx, generationID, adopted)
 	if errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) {
 		// A previous sparse fallback owned this identity. Re-enter the
@@ -537,16 +536,24 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 				if cause == nil {
 					cause = fmt.Errorf("indexer: payload generation %d exited before publication", generationID)
 				}
+				attemptFrom(ctx).failed(generationID, generationFailureCause(ctx, cause))
 				b.abandon(cleanupCtx, generationID, generationFailureReason(ctx, cause, "working-tree build abandoned before publication"))
 			}
 		}()
 		var cloneProjection *cloneFollowupProjection
+		// A build prepared outside the lane still has to queue for it: a
+		// mutation goes on canceling that one.
+		if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane == nil || !lane.detached {
+			if err := holdByteMutation(ctx, true); err != nil {
+				return err
+			}
+		}
 		delta, err := b.runEditDelta(ctx, req, plan, handle, &report, &cloneProjection)
 		if err != nil {
 			return err
 		}
 		recordLastEditDelta(delta)
-		markPublicationPhase(ctx, PublicationExtracted)
+		markPayloadPhase(ctx, generationID, PublicationExtracted)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -581,38 +588,9 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 			delta.EnrichmentNodeClaims = claimed
 		}
 		if cloneProjection != nil {
-			projectStarted := time.Now()
-			detached, err := cloneProjection.apply(ctx, handle, req.Base)
-			if err != nil {
-				return fmt.Errorf("indexer: project clone follow-up: %w", err)
+			if err := b.applyCloneFollowup(ctx, req, handle, cloneProjection, &report); err != nil {
+				return err
 			}
-			// Enrichment and detached identity overrides can add rows after the
-			// delta's payload count was stamped. Reconcile only this successful
-			// follow-up's per-repo count; pass/payload counters remain unchanged.
-			counts, err := handle.ScanRepoMemoryEstimates(ctx)
-			if err != nil {
-				return fmt.Errorf("indexer: count clone follow-up repo rows: %w", err)
-			}
-			report.NodeCount = counts[req.RepoPrefix].NodeCount
-			state, found, err := handle.GetRepoIndexState(req.RepoPrefix)
-			if err != nil {
-				return fmt.Errorf("indexer: read clone follow-up index state: %w", err)
-			}
-			if found {
-				state.NodeCount = report.NodeCount
-				if err := handle.SetRepoIndexState(state); err != nil {
-					return fmt.Errorf("indexer: count clone follow-up repo rows: %w", err)
-				}
-			}
-			if b.Logger != nil {
-				b.Logger.Info("indexer: clone follow-up projection",
-					zap.Int("signature_rows", len(cloneProjection.rows)),
-					zap.Int("detached_nodes", detached),
-					zap.Int("repo_nodes", report.NodeCount),
-					zap.Float64("ms", float64(time.Since(projectStarted).Microseconds())/1000))
-			}
-			report.Work.mark("clone_followup_projection")
-			report.cloneFollowupComplete = true
 			cloneProjection = nil
 		}
 		if b.Logger != nil {
@@ -634,7 +612,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 				zap.Int("node_claims", delta.EnrichmentNodeClaims))
 		}
 		report.Work.mark("enrich")
-		markPublicationPhase(ctx, PublicationSemanticDone)
+		markPayloadPhase(ctx, generationID, PublicationSemanticDone)
 		if err := b.declareProducers(req, handle, &report); err != nil {
 			return err
 		}
@@ -646,6 +624,9 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		}
 		report.Work.mark("separate_masks_producers")
 		if req.PrePublish != nil {
+			if req.contentProof.active() && !req.contentProof.isUnbounded() {
+				defer pauseTreeMoveAbort(ctx)()
+			}
 			if err := b.measurePrepublish(&report, func() error {
 				return req.PrePublish(req.contentProof.readSet(ctx, plan.indexed, plan.deleted), generationID)
 			}); err != nil {
@@ -660,7 +641,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		if err := stampBuiltGeneration(ctx, handle); err != nil {
 			return err
 		}
-		markPublicationPhase(ctx, PublicationPayloadFlushed)
+		markPayloadPhase(ctx, generationID, PublicationPayloadFlushed)
 		var publishErr error
 		if delta.contractInputWitness != nil {
 			publishErr = b.Store.PublishPayloadGenerationWithInputWitness(ctx, generationID, time.Now().Unix(), delta.contractInputWitness)
@@ -680,10 +661,12 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 			delta.carryRegistry(generationID)
 		}
 		report.Work.mark("publish")
-		markPublicationPhase(ctx, PublicationPublished)
+		markPayloadPhase(ctx, generationID, PublicationPublished)
 		published = true
 		return nil
 	}()
+	// Refused or torn, the build must not start over while a mutation waits.
+	_ = holdByteMutation(ctx, false)
 	report.Work.finish(b.Store, generationID, &report)
 	report.Duration = time.Since(started)
 	return generationID, report, buildErr
@@ -856,6 +839,11 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		}
 	}
 	dw := graph.NewDeltaWriter(req.Base, handle)
+	// A base with a cache key is a stack of published generations the caller
+	// keeps leased; any other may read the live corpus.
+	if _, fixed := editDeltaBaseCacheKey(req.Base, b.Store); fixed {
+		dw.SetFixedBase()
+	}
 	layerRowsOf = func() int { return dw.DeltaStats().LayerRowsRead }
 	// The per-stack caches (edit_delta_contract_cache.go). Over a dirty chain
 	// they are kept for the stack below it and the delta composes the chain's
@@ -1162,6 +1150,7 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	idx.incrementalCatchupHook = nil
 	report.Work.mark("pass")
 	report.ChangedBodyFiles = idx.cloneChangedBodyFiles()
+	report.MissingExtendedConfigs = idx.missingParentsOf(plan)
 
 	// A change-set file whose save is inert (its content fingerprints are
 	// the stored ones) keeps the rows the view below holds, as the primary
@@ -1184,8 +1173,8 @@ func (b *SparseGenerationBuilder) runEditDelta(
 	for _, rel := range out.Paths {
 		fixed[builderGraphPath(req.RepoPrefix, rel)] = struct{}{}
 	}
-	if req.followup && b.Config.Coverage.IsEnabled("clones") {
-		projection, err := prepareCloneFollowup(ctx, req.Base, dw, handle, req.RepoPrefix, idx.cloneThreshold())
+	if b.needsCloneFollowup(req, report) {
+		projection, err := prepareCloneFollowup(ctx, req.Base, dw, handle, nil, req.RepoPrefix, idx.cloneThreshold())
 		if err != nil {
 			return nil, fmt.Errorf("indexer: recompute composed clone corpus: %w", err)
 		}
@@ -1408,7 +1397,8 @@ func (b *SparseGenerationBuilder) runEditDelta(
 			fields = append(fields, zap.Any("contract_registry_phases", idx.contractRegistryLoadPhases))
 		}
 		fields = append(fields, zap.String("stack_cache_key", editDeltaKeyDigest(out.StackCacheKey)),
-			zap.Int("chain_layers_overlaid", out.ChainLayersOverlaid))
+			zap.Int("chain_layers_overlaid", out.ChainLayersOverlaid),
+			zap.Bool("live_base", !dw.LayerOverFixedBase()))
 		if keeper := dw.ChainLayerRowsKeeper(); keeper != nil {
 			layers, rows, hits, loads, declined := keeper.Counters()
 			out.ChainKeeper = [5]int{layers, rows, hits, loads, declined}

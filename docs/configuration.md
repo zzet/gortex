@@ -594,13 +594,13 @@ Retention of pinned ref views (branches, tags, commits), linked-worktree activat
 | `views.retain_inactive` | `string` | `""` (built-in `168h`) | Go duration a generation survives after its view was last selected. |
 | `views.max_cached_generations` | `int` | `0` (built-in `32`) | Cached ref-view generations per graph. |
 | `views.max_bytes_per_graph` | `int64` | `0` (built-in 24 GiB) | Estimated SQLite indexed payload in bytes per graph, based on maintained node and edge counts, not source file sizes. |
-| `views.superseded_chain_retention` | `int` | `0` (built-in `2`) | Replaced dedicated base chains kept per graph; `< 0` keeps none. |
+| `views.superseded_chain_retention` | `int` | `0` (built-in `2`) | Replaced dedicated base chains kept per graph, counting only those a revert could re-adopt; `< 0` keeps none. |
 | `views.lazy_worktree_activation` | `bool` | `false` | Keep linked worktrees discovered while the daemon runs dormant until a session or query selects them. Env: `GORTEX_WORKTREE_LAZY_ACTIVATION`. |
 | `views.coordinator_parking` | `string` | `""` (`on`) | `on` parks idle and over-cap linked-worktree coordinators; `off` keeps every coordinator and worktree text index live. |
 | `views.idle_coordinator_minutes` | `int` | unset (built-in `120`) | Minutes with no use and no uncommitted edit before a linked worktree's build loop and watcher park; the next use resumes without a rebuild. `0` disables idle parking. |
 | `views.max_live_coordinators` | `int` | `0` (derived) | Cap on live linked-worktree coordinators; past it the least recently used parkable one is parked. Honoured as written. |
 | `views.coordinator_memory_budget` | `int64` | `0` (derived) | Memory in bytes the live coordinators may use together; the cap is this divided by 512 MiB, clamped to 2–16. Zero takes half the daemon's memory limit. |
-| `views.idle_checkout_days` | `int` | unset (built-in `7`) | Days with no use and no uncommitted edit before a linked worktree's layers are released; the next use rebuilds them. `0` disables the release. Env: `GORTEX_IDLE_CHECKOUT_MINUTES`, `GORTEX_IDLE_CHECKOUT_DAYS` (override, in that order). |
+| `views.idle_checkout_days` | `int` | unset (built-in `7`) | Days with no use and no uncommitted edit before a linked worktree's layers are released; the next use rebuilds them. Layers holding a replaced copy of the repository on disk are released after 15 minutes. `0` disables both. Env: `GORTEX_IDLE_CHECKOUT_MINUTES`, `GORTEX_IDLE_CHECKOUT_DAYS` (override, in that order). |
 
 By default, unrouted layers across all checkouts share a single **2 GiB**
 target. A physical generation counts once, even if several checkouts retain
@@ -618,8 +618,8 @@ sweep. Ref-view budgets don’t get this allowance.
 Both byte limits count shared ancestors once per budget and exclude dedicated
 bases. They estimate indexed payload, not immediately recoverable disk space.
 **Review custom byte limits on upgrade.** The same number can evict eligible
-layers sooner: in one sample of 12 ref views, indexed size was about 58 times
-the source size. This ratio varies by repository. See the [upgrade guide](upgrade-v0.64.15.md#retained-cache-byte-limits).
+layers sooner: the indexed size is often tens of times the source size. This
+ratio varies by repository. See the [upgrade guide](upgrade-v0.64.15.md#retained-cache-byte-limits).
 
 **When row counts are unavailable, neither byte limit is enforced.** Unlike
 previous versions, the daemon does not fall back to source file sizes. Only

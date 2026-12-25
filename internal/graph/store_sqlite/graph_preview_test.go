@@ -331,7 +331,7 @@ func TestReadGraphPreviewTopEdgeBatchPlan(t *testing.T) {
 				args[i] = fmt.Sprintf("id%d", i)
 			}
 			plan := sqliteExplainPlan(t, s.db, query, args...)
-			if !strings.Contains(plan, "from_id=?") || strings.Contains(plan, "to_id=?") {
+			if !strings.Contains(plan, "from_key=?") || strings.Contains(plan, "to_key=?") {
 				t.Fatalf("expected source seeks for %d sources%s: %s", sources, filter, plan)
 			}
 		}
@@ -1077,5 +1077,48 @@ func TestReadGraphPreviewTopCountsMissingTargetInDegree(t *testing.T) {
 	}
 	if len(gotEdges) != 1 || gotEdges[0] != [2]string{"a::A", "a::B"} {
 		t.Fatalf("dangling edge must not be emitted: %v", gotEdges)
+	}
+}
+
+// The preview's edge cap keeps the same edges however their rows were written:
+// rewriting a file gives its edges new row ids.
+func TestGraphPreviewEdgeCapIgnoresRowOrder(t *testing.T) {
+	edges := []*graph.Edge{
+		{From: "a", To: "z", Kind: graph.EdgeCalls},
+		{From: "b", To: "z", Kind: graph.EdgeCalls},
+		{From: "c", To: "z", Kind: graph.EdgeCalls},
+	}
+	capped := func(edges []*graph.Edge) []string {
+		s := openCatalogStore(t)
+		for _, e := range edges {
+			s.AddEdge(e)
+		}
+		rows, err := s.db.Query(graphPreviewEdgesSQL("0", "", 3, 1), 0, "a", "b", "c", "z", 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var got []string
+		for rows.Next() {
+			var from, to string
+			var flags int
+			if err := rows.Scan(&from, &to, &flags); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, from)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	want := []string{"a", "b"}
+	if got := capped(edges); !slices.Equal(got, want) {
+		t.Fatalf("capped sources = %v, want %v", got, want)
+	}
+	slices.Reverse(edges)
+	if got := capped(edges); !slices.Equal(got, want) {
+		t.Fatalf("capped sources with the rows written in reverse = %v, want %v", got, want)
 	}
 }

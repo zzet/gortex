@@ -2,8 +2,21 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"sync"
+
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
+
+// errBackgroundLaneYield is the cancel cause stamped by backgroundLaneYield
+// when a background checkout cycle yields ViewBuildGate to an interactive build.
+var errBackgroundLaneYield = errors.New("indexer: background build yielded the lane to an interactive build")
+
+// isBackgroundLaneYieldCancel reports whether ctx was canceled specifically
+// because a background cycle yielded the shared build lane.
+func isBackgroundLaneYieldCancel(ctx context.Context) bool {
+	return ctx != nil && errors.Is(context.Cause(ctx), errBackgroundLaneYield)
+}
 
 // laneYieldedToInteractive is the CheckoutCycle.YieldedTo value of a
 // background cycle that gave the build lane up to an interactive build.
@@ -24,11 +37,13 @@ const laneYieldedToInteractive = "interactive_build"
 // it, so a build that passed commit never sees a cancel from here, and a build
 // whose commit lost the race finds its context already canceled.
 type backgroundLaneYield struct {
-	mu        sync.Mutex
-	cancel    context.CancelFunc
-	withdraw  func()
-	committed bool
-	yielded   bool
+	mu          sync.Mutex
+	cancel      context.CancelFunc
+	cancelCause context.CancelCauseFunc
+	withdraw    func()
+	committed   bool
+	yielded     bool
+	paused      bool // Set only by the watcher abort while a captured payload is checked.
 	// next is a rearmed yield sharing this cycle's cancellation context. Old
 	// contexts still reach the current commit point through this delegation.
 	next *backgroundLaneYield
@@ -53,8 +68,8 @@ func armBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, yields int
 		withdraw()
 		return ctx, nil
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	y := &backgroundLaneYield{cancel: cancel, withdraw: withdraw, stop: make(chan struct{})}
+	ctx, cancelCause := context.WithCancelCause(ctx)
+	y := &backgroundLaneYield{cancelCause: cancelCause, withdraw: withdraw, stop: make(chan struct{})}
 	go func() {
 		select {
 		case <-yield:
@@ -66,15 +81,29 @@ func armBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, yields int
 	return context.WithValue(ctx, buildCommitPointKey{}, y), y
 }
 
-// fire cancels the holder's work, unless it has passed its commit point.
+// withLogWait lets a build under ctx wait for headroom in the write-ahead log
+// as long as a startup reconcile does. The wait ends for whoever needs the end
+// of the build but may not stop it: an interactive build queued for the lane
+// (NoteYieldable), and a mutation of this checkout (holdCommitBuild).
+func (c *CheckoutCoordinator) withLogWait(ctx context.Context) context.Context {
+	return store_sqlite.WithStartupWALWait(ctx, func() bool {
+		return c.gate.interactiveWaiting() || byteMutationWanted(ctx)
+	})
+}
+
+// fire cancels the holder's work unless its yield is paused or committed.
 func (y *backgroundLaneYield) fire() {
 	y.mu.Lock()
 	defer y.mu.Unlock()
-	if y.committed || y.yielded {
+	if y.committed || y.yielded || y.paused {
 		return
 	}
 	y.yielded = true
-	y.cancel()
+	if y.cancelCause != nil {
+		y.cancelCause(errBackgroundLaneYield)
+	} else if y.cancel != nil {
+		y.cancel()
+	}
 }
 
 // commit marks the commit point: from here the work is not canceled for an
@@ -125,7 +154,11 @@ func (y *backgroundLaneYield) close() {
 		next.close()
 		close(y.stop)
 		y.withdraw()
-		y.cancel()
+		if y.cancelCause != nil {
+			y.cancelCause(nil)
+		} else if y.cancel != nil {
+			y.cancel()
+		}
 	})
 }
 
@@ -141,7 +174,12 @@ func rearmBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, previous
 		withdraw()
 		return previous, nil
 	}
-	next := &backgroundLaneYield{cancel: previous.cancel, withdraw: withdraw, stop: make(chan struct{})}
+	next := &backgroundLaneYield{
+		cancel:      previous.cancel,
+		cancelCause: previous.cancelCause,
+		withdraw:    withdraw,
+		stop:        make(chan struct{}),
+	}
 	previous.mu.Lock()
 	previous.next = next
 	previous.mu.Unlock()
@@ -171,7 +209,6 @@ func reachBuildCommitPoint(ctx context.Context) {
 	if a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt); a != nil {
 		a.commit()
 	}
-	// The movement abort of a background build (checkout_motion.go) shares
-	// the commit point.
+	// Close any remaining watcher abort before publishing.
 	commitTreeMoveAbort(ctx)
 }

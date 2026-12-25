@@ -121,7 +121,7 @@ func TestToolEffects_DurableAudit(t *testing.T) {
 // read-only phase impossible.
 func TestToolEffects_SessionOnlyAudit(t *testing.T) {
 	names := []string{
-		"agent_registry",
+		"agent_registry", "change_session",
 		"nav",
 		"overlay_delete", "overlay_drop", "overlay_drop_branch", "overlay_fork",
 		"overlay_keepalive", "overlay_push", "overlay_register", "overlay_switch",

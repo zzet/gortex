@@ -67,6 +67,10 @@ const (
 	mutationGraphFresh   = "fresh"
 	mutationGraphStale   = "stale"
 	mutationGraphFailed  = "failed"
+	// mutationGraphSuperseded means the checkout changed before the refresh
+	// published this commit's bytes, usually because a newer edit replaced
+	// them. It is terminal, but nothing failed.
+	mutationGraphSuperseded = "superseded"
 )
 
 const (
@@ -518,6 +522,8 @@ func (r *mutationCommitRecord) isPublicationOwner() bool {
 // graphStatusFor collapses a reindex outcome into the graph half of a receipt.
 func graphStatusFor(outcome mutationReindexOutcome) string {
 	switch {
+	case errors.Is(outcome.Err, indexer.ErrCheckoutRefreshSuperseded):
+		return mutationGraphSuperseded
 	case outcome.Err != nil:
 		return mutationGraphFailed
 	case outcome.Pending:
@@ -652,6 +658,26 @@ func (l *mutationCommitLedger) byFreshnessReceipt(id string) (*mutationCommitRec
 		return nil, false
 	}
 	return record, ok
+}
+
+// supersedingCommit returns the receipt of the newest commit that replaced
+// snap's bytes: same file, same checkout incarnation, later on disk.
+func (l *mutationCommitLedger) supersedingCommit(absPath string, snap mutationCommitSnapshot) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	newest, seq := "", snap.CommitSeq
+	for _, record := range l.ordered {
+		if !record.isPhysicalCommit() {
+			continue
+		}
+		record.mu.RLock()
+		if record.commitSeq > seq && record.absPath == absPath &&
+			record.checkoutID == snap.CheckoutID && record.checkoutIncarnation == snap.CheckoutIncarnation {
+			newest, seq = record.id, record.commitSeq
+		}
+		record.mu.RUnlock()
+	}
+	return newest
 }
 
 // recentForPath returns the newest record touching relPath. Path recovery is
@@ -1023,6 +1049,12 @@ func (s *Server) commitFileMutation(
 		}
 		if err := guardCheckoutMutationPath(ctx, absPath); err != nil {
 			return nil, err
+		}
+		if scope, _ := ctx.Value(physicalBatchScopeKey{}).(*physicalBatchScope); scope != nil {
+			return nil, s.commitPhysicalBatchFile(ctx, scope, operation, absPath, data, perm)
+		}
+		if _, _, physical := physicalBatchLease(ctx); physical {
+			return nil, fmt.Errorf("%w: no authorized physical batch journal", errMutationNotApplied)
 		}
 		// No cancellation or per-file Prepare here: the coordinator has crossed
 		// its existing commit boundary and must reach a durable terminal state.

@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"maps"
 	"strconv"
 	"strings"
 
@@ -424,8 +425,15 @@ func emitGoFunctionShapeWithCapturePlan(ownerID string, defNode *sitter.Node, pa
 	if receiver != "" {
 		params[receiver] = receiverType
 	}
+	visible := imports
+	for name := range params { // as for calls, they hide a name that is only assumed for an import
+		if path := imports[name]; path != "" && goNameBeforeMajorVersion(path) == name {
+			visible = maps.Clone(visible)
+			delete(visible, name)
+		}
+	}
 	for name, typ := range results {
 		params[name] = typ
 	}
-	emitGoPlannedDataflow(ownerID, declLine, plan, params, imports, src, filePath, result)
+	emitGoPlannedDataflow(ownerID, declLine, plan, params, visible, src, filePath, result)
 }

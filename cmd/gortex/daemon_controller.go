@@ -32,6 +32,7 @@ import (
 	"github.com/zzet/gortex/internal/search"
 	"github.com/zzet/gortex/internal/semantic"
 	"github.com/zzet/gortex/internal/semantic/lsp"
+	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
 // realController is the production daemon.Controller implementation. It
@@ -1269,6 +1270,9 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 		ToolPresetMode:     agg.toolPresetMode,
 		LearnedTools:       agg.learnedTools,
 	}
+	if resp.Storage != nil && views != nil {
+		resp.Storage.StoredCopies, resp.Storage.LiveCorpus = views.StoredCopies, views.LiveCorpus
+	}
 	resp.WarmupIncompleteReason = loadString(&c.incompleteReason)
 	resp.EnrichmentPartial = loadString(&c.enrichmentPartial)
 	resp.WorkOutstanding = daemon.WorkOutstandingFor(g, trackedPrefixFilter(tracked))
@@ -1278,6 +1282,10 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	}
 	if mw := c.watcher(); mw != nil {
 		applyWatcherStatus(&resp, mw.RepoWatchStatuses())
+	}
+	removing := c.lifecycle.RepositoriesBeingRemoved()
+	for i := range resp.TrackedRepos {
+		resp.TrackedRepos[i].Removing = removing[resp.TrackedRepos[i].Prefix]
 	}
 	if c.multiIndexer != nil {
 		resp.RepositoryLanes = c.multiIndexer.RepositoryLanes()
@@ -1898,6 +1906,11 @@ func storageStatusFor(g graph.Store) *daemon.StorageStatus {
 		CloseCheckpointEstimateMS: estimate.Milliseconds(),
 		WALReclaim:                walReclaimStatus(reporter.WALReclaimStats()),
 	}
+	if sampler, ok := g.(interface {
+		CachedFreelist() *store_sqlite.FreelistSample
+	}); ok {
+		out.Freelist = sampler.CachedFreelist()
+	}
 	if reporter, ok := g.(interface {
 		SymbolSearchErrors() store_sqlite.SymbolSearchErrorCounts
 	}); ok {
@@ -1980,10 +1993,14 @@ func buildLaneStatusFor(gate *indexer.ViewBuildGate, now time.Time) *daemon.Buil
 		WaitSamples:          st.WaitSamples,
 		WaitMaxMS:            durationMS(st.MaxWait),
 	}
+	out.RecentAttempts = gate.RecentBuilds()
+	if refused, retry, ok := viewmetrics.CheckoutRefreshWALCounts(); ok {
+		out.RefreshWAL = &daemon.RefreshWALStatus{Refused: refused, Retry: retry}
+	}
 	if st.WaitSamples > 0 {
 		out.WaitAvgMS = durationMS(st.TotalWait / time.Duration(st.WaitSamples))
 	}
-	if st.Active {
+	if st.Active || st.Holder != nil {
 		holder := &daemon.BuildLaneHolderStatus{Kind: "undeclared"}
 		since := st.ActiveSince
 		if h := st.Holder; h != nil {
@@ -2065,6 +2082,8 @@ func viewsStatusFromHealth(health indexer.ViewsHealth) *daemon.ViewsStatus {
 		StorageFailures:   viewsStorageFailures(health.StorageFailures),
 		PublicationStalls: viewsPublicationStalls(health.PublicationStalls),
 		RetirementBacklog: viewsRetirementBacklog(health.RetirementBacklog),
+		StoredCopies:      storedCopiesStatus(health.StoredCopies),
+		LiveCorpus:        storedRowsStatus(health.LiveCorpus),
 		Counters:          health.Counters,
 	}
 }
@@ -2428,6 +2447,12 @@ func probeSymbolCandidate(n *graph.Node, repo string) bool {
 		return false
 	}
 	if n.Kind == graph.KindFile || n.Kind == graph.KindImport {
+		return false
+	}
+	// A synthetic node (a decorator's shared annotation node, an external
+	// call terminal) defines nothing: `@dataclass` must not make a grep for
+	// "dataclass" look like a search for indexed source.
+	if synthetic, _ := n.Meta["synthetic"].(bool); synthetic {
 		return false
 	}
 	if repo != "" && n.RepoPrefix != repo {

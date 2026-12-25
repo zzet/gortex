@@ -77,6 +77,94 @@ func TestMainPushRunsShareOneGroupAndFinishOnceStarted(t *testing.T) {
 	}
 }
 
+// Every workflow that runs for pull requests drops the run of an older commit
+// once a new one is pushed, and cancel-closed.yml drops the runs of a pull
+// request that is merged or closed. For that it has to list their groups.
+func TestPullRequestRunsAreCancelledOnceOutdated(t *testing.T) {
+	type concurrency struct {
+		Group  string `yaml:"group"`
+		Cancel string `yaml:"cancel-in-progress"`
+	}
+	read := func(path string, into any) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := yaml.Unmarshal(data, into); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+	}
+	dir := filepath.Join("..", "..", ".github", "workflows")
+	paths, err := filepath.Glob(filepath.Join(dir, "*.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var groups []string
+	for _, path := range paths {
+		var workflow struct {
+			Name        string               `yaml:"name"`
+			On          map[string]yaml.Node `yaml:"on"`
+			Concurrency concurrency          `yaml:"concurrency"`
+		}
+		read(path, &workflow)
+		if _, ok := workflow.On["pull_request"]; !ok {
+			continue
+		}
+		if got, want := workflow.Concurrency.Cancel, "${{ github.event_name == 'pull_request' }}"; got != want {
+			t.Errorf("%s cancel-in-progress = %q, want %q", path, got, want)
+		}
+		name, key, _ := strings.Cut(workflow.Concurrency.Group, "-${{ ")
+		if name == "${{ github.workflow }}" {
+			name = workflow.Name
+		}
+		// In ci.yml the group of unrelated labels comes before the number.
+		key = strings.TrimPrefix(key, ciUnrelatedLabel+" && format('label-{0}', github.run_id) || ")
+		if name == "" || !strings.HasPrefix(key, "github.event.pull_request.number ") {
+			t.Errorf("%s concurrency group = %q, want one group per pull request", path, workflow.Concurrency.Group)
+		}
+		groups = append(groups, name)
+	}
+
+	var closed struct {
+		On map[string]struct {
+			Types []string `yaml:"types"`
+		} `yaml:"on"`
+		Permissions map[string]string `yaml:"permissions"`
+		Jobs        map[string]struct {
+			Permissions map[string]string `yaml:"permissions"`
+			Concurrency concurrency       `yaml:"concurrency"`
+			Strategy    struct {
+				Matrix map[string][]string `yaml:"matrix"`
+			} `yaml:"strategy"`
+			Steps []map[string]string `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	read(filepath.Join(dir, "cancel-closed.yml"), &closed)
+	if len(closed.On) != 1 || !slices.Equal(closed.On["pull_request_target"].Types, []string{"closed"}) {
+		t.Errorf("cancel-closed.yml must run for closed pull requests only: %+v", closed.On)
+	}
+	job := closed.Jobs["cancel"]
+	if want := (concurrency{"${{ matrix.group }}-${{ github.event.pull_request.number }}", "true"}); job.Concurrency != want {
+		t.Errorf("cancel-closed.yml concurrency = %+v, want %+v", job.Concurrency, want)
+	}
+	listed := job.Strategy.Matrix["group"]
+	slices.Sort(groups)
+	slices.Sort(listed)
+	if !slices.Equal(listed, groups) {
+		t.Errorf("cancel-closed.yml lists the groups %q, the pull request workflows use %q", listed, groups)
+	}
+	// This event runs with the repository's rights: take none, and run nothing
+	// that comes from the pull request.
+	if len(closed.Jobs) != 1 || closed.Permissions == nil || len(closed.Permissions)+len(job.Permissions) != 0 {
+		t.Errorf("cancel-closed.yml must have one job and no token permissions: %v, %+v", closed.Permissions, closed.Jobs)
+	}
+	for _, step := range job.Steps {
+		if len(step) != 1 || step["run"] == "" || strings.Contains(step["run"], "${{") {
+			t.Errorf("cancel-closed.yml must only run fixed text: %v", step)
+		}
+	}
+}
+
 func TestCodeTriggerChangePreservesPushAndMeasurementBoundaries(t *testing.T) {
 	for _, name := range []string{"ci.yml", "security.yml"} {
 		workflow := readWorkflowEvents(t, name)
@@ -249,7 +337,9 @@ func TestUnrelatedLabelsDoNoCIWorkAndCannotCancelOrMaskTheRun(t *testing.T) {
 	if want := "${{ " + ciUnrelatedLabel + " && 'CI label event (no work)' || 'CI result' }}"; gate.Name != want {
 		t.Errorf("an unrelated label run must not post a CI result check: name=%q", gate.Name)
 	}
-	if gate.If != "always()" || len(gate.Steps) < 2 || gate.Steps[0].If != "${{ !("+ciLabelGate+") }}" {
+	// always() would keep a cancelled run waiting for a machine, and with it the
+	// next run of the pull request.
+	if gate.If != "${{ !cancelled() }}" || len(gate.Steps) < 2 || gate.Steps[0].If != "${{ !("+ciLabelGate+") }}" {
 		t.Fatalf("gate job must run and announce skipped label runs: %+v", gate)
 	}
 	for i, step := range gate.Steps[1:] {
@@ -278,5 +368,52 @@ func TestCINightlyDeepRunIsScheduled(t *testing.T) {
 	}
 	if _, ok := workflow.On["workflow_dispatch"]; !ok {
 		t.Fatal("manual deep runs are not available")
+	}
+}
+
+// A default pull request plans no macOS rows, so the macOS build must not
+// run either: build-native takes its macOS row from the plan's decision.
+func TestCIMacOSBuildFollowsThePlanDecision(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow struct {
+		Jobs map[string]struct {
+			If       string    `yaml:"if"`
+			Needs    yaml.Node `yaml:"needs"`
+			RunsOn   yaml.Node `yaml:"runs-on"`
+			Strategy struct {
+				// The test job's matrix is an expression, not a map.
+				Matrix yaml.Node `yaml:"matrix"`
+			} `yaml:"strategy"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	build := workflow.Jobs["build-native"]
+	if build.Needs.Value != "plan" {
+		t.Fatalf("build-native must wait for the plan's macOS decision: needs=%q", build.Needs.Value)
+	}
+	// A fixed runner here would ignore the matrix and allocate macOS anyway.
+	if build.RunsOn.Value != "${{ matrix.os }}" {
+		t.Fatalf("build-native runs on %q, not on its matrix OS", build.RunsOn.Value)
+	}
+	var matrix struct {
+		OS yaml.Node `yaml:"os"`
+	}
+	if err := build.Strategy.Matrix.Decode(&matrix); err != nil {
+		t.Fatal(err)
+	}
+	want := `${{ fromJSON(needs.plan.outputs.macos == 'true' && '["macos-latest", "windows-latest"]' || '["windows-latest"]') }}`
+	if matrix.OS.Kind != yaml.ScalarNode || matrix.OS.Value != want {
+		t.Fatalf("build-native OS matrix = %q, want %q", matrix.OS.Value, want)
+	}
+	// Skipping with the plan replaces the label gate: an unrelated label
+	// skips the plan, and with it this job. Its own condition only leaves out
+	// changes that no product build covers.
+	if build.If != "needs.plan.outputs.scope != 'docs-only' && needs.plan.outputs.scope != 'bench-only'" {
+		t.Fatalf("build-native has its own condition: %q", build.If)
 	}
 }

@@ -3,10 +3,12 @@ package indexer
 import (
 	"encoding/binary"
 	"maps"
+	"path"
 	"sort"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // Incremental resolution reuse for the single-file edit path.
@@ -59,6 +61,7 @@ type reuseKey struct {
 
 type reuseVal struct {
 	to         string
+	target     *graph.Node // set under the plain key only
 	confidence float64
 	confLabel  string
 	origin     string
@@ -186,7 +189,7 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 		}
 	} else {
 		reuse[k] = &reuseVal{
-			to: e.To, confidence: e.Confidence, confLabel: e.ConfidenceLabel,
+			to: e.To, target: target, confidence: e.Confidence, confLabel: e.ConfidenceLabel,
 			origin: e.Origin, tier: e.Tier, resolution: reuseResolutionTag(e), semanticMeta: semMeta,
 		}
 	}
@@ -260,6 +263,46 @@ func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool
 		cur.origin != e.Origin || cur.tier != e.Tier || !maps.Equal(cur.semanticMeta, semMeta)
 }
 
+// dropReuseOfAddedNames makes the resolver decide every reference whose name
+// gained a declaration in the reparse. The captured target may have been a
+// guess: a call to a method its type did not declare yet binds to another
+// type's method of that name.
+func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct{}) {
+	if len(added) == 0 {
+		return
+	}
+	for key := range reuse {
+		if _, ok := added[key.name]; ok {
+			poisonReuse(reuse, key)
+		}
+	}
+}
+
+// collectAddedNames adds to names every name that fresh declares more often
+// than prior does for one kind and receiver. It ignores IDs, because some
+// contain a line and change when the declaration only moves.
+func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
+	type declaration struct {
+		kind           graph.NodeKind
+		receiver, name string
+	}
+	counts := make(map[declaration]int)
+	count := func(nodes []*graph.Node, step int) {
+		for _, n := range nodes {
+			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
+				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name}] += step
+			}
+		}
+	}
+	count(prior, -1)
+	count(fresh, 1)
+	for d, n := range counts {
+		if n > 0 {
+			names[d.name] = struct{}{}
+		}
+	}
+}
+
 // lookupReuseVal finds the captured resolution a freshly extracted pending
 // edge may take, or nil. A bare JS/TS call consults its scoped key first; a
 // poisoned scoped key ends the lookup rather than falling through to the
@@ -294,7 +337,32 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 	if name == "" {
 		return nil
 	}
-	return reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
+	v := reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
+	if v != nil && otherGoForm(e, v.target) {
+		return nil
+	}
+	return v
+}
+
+// otherGoForm reports a pending Go reference that is written in a form which
+// never means this target. The name alone does not tell: a function may use a
+// variable `key` next to `entry.key`, or append next to `list.append`. A member
+// is never a variable of the function, a builtin or a function of the package
+// itself, and a bare name is never a method or a field.
+func otherGoForm(e *graph.Edge, target *graph.Node) bool {
+	if !strings.HasSuffix(e.FilePath, ".go") {
+		return false
+	}
+	name := graph.UnresolvedName(e.To)
+	switch target.Kind {
+	case graph.KindFunction:
+		return strings.HasPrefix(name, "*.") && path.Dir(target.FilePath) == path.Dir(e.FilePath)
+	case graph.KindLocal, graph.KindParam, graph.KindBuiltin:
+		return strings.HasPrefix(name, "*.")
+	case graph.KindMethod, graph.KindField:
+		return !strings.ContainsAny(name, ".:")
+	}
+	return false
 }
 
 // applyReuseVal points a pending edge at a captured resolution.
@@ -440,7 +508,7 @@ func applyResolvedOutEdges(g graph.Store, edges []*graph.Edge, idx map[reuseKey]
 	if len(targetIDs) > 0 {
 		existingTargets = graph.LookupExistingNodeIDs(g, targetIDs)
 	}
-	reused := 0
+	var retargeted []graph.EdgeReindex
 	for _, m := range matches {
 		if _, exists := existingTargets[m.val.to]; !exists {
 			if _, reAdded := newIDs[m.val.to]; !reAdded {
@@ -449,10 +517,13 @@ func applyResolvedOutEdges(g graph.Store, edges []*graph.Edge, idx map[reuseKey]
 			// Same-file target: evicted above, re-added by AddBatch below under
 			// an identical ID — reuse its prior resolution and provenance tier.
 		}
+		oldTo := m.edge.To
 		applyReuseVal(m.edge, m.val)
-		reused++
+		retargeted = append(retargeted, graph.EdgeReindex{Edge: m.edge, OldTo: oldTo})
 	}
-	return reused
+	// As in applyResolvedOutEdgesFromView.
+	resolver.RepointPlaceholderSourcesInBatch(edges, retargeted)
+	return len(retargeted)
 }
 
 // csharpVisibilityStamp canonicalises the file-node using stamps that
@@ -634,8 +705,14 @@ func reuseKeyClaimant(e *graph.Edge) bool {
 // implementation, not the caller's binding or scope, so it only poisons the
 // plain key. recordReuseEdge captures the exact and module-shadow binds under
 // their own scoped keys (jsScopeExact, jsScopeModuleShadow) instead.
+// A Rust import can change providers while the call itself is unchanged.
+// Neither the reuse key nor the same-line carry encodes the use tree.
+func rustImportedCall(e *graph.Edge) bool {
+	return e.CrossRepo && e.Kind == graph.EdgeCalls && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil)
+}
+
 func reusableResolvedEdge(e *graph.Edge) bool {
-	if e == nil || e.To == "" {
+	if e == nil || e.To == "" || rustImportedCall(e) {
 		return false
 	}
 	if _, exact := e.Meta[graph.JSBindingNameMeta]; exact {
@@ -671,6 +748,11 @@ func edgeReceiverType(e *graph.Edge) string {
 	// stale typed bind after an edit changes the local's builtin type.
 	if rb, ok := e.Meta["receiver_builtin"].(string); ok {
 		return rb
+	}
+	// A bare Rust call cannot reuse an untyped selector's method, even
+	// when the edit preserves the caller, line and trailing name.
+	if e.Meta["rust_bare_call"] == true {
+		return "rust:bare"
 	}
 	// A Python call on an object is kept off module-level functions, so its
 	// key must not share the binding a module-qualified call of the same name

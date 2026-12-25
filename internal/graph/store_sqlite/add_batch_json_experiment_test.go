@@ -154,6 +154,10 @@ func errorsJoin(first, second error) error {
 	return second
 }
 
+// attachedEdgeColumns are the edge columns two stores must agree on: a text may have
+// another key in each.
+const attachedEdgeColumns = `view_gen, from_id, to_id, kind, file_path, line, confidence, confidence_label, origin, tier, cross_repo, is_unresolved, resolve_terminal, resolve_terminal_reason, semantic_source, meta`
+
 func compareAttachedIngestTable(ctx context.Context, conn *sql.Conn, table string, columns []string, identity string) error {
 	conditions := make([]string, 0, len(columns)*2)
 	for _, column := range columns {
@@ -167,10 +171,7 @@ func compareAttachedIngestTable(ctx context.Context, conn *sql.Conn, table strin
 		query := fmt.Sprintf(`SELECT COUNT(*)
 FROM %s.%s AS a
 LEFT JOIN %s.%s AS b ON %s
-WHERE b.rowid IS NULL OR NOT (%s)`, pair[0], table, pair[1], table, identity, matches)
-		if table == "nodes" {
-			query = strings.Replace(query, "b.rowid IS NULL", "b.id IS NULL", 1)
-		}
+WHERE b.id IS NULL OR NOT (%s)`, pair[0], table, pair[1], table, identity, matches)
 		var differences int
 		if err := conn.QueryRowContext(ctx, query).Scan(&differences); err != nil {
 			return err
@@ -272,9 +273,9 @@ func TestJSONBIngestExperimentPreservesRawRowsAfterReopen(t *testing.T) {
 	if err := compareAttachedIngestTable(ctx, conn, "nodes", nodeColumns, "a.id = b.id"); err != nil {
 		t.Fatal(err)
 	}
-	edgeColumns := strings.Split(edgeInsertColumns, ", ")
+	edgeColumns := strings.Split(attachedEdgeColumns, ", ")
 	edgeIdentity := "a.from_id = b.from_id AND a.to_id = b.to_id AND a.kind = b.kind AND a.file_path = b.file_path AND a.line = b.line"
-	if err := compareAttachedIngestTable(ctx, conn, "edges", edgeColumns, edgeIdentity); err != nil {
+	if err := compareAttachedIngestTable(ctx, conn, "edges_text", edgeColumns, edgeIdentity); err != nil {
 		t.Fatal(err)
 	}
 	for _, database := range []string{"main", "reference"} {
@@ -347,9 +348,9 @@ func TestAddBatchJSONBPathMatchesPlaceholderPath(t *testing.T) {
 	if err := compareAttachedIngestTable(ctx, conn, "nodes", nodeColumns, "a.id = b.id"); err != nil {
 		t.Fatal(err)
 	}
-	edgeColumns := strings.Split(edgeInsertColumns, ", ")
+	edgeColumns := strings.Split(attachedEdgeColumns, ", ")
 	edgeIdentity := "a.from_id = b.from_id AND a.to_id = b.to_id AND a.kind = b.kind AND a.file_path = b.file_path AND a.line = b.line"
-	if err := compareAttachedIngestTable(ctx, conn, "edges", edgeColumns, edgeIdentity); err != nil {
+	if err := compareAttachedIngestTable(ctx, conn, "edges_text", edgeColumns, edgeIdentity); err != nil {
 		t.Fatal(err)
 	}
 }

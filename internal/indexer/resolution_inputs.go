@@ -26,10 +26,13 @@ import (
 // reads includes malformed configs and absent extends parents: repairing either
 // can change resolution without changing a caller or an already effective scope.
 type resolutionInputs struct {
-	aliases *tsalias.Collection
-	nuxt    *nuxtimports.Collection
-	reads   map[string]string
-	digest  string
+	boundary gitstate.CheckoutBoundary // immutable root identity, shared by saves of this snapshot
+	aliases  *tsalias.Collection
+	// missingParents are the extended configs the tree does not hold.
+	missingParents []tsalias.MissingParent
+	nuxt           *nuxtimports.Collection
+	reads          map[string]string
+	digest         string
 	// stats lets a save skip rereading an input whose size and mtime have not
 	// moved since it was read. Each stat is taken before its read, so a
 	// rewrite after the stat only costs a reread. Shared snapshots are
@@ -106,13 +109,14 @@ func (in *resolutionInputs) noteStat(rel string, stat resolutionInputStat) {
 // multi-target alias resolution); it always probes the working tree itself.
 type resolutionTree struct {
 	tsalias.Tree
-	root  string
-	dir   *os.Root
-	paths []string
-	reads map[string]string
-	stats map[string]resolutionInputStat
-	proof *buildContentProof
-	clock func() time.Time
+	boundary gitstate.CheckoutBoundary
+	root     string
+	dir      *os.Root
+	paths    []string
+	reads    map[string]string
+	stats    map[string]resolutionInputStat
+	proof    *buildContentProof
+	clock    func() time.Time
 }
 
 func (t *resolutionTree) Files(visit func(string)) {
@@ -122,6 +126,10 @@ func (t *resolutionTree) Files(visit func(string)) {
 }
 
 func (t *resolutionTree) Read(rel string) ([]byte, bool) {
+	// Relative extends can name a path the discovery walk pruned.
+	if t.boundary.NestedFile(rel) {
+		return nil, false
+	}
 	if t.dir != nil {
 		now := time.Now()
 		if t.clock != nil {
@@ -171,6 +179,7 @@ func (in *resolutionInputs) unchangedForPoints(root string, points []string, pro
 		return false
 	}
 	byContent := proof.active()
+	ownership := make(map[string]bool)
 	type pointRel struct {
 		rel       string
 		ancestors bool
@@ -187,6 +196,9 @@ func (in *resolutionInputs) unchangedForPoints(root string, points []string, pro
 		rel, err := filepath.Rel(root, point)
 		if err != nil || !filepath.IsLocal(rel) {
 			return false
+		}
+		if in.boundary.NestedDir(filepath.Dir(rel), ownership) {
+			continue
 		}
 		info, err := os.Stat(point)
 		if err != nil && !errors.Is(err, os.ErrNotExist) || err == nil && !info.Mode().IsRegular() {
@@ -218,6 +230,11 @@ func (in *resolutionInputs) unchangedForPoints(root string, points []string, pro
 	nuxtAware := byContent || in.nuxt != nil
 	nuxtNames := nuxtimports.ConfigFileNames()
 	for input, prior := range in.reads {
+		// A new worktree marker can change ownership without touching the
+		// config, so check it before trusting the file's cached stat.
+		if in.boundary.NestedDir(filepath.Dir(filepath.FromSlash(input)), ownership) {
+			return false
+		}
 		if !nuxtAware && slices.Contains(nuxtNames[:], path.Base(input)) {
 			nuxtAware = true
 		}
@@ -312,13 +329,14 @@ func discoverResolutionInputsWithClock(root string, proof *buildContentProof, cl
 }
 
 func newResolutionTree(root string, dir *os.Root, proof *buildContentProof) *resolutionTree {
-	return &resolutionTree{Tree: nuxtimports.WorkingTree(root), root: root, dir: dir,
+	return &resolutionTree{Tree: nuxtimports.WorkingTree(root), boundary: gitstate.NewCheckoutBoundary(root), root: root, dir: dir,
 		reads: make(map[string]string), stats: make(map[string]resolutionInputStat), proof: proof}
 }
 
 // load runs both loaders over t.paths and digests every read they made.
 func (t *resolutionTree) load() *resolutionInputs {
-	current := &resolutionInputs{aliases: tsalias.LoadTree(t), nuxt: nuxtimports.LoadTree(t), reads: t.reads, stats: t.stats}
+	aliases, missing := tsalias.LoadTreeMissing(t)
+	current := &resolutionInputs{boundary: t.boundary, aliases: aliases, missingParents: missing, nuxt: nuxtimports.LoadTree(t), reads: t.reads, stats: t.stats}
 	h := newFingerprintHasher()
 	for _, rel := range slices.Sorted(maps.Keys(current.reads)) {
 		writeFingerprintString(h, rel)
@@ -341,10 +359,11 @@ func restoreResolutionInputs(root, digest string, recorded map[string]string) *r
 		return nil
 	}
 	defer dir.Close()
+	t := newResolutionTree(root, dir, nil)
 	var visits []string
 	for rel, want := range recorded {
-		if want == "" {
-			return nil // an unreadable input is never proven unchanged
+		if want == "" || t.boundary.NestedFile(rel) {
+			return nil // never replay an unreadable input or a different checkout's scope
 		}
 		if _, got := readResolutionInput(dir, root, rel, nil); got != want {
 			return nil
@@ -378,7 +397,6 @@ func restoreResolutionInputs(root, digest string, recorded map[string]string) *r
 		}
 		return 0
 	})
-	t := newResolutionTree(root, dir, nil)
 	t.paths = visits
 	current := t.load()
 	if current.digest != digest {
@@ -393,7 +411,7 @@ type resolutionCompletion struct {
 	failed                []string // absolute paths; empty on a failure of unknown extent
 	dropped               []string // graph paths from partially applied invalidation reindexes requiring re-extraction
 	retryResolveFiles     []string // graph paths from refused binding writes retried by resolution without re-extraction
-	retryScoped           bool     // true when catchupErr is a scoped refusal captured in pendingResolutionRetry
+	retryScoped           bool     // true when pendingResolutionRetry and failed hold all that a refused or stopped pass left
 	alwaysSuppressRefusal bool     // true on full index / eviction: suppress post-parse ErrReindexWriteRefused while surfacing DB invalidation errors
 	returnRefusal         bool     // true on watcher point/storm retry and forced single-file ReresolveFile
 	catchupErr            error    // interrupted whole-pass or refused-write catch-up error
@@ -414,6 +432,7 @@ type resolutionRetry struct {
 	inputs     *resolutionInputs
 	files      map[string]bool // relative paths; nil means the pass did not complete discovery
 	scopedOnly bool            // true when created solely by a scoped refusal on already-certified inputs
+	parked     bool            // true when it only stands for a catch-up a watcher hold left behind (catchup_carry.go)
 }
 
 // persistedInputsStamp identifies an inputs record this indexer wrote or
@@ -635,6 +654,7 @@ func (idx *Indexer) refreshResolutionInputsFor(root string, scopeHasJSTS bool, p
 		prior = nil // nothing was read; compare against the stored digest
 	}
 	idx.resolutionInputsChanged = retry != nil && retry.files == nil
+	idx.resolutionAffected = nil
 	current := prior
 	if current == nil {
 		// A new indexer for a checkout another build already scanned. Recheck
@@ -647,8 +667,17 @@ func (idx *Indexer) refreshResolutionInputsFor(root string, scopeHasJSTS bool, p
 		if err != nil {
 			return nil, err
 		}
-		if prior != nil {
-			idx.resolutionInputsChanged = idx.resolutionInputsChanged || prior.aliases.Digest() != current.aliases.Digest() || !prior.nuxt.Equal(current.nuxt)
+		if prior != nil && prior.digest != current.digest {
+			changed := prior.changesTo(current)
+			if changed != nil {
+				idx.resolutionInputsChanged = true
+				// Warmup and interrupted passes may still owe bindings outside
+				// the changed scopes. The direct full index also lacks the
+				// incremental pass's reverse walk through re-exported values.
+				if pending == nil && retry == nil && len(points) > 0 && points[0] != "" {
+					idx.resolutionAffected = changed
+				}
+			}
 		}
 	}
 	if store := idx.resolutionStore(); store != nil && prior == nil {
@@ -875,10 +904,37 @@ func workingResolutionInputs(root string, proof *buildContentProof) *resolutionI
 	return inputs
 }
 
+// missingParentsOf lists the extended configs the tree of this build lacks and
+// a JS/TS file the plan writes would look its aliases up in. It reads the inputs the
+// build's resolution loaded and loads none itself: a pass that never asked for
+// them resolved nothing through a config.
+func (idx *Indexer) missingParentsOf(plan buildPlan) []tsalias.MissingParent {
+	inputs := idx.deltaResolution
+	if idx.contentSrc.Load() != nil {
+		idx.resolutionMu.Lock()
+		inputs = idx.sourceResolution
+		idx.resolutionMu.Unlock()
+	}
+	if inputs == nil {
+		return nil
+	}
+	var out []tsalias.MissingParent
+	for _, missing := range inputs.missingParents {
+		if slices.ContainsFunc(plan.indexed, func(rel string) bool {
+			_, readOnly := plan.declared[rel]
+			return !readOnly && closureJSTSPath(rel) && inputs.aliases.Misses(missing, rel)
+		}) {
+			out = append(out, missing)
+		}
+	}
+	return out
+}
+
 func resolutionInputsForTree(tree manifestTree) *resolutionInputs {
 	if tree.sourced() {
 		src, _ := tree.(tsalias.Tree)
-		return &resolutionInputs{aliases: tsalias.LoadTree(src), nuxt: nuxtimports.LoadTree(src)}
+		aliases, missing := tsalias.LoadTreeMissing(src)
+		return &resolutionInputs{aliases: aliases, missingParents: missing, nuxt: nuxtimports.LoadTree(src)}
 	}
 	proven, _ := tree.(provenManifestTree)
 	return workingResolutionInputs(tree.root(), proven.proof)
@@ -992,6 +1048,7 @@ func (idx *Indexer) finishResolutionPass(work resolutionCompletion) (passErr err
 	pendingRetry := idx.hasPendingResolutionRetry()
 	needsStamp := prior == nil || work.inputs == nil || prior.digest != work.inputs.digest || idx.resolutionRetry != nil || idx.resolutionInputsChanged || pendingRetry
 	idx.resolutionInputsChanged = false
+	idx.resolutionAffected = nil
 	idx.resolutionInputsUncertified = false
 	if !work.warm {
 		defer idx.unpinResolution()
@@ -1131,8 +1188,25 @@ func (idx *Indexer) stampResolution(inputs *resolutionInputs) error {
 	return nil
 }
 
+// changesTo returns nil for a byte-only edit. Compare the nearest policies on
+// both sides so a new shadow or a removed scope exposing its parent counts,
+// but an unchanged child never inherits its parent's invalidation.
+func (in *resolutionInputs) changesTo(next *resolutionInputs) func(string) bool {
+	aliases := in.aliases.Changes(next.aliases)
+	nuxt := in.nuxt.Changes(next.nuxt)
+	if aliases == nil {
+		return nuxt
+	}
+	return func(rel string) bool {
+		return tsalias.ScopeAt(aliases, path.Dir(rel)) || nuxt != nil && nuxt(rel)
+	}
+}
+
 func (idx *Indexer) inputsStaleForFile(rel string) bool {
-	return idx.resolutionRetry != nil && idx.resolutionRetry.files[rel] || idx.resolutionInputsChanged && closureJSTSPath(rel)
+	if idx.resolutionRetry != nil && idx.resolutionRetry.files[rel] {
+		return true
+	}
+	return idx.resolutionInputsChanged && closureJSTSPath(rel) && (idx.resolutionAffected == nil || idx.resolutionAffected(rel))
 }
 
 // Capture the passes before the warm resolver starts, and claim them: a

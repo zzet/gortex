@@ -25,7 +25,7 @@ func hasEdgeColumn(t *testing.T, db *sql.DB, col string) bool {
 // edgeViewGens returns every edge's view_gen keyed by target id.
 func edgeViewGens(t *testing.T, db *sql.DB) map[string]int64 {
 	t.Helper()
-	rows, err := db.Query(`SELECT to_id, view_gen FROM edges`)
+	rows, err := db.Query(`SELECT to_id, view_gen FROM ` + edgeTextSource(t, db))
 	if err != nil {
 		t.Fatalf("read edge view generations: %v", err)
 	}
@@ -102,6 +102,7 @@ func TestSchemaV13StoreGainsEdgeViewGenerationColumn(t *testing.T) {
 	// have left it. nodes is downgraded alongside it so the v16 step has both
 	// tables in their pre-v16 shape.
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		downgradeCoreTable(t, db, "nodes", legacyNodesTableBody, legacyNodeIndexes,
 			func(table string) error {
 				if err := ensureNodeColumns(db, table); err != nil {

@@ -22,6 +22,7 @@
 package store_sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -29,6 +30,7 @@ import (
 	"iter"
 	"log"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,6 +57,9 @@ type backgroundCheckpointAttempt struct {
 	// copy is the attempt's paced copy, set before the lane watcher starts
 	// (its passes pause only once the attempt marks it pausable).
 	copy *walCopyAttempt
+	// started and reclaim say what is running, for a waiter that names it.
+	started time.Time
+	reclaim bool
 }
 
 type backgroundCheckpointCoordination struct {
@@ -93,8 +98,10 @@ type storeCore struct {
 
 	// Test-only overrides of fixed real-time budgets. Zero means the
 	// production constant; tests set them before the store does any work.
-	// See retirementQuantum, walPressureHold and walLaneHoldCap.
+	// See retirementQuantum, wideQuantumBudget, walPressureHold and
+	// walLaneHoldCap.
 	retirementQuantumOverride time.Duration
+	wideQuantumOverride       time.Duration
 	walPressureHoldOverride   time.Duration
 	walLaneHoldOverride       time.Duration
 
@@ -117,7 +124,7 @@ type storeCore struct {
 	// rowCountersReady: generation_row_counts is installed and seeded, so
 	// NodeCount / EdgeCount read it (row_counters.go).
 	rowCountersReady atomic.Bool
-	// rowCountersInstall serialises EnsureRowCounters (the lazy loop and a
+	// rowCountersInstall serialises EnsureRowCounters (the installer and a
 	// direct caller must not install over each other).
 	rowCountersInstall sync.Mutex
 	// sweepBatch is the retirement chunk size learned from the last chunk's
@@ -132,6 +139,8 @@ type storeCore struct {
 	// fence transaction, seal, writer drain) this store ran; a fenced
 	// continuation skips them (RetirePayloadGenerationQuantumFenced).
 	retirementPreambles atomic.Int64
+	// generationRetired observes finished retirements (OnGenerationRetired).
+	generationRetired atomic.Pointer[func(RetiredGeneration)]
 	// backgroundCheckpoint coordinates the periodic PASSIVE worker and reclaim
 	// with the generation-scoped bulk owner and the final bulk durability
 	// checkpoint before any of them touches the physical writer. It lives on
@@ -149,6 +158,9 @@ type storeCore struct {
 	catalogRootCache  catalogReadCache[catalogRootKey, []Checkout]
 	catalogGraphCache catalogReadCache[string, []DedicatedGraph]
 	catalogRouteCache catalogReadCache[string, catalogRouteResult]
+	// cohortQueue applies persisted contract cohort rows off the publish and
+	// read paths (contract_published_cohort_queue.go).
+	cohortQueue contractCohortQueue
 	// previewRank is the long-lived graph-preview ranking connection
 	// (graph_preview_conn.go), opened on first use and closed with the store.
 	previewRank previewRankPool
@@ -161,6 +173,8 @@ type storeCore struct {
 	// walReclaim holds the reclaim's counters (WALReclaimStats).
 	walReclaim walReclaimState
 	walPassive walPassiveState
+	// Last successful maintenance observation. Status must not issue PRAGMAs.
+	freelistSample atomic.Pointer[FreelistSample]
 	// walCopy is the reclaim copy's budget and counters (wal_copy_pause.go).
 	walCopy walCopyState
 	// walBound holds background writers at the write gate while the reclaim
@@ -191,6 +205,9 @@ type storeCore struct {
 	// runaway -wal is observable rather than silently filling the disk.
 	dbPath string
 
+	// edgeTextLoader keeps texts of the edge dictionaries in memory (edge_text_cache.go).
+	edgeTextLoader edgeTextLoader
+
 	// builtinSeen records ::builtin:: sentinel targets already materialised
 	// as KindBuiltin stub nodes (see graph.BuiltinStubNodes), so warm
 	// re-indexes don't re-upsert identical stubs on every batch.
@@ -212,14 +229,6 @@ type storeCore struct {
 	// map[string]int. See PublishedRepoLanguageCounts.
 	publishedLanguageCounts sync.Map
 
-	// fileGenerationIndex and kindGenerationIndex cache the presence of
-	// edges_by_file_generation and edges_by_kind_generation
-	// (lazy_graph_indexes.go); lazyIndex is their builder's telemetry.
-	fileGenerationIndex atomic.Int32
-	kindGenerationIndex atomic.Int32
-	// lazyIndexBuildHold is the owner's hold on the edges_by_kind_generation
-	// build (SetLazyIndexBuildHold); nil when none is installed.
-	lazyIndexBuildHold atomic.Pointer[func() bool]
 	// walReclaimNudged asks the WAL reclaim loop to attempt at its next poll
 	// regardless of backoff (a residue drain handed it a busy TRUNCATE).
 	walReclaimNudged atomic.Bool
@@ -239,7 +248,6 @@ type storeCore struct {
 	intentLeakLogged atomic.Bool
 	// walDrainHandoffs counts residue drains handed to the reclaim.
 	walDrainHandoffs atomic.Int64
-	lazyIndex        lazyIndexCounters
 
 	// payloadBuildFlights maps a catalog generation to its sole process-local
 	// physical writer. Every handle over this core joins the same rendezvous;
@@ -263,6 +271,9 @@ type storeCore struct {
 	// contention into clean lock-wait and keeps the conformance
 	// concurrency test predictable.
 	writeMu sqliteWriteGate
+	// refusedRebinds counts the rebind batches dropped because writeMu stayed
+	// contended (RefusedRebinds).
+	refusedRebinds atomic.Int64
 
 	// mutationReceipts is guarded only by writeMu, making Begin/End atomic
 	// with every durable graph write without another lock-ordering edge.
@@ -586,6 +597,8 @@ type storeCore struct {
 	// health probe. Written only under writeMu, by syncBulkWindowLocked.
 	bulkWindowOpen atomic.Bool
 
+	firstLoadCopy firstLoadCopyState
+
 	// bulkQueryIndexesUnavailable is published before cold-load index removal
 	// and survives abort until repair finishes or falls back. Admission must not
 	// take writeMu: index rebuilds hold it for seconds or minutes.
@@ -637,8 +650,8 @@ type storeCore struct {
 	unresolvedInserts       atomic.Uint64
 	stmtOutEdges            *sql.Stmt
 	stmtInEdges             *sql.Stmt
-	stmtSmallOutEdges       *sql.Stmt
-	stmtSmallInEdges        *sql.Stmt
+	stmtOutEdgesOf          [len(edgeLookupSizes)]*sql.Stmt
+	stmtInEdgesOf           [len(edgeLookupSizes)]*sql.Stmt
 	stmtRepoEdges           *sql.Stmt
 	stmtAllEdges            *sql.Stmt
 	stmtGenerationAllEdges  *sql.Stmt
@@ -717,9 +730,7 @@ type Store struct {
 	analysisWriteCtx context.Context
 }
 
-// WithReadContext returns a handle over the same generation whose paged
-// whole-store reads stop within one page once ctx ends. It shares everything
-// else with s; it never owns the core.
+// WithReadContext binds paged reads to ctx. AllNodes, AllNodesLight and AllEdges stop early only with graph.WithCancellableScans.
 func (s *Store) WithReadContext(ctx context.Context) *Store {
 	if s == nil {
 		return nil
@@ -750,6 +761,14 @@ func (s *Store) readPool() *sql.DB {
 func (s *Store) readContext() context.Context {
 	if s != nil && s.readCtx != nil {
 		return s.readCtx
+	}
+	return context.Background()
+}
+
+// Most bound readers require complete results even after cancellation.
+func (s *Store) scanContext() context.Context {
+	if ctx := s.readContext(); graph.CancellableScansRequested(ctx) {
+		return ctx
 	}
 	return context.Background()
 }
@@ -838,8 +857,12 @@ type Option func(*openOptions)
 type openOptions struct {
 	allowRebuild      bool
 	migrationObserver MigrationObserver
-	upgradeBackup     bool
-	upgradeHook       upgradeHook
+	// upgradeContext stops a chunked upgrade between or inside its chunks.
+	upgradeContext context.Context
+	// conversionChunkRows replaces graphConversionChunkRows when it is set.
+	conversionChunkRows int
+	upgradeBackup       bool
+	upgradeHook         upgradeHook
 	// diskAvail reports the free bytes on the volume holding a directory.
 	// nil means platform.DiskAvailBytes; tests inject a fixed figure.
 	diskAvail func(dir string) (uint64, error)
@@ -857,7 +880,10 @@ type openOptions struct {
 // the writable on-disk sqlite lifecycle and passes this option only in that
 // branch (see serverstack.NewSharedServer / OpenBackend). Without it, a wipe
 // plan yields ErrSchemaRebuildRequired and the file is left intact, so a
-// caller that does not hold the lock cannot corrupt a live store.
+// caller that does not hold the lock cannot corrupt a live store. An upgrade
+// that converts the graph tables needs the same access; without this option
+// Open takes <store>.lock itself for as long as it runs, and returns
+// ErrStoreInUse when something else holds it.
 func WithRebuild() Option { return func(o *openOptions) { o.allowRebuild = true } }
 
 // WithMigrationObserver reports in-place schema migration boundaries while
@@ -865,6 +891,18 @@ func WithRebuild() Option { return func(o *openOptions) { o.allowRebuild = true 
 // return promptly. It is not called when the store is already current.
 func WithMigrationObserver(observer MigrationObserver) Option {
 	return func(o *openOptions) { o.migrationObserver = observer }
+}
+
+// WithUpgradeContext makes a chunked schema upgrade stop when ctx ends. Open
+// then fails with the context's error; the work done so far stays, and the
+// next Open continues from it.
+func WithUpgradeContext(ctx context.Context) Option {
+	return func(o *openOptions) { o.upgradeContext = ctx }
+}
+
+// withConversionChunkRows makes a graph conversion copy n rows at a time.
+func withConversionChunkRows(n int) Option {
+	return func(o *openOptions) { o.conversionChunkRows = n }
 }
 
 // WithUpgradeBackup makes Open copy an existing store to
@@ -878,6 +916,17 @@ func WithMigrationObserver(observer MigrationObserver) Option {
 // the store: the copy is consistent only because no other process can write
 // the store while it is taken.
 func WithUpgradeBackup() Option { return func(o *openOptions) { o.upgradeBackup = true } }
+
+// WithOptions applies opts as one option.
+func WithOptions(opts ...Option) Option {
+	return func(o *openOptions) {
+		for _, opt := range opts {
+			if opt != nil {
+				opt(o)
+			}
+		}
+	}
+}
 
 // withUpgradeHook installs the crash-test hook on the schema transition.
 func withUpgradeHook(hook upgradeHook) Option {
@@ -939,15 +988,25 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	if err := probe.refuseNewer(current); err != nil {
 		return nil, err
 	}
+	unlock, err := lockStoreForUpgrade(&probe, current, migrations, o)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	// Size a pending in-place upgrade while the store is still untouched: a
 	// refusal here leaves the file byte-identical. The writer handle below
-	// re-plans from its own read of the version; this plan only sizes.
-	if space, pending := measureUpgradeSpace(probe, current, planSchemaMigrationWith(probe.stored, current, migrations), o.diskAvail); pending {
-		if err := space.refuseShort(); err != nil {
-			return nil, err
-		}
-		if o.upgradeBackup {
-			backupBeforeUpgrade(space, observe, hook)
+	// re-plans from its own read of the version; this plan only sizes. An
+	// upgrade that has started is never refused: part of it is done, what is
+	// left cannot be told apart from the whole, and no other version opens the
+	// store any more. A disk that does fill up stops it cleanly.
+	if probe.upgrading == 0 {
+		if space, pending := measureUpgradeSpace(probe, current, planSchemaMigrationWith(probe.stored, current, migrations), o.diskAvail); pending {
+			if err := space.refuseShort(); err != nil {
+				return nil, err
+			}
+			if o.upgradeBackup {
+				backupBeforeUpgrade(space, observe, hook)
+			}
 		}
 	}
 
@@ -989,6 +1048,16 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	if err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite read schema version: %w", err)
+	}
+	conversion, err := readGraphConversion(db)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite read graph conversion: %w", err)
+	}
+	if conversion != nil && stored <= current {
+		// An interrupted upgrade stamped its target already; what is left of
+		// it is planned from the version it started at.
+		stored = conversion.fromVersion
 	}
 	plan := planSchemaMigrationWith(stored, current, migrations)
 	if plan.err != nil {
@@ -1065,12 +1134,17 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite node generated columns: %w", err)
 	}
-	// Same treatment for the edges table's is_unresolved generated column —
-	// must run before createGraphCoreIndexes below, which creates an index
-	// over it.
-	if err := ensureEdgeColumns(db, "edges"); err != nil {
+	// Same treatment for an edges table that still has its texts: the upgrade
+	// steps below and the conversion read these columns. The current form has
+	// all of its columns from the start.
+	if text, err := textEdges(db); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("sqlite edge columns: %w", err)
+		return nil, fmt.Errorf("sqlite edge layout: %w", err)
+	} else if text {
+		if err := ensureEdgeColumns(db, "edges"); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite edge columns: %w", err)
+		}
 	}
 	// Backfill the FTS rowid sidecar for databases built before it existed,
 	// so the first incremental UpsertSymbolFTS on an already-indexed symbol
@@ -1100,8 +1174,14 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// pass WithRebuild. A wipe plan carries no in-place steps, and after a wipe
 	// the store is empty and the daemon's normal indexing repopulates it.
 	if plan.stamp {
-		if err := applyInPlaceMigrationsWith(db, plan.inPlace, observe, hook); err != nil {
+		upgrade := schemaUpgrade{steps: plan.inPlace, from: stored, version: current, observe: observe, hook: hook,
+			ctx: o.upgradeContext, chunkRows: o.conversionChunkRows, resume: conversion, shared: !probe.locked && !o.allowRebuild && !isMemoryPath(path)}
+		if err := upgrade.apply(db); err != nil {
 			_ = db.Close()
+			err = upgradeSpaceError(err, path, stored, current)
+			if upgrade.converting {
+				err = graphConversionError(err, probe.filename, stored, current)
+			}
 			return nil, fmt.Errorf("sqlite schema migrate: %w", err)
 		}
 	}
@@ -1115,12 +1195,41 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite core index: %w", err)
 	}
+	// Not in schemaSQL: replacing the edges table fails while a view names it.
+	if _, err := db.Exec(edgesTextViewDDL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite edges view: %w", err)
+	}
+	if _, err := db.Exec(`ANALYZE sqlite_schema`); err != nil { // creates sqlite_stat1
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite statistics table: %w", err)
+	}
+	if err := pinGenerationKeyStats(context.Background(), db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite generation key statistics: %w", err)
+	}
 	if plan.stamp {
 		hook.at(upgradeIndexRecreation, current)
 	}
 	if err := createSidecarIndexes(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite sidecar index: %w", err)
+	}
+	if current >= contractBoundaryUnacceptedIndexSchemaVersion && !planHasInPlaceVersion(plan.inPlace, contractBoundaryUnacceptedIndexSchemaVersion) {
+		tx, err := db.Begin()
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite contract boundary index tx: %w", err)
+		}
+		if err := createContractBoundaryUnacceptedIndex(tx); err != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite contract boundary unaccepted index: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite contract boundary index commit: %w", err)
+		}
 	}
 	// Only a fully known transition whose every step explicitly preserves
 	// analysis can retain the active generation (e.g. the additive v41 index).
@@ -1140,7 +1249,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 	// leaves the old version and safely retries the transition on the next Open.
 	if plan.stamp {
 		hook.at(upgradeBeforeStamp, current)
-		if err := setUserVersion(db, current); err != nil {
+		if err := finishGraphConversion(db, current); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("sqlite stamp schema version: %w", err)
 		}
@@ -1229,6 +1338,7 @@ func openStore(path string, current int, migrations []schemaMigration, o openOpt
 		s.stopCheckpoint = make(chan struct{})
 		s.checkpointDone = make(chan struct{})
 		go s.runCheckpointLoop(walCheckpointInterval)
+		s.startEdgeTextWorker()
 	}
 	// Start the whole-database maintenance lane with the store rather than with
 	// the first publish that needs it — see startMaintenanceLane for why the
@@ -1322,6 +1432,9 @@ func (s *Store) beginCheckpointAttempt(policy checkpointCyclePolicy, reclaim boo
 	if yields && s.buildLaneBusy() {
 		return nil, errWALCheckpointYieldedToCycle
 	}
+	if s.firstLoadCopies(time.Now()) {
+		return nil, errWALCheckpointDeferredBulk
+	}
 	// Let background PASSIVE finish so SQLite can record WAL backfill progress.
 	// Shutdown, generation bulk admission and (for a yielding attempt) a
 	// mutation cycle cancel the attempt explicitly.
@@ -1333,6 +1446,8 @@ func (s *Store) beginCheckpointAttempt(policy checkpointCyclePolicy, reclaim boo
 		timeoutCancel: timeoutCancel,
 		done:          make(chan struct{}),
 		copy:          &walCopyAttempt{},
+		started:       time.Now(),
+		reclaim:       reclaim,
 	}
 
 	if reclaim {
@@ -1563,7 +1678,7 @@ func (s *Store) runCheckpointLoop(interval time.Duration) {
 	// and is joined by this loop's cleanup, so Close's stopCheckpointLoop
 	// still guarantees no checkpoint of either kind is in flight.
 	stopReclaim := s.startWALReclaimLoop(walPath)
-	stopLazyIndex := s.startLazyIndexBuilder()
+	stopRowCounters := s.startRowCounterInstaller()
 	s.runCheckpointLoopWithAttemptAndCleanup(
 		walPressurePollInterval,
 		walCheckpointRetryInitial,
@@ -1573,7 +1688,7 @@ func (s *Store) runCheckpointLoop(interval time.Duration) {
 		},
 		func() {
 			stopReclaim()
-			stopLazyIndex()
+			stopRowCounters()
 			checkpoint.close()
 		},
 	)
@@ -2064,6 +2179,16 @@ func (s *Store) Closed() bool {
 	return s.closed.Load()
 }
 
+// BeginClose tells the store that its owner is about to close it, and that the
+// owner first waits for the writers it still has. It closes nothing: it only
+// ends the longer wait a rebind has for one of the store's own index builds
+// (sqliteWriteGate.lockWithin).
+func (s *Store) BeginClose() {
+	if !s.coreless() {
+		s.writeMu.closing.Store(true)
+	}
+}
+
 // Close closes every prepared statement and the underlying *sql.DB. It
 // first stops the WAL-checkpoint loop and joins the actual store owners.
 // By default committed WAL frames remain for the next open; an explicit full
@@ -2077,6 +2202,8 @@ func (s *Store) Close() (closeErr error) {
 	if !s.ownsCore {
 		return nil
 	}
+	// Queued cohort rows are written while the store still accepts writes.
+	s.cohortQueue.close(s)
 	// Before GenerationInvalidationStoreClosed below: caches keyed by this
 	// core stop publishing for it (Closed).
 	if !s.coreless() {
@@ -2109,6 +2236,7 @@ func (s *Store) Close() (closeErr error) {
 	// on a goroutine no caller holds. stopMaintenanceLane cancels it and waits
 	// for it under its own bound.
 	s.stopMaintenanceLane()
+	s.stopEdgeTextWorker()
 	// Close the preview ranking pool before the final WAL checkpoint so no late
 	// preview read can open and pin the log during teardown.
 	previewErr := s.previewRank.close()
@@ -2183,12 +2311,13 @@ func (s *Store) Close() (closeErr error) {
 		s.stmtAllRepoStateCounts, s.stmtIndexStateTotals,
 		s.stmtStatsByKind, s.stmtStatsByLanguage,
 		s.stmtInsertEdge, s.stmtOutEdges, s.stmtInEdges,
-		s.stmtSmallOutEdges, s.stmtSmallInEdges, s.stmtRepoEdges,
+		s.stmtRepoEdges,
 		s.stmtAllEdges, s.stmtGenerationAllEdges,
 		s.stmtEdgeCount, s.stmtGenerationEdgeCount, s.stmtRemoveEdge,
 		s.stmtUpdateEdgeOrigin, s.stmtUpdateEdgeAttrs, s.stmtSelectEdgeOrigin, s.stmtDeleteEdgeByKey,
 		s.stmtEdgeExists,
 	}
+	stmts = append(append(stmts, s.stmtOutEdgesOf[:]...), s.stmtInEdgesOf[:]...)
 	for _, st := range stmts {
 		if st != nil {
 			_ = st.Close()
@@ -2221,20 +2350,17 @@ WHERE view_gen > 0 AND view_gen = ?`
 	generationNodesByKindSQL = `SELECT ` + lookupNodeCols + `
 FROM nodes INDEXED BY nodes_by_generation
 WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
-	// baseEdgesByKindSQL reads one kind of the base generation. "+view_gen"
-	// keeps view_gen out of index selection so the read drives from
-	// edges_by_kind: with view_gen usable the planner seeks the generation's
-	// view_gen prefix (edges_by_generation or edges_by_to) and reads every
-	// edge of the generation to find one kind — seconds for a rare kind such
-	// as provides on a large store, and no faster for a common one.
-	baseEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
-FROM edges WHERE kind = ? AND +view_gen = ?`
-	kindGenerationEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
-FROM edges INDEXED BY ` + edgesByKindGenerationIndexName + `
-WHERE kind = ? AND view_gen = ?`
-	generationEdgesByKindSQL = `SELECT ` + lookupEdgeCols + `
-FROM edges INDEXED BY edges_by_generation
-WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
+	// edgesByKindSQL reads one kind of one generation (readIndexed).
+	edgesByKindSQL = `SELECT ` + lookupEdgeCols + ` FROM edges` + edgesByKindHint + ` WHERE kind = ? AND view_gen = ?`
+	// repoPrefixWalkSQL seeks from one non-empty repository prefix of the
+	// store to the next, in every generation, and ends with a NULL.
+	repoPrefixWalkSQL = `next_prefix(p) AS (
+    SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > ''
+    UNION ALL
+    SELECT (SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > next_prefix.p)
+    FROM next_prefix
+    WHERE next_prefix.p IS NOT NULL
+)`
 	// repoPrefixesSQL lists one generation's non-empty repository prefixes.
 	// nodes_by_repo_kind is always live and covers (repo_prefix, kind, id,
 	// view_gen), so no read loads a node payload. view_gen is the key's last
@@ -2244,13 +2370,7 @@ WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
 	// prefix's entries only until it meets one of this generation. Only a
 	// prefix the generation lacks is read to its end, which the DISTINCT did
 	// for every prefix, so the read is never longer than before.
-	repoPrefixesSQL = `WITH RECURSIVE next_prefix(p) AS (
-    SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > ''
-    UNION ALL
-    SELECT (SELECT MIN(repo_prefix) FROM nodes INDEXED BY nodes_by_repo_kind WHERE repo_prefix > next_prefix.p)
-    FROM next_prefix
-    WHERE next_prefix.p IS NOT NULL
-)
+	repoPrefixesSQL = `WITH RECURSIVE ` + repoPrefixWalkSQL + `
 SELECT p FROM next_prefix
 WHERE p IS NOT NULL
   AND EXISTS (
@@ -2355,9 +2475,9 @@ func (s *Store) prepare() error {
 	// (repo prefix, generation) binding contract as the node count above.
 	prep(&s.stmtRepoEdgeCount,
 		`SELECT COUNT(*) FROM edges
-		 WHERE view_gen = ?2 AND from_id IN (
+		 WHERE view_gen = ?2 AND from_key IN (SELECT key FROM symbol_ids WHERE text IN (
 		     SELECT id FROM nodes WHERE repo_prefix = ?1 AND view_gen = ?2
-		 )`)
+		 ))`)
 	prep(&s.stmtAllRepoCountsNodes,
 		`SELECT repo_prefix, COUNT(*) FROM nodes WHERE repo_prefix <> '' AND view_gen = ? GROUP BY repo_prefix`)
 	prep(&s.stmtAllRepoCountsEdges, generationRepoStatsEdgesSQL)
@@ -2380,33 +2500,35 @@ func (s *Store) prepare() error {
 	const edgeCols = lookupEdgeCols
 
 	prepWrite(&s.stmtInsertEdge,
-		`INSERT OR IGNORE INTO edges (`+edgeInsertColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		`INSERT OR IGNORE INTO edges (`+edgeInsertColumns+`) VALUES `+multiValues(1, edgeInsertParams))
 	// The adjacency reads carry an explicit total order. Several callers take
 	// the FIRST edge matching a predicate (the semantic enricher's
 	// matching-edge lookup, for one), so several edges sharing
 	// (from, to, kind) and differing only by source line used to make the
 	// choice depend on undefined row order.
 	//
-	// Both clauses are free: they lead with the column the chosen index
-	// already sorts on (edges_by_from_line for from_id, edges_by_to for
-	// to_id) and break ties on the rowid every index carries as its trailing
-	// key, so the planner satisfies them from the index walk with no temp
-	// b-tree.
+	// Both clauses are free: the index walk already yields them, so the
+	// planner needs no temp b-tree. edges_by_from_line_kind orders one line's
+	// rows by kind; GetOutEdges puts them in id order, which is much cheaper
+	// than a sorter carrying whole rows.
 	prep(&s.stmtOutEdges,
-		`SELECT `+edgeCols+` FROM edges WHERE from_id = ? AND view_gen = ? ORDER BY line, id`)
+		boundEdgeSQL(`SELECT id, `+edgeCols+` FROM edges WHERE from_key = (SELECT key FROM symbol_ids WHERE text = ?3) AND view_gen = ?4 ORDER BY line`, "from_key", "?3"))
 	prep(&s.stmtInEdges,
-		`SELECT `+edgeCols+` FROM edges WHERE to_id = ? AND view_gen = ? ORDER BY kind, id`)
-	prep(&s.stmtSmallOutEdges, edgeLookupBatchSQL("from_id", smallEdgeLookupSize))
-	prep(&s.stmtSmallInEdges, edgeLookupBatchSQL("to_id", smallEdgeLookupSize))
+		boundEdgeSQL(`SELECT `+edgeCols+` FROM edges WHERE to_key = (SELECT key FROM symbol_ids WHERE text = ?3) AND view_gen = ?4 ORDER BY kind, id`, "to_key", "?3"))
+	for i, size := range edgeLookupSizes {
+		prep(&s.stmtOutEdgesOf[i], edgeLookupSQL(edgesOfSource, size))
+		prep(&s.stmtInEdgesOf[i], edgeLookupSQL(edgesOfTarget, size))
+	}
 	prep(&s.stmtRepoEdges,
-		`SELECT `+lookupQualifiedEdgeCols+`
+		boundEdgeSQL(`SELECT `+lookupQualifiedEdgeCols+`
 		   FROM edges e
-		   JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen
-		  WHERE n.repo_prefix = ? AND e.view_gen = ?`)
+		   JOIN symbol_ids source ON source.key = e.from_key
+		   JOIN nodes n ON n.id = source.text AND n.view_gen = e.view_gen
+		  WHERE n.repo_prefix = ? AND e.view_gen = ?`))
 	// The dense, always-live generation index yields insertion order within
 	// generation zero. Pin it so adjacency indexes cannot add an export sort.
-	prep(&s.stmtAllEdges, baseAllEdgesSQL)
-	prep(&s.stmtGenerationAllEdges, generationAllEdgesSQL)
+	prep(&s.stmtAllEdges, boundEdgeSQL(baseAllEdgesSQL))
+	prep(&s.stmtGenerationAllEdges, boundEdgeSQL(generationAllEdgesSQL))
 	prep(&s.stmtEdgeCount,
 		`SELECT COUNT(*) FROM edges WHERE view_gen = ?`)
 	prep(&s.stmtGenerationEdgeCount, generationEdgeCountSQL)
@@ -2416,22 +2538,21 @@ func (s *Store) prepare() error {
 	// corpus. The conjunct is appended, never woven into the existing key
 	// order, so each statement keeps the index it already sought through.
 	prepWrite(&s.stmtRemoveEdge,
-		`DELETE FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND view_gen = ?`)
+		`DELETE FROM edges WHERE from_key = (SELECT key FROM symbol_ids WHERE text = ?) AND to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND kind = ? AND view_gen = ?`)
 
 	prep(&s.stmtSelectEdgeOrigin,
-		`SELECT origin FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`)
+		`SELECT origin FROM edges WHERE `+edgeIdentityMatchSQL)
 	prepWrite(&s.stmtUpdateEdgeOrigin,
-		`UPDATE edges SET origin = ?, tier = ? WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`)
+		`UPDATE edges SET origin = ?, tier = ? WHERE `+edgeIdentityMatchSQL)
 	prepWrite(&s.stmtUpdateEdgeAttrs,
-		`UPDATE edges SET confidence = ?, confidence_label = ?, origin = ?, tier = ?, meta = ?, resolve_terminal = ?, resolve_terminal_reason = ?, semantic_source = ? WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`)
+		`UPDATE edges SET confidence = ?, confidence_label = ?, origin = ?, tier = ?, meta = ?, resolve_terminal = ?, resolve_terminal_reason = ?, semantic_source = ? WHERE `+edgeIdentityMatchSQL)
 	prepWrite(&s.stmtDeleteEdgeByKey,
-		`DELETE FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`)
-	// This one probes the edges UNIQUE key, which ends with the generation, so
-	// the conjunct completes the seek rather than filtering after it. It
+		`DELETE FROM edges WHERE `+edgeIdentityMatchSQL)
+	// This one probes the unique index edges_by_from_line_kind. It
 	// answers "would the INSERT OR IGNORE that writes this edge be a no-op",
 	// so an identical edge in another generation must not read as present.
 	prep(&s.stmtEdgeExists,
-		`SELECT 1 FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ? LIMIT 1`)
+		`SELECT 1 FROM edges WHERE `+edgeIdentityMatchSQL+` LIMIT 1`)
 
 	return err
 }
@@ -2542,80 +2663,6 @@ func scanNodeSummary(scanner interface {
 	return &n, nil
 }
 
-// scanEdgeCursor is cursor-only: metadata is decoded before Rows.Next, so the
-// driver-owned RawBytes never escapes into the returned edge.
-func (s *Store) scanEdgeCursor(scanner rowScanner) (*graph.Edge, error) {
-	var metaBlob sql.RawBytes
-	return scanEdgeWithMeta(s, scanner, &metaBlob)
-}
-
-func scanEdgeWithMeta[B ~[]byte](store *Store, scanner rowScanner, metaBlob *B) (*graph.Edge, error) {
-	var (
-		e         graph.Edge
-		crossRepo int64
-		p         promotedEdgeMeta
-	)
-	err := scanner.Scan(
-		&e.From, &e.To, &e.Kind, &e.FilePath, &e.Line,
-		&e.Confidence, &e.ConfidenceLabel, &e.Origin, &e.Tier,
-		&crossRepo, metaBlob, &p.resolveTerminal, &p.resolveTerminalReason, &p.semanticSource,
-	)
-	if err != nil {
-		return nil, err
-	}
-	e.CrossRepo = crossRepo != 0
-	if len(*metaBlob) > 0 {
-		m, derr := decodeMeta([]byte(*metaBlob))
-		if derr != nil {
-			return nil, derr
-		}
-		e.Meta = m
-	}
-	// Restore the promoted columns into Meta. They are authoritative for
-	// rows written after the promotion; a NULL column (pre-promotion rows)
-	// is left alone so any blob-carried value survives.
-	restorePromotedEdgeMeta(&e, p)
-	if graph.StructuralEdgeTargetInvalid(e.Kind, e.To) {
-		store.noteStructuralReadDrop(graph.StructuralPathSQLiteFullRead, &e)
-		return nil, nil
-	}
-	return &e, nil
-}
-
-// scanEdgeLight scans an edge WITHOUT decoding its meta blob -- for hot
-// read paths (dataflow call-target lookup) that read only endpoints,
-// kind, and line. Skipping the meta column avoids the JSON decode + map
-// allocation that dominates large edge scans on this backend; the
-// returned edge's Meta is nil.
-func (s *Store) scanEdgeLight(scanner interface {
-	Scan(...any) error
-}) (*graph.Edge, error) {
-	return scanEdgeLightForStore(s, scanner)
-}
-
-func scanEdgeLightForStore(store *Store, scanner interface {
-	Scan(...any) error
-}) (*graph.Edge, error) {
-	var (
-		e         graph.Edge
-		crossRepo int64
-	)
-	err := scanner.Scan(
-		&e.From, &e.To, &e.Kind, &e.FilePath, &e.Line,
-		&e.Confidence, &e.ConfidenceLabel, &e.Origin, &e.Tier,
-		&crossRepo,
-	)
-	if err != nil {
-		return nil, err
-	}
-	e.CrossRepo = crossRepo != 0
-	if graph.StructuralEdgeTargetInvalid(e.Kind, e.To) {
-		store.noteStructuralReadDrop(graph.StructuralPathSQLiteLightRead, &e)
-		return nil, nil
-	}
-	return &e, nil
-}
-
 // -- writes ---------------------------------------------------------------
 
 // AddNode inserts or updates a node in place. Idempotent on the id column --
@@ -2691,25 +2738,19 @@ func (s *Store) UnresolvedEdgeInsertions() uint64 {
 	return s.unresolvedInserts.Load()
 }
 
-func (s *Store) insertEdgeLocked(stmt *sql.Stmt, e *graph.Edge) (bool, error) {
+func (s *Store) insertEdgeLocked(tx *sql.Tx, stmt *sql.Stmt, e *graph.Edge) (bool, error) {
 	if graph.IsUnresolvedTarget(e.To) {
 		s.unresolvedInserts.Add(1)
 	}
-	p, blobMeta := extractPromotedEdgeMeta(e.Meta)
-	metaBlob, err := encodeMeta(blobMeta)
+	keys, err := internEdgeTexts(context.Background(), tx, []*graph.Edge{e}, false)
 	if err != nil {
 		return false, err
 	}
-	var crossRepo int64
-	if e.CrossRepo {
-		crossRepo = 1
+	args, err := appendEdgeInsertArgs(make([]any, 0, edgeInsertParams), s.viewGen, e, keys)
+	if err != nil {
+		return false, err
 	}
-	res, err := countEdgeWrite(stmt.Exec(
-		s.viewGen,
-		e.From, e.To, string(e.Kind), e.FilePath, e.Line,
-		e.Confidence, e.ConfidenceLabel, e.Origin, e.Tier,
-		crossRepo, metaBlob, p.resolveTerminal, p.resolveTerminalReason, p.semanticSource,
-	))
+	res, err := countEdgeWrite(stmt.Exec(args...))
 	if err != nil {
 		return false, err
 	}
@@ -2788,7 +2829,7 @@ func (s *Store) SetEdgeProvenance(e *graph.Edge, newOrigin string) bool {
 		newTier = graph.ResolvedBy(newOrigin)
 	}
 	if _, err := countEdgeWrite(s.execActiveWriteLocked(context.Background(),
-		`UPDATE edges SET origin = ?, tier = ? WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`,
+		`UPDATE edges SET origin = ?, tier = ? WHERE `+edgeIdentityMatchSQL,
 		newOrigin, newTier, e.From, e.To, string(e.Kind), e.FilePath, e.Line, s.viewGen,
 	)); err != nil {
 		panicOnFatal(err)
@@ -2828,7 +2869,7 @@ func (s *Store) PersistEdgeAttributes(e *graph.Edge) {
 		return
 	}
 	res, err := countEdgeWrite(s.execActiveWriteLocked(context.Background(),
-		`UPDATE edges SET confidence = ?, confidence_label = ?, origin = ?, tier = ?, meta = ?, resolve_terminal = ?, resolve_terminal_reason = ?, semantic_source = ? WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ? AND view_gen = ?`,
+		`UPDATE edges SET confidence = ?, confidence_label = ?, origin = ?, tier = ?, meta = ?, resolve_terminal = ?, resolve_terminal_reason = ?, semantic_source = ? WHERE `+edgeIdentityMatchSQL,
 		e.Confidence, e.ConfidenceLabel, e.Origin, e.Tier, metaBlob,
 		p.resolveTerminal, p.resolveTerminalReason, p.semanticSource,
 		e.From, e.To, string(e.Kind), e.FilePath, e.Line, s.viewGen,
@@ -3004,11 +3045,11 @@ func edgeAttributeMatchStatement(viewGen int64, edges []*graph.Edge) (string, []
 		u.confidence, u.confidence_label, u.origin, u.tier, u.meta,
 		u.resolve_terminal, u.resolve_terminal_reason, u.semantic_source
 	FROM updates AS u
-	CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1
-	  ON e.from_id = u.from_id
-	 AND e.to_id = u.to_id
+	CROSS JOIN edges AS e INDEXED BY edges_by_from_line_kind
+	  ON e.from_key = (SELECT key FROM symbol_ids WHERE text = u.from_id)
+	 AND e.to_key = (SELECT key FROM symbol_ids WHERE text = u.to_id)
 	 AND e.kind = u.kind
-	 AND e.file_path = u.file_path
+	 AND e.file_key = (SELECT key FROM edge_paths WHERE text = u.file_path)
 	 AND e.line = u.line
 	 AND e.view_gen = ?
 	WHERE e.confidence IS NOT u.confidence
@@ -3070,7 +3111,7 @@ func (s *Store) ReindexEdge(e *graph.Edge, oldTo string) {
 		panicOnFatal(err)
 		return
 	}
-	inserted, err := s.insertEdgeLocked(insertStmt, e)
+	inserted, err := s.insertEdgeLocked(tx, insertStmt, e)
 	if err != nil {
 		panicOnFatal(err)
 		return
@@ -3097,6 +3138,8 @@ const reindexChunkSize = 5000
 
 // errReindexWriterGateContended marks a reindex abandoned because the writer
 // gate stayed contended past its bounded window (see reindexEdgesSetOriented).
+// Without a limit from the caller, a window in which one of the store's own
+// index builds held the gate does not count (sqliteWriteGate.lockWithin).
 // It is recoverable by design -- the batch is dropped and its edges are rebound
 // by a later resolve pass -- so ReindexEdges swallows it instead of escalating
 // through panicOnFatal. The bounded gate exists precisely so a mandatory
@@ -3140,6 +3183,7 @@ func (s *Store) reindexEdgesAppliedWithWindow(batch []graph.EdgeReindex, maxWait
 	if _, err := s.reindexEdgesSetOrientedWithWindow(batch, maxWait); err != nil {
 		if errors.Is(err, errReindexWriterGateContended) || (maxWait > 0 && errors.Is(err, errSQLiteBusyRetryExhausted)) {
 			if maxWait <= 0 {
+				s.refusedRebinds.Add(1)
 				log.Printf("store_sqlite: reindex writer gate contended, dropping %d rebind(s) — a later resolve pass rebinds them: %v", len(batch), err)
 			}
 			return false
@@ -3148,6 +3192,18 @@ func (s *Store) reindexEdgesAppliedWithWindow(batch []graph.EdgeReindex, maxWait
 		return false
 	}
 	return true
+}
+
+// RefusedRebinds counts the rebind batches the store dropped because its writer
+// stayed busy for longer than a rebind waits. ReindexEdges does not report such
+// a batch, so a step that writes through it compares two samples: equal ones
+// mean that nothing it rebound was dropped. A batch that gave up at its caller's
+// own limit does not count; that caller got the answer.
+func (s *Store) RefusedRebinds() int64 {
+	if s.coreless() {
+		return 0
+	}
+	return s.refusedRebinds.Load()
 }
 
 // SetEdgeProvenanceBatch applies origin promotions through bounded VALUES
@@ -3176,7 +3232,7 @@ func (s *Store) RemoveEdge(from, to string, kind graph.EdgeKind) bool {
 		return false
 	}
 	res, err := countEdgeWrite(s.execActiveWriteLocked(context.Background(),
-		`DELETE FROM edges WHERE from_id = ? AND to_id = ? AND kind = ? AND view_gen = ?`,
+		`DELETE FROM edges WHERE from_key = (SELECT key FROM symbol_ids WHERE text = ?) AND to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND kind = ? AND view_gen = ?`,
 		from, to, string(kind), s.viewGen,
 	))
 	if err != nil {
@@ -3340,7 +3396,7 @@ func (s *Store) AllNodes() []*graph.Node {
 	if s.viewGen > baseViewGeneration {
 		stmt = s.stmtGenerationAllNodes
 	}
-	return s.queryNodes(stmt, s.viewGen)
+	return s.queryNodesContext(s.scanContext(), stmt, s.viewGen)
 }
 
 func (s *Store) queryNodes(stmt *sql.Stmt, args ...any) []*graph.Node {
@@ -3396,8 +3452,12 @@ func (s *Store) GetRepoNonContentNodes(repoPrefix string) []*graph.Node {
 // projection only. Whole-graph analyses avoid both the opaque metadata blob and
 // promoted docs/signatures, so returned nodes always have nil Meta.
 func (s *Store) AllNodesLight() []*graph.Node {
-	rows, err := s.db.Query(`SELECT `+lookupNodeSummaryCols+` FROM nodes WHERE view_gen = ?`, s.viewGen)
+	ctx := s.scanContext()
+	rows, err := s.db.QueryContext(ctx, `SELECT `+lookupNodeSummaryCols+` FROM nodes WHERE view_gen = ?`, s.viewGen)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		panicOnFatal(err)
 		return nil
 	}
@@ -3406,12 +3466,15 @@ func (s *Store) AllNodesLight() []*graph.Node {
 	for rows.Next() {
 		n, err := scanNodeSummary(rows)
 		if err != nil {
+			if ctx.Err() != nil {
+				return out
+			}
 			panicOnFatal(err)
 			return out
 		}
 		out = append(out, n)
 	}
-	if err := rows.Err(); err != nil {
+	if err := rows.Err(); err != nil && ctx.Err() == nil {
 		panicOnFatal(err)
 	}
 	return out
@@ -3471,7 +3534,45 @@ func (s *Store) scanNodeQuery(query string, args ...any) []*graph.Node {
 }
 
 func (s *Store) GetOutEdges(nodeID string) []*graph.Edge {
-	return s.queryEdges(s.stmtOutEdges, nodeID, s.viewGen)
+	read := s.newEdgeReader()
+	symbols, paths := read.bounds()
+	rows, err := s.stmtOutEdges.Query(symbols, paths, nodeID, s.viewGen)
+	if err != nil {
+		panicOnFatal(err)
+		return nil
+	}
+	defer rows.Close()
+	type idEdge struct {
+		id   int64
+		edge *graph.Edge
+	}
+	var found []idEdge
+	scanner := analysisEdgePageScanner{rows: rows}
+	for rows.Next() {
+		edge, err := read.scan(&scanner)
+		if err != nil {
+			panicOnFatal(err)
+			break
+		}
+		if edge != nil {
+			found = append(found, idEdge{scanner.id, edge})
+		}
+	}
+	panicOnFatal(rows.Err())
+	if len(found) == 0 {
+		return nil
+	}
+	// The statement orders by line only. Its index has kind before the row id,
+	// and an ORDER BY that adds id would carry every column of every row through
+	// a sorter.
+	slices.SortFunc(found, func(a, b idEdge) int {
+		return cmp.Or(cmp.Compare(a.edge.Line, b.edge.Line), cmp.Compare(a.id, b.id))
+	})
+	out := make([]*graph.Edge, len(found))
+	for i := range found {
+		out[i] = found[i].edge
+	}
+	return out
 }
 
 // EdgeExists reports whether an edge with exactly this identity is present --
@@ -3504,36 +3605,9 @@ func (s *Store) GetInEdges(nodeID string) []*graph.Edge {
 // backend; this collapses it to one query per chunk. Edges are grouped by
 // their from_id; nodes with no out-edges are absent from the map.
 func (s *Store) GetOutEdgesForNodes(ids []string) map[string][]*graph.Edge {
-	out := make(map[string][]*graph.Edge, len(ids))
-	if len(ids) == 0 {
-		return out
-	}
-	seen := make(map[string]struct{}, len(ids))
-	uniq := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if id == "" {
-			continue
-		}
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		uniq = append(uniq, id)
-	}
-	for i := 0; i < len(uniq); i += lookupChunkSize {
-		end := minInt(i+lookupChunkSize, len(uniq))
-		chunk := uniq[i:end]
-		ph := make([]string, len(chunk))
-		args := make([]any, 0, len(chunk)+1)
-		for j, id := range chunk {
-			ph[j] = "?"
-			args = append(args, id)
-		}
-		args = append(args, s.viewGen)
-		q := `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_id IN (` + strings.Join(ph, ",") + `) AND view_gen = ?`
-		for _, e := range s.queryEdgesSQL(q, args...) {
-			out[e.From] = append(out[e.From], e)
-		}
+	out := s.GetOutEdgesByNodeIDs(ids)
+	if out == nil {
+		out = make(map[string][]*graph.Edge)
 	}
 	return out
 }
@@ -3543,7 +3617,7 @@ func (s *Store) AllEdges() []*graph.Edge {
 	if s.viewGen > baseViewGeneration {
 		stmt = s.stmtGenerationAllEdges
 	}
-	return s.queryEdges(stmt, s.viewGen)
+	return s.queryEdgesContext(s.scanContext(), stmt, s.viewGen)
 }
 
 // GetRepoEdges returns every edge whose source node has the given
@@ -3560,17 +3634,30 @@ func (s *Store) GetRepoEdges(repoPrefix string) []*graph.Edge {
 	return s.queryEdges(s.stmtRepoEdges, repoPrefix, s.viewGen)
 }
 
+// queryEdges runs a boundEdgeSQL statement.
 func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
-	rows, err := stmt.Query(args...)
+	return s.queryEdgesContext(context.Background(), stmt, args...)
+}
+
+func (s *Store) queryEdgesContext(ctx context.Context, stmt *sql.Stmt, args ...any) []*graph.Edge {
+	read := s.newEdgeReader()
+	symbols, paths := read.bounds()
+	rows, err := stmt.QueryContext(ctx, append([]any{symbols, paths}, args...)...)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		panicOnFatal(err)
 		return nil
 	}
 	defer rows.Close()
 	var out []*graph.Edge
 	for rows.Next() {
-		e, err := s.scanEdgeCursor(rows)
+		e, err := read.scan(rows)
 		if err != nil {
+			if ctx.Err() != nil {
+				return out
+			}
 			panicOnFatal(err)
 			return out
 		}
@@ -3582,7 +3669,7 @@ func (s *Store) queryEdges(stmt *sql.Stmt, args ...any) []*graph.Edge {
 	// A driver failure part-way through the cursor ends the loop exactly like
 	// a clean exhaust. Without this check the caller would receive a silently
 	// truncated slice and treat it as the complete result.
-	if err := rows.Err(); err != nil {
+	if err := rows.Err(); err != nil && ctx.Err() == nil {
 		panicOnFatal(err)
 	}
 	return out
@@ -3734,6 +3821,9 @@ func (s *Store) RepoStatsContext(ctx context.Context) (map[string]graph.GraphSta
 		if err := rows.Scan(&repo, &n); err != nil {
 			_ = rows.Close()
 			return nil, err
+		}
+		if repo == "" {
+			continue // the source is missing, or belongs to no repository
 		}
 		st, ok := out[repo]
 		if !ok {
@@ -3917,15 +4007,25 @@ func repoMemEstimateFor(nodeCount, edgeCount int) graph.RepoMemoryEstimate {
 // is present.
 const baseRepoStatsEdgesSQL = `SELECT n.repo_prefix, COUNT(*)
 	FROM nodes n INDEXED BY nodes_by_repo_kind
-	CROSS JOIN edges e ON n.id = e.from_id AND n.view_gen = e.view_gen
+	CROSS JOIN edges e ON e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND n.view_gen = e.view_gen
 	WHERE n.repo_prefix > '' AND n.view_gen = ?
 	GROUP BY n.repo_prefix`
 
-// A small overlay should not scan all generations of the repo/kind index.
-const generationRepoStatsEdgesSQL = `SELECT n.repo_prefix, COUNT(*)
-	FROM edges e JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen
-	WHERE n.repo_prefix <> '' AND e.view_gen = ?
-	GROUP BY n.repo_prefix`
+// A small overlay should not scan all generations of the repo/kind index. The edges
+// are counted per source first, in the order of their index, and each source is
+// looked up once by its key. That lookup is a subquery, not a join: for a joined
+// table SQLite may first fill a Bloom filter from all its rows, here every node of
+// every generation, if the statistics expect more lookups than there are nodes.
+// Edges whose source is missing, or belongs to no repository, are counted under the
+// empty name, which the readers skip.
+const generationRepoStatsEdgesSQL = `SELECT COALESCE((SELECT n.repo_prefix
+		FROM nodes n INDEXED BY ` + nodesPrimaryKeyIndexName + `
+		WHERE n.view_gen = ?1 AND n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key)), ''), SUM(e.links)
+	FROM (SELECT from_key, COUNT(*) AS links
+		FROM edges INDEXED BY edges_by_from_to
+		WHERE view_gen = ?1
+		GROUP BY from_key) e
+	GROUP BY 1`
 
 func (s *Store) repoEdgeCountsStmt(ctx context.Context) *sql.Stmt {
 	// The repo-leading scan visits nodes in every generation. Use it only
@@ -3938,7 +4038,7 @@ func (s *Store) repoEdgeCountsStmt(ctx context.Context) *sql.Stmt {
 		err := s.db.QueryRowContext(ctx, `SELECT edges > 0
 			AND edges >= (SELECT SUM(nodes) FROM `+rowCountsTable+`)
 			AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'edges'
-				AND name IN ('edges_by_from', 'edges_by_from_line', 'edges_by_from_line_kind'))
+				AND name IN ('edges_by_from', 'edges_by_from_line_kind'))
 			FROM `+rowCountsTable+` WHERE view_gen = ?`, s.viewGen).Scan(&dense)
 		if isNoSuchTableErr(err) {
 			s.rowCountersReady.Store(false)
@@ -4000,7 +4100,9 @@ func (s *Store) scanRepoCounts(ctx context.Context, stmt *sql.Stmt) (map[string]
 			}
 			return nil, err
 		}
-		out[repo] = n
+		if repo != "" { // what belongs to no repository is in no count
+			out[repo] = n
+		}
 	}
 	err = rows.Err()
 	_ = rows.Close()
@@ -4118,46 +4220,23 @@ func isStoreClosedErr(err error) bool {
 // keep the structural advantage that the row count flowing through
 // scanEdge is proportional to the result, not the table.
 
-// EdgesByKind uses the kind index for the base corpus and the generation index
-// for derived views, where scanning a tiny layer is cheaper than scanning every
-// edge of the requested kind in generation zero and filtering afterward. Default
-// handles keep a single-statement snapshot; a handle bound through
-// BindAnalysisPages reads page by page (edgeKindPages) so no read snapshot is
-// held across a whole kind.
+// EdgesByKind reads the handle's generation of one kind. Default handles keep a
+// single-statement snapshot; a handle bound through BindAnalysisPages reads page
+// by page (edgeKindPages) so no read snapshot is held across a whole kind.
 func (s *Store) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
 	if s.analysisPaged {
 		return func(yield func(*graph.Edge) bool) {
-			s.yieldEdgesOfKind(kind, false, yield)
+			s.yieldEdgesOfKind(kind, yield)
 		}
 	}
 	return func(yield func(*graph.Edge) bool) {
-		if s.kindGenerationIndexPresent() {
-			out, err := s.queryEdgesSQLChecked(kindGenerationEdgesByKindSQL, string(kind), s.viewGen)
-			if isNoSuchIndexErr(err) {
-				s.forgetKindGenerationIndex()
-			} else if err != nil {
-				panicOnFatal(err)
-				return
-			} else {
-				for _, e := range out {
-					if !yield(e) {
-						return
-					}
-				}
-				return
-			}
+		out, err := readIndexed(edgesByKindSQL, func(query string) ([]*graph.Edge, error) {
+			return s.queryEdgesSQLChecked(query, string(kind), s.viewGen)
+		})
+		if err != nil {
+			panicOnFatal(err)
+			return
 		}
-		query := baseEdgesByKindSQL
-		args := []any{string(kind), s.viewGen}
-		if s.viewGen > baseViewGeneration {
-			if s.edgeGenerationIndexPresent() {
-				query = generationEdgesByKindSQL
-			} else {
-				query = `SELECT ` + lookupEdgeCols + ` FROM edges WHERE view_gen > 0 AND view_gen = ? AND kind = ?`
-			}
-			args = []any{s.viewGen, string(kind)}
-		}
-		out := s.queryEdgesSQL(query, args...)
 		for _, e := range out {
 			if !yield(e) {
 				return
@@ -4166,8 +4245,7 @@ func (s *Store) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
 	}
 }
 
-// NodesByKind follows the same base-versus-derived access-path split as
-// EdgesByKind; derived generations are intentionally sparse.
+// NodesByKind is EdgesByKind for nodes.
 func (s *Store) NodesByKind(kind graph.NodeKind) iter.Seq[*graph.Node] {
 	return func(yield func(*graph.Node) bool) {
 		out := s.queryNodesSQL(nodesByKindSQL, string(kind), s.viewGen)
@@ -4181,19 +4259,17 @@ func (s *Store) NodesByKind(kind graph.NodeKind) iter.Seq[*graph.Node] {
 
 // EdgesWithUnresolvedTarget yields edges whose target is an unresolved stub
 // in either form graph.IsUnresolvedTarget recognises. Filters on the
-// is_unresolved generated column (see isUnresolvedColumnDDL) rather than
-// re-deriving the to_id pattern match in SQL: measured 2.7x faster than the
-// equivalent to_id-based OR query on a real 26-repo store (7.96s -> 2.95s for
-// the same 847,684-row result) because the boolean index's bookmark lookups
-// land in ascending rowid order, unlike a to_id-ordered index's.
+// is_unresolved column rather than matching the target's text in SQL: the
+// partial index's lookups land in ascending rowid order, unlike a
+// target-ordered index's.
 //
 // Gate-owned fn-value placeholders (graph.FnValuePlaceholderMarker,
 // `unresolved::fnvalue::<name>`) are excluded on top of is_unresolved: the
 // master resolver can never bind them, so they are pure pending-set bloat here
-// (a live store held millions). The bare form is dropped by the range predicate
-// — which rides edges_by_to(to_id) — using the ':;' range end from
-// isUnresolvedColumnDDL's idiom (';' == ':'+1); the multi-repo COPY-rewrite form
-// is dropped by the NOT LIKE, matching IsFnValuePlaceholder's infix shape.
+// (a live store held millions). The bare form is dropped by the range predicate,
+// whose end ':;' is one past the marker (';' == ':'+1); the multi-repo
+// COPY-rewrite form is dropped by the NOT LIKE, matching IsFnValuePlaceholder's
+// infix shape.
 func (s *Store) EdgesWithUnresolvedTarget() iter.Seq[*graph.Edge] {
 	return func(yield func(*graph.Edge) bool) {
 		scan, err := s.BeginUnresolvedEdgeScan(context.Background())
@@ -4244,25 +4320,20 @@ func (s *Store) queryEdgesSQL(q string, args ...any) []*graph.Edge {
 }
 
 func (s *Store) queryEdgesSQLChecked(q string, args ...any) ([]*graph.Edge, error) {
-	rows, err := s.db.Query(q, args...)
+	read := s.newEdgeReader()
+	rows, err := readIndexed(read.sql(q), func(q string) (*sql.Rows, error) { return s.db.Query(q, args...) })
 	if err != nil {
 		return nil, err
 	}
-	return s.scanEdgeRowsContext(rows)
+	return read.all(rows)
 }
 
-// scanEdgeRows is queryEdgesSQL's scan over already-open rows; it closes them.
-func (s *Store) scanEdgeRows(rows *sql.Rows) []*graph.Edge {
-	out, err := s.scanEdgeRowsContext(rows)
-	panicOnFatal(err)
-	return out
-}
-
-func (s *Store) scanEdgeRowsContext(rows *sql.Rows) ([]*graph.Edge, error) {
-	defer rows.Close()
+// all scans and closes rows. It returns the edges before an error.
+func (r *edgeReader) all(rows *sql.Rows) ([]*graph.Edge, error) {
+	defer func() { _ = rows.Close() }()
 	var out []*graph.Edge
 	for rows.Next() {
-		e, err := s.scanEdgeCursor(rows)
+		e, err := r.scan(rows)
 		if err != nil {
 			return out, err
 		}
