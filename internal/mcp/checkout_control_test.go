@@ -542,10 +542,14 @@ func TestDetectChangesUsesSelectedCheckoutAndLabelsPendingGraph(t *testing.T) {
 			if pending {
 				require.Equal(t, false, payload["complete"])
 				require.Equal(t, "pending", payload["graph_status"])
+				require.Contains(t, payload["detail"], "require_fresh:true")
+				require.Contains(t, payload["detail"], `freshness_scope:"relations"`)
+				require.Contains(t, payload["detail"], "RFC3339 wait_deadline")
 				require.Equal(t, "UNKNOWN", payload["risk"])
 				require.Empty(t, payload["changed_symbols"])
 			} else {
 				require.NotEmpty(t, payload["changed_symbols"])
+				require.NotContains(t, viewResultText(t, res), "require_fresh:true")
 			}
 		})
 	}

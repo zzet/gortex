@@ -33,6 +33,9 @@ func detectDiffError(err error, repoRoot string) *mcp.CallToolResult {
 	return mcp.NewToolResultError(err.Error())
 }
 
+const detectWaitOptions = `require_fresh:true, freshness_scope:"relations" and a future RFC3339 wait_deadline`
+const detectWaitHint = "For current symbols, repeat this call with " + detectWaitOptions + "."
+
 func (s *Server) registerAnalysisTools() {
 	s.addTool(
 		mcp.NewTool("get_communities",
@@ -64,7 +67,7 @@ func (s *Server) registerAnalysisTools() {
 
 	s.addTool(
 		mcp.NewTool("detect_changes",
-			mcp.WithDescription("Map Git changes to symbols and analyze impact. Check changed_files and file_changes even when changed_symbols is empty. Ignored files are excluded; only unstaged and all include untracked files."),
+			mcp.WithDescription("Map Git changes to symbols and analyze impact; for post-edit symbols use "+detectWaitOptions+". Check changed_files and file_changes even when changed_symbols is empty. Ignored files are excluded; only unstaged and all include untracked files."),
 			mcp.WithString("scope", mcp.Description("unstaged, staged, all, or compare. Defaults to compare with base_ref, otherwise unstaged.")),
 			mcp.WithString("path", mcp.Description("One literal file in the selected working tree (either path of a rename).")),
 			mcp.WithString("base_ref", mcp.Description("Branch/commit for compare scope (default: main). Omit scope or set it to compare.")),
@@ -516,6 +519,9 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			result["barrier_wait_ms"] = label.waited.Milliseconds()
 			label.apply(result)
 			budget.add(detectPhaseFreshness, label.waited)
+			if label.state == "pending" {
+				result["detail"] = detectWaitHint
+			}
 		}
 		result["timings_ms"] = budget.timingsMS()
 		var res *mcp.CallToolResult
@@ -592,6 +598,9 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		}
 	}
 	if graphStatus != "ready" {
+		if graphStatus == "pending" {
+			graphDetail += ". " + detectWaitHint
+		}
 		return respond(map[string]any{
 			"changed_symbols": []any{}, "changed_files": changedFiles, "file_changes": fileChanges,
 			"risk": "UNKNOWN", "complete": false, "graph_status": graphStatus,
