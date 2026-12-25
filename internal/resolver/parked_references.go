@@ -16,21 +16,34 @@ import (
 // name of their target, which they remember (graph.StashRestubProvenance), until
 // the pass over the waiting references has linked them again.
 
-// outlivesRefusal reports whether a reference of file that a save has parked is
-// looked at even if too many references wait for the names of that save. For Rust
-// no later pass links it by its name alone, so it would stay lost.
-func outlivesRefusal(file string) bool {
-	return strings.HasSuffix(file, ".rs")
+// outlivesRefusal reports whether e is looked at even if too many references wait for
+// the names of a save: if a target that it had is back, and for Rust also if the save
+// has parked it, because no later pass links it by its name alone.
+func outlivesRefusal(e *graph.Edge, back map[string]*graph.Node) bool {
+	return graph.HasRestubProvenance(e) && strings.HasSuffix(e.FilePath, ".rs") ||
+		slices.ContainsFunc(graph.FormerTargets(e), func(link graph.FormerTarget) bool { return back[link.ID] != nil })
 }
 
-// parkedReferences returns the references of rows that a save has parked, name by
+// parkedReferences returns the references of rows that outlive a refusal, name by
 // name and the rarest first, so that a common name does not take the others with
 // it. The limit of a pass holds for them too: over is how many stay parked for it.
-func parkedReferences(rows map[string][]*graph.Edge) (parked map[string][]*graph.Edge, over int) {
+func parkedReferences(g graph.Store, rows map[string][]*graph.Edge) (parked map[string][]*graph.Edge, over int) {
+	former := make(map[string]struct{})
+	for _, edges := range rows {
+		for _, e := range edges {
+			for _, link := range graph.FormerTargets(e) {
+				former[link.ID] = struct{}{}
+			}
+		}
+	}
+	var back map[string]*graph.Node
+	if len(former) > 0 {
+		back = g.GetNodesByIDs(slices.Sorted(maps.Keys(former)))
+	}
 	parked = make(map[string][]*graph.Edge)
 	for key, edges := range rows {
 		for _, e := range edges {
-			if graph.HasRestubProvenance(e) && outlivesRefusal(e.FilePath) {
+			if outlivesRefusal(e, back) {
 				parked[key] = append(parked[key], e)
 			}
 		}
@@ -60,7 +73,7 @@ func (r *Resolver) admitWaitingLocked(leg string, keys []string, stats *ResolveS
 		return rows, false
 	}
 	logIncomingAdmissionRefusal(r.logger, leg, len(keys), fact, err)
-	rows, over := parkedReferences(all)
+	rows, over := parkedReferences(r.graph, all)
 	if over > 0 {
 		r.logger.Warn("resolver: parked references are over the limit too",
 			zap.String("leg", leg), zap.Int("stay_parked", over))
@@ -72,14 +85,14 @@ func (r *Resolver) admitWaitingLocked(leg string, keys []string, stats *ResolveS
 // parked. It reads only names whose declarations the save has changed: it parks
 // nothing under another one, and a save that changes no declaration reads nothing.
 func (f *incrementalFileFrontier) admitParked(g graph.Store) {
-	if f.incomingRefusal == nil || !slices.ContainsFunc(f.paths, outlivesRefusal) {
+	if f.incomingRefusal == nil {
 		return
 	}
 	keys := slices.DeleteFunc(slices.Clone(f.stubKeys), f.carry.carried)
 	if len(keys) == 0 {
 		return
 	}
-	parked, _ := parkedReferences(g.GetInEdgesByNodeIDs(keys))
+	parked, _ := parkedReferences(g, g.GetInEdgesByNodeIDs(keys))
 	for _, key := range keys {
 		f.pending = append(f.pending, parked[key]...)
 	}
