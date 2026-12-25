@@ -112,6 +112,96 @@ func TestReferencesGoBackToTheirTarget(t *testing.T) {
 	}
 }
 
+// A method gets another name for a while, and one other type has a method of its name. By
+// that alone, the call would go there and stay. In Java, Kotlin and Scala it does.
+func TestCallsDoNotStayWithTheOtherMethodOfTheName(t *testing.T) {
+	type files = map[string]string
+	for _, tc := range []struct {
+		name, one string // the file with the method of the call
+		with      files
+		language  parser.Extractor
+	}{
+		{"go", "app/one/one.go", files{
+			"app/go.mod": "module app\n\ngo 1.22\n", "app/one/one.go": "package one\n\ntype One struct{}\n\nfunc (o *One) Turn() int { return 1 }\n",
+			"app/two/two.go": "package two\n\ntype Two struct{}\n\nfunc (o *Two) Turn() int { return 2 }\n",
+			"app/use/use.go": "package use\n\nimport \"app/one\"\n\nfunc Use(x *one.One) int { return x.Turn() }\n",
+		}, languages.NewGoExtractor()},
+		{"csharp", "app/one/One.cs", files{
+			"app/one/One.cs": "namespace Shop.One;\n\npublic class One {\n    public int Turn() { return 1; }\n}\n",
+			"app/two/Two.cs": "namespace Shop.Two;\n\npublic class Two {\n    public int Turn() { return 2; }\n}\n",
+			"app/one/Use.cs": "namespace Shop.One;\n\npublic class Use {\n    int Run(One x) { return x.Turn(); }\n}\n",
+		}, languages.NewCSharpExtractor()},
+		{"php", "app/one/One.php", files{
+			"app/one/One.php": "<?php\nnamespace App\\One;\n\nclass One {\n    public function Turn() { return 1; }\n}\n",
+			"app/two/Two.php": "<?php\nnamespace App\\Two;\n\nclass Two {\n    public function Turn() { return 2; }\n}\n",
+			"app/one/Use.php": "<?php\nnamespace App\\One;\n\nclass Caller {\n    public function run(One $x) { return $x->Turn(); }\n}\n",
+		}, languages.NewPHPExtractor()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newStartWorkspace(t, tc.with, tc.language)
+			link := func() (out string) {
+				for _, e := range w.store.AllEdges() {
+					if e.Kind == graph.EdgeCalls && strings.HasPrefix(strings.ToLower(filepath.Base(e.FilePath)), "use.") {
+						out += fmt.Sprintf("%s -> %s %s\n", e.From, e.To, e.Origin)
+					}
+				}
+				return out
+			}
+			save := func(body string) string {
+				path := filepath.Join(w.repos[0].Path, strings.TrimPrefix(tc.one, "app/"))
+				bumpMtime(t, path, body)
+				_, err := w.mi.IncrementalReindexRepo("app", []string{path})
+				require.NoError(t, err)
+				return link()
+			}
+			before := link()
+			require.Contains(t, before, tc.one+"::One.Turn")
+			require.Contains(t, save(strings.ReplaceAll(tc.with[tc.one], "Turn", "Spin")), "unresolved::")
+			require.Equal(t, before, save(tc.with[tc.one]))
+		})
+	}
+}
+
+// The only method of the name is still right for a call whose own is gone if it is in the
+// same package, in the same type at another place, or in a part of the type.
+func TestGoCallsStayWithTheOnlyMethodOfTheName(t *testing.T) {
+	const one = "package one\n\ntype One struct{}\n\nfunc Make() *One { return &One{} }\n\nfunc (o *One) Turn() int { return 1 }\n"
+	for name, tc := range map[string]struct {
+		one, core string // the two files from now on
+		to        string
+	}{
+		"another name for the type": {strings.ReplaceAll(one, "One", "Uno"), "", "app/one/one.go::Uno.Turn"},
+		"a part of the type":        {strings.Replace(strings.Replace(one, "One struct{}", "One struct{ Part }\n\ntype Part struct{}", 1), "o *One", "o *Part", 1), "", "app/one/one.go::Part.Turn"},
+		"another package": {"package one\n\nimport \"app/core\"\n\ntype One = core.One\n\nfunc Make() *One { return &One{} }\n",
+			"package core\n\ntype One struct{}\n\nfunc (o *One) Turn() int { return 1 }\n", "app/core/core.go::One.Turn"},
+		"a part of the type, in another package": {"package one\n\nimport \"app/core\"\n\ntype One struct{ core.Part }\n\nfunc Make() *One { return &One{} }\n",
+			"package core\n\ntype Part struct{}\n\nfunc (o *Part) Turn() int { return 1 }\n", "app/core/core.go::Part.Turn"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newStartWorkspace(t, map[string]string{
+				"app/go.mod": "module app\n\ngo 1.22\n", "app/one/one.go": one, "app/core/core.go": "package core\n",
+				"app/use/use.go": "package use\n\nimport \"app/one\"\n\nfunc Use() int { return one.Make().Turn() }\n\nfunc Also() int {\n\tx := one.Make()\n\treturn x.Turn()\n}\n",
+			}, languages.NewGoExtractor())
+			var paths []string
+			for rel, body := range map[string]string{"one/one.go": tc.one, "core/core.go": tc.core} {
+				if body != "" {
+					paths = append(paths, filepath.Join(w.repos[0].Path, rel))
+					bumpMtime(t, paths[len(paths)-1], body)
+				}
+			}
+			_, err := w.mi.IncrementalReindexRepo("app", paths)
+			require.NoError(t, err)
+			var to []string
+			for _, e := range w.store.AllEdges() {
+				if e.Kind == graph.EdgeCalls && e.FilePath == "app/use/use.go" && !strings.HasSuffix(e.To, "Make") {
+					to = append(to, e.To)
+				}
+			}
+			require.Equal(t, []string{tc.to, tc.to}, to)
+		})
+	}
+}
+
 // A function moves to another file, and the package exports it from there. That its old
 // file declares one like it again later, for callers of the old path, draws no call back.
 func TestReferencesStayWhereTheFunctionMoved(t *testing.T) {
