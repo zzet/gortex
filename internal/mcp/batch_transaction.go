@@ -366,7 +366,7 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 					}
 				}
 				if plan.node == nil {
-					plan.err = "symbol not found: " + plan.edit.SymbolID + requestedIDNote(edit.SymbolID, plan.edit.SymbolID)
+					plan.err = "symbol not found: " + plan.edit.SymbolID + requestedIDNote(edit.SymbolID, plan.edit.SymbolID) + s.ownFolderSymbolNote(ctx, edit.SymbolID)
 					break
 				}
 				if err := s.folderSymbolRefusal(ctx, edit.SymbolID, plan.node.ID); err != nil {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
@@ -846,7 +847,20 @@ func TestWorktreePathNormalization_QualifiedSymbolMiss(t *testing.T) {
 	missing := decodeJSONToolResult(t, res)
 	require.Equal(t, string(ErrCodeSymbolNotFound), missing["condition"])
 	require.Equal(t, qualified, missing["data"].(map[string]any)["id"])
-	require.NotContains(t, viewResultText(t, res), canonical)
+	// The answer names the full id instead.
+	require.Contains(t, viewResultText(t, res), canonical)
+
+	// A symbol that only a repository outside the workspace has is never named.
+	hidden := filepath.Join(filepath.Dir(stack.repoRoot), "other", "sibling", "x.go")
+	require.NoError(t, os.MkdirAll(filepath.Dir(hidden), 0o755))
+	require.NoError(t, os.WriteFile(hidden, []byte("package sibling\n\nfunc Hidden() {}\n"), 0o644))
+	_, err = stack.srv.multiIndexer.IncrementalReindexRepoObserved("other", []string{hidden}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, stack.srv.graph.GetNode("other/sibling/x.go::Hidden"))
+	res, err = stack.callHandler(t, stack.repoRoot, "get_symbol", map[string]any{"id": "sibling/x.go::Hidden", "format": "json"}, stack.srv.handleGetSymbol)
+	require.NoError(t, err)
+	require.Equal(t, string(ErrCodeSymbolNotFound), decodeJSONToolResult(t, res)["condition"])
+	require.NotContains(t, viewResultText(t, res), "other/")
 
 	res, err = stack.callHandler(t, filepath.Dir(stack.repoRoot), "get_symbol", cloneArgsWith(worktreeViewArgs(), map[string]any{
 		"id": "wt/keep.go::Absent", "format": "json",
@@ -1630,5 +1644,152 @@ func BenchmarkResolvePathFilter_WorktreeNormalized(b *testing.B) {
 		if len(pf.paths) != 1 || pf.paths[0] != "sub" || pf.pinnedRepo != "repo" {
 			b.Fatalf("unexpected (%v, %q)", pf.paths, pf.pinnedRepo)
 		}
+	}
+}
+
+// The repository has a top folder named like the tracked repository "sibling",
+// so sibling/x.go::F stays a miss. Every answer about it names the full id.
+func TestSymbolMissNamesOwnFolderSymbol(t *testing.T) {
+	stack := newViewStackWithSibling(t)
+	write := func(root, name, body string) string {
+		file := filepath.Join(root, "sibling", name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
+		require.NoError(t, os.WriteFile(file, []byte(body), 0o644))
+		return file
+	}
+	for repo, f := range map[string]struct{ root, name string }{
+		"repo":  {stack.repoRoot, "Local"},
+		"other": {filepath.Join(filepath.Dir(stack.repoRoot), "other"), "Hidden"},
+	} {
+		file := write(f.root, "x.go", "package sibling\n\nfunc "+f.name+"() {}\n")
+		_, err := stack.srv.multiIndexer.IncrementalReindexRepoObserved(repo, []string{file}, nil)
+		require.NoError(t, err)
+	}
+	// More namesakes than a "did you mean" list holds.
+	var namesakes []string
+	for _, dir := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+		file := filepath.Join(stack.repoRoot, dir, "n.go")
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
+		require.NoError(t, os.WriteFile(file, []byte("package "+dir+"\n\nfunc Local() {}\n"), 0o644))
+		namesakes = append(namesakes, file)
+	}
+	_, err := stack.srv.multiIndexer.IncrementalReindexRepoObserved("repo", namesakes, nil)
+	require.NoError(t, err)
+	write(stack.worktreeRoot, "x.go", "package sibling\n\nfunc Local() {}\n")
+	require.NotNil(t, stack.srv.graph.GetNode("other/sibling/x.go::Hidden"))
+
+	edit := func(id string) map[string]any {
+		return map[string]any{"id": id, "old_source": "func", "new_source": "func "}
+	}
+	byID := func(id string) map[string]any { return map[string]any{"id": id} }
+	srv := stack.srv
+	calls := []struct {
+		tool    string
+		handler server.ToolHandlerFunc
+		args    func(id string) map[string]any
+	}{
+		{"get_symbol", srv.handleGetSymbol, byID},
+		{"get_symbol_source", srv.handleGetSymbolSource, byID},
+		{"get_dependencies", srv.handleGetDependencies, byID},
+		{"get_dependents", srv.handleGetDependents, byID},
+		{"get_call_chain", srv.handleGetCallChain, byID},
+		{"get_callers", srv.handleGetCallers, byID},
+		{"get_callers", srv.handleGetCallers, func(id string) map[string]any { return map[string]any{"id": id, "compact": true} }},
+		{"find_usages", srv.handleFindUsages, byID},
+		{"batch_symbols", srv.handleBatchSymbols, func(id string) map[string]any { return map[string]any{"ids": []any{id}} }},
+		{"get_cfg", srv.handleGetCFG, byID},
+		{"edit_symbol", srv.handleEditSymbol, edit},
+		{"batch_edit", srv.handleBatchEdit, func(id string) map[string]any {
+			return map[string]any{"edits": []any{cloneArgsWith(edit(id), map[string]any{"op": "edit_symbol"})}}
+		}},
+		{"rename_symbol", srv.handleRenameSymbol, func(id string) map[string]any { return map[string]any{"id": id, "new_name": "Renamed"} }},
+		{"move_symbol", srv.handleMoveSymbol, func(id string) map[string]any { return map[string]any{"id": id, "target_file": "keep.go"} }},
+		{"inline_symbol", srv.handleInlineSymbol, byID},
+		{"safe_delete_symbol", srv.handleSafeDeleteSymbol, byID},
+	}
+	// A linked worktree refuses these before it looks a symbol up.
+	readOnlyThere := map[string]bool{"rename_symbol": true, "move_symbol": true, "inline_symbol": true, "safe_delete_symbol": true}
+	for _, root := range []string{stack.repoRoot, stack.worktreeRoot} {
+		for _, c := range calls {
+			// Edits need a real checkout: TestSymbolMissNamesOwnFolderSymbolOnLinkedEdit.
+			if root == stack.worktreeRoot && (c.tool == "edit_symbol" || c.tool == "batch_edit") {
+				continue
+			}
+			t.Run(filepath.Base(root)+"/"+c.tool, func(t *testing.T) {
+				ask := func(id string) string {
+					res, err := stack.callHandler(t, root, c.tool, c.args(id), c.handler)
+					require.NoError(t, err)
+					return viewResultText(t, res)
+				}
+				answer := ask("sibling/x.go::Local")
+				t.Log(answer)
+				if root == stack.worktreeRoot && readOnlyThere[c.tool] {
+					require.Contains(t, answer, "view_read_only")
+					return
+				}
+				require.Contains(t, answer, "repo/sibling/x.go::Local")
+				hidden := ask("sibling/x.go::Hidden")
+				t.Log(hidden)
+				require.NotContains(t, hidden, "other/")
+			})
+		}
+	}
+}
+
+func TestSymbolMissNamesOwnFolderSymbolOnLinkedEdit(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	initRepo := func(name, workspace, symbol string) string {
+		root := filepath.Join(base, name)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "sibling"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, ".gortex.yaml"), []byte("workspace: "+workspace+"\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "sibling", "x.go"), []byte("package sibling\n\nfunc "+symbol+"() {}\n"), 0o644))
+		checkoutMutationGit(t, root, "init", "--initial-branch=main")
+		checkoutMutationGit(t, root, "add", "-A")
+		checkoutMutationGit(t, root, "commit", "-m", "base")
+		return root
+	}
+	primary := initRepo("repo", "x", "Local")
+	checkoutMutationGit(t, primary, "worktree", "add", "-b", "feature", filepath.Join(base, "wt"))
+	f := openRealCheckoutMutationFixture(t, base, nil, nil)
+	for name, root := range map[string]string{
+		"sibling": initRepo("sibling", "x", "Elsewhere"),
+		"other":   initRepo("other", "y", "Hidden"),
+	} {
+		_, err := f.srv.lifecycle.Register(t.Context(), config.RepoEntry{Path: root, Name: name}, indexer.TrackSourceCLI)
+		require.NoError(t, err)
+	}
+	require.NotNil(t, f.srv.graph.GetNode("other/sibling/x.go::Hidden"))
+
+	edit := func(id string) map[string]any {
+		return map[string]any{"id": id, "old_source": "func", "new_source": "func "}
+	}
+	for _, c := range []struct {
+		tool    string
+		handler server.ToolHandlerFunc
+		args    func(id string) map[string]any
+	}{
+		{"edit_symbol", f.srv.handleEditSymbol, edit},
+		{"batch_edit", f.srv.handleBatchEdit, func(id string) map[string]any {
+			return map[string]any{"edits": []any{cloneArgsWith(edit(id), map[string]any{"op": "edit_symbol"})}}
+		}},
+	} {
+		t.Run(c.tool, func(t *testing.T) {
+			ask := func(id string) string {
+				req := mcplib.CallToolRequest{}
+				req.Params.Name = c.tool
+				req.Params.Arguments = c.args(id)
+				ctx := WithSessionCWD(WithSessionID(t.Context(), "own-folder-symbol-edit"), f.worktree)
+				res, err := f.srv.wrapToolHandler(c.handler)(ctx, req)
+				require.NoError(t, err)
+				return viewResultText(t, res)
+			}
+			answer := ask("sibling/x.go::Local")
+			t.Log(answer)
+			require.Contains(t, answer, "repo/sibling/x.go::Local")
+			hidden := ask("sibling/x.go::Hidden")
+			t.Log(hidden)
+			require.NotContains(t, hidden, "other/")
+		})
 	}
 }
