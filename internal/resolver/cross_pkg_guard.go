@@ -1272,6 +1272,19 @@ func (r *Resolver) targetImportReachable(callerFile string, callerNode, target *
 	callerDir := filePathDir(callerFile)
 	targetDir := filePathDir(target.FilePath)
 	if targetDir == callerDir {
+		if strings.HasSuffix(callerFile, ".go") {
+			callerPkg := nodeGoPackage(callerNode)
+			if callerPkg == "" {
+				callerPkg = nodeGoPackage(r.cachedGetNode(callerFile))
+			}
+			targetPkg := r.goPackageForNode(target)
+			if goPackagesConflict(callerPkg, targetPkg) {
+				if strings.HasSuffix(targetPkg, "_test") {
+					return false
+				}
+				return r.goFileExplicitlyImportsDir(callerFile, targetDir)
+			}
+		}
 		return true
 	}
 	// Same source package across different directories is reachable without

@@ -2417,6 +2417,10 @@ func (p *builderPathPayload) semanticCarryOver(
 		}
 		if !rebound.contradicts(below) {
 			added = append(added, below)
+			if idx, ok := rebound.singleUnstampedGuess(below, taken); ok {
+				taken[idx] = true
+				replaced = append(replaced, carriedEdges[idx])
+			}
 		}
 	}
 	baseByID := make(map[string]*graph.Node, len(baseNodes))
@@ -2466,47 +2470,88 @@ type builderRelation struct {
 // edge to a.ts::run describes the layer below. Carrying it would make the call
 // reach both.
 type builderReboundSites struct {
-	rebound   map[builderCallSite]map[string]struct{}
-	displaced map[builderCallSite]map[string]struct{}
+	rebound           map[builderCallSite]map[string]struct{}
+	displaced         map[builderCallSite]map[string]struct{}
+	displacedSemantic map[builderCallSite]map[string]struct{}
+	unstampedGuess    map[builderCallSite][]int
 }
 
 // newBuilderReboundSites indexes carried (the pass's edges at the path) against
 // below (the layer below's). A rebinding is a carried edge to a resolved target
-// whose relation below does not hold. Name-only matches and unresolved targets
-// are left out; they are not evidence against what a provider said. A binding
-// the layer below already held beside a provider's edge is not rebound: the
-// two co-existed there, and the provider's edge still holds.
+// whose relation below does not hold. Name-only matches, speculative edges,
+// unstamped ambiguous picks and unresolved targets are left out; they are not
+// evidence against what a provider said. A binding the layer below already held
+// beside a provider's edge is not rebound: the two co-existed there, and the
+// provider's edge still holds.
 func newBuilderReboundSites(carried, below []*graph.Edge) *builderReboundSites {
 	sites := &builderReboundSites{
-		rebound:   map[builderCallSite]map[string]struct{}{},
-		displaced: map[builderCallSite]map[string]struct{}{},
+		rebound:           map[builderCallSite]map[string]struct{}{},
+		displaced:         map[builderCallSite]map[string]struct{}{},
+		displacedSemantic: map[builderCallSite]map[string]struct{}{},
+		unstampedGuess:    map[builderCallSite][]int{},
 	}
-	held := make(map[builderRelation]struct{}, len(below))
+	held := make(map[builderRelation]bool, len(below))
 	for _, edge := range below {
-		if edge != nil {
-			held[builderRelation{builderCallSiteOf(edge), edge.To}] = struct{}{}
-		}
-	}
-	derived := make(map[builderRelation]struct{}, len(carried))
-	for _, edge := range carried {
 		if edge == nil {
 			continue
 		}
-		relation := builderRelation{builderCallSiteOf(edge), edge.To}
+		rel := builderRelation{builderCallSiteOf(edge), edge.To}
+		if edge.Meta != nil {
+			if source, _ := edge.Meta["semantic_source"].(string); source != "" {
+				held[rel] = true
+				continue
+			}
+		}
+		if _, ok := held[rel]; !ok {
+			held[rel] = false
+		}
+	}
+	derived := make(map[builderRelation]struct{}, len(carried))
+	for i, edge := range carried {
+		if edge == nil {
+			continue
+		}
+		site := builderCallSiteOf(edge)
+		relation := builderRelation{site, edge.To}
 		derived[relation] = struct{}{}
 		if graph.IsUnresolvedTarget(edge.To) || edge.Origin == graph.OriginTextMatched || edge.Origin == graph.OriginSpeculative {
+			continue
+		}
+		if edge.Origin == "" {
+			if _, ok := held[relation]; !ok {
+				sites.unstampedGuess[site] = append(sites.unstampedGuess[site], i)
+			}
 			continue
 		}
 		if _, ok := held[relation]; !ok {
 			builderAddSiteTarget(sites.rebound, relation)
 		}
 	}
-	for relation := range held {
+	for relation, isSemantic := range held {
 		if _, ok := derived[relation]; !ok {
 			builderAddSiteTarget(sites.displaced, relation)
+			if isSemantic {
+				builderAddSiteTarget(sites.displacedSemantic, relation)
+			}
 		}
 	}
 	return sites
+}
+
+// singleUnstampedGuess returns the index of a lone unheld unstamped guess
+// (e.g. a pick among platform-specific Go functions) at below's call site when
+// below is the sole displaced semantic binding there, so restoring the
+// provider's edge replaces that guess instead of leaving both targets behind.
+func (s *builderReboundSites) singleUnstampedGuess(below *graph.Edge, taken []bool) (int, bool) {
+	site := builderCallSiteOf(below)
+	if len(s.displacedSemantic[site]) != 1 {
+		return 0, false
+	}
+	guesses := s.unstampedGuess[site]
+	if len(guesses) != 1 || taken[guesses[0]] {
+		return 0, false
+	}
+	return guesses[0], true
 }
 
 func builderAddSiteTarget(index map[builderCallSite]map[string]struct{}, relation builderRelation) {

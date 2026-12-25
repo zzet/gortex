@@ -48,6 +48,10 @@ const qGoAll = `
     name: (package_identifier)? @import.alias
     path: (interpreted_string_literal) @import.path) @import.spec
 
+  (import_spec
+    name: (dot) @import.alias
+    path: (interpreted_string_literal) @import.path) @import.spec
+
   (call_expression
     function: (identifier) @call.name) @call.expr
 
@@ -920,9 +924,12 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	recvNameByID := map[string]string{}
 	recvTypeByID := map[string]string{}
 	for _, n := range result.Nodes {
-		// Only the two endpoints of a qualified typed_as need package evidence.
-		if packageName != "" && (n.Kind == graph.KindType || n.Kind == graph.KindInterface ||
+		if packageName != "" && (n.Kind == graph.KindFile || n.Kind == graph.KindFunction ||
+			n.Kind == graph.KindMethod || n.Kind == graph.KindType || n.Kind == graph.KindInterface ||
 			n.Kind == graph.KindParam && n.Meta[graph.MetaParamTypeImport] != nil) {
+			if n.Meta == nil {
+				n.Meta = map[string]any{}
+			}
 			n.Meta[graph.MetaGoPackage] = packageName
 		}
 		if n.Kind == graph.KindMethod && n.Meta != nil {

@@ -110,7 +110,9 @@ import (
 // not the type its name suggests.
 // A bare Go name passed as a value binds to a function of its file, never to a
 // method.
-const ResolutionSemanticsVersion = 29
+// Bare Go calls distinguish same-folder package clauses (such as foo and
+// foo_test), confirming unique own-package calls as ast_resolved.
+const ResolutionSemanticsVersion = 30
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
