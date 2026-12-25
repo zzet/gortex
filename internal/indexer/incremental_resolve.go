@@ -478,7 +478,7 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 			continue
 		}
 		for _, e := range byNode[n.ID] {
-			if e == nil || e.To == "" {
+			if e == nil || e.To == "" || (e.FilePath != "" && n.FilePath != "" && e.FilePath != n.FilePath) {
 				continue
 			}
 			if graph.IsUnresolvedTarget(e.To) {

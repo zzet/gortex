@@ -1445,7 +1445,10 @@ func (idx *Indexer) RunDeferredPasses(ctx context.Context) {
 	if !idx.skipResolveInDeferred {
 		reporter.Report("resolving references", 0, 0)
 		idx.populateCppIncludeDirs(false)
-		idx.resolver.ResolveAll()
+		stats := idx.resolver.ResolveAll()
+		if stats != nil && stats.PendingBefore == 0 {
+			_ = idx.resolver.MergeCSharpPartialTypes()
+		}
 		idx.materializeDataflowParams()
 	}
 	dResolve = time.Since(tphase)
@@ -5271,6 +5274,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		}
 		resolveStarted := time.Now()
 		resolveStats, resolveErr := idx.resolver.ResolveAllContext(ctx)
+		if resolveErr == nil && resolveStats != nil && resolveStats.PendingBefore == 0 {
+			resolveErr = idx.resolver.MergeCSharpPartialTypes()
+		}
 		switch {
 		case resolveErr != nil && ctx.Err() != nil:
 			return nil, resolveErr
@@ -6237,6 +6243,30 @@ func (idx *Indexer) indexFile(
 			}
 		}
 	}
+	var priorPartials []resolver.PriorCSharpPartial
+	if (resolve || deferredResolverCatchup) && !skipped && len(priorNodes) > 0 {
+		var partialIDs []string
+		ownerSet := make(map[string]struct{})
+		for _, n := range priorNodes {
+			if n == nil || n.Kind != graph.KindType || n.Language != "csharp" {
+				continue
+			}
+			partialIDs = append(partialIDs, n.ID)
+			if owner := resolver.PartialParentOwner(n); owner != "" && owner != n.ID && n.Meta["partial_out_edges"] != nil {
+				ownerSet[owner] = struct{}{}
+			}
+		}
+		if len(partialIDs) > 0 {
+			for owner := range ownerSet {
+				partialIDs = append(partialIDs, owner)
+			}
+			outMap := graph.OutEdgesForNodes(idx.graph, partialIDs)
+			priorPartials = resolver.CollectPriorCSharpPartials(priorNodes, outMap, outMap)
+			if markerBatch != nil && markerBatch.deferResolverCatchup && len(priorPartials) > 0 {
+				markerBatch.priorCSharpPartials = append(markerBatch.priorCSharpPartials, priorPartials...)
+			}
+		}
+	}
 	// Restub from the raw extraction. The later FTS deletion decision
 	// uses the final, prefixed nodes, including any coverage artifacts.
 	if err := prepareEviction(result); err != nil {
@@ -6383,6 +6413,7 @@ func (idx *Indexer) indexFile(
 		// incoming pass, so a small edit to a reference-heavy file no longer
 		// re-runs the candidate cascade on thousands of stdlib/external calls.
 		idx.resolver.SetIncrementalSkip(priorUnresolved)
+		idx.resolver.SetPriorCSharpPartials(priorPartials)
 		if priorDeclarations != nil {
 			idx.resolver.SetPriorDeclarations(map[string]resolver.DeclarationSurface{graphPath: priorDeclarations})
 		}
@@ -6392,6 +6423,10 @@ func (idx *Indexer) indexFile(
 		resolveDuration = time.Since(resolveStarted)
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
+		idx.resolver.SetPriorCSharpPartials(nil)
+		if resolveStats != nil && len(resolveStats.RebindPartialNames) > 0 {
+			markerBatch.recordResolveStats(idx.resolver.ResolveIncomingForNames(resolveStats.RebindPartialNames, []string{idx.repoPrefix}))
+		}
 		// A global-using edit changes every dependent file's visibility
 		// without touching the files themselves — nothing above re-resolves
 		// them.
@@ -6713,7 +6748,10 @@ func (idx *Indexer) ResolveAll() {
 
 func (idx *Indexer) resolveAll() error {
 	idx.populateCppIncludeDirs(true)
-	_, resolveErr := idx.resolver.ResolveAllContext(context.Background())
+	resolveStats, resolveErr := idx.resolver.ResolveAllContext(context.Background())
+	if resolveErr == nil && resolveStats != nil && resolveStats.PendingBefore == 0 {
+		resolveErr = idx.resolver.MergeCSharpPartialTypes()
+	}
 	if resolveErr != nil && !errors.Is(resolveErr, resolver.ErrReindexWriteRefused) {
 		return resolveErr
 	}

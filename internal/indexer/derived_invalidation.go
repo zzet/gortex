@@ -7,6 +7,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 const (
@@ -163,14 +164,20 @@ func (p DerivedInvalidationPlan) rederiveUncovered(g graph.Store, prior *capabil
 	}
 	p.Flags |= DerivedInvalidatesDeclarations
 	var methods []string
+	var owners []string
 	for _, nodes := range g.GetFileNodesByPaths(p.structuralFiles) {
 		for _, node := range nodes {
-			if node != nil && node.Kind == graph.KindMethod {
+			if node == nil {
+				continue
+			}
+			if node.Kind == graph.KindMethod {
 				methods = append(methods, node.ID)
+			}
+			if owner := resolver.PartialParentOwner(node); owner != "" {
+				owners = append(owners, owner)
 			}
 		}
 	}
-	var owners []string
 	for _, edges := range g.GetOutEdgesByNodeIDs(methods) {
 		for _, edge := range edges {
 			if edge != nil && edge.Kind == graph.EdgeMemberOf && !graph.IsUnresolvedTarget(edge.To) {
@@ -419,6 +426,9 @@ func derivedPlanForDelta(prior, fresh derivedFingerprints, semanticChanged bool,
 		for _, node := range nodes {
 			if node != nil && isTypeFrontierNodeKind(node.Kind) {
 				plan.TypeIDs = append(plan.TypeIDs, node.ID)
+				if owner := resolver.PartialParentOwner(node); owner != "" {
+					plan.TypeIDs = append(plan.TypeIDs, owner)
+				}
 			}
 		}
 	}

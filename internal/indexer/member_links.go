@@ -104,11 +104,13 @@ func addedGoTypes(evicted map[string]struct{}, fresh []*graph.Node) map[goTypeKe
 // linkOffLostTarget decides what becomes of edge, a link another file holds
 // into a definition that does not come back (graph.EdgeKeptByOtherFile). A
 // member_of link goes to the package's other declaration of the type, or else
-// to the target the extractor gives it, as in a whole index of the edited tree.
-// A tests link goes with its call. The other kinds name their target like a
-// reference does, and are to be parked like one.
+// to the target the extractor gives it, as in a whole index of the edited tree;
+// a cross-file defines link from another part of a partial type goes back to
+// that file's own declaration the same way. A tests link goes with its call.
+// The other kinds name their target like a reference does, and are to be parked
+// like one.
 func linkOffLostTarget(edge *graph.Edge, target *graph.Node, owners *goTypeOwners) (move *graph.EdgeReindex, park bool) {
-	if edge.Kind != graph.EdgeMemberOf {
+	if edge.Kind != graph.EdgeMemberOf && edge.Kind != graph.EdgeDefines {
 		return nil, edge.Kind != graph.EdgeTests
 	}
 	name, inFile := strings.CutPrefix(edge.To, target.FilePath+"::")
@@ -116,8 +118,10 @@ func linkOffLostTarget(edge *graph.Edge, target *graph.Node, owners *goTypeOwner
 		return nil, false
 	}
 	to := edge.FilePath + "::" + name
-	if other := owners.lostTo(target); other != "" {
-		to = other
+	if edge.Kind == graph.EdgeMemberOf {
+		if other := owners.lostTo(target); other != "" {
+			to = other
+		}
 	}
 	move = &graph.EdgeReindex{Edge: edge, OldTo: edge.To}
 	edge.To = to

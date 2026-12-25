@@ -844,10 +844,11 @@ func loadIncrementalPriorView(g graph.Store, stages []*incrementalBatchStage) in
 			// in another file. Include its adjacency in this SAME prior read
 			// when a re-parsed fragment declares a parent. Do not feed these
 			// extra rows into the ordinary replacement/reuse machinery.
-			if owner := resolver.PartialParentOwner(node); owner != "" && owner != node.ID && stage.result != nil &&
-				slices.ContainsFunc(stage.result.Edges, func(e *graph.Edge) bool {
-					return resolver.DeclaredParentEdge(e) && e.From == node.ID
-				}) {
+			if owner := resolver.PartialParentOwner(node); owner != "" && owner != node.ID &&
+				(node.Meta["partial_out_edges"] != nil || (stage.result != nil &&
+					slices.ContainsFunc(stage.result.Edges, func(e *graph.Edge) bool {
+						return resolver.DeclaredParentEdge(e) && e.From == node.ID
+					}))) {
 				if partialOwners == nil {
 					partialOwners = make(map[string]struct{})
 				}
@@ -1274,9 +1275,24 @@ func metadataStageIndependent(
 			continue
 		}
 		for _, edge := range outByNode[node.ID] {
-			if edge != nil {
-				if _, dependency := evicted[edge.To]; dependency {
+			if edge == nil {
+				continue
+			}
+			if _, dependency := evicted[edge.To]; dependency {
+				return false
+			}
+			if edge.FilePath != "" && edge.FilePath != stage.graphPath {
+				if _, dependency := evicted[edge.FilePath]; dependency {
 					return false
+				}
+			}
+		}
+		for _, byNode := range incoming {
+			for _, edge := range byNode[node.ID] {
+				if edge != nil && graph.EdgeKeptByOtherFile(edge.Kind) {
+					if _, dependency := evicted[edge.From]; dependency {
+						return false
+					}
 				}
 			}
 		}
@@ -1345,7 +1361,7 @@ func captureIncrementalStateFromView(
 			continue
 		}
 		for _, edge := range outByNode[node.ID] {
-			if edge == nil || edge.To == "" {
+			if edge == nil || edge.To == "" || (edge.FilePath != "" && node.FilePath != "" && edge.FilePath != node.FilePath) {
 				continue
 			}
 			if graph.IsUnresolvedTarget(edge.To) {
@@ -1515,8 +1531,10 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.bindingWriteErr = err
 		return
 	}
+	var priorPartials []resolver.PriorCSharpPartial
 	for _, stage := range stages {
 		nodes = append(nodes, stage.sharedNodes...)
+		priorPartials = append(priorPartials, resolver.CollectPriorCSharpPartials(stage.priorNodes, view.outByNode, view.partialParentOutByNode)...)
 	}
 	markerBatch.recordRemovedMethodOwners(stages, view)
 	markerBatch.recordMethodOwners(moves)
@@ -1613,6 +1631,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.observeIncrementalCatchup("resolve", paths)
 		idx.resolver.SetIncrementalSkip(priorPending)
 		idx.resolver.SetPriorDeclarations(stagePriorDeclarations(stages))
+		idx.resolver.SetPriorCSharpPartials(priorPartials)
 		if markerBatch != nil {
 			idx.resolver.SetPriorParentBindings(markerBatch.priorParentBindings)
 		}
@@ -1623,6 +1642,12 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
 		idx.resolver.SetPriorParentBindings(nil)
+		idx.resolver.SetPriorCSharpPartials(nil)
+		if stats != nil && len(stats.RebindPartialNames) > 0 {
+			nameStats := idx.resolver.ResolveIncomingForNames(stats.RebindPartialNames, []string{idx.repoPrefix})
+			markerBatch.recordResolveStats(nameStats)
+			rebound = appendUniqueSorted(rebound, idx.reboundFactFiles(nameStats)...)
+		}
 		if len(sameRepoRenamed) > 0 {
 			idx.observeIncrementalCatchup("resolve", sameRepoRenamed)
 			markerBatch.recordResolveStats(idx.resolver.ResolveFilesOutgoing(sameRepoRenamed))
@@ -1634,6 +1659,9 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 			idx.materializeDataflowParamsForFiles(sameRepoRenamed)
 		}
 	} else {
+		if markerBatch != nil && len(priorPartials) > 0 {
+			markerBatch.priorCSharpPartials = append(markerBatch.priorCSharpPartials, priorPartials...)
+		}
 		markerBatch.recordDeferredResolverEvidence(idx.resolver.EvidenceScoping(), paths, stagePriorDeclarations(stages), priorPending)
 	}
 
@@ -3724,8 +3752,10 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 			}
 		}
 		var shared []*graph.Node
+		var deletedPartials []resolver.PriorCSharpPartial
 		for _, stage := range stages {
 			shared = append(shared, stage.sharedNodes...)
+			deletedPartials = append(deletedPartials, resolver.CollectPriorCSharpPartials(stage.priorNodes, view.outByNode, view.partialParentOutByNode)...)
 		}
 		sharedLinks := edgesInto(carried, shared)
 		if len(carried) > len(sharedLinks) {
@@ -3756,6 +3786,18 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 		if len(shared) > 0 {
 			idx.graph.AddBatch(shared, sharedLinks)
 			idx.indexSharedAnnotations(stages)
+		}
+		if len(deletedPartials) > 0 && idx.resolver != nil {
+			affected, rebindNames := idx.resolver.ReconcileCSharpPartialTypes(deletedPartials)
+			if len(affected) > 0 && plan != nil {
+				plan.TypeIDs = appendUniqueSorted(plan.TypeIDs, affected...)
+				plan.Flags |= DerivedInvalidatesDeclarations
+				plan.CSharpHierarchyChanged = true
+				plan.HierarchyUnchanged = nil
+			}
+			if len(rebindNames) > 0 && (markerBatch == nil || !markerBatch.deferResolverCatchup) {
+				markerBatch.recordResolveStats(idx.resolver.ResolveIncomingForNames(rebindNames, []string{idx.repoPrefix}))
+			}
 		}
 		parked = append(parked, idx.parkModuleDependents(deletionJSModuleDeltas(graphPaths), markerBatch.priorJSForwardersOf(), markerBatch)...)
 		for _, stage := range stages {

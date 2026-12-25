@@ -255,11 +255,17 @@ func (b *reparsePendingEnrichmentBatch) recordResolveStats(stats *resolver.Resol
 // hierarchy frontier. Carry the successfully applied resolver observations to
 // the same mutation's derived pass rather than widening every save.
 func (b *reparsePendingEnrichmentBatch) recordParentRebinds(stats *resolver.ResolveStats) {
-	if b == nil || stats == nil || len(stats.ReboundParentTypes) == 0 {
+	if b == nil || stats == nil {
 		return
 	}
-	b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.ReboundParentTypes...)
-	b.reboundCSharpParent = b.reboundCSharpParent || stats.ReboundCSharpParent
+	if len(stats.ReboundParentTypes) > 0 {
+		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.ReboundParentTypes...)
+		b.reboundCSharpParent = b.reboundCSharpParent || stats.ReboundCSharpParent
+	}
+	if len(stats.PartialTypeIDs) > 0 {
+		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.PartialTypeIDs...)
+		b.reboundCSharpParent = true
+	}
 }
 
 // A refused pass may never reach the outgoing parent-target comparison (even
@@ -355,6 +361,7 @@ type reparsePendingEnrichmentBatch struct {
 	reboundParentTypes  []string
 	reboundCSharpParent bool
 	priorParentBindings map[string]resolver.PriorParentBinding
+	priorCSharpPartials []resolver.PriorCSharpPartial
 	resolution          resolutionCompletion
 	// resolutionFenced records that this mutation already cleared the stored
 	// alias digest (resolution_inputs.go ensureResolutionFenced), so later

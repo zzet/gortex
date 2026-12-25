@@ -131,7 +131,10 @@ import (
 // of an in-repository package like a fresh index instead of making it external.
 // A save gives a Python or Dart import of a standard-library or third-party
 // module the same module target and depends_on_module edge as a fresh index.
-const ResolutionSemanticsVersion = 32
+// Merged C# partial fragments record their own non-empty outgoing edges and
+// merge in deterministic ID order so saves and deletions keep partial type links
+// in sync without re-reading untouched parts.
+const ResolutionSemanticsVersion = 33
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

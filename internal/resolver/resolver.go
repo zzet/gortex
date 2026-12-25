@@ -202,6 +202,8 @@ type ResolveStats struct {
 	// compared with a re-parsed file's pre-eviction parent surface.
 	ReboundParentTypes  []string `json:"-"`
 	ReboundCSharpParent bool     `json:"-"`
+	PartialTypeIDs      []string `json:"-"`
+	RebindPartialNames  []string `json:"-"`
 	boundParentTargets  map[string]map[ParentTarget]struct{}
 	// boundFiles names the files of every waiting reference that a pass over
 	// files or over names bound, except to something in the files the pass
@@ -701,6 +703,7 @@ type Resolver struct {
 	// around one incremental file resolve; nil on every other pass.
 	priorDeclarations   map[string]DeclarationSurface
 	priorParentBindings map[string]PriorParentBinding
+	priorCSharpPartials []PriorCSharpPartial
 	incomingCarried     *incomingCarry
 	// evidenceScopingOff is the configuration turning evidence scoping off
 	// (SetEvidenceScoping(false)); the zero value is on. EvidenceScopeEnv
@@ -3115,7 +3118,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			if err := ctx.Err(); err != nil {
 				return resolveError(err)
 			}
-			r.runFileAttributionPassesForFileLocked(fp)
+			r.runFileAttributionPassesForFileLocked(fp, nil)
 			if tailWriteRefused {
 				break
 			}
@@ -4047,7 +4050,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 		if r.hasPendingAttributionFilesLocked([]string{filePath}) {
 			r.buildDirIndexes()
 			defer r.clearDirIndexes()
-			r.runFileAttributionPassesForFileLocked(filePath)
+			r.runFileAttributionPassesForFileLocked(filePath, stats)
 			if stats.WriteRefused {
 				r.notePendingAttributionFilesLocked([]string{filePath})
 				return stats
@@ -4064,7 +4067,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 			r.attributeFrontierGoBuiltins(frontier)
 		}
 		if !stats.WriteRefused {
-			r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+			stats.recordPartialMerge(r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile))
 		}
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked([]string{filePath})
@@ -4108,7 +4111,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	}
 	attributionStarted := time.Now()
 	r.incrementalDetached = map[string][]*graph.Edge{filePath: frontier.detached}
-	r.runFileAttributionPassesForFileLocked(filePath)
+	r.runFileAttributionPassesForFileLocked(filePath, stats)
 	r.incrementalDetached = nil
 	attributionDuration := time.Since(attributionStarted)
 	if stats.WriteRefused {
@@ -4566,7 +4569,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 			defer r.clearDirIndexes()
 			finish = r.startIncrementalPhase(logger, "attribution")
 			r.prepareIncrementalAttributionCache(frontier)
-			r.runFileAttributionPassesForFilesLocked(frontier)
+			r.runFileAttributionPassesForFilesLocked(frontier, stats)
 			r.clearIncrementalAttributionCache()
 			attributionDuration = finish()
 			if stats.WriteRefused {
@@ -4588,7 +4591,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 			r.attributeFrontierGoBuiltins(frontier)
 		}
 		if !stats.WriteRefused {
-			r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+			stats.recordPartialMerge(r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile))
 		}
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked(frontier.paths)
@@ -4655,7 +4658,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	}
 	finish = r.startIncrementalPhase(logger, "attribution")
 	r.prepareIncrementalAttributionCache(frontier)
-	r.runFileAttributionPassesForFilesLocked(frontier)
+	r.runFileAttributionPassesForFilesLocked(frontier, stats)
 	r.clearIncrementalAttributionCache()
 	attributionDuration = finish()
 	if stats.WriteRefused {
@@ -4800,7 +4803,7 @@ func (r *Resolver) resolveFileLocked(filePath string, stats *ResolveStats) {
 		r.notePendingAttributionFilesLocked([]string{filePath})
 		return
 	}
-	r.runFileAttributionPassesForFileLocked(filePath)
+	r.runFileAttributionPassesForFileLocked(filePath, stats)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked([]string{filePath})
 		return
@@ -5174,7 +5177,7 @@ func (r *Resolver) runFileAttributionPassesLocked() {
 // stay whole-graph; both are already batched and cheap. The pass ORDER
 // matches runFileAttributionPassesLocked: bare-name binding runs before
 // builtin attribution so a local named `len` shadows the builtin.
-func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string) {
+func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string, stats *ResolveStats) {
 	r.rebindGoMethodReceiversForFile(filePath)
 	if r.writeRefused() {
 		return
@@ -5200,7 +5203,7 @@ func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string) {
 		return
 	}
 	nodesByFile := map[string][]*graph.Node{filePath: r.incrementalFileNodes(filePath)}
-	r.mergeCSharpPartialTypesForFiles(nodesByFile)
+	stats.recordPartialMerge(r.mergeCSharpPartialTypesForFiles(nodesByFile))
 	if r.writeRefused() {
 		return
 	}

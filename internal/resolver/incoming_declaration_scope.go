@@ -214,10 +214,12 @@ func (r *Resolver) InheritIncrementalEvidence(from *Resolver) {
 	if from == nil {
 		r.priorDeclarations, r.incrementalSkip, r.incrementalTerminals = nil, nil, nil
 		r.priorParentBindings = nil
+		r.priorCSharpPartials = nil
 		return
 	}
 	r.priorDeclarations, r.incrementalSkip, r.incrementalTerminals = from.priorDeclarations, from.incrementalSkip, from.incrementalTerminals
 	r.priorParentBindings = from.priorParentBindings
+	r.priorCSharpPartials = from.priorCSharpPartials
 	r.evidenceScopingOff = from.evidenceScopingOff
 }
 
