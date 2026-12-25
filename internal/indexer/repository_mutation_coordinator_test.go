@@ -819,3 +819,23 @@ func TestConcurrentUntrackRepoLeavesFreshRetrackLaneOpen(t *testing.T) {
 		t.Fatalf("fresh retrack lane rejected mutation: %v", err)
 	}
 }
+
+func TestStoppedByAllWaitersKeepsSharedPassForOtherCallers(t *testing.T) {
+	first, cancelFirst := context.WithCancel(context.Background())
+	second, cancelSecond := context.WithCancel(context.Background())
+	defer cancelFirst()
+	defer cancelSecond()
+
+	if stoppedByAllWaiters([]*repositoryMutationWaiter{{stop: first}, {}}) != nil {
+		t.Fatal("a caller without a stop context must keep the pass running to the end")
+	}
+	stopped := stoppedByAllWaiters([]*repositoryMutationWaiter{{stop: first}, {stop: second}})
+	cancelFirst()
+	if stopped() {
+		t.Fatal("one stopped caller ended a pass another caller still waits for")
+	}
+	cancelSecond()
+	if !stopped() {
+		t.Fatal("the pass must end once every caller has stopped")
+	}
+}

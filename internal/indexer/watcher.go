@@ -239,6 +239,9 @@ type Watcher struct {
 	mu                     sync.Mutex
 	stopping               bool
 	asyncWork              sync.WaitGroup
+	stopCtx                context.Context
+	cancelStop             context.CancelFunc
+	treeReindex            func(context.Context) (*IndexResult, error)
 	readAhead              pointReadAhead
 	catchupDrain           // finishes parked catch-ups (watcher_catchup.go)
 	// patchMu serialises per-path patchGraph invocations so the
@@ -726,7 +729,10 @@ func NewWatcher(idx *Indexer, cfg config.WatchConfig, logger *zap.Logger) (*Watc
 		patterns = excludes.Builtin
 	}
 
+	stopCtx, cancelStop := context.WithCancel(context.Background())
 	return &Watcher{
+		stopCtx:           stopCtx,
+		cancelStop:        cancelStop,
 		indexer:           idx,
 		config:            cfg,
 		excludes:          excludes.NewWithIncludes(patterns, cfg.Include),
@@ -2164,6 +2170,9 @@ func (w *Watcher) Stop() error {
 	w.stormRetryAttempt = 0
 	w.stormMu.Unlock()
 
+	if w.cancelStop != nil {
+		w.cancelStop()
+	}
 	close(w.done)
 
 	// Wait for any background live-watcher promotion goroutine to exit before
@@ -2633,12 +2642,18 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 			w.reconcileMu.Unlock()
 
 			var err error
-			if fn != nil {
+			switch {
+			case fn != nil:
 				fn()
-			} else if w.batchReindex != nil {
+			case w.treeReindex != nil:
+				_, err = w.treeReindex(w.stopCtx)
+			case w.batchReindex != nil:
 				_, err = w.batchReindex(nil)
-			} else {
-				_, err = w.indexer.IncrementalReindexPaths(w.indexer.rootPath, nil)
+			default:
+				_, err = w.indexer.reconcileTreeUntil(w.stopCtx)
+			}
+			if errors.Is(err, errReindexStopped) {
+				return
 			}
 			if err != nil && w.logger != nil {
 				w.logger.Warn("watcher: overflow reconcile failed",

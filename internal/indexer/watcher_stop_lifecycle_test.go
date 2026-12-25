@@ -4,10 +4,26 @@ package indexer
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/search"
 )
 
 func TestWatcherStopReturnsAfterPreLoopStartFailure(t *testing.T) {
@@ -201,4 +217,397 @@ func TestWatcherAdmissionAfterStopIsRejected(t *testing.T) {
 	ticket, err := watcher.EnqueueFileMutation(context.Background(), filepath.Join(watcher.indexer.rootPath, "main.go"))
 	require.Nil(t, ticket)
 	require.ErrorIs(t, err, errWatcherStopped)
+}
+
+const (
+	stopReconcileFiles   = 40
+	stopRestartChanged   = 12
+	stopRestartUnchanged = 90
+	stopRestartUnrelated = 200
+)
+
+type gatedGoExtractor struct {
+	*languages.GoExtractor
+	mu      sync.Mutex
+	armed   bool
+	reads   map[string]int
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *gatedGoExtractor) arm() (<-chan struct{}, chan struct{}) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.armed, g.reads = true, map[string]int{}
+	g.entered, g.release = make(chan struct{}), make(chan struct{})
+	return g.entered, g.release
+}
+
+func (g *gatedGoExtractor) read(path string) {
+	g.mu.Lock()
+	if !g.armed {
+		g.mu.Unlock()
+		return
+	}
+	g.reads[filepath.Base(path)]++
+	first := len(g.reads) == 1 && g.reads[filepath.Base(path)] == 1
+	entered, release := g.entered, g.release
+	g.mu.Unlock()
+	if first {
+		close(entered)
+		<-release
+	}
+}
+
+func (g *gatedGoExtractor) readFiles() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Sorted(maps.Keys(g.reads))
+}
+
+func (g *gatedGoExtractor) Extract(path string, src []byte) (*parser.ExtractionResult, error) {
+	g.read(path)
+	return g.GoExtractor.Extract(path, src)
+}
+
+func (g *gatedGoExtractor) ExtractWithOptions(path string, src []byte, opts parser.ExtractionOptions) (*parser.ExtractionResult, error) {
+	g.read(path)
+	return g.GoExtractor.ExtractWithOptions(path, src, opts)
+}
+
+func callsHelper(g graph.Store, idx *Indexer, file string) bool {
+	for _, node := range g.GetFileNodes(idx.prefixPath(file)) {
+		for _, edge := range g.GetOutEdges(node.ID) {
+			if edge.Kind == graph.EdgeCalls && strings.HasSuffix(edge.To, "helper.go::Helper") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestWatcherStopEndsFullTreeReconcileAfterCurrentFile(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		sqlite, merkle, multi bool
+	}{
+		{name: "memory"},
+		{name: "sqlite", sqlite: true},
+		{name: "merkle", merkle: true},
+		{name: "multi_memory", multi: true},
+		{name: "multi_sqlite", multi: true, sqlite: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeTestFile(t, filepath.Join(dir, "helper.go"), "package main\n\nfunc Helper() {}\n")
+			var changed []string
+			for i := range stopReconcileFiles {
+				name := fmt.Sprintf("f%02d.go", i)
+				changed = append(changed, name)
+				writeTestFile(t, filepath.Join(dir, name), fmt.Sprintf("package main\n\nfunc F%02d() {}\n", i))
+			}
+
+			var store graph.Store = graph.New()
+			if tc.sqlite {
+				s, err := store_sqlite.Open(filepath.Join(t.TempDir(), "g.sqlite"))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, s.Close()) })
+				store = s
+			}
+			extractor := &gatedGoExtractor{GoExtractor: languages.NewGoExtractor()}
+			reg := parser.NewRegistry()
+			reg.Register(extractor)
+
+			var idx *Indexer
+			var w *Watcher
+			var reconcile func() error
+			if tc.multi {
+				cm, err := config.NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+				require.NoError(t, err)
+				cm.Global().ReplaceRepos([]config.RepoEntry{{Path: dir, Name: "repo"}})
+				mi := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+				_, err = mi.IndexAll()
+				require.NoError(t, err)
+				mw, err := NewMultiWatcher(mi, map[string]config.WatchConfig{"repo": {Enabled: true, DebounceMs: 10}}, zap.NewNop())
+				require.NoError(t, err)
+				idx, w = mi.GetIndexer("repo"), mw.watchers["repo"]
+				require.NotNil(t, w)
+				w.degradedNoFsnotify = true
+				reconcile = func() error {
+					_, err := mi.IncrementalReindexRepo("repo", nil)
+					return err
+				}
+			} else {
+				cfg := config.Default().Index
+				cfg.Workers, cfg.Merkle = 2, tc.merkle
+				idx = New(store, reg, cfg, zap.NewNop())
+				idx.search = search.NewNull()
+				idx.SetRootPath(dir)
+				_, err := idx.Index(dir)
+				require.NoError(t, err)
+				w, err = NewWatcher(idx, config.WatchConfig{Enabled: true, DebounceMs: 10}, zap.NewNop())
+				require.NoError(t, err)
+				w.degradedNoFsnotify = true
+				reconcile = func() error {
+					_, err := idx.IncrementalReindexPaths(dir, nil)
+					return err
+				}
+			}
+
+			entered, release := extractor.arm()
+			later := time.Now().Add(time.Hour)
+			for i, name := range changed {
+				path := filepath.Join(dir, name)
+				writeTestFile(t, path, fmt.Sprintf("package main\n\nfunc F%02d() { Helper() }\n", i))
+				require.NoError(t, os.Chtimes(path, later, later))
+			}
+
+			w.triggerFullTreeReconcile("test", true)
+			<-entered
+			stopDone := make(chan error, 1)
+			go func() { stopDone <- w.Stop() }()
+			<-w.done
+			close(release)
+			require.NoError(t, <-stopDone)
+
+			finished := extractor.readFiles()
+			require.Len(t, finished, 1)
+			for _, name := range changed {
+				require.Equal(t, name == finished[0], callsHelper(store, idx, name), name)
+				require.NotEmpty(t, store.GetFileNodes(idx.prefixPath(name)), name)
+			}
+
+			_, release = extractor.arm()
+			close(release)
+			require.NoError(t, reconcile())
+			require.Equal(t, slices.DeleteFunc(slices.Clone(changed), func(name string) bool { return name == finished[0] }), extractor.readFiles())
+			for _, name := range changed {
+				require.True(t, callsHelper(store, idx, name), name)
+			}
+		})
+	}
+}
+
+type gatedTSExtractor struct {
+	*languages.TypeScriptExtractor
+	gate *gatedGoExtractor
+}
+
+func (g gatedTSExtractor) Extract(path string, src []byte) (*parser.ExtractionResult, error) {
+	g.gate.read(path)
+	return g.TypeScriptExtractor.Extract(path, src)
+}
+
+func graphRows(t *testing.T, g graph.Store) []string {
+	t.Helper()
+	var rows []string
+	for _, node := range g.AllNodes() {
+		row, err := json.Marshal(node)
+		require.NoError(t, err)
+		rows = append(rows, string(row))
+	}
+	for _, edge := range g.AllEdges() {
+		row, err := json.Marshal(edge)
+		require.NoError(t, err)
+		rows = append(rows, string(row))
+	}
+	slices.Sort(rows)
+	return rows
+}
+
+func TestRestartAfterStoppedReconcileReadsOnlyUnreadFiles(t *testing.T) {
+	for _, lang := range []struct {
+		name, ext, helper, gone, before, after, importsGone string
+	}{
+		{
+			name: "go", ext: ".go",
+			helper:      "package main\n\nfunc Helper() {}\n",
+			gone:        "package main\n\nfunc Gone() {}\n",
+			before:      "package main\n\nfunc F%02d() {}\n",
+			after:       "package main\n\nfunc F%02d() { Helper() }\n",
+			importsGone: "package main\n\nfunc User() { Gone() }\n",
+		},
+		{
+			name: "typescript", ext: ".ts",
+			helper:      "export function helper() {}\n",
+			gone:        "export function gone() {}\n",
+			before:      "export function f%02d() {}\n",
+			after:       "import { helper } from \"./helper\";\nexport function f%02d() { helper() }\n",
+			importsGone: "import { gone } from \"./gone\";\nexport function user() { gone() }\n",
+		},
+	} {
+		for _, deletion := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_deletion_%t", lang.name, deletion), func(t *testing.T) {
+				dir := t.TempDir()
+				write := func(name, src string, at time.Time) {
+					path := filepath.Join(dir, name)
+					writeTestFile(t, path, src)
+					require.NoError(t, os.Chtimes(path, at, at))
+				}
+				earlier := time.Now().Add(-time.Hour)
+				later := time.Now().Add(time.Hour)
+				var changed []string
+				seed := func() {
+					write("helper"+lang.ext, lang.helper, earlier)
+					write("gone"+lang.ext, lang.gone, earlier)
+					write("user"+lang.ext, lang.importsGone, earlier)
+					for i := range stopRestartUnchanged {
+						write(fmt.Sprintf("u%03d%s", i, lang.ext), fmt.Sprintf(lang.before, 100+i), earlier)
+					}
+					changed = changed[:0]
+					for i := range stopRestartChanged {
+						name := fmt.Sprintf("f%02d%s", i, lang.ext)
+						changed = append(changed, name)
+						write(name, fmt.Sprintf(lang.before, i), earlier)
+					}
+				}
+				edit := func() {
+					for i, name := range changed {
+						write(name, fmt.Sprintf(lang.after, i), later)
+					}
+					if deletion {
+						require.NoError(t, os.Remove(filepath.Join(dir, "gone"+lang.ext)))
+					}
+				}
+
+				cm, err := config.NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+				require.NoError(t, err)
+				entry := config.RepoEntry{Path: dir, Name: "repo"}
+				cm.Global().ReplaceRepos([]config.RepoEntry{entry})
+				extractor := &gatedGoExtractor{GoExtractor: languages.NewGoExtractor()}
+				open := func(path string) (*store_sqlite.Store, *MultiIndexer) {
+					store, err := store_sqlite.Open(path)
+					require.NoError(t, err)
+					reg := parser.NewRegistry()
+					reg.Register(extractor)
+					reg.Register(gatedTSExtractor{languages.NewTypeScriptExtractor(), extractor})
+					return store, NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+				}
+				restart := func(store *store_sqlite.Store, path string) (*store_sqlite.Store, *MultiIndexer) {
+					require.NoError(t, store.Close())
+					store, mi := open(path)
+					_, err := mi.ReconcileRepoCtx(t.Context(), entry, store.LoadFileMtimes("repo"))
+					require.NoError(t, err)
+					return store, mi
+				}
+
+				run := func(stop bool) []string {
+					seed()
+					path := filepath.Join(t.TempDir(), "g.sqlite")
+					store, mi := open(path)
+					_, err := mi.TrackRepoCtx(t.Context(), entry)
+					require.NoError(t, err)
+					edit()
+					if !stop {
+						store, _ = restart(store, path)
+						defer func() { require.NoError(t, store.Close()) }()
+						return graphRows(t, store)
+					}
+
+					mw, err := NewMultiWatcher(mi, map[string]config.WatchConfig{"repo": {Enabled: true, DebounceMs: 10}}, zap.NewNop())
+					require.NoError(t, err)
+					w := mw.watchers["repo"]
+					require.NotNil(t, w)
+					w.degradedNoFsnotify = true
+					entered, release := extractor.arm()
+					w.triggerFullTreeReconcile("test", true)
+					<-entered
+					stopDone := make(chan error, 1)
+					go func() { stopDone <- w.Stop() }()
+					<-w.done
+					close(release)
+					require.NoError(t, <-stopDone)
+					finished := extractor.readFiles()
+					if !deletion {
+						require.Len(t, finished, 1)
+					}
+
+					_, release = extractor.arm()
+					close(release)
+					store, _ = restart(store, path)
+					defer func() { require.NoError(t, store.Close()) }()
+					unread := slices.DeleteFunc(slices.Clone(changed), func(name string) bool { return slices.Contains(finished, name) })
+					if deletion && !slices.Contains(finished, "user"+lang.ext) {
+						unread = append(unread, "user"+lang.ext)
+					}
+					require.Equal(t, unread, extractor.readFiles(), "read before the stop: %v", finished)
+					return graphRows(t, store)
+				}
+
+				uninterrupted := run(false)
+				require.Equal(t, uninterrupted, run(true))
+			})
+		}
+	}
+}
+
+func TestRestartAfterStoppedReconcileRebindsChangedAlias(t *testing.T) {
+	run := func(stop bool) []string {
+		dir := t.TempDir()
+		write := func(name, src string, at time.Time) {
+			path := filepath.Join(dir, name)
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+			writeTestFile(t, path, src)
+			require.NoError(t, os.Chtimes(path, at, at))
+		}
+		earlier, later := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+		const tsconfig = `{"compilerOptions":{"baseUrl":".","paths":{"@x/*":["./%s/*"]}}}`
+		write("tsconfig.json", fmt.Sprintf(tsconfig, "a"), earlier)
+		write("a/helper.ts", "export function helper() {}\n", earlier)
+		write("b/helper.ts", "export function helper() {}\n", earlier)
+		for i := range stopRestartChanged {
+			write(fmt.Sprintf("f%02d.ts", i), fmt.Sprintf("import { helper } from \"@x/helper\";\nexport function f%02d() { helper() }\n", i), earlier)
+		}
+		for i := range stopRestartUnrelated {
+			write(fmt.Sprintf("g%03d.go", i), fmt.Sprintf("package main\n\nfunc G%03d() {}\n", i), earlier)
+		}
+
+		cm, err := config.NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+		require.NoError(t, err)
+		entry := config.RepoEntry{Path: dir, Name: "repo"}
+		cm.Global().ReplaceRepos([]config.RepoEntry{entry})
+		extractor := &gatedGoExtractor{GoExtractor: languages.NewGoExtractor()}
+		path := filepath.Join(t.TempDir(), "g.sqlite")
+		open := func() (*store_sqlite.Store, *MultiIndexer) {
+			store, err := store_sqlite.Open(path)
+			require.NoError(t, err)
+			reg := parser.NewRegistry()
+			reg.Register(extractor)
+			reg.Register(gatedTSExtractor{languages.NewTypeScriptExtractor(), extractor})
+			return store, NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+		}
+		store, mi := open()
+		_, err = mi.TrackRepoCtx(t.Context(), entry)
+		require.NoError(t, err)
+		write("tsconfig.json", fmt.Sprintf(tsconfig, "b"), later)
+
+		if stop {
+			mw, err := NewMultiWatcher(mi, map[string]config.WatchConfig{"repo": {Enabled: true, DebounceMs: 10}}, zap.NewNop())
+			require.NoError(t, err)
+			w := mw.watchers["repo"]
+			require.NotNil(t, w)
+			w.degradedNoFsnotify = true
+			entered, release := extractor.arm()
+			w.triggerFullTreeReconcile("test", true)
+			<-entered
+			stopDone := make(chan error, 1)
+			go func() { stopDone <- w.Stop() }()
+			<-w.done
+			close(release)
+			require.NoError(t, <-stopDone)
+			require.Len(t, extractor.readFiles(), 1)
+		}
+		require.NoError(t, os.Remove(filepath.Join(dir, "f05.ts")))
+
+		_, release := extractor.arm()
+		close(release)
+		require.NoError(t, store.Close())
+		store, mi = open()
+		defer func() { require.NoError(t, store.Close()) }()
+		_, err = mi.ReconcileRepoCtx(t.Context(), entry, store.LoadFileMtimes("repo"))
+		require.NoError(t, err)
+		return graphRows(t, store)
+	}
+
+	require.Equal(t, run(false), run(true))
 }
