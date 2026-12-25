@@ -123,6 +123,7 @@ func TestOpenPurgesLegacyCoverageSpellings(t *testing.T) {
 
 	// Simulate a store written before the purge shipped.
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		_, err := db.Exec(`PRAGMA user_version = 12`)
 		require.NoError(t, err, "reset to the pre-purge version")
 	})
@@ -209,6 +210,7 @@ func TestOpenPurgesLegacyCoverageSpellingsSingleRepo(t *testing.T) {
 	require.NoError(t, s.Close())
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		_, err := db.Exec(`PRAGMA user_version = 12`)
 		require.NoError(t, err, "reset to the pre-purge version")
 	})
@@ -267,6 +269,7 @@ func TestOpenLeavesPosixRepoUntouchedInMixedStore(t *testing.T) {
 	require.NoError(t, s.Close())
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		_, err := db.Exec(`PRAGMA user_version = 12`)
 		require.NoError(t, err, "reset to the pre-purge version")
 	})
@@ -316,6 +319,7 @@ func TestOpenLeavesSyntheticPathsUntouched(t *testing.T) {
 	require.NoError(t, s.Close())
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		_, err := db.Exec(`PRAGMA user_version = 12`)
 		require.NoError(t, err, "reset to the pre-purge version")
 	})
@@ -368,6 +372,7 @@ func TestOpenLeavesUnprefixedSyntheticPathsUntouched(t *testing.T) {
 	require.NoError(t, s.Close())
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		_, err := db.Exec(`PRAGMA user_version = 12`)
 		require.NoError(t, err, "reset to the pre-purge version")
 	})
@@ -505,6 +510,7 @@ func TestOpenPurgesOnlyRowsWhoseNativeTwinExists(t *testing.T) {
 	require.NoError(t, s.Close())
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		_, err := db.Exec(`PRAGMA user_version = 12`)
 		require.NoError(t, err, "reset to the pre-purge version")
 	})
@@ -611,6 +617,7 @@ func TestOpenNeverPurgesANodeThatDefinesSymbols(t *testing.T) {
 	require.NoError(t, s.Close())
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		_, err := db.Exec(`PRAGMA user_version = 12`)
 		require.NoError(t, err, "reset to the pre-purge version")
 	})
@@ -651,6 +658,7 @@ func TestPurgeLegacyCoverageSpellingsIsIdempotent(t *testing.T) {
 	require.NoError(t, s.Close())
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		nodesAfter := func() int {
 			var n int
 			require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM nodes`).Scan(&n))
@@ -692,6 +700,7 @@ func TestOpenLeavesPosixCoverageRowsUntouched(t *testing.T) {
 	require.NoError(t, s.Close())
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		_, err := db.Exec(`PRAGMA user_version = 12`)
 		require.NoError(t, err, "reset to the pre-purge version")
 	})

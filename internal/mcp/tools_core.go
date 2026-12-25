@@ -663,6 +663,27 @@ func subGraphToTOON(sg *query.SubGraph, g graph.NodeGetter) string {
 // saved-scope filter and are reserved (never saved-scope names).
 var gitDiffScopes = map[string]bool{"unstaged": true, "staged": true, "all": true, "compare": true}
 
+// requestDiffScope resolves what a request compares from its `scope` and
+// `base_ref`. Only compare reads a base ref, so a base ref alone selects it,
+// and one next to a working-tree scope is an error: git would ignore the ref
+// and answer for the wrong changes. A saved scope name selects no diff.
+func requestDiffScope(req mcp.CallToolRequest) (scope, baseRef string, err error) {
+	scope = strings.TrimSpace(req.GetString("scope", ""))
+	baseRef = strings.TrimSpace(req.GetString("base_ref", ""))
+	switch {
+	case baseRef == "":
+		baseRef = "main"
+		if scope == "" {
+			scope = "unstaged"
+		}
+	case gitDiffScopes[scope] && scope != "compare":
+		err = fmt.Errorf("base_ref requires scope=compare, not %q; omit scope to compare", scope)
+	default:
+		scope = "compare"
+	}
+	return scope, baseRef, err
+}
+
 // For an unbound session (embedded stdio / `gortex server
 // --workspace` / legacy) it falls back to resolveRepoFilterArgs with
 // the active-project default applied. A nil result there still means
@@ -1826,7 +1847,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 	if err != nil {
 		return mcp.NewToolResultError("id is required"), nil
 	}
-	id, diskFile := s.projectionTarget(ctx, rawID)
+	_, diskFile := s.projectionTarget(ctx, rawID)
 	if diskFile != "" {
 		ctx, err = s.ensureProjected(ctx, []string{diskFile})
 		if err != nil {
@@ -1836,7 +1857,7 @@ func (s *Server) handleGetSymbol(ctx context.Context, req mcp.CallToolRequest) (
 			return s.metadataReadError(ctx, req, err), nil
 		}
 	}
-	id = s.resolveSymbolID(ctx, id)
+	id, _ := s.lookupSymbolID(ctx, rawID)
 
 	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil {
@@ -2710,7 +2731,11 @@ func (s *Server) handleSearchSymbols(ctx context.Context, req mcp.CallToolReques
 	// contract check.
 	if (total == 0 || decomposed) && kindArg == "" && flavorArg == "" {
 		if term, identifier := searchSymbolsContentFallbackTerm(q); identifier {
-			if section := s.searchSymbolsContentFallback(ctx, term, resolved, scope); section != nil {
+			section := s.searchSymbolsContentFallback(ctx, term, resolved, scope)
+			if result, again, err := s.searchAgainAfterFirstLook(ctx, req, s.handleSearchSymbols); again {
+				return result, err
+			}
+			if section != nil {
 				resp["content_matches"] = section
 			}
 		}
@@ -3327,11 +3352,7 @@ func (s *Server) handleGetCallers(ctx context.Context, req mcp.CallToolRequest) 
 		// Classification reads the same request-scoped view the query
 		// ran on: the base graph misreports overlay-only symbols and
 		// still counts callers an overlay tombstone removed.
-		if node != nil {
-			sg.Caveat = graph.CaveatForZeroEdgeResolved(s.readerFor(ctx), id)
-		} else {
-			sg.Caveat = graph.CaveatForZeroEdge(s.readerFor(ctx), id)
-		}
+		sg.Caveat = s.zeroEdgeCaveat(ctx, node, id)
 	} else if len(direct) > 0 && graph.WeakUsageEvidenceOnly(direct) {
 		// Populated, but every direct caller is a bare-name match — the
 		// shape a common method name (`Get`, `Run`, `Close`) produces.
@@ -3685,11 +3706,7 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 		// A node the request's view resolved (an overlay-served symbol
 		// among them) is never a mistyped id. Classification reads the
 		// same request-scoped view the query ran on, never the base graph.
-		if node != nil {
-			sg.Caveat = graph.CaveatForZeroEdgeResolved(s.readerFor(ctx), id)
-		} else {
-			sg.Caveat = graph.CaveatForZeroEdge(s.readerFor(ctx), id)
-		}
+		sg.Caveat = s.zeroEdgeCaveat(ctx, node, id)
 	} else if len(sg.Edges) > 0 && graph.WeakUsageEvidenceOnly(sg.Edges) {
 		// Populated, but every usage is a name-only match — the shape a
 		// common symbol name produces. Left uncaveated this reads as proof
@@ -3763,20 +3780,16 @@ type usageResponse struct {
 	Nodes []usageNode `json:"nodes"`
 }
 
-// attachSuppressionCaveat adds a human-readable rider to sg when the adaptive
-// default hid bound rows AND the target's file is in the
-// re-parsed-but-not-re-enriched window (see suppressionMayBeStale) — so a
-// hidden-but-real usage is diagnosable instead of silently dropped. No-op when
-// nothing was hidden or the file is not stale; the heuristic_suppressed count
-// carries the total hidden count in every response either way.
+// attachSuppressionCaveat adds one sentence to sg when the adaptive default
+// hid bound rows: how many, and how to get them. When the target's file is in
+// the re-parsed-but-not-re-enriched window (see suppressionMayBeStale) it warns
+// that they still wait for verification, so a hidden-but-real usage is
+// diagnosable instead of silently dropped. No-op when nothing was hidden.
 func (s *Server) attachSuppressionCaveat(ctx context.Context, sg *query.SubGraph, id string) {
 	if sg == nil || sg.HeuristicSuppressed == 0 {
 		return
 	}
-	if !s.suppressionMayBeStale(ctx, id) {
-		return
-	}
-	sg.SuppressionCaveat = query.SuppressionCaveatMessage(sg.HeuristicSuppressed)
+	sg.SuppressionCaveat = query.SuppressionCaveatMessage(sg.HeuristicSuppressed, s.suppressionMayBeStale(ctx, id))
 }
 
 // suppressionMayBeStale reports whether id's file was re-parsed on the live

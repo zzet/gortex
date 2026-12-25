@@ -16,7 +16,6 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/contracts"
-	"github.com/zzet/gortex/internal/fixtures"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -99,8 +98,9 @@ type ContractFollowupSnapshot struct {
 	// CensusFile classifies a path that joined the census during the job.
 	CensusFile func(context.Context, string) (ContractFollowupFile, bool, error)
 	// ReadPinned returns the transformed bytes whose fingerprint is the given
-	// receipt source fingerprint, from the accepted-bytes cache or the disk,
-	// and errContractSourceMoved when neither holds them.
+	// receipt source fingerprint, from the accepted-bytes cache, the disk or,
+	// for a view of a commit, its Git tree, and errContractSourceMoved when
+	// none holds them.
 	ReadPinned func(context.Context, ContractFollowupFile, string) ([]byte, error)
 	// Seeds re-derives one repository's enrichment seeds (DI owner edges,
 	// Spring readers, Java methods) from the selected core. supported=false
@@ -697,8 +697,8 @@ func buildContractFollowupPrepared(ctx context.Context, req ContractFollowupRequ
 			edges = append(edges, edge)
 		}
 	}
-	if missing != 0 {
-		return report, fmt.Errorf("contract followup: %d missing selected source owners", missing)
+	if len(missing) != 0 {
+		return report, fmt.Errorf("contract followup: %d missing selected source owners", len(missing))
 	}
 	report.Records = len(own)
 	matches := prepared.matched
@@ -1611,7 +1611,7 @@ func (e *contractFollowupEvidence) detachFileNodes(path string, file ContractFol
 			return nil, e.err
 		}
 		nodes = append(nodes, copyNode)
-		if node.Kind == graph.KindFile || (node.Kind == graph.KindFixture && node.ID == path && fixtures.IsFixturePath(path) && node.Meta["fixture"] == true) {
+		if contractFileNode(node) {
 			fileFound = true
 		}
 	}

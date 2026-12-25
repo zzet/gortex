@@ -84,8 +84,8 @@ daemon's graph via successive control calls.
 
 By default runs churn, blame, releases, and co-change (all git-only, no
 extra data needed). Pass --coverage <profile> to also project a Go cover
-profile. Each enrichment is independently toggleable via the
---no-churn / --no-blame / --no-releases / --no-cochange flags.
+profile. Turn single enrichments off with --churn=false, --blame=false,
+--releases=false and --cochange=false.
 
 Like every enrich subcommand, this requires a running daemon.`,
 	Args: cobra.MaximumNArgs(1),

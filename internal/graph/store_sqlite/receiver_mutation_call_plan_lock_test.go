@@ -22,16 +22,15 @@ import (
 // plain JOIN misplans the same way without statistics; with these rows it
 // happens to plan well. The pinned query must hold under all three.)
 var receiverMutationCallStatRows = [][3]string{
-	{"edges", "edges_by_from_line", "7963653 1001 19 2"},
-	{"edges", "edges_by_from_line_kind", "7963653 1001 19 2 2"},
-	{"edges", "edges_by_generation", "7963653 1001 1"},
-	{"edges", "edges_by_kind", "7963653 667"},
+	{"edges", "edges_by_from_line_kind", "7963653 1001 19 2 2 1 1"},
+	{"edges", "edges_by_generation", "7963653 1001"},
+	{"edges", "edges_by_kind", "7963653 1001 667"},
 	{"nodes", "nodes_by_file", "1466778 69 69"},
 	{"nodes", "nodes_by_generation", "1466778 1001 1"},
 	{"nodes", "nodes_by_kind", "1466778 1001 201"},
-	{"nodes", "nodes_by_name", "1466778 3 2"},
+	{"nodes", "nodes_by_name", "1466778 1001 3 2 1 1 1 1 1"},
 	{"nodes", "nodes_by_repo", "1466778 1001 1001"},
-	{"nodes", "nodes_by_repo_kind", "1466778 1001 334"},
+	{"nodes", "nodes_by_repo_kind", "1466778 1001 334 334"},
 }
 
 // TestReceiverMutationCallScanPlanLock locks the loop order of the
@@ -147,10 +146,8 @@ func TestReceiverMutationCallScanPlanLock(t *testing.T) {
 	}
 
 	t.Run("no_stats", func(t *testing.T) {
-		if statsTableExists(t, s) {
-			t.Fatal("fixture created sqlite_stat1 without an explicit refresh")
-		}
 		withReceiverPlanLockWriter(t, s, func(ctx context.Context, conn *sql.Conn) {
+			pinnedStatsOnly(t, ctx, conn)
 			assertLocked(t, ctx, conn)
 		})
 	})
@@ -166,6 +163,9 @@ func TestReceiverMutationCallScanPlanLock(t *testing.T) {
 				if _, err := conn.ExecContext(ctx, `INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES (?, ?, ?)`, row[0], row[1], row[2]); err != nil {
 					t.Fatalf("insert stat row %v: %v", row, err)
 				}
+			}
+			if err := pinGenerationKeyStats(ctx, conn); err != nil {
+				t.Fatalf("pin generation key statistics: %v", err)
 			}
 			if _, err := conn.ExecContext(ctx, `ANALYZE sqlite_schema`); err != nil {
 				t.Fatalf("reload statistics: %v", err)

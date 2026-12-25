@@ -97,7 +97,7 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 		}
 	}
 	started := time.Now()
-	deadline := s.sourceSearchDeadline(started, ctx, view)
+	deadline, _ := s.sourceSearchDeadline(started, ctx, view)
 	scanDeadline, finalizeDeadline := sourceSearchPhaseDeadlines(deadline, started)
 	scanCtx, cancelScan := context.WithDeadline(ctx, scanDeadline)
 	defer cancelScan()

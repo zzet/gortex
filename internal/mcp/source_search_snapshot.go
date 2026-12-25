@@ -167,21 +167,23 @@ func withSourceSearchDeadline(ctx context.Context, deadline time.Time) context.C
 	return context.WithValue(ctx, sourceSearchDeadlineKey{}, deadline)
 }
 
-func (s *Server) sourceSearchDeadline(now time.Time, ctx context.Context, view *requestView) time.Time {
+// sourceSearchDeadline returns when reading the files of a source search ends,
+// and whether the caller asked for that bound rather than getting the default.
+func (s *Server) sourceSearchDeadline(now time.Time, ctx context.Context, view *requestView) (time.Time, bool) {
 	if deadline, ok := ctx.Value(sourceSearchDeadlineKey{}).(time.Time); ok && !deadline.IsZero() {
-		return deadline
+		return deadline, false
 	}
 	if view != nil && view.freshness != nil && !view.freshness.deadline.IsZero() {
-		return view.freshness.deadline
+		return view.freshness.deadline, true
 	}
 	if ctx != nil {
 		if deadline, ok := ctx.Value(freshSymbolDeadlineKey{}).(time.Time); ok && !deadline.IsZero() {
-			return deadline
+			return deadline, true
 		}
 	}
-	deadline := now.Add(freshnessDefaultWait)
+	deadline, requested := now.Add(freshnessDefaultWait), false
 	if view != nil && view.sourceRequestFreshness.hasDeadline {
-		deadline = view.sourceRequestFreshness.deadline
+		deadline, requested = view.sourceRequestFreshness.deadline, true
 	}
 	// The freshness wait helper reserves transportDeadlineMargin for the
 	// response. A source scan does not consult that wait; clamping its
@@ -192,7 +194,7 @@ func (s *Server) sourceSearchDeadline(now time.Time, ctx context.Context, view *
 			deadline = bound
 		}
 	}
-	return deadline
+	return deadline, requested
 }
 
 // sourceSearchSnapshot proves the complete admitted path scope, including new
@@ -204,7 +206,34 @@ func (s *Server) sourceSearchSnapshot(ctx context.Context, view *requestView, pa
 	if err != nil {
 		return nil, err
 	}
-	deadline := s.sourceSearchDeadline(time.Now(), ctx, view)
+	return s.sampleSourceSearchDomain(ctx, view, domain)
+}
+
+// sourceSearchSnapshotOf is sourceSearchSnapshot for the named files alone. A
+// file that is gone, excluded or outside the scope is left out.
+func (s *Server) sourceSearchSnapshotOf(ctx context.Context, view *requestView, files map[string]bool, pathFilters []string, resolved ResolvedScope) (*sourceSearchCorpus, error) {
+	if len(files) == 0 {
+		return &sourceSearchCorpus{}, nil
+	}
+	domain, err := s.sourceSearchDomainFor(view, pathFilters, resolved)
+	if err != nil {
+		return nil, err
+	}
+	dirs := make(map[string]bool)
+	for file := range files {
+		for at := strings.LastIndexByte(file, '/'); at > 0 && !dirs[file[:at]]; at = strings.LastIndexByte(file[:at], '/') {
+			dirs[file[:at]] = true
+		}
+	}
+	inScope := domain.allow
+	domain.allow = func(rel string) bool { return files[rel] && inScope(rel) }
+	domain.allowDir = func(rel string) bool { return dirs[rel] }
+	domain.target = "" // no single spelling stands for this scope
+	return s.sampleSourceSearchDomain(ctx, view, domain)
+}
+
+func (s *Server) sampleSourceSearchDomain(ctx context.Context, view *requestView, domain *sourceSearchDomain) (*sourceSearchCorpus, error) {
+	deadline, _ := s.sourceSearchDeadline(time.Now(), ctx, view)
 	scanCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	for {

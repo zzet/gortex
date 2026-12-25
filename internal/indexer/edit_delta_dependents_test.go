@@ -6,7 +6,15 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 // The dependents of a working-tree delta are planned from the pass's own rows:
@@ -58,4 +66,117 @@ func TestEditDeltaDependentsPlanParsesNothingWithoutAnIntroducedName(t *testing.
 		t.Fatalf("adding a name b/b.go references must plan b/b.go without the walk: walked=%v dependents=%v", added.DependentsWalked, added.Dependents)
 	}
 	compared.requireCompared(t)
+}
+
+// A new export has the files that import it read again, in a round of its own.
+// The round also names the callers whose calls it binds again. Nothing is
+// derived anew for them, and the layer still equals a clean index.
+func TestEditDeltaDependentsRoundDerivesNothingForReboundCallers(t *testing.T) {
+	// The name area stands for several shapes in web/sheet.ts, which are not in
+	// the order the store returns them, so reading the file again binds the call
+	// in web/draw.ts again.
+	tree := map[string]string{
+		"web/size.ts": "export function width(): number { return 1 }\n",
+		"web/sheet.ts": `import { width } from './size'
+export class Square {
+  side = 1
+  area(size: number): number { return size * this.side }
+}
+export class Dot extends Square {
+  area(): number { return 0 }
+}
+export function area(): number { return width() }
+export function watch(f: () => number) { return f }
+export function ping(): number { return 1 }
+export function start() { watch(ping) }
+`,
+		"web/draw.ts": "import { area } from './sheet'\nexport function draw(): number { return area() }\n",
+	}
+	w := newTypeScriptWorktree(t, tree)
+	w.logs.TakeAll()
+	delta, _ := w.save(t, "web/size.ts", tree["web/size.ts"]+"export function height(): number { return 2 }\n")
+	require.Equal(t, []string{"web/sheet.ts"}, delta.Dependents)
+
+	rounds := w.logs.FilterMessage("incremental derived passes complete").All()
+	require.Len(t, rounds, 2, "the saved file, then the file importing it")
+	round := rounds[1].ContextMap()
+	require.EqualValues(t, 2, round["files"], "fixture: the round must bind the call in web/draw.ts again")
+	flags, logged := round["flags"].(uint32)
+	require.True(t, logged)
+	require.Zero(t, DerivedInvalidationFlags(flags)&(DerivedInvalidatesDeclarations|DerivedInvalidatesImports|DerivedInvalidatesRuntime), "families were derived again")
+	w.requireOneOverride(t, "a new export")
+}
+
+// A method of the saved file is overridden in another one, which records the
+// row. The save takes the row over, and one that is missing in the end would be
+// published as removed. A later save of the other file starts from that view.
+func TestEditDeltaKeepsTheOverridesRowOfAnotherFile(t *testing.T) {
+	tree := map[string]string{
+		"web/root.ts": "export class Root { label() { return 'root' } }\nexport function seed(): any { return null }\n",
+		"web/leaf.ts": "import { Root } from './root'\nexport class Leaf extends Root { label() { return 'leaf' } }\nexport function sprout(): any { return null }\n",
+	}
+	w := newTypeScriptWorktree(t, tree)
+	_, layer := w.save(t, "web/root.ts", strings.Replace(tree["web/root.ts"], "return null", "return new Root()", 1))
+	sources, err := w.store.AtGeneration(layer).EdgeSourceMasks()
+	require.NoError(t, err)
+	for _, source := range sources {
+		require.NotContains(t, source.SourceID, "web/leaf.ts", "the layer replaces the rows of a file that did not change")
+	}
+	w.requireOneOverride(t, "the overridden method's file")
+	w.save(t, "web/leaf.ts", strings.Replace(tree["web/leaf.ts"], "return null", "return new Leaf()", 1))
+	w.requireOneOverride(t, "then the overriding method's file")
+}
+
+// typeScriptWorktree is a linked worktree of a TypeScript project, and the log
+// of the layers built for it.
+type typeScriptWorktree struct {
+	*coordinatorFixture
+	reconciler *CheckoutCoordinator
+	logs       *observer.ObservedLogs
+}
+
+func newTypeScriptWorktree(t *testing.T, tree map[string]string) *typeScriptWorktree {
+	t.Helper()
+	f := newCoordinatorFixtureIndexedBy(t, tree, func(t testing.TB, store *store_sqlite.Store, dir string) {
+		indexWithRegistry(t, store, dir, goTSRegistry())
+	})
+	core, logs := observer.New(zap.InfoLevel)
+	builder := builderWithRegistry(f.store, goTSRegistry())
+	builder.Logger = zap.New(core)
+	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{Builder: builder})
+	c.compaction.quiet = -1
+	coordinatorReconcile(t, c)
+	return &typeScriptWorktree{coordinatorFixture: f, reconciler: c, logs: logs}
+}
+
+// save writes the file and returns how its layer was built, and the layer.
+func (w *typeScriptWorktree) save(t *testing.T, name, content string) (*EditDeltaReport, int64) {
+	t.Helper()
+	builderWriteFile(t, w.worktree, name, content)
+	out := coordinatorReconcile(t, w.reconciler)
+	require.True(t, out.DirtyBuilt)
+	delta := LastEditDeltaReport()
+	require.NotNil(t, delta)
+	require.Contains(t, delta.Paths, name)
+	return delta, out.DirtyGenerationID
+}
+
+// requireOneOverride compares the view of the worktree with a clean index, which
+// holds one overrides row.
+func (w *typeScriptWorktree) requireOneOverride(t *testing.T, label string) {
+	t.Helper()
+	view := chainMaterialize(t, w.coordinatorFixture)
+	defer view.Close()
+	clean := builderOpenStore(t, "clean")
+	indexWithRegistry(t, clean, w.worktree, goTSRegistry())
+	for _, reader := range []graph.Reader{clean, view.Reader} {
+		overrides := 0
+		for _, edge := range reader.AllEdges() {
+			if edge.Kind == graph.EdgeOverrides {
+				overrides++
+			}
+		}
+		require.Equal(t, 1, overrides, label)
+	}
+	kindParityCheckAgainst(t, label, view.Reader, clean, nil, func() graph.Reader { return nil })
 }

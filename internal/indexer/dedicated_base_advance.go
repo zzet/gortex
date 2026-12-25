@@ -169,6 +169,24 @@ func dedicatedBaseAncestryDepth(ctx context.Context, catalog *store_sqlite.Catal
 	}
 }
 
+// untilClosing is ask until the owner's admission closes, and a zero answer
+// from then on: its cleanup waits for this build to end, so nothing may put the
+// build off any more.
+func untilClosing[T any](p *dedicatedBasePublisher, ask func() T) func() T {
+	if ask == nil || p.admission == nil {
+		return ask
+	}
+	return func() (none T) {
+		p.runtime.mu.Lock()
+		closing := p.admission.closing
+		p.runtime.mu.Unlock()
+		if closing {
+			return none
+		}
+		return ask()
+	}
+}
+
 // buildObservedClaim dispatches by the reservation actually returned by the
 // catalog. A cached or coalesced claim can name a different valid parent than
 // the caller proposed. Never splice the observed active reader under that claim.
@@ -177,6 +195,7 @@ func (p *dedicatedBasePublisher) buildObservedClaim(ctx context.Context, observa
 		return observation.Builder.BuildClaimedDedicatedBase(ctx, ClaimedDedicatedBaseRequest{
 			Claim: claim, RootPath: observation.RootPath, WorkspaceID: observation.WorkspaceID,
 			ProjectID: observation.ProjectID, PrePublish: observation.PrePublish,
+			HeldBy: untilClosing(p, observation.HeldBy), InputsRenewed: untilClosing(p, observation.InputsRenewed),
 		})
 	}
 	if leases == nil {

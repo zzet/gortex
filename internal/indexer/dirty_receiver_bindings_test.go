@@ -5,6 +5,7 @@ package indexer
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -75,6 +76,52 @@ mod checks;
 	require.Equal(t, want, methodCalls(fresh.AtGeneration(0)), "a full index binds the new type")
 	require.Equal(t, want, methodCalls(dirty), "the dirty view must not carry the old target")
 	require.Equal(t, wantCalls("First"), methodCalls(base.AtGeneration(0)), "the base must stay unchanged")
+}
+
+// A line that changes from help() to x.help(), or from key to x.key, keeps the
+// function around it, its place there and the name. The layer of a worktree
+// does not take over what the bare name was linked to.
+func TestDirtyLayerKeepsGoMembersApartFromBareNames(t *testing.T) {
+	builderIsolateGit(t)
+	root := builderTempDir(t, "go-members")
+	builderGit(t, root, "init", "--initial-branch=main")
+	source := func(call, value string) string {
+		return fmt.Sprintf("package use\n\nimport \"example.org/missing\"\n\nfunc Edit(key string) {\n\tx := missing.New()\n\t%s()\n\tshow(%s)\n\tshow(x)\n}\n\nfunc show(v any) {}\n\nfunc help() {}\n", call, value)
+	}
+	builderWriteTree(t, root, map[string]string{
+		"go.mod":   "module example.test/use\n\ngo 1.24\n",
+		"lists.go": "package use\n\ntype one struct{}\n\nfunc (one) help() {}\n\ntype two struct{}\n\nfunc (two) help() {}\n",
+		"use.go":   source("help", "key"),
+	})
+	builderGit(t, root, "add", "-A")
+	builderGit(t, root, "commit", "-m", "fixture")
+	base := builderOpenStore(t, "base")
+	builderIndex(t, base, root)
+
+	const file = builderRepoPrefix + "/use.go"
+	links := func(reader graph.Reader) []string {
+		var out []string
+		for _, e := range reader.GetOutEdges(file + "::Edit") {
+			if e.Kind == graph.EdgeCalls && e.Line == 7 || e.Kind == graph.EdgeReads && e.Line == 8 {
+				out = append(out, e.To)
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	require.Subset(t, links(base.AtGeneration(0)), []string{file + "::help", file + "::Edit#param:key"})
+
+	builderWriteFile(t, root, "use.go", source("x.help", "x.key"))
+	generation, _, err := builderNewBuilder(base).BuildDirtyLayer(context.Background(), DirtyLayerRequest{
+		Identity: builderDirtyIdentity(), Base: base, CheckoutRoot: root,
+		RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+	})
+	require.NoError(t, err)
+	fresh := builderOpenStore(t, "fresh")
+	builderIndex(t, fresh, root)
+	want := links(fresh.AtGeneration(0))
+	require.Subset(t, want, []string{graph.UnresolvedMarker + "*.help", graph.UnresolvedMarker + "*.key"})
+	require.Equal(t, want, links(builderComposed(t, base, generation)))
 }
 
 func TestReuseRejectsChangedRustReceiverSyntax(t *testing.T) {

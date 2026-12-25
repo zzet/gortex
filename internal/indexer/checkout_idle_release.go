@@ -58,9 +58,10 @@ import (
 // be the user's, made with no session open).
 //
 // Last use is durable (checkout_use, written at most once per checkout per
-// minute) and is the newest of that record, this process's own record of
-// selections, and the checkout's newest generation. Nothing is parked or
-// released in a short grace after the process starts.
+// minute, and up to checkoutUseMaxDelay later while the store is busy) and is
+// the newest of that record, this process's own record of selections, and the
+// checkout's newest generation. Nothing is parked or released in a short grace
+// after the process starts.
 //
 // The scan asks git only when there is something to give back and the
 // checkout is idle by use: a pending or never-built route with no coordinator
@@ -79,9 +80,9 @@ const (
 	idleCheckoutScanMin = 30 * time.Second
 	idleCheckoutScanMax = time.Hour
 	// idleStartGraceMax is the longest grace after a start during which
-	// nothing is parked or released: sessions reconnect and the last minute of
-	// use before a restart may not have been persisted. A shorter configured
-	// interval shortens it.
+	// nothing is parked or released: sessions reconnect, and the last use before
+	// a restart may not have been persisted (checkoutUseMaxDelay). A shorter
+	// configured interval shortens it.
 	idleStartGraceMax = 10 * time.Minute
 	// idleScanBudget bounds one scan pass; the next pass starts where it
 	// stopped.
@@ -89,6 +90,9 @@ const (
 	// checkoutUseWriteEvery is the least time between two persisted last-use
 	// writes of one checkout.
 	checkoutUseWriteEvery = time.Minute
+	// checkoutUseMaxDelay is how long due last-use writes give way to other
+	// writers of the store before they queue for their turn.
+	checkoutUseMaxDelay = 10 * time.Minute
 	// idleCheckoutFinalFlush bounds the last-use flush Close runs.
 	idleCheckoutFinalFlush = 2 * time.Second
 )
@@ -216,6 +220,9 @@ type idleCheckoutState struct {
 	persisted map[string]time.Time
 	// pending names the checkouts whose lastUse is due to be written.
 	pending map[string]struct{}
+	// delayedSince is when the due writes first gave way to another writer;
+	// zero when they did not.
+	delayedSince time.Time
 	// cursor is where the next scan pass starts in the sorted checkout list.
 	cursor int
 }
@@ -291,21 +298,61 @@ func (s *idleCheckoutState) restorePending(batch map[string]int64) {
 	}
 }
 
+// delay notes that the due writes gave way to another writer.
+func (s *idleCheckoutState) delay(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.delayedSince.IsZero() {
+		s.delayedSince = now
+	}
+}
+
+// mayDelay reports whether the due writes may still give way to other writers.
+func (s *idleCheckoutState) mayDelay(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.delayedSince.IsZero() || now.Sub(s.delayedSince) < checkoutUseMaxDelay
+}
+
+// flushCheckoutUseWhenFree is flushCheckoutUse for the periodic pass: while
+// another write holds the store the last-use writes stay due, for at most
+// checkoutUseMaxDelay. The running process decides by its own record of
+// selections, so the delay matters only to the next start.
+func (l *CheckoutLifecycle) flushCheckoutUseWhenFree(ctx context.Context) error {
+	now := l.clock()
+	if !l.idle.mayDelay(now) {
+		return l.flushCheckoutUse(ctx)
+	}
+	err := l.writeCheckoutUse(ctx, l.catalog.RecordCheckoutUseUnlessBusy)
+	if errors.Is(err, store_sqlite.ErrWriterBusy) {
+		l.idle.delay(now)
+		return nil
+	}
+	return err
+}
+
 // flushCheckoutUse persists the due last-use writes in one transaction. A
 // failure keeps them due; no request waits on it.
 func (l *CheckoutLifecycle) flushCheckoutUse(ctx context.Context) error {
 	if l == nil || l.catalog == nil {
 		return nil
 	}
+	return l.writeCheckoutUse(ctx, l.catalog.RecordCheckoutUse)
+}
+
+func (l *CheckoutLifecycle) writeCheckoutUse(ctx context.Context, record func(context.Context, map[string]int64) (int, error)) error {
 	batch := l.idle.takePending()
 	if len(batch) == 0 {
 		return nil
 	}
-	written, err := l.catalog.RecordCheckoutUse(ctx, batch)
+	written, err := record(ctx, batch)
 	if err != nil {
 		l.idle.restorePending(batch)
 		return err
 	}
+	l.idle.mu.Lock()
+	l.idle.delayedSince = time.Time{}
+	l.idle.mu.Unlock()
 	for checkoutID, at := range batch {
 		l.idle.notePersisted(checkoutID, time.Unix(at, 0))
 	}
@@ -406,15 +453,15 @@ func decideIdleAction(in idleCheckoutInput, held idleHoldings, s idleSettings, s
 	return idleKeep, reason
 }
 
-// ReleaseIdleCheckouts runs one idle pass: it flushes due last-use writes,
-// then (at most once per scan interval) parks idle coordinators and releases
-// idle checkouts, within one pass budget. It returns the checkouts it
-// released.
+// ReleaseIdleCheckouts runs one idle pass: it flushes due last-use writes
+// unless the store is busy, then (at most once per scan interval) parks idle
+// coordinators and releases idle checkouts, within one pass budget. It returns
+// the checkouts it released.
 func (l *CheckoutLifecycle) ReleaseIdleCheckouts(ctx context.Context) ([]string, error) {
 	if l == nil || l.catalog == nil {
 		return nil, nil
 	}
-	if err := l.flushCheckoutUse(ctx); err != nil {
+	if err := l.flushCheckoutUseWhenFree(ctx); err != nil {
 		l.logger.Debug("checkout lifecycle: last-use flush failed", zap.Error(err))
 	}
 	settings := l.idleSettings()

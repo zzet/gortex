@@ -187,6 +187,10 @@ func initialCheckoutPollDelay(checkoutID string, interval time.Duration) time.Du
 // flips again, because that would be forcing its answer over the winner's.
 var errRouteMoved = errors.New("indexer: the checkout route moved under this coordinator")
 
+// errCommitLayerNotStarted is a commit layer build refused for want of WAL
+// headroom before it reserved or wrote anything.
+var errCommitLayerNotStarted = fmt.Errorf("%w: commit layer build deferred for WAL headroom", store_sqlite.ErrWarmupWALPressure)
+
 var errCommitTargetMoved = errors.New("indexer: the checkout no longer needs the commit build")
 
 // errCheckoutUnsettled reports that two working-tree builds in a row were torn
@@ -463,6 +467,9 @@ type CheckoutCycle struct {
 	// stand on (selectDirtyParent) and, when none, the fallback reason code.
 	DirtyParentCandidate int64
 	DirtyChainReason     string
+	// dirtyParentTaken is the preferred parent the cycle's build took. A build
+	// that is stopped or torn gives it back (returnDirtyParent).
+	dirtyParentTaken int64
 	// DirtyBatchRemaining is how many changed paths the cycle's working-tree
 	// build left for the next batch: the routed layer is a step towards the
 	// working tree, not the working tree, so the cycle completes no refresh
@@ -767,6 +774,18 @@ type CheckoutCoordinator struct {
 	// dirtyFingerprint is the working tree the last cycle sampled. It is what
 	// the checkout's text searcher is keyed by — see checkout_text_search.go.
 	dirtyFingerprint string
+	// textUnchecked is true from the start until the route describes files
+	// this coordinator has looked at itself (noteTextLook, and
+	// settledWithoutBuild for an unchanged worktree). Until then the
+	// route is what an earlier coordinator left behind, and a text search
+	// waits instead of taking its file list from it (coordinatorForText).
+	textUnchecked atomic.Bool
+	// textWaitSpent is set once a search has waited its full bound for that
+	// first look. Later searches are refused at once until the look is done.
+	textWaitSpent atomic.Bool
+	// textLookEpoch is the route's epoch after that first look, -1 until a
+	// search has asked for it (lookEpoch).
+	textLookEpoch atomic.Int64
 
 	// textMu guards the checkout's trigram searcher and its full-build
 	// reservation. The full build itself runs outside the mutex.
@@ -784,6 +803,15 @@ type CheckoutCoordinator struct {
 	// read both without textMu (checkout_text_limits.go).
 	textUsedAt atomic.Int64
 	textLive   atomic.Bool
+
+	// commitLayerCurrent is whether the route names the commit layer this
+	// checkout needs, as far as the last cycle that looked could tell; false
+	// until the first one did.
+	commitLayerCurrent atomic.Bool
+	// commitLayerDone withdraws the note of a commit layer this checkout has
+	// to build, nil without one (noteCommitLayer).
+	commitLayerMu   sync.Mutex
+	commitLayerDone func()
 
 	cycleDone func(CheckoutCycle)
 	// prewarm loads the view reader's masks for a stack a flip will route
@@ -836,6 +864,10 @@ type CheckoutCoordinator struct {
 	// without triggering errOrphanedCommitReservation. Guarded by cycleMu.
 	walRetryCommitGen int64
 	walRetryCommitKey string
+	// commitStopped reports that a mutation stopped the last commit-layer
+	// build. The next one is not stopped (resolveCommitLayerWithBudget).
+	// Guarded by cycleMu.
+	commitStopped bool
 
 	// laneYields counts consecutive yields for diagnostics. Ordinary polls
 	// arm with zero regardless of this count. Guarded by mu.
@@ -900,9 +932,11 @@ func (c *CheckoutCoordinator) selectionRequests() chan string {
 	return c.selectionDemand
 }
 
-// PrioritizeSelection promotes queued work without cancelling an active build
-// or resetting the quiet window. A repeated request contributes at most one
-// buffered demand token; it does not schedule another reconcile cycle.
+// PrioritizeSelection promotes queued work without cancelling this checkout's
+// active build or resetting the quiet window. A background build of another
+// checkout that holds the lane is asked to yield. A repeated request
+// contributes at most one buffered demand token; it does not schedule another
+// reconcile cycle.
 func (c *CheckoutCoordinator) PrioritizeSelection() {
 	c.prioritizeSelection("selection")
 }
@@ -919,6 +953,7 @@ func (c *CheckoutCoordinator) prioritizeSelection(source string) {
 	case c.selectionRequests() <- source:
 	default:
 	}
+	c.gate.promoteDemanded()
 }
 
 // retainedCommitLayer is one commit generation kept for re-routing, keyed by
@@ -1071,6 +1106,8 @@ func NewCheckoutCoordinator(cfg CheckoutCoordinatorConfig) (*CheckoutCoordinator
 		prewarm:        cfg.PrewarmRoute,
 		dirtyBarrier:   cfg.dirtyBarrier,
 	}
+	c.textUnchecked.Store(true)
+	c.textLookEpoch.Store(-1)
 	c.contractAnalysis.Store(cfg.ContractAnalysis)
 	if parked := cfg.parked; parked != nil {
 		c.retained, c.retainedDirty, c.retainedMeta = parked.retained, parked.retainedDirty, parked.retainedMeta
@@ -1295,6 +1332,7 @@ func (c *CheckoutCoordinator) run() {
 	defer c.closeSuspendedCommit()
 	defer c.closeCheckoutRefreshTickets()
 	defer c.releaseTextSearcher()
+	defer c.noteCommitLayer(false)
 	lifetime := c.lifetimeContext()
 
 	quiet := time.NewTimer(c.quiet)
@@ -1302,6 +1340,11 @@ func (c *CheckoutCoordinator) run() {
 	defer stopTimer(quiet)
 
 	pollDelay := c.poll
+	// notStarted is a commit layer build refused before it began. Another try
+	// costs little, so the poll does not back off: it looks for WAL headroom
+	// every few seconds and runs a cycle, with its Git work and its turn in
+	// the lane, once there is some.
+	notStarted := false
 	var pollC <-chan time.Time
 	var pollTimer *time.Timer
 	if c.poll > 0 {
@@ -1363,10 +1406,14 @@ func (c *CheckoutCoordinator) run() {
 			}
 			c.setRefreshWALPaused(false)
 		}
-		if c.cycle(lifetime) && pollTimer != nil {
+		var paused bool
+		if paused, notStarted = c.cycle(lifetime); paused && pollTimer != nil {
 			// The previous poll may already be due after the WAL wait. Start
 			// the backed-off interval at the pause, not at the last poll.
 			pollDelay = c.failedCyclePollDelay()
+			if notStarted {
+				pollDelay = min(pollDelay, maxRefreshWALBackoff)
+			}
 			stopTimer(pollTimer)
 			pollTimer.Reset(pollDelay)
 		}
@@ -1454,12 +1501,16 @@ func (c *CheckoutCoordinator) run() {
 			// for explicit demand and leave clocks, routes and leases to the
 			// lifecycle, but do not fork git against a missing directory.
 			if _, err := os.Stat(c.root); errors.Is(err, os.ErrNotExist) {
+				// No cycle runs that would end a note kept through a pause.
+				c.noteCommitLayer(false)
 				limit := max(c.poll, maxCheckoutPollBackoff)
 				if pollDelay > limit/2 {
 					pollDelay = limit
 				} else {
 					pollDelay *= 2
 				}
+			} else if notStarted && !c.refreshWALReady() {
+				c.store.RequestWALReclaim()
 			} else {
 				pollDelay = c.failedCyclePollDelay()
 				c.Signal("poll")
@@ -1543,6 +1594,8 @@ func (c *CheckoutCoordinator) familyBasePublished() bool {
 // nothing is written: the route keeps serving what the last run published, and
 // the claim this window spent is carried to the gate's own wake.
 func (c *CheckoutCoordinator) deferCycle() {
+	// What this checkout waits for now may be the base itself.
+	c.noteCommitLayer(false)
 	c.mu.Lock()
 	reason := c.reason
 	c.mu.Unlock()
@@ -1584,11 +1637,18 @@ func stopTimer(t *time.Timer) {
 }
 
 // cycle runs one reconcile pass and reports it. It reports a WAL pause to
-// the loop so the next background poll waits out its backoff.
-func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
+// the loop so the next background poll waits out its backoff, and whether the
+// pause came before the commit layer build began (errCommitLayerNotStarted).
+func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// While this checkout's commit layer has to be built, the family's first
+	// committed base does not start its copy (NoteCommitLayer). A checkout
+	// known to need a layer notes it first, above all before the preflight
+	// asks for the base. reportCheckoutCycle ends the note, or keeps it for
+	// the cycle that follows.
+	c.noteCommitLayer(!c.commitLayerCurrent.Load())
 	ctx, finishByteAttempt, admittedByteAttempt := c.beginByteMutationAttempt(ctx)
 	if !admittedByteAttempt {
 		c.deferByteDemandCycle()
@@ -1674,7 +1734,10 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	if c.cyclePreflight != nil {
 		preflight = c.cyclePreflight
 	}
-	if out, settled := preflight(preCtx); settled {
+	out, settled := preflight(preCtx)
+	// It may have found HEAD at a commit without a layer, or the layer built.
+	c.noteCommitLayer(!c.commitLayerCurrent.Load())
+	if settled {
 		out.cycleStarted = cycleStarted
 		out = byteMutationCycleOutcome(ctx, out)
 		recordCoordinatorCycle(out)
@@ -1785,7 +1848,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 		CycleLock: laneQueued.Sub(preflightDone),
 		Lane:      time.Since(laneQueued),
 	}
-	if laneBefore.Active {
+	if laneBefore.Active || laneBefore.Holder != nil {
 		admission.LaneHeldBy = laneBefore.Holder
 		if admission.LaneHeldBy == nil {
 			admission.LaneHeldBy = &ViewBuildLaneHolder{Kind: "undeclared", Since: laneBefore.ActiveSince}
@@ -1802,8 +1865,8 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	// at background priority (yieldedCycle).
 	var laneYield *backgroundLaneYield
 	// treeMove abandons the background build when the checkout's watcher
-	// reports a change to a path it reads (checkout_motion.go), up to the
-	// same commit point.
+	// reports a change to a path it reads (checkout_motion.go). A captured
+	// delta can defer the watcher abort while its publication fence runs.
 	var treeMove *backgroundLaneYield
 	if priority == ViewBuildBackground && c.importAdmissionBarrier != nil {
 		c.importAdmissionBarrier(ctx)
@@ -1823,6 +1886,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 			ctx, laneYield = armBackgroundLaneYield(ctx, c.gate, 0)
 		}
 		defer laneYield.close()
+		defer c.gate.letLaneGo(attemptFrom(ctx))
 		ctx = context.WithValue(ctx, importBuildLaneKey{}, &importBuildLane{
 			detach: func() bool {
 				if !laneYield.commit() {
@@ -1888,8 +1952,13 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 	}
 	if priority == ViewBuildInteractive {
 		ctx = store_sqlite.WithCheckoutWithdrawalLane(ctx)
+	} else {
+		ctx = c.withLogWait(ctx)
 	}
-	out := c.reconcile(ctx)
+	out = c.reconcile(ctx)
+	if out.CommitGenerationID > 0 {
+		c.commitLayerCurrent.Store(true)
+	}
 	if errors.Is(out.Err, ErrFamilyNotAdmitted) {
 		// A detached import's re-queue found readiness revoked: a deferral the
 		// loop carries (admissionDeferred), not a failure to back off from.
@@ -1929,9 +1998,9 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 		c.resetBackgroundLaneYields()
 		c.logger.Info("checkout coordinator: background build paused for WAL headroom",
 			zap.String("checkout", c.checkoutID), zap.Error(out.Err))
+		walPaused, notStarted = true, errors.Is(out.Err, errCommitLayerNotStarted)
 		out.Err, out.Rescheduled, out.rescheduledBy = nil, true, stallReasonWALPressure
 		viewmetrics.Count(viewmetrics.CoordinatorCycleTotal, viewmetrics.OutcomeRescheduled)
-		walPaused = true
 	case priority == ViewBuildBackground:
 		c.resetBackgroundLaneYields()
 		// A failed cycle keeps the motion backoff, or a checkout whose builds
@@ -1953,7 +2022,9 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 		c.scheduleDirtyChainCompaction(out)
 	}
 	c.resumeEnrichmentAfterCycle(ctx, out)
-	c.noteCycleFailure(out)
+	if !notStarted {
+		c.noteCycleFailure(out)
+	}
 	switch {
 	case out.Err != nil && !errors.Is(out.Err, context.Canceled):
 		c.logger.Warn("checkout coordinator: reconcile failed",
@@ -1978,7 +2049,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused bool) {
 			zap.Bool("recomposed", out.Recomposed))
 	}
 	c.reportCheckoutCycle(ctx, through, out)
-	return walPaused
+	return walPaused, notStarted
 }
 
 // noteCycleFailure extends the poll backoff for failures and WAL pauses, or
@@ -2109,8 +2180,15 @@ func (c *CheckoutCoordinator) settledWithoutBuild(ctx context.Context) (Checkout
 		return out, false
 	}
 	route, found, err := c.catalog.GetCheckoutRoute(ctx, c.checkoutID)
-	if err != nil || !found || route.State != store_sqlite.RouteActive ||
-		route.GraphID != base.graphID || route.CommitGenerationID <= 0 || route.DirtyGenerationID <= 0 {
+	if err != nil {
+		return out, false
+	}
+	if !found || route.State != store_sqlite.RouteActive ||
+		route.GraphID != base.graphID || route.CommitGenerationID <= 0 {
+		c.commitLayerCurrent.Store(false)
+		return out, false
+	}
+	if route.DirtyGenerationID <= 0 {
 		return out, false
 	}
 	// The routed commit layer re-keys against the base it is composed over,
@@ -2133,8 +2211,18 @@ func (c *CheckoutCoordinator) settledWithoutBuild(ctx context.Context) (Checkout
 	base, pinned := c.pinRoutedBase(ctx, base, route)
 	out.BasePinned = pinned
 	commit, found, err := c.catalog.GetViewGeneration(ctx, route.CommitGenerationID)
-	if err != nil || !found || !servableGeneration(commit.State) ||
-		!c.routedCommitLayerFor(commit, base, sample.HeadTree) {
+	if err != nil {
+		return out, false
+	}
+	current := found && servableGeneration(commit.State) && c.routedCommitLayerFor(commit, base, sample.HeadTree)
+	c.commitLayerCurrent.Store(current)
+	// A layer that has to be built again for another reason (another version
+	// wrote it, the main checkout or another repository moved on) still lists
+	// the files of this tree. A text search needs nothing else, so it does not
+	// wait for the build.
+	lists := found && servableGeneration(commit.State) &&
+		commit.TreeOID == sample.HeadTree && commit.ConfigHash == c.configHash
+	if !current && (!lists || !c.textUnchecked.Load()) {
 		return out, false
 	}
 	dirty, found, err := c.catalog.GetViewGeneration(ctx, route.DirtyGenerationID)
@@ -2149,6 +2237,10 @@ func (c *CheckoutCoordinator) settledWithoutBuild(ctx context.Context) (Checkout
 	}
 
 	c.noteDirtyFingerprint(sample.Fingerprint)
+	c.textUnchecked.Store(false)
+	if !current {
+		return out, false
+	}
 	c.rememberRoutedCommit(commit.GenerationID)
 	c.rememberRoutedDirty(dirty.GenerationID)
 	c.retainCommit(ctx, generationIdentityKey(c.commitIdentity(base, sample.HeadTree)), commit.GenerationID)
@@ -2212,6 +2304,7 @@ func recordCoordinatorCycle(out CheckoutCycle) {
 // right now.
 func (c *CheckoutCoordinator) reconcile(ctx context.Context) CheckoutCycle {
 	var out CheckoutCycle
+	defer func() { c.noteTextLook(out) }()
 	// A working-tree build confirms its inputs by its read set unless a
 	// refresh ticket waits that only a sample taken after it arrived can
 	// complete: then its prepublish fence is that sample.
@@ -2544,6 +2637,9 @@ func (c *CheckoutCoordinator) recomposeOverAdvancedBase(
 	// is routed to and apply the advance on its next use
 	// (checkout_propagation.go).
 	if !c.rebaseWantedNow() {
+		// The stack that stays describes this cycle's sample, so a search may
+		// use it, and a kept searcher is adopted by this fingerprint.
+		c.noteDirtyFingerprint(head.Fingerprint)
 		c.deferRebase(base, out)
 		return true, nil
 	}
@@ -2916,6 +3012,7 @@ func (c *CheckoutCoordinator) RehomeTo(ctx context.Context, graphID string) (out
 	attemptFrom(ctx).routed(commitGeneration, dirtyGeneration)
 	c.rememberRoutedCommit(commitGeneration)
 	c.rememberRoutedDirty(dirtyGeneration)
+	c.noteTextLook(out)
 	// Everything the cache held was built over the graph the checkout has just
 	// left, so none of it can ever be routed here again — except the layer
 	// this transition routed, which the cache may have supplied.
@@ -3591,6 +3688,25 @@ func (c *CheckoutCoordinator) resolveCommitLayer(ctx context.Context, base prima
 func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 	ctx context.Context, base primaryBase, targetTree string, canonicalChanges int,
 ) (generationID int64, reused bool, err error) {
+	// A mutation may stop one commit-layer build and waits for the next one.
+	// Nothing of a stopped build is kept, so without that limit a stream of
+	// saves would leave the checkout on the commit it moved away from. The mark
+	// is the checkout's, not the commit's: a commit after every save would
+	// otherwise reset it.
+	defer func() {
+		switch {
+		case err == nil:
+			c.commitStopped = false
+		case byteMutationOwnCancellation(ctx, err):
+			c.commitStopped = true
+		}
+	}()
+	if c.commitStopped {
+		defer holdCommitBuild(ctx)()
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
+	}
 	identity := c.commitIdentity(base, targetTree)
 	requireComplete := base.pinAnchor > 0
 	if cached, ok := c.cachedCommit(ctx, generationIdentityKey(identity)); ok {
@@ -3609,7 +3725,7 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 	// ticket to request reclaim on its behalf.
 	if c.store != nil && !c.refreshWALReady() {
 		c.store.RequestWALReclaim()
-		return 0, false, fmt.Errorf("%w: commit layer build deferred for WAL headroom", store_sqlite.ErrWarmupWALPressure)
+		return 0, false, errCommitLayerNotStarted
 	}
 	var budgetChanges int
 	if requireComplete {
@@ -3696,7 +3812,10 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		allowAdoptGen = c.walRetryCommitGen
 		c.walRetryCommitGen, c.walRetryCommitKey = 0, ""
 	}
-	generationID, report, err := c.builder.BuildCommitLayer(WithIndexOrigin(ctx, "checkout_coordinator"), CommitLayerRequest{
+	// A refusal for want of log space throws the whole layer away, so one that a
+	// ticket waits for waits for the log as well. The layer for uncommitted
+	// changes keeps the short wait there: it is quick to build again.
+	generationID, report, err := c.builder.BuildCommitLayer(WithIndexOrigin(c.withLogWait(ctx), "checkout_coordinator"), CommitLayerRequest{
 		checkNeeded:            c.commitTargetCheck(targetTree),
 		checkResumedReady:      checkResumedReady,
 		resumeSlot:             &flight,
@@ -4092,6 +4211,8 @@ func (c *CheckoutCoordinator) moveCommitSlot(
 	if route.DirtyGenerationID <= 0 {
 		return c.flip(ctx, route, store_sqlite.RouteSlotCommit, generationID)
 	}
+	// From here on the checkout has no working-tree layer until the next step.
+	c.keepLane(ctx)
 	err := c.catalog.FlipCheckoutRoute(ctx, store_sqlite.FlipCheckoutRouteRequest{
 		CheckoutID:         c.checkoutID,
 		ExpectedRouteEpoch: route.RouteEpoch,
@@ -4189,7 +4310,7 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 	targetTree string,
 	route *store_sqlite.CheckoutRoute,
 	out *CheckoutCycle,
-) (slotErr error) {
+) error {
 	// The plan's own reads between the cycle's admission and the build are
 	// lapped (the sample, the routed row's chain check, the reuse lookup,
 	// the parent selection) and logged once the slot builds.
@@ -4225,15 +4346,10 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if ctx.Err() == nil {
-			_, err := resumeImportBuildLane(ctx, false)
-			if slotErr == nil {
-				slotErr = err
-			}
-		}
-		finishPlanning()
-	}()
+	// The slot is the cycle's last step. Once it has given the lane back it does
+	// not queue for it again: the cycle would wait for another checkout's whole
+	// build, and this checkout's edits for the cycle.
+	defer finishPlanning()
 	key := c.dirtySampleKey(route.GraphID, commitGeneration, sample)
 	if route.DirtyGenerationID > 0 {
 		row, found, err := c.catalog.GetViewGeneration(ctx, route.DirtyGenerationID)
@@ -4315,6 +4431,9 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 	endDelta := editDeltaBegin() // a background stack pre-warm yields to the build
 	generationID, builtKey, err := c.buildDirtyLayerForSlot(ctx, route.GraphID, commitGeneration, selection, sample, out)
 	endDelta()
+	if generationID == 0 && (err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) || workingTreeMovedWhileSampling(err)) {
+		c.returnDirtyParent(selection, out.dirtyParentTaken)
+	}
 	if err != nil {
 		return err
 	}
@@ -4364,7 +4483,7 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 			zap.Int64("generation", generationID),
 			zap.Int("chain_depth", out.DirtyChainDepth),
 			zap.Int("remaining_paths", out.DirtyBatchRemaining))
-		c.Signal("the next batch of the working tree")
+		c.Signal(nextDirtyBatchReason)
 		return nil
 	}
 	out.CompactionScheduled = c.dirtyChainCompactionDue(*out) || (out.DirtyBuilt && c.foldDue(ctx, *out))
@@ -4378,8 +4497,12 @@ func (c *CheckoutCoordinator) reconcileDirtySlot(
 // are the next cycle's change set over it. A refresh ticket admitted after
 // this generation's sample cannot complete on it (completeCheckoutRefreshTickets
 // samples after the ticket), so a waiting ticket's cycle runs at once instead
-// of after the window.
+// of after the window. When the generation holds only one batch of a large
+// change set, it also wakes the cycle for the next one.
 func (c *CheckoutCoordinator) signalDirtyOutpaced(out CheckoutCycle) {
+	if out.DirtyBatchRemaining > 0 {
+		c.Signal(nextDirtyBatchReason)
+	}
 	if !out.DirtyOutpaced {
 		return
 	}
@@ -4388,6 +4511,10 @@ func (c *CheckoutCoordinator) signalDirtyOutpaced(out CheckoutCycle) {
 		c.SignalDemand(dirtyOutpacedReason)
 	}
 }
+
+// nextDirtyBatchReason is the wake a cycle that routed one batch of a large
+// working tree raises for the next one.
+const nextDirtyBatchReason = "the next batch of the working tree"
 
 // dirtyOutpacedReason is the wake a cycle that published a sample the working
 // copy had already left raises for the newer state.
@@ -4442,7 +4569,9 @@ func (c *CheckoutCoordinator) buildDirtyLayerOver(
 		// What a cycle's own build reports (buildDirtyLayerPreferChain):
 		// an outpaced publication wakes the next cycle once it is routed, and
 		// tickets complete against the sample the generation describes.
+		// So does one batch of a large change set, which is not all of it yet.
 		out.DirtyOutpaced, out.dirtySample = built.Outpaced, built.Sample
+		out.DirtyBatchRemaining = built.Remaining
 	}
 	return built.GenerationID, built.Key, err
 }
@@ -4575,7 +4704,7 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 		}
 		if err == nil {
 			stamped.BaseGenerationID = commitGeneration
-			if report.outpacedSample {
+			if report.outpacedSample || report.Enrichment.leftToFollowup {
 				c.noteBuildMotion()
 			}
 			return dirtyLayerBuild{
@@ -4606,6 +4735,11 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 			// owed a retirement like a torn attempt, so a canceled compaction
 			// or a failed edit leaks no payload.
 			c.deferFailedGeneration(ctx, generationID)
+			if report.Enrichment.Requested && byteMutationOwnCancellation(ctx, err) {
+				// A mutation stopped the enrichment: the next build publishes
+				// without it, so the next mutation cannot stop that one too.
+				c.noteBuildMotion()
+			}
 			return dirtyLayerBuild{Work: work}, err
 		}
 		// The refused attempt is a whole payload for a state the checkout has
@@ -4758,11 +4892,13 @@ func (c *CheckoutCoordinator) flip(
 	// Warming an already sealed generation is read-only and may outlast an
 	// interactive request. An import retains its checkout/preparation ownership
 	// but gives back the physical lane until the guarded route mutation below.
+	// Only a build that serves an edit gets it meanwhile (keepLaneFor).
 	if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane != nil {
 		if c.leases != nil {
 			pin := c.leases.Acquire(generationID)
 			defer pin.Release()
 		}
+		c.keepLane(ctx)
 		lane.leave()
 	}
 	c.prewarmRoute(ctx, route, slot, generationID)

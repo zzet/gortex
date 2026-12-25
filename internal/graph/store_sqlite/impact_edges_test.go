@@ -195,7 +195,7 @@ func TestReadImpactEdgesSQLiteCutAnchorResumesUnderMask(t *testing.T) {
 		edges = append(edges, &graph.Edge{From: fmt.Sprintf("c%03d", i), To: "z", Kind: graph.EdgeCalls, Line: 1})
 	}
 	s.AddBatch(nil, append(edges, &graph.Edge{From: "zzz", To: "z", Kind: graph.EdgeCalls, Line: 1}))
-	_, err = s.writerDB.Exec(`UPDATE edges SET line = 'corrupt' WHERE from_id = 'zzz'`)
+	_, err = s.writerDB.Exec(`UPDATE edges SET line = 'corrupt' WHERE from_key = (SELECT key FROM symbol_ids WHERE text = 'zzz')`)
 	require.NoError(t, err)
 	q := graph.ImpactEdgeQuery{Limit: 5, ScanLimit: 250}.WithVisibility(func(ctx context.Context, rows []*graph.Edge) ([]*graph.Edge, error) {
 		return slices.DeleteFunc(rows, func(e *graph.Edge) bool { return e.From > "c000" && e.From < "c200" }), ctx.Err()
@@ -320,6 +320,28 @@ func TestReadImpactEdgesSQLiteScanCutKeepsRowsAfterDroppedOnes(t *testing.T) {
 		from = append(from, e.From)
 	}
 	require.Equal(t, []string{"r0", "r1", "r2"}, from)
+}
+
+func TestReadImpactEdgesSQLiteLimitCutSkipsLostCallers(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "lost.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	var edges []*graph.Edge
+	for i := range 10 {
+		n := strconv.Itoa(i)
+		edges = append(edges, &graph.Edge{From: "r" + n, To: "z", Kind: graph.EdgeReferences}, &graph.Edge{From: "lost" + n, To: "z", Kind: graph.EdgeCalls})
+	}
+	s.AddBatch(nil, edges)
+	_, err = s.writerDB.Exec(`DELETE FROM symbol_ids WHERE text LIKE 'lost%'`)
+	require.NoError(t, err)
+	batch, err := s.ReadImpactEdges(t.Context(), []string{"z"}, graph.ImpactEdgeQuery{Limit: 5, ScanLimit: 100})
+	require.NoError(t, err)
+	require.True(t, batch.Truncated)
+	var from []string
+	for _, e := range batch.Rows["z"] {
+		from = append(from, e.From)
+	}
+	require.Equal(t, []string{"r0", "r1", "r2", "r3", "r4"}, from)
 }
 
 func TestReadImpactEdgesSQLiteCountsTheCutAnchorOnce(t *testing.T) {

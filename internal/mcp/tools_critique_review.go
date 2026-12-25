@@ -33,7 +33,7 @@ func (s *Server) registerCritiqueReviewTool() {
 			mcp.WithString("findings", mcp.Description("JSON array of prior review findings to critique (from a `review` / `review_pack` call). When omitted, the deterministic review rulepack runs over the changeset to produce findings.")),
 			mcp.WithString("prior_review", mcp.Description("Alias for `findings`: a JSON array of prior findings. Accepted for parity with callers that name the prior review explicitly.")),
 			mcp.WithString("base", mcp.Description("Base git ref (e.g. main) selecting the changeset when deriving findings or grounding the critique. Alias for scope=compare + base_ref=base.")),
-			mcp.WithString("base_ref", mcp.Description("Base ref for scope=compare (default: main).")),
+			mcp.WithString("base_ref", mcp.Description("Base ref to compare with (default: main); omit scope or use compare.")),
 			mcp.WithString("scope", mcp.Description("Changeset scope: unstaged (default), staged, all, or compare. Ignored when `base` or `diff` is set.")),
 			mcp.WithString("diff", mcp.Description("Raw unified-diff text to ground the critique and derive findings when `findings` is omitted (no git runs; `scope`/`base` ignored).")),
 			mcp.WithString("repo", mcp.Description("Repository prefix to resolve the working tree (multi-repo mode).")),
@@ -109,7 +109,10 @@ func (s *Server) handleCritiqueReview(ctx context.Context, req mcp.CallToolReque
 		} else if repoRoot != "" {
 			_, _, diskReadAllowed, policyErr := s.reviewAccessPolicy(ctx, req, repoRoot, repoPrefix)
 			if policyErr == nil && diskReadAllowed {
-				scope, baseRef := siblingDiffScope(req)
+				scope, baseRef, err := siblingDiffScope(req)
+				if err != nil {
+					return mcp.NewToolResultError(err.Error()), nil
+				}
 				if raw, derr := s.changesetRawDiff(ctx, repoRoot, scope, baseRef); derr == nil {
 					grounding = raw
 				}
@@ -192,7 +195,10 @@ func (s *Server) critiqueFindingsWithDiff(ctx context.Context, req mcp.CallToolR
 	if err != nil {
 		return nil, "", false, err
 	}
-	scope, baseRef := siblingDiffScope(req)
+	scope, baseRef, err := siblingDiffScope(req)
+	if err != nil && !diffProvided {
+		return nil, "", false, err
+	}
 	if repoRoot == "" && !diffProvided {
 		return nil, "", false, errors.New("no findings supplied and no changeset to review (set `findings` or a repo / diff)")
 	}

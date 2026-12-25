@@ -21,18 +21,17 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 		return graph.ImpactEdgeBatch{Truncated: true}, err
 	}
 	ids = dedupeNonEmpty(ids)
-	column, index := "to_id", "edges_by_to"
+	column, index := "to_key", "edges_by_to"
 	if q.Outgoing {
-		column, index = "from_id", "edges_by_from"
+		column, index = "from_key", "edges_by_from"
 	} else {
 		slices.Sort(ids)
 	}
-	cols, scan := edgeColsLight, s.scanEdgeLight
+	read := s.newEdgeReader()
+	cols, scan := edgeColsLight, read.scanLight
 	if q.WithMeta {
-		cols = lookupEdgeCols
-		scan = func(rows interface{ Scan(...any) error }) (*graph.Edge, error) { return s.scanEdgeCursor(rows) }
+		cols, scan = lookupEdgeCols, read.scan
 	}
-	plainCols := cols
 	// A reach scan whose candidate budget covers every physical row cannot
 	// pause mid-chunk. Avoid projecting and decoding an unused cursor per row.
 	resumable := q.Limit < q.ScanLimit
@@ -53,8 +52,8 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 		// Resume the first bucket with two disjoint index seeks. OFFSET or
 		// re-reading a larger prefix would charge the same rows repeatedly.
 		if afterID != 0 {
-			prefix := `SELECT ` + cols + ` FROM edges INDEXED BY ` + index + ` WHERE view_gen = ? AND ` + column + ` = ? AND kind `
-			sql.WriteString(prefix + `= ? AND id > ? UNION ALL ` + prefix + `> ?`)
+			prefix := `SELECT ` + cols + ` FROM edges INDEXED BY ` + index + ` WHERE view_gen = ? AND ` + column + ` = (SELECT key FROM symbol_ids WHERE text = ?) AND kind `
+			sql.WriteString(read.sql(prefix + `= ? AND id > ? UNION ALL ` + prefix + `> ?`))
 			args = append(args, s.viewGen, chunk[0], afterKind, afterID, s.viewGen, chunk[0], afterKind)
 			chunk = chunk[1:]
 			if len(chunk) != 0 {
@@ -65,7 +64,8 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 			// CROSS JOIN keeps the small, ordered VALUES table on the outside.
 			// Pin the indexed probes: an unavailable bulk-load index must not
 			// silently turn the row-limited query into a table scan.
-			sql.WriteString(`SELECT ` + cols + ` FROM (VALUES ` + edgeCandidatesValues(len(chunk), "(?)") + `) AS wanted CROSS JOIN edges INDEXED BY ` + index + ` ON view_gen = ? AND ` + column + ` = wanted.column1`)
+			sql.WriteString(read.sql(`SELECT `+cols+` FROM (VALUES `+edgeCandidatesValues(len(chunk), "(?)")+`) AS wanted CROSS JOIN edges INDEXED BY `+index+` ON view_gen = ? AND `+column+` = (SELECT key FROM symbol_ids WHERE text = wanted.column1)`,
+				column, "wanted.column1"))
 			for _, id := range chunk {
 				args = append(args, id)
 			}
@@ -158,7 +158,7 @@ func (s *Store) ReadImpactEdges(ctx context.Context, ids []string, q graph.Impac
 	if again.Limit < 1 {
 		return batch, nil
 	}
-	ordered, err := s.readOrderedImpactAnchor(ctx, cut, again, plainCols, scan)
+	ordered, err := s.readOrderedImpactAnchor(ctx, cut, again)
 	if len(ordered.Rows[cut]) == 0 {
 		delete(batch.Rows, cut)
 	} else {
@@ -176,8 +176,15 @@ type impactAnchorSpan struct {
 	start, accepted int
 }
 
-func (s *Store) readOrderedImpactAnchor(ctx context.Context, id string, q graph.ImpactEdgeQuery, cols string, scan func(interface{ Scan(...any) error }) (*graph.Edge, error)) (graph.ImpactEdgeBatch, error) {
-	var after *graph.Edge
+func (s *Store) readOrderedImpactAnchor(ctx context.Context, id string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	const from = `(SELECT text FROM symbol_ids WHERE key = from_key)`
+	const file = `(SELECT text FROM edge_paths WHERE key = file_key)`
+	read := s.newEdgeReader()
+	cols, scan := edgeColsLight, read.scanLight
+	if q.WithMeta {
+		cols, scan = lookupEdgeCols, read.scan
+	}
+	var after, last *graph.Edge
 	var rest []*graph.Edge
 	firstPage := q.Limit + 1
 	if graph.StructuralEdgeTargetInvalid(graph.EdgeImplements, id) {
@@ -185,16 +192,16 @@ func (s *Store) readOrderedImpactAnchor(ctx context.Context, id string, q graph.
 	}
 	return q.Collect(ctx, func(remaining int, yield func(*graph.Edge) bool) (bool, error) {
 		if rest == nil {
-			query := `SELECT ` + cols + ` FROM edges INDEXED BY edges_by_to WHERE view_gen = ? AND to_id = ?`
+			query := read.sql(`SELECT ` + cols + ` FROM edges INDEXED BY edges_by_to WHERE view_gen = ? AND to_key = (SELECT key FROM symbol_ids WHERE text = ?)`)
 			args := []any{s.viewGen, id}
-			page, read := remaining, 0
+			page, seen := remaining, 0
 			if after == nil {
 				page = min(remaining, firstPage)
 			} else {
-				query += ` AND kind >= ? AND (kind, from_id, file_path, line) > (?, ?, ?, ?)`
+				query += ` AND kind >= ? AND (kind, ` + from + `, ` + file + `, line) > (?, ?, ?, ?)`
 				args = append(args, after.Kind, after.Kind, after.From, after.FilePath, after.Line)
 			}
-			rows, err := s.readPool().QueryContext(ctx, query+` ORDER BY kind, from_id, file_path, line LIMIT ?`, append(args, page)...)
+			rows, err := s.readPool().QueryContext(ctx, query+` ORDER BY kind, `+from+`, `+file+`, line LIMIT ?`, append(args, page)...)
 			if err != nil {
 				return false, err
 			}
@@ -212,12 +219,18 @@ func (s *Store) readOrderedImpactAnchor(ctx context.Context, id string, q graph.
 					rest = append(rest, edge)
 					continue
 				}
+				if edge != nil {
+					last = edge
+				}
 				if !yield(edge) {
-					after = edge
+					after = last
 					return true, rows.Close()
 				}
-				if read++; read == page && page < remaining {
-					after = edge
+				if seen++; seen == page && page < remaining {
+					after = last
+					if after == nil {
+						firstPage = q.ScanLimit
+					}
 					return true, rows.Close()
 				}
 			}
