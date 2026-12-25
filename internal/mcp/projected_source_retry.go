@@ -53,6 +53,11 @@ func auditedProjectionReadRetry(tool string, req mcplib.CallToolRequest) bool {
 		// plain fresh traversal can replay a checked retirement after its wait,
 		// never a physical replacement or an unobserved owner transition.
 		return freshness.err == nil && !freshness.requireExact && (freshness.requireFresh || !freshness.hasDeadline)
+	case "find_usages":
+		// Ordinary reads only. One that waits for freshness, names a deadline
+		// or requires an exact view keeps its single selection.
+		freshness := takeRequestFreshness(&req)
+		return freshness.err == nil && !freshness.requireExact && !freshness.requireFresh && !freshness.hasDeadline && freshness.scope == ""
 	case "get_symbol":
 		// Full JSON assembly has no cursor/compression state. The handler
 		// separately marks any active enrichment attempt replay-unsafe.
@@ -360,10 +365,11 @@ func (s *Server) retryProjectedSymbolSource(attempt mcpserver.ToolHandlerFunc) m
 }
 
 // A spent allowance ends the read. Summary, editing-context and ordinary
-// caller reads report the typed retriable refusal: both attempts were
-// superseded before anything was served. Other reads keep the generic error.
+// caller and usage reads report the typed retriable refusal: both attempts
+// were superseded before anything was served. Other reads keep the generic
+// error.
 func (s *Server) projectedReadAllowanceSpent(ctx context.Context, req mcplib.CallToolRequest) *mcplib.CallToolResult {
-	if ctx.Err() == nil && (s.metadataReadRetryScope(req) || s.ordinaryCallerRead(ctx, req)) {
+	if ctx.Err() == nil && (s.metadataReadRetryScope(req) || s.ordinaryRelationRead(ctx, req)) {
 		return metadataTransientResult(ErrCodeProjectionSuperseded, errProjectedSourceMoved.Error(), "")
 	}
 	return mcplib.NewToolResultError(errProjectedSourceMoved.Error())
