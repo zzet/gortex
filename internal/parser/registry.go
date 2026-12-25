@@ -113,6 +113,11 @@ func (r *Registry) DetectLanguageContent(filePath string, content []byte) (strin
 			if _, registered := r.extractors[refined]; registered {
 				return refined, true
 			}
+			// Without an extractor named "xml", other XML is read by
+			// whichever one claims .xml.
+			if xml, ok := r.extMap[".xml"]; ok && refined == "xml" {
+				return xml, true
+			}
 		}
 		return lang, true
 	}

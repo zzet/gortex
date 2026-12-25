@@ -108,6 +108,8 @@ import (
 // declares it.
 // A Go receiver assigned from a constructor has the type the constructor returns,
 // not the type its name suggests.
+// A bare Go name passed as a value binds to a function of its file, never to a
+// method.
 // A Python self/cls method call binds to the method in the caller's file; other
 // Python class-typed calls with matches in two or more modules of the caller's
 // directory stay unresolved instead of taking the first.
