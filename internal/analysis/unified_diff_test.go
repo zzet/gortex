@@ -97,17 +97,36 @@ func TestParseUnifiedDiff_ReviewPatchMetadataWithHunks(t *testing.T) {
 	}
 }
 
-func TestParseUnifiedDiff_ReviewPatchRejectsIncompleteInput(t *testing.T) {
+func TestParseUnifiedDiff_ReviewPatchRejectsUnframedOrUnsafeInput(t *testing.T) {
+	const header = "--- a/x\n+++ b/x\n"
+	const hunk = "@@ -1 +1 @@\n-a\n+b\n"
+	const valid = header + hunk
+	for name, text := range map[string]string{
+		"blank":                "\n",
+		"preamble":             "unrelated text\n" + valid,
+		"orphan":               valid + "--- a/y\n",
+		"unsafe old":           "--- a/../old\n+++ b/x\n" + hunk,
+		"unsafe new":           "--- a/x\n+++ b/C:/outside\n" + hunk,
+		"unsafe quoted":        "--- \"a/\\056\\056/old\"\n+++ b/x\n" + hunk,
+		"ambiguous split":      "diff --git a/x b/y b/z\nold mode 100644\nnew mode 100755\n",
+		"invalid decoded path": "--- \"a/\\377.txt\"\n+++ \"b/\\377.txt\"\n" + hunk,
+	} {
+		t.Run(name, func(t *testing.T) {
+			files, err := ParseReviewPatch(text)
+			require.Error(t, err)
+			require.Nil(t, files, "must not expose a partial result")
+		})
+	}
+}
+
+func TestParseUnifiedDiff_ReviewPatchIsolatesUnreadableFiles(t *testing.T) {
 	const git = "diff --git a/x b/x\n"
 	const header = "--- a/x\n+++ b/x\n"
 	const hunk = "@@ -1 +1 @@\n-a\n+b\n"
 	const valid = header + hunk
 	for name, text := range map[string]string{
-		"blank":                       "\n",
-		"preamble":                    "unrelated text\n" + valid,
 		"trailer":                     valid + "-- \n2.42\n",
 		"unsupported entry":           valid + "diff --cc y\n" + valid,
-		"orphan":                      valid + "--- a/y\n",
 		"missing headers":             git + hunk,
 		"nonadjacent headers":         git + "--- a/x\nindex 1..2\n+++ b/x\n" + hunk,
 		"truncated entry":             valid + git,
@@ -128,26 +147,55 @@ func TestParseUnifiedDiff_ReviewPatchRejectsIncompleteInput(t *testing.T) {
 		"bad index":                   git + "index 123..456 100644 extra\n" + valid,
 		"nonempty blob without body":  git + "new file mode 100644\nindex 0000000..0123456\n",
 		"partial rename without body": "diff --git a/x b/y\nsimilarity index 90%\nrename from x\nrename to y\n",
-		"ambiguous metadata":          "diff --git a/x b/y\nold mode 100644\nnew mode 100755\n",
+		"distinct paths without move": "diff --git a/x b/y\nold mode 100644\nnew mode 100755\n",
 		"binary payload":              git + "GIT binary patch\nliteral 4\n",
 		"binary trailer":              git + "Binary files a/x and b/x differ\ntrailer\n",
 		"binary mismatch":             git + "Binary files a/x and b/../y differ\n",
-		"unsafe old":                  "--- a/../old\n+++ b/x\n" + hunk,
-		"unsafe new":                  "--- a/x\n+++ b/C:/outside\n" + hunk,
-		"unsafe quoted":               "--- \"a/\\056\\056/old\"\n+++ b/x\n" + hunk,
 		"shadowed git path":           "diff --git a/../x b/x\n" + valid,
 		"shadowed copy path":          git + "copy from ../x\ncopy to x\n" + valid,
 		"invalid UTF-8":               header + "@@ -1 +1 @@\n-a\n+\xff\n",
-		"invalid decoded path":        "--- \"a/\\377.txt\"\n+++ \"b/\\377.txt\"\n" + hunk,
 		"no mode change":              git + "old mode 100644\nnew mode 100644\n",
 		"NUL":                         header + "@@ -1 +1 @@\n-a\n+b\x00\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			files, err := ParseReviewPatch(text)
-			require.Error(t, err)
-			require.Nil(t, files, "must not expose a partial result")
+			require.NoError(t, err)
+			require.NotEmpty(t, files)
+			f := files[len(files)-1]
+			require.True(t, f.Malformed)
+			require.NotEmpty(t, f.MalformedReason)
+			require.NotEmpty(t, f.Path())
+			require.Empty(t, f.RawHeader)
+			require.Empty(t, f.Hunks, "unreadable entries must not expose any partial text")
 		})
 	}
+}
+
+func TestParseUnifiedDiff_ReviewPatchKeepsNeighbors(t *testing.T) {
+	const header = "diff --git a/a b/a\nindex abc..def 100664\n--- a/a\n+++ b/a\n"
+	const hunk = "@@ -1 +1 @@\n-old\n+new\n"
+	const good = header + hunk
+	for _, tc := range []struct{ entry, reason string }{
+		{"diff --cc bad\nindex 123,456..000\n--- a/bad\n+++ b/bad\n@@@ -1 -1 +1 @@@\n++conflict\n", "resolve the conflict"},
+		{"diff --combined \"bad\"\n--- a/bad\n+++ b/bad\n", "combined"},
+		{"* Unmerged path bad\n", "unmerged"},
+		{"--- a/bad\n+++ b/bad\n@@ -1 +1 @@\n-old\n+\xe9\n", "UTF-8"},
+		{"diff --git a/bad b/bad\nunexpected metadata\n", "metadata"},
+		{"diff --git a/bad b/bad\n--- a/bad\n+++ b/bad\n@@ -1 +1 @@\n-old\n", "truncated"},
+	} {
+		files, err := ParseReviewPatch(good + tc.entry + good)
+		require.NoError(t, err)
+		require.Len(t, files, 3)
+		require.Equal(t, "bad", files[1].Path())
+		require.Contains(t, files[1].MalformedReason, tc.reason)
+		for _, i := range []int{0, 2} {
+			require.Equal(t, header, files[i].RawHeader)
+			require.Len(t, files[i].Hunks, 1)
+			require.Equal(t, hunk, files[i].Hunks[0].RawDiff)
+			require.Empty(t, files[i].Hunks[0].Lines)
+		}
+	}
+	require.Len(t, ParseUnifiedDiff(good)[0].Hunks[0].Lines, 2)
 }
 
 func TestParseUnifiedDiff_PlainDiffUAndSpacesAndNoPrefix(t *testing.T) {

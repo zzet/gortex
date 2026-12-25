@@ -43,7 +43,7 @@ func encodePatchGCX(page patchPage) ([]byte, error) {
 	p := page.Patch
 	meta := []string{
 		"changeset_id", page.ChangesetID, "scope", page.Scope, "graph", page.Graph.Status,
-		"complete", strconv.FormatBool(p.Complete),
+		"complete", strconv.FormatBool(p.Complete), "unavailable_files", strconv.Itoa(p.UnavailableFiles),
 		"total_files", strconv.Itoa(p.TotalFiles), "returned_files", strconv.Itoa(p.ReturnedFiles),
 		"total_hunks", strconv.Itoa(p.TotalHunks), "returned_hunks", strconv.Itoa(p.ReturnedHunks),
 	}
@@ -55,7 +55,7 @@ func encodePatchGCX(page patchPage) ([]byte, error) {
 	}
 	files := newGCX(&buf, "review_patch.files", []string{
 		"file_index", "file", "old_path", "kind", "binary", "submodule", "copied", "mode_change",
-		"header_on_previous_page", "partial", "offset", "total_bytes", "json_quoted", "header",
+		"unavailable_reason", "header_on_previous_page", "partial", "offset", "total_bytes", "json_quoted", "header",
 	}, meta...)
 	for _, file := range p.Files {
 		var offset, total int
@@ -64,7 +64,7 @@ func encodePatchGCX(page patchPage) ([]byte, error) {
 		}
 		quote := strings.Contains(file.Header, "\r") || strings.Contains(file.File, "\r") || strings.Contains(file.OldPath, "\r")
 		if err := files.WriteRow(file.FileIndex, patchGCXText(file.File, quote), patchGCXText(file.OldPath, quote),
-			string(file.Kind), file.Binary, file.Submodule, file.Copied, file.ModeChange, file.HeaderOnPreviousPage,
+			string(file.Kind), file.Binary, file.Submodule, file.Copied, file.ModeChange, file.UnavailableReason, file.HeaderOnPreviousPage,
 			file.patchFragment != nil, offset, total, quote, patchGCXText(file.Header, quote)); err != nil {
 			return nil, err
 		}

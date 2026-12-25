@@ -19,12 +19,13 @@ type patchPage struct {
 	NextCursor string `json:"next_cursor,omitempty"`
 }
 type patchCoverage struct {
-	Complete      bool        `json:"complete"`
-	TotalFiles    int         `json:"total_files"`
-	ReturnedFiles int         `json:"returned_files"`
-	TotalHunks    int         `json:"total_hunks"`
-	ReturnedHunks int         `json:"returned_hunks"`
-	Files         []patchFile `json:"files"`
+	Complete         bool        `json:"complete"`
+	TotalFiles       int         `json:"total_files"`
+	UnavailableFiles int         `json:"unavailable_files"`
+	ReturnedFiles    int         `json:"returned_files"`
+	TotalHunks       int         `json:"total_hunks"`
+	ReturnedHunks    int         `json:"returned_hunks"`
+	Files            []patchFile `json:"files"`
 }
 type patchFile struct {
 	FileIndex            int                     `json:"file_index"`
@@ -35,6 +36,7 @@ type patchFile struct {
 	Submodule            bool                    `json:"submodule,omitempty"`
 	Copied               bool                    `json:"copied,omitempty"`
 	ModeChange           bool                    `json:"mode_change,omitempty"`
+	UnavailableReason    string                  `json:"unavailable_reason,omitempty"`
 	Header               string                  `json:"header"`
 	HeaderOnPreviousPage bool                    `json:"header_on_previous_page,omitempty"`
 	*patchFragment
@@ -63,7 +65,9 @@ func (s patchStream) page(start, end patchPosition, omitHeader bool) patchPage {
 	page := patchPage{ChangesetID: s.id, Scope: s.scope, UntrackedExcluded: s.scope == "unstaged" || s.scope == "all", NextCursor: s.cursor(end)}
 	page.Graph.Status = "not_requested"
 	p := &page.Patch
-	p.Complete = page.NextCursor == ""
+	// End of pagination is not proof that all selected text was readable.
+	p.UnavailableFiles = s.unavailable
+	p.Complete = page.NextCursor == "" && s.unavailable == 0
 	p.TotalFiles, p.TotalHunks = s.files, s.hunks
 	p.Files = []patchFile{}
 	var f *patchFile
@@ -71,7 +75,11 @@ func (s patchStream) page(start, end patchPosition, omitHeader bool) patchPage {
 		item := s.items[i]
 		if f == nil || f.FileIndex != item.index {
 			src := item.file
-			p.Files = append(p.Files, patchFile{FileIndex: item.index, File: src.Path(), Kind: src.Kind, Binary: src.Binary, Submodule: src.IsSubmodule, ModeChange: src.ModeChange, Copied: src.Copied, Hunks: []patchHunk{}})
+			p.Files = append(p.Files, patchFile{
+				FileIndex: item.index, File: src.Path(), Kind: src.Kind, Binary: src.Binary,
+				Submodule: src.IsSubmodule, ModeChange: src.ModeChange, Copied: src.Copied,
+				UnavailableReason: src.MalformedReason, Hunks: []patchHunk{},
+			})
 			f = &p.Files[len(p.Files)-1]
 			if src.OldPath != f.File {
 				f.OldPath = src.OldPath
@@ -149,6 +157,9 @@ func (s patchStream) render(start patchPosition, budget int, encode func(patchPa
 	var ends []int
 	for i := start.item; i < len(s.items); i++ {
 		remaining -= len(s.items[i].text())
+		if s.items[i].hunk == nil {
+			remaining -= len(s.items[i].file.MalformedReason)
+		}
 		if remaining < 0 {
 			break
 		}

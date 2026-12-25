@@ -105,22 +105,22 @@ func parsePatchFilters(req mcp.CallToolRequest) (patchFilters, error) {
 	return filters, nil
 }
 
-type patchGlobs [][]string
+type patchGlobs []compiledGlob
 
 func newPatchGlobs(patterns []string) patchGlobs {
-	var out patchGlobs
-	for _, p := range patterns {
-		out = append(out, strings.Split(p, "/"))
+	globs := make(patchGlobs, len(patterns))
+	for i, p := range patterns {
+		globs[i] = compileGlob(p)
 	}
-	return out
+	return globs
 }
+
 func (globs patchGlobs) matches(name string) bool {
-	if len(globs) == 0 || name == "" {
+	if name == "" {
 		return false
 	}
-	parts := strings.Split(name, "/")
-	for _, pattern := range globs {
-		if matchGlobstarSegments(pattern, parts) {
+	for _, g := range globs {
+		if g.match(name) {
 			return true
 		}
 	}
@@ -144,10 +144,10 @@ func (item patchItem) text() string {
 }
 
 type patchStream struct {
-	id, scope    string
-	fingerprint  [32]byte
-	items        []patchItem
-	files, hunks int
+	id, scope                 string
+	fingerprint               [32]byte
+	items                     []patchItem
+	files, hunks, unavailable int
 }
 
 func (filters patchFilters) selectPatch(files []analysis.UnifiedFileDiff, id, scope string) (patchStream, error) {
@@ -187,6 +187,9 @@ func (filters patchFilters) selectPatch(files []analysis.UnifiedFileDiff, id, sc
 				stream.items = stream.items[:begin]
 			} else {
 				stream.files++
+				if file.Malformed {
+					stream.unavailable++
+				}
 			}
 		}
 	}
@@ -202,8 +205,8 @@ func (s patchStream) cursor(pos patchPosition) string {
 	if pos.item == len(s.items) {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("patch1:%x:%d:%d", s.fingerprint, pos.item, pos.offset)))
-	return encodeResumeCursor(pos.item, fmt.Sprintf("patch1:%d:%x", pos.offset, sum[:12]))
+	sum := sha256.Sum256([]byte(fmt.Sprintf("patch2:%x:%d:%d", s.fingerprint, pos.item, pos.offset)))
+	return encodeResumeCursor(pos.item, fmt.Sprintf("patch2:%d:%x", pos.offset, sum[:12]))
 }
 
 func (s patchStream) resume(req mcp.CallToolRequest) (patchPosition, error) {
@@ -219,7 +222,7 @@ func (s patchStream) resume(req mcp.CallToolRequest) (patchPosition, error) {
 	pos := patchPosition{i, n}
 	// Canonical round trip also rejects the shared decoder's malformed-token
 	// fallback, extra fields, and changes to either coordinate.
-	if err != nil || i >= len(s.items) || n < 0 || n >= len(s.items[i].text()) || !utf8.RuneStart(s.items[i].text()[n]) || s.cursor(pos) != token {
+	if err != nil || i >= len(s.items) || n < 0 || (n > 0 && (n >= len(s.items[i].text()) || !utf8.RuneStart(s.items[i].text()[n]))) || s.cursor(pos) != token {
 		return patchPosition{}, errors.New("invalid or stale patch cursor; restart without cursor")
 	}
 	return pos, nil

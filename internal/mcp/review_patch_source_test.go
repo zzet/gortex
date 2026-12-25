@@ -4,7 +4,9 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -232,4 +234,50 @@ func TestReviewPatchSourceGitErrors(t *testing.T) {
 	require.ErrorContains(t, err, "git diff failed")
 	require.Empty(t, got)
 	require.Empty(t, id)
+}
+
+func TestReviewPatchGitUnmergedAndNonUTF8(t *testing.T) {
+	dir := initReviewDiffGitRepo(t, map[string]string{"a-conflict.txt": "base\n", "b-latin.txt": "old\n", "c-ok.txt": "original\n"})
+	write := func(name, body string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644))
+	}
+	runGitT(t, dir, "checkout", "-b", "topic")
+	write("a-conflict.txt", "theirs\n")
+	runGitT(t, dir, "commit", "-am", "topic")
+	runGitT(t, dir, "checkout", "main")
+	write("a-conflict.txt", "ours\n")
+	runGitT(t, dir, "commit", "-am", "main")
+	require.Error(t, exec.Command("git", "-C", dir, "merge", "--no-edit", "topic").Run())
+	write("b-latin.txt", "caf\xe9\n")
+	write("c-ok.txt", "review me\n")
+	srv := patchSourceServer(dir)
+	t.Cleanup(srv.indexer.Close)
+	call := func(args map[string]any) patchPage {
+		t.Helper()
+		args["format"] = "json"
+		res, err := srv.handleReviewPatch(t.Context(), patchSourceRequest(args))
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolText(res))
+		var page patchPage
+		require.NoError(t, json.Unmarshal([]byte(toolText(res)), &page))
+		return page
+	}
+	mixed := call(map[string]any{"scope": "unstaged"})
+	require.Equal(t, 2, mixed.Patch.UnavailableFiles)
+	require.Len(t, mixed.Patch.Files, 3)
+	require.Equal(t, "a-conflict.txt", mixed.Patch.Files[0].File)
+	require.Contains(t, mixed.Patch.Files[0].UnavailableReason, "resolve the conflict")
+	require.Equal(t, "b-latin.txt", mixed.Patch.Files[1].File)
+	require.Contains(t, mixed.Patch.Files[1].UnavailableReason, "UTF-8")
+	require.Contains(t, mixed.Patch.Files[2].Hunks[0].Diff, "+review me")
+	for _, scope := range []string{"unstaged", "all"} {
+		clean := call(map[string]any{"scope": scope, "exclude_paths": []string{"a-*", "b-*"}})
+		require.True(t, clean.Patch.Complete)
+		require.Len(t, clean.Patch.Files, 1)
+		require.Equal(t, "c-ok.txt", clean.Patch.Files[0].File)
+		if scope == "unstaged" {
+			require.Equal(t, mixed.Patch.Files[2], clean.Patch.Files[0])
+		}
+	}
 }

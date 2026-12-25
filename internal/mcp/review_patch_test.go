@@ -56,7 +56,7 @@ func TestReviewPatchCanonicalSelection(t *testing.T) {
 	require.NotEqual(t, f.Hunks[0].ID, f.Hunks[1].ID)
 	require.Equal(t, 104, f.Hunks[1].Old.Start)
 	require.Equal(t, 1, f.Hunks[1].New.Count)
-	only := call(map[string]any{"paths": []any{"src/*"}, "hunk_ids": []string{f.Hunks[1].ID, f.Hunks[1].ID, all.Patch.Files[2].Hunks[0].ID}})
+	only := call(map[string]any{"paths": []any{"src/*.rs"}, "hunk_ids": []string{f.Hunks[1].ID, f.Hunks[1].ID, all.Patch.Files[2].Hunks[0].ID}})
 	require.Equal(t, all.ChangesetID, only.ChangesetID)
 	require.Equal(t, 1, only.Patch.TotalHunks)
 	require.Len(t, only.Patch.Files, 1)
@@ -70,7 +70,13 @@ func TestReviewPatchCanonicalSelection(t *testing.T) {
 	}
 	excluded := call(map[string]any{"paths": []string{"docs/**", "src/**"}, "exclude_paths": []string{"notes/**", "**/sub/**"}})
 	require.Equal(t, []patchFile{f}, excluded.Patch.Files)
-	empty := call(map[string]any{"paths": []string{"*.cfg"}})
+	for _, pattern := range []string{"src", "src/*", "*.cfg"} {
+		p := call(map[string]any{"paths": []string{pattern}})
+		require.Contains(t, p.Patch.Files, all.Patch.Files[2], pattern)
+	}
+	byBase := call(map[string]any{"exclude_paths": []string{"*.cfg", "docs"}})
+	require.Equal(t, []patchFile{f}, byBase.Patch.Files)
+	empty := call(map[string]any{"paths": []string{"*.missing"}})
 	require.Empty(t, empty.Patch.Files)
 	require.Zero(t, empty.Patch.TotalFiles)
 	for _, bad := range []map[string]any{
@@ -323,5 +329,68 @@ func TestReviewPatchLateRiderNeverCutsCommittedPage(t *testing.T) {
 		res = srv.fitToolFreshnessBudgetForServer(ctx, req, srv.attachViewRider(ctx, res))
 		require.True(t, res.IsError, "late %s trimming must not report a complete patch with missing data", format)
 		require.Contains(t, toolText(res), "budget")
+	}
+}
+
+func TestReviewPatchUnavailableCoverageAndFilters(t *testing.T) {
+	const header = "diff --git a/lib/item.go b/lib/item.go\n--- a/lib/item.go\n+++ b/lib/item.go\n"
+	const bad = "diff --git a/broken b/broken\nunknown file annotation\n"
+	hunk := "@@ -1 +1 @@\n-old\n+" + strings.Repeat("z", 580) + "\n"
+	raw := header + hunk + bad + header + hunk
+	call := func(args map[string]any) patchPage {
+		t.Helper()
+		args["diff"] = raw
+		args["format"] = "json"
+		var p patchPage
+		require.NoError(t, json.Unmarshal([]byte(readPatchText(t, args, false)), &p))
+		return p
+	}
+	full := call(map[string]any{})
+	require.Empty(t, full.NextCursor)
+	require.False(t, full.Patch.Complete)
+	require.Equal(t, 1, full.Patch.UnavailableFiles)
+	require.Equal(t, 3, full.Patch.TotalFiles)
+	require.Equal(t, 2, full.Patch.TotalHunks)
+	require.Len(t, full.Patch.Files, 3)
+	middle := full.Patch.Files[1]
+	require.Equal(t, "broken", middle.File)
+	require.Contains(t, middle.UnavailableReason, "metadata")
+	require.Empty(t, middle.Header)
+	require.Empty(t, middle.Hunks)
+	readable := []patchFile{full.Patch.Files[0], full.Patch.Files[2]}
+	require.Equal(t, 2, readable[1].FileIndex)
+	require.NotEqual(t, readable[0].Hunks[0].ID, readable[1].Hunks[0].ID)
+	for _, args := range []map[string]any{
+		{"paths": []string{"*.go"}}, {"exclude_paths": []string{"broken"}},
+		{"hunk_ids": []string{readable[0].Hunks[0].ID, readable[1].Hunks[0].ID}},
+	} {
+		filtered := call(args)
+		require.True(t, filtered.Patch.Complete)
+		require.Zero(t, filtered.Patch.UnavailableFiles)
+		require.Equal(t, readable, filtered.Patch.Files)
+	}
+	// Resume immediately before an entry that carries no raw bytes.
+	first := call(map[string]any{"max_bytes": 1310})
+	require.Len(t, first.Patch.Files, 1)
+	require.Equal(t, readable[0], first.Patch.Files[0])
+	require.NotEmpty(t, first.NextCursor)
+	last := call(map[string]any{"cursor": first.NextCursor})
+	require.Equal(t, full.Patch.Files[1:], last.Patch.Files)
+	require.Empty(t, last.NextCursor)
+	require.False(t, last.Patch.Complete)
+	for _, format := range []string{"gcx", "toon"} {
+		text := readPatchText(t, map[string]any{"diff": raw, "format": format}, false)
+		for _, want := range []string{"broken", "unavailable_reason", "unavailable_files", "unsupported diff metadata", readable[1].Hunks[0].ID} {
+			require.Contains(t, text, want)
+		}
+		require.NotContains(t, text, "unknown file annotation")
+	}
+}
+
+func TestReviewPatchPreambleGuidance(t *testing.T) {
+	for _, prefix := range []string{"commit 123\nAuthor: A\n\n", "From 123 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] body\n\n"} {
+		msg := readPatchText(t, map[string]any{"diff": prefix + "diff --git a/a b/a\nold mode 100644\nnew mode 100755\n"}, true)
+		require.Contains(t, msg, "diff --git")
+		require.Contains(t, msg, "---")
 	}
 }
