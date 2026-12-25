@@ -430,16 +430,17 @@ func (s *Server) lowerRangeSource(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	ids = dedupeStrings(ids)
 	nodes := s.nodesForIDs(ctx, ids)
-	return &prediction{
+	p := &prediction{
 		source:            "ranges",
 		changed:           changed,
 		changedIDs:        ids,
 		impactIDs:         ids,
 		nodes:             nodes,
-		impact:            s.analyzeImpactLazy(ctx, ids),
 		touchedFiles:      dedupeStrings(files),
 		verificationFiles: verificationFilesForNodes(nodes),
-	}, nil
+	}
+	s.predictImpact(ctx, p)
+	return p, nil
 }
 
 func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest) (*prediction, error) {
@@ -474,20 +475,19 @@ func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest)
 			impactIDs = append(impactIDs, id)
 		}
 	}
-	var impact *analysis.ImpactResult
-	if len(impactIDs) > 0 {
-		impact = s.analyzeImpactLazy(ctx, impactIDs)
-	}
-	return &prediction{
+	p := &prediction{
 		source:            "symbols",
 		changed:           changed,
 		changedIDs:        ids,
 		impactIDs:         impactIDs,
 		nodes:             seedNodes,
-		impact:            impact,
 		touchedFiles:      dedupeStrings(files),
 		verificationFiles: verificationFilesForNodes(seedNodes),
-	}, nil
+	}
+	if len(impactIDs) > 0 {
+		s.predictImpact(ctx, p)
+	}
+	return p, nil
 }
 
 func (s *Server) lowerDiffSource(ctx context.Context, req mcp.CallToolRequest) (*prediction, error) {

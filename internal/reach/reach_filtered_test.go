@@ -1,10 +1,51 @@
 package reach
 
 import (
+	"context"
+	"strconv"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
 )
+
+type impactBatchStore struct {
+	*graph.Graph
+	scanned int
+}
+
+func (s *impactBatchStore) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	batch, err := s.Graph.ReadImpactEdges(ctx, ids, q)
+	s.scanned += batch.Scanned
+	return batch, err
+}
+
+func TestLookupBatchSharesScanAcrossTypeSeeds(t *testing.T) {
+	store := &impactBatchStore{Graph: graph.New()}
+	ids := []string{"Policy", "State"}
+	for _, id := range ids {
+		store.AddNode(&graph.Node{ID: id, Name: id, Kind: graph.KindType})
+		store.AddNode(&graph.Node{ID: id + "User", Kind: graph.KindFunction})
+		store.AddEdge(&graph.Edge{From: id + "User", To: id, Kind: graph.EdgeReferences, Confidence: 1})
+	}
+	// Each seed fits on its own. Together their second tier exhausts the
+	// physical budget on ownership rows, without displacing direct users.
+	for i := range maxLookupEdges {
+		store.AddEdge(&graph.Edge{From: "local" + strconv.Itoa(i), To: ids[i%2] + "User", Kind: graph.EdgeMemberOf})
+	}
+	check := func(wantScanned int, truncated bool) {
+		t.Helper()
+		store.scanned = 0
+		d1, _, _, hit, status := LookupBatchContext(t.Context(), store, ids)
+		if !hit || status.Truncated != truncated || store.scanned != wantScanned || joinIDs(d1) != "PolicyUser,StateUser" {
+			t.Fatalf("d1=%v hit=%v status=%+v scanned=%d, want truncated=%t scanned=%d", d1, hit, status, store.scanned, truncated, wantScanned)
+		}
+	}
+	check(maxLookupEdges, true)
+	BuildIndex(store)
+	check(0, false)
+	InvalidateIndex()
+	check(maxLookupEdges, true)
+}
 
 func keepAll(rows map[string][]*graph.Edge) map[string][]*graph.Edge { return rows }
 
@@ -129,7 +170,7 @@ func TestLookupFilteredContextRequiresVisibleTypeAndOwnership(t *testing.T) {
 	layer := graph.NewOverlayLayer()
 	layer.MarkFile("ownership.go", true)
 	selected := graph.NewOverlaidView(store, layer)
-	d1, d2, d3, hit, status := LookupSelectedContext(t.Context(), store, "T", selected)
+	d1, d2, d3, hit, status := LookupSelectedContext(t.Context(), store, []string{"T"}, selected)
 	if !hit || status.Incomplete() || len(d1)+len(d2)+len(d3) != 0 {
 		t.Fatalf("selected lookup exposed a base owner: %v %v %v hit=%v status=%+v", d1, d2, d3, hit, status)
 	}
