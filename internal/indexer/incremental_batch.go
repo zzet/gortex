@@ -2245,6 +2245,7 @@ func planIncomingRestub(
 	for i, stage := range stages {
 		frontier := restubFrontierForStage(stage, view)
 		frontiers[i] = frontier
+		marks := resolver.NewTargetMarks(stage.priorNodes)
 		// A skipped parse says nothing about the exports: restub as for
 		// any other language and keep the callers' facts.
 		jsModule := closureJSTSPath(stage.graphPath) && !parseSkipped(extractionNodes(stage.result))
@@ -2521,6 +2522,7 @@ func planIncomingRestub(
 				} else {
 					graph.StashRestubProvenance(edge)
 					if _, survives := frontier.survivingIDs[node.ID]; !survives {
+						marks.Note(edge, node)
 						rustMoves.Park(edge, node, extractionEdges(stage.result))
 					}
 					edge.To = goModuleRestubTarget(edge, edgeStub)

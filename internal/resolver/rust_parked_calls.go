@@ -31,9 +31,14 @@ func (r *Resolver) followParkedRustCall(e *graph.Edge, stats *ResolveStats) bool
 		return false
 	}
 	file += ".rs"
-	owner := ""
-	if of, method := strings.CutSuffix(symbol, "."+name); method {
-		owner = rustBaseTypeName(of)
+	owner, method := strings.CutSuffix(symbol, "."+name)
+	switch {
+	case method:
+		owner = rustBaseTypeName(owner)
+	case symbol == name:
+		owner = ""
+	default:
+		return false // the ID has a line, because the file declares the name twice: lines move
 	}
 	var here, moved []*graph.Node
 	for _, n := range r.cachedFindNodesByNameInRepoForEdge(name, caller.RepoPrefix, e) {
@@ -162,11 +167,4 @@ func rustModuleFile(file string) string {
 func rustSameCrate(a, b string) bool {
 	crate := rustCrateOf(a)
 	return crate != "" && crate == rustCrateOf(b)
-}
-
-// rustCallFollowed reports whether followParkedRustCall has linked e, which had a
-// remembered target if parked: nothing else that resolves a Rust reference drops
-// that. Its link is the one that an index has judged, not a guess from the name.
-func rustCallFollowed(parked bool, e *graph.Edge) bool {
-	return parked && strings.HasSuffix(e.FilePath, ".rs") && !graph.HasRestubProvenance(e)
 }

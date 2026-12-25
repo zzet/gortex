@@ -44,6 +44,7 @@ func TestParkedRustCallFollowsItsMethod(t *testing.T) {
 		{"in two modules of a file", old + "::Arg.long", graph.OriginASTInferred, []*graph.Node{typ("app/one/src/new.rs", "Arg", ""), method("app/one/src/new.rs", "Arg", "long", ""), typ("app/one/src/new.rs", "Arg", "_L9"), method("app/one/src/new.rs", "Arg", "long", "_L12")}, "", ""},
 		{"twice where it was", old + "::Arg.long", graph.OriginASTInferred, []*graph.Node{typ(old, "Arg", ""), method(old, "Arg", "long", ""), typ(old, "Arg", "_L9"), method(old, "Arg", "long", "_L12")}, "", ""},
 		{"one of two that were there", old + "::Arg.long_L12", graph.OriginASTInferred, []*graph.Node{typ("app/one/src/new.rs", "Arg", ""), method("app/one/src/new.rs", "Arg", "long", "")}, "", ""},
+		{"one of two, beside a function of the name", "app/one/src/arg.rs::Arg.long_L12", graph.OriginASTInferred, []*graph.Node{typ("app/one/src/arg/mod.rs", "Arg", ""), method("app/one/src/arg/mod.rs", "Arg", "long", ""), fn("app/one/src/arg/mod.rs", "")}, "", ""},
 		{"the type has another name", old + "::Arg.long", graph.OriginASTInferred, []*graph.Node{typ("app/one/src/new.rs", "Flag", ""), method("app/one/src/new.rs", "Flag", "long", "")}, "", ""},
 		{"the type has it no longer", old + "::Arg.long", graph.OriginASTInferred, []*graph.Node{typ("app/one/src/new.rs", "Arg", ""), typ(old, "Flag", ""), method(old, "Flag", "long", "")}, "", ""},
 		{"in another crate", old + "::Arg.long", graph.OriginASTInferred, []*graph.Node{typ("app/two/src/new.rs", "Arg", ""), method("app/two/src/new.rs", "Arg", "long", "")}, "", ""},

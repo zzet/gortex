@@ -1,0 +1,237 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
+package indexer
+
+import (
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
+)
+
+// What a save takes out of a file and a later one puts back has its references from
+// the files that nobody saved again, and each as it was: a name that is taken back, a
+// file saved half finished, a file that was gone.
+func TestReferencesGoBackToTheirTarget(t *testing.T) {
+	type files = map[string]string
+	const (
+		rust = "pub struct Rect { w: u16 }\nimpl Rect {\n    pub fn new(w: u16) -> Self {\n        Rect { w }\n    }\n" +
+			"    pub fn width(&self) -> u16 {\n        self.w\n    }\n    pub fn grow(self) -> Self {\n        self\n    }\n}\n" +
+			"pub fn helper() -> u16 {\n    1\n}\n"
+		python = "class Rect:\n    def width(self):\n        return 1\n\n\ndef helper():\n    return 1\n"
+		ruby   = "class Rect\n  def source_range\n    1\n  end\nend\n"
+		java   = "package shop;\n\npublic class Rect {\n    public int width(int a) { return a; }\n    public int width(String a) { return 1; }\n" +
+			"    public static Rect of(int a) { return new Rect(); }\n}\n"
+	)
+	for _, tc := range []struct {
+		name, area, calls, other string // three files; nobody saves the second one
+		with                     files
+		away                     map[string]string // the first one while something is missing
+		language                 parser.Extractor
+	}{
+		{"rust", "app/src/area.rs", "app/src/calls.rs", "app/src/other.rs", files{
+			"app/src/lib.rs": "pub mod area;\npub mod calls;\npub mod other;\n", "app/src/area.rs": rust, "app/src/other.rs": "// nothing yet\n",
+			"app/src/calls.rs": "use crate::area::Rect;\npub fn typed(r: Rect) { r.width(); }\npub fn chained() { Rect::new(1).grow().width(); }\n" +
+				"pub fn path() { crate::area::helper(); }\npub fn guessed() { build(|r| r.grow()); }\n" +
+				"#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn inline() { Rect::new(2).grow(); }\n}\n",
+		}, files{
+			"a function": strings.ReplaceAll(rust, "helper", "helped"), "a method": strings.ReplaceAll(rust, "fn grow", "fn grown"), "a file": "",
+		}, languages.NewRustExtractor()},
+		{"python", "app/pkg/area.py", "app/pkg/calls.py", "app/pkg/other.py", files{
+			"app/pkg/__init__.py": "", "app/pkg/area.py": python, "app/pkg/other.py": "# nothing yet\n",
+			"app/pkg/calls.py": "from pkg.area import Rect, helper\n\n\ndef typed(r: Rect):\n    return r.width()\n\n\ndef plain():\n    return helper()\n\n\ndef made():\n    return Rect().width()\n",
+		}, files{
+			"a function": strings.ReplaceAll(python, "helper", "helped"), "a method": strings.ReplaceAll(python, "width", "wide"),
+			"a type": strings.ReplaceAll(python, "Rect", "Area"), "a file": "",
+		}, languages.NewPythonExtractor()},
+		{"ruby", "app/lib/node/area.rb", "app/lib/node/calls.rb", "app/lib/node/other.rb", files{
+			"app/lib/node/area.rb": ruby, "app/lib/node/other.rb": "# nothing yet\n",
+			"app/lib/else/one.rb": strings.ReplaceAll(ruby, "Rect", "One"), "app/lib/else/two.rb": strings.ReplaceAll(ruby, "Rect", "Two"),
+			"app/lib/node/calls.rb": "class Calls\n  def run(node)\n    node.source_range\n  end\n\n  def made\n    Rect.new.source_range\n  end\nend\n",
+		}, files{
+			"a method": strings.ReplaceAll(ruby, "source_range", "range"), "a type": strings.ReplaceAll(ruby, "Rect", "Area"), "a file": "",
+		}, languages.NewRubyExtractor()},
+		{"java", "app/src/shop/Rect.java", "app/src/shop/Calls.java", "app/src/shop/Other.java", files{
+			"app/src/shop/Rect.java": java, "app/src/shop/Other.java": "package shop;\n\npublic class Other {}\n",
+			"app/src/shop/Calls.java": "package shop;\n\npublic class Calls {\n    Rect made() { return Rect.of(1); }\n    int typed(Rect r) { return r.width(1) + r.width(\"a\"); }\n}\n",
+		}, files{
+			"a method": strings.ReplaceAll(java, "of(int", "off(int"), "a type": strings.ReplaceAll(java, "Rect", "Area"), "a file": "",
+		}, languages.NewJavaExtractor()},
+	} {
+		for name, away := range tc.away {
+			for _, between := range []string{"nothing", "another file", "a start"} {
+				t.Run(tc.name+"/"+name+"/"+between, func(t *testing.T) {
+					w := newStartWorkspace(t, tc.with, tc.language)
+					save := func(name, body string) {
+						path := filepath.Join(w.repos[0].Path, strings.TrimPrefix(name, "app/"))
+						bumpMtime(t, path, body)
+						_, err := w.mi.IncrementalReindexRepo("app", []string{path})
+						require.NoError(t, err)
+					}
+					links := func() []string {
+						var out []string
+						for _, e := range w.store.AllEdges() {
+							if e.FilePath == tc.calls && graph.IsResolvableRefEdge(e.Kind) {
+								out = append(out, fmt.Sprintf("%d %s %s -> %s %s %s", e.Line, e.Kind, e.From, e.To, e.Origin, slices.Sorted(maps.Keys(e.Meta))))
+							}
+						}
+						slices.Sort(out)
+						return out
+					}
+					before := links()
+					if away == "" {
+						rel := strings.TrimPrefix(tc.area, "app/")
+						require.NoError(t, os.Remove(filepath.Join(w.repos[0].Path, rel)))
+						_, _, err := w.mi.incrementalEvictRepoRaw("app", rel)
+						require.NoError(t, err)
+					} else {
+						save(tc.area, away)
+					}
+					require.NotEqual(t, before, links())
+					switch between {
+					case "another file":
+						save(tc.other, tc.with[tc.other]+"\n")
+					case "a start":
+						w.startAgain(func() {}, nil)
+					}
+					save(tc.area, tc.with[tc.area])
+					require.Equal(t, before, links())
+				})
+			}
+		}
+	}
+}
+
+// A function moves to another file, and the package exports it from there. That its old
+// file declares one like it again later, for callers of the old path, draws no call back.
+func TestReferencesStayWhereTheFunctionMoved(t *testing.T) {
+	type files = map[string]string
+	for _, tc := range []struct {
+		name, old, moved, exports string // the files
+		body, wrapper, export     string // export from the old file
+		calls                     files
+		language                  parser.Extractor
+	}{
+		{"rust", "app/src/first.rs", "app/src/second.rs", "app/src/lib.rs",
+			"pub fn area(w: u16) -> u16 {\n    w\n}\n", "pub fn area(w: u16) -> u16 {\n    crate::second::area(w)\n}\n",
+			"pub mod calls;\npub mod first;\npub mod second;\npub use first::area;\n",
+			files{"app/src/calls.rs": "use crate::area;\npub fn plain() { area(1); }\npub fn path() { crate::area(2); }\n"}, languages.NewRustExtractor()},
+		{"python", "app/pkg/first.py", "app/pkg/second.py", "app/pkg/__init__.py",
+			"class Rect:\n    def area(self):\n        return 1\n", "class Rect:\n    def area(self):\n        return second.area(self)\n", "from .first import Rect\n",
+			files{"app/calls.py": "from pkg import Rect\n\n\ndef plain(r: Rect):\n    return r.area()\n"}, languages.NewPythonExtractor()},
+		{"typescript", "app/src/first.ts", "app/src/second.ts", "app/src/index.ts",
+			"export function area(w: number): number {\n  return w;\n}\n", "export function area(w: number): number {\n  return second(w);\n}\n",
+			"export { area } from './first';\n",
+			files{"app/src/calls.ts": "import { area } from './index';\n\nexport function plain(): number {\n  return area(1);\n}\n"}, languages.NewTypeScriptExtractor()},
+	} {
+		without, export := "// nothing yet\n", strings.ReplaceAll(tc.export, "use first::", "use second::")
+		switch tc.name {
+		case "python":
+			without, export = "# nothing yet\n", "from .second import Rect\n"
+		case "typescript":
+			export = "export { area } from './second';\n"
+		}
+		for _, order := range []string{"one save", "new file first", "old file first"} {
+			t.Run(tc.name+"/"+order, func(t *testing.T) {
+				tree := files{tc.old: tc.body, tc.moved: without, tc.exports: tc.export}
+				maps.Copy(tree, tc.calls)
+				w := newStartWorkspace(t, tree, tc.language)
+				save := func(changed files, names ...string) {
+					var paths []string
+					for _, name := range names {
+						tree[name] = changed[name]
+						path := filepath.Join(w.repos[0].Path, strings.TrimPrefix(name, "app/"))
+						bumpMtime(t, path, changed[name])
+						paths = append(paths, path)
+					}
+					_, err := w.mi.IncrementalReindexRepo("app", paths)
+					require.NoError(t, err)
+				}
+				links := func(store graph.Store) (out []string) {
+					for _, e := range store.AllEdges() {
+						if _, calls := tc.calls[e.FilePath]; calls && e.Kind == graph.EdgeCalls {
+							out = append(out, fmt.Sprintf("%d %s", e.Line, e.To))
+						}
+					}
+					slices.Sort(out)
+					return slices.Compact(out)
+				}
+				require.Contains(t, strings.Join(links(w.store), " "), tc.old+"::")
+				moves := files{tc.old: without, tc.moved: tc.body, tc.exports: export}
+				switch order {
+				case "one save":
+					save(moves, tc.old, tc.moved, tc.exports)
+				case "new file first":
+					save(moves, tc.moved)
+					save(moves, tc.exports)
+					save(moves, tc.old)
+				case "old file first":
+					save(moves, tc.old)
+					save(moves, tc.moved)
+					save(moves, tc.exports)
+				}
+				check := func(step string, asNew bool) {
+					now := links(w.store)
+					for _, link := range now {
+						require.Contains(t, link, tc.moved+"::", step)
+					}
+					if asNew {
+						require.Equal(t, links(newStartWorkspace(t, tree, tc.language).store), now, step)
+					}
+				}
+				check("moved", true)
+				save(files{tc.old: tc.wrapper}, tc.old)
+				// Of two such functions, a new index follows the export in TypeScript only.
+				check("the old file declares it again", tc.name == "typescript")
+				if tc.name == "typescript" { // the others would take the only one of the name meanwhile, and keep it
+					save(files{tc.moved: without}, tc.moved)
+					save(files{tc.moved: tc.body}, tc.moved)
+					check("the new file was half finished", true)
+				}
+			})
+		}
+	}
+}
+
+// A function that is taken back in a linked worktree gets its calls back there. The rows
+// that the worktrees share stay as they are.
+func TestReferencesGoBackInTheirWorktreeOnly(t *testing.T) {
+	const area = "pub fn helper() -> u16 {\n    1\n}\npub fn other() -> u16 {\n    2\n}\n"
+	f := newCoordinatorFixtureWithTree(t, map[string]string{
+		"Cargo.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		"src/lib.rs": "pub mod area;\npub mod calls;\n", "src/area.rs": area,
+		"src/calls.rs": "use crate::area::{helper, other};\npub fn plain() { helper(); }\npub fn path() { crate::area::helper(); }\npub fn beside() { other(); }\n",
+	})
+	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	links := func(g graph.Reader) (out []string) {
+		for _, e := range g.AllEdges() {
+			if filepath.Base(e.FilePath) == "calls.rs" && e.Kind == graph.EdgeCalls {
+				out = append(out, fmt.Sprintf("%d %s %s %s", e.Line, e.To, e.Origin, slices.Sorted(maps.Keys(e.Meta))))
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	coordinatorReconcile(t, c)
+	base := links(f.store.AtGeneration(0))
+	require.Contains(t, strings.Join(base, " "), "area.rs::helper")
+	save := func(body string) []string {
+		require.NoError(t, os.WriteFile(filepath.Join(f.worktree, "src/area.rs"), []byte(body), 0o600))
+		coordinatorReconcile(t, c)
+		require.Equal(t, base, links(f.store.AtGeneration(0)))
+		route := f.route()
+		return links(coordinatorComposedReader(t, f, route.CommitGenerationID, route.DirtyGenerationID))
+	}
+	before := save(area + "pub fn more() {}\n")
+	require.NotEqual(t, before, save(strings.ReplaceAll(area, "helper", "helped")))
+	require.Equal(t, before, save(area+"pub fn more() {}\n"))
+}

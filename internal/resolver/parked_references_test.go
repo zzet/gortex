@@ -89,3 +89,45 @@ func TestRefusedPassLinksParkedRustCalls(t *testing.T) {
 		})
 	}
 }
+
+// A reference whose target is back is looked at in every language, also if a save in
+// between has left it open. A refused pass links nothing else.
+func TestRefusedPassLinksReferencesWhoseTargetIsBack(t *testing.T) {
+	const file, calls = "app/lib/area.rb", "app/lib/calls.rb"
+	method := func(name, sign string) *graph.Node {
+		return &graph.Node{ID: file + "::Area." + name, Kind: graph.KindMethod, Name: name, FilePath: file, Language: "ruby",
+			RepoPrefix: "app", Meta: map[string]any{"receiver": "Area", "signature": sign}}
+	}
+	for _, between := range []bool{false, true} {
+		g := graph.New()
+		edges := make([]*graph.Edge, 0, graph.MaxIncomingSourceCandidateRows+3)
+		for _, name := range []string{"width", "height", "depth"} {
+			e := &graph.Edge{From: calls + "::run", To: file + "::Area." + name, Kind: graph.EdgeCalls, FilePath: calls,
+				Line: len(edges) + 1, Origin: graph.OriginTextMatched, Confidence: 0.4}
+			graph.StashRestubProvenance(e)
+			was := method(name, "def "+name)
+			NewTargetMarks([]*graph.Node{was}).Note(e, was)
+			e.To = graph.UnresolvedMarker + name
+			if between {
+				graph.RestoreRestubProvenance(e) // as after a pass that has not found it
+			}
+			edges = append(edges, e)
+		}
+		for range graph.MaxIncomingSourceCandidateRows {
+			edges = append(edges, &graph.Edge{From: calls + "::run", To: graph.UnresolvedMarker + "width", Kind: graph.EdgeCalls, FilePath: calls, Line: len(edges) + 1})
+		}
+		g.AddBatch([]*graph.Node{
+			{ID: file, Kind: graph.KindFile, Name: "area.rb", FilePath: file, Language: "ruby", RepoPrefix: "app"},
+			{ID: calls, Kind: graph.KindFile, Name: "calls.rb", FilePath: calls, Language: "ruby", RepoPrefix: "app"},
+			{ID: calls + "::run", Kind: graph.KindMethod, Name: "run", FilePath: calls, Language: "ruby", RepoPrefix: "app"},
+			method("width", "def width"), method("height", "def height(unit)"),
+		}, edges)
+		require.True(t, New(g).ResolveFilesAndIncoming([]string{file}).IncomingAdmissionRefused)
+		back := g.GetInEdges(file + "::Area.width")
+		require.Len(t, back, 1)
+		require.Equal(t, 1, back[0].Line)
+		require.Equal(t, graph.OriginTextMatched, back[0].Origin)
+		require.Empty(t, back[0].Meta)
+		require.Len(t, g.GetInEdges(graph.UnresolvedMarker+"depth"), 1)
+	}
+}
