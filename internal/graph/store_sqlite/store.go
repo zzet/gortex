@@ -121,8 +121,9 @@ type storeCore struct {
 	// left the writer's journal_size_limit lifted; the shrink restores it
 	// once the log has restarted (wal_shrink.go).
 	walLimitKept atomic.Pointer[walReclaimFrontier]
-	// rowCountersReady: generation_row_counts is installed and seeded, so
-	// NodeCount / EdgeCount read it (row_counters.go).
+	// rowCountersReady: generation_row_counts and symbol_fts_generation_counts
+	// are installed and seeded, so NodeCount / EdgeCount / SymbolFTSCount read
+	// them (row_counters.go).
 	rowCountersReady atomic.Bool
 	// rowCountersInstall serialises EnsureRowCounters (the installer and a
 	// direct caller must not install over each other).
