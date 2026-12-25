@@ -88,7 +88,9 @@ func (s *Store) UpsertSymbolFTS(nodeID, tokens string) error {
 // carries exactly one row per indexed node, is WITHOUT ROWID so the primary
 // key index is the table, and counting it avoids making the vtable resolve
 // every document. One row per document is the invariant the delete path
-// maintains, so this is the corpus size.
+// maintains, so this is the corpus size. The writer-maintained counter answers
+// when it is ready: a count of 660,000 rows held its read snapshot, and with it
+// the WAL, for up to 16 minutes on a busy store.
 func (s *Store) SymbolFTSCount() (int, error) {
 	return s.symbolFTSCount(context.Background())
 }
@@ -103,6 +105,9 @@ func (s *Store) SymbolFTSCountContext(ctx context.Context) (int, error) {
 }
 
 func (s *Store) symbolFTSCount(ctx context.Context) (int, error) {
+	if n, ok := s.countFromCounterTable(ctx, symbolFTSCountsTable, "docs"); ok {
+		return n, nil
+	}
 	var count int
 	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM symbol_fts_rowid WHERE view_gen = ?", s.viewGen).Scan(&count); err != nil {
 		return 0, err

@@ -222,7 +222,11 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 			forced[path] = struct{}{}
 		}
 		idx.forcedReparse = forced
-		defer func() { idx.forcedReparse = prior }()
+		idx.passMustRead = make(map[string]struct{}, len(importers))
+		for _, path := range importers {
+			idx.passMustRead[path] = struct{}{}
+		}
+		defer func() { idx.forcedReparse, idx.passMustRead = prior, nil }()
 	}
 	// A reference recorded in a file this batch re-derives from source is not
 	// parked by the deletion: the reparse re-emits it from the extractor, and
@@ -322,6 +326,13 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		return invalidation, reparsed, failed, versionChanged
 	}
 
+	if len(idx.passUnread) > 0 {
+		if len(reparsed) > 0 {
+			idx.reparsedThisRun.Store(true)
+		}
+		return invalidation, reparsed, failed, versionChanged
+	}
+
 	var retryPaths, permissionFailed []string
 	for _, path := range failed {
 		if errors.Is(idx.fileIndexFailureError(path), os.ErrPermission) {
@@ -367,6 +378,12 @@ func (idx *Indexer) reindexIncrementalStalePass(
 	var plan DerivedInvalidationPlan
 	var reparsed, failed, versionChanged []string
 	for start := 0; start < len(files); {
+		if idx.passStopped != nil && idx.passStopped() {
+			files, start = slices.DeleteFunc(slices.Clone(files[start:]), idx.leaveUnread), 0
+			if len(files) == 0 {
+				break
+			}
+		}
 		if idx.warmupWriteBoundary != nil {
 			if err := idx.warmupWriteBoundary(); err != nil {
 				idx.contractRestatementErr = err
@@ -451,6 +468,10 @@ func (idx *Indexer) reindexIncrementalChunk(
 	var priorFingerprintTime time.Duration
 	consumed := 0
 	for i, filePath := range files {
+		if idx.leaveUnread(filePath) {
+			consumed++
+			continue
+		}
 		graphPath := graphPaths[i]
 		priorNodes := priorByFile[graphPath]
 		nativePath := idx.legacyFilePath(graphPath)
@@ -713,6 +734,10 @@ func (idx *Indexer) reindexIncrementalChunk(
 	}
 	failedBeforeFallback := len(failed)
 	for i, fallback := range fallbacks {
+		if idx.leaveUnread(fallback.filePath) {
+			idx.discardPreparedExtraction(fallback.filePath)
+			continue
+		}
 		if idx.contractCoreInputs == nil {
 			idx.ensureIncrementalContractRegistry()
 		}

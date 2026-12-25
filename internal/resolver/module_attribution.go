@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -41,64 +42,135 @@ func (r *Resolver) attributeNonGoModuleImports() {
 		return
 	}
 	fileLang := r.collectFileLanguages()
-	type pendingEdge struct {
-		edge     *graph.Edge
-		oldTo    string
-		moduleID string
-	}
-	var rewrites []pendingEdge
-	moduleSeeds := map[string]moduleSeed{}
-	dependsSeen := map[string]map[string]struct{}{} // fileID → set of moduleIDs
-
+	var plan moduleImportPlan
 	for e := range r.graph.EdgesByKind(graph.EdgeImports) {
-		if !strings.HasPrefix(e.To, "external::") {
-			continue
-		}
 		// Scoped warm pass: an unchanged repo's external imports were already
 		// attributed by a prior full pass, so only reconsider the changed repos.
-		if !r.edgeFromInScope(e.From) {
+		if !strings.HasPrefix(e.To, "external::") || !r.edgeFromInScope(e.From) {
 			continue
 		}
-		lang, ok := fileLang[e.From]
-		if !ok {
-			continue
-		}
-		importPath := strings.TrimPrefix(e.To, "external::")
-		moduleID, mlang, ok := nonGoImportToModuleID(lang, importPath)
-		if !ok {
-			continue
-		}
-		rewrites = append(rewrites, pendingEdge{
-			edge:     e,
-			oldTo:    e.To,
-			moduleID: moduleID,
-		})
-		moduleSeeds[moduleID] = moduleSeed{
-			id:       moduleID,
-			language: mlang,
-			path:     importPath,
+		if lang, ok := fileLang[e.From]; ok {
+			plan.add(e, lang)
 		}
 	}
-
-	if len(rewrites) == 0 {
+	if len(plan.rewrites) == 0 {
 		return
 	}
+	// Pre-build a set of every (fileID, moduleID) pair the graph
+	// already has an EdgeDependsOnModule edge for. The old code
+	// called hasDependsOnModule per rewrite, which on a disk backend
+	// fans out to N per-file GetOutEdges queries (50k+ on a
+	// gortex-scale pass). One EdgesByKind scan is an indexed range
+	// read on every backend, plus a Go-side map build that turns
+	// the per-rewrite check into a constant-time lookup.
+	existingDepends := make(map[string]map[string]struct{})
+	for e := range graph.EdgesLightSeq(r.graph, graph.EdgeDependsOnModule) {
+		// Only the rewrites' own callers (in scope) are queried below, so a
+		// scoped pass needs the dedupe index for just those repos.
+		if r.edgeFromInScope(e.From) {
+			addDependsOnModule(existingDepends, e)
+		}
+	}
+	r.applyModuleImportPlan(plan, existingDepends)
+}
 
+// attributeNonGoModuleImportsForFiles is the save-path form of
+// attributeNonGoModuleImports: it attributes the external imports of the
+// saved files only, so a save gives an import the same module target and
+// EdgeDependsOnModule edge a whole index does. nodesByFile holds the saved
+// files' nodes, as the caller already read them; only each file node's own
+// edges are read, and a save with no Python or Dart file reads nothing.
+func (r *Resolver) attributeNonGoModuleImportsForFiles(nodesByFile map[string][]*graph.Node) {
+	var plan moduleImportPlan
+	existingDepends := make(map[string]map[string]struct{})
+	// Sorted, so the import that names a module node does not depend on map
+	// order when two saved files import it in different forms.
+	paths := make([]string, 0, len(nodesByFile))
+	for path := range nodesByFile {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for _, path := range paths {
+		for _, file := range nodesByFile[path] {
+			if file == nil || file.Kind != graph.KindFile || (file.Language != "python" && file.Language != "dart") {
+				continue
+			}
+			var edges []*graph.Edge
+			if r.incrementalOutByNode != nil {
+				edges = r.incrementalOutByNode[file.ID]
+			} else {
+				edges = r.graph.GetOutEdges(file.ID)
+			}
+			for _, e := range edges {
+				switch {
+				case e == nil:
+				case e.Kind == graph.EdgeDependsOnModule:
+					addDependsOnModule(existingDepends, e)
+				case e.Kind == graph.EdgeImports && strings.HasPrefix(e.To, "external::"):
+					plan.add(e, file.Language)
+				}
+			}
+		}
+	}
+	if len(plan.rewrites) > 0 {
+		r.applyModuleImportPlan(plan, existingDepends)
+	}
+}
+
+func addDependsOnModule(index map[string]map[string]struct{}, e *graph.Edge) {
+	set := index[e.From]
+	if set == nil {
+		set = make(map[string]struct{})
+		index[e.From] = set
+	}
+	set[e.To] = struct{}{}
+}
+
+// moduleImportPlan collects the import edges one attribution pass rewrites
+// onto module nodes, and the module nodes they need.
+type moduleImportPlan struct {
+	rewrites []moduleImportRewrite
+	seeds    map[string]moduleSeed
+}
+
+type moduleImportRewrite struct {
+	edge     *graph.Edge
+	oldTo    string
+	moduleID string
+}
+
+func (p *moduleImportPlan) add(e *graph.Edge, lang string) {
+	importPath := strings.TrimPrefix(e.To, "external::")
+	moduleID, mlang, ok := nonGoImportToModuleID(lang, importPath)
+	if !ok {
+		return
+	}
+	p.rewrites = append(p.rewrites, moduleImportRewrite{edge: e, oldTo: e.To, moduleID: moduleID})
+	if p.seeds == nil {
+		p.seeds = map[string]moduleSeed{}
+	}
+	p.seeds[moduleID] = moduleSeed{id: moduleID, language: mlang, path: importPath}
+}
+
+// applyModuleImportPlan materialises the plan's module nodes, rewrites each
+// import onto its module, and adds the EdgeDependsOnModule edges that
+// existingDepends (file ID → module IDs) does not already hold.
+func (r *Resolver) applyModuleImportPlan(plan moduleImportPlan, existingDepends map[string]map[string]struct{}) {
 	// Materialise module nodes first; later loops assume the
 	// node exists when we add EdgeDependsOnModule. Batch the
 	// presence check via GetNodesByIDs so disk backends do one
 	// indexed SELECT IN (...) instead of one per-seed GetNode.
-	seedIDs := make([]string, 0, len(moduleSeeds))
-	for id := range moduleSeeds {
+	seedIDs := make([]string, 0, len(plan.seeds))
+	for id := range plan.seeds {
 		seedIDs = append(seedIDs, id)
 	}
 	existing := r.graph.GetNodesByIDs(seedIDs)
-	moduleBatchCapacity := len(moduleSeeds)
+	moduleBatchCapacity := len(plan.seeds)
 	if moduleBatchCapacity > moduleAttributionWriteBatchSize {
 		moduleBatchCapacity = moduleAttributionWriteBatchSize
 	}
 	moduleBatch := make([]*graph.Node, 0, moduleBatchCapacity)
-	for _, seed := range moduleSeeds {
+	for _, seed := range plan.seeds {
 		if _, ok := existing[seed.id]; ok {
 			continue
 		}
@@ -112,38 +184,17 @@ func (r *Resolver) attributeNonGoModuleImports() {
 		r.graph.AddBatch(moduleBatch, nil)
 	}
 
-	// Pre-build a set of every (fileID, moduleID) pair the graph
-	// already has an EdgeDependsOnModule edge for. The old code
-	// called hasDependsOnModule per rewrite, which on a disk backend
-	// fans out to N per-file GetOutEdges queries (50k+ on a
-	// gortex-scale pass). One EdgesByKind scan is an indexed range
-	// read on every backend, plus a Go-side map build that turns
-	// the per-rewrite check into a constant-time lookup.
-	existingDepends := make(map[string]map[string]struct{})
-	for e := range graph.EdgesLightSeq(r.graph, graph.EdgeDependsOnModule) {
-		// Only the rewrites' own callers (in scope) are queried below, so a
-		// scoped pass needs the dedupe index for just those repos.
-		if !r.edgeFromInScope(e.From) {
-			continue
-		}
-		set := existingDepends[e.From]
-		if set == nil {
-			set = make(map[string]struct{})
-			existingDepends[e.From] = set
-		}
-		set[e.To] = struct{}{}
-	}
-
 	// Rewrite each EdgeImports target and collect the re-bucket
 	// jobs into one batch so disk backends commit in chunks rather
 	// than once per import rewrite.
-	reindexBatch := make([]graph.EdgeReindex, 0, len(rewrites))
-	dependsBatchCapacity := len(rewrites)
+	dependsSeen := map[string]map[string]struct{}{} // fileID → set of moduleIDs
+	reindexBatch := make([]graph.EdgeReindex, 0, len(plan.rewrites))
+	dependsBatchCapacity := len(plan.rewrites)
 	if dependsBatchCapacity > moduleAttributionWriteBatchSize {
 		dependsBatchCapacity = moduleAttributionWriteBatchSize
 	}
 	dependsBatch := make([]*graph.Edge, 0, dependsBatchCapacity)
-	for _, p := range rewrites {
+	for _, p := range plan.rewrites {
 		p.edge.To = p.moduleID
 		p.edge.Origin = graph.OriginASTResolved
 		reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: p.edge, OldTo: p.oldTo})
@@ -304,9 +355,8 @@ func buildNonGoModuleNode(seed moduleSeed) *graph.Node {
 	}
 }
 
-// moduleSeed is exported only at the package scope for the
-// pendingEdge / moduleSeeds maps above. Unique per moduleID; later
-// edges with the same module reuse the seed.
+// moduleSeed describes the module node one moduleImportPlan creates.
+// Unique per moduleID; later imports of the same module reuse the seed.
 type moduleSeed struct {
 	id       string
 	language string
