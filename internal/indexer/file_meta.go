@@ -259,6 +259,45 @@ func (b *reparsePendingEnrichmentBatch) recordParentRebinds(stats *resolver.Reso
 		return
 	}
 	b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.ReboundParentTypes...)
+	b.reboundCSharpParent = b.reboundCSharpParent || stats.ReboundCSharpParent
+}
+
+// A refused pass may never reach the outgoing parent-target comparison (even
+// its first write can be refused). The next resolver sees the replacement
+// rows, not the original bindings. Keep the indeterminate children in the
+// same hierarchy frontier so the saved retry plan re-infers their rows.
+// Only snapshots belonging to the refused pass are affected.
+func (b *reparsePendingEnrichmentBatch) retainUncertainParentBindings(files []string, stats *resolver.ResolveStats) {
+	if stats == nil || (!stats.WriteRefused && len(stats.DroppedFiles) == 0) {
+		return
+	}
+	b.retainParentBindingsForInference(files, false)
+}
+
+// Whole-repository fallback does not use the scoped parent comparator. In
+// that exceptional case every recorded child in this batch is indeterminate;
+// a refused scoped pass retains only the attempted files.
+func (b *reparsePendingEnrichmentBatch) retainParentBindingsForInference(files []string, wholeRepo bool) {
+	if b == nil || len(b.priorParentBindings) == 0 {
+		return
+	}
+	paths := make(map[string]bool, len(files))
+	for _, file := range files {
+		paths[file] = true
+	}
+	var children []string
+	for id, prior := range b.priorParentBindings {
+		if wholeRepo || paths[prior.File] {
+			children = append(children, id)
+			if prior.CanonicalID != "" && prior.CanonicalID != id {
+				children = append(children, prior.CanonicalID)
+			}
+			b.reboundCSharpParent = b.reboundCSharpParent || prior.CSharp
+		}
+	}
+	if len(children) > 0 {
+		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, children...)
+	}
 }
 
 func (b *reparsePendingEnrichmentBatch) includeParentRebinds(plan *DerivedInvalidationPlan) {
@@ -267,8 +306,10 @@ func (b *reparsePendingEnrichmentBatch) includeParentRebinds(plan *DerivedInvali
 	}
 	plan.TypeIDs = appendUniqueSorted(plan.TypeIDs, b.reboundParentTypes...)
 	plan.Flags |= DerivedInvalidatesDeclarations
+	plan.CSharpHierarchyChanged = plan.CSharpHierarchyChanged || b.reboundCSharpParent
 	// Prior hierarchy rows are republished for the whole plan or not at all.
-	// The rebound children need inference, so do not reuse those rows.
+	// Rebound children and indeterminate parents after a refusal or fallback need
+	// inference, so do not reuse those rows.
 	plan.HierarchyUnchanged = nil
 }
 
@@ -310,9 +351,11 @@ type reparsePendingEnrichmentBatch struct {
 	exportsChanged bool
 	// methodOwners are the types of other files this mutation gave a method to
 	// or took one from: what they implement is to be inferred again.
-	methodOwners       []string
-	reboundParentTypes []string
-	resolution         resolutionCompletion
+	methodOwners        []string
+	reboundParentTypes  []string
+	reboundCSharpParent bool
+	priorParentBindings map[string]resolver.PriorParentBinding
+	resolution          resolutionCompletion
 	// resolutionFenced records that this mutation already cleared the stored
 	// alias digest (resolution_inputs.go ensureResolutionFenced), so later
 	// binding writers of the same mutation need not fence again.

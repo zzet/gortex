@@ -149,10 +149,11 @@ type incrementalFallback struct {
 }
 
 type incrementalPriorView struct {
-	nodesByFile map[string][]*graph.Node
-	nodesByID   map[string]*graph.Node
-	inByNode    map[string][]*graph.Edge
-	outByNode   map[string][]*graph.Edge
+	nodesByFile            map[string][]*graph.Node
+	nodesByID              map[string]*graph.Node
+	inByNode               map[string][]*graph.Edge
+	outByNode              map[string][]*graph.Edge
+	partialParentOutByNode map[string][]*graph.Edge
 }
 
 // reindexIncrementalFilesBatched owns the bounded multi-file engine. Normal
@@ -801,6 +802,7 @@ func loadIncrementalPriorView(g graph.Store, stages []*incrementalBatchStage) in
 		nodesByID:   make(map[string]*graph.Node),
 	}
 	var ids []string
+	var partialOwners map[string]struct{}
 	for _, stage := range stages {
 		view.nodesByFile[stage.graphPath] = stage.priorNodes
 		for _, node := range stage.priorNodes {
@@ -812,16 +814,46 @@ func loadIncrementalPriorView(g graph.Store, stages []*incrementalBatchStage) in
 			}
 			view.nodesByID[node.ID] = node
 			ids = append(ids, node.ID)
+			// Partial C# parents were moved to the canonical type, sometimes
+			// in another file. Include its adjacency in this SAME prior read
+			// when a re-parsed fragment declares a parent. Do not feed these
+			// extra rows into the ordinary replacement/reuse machinery.
+			if owner := resolver.PartialParentOwner(node); owner != "" && owner != node.ID && stage.result != nil &&
+				slices.ContainsFunc(stage.result.Edges, func(e *graph.Edge) bool {
+					return resolver.DeclaredParentEdge(e) && e.From == node.ID
+				}) {
+				if partialOwners == nil {
+					partialOwners = make(map[string]struct{})
+				}
+				partialOwners[owner] = struct{}{}
+			}
 		}
 	}
 	if len(ids) > 0 {
+		outIDs := ids
+		for owner := range partialOwners {
+			if _, loaded := view.nodesByID[owner]; !loaded {
+				outIDs = append(outIDs, owner)
+			}
+		}
 		kept := false
 		if source := priorEdgesSourceOf(g); source != nil {
-			view.inByNode, view.outByNode, kept = source(ids)
+			view.inByNode, view.outByNode, kept = source(outIDs)
 		}
 		if !kept {
 			view.inByNode = g.GetInEdgesByNodeIDs(ids)
-			view.outByNode = g.GetOutEdgesByNodeIDs(ids)
+			view.outByNode = g.GetOutEdgesByNodeIDs(outIDs)
+		}
+		for owner := range partialOwners {
+			if _, loaded := view.nodesByID[owner]; loaded {
+				continue
+			}
+			if view.partialParentOutByNode == nil {
+				view.partialParentOutByNode = make(map[string][]*graph.Edge)
+			}
+			view.partialParentOutByNode[owner] = view.outByNode[owner]
+			delete(view.outByNode, owner)
+			delete(view.inByNode, owner)
 		}
 	}
 
@@ -1109,6 +1141,7 @@ func (idx *Indexer) commitIncrementalStages(
 	endFiles := idx.structuralReplace.beginFiles(stageGraphPaths(stages))
 	defer endFiles()
 	if len(structural) > 0 {
+		markerBatch.recordPriorParentBindings(structural, view)
 		idx.commitStructuralIncrementalBatch(structural, view, markerBatch)
 		if idx.batchRefusal() != nil {
 			return plan
@@ -1141,23 +1174,10 @@ func (idx *Indexer) commitIncrementalStages(
 		}
 		semanticChanged := stage.storedGraph.semantic == "" ||
 			stage.probe.fingerprints.semantic != stage.storedGraph.semantic
-		filePlan := derivedPlanForDelta(
+		plan.Merge(derivedPlanForDelta(
 			stage.storedDerived, freshDerived, semanticChanged,
 			stage.graphPath, stage.priorNodes, stage.result.Nodes,
-		)
-		// A changed import or a forced dependent reparse can change what a
-		// parent name denotes without changing the source hierarchy fingerprint.
-		// Do not republish prior overrides for those parent references.
-		_, forced := idx.forcedReparse[filepath.Clean(stage.absPath)]
-		if (forced || filePlan.Flags.Has(DerivedInvalidatesImports)) && len(filePlan.HierarchyUnchanged) != 0 && slices.ContainsFunc(stage.result.Edges, func(edge *graph.Edge) bool {
-			return edge != nil && (edge.Kind == graph.EdgeExtends || edge.Kind == graph.EdgeImplements || edge.Kind == graph.EdgeComposes)
-		}) {
-			filePlan.HierarchyUnchanged = nil
-			filePlan.Flags |= DerivedInvalidatesDeclarations
-			filePlan.BodyOnlyFiles = 0
-			filePlan.CSharpHierarchyChanged = containsCSharpHierarchyNode(stage.priorNodes) || containsCSharpHierarchyNode(stage.result.Nodes)
-		}
-		plan.Merge(filePlan)
+		))
 	}
 	apply.end()
 	timing.complete(nil, zap.Int("structural_files", len(structural)), zap.Int("metadata_files", len(metadata)))
@@ -1564,11 +1584,16 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.observeIncrementalCatchup("resolve", paths)
 		idx.resolver.SetIncrementalSkip(priorPending)
 		idx.resolver.SetPriorDeclarations(stagePriorDeclarations(stages))
+		if markerBatch != nil {
+			idx.resolver.SetPriorParentBindings(markerBatch.priorParentBindings)
+		}
 		stats := idx.resolver.ResolveFilesAndIncoming(paths)
+		markerBatch.retainUncertainParentBindings(paths, stats)
 		markerBatch.recordResolveStats(stats)
 		rebound = idx.reboundFactFiles(stats)
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
+		idx.resolver.SetPriorParentBindings(nil)
 		if len(sameRepoRenamed) > 0 {
 			idx.observeIncrementalCatchup("resolve", sameRepoRenamed)
 			markerBatch.recordResolveStats(idx.resolver.ResolveFilesOutgoing(sameRepoRenamed))

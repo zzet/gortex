@@ -8847,6 +8847,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			result.DerivedInvalidation.Merge(retryDerived)
 			result.joinRetryFiles(retryFiles)
 			if full {
+				markerBatch.retainParentBindingsForInference(nil, true)
 				if err := idx.resolveAll(); err != nil {
 					idx.logger.Error("indexer: full resolution retry failed", zap.Error(err))
 					markerBatch.recordCatchupErr(err)
@@ -8857,6 +8858,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 				idx.persistRefFactsForFiles(retryFiles)
 			}
 		}
+		markerBatch.includeParentRebinds(&result.DerivedInvalidation)
 		if markerBatch.resolutionWriteRefused() {
 			result.ResolutionWriteRefused = true
 			retrySaveFiles := appendUniqueSorted(

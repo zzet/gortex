@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 func TestMovedParentRebindsDerivedHierarchy(t *testing.T) {
@@ -76,6 +77,18 @@ func TestMovedParentRebindsDerivedHierarchy(t *testing.T) {
 		require.False(t, result.DerivedInvalidation.Flags.Has(DerivedInvalidatesDeclarations))
 		require.Equal(t, before, parentRebindHierarchy(r.store))
 	})
+	t.Run("unrelated import keeps prior hierarchy", func(t *testing.T) {
+		r := newLinkRepo(t, initial())
+		before := parentRebindHierarchy(r.store)
+		r.files["sub.ts"] = "import { other } from './new';\n" + child
+		r.write("sub.ts")
+		result, err := r.mi.IncrementalReindexRepo("repo", []string{filepath.Join(r.root, "sub.ts")})
+		require.NoError(t, err)
+		require.True(t, result.DerivedInvalidation.Flags.Has(DerivedInvalidatesImports))
+		require.Contains(t, result.DerivedInvalidation.HierarchyUnchanged, "repo/sub.ts")
+		require.False(t, result.DerivedInvalidation.Flags.Has(DerivedInvalidatesDeclarations))
+		require.Equal(t, before, parentRebindHierarchy(r.store))
+	})
 	t.Run("same parent remains outside the changed frontier", func(t *testing.T) {
 		r := newLinkRepo(t, initial())
 		before := parentRebindHierarchy(r.store)
@@ -132,6 +145,188 @@ func TestMovedParentRebindsDerivedHierarchy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An import-only save whose first binding pass cannot complete has to carry
+// the parent's hierarchy invalidation through the pending retry. The retry
+// cannot recover the pre-eviction concrete target from the replacement rows.
+func TestRefusedParentBindingQueuesHierarchyRetry(t *testing.T) {
+	for _, reportDropped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reports_dropped_%t", reportDropped), func(t *testing.T) {
+			testRefusedParentBindingQueuesHierarchyRetry(t, reportDropped)
+		})
+	}
+}
+
+func testRefusedParentBindingQueuesHierarchyRetry(t *testing.T, reportDropped bool) {
+	const child = "import { Base } from './old';\nexport class Sub extends Base { run() {return 3;} }\n"
+	r := newLinkRepo(t, map[string]string{
+		"old.ts": "export class Base { run() {return 1;} }\n",
+		"new.ts": "export const other = 'x';\n",
+		"sub.ts": child,
+	})
+	const id = "repo/sub.ts::Sub"
+	parent := func() string {
+		for _, edge := range r.store.GetOutEdgesByNodeIDs([]string{id})[id] {
+			if edge.Kind == graph.EdgeExtends {
+				return edge.To
+			}
+		}
+		return ""
+	}
+	require.Equal(t, "repo/old.ts::Base", parent())
+	idx := r.mi.GetIndexer("repo")
+	idx.incrementalResolveFilesHook = func(files []string) *resolver.ResolveStats {
+		stats := &resolver.ResolveStats{WriteRefused: true}
+		if reportDropped {
+			stats.DroppedFiles = files
+		}
+		return stats
+	}
+	r.files["sub.ts"] = "import { other } from './new';\n" + child
+	r.write("sub.ts")
+	path := filepath.Join(r.root, "sub.ts")
+	failed, err := r.mi.IncrementalReindexRepo("repo", []string{path})
+	idx.incrementalResolveFilesHook = nil
+	require.NoError(t, err)
+	require.True(t, failed.ResolutionWriteRefused)
+	require.True(t, idx.hasPendingResolutionRetry())
+	require.True(t, graph.IsUnresolvedTarget(parent()), "the original concrete parent is no longer available to the retry")
+	require.True(t, failed.DerivedInvalidation.Flags.Has(DerivedInvalidatesDeclarations), "retry must retain hierarchy invalidation when the old parent's binding is no longer known")
+	require.Empty(t, failed.DerivedInvalidation.HierarchyUnchanged)
+	// This is an inert retry: no second parse can recover the old target.
+	repaired, err := r.mi.IncrementalReindexRepo("repo", []string{path})
+	require.NoError(t, err)
+	require.False(t, repaired.ResolutionWriteRefused)
+	require.False(t, idx.hasPendingResolutionRetry())
+	require.True(t, repaired.DerivedInvalidation.Flags.Has(DerivedInvalidatesDeclarations))
+	require.Equal(t, "repo/old.ts::Base", parent())
+	require.Equal(t, parentRebindHierarchy(newLinkRepo(t, r.files).store), parentRebindHierarchy(r.store))
+}
+
+// A full retry inherited from an unrelated file bypasses the scoped parent
+// comparison. The saved child still needs hierarchy inference from its
+// indeterminate old binding, even when the full resolver succeeds.
+func TestFullRetryRetainsSavedParentHierarchy(t *testing.T) {
+	const child = "import { Base } from './old';\nexport class Sub extends Base { run() {return 3;} }\n"
+	initial := map[string]string{
+		"old.ts": "export class Base { run() {return 1;} }\n",
+		"new.ts": "export const other = 'x';\n",
+		"sub.ts": child,
+	}
+	updated := "import { other } from './new';\n" + child
+	verify := func(t *testing.T, result *IndexResult, idx *Indexer, prefix string) {
+		t.Helper()
+		require.True(t, result.retriedResolution)
+		require.False(t, result.ResolutionWriteRefused)
+		require.False(t, idx.hasPendingResolutionRetry())
+		require.True(t, result.DerivedInvalidation.Flags.Has(DerivedInvalidatesImports))
+		require.True(t, result.DerivedInvalidation.Flags.Has(DerivedInvalidatesDeclarations))
+		require.Contains(t, result.DerivedInvalidation.TypeIDs, prefix+"sub.ts::Sub")
+		require.Empty(t, result.DerivedInvalidation.HierarchyUnchanged)
+	}
+	for _, inline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("standalone_inline_%t", inline), func(t *testing.T) {
+			root := t.TempDir()
+			for name, content := range initial {
+				writeFile(t, filepath.Join(root, name), content)
+			}
+			idx, store := newSQLiteIndexer(t)
+			_, err := idx.Index(root)
+			require.NoError(t, err)
+			before := parentRebindHierarchy(store)
+			require.Contains(t, before, "sub.ts::Sub -extends-> old.ts::Base")
+			idx.recordPendingResolutionRetry([]string{"new.ts"}, true, DerivedInvalidationPlan{Files: []string{"new.ts"}})
+			path := filepath.Join(root, "sub.ts")
+			writeFile(t, path, updated)
+			mode := incrementalPathMode{detectDeletions: true, forceExplicitFiles: true}
+			var result *IndexResult
+			if inline {
+				result, err = idx.incrementalReindexPathsMode(root, []string{path}, mode)
+			} else {
+				result, err = idx.incrementalWatcherPaths(root, []string{path}, mode)
+			}
+			require.NoError(t, err)
+			verify(t, result, idx, "")
+			require.Equal(t, before, parentRebindHierarchy(store))
+		})
+	}
+	t.Run("multi", func(t *testing.T) {
+		r := newLinkRepo(t, initial)
+		idx := r.mi.GetIndexer("repo")
+		before := parentRebindHierarchy(r.store)
+		require.Contains(t, before, "repo/sub.ts::Sub -extends-> repo/old.ts::Base")
+		idx.recordPendingResolutionRetry([]string{"repo/new.ts"}, true, DerivedInvalidationPlan{Files: []string{"repo/new.ts"}})
+		r.files["sub.ts"] = updated
+		r.write("sub.ts")
+		result, err := r.mi.IncrementalReindexRepo("repo", []string{filepath.Join(r.root, "sub.ts")})
+		require.NoError(t, err)
+		verify(t, result, idx, "repo/")
+		require.Equal(t, before, parentRebindHierarchy(r.store))
+	})
+}
+
+func TestUnrelatedCSharpPartialImportKeepsPriorHierarchy(t *testing.T) {
+	const fragment = "namespace App;\npublic partial class Box : IBox { public void B() {} }\n"
+	for _, duplicate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("duplicate_parent_%t", duplicate), func(t *testing.T) {
+			canonical := "namespace App;\npublic partial class Box { public void A() {} }\n"
+			if duplicate {
+				canonical = strings.Replace(canonical, "class Box {", "class Box : IBox {", 1)
+			}
+			r := newLinkRepo(t, map[string]string{
+				"A.cs": canonical, "B.cs": fragment,
+				"IBox.cs": "namespace App;\npublic interface IBox {}\n",
+			})
+			const owner = "repo/A.cs::Box"
+			const child = "repo/B.cs::Box"
+			require.Equal(t, owner, r.store.GetNode(child).Meta["partial_merged_into"])
+			require.True(t, slices.ContainsFunc(r.store.GetOutEdgesByNodeIDs([]string{owner})[owner], func(e *graph.Edge) bool {
+				return e.Kind == graph.EdgeImplements && e.To == "repo/IBox.cs::IBox"
+			}))
+			before := parentRebindHierarchy(r.store)
+			oldHierarchy := storedDerivedFingerprints(r.store.GetFileNodesByPaths([]string{"repo/B.cs"})["repo/B.cs"]).hierarchy
+			r.files["B.cs"] = "using System.Text;\n" + fragment
+			r.write("B.cs")
+			result, err := r.mi.IncrementalReindexRepo("repo", []string{filepath.Join(r.root, "B.cs")})
+			require.NoError(t, err)
+			require.True(t, result.DerivedInvalidation.Flags.Has(DerivedInvalidatesImports))
+			newHierarchy := storedDerivedFingerprints(r.store.GetFileNodesByPaths([]string{"repo/B.cs"})["repo/B.cs"]).hierarchy
+			require.Contains(t, result.DerivedInvalidation.HierarchyUnchanged, "repo/B.cs", "fingerprints equal: %t; plan: %+v", oldHierarchy == newHierarchy, result.DerivedInvalidation)
+			require.False(t, result.DerivedInvalidation.Flags.Has(DerivedInvalidatesDeclarations))
+			require.False(t, result.DerivedInvalidation.CSharpHierarchyChanged)
+			require.Equal(t, before, parentRebindHierarchy(r.store))
+		})
+	}
+}
+
+func TestUnrelatedImportKeepsEmbeddedParentHierarchy(t *testing.T) {
+	const child = "package p\ntype Sub struct { Base }\nfunc (Sub) Run() {}\n"
+	r := newLinkRepo(t, map[string]string{
+		"base.go": "package p\ntype Base struct{}\nfunc (Base) Run() {}\n",
+		"sub.go":  child,
+	})
+	const id = "repo/sub.go::Sub"
+	parents := func() []string {
+		var targets []string
+		for _, edge := range r.store.GetOutEdgesByNodeIDs([]string{id})[id] {
+			if edge.Kind == graph.EdgeComposes {
+				targets = append(targets, edge.To)
+			}
+		}
+		return targets
+	}
+	require.Equal(t, []string{"repo/base.go::Base"}, parents())
+	before := parentRebindHierarchy(r.store)
+	r.files["sub.go"] = strings.Replace(child, "package p\n", "package p\nimport _ \"fmt\"\n", 1)
+	r.write("sub.go")
+	result, err := r.mi.IncrementalReindexRepo("repo", []string{filepath.Join(r.root, "sub.go")})
+	require.NoError(t, err)
+	require.True(t, result.DerivedInvalidation.Flags.Has(DerivedInvalidatesImports))
+	require.Contains(t, result.DerivedInvalidation.HierarchyUnchanged, "repo/sub.go")
+	require.False(t, result.DerivedInvalidation.Flags.Has(DerivedInvalidatesDeclarations))
+	require.Equal(t, []string{"repo/base.go::Base"}, parents())
+	require.Equal(t, before, parentRebindHierarchy(r.store))
 }
 
 func parentRebindHierarchy(r graph.Reader) []string {

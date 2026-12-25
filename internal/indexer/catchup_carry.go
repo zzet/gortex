@@ -539,6 +539,8 @@ func (b *reparsePendingEnrichmentBatch) takeCarriedEvidence(from *reparsePending
 	b.exportsChanged = from.exportsChanged
 	b.renamedRequireCallers = from.renamedRequireCallers
 	b.priorJSForwarders = from.priorJSForwarders
+	b.priorParentBindings = from.priorParentBindings
+	b.reboundCSharpParent = b.reboundCSharpParent || from.reboundCSharpParent
 	if len(from.reboundParentTypes) != 0 {
 		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, from.reboundParentTypes...)
 	}

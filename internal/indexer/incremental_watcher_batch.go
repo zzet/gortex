@@ -270,6 +270,7 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 		resolve := batch.publicationStamps().beginPatchLap(patchResolve)
 		idx.resolveWithDeferredEvidence(batch, func() {
 			stats := resolveFiles(files)
+			batch.retainUncertainParentBindings(files, stats)
 			out.rebound = idx.reboundFactFiles(stats)
 			batch.recordResolveStats(stats)
 			if stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) {
@@ -885,6 +886,15 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 		}
 	}
 	fallbackWholeRepo = fallbackWholeRepo || carriedRetryFull
+	if fallbackWholeRepo {
+		// The full resolver bypasses the scoped old-target comparison. Keep
+		// only this batch's recorded parent surfaces, including if the fence
+		// fails and the widened resolution has to be retried later.
+		batch.retainParentBindingsForInference(nil, true)
+		if result != nil {
+			batch.includeParentRebinds(&result.DerivedInvalidation)
+		}
+	}
 	if !fallbackWholeRepo {
 		if batch != nil && len(batch.bindingCallers) > 0 {
 			files = appendUniqueSorted(files, batch.bindingCallers...)
@@ -1502,6 +1512,15 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 		}
 	}
 	fallbackWholeRepo = fallbackWholeRepo || carriedRetryFull
+	if fallbackWholeRepo {
+		// The full resolver bypasses the scoped old-target comparison. Keep
+		// only this batch's recorded parent surfaces, including if the fence
+		// fails and the widened resolution has to be retried later.
+		batch.retainParentBindingsForInference(nil, true)
+		if result != nil {
+			batch.includeParentRebinds(&result.DerivedInvalidation)
+		}
+	}
 	if !fallbackWholeRepo {
 		if batch != nil && len(batch.bindingCallers) > 0 {
 			files = appendUniqueSorted(files, batch.bindingCallers...)
