@@ -954,13 +954,16 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 	// other step limits folded into the impact result.
 	if p.impact != nil && (p.step == nil || p.step.issues == 0) {
 		if p.impact.Truncated {
-			cause := "the graph read or traversal could not finish, or the result limit was reached"
-			if p.impact.SaveRunning {
-				cause = "a save was running during the lookup"
+			message := "Impact is a lower bound: the graph lookup was incomplete. Retry after indexing or narrow the request."
+			switch {
+			case p.impact.SaveRunning:
+				message = "Impact is a lower bound: a save was running during the lookup. Retry when it finishes."
+			case p.impact.ResultLimitOnly:
+				message = fmt.Sprintf("Impact is a lower bound: results are capped at %d per depth. Narrow the request to see more callers.", reach.MaxImpactEntriesPerTier)
 			}
 			reasons = append(reasons, changeReason{
 				Family: "impact_incomplete", Severity: "warn", Confidence: 1,
-				Message: "Impact is a lower bound: " + cause + "; callers may be missing.",
+				Message: message,
 			})
 			verdict = escalate(verdict, verdictWarn)
 		}

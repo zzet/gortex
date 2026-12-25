@@ -89,9 +89,10 @@ const (
 	// Lazy impact lookup is an interactive safety gate. A pathological hub
 	// must return a conservative lower bound promptly, not hold the resolver
 	// mutex for minutes while expanding an unbounded breadth-first frontier.
-	maxLookupEdges = 5000
-	lookupTimeout  = 3 * time.Second
-	lockPoll       = 2 * time.Millisecond
+	maxLookupEdges      = 5_000
+	maxBatchLookupEdges = 50_000
+	lookupTimeout       = 3 * time.Second
+	lockPoll            = 2 * time.Millisecond
 )
 
 var inferredKeys = [...]string{MetaReachInferredD1, MetaReachInferredD2, MetaReachInferredD3}
@@ -1406,7 +1407,7 @@ func compute(ctx context.Context, g graph.Reader, seedID string) ([3]tier, Statu
 
 func computeEntries(ctx context.Context, g graph.Reader, seedIDs []string) ([3][]Entry, Status) {
 	var result [3][]Entry
-	status := walkImpact(ctx, g, seedIDs, maxLookupEdges, func(depth int, rows []Entry) bool {
+	status := walkImpact(ctx, g, seedIDs, walkLimits{lookup: true}, func(depth int, rows []Entry) bool {
 		slices.SortFunc(rows, func(a, b Entry) int { return cmp.Compare(a.ID, b.ID) })
 		result[depth-1] = rows
 		return true

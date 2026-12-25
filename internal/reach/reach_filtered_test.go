@@ -27,24 +27,82 @@ func TestLookupBatchSharesScanAcrossTypeSeeds(t *testing.T) {
 		store.AddNode(&graph.Node{ID: id + "User", Kind: graph.KindFunction})
 		store.AddEdge(&graph.Edge{From: id + "User", To: id, Kind: graph.EdgeReferences, Confidence: 1})
 	}
-	// Each seed fits on its own. Together their second tier exhausts the
-	// physical budget on ownership rows, without displacing direct users.
+	// Both closures fit individually. Their union crosses one seed’s scan
+	// allowance before the third-level test caller.
 	for i := range maxLookupEdges {
 		store.AddEdge(&graph.Edge{From: "local" + strconv.Itoa(i), To: ids[i%2] + "User", Kind: graph.EdgeMemberOf})
 	}
-	check := func(wantScanned int, truncated bool) {
+	store.AddNode(&graph.Node{ID: "middle", Kind: graph.KindFunction})
+	store.AddNode(&graph.Node{ID: "test", Kind: graph.KindFunction, FilePath: "policy_test.go"})
+	store.AddEdge(&graph.Edge{From: "middle", To: "PolicyUser", Kind: graph.EdgeCalls, Confidence: 1})
+	store.AddEdge(&graph.Edge{From: "test", To: "middle", Kind: graph.EdgeCalls, Confidence: 1})
+	check := func(wantScanned int) {
 		t.Helper()
 		store.scanned = 0
-		d1, _, _, hit, status := LookupBatchContext(t.Context(), store, ids)
-		if !hit || status.Truncated != truncated || store.scanned != wantScanned || joinIDs(d1) != "PolicyUser,StateUser" {
-			t.Fatalf("d1=%v hit=%v status=%+v scanned=%d, want truncated=%t scanned=%d", d1, hit, status, store.scanned, truncated, wantScanned)
+		d1, d2, d3, hit, status := LookupBatchContext(t.Context(), store, ids)
+		if !hit || status.Incomplete() || store.scanned != wantScanned ||
+			joinIDs(d1) != "PolicyUser,StateUser" || joinIDs(d2) != "middle" || joinIDs(d3) != "test" {
+			t.Fatalf("tiers=%v %v %v hit=%v status=%+v scanned=%d, want %d", d1, d2, d3, hit, status, store.scanned, wantScanned)
 		}
 	}
-	check(maxLookupEdges, true)
+	check(maxLookupEdges + 4)
 	BuildIndex(store)
-	check(0, false)
+	check(0)
 	InvalidateIndex()
-	check(maxLookupEdges, true)
+	check(maxLookupEdges + 4)
+}
+
+func TestLookupBatchScanCountsDistinctSeedsAndStopsAtCap(t *testing.T) {
+	store := &impactBatchStore{Graph: graph.New()}
+	store.AddNode(&graph.Node{ID: "user", Kind: graph.KindFunction})
+	seeds := make([]string, 11)
+	for i := range seeds {
+		seeds[i] = "type" + strconv.Itoa(i)
+		store.AddNode(&graph.Node{ID: seeds[i], Kind: graph.KindType})
+		store.AddEdge(&graph.Edge{From: "user", To: seeds[i], Kind: graph.EdgeReferences, Confidence: 1})
+	}
+	for i := range maxBatchLookupEdges {
+		store.AddEdge(&graph.Edge{From: "member" + strconv.Itoa(i), To: "user", Kind: graph.EdgeMemberOf})
+	}
+	for _, tc := range []struct {
+		ids  []string
+		want int
+	}{
+		{[]string{seeds[0], seeds[0]}, 5_000},
+		{[]string{seeds[0], seeds[1], seeds[0]}, 10_000},
+		{seeds, 50_000},
+	} {
+		store.scanned = 0
+		d1, _, _, hit, status := LookupBatchContext(t.Context(), store, tc.ids)
+		if !hit || !status.Truncated || store.scanned != tc.want || joinIDs(d1) != "user" {
+			t.Fatalf("seeds=%v d1=%v hit=%v status=%+v scanned=%d, want %d", tc.ids, d1, hit, status, store.scanned, tc.want)
+		}
+	}
+}
+
+func TestReadSeedEdgesReservesVisibleTypeUsers(t *testing.T) {
+	store := openSeedAndCaller(t)
+	var edges []*graph.Edge
+	for i := range 128 {
+		edges = append(edges, &graph.Edge{From: "busy" + strconv.Itoa(i), To: "a", Kind: graph.EdgeCalls})
+	}
+	for i := range 30 {
+		edges = append(edges, &graph.Edge{From: "member" + strconv.Itoa(i), To: "b", Kind: graph.EdgeMemberOf})
+	}
+	for i := range 12 {
+		edges = append(edges, &graph.Edge{From: "user" + strconv.Itoa(i), To: "b", Kind: graph.EdgeReferences})
+	}
+	store.AddBatch([]*graph.Node{{ID: "a", Kind: graph.KindFunction}, {ID: "b", Kind: graph.KindType}}, edges)
+	selected := maskedImpactReader{store, func(e *graph.Edge) bool { return e.From != "user0" }}
+	batch, err := readSeedEdges(t.Context(), selected, []string{"a", "b"}, 128)
+	if err != nil || !batch.Truncated || batch.Scanned > 128 || len(batch.Rows["b"]) != 8 {
+		t.Fatalf("quiet type: got %d uses, scanned=%d truncated=%v err=%v", len(batch.Rows["b"]), batch.Scanned, batch.Truncated, err)
+	}
+	for _, edge := range batch.Rows["b"] {
+		if edge.Kind != graph.EdgeReferences || edge.From == "user0" {
+			t.Fatalf("unexpected type user: %+v", edge)
+		}
+	}
 }
 
 type maskedImpactReader struct {

@@ -260,15 +260,20 @@ func TestAnalyzeImpact_FastPathSubMillisecond(t *testing.T) {
 }
 
 func TestAnalyzeImpactBusySeedLeavesRoomForQuietCaller(t *testing.T) {
-	g := &measuredImpactGraph{Graph: newFanInChain(5000)}
+	g := &measuredImpactGraph{Graph: newFanInChain(10_000)}
 	g.AddNode(&graph.Node{ID: "z-quiet", Name: "Quiet", Kind: graph.KindType})
 	g.AddNode(&graph.Node{ID: "z-caller", Name: "Check", Kind: graph.KindFunction, FilePath: "quiet_test.go"})
+	g.AddEdge(&graph.Edge{From: "types.rs", To: "z-quiet", Kind: graph.EdgeDefines})
+	for i := range 24 {
+		g.AddEdge(&graph.Edge{From: fmt.Sprintf("field-%d", i), To: "z-quiet", Kind: graph.EdgeMemberOf})
+	}
 	g.AddEdge(&graph.Edge{From: "z-caller", To: "z-quiet", Kind: graph.EdgeReferences, Confidence: 1})
 	got := AnalyzeImpactContext(t.Context(), g, []string{"sink", "z-quiet"}, nil, nil)
 	require.True(t, got.Truncated)
 	require.True(t, got.LowerBound)
-	require.LessOrEqual(t, g.scanned, 5000)
+	require.LessOrEqual(t, g.scanned, 10_000)
 	require.Contains(t, idSet(got.ByDepth[1]), "caller-0")
+	require.Contains(t, idSet(got.ByDepth[1]), "caller-1", "a late representative must not displace a lower ID")
 	require.Contains(t, idSet(got.ByDepth[1]), "z-caller")
 	require.Contains(t, got.TestFiles, "quiet_test.go")
 }
