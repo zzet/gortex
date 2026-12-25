@@ -442,7 +442,8 @@ type CheckoutCycle struct {
 	// row. The route is left exactly as the cycle found it.
 	Rescheduled bool
 	// YieldedTo names what a background cycle gave the build lane up to
-	// ("interactive_build"), or why it abandoned its build
+	// ("interactive_build", also after a commit flip that went past a lane kept
+	// for another checkout, keepLaneFor), or why it abandoned its build
 	// ("working_tree_moved": the checkout's working tree moved under it,
 	// checkout_motion.go): it was canceled before its commit point, nothing
 	// it began was published, and it is Rescheduled. Empty otherwise.

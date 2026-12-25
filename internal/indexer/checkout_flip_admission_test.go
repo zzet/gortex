@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -243,6 +244,80 @@ func TestBackgroundCommitFlipKeepsTheLaneForAWaitingEdit(t *testing.T) {
 	}
 }
 
+// A commit flip may take a lane that is kept for another checkout's finished
+// layer, but the working-tree build after it may not: that checkout's edits
+// would wait for the whole build. The flip leaves unless an edit waits here.
+func TestCommitFlipPastAKeptLaneBuildsNothingMore(t *testing.T) {
+	for _, editWaiting := range []bool{false, true} {
+		t.Run(fmt.Sprintf("edit waiting=%t", editWaiting), func(t *testing.T) {
+			f := newCoordinatorFixture(t)
+			gate := NewViewBuildGate()
+			gate.Open()
+			outcomes := make(chan CheckoutCycle, 1)
+			c := f.coordinator(t, CheckoutCoordinatorConfig{
+				Gate: gate, Debounce: time.Hour, debounceDemand: true,
+				cycleDone: func(out CheckoutCycle) { outcomes <- out },
+			})
+			c.mutationWaiting = func() bool { return editWaiting }
+			var built atomic.Bool
+			c.dirtyBarrier = func() { built.Store(true) }
+			var own *buildAttempt
+			c.cycleBarrier = func(ctx context.Context) { own = attemptFrom(ctx) }
+			another := gate.withAttempt(t.Context(), "poll", "another", nil)
+			var held func()
+			c.prewarm = func(_ context.Context, generations []int64) {
+				if len(generations) != 1 {
+					return
+				}
+				// A cycle whose import gave the lane back before does not keep it.
+				gate.letLaneGo(own)
+				release, err := acquireForEdit(t.Context(), gate)
+				if err != nil {
+					t.Errorf("the prewarm must not hold the build lane: %v", err)
+					return
+				}
+				held = release
+				gate.keepLaneFor(attemptFrom(another))
+			}
+			flipQueued := func(want int) {
+				t.Helper()
+				require.Eventually(t, func() bool { return gate.Stats().BackgroundQueued == want }, 10*time.Second, time.Millisecond)
+			}
+			done := make(chan struct{})
+			go func() { defer close(done); c.cycle(t.Context()) }()
+			flipQueued(1)
+			type grant struct {
+				release func()
+				built   bool
+				err     error
+			}
+			anotherFlip := make(chan grant, 1)
+			go func() {
+				release, err := gate.AcquireFlipForFamily(another, nil, nil, "")
+				anotherFlip <- grant{release, built.Load(), err}
+			}()
+			flipQueued(2)
+			held()
+			got := semanticMotionReceive(t, anotherFlip)
+			require.NoError(t, got.err)
+			require.Positive(t, f.route().CommitGenerationID, "the commit flip had to wait for the kept lane")
+			require.Equal(t, editWaiting, got.built, "working-tree layer built before the flip the lane was kept for")
+			got.release()
+			gate.letLaneGo(attemptFrom(another))
+			semanticMotionReceive(t, done)
+			out := semanticMotionReceive(t, outcomes)
+			require.NoError(t, out.Err)
+			require.Equal(t, !editWaiting, out.Rescheduled)
+			if !editWaiting {
+				require.Zero(t, f.route().DirtyGenerationID)
+				c.cycle(t.Context())
+				require.NoError(t, semanticMotionReceive(t, outcomes).Err)
+			}
+			require.Positive(t, f.route().DirtyGenerationID)
+		})
+	}
+}
+
 // A cycle granted through the starvation path completes one layer past waiting
 // builds. On a new worktree that is the commit layer, so under steady demand
 // the working-tree layer takes the next starved grant.
@@ -318,7 +393,7 @@ func TestStarvedCycleCompletesOneLayerPerGrant(t *testing.T) {
 // builds the working-tree layer on that same grant. While the lane is kept for
 // the cycle, that belongs to the turn it had. Without that it is a turn of its
 // own, or background work queued earlier would lose one to it.
-func TestBackgroundBuildAfterCommitFlipCountsAsATurn(t *testing.T) {
+func TestTurnOfABuildAfterACommitFlip(t *testing.T) {
 	for _, keptForAnother := range []bool{false, true} {
 		t.Run(fmt.Sprintf("kept for another=%t", keptForAnother), func(t *testing.T) {
 			testBuildAfterCommitFlip(t, keptForAnother)
