@@ -950,6 +950,28 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 		verdict = escalate(verdict, verdictWarn)
 	}
 
+	// A partial simulation already explains its own cuts, including any
+	// other step limits folded into the impact result.
+	if p.impact != nil && (p.step == nil || p.step.issues == 0) {
+		if p.impact.Truncated {
+			cause := "the graph read or traversal could not finish, or the result limit was reached"
+			if p.impact.SaveRunning {
+				cause = "a save was running during the lookup"
+			}
+			reasons = append(reasons, changeReason{
+				Family: "impact_incomplete", Severity: "warn", Confidence: 1,
+				Message: "Impact is a lower bound: " + cause + "; callers may be missing.",
+			})
+			verdict = escalate(verdict, verdictWarn)
+		}
+		if p.impact.Pending {
+			reasons = append(reasons, changeReason{
+				Family: "impact_pending", Severity: "info", Confidence: 1,
+				Message: "Relations of recent edits are still being resolved; check impact again shortly.",
+			})
+		}
+	}
+
 	if p.impact != nil && p.impact.UnverifiedParameterType {
 		reasons = append(reasons, changeReason{
 			Family:     "unverified_parameter_type",

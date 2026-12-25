@@ -47,31 +47,28 @@ func TestLookupBatchSharesScanAcrossTypeSeeds(t *testing.T) {
 	check(maxLookupEdges, true)
 }
 
-func keepAll(rows map[string][]*graph.Edge) map[string][]*graph.Edge { return rows }
-
-// hideFrom returns a filter that drops every edge leaving one of ids.
-func hideFrom(ids ...string) EdgeFilter {
-	hidden := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		hidden[id] = true
-	}
-	return func(rows map[string][]*graph.Edge) map[string][]*graph.Edge {
-		out := make(map[string][]*graph.Edge, len(rows))
-		for to, edges := range rows {
-			for _, edge := range edges {
-				if !hidden[edge.From] {
-					out[to] = append(out[to], edge)
-				}
-			}
-		}
-		return out
-	}
+type maskedImpactReader struct {
+	graph.Reader
+	keep func(*graph.Edge) bool
 }
 
-func TestLookupFilteredContextKeepingEveryEdgeMatchesLookupContext(t *testing.T) {
+func (r maskedImpactReader) ReadImpactEdges(ctx context.Context, ids []string, q graph.ImpactEdgeQuery) (graph.ImpactEdgeBatch, error) {
+	q.WithMeta = true
+	return graph.ReadImpactEdges(ctx, r.Reader, ids, q.WithVisibility(func(ctx context.Context, rows []*graph.Edge) ([]*graph.Edge, error) {
+		out := rows[:0]
+		for _, edge := range rows {
+			if r.keep(edge) {
+				out = append(out, edge)
+			}
+		}
+		return out, ctx.Err()
+	}))
+}
+
+func TestLookupSelectedContextKeepingEveryEdgeMatchesLookupContext(t *testing.T) {
 	g, ids := newCallChain(t, 5)
 	want1, want2, want3, wantHit, wantStatus := LookupContext(t.Context(), g, ids[4])
-	d1, d2, d3, hit, status := LookupFilteredContext(t.Context(), g, ids[4], keepAll)
+	d1, d2, d3, hit, status := LookupSelectedContext(t.Context(), g, []string{ids[4]}, g)
 	if hit != wantHit || status.Incomplete() || wantStatus.Incomplete() {
 		t.Fatalf("hit=%v status=%+v, want hit=%v status=%+v", hit, status, wantHit, wantStatus)
 	}
@@ -82,10 +79,11 @@ func TestLookupFilteredContextKeepingEveryEdgeMatchesLookupContext(t *testing.T)
 	}
 }
 
-func TestLookupFilteredContextStopsAtHiddenEdges(t *testing.T) {
+func TestLookupSelectedContextStopsAtHiddenEdges(t *testing.T) {
 	g, ids := newCallChain(t, 5)
 	// fn-2 -> fn-3 is hidden, so nothing past fn-3 reaches the seed.
-	d1, d2, d3, hit, status := LookupFilteredContext(t.Context(), g, ids[4], hideFrom(ids[2]))
+	selected := maskedImpactReader{g, func(e *graph.Edge) bool { return e.From != ids[2] }}
+	d1, d2, d3, hit, status := LookupSelectedContext(t.Context(), g, []string{ids[4]}, selected)
 	if !hit || status.Incomplete() {
 		t.Fatalf("hit=%v status=%+v, want an exact hit", hit, status)
 	}
@@ -99,7 +97,7 @@ func TestLookupFilteredContextStopsAtHiddenEdges(t *testing.T) {
 
 // A published record was built over every edge, hidden ones included, so a
 // filtered lookup recomputes even when a current record is stamped.
-func TestLookupFilteredContextNeverReadsAPublishedRecord(t *testing.T) {
+func TestLookupSelectedContextNeverReadsAPublishedRecord(t *testing.T) {
 	g, ids := newCallChain(t, 3)
 	seed := g.GetNode(ids[2])
 	if seed == nil {
@@ -119,7 +117,7 @@ func TestLookupFilteredContextNeverReadsAPublishedRecord(t *testing.T) {
 	if !hit || len(cached1)+len(cached2) != 0 {
 		t.Fatalf("control: LookupContext d1=%v d2=%v hit=%v, want the published empty record", cached1, cached2, hit)
 	}
-	d1, d2, _, hit, status := LookupFilteredContext(t.Context(), g, ids[2], keepAll)
+	d1, d2, _, hit, status := LookupSelectedContext(t.Context(), g, []string{ids[2]}, g)
 	if !hit || status.Incomplete() {
 		t.Fatalf("hit=%v status=%+v, want an exact hit", hit, status)
 	}
@@ -131,7 +129,7 @@ func TestLookupFilteredContextNeverReadsAPublishedRecord(t *testing.T) {
 	}
 }
 
-func TestLookupFilteredContextRequiresVisibleTypeAndOwnership(t *testing.T) {
+func TestLookupSelectedContextRequiresVisibleTypeAndOwnership(t *testing.T) {
 	store := openSeedAndCaller(t)
 	store.AddBatch([]*graph.Node{
 		{ID: "T", Name: "T", Kind: graph.KindType, FilePath: "type.go"},
@@ -149,18 +147,8 @@ func TestLookupFilteredContextRequiresVisibleTypeAndOwnership(t *testing.T) {
 	}
 
 	for _, hide := range []string{"type", "owner"} {
-		keep := func(rows map[string][]*graph.Edge) map[string][]*graph.Edge {
-			out := make(map[string][]*graph.Edge)
-			for id, edges := range rows {
-				for _, e := range edges {
-					if e.Meta["hide"] != hide {
-						out[id] = append(out[id], e)
-					}
-				}
-			}
-			return out
-		}
-		d1, d2, d3, hit, status := LookupFilteredContext(t.Context(), store, "T", keep)
+		selected := maskedImpactReader{store, func(e *graph.Edge) bool { return e.Meta["hide"] != hide }}
+		d1, d2, d3, hit, status := LookupSelectedContext(t.Context(), store, []string{"T"}, selected)
 		if !hit || status.Incomplete() || len(d1)+len(d2)+len(d3) != 0 {
 			t.Fatalf("hidden %s gave d1=%v d2=%v d3=%v hit=%v status=%+v", hide, d1, d2, d3, hit, status)
 		}
@@ -196,7 +184,7 @@ func TestBuildIndexImpactBindingsCannotDisplaceDependents(t *testing.T) {
 // The edge budget is charged for every row read, visible or not: hidden rows
 // that exhaust it end the traversal as a lower bound instead of letting it
 // read further.
-func TestLookupFilteredContextChargesHiddenRowsToTheBudget(t *testing.T) {
+func TestLookupSelectedContextChargesHiddenRowsToTheBudget(t *testing.T) {
 	g := graph.New()
 	nodes := []*graph.Node{
 		{ID: "seed", Name: "seed", Kind: graph.KindFunction},
@@ -207,16 +195,15 @@ func TestLookupFilteredContextChargesHiddenRowsToTheBudget(t *testing.T) {
 		{From: "caller", To: "seed", Kind: graph.EdgeCalls, Confidence: 1},
 		{From: "outer", To: "caller", Kind: graph.EdgeCalls, Confidence: 1},
 	}
-	hidden := make([]string, 0, maxLookupEdges-1)
 	for i := range maxLookupEdges - 1 {
 		id := "hidden-" + iToA(i)
-		hidden = append(hidden, id)
 		nodes = append(nodes, &graph.Node{ID: id, Name: id, Kind: graph.KindFunction})
 		edges = append(edges, &graph.Edge{From: id, To: "seed", Kind: graph.EdgeCalls, Confidence: 1})
 	}
 	g.AddBatch(nodes, edges)
 
-	d1, d2, d3, hit, status := LookupFilteredContext(t.Context(), g, "seed", hideFrom(hidden...))
+	selected := maskedImpactReader{g, func(e *graph.Edge) bool { return e.From == "caller" || e.From == "outer" }}
+	d1, d2, d3, hit, status := LookupSelectedContext(t.Context(), g, []string{"seed"}, selected)
 	if !hit {
 		t.Fatal("expected a bounded hit")
 	}

@@ -436,8 +436,8 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 	hydrateImpactTiers(ctx, g, result, [3][]reach.Entry{}, status)
 }
 
-// A filtered reader can coordinate with its store without exposing base edges.
-// A plain miss (including an overlay) falls back to the reader's own live walk.
+// Only the base store can use published records: filters hide some of their
+// edges and overlays add or replace edges, so both walk the selected view.
 type impactReachReader interface {
 	ImpactReachContext(ctx context.Context, seedIDs []string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status)
 }

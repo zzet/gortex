@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -160,8 +161,6 @@ func TestChangeContractRustBatchDuringPublication(t *testing.T) {
 		store := newImpactReachStore(t)
 		srv := NewServer(query.NewEngine(store), store, nil, nil, zap.NewNop(), nil)
 		installContractCoreKindTestRuntime(t, srv)
-		srv.guardRules = []config.GuardRule{{Kind: "co-change", Source: "repo/src/policy.rs", Target: "repo/tests.rs", Severity: "error", Message: "tests required"}}
-
 		ids := make([]string, 39)
 		nodes := make([]*graph.Node, len(ids))
 		edges := make([]*graph.Edge, len(ids))
@@ -187,6 +186,10 @@ func TestChangeContractRustBatchDuringPublication(t *testing.T) {
 		require.Equal(t, float64(3), env.Blast["total_affected"], "shared callers counted once; masked callers excluded")
 		require.Equal(t, true, env.Blast["pending"])
 		require.Equal(t, true, env.Blast["lower_bound"])
+		require.Equal(t, verdictAllow, env.Verdict)
+		require.Len(t, env.Reasons, 1)
+		require.Equal(t, "impact_pending", env.Reasons[0].Family)
+		require.Equal(t, "info", env.Reasons[0].Severity)
 
 		defer reach.BeginRepoTopologyMutation(store, "repo")(false, nil)
 		for _, tc := range []struct {
@@ -208,9 +211,18 @@ func TestChangeContractRustBatchDuringPublication(t *testing.T) {
 			require.Equal(t, true, got.Blast["lower_bound"])
 			require.Equal(t, true, got.Blast["pending"])
 			require.Equal(t, string(analysis.RiskMedium), got.Blast["risk"])
-			require.Equal(t, verdictRefuse, got.Verdict)
-			require.Contains(t, toolResultText(res), "tests required")
+			require.Equal(t, verdictWarn, got.Verdict)
+			require.True(t, slices.ContainsFunc(got.Reasons, func(r changeReason) bool {
+				return r.Family == "impact_incomplete" && r.Severity == "warn" && strings.Contains(r.Message, "save")
+			}), "missing save warning: %+v", got.Reasons)
 		}
+
+		srv.guardRules = []config.GuardRule{{Kind: "co-change", Source: "repo/src/policy.rs", Target: "repo/tests.rs", Severity: "error", Message: "tests required"}}
+		guarded := contractEnvelope(t, srv, args)
+		require.Equal(t, verdictRefuse, guarded.Verdict)
+		require.True(t, slices.ContainsFunc(guarded.Reasons, func(r changeReason) bool {
+			return r.Severity == "error" && r.Message == "tests required"
+		}))
 	})
 }
 
