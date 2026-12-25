@@ -93,8 +93,8 @@ type daemonState struct {
 	// record so out-of-band readers (`gortex repos`) can find the same store
 	// instead of assuming the platform default.
 	backendPath string
-	// migratedStore is scoped to this open/boot, not persisted. A migration
-	// gets one complete re-index/enrichment boot before VACUUM is reconsidered.
+	// migratedStore defers full VACUUM for this boot only. Incremental
+	// reclamation can still run after warmup.
 	migratedStore bool
 }
 

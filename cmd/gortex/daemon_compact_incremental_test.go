@@ -214,11 +214,20 @@ func TestMaybeCompactStore_IncrementalAndLegacyPaths(t *testing.T) {
 		}
 	})
 
+	t.Run("migration boot reclaims incrementally and keeps interrupted work pending", func(t *testing.T) {
+		stub := newIncrementalStub(t, 100*mib,
+			sliceResult{reclaimed: 4 * mib, afterFree: 96 * mib},
+			sliceResult{err: store_sqlite.ErrMaintenanceBusy},
+		)
+		gate := &daemonCompactionGate{}
+		maybeCompactStoreWithGateContext(t.Context(), gate, stub, true, nil)
+		if stub.free != 96*mib || stub.compacts != 0 || !gate.pendingReclaim.Load() {
+			t.Fatalf("free=%d compacts=%d pending=%v, want 96 MiB, no full VACUUM and a retry", stub.free, stub.compacts, gate.pendingReclaim.Load())
+		}
+	})
+
 	t.Run("guards", func(t *testing.T) {
 		stub := newIncrementalStub(t, 100*mib, sliceResult{reclaimed: 4 * mib, afterFree: 10 * mib})
-		if maybeCompactStoreWithMoreWorkContext(t.Context(), stub, true, nil); stub.sliceCalls != 0 {
-			t.Fatal("a migrated boot must not reclaim")
-		}
 		stub.path = ""
 		if _, more := maybeIncrementalReclaimStoreContext(t.Context(), stub, nil); more || stub.sliceCalls != 0 {
 			t.Fatal("a pathless store must not reclaim")
@@ -230,6 +239,9 @@ func TestMaybeCompactStore_IncrementalAndLegacyPaths(t *testing.T) {
 		}
 		stub.mode = autoVacuumIncremental
 		t.Setenv("GORTEX_SKIP_STORE_COMPACT", "1")
+		if more := maybeCompactStoreWithMoreWorkContext(t.Context(), stub, true, nil); more || stub.sliceCalls != 0 {
+			t.Fatal("GORTEX_SKIP_STORE_COMPACT=1 must disable reclamation on migration boots")
+		}
 		if _, more := maybeIncrementalReclaimStoreContext(t.Context(), stub, nil); more || stub.sliceCalls != 0 {
 			t.Fatal("GORTEX_SKIP_STORE_COMPACT=1 must disable reclamation")
 		}
