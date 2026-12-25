@@ -235,6 +235,45 @@ func TestSteadyWriterDoesNotStallALargeImport(t *testing.T) {
 	log.requireBounded(t, 2*time.Second)
 }
 
+// stopUnheldBuild waits in a build until it is interrupted. Only a pass over the
+// changed files is held until it is published (holdByteMutation), a full rebuild
+// is not, so the hold of this one is lifted first.
+func stopUnheldBuild(a *byteMutationAttempt) {
+	a.mu.Lock()
+	a.held = false
+	a.yieldLocked()
+	a.mu.Unlock()
+	<-a.ctx.Done()
+}
+
+// A pass that has begun ends even past the limit, and the refresh completes on it.
+func TestByteTurnPublishesAPassThatRunsPastTheLimit(t *testing.T) {
+	shortenByteTurns(t, 100*time.Millisecond, 200*time.Millisecond)
+	f, c, l, log := newByteTurnFixture(t, nil)
+	overran := false
+	c.dirtyBarrier = func() {
+		c.byteMu.Lock()
+		a := c.byteAttempt
+		c.byteMu.Unlock()
+		if a != nil && a.turn && !overran {
+			overran = true
+			time.Sleep(2 * byteTurnLimit)
+			if err := a.ctx.Err(); err != nil {
+				t.Errorf("the pass was interrupted: %v", err)
+			}
+		}
+	}
+	w := startSteadyWriters(t, f, l, 4, func(writer int) string { return fmt.Sprintf("steady%d.go", writer) })
+	ticket := editOnce(t, f, l, "earlier.go", "package fixture\nfunc Earlier() {}\n")
+	awaitRefreshed(t, ticket, 15*time.Second, "the refresh never completed")
+	w.stop()
+	log.requireBounded(t, 2*time.Second)
+	turns := log.turns()
+	require.NotEmpty(t, turns)
+	require.False(t, turns[0].lost)
+	require.Greater(t, turns[0].end.Sub(turns[0].start), byteTurnLimit)
+}
+
 // A step that does not fit into a turn is interrupted at the limit, the steps
 // get smaller until one does, and an interrupted step costs none of the earlier
 // ones: each finished step stands on the one before it.
@@ -258,7 +297,7 @@ func TestByteTurnShrinksAStepThatDoesNotFit(t *testing.T) {
 		c.byteMu.Unlock()
 		if a != nil && a.turn && a.files > 2 && tooLong > 0 {
 			tooLong--
-			<-a.ctx.Done()
+			stopUnheldBuild(a)
 		}
 	}
 	for i := range 6 {
@@ -296,7 +335,7 @@ func TestByteTurnReportsAStepThatNeverFits(t *testing.T) {
 		a := c.byteAttempt
 		c.byteMu.Unlock()
 		if a != nil {
-			<-a.ctx.Done()
+			stopUnheldBuild(a)
 		}
 	}
 	startSteadyWriters(t, f, l, 1, func(int) string { return "steady.go" })
