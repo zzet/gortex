@@ -369,9 +369,11 @@ separate and ignores the posture):
   the daemon on each call.
 - **Its repository is ready.** While it is loading or could not be loaded,
   native reads and searches are allowed.
-- **The session has Gortex's MCP tools.** If the daemon reports no agent MCP
-  session for the workspace, and the hook has not seen a Gortex tool call from
-  this session, the hook allows the call and says so once per session.
+- **An agent is connected to Gortex for this workspace.** If the daemon reports
+  no agent MCP session for the workspace, and the hook has not seen a Gortex
+  tool call from this session, the hook allows the call and says so once per
+  session. Another session in the same workspace counts, so `deny` can still
+  block a session that has no Gortex tools itself.
 
 If the daemon is reachable but does not answer in time, or it tracks the file
 but has not indexed it yet, `Read` gets advice in `additionalContext` with no
