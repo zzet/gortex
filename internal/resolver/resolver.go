@@ -587,6 +587,10 @@ type Resolver struct {
 	// remaining generation-local; clearLookupCache tears it down on every page
 	// and interleaving resolver mutation boundary.
 	missingNodeByID map[string]struct{}
+	// targetMarks holds declarationMarks by file, for the targets that references
+	// remember. The workers of a pass fill it.
+	targetMarksMu sync.Mutex
+	targetMarks   map[string]map[string]string
 
 	nodesByName     map[string][]*graph.Node
 	nodesByQualName map[string][]*graph.Node
@@ -2326,9 +2330,10 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 								crossRepo:  clone.CrossRepo,
 								confidence: clone.Confidence,
 								origin:     clone.Origin,
+								tier:       clone.Tier,
 								meta:       clone.Meta,
 
-								restubRoundTrip: rustCallFollowed(graph.HasRestubProvenance(e), clone),
+								restubRoundTrip: linkedByMemory(clone, graph.HasRestubProvenance(e), len(graph.FormerTargets(e)) > 0),
 							}
 							if clone.CrossRepo && clone.Meta["go_import"] != nil {
 								job.moduleLabel, job.hasModuleLabel = clone.ConfidenceLabel, true
@@ -2429,6 +2434,9 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 						j.edge.Meta = j.meta
 						if j.hasModuleLabel {
 							j.edge.ConfidenceLabel = j.moduleLabel
+						}
+						if j.restubRoundTrip {
+							j.edge.Tier = j.tier
 						}
 						if graph.IsUnresolvedTarget(j.oldTo) && !graph.IsUnresolvedTarget(j.newTo) {
 							reindexConversions++
@@ -3741,6 +3749,7 @@ func (r *Resolver) clearLookupCache() {
 	r.nodesByRepoName = nil
 	r.nodesByExternLanguageName = nil
 	r.clearNamesMiss()
+	r.clearTargetMarks()
 	r.clearImportEvidence()
 	r.csharpNSMu.Lock()
 	r.csharpNSByFile = nil
@@ -4871,7 +4880,7 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 		}
 		oldKind := edge.Kind
 		attempted++
-		parked := graph.HasRestubProvenance(edge)
+		stashed, former := graph.HasRestubProvenance(edge), len(graph.FormerTargets(edge)) > 0
 		oldTo, changed := r.resolveEdge(edge, stats)
 		if !changed {
 			return
@@ -4886,7 +4895,7 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 			confidence: edge.Confidence,
 			origin:     edge.Origin,
 
-			restubRoundTrip: rustCallFollowed(parked, edge),
+			restubRoundTrip: linkedByMemory(edge, stashed, former),
 		})
 	}
 	pageEdges := append([]*graph.Edge(nil), detached...)
@@ -5445,8 +5454,9 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 			oldKind := edge.Kind
 			attempted++
 			stashed, prevTo := restubStash(edge)
+			former := len(graph.FormerTargets(edge)) > 0
 			oldTo, changed := r.resolveEdge(edge, stats)
-			followed := rustCallFollowed(stashed, edge)
+			followed := linkedByMemory(edge, stashed, former)
 			// Restore the provenance the restub stashed when the stub rebound
 			// to the same target it had before the re-parse.
 			restored := graph.RestoreRestubProvenance(edge)
@@ -5531,6 +5541,7 @@ type reindexJob struct {
 	crossRepo     bool
 	confidence    float64
 	origin        string
+	tier          string
 	meta          map[string]any
 	// moduleLabel carries the label a cross-repository Go module binding
 	// sets (bindGoModuleEdge), which the other provenance fields don't.
@@ -5699,6 +5710,7 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 	}
 
 	switch {
+	case r.linkFormerTarget(e, stats):
 	case r.followParkedRustCall(e, stats):
 	case r.tryResolvePreservedGoSelector(e, target, stats):
 		// A proven same-module selector restored from restub metadata re-enters

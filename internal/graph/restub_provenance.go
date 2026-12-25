@@ -1,6 +1,9 @@
 package graph
 
-import "maps"
+import (
+	"maps"
+	"strings"
+)
 
 // Restub provenance handoff.
 //
@@ -19,12 +22,20 @@ import "maps"
 // tier), and always drops the transient keys. The restub pass (indexer) and the
 // incoming-resolve pass (resolver) live in different packages, so this handoff
 // rides the edge Meta between them.
+//
+// The restub keys end with that pass. Who finds them takes the edge for one that no pass
+// has decided: a mutation receipt leaves its file out of the files to resolve, and the
+// next restore would hand an old tier to a link made since. metaFormerTarget, which may
+// stay for longer, says nothing about the present state of the edge, and only a pass
+// that links an open edge reads it (FormerTargets).
 const (
 	metaRestubPrevTo     = "restub_prev_to"
 	metaRestubPrevOrigin = "restub_prev_origin"
 	metaRestubPrevTier   = "restub_prev_tier"
 	metaRestubPrevConf   = "restub_prev_conf"
 	metaRestubConfined   = "restub_confined"
+	metaRestubMark       = "restub_mark"
+	metaFormerTarget     = "former_target"
 	metaParkedPrevTo     = "parked_prev_to"
 )
 
@@ -43,7 +54,88 @@ func StashRestubProvenance(e *Edge) {
 	e.Meta[metaRestubPrevOrigin] = e.Origin
 	e.Meta[metaRestubPrevTier] = e.Tier
 	e.Meta[metaRestubPrevConf] = e.Confidence
+	delete(e.Meta, metaRestubMark)
 	e.Origin, e.Tier, e.Confidence = "", "", 0
+}
+
+// MarkRestub notes on a parked e a checksum of what its target was like, which goes away
+// with this save. With the note, e remembers the link after the pass that looks at it
+// next, whether that leaves it open or links it elsewhere: until the target is back, a
+// later save parks it again, or its own file is read again.
+//
+// file is that of the target that goes now. A link that e had before that one stays in
+// its memory only if it led to the same file: a type gets back the name that it had. No
+// import tells the two apart then. Between files it does, or a rule for names.
+func MarkRestub(e *Edge, mark, file string) {
+	if !HasRestubProvenance(e) {
+		return
+	}
+	if older := FormerTargets(e); len(older) > 0 && !strings.HasPrefix(older[0].ID, file+"::") {
+		delete(e.Meta, metaFormerTarget)
+	}
+	if mark != "" {
+		e.Meta[metaRestubMark] = mark
+	}
+}
+
+// FormerTarget is a link that an edge had until a save took its target away.
+type FormerTarget struct {
+	ID, Mark, Origin, Tier string
+	Confidence             float64
+	Confined               bool // see ConfineRestub
+}
+
+// FormerTargets returns the links that e remembers, the latest first: the one that a
+// save has just taken from it, and one from before.
+func FormerTargets(e *Edge) []FormerTarget {
+	if e == nil || e.Meta == nil {
+		return nil
+	}
+	var links []FormerTarget
+	if mark, _ := e.Meta[metaRestubMark].(string); mark != "" {
+		link := FormerTarget{Mark: mark, Confined: RestubConfined(e)}
+		link.ID, _ = e.Meta[metaRestubPrevTo].(string)
+		link.Origin, _ = e.Meta[metaRestubPrevOrigin].(string)
+		link.Tier, _ = e.Meta[metaRestubPrevTier].(string)
+		link.Confidence, _ = e.Meta[metaRestubPrevConf].(float64)
+		links = append(links, link)
+	}
+	if kept, ok := e.Meta[metaFormerTarget].(map[string]any); ok {
+		link := FormerTarget{Confined: kept["confined"] == true}
+		link.ID, _ = kept["to"].(string)
+		link.Mark, _ = kept["mark"].(string)
+		link.Origin, _ = kept["origin"].(string)
+		link.Tier, _ = kept["tier"].(string)
+		link.Confidence, _ = kept["confidence"].(float64)
+		links = append(links, link)
+	}
+	return links
+}
+
+// RegainTarget gives e a link back that it remembers, as it was, and drops the memory,
+// also of another link that a guard has refused in the meantime.
+func RegainTarget(e *Edge, link FormerTarget) {
+	e.To, e.Origin, e.Tier, e.Confidence = link.ID, link.Origin, link.Tier, link.Confidence
+	dropRestubStash(e)
+	delete(e.Meta, metaFormerTarget)
+	delete(e.Meta, "guard_reverted")
+}
+
+// dropRestubStash ends the save that parked e. If its target is gone, e remembers it
+// under metaFormerTarget from now on.
+func dropRestubStash(e *Edge) {
+	if e.Meta[metaRestubMark] != nil {
+		if link := FormerTargets(e)[0]; link.ID != e.To {
+			e.Meta[metaFormerTarget] = map[string]any{"to": link.ID, "mark": link.Mark, "origin": link.Origin,
+				"tier": link.Tier, "confidence": link.Confidence, "confined": link.Confined}
+		}
+	}
+	delete(e.Meta, metaRestubPrevTo)
+	delete(e.Meta, metaRestubPrevOrigin)
+	delete(e.Meta, metaRestubPrevTier)
+	delete(e.Meta, metaRestubPrevConf)
+	delete(e.Meta, metaRestubConfined)
+	delete(e.Meta, metaRestubMark)
 }
 
 // RestoreRestubProvenance re-applies stashed provenance to e when e is now
@@ -86,11 +178,7 @@ func RestoreRestubProvenance(e *Edge) bool {
 			restored = true
 		}
 	}
-	delete(e.Meta, metaRestubPrevTo)
-	delete(e.Meta, metaRestubPrevOrigin)
-	delete(e.Meta, metaRestubPrevTier)
-	delete(e.Meta, metaRestubPrevConf)
-	delete(e.Meta, metaRestubConfined)
+	dropRestubStash(e)
 	return restored
 }
 
@@ -106,6 +194,7 @@ func FollowRestubProvenance(e *Edge) {
 	}
 	e.Meta[metaRestubPrevTo] = e.To
 	RestoreRestubProvenance(e)
+	delete(e.Meta, metaFormerTarget)
 }
 
 // ConfineRestub notes on a parked e that it may only go back to its remembered target,
@@ -241,6 +330,7 @@ func ClearReplacedTarget(e *Edge) {
 	for _, key := range []string{
 		ReplacedTargetMeta, metaReplacedStub, metaReplacedCrossRepo, metaReplacedLabel,
 		metaRestubPrevTo, metaRestubPrevOrigin, metaRestubPrevTier, metaRestubPrevConf,
+		metaRestubConfined, metaRestubMark, metaFormerTarget,
 	} {
 		delete(e.Meta, key)
 	}

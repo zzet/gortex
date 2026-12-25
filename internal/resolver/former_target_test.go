@@ -1,0 +1,134 @@
+package resolver
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
+)
+
+// A reference whose target went away goes back to it with the origin that the link
+// had, before the rules for a name could choose, if it is still the same declaration.
+func TestReferenceGoesBackToItsTarget(t *testing.T) {
+	const area, calls = "app/lib/area.rb", "app/lib/calls.rb"
+	method := func(id, sign string) *graph.Node {
+		return &graph.Node{ID: area + "::" + id, Kind: graph.KindMethod, Name: "width", FilePath: area, Language: "ruby", RepoPrefix: "app",
+			Meta: map[string]any{"receiver": "Area", "signature": sign}}
+	}
+	param := func(typ string) *graph.Node {
+		return &graph.Node{ID: area + "::Area.width#param:a@0", Kind: graph.KindParam, Name: "a", FilePath: area, Language: "ruby", RepoPrefix: "app", Meta: map[string]any{"type": typ}}
+	}
+	inModule := func(n *graph.Node) *graph.Node {
+		n.Meta["scope_mod"] = "inner"
+		return n
+	}
+	own := func() []*graph.Node { return []*graph.Node{method("Area.width", "def width(a)"), param("int")} }
+	other := method("Wall.width", "def width(a)")
+	for _, tc := range []struct {
+		name string
+		now  []*graph.Node
+		back bool
+	}{
+		{"the same", own(), true},
+		{"another signature", []*graph.Node{method("Area.width", "def width(a, b)"), param("int")}, false},
+		{"another type of its parameter", []*graph.Node{method("Area.width", "def width(a)"), param("string")}, false},
+		{"beside another one of the name", append(own(), method("Area.width_L9", "def width(a)")), false},
+		{"in another module", []*graph.Node{inModule(method("Area.width", "def width(a)")), param("int")}, false},
+		{"the second of two, now the first", []*graph.Node{method("Area.width", "def width(b)"), param("int")}, false},
+		{"gone", []*graph.Node{other}, false},
+	} {
+		for _, passes := range []int{1, 2} { // the first may look at the call while its target is away
+			g := graph.New()
+			g.AddNode(&graph.Node{ID: calls + "::run", Kind: graph.KindMethod, Name: "run", FilePath: calls, Language: "ruby", RepoPrefix: "app"})
+			call := &graph.Edge{From: calls + "::run", To: area + "::Area.width", Kind: graph.EdgeCalls, FilePath: calls, Line: 3, Origin: graph.OriginTextMatched, Confidence: 0.4}
+			graph.StashRestubProvenance(call)
+			NewTargetMarks(own()).Note(call, own()[0])
+			call.To = graph.UnresolvedMarker + "width"
+			for pass := range passes {
+				if pass == passes-1 {
+					g.AddBatch(tc.now, nil)
+				}
+				r := New(g)
+				back := r.linkFormerTarget(call, &ResolveStats{})
+				require.Equal(t, tc.back && pass == passes-1, back, "%s, pass %d", tc.name, pass)
+				if !back {
+					graph.RestoreRestubProvenance(call) // as after each try
+					require.Equal(t, area+"::Area.width", graph.FormerTargets(call)[0].ID)
+					require.False(t, graph.HasRestubProvenance(call))
+				}
+			}
+			if tc.back {
+				require.Equal(t, area+"::Area.width", call.To)
+				require.Equal(t, graph.OriginTextMatched, call.Origin)
+				require.InDelta(t, 0.4, call.Confidence, 0)
+				require.Empty(t, call.Meta)
+			}
+		}
+	}
+}
+
+// A reference that a rule has linked elsewhere while its target was away goes back when
+// that target goes away in turn, as with a type that has another name for a while.
+func TestReferenceRemembersTheTargetBefore(t *testing.T) {
+	const area, calls = "app/lib/area.rb", "app/lib/calls.rb"
+	method := func(owner string) *graph.Node {
+		return &graph.Node{ID: area + "::" + owner + ".width", Kind: graph.KindMethod, Name: "width", FilePath: area, Language: "ruby", RepoPrefix: "app"}
+	}
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: calls + "::run", Kind: graph.KindMethod, Name: "run", FilePath: calls, Language: "ruby", RepoPrefix: "app"})
+	call := &graph.Edge{From: calls + "::run", Kind: graph.EdgeCalls, FilePath: calls, Line: 3}
+	save := func(from, to string) {
+		call.To = method(from).ID
+		graph.StashRestubProvenance(call)
+		NewTargetMarks([]*graph.Node{method(from)}).Note(call, method(from))
+		call.To = graph.UnresolvedMarker + "width"
+		g.EvictFile(area)
+		g.AddNode(method(to))
+	}
+	call.Origin = graph.OriginTextMatched
+	for _, name := range []string{"Wall", "Side"} {
+		save("Area", name)
+		require.False(t, New(g).linkFormerTarget(call, &ResolveStats{}))
+		call.To, call.Origin = method(name).ID, graph.OriginASTResolved // by its name
+		graph.RestoreRestubProvenance(call)
+		require.Equal(t, area+"::Area.width", graph.FormerTargets(call)[0].ID)
+		save(name, "Area")
+		require.True(t, New(g).linkFormerTarget(call, &ResolveStats{}))
+		require.Equal(t, area+"::Area.width", call.To)
+		require.Equal(t, graph.OriginTextMatched, call.Origin)
+		require.Empty(t, call.Meta)
+	}
+}
+
+// A reference that belongs elsewhere by now does not go back to the first file when its
+// present target is away for a moment, though that file declares its name again.
+func TestReferenceForgetsATargetInAnotherFile(t *testing.T) {
+	const calls = "app/lib/calls.rb"
+	method := func(file string) *graph.Node {
+		return &graph.Node{ID: file + "::Area.width", Kind: graph.KindMethod, Name: "width", FilePath: file, Language: "ruby", RepoPrefix: "app"}
+	}
+	first, second := method("app/lib/first.rb"), method("app/lib/second.rb")
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: calls + "::run", Kind: graph.KindMethod, Name: "run", FilePath: calls, Language: "ruby", RepoPrefix: "app"})
+	g.AddNode(first)
+	call := &graph.Edge{From: calls + "::run", Kind: graph.EdgeCalls, FilePath: calls, Line: 3}
+	away := func(n *graph.Node) {
+		call.To = n.ID
+		graph.StashRestubProvenance(call)
+		NewTargetMarks([]*graph.Node{n}).Note(call, n)
+		call.To = graph.UnresolvedMarker + "width"
+		g.EvictFile(n.FilePath)
+	}
+	away(first)
+	g.AddNode(second)
+	call.To = second.ID
+	graph.RestoreRestubProvenance(call)
+	g.AddNode(first)
+	away(second)
+	require.False(t, New(g).linkFormerTarget(call, &ResolveStats{}))
+	graph.RestoreRestubProvenance(call)
+	g.AddNode(second)
+	require.True(t, New(g).linkFormerTarget(call, &ResolveStats{}))
+	require.Equal(t, second.ID, call.To)
+}
