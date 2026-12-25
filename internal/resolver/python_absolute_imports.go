@@ -26,6 +26,15 @@ func isPythonSourcePath(path string) bool {
 	return strings.HasSuffix(path, ".py") || strings.HasSuffix(path, ".pyi")
 }
 
+// pythonModuleKey names the module a Python file belongs to: a stub
+// (state.pyi) and its implementation (state.py) are one module.
+func pythonModuleKey(path string) string {
+	if stem, ok := strings.CutSuffix(path, ".pyi"); ok {
+		return stem
+	}
+	return strings.TrimSuffix(path, ".py")
+}
+
 // pythonObjectReceiverCall reports whether e is a Python attribute call the
 // extractor marked as made on an object rather than a module
 // (py_object_receiver). Such a call can only reach a method, or a callable

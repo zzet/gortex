@@ -769,6 +769,11 @@ type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
 	storeBinding, refContext                          string
 	rustParentGlob                                    bool
+	// receiverSelf separates a Python self./cls. call from a call typed
+	// by an annotation of the same name in the same caller: the resolver
+	// binds the first to the caller's own file and may leave the second
+	// unresolved, so they must not share a reused binding.
+	receiverSelf bool
 }
 
 func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
@@ -780,6 +785,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
+		receiverSelf:     e.Meta["receiver_self"] == true,
 	}
 }
 
@@ -795,6 +801,9 @@ func (q bindingQualifier) reuseKey() string {
 	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
+	}
+	if q.receiverSelf {
+		key = append(key, 's')
 	}
 	return string(key)
 }
