@@ -14,6 +14,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/search"
+	"github.com/zzet/gortex/internal/semantic"
 )
 
 // A function passed straight to a call is referenced by a promoted read, and
@@ -109,15 +110,19 @@ func TestSaveLinksNoFieldUseToAMethodOfTheSameName(t *testing.T) {
 			"func Good(res *http.Response) bool {\n\treturn res.StatusCode < 300\n}\n\n" +
 			"func Keep() {\n\tfn := sub.Shared\n\tfn()\n}\n"
 		field  = "ext::go:net/http::Response.StatusCode"
-		method = "limit.go::Limit.StatusCode"
-		shared = "sub/sub.go::Shared"
+		method = "repo/limit.go::Limit.StatusCode"
+		shared = "repo/sub/sub.go::Shared"
 	)
-	for door, save := range map[string]func(idx *Indexer, path string) error{
-		"reindex_paths": func(idx *Indexer, path string) error {
-			_, err := idx.IncrementalReindexPaths(filepath.Dir(path), []string{path})
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0") // check the types of a project this small too
+	for door, save := range map[string]func(mi *MultiIndexer, path string) error{
+		"reindex_repo": func(mi *MultiIndexer, path string) error {
+			_, err := mi.IncrementalReindexRepo("repo", []string{path})
 			return err
 		},
-		"index_file": func(idx *Indexer, path string) error { return idx.IndexFile(path) },
+		"reindex_paths": func(mi *MultiIndexer, path string) error {
+			_, err := mi.GetIndexer("repo").IncrementalReindexPaths(filepath.Dir(path), []string{path})
+			return err
+		},
 	} {
 		t.Run(door, func(t *testing.T) {
 			root := t.TempDir()
@@ -126,10 +131,7 @@ func TestSaveLinksNoFieldUseToAMethodOfTheSameName(t *testing.T) {
 			writeFile(t, filepath.Join(root, "limit.go"), "package p\n\ntype Limit struct{}\n\nfunc (Limit) StatusCode() int { return 413 }\n")
 			writeFileMk(t, filepath.Join(root, "sub", "sub.go"), "package sub\n\nfunc Shared() {}\n")
 			writeFile(t, path, serve)
-			idx, store := newSQLiteIndexer(t)
-			idx.SetSemanticManager(goTypesManager(t))
-			_, err := idx.Index(root)
-			require.NoError(t, err)
+			mi, store := fnValueSQLiteMultiIndexer(t, root, goTypesManager(t))
 			references := func(from string) []string {
 				var out []string
 				for _, edge := range store.GetOutEdges(from) {
@@ -139,21 +141,23 @@ func TestSaveLinksNoFieldUseToAMethodOfTheSameName(t *testing.T) {
 				}
 				return out
 			}
-			require.Contains(t, references("serve.go::Good"), field)
-			require.NotContains(t, references("serve.go::Good"), method)
-			require.Contains(t, references("serve.go::Keep"), shared)
+			require.Contains(t, references("repo/serve.go::Good"), field)
+			require.NotContains(t, references("repo/serve.go::Good"), method)
+			require.Contains(t, references("repo/serve.go::Keep"), shared)
 
 			for _, body := range []string{serve + "\n// saved\n", "// saved again\n" + serve} {
 				writeFile(t, path, body)
-				require.NoError(t, save(idx, path))
-				require.NotContains(t, references("serve.go::Good"), method)
-				require.Contains(t, references("serve.go::Keep"), shared)
+				require.NoError(t, save(mi, path))
+				require.NotContains(t, references("repo/serve.go::Good"), method, "after a save")
+				require.Contains(t, references("repo/serve.go::Keep"), shared)
 			}
 		})
 	}
 }
 
-func fnValueSQLiteMultiIndexer(t *testing.T, root string) (*MultiIndexer, graph.Store) {
+// fnValueSQLiteMultiIndexer indexes root, with the type check if a manager is
+// given.
+func fnValueSQLiteMultiIndexer(t *testing.T, root string, types ...*semantic.Manager) (*MultiIndexer, graph.Store) {
 	t.Helper()
 	cfg := &config.GlobalConfig{Repos: []config.RepoEntry{{Name: "repo", Path: root}}}
 	cfg.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
@@ -163,6 +167,9 @@ func fnValueSQLiteMultiIndexer(t *testing.T, root string) (*MultiIndexer, graph.
 	_, store := newSQLiteIndexer(t)
 	mi := NewMultiIndexer(store, newTestRegistry(), search.NewNull(), manager, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+	for _, m := range types {
+		mi.SetSemanticManager(m)
+	}
 	results, err := mi.IndexAll()
 	require.NoError(t, err)
 	require.Empty(t, results["repo"].FailedFiles)
