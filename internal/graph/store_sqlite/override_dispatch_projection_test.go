@@ -2,7 +2,6 @@ package store_sqlite
 
 import (
 	"bytes"
-	"context"
 	"encoding/gob"
 	"path/filepath"
 	"reflect"
@@ -150,12 +149,6 @@ func TestOverrideDispatchCallProjectionDoesNotWaitForTheWriter(t *testing.T) {
 	}
 	defer s.Close()
 	seedOverrideDispatchProjection(s)
-	if err := s.buildKindGenerationIndexOnce(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if !s.kindGenerationIndexPresent() {
-		t.Fatal("edges_by_kind_generation was not built")
-	}
 
 	s.writeMu.Lock()
 	done := make(chan []graph.OverrideDispatchCall, 1)
@@ -186,20 +179,37 @@ func TestOverrideDispatchCallProjectionStaysInItsGeneration(t *testing.T) {
 			{From: caller.ID, To: "unresolved::*." + name, Kind: graph.EdgeCalls, FilePath: "a.java", Line: 1},
 		})
 	}
-	check := func(index string) {
-		t.Helper()
-		for name, s := range handles {
-			rows := collectOverrideDispatchRows(s, nil, 1)
-			if len(rows) != 1 || rows[0].To != "unresolved::*."+name {
-				t.Fatalf("%s generation through %s returned %#v", name, index, rows)
-			}
+	for name, s := range handles {
+		rows := collectOverrideDispatchRows(s, nil, 1)
+		if len(rows) != 1 || rows[0].To != "unresolved::*."+name {
+			t.Fatalf("%s generation returned %#v", name, rows)
 		}
 	}
-	check(edgesByKindIndexName)
-	if err := base.buildKindGenerationIndexOnce(context.Background()); err != nil {
+}
+
+// A cold bulk load drops edges_by_kind until it ends.
+func TestOverrideDispatchCallProjectionReadsInsideABulkLoad(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	check(edgesByKindGenerationIndexName)
+	defer s.Close()
+	s.BeginBulkLoad()
+	seedOverrideDispatchProjection(s)
+	var indexed bool
+	if err := s.bulkConn.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?)`, edgesByKindIndexName).Scan(&indexed); err != nil {
+		t.Fatal(err)
+	}
+	if indexed {
+		t.Fatal("edges_by_kind is still there")
+	}
+	inside := collectOverrideDispatchRows(s, nil, 1)
+	if err := s.FlushBulk(); err != nil {
+		t.Fatal(err)
+	}
+	if after := collectOverrideDispatchRows(s, nil, 1); len(inside) != 2 || !reflect.DeepEqual(inside, after) {
+		t.Fatalf("inside the load %#v, after it %#v", inside, after)
+	}
 }
 
 func seedOverrideDispatchProjection(store graph.Store) {

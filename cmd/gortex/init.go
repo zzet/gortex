@@ -707,6 +707,8 @@ func indexRepoForInit(ctx context.Context, root string, logger *zap.Logger) (gra
 	// Make a long resolve visible: pass start, periodic progress, tail
 	// phases, completion. A Nop logger (live progress surface) stays silent.
 	idx.SetResolverLogger(initResolverLogger(logger))
+	// An interrupt must not sit out one of the store's own index builds.
+	defer context.AfterFunc(ctx, st.BeginClose)()
 	if _, ierr := idx.IndexCtx(ctx, root); ierr != nil {
 		cleanup()
 		return nil, nil, ierr

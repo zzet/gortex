@@ -107,6 +107,23 @@ func TestBoundEmptySessionClampsWholeGraphSurfaces(t *testing.T) {
 	}
 }
 
+func TestRefViewGraphIDAmbiguityNamesTheListing(t *testing.T) {
+	srv, ctx := scopeGateFixture("", false)
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "backend/a.go", Kind: graph.KindFile, RepoPrefix: "backend", FilePath: "backend/a.go"})
+	g.AddNode(&graph.Node{ID: "frontend/a.go", Kind: graph.KindFile, RepoPrefix: "frontend", FilePath: "frontend/a.go"})
+	srv.graph = g
+
+	_, err := srv.refViewGraphID(ctx, graphview.Selector{})
+	if !errors.Is(err, graphview.ErrInvalidViewSelector) {
+		t.Fatalf("ambiguous ref inference error = %v, want %s", err, graphview.CodeInvalidViewSelector)
+	}
+	const listing = `workspace(operation:"checkouts", arguments:{family:"<repo>"})`
+	if text := err.Error(); !containsAny(text, listing) || !containsAny(text, "[backend frontend]") {
+		t.Fatalf("the refusal does not say where graph_id is listed: %s", text)
+	}
+}
+
 func BenchmarkRepoPrefixInSessionScope(b *testing.B) {
 	for _, tc := range []struct {
 		name  string

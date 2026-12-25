@@ -34,6 +34,11 @@ func TestSaveWithNothingToResolveLinksMethodsToTheirType(t *testing.T) {
 					}
 					if lang == "csharp" { // each part of a partial class is a type of its own
 						nodes = append(nodes, node(saved+"::Box", "Box", saved, graph.KindType))
+						for _, n := range nodes {
+							if n.Kind == graph.KindType {
+								n.Meta = map[string]any{graph.MetaPartialIdentity: "||0"}
+							}
+						}
 					}
 					store.AddBatch(nodes, []*graph.Edge{
 						{From: saved + "::Box.Area", To: saved + "::Box", Kind: graph.EdgeMemberOf, FilePath: saved, Line: 3},

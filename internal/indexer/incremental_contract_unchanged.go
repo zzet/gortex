@@ -279,8 +279,9 @@ func (idx *Indexer) restateUnchangedContracts(stages []*incrementalBatchStage) {
 			continue
 		}
 		_, edges, missing := contractGraphRows(idx.graph, state.records, true)
-		if missing != 0 {
-			idx.contractRestatementErr = fmt.Errorf("indexer: unchanged contract restatement lost %d source owners in %s", missing, stage.graphPath)
+		if len(missing) != 0 {
+			idx.warnMissingContractOwners(missing)
+			idx.contractRestatementErr = fmt.Errorf("indexer: unchanged contract restatement lost %d source owners in %s", len(missing), stage.graphPath)
 			continue
 		}
 		// Records are exactly unchanged. Preserve the selected canonical

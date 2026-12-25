@@ -211,7 +211,11 @@ func TestAnalysisProjectionPagePlansLockedAcrossStatisticsRegimes(t *testing.T) 
 				"edges": explainOnConn(t, ctx, conn, edgesLightPageSQL(true, 2), generation, int64(1), int64(999999), "calls", "imports", 5),
 			} {
 				plan := strings.Join(planRows, "\n")
-				require.Contains(t, plan, name+"_by_generation (view_gen=? AND id>? AND id<?)")
+				key := "id"
+				if name == "edges" {
+					key = "rowid"
+				}
+				require.Contains(t, plan, fmt.Sprintf("%s_by_generation (view_gen=? AND %s>? AND %[2]s<?)", name, key))
 				require.NotContains(t, plan, "SCAN "+name)
 				require.NotContains(t, plan, "USE TEMP B-TREE")
 			}
@@ -547,4 +551,27 @@ func BenchmarkAnalysisLightSequencePages(b *testing.B) {
 			})
 		}
 	}
+}
+
+// One page statement reads at most edgeRowIDScanWindow row ids, however few of
+// them match: an edge past the window is read only after the first page was
+// yielded, so its deletion during that yield is seen.
+func TestAnalysisEdgePagesReadAtMostOneRowIDWindow(t *testing.T) {
+	s := openEdgeScanStore(t)
+	require.NoError(t, s.AddBatchChecked(nil, []*graph.Edge{{From: "first", To: "x", Kind: graph.EdgeImports}}))
+	jumpEdgeIDs(t, s, 3*edgeRowIDScanWindow)
+	require.NoError(t, s.AddBatchChecked(nil, []*graph.Edge{
+		{From: "second", To: "x", Kind: graph.EdgeImports}, {From: "third", To: "x", Kind: graph.EdgeImports}}))
+	paged := s.BindAnalysisPages().(*Store)
+	require.Len(t, collectAnalysisSeq(paged.EdgesLightSeq(graph.EdgeImports)), 3)
+
+	var got []string
+	for edge := range paged.EdgesLightSeq(graph.EdgeImports) {
+		if len(got) == 0 {
+			_, err := s.writerDB.Exec(`DELETE FROM edges WHERE from_key = (SELECT key FROM symbol_ids WHERE text = 'second')`)
+			require.NoError(t, err)
+		}
+		got = append(got, edge.From)
+	}
+	require.Equal(t, []string{"first", "third"}, got)
 }

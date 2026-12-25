@@ -35,6 +35,8 @@ type RouteExtractCtx struct {
 	Lang      string
 	Tree      *parser.ParseTree
 	H         *HTTPExtractor
+
+	syntax *jsSyntax // nil unless the file is JavaScript or TypeScript
 }
 
 // FrameworkRoutePass is one registered structural route extractor.
@@ -250,7 +252,7 @@ func init() {
 		name: "express-objects", langs: []string{"typescript", "javascript"},
 		detect: func(_ string, src []byte) bool { return bytes.Contains(src, []byte(".route(")) },
 		run: func(h *HTTPExtractor, c *RouteExtractCtx) []Contract {
-			return h.extractObjectRouteProviders(c.FilePath, c.Text, c.Lines, c.FileNodes, c.Lang, c.Tree)
+			return h.extractObjectRouteProviders(c.FilePath, c.Text, c.Lines, c.FileNodes, c.Lang, c.Tree, c.syntax)
 		},
 	})
 }

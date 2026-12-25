@@ -28,6 +28,7 @@ import (
 	"github.com/zzet/gortex/internal/persistence"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/savings"
 	"github.com/zzet/gortex/internal/semantic"
 	"github.com/zzet/gortex/internal/semantic/goanalysis"
@@ -83,6 +84,9 @@ type SharedServerConfig struct {
 	Logger            *zap.Logger
 	Version           string
 	MigrationObserver store_sqlite.MigrationObserver
+	// UpgradeContext stops a long store upgrade when it ends; the next open
+	// continues from the same place. Nil never stops one.
+	UpgradeContext context.Context
 	// Set only by the acceptance-tagged per-invocation configurator.
 	sqliteUpgradeOption store_sqlite.Option
 	Embedder            EmbedderRequest
@@ -207,10 +211,15 @@ func (s *SharedServer) BeginSemanticClose() {
 }
 
 // BeginBackgroundClose cancels the MCP notifier before lifecycle's analysis
-// lane is joined. Its actual completion remains the mcp_background step.
+// lane is joined. Its actual completion remains the mcp_background step. It
+// also announces the close to the store, so that a writer the shutdown joins
+// does not sit out one of the store's own index builds first.
 func (s *SharedServer) BeginBackgroundClose() {
 	if s == nil {
 		return
+	}
+	if store, ok := s.Graph.(interface{ BeginClose() }); ok {
+		store.BeginClose()
 	}
 	if s.MCP != nil {
 		s.MCP.BeginBackgroundClose()
@@ -393,6 +402,8 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 	}
 
 	s := &SharedServer{logger: logger}
+	// Each leftover file has to be opened, and nothing waits for the result.
+	go resolver.RemoveStaleLSPSpools(os.TempDir(), logger)
 
 	// Resolve the store path once: the lock, the open, and the path published
 	// on SharedServer must all name the same file. The backend name was
@@ -438,7 +449,8 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 
 	// allowRebuild is gated on actually holding the store lock: only then may
 	// the sqlite backend rebuild a supported older schema when necessary.
-	g, backendCleanup, err := openBackendWithUpgradeOption(cfg.Backend, storePath, logger, storeLockHeld, cfg.sqliteUpgradeOption, cfg.MigrationObserver)
+	g, backendCleanup, err := openBackendWithUpgradeOption(cfg.Backend, storePath, logger, storeLockHeld,
+		store_sqlite.WithOptions(cfg.sqliteUpgradeOption, store_sqlite.WithUpgradeContext(cfg.UpgradeContext)), cfg.MigrationObserver)
 	if err != nil {
 		// Backend initialization can fail after the store lock was acquired.
 		return nil, errors.Join(err, s.Close())

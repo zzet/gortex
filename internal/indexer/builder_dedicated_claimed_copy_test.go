@@ -309,6 +309,30 @@ func TestClaimedDedicatedBaseReparsesWhenTheWorkingTreeStateIsUnreadable(t *test
 	}
 }
 
+// The file watcher's probe file is no uncommitted change. A checkout that is
+// indexed and claimed while the file lies in its root still has its base
+// copied.
+func TestClaimedDedicatedBaseCopiesBesideTheWatcherProbeFile(t *testing.T) {
+	builder, request, claim, logs := claimedCopyFixture(t)
+	if err := os.WriteFile(filepath.Join(request.RootPath, nextProbeBase(0)), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	indexGenerationZero(t, builder, request)
+	probe := &copyProbe{store: builder.Store}
+
+	buildClaimedBase(t, builder, ClaimedDedicatedBaseRequest{
+		Claim: claim, RootPath: request.RootPath, WorkspaceID: request.WorkspaceID,
+		ProjectID: request.ProjectID, CopySource: probe,
+	})
+
+	if route, reason := claimedRoute(t, logs); route != "copy_generation_zero" {
+		t.Fatalf("route = %q (%s), want the copy plan beside the watcher's probe file", route, reason)
+	}
+	if len(probe.calls) != 1 {
+		t.Fatalf("copy calls = %+v, want one", probe.calls)
+	}
+}
+
 // A working tree that is dirty NOW is the case the copy must refuse even when
 // generation zero was indexed clean: the working-copy view is continuously
 // re-indexed, so a base copied out of it could carry an edit that was never

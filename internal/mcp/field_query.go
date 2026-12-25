@@ -260,10 +260,14 @@ func repoRelativePath(n *graph.Node) string {
 // whitespace, normalises separators, strips a leading "./" and any
 // leading/trailing slashes, and drops empties and duplicates.
 func normalizePathPrefixes(paths []string) []string {
+	return normalizePathPrefixesWith(paths, func(s string) string { return strings.ReplaceAll(s, "\\", "/") })
+}
+
+func normalizePathPrefixesWith(paths []string, slash func(string) string) []string {
 	var out []string
 	seen := map[string]struct{}{}
 	for _, p := range paths {
-		p = strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+		p = slash(strings.TrimSpace(p))
 		p = strings.TrimPrefix(p, "./")
 		p = strings.Trim(p, "/")
 		if p == "" {

@@ -110,9 +110,11 @@ kept apart:
   workspace restamps it — and is labelled untrusted reference data when
   surfaced to a different workspace; one from before origins were recorded is
   labelled as of unknown origin.
-- The retrieval query log (`<cache>/query-log.jsonl`) is created readable by
-  the owner only, and `analyze kind=retrieval_log` shows an agent session only
-  its own workspace's queries, without the log's location or size.
+- The query log (`<cache>/query-log.jsonl`) holds one row per tool call: its
+  tool, time and outcome, the question of a search, and the start of the message
+  of a failed call. It is created readable by the owner only, and `analyze
+  kind=retrieval_log` shows an agent session only its own workspace's calls,
+  without the log's location or size.
 - Text and structural search never confirm a withheld value. `search_text`,
   `find_declaration` and the `search_symbols` content fallback serve a line
   with secret-shaped values only redacted, and only when the redacted line

@@ -58,7 +58,7 @@ func TestChainFoldReceiptKeySuppressionUsesCoveringStamps(t *testing.T) {
 	// store where stale planner statistics would otherwise favor BLOB records.
 	require.Contains(t, planOfUnbound(t, s, foldMaskOperations[1].query), "USING COVERING INDEX contract_boundary_receipt_stamps")
 	oneShot := reservedGeneration(t, s, "receipt-key-one-shot")
-	_, err := s.FlattenGenerationChain(ctx, []int64{lower, upper}, oneShot)
+	_, err := s.FlattenGenerationChain(ctx, []int64{lower, upper}, oneShot, nil)
 	require.NoError(t, err)
 	require.Equal(t, expected, renderMaskOperationRows(t, s, oneShot))
 	maskQuantumBudget(t)

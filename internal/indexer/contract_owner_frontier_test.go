@@ -205,7 +205,7 @@ func testBridgeRegistryRestartFileDeletion(t *testing.T, sameRepo bool) {
 	defer db.Close()
 	var canonicalNodes, incidentEdges int
 	require.NoError(t, db.QueryRow("SELECT count(*) FROM nodes WHERE view_gen = 0 AND id = ?", consumer.ID).Scan(&canonicalNodes))
-	require.NoError(t, db.QueryRow("SELECT count(*) FROM edges WHERE view_gen = 0 AND (from_id = ? OR to_id = ?)", consumer.ID, consumer.ID).Scan(&incidentEdges))
+	require.NoError(t, db.QueryRow("SELECT count(*) FROM edges_text WHERE view_gen = 0 AND (from_id = ? OR to_id = ?)", consumer.ID, consumer.ID).Scan(&incidentEdges))
 	assert.Zero(t, canonicalNodes, "last-owner canonical pruning is durable")
 	assert.Zero(t, incidentEdges, "no orphan incident rows remain after last-owner pruning")
 }

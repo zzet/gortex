@@ -10,6 +10,8 @@ import (
 
 const (
 	analysisBusyRetryWithoutDeadline = 5 * time.Second
+	// An analysis usually ends long before its limit, which can be minutes away.
+	analysisBusyRetryMax = time.Minute
 )
 
 var (
@@ -90,7 +92,7 @@ func (h *analysisHolder) busyError() error {
 	deadline, _ := h.ctx.Deadline()
 	retry := analysisBusyRetryWithoutDeadline
 	if !deadline.IsZero() && h.ctx.Err() == nil {
-		retry = max(time.Until(deadline), time.Second)
+		retry = min(max(time.Until(deadline), time.Second), analysisBusyRetryMax)
 	}
 	return fmt.Errorf("%w (%q, started %s ago); retry after %ds",
 		errAnalysisBusy, h.kind, time.Since(h.started).Round(time.Second), int((retry+time.Second-1)/time.Second))

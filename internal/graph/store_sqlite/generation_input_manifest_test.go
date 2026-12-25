@@ -312,6 +312,7 @@ func TestSchema29MigrationAddsInputManifestTables(t *testing.T) {
 	}
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		for _, table := range generationInputManifestTables {
 			execDDL(t, db, `DROP TABLE IF EXISTS `+table.table)
 		}

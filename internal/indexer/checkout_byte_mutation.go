@@ -123,8 +123,17 @@ func (l *CheckoutLifecycle) beginCheckoutPhysicalMutation(ctx context.Context, c
 	}()
 	if !idle {
 		if attemptDone != nil {
+			var overdue <-chan struct{}
+			if !batch { // the recovery of a refused batch would end as a conflict
+				overdue = c.overdueCommitBuild()
+			}
 			select {
 			case <-attemptDone:
+			case <-overdue:
+				err := fmt.Errorf("%w: checkout HEAD changed; its commit is still being indexed", ErrCheckoutMutationStale)
+				return nil, l.captureMutationRefusalError(
+					&checkoutMutationObservedRouteError{err: err, route: initialRoute},
+					l.mutationRefusalWitness(initialCheckout, initialRoute.RouteEpoch))
 			case <-waitCtx.Done():
 				return nil, checkoutMutationAdmissionError(waitCtx, "physical mutation attempt drain", waitCtx.Err())
 			}

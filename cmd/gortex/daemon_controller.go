@@ -1283,6 +1283,10 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	if mw := c.watcher(); mw != nil {
 		applyWatcherStatus(&resp, mw.RepoWatchStatuses())
 	}
+	removing := c.lifecycle.RepositoriesBeingRemoved()
+	for i := range resp.TrackedRepos {
+		resp.TrackedRepos[i].Removing = removing[resp.TrackedRepos[i].Prefix]
+	}
 	if c.multiIndexer != nil {
 		resp.RepositoryLanes = c.multiIndexer.RepositoryLanes()
 		topology := c.multiIndexer.ReachTopology()
@@ -1959,8 +1963,8 @@ func checkRowCounters(ctx context.Context, g graph.Store) *daemon.RowCounterStat
 		out.FirstDrift = "check failed: " + err.Error()
 	} else if len(check.Drift) > 0 {
 		d := check.Drift[0]
-		out.FirstDrift = fmt.Sprintf("generation %d: nodes %d (counted %d), edges %d (counted %d)",
-			d.GenerationID, d.CounterNodes, d.ExactNodes, d.CounterEdges, d.ExactEdges)
+		out.FirstDrift = fmt.Sprintf("generation %d: nodes %d (counted %d), edges %d (counted %d), symbol documents %d (counted %d)",
+			d.GenerationID, d.CounterNodes, d.ExactNodes, d.CounterEdges, d.ExactEdges, d.CounterDocs, d.ExactDocs)
 	}
 	return out
 }
@@ -1996,7 +2000,7 @@ func buildLaneStatusFor(gate *indexer.ViewBuildGate, now time.Time) *daemon.Buil
 	if st.WaitSamples > 0 {
 		out.WaitAvgMS = durationMS(st.TotalWait / time.Duration(st.WaitSamples))
 	}
-	if st.Active {
+	if st.Active || st.Holder != nil {
 		holder := &daemon.BuildLaneHolderStatus{Kind: "undeclared"}
 		since := st.ActiveSince
 		if h := st.Holder; h != nil {

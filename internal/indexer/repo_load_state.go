@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/zzet/gortex/internal/config"
@@ -1056,7 +1057,8 @@ func (s *repoLoadSnapshot) contained(path string, includeReady bool) (RepoLoad, 
 func enclosingWorktreeCommonDir(path string) string {
 	for dir := filepath.Clean(path); ; {
 		_, err := os.Lstat(filepath.Join(dir, ".git"))
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		// ENOTDIR: path names a file, so the walk continues from its directory.
+		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 			return ""
 		}
 		if err == nil {

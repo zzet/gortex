@@ -172,6 +172,11 @@
   "MetaStamps": [
     {
       "NodeID": "widgets/Alpha.Part1.cs::Alpha",
+      "Key": "partial_identity",
+      "Value": "Widgets||0"
+    },
+    {
+      "NodeID": "widgets/Alpha.Part1.cs::Alpha",
       "Key": "scope_ns",
       "Value": "Widgets"
     },
@@ -219,6 +224,11 @@
       "NodeID": "widgets/Alpha.Part1.cs::Alpha.Sidekick",
       "Key": "visibility",
       "Value": "public"
+    },
+    {
+      "NodeID": "widgets/Alpha.Part2.cs::Alpha",
+      "Key": "partial_identity",
+      "Value": "Widgets||0"
     },
     {
       "NodeID": "widgets/Alpha.Part2.cs::Alpha",

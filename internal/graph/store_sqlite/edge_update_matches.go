@@ -9,7 +9,7 @@ import (
 //
 // A staging INSERT drives from the chunk's own rows (VALUES or json_each) with
 // CROSS JOIN and probes edges once per row on the full logical identity
-// (sqlite_autoindex_edges_1), recording the matched edge ids and the values to
+// (edges_by_from_line_kind), recording the matched edge ids and the values to
 // write. A single-table UPDATE then reaches each matched edge through its rowid
 // and reads its values from the match table by primary key.
 //
@@ -34,7 +34,8 @@ import (
 // resident on the writer connection after commit.
 const edgeUpdateMatchTableSQL = `CREATE TEMP TABLE IF NOT EXISTS edge_update_matches (
 	edge_id INTEGER PRIMARY KEY,
-	to_id,
+	to_key,
+	is_unresolved,
 	kind,
 	confidence,
 	confidence_label,
