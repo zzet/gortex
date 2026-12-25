@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/testenv"
@@ -153,13 +154,30 @@ func TestDaemonHTTPTokenSource(t *testing.T) {
 	require.NoFileExists(t, daemonHTTPTokenFile())
 
 	t.Setenv("GORTEX_DAEMON_HTTP_TOKEN", "")
-	source, file, err = daemonHTTPTokenSource(zap.NewNop())
+	core, logged := observer.New(zap.DebugLevel)
+	source, file, err = daemonHTTPTokenSource(zap.New(core))
 	require.NoError(t, err)
 	require.Equal(t, daemonHTTPTokenFile(), file)
 	stored, err := loadOrCreateHTTPToken(file)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusNoContent, status(source, stored))
 	require.Equal(t, http.StatusUnauthorized, status(source, ""))
+	require.Equal(t, 1, logged.Len())
+	require.Equal(t, map[string]any{"path": file}, logged.All()[0].ContextMap())
+	require.NotContains(t, logged.All()[0].Message, stored)
+
+	// With a token the Host name is not checked: a foreign one reaches the
+	// liveness probe and nothing else.
+	for path, want := range map[string]int{
+		"/healthz": http.StatusNoContent, "/mcp": http.StatusUnauthorized, "/v1/health": http.StatusUnauthorized,
+	} {
+		inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+		req := newLoopbackRequest(http.MethodGet, path, nil)
+		req.Host = "gortex.example:7411"
+		rec := httptest.NewRecorder()
+		composeDaemonHTTPHandler(inner, inner, source, "").ServeHTTP(rec, req)
+		require.Equal(t, want, rec.Code, path)
+	}
 
 	// Flag before environment before file.
 	t.Setenv("GORTEX_DAEMON_HTTP_TOKEN", "from-env")
