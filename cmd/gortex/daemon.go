@@ -332,13 +332,9 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	httpAddr := resolveDaemonHTTPAddr(daemonHTTPAddr, os.Getenv("GORTEX_DAEMON_HTTP_ADDR"), gc)
 	var httpHandoff *migrationHTTPHandler
 	if httpAddr != "" {
-		token := configuredDaemonHTTPToken()
-		if err := httpTokenRequirementError(httpAddr, token); err != nil {
+		if err := httpTokenRequirementError(httpAddr, configuredDaemonHTTPToken()); err != nil {
 			startupReporter.Fail(err)
 			return err
-		}
-		if token == "" {
-			srv.HTTPTokenFile = daemonHTTPTokenFile()
 		}
 		warnIgnoredBrowserOrigins("--http-allowed-origin", daemonHTTPAllowedOrigins, func(msg string) {
 			logger.Warn("daemon: " + msg)
@@ -657,7 +653,8 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		if err := httpTokenRequirementError(httpAddr, configuredDaemonHTTPToken()); err != nil {
 			return err
 		}
-		tokenFn := daemonHTTPTokenSource(logger)
+		tokenFn, tokenFile, tokenErr := daemonHTTPTokenSource(logger)
+		srv.SetHTTPToken(tokenFile, tokenErr)
 		// Router was already wired into the dispatcher above; reuse
 		// it here so the streamable transport sees the same proxy
 		// fan-out for cross-workspace tool calls.
@@ -2055,7 +2052,9 @@ func renderDaemonHeader(w io.Writer, st daemon.StatusResponse) {
 	t.AppendRow(table.Row{"socket", st.SocketPath})
 	if st.HTTPAddr != "" {
 		listen := st.HTTPAddr
-		if st.HTTPTokenFile != "" {
+		if st.HTTPTokenError != "" {
+			listen += " (/mcp and /v1 refuse every request: " + st.HTTPTokenError + ")"
+		} else if st.HTTPTokenFile != "" {
 			listen += " (token in " + st.HTTPTokenFile + ")"
 		}
 		t.AppendRow(table.Row{"http", listen})

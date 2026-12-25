@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -76,9 +77,6 @@ type Server struct {
 	// single-user dev box.
 	HTTPHandler http.Handler
 	HTTPAddr    string
-	// HTTPTokenFile is the file the HTTP token comes from when the operator
-	// configured none. Status reports the path, never the token.
-	HTTPTokenFile string
 
 	// Configure before Listen. CancelShutdownOwners must be nonjoining;
 	// JoinRuntimeWriter retains actual startup-state publication completion.
@@ -90,6 +88,8 @@ type Server struct {
 	// OnShutdownComplete observes the actual cached result outside sync.Once.
 	// It runs once, after owned descriptors/files have physically completed.
 	OnShutdownComplete func(error)
+
+	httpToken atomic.Pointer[httpTokenState] // see SetHTTPToken
 
 	sessions     *SessionRegistry
 	listener     net.Listener
@@ -126,6 +126,22 @@ type Server struct {
 	socketChmod       func(string, os.FileMode) error
 	conns             map[net.Conn]struct{}
 	connsMu           sync.Mutex
+}
+
+// httpTokenState is what status says about the HTTP token file.
+type httpTokenState struct {
+	file, problem string
+}
+
+// SetHTTPToken tells status which file HTTP clients find their token in, or why
+// that file was refused and the protected routes are closed. Not called, or
+// called with neither, the operator configured the token.
+func (s *Server) SetHTTPToken(file string, refused error) {
+	state := &httpTokenState{file: file}
+	if refused != nil {
+		state.problem = refused.Error()
+	}
+	s.httpToken.Store(state)
 }
 
 // MCPDispatcher is implemented by whichever layer runs the MCP tool
@@ -912,7 +928,10 @@ func (s *Server) handleControl(ctx context.Context, _ *Session, req ControlReque
 		st.PID = os.Getpid()
 		st.UptimeSeconds = int64(time.Since(s.started).Seconds())
 		st.SocketPath = s.SocketPath
-		st.HTTPAddr, st.HTTPTokenFile = s.HTTPAddr, s.HTTPTokenFile
+		st.HTTPAddr = s.HTTPAddr
+		if token := s.httpToken.Load(); token != nil {
+			st.HTTPTokenFile, st.HTTPTokenError = token.file, token.problem
+		}
 		st.Sessions = s.sessions.Count()
 		// Per-session detail (cwd, client name, connect time) for the
 		// status command's "sessions" block. The controller can't see

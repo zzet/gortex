@@ -66,28 +66,29 @@ func daemonHTTPTokenFile() string {
 }
 
 // daemonHTTPTokenSource returns the token each HTTP request is checked against:
-// the configured one, else the one from daemonHTTPTokenFile. Call it only once
-// the daemon owns its socket, so that two starting daemons do not both create
-// the file. Without a usable file the source stays empty: protected routes then
-// refuse every request, while the daemon keeps serving its socket.
-func daemonHTTPTokenSource(logger *zap.Logger) func() string {
+// the configured one, else the one from the file it also returns. Call it only
+// once the daemon owns its socket, so that two starting daemons do not both
+// create the file. When the file is refused, refused says why and the source
+// stays empty: protected routes then refuse every request, while the daemon
+// keeps serving its socket.
+func daemonHTTPTokenSource(logger *zap.Logger) (source func() string, file string, refused error) {
 	var stored string
 	if configuredDaemonHTTPToken() == "" {
 		path := daemonHTTPTokenFile()
-		token, err := loadOrCreateHTTPToken(path)
-		if err != nil {
-			logger.Error("daemon: no usable HTTP token; /mcp and /v1 refuse every request", zap.Error(err))
+		stored, refused = loadOrCreateHTTPToken(path)
+		if refused != nil {
+			logger.Error("daemon: no usable HTTP token; /mcp and /v1 refuse every request", zap.Error(refused))
 		} else {
+			file = path
 			logger.Info("daemon: HTTP requests need the token in this file", zap.String("path", path))
 		}
-		stored = token
 	}
 	return func() string {
 		if token := configuredDaemonHTTPToken(); token != "" {
 			return token
 		}
 		return stored
-	}
+	}, file, refused
 }
 
 // loadOrCreateHTTPToken returns the token in path, creating the file with a

@@ -76,12 +76,17 @@ func TestDaemonHTTPTokenSource(t *testing.T) {
 
 	// A configured token is used alone and creates no file.
 	t.Setenv("GORTEX_DAEMON_HTTP_TOKEN", "from-env")
-	require.Equal(t, http.StatusNoContent, status(daemonHTTPTokenSource(zap.NewNop()), "from-env"))
+	source, file, err := daemonHTTPTokenSource(zap.NewNop())
+	require.NoError(t, err)
+	require.Empty(t, file)
+	require.Equal(t, http.StatusNoContent, status(source, "from-env"))
 	require.NoFileExists(t, daemonHTTPTokenFile())
 
 	t.Setenv("GORTEX_DAEMON_HTTP_TOKEN", "")
-	source := daemonHTTPTokenSource(zap.NewNop())
-	stored, err := loadOrCreateHTTPToken(daemonHTTPTokenFile())
+	source, file, err = daemonHTTPTokenSource(zap.NewNop())
+	require.NoError(t, err)
+	require.Equal(t, daemonHTTPTokenFile(), file)
+	stored, err := loadOrCreateHTTPToken(file)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusNoContent, status(source, stored))
 	require.Equal(t, http.StatusUnauthorized, status(source, ""))
@@ -92,25 +97,28 @@ func TestDaemonHTTPTokenSource(t *testing.T) {
 	daemonHTTPAuthToken = "from-flag"
 	require.Equal(t, "from-flag", source())
 
-	// An unusable file closes the protected routes.
+	// A refused file closes the protected routes and is not offered to clients.
 	daemonHTTPAuthToken = ""
 	t.Setenv("GORTEX_DAEMON_HTTP_TOKEN", "")
 	require.NoError(t, os.WriteFile(daemonHTTPTokenFile(), nil, 0o600))
-	closed := daemonHTTPTokenSource(zap.NewNop())
+	closed, file, err := daemonHTTPTokenSource(zap.NewNop())
+	require.ErrorContains(t, err, "is empty")
+	require.Empty(t, file)
 	require.Equal(t, http.StatusUnauthorized, status(closed, ""))
 	require.Equal(t, http.StatusUnauthorized, status(closed, stored))
 }
 
 func TestDaemonStatusShowsHTTPTokenFile(t *testing.T) {
 	for _, tc := range []struct {
-		name, addr, file, want string
+		name, file, refused, want string
 	}{
-		{"token file", "127.0.0.1:7411", "/config/http-token", "127.0.0.1:7411 (token in /config/http-token)"},
-		{"configured token", "127.0.0.1:7411", "", "127.0.0.1:7411"},
+		{"token file", "/config/http-token", "", "127.0.0.1:7411 (token in /config/http-token)"},
+		{"refused file", "", "HTTP token file /config/http-token is empty", "refuse every request: HTTP token file /config/http-token is empty"},
+		{"configured token", "", "", "127.0.0.1:7411"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			require.NoError(t, renderDaemonStatusTo(&buf, daemon.StatusResponse{HTTPAddr: tc.addr, HTTPTokenFile: tc.file}, "text"))
+			require.NoError(t, renderDaemonStatusTo(&buf, daemon.StatusResponse{HTTPAddr: "127.0.0.1:7411", HTTPTokenFile: tc.file, HTTPTokenError: tc.refused}, "text"))
 			require.Contains(t, buf.String(), tc.want)
 			if tc.file == "" {
 				require.NotContains(t, buf.String(), "token in")
