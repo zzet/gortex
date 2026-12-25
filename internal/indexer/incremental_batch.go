@@ -149,10 +149,11 @@ type incrementalFallback struct {
 }
 
 type incrementalPriorView struct {
-	nodesByFile map[string][]*graph.Node
-	nodesByID   map[string]*graph.Node
-	inByNode    map[string][]*graph.Edge
-	outByNode   map[string][]*graph.Edge
+	nodesByFile            map[string][]*graph.Node
+	nodesByID              map[string]*graph.Node
+	inByNode               map[string][]*graph.Edge
+	outByNode              map[string][]*graph.Edge
+	partialParentOutByNode map[string][]*graph.Edge
 }
 
 // reindexIncrementalFilesBatched owns the bounded multi-file engine. Normal
@@ -207,7 +208,7 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	// The surviving importers of a deleted file are re-derived from source in
 	// this batch (deletion_importers.go), read before the eviction removes
 	// the in-edges that name them.
-	if importers := idx.deletionImporterFiles(deletedFiles, staleFiles); len(importers) > 0 {
+	if importers := idx.deletionImporterFiles(deletedFiles); len(importers) > 0 {
 		staleFiles = appendUniqueSorted(append([]string(nil), staleFiles...), importers...)
 		// A caller may already force files of its own (the per-file delta
 		// forces its change set); the importers join them for this batch.
@@ -801,6 +802,7 @@ func loadIncrementalPriorView(g graph.Store, stages []*incrementalBatchStage) in
 		nodesByID:   make(map[string]*graph.Node),
 	}
 	var ids []string
+	var partialOwners map[string]struct{}
 	for _, stage := range stages {
 		view.nodesByFile[stage.graphPath] = stage.priorNodes
 		for _, node := range stage.priorNodes {
@@ -812,16 +814,46 @@ func loadIncrementalPriorView(g graph.Store, stages []*incrementalBatchStage) in
 			}
 			view.nodesByID[node.ID] = node
 			ids = append(ids, node.ID)
+			// Partial C# parents were moved to the canonical type, sometimes
+			// in another file. Include its adjacency in this SAME prior read
+			// when a re-parsed fragment declares a parent. Do not feed these
+			// extra rows into the ordinary replacement/reuse machinery.
+			if owner := resolver.PartialParentOwner(node); owner != "" && owner != node.ID && stage.result != nil &&
+				slices.ContainsFunc(stage.result.Edges, func(e *graph.Edge) bool {
+					return resolver.DeclaredParentEdge(e) && e.From == node.ID
+				}) {
+				if partialOwners == nil {
+					partialOwners = make(map[string]struct{})
+				}
+				partialOwners[owner] = struct{}{}
+			}
 		}
 	}
 	if len(ids) > 0 {
+		outIDs := ids
+		for owner := range partialOwners {
+			if _, loaded := view.nodesByID[owner]; !loaded {
+				outIDs = append(outIDs, owner)
+			}
+		}
 		kept := false
 		if source := priorEdgesSourceOf(g); source != nil {
-			view.inByNode, view.outByNode, kept = source(ids)
+			view.inByNode, view.outByNode, kept = source(outIDs)
 		}
 		if !kept {
 			view.inByNode = g.GetInEdgesByNodeIDs(ids)
-			view.outByNode = g.GetOutEdgesByNodeIDs(ids)
+			view.outByNode = g.GetOutEdgesByNodeIDs(outIDs)
+		}
+		for owner := range partialOwners {
+			if _, loaded := view.nodesByID[owner]; loaded {
+				continue
+			}
+			if view.partialParentOutByNode == nil {
+				view.partialParentOutByNode = make(map[string][]*graph.Edge)
+			}
+			view.partialParentOutByNode[owner] = view.outByNode[owner]
+			delete(view.outByNode, owner)
+			delete(view.inByNode, owner)
 		}
 	}
 
@@ -1109,6 +1141,7 @@ func (idx *Indexer) commitIncrementalStages(
 	endFiles := idx.structuralReplace.beginFiles(stageGraphPaths(stages))
 	defer endFiles()
 	if len(structural) > 0 {
+		markerBatch.recordPriorParentBindings(structural, view)
 		idx.commitStructuralIncrementalBatch(structural, view, markerBatch)
 		if idx.batchRefusal() != nil {
 			return plan
@@ -1551,11 +1584,16 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.observeIncrementalCatchup("resolve", paths)
 		idx.resolver.SetIncrementalSkip(priorPending)
 		idx.resolver.SetPriorDeclarations(stagePriorDeclarations(stages))
+		if markerBatch != nil {
+			idx.resolver.SetPriorParentBindings(markerBatch.priorParentBindings)
+		}
 		stats := idx.resolver.ResolveFilesAndIncoming(paths)
+		markerBatch.retainUncertainParentBindings(paths, stats)
 		markerBatch.recordResolveStats(stats)
 		rebound = idx.reboundFactFiles(stats)
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
+		idx.resolver.SetPriorParentBindings(nil)
 		if len(sameRepoRenamed) > 0 {
 			idx.observeIncrementalCatchup("resolve", sameRepoRenamed)
 			markerBatch.recordResolveStats(idx.resolver.ResolveFilesOutgoing(sameRepoRenamed))
@@ -1796,18 +1834,19 @@ func parkMarkdownPathLinks(edges []*graph.Edge, fileID string, evicted map[strin
 // restubStubForEdge returns the stub an edge into node is parked on, and
 // whether the stub carries another name than node.
 //
-// A Go call, launch, write or value of a method and any read or write of a field
-// keep the member form a parse gives them. Under the bare name the first would
-// never bind to a method again, and a bare name is never looked up among the
-// fields.
+// An edge the parser recorded as `*.name` keeps that form. A Go call, launch,
+// write or value of a method and any read or write of a field take it too. Under
+// the bare name the first would never bind to a method again, and a bare name is
+// never looked up among the fields. An edge stored before the form was recorded
+// follows only these rules.
 func restubStubForEdge(edge *graph.Edge, node *graph.Node, defaultStub string) (string, bool) {
 	if edge != nil && edge.Meta != nil {
 		if local, _ := edge.Meta[graph.JSLexicalRequireLocalMeta].(string); local != "" {
 			return graph.UnresolvedMarker + local, local != node.Name
 		}
 	}
-	member := false
-	if edge != nil {
+	member := graph.RecordedOnObject(edge)
+	if edge != nil && !member {
 		switch node.Kind {
 		case graph.KindMethod:
 			member = strings.HasSuffix(edge.FilePath, ".go") && slices.Contains([]graph.EdgeKind{graph.EdgeCalls, graph.EdgeSpawns, graph.EdgeWrites, graph.EdgeReferences}, edge.Kind)

@@ -197,6 +197,12 @@ type ResolveStats struct {
 	// bound to a declaration other than the one they held before the edit.
 	// Their files are not in the edit's own frontier.
 	ReboundFiles map[string]struct{} `json:"-"`
+	// ReboundParentTypes names child types whose declared parent targets
+	// changed: incoming rebinds excluding restub round trips, and changes
+	// compared with a re-parsed file's pre-eviction parent surface.
+	ReboundParentTypes  []string `json:"-"`
+	ReboundCSharpParent bool     `json:"-"`
+	boundParentTargets  map[string]map[ParentTarget]struct{}
 	// boundFiles names the files of every waiting reference that a pass over
 	// files or over names bound, except to something in the files the pass
 	// resolves (ownFiles). Beside ReboundFiles these are the references that came
@@ -690,8 +696,9 @@ type Resolver struct {
 	// and incomingCarried the stub keys whose declarations that mutation left
 	// unchanged (see incoming_declaration_scope.go). Both are set and cleared
 	// around one incremental file resolve; nil on every other pass.
-	priorDeclarations map[string]DeclarationSurface
-	incomingCarried   *incomingCarry
+	priorDeclarations   map[string]DeclarationSurface
+	priorParentBindings map[string]PriorParentBinding
+	incomingCarried     *incomingCarry
 	// evidenceScopingOff is the configuration turning evidence scoping off
 	// (SetEvidenceScoping(false)); the zero value is on. EvidenceScopeEnv
 	// overrides it.
@@ -4501,6 +4508,16 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	for _, path := range frontier.paths {
 		stats.ownFiles[path] = struct{}{}
 	}
+	// Compare after both legs: the incoming one may bind a still-pending
+	// outgoing parent. A refused outgoing write has no complete new surface.
+	outgoingComplete := false
+	if len(r.priorParentBindings) > 0 {
+		defer func() {
+			if outgoingComplete {
+				r.recordOutgoingParentBindings(frontier, stats)
+			}
+		}()
+	}
 	r.incomingCarried = frontier.carry
 	defer func() { r.incomingCarried = nil }()
 	pendingDuration = finish(
@@ -4537,6 +4554,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		}()
 	}
 	if len(frontier.pending) == 0 && len(carried) == 0 {
+		outgoingComplete = true
 		if r.hasPendingAttributionFilesLocked(frontier.paths) {
 			r.buildDirIndexes()
 			defer r.clearDirIndexes()
@@ -4616,6 +4634,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		outcome = "write_refused"
 		return stats
 	}
+	outgoingComplete = true
 	beforeIncoming := *stats
 	finish = r.startIncrementalPhase(logger, "resolve_incoming")
 	r.resolveIncomingStubKeysLocked(frontier.incomingKeys(), stats, frontier.detached...)
@@ -4969,6 +4988,32 @@ func (r *Resolver) applyIncrementalReindexesLocked(
 			recordRefusedRebindFiles()
 			r.notePassWriteRefused()
 			return
+		}
+		for _, job := range jobs {
+			if len(r.priorParentBindings) == 0 {
+				if job.parentRebind {
+					stats.ReboundParentTypes = append(stats.ReboundParentTypes, job.edge.From)
+				}
+				continue
+			}
+			if job.edge == nil {
+				continue
+			}
+			prior, observed := r.priorParentBindings[job.edge.From]
+			_, own := stats.ownFiles[prior.File]
+			if observed && own && job.edge.FilePath == prior.File {
+				if target, ok := concreteParentTarget(job.edge); ok {
+					if stats.boundParentTargets == nil {
+						stats.boundParentTargets = make(map[string]map[ParentTarget]struct{})
+					}
+					if stats.boundParentTargets[job.edge.From] == nil {
+						stats.boundParentTargets[job.edge.From] = make(map[ParentTarget]struct{})
+					}
+					stats.boundParentTargets[job.edge.From][target] = struct{}{}
+				}
+			} else if job.parentRebind {
+				stats.ReboundParentTypes = append(stats.ReboundParentTypes, job.edge.From)
+			}
 		}
 		r.noteImportEdgeReindexes(reindexBatch)
 		// nil index: incremental batches are file-sized, direct probes
@@ -5472,6 +5517,7 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 					// never sees that placeholder (it resolves the
 					// extractor's own, often import-pinned, target).
 					restubRoundTrip: roundTrip,
+					parentRebind:    !roundTrip && concreteParentBinding(edge),
 				})
 			case restored:
 				// Persist an in-place provenance restore even when To is unchanged.
@@ -5530,6 +5576,7 @@ type reindexJob struct {
 	// bound back to the target it held before the re-parse; the
 	// cross-package guard leaves it alone (guardCrossPackageCallEdges).
 	restubRoundTrip bool
+	parentRebind    bool
 }
 
 // restubPrevToKey is the edge Meta key graph.StashRestubProvenance records
@@ -6521,13 +6568,24 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 
+	own := r.cppOwnClassMethods(e, candidates)
+	if len(own) > 0 {
+		candidates = own
+	}
+
 	// Per-language scope-based static resolver. Consulted before the
 	// generic locality cascade so C file-static / C++ namespace +
 	// ADL / Java enclosing-class / PHP namespace + parent::/self::
 	// rules can land a precise binding when their evidence is strong.
 	// Returns nil when no language-specific rule applies; the cascade
 	// below then runs unchanged.
-	if pick := r.preferScopeCandidate(e, funcName, candidates); pick != nil {
+	pick := r.preferScopeCandidate(e, funcName, candidates)
+	if pick == nil && len(own) == 1 {
+		// The arguments need not match: a definition outside the class doesn't
+		// repeat the default ones.
+		pick = own[0]
+	}
+	if pick != nil {
 		e.To = pick.ID
 		e.Origin = graph.OriginASTResolved
 		e.Confidence = 0.92
@@ -7136,16 +7194,50 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		// corroboration, which Rust re-exports and unsplit `use a::{b, c}`
 		// import groups routinely leave unresolved.
 		// Pass 1: same-directory + exact type match (highest confidence).
+		// When the extractor marked the receiver as the caller's own class
+		// (receiver_self: Python `self.helper()` / `cls.helper()`), the
+		// method in the caller's own file wins. Otherwise, for a Python
+		// caller, same-named classes in sibling modules are different
+		// classes: when two or more modules of the directory declare the
+		// method on that type name, the match is ambiguous and the call
+		// stays unresolved rather than binding to whichever came first. A
+		// stub and its implementation (state.pyi, state.py) are one module.
+		// The caller's own module
+		// counts as one of them here, because the type name may have been
+		// written qualified (`beta.State`) and stamped bare. Other languages
+		// keep the first match: Go and C-family types legitimately spread
+		// one type's methods across the files of a directory (build-tag
+		// variants, header and source), and Rust impl blocks may sit in
+		// sibling files.
+		ownClass, _ := e.Meta["receiver_self"].(bool)
+		var dirMatch *graph.Node
+		dirModules := map[string]bool{}
 		for _, c := range rawCandidates {
-			if c.Kind == graph.KindMethod &&
-				r.dirFor(c.FilePath) == callerDir &&
-				nodeReceiverType(c) == receiverType {
-				e.To = c.ID
-				e.Confidence = 0.95
-				e.Origin = graph.OriginASTResolved
-				stats.Resolved++
+			if c.Kind != graph.KindMethod ||
+				r.dirFor(c.FilePath) != callerDir ||
+				nodeReceiverType(c) != receiverType {
+				continue
+			}
+			if ownClass && c.FilePath == e.FilePath {
+				dirMatch = c
+				dirModules = map[string]bool{c.FilePath: true}
+				break
+			}
+			if dirMatch == nil {
+				dirMatch = c
+			}
+			dirModules[pythonModuleKey(c.FilePath)] = true
+		}
+		if dirMatch != nil {
+			if len(dirModules) > 1 && isPythonSourcePath(e.FilePath) {
+				stats.Unresolved++
 				return
 			}
+			e.To = dirMatch.ID
+			e.Confidence = 0.95
+			e.Origin = graph.OriginASTResolved
+			stats.Resolved++
+			return
 		}
 		// Pass 2: exact type match, any directory, over the UNFILTERED
 		// candidate set with a uniqueness guard (so a same-named type in

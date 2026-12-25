@@ -817,7 +817,7 @@ type Indexer struct {
 
 	// The edit-delta timer and watcher tests wrap the scoped resolver here.
 	// The wrapper returns its dropped caller files to the mutation's fence.
-	incrementalResolveFilesHook func([]string) []string
+	incrementalResolveFilesHook func([]string) *resolver.ResolveStats
 	// incrementalCatchupHook observes resolution-dependent incremental tails.
 	// It is nil in production and lets focused tests prove a watcher storm runs
 	// each tail once after the bounded mutation batch, never once per chunk.
@@ -2975,6 +2975,7 @@ func isFunctionShapeEdge(kind graph.EdgeKind) bool {
 }
 
 func (idx *Indexer) applyRepoPrefix(nodes []*graph.Node, edges []*graph.Edge) {
+	graph.RecordObjectCallForm(edges)
 	// Stamp WorkspaceID / ProjectID on every node emitted by this
 	// indexer regardless of mode — single-repo and multi-repo both
 	// need the boundary slugs for query scoping and contract
@@ -8847,6 +8848,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			result.DerivedInvalidation.Merge(retryDerived)
 			result.joinRetryFiles(retryFiles)
 			if full {
+				markerBatch.retainParentBindingsForInference(nil, true)
 				if err := idx.resolveAll(); err != nil {
 					idx.logger.Error("indexer: full resolution retry failed", zap.Error(err))
 					markerBatch.recordCatchupErr(err)
@@ -8857,6 +8859,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 				idx.persistRefFactsForFiles(retryFiles)
 			}
 		}
+		markerBatch.includeParentRebinds(&result.DerivedInvalidation)
 		if markerBatch.resolutionWriteRefused() {
 			result.ResolutionWriteRefused = true
 			retrySaveFiles := appendUniqueSorted(

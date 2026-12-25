@@ -110,7 +110,14 @@ import (
 // not the type its name suggests.
 // A bare Go name passed as a value binds to a function of its file, never to a
 // method.
-const ResolutionSemanticsVersion = 29
+// A Python self/cls method call binds to the method in the caller's file; other
+// Python class-typed calls with matches in two or more modules of the caller's
+// directory stay unresolved instead of taking the first.
+// A bare call in a C++ method binds to a method of the caller's class, or of the
+// nearest class it derives from, before any other candidate.
+// A call on an object waits for rebinding under the form the parser recorded,
+// so after a save it binds again the way a fresh index binds it.
+const ResolutionSemanticsVersion = 30
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

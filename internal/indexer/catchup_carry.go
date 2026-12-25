@@ -539,6 +539,11 @@ func (b *reparsePendingEnrichmentBatch) takeCarriedEvidence(from *reparsePending
 	b.exportsChanged = from.exportsChanged
 	b.renamedRequireCallers = from.renamedRequireCallers
 	b.priorJSForwarders = from.priorJSForwarders
+	b.priorParentBindings = from.priorParentBindings
+	b.reboundCSharpParent = b.reboundCSharpParent || from.reboundCSharpParent
+	if len(from.reboundParentTypes) != 0 {
+		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, from.reboundParentTypes...)
+	}
 }
 
 // runCatchup runs the parked catch-up until none is left or hold yields. With
@@ -678,6 +683,7 @@ func (idx *Indexer) parkCatchup(work *catchupWork) {
 
 // interruptCatchup queues a full retry for a catch-up a panic cut short.
 func (idx *Indexer) interruptCatchup(work *catchupWork) {
+	work.batch.includeParentRebinds(&work.result.DerivedInvalidation)
 	idx.recordPendingResolutionRetry(work.touchedFiles(), true, work.result.DerivedInvalidation)
 	idx.finishCatchup(work, errCatchupInterrupted)
 }

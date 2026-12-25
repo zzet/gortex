@@ -138,3 +138,92 @@ func TestStartupWithUnresolvedReferencesTakesNoSymbolForUnused(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "package a\n\ntype Used struct{ N int }\n\nfunc Shared() int { return 1 }\n", strings.TrimRight(string(after), "\n")+"\n")
 }
+
+func TestStartupWithUnresolvedReferencesRefusesRenameMoveAndInline(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"repo-a/go.mod":   "module example.com/a\n\ngo 1.22\n",
+		"repo-a/types.go": "package a\n\nfunc Shared() int { return 1 }\n",
+		"repo-b/go.mod":   "module example.com/b\n\ngo 1.22\n\nrequire example.com/a v1.0.0\n",
+		"repo-b/share.go": "package b\n\nimport \"example.com/a\"\n\nfunc Share() int { return a.Shared() }\n",
+		"repo-a/twice.go": "package a\n\nfunc Twice(n int) int { return n * 2 }\n\nfunc Four() int { return Twice(Twice(1)) }\n",
+	}
+	for path, body := range files {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(root, path)), 0o755))
+		writeGapFile(t, filepath.Join(root, path), body)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	gc := &config.GlobalConfig{Repos: []config.RepoEntry{
+		{Path: filepath.Join(root, "repo-a"), Name: "repo-a", Workspace: "shared"},
+		{Path: filepath.Join(root, "repo-b"), Name: "repo-b", Workspace: "shared"}}}
+	gc.SetConfigPath(cfgPath)
+	require.NoError(t, gc.Save())
+	cm, err := config.NewConfigManager(cfgPath)
+	require.NoError(t, err)
+	g := graph.New()
+	mi := indexer.NewMultiIndexer(g, testRegistry(), search.NewNull(), cm, zap.NewNop())
+	srv := NewServer(query.NewEngine(g), g, nil, nil, zap.NewNop(), nil, MultiRepoOptions{MultiIndexer: mi, ConfigManager: cm})
+	mi.BeginParallelBatch()
+	for _, entry := range cm.Global().ReposSnapshot() {
+		_, err := mi.TrackRepoCtx(t.Context(), entry)
+		require.NoError(t, err)
+	}
+	srv.PublishReadiness("resolve", false, nil)
+
+	calls := []struct {
+		tool string
+		args map[string]any
+	}{
+		{"rename_symbol", map[string]any{"new_name": "Renamed"}},
+		{"move_symbol", map[string]any{"target_file": "repo-a/sub/moved.go", "target_package": "sub"}},
+		{"inline_symbol", map[string]any{}},
+		{"inline_symbol", map[string]any{"delete_after": false}},
+		{"inline_symbol", map[string]any{"id": "repo-a/twice.go::Twice"}},
+	}
+	run := func(tool string, args map[string]any, dryRun bool) *mcp.CallToolResult {
+		t.Helper()
+		full := map[string]any{"id": "repo-a/types.go::Shared", "dry_run": dryRun}
+		for key, value := range args {
+			full[key] = value
+		}
+		return callTool(t, srv, tool, full)
+	}
+	unchanged := func() {
+		t.Helper()
+		for path, body := range files {
+			now, err := os.ReadFile(filepath.Join(root, path))
+			require.NoError(t, err)
+			require.Equal(t, body, string(now), path)
+		}
+		require.NoFileExists(t, filepath.Join(root, "repo-a", "sub", "moved.go"))
+	}
+	for _, call := range calls {
+		res := run(call.tool, call.args, false)
+		unchanged()
+		require.True(t, res.IsError, call.tool)
+		text, _ := singleTextContent(res)
+		assert.Contains(t, text, `"error_code":"file_view_pending"`, call.tool)
+		assert.Contains(t, text, `"reason":"references_unresolved"`, call.tool)
+		assert.Contains(t, text, `"phase":"resolve"`, call.tool)
+		assert.Contains(t, text, "nothing was changed", call.tool)
+
+		preview := decodeJSONResult(t, run(call.tool, call.args, true))
+		assert.Equal(t, false, preview["complete"], call.tool)
+		assert.Contains(t, preview["reference_count_note"], "not final", call.tool)
+	}
+	assert.Equal(t, "refused", decodeJSONResult(t, run("inline_symbol", calls[len(calls)-1].args, true))["status"])
+
+	require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
+	mi.EndBatch()
+	srv.PublishReadiness("ready", true, nil)
+	require.True(t, mi.RelationsPending(), "semantic enrichment is still open")
+
+	applied := decodeJSONResult(t, run("rename_symbol", calls[0].args, false))
+	assert.Equal(t, "applied", applied["status"], applied)
+	assert.NotContains(t, applied, "reference_count_note")
+	for path, want := range map[string]string{"repo-a/types.go": "func Renamed()", "repo-b/share.go": "a.Renamed()"} {
+		now, err := os.ReadFile(filepath.Join(root, path))
+		require.NoError(t, err)
+		assert.Contains(t, string(now), want, path)
+	}
+}

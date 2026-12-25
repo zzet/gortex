@@ -136,6 +136,9 @@ type cppDeferredCall struct {
 	name     string
 	line     int
 	isMember bool
+	// bare marks a call written as the name alone: size(), not ::size(),
+	// std::size() or key.size().
+	bare     bool
 	receiver string
 	argTypes []string
 }
@@ -221,6 +224,7 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 				calls = append(calls, cppDeferredCall{
 					name:     m.Captures["call.name"].Text,
 					line:     expr.StartLine + 1,
+					bare:     true,
 					argTypes: extractCppCallArgTypes(expr.Node, src),
 				})
 			}
@@ -251,6 +255,12 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 		emitCppReferenceForms(root, src, filePath, fileID, funcRanges, result)
 	})
 
+	methods := make(map[string]bool)
+	for _, n := range result.Nodes {
+		if n.Kind == graph.KindMethod {
+			methods[n.ID] = true
+		}
+	}
 	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
 		if callerID == "" {
@@ -269,6 +279,13 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 			edge.Meta = map[string]any{
 				"scope_arg_types": strings.Join(c.argTypes, ","),
 			}
+		}
+		if c.bare && methods[callerID] {
+			// Only such a call looks in the caller's class first.
+			if edge.Meta == nil {
+				edge.Meta = map[string]any{}
+			}
+			edge.Meta["scope_kind"] = "unqualified"
 		}
 		if c.isMember && c.receiver != "" {
 			stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, nil, result))
@@ -317,6 +334,7 @@ func (e *CppExtractor) emitClass(m parser.QueryResult, flavor, filePath, fileID 
 	if parent := extractCppParentClass(def.Node, src); parent != "" {
 		meta["scope_parent"] = parent
 	}
+	stampCppBases(meta, def.Node, src)
 	if !emitCppTypeNode(def.Node, classID, className, filePath, fileID, def.StartLine+1, def.EndLine+1, meta, result, seen) {
 		return
 	}
@@ -360,6 +378,7 @@ func emitCppTypeNode(spec *sitter.Node, id, name, filePath, fileID string, start
 	seen[cppTypeMarker(filePath, name)] = true
 	if !hasBody {
 		seen[cppForwardMarker(id)] = true
+		meta["declaration_only"] = true
 	}
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
@@ -817,6 +836,35 @@ func extractCppParentClass(classNode *sitter.Node, src []byte) string {
 		}
 	}
 	return ""
+}
+
+// stampCppBases records every direct base of a class or struct, qualified as
+// written and without template arguments (`ns::Base<int>` → `ns::Base`).
+// scope_parent holds only the first one that is no template.
+func stampCppBases(meta map[string]any, typeNode *sitter.Node, src []byte) {
+	var bases []string
+	for i, _nc := 0, int(typeNode.NamedChildCount()); i < _nc; i++ {
+		clause := typeNode.NamedChild(i)
+		if clause.Type() != "base_class_clause" {
+			continue
+		}
+		for j, _nc := 0, int(clause.NamedChildCount()); j < _nc; j++ {
+			var parts []string
+			base := clause.NamedChild(j)
+			for base != nil && base.Type() == "qualified_identifier" {
+				if scope := base.ChildByFieldName("scope"); scope != nil {
+					parts = append(parts, cppScopeSegment(scope, src))
+				}
+				base = base.ChildByFieldName("name")
+			}
+			if base != nil && (base.Type() == "type_identifier" || base.Type() == "template_type") {
+				bases = append(bases, strings.Join(append(parts, cppScopeSegment(base, src)), "::"))
+			}
+		}
+	}
+	if len(bases) > 0 {
+		meta["scope_bases"] = strings.Join(bases, ",")
+	}
 }
 
 // extractCppCallArgTypes returns the type-name hints harvested from a

@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
 )
 
 // The stepped chain fold, wired into the compactor.
@@ -74,7 +75,10 @@ func (b storeChainFoldBackend) BeginChainFold(ctx context.Context, chain []int64
 	if destination, _ := ctx.Value(foldDestinationOwnershipKey{}).(*foldDestinationOwnership); destination != nil {
 		flight = destination.flight
 	}
-	fold, err := b.store.BeginChainFold(ctx, store_sqlite.ChainFoldRequest{Chain: chain, To: to, Owner: owner, StepTarget: target, BuildFlight: flight})
+	fold, err := b.store.BeginChainFold(ctx, store_sqlite.ChainFoldRequest{
+		Chain: chain, To: to, Owner: owner, StepTarget: target, BuildFlight: flight,
+		Repairable: graphview.RepairableByLayersAbove,
+	})
 	if err != nil {
 		return nil, err
 	}

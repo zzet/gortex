@@ -160,6 +160,23 @@ func TestReuseQualifierPreservesFieldBoundaries(t *testing.T) {
 	require.Nil(t, lookupReuseVal(reuse, fresh), "moving the same bytes across fields changes the evidence")
 }
 
+func TestReuseQualifierSeparatesSelfReceiver(t *testing.T) {
+	// `self.helper()` binds to the caller's own class file; `other.helper()`
+	// with `other: beta.State` in the same caller carries the same bare
+	// receiver_type and may stay unresolved. It must not reuse the self bind.
+	old := &graph.Edge{From: "svc/zeta.py::State.merge", To: "svc/zeta.py::State.helper", Kind: graph.EdgeCalls,
+		Meta: map[string]any{"receiver_type": "State", "receiver_self": true}}
+	target := &graph.Node{ID: old.To, Name: "helper"}
+	reuse := make(map[reuseKey]*reuseVal)
+	recordReuseEdge(reuse, old, target, false)
+	self := &graph.Edge{From: old.From, To: "unresolved::*.helper", Kind: old.Kind,
+		Meta: map[string]any{"receiver_type": "State", "receiver_self": true}}
+	require.NotNil(t, lookupReuseVal(reuse, self))
+	other := &graph.Edge{From: old.From, To: "unresolved::*.helper", Kind: old.Kind,
+		Meta: map[string]any{"receiver_type": "State"}}
+	require.Nil(t, lookupReuseVal(reuse, other), "an annotation-typed call must not reuse a self call's binding")
+}
+
 func TestUnqualifiedReuseKeysDoNotAllocatePerEntry(t *testing.T) {
 	names := [...]string{"one", "two", "three", "four"}
 	reuse := make(map[reuseKey]*reuseVal, len(names))

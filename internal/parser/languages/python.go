@@ -415,8 +415,12 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				// idiomatic Python. It is also the shape an inherited
 				// method needs: the declaring class may be an ancestor,
 				// which a name-only match cannot find.
+				// receiver_self tells the resolver the type is the
+				// caller's own class, as opposed to a type name read
+				// from an annotation that may have been qualified
+				// (`other: beta.State` is stamped as bare `State`).
 				if cls := pyEnclosingClassName(c.expr, src); cls != "" {
-					edge.Meta = map[string]any{"receiver_type": cls}
+					edge.Meta = map[string]any{"receiver_type": cls, "receiver_self": true}
 				}
 			default:
 				if recvType, ok := scoped.lookup(ownerFunc, c.receiver); ok {
