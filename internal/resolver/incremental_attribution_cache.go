@@ -125,7 +125,7 @@ func (r *Resolver) runFileAttributionPassesForFilesLocked(frontier incrementalFi
 	if r.writeRefused() {
 		return
 	}
-	r.attributeNonGoModuleImportsForFiles(frontier.paths)
+	r.attributeNonGoModuleImportsForFiles(frontier.nodesByFile)
 	legs.lap("module_imports")
 	if r.writeRefused() {
 		return

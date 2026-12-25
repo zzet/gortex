@@ -5199,11 +5199,12 @@ func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string) {
 	if r.writeRefused() {
 		return
 	}
-	r.mergeCSharpPartialTypesForFiles(map[string][]*graph.Node{filePath: r.incrementalFileNodes(filePath)})
+	nodesByFile := map[string][]*graph.Node{filePath: r.incrementalFileNodes(filePath)}
+	r.mergeCSharpPartialTypesForFiles(nodesByFile)
 	if r.writeRefused() {
 		return
 	}
-	r.attributeNonGoModuleImportsForFiles([]string{filePath})
+	r.attributeNonGoModuleImportsForFiles(nodesByFile)
 }
 
 // ResolveIncomingForFile is the reverse of ResolveFile: instead of

@@ -3,7 +3,7 @@
 package indexer
 
 import (
-	"os"
+	"context"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -13,42 +13,113 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/search"
 )
 
-// A save of a Python file must attribute its standard-library and
-// third-party imports to module nodes, with their EdgeDependsOnModule
-// edges, as a fresh index does.
-func TestSaveAttributesPythonModuleImports(t *testing.T) {
-	const app = "import os\nimport requests\n\n\ndef run():\n    return os.getcwd(), requests\n"
-	root := t.TempDir()
-	path := filepath.Join(root, "app.py")
-	require.NoError(t, os.WriteFile(path, []byte(app), 0o600))
-	index := func() (*Indexer, graph.Store) {
-		reg := parser.NewRegistry()
-		reg.Register(languages.NewPythonExtractor())
-		g := graph.New()
-		idx := New(g, reg, config.Default().Index, zap.NewNop())
-		idx.SetRepoPrefix("repo")
-		_, err := idx.Index(root)
-		require.NoError(t, err)
-		idx.ResolveAll()
-		return idx, g
+// A save attributes Python and Dart imports of standard-library and
+// third-party modules to module nodes, with their EdgeDependsOnModule edges,
+// as a fresh index does: on the in-memory and SQLite stores, for a single-file
+// save and for a repository-level incremental reindex.
+func TestSaveAttributesModuleImports(t *testing.T) {
+	const (
+		a1 = "import os\nimport requests\n\n\ndef run():\n    return os.getcwd(), requests\n"
+		b1 = "def g():\n    return 1\n"
+		c1 = "import 'dart:async';\nimport 'package:http/http.dart';\n\nvoid main() {}\n"
+	)
+	files := []string{"a.py", "b.py", "c.dart"}
+	steps := []struct {
+		name  string
+		edits map[string]string
+		want  map[string][]string // file -> expected module edges after the step
+	}{
+		{"comment-only save", map[string]string{"a.py": "# edited\n" + a1}, map[string][]string{"a.py": {
+			"depends_on_module module::pypi:requests", "depends_on_module module::python:stdlib::os",
+			"imports module::pypi:requests", "imports module::python:stdlib::os",
+		}}},
+		{"two files importing one module", map[string]string{
+			"a.py": "import json\n# edited\n" + a1,
+			"b.py": "import json\n" + b1,
+		}, map[string][]string{"b.py": {"depends_on_module module::python:stdlib::json", "imports module::python:stdlib::json"}}},
+		{"removed import", map[string]string{"a.py": "import json\nimport os\n"}, map[string][]string{"a.py": {
+			"depends_on_module module::python:stdlib::json", "depends_on_module module::python:stdlib::os",
+			"imports module::python:stdlib::json", "imports module::python:stdlib::os",
+		}}},
+		{"dart", map[string]string{"c.dart": "// edited\n" + c1}, map[string][]string{"c.dart": {
+			"depends_on_module module::dart:stdlib::async", "depends_on_module module::pub:http",
+			"imports module::dart:stdlib::async", "imports module::pub:http",
+		}}},
 	}
-	idx, saved := index()
-	require.NoError(t, os.WriteFile(path, []byte("# edited\n"+app), 0o600))
-	require.NoError(t, idx.IndexFile(path))
-	_, fresh := index()
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		for _, saveKind := range []string{"file", "repo"} {
+			t.Run(storeKind+"/"+saveKind, func(t *testing.T) {
+				write := func(root string, contents map[string]string) {
+					for rel, body := range contents {
+						writeFileMk(t, filepath.Join(root, rel), body)
+					}
+				}
+				index := func(root string) (graph.Store, func(...string)) {
+					var store graph.Store = graph.New()
+					if storeKind == "sqlite" {
+						_, store = newSQLiteIndexer(t)
+					}
+					registry := newTestRegistry()
+					registry.Register(languages.NewPythonExtractor())
+					registry.Register(languages.NewDartExtractor())
+					if saveKind == "file" {
+						idx := New(store, registry, config.Default().Index, zap.NewNop())
+						idx.SetRepoPrefix("repo")
+						_, err := idx.Index(root)
+						require.NoError(t, err)
+						idx.ResolveAll()
+						return store, func(paths ...string) {
+							for _, path := range paths {
+								require.NoError(t, idx.IndexFile(path))
+							}
+						}
+					}
+					cfg := &config.GlobalConfig{Repos: []config.RepoEntry{{Name: "repo", Path: root}}}
+					cfg.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
+					require.NoError(t, cfg.Save())
+					manager, err := config.NewConfigManager(cfg.ConfigPath())
+					require.NoError(t, err)
+					mi := NewMultiIndexer(store, registry, search.NewNull(), manager, zap.NewNop())
+					t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+					_, err = mi.IndexAll()
+					require.NoError(t, err)
+					return store, func(paths ...string) {
+						_, err := mi.IncrementalReindexRepo("repo", paths)
+						require.NoError(t, err)
+					}
+				}
 
-	want := moduleEdges(fresh, "repo/app.py")
-	require.Equal(t, []string{
-		"depends_on_module module::pypi:requests",
-		"depends_on_module module::python:stdlib::os",
-		"imports module::pypi:requests",
-		"imports module::python:stdlib::os",
-	}, want)
-	require.Equal(t, want, moduleEdges(saved, "repo/app.py"))
+				tree := map[string]string{"a.py": a1, "b.py": b1, "c.dart": c1}
+				root := t.TempDir()
+				write(root, tree)
+				store, save := index(root)
+				for _, step := range steps {
+					var paths []string
+					for rel, body := range step.edits {
+						tree[rel] = body
+						paths = append(paths, filepath.Join(root, rel))
+					}
+					sort.Strings(paths)
+					write(root, step.edits)
+					save(paths...)
+
+					freshRoot := t.TempDir()
+					write(freshRoot, tree)
+					fresh, _ := index(freshRoot)
+					for rel, want := range step.want {
+						require.Equal(t, want, moduleEdges(fresh, "repo/"+rel), "%s: fresh index of %s", step.name, rel)
+					}
+					for _, rel := range files {
+						require.Equal(t, moduleEdges(fresh, "repo/"+rel), moduleEdges(store, "repo/"+rel), "%s: save of %s", step.name, rel)
+					}
+				}
+			})
+		}
+	}
 }
 
 func moduleEdges(g graph.Store, file string) []string {

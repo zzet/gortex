@@ -76,33 +76,31 @@ func (r *Resolver) attributeNonGoModuleImports() {
 // attributeNonGoModuleImportsForFiles is the save-path form of
 // attributeNonGoModuleImports: it attributes the external imports of the
 // saved files only, so a save gives an import the same module target and
-// EdgeDependsOnModule edge a whole index does.
-func (r *Resolver) attributeNonGoModuleImportsForFiles(filePaths []string) {
-	if !r.graphHasLanguage("python") && !r.graphHasLanguage("dart") {
-		return
-	}
+// EdgeDependsOnModule edge a whole index does. nodesByFile holds the saved
+// files' nodes, as the caller already read them; only each file node's own
+// edges are read, and a save with no Python or Dart file reads nothing.
+func (r *Resolver) attributeNonGoModuleImportsForFiles(nodesByFile map[string][]*graph.Node) {
 	var plan moduleImportPlan
 	existingDepends := make(map[string]map[string]struct{})
-	for _, path := range filePaths {
-		var file *graph.Node
-		for _, n := range r.incrementalFileNodes(path) {
-			if n != nil && n.Kind == graph.KindFile {
-				file = n
-				break
-			}
-		}
-		if file == nil || (file.Language != "python" && file.Language != "dart") {
-			continue
-		}
-		for _, e := range r.fileOutEdges(path) {
-			if e == nil || e.From != file.ID {
+	for _, nodes := range nodesByFile {
+		for _, file := range nodes {
+			if file == nil || file.Kind != graph.KindFile || (file.Language != "python" && file.Language != "dart") {
 				continue
 			}
-			switch {
-			case e.Kind == graph.EdgeDependsOnModule:
-				addDependsOnModule(existingDepends, e)
-			case e.Kind == graph.EdgeImports && strings.HasPrefix(e.To, "external::"):
-				plan.add(e, file.Language)
+			var edges []*graph.Edge
+			if r.incrementalOutByNode != nil {
+				edges = r.incrementalOutByNode[file.ID]
+			} else {
+				edges = r.graph.GetOutEdges(file.ID)
+			}
+			for _, e := range edges {
+				switch {
+				case e == nil:
+				case e.Kind == graph.EdgeDependsOnModule:
+					addDependsOnModule(existingDepends, e)
+				case e.Kind == graph.EdgeImports && strings.HasPrefix(e.To, "external::"):
+					plan.add(e, file.Language)
+				}
 			}
 		}
 	}
@@ -349,9 +347,8 @@ func buildNonGoModuleNode(seed moduleSeed) *graph.Node {
 	}
 }
 
-// moduleSeed is exported only at the package scope for the
-// pendingEdge / moduleSeeds maps above. Unique per moduleID; later
-// edges with the same module reuse the seed.
+// moduleSeed describes the module node one moduleImportPlan creates.
+// Unique per moduleID; later imports of the same module reuse the seed.
 type moduleSeed struct {
 	id       string
 	language string
