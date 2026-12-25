@@ -317,6 +317,8 @@ func isJavaTypeName(name string) bool {
 	if i := strings.LastIndex(name, "."); i >= 0 {
 		name = name[i+1:]
 	}
+	// A leading underscore (`_Internal`) does not change the case test.
+	name = strings.TrimLeft(name, "_")
 	if name == "" {
 		return false
 	}

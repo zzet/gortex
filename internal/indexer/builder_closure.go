@@ -866,7 +866,28 @@ func (w *closureWalk) collectIntroduced(
 			}
 		}
 	}
+	for _, graphPath := range w.pythonStemFiles(refs.pythonStems) {
+		out[graphPath] = struct{}{}
+	}
 	return semantic
+}
+
+// pythonStemFiles places relative Python imports, which the resolver binds to
+// the file of their stem (resolvePythonRelativeImport), not by the cascade.
+func (w *closureWalk) pythonStemFiles(stems map[string]struct{}) []string {
+	if len(stems) == 0 {
+		return nil
+	}
+	w.buildDirIndexes()
+	var out []string
+	for stem := range stems {
+		for _, suffix := range []string{".py", "/__init__.py"} {
+			if _, ok := w.fileIndex[stem+suffix]; ok {
+				out = append(out, stem+suffix)
+			}
+		}
+	}
+	return out
 }
 
 // placeQualified offers the files that define a symbol the change reaches
@@ -1463,6 +1484,9 @@ type closureRefs struct {
 	semantic *builderSemanticTarget
 	// markdownLinks holds the repo-relative files that Markdown path links name.
 	markdownLinks map[string]struct{}
+	// pythonStems holds the stems of relative Python imports. They are graph
+	// paths: extractInto parses under the prefixed path.
+	pythonStems map[string]struct{}
 }
 
 // addImport records one import specifier against the file currently being
@@ -1544,6 +1568,11 @@ func (r *closureRefs) addEndpoint(id string) {
 	case name == "":
 	case strings.HasPrefix(name, "import::"):
 		r.addImportSpecifier(strings.TrimPrefix(name, "import::"))
+	case strings.HasPrefix(name, "pyrel::"):
+		if r.pythonStems == nil {
+			r.pythonStems = map[string]struct{}{}
+		}
+		r.pythonStems[strings.TrimPrefix(name, "pyrel::")] = struct{}{}
 	case strings.HasPrefix(name, "extern::"):
 		rest := strings.TrimPrefix(name, "extern::")
 		if i := strings.LastIndex(rest, "::"); i > 0 {
@@ -1696,34 +1725,29 @@ func closureBareName(raw string) string {
 // cascade: whether the arm hits is a question about the POST-change graph the
 // resolver will run on, which this walk cannot answer.
 //
+// A relative Python import (`unresolved::pyrel::<stem>`) is not an import path
+// and does not come here: the resolver binds it to the file of its stem, and
+// pythonStemFiles places that file.
+//
 // resolveRelativeImports' own arms (relative_imports.go) are deliberately NOT
-// mirrored, and the reason is measured rather than assumed. That pass keys on
-// what `e.To` still is when it runs (:171-253), and it runs at
-// resolver.go:1808 — after the resolve loop has already put every
-// `unresolved::import::…` edge through resolveImport, which ends by stamping
-// `e.To = "external::" + importPath` (resolver.go:4123). Only two of the pass's
-// four families survive that rewrite: the `pyrel::` branch (:185-191), whose
-// targets the per-edge resolver leaves untouched by contract
-// (resolver.go:3628-3635), and the `external::` branch's python/dart arms
-// (:192-203). The C-family (:204-241) and PHP (:242-249) arms both test for an
-// `unresolved::import::` prefix the rewrite has already destroyed, so on the
-// whole-index path they bind nothing at all. Measured on the parity fixture,
-// indexed by the real indexer and resolved by the real resolver:
+// mirrored, and the reason is measured rather than assumed. That pass runs after
+// the resolve loop has already put every `unresolved::import::…` edge through
+// resolveImport, which ends by stamping `e.To = "external::" + importPath`. The
+// C-family and PHP arms both test for the `unresolved::import::` prefix the
+// rewrite has already destroyed, so on the whole-index path they bind nothing at
+// all. Measured on the parity fixture, indexed by the real indexer and resolved
+// by the real resolver:
 //
 //	csame/main.cpp   #include "sibling.h"          -> external::sibling.h
 //	native/main.cpp  #include "helper.h"           -> external::helper.h
 //	phpdir/app.php   require __DIR__ . '/lib.php'  -> external::/lib.php
-//	pypkg/app.py     from . import leaf            -> external::pypkg/leaf
 //
-// (the python one misses for a second reason as well: resolvePython probes its
-// stem against node IDs, which carry the repository prefix, while the stem
-// arrives without one.) Mirroring an arm that binds nothing is cost with no
-// no-drop benefit, so the closure places nothing for those shapes — and the
-// differential is the alarm rather than a comment:
-// TestClosureLeavesTheRelativeImportPassShapesUnplaced runs the real build over
-// exactly those three shapes and requires the composed reader to equal a whole
-// index WITHOUT them. The day that pass reaches those edges, it goes red and
-// names the mirror that then has to be written.
+// Mirroring an arm that binds nothing is cost with no no-drop benefit, so the
+// closure places nothing for those shapes — and the differential is the alarm
+// rather than a comment: TestClosureLeavesTheRelativeImportPassShapesUnplaced
+// runs the real build over those shapes and requires the composed reader to
+// equal a whole index WITHOUT them. The day that pass reaches those edges, it
+// goes red and names the mirror that then has to be written.
 func (w *closureWalk) importedFiles(importPath string, callers []string) []string {
 	if importPath == "" {
 		return nil

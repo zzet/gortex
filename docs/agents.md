@@ -22,7 +22,7 @@ commands accept `--agents=<csv>` to constrain setup and
 
 Agent sessions inherit a view from their CWD. A linked worktree is discovered automatically as an overlay over its Git family's designated primary; agents should not explicitly track it unless the user asks for a dedicated logical graph. Overall queries remain coherent: overlay and primary results are composed, overlay data wins only for duplicate logical identities, and tombstones hide deleted base identities.
 
-Agents must inspect response freshness. `exact: false` means the requested view was not served, and every fallback is read-only. Use `require_exact: true` to reject fallback, `require_fresh: true` to wait for current filesystem state, and an absolute RFC3339 `wait_deadline` to bound the wait. When CWD is not the target, pass an explicit selector such as `view:{kind:"worktree",checkout_id:"…"}` or `view:{kind:"git_ref",value:"refs/heads/release",graph_id:"…"}`. Inactive refs provide immutable committed source and structural graph only—no working-copy LSP, `search.text`, or edits. Exact worktree edits are supported through the approved coordinator-backed path.
+Agents must inspect response freshness. `exact: false` means the requested view was not served, and every fallback is read-only. Use `require_exact: true` to reject fallback, `require_fresh: true` to wait for current filesystem state, and an absolute RFC3339 `wait_deadline` to bound the wait. When CWD is not the target, pass an explicit selector such as `view:{kind:"worktree",checkout_id:"…"}` or `view:{kind:"git_ref",value:"refs/heads/release",graph_id:"…"}`. Inactive refs provide immutable source and structure with no working-copy LSP or edits. Exact `git_ref` views also support [bounded literal searches](mcp.md#literal-search-on-a-git-ref). Exact worktree edits are supported through the approved coordinator-backed path.
 
 Checkout removal and primary changes are destructive administration. Preview primary closure, family forget, and `set-primary` effects and obtain explicit user confirmation before confirming them.
 
@@ -358,6 +358,35 @@ runs in. Otherwise doctor uses the value from that shell.
 > localization terminal deny is daemon-independent and deliberately stays
 > live. Enforcement resumes automatically on the next tool call once the
 > daemon is back.
+
+#### When Claude Code's `deny` posture blocks a call
+
+`--mode=deny` returns `permissionDecision: "deny"` for a native `Read`,
+`Grep` or `Glob` only when all of these hold (the localization terminal deny is
+separate and ignores the posture):
+
+- **The target is source code the daemon confirms is indexed.** The hook asks
+  the daemon on each call.
+- **Its repository is ready.** While it is loading or could not be loaded,
+  native reads and searches are allowed.
+- **An agent is connected to Gortex for this workspace.** If the daemon reports
+  no agent MCP session for the workspace, and the hook has not seen a Gortex
+  tool call from this session, the hook allows the call and says so once per
+  session. Another session in the same workspace counts, so `deny` can still
+  block a session that has no Gortex tools itself.
+
+If the daemon is reachable but does not answer in time, or it tracks the file
+but has not indexed it yet, `Read` gets advice in `additionalContext` with no
+`permissionDecision`. This is the same text in `deny`, `enrich`,
+`consult-unlock` and `nudge`, because the postures only change what happens to
+a call that would be denied. A busy daemon can therefore make the postures look
+identical.
+
+To compare postures by hand, wait until `gortex daemon status` reports
+`ready`. Then use a new `session_id` for each posture, and first send it a
+`PreToolUse` event for a Gortex MCP tool with `--mode=deny`. Without that event,
+`deny` stands down when no agent is connected; sending it with
+`--mode=consult-unlock` would unlock native reads.
 
 ### aider
 

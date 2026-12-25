@@ -295,6 +295,20 @@ func TestWorktreeSaveDropsWhatATypeNoLongerImplements(t *testing.T) {
 	}
 }
 
+// The result of a call into another module, passed on to a function outside the
+// repository or to a builtin, stays an argument of the same function. A save
+// links the inner call first, and its target names no repository.
+func TestSaveKeepsArgumentsOfOutsideFunctions(t *testing.T) {
+	const use = "package use\n\nimport (\n\t\"strings\"\n\n\t\"example.org/names\"\n)\n\nfunc Use(id string) bool {\n\tif len(names.Of(id)) == 0 {\n\t\treturn false\n\t}\n\treturn strings.HasPrefix(names.Of(id), \"a\")\n}\n"
+	r := newLinkRepo(t, map[string]string{"go.mod": "module example.test/use\n\ngo 1.24\n", "use.go": use})
+	for _, added := range []string{"\nfunc Added() {}\n", ""} {
+		r.save(map[string]string{"use.go": use + added})
+		r.requireEdge("dep::example.org/names::Of -arg_of-> repo::stdlib::strings::HasPrefix")
+		r.requireEdge("dep::example.org/names::Of -arg_of-> repo::builtin::go::len")
+		r.requireFresh()
+	}
+}
+
 // The compiler pass confirms the links of an index and takes none back. A
 // type that embeds nothing cannot have the removed method; one that embeds
 // something may, so its confirmed link stays.
@@ -429,5 +443,21 @@ func TestWorktreeSaveKeepsTheLinksBetweenATypeAndItsMethods(t *testing.T) {
 		kindParityCheck(t, "member-links/"+name, f.worktree, view.Reader,
 			generationCovered(t, f.store, out.DirtyGenerationID), saved)
 		view.Close()
+	}
+}
+
+// A test keeps its links to the functions of another module when a save changes
+// a function it also calls. The calls themselves end at the package by then.
+func TestSaveKeepsTestLinksIntoOtherModules(t *testing.T) {
+	const lib = "package shapes\n\nfunc Size() int { return 1 }\n"
+	r := newLinkRepo(t, map[string]string{
+		"go.mod": "module example.test/shapes\n\ngo 1.24\n", "lib.go": lib,
+		"lib_test.go": "package shapes\n\nimport (\n\t\"testing\"\n\n\t\"example.org/check\"\n)\n\nfunc TestSize(t *testing.T) {\n\tcheck.Equal(t, 1, Size())\n\tcheck.True(t, Size() > 0)\n}\n",
+	})
+	for _, content := range []string{lib + "\nfunc Added() {}\n", lib} {
+		r.save(map[string]string{"lib.go": content})
+		r.requireEdge("repo/lib_test.go::TestSize -tests-> dep::example.org/check::Equal")
+		r.requireEdge("repo/lib_test.go::TestSize -tests-> dep::example.org/check::True")
+		r.requireFresh()
 	}
 }

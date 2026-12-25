@@ -186,15 +186,15 @@ func legacyCrossRepoFileQuery(viewGen int64, baseKinds []graph.EdgeKind, edgeFil
 	if len(edgeFiles) > 0 {
 		scope, _ := projectionJSON(edgeFiles)
 		arms = append(arms, `SELECT e.id FROM edges e
-  WHERE e.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND e.kind IN (`+inPlaceholders(len(kinds))+`)`)
+  WHERE e.file_key IN (SELECT key FROM edge_paths WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?))) AND e.kind IN (`+inPlaceholders(len(kinds))+`)`)
 		args = append(args, scope)
 		addKinds()
 	}
 	if len(incidentFiles) > 0 {
 		scope, _ := projectionJSON(incidentFiles)
-		for _, column := range []string{"from_id", "to_id"} {
+		for _, column := range []string{"from_key", "to_key"} {
 			arms = append(arms, `SELECT e.id FROM nodes n
-  CROSS JOIN edges e ON e.`+column+` = n.id AND e.view_gen = n.view_gen
+  CROSS JOIN edges e ON e.`+column+` = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen
   WHERE n.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND e.kind IN (`+inPlaceholders(len(kinds))+`)`)
 			args = append(args, scope)
 			addKinds()
@@ -214,9 +214,9 @@ func previousCrossRepoRepoQuery(viewGen int64, baseKinds []graph.EdgeKind, repos
 	scopeJSON, _ := projectionJSON(repos)
 	var args []any
 	var arms []string
-	for _, column := range []string{"from_id", "to_id"} {
+	for _, column := range []string{"from_key", "to_key"} {
 		arms = append(arms, `SELECT e.id FROM nodes n
-  CROSS JOIN edges e ON e.`+column+` = n.id AND e.view_gen = n.view_gen
+  CROSS JOIN edges e ON e.`+column+` = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen
   WHERE n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND n.view_gen = ?
     AND e.kind IN (`+inPlaceholders(len(kinds))+`)`)
 		args = append(args, scopeJSON, viewGen)

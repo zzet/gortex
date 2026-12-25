@@ -138,11 +138,11 @@ func edgeTerminalStampMatchStatement(viewGen int64, edges []*graph.Edge) (string
 	INSERT INTO temp.edge_update_matches(edge_id, resolve_terminal, resolve_terminal_reason)
 	SELECT e.id, u.resolve_terminal, u.resolve_terminal_reason
 	FROM updates AS u
-	CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1
-	  ON e.from_id = u.from_id
-	 AND e.to_id = u.to_id
+	CROSS JOIN edges AS e INDEXED BY edges_by_from_line_kind
+	  ON e.from_key = (SELECT key FROM symbol_ids WHERE text = u.from_id)
+	 AND e.to_key = (SELECT key FROM symbol_ids WHERE text = u.to_id)
 	 AND e.kind = u.kind
-	 AND e.file_path = u.file_path
+	 AND e.file_key = (SELECT key FROM edge_paths WHERE text = u.file_path)
 	 AND e.line = u.line
 	 AND e.view_gen = ?
 	WHERE e.resolve_terminal IS NOT u.resolve_terminal

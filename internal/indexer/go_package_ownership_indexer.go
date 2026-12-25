@@ -3,12 +3,11 @@ package indexer
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"iter"
 	"path"
+	"slices"
 	"strings"
 
-	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -52,7 +51,7 @@ func buildGoPackageOwnership(ctx context.Context, fullTarget source.ContentSourc
 }
 
 // goPackageOwnershipFromFiles consumes only compact Go path metadata. The
-// source is borrowed for this call; only immutable strings escape the return.
+// source is borrowed for this call; only immutable values escape the return.
 func goPackageOwnershipFromFiles(ctx context.Context, fullTarget source.ContentSource, repoPrefix string, goFiles map[string]string) (resolver.GoPackageOwnershipLookup, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -64,114 +63,30 @@ func goPackageOwnershipFromFiles(ctx context.Context, fullTarget source.ContentS
 	for _, dir := range goFiles {
 		dirs[dir] = struct{}{}
 	}
-	type manifestEvidence struct {
-		boundary   bool
-		modulePath string
-	}
-	manifests := make(map[string]manifestEvidence)
-	readManifest := func(dir string) (manifestEvidence, error) {
-		if cached, ok := manifests[dir]; ok {
-			return cached, nil
-		}
-		name := path.Join(dir, "go.mod")
-		data, _, err := source.ReadRegularFile(ctx, fullTarget, name, 64<<10)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return manifestEvidence{}, ctxErr
-		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return manifestEvidence{}, err
-		}
-		entry := manifestEvidence{boundary: !errors.Is(err, fs.ErrNotExist)}
-		if err == nil {
-			// Parse the selected module as an owner, not as a dependency whose
-			// replace directives may be ignored. Unknown syntax or replacements
-			// leave this boundary uncertified instead of inheriting an outer root.
-			parsed, parseErr := modfile.Parse(name, data, nil)
-			if parseErr == nil && parsed.Module != nil && len(parsed.Replace) == 0 {
-				identity := parsed.Module.Mod.Path
-				if module.CheckImportPath(identity) == nil && path.Clean(identity) == identity && !strings.Contains(identity, "\\") {
-					entry.modulePath = identity
-				}
-			}
-		}
-		manifests[dir] = entry
-		return entry, nil
-	}
-	// This implementation does not model workspace membership/replacements.
-	// Any present or unreadable go.work in the selected source's ancestor
-	// chain makes that directory Unknown. Never inspect a working-tree parent
-	// outside the target source to fill a snapshot's missing authority.
-	workspaceUnknown := make(map[string]bool)
-	workspaceRead := make(map[string]bool)
-	readWorkspace := func(dir string) (bool, error) {
-		if workspaceRead[dir] {
-			return workspaceUnknown[dir], nil
-		}
-		_, _, err := source.ReadRegularFile(ctx, fullTarget, path.Join(dir, "go.work"), 64<<10)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return false, ctxErr
-		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return false, err
-		}
-		unknown := !errors.Is(err, fs.ErrNotExist)
-		workspaceRead[dir], workspaceUnknown[dir] = true, unknown
-		return unknown, nil
-	}
-	packages := make(map[string]string, len(dirs))
+	manifests := newGoManifests(fullTarget)
+	packages := make(map[string]goPackage, len(dirs))
+	builds := make(map[string]*goBuildContext)
+	modulePaths := make(map[string]struct{})
 	for dir := range dirs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		vendored := false
-		for _, component := range strings.Split(dir, "/") {
-			if component == "vendor" {
-				vendored = true
-				break
-			}
-		}
-		if vendored {
+		if slices.Contains(strings.Split(dir, "/"), "vendor") {
 			continue
 		}
-		unsupportedWorkspace := false
-		for ancestor := dir; ; {
-			unknown, err := readWorkspace(ancestor)
-			if err != nil {
-				return nil, err
-			}
-			if unknown {
-				unsupportedWorkspace = true
-				break
-			}
-			if ancestor == "" {
-				break
-			}
-			ancestor = path.Dir(ancestor)
-			if ancestor == "." {
-				ancestor = ""
-			}
+		moduleDir, owner, err := manifests.owner(ctx, dir)
+		if err != nil {
+			return nil, err
 		}
-		if unsupportedWorkspace {
+		if owner.modulePath == "" {
 			continue
 		}
-		for owner := dir; ; {
-			entry, err := readManifest(owner)
-			if err != nil {
+		rel := strings.TrimPrefix(strings.TrimPrefix(dir, moduleDir), "/")
+		packages[dir] = goPackage{importPath: path.Join(owner.modulePath, rel), modulePath: owner.modulePath, moduleDir: moduleDir}
+		modulePaths[owner.modulePath] = struct{}{}
+		if _, ok := builds[moduleDir]; !ok {
+			if builds[moduleDir], err = manifests.buildContext(ctx, moduleDir); err != nil {
 				return nil, err
-			}
-			if entry.boundary {
-				if entry.modulePath != "" {
-					rel := strings.TrimPrefix(strings.TrimPrefix(dir, owner), "/")
-					packages[dir] = path.Join(entry.modulePath, rel)
-				}
-				break
-			}
-			if owner == "" {
-				break
-			}
-			owner = path.Dir(owner)
-			if owner == "." {
-				owner = ""
 			}
 		}
 	}
@@ -192,7 +107,12 @@ func goPackageOwnershipFromFiles(ctx context.Context, fullTarget source.ContentS
 		if !importerKnown {
 			return resolver.GoPackageOwnershipUnknown
 		}
-		if _, importerCertified := packages[importerDir]; !importerCertified {
+		importer, importerCertified := packages[importerDir]
+		if !importerCertified {
+			return resolver.GoPackageOwnershipUnknown
+		}
+		build := builds[importer.moduleDir]
+		if build == nil {
 			return resolver.GoPackageOwnershipUnknown
 		}
 		// Contract/virtual nodes and mixed-language rich candidates are not
@@ -202,13 +122,18 @@ func goPackageOwnershipFromFiles(ctx context.Context, fullTarget source.ContentS
 		}
 		dir, isGoFile := goFiles[candidate.CandidateFilePath]
 		if !isGoFile {
+			// A file of another language can stand in for a package whose Go
+			// files are not indexed, but not for one of an external module.
+			if candidate.CandidateNode == nil && !build.local(candidate.ImportPath, modulePaths) {
+				return resolver.GoPackageOwnershipDifferent
+			}
 			return resolver.GoPackageOwnershipUnknown
 		}
-		identity, known := packages[dir]
+		pkg, known := packages[dir]
 		if !known {
 			return resolver.GoPackageOwnershipUnknown
 		}
-		if identity == candidate.ImportPath {
+		if build.provides(candidate.ImportPath, dir, pkg) {
 			return resolver.GoPackageOwnershipExact
 		}
 		return resolver.GoPackageOwnershipDifferent

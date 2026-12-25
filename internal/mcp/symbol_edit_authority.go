@@ -185,6 +185,52 @@ func (s *Server) resolvePhysicalSymbolPath(ctx context.Context, view *requestVie
 	return target, nil
 }
 
+// selectPhysicalSymbolPath is resolvePhysicalSymbolPath for the id a caller
+// wrote. Only when the file it names does not exist, the id is read as a path
+// in a top folder with the repository's name (relativeSymbolID).
+func (s *Server) selectPhysicalSymbolPath(ctx context.Context, view *requestView, rawID string) (physicalSymbolTarget, error) {
+	target, err := s.resolvePhysicalSymbolPath(ctx, view, rawID)
+	if err != nil || mayExist(target.absPath) {
+		return target, err
+	}
+	if inFolder, ok := s.physicalFolderTarget(ctx, view, rawID); ok {
+		return inFolder, nil
+	}
+	return target, nil
+}
+
+func (s *Server) physicalFolderTarget(ctx context.Context, view *requestView, rawID string) (physicalSymbolTarget, bool) {
+	candidate := s.relativeSymbolID(withRequestView(ctx, view), rawID)
+	if candidate == "" {
+		return physicalSymbolTarget{}, false
+	}
+	target, err := s.resolvePhysicalSymbolPath(ctx, view, candidate)
+	return target, err == nil && mayExist(target.absPath)
+}
+
+// physicalFolderHint names the symbol of the folder for an edit that did not
+// find it in the file named first. It is empty when the folder has none.
+func (s *Server) physicalFolderHint(ctx context.Context, view *requestView, rawID string) string {
+	target, ok := s.physicalFolderTarget(ctx, view, rawID)
+	if !ok {
+		return ""
+	}
+	ctx = withRequestView(ctx, view)
+	content, err := s.readFileWithinRepo(ctx, target.absPath)
+	if err != nil {
+		return ""
+	}
+	lineCount := bytes.Count(content, []byte{'\n'}) + 1
+	state, err := s.verifyPhysicalEditSymbolIndexed(ctx, view, target, content, lineCount)
+	if err == nil && state.stage == 0 {
+		_, err = s.verifyPhysicalEditSymbolExtracted(ctx, target, content, lineCount, state, false)
+	}
+	if err != nil {
+		return ""
+	}
+	return folderSymbolHint(target.canonicalID)
+}
+
 func matCoversFileImmutable(mat *graphview.RepoView, graphPath string) bool {
 	if mat == nil || graphPath == "" {
 		return false
@@ -861,7 +907,7 @@ func (s *Server) preverifyPhysicalEditSymbol(ctx context.Context, selector graph
 	}
 	defer preView.close()
 	preCtx := withRequestView(ctx, preView)
-	target, err := s.resolvePhysicalSymbolPath(preCtx, preView, rawID)
+	target, err := s.selectPhysicalSymbolPath(preCtx, preView, rawID)
 	if err != nil {
 		return nil
 	}

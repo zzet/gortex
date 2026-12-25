@@ -37,6 +37,17 @@ func (s *Server) handleSaveScope(ctx context.Context, req mcp.CallToolRequest) (
 	if name == "" {
 		return mcp.NewToolResultError("name is required"), nil
 	}
+	if gitDiffScopes[name] {
+		reserved := make([]string, 0, len(gitDiffScopes))
+		for k := range gitDiffScopes {
+			reserved = append(reserved, k)
+		}
+		sort.Strings(reserved)
+		return mcp.NewToolResultError(fmt.Sprintf(
+			"scope name %q is reserved for git diff scopes (%s); choose a different name",
+			name, strings.Join(reserved, ", "),
+		)), nil
+	}
 	reposArg, err := req.RequireString("repos")
 	if err != nil {
 		return mcp.NewToolResultError("repos is required (comma-separated repository prefixes)"), nil

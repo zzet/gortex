@@ -73,10 +73,12 @@ import (
 //   - It BOUNDS what one boundary pays under its wider gates — the reach
 //     topology writer gate, the batch mutation gate plus repo lane,
 //     ResolveMutex. A pass stops starting new indexes once it has spent
-//     plannerStatsPassBudget, so the gate-holding part of a boundary is at
+//     plannerStatsPassBudget, so the gate-holding part of a call is at
 //     most plannerStatsPassBudget + one index's ANALYZE + one bounded
 //     sqlite_schema reload, each of the latter two capped by
-//     plannerStatsIndexTimeout. That is the documented bound, and it is the
+//     plannerStatsIndexTimeout. A boundary calls again after a completed pass
+//     (graph.MaybeEnsurePlannerStatsFresh), so it pays that at most once for
+//     each family. That is the documented bound, and it is the
 //     one every call-site comment repeats. It does NOT shorten those wider
 //     gates below it: a boundary over a stale store genuinely pays that much.
 //
@@ -96,7 +98,7 @@ import (
 //     would re-analyze index 1 forever and never reach index 3. Family scoping
 //     is why the growth anchor is per family too (plannerStatsBaseline): a
 //     completed pass moves only the anchor of what it rebuilt, so a store that
-//     doubled both relations fires a nodes verdict at one boundary, an edges
+//     doubled both relations fires a nodes verdict at one call, an edges
 //     verdict at the next, and is quiescent at the third.
 //
 // The price of that scoping, stated so nobody reads it as free: a store growing
@@ -334,14 +336,14 @@ var errPlannerStatsNoCore = errors.New("store_sqlite: planner statistics unavail
 // on a nodes pass is the bug this split exists to prevent: indexing grows nodes
 // and edges together, the rules read nodes first and the nodes verdict wins, so
 // the edges anchor would be pushed to the very total that was about to produce
-// the edges verdict — and edges_by_kind / edges_by_from_line /
+// the edges verdict — and edges_by_kind /
 // edges_by_from_line_kind would stay frozen at their cold-load figures forever
 // on a proportionally growing store, with nothing at Open to repair them.
 //
 // Anchored per family, a store that doubles both converges over consecutive
-// boundaries rather than within one: the nodes verdict fires at boundary N and
+// calls rather than within one: the nodes verdict fires at call N and
 // moves only the nodes anchor, the edges verdict fires at N+1 and moves only
-// the edges anchor, and N+2 is quiescent. Every boundary still pays at most a
+// the edges anchor, and N+2 is quiescent. Every call still pays at most a
 // budget plus one index and one bounded reload, and each anchor is still moved
 // only by an ANALYZE that actually rebuilt that family's rows.
 //

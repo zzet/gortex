@@ -213,9 +213,11 @@ func (r *Resolver) SetPriorDeclarations(prior map[string]DeclarationSurface) {
 func (r *Resolver) InheritIncrementalEvidence(from *Resolver) {
 	if from == nil {
 		r.priorDeclarations, r.incrementalSkip, r.incrementalTerminals = nil, nil, nil
+		r.priorParentBindings = nil
 		return
 	}
 	r.priorDeclarations, r.incrementalSkip, r.incrementalTerminals = from.priorDeclarations, from.incrementalSkip, from.incrementalTerminals
+	r.priorParentBindings = from.priorParentBindings
 	r.evidenceScopingOff = from.evidenceScopingOff
 }
 

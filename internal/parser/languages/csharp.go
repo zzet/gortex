@@ -1386,6 +1386,12 @@ func (e *CSharpExtractor) emitContainer(m parser.QueryResult, kind string, nodeK
 	if ns := csharpEnclosingNamespace(def.Node, src); ns != "" {
 		meta["scope_ns"] = ns
 	}
+	if outer := csharpEnclosingTypeName(def.Node, src); outer != "" {
+		meta[graph.MetaEnclosingType] = outer
+	}
+	if pi := partialSeen[id]; pi != nil && csharpPartialAcrossFiles(def.Node, src) {
+		meta[graph.MetaPartialIdentity] = pi.key()
+	}
 	if doc := extractCSharpDoc(src, def.Node); doc != "" {
 		meta["doc"] = doc
 	}
@@ -2920,16 +2926,56 @@ func (p csharpPartialIdentity) sameType(o csharpPartialIdentity) bool {
 	return p.ns == o.ns && p.outerChain == o.outerChain && p.arity == o.arity
 }
 
+// key renders the identity as the node stamp by which the resolver finds
+// the type's parts in other files.
+func (p csharpPartialIdentity) key() string {
+	return fmt.Sprintf("%s|%s|%d", p.ns, p.outerChain, p.arity)
+}
+
+// csharpPartialAcrossFiles reports whether other files can declare parts of
+// decl's type. That takes `partial` on the type and on every type around it,
+// or two files declare two types; a `file` type exists in one file only.
+func csharpPartialAcrossFiles(decl *sitter.Node, src []byte) bool {
+	for n := decl; n != nil; n = n.Parent() {
+		switch n.Type() {
+		case "class_declaration", "struct_declaration", "record_declaration", "interface_declaration":
+			if !csharpHasModifier(n, src, "partial") || csharpHasModifier(n, src, "file") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// csharpEnclosingTypeName returns the name of the type decl is declared in,
+// "" for a top-level type.
+func csharpEnclosingTypeName(decl *sitter.Node, src []byte) string {
+	for n := decl.Parent(); n != nil; n = n.Parent() {
+		switch n.Type() {
+		case "class_declaration", "struct_declaration", "record_declaration", "interface_declaration":
+			if nm := n.ChildByFieldName("name"); nm != nil {
+				return csharpCanonBaseIdent(nm.Content(src))
+			}
+		}
+	}
+	return ""
+}
+
 // csharpEnclosingTypeChain joins the names of every enclosing type
-// declaration, innermost first. Only equality is consumed, so the
-// direction just needs to be deterministic.
+// declaration, innermost first, each generic one with its arity (Outer and
+// Outer<T> are two types). Only equality is consumed, so the direction just
+// needs to be deterministic.
 func csharpEnclosingTypeChain(decl *sitter.Node, src []byte) string {
 	var parts []string
 	for n := decl.Parent(); n != nil; n = n.Parent() {
 		switch n.Type() {
 		case "class_declaration", "struct_declaration", "record_declaration", "interface_declaration":
 			if nm := n.ChildByFieldName("name"); nm != nil {
-				parts = append(parts, csharpCanonBaseIdent(nm.Content(src)))
+				part := csharpCanonBaseIdent(nm.Content(src))
+				if arity := csharpTypeParamArity(n); arity > 0 {
+					part = fmt.Sprintf("%s`%d", part, arity)
+				}
+				parts = append(parts, part)
 			}
 		}
 	}

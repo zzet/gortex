@@ -99,10 +99,20 @@ an error.
 Untracking a linked checkout that is already automatic reports that no index
 rows were removed. It does not restart cleanup of a former dedicated graph.
 
+The index of a git repository is removed in the background after `untrack` has
+answered. `gortex daemon status` shows the repository as `removing` until the
+last row is gone.
+
 Offline `untrack` requires a repository path; a bare prefix is resolved by the
 running daemon. To recover from an unwanted warmup, stop first, then run
 `gortex untrack /absolute/path/to/unwanted-repository`, and start the daemon
 again. See [Recovering from a runaway warmup](onboarding.md#recovering-from-a-runaway-warmup).
+
+When neither the config nor the daemon tracks the target any more, `untrack`
+prints that it is not tracked, changes nothing and exits with code 0. The same
+holds for a folder inside a tracked repository: `untrack` does not remove the
+repository around it. Unless the folder has a `.git` of its own, it also prints
+that repository's path and the command that removes it.
 
 ## Repository prefix collisions
 
@@ -325,11 +335,13 @@ so the CLI and an agent over MCP get the same answer from the same handler; see
 | `repos explain-view <path>` | `explain_view` | a filesystem path |
 
 All five accept `--index` / `--repo <path>` (default `.`) to name the repository
-the daemon must track, and `--format text|json` (default `text`). The `--json`
-flag on the bare `gortex repos` table is unrelated and does not apply here.
+the daemon must track, and `--format text|json` (default `text`). `set-primary`
+with an absolute path uses that path instead of the current directory, so it
+works from anywhere. The `--json` flag on the bare `gortex repos` table is
+unrelated and does not apply here.
 
 ```bash
-gortex repos families                              # every family the daemon tracks
+gortex repos families                              # the families in this folder's workspace
 gortex repos families --family backend --format json
 gortex repos explain-view ../feature-worktree/internal/auth/login.go
 gortex repos reconcile                             # reconcile every family now
@@ -337,7 +349,12 @@ gortex repos forget ../old-worktree                # preview
 gortex repos forget ../old-worktree --confirm      # run it
 ```
 
-**`families`** reads the catalog and stats nothing on disk. Per family it prints
+**`families`** reads the catalog and stats nothing on disk. It lists the families
+that have a graph in the workspace of the folder it runs in, or of the repository
+`--index` names, and only that workspace's graphs, checkouts and views. A primary
+corpus in another workspace prints as `primary: (in another workspace)`
+(`primary_in_other_workspace` in the JSON), without its name or path; `(none)`
+means the family has no primary. Per family it prints
 the primary corpus and its epoch, every dedicated graph (`primary`, `served`,
 active generation), every registered working copy (`<effective mode>/<state>`,
 its HEAD — `detached@<short sha>` when there is no ref — graph, whether a build
@@ -359,10 +376,9 @@ close the preview with the command that carries the same request through, so the
   and any blockers — an intent another tracking source still holds blocks it.
   Confirmed, it reports the revoked intents and the removed node and edge counts.
   It is the deliberate removal: unlike `gortex untrack` it never demotes the
-  checkout into its family's automatic lane. `forget` requires the checkout root
-  or prefix directly (it does not climb from subdirectories), and neither
-  `forget` nor `untrack` climbs from missing subpaths, paths across a nested
-  `.git` boundary, or symlinks that escape the repository.
+  checkout into its family's automatic lane. Like `untrack`, `forget` requires
+  the checkout root or prefix directly: neither climbs from a subdirectory to
+  the repository around it.
 
 **`reconcile`** runs the pass the janitor runs on its own schedule: identities
 are confirmed or allocated, the availability and removal clocks move, and the

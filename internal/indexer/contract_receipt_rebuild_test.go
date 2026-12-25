@@ -35,6 +35,7 @@ type receiptUpgradeFixture struct {
 	mi        *MultiIndexer
 	options   ContractFollowupCaptureOptions
 	c         *ContractAnalysisCoordinator
+	repair    *ContractStuckRepair
 	logs      *observer.ObservedLogs
 	repos     []string
 	roots     map[string]string
@@ -86,6 +87,7 @@ func newReceiptUpgradeFixture(t *testing.T, repos ...string) *receiptUpgradeFixt
 	r, err := NewContractStuckRepair(ContractStuckRepairOptions{Store: store, MultiIndexer: f.mi, Baseline: capture, Coordinator: f.c, Logger: f.options.Logger, Period: contractRepairTestPeriod})
 	require.NoError(t, err)
 	repair.Store(r)
+	f.repair = r
 	t.Cleanup(func() {
 		r.Close()
 		require.NoError(t, f.c.Close())
@@ -136,7 +138,19 @@ func (f *receiptUpgradeFixture) requireRebuilds(want int64, message string) {
 // receipts of the earlier release, below accepted inputs.
 func (f *receiptUpgradeFixture) upgrade(repo string, names ...string) {
 	f.t.Helper()
-	leaveEarlierReceipts(f.t, f.store, repo, nil, names...)
+	f.upgradeAdjusted(repo, nil, names...)
+}
+
+// upgradeAdjusted is upgrade with adjust applied to each receipt. It holds the
+// repository's lane, as every writer of receipts does: the repair, which looks
+// for the first time as the test starts, reads a file again whose receipt it
+// finds half written while the lane is free, and that has the inputs pending.
+func (f *receiptUpgradeFixture) upgradeAdjusted(repo string, adjust func(*graph.ContractBoundaryReceipt), names ...string) {
+	f.t.Helper()
+	require.NoError(f.t, f.mi.withRepositoryMutationLanesFor(f.t.Context(), OutputEntryContractBaseline, []string{repo}, func() error {
+		leaveEarlierReceipts(f.t, f.store, repo, adjust, names...)
+		return nil
+	}))
 }
 
 func leaveEarlierReceipts(t *testing.T, store *store_sqlite.Store, repo string, adjust func(*graph.ContractBoundaryReceipt), names ...string) {
@@ -341,7 +355,7 @@ func TestContractReceiptThatCannotBeRenewedOrdersNoSecondRebuild(t *testing.T) {
 // renewed too: the file stays out of the analysis instead of refusing it.
 func TestContractFailureEnvelopeOfAnEarlierReleaseIsRenewed(t *testing.T) {
 	f := newReceiptUpgradeFixture(t, "repo-a")
-	leaveEarlierReceipts(t, f.store, "repo-a", func(row *graph.ContractBoundaryReceipt) {
+	f.upgradeAdjusted("repo-a", func(row *graph.ContractBoundaryReceipt) {
 		envelope, err := contractCoreStoredReceipt("repo-a", "", contractFailureEnvelopeChange(row.FilePath))
 		require.NoError(t, err)
 		*row = envelope
@@ -511,6 +525,9 @@ func TestContractBaselinePausesAfterAJobThatFailedForNoFile(t *testing.T) {
 // waited for the admission until it had failed.
 func TestContractBaselinePauseHoldsForAWaitingRequest(t *testing.T) {
 	f := newReceiptUpgradeFixture(t, "repo-a")
+	// Its first pass may come after the upgrade and leave the inputs pending,
+	// and those get a second job without a pause.
+	f.repair.Close()
 	f.upgrade("repo-a", "helper.go")
 	fail := make(chan struct{})
 	f.duringRebuilds(func() error { <-fail; return errors.New("no space left on device") })

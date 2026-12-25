@@ -623,8 +623,13 @@ func TestExternalLinkedWorktreeRootMatching(t *testing.T) {
 	f := newLinkedCheckoutFixture(t)
 	nested := filepath.Join(f.primary, ".claude", "worktrees", "nested")
 	sessionGuidanceGit(t, f.primary, "worktree", "add", "--detach", nested)
-	bare := filepath.Join(t.TempDir(), "bare.git")
-	bareWorktree := filepath.Join(t.TempDir(), "linked")
+	// The lookup returns physical roots, and the macOS temp folder is a symlink.
+	bareBase, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare := filepath.Join(bareBase, "bare.git")
+	bareWorktree := filepath.Join(bareBase, "linked")
 	sessionGuidanceGit(t, f.primary, "clone", "--bare", f.primary, bare)
 	sessionGuidanceGit(t, bare, "worktree", "add", "--detach", bareWorktree, "HEAD")
 

@@ -862,8 +862,9 @@ type BuildLaneStatus struct {
 
 	Open   bool `json:"open"`
 	Active bool `json:"active"`
-	// Holder is what holds the lane, nil when it is idle. An active lane
-	// whose builder declared nothing reports Kind "undeclared".
+	// Holder is what holds the lane; an active lane whose builder declared
+	// nothing reports Kind "undeclared". While Active is false it is the build
+	// that the lane is kept for, or nil when the lane is idle.
 	Holder               *BuildLaneHolderStatus `json:"holder,omitempty"`
 	InteractiveQueued    int                    `json:"interactive_queued"`
 	BackgroundQueued     int                    `json:"background_queued"`
@@ -1565,6 +1566,9 @@ type TrackedRepoStatus struct {
 	// stayed in `~/.gortex/config.yaml`. Such a repo can never be
 	// re-indexed, so it is reported rather than silently carried.
 	Missing bool `json:"missing,omitempty"`
+	// Removing is true from the accepted untrack until the last row of the
+	// index is gone.
+	Removing bool `json:"removing,omitempty"`
 	// Unloaded is true for a repo that is registered in the tracked-repo
 	// config but that the daemon holds no index for — typically because
 	// startup could not index it (its path had already been deleted).

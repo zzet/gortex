@@ -384,7 +384,7 @@ A spec whose first token isn't a known preset (`search_symbols,find_files,…`) 
 |------|-------------|
 | `graph_stats` | Node/edge counts by kind, language, per-repo stats, session token savings, and an `edge_identity_revisions` counter (edges re-keyed when their provenance changed) |
 | `search_symbols` | Find symbols by name (replaces Grep). Inline `kind:`/`flavor:`/`lang:`/`path:` field clauses (also a top-level `flavor` param) + `query_class` / `max_per_file` tuning; accepts `repo`, `project`, `ref`, `scope` params. `flavor:` filters type nodes by their structural shape — `class`/`struct`/`enum`/`interface`/`trait`/`protocol`/`object`/`record`/`type_alias`/`newtype`/`message`/`service`/`table`/`view`/`module`/… — with `flavor:component` spanning every UI component (React / Vue / Svelte / SwiftUI / Compose / Flutter / Angular / …); a `kind:class`-style value that is only a flavor routes to this filter automatically. `corpus: code\|docs\|all` selects the corpus (`docs` has its own retrieval channel + prose-tuned ranking); `vocab_anchored: true` constrains LLM expansion to the repo's own vocabulary; a zero-result identifier query is auto-decomposed into leaf terms (`decomposed: true`) |
-| `search_text` | Trigram-accelerated literal (or `regexp: true`) code search across the repo — the alt grep backbone. Returns file/line/text rows, each carrying the enclosing symbol (`symbol_id` / `symbol_name`) |
+| `search_text` | Trigram-accelerated literal (or `regexp: true`) code search across the repo — the alt grep backbone. Returns file/line/text rows with enclosing symbols when available. Exact `git_ref` views use the [bounded literal scan](#literal-search-on-a-git-ref). |
 | `find_files` | Find source files by **name** — the file-name counterpart of `search_symbols`. `query` (basename/path substring, ranked exact > prefix > substring) and/or `glob` (e.g. `internal/**/*_test.go`), with optional `fuzzy` subsequence matching and `path` / `repo` scoping. File nodes are excluded from the symbol index, so `search_symbols kind:file` cannot return them — use this |
 | `winnow_symbols` | Structured constraint-chain retrieval — `kind`, `language`, `community`, `path_prefix`, `min_fan_in`, `min_fan_out`, `min_churn`, `text_match` with per-axis score contributions |
 | `get_symbol` | Symbol location and signature (replaces Read). Accepts `repo`, `project`, `ref` params |
@@ -395,6 +395,14 @@ A spec whose first token isn't a known preset (`search_symbols,find_files,…`) 
 
 Under full ACK, `search_symbols` can retry once before ranking when the serving store proves an equivalent retirement of the superseded projection. It still returns the typed, retriable `projection_superseded` refusal when that proof is missing or the retry budget expires. Local ACK and pinned or editor-overlay searches do not take this retry.
 
+### Literal search on a Git ref
+
+For Git LFS files, the scan searches the committed pointer text. It does not fetch LFS objects.
+
+Use `search(operation:"text", query:"needle", view:{kind:"git_ref", graph_id:"…", value:"refs/remotes/origin/topic"})` to search indexed files in an exact committed view. The server lists the files of the selected tree, not of any working copy, and applies the index's exclude, language, `max_file_size` and content limits; per-directory ignore files are not consulted. It scans them with the same decoding, binary exclusion and redaction as a source scan. A file over the per-file or remaining byte bound is skipped, and a cancelled or timed-out scan returns the matches found so far; both mark the response `incomplete`. Repository and path filters apply before the result limit. The response identifies the resolved commit and tree. It does not include files granted from disk, working-copy edits or enclosing symbols.
+
+This scan can read up to 20,000 files or 128 MiB, with a 64 MiB ceiling per file. If the scan reaches a file, byte or result bound, the response includes `incomplete: true` and `count_is_exact: false`. Narrow the path and retry. The view still lacks the trigram index, so requesting `require_complete`, requiring the `search.text` capability, or using a regular expression still returns a capability error. Commit selectors and fallback views remain unsupported.
+
 ## Graph traversal
 
 | Tool | Description |
@@ -402,14 +410,14 @@ Under full ACK, `search_symbols` can retry once before ranking when the serving 
 | `get_dependencies` | What a symbol depends on |
 | `get_dependents` | What depends on a symbol (blast radius) |
 | `get_call_chain` | Forward call graph. Accepts `max_bytes` / `max_tokens` budget caps |
-| `get_callers` | Reverse call graph. Defaults to adaptive evidence selection decided independently per callee: resolved and inferred callers stay strongest first, known name-only callers are hidden and counted (`heuristic_suppressed`, `text_matched_suppressed`) when that callee also has inferred or stronger evidence, and unstamped legacy bindings stay last with `origin_unstamped:true`; explicit `min_tier` bypasses selection. `name_only_candidates` reports scoped unbound call sites exactly, and `min_tier:"text_matched"` expands up to 200 projected rows (`name_only:true`) while `total_edges` counts every eligible match. Carries a `caveat` whenever the answer must not be taken at face value, so a pre-edit safety check isn't silently disarmed: `likely_unused` (indexed, nothing uses it), `possible_extraction_gap` (no edges at all — the extractor probably missed it), or `coverage_incomplete` (the only evidence is import-level, unresolved same-name candidates, or callers matched by name alone — including a populated caller list where *every* row is a known name-only match) |
+| `get_callers` | Reverse call graph. Defaults to adaptive evidence selection decided independently per callee: resolved and inferred callers stay strongest first, known name-only callers are hidden and counted (`heuristic_suppressed`, `text_matched_suppressed`) when that callee also has inferred or stronger evidence, and unstamped legacy bindings stay last with `origin_unstamped:true`; explicit `min_tier` bypasses selection. `name_only_candidates` reports scoped unbound call sites exactly, and `min_tier:"text_matched"` expands up to 200 projected rows (`name_only:true`) while `total_edges` counts every eligible match. Carries a `caveat` whenever the answer must not be taken at face value, so a pre-edit safety check isn't silently disarmed: `likely_unused` (indexed, nothing uses it), `possible_extraction_gap` (no edges at all — the extractor probably missed it), or `coverage_incomplete` (the only evidence is import-level, unresolved same-name candidates, or callers matched by name alone — including a populated caller list where *every* row is a known name-only match — or the daemon is still starting and has not linked everything yet) |
 | `find_usages` | Every reference to a symbol. Defaults to adaptive evidence selection: resolved and inferred references stay strongest first; known `text_matched` rows are hidden and counted when inferred or stronger evidence exists; unstamped zero-confidence legacy bindings stay last with `origin_unstamped:true`. Responses report `heuristic_suppressed`, `text_matched_suppressed` (known-name-match subset), and exact `name_only_candidates`; `min_tier:"text_matched"` expands possible matches (projected rows marked `name_only:true`, capped at 200) and includes all eligible matches in `total_edges` / `usage_summary.n_refs`. Each usage carries its reference `context` (parameter_type / return_type / field / value / type / attribute / call); pass `context:` to filter (e.g. "where is this type used as a parameter?"). `return_usage:` filters by how a call consumes the result, and `flavor:` filters by where a usage originates — a type flavor resolves the usage's enclosing owner type ("usages from inside a struct"), and `flavor:component` keeps usages originating inside a UI component; each usage surfaces the resolved `from_type_flavor` / `from_ui_component`. `limit` caps rows (`0` = no page cap), `group_by:"file"` groups after global selection and capping, and `max_bytes` / `max_tokens` budget caps remain distinct from hidden matches. Carries the same `caveat` as `get_callers` — `likely_unused` / `possible_extraction_gap` / `coverage_incomplete`, the last also on a populated result whose every usage is a known name-only match |
 | `find_implementations` | Types implementing an interface |
 | `find_overrides` | Methods that override (children) or are overridden by (parents) a method — backed by `EdgeOverrides` |
 | `get_class_hierarchy` | Multi-hop inheritance subgraph around a type, interface, or method. Walks `EdgeExtends` + `EdgeImplements` + `EdgeComposes` (type nodes) and `EdgeOverrides` (method nodes); `direction` ∈ up / down / both, `include_methods` pulls members + their override chain |
 | `get_cluster` | Bidirectional neighborhood |
 
-**Usage/caller evidence semantics.** Adaptive selection runs after scope, test, context, return-usage, flavor and speculative filters, and before the page cut. Default results retain `lsp_resolved` / `lsp_dispatch` / `ast_resolved` / `ast_inferred` rows strongest first. Known `text_matched` rows are hidden only when the eligible set has inferred or stronger evidence; unbound placeholders are counted as `name_only_candidates` and expanded only on explicit `min_tier:"text_matched"`. Unstamped zero-confidence legacy bindings are indeterminate: they survive, sort last, carry `origin_unstamped:true`, never trigger the all-name-match warning, and are not counted as known name matches. An explicit `min_tier` bypasses adaptive selection (`ast_resolved` = confirmed only, `ast_inferred` adds type inference, `text_matched` adds known name matches and projected candidates), and an explicit floor that empties an otherwise eligible set carries `tier_filtered`. Hidden rows are omitted from `edges`, `nodes` and compact/diagram output; counts are reported (`heuristic_suppressed`, with `text_matched_suppressed` as the known-name-match subset, never summed as two totals). For `get_callers` the adaptive decision is per callee and `heuristic_suppressed` includes callers disconnected by a suppressed direct edge; callers reachable through another retained branch survive. `name_only_candidates` counts distinct scoped unbound sites independent of row filters and stays exact past the 200-row projection cap; a candidate cut marks `truncated:true`, while `limit:0` removes only the usage page cap. Explicit expansion computes `total_edges` and `usage_summary.n_refs` from selected bound rows plus all eligible matched candidates, not just the projected 200. `suppression_caveat` warns when the target file is pending re-enrichment. `get_callers` emits `seed_id`; federation uses it to avoid merging different canonical symbols matched from one bare request. Federation reapplies the shared policy to the union, treats missing provenance as unknown (neither suppressed nor suppressing), lets known evidence win duplicate-site deduplication, and reports merged suppression/candidate counts as maximum observed source counts with `counts_lower_bound:true` when peer identities cannot be reconciled. Mixed-version federation preserves missing provenance as unknown. Older peers that already backfilled an unstamped edge to `text_matched` without transmitting `origin_unstamped` cannot be distinguished from explicit name matches. Such rows may still be adaptively suppressed during merge. Upgrade all peers for consistent provenance handling.
+**Usage/caller evidence semantics.** Adaptive selection runs after scope, test, context, return-usage, flavor and speculative filters, and before the page cut. Default results retain `lsp_resolved` / `lsp_dispatch` / `ast_resolved` / `ast_inferred` rows strongest first. Known `text_matched` rows are hidden only when the eligible set has inferred or stronger evidence; unbound placeholders are counted as `name_only_candidates` and expanded only on explicit `min_tier:"text_matched"`. Unstamped zero-confidence bindings are indeterminate: legacy ones, and links to one of several functions with the same name in the caller's file or folder, for example a C function that a header declares and a .c file defines, overloads, or a package and its external tests. They survive, sort last, carry `origin_unstamped:true`, never trigger the all-name-match warning, and are not counted as known name matches. An explicit `min_tier` bypasses adaptive selection (`ast_resolved` = confirmed only, `ast_inferred` adds type inference, `text_matched` adds known name matches and projected candidates), and an explicit floor that empties an otherwise eligible set carries `tier_filtered`. Hidden rows are omitted from `edges`, `nodes` and compact/diagram output; counts are reported (`heuristic_suppressed`, with `text_matched_suppressed` as the known-name-match subset, never summed as two totals). For `get_callers` the adaptive decision is per callee and `heuristic_suppressed` includes callers disconnected by a suppressed direct edge; callers reachable through another retained branch survive. `name_only_candidates` counts distinct scoped unbound sites independent of row filters and stays exact past the 200-row projection cap; a candidate cut marks `truncated:true`, while `limit:0` removes only the usage page cap. Explicit expansion computes `total_edges` and `usage_summary.n_refs` from selected bound rows plus all eligible matched candidates, not just the projected 200. `suppression_caveat` says in one sentence how many rows are hidden and how to get them, and warns when the target file is pending re-enrichment. `get_callers` emits `seed_id`; federation uses it to avoid merging different canonical symbols matched from one bare request. Federation reapplies the shared policy to the union, treats missing provenance as unknown (neither suppressed nor suppressing), lets known evidence win duplicate-site deduplication, and reports merged suppression/candidate counts as maximum observed source counts with `counts_lower_bound:true` when peer identities cannot be reconciled. Mixed-version federation preserves missing provenance as unknown. Older peers that already backfilled an unstamped edge to `text_matched` without transmitting `origin_unstamped` cannot be distinguished from explicit name matches. Such rows may still be adaptively suppressed during merge. Upgrade all peers for consistent provenance handling.
 
 ## Search & traversal extensions
 
@@ -516,7 +524,8 @@ call as *unknown* and re-read before assuming it did or did not land.
 | Layer | Bound | Knob |
 |---|---|---|
 | Tool call / resource read / prompt fetch (all transports) | 60 s | `GORTEX_MCP_TOOL_TIMEOUT` (Go duration; `off` disables) |
-| Daemon socket, per JSON-RPC request | 60 s, terminal `-32001` | — |
+| Long-budget tool call (see [Long tool calls](#long-tool-calls)), all transports and the daemon socket | 15 min, never shorter than the default bound | `GORTEX_MCP_LONG_TOOL_TIMEOUT` (Go duration; `off` disables) |
+| Daemon socket, per JSON-RPC request | 60 s, terminal `-32001` (long-budget tool calls get the long bound; `deadline_ms` reports the request's own bound) | — |
 | Daemon socket and HTTP `/mcp`, shared concurrent dispatches | Twice the visible CPU count, at least 8 and at most 16 | `GORTEX_MCP_MAX_CONCURRENT_DISPATCHES` (max 64) |
 | Daemon socket and HTTP `/mcp`, tool dispatch queue wait | Up to 5 s, clamped to the request deadline minus 100 ms; terminal `-32002` includes `queue_wait_ms` and `retry_after_ms` | `GORTEX_MCP_DISPATCH_QUEUE_WAIT` (Go duration, max 30 s; `0`/`off` restores the instant refusal) |
 | Control RPC (`daemon status` / `search_symbols` / `proxy`) | 30 s, terminal `timeout` | — |
@@ -530,7 +539,10 @@ also use free shared slots. A dry-run rename (`rename_symbol` or `refactor`
 `rename` with `dry_run: true`) writes nothing and is admitted as a fast read;
 a rename that writes stays mutating. Slow calls (`outline`, `dead_code`,
 analysis, and the `ask` research agent, which makes up to 16 model calls)
-hold at most two slots; other calls use the fast lane. Free slots
+hold at most two slots; other calls use the fast lane. A long-budget
+mutating call (see [Long tool calls](#long-tool-calls)) is admitted only
+from capacity that non-mutating calls could also use, so long-running writes
+never occupy the two slots reserved for edits. Free slots
 serve queued mutating calls first, then fast, then slow, with one bound: while
 a queued slow call has room in the slow lane, at most four grants in a row go
 to the other lanes before the slow lane takes the next one. That turn never
@@ -579,9 +591,67 @@ than a slow stop — so the *command* carries the bound instead.
 **daemon's** environment (or, when embedded fallback is enabled, the `gortex mcp` process),
 not in the MCP client's config. It can always tighten the bound. It can only
 *raise* it past 60 s on the embedded stdio server and Streamable HTTP — on the
-daemon socket the per-request lifetime is a hard 60 s that clamps it. Raise it
-when a tool legitimately runs longer than a minute: a first `index_repository`
-over a very large tree, or `ask` against a slow local model.
+daemon socket the per-request lifetime is a hard 60 s that clamps it. Tools
+that legitimately run longer than a minute have their own budget instead; see
+below.
+
+### Long tool calls
+
+Some tools are long by construction: they index, scan the whole graph, or run
+a model. They get a longer budget, the **long** class, on every transport and on
+the daemon socket, so a host that moves long calls to the background gets the
+chance to do so instead of seeing a timeout after a minute. Every other tool
+keeps the default bound.
+
+| Group | Tools |
+|---|---|
+| Index and enrichment | `index_repository`, `reindex_repository`, `enrich_churn`, `enrich_releases` |
+| Checkout administration | `reconcile_checkouts`, `set_primary_checkout`, `untrack_repository` |
+| Whole-graph generation and scans | `generate_wiki`, `generate_docs`, `export_graph`, `find_clones`, `run_inspections`, `audit_health` |
+| Whole-graph `analyze` kinds | the kinds the expensive-analysis gate runs one at a time (`dead_code`, `cycles`, `hotspots`, `clusters`, `bottlenecks`, `pagerank`, …) plus `sast`, `hygiene`, `review`, `domain`, `health_score` |
+| Model loops | `ask`, `critique_review`; `search_symbols` with `assist: "deep"`; `review`, `review_pack` and `triage_prs` with `use_llm: true` |
+
+Facade operations use the budget of the legacy tool they run. Examples
+include `workspace_admin` with `operation: "reindex"` and `analyze` with
+`kind: "inspections"`. Native `analyze` operations use their own kind.
+
+`track_repository` keeps the default bound: its first index goes on after the
+call, which answers `accepted` shortly before the bound. A call that the daemon
+passes on to another server also ends after 60 s, whatever its class.
+
+`GORTEX_MCP_LONG_TOOL_TIMEOUT` sets the long bound (default `15m`). Like
+`GORTEX_MCP_TOOL_TIMEOUT`, it is read by the daemon itself, so it belongs in
+the daemon's environment: the shell that runs `gortex daemon start`, or the
+environment of the `gortex mcp` process that auto-starts the daemon (an
+already-running daemon ignores a later client's value). `gortex daemon
+install-service` writes it into the service unit when it is set, since a
+supervised daemon otherwise starts without it. `off` removes the bound for long
+calls: an operator choice for slow machines, at the cost of a wedged long call
+never being abandoned. The long bound is never shorter than the default bound.
+`GORTEX_MCP_TOOL_TIMEOUT=off` disables the handler deadline. The daemon
+socket still enforces its separate request budget.
+
+Hosts with a fixed transport timeout below the long bound (some cap a call at
+5 minutes) cut a long call off themselves; set the long bound under that limit
+for such hosts.
+
+**Progress.** When the request carries `_meta.progressToken`, a long call
+sends `notifications/progress` at least every 7.5 s: the indexing, clone and
+resolver stages report as they go, `ask` reports each agent step, `generate_wiki`
+and `run_inspections` report their stages, and a heartbeat repeats the last
+stage with the elapsed time when a handler has nothing new to say. Progress
+keeps the host's idle timer alive and gives the user a status line. Nothing is
+sent after the call has returned.
+
+**Latency per tool.** Every tool call writes one row to the query log
+(`query-log.jsonl` under the cache directory; `GORTEX_QUERY_LOG`,
+`GORTEX_QUERY_LOG_DISABLE`) with `duration_ms`, `outcome` (`ok`, `error`,
+`timeout`, `abandoned` when the client or the transport gave up first,
+`refused` when admission turned the call away) and `budget` (`default` or
+`long`) with `budget_ms`. Calls the daemon ends before any handler runs are
+recorded too. `analyze` with `kind: "retrieval_log"` adds a `tools` table:
+per-tool count, p50, p95 and max latency, and outcome counts, keyed by the
+canonical tool (and by kind for `analyze`).
 
 ## Coding workflow
 
@@ -607,13 +677,16 @@ over a very large tree, or `ask` against a slow local model.
 
 ### Symbol refactors versus whole-file lifecycle
 
-`move_symbol` and `safe_delete_symbol` (the facade's `refactor move` / `refactor delete`) relocate or remove **one symbol**, selected by symbol ID. `move_symbol` is Go-only — a non-Go symbol is refused with an explicit unsupported-language error — and a cross-package move rewrites every qualified reference and fixes the imports on both sides, while a same-package move leaves callers untouched. `safe_delete_symbol` works for any indexed language: it computes the referencing edges first and refuses the delete while any remain unless `force` is set, and `propagate` turns that refusal into a per-caller delete-and-patch plan.
+`move_symbol` and `safe_delete_symbol` (the facade's `refactor move` / `refactor delete`) relocate or remove **one symbol**, selected by symbol ID. `move_symbol` is Go-only — a non-Go symbol is refused with an explicit unsupported-language error — and a cross-package move rewrites every qualified reference and fixes the imports on both sides, while a same-package move leaves callers untouched. `safe_delete_symbol` works for any indexed language: it computes the referencing edges first and refuses the delete while any remain unless `force` is set, and `propagate` turns that refusal into a per-caller delete-and-patch plan. When a delete takes every statement of a Python block, such as the only method of a class, a `pass` line takes its place; `inserted` lists it, in the dry run too. In any language the parse gate reads, a delete that would add syntax errors to a file is refused before anything is deleted; so is one that would leave a Python decorator behind. A dry run reports the refusal as `commit_error`. Caller lines that `propagate` removed by then stay removed, and the response says `partial_failure`.
 
-A real `safe_delete_symbol` (`dry_run:false`) does not count references while a re-index could be hiding one. Every refusal below is the retriable `file_view_pending` error and writes nothing, so a retry is safe; a dry run answers from the graph as before.
+For a method, `safe_delete_symbol` also counts **possible uses**: calls of its name that are linked to nothing, in a file of the same language that is in the method's folder or imports something from there. They are listed as references of the kind `possible_use`, at most five of them, and `propagate` plans them as `manual`. Such a call can mean another method of that name, so look at it first; `force: true` deletes anyway. A cascade leaves a method with a possible use out. This protects many methods that are called without a link, but not all of them: a call in a file that does not import the method's package is not counted, and a call through an interface often has no such trace. It was measured on Go code. In languages whose imports the index does not link, only calls within the folder count.
 
-- **Whole-repository re-index.** While any repository is being rebuilt, the delete refuses at once with `reason:"reindex_in_flight"` and `repositories` naming the ones in flight.
-- **File re-index.** From the moment a re-index parks a file's incoming references until it has re-added the file's rows (one file, or a rename within one batch), a graph read can see the file half replaced. The delete takes its final reference count only while no file is in that window: it waits up to the relation wait (250 ms, or an earlier `wait_deadline`), and otherwise — or when such a window opens or closes during that count — refuses with `reason:"reindex_in_flight"`.
-- **References waiting to be bound again.** A re-index that changes a symbol (or replaces a Go module provider, or renames a JavaScript binding) parks the references bound to it on an unresolved placeholder until resolution binds them again, which for a watcher batch happens in a later catch-up. While a reference that was bound to the symbol, or to a cascade member, is still parked, the delete refuses with `reason:"references_pending_rebind"`, the parked count, and up to 20 of the parked call sites. Only references that were bound to that symbol count: an unresolved call that merely shares its name does not block the delete. The check also holds across a daemon restart that interrupts a re-index, because the parked edge keeps its previous target until resolution processes it. `force` overrides this check.
+A real (`dry_run:false`) `safe_delete_symbol`, `rename_symbol`, `inline_symbol`, or `move_symbol` to another package does not read references while the startup or a re-index could be hiding one. A move within one package is not checked. Every refusal below is the retriable `file_view_pending` error and writes nothing, so a retry is safe; a dry run answers from the graph as before.
+
+- **Startup.** Until the daemon has resolved the references in and between the repositories, the call refuses at once with `reason:"references_unresolved"`, and `phase` and `percent` while they are known. If resolving them failed, the message says to retry later or restart the daemon. A dry run then carries `complete:false` and a `reference_count_note`: more places can appear. The call does not wait for the semantic enrichment that follows. `force` of `safe_delete_symbol` overrides this check, except for `cascade:"apply"`.
+- **Whole-repository re-index.** While any repository is being rebuilt, the call refuses at once with `reason:"reindex_in_flight"` and `repositories` naming the ones in flight.
+- **File re-index.** From the moment a re-index parks a file's incoming references until it has re-added the file's rows (one file, or a rename within one batch), a graph read can see the file half replaced. The call reads the references only while no file is in that window: it waits up to the relation wait (250 ms, or an earlier `wait_deadline`), and otherwise — or when such a window opens or closes before it writes — refuses with `reason:"reindex_in_flight"`.
+- **References waiting to be bound again.** A re-index that changes a symbol (or replaces a Go module provider, or renames a JavaScript binding) parks the references bound to it on an unresolved placeholder until resolution binds them again, which for a watcher batch happens in a later catch-up. While a reference that was bound to the symbol, to a cascade member, or, for a C++ method rename, to any C++ method of that name, is still parked, the call refuses with `reason:"references_pending_rebind"`, the parked count, and up to 20 of the parked call sites. For this error only references that were bound to that symbol count; an unresolved call that merely shares its name can be a possible use instead (see above). The check also holds across a daemon restart that interrupts a re-index, because the parked edge keeps its previous target until resolution processes it. `force` of `safe_delete_symbol` overrides this check.
 
 An edit that names its target by symbol can arrive while an earlier edit of the same file is still publishing, when the file on disk declares the symbol but the graph does not hold it yet.
 
@@ -804,8 +877,10 @@ For canonical batches, full ACK gives graph admission and publication a shared
 wait budget, and local ACK does not wait for publication unless the request
 sets `require_fresh`. A request that sets it uses the freshness deadline as
 its budget. Checkout batches return after ticket admission without waiting
-for publication. Check the same transaction ID for the final verdict; do not
-resend to make a pending batch finish.
+for publication. Files that another registered worktree owns are published by
+that worktree's refresh, and the batch reports its result. Check the same
+transaction ID for the final verdict; do not resend to make a pending batch
+finish.
 
 `physical_evidence` and `disk_status` answer different questions and compose:
 the first attests *what bytes* are on disk, the second whether the write
@@ -907,6 +982,21 @@ repository (holder kind, since, held time), the callers queued for it, and the
 topology gates the holder takes. Daemon status (`repository_lanes`,
 `reach_topology`) and `index_health` (`repository_lanes`) report the same
 lanes, with past tenures in daemon status.
+
+For a queued `move_symbol`, check `graph_status` and `graph_status_terminal`
+on the `physical_commit` of each `move_file_observation`. Both files can be
+`fresh` without `shared_owner_accounting_v1`. This proof requires a single
+timer and a direct run of the original set by the primary watcher, with no
+retries. The daemon must still be able to verify every original receipt
+and ticket.
+
+The child can omit `shared_owner_accounting_v1_availability` when it has no
+recorded set execution. When present, `state` is `pending` while the callback
+finalizes the proof, `unavailable` with a `reason`, or `frozen` with the
+verified proof. For example, `preexisting_work` means the watcher already
+had a batch queued or work pending for a file when it admitted the set.
+Count shared execution and background work once across the files. Do not
+use these shared timings as per-file measurements.
 
 The receipt of a committed single-file linked edit (`edit_file`, `write_file`,
 `edit_symbol`) closes its timing accounting on the same poll that first reads
@@ -1036,6 +1126,8 @@ Gortex captures every large tool response into a bounded per-session ring; these
 
 `detect_changes` carries a completeness envelope on normal answers: `complete` (on the full answer the same rule as `explain_change_impact`, `!lower_bound`, narrowed by every phase that ran out of time; `true` on an empty symbol set only when every changed file was joined; `false` on the file-only answer), `timings_ms` (`freshness`, `git_diff`, `lower`, `impact`, `memberships`, `serialize`), and `counts` (`repos`, `hunks`, `files`, `seed_symbols`, `affected`). When impact ran it adds `truncated`, `lower_bound`, `boundaries` (at most 16), `reach_mode` (`index` or `live_walk`) and `enrichment` (`complete`, `partial` or `unavailable` community and process labels). When reachability analysis is skipped, including on zero-symbol and file-only answers, the response omits `reach_mode`. Each phase gets the smaller of its fixed cap and a share of what is left of the request deadline minus a 2 s reserve (git 40 % up to 30 s, symbol lowering 25 % up to 30 s, impact 25 % up to 3 s, memberships the rest). An earlier `answer_deadline` also bounds phases after the Git diff, with a shorter serialization reserve when needed. If the answer timer fires first, the outer fallback still reports `files_pending:true` without `timings_ms` or `counts`. A phase that runs out answers with what it has: lowering returns the symbols joined so far with `lowering_truncated:true` and `unjoined_files` (at most 32), and an empty prefix reports `risk:UNKNOWN`, never `NONE`; impact returns a truncated lower bound; memberships return `enrichment:unavailable`. Each of these sets `complete:false`. A git diff that runs out stays a tool error, and so does a caller's cancel. `diff_context` and `pr_review_context` share one impact budget across their per-file risk tiers: files it does not reach score `UNKNOWN`, and incomplete impact is reported with `complete:false`. In PR context, an incomplete impact result cannot pass its gate.
 
+Identical concurrent `detect_changes` calls on a repository's primary checkout share one computation of the symbol join and impact walk while the graph stays the same, so a client that retries after a timeout does not start a second one. A call that starts after a change was indexed computes its own answer. Each call still runs its own git diff and freshness wait and shapes its own response. A call that joined another's computation carries `coalesced:true` and `coalesced_age_ms`; if its deadline comes first it answers with the changed files, no symbols, `lowering_truncated:true` and `complete:false`. The computation stops when the last waiting call leaves, and nothing is cached once it ends.
+
 ## Proactive safety
 
 `verify_change` covers functions and methods only. A field, type or other symbol is reported in `errors` as unsupported.
@@ -1073,6 +1165,8 @@ The in-graph coverage tools above (`analyze kind=coverage*`, `index_health` lang
 | `prefetch_context` | Predict needed symbols from task description and recent activity. Accepts `max_bytes` / `max_tokens` budget caps |
 
 `review(operation:"diff_context")` shows unstaged changes by default. Supply `options.base_ref` to review `base_ref...HEAD` without working-tree changes. You can omit `source.scope` or set it to `compare`; combining a base ref with `unstaged`, `staged`, or `all` is an error. Explicit `compare` without a base ref uses `main`. Surrounding whitespace is trimmed; a blank ref is treated as omitted. Other scope values, including saved scope names, are rejected.
+
+`change(operation:"detect")` and the `review` operations that read a Git diff choose the diff the same way. In `review`, `options.base` takes precedence over both settings, and a pasted `diff` needs neither.
 
 `batch_edit` selects each item by `op`: `edit_symbol` {id, old_source, new_source}, `edit_file` {path, old_string, new_string, replace_all?}, `move_file` {source, destination, expected_sha256?}, and `delete_file` {path, expected_sha256?}. The last two are the **whole-file** lifecycle operations — path-selected, language-agnostic, and rewriting no callers, unlike the symbol-selected `move_symbol` / `safe_delete_symbol` (see [Symbol refactors versus whole-file lifecycle](#symbol-refactors-versus-whole-file-lifecycle)). Compact-surface clients reach the same set through `edit(operation:"batch")` with the items under `changes`; `capabilities(domain:"edit", operation:"batch", detail:"schema")` returns one example per `op`.
 
@@ -1166,7 +1260,7 @@ Rules worth knowing before a client builds selectors:
 
 - **Full names only.** Short refs (`main`), `HEAD`, revision expressions (`main~1`, `a..b`, `x@{1}`) are rejected — they resolve against ambient state, and a pinned view may not. Values are never trimmed: surrounding whitespace is a malformed value, not a typo.
 - **Abbreviated commits.** A commit prefix is matched against object ids only, never against a branch or tag of the same name. A prefix that several commits share is refused with `invalid_view_selector`, listing them. The rider's `resolved_commit` is always the full id; send that to pin later calls.
-- **Multi-repo disambiguation.** A `git_ref` / `commit` selector with no `graph_id` resolves only when the session reaches exactly one repository; reaching several fails with `invalid_view_selector` naming them, so name one with `graph_id`.
+- **Multi-repo disambiguation.** A `git_ref` / `commit` selector with no `graph_id` resolves only when the session reaches exactly one repository; reaching several fails with `invalid_view_selector` naming them, so name one with `graph_id`. `workspace` operation `checkouts` with `arguments: {"family": "<repo>"}` lists it (that operation takes `family`, not `repo`).
 - **Scope still applies.** A `base` or `worktree` selector naming a graph or checkout outside the session's workspace is refused with `selector_out_of_scope`, and the scope check runs before the readiness check so a session cannot probe a sibling workspace's build state.
 - **Substitution is always labelled.** `exact: false` means the requested view was not served. Every fallback is read-only. Set `require_exact: true` when substitution is unacceptable.
 - **Exact worktree edits are supported through the coordinator-backed write path.** Fallback, inactive ref, and commit views remain read-only and return `view_read_only` for mutation.
@@ -1221,6 +1315,8 @@ For dedicated/base graph reads, remove `require_fresh` (and its `wait_deadline`)
 For live source searches (`search.text` and lexical `search.symbols`), read `source_evidence.coverage` before treating zero matches as evidence of absence. `complete` means both admission walks agreed over a nonempty eligible scope and every searched file was independently verified (`corpus_complete:true`). `no_eligible_files` means nothing was searched; `excluded_by_policy` means the requested path spelling is excluded, **not** that the file exists. `limit_reached` is a verified checkout page cut by the result limit, with the limit fields and `count_is_exact:false`; it is not complete coverage. `partial` means the checkout scan or proof was interrupted (`partial_reason:"deadline_exceeded"`) or oversized text was skipped (`partial_reason:"oversized_file"`). A partial result sets `count_is_exact:false`, returns only a verified prefix of matches when there are hits, and **a partial zero never establishes absence**; `corpus_complete` is false in every partial case. `verified` means at least one checkout file was independently verified (not merely opened or read provisionally); `files_scanned` counts checkout text files actually searched, including empty text files but excluding binaries, oversized skips, interrupted files and verification-only reads. Separately granted files have their own `grant_evidence`: their rows are per-file verified, `files_scanned` is separate from the checkout count, and a deadline that stops grant work marks `grant_evidence.coverage:"partial"` with `partial_reason:"deadline_exceeded"` and `count_is_exact:false` instead of claiming unprocessed grants were verified or absent. `verified_per_file` covers the returned grant evidence, not unprocessed grants. If grant discovery is interrupted before eligibility is known, `partial_note` and `count_is_exact:false` report incomplete coverage without a `grant_evidence` claim.
 
 When a live source search exceeds its file or byte resource budget and falls back to indexed search, the fallback freshness wait uses the remaining original deadline, including the default deadline when none was explicitly supplied. It does not receive a new wait budget. A late fallback may therefore have little or no time left to wait for publication.
+
+Lexical `search.symbols` reads every file in scope and parses the ones that may hold the name. Its default deadline covers the reading; parsing can take longer in a large repository. A deadline the caller asked for ends both. When the deadline passes, or the checkout exceeds the resource budget and has no index of its own yet, the search reads only the files in which the index knows the name and those with pending edits. This step has up to 5 seconds of its own, also after a `wait_deadline`. Its rows are current declarations of the checkout, but the answer is `partial`, with `partial_reason:"deadline_exceeded"` or `"resource_budget"`. For the next 30 seconds, searches of that checkout under the default deadline go straight to this step; a narrower `path` or a later `wait_deadline` still searches every file. A call that sets both `require_fresh` and `require_exact` gets an error instead of a partial answer.
 
 `search.files` searches indexed names and authorized file grants, not the filesystem. On a miss, `coverage:no_indexed_files` means no file names were available in scope. `query_path_excluded_by_policy:true` qualifies the literal repository-relative spelling of a name query, not all possible substring matches. Neither field proves a file exists or is missing on disk.
 

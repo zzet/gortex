@@ -125,10 +125,10 @@ WHERE cross_repo = 0
     SELECT e.id
     FROM requested AS r
     CROSS JOIN edges AS e
-      ON e.from_id = r.from_id
-     AND e.to_id = r.to_id
+      ON e.from_key = (SELECT key FROM symbol_ids WHERE text = r.from_id)
+     AND e.to_key = (SELECT key FROM symbol_ids WHERE text = r.to_id)
      AND e.kind = r.kind
-     AND e.file_path = r.file_path
+     AND e.file_key = (SELECT key FROM edge_paths WHERE text = r.file_path)
      AND e.line = r.line
      AND e.view_gen = ?
   )`)

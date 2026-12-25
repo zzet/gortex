@@ -40,6 +40,8 @@ type importBuildLane struct {
 }
 
 func (l *importBuildLane) begin(ctx context.Context) (func(), error) {
+	// The import that has the preparation slot can be waiting for the lane.
+	l.gate.letLaneGo(attemptFrom(ctx))
 	if !l.detached {
 		if !l.detach() {
 			return nil, ctx.Err()

@@ -77,6 +77,94 @@ func TestMainPushRunsShareOneGroupAndFinishOnceStarted(t *testing.T) {
 	}
 }
 
+// Every workflow that runs for pull requests drops the run of an older commit
+// once a new one is pushed, and cancel-closed.yml drops the runs of a pull
+// request that is merged or closed. For that it has to list their groups.
+func TestPullRequestRunsAreCancelledOnceOutdated(t *testing.T) {
+	type concurrency struct {
+		Group  string `yaml:"group"`
+		Cancel string `yaml:"cancel-in-progress"`
+	}
+	read := func(path string, into any) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := yaml.Unmarshal(data, into); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+	}
+	dir := filepath.Join("..", "..", ".github", "workflows")
+	paths, err := filepath.Glob(filepath.Join(dir, "*.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var groups []string
+	for _, path := range paths {
+		var workflow struct {
+			Name        string               `yaml:"name"`
+			On          map[string]yaml.Node `yaml:"on"`
+			Concurrency concurrency          `yaml:"concurrency"`
+		}
+		read(path, &workflow)
+		if _, ok := workflow.On["pull_request"]; !ok {
+			continue
+		}
+		if got, want := workflow.Concurrency.Cancel, "${{ github.event_name == 'pull_request' }}"; got != want {
+			t.Errorf("%s cancel-in-progress = %q, want %q", path, got, want)
+		}
+		name, key, _ := strings.Cut(workflow.Concurrency.Group, "-${{ ")
+		if name == "${{ github.workflow }}" {
+			name = workflow.Name
+		}
+		// In ci.yml the group of unrelated labels comes before the number.
+		key = strings.TrimPrefix(key, ciUnrelatedLabel+" && format('label-{0}', github.run_id) || ")
+		if name == "" || !strings.HasPrefix(key, "github.event.pull_request.number ") {
+			t.Errorf("%s concurrency group = %q, want one group per pull request", path, workflow.Concurrency.Group)
+		}
+		groups = append(groups, name)
+	}
+
+	var closed struct {
+		On map[string]struct {
+			Types []string `yaml:"types"`
+		} `yaml:"on"`
+		Permissions map[string]string `yaml:"permissions"`
+		Jobs        map[string]struct {
+			Permissions map[string]string `yaml:"permissions"`
+			Concurrency concurrency       `yaml:"concurrency"`
+			Strategy    struct {
+				Matrix map[string][]string `yaml:"matrix"`
+			} `yaml:"strategy"`
+			Steps []map[string]string `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	read(filepath.Join(dir, "cancel-closed.yml"), &closed)
+	if len(closed.On) != 1 || !slices.Equal(closed.On["pull_request_target"].Types, []string{"closed"}) {
+		t.Errorf("cancel-closed.yml must run for closed pull requests only: %+v", closed.On)
+	}
+	job := closed.Jobs["cancel"]
+	if want := (concurrency{"${{ matrix.group }}-${{ github.event.pull_request.number }}", "true"}); job.Concurrency != want {
+		t.Errorf("cancel-closed.yml concurrency = %+v, want %+v", job.Concurrency, want)
+	}
+	listed := job.Strategy.Matrix["group"]
+	slices.Sort(groups)
+	slices.Sort(listed)
+	if !slices.Equal(listed, groups) {
+		t.Errorf("cancel-closed.yml lists the groups %q, the pull request workflows use %q", listed, groups)
+	}
+	// This event runs with the repository's rights: take none, and run nothing
+	// that comes from the pull request.
+	if len(closed.Jobs) != 1 || closed.Permissions == nil || len(closed.Permissions)+len(job.Permissions) != 0 {
+		t.Errorf("cancel-closed.yml must have one job and no token permissions: %v, %+v", closed.Permissions, closed.Jobs)
+	}
+	for _, step := range job.Steps {
+		if len(step) != 1 || step["run"] == "" || strings.Contains(step["run"], "${{") {
+			t.Errorf("cancel-closed.yml must only run fixed text: %v", step)
+		}
+	}
+}
+
 func TestCodeTriggerChangePreservesPushAndMeasurementBoundaries(t *testing.T) {
 	for _, name := range []string{"ci.yml", "security.yml"} {
 		workflow := readWorkflowEvents(t, name)

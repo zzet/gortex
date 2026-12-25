@@ -26,7 +26,8 @@ func TestReadPathsHealStructurallyInvalidRows(t *testing.T) {
 	})
 
 	// Simulate pre-backstop corruption: raw SQL bypasses every write funnel.
-	_, err = s.writerDB.Exec(`INSERT INTO edges
+	writeTextEdges(t, s.writerDB)
+	_, err = s.writerDB.Exec(`INSERT INTO edges_text
   (from_id, to_id, kind, file_path, line, confidence, confidence_label, origin, tier, cross_repo, meta)
   VALUES ('a/t.go::T', 'a/f.go::F#param:ctx', 'implements', 'a/t.go', 1, 1.0, 'EXTRACTED', 'lsp_dispatch', '', 0, NULL)`)
 	require.NoError(t, err)
