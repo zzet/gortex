@@ -41,7 +41,7 @@ type moduleRestartSource struct {
 	source.ContentSource
 	sourceOpens   atomic.Int64
 	manifestOpens atomic.Int64
-	failPackage   bool
+	failPath      string
 }
 
 func (s *moduleRestartSource) Open(path string) (io.ReadCloser, source.FileMeta, error) {
@@ -50,9 +50,10 @@ func (s *moduleRestartSource) Open(path string) (io.ReadCloser, source.FileMeta,
 		s.sourceOpens.Add(1)
 	}
 	if path == "package.json" || path == "pyproject.toml" {
-		if s.manifestOpens.Add(1) == 1 && s.failPackage {
-			return nil, source.FileMeta{}, syscall.EIO
-		}
+		s.manifestOpens.Add(1)
+	}
+	if path == s.failPath {
+		return nil, source.FileMeta{}, syscall.EIO
 	}
 	return s.ContentSource.Open(path)
 }
@@ -136,7 +137,7 @@ func TestBatchStartLinksModulesOfEveryPackageFile(t *testing.T) {
 	}
 	require.NoError(t, mi.RunPreEnrichResolve(ctx, nil, nil))
 
-	stopBeforeModules := func(t *testing.T) *store_sqlite.Store {
+	stopBeforeModules := func(t *testing.T, entries ...config.RepoEntry) *store_sqlite.Store {
 		t.Helper()
 		interrupted := openTestSqlite(t)
 		first := batchModuleIndexer(t, interrupted, entries...)
@@ -154,7 +155,7 @@ func TestBatchStartLinksModulesOfEveryPackageFile(t *testing.T) {
 	t.Run("module recovery opens no extra source files", func(t *testing.T) {
 		// A ContentSource uses snapshot receipts, so keep the working-tree
 		// restart and its mtime checks on a separate store.
-		interrupted := stopBeforeModules(t)
+		interrupted := stopBeforeModules(t, entries...)
 		// Measure the same unchanged graph with only the modules bit removed.
 		control := batchModuleIndexer(t, interrupted, entries...)
 		control.BeginParallelBatch()
@@ -185,15 +186,55 @@ func TestBatchStartLinksModulesOfEveryPackageFile(t *testing.T) {
 		next.ResetBatch()
 	})
 
+	t.Run("late manifest read failure", func(t *testing.T) {
+		node := config.RepoEntry{Name: "node", Path: t.TempDir()}
+		for name, text := range repos[0].files {
+			writeFile(t, filepath.Join(node.Path, name), text)
+		}
+		writeFile(t, filepath.Join(node.Path, "requirements.txt"), "requests==2.31.0\n")
+		interrupted := stopBeforeModules(t, node)
+		failed := batchModuleIndexer(t, interrupted, node)
+		failed.BeginParallelBatch()
+		src := observeModuleRestart(t, failed, node)
+		src.failPath = "requirements.txt"
+		_, err := failed.ReconcileRepoCtx(ctx, node, interrupted.LoadFileMtimes(node.Name))
+		failed.ResetBatch()
+		require.ErrorIs(t, err, syscall.EIO)
+		require.Positive(t, src.manifestOpens.Load(), "package.json was read before the failure")
+		row, ok := graph.FindRepoWork(interrupted.RepoWork(node.Name), graph.RepoWorkDeferredPasses)
+		require.True(t, ok && row.HasPass(graph.DeferredPassModules))
+		assert.Empty(t, batchModuleLinks(interrupted, node.Name), "failed recovery published partial links")
+
+		// The unchanged import must not retain a link to the old dependency.
+		writeFile(t, filepath.Join(node.Path, "package.json"), `{"name":"node","dependencies":{"koa":"2.14.0"}}`)
+		single := openTestSqlite(t)
+		_, err = batchModuleIndexer(t, single, node).TrackRepoCtx(ctx, node)
+		require.NoError(t, err)
+		links := batchModuleLinks(single, node.Name)
+		require.Len(t, links, 2)
+
+		next := batchModuleIndexer(t, interrupted, node)
+		next.BeginParallelBatch()
+		result, err := next.ReconcileRepoCtx(ctx, node, interrupted.LoadFileMtimes(node.Name))
+		require.NoError(t, err)
+		assert.False(t, result.FullRetrack)
+		next.RunDeferredPassesAllResult(ctx)
+		next.ResetBatch()
+		assert.Equal(t, links, batchModuleLinks(interrupted, node.Name))
+		_, pending := graph.FindRepoWork(interrupted.RepoWork(node.Name), graph.RepoWorkDeferredPasses)
+		assert.False(t, pending)
+		checkUnchangedModuleStart(t, interrupted, []config.RepoEntry{node}, map[string][]string{node.Name: links})
+	})
+
 	t.Run("graceful stop before module census", func(t *testing.T) {
 		node := entries[0]
 		// A directory with a manifest name must not block working-tree recovery.
 		require.NoError(t, os.Mkdir(filepath.Join(node.Path, "requirements.txt"), 0o755))
-		interrupted := stopBeforeModules(t)
+		interrupted := stopBeforeModules(t, entries...)
 		mtimes := interrupted.LoadFileMtimes(node.Name)
 		failed := batchModuleIndexer(t, interrupted, entries...)
 		failed.BeginParallelBatch()
-		observeModuleRestart(t, failed, node).failPackage = true
+		observeModuleRestart(t, failed, node).failPath = "package.json"
 		_, err := failed.ReconcileRepoCtx(ctx, node, mtimes)
 		failed.ResetBatch()
 		require.ErrorIs(t, err, syscall.EIO)

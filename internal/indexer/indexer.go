@@ -11188,22 +11188,25 @@ func rootManifests() []rootManifest {
 	}
 }
 
-// extractExternalModules reads every manifest rootManifests names and writes
-// KindModule nodes plus EdgeDependsOnModule edges into the graph.
-// A synthetic KindFile node is emitted for each manifest itself so the
-// edges have a real source endpoint that survives applyRepoPrefix.
-// Safe to call when a manifest does not exist.
-//
-// Import-node → module-node edges (per the broader coverage spec)
-// are deferred to v2; the v1 file-level edge is already enough for
-// agents asking "what does this repo depend on".
+// extractExternalModules restores deferred module links on restart.
 func (idx *Indexer) extractExternalModules() error {
 	if !idx.config.Coverage.IsEnabled("modules") {
 		return nil
 	}
-	for _, m := range rootManifests() {
-		if err := idx.extractOneModuleManifest(m.path, m.parse, m.ownPathFromSrc); err != nil {
+	// LinkImportsIn only adds edges. If a later read fails and a dependency
+	// changes before retry, links from an earlier manifest would survive.
+	manifests := rootManifests()
+	sources := make([][]byte, len(manifests))
+	for i, m := range manifests {
+		src, err := idx.readModuleManifest(m.path)
+		if err != nil {
 			return err
+		}
+		sources[i] = src
+	}
+	for i, m := range manifests {
+		if src := sources[i]; src != nil {
+			idx.extractOneModuleManifestSource(m.path, src, m.parse, m.ownPathFromSrc)
 		}
 	}
 
@@ -11214,25 +11217,30 @@ func (idx *Indexer) extractExternalModules() error {
 	return nil
 }
 
-// extractOneModuleManifest reads a single manifest file from the
-// repo root, parses it via the supplied parser, and writes the
-// resulting nodes/edges + import-link edges into the graph. Used
-// from extractExternalModules's per-manifest dispatch.
 func (idx *Indexer) extractOneModuleManifest(relPath string, parse func([]byte) []modules.Spec, ownPathFromSrc func([]byte) string) error {
+	src, err := idx.readModuleManifest(relPath)
+	if err != nil || src == nil {
+		return err
+	}
+	idx.extractOneModuleManifestSource(relPath, src, parse, ownPathFromSrc)
+	return nil
+}
+
+// readModuleManifest returns nil without an error for absent manifests.
+func (idx *Indexer) readModuleManifest(relPath string) ([]byte, error) {
 	manifestAbs := filepath.Join(idx.rootPath, relPath)
 	src, err := idx.readFileContent(manifestAbs)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, source.ErrNotInSource) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
 		// Match FilesystemSource: a directory is not a manifest.
 		if idx.contentSource() == nil && dirExists(manifestAbs) {
-			return nil
+			return nil, nil
 		}
-		return fmt.Errorf("reading module manifest %s: %w", relPath, err)
+		return nil, fmt.Errorf("reading module manifest %s: %w", relPath, err)
 	}
-	idx.extractOneModuleManifestSource(relPath, src, parse, ownPathFromSrc)
-	return nil
+	return src, nil
 }
 
 // extractOneModuleManifestSource materialises a manifest from caller-owned
