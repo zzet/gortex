@@ -592,6 +592,7 @@ type Resolver struct {
 	targetMarksMu sync.Mutex
 	targetMarks   map[string]map[string]string
 	rustReexports map[string][]string // the paths that a file re-exports, under the same lock
+	rustLibraries rustLibraryNames    // under the same lock
 
 	nodesByName     map[string][]*graph.Node
 	nodesByQualName map[string][]*graph.Node

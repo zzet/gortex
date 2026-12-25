@@ -137,6 +137,9 @@ func TestRustMovesKeepsCallsFromAnotherType(t *testing.T) {
 
 func TestRustPathNames(t *testing.T) {
 	const a, user = "app/src/a.rs", "app/src/deep/user.rs"
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "crates/config/Cargo.toml", Kind: graph.KindFile, FilePath: "crates/config/Cargo.toml", Meta: map[string]any{"cargo_library_name": "settings"}})
+	rows := &rustCallRows{Store: g, libraries: make(rustLibraryNames)}
 	for _, tc := range []struct {
 		path, from string
 		target     graph.Node
@@ -160,7 +163,15 @@ func TestRustPathNames(t *testing.T) {
 		{"crate::a", "deep::user", graph.Node{FilePath: "crates/core-lib/src/a.rs"}, false},
 		{"core_lib::a", "deep::user", graph.Node{FilePath: "crates/core-lib/src/a.rs"}, true},
 		{"other::a", "deep::user", graph.Node{FilePath: "crates/core-lib/src/a.rs"}, false},
+		{"app_core_lib::a", "deep::user", graph.Node{FilePath: "crates/core-lib/src/a.rs"}, true},
+		{"app_core::a", "deep::user", graph.Node{FilePath: "crates/core-lib/src/a.rs"}, false},
+		{"inner::a", "deep::user", graph.Node{FilePath: "two/src/a.rs"}, false},
+		{"inner::a", "deep::user", graph.Node{FilePath: "crates/er/src/a.rs"}, false},
+		// The manifest says how this one is called.
+		{"settings::a", "deep::user", graph.Node{FilePath: "crates/config/src/a.rs"}, true},
+		{"config::a", "deep::user", graph.Node{FilePath: "crates/config/src/a.rs"}, false},
+		{"app_config::a", "deep::user", graph.Node{FilePath: "crates/config/src/a.rs"}, false},
 	} {
-		require.Equal(t, tc.want, rustPathNames(strings.Split(tc.path, "::"), tc.from, &graph.Node{FilePath: user}, &tc.target), "%s to %s %v", tc.path, tc.target.FilePath, tc.target.Meta)
+		require.Equal(t, tc.want, rows.pathNames(strings.Split(tc.path, "::"), tc.from, &graph.Node{FilePath: user}, &tc.target), "%s to %s %v", tc.path, tc.target.FilePath, tc.target.Meta)
 	}
 }

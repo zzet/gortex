@@ -71,7 +71,7 @@ func (rows *rustCallRows) leadsTo(target *graph.Node, idx *rustScopeIndex, calle
 			}
 		}
 	}
-	if exactly && !rustPathNames(path, from, caller, target) {
+	if exactly && !rows.pathNames(path, from, caller, target) {
 		return false
 	}
 	if rustStandardCrate(path[0]) || rustCrateKeyword(path[0]) && rustAliasCrate(caller.FilePath) != rustAliasCrate(target.FilePath) {
@@ -81,16 +81,17 @@ func (rows *rustCallRows) leadsTo(target *graph.Node, idx *rustScopeIndex, calle
 	return idx.lastReason != "module_path" || rustCrateKeyword(module) || rustDeclaredIn(target, module) || rows.reexported(target, caller, module, name)
 }
 
-// rustPathNames reports whether path, written in the module from of the caller's crate,
-// names the module of target, and its type if that is a method.
-func rustPathNames(path []string, from string, caller, target *graph.Node) bool {
+// pathNames reports whether path, written in the module from of the caller's crate, names
+// the module of target, and its type if that is a method.
+func (rows *rustCallRows) pathNames(path []string, from string, caller, target *graph.Node) bool {
 	crate, module := rustFactoryModule(target)
 	if owner := rustBaseTypeName(nodeReceiverType(target)); owner != "" {
 		module = strings.TrimPrefix(module+"::"+owner, "::")
 	}
 	own, _ := rustFactoryModule(caller)
 	if own != crate {
-		return path[0] == rustCrateName(crate) && strings.Join(path[1:], "::") == module
+		library, _ := rows.libraries.lookup(rows.GetNode, graph.NodePlacement{RepoPrefix: target.RepoPrefix, FilePath: target.FilePath})
+		return rustNamesCrate(path[0], crate, library) && strings.Join(path[1:], "::") == module
 	}
 	in := splitRustModulePath(from)
 	for ; len(path) > 0 && rustCrateKeyword(path[0]); path = path[1:] {
@@ -103,10 +104,15 @@ func rustPathNames(path []string, from string, caller, target *graph.Node) bool 
 	return strings.Join(append(slices.Clip(in), path...), "::") == module
 }
 
-// rustCrateName returns the name that other crates use for one in this folder, unless its
-// manifest says otherwise.
-func rustCrateName(crate string) string {
-	return strings.ReplaceAll(crate[strings.LastIndex(crate, "/")+1:], "-", "_")
+// rustNamesCrate reports whether the first part of a path in another crate can be the crate
+// in this folder. library is the name in its manifest. If that is not known, the folder has
+// to be the name or the end of it: the crate in settings can be called myapp-settings.
+func rustNamesCrate(part, crate, library string) bool {
+	if library != "" {
+		return part == library
+	}
+	folder := strings.ReplaceAll(crate[strings.LastIndex(crate, "/")+1:], "-", "_")
+	return folder != "" && (part == folder || strings.HasSuffix(part, "_"+folder))
 }
 
 func rustStandardCrate(part string) bool {
@@ -281,10 +287,12 @@ type rustCallRows struct {
 	nodes   map[graph.NodeKind][]*graph.Node
 	edges   map[graph.EdgeKind][]*graph.Edge
 	exports map[string][]*graph.Edge // re-exports by the module of their file; filled when asked for
+
+	libraries rustLibraryNames
 }
 
 func readRustCallRows(store graph.Store, repo string, names []string) (*rustCallRows, error) {
-	rows := &rustCallRows{Store: store, nodes: make(map[graph.NodeKind][]*graph.Node), edges: make(map[graph.EdgeKind][]*graph.Edge)}
+	rows := &rustCallRows{Store: store, nodes: make(map[graph.NodeKind][]*graph.Node), edges: make(map[graph.EdgeKind][]*graph.Edge), libraries: make(rustLibraryNames)}
 	declared, err := rustDeclarations(store, repo, names)
 	if err != nil {
 		return nil, err
