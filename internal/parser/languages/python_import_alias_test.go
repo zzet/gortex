@@ -111,3 +111,83 @@ from numpy import *
 	assert.Equal(t, "ad", aliased.Alias)
 	assert.Equal(t, "ad", aliased.Meta["import_alias"])
 }
+
+func TestPyImports_SubmoduleDottedReceiverPreservesSubmodule(t *testing.T) {
+	src := []byte(`import flask
+import flask as f
+import flask.json
+
+def go(dt):
+    flask.json.dumps(dt)
+    f.json.dumps(dt)
+    flask.redirect("/")
+`)
+	result, err := NewPythonExtractor().Extract("tests/test_json.py", src)
+	require.NoError(t, err)
+
+	calls := pyEdgeTargets(result.Edges, graph.EdgeCalls)
+	assert.Contains(t, calls, "unresolved::extern::flask.json::dumps",
+		"`import flask` followed by `flask.json.dumps` must keep the `.json` submodule")
+	assert.Contains(t, calls, "unresolved::extern::flask::redirect",
+		"`import flask.json` still binds `flask` to the root package")
+	assert.NotContains(t, calls, "unresolved::extern::flask::dumps",
+		"`.json` must not be dropped to `flask::dumps`")
+}
+
+func TestPyFunction_OverloadDecoratorMarked(t *testing.T) {
+	src := []byte(`import typing as t
+from typing import overload
+
+@t.overload
+def locate_app(a: str) -> int: ...
+
+@overload
+def locate_app(a: None) -> None: ...
+
+def locate_app(a: str | None) -> int | None:
+    return 1 if a else None
+`)
+	result, err := NewPythonExtractor().Extract("src/flask/cli.py", src)
+	require.NoError(t, err)
+
+	fns := nodesOfKind(result.Nodes, graph.KindFunction)
+	require.Len(t, fns, 3)
+	var overloads, impls int
+	for _, fn := range fns {
+		if v, _ := fn.Meta["py_overload"].(bool); v {
+			overloads++
+		} else {
+			impls++
+			assert.Equal(t, 10, fn.StartLine)
+		}
+	}
+	assert.Equal(t, 2, overloads)
+	assert.Equal(t, 1, impls)
+}
+
+func TestPython_RelativeImport_RecordsBindingsMeta(t *testing.T) {
+	src := []byte(`from .helpers import redirect as redirect, _impl as public_fn
+from .extra import *
+from . import json as j
+`)
+	result, err := NewPythonExtractor().Extract("src/flask/__init__.py", src)
+	require.NoError(t, err)
+
+	var helpersEdge, extraEdge, jsonEdge *graph.Edge
+	for _, e := range edgesOfKind(result.Edges, graph.EdgeImports) {
+		switch e.To {
+		case "unresolved::pyrel::src/flask/helpers":
+			helpersEdge = e
+		case "unresolved::pyrel::src/flask/extra":
+			extraEdge = e
+		case "unresolved::pyrel::src/flask/json":
+			jsonEdge = e
+		}
+	}
+	require.NotNil(t, helpersEdge)
+	assert.Equal(t, map[string]any{"redirect": "redirect", "public_fn": "_impl"}, helpersEdge.Meta["py_bindings"])
+	require.NotNil(t, extraEdge)
+	assert.Equal(t, true, extraEdge.Meta["py_wildcard"])
+	require.NotNil(t, jsonEdge)
+	assert.Equal(t, "j", jsonEdge.Alias)
+}
