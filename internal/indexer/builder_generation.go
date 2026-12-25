@@ -1295,6 +1295,11 @@ func (b *SparseGenerationBuilder) runPass(
 	idx.SetRepoPrefix(req.RepoPrefix)
 	idx.SetWorkspaceID(req.WorkspaceID)
 	idx.SetProjectID(req.ProjectID)
+	below := &methodsBelowLayer{ctx: ctx, base: req.Base, repo: req.RepoPrefix}
+	if req.Identity.GenerationKind != DirtyLayerGenerationKind { // a save keeps the names it has read
+		below.leaveOut(plan.indexed, plan.deleted)
+		idx.resolver.SetMethodsBelow(below.find)
+	}
 	if b.Embedder != nil {
 		idx.SetEmbedder(b.Embedder)
 	}
@@ -1309,6 +1314,9 @@ func (b *SparseGenerationBuilder) runPass(
 	result, err := idx.IndexCtx(ctx, req.RootPath)
 	if err != nil {
 		return contextSeparation{}, fmt.Errorf("indexer: index generation payload: %w", err)
+	}
+	if err := below.failed.Load(); err != nil {
+		return contextSeparation{}, fmt.Errorf("indexer: read the methods below the layer: %w", *err)
 	}
 	report.MissingExtendedConfigs = idx.missingParentsOf(plan)
 	if missing := report.MissingExtendedConfigs; len(missing) > 0 && b.Logger != nil {

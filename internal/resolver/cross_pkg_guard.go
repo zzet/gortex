@@ -1379,19 +1379,23 @@ func (r *Resolver) loneMemberDefnKeep(target *graph.Node, e *graph.Edge, oldTo, 
 		}
 	}
 	n := 0
-	for _, c := range r.cachedFindNodesByNameInRepo(name, repo) {
-		if c.Language != target.Language {
-			continue
-		}
-		// A member call can only bind to a method; count functions too only
-		// for Java's static-member model (its bare calls).
-		if c.Kind == graph.KindMethod || (target.Language == "java" && c.Kind == graph.KindFunction) {
-			if n++; n > 1 {
-				return false
+	severalOf := func(nodes []*graph.Node) bool {
+		for _, c := range nodes {
+			// A member call can only bind to a method; count functions too only
+			// for Java's static-member model (its bare calls).
+			if c.Language == target.Language &&
+				(c.Kind == graph.KindMethod || (target.Language == "java" && c.Kind == graph.KindFunction)) {
+				if n++; n > 1 {
+					return true
+				}
 			}
 		}
+		return false
 	}
-	return n == 1
+	if severalOf(r.cachedFindNodesByNameInRepo(name, repo)) {
+		return false
+	}
+	return n == 1 && !severalOf(r.namedBelow(name))
 }
 
 // loneMemberLang reports whether a lone in-repo method definition is safe to

@@ -439,6 +439,8 @@ type Resolver struct {
 	// source repository instead of a scan of every provides edge
 	// (SetProvidesRowsSource).
 	providesRowsSource func() map[string][]*graph.Edge
+	// methodsBelow is set only while a layer is built (SetMethodsBelow).
+	methodsBelow *methodsBelow
 	// depContractSource, when set, answers the pass's dependency-module
 	// contract read (SetDepContractSource).
 	depContractSource func(repoPrefixes []string) iter.Seq[graph.RepoNodeIdentity]
@@ -7105,6 +7107,8 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		stats.Unresolved++
 		return
 	}
+
+	rawCandidates = r.withMethodsBelow(e, methodName, rawCandidates)
 
 	// Pass 0: import-reachability filter. Drop candidates whose package
 	// the caller's file does not import (or sit in). This collapses
