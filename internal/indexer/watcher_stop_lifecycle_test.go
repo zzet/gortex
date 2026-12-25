@@ -527,10 +527,11 @@ func TestRestartAfterStoppedReconcileReadsOnlyUnreadFiles(t *testing.T) {
 					store, _ = restart(store, path)
 					defer func() { require.NoError(t, store.Close()) }()
 					unread := slices.DeleteFunc(slices.Clone(changed), func(name string) bool { return slices.Contains(finished, name) })
-					if deletion && !slices.Contains(finished, "user"+lang.ext) {
-						unread = append(unread, "user"+lang.ext)
+					if deletion {
+						require.Contains(t, finished, "user"+lang.ext)
 					}
 					require.Equal(t, unread, extractor.readFiles(), "read before the stop: %v", finished)
+					requireNoUnreadMark(t, store)
 					return graphRows(t, store)
 				}
 
@@ -541,8 +542,8 @@ func TestRestartAfterStoppedReconcileReadsOnlyUnreadFiles(t *testing.T) {
 	}
 }
 
-func TestRestartAfterStoppedReconcileRebindsChangedAlias(t *testing.T) {
-	run := func(stop bool) []string {
+func TestStoppedReconcileRebindsChangedAlias(t *testing.T) {
+	run := func(t *testing.T, stop, restart bool) []string {
 		dir := t.TempDir()
 		write := func(name, src string, at time.Time) {
 			path := filepath.Join(dir, name)
@@ -552,11 +553,12 @@ func TestRestartAfterStoppedReconcileRebindsChangedAlias(t *testing.T) {
 		}
 		earlier, later := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
 		const tsconfig = `{"compilerOptions":{"baseUrl":".","paths":{"@x/*":["./%s/*"]}}}`
+		const caller = "import { helper } from \"@x/helper\";\nexport function f%02d() { helper() }\n"
 		write("tsconfig.json", fmt.Sprintf(tsconfig, "a"), earlier)
 		write("a/helper.ts", "export function helper() {}\n", earlier)
 		write("b/helper.ts", "export function helper() {}\n", earlier)
 		for i := range stopRestartChanged {
-			write(fmt.Sprintf("f%02d.ts", i), fmt.Sprintf("import { helper } from \"@x/helper\";\nexport function f%02d() { helper() }\n", i), earlier)
+			write(fmt.Sprintf("f%02d.ts", i), fmt.Sprintf(caller, i), earlier)
 		}
 		for i := range stopRestartUnrelated {
 			write(fmt.Sprintf("g%03d.go", i), fmt.Sprintf("package main\n\nfunc G%03d() {}\n", i), earlier)
@@ -577,16 +579,24 @@ func TestRestartAfterStoppedReconcileRebindsChangedAlias(t *testing.T) {
 			return store, NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
 		}
 		store, mi := open()
+		defer func() { require.NoError(t, store.Close()) }()
 		_, err = mi.TrackRepoCtx(t.Context(), entry)
 		require.NoError(t, err)
 		write("tsconfig.json", fmt.Sprintf(tsconfig, "b"), later)
 
+		unreadable := filepath.Join(dir, "a", "helper.ts")
 		if stop {
 			mw, err := NewMultiWatcher(mi, map[string]config.WatchConfig{"repo": {Enabled: true, DebounceMs: 10}}, zap.NewNop())
 			require.NoError(t, err)
 			w := mw.watchers["repo"]
 			require.NotNil(t, w)
 			w.degradedNoFsnotify = true
+			if !restart {
+				require.NoError(t, os.Chmod(unreadable, 0))
+				if _, err := os.ReadFile(unreadable); err == nil {
+					t.Skip("file permissions do not make a file unreadable here")
+				}
+			}
 			entered, release := extractor.arm()
 			w.triggerFullTreeReconcile("test", true)
 			<-entered
@@ -595,19 +605,134 @@ func TestRestartAfterStoppedReconcileRebindsChangedAlias(t *testing.T) {
 			<-w.done
 			close(release)
 			require.NoError(t, <-stopDone)
+			require.NoError(t, os.Chmod(unreadable, 0o644))
 			require.Len(t, extractor.readFiles(), 1)
 		}
-		require.NoError(t, os.Remove(filepath.Join(dir, "f05.ts")))
 
 		_, release := extractor.arm()
 		close(release)
-		require.NoError(t, store.Close())
-		store, mi = open()
-		defer func() { require.NoError(t, store.Close()) }()
-		_, err = mi.ReconcileRepoCtx(t.Context(), entry, store.LoadFileMtimes("repo"))
+		if restart {
+			require.NoError(t, os.Remove(filepath.Join(dir, "f05.ts")))
+			require.NoError(t, store.Close())
+			store, mi = open()
+			_, err = mi.ReconcileRepoCtx(t.Context(), entry, store.LoadFileMtimes("repo"))
+		} else {
+			_, err = mi.IncrementalReindexRepo("repo", []string{filepath.Join(dir, "f05.ts")})
+		}
 		require.NoError(t, err)
+		requireNoUnreadMark(t, store)
+		digest, err := store.TSAliasDigest("repo")
+		require.NoError(t, err)
+		require.NotEmpty(t, digest)
 		return graphRows(t, store)
 	}
 
-	require.Equal(t, run(false), run(true))
+	for name, restart := range map[string]bool{"restart": true, "same_process_after_a_failed_file": false} {
+		t.Run(name, func(t *testing.T) {
+			uninterrupted := run(t, false, restart)
+			require.Equal(t, uninterrupted, run(t, true, restart))
+		})
+	}
+}
+
+func requireNoUnreadMark(t *testing.T, store *store_sqlite.Store) {
+	t.Helper()
+	for path, mtime := range store.LoadFileMtimes("repo") {
+		require.Positive(t, mtime, path)
+	}
+}
+
+func TestReattachedWatcherReadsFilesLeftUnread(t *testing.T) {
+	dir := t.TempDir()
+	write := func(i int, body string, at time.Time) {
+		path := filepath.Join(dir, fmt.Sprintf("f%02d.go", i))
+		writeTestFile(t, path, fmt.Sprintf("package main\n\nfunc F%02d() {%s}\n", i, body))
+		require.NoError(t, os.Chtimes(path, at, at))
+	}
+	writeTestFile(t, filepath.Join(dir, "helper.go"), "package main\n\nfunc Helper() {}\n")
+	for i := range stopRestartChanged {
+		write(i, "", time.Now().Add(-time.Hour))
+	}
+	cm, err := config.NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+	require.NoError(t, err)
+	entry := config.RepoEntry{Path: dir, Name: "repo"}
+	cm.Global().ReplaceRepos([]config.RepoEntry{entry})
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "g.sqlite"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	extractor := &gatedGoExtractor{GoExtractor: languages.NewGoExtractor()}
+	reg := parser.NewRegistry()
+	reg.Register(extractor)
+	mi := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
+	_, err = mi.TrackRepoCtx(t.Context(), entry)
+	require.NoError(t, err)
+
+	cfg := config.WatchConfig{DebounceMs: 10}
+	mw, err := NewMultiWatcher(mi, nil, zap.NewNop())
+	require.NoError(t, err)
+	reconciled := make(chan error, 64)
+	mw.onWatcherCreated = func(_ string, w *Watcher) {
+		w.slowWatchMountFn = func(string) bool { return true }
+		reindex := w.treeReindex
+		w.treeReindex = func(stop context.Context) (*IndexResult, error) {
+			result, err := reindex(stop)
+			reconciled <- err
+			return result, err
+		}
+	}
+	require.NoError(t, mw.AddRepo("repo", cfg))
+	for i := range stopRestartChanged {
+		write(i, " Helper() ", time.Now().Add(time.Hour))
+	}
+	entered, release := extractor.arm()
+	w := mw.watchers["repo"]
+	w.triggerFullTreeReconcile("test", true)
+	<-entered
+	removed := make(chan error, 1)
+	go func() { removed <- mw.RemoveRepo("repo") }()
+	<-w.done
+	close(release)
+	require.NoError(t, <-removed)
+	require.ErrorIs(t, <-reconciled, errReindexStopped)
+	require.Less(t, len(extractor.readFiles()), stopRestartChanged)
+
+	require.NoError(t, mw.AddRepo("repo", cfg))
+	defer func() { require.NoError(t, mw.RemoveRepo("repo")) }()
+	select {
+	case err := <-reconciled:
+		require.NoError(t, err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("the new watcher did not read the files its predecessor left unread")
+	}
+	idx := mi.GetIndexer("repo")
+	for i := range stopRestartChanged {
+		require.True(t, callsHelper(store, idx, fmt.Sprintf("f%02d.go", i)), "f%02d.go", i)
+	}
+	require.False(t, idx.unreadAfterStop.Load())
+	requireNoUnreadMark(t, store)
+}
+
+func TestKeepUnreadFilesChangedWhenMerkleTreeCannotBeSaved(t *testing.T) {
+	setup := func(t *testing.T) (*Indexer, string, string) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "f.go")
+		writeTestFile(t, path, "package main\n\nfunc F() {}\n")
+		idx := newTestIndexer(graph.New())
+		idx.storeRootPath(dir)
+		idx.passUnread = []string{path}
+		tree := merkleTreeFile(dir)
+		require.NoError(t, os.MkdirAll(tree, 0o755))
+		return idx, dir, tree
+	}
+	t.Run("removed", func(t *testing.T) {
+		idx, dir, tree := setup(t)
+		require.True(t, idx.keepUnreadFilesChanged(dir, true))
+		require.NoFileExists(t, tree)
+		require.NoDirExists(t, tree)
+	})
+	t.Run("not_removable", func(t *testing.T) {
+		idx, dir, tree := setup(t)
+		writeTestFile(t, filepath.Join(tree, "held"), "")
+		require.False(t, idx.keepUnreadFilesChanged(dir, true))
+	})
 }

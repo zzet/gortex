@@ -1122,7 +1122,13 @@ func (w *Watcher) startNativeAttempt(
 func (w *Watcher) Start(paths []string) (retErr error) {
 	loopLaunched := false
 	defer func() {
-		if retErr == nil || loopLaunched {
+		if retErr == nil {
+			if idx := w.currentMutationIndexer(); idx != nil && idx.unreadAfterStop.Load() {
+				w.triggerFullTreeReconcile("unread-after-stop", true)
+			}
+			return
+		}
+		if loopLaunched {
 			return
 		}
 		if w.startFailureBeforeSignal != nil {
@@ -2612,7 +2618,7 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 
 	if w.logger != nil {
 		if expected {
-			w.logger.Info("watcher: live watcher promoted — scheduling catch-up reconcile",
+			w.logger.Info("watcher: scheduling catch-up reconcile",
 				zap.String("reason", reason),
 				zap.String("root", w.indexer.rootPath))
 		} else {

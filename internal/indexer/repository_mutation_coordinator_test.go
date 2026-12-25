@@ -18,6 +18,7 @@ import (
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/parser"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func waitForRepositoryMutationStats(
@@ -837,5 +838,25 @@ func TestStoppedByAllWaitersKeepsSharedPassForOtherCallers(t *testing.T) {
 	cancelSecond()
 	if !stopped() {
 		t.Fatal("the pass must end once every caller has stopped")
+	}
+}
+
+func TestStopReportsPassItCannotEnd(t *testing.T) {
+	core, logs := observer.New(zap.InfoLevel)
+	stop, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reportStopsWaitingForPass([]*repositoryMutationWaiter{{stop: stop}}, zap.New(core))()
+	end := reportStopsWaitingForPass([]*repositoryMutationWaiter{{stop: stop}, {}}, zap.New(core))
+	defer end()
+	if logs.Len() != 0 {
+		t.Fatal("reported before any stop")
+	}
+	cancel()
+	deadline := time.Now().Add(10 * time.Second)
+	for logs.Len() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if logs.Len() != 1 {
+		t.Fatalf("reported %d times, want once for the shared pass", logs.Len())
 	}
 }

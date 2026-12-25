@@ -441,6 +441,7 @@ type Indexer struct {
 	passStopped     func() bool
 	passUnread      []string
 	passMustRead    map[string]struct{}
+	unreadAfterStop atomic.Bool
 	// contractRegistrySeed defers immutable-stack hydration until an edit
 	// actually needs the complete repository registry.
 	contractRegistrySeed           func()
@@ -8652,7 +8653,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 				// stop concerns, and in Merkle mode all of them, because their
 				// new hashes are stored already.
 				completion.retryScoped = true
-				completion.failed = slices.DeleteFunc(appendUniqueSorted(failedFiles, missingRetry...), func(path string) bool {
+				completion.failed = slices.DeleteFunc(appendUniqueSorted(appendUniqueSorted(failedFiles, idx.passUnread...), missingRetry...), func(path string) bool {
 					_, stale := slices.BinarySearch(staleFiles, path)
 					return stale && !merkleMode && !idx.inputsStaleForFile(idx.relKey(path))
 				})
@@ -8661,8 +8662,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		return nil, err
 	}
 	stoppedShort := len(idx.passUnread) > 0
+	unreadStayChanged := true
 	if stoppedShort {
-		idx.keepUnreadFilesChanged(absRoot, merkleMode)
+		unreadStayChanged = idx.keepUnreadFilesChanged(absRoot, merkleMode)
 		idx.logger.Info("indexer: reindex stopped, the unread files stay changed",
 			zap.String("repo", idx.repoPrefix), zap.Int("unread_files", len(idx.passUnread)))
 	}
@@ -8837,6 +8839,9 @@ func (idx *Indexer) incrementalReindexPathsMode(
 			idx.clearDeferredPass(graph.DeferredPassEnrich)
 		}
 	}
+	if stoppedShort || fullRoot {
+		idx.unreadAfterStop.Store(stoppedShort)
+	}
 	if len(failedFiles) == 0 && !stoppedShort && !idx.hasStaleGeneratedParserProjections() {
 		idx.persistExtractorVersion("c")
 	}
@@ -8852,10 +8857,11 @@ func (idx *Indexer) incrementalReindexPathsMode(
 		zap.Bool("counts_cached", countsCached))
 	// The failure ledger retries its files under the current inputs and never
 	// reuses their old bindings, so they need not keep this pass uncertified.
-	completion.success = (!stoppedShort || !idx.hasUncertifiedInputChange()) && (len(failedFiles) == 0 || result.failuresRetryable) && len(versionChangedFiles) == 0 && result.mutationErr == nil
+	completion.success = (!stoppedShort || (unreadStayChanged && !idx.hasUncertifiedInputChange())) && (len(failedFiles) == 0 || result.failuresRetryable) && len(versionChangedFiles) == 0 && result.mutationErr == nil
 	if !completion.success && len(discoveryFailed) == 0 {
 		completion.failed = appendUniqueSorted(nil, failedFiles...)
 		completion.failed = appendUniqueSorted(completion.failed, versionChangedFiles...)
+		completion.failed = appendUniqueSorted(completion.failed, idx.passUnread...)
 	}
 	if !markerBatch.deferResolverCatchup && !idx.deferResolve.Load() {
 		var carriedRetryFiles []string

@@ -377,6 +377,12 @@ func (idx *Indexer) reindexIncrementalStalePass(
 	var plan DerivedInvalidationPlan
 	var reparsed, failed, versionChanged []string
 	for start := 0; start < len(files); {
+		if idx.passStopped != nil && idx.passStopped() {
+			files, start = slices.DeleteFunc(slices.Clone(files[start:]), idx.leaveUnread), 0
+			if len(files) == 0 {
+				break
+			}
+		}
 		if idx.warmupWriteBoundary != nil {
 			if err := idx.warmupWriteBoundary(); err != nil {
 				idx.contractRestatementErr = err

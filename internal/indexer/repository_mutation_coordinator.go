@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
@@ -123,6 +125,7 @@ type repositoryMutationCoordinator struct {
 	executor           repositoryMutationExecutor
 	observedExecutor   func([]string, *ReadRepairObservation, *repositorySourceEditReads) (*IndexResult, error)
 	stoppableExecutor  func([]string, func() bool) (*IndexResult, error)
+	logger             *zap.Logger
 	// outputGeneration wraps ONE executed coalesced batch in an
 	// output-generation receipt. The coalescing lane, not the queuing caller,
 	// is the mutation entry point here: many callers merge into one execution,
@@ -291,6 +294,7 @@ func (c *repositoryMutationCoordinator) drain() {
 		executor := c.executor
 		observedExecutor := c.observedExecutor
 		stoppableExecutor := c.stoppableExecutor
+		logger := c.logger
 		outputGeneration := c.outputGeneration
 		authorityRequired := c.authorityRequired
 		c.beginLaneTenureLocked(OutputEntryRepositoryReconcileLane, priority, waitingSince)
@@ -319,8 +323,10 @@ func (c *repositoryMutationCoordinator) drain() {
 				return stoppableExecutor(paths, stopped)
 			}
 		}
+		endStopReport := reportStopsWaitingForPass(waiters, logger)
 		outcome := executeRepositoryMutationUnderAuthority(
 			outputGeneration, authorityRequired, executor, paths)
+		endStopReport()
 		if outcome.err == nil && outcome.result != nil && outcome.result.leftUnread {
 			outcome.err = errReindexStopped
 		}
@@ -676,6 +682,9 @@ func (mi *MultiIndexer) repositoryMutationCoordinator(repoPrefix string) *reposi
 				mode.publication = observation.collector
 			}
 			return mi.incrementalReindexRepoRawMode(repoPrefix, paths, mode)
+		}
+		if mi.logger != nil {
+			coordinator.logger = mi.logger.With(zap.String("repo", repoPrefix))
 		}
 		coordinator.stoppableExecutor = func(paths []string, stopped func() bool) (*IndexResult, error) {
 			return mi.incrementalReindexRepoRawMode(repoPrefix, paths, incrementalPathMode{detectDeletions: true, stopped: stopped})
@@ -1114,6 +1123,9 @@ func (idx *Indexer) repositoryMutations() *repositoryMutationCoordinator {
 			idx.repositoryMutation = newRepositoryMutationCoordinator(func(paths []string) (*IndexResult, error) {
 				return idx.incrementalReindexWatcherPaths(idx.rootPath, paths)
 			})
+			if idx.logger != nil {
+				idx.repositoryMutation.logger = idx.logger.With(zap.String("repo", idx.repoPrefix))
+			}
 			idx.repositoryMutation.stoppableExecutor = func(paths []string, stopped func() bool) (*IndexResult, error) {
 				return idx.incrementalWatcherPaths(idx.rootPath, paths, incrementalPathMode{detectDeletions: true, stopped: stopped})
 			}
