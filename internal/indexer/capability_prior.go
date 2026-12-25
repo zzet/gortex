@@ -398,10 +398,14 @@ func (p *capabilityPrior) hierarchyNow(g graph.Store) []*graph.Edge {
 // the second eviction deleted. What p holds for a node the mutations changed
 // is not reused: every reader compares it with the node as it is now.
 //
-// It is nil when the two do not cover the same files.
+// When the two do not cover the same files, only the fn-value state goes on:
+// the result covers no file, and every other family is derived in full.
 func (p *capabilityPrior) followedBy(next *capabilityPrior) *capabilityPrior {
-	if p == nil || next == nil || !sameStringSet(p.files, next.files) {
+	if p == nil || next == nil {
 		return nil
+	}
+	if !sameStringSet(p.files, next.files) {
+		return &capabilityPrior{fnValue: p.fnValue.FollowedBy(next.fnValue)}
 	}
 	merged := *p
 	merged.restoration = make(map[string]map[string]struct{}, len(p.restoration)+len(next.restoration))
@@ -431,6 +435,15 @@ func (p *capabilityPrior) covers(files []string) bool {
 		}
 	}
 	return true
+}
+
+// fnValueFor is the fn-value state for a pass over the plan's files. It is nil
+// when p did not capture one of them, unless only that file's metadata changed.
+func (p *capabilityPrior) fnValueFor(plan DerivedInvalidationPlan) *resolver.FnValuePrior {
+	if p == nil {
+		return nil
+	}
+	return p.fnValue.For(plan.Files, plan.metadataFiles)
 }
 
 func (idx *Indexer) resetCapabilityPrior() {

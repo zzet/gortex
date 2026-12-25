@@ -232,6 +232,73 @@ func Wire() {
 	}
 }
 
+// The type check links `res.StatusCode` to the field of net/http. Saves of
+// several files that share one catch-up must not link it to the repository's
+// only method of that name, whether they change a file's code or only its last
+// comment. A function used as a value keeps its link for as long as it exists.
+func TestJoinedSavesLinkNoFieldUseToAMethodOfTheSameName(t *testing.T) {
+	const (
+		serve = "package p\n\nimport (\n\t\"net/http\"\n\n\t\"example.com/p/sub\"\n)\n\n" +
+			"func Good(res *http.Response) bool {\n\treturn res.StatusCode < 300\n}\n\n" +
+			"func Keep() {\n\tfn := sub.Shared\n\tfn()\n}\n"
+		limit  = "package p\n\ntype Limit struct{}\n\nfunc (Limit) StatusCode() int { return 413 }\n"
+		sub    = "package sub\n\nfunc Shared() {}\n"
+		note   = "\n// saved\n"
+		field  = "ext::go:net/http::Response.StatusCode"
+		method = "repo/limit.go::Limit.StatusCode"
+		shared = "repo/sub/sub.go::Shared"
+	)
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0") // check the types of a project this small too
+	more := func(content, name string) string { return content + "\nfunc " + name + "() {}\n" }
+	for _, tc := range []struct {
+		name  string
+		saves [][2]string
+		gone  bool // the function used as a value
+	}{
+		{"the use first", [][2]string{{"serve.go", more(serve, "a")}, {"limit.go", more(limit, "b")}}, false},
+		{"the use last", [][2]string{{"limit.go", more(limit, "b")}, {"serve.go", more(serve, "a")}}, false},
+		{"the use twice", [][2]string{{"serve.go", more(serve, "a")}, {"limit.go", more(limit, "b")}, {"serve.go", more("// moved\n"+serve, "c")}}, false},
+		{"a comment after the use", [][2]string{{"serve.go", more(serve, "a")}, {"limit.go", limit + note}}, false},
+		{"a comment before the use", [][2]string{{"limit.go", limit + note}, {"serve.go", more(serve, "a")}}, false},
+		{"a comment in the file of the use", [][2]string{{"serve.go", more(serve, "a")}, {"limit.go", more(limit, "b")}, {"serve.go", more(serve, "a") + note}}, false},
+		{"the function's file first", [][2]string{{"sub/sub.go", more(sub, "b")}, {"serve.go", more(serve, "a")}}, false},
+		{"the function's file last", [][2]string{{"serve.go", more(serve, "a")}, {"sub/sub.go", more(sub, "b")}}, false},
+		{"without the function after the use", [][2]string{{"serve.go", more(serve, "a")}, {"sub/sub.go", "package sub\n"}}, true},
+		{"without the function before the use", [][2]string{{"sub/sub.go", "package sub\n"}, {"serve.go", more(serve, "a")}}, true},
+		{"without the function at the second save", [][2]string{{"sub/sub.go", more(sub, "b")}, {"serve.go", more(serve, "a")}, {"sub/sub.go", "package sub\n"}}, true},
+		{"used no more", [][2]string{{"serve.go", more(serve, "a")}, {"limit.go", more(limit, "b")}, {"serve.go", strings.Replace(serve, "fn := sub.Shared", "fn := func() {}", 1)}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCatchupCarryFixtureFor(t, newTestRegistry(), map[string]string{
+				"go.mod": "module example.com/p\n\ngo 1.22\n", "serve.go": serve, "limit.go": limit, "sub/sub.go": sub,
+			}, goTypesManager(t))
+			references := func(from string) []string {
+				var out []string
+				for _, edge := range f.store.GetOutEdges(from) {
+					if edge.Kind == graph.EdgeReferences {
+						out = append(out, edge.To)
+					}
+				}
+				return out
+			}
+			require.Contains(t, references("repo/serve.go::Good"), field)
+			require.NotContains(t, references("repo/serve.go::Good"), method)
+			require.Contains(t, references("repo/serve.go::Keep"), shared)
+			for _, s := range tc.saves {
+				f.park(t, s[0], s[1])
+			}
+			_, err := f.idx.resumeCatchup(nil)
+			require.NoError(t, err)
+			require.NotContains(t, references("repo/serve.go::Good"), method)
+			if tc.gone {
+				require.NotContains(t, references("repo/serve.go::Keep"), shared)
+			} else {
+				require.Contains(t, references("repo/serve.go::Keep"), shared)
+			}
+		})
+	}
+}
+
 // A go.mod can rebind edges of files nothing names, so the impact index must
 // not be told a frontier when a later save took the work over.
 func TestGoModuleChangeSurvivesAJoinedSave(t *testing.T) {

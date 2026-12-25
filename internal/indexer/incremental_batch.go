@@ -1133,6 +1133,7 @@ func (idx *Indexer) commitIncrementalStages(
 		if stage.metadataOnly {
 			plan.MetadataOnlyFiles++
 			plan.Files = appendUniqueSorted(plan.Files, stage.graphPath)
+			plan.metadataFiles = appendUniqueSorted(plan.metadataFiles, stage.graphPath)
 			continue
 		}
 		freshDerived := storedDerivedFingerprints(stage.result.Nodes)

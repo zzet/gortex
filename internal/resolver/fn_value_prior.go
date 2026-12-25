@@ -44,6 +44,9 @@ type FnValuePrior struct {
 	// landed, whoever registered them: what a candidate whose registering
 	// function was renamed resolves to.
 	groups map[string]*fnValueGroup
+	// kept are files of the run that were not evicted (For): their
+	// registrations are in the store.
+	kept map[string]struct{}
 }
 
 // fnValueGroup is the candidates of one file capturing one name in one form.
@@ -265,6 +268,50 @@ func (p *FnValuePrior) Merge(other *FnValuePrior) *FnValuePrior {
 	return p
 }
 
+// For returns p for a gate run over files, of which the mutation left the rows
+// and the definitions of kept as they were. It is nil when p was not captured
+// for one of the others.
+func (p *FnValuePrior) For(files, kept []string) *FnValuePrior {
+	if p == nil || len(files) == 0 {
+		return nil
+	}
+	run := *p
+	run.kept = make(map[string]struct{}, len(kept))
+	for _, file := range kept {
+		run.kept[file] = struct{}{}
+	}
+	for _, file := range files {
+		_, captured := p.Files[file]
+		if _, stands := run.kept[file]; !captured && !stands {
+			return nil
+		}
+	}
+	return &run
+}
+
+// FollowedBy is the prior of two mutations whose gate runs once, after both: p
+// was captured before the first and next before the second. The first evicted
+// its files' registrations, so p's record of them stands; next adds only files
+// p does not name. It is nil when next names some of both.
+func (p *FnValuePrior) FollowedBy(next *FnValuePrior) *FnValuePrior {
+	if p == nil || next == nil {
+		return nil
+	}
+	known := 0
+	for file := range next.Files {
+		if _, ok := p.Files[file]; ok {
+			known++
+		}
+	}
+	switch known {
+	case len(next.Files):
+		return p
+	case 0:
+		return NewFnValuePrior().Merge(p).Merge(next)
+	}
+	return nil
+}
+
 // fnValueInputsConflict marks a key two prior candidates shared with different
 // resolution inputs; no candidate's inputs equal it, so it is never reused.
 const fnValueInputsConflict = "\x01conflict"
@@ -346,16 +393,17 @@ func sameIDSet(a, b map[string]struct{}) bool {
 // reusable returns the registrations a candidate landed before the save, and
 // whether they still stand: the candidate is in a file the prior covers, it
 // existed there with the same resolution inputs, and no changed file moved
-// the identities of the name it captures.
+// the identities of the name it captures. Those of a kept file need no landing.
 func (p *FnValuePrior) reusable(edge *graph.Edge, name string, changed map[string]struct{}) ([]*graph.Edge, bool) {
 	if p == nil {
 		return nil, false
 	}
-	if _, covered := p.Files[edge.FilePath]; !covered {
-		return nil, false
-	}
 	if _, moved := changed[name]; moved {
 		return nil, false
+	}
+	if _, covered := p.Files[edge.FilePath]; !covered {
+		_, stands := p.kept[edge.FilePath]
+		return nil, stands
 	}
 	key := fnValuePriorKey(edge.From, name, edge)
 	inputs, existed := p.candidates[key]

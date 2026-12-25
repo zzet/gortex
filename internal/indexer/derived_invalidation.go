@@ -68,6 +68,9 @@ type DerivedInvalidationPlan struct {
 	// callerFiles are the files that joined Files only because references in
 	// them are bound again. They were not re-parsed and kept their own rows.
 	callerFiles []string
+	// metadataFiles are the files that joined Files only because their
+	// metadata changed: their rows and their definitions stand.
+	metadataFiles []string
 }
 
 // changedFiles is Files without callerFiles: the files that can have lost or
@@ -204,6 +207,9 @@ func (p *DerivedInvalidationPlan) Merge(other DerivedInvalidationPlan) {
 	if len(p.callerFiles)+len(other.callerFiles) > 0 {
 		// A file one of the plans names as changed is no mere caller.
 		p.callerFiles = filesExcept(files, append(slices.Clone(p.changedFiles()), other.changedFiles()...))
+	}
+	if len(p.metadataFiles)+len(other.metadataFiles) > 0 {
+		p.metadataFiles = filesExcept(files, append(slices.Clone(filesExcept(p.Files, p.metadataFiles)), filesExcept(other.Files, other.metadataFiles)...))
 	}
 	p.Files = files
 	p.structuralFiles = appendUniqueSorted(p.structuralFiles, other.structuralFiles...)

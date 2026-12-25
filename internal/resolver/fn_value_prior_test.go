@@ -122,3 +122,49 @@ func TestFnValuePriorLeavesUsesOfFieldsAndTypesAlone(t *testing.T) {
 		}
 	}
 }
+
+// The record of two saves with one gate run is the first one's for its files
+// and the second one's for a file that only the second read.
+func TestFnValuePriorOfTwoSaves(t *testing.T) {
+	of := func(target string, files ...string) *FnValuePrior {
+		p := NewFnValuePrior()
+		for _, file := range files {
+			use := func(to, via string) *graph.Edge {
+				return &graph.Edge{From: file + "::f", To: to, Kind: graph.EdgeReferences, FilePath: file, Line: 3, Meta: map[string]any{"via": via, metaFnValueName: "h"}}
+			}
+			p.AddFile(file, []*graph.Node{{ID: file + "::f", Kind: graph.KindFunction, Name: "f"}}, map[string][]*graph.Edge{file + "::f": {
+				use(graph.FnValuePlaceholderMarker+"h", fnValueCandidateVia), use(target, fnValueRegistrationVia),
+			}})
+		}
+		return p
+	}
+	targets := func(p *FnValuePrior, file string) (out []string) {
+		candidate := &graph.Edge{From: file + "::f", FilePath: file, Meta: map[string]any{}}
+		regs, _ := p.reusable(candidate, "h", nil)
+		for _, reg := range regs {
+			out = append(out, reg.To)
+		}
+		return out
+	}
+
+	first := of("one", "a.go")
+	both := first.FollowedBy(of("two", "b.go"))
+	require.Equal(t, []string{"one"}, targets(both, "a.go"))
+	require.Equal(t, []string{"two"}, targets(both, "b.go"))
+	require.Equal(t, []string{"two"}, targets(both.FollowedBy(of("three", "b.go")), "b.go"))
+	require.Nil(t, first.FollowedBy(of("three", "a.go", "b.go")))
+	require.Nil(t, first.FollowedBy(nil))
+
+	// A file whose rows stand needs no record, any other one does.
+	require.NotNil(t, both.For([]string{"a.go", "b.go"}, nil))
+	require.Nil(t, first.For([]string{"a.go", "b.go"}, nil))
+	run := first.For([]string{"a.go", "b.go"}, []string{"b.go"})
+	require.Equal(t, []string{"one"}, targets(run, "a.go"))
+	require.Empty(t, targets(run, "b.go"))
+	inKept := &graph.Edge{From: "b.go::f", FilePath: "b.go", Meta: map[string]any{}}
+	_, ok := run.reusable(inKept, "h", nil)
+	require.True(t, ok)
+	_, ok = run.reusable(inKept, "h", map[string]struct{}{"h": {}})
+	require.False(t, ok, "another file added or removed the name")
+	require.Nil(t, (*FnValuePrior)(nil).For([]string{"a.go"}, nil))
+}

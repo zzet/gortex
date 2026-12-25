@@ -449,10 +449,11 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		merged.Flags.Has(DerivedInvalidatesRuntime) {
 		phase = time.Now()
 		frameworkSelection := mi.frameworkSynthesizerSelection(scopedPrefixes)
-		if prior.covers(merged.Files) && prior.fnValue != nil {
+		fnValuePrior := prior.fnValueFor(merged)
+		if fnValuePrior != nil {
 			// The fn-value gate republishes what the save cannot have moved
 			// (resolver.FnValuePrior).
-			frameworkSelection = frameworkSelection.WithFnValuePrior(prior.fnValue)
+			frameworkSelection = frameworkSelection.WithFnValuePrior(fnValuePrior)
 		}
 		if prior.covers(merged.Files) && prior.factoryChain != nil {
 			frameworkSelection = frameworkSelection.WithFactoryChainPrior(prior.factoryChain)
@@ -476,7 +477,7 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		report.FrameworkCandidateCheckMs = framework.CandidateCheckMillis
 		fnReused, fnResolved := resolver.FnValueGateCounts()
 		report.FnValueReused, report.FnValueResolved = fnReused-fnReusedAt, fnResolved-fnResolvedAt
-		report.FnValuePriorUsed = prior.covers(merged.Files) && prior.fnValue != nil
+		report.FnValuePriorUsed = fnValuePrior != nil
 		report.FrameworkCensusMs = framework.CensusMillis
 		report.FrameworkScopeMs = framework.ScopeMillis
 		report.FrameworkGateMs = framework.GateMillis

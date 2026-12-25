@@ -633,6 +633,7 @@ func cloneDerivedInvalidationPlan(p DerivedInvalidationPlan) DerivedInvalidation
 		out.structuralFiles = append([]string(nil), p.structuralFiles...)
 	}
 	out.callerFiles = append([]string(nil), p.callerFiles...)
+	out.metadataFiles = append([]string(nil), p.metadataFiles...)
 	return out
 }
 
@@ -664,6 +665,7 @@ func pruneDerivedFiles(p DerivedInvalidationPlan, resolved []string) DerivedInva
 		out.structuralFiles = kept
 	}
 	out.callerFiles = filesExcept(out.callerFiles, resolved)
+	out.metadataFiles = filesExcept(out.metadataFiles, resolved)
 	return out
 }
 
@@ -673,7 +675,7 @@ func mergeDerivedNonFiles(dst *DerivedInvalidationPlan, src DerivedInvalidationP
 	}
 	nonFiles := src
 	nonFiles.Files = nil
-	nonFiles.structuralFiles, nonFiles.callerFiles = nil, nil
+	nonFiles.structuralFiles, nonFiles.callerFiles, nonFiles.metadataFiles = nil, nil, nil
 	nonFiles.InertFiles = 0
 	nonFiles.BodyOnlyFiles = 0
 	nonFiles.MetadataOnlyFiles = 0

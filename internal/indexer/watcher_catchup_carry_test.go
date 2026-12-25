@@ -31,6 +31,7 @@ import (
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/search"
+	"github.com/zzet/gortex/internal/semantic"
 )
 
 type catchupCarryFixture struct {
@@ -50,7 +51,7 @@ func newCatchupCarryFixture(t *testing.T, files map[string]string) *catchupCarry
 	return newCatchupCarryFixtureFor(t, newTestRegistry(), files)
 }
 
-func newCatchupCarryFixtureFor(t *testing.T, registry *parser.Registry, files map[string]string) *catchupCarryFixture {
+func newCatchupCarryFixtureFor(t *testing.T, registry *parser.Registry, files map[string]string, types ...*semantic.Manager) *catchupCarryFixture {
 	t.Helper()
 	f := &catchupCarryFixture{root: t.TempDir(), dbPath: filepath.Join(t.TempDir(), "store.sqlite"), cm: newTestConfigManager(t)}
 	store, err := store_sqlite.Open(f.dbPath)
@@ -58,13 +59,16 @@ func newCatchupCarryFixtureFor(t *testing.T, registry *parser.Registry, files ma
 	t.Cleanup(func() { _ = store.Close() })
 	f.store = store
 	for name, content := range files {
-		writeFile(t, filepath.Join(f.root, name), content)
+		writeFileMk(t, filepath.Join(f.root, name), content)
 	}
 	f.entry = config.RepoEntry{Path: f.root, Name: "repo"}
 	f.cm.Global().ReplaceRepos([]config.RepoEntry{f.entry})
 	core, logs := observer.New(zap.DebugLevel)
 	f.logs = logs
 	f.mi = NewMultiIndexer(graph.Store(f.store), registry, search.NewNull(), f.cm, zap.New(core))
+	for _, m := range types {
+		f.mi.SetSemanticManager(m)
+	}
 	_, err = f.mi.IndexAll()
 	require.NoError(t, err)
 	f.mi.ResetBatch() // the fixture leaves its batch mode on, which never parks
