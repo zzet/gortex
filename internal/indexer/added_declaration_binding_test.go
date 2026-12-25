@@ -31,8 +31,8 @@ func TestAddedDeclarationRebindsGuessedCall(t *testing.T) {
 
 		// Two types have a get, so s.get() stays open next to the call that is known.
 		sessionsPy = "class Session:\n    def get(self, url):\n        return url\n\n\nclass Adapter:\n    def get(self, url):\n        return url\n"
-		modulePy   = "import os\n\nimport requests\n\n\ndef use(s, url):\n    s.get(url)\n    os.environ.get(url)\n    return requests.get(url)\n"
-		fromPy     = "from requests import get\n\n\ndef use(s, url):\n    s.get(url)\n    return get(url)\n"
+		modulePy   = "import os\n\nimport requests\n\n\ndef env(url):\n    return os.environ.get(url)\n\n\ndef use(s, url):\n    s.get(url)\n    return requests.get(url)\n"
+		fromPy     = "from requests.api import get\n\n\ndef use(s, url):\n    s.get(url)\n    return get(url)\n"
 		addPy      = "\n\nclass Fake:\n    def get(self, url):\n        return url\n"
 		sessionsTS = "export class Session { get(url: string) { return url; } }\nexport class Adapter { get(url: string) { return url; } }\n"
 		importTS   = "import { get } from './api';\nexport function use(s: any, url: string) {\n  s.get(url);\n  return get(url);\n}\n"
