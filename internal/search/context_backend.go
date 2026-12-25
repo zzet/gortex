@@ -194,6 +194,60 @@ func (b *SymbolSearcherBackend) SearchViewBatchContextErr(ctx context.Context, q
 	return out, true, nil
 }
 
+// SymbolSearchCoresShared reports whether every backend searches the symbol
+// table of one open store core, through a Swappable or a HybridBackend's text
+// side included. Hits from such backends are scored against the same table
+// statistics, so their scores can be compared with each other. Any other
+// backend, a nil one included, makes it false.
+func SymbolSearchCoresShared(backends ...Backend) bool {
+	var first contextViewGenerationSymbolSearcher
+	for _, backend := range backends {
+		core, release := symbolSearchCoreOf(backend)
+		shared := core != nil && (first == nil || first.SharesSymbolSearchCore(core))
+		release()
+		if !shared {
+			return false
+		}
+		if first == nil {
+			first = core
+		}
+	}
+	return first != nil
+}
+
+// symbolSearchCoreOf unwraps backend to the store handle a native symbol
+// search runs on. release must be called once the handle is no longer used:
+// it holds a Swappable's read lock so the backend cannot be swapped meanwhile.
+func symbolSearchCoreOf(backend Backend) (contextViewGenerationSymbolSearcher, func()) {
+	release := func() {}
+	for range 4 {
+		switch b := backend.(type) {
+		case *SymbolSearcherBackend:
+			if b == nil {
+				return nil, release
+			}
+			core, _ := b.s.(contextViewGenerationSymbolSearcher)
+			return core, release
+		case *Swappable:
+			if b == nil {
+				return nil, release
+			}
+			inner, unlock := b.AcquireBackend()
+			outer := release
+			release = func() { unlock(); outer() }
+			backend = inner
+		case *HybridBackend:
+			if b == nil {
+				return nil, release
+			}
+			backend = b.TextBackend()
+		default:
+			return nil, release
+		}
+	}
+	return nil, release
+}
+
 // SearchContext forwards a live request context to a capable graph searcher.
 // A canceled request never enters the legacy background-context fallback.
 func (b *SymbolSearcherBackend) SearchContext(ctx context.Context, query string, limit int) []SearchResult {

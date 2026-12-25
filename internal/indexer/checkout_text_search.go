@@ -1,14 +1,19 @@
 package indexer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"sort"
 	"time"
 
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/search/trigram"
@@ -56,6 +61,10 @@ type CheckoutTextQuery struct {
 	// pattern that does not compile is reported as the caller's own error
 	// rather than as a failure to search.
 	Regexp *regexp.Regexp
+	// PathPrefixes keeps the search to files under one of these paths, relative
+	// to the checkout root. It applies before Limit, so matches elsewhere never
+	// use up the limit. Empty means the whole tree.
+	PathPrefixes []string
 	// Limit bounds the matches returned; a non-positive limit returns every
 	// match.
 	Limit int
@@ -160,13 +169,13 @@ func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTe
 	}
 	if q.Regexp != nil {
 		return CheckoutTextAnswer{
-			Matches:   searcher.GrepRegexp(q.Regexp, extractRegexLiterals(q.Query), "", q.Limit),
+			Matches:   searcher.GrepRegexpPaths(q.Regexp, extractRegexLiterals(q.Query), q.PathPrefixes, q.Limit),
 			Served:    true,
 			LookEpoch: lookEpoch,
 		}, nil
 	}
 	return CheckoutTextAnswer{
-		Matches:   searcher.Grep(q.Query, q.Limit),
+		Matches:   searcher.GrepPaths(q.Query, q.PathPrefixes, q.Limit),
 		Served:    true,
 		LookEpoch: lookEpoch,
 	}, nil
@@ -208,15 +217,16 @@ func pauseBefore(ctx context.Context, until time.Time) bool {
 // running. So a checkout that is parked, being parked, or being activated is
 // waited for, up to checkoutTextResumeWait or the caller's deadline.
 //
-// A routed checkout with no coordinator and nothing on the way is started
-// here when it qualifies: ready, served automatically, and with a route that
-// serves both slots, but left dormant at startup or stopped with its route
-// kept (searchCatalogVerdict). Graph reads of it already work off the route;
-// only its text search needs a live coordinator, so this is where it gets
-// one. Any other checkout with no coordinator is refused at once with no
-// reason. The live-coordinator cap never refuses this activation: the park
-// loop makes room by parking an idle checkout, or the daemon runs over the
-// cap.
+// A routed checkout left dormant at startup, or stopped with its route kept,
+// normally has a start on the way: the request's own use began it in the
+// background (NoteCheckoutUse). When that use started nothing, because the
+// daemon's own start is not over or a start of this checkout failed a moment
+// ago, the search starts the checkout itself if it qualifies: ready, served
+// automatically, and with a route that serves both slots
+// (searchCatalogVerdict). Any other checkout with no coordinator is refused at
+// once with no reason. The live-coordinator cap never refuses this activation:
+// the park loop makes room by parking an idle checkout, or the daemon runs over
+// the cap.
 //
 // A search never fights a deliberate stop. A checkout that is retiring, being
 // demoted or moved to another primary, being untracked or already untracked,
@@ -334,10 +344,7 @@ func (l *CheckoutLifecycle) coordinatorForText(ctx context.Context, checkoutID s
 			if stop := l.searchStopNow(ctx, checkoutID); stop != "" {
 				return nil, stop
 			}
-			if kicked {
-				return nil, l.searchStartFailure(checkoutID)
-			}
-			return nil, searchUnservedStopped
+			return nil, l.searchStartFailure(checkoutID)
 		}
 		if resume && !kicked {
 			if why := kick("text search on a parked checkout"); why != "" {
@@ -812,6 +819,11 @@ func (c *CheckoutCoordinator) canPatchTextCommit(state *checkoutTextState, corpu
 	if !previous.stableBase || !next.stableBase || previous.baseRevision != next.baseRevision || previous.lineage != next.lineage {
 		return false
 	}
+	// A file can disappear from the primary on disk without a write to
+	// generation zero. Neither the tree diff nor the claims cover that move.
+	if !slices.Equal(previous.recovered, next.recovered) {
+		return false
+	}
 	// A dirty policy includes the HEAD tree. Bind each persisted manifest to
 	// that tree under the same current policy before comparing their entries.
 	oldPolicy, newPolicy := previous.lineage, next.lineage
@@ -871,6 +883,7 @@ type textCommitCorpus struct {
 	generation   int64
 	paths        map[string]struct{}
 	claims       []textClaim
+	recovered    []string
 	lineage      GenerationIdentity
 	tree         string
 	baseRevision store_sqlite.PayloadInputRevision
@@ -1096,6 +1109,16 @@ func (c *CheckoutCoordinator) textCorpus(ctx context.Context, route store_sqlite
 			if err != nil {
 				return textCorpusSet{}, fmt.Errorf("indexer: read text corpus generation %d: %w", route.CommitGenerationID, err)
 			}
+			if found && validGitOID(row.LowerViewFingerprint) {
+				if err := c.recoverTextPaths(ctx, row, &commit); err != nil {
+					if ctx.Err() != nil {
+						return textCorpusSet{}, err
+					}
+					// Best effort: the search still covers every other file.
+					c.logger.Warn("checkout text search: files the main checkout has lost are left out",
+						zap.String("checkout", c.checkoutID), zap.Error(err))
+				}
+			}
 			if parentID, err := c.borrowedCommitParentID(ctx, row, found); err != nil {
 				return textCorpusSet{}, err
 			} else if parentID > 0 {
@@ -1140,6 +1163,52 @@ func (c *CheckoutCoordinator) textCorpus(ctx context.Context, route store_sqlite
 		}
 	}
 	return textCorpusSet{commit: commit, dirty: dirty}, nil
+}
+
+// Keep generation zero's disk-only files (including submodules and explicit
+// includes). A missing entry can also mean an exclusion, so only reconsider
+// paths absent from the primary on disk. Use the layer's exact lower tree:
+// a stored base can be sparse, borrowed, or not yet published at first use.
+func (c *CheckoutCoordinator) recoverTextPaths(ctx context.Context, row store_sqlite.ViewGeneration, commit *textCommitCorpus) error {
+	graph, found, err := c.catalog.GetDedicatedGraph(ctx, row.GraphID)
+	if err != nil || !found {
+		return err
+	}
+	primary, found, err := c.catalog.GetCheckout(ctx, graph.OwnerCheckoutID)
+	if err != nil || !found {
+		return err
+	}
+	listed, err := gitcmd.RunNoLazy(ctx, c.root, "ls-tree", "-r", "--name-only", "-z", row.LowerViewFingerprint)
+	if err != nil {
+		return fmt.Errorf("indexer: list the checkout's base tree: %w", err)
+	}
+	var probe *Indexer
+	for entry := range bytes.SplitSeq(listed, []byte{0}) {
+		if _, indexed := commit.paths[string(entry)]; indexed || len(entry) == 0 {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel := string(entry)
+		path, ok := absWithinRoot(primary.RootPath, rel)
+		if !ok {
+			continue
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if probe == nil {
+			probe = New(c.store, c.builder.Registry, c.builder.Config, c.logger)
+			defer probe.Close()
+			probe.SetRootPath(c.root)
+		}
+		if skip, ok := probe.PathIndexability(rel); ok && !skip.Skipped {
+			commit.paths[rel] = struct{}{}
+			commit.recovered = append(commit.recovered, rel)
+		}
+	}
+	return nil
 }
 
 func (c *CheckoutCoordinator) borrowedCommitParentID(ctx context.Context, row store_sqlite.ViewGeneration, found bool) (int64, error) {

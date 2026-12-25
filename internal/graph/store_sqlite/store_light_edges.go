@@ -12,11 +12,11 @@ var _ graph.LightEdgeScanner = (*Store)(nil)
 
 // edgeColsLight is the meta-less edge column projection: the promoted struct
 // columns WITHOUT the meta blob (and without resolve_terminal, which lives in
-// Meta). It is exactly the ten columns scanEdgeLight scans and is shared by
+// Meta). It is exactly the ten columns edgeReader.scanLight scans and is shared by
 // every meta-less SQLite edge query so projections cannot drift from the
 // scanner. Adding meta back here would defeat the whole point — the per-row
 // JSON decode this projection exists to skip.
-const edgeColsLight = `from_id, to_id, kind, file_path, line, confidence, confidence_label, origin, tier, cross_repo`
+const edgeColsLight = `(SELECT text FROM symbol_ids WHERE key = from_key), (SELECT text FROM symbol_ids WHERE key = to_key), kind, (SELECT text FROM edge_paths WHERE key = file_key), line, confidence, confidence_label, origin, tier, cross_repo`
 
 // AllEdgesLight implements graph.LightEdgeScanner: a kind-scoped edge scan that
 // never decodes the meta blob. An empty kinds list scans every edge; supplying
@@ -33,35 +33,26 @@ func (s *Store) AllEdgesLight(kinds ...graph.EdgeKind) []*graph.Edge {
 			return nil // caller passed only empty kinds — nothing matches
 		}
 		if w != nil {
-			edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
 			return s.queryEdgesLightSQL(`SELECT `+edgeColsLight+` FROM edges WHERE view_gen = ? AND `+edgePred+` ORDER BY id`, append([]any{s.viewGen}, wArgs...)...)
 		}
 		return s.queryEdgesLightSQL(`SELECT `+edgeColsLight+` FROM edges WHERE view_gen = ? ORDER BY id`, s.viewGen)
 	}
 	if !s.analysisPaged {
+		q := `SELECT ` + edgeColsLight + ` FROM edges` + edgesByKindHint +
+			` WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ?`
 		params := append(args, s.viewGen)
 		if w != nil {
-			edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
-			q := `SELECT ` + edgeColsLight + ` FROM edges WHERE kind IN (` +
-				inPlaceholders(len(args)) + `) AND view_gen = ? AND ` + edgePred + ` ORDER BY id`
-			return s.queryEdgesLightSQL(q, append(params, wArgs...)...)
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+			q += ` AND ` + edgePred
+			params = append(params, wArgs...)
 		}
-		if s.kindGenerationIndexPresent() {
-			q := `SELECT ` + edgeColsLight + ` FROM edges INDEXED BY ` + edgesByKindGenerationIndexName +
-				` WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ? ORDER BY id`
-			out, err := s.queryEdgesLightSQLChecked(q, params...)
-			if isNoSuchIndexErr(err) {
-				s.forgetKindGenerationIndex()
-			} else if err != nil {
-				panicOnFatal(err)
-				return out
-			} else {
-				return out
-			}
-		}
-		q := `SELECT ` + edgeColsLight + ` FROM edges WHERE kind IN (` +
-			inPlaceholders(len(args)) + `) AND view_gen = ? ORDER BY id`
-		return s.queryEdgesLightSQL(q, params...)
+		q += ` ORDER BY id`
+		out, err := readIndexed(q, func(query string) ([]*graph.Edge, error) {
+			return s.queryEdgesLightSQLChecked(query, params...)
+		})
+		panicOnFatal(err)
+		return out
 	}
 	type idEdge struct {
 		id   int64
@@ -69,8 +60,8 @@ func (s *Store) AllEdgesLight(kinds ...graph.EdgeKind) []*graph.Edge {
 	}
 	var rows []idEdge
 	for _, kind := range uniq {
-		pageEdgesOfKind(s, kind, false, edgeColsLight, func(row *analysisEdgePageScanner) (idEdge, bool, error) {
-			edge, err := s.scanEdgeLight(row)
+		pageEdgesOfKind(s, kind, edgeColsLight, func(read *edgeReader, row *analysisEdgePageScanner) (idEdge, bool, error) {
+			edge, err := read.scanLight(row)
 			return idEdge{id: row.id, edge: edge}, edge != nil, err
 		}, func(row idEdge) bool {
 			rows = append(rows, row)
@@ -89,7 +80,7 @@ func (s *Store) AllEdgesLight(kinds ...graph.EdgeKind) []*graph.Edge {
 
 // queryEdgesLightSQL is the meta-less sibling of queryEdgesSQL: it materialises
 // the rows into a slice and closes the cursor before returning (releasing the
-// single pooled connection), but scans through scanEdgeLight so the meta column
+// single pooled connection), but scans without the meta column, so the meta column
 // is never transferred or decoded. Failures route through panicOnFatal like
 // queryEdgesSQL: a teardown-race read degrades to empty, and anything else —
 // including a row whose promoted scalars will not scan — is raised rather than
@@ -104,14 +95,15 @@ func (s *Store) queryEdgesLightSQL(q string, args ...any) []*graph.Edge {
 }
 
 func (s *Store) queryEdgesLightSQLChecked(q string, args ...any) ([]*graph.Edge, error) {
-	rows, err := s.db.Query(q, args...)
+	read := s.newEdgeReader()
+	rows, err := s.db.Query(read.sql(q), args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []*graph.Edge
 	for rows.Next() {
-		e, err := s.scanEdgeLight(rows)
+		e, err := read.scanLight(rows)
 		if err != nil {
 			return out, err
 		}

@@ -440,20 +440,20 @@ func (wf *withdrawnReadFixture) assertAppExcludedAndSiblingsVisible(t *testing.T
 	require.False(t, hasAppContent, "ContentRepoHasRows(app) must be false while withdrawn")
 
 	if checkTrigram {
-		textHits := wf.mi.GrepText("SharedQuantumToken", 20)
+		textHits := wf.mi.GrepText(t.Context(), "SharedQuantumToken", 20)
 		require.NotEmpty(t, textHits)
 		for _, m := range textHits {
 			require.False(t, strings.HasPrefix(m.Path, "app/"), "GrepText leaked withdrawn repo match %s", m.Path)
 		}
-		require.Empty(t, wf.mi.GrepText("DepartingOnlyToken", 20), "GrepText leaked withdrawn-only literal")
+		require.Empty(t, wf.mi.GrepText(t.Context(), "DepartingOnlyToken", 20), "GrepText leaked withdrawn-only literal")
 
-		reHits, err := wf.mi.GrepRegexp("SharedQuantumToken", "", 20)
+		reHits, err := wf.mi.GrepRegexp(t.Context(), "SharedQuantumToken", "", 20)
 		require.NoError(t, err)
 		require.NotEmpty(t, reHits)
 		for _, m := range reHits {
 			require.False(t, strings.HasPrefix(m.Path, "app/"), "GrepRegexp leaked withdrawn repo match %s", m.Path)
 		}
-		reDeparting, err := wf.mi.GrepRegexp("DepartingOnlyToken", "", 20)
+		reDeparting, err := wf.mi.GrepRegexp(t.Context(), "DepartingOnlyToken", "", 20)
 		require.NoError(t, err)
 		require.Empty(t, reDeparting, "GrepRegexp leaked withdrawn-only regex")
 	}

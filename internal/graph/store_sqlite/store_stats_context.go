@@ -39,7 +39,7 @@ func (s *Store) nodeCountContext(ctx context.Context) (int, error) {
 
 func (s *Store) edgeCountContext(ctx context.Context) (int, error) {
 	if w := s.effectiveWithdrawn(); w != nil {
-		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
 		var n int
 		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM edges WHERE view_gen = ? AND `+edgePred, append([]any{s.viewGen}, wArgs...)...).Scan(&n); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {

@@ -167,34 +167,24 @@ func (s *Store) EdgesLightSeq(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge] {
 		if len(args) == 0 {
 			return
 		}
+		read := s.newEdgeReader()
+		query := edgesLightSnapshotSQL(len(args))
 		params := append(args, s.viewGen)
-		w := s.effectiveWithdrawn()
-		edgeSuffix := ""
-		if w != nil {
-			edgeCond, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
-			edgeSuffix = ` AND ` + edgeCond
+		if w := s.effectiveWithdrawn(); w != nil {
+			edgeCond, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+			query += ` AND ` + edgeCond
 			params = append(params, wArgs...)
 		}
-		var rows *sql.Rows
-		var err error
-		if s.kindGenerationIndexPresent() {
-			q := `SELECT ` + edgeColsLight + ` FROM edges INDEXED BY ` + edgesByKindGenerationIndexName +
-				` WHERE kind IN (` + inPlaceholders(len(args)) + `) AND view_gen = ?` + edgeSuffix
-			rows, err = s.db.Query(q, params...)
-			if isNoSuchIndexErr(err) {
-				s.forgetKindGenerationIndex()
-				rows, err = s.db.Query(edgesLightSnapshotSQL(len(args), s.viewGen)+edgeSuffix, params...)
-			}
-		} else {
-			rows, err = s.db.Query(edgesLightSnapshotSQL(len(args), s.viewGen)+edgeSuffix, params...)
-		}
+		rows, err := readIndexed(read.sql(query), func(q string) (*sql.Rows, error) {
+			return s.db.Query(q, params...)
+		})
 		if err != nil {
 			panicOnFatal(err)
 			return
 		}
 		defer rows.Close()
 		for rows.Next() {
-			edge, scanErr := s.scanEdgeLight(rows)
+			edge, scanErr := read.scanLight(rows)
 			if scanErr != nil {
 				panicOnFatal(scanErr)
 				return
@@ -209,17 +199,9 @@ func (s *Store) EdgesLightSeq(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge] {
 	}
 }
 
-// edgesLightSnapshotSQL keeps base kind scans driven by edges_by_kind,
-// matching baseEdgesByKindSQL. A usable view_gen predicate can otherwise make
-// SQLite scan every base edge through a generation-leading index. Positive
-// generations retain their generation-selective predicate.
-func edgesLightSnapshotSQL(kindCount int, viewGen int64) string {
-	generationColumn := "view_gen"
-	if viewGen == baseViewGeneration {
-		generationColumn = "+view_gen"
-	}
-	return `SELECT ` + edgeColsLight + ` FROM edges WHERE kind IN (` +
-		inPlaceholders(kindCount) + `) AND ` + generationColumn + ` = ?`
+func edgesLightSnapshotSQL(kindCount int) string {
+	return `SELECT ` + edgeColsLight + ` FROM edges` + edgesByKindHint + ` WHERE kind IN (` +
+		inPlaceholders(kindCount) + `) AND view_gen = ?`
 }
 
 func (s *Store) edgesLightSeqPages(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge] {
@@ -255,7 +237,7 @@ func (s *Store) edgesLightSeqPages(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge
 			args := []any{s.viewGen, after, end}
 			args = append(args, kindsArgs...)
 			if w != nil {
-				_, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+				_, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
 				args = append(args, wArgs...)
 			}
 			args = append(args, analysisProjectionPageSize)
@@ -311,7 +293,7 @@ func edgesLightPageSQL(indexed bool, kinds int) string {
 func edgesLightPageSQLWithdrawn(indexed bool, kinds int, w *withdrawnRepoSet) string {
 	cond := ""
 	if w != nil {
-		edgeCond, _ := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		edgeCond, _ := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
 		cond = ` AND ` + edgeCond
 	}
 	return `SELECT id, ` + edgeColsLight + ` FROM edges` + analysisProjectionIndexHint(indexed, edgesByGenerationIndexName) +
@@ -320,16 +302,19 @@ func edgesLightPageSQLWithdrawn(indexed bool, kinds int, w *withdrawnRepoSet) st
 
 // The physical id is a keyset cursor, not part of graph.Edge's projection.
 type analysisEdgePageScanner struct {
-	rows *sql.Rows
+	rows rowScanner
 	id   int64
+	dest []any
 }
 
 func (r *analysisEdgePageScanner) Scan(dest ...any) error {
-	return r.rows.Scan(append([]any{&r.id}, dest...)...)
+	r.dest = append(append(r.dest[:0], &r.id), dest...)
+	return r.rows.Scan(r.dest...)
 }
 
 func (s *Store) edgesLightPage(ctx context.Context, db *sql.DB, query string, args ...any) ([]*graph.Edge, int, int64, error) {
-	rows, err := db.QueryContext(ctx, query, args...)
+	read := s.newEdgeReader()
+	rows, err := db.QueryContext(ctx, read.sql(query), args...)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -338,7 +323,7 @@ func (s *Store) edgesLightPage(ctx context.Context, db *sql.DB, query string, ar
 	scanner := analysisEdgePageScanner{rows: rows}
 	scanned := 0
 	for rows.Next() {
-		edge, err := s.scanEdgeLight(&scanner)
+		edge, err := read.scanLight(&scanner)
 		if err != nil {
 			return nil, 0, 0, err
 		}
@@ -509,7 +494,7 @@ func (s *Store) EdgesLightSeqErr(ctx context.Context, kinds ...graph.EdgeKind) (
 				args = append(args, s.viewGen, after, high)
 				args = append(args, kindsArgs...)
 				if w != nil {
-					_, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+					_, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
 					args = append(args, wArgs...)
 				}
 				args = append(args, analysisProjectionPageSize)
@@ -546,23 +531,26 @@ func (s *Store) EdgesLightSeqErr(ctx context.Context, kinds ...graph.EdgeKind) (
 			scanErr = err
 			return
 		}
-		query := edgesLightSnapshotSQL(len(kindsArgs), s.viewGen)
-		queryArgs := make([]any, 0, len(kindsArgs)+1)
-		queryArgs = append(queryArgs, kindsArgs...)
-		queryArgs = append(queryArgs, s.viewGen)
+		read := s.newEdgeReader()
+		query := edgesLightSnapshotSQL(len(kindsArgs))
+		params := make([]any, 0, len(kindsArgs)+1)
+		params = append(params, kindsArgs...)
+		params = append(params, s.viewGen)
 		if w := s.effectiveWithdrawn(); w != nil {
-			edgeCond, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			edgeCond, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
 			query += ` AND ` + edgeCond
-			queryArgs = append(queryArgs, wArgs...)
+			params = append(params, wArgs...)
 		}
-		rows, err := s.db.QueryContext(ctx, query, queryArgs...)
+		rows, err := readIndexed(read.sql(query), func(q string) (*sql.Rows, error) {
+			return s.db.QueryContext(ctx, q, params...)
+		})
 		if err != nil {
 			scanErr = err
 			return
 		}
 		stoppedEarly := false
 		for rows.Next() {
-			edge, err := s.scanEdgeLight(rows)
+			edge, err := read.scanLight(rows)
 			if err != nil {
 				_ = rows.Close()
 				scanErr = err

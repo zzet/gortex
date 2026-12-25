@@ -15,9 +15,9 @@ var _ graph.FilteredBFSAdmissionReader = (*Store)(nil)
 
 func bfsAdmissionColumns(dir graph.Direction) (anchor, next, index string) {
 	if dir == graph.DirectionBackward {
-		return "to_id", "from_id", "edges_by_to"
+		return "to_key", "from_key", "edges_by_to"
 	}
-	return "from_id", "to_id", "edges_by_from"
+	return "from_key", "to_key", "edges_by_from"
 }
 
 // A missing far-end node must remain a missing identity, while its edge still
@@ -101,13 +101,17 @@ func bfsAdmissionQuery(generation int64, request graph.BFSAdmissionRequest, filt
 	}
 	edgeMask, edgeMaskArgs := outlineEdgePredicate(graph.OutlineEdgeFilter{ExcludeKinds: filter.ExcludeKinds, ExcludeNodeIDs: filter.ExcludeNodeIDs}, "", "")
 	via, viaArgs := outlineViaPredicate(filter.ExcludeVia)
-	structural := strings.NewReplacer("kind", "e.kind", "to_id", "e.to_id").Replace(structuralTargetInvalidSQL)
+	structural := structuralTargetInvalidSQL
 	visible := func() {
 		add(` AND NOT `+structural+edgeMask+via, append(append([]any(nil), edgeMaskArgs...), viaArgs...)...)
 	}
 	// Reject neighbors before adding recursive states, exactly as Go admit.
 	// Unresolved edges remain in final adjacency for boundary reconstruction.
-	resolved := `e.` + next + ` NOT GLOB 'unresolved::*' AND instr(e.` + next + `, '::unresolved::') = 0 AND e.` + next + ` NOT GLOB 'external::*'`
+	resolved := `far.text NOT GLOB 'unresolved::*' AND instr(far.text, '::unresolved::') = 0 AND far.text NOT GLOB 'external::*'`
+	anchored := func(id string) string {
+		return ` AS e INDEXED BY ` + index + ` ON e.view_gen = ? AND e.` + anchor + ` = (SELECT key FROM symbol_ids WHERE text = ` + id + `)`
+	}
+	farEnd := ` CROSS JOIN symbol_ids AS far ON far.key = e.` + next
 
 	add(`WITH RECURSIVE `)
 	if workspaceGate {
@@ -120,13 +124,13 @@ func bfsAdmissionQuery(generation int64, request graph.BFSAdmissionRequest, filt
 	unmasked(`?`, request.Seed)
 	add(`
 		UNION
-		SELECT e.`+next+`, b.depth + 1 FROM walk AS b
-		CROSS JOIN edges AS e INDEXED BY `+index+` ON e.view_gen = ? AND e.`+anchor+` = b.id AND `+kindPredicate+`
-		WHERE b.depth < ? AND e.`+next+` <> ? AND `+resolved, generation, string(kindJSON), request.Depth, request.Seed)
+		SELECT far.text, b.depth + 1 FROM walk AS b
+		CROSS JOIN edges`+anchored(`b.id`)+` AND `+kindPredicate+farEnd+`
+		WHERE b.depth < ? AND far.text <> ? AND `+resolved, generation, string(kindJSON), request.Depth, request.Seed)
 	visible()
 	add(` AND `)
-	inScope(`e.` + next)
-	unmasked(`e.` + next)
+	inScope(`far.text`)
+	unmasked(`far.text`)
 	// room is the cap left after every walked identity. No admission over
 	// this snapshot holds more nodes, so a count below room cannot reach the
 	// engine's sort threshold whichever upper bound reports it.
@@ -138,27 +142,27 @@ func bfsAdmissionQuery(generation int64, request graph.BFSAdmissionRequest, filt
 		FROM ok CROSS JOIN ids AS i CROSS JOIN nodes AS n ON n.id = i.id AND n.view_gen = ?
 		WHERE ok.fits AND i.id <> ?),
 		raw AS MATERIALIZED (SELECT i.id, (SELECT COUNT(*) FROM (SELECT 1 FROM edges AS e INDEXED BY `+index+`
-		WHERE e.view_gen = ? AND e.`+anchor+` = i.id LIMIT `+limit+`)) AS n
+		WHERE e.view_gen = ? AND e.`+anchor+` = (SELECT key FROM symbol_ids WHERE text = i.id) LIMIT `+limit+`)) AS n
 		FROM ids AS i WHERE i.depth < `+strconv.Itoa(request.Depth)+`),
 		totals AS MATERIALIZED (SELECT r.id, CASE WHEN NOT ok.fits OR r.n < ok.room THEN r.n
-		ELSE (SELECT COUNT(*) FROM (SELECT 1 FROM edges AS e INDEXED BY `+index+`
-		WHERE e.view_gen = ? AND e.`+anchor+` = r.id`, generation, request.Seed, generation, generation)
+		ELSE (SELECT COUNT(*) FROM (SELECT 1 FROM edges AS e INDEXED BY `+index+farEnd+`
+		WHERE e.view_gen = ? AND e.`+anchor+` = (SELECT key FROM symbol_ids WHERE text = r.id)`, generation, request.Seed, generation, generation)
 	visible()
-	unmasked(`e.` + next)
+	unmasked(`far.text`)
 	// A row survives when its far end was walked, is the seed, is an unmasked
 	// unresolved boundary, or is missing; a resolved node outside the gate or
 	// with a masked kind is dropped. Overflow keeps rows for the sentinel.
 	add(` LIMIT `+limit+`)) END AS n
 		FROM ok CROSS JOIN raw AS r)
 		SELECT NOT ok.fits, e.id, t.n, `+lookupQualifiedEdgeCols+`, `+bfsAdmissionNeighborColumns("h")+`
-		FROM ok CROSS JOIN totals AS t CROSS JOIN edges AS e INDEXED BY `+index+` ON e.view_gen = ? AND e.`+anchor+` = t.id AND `+kindPredicate+`
-		LEFT JOIN hydrated AS h ON h.id = e.`+next+`
+		FROM ok CROSS JOIN totals AS t CROSS JOIN edges`+anchored(`t.id`)+` AND `+kindPredicate+farEnd+`
+		LEFT JOIN hydrated AS h ON h.id = far.text
 		WHERE 1`, generation, string(kindJSON))
 	visible()
-	add(` AND (NOT ok.fits OR h.id IS NOT NULL OR e.`+next+` = ? OR (NOT (`+resolved+`)`, request.Seed)
-	unmasked(`e.` + next)
+	add(` AND (NOT ok.fits OR h.id IS NOT NULL OR far.text = ? OR (NOT (`+resolved+`)`, request.Seed)
+	unmasked(`far.text`)
 	add(`) OR NOT `)
-	present(`e.` + next)
+	present(`far.text`)
 	add(`) LIMIT ` + strconv.Itoa(edges+1))
 	return outlineQuery{sql: q.String(), args: args}
 }
@@ -195,6 +199,8 @@ func (s *Store) BFSAdmissionFilteredContext(ctx context.Context, request graph.B
 // sentinel or budget breach declines the whole snapshot.
 func (s *Store) readBFSAdmission(ctx context.Context, request graph.BFSAdmissionRequest, query outlineQuery) (graph.BFSAdmissionSnapshot, bool, error) {
 	_, edgeBudget, _ := graph.BFSAdmissionBudgets(request)
+	read := s.newEdgeReader()
+	query.sql = read.sql(query.sql)
 	rows, err := outlineRows(ctx, s.db, query)
 	if err != nil {
 		return graph.BFSAdmissionSnapshot{}, false, err
@@ -216,7 +222,7 @@ func (s *Store) readBFSAdmission(ctx context.Context, request graph.BFSAdmission
 		var orderID int64
 		var total int
 		var neighbor *graph.Node
-		edge, err := s.scanEdgeCursor(bfsAdmissionEdgeScanner{rows: rows, overflow: &overflow, orderID: &orderID, total: &total, neighbor: &neighbor})
+		edge, err := read.scan(bfsAdmissionEdgeScanner{rows: rows, overflow: &overflow, orderID: &orderID, total: &total, neighbor: &neighbor})
 		if err != nil {
 			return graph.BFSAdmissionSnapshot{}, false, err
 		}

@@ -298,7 +298,7 @@ func (s *Store) SymbolExactHitsViewGenerations(
 			}
 			hitsByGeneration[generation] = append(
 				hitsByGeneration[generation],
-				graph.SymbolHit{NodeID: node.ID, Score: 100.0},
+				graph.SymbolHit{NodeID: node.ID, Score: graph.SymbolExactNameScore},
 			)
 			if len(hitsByGeneration[generation]) >= limit {
 				break

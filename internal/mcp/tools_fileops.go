@@ -1124,13 +1124,22 @@ func (s *Server) recordPendingSavings(ctx context.Context, pending []pendingSavi
 	}
 }
 
-func (s *Server) repoRelativeForRequest(ctx context.Context, absPath string) string {
+// repoRelativeForRequest spells a file the way graph keys do, for the checkout
+// this request reads. Edits and the file watcher name files by absolute path.
+// The marks of the request itself (markRequestStoreBusy, deferred projections)
+// carry graph paths, which are already spelled that way and stay as they are:
+// repoRelative would resolve one against the daemon's working directory and, in
+// a daemon started inside a tracked repository, return that repository instead.
+func (s *Server) repoRelativeForRequest(ctx context.Context, path string) string {
+	if !filepath.IsAbs(path) {
+		return graphPathKey(path)
+	}
 	if view := requestViewPathRoot(ctx); view.root != "" && !requestReadsCommittedTree(ctx) {
-		if rel, ok := view.graphPath(absPath); ok {
+		if rel, ok := view.graphPath(path); ok {
 			return rel
 		}
 	}
-	return s.repoRelative(absPath)
+	return s.repoRelative(path)
 }
 
 // repoRelative converts an absolute path to a repo-prefixed or root-relative

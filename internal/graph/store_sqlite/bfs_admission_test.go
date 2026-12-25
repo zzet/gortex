@@ -315,31 +315,30 @@ func TestBFSAdmissionWorkspaceGateStopsAtForeignWorkspaces(t *testing.T) {
 // walked, counted and returned edge under a node-kind mask.
 func previousBFSAdmissionQuery(generation int64, request graph.BFSAdmissionRequest, filter graph.OutlineEdgeFilter) outlineQuery {
 	states, edges, _ := graph.BFSAdmissionBudgets(request)
-	anchor, next, index, neighbor := previousBFSAdmissionColumns(request.Direction)
+	anchor, next, neighbor := previousBFSAdmissionColumns(request.Direction)
 	kindJSON, _ := json.Marshal(request.Kinds)
 	kindPredicate := `e.kind IN (SELECT CAST(value AS TEXT) FROM json_each(?))`
 	scope, scopeArgs := outlineScopePredicate(request.Scope, neighbor)
 	mask, maskArgs := outlineEdgePredicate(filter, "source", "target")
 	via, viaArgs := outlineViaPredicate(filter.ExcludeVia)
-	structural := strings.NewReplacer("kind", "e.kind", "to_id", "e.to_id").Replace(structuralTargetInvalidSQL)
-	visible := ` AND NOT ` + structural + mask + via
+	visible := ` AND NOT ` + structuralTargetInvalidSQL + mask + via
 	resolved := `e.` + next + ` NOT GLOB 'unresolved::*' AND instr(e.` + next + `, '::unresolved::') = 0 AND e.` + next + ` NOT GLOB 'external::*'`
 	q := `WITH RECURSIVE walk(id, depth) AS (
 		SELECT ?, 0
 		UNION
 		SELECT e.` + next + `, b.depth + 1 FROM walk b
-		CROSS JOIN edges e INDEXED BY ` + index + ` ON e.view_gen = ? AND e.` + anchor + ` = b.id AND ` + kindPredicate +
+		CROSS JOIN edges_text e ON e.view_gen = ? AND e.` + anchor + ` = (SELECT key FROM symbol_ids WHERE text = b.id) AND ` + kindPredicate +
 		previousBFSAdmissionJoins(request.Direction, true, true, filter) + `
 		WHERE b.depth < ? AND ` + resolved + ` AND ` + scope + visible + `
 		LIMIT ` + strconv.Itoa(states+1) + `),
 		expanded AS MATERIALIZED (SELECT id FROM walk GROUP BY id HAVING MIN(depth) < ` + strconv.Itoa(request.Depth) + `),
 		counts AS MATERIALIZED (SELECT a.id,
-		(SELECT COUNT(*) FROM (SELECT 1 FROM edges e INDEXED BY ` + index +
+		(SELECT COUNT(*) FROM (SELECT 1 FROM edges_text e` +
 		previousBFSAdmissionJoins(request.Direction, false, false, filter) + `
-		WHERE e.view_gen = ? AND e.` + anchor + ` = a.id` + visible + ` LIMIT ` + strconv.Itoa(request.Limit) + `)) AS n
+		WHERE e.view_gen = ? AND e.` + anchor + ` = (SELECT key FROM symbol_ids WHERE text = a.id)` + visible + ` LIMIT ` + strconv.Itoa(request.Limit) + `)) AS n
 		FROM expanded a)
 		SELECT (SELECT COUNT(*) FROM walk) > ` + strconv.Itoa(states) + `, e.id, counts.n, ` + lookupQualifiedEdgeCols + `, ` + bfsAdmissionNeighborColumns(neighbor) + `
-		FROM counts CROSS JOIN edges e INDEXED BY ` + index + ` ON e.view_gen = ? AND e.` + anchor + ` = counts.id AND ` + kindPredicate +
+		FROM counts CROSS JOIN edges_text e ON e.view_gen = ? AND e.` + anchor + ` = (SELECT key FROM symbol_ids WHERE text = counts.id) AND ` + kindPredicate +
 		previousBFSAdmissionJoins(request.Direction, true, false, filter) + ` WHERE 1` + visible +
 		` AND (` + neighbor + `.id IS NULL OR NOT (` + resolved + `) OR (` + scope + `)) LIMIT ` + strconv.Itoa(edges+1)
 	args := []any{request.Seed, generation, string(kindJSON), request.Depth}
@@ -356,15 +355,15 @@ func previousBFSAdmissionQuery(generation int64, request graph.BFSAdmissionReque
 	return outlineQuery{sql: q, args: args}
 }
 
-func previousBFSAdmissionColumns(dir graph.Direction) (anchor, next, index, neighbor string) {
+func previousBFSAdmissionColumns(dir graph.Direction) (anchor, next, neighbor string) {
 	if dir == graph.DirectionBackward {
-		return "to_id", "from_id", "edges_by_to", "source"
+		return "to_key", "from_id", "source"
 	}
-	return "from_id", "to_id", "edges_by_from", "target"
+	return "from_key", "to_id", "target"
 }
 
 func previousBFSAdmissionJoins(dir graph.Direction, needNeighbor, inner bool, filter graph.OutlineEdgeFilter) string {
-	_, _, _, neighbor := previousBFSAdmissionColumns(dir)
+	_, _, neighbor := previousBFSAdmissionColumns(dir)
 	var out string
 	for _, end := range []struct{ alias, column string }{{"source", "from_id"}, {"target", "to_id"}} {
 		if end.alias != neighbor || !needNeighbor {

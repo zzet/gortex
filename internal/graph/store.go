@@ -89,7 +89,7 @@ type UnresolvedEdgeScan struct {
 	// ScopeAnchors carries the scoped pass's repo prefixes. Consumed by
 	// SkipTerminal (a stamped edge anchored to a scope repo in either
 	// endpoint is still returned) and by ScopeFilter below. Membership is
-	// tested against the from_repo / to_repo_unresolved generated columns —
+	// tested against the repo / unresolved_repo generated columns —
 	// SQLite-side mirrors of graph.RepoPrefixOfID / UnresolvedRepoPrefix —
 	// with NULL always passing through (fail-open), so the consumer's exact
 	// in-memory filters remain the semantic authority.
@@ -602,6 +602,12 @@ type SymbolHit struct {
 	NodeID string
 	Score  float64
 }
+
+// SymbolExactNameScore is the fixed score of an exact-name hit. A symbol
+// search over a corpus that holds an admissible symbol of the queried name
+// answers with those hits alone, each scored this, and skips full-text
+// ranking.
+const SymbolExactNameScore = 100.0
 
 // SymbolFTSItem is the payload BulkUpsertSymbolFTS takes per node:
 // the node's ID and its pre-tokenised text. Reused so the indexer

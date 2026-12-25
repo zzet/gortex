@@ -428,3 +428,37 @@ func TestResolveLegsAreReportedPerLeg(t *testing.T) {
 		}
 	}
 }
+
+// A source with a repository path but no prefix comes from a graph indexed
+// without one, and scopes the pass to "" as a full pass does. External nodes
+// with a synthetic path (ext::go:…, external-call::…) carry no prefix either;
+// in a prefixed store they must not widen the pass to the whole store.
+func TestPendingRepoPrefixesScopesUnprefixedRepoSourcesOnly(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "tests/conftest.py::app", Kind: graph.KindFunction, Name: "app", FilePath: "tests/conftest.py"})
+	prefixes, _ := pendingRepoPrefixes(New(g), []*graph.Edge{{From: "tests/conftest.py::app", To: "unresolved::send", Kind: graph.EdgeCalls}})
+	assert.Equal(t, []string{""}, prefixes, "an unprefixed repo source scopes like a full pass, not to its first directory")
+
+	g = graph.New()
+	g.AddNode(&graph.Node{ID: "a/pkg/x.go::X", Kind: graph.KindFunction, Name: "X", FilePath: "a/pkg/x.go", RepoPrefix: "a"})
+	g.AddNode(&graph.Node{ID: "ext::go:github.com/acme/lib::Run", Kind: graph.KindFunction, Name: "Run", FilePath: "external::go:github.com/acme/lib"})
+	g.AddNode(&graph.Node{ID: "external-call::pypi::acme/lib", Kind: graph.KindModule, Name: "lib", FilePath: "external-call::pypi::acme/lib"})
+	store := &repoPrefixCountingStore{Graph: g, prefixes: []string{"a"}}
+	prefixes, _ = pendingRepoPrefixes(New(store), []*graph.Edge{
+		{From: "a/pkg/x.go::X", To: "unresolved::Y", Kind: graph.EdgeCalls},
+		{From: "ext::go:github.com/acme/lib::Run", To: "unresolved::Y", Kind: graph.EdgeCalls},
+		{From: "external-call::pypi::acme/lib", To: "unresolved::Y", Kind: graph.EdgeCalls},
+	})
+	assert.Equal(t, []string{"a"}, prefixes, "external sources must not add the whole-store scope")
+
+	// An external ID with no slash has the ID-derived guess "".
+	g.AddNode(&graph.Node{ID: "ext::go:strings::ToUpper", Kind: graph.KindFunction, Name: "ToUpper", FilePath: "external::go:strings"})
+	g.AddNode(&graph.Node{ID: "external-call::stdlib::httpx", Kind: graph.KindModule, Name: "httpx", FilePath: "external-call::stdlib::httpx"})
+	for _, from := range []string{"ext::go:strings::ToUpper", "external-call::stdlib::httpx"} {
+		prefixes, _ = pendingRepoPrefixes(New(store), []*graph.Edge{
+			{From: "a/pkg/x.go::X", To: "unresolved::Y", Kind: graph.EdgeCalls},
+			{From: from, To: "unresolved::Y", Kind: graph.EdgeCalls},
+		})
+		assert.Equal(t, []string{"a"}, prefixes, "%s must not add the whole-store scope", from)
+	}
+}

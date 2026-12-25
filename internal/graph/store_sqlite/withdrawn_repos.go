@@ -179,11 +179,46 @@ func (w *withdrawnRepoSet) edgeEndpointNotWithdrawnSQL(col, genExpr string) (str
 	return sb.String(), args
 }
 
-// edgeNotWithdrawnSQL builds a SQL predicate excluding edges whose fromCol or
-// toCol belongs to a withdrawn repository.
-func (w *withdrawnRepoSet) edgeNotWithdrawnSQL(fromCol, toCol, genExpr string) (string, []any) {
-	fromSQL, fromArgs := w.edgeEndpointNotWithdrawnSQL(fromCol, genExpr)
-	toSQL, toArgs := w.edgeEndpointNotWithdrawnSQL(toCol, genExpr)
+// edgeEndpointKeyNotWithdrawnSQL returns a SQL predicate that is true iff the
+// symbol_ids key column keyCol does not resolve to an endpoint belonging to
+// any withdrawn repository in baseViewGeneration (0).
+//
+// It resolves keyCol once via a correlated primary-key lookup into symbol_ids
+// (never joining symbol_ids or nodes into the outer FROM clause, so SQLite
+// drives the outer query from edges' key indexes) and applies the same
+// authoritative nodes.repo_prefix + exact range-bound fallback semantics as
+// edgeEndpointNotWithdrawnSQL.
+func (w *withdrawnRepoSet) edgeEndpointKeyNotWithdrawnSQL(keyCol string) (string, []any) {
+	var sb strings.Builder
+	args := make([]any, 0, len(w.list)*5)
+	sb.WriteString("COALESCE((SELECT COALESCE((SELECT COALESCE(_wn.repo_prefix, '') IN (")
+	for i, p := range w.list {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteByte('?')
+		args = append(args, p)
+	}
+	sb.WriteString(") FROM nodes _wn WHERE _wn.id = _ws.text AND _wn.view_gen = 0), (")
+	for i, p := range w.list {
+		if i > 0 {
+			sb.WriteString(" OR ")
+		}
+		sb.WriteString("(_ws.text >= ? AND _ws.text < ?) OR (_ws.text >= ? AND _ws.text < ?)")
+		args = append(args, p+"/", p+"0", p+"::", p+":;")
+	}
+	sb.WriteString(")) FROM symbol_ids _ws WHERE _ws.key = ")
+	sb.WriteString(keyCol)
+	sb.WriteString("), 0) = 0")
+	return sb.String(), args
+}
+
+// edgeKeyNotWithdrawnSQL builds a SQL predicate excluding edges whose
+// fromKeyCol or toKeyCol resolves to a withdrawn repository in
+// baseViewGeneration (0).
+func (w *withdrawnRepoSet) edgeKeyNotWithdrawnSQL(fromKeyCol, toKeyCol string) (string, []any) {
+	fromSQL, fromArgs := w.edgeEndpointKeyNotWithdrawnSQL(fromKeyCol)
+	toSQL, toArgs := w.edgeEndpointKeyNotWithdrawnSQL(toKeyCol)
 	args := make([]any, 0, len(fromArgs)+len(toArgs))
 	args = append(args, fromArgs...)
 	args = append(args, toArgs...)

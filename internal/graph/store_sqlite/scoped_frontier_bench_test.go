@@ -47,7 +47,7 @@ func BenchmarkScopedFileFrontier(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	query, args, _ := scopedEdgeSourceProjectionQuery([]string{"fixture"}, files, string(graph.EdgeCalls), store.viewGen, "")
+	query, args, _ := scopedEdgeSourceProjectionQuery([]string{"fixture"}, files, string(graph.EdgeCalls), store.viewGen)
 	for _, legacy := range []bool{true, false} {
 		b.Run(fmt.Sprintf("legacy=%t", legacy), func(b *testing.B) {
 			b.ReportAllocs()
@@ -108,13 +108,14 @@ func benchmarkScopedIDPage(b *testing.B, store *Store, offset int) {
 	query := scopedEdgeIDPageQuery(scopedProjectionPage)
 	b.ResetTimer()
 	for range b.N {
-		rows, err := store.db.Query(query, args...)
+		read := store.newEdgeReader()
+		rows, err := store.db.Query(read.sql(query), args...)
 		if err != nil {
 			b.Fatal(err)
 		}
 		count := 0
 		for rows.Next() {
-			if _, err := store.scanEdgeCursor(rows); err != nil {
+			if _, err := read.scan(rows); err != nil {
 				rows.Close()
 				b.Fatal(err)
 			}

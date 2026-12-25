@@ -232,7 +232,7 @@ func (s *Store) RepoNodeIDsByKindsContext(ctx context.Context, repoPrefixes []st
 // invites whole-kind-range scans that the repo filter then discards. The
 // requested_repos CTE stays the driving (scanned) side by construction; the
 // kind predicate is a plain IN so SQLite multi-seeks (repo_prefix, kind) —
-// and, for edges, (from_id, kind) — per kind value. No SQL ORDER BY: both
+// and, for edges, (from_key, kind) — per kind value. No SQL ORDER BY: both
 // callers restore their ordering contract with a Go-side sort.
 func repoNodeIDsByKindsQuery() string {
 	return `
@@ -423,13 +423,14 @@ func (s *Store) RepoEdgesByKinds(repoPrefixes []string, kinds []graph.EdgeKind) 
 	if repoEdgesUseKindFirstPlan(kinds) {
 		query = repoContractEdgesByKindsQuery()
 	}
+	read := s.newEdgeReader()
 	args := []any{reposJSON, kindsJSON, s.viewGen}
 	if w != nil {
-		toPred, wArgs := w.edgeEndpointNotWithdrawnSQL("e.to_id", "e.view_gen")
+		toPred, wArgs := w.edgeEndpointKeyNotWithdrawnSQL("e.to_key")
 		query += ` WHERE ` + toPred
 		args = append(args, wArgs...)
 	}
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.db.Query(read.sql(query), args...)
 	if err != nil {
 		panicOnFatal(err)
 		return nil
@@ -439,7 +440,7 @@ func (s *Store) RepoEdgesByKinds(repoPrefixes []string, kinds []graph.EdgeKind) 
 	var out []graph.RepoEdgeRow
 	for rows.Next() {
 		var repoPrefix string
-		edge, err := s.scanEdgeCursor(repoPrefixedEdgeScanner{scanner: rows, repo: &repoPrefix})
+		edge, err := read.scan(repoPrefixedEdgeScanner{scanner: rows, repo: &repoPrefix})
 		if err != nil {
 			panicOnFatal(err)
 			return out
@@ -491,10 +492,7 @@ func repoEdgesUseKindFirstPlan(kinds []graph.EdgeKind) bool {
 }
 
 // repoContractEdgesByKindsQuery drives the two sparse durable contract-owner
-// kinds before hydrating their source nodes. Unary plus keeps generation
-// equality exact while preventing SQLite from preferring the broad generation
-// index over the sparse kind seek; unlike INDEXED BY, it remains valid while
-// optional indexes are absent. The generic query remains repository-first
+// kinds before hydrating their source nodes. The generic query remains repository-first
 // because common edge kinds can span most of the graph.
 func repoContractEdgesByKindsQuery() string {
 	return `
@@ -504,18 +502,18 @@ WITH requested_repos(repo_prefix) AS (
     SELECT CAST(value AS TEXT) FROM json_each(?)
 )
 SELECT n.repo_prefix,
-       e.from_id, e.to_id, e.kind, e.file_path, e.line,
+       (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), e.kind, (SELECT text FROM edge_paths WHERE key = e.file_key), e.line,
 	       e.confidence, e.confidence_label, e.origin, e.tier,
 	       e.cross_repo, e.meta, e.resolve_terminal, e.resolve_terminal_reason, e.semantic_source
 FROM requested_kinds AS k
-CROSS JOIN edges AS e ON e.kind = k.kind AND +e.view_gen = ?
-CROSS JOIN nodes AS n ON n.id = e.from_id AND n.view_gen = e.view_gen
+CROSS JOIN edges AS e ON e.kind = k.kind AND e.view_gen = ?
+CROSS JOIN nodes AS n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen
 CROSS JOIN requested_repos AS r ON r.repo_prefix = n.repo_prefix`
 }
 
 func repoEdgesByKindsQuery() string {
 	// r → n → k → e under CROSS JOIN (never reordered): every edge lookup is
-	// a full (from_id, kind) seek on edges_by_from — the flat-kind global
+	// a full (from_key, kind) seek on edges_by_from — the flat-kind global
 	// range scan the old shape invited is structurally unreachable, and the
 	// compound seek survives the node-first drive.
 	return `
@@ -525,13 +523,13 @@ WITH requested_repos(repo_prefix) AS (
     SELECT CAST(value AS TEXT) FROM json_each(?)
 )
 SELECT n.repo_prefix,
-       e.from_id, e.to_id, e.kind, e.file_path, e.line,
+       (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), e.kind, (SELECT text FROM edge_paths WHERE key = e.file_key), e.line,
 	       e.confidence, e.confidence_label, e.origin, e.tier,
 	       e.cross_repo, e.meta, e.resolve_terminal, e.resolve_terminal_reason, e.semantic_source
 FROM requested_repos AS r
 CROSS JOIN nodes AS n ON n.repo_prefix = r.repo_prefix AND n.view_gen = ?
 CROSS JOIN requested_kinds AS k
-CROSS JOIN edges AS e ON e.from_id = n.id AND e.kind = k.kind AND e.view_gen = n.view_gen`
+CROSS JOIN edges AS e ON e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.kind = k.kind AND e.view_gen = n.view_gen`
 }
 
 var (

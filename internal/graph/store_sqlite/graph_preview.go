@@ -19,24 +19,25 @@ import (
 // index. Binds ?1 to the generation.
 func graphPreviewRankSQL(visible bool) string {
 	leg := func(col string) string {
-		q := `SELECT e.` + col + ` AS id, COUNT(*) AS c FROM edges e WHERE e.view_gen = ?1`
+		q := `SELECT e.` + col + ` AS key, COUNT(*) AS c FROM edges e WHERE e.view_gen = ?1`
 		if visible {
-			q += ` AND e.` + col + ` IN (SELECT id FROM preview_visible)`
+			q += ` AND e.` + col + ` IN (SELECT known.key FROM preview_visible AS visible CROSS JOIN symbol_ids AS known ON known.text = visible.id)`
 		}
 		return q + ` GROUP BY e.` + col
 	}
-	return `SELECT id, SUM(c) AS deg FROM (` + leg(`from_id`) + ` UNION ALL ` + leg(`to_id`) + `) GROUP BY id`
+	return `SELECT ifnull((SELECT text FROM symbol_ids WHERE symbol_ids.key = ranked.key), '') AS id, SUM(c) AS deg FROM (` + leg(`from_key`) + ` UNION ALL ` + leg(`to_key`) + `) AS ranked GROUP BY ranked.key`
 }
 
 // Each batch owns disjoint sources but repeats every destination. Unary +
 // keeps SQLite from probing the same high-degree destinations in each batch.
-// Order by the edge's own columns at the edge cap, never by row id: a rewritten
-// file gets new row ids. Edges that still tie read back as identical rows.
+// Order by the edge's own texts and kind at the edge cap, never by row id or key: a
+// rewritten file gets new row ids. Edges that still tie read back as identical rows.
 func graphPreviewEdgesSQL(flagExpr, crossFilter string, sources, targets int) string {
-	return `SELECT e.from_id, e.to_id, ` + flagExpr + ` FROM edges e
-		WHERE e.view_gen = ?1 AND e.from_id IN (?` + strings.Repeat(",?", sources-1) + `)
-		AND +e.to_id IN (?` + strings.Repeat(",?", targets-1) + `)` + crossFilter + `
-		ORDER BY +e.to_id, e.kind, e.from_id LIMIT ?`
+	return `SELECT (SELECT text FROM symbol_ids WHERE key = e.from_key) AS source, target.text, ` + flagExpr + ` FROM edges e
+		CROSS JOIN symbol_ids AS target ON target.key = e.to_key
+		WHERE e.view_gen = ?1 AND e.from_key IN ` + symbolKeysSQL(sources) + `
+		AND +e.to_key IN ` + symbolKeysSQL(targets) + crossFilter + `
+		ORDER BY target.text, e.kind, source LIMIT ?`
 }
 
 // A small exclusion leaves almost the entire corpus visible. Rank globally
@@ -138,7 +139,7 @@ func (s *Store) readPreviewCountsTx(ctx context.Context, tx *sql.Tx) (nodes, edg
 		notIn, nArgs := w.notInSQL("repo_prefix")
 		nodeSQL += ` AND ` + notIn
 		nodeArgs = append(nodeArgs, nArgs...)
-		edgePred, eArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		edgePred, eArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
 		edgeSQL += ` AND ` + edgePred
 		edgeArgs = append(edgeArgs, eArgs...)
 	}

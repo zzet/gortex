@@ -205,7 +205,7 @@ func TestScopedProjectionQueriesStreamWithoutTempBTree(t *testing.T) {
 		}
 	}
 
-	edgeQuery, edgeArgs, ok := scopedEdgeSourceProjectionQuery([]string{"a"}, nil, string(graph.EdgeCalls), baseViewGeneration, "")
+	edgeQuery, edgeArgs, ok := scopedEdgeSourceProjectionQuery([]string{"a"}, nil, string(graph.EdgeCalls), baseViewGeneration)
 	if !ok {
 		t.Fatal("edge query not built")
 	}
@@ -268,14 +268,14 @@ func TestScopedProjectionMultiKindStreamsEveryKind(t *testing.T) {
 func TestScopedEdgeProjectionPlanStaysInsideRequestedFiles(t *testing.T) {
 	store := openScopedProjectionTestStore(t)
 	query, args, ok := scopedEdgeSourceProjectionQuery(
-		[]string{"repo"}, []string{"pkg/caller.go"}, string(graph.EdgeCalls), baseViewGeneration, "",
+		[]string{"repo"}, []string{"pkg/caller.go"}, string(graph.EdgeCalls), baseViewGeneration,
 	)
 	if !ok {
 		t.Fatal("file query was not built")
 	}
 	plan := scopedProjectionPlan(t, store, query, append(args, int64(0), int64(math.MaxInt64), scopedProjectionPage)...)
 	for _, required := range []string{
-		"nodes_by_file (file_path=? AND view_gen=?)", "edges_by_from (view_gen=? AND from_id=? AND kind=?",
+		"nodes_by_file (file_path=? AND view_gen=?)", "edges_by_from (view_gen=? AND from_key=? AND kind=?",
 	} {
 		if !strings.Contains(plan, required) {
 			t.Fatalf("query plan missing %s:\n%s", required, plan)

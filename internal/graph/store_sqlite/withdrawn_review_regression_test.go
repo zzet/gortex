@@ -419,7 +419,7 @@ func TestWithdrawnRepoMultiPrefixSQLVariableHeadroom(t *testing.T) {
 			found, stats := serving.findEdgesByIdentities(lookup)
 
 			// Total bound SQL variables per statement:
-			//   stats.MaxKeys*5 (VALUES rows) + 1 (view_gen) + 10*len(withdrawn) (edgeNotWithdrawnSQL)
+			//   stats.MaxKeys*5 (VALUES rows) + 1 (view_gen) + 10*len(withdrawn) (edgeKeyNotWithdrawnSQL)
 			maxVars := stats.MaxKeys*exactEdgeIdentityParamsPerRow + 1 + 10*len(withdrawn)
 			assert.LessOrEqual(t, maxVars, limitBefore, "must stay within SQLite variable limit without spilling past headroom")
 			assert.Zero(t, stats.Retries, "must not need variable-limit retry")
@@ -443,11 +443,11 @@ func TestWithdrawnRepoStringsReplaceSplicesInjectPredicate(t *testing.T) {
 		set:  map[string]struct{}{"app": {}},
 		list: []string{"app"},
 	}
-	edgePred, _ := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
-	eEdgePred, _ := w.edgeNotWithdrawnSQL("e.from_id", "e.to_id", "e.view_gen")
-	edgesEdgePred, _ := w.edgeNotWithdrawnSQL("edges.from_id", "edges.to_id", "edges.view_gen")
-	fromPred, _ := w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
-	toPred, _ := w.edgeEndpointNotWithdrawnSQL("e.to_id", "e.view_gen")
+	edgePred, _ := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+	eEdgePred, _ := w.edgeKeyNotWithdrawnSQL("e.from_key", "e.to_key")
+	edgesEdgePred, _ := w.edgeKeyNotWithdrawnSQL("edges.from_key", "edges.to_key")
+	fromPred, _ := w.edgeEndpointKeyNotWithdrawnSQL("e.from_key")
+	toPred, _ := w.edgeEndpointKeyNotWithdrawnSQL("e.to_key")
 	nodeNotIn, _ := w.notInSQL("n.repo_prefix")
 	bareNotIn, _ := w.notInSQL("repo_prefix")
 	ftsNotIn, _ := w.notInSQL("symbol_fts_rowid.repo_prefix")
@@ -495,6 +495,18 @@ func TestWithdrawnRepoStringsReplaceSplicesInjectPredicate(t *testing.T) {
 			inject: "AND " + eEdgePred + "\n\t       ORDER BY ",
 		},
 		{
+			name:   "edgeCandidatesExactSiteQuery",
+			base:   edgeCandidatesExactSiteQuery(2),
+			needle: "ORDER BY ",
+			inject: "AND " + eEdgePred + "\n\t       ORDER BY ",
+		},
+		{
+			name:   "edgeCandidatesAnySiteQuery",
+			base:   edgeCandidatesAnySiteQuery(2),
+			needle: "ORDER BY ",
+			inject: "AND " + eEdgePred + "\n\t       ORDER BY ",
+		},
+		{
 			name: "nameCandidateSQL",
 			base: func() string {
 				q, _ := nameCandidateSQL(0, "Run", graph.NameSearchFilter{})
@@ -510,22 +522,28 @@ func TestWithdrawnRepoStringsReplaceSplicesInjectPredicate(t *testing.T) {
 			inject: " AND " + bareNotIn + " ORDER BY id LIMIT ?",
 		},
 		{
-			name:   "edgeKindPageSQL_default",
-			base:   edgeKindPageSQL(lookupEdgeCols, "", false),
+			name:   "edgeKindPageSQL",
+			base:   edgeKindPageSQL(lookupEdgeCols),
 			needle: " ORDER BY id LIMIT ?",
 			inject: " AND " + edgePred + " ORDER BY id LIMIT ?",
 		},
 		{
-			name:   "edgeKindPageSQL_kind_gen",
-			base:   edgeKindPageSQL(lookupEdgeCols, edgesByKindGenerationIndexName, false),
-			needle: " ORDER BY id LIMIT ?",
-			inject: " AND " + edgePred + " ORDER BY id LIMIT ?",
+			name:   "fileImportersSQL",
+			base:   fileImportersSQL,
+			needle: "\n\t\tORDER BY nf.file_path",
+			inject: " AND " + nodeNotIn + "\n\t\tORDER BY nf.file_path",
 		},
 		{
-			name:   "edgeKindPageSQL_gen_first",
-			base:   edgeKindPageSQL(lookupEdgeCols, edgesByGenerationIndexName, true),
-			needle: " ORDER BY id LIMIT ?",
-			inject: " AND " + edgePred + " ORDER BY id LIMIT ?",
+			name:   "externalCallPageSQL_byTarget",
+			base:   externalCallPageSQL(true),
+			needle: " ORDER BY ",
+			inject: " AND " + eEdgePred + " ORDER BY ",
+		},
+		{
+			name:   "externalCallPageSQL_byKind",
+			base:   externalCallPageSQL(false),
+			needle: " ORDER BY ",
+			inject: " AND " + eEdgePred + " ORDER BY ",
 		},
 		{
 			name: "deadCodeNodeScopeVerdictPageSQLInWorkspace_from",
@@ -883,8 +901,15 @@ func TestWithdrawnCancellableScansAndAnalysisPagesGap(t *testing.T) {
 
 	// Create a row-ID gap larger than edgeRowIDScanWindow so edgesLightSeqPages
 	// exercises edgesLightGapEnd across windows.
-	_, err := store.writerDB.Exec(
-		`INSERT INTO edges(id, from_id, to_id, kind, file_path, line, view_gen) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+	for _, sym := range []string{"beta/b.go::B2", "beta/b.go::B3"} {
+		_, err := store.writerDB.Exec(`INSERT OR IGNORE INTO symbol_ids(text) VALUES(?)`, sym)
+		require.NoError(t, err)
+	}
+	_, err := store.writerDB.Exec(`INSERT OR IGNORE INTO edge_paths(text) VALUES(?)`, "beta/b.go")
+	require.NoError(t, err)
+	_, err = store.writerDB.Exec(
+		`INSERT INTO edges(id, from_key, to_key, kind, file_key, line, view_gen)
+		 VALUES(?, (SELECT key FROM symbol_ids WHERE text = ?), (SELECT key FROM symbol_ids WHERE text = ?), ?, (SELECT key FROM edge_paths WHERE text = ?), ?, ?)`,
 		int64(edgeRowIDScanWindow*3+7), "beta/b.go::B2", "beta/b.go::B3", string(graph.EdgeCalls), "beta/b.go", 4, baseViewGeneration,
 	)
 	require.NoError(t, err)

@@ -75,3 +75,51 @@ def index():
 	}
 	assert.True(t, found, "the decorator's own call site belongs to the file")
 }
+
+func TestPyCalls_BareDecoratorIsACall(t *testing.T) {
+	// `@name` runs `name(func)` when the definition executes, so it is a
+	// call like `@name(...)`. It is emitted only when the file defines or
+	// imports the name: builtins such as `@property` add no edge.
+	src := []byte(`from .deco import tag
+from functools import cache
+
+
+def _local(fn):
+    return fn
+
+
+@_local
+def a():
+    pass
+
+
+@tag
+def b():
+    pass
+
+
+@cache
+def c():
+    pass
+
+
+class K:
+    @property
+    def p(self):
+        return 1
+`)
+	e := NewPythonExtractor()
+	result, err := e.Extract("pkg/m.py", src)
+	require.NoError(t, err)
+
+	calls := map[string]bool{}
+	for _, ed := range result.Edges {
+		if ed.Kind == graph.EdgeCalls && ed.From == "pkg/m.py" {
+			calls[ed.To] = true
+		}
+	}
+	assert.True(t, calls["unresolved::_local"], "decorator defined in the file")
+	assert.True(t, calls["unresolved::tag"], "decorator imported relatively")
+	assert.True(t, calls["unresolved::extern::functools.cache::cache"], "decorator imported from a module")
+	assert.False(t, calls["unresolved::property"], "a builtin decorator adds no edge")
+}

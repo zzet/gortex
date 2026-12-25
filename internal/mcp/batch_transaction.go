@@ -366,7 +366,7 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 					}
 				}
 				if plan.node == nil {
-					plan.err = "symbol not found: " + plan.edit.SymbolID + requestedIDNote(edit.SymbolID, plan.edit.SymbolID)
+					plan.err = "symbol not found: " + plan.edit.SymbolID + requestedIDNote(edit.SymbolID, plan.edit.SymbolID) + s.ownFolderSymbolNote(ctx, edit.SymbolID)
 					break
 				}
 				if err := s.folderSymbolRefusal(ctx, edit.SymbolID, plan.node.ID); err != nil {
@@ -1716,6 +1716,8 @@ func (s *Server) refreshBatchGraph(ctx context.Context, state *batchTransactionS
 }
 
 // The committed frontier stays locked until the publication owner admits it.
+// Files of a linked worktree are released before that: their owner can first
+// have to start the worktree, which takes longer than an edit may wait.
 // The owner, not the ACK, settles the journal even if admission is slow.
 func (s *Server) refreshBatchGraphReleasing(ctx context.Context, state *batchTransactionState, releasePaths func()) {
 	initial := state.snapshot()
@@ -1882,15 +1884,15 @@ func (s *Server) publishCanonicalBatchGraph(ctx context.Context, state *batchTra
 			outcomes[path] = outcome
 		}
 	}
-	s.admitBatchReconciliation(ctx, reconcilePaths, outcomes)
+	checkouts := s.admitBatchReconciliation(ctx, reconcilePaths, outcomes)
+	releasePaths()
+	s.admitBatchCheckoutRefreshes(ctx, checkouts, outcomes)
 	for i := range receipt.Files {
 		file := &receipt.Files[i]
 		outcome := outcomes[file.Path]
 		file.ReindexReceipt = outcome.Receipt
 		file.ReindexGeneration = outcome.Generation
 	}
-
-	releasePaths()
 
 	// Admit the entire file set before waiting. The bounded wait is shared by
 	// the batch, rather than multiplied by the number of files.

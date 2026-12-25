@@ -1114,6 +1114,9 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 		}
 	}
 
+	// A view's base hits that did not come from the bundle lane may be a fused
+	// text and vector answer, whose scores are not the full-text table's.
+	baseUnscored := viewLayered && !bundleHandled
 	if !bundleHandled {
 		switch {
 		case skipVectorChannel:
@@ -1161,6 +1164,7 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 			fetchLimit*2,
 			textResults,
 			refillBase,
+			viewTextScope{repoScoped: len(repoAllowList(opts.RepoAllow)) > 0, baseUnscored: baseUnscored},
 		)
 		if err != nil {
 			return nil, err

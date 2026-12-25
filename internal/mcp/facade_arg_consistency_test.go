@@ -88,6 +88,62 @@ func TestViewCarriesFreshnessKnobs(t *testing.T) {
 	require.ErrorContains(t, err, "git_ref, or commit")
 }
 
+// The reported failures came from requests that put the documented
+// freshness controls inside view and were refused by change.verify,
+// change.impact, change.detect, relations.callers, or edit.batch. Drive the
+// real MCP frame path so middleware, facade validation, and legacy dispatch
+// all see the selector.
+func TestFacadeFrameAcceptsFreshnessInsideView(t *testing.T) {
+	t.Setenv(toolArgGuardEnv, "reject")
+	s, root := newRelationFixture(t)
+	const session = "view-freshness-frame"
+	s.NoteSessionToolPolicy(session, FacadeSurfaceVersion, "hide")
+	ctx := WithSessionCWD(WithSessionID(t.Context(), session), root)
+	call := facadeFrameCaller(t, s, ctx)
+	view := func() map[string]any {
+		return map[string]any{
+			"kind":            "auto",
+			"require_exact":   false,
+			"require_fresh":   true,
+			"freshness_scope": "relations",
+			"wait_deadline":   time.Now().Add(time.Minute).UTC().Format(time.RFC3339),
+		}
+	}
+	id := targetID(t, s)
+	cases := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{
+			name: "change.verify", tool: "change",
+			args: map[string]any{"operation": "verify", "source": map[string]any{"changes": []map[string]any{{"symbol_id": id, "new_signature": "func Target()"}}}, "view": view(), "output": map[string]any{"format": "json"}},
+		},
+		{
+			name: "change.impact", tool: "change",
+			args: map[string]any{"operation": "impact", "target": map[string]any{"symbol": id}, "view": view(), "output": map[string]any{"format": "json"}},
+		},
+		{
+			name: "change.detect", tool: "change",
+			args: map[string]any{"operation": "detect", "view": view(), "output": map[string]any{"format": "json"}},
+		},
+		{
+			name: "relations.callers", tool: "relations",
+			args: map[string]any{"operation": "callers", "target": map[string]any{"symbol": id}, "view": view(), "output": map[string]any{"format": "json"}},
+		},
+		{
+			name: "edit.batch", tool: "edit",
+			args: map[string]any{"operation": "batch", "changes": []any{map[string]any{"op": "edit_file", "path": "target.go", "old_string": "func Target() {}", "new_string": "func Target() {}"}}, "dry_run": true, "view": view(), "output": map[string]any{"format": "json"}},
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := call(i+2, tc.tool, tc.args)
+			require.False(t, result.IsError, "%s refused freshness inside view: %s", tc.name, toolResultText(result))
+		})
+	}
+}
+
 func TestCommitViewAcceptsAbbreviationAndGitCommit(t *testing.T) {
 	stack := newRefStack(t)
 	stack.awaitRefViewReady(t, graphview.SelectorCommit, stack.featureCommit)

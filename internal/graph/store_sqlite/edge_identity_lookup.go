@@ -69,7 +69,7 @@ func (s *Store) findEdgesByIdentities(identities []graph.EdgeIdentity) (map[grap
 		wArgs    []any
 	)
 	if w != nil {
-		edgePred, wArgs = w.edgeNotWithdrawnSQL("e.from_id", "e.to_id", "e.view_gen")
+		edgePred, wArgs = w.edgeKeyNotWithdrawnSQL("e.from_key", "e.to_key")
 	}
 
 	variableLimit := s.edgeIdentityVariableLimit()
@@ -116,7 +116,8 @@ func (s *Store) findEdgesByIdentities(identities []graph.EdgeIdentity) (map[grap
 			stats.MaxBoundBytes = boundBytes
 		}
 
-		rows, err := s.db.Query(query, args...)
+		read := s.newEdgeReader()
+		rows, err := s.db.Query(read.sql(query), args...)
 		if tooManySQLVariables(err) && keyCount > 1 {
 			stats.Retries++
 			lowerBatchVariableLimit(&effectiveLimit, exactEdgeIdentityParamsPerRow, keyCount)
@@ -132,7 +133,7 @@ func (s *Store) findEdgesByIdentities(identities []graph.EdgeIdentity) (map[grap
 		}
 
 		for rows.Next() {
-			edge, scanErr := s.scanEdgeCursor(rows)
+			edge, scanErr := read.scan(rows)
 			if scanErr != nil {
 				_ = rows.Close()
 				panicOnFatal(scanErr)
@@ -190,10 +191,10 @@ WHERE e.id IN (
       SELECT matched.id
       FROM wanted AS w
       CROSS JOIN edges AS matched
-        ON matched.from_id = w.from_id
-       AND matched.to_id = w.to_id
+        ON matched.from_key = (SELECT key FROM symbol_ids WHERE text = w.from_id)
+       AND matched.to_key = (SELECT key FROM symbol_ids WHERE text = w.to_id)
        AND matched.kind = w.kind
-       AND matched.file_path = w.file_path
+       AND matched.file_key = (SELECT key FROM edge_paths WHERE text = w.file_path)
        AND matched.line = w.line
        AND matched.view_gen = ?
 )

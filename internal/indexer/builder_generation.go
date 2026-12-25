@@ -7,6 +7,7 @@ import (
 	"io"
 	"path"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -206,6 +207,8 @@ type BuildRequest struct {
 	importBatch bool
 	// prePublishBarrier runs before lane reentry and the final freshness fence.
 	prePublishBarrier func()
+	// captureControlAbsences snapshots named absence proofs before the fence.
+	captureControlAbsences func(context.Context)
 	// importReadSetReady excludes filesystems without a short reentry proof.
 	importReadSetReady func(context.Context) bool
 	prePublishRecheck  func(context.Context) (bool, error)
@@ -387,6 +390,9 @@ type EnrichmentOutcome struct {
 	// compiler state after the pass returned (started, running, warm, or
 	// why not); nil when the build did not ask.
 	CompilerWarmup map[string]string
+	// GoPass is how the selected Go provider's pass ended: the evidence behind
+	// graph.semantic, which Ran cannot give (semantic.GoPassState).
+	GoPass semantic.GoPassState
 	// readWorkingCopy reports that a provider was handed the working copy:
 	// it may have read the changed files from disk after the parse
 	// (buildContentProof.noteUnscopedReader).
@@ -1430,7 +1436,7 @@ func (b *SparseGenerationBuilder) runEnrichment(
 			Compiler:         scope,
 		})
 	}()
-	out.Compiler = pass.Compiler
+	out.Compiler, out.GoPass = pass.Compiler, pass.GoPass
 	// After the pass, never before it: the warm-up yields to compiler loads,
 	// so starting it ahead of this build's own load would only be preempted.
 	if ctx.Err() == nil {
@@ -2174,9 +2180,10 @@ type builderPathPayload struct {
 	contentBody map[string]struct{}
 	edges       []*graph.Edge
 	// survivors are the identities the generation still holds in a changed
-	// path. A provider edge below that reaches one of them is still about a
-	// symbol this tree has; see builderSemanticEdgeBelow.
-	survivors map[string]struct{}
+	// path, with the generation's row for each. A provider edge below that
+	// reaches one of them is still about a symbol this tree has; see
+	// builderSemanticEdgeBelow.
+	survivors map[string]*graph.Node
 	// rederived are the languages a semantic provider of this build already
 	// ran over before the separation (providerRederivedLanguages). See
 	// providerBelowApplies.
@@ -2415,6 +2422,10 @@ func (p *builderPathPayload) semanticCarryOver(
 		}
 		if !rebound.contradicts(below) {
 			added = append(added, below)
+			if idx, ok := rebound.singleUnstampedGuess(below, taken); ok {
+				taken[idx] = true
+				replaced = append(replaced, carriedEdges[idx])
+			}
 		}
 	}
 	baseByID := make(map[string]*graph.Node, len(baseNodes))
@@ -2464,47 +2475,88 @@ type builderRelation struct {
 // edge to a.ts::run describes the layer below. Carrying it would make the call
 // reach both.
 type builderReboundSites struct {
-	rebound   map[builderCallSite]map[string]struct{}
-	displaced map[builderCallSite]map[string]struct{}
+	rebound           map[builderCallSite]map[string]struct{}
+	displaced         map[builderCallSite]map[string]struct{}
+	displacedSemantic map[builderCallSite]map[string]struct{}
+	unstampedGuess    map[builderCallSite][]int
 }
 
 // newBuilderReboundSites indexes carried (the pass's edges at the path) against
 // below (the layer below's). A rebinding is a carried edge to a resolved target
-// whose relation below does not hold. Name-only matches and unresolved targets
-// are left out; they are not evidence against what a provider said. A binding
-// the layer below already held beside a provider's edge is not rebound: the
-// two co-existed there, and the provider's edge still holds.
+// whose relation below does not hold. Name-only matches, speculative edges,
+// unstamped Go platform picks and unresolved targets are left out; they are not
+// evidence against what a provider said. A binding the layer below already held
+// beside a provider's edge is not rebound: the two co-existed there, and the
+// provider's edge still holds.
 func newBuilderReboundSites(carried, below []*graph.Edge) *builderReboundSites {
 	sites := &builderReboundSites{
-		rebound:   map[builderCallSite]map[string]struct{}{},
-		displaced: map[builderCallSite]map[string]struct{}{},
+		rebound:           map[builderCallSite]map[string]struct{}{},
+		displaced:         map[builderCallSite]map[string]struct{}{},
+		displacedSemantic: map[builderCallSite]map[string]struct{}{},
+		unstampedGuess:    map[builderCallSite][]int{},
 	}
-	held := make(map[builderRelation]struct{}, len(below))
+	held := make(map[builderRelation]bool, len(below))
 	for _, edge := range below {
-		if edge != nil {
-			held[builderRelation{builderCallSiteOf(edge), edge.To}] = struct{}{}
-		}
-	}
-	derived := make(map[builderRelation]struct{}, len(carried))
-	for _, edge := range carried {
 		if edge == nil {
 			continue
 		}
-		relation := builderRelation{builderCallSiteOf(edge), edge.To}
+		rel := builderRelation{builderCallSiteOf(edge), edge.To}
+		if edge.Meta != nil {
+			if source, _ := edge.Meta["semantic_source"].(string); source != "" {
+				held[rel] = true
+				continue
+			}
+		}
+		if _, ok := held[rel]; !ok {
+			held[rel] = false
+		}
+	}
+	derived := make(map[builderRelation]struct{}, len(carried))
+	for i, edge := range carried {
+		if edge == nil {
+			continue
+		}
+		site := builderCallSiteOf(edge)
+		relation := builderRelation{site, edge.To}
 		derived[relation] = struct{}{}
 		if graph.IsUnresolvedTarget(edge.To) || edge.Origin == graph.OriginTextMatched || edge.Origin == graph.OriginSpeculative {
+			continue
+		}
+		if edge.Origin == "" && strings.HasSuffix(edge.FilePath, ".go") {
+			if _, ok := held[relation]; !ok {
+				sites.unstampedGuess[site] = append(sites.unstampedGuess[site], i)
+			}
 			continue
 		}
 		if _, ok := held[relation]; !ok {
 			builderAddSiteTarget(sites.rebound, relation)
 		}
 	}
-	for relation := range held {
+	for relation, isSemantic := range held {
 		if _, ok := derived[relation]; !ok {
 			builderAddSiteTarget(sites.displaced, relation)
+			if isSemantic {
+				builderAddSiteTarget(sites.displacedSemantic, relation)
+			}
 		}
 	}
 	return sites
+}
+
+// singleUnstampedGuess returns the index of a lone unheld unstamped guess
+// (e.g. a pick among platform-specific Go functions) at below's call site when
+// below is the sole displaced semantic binding there, so restoring the
+// provider's edge replaces that guess instead of leaving both targets behind.
+func (s *builderReboundSites) singleUnstampedGuess(below *graph.Edge, taken []bool) (int, bool) {
+	site := builderCallSiteOf(below)
+	if len(s.displacedSemantic[site]) != 1 {
+		return 0, false
+	}
+	guesses := s.unstampedGuess[site]
+	if len(guesses) != 1 || taken[guesses[0]] {
+		return 0, false
+	}
+	return guesses[0], true
 }
 
 func builderAddSiteTarget(index map[builderCallSite]map[string]struct{}, relation builderRelation) {
@@ -3058,23 +3110,60 @@ func builderEdgeEquivalent(carried, base *graph.Edge) bool {
 // tree. A changed signature that makes the compiler bind the call elsewhere —
 // a new overload, a new return type — is detected only where a provider of
 // this build re-checked the file (providerBelowApplies); in any other language
-// that edge stays the base's until the change is indexed as a base.
-func builderSemanticEdgeBelow(base *graph.Edge, changed, survivors map[string]struct{}) bool {
+// that edge stays the base's until the change is indexed as a base. The one
+// exception is a call whose receiver the provider typed through the result of
+// a callable it named (builderReceiverResultsHold).
+func builderSemanticEdgeBelow(base *graph.Edge, changed map[string]struct{}, survivors map[string]*graph.Node) bool {
 	if base == nil || base.Meta == nil {
 		return false
 	}
 	if source, _ := base.Meta["semantic_source"].(string); source == "" {
 		return false
 	}
-	return !builderIDGoneFromChange(base.From, changed, survivors) && !builderIDGoneFromChange(base.To, changed, survivors)
+	return !builderIDGoneFromChange(base.From, changed, survivors) && !builderIDGoneFromChange(base.To, changed, survivors) &&
+		builderReceiverResultsHold(base, changed, survivors)
+}
+
+// builderReceiverResultsHold reports whether every callable whose declared
+// result typed a provider call's receiver (graph.MetaReceiverResults) still
+// declares that result in this generation.
+//
+// `s.next().start()` binds start on whatever next returns. Neither end of the
+// edge moves when the change gives next another result type, so the endpoint
+// check alone carried the old target into a file that calls next and did not
+// change. A callable outside the change, or one the change kept with the same
+// result (an edited body or parameter), leaves the call where it was; one the
+// change removed or re-typed leaves it to a provider that runs again.
+//
+// A surviving callable with no return_type says nothing about its result: the
+// layer re-reads a changed file without the type analysis, and a result only
+// that analysis stamps (a PHP `@return Engine` doc comment) is absent there
+// although it did not change. Only a different declared result counts.
+func builderReceiverResultsHold(base *graph.Edge, changed map[string]struct{}, survivors map[string]*graph.Node) bool {
+	through, _ := base.Meta[graph.MetaReceiverResults].(map[string]any)
+	for id, declared := range through {
+		if builderIDGoneFromChange(id, changed, survivors) {
+			return false
+		}
+		node := survivors[id]
+		if node == nil {
+			continue
+		}
+		current, _ := node.Meta["return_type"].(string)
+		if was, _ := declared.(string); current != "" && current != was {
+			return false
+		}
+	}
+	return true
 }
 
 // builderEdgeEquivalentBelow reports whether a carried edge is the AST-tier
 // spelling of an edge a semantic provider confirmed in the layer below: the
 // same relation at the same place, differing only in what confirmation
 // rewrites — origin, confidence, its label, the tier, and the provenance keys
-// confirmation adds to the metadata (semantic_source, confirmed_from_origin).
-func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed, survivors map[string]struct{}) bool {
+// confirmation adds to the metadata (semantic_source, confirmed_from_origin,
+// receiver_results).
+func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed map[string]struct{}, survivors map[string]*graph.Node) bool {
 	if carried == nil || !builderSemanticEdgeBelow(base, changed, survivors) {
 		return false
 	}
@@ -3091,7 +3180,7 @@ func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed, survivors ma
 // remaining entries without copying either map or treating a missing key as nil.
 func builderSameNonSemanticMeta(left, right map[string]any) bool {
 	provenance := func(key string) bool {
-		return key == "semantic_source" || key == "confirmed_from_origin"
+		return key == "semantic_source" || key == "confirmed_from_origin" || key == graph.MetaReceiverResults
 	}
 	for key, value := range left {
 		if provenance(key) {
@@ -3112,7 +3201,7 @@ func builderSameNonSemanticMeta(left, right map[string]any) bool {
 // builderIDGoneFromChange reports whether a node identity lives in a path of
 // the change set and the generation no longer holds it. An identity is spelled
 // "<graph path>::<symbol>".
-func builderIDGoneFromChange(id string, changed, survivors map[string]struct{}) bool {
+func builderIDGoneFromChange(id string, changed map[string]struct{}, survivors map[string]*graph.Node) bool {
 	if len(changed) == 0 {
 		return false
 	}
@@ -3128,15 +3217,15 @@ func builderIDGoneFromChange(id string, changed, survivors map[string]struct{}) 
 }
 
 // builderChangeSurvivors collects the identities a corpus holds in the
-// changed paths.
-func builderChangeSurvivors(nodes []*graph.Node, changed map[string]struct{}) map[string]struct{} {
-	survivors := make(map[string]struct{})
+// changed paths, each with the corpus's row for it.
+func builderChangeSurvivors(nodes []*graph.Node, changed map[string]struct{}) map[string]*graph.Node {
+	survivors := make(map[string]*graph.Node)
 	for _, node := range nodes {
 		if node == nil || node.ID == "" {
 			continue
 		}
 		if _, touched := changed[node.FilePath]; touched {
-			survivors[node.ID] = struct{}{}
+			survivors[node.ID] = node
 		}
 	}
 	return survivors
@@ -3568,6 +3657,11 @@ func (b *SparseGenerationBuilder) declareProducers(
 	handle *store_sqlite.Store,
 	report *BuildReport,
 ) error {
+	// Nothing to declare that the layers below do not say already.
+	if req.followup && report.Enrichment.GoPass == semantic.GoPassRefused &&
+		len(report.Enrichment.Ran) == 0 && !b.needsCloneFollowup(req, report) {
+		return errFollowupRefused
+	}
 	vector := store_sqlite.ProducerCompleteness{
 		Producer: string(graphview.CapSearchVector),
 		State:    store_sqlite.ProducerStateDisabledByConfig,
@@ -4031,9 +4125,10 @@ func (s *fileSetSource) Walk(ctx context.Context, fn func(source.FileMeta) error
 //
 // A working-tree build that deferred its enrichment owes it to the follow-up
 // (incomplete, with the token); the follow-up, and a build whose enrichment
-// ran inline, declare it complete for the paths they cover. A committed
-// tree's build declares what its own stage did, or, on a dedicated base's
-// copy route, what the corpus it copied carried.
+// ran inline, declare it complete for the paths they cover, unless a Go pass
+// they needed did not finish (unfinishedGoPassReason). A committed tree's
+// build declares what its own stage did, or, on a dedicated base's copy
+// route, what the corpus it copied carried.
 func (b *SparseGenerationBuilder) semanticProducerRow(req BuildRequest, report *BuildReport) (store_sqlite.ProducerCompleteness, bool) {
 	incomplete := func(reason string) (store_sqlite.ProducerCompleteness, bool) {
 		return store_sqlite.ProducerCompleteness{
@@ -4046,6 +4141,7 @@ func (b *SparseGenerationBuilder) semanticProducerRow(req BuildRequest, report *
 		Producer: string(graphview.CapSemantic),
 		State:    store_sqlite.ProducerStateComplete,
 	}
+	unfinished := unfinishedGoPassReason(report.Enrichment.GoPass, req.followup)
 	switch {
 	case !enrichesWorkingCopy(req.Identity):
 		return incomplete("a committed tree no checkout holds is not type-checked")
@@ -4067,12 +4163,52 @@ func (b *SparseGenerationBuilder) semanticProducerRow(req BuildRequest, report *
 		return incomplete(req.committedTypes.reason)
 	case req.deferEnrichment || report.Enrichment.leftToFollowup:
 		return incomplete(graphview.ReasonDeferredToFollowup)
+	case unfinished != "":
+		return incomplete(unfinished)
 	case req.followup || len(report.Enrichment.Ran) > 0:
 		return complete, true
 	case !report.Enrichment.Requested:
 		return incomplete("the build ran no type checker's stage")
 	}
 	return incomplete("the type checker's stage did not run: " + enrichmentReason(report.Enrichment))
+}
+
+// unfinishedGoPassReason is why a working-tree build whose Go pass ended as
+// pass has no complete graph.semantic, empty when that pass finished or none
+// was needed. Only a pass that a retry can finish is owed to the follow-up.
+func unfinishedGoPassReason(pass semantic.GoPassState, followup bool) string {
+	switch pass {
+	case semantic.GoPassCanceled:
+		return graphview.ReasonDeferredToFollowup
+	case semantic.GoPassTimedOut:
+		// The follow-up is the retry: it runs once the checkout is quiet. If it
+		// runs out of time too, another one would, and owing the paths again
+		// would defer every later edit behind follow-ups that never pay.
+		if followup {
+			return graphview.ReasonGoTypecheckFailed
+		}
+		return graphview.ReasonDeferredToFollowup
+	case semantic.GoPassRefused:
+		// A follow-up published for another language or for its clone rows
+		// still owes the Go pass. An edit's own build asks for a slot again
+		// with the next edit.
+		if followup {
+			return graphview.ReasonDeferredToFollowup
+		}
+		return "the workspace cap refused the Go type checker's pass"
+	case semantic.GoPassFailed:
+		return graphview.ReasonGoTypecheckFailed
+	}
+	return ""
+}
+
+// owesSemantic reports whether the build recorded graph.semantic as owed to
+// the follow-up.
+func (r *BuildReport) owesSemantic() bool {
+	return slices.ContainsFunc(r.Producers, func(row store_sqlite.ProducerCompleteness) bool {
+		return row.Producer == string(graphview.CapSemantic) &&
+			row.State == store_sqlite.ProducerStateIncomplete && row.Reason == graphview.ReasonDeferredToFollowup
+	})
 }
 
 // measurePrepublish runs a build's pre-publish check and records its CPU,

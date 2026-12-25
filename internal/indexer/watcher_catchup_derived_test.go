@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 const derivedRowsBox = `package sample
@@ -113,6 +115,57 @@ func TestParkedCatchupWritesReboundFacts(t *testing.T) {
 	}
 }
 
+// A parent rebind can be parked before the derived hierarchy is refreshed.
+// Finishing the catch-up must repair the unchanged child before another edit.
+func TestParkedParentRebindSurvivesLaterSave(t *testing.T) {
+	const base = "export class Base { run() { return 1; } }\n"
+	const old = "export function helper() { return 0; }\n"
+	const newFile = "export const other = 'x';\n"
+	const child = "import { Base } from './old';\nexport class Sub extends Base { run() { return 3; } }\n"
+	files := map[string]string{"old.ts": base + old, "new.ts": newFile, "sub.ts": child}
+	f := newCatchupCarryFixtureFor(t, builderRegistry(), files)
+	files["new.ts"] = newFile + base
+	f.park(t, "new.ts", files["new.ts"])
+	_, err := f.idx.resumeCatchup(nil)
+	require.NoError(t, err)
+	files["old.ts"] = old
+	hold := f.park(t, "old.ts", files["old.ts"])
+	parked, err := f.idx.resumeCatchup(hold)
+	require.NoError(t, err)
+	require.True(t, parked)
+	parked, err = f.idx.resumeCatchup(nil)
+	require.NoError(t, err)
+	require.False(t, parked)
+	var overrides []string
+	for edge := range f.store.EdgesByKind(graph.EdgeOverrides) {
+		overrides = append(overrides, edge.From+" -> "+edge.To)
+	}
+	require.Contains(t, overrides, "repo/sub.ts::Sub.run -> repo/new.ts::Base.run")
+	var want []string
+	for edge := range newCatchupCarryFixtureFor(t, builderRegistry(), files).store.EdgesByKind(graph.EdgeOverrides) {
+		want = append(want, edge.From+" -> "+edge.To)
+	}
+	require.ElementsMatch(t, want, overrides)
+}
+
+// A not-yet-started catch-up may pass resolver evidence to the next apply.
+// The carried child must invalidate hierarchy inference even when that next
+// source edit by itself would only republish the prior hierarchy.
+func TestCarriedParentRebindAddsDerivedFrontier(t *testing.T) {
+	prior := &reparsePendingEnrichmentBatch{}
+	prior.recordResolveStats(&resolver.ResolveStats{ReboundParentTypes: []string{"repo/sub.ts::Sub"}})
+	next := &reparsePendingEnrichmentBatch{}
+	next.takeCarriedEvidence(prior)
+	plan := DerivedInvalidationPlan{
+		Files: []string{"repo/extra.ts"}, TypeIDs: []string{"repo/extra.ts::Extra"},
+		HierarchyUnchanged: []string{"repo/extra.ts"},
+	}
+	next.includeParentRebinds(&plan)
+	require.ElementsMatch(t, []string{"repo/extra.ts::Extra", "repo/sub.ts::Sub"}, plan.TypeIDs)
+	require.True(t, plan.Flags.Has(DerivedInvalidatesDeclarations))
+	require.Empty(t, plan.HierarchyUnchanged)
+}
+
 // A re-parse evicts the rows derived from a file. A save that changes nothing
 // they are derived from flags none of their passes, so they come back from the
 // state read before the eviction, or by deriving them again when a later save
@@ -130,9 +183,10 @@ func TestDerivedRowsSurviveJoinedSaves(t *testing.T) {
 	// Passed by name, handle is also a plain read on the registration's line.
 	byName := strings.Replace(derivedRowsBox, "fn := handle\n	register(fn)", "register(handle)", 1)
 	require.NotEqual(t, derivedRowsBox, byName)
-	type save struct{ name, content string }
+	type save struct{ name, content string } // empty content deletes the file
 	for name, tc := range map[string]struct {
-		box   string // box.go before the saves, derivedRowsBox if empty
+		box   string            // box.go before the saves, derivedRowsBox if empty
+		more  map[string]string // files beside the sample
 		saves []save
 		retry func(*Indexer)
 	}{
@@ -169,7 +223,12 @@ func Wire() {
 }
 `}}},
 		"second undoes the first": {saves: []save{{"box.go", "package sample\n\ntype Box struct{ n int }\n"}, {"box.go", derivedRowsBox}}},
-		"one save":                {saves: []save{{"box.go", comment(1)}}},
+		// The row read before the type's save says that it implements Shape.
+		"a type saved, then its method's file deleted": {more: map[string]string{
+			"crate.go":      "package sample\n\ntype Crate struct{}\n\nfunc Crates() any { return nil }\n",
+			"crate_area.go": "package sample\n\nfunc (Crate) Area() int { return 3 }\n",
+		}, saves: []save{{"crate.go", "package sample\n\ntype Crate struct{}\n\nfunc Crates() any { return Crate{} }\n"}, {"crate_area.go", ""}}},
+		"one save": {saves: []save{{"box.go", comment(1)}}},
 		"a retry joins": {saves: []save{{"box.go", comment(1)}}, retry: func(idx *Indexer) {
 			idx.recordPendingResolutionRetry([]string{"repo/box.go"}, false, DerivedInvalidationPlan{Files: []string{"repo/box.go"}})
 		}},
@@ -188,6 +247,7 @@ func Wire() {
 			if tc.box != "" {
 				files["box.go"] = tc.box
 			}
+			maps.Copy(files, tc.more)
 			f := newCatchupCarryFixture(t, files)
 			before := allEdges(f.store)
 			for _, kind := range []graph.EdgeKind{graph.EdgeAccessesField, graph.EdgeReadsEnv, graph.EdgeExecutesProcess, graph.EdgeImplements, graph.EdgeOverrides} {
@@ -196,16 +256,24 @@ func Wire() {
 			if tc.box == "" {
 				require.Contains(t, fmt.Sprint(before), "callback_registration")
 			}
+			if tc.more != nil {
+				require.Contains(t, fmt.Sprint(before), "::Crate -implements-> ")
+			}
 
 			for _, s := range tc.saves {
 				files[s.name] = s.content
-				if tc.retry == nil {
+				if tc.retry == nil && s.content != "" {
 					f.park(t, s.name, s.content)
 					continue
 				}
-				tc.retry(f.idx)
 				path := filepath.Join(f.root, s.name)
-				require.NoError(t, os.WriteFile(path, []byte(s.content), 0600))
+				if s.content == "" {
+					delete(files, s.name)
+					require.NoError(t, os.Remove(path))
+				} else {
+					tc.retry(f.idx)
+					require.NoError(t, os.WriteFile(path, []byte(s.content), 0600))
+				}
 				_, err := f.mi.incrementalReindexRepoRawMode("repo", []string{path}, f.watcher.pointRelationsMode(path, 0, nil))
 				require.NoError(t, err)
 			}

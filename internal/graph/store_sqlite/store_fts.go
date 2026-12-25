@@ -88,7 +88,9 @@ func (s *Store) UpsertSymbolFTS(nodeID, tokens string) error {
 // carries exactly one row per indexed node, is WITHOUT ROWID so the primary
 // key index is the table, and counting it avoids making the vtable resolve
 // every document. One row per document is the invariant the delete path
-// maintains, so this is the corpus size.
+// maintains, so this is the corpus size. The writer-maintained counter answers
+// when it is ready: a count of 660,000 rows held its read snapshot, and with it
+// the WAL, for up to 16 minutes on a busy store.
 func (s *Store) SymbolFTSCount() (int, error) {
 	return s.symbolFTSCount(context.Background())
 }
@@ -103,6 +105,9 @@ func (s *Store) SymbolFTSCountContext(ctx context.Context) (int, error) {
 }
 
 func (s *Store) symbolFTSCount(ctx context.Context) (int, error) {
+	if n, ok := s.countFromCounterTable(ctx, symbolFTSCountsTable, "docs"); ok {
+		return n, nil
+	}
 	var count int
 	if w := s.effectiveWithdrawn(); w != nil {
 		notIn, wArgs := w.notInSQL("repo_prefix")
@@ -801,7 +806,7 @@ func (s *Store) searchSymbolsPathScoped(ctx context.Context, query string, repoA
 				if !symbolPathAllowed(n.FilePath, n.RepoPrefix, pathPrefixes) {
 					continue
 				}
-				out = append(out, graph.SymbolHit{NodeID: n.ID, Score: 100.0})
+				out = append(out, graph.SymbolHit{NodeID: n.ID, Score: graph.SymbolExactNameScore})
 				if len(out) >= limit {
 					break
 				}
@@ -1159,7 +1164,7 @@ func (s *Store) bundlesForHits(ctx context.Context, hits []graph.SymbolHit, stat
 			stats.NodeRows = len(nodes)
 		}
 		legStart = bundleLegStart(stats)
-		out, err = s.edgesByNodeIDsContext(ctx, missIDs, "from_id", func(e *graph.Edge) string { return e.From })
+		out, err = s.edgesByNodeIDsContext(ctx, missIDs, "from_key", func(e *graph.Edge) string { return e.From })
 		if err != nil {
 			return nil, err
 		}
@@ -1170,7 +1175,7 @@ func (s *Store) bundlesForHits(ctx context.Context, hits []graph.SymbolHit, stat
 			}
 		}
 		legStart = bundleLegStart(stats)
-		in, err = s.edgesByNodeIDsContext(ctx, missIDs, "to_id", func(e *graph.Edge) string { return e.To })
+		in, err = s.edgesByNodeIDsContext(ctx, missIDs, "to_key", func(e *graph.Edge) string { return e.To })
 		if err != nil {
 			return nil, err
 		}

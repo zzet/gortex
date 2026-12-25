@@ -826,16 +826,16 @@ func TestContractBaselineWarmUpgradeRejectsPreCallableFilterReceipt(t *testing.T
 	const (
 		relPath       = "routes.js"
 		graphPath     = "fixture/routes.js"
-		handlerNodeID = "fixture/routes.js::express-handler@5"
+		handlerNodeID = "fixture/routes.js::show"
 		classNodeID   = "fixture/routes.js::Payload"
 	)
 	const source = `import { Router } from "express";
 class Payload {}
+function validate(type) { return (req, _res, next) => next(req.body instanceof type); }
+function show(_req, res) { res.json(new Payload()); }
 export function makeRouter() {
   const router = Router();
-  router.get("/demo", async (_req, res) => {
-    res.json(new Payload());
-  });
+  router.get("/demo", validate(Payload), show);
   return router;
 }
 `

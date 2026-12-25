@@ -862,8 +862,9 @@ type BuildLaneStatus struct {
 
 	Open   bool `json:"open"`
 	Active bool `json:"active"`
-	// Holder is what holds the lane, nil when it is idle. An active lane
-	// whose builder declared nothing reports Kind "undeclared".
+	// Holder is what holds the lane; an active lane whose builder declared
+	// nothing reports Kind "undeclared". While Active is false it is the build
+	// that the lane is kept for, or nil when the lane is idle.
 	Holder               *BuildLaneHolderStatus `json:"holder,omitempty"`
 	InteractiveQueued    int                    `json:"interactive_queued"`
 	BackgroundQueued     int                    `json:"background_queued"`

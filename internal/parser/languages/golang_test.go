@@ -989,6 +989,29 @@ type User struct{}
 	}
 }
 
+func TestGoExtractor_SpecialImportAliases(t *testing.T) {
+	result, err := NewGoExtractor().Extract("x.go", []byte(`package x
+import (
+ . "example.com/dotpkg"
+ _ "example.com/blankpkg"
+)
+func f() { dotpkg.F(); blankpkg.G() }
+`))
+	require.NoError(t, err)
+	imports := nodesOfKind(result.Nodes, graph.KindImport)
+	require.Len(t, imports, 2)
+	aliases := map[string]any{}
+	for _, n := range imports {
+		aliases[n.Name] = n.Meta["alias"]
+	}
+	assert.Equal(t, map[string]any{"dotpkg": ".", "blankpkg": "_"}, aliases)
+	calls := edgesOfKind(result.Edges, graph.EdgeCalls)
+	require.Len(t, calls, 2)
+	for _, edge := range calls {
+		assert.NotContains(t, edge.To, "extern::")
+	}
+}
+
 func TestGoExtractor_ImportNodes(t *testing.T) {
 	src := []byte(`package x
 
@@ -1337,5 +1360,53 @@ func TestGoExtractor_GroupedTypeDoc(t *testing.T) {
 		n := nodeByName(result.Nodes, name)
 		require.NotNil(t, n, name)
 		assert.Equal(t, want, n.Meta["doc"], name)
+	}
+}
+
+func TestGoExtractor_FieldReads_SameLineKeepsTypedRead(t *testing.T) {
+	src := []byte(`package main
+
+type Package struct {
+	ID      string
+	GoFiles []string
+}
+
+func join(a, b []string) []string { return append(a, b...) }
+
+func merge(p *Package, seen map[string]*Package) {
+	prev := seen[p.ID]
+	prev.GoFiles = join(prev.GoFiles, p.GoFiles)
+}
+`)
+	e := NewGoExtractor()
+	result, err := e.Extract("main.go", src)
+	require.NoError(t, err)
+
+	type key struct {
+		from, to string
+		kind     graph.EdgeKind
+		line     int
+	}
+	seen := map[key][]*graph.Edge{}
+	for _, ed := range result.Edges {
+		if ed.To != "unresolved::*.GoFiles" || ed.Kind != graph.EdgeReads {
+			continue
+		}
+		k := key{ed.From, ed.To, ed.Kind, ed.Line}
+		seen[k] = append(seen[k], ed)
+	}
+	for k, eds := range seen {
+		if len(eds) > 1 {
+			t.Errorf("%d edges share key %+v; want one", len(eds), k)
+		}
+		hasType := false
+		for _, ed := range eds {
+			if rt, _ := ed.Meta["receiver_type"].(string); rt == "Package" {
+				hasType = true
+			}
+		}
+		if !hasType {
+			t.Errorf("edge at key %+v lacks receiver_type=Package", k)
+		}
 	}
 }

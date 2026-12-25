@@ -91,7 +91,7 @@ func (s *Store) DeadCodeCandidatesContext(ctx context.Context, allowedNodeKinds 
 		var fromWArgs, nodeWArgs []any
 		if w != nil {
 			var fromPred, nodeNotIn string
-			fromPred, fromWArgs = w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
+			fromPred, fromWArgs = w.edgeEndpointKeyNotWithdrawnSQL("e.from_key")
 			nodeNotIn, nodeWArgs = w.notInSQL("n.repo_prefix")
 			q = spliceWithdrawnSQL(q, deadCodeNotOwnBindingSQL+")", deadCodeNotOwnBindingSQL+" AND "+fromPred+")")
 			q = spliceWithdrawnSQL(q, " ORDER BY n.id LIMIT ?", " AND "+nodeNotIn+" ORDER BY n.id LIMIT ?")
@@ -152,17 +152,17 @@ func deadCodeVerdictPageSQL(allowedEdgeKinds int) string {
 }
 
 func deadCodeIncomingProbeSQL(allowedEdgeKinds int) string {
-	probe := `NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_id = n.id AND e.view_gen = n.view_gen` + deadCodeNotOwnBindingSQL + `)`
+	probe := `NOT EXISTS (SELECT 1 FROM edges e` + edgesByToHint + ` WHERE e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen` + deadCodeNotOwnBindingSQL + `)`
 	if allowedEdgeKinds > 0 {
-		probe = `NOT EXISTS (SELECT 1 FROM edges e WHERE e.to_id = n.id AND e.kind IN (` + inPlaceholders(allowedEdgeKinds) + `) AND e.view_gen = n.view_gen` + deadCodeNotOwnBindingSQL + `)`
+		probe = `NOT EXISTS (SELECT 1 FROM edges e` + edgesByToHint + ` WHERE e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.kind IN (` + inPlaceholders(allowedEdgeKinds) + `) AND e.view_gen = n.view_gen` + deadCodeNotOwnBindingSQL + `)`
 	}
 	return probe
 }
 
 // deadCodeNotOwnBindingSQL keeps a member_of edge from one of a function's or
 // method's own bindings ("<id>#...") out of its usage probe, as
-// graph.IsOwnBindingMemberOf does. It reads e.from_id only for such edges.
-const deadCodeNotOwnBindingSQL = ` AND NOT (e.kind = '` + string(graph.EdgeMemberOf) + `' AND n.kind IN ('` + string(graph.KindFunction) + `', '` + string(graph.KindMethod) + `') AND substr(e.from_id, 1, length(n.id) + 1) = n.id || '#')`
+// graph.IsOwnBindingMemberOf does. It reads the source's text only for such edges.
+const deadCodeNotOwnBindingSQL = ` AND NOT (e.kind = '` + string(graph.EdgeMemberOf) + `' AND n.kind IN ('` + string(graph.KindFunction) + `', '` + string(graph.KindMethod) + `') AND substr((SELECT text FROM symbol_ids WHERE key = e.from_key), 1, length(n.id) + 1) = n.id || '#')`
 
 // deadCodeVerdictPage runs one verdict page: the dead ids (in id order), how
 // many ids it examined, and the last one.
@@ -257,19 +257,21 @@ func (s *Store) nodesByIDsOrdered(ctx context.Context, ids []string) ([]*graph.N
 // round-trips as []string or []any). Interfaces with no Meta or no
 // "methods" key are elided server-side.
 func (s *Store) IfaceImplementsRows() []graph.IfaceImplementsRow {
-	q := `SELECT e.from_id, n.id, n.meta
-FROM edges e
-JOIN nodes n ON n.id = e.to_id AND n.view_gen = e.view_gen
+	q := `SELECT ` + qualifiedFromText + `, n.id, n.meta
+FROM edges e` + edgesByKindHint + `
+CROSS JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND n.view_gen = e.view_gen
 WHERE e.kind = ? AND n.kind = ? AND n.meta IS NOT NULL AND e.view_gen = ?`
 	args := []any{string(graph.EdgeImplements), string(graph.KindInterface), s.viewGen}
 	if w := s.effectiveWithdrawn(); w != nil {
 		nodeNotIn, nodeArgs := w.notInSQL("n.repo_prefix")
-		fromPred, fromArgs := w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
+		fromPred, fromArgs := w.edgeEndpointKeyNotWithdrawnSQL("e.from_key")
 		q += ` AND ` + nodeNotIn + ` AND ` + fromPred
 		args = append(args, nodeArgs...)
 		args = append(args, fromArgs...)
 	}
-	rows, err := s.db.Query(q, args...)
+	rows, err := readIndexed(q, func(query string) (*sql.Rows, error) {
+		return s.db.Query(query, args...)
+	})
 	if err != nil {
 		return nil
 	}
@@ -317,32 +319,25 @@ func scanIfaceImplementsRows(rows *sql.Rows) ([]graph.IfaceImplementsRow, error)
 // in-memory reference. Per-type lists are deduplicated by MethodID; the
 // scan is ordered by the edge PK so the first-seen winner is stable. An
 // empty graph (no qualifying rows) returns nil.
-const memberMethodsByTypeSQL = `SELECT e.to_id, n.id, n.name, n.file_path, n.start_line, n.repo_prefix
-FROM edges e
-JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen
+const memberMethodsByTypeSQL = `SELECT ` + qualifiedToText + `, n.id, n.name, n.file_path, n.start_line, n.repo_prefix
+FROM edges e` + edgesByKindHint + `
+CROSS JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND n.view_gen = e.view_gen
 WHERE e.kind = ? AND n.kind = ? AND e.view_gen = ?
-ORDER BY e.id`
-
-const generationMemberMethodsByTypeSQL = `SELECT e.to_id, n.id, n.name, n.file_path, n.start_line, n.repo_prefix
-FROM edges AS e INDEXED BY edges_by_generation
-JOIN nodes n ON n.id = e.from_id AND n.view_gen = e.view_gen
-WHERE e.view_gen > 0 AND e.view_gen = ? AND e.kind = ? AND n.kind = ?
 ORDER BY e.id`
 
 func (s *Store) MemberMethodsByType() map[string][]graph.MemberMethodInfo {
 	q := memberMethodsByTypeSQL
 	args := []any{string(graph.EdgeMemberOf), string(graph.KindMethod), s.viewGen}
-	if s.viewGen > baseViewGeneration {
-		q = generationMemberMethodsByTypeSQL
-		args = []any{s.viewGen, string(graph.EdgeMemberOf), string(graph.KindMethod)}
-	} else if w := s.effectiveWithdrawn(); w != nil {
+	if w := s.effectiveWithdrawn(); w != nil {
 		nodeNotIn, nodeArgs := w.notInSQL("n.repo_prefix")
-		toPred, toArgs := w.edgeEndpointNotWithdrawnSQL("e.to_id", "e.view_gen")
+		toPred, toArgs := w.edgeEndpointKeyNotWithdrawnSQL("e.to_key")
 		q = spliceWithdrawnSQL(q, "\nORDER BY e.id", "\n  AND "+nodeNotIn+" AND "+toPred+"\nORDER BY e.id")
 		args = append(args, nodeArgs...)
 		args = append(args, toArgs...)
 	}
-	rows, err := s.db.Query(q, args...)
+	rows, err := readIndexed(q, func(query string) (*sql.Rows, error) {
+		return s.db.Query(query, args...)
+	})
 	if err != nil {
 		return nil
 	}
@@ -389,10 +384,10 @@ func (s *Store) MemberMethodsByType() map[string][]graph.MemberMethodInfo {
 // interface are filtered server-side. Empty graph or no matching edges
 // returns nil.
 func (s *Store) StructuralParentEdges() []graph.StructuralParentEdgeRow {
-	q := `SELECT e.from_id, e.to_id, nf.kind, nt.kind, e.origin
-FROM edges e
-JOIN nodes nf ON nf.id = e.from_id AND nf.view_gen = e.view_gen
-JOIN nodes nt ON nt.id = e.to_id AND nt.view_gen = e.view_gen
+	q := `SELECT nf.id, nt.id, nf.kind, nt.kind, e.origin
+FROM edges e` + edgesByKindHint + `
+CROSS JOIN nodes nf ON nf.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND nf.view_gen = e.view_gen
+CROSS JOIN nodes nt ON nt.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND nt.view_gen = e.view_gen
 WHERE e.kind IN (?,?,?)
   AND nf.kind IN (?,?) AND nt.kind IN (?,?)
   AND e.view_gen = ?`
@@ -410,7 +405,9 @@ WHERE e.kind IN (?,?,?)
 		args = append(args, ntArgs...)
 	}
 	q += ` ORDER BY e.id`
-	rows, err := s.db.Query(q, args...)
+	rows, err := readIndexed(q, func(query string) (*sql.Rows, error) {
+		return s.db.Query(query, args...)
+	})
 	if err != nil {
 		return nil
 	}
@@ -578,15 +575,15 @@ func (s *Store) CrossRepoCandidatesForMutation(baseKinds []graph.EdgeKind, edgeS
 // both endpoint joins pair with the edge's generation and the edge itself is
 // bound, so a candidate id the frontier CTE produced for another generation
 // cannot survive here. CROSS JOIN keeps the edges as the outer loop and the
-// endpoints pin the (id, view_gen) primary key: with repaired statistics the
+// endpoints pin the (view_gen, id) primary key: with repaired statistics the
 // planner otherwise read an endpoint through nodes_by_generation on view_gen
 // alone.
-const crossRepoCandidatesProjection = `SELECT e.from_id, e.to_id, e.kind, e.file_path, e.line,
+const crossRepoCandidatesProjection = `SELECT ` + qualifiedFromText + `, ` + qualifiedToText + `, e.kind, ` + qualifiedFileText + `, e.line,
        e.confidence, e.confidence_label, e.origin, e.tier, e.cross_repo,
        nf.repo_prefix, nt.repo_prefix
 FROM %s
-CROSS JOIN nodes nf INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON nf.id = e.from_id AND nf.view_gen = e.view_gen
-CROSS JOIN nodes nt INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON nt.id = e.to_id AND nt.view_gen = e.view_gen
+CROSS JOIN nodes nf INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON nf.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND nf.view_gen = e.view_gen
+CROSS JOIN nodes nt INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON nt.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND nt.view_gen = e.view_gen
 WHERE nf.repo_prefix <> '' AND nt.repo_prefix <> ''
   AND nf.repo_prefix <> nt.repo_prefix
   AND e.view_gen = ?`
@@ -620,14 +617,14 @@ func (s *Store) crossRepoCandidatesQuery(baseKinds []graph.EdgeKind, repoPrefixe
 		q = `WITH candidate_edges(id) AS (
   SELECT e.id
   FROM nodes n
-  CROSS JOIN edges e ON e.from_id = n.id AND e.view_gen = n.view_gen
+  CROSS JOIN edges e ON e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen
   WHERE n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?))
     AND n.view_gen = ?
     AND e.kind IN (` + inPlaceholders(len(uniq)) + `)
   UNION
   SELECT e.id
   FROM nodes n
-  CROSS JOIN edges e ON e.to_id = n.id AND e.view_gen = n.view_gen
+  CROSS JOIN edges e ON e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen
   WHERE n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?))
     AND n.view_gen = ?
     AND e.kind IN (` + inPlaceholders(len(uniq)) + `)
@@ -645,11 +642,18 @@ func (s *Store) crossRepoCandidatesQuery(baseKinds []graph.EdgeKind, repoPrefixe
 			if !ok {
 				return "", nil, false
 			}
-			candidateQueries = append(candidateQueries, `SELECT e.id
-  FROM edges e
-  WHERE e.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
-    AND e.kind IN (`+inPlaceholders(len(uniq))+`)`)
-			args = append(args, scopeJSON)
+			// The index is named because the planner reads the whole generation
+			// with the statistics of a small store. For the run without the name:
+			// the UNION wants ids in order, and +e.id hides that edges_by_generation
+			// has them so, or the planner reads the generation to save sorting one
+			// file's edges. +e.kind keeps it off edges_by_kind, which is most of the
+			// table for these kinds.
+			candidateQueries = append(candidateQueries, `SELECT +e.id
+  FROM edges e`+edgesByFileHint+`
+  WHERE e.file_key IN (SELECT key FROM edge_paths WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))
+    AND e.view_gen = ?
+    AND +e.kind IN (`+inPlaceholders(len(uniq))+`)`)
+			args = append(args, scopeJSON, s.viewGen)
 			args = appendKinds(args)
 		}
 		if len(incidentNodeFiles) > 0 {
@@ -666,14 +670,14 @@ func (s *Store) crossRepoCandidatesQuery(baseKinds []graph.EdgeKind, repoPrefixe
 			// 11ms pinned.
 			candidateQueries = append(candidateQueries, `SELECT e.id
   FROM nodes n
-  CROSS JOIN edges e ON e.from_id = n.id AND e.view_gen = n.view_gen
+  CROSS JOIN edges e ON e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen
   WHERE n.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
     AND e.kind IN (`+inPlaceholders(len(uniq))+`)`)
 			args = append(args, scopeJSON)
 			args = appendKinds(args)
 			candidateQueries = append(candidateQueries, `SELECT e.id
   FROM nodes n
-  CROSS JOIN edges e ON e.to_id = n.id AND e.view_gen = n.view_gen
+  CROSS JOIN edges e ON e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen
   WHERE n.file_path IN (SELECT CAST(value AS TEXT) FROM json_each(?))
     AND e.kind IN (`+inPlaceholders(len(uniq))+`)`)
 			args = append(args, scopeJSON)
@@ -715,7 +719,7 @@ func (s *Store) crossRepoCandidates(baseKinds []graph.EdgeKind, repoPrefixes, ed
 			return nil
 		}
 	}
-	rows, err := s.db.Query(q, args...)
+	rows, err := readIndexed(q, func(query string) (*sql.Rows, error) { return s.db.Query(query, args...) })
 	if err != nil {
 		panicOnFatal(err)
 		return nil
@@ -770,8 +774,7 @@ func (s *Store) crossRepoRestCandidatesQuery(baseKinds []graph.EdgeKind, repo st
 	if len(uniq) == 0 || repo == "" {
 		return "", nil, false
 	}
-	// nodes_by_repo_kind is always live and carries (id, view_gen) as its
-	// key suffix; left to the planner, the ranges read nodes_by_generation on
+	// nodes_by_repo_kind is always live and ends in (view_gen, id); left to the planner, the ranges read nodes_by_generation on
 	// view_gen alone.
 	const rest = `(SELECT id, view_gen FROM nodes INDEXED BY nodes_by_repo_kind
       WHERE repo_prefix > '' AND repo_prefix < ? AND view_gen = ?
@@ -787,15 +790,15 @@ func (s *Store) crossRepoRestCandidatesQuery(baseKinds []graph.EdgeKind, repo st
 		args = append(args, repo)
 		return `SELECT e.id
   FROM ` + rest + ` c
-  CROSS JOIN edges e ON e.` + near + ` = c.id AND e.view_gen = c.view_gen
-  CROSS JOIN nodes n INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON n.id = e.` + far + ` AND n.view_gen = e.view_gen
+  CROSS JOIN edges e ON e.` + near + ` = (SELECT key FROM symbol_ids WHERE text = c.id) AND e.view_gen = c.view_gen
+  CROSS JOIN nodes n INDEXED BY ` + nodesPrimaryKeyIndexName + ` ON n.id = (SELECT text FROM symbol_ids WHERE key = e.` + far + `) AND n.view_gen = e.view_gen
   WHERE e.kind IN (` + inPlaceholders(len(uniq)) + `)
     AND n.repo_prefix = ?`
 	}
 	q := `WITH candidate_edges(id) AS (
-  ` + arm("to_id", "from_id") + `
+  ` + arm("to_key", "from_key") + `
   UNION
-  ` + arm("from_id", "to_id") + `
+  ` + arm("from_key", "to_key") + `
 )
 ` + fmt.Sprintf(crossRepoCandidatesProjection, `candidate_edges ce CROSS JOIN edges e ON e.id = ce.id`)
 	return q, append(args, s.viewGen), true
@@ -880,15 +883,15 @@ func (s *Store) ThrowerErrorSurface(pathPrefix string) []graph.ThrowerErrorRow {
 	// thrower. The first edge (by PK insertion order) seeds FilePath /
 	// Line; an empty edge file/line falls back to the thrower node.
 	w := s.effectiveWithdrawn()
-	tq := `SELECT from_id, to_id, file_path, line FROM edges WHERE kind = ? AND view_gen = ?`
+	tq := `SELECT ` + edgeFromText + `, ` + edgeToText + `, ` + edgeFileText + `, line FROM edges WHERE kind = ? AND view_gen = ?`
 	targs := []any{string(graph.EdgeThrows), s.viewGen}
 	if pathPrefix != "" {
-		pred, pargs := pathPrefixPredicate("file_path", pathPrefix)
-		tq += ` AND ` + pred
+		pred, pargs := pathPrefixPredicate("text", pathPrefix)
+		tq += ` AND file_key IN (SELECT key FROM edge_paths WHERE ` + pred + `)`
 		targs = append(targs, pargs...)
 	}
 	if w != nil {
-		edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+		edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
 		tq += ` AND ` + edgePred
 		targs = append(targs, wArgs...)
 	}
@@ -954,8 +957,8 @@ func (s *Store) ThrowerErrorSurface(pathPrefix string) []graph.ThrowerErrorRow {
 		acc := accums[id]
 		mq := `SELECT n.name, n.meta
 FROM edges e
-JOIN nodes n ON n.id = e.to_id AND n.view_gen = e.view_gen
-WHERE e.from_id = ? AND e.kind = ? AND n.kind = ? AND n.meta IS NOT NULL AND e.view_gen = ?`
+CROSS JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND n.view_gen = e.view_gen
+WHERE e.from_key = (SELECT key FROM symbol_ids WHERE text = ?) AND e.kind = ? AND n.kind = ? AND n.meta IS NOT NULL AND e.view_gen = ?`
 		margs := []any{id, string(graph.EdgeEmits), string(graph.KindString), s.viewGen}
 		if w != nil {
 			nodeNotIn, nodeArgs := w.notInSQL("n.repo_prefix")

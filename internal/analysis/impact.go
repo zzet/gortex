@@ -568,14 +568,15 @@ func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResul
 	result.UnverifiedParameterType = status.AmbiguousOwner || status.InferredCount() > 0
 	total := 0
 	for i, tier := range tiers {
-		if len(tier) > maxImpactEntriesPerTier {
+		sorted := slices.Clone(tier)
+		slices.SortStableFunc(sorted, func(a, b reach.Entry) int {
+			return cmp.Compare(a.ID, b.ID)
+		})
+		if len(sorted) > maxImpactEntriesPerTier {
 			result.Truncated = true
-			sorted := slices.Clone(tier)
-			slices.SortStableFunc(sorted, func(a, b reach.Entry) int {
-				return cmp.Compare(a.ID, b.ID)
-			})
-			tiers[i] = sorted[:maxImpactEntriesPerTier]
+			sorted = sorted[:maxImpactEntriesPerTier]
 		}
+		tiers[i] = sorted
 		// Live ordinary entries may already have been delivered. Neither
 		// duplicate parameters nor terminal users can displace them.
 		free := maxImpactEntriesPerTier - len(result.ByDepth[i+1]) - len(tiers[i])

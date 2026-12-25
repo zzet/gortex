@@ -10,6 +10,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -871,6 +872,10 @@ func (s *Server) suggestedSymbolIDs(ctx context.Context, id string) []string {
 		out = append(out, n.ID)
 		return len(out) >= 5
 	}
+	// The caller's own folder symbol first: five namesakes would push it out.
+	if full := s.ownFolderSymbolID(ctx, id); full != "" {
+		add(s.readerFor(ctx).GetNode(full))
+	}
 	// 1. Same-named symbols anywhere — the common wrong-path case.
 	if base != "" {
 		for _, n := range eng.FindSymbols(base) {
@@ -1337,6 +1342,7 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 			return s.metadataReadError(ctx, req, err), nil
 		}
 	}
+	requested := slices.Clone(ids)
 	for i, id := range ids {
 		ids[i], _ = s.lookupSymbolID(ctx, id)
 	}
@@ -1354,7 +1360,7 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 	var pending []pendingSavings
 	removalScope := s.sessionResolvedScope(ctx)
 	removalCache := make(pendingRemovalProofCache)
-	for _, id := range ids {
+	for i, id := range ids {
 		node := s.engineFor(ctx).GetSymbol(id)
 		// A node outside the session's workspace is reported as a
 		// miss — identical to a genuinely absent ID so the boundary
@@ -1400,7 +1406,11 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 				})
 				continue
 			}
-			results = append(results, plainBatchSymbolMissRow(id))
+			row := plainBatchSymbolMissRow(id)
+			if full := s.ownFolderSymbolID(ctx, requested[i]); full != "" {
+				row["did_you_mean"] = []string{full}
+			}
+			results = append(results, row)
 			continue
 		}
 
@@ -2983,7 +2993,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	}
 	if node == nil {
 		canonical := s.graphRelID(ctx, id)
-		return mcp.NewToolResultError("symbol not found: " + canonical + requestedIDNote(id, canonical)), nil
+		return mcp.NewToolResultError("symbol not found: " + canonical + requestedIDNote(id, canonical) + s.ownFolderSymbolNote(ctx, id)), nil
 	}
 	id = node.ID
 
@@ -2991,6 +3001,29 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 
 	if oldName == newName {
 		return mcp.NewToolResultError("new_name is the same as the current name"), nil
+	}
+
+	linksPending := s.multiIndexer.StartupLinksPending()
+	var quiet reindexSnapshot
+	if !dryRun {
+		snapshot, refusal, err := s.referenceReadGate(ctx, &req)
+		if err != nil {
+			return nil, err
+		}
+		if refusal != nil {
+			return refusal, nil
+		}
+		quiet = snapshot
+		if node = s.engineFor(ctx).GetSymbol(id); node == nil {
+			return reindexInFlightRefusal(), nil
+		}
+		renamed := []*graph.Node{node}
+		if isCppMethodNode(node) {
+			renamed = s.cppMethodsNamed(ctx, oldName)
+		}
+		if parked := s.parkedReferences(renamed); len(parked) > 0 {
+			return pendingRebindRefusal(parked), nil
+		}
 	}
 
 	// Resolve abs paths per node/edge — single rootPath is wrong in
@@ -3046,16 +3079,25 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	// virtual method, the rest of its override family. See rename_cpp.go.
 	var usageEdges []*graph.Edge
 	if isCppMethodNode(node) {
+		refuse := func(reason string) (*mcp.CallToolResult, error) {
+			if !quiet.unchanged() {
+				return reindexInFlightRefusal(), nil
+			}
+			if linksPending && dryRun {
+				reason += "; " + s.unresolvedReferencesNote()
+			}
+			return mcp.NewToolResultError("rename refused: " + reason), nil
+		}
 		plan, refusal := s.planCppMethodRename(ctx, s.engineFor(ctx), node, resolvePath)
 		if refusal != "" {
-			return mcp.NewToolResultError("rename refused: " + refusal), nil
+			return refuse(refusal)
 		}
 		// A provisional edit is reported but never written. Leaving a
 		// declaration or a family member behind does not compile, so a
 		// pending file among them refuses the whole rename instead.
 		for _, site := range append([]cppRenameSite{{file: node.FilePath, line: node.StartLine, reason: "definition"}}, plan.sites...) {
 			if pendingFiles[site.file] {
-				return mcp.NewToolResultError(fmt.Sprintf("rename refused: %s:%d (%s) is in a file whose relations are still pending, so it could only be a provisional edit; retry once the file is reindexed", site.file, site.line, site.reason)), nil
+				return refuse(fmt.Sprintf("%s:%d (%s) is in a file whose relations are still pending, so it could only be a provisional edit; retry once the file is reindexed", site.file, site.line, site.reason))
 			}
 		}
 		for _, site := range plan.sites {
@@ -3066,7 +3108,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 			srcLine := s.readSingleLineAt(ctx, resolvePath(site.file), site.line)
 			newText, ok := rewrite(srcLine)
 			if !ok {
-				return mcp.NewToolResultError(fmt.Sprintf("rename refused: %s:%d (%s) does not name %s", site.file, site.line, site.reason, oldName)), nil
+				return refuse(fmt.Sprintf("%s:%d (%s) does not name %s", site.file, site.line, site.reason, oldName))
 			}
 			editSeen[key] = true
 			edits = append(edits, renameEdit{
@@ -3212,6 +3254,9 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	reported := append(append([]renameEdit(nil), verified...), provisional...)
 	label := s.labelRelations(ctx, gaps, []string{id}, nil)
 	respond := func(payload map[string]any) (*mcp.CallToolResult, error) {
+		if linksPending && dryRun {
+			s.noteUnresolvedReferences(payload)
+		}
 		if isCompact(req) && dryRun {
 			return label.decorate(mcp.NewToolResultText(compactRenameConsumer(payload, reported, label))), nil
 		}
@@ -3285,6 +3330,10 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 		resp["written"] = false
 		resp["files"] = previewRenameWrites(writes)
 		return respond(resp)
+	}
+
+	if !quiet.unchanged() {
+		return reindexInFlightRefusal(), nil
 	}
 
 	results := s.commitRenameWrites(ctx, writes, releaseMutation)
@@ -3368,8 +3417,15 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		var pathErr error
 		target, pathErr = s.selectPhysicalSymbolPath(ctx, physicalView, rawID)
 		if pathErr != nil {
-			if errors.Is(pathErr, errPhysicalSymbolNotFound) {
-				return mcp.NewToolResultError("symbol not found: " + rawID), nil
+			missing := errors.Is(pathErr, errPhysicalSymbolNotFound)
+			// A folder named like another repository also reads as a path
+			// that leaves this checkout.
+			note := ""
+			if missing || errors.Is(pathErr, errPathEscape) {
+				note = s.ownFolderSymbolNote(withRequestView(ctx, physicalView), rawID)
+			}
+			if missing || note != "" {
+				return mcp.NewToolResultError("symbol not found: " + rawID + note), nil
 			}
 			return mcp.NewToolResultError(pathErr.Error()), nil
 		}

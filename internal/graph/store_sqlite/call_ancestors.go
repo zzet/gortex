@@ -20,26 +20,30 @@ func callAncestorsQueryWithdrawn(generation int64, candidates []string, filter g
 	predicate, filterArgs := outlineEdgePredicate(filter, "source", "target")
 	via, viaArgs := outlineViaPredicate(filter.ExcludeVia)
 	if w != nil {
-		edgePred, wArgs := w.edgeNotWithdrawnSQL("e.from_id", "e.to_id", "e.view_gen")
+		edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("e.from_key", "e.to_key")
 		predicate += " AND " + edgePred
 		filterArgs = append(filterArgs, wArgs...)
 	}
-	edges := ` CROSS JOIN edges e INDEXED BY edges_by_to ON e.view_gen = ? AND e.to_id = a.id AND e.kind IN ('calls', 'references')`
+	edges := ` CROSS JOIN edges e INDEXED BY edges_by_to ON e.view_gen = ? AND e.to_key = a.key AND e.kind IN ('calls', 'references')`
+	const (
+		sourceID = `(SELECT text FROM symbol_ids WHERE key = e.from_key)`
+		targetID = `(SELECT text FROM symbol_ids WHERE key = e.to_key)`
+	)
 	joins := ""
 	if len(filter.ExcludeNodeKinds) > 0 {
-		joins = ` LEFT JOIN nodes source ON source.id = e.from_id AND source.view_gen = e.view_gen
-		LEFT JOIN nodes target ON target.id = e.to_id AND target.view_gen = e.view_gen`
+		joins = ` LEFT JOIN nodes source ON source.id = ` + sourceID + ` AND source.view_gen = e.view_gen
+		LEFT JOIN nodes target ON target.id = ` + targetID + ` AND target.view_gen = e.view_gen`
 	}
-	q := `WITH RECURSIVE ancestors(id) AS (
-		SELECT CAST(value AS TEXT) FROM json_each(?)
+	q := `WITH RECURSIVE ancestors(key) AS (
+		SELECT key FROM symbol_ids WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?))
 		UNION
-		SELECT e.from_id FROM ancestors a` + edges + joins + `
-		WHERE e.from_id <> ''` + predicate + via + `)
-		SELECT e.from_id, e.to_id, COALESCE(source.kind, ''), COALESCE(source.file_path, '')
+		SELECT e.from_key FROM ancestors a` + edges + joins + `
+		WHERE e.from_key <> 0` + predicate + via + `)
+		SELECT ` + qualifiedFromText + `, ` + qualifiedToText + `, COALESCE(source.kind, ''), COALESCE(source.file_path, '')
 		FROM ancestors a` + edges + `
-		LEFT JOIN nodes source ON source.id = e.from_id AND source.view_gen = e.view_gen`
+		LEFT JOIN nodes source ON source.id = ` + sourceID + ` AND source.view_gen = e.view_gen`
 	if len(filter.ExcludeNodeKinds) > 0 {
-		q += ` LEFT JOIN nodes target ON target.id = e.to_id AND target.view_gen = e.view_gen`
+		q += ` LEFT JOIN nodes target ON target.id = ` + targetID + ` AND target.view_gen = e.view_gen`
 	}
 	q += ` WHERE 1` + predicate + via
 	args := append([]any{data, generation}, filterArgs...)

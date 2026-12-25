@@ -1,7 +1,9 @@
 package store_sqlite
 
 import (
-	"strings"
+	"cmp"
+	"context"
+	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -36,19 +38,21 @@ func (s *Store) GetInEdgesByNodeIDsKinds(ids []string, kinds []graph.EdgeKind) m
 	return s.edgesByNodeIDsKinds(ids, kinds, false)
 }
 
-// edgesByNodeIDsKindsQuery is the chunk statement. The endpoint IN-list and
-// kind IN-list both bind against an adjacency index whose (view_gen, endpoint)
-// prefix seeds the probe; kind is an index column, so a row of an unrequested
-// kind is rejected on the index entry before the table row is read. The
-// ORDER BY is the one the single-node adjacency statements declare and the
-// index serves without a sorter (plan locked in plan_lock_test.go).
+// edgesByNodeIDsKindsQuery is the chunk statement. Both lists seek the endpoint's
+// adjacency index (view_gen, endpoint, kind), so a row of an unrequested kind is
+// never visited, and the index serves the ORDER BY without a sorter (plan locked in
+// plan_lock_test.go).
 func edgesByNodeIDsKindsQuery(outgoing bool, idCount, kindCount int) string {
-	col, order := "to_id", "to_id, kind, id"
+	end, kinds := edgesOfKinds(outgoing, kindCount)
+	return edgesOfSQL(lookupEdgeCols, end, idCount) + kinds
+}
+
+func edgesOfKinds(outgoing bool, kindCount int) (edgeEnd, string) {
+	end := edgesOfTarget
 	if outgoing {
-		col, order = "from_id", "from_id, line, kind, id"
+		end = edgesOfSourceByKind
 	}
-	return `SELECT ` + lookupEdgeCols + ` FROM edges WHERE ` + col + ` IN (` + inPlaceholders(idCount) +
-		`) AND view_gen = ? AND kind IN (` + inPlaceholders(kindCount) + `) ORDER BY ` + order
+	return end, ` AND kind IN (` + inPlaceholders(kindCount) + `) ORDER BY wanted.text, kind, id`
 }
 
 func (s *Store) edgesByNodeIDsKinds(ids []string, kinds []graph.EdgeKind, outgoing bool) map[string][]*graph.Edge {
@@ -67,32 +71,37 @@ func (s *Store) edgesByNodeIDsKinds(ids []string, kinds []graph.EdgeKind, outgoi
 	}
 	w := s.effectiveWithdrawn()
 	out := make(map[string][]*graph.Edge, len(uniq))
+	args := append([]any{s.viewGen}, kindArgs...)
 	for i := 0; i < len(uniq); i += lookupChunkSize {
-		end := minInt(i+lookupChunkSize, len(uniq))
-		chunk := uniq[i:end]
-		q := edgesByNodeIDsKindsQuery(outgoing, len(chunk), len(kindArgs))
-		args := make([]any, 0, len(chunk)+1+len(kindArgs))
-		args = append(args, toAnyArgs(chunk)...)
-		args = append(args, s.viewGen)
-		args = append(args, kindArgs...)
+		chunk := uniq[i:minInt(i+lookupChunkSize, len(uniq))]
+		read := s.newEdgeReader()
+		end, ofKinds := edgesOfKinds(outgoing, len(kindArgs))
+		chunkArgs := args
 		if w != nil {
-			edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
-			if pos := strings.Index(q, " ORDER BY "); pos >= 0 {
-				q = q[:pos] + " AND " + edgePred + q[pos:]
-			} else {
-				q += " AND " + edgePred
-			}
-			args = append(args, wArgs...)
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+			ofKinds = spliceWithdrawnSQL(ofKinds, " ORDER BY ", " AND "+edgePred+" ORDER BY ")
+			chunkArgs = append(append([]any(nil), args...), wArgs...)
 		}
-		for _, e := range s.queryEdgesSQL(q, args...) {
-			if e == nil {
-				continue
-			}
+		rows, err := queryEdgesOf(context.Background(), s.db, read, lookupEdgeCols, end, chunk, ofKinds, chunkArgs...)
+		if err != nil {
+			panicOnFatal(err)
+			return out
+		}
+		edges, err := read.all(rows)
+		panicOnFatal(err)
+		for _, e := range edges {
 			key := e.To
 			if outgoing {
 				key = e.From
 			}
 			out[key] = append(out[key], e)
+		}
+	}
+	if outgoing {
+		// By line, then kind, then id: the rows come by kind and id. GetOutEdges
+		// has no kind in its order.
+		for _, edges := range out {
+			slices.SortStableFunc(edges, func(a, b *graph.Edge) int { return cmp.Compare(a.Line, b.Line) })
 		}
 	}
 	return out

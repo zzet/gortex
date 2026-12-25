@@ -187,7 +187,7 @@ UPDATE view_generations SET state = ?
 // Qualify the outer row so the child lookup cannot bind to its own ID.
 var unheldRefViewGuardSQL = `
    AND candidate.owner_kind = ? AND candidate.state IN (?, ?)
-   AND NOT (` + fmt.Sprintf(viewGenerationReferencedSQLTemplate, "candidate.generation_id") + `)
+   AND NOT (` + viewGenerationReferencedExceptSQL("candidate.generation_id", "") + `)
    AND (candidate.state = ? OR ` + fmt.Sprintf(refViewBuildGuardSQL, "candidate") + `)`
 
 func unheldRefViewGenerationsQuery(ids []int64, activeBuildSince int64) (string, []any, error) {

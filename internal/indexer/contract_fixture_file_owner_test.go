@@ -104,7 +104,6 @@ func TestContractFollowupPublishesCanonicalColdFixtureFiles(t *testing.T) {
 // the file has. One contract without an owner fails the whole workspace.
 func TestContractFollowupOwnsContractsOutsideFunctions(t *testing.T) {
 	for _, test := range []struct{ name, path, source, contract, symbol string }{
-		{"route in a comment", "src/app.ts", "/**\n * app.get('/example', (c) => c.text('x'))\n */\nexport const version = 1\n", "http::GET::/example", ""},
 		{"route with an inline handler", "src/app.ts", "app.get('/real', (c) => c.text('x'))\n", "http::GET::/real", "fixture/src/app.ts::express-handler@1"},
 		{"route of a receiver that is not taken for a router", "src/app.ts", "ctx.app.get('/nested', (c) => c.text('x'))\n", "http::GET::/nested", ""},
 		{"variable of a file", "config.go", "package fixture\nimport \"os\"\nvar home = os.Getenv(\"FIXTURE_HOME\")\n", "env::FIXTURE_HOME", ""},
@@ -117,6 +116,25 @@ func TestContractFollowupOwnsContractsOutsideFunctions(t *testing.T) {
 			require.Equal(t, true, published[test.contract].Meta["contract_owner_record"])
 		})
 	}
+}
+
+// A route in a comment is not a contract, so it needs no owner (#2872).
+func TestContractFollowupSkipsARouteInAComment(t *testing.T) {
+	_, _, published := runColdContractFollowup(t, map[string]string{
+		"src/app.ts": "/**\n * app.get('/example', (c) => c.text('x'))\n */\napp.get('/real', (c) => c.text('x'))\n",
+	})
+	require.Contains(t, published, "http::GET::/real")
+	require.NotContains(t, published, "http::GET::/example")
+}
+
+func TestContractMissingOwnerErrorLimitsExamples(t *testing.T) {
+	err := missingOwnerError([]contracts.Contract{
+		{ID: "http::GET::/a", FilePath: "repo/a.ts", Line: 3},
+		{ID: "env::B", FilePath: "repo/b.go", Line: 4},
+		{ID: "env::C", FilePath: "repo/c.go", Line: 5},
+		{ID: "env::D", FilePath: "repo/d.go", Line: 6},
+	})
+	require.EqualError(t, err, `contract followup: 4 missing selected source owners; "http::GET::/a" in "repo/a.ts":3; "env::B" in "repo/b.go":4; "env::C" in "repo/c.go":5`)
 }
 
 func TestContractMissingOwnerFieldsNamesTheFirstTen(t *testing.T) {

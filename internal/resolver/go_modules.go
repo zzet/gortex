@@ -190,7 +190,7 @@ func goModulePreciseLocal(modules map[string]string, importPath string, candidat
 	// Only precise same-repo forms outrank a tracked module identity. Methods
 	// are not package-level declarations: a package selector cannot name one.
 	for _, c := range candidates {
-		if c == nil || c.RepoPrefix != callerRepo || (c.Language != "" && c.Language != "go") || !goPackageLevelKind(c.Kind) {
+		if c == nil || c.RepoPrefix != callerRepo || (c.Language != "" && c.Language != "go") || !goPackageLevelKind(c.Kind) || goExternalTestPackage(c.FilePath, nodeGoPackage(c)) {
 			continue
 		}
 		dir := filePathDir(c.FilePath)
@@ -209,7 +209,7 @@ func goModulePreciseLocal(modules map[string]string, importPath string, candidat
 		}
 		// Legacy same-repo directory hints remain a fallback selection, never
 		// proof of package identity.
-		if dir == importPath || strings.HasSuffix(dir, "/"+importPath) {
+		if goFolderHolds(dir, callerRepo, ownModule, importPath) {
 			fallback = pickGoModuleCandidate(fallback, c)
 		}
 	}
@@ -231,8 +231,8 @@ func goModuleCandidate(modules map[string]string, importPath string, candidates 
 	ambiguous := false
 	priority := -1
 	for _, c := range candidates {
-		if (c.Language != "" && c.Language != "go") || (c.Kind != graph.KindFunction && c.Kind != graph.KindType && c.Kind != graph.KindInterface) {
-			continue // a package selector does not name a receiver method
+		if (c.Language != "" && c.Language != "go") || (c.Kind != graph.KindFunction && c.Kind != graph.KindType && c.Kind != graph.KindInterface) || goExternalTestPackage(c.FilePath, nodeGoPackage(c)) {
+			continue // a package selector does not name a receiver method or an external *_test package
 		}
 		module := modules[c.RepoPrefix]
 		if module == "" || (importPath != module && !strings.HasPrefix(importPath, module+"/")) {

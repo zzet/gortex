@@ -27,6 +27,7 @@ func (s *Store) GetCallReferenceOutEdgesContext(ctx context.Context, ids []strin
 	}
 	// Pin catalog and edge rows together; close this transaction before the
 	// caller classifies endpoints through another selected-reader query.
+	read := s.newEdgeReader()
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -46,15 +47,14 @@ func (s *Store) GetCallReferenceOutEdgesContext(ctx context.Context, ids []strin
 			return nil, err
 		}
 		chunk := uniq[start:min(start+lookupChunkSize, len(uniq))]
-		original := callReferenceOutgoingSQL(len(chunk), false)
-		q := original
+		q := read.sql(callReferenceOutgoingSQL(len(chunk), false))
 		args := append(toAnyArgs(chunk), s.viewGen)
 		if indexed {
-			q = callReferenceOutgoingSQL(len(chunk), true)
+			q = read.sql(callReferenceOutgoingSQL(len(chunk), true), "from_key", "wanted.text")
 			args = append(args, string(graph.EdgeCalls), string(graph.EdgeReferences))
 		}
 		if w != nil {
-			edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
 			q += ` AND ` + edgePred
 			args = append(args, wArgs...)
 		}
@@ -63,7 +63,7 @@ func (s *Store) GetCallReferenceOutEdgesContext(ctx context.Context, ids []strin
 			return nil, err
 		}
 		for rows.Next() {
-			edge, err := s.scanEdgeCursor(rows)
+			edge, err := read.scan(rows)
 			if err != nil {
 				_ = rows.Close()
 				return nil, err
@@ -91,7 +91,7 @@ func (s *Store) GetCallReferenceOutEdgesContext(ctx context.Context, ids []strin
 
 func callReferenceOutgoingSQL(count int, indexed bool) string {
 	if indexed {
-		return `SELECT ` + lookupEdgeCols + ` FROM edges INDEXED BY edges_by_from_line_kind WHERE from_id IN (` + inPlaceholders(count) + `) AND view_gen = ? AND kind IN (?, ?)`
+		return edgesOfSQL(lookupEdgeCols, edgesOfSource, count) + ` AND kind IN (?, ?)`
 	}
-	return `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_id IN (` + inPlaceholders(count) + `) AND view_gen = ?`
+	return `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_key IN ` + symbolKeysSQL(count) + ` AND view_gen = ?`
 }

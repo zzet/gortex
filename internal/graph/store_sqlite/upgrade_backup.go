@@ -135,6 +135,9 @@ func RemoveUpgradeBackups(storePath string) ([]UpgradeBackup, error) {
 // now, plus any partial copy an interrupted upgrade left behind, and returns
 // the paths it removed. The caller must hold the store lock: partial copies
 // are only ever written under it, so holding it proves none is in progress.
+//
+// While an upgrade of the store is unfinished, or the store cannot be read,
+// the backups may be the only usable copy, so none of them expires.
 func PruneUpgradeBackups(storePath string, maxAge time.Duration, now time.Time) ([]string, error) {
 	backups, partials, err := scanUpgradeBackups(storePath)
 	if err != nil {
@@ -142,6 +145,15 @@ func PruneUpgradeBackups(storePath string, maxAge time.Duration, now time.Time) 
 	}
 	var removed []string
 	var errs []error
+	if len(backups) > 0 {
+		probe, err := probeStoreSchema(storePath)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("keep the backups of a store that cannot be read: %w", err))
+		}
+		if err != nil || probe.upgrading > 0 {
+			backups = nil
+		}
+	}
 	for _, b := range backups {
 		if now.Sub(b.ModTime) <= maxAge {
 			continue

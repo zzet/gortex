@@ -205,7 +205,7 @@ func TestPayloadInputWitnessGenerationCopyAndRetirement(t *testing.T) {
 			case "copy":
 				_, err = s.CopyGenerationPayloadWhole(t.Context(), source, input)
 			case "flatten":
-				_, err = s.FlattenGenerationChain(t.Context(), []int64{source}, input)
+				_, err = s.FlattenGenerationChain(t.Context(), []int64{source}, input, nil)
 			case "retire":
 				err = s.RetirePayloadGeneration(t.Context(), input, func(int64) bool { return false })
 			}

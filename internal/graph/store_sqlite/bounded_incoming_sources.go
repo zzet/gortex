@@ -11,10 +11,10 @@ import (
 
 var _ graph.BoundedIncomingSourceReader = (*Store)(nil)
 
-const findIncomingSourcesBoundedSQL = `SELECT DISTINCT from_id
+const findIncomingSourcesBoundedSQL = `SELECT ` + edgeFromText + ` FROM (SELECT DISTINCT from_key
 	FROM edges INDEXED BY edges_by_to
-	WHERE to_id = ? AND kind = ? AND from_id <> '' AND view_gen = ?
-	LIMIT ?`
+	WHERE to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND kind = ? AND from_key <> 0 AND view_gen = ?
+	LIMIT ?)`
 
 // FindIncomingSourcesBounded projects distinct incoming source identities for
 // one edge kind. One read-only transaction freezes the batch snapshot; each
@@ -65,11 +65,11 @@ func (s *Store) FindIncomingSourcesBounded(
 	var wArgs []any
 	if w != nil {
 		var edgePred string
-		edgePred, wArgs = w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
-		querySQL = `SELECT DISTINCT from_id
+		edgePred, wArgs = w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+		querySQL = `SELECT ` + edgeFromText + ` FROM (SELECT DISTINCT from_key
 	FROM edges INDEXED BY edges_by_to
-	WHERE to_id = ? AND kind = ? AND from_id <> '' AND view_gen = ? AND ` + edgePred + `
-	LIMIT ?`
+	WHERE to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND kind = ? AND from_key <> 0 AND view_gen = ? AND ` + edgePred + `
+	LIMIT ?)`
 	}
 	for _, targetID := range ids {
 		if err := ctx.Err(); err != nil {

@@ -36,10 +36,10 @@ func TestGrepTextPathsRepeatedScopeDoesNotWarmOrEvictTrigramCache(t *testing.T) 
 	want := reference.GrepPaths("needle", []string{"scope"}, 0)
 	require.Len(t, want, 3)
 	for request := 0; request < 4; request++ {
-		require.Equal(t, want, idx.GrepTextPaths("needle", []string{"scope"}, 0))
+		require.Equal(t, want, idx.GrepTextPaths(t.Context(), "needle", []string{"scope"}, 0))
 		require.Nil(t, idx.trigramSearcher, "scoped request %d must not build the repository cache", request+1)
 	}
-	require.Equal(t, want[:2], idx.GrepTextPaths("needle", []string{"scope"}, 2))
+	require.Equal(t, want[:2], idx.GrepTextPaths(t.Context(), "needle", []string{"scope"}, 2))
 	require.False(t, released, "a scoped search must not evict another repository's cache")
 	require.Equal(t, 1, budget.live())
 	require.NotContains(t, budget.demand, idx, "scoped requests must not promote whole-repository demand")
@@ -48,6 +48,6 @@ func TestGrepTextPathsRepeatedScopeDoesNotWarmOrEvictTrigramCache(t *testing.T) 
 	require.Equal(t, []trigram.Match{
 		{Path: "scope/a.txt", Line: 1, Text: "needle changed"},
 		{Path: "scope/b.txt", Line: 2, Text: "needle third"},
-	}, idx.GrepTextPaths("needle", []string{"scope"}, 0))
+	}, idx.GrepTextPaths(t.Context(), "needle", []string{"scope"}, 0))
 	require.Nil(t, idx.trigramSearcher)
 }

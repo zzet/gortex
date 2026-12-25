@@ -60,8 +60,8 @@ func deadCodeNodeScopeVerdictPageSQL(allowed int, scoped, workspaceSeek bool, sc
 }
 
 func deadCodeNodeScopeVerdictPageSQLInWorkspace(allowed int, scoped, workspaceSeek, workspaceProven bool, scope *graph.NodeScope, filter graph.OutlineEdgeFilter, exclusions ...graph.DeadCodeCandidateExclusions) (string, []any) {
-	probe := `NOT EXISTS (SELECT 1 FROM edges e `
-	probe += `WHERE e.to_id = n.id AND e.view_gen = n.view_gen`
+	probe := `NOT EXISTS (SELECT 1 FROM edges e` + edgesByToHint
+	probe += ` WHERE e.to_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen`
 	if allowed > 0 {
 		probe += ` AND e.kind IN (` + inPlaceholders(allowed) + `)`
 	}
@@ -74,7 +74,7 @@ func deadCodeNodeScopeVerdictPageSQLInWorkspace(allowed int, scoped, workspaceSe
 		// excluded kind avoids decoding/seeking the wide source node per edge.
 		// Missing/NULL kinds still count as incoming usage, as with LEFT JOIN.
 		data, _ := json.Marshal(filter.ExcludeNodeKinds)
-		probe += ` AND NOT EXISTS (SELECT 1 FROM nodes hidden_source INDEXED BY nodes_by_kind WHERE hidden_source.view_gen=e.view_gen AND hidden_source.kind IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND hidden_source.id=e.from_id)`
+		probe += ` AND NOT EXISTS (SELECT 1 FROM nodes hidden_source INDEXED BY nodes_by_kind WHERE hidden_source.view_gen=e.view_gen AND hidden_source.kind IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND hidden_source.id=(SELECT text FROM symbol_ids WHERE key = e.from_key))`
 		edgeArgs = append(edgeArgs, string(data))
 	}
 	probe += viaSQL + `)`
@@ -186,7 +186,7 @@ func (s *Store) deadCodeCandidatesInScopeFiltered(ctx context.Context, kinds []g
 			var fromWArgs, nodeWArgs []any
 			if w != nil {
 				var fromPred, nodeNotIn string
-				fromPred, fromWArgs = w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
+				fromPred, fromWArgs = w.edgeEndpointKeyNotWithdrawnSQL("e.from_key")
 				nodeNotIn, nodeWArgs = w.notInSQL("n.repo_prefix")
 				q = spliceWithdrawnSQL(q, ") FROM nodes AS n", " AND "+fromPred+") FROM nodes AS n")
 				q = spliceWithdrawnSQL(q, " AND n.id > ?", " AND "+nodeNotIn+" AND n.id > ?")
@@ -265,23 +265,23 @@ func (s *Store) ifaceImplementsRowsInReposFiltered(ctx context.Context, prefixes
 		var args []any
 		if prefixes == nil {
 			// Preserve legacy dangling implementing-type tuples in the global view.
-			q = `SELECT e.from_id, n.id, n.meta FROM edges e
-LEFT JOIN nodes implementing ON implementing.id = e.from_id AND implementing.view_gen = e.view_gen
-JOIN nodes n ON n.id = e.to_id AND n.view_gen = e.view_gen
+			q = `SELECT ` + qualifiedFromText + `, n.id, n.meta FROM edges e
+LEFT JOIN nodes implementing ON implementing.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND implementing.view_gen = e.view_gen
+JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND n.view_gen = e.view_gen
 WHERE e.kind = ? AND n.kind = ? AND n.meta IS NOT NULL AND e.view_gen = ?`
 			args = []any{string(graph.EdgeImplements), string(graph.KindInterface), s.viewGen}
 			if w != nil {
 				nodeNotIn, nodeArgs := w.notInSQL("n.repo_prefix")
-				fromPred, fromArgs := w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
+				fromPred, fromArgs := w.edgeEndpointKeyNotWithdrawnSQL("e.from_key")
 				q += ` AND ` + nodeNotIn + ` AND ` + fromPred
 				args = append(args, nodeArgs...)
 				args = append(args, fromArgs...)
 			}
 		} else {
-			q = `SELECT e.from_id, n.id, n.meta
+			q = `SELECT ` + qualifiedFromText + `, n.id, n.meta
 FROM nodes AS implementing INDEXED BY nodes_by_repo
-CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_id = implementing.id AND e.view_gen = implementing.view_gen AND e.kind = ?
-JOIN nodes n ON n.id = e.to_id AND n.view_gen = e.view_gen
+CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_key = (SELECT key FROM symbol_ids WHERE text = implementing.id) AND e.view_gen = implementing.view_gen AND e.kind = ?
+JOIN nodes n ON n.id = (SELECT text FROM symbol_ids WHERE key = e.to_key) AND n.view_gen = e.view_gen
 WHERE implementing.view_gen = ? AND implementing.repo_prefix = ? AND n.kind = ? AND n.meta IS NOT NULL`
 			args = []any{string(graph.EdgeImplements), s.viewGen, prefix, string(graph.KindInterface)}
 			if w != nil {

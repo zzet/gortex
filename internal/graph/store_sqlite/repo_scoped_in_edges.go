@@ -49,19 +49,20 @@ func (s *Store) GetInEdgesByNodeIDsFromRepos(ids, repos []string) (map[string][]
 	out := make(map[string][]*graph.Edge, len(uniq))
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		chunk := uniq[i:minInt(i+lookupChunkSize, len(uniq))]
+		read := s.newEdgeReader()
 		q := repoScopedInEdgesSQL(len(chunk), unowned)
 		args := append(toAnyArgs(chunk), s.viewGen, string(allowed))
 		if w != nil {
-			toPred, wArgs := w.edgeEndpointNotWithdrawnSQL("e.to_id", "e.view_gen")
+			toPred, wArgs := w.edgeEndpointKeyNotWithdrawnSQL("e.to_key")
 			q += ` AND ` + toPred
 			args = append(args, wArgs...)
 		}
-		rows, err := outlineRows(ctx, s.db, outlineQuery{sql: q, args: args})
+		rows, err := outlineRows(ctx, s.db, outlineQuery{sql: read.sql(q), args: args})
 		if err != nil {
 			return nil, false, err
 		}
 		for rows.Next() {
-			edge, err := s.scanEdgeCursor(rows)
+			edge, err := read.scan(rows)
 			if err != nil {
 				_ = rows.Close()
 				return nil, false, err
@@ -86,13 +87,13 @@ func (s *Store) GetInEdgesByNodeIDsFromRepos(ids, repos []string) (map[string][]
 // sorts ahead of every name, so it gets its own probe, tried last.
 func repoScopedInEdgesSQL(count int, unowned bool) string {
 	q := `SELECT ` + lookupQualifiedEdgeCols + ` FROM edges e INDEXED BY edges_by_to
-WHERE e.to_id IN (` + inPlaceholders(count) + `) AND e.view_gen = ?
+WHERE e.to_key IN (SELECT key FROM symbol_ids WHERE text IN (` + inPlaceholders(count) + `)) AND e.view_gen = ?
 AND (EXISTS (SELECT 1 FROM nodes n INDEXED BY nodes_by_repo
-	WHERE n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND n.view_gen = e.view_gen AND n.id = e.from_id)`
+	WHERE n.repo_prefix IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND n.view_gen = e.view_gen AND n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key))`
 	if unowned {
 		q += `
 	OR EXISTS (SELECT 1 FROM nodes n INDEXED BY nodes_by_repo
-	WHERE n.repo_prefix = '' AND n.view_gen = e.view_gen AND n.id = e.from_id)`
+	WHERE n.repo_prefix = '' AND n.view_gen = e.view_gen AND n.id = (SELECT text FROM symbol_ids WHERE key = e.from_key))`
 	}
 	return q + `)`
 }

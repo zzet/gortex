@@ -46,26 +46,26 @@ func (s *Store) outgoingMetadataContext(ctx context.Context, ids []string, limit
 		chunk := uniq[i:end]
 		remaining := limit - total
 		queryLimit := remaining + 1
-		kindFilter := ""
+		source, kindFilter := edgesOfSource, ""
 		if extraction {
-			kindFilter = " AND kind IN ('calls','provides','consumes')"
+			source, kindFilter = edgesOfSourceByKind, " AND kind IN ('calls','provides','consumes')"
 		}
-		q := `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_id IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ?` + kindFilter
-		args := toAnyArgs(chunk)
-		args = append(args, s.viewGen)
+		read := s.newEdgeReader()
+		more := kindFilter
+		args := []any{s.viewGen}
 		if w != nil {
-			edgePred, wArgs := w.edgeNotWithdrawnSQL("from_id", "to_id", "view_gen")
-			q += ` AND ` + edgePred
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("from_key", "to_key")
+			more += ` AND ` + edgePred
 			args = append(args, wArgs...)
 		}
-		q += ` LIMIT ?`
+		more += ` LIMIT ?`
 		args = append(args, queryLimit)
-		rows, err := s.db.QueryContext(ctx, q, args...)
+		rows, err := queryEdgesOf(ctx, s.db, read, lookupEdgeCols, source, chunk, more, args...)
 		if err != nil {
 			return nil, true, err
 		}
 		for rows.Next() {
-			e, scanErr := s.scanEdgeCursor(rows)
+			e, scanErr := read.scan(rows)
 			if scanErr != nil {
 				_ = rows.Close()
 				return nil, true, scanErr

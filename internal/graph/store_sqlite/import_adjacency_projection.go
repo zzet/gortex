@@ -29,7 +29,7 @@ import (
 //
 // The hot branch is pinned the same way, for the same kind of reason: the
 // requested paths drive, each one is an edges_by_file probe, and each import
-// row's source node is a primary-key lookup on (id, view_gen). Unpinned and
+// row's source node is a primary-key lookup on (view_gen, id). Unpinned and
 // without sqlite_stat1 rows — which is the state of a store the resolver runs
 // against straight after a cold direct-to-disk load — the planner read
 // `source.view_gen = ?` as a selective equality and drove the branch from
@@ -40,12 +40,12 @@ const importAdjacencyProjectionSQL = `
 WITH requested(file_path) AS (
     SELECT CAST(value AS TEXT) FROM json_each(?)
 )
-SELECT e.file_path, e.to_id, 0 AS malformed
+SELECT r.file_path, ` + qualifiedToText + `, 0 AS malformed
 FROM requested AS r
 CROSS JOIN edges AS e INDEXED BY edges_by_file
-  ON e.file_path = r.file_path AND e.kind = ? AND e.view_gen = ?
+  ON e.file_key = (SELECT key FROM edge_paths WHERE text = r.file_path) AND e.kind = ? AND e.view_gen = ?
 CROSS JOIN nodes AS source
-  ON source.id = e.from_id AND source.view_gen = e.view_gen AND source.file_path = e.file_path
+  ON source.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND source.view_gen = e.view_gen AND source.file_path = r.file_path
 UNION ALL
 SELECT r.file_path, '', 1 AS malformed
 FROM requested AS r
@@ -53,16 +53,16 @@ WHERE EXISTS (
     SELECT 1
     FROM edges AS e INDEXED BY edges_by_from
     CROSS JOIN nodes AS source
-      ON source.id = e.from_id AND source.view_gen = e.view_gen AND source.file_path = r.file_path
-    WHERE e.from_id = r.file_path AND e.kind = ? AND e.view_gen = ?
-      AND e.file_path <> r.file_path
+      ON source.id = r.file_path AND source.view_gen = e.view_gen AND source.file_path = r.file_path
+    WHERE e.from_key = (SELECT key FROM symbol_ids WHERE text = r.file_path) AND e.kind = ? AND e.view_gen = ?
+      AND e.file_key IS NOT (SELECT key FROM edge_paths WHERE text = r.file_path)
 )
 UNION ALL
 SELECT source.file_path, '', 1 AS malformed
 FROM edges AS e INDEXED BY edges_by_file
 CROSS JOIN nodes AS source
-  ON source.id = e.from_id AND source.view_gen = e.view_gen
-WHERE e.file_path = '' AND e.kind = ? AND e.view_gen = ?
+  ON source.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND source.view_gen = e.view_gen
+WHERE e.file_key = (SELECT key FROM edge_paths WHERE text = '') AND e.kind = ? AND e.view_gen = ?
   AND source.file_path IN (SELECT file_path FROM requested)`
 
 var _ graph.ImportAdjacencyProjector = (*Store)(nil)

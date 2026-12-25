@@ -62,7 +62,7 @@ type outlineQuery struct {
 
 // outlineAggregateQuery materializes the light scope once for every section.
 // Edge membership probes its compact ID set rather than fetching the wide node
-// table once per endpoint. Unary + keeps to_id membership a residual lookup if
+// table once per endpoint. Unary + keeps target membership a residual lookup if
 // the adjacency index is temporarily absent; otherwise SQLite can turn the IN
 // set into one identity-index seek per pair of scoped nodes.
 func outlineAggregateQuery(scope graph.NodeScope, generation int64, filter graph.OutlineEdgeFilter) outlineQuery {
@@ -97,8 +97,8 @@ func outlineAggregateQueryWithdrawn(scope graph.NodeScope, generation int64, fil
 	}
 	viaFilter, viaArgs := outlineViaPredicate(filter.ExcludeVia)
 	query += `SELECT 'edge', '', COUNT(*) FROM scoped AS sc
-		CROSS JOIN edges AS e INDEXED BY edges_by_from ON e.from_id = sc.id AND e.view_gen = ?
-		WHERE 1` + edgeFilter + ` AND +e.to_id IN (SELECT target.id FROM scoped AS target WHERE 1` + targetFilter + `)` + viaFilter + `
+		CROSS JOIN edges AS e INDEXED BY edges_by_from ON e.from_key = (SELECT key FROM symbol_ids WHERE text = sc.id) AND e.view_gen = ?
+		WHERE 1` + edgeFilter + ` AND +e.to_key IN (SELECT known.key FROM scoped AS target CROSS JOIN symbol_ids AS known ON known.text = target.id WHERE 1` + targetFilter + `)` + viaFilter + `
 		UNION ALL `
 	args = append(args, generation)
 	args = append(args, edgeArgs...)
@@ -107,14 +107,14 @@ func outlineAggregateQueryWithdrawn(scope graph.NodeScope, generation int64, fil
 
 	importFilter, importArgs := outlineEdgePredicate(filter, "source", "sc")
 	if w != nil {
-		fromPred, wArgs := w.edgeEndpointNotWithdrawnSQL("e.from_id", "e.view_gen")
+		fromPred, wArgs := w.edgeEndpointKeyNotWithdrawnSQL("e.from_key")
 		importFilter += ` AND ` + fromPred
 		importArgs = append(importArgs, wArgs...)
 	}
 	query += `SELECT 'import', COALESCE(NULLIF(sc.file_path, ''), sc.id) AS path, COUNT(*) FROM scoped AS sc
-		CROSS JOIN edges AS e INDEXED BY edges_by_to ON e.to_id = sc.id AND e.view_gen = ? AND e.kind = ? `
+		CROSS JOIN edges AS e INDEXED BY edges_by_to ON e.to_key = (SELECT key FROM symbol_ids WHERE text = sc.id) AND e.view_gen = ? AND e.kind = ? `
 	if len(filter.ExcludeNodeKinds) > 0 {
-		query += `LEFT JOIN nodes AS source ON source.id = e.from_id AND source.view_gen = e.view_gen `
+		query += `LEFT JOIN nodes AS source ON source.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND source.view_gen = e.view_gen `
 	}
 	query += `WHERE 1` + importFilter + viaFilter + ` GROUP BY path`
 	args = append(args, generation, string(graph.EdgeImports))
@@ -162,8 +162,8 @@ func outlineEdgePredicate(filter graph.OutlineEdgeFilter, from, to string) (stri
 			}
 		}
 		data, _ := json.Marshal(ids)
-		for _, endpoint := range []string{"from_id", "to_id"} {
-			predicate += ` AND e.` + endpoint + ` NOT IN (SELECT CAST(value AS TEXT) FROM json_each(?))`
+		for _, endpoint := range []string{"from_key", "to_key"} {
+			predicate += ` AND e.` + endpoint + ` NOT IN (SELECT key FROM symbol_ids WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))`
 			args = append(args, string(data))
 		}
 	}

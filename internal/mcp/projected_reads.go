@@ -482,6 +482,19 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 	// Use the registered parser identity while retaining the physical
 	// checkout path as the registry key and disk identity.
 	projection, err := idx.ProjectSource(buildCtx, s.overlayOwnerAbsPath(requestCtx, abs), raw)
+	if errors.Is(err, indexer.ErrProjectionLanguage) && expected == nil && requestViewFromContext(requestCtx).routed() {
+		// Nothing can be projected for this language, but a linked checkout's
+		// selected view may hold these very bytes already. Read it then, as the
+		// canonical match above does for the main checkout. Bytes it does not
+		// hold keep the refusal.
+		held, heldErr := s.selectedViewHoldsSource(buildCtx, requestCtx, idx.RepoPrefix(), abs, graphPath, idx.IndexedSource(rel, raw))
+		if heldErr != nil {
+			return nil, heldErr
+		}
+		if held {
+			return nil, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

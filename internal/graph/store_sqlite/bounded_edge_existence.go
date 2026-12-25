@@ -90,9 +90,9 @@ SELECT wanted.from_id, wanted.to_id, wanted.kind
 FROM wanted
 WHERE EXISTS (
     SELECT 1
-    FROM edges
-    WHERE edges.from_id = wanted.from_id
-      AND edges.to_id = wanted.to_id
+    FROM edges INDEXED BY edges_by_from_to
+    WHERE edges.from_key = (SELECT key FROM symbol_ids WHERE text = wanted.from_id)
+      AND edges.to_key = (SELECT key FROM symbol_ids WHERE text = wanted.to_id)
       AND edges.kind = wanted.kind
       AND edges.view_gen = ?
     LIMIT 1
@@ -143,7 +143,7 @@ func (s *Store) FindExistingEdgeEndpoints(
 		args = append(args, s.viewGen)
 		q := boundedEdgeExistenceQuery(len(chunk))
 		if w != nil {
-			edgePred, wArgs := w.edgeNotWithdrawnSQL("edges.from_id", "edges.to_id", "edges.view_gen")
+			edgePred, wArgs := w.edgeKeyNotWithdrawnSQL("edges.from_key", "edges.to_key")
 			q = spliceWithdrawnSQL(q, "\n    LIMIT 1", "\n      AND "+edgePred+"\n    LIMIT 1")
 			args = append(args, wArgs...)
 		}

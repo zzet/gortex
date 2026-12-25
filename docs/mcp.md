@@ -384,7 +384,7 @@ A spec whose first token isn't a known preset (`search_symbols,find_files,…`) 
 |------|-------------|
 | `graph_stats` | Node/edge counts by kind, language, per-repo stats, session token savings, and an `edge_identity_revisions` counter (edges re-keyed when their provenance changed) |
 | `search_symbols` | Find symbols by name (replaces Grep). Inline `kind:`/`flavor:`/`lang:`/`path:` field clauses (also a top-level `flavor` param) + `query_class` / `max_per_file` tuning; accepts `repo`, `project`, `ref`, `scope` params. `flavor:` filters type nodes by their structural shape — `class`/`struct`/`enum`/`interface`/`trait`/`protocol`/`object`/`record`/`type_alias`/`newtype`/`message`/`service`/`table`/`view`/`module`/… — with `flavor:component` spanning every UI component (React / Vue / Svelte / SwiftUI / Compose / Flutter / Angular / …); a `kind:class`-style value that is only a flavor routes to this filter automatically. `corpus: code\|docs\|all` selects the corpus (`docs` has its own retrieval channel + prose-tuned ranking); `vocab_anchored: true` constrains LLM expansion to the repo's own vocabulary; a zero-result identifier query is auto-decomposed into leaf terms (`decomposed: true`) |
-| `search_text` | Trigram-accelerated literal (or `regexp: true`) code search across the repo — the alt grep backbone. Returns file/line/text rows, each carrying the enclosing symbol (`symbol_id` / `symbol_name`) |
+| `search_text` | Trigram-accelerated literal (or `regexp: true`) code search across the repo — the alt grep backbone. Returns file/line/text rows with enclosing symbols when available. Exact `git_ref` views use the [bounded literal scan](#literal-search-on-a-git-ref). |
 | `find_files` | Find source files by **name** — the file-name counterpart of `search_symbols`. `query` (basename/path substring, ranked exact > prefix > substring) and/or `glob` (e.g. `internal/**/*_test.go`), with optional `fuzzy` subsequence matching and `path` / `repo` scoping. File nodes are excluded from the symbol index, so `search_symbols kind:file` cannot return them — use this |
 | `winnow_symbols` | Structured constraint-chain retrieval — `kind`, `language`, `community`, `path_prefix`, `min_fan_in`, `min_fan_out`, `min_churn`, `text_match` with per-axis score contributions |
 | `get_symbol` | Symbol location and signature (replaces Read). Accepts `repo`, `project`, `ref` params |
@@ -394,6 +394,14 @@ A spec whose first token isn't a known preset (`search_symbols,find_files,…`) 
 | `plan_turn` | Opening-move router — returns ranked next calls with pre-filled args for a task description (~200 tokens) |
 
 Under full ACK, `search_symbols` can retry once before ranking when the serving store proves an equivalent retirement of the superseded projection. It still returns the typed, retriable `projection_superseded` refusal when that proof is missing or the retry budget expires. Local ACK and pinned or editor-overlay searches do not take this retry.
+
+### Literal search on a Git ref
+
+For Git LFS files, the scan searches the committed pointer text. It does not fetch LFS objects.
+
+Use `search(operation:"text", query:"needle", view:{kind:"git_ref", graph_id:"…", value:"refs/remotes/origin/topic"})` to search indexed files in an exact committed view. The server lists the files of the selected tree, not of any working copy, and applies the index's exclude, language, `max_file_size` and content limits; per-directory ignore files are not consulted. It scans them with the same decoding, binary exclusion and redaction as a source scan. A file over the per-file or remaining byte bound is skipped, and a cancelled or timed-out scan returns the matches found so far; both mark the response `incomplete`. Repository and path filters apply before the result limit. The response identifies the resolved commit and tree. It does not include files granted from disk, working-copy edits or enclosing symbols.
+
+This scan can read up to 20,000 files or 128 MiB, with a 64 MiB ceiling per file. If the scan reaches a file, byte or result bound, the response includes `incomplete: true` and `count_is_exact: false`. Narrow the path and retry. The view still lacks the trigram index, so requesting `require_complete`, requiring the `search.text` capability, or using a regular expression still returns a capability error. Commit selectors and fallback views remain unsupported.
 
 ## Graph traversal
 
@@ -673,12 +681,12 @@ canonical tool (and by kind for `analyze`).
 
 For a method, `safe_delete_symbol` also counts **possible uses**: calls of its name that are linked to nothing, in a file of the same language that is in the method's folder or imports something from there. They are listed as references of the kind `possible_use`, at most five of them, and `propagate` plans them as `manual`. Such a call can mean another method of that name, so look at it first; `force: true` deletes anyway. A cascade leaves a method with a possible use out. This protects many methods that are called without a link, but not all of them: a call in a file that does not import the method's package is not counted, and a call through an interface often has no such trace. It was measured on Go code. In languages whose imports the index does not link, only calls within the folder count.
 
-A real `safe_delete_symbol` (`dry_run:false`) does not count references while the startup or a re-index could be hiding one. Every refusal below is the retriable `file_view_pending` error and writes nothing, so a retry is safe; a dry run answers from the graph as before.
+A real (`dry_run:false`) `safe_delete_symbol`, `rename_symbol`, `inline_symbol`, or `move_symbol` to another package does not read references while the startup or a re-index could be hiding one. A move within one package is not checked. Every refusal below is the retriable `file_view_pending` error and writes nothing, so a retry is safe; a dry run answers from the graph as before.
 
-- **Startup.** Until the daemon has resolved the references in and between the repositories, the delete refuses at once with `reason:"references_unresolved"`, and `phase` and `percent` while they are known. A dry run then carries `complete:false` and a `reference_count_note`. The delete does not wait for the semantic enrichment that follows. `force` overrides this check, except for `cascade:"apply"`.
-- **Whole-repository re-index.** While any repository is being rebuilt, the delete refuses at once with `reason:"reindex_in_flight"` and `repositories` naming the ones in flight.
-- **File re-index.** From the moment a re-index parks a file's incoming references until it has re-added the file's rows (one file, or a rename within one batch), a graph read can see the file half replaced. The delete takes its final reference count only while no file is in that window: it waits up to the relation wait (250 ms, or an earlier `wait_deadline`), and otherwise — or when such a window opens or closes during that count — refuses with `reason:"reindex_in_flight"`.
-- **References waiting to be bound again.** A re-index that changes a symbol (or replaces a Go module provider, or renames a JavaScript binding) parks the references bound to it on an unresolved placeholder until resolution binds them again, which for a watcher batch happens in a later catch-up. While a reference that was bound to the symbol, or to a cascade member, is still parked, the delete refuses with `reason:"references_pending_rebind"`, the parked count, and up to 20 of the parked call sites. For this error only references that were bound to that symbol count; an unresolved call that merely shares its name can be a possible use instead (see above). The check also holds across a daemon restart that interrupts a re-index, because the parked edge keeps its previous target until resolution processes it. `force` overrides this check.
+- **Startup.** Until the daemon has resolved the references in and between the repositories, the call refuses at once with `reason:"references_unresolved"`, and `phase` and `percent` while they are known. If resolving them failed, the message says to retry later or restart the daemon. A dry run then carries `complete:false` and a `reference_count_note`: more places can appear. The call does not wait for the semantic enrichment that follows. `force` of `safe_delete_symbol` overrides this check, except for `cascade:"apply"`.
+- **Whole-repository re-index.** While any repository is being rebuilt, the call refuses at once with `reason:"reindex_in_flight"` and `repositories` naming the ones in flight.
+- **File re-index.** From the moment a re-index parks a file's incoming references until it has re-added the file's rows (one file, or a rename within one batch), a graph read can see the file half replaced. The call reads the references only while no file is in that window: it waits up to the relation wait (250 ms, or an earlier `wait_deadline`), and otherwise — or when such a window opens or closes before it writes — refuses with `reason:"reindex_in_flight"`.
+- **References waiting to be bound again.** A re-index that changes a symbol (or replaces a Go module provider, or renames a JavaScript binding) parks the references bound to it on an unresolved placeholder until resolution binds them again, which for a watcher batch happens in a later catch-up. While a reference that was bound to the symbol, to a cascade member, or, for a C++ method rename, to any C++ method of that name, is still parked, the call refuses with `reason:"references_pending_rebind"`, the parked count, and up to 20 of the parked call sites. For this error only references that were bound to that symbol count; an unresolved call that merely shares its name can be a possible use instead (see above). The check also holds across a daemon restart that interrupts a re-index, because the parked edge keeps its previous target until resolution processes it. `force` of `safe_delete_symbol` overrides this check.
 
 An edit that names its target by symbol can arrive while an earlier edit of the same file is still publishing, when the file on disk declares the symbol but the graph does not hold it yet.
 
@@ -864,8 +872,10 @@ For canonical batches, full ACK gives graph admission and publication a shared
 wait budget, and local ACK does not wait for publication unless the request
 sets `require_fresh`. A request that sets it uses the freshness deadline as
 its budget. Checkout batches return after ticket admission without waiting
-for publication. Check the same transaction ID for the final verdict; do not
-resend to make a pending batch finish.
+for publication. Files that another registered worktree owns are published by
+that worktree's refresh, and the batch reports its result. Check the same
+transaction ID for the final verdict; do not resend to make a pending batch
+finish.
 
 `physical_evidence` and `disk_status` answer different questions and compose:
 the first attests *what bytes* are on disk, the second whether the write
@@ -967,6 +977,21 @@ repository (holder kind, since, held time), the callers queued for it, and the
 topology gates the holder takes. Daemon status (`repository_lanes`,
 `reach_topology`) and `index_health` (`repository_lanes`) report the same
 lanes, with past tenures in daemon status.
+
+For a queued `move_symbol`, check `graph_status` and `graph_status_terminal`
+on the `physical_commit` of each `move_file_observation`. Both files can be
+`fresh` without `shared_owner_accounting_v1`. This proof requires a single
+timer and a direct run of the original set by the primary watcher, with no
+retries. The daemon must still be able to verify every original receipt
+and ticket.
+
+The child can omit `shared_owner_accounting_v1_availability` when it has no
+recorded set execution. When present, `state` is `pending` while the callback
+finalizes the proof, `unavailable` with a `reason`, or `frozen` with the
+verified proof. For example, `preexisting_work` means the watcher already
+had a batch queued or work pending for a file when it admitted the set.
+Count shared execution and background work once across the files. Do not
+use these shared timings as per-file measurements.
 
 The receipt of a committed single-file linked edit (`edit_file`, `write_file`,
 `edit_symbol`) closes its timing accounting on the same poll that first reads
@@ -1265,7 +1290,7 @@ A view is rarely complete all at once: source bytes are readable long before the
 | `required_capabilities` | array of names, or one comma-separated string | adds to whatever `require_complete` produced; the request fails if the view cannot serve them |
 | `optional_capabilities` | same shapes | annotates only — never fails a request |
 
-The schemas also publish three consistency controls on every view-aware tool: `require_exact` rejects substitution, `require_fresh` waits until the selected worktree reflects current filesystem state, and `wait_deadline` is the absolute RFC3339 deadline bounding that wait. A deadline without a wait requirement is rejected rather than ignored.
+The operation schemas returned by `capabilities(detail:"schema")` publish four consistency controls at the top level, inside `options`/`arguments`, and inside `view`: `require_exact` rejects substitution, `require_fresh` waits until the selected worktree reflects current filesystem state, `freshness_scope` selects the tier (`file`, `relations`, or `derived`), and `wait_deadline` is the absolute RFC3339 deadline bounding that wait. A deadline without a wait requirement is rejected rather than ignored. The compact `tools/list` schemas omit these controls to stay bounded; they are accepted on every call except `session(operation:"change")`.
 
 Selector and freshness behavior depends on whether the request needs source bytes or graph relationships:
 
@@ -1280,13 +1305,13 @@ Selector and freshness behavior depends on whether the request needs source byte
 | Supported source-only file read, including `read` operation `file` through an explicit dedicated worktree selector | With or without strict freshness | Proves the bytes it serves independently of graph publication. `freshness_scope:file` and `fresh:true` certify only those bytes; inspect `graph_freshness` before relying on relationships. |
 | File read with a nonempty `context.keep`, or explicit graph capability requirements | With strict freshness | Uses graph selection and freshness rules above; a dedicated checkout's unsupported graph request remains `capability_unavailable`. |
 
-For dedicated/base graph reads, remove `require_fresh` (and its `wait_deadline`) to read the indexed graph. Selecting `base` alone does not make that graph working-copy fresh. The same consistency controls are accepted inside a facade request's `options` object. Scope, checkout accessibility, catalog failures, and primary readiness are checked before disclosing an unsupported worktree capability.
+For dedicated/base graph reads, remove `require_fresh` (and its `wait_deadline`) to read the indexed graph. Selecting `base` alone does not make that graph working-copy fresh. The same consistency controls are accepted inside a facade request's `options` or `arguments` object and inside `view`. Scope, checkout accessibility, catalog failures, and primary readiness are checked before disclosing an unsupported worktree capability.
 
 For live source searches (`search.text` and lexical `search.symbols`), read `source_evidence.coverage` before treating zero matches as evidence of absence. `complete` means both admission walks agreed over a nonempty eligible scope and every searched file was independently verified (`corpus_complete:true`). `no_eligible_files` means nothing was searched; `excluded_by_policy` means the requested path spelling is excluded, **not** that the file exists. `limit_reached` is a verified checkout page cut by the result limit, with the limit fields and `count_is_exact:false`; it is not complete coverage. `partial` means the checkout scan or proof was interrupted (`partial_reason:"deadline_exceeded"`) or oversized text was skipped (`partial_reason:"oversized_file"`). A partial result sets `count_is_exact:false`, returns only a verified prefix of matches when there are hits, and **a partial zero never establishes absence**; `corpus_complete` is false in every partial case. `verified` means at least one checkout file was independently verified (not merely opened or read provisionally); `files_scanned` counts checkout text files actually searched, including empty text files but excluding binaries, oversized skips, interrupted files and verification-only reads. Separately granted files have their own `grant_evidence`: their rows are per-file verified, `files_scanned` is separate from the checkout count, and a deadline that stops grant work marks `grant_evidence.coverage:"partial"` with `partial_reason:"deadline_exceeded"` and `count_is_exact:false` instead of claiming unprocessed grants were verified or absent. `verified_per_file` covers the returned grant evidence, not unprocessed grants. If grant discovery is interrupted before eligibility is known, `partial_note` and `count_is_exact:false` report incomplete coverage without a `grant_evidence` claim.
 
 When a live source search exceeds its file or byte resource budget and falls back to indexed search, the fallback freshness wait uses the remaining original deadline, including the default deadline when none was explicitly supplied. It does not receive a new wait budget. A late fallback may therefore have little or no time left to wait for publication.
 
-Lexical `search.symbols` has no partial answer. Its default deadline covers reading the files; parsing the ones that may hold the name can take longer in a large repository. A `require_fresh` call ends both at its deadline, with an error.
+Lexical `search.symbols` reads every file in scope and parses the ones that may hold the name. Its default deadline covers the reading; parsing can take longer in a large repository. A deadline the caller asked for ends both. When the deadline passes, or the checkout exceeds the resource budget and has no index of its own yet, the search reads only the files in which the index knows the name and those with pending edits. This step has up to 5 seconds of its own, also after a `wait_deadline`. Its rows are current declarations of the checkout, but the answer is `partial`, with `partial_reason:"deadline_exceeded"` or `"resource_budget"`. For the next 30 seconds, searches of that checkout under the default deadline go straight to this step; a narrower `path` or a later `wait_deadline` still searches every file. A call that sets both `require_fresh` and `require_exact` gets an error instead of a partial answer.
 
 `search.files` searches indexed names and authorized file grants, not the filesystem. On a miss, `coverage:no_indexed_files` means no file names were available in scope. `query_path_excluded_by_policy:true` qualifies the literal repository-relative spelling of a name query, not all possible substring matches. Neither field proves a file exists or is missing on disk.
 
