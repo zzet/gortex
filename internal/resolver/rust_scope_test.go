@@ -343,3 +343,19 @@ func TestRustScope_QualifiedTraitPathBindsTraitMethod(t *testing.T) {
 	require.NotContains(t, targets, "src/text.rs::go")
 	require.Contains(t, targets, "src/a.rs::A.go")
 }
+
+// TestRustScope_QualifiedTraitPathBindsImplMethod: `<Meters as Display>::fmt`
+// with a concrete type binds to that type's impl method, not to a free fmt.
+func TestRustScope_QualifiedTraitPathBindsImplMethod(t *testing.T) {
+	g := buildRustGraph(t, map[string]string{
+		"src/lib.rs":    "pub mod text;\npub mod meters;\n",
+		"src/text.rs":   "pub fn fmt() {}\n",
+		"src/meters.rs": "use std::fmt::Display;\n\npub struct Meters(pub f64);\n\nimpl Display for Meters {\n    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {\n        Ok(())\n    }\n}\n\npub fn show(m: Meters, f: &mut std::fmt::Formatter) {\n    <Meters as Display>::fmt(&m, f);\n}\n",
+	})
+
+	ResolveRustScopeCalls(g)
+
+	targets := callTargetsFromRust(g, "src/meters.rs::show")
+	require.NotContains(t, targets, "src/text.rs::fmt")
+	require.Contains(t, targets, "src/meters.rs::Meters.fmt")
+}
