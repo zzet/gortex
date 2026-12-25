@@ -369,15 +369,18 @@ func otherGoForm(e *graph.Edge, target *graph.Node) bool {
 
 // otherGoPackage reports a pending Go reference that is not the call a bound
 // link was written as. The resolver notes the import path and the name of a
-// call like errs.Error() on its link. Neither err.Error() nor errs.Error() of
-// another import means that link's target.
+// call like errs.Error() on its link. Neither err.Error(), Error() nor the
+// errs.Error() of another import means that link's target.
 func otherGoPackage(e *graph.Edge, bound map[string]any) bool {
 	spec := stringMeta(bound, "go_selector")
 	if spec == "" {
 		spec = stringMeta(bound, "go_import")
 	}
 	name := graph.UnresolvedName(e.To)
-	return spec != "" && (strings.HasPrefix(name, "*.") || strings.HasPrefix(name, "extern::")) && name != "extern::"+spec
+	if e.Kind != graph.EdgeCalls && !strings.HasPrefix(name, "*.") && !strings.HasPrefix(name, "extern::") {
+		return false // the use of a type never names its package
+	}
+	return spec != "" && name != "extern::"+spec
 }
 
 // applyReuseVal points a pending edge at a captured resolution.

@@ -113,12 +113,14 @@ func TestSavesKeepMembersApartFromBareNames(t *testing.T) {
 }
 
 // A function may call errs.Error() next to err.Error(). Saves keep the two
-// apart, on one line as well, and when the package call goes or gets another
-// import. A right link that the Go check confirmed stays confirmed, also for a
-// package that has another name than its folder.
+// apart, on one line as well, and when the package call goes, gets another
+// import or becomes a call of the own package. A right link that the Go check
+// confirmed stays confirmed, also for a package that has another name than its
+// folder, and for a type, which is written without its package.
 func TestSavesKeepPackageCallsApartFromMembers(t *testing.T) {
 	const (
 		mail = "repo/go-mail/mail.go::Send"
+		kind = "repo/other/other.go::Kind"
 		use  = `package use
 
 import (
@@ -141,6 +143,8 @@ func Other(err error) error { return errs.Error(3, err) }
 
 func Mail() { mail.Send() }
 
+func Typed() any { return other.Kind{} }
+
 func Value() { run(errs.Error) }
 
 func run(f func(int, error) error) {}
@@ -151,8 +155,9 @@ func show(s string) error { return nil }
 	)
 	files := map[string]string{
 		"go.mod": "module example.test/use\n\ngo 1.24\n", "use.go": use, "gone.go": gone,
+		"own.go":          "package use\n\nfunc Error(code int, err error) error { return err }\n",
 		"errs/errs.go":    "package errs\n\nfunc Error(code int, err error) error { return err }\n",
-		"other/other.go":  "package other\n\nfunc Error(code int, err error) error { return err }\n",
+		"other/other.go":  "package other\n\ntype Kind struct{}\n\nfunc Error(code int, err error) error { return err }\n",
 		"go-mail/mail.go": "package mail\n\nfunc Send() {}\n",
 	}
 	saves := []struct{ name, file, old, new string }{
@@ -161,14 +166,15 @@ func show(s string) error { return nil }
 		{"line in the body", "use.go", "error {\n\tshow(", "error {\n\tshow(\"\")\n\tshow("},
 		{"package call gone", "use.go", "return errs.Error(1, err)", "return nil"},
 		{"call of another package", "use.go", "errs.Error(3", "other.Error(3"},
+		{"call of the own package", "use.go", "other.Error(3", "Error(3"},
 		{"another import under the name", "use.go", `errs "example.test/use/errs"`, `errs "example.test/use/other"`},
 		{"comment in the other file", "gone.go", "\nfunc", "\n// note\nfunc"},
 		{"package call and import gone", "gone.go", "import \"example.test/use/errs\"\n\n// note\nfunc Gone(err error) string {\n\t_ = errs.Error(1, err)\n", "func Gone(err error) string {\n"},
 	}
 	calls := func(r *linkRepo) (out []string) {
 		for _, e := range r.edges() {
-			for _, from := range []string{"Use", "Line", "Other", "Value"} {
-				if strings.HasPrefix(e, "repo/use.go::"+from+" -calls-> ") || strings.HasPrefix(e, "repo/use.go::"+from+" -references-> ") {
+			for _, from := range []string{"Use -calls", "Line -calls", "Other -calls", "Value -references", "Typed -instantiates"} {
+				if strings.HasPrefix(e, "repo/use.go::"+from+"-> ") {
 					out = append(out, e)
 				}
 			}
@@ -202,19 +208,24 @@ func show(s string) error { return nil }
 					semantic.ConfirmEdge(e, "go-types")
 					confirmed = append(confirmed, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 				}
+				if e.From == "repo/use.go::Typed" && e.To == kind {
+					semantic.ConfirmEdge(e, "go-types")
+					e.Meta["go_selector"] = "example.test/use/other::Kind"
+					confirmed = append(confirmed, graph.EdgeReindex{Edge: e, OldTo: oldTo})
+				}
 			}
-			require.Len(t, confirmed, 6)
+			require.Len(t, confirmed, 7)
 			r.store.ReindexEdges(confirmed)
 			requireConfirmed := func(from, to, selector string) {
 				t.Helper()
 				for _, e := range r.store.GetOutEdges(from) {
-					if e.Kind == graph.EdgeCalls && e.To == to {
+					if e.To == to {
 						require.Equal(t, graph.OriginLSPResolved, e.Origin)
 						require.Equal(t, selector, stringMeta(e.Meta, "go_selector"))
 						return
 					}
 				}
-				t.Fatalf("%s does not call %s", from, to)
+				t.Fatalf("%s has no link to %s", from, to)
 			}
 			for i, s := range saves {
 				require.Contains(t, r.files[s.file], s.old, s.name)
@@ -226,13 +237,14 @@ func show(s string) error { return nil }
 				}
 				require.Equal(t, want[s.name], calls(r), s.name)
 				requireConfirmed("repo/use.go::Mail", mail, "")
+				requireConfirmed("repo/use.go::Typed", kind, "example.test/use/other::Kind")
 				if i < 3 {
 					requireConfirmed("repo/use.go::Use", "repo/errs/errs.go::Error", "example.test/use/errs::Error")
 				}
 			}
 			r.requireEdge("repo/use.go::Use -calls-> unresolved::*.Error")
 			r.requireEdge("repo/use.go::Line -calls-> unresolved::*.Error")
-			r.requireEdge("repo/use.go::Other -calls-> repo/other/other.go::Error")
+			r.requireEdge("repo/use.go::Other -calls-> repo/own.go::Error")
 			r.requireEdge("repo/gone.go::Gone -calls-> unresolved::*.Error")
 		})
 	}
