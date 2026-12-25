@@ -81,12 +81,13 @@ type ContextVectorChannelOnly interface {
 }
 
 // ContextViewBatchSearcherBackend searches several pinned view backends in one
-// request. Results are position-aligned with peers. handled=false means the
-// peer set is unsupported or spans backend families; cancellation and runtime
-// failure are authoritative handled=true empty answers and must not trigger a
-// sequential retry.
+// request. A non-empty repoAllow narrows every generation to those
+// repositories. Results are position-aligned with peers. handled=false means
+// the peer set is unsupported or spans backend families; cancellation and
+// runtime failure are authoritative handled=true empty answers and must not
+// trigger a sequential retry.
 type ContextViewBatchSearcherBackend interface {
-	SearchViewBatchContext(ctx context.Context, query string, peers []Backend, limit int) (results [][]SearchResult, handled bool)
+	SearchViewBatchContext(ctx context.Context, query string, repoAllow []string, peers []Backend, limit int) (results [][]SearchResult, handled bool)
 }
 
 type contextSymbolSearcher interface {
@@ -141,8 +142,8 @@ func emptyViewBatch(peers []Backend) [][]SearchResult {
 // issues one Store batch, and maps each generation back to its peer position.
 // Duplicate generations receive independent slices so later composition or
 // refill cannot mutate another position through shared storage.
-func (b *SymbolSearcherBackend) SearchViewBatchContext(ctx context.Context, query string, peers []Backend, limit int) ([][]SearchResult, bool) {
-	results, handled, err := b.SearchViewBatchContextErr(ctx, query, nil, peers, limit)
+func (b *SymbolSearcherBackend) SearchViewBatchContext(ctx context.Context, query string, repoAllow []string, peers []Backend, limit int) ([][]SearchResult, bool) {
+	results, handled, err := b.SearchViewBatchContextErr(ctx, query, repoAllow, peers, limit)
 	if err != nil {
 		return emptyViewBatch(peers), handled
 	}
@@ -675,6 +676,7 @@ var (
 	_ ContextSymbolBundleSearcherBackend       = (*SymbolSearcherBackend)(nil)
 	_ ScopedContextSymbolBundleSearcherBackend = (*SymbolSearcherBackend)(nil)
 	_ ContextViewBatchSearcherBackend          = (*SymbolSearcherBackend)(nil)
+	_ ContextViewBatchSearchErrorBackend       = (*SymbolSearcherBackend)(nil)
 	_ ContextBackend                           = (*HybridBackend)(nil)
 	_ ContextChannelSearcher                   = (*HybridBackend)(nil)
 	_ ContextTimedChannelSearcher              = (*HybridBackend)(nil)
