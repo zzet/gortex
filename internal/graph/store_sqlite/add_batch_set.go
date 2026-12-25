@@ -69,7 +69,9 @@ entry_point=excluded.entry_point, entry_point_kind=excluded.entry_point_kind, me
 search_signature=excluded.search_signature, search_qual_name=excluded.search_qual_name,
 search_doc=excluded.search_doc, search_metadata_suppressed=excluded.search_metadata_suppressed,
 section_text=excluded.section_text
-WHERE nodes.kind IS NOT excluded.kind OR nodes.name IS NOT excluded.name OR
+WHERE NOT (excluded.kind = 'type' AND nodes.kind = 'type' AND instr(excluded.id, 'annotation::') > 0 AND
+      nodes.file_path <> '' AND excluded.file_path <> '' AND nodes.file_path < excluded.file_path) AND (
+      nodes.kind IS NOT excluded.kind OR nodes.name IS NOT excluded.name OR
       nodes.qual_name IS NOT excluded.qual_name OR nodes.file_path IS NOT excluded.file_path OR
       nodes.start_line IS NOT excluded.start_line OR nodes.end_line IS NOT excluded.end_line OR
       nodes.start_column IS NOT excluded.start_column OR nodes.end_column IS NOT excluded.end_column OR
@@ -90,7 +92,7 @@ WHERE nodes.kind IS NOT excluded.kind OR nodes.name IS NOT excluded.name OR
       nodes.search_doc IS NOT excluded.search_doc OR
       nodes.search_metadata_suppressed IS NOT excluded.search_metadata_suppressed OR
       nodes.section_text IS NOT excluded.section_text OR
-      nodes.meta IS NOT excluded.meta`
+      nodes.meta IS NOT excluded.meta)`
 
 type sqliteAddBatchStats struct {
 	targetNodeChanged      bool
