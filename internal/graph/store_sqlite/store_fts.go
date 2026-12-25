@@ -743,10 +743,11 @@ func (s *Store) searchSymbolsPathScopedContext(ctx context.Context, query string
 // SearchSymbolsFullTextContext runs the full-text tier of SearchSymbols alone,
 // skipping the exact-name short circuit. A caller composing several corpora
 // uses it to ask what a corpus would have answered for a query whose exact
-// symbol another corpus hides.
-func (s *Store) SearchSymbolsFullTextContext(ctx context.Context, query string, limit int) ([]graph.SymbolHit, error) {
+// symbol another corpus hides. When repoAllow is non-empty, only symbols in
+// those repositories (plus unowned symbols) are returned.
+func (s *Store) SearchSymbolsFullTextContext(ctx context.Context, query string, repoAllow []string, limit int) ([]graph.SymbolHit, error) {
 	hits, err := retrySymbolSchemaRead(ctx, func() ([]graph.SymbolHit, error) {
-		return s.searchSymbolsPathScopedTier(ctx, query, nil, nil, limit, false)
+		return s.searchSymbolsPathScopedTier(ctx, query, repoAllow, nil, limit, false)
 	})
 	if err != nil {
 		return nil, s.symbolSearchReadError(ctx, err)

@@ -296,27 +296,131 @@ func TestLayeredViewSearchKeepsScopedHitsBesideAnotherRepositorysExactName(t *te
 	}
 }
 
-// A commit that deletes a symbol whose name is the query leaves no exact
-// answer in the composed tree. The base store still short circuits on the
-// deleted exact symbol, and the generation's mask hides that hit; the view
-// must fall through to the full-text tier and answer as a fresh index does.
+// A commit that deletes or renames away every symbol whose name is the query
+// leaves no exact answer in the composed tree. The base (or an earlier layer)
+// still short circuits on the masked exact symbol, so the view must fall
+// through to the full-text tier and answer as a fresh index does. When at
+// least one exact hit survives, the exact-name tier stays.
 func TestLayeredViewSearchFallsThroughToFullTextWhenADeletedExactNameIsMasked(t *testing.T) {
-	base := append(slices.Clone(layeredBase), layeredSymbol{"repo/k2.go", "config_loader", "config loader", 3})
-	base = append(base, layeredFiller()...)
-	commits := []layeredCommit{{deleted: []string{"repo/k.go", "repo/k2.go"}}}
-	view := newLayeredViewEngine(t, base, commits)
-	fresh := newFreshEngine(t, layeredFinalTree(base, commits))
+	cases := []struct {
+		name      string
+		base      []layeredSymbol
+		commits   []layeredCommit
+		query     string
+		limit     int
+		wantExact bool
+	}{
+		{
+			name:    "deleted exact name",
+			base:    append(slices.Clone(layeredBase), layeredSymbol{"repo/k2.go", "config_loader", "config loader", 3}),
+			commits: []layeredCommit{{deleted: []string{"repo/k.go", "repo/k2.go"}}},
+			query:   "config_loader",
+			limit:   20,
+		},
+		{
+			name: "renamed sole exact name merges base and layer full-text hits",
+			base: slices.Clone(layeredBase),
+			commits: []layeredCommit{{
+				symbols: []layeredSymbol{
+					{"repo/k_renamed.go", "ConfigSettings", "config settings", 3},
+				},
+				deleted: []string{"repo/k.go"},
+			}},
+			query: "Config",
+			limit: 20,
+		},
+		{
+			name: "partial masking keeps exact-name tier",
+			base: append(slices.Clone(layeredBase), layeredSymbol{"repo/k2.go", "Config", "config", 3}),
+			commits: []layeredCommit{{
+				deleted: []string{"repo/k.go"},
+			}},
+			query:     "Config",
+			limit:     20,
+			wantExact: true,
+		},
+		{
+			name: "exact name added then deleted switches layer to full-text and refills",
+			base: []layeredSymbol{
+				{"repo/a.go", "WidgetAlpha", "widget alpha", 3},
+				{"repo/b.go", "WidgetBeta", "widget beta", 3},
+			},
+			commits: []layeredCommit{
+				{symbols: []layeredSymbol{
+					{"repo/w.go", "Widget", "widget", 3},
+					{"repo/w1.go", "WidgetOne", "widget one", 3},
+					{"repo/w2.go", "WidgetTwo", "widget two", 3},
+				}},
+				{deleted: []string{"repo/w.go", "repo/w1.go"}},
+			},
+			query: "Widget",
+			limit: 2,
+		},
+		{
+			name: "base whose first full-text page is masked refills after fallthrough",
+			base: []layeredSymbol{
+				{"repo/k.go", "Config", "config", 3},
+				{"repo/m1.go", "ConfigOne", "config", 3},
+				{"repo/m2.go", "ConfigTwo", "config", 3},
+				{"repo/v1.go", "ConfigVisibleOne", "config visible", 3},
+				{"repo/v2.go", "ConfigVisibleTwo", "config visible", 3},
+			},
+			commits: []layeredCommit{{
+				deleted: []string{"repo/k.go", "repo/m1.go", "repo/m2.go"},
+			}},
+			query: "Config",
+			limit: 2,
+		},
+	}
 
-	want := searchNodeIDs(fresh, "config_loader", 20)
-	if len(want) == 0 {
-		t.Fatalf("the fresh index answered nothing for the masked exact query")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := append(slices.Clone(tc.base), layeredFiller()...)
+			view := newLayeredViewEngine(t, base, tc.commits)
+			fresh := newFreshEngine(t, layeredFinalTree(base, tc.commits))
+
+			want := searchNodeIDs(fresh, tc.query, tc.limit)
+			if len(want) == 0 {
+				t.Fatalf("the fresh index answered nothing for %q", tc.query)
+			}
+			if got := searchNodeIDs(view, tc.query, tc.limit); !slices.Equal(got, want) {
+				t.Fatalf("view symbol hits = %v, want the fresh index's %v", got, want)
+			}
+			wantCands := candidateLanes(fresh, tc.query, tc.limit, QueryOptions{})
+			gotCands := candidateLanes(view, tc.query, tc.limit, QueryOptions{})
+			if !slices.Equal(gotCands, wantCands) {
+				t.Fatalf("view candidates = %v, want the fresh index's %v", gotCands, wantCands)
+			}
+			if tc.wantExact && (len(gotCands) == 0 || !strings.HasSuffix(gotCands[0], "@text") || len(gotCands) != len(wantCands)) {
+				t.Fatalf("expected surviving exact hit only, got %v", gotCands)
+			}
+		})
 	}
-	if got := searchNodeIDs(view, "config_loader", 20); !slices.Equal(got, want) {
-		t.Fatalf("view symbol hits = %v, want the fresh index's %v", got, want)
+}
+
+func TestFullTextTierRespectsRepoAllow(t *testing.T) {
+	store := openLayeredStore(t, "scoped_ft.sqlite")
+	layeredIndex(t, store, []layeredSymbol{
+		{"alpha/a1.go", "Widget", "widget", 3},
+		{"alpha/a2.go", "WidgetAlpha", "widget alpha", 3},
+		{"beta/b1.go", "WidgetBeta", "widget beta", 3},
+		{"beta/b2.go", "BetaWidget", "beta widget", 3},
+	})
+	backend := search.NewSwappable(search.NewHybrid(search.NewSymbolSearcherBackend(store), search.NewVector(8), nil))
+	results, handled, err := backend.SearchFullTextContextErr(context.Background(), "Widget", []string{"beta"}, 10)
+	if err != nil {
+		t.Fatalf("SearchFullTextContextErr: %v", err)
 	}
-	wantCands := candidateLanes(fresh, "config_loader", 20, QueryOptions{})
-	if got := candidateLanes(view, "config_loader", 20, QueryOptions{}); !slices.Equal(got, wantCands) {
-		t.Fatalf("view candidates = %v, want the fresh index's %v", got, wantCands)
+	if !handled {
+		t.Fatalf("expected full-text tier to be handled")
+	}
+	if len(results) == 0 {
+		t.Fatalf("expected scoped full-text hits for beta")
+	}
+	for _, r := range results {
+		if !strings.HasPrefix(r.ID, "beta/") {
+			t.Fatalf("out-of-scope hit leaked into repo-scoped full-text tier: %s", r.ID)
+		}
 	}
 }
 
