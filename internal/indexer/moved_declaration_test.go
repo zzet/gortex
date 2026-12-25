@@ -90,6 +90,22 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		{"to another crate, exported from the old one", files{"one/Cargo.toml": toml, "one/src/lib.rs": conf, "core/Cargo.toml": cargo("core"), "core/src/lib.rs": rsNone, "two/src/lib.rs": "pub mod user;\n", "two/src/user.rs": useOne},
 			[]files{{"one/src/lib.rs": "pub use core::Config;\n", "core/src/lib.rs": conf}},
 			[]string{"3 core/src/lib.rs::Config.load, 4 core/src/lib.rs::Config.new, 5 core/src/lib.rs::Config.new, 5 open"}},
+		// The name of a crate is in its manifest and can be another one than that of its folder.
+		{"to a new crate with a longer name than its folder", files{"app/Cargo.toml": cargo("app"), "app/src/lib.rs": "pub mod config;\npub mod user;\npub use config::Config;\n", "app/src/config.rs": conf, "app/src/user.rs": use("crate")},
+			[]files{{"app/src/config.rs": "pub use my_settings::Config;\n", "crates/settings/Cargo.toml": cargo("my-settings"), "crates/settings/src/lib.rs": conf}},
+			[]string{"3 crates/settings/src/lib.rs::Config.load, 4 crates/settings/src/lib.rs::Config.new, 5 crates/settings/src/lib.rs::Config.new, 6 crates/settings/src/lib.rs::Config.load, 6 crates/settings/src/lib.rs::Config.new"}},
+		{"to a crate that gets its longer name in the same save", files{"app/Cargo.toml": cargo("app"), "app/src/lib.rs": "pub mod config;\npub mod user;\npub use config::Config;\n", "app/src/config.rs": conf, "app/src/user.rs": use("crate"), "crates/settings/Cargo.toml": cargo("settings"), "crates/settings/src/lib.rs": rsNone},
+			[]files{{"app/src/config.rs": "pub use my_settings::Config;\n", "crates/settings/Cargo.toml": cargo("my-settings"), "crates/settings/src/lib.rs": conf}},
+			[]string{"3 crates/settings/src/lib.rs::Config.load, 4 crates/settings/src/lib.rs::Config.new, 5 crates/settings/src/lib.rs::Config.new, 6 crates/settings/src/lib.rs::Config.load, 6 crates/settings/src/lib.rs::Config.new"}},
+		{"to a crate whose name has nothing of its folder", files{"app/Cargo.toml": cargo("app"), "app/src/lib.rs": "pub mod config;\npub mod user;\npub use config::Config;\n", "app/src/config.rs": conf, "app/src/user.rs": use("crate"), "crates/settings/Cargo.toml": cargo("options"), "crates/settings/src/lib.rs": rsNone},
+			[]files{{"app/src/config.rs": "pub use options::Config;\n", "crates/settings/src/lib.rs": conf}},
+			[]string{"3 crates/settings/src/lib.rs::Config.load, 4 crates/settings/src/lib.rs::Config.new, 5 crates/settings/src/lib.rs::Config.new, 6 crates/settings/src/lib.rs::Config.load, 6 crates/settings/src/lib.rs::Config.new"}},
+		{"to one of two crates that the name fits", files{"app/Cargo.toml": cargo("app"), "app/src/lib.rs": "pub mod config;\npub mod user;\npub use config::Config;\n", "app/src/config.rs": conf, "app/src/user.rs": use("crate"), "old/settings/src/lib.rs": rsNone},
+			[]files{{"app/src/config.rs": "pub use my_settings::Config;\n", "crates/settings/src/lib.rs": conf, "old/settings/src/lib.rs": twin}},
+			[]string{"3 open, 4 open, 5 open, 6 open, 6 open"}},
+		{"the other one of two goes, in a crate with a longer name than its folder", files{"crates/one/Cargo.toml": cargo("my-one"), "crates/one/src/lib.rs": "pub mod a;\npub mod b;\n", "crates/one/src/a.rs": conf, "crates/one/src/b.rs": twin, "two/Cargo.toml": cargo("two"), "two/src/lib.rs": "pub mod user;\n", "two/src/user.rs": use("my_one::a")},
+			[]files{{"crates/one/src/b.rs": rsNone}},
+			[]string{"3 crates/one/src/a.rs::Config.load, 4 crates/one/src/a.rs::Config.new, 5 crates/one/src/a.rs::Config.new, 6 crates/one/src/a.rs::Config.new, 6 open"}},
 		{"another name and a new method, exported under the old name", files{"src/lib.rs": "pub mod a;\npub mod user;\npub use a::Config;\n", "src/a.rs": conf, "src/user.rs": use("crate")},
 			[]files{{"src/a.rs": strings.ReplaceAll(conf, "Config", "Settings") + "impl Settings {\n    pub fn more(&self) {}\n}\n", "src/lib.rs": "pub mod a;\npub mod user;\npub use a::Settings as Config;\n"}},
 			// A new index leaves the calls open that name such a type in their path.
@@ -165,7 +181,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 			for i := range 6 {
 				tree[fmt.Sprintf("app/src/pad%d.rs", i)] = fmt.Sprintf("pub fn pad%d() {}\n", i)
 			}
-			w := newStartWorkspace(t, tree, languages.NewRustExtractor(), languages.NewPythonExtractor(), languages.NewGoExtractor())
+			w := newStartWorkspace(t, tree, languages.NewRustExtractor(), languages.NewPythonExtractor(), languages.NewGoExtractor(), languages.NewTOMLExtractor())
 			links := func() string {
 				var out []string
 				for e := range w.store.EdgesByKind(graph.EdgeCalls) {
