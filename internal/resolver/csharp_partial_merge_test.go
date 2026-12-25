@@ -18,11 +18,12 @@ func hasOutEdge(edges []*graph.Edge, kind graph.EdgeKind, to string) bool {
 	return false
 }
 
+// csharpType is a type declared `partial` at the top level of ns.
 func csharpType(id, name, ns, file string) *graph.Node {
 	return &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
 		FilePath: file, Language: "csharp",
-		Meta: map[string]any{"scope_ns": ns},
+		Meta: map[string]any{"scope_ns": ns, graph.MetaPartialIdentity: ns + "||0"},
 	}
 }
 
@@ -110,7 +111,7 @@ func TestMergeCSharpPartialTypes_ThreeFragmentsAndIncomingRef(t *testing.T) {
 }
 
 // TestMergeCSharpPartialTypes_DifferentNamespacesNotMerged is the
-// reason the key is (namespace, name) and not bare name: two same-named
+// reason the key is not the bare name: two same-named
 // types in different namespaces are distinct and must NOT be fused.
 func TestMergeCSharpPartialTypes_DifferentNamespacesNotMerged(t *testing.T) {
 	g := graph.New()
@@ -130,6 +131,42 @@ func TestMergeCSharpPartialTypes_DifferentNamespacesNotMerged(t *testing.T) {
 	assert.Nil(t, g.GetNode("A.cs::Foo").Meta["partial"], "a non-collided type must not be flagged partial")
 }
 
+// TestMergeCSharpPartialTypes_OtherTypesNotMerged: a shared namespace and
+// name don't make two declarations one type. They must both be declared
+// `partial` (only those carry an identity) and have the same enclosing types
+// and number of type parameters.
+func TestMergeCSharpPartialTypes_OtherTypesNotMerged(t *testing.T) {
+	for _, tc := range []struct{ name, a, b string }{
+		{"neither is partial", "", ""},
+		{"only the first is partial", "App||0", ""},
+		{"only the second is partial", "", "App||0"},
+		{"different enclosing types", "App|One|0", "App|Two|0"},
+		{"different type parameters", "App||0", "App||1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			for file, identity := range map[string]string{"A.cs": tc.a, "B.cs": tc.b} {
+				n := csharpType(file+"::Foo", "Foo", "App", file)
+				n.Meta[graph.MetaPartialIdentity] = identity
+				g.AddNode(n)
+			}
+			g.AddNode(&graph.Node{ID: "B.cs::Foo.M", Kind: graph.KindMethod, Name: "M", FilePath: "B.cs", Language: "csharp"})
+			memberB := &graph.Edge{From: "B.cs::Foo.M", To: "B.cs::Foo", Kind: graph.EdgeMemberOf, FilePath: "B.cs", Line: 1}
+			g.AddEdge(memberB)
+
+			r := New(g)
+			r.mergeCSharpPartialTypes()
+			for _, file := range []string{"A.cs", "B.cs"} {
+				r.mergeCSharpPartialTypesForFiles(map[string][]*graph.Node{file: g.GetFileNodes(file)})
+			}
+
+			assert.Equal(t, "B.cs::Foo", memberB.To)
+			assert.Nil(t, g.GetNode("A.cs::Foo").Meta["partial"])
+			assert.Nil(t, g.GetNode("B.cs::Foo").Meta["partial_merged_into"])
+		})
+	}
+}
+
 // TestMergeCSharpPartialTypes_InterfacesNotMerged: the v1 merge is scoped
 // to class/struct/record. Partial INTERFACES are out of scope — InferImplements
 // reads interface method sets from Meta["methods"] (not member edges), which the
@@ -137,8 +174,8 @@ func TestMergeCSharpPartialTypes_DifferentNamespacesNotMerged(t *testing.T) {
 // satisfaction. Fragments must be left untouched.
 func TestMergeCSharpPartialTypes_InterfacesNotMerged(t *testing.T) {
 	g := graph.New()
-	g.AddNode(&graph.Node{ID: "A.cs::IFoo", Kind: graph.KindInterface, Name: "IFoo", FilePath: "A.cs", Language: "csharp", Meta: map[string]any{"scope_ns": "App"}})
-	g.AddNode(&graph.Node{ID: "B.cs::IFoo", Kind: graph.KindInterface, Name: "IFoo", FilePath: "B.cs", Language: "csharp", Meta: map[string]any{"scope_ns": "App"}})
+	g.AddNode(&graph.Node{ID: "A.cs::IFoo", Kind: graph.KindInterface, Name: "IFoo", FilePath: "A.cs", Language: "csharp", Meta: map[string]any{"scope_ns": "App", graph.MetaPartialIdentity: "App||0"}})
+	g.AddNode(&graph.Node{ID: "B.cs::IFoo", Kind: graph.KindInterface, Name: "IFoo", FilePath: "B.cs", Language: "csharp", Meta: map[string]any{"scope_ns": "App", graph.MetaPartialIdentity: "App||0"}})
 	g.AddNode(&graph.Node{ID: "B.cs::IFoo.M", Kind: graph.KindMethod, Name: "M", FilePath: "B.cs", Language: "csharp"})
 	memberB := &graph.Edge{From: "B.cs::IFoo.M", To: "B.cs::IFoo", Kind: graph.EdgeMemberOf, FilePath: "B.cs", Line: 1}
 	g.AddEdge(memberB)

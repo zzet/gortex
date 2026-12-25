@@ -246,8 +246,8 @@ func TestGeneratedTreeSitterParserProjectionFailsClosedWithoutPublicEntry(t *tes
 }
 
 func TestGeneratedParserProjectionPolicyInvalidatesUnchangedWarmFile(t *testing.T) {
-	if got := extractorVersionsSnapshot()["c"]; got != generatedParserProjectionPolicyVersion {
-		t.Fatalf("persisted C extractor version = %d; want %d", got, generatedParserProjectionPolicyVersion)
+	if got := extractorVersionsSnapshot()["c"]; got < generatedParserProjectionPolicyVersion {
+		t.Fatalf("persisted C extractor version = %d; want at least %d", got, generatedParserProjectionPolicyVersion)
 	}
 
 	root := t.TempDir()

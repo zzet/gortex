@@ -44,18 +44,20 @@ type pyValue struct {
 	typ     *sitter.Node // written annotation
 	value   *sitter.Node // assigned expression
 	builtin string       // type the syntax fixes: *args, **kwargs
+	class   bool         // a class definition
 }
 
-// pyScopes tells the scope each call of a file runs in.
+// pyScopes tells the scope each call and decorator of a file runs in.
 type pyScopes struct {
-	module *pyScope
-	calls  map[uintptr]*pyScope // by node ID
+	module  *pyScope
+	calls   map[uintptr]*pyScope // by node ID
+	classes map[string]int       // class definitions per name, nested ones too
 }
 
 func buildPyScopes(root *sitter.Node, src []byte) *pyScopes {
-	scopes := &pyScopes{module: newPyScope(nil, pyFunctionScope), calls: map[uintptr]*pyScope{}}
+	scopes := &pyScopes{module: newPyScope(nil, pyFunctionScope), calls: map[uintptr]*pyScope{}, classes: map[string]int{}}
 	if root != nil {
-		(&pyScopeWalk{src: src, calls: scopes.calls}).children(root, scopes.module)
+		(&pyScopeWalk{src: src, calls: scopes.calls, classes: scopes.classes}).children(root, scopes.module)
 	}
 	return scopes
 }
@@ -67,6 +69,15 @@ func (p *pyScopes) of(call *sitter.Node) *pyScope {
 		return s
 	}
 	return p.module
+}
+
+// isModuleClass reports whether name, where scope s runs, can only be a class
+// that the module defines. Method IDs don't tell a nested class from it, so a
+// second class of that name anywhere in the file makes the answer no.
+func (p *pyScopes) isModuleClass(s *pyScope, name string) bool {
+	n := s.lookup(name)
+	return n != nil && n == p.module.names[name] && n.importPath == "" && !n.relative &&
+		len(n.values) == 1 && n.values[0].class && p.classes[name] == 1
 }
 
 func newPyScope(parent *pyScope, kind pyScopeKind) *pyScope {
@@ -129,8 +140,9 @@ func (s *pyScope) bind(name string, v pyValue) {
 }
 
 type pyScopeWalk struct {
-	src   []byte
-	calls map[uintptr]*pyScope
+	src     []byte
+	calls   map[uintptr]*pyScope
+	classes map[string]int
 }
 
 func (w *pyScopeWalk) children(n *sitter.Node, s *pyScope) {
@@ -144,10 +156,11 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 		return
 	}
 	switch n.Type() {
-	case "call":
+	case "call", "decorator":
 		w.calls[n.Id()] = s
 	case "function_definition":
 		w.targets(n.ChildByFieldName("name"), s, pyValue{})
+		s = w.typeParams(n, s)
 		inner := newPyScope(s, pyFunctionScope)
 		w.params(n.ChildByFieldName("parameters"), s, inner)
 		w.visit(n.ChildByFieldName("return_type"), s)
@@ -159,7 +172,11 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 		w.visit(n.ChildByFieldName("body"), inner)
 		return
 	case "class_definition":
-		w.targets(n.ChildByFieldName("name"), s, pyValue{})
+		if name := n.ChildByFieldName("name"); name != nil {
+			w.classes[name.Content(w.src)]++
+			w.targets(name, s, pyValue{class: true})
+		}
+		s = w.typeParams(n, s)
 		w.visit(n.ChildByFieldName("superclasses"), s)
 		w.visit(n.ChildByFieldName("body"), newPyScope(s, pyClassScope))
 		return
@@ -191,6 +208,9 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 				s.bind(name, pyValue{})
 			}
 		}
+	case "type_alias_statement":
+		// `type A[T] = ...` binds A here; its parameters are types only.
+		w.firstName(n.ChildByFieldName("left"), s)
 	case "global_statement", "nonlocal_statement":
 		w.declareOuter(n, s)
 		return
@@ -199,6 +219,37 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 		return
 	}
 	w.children(n, s)
+}
+
+// typeParams returns the scope that holds the type parameters of a function or
+// class (`def f[T]`), s if it has none.
+func (w *pyScopeWalk) typeParams(def *sitter.Node, s *pyScope) *pyScope {
+	params := def.ChildByFieldName("type_parameters")
+	if params == nil {
+		return s
+	}
+	inner := newPyScope(s, pyFunctionScope)
+	for i, nc := 0, int(params.NamedChildCount()); i < nc; i++ {
+		w.firstName(params.NamedChild(i), inner)
+	}
+	return inner
+}
+
+// firstName binds the first identifier of a subtree.
+func (w *pyScopeWalk) firstName(n *sitter.Node, s *pyScope) bool {
+	if n == nil {
+		return false
+	}
+	if n.Type() == "identifier" {
+		s.bind(n.Content(w.src), pyValue{})
+		return true
+	}
+	for i, nc := 0, int(n.NamedChildCount()); i < nc; i++ {
+		if w.firstName(n.NamedChild(i), s) {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *pyScopeWalk) comprehension(n *sitter.Node, s *pyScope) {

@@ -505,7 +505,7 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 			if n.Language == "java" {
 				overridden := false
 				for _, e := range outEdges {
-					if e.Kind == graph.EdgeAnnotated && e.To == javaOverrideAnnoID {
+					if e.Kind == graph.EdgeAnnotated && isJavaOverrideAnno(e.To) {
 						overridden = true
 						break
 					}
@@ -513,6 +513,15 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 				if overridden {
 					continue
 				}
+			}
+
+			// Python: a @property getter, setter or deleter (and a
+			// cached_property) runs on attribute access — `obj.size`,
+			// `obj.size = 3`, `del obj.size` — which the graph does not
+			// record as a use. Like a field, it is reported only with
+			// IncludeFields.
+			if n.Language == "python" && !opt.IncludeFields && isPythonPropertyAccessor(n, outEdges) {
+				continue
 			}
 
 			// Fallback: well-known standard-library interface methods.
@@ -1103,6 +1112,56 @@ var keywordVisibilityLangs = map[string]bool{
 // for @Override (mirrors languages.AnnotationNodeID("java", "Override"),
 // duplicated here to avoid an analysis→parser import).
 const javaOverrideAnnoID = "annotation::java::Override"
+
+// isJavaOverrideAnno matches that ID as the indexer stores it: bare, or
+// behind the repository prefix ("<repo>/annotation::java::Override").
+func isJavaOverrideAnno(id string) bool {
+	return id == javaOverrideAnnoID || strings.HasSuffix(id, "/"+javaOverrideAnnoID)
+}
+
+// pythonAnnoPrefix starts the synthetic decorator node IDs the Python
+// extractor emits (mirrors languages.AnnotationNodeID("python", …)).
+const pythonAnnoPrefix = "annotation::python::"
+
+// pythonDecoratorName returns the decorator name of a synthetic Python
+// annotation node ID as the indexer stores it: bare, or behind the
+// repository prefix ("<repo>/annotation::python::property").
+func pythonDecoratorName(id string) (string, bool) {
+	if name, ok := strings.CutPrefix(id, pythonAnnoPrefix); ok {
+		return name, true
+	}
+	if i := strings.Index(id, "/"+pythonAnnoPrefix); i >= 0 {
+		return id[i+1+len(pythonAnnoPrefix):], true
+	}
+	return "", false
+}
+
+// isPythonPropertyAccessor reports whether a Python method is decorated as a
+// property accessor: `@property`, `@functools.cached_property`,
+// `@cached_property`, or `@<name>.getter` / `.setter` / `.deleter` for its own
+// name.
+func isPythonPropertyAccessor(n *graph.Node, out []*graph.Edge) bool {
+	for _, e := range out {
+		if e.Kind != graph.EdgeAnnotated {
+			continue
+		}
+		deco, ok := pythonDecoratorName(e.To)
+		if !ok {
+			continue
+		}
+		switch deco {
+		case "property", "cached_property", "functools.cached_property":
+			return true
+		}
+		if accessor, ok := strings.CutPrefix(deco, n.Name+"."); ok {
+			switch accessor {
+			case "getter", "setter", "deleter":
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // isExportedNode reports whether n is part of the public API surface and
 // therefore not a dead-code candidate even with zero callers. For

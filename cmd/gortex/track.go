@@ -22,6 +22,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/progress"
+	"github.com/zzet/gortex/internal/textsafe"
 	"github.com/zzet/gortex/internal/tui"
 )
 
@@ -949,7 +950,37 @@ func reportNotTracked(w io.Writer, target string) error {
 			target, strings.Join(paths, ", "))
 	}
 	fmt.Fprintf(w, "[gortex] %s is not tracked; nothing was removed\n", target)
+	if parent := enclosingRepoPath(gc, target); parent != "" {
+		fmt.Fprintf(w, "         It is inside %s. To remove that repository: gortex untrack %s\n",
+			parent, textsafe.ShellArg(parent, "<path>"))
+	}
 	return nil
+}
+
+// enclosingRepoPath returns the closest configured repository that target is a
+// folder of, or "". A folder with a `.git` of its own, or below one, belongs to
+// another repository, so none is named for it.
+func enclosingRepoPath(gc *config.GlobalConfig, target string) string {
+	if !filepath.IsAbs(target) {
+		return ""
+	}
+	canonical := pathkey.CanonicalPath(target)
+	parent := ""
+	for _, entry := range gc.AllRepoEntries() {
+		if len(entry.Path) > len(parent) && pathkey.HasPathPrefix(canonical, pathkey.CanonicalPath(entry.Path)) {
+			parent = entry.Path
+		}
+	}
+	if parent == "" {
+		return ""
+	}
+	root := pathkey.CanonicalPath(parent)
+	for dir := canonical; !pathkey.EqualPaths(dir, root) && dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			return ""
+		}
+	}
+	return parent
 }
 
 // untrackViaDaemon runs the untrack tool and renders what it decided: a

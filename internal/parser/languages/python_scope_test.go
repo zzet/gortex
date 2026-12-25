@@ -106,3 +106,64 @@ func TestPyScope_ImportStillReachesItsCalls(t *testing.T) {
 		})
 	}
 }
+
+// A name in one function says nothing about a class of the module in another.
+func TestPyScope_ClassOfTheFileIsNamedPerScope(t *testing.T) {
+	got := pyCallTargets(t, `class Pos:
+    def parse(d):
+        pass
+
+
+def takes_another(Pos):
+    Pos.parse(1)
+
+
+def imports_another():
+    from other import Pos
+    Pos.parse(1)
+
+
+def uses_the_class():
+    Pos.parse(1)
+`)
+	assert.Equal(t, map[int]string{
+		7:  "unresolved::*.parse",
+		12: "unresolved::extern::other.Pos::parse",
+		16: "m.py::Pos.parse",
+	}, got)
+}
+
+// A bare decorator is a call to what its name means in the decorator's scope.
+func TestPyScope_BareDecorator(t *testing.T) {
+	got := pyCallTargets(t, `def tag(f):
+    return f
+
+
+def local_import():
+    from deco import mark
+    @mark
+    def a():
+        pass
+
+
+def not_imported_here():
+    @mark
+    def b():
+        pass
+
+
+def parameter(tag):
+    @tag
+    def c():
+        pass
+
+
+@tag
+def d():
+    pass
+`)
+	assert.Equal(t, map[int]string{
+		7:  "unresolved::extern::deco.mark::mark",
+		24: "unresolved::tag",
+	}, got)
+}
