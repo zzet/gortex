@@ -41,13 +41,16 @@ func TestFindUsagesSelectsAgainWhenOvertaken(t *testing.T) {
 			}
 		}
 	}
-	// A read with its own deadline keeps its single selection.
-	t.Run("query/raw/wait_deadline", func(t *testing.T) {
-		f := newOvertakenUsagesFixture(t, "raw")
-		result := f.ask(t, "query", false, map[string]any{waitDeadlineArgName: time.Now().Add(time.Minute).Format(time.RFC3339Nano)})
-		require.Equal(t, 1, f.calls)
-		requireReadFreshnessContract(t, result, string(ErrCodeProjectionSuperseded))
-	})
+	// A read with its own deadline keeps its single selection, and its refusal
+	// stays typed in both places.
+	for _, place := range []string{"bind", "query"} {
+		t.Run(place+"/raw/wait_deadline", func(t *testing.T) {
+			f := newOvertakenUsagesFixture(t, "raw")
+			result := f.ask(t, place, false, map[string]any{waitDeadlineArgName: time.Now().Add(time.Minute).Format(time.RFC3339Nano)})
+			require.Equal(t, 1, f.calls)
+			requireReadFreshnessContract(t, result, string(ErrCodeProjectionSuperseded))
+		})
+	}
 }
 
 type overtakenUsagesFixture struct {
