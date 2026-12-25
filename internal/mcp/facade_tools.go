@@ -36,7 +36,7 @@ var facadeDescriptions = map[string]string{
 	"change":          "Assess changes.",
 	"edit":            `Guarded edits. batch changes:[{op:"edit_file",path,old_string,new_string}].`,
 	"refactor":        "Semantic refactors.",
-	"review":          "Read patches or review code.",
+	"review":          "Review code or patches.",
 	"publish_review":  "Publish a forge review.",
 	"pr":              "Inspect PRs.",
 	"recall":          "Read notes/memories.",
