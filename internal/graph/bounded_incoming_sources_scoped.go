@@ -14,17 +14,33 @@ type ScopedIncomingSourceReader interface {
 
 // IncomingSourceBudget belongs to one public query and is shared by its
 // physical lower/local reads. It is not captured in reusable scope predicates.
-type IncomingSourceBudget struct{ inspected atomic.Int64 }
+type IncomingSourceBudget struct {
+	inspected atomic.Int64
+	limit     int // 0 is MaxIncomingSourceCandidateRows
+}
+
+// MaxIncomingAdmissionRows bounds the rows that AdmitIncomingRowsBounded admits
+// without a budget. A save that moves the declarations of a few files can have
+// more than MaxIncomingSourceCandidateRows references waiting for them, and those
+// that are refused stay unlinked.
+const MaxIncomingAdmissionRows = 4 * MaxIncomingSourceCandidateRows
+
+func (b *IncomingSourceBudget) max() int {
+	if b.limit > 0 {
+		return b.limit
+	}
+	return MaxIncomingSourceCandidateRows
+}
 
 func (b *IncomingSourceBudget) Charge(rows int) error {
-	if rows < 0 || b.inspected.Add(int64(rows)) > int64(MaxIncomingSourceCandidateRows) {
-		return &BoundedLocalizationLimitError{Resource: "incoming-source candidate inspections", Limit: MaxIncomingSourceCandidateRows}
+	if rows < 0 || b.inspected.Add(int64(rows)) > int64(b.max()) {
+		return &BoundedLocalizationLimitError{Resource: "incoming-source candidate inspections", Limit: b.max()}
 	}
 	return nil
 }
 
 func (b *IncomingSourceBudget) Remaining() int {
-	return max(0, MaxIncomingSourceCandidateRows-int(b.inspected.Load()))
+	return max(0, b.max()-int(b.inspected.Load()))
 }
 
 // IncomingSourceAdmission is the completeness fact one bounded incoming
@@ -95,9 +111,9 @@ func AdmitIncomingRowsBounded[T any](
 		ctx = context.Background()
 	}
 	if budget == nil {
-		budget = &IncomingSourceBudget{}
+		budget = &IncomingSourceBudget{limit: MaxIncomingAdmissionRows}
 	}
-	fact := IncomingSourceAdmission{Limit: MaxIncomingSourceCandidateRows}
+	fact := IncomingSourceAdmission{Limit: budget.max()}
 	if err := ctx.Err(); err != nil {
 		return nil, fact, err
 	}
