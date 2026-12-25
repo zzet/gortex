@@ -976,6 +976,21 @@ topology gates the holder takes. Daemon status (`repository_lanes`,
 `reach_topology`) and `index_health` (`repository_lanes`) report the same
 lanes, with past tenures in daemon status.
 
+For a queued `move_symbol`, check `graph_status` and `graph_status_terminal`
+on the `physical_commit` of each `move_file_observation`. Both files can be
+`fresh` without `shared_owner_accounting_v1`. This proof requires a single
+timer and a direct run of the original set by the primary watcher, with no
+retries. The daemon must still be able to verify every original receipt
+and ticket.
+
+The child can omit `shared_owner_accounting_v1_availability` when it has no
+recorded set execution. When present, `state` is `pending` while the callback
+finalizes the proof, `unavailable` with a `reason`, or `frozen` with the
+verified proof. For example, `preexisting_work` means the watcher already
+had a batch queued or work pending for a file when it admitted the set.
+Count shared execution and background work once across the files. Do not
+use these shared timings as per-file measurements.
+
 The receipt of a committed single-file linked edit (`edit_file`, `write_file`,
 `edit_symbol`) closes its timing accounting on the same poll that first reads
 it published, as a primary receipt does. Batch tickets (a linked `batch_edit`
