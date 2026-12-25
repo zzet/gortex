@@ -139,7 +139,7 @@ func (r *Resolver) linkOpenRustPathCalls(waiting []*graph.Edge, batch []graph.Ed
 	calls := make(map[string][]*graph.Edge)
 	for _, e := range waiting {
 		_, name := openRustPathCall(e)
-		if name == "" {
+		if name == "" || graph.RestubConfined(e) {
 			continue
 		}
 		caller := r.cachedGetNode(e.From)

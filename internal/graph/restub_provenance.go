@@ -16,6 +16,10 @@ import (
 // stub advertising a compiler-grade tier, and a rebind to a *different* target
 // inherits the old tier it never earned.
 //
+// FormerTargetMeta is the key of the link that an edge remembers for later saves. It is
+// a note of the passes over the graph and nothing that a reader of the edge is told.
+const FormerTargetMeta = "former_target"
+
 // StashRestubProvenance clears the live provenance and records it in the edge's
 // Meta; RestoreRestubProvenance re-applies it only when the stub rebinds to the
 // exact same target (an idempotent re-parse: unchanged binding, unchanged
@@ -25,7 +29,7 @@ import (
 //
 // The restub keys end with that pass. Who finds them takes the edge for one that no pass
 // has decided: a mutation receipt leaves its file out of the files to resolve, and the
-// next restore would hand an old tier to a link made since. metaFormerTarget, which may
+// next restore would hand an old tier to a link made since. FormerTargetMeta, which may
 // stay for longer, says nothing about the present state of the edge, and only a pass
 // that links an open edge reads it (FormerTargets).
 const (
@@ -34,8 +38,8 @@ const (
 	metaRestubPrevTier   = "restub_prev_tier"
 	metaRestubPrevConf   = "restub_prev_conf"
 	metaRestubConfined   = "restub_confined"
+	metaRestubWaits      = "restub_waits"
 	metaRestubMark       = "restub_mark"
-	metaFormerTarget     = "former_target"
 	metaParkedPrevTo     = "parked_prev_to"
 )
 
@@ -71,7 +75,7 @@ func MarkRestub(e *Edge, mark, file string) {
 		return
 	}
 	if older := FormerTargets(e); len(older) > 0 && !strings.HasPrefix(older[0].ID, file+"::") {
-		delete(e.Meta, metaFormerTarget)
+		delete(e.Meta, FormerTargetMeta)
 	}
 	if mark != "" {
 		e.Meta[metaRestubMark] = mark
@@ -82,7 +86,7 @@ func MarkRestub(e *Edge, mark, file string) {
 type FormerTarget struct {
 	ID, Mark, Origin, Tier string
 	Confidence             float64
-	Confined               bool // see ConfineRestub
+	Confined, Waits        bool // see ConfineRestub
 }
 
 // FormerTargets returns the links that e remembers, the latest first: the one that a
@@ -92,16 +96,11 @@ func FormerTargets(e *Edge) []FormerTarget {
 		return nil
 	}
 	var links []FormerTarget
-	if mark, _ := e.Meta[metaRestubMark].(string); mark != "" {
-		link := FormerTarget{Mark: mark, Confined: RestubConfined(e)}
-		link.ID, _ = e.Meta[metaRestubPrevTo].(string)
-		link.Origin, _ = e.Meta[metaRestubPrevOrigin].(string)
-		link.Tier, _ = e.Meta[metaRestubPrevTier].(string)
-		link.Confidence, _ = e.Meta[metaRestubPrevConf].(float64)
+	if link := stashedLink(e); link.Mark != "" {
 		links = append(links, link)
 	}
-	if kept, ok := e.Meta[metaFormerTarget].(map[string]any); ok {
-		link := FormerTarget{Confined: kept["confined"] == true}
+	if kept, ok := e.Meta[FormerTargetMeta].(map[string]any); ok {
+		link := FormerTarget{Confined: kept["confined"] == true, Waits: kept["waits"] == true}
 		link.ID, _ = kept["to"].(string)
 		link.Mark, _ = kept["mark"].(string)
 		link.Origin, _ = kept["origin"].(string)
@@ -112,22 +111,45 @@ func FormerTargets(e *Edge) []FormerTarget {
 	return links
 }
 
+// stashedLink returns the link that a save has just taken from e, with a mark or without.
+func stashedLink(e *Edge) FormerTarget {
+	link := FormerTarget{Confined: e.Meta[metaRestubConfined] == true, Waits: e.Meta[metaRestubWaits] == true}
+	link.ID, _ = e.Meta[metaRestubPrevTo].(string)
+	link.Mark, _ = e.Meta[metaRestubMark].(string)
+	link.Origin, _ = e.Meta[metaRestubPrevOrigin].(string)
+	link.Tier, _ = e.Meta[metaRestubPrevTier].(string)
+	link.Confidence, _ = e.Meta[metaRestubPrevConf].(float64)
+	return link
+}
+
+// LastLink returns the last link that e had, if it remembers one: from before the save
+// that parked e, or an earlier one that has left it open.
+func LastLink(e *Edge) FormerTarget {
+	if HasRestubProvenance(e) {
+		return stashedLink(e)
+	}
+	if links := FormerTargets(e); len(links) > 0 {
+		return links[0]
+	}
+	return FormerTarget{}
+}
+
 // RegainTarget gives e a link back that it remembers, as it was, and drops the memory,
 // also of another link that a guard has refused in the meantime.
 func RegainTarget(e *Edge, link FormerTarget) {
 	e.To, e.Origin, e.Tier, e.Confidence = link.ID, link.Origin, link.Tier, link.Confidence
 	dropRestubStash(e)
-	delete(e.Meta, metaFormerTarget)
+	delete(e.Meta, FormerTargetMeta)
 	delete(e.Meta, "guard_reverted")
 }
 
 // dropRestubStash ends the save that parked e. If its target is gone, e remembers it
-// under metaFormerTarget from now on.
+// under FormerTargetMeta from now on.
 func dropRestubStash(e *Edge) {
-	if e.Meta[metaRestubMark] != nil {
+	if mark, _ := e.Meta[metaRestubMark].(string); mark != "" {
 		if link := FormerTargets(e)[0]; link.ID != e.To {
-			e.Meta[metaFormerTarget] = map[string]any{"to": link.ID, "mark": link.Mark, "origin": link.Origin,
-				"tier": link.Tier, "confidence": link.Confidence, "confined": link.Confined}
+			e.Meta[FormerTargetMeta] = map[string]any{"to": link.ID, "mark": link.Mark, "origin": link.Origin,
+				"tier": link.Tier, "confidence": link.Confidence, "confined": link.Confined, "waits": link.Waits}
 		}
 	}
 	delete(e.Meta, metaRestubPrevTo)
@@ -135,6 +157,7 @@ func dropRestubStash(e *Edge) {
 	delete(e.Meta, metaRestubPrevTier)
 	delete(e.Meta, metaRestubPrevConf)
 	delete(e.Meta, metaRestubConfined)
+	delete(e.Meta, metaRestubWaits)
 	delete(e.Meta, metaRestubMark)
 }
 
@@ -182,33 +205,43 @@ func RestoreRestubProvenance(e *Edge) bool {
 	return restored
 }
 
-// FollowRestubProvenance gives e the provenance that its remembered target had when
-// the resolver knows that e.To is that same declaration, wherever it is now, and
-// drops the stash. A language server has confirmed the old place only.
-func FollowRestubProvenance(e *Edge) {
-	if !HasRestubProvenance(e) {
+// FollowLastTarget gives e the provenance that its last link had when the resolver knows
+// that e.To is that same declaration, wherever it is now, and drops the memory. A
+// language server has confirmed the old place only.
+func FollowLastTarget(e *Edge) {
+	link := LastLink(e)
+	if link.ID == "" {
 		return
 	}
-	if origin, _ := e.Meta[metaRestubPrevOrigin].(string); e.Meta[metaRestubPrevTo] != e.To && OriginRank(origin) > OriginRank(OriginASTResolved) {
-		e.Meta[metaRestubPrevOrigin], e.Meta[metaRestubPrevTier] = OriginASTResolved, ""
+	if link.ID != e.To && OriginRank(link.Origin) > OriginRank(OriginASTResolved) {
+		link.Origin, link.Tier = OriginASTResolved, ""
 	}
-	e.Meta[metaRestubPrevTo] = e.To
-	RestoreRestubProvenance(e)
-	delete(e.Meta, metaFormerTarget)
+	link.ID = e.To
+	RegainTarget(e, link)
 }
 
-// ConfineRestub notes on a parked e that it may only go back to its remembered target,
-// not to a declaration elsewhere that looks like it. The note goes with the stash.
-func ConfineRestub(e *Edge) {
+// ConfineRestub notes on a parked e that no rule for names may link it, because its
+// target is away and only looks like others of the name. If it may not follow either, it
+// goes nowhere but back. The note goes with the memory.
+func ConfineRestub(e *Edge, mayFollow bool) {
 	if HasRestubProvenance(e) {
-		e.Meta[metaRestubConfined] = true
+		e.Meta[metaRestubWaits] = true
+		if !mayFollow {
+			e.Meta[metaRestubConfined] = true
+		}
 	}
 }
 
-// RestubConfined reports whether ConfineRestub has noted that on e.
+// RestubConfined reports whether ConfineRestub, in this save or an earlier one, has
+// noted on e that it may only go back to its remembered target.
 func RestubConfined(e *Edge) bool {
-	confined, _ := e.Meta[metaRestubConfined].(bool)
-	return confined
+	return LastLink(e).Confined
+}
+
+// RestubWaits reports whether ConfineRestub, in this save or an earlier one, has noted
+// anything on e: its name alone says nothing.
+func RestubWaits(e *Edge) bool {
+	return LastLink(e).Waits
 }
 
 // HasRestubProvenance reports whether e still carries the restub stash — the
@@ -330,7 +363,7 @@ func ClearReplacedTarget(e *Edge) {
 	for _, key := range []string{
 		ReplacedTargetMeta, metaReplacedStub, metaReplacedCrossRepo, metaReplacedLabel,
 		metaRestubPrevTo, metaRestubPrevOrigin, metaRestubPrevTier, metaRestubPrevConf,
-		metaRestubConfined, metaRestubMark, metaFormerTarget,
+		metaRestubConfined, metaRestubWaits, metaRestubMark, FormerTargetMeta,
 	} {
 		delete(e.Meta, key)
 	}
