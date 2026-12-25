@@ -421,6 +421,19 @@ func contractOwnerEndpoint(c contracts.Contract, files map[contractFileOwnerKey]
 // pass names in the log.
 const contractMissingOwnerNames = 10
 
+type contractMissingOwnerError string
+
+func (e contractMissingOwnerError) Error() string { return string(e) }
+
+func missingOwnerError(missing []contracts.Contract) error {
+	var reason strings.Builder
+	fmt.Fprintf(&reason, "contract followup: %d missing selected source owners", len(missing))
+	for _, c := range missing[:min(len(missing), 3)] {
+		fmt.Fprintf(&reason, "; %q in %q:%d", c.ID, c.FilePath, c.Line)
+	}
+	return contractMissingOwnerError(reason.String())
+}
+
 // contractMissingOwnerFields are the log fields for records whose source owner
 // the graph does not have: how many, and for the first ones the contract, its
 // place, and the node that is missing.

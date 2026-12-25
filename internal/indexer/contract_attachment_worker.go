@@ -698,7 +698,7 @@ func buildContractFollowupPrepared(ctx context.Context, req ContractFollowupRequ
 		}
 	}
 	if len(missing) != 0 {
-		return report, fmt.Errorf("contract followup: %d missing selected source owners", len(missing))
+		return report, missingOwnerError(missing)
 	}
 	report.Records = len(own)
 	matches := prepared.matched
