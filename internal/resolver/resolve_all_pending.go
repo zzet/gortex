@@ -131,6 +131,12 @@ func pendingRepoPrefixes(r *Resolver, pending []*graph.Edge) ([]string, map[stri
 		if source := sources[edge.From]; source != nil && source.RepoPrefix != "" {
 			// Confirmed by the hydrated node — authoritative.
 			prefix = source.RepoPrefix
+		} else if source != nil && source.FilePath != "" {
+			// An in-repo node without a prefix: the graph was indexed
+			// without one, so the ID's first segment is a directory, not a
+			// repository. Scope the pass like a full one. In a prefixed
+			// store every in-repo node carries its prefix.
+			prefix = ""
 		} else if _, ok := confirmed[prefix]; ok {
 			// Confirmed by another hydrated source of the page.
 		} else if prefix != "" && len(knownPrefixes()) > 0 {

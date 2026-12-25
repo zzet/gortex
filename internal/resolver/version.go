@@ -127,6 +127,8 @@ import (
 // with a prefix.
 // A Python call to a module function declared with `@overload` stubs binds to
 // the one implementation in that file.
+// In a graph indexed without a repository prefix, a save resolves an import
+// of an in-repository package like a fresh index instead of making it external.
 const ResolutionSemanticsVersion = 31
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
