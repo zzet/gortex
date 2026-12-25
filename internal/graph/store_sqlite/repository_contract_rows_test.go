@@ -1,6 +1,7 @@
 package store_sqlite
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -81,20 +82,42 @@ func contractDependents(t *testing.T, s *Store) map[string]int {
 }
 
 func TestPurgeRepoClearsItsContractRowsInEveryGeneration(t *testing.T) {
-	s := openPurgeStore(t)
-	for _, generation := range []int64{0, 4, 9} {
-		seedRepoContractRows(t, s.AtGeneration(generation), "gone", 3, 2)
-		seedRepoContractRows(t, s.AtGeneration(generation), "kept", 2, 2)
+	for _, tc := range []struct {
+		gone string
+		kept []string
+	}{
+		{gone: "gone", kept: []string{"kept"}},
+		{gone: "a", kept: []string{"ab", "a@team"}},
+		{gone: "ab", kept: []string{"a", "a@team"}},
+		{gone: "a@team", kept: []string{"a", "ab"}},
+	} {
+		t.Run(tc.gone, func(t *testing.T) {
+			s := openPurgeStore(t)
+			dependents := map[string]int{tc.gone: 3}
+			for _, generation := range []int64{0, 4, 9} {
+				seedRepoContractRows(t, s.AtGeneration(generation), tc.gone, 3, 2)
+				for _, prefix := range tc.kept {
+					seedRepoContractRows(t, s.AtGeneration(generation), prefix, 2, 2)
+					dependents[prefix] = 2
+				}
+			}
+			require.Equal(t, dependents, contractDependents(t, s))
+			kept := make(map[string]map[string]int)
+			for _, prefix := range tc.kept {
+				kept[prefix] = repoContractRowCounts(t, s, prefix)
+			}
+
+			require.NoError(t, s.PurgeRepo(tc.gone))
+
+			requireNoRepoContractRows(t, s, tc.gone)
+			for _, prefix := range tc.kept {
+				require.Equal(t, kept[prefix], repoContractRowCounts(t, s, prefix))
+			}
+			delete(dependents, tc.gone)
+			require.Equal(t, dependents, contractDependents(t, s),
+				"a removed repository's files must not be dependents of a route it shared")
+		})
 	}
-	require.Equal(t, map[string]int{"gone": 3, "kept": 2}, contractDependents(t, s))
-	kept := repoContractRowCounts(t, s, "kept")
-
-	require.NoError(t, s.PurgeRepo("gone"))
-
-	requireNoRepoContractRows(t, s, "gone")
-	require.Equal(t, kept, repoContractRowCounts(t, s, "kept"))
-	require.Equal(t, map[string]int{"kept": 2}, contractDependents(t, s),
-		"a removed repository's files must not be dependents of a route it shared")
 }
 
 // A store written before the purge covered these tables keeps the rows of
@@ -126,39 +149,46 @@ func TestOrphanRepoPrefixesFindsLeftoverContractRows(t *testing.T) {
 	}
 }
 
-// The repository has too few nodes for the node drain, but more contract rows
-// than one step takes. A write in another repository gets in between steps.
+// The repository has more contract rows than one step takes, in two
+// generations. A write in another repository gets in between steps.
 func TestDrainRemovesContractRowsInStepsBetweenOtherWrites(t *testing.T) {
-	s, plan := untrackContextFixture(t)
-	seedRepoContractRows(t, s, "provider", contractReceiptDrainChunkSize+20, 20)
-	seedRepoContractRows(t, s, "consumer", 2, 2)
-	consumer := repoContractRowCounts(t, s, "consumer")
+	s := openPurgeStore(t)
+	layer := s.AtGeneration(4)
+	seedRepoContractRows(t, s, "gone", contractReceiptDrainChunkSize+20, 20)
+	seedRepoContractRows(t, layer, "gone", 2, 2)
+	seedRepoContractRows(t, s, "kept", 2, 2)
+	seedRepoContractRows(t, layer, "kept", 2, 2)
+	kept := repoContractRowCounts(t, s, "kept")
 	total := 0
-	for _, rows := range repoContractRowCounts(t, s, "provider") {
+	for _, rows := range repoContractRowCounts(t, s, "gone") {
 		total += rows
 	}
-	before, _ := s.ContractReceiptWriteSample("provider")
+	before, _ := s.ContractReceiptWriteSample("gone")
 	_, receiptsChanged := s.ContractReceiptEvents()
 
 	var steps, removed int
 	t.Cleanup(SetBaseDrainChunkHookForTest(func(prefix, phase string, count int) {
-		if phase != "contract_rows" {
-			return
-		}
 		steps++
 		removed += count
-		require.Equal(t, "provider", prefix)
+		require.Equal(t, "gone", prefix)
+		require.Equal(t, "contract_rows", phase)
 		require.LessOrEqual(t, count, basePurgeNodeChunkSize)
 		if steps == 1 {
-			require.Equal(t, 20, countByPrefix(t, s.db, "generation_contract_boundary_receipt", "provider"))
+			// Whatever is left when a removal is given up, no baseline vouches for it.
+			for _, handle := range []*Store{s, layer} {
+				baseline, err := handle.ContractBoundaryReceiptBaselineContext(t.Context(), "gone", "")
+				require.NoError(t, err)
+				require.Equal(t, handle != s, baseline != nil)
+			}
+			require.Equal(t, contractReceiptDrainChunkSize+22, countByPrefix(t, s.db, contractReceiptTable, "gone"))
 		}
-		begun, done := s.ContractReceiptWriteSample("provider")
+		begun, done := s.ContractReceiptWriteSample("gone")
 		require.Greater(t, begun, done, "a scan may not reuse receipts that are being removed")
 		written := make(chan error, 1)
 		go func() {
 			written <- s.AddBatchChecked([]*graph.Node{{
-				ID: fmt.Sprintf("consumer/app.go::Saved%d", steps), Name: "Saved", RepoPrefix: "consumer",
-				FilePath: "consumer/app.go", Kind: graph.KindFunction,
+				ID: fmt.Sprintf("kept/app.go::Saved%d", steps), Name: "Saved", RepoPrefix: "kept",
+				FilePath: "kept/app.go", Kind: graph.KindFunction,
 			}}, nil)
 		}()
 		select {
@@ -168,14 +198,14 @@ func TestDrainRemovesContractRowsInStepsBetweenOtherWrites(t *testing.T) {
 			t.Error("a save in another repository waited for the whole removal")
 		}
 	}))
-	require.NoError(t, s.DrainUnreferencedBaseRepoRowsContext(t.Context(), "provider"))
+	require.NoError(t, s.DrainRepoContractRowsContext(t.Context(), "gone"))
 
 	require.Equal(t, total, removed)
-	require.Greater(t, steps, len(repoContractTables))
-	requireNoRepoContractRows(t, s, "provider")
-	require.Equal(t, consumer, repoContractRowCounts(t, s, "consumer"))
-	require.Equal(t, map[string]int{"consumer": 2}, contractDependents(t, s))
-	begun, done := s.ContractReceiptWriteSample("provider")
+	require.Greater(t, steps, 2*len(repoContractTables))
+	requireNoRepoContractRows(t, s, "gone")
+	require.Equal(t, kept, repoContractRowCounts(t, s, "kept"))
+	require.Equal(t, map[string]int{"kept": 2}, contractDependents(t, s))
+	begun, done := s.ContractReceiptWriteSample("gone")
 	require.Greater(t, begun, before)
 	require.Equal(t, begun, done)
 	select {
@@ -183,26 +213,73 @@ func TestDrainRemovesContractRowsInStepsBetweenOtherWrites(t *testing.T) {
 	default:
 		t.Error("a contract job waiting on the receipts was not woken")
 	}
-
-	revision, err := s.PayloadInputRevisionContext(t.Context())
-	require.NoError(t, err)
-	committed, err := s.PurgeRepoWithRestubsContext(t.Context(), "provider", revision, plan)
-	require.NoError(t, err)
-	require.True(t, committed)
-	require.Empty(t, s.GetRepoNodes("provider"))
 }
 
-// Both deletes hold the writer every save waits for, so they may not read the
-// contract rows of the repositories that stay.
+// A few large receipts fill a step before the row limit does. One that is
+// larger than the whole byte limit is still removed.
+func TestDrainStopsAReceiptStepAtItsByteLimit(t *testing.T) {
+	s := openPurgeStore(t)
+	seedRepoContractRows(t, s, "gone", 7, 1)
+	for path, size := range map[string]int{
+		"gone/file_0000.go": contractReceiptDrainBytes / 2,
+		"gone/file_0001.go": contractReceiptDrainBytes / 2,
+		"gone/file_0002.go": contractReceiptDrainBytes / 2,
+		"gone/file_0003.go": 3 * contractReceiptDrainBytes,
+		"gone/file_0004.go": 3 * contractReceiptDrainBytes,
+		"gone/file_0005.go": 1,
+		"gone/file_0006.go": 1,
+	} {
+		_, err := s.writerDB.Exec(`UPDATE `+contractReceiptTable+` SET receipt = zeroblob(?) WHERE file_path = ?`, size, path)
+		require.NoError(t, err)
+	}
+	var receipts []int
+	left := 7
+	t.Cleanup(SetBaseDrainChunkHookForTest(func(_, _ string, count int) {
+		if now := countByPrefix(t, s.db, contractReceiptTable, "gone"); now < left {
+			require.Equal(t, count, left-now)
+			receipts = append(receipts, count)
+			left = now
+		}
+	}))
+	require.NoError(t, s.DrainRepoContractRowsContext(t.Context(), "gone"))
+	require.Equal(t, []int{2, 2, 1, 2}, receipts)
+	requireNoRepoContractRows(t, s, "gone")
+}
+
+// A repository without contract rows is drained without a write.
+func TestDrainWithoutContractRowsLeavesTheWriterAlone(t *testing.T) {
+	s := openPurgeStore(t)
+	seedRepoContractRows(t, s, "kept", 2, 2)
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, s.DrainRepoContractRowsContext(ctx, "gone"))
+}
+
+// The deletes hold the writer every save waits for, and the drain looks for
+// rows before every step, so none may read the contract rows of the
+// repositories that stay.
 func TestContractRowDeletesSeekByRepository(t *testing.T) {
 	s := openPurgeStore(t)
 	for _, table := range repoContractTables {
 		keys, err := s.primaryKeyColumns(table)
 		require.NoError(t, err)
-		for _, query := range []string{purgeRepoContractRowsSQL(table), drainRepoContractRowsSQL(table, keys)} {
+		for _, query := range []string{
+			purgeRepoContractRowsSQL(table), nextRepoContractGenerationSQL(table), drainRepoContractRowsSQL(table, keys),
+		} {
 			plan := planOfUnbound(t, s, query)
 			require.Contains(t, plan, "(view_gen=? AND repo_prefix=?", query)
 			require.NotContains(t, plan, "SCAN "+table, query)
 		}
 	}
+	// Walking the receipts by primary key reads every receipt in full, so a step
+	// picks them from the narrow index. Only their sizes need the table, one row
+	// at a time.
+	keys, err := s.primaryKeyColumns(contractReceiptTable)
+	require.NoError(t, err)
+	for _, query := range []string{nextRepoContractGenerationSQL(contractReceiptTable), drainRepoContractRowsSQL(contractReceiptTable, keys)} {
+		require.Contains(t, planOfUnbound(t, s, query), "COVERING INDEX contract_boundary_receipt_stamps (view_gen=? AND repo_prefix=?", query)
+	}
+	require.NotContains(t, planOfUnbound(t, s, contractReceiptSizesSQL), "TEMP B-TREE")
 }

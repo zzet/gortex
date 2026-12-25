@@ -144,6 +144,7 @@ type repositoryCleanupPayload interface {
 }
 
 type repositoryCleanupBaseDrainer interface {
+	DrainRepoContractRowsContext(context.Context, string) error
 	DrainUnreferencedBaseRepoRowsContext(context.Context, string) error
 }
 
@@ -398,13 +399,19 @@ func (l *CheckoutLifecycle) releaseRepositoryGraph(ctx context.Context, graphID 
 			return err
 		}
 	}
-	// Pre-drain unreferenced base rows only for causes whose only continuation
-	// is completing the purge (ConfigRemovalAllowed). Automatic cleanups that
-	// keep configuration (reconcile_removal, reconcile_availability) can be
-	// refused on restart by refuseAutomaticCleanup if the checkout is retained,
-	// so their base rows must remain whole until the single atomic purge cut.
-	if reconcile.ConfigRemovalAllowed(state.cause) {
-		if drainer, ok := l.mi.graph.(repositoryCleanupBaseDrainer); ok {
+	if drainer, ok := l.mi.graph.(repositoryCleanupBaseDrainer); ok {
+		// The contract rows are drained for every cause: a checkout that is
+		// retained after a restart comes back without its contract baseline,
+		// and the next contract request rebuilds it from the sources.
+		if err := drainer.DrainRepoContractRowsContext(ctx, state.identity.RepoPrefix); err != nil {
+			return err
+		}
+		// Pre-drain unreferenced base rows only for causes whose only continuation
+		// is completing the purge (ConfigRemovalAllowed). Automatic cleanups that
+		// keep configuration (reconcile_removal, reconcile_availability) can be
+		// refused on restart by refuseAutomaticCleanup if the checkout is retained,
+		// so their base rows must remain whole until the single atomic purge cut.
+		if reconcile.ConfigRemovalAllowed(state.cause) {
 			if err := drainer.DrainUnreferencedBaseRepoRowsContext(ctx, state.identity.RepoPrefix); err != nil {
 				return err
 			}

@@ -808,9 +808,15 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 				finishPurge := startWarmupStep(logger, "orphan_prefix_purge", zap.String("repo", prefix))
 				purge := purger.PurgeRepo
 				if scoped, ok := state.graph.(interface {
+					DrainRepoContractRowsContext(context.Context, string) error
 					PurgeRepoContext(context.Context, string) error
 				}); ok {
-					purge = func(prefix string) error { return scoped.PurgeRepoContext(ctx, prefix) }
+					purge = func(prefix string) error {
+						if err := scoped.DrainRepoContractRowsContext(ctx, prefix); err != nil {
+							return err
+						}
+						return scoped.PurgeRepoContext(ctx, prefix)
+					}
 				}
 				if err := purge(prefix); err != nil {
 					purgeFailures++
