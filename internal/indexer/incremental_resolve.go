@@ -288,6 +288,9 @@ func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) 
 		return pending
 	}
 	return slices.DeleteFunc(pending, func(e *graph.Edge) bool {
+		if e == nil {
+			return true
+		}
 		_, ok := added[reuseIdentifier(graph.UnresolvedName(e.To))]
 		return ok
 	})

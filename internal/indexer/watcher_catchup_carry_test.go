@@ -28,6 +28,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/search"
@@ -383,6 +384,46 @@ func TestBodyAfterASecondReadKeepsItsRelations(t *testing.T) {
 	whole := newCatchupCarryFixture(t, files).store
 	require.Equal(t, catchupEdges(whole), catchupEdges(f.store))
 	require.Equal(t, accessAndFlowEdges(whole), accessAndFlowEdges(f.store))
+}
+
+// A body that joins a waiting catch-up can declare a name its file calls. What
+// the first body found open under that name then says nothing about the calls
+// whose links the second one drops.
+func TestJoinedBodyLooksUpTheNamesItDeclares(t *testing.T) {
+	const use = "import os\n\n\ndef use(s, key):\n    s.get(key)\n    return os.environ.get(key)\n"
+	files := map[string]string{
+		"sessions.py": "class Session:\n    def get(self, key):\n        return key\n\n\nclass Adapter:\n    def get(self, key):\n        return key\n",
+		"use.py":      use,
+	}
+	registry := newTestRegistry()
+	extractor := languages.NewPythonExtractor()
+	registry.Register(extractor)
+	for _, secondRead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("applied from a second read %t", secondRead), func(t *testing.T) {
+			files["use.py"] = use
+			f := newCatchupCarryFixtureFor(t, registry, files)
+			first := strings.Replace(use, "    s.get", "    key = key.strip()\n    s.get", 1)
+			f.park(t, "use.py", first)
+
+			files["use.py"] = first + "\n\nclass Fake:\n    def get(self, key):\n        return key\n"
+			f.logs.TakeAll()
+			if secondRead {
+				saver := &savingExtractor{Extractor: extractor, trigger: "use.py", path: filepath.Join(f.root, "use.py"), line: "# moved\n"}
+				saver.armed.Store(true)
+				f.idx.registry.Register(saver)
+				defer f.idx.registry.Register(extractor)
+			}
+			f.park(t, "use.py", files["use.py"])
+			require.Equal(t, secondRead, f.logs.FilterField(zap.String("phase", "chunk_fallback_parse_apply")).Len() > 0)
+			require.True(t, f.idx.finishParkedCatchup())
+
+			whole := catchupEdges(newCatchupCarryFixtureFor(t, registry, files).store)
+			calls := strings.Join(whole, "\n")
+			require.Contains(t, calls, "stdlib::os::get @7")
+			require.Contains(t, calls, "unresolved::*.get @6")
+			require.Equal(t, whole, catchupEdges(f.store))
+		})
+	}
 }
 
 // An edit's ticket names the file it was issued for, also once a newer save

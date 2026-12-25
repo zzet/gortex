@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"slices"
 	"time"
 
 	"go.uber.org/zap"
@@ -77,6 +78,20 @@ func (b *reparsePendingEnrichmentBatch) recordDeferredResolverEvidence(
 	for _, path := range files {
 		b.deferredResolverFiles[path] = struct{}{}
 	}
+}
+
+// reopenAddedNames drops references with these names from the recorded evidence
+// if an earlier body of one of the files recorded any. A body that joins a
+// waiting catch-up keeps the first evidence of its file, but the links it drops
+// are its own (dropReuseOfAddedNames), and nothing may keep those open.
+func (b *reparsePendingEnrichmentBatch) reopenAddedNames(files []string, added map[string]struct{}) {
+	if b == nil || !slices.ContainsFunc(files, func(file string) bool {
+		_, recorded := b.deferredResolverFiles[file]
+		return recorded
+	}) {
+		return
+	}
+	b.deferredPriorPending = pendingWithoutAddedNames(b.deferredPriorPending, added)
 }
 
 // recordDeferredPriorBindings files one structural chunk's carried bindings

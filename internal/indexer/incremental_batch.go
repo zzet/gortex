@@ -940,9 +940,12 @@ func (idx *Indexer) commitIncrementalStages(
 
 	nuxtCheck := idx.nuxtBindingChecker()
 	addedNames := make(map[string]struct{})
+	stagedFiles := make([]string, 0, len(stages))
 	for _, stage := range stages {
 		collectAddedNames(addedNames, stage.priorNodes, extractionNodes(stage.result))
+		stagedFiles = append(stagedFiles, stage.graphPath)
 	}
+	markerBatch.reopenAddedNames(stagedFiles, addedNames)
 	for _, stage := range stages {
 		stage.reuse, stage.priorPending = captureIncrementalStateFromView(
 			stage.priorNodes, view.outByNode, view.nodesByID,
