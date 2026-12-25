@@ -18,7 +18,8 @@ LDFLAGS   := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.d
        test bench bench-rpi bench-rpi-quick bench-rpi-profile bench-compare \
        lint fmt clean install dev-link tag-release \
        deps-onnx deps-gomlx deps-hugot deps-vectors \
-       claude-plugin claude-plugin-check
+       claude-plugin claude-plugin-check \
+       claude-plugin-eval claude-plugin-eval-check
 
 # ---------------------------------------------------------------------------
 # Build variants
@@ -188,6 +189,23 @@ claude-plugin-check: claude-plugin
 	claude plugin validate --strict ./claude-plugin
 	claude plugin validate --strict ./claude-plugin/plugins/gortex
 	@echo "✓ claude-plugin/ validates"
+
+# claude-plugin-eval runs the cases in bench/plugin-eval against a freshly
+# generated plugin, with and without it, and prints the pass rates. IT CALLS A
+# MODEL on your Claude account; see bench/plugin-eval/README.md for the cost.
+# It works in a temporary directory and leaves claude-plugin/ alone.
+# claude-plugin-eval-check does everything up to the first model call.
+PLUGIN_EVAL_MODEL    ?= claude-sonnet-5-6
+PLUGIN_EVAL_RUNS     ?= 3
+PLUGIN_EVAL_MAX_COST ?= 10
+PLUGIN_EVAL_ARGS     ?=
+
+claude-plugin-eval:
+	go run ./bench/plugin-eval -model $(PLUGIN_EVAL_MODEL) -runs $(PLUGIN_EVAL_RUNS) \
+		-max-cost-usd $(PLUGIN_EVAL_MAX_COST) -- $(PLUGIN_EVAL_ARGS)
+
+claude-plugin-eval-check:
+	go run ./bench/plugin-eval -check
 
 # ---------------------------------------------------------------------------
 # Embedding backend dependencies
