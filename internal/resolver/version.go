@@ -119,6 +119,8 @@ import (
 // so after a save it binds again the way a fresh index binds it.
 // A Python call on a value of a built-in type never binds to a method of the
 // project.
+// A Go selector used as a value binds only to a declaration of its own package or
+// of one the file imports, and other repositories don't decide what is unique.
 const ResolutionSemanticsVersion = 31
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
