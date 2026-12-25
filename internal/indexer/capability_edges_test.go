@@ -3,9 +3,17 @@
 package indexer
 
 import (
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/search"
 )
 
 func TestSynthesizeCapabilityEdges(t *testing.T) {
@@ -101,7 +109,17 @@ func TestSynthesizeCapabilityEdges_ResolvedExecForms(t *testing.T) {
 		"stdlib::os/exec::Command":           "string::process::exec.Command",
 		"gortex::stdlib::os/exec::Command":   "string::process::exec.Command",
 		"stdlib::os/exec::CommandContext":    "string::process::exec.CommandContext",
+		"stdlib::os::StartProcess":           "string::process::os.StartProcess",
 		"stdlib::syscall::Exec":              "string::process::syscall.Exec",
+		"stdlib::syscall::ForkExec":          "string::process::syscall.ForkExec",
+		"ext::go:os/exec::Command":           "string::process::exec.Command",
+		"ext::go:os/exec::CommandContext":    "string::process::exec.CommandContext",
+		"ext::go:os::StartProcess":           "string::process::os.StartProcess",
+		"ext::go:syscall::Exec":              "string::process::syscall.Exec",
+		"ext::go:syscall::ForkExec":          "string::process::syscall.ForkExec",
+		"ext::go:os/exec::Cmd.Run":           "",
+		"ext::go:os::Open":                   "",
+		"ext::go:github.com/x/exec::Command": "", // another module's exec package
 		"dep::github.com/x/sh::Command::new": "", // not an exec API
 	}
 	for to, wantTarget := range cases {
@@ -124,5 +142,114 @@ func TestSynthesizeCapabilityEdges_ResolvedExecForms(t *testing.T) {
 		if ep != 1 || got != wantTarget {
 			t.Errorf("callee %q: executes_process -> %q (ep=%d), want %q", to, got, ep, wantTarget)
 		}
+	}
+}
+
+// Given Go functions that start a process, when the repository is indexed and
+// the file is saved, then each function is linked to the API it calls, with and
+// without the compiler check. An index an older binary wrote without the links
+// gets them on the next start.
+func TestGoProcessCallsAreLinkedInBothForms(t *testing.T) {
+	// The fixture is below the enrichment admission floor.
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	src := `package main
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"syscall"
+)
+
+func command() error { return exec.Command("ls").Run() }
+
+func commandContext(ctx context.Context) error { return exec.CommandContext(ctx, "ls").Run() }
+
+func startProcess() (*os.Process, error) { return os.StartProcess("/bin/ls", nil, &os.ProcAttr{}) }
+
+func replace() error { return syscall.Exec("/bin/ls", nil, nil) }
+`
+	want := map[string]string{
+		"repo/start.go::command":        "string::process::exec.Command",
+		"repo/start.go::commandContext": "string::process::exec.CommandContext",
+		"repo/start.go::startProcess":   "string::process::os.StartProcess",
+		"repo/start.go::replace":        "string::process::syscall.Exec",
+	}
+	if runtime.GOOS != "windows" { // syscall has no ForkExec there
+		src += "\nfunc forkExec() (int, error) { return syscall.ForkExec(\"/bin/ls\", nil, nil) }\n"
+		want["repo/start.go::forkExec"] = "string::process::syscall.ForkExec"
+	}
+	for _, tc := range []struct {
+		name, form string
+		checked    bool
+	}{
+		{name: "compiler check", form: "ext::go:", checked: true},
+		{name: "no compiler check", form: "stdlib::"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := commitGitRepo(t)
+			writeFile(t, filepath.Join(root, "go.mod"), "module example.com/sample\n\ngo 1.22\n")
+			writeFile(t, filepath.Join(root, "main.go"), "package main\n\nfunc main() { _ = command() }\n")
+			writeFile(t, filepath.Join(root, "start.go"), src)
+			runGit(t, root, "add", ".")
+			runGit(t, root, "commit", "-q", "-m", "sample")
+			entry := config.RepoEntry{Path: root, Name: "repo"}
+			cm := newTestConfigManager(t)
+			cm.Global().ReplaceRepos([]config.RepoEntry{entry})
+			store := openTestSqlite(t)
+
+			start := func(prior map[string]int64) *MultiIndexer {
+				t.Helper()
+				mi := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+				if tc.checked {
+					mi.SetSemanticManager(goTypesManager(t))
+				}
+				mi.BeginParallelBatch()
+				if prior == nil {
+					_, err := mi.TrackRepoCtx(t.Context(), entry)
+					require.NoError(t, err)
+				} else {
+					res, err := mi.ReconcileRepoCtx(t.Context(), entry, prior)
+					require.NoError(t, err)
+					// The daemon runs the graph-wide passes only then.
+					require.Positive(t, res.StaleFileCount, "the Go files are read again")
+				}
+				mi.SeedPendingEnrichAll()
+				require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
+				require.NoError(t, mi.RunDeferredPassesAllResult(t.Context()).EnrichErr)
+				mi.EndBatchContext(t.Context())
+				return mi
+			}
+			requireLinks := func(when string) {
+				t.Helper()
+				got := map[string]string{}
+				for e := range store.EdgesByKind(graph.EdgeExecutesProcess) {
+					got[e.From] = e.To
+				}
+				require.Equal(t, want, got, when)
+				for from := range want {
+					found := false
+					for _, e := range store.GetOutEdges(from) {
+						found = found || e.Kind == graph.EdgeCalls && strings.Contains(e.To, tc.form)
+					}
+					require.True(t, found, "%s: %s has no %s call", when, from, tc.form)
+				}
+			}
+
+			mi := start(nil)
+			requireLinks("first index")
+
+			writeFile(t, filepath.Join(root, "start.go"), strings.Replace(src, `Command("ls")`, `Command("ls", "-l")`, 1))
+			_, err := mi.IncrementalReindexRepo("repo", []string{filepath.Join(root, "start.go")})
+			require.NoError(t, err)
+			requireLinks("save")
+
+			for from, to := range want {
+				require.True(t, store.RemoveEdge(from, to, graph.EdgeExecutesProcess))
+			}
+			setStoredGoVersion(t, store, 17) // the last version that left them out
+			start(mi.GetIndexer("repo").FileMtimes())
+			requireLinks("older index")
+		})
 	}
 }
