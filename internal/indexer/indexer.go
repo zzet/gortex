@@ -6271,12 +6271,15 @@ func (idx *Indexer) indexFile(
 	if len(legacyIDs) > 0 {
 		reuseIdx, priorUnresolved = nil, nil
 	}
-	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
-	if len(reuseIdx) > 0 {
-		addedNames := make(map[string]struct{})
-		collectAddedNames(addedNames, priorNodes, result.Nodes)
-		dropReuseOfAddedNames(reuseIdx, addedNames)
+	if reuseIdx == nil {
+		markerBatch.reopenFiles([]string{graphPath})
 	}
+	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
+	addedNames := make(map[string]struct{})
+	collectAddedNames(addedNames, priorNodes, result.Nodes)
+	dropReuseOfAddedNames(reuseIdx, addedNames)
+	priorUnresolved = pendingWithoutAddedNames(priorUnresolved, addedNames)
+	markerBatch.reopenAddedNames([]string{graphPath}, addedNames)
 	if reused := applyResolvedOutEdges(idx.graph, result.Edges, reuseIdx, newNodeIDs); reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
