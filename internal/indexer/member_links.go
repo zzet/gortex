@@ -1,8 +1,11 @@
 package indexer
 
 import (
+	"context"
+	"maps"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -54,13 +57,7 @@ func (o *goTypeOwners) lostTo(lost *graph.Node) string {
 	if added != nil {
 		ids = append(ids, added.ID)
 	}
-	var named []*graph.Node
-	if finder, ok := o.g.(graph.RepoNamesNodeFinder); ok {
-		named = finder.FindNodesByNamesInRepo([]string{lost.Name}, lost.RepoPrefix)[lost.Name]
-	} else {
-		named = o.g.FindNodesByNames([]string{lost.Name})[lost.Name]
-	}
-	for _, n := range named {
+	for _, n := range nodesNamedInRepo(o.g, []string{lost.Name}, lost.RepoPrefix)[lost.Name] {
 		if n == nil || n.Language != "go" || (n.Kind != graph.KindType && n.Kind != graph.KindInterface) ||
 			n.RepoPrefix != lost.RepoPrefix || goTypeKeyOf(n.FilePath, n.Name) != key {
 			continue
@@ -75,6 +72,13 @@ func (o *goTypeOwners) lostTo(lost *graph.Node) string {
 	}
 	o.elsewhere[key] = id
 	return id
+}
+
+func nodesNamedInRepo(g graph.Store, names []string, repoPrefix string) map[string][]*graph.Node {
+	if finder, ok := g.(graph.RepoNamesNodeFinder); ok {
+		return finder.FindNodesByNamesInRepo(names, repoPrefix)
+	}
+	return g.FindNodesByNames(names)
 }
 
 // addedGoTypes finds the Go types in fresh that the batch's files did not
@@ -240,6 +244,76 @@ func (o *goTypeOwners) linksToAddedTypes() []graph.EdgeReindex {
 			}
 			moves = append(moves, graph.EdgeReindex{Edge: edge, OldTo: id})
 			edge.To = owner.ID
+		}
+	}
+	return moves
+}
+
+// usesOfAddedFields parks the uses in other files that may mean a Go field the
+// batch adds, but are linked to something else of its name. While a type is
+// missing, because it moves to another file in two saves, the uses of its
+// fields are given to another field or a method, and later saves look only at
+// open uses.
+//
+// A use names its receiver's type without the package. So it is taken only if
+// its own package gets the field, or the one it is linked to. A link that the
+// type check confirmed stays. Above the limit for the open uses of one save
+// (graph.AdmitIncomingRowsBounded) all of them stay.
+func usesOfAddedFields(g graph.Store, evicted map[string]struct{}, fresh []*graph.Node, callerSurvives func(*graph.Edge) bool) []graph.EdgeReindex {
+	type member struct{ dir, owner, name string }
+	dirOf := func(filePath string) string { return path.Dir(filepath.ToSlash(filePath)) }
+	memberOf := func(n *graph.Node) member {
+		owner, _ := n.Meta["receiver"].(string)
+		return member{dirOf(n.FilePath), owner, n.Name}
+	}
+	added := make(map[member]bool)     // "" stands for any directory or owner, too
+	names := make(map[string][]string) // by repository
+	for _, n := range fresh {
+		if n == nil || n.Kind != graph.KindField || n.Language != "go" {
+			continue
+		}
+		if _, known := evicted[n.ID]; !known {
+			m := memberOf(n)
+			added[m], added[member{m.dir, "", m.name}], added[member{"", m.owner, m.name}] = true, true, true
+			names[n.RepoPrefix] = append(names[n.RepoPrefix], n.Name)
+		}
+	}
+	others := make(map[string]member)
+	for repo, wanted := range names {
+		for _, nodes := range nodesNamedInRepo(g, wanted, repo) {
+			for _, n := range nodes {
+				m := memberOf(n)
+				_, replaced := evicted[n.ID]
+				if replaced || added[m] || n.RepoPrefix != repo {
+					continue
+				}
+				if n.Kind == graph.KindMethod || n.Kind == graph.KindField && (added[member{m.dir, "", m.name}] || added[member{"", m.owner, m.name}]) {
+					others[n.ID] = m
+				}
+			}
+		}
+	}
+	ids := slices.Sorted(maps.Keys(others))
+	in, _, err := graph.AdmitIncomingRowsBounded(context.Background(), func(ids []string) map[string][]*graph.Edge {
+		return graph.InEdgesByNodeIDsOfKinds(g, ids, []graph.EdgeKind{graph.EdgeReads, graph.EdgeWrites, graph.EdgeReferences})
+	}, ids, nil)
+	if err != nil {
+		return nil
+	}
+	var moves []graph.EdgeReindex
+	for _, id := range ids {
+		for _, edge := range in[id] {
+			use := member{dirOf(edge.FilePath), edgeReceiverType(edge), others[id].name}
+			if use.owner == "" || !added[use] && !added[member{others[id].dir, use.owner, use.name}] ||
+				!strings.HasSuffix(edge.FilePath, ".go") || !callerSurvives(edge) || graph.ResolvedBy(edge.EffectiveOrigin()) == "lsp" {
+				continue
+			}
+			moves = append(moves, graph.EdgeReindex{Edge: edge, OldTo: id, OldKind: edge.Kind})
+			graph.StashRestubProvenance(edge)
+			edge.To = graph.UnresolvedMarker + "*." + use.name
+			if edge.Kind == graph.EdgeReferences {
+				edge.Kind = graph.EdgeReads // what a read becomes when it is given to a method
+			}
 		}
 	}
 	return moves
