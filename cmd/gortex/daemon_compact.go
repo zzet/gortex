@@ -18,18 +18,6 @@ import (
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
-// Guarded one-time store compaction at daemon boot.
-//
-// Row-shedding maintenance (orphan-repo purges, the duplicate-collapse
-// migration, resolver cleanups) returns pages to SQLite's freelist, where new
-// writes reuse them — but only VACUUM returns them to the filesystem, and
-// nothing ran it: a live store carried 4.4 GB of freelist inside a 6.8 GB
-// file. This is not a correctness problem (freelist pages are fully
-// reusable), so the trigger is deliberately conservative: compaction runs
-// only when the dead fraction dominates the file AND is large in absolute
-// terms AND the filesystem can absorb VACUUM's temporary full copy. Anything
-// smaller is left to organic reuse.
-
 // storeCompactor is the optional store capability the boot-time compaction
 // probes for. It is a type assertion rather than a method on graph.Store so
 // that stores with nothing to reclaim — the indexer's in-process staging
@@ -147,11 +135,8 @@ func shouldCompactStore(freeBytes, totalBytes int64, diskAvailBytes uint64) bool
 	return diskAvailBytes > need
 }
 
-// maybeCompactStore probes the store for the compaction capability and runs
-// a one-time VACUUM when shouldCompactStore says the file is mostly dead
-// space. Production calls the context-aware form only after the entire warmup
-// producer has joined and enrichment is published. Pages reused by indexing
-// therefore reduce the measured freelist before this decision.
+// Production waits for warmup and enrichment to finish before measuring the
+// freelist, so indexing can reuse pages released by a migration.
 func maybeCompactStore(g graph.Store, logger *zap.Logger) {
 	maybeCompactStoreContext(context.Background(), g, false, logger)
 }
@@ -174,10 +159,6 @@ func maybeCompactStoreWithGateContext(ctx context.Context, gate *daemonCompactio
 	}
 	start := time.Now()
 	if ctx.Err() != nil {
-		return false
-	}
-	if migrated {
-		logger.Info("daemon: store compaction deferred to next boot", zap.String("reason", "after_migration"))
 		return false
 	}
 	if os.Getenv("GORTEX_SKIP_STORE_COMPACT") == "1" {
@@ -210,6 +191,11 @@ func maybeCompactStoreWithGateContext(ctx context.Context, gate *daemonCompactio
 			emitIncrementalReclaimResult(logger, res)
 			return res.moreWork()
 		}
+	}
+	// Only a full VACUUM needs a second copy of the store after migration.
+	if migrated {
+		logger.Info("daemon: store compaction deferred to next boot", zap.String("reason", "after_migration"))
+		return false
 	}
 	maybeVacuumLegacyStoreContext(ctx, c, path, logger)
 	return false
