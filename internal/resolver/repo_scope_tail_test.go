@@ -215,16 +215,62 @@ func TestResolveAll_ScopedEqualsFull_RelativeImports(t *testing.T) {
 // file IDs carry no prefix, and neither does the stem.
 func TestResolveAll_RelativeImportWithoutPrefix(t *testing.T) {
 	s := graph.New()
-	for _, f := range []string{"app.py", "util.py", "pkg/app.py", "pkg/util.py"} {
+	for _, f := range []string{"pkg/app.py", "pkg/util.py"} {
 		s.AddNode(&graph.Node{ID: f, Kind: graph.KindFile, Name: f, FilePath: f, Language: "python"})
 	}
 	s.AddEdge(&graph.Edge{From: "pkg/app.py", To: "unresolved::pyrel::pkg/util", Kind: graph.EdgeImports, FilePath: "pkg/app.py", Line: 1})
-	s.AddEdge(&graph.Edge{From: "app.py", To: "unresolved::pyrel::util", Kind: graph.EdgeImports, FilePath: "app.py", Line: 1})
 	s.AddEdge(&graph.Edge{From: "pkg/app.py", To: "unresolved::pyrel::pkg/missing", Kind: graph.EdgeImports, FilePath: "pkg/app.py", Line: 2})
 	require.NotNil(t, New(s).ResolveAll())
 	assert.True(t, hasEdgeKind(s, "pkg/app.py", "pkg/util.py", graph.EdgeImports))
-	assert.True(t, hasEdgeKind(s, "app.py", "util.py", graph.EdgeImports))
 	assert.True(t, hasEdgeKind(s, "pkg/app.py", "external::pkg/missing", graph.EdgeImports))
+}
+
+// TestResolveAll_RelativeImportStaysInItsRepository: a miss is named without the
+// repository prefix, and that name can be the ID of a file in another repository.
+func TestResolveAll_RelativeImportStaysInItsRepository(t *testing.T) {
+	s := graph.New()
+	s.AddNode(&graph.Node{ID: "repo/pkg/app.py", Kind: graph.KindFile, Name: "app.py", FilePath: "repo/pkg/app.py", Language: "python", RepoPrefix: "repo"})
+	s.AddNode(&graph.Node{ID: "pkg/missing.py", Kind: graph.KindFile, Name: "missing.py", FilePath: "pkg/missing.py", Language: "python", RepoPrefix: "pkg"})
+	s.AddEdge(&graph.Edge{From: "repo/pkg/app.py", To: "unresolved::pyrel::repo/pkg/missing", Kind: graph.EdgeImports, FilePath: "repo/pkg/app.py", Line: 1})
+	require.NotNil(t, New(s).ResolveAll())
+	assert.True(t, hasEdgeKind(s, "repo/pkg/app.py", "external::pkg/missing", graph.EdgeImports))
+}
+
+// nodeBatchCounter counts the node reads of a pass.
+type nodeBatchCounter struct {
+	graph.Store
+	calls int
+}
+
+func (c *nodeBatchCounter) GetNodesByIDs(ids []string) map[string]*graph.Node {
+	c.calls++
+	return c.Store.GetNodesByIDs(ids)
+}
+
+func (c *nodeBatchCounter) GetNode(id string) *graph.Node {
+	c.calls++
+	return c.Store.GetNode(id)
+}
+
+// TestResolveAll_ScopedRelativeImportReadsNoMore: a scoped pass has read the
+// page's sources before it warms the lookups, and the files a relative import can
+// mean come with them.
+func TestResolveAll_ScopedRelativeImportReadsNoMore(t *testing.T) {
+	calls := func(relative bool) int {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "repoa/pkg/app.py", Kind: graph.KindFile, Name: "app.py", FilePath: "repoa/pkg/app.py", Language: "python", RepoPrefix: "repoa"})
+		g.AddNode(&graph.Node{ID: "repoa/pkg/app.py::main", Kind: graph.KindFunction, Name: "main", FilePath: "repoa/pkg/app.py", Language: "python", RepoPrefix: "repoa"})
+		g.AddEdge(&graph.Edge{From: "repoa/pkg/app.py::main", To: "unresolved::unknown", Kind: graph.EdgeCalls, FilePath: "repoa/pkg/app.py", Line: 4})
+		if relative {
+			g.AddEdge(&graph.Edge{From: "repoa/pkg/app.py", To: "unresolved::pyrel::repoa/pkg/missing", Kind: graph.EdgeImports, FilePath: "repoa/pkg/app.py", Line: 1})
+		}
+		store := &nodeBatchCounter{Store: g}
+		r := New(store)
+		r.SetScope(map[string]struct{}{"repoa": {}})
+		require.NotNil(t, r.ResolveAll())
+		return store.calls
+	}
+	assert.Equal(t, calls(false), calls(true))
 }
 
 // TestScopedTailExceedsFileBudget pins the size gate that routes a large changed

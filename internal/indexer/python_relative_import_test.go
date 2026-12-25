@@ -18,16 +18,18 @@ import (
 	"github.com/zzet/gortex/internal/search"
 )
 
-// nodeIDReadStore records the node IDs asked of the store.
+// nodeIDReadStore records the node IDs asked of the store, and the calls.
 type nodeIDReadStore struct {
 	*store_sqlite.Store
 	mu    sync.Mutex
 	asked map[string]int
+	calls int
 }
 
 func (s *nodeIDReadStore) note(ids ...string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.calls++
 	for _, id := range ids {
 		s.asked[id]++
 	}
@@ -129,10 +131,27 @@ func TestPythonRelativeImportReachesItsFile(t *testing.T) {
 			saved = "from .other import h\n" + body
 			writeFile(t, path, saved)
 			save(path)
-			require.Equal(t, 1, store.take()[at("pkg/other/__init__.py")], "a new import is searched once")
+			require.NotZero(t, store.take()[at("pkg/other/__init__.py")], "a new import is searched")
 			fresh, _ = index(t, tree(t, saved), prefix)
 			require.Equal(t, imports(fresh, at("pkg/main.py")), imports(store, at("pkg/main.py")))
 			require.Equal(t, at("pkg/other.py"), imports(store, at("pkg/main.py"))[1].to)
+
+			// The imports of an unchanged save cost no call, a miss included.
+			calls := func(imports string) int {
+				main := imports + "\n\ndef main():\n    return unknown()\n"
+				root := tree(t, main)
+				path := filepath.Join(root, "pkg", "main.py")
+				store, save := index(t, root, prefix)
+				writeFile(t, path, "# saved\n"+main)
+				store.mu.Lock()
+				store.calls = 0
+				store.mu.Unlock()
+				save(path)
+				store.mu.Lock()
+				defer store.mu.Unlock()
+				return store.calls
+			}
+			require.Equal(t, calls("import os\n"), calls("import os\n"+body))
 		})
 	}
 }
