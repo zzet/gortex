@@ -54,7 +54,7 @@ func daemonBaselineReadiness(ctx context.Context, call func(context.Context) map
 }
 
 func daemonBaselineRelatedPartial(body, tier map[string]any) bool {
-	if tier["graph_freshness"] != "pending" || tier["freshness_scope"] != "relations" || tier["fresh"] != true || tier["complete"] != false || tier["pending_file_count"] != float64(1) {
+	if tier["graph_freshness"] != "pending" || tier["freshness_scope"] != "relations" || tier["fresh"] != false || tier["complete"] != false || tier["pending_file_count"] != float64(1) {
 		return false
 	}
 	for _, field := range []string{"file_reason", "reason", "recovery_hint", "background_admission"} {

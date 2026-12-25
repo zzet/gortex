@@ -936,9 +936,12 @@ measurements separately; changing the mode does not establish a latency target.
 
 `readback_exact:true` means the written bytes can be used immediately; continue
 without polling. Graph relations and derived analyses can publish later. Check
-`graph_freshness` before acting on callers, usages, impact, or rename plans.
-Before a rename, deletion, or signature change, send `require_fresh:true`,
-`freshness_scope:"relations"`, and an absolute RFC3339 `wait_deadline`.
+`graph_freshness` and `complete` (not `fresh` alone) before acting on callers,
+usages, impact, or rename plans. Before a rename, deletion, or signature change,
+send `require_fresh:true`, `freshness_scope:"relations"`, and an absolute
+RFC3339 `wait_deadline`, and confirm that `graph_freshness` is `"fresh"` and
+`complete` is not `false`. An answer with `complete:false` never reports
+`fresh:true`; `fresh_reason` names the cause (for example `graph_pending`).
 `freshness_scope` accepts `file`, `relations`, and `derived` as request metadata;
 it is intentionally absent from tool schemas. Text and declaration capability
 scopes do not select a publication tier.
