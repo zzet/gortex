@@ -32,6 +32,10 @@ import (
 // rule does not keep similar_to), so the view never claims a clone relation
 // the delta has not recomputed; the post-publication follow-up recomputes it.
 
+func (idx *Indexer) deletionImporterBodyUnchanged(stage *incrementalBatchStage) bool {
+	return idx.isDeletionImporter(stage.absPath) && stage.storedGraph.semantic != "" && stage.probe.fingerprints.semantic == stage.storedGraph.semantic
+}
+
 // carryCloneRowsOfUnchangedBodies stamps the prior clone_sig on the fresh
 // function nodes whose body is unchanged and returns the prior clone rows
 // incident to them whose partner is unchanged as well. It runs before the
@@ -55,8 +59,7 @@ func (idx *Indexer) carryCloneRowsOfUnchangedBodies(stages []*incrementalBatchSt
 		if _, recompute := idx.cloneRecompute[stage.graphPath]; recompute {
 			continue
 		}
-		if idx.forceReparseDropsResolutions(stage.absPath) ||
-			(idx.isDeletionImporter(stage.absPath) && stage.storedGraph.semantic != "" && stage.probe.fingerprints.semantic == stage.storedGraph.semantic) {
+		if idx.forceReparseDropsResolutions(stage.absPath) || idx.deletionImporterBodyUnchanged(stage) {
 			for _, prior := range stage.priorNodes {
 				if prior != nil {
 					unchangedFile[prior.ID] = true

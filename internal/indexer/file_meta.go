@@ -378,6 +378,11 @@ type reparsePendingEnrichmentBatch struct {
 	// deferredPriorBindings are the forward leg's carried bindings
 	// (edit_delta_prior_bindings.go); dropped when the batch deletes files.
 	deferredPriorBindings map[string]resolver.PriorBinding
+	// phpDeletionDispatchFiles are PHP importers of a deleted file. The
+	// deferred catch-up resolves them, then override dispatch fans out the
+	// calls a fresh index would fan out. The batch drops deletionImporters
+	// before that catch-up runs.
+	phpDeletionDispatchFiles []string
 	// priorJSForwarders are forwarding edges (re-exports, forwarded CommonJS
 	// imports) of JS/TS modules evicted earlier in this deferred mutation,
 	// keyed by the module they forwarded. Their fresh copies are not bound

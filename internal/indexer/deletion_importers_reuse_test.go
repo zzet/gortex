@@ -634,12 +634,47 @@ func TestDeletionMoveAndBranchSwitchKeepCallersOfUnchangedCode(t *testing.T) {
 	})
 }
 
+func freshPHPCallers(t *testing.T, repo, storeName string, ids ...string) map[string][]string {
+	t.Helper()
+	clean := builderOpenStore(t, storeName)
+	cleanIdx := newPHPDeletionTestIndexer(t, clean)
+	_, err := cleanIdx.Index(repo)
+	require.NoError(t, err)
+	out := make(map[string][]string, len(ids))
+	for _, id := range ids {
+		out[id] = usageCallers(clean, id)
+	}
+	return out
+}
+
+func callEdgesOnLine(store graph.Store, from string, line int) []string {
+	var out []string
+	for _, edge := range store.GetOutEdges(from) {
+		if edge != nil && edge.Kind == graph.EdgeCalls && edge.Line == line {
+			out = append(out, edge.To+" "+string(edge.Origin))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func sourceLineNumber(t *testing.T, repo, rel, needle string) int {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join(repo, rel))
+	require.NoError(t, err)
+	for i, line := range strings.Split(string(body), "\n") {
+		if strings.Contains(line, needle) {
+			return i + 1
+		}
+	}
+	t.Fatalf("%s does not contain %q", rel, needle)
+	return 0
+}
+
 // TestDeletionImporterPoisonsSharedReuseKey guards the eviction-order hazard:
-// if a caller invokes an untyped method in the deleted file and a same-named
-// untyped method on an unchanged interface in the same function, evicting the
-// deleted file first must poison that function's shared reuseKey so the
-// deleted call cannot falsely inherit the surviving interface method, while
-// unrelated confirmed links in the same function and sibling methods survive.
+// helper->note and log->note share a reuse key, so deleting Helper.php poisons
+// it. The importer is unchanged, so log->note can keep its link through its
+// line. The result is compared with a fresh index of the same tree.
 func TestDeletionImporterPoisonsSharedReuseKey(t *testing.T) {
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
 	builderIsolateGit(t)
@@ -690,24 +725,12 @@ class Runner {
 	_, err = idx.IncrementalReindexPaths(repo, []string{"App/Util/Helper.php"})
 	require.NoError(t, err)
 
-	runToLogger, runToFlush := 0, 0
-	for _, e := range store.GetOutEdges(runID) {
-		if e.Kind != graph.EdgeCalls {
-			continue
-		}
-		if e.To == noteID {
-			runToLogger++
-		}
-		if e.To == flushID {
-			runToFlush++
-		}
-	}
-	require.Equal(t, 0, runToLogger,
-		"poisoning the shared note reuseKey in Runner.run prevents the deleted Helper::note call from falsely inheriting Logger::note")
-	require.Equal(t, 1, runToFlush,
-		"Runner.run keeps its unrelated confirmed call to Logger::flush")
-	require.Equal(t, []string{finishID + "(ast_resolved)"}, usageCallers(store, noteID),
-		"sibling method Runner.finish keeps its confirmed call to Logger::note")
+	want := freshPHPCallers(t, repo, "php-shared-clean", noteID, flushID)
+	require.Equal(t, want[noteID], usageCallers(store, noteID),
+		"after Helper.php is deleted, Runner.run keeps the unchanged $this->log->note link a fresh index still records")
+	require.Equal(t, want[flushID], usageCallers(store, flushID))
+	require.Contains(t, usageCallers(store, noteID), finishID+"(ast_resolved)")
+	require.Empty(t, usageCallers(store, helperNoteID))
 
 	// Shifting lines in the same batch as a deletion must also refuse to carry
 	// the surviving Logger::note target onto a remaining call of the same shape.
@@ -762,12 +785,142 @@ class Runner {
 	_, err = idxShift.IncrementalReindexPaths(repoShift, []string{"App/Util/Helper.php", "App/Run/Runner.php"})
 	require.NoError(t, err)
 
-	shiftedToLogger := 0
-	for _, e := range storeShift.GetOutEdges(runID) {
-		if e.Kind == graph.EdgeCalls && e.To == noteID {
-			shiftedToLogger++
+	wantShift := freshPHPCallers(t, repoShift, "php-shared-shift-clean", noteID)
+	require.Equal(t, wantShift[noteID], usageCallers(storeShift, noteID),
+		"when lines shift in the deletion batch, the remaining helper->note call must match a fresh index rather than inherit the old log->note bind")
+	for _, edge := range storeShift.GetOutEdges(runID) {
+		if edge.Kind == graph.EdgeCalls && edge.To == noteID {
+			require.NotEqual(t, graph.OriginASTResolved, edge.Origin,
+				"a shifted helper->note call must not keep the confirmed Logger::note bind from the line it landed on")
 		}
 	}
-	require.Equal(t, 0, shiftedToLogger,
-		"when lines shift in the deletion batch, a deleted helper->note call landing on log->note's old line must not inherit Logger::note")
+}
+
+// TestDeletionImporterPoisonsCallResolvedThroughDeletedType covers a call whose
+// target survives but was resolved through a type declared in the deleted file.
+func TestDeletionImporterPoisonsCallResolvedThroughDeletedType(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+
+	t.Run("php", func(t *testing.T) {
+		builderIsolateGit(t)
+		repo := builderTempDir(t, "php-deleted-type")
+		builderGit(t, repo, "init", "--initial-branch=main")
+		builderWriteTree(t, repo, map[string]string{
+			"App/Log/Logger.php": "<?php\nnamespace App\\Log;\ninterface Logger { public function note(string $text): void; }\n",
+			"App/Log/Child.php":  "<?php\nnamespace App\\Log;\ninterface Child extends Logger {}\n",
+			"App/Run/Runner.php": `<?php
+namespace App\Run;
+use App\Log\Child;
+class Runner {
+    /** @var Child */
+    protected $log;
+    public function run(string $text): void { $this->log->note($text); }
+}
+`,
+		})
+		store := builderOpenStore(t, "php-deleted-type")
+		idx := newPHPDeletionTestIndexer(t, store)
+		_, err := idx.Index(repo)
+		require.NoError(t, err)
+
+		noteID := builderRepoPrefix + "/App/Log/Logger.php::Logger.note"
+		require.NotEmpty(t, usageCallers(store, noteID))
+
+		require.NoError(t, os.Remove(filepath.Join(repo, "App/Log/Child.php")))
+		_, err = idx.IncrementalReindexPaths(repo, []string{"App/Log/Child.php"})
+		require.NoError(t, err)
+
+		want := freshPHPCallers(t, repo, "php-deleted-type-clean", noteID)
+		require.Equal(t, want[noteID], usageCallers(store, noteID),
+			"deleting Child.php must not keep the Logger::note bind that was resolved through Child")
+	})
+
+	t.Run("go", func(t *testing.T) {
+		builderIsolateGit(t)
+		repo := builderTempDir(t, "go-deleted-alias")
+		builderGit(t, repo, "init", "--initial-branch=main")
+		builderWriteTree(t, repo, map[string]string{
+			"go.mod":          "module example.com/shop\n\ngo 1.22\n",
+			"store/logger.go": "package store\n\ntype Logger struct{}\n\nfunc (Logger) Note() {}\n",
+			"store/alias.go":  "package store\n\ntype Child = Logger\n",
+			"main.go": `package main
+
+import "example.com/shop/store"
+
+func main() {
+	var c store.Child
+	c.Note()
+}
+`,
+		})
+		store := builderOpenStore(t, "go-deleted-alias")
+		idx := newGoDeletionTestIndexer(t, store)
+		_, err := idx.Index(repo)
+		require.NoError(t, err)
+
+		noteID := builderRepoPrefix + "/store/logger.go::Logger.Note"
+		require.Equal(t, []string{builderRepoPrefix + "/main.go::main(lsp_resolved)"}, usageCallers(store, noteID))
+
+		require.NoError(t, os.Remove(filepath.Join(repo, "store/alias.go")))
+		_, err = idx.IncrementalReindexPaths(repo, []string{"store/alias.go"})
+		require.NoError(t, err)
+
+		clean := builderOpenStore(t, "go-deleted-alias-clean")
+		cleanIdx := newGoDeletionTestIndexer(t, clean)
+		_, err = cleanIdx.Index(repo)
+		require.NoError(t, err)
+		require.Equal(t, usageCallers(clean, noteID), usageCallers(store, noteID),
+			"deleting the Child alias must not keep the lsp_resolved Logger.Note bind")
+	})
+}
+
+// TestDeletionImporterKeepsSameLineFanoutWhenMethodRepeats covers one line with
+// two calls of the same method, one confirmed and one not. The unconfirmed
+// call's fan-out must still be re-resolved, including speculative edges.
+func TestDeletionImporterKeepsSameLineFanoutWhenMethodRepeats(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	builderIsolateGit(t)
+	repo := builderTempDir(t, "php-same-line-note")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	builderWriteTree(t, repo, map[string]string{
+		"App/Log/Logger.php":     "<?php\nnamespace App\\Log;\ninterface Logger { public function note(string $text): void; public function flush(): void; }\n",
+		"App/Log/FileLogger.php": "<?php\nnamespace App\\Log;\nclass FileLogger implements Logger { public function note(string $text): void {} public function flush(): void {} }\n",
+		"App/Log/NullLogger.php": "<?php\nnamespace App\\Log;\nclass NullLogger implements Logger { public function note(string $text): void {} public function flush(): void {} }\n",
+		"App/Util/Helper.php":    "<?php\nnamespace App\\Util;\nclass Helper { public function tidy(string $text): string { return trim($text); } }\n",
+		"App/Run/Runner.php": `<?php
+namespace App\Run;
+use App\Log\Logger;
+use App\Util\Helper;
+class Runner {
+    /** @var Logger */
+    protected $log;
+    protected $other;
+    private Helper $helper;
+    public function __construct(Logger $log, Helper $helper) { $this->log = $log; $this->helper = $helper; }
+    public function run(): void {
+        $this->log->note($this->other->note("x"));
+        $this->log->flush();
+        $this->helper->tidy("x");
+    }
+}
+`,
+	})
+	store := builderOpenStore(t, "php-same-line")
+	idx := newPHPDeletionTestIndexer(t, store)
+	_, err := idx.Index(repo)
+	require.NoError(t, err)
+
+	require.NoError(t, os.Remove(filepath.Join(repo, "App/Util/Helper.php")))
+	_, err = idx.IncrementalReindexPaths(repo, []string{"App/Util/Helper.php"})
+	require.NoError(t, err)
+
+	clean := builderOpenStore(t, "php-same-line-clean")
+	cleanIdx := newPHPDeletionTestIndexer(t, clean)
+	_, err = cleanIdx.Index(repo)
+	require.NoError(t, err)
+
+	runID := builderRepoPrefix + "/App/Run/Runner.php::Runner.run"
+	line := sourceLineNumber(t, repo, "App/Run/Runner.php", `$this->log->note($this->other->note("x"));`)
+	require.Equal(t, callEdgesOnLine(clean, runID, line), callEdgesOnLine(store, runID, line),
+		"a line with two note calls must keep the same edges, speculative fan-out included, as a fresh index")
 }

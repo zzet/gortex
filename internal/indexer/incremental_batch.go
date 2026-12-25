@@ -211,9 +211,10 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	// this batch (deletion_importers.go), read before the eviction removes
 	// the in-edges that name them. Only reuse keys claimed by edges into the
 	// deleted files are poisoned; unrelated confirmed links survive.
-	if importers, deletedKeys := idx.deletionImporterFiles(deletedFiles); len(importers) > 0 {
+	if importers, deletedKeys, lineReuse := idx.deletionImporterFiles(deletedFiles); len(importers) > 0 {
 		staleFiles = appendUniqueSorted(append([]string(nil), staleFiles...), importers...)
 		priorImporters := idx.deletionImporters
+		priorLines := idx.deletionImporterLines
 		merged := make(map[string]map[reuseKey]struct{}, len(priorImporters)+len(deletedKeys))
 		for path, keys := range priorImporters {
 			cp := make(map[reuseKey]struct{}, len(keys))
@@ -232,12 +233,23 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 				dst[k] = struct{}{}
 			}
 		}
+		mergedLines := make(map[string]map[lineReuseKey]*reuseVal, len(priorLines)+len(lineReuse))
+		for path, binds := range priorLines {
+			mergedLines[path] = binds
+		}
+		for path, binds := range lineReuse {
+			mergedLines[path] = binds
+		}
 		idx.deletionImporters = merged
+		idx.deletionImporterLines = mergedLines
+		idx.noteDeletionImporterPHP(markerBatch, importers)
 		idx.passMustRead = make(map[string]struct{}, len(importers))
 		for _, path := range importers {
 			idx.passMustRead[path] = struct{}{}
 		}
-		defer func() { idx.deletionImporters, idx.passMustRead = priorImporters, nil }()
+		defer func() {
+			idx.deletionImporters, idx.deletionImporterLines, idx.passMustRead = priorImporters, priorLines, nil
+		}()
 	}
 	// A reference recorded in a file this batch re-derives from source is not
 	// parked by the deletion: the reparse re-emits it from the extractor, and
@@ -1016,7 +1028,10 @@ func (idx *Indexer) commitIncrementalStages(
 	}
 	for _, stage := range stages {
 		stage.reuse, stage.priorPending = captureIncrementalStateFromView(
-			stage.priorNodes, view.outByNode, view.nodesByID,
+			stage.priorNodes, view.outByNode, view.nodesByID, priorCallSource(
+				stage.storedGraph.semantic != "" && stage.probe.fingerprints.semantic == stage.storedGraph.semantic,
+				stage.src,
+			),
 		)
 		if stage.resolutionStale {
 			stage.reuse, stage.priorPending = nil, nil
@@ -1032,8 +1047,9 @@ func (idx *Indexer) commitIncrementalStages(
 			stage.metadataOnly = false
 		}
 		// The importer of a deleted file is re-derived because what its
-		// references bind to changed: neither the prior resolutions nor the
-		// references the deletion just parked may short-cut its resolution.
+		// references bind to changed. Keys claimed by edges into the deleted
+		// files are poisoned below; the references that deletion parked must
+		// not short-cut resolution.
 		if len(stage.legacyIDs) > 0 {
 			stage.reuse, stage.priorPending = nil, nil
 			stage.metadataOnly = false
@@ -1046,11 +1062,14 @@ func (idx *Indexer) commitIncrementalStages(
 					idx.poisonDeletionImporterReuse(stage.absPath, stage.reuse)
 					stage.priorPending = nil
 				}
-				// A per-file delta's stages keep confirmation provenance;
-				// ordinary watch saves strip it like the non-forced path below.
+				// A per-file delta keeps confirmation provenance on its change
+				// set. Ordinary watch saves, and a deletion importer re-read
+				// outside that change set, strip it like the non-forced path
+				// below. inertReparsed is set only while a per-file delta runs.
 				pruneBuiltinReuse(stage.reuse)
 				if !idx.keepsReparseResolutions(stage.absPath) && idx.inertReparsed == nil {
 					stripReuseSemanticMeta(stage.reuse)
+					stripLineReuseSemanticMeta(idx.deletionImporterLines[filepath.Clean(stage.absPath)])
 				}
 			}
 			stage.metadataOnly = false
@@ -1150,7 +1169,7 @@ func (idx *Indexer) commitIncrementalStages(
 		existing[id] = struct{}{}
 	}
 	for _, stage := range structural {
-		applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing)
+		applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage))
 		keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 		if !idx.deferGlobalPasses.Load() {
 			stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
@@ -1163,7 +1182,7 @@ func (idx *Indexer) commitIncrementalStages(
 			// only happen if an in-memory adapter mutated the snapshot concurrently.
 			stage.metadataOnly = false
 			structural = append(structural, stage)
-			applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing)
+			applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage))
 			keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 			if !idx.deferGlobalPasses.Load() {
 				stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
@@ -1358,10 +1377,11 @@ func captureIncrementalStateFromView(
 	nodes []*graph.Node,
 	outByNode map[string][]*graph.Edge,
 	nodesByID map[string]*graph.Node,
+	src []byte,
 ) (map[reuseKey]*reuseVal, []*graph.Edge) {
 	reuse := make(map[reuseKey]*reuseVal)
 	var priorPending []*graph.Edge
-	confirmed := confirmedCallSites(nodes, outByNode)
+	confirmed := confirmedCallSites(nodes, outByNode, nodesByID, src)
 	for _, node := range nodes {
 		if node == nil {
 			continue
@@ -1376,7 +1396,7 @@ func captureIncrementalStateFromView(
 				poisonUnresolvedJSReuseEdge(reuse, edge)
 				continue
 			}
-			if !reuseKeyClaimant(edge) || isShadowedOverrideDispatchFanout(edge, confirmed) {
+			if !reuseKeyClaimant(edge) || isShadowedOverrideDispatchFanout(edge, confirmed, nodesByID) {
 				continue
 			}
 			target := nodesByID[edge.To]
@@ -1395,14 +1415,18 @@ func applyResolvedOutEdgesFromView(
 	edges []*graph.Edge,
 	reuse map[reuseKey]*reuseVal,
 	existing map[string]struct{},
+	lines map[lineReuseKey]*reuseVal,
 ) int {
-	if len(reuse) == 0 {
+	if len(reuse) == 0 && len(lines) == 0 {
 		return 0
 	}
 	reused := 0
 	var retargeted []graph.EdgeReindex
 	for _, edge := range edges {
 		value := lookupReuseVal(reuse, edge)
+		if value == nil {
+			value = lookupLineReuse(lines, edge)
+		}
 		if value == nil {
 			continue
 		}
@@ -1463,7 +1487,7 @@ func prepareMetadataRefreshFromView(
 		stage.edgeRefreshes = nil
 		return true
 	}
-	applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing)
+	applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing, nil)
 	for _, edge := range stage.result.Edges {
 		if edge != nil && priorByID[edge.From] == nil {
 			return false
@@ -1645,6 +1669,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
 		idx.resolver.SetPriorParentBindings(nil)
+		idx.dispatchDeletionImporterPHP(stages)
 		if len(sameRepoRenamed) > 0 {
 			idx.observeIncrementalCatchup("resolve", sameRepoRenamed)
 			markerBatch.recordResolveStats(idx.resolver.ResolveFilesOutgoing(sameRepoRenamed))

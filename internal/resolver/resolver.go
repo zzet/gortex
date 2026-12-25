@@ -687,6 +687,11 @@ type Resolver struct {
 	// single-file index path. nil on every batch/whole-graph pass.
 	incrementalSkip      map[string]struct{}
 	incrementalTerminals map[graph.EdgeIdentity]*graph.Edge
+	// phpDispatchFiles, when set, limits a PHP override-dispatch pass to
+	// calls recorded in those files. A deletion importer is re-resolved
+	// without the whole-graph tail, and its untyped calls have to fan out
+	// the way a full index does.
+	phpDispatchFiles map[string]struct{}
 	// priorBindings are the forward leg's carried bindings (prior_bindings.go);
 	// carriedReindex / carriedJobs are the carried edges awaiting the outgoing
 	// leg's apply.

@@ -91,8 +91,9 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 		}
 		// The same refusals as the out-edge reuse (commitIncrementalStages):
 		// a using-stamp change re-prices every visibility-narrowed binding of
-		// the file, and a forced re-parse (the importer of a deleted file)
-		// must not short-cut its resolution. Both drop the stage's reuse.
+		// the file, and a forced re-parse that drops resolutions must not
+		// short-cut its resolution. A deletion importer keeps the reuse of
+		// keys the deletion did not poison.
 		if stage.reuse == nil ||
 			csharpVisibilityStampForNodes(stage.priorNodes) != csharpVisibilityStampForNodes(stage.result.Nodes) {
 			continue
@@ -106,7 +107,10 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 		prior := make(map[refKey][]priorRef)
 		var exactPoisoned map[refKey]bool
 		var targetIDs []string
-		confirmed := confirmedCallSites(stage.priorNodes, view.outByNode)
+		confirmed := confirmedCallSites(stage.priorNodes, view.outByNode, view.nodesByID, priorCallSource(
+			stage.storedGraph.semantic != "" && stage.probe.fingerprints.semantic == stage.storedGraph.semantic,
+			stage.src,
+		))
 		linesMayShift := len(stage.deletedReuseKeys) > 0 &&
 			(stage.storedGraph.semantic == "" || stage.probe.fingerprints.semantic != stage.storedGraph.semantic ||
 				stage.storedGraph.metadata == "" || stage.probe.fingerprints.metadata != stage.storedGraph.metadata)
@@ -129,7 +133,7 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 					continue
 				}
 				if edge.To == "" || graph.IsUnresolvedTarget(edge.To) || graph.IsStub(edge.To) ||
-					rustImportedCall(edge) || isShadowedOverrideDispatchFanout(edge, confirmed) {
+					rustImportedCall(edge) || isShadowedOverrideDispatchFanout(edge, confirmed, view.nodesByID) {
 					continue
 				}
 				// Prior lexical shadows, module shadows, and local require() bindings

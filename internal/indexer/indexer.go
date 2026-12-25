@@ -715,6 +715,10 @@ type Indexer struct {
 	// those deleted files (deletion_importers.go). Set and cleared by
 	// reindexIncrementalFilesBatched, under the repository lane.
 	deletionImporters map[string]map[reuseKey]struct{}
+	// deletionImporterLines holds, for an unchanged deletion importer, the
+	// surviving call binds keyed by line and receiver evidence. A poisoned
+	// plain key can still restore the call that stayed on its line.
+	deletionImporterLines map[string]map[lineReuseKey]*reuseVal
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
@@ -6204,7 +6208,13 @@ func (idx *Indexer) indexFile(
 		// still unresolved so the forward pass can skip re-trying them
 		// (priorUnresolved). Together this makes a save re-resolve only the
 		// references it actually changed instead of the whole file.
-		reuseIdx, priorUnresolved, priorVis = captureIncrementalState(idx.graph, graphPath)
+		captureSrc := []byte(nil)
+		if was := storedExtractionGraphFingerprints(priorNodes).semantic; was != "" {
+			if fresh, _, ok := extractionFingerprints(result); ok && fresh.semantic == was {
+				captureSrc = src
+			}
+		}
+		reuseIdx, priorUnresolved, priorVis = captureIncrementalStateSrc(idx.graph, graphPath, captureSrc)
 		// The declaration surface the incoming leg compares against: which
 		// stub keys this save leaves with identical declarations.
 		priorDeclarations = resolver.DeclarationSurfaceOf(idx.graph.GetFileNodes(graphPath))
@@ -6301,7 +6311,11 @@ func (idx *Indexer) indexFile(
 		collectAddedNames(addedNames, priorNodes, result.Nodes)
 		dropReuseOfAddedNames(reuseIdx, addedNames)
 	}
-	if reused := applyResolvedOutEdges(idx.graph, result.Edges, reuseIdx, newNodeIDs); reused > 0 {
+	var lineReuse map[lineReuseKey]*reuseVal
+	if idx.isDeletionImporter(absPath) && len(reuseIdx) > 0 && fileContentUnchanged(priorNodes, result.Nodes) {
+		lineReuse = idx.deletionImporterLines[filepath.Clean(absPath)]
+	}
+	if reused := applyResolvedOutEdgesRestoring(idx.graph, result.Edges, reuseIdx, newNodeIDs, lineReuse); reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
 	}
@@ -6401,6 +6415,9 @@ func (idx *Indexer) indexFile(
 		resolveDuration = time.Since(resolveStarted)
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
+		if idx.isDeletionImporter(absPath) && strings.HasSuffix(graphPath, ".php") {
+			idx.resolver.ResolvePHPOverrideDispatchInFiles([]string{graphPath})
+		}
 		// A global-using edit changes every dependent file's visibility
 		// without touching the files themselves — nothing above re-resolves
 		// them.

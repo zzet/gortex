@@ -33,6 +33,72 @@ func (r *Resolver) resolvePHPOverrideDispatch() int {
 	return r.resolvePHPOverrideDispatchCandidates(r.collectOverrideDispatchCandidates())
 }
 
+// ResolvePHPOverrideDispatchInFiles fans out unresolved PHP member calls in
+// files. Incremental resolution does not run the whole-graph dispatch tail,
+// and a deletion importer's reparse has to reach the same fan-out a full
+// index records for those files.
+func (r *Resolver) ResolvePHPOverrideDispatchInFiles(files []string) int {
+	if r == nil || len(files) == 0 {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	set := make(map[string]struct{}, len(files))
+	for _, file := range files {
+		if file != "" {
+			set[file] = struct{}{}
+		}
+	}
+	r.phpDispatchFiles = set
+	defer func() { r.phpDispatchFiles = nil }()
+	n := r.resolvePHPOverrideDispatch()
+	if heuristic := r.heuristicPHPDispatchEdges(); len(heuristic) > 0 {
+		n += r.resolvePHPOverrideDispatchCandidates(overrideDispatchCandidates{exact: true, direct: heuristic})
+	}
+	return n
+}
+
+// heuristicPHPDispatchEdges returns resolved PHP member calls in the scoped
+// files that a name-only bind produced. A fresh index leaves those calls
+// unresolved and fans them out; the incremental resolver can bind one
+// candidate, and the unresolved census would then skip the call.
+func (r *Resolver) heuristicPHPDispatchEdges() []*graph.Edge {
+	if r == nil || r.graph == nil || len(r.phpDispatchFiles) == 0 {
+		return nil
+	}
+	var ids []string
+	for file := range r.phpDispatchFiles {
+		for _, node := range r.graph.GetFileNodes(file) {
+			if node != nil && node.ID != "" {
+				ids = append(ids, node.ID)
+			}
+		}
+	}
+	var edges []*graph.Edge
+	for _, outs := range graph.OutEdgesForNodes(r.graph, ids) {
+		for _, edge := range outs {
+			if edge == nil || edge.Kind != graph.EdgeCalls || edge.IsSpeculative() {
+				continue
+			}
+			if graph.IsUnresolvedTarget(edge.To) || edge.Meta != nil && edge.Meta["dispatch"] == "override" {
+				continue
+			}
+			switch edge.Origin {
+			case graph.OriginASTResolved, graph.OriginLSPResolved, graph.OriginLSPDispatch:
+				continue
+			}
+			if edge.Meta != nil && edge.Meta["semantic_source"] != nil {
+				continue
+			}
+			if n := r.cachedGetNode(edge.To); n == nil || n.Kind != graph.KindMethod {
+				continue
+			}
+			edges = append(edges, edge)
+		}
+	}
+	return edges
+}
+
 func (r *Resolver) resolvePHPOverrideDispatchCandidates(candidates overrideDispatchCandidates) int {
 	g := r.graph
 	if g == nil {
@@ -59,7 +125,17 @@ func (r *Resolver) resolvePHPOverrideDispatchCandidates(candidates overrideDispa
 		if !r.edgeFromInScope(e.From) {
 			continue
 		}
+		if len(r.phpDispatchFiles) > 0 {
+			if _, ok := r.phpDispatchFiles[e.FilePath]; !ok {
+				continue
+			}
+		}
 		name := javaUnresolvedMemberName(e.To)
+		if name == "" && len(r.phpDispatchFiles) > 0 {
+			if target := r.cachedGetNode(e.To); target != nil {
+				name = target.Name
+			}
+		}
 		if name == "" || strings.HasSuffix(name, ".<init>") {
 			continue
 		}
@@ -204,7 +280,7 @@ func (r *Resolver) resolvePHPOverrideDispatchCandidates(candidates overrideDispa
 		}
 		n++
 		for _, o := range j.others {
-			if phpEdgeExists(g, j.edge.From, o.ID) {
+			if phpEdgeExists(g, j.edge.From, o.ID, j.edge.Line, len(r.phpDispatchFiles) > 0) {
 				continue // idempotent: the extra override edge is already present
 			}
 			g.AddEdge(&graph.Edge{
@@ -376,9 +452,9 @@ func phpEnclosingClass(caller *graph.Node) string {
 
 // phpEdgeExists reports whether a call edge from→to already exists (used to
 // keep the fan-out idempotent across re-resolution).
-func phpEdgeExists(g graph.Store, from, to string) bool {
+func phpEdgeExists(g graph.Store, from, to string, line int, sameLine bool) bool {
 	for _, e := range g.GetOutEdges(from) {
-		if e != nil && e.To == to && e.Kind == graph.EdgeCalls {
+		if e != nil && e.To == to && e.Kind == graph.EdgeCalls && (!sameLine || e.Line == line) {
 			return true
 		}
 	}
