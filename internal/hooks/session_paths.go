@@ -517,6 +517,9 @@ type attribution struct {
 	// whether the files are still dirty is unknown.
 	OtherRepoFiles []string
 	Capped         bool
+	// Only exact dirty paths carry a chain, in commit order. OwnedFiles
+	// also includes native writes, which have no evidence about hunks.
+	verified map[string][]*verifiedBatchFile
 }
 
 // addOwned appends file to OwnedFiles and, by who wrote it, to SubagentFiles
@@ -569,7 +572,7 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 		return attribution{}
 	}
 	st := loadSessionState(scope.SessionID)
-	if len(st.WrittenPaths) == 0 {
+	if len(st.WrittenPaths) == 0 && len(st.VerifiedEdits) == 0 {
 		return attribution{}
 	}
 	repoRoot, repoPrefix := ownershipRepoScope(scope.CWD, changes)
@@ -589,7 +592,7 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 	var otherRepoFiles []string
 	for _, raw := range st.WrittenPaths {
 		rel := repoRelativeForOwnership(raw, repoRoot)
-		if dirty[rel] == "" {
+		if len(changes.ChangedSymbols) > 0 && dirty[rel] == "" {
 			if f := otherRepoFile(raw, repoRoot); f != "" {
 				otherRepoFiles = append(otherRepoFiles, f)
 			}
@@ -605,7 +608,7 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 		if _, ok := dirty[rel]; ok {
 			own(rel, raw)
 		}
-		if repoPrefix != "" && strings.HasPrefix(rel, repoPrefix+"/") {
+		if !filepath.IsAbs(raw) && repoPrefix != "" && strings.HasPrefix(rel, repoPrefix+"/") {
 			if stripped := strings.TrimPrefix(rel, repoPrefix+"/"); dirty[stripped] != "" {
 				own(stripped, raw)
 			}
@@ -613,6 +616,25 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 	}
 
 	result := attribution{Attributed: true, OtherRepoFiles: otherRepoFiles, Capped: st.WrittenPathsTruncated}
+	for i := range st.VerifiedEdits {
+		batch := &st.VerifiedEdits[i]
+		// A resolved checkout path is never a symbol ID or prefixed alias.
+		rel, err := filepath.Rel(repoRoot, batch.Path)
+		if err != nil || !filepath.IsLocal(rel) {
+			continue
+		}
+		rel = filepath.ToSlash(rel)
+		if dirty[rel] != rel {
+			continue
+		}
+		if result.verified == nil {
+			result.verified = make(map[string][]*verifiedBatchFile)
+		}
+		result.verified[rel] = append(result.verified[rel], batch)
+		owned[rel] = true
+		byMain[rel] = byMain[rel] || batch.AgentID == ""
+		bySubagent[rel] = bySubagent[rel] || batch.AgentID != ""
+	}
 	for key, original := range dirty {
 		if !owned[key] {
 			result.Unattributed = append(result.Unattributed, original)

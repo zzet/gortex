@@ -247,7 +247,7 @@ func (c *changeSet) relationsLine() string {
 // detect_changes (nil changes) is reported the same way instead of as
 // silence, except to a session that recorded no writes: it has no change set
 // to warn about. lagging is false when the change set is complete.
-func laggingChangesBriefing(heading string, scope sessionScope, changes *changeSet) (briefing string, lagging bool) {
+func laggingChangesBriefing(heading string, scope sessionScope, changes *changeSet, includeHunks bool) (briefing string, lagging bool) {
 	line := fmt.Sprintf("relations: pending (detect_changes did not answer within %v)", detectChangesBudget)
 	why := ""
 	var files []string
@@ -297,6 +297,10 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 			}
 			fmt.Fprintf(&sb, "- `%s`%s\n", hookLabel(f), by)
 		}
+	}
+	if includeHunks && len(attr.verified) > 0 {
+		sb.WriteString("\n")
+		sb.WriteString(renderSessionHunks(changes.RepoRoot, attr))
 	}
 	return sb.String(), true
 }
@@ -439,8 +443,8 @@ const riskNote = " (from caller fan-in, not a finding)"
 // detect_changes answers about the whole working tree, so on a shared checkout
 // it also carries a sibling session's in-flight edits. attributeChanges splits
 // the result using the write targets PreToolUse recorded for this session; the
-// diagnostics below run over this session's symbols only, and the remainder is
-// named rather than dropped. When the session cannot be identified at all the
+// diagnostics cover changed symbols in those files, not necessarily the
+// session's own hunks. When the session cannot be identified at all the
 // briefing falls back to the whole tree and labels itself as such.
 //
 // The wording is informational on purpose: the report lands after the agent
@@ -450,26 +454,25 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 	if answered && changes == nil {
 		return stopReport{}
 	}
-	if briefing, lagging := laggingChangesBriefing("## Gortex Working-Tree Diagnostics", scope, changes); lagging {
+	if briefing, lagging := laggingChangesBriefing("## Gortex Working-Tree Diagnostics", scope, changes, true); lagging {
 		return stopReport{Body: briefing}
 	}
 
-	if len(changes.ChangedSymbols) == 0 {
-		// No indexed symbols touched — skip silently. The agent doesn't need
-		// a post-task briefing when nothing meaningful changed in the graph.
+	if len(changes.ChangedSymbols) == 0 && len(changes.ChangedFiles) == 0 {
 		return stopReport{}
 	}
-
 	attr := attributeChanges(scope, changes)
 	symbols := changes.ChangedSymbols
 	if attr.Attributed {
-		if len(attr.OwnedSymbols) == 0 {
-			// Every dirty file belongs to somebody else. Say nothing: Stop
-			// fires at the end of every turn, so a session reading code beside
-			// an editing sibling would otherwise get the same notice each time.
+		symbols = attr.OwnedSymbols
+	}
+	if len(symbols) == 0 {
+		// Docs and other unindexed edits still have a verifiable Git diff.
+		if len(attr.verified) == 0 {
 			return stopReport{}
 		}
-		symbols = attr.OwnedSymbols
+		return stopReport{Body: "## Gortex Post-Task Diagnostics\n\n" +
+			renderSessionHunks(changes.RepoRoot, attr) + renderFileWriters(attr) + renderUnattributedFiles(attr)}
 	}
 
 	ids := changedSymbolIDs(symbols)
@@ -481,6 +484,10 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 		if len(attr.SubagentFiles) == len(attr.OwnedFiles) {
 			heading = "Subagent edits this session"
 		}
+	}
+
+	if len(attr.verified) > 0 {
+		heading = "Changes in files edited this session"
 	}
 
 	// Test targets and guards are asked for first: they are what the briefing
@@ -500,6 +507,7 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 		fmt.Fprintf(&sb, "**%s:** %d symbol(s) across %d file(s) in %s — risk `%s`%s.\n\n",
 			heading, len(symbols), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot), risk, riskNote)
 		sb.WriteString(renderFileWriters(attr))
+		sb.WriteString(renderSessionHunks(changes.RepoRoot, attr))
 		sb.WriteString(renderUnattributedFiles(attr))
 	} else {
 		sb.WriteString("## Gortex Working-Tree Diagnostics\n\n")
@@ -562,7 +570,9 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 		report.Contracts = heading + contracts + "\n"
 	}
 
-	if attr.Attributed {
+	if len(attr.verified) > 0 {
+		report.Footer = "_Symbol checks and risk cover changes in these files, including unverified hunks. No reply is needed._\n"
+	} else if attr.Attributed {
 		report.Footer = "_For information: these are the tests and checks Gortex links to " + whose + " uncommitted edits. " +
 			"No reply is needed, and if these tests already passed there is nothing to do. This report repeats only " +
 			"when " + whose + " edits or its findings change._\n"
@@ -595,7 +605,7 @@ func buildMutationBriefing(port int, scope sessionScope) string {
 	if answered && changes == nil {
 		return ""
 	}
-	if briefing, lagging := laggingChangesBriefing("## Gortex mutation follow-up", scope, changes); lagging {
+	if briefing, lagging := laggingChangesBriefing("## Gortex mutation follow-up", scope, changes, false); lagging {
 		return briefing
 	}
 	if len(changes.ChangedSymbols) == 0 {
@@ -622,7 +632,12 @@ func buildMutationBriefing(port int, scope sessionScope) string {
 
 	var out strings.Builder
 	out.WriteString("## Gortex mutation follow-up\n\n")
-	if attr.Attributed {
+	if len(attr.verified) > 0 {
+		fmt.Fprintf(&out, "After this mutation, %d changed symbol(s) across %d file(s) edited this session in %s; "+
+			"risk `%s`. These file-level checks can include changes by others.\n\n",
+			len(ids), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot), risk)
+		out.WriteString(renderUnattributedFiles(attr))
+	} else if attr.Attributed {
 		fmt.Fprintf(&out, "After this mutation, your session's uncommitted work is %d symbol(s) across %d file(s) "+
 			"in %s; risk `%s`. The set spans everything you have edited this session, not only the patch just "+
 			"applied.\n\n",
