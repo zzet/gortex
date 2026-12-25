@@ -1484,7 +1484,9 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	// The capability state of the files, read before the eviction below
 	// deletes it; the carried set says which incoming accesses_field rows
 	// survive it.
-	idx.noteCapabilityPrior(captureCapabilityPrior(stages, view, carried))
+	capabilities := captureCapabilityPrior(stages, view, carried)
+	capabilities.restoreSourcesOf(moves)
+	idx.noteCapabilityPrior(capabilities)
 	idx.applyLap("capability_prior")
 	// Canonical FTS lifetime follows the backend's atomic owner decision.
 	// Retained contracts keep existing rows; actual orphans are deleted there.
@@ -2228,6 +2230,7 @@ func planIncomingRestub(
 	}
 	typeOwners := newGoTypeOwners(g, evicted, freshNodes)
 	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
+	reindexes = append(reindexes, usesOfAddedFields(g, evicted, freshNodes, callerSurvives)...)
 	frontiers := make([]restubFrontier, len(stages))
 	for i, stage := range stages {
 		frontier := restubFrontierForStage(stage, view)
