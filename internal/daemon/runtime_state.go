@@ -50,6 +50,10 @@ type RuntimeState struct {
 	MigrationDetail  string `json:"migration_detail,omitempty"`
 	MigrationPercent int    `json:"migration_percent,omitempty"`
 	StartupError     string `json:"startup_error,omitempty"`
+	// StoreAdmitted says the store passed the checks that can refuse it: it is
+	// open, or its schema upgrade (with the backup before it) has begun. The
+	// socket answers before that, so a parent waits for this as well.
+	StoreAdmitted bool `json:"store_admitted,omitempty"`
 }
 
 // StartupProgressFresh reports whether st is a live pre-socket progress record

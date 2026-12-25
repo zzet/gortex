@@ -269,12 +269,17 @@ func (r *daemonStartupReporter) heartbeat() {
 }
 
 func (r *daemonStartupReporter) ObserveMigration(progress store_sqlite.MigrationProgress) {
+	if progress.Phase == store_sqlite.MigrationStoreOpened {
+		r.StoreOpened()
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	switch progress.Phase {
 	case store_sqlite.MigrationStarted:
 		r.state.StartupPhase = daemon.StartupMigrating
+		r.state.StoreAdmitted = true
 		r.state.MigrationVersion = progress.Version
 		r.state.MigrationName = progress.Name
 		r.state.MigrationDetail, r.state.MigrationPercent = "", 0
@@ -297,7 +302,7 @@ func (r *daemonStartupReporter) ObserveMigration(progress store_sqlite.Migration
 			zap.Duration("elapsed", progress.Elapsed))
 		// A step finishes before its transaction commits and before Open
 		// recreates indexes and stamps the schema. Keep the upgrade refusal
-		// phase until the successful builder return records StoreOpened.
+		// phase until the opened store records StoreOpened.
 	case store_sqlite.MigrationFailed:
 		if errors.Is(progress.Error, context.Canceled) {
 			return // stopped on request; the start itself says so
@@ -307,6 +312,10 @@ func (r *daemonStartupReporter) ObserveMigration(progress store_sqlite.Migration
 			zap.Duration("elapsed", progress.Elapsed), zap.Error(progress.Error))
 		r.state.StartupPhase = daemon.StartupFailed
 		r.state.StartupError = boundedStartupError(progress.Error)
+	case store_sqlite.MigrationBackupStarted:
+		r.state.StoreAdmitted = true
+		r.logger.Info("daemon: backing up the store before its schema upgrade",
+			zap.Int("from_version", progress.Version), zap.String("backup", progress.Detail))
 	case store_sqlite.MigrationBackupCreated:
 		r.logger.Info("daemon: backed up the store before its schema upgrade",
 			zap.Int("from_version", progress.Version), zap.String("backup", progress.Detail),
@@ -321,13 +330,14 @@ func (r *daemonStartupReporter) ObserveMigration(progress store_sqlite.Migration
 	r.publishLocked()
 }
 
-// StoreOpened records successful completion of the actual daemon store builder,
-// after commit, index recreation and schema stamping. Remaining runtime wiring
-// retains the ordinary opening_store phase until Serving.
+// StoreOpened records that the store is open, after commit, index recreation
+// and schema stamping. Remaining runtime wiring retains the ordinary
+// opening_store phase until Serving.
 func (r *daemonStartupReporter) StoreOpened() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.state.StartupPhase = daemon.StartupOpeningStore
+	r.state.StoreAdmitted = true
 	r.state.MigrationVersion = 0
 	r.state.MigrationName = ""
 	r.state.MigrationDetail, r.state.MigrationPercent = "", 0
@@ -366,6 +376,7 @@ func (r *daemonStartupReporter) Serving(backendPath string) {
 	defer r.mu.Unlock()
 	r.state.BackendPath = backendPath
 	r.state.StartupPhase = daemon.StartupServing
+	r.state.StoreAdmitted = true
 	r.state.MigrationVersion = 0
 	r.state.MigrationName = ""
 	r.state.MigrationDetail, r.state.MigrationPercent = "", 0
