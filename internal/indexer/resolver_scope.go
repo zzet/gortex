@@ -14,14 +14,15 @@ import (
 // structural batch: every staged file's declaration surface as it was before
 // the batch evicted it. A stage whose C# using-stamp changed carries none —
 // its declarations may bind differently for every dependent even when they
-// are textually identical, so its keys keep the exhaustive reverse leg.
+// are textually identical, so its keys keep the exhaustive reverse leg. A new file
+// has an empty surface whatever it imports: none of its declarations was there.
 func stagePriorDeclarations(stages []*incrementalBatchStage) map[string]resolver.DeclarationSurface {
 	prior := make(map[string]resolver.DeclarationSurface, len(stages))
 	for _, stage := range stages {
 		if stage == nil || stage.graphPath == "" || stage.result == nil {
 			continue
 		}
-		if csharpVisibilityStampForNodes(stage.priorNodes) != csharpVisibilityStampForNodes(stage.result.Nodes) {
+		if len(stage.priorNodes) > 0 && csharpVisibilityStampForNodes(stage.priorNodes) != csharpVisibilityStampForNodes(stage.result.Nodes) {
 			continue
 		}
 		prior[stage.graphPath] = resolver.DeclarationSurfaceOf(stage.priorNodes)
