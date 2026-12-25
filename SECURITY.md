@@ -273,8 +273,12 @@ presence of one:
   or `.build/`, `rust-analyzer.toml`, `rust-project.json`, `.cargo/config`
   and `.cargo/config.toml`, `rust-toolchain` and `rust-toolchain.toml`,
   `.phpactor.json` and `.phpactor.yml`, `*.pth`, `pyvenv.cfg`, anything under `.venv/`,
-  `venv/` or `site-packages/`, and anything under `node_modules/`,
-  `.ruby-lsp/` or `.terraform/`. Your Gortex config directory
+  `venv/` or `site-packages/`, anything under `node_modules/`,
+  `.yarn/sdks/`, `.pnpm/sdks/` or `.vscode/pnpify/`, `.pnp.cjs`,
+  `.pnp.loader.mjs`, `.ruby-lsp/` or `.terraform/`. The first three SDK
+  locations are where `typescript-language-server` looks for the workspace's
+  `tsserver` before falling back to its own installation. Your Gortex config
+  directory
   (`~/.gortex`, or `$XDG_CONFIG_HOME/gortex`) is refused too, even when a
   tracked root contains it (a dotfiles repository it links into): it is
   matched as spelled, symlink-resolved, case-insensitively on macOS and
