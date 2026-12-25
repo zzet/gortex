@@ -56,6 +56,10 @@ type CheckoutTextQuery struct {
 	// pattern that does not compile is reported as the caller's own error
 	// rather than as a failure to search.
 	Regexp *regexp.Regexp
+	// PathPrefixes keeps the search to files under one of these paths, relative
+	// to the checkout root. It applies before Limit, so matches elsewhere never
+	// use up the limit. Empty means the whole tree.
+	PathPrefixes []string
 	// Limit bounds the matches returned; a non-positive limit returns every
 	// match.
 	Limit int
@@ -160,13 +164,13 @@ func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTe
 	}
 	if q.Regexp != nil {
 		return CheckoutTextAnswer{
-			Matches:   searcher.GrepRegexp(q.Regexp, extractRegexLiterals(q.Query), "", q.Limit),
+			Matches:   searcher.GrepRegexpPaths(q.Regexp, extractRegexLiterals(q.Query), q.PathPrefixes, q.Limit),
 			Served:    true,
 			LookEpoch: lookEpoch,
 		}, nil
 	}
 	return CheckoutTextAnswer{
-		Matches:   searcher.Grep(q.Query, q.Limit),
+		Matches:   searcher.GrepPaths(q.Query, q.PathPrefixes, q.Limit),
 		Served:    true,
 		LookEpoch: lookEpoch,
 	}, nil

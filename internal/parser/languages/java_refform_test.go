@@ -155,6 +155,22 @@ public class C {
 	}
 }
 
+// TestJavaRefForm_UnderscoreAnnotation pins that a leading underscore does
+// not hide a type name from the case test: `@_Internal` references the
+// annotation type like `@Internal` does.
+func TestJavaRefForm_UnderscoreAnnotation(t *testing.T) {
+	src := `class Main {
+	@_Internal
+	void run() {}
+}
+@interface _Internal {}
+`
+	_, edges := runJavaExtract(t, "Main.java", src)
+	if refEdge(edges, graph.EdgeReferences, "unresolved::_Internal", "static_access") == nil {
+		t.Errorf("expected EdgeReferences -> _Internal for @_Internal annotation")
+	}
+}
+
 // TestJavaRefForm_NoFalsePositives pins the capitalization / shadow
 // gates: a bare call `bar()`, an instance call `obj.method()`, a
 // primitive (`int`), and `this.x` must emit no reference-form edge.

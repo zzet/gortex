@@ -97,7 +97,18 @@ import (
 // Taking a guessed call back keeps another call's link in the same row.
 // Go imports in a module with replace directives or a go.work bind only to the
 // package they name, not to a folder sharing the last path segment.
-const ResolutionSemanticsVersion = 27
+// C# types merge only as parts of one type: declared `partial`, with the same
+// namespace, enclosing types and number of type parameters. An unqualified C#
+// type name means the nested type of a type around it before any other type.
+// A C function-pointer call whose slot has no registered function goes back to
+// its unresolved field, also when the graph has no registrations at all.
+// A receiver type that declares no method of the called name, and is no
+// interface, no longer lets a call bind to one of several same-named methods.
+// A method that the receiver type inherits binds to the nearest parent that
+// declares it.
+// A Go receiver assigned from a constructor has the type the constructor returns,
+// not the type its name suggests.
+const ResolutionSemanticsVersion = 28
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

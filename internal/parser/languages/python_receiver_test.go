@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -59,6 +60,94 @@ def free_function(self):
 		}
 	}
 	assert.Equal(t, 3, renderCalls, "every self/cls call site emits an edge")
+}
+
+// TestPyReceiver_ClassNamedCallsBindToDeclaringClass: a call that names a
+// class of the same file (`Pos.from_dict(d)`) binds to that class's method
+// when the class declares it itself. An inherited method
+// (`Leg.from_dict`) and a class from elsewhere (`Other.from_dict`) stay
+// untyped, as before.
+func TestPyReceiver_ClassNamedCallsBindToDeclaringClass(t *testing.T) {
+	src := []byte(`class Pos:
+    @classmethod
+    def from_dict(cls, d):
+        return cls()
+
+
+class Leg(Pos):
+    @classmethod
+    def build(cls, d):
+        return Pos.from_dict(d)
+
+
+def load(d):
+    a = Pos.from_dict(d)
+    b = Leg.from_dict(d)
+    c = Other.from_dict(d)
+    return a, b, c
+`)
+	result, err := NewPythonExtractor().Extract("m.py", src)
+	require.NoError(t, err)
+
+	byLine := map[int]string{}
+	for _, ed := range result.Edges {
+		if ed.Kind == graph.EdgeCalls && strings.HasSuffix(ed.To, ".from_dict") {
+			byLine[ed.Line] = ed.To
+		}
+	}
+	assert.Equal(t, map[int]string{
+		10: "m.py::Pos.from_dict",
+		14: "m.py::Pos.from_dict",
+		15: "unresolved::*.from_dict",
+		16: "unresolved::*.from_dict",
+	}, byLine)
+}
+
+// TestPyReceiver_RebindingKeepsClassNamedCallsUntyped: once the file binds
+// a class's name to anything else, the name may hold any object at a call,
+// so `Pos.from_dict(...)` is not bound to this file's Pos.
+func TestPyReceiver_RebindingKeepsClassNamedCallsUntyped(t *testing.T) {
+	const class = "class Pos:\n    @classmethod\n    def from_dict(cls, d):\n        return cls()\n\n\n"
+	for name, body := range map[string]string{
+		"parameter":              "def f(Pos):\n    return Pos.from_dict({})\n",
+		"default param":          "def f(Pos=None):\n    return Pos.from_dict({})\n",
+		"star param":             "def f(*Pos):\n    return Pos.from_dict({})\n",
+		"assignment":             "def f(other):\n    Pos = other\n    return Pos.from_dict({})\n",
+		"tuple target":           "def f(pair):\n    a, Pos = pair\n    return Pos.from_dict({})\n",
+		"for target":             "def f(xs):\n    for Pos in xs:\n        Pos.from_dict({})\n",
+		"with target":            "def f(cm):\n    with cm as Pos:\n        Pos.from_dict({})\n",
+		"except target":          "def f():\n    try:\n        pass\n    except Exception as Pos:\n        Pos.from_dict({})\n",
+		"lambda param":           "f = lambda Pos: Pos.from_dict({})\n",
+		"comprehension":          "def f(xs):\n    return [Pos.from_dict({}) for Pos in xs]\n",
+		"walrus":                 "def f(g):\n    if (Pos := g()):\n        Pos.from_dict({})\n",
+		"second class":           "class Pos:\n    def from_dict(self, d):\n        pass\n\n\ndef f():\n    return Pos.from_dict({})\n",
+		"relative import":        "def f():\n    from .other import Pos\n    return Pos.from_dict({})\n",
+		"import":                 "import Pos\n\n\ndef f():\n    return Pos.from_dict({})\n",
+		"match capture":          "def f(v):\n    match v:\n        case [Pos]:\n            Pos.from_dict({})\n",
+		"type parameter":         "def f[Pos](x):\n    return Pos.from_dict({})\n",
+		"type alias":             "type Pos = int\n\n\ndef f():\n    return Pos.from_dict({})\n",
+		"nested class":           "class Outer:\n    class Pos:\n        def from_dict(self, d):\n            pass\n\n\ndef f():\n    return Pos.from_dict({})\n",
+		"no rebinding (control)": "def f(d: dict[str, Pos]) -> list[Pos]:\n    x: Pos = Pos.from_dict(d)\n    return [x]\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := NewPythonExtractor().Extract("m.py", []byte(class+body))
+			require.NoError(t, err)
+			var got []string
+			for _, ed := range result.Edges {
+				if ed.Kind == graph.EdgeCalls && strings.Contains(ed.To, "from_dict") {
+					got = append(got, ed.To)
+				}
+			}
+			require.NotEmpty(t, got, "expected a from_dict call edge")
+			for _, to := range got {
+				if name == "no rebinding (control)" {
+					assert.Equal(t, "m.py::Pos.from_dict", to)
+				} else {
+					assert.NotEqual(t, "m.py::Pos.from_dict", to)
+				}
+			}
+		})
+	}
 }
 
 func TestPyReceiver_AnnotatedParametersBind(t *testing.T) {

@@ -816,7 +816,7 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 		}
 	}
 
-	// Fallback: enum method, interface method, or method outside any
+	// Fallback: enum, interface or record method, or method outside any
 	// container — emit flat (legacy `javaQMethod` fallback path).
 	id := filePath + "::" + name
 	if seen[id] {
@@ -831,14 +831,17 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 		FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
 		Language: "java",
 	}
-	// Interface and enum method nodes keep the flat `<file>::<name>` ID (the
+	if enclosing == nil {
+		enclosing = findEnclosingJavaContainer(def.Node, "record_declaration")
+	}
+	// Interface, enum and record method nodes keep the flat `<file>::<name>` ID (the
 	// bench arm and existing graphs depend on it) but carry their declaring
 	// type as Meta["receiver"] so the resolver's exact-type method-call passes
 	// (nodeReceiverType == receiver_type) can bind to them the same way they
 	// bind to class methods.
 	if enclosing != nil {
 		switch enclosing.Type() {
-		case "interface_declaration", "enum_declaration":
+		case "interface_declaration", "enum_declaration", "record_declaration":
 			if recv := javaIdentifierName(enclosing, src); recv != "" {
 				flatNode.Meta = map[string]any{"receiver": recv}
 			}
