@@ -35,6 +35,10 @@ const (
 	// metaFnValueName carries the captured bare identifier on both the
 	// placeholder and the bound edge.
 	metaFnValueName = "fn_value_name"
+
+	// fnRefFormBare is the form of a bare name in a Go file: only a function
+	// can bind it, never a method.
+	fnRefFormBare = "bare"
 )
 
 // ResolveFnValueCallbacks binds each captured function-as-value placeholder to a
@@ -166,6 +170,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 		recvHint, _ := edge.Meta["fn_ref_recv_hint"].(string)
 		ungated, _ := edge.Meta["fn_value_ungated"].(bool)
 		skipGate, _ := edge.Meta["skip_gate"].(bool)
+		form, _ := edge.Meta["fn_ref_form"].(string)
 		var targets []string
 		conf := 0.6
 		origin := graph.OriginASTInferred
@@ -183,7 +188,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 			if targets = resolveFnValueSelfMembersMemo(g, edge.From, name, nameMemo); len(targets) > 0 {
 				conf, origin = 0.85, graph.OriginASTResolved
 			} else {
-				targets = appendTarget(nil, sameFileTarget(edge.FilePath, name))
+				targets = appendTarget(nil, sameFileTarget(edge.FilePath, name, false))
 			}
 		case recvHint != "":
 			if targets = resolveMembersByTypeMemo(g, recvHint, name, nameMemo); len(targets) > 0 {
@@ -193,7 +198,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 				conf = 0.45
 			}
 		default:
-			targets = appendTarget(nil, sameFileTarget(edge.FilePath, name))
+			targets = appendTarget(nil, sameFileTarget(edge.FilePath, name, form == fnRefFormBare))
 			if len(targets) == 0 && ungated {
 				targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, name, nameMemo))
 				conf = 0.45
@@ -216,7 +221,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 				MetaSynthesizedBy: SynthFnValueCallback,
 				MetaProvenance:    ProvenanceHeuristic,
 			}
-			if form, _ := edge.Meta["fn_ref_form"].(string); form != "" {
+			if form != "" {
 				meta["fn_ref_form"] = form
 			}
 			if len(targets) > 1 {
@@ -285,23 +290,24 @@ func landFnValueRegistrations(g graph.Store, batch []*graph.Edge) {
 }
 
 type fnValueFileName struct {
-	file string
-	name string
+	file         string
+	name         string
+	functionOnly bool
 }
 
 // newFnValueSameFileTargetLookup indexes only the (file,name) pairs requested
 // by this pass through the existing metadata-free callable projection. A pair
 // with more than one callable falls back to the legacy GetFileNodes order, so
 // overloads and malformed duplicate declarations remain byte-identical.
-func newFnValueSameFileTargetLookup(g graph.Store, candidates []*graph.Edge) func(string, string) string {
+func newFnValueSameFileTargetLookup(g graph.Store, candidates []*graph.Edge) func(string, string, bool) string {
 	fileNodes := map[string][]*graph.Node{}
-	legacy := func(filePath, name string) string {
+	legacy := func(filePath, name string, functionOnly bool) string {
 		nodes, ok := fileNodes[filePath]
 		if !ok {
 			nodes = g.GetFileNodes(filePath)
 			fileNodes[filePath] = nodes
 		}
-		return resolveFnValueName(nodes, name)
+		return resolveFnValueName(nodes, name, functionOnly)
 	}
 
 	sequencer, ok := g.(graph.CallableBindingNodeSequencer)
@@ -319,37 +325,41 @@ func newFnValueSameFileTargetLookup(g graph.Store, candidates []*graph.Edge) fun
 			continue
 		}
 		name, _ := edge.Meta[metaFnValueName].(string)
-		wanted[fnValueFileName{file: edge.FilePath, name: name}] = struct{}{}
+		form, _ := edge.Meta["fn_ref_form"].(string)
+		wanted[fnValueFileName{edge.FilePath, name, form == fnRefFormBare}] = struct{}{}
 	}
 
 	targets := make(map[fnValueFileName]string, len(wanted))
 	ambiguous := make(map[fnValueFileName]struct{})
 	for node := range sequencer.CallableBindingNodesSeq(graph.KindFunction, graph.KindMethod) {
-		key := fnValueFileName{file: node.FilePath, name: node.Name}
-		if _, requested := wanted[key]; !requested {
-			continue
-		}
-		if prior, found := targets[key]; found && prior != node.ID {
-			ambiguous[key] = struct{}{}
-		} else if !found {
-			targets[key] = node.ID
+		for _, functionOnly := range [...]bool{false, true} {
+			key := fnValueFileName{node.FilePath, node.Name, functionOnly}
+			if _, requested := wanted[key]; !requested || functionOnly && node.Kind != graph.KindFunction {
+				continue
+			}
+			if prior, found := targets[key]; found && prior != node.ID {
+				ambiguous[key] = struct{}{}
+			} else if !found {
+				targets[key] = node.ID
+			}
 		}
 	}
-	return func(filePath, name string) string {
-		key := fnValueFileName{file: filePath, name: name}
+	return func(filePath, name string, functionOnly bool) string {
+		key := fnValueFileName{filePath, name, functionOnly}
 		if _, needsLegacyOrder := ambiguous[key]; needsLegacyOrder {
-			return legacy(filePath, name)
+			return legacy(filePath, name, functionOnly)
 		}
 		return targets[key]
 	}
 }
 
-// resolveFnValueName returns the ID of a function or method named name among
+// resolveFnValueName returns the ID of a function or method named name (with
+// functionOnly, of a function) among
 // fileNodes (the caller's already-fetched same-file node list), or "" when
 // none exists. Same-file scope is the conservative default; per-language
 // capture extends the gate with imported-symbol and C-family file-scope
 // rules on top of this skeleton.
-func resolveFnValueName(fileNodes []*graph.Node, name string) string {
+func resolveFnValueName(fileNodes []*graph.Node, name string, functionOnly bool) string {
 	if name == "" {
 		return ""
 	}
@@ -360,7 +370,7 @@ func resolveFnValueName(fileNodes []*graph.Node, name string) string {
 		if n.Name != name {
 			continue
 		}
-		if n.Kind == graph.KindFunction || n.Kind == graph.KindMethod {
+		if n.Kind == graph.KindFunction || n.Kind == graph.KindMethod && !functionOnly {
 			return n.ID
 		}
 	}

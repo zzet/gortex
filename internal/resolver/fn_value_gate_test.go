@@ -122,6 +122,28 @@ func TestCallbackGateSameFileTier(t *testing.T) {
 	assert.Equal(t, 0.6, e.Confidence, "same-file binding rides the high-confidence tier")
 }
 
+// TestCallbackGateBareGoNameBindsOnlyAFunction pins that a value captured as a
+// bare Go name skips the methods of that name, whichever comes first.
+func TestCallbackGateBareGoNameBindsOnlyAFunction(t *testing.T) {
+	bare := func(name string, line int) *graph.Edge {
+		e := fnValueCandidateEdge("a.go::register", name, "a.go", line)
+		e.Meta["fn_ref_form"] = "bare"
+		return e
+	}
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "a.go::T.handler", Kind: graph.KindMethod, Name: "handler", FilePath: "a.go", StartLine: 1, Language: "go"})
+	g.AddNode(&graph.Node{ID: "a.go::handler", Kind: graph.KindFunction, Name: "handler", FilePath: "a.go", StartLine: 2, Language: "go"})
+	g.AddNode(&graph.Node{ID: "a.go::T.root", Kind: graph.KindMethod, Name: "root", FilePath: "a.go", StartLine: 3, Language: "go"})
+	g.AddNode(&graph.Node{ID: "a.go::register", Kind: graph.KindFunction, Name: "register", FilePath: "a.go", StartLine: 4, Language: "go"})
+	g.AddEdge(bare("handler", 5))
+	g.AddEdge(bare("root", 6))
+
+	assert.Equal(t, 1, ResolveFnValueCallbacks(g))
+	require.NotNil(t, boundCallbackEdge(g, "a.go::register", "a.go::handler"))
+	assert.Nil(t, boundCallbackEdge(g, "a.go::register", "a.go::T.handler"))
+	assert.Nil(t, boundCallbackEdge(g, "a.go::register", "a.go::T.root"))
+}
+
 // TestCallbackGateCrossModuleUngated pins that a qualified-path (ungated)
 // candidate binds to a uniquely-named function cross-module at a lower tier.
 func TestCallbackGateCrossModuleUngated(t *testing.T) {
