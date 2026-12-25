@@ -536,6 +536,7 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	doc := pyDocstringFromDef(def.Node, src)
 	visibility := VisibilityByUnderscore(name)
 	decorators := pyDecoratorNodes(def.Node)
+	isOverload := pyHasOverloadDecorator(decorators, src)
 	complexity, cognitive, loopDepth := 0, 0, 0
 	if def.Node != nil {
 		if body := def.Node.ChildByFieldName("body"); body != nil {
@@ -560,6 +561,9 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 		}
 		if doc != "" {
 			node.Meta["doc"] = doc
+		}
+		if isOverload {
+			node.Meta["py_overload"] = true
 		}
 		ApplyComplexityMeta(node.Meta, complexity, cognitive, loopDepth)
 		if def.Node != nil {
@@ -592,6 +596,9 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	}
 	if doc != "" {
 		meta["doc"] = doc
+	}
+	if isOverload {
+		meta["py_overload"] = true
 	}
 	ApplyComplexityMeta(meta, complexity, cognitive, loopDepth)
 	result.Nodes = append(result.Nodes, &graph.Node{
@@ -833,6 +840,18 @@ func pyDecoratorNodes(defNode *sitter.Node) []*sitter.Node {
 		}
 	}
 	return out
+}
+
+// pyHasOverloadDecorator reports whether any decorator on a function or method
+// is typing.overload (`@overload`, `@t.overload`, `@typing.overload`).
+func pyHasOverloadDecorator(decorators []*sitter.Node, src []byte) bool {
+	for _, dec := range decorators {
+		name, _ := pyDecoratorNameAndArgs(dec, src)
+		if name == "overload" || strings.HasSuffix(name, ".overload") {
+			return true
+		}
+	}
+	return false
 }
 
 // emitPyAnnotationEdges emits an EdgeAnnotated edge per decorator node
