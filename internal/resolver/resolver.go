@@ -6291,10 +6291,9 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	if source != nil {
 		callerLanguage = source.Language
 	}
-	// A dotted Python module (`from pkg.consts import X`) names a file or a
-	// package folder, never a folder named after the whole dotted path, so the
-	// cascade below cannot place it and attribution would record its top-level
-	// package as a pypi module.
+	// A dotted Python module (`from pkg.consts import X`): the cascade below
+	// looks the dotted string up as a folder key and never finds it, so
+	// attribution would record its top-level package as a pypi module.
 	if callerLanguage == "python" && strings.Contains(importPath, ".") {
 		if to, firstParty := r.resolvePythonDottedImport(importPath, callerRepo); to != "" {
 			e.To = to

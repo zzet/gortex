@@ -31,9 +31,9 @@ from google.cloud import storage
 import dual.mod
 `
 	want := map[int]string{
-		1: "repo/{root}pkg/consts.py",
-		2: "repo/{root}pkg/deep/__init__.py",
-		3: "repo/{root}pkg/deep/leaf.py",
+		1: "{repo}{root}pkg/consts.py",
+		2: "{repo}{root}pkg/deep/__init__.py",
+		3: "{repo}{root}pkg/deep/leaf.py",
 		4: "module::pypi:twin",
 		5: "external::pkg.missing",
 		6: "module::pypi:requests",
@@ -42,65 +42,73 @@ import dual.mod
 		// app.integrations.google, never the stdlib or a pypi package.
 		8:  "module::python:stdlib::http",
 		9:  "module::pypi:google",
-		10: "repo/{root}dual/mod/__init__.py",
+		10: "{repo}{root}dual/mod/__init__.py",
 	}
 	for _, storeKind := range []string{"memory", "sqlite"} {
 		for _, root := range []string{"", "src/"} {
-			t.Run(storeKind+"/"+root, func(t *testing.T) {
-				dir := t.TempDir()
-				for rel, body := range map[string]string{
-					root + "pkg/__init__.py":      "",
-					root + "pkg/consts.py":        "MAX_SIZE = 10\n",
-					root + "pkg/consts.pyi":       "MAX_SIZE: int\n",
-					root + "pkg/deep/__init__.py": "",
-					root + "pkg/deep/leaf.py":     "Y = 1\n",
-					// A nested copy of the module doesn't compete with it.
-					"tests/fixtures/pkg/consts.py": "MAX_SIZE = 11\n",
-					// Copies away from an import root are never the module.
-					"one/twin/m.py":                       "D = 1\n",
-					"tests/fixtures/requests/adapters.py": "A = 1\n",
-					"app/main.py":                         caller,
-					"app/__init__.py":                     "",
-					"app/http/__init__.py":                "",
-					"app/http/client.py":                  "C = 1\n",
-					"app/integrations/google/drive.py":    "G = 1\n",
-					// The package wins over a same-named module beside it.
-					root + "dual/mod.py":          "M = 1\n",
-					root + "dual/mod/__init__.py": "M = 2\n",
-				} {
-					writeFileMk(t, filepath.Join(dir, rel), body)
-				}
-				store, idx := indexPythonRepo(t, storeKind, dir)
+			// An unprefixed (single-repository) graph keys its folders
+			// without a repository name.
+			for _, prefix := range []string{"repo", ""} {
+				t.Run(storeKind+"/"+root+"/"+prefix, func(t *testing.T) {
+					dir := t.TempDir()
+					for rel, body := range map[string]string{
+						root + "pkg/__init__.py":      "",
+						root + "pkg/consts.py":        "MAX_SIZE = 10\n",
+						root + "pkg/consts.pyi":       "MAX_SIZE: int\n",
+						root + "pkg/deep/__init__.py": "",
+						root + "pkg/deep/leaf.py":     "Y = 1\n",
+						// A nested copy of the module doesn't compete with it.
+						"tests/fixtures/pkg/consts.py": "MAX_SIZE = 11\n",
+						// Copies away from an import root are never the module.
+						"one/twin/m.py":                       "D = 1\n",
+						"tests/fixtures/requests/adapters.py": "A = 1\n",
+						"app/main.py":                         caller,
+						"app/__init__.py":                     "",
+						"app/http/__init__.py":                "",
+						"app/http/client.py":                  "C = 1\n",
+						"app/integrations/google/drive.py":    "G = 1\n",
+						// The package wins over a same-named module beside it.
+						root + "dual/mod.py":          "M = 1\n",
+						root + "dual/mod/__init__.py": "M = 2\n",
+					} {
+						writeFileMk(t, filepath.Join(dir, rel), body)
+					}
+					store, idx := indexPythonRepoWithPrefix(t, storeKind, dir, prefix)
+					repo := ""
+					if prefix != "" {
+						repo = prefix + "/"
+					}
 
-				check := func(stage string, shift int) {
-					imports := map[int][]string{}
-					var depends []string
-					for _, e := range store.GetOutEdges("repo/app/main.py") {
-						switch e.Kind {
-						case graph.EdgeImports:
-							imports[e.Line-shift] = append(imports[e.Line-shift], e.To)
-						case graph.EdgeDependsOnModule:
-							depends = append(depends, e.To)
+					check := func(stage string, shift int) {
+						imports := map[int][]string{}
+						var depends []string
+						for _, e := range store.GetOutEdges(repo + "app/main.py") {
+							switch e.Kind {
+							case graph.EdgeImports:
+								imports[e.Line-shift] = append(imports[e.Line-shift], e.To)
+							case graph.EdgeDependsOnModule:
+								depends = append(depends, e.To)
+							}
 						}
+						for line, target := range want {
+							assert.Contains(t, imports[line], strings.NewReplacer("{repo}", repo, "{root}", root).Replace(target), "%s: imports on line %d", stage, line)
+						}
+						assert.ElementsMatch(t, []string{"module::pypi:twin", "module::pypi:requests", "module::python:stdlib::os", "module::python:stdlib::http", "module::pypi:google"}, depends, stage)
 					}
-					for line, target := range want {
-						assert.Contains(t, imports[line], strings.ReplaceAll(target, "{root}", root), "%s: imports on line %d", stage, line)
-					}
-					assert.ElementsMatch(t, []string{"module::pypi:twin", "module::pypi:requests", "module::python:stdlib::os", "module::python:stdlib::http", "module::pypi:google"}, depends, stage)
-				}
-				check("fresh index", 0)
+					check("fresh index", 0)
 
-				// A save of the importer resolves through the save pass.
-				writeFileMk(t, filepath.Join(dir, "app/main.py"), "# edited\n"+caller)
-				require.NoError(t, idx.IndexFile(filepath.Join(dir, "app/main.py")))
-				check("importer save", 1)
+					// A save of the importer resolves through the save pass.
+					writeFileMk(t, filepath.Join(dir, "app/main.py"), "# edited\n"+caller)
+					require.NoError(t, idx.IndexFile(filepath.Join(dir, "app/main.py")))
+					check("importer save", 1)
 
-				// A save of an imported module keeps the importer's edge on it.
-				consts := filepath.Join(dir, root+"pkg/consts.py")
-				writeFileMk(t, consts, "# edited\nMAX_SIZE = 10\n")
-				require.NoError(t, idx.IndexFile(consts))
-				check("module save", 1)
-			})
+					// A save of an imported module keeps the importer's edge on it.
+					consts := filepath.Join(dir, root+"pkg/consts.py")
+					writeFileMk(t, consts, "# edited\nMAX_SIZE = 10\n")
+					require.NoError(t, idx.IndexFile(consts))
+					check("module save", 1)
+				})
+			}
 		}
 	}
 }
