@@ -308,3 +308,38 @@ func findCallWithPathMeta(g graph.Store, fromID string) *graph.Edge {
 	}
 	return nil
 }
+
+// TestRustScope_QualifiedTraitPathNotFreeFunc: `<T as FromStr>::from_str(s)`
+// names a trait method, never a module path, so it must not bind to the
+// repository's only free function called from_str.
+func TestRustScope_QualifiedTraitPathNotFreeFunc(t *testing.T) {
+	g := buildRustGraph(t, map[string]string{
+		"src/lib.rs":  "pub mod read;\npub mod text;\n",
+		"src/text.rs": "pub fn from_str(s: &str) -> usize {\n    s.len()\n}\n",
+		"src/read.rs": "use std::str::FromStr;\n\npub fn read<T: FromStr>(s: &str) -> Option<T> {\n    <T as FromStr>::from_str(s).ok()\n}\n",
+	})
+
+	ResolveRustScopeCalls(g)
+
+	free := "src/text.rs::from_str"
+	require.NotNil(t, g.GetNode(free))
+	require.NotContains(t, callTargetsFromRust(g, "src/read.rs::read"), free,
+		"<T as FromStr>::from_str must not link to a free function")
+}
+
+// TestRustScope_QualifiedTraitPathBindsTraitMethod: `<X as A>::go(&x)` binds
+// to the trait's go, not to a free function of the same name.
+func TestRustScope_QualifiedTraitPathBindsTraitMethod(t *testing.T) {
+	g := buildRustGraph(t, map[string]string{
+		"src/lib.rs":  "pub mod a;\npub mod text;\npub mod user;\n",
+		"src/text.rs": "pub fn go() {}\n",
+		"src/a.rs":    "pub trait A {\n    fn go(&self);\n}\n",
+		"src/user.rs": "use crate::a::A;\n\npub fn run<X: A>(x: X) {\n    <X as A>::go(&x);\n}\n",
+	})
+
+	ResolveRustScopeCalls(g)
+
+	targets := callTargetsFromRust(g, "src/user.rs::run")
+	require.NotContains(t, targets, "src/text.rs::go")
+	require.Contains(t, targets, "src/a.rs::A.go")
+}

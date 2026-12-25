@@ -136,7 +136,9 @@ import (
 // never ends at an ordinary folder, and equal matches leave the call open.
 // A Python call through a package that re-exports a name in its __init__.py binds
 // to the definition, also through a chain of packages and a renamed re-export.
-const ResolutionSemanticsVersion = 33
+// A Rust call `<X as Trait>::name()` binds to the method of the repository trait
+// or of X, never to a free function with the same name.
+const ResolutionSemanticsVersion = 34
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
