@@ -1340,7 +1340,45 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		captureGoFrameRoutes(result, root, work, filePath, src)
 	})
 
+	dedupeGoFieldEdges(result)
+
 	return result, nil
+}
+
+// dedupeGoFieldEdges collapses `unresolved::*.field` edges that share
+// (from, to, kind, line) so the graph and the store, which apply opposite
+// keep-first / keep-last rules to such duplicates, agree. The edge carrying
+// receiver_type wins; otherwise the first one stays.
+func dedupeGoFieldEdges(result *parser.ExtractionResult) {
+	type key struct {
+		from, to string
+		kind     graph.EdgeKind
+		line     int
+	}
+	idx := map[key]int{}
+	out := result.Edges[:0]
+	for _, ed := range result.Edges {
+		if !strings.HasPrefix(ed.To, "unresolved::*.") {
+			out = append(out, ed)
+			continue
+		}
+		k := key{ed.From, ed.To, ed.Kind, ed.Line}
+		i, ok := idx[k]
+		if !ok {
+			idx[k] = len(out)
+			out = append(out, ed)
+			continue
+		}
+		if _, has := out[i].Meta["receiver_type"]; !has {
+			if _, new := ed.Meta["receiver_type"]; new {
+				out[i] = ed
+			}
+		}
+	}
+	for i := len(out); i < len(result.Edges); i++ {
+		result.Edges[i] = nil
+	}
+	result.Edges = out
 }
 
 // --- Per-match emit helpers -----------------------------------------
