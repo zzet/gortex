@@ -212,7 +212,7 @@ func TestSaveResolvesOnlyFilesWithNewReferences(t *testing.T) {
 				"go.mod":        "module example.com/fixture\n\ngo 1.22\n",
 				"lib/hub.go":    hub,
 				"lib/other.go":  "package lib\n\nfunc take(n int) int { return n }\n\nfunc keep(s string) string { return s }\n",
-				"lib/caller.go": "package lib\n\nfunc Local() int {\n\tadd := func(n int) {}\n\tadd(One())\n\treturn take(One())\n}\n",
+				"lib/caller.go": "package lib\n\nfunc Local(box struct{ add func(int) }) int {\n\tbox.add(One())\n\treturn take(One())\n}\n",
 			}
 			links := func(f *pointEditWriteFixture) (out []string) {
 				for _, e := range f.store.AllEdges() {

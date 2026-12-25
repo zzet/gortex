@@ -235,6 +235,9 @@ type goDeferredCall struct {
 	receiver   string // selector call receiver text
 	line       int    // 1-based line of call_expression
 	isSelector bool
+	// localCallee marks a plain call whose name the enclosing function
+	// declares itself, so it doesn't reach the package function of that name.
+	localCallee bool
 	// genericInst marks a call whose callee spelled explicit type
 	// arguments. Go writes those exactly like indexing a func-valued
 	// map or field, and like converting to a generic type, so the
@@ -439,6 +442,9 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// by the Temporal wrapper detector to recognise a dispatch whose name
 	// is a forwarded parameter.
 	paramNamesByFunc := map[string]map[string]bool{}
+	// localsByFunc: function/method ID → the names it declares and where
+	// they are in scope.
+	localsByFunc := map[string]*goLocalNames{}
 	// seenIDs: per-file node-ID collision set. Two declarations that build
 	// the same base ID (e.g. two func init()) both survive as distinct nodes
 	// via a line suffix instead of one silently overwriting the other.
@@ -480,12 +486,12 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 
 		case m.Captures["func.def"] != nil:
 			root.WithScratch(func() {
-				e.emitFunction(m, filePath, fileID, src, result, paramsByFunc, paramNamesByFunc, imports, seenIDs)
+				e.emitFunction(m, filePath, fileID, src, result, paramsByFunc, paramNamesByFunc, localsByFunc, imports, seenIDs)
 			})
 
 		case m.Captures["method.def"] != nil:
 			root.WithScratch(func() {
-				e.emitMethod(m, filePath, fileID, src, result, paramsByFunc, paramNamesByFunc, imports, seenIDs)
+				e.emitMethod(m, filePath, fileID, src, result, paramsByFunc, paramNamesByFunc, localsByFunc, imports, seenIDs)
 			})
 
 		case m.Captures["typedef.def"] != nil:
@@ -1085,6 +1091,10 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				From: callerID, To: target,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 			}
+			if localsByFunc[callerID].declared(c.callName, c.callNode.StartByte()) {
+				c.localCallee = true
+				edge.Meta = map[string]any{"local_shadow": true}
+			}
 			stampGoGenericInstantiation(edge, c)
 			applyGoGRPCRegisterMeta(edge, c, src, tenv)
 			applyGoTemporalRegisterMeta(edge, c)
@@ -1401,7 +1411,7 @@ func dedupeGoFieldEdges(result *parser.ExtractionResult) {
 
 // --- Per-match emit helpers -----------------------------------------
 
-func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramsByFunc map[string]typeEnv, paramNamesByFunc map[string]map[string]bool, imports map[string]string, seenIDs map[string]bool) {
+func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramsByFunc map[string]typeEnv, paramNamesByFunc map[string]map[string]bool, localsByFunc map[string]*goLocalNames, imports map[string]string, seenIDs map[string]bool) {
 	name := m.Captures["func.name"].Text
 	def := m.Captures["func.def"]
 	id, ok := disambiguateID(seenIDs, filePath+"::"+name, def.StartLine+1)
@@ -1445,6 +1455,8 @@ func (e *GoExtractor) emitFunction(m parser.QueryResult, filePath, fileID string
 	var bodyPlan *goBodyCapturePlan
 	if body := goFuncBody(def.Node); body != nil {
 		bodyPlan = collectGoBodyCapturePlan(node, body, src)
+		bodyPlan.locals = &goLocalNames{decl: def.Node, src: src}
+		localsByFunc[id] = bodyPlan.locals
 	}
 	scanGoPragmasAboveByte(src, declStartByte, node)
 	result.Nodes = append(result.Nodes, node)
@@ -1498,7 +1510,7 @@ func ownReceiverField(receiver, recvName string) (string, bool) {
 	return rest, true
 }
 
-func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramsByFunc map[string]typeEnv, paramNamesByFunc map[string]map[string]bool, imports map[string]string, seenIDs map[string]bool) {
+func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, paramsByFunc map[string]typeEnv, paramNamesByFunc map[string]map[string]bool, localsByFunc map[string]*goLocalNames, imports map[string]string, seenIDs map[string]bool) {
 	name := m.Captures["method.name"].Text
 	def := m.Captures["method.def"]
 	receiverText := m.Captures["method.receiver"].Text
@@ -1563,6 +1575,8 @@ func (e *GoExtractor) emitMethod(m parser.QueryResult, filePath, fileID string, 
 	var bodyPlan *goBodyCapturePlan
 	if body := goFuncBody(def.Node); body != nil {
 		bodyPlan = collectGoBodyCapturePlan(node, body, src)
+		bodyPlan.locals = &goLocalNames{decl: def.Node, src: src}
+		localsByFunc[id] = bodyPlan.locals
 	}
 	scanGoPragmasAboveByte(src, declStartByte, node)
 	result.Nodes = append(result.Nodes, node)

@@ -6508,10 +6508,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// A restubbed C# using-static bind keeps its tag through the restub;
 	// the tier re-stamps it on a rebind, and nothing else may inherit it.
 	csharpDropStaleUsingStaticTag(e)
-	// A C# simple name the caller's own declaration space binds (local
-	// function, delegate parameter, local) is that binding, which no tier
+	// A C# or Go simple name the caller's own declaration space binds (local
+	// function, parameter, local) is that binding, which no tier
 	// below can point at — the stub stays, honestly unresolved.
-	if csharpLocalShadowed(e) {
+	if localShadowed(e) {
 		stats.Unresolved++
 		return
 	}

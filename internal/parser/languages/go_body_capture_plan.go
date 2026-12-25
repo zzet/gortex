@@ -17,6 +17,7 @@ type goBodyCapturePlan struct {
 	closures []goPlannedClosure
 	channels []*sitter.Node
 	flow     []*sitter.Node
+	locals   *goLocalNames
 }
 type goPlannedClosure struct {
 	node   *sitter.Node
@@ -401,6 +402,7 @@ func emitGoPlannedDataflow(ownerID string, ownerStartLine int, plan *goBodyCaptu
 		result:         result,
 		emittedLocals:  map[string]struct{}{},
 		imports:        imports,
+		locals:         plan.locals,
 	}
 	for _, n := range plan.flow {
 		walker.walk(n)
