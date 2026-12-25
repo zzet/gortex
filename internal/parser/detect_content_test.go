@@ -153,6 +153,10 @@ func TestDetectLanguageContent_QtTranslation(t *testing.T) {
 		"cast to TS":       {"<TS>load();\n", "typescript"},
 		"markup in string": {"const s = `<?xml version=\"1.0\"?><TS version=\"2.1\">`;\n", "typescript"},
 		"empty":            {"", "typescript"},
+
+		"bom before code":     {"\xef\xbb\xbfexport const a = 1;\n", "typescript"},
+		"line comment first":  {"// <?xml is not here\nexport const a = 1;\n", "typescript"},
+		"block comment first": {"/** <TS version=\"2.1\"> */\nexport function f() {}\n", "typescript"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			lang, ok := r.DetectLanguageContent("locale/app_de.ts", []byte(tc.src))
