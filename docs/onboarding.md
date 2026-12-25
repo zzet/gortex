@@ -100,7 +100,7 @@ Then start it for one repository:
 gortex mcp --index . --watch
 ```
 
-The one-shot graph lives in a private store that is deleted on exit, so it is rebuilt on every launch. Add `--server` to expose `/v1/*` on `http://localhost:8765`; for a persistent shared HTTP surface, use `gortex daemon start --http-addr 127.0.0.1:7411` instead.
+The one-shot graph lives in a private store that is deleted on exit, so it is rebuilt on every launch. Set `GORTEX_SERVER_TOKEN` and add `--server` to expose `/v1/*` on `http://localhost:8765` to clients that send this token; for a persistent shared HTTP surface, use `gortex daemon start --http-addr 127.0.0.1:7411` instead.
 
 ### 4. Verify the integration
 
