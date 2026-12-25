@@ -112,7 +112,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		}
 	}
 	if node == nil {
-		return mcp.NewToolResultError("symbol not found: " + id), nil
+		return mcp.NewToolResultError("symbol not found: " + id + s.ownFolderSymbolNote(ctx, id)), nil
 	}
 	id = node.ID
 	if node.StartLine == 0 || node.EndLine == 0 {

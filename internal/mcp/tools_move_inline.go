@@ -92,7 +92,7 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		}
 	}
 	if node == nil {
-		return mcp.NewToolResultError("symbol not found: " + id), nil
+		return mcp.NewToolResultError("symbol not found: " + id + s.ownFolderSymbolNote(ctx, id)), nil
 	}
 	id = node.ID
 	if !isGoSourcePath(node.FilePath) {
@@ -1175,7 +1175,7 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 		}
 	}
 	if node == nil {
-		return mcp.NewToolResultError("symbol not found: " + id), nil
+		return mcp.NewToolResultError("symbol not found: " + id + s.ownFolderSymbolNote(ctx, id)), nil
 	}
 	id = node.ID
 	if !isGoSourcePath(node.FilePath) {
