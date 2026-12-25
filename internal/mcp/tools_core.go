@@ -3655,7 +3655,7 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 	expandCandidates := minTier == graph.OriginTextMatched && node != nil
 	var cands query.NameOnlyCandidates
 	if node != nil {
-		no := query.NameOnlyOptions{IncludeRows: expandCandidates}
+		no := query.NameOnlyOptions{IncludeRows: expandCandidates, ValueUses: true}
 		if expandCandidates && rowFilter != nil {
 			no.Match = rowFilter
 		}
@@ -3707,6 +3707,13 @@ func (s *Server) handleFindUsages(ctx context.Context, req mcp.CallToolRequest) 
 		// among them) is never a mistyped id. Classification reads the
 		// same request-scoped view the query ran on, never the base graph.
 		sg.Caveat = s.zeroEdgeCaveat(ctx, node, id)
+		if sg.NameOnlyCandidates > 0 && sg.Caveat != nil && sg.Caveat.Class == graph.ZeroEdgeLikelyUnused {
+			sg.Caveat = &graph.ZeroEdgeCaveat{
+				Class: graph.ZeroEdgeCoverageIncomplete,
+				Message: "no usage is bound to this symbol, but name_only_candidates counts places that use its name and are " +
+					"bound to nothing, so this is not proof that it is unused; min_tier \"text_matched\" lists them",
+			}
+		}
 	} else if len(sg.Edges) > 0 && graph.WeakUsageEvidenceOnly(sg.Edges) {
 		// Populated, but every usage is a name-only match — the shape a
 		// common symbol name produces. Left uncaveated this reads as proof
