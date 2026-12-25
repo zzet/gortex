@@ -18,8 +18,10 @@ import (
 // of them can overtake its selection: while the files are being bound, or
 // while the query runs. In both places nothing has been served, so an ordinary
 // read starts once more from the original request and answers from the newer
-// save, labelled pending. When the second attempt is overtaken too, the read
-// ends with the typed retriable refusal and carries no usage.
+// save, labelled pending. That holds too when the query outlasted the window
+// for binding pending files, and when the graph took a file over instead. When
+// the second attempt is overtaken too, the read ends with the typed retriable
+// refusal and carries no usage.
 func TestFindUsagesSelectsAgainWhenOvertaken(t *testing.T) {
 	for _, place := range []string{"bind", "query"} {
 		for _, surface := range []string{"raw", "facade"} {
@@ -40,6 +42,18 @@ func TestFindUsagesSelectsAgainWhenOvertaken(t *testing.T) {
 				})
 			}
 		}
+	}
+	for _, event := range []string{"saved_again", "taken_over"} {
+		t.Run("query/raw/window_spent/"+event, func(t *testing.T) {
+			f := newOvertakenUsagesFixture(t, "raw")
+			f.ctx = context.WithValue(f.ctx, projectedReadBudgetKey{}, 3*time.Second)
+			f.outlastWindow, f.takeOver = true, event == "taken_over"
+			result := f.ask(t, "query", false, nil)
+			require.Equal(t, 2, f.calls, "one discarded attempt and one more: %s", resultText(result))
+			require.Equal(t, []string{"main.go::Caller"}, pendingUsageFroms(t, result))
+			// Only the pending content of the peer calls the target.
+			require.EqualValues(t, 1, extractTextResult(t, result)["name_only_candidates"], "the second attempt must bind the pending peer")
+		})
 	}
 	// A read with its own deadline keeps its single selection, and its refusal
 	// stays typed in both places.
@@ -62,6 +76,9 @@ type overtakenUsagesFixture struct {
 	peerCurrent *projectionEntry
 	saved       int
 	calls       int
+
+	outlastWindow bool // the query ends after the window of its attempt
+	takeOver      bool // the graph takes over main.go; the peer is not saved again
 }
 
 func newOvertakenUsagesFixture(t *testing.T, surface string) *overtakenUsagesFixture {
@@ -88,19 +105,31 @@ func newOvertakenUsagesFixture(t *testing.T, surface string) *overtakenUsagesFix
 }
 
 // savePeer commits different bytes to the peer file, as another agent's edit
-// does. Its reindex stays held, so the file is pending again.
+// does. They call the target, which the indexed peer does not. The reindex
+// stays held, so the file is pending again.
 func (f *overtakenUsagesFixture) savePeer(t *testing.T) {
 	t.Helper()
 	f.saved++
 	before := liveEntry(pendingFileProjections, f.peerPath)
 	held, release, err := acquireMutationPath(t.Context(), f.peerPath)
 	require.NoError(t, err)
-	_, err = f.s.commitFileMutation(held, "write_file", "", "", "a_peer.go", f.peerPath, fmt.Appendf(nil, "package probe\n\nfunc Peer() int { return %d }\n", f.saved), 0o600)
+	_, err = f.s.commitFileMutation(held, "write_file", "", "", "a_peer.go", f.peerPath, fmt.Appendf(nil, "package probe\n\nfunc Peer() int { return %d + Target() }\n", f.saved), 0o600)
 	release()
 	require.NoError(t, err)
 	f.peerCurrent = liveEntry(pendingFileProjections, f.peerPath)
 	require.NotNil(t, f.peerCurrent)
 	require.NotSame(t, before, f.peerCurrent)
+}
+
+// takeMainOver publishes main.go to the graph, which then holds its pending
+// bytes and drops the projection.
+func (f *overtakenUsagesFixture) takeMainOver(t *testing.T) {
+	t.Helper()
+	require.NoError(t, f.s.indexer.IndexFile(f.entry.absPath))
+	retirement := f.s.canonicalProjectionRetirement(f.entry.absPath)
+	require.NotNil(t, retirement)
+	retirement.run()
+	require.Nil(t, liveEntry(pendingFileProjections, f.entry.absPath))
 }
 
 // ask sends one find_usages request. The peer is saved again at the named
@@ -114,7 +143,12 @@ func (f *overtakenUsagesFixture) ask(t *testing.T, place string, everyAttempt bo
 	overtakes := 0
 	overtake := func() {
 		onOwner(func() {
-			if overtakes++; overtakes == 1 || everyAttempt {
+			if overtakes++; overtakes > 1 && !everyAttempt {
+				return
+			}
+			if f.takeOver {
+				f.takeMainOver(t)
+			} else {
 				f.savePeer(t)
 			}
 		})
@@ -129,6 +163,9 @@ func (f *overtakenUsagesFixture) ask(t *testing.T, place string, everyAttempt bo
 		result, err := captured.handler(context.WithValue(ctx, checkedProjectionReadObserverKey{}, observer), req)
 		if place == "query" {
 			overtake()
+		}
+		if deadline, ok := ctx.Value(projectedSourceDeadlineKey{}).(time.Time); f.outlastWindow && f.calls == 1 && ok {
+			time.Sleep(time.Until(deadline) + time.Millisecond)
 		}
 		return result, err
 	})
