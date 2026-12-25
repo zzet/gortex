@@ -2993,6 +2993,29 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError("new_name is the same as the current name"), nil
 	}
 
+	linksPending := s.multiIndexer.StartupLinksPending()
+	var quiet reindexSnapshot
+	if !dryRun {
+		snapshot, refusal, err := s.referenceReadGate(ctx, &req)
+		if err != nil {
+			return nil, err
+		}
+		if refusal != nil {
+			return refusal, nil
+		}
+		quiet = snapshot
+		if node = s.engineFor(ctx).GetSymbol(id); node == nil {
+			return reindexInFlightRefusal(), nil
+		}
+		renamed := []*graph.Node{node}
+		if isCppMethodNode(node) {
+			renamed = s.cppMethodsNamed(ctx, oldName)
+		}
+		if parked := s.parkedReferences(renamed); len(parked) > 0 {
+			return pendingRebindRefusal(parked), nil
+		}
+	}
+
 	// Resolve abs paths per node/edge — single rootPath is wrong in
 	// multi-repo mode where each repo has its own root.
 	resolvePath := func(graphPath string) string {
@@ -3046,16 +3069,25 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	// virtual method, the rest of its override family. See rename_cpp.go.
 	var usageEdges []*graph.Edge
 	if isCppMethodNode(node) {
+		refuse := func(reason string) (*mcp.CallToolResult, error) {
+			if !quiet.unchanged() {
+				return reindexInFlightRefusal(), nil
+			}
+			if linksPending && dryRun {
+				reason += "; " + s.unresolvedReferencesNote()
+			}
+			return mcp.NewToolResultError("rename refused: " + reason), nil
+		}
 		plan, refusal := s.planCppMethodRename(ctx, s.engineFor(ctx), node, resolvePath)
 		if refusal != "" {
-			return mcp.NewToolResultError("rename refused: " + refusal), nil
+			return refuse(refusal)
 		}
 		// A provisional edit is reported but never written. Leaving a
 		// declaration or a family member behind does not compile, so a
 		// pending file among them refuses the whole rename instead.
 		for _, site := range append([]cppRenameSite{{file: node.FilePath, line: node.StartLine, reason: "definition"}}, plan.sites...) {
 			if pendingFiles[site.file] {
-				return mcp.NewToolResultError(fmt.Sprintf("rename refused: %s:%d (%s) is in a file whose relations are still pending, so it could only be a provisional edit; retry once the file is reindexed", site.file, site.line, site.reason)), nil
+				return refuse(fmt.Sprintf("%s:%d (%s) is in a file whose relations are still pending, so it could only be a provisional edit; retry once the file is reindexed", site.file, site.line, site.reason))
 			}
 		}
 		for _, site := range plan.sites {
@@ -3066,7 +3098,7 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 			srcLine := s.readSingleLineAt(ctx, resolvePath(site.file), site.line)
 			newText, ok := rewrite(srcLine)
 			if !ok {
-				return mcp.NewToolResultError(fmt.Sprintf("rename refused: %s:%d (%s) does not name %s", site.file, site.line, site.reason, oldName)), nil
+				return refuse(fmt.Sprintf("%s:%d (%s) does not name %s", site.file, site.line, site.reason, oldName))
 			}
 			editSeen[key] = true
 			edits = append(edits, renameEdit{
@@ -3212,6 +3244,9 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	reported := append(append([]renameEdit(nil), verified...), provisional...)
 	label := s.labelRelations(ctx, gaps, []string{id}, nil)
 	respond := func(payload map[string]any) (*mcp.CallToolResult, error) {
+		if linksPending && dryRun {
+			s.noteUnresolvedReferences(payload)
+		}
 		if isCompact(req) && dryRun {
 			return label.decorate(mcp.NewToolResultText(compactRenameConsumer(payload, reported, label))), nil
 		}
@@ -3285,6 +3320,10 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 		resp["written"] = false
 		resp["files"] = previewRenameWrites(writes)
 		return respond(resp)
+	}
+
+	if !quiet.unchanged() {
+		return reindexInFlightRefusal(), nil
 	}
 
 	results := s.commitRenameWrites(ctx, writes, releaseMutation)

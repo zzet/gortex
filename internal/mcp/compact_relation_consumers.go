@@ -78,6 +78,9 @@ func compactRenameConsumer(payload map[string]any, edits []renameEdit, label rel
 		fmt.Fprintf(&b, "edit\t%q\t%d\t%q\t%q\t%q\t%q\n", row.File, row.Line, row.OldText, row.NewText, row.Confidence, row.Reason)
 	}
 	fmt.Fprintf(&b, "rename_status\t%q\t%t\n", payload["status"], payload["written"])
+	if note, ok := payload["reference_count_note"].(string); ok {
+		fmt.Fprintf(&b, "reference_count_note\t%q\n", note)
+	}
 	compactConsumerPendingFiles(&b, label)
 	return b.String()
 }

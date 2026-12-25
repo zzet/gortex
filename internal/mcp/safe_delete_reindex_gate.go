@@ -138,6 +138,22 @@ func (s *Server) quietReindexSnapshot(ctx context.Context, deadline time.Time) (
 	}
 }
 
+func (s *Server) referenceReadGate(ctx context.Context, req *mcp.CallToolRequest) (reindexSnapshot, *mcp.CallToolResult, error) {
+	if s.multiIndexer.StartupLinksPending() {
+		return reindexSnapshot{}, s.unresolvedReferencesRefusal(), nil
+	}
+	return s.quietReindexSnapshot(ctx, relationWaitDeadline(ctx, takeRequestFreshness(req)))
+}
+
+func (s *Server) noteUnresolvedReferences(payload map[string]any) {
+	payload["complete"] = false
+	payload["reference_count_note"] = s.unresolvedReferencesNote()
+}
+
+func (s *Server) unresolvedReferencesNote() string {
+	return "not final: the references in the index are not resolved yet" + s.warmupSnapshot().progress() + ", so more of them can appear"
+}
+
 func (s *Server) unresolvedReferencesRefusal() *mcp.CallToolResult {
 	w := s.warmupSnapshot()
 	data := map[string]any{"reason": "references_unresolved", "retry_scope": "read_only", "delivery_unknown": false}
@@ -149,7 +165,7 @@ func (s *Server) unresolvedReferencesRefusal() *mcp.CallToolResult {
 	}
 	return NewStructuredErrorResult(StructuredError{
 		ErrorCode: ErrCodeFileViewPending,
-		Message:   "the references in the index are not resolved yet" + w.progress() + " and cannot be counted; nothing was deleted; " + hint,
+		Message:   "the references in the index are not resolved yet" + w.progress() + " and cannot be counted; nothing was changed; " + hint,
 		Retriable: true,
 		Data:      data,
 	})

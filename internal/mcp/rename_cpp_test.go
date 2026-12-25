@@ -7,8 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
@@ -19,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/search"
 )
 
 func setupCppRenameServer(t *testing.T, files map[string]string) (*Server, string) {
@@ -396,4 +401,157 @@ func TestRenameSymbol_CppExportMacroClassInFamily(t *testing.T) {
 	require.False(t, res.IsError, "%v", res.Content)
 	sites := renameEditSites(t, decodeRenameResp(t, res))
 	assert.Subset(t, sites, []string{"Base.h:5", "DApi.cpp:2", "DApi.h:5", "DOther.h:5", "DPlain.h:5"})
+}
+
+func TestRenameSymbol_CppRefusesWhileTheBaseMethodIsParkedForRebind(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		parksOverrides bool
+	}{
+		{"override edges dropped", false},
+		{"override edges parked", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := cppFamilyFiles()
+			srv, dir := setupCppRenameServer(t, files)
+			addCppOverrideFamilyEdges(srv)
+			var parked []graph.EdgeReindex
+			for _, e := range append([]*graph.Edge(nil), srv.graph.GetInEdges("Base.cpp::Base.Tick")...) {
+				switch {
+				case e.Kind == graph.EdgeOverrides && !tc.parksOverrides:
+					srv.graph.RemoveEdge(e.From, e.To, e.Kind)
+				case e.Kind == graph.EdgeOverrides || e.Kind == graph.EdgeCalls:
+					oldTo := e.To
+					srv.graph.RemoveEdge(e.From, graph.UnresolvedMarker+"*.Tick", e.Kind)
+					graph.StashRestubProvenance(e)
+					e.To = graph.UnresolvedMarker + "*.Tick"
+					parked = append(parked, graph.EdgeReindex{Edge: e, OldTo: oldTo})
+				}
+			}
+			srv.graph.ReindexEdges(parked)
+			require.NotEmpty(t, srv.parkedReferences([]*graph.Node{srv.graph.GetNode("Base.cpp::Base.Tick")}))
+
+			for _, id := range []string{"Base.cpp::Base.Tick", "DPlain.cpp::DPlain.Tick", "DOther.cpp::DOther.Tick"} {
+				res := callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{"id": id, "new_name": "Step"})
+				require.True(t, res.IsError, id)
+				text, ok := singleTextContent(res)
+				require.True(t, ok, id)
+				assert.Contains(t, text, `"error_code":"file_view_pending"`, id)
+				assert.Contains(t, text, `"reason":"references_pending_rebind"`, id)
+			}
+			assert.Equal(t, files, cppRenameFiles(t, dir, files))
+		})
+	}
+}
+
+func TestRenameSymbol_CppReindexDuringPlanningIsRetriable(t *testing.T) {
+	files := cppFamilyFiles()
+	dir := t.TempDir()
+	for name, src := range files {
+		writeGapFile(t, filepath.Join(dir, name), src)
+	}
+	g := graph.New()
+	idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	idx.ResolveAll()
+	srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
+	addCppOverrideFamilyEdges(srv)
+
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	var enteredOnce, saveOnce sync.Once
+	t.Cleanup(indexer.SetStructuralReplaceHookForTest(func(writer string, paths []string) {
+		if (writer == "indexFile" || writer == "structuralBatch") && slices.ContainsFunc(paths, func(p string) bool { return strings.HasSuffix(p, "Base.cpp") }) {
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+		}
+	}))
+	t.Cleanup(func() { releaseOnce(release) })
+	done := make(chan error, 1)
+	srv.engine = query.NewEngine(edgeReadSpy{Store: g, beforeOut: func(id string) {
+		if id != "DPlain.cpp::DPlain.Tick" {
+			return
+		}
+		saveOnce.Do(func() {
+			base := filepath.Join(dir, "Base.cpp")
+			writeGapFile(t, base, files["Base.cpp"]+"\nvoid Extra()\n{\n}\n")
+			go func() { done <- idx.IndexFile(base) }()
+			awaitGap(t, entered, "the re-index of Base.cpp")
+		})
+	}})
+
+	res := callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{"id": "DPlain.cpp::DPlain.Tick", "new_name": "Step"})
+	text, ok := singleTextContent(res)
+	require.True(t, ok)
+	assert.Contains(t, text, `"reason":"reindex_in_flight"`)
+	releaseOnce(release)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(reindexGapBound):
+		t.Fatal("the re-index did not finish")
+	}
+}
+
+func TestRenameSymbol_CppOverrideReboundDuringPlanningWritesNothing(t *testing.T) {
+	files := cppFamilyFiles()
+	srv, dir := setupCppRenameServer(t, files)
+	addCppOverrideFamilyEdges(srv)
+	base, other := "Base.cpp::Base.Tick", "DOther.cpp::DOther.Tick"
+	var edge *graph.Edge
+	for _, e := range srv.graph.GetInEdges(base) {
+		if e.Kind == graph.EdgeOverrides && e.From == other {
+			edge = e
+		}
+	}
+	require.NotNil(t, edge)
+	placeholder := graph.UnresolvedMarker + "*.Tick"
+	srv.graph.RemoveEdge(other, placeholder, graph.EdgeOverrides)
+	graph.StashRestubProvenance(edge)
+	edge.To = placeholder
+	srv.graph.ReindexEdges([]graph.EdgeReindex{{Edge: edge, OldTo: base}})
+	require.NotEmpty(t, srv.parkedReferences([]*graph.Node{srv.graph.GetNode(base)}))
+
+	var once sync.Once
+	srv.engine = query.NewEngine(edgeReadSpy{Store: srv.graph, afterIn: func(id string) {
+		if id == base {
+			once.Do(func() {
+				edge.To = base
+				srv.graph.ReindexEdges([]graph.EdgeReindex{{Edge: edge, OldTo: placeholder}})
+			})
+		}
+	}})
+	res := callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{"id": "DPlain.cpp::DPlain.Tick", "new_name": "Step"})
+	text, ok := singleTextContent(res)
+	require.True(t, ok)
+	assert.Contains(t, text, `"reason":"references_pending_rebind"`)
+	assert.Equal(t, files, cppRenameFiles(t, dir, files))
+}
+
+func TestRenameSymbol_CppDryRunRefusalAtStartupCarriesTheNote(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "repo-a")
+	require.NoError(t, os.MkdirAll(root, 0o755))
+	for name, src := range cppFamilyFiles() {
+		writeGapFile(t, filepath.Join(root, name), src)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	gc := &config.GlobalConfig{Repos: []config.RepoEntry{{Path: root, Name: "repo-a"}}}
+	gc.SetConfigPath(cfgPath)
+	require.NoError(t, gc.Save())
+	cm, err := config.NewConfigManager(cfgPath)
+	require.NoError(t, err)
+	g := graph.New()
+	mi := indexer.NewMultiIndexer(g, testRegistry(), search.NewNull(), cm, zap.NewNop())
+	srv := NewServer(query.NewEngine(g), g, nil, nil, zap.NewNop(), nil, MultiRepoOptions{MultiIndexer: mi, ConfigManager: cm})
+	mi.BeginParallelBatch()
+	_, err = mi.TrackRepoCtx(t.Context(), cm.Global().ReposSnapshot()[0])
+	require.NoError(t, err)
+	require.True(t, mi.StartupLinksPending())
+
+	res := callToolByName(t, srv, context.Background(), "rename_symbol", map[string]any{"id": "repo-a/DPlain.cpp::DPlain.Tick", "new_name": "Step", "dry_run": true})
+	text, ok := singleTextContent(res)
+	require.True(t, ok)
+	assert.Contains(t, text, "rename refused")
+	assert.Contains(t, text, "not final")
 }
