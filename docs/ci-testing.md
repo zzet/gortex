@@ -346,9 +346,10 @@ their policy check. A full test selection does not change cache behavior.
 ## Test partitions
 
 Linux and Windows run `indexer:1/4` to `indexer:4/4`, `mcp:1/2`, `mcp:2/2`,
-`store` and `rest`. macOS runs `indexer:1/2`, `indexer:2/2`, `mcp`, `store` and
+`store`, `tstypes` (`internal/semantic/tstypes`) and `rest`. macOS runs `indexer:1/2`, `indexer:2/2`, `mcp`, `store` and
 `rest`: an account runs at most five macOS jobs at a time, so more of them would
-only wait for each other. `internal/citest/policy.json` holds both lists.
+only wait for each other. A package group without a job on a target runs in that
+target's `rest` job, as `tstypes` does on macOS. `internal/citest/policy.json` holds both lists.
 The default is a 45-minute internal test budget inside a 55-minute job limit. On
 GitHub's slower Linux machines an indexer shard alone takes up to 35 minutes.
 The two native macOS indexer shards, `indexer-race`, and `mcp` get 55 minutes
@@ -359,8 +360,8 @@ On every target, `rest-cli-bench` gives `cmd/gortex` and every package under
 about seven minutes and the rest of `rest` about 26, so sharing one budget left
 almost no room for a rerun.
 macOS `indexer-race` has its own budget for watcher race tests. The deep
-layout is 25 test jobs; a plain push to `main` runs 24 (no `indexer-race`),
-and a pull request without `ci:macos` or `ci:full` runs at most 18.
+layout is 27 test jobs; a plain push to `main` runs 26 (no `indexer-race`),
+and a pull request without `ci:macos` or `ci:full` runs at most 20.
 `go run ./scripts/ci-test --check-workflow .github/workflows/ci.yml` checks that
 each target covers every group exactly once.
 
