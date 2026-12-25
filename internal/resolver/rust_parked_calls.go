@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -45,16 +46,20 @@ func (r *Resolver) followParkedRustCall(e *graph.Edge, stats *ResolveStats) bool
 	default:
 		return false // the ID has a line, because the file declares the name twice: lines move
 	}
-	home := r.rustHome(owner, file, caller.RepoPrefix, last, e)
+	home, only := r.rustHome(owner, file, caller.RepoPrefix, last, e)
 	var here, moved []*graph.Node
+	added := false
 	for _, n := range r.cachedFindNodesByNameInRepoForEdge(name, caller.RepoPrefix, e) {
-		if n == nil || n.Language != "rust" || n.Kind != graph.KindFunction && n.Kind != graph.KindMethod ||
-			rustBaseTypeName(nodeReceiverType(n)) != owner {
+		if n == nil || n.Language != "rust" || n.Kind != graph.KindFunction && n.Kind != graph.KindMethod {
+			continue
+		}
+		added = added || n.ID != prev && r.addedBySave(n)
+		if rustBaseTypeName(nodeReceiverType(n)) != owner {
 			continue
 		}
 		if n.FilePath == file {
 			here = append(here, n)
-		} else if home != "" && (n.FilePath == home || last.Others == "" && rustSameCrate(n.FilePath, home)) ||
+		} else if home != "" && (n.FilePath == home || only && last.Others == "" && rustSameCrate(n.FilePath, home)) ||
 			owner == "" && rustModuleFile(n.FilePath) == rustModuleFile(file) {
 			moved = append(moved, n)
 		}
@@ -66,8 +71,8 @@ func (r *Resolver) followParkedRustCall(e *graph.Edge, stats *ResolveStats) bool
 	if len(target) != 1 || len(here) == 1 && here[0].ID != prev {
 		return false
 	}
-	if len(here) == 1 && last.Origin == graph.OriginTextMatched {
-		return false // a guess, made while its type was away perhaps: the name says it anew
+	if last.Origin == graph.OriginTextMatched && added {
+		return false // a guess, made without what the save adds: the name says it anew
 	}
 	e.To = target[0].ID
 	graph.FollowLastTarget(e)
@@ -77,27 +82,67 @@ func (r *Resolver) followParkedRustCall(e *graph.Edge, stats *ResolveStats) bool
 
 // rustHome returns the file that has the type owner now which file had, or "": of the
 // types with the name in its crate, the only one in no file of last.Others, which had one
-// before already. If file is one of them, it had two. If its crate has none and the type
-// may leave it, that is the only one in the repository. A type that no file declares, but
-// a macro, is still where it was.
-func (r *Resolver) rustHome(owner, file, repo string, last graph.FormerTarget, e *graph.Edge) string {
+// before already. If file is one of them, it had two. If its crate has none, that may be
+// one in another crate (rustTypesFrom). A type that no file declares, but a macro, is
+// still where it was. If several are left, because two types of the name have moved in one
+// save, it is the one in the module of file, and not the only one.
+func (r *Resolver) rustHome(owner, file, repo string, last graph.FormerTarget, e *graph.Edge) (home string, only bool) {
 	others := strings.Split(last.Others, "\n")
 	if owner == "" || slices.Contains(others, file) {
-		return ""
+		return "", false
 	}
 	named := r.cachedFindNodesByNameInRepoForEdge(owner, repo, e)
 	types := rustTypesInCrate(named, file)
-	if len(types) == 0 && last.Leaves {
-		types = rustTypes(named)
+	if len(types) == 0 {
+		types = r.rustTypesFrom(file, owner, rustTypes(named))
 	}
 	if len(types) == 0 {
-		return file
+		return file, true
 	}
 	types = slices.DeleteFunc(types, func(t *graph.Node) bool { return slices.Contains(others, t.FilePath) })
-	if len(types) != 1 {
-		return ""
+	if only = len(types) == 1; !only {
+		module := rustModuleFile(file)
+		types = slices.DeleteFunc(types, func(t *graph.Node) bool {
+			return rustModuleFile(t.FilePath) != module && !strings.HasPrefix(t.FilePath, strings.TrimSuffix(module, ".rs")+"/")
+		})
 	}
-	return types[0].FilePath
+	if len(types) != 1 {
+		return "", false
+	}
+	return types[0].FilePath, only
+}
+
+// rustTypesFrom returns which of types, all of the name owner and in other crates, the one
+// that file had can be now: file re-exports it from their crate, or it is gone and that has
+// the same file in a crate of the same name, since the folder of the crate has moved.
+func (r *Resolver) rustTypesFrom(file, owner string, types []*graph.Node) []*graph.Node {
+	if len(types) == 0 {
+		return nil
+	}
+	var from []string // crates
+	there := r.cachedGetNode(file) != nil
+	if there {
+		for _, e := range r.graph.GetOutEdges(file) {
+			source, _ := e.Meta["rust_source_use_path"].(string)
+			if e.Kind == graph.EdgeImports && e.Meta["reexport"] == true && rustUseGives(source, owner) {
+				crate, _, _ := strings.Cut(source, "::")
+				from = append(from, crate)
+			}
+		}
+	}
+	old := rustCrateOf(file)
+	return slices.DeleteFunc(types, func(t *graph.Node) bool {
+		crate := rustCrateOf(t.FilePath)
+		if there {
+			return !slices.Contains(from, rustCrateName(crate))
+		}
+		return path.Base(crate) != path.Base(old) || strings.TrimPrefix(t.FilePath, crate) != strings.TrimPrefix(file, old)
+	})
+}
+
+// rustUseGives reports whether an import with this path has something of the name.
+func rustUseGives(source, name string) bool {
+	return strings.HasSuffix(source, "::*") || slices.ContainsFunc(parseRustUseBindings(source), func(use rustUseBinding) bool { return use.local == name })
 }
 
 // rustTypes returns the types among nodes.
@@ -132,8 +177,8 @@ type RustMoves struct {
 }
 
 type rustMove struct {
-	others       string // files, one per line
-	away, leaves bool
+	others string // files, one per line
+	away   bool
 }
 
 // NewRustMoves returns the RustMoves of a file which has fresh from now on. The files of
@@ -149,8 +194,8 @@ func RustRenames(saved map[string]*parser.ExtractionResult) func(file, owner str
 	type name struct{ crate, local string }
 	names := sync.OnceValue(func() map[name]bool {
 		names := make(map[name]bool)
-		for path, result := range saved {
-			if result == nil || !strings.HasSuffix(path, ".rs") {
+		for file, result := range saved {
+			if result == nil || !strings.HasSuffix(file, ".rs") {
 				continue
 			}
 			for _, e := range result.Edges {
@@ -160,7 +205,7 @@ func RustRenames(saved map[string]*parser.ExtractionResult) func(file, owner str
 				source, _ := e.Meta["rust_source_use_path"].(string)
 				for _, use := range parseRustUseBindings(source) {
 					if rustUseBindingName(use.source) != use.local {
-						names[name{rustAliasCrate(path), use.local}] = true
+						names[name{rustAliasCrate(file), use.local}] = true
 					}
 				}
 			}
@@ -171,7 +216,8 @@ func RustRenames(saved map[string]*parser.ExtractionResult) func(file, owner str
 }
 
 // Park notes on e, which the save has just parked, how far it may go from method, its
-// target until now, whose ID the save removes.
+// target until now, whose ID the save removes. If its file did not have the type, only the
+// methods go, and the rules for names find them.
 func (m *RustMoves) Park(e *graph.Edge, method *graph.Node) {
 	owner := rustBaseTypeName(nodeReceiverType(method))
 	if method.Language != "rust" || method.Kind != graph.KindMethod || owner == "" {
@@ -179,14 +225,14 @@ func (m *RustMoves) Park(e *graph.Edge, method *graph.Node) {
 	}
 	move, known := m.types[owner]
 	if !known {
-		before := m.g.GetFileNodes(method.FilePath)
-		gone, renamed := m.now(owner, method.FilePath, before)
-		move = rustMove{others: m.others(owner, method, before, renamed), away: gone && !renamed}
-		move.leaves = move.away && m.leaves(owner, method, before)
+		if before := m.g.GetFileNodes(method.FilePath); rustTypeNames(before)[owner] {
+			gone, renamed := m.now(owner, method.FilePath, before)
+			move = rustMove{others: m.others(owner, method, before, renamed), away: gone && !renamed}
+		}
 		m.types[owner] = move
 	}
 	if move.others != "" || move.away {
-		graph.ConfineRestub(e, move.others, move.leaves)
+		graph.ConfineRestub(e, move.others)
 	}
 }
 
@@ -233,22 +279,6 @@ func (m *RustMoves) others(owner string, method *graph.Node, before []*graph.Nod
 		files = append(files, method.FilePath)
 	}
 	return strings.Join(files, "\n")
-}
-
-// leaves reports whether the type owner may have gone to another crate: its old file goes
-// or re-exports the name, and no other crate has had another type of it.
-func (m *RustMoves) leaves(owner string, method *graph.Node, before []*graph.Node) bool {
-	if m.fresh != nil && !slices.ContainsFunc(m.fresh.Edges, func(e *graph.Edge) bool {
-		source, _ := e.Meta["rust_source_use_path"].(string)
-		return e.Kind == graph.EdgeImports && e.Meta["reexport"] == true && (strings.HasSuffix(source, "::*") ||
-			slices.ContainsFunc(parseRustUseBindings(source), func(use rustUseBinding) bool { return use.local == owner }))
-	}) {
-		return false
-	}
-	members := rustMembers(before, owner)
-	return !slices.ContainsFunc(rustTypes(m.g.FindNodesByNameInRepo(owner, method.RepoPrefix)), func(t *graph.Node) bool {
-		return !rustSameCrate(t.FilePath, method.FilePath) && !m.reexports(t, owner) && !m.copyOf(t, owner, members)
-	})
 }
 
 func (m *RustMoves) reexports(t *graph.Node, owner string) bool {

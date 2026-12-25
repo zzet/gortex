@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"cmp"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -131,5 +132,35 @@ func TestRustMovesKeepsCallsFromAnotherType(t *testing.T) {
 			graph.RestoreRestubProvenance(call)
 			require.Empty(t, call.Meta, "the note goes with the memory")
 		})
+	}
+}
+
+func TestRustPathNames(t *testing.T) {
+	const a, user = "app/src/a.rs", "app/src/deep/user.rs"
+	for _, tc := range []struct {
+		path, from string
+		target     graph.Node
+		want       bool
+	}{
+		{"crate::a::Config", "deep::user", graph.Node{FilePath: a, Meta: map[string]any{"receiver": "Config"}}, true},
+		{"crate::a::Config", "deep::user", graph.Node{FilePath: "app/src/a/mod.rs", Meta: map[string]any{"receiver": "Config"}}, true},
+		{"crate::a::Config", "deep::user", graph.Node{FilePath: "app/src/b.rs", Meta: map[string]any{"receiver": "Config"}}, false},
+		{"crate::a::Config", "deep::user", graph.Node{FilePath: "app/src/deep/a.rs", Meta: map[string]any{"receiver": "Config"}}, false},
+		{"crate::Config", "deep::user", graph.Node{FilePath: a, Meta: map[string]any{"receiver": "Config"}}, false},
+		{"crate::Config", "deep::user", graph.Node{FilePath: "app/src/lib.rs", Meta: map[string]any{"receiver": "Config"}}, true},
+		{"crate::a", "deep::user", graph.Node{FilePath: a}, true},
+		{"crate::a::tests", "deep::user", graph.Node{FilePath: a, Meta: map[string]any{"scope_mod": "tests"}}, true},
+		{"crate::a", "deep::user", graph.Node{FilePath: a, Meta: map[string]any{"scope_mod": "tests"}}, false},
+		{"super::super::a", "deep::user", graph.Node{FilePath: a}, true},
+		{"super::a", "deep::user", graph.Node{FilePath: a}, false},
+		{"super::a", "deep::user", graph.Node{FilePath: "app/src/deep/a.rs"}, true},
+		{"self", "deep::user", graph.Node{FilePath: user}, true},
+		{"Config", "deep::user", graph.Node{FilePath: user, Meta: map[string]any{"receiver": "Config"}}, true},
+		{"Config", "deep::user", graph.Node{FilePath: a, Meta: map[string]any{"receiver": "Config"}}, false},
+		{"crate::a", "deep::user", graph.Node{FilePath: "crates/core-lib/src/a.rs"}, false},
+		{"core_lib::a", "deep::user", graph.Node{FilePath: "crates/core-lib/src/a.rs"}, true},
+		{"other::a", "deep::user", graph.Node{FilePath: "crates/core-lib/src/a.rs"}, false},
+	} {
+		require.Equal(t, tc.want, rustPathNames(strings.Split(tc.path, "::"), tc.from, &graph.Node{FilePath: user}, &tc.target), "%s to %s %v", tc.path, tc.target.FilePath, tc.target.Meta)
 	}
 }
