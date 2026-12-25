@@ -354,6 +354,15 @@ type goDeferredTypeRef struct {
 	kind     graph.EdgeKind
 }
 
+// target names the type by its import path when it is qualified, so that a use
+// links to that package's type and never to another type of the same name.
+func (r goDeferredTypeRef) target(imports map[string]string) string {
+	if importPath := imports[r.pkg]; r.pkg != "" && importPath != "" {
+		return "unresolved::extern::" + importPath + "::" + r.typeName
+	}
+	return "unresolved::" + r.typeName
+}
+
 type goDeferredValueSel struct {
 	field    string
 	receiver string
@@ -1199,7 +1208,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			callerID = filePath
 		}
 		result.Edges = append(result.Edges, &graph.Edge{
-			From: callerID, To: "unresolved::" + r.typeName,
+			From: callerID, To: r.target(imports),
 			Kind: r.kind, FilePath: filePath, Line: r.line,
 		})
 	}
@@ -1211,7 +1220,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			callerID = filePath
 		}
 		result.Edges = append(result.Edges, &graph.Edge{
-			From: callerID, To: "unresolved::" + r.typeName,
+			From: callerID, To: r.target(imports),
 			Kind: r.kind, FilePath: filePath, Line: r.line,
 		})
 	}
