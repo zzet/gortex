@@ -92,6 +92,11 @@ func TestRunPreEnrichResolveFilesFallsBackOnIncomingRefusal(t *testing.T) {
 			} else {
 				require.Equal(t, 1, exactPasses)
 			}
+			linked := 1
+			if tc.refuseSame || tc.refuseFrom > 0 {
+				linked = 0 // the whole-graph pass has done it
+			}
+			require.Equal(t, linked, logs.FilterMessage("startup resolve: arguments linked to parameters").Len())
 		})
 	}
 }

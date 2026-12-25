@@ -44,7 +44,7 @@ func TestContractInputRetryRebuildsAncestryAndRetiresRefusal(t *testing.T) {
 						require.NotContains(t, firstReader.GetOutEdges(sourceID), marker)
 						correct := func() {
 							var err error
-							correction, err = f.store.BeginDerivedCorrection(context.Background(), store_sqlite.DerivedCorrectionRequest{GenerationID: initial.CommitGenerationID, Pass: "capability", FromVersion: 1, ToVersion: 2, EdgeKinds: []graph.EdgeKind{graph.EdgeAccessesField}})
+							correction, err = f.store.BeginDerivedCorrection(context.Background(), store_sqlite.DerivedCorrectionRequest{GenerationID: initial.CommitGenerationID, Pass: derivationPassCapability, FromVersion: capabilityDerivationVersion, ToVersion: capabilityDerivationVersion + 1, EdgeKinds: []graph.EdgeKind{graph.EdgeAccessesField}})
 							require.NoError(t, err)
 							require.NoError(t, correction.ReplaceSourceEdges(context.Background(), []string{sourceID}, []*graph.Edge{marker}, nil))
 						}

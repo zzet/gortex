@@ -86,3 +86,20 @@ func TestReuseCaptureKeepsOneBindPerKeyOnlyWhenEverySiteAgrees(t *testing.T) {
 		})
 	}
 }
+
+// The key holds only the name, so a variable `key` of a Go function shares it
+// with `entry.key`. A reference takes only a target its own form can mean.
+func TestReuseKeepsGoMembersApartFromBareNames(t *testing.T) {
+	for kind, member := range map[graph.NodeKind]bool{
+		graph.KindParam: false, graph.KindLocal: false, graph.KindBuiltin: false, graph.KindFunction: false, graph.KindField: true, graph.KindMethod: true,
+	} {
+		target := &graph.Node{ID: "a.go::key", Kind: kind, Name: "key", FilePath: "a.go"}
+		reference := func(to string) *graph.Edge {
+			return &graph.Edge{From: "a.go::A", To: to, Kind: graph.EdgeReads, FilePath: "a.go"}
+		}
+		reuse := map[reuseKey]*reuseVal{}
+		recordReuseEdge(reuse, reference(target.ID), target, false)
+		require.Equal(t, member, lookupReuseVal(reuse, reference(graph.UnresolvedMarker+"*.key")) != nil, "%s as a member", kind)
+		require.Equal(t, !member, lookupReuseVal(reuse, reference(graph.UnresolvedMarker+"key")) != nil, "%s as a bare name", kind)
+	}
+}

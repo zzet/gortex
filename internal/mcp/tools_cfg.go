@@ -49,7 +49,7 @@ func (s *Server) buildSymbolCFG(ctx context.Context, id string) (*symbolCFG, err
 	id = s.resolveSymbolID(ctx, id)
 	node := s.engineFor(ctx).GetSymbol(id)
 	if node == nil {
-		return nil, fmt.Errorf("symbol not found: %s", id)
+		return nil, fmt.Errorf("symbol not found: %s%s", id, s.ownFolderSymbolNote(ctx, id))
 	}
 	if !s.nodeInSessionScope(ctx, node) {
 		return nil, fmt.Errorf("symbol not found: %s", id)
@@ -98,7 +98,7 @@ func (s *Server) handleGetCFG(ctx context.Context, req mcp.CallToolRequest) (*mc
 			return s.metadataReadError(ctx, req, err), nil
 		}
 	}
-	id := s.resolveSymbolID(ctx, preID)
+	id := s.resolveSymbolID(ctx, rawID)
 
 	sc, buildErr := s.buildSymbolCFG(ctx, id)
 	if buildErr != nil {

@@ -110,8 +110,8 @@ func TestGenerationScopedReadPlansUseGenerationIndexes(t *testing.T) {
 		{name: "nodes by kind", query: generationNodesByKindSQL, index: "nodes_by_generation", args: []any{generation.viewGen, string(graph.KindMethod)}},
 		{name: "all edges", query: generationAllEdgesSQL, index: "edges_by_generation", args: []any{generation.viewGen}},
 		{name: "edge count", query: generationEdgeCountSQL, index: "edges_by_generation", args: []any{generation.viewGen}},
-		{name: "edges by kind", query: generationEdgesByKindSQL, index: "edges_by_generation", args: []any{generation.viewGen, string(graph.EdgeMemberOf)}},
-		{name: "member methods", query: generationMemberMethodsByTypeSQL, index: "edges_by_generation", args: []any{generation.viewGen, string(graph.EdgeMemberOf), string(graph.KindMethod)}},
+		{name: "edges by kind", query: edgesByKindSQL, index: "edges_by_kind", args: []any{string(graph.EdgeMemberOf), generation.viewGen}},
+		{name: "member methods", query: memberMethodsByTypeSQL, index: "edges_by_kind", args: []any{string(graph.EdgeMemberOf), generation.viewGen, string(graph.KindMethod)}},
 	}
 
 	for _, tt := range tests {

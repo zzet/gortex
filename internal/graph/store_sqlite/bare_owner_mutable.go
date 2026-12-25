@@ -17,8 +17,8 @@ func (s *Store) EvictBareOwnerMutableWithRestubs(ctx context.Context, expected B
 
 func clearBareOwnerMutableRows(ctx context.Context, tx *sql.Tx, expected BareOwnerTransition) error {
 	prefix := expected.Graph.RepoPrefix
-	for _, column := range []string{"from_id", "to_id"} {
-		if _, err := countEdgeWrite(tx.ExecContext(ctx, `DELETE FROM edges WHERE view_gen=0 AND `+column+` IN (SELECT id FROM nodes WHERE repo_prefix=? AND view_gen=0)`, prefix)); err != nil {
+	for _, column := range []string{"from_key", "to_key"} {
+		if _, err := countEdgeWrite(tx.ExecContext(ctx, `DELETE FROM edges WHERE view_gen=0 AND `+column+` IN (SELECT key FROM symbol_ids WHERE text IN (SELECT id FROM nodes WHERE repo_prefix=? AND view_gen=0))`, prefix)); err != nil {
 			return err
 		}
 	}

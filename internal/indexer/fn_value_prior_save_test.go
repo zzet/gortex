@@ -115,3 +115,59 @@ func fnValueSQLiteMultiIndexer(t *testing.T, root string) (*MultiIndexer, graph.
 	require.Empty(t, results["repo"].FailedFiles)
 	return mi, store
 }
+
+func TestFnValueExternalTestPackageAcrossIndexPaths(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "codec", "config_test.go")
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/p\n\ngo 1.22\n")
+	writeFileMk(t, filepath.Join(root, "codec", "config.go"), `package codec
+
+type Config struct { Encode func() }
+
+func EncodeTime() {}
+`)
+	const body = `package codec_test
+
+import (
+	"testing"
+
+	"example.com/p/codec"
+)
+
+func TestConfig(t *testing.T) {
+	_ = codec.Config{Encode: codec.EncodeTime}
+}
+`
+	writeFile(t, path, body)
+
+	_, tracked := newSQLiteIndexer(t)
+	mi := newEmptyMultiIndexer(t, tracked)
+	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+	_, err := mi.TrackRepo(config.RepoEntry{Name: "repo", Path: root})
+	require.NoError(t, err)
+
+	const target = "repo/codec/config.go::EncodeTime"
+	reference := func(store graph.Store) *graph.Edge {
+		t.Helper()
+		var refs []*graph.Edge
+		for _, edge := range store.GetInEdges(target) {
+			if edge.Kind == graph.EdgeReferences {
+				refs = append(refs, edge)
+			}
+		}
+		require.Len(t, refs, 1)
+		return refs[0]
+	}
+	want := reference(tracked)
+	require.Equal(t, "repo/codec/config_test.go::TestConfig", want.From)
+	require.Equal(t, graph.OriginASTInferred, want.Origin)
+	require.Equal(t, 0.45, want.Confidence)
+
+	_, configured := fnValueSQLiteMultiIndexer(t, root)
+	require.Equal(t, want, reference(configured))
+
+	writeFile(t, path, body+"\n// saved\n")
+	_, err = mi.IncrementalReindexRepo("repo", []string{path})
+	require.NoError(t, err)
+	require.Equal(t, want, reference(tracked))
+}

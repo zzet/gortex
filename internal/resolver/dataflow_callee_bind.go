@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,11 +26,13 @@ import (
 // This pass closes that gap cheaply and without touching the hot per-edge
 // resolver, via three call-site-local / index lookups (O(1) per edge):
 //
-//   - bare `unresolved::<name>` callee → the sole SAME-FILE function/method of
-//     that name, else the sole SAME-PACKAGE function (Go package function names
-//     are unique, so a same-dir function match is unambiguous). Matched by
-//     FilePath / dir equality, so no repo-prefix logic — identical behaviour in
-//     bare and prefixed graphs.
+//   - bare `unresolved::<name>` callee → the sole SAME-FILE function of that
+//     name, else the sole SAME-PACKAGE function (Go package function names are
+//     unique, so a same-dir function match is unambiguous), else the function
+//     the call at the SAME site was bound to, through a dot import. Never a
+//     method, which a bare Go name cannot mean. Matched by FilePath / dir
+//     equality, so no repo-prefix logic — identical behaviour in bare and
+//     prefixed graphs.
 //   - `unresolved::*.<method>` callee → the method the call resolver already
 //     bound for a `calls` / `references` edge at the SAME call site (file+line),
 //     reusing the receiver-type work resolveMethodCall already did there.
@@ -60,14 +63,12 @@ func (r *Resolver) bindDataflowCalleeRefs() {
 
 func (r *Resolver) buildCalleeIndex() *calleeIndex {
 	idx := newCalleeIndex()
-	for node := range graph.CallableBindingNodesSeq(r.graph, graph.KindFunction, graph.KindMethod) {
+	for node := range graph.CallableBindingNodesSeq(r.graph, graph.KindFunction) {
 		if node.Name == "" || node.FilePath == "" {
 			continue
 		}
 		indexName(idx.byFile, node.FilePath, node.Name, node.ID)
-		if node.Kind == graph.KindFunction {
-			indexName(idx.byDir, filePathDir(node.FilePath), node.Name, node.ID)
-		}
+		indexName(idx.byDir, filePathDir(node.FilePath), node.Name, node.ID)
 	}
 	return idx
 }
@@ -99,10 +100,7 @@ func (r *Resolver) bindDataflowCalleeRefsFromCensus(census *postBareAttributionC
 func (r *Resolver) bindDataflowCalleeRefsForFile(filePath string) {
 	idx := newCalleeIndex()
 	for _, n := range r.incrementalFileNodes(filePath) {
-		if n == nil || n.Name == "" || n.FilePath == "" {
-			continue
-		}
-		if n.Kind == graph.KindFunction || n.Kind == graph.KindMethod {
+		if n != nil && n.Kind == graph.KindFunction && n.Name != "" && n.FilePath != "" {
 			indexName(idx.byFile, n.FilePath, n.Name, n.ID)
 		}
 	}
@@ -186,7 +184,7 @@ func dataflowPackageCalleeNames(edges []*graph.Edge, idx *calleeIndex) []string 
 
 // calleeIndex holds the per-pass lookup tables bindDataflowCallee* uses.
 type calleeIndex struct {
-	byFile map[string]map[string][]string // file -> name -> func/method ids
+	byFile map[string]map[string][]string // file -> name -> function ids
 	byDir  map[string]map[string][]string // dir  -> name -> function ids
 	bySite map[string][]string            // "<file>\x00<line>" -> resolved callee ids
 }
@@ -240,7 +238,7 @@ func bindDataflowCalleeEdge(e *graph.Edge, idx *calleeIndex) string {
 		if method == "" || strings.ContainsAny(method, ".*:#") {
 			return ""
 		}
-		chosen = uniqueSiteCallee(idx.bySite[siteKey(e.FilePath, e.Line)], method)
+		chosen = uniqueSiteCallee(idx.bySite[siteKey(e.FilePath, e.Line)], "."+method, "::"+method)
 	case name == "" || strings.ContainsAny(name, ".*:#"):
 		// Qualified (a::b), extern, or per-binding (#...) shape — owned by
 		// other passes.
@@ -252,6 +250,8 @@ func bindDataflowCalleeEdge(e *graph.Edge, idx *calleeIndex) string {
 		} else if len(ids) == 0 {
 			if ids := idx.byDir[filePathDir(e.FilePath)][name]; len(ids) == 1 {
 				chosen = ids[0]
+			} else if len(ids) == 0 && isExportedGoName(name) {
+				chosen = uniqueSiteCallee(idx.bySite[siteKey(e.FilePath, e.Line)], "::"+name)
 			}
 		}
 	}
@@ -281,12 +281,12 @@ func dataflowCalleeTargetShape(to string) bool {
 }
 
 // uniqueSiteCallee returns the sole resolved callee at a call site whose id
-// names the given method (its id ends with ".<method>" or "::<method>"), or ""
-// when there is no match or more than one.
-func uniqueSiteCallee(callees []string, method string) string {
+// ends in one of the given names, or "" when there is no match or more than
+// one.
+func uniqueSiteCallee(callees []string, names ...string) string {
 	var chosen string
 	for _, id := range callees {
-		if strings.HasSuffix(id, "."+method) || strings.HasSuffix(id, "::"+method) {
+		if slices.ContainsFunc(names, func(name string) bool { return strings.HasSuffix(id, name) }) {
 			if chosen != "" && chosen != id {
 				return ""
 			}

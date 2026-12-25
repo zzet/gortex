@@ -264,9 +264,8 @@ func copyGenerationPayloadTx(ctx context.Context, tx *sql.Tx, from, to int64, re
 // generationCopyColumns reads a table's writable columns from the schema.
 //
 // hidden = 0 excludes both a virtual table's hidden columns and every GENERATED
-// column, which is what makes this safe on `edges` — its is_unresolved /
-// member_receiver / from_repo / to_repo_unresolved projections are VIRTUAL and
-// refuse to be written — and on the FTS5 vtables, whose `rank` and
+// column, which refuses to be written; that is what makes this safe on
+// `nodes` — its file_dir projection is VIRTUAL — and on the FTS5 vtables, whose `rank` and
 // table-named columns are hidden. Reading the list rather than naming it is
 // what keeps a column added by a later migration inside the copy without a
 // second edit here.
@@ -359,7 +358,7 @@ SELECT ` + strings.Join(projection, ", ") + ` FROM ` + table + ` WHERE ` + viewG
 const generationCopyEdgesFromSQL = `
   FROM nodes n
  CROSS JOIN edges e INDEXED BY edges_by_from
-    ON n.id = e.from_id AND n.` + viewGenColumnName + ` = e.` + viewGenColumnName + `
+    ON e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND n.` + viewGenColumnName + ` = e.` + viewGenColumnName + `
  WHERE n.` + viewGenColumnName + ` = ? AND n.repo_prefix = ?`
 
 func copyGenerationEdgesTx(ctx context.Context, tx *sql.Tx, from, to int64, repoPrefix string) (int64, error) {
@@ -376,43 +375,47 @@ const (
 	// A shared symbol `o` keeps its own links, written at the symbol's own
 	// place, and those in this repository's files. Its links in the files of
 	// another repository belong to that repository.
-	generationCopySharedLinkSQL = `(e.file_path = o.file_path OR EXISTS (
-	SELECT 1 FROM nodes f WHERE f.id = e.file_path AND f.view_gen = ?2 AND f.repo_prefix = ?3))`
+	generationCopySharedLinkSQL = `(e.file_key = (SELECT key FROM edge_paths WHERE text = o.file_path) OR EXISTS (
+	SELECT 1 FROM edge_paths p CROSS JOIN nodes f ON f.id = p.text AND f.view_gen = ?2 WHERE p.key = e.file_key AND f.repo_prefix = ?3))`
 
 	// The shared symbols the copied links lead to and those a link in this
 	// repository's files starts at, then the ones these lead to.
 	generationCopySharedNodesSQL = `
   FROM (WITH RECURSIVE shared(id, file_path) AS (
 	SELECT n.id, n.file_path
-	  FROM (SELECT DISTINCT to_id FROM edges INDEXED BY edges_by_to WHERE view_gen = ?1) t
-	 CROSS JOIN nodes n ON n.id = t.to_id AND n.view_gen = ?2
+	  FROM (SELECT DISTINCT to_key FROM edges INDEXED BY edges_by_to WHERE view_gen = ?1) t
+	 CROSS JOIN symbol_ids s ON s.key = t.to_key
+	 CROSS JOIN nodes n ON n.id = s.text AND n.view_gen = ?2
 	 WHERE n.repo_prefix = ''
 	UNION
 	SELECT o.id, o.file_path
 	  FROM nodes o INDEXED BY nodes_by_repo
-	 CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_id = o.id AND e.view_gen = ?2
-	 CROSS JOIN nodes f ON f.id = e.file_path AND f.view_gen = ?2
+	 CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_key = (SELECT key FROM symbol_ids WHERE text = o.id) AND e.view_gen = ?2
+	 CROSS JOIN edge_paths p ON p.key = e.file_key
+	 CROSS JOIN nodes f ON f.id = p.text AND f.view_gen = ?2
 	 WHERE o.repo_prefix = '' AND o.view_gen = ?2 AND f.repo_prefix = ?3
 	UNION
 	SELECT n.id, n.file_path
 	  FROM shared o
-	 CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_id = o.id AND e.view_gen = ?2
-	 CROSS JOIN nodes n ON n.id = e.to_id AND n.view_gen = ?2
+	 CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_key = (SELECT key FROM symbol_ids WHERE text = o.id) AND e.view_gen = ?2
+	 CROSS JOIN symbol_ids s ON s.key = e.to_key
+	 CROSS JOIN nodes n ON n.id = s.text AND n.view_gen = ?2
 	 WHERE n.repo_prefix = '' AND ` + generationCopySharedLinkSQL + `
   ) SELECT id FROM shared) o
  CROSS JOIN nodes n ON n.id = o.id AND n.view_gen = ?2`
 
 	generationCopySharedEdgesSQL = `
   FROM nodes o INDEXED BY nodes_by_repo
- CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_id = o.id AND e.view_gen = ?2
+ CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_key = (SELECT key FROM symbol_ids WHERE text = o.id) AND e.view_gen = ?2
  WHERE o.repo_prefix = '' AND o.view_gen = ?1 AND ` + generationCopySharedLinkSQL
 
 	// A link can also start at a name nothing resolved. The name carries the
 	// repository's path and has no row in nodes.
 	generationCopyUnresolvedEdgesSQL = `
-  FROM edges e INDEXED BY edges_by_from
- WHERE e.view_gen = ?2 AND e.from_id >= ?3 || '/` + graph.UnresolvedMarker + `' AND e.from_id < ?3 || '/unresolved:;'
-   AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = e.from_id AND n.view_gen = ?2)`
+  FROM symbol_ids s
+ CROSS JOIN edges e INDEXED BY edges_by_from ON e.from_key = s.key AND e.view_gen = ?2
+ WHERE s.text >= ?3 || '/` + graph.UnresolvedMarker + `' AND s.text < ?3 || '/unresolved:;'
+   AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.text AND n.view_gen = ?2)`
 )
 
 // copyGenerationSharedTx copies what the repository's links need beyond the

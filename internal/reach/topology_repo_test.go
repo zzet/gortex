@@ -171,6 +171,9 @@ func TestRepoTopologyMutationRetiresCoupledRecords(t *testing.T) {
 			extra: []*graph.Edge{{From: "dep::x::X", To: seedA, Kind: graph.EdgeValueFlow, Confidence: 1}},
 			bind:  []*graph.Edge{{From: seedB, To: "dep::x::X", Kind: graph.EdgeCalls, Confidence: 1}},
 		},
+		{name: "a reference bound inside another repository", prefix: "b", frontier: []string{"a/a.go", "b/b.go"}, retireA: true, bind: []*graph.Edge{
+			{From: "a/a.go::CallsA", To: seedA, Kind: graph.EdgeReferences, FilePath: "a/a.go", Confidence: 1},
+		}},
 		{name: "edges anywhere", prefix: "b", retireA: true},
 		{name: "unknown repository", prefix: "", frontier: bFiles, retireA: true},
 	}
@@ -193,6 +196,17 @@ func TestRepoTopologyMutationRetiresCoupledRecords(t *testing.T) {
 				t.Fatalf("record of a hit=%v after a mutation of %q, want %v", hit, tc.prefix, !tc.retireA)
 			}
 		})
+	}
+}
+
+func TestFilesInComparesWholeNames(t *testing.T) {
+	repos := []string{"api", "team/web"}
+	for file, want := range map[string]bool{
+		"api/a.go": true, "team/web/w.ts": true, "apis/a.go": false, "team/api/a.go": false, "team/a.go": false, "a.go": false, "": false,
+	} {
+		if got := filesIn(repos, []string{"api/first.go", file}); got != want {
+			t.Errorf("%q lies in %v: %v, want %v", file, repos, got, want)
+		}
 	}
 }
 

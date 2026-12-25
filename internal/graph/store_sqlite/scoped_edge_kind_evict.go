@@ -72,7 +72,7 @@ func (s *Store) EvictEdgesFromSourcesByKinds(
 	}
 	res, err := countEdgeWrite(tx.ExecContext(ctx, `
 DELETE FROM edges
-WHERE from_id IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+WHERE from_key IN (SELECT key FROM symbol_ids WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))
   AND kind IN (SELECT CAST(value AS TEXT) FROM json_each(?))
   AND view_gen = ?`, sourcesJSON, kindsJSON, s.viewGen))
 	if err != nil {

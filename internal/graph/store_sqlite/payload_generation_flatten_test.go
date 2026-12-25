@@ -98,7 +98,7 @@ func TestFlattenGenerationChainAppliesEachLayerRule(t *testing.T) {
 		[]string{"repo/gone.go::G"}, []string{"repo/b.go::B"})
 	folded := reservedGeneration(t, store, "folded")
 
-	if _, err := store.FlattenGenerationChain(ctx, []int64{bottom, top}, folded); err != nil {
+	if _, err := store.FlattenGenerationChain(ctx, []int64{bottom, top}, folded, nil); err != nil {
 		t.Fatalf("FlattenGenerationChain: %v", err)
 	}
 	if got, want := renderGenerationNodes(t, store, folded), []string{
@@ -173,7 +173,7 @@ func TestFlattenGenerationChainHidesEdgesNamingAnIdentityAMemberAboveDropped(t *
 		[]*graph.Node{flatNode("repo/a.go::Kept", "repo/a.go")}, nil,
 		[]FileMask{{RepoPrefix: "repo", FilePath: "repo/a.go", Mode: OwnershipReplace}}, nil, nil)
 	folded := reservedGeneration(t, store, "folded")
-	if _, err := store.FlattenGenerationChain(ctx, []int64{bottom, top}, folded); err != nil {
+	if _, err := store.FlattenGenerationChain(ctx, []int64{bottom, top}, folded, nil); err != nil {
 		t.Fatalf("FlattenGenerationChain: %v", err)
 	}
 	if got, want := renderGenerationEdges(t, store, folded), []string{
@@ -196,7 +196,7 @@ func TestGenerationFoldAndCopyReportTheirWAL(t *testing.T) {
 	bottom := flattenMember(t, store, "bottom", []*graph.Node{flatNode("repo/a.go::A", "repo/a.go")}, nil, nil, nil, nil)
 	top := flattenMember(t, store, "top", []*graph.Node{flatNode("repo/b.go::B", "repo/b.go")}, nil, nil, nil, nil)
 	folded := reservedGeneration(t, store, "folded")
-	counts, err := store.FlattenGenerationChain(ctx, []int64{bottom, top}, folded)
+	counts, err := store.FlattenGenerationChain(ctx, []int64{bottom, top}, folded, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func TestGenerationFoldAndCopyReportTheirWAL(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	counts, err = store.FlattenGenerationChain(cancelled, []int64{bottom, top}, reservedGeneration(t, store, "cancelled"))
+	counts, err = store.FlattenGenerationChain(cancelled, []int64{bottom, top}, reservedGeneration(t, store, "cancelled"), nil)
 	if err == nil || counts.WALBytes != 0 {
 		t.Fatalf("a cancelled fold: %+v err=%v, want an error and no WAL", counts, err)
 	}

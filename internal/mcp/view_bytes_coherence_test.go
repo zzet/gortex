@@ -337,7 +337,7 @@ func TestTextLaneRefusesAWithdrawnWorkingTreeLayer(t *testing.T) {
 		graphview.CapSearchText: graphview.StateComplete,
 	}
 
-	matches, refusal := stack.srv.searchTextInView(context.Background(), view, "func Old", false, 10)
+	matches, refusal := stack.srv.searchTextInView(context.Background(), view, "func Old", false, viewTextPaths{}, 10)
 	if refusal == nil {
 		t.Fatalf("a view whose top layer is a committed tree searched its root: %v", matches)
 	}
@@ -629,7 +629,7 @@ func TestRacedTextSearchOverALiveRootIsLabelled(t *testing.T) {
 		rider:        coherenceRider(stack.checkoutID),
 	}
 
-	matches, refusal := stack.srv.searchTextInView(ctx, view, marker, false, 10)
+	matches, refusal := stack.srv.searchTextInView(ctx, view, marker, false, viewTextPaths{}, 10)
 	if refusal != nil {
 		t.Fatalf("the routed checkout's live root was not searched: %s", viewResultText(t, refusal))
 	}
@@ -648,7 +648,7 @@ func TestRacedTextSearchOverALiveRootIsLabelled(t *testing.T) {
 	})
 	stack.awaitDirtyGenerationAfter(t, previous)
 
-	matches, refusal = stack.srv.searchTextInView(ctx, view, marker, false, 10)
+	matches, refusal = stack.srv.searchTextInView(ctx, view, marker, false, viewTextPaths{}, 10)
 	if refusal != nil {
 		t.Fatalf("the search stopped answering after the route moved: %s", viewResultText(t, refusal))
 	}

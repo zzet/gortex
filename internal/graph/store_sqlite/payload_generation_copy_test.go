@@ -364,7 +364,7 @@ func TestCopyPayloadGenerationScopesToOneRepository(t *testing.T) {
 	// No edge may land at the destination without the source node that scoped
 	// it: an orphan is an edge whose repository was never copied.
 	var orphans int64
-	if err := store.db.QueryRow(`SELECT COUNT(*) FROM edges e WHERE e.`+viewGenColumnName+` = ?
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM edges_text e WHERE e.`+viewGenColumnName+` = ?
  AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = e.from_id AND n.`+viewGenColumnName+` = e.`+viewGenColumnName+`)`,
 		destination).Scan(&orphans); err != nil {
 		t.Fatal(err)
@@ -489,7 +489,7 @@ func TestCopyPayloadGenerationTakesTheSharedSymbolsItsLinksNeed(t *testing.T) {
 		"dep::example.com/lib::Strict member_of module::go:example.com/lib",
 		"ext::go:errors::New depends_on_module module::go:stdlib",
 		"gortex/unresolved::*.Close arg_of gortex/pkg/f0.go::Sym0",
-	}, rows(`SELECT from_id || ' ' || kind || ' ' || to_id FROM edges WHERE view_gen = ? AND from_id NOT LIKE 'gortex/pkg/%' ORDER BY 1`))
+	}, rows(`SELECT from_id || ' ' || kind || ' ' || to_id FROM edges_text WHERE view_gen = ? AND from_id NOT LIKE 'gortex/pkg/%' ORDER BY 1`))
 	callers := store.AtGeneration(destination).GetInEdges("ext::go:errors::New")
 	if assert.Len(t, callers, 1) {
 		assert.Equal(t, "gortex/pkg/f0.go::Sym0", callers[0].From)

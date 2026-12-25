@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -327,6 +329,61 @@ func TestCochangeMineFailureDoesNotPublishCompletedEmptyCache(t *testing.T) {
 	require.Equal(t, true, out["mining_failed"])
 	require.Equal(t, false, out["mining_in_progress"], "sticky once failure still asked callers to wait indefinitely")
 	require.NotEmpty(t, out["mining_error"])
+}
+
+// Links that are there do not show that a repository's history was mined. They
+// can be another repository's, or the few that a version left which dropped the
+// links of every file it read again. So each repository is mined once, and again
+// when most of its links are gone.
+func TestEveryRepositoryIsMinedOnce(t *testing.T) {
+	stack := newViewStack(t)
+	commitCochangeViewRepos(t, stack)
+	for _, name := range []string{"edit.go", "keep.go"} {
+		path := filepath.Join(stack.repoRoot, name)
+		content, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, append(content, "\n// changed\n"...), 0o600))
+	}
+	runGitT(t, stack.repoRoot, "-c", "user.name=Cochange Fixture", "-c", "user.email=fixture@example.com", "-c", "commit.gpgsign=false", "commit", "-qam", "again")
+
+	// start mines as a daemon start does and names the repositories it mined.
+	start := func() (mined []string) {
+		t.Helper()
+		standing := map[string]*EnrichmentOutput{}
+		for prefix, root := range map[string]string{"repo": stack.repoRoot, "other": stack.otherRoot} {
+			out, err := BeginBaseEnrichment(t.Context(), stack.srv.outputGenerationAuthority(), stack.srv.graph, EnrichProducerCochange, prefix, root)
+			require.NoError(t, err)
+			standing[prefix] = out
+		}
+		stack.srv.mineCoChange()
+		for prefix, out := range standing {
+			if err := out.Complete(); err != nil {
+				require.ErrorIs(t, err, indexer.ErrOutputMutationReceiptSuperseded)
+				mined = append(mined, prefix)
+			}
+		}
+		require.Contains(t, stack.srv.coChangeScores("repo/edit.go"), "repo/keep.go")
+		require.Contains(t, stack.srv.coChangeScores("repo/keep.go"), "repo/edit.go")
+		return mined
+	}
+	left := &graph.Edge{From: "repo/keep.go", To: "repo/edit.go", Kind: graph.EdgeCoChange, FilePath: "keep.go", Confidence: 1}
+	stack.store.AddBatch(nil, []*graph.Edge{left})
+	require.ElementsMatch(t, []string{"repo", "other"}, start(), "one link was taken for a mined history")
+	require.Empty(t, start(), "a mined history was mined again")
+	for _, ends := range [][2]string{{left.From, left.To}, {left.To, left.From}} {
+		require.True(t, stack.store.RemoveEdge(ends[0], ends[1], graph.EdgeCoChange))
+	}
+	require.Equal(t, []string{"repo"}, start(), "the lost links were not mined again")
+}
+
+// A tracked folder without a Git history fails at every start. The links of the
+// other repositories are served all the same.
+func TestAFailedMineLeavesTheOtherRepositoriesLinks(t *testing.T) {
+	stack := newViewStack(t)
+	_, err := cochange.AddEdgesContext(t.Context(), stack.store, []cochange.Pair{{FileA: "edit.go", FileB: "keep.go", Count: 2, Score: 1}}, "repo")
+	require.NoError(t, err)
+	stack.srv.mineCoChange()
+	require.Contains(t, stack.srv.coChangeScores("repo/edit.go"), "repo/keep.go")
 }
 
 // Successful mining fixtures need real committed history. The generic view
