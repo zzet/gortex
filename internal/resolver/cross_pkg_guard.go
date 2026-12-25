@@ -1348,7 +1348,7 @@ func (r *Resolver) loneMemberDefnKeep(target *graph.Node, e *graph.Edge, oldTo, 
 		return false
 	}
 	name := strings.TrimPrefix(bareName, "*.")
-	if name == "" {
+	if name == "" || r.remembersAnotherMethod(e, target) {
 		return false
 	}
 	repo := r.callerRepoPrefix(e)
