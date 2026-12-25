@@ -507,3 +507,40 @@ func TestTrigramBudgetStopsCyclingWithAnIndexLargerThanTheBudget(t *testing.T) {
 		})
 	}
 }
+
+// An index exactly the size of the budget fits: it is evicted for room like
+// any other, but never marked oversized.
+func TestTrigramBudgetKeepsAnIndexExactlyAtTheBudget(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	b := newTestTrigramBudget(time.Hour, 3, &now)
+	b.maxBytes = 100
+	small, full := &Indexer{}, &Indexer{}
+	var released []string
+
+	b.touch(full, func() { released = append(released, "full") }, 100)
+	now = now.Add(time.Second)
+	b.touch(small, func() { released = append(released, "small") }, 60)
+
+	require.Equal(t, []string{"full"}, released, "the byte rule makes room for the newer search")
+	require.True(t, b.earnsBuild(full), "an index at the budget is not oversized")
+	now = now.Add(time.Second)
+	b.touch(full, func() { released = append(released, "full") }, 100)
+	require.Equal(t, []string{"full", "small"}, released)
+	require.Equal(t, 1, b.live())
+}
+
+// forget is a repo untrack: tracked again, the repo starts over and may build.
+func TestTrigramBudgetForgetClearsOversized(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	b := newTestTrigramBudget(time.Hour, 3, &now)
+	b.maxBytes = 100
+	small, large := &Indexer{}, &Indexer{}
+
+	b.touch(small, func() {}, 60)
+	now = now.Add(time.Second)
+	b.touch(large, func() {}, 101)
+	require.False(t, b.earnsBuild(large))
+
+	b.forget(large)
+	require.True(t, b.earnsBuild(large), "forget must clear the oversized mark")
+}
