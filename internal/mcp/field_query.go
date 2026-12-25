@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -380,9 +381,13 @@ func (s *Server) mapAbsolutePathFilters(ctx context.Context, view viewPathRoot, 
 		inView := view.contains(p)
 		checkout, found, err := s.checkoutForAbsoluteFilter(ctx, p, inView)
 		if err != nil {
-			// Keep the spelling, which matches nothing, as before absolute
-			// filters were mapped: a catalog fault must not fail the search.
-			continue
+			// A catalog fault must not fail the search. It loses only the
+			// checkout match: the repository mapping and the refusals below
+			// need no catalog.
+			if s.logger != nil {
+				s.logger.Debug("mcp: absolute path filter checkout lookup", zap.String("path", p), zap.Error(err))
+			}
+			checkout, found = store_sqlite.Checkout{}, false
 		}
 		// Only a checkout nested in the view owns a path that the view contains.
 		if inView && (!found || pathkey.EqualPaths(checkout.RootPath, view.root) || !view.contains(checkout.RootPath)) {

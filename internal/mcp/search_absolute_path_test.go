@@ -227,12 +227,34 @@ func TestAbsolutePathFilterInAWorktreeOutsideTheSessionShowsNothing(t *testing.T
 					cloneArgsWith(tool.args, map[string]any{"path": path, "format": "json"}), tool.handler)
 				require.NoError(t, err)
 				text := viewResultText(t, res)
+				require.False(t, res.IsError, text)
 				require.NotContains(t, text, string(graphview.CodeSelectorConflict))
 				require.NotContains(t, text, worktreeViewHint(stack.worktreeRoot))
 				require.NotContains(t, text, "repo/keep.go")
 			})
 		}
 	}
+}
+
+// A catalog fault loses only the checkout match: an absolute path still maps
+// to its tracked repository, and a path in the primary checkout is still
+// refused from a worktree view, as neither needs the catalog.
+func TestAbsolutePathFilterSurvivesACatalogFault(t *testing.T) {
+	stack := newViewStackWithSibling(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	path := filepath.Join(stack.repoRoot, "keep.go")
+	_, _, err := stack.srv.checkoutForAbsoluteFilter(ctx, path, false)
+	require.Error(t, err, "a cancelled context must fail the catalog lookup")
+
+	paths := []string{path, "/pkg/sub"}
+	repos, err := stack.srv.mapAbsolutePathFilters(ctx, viewPathRoot{}, paths)
+	require.NoError(t, err)
+	require.Equal(t, []string{"repo"}, repos)
+	require.Equal(t, []string{"repo/keep.go", "/pkg/sub"}, paths)
+
+	_, err = stack.srv.mapAbsolutePathFilters(ctx, viewPathRoot{root: stack.worktreeRoot, repoPrefix: "repo"}, []string{path})
+	require.ErrorContains(t, err, fmt.Sprintf(`view:{kind:"base",graph_id:%q}`, stack.graphID))
 }
 
 func TestAbsolutePathFilterInThePrimaryNamesItsGraphFromAWorktree(t *testing.T) {
