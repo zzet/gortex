@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -272,6 +273,10 @@ func TestContractRowDeletesSeekByRepository(t *testing.T) {
 			require.Contains(t, plan, "(view_gen=? AND repo_prefix=?", query)
 			require.NotContains(t, plan, "SCAN "+table, query)
 		}
+		// The startup scan seeks from one prefix to the next.
+		plan := planOfUnbound(t, s, contractRepoPrefixesSQL(table))
+		require.Equal(t, 2, strings.Count(plan, "(view_gen=? AND repo_prefix>?)"), plan)
+		require.NotContains(t, plan, "SCAN "+table, plan)
 	}
 	// Walking the receipts by primary key reads every receipt in full, so a step
 	// picks them from the narrow index. Only their sizes need the table, one row

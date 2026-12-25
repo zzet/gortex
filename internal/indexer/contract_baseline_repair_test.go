@@ -132,6 +132,7 @@ func TestContractBaselineRebuildsRowsAnAbandonedRemovalDrained(t *testing.T) {
 	cold := contractIDs(coldContracts(t, files))
 	tables := []string{
 		"generation_contract_boundary_baseline", "generation_contract_boundary_receipt", "generation_contract_boundary_keys",
+		"generation_contract_input_state", "generation_contract_work",
 	}
 	for steps := 1; steps <= len(tables); steps++ {
 		t.Run(tables[steps-1], func(t *testing.T) {

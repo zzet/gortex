@@ -51,10 +51,10 @@ func contractGenerationsSQL(table string) string {
 // one seek per generation and prefix.
 func contractRepoPrefixesSQL(table string) string {
 	return `WITH RECURSIVE owners(g, p) AS (
-		SELECT g, (SELECT MIN(repo_prefix) FROM ` + table + ` WHERE view_gen = g AND repo_prefix > '')
+		SELECT g, (SELECT MIN(repo_prefix) FROM ` + contractRowsByRepo(table) + ` WHERE view_gen = g AND repo_prefix > '')
 		FROM (` + contractGenerationsSQL(table) + `)
 		UNION ALL
-		SELECT g, (SELECT MIN(repo_prefix) FROM ` + table + ` WHERE view_gen = g AND repo_prefix > p)
+		SELECT g, (SELECT MIN(repo_prefix) FROM ` + contractRowsByRepo(table) + ` WHERE view_gen = g AND repo_prefix > p)
 		FROM owners WHERE p IS NOT NULL
 	) SELECT DISTINCT p FROM owners WHERE p IS NOT NULL`
 }
