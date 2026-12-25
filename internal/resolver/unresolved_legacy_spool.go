@@ -28,13 +28,10 @@ type unresolvedEdgeRecord struct {
 	Line     int
 }
 
-// unresolvedLegacySpool gives stores without a native high-water pager the
-// same stable pass boundary without a pointer snapshot. The initial predicate
-// iterator is drained into compact identities before mutations begin; replay
-// rehydrates each bounded page with one batched site lookup. One bounded page
-// stays inline; larger frontiers spill to disk before resolution starts.
-type unresolvedLegacySpool struct {
-	store   graph.Store
+// unresolvedSpoolBucket stores one phase of a legacy store's unresolved edge
+// identities. Up to one bounded page stays inline; larger frontiers spill to
+// a temporary gob file.
+type unresolvedSpoolBucket struct {
 	records []unresolvedEdgeRecord
 	readAt  int
 	bytes   int
@@ -43,6 +40,124 @@ type unresolvedLegacySpool struct {
 	encoder *gob.Encoder
 	decoder *gob.Decoder
 	count   int
+}
+
+func (b *unresolvedSpoolBucket) append(record unresolvedEdgeRecord, tempPattern string) error {
+	recordBytes := unresolvedEdgeRecordSize(record)
+	if b.file == nil && len(b.records) < resolvePendingPageRows && b.bytes+recordBytes <= resolveSpoolInlineBytes {
+		b.records = append(b.records, record)
+		b.bytes += recordBytes
+		b.count++
+		return nil
+	}
+	if b.file == nil {
+		if err := b.spill(tempPattern); err != nil {
+			return err
+		}
+	}
+	if err := b.encoder.Encode(&record); err != nil {
+		return err
+	}
+	b.count++
+	return nil
+}
+
+func (b *unresolvedSpoolBucket) spill(tempPattern string) error {
+	file, err := os.CreateTemp("", tempPattern)
+	if err != nil {
+		return err
+	}
+	b.file = file
+	b.writer = bufio.NewWriterSize(file, resolveSpoolBufferBytes)
+	b.encoder = gob.NewEncoder(b.writer)
+	for i := range b.records {
+		if err := b.encoder.Encode(&b.records[i]); err != nil {
+			return err
+		}
+	}
+	b.records = nil
+	b.bytes = 0
+	return nil
+}
+
+func (b *unresolvedSpoolBucket) beginRead() error {
+	if b.file == nil {
+		return nil
+	}
+	if err := b.writer.Flush(); err != nil {
+		return err
+	}
+	if _, err := b.file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	b.decoder = gob.NewDecoder(bufio.NewReaderSize(b.file, resolveSpoolBufferBytes))
+	return nil
+}
+
+func (b *unresolvedSpoolBucket) close() {
+	b.records = nil
+	b.bytes = 0
+	if b.file != nil {
+		if b.writer != nil {
+			_ = b.writer.Flush()
+		}
+		name := b.file.Name()
+		_ = b.file.Close()
+		_ = os.Remove(name)
+		b.file = nil
+		b.writer = nil
+		b.encoder = nil
+		b.decoder = nil
+	}
+}
+
+func (b *unresolvedSpoolBucket) remaining() int {
+	return b.count - b.readAt
+}
+
+func (b *unresolvedSpoolBucket) nextRecords(maxRows, maxBytes int) ([]unresolvedEdgeRecord, error) {
+	if b.readAt >= b.count {
+		return nil, nil
+	}
+	if b.file == nil {
+		start := b.readAt
+		bytesUsed := 0
+		for b.readAt < len(b.records) && b.readAt-start < maxRows && (b.readAt == start || bytesUsed < maxBytes) {
+			bytesUsed += unresolvedEdgeRecordSize(b.records[b.readAt])
+			b.readAt++
+		}
+		return b.records[start:b.readAt], nil
+	}
+	remaining := b.count - b.readAt
+	targetRows := min(maxRows, remaining)
+	records := make([]unresolvedEdgeRecord, 0, targetRows)
+	bytesUsed := 0
+	for len(records) < targetRows && (len(records) == 0 || bytesUsed < maxBytes) {
+		var record unresolvedEdgeRecord
+		if err := b.decoder.Decode(&record); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, fmt.Errorf("unresolved edge spool ended after %d of %d records: %w", b.readAt+len(records), b.count, io.ErrUnexpectedEOF)
+			}
+			return nil, err
+		}
+		records = append(records, record)
+		bytesUsed += unresolvedEdgeRecordSize(record)
+	}
+	b.readAt += len(records)
+	return records, nil
+}
+
+// unresolvedLegacySpool gives stores without a native high-water pager the
+// same stable pass boundary without a pointer snapshot. The initial predicate
+// iterator is drained into compact identities before mutations begin; replay
+// rehydrates each bounded page with one batched site lookup. EdgeImports
+// records are partitioned into their own bucket and replayed ahead of all
+// non-import records with a strict phase/page boundary.
+type unresolvedLegacySpool struct {
+	unresolvedSpoolBucket // non-import records; embedded for existing test field inspection
+	imports               unresolvedSpoolBucket
+	store                 graph.Store
+	count                 int
 }
 
 func newUnresolvedLegacySpoolContext(ctx context.Context, store graph.Store) (*unresolvedLegacySpool, error) {
@@ -65,16 +180,25 @@ func newUnresolvedLegacySpoolContext(ctx context.Context, store graph.Store) (*u
 			From: edge.From, To: edge.To, Kind: edge.Kind,
 			FilePath: edge.FilePath, Line: edge.Line,
 		}
-		if err := spool.append(record); err != nil {
+		var err error
+		if record.Kind == graph.EdgeImports {
+			err = spool.imports.append(record, "gortex-unresolved-imports-*")
+		} else {
+			err = spool.unresolvedSpoolBucket.append(record, "gortex-unresolved-*")
+		}
+		if err != nil {
 			spool.close()
 			return nil, err
 		}
+		spool.count++
 	}
-	if spool.file != nil {
-		if err := spool.beginRead(); err != nil {
-			spool.close()
-			return nil, err
-		}
+	if err := spool.imports.beginRead(); err != nil {
+		spool.close()
+		return nil, err
+	}
+	if err := spool.unresolvedSpoolBucket.beginRead(); err != nil {
+		spool.close()
+		return nil, err
 	}
 	return spool, nil
 }
@@ -83,107 +207,43 @@ func unresolvedEdgeRecordSize(record unresolvedEdgeRecord) int {
 	return 96 + len(record.From) + len(record.To) + len(record.Kind) + len(record.FilePath)
 }
 
-func (s *unresolvedLegacySpool) append(record unresolvedEdgeRecord) error {
-	recordBytes := unresolvedEdgeRecordSize(record)
-	if s.file == nil && len(s.records) < resolvePendingPageRows && s.bytes+recordBytes <= resolveSpoolInlineBytes {
-		s.records = append(s.records, record)
-		s.bytes += recordBytes
-		s.count++
-		return nil
-	}
-	if s.file == nil {
-		if err := s.spill(); err != nil {
-			return err
-		}
-	}
-	if err := s.encoder.Encode(&record); err != nil {
-		return err
-	}
-	s.count++
-	return nil
-}
-
-func (s *unresolvedLegacySpool) spill() error {
-	file, err := os.CreateTemp("", "gortex-unresolved-*")
-	if err != nil {
-		return err
-	}
-	s.file = file
-	s.writer = bufio.NewWriterSize(file, resolveSpoolBufferBytes)
-	s.encoder = gob.NewEncoder(s.writer)
-	for i := range s.records {
-		if err := s.encoder.Encode(&s.records[i]); err != nil {
-			return err
-		}
-	}
-	s.records = nil
-	s.bytes = 0
-	return nil
-}
-
-func (s *unresolvedLegacySpool) beginRead() error {
-	if err := s.writer.Flush(); err != nil {
-		return err
-	}
-	if _, err := s.file.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	s.decoder = gob.NewDecoder(bufio.NewReaderSize(s.file, resolveSpoolBufferBytes))
-	return nil
-}
-
 func (s *unresolvedLegacySpool) close() {
 	if s == nil {
 		return
 	}
-	s.records = nil
-	if s.file != nil {
-		if s.writer != nil {
-			_ = s.writer.Flush()
-		}
-		name := s.file.Name()
-		_ = s.file.Close()
-		_ = os.Remove(name)
-		s.file = nil
-	}
+	s.imports.close()
+	s.unresolvedSpoolBucket.close()
 }
 
-func (s *unresolvedLegacySpool) nextPage(maxRows, maxBytes int) ([]*graph.Edge, bool, error) {
+func (s *unresolvedLegacySpool) nextPage(maxRows, maxBytes int) ([]*graph.Edge, bool, bool, error) {
 	if maxRows <= 0 {
 		maxRows = resolvePendingPageRows
 	}
 	if maxBytes <= 0 {
 		maxBytes = resolvePendingPageBytes
 	}
-	if s.readAt >= s.count {
-		return nil, true, nil
-	}
-	if s.file == nil {
-		start := s.readAt
-		bytesUsed := 0
-		for s.readAt < len(s.records) && s.readAt-start < maxRows && (s.readAt == start || bytesUsed < maxBytes) {
-			bytesUsed += unresolvedEdgeRecordSize(s.records[s.readAt])
-			s.readAt++
+	if s.imports.remaining() > 0 {
+		records, err := s.imports.nextRecords(maxRows, maxBytes)
+		if err != nil {
+			return nil, true, false, err
 		}
-		return s.rehydrate(s.records[start:s.readAt]), s.readAt == s.count, nil
-	}
-	remaining := s.count - s.readAt
-	targetRows := min(maxRows, remaining)
-	records := make([]unresolvedEdgeRecord, 0, targetRows)
-	bytesUsed := 0
-	for len(records) < targetRows && bytesUsed < maxBytes {
-		var record unresolvedEdgeRecord
-		if err := s.decoder.Decode(&record); err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil, false, fmt.Errorf("unresolved edge spool ended after %d of %d records: %w", s.readAt+len(records), s.count, io.ErrUnexpectedEOF)
-			}
-			return nil, false, err
+		edges := s.rehydrate(records)
+		if s.imports.remaining() == 0 {
+			s.imports.close()
 		}
-		records = append(records, record)
-		bytesUsed += unresolvedEdgeRecordSize(record)
+		exhausted := s.imports.remaining() == 0 && s.unresolvedSpoolBucket.remaining() == 0
+		return edges, true, exhausted, nil
 	}
-	s.readAt += len(records)
-	return s.rehydrate(records), s.readAt == s.count, nil
+	if s.unresolvedSpoolBucket.remaining() <= 0 {
+		return nil, false, true, nil
+	}
+	records, err := s.unresolvedSpoolBucket.nextRecords(maxRows, maxBytes)
+	if err != nil {
+		return nil, false, false, err
+	}
+	edges := s.rehydrate(records)
+	exhausted := s.unresolvedSpoolBucket.remaining() == 0
+	return edges, false, exhausted, nil
 }
 
 func (s *unresolvedLegacySpool) rehydrate(records []unresolvedEdgeRecord) []*graph.Edge {
