@@ -2234,8 +2234,10 @@ func planIncomingRestub(
 	var renamedCallerSet map[string]struct{}
 	carriedSeen := make(map[*graph.Edge]struct{})
 	var freshNodes []*graph.Node
+	saved := make([]*parser.ExtractionResult, 0, len(stages))
 	for _, stage := range stages {
 		freshNodes = append(freshNodes, extractionNodes(stage.result)...)
+		saved = append(saved, stage.result)
 	}
 	typeOwners := newGoTypeOwners(g, evicted, freshNodes)
 	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
@@ -2244,7 +2246,7 @@ func planIncomingRestub(
 	for i, stage := range stages {
 		frontier := restubFrontierForStage(stage, view)
 		frontiers[i] = frontier
-		rustMoves, marks := resolver.NewRustMoves(g, stage.result), resolver.NewTargetMarks(stage.priorNodes)
+		rustMoves, marks := resolver.NewRustMoves(g, stage.result, saved), resolver.NewTargetMarks(stage.priorNodes)
 		// A skipped parse says nothing about the exports: restub as for
 		// any other language and keep the callers' facts.
 		jsModule := closureJSTSPath(stage.graphPath) && !parseSkipped(extractionNodes(stage.result))
@@ -2523,6 +2525,8 @@ func planIncomingRestub(
 					if _, survives := frontier.survivingIDs[node.ID]; !survives {
 						marks.Note(edge, node)
 						rustMoves.Park(edge, node)
+					} else {
+						graph.MarkRestub(edge, "", node.FilePath) // it follows its target of today from now on
 					}
 					edge.To = goModuleRestubTarget(edge, edgeStub)
 					if edge.To != edgeStub {

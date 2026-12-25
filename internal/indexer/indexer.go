@@ -6924,7 +6924,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 	}
 	typeOwners := newGoTypeOwners(idx.graph, evicted, idx.prefixedGoTypes(extractionNodes(result)))
 	batch = append(batch, typeOwners.linksToAddedTypes()...)
-	rustMoves, marks := resolver.NewRustMoves(idx.graph, result), resolver.NewTargetMarks(nodes)
+	rustMoves, marks := resolver.NewRustMoves(idx.graph, result, []*parser.ExtractionResult{result}), resolver.NewTargetMarks(nodes)
 	for _, n := range nodes {
 		if jsModule && n != nil && (!fileSurvives || n.Kind != graph.KindFile) {
 			var files []string
@@ -7027,6 +7027,8 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				if _, survives := survivingIDs[n.ID]; !survives {
 					marks.Note(e, n)
 					rustMoves.Park(e, n)
+				} else {
+					graph.MarkRestub(e, "", n.FilePath) // it follows its target of today from now on
 				}
 				e.To = goModuleRestubTarget(e, edgeStub)
 				if e.To != edgeStub {
