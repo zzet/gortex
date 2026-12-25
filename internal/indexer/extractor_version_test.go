@@ -334,8 +334,8 @@ func TestStaleLangsDetection(t *testing.T) {
 			"App.vue":      policySalt + "|vue@6",
 			"App.svelte":   policySalt + "|svelte@5",
 			"App.astro":    policySalt + "|astro@5",
-			"model.py":     policySalt + "|python@12",
-			"model.pyi":    policySalt + "|python@12",
+			"model.py":     policySalt + "|python@13",
+			"model.pyi":    policySalt + "|python@13",
 			"Model.java":   policySalt + "|java@5",
 			"Client.kt":    policySalt + "|kotlin@4",
 			"app.dart":     policySalt + "|dart@3",
@@ -360,7 +360,7 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("C# extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@5"; got != want {
+		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@6"; got != want {
 			t.Errorf("PHP extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@"+strconv.Itoa(extractorVersions["rust"]); got != want {
