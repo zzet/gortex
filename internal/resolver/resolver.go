@@ -623,6 +623,10 @@ type Resolver struct {
 	// lookup at Warn in this pass; the pass's later failures log at Debug, so
 	// a failing store does not log one Warn line per edge.
 	namesMissFailLogged atomic.Bool
+	// lowerLayerFields, when set, answers the same-directory Go field
+	// ambiguity check against the layer beneath a sparse layer build. It is
+	// installed for that pass only (SetLowerLayerFieldLookup).
+	lowerLayerFields *lowerLayerFieldState
 
 	// Shared by parallel resolution workers and the subsequent guard jobs.
 	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
@@ -7241,6 +7245,7 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 	// receiver type is known.
 	var local *graph.Node
 	goFields := 0
+	localGoFieldID := ""
 	for _, c := range candidates {
 		if c.Kind != graph.KindField || r.dirFor(c.FilePath) != callerDir {
 			continue
@@ -7250,6 +7255,22 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 		}
 		if c.Language == "go" {
 			goFields++
+			localGoFieldID = c.ID
+		}
+	}
+	// A sparse layer carries only its change set and context, so a second
+	// same-folder field may live only in the layer below. Count it before
+	// accepting the one candidate this pass read; the same declaration seen
+	// in both layers counts once.
+	if local != nil && goFields <= 1 && r.lowerLayerFields != nil {
+		for _, c := range r.lowerLayerGoFields(r.callerRepoPrefix(e), fieldName) {
+			if r.dirFor(c.FilePath) != callerDir || c.ID == localGoFieldID {
+				continue
+			}
+			goFields++
+			if goFields > 1 {
+				break
+			}
 		}
 	}
 	if goFields > 1 {
