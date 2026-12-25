@@ -521,8 +521,8 @@ func (r *Resolver) resolveDeferredLSPWithPassBudget(
 		resolvedViaLSP := r.tryResolveViaLSP(&clone, de.target, &stats)
 		result.attemptsDur += time.Since(attemptStart)
 		if resolvedViaLSP {
-			if !graph.IsUnresolvedTarget(clone.To) && clone.Meta != nil {
-				delete(clone.Meta, "guard_reverted")
+			if !graph.IsUnresolvedTarget(clone.To) {
+				clearOpenMarks(&clone)
 			}
 			result.resolved++
 			clones = append(clones, clone)

@@ -5438,7 +5438,12 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 			oldKind := edge.Kind
 			attempted++
 			stashed, prevTo := restubStash(edge)
+			lost := graph.LostTargetOf(edge)
 			oldTo, changed := r.resolveEdge(edge, stats)
+			returned := changed && lost.Returned(edge)
+			if isCallLikeEdge(edge.Kind) && graph.IsUnresolvedTarget(edge.To) {
+				graph.NoteLostTarget(edge)
+			}
 			// Restore the provenance the restub stashed when the stub rebound
 			// to the same target it had before the re-parse.
 			restored := graph.RestoreRestubProvenance(edge)
@@ -5470,18 +5475,20 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 					// already judged, so the guard must not judge it again
 					// on the restub's bare-name placeholder — a whole index
 					// never sees that placeholder (it resolves the
-					// extractor's own, often import-pinned, target).
-					restubRoundTrip: roundTrip,
+					// extractor's own, often import-pinned, target). The
+					// same holds for a target that was gone since an earlier
+					// save and came back.
+					restubRoundTrip: roundTrip || returned,
 				})
 			case restored:
 				// Persist an in-place provenance restore even when To is unchanged.
 				reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: edge.To})
 			case stashed:
-				// The reference stays unresolved. RestoreRestubProvenance
-				// dropped the transient stash keys in place; persist that, or
-				// the row keeps restub bookkeeping a whole index never writes.
-				// Only the stash keys are persisted: an unresolved edge keeps
-				// the provenance the restub cleared.
+				// The reference stays unresolved. The transient stash keys
+				// were dropped in place, for a call in favour of a note about
+				// its lost target; persist that. Only these keys are
+				// persisted: an unresolved edge keeps the provenance the
+				// restub cleared.
 				reindexBatch = append(reindexBatch, graph.EdgeReindex{Edge: edge, OldTo: edge.To})
 			}
 		}
@@ -5527,8 +5534,9 @@ type reindexJob struct {
 	moduleLabel    string
 	hasModuleLabel bool
 	// restubRoundTrip marks an incoming-leg job whose parked reference
-	// bound back to the target it held before the re-parse; the
-	// cross-package guard leaves it alone (guardCrossPackageCallEdges).
+	// bound back to the target it held before the re-parse, or before that
+	// target disappeared in an earlier save; the cross-package guard leaves
+	// it alone (guardCrossPackageCallEdges).
 	restubRoundTrip bool
 }
 
@@ -5682,8 +5690,8 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 	// override this inline branch gives single-file paths, where bulkMode is
 	// false and an interactive edit still resolves LSP-first.
 	if !r.bulkMode && r.tryResolveViaLSP(e, target, stats) {
-		if e.To != oldTo && !graph.IsUnresolvedTarget(e.To) && e.Meta != nil {
-			delete(e.Meta, "guard_reverted")
+		if e.To != oldTo && !graph.IsUnresolvedTarget(e.To) {
+			clearOpenMarks(e)
 		}
 		return oldTo, e.To != oldTo
 	}
@@ -5836,8 +5844,8 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		}
 	}
 
-	if e.To != oldTo && !graph.IsUnresolvedTarget(e.To) && e.Meta != nil {
-		delete(e.Meta, "guard_reverted")
+	if e.To != oldTo && !graph.IsUnresolvedTarget(e.To) {
+		clearOpenMarks(e)
 	}
 	binding, _ := e.Meta[graph.JSPendingBindingMeta].(string)
 	module, _ := e.Meta[graph.JSBindingModuleMeta].(string)

@@ -25,6 +25,10 @@ const (
 	metaRestubPrevTier   = "restub_prev_tier"
 	metaRestubPrevConf   = "restub_prev_conf"
 	metaParkedPrevTo     = "parked_prev_to"
+	metaLostTarget       = "lost_target"
+	metaLostOrigin       = "lost_target_origin"
+	metaLostTier         = "lost_target_tier"
+	metaLostConf         = "lost_target_conf"
 )
 
 // StashRestubProvenance records e's current target + resolved provenance in its
@@ -38,6 +42,7 @@ func StashRestubProvenance(e *Edge) {
 	if e.Meta == nil {
 		e.Meta = map[string]any{}
 	}
+	ClearLostTarget(e)
 	e.Meta[metaRestubPrevTo] = e.To
 	e.Meta[metaRestubPrevOrigin] = e.Origin
 	e.Meta[metaRestubPrevTier] = e.Tier
@@ -68,28 +73,88 @@ func RestoreRestubProvenance(e *Edge) bool {
 		prevOrigin, _ := e.Meta[metaRestubPrevOrigin].(string)
 		prevTier, _ := e.Meta[metaRestubPrevTier].(string)
 		prevConf, _ := e.Meta[metaRestubPrevConf].(float64)
-		// Restore only when the stashed provenance is at least as strong as
-		// the fresh tier the resolver assigned. An idempotent rebind keeps a
-		// stashed compiler-grade tier over a fresh heuristic one, while a
-		// fresh proof is never discarded in favor of weaker stashed text
-		// evidence. A different target never reaches this branch.
-		stashRank := OriginRank(EffectiveOriginFor(e.Kind, prevOrigin, prevConf, e.Meta))
-		curRank := OriginRank(e.EffectiveOrigin())
-		restore := stashRank > curRank ||
-			(stashRank == curRank && prevConf > e.Confidence) ||
-			(stashRank == curRank && prevConf == e.Confidence && (prevOrigin != "" || e.Origin == ""))
-		if restore {
-			e.Origin = prevOrigin
-			e.Tier = prevTier
-			e.Confidence = prevConf
-			restored = true
-		}
+		restored = restoreProvenance(e, prevOrigin, prevTier, prevConf)
 	}
 	delete(e.Meta, metaRestubPrevTo)
 	delete(e.Meta, metaRestubPrevOrigin)
 	delete(e.Meta, metaRestubPrevTier)
 	delete(e.Meta, metaRestubPrevConf)
 	return restored
+}
+
+// restoreProvenance gives e, bound to the target it held before, the provenance
+// it had there. It does so only when that is at least as strong as the fresh
+// tier the resolver assigned. An idempotent rebind keeps a stashed
+// compiler-grade tier over a fresh heuristic one, while a fresh proof is never
+// discarded in favor of weaker stashed text evidence.
+func restoreProvenance(e *Edge, origin, tier string, conf float64) bool {
+	prevRank := OriginRank(EffectiveOriginFor(e.Kind, origin, conf, e.Meta))
+	curRank := OriginRank(e.EffectiveOrigin())
+	if prevRank < curRank || prevRank == curRank &&
+		(conf < e.Confidence || conf == e.Confidence && origin == "" && e.Origin != "") {
+		return false
+	}
+	e.Origin, e.Tier, e.Confidence = origin, tier, conf
+	return true
+}
+
+// LostTarget is the target of a reference whose declaration disappeared, and the
+// provenance the link had. The reference stays unresolved with this note, so
+// that it can be recognised when the declaration comes back in a later save:
+// undoing an edit, or switching to a branch without it and back. Unlike the
+// restub stash it does not mean that resolution still has to process the edge.
+type LostTarget struct {
+	ID, Origin, Tier string
+	Confidence       float64
+}
+
+// NoteLostTarget turns e's restub stash into a LostTarget. Call it when
+// resolution processed e and found nothing. No-op without a stash.
+func NoteLostTarget(e *Edge) {
+	if !HasRestubProvenance(e) {
+		return
+	}
+	for from, to := range map[string]string{
+		metaRestubPrevTo: metaLostTarget, metaRestubPrevOrigin: metaLostOrigin,
+		metaRestubPrevTier: metaLostTier, metaRestubPrevConf: metaLostConf,
+	} {
+		if v := e.Meta[from]; v != nil && v != "" && v != 0.0 {
+			e.Meta[to] = v
+		}
+		delete(e.Meta, from)
+	}
+}
+
+// LostTargetOf returns the note NoteLostTarget left on e, or a zero value.
+func LostTargetOf(e *Edge) (lost LostTarget) {
+	if e == nil {
+		return lost
+	}
+	lost.ID, _ = e.Meta[metaLostTarget].(string)
+	lost.Origin, _ = e.Meta[metaLostOrigin].(string)
+	lost.Tier, _ = e.Meta[metaLostTier].(string)
+	lost.Confidence, _ = e.Meta[metaLostConf].(float64)
+	return lost
+}
+
+// Returned reports whether e is bound to the lost target again. It then has the
+// provenance back that it had there, unless the new one is stronger.
+func (lost LostTarget) Returned(e *Edge) bool {
+	if lost.ID == "" || e.To != lost.ID {
+		return false
+	}
+	restoreProvenance(e, lost.Origin, lost.Tier, lost.Confidence)
+	return true
+}
+
+// ClearLostTarget drops the note from an edge that is bound again.
+func ClearLostTarget(e *Edge) {
+	if e == nil {
+		return
+	}
+	for _, key := range []string{metaLostTarget, metaLostOrigin, metaLostTier, metaLostConf} {
+		delete(e.Meta, key)
+	}
 }
 
 // HasRestubProvenance reports whether e still carries the restub stash — the
@@ -208,6 +273,7 @@ func ClearReplacedTarget(e *Edge) {
 		return
 	}
 	e.Meta = maps.Clone(e.Meta)
+	ClearLostTarget(e)
 	for _, key := range []string{
 		ReplacedTargetMeta, metaReplacedStub, metaReplacedCrossRepo, metaReplacedLabel,
 		metaRestubPrevTo, metaRestubPrevOrigin, metaRestubPrevTier, metaRestubPrevConf,

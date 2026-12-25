@@ -1237,6 +1237,13 @@ func isBareNameCallTarget(target string) bool {
 	return !strings.Contains(rest, "::")
 }
 
+// clearOpenMarks drops what e carried while it was unresolved, now that it is
+// bound: the guard's refusal and the note about a target that disappeared.
+func clearOpenMarks(e *graph.Edge) {
+	delete(e.Meta, "guard_reverted")
+	graph.ClearLostTarget(e)
+}
+
 // isCallLikeEdge reports whether an edge kind is one the guard polices.
 // EdgeCalls is the obvious case; EdgeReferences is included because the
 // resolver promotes a call-shaped EdgeReads to EdgeReferences once it
