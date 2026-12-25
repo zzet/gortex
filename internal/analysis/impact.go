@@ -519,8 +519,9 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 	// `seen` tracks every ID already emitted at a prior depth (and
 	// the seed set itself) so a node appears in at most one ByDepth
 	// slot — matches the BFS visited-set discipline the live walk has.
-	// First per-seed appearance wins on cross-seed overlap, mirroring
-	// the live walk's BFS-by-depth order.
+	// The nearest depth wins on cross-seed overlap. Within a depth the
+	// first appearance wins, unless it is only a name match and a later
+	// one is not: the live walk picks its edges by the same rule.
 	seen := make(map[string]struct{}, len(symbolIDs)+32)
 	for _, id := range symbolIDs {
 		seen[id] = struct{}{}
@@ -528,12 +529,20 @@ func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResu
 	var tiers [3][]reach.Entry
 	for depth := 1; depth <= 3; depth++ {
 		var tier []reach.Entry
+		at := make(map[string]int)
 		for s := range perSeed {
 			for _, e := range perSeed[s][depth-1] {
+				if i, listed := at[e.ID]; listed {
+					if reach.NameOnly(tier[i].Conf, tier[i].Label) && !reach.NameOnly(e.Conf, e.Label) {
+						tier[i] = e
+					}
+					continue
+				}
 				if _, already := seen[e.ID]; already {
 					continue
 				}
 				seen[e.ID] = struct{}{}
+				at[e.ID] = len(tier)
 				tier = append(tier, e)
 			}
 		}
