@@ -209,6 +209,186 @@ func TestEditsKeepTheLinksBetweenATypeAndItsMethods(t *testing.T) {
 	}
 }
 
+// movedFieldFiles is a type whose field is used in other files: by its methods,
+// by a function and another type's method of its package, and by a function of
+// another package. The package has a second field and a method of that name, and
+// an unrelated package has a type with the same name and field.
+func movedFieldFiles() map[string]string {
+	return map[string]string{
+		"go.mod":                "module example.test/shapes\n\ngo 1.24\n",
+		"pkg/shapes/box.go":     movedFieldType,
+		"pkg/shapes/methods.go": movedFieldMethods,
+		"pkg/shapes/use.go":     "package shapes\n\nimport \"log\"\n\nfunc Use(b *Box) int {\n\tlog.Print()\n\treturn b.Size\n}\n",
+		"internal/log/log.go":   "package log\n",
+		"pkg/shapes/crate.go": "package shapes\n\ntype Crate struct{ Size int }\n\nfunc (c Crate) Holds(b *Box) int { return b.Size }\n\nfunc (c Crate) Room() int { return c.Size }\n" +
+			"\ntype Ring struct{}\n\nfunc (r Ring) Size() int { return 0 }\n",
+		"app/app.go":       "package app\n\nimport \"example.test/shapes/pkg/shapes\"\n\nfunc Run(b *shapes.Box) int { return b.Size }\n",
+		"lib/boxes/box.go": "package boxes\n\ntype Box struct{ Size int }\n\nfunc Width(b *Box) int { return b.Size }\n",
+	}
+}
+
+const (
+	movedFieldType    = "package shapes\n\ntype Box struct{ Size int }\n\nfunc NewBox() *Box { return &Box{Size: 1} }\n"
+	movedFieldMethods = "package shapes\n\nfunc (b *Box) Area() int { return b.Size }\n\nfunc (b *Box) Grow() { b.Size = 2 }\n"
+	movedFieldFrom    = "pkg/shapes/box.go"
+	movedFieldTo      = "pkg/shapes/moved.go"
+)
+
+// movedFieldSaves are the ways a move of the type can be split into saves, also
+// with a save of its users, a save of another field of that name or a restart
+// (nil) while the type is missing.
+func movedFieldSaves() map[string][]map[string]string {
+	gone, there := map[string]string{movedFieldFrom: linkOther}, map[string]string{movedFieldTo: movedFieldType}
+	return map[string][]map[string]string{
+		"in one save":             {{movedFieldFrom: linkOther, movedFieldTo: movedFieldType}},
+		"new file first":          {there, gone},
+		"old file first":          {gone, there},
+		"renamed, old name first": {{movedFieldFrom: ""}, there},
+		"users saved in between":  {gone, {"pkg/shapes/methods.go": movedFieldMethods + linkNote, "app/app.go": movedFieldFiles()["app/app.go"] + linkNote}, there},
+		"another field between":   {gone, {"pkg/shapes/disc.go": "package shapes\n\ntype Disc struct{ Size int }\n"}, there},
+		"restart in between":      {gone, nil, there},
+	}
+}
+
+// The uses of a field in other files follow its type to another file. After
+// every save they are those of a new index, so while the type is missing none
+// goes to another field or a method of the same name.
+func TestFieldUsesFollowATypeToAnotherFile(t *testing.T) {
+	uses := func(edges []string) []string {
+		return slices.DeleteFunc(slices.Clone(edges), func(e string) bool {
+			return !strings.Contains(e, ".Size @") ||
+				!strings.Contains(e, " -reads-> ") && !strings.Contains(e, " -writes-> ") && !strings.Contains(e, " -references-> ")
+		})
+	}
+	for name, saves := range movedFieldSaves() {
+		for _, way := range []string{"batch", "watched"} {
+			t.Run(name+"/"+way, func(t *testing.T) {
+				r := newLinkRepo(t, movedFieldFiles())
+				for i, changed := range saves {
+					switch {
+					case changed == nil:
+						prior := r.mi.GetIndexer("repo").FileMtimes()
+						r.open()
+						_, err := r.mi.ReconcileRepoCtx(t.Context(), r.entry(), prior)
+						require.NoError(t, err)
+					case way == "batch":
+						r.save(changed)
+					default:
+						for path, content := range changed {
+							if r.files[path] = content; content == "" {
+								delete(r.files, path)
+							}
+							r.write(path)
+						}
+						for _, path := range slices.Sorted(maps.Keys(changed)) {
+							_, err := r.mi.GetIndexer("repo").incrementalPointWatcherPath(r.root, filepath.Join(r.root, path))
+							require.NoError(t, err)
+						}
+					}
+					require.Equal(t, uses(newLinkRepo(t, r.files).edges()), uses(r.edges()), "after step %d of %d", i+1, len(saves))
+				}
+				for _, use := range []string{
+					"pkg/shapes/methods.go::Box.Area -reads", "pkg/shapes/methods.go::Box.Grow -writes",
+					"pkg/shapes/use.go::Use -reads", "pkg/shapes/crate.go::Crate.Holds -reads", "app/app.go::Run -reads",
+				} {
+					r.requireEdge("repo/" + use + "-> repo/" + movedFieldTo + "::Box.Size")
+				}
+			})
+		}
+	}
+}
+
+// The type of a variable can come from a package that the file doesn't import, a
+// dot import, an external test package or a file for another system. Its field can
+// come from an embedded struct, and the file needn't write the type at all. The
+// package can be at the root of its module, share the name of its folder with
+// another one, or only pass the type on.
+func TestFieldUsesOfTypesFromOtherPackages(t *testing.T) {
+	files := movedFieldFiles()
+	files["pkg/shapes/outer.go"] = "package shapes\n\ntype Outer struct{ Box }\n\nfunc NewServer() *server { return &server{} }\n\ntype server struct{ Port int }\n\nfunc Serve() int {\n\ts := NewServer()\n\treturn s.Port\n}\n"
+	files["pkg/shapes/outer_test.go"] = "package shapes_test\n\nimport \"example.test/shapes/pkg/shapes\"\n\nfunc size(o *shapes.Outer) int { return o.Size }\n\nfunc direct(b *shapes.Box) int { return b.Size }\n"
+	files["factory/new.go"] = "package factory\n\nimport \"example.test/shapes/pkg/shapes\"\n\nfunc NewBox() *shapes.Box { return shapes.NewBox() }\n"
+	files["app/made.go"] = "package app\n\nimport \"example.test/shapes/factory\"\n\nfunc Made() int {\n\tb := factory.NewBox()\n\treturn b.Size\n}\n"
+	files["dot/dot.go"] = "package dot\n\nimport . \"example.test/shapes/pkg/shapes\"\n\nfunc Dot(b *Box) int { return b.Size }\n"
+	files["pkg/shapes/shelf.go"] = "package shapes\n\ntype Shelf struct {\n\tbox   *Box\n\tboxes map[string]*Box\n}\n"
+	files["pkg/shapes/shelves.go"] = "package shapes\n\nfunc (s *Shelf) First() int { return s.box.Size }\n\nfunc (s *Shelf) Any() int {\n\tfor _, item := range s.boxes {\n\t\treturn item.Size\n\t}\n\treturn 0\n}\n"
+	files["pkg/shapes/disk_windows.go"] = "//go:build windows\n\npackage shapes\n\ntype Disk struct{ Letter string }\n"
+	files["pkg/shapes/disk.go"] = "package shapes\n\nfunc Letter(d *Disk) string { return d.Letter }\n"
+	files["root.go"] = "package shapes\n\ntype Root struct{ Depth int }\n"
+	files["app/root.go"] = "package app\n\nimport \"example.test/shapes\"\n\nfunc Depth(r *shapes.Root) int { return r.Depth }\n"
+	files["api/apps/v1/types.go"] = "package v1\n\ntype Deployment struct{ Replicas int }\n"
+	files["api/core/v1/types.go"] = "package v1\n\ntype Pod struct{ Node string }\n"
+	files["app/pod.go"] = "package app\n\nimport \"example.test/shapes/api/core/v1\"\n\nfunc Node(p *v1.Pod) string { return p.Node }\n"
+	files["config/config.go"] = "package config\n\ntype Flags struct{ Level int }\n"
+	files["internal/config/config.go"] = "package config\n\ntype Config struct{ Level int }\n"
+	files["app/level.go"] = "package app\n\nimport \"example.test/shapes/internal/config\"\n\nfunc Level(c *config.Config) int { return c.Level }\n"
+	files["inner/box.go"] = "package inner\n\ntype Case struct{ Lid int }\n"
+	files["outer/box.go"] = "package outer\n\nimport \"example.test/shapes/inner\"\n\ntype Case = inner.Case\n"
+	files["app/lid.go"] = "package app\n\nimport \"example.test/shapes/outer\"\n\nfunc Lid(c *outer.Case) int { return c.Lid }\n"
+	files["api/client.go"] = "package api\n\ntype Request struct{ Method string }\n\ntype Client struct{}\n\nfunc (c *Client) NewRequest() *Request { return &Request{} }\n"
+	files["service/service.go"] = "package service\n\nimport \"example.test/shapes/api\"\n\ntype Service struct{ api *api.Client }\n"
+	files["service/call.go"] = "package service\n\nfunc (s *Service) Call() string {\n\treq := s.api.NewRequest()\n\treturn req.Method\n}\n"
+	delete(files, "pkg/shapes/crate.go")
+	delete(files, "lib/boxes/box.go")
+	r := newLinkRepo(t, files)
+	const size = "-> repo/pkg/shapes/box.go::Box.Size"
+	for _, use := range []string{"pkg/shapes/outer_test.go::size", "pkg/shapes/outer_test.go::direct", "app/made.go::Made", "dot/dot.go::Dot",
+		"pkg/shapes/shelves.go::Shelf.First", "pkg/shapes/shelves.go::Shelf.Any"} {
+		r.requireEdge("repo/" + use + " -reads" + size)
+	}
+	r.requireEdge("repo/pkg/shapes/outer.go::Serve -reads-> repo/pkg/shapes/outer.go::server.Port")
+	r.requireEdge("repo/pkg/shapes/disk.go::Letter -reads-> repo/pkg/shapes/disk_windows.go::Disk.Letter")
+	r.requireEdge("repo/app/root.go::Depth -reads-> repo/root.go::Root.Depth")
+	r.requireEdge("repo/app/pod.go::Node -reads-> repo/api/core/v1/types.go::Pod.Node")
+	r.requireEdge("repo/app/level.go::Level -reads-> repo/internal/config/config.go::Config.Level")
+	r.requireEdge("repo/app/lid.go::Lid -reads-> repo/inner/box.go::Case.Lid")
+	r.requireEdge("repo/service/call.go::Service.Call -reads-> repo/api/client.go::Request.Method")
+}
+
+// TestFieldUsesFollowATypeToAnotherFile in a linked worktree, whose saves write
+// layers over the shared index.
+func TestWorktreeFieldUsesFollowATypeToAnotherFile(t *testing.T) {
+	uses := func(r graph.Reader) (out []string) {
+		rows := collectKindParityRows(r).edges
+		for _, kind := range []graph.EdgeKind{graph.EdgeReads, graph.EdgeWrites, graph.EdgeReferences} {
+			for _, id := range rows[string(kind)] {
+				if strings.Contains(id, ".Size|") {
+					out = append(out, string(kind)+" "+id)
+				}
+			}
+		}
+		return out
+	}
+	for name, saves := range movedFieldSaves() {
+		if slices.ContainsFunc(saves, func(changed map[string]string) bool { return changed == nil }) {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			f, _, l := mcpChainFixture(t, movedFieldFiles(), false)
+			var got []string
+			for i, changed := range saves {
+				mcpEdit(t, l, f, func() {
+					for path, content := range changed {
+						if content == "" {
+							require.NoError(t, os.Remove(filepath.Join(f.worktree, path)))
+						} else {
+							builderWriteFile(t, f.worktree, path, content)
+						}
+					}
+				})
+				view := chainMaterialize(t, f)
+				got = uses(view.Reader)
+				view.Close()
+				require.Equal(t, uses(kindParityClean(t, fmt.Sprintf("moved-field-%d", i), f.worktree, builderIndex)), got, "after save %d of %d", i+1, len(saves))
+			}
+			for _, use := range []string{"reads %s/pkg/shapes/use.go::Use", "reads %s/pkg/shapes/crate.go::Crate.Holds", "writes %s/pkg/shapes/methods.go::Box.Grow"} {
+				want := fmt.Sprintf(use+">%[1]s/"+movedFieldTo+"::Box.Size|", builderRepoPrefix)
+				require.True(t, slices.ContainsFunc(got, func(row string) bool { return strings.HasPrefix(row, want) }), "no link %s in %v", want, got)
+			}
+		})
+	}
+}
+
 // A type stops satisfying an interface when a save takes away one of its
 // methods or adds one to the interface, though its own file is not read again.
 func TestSaveDropsWhatATypeNoLongerImplements(t *testing.T) {

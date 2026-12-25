@@ -6928,10 +6928,10 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 // resolveFieldRef lands an EdgeWrites/EdgeReads edge on a KindField
 // node when the receiver type is known. Returns true when a field
 // candidate was picked, or when the edge is left unresolved on purpose
-// because the same-directory fallback is ambiguous — caller falls back
-// to method resolution otherwise (handles cases where the extractor
-// labelled the edge as a write but the runtime target is actually a
-// method/property).
+// because the same-directory fallback is ambiguous or the receiver type
+// isn't in reach — caller falls back to method resolution otherwise
+// (handles cases where the extractor labelled the edge as a write but
+// the runtime target is actually a method/property).
 func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *ResolveStats) bool {
 	receiverType := edgeReceiverType(e)
 	candidates := r.cachedFindNodesByNameInRepoForEdge(fieldName, r.callerRepoPrefix(e), e)
@@ -6951,6 +6951,14 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 				stats.Resolved++
 				return true
 			}
+		}
+		// A Go file can only name types of its own package and of those it imports.
+		// Without one, the passes below could only pick another type's field, and
+		// the edge would stay there when the type appears: a type that moves to
+		// another file is missing between the two saves.
+		if strings.HasSuffix(e.FilePath, ".go") && !r.goReceiverInReach(e, receiverType, candidates) {
+			stats.Unresolved++
+			return true
 		}
 		// Pass 2: exact-receiver-type field, any directory.
 		for _, c := range candidates {
@@ -7025,6 +7033,112 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 		return true
 	}
 	return false
+}
+
+// goReceiverInReach reports whether the receiver type of a Go field reference can
+// be one that the repository declares: the file's package or one it imports has a
+// type of that name, or the name is only a guess. members are the declarations
+// with the referenced name; a method also shows that its type is there.
+func (r *Resolver) goReceiverInReach(e *graph.Edge, receiverType string, members []*graph.Node) bool {
+	for _, m := range members {
+		if m.Kind == graph.KindMethod && nodeReceiverType(m) == receiverType && r.goReaches(e, m) {
+			return true
+		}
+	}
+	repo := r.callerRepoPrefix(e)
+	for _, n := range r.cachedFindNodesByNameInRepoForEdge(receiverType, repo, e) {
+		if (n.Kind == graph.KindType || n.Kind == graph.KindInterface) && r.goReaches(e, n) {
+			return true
+		}
+	}
+	// The extractor takes the result of NewServer() for a Server. That says
+	// nothing if it returns another type or another package's Server, or if it
+	// can be a method of a package that the file doesn't import.
+	for _, n := range r.cachedFindNodesByNameInRepoForEdge("New"+receiverType, repo, e) {
+		switch reached := r.goReaches(e, n); {
+		case n.Kind == graph.KindMethod && !reached,
+			(n.Kind == graph.KindMethod || n.Kind == graph.KindFunction && reached) && goFirstResult(n) != receiverType:
+			return true
+		}
+	}
+	return false
+}
+
+// Two marks in a Go file's reachable directories, which only goReaches reads:
+// one before a directory that an import names exactly, and one for an import
+// whose directory isn't known.
+const (
+	exactImport   = "="
+	unclearImport = "*"
+)
+
+// goReaches reports whether a declaration can be in the package of a reference's
+// Go file or in one that the file imports.
+func (r *Resolver) goReaches(e *graph.Edge, n *graph.Node) bool {
+	reachable, dir := r.reachableDirsByFile[e.FilePath], r.dirFor(n.FilePath)
+	for _, key := range []string{dir, exactImport + dir, unclearImport} {
+		if _, ok := reachable[key]; ok {
+			return true
+		}
+	}
+	return len(reachable) == 0
+}
+
+// markGoImport adds what is known about an import that isn't resolved to a file
+// of the repository. guess is the directory found for it by its last element.
+func (r *Resolver) markGoImport(reachable map[string]struct{}, file, target, guess string) {
+	path, waits := strings.CutPrefix(graph.UnresolvedName(target), "import::")
+	if !waits {
+		path, waits = strings.CutPrefix(target, "external::")
+	}
+	if !waits || !strings.HasSuffix(file, ".go") {
+		return
+	}
+	prefix, _, _ := strings.Cut(file, "/")
+	module := r.goModules[prefix]
+	if module == "" {
+		prefix, module = "", r.goModules[""]
+	}
+	tracked := trackedGoImport(r.goModulePaths, path)
+	if rest, own := strings.CutPrefix(path+"/", module+"/"); own && module != "" {
+		dir := strings.Trim(prefix+"/"+rest, "/")
+		if guess == "" || len(r.dirIndex[dir]) > 0 {
+			reachable[exactImport+dir] = struct{}{}
+			return
+		}
+	}
+	host, _, _ := strings.Cut(path, "/")
+	_, inRepo, _ := strings.Cut(guess, "/")
+	switch {
+	case !tracked && (guess == "" || !strings.Contains(host, ".")): // another module or the standard library
+	case guess != "" && (strings.HasSuffix("/"+path, "/"+guess) || inRepo != "" && strings.HasSuffix(path, "/"+inRepo)):
+	default:
+		reachable[unclearImport] = struct{}{}
+	}
+}
+
+// goFirstResult returns the first type in the result of a Go function or method,
+// with its package if that is another one.
+func goFirstResult(function *graph.Node) string {
+	signature, _ := function.Meta["signature"].(string)
+	_, signature, _ = strings.Cut(signature, " "+function.Name)
+	depth := 0
+	for i, c := range signature {
+		if c == '(' {
+			depth++
+		}
+		if c != ')' {
+			continue
+		}
+		if depth--; depth > 0 {
+			continue
+		}
+		first, _, _ := strings.Cut(strings.Trim(signature[i+1:], " ()"), ",")
+		result := first[strings.LastIndex(first, " ")+1:] // (box *Box, err error)
+		result, _, _ = strings.Cut(strings.Trim(result, "*[]"), "[")
+		return result
+	}
+	return ""
 }
 
 func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *ResolveStats) {
@@ -7643,6 +7757,9 @@ func (r *Resolver) buildReachabilityIndex() {
 		if importedDir != "" {
 			addDir(e.From, importedDir)
 		}
+		if known := idx[e.From]; known != nil {
+			r.markGoImport(known, e.From, e.To, importedDir)
+		}
 	}
 
 	r.reachableDirsByFile = idx
@@ -7863,6 +7980,7 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 			if importedDir != "" {
 				reachable[filePath][importedDir] = struct{}{}
 			}
+			r.markGoImport(reachable[filePath], filePath, targetID, importedDir)
 		}
 		if stable {
 			stableByFile[filePath] = reachable[filePath]
