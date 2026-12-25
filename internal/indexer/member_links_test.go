@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
@@ -206,6 +207,141 @@ func TestEditsKeepTheLinksBetweenATypeAndItsMethods(t *testing.T) {
 			}
 			r.requireFresh()
 		})
+	}
+}
+
+// movedFieldFiles is a type whose field is read and written by its methods in
+// another file, by a function of its package and by one of another package. With
+// others, the package has a second field and a method of the same name.
+func movedFieldFiles(others bool) map[string]string {
+	files := map[string]string{
+		"go.mod":                "module example.test/shapes\n\ngo 1.24\n",
+		"pkg/shapes/box.go":     movedFieldType,
+		"pkg/shapes/methods.go": movedFieldMethods,
+		"pkg/shapes/use.go":     "package shapes\n\nfunc Use(b *Box) int { return b.Size }\n",
+		"app/app.go":            "package app\n\nimport \"example.test/shapes/pkg/shapes\"\n\nfunc Run(b *shapes.Box) int { return b.Size }\n",
+	}
+	if others {
+		files["pkg/shapes/crate.go"] = "package shapes\n\ntype Crate struct{ Size int }\n\ntype Ring struct{}\n\nfunc (r Ring) Size() int { return 0 }\n"
+	}
+	return files
+}
+
+const (
+	movedFieldType    = "package shapes\n\ntype Box struct{ Size int }\n\nfunc NewBox() *Box { return &Box{Size: 1} }\n"
+	movedFieldMethods = "package shapes\n\nfunc (b *Box) Area() int { return b.Size }\n\nfunc (b *Box) Grow() { b.Size = 2 }\n"
+)
+
+// movedFieldSaves are the ways a move of the type can be split into saves. The
+// last save of each changes the file of the methods.
+func movedFieldSaves() map[string][]map[string]string {
+	const from, to = "pkg/shapes/box.go", "pkg/shapes/moved.go"
+	ways := map[string][]map[string]string{
+		"in one save":             {{from: linkOther, to: movedFieldType}},
+		"new file first":          {{to: movedFieldType}, {from: linkOther}},
+		"old file first":          {{from: linkOther}, {to: movedFieldType}},
+		"file renamed":            {{from: "", to: movedFieldType}},
+		"renamed, new name first": {{to: movedFieldType}, {from: ""}},
+		"renamed, old name first": {{from: ""}, {to: movedFieldType}},
+	}
+	for name := range ways {
+		ways[name] = append(ways[name], map[string]string{"pkg/shapes/methods.go": movedFieldMethods + "\nfunc (b *Box) Half() int { return b.Size / 2 }\n"})
+	}
+	return ways
+}
+
+// The uses of a field in other files follow its type when that moves to another
+// file, and after every save on the way they are those of a new index.
+func TestFieldUsesFollowATypeToAnotherFile(t *testing.T) {
+	ofField := func(edges []string) []string {
+		return slices.DeleteFunc(slices.Clone(edges), func(e string) bool { return !strings.Contains(e, "Size @") })
+	}
+	for name, saves := range movedFieldSaves() {
+		for _, others := range []bool{false, true} {
+			for _, way := range []string{"batch", "watched"} {
+				t.Run(fmt.Sprintf("%s/others=%t/%s", name, others, way), func(t *testing.T) {
+					r := newLinkRepo(t, movedFieldFiles(others))
+					users := []string{"methods.go::Box.Area -reads", "methods.go::Box.Grow -writes", "use.go::Use -reads"}
+					for _, user := range users {
+						r.requireEdge("repo/pkg/shapes/" + user + "-> repo/pkg/shapes/box.go::Box.Size")
+					}
+					for i, changed := range saves {
+						if way == "batch" {
+							r.save(changed)
+						} else {
+							for path, content := range changed {
+								if r.files[path] = content; content == "" {
+									delete(r.files, path)
+								}
+								r.write(path)
+							}
+							for _, path := range slices.Sorted(maps.Keys(changed)) {
+								_, err := r.mi.GetIndexer("repo").incrementalPointWatcherPath(r.root, filepath.Join(r.root, path))
+								require.NoError(t, err)
+							}
+						}
+						fresh, got := newLinkRepo(t, r.files).edges(), r.edges()
+						t.Logf("after save %d of %d:\n%s", i+1, len(saves), strings.Join(ofField(got), "\n"))
+						assert.Equal(t, ofField(fresh), ofField(got), "links of the field after save %d of %d", i+1, len(saves))
+						assert.Equal(t, fresh, got, "all links after save %d of %d", i+1, len(saves))
+					}
+					for _, user := range users {
+						r.requireEdge("repo/pkg/shapes/" + user + "-> repo/pkg/shapes/moved.go::Box.Size")
+					}
+				})
+			}
+		}
+	}
+}
+
+// The same in a linked worktree, whose saves write layers over the shared index.
+func TestWorktreeFieldUsesFollowATypeToAnotherFile(t *testing.T) {
+	rows := func(r graph.Reader) (field, all []string) {
+		for kind, ids := range collectKindParityRows(r).edges {
+			for _, id := range ids {
+				all = append(all, kind+" "+id)
+				if strings.Contains(id, "Size|") {
+					field = append(field, kind+" "+id)
+				}
+			}
+		}
+		slices.Sort(field)
+		slices.Sort(all)
+		return field, all
+	}
+	for name, saves := range movedFieldSaves() {
+		for _, others := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/others=%t", name, others), func(t *testing.T) {
+				f, _, l := mcpChainFixture(t, movedFieldFiles(others), false)
+				var field []string
+				for i, changed := range append([]map[string]string{nil}, saves...) {
+					if changed != nil {
+						mcpEdit(t, l, f, func() {
+							for path, content := range changed {
+								if content == "" {
+									require.NoError(t, os.Remove(filepath.Join(f.worktree, path)))
+								} else {
+									builderWriteFile(t, f.worktree, path, content)
+								}
+							}
+						})
+					}
+					view := chainMaterialize(t, f)
+					var all []string
+					field, all = rows(view.Reader)
+					view.Close()
+					freshField, freshAll := rows(kindParityClean(t, fmt.Sprintf("moved-field-%d", i), f.worktree, builderIndex))
+					t.Logf("after save %d of %d:\n%s", i, len(saves), strings.Join(field, "\n"))
+					assert.Equal(t, freshField, field, "links of the field after save %d of %d", i, len(saves))
+					assert.Equal(t, freshAll, all, "all links after save %d of %d", i, len(saves))
+				}
+				for _, user := range []string{"reads methods.go::Box.Area", "writes methods.go::Box.Grow", "reads use.go::Use"} {
+					kind, from, _ := strings.Cut(user, " ")
+					want := fmt.Sprintf("%s %s/pkg/shapes/%s>%s/pkg/shapes/moved.go::Box.Size|", kind, builderRepoPrefix, from, builderRepoPrefix)
+					require.True(t, slices.ContainsFunc(field, func(row string) bool { return strings.HasPrefix(row, want) }), "no link %s", want)
+				}
+			})
+		}
 	}
 }
 
