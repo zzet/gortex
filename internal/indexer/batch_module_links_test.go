@@ -96,12 +96,50 @@ func TestBatchStartLinksModulesOfEveryPackageFile(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.NoError(t, mi.RunPreEnrichResolve(ctx, nil, nil))
+
+	t.Run("graceful stop before module census", func(t *testing.T) {
+		interrupted := openTestSqlite(t)
+		first := batchModuleIndexer(t, interrupted, entries...)
+		first.BeginParallelBatch()
+		for _, entry := range entries {
+			_, err := first.TrackRepoCtx(ctx, entry)
+			require.NoError(t, err)
+		}
+		require.NoError(t, first.RunPreEnrichResolve(ctx, nil, nil))
+		require.Equal(t, len(entries), first.SettleContractBitsOnGracefulStop())
+		first.ResetBatch()
+
+		next := batchModuleIndexer(t, interrupted, entries...)
+		next.BeginParallelBatch()
+		for _, entry := range entries {
+			result, err := next.ReconcileRepoCtx(ctx, entry, interrupted.LoadFileMtimes(entry.Name))
+			require.NoError(t, err)
+			assert.False(t, result.FullRetrack, entry.Name)
+			assert.Empty(t, result.ReparsedFiles, entry.Name)
+			assert.Empty(t, result.RearmedDeferredPasses, entry.Name)
+		}
+		next.RunDeferredPassesAllResult(ctx)
+		next.ResetBatch()
+		for _, entry := range entries {
+			assert.Equal(t, want[entry.Name], batchModuleLinks(interrupted, entry.Name), entry.Name)
+			_, pending := graph.FindRepoWork(interrupted.RepoWork(entry.Name), graph.RepoWorkDeferredPasses)
+			assert.False(t, pending, entry.Name)
+		}
+		checkUnchangedModuleStart(t, interrupted, entries, want)
+	})
+
 	mi.RunDeferredPassesAllResult(ctx)
 	mi.EndBatch()
 	for _, repo := range repos {
 		assert.Equal(t, want[repo.name], batchModuleLinks(store, repo.name), repo.name)
 	}
 
+	checkUnchangedModuleStart(t, store, entries, want)
+}
+
+func checkUnchangedModuleStart(t *testing.T, store *store_sqlite.Store, entries []config.RepoEntry, want map[string][]string) {
+	t.Helper()
+	ctx := t.Context()
 	token := store.BeginMutationReceipt()
 	restarted := batchModuleIndexer(t, store, entries...)
 	restarted.BeginParallelBatch()
@@ -116,7 +154,7 @@ func TestBatchStartLinksModulesOfEveryPackageFile(t *testing.T) {
 	receipt := store.EndMutationReceipt(token)
 	assert.True(t, receipt.Complete, receipt.IncompleteReason)
 	assert.Empty(t, receipt.ChangedFiles, "an unchanged start wrote links")
-	for _, repo := range repos {
-		assert.Equal(t, want[repo.name], batchModuleLinks(store, repo.name), repo.name)
+	for _, entry := range entries {
+		assert.Equal(t, want[entry.Name], batchModuleLinks(store, entry.Name), entry.Name)
 	}
 }
