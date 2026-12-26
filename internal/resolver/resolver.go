@@ -6724,8 +6724,8 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		stats.Resolved++
 		return
 	} else if blocked {
-		// An import in scope binds the name but reaches no candidate:
-		// a same-named function elsewhere must not take its place.
+		// An import in scope takes the name from another crate but reaches no
+		// candidate: a same-named function elsewhere must not take its place.
 		stats.Unresolved++
 		return
 	}

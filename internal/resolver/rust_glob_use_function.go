@@ -33,8 +33,8 @@ type rustGlobUse struct {
 // It runs only when no explicit use for the name is in scope: an explicit
 // import shadows every glob, and a glob in the caller's function or inline
 // module shadows one at the root of its file. A name brought in by more than
-// one glob candidate, or by none, resolves to nothing here rather than to a
-// same-named function elsewhere. Visibility is checked for glob matches: a
+// one glob candidate, or by none, resolves to nothing here, and if every glob is
+// of another crate, no same-named function elsewhere takes its place. Visibility is checked for glob matches: a
 // candidate outside the caller's crate must be public, and a private one is
 // visible only in its own module and below it; a module named directly
 // across crates must be declared public. A bare super::* glob is never bound
@@ -45,7 +45,7 @@ func (r *Resolver) rustGlobUsedFunction(e *graph.Edge, name string, candidates [
 		return nil, false
 	}
 	if lookup.explicit {
-		return nil, true // an explicit import in scope binds the name
+		return nil, false // an explicit import in scope binds the name
 	}
 	if len(lookup.globs) == 0 {
 		return nil, false
@@ -55,11 +55,12 @@ func (r *Resolver) rustGlobUsedFunction(e *graph.Edge, name string, candidates [
 		return nil, false
 	}
 	globs := r.rustRewriteGlobAliases(e, caller, lookup.globs, lookup.seesFile)
-	applicable := false
+	blocked := false // every glob in scope is of another crate
 	for _, glob := range globs {
 		if glob.inline || lookup.seesFile {
-			applicable = true
-			break
+			if blocked = r.rustLeavesCrate(glob.path, e.FilePath); !blocked {
+				break
+			}
 		}
 	}
 	var providers rustCargoProviders
@@ -131,7 +132,7 @@ func (r *Resolver) rustGlobUsedFunction(e *graph.Edge, name string, candidates [
 				continue
 			}
 			if target != nil && target.ID != n.ID {
-				return nil, true // brought in by globs naming different functions
+				return nil, blocked // brought in by globs naming different functions
 			}
 			target, superOnly = n, viaSuper
 		}
@@ -142,7 +143,7 @@ func (r *Resolver) rustGlobUsedFunction(e *graph.Edge, name string, candidates [
 			return target, false
 		}
 	}
-	return nil, applicable
+	return nil, blocked
 }
 
 // rustRewriteGlobAliases expands a glob whose first segment is a name a use

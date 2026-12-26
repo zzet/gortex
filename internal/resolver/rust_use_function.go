@@ -18,10 +18,10 @@ import (
 // the crate can have the function itself, pass on its own from another module, or pass on
 // that of a library. Without such a line a glob use may bring the name in
 // instead; rustGlobUsedFunction follows it.
-// The second result reports that an import in scope binds the name but
-// reaches no candidate, so no other rule may bind a same-named function in
-// its place. It is set only for bare calls; qualified paths keep their
-// existing resolution.
+// The second result reports that an import in scope binds the name to another
+// crate but reaches no candidate, so no other rule may bind a same-named
+// function in its place. It is set only for bare calls; qualified paths keep
+// their existing resolution.
 func (r *Resolver) rustUsedFunction(e *graph.Edge, name string, candidates []*graph.Node) (*graph.Node, bool) {
 	if e.Kind != graph.EdgeCalls || !strings.HasSuffix(e.FilePath, ".rs") || e.Meta["rust_macro"] != nil || graph.UnresolvedName(e.To) != name {
 		return nil, false
@@ -41,6 +41,7 @@ func (r *Resolver) rustUsedFunction(e *graph.Edge, name string, candidates []*gr
 	if inline {
 		from = from.in(caller)
 	}
+	blocked := bare && r.rustLeavesCrate(path, e.FilePath)
 	var target *graph.Node
 	for _, n := range candidates {
 		if n.Kind != graph.KindFunction || n.Language != "rust" || nodeReceiverType(n) != "" {
@@ -54,11 +55,19 @@ func (r *Resolver) rustUsedFunction(e *graph.Edge, name string, candidates []*gr
 			continue
 		}
 		if target != nil {
-			return nil, bare // for example one per #[cfg]
+			return nil, blocked // for example one per #[cfg]
 		}
 		target = n
 	}
-	return target, target == nil && bare
+	return target, target == nil && blocked
+}
+
+// rustLeavesCrate reports whether a path written in file starts in another crate. One that
+// stays in the crate can lead through a module that the graph doesn't know: if it reaches
+// nothing, that is no evidence against a function nearby.
+func (r *Resolver) rustLeavesCrate(path []string, file string) bool {
+	module := r.cachedGetNode(file + "::" + path[0])
+	return !rustCrateKeyword(path[0]) && (module == nil || module.Kind != graph.KindPackage)
 }
 
 // rustPlace is a module of a crate, as seen from one file.

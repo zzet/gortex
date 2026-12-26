@@ -94,6 +94,10 @@ func TestRustUseLeadsToTheFunction(t *testing.T) {
 			files: map[string]string{"crates/app/src/a.rs": "pub fn go() {}", "crates/app/src/b.rs": "pub fn go() {}"}, want: "crates/app/src/b.rs::go"},
 		{name: "function in another module of the file", source: "use crate::a::go; fn call() { go(); } mod inner { pub fn go() {} }",
 			files: one("crates/app/src/a.rs", "pub fn go() {}"), want: "crates/app/src/a.rs::go"},
+		{name: "function of the test file, from a module in it", caller: "tests/search.rs", source: "fn go() {}\nmod inner {\n use super::go;\n fn call() { go(); }\n}",
+			files: one("tests/start.rs", "fn go() {}"), want: "tests/search.rs::go"},
+		{name: "crate without a source folder", caller: "core/flags/defs.rs", source: "use crate::flags::parse::go; fn call() { go(); }",
+			files: one("core/flags/parse.rs", "pub fn go() {}"), want: "core/flags/parse.rs::go"},
 
 		{name: "standard library", source: "use std::mem::swap; fn call() { swap(); }", files: one("crates/app/src/mem.rs", "pub fn swap() {}")},
 		{name: "library", source: "use serde_json::from_str; fn call() { from_str(); }", files: one("crates/db/src/json.rs", "pub fn from_str() {}")},

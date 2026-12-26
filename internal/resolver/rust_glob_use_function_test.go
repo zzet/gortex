@@ -71,6 +71,8 @@ func TestRustGlobUseLeadsToTheFunction(t *testing.T) {
 		{name: "public module of another crate", source: "use lemon_db::connection::*; fn call() { get_conn(); }",
 			files: map[string]string{"crates/db/src/lib.rs": "pub mod connection;", "crates/db/src/connection.rs": "pub fn get_conn() {}",
 				"crates/app/src/ui/other.rs": "pub fn get_conn() {}"}, want: "crates/db/src/connection.rs::get_conn"},
+		{name: "function that only the parent module sees", caller: "crates/app/src/ui/mod.rs", source: "mod draw; use draw::*; fn call() { line(); }",
+			files: one("crates/app/src/ui/draw.rs", "pub(super) fn line() {}"), want: "crates/app/src/ui/draw.rs::line"},
 
 		{name: "two globs bring different functions", source: "use crate::{a::*, b::*}; fn call() { go(); }",
 			files: map[string]string{"crates/app/src/a.rs": "pub fn go() {}", "crates/app/src/b.rs": "pub fn go() {}"}},
