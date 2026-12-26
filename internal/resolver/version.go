@@ -155,6 +155,8 @@ import (
 // to the module's file in the repository, not to an external package.
 // The parts of a C# `partial` type each keep their own outgoing links, so a save
 // or a deletion of one part leaves the links of the others.
+// Rust calls and references bind by module path, visibility, glob imports,
+// receivers and Cargo targets, so stored Rust links must be resolved again.
 const ResolutionSemanticsVersion = 38
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
