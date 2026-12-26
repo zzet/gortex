@@ -51,6 +51,13 @@ func TestEnrichmentGlobstarMatchesWholeSegments(t *testing.T) {
 		glob, file string
 		want       bool
 	}{
+		{"/gen/**", "gen/x.go", true},
+		{"gen/**/", "gen/x.go", true},
+		{"gen//**", "gen/x.go", true},
+		{"./gen/**", "gen/x.go", true},
+		{"src/**.ts", "src/app.ts", true},
+		{"src/**.ts", "src/sub/app.ts", false},
+		{"src/**/*.ts", "src/sub/app.ts", true},
 		{"test/**", "test/x.go", true},
 		{"test/**", "test/sub/x.go", true},
 		{"test/**", "repo/test/x.go", true},

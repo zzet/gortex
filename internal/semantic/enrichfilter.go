@@ -83,15 +83,17 @@ func IsFixtureCensusPath(filePath string) bool {
 }
 
 // matchExcludeGlob matches a user-supplied glob against a slash path.
-// Supports `*` / `?` / `[...]` (within a segment, via path.Match) and `**`
-// (across segments). A pattern with no glob metacharacters matches as a
-// path substring or an exact basename.
+// Supports `*` / `?` / `[...]` within a segment via path.Match. Only a
+// standalone `**` spans segments. In `src/**.ts` it stays within the filename.
+// A pattern with no glob metacharacters matches as a path substring
+// or an exact basename.
 func matchExcludeGlob(pattern, p string) bool {
 	pattern = filepath.ToSlash(pattern)
 	if pattern == "" {
 		return false
 	}
 	if strings.Contains(pattern, "**") {
+		pattern = strings.Trim(strings.TrimPrefix(pattern, "./"), "/")
 		segments := strings.Split(p, "/")
 		// matched[i] means the pattern so far matches the first i segments.
 		matched := make([]bool, len(segments)+1)
@@ -101,6 +103,9 @@ func matchExcludeGlob(pattern, p string) bool {
 			matched[i] = true
 		}
 		for part := range strings.SplitSeq(pattern, "/") {
+			if part == "" {
+				continue
+			}
 			if part == "**" {
 				// Consume zero or more whole segments.
 				for i := range segments {
