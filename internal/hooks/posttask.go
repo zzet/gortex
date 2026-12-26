@@ -42,11 +42,13 @@ type PostTaskInput struct {
 //
 // Degrades silently when: the bridge is unreachable, detect_changes gave no
 // result (not answered within its budget, or refused late by a busy daemon),
-// detect_changes answered with lagging relations (#2766), there are no
-// changes, the session was already given the same report,
-// GORTEX_HOOK_STOP_DIAGNOSTICS=off, or stop_hook_active is true. A host can
-// answer additionalContext on Stop with another turn (#2766), so whatever is
-// emitted here must carry something to act on.
+// detect_changes answered with a transient pending state (pending or
+// files_pending; #2766), there are no changes, the session was already given
+// the same report, GORTEX_HOOK_STOP_DIAGNOSTICS=off, or stop_hook_active is
+// true. Non-pending non-ready graph states (failed, stale, superseded) still
+// report a short notice saying diagnostics could not run. A host can answer
+// additionalContext on Stop with another turn (#2766), so whatever is emitted
+// here must carry something to act on.
 func runPostTask(data []byte, port int) {
 	runPostTaskWith(data, port, claudeStopBriefing)
 }
@@ -228,13 +230,31 @@ func detectChangeSet(port int) (changes *changeSet, answered bool) {
 	return changes, true
 }
 
-// relationsLine is the label line of a change set whose relations lag, or ""
-// when the graph has published every change it reports.
-func (c *changeSet) relationsLine() string {
-	state := c.GraphFreshness
-	if state == "" && c.GraphStatus != "" && c.GraphStatus != "ready" {
-		state = c.GraphStatus
+// relationsState returns the non-ready graph state of a change set
+// (graph_freshness on a primary checkout, or a non-"ready" graph_status on a
+// worktree), or "" when the graph has published every change it reports.
+func (c *changeSet) relationsState() string {
+	if c.GraphFreshness != "" {
+		return c.GraphFreshness
 	}
+	if c.GraphStatus != "" && c.GraphStatus != "ready" {
+		return c.GraphStatus
+	}
+	return ""
+}
+
+// relationsPending reports whether the change set is in a transient pending
+// state that clears on its own (files_pending, or state "pending"), as opposed
+// to a lasting graph state (failed, stale, superseded) that will not clear by
+// waiting.
+func (c *changeSet) relationsPending() bool {
+	return c.FilesPending || c.relationsState() == "pending"
+}
+
+// relationsLine is the label line of a change set whose graph state is not
+// ready, or "" when the graph has published every change it reports.
+func (c *changeSet) relationsLine() string {
+	state := c.relationsState()
 	if state == "" {
 		return ""
 	}
@@ -246,18 +266,19 @@ func (c *changeSet) relationsLine() string {
 }
 
 // laggingChangesBriefing is the briefing for a change set the graph has not
-// caught up with: the relations line and the changed files, with the
-// symbol-level diagnostics left to a turn that can trust them. A stalled
-// detect_changes (nil changes) is reported the same way instead of as
-// silence, except to a session that recorded no writes: it has no change set
-// to warn about. Only the PostToolUse briefing emits this report: the Stop
-// briefing stays silent both when detect_changes gave no result and when its
-// answer reports lagging relations, since a host that answers its
-// additionalContext with another turn would begin it with nothing to act on
-// (#2766). lagging is false when the change set is complete.
+// caught up with or could not serve: the relations line and the changed files,
+// with the symbol-level diagnostics skipped. A stalled detect_changes (nil
+// changes) is reported the same way instead of as silence, except to a session
+// that recorded no writes: it has no change set to warn about. The Stop
+// briefing stays silent for transient pending states (no detect_changes result,
+// "pending", or files_pending), since a host that answers its additionalContext
+// with another turn would begin it with nothing to act on (#2766), while still
+// emitting this short notice for non-pending non-ready states (failed, stale,
+// superseded). PostToolUse continues to emit every label here. lagging is
+// false when the change set is complete.
 func laggingChangesBriefing(heading string, scope sessionScope, changes *changeSet, includeHunks bool) (stopReport, bool) {
 	line := fmt.Sprintf("relations: pending (detect_changes did not answer within %v)", detectChangesBudget)
-	why := ""
+	detail := "symbol-level diagnostics are skipped until the graph catches up; detect_changes reports them then."
 	var files []string
 	var attr attribution
 	if changes == nil {
@@ -273,10 +294,16 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 			files, attr = written.OwnedFiles, written
 		}
 	} else {
-		if line = changes.relationsLine(); line == "" {
+		state := changes.relationsState()
+		if state == "" {
 			return stopReport{}, false
 		}
-		why = " the graph is still publishing edits, so"
+		line = changes.relationsLine()
+		if state == "pending" {
+			detail = "the graph is still publishing edits, so symbol-level diagnostics are skipped until the graph catches up; detect_changes reports them then."
+		} else {
+			detail = "symbol-level diagnostics could not run."
+		}
 		files = changes.ChangedFiles
 		if attr = attributeChanges(scope, changes); attr.Attributed {
 			if len(attr.OwnedFiles) == 0 {
@@ -287,7 +314,7 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 	}
 	var sb strings.Builder
 	sb.WriteString(heading + "\n\n")
-	sb.WriteString(line + " —" + why + " symbol-level diagnostics are skipped until the graph catches up; detect_changes reports them then.\n")
+	sb.WriteString(line + " — " + detail + "\n")
 	if len(files) > 0 {
 		sb.WriteString("\nChanged files:\n")
 		const show = 10
@@ -451,11 +478,14 @@ const riskNote = " (from caller fan-in, not a finding)"
 // nothing to report, whenever detect_changes returned no change set (an
 // unreachable bridge, a daemon that did not answer within detectChangesBudget,
 // or one that refused the call once its wait_deadline had passed), and whenever
-// the returned change set has lagging relations (no symbol-level diagnostics
-// to act on). Such a pending or lagging advisory carries nothing to act on,
-// and a Stop host that answers additionalContext with another turn would begin
-// it over nothing (#2766). PostToolUse still emits the lagging freshness label
-// via laggingChangesBriefing.
+// the returned change set is in a transient pending state (pending or
+// files_pending). Such a pending advisory carries nothing to act on, and a Stop
+// host that answers additionalContext with another turn would begin it over
+// nothing (#2766). Non-pending non-ready graph states (failed, stale,
+// superseded) do not clear by waiting, so Stop still emits a short notice via
+// laggingChangesBriefing naming the state and that symbol-level diagnostics
+// could not run. PostToolUse still emits every freshness label via
+// laggingChangesBriefing.
 //
 // detect_changes answers about the whole working tree, so on a shared checkout
 // it also carries a sibling session's in-flight edits. attributeChanges splits
@@ -468,11 +498,11 @@ const riskNote = " (from caller fan-in, not a finding)"
 // has finished its turn, and an imperative there reads as a new instruction.
 func buildPostTaskReport(port int, scope sessionScope) stopReport {
 	changes, _ := detectChangeSet(port)
-	if changes == nil {
+	if changes == nil || changes.relationsPending() {
 		return stopReport{}
 	}
-	if _, lagging := laggingChangesBriefing("## Gortex Working-Tree Diagnostics", scope, changes, false); lagging {
-		return stopReport{}
+	if briefing, lagging := laggingChangesBriefing("## Gortex Working-Tree Diagnostics", scope, changes, true); lagging {
+		return briefing
 	}
 
 	if len(changes.ChangedSymbols) == 0 && len(changes.ChangedFiles) == 0 {

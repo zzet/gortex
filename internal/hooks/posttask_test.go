@@ -248,6 +248,112 @@ func TestRunPostTask_LaggingRelations_StaysSilent(t *testing.T) {
 	}
 }
 
+// TestRunPostTask_NonPendingGraphStatus_ReportsOnStop verifies that lasting
+// non-ready graph states (failed, stale, superseded) still emit a short notice
+// on Stop naming the state and that symbol-level diagnostics could not run,
+// rather than being silenced like transient pending states (#2766).
+func TestRunPostTask_NonPendingGraphStatus_ReportsOnStop(t *testing.T) {
+	root := t.TempDir()
+	cases := map[string]struct {
+		state   string
+		payload map[string]any
+	}{
+		"graph_status_failed": {
+			state: "failed",
+			payload: map[string]any{
+				"changed_files":   []string{"a.go"},
+				"changed_symbols": []any{},
+				"risk":            "UNKNOWN",
+				"complete":        false,
+				"graph_status":    "failed",
+				"repo_root":       root,
+			},
+		},
+		"graph_status_stale": {
+			state: "stale",
+			payload: map[string]any{
+				"changed_files":   []string{"a.go"},
+				"changed_symbols": []any{},
+				"risk":            "UNKNOWN",
+				"complete":        false,
+				"graph_status":    "stale",
+				"repo_root":       root,
+			},
+		},
+		"graph_status_superseded": {
+			state: "superseded",
+			payload: map[string]any{
+				"changed_files":   []string{"a.go"},
+				"changed_symbols": []any{},
+				"risk":            "UNKNOWN",
+				"complete":        false,
+				"graph_status":    "superseded",
+				"repo_root":       root,
+			},
+		},
+		"graph_freshness_failed": {
+			state: "failed",
+			payload: map[string]any{
+				"changed_files":      []string{"a.go"},
+				"changed_symbols":    []map[string]string{{"id": "a.go::A", "name": "A", "kind": "function"}},
+				"risk":               "LOW",
+				"complete":           false,
+				"graph_freshness":    "failed",
+				"pending_file_count": 1,
+				"repo_root":          root,
+			},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			withSessionDir(t)
+			saveSessionState("writer", sessionState{WrittenPaths: []string{filepath.Join(root, "a.go")}})
+			srv := newRecordingFakeServer(map[string]string{
+				"detect_changes":   string(mustJSON(t, tc.payload)),
+				"get_test_targets": "a_test.go TestA\n",
+			})
+			defer srv.Close()
+			port := portFromURL(t, srv.URL)
+
+			wantLine := fmt.Sprintf("relations: %s (1 files)", tc.state)
+			for _, session := range []string{"", "writer"} {
+				before := srv.callCount("detect_changes")
+				data := mustJSON(t, map[string]any{"hook_event_name": "Stop", "stop_hook_active": false, "session_id": session, "cwd": root})
+				out := captureStdout(t, func() { runPostTask(data, port) })
+				if srv.callCount("detect_changes") != before+1 {
+					t.Fatalf("session %q: expected 1 detect_changes call", session)
+				}
+				if n := srv.callCount("get_test_targets"); n != 0 {
+					t.Errorf("session %q: diagnostics ran for non-ready state %q (%d get_test_targets calls)", session, tc.state, n)
+				}
+				if out == "" {
+					t.Fatalf("session %q: Stop stayed silent for non-pending graph state %q", session, tc.state)
+				}
+				var payload HookOutput
+				if err := json.Unmarshal([]byte(out), &payload); err != nil {
+					t.Fatalf("session %q: output not valid HookOutput JSON: %v\n%s", session, err, out)
+				}
+				if payload.HookSpecificOutput == nil || payload.HookSpecificOutput.HookEventName != "Stop" {
+					t.Fatalf("session %q: hookSpecificOutput missing or wrong event name: %s", session, out)
+				}
+				ac := payload.HookSpecificOutput.AdditionalContext
+				if !strings.Contains(ac, wantLine) {
+					t.Errorf("session %q: Stop notice missing %q:\n%s", session, wantLine, ac)
+				}
+				if !strings.Contains(ac, "symbol-level diagnostics could not run") {
+					t.Errorf("session %q: Stop notice missing diagnostics-could-not-run note:\n%s", session, ac)
+				}
+				for _, banned := range []string{"still publishing", "catches up"} {
+					if strings.Contains(ac, banned) {
+						t.Errorf("session %q: Stop notice falsely implies %q will clear:\n%s", session, banned, ac)
+					}
+				}
+			}
+		})
+	}
+}
+
 // dropConnection takes the connection out of the server's hands and closes it
 // after delay without writing a response, so the client's request fails at the
 // transport level — like a refused dial, only at a time the test chooses.
