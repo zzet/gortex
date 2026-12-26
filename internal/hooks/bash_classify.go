@@ -343,6 +343,40 @@ func grepOptionWidth(tool, t string) int {
 	return 1
 }
 
+// grepPatternFlag reports whether the option t carries the search pattern
+// (`-e`, `--regexp`, or a short cluster such as `-rne`). attached is the
+// pattern when it is part of t (`-efoo`, `--regexp=foo`); empty means it is
+// the next word.
+func grepPatternFlag(tool, t string) (attached string, ok bool) {
+	if !strings.HasPrefix(t, "-") {
+		return "", false // an operand, not an option
+	}
+	if strings.HasPrefix(t, "--") {
+		name, value, _ := strings.Cut(t, "=")
+		if name != "--regexp" {
+			return "", false
+		}
+		return value, true
+	}
+	shortWithArg := grepShortFlagsTakingArg
+	switch tool {
+	case "rg":
+		shortWithArg = rgShortFlagsTakingArg
+	case "ag":
+		shortWithArg = agShortFlagsTakingArg
+	}
+	for j := 1; j < len(t); j++ {
+		if strings.IndexByte(shortWithArg, t[j]) < 0 {
+			continue
+		}
+		if t[j] != 'e' {
+			return "", false // the rest of the cluster is another option's value
+		}
+		return t[j+1:], true
+	}
+	return "", false
+}
+
 // extractGrepPattern walks tokens after `grep`/`rg` and returns the search
 // pattern — either the argument of `-e`/`--regexp` (which IS the pattern),
 // or the first non-flag positional. Returns ok=false if no pattern is
@@ -357,10 +391,11 @@ func extractGrepPatternAt(tokens []string) (string, int, bool) {
 	i := 1
 	for i < len(tokens) {
 		t := tokens[i]
-		// -e PATTERN / --regexp PATTERN / --file PATH: the next token is the
-		// pattern itself (except --file, but we treat it the same for our
-		// purposes — it'll be gated by classifyGrepPattern anyway).
-		if t == "-e" || t == "--regexp" {
+		// -e PATTERN / --regexp PATTERN, attached or as the next word.
+		if attached, ok := grepPatternFlag(tokens[0], t); ok {
+			if attached != "" {
+				return attached, i, true
+			}
 			if i+1 < len(tokens) {
 				return tokens[i+1], i + 1, true
 			}

@@ -24,3 +24,25 @@ func TestPathWithinWorkspaceExpandsHome(t *testing.T) {
 		}
 	}
 }
+
+func TestBashSearchTargetsWorkspaceScopes(t *testing.T) {
+	home := fixtureAbs("/home/agent")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	repo := fixtureAbs("/home/agent/repo")
+
+	cases := []struct {
+		command string
+		want    bool
+	}{
+		{"rg -j 8 foo ~/other", false},
+		{"rg --max-depth 2 foo internal", true},
+		{"grep -rne foo ~/other", false},
+		{"grep -rne foo internal", true},
+	}
+	for _, tc := range cases {
+		if got := bashSearchTargetsWorkspace(tc.command, repo, BashActionGrepLike); got != tc.want {
+			t.Errorf("bashSearchTargetsWorkspace(%q) = %v, want %v", tc.command, got, tc.want)
+		}
+	}
+}
