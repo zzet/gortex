@@ -17,11 +17,40 @@ const (
 // usages and type navigation keep working, while coverage, get_callers, and
 // impact also see callers reaching `__init__`.
 func ResolvePythonInitCalls(g graph.Store) int {
+	return resolvePythonInitCalls(g, nil)
+}
+
+// ResolvePythonInitCallsForFilesWithSelection puts back the `__init__` calls
+// that a structural reparse of these files evicted, when their unchanged
+// framework inputs do not schedule the registry. It reads only the calls the
+// files make: the calls into their classes were not evicted.
+func ResolvePythonInitCallsForFilesWithSelection(
+	g graph.Store,
+	files []string,
+	selection FrameworkSynthesizerSelection,
+) int {
+	var python []string
+	for _, file := range files {
+		if isPythonSourcePath(file) {
+			python = append(python, file)
+		}
+	}
+	if len(python) == 0 || !selection.allows(SynthPythonInit) {
+		return 0
+	}
+	return runLegacyFrameworkSynth(g, func(store graph.Store) int {
+		return resolvePythonInitCalls(store, python)
+	})
+}
+
+// resolvePythonInitCalls works on the calls of the given files, or on those
+// the store shows if there are none.
+func resolvePythonInitCalls(g graph.Store, files []string) int {
 	if g == nil {
 		return 0
 	}
 
-	existing, candidateCalls, targetNodes, synthesized := collectPythonInitCallEdges(g)
+	existing, candidateCalls, targetNodes, synthesized := collectPythonInitCallEdges(g, files)
 	if len(candidateCalls) == 0 {
 		return synthesized
 	}
@@ -220,7 +249,7 @@ func isFrameworkScopedView(g graph.Store) bool {
 	return ok
 }
 
-func collectPythonInitCallEdges(g graph.Store) (map[graph.EdgeIdentity]bool, []*graph.Edge, map[string]*graph.Node, int) {
+func collectPythonInitCallEdges(g graph.Store, files []string) (map[graph.EdgeIdentity]bool, []*graph.Edge, map[string]*graph.Node, int) {
 	existing := map[graph.EdgeIdentity]bool{}
 	targetNodes := map[string]*graph.Node{}
 	seenCandidate := map[graph.EdgeIdentity]bool{}
@@ -283,26 +312,27 @@ func collectPythonInitCallEdges(g graph.Store) (map[graph.EdgeIdentity]bool, []*
 		return existing, candidateCalls, targetNodes, synthesized
 	}
 
-	var pyFiles []string
-	seenFiles := map[string]struct{}{}
-	hasFileNodes := false
-	for f := range g.NodesByKind(graph.KindFile) {
-		if f == nil {
-			continue
+	pyFiles, hasFileNodes := files, len(files) > 0
+	if !hasFileNodes {
+		seenFiles := map[string]struct{}{}
+		for f := range g.NodesByKind(graph.KindFile) {
+			if f == nil {
+				continue
+			}
+			hasFileNodes = true
+			fp := f.FilePath
+			if fp == "" {
+				fp = f.ID
+			}
+			if f.Language != "python" && !isPythonSourcePath(fp) {
+				continue
+			}
+			if _, dup := seenFiles[fp]; dup {
+				continue
+			}
+			seenFiles[fp] = struct{}{}
+			pyFiles = append(pyFiles, fp)
 		}
-		hasFileNodes = true
-		fp := f.FilePath
-		if fp == "" {
-			fp = f.ID
-		}
-		if f.Language != "python" && !isPythonSourcePath(fp) {
-			continue
-		}
-		if _, dup := seenFiles[fp]; dup {
-			continue
-		}
-		seenFiles[fp] = struct{}{}
-		pyFiles = append(pyFiles, fp)
 	}
 	if hasFileNodes {
 		if len(pyFiles) == 0 {

@@ -438,6 +438,9 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 			mi.graph, scopedPrefixes, merged.structuralFiles,
 			selection,
 		)
+		report.Framework += resolver.ResolvePythonInitCallsForFilesWithSelection(
+			g, merged.structuralFiles, selection,
+		)
 		report.FrameworkMs += time.Since(phase).Milliseconds()
 		notePassFaults("framework")
 		phase = time.Now()
