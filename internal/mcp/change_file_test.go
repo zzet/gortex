@@ -109,6 +109,7 @@ func TestChangeFileDetectUntrackedBeyondCap(t *testing.T) {
 		symbol := p["changed_symbols"].([]any)[0].(map[string]any)
 		require.Equal(t, "Added", symbol["name"])
 		require.Equal(t, true, symbol["untracked"])
+		require.Equal(t, []any{}, p["impact_seed_ids"])
 		require.Equal(t, float64(0), p["total_affected"])
 	}
 	p := unmarshalResult(t, changeFileCall(t, s, "detect", "ignored.go", nil))
@@ -296,7 +297,7 @@ func TestChangeFileCapabilitiesAndRefusalsAgree(t *testing.T) {
 	s, _ := setupTestServer(t)
 	var advertised []string
 	for _, spec := range s.capabilityOperations("change") {
-		capability := s.facadeCapability(spec, true)
+		capability := s.facadeCapability(spec, "schema")
 		if capability["available"] != true || spec.Hidden {
 			continue
 		}

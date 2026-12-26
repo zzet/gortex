@@ -194,8 +194,11 @@ With that surface, the client receives all 21 names in its first `tools/list`: `
 // Preview a batch. Each change uses its own op and fields, not match/replacement.
 {"name":"edit","arguments":{"operation":"batch","changes":[{"op":"edit_file","path":"internal/mcp/server.go","old_string":"old text","new_string":"new text"}],"dry_run":true}}
 
-// Ask for the exact schema and request_shape examples by domain and operation, not query.
+// Ask for the operation schema and request_shape by domain and operation, not query.
 {"name":"capabilities","arguments":{"domain":"edit","operation":"batch","detail":"schema"}}
+
+// Include the full conditional view selector when validating an explicit view.
+{"name":"capabilities","arguments":{"domain":"edit","operation":"batch","detail":"full_schema"}}
 ```
 
 In the default coding-agent text view, a literal miss such as `foo|bar` may include a hint about `options.regexp:true`. The search never retries as a regex. Setting `options.regexp:false` or choosing an explicit output format suppresses the hint.
@@ -227,7 +230,7 @@ Authorization follows observable effects. `analyze` is strictly read-only: `blam
 | `status` | `change_id`, and optionally `cursor` | Reads the last report, or its next page, without checking anything. Without `change_id` it lists this session's records. |
 | `discard` | `change_id` | Drops the record. No file is touched. |
 
-An argument that the action does not take is refused. That includes the request-level freshness settings (`require_fresh`, `require_exact`, `wait_deadline`, `freshness_scope`): the operation does its own bounded wait for the graph, and `coverage` lists what was still pending. `capabilities(domain:"session", operation:"change", detail:"schema")` returns the exact schema and an example of each action.
+An argument that the action does not take is refused. That includes the request-level freshness settings (`require_fresh`, `require_exact`, `wait_deadline`, `freshness_scope`): the operation does its own bounded wait for the graph, and `coverage` lists what was still pending. `capabilities(domain:"session", operation:"change", detail:"schema")` returns the action schema and an example of each action.
 
 **Reading the report.**
 
@@ -1109,7 +1112,7 @@ Gortex captures every large tool response into a bounded per-session ring; these
 |------|-------------|
 | `get_communities` | Functional clusters (Louvain). Without `id`: list all. With `id`: members and cohesion for one community. Members and files are clamped to the session workspace; the partition is global, so a `repo`/`project`/`scope` narrowing is widened to the workspace and the response discloses it |
 | `get_processes` | Discovered execution flows. Without `id`: list all. With `id`: step-by-step trace. Clamped to the session workspace and narrowed further by `repo`/`project`/`scope` — out-of-scope steps are excised by subtree so the surviving chain keeps its real call shape |
-| `detect_changes` | Git diff mapped to affected symbols, plus a file-level view (`changed_files` / `file_changes` with added/modified/deleted/renamed) that stays populated for changes carrying no indexed symbol. Optional `path` (`change.detect` → `target.file`) selects one file, including both sides of a rename. `unstaged` and `all` include non-ignored untracked files; `staged` and `compare` use tracked diff entries only. When Git cannot discover a repository from a plain folder, detect answers `not_a_git_repository` with a hint to `change(operation:"ranges")`, which reads the graph. |
+| `detect_changes` | Git diff mapped to `changed_symbols`, plus `impact_seed_ids` (one `impact_seed_id` row per seed in compact output) for follow-up analysis without locals, parameters or untracked symbols. The file-level view (`changed_files` / `file_changes` with added/modified/deleted/renamed) stays populated for changes carrying no indexed symbol. Optional `path` (`change.detect` → `target.file`) selects one file, including both sides of a rename. `unstaged` and `all` include non-ignored untracked files; `staged` and `compare` use tracked diff entries only. When Git cannot discover a repository from a plain folder, detect answers `not_a_git_repository` with a hint to `change(operation:"ranges")`, which reads the graph. |
 | `index_repository` | Index or re-index a repository path |
 | `reindex_repository` | Incrementally re-index a tracked repository — whole-root, or scoped to an optional `paths` subset. Multi-repo aware |
 | `contracts` | API contracts. `action: "list"` (default): detected HTTP/gRPC/GraphQL/topics/WebSocket/env/OpenAPI. `action: "check"`: orphan providers/consumers |
@@ -1183,12 +1186,27 @@ The review gate is AST-grounded — the deterministic correctness rulepack runs 
 | `pr_review_context` | Deterministic, LLM-free PR-review rollup in one call — composes `diff_context`, `verify_change`, `simulate_chain` (gated on an explicit overlay session), and `audit_agent_config` into a composite PASS / WARN / BLOCK verdict. The cheap counterpart to `review_pack` |
 | `sibling_diff_context` | Raw unified diff of the OTHER changed files in a changeset — the sibling changes a per-symbol / per-file review view filters out, ranked by relatedness to the focus (shared community/process → co-change → directory proximity) |
 | `review` | Review a changeset → line-anchored inline comments + a BLOCK/REVIEW/APPROVE verdict. Runs the deterministic correctness rulepack (graph-grounded to drop false positives) over the changeset (`base` / `scope`, or a pasted `diff`); `use_llm` folds in LLM findings relocated to exact lines |
+| `review_patch` | Read exact unified-diff hunks from Git or a pasted diff without running review gates. Filter with `paths` and `exclude_paths`; pass `next_cursor` back as `cursor` while present. |
 | `review_pack` | The single AST-grounded PR-review entrypoint — folds the graph-grounded review, per-symbol semantic classification, per-file risk, contract-impact + guard/architecture checks, and impacted test targets into one envelope, with a derived `verification_command` and a privacy-safe receipt |
 | `critique_review` | Second, adversarial self-critique pass over a prior review's findings — asks the LLM (grounded in the diff) which findings are genuine vs false positives, returns the kept set, the dropped set each with a reason, and a revised verdict. Conservative: a disabled LLM keeps everything |
 | `post_review` | Post review findings as inline comments on a GitHub PR / GitLab MR — each anchored to its file + line, batched into one review. Every body is secret-redacted before any payload is built; public / fork PRs require `confirm_public: true`; `dry_run: true` returns the would-post payloads with no network call |
 | `suppress_finding` | Durably silence a review finding as a false positive (or `list` / `remove`) for the current repo — keyed over rule / category / symbol / file / source text so it survives the finding shifting lines. A permanent per-repo never-flag-again list (sidecar-backed) |
 
 `analyze` also takes `kind: "review"` — the idiomatic/correctness rulepack (NPE / thread-safety check-then-act / N+1 / logic-error, Go + Python) with the same graph-grounded false-positive-reduction post-pass that backs the `review` tool.
+
+On the compact surface, call `review(operation:"patch")` with `options.paths`,
+`options.exclude_paths` and `options.cursor`. Classic clients call `review_patch`
+with those fields at the top level. Patterns match as in `find_files`: `*.go`
+matches basenames at any depth, and `src` or `src/*` selects the subtree.
+Either side of a rename can match; exclusions win. Pasted input starts at
+`diff --git` or `---`, without a commit message or mail headers.
+
+Follow `next_cursor` until absent. `patch.returned_files` counts files on
+**this page**, so a continued file can appear on multiple pages. Use
+`patch.total_files` for the selection. A conflict, malformed entry or
+non-UTF-8 diff is listed without hunks and with an `unavailable_reason`.
+If `patch.unavailable_files` is nonzero, `patch.complete` stays false even
+on the last page. Resolve or exclude those files to read a complete selection.
 
 When graph impact sets a HIGH or CRITICAL file tier, `risk_driver` in
 `file_risk` identifies the changed symbol that accounts for the tier and shows
@@ -1290,7 +1308,9 @@ A view is rarely complete all at once: source bytes are readable long before the
 | `required_capabilities` | array of names, or one comma-separated string | adds to whatever `require_complete` produced; the request fails if the view cannot serve them |
 | `optional_capabilities` | same shapes | annotates only — never fails a request |
 
-The operation schemas returned by `capabilities(detail:"schema")` publish four consistency controls at the top level, inside `options`/`arguments`, and inside `view`: `require_exact` rejects substitution, `require_fresh` waits until the selected worktree reflects current filesystem state, `freshness_scope` selects the tier (`file`, `relations`, or `derived`), and `wait_deadline` is the absolute RFC3339 deadline bounding that wait. A deadline without a wait requirement is rejected rather than ignored. The compact `tools/list` schemas omit these controls to stay bounded; they are accepted on every call except `session(operation:"change")`.
+`capabilities(detail:"schema")` lists the supported consistency controls, `view` fields, and selector kinds in each operation schema without repeating the rules for each kind. For those rules, use `capabilities(domain:"read", operation:"file", detail:"full_schema")` with the desired domain and operation.
+
+Four consistency controls are accepted at the top level, inside `options`/`arguments`, and inside `view`: `require_exact` rejects substitution, `require_fresh` waits until the selected worktree reflects current filesystem state, `freshness_scope` selects the tier (`file`, `relations`, or `derived`), and `wait_deadline` is the absolute RFC3339 deadline bounding that wait. A deadline without a wait requirement is rejected rather than ignored. The compact `tools/list` schemas omit these controls to stay bounded; they are accepted on every call except `session(operation:"change")`.
 
 Selector and freshness behavior depends on whether the request needs source bytes or graph relationships:
 

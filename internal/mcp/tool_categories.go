@@ -60,7 +60,7 @@ var toolCategoryOverrides = map[string]string{
 	"get_coupling": toolCatAnalysis, "find_clones": toolCatAnalysis,
 	"find_co_changing_symbols": toolCatAnalysis,
 	// review
-	"review": toolCatReview, "review_pack": toolCatReview, "post_review": toolCatReview,
+	"review": toolCatReview, "review_pack": toolCatReview, "review_patch": toolCatReview, "post_review": toolCatReview,
 	"critique_review": toolCatReview, "suppress_finding": toolCatReview,
 	"sibling_diff_context": toolCatReview, "diff_context": toolCatReview,
 	"suggested_review_questions": toolCatReview, "pr_review_context": toolCatReview,
