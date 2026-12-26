@@ -21,7 +21,7 @@ import (
 // ---------------------------------------------------------------------------
 
 func TestNotesManager_SaveQueryDelete(t *testing.T) {
-	nm := newNotesManager("", "")
+	nm := newNotesManager("", "", nil)
 
 	id1, err := nm.Save(persistence.NoteEntry{
 		SessionID: "s1",
@@ -67,7 +67,7 @@ func TestNotesManager_SaveQueryDelete(t *testing.T) {
 }
 
 func TestNotesManager_Update(t *testing.T) {
-	nm := newNotesManager("", "")
+	nm := newNotesManager("", "", nil)
 	id, err := nm.Save(persistence.NoteEntry{
 		SessionID: "s1",
 		Body:      "first body",
@@ -92,7 +92,7 @@ func TestNotesManager_Update(t *testing.T) {
 }
 
 func TestNotesManager_UpdateMissingID(t *testing.T) {
-	nm := newNotesManager("", "")
+	nm := newNotesManager("", "", nil)
 	_, err := nm.Update("nope", nil, nil, nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
@@ -102,12 +102,12 @@ func TestNotesManager_PersistenceRoundTrip(t *testing.T) {
 	cache := tempSidecarDir(t)
 	repo := "/tmp/notes-test-repo"
 
-	nm1 := newNotesManager(cache, repo)
+	nm1 := newNotesManager(cache, repo, nil)
 	id, err := nm1.Save(persistence.NoteEntry{SessionID: "s1", Body: "first"})
 	require.NoError(t, err)
 
 	// New manager pointed at the same cache — simulates server restart.
-	nm2 := newNotesManager(cache, repo)
+	nm2 := newNotesManager(cache, repo, nil)
 	assert.True(t, nm2.HasData())
 	got, ok := nm2.Get(id)
 	require.True(t, ok)
@@ -115,7 +115,7 @@ func TestNotesManager_PersistenceRoundTrip(t *testing.T) {
 }
 
 func TestNotesManager_Distill(t *testing.T) {
-	nm := newNotesManager("", "")
+	nm := newNotesManager("", "", nil)
 	g := graph.New()
 	g.AddNode(&graph.Node{
 		ID:       "pkg/foo.go::Bar",
@@ -158,14 +158,14 @@ func TestNotesManager_Distill(t *testing.T) {
 }
 
 func TestNotesManager_DistillEmpty(t *testing.T) {
-	nm := newNotesManager("", "")
+	nm := newNotesManager("", "", nil)
 	res := nm.DistillSession("missing", "", "", defaultDistillOptions(), nil)
 	assert.Equal(t, 0, res.NoteCount)
 	assert.Empty(t, res.Summary)
 }
 
 func TestNotesManager_QueryLimit(t *testing.T) {
-	nm := newNotesManager("", "")
+	nm := newNotesManager("", "", nil)
 	for range 5 {
 		_, _ = nm.Save(persistence.NoteEntry{SessionID: "s1", Body: "n"})
 	}
@@ -174,7 +174,7 @@ func TestNotesManager_QueryLimit(t *testing.T) {
 }
 
 func TestNotesManager_QuerySince(t *testing.T) {
-	nm := newNotesManager("", "")
+	nm := newNotesManager("", "", nil)
 	id1, _ := nm.Save(persistence.NoteEntry{SessionID: "s1", Body: "old"})
 	time.Sleep(5 * time.Millisecond)
 	cutoff := time.Now().UTC()

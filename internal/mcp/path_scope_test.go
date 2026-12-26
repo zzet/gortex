@@ -66,20 +66,20 @@ func TestApplyPathFilter_StripsRepoPrefix(t *testing.T) {
 
 func TestSavedScope_PathsJSONRoundTrip(t *testing.T) {
 	path := filepath.Join(tempSidecarDir(t), "scopes.json")
-	st := newScopeStore(path)
+	st := newScopeStore(path, nil)
 	require.NoError(t, st.put(SavedScope{
 		Name:  "billing",
 		Repos: []string{"monorepo"},
 		Paths: []string{"services/billing", "libs/money"},
 	}))
-	got, ok := newScopeStore(path).get("billing")
+	got, ok := newScopeStore(path, nil).get("billing")
 	require.True(t, ok)
 	require.Equal(t, []string{"services/billing", "libs/money"}, got.Paths)
 
 	// A scope with no Paths round-trips with the field omitted (the
 	// back-compat shape) -- decoding an old scopes.json still works.
 	require.NoError(t, st.put(SavedScope{Name: "repo-only", Repos: []string{"r"}}))
-	plain, ok := newScopeStore(path).get("repo-only")
+	plain, ok := newScopeStore(path, nil).get("repo-only")
 	require.True(t, ok)
 	require.Nil(t, plain.Paths)
 }
