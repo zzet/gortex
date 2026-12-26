@@ -298,9 +298,12 @@ func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) 
 }
 
 // collectAddedNames adds to names every name that fresh declares more often
-// than prior does for one kind and receiver. It ignores IDs, because some
-// contain a line and change when the declaration only moves.
+// than prior does for one kind and receiver. It does not compare IDs, because
+// some contain a line and change when the declaration only moves. Of several
+// declarations with one ID, such as a field and a method of the same name in
+// Rust, the store has only the last one, so only that one counts in fresh.
 func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
+	fresh, _ = storedExtractionIdentities(fresh, nil)
 	type declaration struct {
 		kind           graph.NodeKind
 		receiver, name string

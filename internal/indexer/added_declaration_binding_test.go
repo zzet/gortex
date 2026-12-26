@@ -37,6 +37,12 @@ func TestAddedDeclarationRebindsGuessedCall(t *testing.T) {
 		sessionsTS = "export class Session { get(url: string) { return url; } }\nexport class Adapter { get(url: string) { return url; } }\n"
 		importTS   = "import { get } from './api';\nexport function use(s: any, url: string) {\n  s.get(url);\n  return get(url);\n}\n"
 		addTS      = "class Fake {\n  get(url: string) { return url; }\n}\n"
+
+		// The fields and the methods of a builder have the same names and so the same IDs.
+		builderRS = "pub struct Arg {\n    short: u8,\n    long: u8,\n}\nimpl Arg {\n    pub fn new() -> Self {\n        Arg { short: 1, long: 1 }\n    }\n" +
+			"    pub fn short(mut self, s: u8) -> Self {\n        self.short = s;\n        self\n    }\n    pub fn long(mut self, l: u8) -> Self {\n        self.long = l;\n        self\n    }\n}\n" +
+			"pub fn make() -> Arg {\n    Arg::new().short(1).long(2)\n}\n"
+		groupRS = "pub struct Group {}\nimpl Group {\n    pub fn short(self, s: u8) -> Self {\n        self\n    }\n    pub fn long(self, l: u8) -> Self {\n        self\n    }\n}\n"
 	)
 	requestsPy := func(use string) map[string]string {
 		return map[string]string{"use.py": use, "sessions.py": sessionsPy, "requests/__init__.py": "from .api import get\n",
@@ -57,6 +63,8 @@ func TestAddedDeclarationRebindsGuessedCall(t *testing.T) {
 			[]string{"requests/api.py::get", "unresolved::*.get"}},
 		{"typescript name next to an open call", map[string]string{"api.ts": "export function get(url: string) { return url; }\n", "sessions.ts": sessionsTS, "use.ts": importTS},
 			map[string]string{"use.ts": importTS + addTS}, []string{"api.ts::get", "unresolved::*.get"}},
+		{"rust builder, nothing added", map[string]string{"Cargo.toml": "[package]\nname = \"p\"\n", "src/lib.rs": "pub mod arg;\npub mod group;\n", "src/arg.rs": builderRS, "src/group.rs": groupRS},
+			map[string]string{"src/arg.rs": builderRS + "\n"}, []string{"arg.rs::Arg.short", "arg.rs::Arg.long"}},
 	} {
 		for _, entry := range []string{"batch", "file"} {
 			t.Run(tc.name+"/"+entry, func(t *testing.T) {
@@ -76,6 +84,7 @@ func TestAddedDeclarationRebindsGuessedCall(t *testing.T) {
 					reg := newTestRegistry()
 					reg.Register(languages.NewTypeScriptExtractor())
 					reg.Register(languages.NewPythonExtractor())
+					reg.Register(languages.NewRustExtractor())
 					store := openTestSqlite(t)
 					mi := NewMultiIndexer(store, reg, search.NewNull(), cm, zap.NewNop())
 					_, err := mi.IndexAll()
