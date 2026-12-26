@@ -326,19 +326,27 @@ func (m *RustMoves) uses(t *graph.Node, owner string, brings func(e *graph.Edge,
 	})
 }
 
-// copyOf reports whether t, of the type of the same name owner, has all these members. If
-// none of them is a field, it must have no others, and they must be the same code, as far
-// as their nodes tell: many types have only new(). That nothing uses t yet says little:
-// the graph may have linked its uses to the other one.
+// copyOf reports whether t, of the type of the same name owner, is a copy of the one with
+// these members. A type may change while it moves, so with a field among them it is enough
+// that t has all of these, or that both have half of all the members. Many types have only
+// new(), so without a field all of them must be the same code, as far as their nodes tell.
+// That nothing uses t yet says little: the graph may have linked its uses to the other one.
 func (m *RustMoves) copyOf(t *graph.Node, owner string, members []*graph.Node) bool {
 	theirs := rustMembers(m.g.GetFileNodes(t.FilePath), owner)
-	fields := slices.ContainsFunc(members, func(n *graph.Node) bool { return n.Kind != graph.KindMethod })
-	return (fields || len(theirs) == len(members)) && !slices.ContainsFunc(members, func(n *graph.Node) bool {
-		return !slices.ContainsFunc(theirs, func(o *graph.Node) bool {
-			return o.Kind == n.Kind && o.Name == n.Name &&
-				(fields || o.EndLine-o.StartLine == n.EndLine-n.StartLine && o.Meta["signature"] == n.Meta["signature"])
-		})
-	})
+	names, code, field := 0, 0, false
+	for _, n := range members {
+		named := func(o *graph.Node) bool { return o.Kind == n.Kind && o.Name == n.Name }
+		if !slices.ContainsFunc(theirs, named) {
+			continue
+		}
+		names, field = names+1, field || n.Kind != graph.KindMethod
+		if slices.ContainsFunc(theirs, func(o *graph.Node) bool {
+			return named(o) && o.EndLine-o.StartLine == n.EndLine-n.StartLine && o.Meta["signature"] == n.Meta["signature"]
+		}) {
+			code++
+		}
+	}
+	return field && (names == len(members) || 3*names >= len(members)+len(theirs)) || code == len(members) && code == len(theirs)
 }
 
 // rustMembers returns the members of the type owner among the nodes of a file.
