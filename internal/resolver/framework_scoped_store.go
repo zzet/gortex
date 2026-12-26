@@ -286,6 +286,18 @@ func (v *frameworkScopedStore) RemoveEdge(from, to string, kind graph.EdgeKind) 
 	return removed
 }
 
+func (v *frameworkScopedStore) RemoveEdgesExact(edges []*graph.Edge) int {
+	removed := graph.RemoveEdgesExact(v.Store, edges)
+	if removed > 0 {
+		for _, edge := range edges {
+			if edge != nil {
+				v.removeOutputIdentity(graph.EdgeIdentityFor(edge))
+			}
+		}
+	}
+	return removed
+}
+
 func (v *frameworkScopedStore) recordOutputNode(node *graph.Node) {
 	if v.seed == nil || v.seed.outputs == nil || node == nil || node.ID == "" {
 		return
