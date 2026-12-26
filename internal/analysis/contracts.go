@@ -146,7 +146,7 @@ const MaxVerifiedCallers = 500
 
 // VerifyChanges checks parameter changes against direct callers and interface
 // implementors, and reports Go receiver changes on the method itself. It
-// summarizes return usage, not return-type compatibility.
+// summarizes return usage and checks Rust tuple and iterator consumers.
 func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChange) *VerifyResult {
 	result := &VerifyResult{}
 	cache := rustImportCache{}
@@ -178,6 +178,9 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		// not "this site is safe to change".
 		if summary := summarizeReturnUsage(g, node); summary != nil {
 			result.ReturnUsage = append(result.ReturnUsage, *summary)
+			if node.Language == "rust" && oldOK && newOK {
+				result.checkRustReturns(g, node, oldSig.rust.Return, newSig.rust.Return)
+			}
 		}
 
 		// A changed Rust borrow relationship needs review, not a definite
