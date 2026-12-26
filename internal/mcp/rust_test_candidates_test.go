@@ -16,6 +16,7 @@ import (
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/textsafe"
 )
 
@@ -287,9 +288,7 @@ func TestRustCargoTestSelectors(t *testing.T) {
 		"tests/batch/main.rs":  "mod cases;",
 		"tests/batch/cases.rs": "#[test] fn loads() { planner::prepare(); }",
 	})
-	for _, from := range []string{"src/checks.rs::loads", "tests/smoke.rs::checks", "tests/batch/cases.rs::loads"} {
-		s.graph.AddEdge(&graph.Edge{From: from, To: seed, Kind: graph.EdgeCalls, Confidence: 1})
-	}
+	resolver.ResolveRustScopeCalls(s.graph)
 	manifest, ok := textsafe.ShellQuote(filepath.Join(dir, "Cargo.toml"))
 	require.True(t, ok)
 	base := "cargo test --manifest-path " + manifest + " -p planner "
@@ -299,6 +298,105 @@ func TestRustCargoTestSelectors(t *testing.T) {
 		base + "--test batch -- --exact cases::loads",
 		base + "--test smoke -- --exact checks",
 	}, got.runCommands)
+}
+
+func TestRustCargoScopedCallPaths(t *testing.T) {
+	const seed = "src/backend.rs::prepare"
+	s, dir := rustCargoFixture(t, map[string]string{
+		"Cargo.toml":     "[package]\nname='planner'\n",
+		"src/backend.rs": "pub fn prepare() {}",
+		"src/lib.rs": `#[path = "backend.rs"] mod util;
+fn setup() { crate::util::prepare(); }
+#[cfg(test)] mod checks {
+    #[test] fn loads() {
+        super::setup();
+        crate::other::prepare();
+    }
+    #[test] fn unrelated() { crate::other::prepare(); }
+}`,
+	})
+	resolver.ResolveRustScopeCalls(s.graph)
+	// The scope pass can bind the wrong prefix by the unique trailing name.
+	// Only the two-hop route is backed by the target's module tree.
+	direct := s.testTargetsFor(t.Context(), []string{seed}, 1)
+	require.Equal(t, []string{seed}, direct.uncovered)
+	got := s.testTargetsFor(t.Context(), []string{seed}, 2)
+	require.Equal(t, []testTarget{{File: "src/lib.rs", Functions: []string{"loads"}}}, got.targets)
+	manifest, ok := textsafe.ShellQuote(filepath.Join(dir, "Cargo.toml"))
+	require.True(t, ok)
+	command := "cargo test --manifest-path " + manifest + " -p planner --lib -- --exact checks::loads"
+	require.Equal(t, []string{command}, got.runCommands)
+
+	p := &prediction{
+		nodes:        []*graph.Node{s.graph.GetNode(seed)},
+		changedIDs:   []string{seed},
+		touchedFiles: []string{"src/backend.rs", "client/api.py"},
+		impact:       &analysis.ImpactResult{TestFiles: []string{"client/tests/test_api.py"}},
+	}
+	env := s.assembleEnvelope(t.Context(), p, nil)
+	require.Equal(t, command, env.VerificationCommand)
+	require.Contains(t, env.Reasons, changeReason{
+		Family: "verification", Severity: "info", Message: "run the covering tests in: ./client/tests", Confidence: 1,
+	})
+	require.NotContains(t, env.StopCondition, "run the covering tests in:")
+}
+
+func TestRustCargoWorkspaceDependency(t *testing.T) {
+	const seed = "support/src/lib.rs::prepare"
+	s, dir := rustCargoFixture(t, map[string]string{
+		"Cargo.toml":            "[workspace]\nmembers=['checks','support','other']\n",
+		"support/Cargo.toml":    "[package]\nname='support-kit'\n",
+		"support/src/lib.rs":    "pub fn prepare() {}",
+		"checks/Cargo.toml":     "[package]\nname='checks'\n[dev-dependencies]\nsupport-kit={path='../support'}\n",
+		"checks/tests/smoke.rs": "#[test] fn loads() { support_kit::prepare(); }",
+		"other/Cargo.toml":      "[package]\nname='other'\n",
+		"other/tests/smoke.rs":  "#[test] fn unrelated() { support_kit::prepare(); }",
+	})
+	resolver.ResolveRustScopeCalls(s.graph)
+	got := s.testTargetsFor(t.Context(), []string{seed}, 1)
+	require.Equal(t, []testTarget{{File: "checks/tests/smoke.rs", Functions: []string{"loads"}}}, got.targets)
+	manifest, ok := textsafe.ShellQuote(filepath.Join(dir, "checks", "Cargo.toml"))
+	require.True(t, ok)
+	require.Equal(t, []string{"cargo test --manifest-path " + manifest + " -p checks --test smoke -- --exact loads"}, got.runCommands)
+}
+
+func TestRustCargoCrossRepoCallers(t *testing.T) {
+	s, g := setupContractMultiRepoServer(t, "provider", "client")
+	for repo, src := range map[string]string{
+		"provider": "pub fn prepare() {}",
+		"client": `extern crate provider;
+use provider::prepare;
+#[test] fn qualified() { provider::prepare(); }
+#[test] fn imported() { prepare(); }
+#[test] fn unrelated() { unknown::prepare(); }`,
+	} {
+		dir := s.repoRootFor(repo)
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "src"), 0755))
+		manifest := []byte("[package]\nname='" + repo + "'\n")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "Cargo.toml"), manifest, 0644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "src", "lib.rs"), []byte(src), 0644))
+		m, err := languages.NewTOMLExtractor().Extract(repo+"/Cargo.toml", manifest)
+		require.NoError(t, err)
+		r, err := languages.NewRustExtractor().Extract(repo+"/src/lib.rs", []byte(src))
+		require.NoError(t, err)
+		for _, n := range m.Nodes {
+			n.RepoPrefix = repo
+		}
+		for _, n := range r.Nodes {
+			n.RepoPrefix = repo
+		}
+		g.AddBatch(m.Nodes, m.Edges)
+		g.AddBatch(r.Nodes, r.Edges)
+	}
+	resolver.New(g).ResolveAll()
+	resolver.NewCrossRepo(g).ResolveAll()
+	resolver.ResolveRustScopeCalls(g)
+	got := s.testTargetsFor(t.Context(), []string{"provider/src/lib.rs::prepare"}, 1)
+	require.Equal(t, []testTarget{{File: "client/src/lib.rs", Functions: []string{"imported", "qualified"}}}, got.targets)
+	manifest, ok := textsafe.ShellQuote(filepath.Join(s.repoRootFor("client"), "Cargo.toml"))
+	require.True(t, ok)
+	base := "cargo test --manifest-path " + manifest + " -p client --lib -- --exact "
+	require.Equal(t, []string{base + "imported", base + "qualified"}, got.runCommands)
 }
 
 func TestRustInferenceScreensOnlyStructuralRunMethods(t *testing.T) {

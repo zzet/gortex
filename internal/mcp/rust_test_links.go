@@ -15,7 +15,7 @@ import (
 // code in tests/. Only a runner attribute identifies a test entry point.
 type rustTestCase struct {
 	fn        *graph.Node
-	seeds     []*graph.Node
+	walks     []*rustTestWalk
 	generated bool
 	ignored   bool
 }
@@ -43,30 +43,57 @@ func rustRunner(fn *graph.Node, edges []*graph.Edge) *rustTestCase {
 	return &rustTestCase{fn: fn, generated: generated, ignored: ignored}
 }
 
-// General caller queries also follow references and service matches, and
-// may return only the first discovery edge. Filter before admitting a node
-// so a shorter reference cannot hide a real call path through a helper.
-func rustTestCallers(ctx context.Context, g graph.Reader, seed *graph.Node, depth int, inference *rustTestInference) []*graph.Node {
+// The scope pass resolves module paths by unique trailing name, not by
+// module membership. Keep alternative routes until the test target is known:
+// an invalid shortcut must not hide a real call through another helper.
+type rustTestWalk struct {
+	seed  *graph.Node
+	depth int
+	nodes map[string]*graph.Node
+	calls map[string][]*graph.Edge
+}
+
+func rustTestCall(e *graph.Edge) bool {
+	if e.Kind != graph.EdgeCalls || e.IsSpeculative() {
+		return false
+	}
+	origin := e.EffectiveOrigin()
+	if origin != graph.OriginASTInferred {
+		return graph.MeetsMinTier(origin, graph.OriginASTResolved)
+	}
+	p, _ := e.Meta["rust_path"].(string)
+	if e.CrossRepo {
+		// The Rust cross-repo resolver requires an imported library and a
+		// unique public item, including for bare calls through a use binding.
+		return p != "" || e.Meta["rust_bare_call"] == true
+	}
+	return e.Meta["rust_resolution"] == "module_path" && strings.Contains(p, "::")
+}
+
+func rustTestCallers(ctx context.Context, g graph.Reader, seed *graph.Node, depth int, inference *rustTestInference) ([]*graph.Node, *rustTestWalk) {
 	const limit = 100 // same caller budget as change.tests
 	var functions []*graph.Node
 	if seed.Kind == graph.KindFunction {
 		functions = append(functions, seed)
 	}
-	seen := map[string]bool{seed.ID: true}
+	walk := &rustTestWalk{seed: seed, depth: depth, nodes: map[string]*graph.Node{seed.ID: seed}, calls: make(map[string][]*graph.Edge)}
 	frontier := []string{seed.ID}
-	for level := 0; level < depth && len(frontier) != 0 && len(seen) < limit && ctx.Err() == nil; level++ {
+	for level := 0; level < depth && len(frontier) != 0 && len(walk.nodes) < limit && ctx.Err() == nil; level++ {
 		incoming := g.GetInEdgesByNodeIDs(frontier)
 		var next []string
 		for _, id := range frontier {
 			for _, e := range incoming[id] {
-				if len(seen) == limit {
+				if len(walk.nodes) == limit {
 					break
 				}
-				if e.Kind != graph.EdgeCalls || seen[e.From] || e.IsSpeculative() || !graph.MeetsMinTier(e.EffectiveOrigin(), graph.OriginASTResolved) {
+				if !rustTestCall(e) {
 					continue
 				}
-				seen[e.From] = true
-				next = append(next, e.From)
+				walk.calls[e.From] = append(walk.calls[e.From], e)
+				if _, seen := walk.nodes[e.From]; !seen {
+					walk.nodes[e.From] = nil
+					next = append(next, e.From)
+				}
 			}
 		}
 		if len(next) == 0 {
@@ -76,18 +103,53 @@ func rustTestCallers(ctx context.Context, g graph.Reader, seed *graph.Node, dept
 		frontier = next[:0]
 		for _, id := range next {
 			n := nodes[id]
-			if n == nil || n.RepoPrefix != seed.RepoPrefix || n.Language != "rust" {
+			if n == nil || n.Language != "rust" {
 				continue
 			}
+			walk.nodes[id] = n
 			frontier = append(frontier, id)
 			if n.Kind == graph.KindFunction {
 				functions = append(functions, n)
-			} else if level == 0 && inference != nil {
+			} else if level == 0 && inference != nil && n.RepoPrefix == seed.RepoPrefix {
 				inference.collect(seed, n)
 			}
 		}
 	}
-	return functions
+	return functions, walk
+}
+
+// Check the bounded candidate graph against this particular Cargo target.
+// Without a working tree only calls proven by the graph itself can qualify.
+func (w *rustTestWalk) reaches(fn *graph.Node, module string, target *rustTestTarget) bool {
+	if fn.ID == w.seed.ID {
+		return true
+	}
+	seen := map[string]bool{fn.ID: true}
+	frontier := []*graph.Node{fn}
+	for level := 0; level < w.depth && len(frontier) != 0; level++ {
+		var next []*graph.Node
+		for _, from := range frontier {
+			for _, e := range w.calls[from.ID] {
+				to := w.nodes[e.To]
+				if seen[e.To] || (from.RepoPrefix != to.RepoPrefix) != e.CrossRepo {
+					continue
+				}
+				if !e.CrossRepo && e.EffectiveOrigin() == graph.OriginASTInferred {
+					p, _ := e.Meta["rust_path"].(string)
+					if target == nil || !target.matches(from, to, p, fn, module) {
+						continue
+					}
+				}
+				if to.ID == w.seed.ID {
+					return true
+				}
+				seen[to.ID] = true
+				next = append(next, to)
+			}
+		}
+		frontier = next
+	}
+	return false
 }
 
 type rustTestLinks struct {
@@ -116,7 +178,7 @@ func (s *Server) rustLinkedTests(ctx context.Context, seeds []*graph.Node, depth
 		if ctx.Err() != nil {
 			break
 		}
-		functions := rustTestCallers(ctx, g, seed, depth, inference)
+		functions, walk := rustTestCallers(ctx, g, seed, depth, inference)
 		var ids []string
 		for _, fn := range functions {
 			if _, ok := cases[fn.ID]; !ok {
@@ -137,7 +199,7 @@ func (s *Server) rustLinkedTests(ctx context.Context, seeds []*graph.Node, depth
 				}
 			}
 			if test != nil {
-				test.seeds = append(test.seeds, seed)
+				test.walks = append(test.walks, walk)
 			}
 		}
 	}
@@ -156,8 +218,10 @@ func (s *Server) rustLinkedTests(ctx context.Context, seeds []*graph.Node, depth
 			}
 			// A ref or an index without Cargo metadata still has graph
 			// evidence, but no working copy selector we can promise.
-			for _, seed := range test.seeds {
-				links.link(test, seed)
+			for _, walk := range test.walks {
+				if walk.reaches(test.fn, "", nil) {
+					links.link(test, walk.seed)
+				}
 			}
 		}
 		for _, dir := range slices.Sorted(maps.Keys(byPackage)) {

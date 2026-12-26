@@ -993,6 +993,11 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 	if verificationErr == nil && len(cargoCommands) != 0 {
 		if strings.HasPrefix(verCmd, "go ") {
 			cargoCommands = append(cargoCommands, verCmd)
+		} else if verCmd != "" {
+			// A directory hint is useful guidance, not a shell command.
+			reasons = append(reasons, changeReason{
+				Family: "verification", Severity: "info", Message: verCmd, Confidence: 1,
+			})
 		}
 		verCmd = strings.Join(cargoCommands, " && ")
 	}

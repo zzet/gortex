@@ -27,6 +27,35 @@ type cargoTestManifest struct {
 	Test []cargoTarget
 	Bin  []cargoTarget
 	Lib  *cargoTarget
+
+	Dependencies    map[string]any
+	DevDependencies map[string]any `toml:"dev-dependencies"`
+}
+
+func (m *cargoTestManifest) library() (cargoTarget, bool) {
+	var lib cargoTarget
+	if m.Lib != nil {
+		lib = *m.Lib
+	} else if m.Package.Autolib != nil && !*m.Package.Autolib {
+		return lib, false
+	}
+	if lib.Name == "" {
+		lib.Name = strings.ReplaceAll(m.Package.Name, "-", "_")
+	}
+	if lib.Path == "" {
+		lib.Path = "src/lib.rs"
+	}
+	return lib, true
+}
+
+func (m *cargoTestManifest) dependsOn(dir, target, name string) bool {
+	for _, deps := range []map[string]any{m.Dependencies, m.DevDependencies} {
+		dep, _ := deps[name].(map[string]any)
+		if rel, _ := dep["path"].(string); rel != "" && !path.IsAbs(rel) && path.Join(dir, rel) == target {
+			return true
+		}
+	}
+	return false
 }
 
 type cargoTarget struct {

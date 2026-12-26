@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 	"github.com/zzet/gortex/internal/parser/tsitter/rust"
@@ -93,10 +94,8 @@ func (s *rustTestSearch) cargoRoots(dir string, integration, unit bool) []cargoT
 		}
 	}
 	if unit || m.Lib != nil || len(m.Bin) != 0 {
-		if m.Lib != nil {
-			add(*m.Lib, "--lib", "src/lib.rs")
-		} else if m.Package.Autolib == nil || *m.Package.Autolib {
-			add(cargoTarget{}, "--lib", "src/lib.rs")
+		if lib, ok := m.library(); ok {
+			add(lib, "--lib", lib.Path)
 		}
 		group(m.Bin, m.Package.Autobins, "src/bin", "--bin")
 	}
@@ -190,11 +189,126 @@ func (s *rustTestSearch) readTestModules(file string, root bool) []rustTestMount
 	return mounts
 }
 
+func (s *rustTestSearch) moduleTree(root string, cache map[string][]rustTestMount) map[string][]string {
+	modules := make(map[string][]string)
+	queue := []rustTestMount{{file: root}}
+	for i := 0; i < len(queue) && i < maxRustTestReads; i++ {
+		at := queue[i]
+		modules[at.file] = append(modules[at.file], at.module)
+		children, ok := cache[at.file]
+		if i == 0 {
+			children = s.readTestModules(at.file, true)
+		} else if !ok {
+			children = s.readTestModules(at.file, false)
+			cache[at.file] = children
+		}
+		for _, child := range children {
+			if len(queue) == maxRustTestReads {
+				break
+			}
+			queue = append(queue, rustTestMount{child.file, at.module + child.module})
+		}
+	}
+	return modules
+}
+
+// A module name belongs to one target, not to the file on disk. Verify
+// inferred calls against that target's actual mounts, including #[path].
+type rustTestTarget struct {
+	search            *rustTestSearch
+	prefix, dir, root string
+	modules           map[string][]string
+	libraries         map[string]map[string][]string
+	cache             map[string][]rustTestMount
+}
+
+func rustTestModule(mount string, fn *graph.Node) string {
+	if scope, _ := fn.Meta["scope_mod"].(string); scope != "" {
+		return mount + scope + "::"
+	}
+	return mount
+}
+
+func (t *rustTestTarget) matches(from, to *graph.Node, p string, test *graph.Node, module string) bool {
+	if from.RepoPrefix != t.prefix || to.Kind != graph.KindFunction {
+		return false
+	}
+	if from.ID != test.ID {
+		mounts := t.modules[repoLocalVerificationPath(from.FilePath, t.prefix, true)]
+		if len(mounts) != 1 {
+			return false
+		}
+		module = mounts[0]
+	}
+	module = rustTestModule(module, from)
+	file := repoLocalVerificationPath(to.FilePath, t.prefix, true)
+	head, tail, _ := strings.Cut(p, "::")
+	switch head {
+	case "crate":
+		module, p = "", tail
+	case "self":
+		p = tail
+	case "super":
+		for strings.HasPrefix(p, "super::") {
+			if module == "" {
+				return false
+			}
+			if i := strings.LastIndex(strings.TrimSuffix(module, "::"), "::"); i >= 0 {
+				module = module[:i+2]
+			} else {
+				module = ""
+			}
+			p = strings.TrimPrefix(p, "super::")
+		}
+	default:
+		if len(t.modules[file]) == 0 && to.Meta["visibility"] == "public" {
+			return t.libraryCall(file, head, tail, to)
+		}
+	}
+	for _, mount := range t.modules[file] {
+		if module+p == rustTestModule(mount, to)+to.Name {
+			return true
+		}
+	}
+	return false
+}
+
+// A same-repo library call needs the package's own library or a declared
+// path dependency. A coincidentally named workspace member is not evidence.
+func (t *rustTestTarget) libraryCall(file, name, item string, to *graph.Node) bool {
+	dir, ok := t.search.packageDir(file)
+	if !ok {
+		return false
+	}
+	m := t.search.manifests[dir]
+	lib, ok := m.library()
+	if !ok || lib.Name != name || dir != t.dir && !t.search.manifests[t.dir].dependsOn(t.dir, dir, m.Package.Name) {
+		return false
+	}
+	root := path.Join(dir, lib.Path)
+	if root == t.root || path.IsAbs(lib.Path) || !fs.ValidPath(root) {
+		return false
+	}
+	if _, ok := t.libraries[root]; !ok {
+		if !t.search.regular(root) {
+			return false
+		}
+		t.libraries[root] = t.search.moduleTree(root, t.cache)
+	}
+	for _, mount := range t.libraries[root][file] {
+		if item == rustTestModule(mount, to)+to.Name {
+			return true
+		}
+	}
+	return false
+}
+
 // Keep each target's tree separate: the same fixture can be mounted under
 // different names, and a helper in one test binary isn't in every sibling.
 func (s *rustTestSearch) linkCargoTests(dir string, tests []*rustTestCase, links *rustTestLinks) {
 	prefix := tests[0].fn.RepoPrefix
 	manifest, safe := textsafe.ShellQuote(filepath.Join(s.disk.root.Name(), filepath.FromSlash(dir), "Cargo.toml"))
+	// packageDir has already validated Package.Name with cargoIdent.
 	base := "cargo test --manifest-path " + manifest + " -p " + s.manifests[dir].Package.Name + " "
 	integrationDir := path.Join(dir, "tests") + "/"
 	var unit, integration bool
@@ -203,40 +317,29 @@ func (s *rustTestSearch) linkCargoTests(dir string, tests []*rustTestCase, links
 		unit = unit || !strings.HasPrefix(file, integrationDir)
 		integration = integration || !strings.HasPrefix(file, path.Join(dir, "src")+"/")
 	}
-	cache := make(map[string][]rustTestMount)
+	target := rustTestTarget{
+		search: s, prefix: prefix, dir: dir,
+		libraries: make(map[string]map[string][]string), cache: make(map[string][]rustTestMount),
+	}
 	for _, root := range s.cargoRoots(dir, integration, unit) {
 		if s.ctx.Err() != nil || !s.regular(root.file) {
 			continue
 		}
-		modules := make(map[string][]string)
-		queue := []rustTestMount{{file: root.file}}
-		for i := 0; i < len(queue) && i < maxRustTestReads; i++ {
-			at := queue[i]
-			modules[at.file] = append(modules[at.file], at.module)
-			children, ok := cache[at.file]
-			if i == 0 {
-				children = s.readTestModules(at.file, true)
-			} else if !ok {
-				children = s.readTestModules(at.file, false)
-				cache[at.file] = children
-			}
-			for _, child := range children {
-				if len(queue) == maxRustTestReads {
-					break
-				}
-				queue = append(queue, rustTestMount{child.file, at.module + child.module})
-			}
-		}
+		target.root = root.file
+		target.modules = s.moduleTree(root.file, target.cache)
 		for _, test := range tests {
 			file := repoLocalVerificationPath(test.fn.FilePath, prefix, true)
-			for _, module := range modules[file] {
+			for _, module := range target.modules[file] {
 				linked := false
-				for _, seed := range test.seeds {
-					from := repoLocalVerificationPath(seed.FilePath, prefix, true)
-					if strings.HasPrefix(from, integrationDir) && len(modules[from]) == 0 {
+				for _, walk := range test.walks {
+					from := repoLocalVerificationPath(walk.seed.FilePath, prefix, true)
+					if walk.seed.RepoPrefix == prefix && strings.HasPrefix(from, integrationDir) && len(target.modules[from]) == 0 {
 						continue
 					}
-					links.link(test, seed)
+					if !walk.reaches(test.fn, module, &target) {
+						continue
+					}
+					links.link(test, walk.seed)
 					linked = true
 				}
 				if linked && safe && root.selector != "" {
@@ -250,10 +353,7 @@ func (s *rustTestSearch) linkCargoTests(dir string, tests []*rustTestCase, links
 }
 
 func (t *rustTestCase) filter(module string) (string, bool) {
-	if scope, _ := t.fn.Meta["scope_mod"].(string); scope != "" {
-		module += scope + "::"
-	}
-	filter := module + t.fn.Name
+	filter := rustTestModule(module, t.fn) + t.fn.Name
 	name, ok := textsafe.ShellQuote(filter)
 	if !ok || strings.HasPrefix(filter, "-") {
 		return "", false
