@@ -112,18 +112,29 @@ func TestIndex_PythonDottedImportReachesPackageAndModule(t *testing.T) {
 	_, err := idx.Index(dir)
 	require.NoError(t, err)
 
-	for from, want := range map[string]string{
-		"main.py::package": "shop/__init__.py::setup",
-		"main.py::module":  "shop/pricing.py::setup",
-	} {
-		var calls []string
-		for _, e := range g.GetOutEdges(from) {
-			if e.Kind == graph.EdgeCalls {
-				calls = append(calls, e.To)
+	check := func(stage string) {
+		for from, want := range map[string]string{
+			"main.py::package": "shop/__init__.py::setup",
+			"main.py::module":  "shop/pricing.py::setup",
+		} {
+			var calls []string
+			for _, e := range g.GetOutEdges(from) {
+				if e.Kind == graph.EdgeCalls {
+					calls = append(calls, e.To)
+				}
 			}
+			require.Equal(t, []string{want}, calls, stage+": "+from)
 		}
-		require.Equal(t, []string{want}, calls, from)
 	}
+	check("fresh index")
+
+	// Saving the caller resolves through the narrower save pass.
+	caller := filepath.Join(dir, "main.py")
+	src, err := os.ReadFile(caller)
+	require.NoError(t, err)
+	writeFile(t, caller, "# edited\n"+string(src))
+	require.NoError(t, idx.IndexFile(caller))
+	check("caller save")
 }
 
 // TestIndex_PythonLocalPackageImportsStayOffPyPI indexes a local package and
