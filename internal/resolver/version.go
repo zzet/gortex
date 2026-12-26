@@ -140,6 +140,8 @@ import (
 // or of X, never to a free function with the same name.
 // A Go import of a package in another tracked repository binds by the module
 // path of that repository's go.mod, not by the names of its folders.
+// A Go use of a root package without a go.mod binds to the root folder of the
+// repository when its own imports show the module path, not to an external package.
 const ResolutionSemanticsVersion = 35
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
