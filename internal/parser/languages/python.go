@@ -487,6 +487,11 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				From: callerID, To: "unresolved::" + c.name,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 			}
+			if scopes.isModuleClass(scope, c.name) {
+				edge.Meta = map[string]any{"py_module_class": true}
+			} else if scope.isRelativeImport(c.name) {
+				edge.Meta = map[string]any{"py_relative_import": true}
+			}
 			stampReturnUsage(edge, c.returnUsage)
 			result.Edges = append(result.Edges, edge)
 		}

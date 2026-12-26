@@ -353,3 +353,272 @@ func TestResolvePythonInitCalls_NarrowsWalkToPythonFiles(t *testing.T) {
 		assert.Len(t, findCallEdges(g, "app.py::run", "app.py::PySvc.__init__"), 1)
 	})
 }
+
+func TestResolvePythonInitCalls_LocalShadowingDoesNotLinkSameFileClass(t *testing.T) {
+	t.Run("local assignment and tuple unpack shadow same-file class", func(t *testing.T) {
+		files := map[string]string{
+			"pkg/test_transaction.py": `class TransactionTest:
+    def test_tuple_unpack_shadow(self):
+        User, Address = self.classes.User, self.classes.Address
+        return User(name="u1")
+
+    def test_simple_assign_shadow(self):
+        User = self.classes.User
+        return User(name="u2")
+
+    def test_unshadowed_same_file_class(self):
+        return User(name="ok")
+
+
+class User:
+    def __init__(self, name=""):
+        self.name = name
+`,
+		}
+		g := indexPythonInitTestGraph(t, files)
+		sameFileClass := "pkg/test_transaction.py::User"
+		sameFileInit := "pkg/test_transaction.py::User.__init__"
+
+		for _, caller := range []string{
+			"pkg/test_transaction.py::TransactionTest.test_tuple_unpack_shadow",
+			"pkg/test_transaction.py::TransactionTest.test_simple_assign_shadow",
+		} {
+			assert.Empty(t, findCallEdges(g, caller, sameFileClass),
+				"%s must not link shadowed User() to same-file class User", caller)
+			assert.Empty(t, findCallEdges(g, caller, sameFileInit),
+				"%s must not link shadowed User() to same-file User.__init__", caller)
+		}
+
+		unshadowed := "pkg/test_transaction.py::TransactionTest.test_unshadowed_same_file_class"
+		assert.Len(t, findCallEdges(g, unshadowed, sameFileClass), 1)
+		assert.Len(t, findCallEdges(g, unshadowed, sameFileInit), 1)
+	})
+
+	t.Run("function parameter shadows same-file class", func(t *testing.T) {
+		files := map[string]string{
+			"pkg/test_params.py": `def call_param(User):
+    return User(name="p1")
+
+
+def call_typed_default_param(User: type = None):
+    return User(name="p2")
+
+
+def call_unshadowed():
+    return User(name="ok")
+
+
+class User:
+    def __init__(self, name=""):
+        self.name = name
+`,
+		}
+		g := indexPythonInitTestGraph(t, files)
+		sameFileClass := "pkg/test_params.py::User"
+		sameFileInit := "pkg/test_params.py::User.__init__"
+
+		for _, caller := range []string{
+			"pkg/test_params.py::call_param",
+			"pkg/test_params.py::call_typed_default_param",
+		} {
+			assert.Empty(t, findCallEdges(g, caller, sameFileClass),
+				"%s must not link parameter-shadowed User() to same-file class User", caller)
+			assert.Empty(t, findCallEdges(g, caller, sameFileInit),
+				"%s must not link parameter-shadowed User() to same-file User.__init__", caller)
+		}
+
+		assert.Len(t, findCallEdges(g, "pkg/test_params.py::call_unshadowed", sameFileClass), 1)
+		assert.Len(t, findCallEdges(g, "pkg/test_params.py::call_unshadowed", sameFileInit), 1)
+	})
+
+	t.Run("function-local import shadows same-file class without leaking to siblings", func(t *testing.T) {
+		files := map[string]string{
+			"pkg/__init__.py": "",
+			"pkg/other.py": `class User:
+    def __init__(self, name=""):
+        self.name = name
+`,
+			"pkg/test_local_imports.py": `def call_abs_import():
+    from pkg.other import User
+    return User(name="i1")
+
+
+def call_ext_import():
+    from nonexistent_ext import User
+    return User(name="i2")
+
+
+def call_rel_import():
+    from .other import User
+    return User(name="i3")
+
+
+def call_aliased_import():
+    import pkg.other as User
+    return User()
+
+
+def call_unshadowed():
+    return User(name="ok")
+
+
+class User:
+    def __init__(self, name=""):
+        self.name = name
+`,
+		}
+		g := indexPythonInitTestGraph(t, files)
+		sameFileClass := "pkg/test_local_imports.py::User"
+		sameFileInit := "pkg/test_local_imports.py::User.__init__"
+		otherClass := "pkg/other.py::User"
+		otherInit := "pkg/other.py::User.__init__"
+
+		for _, caller := range []string{
+			"pkg/test_local_imports.py::call_abs_import",
+			"pkg/test_local_imports.py::call_ext_import",
+			"pkg/test_local_imports.py::call_rel_import",
+			"pkg/test_local_imports.py::call_aliased_import",
+		} {
+			assert.Empty(t, findCallEdges(g, caller, sameFileClass),
+				"%s must not link locally imported User() to same-file class User", caller)
+			assert.Empty(t, findCallEdges(g, caller, sameFileInit),
+				"%s must not link locally imported User() to same-file User.__init__", caller)
+		}
+
+		// Local imports targeting pkg/other.py resolve to pkg/other.py::User and its __init__.
+		assert.Len(t, findCallEdges(g, "pkg/test_local_imports.py::call_abs_import", otherClass), 1)
+		assert.Len(t, findCallEdges(g, "pkg/test_local_imports.py::call_abs_import", otherInit), 1)
+		assert.Len(t, findCallEdges(g, "pkg/test_local_imports.py::call_rel_import", otherClass), 1)
+		assert.Len(t, findCallEdges(g, "pkg/test_local_imports.py::call_rel_import", otherInit), 1)
+
+		// Unshadowed sibling function still links cleanly to same-file User and User.__init__.
+		assert.Len(t, findCallEdges(g, "pkg/test_local_imports.py::call_unshadowed", sameFileClass), 1)
+		assert.Len(t, findCallEdges(g, "pkg/test_local_imports.py::call_unshadowed", sameFileInit), 1)
+	})
+
+	t.Run("for, with, except, and comprehension bindings shadow same-file class", func(t *testing.T) {
+		files := map[string]string{
+			"pkg/test_bindings.py": `def call_for(factories):
+    for User in factories:
+        User(name="for")
+
+
+def call_with(ctx):
+    with ctx() as User:
+        User(name="with")
+
+
+def call_except():
+    try:
+        raise RuntimeError()
+    except Exception as User:
+        User()
+
+
+def call_comp(factories):
+    return [User(name="comp") for User in factories]
+
+
+def call_unshadowed():
+    return User(name="ok")
+
+
+class User:
+    def __init__(self, name=""):
+        self.name = name
+`,
+		}
+		g := indexPythonInitTestGraph(t, files)
+		sameFileClass := "pkg/test_bindings.py::User"
+		sameFileInit := "pkg/test_bindings.py::User.__init__"
+
+		for _, caller := range []string{
+			"pkg/test_bindings.py::call_for",
+			"pkg/test_bindings.py::call_with",
+			"pkg/test_bindings.py::call_except",
+			"pkg/test_bindings.py::call_comp",
+		} {
+			assert.Empty(t, findCallEdges(g, caller, sameFileClass),
+				"%s must not link bound User() to same-file class User", caller)
+			assert.Empty(t, findCallEdges(g, caller, sameFileInit),
+				"%s must not link bound User() to same-file User.__init__", caller)
+		}
+
+		assert.Len(t, findCallEdges(g, "pkg/test_bindings.py::call_unshadowed", sameFileClass), 1)
+		assert.Len(t, findCallEdges(g, "pkg/test_bindings.py::call_unshadowed", sameFileInit), 1)
+	})
+
+	t.Run("nested class does not leak to other functions or override relative import", func(t *testing.T) {
+		files := map[string]string{
+			"pkg/__init__.py": "",
+			"pkg/models.py": `class User:
+    def __init__(self, name=""):
+        self.name = name
+`,
+			"pkg/test_nested_fixture.py": `from .models import User
+
+
+def setup_classes():
+    class User:
+        def __init__(self, name=""):
+            self.name = name
+    return User(name="nested")
+
+
+def test_uses_imported():
+    return User(name="imported")
+`,
+			"pkg/test_nested_only.py": `def setup_classes():
+    class User:
+        def __init__(self, name=""):
+            self.name = name
+    return User(name="nested")
+
+
+def test_unbound():
+    return User(name="unbound")
+`,
+		}
+		g := indexPythonInitTestGraph(t, files)
+
+		assert.Empty(t, findCallEdges(g, "pkg/test_nested_fixture.py::test_uses_imported", "pkg/test_nested_fixture.py::User"))
+		assert.Empty(t, findCallEdges(g, "pkg/test_nested_fixture.py::test_uses_imported", "pkg/test_nested_fixture.py::User.__init__"))
+		assert.Len(t, findCallEdges(g, "pkg/test_nested_fixture.py::test_uses_imported", "pkg/models.py::User"), 1)
+		assert.Len(t, findCallEdges(g, "pkg/test_nested_fixture.py::test_uses_imported", "pkg/models.py::User.__init__"), 1)
+
+		assert.Empty(t, findCallEdges(g, "pkg/test_nested_only.py::setup_classes", "pkg/test_nested_only.py::User"))
+		assert.Empty(t, findCallEdges(g, "pkg/test_nested_only.py::test_unbound", "pkg/test_nested_only.py::User"))
+		assert.Empty(t, findCallEdges(g, "pkg/test_nested_only.py::test_unbound", "pkg/test_nested_only.py::User.__init__"))
+	})
+
+	t.Run("global declaration keeps read-only module class and blocks reassigned global", func(t *testing.T) {
+		files := map[string]string{
+			"pkg/test_global_read.py": `def call_global():
+    global User
+    return User(name="ok")
+
+
+class User:
+    def __init__(self, name=""):
+        self.name = name
+`,
+			"pkg/test_global_rebind.py": `def call_rebound(factory):
+    global User
+    User = factory
+    return User(name="rebound")
+
+
+class User:
+    def __init__(self, name=""):
+        self.name = name
+`,
+		}
+		g := indexPythonInitTestGraph(t, files)
+
+		assert.Len(t, findCallEdges(g, "pkg/test_global_read.py::call_global", "pkg/test_global_read.py::User"), 1)
+		assert.Len(t, findCallEdges(g, "pkg/test_global_read.py::call_global", "pkg/test_global_read.py::User.__init__"), 1)
+
+		assert.Empty(t, findCallEdges(g, "pkg/test_global_rebind.py::call_rebound", "pkg/test_global_rebind.py::User"))
+		assert.Empty(t, findCallEdges(g, "pkg/test_global_rebind.py::call_rebound", "pkg/test_global_rebind.py::User.__init__"))
+	})
+}

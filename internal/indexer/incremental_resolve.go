@@ -853,6 +853,10 @@ type bindingQualifier struct {
 	// binds the first to the caller's own file and may leave the second
 	// unresolved, so they must not share a reused binding.
 	receiverSelf bool
+	// pyModuleClass and pyRelativeImport carry Python scope evidence for
+	// bare calls so adding or removing a local shadow invalidates reuse.
+	pyModuleClass    bool
+	pyRelativeImport bool
 }
 
 func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
@@ -866,6 +870,8 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		csharpReceiver:   csharpReceiver(e),
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
+		pyModuleClass:    e.Meta["py_module_class"] == true,
+		pyRelativeImport: e.Meta["py_relative_import"] == true,
 	}
 }
 
@@ -895,6 +901,12 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	if q.receiverSelf {
 		key = append(key, 's')
+	}
+	if q.pyModuleClass {
+		key = append(key, 'm')
+	}
+	if q.pyRelativeImport {
+		key = append(key, 'r')
 	}
 	return string(key)
 }

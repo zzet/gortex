@@ -525,3 +525,19 @@ func pyRelStemMatchesFile(filePath, stem string) bool {
 	}
 	return false
 }
+
+func pyModuleClassCall(e *graph.Edge) bool {
+	if e == nil || e.Meta == nil {
+		return false
+	}
+	v, _ := e.Meta["py_module_class"].(bool)
+	return v
+}
+
+func pyRelativeImportCall(e *graph.Edge) bool {
+	if e == nil || e.Meta == nil {
+		return false
+	}
+	v, _ := e.Meta["py_relative_import"].(bool)
+	return v
+}
