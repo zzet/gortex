@@ -9,7 +9,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
@@ -264,6 +266,52 @@ func TestAddedDeclarationUsesModuleLookupOfResolver(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.True(t, linked())
+		})
+	}
+}
+
+// A resolve pass holds the resolver lock until it ends. A save that needs the
+// module path commits without waiting for it.
+func TestAddedDeclarationDoesNotWaitForResolvePass(t *testing.T) {
+	const body = "package p\n\nimport (\n\t\"os\"\n\n\t\"example.com/p/b\"\n)\n\ntype logFile struct{ *os.File }\n\ntype late struct{ b.File }\n\nfunc Use(w any) error {\n\treturn w.(*logFile).Close()\n}\n"
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	for _, entry := range []string{"batch", "file"} {
+		t.Run(entry, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "p.go")
+			require.NoError(t, os.Mkdir(filepath.Join(root, "b"), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/p\n\ngo 1.22\n"), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "b", "b.go"), []byte("package b\n\ntype File struct{}\n"), 0o600))
+			require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+			cm := newTestConfigManager(t)
+			cm.Global().ReplaceRepos([]config.RepoEntry{{Path: root, Name: "repo"}})
+			store := openTestSqlite(t)
+			mi := NewMultiIndexer(store, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+			mi.SetSemanticManager(goTypesManager(t))
+			_, err := mi.IndexAll()
+			require.NoError(t, err)
+			mi.ResetBatch()
+			idx := mi.GetIndexer("repo")
+			require.Equal(t, "example.com/p", idx.resolver.GoModules()["repo"])
+			require.NoError(t, os.WriteFile(path, []byte(body+"\nfunc (late) Close() error { return nil }\n"), 0o600))
+
+			lock := store.ResolveMutex()
+			lock.Lock()
+			saved := make(chan error, 1)
+			go func() {
+				if entry == "batch" {
+					_, err := mi.IncrementalReindexRepo("repo", []string{path})
+					saved <- err
+					return
+				}
+				saved <- idx.IndexFile(path)
+			}()
+			committed := assert.Eventually(t, func() bool {
+				return store.GetNode("repo/p.go::late.Close") != nil
+			}, 20*time.Second, 10*time.Millisecond)
+			lock.Unlock()
+			require.NoError(t, <-saved)
+			require.True(t, committed)
 		})
 	}
 }

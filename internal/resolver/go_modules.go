@@ -15,7 +15,9 @@ const goSelectorMeta = "go_selector"
 func (r *Resolver) SetGoModules(modules map[string]string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.goModules = maps.Clone(modules)
+	published := maps.Clone(modules)
+	r.goModules = published
+	r.publishedGoModules.Store(&published)
 	r.goModulePaths = indexGoModulePaths(modules)
 }
 
@@ -33,12 +35,17 @@ func (r *Resolver) SetGoModuleLookup(lookup func() map[string]string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.goModuleLookup = lookup
+	r.publishedGoModules.Store(nil)
 }
 
-// GoModules returns the Go module paths keyed by repository prefix, from the
-// lookup that resolve passes use. It takes the resolver lock, which the
-// lookup's cache relies on. The map is shared, so callers must not change it.
+// GoModules returns the Go module paths keyed by repository prefix, as the last
+// resolve pass published them. It does not wait for a running pass: it takes the
+// resolver lock only when nothing is published yet. The map is shared, so
+// callers must not change it.
 func (r *Resolver) GoModules() map[string]string {
+	if published := r.publishedGoModules.Load(); published != nil {
+		return *published
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.refreshGoModules()
@@ -57,6 +64,7 @@ func (r *Resolver) refreshGoModules() {
 			r.goModulePaths = indexGoModulePaths(modules)
 		}
 		r.goModules = modules
+		r.publishedGoModules.Store(&modules)
 	}
 }
 
