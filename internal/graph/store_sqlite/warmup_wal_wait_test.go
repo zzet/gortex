@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -147,7 +148,15 @@ func TestWarmupWALWaitReclaimsInsideGenerationWindowWithWaitingTicket(t *testing
 	require.Less(t, s.retirementLogBytes(), int64(32<<20))
 	releaseTicket := s.AnnounceCheckoutRefresh()
 	defer releaseTicket()
-	releaseWriter := s.AnnounceWrite()
+	// One writer holds the gate and another one queues behind it.
+	s.writeMu.Lock()
+	queued := make(chan struct{})
+	go func() {
+		defer close(queued)
+		s.writeMu.Lock()
+		s.writeMu.Unlock() //nolint:staticcheck // only the queueing matters
+	}()
+	releaseWriter := sync.OnceFunc(func() { s.writeMu.Unlock(); <-queued })
 	defer releaseWriter()
 	startWarmupFixtureReclaimer(t, s, "1", "32")
 

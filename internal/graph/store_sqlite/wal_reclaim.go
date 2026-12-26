@@ -332,7 +332,8 @@ type WALReclaimStats struct {
 	CycleCeilingRuns int64
 	CeilingBytes     int64
 	// LeaseOverrides counts reclaim attempts run inside a generation bulk
-	// window because the WAL was over its ceiling.
+	// window because the WAL was over its ceiling, or over the threshold with
+	// a caller refused on its size.
 	LeaseOverrides int64
 	// RetirementWaits counts retirement chunks that waited for the reclaim
 	// with the WAL over its ceiling; RetirementWaitTimeouts the waits that
@@ -468,7 +469,7 @@ type walReclaimResult struct {
 	// Compile-tagged closed-gate fault only, never a bulk/hard-cap exception.
 	closedGateSeed bool
 	// Only shrink slices/journal-limit restoration may pass a build lane whose
-	// producer is currently blocked in AwaitWarmupWAL. Rechecked at admission.
+	// producer cannot go on without them (walShrinkOwed). Rechecked at admission.
 	warmupShrink                               bool
 	deferredEditBurst, deferredInteractiveRead bool
 	attempt                                    *backgroundCheckpointAttempt // bounded cause witness, never a global registry
@@ -774,14 +775,22 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		// ceiling one attempt runs anyway — bounded by the writer-hold cap,
 		// its writer step taking the write gate between the window's own
 		// transactions — at most once per walReclaimLeaseOverrideSpacing.
-		size := s.walReclaimPolicyBytes(walPath)
-		if cfg.ceilingBytes <= 0 || size < cfg.ceilingBytes || !s.leaseOverrideDue(time.Now()) {
+		//
+		// Below the ceiling only a caller refused on the log's size gets one:
+		// a checkout build needs the log under the reclaim threshold and the
+		// file under half the ceiling, so between those marks and the ceiling
+		// it would be refused until the window closed.
+		now, size := time.Now(), s.walReclaimPolicyBytes(walPath)
+		overCeiling := size >= cfg.ceilingBytes
+		requested := pressure && s.walReclaimRequested(now, size, cfg)
+		if cfg.ceilingBytes <= 0 || !(overCeiling || requested) || !s.leaseOverrideDue(now) {
 			return walReclaimResult{outcome: walReclaimSkipped, reason: "checkpoint_lease"}
 		}
 		// In an idle gap, retain the cancellable bulk completion policy. If
 		// the lane is already busy, an over-ceiling log needs both permissions:
-		// access to the pinned connection and the short pressure reset.
-		pressure = pressure && s.buildLaneBusy()
+		// access to the pinned connection and the short pressure reset. Below
+		// the ceiling the short reset is all a request may use.
+		pressure = pressure && (!overCeiling || s.buildLaneBusy())
 		leasePolicy := checkpointOverridesLease
 		if hardCap || pressure {
 			leasePolicy = checkpointOverridesLeaseAndCycle
@@ -796,7 +805,11 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		}
 		leaseOverride = true
 		s.walReclaim.cycle.leaseOverrides.Add(1)
-		log.Printf("store_sqlite: wal reclaim running inside a bulk window reason=wal_ceiling wal_bytes=%d ceiling=%d", size, cfg.ceilingBytes)
+		reason := "wal_ceiling"
+		if !overCeiling {
+			reason = "reclaim_request"
+		}
+		log.Printf("store_sqlite: wal reclaim running inside a bulk window reason=%s wal_bytes=%d ceiling=%d", reason, size, cfg.ceilingBytes)
 	} else if berr != nil {
 		return walReclaimResult{outcome: walReclaimSkipped, reason: "checkpoint_lease"}
 	}
@@ -819,7 +832,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 			if res.hardCap || (res.lastResort && res.brakedEdits && (s.buildLaneBusy() || s.editIntentActive())) {
 				s.walReclaim.cycle.lastHardCap.Store(at)
 			}
-			if res.leaseOverride && !s.earlyPressureYield(&res) {
+			if res.leaseOverride && !s.cheapPressureRefusal(&res) {
 				s.walReclaim.cycle.lastLeaseOverride.Store(at)
 			}
 		}
@@ -1067,7 +1080,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		res.hardCap = true
 		attempt.copy.pausable.Store(false)
 		s.noteWALHardCapRun(size, lastResortMark)
-	} else if laneBusy || (pressure && !leaseOverride && !res.lastResort && s.writeDemandCause() != nil) {
+	} else if laneBusy || (pressure && !res.lastResort && s.writeDemandCause() != nil) {
 		// Announcements that overlapped past editIntentStandDownMax no longer
 		// count as a busy lane, yet the in-lane reset below still refuses them.
 		// A short pressure reset during spacing is not an admitted last
@@ -1155,17 +1168,14 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 	return res
 }
 
-// An edit that cuts the short pressure reset off before it spends even the
-// copy half of its writer credit should not cost the next gap. A busy lane
-// alone is not a preemption: require actual writer demand or an interactive
-// read, and count time across all holds, not time waiting for the writer.
-func (s *Store) earlyPressureYield(r *walReclaimResult) bool {
-	if !r.pressure || r.burstException() || r.outcome == walReclaimReset ||
-		r.adaptiveUsed || r.pauseClosed || r.writerSpent >= s.walPressureHold()/2 {
-		return false
-	}
-	cause := walReclaimInterruption(r.attempt.reclaimInterruption.Load())
-	return r.deferredInteractiveRead || cause == walReclaimWriterParked || cause == walReclaimWriteIntent
+// A pressure attempt none of whose holds spent even the copy half of its
+// writer credit should not cost the next gap: a writer queued, an interactive
+// read arrived, or a commit left more to copy than a short hold may. Its holds
+// are bounded as outside a bulk window (walReclaimPressureRetrySpend, and the
+// loop's backoff between attempts).
+func (s *Store) cheapPressureRefusal(r *walReclaimResult) bool {
+	return r.pressure && !r.burstException() && r.outcome != walReclaimReset &&
+		!r.adaptiveUsed && !r.pauseClosed && r.writerHold < s.walPressureHold()/2
 }
 
 func (s *Store) clearLastResortDeferralsBelow(size, mark int64) {

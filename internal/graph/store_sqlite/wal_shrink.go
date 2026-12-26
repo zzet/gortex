@@ -465,6 +465,22 @@ func (s *Store) walKeptLogRestarted(kept *walReclaimFrontier) bool {
 	return (err == nil && info.Size() == 0) || os.IsNotExist(err)
 }
 
+// walShrinkOwed reports a producer that cannot go on until the file is smaller:
+// one waiting now, or one refused within the request window while the file is
+// over half the ceiling (warmupWALReady). A reset in place frees the frames but
+// not the file, and a build lane that stays busy would keep the shrink, and so
+// that producer, waiting for as long as the edits last.
+func (s *Store) walShrinkOwed() bool {
+	if s.warmupWALWaiters.Load() > 0 {
+		return true
+	}
+	if !s.walReclaimRequestPending(time.Now()) {
+		return false
+	}
+	_, ceiling := s.walReclaimBounds()
+	return ceiling > 0 && walFileSize(s.dbPath+"-wal") > ceiling/2
+}
+
 // shrinkWAL shrinks the -wal back to journal_size_limit in slices, releasing
 // the writer between them and waiting while a write wants it, then restores
 // the writer's journal_size_limit. It stops early on ctx or a slice error
@@ -530,14 +546,14 @@ func (s *Store) shrinkWALBoundedWithReason(ctx context.Context, ckptDB *sql.DB, 
 		}
 		// A slice is an ftruncate under the writer. Wait for a gap, but
 		// reassess regrowth on every tick while yielding to writers.
-		if s.writeDemandCause() != nil {
+		if s.reclaimDemandCause(&walReclaimResult{warmupShrink: true}) != nil {
 			yieldReason = "writer_waiting"
 			if err := waitPoll(); err != nil {
 				return slices, shrunk, yieldReason, err
 			}
 			continue
 		}
-		if s.cycleYieldEnabled() && s.buildLaneBusy() && s.warmupWALWaiters.Load() == 0 {
+		if s.cycleYieldEnabled() && s.buildLaneBusy() && !s.walShrinkOwed() {
 			yieldReason = "build_lane_busy"
 			if err := waitPoll(); err != nil {
 				return slices, shrunk, yieldReason, err
