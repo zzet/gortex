@@ -591,15 +591,9 @@ type closureWalk struct {
 	qualNamesBatched  closureQualNameLookup
 	qualNamesComplete bool
 
-	// ifacePosting is the layer below's interfaces keyed by the method names
-	// they declare (method name -> interface nodes). The type-side walk anchors
-	// on the rarest name of a moved type's method set, so this posting is what
-	// replaces a full scan per moved type. It is built once per walk, and only
-	// when a moved type actually exists: an interface is a single node whose
-	// methods live in Meta["methods"], so nothing shorter than a scan of
-	// interface nodes can find it by method name.
-	ifacePosting      map[string][]*graph.Node
-	ifacePostingBuilt bool
+	// memberIn is the layer below's incoming member_of rows read so far, by
+	// type id (see baseMemberInEdges).
+	memberIn map[string][]*graph.Edge
 }
 
 func (w *closureWalk) truncated() bool {
@@ -1436,7 +1430,7 @@ func (w *closureWalk) baseOldMethodContributions(
 		return nil
 	}
 	sort.Strings(ids)
-	for _, edges := range w.req.Base.GetInEdgesByNodeIDs(ids) {
+	for _, edges := range w.baseMemberInEdges(ids) {
 		for _, edge := range edges {
 			if edge == nil || edge.Kind != graph.EdgeMemberOf || edge.From == "" {
 				continue
@@ -1508,7 +1502,7 @@ func (w *closureWalk) collectDeletedSiblingMethodOwners(dependents map[string]st
 	}
 	sort.Strings(methodIDs)
 	owners := make(map[string]struct{})
-	for _, edges := range w.req.Base.GetOutEdgesByNodeIDs(methodIDs) {
+	for _, edges := range w.baseMemberOutEdges(methodIDs) {
 		for _, edge := range edges {
 			if edge == nil || edge.Kind != graph.EdgeMemberOf || edge.To == "" {
 				continue
@@ -1597,7 +1591,7 @@ func (w *closureWalk) collectChangedSiblingMethodOwners(
 		}
 		sort.Strings(methodIDs)
 		ownerByMethod := make(map[string]string)
-		for _, edges := range w.req.Base.GetOutEdgesByNodeIDs(methodIDs) {
+		for _, edges := range w.baseMemberOutEdges(methodIDs) {
 			for _, edge := range edges {
 				if edge == nil || edge.Kind != graph.EdgeMemberOf || edge.From == "" || edge.To == "" {
 					continue
@@ -1954,8 +1948,8 @@ func (w *closureWalk) collectMovedInterfaceImplementers(
 // pass for the inference to see the pair: it is read and withheld, exactly like
 // the other context a changed file resolves into.
 //
-// The interfaces are looked up through a per-base method-name posting built
-// once per walk and only when at least one type actually moved, scoped to this
+// The interfaces are looked up through a method-name posting kept per base
+// layer and read only when at least one type actually moved, scoped to this
 // repository. For each moved type we take the union of posting[m] across its
 // post-change method set (a satisfied interface can be a strict subset of the
 // type's methods, so anchoring on one method would miss smaller interfaces),
@@ -1996,7 +1990,13 @@ func (w *closureWalk) collectBaseInterfaceSatisfiers(
 		return
 	}
 
-	posting := w.baseInterfacePosting()
+	names := make(map[string]struct{})
+	for _, decl := range moved {
+		for name := range methodSets[decl.node.ID] {
+			names[name] = struct{}{}
+		}
+	}
+	posting := w.baseInterfacePosting(names)
 	if w.err != nil || len(posting) == 0 {
 		return
 	}
@@ -2034,43 +2034,6 @@ func (w *closureWalk) collectBaseInterfaceSatisfiers(
 	}
 }
 
-// baseInterfacePosting builds (once per walk, lazily when a type moves) a
-// method-name -> interface-nodes index over this repository's base interfaces.
-func (w *closureWalk) baseInterfacePosting() map[string][]*graph.Node {
-	if w.ifacePostingBuilt {
-		return w.ifacePosting
-	}
-	w.ifacePostingBuilt = true
-	posting := make(map[string][]*graph.Node)
-	checked := 0
-	for node := range w.req.Base.NodesByKind(graph.KindInterface) {
-		checked++
-		if checked%256 == 0 && w.ctx != nil {
-			if err := w.ctx.Err(); err != nil {
-				w.err = err
-				return nil
-			}
-		}
-		if node == nil || node.ID == "" || node.FilePath == "" {
-			continue
-		}
-		if node.RepoPrefix != "" && w.req.RepoPrefix != "" && node.RepoPrefix != w.req.RepoPrefix {
-			continue
-		}
-		if !resolver.ImplementsByMethodSet(node) {
-			continue
-		}
-		for _, name := range resolver.InterfaceMethodNames(node.Meta) {
-			if name == "" {
-				continue
-			}
-			posting[name] = append(posting[name], node)
-		}
-	}
-	w.ifacePosting = posting
-	return posting
-}
-
 // closureRarestMethodName returns the method name in set that the layer below
 // owns the fewest methods for, or "" when the set is empty. It is the anchor
 // the interface posting is built from: every interface a type satisfies names
@@ -2084,6 +2047,9 @@ func closureRarestMethodName(w *closureWalk, set map[string]struct{}) string {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	if len(names) == 1 {
+		return names[0]
+	}
 	rarest := ""
 	rarestCount := 0
 	for _, name := range names {
@@ -2112,7 +2078,7 @@ func (w *closureWalk) collectSiblingMethodFiles(
 	if decl.node == nil || decl.node.FilePath == "" {
 		return
 	}
-	for _, edges := range w.req.Base.GetInEdgesByNodeIDs([]string{decl.node.ID}) {
+	for _, edges := range w.baseMemberInEdges([]string{decl.node.ID}) {
 		for _, edge := range edges {
 			if edge == nil || edge.Kind != graph.EdgeMemberOf || edge.From == "" {
 				continue
@@ -2168,7 +2134,7 @@ func (w *closureWalk) baseMethodOwners(names []string) map[string]map[string]str
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	for _, edges := range w.req.Base.GetOutEdgesByNodeIDs(ids) {
+	for _, edges := range w.baseMemberOutEdges(ids) {
 		for _, edge := range edges {
 			if edge == nil || edge.Kind != graph.EdgeMemberOf || edge.To == "" {
 				continue
@@ -2208,7 +2174,7 @@ func (w *closureWalk) baseTypeMethodSets(
 	}
 	sort.Strings(ids)
 	byOwner := make(map[string]string)
-	for owner, edges := range w.req.Base.GetInEdgesByNodeIDs(ids) {
+	for owner, edges := range w.baseMemberInEdges(ids) {
 		for _, edge := range edges {
 			if edge == nil || edge.Kind != graph.EdgeMemberOf || edge.From == "" {
 				continue
@@ -2253,7 +2219,7 @@ func (w *closureWalk) baseMethodSetsByIDs(ids []string) map[string]map[string]st
 	}
 	sort.Strings(ids)
 	byOwner := make(map[string]string)
-	for owner, edges := range w.req.Base.GetInEdgesByNodeIDs(ids) {
+	for owner, edges := range w.baseMemberInEdges(ids) {
 		for _, edge := range edges {
 			if edge == nil || edge.Kind != graph.EdgeMemberOf || edge.From == "" {
 				continue
