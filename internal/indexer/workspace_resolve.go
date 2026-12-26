@@ -516,6 +516,15 @@ func (mi *MultiIndexer) RunGlobalResolveContext(ctx context.Context) error {
 //
 // Edits and watcher batches wait for the whole pass; the hold is logged.
 func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) error {
+	return mi.retryStartupResolve(ctx, master)
+}
+
+func (mi *MultiIndexer) RetryStartupDerivation(ctx context.Context) error {
+	defer mi.limitRebindWaits(mi.retryBudget())()
+	return mi.retryStartupResolve(ctx, false)
+}
+
+func (mi *MultiIndexer) retryStartupResolve(ctx context.Context, master bool) error {
 	mi.batchMutationGate.Lock()
 	held := time.Now()
 	defer func() {
@@ -528,9 +537,6 @@ func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) er
 	}
 	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
 	defer finishTopologyMutation(true)
-	if !master {
-		defer mi.limitRebindWaits(mi.retryBudget())()
-	}
 	refusedBefore := refusedRebinds(mi.graph)
 	if master {
 		// The gate's write side is held here, so the go.mod drain inside takes

@@ -121,6 +121,10 @@ func retryWarmupCatchup(ctx context.Context, state *daemonState, controller *rea
 	if warmup == nil || warmup.resolveErr == nil || state == nil || state.multiIndexer == nil {
 		return
 	}
+	retry := func() error { return state.multiIndexer.RetryStartupResolve(ctx, warmup.masterFailed) }
+	if warmup.derivedErr != nil && !warmup.masterFailed {
+		retry = func() error { return state.multiIndexer.RetryStartupDerivation(ctx) }
+	}
 	for attempt, delay := range delays {
 		timer := time.NewTimer(delay)
 		select {
@@ -129,7 +133,7 @@ func retryWarmupCatchup(ctx context.Context, state *daemonState, controller *rea
 			return
 		case <-timer.C:
 		}
-		err := state.multiIndexer.RetryStartupResolve(ctx, warmup.masterFailed)
+		err := retry()
 		if ctx.Err() != nil {
 			return
 		}

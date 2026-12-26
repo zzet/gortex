@@ -6,9 +6,14 @@ import (
 	"time"
 )
 
+const spentRebindWait = 50 * time.Millisecond
+
 type rebindWaitLimit struct{ left atomic.Int64 }
 
 func (s *Store) LimitRebindWaits(budget time.Duration) (restore func()) {
+	if s.coreless() {
+		return func() {}
+	}
 	limit := &rebindWaitLimit{}
 	limit.left.Store(int64(budget))
 	prev := s.rebindWaits.Swap(limit)
@@ -20,12 +25,12 @@ func (s *Store) lockForRebind(window time.Duration, outlastIndexBuild bool) erro
 	if limit == nil {
 		return s.writeMu.lockWithin(window, outlastIndexBuild)
 	}
-	if s.writeMu.TryLock() {
-		return nil
-	}
 	left := time.Duration(limit.left.Load())
 	if left <= 0 {
-		return context.DeadlineExceeded
+		if s.writeMu.held() {
+			return context.DeadlineExceeded
+		}
+		left = spentRebindWait
 	}
 	started := time.Now()
 	err := s.writeMu.lockWithin(min(window, left), false)

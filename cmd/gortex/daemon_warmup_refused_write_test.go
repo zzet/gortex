@@ -699,6 +699,18 @@ func TestStartupThatKeepsLosingDerivedLinksStaysIncomplete(t *testing.T) {
 	assert.Empty(t, extra, "added by the retry")
 }
 
+func TestCatchupWithoutLostDerivedLinksKeepsItsWaits(t *testing.T) {
+	t.Setenv("GORTEX_PARSER_ISOLATION", "0")
+	start := runColdStart(t, writeShelfRepository(t), refuseNone)
+	require.NoError(t, start.warmup.resolveErr)
+	start.warmup.resolveErr = resolver.ErrReindexWriteRefused
+	controller := &realController{graph: start.store}
+	require.Equal(t, warmupCatchupRetryDelays, catchupRetryDelays(start.warmup))
+	retryWarmupCatchup(t.Context(), start.state, controller, start.logger, start.warmup, time.Now(), []time.Duration{0})
+	require.True(t, controller.IsEnriched())
+	require.Empty(t, start.store.budgets)
+}
+
 func TestRefusedDerivedWriteOfAChangedFileLeavesTheSameGraph(t *testing.T) {
 	t.Setenv("GORTEX_PARSER_ISOLATION", "0")
 	repo := writeShelfRepository(t)
