@@ -21,20 +21,20 @@ import (
 // by an actual Cargo dependency of the caller's package.
 type rustVariantImported struct {
 	g         graph.Store
-	snap      *frameworkNodeSnapshot
 	aliases   *rustTypeAliasIndex
 	providers rustCargoProviders
 	files     map[string][]rustVariantBinding
 	reexports map[string][]rustVariantBinding
-	enums     map[string][]*graph.Node
+	types     map[rustVariantTypeKey][]*graph.Node
 }
 
-func newRustVariantImported(g graph.Store, cands *frameworkPassCandidates, aliases *rustTypeAliasIndex) *rustVariantImported {
-	r := &rustVariantImported{g: g, aliases: aliases, files: map[string][]rustVariantBinding{}, reexports: map[string][]rustVariantBinding{}}
-	if cands != nil {
-		r.snap = cands.nodes
-	}
-	return r
+type rustVariantTypeKey struct {
+	repo string
+	name string
+}
+
+func newRustVariantImported(g graph.Store, aliases *rustTypeAliasIndex) *rustVariantImported {
+	return &rustVariantImported{g: g, aliases: aliases, files: map[string][]rustVariantBinding{}, reexports: map[string][]rustVariantBinding{}, types: map[rustVariantTypeKey][]*graph.Node{}}
 }
 
 // targetFor resolves one unresolved rust_variant lead (the part after
@@ -90,26 +90,36 @@ func rustFactoryModuleOf(n *graph.Node) string {
 }
 
 type rustVariantBinding struct {
-	source   string // named import: full source path, cleaned
-	local    string
-	glob     string // glob import: source prefix
-	absolute bool
-	root     bool
-	line     int
+	source     string // named import: full source path, cleaned
+	local      string
+	glob       string // glob import: source prefix
+	absolute   bool
+	root       bool
+	line       int
+	scopeKind  string
+	scopeName  string
+	scopeStart int
 }
 
-// typesNamed is the pass's single type index, materialised lazily from
-// the census snapshot when there is one.
-func (r *rustVariantImported) typesNamed(name string) []*graph.Node {
-	if r.enums == nil {
-		r.enums = map[string][]*graph.Node{}
-		for _, n := range frameworkKindNodes(r.g, r.snap, graph.KindType) {
-			if n != nil && n.Language == "rust" {
-				r.enums[n.Name] = append(r.enums[n.Name], n)
-			}
+// typesNamedInRepo is an exact-name type lookup in one repository,
+// cached per pass for both hits and misses. It reads the store's
+// by-name index rather than the pass census: on a scoped save the
+// census holds only the changed files (plus name-seeded rows), so an
+// enum declared in an unchanged file would otherwise stay invisible
+// until the next full resolve.
+func (r *rustVariantImported) typesNamedInRepo(repo, name string) []*graph.Node {
+	key := rustVariantTypeKey{repo: repo, name: name}
+	if nodes, ok := r.types[key]; ok {
+		return nodes
+	}
+	var out []*graph.Node
+	for _, n := range r.g.FindNodesByNameInRepo(name, repo) {
+		if n != nil && n.Language == "rust" && n.Kind == graph.KindType {
+			out = append(out, n)
 		}
 	}
-	return r.enums[name]
+	r.types[key] = out
+	return out
 }
 
 func (r *rustVariantImported) fileBindings(file string) []rustVariantBinding {
@@ -134,11 +144,14 @@ func (r *rustVariantImported) fileBindings(file string) []rustVariantBinding {
 		}
 		absolute := strings.Contains(raw, rustAbsoluteImport) || strings.HasPrefix(strings.TrimSpace(raw), "::")
 		cleaned := strings.ReplaceAll(raw, rustAbsoluteImport+"::", "::")
+		scopeKind, _ := e.Meta["rust_use_scope_kind"].(string)
+		scopeName, _ := e.Meta["rust_use_scope_name"].(string)
+		scopeStart, _ := e.Meta["rust_use_scope_start"].(int)
 		for _, b := range parseRustUseBindings(cleaned) {
-			bindings = append(bindings, rustVariantBinding{source: b.source, local: b.local, absolute: absolute, root: root, line: e.Line})
+			bindings = append(bindings, rustVariantBinding{source: b.source, local: b.local, absolute: absolute, root: root, line: e.Line, scopeKind: scopeKind, scopeName: scopeName, scopeStart: scopeStart})
 		}
 		for _, prefix := range rustVariantGlobPrefixes(cleaned) {
-			bindings = append(bindings, rustVariantBinding{glob: prefix, absolute: absolute, root: root, line: e.Line})
+			bindings = append(bindings, rustVariantBinding{glob: prefix, absolute: absolute, root: root, line: e.Line, scopeKind: scopeKind, scopeName: scopeName, scopeStart: scopeStart})
 		}
 	}
 	r.files[file] = bindings
@@ -171,11 +184,26 @@ func (r *rustVariantImported) inScopeBindings(caller *graph.Node) []rustVariantB
 			}
 		case caller.Kind == graph.KindFile:
 			// A file-level site sees no function-local import.
-		case rustVariantLineInScope(r.g, caller, b.line):
+		case rustVariantUseInScope(r.g, caller, b):
 			out = append(out, b)
 		}
 	}
 	return out
+}
+
+// rustVariantUseInScope mirrors the call pass's scope test: the
+// extractor's identity stamp (enclosing function name and start line,
+// or enclosing module path) when present, else the line range. The
+// stamp is what tells same-line siblings apart, which line ranges
+// cannot.
+func rustVariantUseInScope(g graph.Store, caller *graph.Node, b rustVariantBinding) bool {
+	switch b.scopeKind {
+	case "fn":
+		return caller.Name == b.scopeName && caller.StartLine == b.scopeStart
+	case "mod":
+		return rustScopeModOf(caller) == b.scopeName
+	}
+	return rustVariantLineInScope(g, caller, b.line)
 }
 
 func rustScopeModOf(n *graph.Node) string {
@@ -409,10 +437,7 @@ func rustVariantRelative(segs []string, baseModule string) []string {
 
 func (r *rustVariantImported) typeInCrate(repo, crateRoot, modulePath, name string) *graph.Node {
 	var found *graph.Node
-	for _, n := range r.typesNamed(name) {
-		if n.RepoPrefix != repo {
-			continue
-		}
+	for _, n := range r.typesNamedInRepo(repo, name) {
 		root, _ := rustTraitCrateAndModule(n.FilePath)
 		if root != crateRoot || rustFactoryModuleOf(n) != modulePath {
 			continue
@@ -456,8 +481,8 @@ func (r *rustVariantImported) externOwner(caller *graph.Node, segs []string) *gr
 	enumName := segs[len(segs)-1]
 	rest := segs[1 : len(segs)-1]
 	var found *graph.Node
-	for _, n := range r.typesNamed(enumName) {
-		if n.RepoPrefix != caller.RepoPrefix || !rustVariantPublicEnum(n) {
+	for _, n := range r.typesNamedInRepo(caller.RepoPrefix, enumName) {
+		if !rustVariantPublicEnum(n) {
 			continue
 		}
 		root, _ := rustTraitCrateAndModule(n.FilePath)
@@ -517,8 +542,8 @@ func (r *rustVariantImported) ownerInProvider(caller *graph.Node, providerFile s
 		found = n
 		return true
 	}
-	for _, n := range r.typesNamed(enumName) {
-		if n.RepoPrefix != caller.RepoPrefix || !rustVariantPublicEnum(n) || !r.inProvider(n, providerFile) {
+	for _, n := range r.typesNamedInRepo(caller.RepoPrefix, enumName) {
+		if !rustVariantPublicEnum(n) || !r.inProvider(n, providerFile) {
 			continue
 		}
 		if rustFactoryModuleOf(n) == modPath || r.reexportReachesFile(modFile, modPath, n) {
@@ -543,8 +568,8 @@ func (r *rustVariantImported) ownerInProvider(caller *graph.Node, providerFile s
 		if i := strings.LastIndex(resolved, "::"); i >= 0 {
 			candModule, candName = resolved[:i], resolved[i+2:]
 		}
-		for _, n := range r.typesNamed(candName) {
-			if n.RepoPrefix == caller.RepoPrefix && rustVariantPublicEnum(n) && r.inProvider(n, providerFile) &&
+		for _, n := range r.typesNamedInRepo(caller.RepoPrefix, candName) {
+			if rustVariantPublicEnum(n) && r.inProvider(n, providerFile) &&
 				rustFactoryModuleOf(n) == candModule {
 				if !consider(n) {
 					return nil

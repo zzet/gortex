@@ -52,7 +52,7 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 			// Keep the evidence local to this pass: it does not change how
 			// existing Rust call edges choose their receivers.
 			aliases = newRustTypeAliasIndexWithPath(g, rustVariantImportEvidence)
-			imported = newRustVariantImported(g, cands, aliases)
+			imported = newRustVariantImported(g, aliases)
 		}
 		i := strings.LastIndex(path, "::")
 		if i < 0 {

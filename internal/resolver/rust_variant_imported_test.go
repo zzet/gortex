@@ -74,7 +74,8 @@ fn qualified_alias_tuple() { let _ = F::Sold(1); }
 fn qualified_tuple() { let _ = crate::error::Failure::Sold(1); }
 fn bare_struct_pattern(x: crate::error::Failure) -> &'static str {
     match x { TooOld { required } => required, _ => "" }
-}`,
+}
+fn sibling_first() { use crate::other::Other::Sold as LocalSold; let _ = LocalSold(1); } fn sibling_second() { let _ = LocalSold(1); }`,
 		"demo/src/glob_use.rs": `use crate::error::Failure::*;
 fn glob_tuple() { let _ = Sold(1); }
 fn glob_struct() { let _ = TooOld { required: "x" }; }
@@ -116,6 +117,7 @@ fn absolute_qualified_tuple() { let _ = ::other::Payload::Ping(1); }`,
 		{"glob_unit_value", "demo/src/glob_use.rs", errorFile + "::Failure.Gone"},
 		{"named_wins", "demo/src/named_over_glob.rs", otherFile + "::Other.Sold"},
 		{"inline_bare", lib, errorFile + "::Failure.Sold"},
+		{"sibling_first", "demo/src/use_local.rs", otherFile + "::Other.Sold"},
 	}
 	for _, tc := range cases {
 		fn := requireRustNode(t, g, tc.name, tc.file, graph.KindFunction)
@@ -148,6 +150,54 @@ fn absolute_qualified_tuple() { let _ = ::other::Payload::Ping(1); }`,
 	}
 	namedWins := requireRustNode(t, g, "named_wins", "demo/src/named_over_glob.rs", graph.KindFunction)
 	requireNoReferenceTo(t, g, namedWins.ID, errorFile+"::Failure.Sold")
+	// The same-line sibling's function-local import does not leak:
+	// the stamp scopes the binding to sibling_first alone.
+	siblingSecond := requireRustNode(t, g, "sibling_second", "demo/src/use_local.rs", graph.KindFunction)
+	requireNoReferenceTo(t, g, siblingSecond.ID, otherFile+"::Other.Sold")
+}
+
+// A scoped save re-runs the pass with a census that holds only the
+// changed file's rows: the enum in model.rs is not seeded by name
+// from `Status::Active`/`Status::*`, so a census-fed type index
+// misses it and the imported variants stay unresolved until the next
+// full resolve. Exact-name lookups keep save and full resolves equal.
+func TestRustImportedVariantScopedSaveParity(t *testing.T) {
+	const changedNamed = "app/src/storage.rs"
+	const changedGlob = "app/src/glob_storage.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		"app/src/lib.rs": `pub mod model;
+pub mod storage;
+pub mod glob_storage;`,
+		"app/src/model.rs":     `pub enum Status { Active, Closed(u8) }`,
+		changedNamed:           "use crate::model::Status::Active;\nuse crate::model::Status::Closed;\nfn t() { let _ = Active; let _ = Closed(1); }",
+		changedGlob:            "use crate::model::Status::*;\nfn g() { let _ = Active; let _ = Closed(2); }",
+		"app/src/unrelated.rs": `fn unrelated() { let _ = 1; }`,
+		"app/src/lib_extra.rs": `pub enum Unused { Idle }`,
+	})
+	var refs []*graph.Edge
+	for e := range g.EdgesByKind(graph.EdgeReferences) {
+		if e != nil && (e.FilePath == changedNamed || e.FilePath == changedGlob) && strings.HasPrefix(graph.UnresolvedName(e.To), rustVariantPrefix) {
+			refs = append(refs, e)
+		}
+	}
+	require.NotEmpty(t, refs, "the changed files carry bare variant leads")
+	tNode := requireRustNode(t, g, "t", changedNamed, graph.KindFunction)
+	gNode := requireRustNode(t, g, "g", changedGlob, graph.KindFunction)
+	// The census a save builds: the changed files' functions, and no
+	// types — Status lives in the unchanged model.rs.
+	snap := &frameworkNodeSnapshot{byKind: map[graph.NodeKind][]*graph.Node{
+		graph.KindFunction: {tNode, gNode},
+		graph.KindType:     {},
+	}}
+	resolveRustScopeCalls(g, &frameworkPassCandidates{refs: refs, nodes: snap})
+	for _, tc := range []struct{ from, target string }{
+		{tNode.ID, "app/src/model.rs::Status.Active"},
+		{tNode.ID, "app/src/model.rs::Status.Closed"},
+		{gNode.ID, "app/src/model.rs::Status.Active"},
+		{gNode.ID, "app/src/model.rs::Status.Closed"},
+	} {
+		requireOneReferenceTo(t, g, tc.from, tc.target)
+	}
 }
 
 // A one-segment glob prefix is a module (or a bare local enum), never
