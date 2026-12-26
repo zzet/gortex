@@ -77,15 +77,6 @@ func newScopeStore(legacyPath string, logger *zap.Logger) *scopeStore {
 	return st
 }
 
-// newScopeStoreFromSidecar builds a scope store bound to an already-open
-// sidecar, importing legacyPath/scopes.json once. Used by the daemon
-// path where the sidecar is opened once and shared.
-func newScopeStoreFromSidecar(sidecar *persistence.SidecarStore, legacyPath string, logger *zap.Logger) *scopeStore {
-	st := &scopeStore{sidecar: sidecar, byName: map[string]SavedScope{}, legacyPath: legacyPath, logger: logger}
-	st.syncLocked()
-	return st
-}
-
 // syncLocked opens the store when there is not one yet — a first open may
 // have failed transiently, and OpenSidecar caches only successful opens —
 // imports a legacy scopes.json once, then hydrates the in-memory map. The
