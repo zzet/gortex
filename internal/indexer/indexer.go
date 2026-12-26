@@ -3215,16 +3215,19 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	sizeReceiptCtx := ctx
 	var fileFailed atomic.Bool
 	var successfulFiles sync.Map
+	recordFailure := func(path string, err error, isDir bool) {
+		fileFailed.Store(true)
+		successfulFiles.Delete(path)
+		idx.noteIndexFailure(path, err, isDir)
+	}
 	recordFileOutcome := func(path string, err error) {
 		if err != nil {
-			fileFailed.Store(true)
 			if idx.contentSource() == nil && idx.isIncrementalContractManifest(path) {
 				if _, ok := idx.effectiveLanguage(path, nil); !ok {
 					idx.captureColdManifest(&coldManifests, ctx, path, err)
 				}
 			}
-			successfulFiles.Delete(path)
-			idx.noteFileIndexFailure(path, err)
+			recordFailure(path, err, false)
 		} else {
 			successfulFiles.Store(path, struct{}{})
 		}
@@ -3403,7 +3406,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					if filepath.Clean(path) == absRoot {
 						rootWalkFailed = true
 					}
-					recordFileOutcome(path, err)
+					recordFailure(path, err, true)
 					walkFailures = append(walkFailures, IndexError{FilePath: path, Error: err.Error()})
 				}
 				return nil
@@ -3458,7 +3461,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	}
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			recordFileOutcome(absRoot, err)
+			recordFailure(absRoot, err, true)
 		}
 		return nil, err
 	}
@@ -8404,7 +8407,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 				walkErr := idx.walkDisk(absRoot, absPath, func(path string, d os.DirEntry, err error) error {
 					if err != nil {
 						if !os.IsNotExist(err) && !idx.shouldExclude(path, absRoot, d != nil && d.IsDir()) {
-							idx.noteFileIndexFailure(path, err)
+							idx.noteIndexFailure(path, err, true)
 							discoveryFailed = append(discoveryFailed, path)
 						}
 						return nil

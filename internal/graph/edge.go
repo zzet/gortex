@@ -189,7 +189,7 @@ const (
 	// EdgeAccessesField links a function/method to a struct field / class
 	// property it reads or writes — the union of EdgeReads and EdgeWrites
 	// restricted to KindField targets, as one traversable capability edge.
-	// Meta["access"] ∈ read|write. Synthesised from EdgeReads / EdgeWrites
+	// Meta["access"] ∈ read|write|read,write. Synthesised from EdgeReads / EdgeWrites
 	// edges that target a KindField node.
 	EdgeAccessesField EdgeKind = "accesses_field"
 	// EdgeTogglesFlag links a function to a feature flag it checks or

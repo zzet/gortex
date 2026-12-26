@@ -2241,10 +2241,9 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	if !disjoint {
 		allowed = narrowed
 	}
-	pathFilter := normalizePathPrefixes(pf.paths)
-	activeRepos := scopedRepoPrefixes(pf.tracked, allowed)
+	paths := compileSearchPaths(pf.paths, scopedRepoPrefixes(pf.tracked, allowed))
 	searchScope := query.QueryOptions{RepoAllow: allowed}
-	applySearchPathFilter(&searchScope, pathFilter, activeRepos)
+	paths.apply(&searchScope)
 	// Seed count defaults adaptively to repo size — req.GetInt can't
 	// tell an absent argument from an explicit value, so detect
 	// presence on the raw arguments map and only scale when the caller
@@ -2322,7 +2321,7 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	// Explicit entries and feedback bypass retrieval, not its scope.
 	inScope := func(n *graph.Node) bool {
 		return n != nil && repoNarrowAdmits(allowed, n.RepoPrefix) && s.nodeInSessionScope(ctx, n) &&
-			(len(pathFilter) == 0 || nodeMatchesPathFilter(n, pathFilter, activeRepos))
+			(!paths.restricted() || paths.matchNode(n))
 	}
 	var entryNode *graph.Node
 	if !disjoint && entryPoint != "" {
@@ -2356,9 +2355,7 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	// Sub-path scoping: a `path` argument, an inline path: clause, or
 	// a scope's saved paths narrow smart_context to a monorepo
 	// service slice.
-	if len(pathFilter) > 0 {
-		relevantSymbols = applyPathFilter(relevantSymbols, pathFilter, activeRepos...)
-	}
+	relevantSymbols = paths.filter(relevantSymbols)
 
 	// 3c. Fold frequently-missed symbols (that match task keywords)
 	// into the working set before ranking, so feedback can pull a
@@ -3738,7 +3735,7 @@ func withSmartContextPackParams(resultNote string) mcp.ToolOption {
 		mcp.WithBoolean("estimate", mcp.Description("Dry-run: skip assembling the payload and return only a token-cost projection (projected_tokens plus per-tier counts) for the task at the chosen fidelity, so the caller can budget before fetching the real context."+resultNote)),
 		mcp.WithString("if_none_match", mcp.Description("Pack-root etag from a previous smart_context response. When the recomputed pack root matches — nothing the pack covers has changed — the tool returns not_modified instead of resending the payload, turning a repeated call on an unchanged repo into a near-zero-token no-op."+resultNote)),
 		mcp.WithString("delta_from", mcp.Description("Pack root (etag) of a prior smart_context pack the caller still holds. Instead of re-emitting the full pack, the tool returns a `pack_delta` block — symbols/files/edges added, removed, or changed vs that prior pack — so an incrementally-shifted working set re-delivers only the diff. When the delta is materially smaller than the full pack the bulky symbol lists are dropped (merge the delta into your held pack); the response's `etag` still identifies the full pack for the next delta_from. If the prior pack is no longer cached the full pack is returned with `pack_delta.available=false`."+resultNote)),
-		mcp.WithString("path", mcp.Description("Restrict the assembled context to one or more sub-paths (comma-separated) -- a monorepo-service slice. Anchored, slash-segment-boundary prefixes relative to the repo root. Unions with an inline path: clause in the task and a scope's saved paths.")),
+		mcp.WithString("path", mcp.Description(searchPathDescription+" Unions with an inline path: clause in the task and a scope's saved paths.")),
 	}
 	return func(t *mcp.Tool) {
 		for _, opt := range opts {

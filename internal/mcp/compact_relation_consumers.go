@@ -88,6 +88,9 @@ func compactRenameConsumer(payload map[string]any, edits []renameEdit, label rel
 func compactDetectConsumer(payload map[string]any, files []string, symbols []analysis.ChangedSymbol, label relationFreshness) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "detect_v1\t%q\t%d\t%d\n", payload["scope"], len(files), len(symbols))
+	if status, ok := payload["publication_status"].(string); ok {
+		fmt.Fprintf(&b, "publication\t%q\t%d\n", status, payload["publication_wait_ms"])
+	}
 	for _, file := range files {
 		fmt.Fprintf(&b, "changed_file\t%q\n", file)
 	}
