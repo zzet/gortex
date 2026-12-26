@@ -2,13 +2,13 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/resolver"
 )
 
 // LateStartupRepos are the repositories a startup indexed in batch mode after
@@ -170,6 +170,7 @@ func (mi *MultiIndexer) FinishLateStartupRepos(ctx context.Context, late LateSta
 		if err := mi.deriveLateStartupLinks(ctx, idx); err != nil {
 			mi.logger.Warn("startup: derived links of a late repository are incomplete",
 				zap.String("repo", idx.repoPrefix), zap.Error(err))
+			result.DerivedErr = errors.Join(result.DerivedErr, err)
 			continue
 		}
 		if _, owed := late.unresolved[idx.repoPrefix]; owed && resolved {
@@ -189,15 +190,8 @@ func (mi *MultiIndexer) deriveLateStartupLinks(ctx context.Context, idx *Indexer
 	return mi.coordinateRepositoryTopologyMutation(ctx, idx, func() error {
 		finishTopologyMutation := mi.beginRepositoryTopologyMutation(ctx)
 		defer finishTopologyMutation(true)
-		refusedBefore := refusedRebinds(mi.graph)
-		mi.runGlobalGraphPassesTopologyHeld(ctx, map[string]struct{}{idx.repoPrefix: {}}, false)
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		// Those passes do not report a refused write themselves.
-		if refusedRebinds(mi.graph) != refusedBefore {
-			return resolver.ErrReindexWriteRefused
-		}
-		return nil
+		return mi.repeatRefusedDerivation(ctx, func(g graph.Store) {
+			mi.runGlobalGraphPassesOn(ctx, g, map[string]struct{}{idx.repoPrefix: {}}, false)
+		})
 	})
 }
