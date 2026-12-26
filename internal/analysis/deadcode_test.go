@@ -12,6 +12,29 @@ import (
 	"pgregory.net/rapid"
 )
 
+func TestFindDeadCode_RustHarness(t *testing.T) {
+	g := graph.New()
+	const file = "app/tests/test_store.rs"
+	add := func(name string, meta map[string]any) string {
+		id := file + "::" + name
+		meta["is_test"] = true // the indexer stamps helpers in test files too
+		g.AddNode(&graph.Node{ID: id, Kind: graph.KindFunction, FilePath: file, Name: name, Language: "rust", Meta: meta})
+		g.AddEdge(&graph.Edge{From: file, To: id, Kind: graph.EdgeDefines})
+		return id
+	}
+	add("check_key", map[string]any{"visibility": "private", "entry_point": true, "entry_point_kind": "rust:test"})
+	db := add("round_trip", map[string]any{"visibility": "private"})
+	g.AddEdge(&graph.Edge{From: db, To: "app/annotation::rust::sqlx::test", Kind: graph.EdgeAnnotated})
+	used := add("make_key", map[string]any{"visibility": "private"})
+	g.AddEdge(&graph.Edge{From: db, To: used, Kind: graph.EdgeCalls})
+	unused := add("old_key", map[string]any{"visibility": "private"})
+	g.AddEdge(&graph.Edge{From: unused, To: "app/annotation::rust::cfg", Kind: graph.EdgeAnnotated})
+
+	dead := FindDeadCode(g, nil, nil)
+	require.Len(t, dead, 1)
+	assert.Equal(t, unused, dead[0].ID)
+}
+
 // Feature: gortex-enhancements, Property 5: Dead code has zero incoming edges
 
 // --- Generators ---

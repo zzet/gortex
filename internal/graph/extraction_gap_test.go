@@ -97,6 +97,50 @@ func TestClassifyZeroEdge(t *testing.T) {
 	}
 }
 
+func TestClassifyZeroEdge_RustHarness(t *testing.T) {
+	g := New()
+	const file = "app/tests/store.rs"
+	tests := []struct {
+		name, annotation, stamp string
+		want                    ZeroEdgeClass
+	}{
+		{"inline", "annotation::rust::test", "", ZeroEdgeTestEntryPoint},
+		{"database", "app/annotation::rust::sqlx::test", "", ZeroEdgeTestEntryPoint},
+		{"stamped", "", "rust:test", ZeroEdgeTestEntryPoint},
+		{"benchmark", "", "rust:bench", ZeroEdgeTestEntryPoint},
+		{"helper", "", "", ZeroEdgeLikelyUnused},
+		{"conditional", "annotation::rust::cfg", "", ZeroEdgeLikelyUnused},
+		{"other", "annotation::rust::sqlx::test_helper", "", ZeroEdgeLikelyUnused},
+	}
+	var ids []string
+	for _, tt := range tests {
+		id := file + "::" + tt.name
+		ids = append(ids, id)
+		meta := map[string]any{"is_test": true, "test_role": "test"}
+		if tt.stamp != "" {
+			meta["entry_point"], meta["entry_point_kind"] = true, tt.stamp
+		}
+		g.AddNode(&Node{ID: id, Kind: KindFunction, Name: tt.name, FilePath: file, Language: "rust", Meta: meta})
+		g.AddEdge(&Edge{From: file, To: id, Kind: EdgeDefines})
+		if tt.annotation != "" {
+			g.AddEdge(&Edge{From: id, To: tt.annotation, Kind: EdgeAnnotated})
+		}
+		c := CaveatForZeroEdge(g, id)
+		require.NotNil(t, c, id)
+		assert.Equal(t, tt.want, c.Class, id)
+		if tt.want == ZeroEdgeTestEntryPoint {
+			assert.Contains(t, c.Message, "harness")
+		}
+	}
+	caveats, complete := CaveatsForZeroImpactContext(t.Context(), g, ids)
+	require.True(t, complete)
+	require.Len(t, caveats, len(tests))
+	for i, c := range caveats {
+		assert.Equal(t, ids[i], c.ID)
+		assert.Equal(t, tests[i].want, c.Class, c.ID)
+	}
+}
+
 func TestClassifyZeroEdge_NilGraph(t *testing.T) {
 	assert.Equal(t, ZeroEdgePossibleExtractionGap, ClassifyZeroEdge(nil, "svc.go::Used"))
 }
