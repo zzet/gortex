@@ -79,6 +79,8 @@ func (s *Server) registerReviewTools() {
 			mcp.WithArray("paths", mcp.Description("Paths or globs as in find_files. Either rename path matches."), mcp.WithStringItems()),
 			mcp.WithArray("exclude_paths", mcp.Description("Path patterns to exclude; exclusions win."), mcp.WithStringItems()),
 			mcp.WithArray("hunk_ids", mcp.Description("Select these hunk IDs from the same changeset, intersected with paths."), mcp.WithStringItems()),
+			mcp.WithArray("symbols", mcp.Description("Exact symbol IDs from pack or diff_context (compact: source.symbols). Select matching hunks, intersected with paths and hunk_ids. Omit for a path-only retry if graph evidence is incomplete."), mcp.WithStringItems()),
+			mcp.WithBoolean("include_symbols", mcp.Description("Attach verified symbol IDs to hunks when they fit. Check graph.complete separately. Follow a declaration ID with relations.callers, change.tests or change.impact (risk).")),
 			mcp.WithNumber("context_lines", mcp.Description("Git context lines per side (default 3; 0 for none).")),
 			mcp.WithString("cursor", mcp.Description("Resume from next_cursor with the same source and filters.")),
 			mcp.WithNumber("max_tokens", mcp.Description("Token budget per page.")),

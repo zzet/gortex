@@ -19,7 +19,7 @@ func TestParseUnifiedDiff_ReviewPatchRawSlices(t *testing.T) {
 	last := "@@ -6,0 +7 @@\n+no line terminator  "
 	text := header + first + second + repeated + last
 
-	files, err := ParseReviewPatch(text)
+	files, err := ParseReviewPatch(text, false)
 	require.NoError(t, err)
 	require.Len(t, files, 2)
 	require.Equal(t, "café file", files[0].Path())
@@ -43,7 +43,7 @@ func TestParseUnifiedDiff_ReviewPatchRawSlices(t *testing.T) {
 }
 
 func TestParseUnifiedDiff_ReviewPatchMetadata(t *testing.T) {
-	files, err := ParseReviewPatch("")
+	files, err := ParseReviewPatch("", false)
 	require.NoError(t, err)
 	require.Empty(t, files)
 
@@ -56,7 +56,7 @@ func TestParseUnifiedDiff_ReviewPatchMetadata(t *testing.T) {
 		"diff --git a/empty b/empty\ndeleted file mode 100644\nindex e69de29..0000000\n",
 		"diff --git \"a/caf\\303\\251.png\" \"b/caf\\303\\251.png\"\nnew file mode 100644\nBinary files /dev/null and \"b/caf\\303\\251.png\" differ",
 	}
-	files, err = ParseReviewPatch(strings.Join(headers, ""))
+	files, err = ParseReviewPatch(strings.Join(headers, ""), false)
 	require.NoError(t, err)
 	require.Len(t, files, len(headers))
 	for i, header := range headers {
@@ -84,7 +84,7 @@ func TestParseUnifiedDiff_ReviewPatchMetadataWithHunks(t *testing.T) {
 	gitlinkHunk := "@@ -1 +1 @@\n-Subproject commit aba\n+Subproject commit bab\n"
 	deleted := "--- a/file\n+++ /dev/null\n"
 	deletion := "@@ -1 +0,0 @@\n-old\n"
-	files, err := ParseReviewPatch(copyHeader + copyHunk + gitlink + gitlinkHunk + deleted + deletion)
+	files, err := ParseReviewPatch(copyHeader+copyHunk+gitlink+gitlinkHunk+deleted+deletion, false)
 	require.NoError(t, err)
 	require.Len(t, files, 3)
 	require.True(t, files[0].Copied)
@@ -112,7 +112,7 @@ func TestParseUnifiedDiff_ReviewPatchRejectsUnframedOrUnsafeInput(t *testing.T) 
 		"invalid decoded path": "--- \"a/\\377.txt\"\n+++ \"b/\\377.txt\"\n" + hunk,
 	} {
 		t.Run(name, func(t *testing.T) {
-			files, err := ParseReviewPatch(text)
+			files, err := ParseReviewPatch(text, false)
 			require.Error(t, err)
 			require.Nil(t, files, "must not expose a partial result")
 		})
@@ -158,7 +158,7 @@ func TestParseUnifiedDiff_ReviewPatchIsolatesUnreadableFiles(t *testing.T) {
 		"NUL":                         header + "@@ -1 +1 @@\n-a\n+b\x00\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			files, err := ParseReviewPatch(text)
+			files, err := ParseReviewPatch(text, false)
 			require.NoError(t, err)
 			require.NotEmpty(t, files)
 			f := files[len(files)-1]
@@ -183,7 +183,7 @@ func TestParseUnifiedDiff_ReviewPatchKeepsNeighbors(t *testing.T) {
 		{"diff --git a/bad b/bad\nunexpected metadata\n", "metadata"},
 		{"diff --git a/bad b/bad\n--- a/bad\n+++ b/bad\n@@ -1 +1 @@\n-old\n", "truncated"},
 	} {
-		files, err := ParseReviewPatch(good + tc.entry + good)
+		files, err := ParseReviewPatch(good+tc.entry+good, false)
 		require.NoError(t, err)
 		require.Len(t, files, 3)
 		require.Equal(t, "bad", files[1].Path())

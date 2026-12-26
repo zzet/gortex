@@ -13,10 +13,8 @@ type patchPage struct {
 	Scope             string        `json:"scope"`
 	UntrackedExcluded bool          `json:"untracked_excluded,omitempty"`
 	Patch             patchCoverage `json:"patch"`
-	Graph             struct {
-		Status string `json:"status"`
-	} `json:"graph"`
-	NextCursor string `json:"next_cursor,omitempty"`
+	Graph             patchGraph    `json:"graph"`
+	NextCursor        string        `json:"next_cursor,omitempty"`
 }
 type patchCoverage struct {
 	Complete         bool        `json:"complete"`
@@ -43,10 +41,11 @@ type patchFile struct {
 	Hunks []patchHunk `json:"hunks"`
 }
 type patchHunk struct {
-	ID   string     `json:"hunk_id"`
-	Old  patchRange `json:"old"`
-	New  patchRange `json:"new"`
-	Diff string     `json:"diff"`
+	ID      string     `json:"hunk_id"`
+	Old     patchRange `json:"old"`
+	New     patchRange `json:"new"`
+	Diff    string     `json:"diff"`
+	Symbols []string   `json:"symbols,omitzero"`
 	*patchFragment
 }
 type patchRange struct {
@@ -63,7 +62,10 @@ type patchFragment struct {
 // come from the same window, including when a page ends inside a single line.
 func (s patchStream) page(start, end patchPosition, omitHeader bool) patchPage {
 	page := patchPage{ChangesetID: s.id, Scope: s.scope, UntrackedExcluded: s.scope == "unstaged" || s.scope == "all", NextCursor: s.cursor(end)}
-	page.Graph.Status = "not_requested"
+	page.Graph = s.graph
+	if page.Graph.Status == "" {
+		page.Graph.Status = "not_requested"
+	}
 	p := &page.Patch
 	// End of pagination is not proof that all selected text was readable.
 	p.UnavailableFiles = s.unavailable
@@ -107,7 +109,14 @@ func (s patchStream) page(start, end patchPosition, omitHeader bool) patchPage {
 			frag = &patchFragment{true, from, len(text)}
 		}
 		if h := item.hunk; h != nil {
-			f.Hunks = append(f.Hunks, patchHunk{ID: item.id, Old: patchRange{h.OldStart, h.OldCount}, New: patchRange{h.NewStart, h.NewCount}, Diff: text[from:to], patchFragment: frag})
+			row := patchHunk{ID: item.id, Old: patchRange{h.OldStart, h.OldCount}, New: patchRange{h.NewStart, h.NewCount}, Diff: text[from:to], patchFragment: frag}
+			if s.includeSymbols {
+				row.Symbols = item.symbols
+				if row.Symbols == nil {
+					row.Symbols = []string{}
+				}
+			}
+			f.Hunks = append(f.Hunks, row)
 			if to == len(text) {
 				p.ReturnedHunks++
 			}

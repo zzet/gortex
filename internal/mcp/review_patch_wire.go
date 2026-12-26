@@ -6,8 +6,42 @@ import (
 	"strconv"
 	"strings"
 
+	wire "github.com/gortexhq/gcx-go"
 	toon "github.com/toon-format/toon-go"
 )
+
+// A candidate window loses its optional IDs before it loses even one line.
+// This runs inside the pager, so fragments and full pages use the same rule.
+func (page patchPage) encodeWithinBudget(budget int, gcx, asTOON bool) ([]byte, error) {
+	if budget == 0 || page.Graph.Complete == nil {
+		return encodePatch(page, gcx, asTOON)
+	}
+	// One symbol can touch many hunks. Don't expand a very large repeated
+	// ID list in any encoder when even the raw IDs exceed the page budget.
+	remaining := budget
+	hasSymbols := false
+	for _, file := range page.Patch.Files {
+		for _, h := range file.Hunks {
+			hasSymbols = hasSymbols || h.Symbols != nil
+			for _, id := range h.Symbols {
+				remaining -= len(id)
+			}
+		}
+	}
+	if remaining >= 0 {
+		body, err := encodePatch(page, gcx, asTOON)
+		if err != nil || len(body) <= budget || !hasSymbols {
+			return body, err
+		}
+	}
+	for _, file := range page.Patch.Files {
+		for i := range file.Hunks {
+			file.Hunks[i].Symbols = nil
+		}
+	}
+	page.Graph.incomplete("annotations_omitted")
+	return encodePatch(page, gcx, asTOON)
+}
 
 // The pager fits the final encoding, not an estimate of the JSON shape.
 // Generic response trimmers must never move a committed cursor past lost rows.
@@ -47,6 +81,12 @@ func encodePatchGCX(page patchPage) ([]byte, error) {
 		"total_files", strconv.Itoa(p.TotalFiles), "returned_files", strconv.Itoa(p.ReturnedFiles),
 		"total_hunks", strconv.Itoa(p.TotalHunks), "returned_hunks", strconv.Itoa(p.ReturnedHunks),
 	}
+	if page.Graph.Complete != nil {
+		meta = append(meta, "graph_complete", strconv.FormatBool(*page.Graph.Complete))
+		if len(page.Graph.Reasons) > 0 {
+			meta = append(meta, "graph_reasons", strings.Join(page.Graph.Reasons, ","))
+		}
+	}
 	if page.UntrackedExcluded {
 		meta = append(meta, "untracked_excluded", "true")
 	}
@@ -79,6 +119,29 @@ func encodePatchGCX(page patchPage) ([]byte, error) {
 			}
 		}
 	}
+	if page.Graph.Complete == nil {
+		return buf.Bytes(), nil
+	}
+	// IDs can contain spaces and commas. Keep them out of GCX header tokens.
+	var symbols *wire.Encoder
+	for _, file := range p.Files {
+		for _, hunk := range file.Hunks {
+			for _, id := range hunk.Symbols {
+				if symbols == nil {
+					symbols = newGCX(&buf, "review_patch.symbols", []string{"hunk_id", "symbol", "json_quoted"})
+				}
+				quote := strings.Contains(id, "\r")
+				if err := symbols.WriteRow(hunk.ID, patchGCXText(id, quote), quote); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if symbols != nil {
+		if err := symbols.Close(); err != nil {
+			return nil, err
+		}
+	}
 	return buf.Bytes(), nil
 }
 
@@ -87,6 +150,9 @@ func writePatchHunk(buf *bytes.Buffer, fileIndex int, h patchHunk) error {
 		"old_start", strconv.Itoa(h.Old.Start), "old_count", strconv.Itoa(h.Old.Count),
 		"new_start", strconv.Itoa(h.New.Start), "new_count", strconv.Itoa(h.New.Count),
 		"ends_with_lf", strconv.FormatBool(strings.HasSuffix(h.Diff, "\n"))}
+	if h.Symbols != nil {
+		meta = append(meta, "symbol_count", strconv.Itoa(len(h.Symbols)))
+	}
 	offset := 0
 	if h.patchFragment != nil {
 		offset = h.Offset

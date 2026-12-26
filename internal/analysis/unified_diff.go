@@ -373,7 +373,7 @@ func parseUnifiedDiff(text string, patch *reviewPatchEntry) ([]UnifiedFileDiff, 
 			if err := patch.finishFile(&fd, text[patch.fileStart:lineStart]); err != nil {
 				return err
 			}
-			*patch = reviewPatchEntry{fileStart: lineStart, start: lineStart}
+			*patch = reviewPatchEntry{withSpans: patch.withSpans, fileStart: lineStart, start: lineStart}
 		}
 		if ok {
 			out = append(out, fd)
@@ -526,9 +526,8 @@ func parseUnifiedDiff(text string, patch *reviewPatchEntry) ([]UnifiedFileDiff, 
 				kind = ' '
 			}
 			if kind == ' ' || kind == '+' || kind == '-' {
-				// Only the graph projection consumes per-line records. The review
-				// reader needs counts and byte boundaries, even for very long hunks.
-				if patch == nil {
+				// Plain patch reads only need counts and byte boundaries.
+				if patch == nil || patch.withSpans {
 					record := UnifiedDiffLine{Kind: kind, Text: content}
 					if kind != '+' {
 						record.OldLine = oldLine
@@ -860,7 +859,7 @@ func finalizeUnifiedEntry(st *unifiedEntryBuilder, patch *reviewPatchEntry) (Uni
 		MalformedReason: st.malformedReason,
 		Hunks:           st.hunks,
 	}
-	if patch == nil {
+	if patch == nil || patch.withSpans && !fd.Malformed {
 		computeFileDiffSpans(&fd)
 	}
 	return fd, true

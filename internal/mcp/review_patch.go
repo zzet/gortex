@@ -23,17 +23,31 @@ func (s *Server) handleReviewPatch(ctx context.Context, req mcp.CallToolRequest)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	text, id, scope, err := s.reviewPatchSource(ctx, req)
+	capture, err := s.reviewPatchSource(ctx, req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	files, err := analysis.ParseReviewPatch(text)
+	includeSymbols := req.GetBool("include_symbols", false)
+	mapSymbols := includeSymbols || len(filters.Symbols) > 0
+	files, err := analysis.ParseReviewPatch(capture.text, mapSymbols)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	stream, err := filters.selectPatch(files, id, scope)
+	stream, err := filters.selectPatch(files, capture.id, capture.scope)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
+	}
+	stream.includeSymbols = includeSymbols
+	if mapSymbols {
+		if err := s.mapPatchSymbols(ctx, capture, &stream, filters.Symbols); err != nil {
+			return nil, err
+		}
+		if len(filters.Symbols) > 0 {
+			if len(stream.graph.Reasons) > 0 {
+				return patchSymbolRefusal(req, filters, stream.graph.Reasons), nil
+			}
+			stream.selectSymbols(filters.Symbols)
+		}
 	}
 	start, err := stream.resume(req)
 	if err != nil {
@@ -48,7 +62,7 @@ func (s *Server) handleReviewPatch(ctx context.Context, req mcp.CallToolRequest)
 		budget = max(1, budget-routedViewJSONReserve(ctx, asTOON))
 	}
 	body, err := stream.render(start, budget, func(page patchPage) ([]byte, error) {
-		return encodePatch(page, asGCX, asTOON)
+		return page.encodeWithinBudget(budget, asGCX, asTOON)
 	})
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -58,6 +72,7 @@ func (s *Server) handleReviewPatch(ctx context.Context, req mcp.CallToolRequest)
 
 type patchFilters struct {
 	Paths, ExcludePaths, HunkIDs []string
+	Symbols                      []string `json:"Symbols,omitempty"`
 }
 
 // Treat selectors as sets. Never silently discard a malformed selector: in
@@ -76,12 +91,18 @@ func parsePatchFilters(req mcp.CallToolRequest) (patchFilters, error) {
 	if filters.HunkIDs, err = parsePatchSelector(req, "hunk_ids"); err != nil {
 		return filters, err
 	}
+	if filters.Symbols, err = parsePatchSelector(req, "symbols"); err != nil {
+		return filters, err
+	}
+	if requestHasArg(req, "symbols") && len(filters.Symbols) == 0 {
+		return filters, errors.New("source.symbols requires at least one exact symbol ID; omit it for path-only selection")
+	}
 	return filters, nil
 }
 
 // parsePatchSelector returns the sorted, deduplicated strings of the array
-// argument name, or nil when it is absent or empty. Every selector but
-// hunk_ids holds repository-relative path patterns, which are validated.
+// argument name, or nil when it is absent or empty. Only path selectors
+// contain repository-relative glob patterns.
 func parsePatchSelector(req mcp.CallToolRequest, name string) ([]string, error) {
 	raw, ok := req.GetArguments()[name]
 	if !ok {
@@ -102,7 +123,7 @@ func parsePatchSelector(req mcp.CallToolRequest, name string) ([]string, error) 
 	default:
 		return nil, fmt.Errorf("%s must be an array of strings", name)
 	}
-	if name != "hunk_ids" {
+	if name == "paths" || name == "exclude_paths" {
 		if len(values) > 64 {
 			return nil, fmt.Errorf("%s accepts at most 64 patterns", name)
 		}
@@ -147,10 +168,11 @@ func (globs patchGlobs) matches(name string) bool {
 // Headers are stream items too: a file may have no hunks, or its metadata
 // alone may exceed the page budget. Indexes refer to the unfiltered input.
 type patchItem struct {
-	file  *analysis.UnifiedFileDiff
-	index int
-	hunk  *analysis.UnifiedHunk
-	id    string
+	file    *analysis.UnifiedFileDiff
+	index   int
+	hunk    *analysis.UnifiedHunk
+	id      string
+	symbols []string
 }
 
 func (item patchItem) text() string {
@@ -165,6 +187,8 @@ type patchStream struct {
 	fingerprint               [32]byte
 	items                     []patchItem
 	files, hunks, unavailable int
+	graph                     patchGraph
+	includeSymbols            bool
 }
 
 func (filters patchFilters) selectPatch(files []analysis.UnifiedFileDiff, id, scope string) (patchStream, error) {
