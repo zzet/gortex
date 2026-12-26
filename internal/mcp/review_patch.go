@@ -61,48 +61,65 @@ type patchFilters struct {
 }
 
 // Treat selectors as sets. Never silently discard a malformed selector: in
-// particular, dropping an exclusion would widen the returned patch.
+// particular, dropping an exclusion would widen the returned patch. Each
+// selector is read by its literal name so the argument lint can check it
+// against the tool's schema.
 func parsePatchFilters(req mcp.CallToolRequest) (patchFilters, error) {
 	var filters patchFilters
-	for name, dest := range map[string]*[]string{"paths": &filters.Paths, "exclude_paths": &filters.ExcludePaths, "hunk_ids": &filters.HunkIDs} {
-		raw, ok := req.GetArguments()[name]
-		if !ok {
-			continue
-		}
-		var values []string
-		switch v := raw.(type) {
-		case []string:
-			values = slices.Clone(v)
-		case []any:
-			for _, item := range v {
-				str, ok := item.(string)
-				if !ok {
-					return filters, fmt.Errorf("%s must contain strings", name)
-				}
-				values = append(values, str)
-			}
-		default:
-			return filters, fmt.Errorf("%s must be an array of strings", name)
-		}
-		if name != "hunk_ids" {
-			if len(values) > 64 {
-				return filters, fmt.Errorf("%s accepts at most 64 patterns", name)
-			}
-			for _, pattern := range values {
-				if len(pattern) > maxGlobBytes || strings.Count(pattern, "/") >= maxGlobSegments || !fs.ValidPath(pattern) || pattern == "." || strings.ContainsAny(pattern, "\\\x00") || (len(pattern) > 1 && pattern[1] == ':') {
-					return filters, fmt.Errorf("%s requires safe repository-relative path patterns", name)
-				}
-				if _, err := path.Match(pattern, ""); err != nil {
-					return filters, fmt.Errorf("invalid %s pattern: %w", name, err)
-				}
-			}
-		}
-		slices.Sort(values)
-		if len(values) > 0 {
-			*dest = slices.Compact(values)
-		}
+	var err error
+	if filters.Paths, err = parsePatchSelector(req, "paths"); err != nil {
+		return filters, err
+	}
+	if filters.ExcludePaths, err = parsePatchSelector(req, "exclude_paths"); err != nil {
+		return filters, err
+	}
+	if filters.HunkIDs, err = parsePatchSelector(req, "hunk_ids"); err != nil {
+		return filters, err
 	}
 	return filters, nil
+}
+
+// parsePatchSelector returns the sorted, deduplicated strings of the array
+// argument name, or nil when it is absent or empty. Every selector but
+// hunk_ids holds repository-relative path patterns, which are validated.
+func parsePatchSelector(req mcp.CallToolRequest, name string) ([]string, error) {
+	raw, ok := req.GetArguments()[name]
+	if !ok {
+		return nil, nil
+	}
+	var values []string
+	switch v := raw.(type) {
+	case []string:
+		values = slices.Clone(v)
+	case []any:
+		for _, item := range v {
+			str, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("%s must contain strings", name)
+			}
+			values = append(values, str)
+		}
+	default:
+		return nil, fmt.Errorf("%s must be an array of strings", name)
+	}
+	if name != "hunk_ids" {
+		if len(values) > 64 {
+			return nil, fmt.Errorf("%s accepts at most 64 patterns", name)
+		}
+		for _, pattern := range values {
+			if len(pattern) > maxGlobBytes || strings.Count(pattern, "/") >= maxGlobSegments || !fs.ValidPath(pattern) || pattern == "." || strings.ContainsAny(pattern, "\\\x00") || (len(pattern) > 1 && pattern[1] == ':') {
+				return nil, fmt.Errorf("%s requires safe repository-relative path patterns", name)
+			}
+			if _, err := path.Match(pattern, ""); err != nil {
+				return nil, fmt.Errorf("invalid %s pattern: %w", name, err)
+			}
+		}
+	}
+	if len(values) == 0 {
+		return nil, nil
+	}
+	slices.Sort(values)
+	return slices.Compact(values), nil
 }
 
 type patchGlobs []compiledGlob

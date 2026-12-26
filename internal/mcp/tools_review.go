@@ -84,6 +84,8 @@ func (s *Server) registerReviewTools() {
 			mcp.WithNumber("max_tokens", mcp.Description("Token budget per page.")),
 			mcp.WithString("format", mcp.Enum("json", "gcx", "toon"), mcp.Description("Output format.")),
 			mcp.WithNumber("max_bytes", mcp.Description("Byte budget per page.")),
+			// The access check shared with review_pack honours these.
+			withScopeParams("project", "ref", "workspace"),
 		),
 		s.handleReviewPatch,
 	)

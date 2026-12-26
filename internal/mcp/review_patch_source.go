@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -42,19 +43,28 @@ func parseReviewPatchSource(req mcp.CallToolRequest) (reviewPatchSelection, stri
 		if !ok || strings.TrimSpace(text) == "" {
 			return sel, "", errors.New("source.diff must be a nonblank unified diff string")
 		}
-		for _, key := range []string{"scope", "base", "base_ref", "head", "context_lines"} {
-			if _, present := args[key]; present {
-				return sel, "", fmt.Errorf("source.diff cannot be combined with %s", key)
-			}
+		// cmp.Or keeps the first refusal in this order. Each key is named
+		// at the call so the argument lint can check it against the schema.
+		if err := cmp.Or(
+			pastedDiffConflict(req, "scope"),
+			pastedDiffConflict(req, "base"),
+			pastedDiffConflict(req, "base_ref"),
+			pastedDiffConflict(req, "head"),
+			pastedDiffConflict(req, "context_lines"),
+		); err != nil {
+			return sel, "", err
 		}
 		sel.scope = "pasted"
 		return sel, text, nil
 	}
 
-	for _, key := range []string{"scope", "base", "base_ref", "head"} {
-		if _, present := args[key]; present && strings.TrimSpace(req.GetString(key, "")) == "" {
-			return sel, "", fmt.Errorf("%s must be a nonblank string", key)
-		}
+	if err := cmp.Or(
+		requireNonblankArg(req, "scope"),
+		requireNonblankArg(req, "base"),
+		requireNonblankArg(req, "base_ref"),
+		requireNonblankArg(req, "head"),
+	); err != nil {
+		return sel, "", err
 	}
 	requested := req.GetString("scope", "")
 	if requested != "" && !gitDiffScopes[requested] {
@@ -98,6 +108,24 @@ func parseReviewPatchSource(req mcp.CallToolRequest) (reviewPatchSelection, stri
 		}
 	}
 	return sel, "", nil
+}
+
+// pastedDiffConflict refuses the Git selector key when the caller supplied
+// it next to a pasted diff.
+func pastedDiffConflict(req mcp.CallToolRequest, key string) error {
+	if requestHasArg(req, key) {
+		return fmt.Errorf("source.diff cannot be combined with %s", key)
+	}
+	return nil
+}
+
+// requireNonblankArg refuses key when the caller supplied it as anything but
+// a nonblank string. An absent key is fine.
+func requireNonblankArg(req mcp.CallToolRequest, key string) error {
+	if requestHasArg(req, key) && strings.TrimSpace(req.GetString(key, "")) == "" {
+		return fmt.Errorf("%s must be a nonblank string", key)
+	}
+	return nil
 }
 
 func (s *Server) reviewPatchSource(ctx context.Context, req mcp.CallToolRequest) (text, changesetID, scope string, err error) {
