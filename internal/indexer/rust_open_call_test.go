@@ -181,9 +181,14 @@ func rustOpenCallCases() []rustOpenCallCase {
 // "while off", in the order of the file names. It returns what is on disk then.
 func saveRustSteps(t *testing.T, files map[string]string, steps []map[string]string, how string) (*startWorkspace, map[string]string) {
 	t.Helper()
-	now := maps.Clone(files)
-	w := newStartWorkspace(t, now, languages.NewRustExtractor())
+	w := newStartWorkspace(t, files, languages.NewRustExtractor())
 	markTestSymbolsAndEmitEdges(w.store) // a new index does it before it links these calls
+	return w, w.saveRustSteps(t, files, steps, how)
+}
+
+func (w *startWorkspace) saveRustSteps(t *testing.T, files map[string]string, steps []map[string]string, how string) map[string]string {
+	t.Helper()
+	now := maps.Clone(files)
 	for _, step := range steps {
 		maps.Copy(now, step)
 		maps.DeleteFunc(now, func(_, body string) bool { return body == "" })
@@ -215,7 +220,7 @@ func saveRustSteps(t *testing.T, files map[string]string, steps []map[string]str
 			}
 		}
 	}
-	return w, now
+	return now
 }
 
 // A Rust call with a path that is open because its function is not there is
