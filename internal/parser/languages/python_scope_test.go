@@ -142,6 +142,22 @@ func TestPyScope_DottedImportBindsThePackage(t *testing.T) {
 	}
 }
 
+func TestPyScope_AliasedModuleUnderBoundPackage(t *testing.T) {
+	got := pyCallTargets(t, `import xml.dom.minidom
+import xml.dom.pulldom as pd
+xml.dom.pulldom.parse("file")
+pd.parse("file")
+`)
+	const target = "unresolved::extern::xml.dom.pulldom::parse"
+	assert.Equal(t, map[int]string{3: target, 4: target}, got)
+
+	// Importing only the alias does not bind xml.
+	got = pyCallTargets(t, `import xml.dom.pulldom as pd
+xml.dom.pulldom.parse("file")
+`)
+	assert.Equal(t, map[int]string{2: "unresolved::*.parse"}, got)
+}
+
 // A name in one function says nothing about a class of the module in another.
 func TestPyScope_ClassOfTheFileIsNamedPerScope(t *testing.T) {
 	got := pyCallTargets(t, `class Pos:
