@@ -21,8 +21,11 @@ var cargoIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z_0-9-]*$`)
 
 type cargoTestManifest struct {
 	Package struct {
-		Name                         string
+		Name, Workspace              string
 		Autotests, Autobins, Autolib *bool
+	}
+	Workspace *struct {
+		Dependencies map[string]any
 	}
 	Test []cargoTarget
 	Bin  []cargoTarget
@@ -48,11 +51,57 @@ func (m *cargoTestManifest) library() (cargoTarget, bool) {
 	return lib, true
 }
 
-func (m *cargoTestManifest) dependsOn(dir, target, name string) bool {
+// Only an explicit workspace = true inherits a dependency. Its path is
+// relative to the workspace manifest, not to the consuming package.
+func (s *rustTestSearch) workspaceDependency(dir, key string) (string, map[string]any) {
+	workspace := s.manifests[dir].Package.Workspace
+	if workspace != "" {
+		dir = path.Join(dir, workspace)
+		if path.IsAbs(workspace) || strings.ContainsAny(workspace, `\:`) || !fs.ValidPath(dir) {
+			return "", nil
+		}
+	}
+	for ; ; dir = path.Dir(dir) {
+		m, exists := s.manifest(dir)
+		if m != nil && m.Workspace != nil {
+			dep, _ := m.Workspace.Dependencies[key].(map[string]any)
+			return dir, dep
+		}
+		if dir == "." || workspace != "" || exists && m == nil {
+			return "", nil
+		}
+	}
+}
+
+func (s *rustTestSearch) dependsOn(dir, target, selector, libName string) bool {
+	m, pkg := s.manifests[dir], s.manifests[target].Package.Name
 	for _, deps := range []map[string]any{m.Dependencies, m.DevDependencies} {
-		dep, _ := deps[name].(map[string]any)
-		if rel, _ := dep["path"].(string); rel != "" && !path.IsAbs(rel) && path.Join(dir, rel) == target {
-			return true
+		for key, value := range deps {
+			dep, ok := value.(map[string]any)
+			if !ok {
+				continue // a registry version, not a local dependency
+			}
+			// With package = "...", the dependency key, not the library
+			// target's name, is the crate name visible to the caller.
+			direct := key == pkg && selector == libName
+			alias := strings.ReplaceAll(key, "-", "_") == selector
+			if !direct && !alias {
+				continue
+			}
+			base := dir
+			if dep["workspace"] == true {
+				base, dep = s.workspaceDependency(dir, key)
+			}
+			if name, renamed := dep["package"]; renamed {
+				if !alias || name != pkg {
+					continue
+				}
+			} else if !direct {
+				continue
+			}
+			if rel, _ := dep["path"].(string); rel != "" && !path.IsAbs(rel) && path.Join(base, rel) == target {
+				return true
+			}
 		}
 	}
 	return false

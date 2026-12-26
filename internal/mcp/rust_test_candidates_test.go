@@ -345,23 +345,69 @@ fn setup() { crate::util::prepare(); }
 	require.NotContains(t, env.StopCondition, "run the covering tests in:")
 }
 
-func TestRustCargoWorkspaceDependency(t *testing.T) {
-	const seed = "support/src/lib.rs::prepare"
+func TestRustCargoImportedModuleCalls(t *testing.T) {
 	s, dir := rustCargoFixture(t, map[string]string{
-		"Cargo.toml":            "[workspace]\nmembers=['checks','support','other']\n",
-		"support/Cargo.toml":    "[package]\nname='support-kit'\n",
-		"support/src/lib.rs":    "pub fn prepare() {}",
-		"checks/Cargo.toml":     "[package]\nname='checks'\n[dev-dependencies]\nsupport-kit={path='../support'}\n",
-		"checks/tests/smoke.rs": "#[test] fn loads() { support_kit::prepare(); }",
-		"other/Cargo.toml":      "[package]\nname='other'\n",
-		"other/tests/smoke.rs":  "#[test] fn unrelated() { support_kit::prepare(); }",
+		"Cargo.toml":  "[package]\nname='planner'\n",
+		"src/util.rs": "pub fn helper() {}",
+		"src/lib.rs": `mod util;
+#[cfg(test)] mod tests {
+    use super::*;
+    #[test] fn from_parent() { util::helper(); }
+}
+#[cfg(test)] mod explicit {
+    use crate::util;
+    #[test] fn from_crate() { util::helper(); }
+}
+#[cfg(test)] mod sibling {
+    #[test] fn no_import() { util::helper(); }
+}
+#[cfg(test)] mod shadowed {
+    use super::*;
+    mod util {}
+    #[test] fn wrong_module() { util::helper(); }
+}`,
 	})
 	resolver.ResolveRustScopeCalls(s.graph)
-	got := s.testTargetsFor(t.Context(), []string{seed}, 1)
-	require.Equal(t, []testTarget{{File: "checks/tests/smoke.rs", Functions: []string{"loads"}}}, got.targets)
-	manifest, ok := textsafe.ShellQuote(filepath.Join(dir, "checks", "Cargo.toml"))
+	got := s.testTargetsFor(t.Context(), []string{"src/util.rs::helper"}, 1)
+	require.Equal(t, []testTarget{{File: "src/lib.rs", Functions: []string{"from_crate", "from_parent"}}}, got.targets)
+	manifest, ok := textsafe.ShellQuote(filepath.Join(dir, "Cargo.toml"))
 	require.True(t, ok)
-	require.Equal(t, []string{"cargo test --manifest-path " + manifest + " -p checks --test smoke -- --exact loads"}, got.runCommands)
+	base := "cargo test --manifest-path " + manifest + " -p planner --lib -- --exact "
+	require.Equal(t, []string{base + "explicit::from_crate", base + "tests::from_parent"}, got.runCommands)
+}
+
+func TestRustCargoWorkspaceDependency(t *testing.T) {
+	const seed = "support/src/lib.rs::prepare"
+	for _, tc := range []struct{ name, dependency, selector, wrong string }{
+		{"direct", "support-kit={path='../support'}", "support_kit", "kit"},
+		{"inherited", "support-kit={workspace=true}", "support_kit", "kit"},
+		{"renamed", "kit={package='support-kit',path='../support'}", "kit", "support_kit"},
+		{"inherited rename", "kit.workspace=true", "kit", "support_kit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir := rustCargoFixture(t, map[string]string{
+				"Cargo.toml": `[workspace]
+members=['checks','support','other']
+[workspace.dependencies]
+support-kit={path='support'}
+kit={package='support-kit',path='support'}
+`,
+				"support/Cargo.toml": "[package]\nname='support-kit'\n",
+				"support/src/lib.rs": "pub fn prepare() {}",
+				"checks/Cargo.toml":  "[package]\nname='checks'\n[dev-dependencies]\n" + tc.dependency + "\n",
+				"checks/tests/smoke.rs": fmt.Sprintf(`#[test] fn loads() { %s::prepare(); }
+#[test] fn wrong_name() { %s::prepare(); }`, tc.selector, tc.wrong),
+				"other/Cargo.toml":     "[package]\nname='other'\n",
+				"other/tests/smoke.rs": "#[test] fn unrelated() { support_kit::prepare(); }",
+			})
+			resolver.ResolveRustScopeCalls(s.graph)
+			got := s.testTargetsFor(t.Context(), []string{seed}, 1)
+			require.Equal(t, []testTarget{{File: "checks/tests/smoke.rs", Functions: []string{"loads"}}}, got.targets)
+			manifest, ok := textsafe.ShellQuote(filepath.Join(dir, "checks", "Cargo.toml"))
+			require.True(t, ok)
+			require.Equal(t, []string{"cargo test --manifest-path " + manifest + " -p checks --test smoke -- --exact loads"}, got.runCommands)
+		})
+	}
 }
 
 func TestRustCargoCrossRepoCallers(t *testing.T) {

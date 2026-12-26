@@ -116,11 +116,66 @@ type rustTestMount struct {
 	file, module string
 }
 
+type rustTestFile struct {
+	root    bool
+	mounts  []rustTestMount
+	imports map[string]string // inline scope + local name -> anchored use path
+}
+
+// Import edges are file-wide. Keep the lexical scope from the same parse
+// that discovers mounts; a sibling module's use cannot justify a call.
+func (f *rustTestFile) binding(n *sitter.Node, src []byte, scope string) {
+	var name, target string
+	switch n.Type() {
+	case "mod_item":
+		name = rustField(n, "name", src)
+		target = "self::" + name // a local module shadows a glob
+	case "struct_item", "enum_item", "type_item", "trait_item", "union_item":
+		name = rustField(n, "name", src)
+	case "use_declaration":
+		arg := n.ChildByFieldName("argument")
+		if arg == nil {
+			return
+		}
+		switch arg.Type() {
+		case "scoped_identifier":
+			name, target = rustField(arg, "name", src), arg.Content(src)
+		case "use_as_clause":
+			name, target = rustField(arg, "alias", src), rustField(arg, "path", src)
+		case "identifier":
+			name = arg.Content(src)
+			target = name
+		default:
+			// An additional glob or group could supply the same name.
+			name = "*"
+			if arg.Content(src) == "super::*" {
+				target = "super"
+			}
+		}
+		rustPrecedingAttrs(n, src, func(attr string) {
+			if attr != "#[cfg(test)]" {
+				target = ""
+			}
+		})
+	default:
+		return
+	}
+	if f.imports == nil {
+		f.imports = make(map[string]string)
+	}
+	key := scope + name
+	if old, exists := f.imports[key]; exists && old != target {
+		target = "" // conditional or conflicting bindings are not proof
+	}
+	f.imports[key] = target
+}
+
 // Record only declarations that a libtest build can follow. An inline
 // module contributes a directory; #[path] on an external mod is relative
 // to the declaring file (or the inline module's directory).
-func (s *rustTestSearch) testModules(body *sitter.Node, src []byte, dir, pathDir, scope string, mounts *[]rustTestMount) {
+func (s *rustTestSearch) testModules(body *sitter.Node, src []byte, dir, pathDir, scope string, file *rustTestFile) {
 	for n := range body.NamedChildren() {
+		file.binding(n, src, scope)
 		if n.Type() != "mod_item" {
 			continue
 		}
@@ -149,7 +204,7 @@ func (s *rustTestSearch) testModules(body *sitter.Node, src []byte, dir, pathDir
 		}
 		module := scope + name + "::"
 		if inner := n.ChildByFieldName("body"); inner != nil {
-			s.testModules(inner, src, child, child, module, mounts)
+			s.testModules(inner, src, child, child, module, file)
 			continue
 		}
 		if override != "" && !s.regular(child) {
@@ -166,43 +221,41 @@ func (s *rustTestSearch) testModules(body *sitter.Node, src []byte, dir, pathDir
 				child = nested
 			}
 		}
-		*mounts = append(*mounts, rustTestMount{child, module})
+		file.mounts = append(file.mounts, rustTestMount{child, module})
 	}
 }
 
-func (s *rustTestSearch) readTestModules(file string, root bool) []rustTestMount {
+func (s *rustTestSearch) readTestModules(file string, root bool) rustTestFile {
+	parsed := rustTestFile{root: root}
 	src, err := s.read(file)
 	if err != nil {
-		return nil
+		return parsed
 	}
 	tree, err := parser.ParseFile(src, rust.GetLanguage())
 	if err != nil {
-		return nil
+		return parsed
 	}
 	defer tree.Close()
 	dir := path.Dir(file)
 	if !root && path.Base(file) != "mod.rs" {
 		dir = strings.TrimSuffix(file, ".rs")
 	}
-	var mounts []rustTestMount
-	s.testModules(tree.RootNode(), src, dir, path.Dir(file), "", &mounts)
-	return mounts
+	s.testModules(tree.RootNode(), src, dir, path.Dir(file), "", &parsed)
+	return parsed
 }
 
-func (s *rustTestSearch) moduleTree(root string, cache map[string][]rustTestMount) map[string][]string {
+func (s *rustTestSearch) moduleTree(root string, cache map[string]rustTestFile) map[string][]string {
 	modules := make(map[string][]string)
 	queue := []rustTestMount{{file: root}}
 	for i := 0; i < len(queue) && i < maxRustTestReads; i++ {
 		at := queue[i]
 		modules[at.file] = append(modules[at.file], at.module)
-		children, ok := cache[at.file]
-		if i == 0 {
-			children = s.readTestModules(at.file, true)
-		} else if !ok {
-			children = s.readTestModules(at.file, false)
-			cache[at.file] = children
+		file, ok := cache[at.file]
+		if !ok || file.root != (i == 0) {
+			file = s.readTestModules(at.file, i == 0)
+			cache[at.file] = file
 		}
-		for _, child := range children {
+		for _, child := range file.mounts {
 			if len(queue) == maxRustTestReads {
 				break
 			}
@@ -219,7 +272,7 @@ type rustTestTarget struct {
 	prefix, dir, root string
 	modules           map[string][]string
 	libraries         map[string]map[string][]string
-	cache             map[string][]rustTestMount
+	cache             map[string]rustTestFile
 }
 
 func rustTestModule(mount string, fn *graph.Node) string {
@@ -233,16 +286,33 @@ func (t *rustTestTarget) matches(from, to *graph.Node, p string, test *graph.Nod
 	if from.RepoPrefix != t.prefix || to.Kind != graph.KindFunction {
 		return false
 	}
+	caller := repoLocalVerificationPath(from.FilePath, t.prefix, true)
 	if from.ID != test.ID {
-		mounts := t.modules[repoLocalVerificationPath(from.FilePath, t.prefix, true)]
+		mounts := t.modules[caller]
 		if len(mounts) != 1 {
 			return false
 		}
 		module = mounts[0]
 	}
-	module = rustTestModule(module, from)
+	scope := rustTestModule("", from)
+	module += scope
 	file := repoLocalVerificationPath(to.FilePath, t.prefix, true)
 	head, tail, _ := strings.Cut(p, "::")
+	if head != "crate" && head != "self" && head != "super" {
+		imports := t.cache[caller].imports
+		if binding, ok := imports[scope+head]; ok {
+			if binding == "" {
+				return false
+			}
+			p = binding + "::" + tail
+			head, tail, _ = strings.Cut(p, "::")
+			if head != "crate" && head != "self" && head != "super" && len(t.modules[file]) != 0 {
+				return false // unanchored imports need separate proof
+			}
+		} else if len(t.modules[file]) != 0 && imports[scope+"*"] == "super" {
+			head, p = "super", "super::"+p
+		}
+	}
 	switch head {
 	case "crate":
 		module, p = "", tail
@@ -282,7 +352,14 @@ func (t *rustTestTarget) libraryCall(file, name, item string, to *graph.Node) bo
 	}
 	m := t.search.manifests[dir]
 	lib, ok := m.library()
-	if !ok || lib.Name != name || dir != t.dir && !t.search.manifests[t.dir].dependsOn(t.dir, dir, m.Package.Name) {
+	if !ok {
+		return false
+	}
+	if dir == t.dir {
+		if lib.Name != name {
+			return false
+		}
+	} else if !t.search.dependsOn(t.dir, dir, name, lib.Name) {
 		return false
 	}
 	root := path.Join(dir, lib.Path)
@@ -319,7 +396,7 @@ func (s *rustTestSearch) linkCargoTests(dir string, tests []*rustTestCase, links
 	}
 	target := rustTestTarget{
 		search: s, prefix: prefix, dir: dir,
-		libraries: make(map[string]map[string][]string), cache: make(map[string][]rustTestMount),
+		libraries: make(map[string]map[string][]string), cache: make(map[string]rustTestFile),
 	}
 	for _, root := range s.cargoRoots(dir, integration, unit) {
 		if s.ctx.Err() != nil || !s.regular(root.file) {
