@@ -335,7 +335,7 @@ func TestRunnerRealFullVersusAffectedExecutionAndCoverage(t *testing.T) {
 			}
 			// Every target gives the CLI and bench packages a separate budget.
 			splitJob := row.Partition == "rest-cli-bench"
-			for _, owned := range []string{"rest example.org/fixture/cmd/gortex TestCLIFixture", "rest example.org/fixture/bench/load TestBenchFixture"} {
+			for _, owned := range []string{"gortex:1/1 TestCLIFixture", "load:1/1 TestBenchFixture"} {
 				if _, ran := report.Durations[owned]; ran != splitJob {
 					t.Fatalf("%s %s: %s has the wrong owner: %v", manifest.Mode, row.Partition, owned, report.Durations)
 				}
@@ -426,7 +426,7 @@ func TestAdapterCount(t *testing.T) {
 		Windows: runtime.GOOS == "windows", Race: runtime.GOOS == "linux", Workers: 2, Env: fixtureEnv(), Output: io.Discard,
 	})
 	if !errors.Is(err, ErrTestsFailed) || !slices.ContainsFunc(report.Failures, func(e Evidence) bool {
-		return strings.Contains(e.Title, "cmd/gortex TestAdapterCount") && strings.Contains(e.Output, "incorrect adapter count")
+		return strings.Contains(e.Title, "gortex:1/1 TestAdapterCount") && strings.Contains(e.Output, "incorrect adapter count")
 	}) {
 		t.Fatalf("lost the CLI documentation failure: %v, evidence: %+v", err, report.Failures)
 	}
@@ -922,14 +922,75 @@ func TestRunnerFileShardsRunEachCompiledTestOnce(t *testing.T) {
 
 func TestSplitBatchedRunsSlowRestPackagesAsBatches(t *testing.T) {
 	const module = "example.com/m"
-	rest, batched := splitBatched([]string{module + "/a", module + "/internal/semantic/tstypes", module + "/internal/semantic/tstypes/sub", module + "/z"}, module)
+	rest, batched := splitBatched([]string{module + "/a", module + "/internal/semantic/tstypes", module + "/internal/semantic/tstypes/sub", module + "/z"}, restBatched, module)
 	if !slices.Equal(rest, []string{module + "/a", module + "/internal/semantic/tstypes/sub", module + "/z"}) {
 		t.Fatalf("rest = %v", rest)
 	}
 	if !slices.Equal(batched, []string{module + "/internal/semantic/tstypes"}) {
 		t.Fatalf("batched = %v", batched)
 	}
-	if rest, batched := splitBatched([]string{module + "/a"}, module); len(batched) != 0 || len(rest) != 1 {
+	if rest, batched := splitBatched([]string{module + "/a"}, restBatched, module); len(batched) != 0 || len(rest) != 1 {
 		t.Fatalf("no batched package expected: rest=%v batched=%v", rest, batched)
+	}
+}
+
+// The CLI and the load client each held one of the job's CPUs for nearly all of
+// its time. They run in batches, each in its own process and worker home.
+func TestCLIBenchJobSplitsItsTwoSlowPackagesAcrossTheWorkers(t *testing.T) {
+	const module = "example.com/m"
+	small, batched := splitBatched([]string{module + "/bench/load", module + "/bench/perf", module + "/cmd/gortex", module + "/cmd/gortex/sub"}, cliBenchBatched, module)
+	if !slices.Equal(small, []string{module + "/bench/perf", module + "/cmd/gortex/sub"}) {
+		t.Fatalf("small = %v", small)
+	}
+	if !slices.Equal(batched, []string{module + "/bench/load", module + "/cmd/gortex"}) {
+		t.Fatalf("batched = %v", batched)
+	}
+}
+
+// The retry tests of the CLI package fail beside other test processes, so they
+// run once, in the last batch, after every other batch has finished.
+func TestRunnerRunsTheCLIRetryTestsAlone(t *testing.T) {
+	census := []string{"TestA", "TestB", "TestC", "TestD", "TestFailedRepoRetryOne", "TestFailedRepoRetryTwo"}
+	j, _ := fakeJob(t, nil)
+	var mu sync.Mutex
+	running, seen := 0, map[string]int{}
+	j.runOverride = func(args []string, _ int, _, _ string) (processResult, error) {
+		if slices.Contains(args, "-c") {
+			return processResult{0, ""}, nil
+		}
+		if slices.Contains(args, "-test.list") {
+			return processResult{0, strings.Join(census, "\n") + "\n"}, nil
+		}
+		re := regexp.MustCompile(args[slices.Index(args, "-test.run")+1])
+		mu.Lock()
+		running++
+		var out strings.Builder
+		for _, name := range census {
+			if !re.MatchString(name) {
+				continue
+			}
+			seen[name]++
+			if strings.HasPrefix(name, "TestFailedRepoRetry") && (running != 1 || seen["TestA"]+seen["TestB"]+seen["TestC"]+seen["TestD"] != 4) {
+				t.Errorf("%s ran beside or before other tests: %d running, %v", name, running, seen)
+			}
+			fmt.Fprintf(&out, "--- PASS: %s (0.01s)\n", name)
+		}
+		mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		mu.Lock()
+		running--
+		mu.Unlock()
+		return processResult{0, out.String()}, nil
+	}
+	if err := j.runPackage("gortex", "example.org/gortex/cmd/gortex", Partition{Group: "gortex", Count: 1}, t.TempDir(), false, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range census {
+		if seen[name] != 1 {
+			t.Errorf("%s ran %d times", name, seen[name])
+		}
+	}
+	if len(j.failures) != 0 {
+		t.Fatal(j.failures)
 	}
 }

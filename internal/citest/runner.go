@@ -460,6 +460,10 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 	return nil
 }
 
+// aloneTests names, by group, tests that fail when other test processes share
+// the runner's CPUs. They run in one last batch with nothing beside it.
+var aloneTests = map[string]*regexp.Regexp{"gortex": regexp.MustCompile(`^TestFailedRepoRetry`)}
+
 // runShard builds and runs part's shard: its file shard when layout has
 // them, otherwise its share of the tests by name.
 func (j *job) runShard(group, pkg string, part Partition, dir string, race bool, selectNames *regexp.Regexp, layout fileShards) error {
@@ -532,9 +536,24 @@ func (j *job) runShard(group, pkg string, part Partition, dir string, race bool,
 		shard, count = 0, 1
 		files = fmt.Sprintf("; file shard, %d untagged test files in every shard", layout.untagged)
 	}
+	alone := []string{}
+	if only := aloneTests[group]; only != nil && count == 1 {
+		names = slices.DeleteFunc(names, func(test string) bool {
+			if only.MatchString(test) {
+				alone = append(alone, test)
+				return true
+			}
+			return false
+		})
+	}
 	batches, err := planBatches(names, shard, count, 8*j.workers, weights)
 	if err != nil {
 		return err
+	}
+	beside := len(batches)
+	if len(alone) > 0 {
+		batches = append(batches, alone)
+		files += fmt.Sprintf("; the last batch, %d tests, runs alone", len(alone))
 	}
 	label := fmt.Sprintf("%s%s:%d/%d", group, suffix, part.Shard+1, part.Count)
 	total, measured, unknown := 0, int64(0), 0
@@ -563,21 +582,27 @@ func (j *job) runShard(group, pkg string, part Partition, dir string, race bool,
 	retries := make([]*retryBatch, len(batches))
 	errs := make([]error, len(batches))
 	indices := make(chan int)
+	run := func(index, slot int) {
+		retries[index], errs[index] = j.runBatch(label, binary, dir, batches[index], slot, fmt.Sprintf("%s%s-%d", group, suffix, first+index))
+	}
 	var workers sync.WaitGroup
 	for slot := 0; slot < j.workers; slot++ {
 		workers.Add(1)
 		go func(slot int) {
 			defer workers.Done()
 			for index := range indices {
-				retries[index], errs[index] = j.runBatch(label, binary, dir, batches[index], slot, fmt.Sprintf("%s%s-%d", group, suffix, first+index))
+				run(index, slot)
 			}
 		}(slot)
 	}
-	for index := range batches {
+	for index := range beside {
 		indices <- index
 	}
 	close(indices)
 	workers.Wait()
+	for index := beside; index < len(batches); index++ {
+		run(index, 0)
+	}
 	for _, err := range errs {
 		if err != nil {
 			return err
@@ -651,17 +676,39 @@ func eventEvidence(events testEvents, pkg, raw string) string {
 // across the workers like the large packages.
 var restBatched = []string{"/internal/semantic/tstypes"}
 
-// splitBatched separates the restBatched packages from the others, keeping
+// cliBenchBatched are the packages of the CLI-and-bench job that take nearly
+// all of its time, each in one serial test process. They run in batches across
+// the workers too. Every batch is a process of its own, with the home and temp
+// directories of its worker, so the CLI's TestMain still guards an ambient home
+// that nothing else writes to while it runs.
+var cliBenchBatched = []string{"/bench/load", cliPackageSuffix}
+
+// splitBatched separates the packages named in batch from the others, keeping
 // the order of each.
-func splitBatched(packages []string, module string) (rest, batched []string) {
+func splitBatched(packages, batch []string, module string) (rest, batched []string) {
 	for _, pkg := range packages {
-		if slices.ContainsFunc(restBatched, func(suffix string) bool { return pkg == module+suffix }) {
+		if slices.ContainsFunc(batch, func(suffix string) bool { return pkg == module+suffix }) {
 			batched = append(batched, pkg)
 		} else {
 			rest = append(rest, pkg)
 		}
 	}
 	return rest, batched
+}
+
+// runBatched runs each package on its own, split into batches across the workers.
+func (j *job) runBatched(ctx context.Context, planner *Planner, packages []string) error {
+	for _, pkg := range packages {
+		dir, err := planner.exec(ctx, planner.Env, "go", "list", "-f", "{{.Dir}}", pkg)
+		if err != nil {
+			return err
+		}
+		name := path.Base(pkg)
+		if err := j.runPackage(name, pkg, Partition{Group: name, Count: 1}, dir, j.race, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (j *job) runRest(packages []string) error {
@@ -903,22 +950,15 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 	j.printf("partition %s: race=%t workers=%d scratch=%s\n", opts.Partition, opts.Race, opts.Workers, j.scratch)
 	for _, part := range parts {
 		if part.Group == "rest" {
-			rest, batched := splitBatched(filter.restPackages(packages, large, selected, split), module)
+			rest, batched := splitBatched(filter.restPackages(packages, large, selected, split), restBatched, module)
 			j.printSkipped(filter, packages, selected, func(pkg string) bool { return !split || !restCLIBenchOwns(module, pkg) })
 			if len(rest) > 0 {
 				if err := j.runRest(rest); err != nil {
 					return report, err
 				}
 			}
-			for _, pkg := range batched {
-				dir, err := planner.exec(ctx, planner.Env, "go", "list", "-f", "{{.Dir}}", pkg)
-				if err != nil {
-					return report, err
-				}
-				name := path.Base(pkg)
-				if err := j.runPackage(name, pkg, Partition{Group: name, Count: 1}, dir, opts.Race, nil); err != nil {
-					return report, err
-				}
+			if err := j.runBatched(ctx, planner, batched); err != nil {
+				return report, err
 			}
 		} else if part.Group == restCLIBenchPartition {
 			owned := filter.cliBenchPackages(packages, selected)
@@ -926,9 +966,13 @@ func RunPartition(ctx context.Context, opts RunOptions) (report Report, err erro
 			if len(owned) == 0 {
 				return report, fmt.Errorf("selected job has none of its CLI or bench packages")
 			}
-			// runRest runs the bench packages first, then the CLI in its own
-			// guarded namespace, both against this job's own budget.
-			if err := j.runRest(owned); err != nil {
+			small, batched := splitBatched(owned, cliBenchBatched, module)
+			if len(small) > 0 {
+				if err := j.runRest(small); err != nil {
+					return report, err
+				}
+			}
+			if err := j.runBatched(ctx, planner, batched); err != nil {
 				return report, err
 			}
 		} else if part.Group == darwinRacePartition {
