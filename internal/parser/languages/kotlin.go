@@ -351,6 +351,8 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				edge.Meta = map[string]any{"receiver_type": c.receiver}
 			case strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "("):
 				stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, env, result))
+			case isKotlinTypeName(c.receiver) && !strings.Contains(c.receiver, "["):
+				edge.Meta = map[string]any{"receiver_name": c.receiver}
 			}
 		} else if !c.isMember {
 			if recv := scope.implicitReceiver(c.name, at, funcOwners); recv != "" {
