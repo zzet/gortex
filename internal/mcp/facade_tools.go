@@ -3333,7 +3333,11 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, detail string) map[s
 		} else if summary := AnalyzeKindDescription(spec.Operation); spec.Legacy == "analyze" && summary != "" {
 			out["summary"] = summary
 		} else {
-			out["summary"] = firstSentence(legacy.tool.Description)
+			summary := firstSentence(legacy.tool.Description)
+			if spec.Legacy == "detect_changes" {
+				summary += " For post-edit symbols, use " + detectWaitOptions + "."
+			}
+			out["summary"] = summary
 		}
 		if detail == "schema" || detail == capabilityFullSchema {
 			var inputSchema map[string]any

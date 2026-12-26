@@ -388,6 +388,13 @@ comparison base (default `main`) and selects `compare` when you omit the
 scope; with `unstaged`, `staged` or `all` it is an error. Use `options.repo`
 to select a repository.
 
+When post-edit checks need symbol IDs, set `options.require_fresh:true`,
+`options.freshness_scope:"relations"` and `options.wait_deadline` to a future
+RFC3339 timestamp on the first `detect` call. Keep `options.answer_deadline`
+later if supplied. For a file list alone, omit the wait. An incomplete result
+with `graph_status:pending` on an automatic worktree or `graph_freshness:pending`
+on the primary does not mean no symbols changed.
+
 Ask for the impact of one known symbol with the same selector shape used by
 `read` and `relations`:
 

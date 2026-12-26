@@ -288,6 +288,12 @@ func TestSyncGlobalSkillsReconcilesCommandsWhenSkillWriteFails(t *testing.T) {
 }
 
 func TestInstallMigratesPriorRoutingPolicyAndPreservesUserEdits(t *testing.T) {
+	for _, version := range []string{"v2", "v3"} {
+		t.Run(version, func(t *testing.T) { testInstallPriorRoutingPolicy(t, version) })
+	}
+}
+
+func testInstallPriorRoutingPolicy(t *testing.T, version string) {
 	home := t.TempDir()
 	root := filepath.Join(home, ".claude")
 	t.Setenv("CLAUDE_CONFIG_DIR", root)
@@ -299,7 +305,10 @@ func TestInstallMigratesPriorRoutingPolicyAndPreservesUserEdits(t *testing.T) {
 	for _, suffix := range []string{"", "custom edit"} {
 		want := map[string]string{}
 		for name, body := range current {
-			prior := strings.Replace(body, "Inactive ref/commit views have no working-copy LSP or edits. Exact `git_ref`: bounded literal `search.text`.", "Inactive ref/commit views are immutable source/structure: no working-copy LSP, `search.text`, or edits.", 1)
+			prior := strings.Replace(body, " or `change.detect` for IDs", "", 1)
+			if version == "v2" {
+				prior = strings.Replace(prior, "Inactive ref/commit views have no working-copy LSP or edits. Exact `git_ref`: bounded literal `search.text`.", "Inactive ref/commit views are immutable source/structure: no working-copy LSP, `search.text`, or edits.", 1)
+			}
 			if prior == body {
 				t.Fatalf("%s has no current routing policy", name)
 			}
