@@ -51,7 +51,7 @@ func TestDetectPublicationSelectsThePublishedWorktree(t *testing.T) {
 			})
 			payload := lifecycleResultPayload(t, result)
 			require.Equal(t, "fresh", payload["publication_status"])
-			require.Equal(t, f.worktree, payload["repo_root"])
+			require.Equal(t, filepath.ToSlash(f.worktree), payload["repo_root"])
 			require.Contains(t, payload["changed_files"], "edit.go")
 			require.Equal(t, "edit.go", payload["target_file"])
 			require.Contains(t, payload["impact_seed_ids"], "repo/edit.go::LifecycleBlocked")
