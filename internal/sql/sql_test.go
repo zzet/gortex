@@ -154,6 +154,17 @@ func TestJoinAfterQuotedName(t *testing.T) {
 	}
 }
 
+func TestApostropheInCommentHidesNothing(t *testing.T) {
+	for _, q := range []string{
+		"SELECT id -- it's all\nFROM users WHERE name = 'a'",
+		"SELECT id /* it's all */ FROM users WHERE name = 'a'",
+	} {
+		if refs := ExtractTables(q); len(refs) != 1 || refs[0].Table != "users" {
+			t.Errorf("ExtractTables(%q) = %+v", q, refs)
+		}
+	}
+}
+
 // A quoted part may hold more than a bare name can.
 func TestQuotedNameWithOtherCharacters(t *testing.T) {
 	for _, c := range []struct{ name, schema, table string }{

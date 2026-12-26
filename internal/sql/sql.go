@@ -84,11 +84,15 @@ func canonicalOp(clauseHead string) string {
 // Hide keywords inside quotes from the clause matchers. Preserve byte
 // offsets so captures can be read from the original query. Leave delimiters,
 // doubled quotes and placeholder characters for tableName to validate.
-var quotedSpan = regexp.MustCompile(`'(?:[^']|'')*'|"(?:[^"]|"")*"|\x60(?:[^\x60]|\x60\x60)*\x60|\[(?:[^\]]|\]\])*\]`)
+// Comments are matched only so that an apostrophe in one opens no span.
+var quotedSpan = regexp.MustCompile(`--[^\n]*|/\*(?s:.*?)\*/|'(?:[^']|'')*'|"(?:[^"]|"")*"|\x60(?:[^\x60]|\x60\x60)*\x60|\[(?:[^\]]|\]\])*\]`)
 
 func maskQuotedKeywords(query string) string {
 	var masked []byte
 	for _, span := range quotedSpan.FindAllStringIndex(query, -1) {
+		if c := query[span[0]]; c == '-' || c == '/' {
+			continue // comments are read as before
+		}
 		if masked == nil {
 			masked = []byte(query)
 		}
