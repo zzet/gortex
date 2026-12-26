@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -114,6 +115,34 @@ func TestMergeJSON_DryRunNeverWritesBackup(t *testing.T) {
 	}
 	if _, err := os.Stat(mal2 + ".bak"); err != nil {
 		t.Errorf("a real merge over a malformed file should keep a .bak: %v", err)
+	}
+}
+
+// TestMergeJSON_FailedBackupKeepsMalformedFile: the only copy of a malformed
+// config must survive when its backup cannot be written (#3105).
+func TestMergeJSON_FailedBackupKeepsMalformedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mcp.json")
+	original := []byte(`{"mcpServers": {"mine": {"command": "my-server"}},}`)
+	if err := os.WriteFile(path, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A directory in the backup's place makes the backup write fail.
+	if err := os.Mkdir(path+".bak", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	add := func(root map[string]any, _ bool) (bool, error) {
+		return UpsertMCPServer(root, "gortex", DefaultGortexMCPEntry(), ApplyOpts{}), nil
+	}
+
+	var logs bytes.Buffer
+	if _, err := MergeJSON(&logs, path, add, ApplyOpts{}); err == nil {
+		t.Error("a failed backup must be returned as an error")
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+		t.Errorf("the malformed file must be left alone, got %q (err=%v)", got, err)
+	}
+	if strings.Contains(logs.String(), "backup saved") {
+		t.Errorf("the log claims a backup that does not exist: %s", logs.String())
 	}
 }
 
@@ -262,6 +291,47 @@ func TestMergeJSON_JSONCMergesInsteadOfClobbering(t *testing.T) {
 	}
 	if out["added"] != true {
 		t.Fatalf("merge didn't apply the mutation: %v", out)
+	}
+}
+
+// TestMergeJSONC_BackupOnlyForComments: the original is kept when comments
+// are lost, not when it only has trailing commas or a "//" in a string, and
+// an older backup stays.
+func TestMergeJSONC_BackupOnlyForComments(t *testing.T) {
+	for name, tc := range map[string]struct {
+		content string
+		backups int
+	}{
+		"plain":           {`{"url": "https://example.com/* a */"}`, 0},
+		"trailing commas": {`{"url": "https://example.com", "list": [1, 2,],}`, 0},
+		"line comment":    {"{\"url\": \"https://example.com\"} // mine\n", 1},
+		"block comment":   {`{/* mine */ "url": "https://example.com",}`, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "settings.json")
+			for file, content := range map[string]string{path: tc.content, path + ".bak": "older"} {
+				if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := MergeJSONC(io.Discard, path, func(root map[string]any, _ bool) (bool, error) {
+				return UpsertMCPServer(root, "gortex", DefaultGortexMCPEntry(), ApplyOpts{}), nil
+			}, ApplyOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			backups, _ := filepath.Glob(path + ".bak-*")
+			if len(backups) != tc.backups {
+				t.Errorf("got backups %v, want %d", backups, tc.backups)
+			}
+			for _, backup := range backups {
+				if got, err := os.ReadFile(backup); err != nil || string(got) != tc.content {
+					t.Errorf("backup = %s (err=%v), want the original", got, err)
+				}
+			}
+			if got, err := os.ReadFile(path + ".bak"); err != nil || string(got) != "older" {
+				t.Errorf("the older backup was changed: %s (err=%v)", got, err)
+			}
+		})
 	}
 }
 

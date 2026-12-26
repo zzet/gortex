@@ -413,11 +413,11 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	frameworkRuns := merged.Flags.Has(DerivedInvalidatesDeclarations) ||
 		merged.Flags.Has(DerivedInvalidatesImports) ||
 		merged.Flags.Has(DerivedInvalidatesRuntime)
-	if !frameworkRuns && prior.covers(changed) && prior.fnValue != nil {
+	if fnValues := prior.fnValues(mi.graph, merged); !frameworkRuns && fnValues != nil {
 		// The files were re-parsed, so their fn-value registrations went with
 		// the eviction; no framework pass runs to land them again.
 		phase = time.Now()
-		report.Framework = resolver.ResolveFnValueCallbacksForFiles(mi.graph, changed, prior.fnValue)
+		report.Framework = resolver.ResolveFnValueCallbacksForFiles(mi.graph, changed, fnValues)
 		report.FrameworkMs = time.Since(phase).Milliseconds()
 		notePassFaults("framework")
 	}
@@ -449,10 +449,11 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		merged.Flags.Has(DerivedInvalidatesRuntime) {
 		phase = time.Now()
 		frameworkSelection := mi.frameworkSynthesizerSelection(scopedPrefixes)
-		if prior.covers(merged.Files) && prior.fnValue != nil {
+		fnValues := prior.fnValues(mi.graph, merged)
+		if fnValues != nil {
 			// The fn-value gate republishes what the save cannot have moved
 			// (resolver.FnValuePrior).
-			frameworkSelection = frameworkSelection.WithFnValuePrior(prior.fnValue)
+			frameworkSelection = frameworkSelection.WithFnValuePrior(fnValues)
 		}
 		if prior.covers(merged.Files) && prior.factoryChain != nil {
 			frameworkSelection = frameworkSelection.WithFactoryChainPrior(prior.factoryChain)
@@ -476,7 +477,7 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		report.FrameworkCandidateCheckMs = framework.CandidateCheckMillis
 		fnReused, fnResolved := resolver.FnValueGateCounts()
 		report.FnValueReused, report.FnValueResolved = fnReused-fnReusedAt, fnResolved-fnResolvedAt
-		report.FnValuePriorUsed = prior.covers(merged.Files) && prior.fnValue != nil
+		report.FnValuePriorUsed = fnValues != nil
 		report.FrameworkCensusMs = framework.CensusMillis
 		report.FrameworkScopeMs = framework.ScopeMillis
 		report.FrameworkGateMs = framework.GateMillis

@@ -68,6 +68,41 @@ func TestFnValuePriorResolvesOnceThePromotedReadIsGone(t *testing.T) {
 	}
 }
 
+// An earlier choice is dropped when its function isn't in the graph any more,
+// also if no file of the prior declared it.
+func TestFnValuePriorDropsAChoiceWhoseFunctionIsGone(t *testing.T) {
+	const setup, gone, stays = "setup.c::setup", "old.c::handler", "new.c::handler"
+	function := func(id, name, file string) *graph.Node {
+		return &graph.Node{ID: id, Kind: graph.KindFunction, Name: name, FilePath: file}
+	}
+	row := func(to, via string, line int) *graph.Edge {
+		return &graph.Edge{
+			From: setup, To: to, Kind: graph.EdgeReferences, FilePath: "setup.c", Line: line,
+			Meta: map[string]any{"via": via, metaFnValueName: "handler", "fn_value_ungated": true},
+		}
+	}
+	placeholder := graph.FnValuePlaceholderMarker + "handler"
+	for name, tc := range map[string]struct {
+		nodes []*graph.Node
+		want  string
+	}{
+		"it is still there": {[]*graph.Node{function(gone, "handler", "old.c"), function(stays, "handler", "new.c")}, gone},
+		"it is gone":        {[]*graph.Node{function(stays, "handler", "new.c")}, stays},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prior := NewFnValuePrior()
+			prior.AddFile("setup.c", []*graph.Node{function(setup, "setup", "setup.c")},
+				map[string][]*graph.Edge{setup: {row(placeholder, fnValueCandidateVia, 2), row(gone, fnValueRegistrationVia, 2)}})
+			g := graph.New()
+			g.AddBatch(append(tc.nodes, function(setup, "setup", "setup.c")), []*graph.Edge{row(placeholder, fnValueCandidateVia, 3)})
+			require.Equal(t, 1, ResolveFnValueCallbacksForFiles(g, []string{"setup.c"}, prior))
+			in := g.GetInEdges(tc.want)
+			require.Len(t, in, 1)
+			require.True(t, isFnValueRegistration(in[0]))
+		})
+	}
+}
+
 // A use the type check had linked to a field, a type or a constant is no
 // function value: a save must not link it to a method that shares the name.
 func TestFnValuePriorLeavesUsesOfFieldsAndTypesAlone(t *testing.T) {

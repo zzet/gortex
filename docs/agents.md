@@ -657,7 +657,9 @@ an array, env key is `environment`, plus a `$schema` pointer at
 
 Config lives at `~/.openclaw/openclaw.json`. OpenClaw advertises
 JSON5 but accepts strict JSON, which is what we emit. Servers go
-under `mcp.servers.<name>`.
+under `mcp.servers.<name>`. A file with JSON5 beyond comments and
+trailing commas, such as unquoted keys, is left as it is; setup then
+names the entry to add by hand.
 
 ### pi
 
@@ -685,8 +687,9 @@ presence, so stdio servers don't need a type field.
 
 **Path changed in 2026.** Current canonical path is
 `~/.codeium/mcp_config.json`. The legacy
-`~/.codeium/windsurf/mcp_config.json` is left in place unless
-`--force` is passed, which removes it as part of the migration.
+`~/.codeium/windsurf/mcp_config.json` is left in place. `--force`
+removes only the `gortex` entry from it and keeps your other servers.
+If nothing else is left, the file is moved to a `.bak-<time>` backup.
 
 ### zed
 
@@ -705,6 +708,9 @@ Each entry takes `source: "custom"` alongside the usual
 - **Config file malformed**: If an adapter finds invalid JSON/TOML
   it writes a `.bak` sibling before replacing the file with the
   merged result. Check alongside the original.
+- **Comments are gone**: Setup writes plain JSON. If it merged into a
+  settings file with comments (Zed, VS Code, OpenClaw, Gemini CLI,
+  `.jsonc`), the original is next to it as `.bak-<time>`.
 - **Hook command points at `/tmp/…`**: `gortex init` heals stale
   ephemeral paths automatically on re-run.
 - **"Already configured" but tools missing**: re-run with
