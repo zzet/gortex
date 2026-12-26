@@ -32,6 +32,7 @@ type rustModuleCalls struct {
 	g         graph.Reader
 	children  map[rustAliasKey]rustCallChild
 	libraries rustLibraryNames
+	providers map[rustValueProviderKey]string
 }
 
 func (idx *rustScopeIndex) uniqueFreeFunc(caller *graph.Node, segments []string) string {
@@ -118,7 +119,7 @@ func (idx *rustScopeIndex) followRustModules(repo string, from rustCallModule, p
 				var imported bool
 				at, imported = idx.followRustModules(repo, at, strings.Split(use.source, "::"), leaf, depth+1)
 				external = external || imported
-			} else if child := idx.moduleCalls.child(repo, at, part); child.decl != nil {
+			} else if child := idx.rustCallChild(repo, at, part, i == 0); child.decl != nil {
 				if !idx.moduleCalls.visible(repo, from, at, rustModuleVisibility(child.decl.Meta), external) {
 					return rustCallModule{}, false
 				}
@@ -135,6 +136,18 @@ func (idx *rustScopeIndex) followRustModules(repo string, from rustCallModule, p
 		}
 	}
 	return at, external
+}
+
+// A direct child or explicit binding shadows a parent glob. Only the
+// first segment can use the caller's unqualified imports.
+func (idx *rustScopeIndex) rustCallChild(repo string, at rustCallModule, part string, first bool) rustCallChild {
+	child := idx.moduleCalls.child(repo, at, part)
+	if first && child.decl == nil && at.scope != "" {
+		if glob, ok := idx.rustCallImport(repo, at, "*"); ok && !glob.ambiguous && glob.source == "super" {
+			return idx.moduleCalls.child(repo, idx.moduleCalls.parent(repo, at), part)
+		}
+	}
+	return child
 }
 
 func (idx *rustScopeIndex) rustCallImport(repo string, at rustCallModule, name string) (rustAliasEntry, bool) {
@@ -314,6 +327,19 @@ func (idx *rustScopeIndex) rustCallLibrary(repo, caller, name, leaf string) rust
 		return rustCallModule{}
 	}
 	c := &idx.moduleCalls
+	// Cargo renames and inherited paths take precedence over a guessed
+	// directory name. Cache misses as well as proven paths for this pass.
+	if pkg, key := rustCargoScope(c.g.GetNode, repo, caller, name); pkg != nil {
+		if c.providers == nil {
+			c.providers = make(map[rustValueProviderKey]string)
+		}
+		file, seen := c.providers[key]
+		if !seen {
+			file = rustValueProviderFile(c.g.GetNode, pkg, key)
+			c.providers[key] = file
+		}
+		return rustCallModule{file: file}
+	}
 	if c.libraries == nil {
 		c.libraries = make(rustLibraryNames)
 	}

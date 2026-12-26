@@ -212,6 +212,39 @@ func TestRustQualifiedFreeFunctionPathAttribute(t *testing.T) {
 	require.Equal(t, []string{"src/backend.rs::prepare"}, callTargetsFromRust(g, "src/lib.rs::setup"))
 }
 
+func TestRustQualifiedFreeFunctionTestImports(t *testing.T) {
+	g := buildRustGraph(t, map[string]string{
+		"src/lib.rs": `mod util;
+mod tests { use super::*; fn from_parent() { util::run(); } }
+mod explicit { use crate::util; fn from_crate() { util::run(); } }
+mod other { fn missing() { util::run(); } }`,
+		"src/util.rs":         `pub fn run() {}`,
+		"support/src/lib.rs":  `pub fn run() {}`,
+		"checks/tests/run.rs": `fn inherited() { kit::run(); }`,
+		"other/tests/run.rs":  `fn unrelated() { kit::run(); }`,
+	})
+	for file, body := range map[string]string{
+		"Cargo.toml":         "[workspace]\n[workspace.dependencies]\nkit={package='support-kit',path='support'}",
+		"support/Cargo.toml": "[package]\nname='support-kit'",
+		"checks/Cargo.toml":  "[package]\nname='checks'\n[dev-dependencies]\nkit.workspace=true",
+		"other/Cargo.toml":   "[package]\nname='other'",
+	} {
+		r, err := languages.NewTOMLExtractor().Extract(file, []byte(body))
+		require.NoError(t, err)
+		g.AddBatch(r.Nodes, r.Edges)
+	}
+	ResolveRustScopeCalls(g)
+	for _, id := range []string{"src/lib.rs::from_parent", "src/lib.rs::from_crate"} {
+		require.Equal(t, []string{"src/util.rs::run"}, callTargetsFromRust(g, id))
+	}
+	require.Equal(t, []string{"support/src/lib.rs::run"}, callTargetsFromRust(g, "checks/tests/run.rs::inherited"))
+	for _, id := range []string{"src/lib.rs::missing", "other/tests/run.rs::unrelated"} {
+		got := callTargetsFromRust(g, id)
+		require.Len(t, got, 1)
+		require.True(t, graph.IsUnresolvedTarget(got[0]), "%s: %v", id, got)
+	}
+}
+
 func TestRustQualifiedFreeFunctionInlineScope(t *testing.T) {
 	const file = "src/lib.rs"
 	g := buildRustGraph(t, map[string]string{file: `

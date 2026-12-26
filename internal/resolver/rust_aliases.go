@@ -128,7 +128,7 @@ func (idx *rustTypeAliasIndex) addImportPage(g graph.Store, page []*graph.Edge, 
 					key.name, entry.source = binding.local, binding.source
 					addRustAlias(idx.rootUses, key, entry)
 				}
-				if base, all := strings.CutSuffix(source, "::*"); all && edge.Meta["reexport"] == true {
+				if base, all := strings.CutSuffix(source, "::*"); all && (edge.Meta["reexport"] == true || base == "super" && scope != "") {
 					key.name, entry.source = "*", base
 					addRustAlias(idx.rootUses, key, entry)
 				}

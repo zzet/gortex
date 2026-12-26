@@ -74,7 +74,7 @@ var extractorVersions = map[string]int{
 	// credential values redacted at extraction, so stores re-extract them
 	// once on upgrade instead of keeping the old, unredacted signatures.
 	"yaml":       2,
-	"toml":       3, // Cargo library names for integration-test ownership
+	"toml":       4, // Cargo manifest and target evidence for Rust references
 	"json":       2,
 	"hcl":        2,
 	"properties": 2,
