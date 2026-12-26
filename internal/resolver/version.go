@@ -138,7 +138,9 @@ import (
 // to the definition, also through a chain of packages and a renamed re-export.
 // A Rust call `<X as Trait>::name()` binds to the method of the repository trait
 // or of X, never to a free function with the same name.
-const ResolutionSemanticsVersion = 34
+// A Go import of a package in another tracked repository binds by the module
+// path of that repository's go.mod, not by the names of its folders.
+const ResolutionSemanticsVersion = 35
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
