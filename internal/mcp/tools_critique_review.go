@@ -113,8 +113,9 @@ func (s *Server) handleCritiqueReview(ctx context.Context, req mcp.CallToolReque
 				if err != nil {
 					return mcp.NewToolResultError(err.Error()), nil
 				}
-				if raw, derr := s.changesetRawDiff(ctx, repoRoot, scope, baseRef); derr == nil {
-					grounding = raw
+				grounding, err = s.changesetRawDiff(ctx, repoRoot, scope, baseRef)
+				if err != nil {
+					return mcp.NewToolResultError(err.Error()), nil
 				}
 			}
 		}
@@ -260,10 +261,9 @@ func (s *Server) changesetRawDiff(ctx context.Context, repoRoot, scope, baseRef 
 	}
 	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, siblingDiffArgs(scope, baseRef)...)
 	if err != nil {
-		if len(out) == 0 {
-			return "", nil
-		}
-		return "", err
+		// Git exits 0 for an empty diff, so an error always means that the
+		// diff was not read, with or without output.
+		return "", fmt.Errorf("git diff failed: %w", err)
 	}
 	return string(out), nil
 }
