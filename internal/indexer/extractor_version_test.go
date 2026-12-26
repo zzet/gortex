@@ -314,7 +314,7 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("global policy salt for %s = %q, want %q", path, got, policySalt)
 			}
 		}
-		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@2"; got != want {
+		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@3"; got != want {
 			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@3"; got != want {
