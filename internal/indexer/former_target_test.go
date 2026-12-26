@@ -113,6 +113,49 @@ func TestReferencesGoBackToTheirTarget(t *testing.T) {
 	}
 }
 
+// A method and a field of one name share their ID, and the graph has the method. While that
+// is half written or has another name, the ID stands for the field. The calls from another
+// crate go back to the method, also if the file is saved more than once on the way.
+func TestCallsGoBackToAMethodWithTheNameOfAField(t *testing.T) {
+	const area = "pub struct Rect { width: u16 }\nimpl Rect {\n    pub fn new(width: u16) -> Self {\n        Rect { width }\n    }\n" +
+		"    pub fn width(&self) -> u16 {\n        self.width\n    }\n    pub fn grow(self) -> Self {\n        self\n    }\n}\n"
+	bracket := strings.Replace(area, "        Rect { width }\n    }\n", "        Rect { width }\n", 1)
+	renamed := strings.Replace(area, "fn width", "fn wide", 1)
+	for name, saves := range map[string][]string{
+		"a bracket": {bracket, area}, "a bracket, saved twice": {bracket, bracket + "\n", area},
+		"another name": {renamed, area}, "another name, back in two saves": {renamed, strings.Replace(area, "        self\n    }\n", "        self\n", 1), area},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newStartWorkspace(t, map[string]string{
+				"app/shapes/Cargo.toml": "[package]\nname = \"shapes\"\n", "app/shapes/src/lib.rs": "pub mod area;\n", "app/shapes/src/area.rs": area,
+				"app/views/Cargo.toml": "[package]\nname = \"views\"\n\n[dependencies]\nshapes = { path = \"../shapes\" }\n", "app/views/src/lib.rs": "pub mod calls;\n",
+				"app/views/src/calls.rs": "use shapes::area::Rect;\npub fn typed(r: Rect) { r.width(); }\npub fn chained() { Rect::new(1).grow().width(); }\npub fn short() { Rect::new(1).width(); }\n",
+			}, languages.NewRustExtractor())
+			calls := func() []string {
+				var out []string
+				for e := range w.store.EdgesByKind(graph.EdgeCalls) {
+					if e.FilePath == "app/views/src/calls.rs" {
+						out = append(out, fmt.Sprintf("%d %s %s %s", e.Line, e.To, e.Origin, slices.Sorted(maps.Keys(e.Meta))))
+					}
+				}
+				slices.Sort(out)
+				return out
+			}
+			before := calls()
+			for i, body := range saves {
+				path := filepath.Join(w.repos[0].Path, "shapes/src/area.rs")
+				bumpMtime(t, path, body)
+				_, err := w.mi.IncrementalReindexRepo("app", []string{path})
+				require.NoError(t, err)
+				if i == 0 {
+					require.NotEqual(t, before, calls())
+				}
+			}
+			require.Equal(t, before, calls())
+		})
+	}
+}
+
 // A method gets another name for a while, and one other type has a method of its name. By
 // that alone, the call would go there and stay. In Java, Kotlin and Scala it does.
 func TestCallsDoNotStayWithTheOtherMethodOfTheName(t *testing.T) {
