@@ -224,20 +224,43 @@ func (c *rustProjectionChecker) checkStamp(oldType, newType *rustparams.Projecti
 	// the output type directly, so an async change is invisible to the
 	// type walk unless a chain actually awaits.
 	if c.oldAsync != c.newAsync {
-		for _, chain := range chains {
-			awaited := false
+		awaited := func(chain []rustProjectionStep) bool {
 			for _, s := range chain.steps {
 				if s.kind == "await" {
-					awaited = true
+					return true
 				}
 			}
-			if !awaited {
-				continue
+			return false
+		}
+		if c.newAsync {
+			// Async added: the value is now a future. A chain that
+			// does not await first projects the future itself,
+			// which has no fields, indices, or ? propagation.
+			for _, chain := range chains {
+				if len(chain.steps) > 0 && chain.steps[0].kind != "await" {
+					return fmt.Sprintf("return changed from %s to %s: projection %s no longer valid (now async; the value is a future and needs .await first)", oldType.Key, newType.Key, render(chain.steps)), ""
+				}
 			}
-			if c.oldAsync && !c.newAsync && c.knownNonFuture(newType) {
-				return fmt.Sprintf("return changed from %s to %s: projection %s no longer valid (no longer async; %s is not a future)", oldType.Key, newType.Key, render(chain.steps), newType.Key), ""
+		} else {
+			// Async removed: an awaited chain loses its future.
+			var firstAwaited []rustProjectionStep
+			for _, chain := range chains {
+				if !awaited(chain.steps) {
+					continue
+				}
+				if c.knownNonFuture(newType) {
+					return fmt.Sprintf("return changed from %s to %s: projection %s no longer valid (no longer async; %s is not a future)", oldType.Key, newType.Key, render(chain.steps), newType.Key), ""
+				}
+				if firstAwaited == nil {
+					firstAwaited = chain.steps
+				}
 			}
-			return "", render(chain.steps) + " (asyncness changed)"
+			if firstAwaited != nil {
+				return "", render(firstAwaited) + " (asyncness changed)"
+			}
+			if len(chains) > 0 {
+				return "", render(chains[0].steps) + " (asyncness changed)"
+			}
 		}
 	}
 	for _, chain := range chains {

@@ -273,6 +273,46 @@ fn sink(_: u8) {}
 	assert.Contains(t, r.Violations[0].Description, "no longer async")
 }
 
+func TestRustReturnProjectionAsyncAddition(t *testing.T) {
+	const head = `
+struct Old { title: u8 }
+fn make() -> Old { Old { title: 1 } }
+fn sink(_: u8) {}
+`
+	t.Run("field projection without await", func(t *testing.T) {
+		src := head + `
+fn caller() { sink(make().title); }
+`
+		r := verifyRustProjection(t, src, "async fn make() -> Old")
+		require.Len(t, r.Violations, 1, "%+v errors=%v", r.Violations, r.Errors)
+		assert.Contains(t, r.Violations[0].Description, "now async")
+		assert.Contains(t, r.Violations[0].Description, ".title")
+	})
+	t.Run("indexed projection without await", func(t *testing.T) {
+		src := `
+struct Old { items: Vec<u8> }
+fn make() -> Old { Old { items: Vec::new() } }
+fn caller() { sink(make().items[0]); }
+fn sink(_: u8) {}
+`
+		r := verifyRustProjection(t, src, "async fn make() -> Old")
+		require.Len(t, r.Violations, 1, "%+v errors=%v", r.Violations, r.Errors)
+		assert.Contains(t, r.Violations[0].Description, "now async")
+	})
+	t.Run("await-first projection stays compatible", func(t *testing.T) {
+		src := head + `
+fn caller() { sink(make().await.title); }
+`
+		r := verifyRustProjection(t, src, "async fn make() -> Old")
+		// The old fixture never compiled (await on a non-future), but
+		// adding async makes the await-first chain well-formed; the
+		// output type is unchanged, so nothing is provably broken.
+		assert.Empty(t, r.Errors)
+		assert.Empty(t, r.Violations)
+		assert.True(t, r.Clean)
+	})
+}
+
 func TestRustReturnProjectionDerefNewtype(t *testing.T) {
 	src := `
 struct Old { title: u8 }
