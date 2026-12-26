@@ -183,8 +183,9 @@ func (r walReclaimResult) convergenceSuffix() string {
 
 // walReclaimLeaseOverrideSpacing spaces bulk lease overrides from writer
 // admission. A refusal before admission or a cheap one after it
-// (cheapPressureRefusal) does not spend it. A var only so the in-package cases
-// can shorten it.
+// does not spend it, until the cheap ones together held the writer for one
+// short hold (spendLeaseOverride). A var only so the in-package cases can
+// shorten it.
 var walReclaimLeaseOverrideSpacing = 30 * time.Second
 
 // leaseOverrideDue reports whether a bulk-window override may run now.

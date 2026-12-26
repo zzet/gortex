@@ -36,6 +36,9 @@ import (
 // Inside a bulk window a turn runs only for an attempt that may override the
 // window's lease. The window's drain and another background writer queue behind
 // each other there, so the short holds rarely find the gate without a writer.
+// It takes the gate between the window's own transactions. As outside a window,
+// edits and other writes queued behind it wait for up to walReclaimWriterTurnHold,
+// and new reads wait too while the turn has the read gate closed.
 var (
 	walReclaimWriterTurnAfter = 10 * time.Second
 	walReclaimWriterTurnHold  = 500 * time.Millisecond

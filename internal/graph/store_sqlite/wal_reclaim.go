@@ -756,7 +756,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 	if errors.Is(berr, errWALCheckpointInFlight) {
 		return walReclaimResult{outcome: walReclaimSkipped, reason: "checkpoint_in_flight"}
 	}
-	leaseOverride := false
+	leaseOverride, pressureOnly := false, false
 	if errors.Is(berr, errWALCheckpointDeferredBulk) && servingProducer {
 		// Let reclaim serve a producer paused at the gate or between chunks
 		// without waiting for the ceiling. This grants access to the pinned
@@ -789,8 +789,10 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		// In an idle gap, retain the cancellable bulk completion policy. If
 		// the lane is already busy, an over-ceiling log needs both permissions:
 		// access to the pinned connection and the short pressure reset. Below
-		// the ceiling the short reset is all a request may use.
+		// the ceiling the pressure reset is all a request may use, in an idle
+		// lane too (pressureOnly below): the window is still writing.
 		pressure = pressure && (!overCeiling || s.buildLaneBusy())
+		pressureOnly = !overCeiling
 		leasePolicy := checkpointOverridesLease
 		if hardCap || pressure {
 			leasePolicy = checkpointOverridesLeaseAndCycle
@@ -832,8 +834,8 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 			if res.hardCap || (res.lastResort && res.brakedEdits && (s.buildLaneBusy() || s.editIntentActive())) {
 				s.walReclaim.cycle.lastHardCap.Store(at)
 			}
-			if res.leaseOverride && !s.cheapPressureRefusal(&res) {
-				s.walReclaim.cycle.lastLeaseOverride.Store(at)
+			if res.leaseOverride {
+				s.spendLeaseOverride(&res, at)
 			}
 		}
 	}()
@@ -1080,7 +1082,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		res.hardCap = true
 		attempt.copy.pausable.Store(false)
 		s.noteWALHardCapRun(size, lastResortMark)
-	} else if laneBusy || (pressure && !res.lastResort && s.writeDemandCause() != nil) {
+	} else if laneBusy || (pressure && !res.lastResort && (pressureOnly || s.writeDemandCause() != nil)) {
 		// Announcements that overlapped past editIntentStandDownMax no longer
 		// count as a busy lane, yet the in-lane reset below still refuses them.
 		// A short pressure reset during spacing is not an admitted last
@@ -1168,11 +1170,23 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 	return res
 }
 
+// spendLeaseOverride starts the spacing of bulk lease overrides at the writer
+// admission at, unless the attempt was a cheap refusal. Cheap refusals share
+// one short hold (walPressureHold) of writer time, summed over attempts: every
+// refused checkout build wakes the loop past its backoff, so attempts can
+// follow each other at once, and a bound per attempt would not limit them.
+func (s *Store) spendLeaseOverride(r *walReclaimResult, at int64) {
+	spent := &s.walReclaim.cycle.leaseOverrideSpent
+	if s.cheapPressureRefusal(r) && spent.Add(int64(r.writerSpent)) < int64(s.walPressureHold()) {
+		return
+	}
+	spent.Store(0)
+	s.walReclaim.cycle.lastLeaseOverride.Store(at)
+}
+
 // A pressure attempt none of whose holds spent even the copy half of its
-// writer credit should not cost the next gap: a writer queued, an interactive
-// read arrived, or a commit left more to copy than a short hold may. Its holds
-// are bounded as outside a bulk window (walReclaimPressureRetrySpend, and the
-// loop's backoff between attempts).
+// writer credit should not cost the next gap by itself: a writer queued, an
+// interactive read arrived, or a commit left more to copy than a short hold may.
 func (s *Store) cheapPressureRefusal(r *walReclaimResult) bool {
 	return r.pressure && !r.burstException() && r.outcome != walReclaimReset &&
 		!r.adaptiveUsed && !r.pauseClosed && r.writerHold < s.walPressureHold()/2

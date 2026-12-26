@@ -470,6 +470,10 @@ func (s *Store) walKeptLogRestarted(kept *walReclaimFrontier) bool {
 // over half the ceiling (warmupWALReady). A reset in place frees the frames but
 // not the file, and a build lane that stays busy would keep the shrink, and so
 // that producer, waiting for as long as the edits last.
+//
+// The shrink asks again at every step on purpose: the file gets smaller with
+// each slice, and the producer can withdraw. The stat runs only while a request
+// is pending.
 func (s *Store) walShrinkOwed() bool {
 	if s.warmupWALWaiters.Load() > 0 {
 		return true
