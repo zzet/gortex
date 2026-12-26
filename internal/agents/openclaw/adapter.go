@@ -11,16 +11,18 @@
 //	  }
 //	}
 //
-// We emit plain JSON — OpenClaw's JSON5 parser accepts vanilla
-// JSON, and writing strict JSON sidesteps dependency on a JSON5
-// encoder. Users can hand-edit the file afterwards and JSON5
-// features (comments, trailing commas) won't be stripped because
-// we never read back; we always overwrite the gortex entry only.
+// We read the file as JSONC (comments and trailing commas) and emit
+// plain JSON — OpenClaw's JSON5 parser accepts vanilla JSON, and
+// writing strict JSON sidesteps dependency on a JSON5 encoder. A
+// file that uses JSON5 syntax beyond JSONC (unquoted keys, single
+// quotes) is left untouched and the user is told which entry to add.
 //
 // Docs: https://docs.openclaw.ai/gateway/configuration-reference.md
 package openclaw
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -77,7 +79,22 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	internalutil.Logf(env.Stderr, "[gortex init] setting up OpenClaw integration...")
 
 	path := filepath.Join(env.Home, ".openclaw", "openclaw.json")
-	action, err := agents.MergeJSON(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
+	// OpenClaw reads JSON5, which also accepts unquoted keys and
+	// single-quoted strings that MergeJSONC cannot parse. When the
+	// user's file uses that syntax, leave it exactly as it is and
+	// tell the user which entry to add rather than replacing it.
+	if data, err := os.ReadFile(path); err == nil {
+		var probe map[string]any
+		sanitized := agents.StripJSONComments(data)
+		if len(bytes.TrimSpace(data)) > 0 &&
+			json.Unmarshal(sanitized, &probe) != nil &&
+			looksLikeJSON5(sanitized) {
+			internalutil.Logf(env.Stderr, "[gortex init] %s is JSON5 that gortex cannot merge; left unchanged. Add this entry under mcp.servers: %s", path, gortexServerEntryJSON)
+			res.Files = append(res.Files, agents.FileAction{Path: path, Action: agents.ActionSkip, Reason: "json5"})
+			return res, nil
+		}
+	}
+	action, err := agents.MergeJSONC(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
 		mcp, ok := root["mcp"].(map[string]any)
 		if !ok {
 			mcp = make(map[string]any)
@@ -103,4 +120,58 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	res.Files = append(res.Files, action)
 	res.Configured = true
 	return res, nil
+}
+
+// gortexServerEntryJSON is the entry a user of a JSON5-only OpenClaw
+// config needs to add by hand under mcp.servers.
+const gortexServerEntryJSON = `"gortex": {"command": "gortex", "args": ["mcp"]}`
+
+// looksLikeJSON5 reports whether data uses JSON5 syntax that
+// stripJSONComments does not handle — unquoted object keys or
+// single-quoted strings. It is only consulted after a strict parse
+// failed, to tell a valid JSON5 file from a genuinely broken one.
+func looksLikeJSON5(data []byte) bool {
+	inString, escaped := false, false
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch {
+		case c == '"':
+			inString = true
+		case c == '\'':
+			return true
+		case isJSON5IdentStart(c):
+			j := i + 1
+			for j < len(data) && isJSON5IdentPart(data[j]) {
+				j++
+			}
+			k := j
+			for k < len(data) && (data[k] == ' ' || data[k] == '\t' || data[k] == '\n' || data[k] == '\r') {
+				k++
+			}
+			if k < len(data) && data[k] == ':' {
+				return true
+			}
+			i = j - 1
+		}
+	}
+	return false
+}
+
+func isJSON5IdentStart(c byte) bool {
+	return c == '_' || c == '$' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isJSON5IdentPart(c byte) bool {
+	return isJSON5IdentStart(c) || (c >= '0' && c <= '9')
 }

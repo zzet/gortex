@@ -311,8 +311,8 @@ func TestAntigravityGlobalInstallKeepsUserState(t *testing.T) {
 	}
 
 	for _, p := range []string{hooksPath, mcpPath} {
-		if _, err := os.Stat(p + ".bak"); err == nil {
-			t.Errorf("%s was treated as malformed (a .bak was written)", p)
+		if _, err := os.Stat(p + ".bak"); err != nil {
+			t.Errorf("%s should keep its commented original as a .bak: %v", p, err)
 		}
 	}
 	root := readJSONC(t, hooksPath)
