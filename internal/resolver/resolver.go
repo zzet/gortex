@@ -724,6 +724,9 @@ type Resolver struct {
 	priorParentBindings map[string]PriorParentBinding
 	priorCSharpPartials []PriorCSharpPartial
 	incomingCarried     *incomingCarry
+	// parentsOfType keeps the answers of parentTypes; nil unless one step asks for
+	// the same types many times and changes no link meanwhile.
+	parentsOfType map[string][]*graph.Node
 	// incomingRepos are the repositories whose files the running incoming pass is
 	// about; nil for any. incomingFiles are the files, if it knows them.
 	incomingRepos map[string]struct{}
@@ -4073,6 +4076,11 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	// for the whole duration.
 	pendingStarted := time.Now()
 	frontier := r.collectIncrementalFileFrontier([]string{filePath})
+	r.parkOverriddenCalls(&frontier, stats)
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked([]string{filePath})
+		return stats
+	}
 	r.incomingCarried, r.incomingRepos, r.incomingFiles = frontier.carry, frontier.reposOf(), frontier.paths
 	defer func() { r.incomingCarried, r.incomingRepos, r.incomingFiles = nil, nil, nil }()
 	pending := frontier.pending
@@ -4558,6 +4566,12 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 
 	finish = r.startIncrementalPhase(logger, "pending_collect")
 	frontier = r.collectIncrementalFileFrontier(filePaths)
+	r.parkOverriddenCalls(&frontier, stats)
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked(frontier.paths)
+		outcome = "write_refused"
+		return stats
+	}
 	stats.ownFiles = make(map[string]struct{}, len(frontier.paths))
 	for _, path := range frontier.paths {
 		stats.ownFiles[path] = struct{}{}

@@ -51,7 +51,10 @@ func (r *Resolver) inheritedMethod(e *graph.Edge, receiverType string, candidate
 // EdgeExtends is a defined type (`type X Y`), which gets no methods from Y.
 // Java keeps the superclass on the type node instead of in an edge.
 func (r *Resolver) parentTypes(e *graph.Edge, child *graph.Node) []*graph.Node {
-	var parents []*graph.Node
+	parents, known := r.parentsOfType[child.ID]
+	if known {
+		return parents
+	}
 	add := func(n *graph.Node) {
 		if n != nil && (n.Kind == graph.KindType || n.Kind == graph.KindInterface) {
 			parents = append(parents, n)
@@ -70,6 +73,9 @@ func (r *Resolver) parentTypes(e *graph.Edge, child *graph.Node) []*graph.Node {
 	}
 	if name := scopeMetaString(child.Meta, MetaScopeParentClass); name != "" {
 		add(r.typeNear(e, javaBaseTypeName(name), child.FilePath))
+	}
+	if r.parentsOfType != nil {
+		r.parentsOfType[child.ID] = parents
 	}
 	return parents
 }
