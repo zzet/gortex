@@ -222,10 +222,12 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 			if p := n.Parent(); p != nil && p.Type() == "struct_expression" {
 				break // the literal already retained the complete path
 			}
+			name := rustPathAccessType(n, src)
 			if n.Type() == "scoped_identifier" && values.emit(n, graph.EdgeReferences, owner(line), line) {
-				break
+				// The last segment is the value; `Kind::A` still uses Kind.
+				name = rustScopedReceiverType(n, src)
 			}
-			if name := rustPathAccessType(n, src); name != "" {
+			if name != "" {
 				emitRef(owner(line), name, "static_access", line)
 			}
 
