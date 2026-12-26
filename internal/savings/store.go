@@ -26,10 +26,10 @@
 //
 // The window is not one size. The daemon — the process the write
 // amplification was measured on — runs on the minute-scale default. A
-// one-shot stdio server (`gortex mcp`) is killed by its
-// host rather than shut down, and a whole session can be shorter than a
-// minute, so its entry point tightens the bound to OneshotFlushInterval /
-// OneshotFlushMax through Store.SetFlushBounds. Either way an explicit
+// one-shot stdio server (`gortex mcp`) is killed by its host rather than
+// shut down, and a whole session can be shorter than a minute, so its entry
+// point tightens the bound to OneshotFlushInterval / OneshotFlushMax through
+// Store.SetFlushBounds. Either way an explicit
 // GORTEX_SAVINGS_FLUSH_INTERVAL wins: the operator knob is never overridden.
 //
 // Exactness. Every read path on this Store (Snapshot, EventsSince,
@@ -160,8 +160,8 @@ const (
 	DefaultFlushMax      = 256
 )
 
-// One-shot bounds. The ephemeral stdio MCP server (`gortex mcp`,
-// `gortex server`) is not the write-amplification target — the idle floor
+// One-shot bounds. The ephemeral stdio MCP server (`gortex mcp`)
+// is not the write-amplification target — the idle floor
 // the coalescing was built for is a daemon phenomenon, and a one-shot
 // process books a handful of observations in total. It is, however, the
 // process MCP hosts SIGKILL rather than shut down, which is the exact
