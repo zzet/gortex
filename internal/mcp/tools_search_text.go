@@ -18,6 +18,7 @@ import (
 	"github.com/zeebo/blake3"
 
 	"github.com/zzet/gortex/internal/astquery"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
@@ -822,7 +823,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	// the limit cut depend on a withheld value.
 	var redactionProofs map[string]textFileProof
 	filter := func(matches []trigram.Match) ([]trigram.Match, int) {
-		matches = s.filterTextMatchesByResolvedScope(ctx, matches, resolved)
+		matches = s.filterTextMatchesWithCheckout(ctx, matches, resolved, view)
 		kept, dropped, proofs := s.redactTextMatchesWithProofs(ctx, matches, query, useRegexp, nil, true)
 		redactionProofs = proofs
 		return kept, dropped
@@ -994,37 +995,33 @@ func limitTextMatches(matches []trigram.Match, limit int) []trigram.Match {
 }
 
 func (s *Server) filterTextMatchesByResolvedScope(ctx context.Context, matches []trigram.Match, resolved ResolvedScope) []trigram.Match {
-	if resolved.WorkspaceID == "" && resolved.ProjectID == "" && len(resolved.RepoAllow) == 0 {
+	return s.filterTextMatchesWithCheckout(ctx, matches, resolved, nil)
+}
+
+func (s *Server) filterTextMatchesWithCheckout(ctx context.Context, matches []trigram.Match, resolved ResolvedScope, view *requestView) []trigram.Match {
+	if !resolvedScopeHasFilter(resolved) {
 		return matches
 	}
-	opts := query.QueryOptions{
-		WorkspaceID: resolved.WorkspaceID,
-		ProjectID:   resolved.ProjectID,
-		RepoAllow:   resolved.RepoAllow,
-	}
+	opts := queryOptionsForResolvedScope(resolved)
 	// Every match in the batch is attributed through the same reader,
 	// so the request-reader lookup is hoisted out of the loop.
 	reader := s.readerFor(ctx)
+	var recoveredOwner func(string) *graph.Node
+	var checkedRecovery bool
 	out := make([]trigram.Match, 0, len(matches))
 	for _, m := range matches {
-		repo, _, ok := strings.Cut(m.Path, "/")
+		repo, rel, ok := strings.Cut(m.Path, "/")
 		// Repo allow-set fast path: a match whose stamped repo prefix
 		// is outside the allow-set is dropped outright. Only applies
 		// when the first path segment actually names a tracked repo —
 		// on an unstamped (standalone-indexer) path the first segment
 		// is an ordinary directory and must not be mistaken for a repo
-		// prefix. The node-attribution check below stays authoritative
-		// either way.
+		// prefix. The attribution check below stays authoritative.
 		knownRepo := ok && repo != "" && s.multiIndexer != nil && s.multiIndexer.GetMetadata(repo) != nil
 		if len(resolved.RepoAllow) > 0 && knownRepo && !resolved.RepoAllow[repo] {
 			continue
 		}
-		// Fail CLOSED under active narrowing: keep a match only when it
-		// can be positively attributed to an in-scope graph node. A match
-		// whose path resolves to no node (graph unavailable, or a file the
-		// graph never turned into a node) cannot be proven in-scope, so
-		// dropping it is the safe choice — keeping it was a latent
-		// cross-scope leak.
+		// A prefix alone never proves that a match is in scope.
 		if reader == nil {
 			continue
 		}
@@ -1038,12 +1035,19 @@ func (s *Server) filterTextMatchesByResolvedScope(ctx context.Context, matches [
 				n = reader.GetNode(key)
 			}
 		}
-		// GrepTextForRepos stamps the registry prefix onto every match path,
-		// and graph file keys carry that same prefix, so the two agree by
-		// construction. They used to diverge for a lone repo — which minted
-		// unprefixed node IDs — and attribution needed a provenance-gated
-		// retry with the prefix stripped, or it fail-closed-dropped every
-		// match in a solo daemon.
+		// An unchanged file the primary lost has no node in generation
+		// zero. Only the checkout that recovered it can supply its scope.
+		if n == nil && knownRepo && view != nil && view.readsBaseCorpus && repo == viewRepoPrefix(view) {
+			if !checkedRecovery {
+				checkedRecovery = true
+				if route, pinned := view.materialized.CheckoutMutationRoute(); pinned {
+					recoveredOwner = s.lifecycle.RecoveredTextOwner(route, repo)
+				}
+			}
+			if recoveredOwner != nil {
+				n = recoveredOwner(rel)
+			}
+		}
 		if n == nil || !opts.ScopeAllows(n) {
 			continue
 		}

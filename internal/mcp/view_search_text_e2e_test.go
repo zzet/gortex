@@ -12,6 +12,7 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/reach"
@@ -81,6 +82,52 @@ func TestSearchTextRoutedViewSearchesTheCheckoutWorkingCopy(t *testing.T) {
 	if got := stack.search(t, stack.primary, "func Gone"); len(got) != 1 || got[0] != "repo/gone.go" {
 		t.Errorf("the canonical checkout answered %v for the deleted file, want repo/gone.go", got)
 	}
+}
+
+// Before a dedicated base is published, an unchanged worktree file has no
+// graph node if the main checkout has lost it. An excluded file has none either.
+func TestSearchTextInWorktreeBeforeBasePublication(t *testing.T) {
+	stack := buildWorktreeSearchStack(t, "workspace: main-ws\nindex:\n  exclude: [gone.go]\n")
+	kept := filepath.Join(stack.primary, "keep.go")
+	require.NoError(t, os.Remove(kept))
+	stack.srv.multiIndexer.GetIndexer(refTestPrefix).EvictFile(kept)
+	stack.checkoutID = stack.awaitRoutedCheckout(t)
+
+	require.Nil(t, stack.store.GetNode("repo/keep.go"))
+	require.Nil(t, stack.store.GetNode("repo/gone.go"))
+	require.Empty(t, stack.search(t, stack.primary, "func "))
+	require.Equal(t, []string{"repo/keep.go"}, stack.search(t, stack.worktree, "func "))
+	res := stack.callFrom(t, stack.worktree, "search_text", map[string]any{
+		"repo": refTestPrefix, "query": "func (Keeper|Gone)", "regexp": true,
+	}, stack.srv.handleSearchText)
+	requireOnlyTextMatch(t, res, "repo/keep.go")
+	require.NotContains(t, viewResultText(t, res), `"symbol_id"`)
+}
+
+func TestSearchTextInWorktreeAfterPrimaryRename(t *testing.T) {
+	stack := buildWorktreeSearchStack(t, "{}\n")
+	kept, moved := filepath.Join(stack.primary, "keep.go"), filepath.Join(stack.primary, "moved.go")
+	require.NoError(t, os.Rename(kept, moved))
+	// Recover two paths in one answer, not just the first graph miss.
+	require.NoError(t, os.Remove(filepath.Join(stack.primary, "gone.go")))
+	_, err := stack.srv.multiIndexer.IncrementalReindexRepo(refTestPrefix, nil)
+	require.NoError(t, err)
+	sibling := writeViewRepo(t, filepath.Join(t.TempDir(), "sibling"), refTestPrefix, map[string]string{
+		"other.go": "package sibling\n\nfunc Other() {}\n",
+	})
+	// Only an operator entry can put the sibling in the primary's workspace.
+	_, err = stack.lifecycle.Register(t.Context(), config.RepoEntry{
+		Path: sibling, Name: "sibling", Workspace: refTestPrefix,
+	}, store_sqlite.IntentSourceCLITrack)
+	require.NoError(t, err)
+	stack.checkoutID = stack.awaitRoutedCheckout(t)
+
+	require.Equal(t, []string{"repo/moved.go"}, stack.search(t, stack.primary, "func "))
+	require.Equal(t, []string{"repo/gone.go", "repo/keep.go"}, stack.search(t, stack.worktree, "func "))
+	res := stack.callFrom(t, stack.worktree, "search_text", map[string]any{
+		"repo": "sibling", "query": "func Keeper",
+	}, stack.srv.handleSearchText)
+	require.Empty(t, searchTextMatchPaths(t, res))
 }
 
 // TestSourceReadActivatesDormantWorktree: a worktree that only ever receives
