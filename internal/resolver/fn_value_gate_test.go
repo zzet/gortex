@@ -160,6 +160,31 @@ func TestCallbackGateCrossModuleUngated(t *testing.T) {
 	assert.Equal(t, 0.45, e.Confidence, "cross-module binding rides the lower tier")
 }
 
+func TestCallbackGateRustCrateBoundary(t *testing.T) {
+	const caller = "repo/app/src/run.rs"
+	const id = caller + "::run"
+	for _, tc := range []struct{ file, lang string }{
+		{"other/app/src/lib.rs", "rust"},
+		{"repo/other/src/lib.rs", "rust"},
+		{"repo/app/src/bin/admin.rs", "rust"},
+		{"repo/app/src/util.go", "go"},
+		{"other/tests/scenario.rs", "rust"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			g := graph.New()
+			g.AddNode(&graph.Node{ID: id, Kind: graph.KindFunction, FilePath: caller, Name: "run", Language: "rust"})
+			g.AddNode(&graph.Node{ID: tc.file + "::process", Kind: graph.KindFunction, FilePath: tc.file, Name: "process", Language: tc.lang})
+			g.AddEdge(ungatedFnValueCandidateEdge(id, "process", caller, 2))
+			require.Zero(t, ResolveFnValueCallbacks(g), "the only name match is outside the crate")
+
+			const local = "repo/app/src/lib.rs"
+			g.AddNode(&graph.Node{ID: local + "::process", Kind: graph.KindFunction, FilePath: local, Name: "process", Language: "rust"})
+			ResolveFnValueCallbacks(g)
+			require.NotNil(t, boundCallbackEdge(g, id, local+"::process"), "an unrelated name must not hide a local callback")
+		})
+	}
+}
+
 // TestCallbackGateGoValueStaysInReachablePackages pins that a Go selector binds
 // only to a declaration of the file's own package or of one the file imports,
 // and that another repository doesn't change what is unique.
