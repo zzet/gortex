@@ -251,6 +251,53 @@ func TestCSharpCallsGoToTheInheritedMethod(t *testing.T) {
 	require.Equal(t, "app/base/Base.cs::Base.Turn", turn())
 }
 
+// A call reaches the method that its class inherits also if the classes on the way are in
+// several files and only one of these names the parent. The method is not the only one of
+// its name. A save changes nothing about that.
+func TestCSharpCallsReachInheritedMethodsThroughPartialClasses(t *testing.T) {
+	class := func(space, head, body string) string {
+		return "namespace " + space + ";\n\npublic partial class " + head + " {\n" + body + "}\n"
+	}
+	const mark = "    public void Mark(int a) { }\n"
+	for name, tc := range map[string]struct {
+		file, text, want string
+	}{
+		"parts of each class":                      {"app/src/None.cs", "", "app/src/Token.cs::Token.Mark"},
+		"a nearer method in a part elsewhere":      {"app/generated/Box.cs", class("Shop", "Box", mark), "app/generated/Box.cs::Box.Mark"},
+		"parent of the same name, other namespace": {"app/src/Other.cs", class("Other", "Box", ""), "unresolved::*.Mark"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := map[string]string{
+				"app/src/Token.cs":       class("Shop", "Token", mark),
+				"app/src/Token.Async.cs": class("Shop", "Token", ""),
+				"app/src/Box.cs":         class("Shop", "Box : Token", ""),
+				"app/src/Box.Async.cs":   class("Shop", "Box", ""),
+				"app/src/Row.cs":         class("Shop", "Row : Box", ""),
+				"app/src/Row.Async.cs":   class("Shop", "Row", "    public static void Load() {\n        Row r = new Row();\n        r.Mark(1);\n    }\n"),
+				"app/src/Reader.cs":      "namespace Shop;\n\npublic class Reader {\n" + mark + "}\n",
+				tc.file:                  tc.text,
+			}
+			w := newStartWorkspace(t, files, languages.NewCSharpExtractor())
+			target := func() (to string) {
+				for _, e := range w.store.AllEdges() {
+					if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.To, ".Mark") {
+						to += e.To
+					}
+				}
+				return to
+			}
+			require.Equal(t, tc.want, target())
+			for _, file := range []string{"Row.Async.cs", "Box.cs"} {
+				path := filepath.Join(w.repos[0].Path, "src", file)
+				bumpMtime(t, path, files["app/src/"+file]+"// a comment\n")
+				_, err := w.mi.IncrementalReindexRepo("app", []string{path})
+				require.NoError(t, err)
+				require.Equal(t, tc.want, target(), file)
+			}
+		})
+	}
+}
+
 // The only method of the name is still right for a call whose own is gone if it is in the
 // same package, in the same type at another place, or in a part of the type.
 func TestGoCallsStayWithTheOnlyMethodOfTheName(t *testing.T) {
