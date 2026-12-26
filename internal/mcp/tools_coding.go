@@ -3316,9 +3316,10 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 		}
 		absPaths = append(absPaths, abs)
 	}
+	ctx = s.withMutationLockMeta(ctx, "rename_symbol", "")
 	ctx, releaseMutation, lockErr := acquireMutationPaths(ctx, absPaths)
 	if lockErr != nil {
-		return mcp.NewToolResultError(mutationLockError("rename", lockErr)), nil
+		return mutationLockToolResult("rename", lockErr), nil
 	}
 	defer releaseMutation()
 
@@ -3404,6 +3405,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		return mcp.NewToolResultError(errEvidenceDryRun), nil
 	}
 	mutationID := strings.TrimSpace(req.GetString("mutation_id", ""))
+	ctx = s.withMutationLockMeta(ctx, "edit_symbol", mutationID)
 
 	if oldSource == newSource {
 		return mcp.NewToolResultError("old_source and new_source are identical"), nil
@@ -3441,7 +3443,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 			var waitErr error
 			node, receipt, waitErr = s.pendingSymbolTarget(ctx, id)
 			if waitErr != nil {
-				return mcp.NewToolResultError(mutationLockError("edit", waitErr)), nil
+				return mutationLockToolResult("edit", waitErr), nil
 			}
 			if receipt != "" {
 				return symbolEditPendingResult(s.graphRelID(ctx, id), receipt), nil
@@ -3466,7 +3468,7 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 
 	ctx, releaseMutation, lockErr := acquireMutationPath(ctx, absPath)
 	if lockErr != nil {
-		return mcp.NewToolResultError(mutationLockError("edit", lockErr)), nil
+		return mutationLockToolResult("edit", lockErr), nil
 	}
 	defer releaseMutation()
 
