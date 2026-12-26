@@ -57,6 +57,9 @@ type ImpactResult struct {
 	// ByDepth and TotalAffected are then a lower bound, never proof that the
 	// omitted portion is empty.
 	Truncated bool `json:"truncated,omitempty"`
+	// ResultLimitOnly distinguishes a complete lookup clipped for display
+	// from missing evidence due to a cut walk or a failed read.
+	ResultLimitOnly bool `json:"-"`
 	// Pending means relations of a recent edit that the walk may cross are
 	// still being caught up, so dependents may be missing. It makes the count
 	// a lower bound; asking again a little later gives the full answer.
@@ -71,6 +74,12 @@ type ImpactResult struct {
 	// ReachMode describes the index or live traversal used for the depth tiers.
 	// It is empty if neither path started.
 	ReachMode string `json:"-"`
+}
+
+// A failed read takes precedence even if an earlier tier hit the display cap.
+func (result *ImpactResult) markReadCut() {
+	result.Truncated = true
+	result.ResultLimitOnly = false
 }
 
 // Values of ImpactResult.ReachMode.
@@ -118,7 +127,9 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 	if !fillImpactFromReach(ctx, g, result, symbolIDs) {
 		fillImpactLive(ctx, g, result, symbolIDs)
 	}
-	result.Truncated = result.Truncated || result.SaveRunning
+	if result.SaveRunning {
+		result.markReadCut()
+	}
 
 	// Trim noise from the transitive tiers: a resolution edge with
 	// confidence == 0 AND ConfidenceLabel == "INFERRED" means the
@@ -189,7 +200,7 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 
 	seedNodes, seedNodeErr := getImpactNodesContext(ctx, g, symbolIDs)
 	if seedNodeErr != nil {
-		result.Truncated = true
+		result.markReadCut()
 	}
 
 	var vueComponentIDs []string
@@ -201,12 +212,12 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 	if len(vueComponentIDs) > 0 {
 		refSources, refTruncated, refErr := incomingSourceIDsByKindContext(ctx, g, vueComponentIDs, graph.EdgeReferences, maxImpactEntriesPerTier*4)
 		if refErr != nil || refTruncated {
-			result.Truncated = true
+			result.markReadCut()
 		}
 		if len(refSources) > 0 {
 			sourceNodes, srcErr := getImpactNodesContext(ctx, g, refSources)
 			if srcErr != nil {
-				result.Truncated = true
+				result.markReadCut()
 			}
 			added := false
 			for _, srcID := range refSources {
@@ -233,7 +244,9 @@ func AnalyzeImpactContext(ctx context.Context, g graph.Reader, symbolIDs []strin
 	// dispatch the resolver could not attribute — the count is then a floor.
 	boundaries, boundaryTruncated := graph.ImpactCallerBoundariesContext(ctx, g, symbolIDs, seedNodes)
 	result.Boundaries = boundaries
-	result.Truncated = result.Truncated || boundaryTruncated
+	if boundaryTruncated {
+		result.markReadCut()
+	}
 	result.LowerBound = result.Truncated || result.Pending || graph.LowerBoundCaveat(result.Boundaries)
 	// A partial traversal is never a LOW-risk verdict. MEDIUM is the minimum
 	// conservative posture; observed direct/transitive fan-out can still raise
@@ -368,7 +381,7 @@ func IncludeFileImporterTestsContext(ctx context.Context, g graph.Reader, result
 	}
 	sources, truncated, err := incomingSourceIDsByKindContext(ctx, g, []string{targetFile}, graph.EdgeImports, maxImpactEntriesPerTier*4)
 	if err != nil || truncated {
-		result.Truncated = true
+		result.markReadCut()
 		result.LowerBound = true
 		if result.Risk == RiskLow {
 			result.Risk = RiskMedium
@@ -377,7 +390,7 @@ func IncludeFileImporterTestsContext(ctx context.Context, g graph.Reader, result
 	if len(sources) > 0 {
 		nodes, nodeErr := getImpactNodesContext(ctx, g, sources)
 		if nodeErr != nil {
-			result.Truncated = true
+			result.markReadCut()
 			result.LowerBound = true
 			if result.Risk == RiskLow {
 				result.Risk = RiskMedium
@@ -436,136 +449,56 @@ func fillImpactLive(ctx context.Context, g graph.Reader, result *ImpactResult, s
 	hydrateImpactTiers(ctx, g, result, [3][]reach.Entry{}, status)
 }
 
-// impactReachReader is a request reader that hides part of a store's
-// adjacency yet can run the bounded reach traversal over the edges it shows.
-// hit=false sends impact to the live walk, as a store's miss does.
+// Only the base store can use published records: filters hide some of their
+// edges and overlays add or replace edges, so both walk the selected view.
 type impactReachReader interface {
-	ImpactReachContext(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status)
+	ImpactReachContext(ctx context.Context, seedIDs []string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status)
 }
 
-// fillImpactFromReach uses the store index or a filtered traversal. Returns false if any seed
-// cannot produce a complete reach record — the caller must then run
-// fillImpactLive. A merely stamped but incomplete record is never a hit.
-// The union of per-seed reach_d1 sets becomes the
-// depth-1 tier; depth-2 is the union of per-seed reach_d2 minus
-// seeds and minus the depth-1 set; depth-3 is built the same way.
-// Each record includes its representative edge's confidence and label.
-//
-// The reach index is built over the base corpus and is keyed off node Meta
-// plus the store's resolve mutex, so it is only consulted when the reader is
-// the base store itself. A reader that only hides some of the base store's
-// edges runs the same bounded traversal over the edges it shows through
-// impactReachReader. A reader that layers unsaved edits over the base (a
-// request overlay view) is neither, and the miss sends the caller to
-// fillImpactLive, which walks the reader's own edges and so reflects the
-// layered state.
 func fillImpactFromReach(ctx context.Context, r graph.Reader, result *ImpactResult, symbolIDs []string) bool {
 	if len(symbolIDs) == 0 {
 		return true
 	}
-	var lookup func(context.Context, string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status)
+	// A prior wait for a missing seed may have consumed the deadline. The
+	// probe still reports a held gate, even when no traversal can start.
+	started := ctx.Err() == nil
 	var mode string
-	if g, ok := r.(graph.Store); ok {
+	var d1, d2, d3 []reach.Entry
+	var hit bool
+	var status reach.Status
+	switch reader := r.(type) {
+	case graph.Store:
 		mode = ReachModeIndex
-		lookup = func(ctx context.Context, seedID string) (d1, d2, d3 []reach.Entry, hit bool, status reach.Status) {
-			return reach.LookupContext(ctx, g, seedID)
-		}
-	} else if filtered, ok := r.(impactReachReader); ok {
+		d1, d2, d3, hit, status = reach.LookupBatchContext(ctx, reader, symbolIDs)
+	case impactReachReader:
 		mode = ReachModeLiveWalk
-		lookup = filtered.ImpactReachContext
-	} else {
+		d1, d2, d3, hit, status = reader.ImpactReachContext(ctx, symbolIDs)
+	default:
 		return false
 	}
-	if ctx.Err() == nil {
+	if started {
 		result.ReachMode = mode
 	}
-	// Single-seed tiers are already unique and sorted by ID. They need
-	// neither the multi-seed merge nor another traversal for confidence.
-	if len(symbolIDs) == 1 {
-		seedID := symbolIDs[0]
-		d1, d2, d3, hit, status := lookup(ctx, seedID)
-		result.SaveRunning = status.MutationRunning
-		if !hit {
-			// Do not retry an interrupted read through the live path.
-			result.Truncated = status.Truncated
-			result.Pending = status.Pending
-			return status.Truncated
-		}
-		hydrateImpactTiers(ctx, r, result, [3][]reach.Entry{d1, d2, d3}, status)
-		return true
+	result.SaveRunning = status.MutationRunning
+	if !hit {
+		// Do not retry an interrupted read through the live path.
+		result.Truncated = status.Truncated
+		result.Pending = status.Pending
+		return status.Truncated
 	}
-
-	perSeed := make([][3][]reach.Entry, len(symbolIDs))
-	var inferred [][3][]string
-	var merged reach.Status
-	for i, id := range symbolIDs {
-		d1, d2, d3, hit, status := lookup(ctx, id)
-		result.Truncated = result.Truncated || status.Truncated
-		result.Pending = result.Pending || status.Pending
-		result.SaveRunning = result.SaveRunning || status.MutationRunning
-		if !hit {
-			if status.Truncated {
-				continue
-			}
-			return false
-		}
-		merged.AmbiguousOwner = merged.AmbiguousOwner || status.AmbiguousOwner
-		if status.InferredCount() != 0 {
-			inferred = append(inferred, status.Inferred)
-		}
-		perSeed[i] = [3][]reach.Entry{d1, d2, d3}
-	}
-
-	// `seen` tracks every ID already emitted at a prior depth (and
-	// the seed set itself) so a node appears in at most one ByDepth
-	// slot — matches the BFS visited-set discipline the live walk has.
-	// First per-seed appearance wins on cross-seed overlap, mirroring
-	// the live walk's BFS-by-depth order.
-	seen := make(map[string]struct{}, len(symbolIDs)+32)
-	for _, id := range symbolIDs {
-		seen[id] = struct{}{}
-	}
-	var tiers [3][]reach.Entry
-	for depth := 1; depth <= 3; depth++ {
-		var tier []reach.Entry
-		for s := range perSeed {
-			for _, e := range perSeed[s][depth-1] {
-				if _, already := seen[e.ID]; already {
-					continue
-				}
-				seen[e.ID] = struct{}{}
-				tier = append(tier, e)
-			}
-		}
-		// Deterministic emission — matches each per-seed slice's
-		// build-time sort + makes the JSON payload diff-stable.
-		sort.Slice(tier, func(i, j int) bool { return tier[i].ID < tier[j].ID })
-		tiers[depth-1] = tier
-	}
-	// A seed or a real path at any depth wins over every inferred sighting.
-	// Merge the remaining unique IDs at their earliest depth, without
-	// modifying slices borrowed from the published records.
-	for i := range merged.Inferred {
-		for _, owners := range inferred {
-			for _, id := range owners[i] {
-				if _, known := seen[id]; !known {
-					seen[id] = struct{}{}
-					merged.Inferred[i] = append(merged.Inferred[i], id)
-				}
-			}
-		}
-		slices.Sort(merged.Inferred[i])
-	}
-	hydrateImpactTiers(ctx, r, result, tiers, merged)
+	hydrateImpactTiers(ctx, r, result, [3][]reach.Entry{d1, d2, d3}, status)
 	return true
 }
 
 // Bound each tier before fetching any bodies. The same selected reader
 // supplies the node and test metadata for live and precomputed entries.
 func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResult, tiers [3][]reach.Entry, status reach.Status) {
-	result.Truncated = result.Truncated || status.Truncated
+	if status.Truncated {
+		result.markReadCut()
+	}
 	result.Pending = result.Pending || status.Pending
 	result.UnverifiedParameterType = status.AmbiguousOwner || status.InferredCount() > 0
+	limited := false
 	total := 0
 	for i, tier := range tiers {
 		sorted := slices.Clone(tier)
@@ -573,7 +506,7 @@ func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResul
 			return cmp.Compare(a.ID, b.ID)
 		})
 		if len(sorted) > maxImpactEntriesPerTier {
-			result.Truncated = true
+			limited = true
 			sorted = sorted[:maxImpactEntriesPerTier]
 		}
 		tiers[i] = sorted
@@ -581,10 +514,14 @@ func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResul
 		// duplicate parameters nor terminal users can displace them.
 		free := maxImpactEntriesPerTier - len(result.ByDepth[i+1]) - len(tiers[i])
 		if len(status.Inferred[i]) > free {
-			result.Truncated = true
+			limited = true
 			status.Inferred[i] = status.Inferred[i][:free]
 		}
 		total += len(tiers[i]) + len(status.Inferred[i])
+	}
+	if limited && !result.Truncated {
+		result.Truncated = true
+		result.ResultLimitOnly = true
 	}
 	if total == 0 {
 		return
@@ -598,7 +535,7 @@ func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResul
 	}
 	nodes, err := getImpactNodesContext(ctx, r, ids)
 	if err != nil {
-		result.Truncated = true
+		result.markReadCut()
 		return
 	}
 	for i, tier := range tiers {
@@ -609,7 +546,7 @@ func hydrateImpactTiers(ctx context.Context, r graph.Reader, result *ImpactResul
 		out := slices.Grow(result.ByDepth[i+1], count)
 		for j := range count {
 			if ctx.Err() != nil {
-				result.Truncated = true
+				result.markReadCut()
 				break
 			}
 			inferred := j >= len(tier)

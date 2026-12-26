@@ -89,9 +89,10 @@ const (
 	// Lazy impact lookup is an interactive safety gate. A pathological hub
 	// must return a conservative lower bound promptly, not hold the resolver
 	// mutex for minutes while expanding an unbounded breadth-first frontier.
-	maxLookupEdges = 5000
-	lookupTimeout  = 3 * time.Second
-	lockPoll       = 2 * time.Millisecond
+	maxLookupEdges      = 5_000
+	maxBatchLookupEdges = 50_000
+	lookupTimeout       = 3 * time.Second
+	lockPoll            = 2 * time.Millisecond
 )
 
 var inferredKeys = [...]string{MetaReachInferredD1, MetaReachInferredD2, MetaReachInferredD3}
@@ -1286,7 +1287,7 @@ func BuildIndexCtx(ctx context.Context, g graph.Store) *Stats {
 		if ctx.Err() != nil || build != atomic.LoadUint64(&buildCounter) {
 			break
 		}
-		tiers, status := compute(ctx, g, n.ID, nil)
+		tiers, status := compute(ctx, g, n.ID)
 		pending = append(pending, pendingRecord{id: n.ID, tiers: tiers, status: status})
 		if len(pending) == reachPublishBatchSize && !publish() {
 			break
@@ -1386,8 +1387,8 @@ func writeRecord(meta map[string]any, build uint64, tiers [3]tier, status Status
 
 // compute builds the parallel arrays only for publication, outside the
 // topology lock. Lazy lookups return the admitted entries directly.
-func compute(ctx context.Context, g graph.Reader, seedID string, keep EdgeFilter) ([3]tier, Status) {
-	entries, status := computeEntries(ctx, g, seedID, keep)
+func compute(ctx context.Context, g graph.Reader, seedID string) ([3]tier, Status) {
+	entries, status := computeEntries(ctx, g, []string{seedID})
 	var result [3]tier
 	for i, rows := range entries {
 		if len(rows) == 0 {
@@ -1404,9 +1405,9 @@ func compute(ctx context.Context, g graph.Reader, seedID string, keep EdgeFilter
 	return result, status
 }
 
-func computeEntries(ctx context.Context, g graph.Reader, seedID string, keep EdgeFilter) ([3][]Entry, Status) {
+func computeEntries(ctx context.Context, g graph.Reader, seedIDs []string) ([3][]Entry, Status) {
 	var result [3][]Entry
-	status := walkImpact(ctx, g, []string{seedID}, maxLookupEdges, keep, func(depth int, rows []Entry) bool {
+	status := walkImpact(ctx, g, seedIDs, walkLimits{lookup: true}, func(depth int, rows []Entry) bool {
 		slices.SortFunc(rows, func(a, b Entry) int { return cmp.Compare(a.ID, b.ID) })
 		result[depth-1] = rows
 		return true
@@ -1544,34 +1545,27 @@ func getNodeContext(ctx context.Context, g graph.Reader, id string) (*graph.Node
 // LookupContext returns observed reach and its completeness status. A hit
 // with incomplete evidence is useful and must not trigger a live retry.
 func LookupContext(parent context.Context, g graph.Store, seedID string) (d1, d2, d3 []Entry, hit bool, status Status) {
-	return lookupContext(parent, g, seedID, nil, nil)
+	return LookupBatchContext(parent, g, []string{seedID})
 }
 
-// EdgeFilter narrows one breadth-first level's incoming edges, keyed by the
-// node they enter, to the edges a reader shows.
-type EdgeFilter func(map[string][]*graph.Edge) map[string][]*graph.Edge
-
-// LookupFilteredContext is LookupContext over the edges keep retains from each
-// level's bounded read, for a reader that hides part of the store's adjacency.
-// It never reads a published record: those were built over every edge, hidden
-// ones included. The edge budget still counts every row read. A nil keep makes
-// it LookupContext.
-func LookupFilteredContext(parent context.Context, g graph.Store, seedID string, keep EdgeFilter) (d1, d2, d3 []Entry, hit bool, status Status) {
-	return lookupContext(parent, g, seedID, nil, keep)
+// LookupBatchContext answers all seeds under one lookup deadline. A complete
+// set of current records avoids traversal; otherwise walk one shared frontier.
+func LookupBatchContext(parent context.Context, g graph.Store, seedIDs []string) (d1, d2, d3 []Entry, hit bool, status Status) {
+	return lookupContext(parent, g, seedIDs, nil)
 }
 
 // LookupSelectedContext coordinates with the store's topology while walking
 // a request reader that masks its edges. The selected reader checks visibility
 // under the traversal deadline; a base reach record cannot answer this query.
-func LookupSelectedContext(parent context.Context, g graph.Store, seedID string, selected graph.Reader) (d1, d2, d3 []Entry, hit bool, status Status) {
+func LookupSelectedContext(parent context.Context, g graph.Store, seedIDs []string, selected graph.Reader) (d1, d2, d3 []Entry, hit bool, status Status) {
 	if selected == nil {
 		return nil, nil, nil, false, Status{Truncated: true}
 	}
-	return lookupContext(parent, g, seedID, selected, nil)
+	return lookupContext(parent, g, seedIDs, selected)
 }
 
-func lookupContext(parent context.Context, g graph.Store, seedID string, selected graph.Reader, keep EdgeFilter) (d1, d2, d3 []Entry, hit bool, status Status) {
-	if g == nil {
+func lookupContext(parent context.Context, g graph.Store, seedIDs []string, selected graph.Reader) (d1, d2, d3 []Entry, hit bool, status Status) {
+	if g == nil || len(seedIDs) == 0 {
 		return nil, nil, nil, false, Status{}
 	}
 	if parent == nil {
@@ -1584,14 +1578,24 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, selecte
 	if reader == nil {
 		reader = g
 	}
-	scope := seedScope(ctx, reader, seedID)
+	scope := seedsScope(ctx, reader, seedIDs)
+	// One repo's save need not erase the other repos' callers. On stores
+	// with detached reads, leave the last quarter for one lower-bound walk
+	// beside the writer. Non-detached readers must wait for the whole scope.
+	if len(scope) > 1 && nodeReadsDetached(g) {
+		deadline, _ := ctx.Deadline()
+		latest := deadline.Add(-time.Until(deadline) / 4)
+		if prior, ok := ctx.Value(coordinationDeadlineKey{}).(time.Time); !ok || latest.Before(prior) {
+			ctx = WithCoordinationDeadline(ctx, latest)
+		}
+	}
 	// Beside a mutation the reads of a detached store are still consistent rows,
 	// only possibly fewer of them.
 	var walkHeld func() bool
 	indexed := true
 	if _, bounded := ctx.Value(coordinationDeadlineKey{}).(time.Time); bounded && nodeReadsDetached(g) {
 		walkHeld = func() bool {
-			d1, d2, d3, hit, indexed, status = lookupBesideMutation(ctx, reader, seedID, keep)
+			d1, d2, d3, hit, indexed, status = lookupBesideMutation(ctx, reader, seedIDs)
 			return !indexed || len(d1)+len(d2)+len(d3)+status.InferredCount() > 0
 		}
 	}
@@ -1605,30 +1609,41 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, selecte
 		unlock, ok := lockResolve(ctx, g)
 		if !ok {
 			releaseTopology()
-			return nil, nil, nil, false, Status{Truncated: true}
+			return nil, nil, nil, false, Status{Truncated: true, Pending: parked}
 		}
 		currentBuild := generation(scope)
 		mark := markFrontierReads(g)
-		n, nodeErr := getNodeContext(ctx, reader, seedID)
-		if nodeErr != nil {
-			unlock()
-			releaseTopology()
-			return nil, nil, nil, true, Status{Truncated: true}
-		}
-		if n == nil || !ImpactSeedKind(n.Kind) {
-			unlock()
-			releaseTopology()
-			return nil, nil, nil, false, Status{}
-		}
-		// A published record describes unfiltered adjacency, so a filtered
-		// lookup always computes, as does any lookup while a frontier read is
-		// pending.
-		if selected == nil && keep == nil && !mark.pending {
-			if d1, d2, d3, cachedStatus, cached := readCached(n, currentBuild); cached && currentBuild == generation(scope) && !mark.crossed(g) {
+		// Published records describe unfiltered adjacency, and a pending
+		// frontier read can still invalidate them.
+		useCache := selected == nil && !mark.pending
+		if len(seedIDs) == 1 {
+			n, err := getNodeContext(ctx, reader, seedIDs[0])
+			if err != nil || n == nil || !ImpactSeedKind(n.Kind) {
 				unlock()
 				releaseTopology()
-				cachedStatus.Pending = parked
-				return d1, d2, d3, true, cachedStatus
+				return nil, nil, nil, err != nil, Status{Truncated: err != nil, Pending: parked}
+			}
+			if useCache {
+				if d1, d2, d3, cachedStatus, cached := readCached(n, currentBuild); cached && currentBuild == generation(scope) && !mark.crossed(g) {
+					unlock()
+					releaseTopology()
+					cachedStatus.Pending = parked
+					return d1, d2, d3, true, cachedStatus
+				}
+			}
+		} else if useCache {
+			records, err := cachedBatch(ctx, reader, seedIDs)
+			if err != nil {
+				unlock()
+				releaseTopology()
+				return nil, nil, nil, false, Status{Truncated: true, Pending: parked}
+			}
+			if records != nil && currentBuild == generation(scope) && !mark.crossed(g) {
+				unlock()
+				releaseTopology()
+				tiers, status := mergeRecords(seedIDs, records)
+				status.Pending = parked
+				return tiers[0], tiers[1], tiers[2], true, status
 			}
 		}
 		unlock()
@@ -1646,7 +1661,7 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, selecte
 		// topology change crossed is retried once; a second crossing returns
 		// what it read marked truncated, rather than chasing a repository that
 		// keeps changing until the deadline.
-		tiers, status := computeEntries(ctx, reader, seedID, keep)
+		tiers, status := computeEntries(ctx, reader, seedIDs)
 		status.Pending = parked
 		if ctx.Err() != nil {
 			status.Truncated = true
@@ -1677,16 +1692,97 @@ func lookupContext(parent context.Context, g graph.Store, seedID string, selecte
 // moves only when a mutation ends, so it cannot tell that one replaced rows
 // under the walk: the caller marks every such answer MutationRunning. indexed
 // is false for a seed of a kind that has no reach record.
-func lookupBesideMutation(ctx context.Context, reader graph.Reader, seedID string, keep EdgeFilter) (d1, d2, d3 []Entry, hit, indexed bool, status Status) {
-	n, err := getNodeContext(ctx, reader, seedID)
-	if err != nil || n == nil {
-		return nil, nil, nil, false, true, Status{}
+func lookupBesideMutation(ctx context.Context, reader graph.Reader, seedIDs []string) (d1, d2, d3 []Entry, hit, indexed bool, status Status) {
+	if len(seedIDs) == 1 {
+		n, err := getNodeContext(ctx, reader, seedIDs[0])
+		if err != nil || n == nil {
+			return nil, nil, nil, false, true, Status{}
+		}
+		if !ImpactSeedKind(n.Kind) {
+			return nil, nil, nil, false, false, Status{}
+		}
 	}
-	if !ImpactSeedKind(n.Kind) {
-		return nil, nil, nil, false, false, Status{}
-	}
-	tiers, status := computeEntries(ctx, reader, seedID, keep)
+	tiers, status := computeEntries(ctx, reader, seedIDs)
 	return tiers[0], tiers[1], tiers[2], true, true, status
+}
+
+type cachedRecord struct {
+	tiers  [3][]Entry
+	status Status
+}
+
+// A batch spanning repositories can contain several valid build stamps.
+// Validate each record against its own repository under the shared gates.
+// Eager indexing is optional. On a partial hit, recompute the whole batch
+// so one visited set handles overlap between cached and uncached seeds.
+func cachedBatch(ctx context.Context, reader graph.Reader, seedIDs []string) ([]cachedRecord, error) {
+	nodes, err := graph.GetNodesByIDsContext(ctx, reader, seedIDs)
+	if err != nil {
+		return nil, err
+	}
+	// Match walkImpact's sorted frontier: a shared caller's representative
+	// edge must not change with input order or cache warmth.
+	if !slices.IsSorted(seedIDs) {
+		seedIDs = slices.Clone(seedIDs)
+		slices.Sort(seedIDs)
+	}
+	var records []cachedRecord
+	for _, id := range seedIDs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n := nodes[id]
+		if n == nil || !ImpactSeedKind(n.Kind) {
+			return nil, nil
+		}
+		d1, d2, d3, status, ok := readCached(n, generation(nodeScope(n)))
+		if !ok {
+			return nil, nil
+		}
+		if records == nil {
+			records = make([]cachedRecord, 0, len(seedIDs))
+		}
+		records = append(records, cachedRecord{[3][]Entry{d1, d2, d3}, status})
+	}
+	return records, nil
+}
+
+// Merge by depth, not seed: a shorter path always wins. Seeds and ordinary
+// dependencies at any depth take precedence over terminal signature evidence.
+func mergeRecords(seedIDs []string, records []cachedRecord) ([3][]Entry, Status) {
+	seen := make(map[string]bool, len(seedIDs))
+	for _, id := range seedIDs {
+		seen[id] = true
+	}
+	var tiers [3][]Entry
+	var status Status
+	for i := range records {
+		status.Truncated = status.Truncated || records[i].status.Truncated
+		status.AmbiguousOwner = status.AmbiguousOwner || records[i].status.AmbiguousOwner
+	}
+	for depth := range tiers {
+		for i := range records {
+			for _, entry := range records[i].tiers[depth] {
+				if !seen[entry.ID] {
+					seen[entry.ID] = true
+					tiers[depth] = append(tiers[depth], entry)
+				}
+			}
+		}
+		slices.SortFunc(tiers[depth], func(a, b Entry) int { return cmp.Compare(a.ID, b.ID) })
+	}
+	for depth := range status.Inferred {
+		for i := range records {
+			for _, id := range records[i].status.Inferred[depth] {
+				if !seen[id] {
+					seen[id] = true
+					status.Inferred[depth] = append(status.Inferred[depth], id)
+				}
+			}
+		}
+		slices.Sort(status.Inferred[depth])
+	}
+	return tiers, status
 }
 
 // seedScope is seedsScope for one seed.

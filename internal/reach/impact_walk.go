@@ -3,6 +3,7 @@ package reach
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -50,12 +51,50 @@ func WalkImpactLive(ctx context.Context, r graph.Reader, seeds []string, candida
 	if parked && awaitUnparked(ctx, storeBelow(r), seedsScope(ctx, r, seeds)) {
 		parked = seedsParked(ctx, r, seeds)
 	}
-	status := walkImpact(ctx, r, seeds, candidateLimit, nil, consume)
+	status := walkImpact(ctx, r, seeds, walkLimits{liveCandidates: candidateLimit}, consume)
 	if parked || seedsParked(ctx, r, seeds) {
 		status.Pending = true
 		MarkParkedRead(ctx)
 	}
 	return status
+}
+
+// A cut first frontier cannot be expanded. Keep one direct caller per
+// represented seed before filling the remaining display slots by ID, or
+// the normal tier cap can undo the scan reservation for a quieter seed.
+func sampleDirectCallers(tier []Entry, candidates map[string]impactCandidate) []Entry {
+	slices.SortFunc(tier, func(a, b Entry) int { return strings.Compare(a.ID, b.ID) })
+	seen := make(map[string]bool)
+	var representatives [MaxImpactEntriesPerTier]int
+	n := 0
+	for i, entry := range tier {
+		edge := candidates[entry.ID].first
+		if edge == nil || seen[edge.To] {
+			continue
+		}
+		seen[edge.To] = true
+		representatives[n] = i
+		n++
+		if n == MaxImpactEntriesPerTier {
+			break
+		}
+	}
+	// Compact in order. Swapping a late representative into the prefix
+	// would evict a low-ID caller instead of the last available one.
+	out := tier[:0]
+	reserved := representatives[:n]
+	for i, entry := range tier {
+		if len(reserved) > 0 && reserved[0] == i {
+			reserved = reserved[1:]
+		} else if len(out)+len(reserved) == MaxImpactEntriesPerTier {
+			continue
+		}
+		out = append(out, entry)
+		if len(out) == MaxImpactEntriesPerTier {
+			break
+		}
+	}
+	return out
 }
 
 // A source keeps its first eligible edge. Only files can be promoted by a
@@ -73,10 +112,55 @@ func impactEntry(id string, edge *graph.Edge) Entry {
 	return Entry{ID: id, Conf: edge.Confidence, Label: label}
 }
 
+// A busy first seed must leave room for later types. Ownership rows can
+// precede references, so bound the probe's physical scan separately from
+// the number of visible uses it admits. Charge both reads to the same walk.
+func readSeedEdges(ctx context.Context, r graph.Reader, seeds []string, scan int) (graph.ImpactEdgeBatch, error) {
+	const accepted, physical = 8, 64
+	probes := min(len(seeds)-1, MaxImpactEntriesPerTier)
+	prefix := scan - probes*physical
+	batch, err := graph.ReadImpactEdges(ctx, r, seeds, graph.ImpactEdgeQuery{
+		Accept: ReachableEdge, Limit: prefix, ScanLimit: prefix,
+	})
+	if err != nil || !batch.Truncated {
+		return batch, err
+	}
+	for i := 1; i < len(seeds) && probes > 0; i++ {
+		id := seeds[i]
+		if len(batch.Rows[id]) >= accepted {
+			continue
+		}
+		probes--
+		part, err := graph.ReadImpactEdges(ctx, r, seeds[i:i+1], graph.ImpactEdgeQuery{
+			Accept: ReachableEdge, Limit: accepted, ScanLimit: physical,
+		})
+		batch.Scanned += part.Scanned
+		if err != nil {
+			return batch, err
+		}
+		// A prefix can end partway through an anchor. Replace it only
+		// when the probe saw more, never append the same edges twice.
+		if len(part.Rows[id]) > len(batch.Rows[id]) {
+			if batch.Rows == nil {
+				batch.Rows = make(map[string][]*graph.Edge)
+			}
+			batch.Rows[id] = part.Rows[id]
+		}
+	}
+	return batch, nil
+}
+
+// A lookup shares one physical budget across distinct seeds. A live walk
+// instead has a caller-supplied candidate cap and the original scan ceiling.
+type walkLimits struct {
+	lookup         bool
+	liveCandidates int
+}
+
 // walkImpact is the admission point for live, lazy, and published impact.
 // A visible incoming edge costs a candidate slot; every physical row, even
 // hidden rows and ownership evidence, costs part of the scan allowance.
-func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining int, keep EdgeFilter, consume func(int, []Entry) bool) Status {
+func walkImpact(ctx context.Context, r graph.Reader, seeds []string, limits walkLimits, consume func(int, []Entry) bool) Status {
 	var status Status
 	var inferredDepth map[string]int
 	// Presence means already walked. A true value marks a wiring-only file
@@ -89,25 +173,32 @@ func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining i
 			current = append(current, id)
 		}
 	}
-	scan := maxLookupEdges
+	scan, remaining := maxLookupEdges, limits.liveCandidates
+	if limits.lookup {
+		scan = min(len(current), maxBatchLookupEdges/maxLookupEdges) * maxLookupEdges
+		remaining = scan
+	}
 	for depth := 1; depth <= 3 && len(current) > 0; depth++ {
 		if ctx.Err() != nil || remaining <= 0 || scan <= 0 {
 			status.Truncated = true
 			break
 		}
 		slices.Sort(current)
-		batch, err := graph.ReadImpactEdges(ctx, r, current, graph.ImpactEdgeQuery{
-			Accept: ReachableEdge, Limit: min(remaining, scan), ScanLimit: scan, WithMeta: keep != nil,
-		})
+		var batch graph.ImpactEdgeBatch
+		var err error
+		if depth == 1 && limits.lookup && len(current) > 1 {
+			batch, err = readSeedEdges(ctx, r, current, scan)
+		} else {
+			batch, err = graph.ReadImpactEdges(ctx, r, current, graph.ImpactEdgeQuery{
+				Accept: ReachableEdge, Limit: min(remaining, scan), ScanLimit: scan,
+			})
+		}
 		if err != nil {
 			status.Truncated = true
 			break
 		}
 		scan -= batch.Scanned
 		rows := batch.Rows
-		if keep != nil {
-			rows = keep(rows)
-		}
 
 		var ids []string
 		var types []*graph.Edge
@@ -171,7 +262,7 @@ func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining i
 			}
 		}
 		if len(params) > 0 {
-			owners, scanned, incomplete := signatureOwners(ctx, r, params, keep, scan, &status)
+			owners, scanned, incomplete := signatureOwners(ctx, r, params, scan, &status)
 			scan -= scanned
 			nodes, err := signatureEvidence(ctx, r, types, owners, visited)
 			batch.Truncated = batch.Truncated || incomplete || err != nil
@@ -200,6 +291,9 @@ func walkImpact(ctx context.Context, r graph.Reader, seeds []string, remaining i
 				next = append(next, owner)
 				tier = append(tier, impactEntry(owner, edge))
 			}
+		}
+		if depth == 1 && batch.Truncated && len(current) > 1 && len(tier) > MaxImpactEntriesPerTier {
+			tier = sampleDirectCallers(tier, candidates)
 		}
 		if (len(tier) > 0 && !consume(depth, tier)) || batch.Truncated || ctx.Err() != nil {
 			status.Truncated = true
@@ -254,28 +348,18 @@ func signatureEvidence(ctx context.Context, r graph.Reader, types []*graph.Edge,
 
 // signatureOwners requires a single visible callable per parameter. A partial
 // adjacency cannot prove uniqueness; never expand a possibly ambiguous owner.
-func signatureOwners(ctx context.Context, r graph.Reader, params []string, keep EdgeFilter, scan int, status *Status) (map[string]string, int, bool) {
+func signatureOwners(ctx context.Context, r graph.Reader, params []string, scan int, status *Status) (map[string]string, int, bool) {
 	if scan <= 0 {
 		return nil, 0, true
 	}
 	batch, err := graph.ReadImpactEdges(ctx, r, params, graph.ImpactEdgeQuery{
 		Outgoing: true, Accept: func(k graph.EdgeKind) bool { return k == graph.EdgeParamOf },
-		Limit: scan, ScanLimit: scan, WithMeta: keep != nil,
+		Limit: scan, ScanLimit: scan,
 	})
 	if err != nil || batch.Truncated {
 		return nil, batch.Scanned, true
 	}
 	rows := batch.Rows
-	if keep != nil {
-		// EdgeFilter is keyed by destination, including for an outgoing read.
-		byOwner := make(map[string][]*graph.Edge)
-		for _, edges := range rows {
-			for _, e := range edges {
-				byOwner[e.To] = append(byOwner[e.To], e)
-			}
-		}
-		rows = keep(byOwner)
-	}
 	var ids []string
 	seen := make(map[string]bool)
 	for _, edges := range rows {

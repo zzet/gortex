@@ -269,6 +269,21 @@ func TestAssembleEnvelopeReportsMultiRepoVerificationRefusal(t *testing.T) {
 	require.Contains(t, env.StopCondition, "all commands exit 0")
 }
 
+func TestChangeContractTruncatedImpactWarnsWithoutHighRisk(t *testing.T) {
+	srv, _ := setupNavServer(t)
+	p := &prediction{source: "symbols", impact: &analysis.ImpactResult{
+		Risk: analysis.RiskMedium, LowerBound: true, Truncated: true,
+	}}
+	env := srv.assembleEnvelope(t.Context(), p, nil)
+	require.Equal(t, verdictWarn, env.Verdict)
+	require.Equal(t, true, env.Blast["lower_bound"])
+	require.NotContains(t, env.Blast, "pending")
+	require.Len(t, env.Reasons, 1)
+	require.Equal(t, "impact_incomplete", env.Reasons[0].Family)
+	require.Equal(t, "warn", env.Reasons[0].Severity)
+	require.NotContains(t, env.Reasons[0].Message, "save")
+}
+
 func TestChangeContractSymbolSource(t *testing.T) {
 	srv, g := setupNavServer(t)
 	startID := navFindMethod(t, g, "Start")

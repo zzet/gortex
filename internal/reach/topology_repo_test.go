@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -144,6 +145,23 @@ func TestRepoTopologyMutationsHoldOnlyTheirRepository(t *testing.T) {
 	case <-time.After(topologyScopeWait):
 		t.Fatal("a lookup in a stayed blocked after the mutation finished")
 	}
+}
+
+func TestLookupBatchKeepsCallersDuringIndependentRepoSave(t *testing.T) {
+	store := repoTopologyStore(t)
+	awaitRepoCoupling(t, store)
+	defer BeginRepoTopologyMutation(store, "b")(false, nil)
+	// Use the lookup's own deadline, not an explicit coordination cap.
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		d1, _, _, hit, status := LookupBatchContext(t.Context(), store, []string{seedB, seedA})
+		if !hit || !status.Truncated || !status.MutationRunning || status.Pending || joinIDs(d1) != "a/a.go::CallsA" {
+			t.Fatalf("d1=%v hit=%v status=%+v, want the independent caller and a save warning", d1, hit, status)
+		}
+		if time.Since(started) >= lookupTimeout {
+			t.Fatal("the held repository consumed the whole lookup")
+		}
+	})
 }
 
 func TestRepoTopologyMutationRetiresCoupledRecords(t *testing.T) {

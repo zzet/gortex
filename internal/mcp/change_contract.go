@@ -430,16 +430,17 @@ func (s *Server) lowerRangeSource(ctx context.Context, req mcp.CallToolRequest) 
 	}
 	ids = dedupeStrings(ids)
 	nodes := s.nodesForIDs(ctx, ids)
-	return &prediction{
+	p := &prediction{
 		source:            "ranges",
 		changed:           changed,
 		changedIDs:        ids,
 		impactIDs:         ids,
 		nodes:             nodes,
-		impact:            s.analyzeImpactLazy(ctx, ids),
 		touchedFiles:      dedupeStrings(files),
 		verificationFiles: verificationFilesForNodes(nodes),
-	}, nil
+	}
+	s.predictImpact(ctx, p)
+	return p, nil
 }
 
 func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest) (*prediction, error) {
@@ -474,20 +475,19 @@ func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest)
 			impactIDs = append(impactIDs, id)
 		}
 	}
-	var impact *analysis.ImpactResult
-	if len(impactIDs) > 0 {
-		impact = s.analyzeImpactLazy(ctx, impactIDs)
-	}
-	return &prediction{
+	p := &prediction{
 		source:            "symbols",
 		changed:           changed,
 		changedIDs:        ids,
 		impactIDs:         impactIDs,
 		nodes:             seedNodes,
-		impact:            impact,
 		touchedFiles:      dedupeStrings(files),
 		verificationFiles: verificationFilesForNodes(seedNodes),
-	}, nil
+	}
+	if len(impactIDs) > 0 {
+		s.predictImpact(ctx, p)
+	}
+	return p, nil
 }
 
 func (s *Server) lowerDiffSource(ctx context.Context, req mcp.CallToolRequest) (*prediction, error) {
@@ -948,6 +948,31 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 			Confidence: 0.7,
 		})
 		verdict = escalate(verdict, verdictWarn)
+	}
+
+	// A partial simulation already explains its own cuts, including any
+	// other step limits folded into the impact result.
+	if p.impact != nil && (p.step == nil || p.step.issues == 0) {
+		if p.impact.Truncated {
+			message := "Impact is a lower bound: the graph lookup was incomplete. Retry after indexing or narrow the request."
+			switch {
+			case p.impact.SaveRunning:
+				message = "Impact is a lower bound: a save was running during the lookup. Retry when it finishes."
+			case p.impact.ResultLimitOnly:
+				message = fmt.Sprintf("Impact is a lower bound: results are capped at %d per depth. Narrow the request to see more callers.", reach.MaxImpactEntriesPerTier)
+			}
+			reasons = append(reasons, changeReason{
+				Family: "impact_incomplete", Severity: "warn", Confidence: 1,
+				Message: message,
+			})
+			verdict = escalate(verdict, verdictWarn)
+		}
+		if p.impact.Pending {
+			reasons = append(reasons, changeReason{
+				Family: "impact_pending", Severity: "info", Confidence: 1,
+				Message: "Relations of recent edits are still being resolved; check impact again shortly.",
+			})
+		}
 	}
 
 	if p.impact != nil && p.impact.UnverifiedParameterType {
