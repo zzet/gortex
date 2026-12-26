@@ -223,3 +223,18 @@ func assertKimiGortexHooks(t *testing.T, hooks []map[string]any, offset int) {
 	assertKimiHook(t, hooks[offset+2], "Stop", kimiStopHookTimeoutSeconds)
 	assertKimiHook(t, hooks[offset+3], "SubagentStart", kimiSubagentHookTimeoutSeconds)
 }
+
+// TestKimiRejectsWrongTypedMCPServers keeps a wrongly typed mcpServers
+// value intact and stops setup instead of replacing it (#3286).
+func TestKimiRejectsWrongTypedMCPServers(t *testing.T) {
+	t.Run("project", func(t *testing.T) {
+		env := kimiTestEnv(t)
+		agentstest.AssertRejectsWrongTypedMCPServers(t, New(), env, projectMCPPath(env), agents.ApplyOpts{})
+	})
+	t.Run("global", func(t *testing.T) {
+		env := kimiTestEnv(t)
+		env.Mode = agents.ModeGlobal
+		path := filepath.Join(kimiConfigRoot(env), "mcp.json")
+		agentstest.AssertRejectsWrongTypedMCPServers(t, New(), env, path, agents.ApplyOpts{})
+	})
+}

@@ -25,3 +25,11 @@ func TestContinueCreatesAndIsIdempotent(t *testing.T) {
 	agentstest.AssertCountsByAction(t, res, map[agents.ActionKind]int{agents.ActionCreate: 2})
 	agentstest.AssertIdempotent(t, a, env)
 }
+
+// TestContinueRejectsWrongTypedMCPServers keeps a wrongly typed mcpServers
+// value intact and stops setup instead of replacing it (#3286).
+func TestContinueRejectsWrongTypedMCPServers(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	path := filepath.Join(env.Root, ".continue", "mcpServers", "gortex.json")
+	agentstest.AssertRejectsWrongTypedMCPServers(t, New(), env, path, agents.ApplyOpts{})
+}
