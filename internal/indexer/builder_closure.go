@@ -590,6 +590,16 @@ type closureWalk struct {
 	// closureBatchedQualNames.
 	qualNamesBatched  closureQualNameLookup
 	qualNamesComplete bool
+
+	// ifacePosting is the layer below's interfaces keyed by the method names
+	// they declare (method name -> interface nodes). The type-side walk anchors
+	// on the rarest name of a moved type's method set, so this posting is what
+	// replaces a full scan per moved type. It is built once per walk, and only
+	// when a moved type actually exists: an interface is a single node whose
+	// methods live in Meta["methods"], so nothing shorter than a scan of
+	// interface nodes can find it by method name.
+	ifacePosting      map[string][]*graph.Node
+	ifacePostingBuilt bool
 }
 
 func (w *closureWalk) truncated() bool {
@@ -767,6 +777,7 @@ func (w *closureWalk) collectIntroduced(
 	out := declared
 	semantic := newBuilderSemanticTarget(present)
 	if len(present) == 0 {
+		w.collectDeletedSiblingMethodOwners(dependents)
 		return semantic
 	}
 	rels := make([]string, 0, len(present))
@@ -805,7 +816,7 @@ func (w *closureWalk) collectIntroduced(
 	if w.err != nil {
 		return semantic
 	}
-	w.collectImplementsSatisfiers(refs.declarations, dependents, declared)
+	w.collectImplementsSatisfiers(refs.declarations, refs.siblingMethods, dependents, declared)
 	if w.err != nil {
 		return semantic
 	}
@@ -1201,11 +1212,7 @@ func (w *closureWalk) isBaseDefinition(node *graph.Node) bool {
 // lookup. Any lookup error is authoritative: callers stop the closure and let
 // affectedClosureContext return it rather than consuming a partial result.
 func (w *closureWalk) findNodesByName(name string) []*graph.Node {
-	ctx := w.ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	nodes, err := graph.FindNodesByNameContext(ctx, w.req.Base, name)
+	nodes, err := graph.FindNodesByNameContext(w.buildContext(), w.req.Base, name)
 	if err != nil {
 		w.err = err
 		return nil
@@ -1243,16 +1250,38 @@ func (w *closureWalk) findNodesByName(name string) []*graph.Node {
 // repository, so a type counts only when it owns ALL of an interface's
 // methods: the question is an intersection of the owners of each, not a union.
 //
-// A declaration whose method set the change did not move is skipped whole. Its
-// links are the ones the layer below already holds, and re-deriving the files
-// that point at it could only reproduce them — which is what keeps a body edit
-// in a file that happens to declare an interface from dragging its whole
-// implementer set into the build.
+// A declaration whose POST-CHANGE method set is the one the layer below already
+// holds is skipped whole. Its links are the ones the layer below already holds,
+// and re-deriving the files that point at it could only reproduce them — which
+// is what keeps a body edit in a file that happens to declare an interface from
+// dragging its whole implementer set into the build. The post-change set is
+// computed across the declaring file's sibling files (baseMethodsMinusChanged
+// plus baseMethodSiblings), because Go spreads a type's methods over every file
+// of its package: a file holding `type Disk` and the file holding
+// `func (d *Disk) Read` each see only half the set, and the half each one sees
+// alone is always different from the base.
 func (w *closureWalk) collectImplementsSatisfiers(
 	decls []closureDeclaration,
+	siblingMethods []closureSiblingMethod,
 	dependents map[string]struct{},
 	declared map[string]struct{},
 ) {
+	w.collectDeletedSiblingMethodOwners(dependents)
+	if w.err != nil {
+		return
+	}
+	if len(decls) == 0 && len(siblingMethods) == 0 {
+		return
+	}
+	// Resolve sibling-file methods (`func (d *Disk) Read` in disk_read.go) to
+	// their owner type — either another file in this same commit (split add)
+	// or an unchanged base file (whose payload must be re-derived).
+	if len(siblingMethods) > 0 {
+		decls = w.mergeSiblingMethods(decls, siblingMethods, dependents)
+		if w.err != nil {
+			return
+		}
+	}
 	if len(decls) == 0 {
 		return
 	}
@@ -1263,7 +1292,7 @@ func (w *closureWalk) collectImplementsSatisfiers(
 			continue
 		}
 		if decl.node.Kind == graph.KindInterface &&
-			len(resolver.InterfaceMethodSet(decl.node.Meta)) > 0 {
+			len(resolver.InterfaceMethodNames(decl.node.Meta)) > 0 {
 			ifaces = append(ifaces, decl)
 		}
 		if len(decl.methods) > 0 &&
@@ -1278,6 +1307,19 @@ func (w *closureWalk) collectImplementsSatisfiers(
 	if w.err != nil {
 		return
 	}
+	// The post-change method set of each type declaration, computed across its
+	// sibling files. A single file alone sees a partial set — `type Disk` in
+	// disk.go and `func (d *Disk) Read` in disk_read.go each declare half of
+	// Disk's method set, and either half alone is always different from the
+	// base's whole set — which is what made every body edit in such a file
+	// look like a moved method set and triggered the scan below. The pooled
+	// set only moves when a method really moved, and it is also what makes a
+	// commit that adds the type in one file and its method in another (or adds
+	// or removes a method in a sibling file) see the complete set.
+	methodSets := w.postChangeMethodSets(impls, baseByID)
+	if w.err != nil {
+		return
+	}
 	if len(ifaces) > 0 {
 		w.collectMovedInterfaceImplementers(ifaces, baseByID, dependents)
 		if w.err != nil {
@@ -1285,8 +1327,259 @@ func (w *closureWalk) collectImplementsSatisfiers(
 		}
 	}
 	if len(impls) > 0 {
-		w.collectBaseInterfaceSatisfiers(impls, baseByID, declared)
+		w.collectBaseInterfaceSatisfiers(impls, methodSets, baseByID, declared)
 	}
+}
+
+// postChangeMethodSets computes, for each type or interface declaration in the
+// change, the method set the pass derives for the whole type across its
+// package's files: the base's member_of methods (baseTypeMethodSets) minus the
+// methods the changed files used to contribute (baseOldMethodContributions),
+// plus the methods they contribute now (each decl's own methods). A
+// declaration the layer below does not hold keeps exactly the changed files'
+// contributions, which is what makes a newly added type a moved one, and a
+// type whose file the change does not touch at all is absent — its set lives
+// entirely in the layer below.
+//
+// For interface declarations the result is the interface's own declared
+// method set: an interface's methods are stated in its own declaration, never
+// spread over sibling files.
+func (w *closureWalk) postChangeMethodSets(
+	impls []closureDeclaration,
+	baseByID map[string]*graph.Node,
+) map[string]map[string]struct{} {
+	out := make(map[string]map[string]struct{}, len(impls))
+	if len(impls) == 0 {
+		return out
+	}
+	var typeDecls []closureDeclaration
+	for _, decl := range impls {
+		if decl.node.Kind == graph.KindType {
+			typeDecls = append(typeDecls, decl)
+		} else {
+			// An interface names its methods in its own declaration, never
+			// spread over sibling files.
+			out[decl.node.ID] = decl.methods
+		}
+	}
+	if len(typeDecls) == 0 {
+		return out
+	}
+	// The base's whole method set per type id, one batched read of the layer
+	// below's member_of rows for every declaration it holds.
+	baseSets := w.baseTypeMethodSets(typeDecls, baseByID)
+	if w.err != nil {
+		return out
+	}
+	// What each changed file used to contribute to each declaration, from the
+	// same rows — the part of the base set that comes out. The changed files
+	// are the files the change carries, so the old contribution is read from
+	// the changed files' own member_of rows, not from every file in the
+	// package.
+	old := w.baseOldMethodContributions(typeDecls, baseByID)
+	if w.err != nil {
+		return out
+	}
+	for _, decl := range typeDecls {
+		post := make(map[string]struct{}, len(decl.methods))
+		for name := range baseSets[decl.node.ID] {
+			post[name] = struct{}{}
+		}
+		for name := range old[decl.node.ID] {
+			delete(post, name)
+		}
+		for name := range decl.methods {
+			post[name] = struct{}{}
+		}
+		out[decl.node.ID] = post
+	}
+	return out
+}
+
+// baseOldMethodContributions reads, for each of the change's declarations the
+// layer below holds, the method names the changed files' own member_of rows
+// contributed to it. These are the rows a re-extraction of the changed files
+// replaces wholesale: whatever they carried comes out of the base set before
+// the files' new contribution goes in. It is one batched read of the changed
+// files' nodes, then one of the method rows those member_of edges name.
+func (w *closureWalk) baseOldMethodContributions(
+	impls []closureDeclaration,
+	baseByID map[string]*graph.Node,
+) map[string]map[string]struct{} {
+	// The changed files are the files the change carries: a method declared
+	// in a sibling file the change does not touch stays in the base set, and
+	// the pooled set keeps it. The filter is by file, not by declaration, so
+	// one declaration's old contribution is read from every changed file.
+	changedFiles := make(map[string]struct{}, len(impls))
+	for _, decl := range impls {
+		if decl.node != nil && decl.node.FilePath != "" {
+			changedFiles[decl.node.FilePath] = struct{}{}
+		}
+	}
+	ownerByMethodID := make(map[string]string)
+	ids := make([]string, 0, len(impls))
+	for _, decl := range impls {
+		if baseByID[decl.node.ID] == nil {
+			continue
+		}
+		ids = append(ids, decl.node.ID)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Strings(ids)
+	for _, edges := range w.req.Base.GetInEdgesByNodeIDs(ids) {
+		for _, edge := range edges {
+			if edge == nil || edge.Kind != graph.EdgeMemberOf || edge.From == "" {
+				continue
+			}
+			if edge.FilePath != "" {
+				if _, changed := changedFiles[edge.FilePath]; !changed {
+					continue
+				}
+			}
+			ownerByMethodID[edge.From] = edge.To
+		}
+	}
+	if len(ownerByMethodID) == 0 {
+		return nil
+	}
+	methodIDs := make([]string, 0, len(ownerByMethodID))
+	for id := range ownerByMethodID {
+		methodIDs = append(methodIDs, id)
+	}
+	sort.Strings(methodIDs)
+	nodes := w.req.Base.GetNodesByIDs(methodIDs)
+	out := make(map[string]map[string]struct{})
+	for _, id := range methodIDs {
+		node := nodes[id]
+		if node == nil || node.Kind != graph.KindMethod || node.Name == "" {
+			continue
+		}
+		owner := ownerByMethodID[id]
+		set := out[owner]
+		if set == nil {
+			set = make(map[string]struct{})
+			out[owner] = set
+		}
+		set[node.Name] = struct{}{}
+	}
+	return out
+}
+
+// collectDeletedSiblingMethodOwners pulls the owner type's file into
+// dependents whenever a deleted or modified file previously contributed
+// member_of methods to a type defined in another file (e.g. deleting
+// store/disk_read.go while store/disk.go stays unchanged).
+func (w *closureWalk) collectDeletedSiblingMethodOwners(dependents map[string]struct{}) {
+	if len(w.seeds) == 0 && len(w.deleted) == 0 {
+		return
+	}
+	seen := make(map[string]struct{}, len(w.seeds)+len(w.deleted))
+	paths := make([]string, 0, len(w.seeds)+len(w.deleted))
+	for p := range w.seeds {
+		if _, dup := seen[p]; !dup {
+			seen[p] = struct{}{}
+			paths = append(paths, p)
+		}
+	}
+	for rel := range w.deleted {
+		p := builderGraphPath(w.req.RepoPrefix, rel)
+		if _, dup := seen[p]; !dup {
+			seen[p] = struct{}{}
+			paths = append(paths, p)
+		}
+	}
+	sort.Strings(paths)
+	methodIDs := make([]string, 0)
+	for _, nodes := range w.req.Base.GetFileNodesByPaths(paths) {
+		for _, n := range nodes {
+			if n != nil && n.Kind == graph.KindMethod && n.ID != "" {
+				methodIDs = append(methodIDs, n.ID)
+			}
+		}
+	}
+	if len(methodIDs) == 0 {
+		return
+	}
+	sort.Strings(methodIDs)
+	owners := make(map[string]struct{})
+	for _, edges := range w.req.Base.GetOutEdgesByNodeIDs(methodIDs) {
+		for _, edge := range edges {
+			if edge == nil || edge.Kind != graph.EdgeMemberOf || edge.To == "" {
+				continue
+			}
+			owners[edge.To] = struct{}{}
+		}
+	}
+	if len(owners) == 0 {
+		return
+	}
+	if err := builderAddNodeFilesContext(w.buildContext(), w.req.Base, owners, dependents); err != nil {
+		w.err = err
+	}
+}
+
+// mergeSiblingMethods pools methods declared in sibling files (files holding
+// `func (r *T) M` without `type T`) into T's declaration when T is in the same
+// commit, or pulls T's base file into dependents and appends a synthetic
+// declaration so its post-change method set and matching interfaces update.
+func (w *closureWalk) mergeSiblingMethods(
+	decls []closureDeclaration,
+	siblingMethods []closureSiblingMethod,
+	dependents map[string]struct{},
+) []closureDeclaration {
+	type pkgTypeKey struct {
+		dir  string
+		name string
+	}
+	idxByKey := make(map[pkgTypeKey]int, len(decls))
+	for i, d := range decls {
+		if d.node == nil || (d.node.Kind != graph.KindType && d.node.Kind != graph.KindInterface) || d.node.Name == "" {
+			continue
+		}
+		idxByKey[pkgTypeKey{dir: path.Dir(d.file), name: d.node.Name}] = i
+	}
+	out := make([]closureDeclaration, len(decls))
+	copy(out, decls)
+	for _, sm := range siblingMethods {
+		key := pkgTypeKey{dir: sm.dir, name: sm.receiver}
+		if idx, ok := idxByKey[key]; ok {
+			if out[idx].methods == nil {
+				out[idx].methods = make(map[string]struct{})
+			}
+			out[idx].methods[sm.method] = struct{}{}
+			continue
+		}
+		// Owner type is not in this commit: look it up in the same package in base.
+		for _, node := range w.findNodesByName(sm.receiver) {
+			if w.err != nil {
+				return nil
+			}
+			if node == nil || node.ID == "" || node.FilePath == "" {
+				continue
+			}
+			if node.Kind != graph.KindType && node.Kind != graph.KindInterface {
+				continue
+			}
+			if node.RepoPrefix != "" && w.req.RepoPrefix != "" && node.RepoPrefix != w.req.RepoPrefix {
+				continue
+			}
+			rel, owned := builderRelPath(w.req.RepoPrefix, node.FilePath)
+			if !owned || path.Dir(rel) != sm.dir {
+				continue
+			}
+			dependents[node.FilePath] = struct{}{}
+			idxByKey[key] = len(out)
+			out = append(out, closureDeclaration{
+				node:    node,
+				file:    rel,
+				methods: map[string]struct{}{sm.method: {}},
+			})
+			break
+		}
+	}
+	return out
 }
 
 // baseNodesAtChangedFiles reads the layer below's own nodes for the files the
@@ -1333,23 +1626,26 @@ func (w *closureWalk) collectMovedInterfaceImplementers(
 	// same method set is one whose links already exist there.
 	moved := make([]closureDeclaration, 0, len(ifaces))
 	movedFiles := make(map[string]struct{}, len(ifaces))
+	movedIDs := make(map[string]struct{}, len(ifaces))
+	currentIDs := make(map[string]struct{}, len(ifaces))
 	for _, decl := range ifaces {
+		currentIDs[decl.node.ID] = struct{}{}
 		base := baseByID[decl.node.ID]
 		if base != nil && base.Kind == graph.KindInterface &&
-			closureSameMethodNames(resolver.InterfaceMethodSet(base.Meta),
-				resolver.InterfaceMethodSet(decl.node.Meta)) {
+			closureSameMethodNames(resolver.InterfaceMethodNames(base.Meta),
+				resolver.InterfaceMethodNames(decl.node.Meta)) {
 			continue
 		}
 		moved = append(moved, decl)
 		movedFiles[decl.file] = struct{}{}
+		movedIDs[decl.node.ID] = struct{}{}
 	}
 	if len(moved) == 0 {
 		return
 	}
 
-	// Every implementer the layer below holds for an interface node one of
-	// those files declares. It pointed at the interface before the change and
-	// now decides its link against the interface's new method set.
+	// Only implementers of the changed interfaces (plus any that disappeared
+	// from those files): untouched sibling interfaces keep their existing links.
 	var existing []string
 	for id, node := range baseByID {
 		if node == nil || node.Kind != graph.KindInterface {
@@ -1359,7 +1655,12 @@ func (w *closureWalk) collectMovedInterfaceImplementers(
 		if !owned {
 			continue
 		}
-		if _, ok := movedFiles[rel]; ok {
+		if _, inMovedFile := movedFiles[rel]; !inMovedFile {
+			continue
+		}
+		_, isMoved := movedIDs[id]
+		_, stillPresent := currentIDs[id]
+		if isMoved || !stillPresent {
 			existing = append(existing, id)
 		}
 	}
@@ -1382,58 +1683,83 @@ func (w *closureWalk) collectMovedInterfaceImplementers(
 
 	// The other half: the types below that own every method the interface now
 	// names. They hold no link at all — that is the pair the closure has to
-	// discover — so they come from a lookup by method name.
-	names := make([]string, 0, len(moved))
-	seenName := make(map[string]struct{})
-	for _, decl := range moved {
-		for _, name := range resolver.InterfaceMethodSet(decl.node.Meta) {
-			if _, dup := seenName[name]; dup {
-				continue
-			}
-			seenName[name] = struct{}{}
-			names = append(names, name)
-		}
+	// discover — so they come from a lookup by method name, anchored on the
+	// rarest method name of each interface: every satisfying type owns that
+	// method, so the anchor's owners are the only candidates, and a common
+	// name like Close or String never brings in every owner in the repository.
+	// Each candidate's full method set is then checked against the interface,
+	// the way visitImplementationMatches does it.
+	type ifaceAnchor struct {
+		decl   closureDeclaration
+		anchor string
 	}
-	sort.Strings(names)
-	owners := w.baseMethodOwners(names)
-	if w.err != nil {
-		return
-	}
-
-	candidates := make(map[string]struct{})
-	byIface := make(map[string][]string, len(moved))
+	var anchors []ifaceAnchor
 	for _, decl := range moved {
-		ids := closureOwnersOwningAll(owners, resolver.InterfaceMethodSet(decl.node.Meta))
-		if len(ids) == 0 {
+		methods := resolver.InterfaceMethodNames(decl.node.Meta)
+		if len(methods) == 0 {
 			continue
 		}
-		byIface[decl.node.ID] = ids
-		for _, id := range ids {
-			candidates[id] = struct{}{}
+		set := make(map[string]struct{}, len(methods))
+		for _, name := range methods {
+			set[name] = struct{}{}
+		}
+		anchor := closureRarestMethodName(w, set)
+		if w.err != nil {
+			return
+		}
+		if anchor != "" {
+			anchors = append(anchors, ifaceAnchor{decl: decl, anchor: anchor})
 		}
 	}
-	if len(candidates) == 0 {
+	if len(anchors) == 0 {
 		return
 	}
-	list := make([]string, 0, len(candidates))
-	for id := range candidates {
+	// One owner read per distinct anchor, shared by every interface that
+	// anchors on it.
+	anchorOwners := make(map[string]map[string]struct{}, len(anchors))
+	for _, a := range anchors {
+		if _, done := anchorOwners[a.anchor]; done {
+			continue
+		}
+		owners := w.baseMethodOwners([]string{a.anchor})
+		if w.err != nil {
+			return
+		}
+		anchorOwners[a.anchor] = owners[a.anchor]
+	}
+	candidateIDs := make(map[string]struct{})
+	for _, a := range anchors {
+		for id := range anchorOwners[a.anchor] {
+			candidateIDs[id] = struct{}{}
+		}
+	}
+	if len(candidateIDs) == 0 {
+		return
+	}
+	list := make([]string, 0, len(candidateIDs))
+	for id := range candidateIDs {
 		list = append(list, id)
 	}
 	sort.Strings(list)
 	nodes := w.req.Base.GetNodesByIDs(list)
+	fullSets := w.baseMethodSetsByIDs(list)
 	if w.err != nil {
 		return
 	}
-	for _, decl := range moved {
-		for _, id := range byIface[decl.node.ID] {
+	for _, a := range anchors {
+		methods := resolver.InterfaceMethodNames(a.decl.node.Meta)
+		for id := range anchorOwners[a.anchor] {
 			node := nodes[id]
-			if node == nil || node.ID == decl.node.ID || node.FilePath == "" {
+			if node == nil || node.ID == a.decl.node.ID || node.FilePath == "" {
 				continue
 			}
 			if node.Kind != graph.KindType && node.Kind != graph.KindInterface {
 				continue
 			}
-			if !resolver.MethodSetGuessPairAllowed(node, decl.node) {
+			if !resolver.MethodSetGuessPairAllowed(node, a.decl.node) {
+				continue
+			}
+			if !closureMethodsContained(fullSets[id], methods) {
 				continue
 			}
 			dependents[node.FilePath] = struct{}{}
@@ -1447,25 +1773,41 @@ func (w *closureWalk) collectMovedInterfaceImplementers(
 // The link belongs to the changed file, so the interface only has to be in the
 // pass for the inference to see the pair: it is read and withheld, exactly like
 // the other context a changed file resolves into.
+//
+// The interfaces are looked up through a per-base method-name posting built
+// once per walk and only when at least one type actually moved, scoped to this
+// repository. For each moved type we take the union of posting[m] across its
+// post-change method set (a satisfied interface can be a strict subset of the
+// type's methods, so anchoring on one method would miss smaller interfaces),
+// deduplicate candidates, and verify the full subset relation.
+//
+// Closure cap: if a tiny new interface like `interface{ String() string }`
+// matches more files than the closure cap allows, closureWalk marks the report
+// truncated and falls back to the builder's existing bounded/full handling so
+// correctness is never silently traded away.
 func (w *closureWalk) collectBaseInterfaceSatisfiers(
 	impls []closureDeclaration,
+	methodSets map[string]map[string]struct{},
 	baseByID map[string]*graph.Node,
 	declared map[string]struct{},
 ) {
-	// A type's method set that did not move links the interfaces it linked
-	// before. Only the moved ones can reach a new interface, and asking the
-	// layer below first is what keeps a body edit from scanning the
-	// repository's interface nodes.
+	// A type whose post-change method set is the one the layer below already
+	// holds links the interfaces it linked before. Only the moved ones can
+	// reach a new interface, and asking the layer below first is what keeps a
+	// body edit from building the posting at all.
 	baseSets := w.baseTypeMethodSets(impls, baseByID)
 	if w.err != nil {
 		return
 	}
 	moved := make([]closureDeclaration, 0, len(impls))
 	for _, decl := range impls {
-		if base := baseSets[decl.node.ID]; base != nil && closureSameMethodSets(base, decl.methods) {
+		if decl.node == nil {
 			continue
 		}
-		if !resolver.MethodSetGuessPairAllowed(decl.node, decl.node) {
+		if !resolver.ImplementsByMethodSet(decl.node) {
+			continue
+		}
+		if base := baseSets[decl.node.ID]; base != nil && closureSameMethodSets(base, methodSets[decl.node.ID]) {
 			continue
 		}
 		moved = append(moved, decl)
@@ -1474,34 +1816,123 @@ func (w *closureWalk) collectBaseInterfaceSatisfiers(
 		return
 	}
 
-	ctx := w.buildContext()
-	visited := 0
-	for node := range w.req.Base.NodesByKind(graph.KindInterface) {
-		visited++
-		if visited%256 == 0 {
-			if err := ctx.Err(); err != nil {
-				w.err = err
-				return
-			}
-		}
-		if node == nil || node.FilePath == "" {
-			continue
-		}
-		if node.RepoPrefix != "" && node.RepoPrefix != w.req.RepoPrefix {
-			continue
-		}
-		methods := resolver.InterfaceMethodSet(node.Meta)
+	posting := w.baseInterfacePosting()
+	if w.err != nil || len(posting) == 0 {
+		return
+	}
+	for _, decl := range moved {
+		methods := methodSets[decl.node.ID]
 		if len(methods) == 0 {
 			continue
 		}
-		for _, decl := range moved {
-			if !resolver.MethodSetGuessPairAllowed(decl.node, node) {
+		seen := make(map[string]struct{})
+		for name := range methods {
+			for _, node := range posting[name] {
+				if node == nil || node.ID == "" || node.FilePath == "" {
+					continue
+				}
+				if _, dup := seen[node.ID]; dup {
+					continue
+				}
+				seen[node.ID] = struct{}{}
+				if !resolver.MethodSetGuessPairAllowed(decl.node, node) {
+					continue
+				}
+				if closureMethodsContained(methods, resolver.InterfaceMethodNames(node.Meta)) {
+					declared[node.FilePath] = struct{}{}
+					// The type's sibling method files are context too: the
+					// inference reads the type's whole method set, and a
+					// method declared in a sibling file is only visible if
+					// that file is read as well.
+					w.collectSiblingMethodFiles(decl, declared)
+				}
+			}
+		}
+	}
+}
+
+// baseInterfacePosting builds (once per walk, lazily when a type moves) a
+// method-name -> interface-nodes index over this repository's base interfaces.
+func (w *closureWalk) baseInterfacePosting() map[string][]*graph.Node {
+	if w.ifacePostingBuilt {
+		return w.ifacePosting
+	}
+	w.ifacePostingBuilt = true
+	posting := make(map[string][]*graph.Node)
+	for node := range w.req.Base.NodesByKind(graph.KindInterface) {
+		if node == nil || node.ID == "" || node.FilePath == "" {
+			continue
+		}
+		if node.RepoPrefix != "" && w.req.RepoPrefix != "" && node.RepoPrefix != w.req.RepoPrefix {
+			continue
+		}
+		if !resolver.ImplementsByMethodSet(node) {
+			continue
+		}
+		for _, name := range resolver.InterfaceMethodNames(node.Meta) {
+			if name == "" {
 				continue
 			}
-			if closureMethodsContained(decl.methods, methods) {
-				declared[node.FilePath] = struct{}{}
-				break
+			posting[name] = append(posting[name], node)
+		}
+	}
+	w.ifacePosting = posting
+	return posting
+}
+
+// closureRarestMethodName returns the method name in set that the layer below
+// owns the fewest methods for, or "" when the set is empty. It is the anchor
+// the interface posting is built from: every interface a type satisfies names
+// the anchor, so the posting is complete, and the rarest name keeps it small.
+func closureRarestMethodName(w *closureWalk, set map[string]struct{}) string {
+	if len(set) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(set))
+	for name := range set {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	rarest := ""
+	rarestCount := 0
+	for _, name := range names {
+		count := len(w.findNodesByName(name))
+		if w.err != nil {
+			return ""
+		}
+		if rarest == "" || count < rarestCount {
+			rarest, rarestCount = name, count
+		}
+	}
+	return rarest
+}
+
+// collectSiblingMethodFiles offers the layer below's files that declare methods
+// of decl's type, as declared context. The inference reads a type's whole
+// method set, so a method declared in a sibling file is only visible if that
+// file is read as well; without it the pass sees a partial set and the link
+// is missed. The sibling files are the files of the member_of edges into the
+// type, not every file in the directory: only a file that actually declares
+// one of the type's methods can move its set.
+func (w *closureWalk) collectSiblingMethodFiles(
+	decl closureDeclaration,
+	declared map[string]struct{},
+) {
+	if decl.node == nil || decl.node.FilePath == "" {
+		return
+	}
+	for _, edges := range w.req.Base.GetInEdgesByNodeIDs([]string{decl.node.ID}) {
+		for _, edge := range edges {
+			if edge == nil || edge.Kind != graph.EdgeMemberOf || edge.From == "" {
+				continue
 			}
+			if edge.FilePath == "" || edge.FilePath == decl.node.FilePath {
+				continue
+			}
+			if _, ok := declared[edge.FilePath]; ok {
+				continue
+			}
+			declared[edge.FilePath] = struct{}{}
 		}
 	}
 }
@@ -1580,6 +2011,51 @@ func (w *closureWalk) baseTypeMethodSets(
 			ids = append(ids, decl.node.ID)
 		}
 	}
+	out := make(map[string]map[string]struct{}, len(ids))
+	if len(ids) == 0 {
+		return out
+	}
+	sort.Strings(ids)
+	byOwner := make(map[string]string)
+	for owner, edges := range w.req.Base.GetInEdgesByNodeIDs(ids) {
+		for _, edge := range edges {
+			if edge == nil || edge.Kind != graph.EdgeMemberOf || edge.From == "" {
+				continue
+			}
+			byOwner[edge.From] = owner
+		}
+	}
+	if len(byOwner) == 0 {
+		return out
+	}
+	methodIDs := make([]string, 0, len(byOwner))
+	for id := range byOwner {
+		methodIDs = append(methodIDs, id)
+	}
+	sort.Strings(methodIDs)
+	nodes := w.req.Base.GetNodesByIDs(methodIDs)
+	for _, id := range methodIDs {
+		node := nodes[id]
+		if node == nil || node.Kind != graph.KindMethod || node.Name == "" {
+			continue
+		}
+		owner := byOwner[id]
+		set := out[owner]
+		if set == nil {
+			set = make(map[string]struct{})
+			out[owner] = set
+		}
+		set[node.Name] = struct{}{}
+	}
+	return out
+}
+
+// baseMethodSetsByIDs reads the full method set of each owner id in the layer
+// below, through the same member_of relation the method-set inference reads.
+// It is the candidate check behind the rarest-anchor search: an anchor
+// proposes owners, and only a candidate whose whole set covers the interface
+// counts.
+func (w *closureWalk) baseMethodSetsByIDs(ids []string) map[string]map[string]struct{} {
 	out := make(map[string]map[string]struct{}, len(ids))
 	if len(ids) == 0 {
 		return out
@@ -1973,6 +2449,15 @@ type closureRefs struct {
 	// added files make, with the method sets the method-set interface
 	// inference compares (see collectImplementsSatisfiers).
 	declarations []closureDeclaration
+	// siblingMethods holds methods attached via member_of to a receiver type
+	// not declared in the same file (Go sibling method files).
+	siblingMethods []closureSiblingMethod
+}
+
+type closureSiblingMethod struct {
+	dir      string
+	receiver string
+	method   string
 }
 
 // closureDeclaration is one type or interface declaration a changed or added
@@ -2083,19 +2568,27 @@ func (r *closureRefs) collectDeclarations(result *parser.ExtractionResult) {
 			methods: make(map[string]struct{}),
 		})
 	}
-	if len(byID) == 0 {
-		return
-	}
 	for _, edge := range result.Edges {
 		if edge == nil || edge.Kind != graph.EdgeMemberOf {
 			continue
 		}
-		idx, owned := byID[edge.To]
-		if !owned {
+		name := methodNames[edge.From]
+		if name == "" {
 			continue
 		}
-		if name := methodNames[edge.From]; name != "" {
+		if idx, owned := byID[edge.To]; owned {
 			r.declarations[idx].methods[name] = struct{}{}
+			continue
+		}
+		if sep := strings.LastIndex(edge.To, "::"); sep >= 0 {
+			receiver := edge.To[sep+2:]
+			if receiver != "" {
+				r.siblingMethods = append(r.siblingMethods, closureSiblingMethod{
+					dir:      path.Dir(r.current),
+					receiver: receiver,
+					method:   name,
+				})
+			}
 		}
 	}
 }

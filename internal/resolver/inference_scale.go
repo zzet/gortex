@@ -120,7 +120,11 @@ func overrideInferenceRepos(store graph.Store, scope map[string]bool) []string {
 	return sortedInferenceRepos(repos)
 }
 
-func interfaceMethodNames(meta map[string]any) []string {
+// InterfaceMethodNames is the method set the inference reads from an interface
+// node's Meta["methods"]. A caller that has to compare an interface the change
+// introduces with the copy the layer below holds reads both through this, so
+// the comparison is of the same set the inference compares.
+func InterfaceMethodNames(meta map[string]any) []string {
 	if meta == nil {
 		return nil
 	}
@@ -179,9 +183,11 @@ var declaredImplementationLanguages = map[string]bool{
 	"vbnet":  true,
 }
 
-// implementsByMethodSet reports whether a type or interface of this language
-// takes part in the method-set guess.
-func implementsByMethodSet(node *graph.Node) bool {
+// ImplementsByMethodSet reports whether a type or interface of this language
+// takes part in the method-set guess. It is shared with the sparse builder's
+// closure walk so its declaration filter applies exactly the same language
+// gates as InferImplements.
+func ImplementsByMethodSet(node *graph.Node) bool {
 	return node != nil && !declaredImplementationLanguages[node.Language]
 }
 
@@ -232,7 +238,7 @@ func methodSetGuessAllowed(typeLanguage, ifaceLanguage string) bool {
 // methodSetGuessPairAllowed applies both rules to a stored type and interface:
 // each takes part in the guess, and the pair is allowed across languages.
 func methodSetGuessPairAllowed(typeNode, ifaceNode *graph.Node) bool {
-	return implementsByMethodSet(typeNode) && implementsByMethodSet(ifaceNode) &&
+	return ImplementsByMethodSet(typeNode) && ImplementsByMethodSet(ifaceNode) &&
 		methodSetGuessAllowed(typeNode.Language, ifaceNode.Language)
 }
 
@@ -244,21 +250,13 @@ func MethodSetGuessPairAllowed(typeNode, ifaceNode *graph.Node) bool {
 	return methodSetGuessPairAllowed(typeNode, ifaceNode)
 }
 
-// InterfaceMethodSet is the method set the inference reads from an interface
-// node's Meta["methods"]. A caller that has to compare an interface the change
-// introduces with the copy the layer below holds reads both through this, so
-// the comparison is of the same set the inference compares.
-func InterfaceMethodSet(meta map[string]any) []string {
-	return interfaceMethodNames(meta)
-}
-
 func collectImplementationInterfaces(store graph.Store, repos []string) map[string][]implementationInterface {
 	byRepo := make(map[string][]implementationInterface)
 	for node := range graph.NodesInScopeSeq(store, repos, nil, graph.KindInterface) {
-		if !implementsByMethodSet(node) {
+		if !ImplementsByMethodSet(node) {
 			continue
 		}
-		methods := interfaceMethodNames(node.Meta)
+		methods := InterfaceMethodNames(node.Meta)
 		if len(methods) == 0 {
 			continue
 		}
@@ -282,7 +280,7 @@ func collectImplementationTypes(store graph.Store, repos []string, ifacesByRepo 
 		if owner.Kind != graph.KindType && owner.Kind != graph.KindInterface {
 			continue
 		}
-		if len(ifacesByRepo[owner.RepoPrefix]) == 0 || !implementsByMethodSet(owner) {
+		if len(ifacesByRepo[owner.RepoPrefix]) == 0 || !ImplementsByMethodSet(owner) {
 			continue
 		}
 		types := byRepo[owner.RepoPrefix]
@@ -324,7 +322,7 @@ func collectImplementationTypesProjected(
 		if owner == nil || (owner.Kind != graph.KindType && owner.Kind != graph.KindInterface) {
 			continue
 		}
-		if len(ifacesByRepo[owner.RepoPrefix]) == 0 || !implementsByMethodSet(owner) {
+		if len(ifacesByRepo[owner.RepoPrefix]) == 0 || !ImplementsByMethodSet(owner) {
 			continue
 		}
 		types := byRepo[owner.RepoPrefix]
