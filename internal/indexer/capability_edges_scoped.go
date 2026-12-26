@@ -445,16 +445,16 @@ func writeCapabilityEdgesForSources(
 		meta                   map[string]any
 	}
 	pending := make([]edgeSpec, 0)
-	seen := make(map[string]bool)
+	seen := make(map[string]int)
 	add := func(from, to string, kind graph.EdgeKind, origin, file string, line int, meta map[string]any) bool {
 		key := string(kind) + "\x00" + from + "\x00" + to
 		if via, _ := meta["via"].(string); via != "" {
 			key += "\x00" + via
 		}
-		if seen[key] {
+		if _, exists := seen[key]; exists {
 			return false
 		}
-		seen[key] = true
+		seen[key] = len(pending)
 		pending = append(pending, edgeSpec{
 			from: from, to: to, kind: kind, origin: origin, file: file, line: line, meta: meta,
 		})
@@ -493,21 +493,15 @@ func writeCapabilityEdgesForSources(
 				if add(edge.From, edge.To, graph.EdgeAccessesField, graph.OriginASTResolved,
 					edge.FilePath, edge.Line, map[string]any{"access": access}) {
 					fieldAccess++
-				} else {
-					for i := range pending {
-						s := &pending[i]
-						sVia, _ := s.meta["via"].(string)
-						if s.from == edge.From && s.to == edge.To && s.kind == graph.EdgeAccessesField && sVia == "" {
-							cur, _ := s.meta["access"].(string)
-							merged := mergeFieldAccess(cur, access)
-							if merged != cur {
-								if s.meta == nil {
-									s.meta = map[string]any{}
-								}
-								s.meta["access"] = merged
-							}
-							break
+				} else if idx, ok := seen[string(graph.EdgeAccessesField)+"\x00"+edge.From+"\x00"+edge.To]; ok {
+					s := &pending[idx]
+					cur, _ := s.meta["access"].(string)
+					merged := mergeFieldAccess(cur, access)
+					if merged != cur {
+						if s.meta == nil {
+							s.meta = map[string]any{}
 						}
+						s.meta["access"] = merged
 					}
 				}
 			case graph.EdgeCalls:

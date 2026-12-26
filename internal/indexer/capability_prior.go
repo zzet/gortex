@@ -80,13 +80,7 @@ func newCapabilityPrior() *capabilityPrior {
 // outgoing rows the way the per-save pass computes the new set: every field
 // it writes directly (a writes edge to a target the capability rows record as
 // a field access) and every field an accesses_field row records as written
-// (directly, or indirectly through a receiver call).
-//
-// The accesses_field rows alone are not that set: a source that both reads
-// and writes one field keeps a single direct row for it, and the whole-index
-// derivation keeps the read (capabilityRepresentativeLess), so a set read off
-// the rows misses the field and every save of such a method looked like a
-// change of its mutated set, expanding to every transitive receiver caller.
+// (access "write" or "read,write", directly or through a receiver call).
 func capabilityFieldWrites(out []*graph.Edge) map[string]struct{} {
 	fields := make(map[string]struct{})
 	set := make(map[string]struct{})

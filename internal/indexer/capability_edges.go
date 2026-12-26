@@ -130,7 +130,7 @@ func processExecMechanism(callee string) string {
 //   - EdgeReadsEnv: every reads_config edge whose target is a cfg::env::
 //     node, re-pointed at the same typed env-var node.
 //   - EdgeAccessesField: every reads / writes edge that lands on a
-//     KindField node, with Meta["access"] = read|write.
+//     KindField node, with Meta["access"] = read|write|read,write.
 //   - EdgeExecutesProcess: every calls edge whose callee is a known
 //     process-exec API, pointed at a synthetic typed process node
 //     (string::process::<mechanism>).
