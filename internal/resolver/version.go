@@ -144,7 +144,10 @@ import (
 // repository when its own imports show the module path, not to an external package.
 // A Go or C# call whose method is away for a while is not linked to the only other
 // method of the name, and a Rust call on a value never binds to a function.
-const ResolutionSemanticsVersion = 36
+// A commit or working-tree layer no longer hides the outgoing links that other
+// files record at a builtin or at an external symbol of the type checker, so
+// stored layers that hide them must rebuild.
+const ResolutionSemanticsVersion = 37
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
