@@ -23,6 +23,12 @@ import (
 // first. Matches the prior gob.gz cap.
 const maxNotesCap = 5000
 
+// legacyImportFailedMsg is logged when the import of a pre-SQLite notes,
+// memories, scopes or notebook store failed. The error next to it names the
+// file. Its entries are missing until an import succeeds, which every start
+// tries again.
+const legacyImportFailedMsg = "could not import saved entries of an older version; repair the file named in the error, or move it away to stop this warning"
+
 // notesManager owns the session-memory side-store: thread-safe note
 // CRUD backed by the SQLite sidecar DB. Mirrors the lifecycle of
 // feedbackManager — one per server, init-once, sidecar-or-noop.
@@ -85,7 +91,7 @@ func (nm *notesManager) openLocked() error {
 		nm.sidecar = sidecar
 		nm.openErr = nil
 		if err := sidecar.MigrateLegacyNotes(nm.repoKey, nm.legacyDir); err != nil {
-			nm.warn("migrate legacy notes failed", zap.Error(err))
+			nm.warn(legacyImportFailedMsg, zap.Error(err))
 		}
 		rows, err := sidecar.LoadNotesRows(nm.repoKey)
 		if err != nil {
@@ -108,7 +114,7 @@ func newNotesManagerFromSidecar(sidecar *persistence.SidecarStore, repoKey, lega
 	nm := &notesManager{sidecar: sidecar, repoKey: repoKey, legacyDir: legacyDir, logger: logger}
 	if sidecar != nil {
 		if err := sidecar.MigrateLegacyNotes(repoKey, legacyDir); err != nil {
-			nm.warn("migrate legacy notes failed", zap.Error(err))
+			nm.warn(legacyImportFailedMsg, zap.Error(err))
 		}
 		rows, err := sidecar.LoadNotesRows(repoKey)
 		if err != nil {

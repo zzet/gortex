@@ -53,7 +53,7 @@ func CaveatsForZeroImpactContext(ctx context.Context, g Reader, ids []string) ([
 			continue
 		}
 		p := &probes[i]
-		p.class = incomingUsageClass(in[id])
+		p.class = incomingUsageClass(n, in[id])
 		if p.class != ZeroEdgeLikelyUnused || !complete {
 			continue
 		}
@@ -62,8 +62,9 @@ func CaveatsForZeroImpactContext(ctx context.Context, g Reader, ids []string) ([
 			extra = append(extra, p.file)
 		}
 		extra = append(extra, p.names...)
-		// An incoming edge already proves the symbol was indexed.
-		if len(in[id]) == 0 {
+		// Structural edges prove indexing, but an unstamped Rust function
+		// can also carry a harness attribute on its outgoing side.
+		if len(in[id]) == 0 || rustHarnessCandidate(n) {
 			needOut = append(needOut, id)
 		}
 	}
@@ -90,6 +91,9 @@ func CaveatsForZeroImpactContext(ctx context.Context, g Reader, ids []string) ([
 				p.class = ZeroEdgeCoverageIncomplete
 				break
 			}
+		}
+		if rustHarnessCandidate(nodes[id]) && HasRustHarnessAttribute(out[id]) {
+			p.class = ZeroEdgeTestEntryPoint
 		}
 		if p.class == ZeroEdgeLikelyUnused {
 			// Positive consumer evidence survives a partial scan. Absence of

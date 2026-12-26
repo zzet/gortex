@@ -17,7 +17,7 @@ func TestGoExtractor_ReceiverConstructor(t *testing.T) {
 		{"function of the package", "x := NewStore(); x.Load()", "NewStore"},
 		{"function of an imported package", "x := lib.NewStore(); x.Load()", "lib.NewStore"},
 		{"first of two results", "x, err := NewStore(); x.Load(); _ = err", "NewStore"},
-		{"second of two results", "s, x := NewStore(); x.Load(); _ = s", nil},
+		{"second of two results", "var x Store; s, x := NewStore(); x.Load(); _ = s", nil},
 		{"first of two constructors", "x, y := NewStore(), NewIndex(); x.Load(); _ = y", "NewStore"},
 		{"second of two constructors", "y, x := NewIndex(), NewStore(); x.Load(); _ = y", "NewStore"},
 		{"method called like a constructor", "x := factory.NewStore(); x.Load()", nil},
