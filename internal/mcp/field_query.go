@@ -2,12 +2,19 @@ package mcp
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
 )
 
@@ -327,6 +334,8 @@ type pathFilterResult struct {
 	pinnedRepo string
 	hasForeign bool
 	fq         fieldQuery
+	// err refuses the request: an absolute path names a checkout it does not search.
+	err error
 }
 
 func narrowRepoAllow(allow map[string]bool, pinnedRepo string) (map[string]bool, bool) {
@@ -347,6 +356,66 @@ func applyPinnedRepo(resolved *ResolvedScope, pinnedRepo string) bool {
 	return disjoint
 }
 
+// relativeToSelectedRoot returns the part of p beneath root, "" for root itself.
+// It compares as the lookup that selected root for p did.
+func relativeToSelectedRoot(p, root string) string {
+	rel, ok := pathkey.RelativeTo(p, root)
+	if !ok {
+		rel, _ = pathkey.RelativeTo(pathkey.CanonicalPath(p), pathkey.CanonicalPath(root))
+	}
+	return rel
+}
+
+// mapAbsolutePathFilters rewrites, in place, each absolute filter inside a
+// tracked root to the repo-prefixed spelling the graph uses, and returns the
+// repositories it mapped to. A path in another checkout of a searched repository
+// is refused, because the files of the searched checkout would answer for it. A
+// path under no known root keeps its spelling: "/pkg/sub" is also a
+// repository-relative filter.
+func (s *Server) mapAbsolutePathFilters(ctx context.Context, view viewPathRoot, paths []string) ([]string, error) {
+	var repos []string
+	for i, p := range paths {
+		if s.multiIndexer == nil || !filepath.IsAbs(p) {
+			continue
+		}
+		inView := view.contains(p)
+		checkout, found, err := s.checkoutForAbsoluteFilter(ctx, p, inView)
+		if err != nil {
+			// A catalog fault must not fail the search. It loses only the
+			// checkout match: the repository mapping and the refusals below
+			// need no catalog.
+			if s.logger != nil {
+				s.logger.Debug("mcp: absolute path filter checkout lookup", zap.String("path", p), zap.Error(err))
+			}
+			checkout, found = store_sqlite.Checkout{}, false
+		}
+		// Only a checkout nested in the view owns a path that the view contains.
+		if inView && (!found || pathkey.EqualPaths(checkout.RootPath, view.root) || !view.contains(checkout.RootPath)) {
+			continue
+		}
+		if found && pathkey.EqualPaths(checkout.RootPath, view.root) {
+			paths[i] = filepath.Join(view.root, relativeToSelectedRoot(p, view.root))
+			continue
+		}
+		if found && checkout.EffectiveMode == store_sqlite.CheckoutModeAutomatic && s.checkoutInSessionScope(ctx, checkout) == nil {
+			return nil, graphview.NewViewError(graphview.CodeSelectorConflict, fmt.Sprintf(
+				"path %q is in a linked worktree this request does not search; select it with view:{kind:\"worktree\",path:%q}", p, checkout.RootPath))
+		}
+		repo := s.multiIndexer.RepoForFile(p)
+		if repo == "" {
+			continue
+		}
+		root, _ := s.multiIndexer.RepoRoot(repo)
+		if repo == view.repoPrefix {
+			return nil, graphview.NewViewError(graphview.CodeSelectorConflict, fmt.Sprintf(
+				"path %q is in the checkout at %q, which this request does not search; select it with view:{kind:\"base\",graph_id:%q}", p, root, indexer.GraphIDFor(repo)))
+		}
+		paths[i] = joinRepoPrefix(repo, filepath.ToSlash(relativeToSelectedRoot(p, root)))
+		repos = append(repos, repo)
+	}
+	return repos, nil
+}
+
 func (s *Server) resolvePathFilter(ctx context.Context, req mcp.CallToolRequest, fq fieldQuery) pathFilterResult {
 	var rawPaths []string
 	for p := range strings.SplitSeq(req.GetString("path", ""), ",") {
@@ -364,8 +433,21 @@ func (s *Server) resolvePathFilter(ctx context.Context, req mcp.CallToolRequest,
 		}
 	}
 	view := requestViewPathRoot(ctx)
+	absRepos, err := s.mapAbsolutePathFilters(ctx, view, rawPaths)
+	if err != nil {
+		return pathFilterResult{fq: fq, err: err}
+	}
+	if fqIdx >= 0 {
+		fq.Path = rawPaths[fqIdx]
+	}
 	if view.root == "" || requestReadsCommittedTree(ctx) {
-		return pathFilterResult{paths: rawPaths, fq: fq}
+		pf := pathFilterResult{paths: rawPaths, fq: fq}
+		if len(absRepos) > 0 {
+			home, _ := s.sessionLocality(ctx)
+			pf.tracked = s.repoPrefixesSnapshot()
+			pf.hasForeign = slices.ContainsFunc(absRepos, func(repo string) bool { return repo != home })
+		}
+		return pf
 	}
 	if fq.Repo != "" && fq.Repo != "*" {
 		if p := s.resolveRepoPrefixForRequest(ctx, fq.Repo); p != "" {

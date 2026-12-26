@@ -7,7 +7,7 @@ GORTEX_EVAL_PORT="${GORTEX_EVAL_PORT:-4747}"
 GORTEX_EVAL_URL="http://127.0.0.1:${GORTEX_EVAL_PORT}"
 
 # Try eval-server (fast path)
-response=$(curl -sf -X POST "${GORTEX_EVAL_URL}/tool/graph_stats" \
+response=$(curl -sf -X POST "${GORTEX_EVAL_URL}/v1/tools/graph_stats" \
     -H "Content-Type: application/json" \
     -d '{}' 2>/dev/null) && server_ok=true || server_ok=false
 

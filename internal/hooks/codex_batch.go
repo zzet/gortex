@@ -96,6 +96,7 @@ func (e *codexBatchEvent) fingerprint() string {
 	}
 	return batchDigest(data)
 }
+
 // runCodexBatchPreToolUse reports whether this call expects PostToolUse evidence.
 
 func runCodexBatchPreToolUse(e codexBatchEvent, mode CodexMode) bool {

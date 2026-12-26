@@ -497,8 +497,9 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			return detectDiffError(err, repoRoot), nil
 		}
 	}
-	var unjoined []string
+	var unjoined, symbolIDs []string
 	respond := func(result map[string]any) (*mcp.CallToolResult, error) {
+		result["impact_seed_ids"] = symbolIDs
 		if target.file != "" {
 			result["target_file"] = target.file
 		}
@@ -578,10 +579,13 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	if fileChanges == nil {
 		fileChanges = []analysis.FileChange{}
 	}
-	// Run impact analysis strictly on tracked changed symbols: untracked files
-	// are reported in changed_files/file_changes/changed_symbols but never
-	// seed impact traversal or relation-freshness waits.
-	symbolIDs := diffPrediction(repoPrefix, diff).impactIDs
+	// Without a graph reader the Git diff is file-only, so there are no seeds.
+	// Untracked files and symbols stay in the inventory but never seed the
+	// impact walk or relation-freshness waits.
+	symbolIDs = comp.impactIDs
+	if symbolIDs == nil {
+		symbolIDs = []string{}
+	}
 	counts := func(affected int) map[string]int {
 		return map[string]int{
 			"repos":        1,

@@ -94,6 +94,10 @@ func compactDetectConsumer(payload map[string]any, files []string, symbols []ana
 	for _, row := range symbols {
 		fmt.Fprintf(&b, "changed_symbol\t%q\t%q\t%q\t%q\t%d\n", row.Kind, row.ID, row.Name, row.FilePath, row.Line)
 	}
+	seedIDs, _ := payload["impact_seed_ids"].([]string)
+	for _, id := range seedIDs {
+		fmt.Fprintf(&b, "impact_seed_id\t%q\n", id)
+	}
 	// Checkout-unavailable answers have no relation label. Preserve that
 	// explicit incompleteness instead of treating their empty symbol set as fresh.
 	if complete, exists := payload["complete"].(bool); exists {

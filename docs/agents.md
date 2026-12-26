@@ -684,6 +684,18 @@ Lifecycle hooks and read-only graph subagents live in the external
 omp plugin install github:gortexhq/ohmypi
 ```
 
+In OMP's `bash` tool, run `mcp-gortex <command> --help` for arguments,
+for example `mcp-gortex explore --help`. To send the full argument object:
+
+```bash
+mcp-gortex explore -j '{"operation":"task","task":"Trace the configuration loader"}'
+```
+
+In JavaScript `eval`, the equivalent is
+`await gortex.explore({operation:"task",task:"Trace the configuration loader"})`
+(see `help://eval/gortex`). If your version lists individual MCP tools instead,
+use those names directly. MCP tool identifiers are not shell commands.
+
 ### opencode
 
 The MCP config is written to a root `opencode.json` (or merged into an
@@ -732,8 +744,9 @@ presence, so stdio servers don't need a type field.
 
 **Path changed in 2026.** Current canonical path is
 `~/.codeium/mcp_config.json`. The legacy
-`~/.codeium/windsurf/mcp_config.json` is left in place unless
-`--force` is passed, which removes it as part of the migration.
+`~/.codeium/windsurf/mcp_config.json` is left in place. `--force`
+removes only the `gortex` entry from it and keeps your other servers.
+If nothing else is left, the file is moved to a `.bak-<time>` backup.
 
 ### zed
 

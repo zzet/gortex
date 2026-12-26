@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -131,9 +132,85 @@ func TestPickIncrementalFiles_RespectsLimit(t *testing.T) {
 	}
 }
 
-func TestTouchFile_MissingFileSilent(t *testing.T) {
-	if err := touchFile(filepath.Join(t.TempDir(), "missing.go")); err != nil {
-		t.Errorf("missing file should not error, got %v", err)
+func TestTouchFile_MissingFileErrors(t *testing.T) {
+	if err := touchFile(filepath.Join(t.TempDir(), "missing.go")); err == nil {
+		t.Error("missing file should error")
+	}
+}
+
+func TestTouchIncrementalFiles_JoinsRepoRoot(t *testing.T) {
+	repo := t.TempDir()
+	elsewhere := t.TempDir()
+
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	files := []string{"a.go", "sub/b.go"}
+	for _, rel := range files {
+		path := filepath.Join(repo, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("// x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A decoy with the same name in the current directory must not be
+	// touched when the benchmark runs from somewhere else.
+	decoy := filepath.Join(elsewhere, "a.go")
+	if err := os.WriteFile(decoy, []byte("// decoy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(decoy, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	oldwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldwd) })
+	if err := os.Chdir(elsewhere); err != nil {
+		t.Fatal(err)
+	}
+
+	touched, err := touchIncrementalFiles(repo, files)
+	if err != nil {
+		t.Fatalf("touchIncrementalFiles: %v", err)
+	}
+	if touched != len(files) {
+		t.Fatalf("touched = %d, want %d", touched, len(files))
+	}
+	for _, rel := range files {
+		st, err := os.Stat(filepath.Join(repo, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.ModTime().After(old) {
+			t.Errorf("%s mtime = %v, want after %v", rel, st.ModTime(), old)
+		}
+	}
+	decoySt, err := os.Stat(decoy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !decoySt.ModTime().Equal(old) {
+		t.Errorf("decoy in cwd was touched: mtime = %v, want %v", decoySt.ModTime(), old)
+	}
+}
+
+func TestTouchIncrementalFiles_MissingFileFails(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "a.go"), []byte("// x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	touched, err := touchIncrementalFiles(repo, []string{"a.go", "missing.go"})
+	if err == nil {
+		t.Fatal("expected error for missing file")
+	}
+	if touched != 1 {
+		t.Errorf("touched = %d, want 1", touched)
 	}
 }
 

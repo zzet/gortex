@@ -2214,6 +2214,9 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 	// same way search_symbols does. The residual text drives
 	// keyword extraction.
 	pf := s.resolvePathFilter(ctx, req, parseFieldQuery(task))
+	if pf.err != nil {
+		return mcp.NewToolResultError(pf.err.Error()), nil
+	}
 	taskFQ := pf.fq
 	if taskFQ.Text != "" {
 		task = taskFQ.Text

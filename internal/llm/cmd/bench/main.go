@@ -163,10 +163,9 @@ func runOne(spec modelSpec, qs []question, ctxSize int, systemExtras string, bac
 	cfg := llm.Config{
 		Provider: "local",
 		Local: llm.LocalConfig{
-			Model:     spec.Path,
-			Ctx:       ctxSize,
-			GPULayers: 999,
-			Template:  spec.Template,
+			Model:    spec.Path,
+			Ctx:      ctxSize,
+			Template: spec.Template,
 		},
 	}.ApplyDefaults()
 	prov, err := provider.New(cfg)

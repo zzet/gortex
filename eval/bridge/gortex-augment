@@ -38,7 +38,7 @@ fi
 payload="$payload}"
 
 # Try eval-server with timeout (augmentation must be fast)
-response=$(curl -sf -X POST "${GORTEX_EVAL_URL}/augment" \
+response=$(curl -sf -X POST "${GORTEX_EVAL_URL}/v1/augment" \
     -H "Content-Type: application/json" \
     --max-time "$AUGMENT_TIMEOUT" \
     -d "$payload" 2>/dev/null) && server_ok=true || server_ok=false

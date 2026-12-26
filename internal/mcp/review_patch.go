@@ -1,0 +1,246 @@
+package mcp
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/zzet/gortex/internal/analysis"
+)
+
+func (s *Server) handleReviewPatch(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	filters, err := parsePatchFilters(req)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	text, id, scope, err := s.reviewPatchSource(ctx, req)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	files, err := analysis.ParseReviewPatch(text)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	stream, err := filters.selectPatch(files, id, scope)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	start, err := stream.resume(req)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	asGCX, asTOON := s.isGCX(ctx, req), s.isTOON(ctx, req)
+	budget := effectiveBudget(req)
+	if budget > 0 {
+		budget = max(1, budget-routedViewJSONReserve(ctx, asTOON))
+	}
+	body, err := stream.render(start, budget, func(page patchPage) ([]byte, error) {
+		return encodePatch(page, asGCX, asTOON)
+	})
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return mcp.NewToolResultText(string(body)), nil
+}
+
+type patchFilters struct {
+	Paths, ExcludePaths, HunkIDs []string
+}
+
+// Treat selectors as sets. Never silently discard a malformed selector: in
+// particular, dropping an exclusion would widen the returned patch. Each
+// selector is read by its literal name so the argument lint can check it
+// against the tool's schema.
+func parsePatchFilters(req mcp.CallToolRequest) (patchFilters, error) {
+	var filters patchFilters
+	var err error
+	if filters.Paths, err = parsePatchSelector(req, "paths"); err != nil {
+		return filters, err
+	}
+	if filters.ExcludePaths, err = parsePatchSelector(req, "exclude_paths"); err != nil {
+		return filters, err
+	}
+	if filters.HunkIDs, err = parsePatchSelector(req, "hunk_ids"); err != nil {
+		return filters, err
+	}
+	return filters, nil
+}
+
+// parsePatchSelector returns the sorted, deduplicated strings of the array
+// argument name, or nil when it is absent or empty. Every selector but
+// hunk_ids holds repository-relative path patterns, which are validated.
+func parsePatchSelector(req mcp.CallToolRequest, name string) ([]string, error) {
+	raw, ok := req.GetArguments()[name]
+	if !ok {
+		return nil, nil
+	}
+	var values []string
+	switch v := raw.(type) {
+	case []string:
+		values = slices.Clone(v)
+	case []any:
+		for _, item := range v {
+			str, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("%s must contain strings", name)
+			}
+			values = append(values, str)
+		}
+	default:
+		return nil, fmt.Errorf("%s must be an array of strings", name)
+	}
+	if name != "hunk_ids" {
+		if len(values) > 64 {
+			return nil, fmt.Errorf("%s accepts at most 64 patterns", name)
+		}
+		for _, pattern := range values {
+			if len(pattern) > maxGlobBytes || strings.Count(pattern, "/") >= maxGlobSegments || !fs.ValidPath(pattern) || pattern == "." || strings.ContainsAny(pattern, "\\\x00") || (len(pattern) > 1 && pattern[1] == ':') {
+				return nil, fmt.Errorf("%s requires safe repository-relative path patterns", name)
+			}
+			if _, err := path.Match(pattern, ""); err != nil {
+				return nil, fmt.Errorf("invalid %s pattern: %w", name, err)
+			}
+		}
+	}
+	if len(values) == 0 {
+		return nil, nil
+	}
+	slices.Sort(values)
+	return slices.Compact(values), nil
+}
+
+type patchGlobs []compiledGlob
+
+func newPatchGlobs(patterns []string) patchGlobs {
+	globs := make(patchGlobs, len(patterns))
+	for i, p := range patterns {
+		globs[i] = compileGlob(p)
+	}
+	return globs
+}
+
+func (globs patchGlobs) matches(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, g := range globs {
+		if g.match(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// Headers are stream items too: a file may have no hunks, or its metadata
+// alone may exceed the page budget. Indexes refer to the unfiltered input.
+type patchItem struct {
+	file  *analysis.UnifiedFileDiff
+	index int
+	hunk  *analysis.UnifiedHunk
+	id    string
+}
+
+func (item patchItem) text() string {
+	if item.hunk != nil {
+		return item.hunk.RawDiff
+	}
+	return item.file.RawHeader
+}
+
+type patchStream struct {
+	id, scope                 string
+	fingerprint               [32]byte
+	items                     []patchItem
+	files, hunks, unavailable int
+}
+
+func (filters patchFilters) selectPatch(files []analysis.UnifiedFileDiff, id, scope string) (patchStream, error) {
+	query, _ := json.Marshal([]any{id, filters})
+	stream := patchStream{id: id, scope: scope, fingerprint: sha256.Sum256(query)}
+	include, exclude := newPatchGlobs(filters.Paths), newPatchGlobs(filters.ExcludePaths)
+	wanted := setOfStrings(filters.HunkIDs)
+	for i := range files {
+		file := &files[i]
+		matches := func(globs patchGlobs) bool {
+			return globs.matches(file.Path()) || (file.OldPath != file.Path() && globs.matches(file.OldPath))
+		}
+		selected := (len(include) == 0 || matches(include)) && !matches(exclude)
+		if !selected && len(wanted) == 0 {
+			continue
+		}
+		begin := len(stream.items)
+		if selected {
+			stream.items = append(stream.items, patchItem{file: file, index: i})
+		}
+		for j := range file.Hunks {
+			digest := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d", id, i, j)))
+			hid := fmt.Sprintf("h_%x", digest[:12])
+			if len(filters.HunkIDs) > 0 {
+				if !wanted[hid] {
+					continue
+				}
+				delete(wanted, hid)
+			}
+			if selected {
+				stream.items = append(stream.items, patchItem{file: file, index: i, hunk: &file.Hunks[j], id: hid})
+				stream.hunks++
+			}
+		}
+		if selected {
+			if len(filters.HunkIDs) > 0 && len(stream.items) == begin+1 {
+				stream.items = stream.items[:begin]
+			} else {
+				stream.files++
+				if file.Malformed {
+					stream.unavailable++
+				}
+			}
+		}
+	}
+	if len(wanted) > 0 {
+		return stream, errors.New("unknown or stale hunk_ids; request the patch again without hunk_ids")
+	}
+	return stream, nil
+}
+
+type patchPosition struct{ item, offset int }
+
+func (s patchStream) cursor(pos patchPosition) string {
+	if pos.item == len(s.items) {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("patch2:%x:%d:%d", s.fingerprint, pos.item, pos.offset)))
+	return encodeResumeCursor(pos.item, fmt.Sprintf("patch2:%d:%x", pos.offset, sum[:12]))
+}
+
+func (s patchStream) resume(req mcp.CallToolRequest) (patchPosition, error) {
+	raw, present := req.GetArguments()["cursor"]
+	if !present {
+		return patchPosition{}, nil
+	}
+	token, _ := raw.(string)
+	i, tag := decodeTaggedCursor(token)
+	_, rest, _ := strings.Cut(tag, ":")
+	offset, _, _ := strings.Cut(rest, ":")
+	n, err := strconv.Atoi(offset)
+	pos := patchPosition{i, n}
+	// Canonical round trip also rejects the shared decoder's malformed-token
+	// fallback, extra fields, and changes to either coordinate.
+	if err != nil || i >= len(s.items) || n < 0 || (n > 0 && (n >= len(s.items[i].text()) || !utf8.RuneStart(s.items[i].text()[n]))) || s.cursor(pos) != token {
+		return patchPosition{}, errors.New("invalid or stale patch cursor; restart without cursor")
+	}
+	return pos, nil
+}

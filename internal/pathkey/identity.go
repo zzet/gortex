@@ -108,6 +108,22 @@ func HasPathPrefix(path, root string) bool {
 	return strings.HasPrefix(fp, fr+sep)
 }
 
+// RelativeTo returns the part of path beneath root in path's own spelling, and
+// "" when path is root. It accepts exactly the paths HasPathPrefix accepts.
+func RelativeTo(path, root string) (string, bool) {
+	if !HasPathPrefix(path, root) {
+		return "", false
+	}
+	sep := string(filepath.Separator)
+	// Folding can change byte lengths but never the number of components.
+	depth := strings.Count(strings.TrimSuffix(filepath.Clean(root), sep), sep) + 1
+	parts := strings.SplitN(filepath.Clean(path), sep, depth+1)
+	if len(parts) <= depth {
+		return "", true
+	}
+	return parts[depth], true
+}
+
 // NormalizeVolume returns p with its Windows-style volume component
 // (drive letter or UNC root) upper-cased, e.g. "c:\x" -> "C:\x". It is a
 // no-op when there is no volume component (every POSIX path) and when the
