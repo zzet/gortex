@@ -641,7 +641,7 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 		}
 		currentType, method = inner, nil
 	}
-	for ti, token := range tokens {
+	for _, token := range tokens {
 		if token == "" {
 			return ""
 		}
@@ -683,7 +683,7 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 			if found == nil {
 				return ""
 			}
-			if defaultOwner != "" && ti == 0 {
+			if defaultOwner != "" {
 				if !rustMethodOwnerDerivesDefault(g, found) {
 					return ""
 				}

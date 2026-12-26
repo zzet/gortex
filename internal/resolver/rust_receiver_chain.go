@@ -11,6 +11,22 @@ import (
 // nodes as rust_return_raw and on field nodes as field_type, so a chain
 // step can unwrap a wrapper from those declarations alone.
 
+// rustStripRefTypeName strips a leading &, lifetime, and mut.
+func rustStripRefTypeName(raw string) string {
+	t := strings.TrimSpace(raw)
+	t = strings.TrimPrefix(t, "&mut ")
+	t = strings.TrimPrefix(t, "&")
+	t = strings.TrimSpace(t)
+	if strings.HasPrefix(t, "'") {
+		if i := strings.IndexAny(t, " \t"); i >= 0 {
+			t = strings.TrimSpace(t[i:])
+			t = strings.TrimPrefix(t, "mut ")
+			t = strings.TrimSpace(t)
+		}
+	}
+	return t
+}
+
 // rustChainReturnRaw is the verbatim return type of a call/method node:
 // the raw generic spelling when stamped, Self resolved to the owner,
 // otherwise the stripped chain/return base.
@@ -24,6 +40,9 @@ func rustChainReturnRaw(method *graph.Node) string {
 		}
 	}
 	if raw, _ := method.Meta["rust_return_raw"].(string); raw != "" && raw != "Self" {
+		if rustStripRefTypeName(raw) == "Self" {
+			return nodeReceiverType(method)
+		}
 		return raw
 	}
 	if owner, _ := method.Meta["rust_chain_return"].(string); owner != "" {

@@ -641,7 +641,7 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 				}
 			}
 			stampRustReturnType(meta, raw)
-			if raw == "Self" || raw == implType {
+			if t := rustStripRefType(raw); t == "Self" || t == implType {
 				meta["rust_returns_self"] = true
 			}
 		}
@@ -1868,6 +1868,9 @@ func (e *RustExtractor) emitTraitMethodNode(traitName, name string, def *parser.
 	}
 	if raw := rustRawReturnType(def.Node, src); raw != "" {
 		stampRustReturnType(meta, raw)
+		if rustStripRefType(raw) == "Self" {
+			meta["rust_returns_self"] = true
+		}
 	}
 	if tps := rustTypeParams(def.Node, src); len(tps) > 0 {
 		meta["type_params"] = tps
@@ -1904,6 +1907,23 @@ func rustDeclName(decl *sitter.Node, src []byte) string {
 
 // Preserve the receiver's qualified path when the short return_type would
 // lose it. The next selector must resolve in the callee's module.
+// rustStripRefType strips a leading &, lifetime, and mut from a return
+// type spelling ("&mut Self" -> "Self", "&'a mut T" -> "T").
+func rustStripRefType(raw string) string {
+	t := strings.TrimSpace(raw)
+	t = strings.TrimPrefix(t, "&mut ")
+	t = strings.TrimPrefix(t, "&")
+	t = strings.TrimSpace(t)
+	if strings.HasPrefix(t, "'") {
+		if i := strings.IndexAny(t, " \t"); i >= 0 {
+			t = strings.TrimSpace(t[i:])
+			t = strings.TrimPrefix(t, "mut ")
+			t = strings.TrimSpace(t)
+		}
+	}
+	return t
+}
+
 func stampRustReturnType(meta map[string]any, raw string) {
 	if rt := normalizeRustTypeName(raw); rt != "" {
 		meta["return_type"] = rt

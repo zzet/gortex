@@ -222,7 +222,7 @@ func (b rustReceiverBindings) selector(c rustDeferredCall) map[string]any {
 	}
 	// Follow the root binding at its initializer, not at a later call that
 	// might see a new binding of the same name.
-	for depth := 0; depth < 16; depth++ {
+	for depth := 0; depth < 64; depth++ {
 		root, tail, _ := strings.Cut(chain, ".")
 		if strings.Contains(root, "::") || strings.HasSuffix(strings.TrimSuffix(root, "?"), "()") {
 			meta := map[string]any{"rust_recv_expr": chain}

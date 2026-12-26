@@ -160,3 +160,27 @@ fn g(pats: &[Glob]) {
 	}
 	assert.Equal(t, 3, n)
 }
+
+// &mut Self / &'a mut Self returns are Self returns for chain
+// following, exactly like a plain Self return.
+func TestRustChainReceiver_MutSelfReturnStamp(t *testing.T) {
+	src := `struct Builder;
+impl Builder {
+    fn configure(&mut self) -> &mut Self { self }
+    fn named<'a>(&'a mut self) -> &'a mut Self { self }
+    fn plain(&mut self) -> Self { Builder }
+}`
+	e := NewRustExtractor()
+	result, err := e.Extract("app.rs", []byte(src))
+	require.NoError(t, err)
+	for _, name := range []string{"configure", "named", "plain"} {
+		var found bool
+		for _, n := range result.Nodes {
+			if n.Name == name && n.Kind == graph.KindMethod {
+				found = true
+				assert.Equal(t, true, n.Meta["rust_returns_self"], name)
+			}
+		}
+		require.True(t, found, name)
+	}
+}
