@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/agents"
@@ -103,6 +104,91 @@ func AssertIdempotent(t *testing.T, a agents.Adapter, env agents.Env) {
 			t.Fatalf("expected all skips on re-run, got %s for %s", f.Action, f.Path)
 		}
 	}
+}
+
+// AssertCommentedConfigKept checks an adapter whose program reads its JSON
+// settings with comments: what the user has in the file at path stays, gortex
+// is added to the object under keys, the original is kept as a backup, and
+// later runs change nothing and make no further backup.
+func AssertCommentedConfigKept(t *testing.T, a agents.Adapter, env agents.Env, path string, keys ...string) {
+	t.Helper()
+	original := "// my settings\n{\n  \"theme\": \"dark\", /* at night */\n  \"page\": \"https://example.com/a//b,}\",\n  \"" +
+		strings.Join(keys, `": {"`) + `": {"mine": {"command": "my-server"},}` + strings.Repeat("}", len(keys)-1) + ",\n}\n"
+	writeFile(t, path, original)
+	if _, err := a.Apply(env, agents.ApplyOpts{}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	root := ReadJSON(t, path)
+	servers := root
+	for _, key := range keys {
+		servers, _ = servers[key].(map[string]any)
+	}
+	mine, _ := servers["mine"].(map[string]any)
+	if root["theme"] != "dark" || root["page"] != "https://example.com/a//b,}" || mine["command"] != "my-server" {
+		t.Errorf("the user's settings are not all there: %v", root)
+	}
+	if servers["gortex"] == nil {
+		t.Errorf("no gortex entry: %v", root)
+	}
+	backups, _ := filepath.Glob(path + ".bak*")
+	if len(backups) != 1 || readFile(t, backups[0]) != original {
+		t.Fatalf("want one backup with the original, got %v", backups)
+	}
+	if log, ok := env.Stderr.(*bytes.Buffer); !ok || !strings.Contains(log.String(), "had comments, which are not kept; backup saved to "+backups[0]) {
+		t.Errorf("the log does not name the backup:\n%v", env.Stderr)
+	}
+
+	merged := readFile(t, path)
+	for _, opts := range []agents.ApplyOpts{{}, {Force: true}} {
+		if _, err := a.Apply(env, opts); err != nil {
+			t.Fatalf("apply again: %v", err)
+		}
+		if again, _ := filepath.Glob(path + ".bak*"); len(again) != 1 || readFile(t, path) != merged {
+			t.Errorf("a later run (force %v) must change nothing, got backups %v and:\n%s", opts.Force, again, readFile(t, path))
+		}
+	}
+}
+
+// AssertBrokenConfigBackedUp checks that a broken settings file at path is
+// replaced only once its backup is written.
+func AssertBrokenConfigBackedUp(t *testing.T, a agents.Adapter, env agents.Env, path string) {
+	t.Helper()
+	broken := "{\"theme\": \"dark\", // the end is missing\n"
+	writeFile(t, path, broken)
+	if err := os.Mkdir(path+".bak", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Apply(env, agents.ApplyOpts{}); err == nil || readFile(t, path) != broken {
+		t.Errorf("a broken file must stay when its backup fails, got (err=%v):\n%s", err, readFile(t, path))
+	}
+	if err := os.Remove(path + ".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Apply(env, agents.ApplyOpts{}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if readFile(t, path+".bak") != broken || !strings.Contains(readFile(t, path), `"gortex"`) {
+		t.Errorf("a broken file must be backed up and replaced, got:\n%s", readFile(t, path))
+	}
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
 }
 
 // ReadJSON parses a JSON file into a map — convenience for golden
