@@ -170,8 +170,7 @@ func (r *Resolver) rustLibraryOf(n *graph.Node) string {
 	if r.rustLibraries == nil {
 		r.rustLibraries = make(rustLibraryNames)
 	}
-	library, _ := r.rustLibraries.lookup(r.cachedGetNode, graph.NodePlacement{RepoPrefix: n.RepoPrefix, FilePath: n.FilePath})
-	return library
+	return r.rustLibraries.member(r.cachedGetNode, n)
 }
 
 // rustUseGives reports whether an import with this path has something of the name.
