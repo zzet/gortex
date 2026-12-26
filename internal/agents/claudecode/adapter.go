@@ -558,7 +558,6 @@ func (a *Adapter) RemoveGlobal(env agents.Env, opts agents.ApplyOpts) (removed i
 // override / $CLAUDE_CONFIG_DIR. Used by `gortex uninstall --global`
 // to preview the blast radius before deleting.
 func GlobalArtifacts(home string) []string {
-	configDir := userClaudeConfigDir(home)
 	var present []string
 
 	// Merged files: list only when they actually carry a Gortex
@@ -577,20 +576,12 @@ func GlobalArtifacts(home string) []string {
 		present = append(present, userClaudeMdPath(home))
 	}
 
-	// Owned files: present on disk == installed by us.
-	for name := range GlobalSkills {
-		if p := filepath.Join(configDir, "skills", name); pathExists(p) {
-			present = append(present, p)
-		}
-	}
-	for name := range SlashCommands {
-		if p := filepath.Join(configDir, "commands", name); pathExists(p) {
-			present = append(present, p)
-		}
-	}
-	for name := range SubAgents {
-		if p := filepath.Join(configDir, "agents", name); pathExists(p) {
-			present = append(present, p)
+	// Owned files: present on disk AND still a body Gortex shipped — the
+	// same rule RemoveGlobal applies, so the preview never promises to
+	// delete a file the user customised.
+	for _, t := range globalOwnedTargets(home) {
+		if isShippedClaudeTarget(t) {
+			present = append(present, t.path)
 		}
 	}
 
@@ -667,49 +658,124 @@ func removeGlobalHooks(w io.Writer, settingsPath string, opts agents.ApplyOpts) 
 	}, opts)
 }
 
-// removeGlobalOwnedFiles deletes the user-level skills / commands /
-// sub-agents the installer owns. Skills are directories
-// ($DIR/skills/<name>/); commands and agents are single files. A
-// not-yet-installed artifact is silently skipped; DryRun counts the
-// target without touching disk.
-func removeGlobalOwnedFiles(w io.Writer, home string, opts agents.ApplyOpts) (removed int, failures []string) {
+// globalOwnedTarget is one user-level file gortex install ships, plus
+// the bodies that count as ours. dir is the skill folder to prune after
+// its SKILL.md is deleted (empty for single-file commands and agents).
+type globalOwnedTarget struct {
+	path    string
+	dir     string
+	shipped string
+	hashes  []string
+	kind    string
+}
+
+// globalOwnedTargets resolves every user-level skill, command and
+// sub-agent to the exact file gortex writes. Shared by GlobalArtifacts
+// and removeGlobalOwnedFiles so the preview and the removal cannot
+// disagree about what is ours.
+func globalOwnedTargets(home string) []globalOwnedTarget {
 	configDir := userClaudeConfigDir(home)
-	type target struct {
-		path string
-		dir  bool
-	}
-	var targets []target
+	spec := globalSkillSpec(home)
+	var targets []globalOwnedTarget
+
+	skillNames := make([]string, 0, len(GlobalSkills))
 	for name := range GlobalSkills {
-		targets = append(targets, target{filepath.Join(configDir, "skills", name), true})
+		skillNames = append(skillNames, name)
 	}
+	sort.Strings(skillNames)
+	for _, name := range skillNames {
+		dir := filepath.Join(configDir, "skills", name)
+		targets = append(targets, globalOwnedTarget{
+			path:    filepath.Join(dir, "SKILL.md"),
+			dir:     dir,
+			shipped: spec.Rendered[name],
+			hashes:  spec.KnownHashes[name],
+			kind:    "skill",
+		})
+	}
+
+	cmdNames := make([]string, 0, len(SlashCommands))
 	for name := range SlashCommands {
-		targets = append(targets, target{filepath.Join(configDir, "commands", name), false})
+		cmdNames = append(cmdNames, name)
 	}
+	sort.Strings(cmdNames)
+	for _, name := range cmdNames {
+		content := SlashCommands[name]
+		targets = append(targets, globalOwnedTarget{
+			path:    filepath.Join(configDir, "commands", name),
+			shipped: content,
+			hashes:  artifactMigrationHashes(content, v060SlashCommandHashes[name], preWorktreeSlashCommandHashes[name]),
+			kind:    "slash command",
+		})
+	}
+
+	agentNames := make([]string, 0, len(SubAgents))
 	for name := range SubAgents {
-		targets = append(targets, target{filepath.Join(configDir, "agents", name), false})
+		agentNames = append(agentNames, name)
 	}
-	for _, t := range targets {
-		if !pathExists(t.path) {
-			continue // not installed — nothing to remove
+	sort.Strings(agentNames)
+	for _, name := range agentNames {
+		content := SubAgents[name]
+		targets = append(targets, globalOwnedTarget{
+			path:    filepath.Join(configDir, "agents", name),
+			shipped: content,
+			hashes:  artifactMigrationHashes(content, v060SubAgentHashes[name], preWorktreeSubAgentHashes[name]),
+			kind:    "sub-agent",
+		})
+	}
+
+	return targets
+}
+
+// isShippedClaudeTarget reports whether path still holds a body Gortex
+// shipped. The read-only half of removeOwnedClaudeTarget.
+func isShippedClaudeTarget(t globalOwnedTarget) bool {
+	data, err := os.ReadFile(t.path)
+	return err == nil && isShippedAgentArtifact(data, t.shipped, t.hashes...)
+}
+
+// removeGlobalOwnedFiles deletes the user-level skills / commands /
+// sub-agents the installer owns, but only when the on-disk file is
+// still byte-identical to a body Gortex shipped. A customised copy is
+// the user's work now: it is kept with a warning. A skill's SKILL.md
+// is removed on its own and the folder is pruned only when nothing
+// else is left in it, so user-added files survive. A not-yet-installed
+// artifact is silently skipped; DryRun counts the target without
+// touching disk.
+func removeGlobalOwnedFiles(w io.Writer, home string, opts agents.ApplyOpts) (removed int, failures []string) {
+	for _, t := range globalOwnedTargets(home) {
+		n, f := removeOwnedClaudeTarget(w, t, opts)
+		removed += n
+		failures = append(failures, f...)
+		if n > 0 && !opts.DryRun && t.dir != "" {
+			// os.Remove refuses a non-empty directory, which is the
+			// guard we want: a user file beside SKILL.md keeps it alive.
+			_ = os.Remove(t.dir)
 		}
-		if opts.DryRun {
-			removed++
-			continue
-		}
-		var err error
-		if t.dir {
-			err = os.RemoveAll(t.path)
-		} else {
-			err = os.Remove(t.path)
-		}
-		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", t.path, err))
-			continue
-		}
-		logf(w, "[gortex uninstall] removed %s", t.path)
-		removed++
 	}
 	return removed, failures
+}
+
+func removeOwnedClaudeTarget(w io.Writer, t globalOwnedTarget, opts agents.ApplyOpts) (int, []string) {
+	existing, err := os.ReadFile(t.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, []string{fmt.Sprintf("%s: %v", t.path, err)}
+	}
+	if !isShippedAgentArtifact(existing, t.shipped, t.hashes...) {
+		logWarn(w, "keeping customised %s %s", t.kind, t.path)
+		return 0, nil
+	}
+	if opts.DryRun {
+		return 1, nil
+	}
+	if err := os.Remove(t.path); err != nil {
+		return 0, []string{fmt.Sprintf("%s: %v", t.path, err)}
+	}
+	logf(w, "[gortex uninstall] removed %s", t.path)
+	return 1, nil
 }
 
 func fileContains(path, needle string) bool {
