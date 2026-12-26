@@ -15,6 +15,7 @@ import (
 type rustStdModule struct {
 	src        []byte
 	imports    map[string]string
+	globs      []string
 	decls      map[string]string
 	funcs      map[string]*sitter.Node
 	impls      map[string]string
@@ -115,7 +116,7 @@ func (m rustStdModule) text(n *sitter.Node) string {
 	return strings.TrimSpace(n.Content(m.src))
 }
 
-func (m rustStdModule) addUse(n *sitter.Node, prefix string) {
+func (m *rustStdModule) addUse(n *sitter.Node, prefix string) {
 	if n == nil {
 		return
 	}
@@ -130,8 +131,11 @@ func (m rustStdModule) addUse(n *sitter.Node, prefix string) {
 			m.addUse(child, prefix)
 		}
 	case "use_wildcard":
-		// A glob does not prove a specific standard-library binding.
+		// A wildcard shadows standard-library lookups but does not bind
+		// any particular name. Retain its module for scoped shape lookup.
 		m.imports[""] = ""
+		path := strings.Join(strings.Fields(prefix+m.text(n)), "")
+		m.globs = append(m.globs, strings.TrimSuffix(path, "::*"))
 	default:
 		str := m.text(n)
 		local := rustLastPathSegment(str)

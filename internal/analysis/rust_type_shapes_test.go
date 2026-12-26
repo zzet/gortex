@@ -14,19 +14,28 @@ import (
 
 func rustShapeFixture(t *testing.T, src, name string) func(string) *VerifyResult {
 	t.Helper()
-	const path = "src/lib.rs"
-	extracted, err := languages.NewRustExtractor().Extract(path, []byte(src))
-	require.NoError(t, err)
-	if extracted.Tree != nil {
-		defer extracted.Tree.Close()
+	verify := rustShapeFiles(t, map[string]string{"src/lib.rs": src})
+	return func(proposal string) *VerifyResult {
+		return verify("src/lib.rs::"+name, proposal)
 	}
+}
+
+func rustShapeFiles(t *testing.T, files map[string]string) func(string, string) *VerifyResult {
+	t.Helper()
 	g := graph.New()
-	g.AddBatch(extracted.Nodes, extracted.Edges)
+	for path, src := range files {
+		extracted, err := languages.NewRustExtractor().Extract(path, []byte(src))
+		require.NoError(t, err)
+		if extracted.Tree != nil {
+			defer extracted.Tree.Close()
+		}
+		g.AddBatch(extracted.Nodes, extracted.Edges)
+	}
 	resolver.New(g).ResolveAll()
 	resolver.ResolveRustScopeCalls(g)
 	engine := query.NewEngine(g)
-	return func(proposal string) *VerifyResult {
-		return VerifyChanges(g, engine, []SignatureChange{{SymbolID: path + "::" + name, NewSignature: proposal}})
+	return func(id, proposal string) *VerifyResult {
+		return VerifyChanges(g, engine, []SignatureChange{{SymbolID: id, NewSignature: proposal}})
 	}
 }
 
@@ -71,6 +80,50 @@ fn unrelated(tag: u8) -> u8 { tag }`, "Packet")
 	r = verify("pub struct Packet { pub data: (u8, u8) }")
 	require.ElementsMatch(t, []string{"new:3 rust_construction", "make:6 rust_construction", "make:7 rust_construction", "read:10 rust_pattern", "read:11 rust_pattern", "read:12 rust_construction"}, rustShapeViolations(t, r))
 	require.Contains(t, r.Errors[0], "removed field tag")
+}
+
+func TestVerifyChanges_RustShapeGlob(t *testing.T) {
+	verify := rustShapeFiles(t, map[string]string{
+		"src/shapes.rs": `pub struct Point { pub x: u8 }`,
+		"src/lib.rs": `mod shapes;
+use crate::shapes::*;
+fn make() -> Point { Point { x: 1 } }
+fn read(p: Point) -> u8 { let Point { x } = p; x }`,
+	})
+	r := verify("src/shapes.rs::Point", "struct Point { x: u8, y: u8 }")
+	require.ElementsMatch(t, []string{"make:3 rust_construction", "read:4 rust_pattern"}, rustShapeViolations(t, r))
+}
+
+func TestVerifyChanges_RustShapeScopedBindings(t *testing.T) {
+	verify := rustShapeFiles(t, map[string]string{
+		"src/shapes.rs": `pub struct Point { pub x: u8 }`,
+		"src/lib.rs": `mod shapes;
+mod inner {
+    struct Point { x: u8 }
+    fn here() -> Point { Point { x: 1 } }
+    fn local() { use crate::shapes::Point; let _ = Point { x: 2 }; }
+    mod nested {
+        use super::*;
+        fn read(p: Point) -> u8 { let Point { x } = p; x }
+    }
+}
+mod imported {
+    fn via_alias(p: P) -> u8 { let P { x } = p; x }
+    use crate::shapes::Point as P;
+}
+mod globbed {
+    use crate::shapes::*;
+    fn via_glob() -> Point { Point { x: 3 } }
+}
+fn block(p: shapes::Point) { use crate::shapes::{*}; let Point { x } = p; }`,
+	})
+	const proposal = "struct Point { x: u8, y: u8 }"
+	local := verify("src/lib.rs::Point", proposal)
+	require.ElementsMatch(t, []string{"here:4 rust_construction", "read:8 rust_pattern"}, rustShapeViolations(t, local))
+	imported := verify("src/shapes.rs::Point", proposal)
+	require.ElementsMatch(t, []string{
+		"local:5 rust_construction", "via_alias:12 rust_pattern", "via_glob:17 rust_construction", "block:19 rust_pattern",
+	}, rustShapeViolations(t, imported))
 }
 
 func TestVerifyChanges_RustShapeEnum(t *testing.T) {

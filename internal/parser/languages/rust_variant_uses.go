@@ -15,7 +15,7 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 	src := module.src
 	seen := map[string]*graph.Edge{}
 	var literals map[rustLiteralKey]*graph.Edge
-	scopes := rustVariantScopes{src: src, blocks: map[rustVariantByteRange]map[string]bool{}}
+	scopes := rustVariantScopes{root: &module, blocks: map[rustVariantByteRange]*rustStdModule{}}
 	owners := make(map[rustVariantFunction]string)
 	for _, n := range result.Nodes {
 		if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod {
@@ -55,18 +55,17 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 		if strings.HasPrefix(path, "::") || !isRustCapitalized(rustLastPathSegment(typePath)) || strings.ContainsAny(path, "<>[]()") {
 			return
 		}
-		head, _, qualified := strings.Cut(typePath, "::")
-		if head == "Self" || head == "super" || !module.shapeCandidate(head, qualified) {
-			return
-		}
-		// The resolver's import index is file-wide. A local use can shadow
-		// a name here, but it does not apply to a sibling function.
-		if scopes.mayShadow(n, head) {
+		bound := scopes.shapePath(n, typePath)
+		if bound == "" {
 			return
 		}
 		line := int(n.StartPoint().Row) + 1
 		owner := rustVariantFunctionOwner(n, src, owners, fileID)
-		if prefix == "rust_struct::" && !self {
+		if bound != typePath {
+			// A generic instantiation only knows the leaf name. Keep the
+			// site on a path-checked reference, never on a namesake.
+			path = bound + path[len(typePath):]
+		} else if prefix == "rust_struct::" && !self {
 			switch n.Parent().Type() {
 			case "struct_expression", "call_expression":
 				if literals == nil {
@@ -201,46 +200,40 @@ func rustVariantFunctionOwner(n *sitter.Node, src []byte, owners map[rustVariant
 type rustVariantByteRange struct{ start, end uint32 }
 
 type rustVariantScopes struct {
-	src    []byte
-	blocks map[rustVariantByteRange]map[string]bool
+	root   *rustStdModule
+	blocks map[rustVariantByteRange]*rustStdModule
 }
 
-func (s rustVariantScopes) mayShadow(n *sitter.Node, head string) bool {
-	for p := n.Parent(); p != nil && p.Type() != "source_file"; p = p.Parent() {
-		if p.Type() == "block" || p.Type() == "declaration_list" {
-			names := s.blockNames(p)
-			if names[head] || names[""] { // empty name is the glob flag
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (s rustVariantScopes) blockNames(block *sitter.Node) map[string]bool {
+func (s rustVariantScopes) blockBindings(block *sitter.Node) *rustStdModule {
 	key := rustVariantByteRange{start: block.StartByte(), end: block.EndByte()}
-	if names, ok := s.blocks[key]; ok {
-		return names
+	if scope := s.blocks[key]; scope != nil {
+		return scope
 	}
-	names := make(map[string]bool)
-	uses := rustStdModule{src: s.src, imports: map[string]string{}}
+	scope := &rustStdModule{src: s.root.src}
 	for item := range block.NamedChildren() {
 		if item.Type() == "use_declaration" {
-			uses.addUse(item.ChildByFieldName("argument"), "")
+			if scope.imports == nil {
+				scope.imports = make(map[string]string)
+			}
+			scope.addUse(item.ChildByFieldName("argument"), "")
 		}
 		// A block's tail expression can also have a name (e.g. Packet { ... }).
 		// Only declarations can shadow a type for the rest of the block.
 		if strings.HasSuffix(item.Type(), "_item") || item.Type() == "extern_crate_declaration" {
 			if name := item.ChildByFieldName("name"); name != nil {
-				names[name.Content(s.src)] = true
+				if scope.decls == nil {
+					scope.decls = make(map[string]string)
+				}
+				local, kind := name.Content(scope.src), item.Type()
+				if _, exists := scope.decls[local]; exists {
+					kind = ""
+				}
+				scope.decls[local] = kind
 			}
 		}
 	}
-	for name := range uses.imports {
-		names[name] = true
-	}
-	s.blocks[key] = names
-	return names
+	s.blocks[key] = scope
+	return scope
 }
 
 func splitRustLastPath(value string) (string, string, bool) {

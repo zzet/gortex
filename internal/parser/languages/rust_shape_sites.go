@@ -8,32 +8,92 @@ import (
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
-// A bare type needs a declaration or explicit import. This excludes prelude
-// constructors without reserving their names. Inspect import origins only
-// to filter standard paths; the resolver needs the original alias spelling.
-func (m rustStdModule) shapeCandidate(head string, qualified bool) bool {
-	if path, imported := m.imports[head]; imported {
-		if path == "" {
-			return false // ambiguous import
+// Look up a type from the inside out. Blocks inherit item bindings; a mod
+// starts a new namespace. Only root aliases are in the resolver's import
+// index, so expand nested imports here, without leaking them to siblings.
+func (s rustVariantScopes) shapePath(n *sitter.Node, path string) string {
+	head, _, qualified := strings.Cut(path, "::")
+	if head == "Self" || head == "super" {
+		return ""
+	}
+	for p := n.Parent(); p != nil; p = p.Parent() {
+		scope := s.root
+		module := true
+		switch p.Type() {
+		case "source_file":
+		case "declaration_list", "block":
+			scope = s.blockBindings(p)
+			module = p.Type() == "declaration_list" && p.Parent().Type() == "mod_item"
+		default:
+			continue
 		}
-		head, _, _ = strings.Cut(strings.TrimPrefix(path, "::"), "::")
-		head = strings.TrimSpace(head)
-	} else if !qualified {
-		switch m.decls[head] {
-		case "struct_item", "enum_item", "type_item":
-			return true
+		if source, imported := scope.imports[head]; imported {
+			if !scope.shapeSource(source) {
+				return ""
+			}
+			if scope == s.root {
+				return path
+			}
+			return strings.Join(strings.Fields(source), "") + path[len(head):]
 		}
+		if kind, declared := scope.decls[head]; declared {
+			if !module || (!qualified && kind != "struct_item" && kind != "enum_item" && kind != "type_item") {
+				return ""
+			}
+			if scope != s.root {
+				return "self::" + path
+			}
+			return path
+		}
+		if !qualified && len(scope.globs) != 0 {
+			return scope.globShapePath(head)
+		}
+		if module {
+			if qualified && scope.shapeSource(path) {
+				return path
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+func (m rustStdModule) shapeSource(path string) bool {
+	if path == "" || strings.HasPrefix(path, "::") {
 		return false
 	}
-	switch head {
+	head, _, _ := strings.Cut(path, "::")
+	switch strings.TrimSpace(head) {
 	case "std", "core", "alloc":
-		return m.decls[head] == "mod_item"
+		return m.decls[strings.TrimSpace(head)] == "mod_item"
 	}
 	return true
 }
 
-// A literal and Shape::new() both produce EdgeInstantiates. Attach syntax to
-// the existing edge without creating a second reference to the same site.
+func (m rustStdModule) globShapePath(name string) string {
+	// A glob alone is not evidence that a prelude name was shadowed.
+	switch name {
+	case "Some", "None", "Ok", "Err", "Option", "Result":
+		return ""
+	}
+	var source string
+	for _, path := range m.globs {
+		if !m.shapeSource(path) {
+			continue
+		}
+		if source != "" && source != path {
+			return "" // competing imports
+		}
+		source = path
+	}
+	if source == "" {
+		return ""
+	}
+	return source + "::" + name
+}
+
+// A literal and Shape::new() both produce EdgeInstantiates. Reuse that edge
+// when the literal doesn't need a different, scope-qualified target.
 type rustLiteralKey struct {
 	owner string
 	line  int

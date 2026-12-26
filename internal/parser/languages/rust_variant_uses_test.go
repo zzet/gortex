@@ -71,6 +71,38 @@ struct Holder { order: Ordering }`))
 	require.ElementsMatch(t, []string{"unresolved::Some", "unresolved::Ok", "unresolved::Err", "unresolved::Unbound", "unresolved::Holder"}, calls)
 }
 
+func TestRustVariantUsesGlobKeepsPreludeFiltered(t *testing.T) {
+	result, err := NewRustExtractor().Extract("src/lib.rs", []byte(`use crate::shapes::*;
+fn read(value: Option<Result<Point, u8>>) -> Option<u8> {
+    match value {
+        Some(Ok(Point { x })) => Some(x),
+        Some(Err(_)) => Option::None,
+        None => None,
+    }
+}
+fn local() { use crate::other::Wrapper as Some; let _ = Some(1); }
+mod standard {
+    use std::cmp::*;
+    fn compare() -> Ordering { Ordering::Less }
+}
+mod competing {
+    use crate::left::*;
+    use crate::right::*;
+    fn make() -> Point { Point { x: 1 } }
+}`))
+	require.NoError(t, err)
+	var sites []string
+	for _, edge := range result.Edges {
+		if role, ok := edge.Meta["rust_site"].(string); ok {
+			sites = append(sites, role+" "+edge.To)
+		}
+	}
+	require.ElementsMatch(t, []string{
+		"pattern unresolved::rust_struct::crate::shapes::Point",
+		"construction unresolved::rust_struct::crate::other::Wrapper",
+	}, sites)
+}
+
 func TestRustVariantUsesKeepShadowingBindings(t *testing.T) {
 	result, err := NewRustExtractor().Extract("src/lib.rs", []byte(`fn run(Some(x): Some, Ok(y): Ok) {
     let _ = Some(x);
