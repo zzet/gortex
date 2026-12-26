@@ -222,7 +222,7 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (fileSymbols, *mcp.
 	reader := s.readerFor(ctx)
 	if reader != nil {
 		for _, node := range reader.GetFileNodes(file) {
-			if node == nil || !exploreLocalizableKind(node.Kind) || !s.nodeInSessionScope(ctx, node) {
+			if node == nil || graph.IsRustAttribute(node) || !exploreLocalizableKind(node.Kind) || !s.nodeInSessionScope(ctx, node) {
 				continue
 			}
 			ids = append(ids, node.ID)
