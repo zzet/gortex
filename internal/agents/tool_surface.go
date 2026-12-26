@@ -1,5 +1,7 @@
 package agents
 
+import "fmt"
+
 // compactMCPAutoApproveTools is the read-only, local subset of the compact MCP
 // surface that coding-agent adapters may approve without an extra per-call
 // prompt. Coarse host allowlists cannot distinguish operations, so aggregated
@@ -29,23 +31,27 @@ func CompactMCPAutoApproveTools() []string {
 // the approval field preserves user environment and launcher customizations
 // while removing stale tool names after a surface change. Non-Gortex entries
 // remain untouched unless force is set.
-func UpsertMCPServerApprovalList(root map[string]any, serverName, field string, tools []string, entry map[string]any, opts ApplyOpts, shippedLegacy ...[]string) bool {
-	servers, ok := root["mcpServers"].(map[string]any)
+func UpsertMCPServerApprovalList(root map[string]any, serverName, field string, tools []string, entry map[string]any, opts ApplyOpts, shippedLegacy ...[]string) (bool, error) {
+	raw, exists := root["mcpServers"]
+	servers, ok := raw.(map[string]any)
 	if !ok {
+		if exists && raw != nil {
+			return false, fmt.Errorf("mcpServers is %T, not an object; refusing to overwrite", raw)
+		}
 		servers = make(map[string]any)
 	}
 	existing, exists := servers[serverName]
 	if !exists || opts.Force {
 		servers[serverName] = entry
 		root["mcpServers"] = servers
-		return true
+		return true, nil
 	}
 	if !IsGortexAuthoredMCPEntry(existing) {
-		return false
+		return false, nil
 	}
 	m, ok := existing.(map[string]any)
 	if !ok || stringListEqual(m[field], tools) {
-		return false
+		return false, nil
 	}
 	knownShippedList := false
 	for _, legacy := range shippedLegacy {
@@ -57,12 +63,12 @@ func UpsertMCPServerApprovalList(root map[string]any, serverName, field string, 
 	if !knownShippedList {
 		// A narrower or otherwise customized approval list is user policy. Do
 		// not silently widen it merely because the MCP launcher is Gortex.
-		return false
+		return false, nil
 	}
 	m[field] = append([]string(nil), tools...)
 	servers[serverName] = m
 	root["mcpServers"] = servers
-	return true
+	return true, nil
 }
 
 func stringListEqual(got any, want []string) bool {

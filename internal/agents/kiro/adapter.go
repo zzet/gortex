@@ -89,7 +89,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 		entry := agents.DefaultGortexMCPEntry()
 		entry["disabled"] = false
 		entry["autoApprove"] = AutoApproveTools
-		return agents.UpsertMCPServerApprovalList(root, "gortex", "autoApprove", AutoApproveTools, entry, opts, v060AutoApproveTools), nil
+		return agents.UpsertMCPServerApprovalList(root, "gortex", "autoApprove", AutoApproveTools, entry, opts, v060AutoApproveTools)
 	}, opts)
 	if err != nil {
 		return res, fmt.Errorf("kiro mcp.json: %w", err)

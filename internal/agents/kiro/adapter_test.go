@@ -89,3 +89,27 @@ func TestKiroMigratesLegacyOwnedInstructions(t *testing.T) {
 		t.Fatalf("legacy steering was not migrated:\n%s", got)
 	}
 }
+
+func TestKiroRefusesWrongTypeMCPServers(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	if err := os.MkdirAll(filepath.Join(env.Root, ".kiro"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mcpPath := filepath.Join(env.Root, ".kiro", "settings", "mcp.json")
+	if err := os.MkdirAll(filepath.Dir(mcpPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	original := `{"mcpServers": ["mine"], "other": "x"}`
+	if err := os.WriteFile(mcpPath, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err == nil || !strings.Contains(err.Error(), mcpPath) || !strings.Contains(err.Error(), "mcpServers") {
+		t.Fatalf("want error naming file and mcpServers, got %v", err)
+	}
+	if got, err := os.ReadFile(mcpPath); err != nil || string(got) != original {
+		t.Fatalf("file changed after refusal: %q (err=%v)", got, err)
+	}
+	if _, err := os.Stat(mcpPath + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("refusal must not create a backup: %v", err)
+	}
+}

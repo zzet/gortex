@@ -170,3 +170,25 @@ trust_level = "trusted"
 		t.Fatalf("unexpected merged features: %#v", features)
 	}
 }
+
+func TestMergeTOML_BackupDoesNotReplaceOlderBackup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	add := func(root map[string]any, _ bool) (bool, error) {
+		root["model"] = "ok"
+		return true, nil
+	}
+	for _, broken := range []string{"[mcp_servers\n", "=broken\n"} {
+		if err := os.WriteFile(path, []byte(broken), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := MergeTOML(io.Discard, path, add, ApplyOpts{}); err != nil {
+			t.Fatalf("merge %q: %v", broken, err)
+		}
+	}
+	for backup, want := range map[string]string{".bak": "[mcp_servers\n", ".bak.1": "=broken\n"} {
+		got, err := os.ReadFile(path + backup)
+		if err != nil || string(got) != want {
+			t.Fatalf("%s = %q (err=%v), want %q", backup, got, err, want)
+		}
+	}
+}

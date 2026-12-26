@@ -3,6 +3,7 @@ package gemini
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/agents"
@@ -54,4 +55,35 @@ func TestGeminiKeepsCommentedSettings(t *testing.T) {
 	env, _ = agentstest.NewEnv(t)
 	env.Mode = agents.ModeGlobal
 	agentstest.AssertBrokenConfigBackedUp(t, New(), env, configPath(env))
+}
+
+func TestGeminiLeavesWrongTypeHooksUntouched(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{name: "SessionStart", body: `{"hooks":{"SessionStart":"mine"}}`, want: "hooks.SessionStart"},
+		{name: "AfterTool", body: `{"hooks":{"AfterTool":{"bad":true}}}`, want: "hooks.AfterTool"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _ := agentstest.NewEnv(t)
+			path := filepath.Join(env.Root, ".gemini", "settings.json")
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := New().Apply(env, agents.ApplyOpts{ForceDetect: true}); err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error naming file and %s, got %v", tc.want, err)
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != tc.body {
+				t.Fatalf("file changed after refusal: %q (err=%v)", got, err)
+			}
+			if _, err := os.Stat(path + ".bak"); !os.IsNotExist(err) {
+				t.Fatalf("refusal must not create a backup: %v", err)
+			}
+		})
+	}
 }

@@ -540,8 +540,8 @@ func TestMergeJSON_PreservesRestrictivePermsAndPrivateBackups(t *testing.T) {
 		t.Fatalf("MergePrivateJSON altered 0640 file to %04o", got)
 	}
 
-	// 4. Malformed file backup is always private (0o600), even if original was 0o644
-	// or a stale 0o644 backup already existed.
+	// 4. Malformed file backup is always private (0o600), even if original was 0o644,
+	// while an older 0o644 backup is preserved under .bak.
 	badPath := filepath.Join(dir, "bad-mcp.json")
 	if err := os.WriteFile(badPath, []byte("{malformed"), 0o644); err != nil {
 		t.Fatal(err)
@@ -558,7 +558,10 @@ func TestMergeJSON_PreservesRestrictivePermsAndPrivateBackups(t *testing.T) {
 	if _, err := MergePrivateJSON(io.Discard, badPath, add, ApplyOpts{}); err != nil {
 		t.Fatalf("MergePrivateJSON malformed: %v", err)
 	}
-	if info, err := os.Stat(badPath + ".bak"); err != nil {
+	if got, err := os.ReadFile(badPath + ".bak"); err != nil || string(got) != "stale" {
+		t.Fatalf("older backup was replaced: %q (err=%v)", got, err)
+	}
+	if info, err := os.Stat(badPath + ".bak.1"); err != nil {
 		t.Fatalf("stat malformed backup: %v", err)
 	} else if got := info.Mode().Perm(); got != 0o600 {
 		t.Fatalf("malformed backup perm = %04o, want 0600", got)
@@ -583,5 +586,27 @@ func TestMergeJSON_PreservesRestrictivePermsAndPrivateBackups(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(jsoncPath); err != nil || !bytes.Contains(raw, []byte(`"sibling"`)) || !bytes.Contains(raw, []byte(`"gortex"`)) {
 		t.Fatalf("MergePrivateJSONC lost sibling or gortex key: %s (err=%v)", raw, err)
+	}
+}
+
+func TestMergeJSON_BackupDoesNotReplaceOlderBackup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mcp.json")
+	add := func(root map[string]any, _ bool) (bool, error) {
+		root["gortex"] = true
+		return true, nil
+	}
+	for _, broken := range []string{"{first", "{second"} {
+		if err := os.WriteFile(path, []byte(broken), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := MergeJSON(io.Discard, path, add, ApplyOpts{}); err != nil {
+			t.Fatalf("merge %q: %v", broken, err)
+		}
+	}
+	for backup, want := range map[string]string{".bak": "{first", ".bak.1": "{second"} {
+		got, err := os.ReadFile(path + backup)
+		if err != nil || string(got) != want {
+			t.Fatalf("%s = %q (err=%v), want %q", backup, got, err, want)
+		}
 	}
 }

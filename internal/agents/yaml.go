@@ -63,7 +63,7 @@ func MergeYAML(w io.Writer, path string, mutate func(root *yaml.Node, existed bo
 
 	changed, err := mutate(root, existed)
 	if err != nil {
-		return FileAction{}, err
+		return FileAction{}, fmt.Errorf("%s: %w", path, err)
 	}
 	if !changed {
 		return FileAction{Path: path, Action: ActionSkip, Reason: "already-configured"}, nil
@@ -87,9 +87,11 @@ func MergeYAML(w io.Writer, path string, mutate func(root *yaml.Node, existed bo
 	// before we overwrite it. Deferred to here, the real-apply branch,
 	// so a --dry-run on a malformed file never mutates disk.
 	if backupPath != "" {
-		if err := os.WriteFile(backupPath, backupData, 0o644); err != nil {
+		saved, err := writeUniqueBackup(backupPath, backupData, 0o644)
+		if err != nil {
 			return FileAction{}, fmt.Errorf("write backup %s: %w", backupPath, err)
 		}
+		backupPath = saved
 	}
 	if err := AtomicWriteFile(path, out, 0o644); err != nil {
 		return FileAction{}, err

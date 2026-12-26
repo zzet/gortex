@@ -135,7 +135,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	entry["alwaysAllow"] = alwaysAllow
 
 	merge := func(root map[string]any, _ bool) (bool, error) {
-		return agents.UpsertMCPServerApprovalList(root, "gortex", "alwaysAllow", alwaysAllow, entry, opts, v060AlwaysAllow), nil
+		return agents.UpsertMCPServerApprovalList(root, "gortex", "alwaysAllow", alwaysAllow, entry, opts, v060AlwaysAllow)
 	}
 
 	// Project-level first, if a .kilocode/ dir already exists.

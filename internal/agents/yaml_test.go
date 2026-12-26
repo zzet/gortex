@@ -1,6 +1,7 @@
 package agents
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -301,5 +302,25 @@ func TestMergeYAML_PreservesIndentWidth(t *testing.T) {
 	}
 	if strings.Contains(got, "\n  github:") {
 		t.Errorf("indent collapsed to 2 spaces:\n%s", got)
+	}
+}
+
+func TestMergeYAML_BackupDoesNotReplaceOlderBackup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	badOne := "mcp_servers:\n\t\tgithub: bad\n  : : :\n"
+	badTwo := "mcp_servers:\n\t\tgitlab: bad\n  : : :\n"
+	for _, broken := range []string{badOne, badTwo} {
+		if err := os.WriteFile(path, []byte(broken), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := MergeYAML(io.Discard, path, upsertGortex(false), ApplyOpts{}); err != nil {
+			t.Fatalf("merge %q: %v", broken, err)
+		}
+	}
+	for backup, want := range map[string]string{".bak": badOne, ".bak.1": badTwo} {
+		got, err := os.ReadFile(path + backup)
+		if err != nil || string(got) != want {
+			t.Fatalf("%s = %q (err=%v), want %q", backup, got, err, want)
+		}
 	}
 }

@@ -35,7 +35,7 @@ func MergeTOML(w io.Writer, path string, mutate func(root map[string]any, existe
 
 	changed, err := mutate(root, existed)
 	if err != nil {
-		return FileAction{}, err
+		return FileAction{}, fmt.Errorf("%s: %w", path, err)
 	}
 	if !changed {
 		return FileAction{Path: path, Action: ActionSkip, Reason: "already-configured"}, nil
@@ -62,9 +62,11 @@ func MergeTOML(w io.Writer, path string, mutate func(root map[string]any, existe
 		}
 	}
 	if backupPath != "" {
-		if err := os.WriteFile(backupPath, data, 0o644); err != nil {
+		saved, err := writeUniqueBackup(backupPath, data, 0o644)
+		if err != nil {
 			return FileAction{}, fmt.Errorf("back up %s: %w", path, err)
 		}
+		backupPath = saved
 	}
 	if err := AtomicWriteFile(path, out, 0o644); err != nil {
 		return FileAction{}, err
