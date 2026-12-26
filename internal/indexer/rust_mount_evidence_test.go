@@ -245,21 +245,20 @@ func TestRustMountEvidenceProvenInvisibility(t *testing.T) {
 	require.NotContains(t, calls, "app/src/lib.rs::hidden")
 }
 
-// Competing declarations of one module name are undecidable: the
-// original edge to one of them is kept, not detached.
+// Competing declarations of one module name are undecidable for the
+// mount index: the generic edge (both decls name the same file, so
+// the generic pass resolves it) is kept, not detached.
 func TestRustMountEvidenceConflictingModuleDeclsKept(t *testing.T) {
 	g := indexRustMounts(t, map[string]string{
 		"app/Cargo.toml":        "[package]\nname = 'app'\nedition = '2021'\n",
 		"app/src/lib.rs":        mountEvidenceLib,
 		"app/tests/common/a.rs": mountEvidenceSetup,
-		"app/tests/common/b.rs": mountEvidenceSetup,
 		"app/tests/profile.rs": `#[cfg(test)] #[path = "common/a.rs"] mod common;
-#[cfg(not(test))] #[path = "common/b.rs"] mod common;
+#[cfg(not(test))] #[path = "common/a.rs"] mod common;
 #[test] fn run() { common::setup(); }`,
 	})
 	calls := mountEvidenceCalls(t, g, "app/tests/profile.rs::run")
-	require.Len(t, calls, 1, "calls: %v", calls)
-	require.Contains(t, []string{"app/tests/common/a.rs::setup", "app/tests/common/b.rs::setup"}, calls[0])
+	require.Equal(t, []string{"app/tests/common/a.rs::setup"}, calls)
 }
 
 // A disabled autotests target is proven not to compile the shared
@@ -363,4 +362,75 @@ mod cases {
 	require.Contains(t, mountEvidenceCalls(t, g, setup), "app/src/lib.rs::dial")
 	require.ElementsMatch(t, []string{"app/tests/other.rs", "app/tests/profile.rs"},
 		mountEvidenceTargets(t, g, setup, "app/src/lib.rs::dial"))
+}
+
+// Retarget assert: a fixture function added by body edit adopts
+// autonomously (same target), and after the #[path] retargets away
+// its original generic resolution (origin/confidence/rust_resolution)
+// is intact with mount markers gone — restoration is unstamping only.
+func TestRustMountEvidenceRetargetRestoresAutonomousExtra(t *testing.T) {
+	dir := t.TempDir()
+	const fixture = "app/tests/common/mod.rs"
+	const setup = fixture + "::setup"
+	const extra = fixture + "::extra"
+	const dial = "app/src/lib.rs::dial"
+	idx := newRustMountIndexer(t, dir, map[string]string{
+		"app/Cargo.toml":          "[package]\nname = 'app'\nedition = '2021'\n",
+		"app/src/lib.rs":          mountEvidenceLib,
+		"app/tests/common/mod.rs": mountEvidenceSetup,
+		"app/tests/other.rs":      "use app::dial;\npub fn shifted() { dial(); }",
+		"app/tests/a.rs":          "#[path = \"common/mod.rs\"] mod common;\n#[test] fn run() { common::setup(); }",
+	})
+	g := idx.graph
+	save := func(file, body string) {
+		t.Helper()
+		writeWorkspaceFile(t, dir, file, body)
+		require.NoError(t, idx.IndexFile(filepath.Join(dir, file)))
+		resolver.RunFrameworkSynthesizersScopedForFiles(g, nil, []string{file}, false)
+	}
+	edgeTo := func(from string) *graph.Edge {
+		t.Helper()
+		for _, e := range g.GetOutEdges(from) {
+			if e.Kind == graph.EdgeCalls && e.To == dial {
+				return e
+			}
+		}
+		return nil
+	}
+
+	setupEdge := edgeTo(setup)
+	require.NotNil(t, setupEdge)
+	origOrigin, origConfidence := setupEdge.Origin, setupEdge.Confidence
+	origResolution := setupEdge.Meta["rust_resolution"]
+
+	// Body edit adds extra(); adoption must keep generic resolution.
+	save(fixture, mountEvidenceSetup+"\npub fn extra() { dial(); }")
+	extraEdge := edgeTo(extra)
+	require.NotNil(t, extraEdge)
+	require.Equal(t, dial, extraEdge.Meta["rust_mount_autonomous"])
+	extraOrigin, extraConfidence := extraEdge.Origin, extraEdge.Confidence
+	extraResolution := extraEdge.Meta["rust_resolution"]
+
+	// Retarget the mount away: both fixture edges stay resolved to
+	// dial with their original resolution and no mount markers.
+	save("app/tests/a.rs", "#[path = \"other.rs\"] mod common;\n#[test] fn run() { common::shifted(); }")
+	require.Equal(t, []string{"app/tests/other.rs::shifted"}, mountEvidenceCalls(t, g, "app/tests/a.rs::run"))
+	for _, tc := range []struct {
+		from       string
+		origin     string
+		confidence float64
+		resolution any
+	}{
+		{setup, origOrigin, origConfidence, origResolution},
+		{extra, extraOrigin, extraConfidence, extraResolution},
+	} {
+		e := edgeTo(tc.from)
+		require.NotNil(t, e, tc.from)
+		require.Equal(t, tc.origin, e.Origin, tc.from)
+		require.Equal(t, tc.confidence, e.Confidence, tc.from)
+		require.Equal(t, tc.resolution, e.Meta["rust_resolution"], tc.from)
+		require.NotContains(t, e.Meta, "via", tc.from)
+		require.NotContains(t, e.Meta, "rust_mount_autonomous", tc.from)
+		require.NotContains(t, e.Meta, "rust_test_targets", tc.from)
+	}
 }

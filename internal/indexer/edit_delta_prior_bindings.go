@@ -353,6 +353,16 @@ func reuseSemanticMeta(edge *graph.Edge) map[string]any {
 		return nil
 	}
 	var out map[string]any
+	// A body-only edit must retain all target memberships and the original
+	// binding evidence that can outlive the last test mount.
+	if edge.Meta["via"] == "rust_test_mount" {
+		out = make(map[string]any)
+		for _, key := range [...]string{"via", "rust_mount_expr", "rust_test_targets", "rust_mount_autonomous", "rust_resolution", "resolution"} {
+			if value, ok := edge.Meta[key]; ok {
+				out[key] = value
+			}
+		}
+	}
 	for _, keys := range [][]string{reuseSemanticMetaKeys, reuseCarriedMetaKeys} {
 		for _, key := range keys {
 			if value, ok := edge.Meta[key]; ok {

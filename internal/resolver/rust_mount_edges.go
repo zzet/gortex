@@ -10,6 +10,10 @@ import (
 
 const rustTestMountVia = "rust_test_mount"
 
+// rustMountAutonomous records the pre-mount (generic) target of a row
+// this pass adopted, so unmounting can restore it instead of detaching.
+const rustMountAutonomous = "rust_mount_autonomous"
+
 func rustTestMountCandidate(e graph.FrameworkCensusEdge) bool { return e.Via == rustTestMountVia }
 
 // Collect the previous cohort during the existing call and reference walks,
@@ -106,10 +110,9 @@ func (idx *rustMountIndex) reconcile(delta *rustMountDelta, site rustMountSite, 
 	}
 	for k, group := range groups {
 		wanted := make(map[string][]string)
-		// mountOnly edges owe their existence to this pass: with no
-		// current found basis they are stale evidence and detach, even
-		// where the present context is merely unknown. Original edges
-		// are only refused on proven exclusion (below).
+		// mountOnly: every row carries this pass's via. Rows adopted
+		// from the generic pass keep their autonomous target in meta
+		// (see bind); rows this pass created have none.
 		mountOnly := true
 		for _, e := range group {
 			mountOnly = mountOnly && e.Meta["via"] == rustTestMountVia
@@ -143,6 +146,29 @@ func (idx *rustMountIndex) reconcile(delta *rustMountDelta, site rustMountSite, 
 				}
 			}
 			delta.replace(group, k.expr, wanted)
+			continue
+		}
+		// Last contributing root gone: restore rows the generic pass
+		// resolved autonomously (fresh-index parity) and detach only
+		// mount-created copies — unless current mounts prove exclusion,
+		// or no package ancestor still has test roots (disabled
+		// target, evicted owners: stale controls still drop).
+		if mountOnly && !(len(mods) > 0 && proven && !unknown) && idx.hasActivePackageAncestor(site.file) {
+			var stale []*graph.Edge
+			for _, e := range group {
+				auto, _ := e.Meta[rustMountAutonomous].(string)
+				// Valid only if still the row's target and still in
+				// the graph; anything else is a stale guess, detach.
+				if auto == "" || auto != e.To || graph.IsUnresolvedTarget(auto) || idx.g.GetNode(auto) == nil {
+					stale = append(stale, e)
+					continue
+				}
+				delta.restoreAutonomous(e)
+			}
+			if len(stale) != 0 {
+				delta.replace(stale, k.expr,
+					map[string][]string{graph.UnresolvedMarker + rustTestMountVia + "/" + k.expr: nil})
+			}
 			continue
 		}
 		detach := mountOnly || (proven && !unknown) ||
@@ -204,8 +230,18 @@ func (delta *rustMountDelta) replace(group []*graph.Edge, expr string, wanted ma
 	}
 	for to, roots := range wanted {
 		if len(spare) != 0 {
-			delta.bind(spare[0], expr, to, roots, false)
-			spare = spare[1:]
+			// Reuse mount-created spares before autonomous ones, so a
+			// later unmount still has the autonomous row to restore.
+			pick := 0
+			for i, s := range spare {
+				if _, has := s.Meta[rustMountAutonomous]; !has {
+					pick = i
+					break
+				}
+			}
+			chosen := spare[pick]
+			spare = append(spare[:pick], spare[pick+1:]...)
+			delta.bind(chosen, expr, to, roots, false)
 		} else {
 			copy := *group[0]
 			copy.Meta = maps.Clone(copy.Meta)
@@ -215,6 +251,17 @@ func (delta *rustMountDelta) replace(group []*graph.Edge, expr string, wanted ma
 	delta.remove = append(delta.remove, spare...)
 }
 
+// restoreAutonomous drops mount markers only: adoption never touched
+// the generic resolution, so the row is autonomous again as-is.
+func (delta *rustMountDelta) restoreAutonomous(e *graph.Edge) {
+	old := e.To
+	delete(e.Meta, "via")
+	delete(e.Meta, "rust_mount_expr")
+	delete(e.Meta, "rust_test_targets")
+	delete(e.Meta, rustMountAutonomous)
+	delta.update = append(delta.update, graph.EdgeReindex{Edge: e, OldTo: old})
+}
+
 func (delta *rustMountDelta) bind(e *graph.Edge, expr, to string, roots []string, added bool) {
 	slices.Sort(roots)
 	targets := strings.Join(slices.Compact(roots), "\x00")
@@ -222,6 +269,22 @@ func (delta *rustMountDelta) bind(e *graph.Edge, expr, to string, roots []string
 		return
 	}
 	old := e.To
+	// Autonomous adoption: a generic row already resolved to this
+	// exact target. Stamp mount markers only — preserve its origin,
+	// confidence and rust_resolution so unmount is just unstamping.
+	if !added && old == to && !graph.IsUnresolvedTarget(old) {
+		if _, has := e.Meta[rustMountAutonomous]; has || e.Meta["via"] != rustTestMountVia {
+			e.Meta[rustMountAutonomous] = old
+			e.Meta["via"], e.Meta["rust_mount_expr"], e.Meta["rust_test_targets"] = rustTestMountVia, expr, targets
+			delta.update = append(delta.update, graph.EdgeReindex{Edge: e, OldTo: old})
+			return
+		}
+	}
+	if added {
+		delete(e.Meta, rustMountAutonomous) // copies are mount-created
+	} else if auto, _ := e.Meta[rustMountAutonomous].(string); auto != "" && auto != to {
+		delete(e.Meta, rustMountAutonomous) // target moved: no stale restore
+	}
 	e.To, e.Origin, e.Confidence = to, graph.OriginASTResolved, 0.9
 	if len(roots) == 0 {
 		e.Origin, e.Confidence = "", 0

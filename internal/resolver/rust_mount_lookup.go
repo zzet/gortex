@@ -185,7 +185,14 @@ func (idx *rustMountIndex) lookup(caller, m *rustTestModule, p string, depth int
 				continue // a private glob does not re-export across crates
 			}
 			eligible = true
-			item, known := idx.lookup(caller, m, joinRustUsePath(glob, p), depth+1)
+			// Enter through the glob's own module (like named imports):
+			// the glob's module may be private while its pub use
+			// re-exports the item. The item itself must be public
+			// when viewed from another crate.
+			item, known := idx.lookup(m, m, joinRustUsePath(glob, p), depth+1)
+			if item != nil && caller.root != m.root && item.Meta["visibility"] != "public" {
+				item, known = nil, true
+			}
 			allKnown = allKnown && known
 			if item != nil && found == nil {
 				found = item

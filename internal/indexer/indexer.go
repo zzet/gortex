@@ -6227,7 +6227,7 @@ func (idx *Indexer) indexFile(
 			// trigger for re-deriving this file's mount rows in the
 			// derived tail, recorded here in the prior read itself.
 			for _, v := range reuseIdx {
-				if v != nil && v.mountExpr != "" {
+				if v != nil && v.semanticMeta["via"] == "rust_test_mount" {
 					markerBatch.rustMount = true
 					break
 				}

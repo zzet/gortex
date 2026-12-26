@@ -36,17 +36,18 @@ type rustMountIndex struct {
 	decls  map[rustMountSite]map[string]*graph.Node
 	// Ambiguous names are present but undecidable: lookup answers
 	// "unknown", never "absent".
-	ambiguous   map[rustMountSite]map[string]bool
-	modules     map[rustMountSite][]*rustTestModule
-	sources     map[rustMountSite]*rustMountSource
-	libraries   []*rustTestModule
-	libsByDir   map[string][]*rustTestModule // library roots keyed by their file's directory
-	libsIndexed int                          // len(libraries) reflected in libsByDir
-	libMiss     map[string]bool              // library tree provably has no module for a site
-	rootFiles   map[string]bool              // Cargo test roots of processed packages
-	packageDirs map[string]bool              // package dirs whose root set was fully computed
-	methodCache map[string]rustMethodResult  // owner ID + step -> impl method verdict
-	fileUses    map[string]rustFileUses      // file -> its root use bindings/globs
+	ambiguous    map[rustMountSite]map[string]bool
+	modules      map[rustMountSite][]*rustTestModule
+	sources      map[rustMountSite]*rustMountSource
+	libraries    []*rustTestModule
+	libsByDir    map[string][]*rustTestModule // library roots keyed by their file's directory
+	libsIndexed  int                          // len(libraries) reflected in libsByDir
+	libMiss      map[string]bool              // library tree provably has no module for a site
+	rootFiles    map[string]bool              // Cargo test roots of processed packages
+	packageDirs  map[string]bool              // package dirs whose root set was fully computed
+	packageRoots map[string]int               // processed package dir -> live root count
+	methodCache  map[string]rustMethodResult  // owner ID + step -> impl method verdict
+	fileUses     map[string]rustFileUses      // file -> its root use bindings/globs
 }
 
 // cfgExcluded reports whether a module decl is compiled out in this
@@ -146,6 +147,7 @@ func indexRustTestMounts(g graph.Store, files rustMountFiles) *rustMountIndex {
 	idx.libMiss = make(map[string]bool)
 	idx.rootFiles = make(map[string]bool)
 	idx.packageDirs = make(map[string]bool)
+	idx.packageRoots = make(map[string]int)
 	if exact {
 		idx.loadScoped(scoped.scope, g.GetInEdgesByNodeIDs(annotations), files)
 		return idx
@@ -234,8 +236,11 @@ func (idx *rustMountIndex) indexPackage(manifest *graph.Node, auto []string) []s
 		if !idx.inRepo(file, manifest.RepoPrefix) {
 			continue
 		}
-		if idx.rootFiles != nil {
+		if idx.rootFiles != nil && !idx.rootFiles[file] {
 			idx.rootFiles[file] = true
+			if idx.packageRoots != nil {
+				idx.packageRoots[dir]++
+			}
 		}
 		root := idx.module(rustMountSite{file: file}, path.Dir(file), nil)
 		root.libName, root.library = lib, library
@@ -548,6 +553,20 @@ func (idx *rustMountIndex) libraryModule(lib *rustTestModule, site rustMountSite
 		}
 	}
 	return nil
+}
+
+// hasActivePackageAncestor: the nearest processed package containing
+// file still has at least one live test root. Files outside every
+// processed package (shared fixtures at repo root) return false.
+func (idx *rustMountIndex) hasActivePackageAncestor(file string) bool {
+	for dir := path.Dir(file); ; dir = path.Dir(dir) {
+		if idx.packageDirs[dir] {
+			return idx.packageRoots[dir] > 0
+		}
+		if parent := path.Dir(dir); parent == dir {
+			return false
+		}
+	}
 }
 
 // provenNotRoot reports whether a fully processed package's root set
