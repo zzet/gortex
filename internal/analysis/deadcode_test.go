@@ -29,6 +29,13 @@ func TestFindDeadCode_RustHarness(t *testing.T) {
 	g.AddEdge(&graph.Edge{From: db, To: "app/annotation::rust::sqlx::test", Kind: graph.EdgeAnnotated})
 	used := add("make_key", map[string]any{"visibility": "private"})
 	g.AddEdge(&graph.Edge{From: db, To: used, Kind: graph.EdgeCalls})
+	// An alias that ends in _test and a full path mark a test too.
+	for name, attr := range map[string]string{
+		"joins": "maybe_tokio_test",
+		"waits": "test_case::test_case",
+	} {
+		g.AddEdge(&graph.Edge{From: add(name, map[string]any{"visibility": "private"}), To: "app/annotation::rust::" + attr, Kind: graph.EdgeAnnotated})
+	}
 	unused := add("old_key", map[string]any{"visibility": "private"})
 	g.AddEdge(&graph.Edge{From: unused, To: "app/annotation::rust::cfg", Kind: graph.EdgeAnnotated})
 
