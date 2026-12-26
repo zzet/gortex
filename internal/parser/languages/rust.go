@@ -518,6 +518,12 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			} else if arc := assertedArc[rustAssertArcSite{callerID, c.receiver, c.name, c.line}]; arc != "" && c.viaMacro != "" {
 				edge.To = graph.UnresolvedMarker + "rust_assert_arc/" + arc + "/" + c.name
 				edge.Meta = map[string]any{"via": "rust_assert_arc", "rust_arc_owner": arc, "rust_arc_method": c.name}
+			} else if recvType, ok := fallibleLocals[callerID][c.receiver]; ok {
+				// The proven synchronous fallible-constructor path keeps
+				// its receiver_type stamp; async descriptors only fill
+				// bindings it did not prove (awaited chains, fallible
+				// method hops).
+				edge.Meta = map[string]any{"receiver_type": recvType}
 			} else if desc := asyncBound[callerID][c.receiver]; desc != "" {
 				edge.Meta = map[string]any{"rust_async_recv_expr": desc}
 			} else if recvType, ok := lookupRustRecvType(paramsByFunc, fallibleLocals, tenv, callerID, c.receiver); ok {
