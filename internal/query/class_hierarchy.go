@@ -72,6 +72,13 @@ func (e *Engine) ClassHierarchy(seedID string, direction HierarchyDirection, dep
 	if seed == nil {
 		return &SubGraph{}
 	}
+	// One part of a C# partial class holds the parents, children and members of
+	// the whole class. The other parts name it.
+	if owner, _ := seed.Meta["partial_merged_into"].(string); owner != "" {
+		if n := e.g.GetNode(owner); n != nil {
+			seed = n
+		}
+	}
 
 	if _, ok := e.g.(graph.ClassHierarchyTraverser); ok {
 		return e.classHierarchyPushdown(seed, direction, depth, includeMethods, opts)
