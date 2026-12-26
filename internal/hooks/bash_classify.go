@@ -315,16 +315,32 @@ func tokenize(seg string) []string {
 	return out
 }
 
-// grepFlagsTakingArg is the short-form flag set for grep/rg where the next
-// token is consumed as an argument, not a positional. Kept small — covers
-// the flags I actually see in practice.
-var grepFlagsTakingArg = map[string]bool{
-	"-e": true, "-f": true, "-A": true, "-B": true, "-C": true,
-	"-m": true, "--max-count": true,
-	"--include": true, "--exclude": true,
-	"--regexp": true, "--file": true,
-	"-t": true, "-T": true, // rg type / type-not
-	"-g": true, // rg glob
+// grepOptionWidth reports how many tokens the option t of a grep, rg or ag
+// invocation occupies: two when its value is the next word, otherwise one. It
+// reads the same per-tool tables as grepSearchPaths.
+func grepOptionWidth(tool, t string) int {
+	if strings.HasPrefix(t, "--") {
+		if !strings.Contains(t, "=") && (grepLongFlagsTakingArg[t] || t == "--ignore" && tool == "ag") {
+			return 2
+		}
+		return 1
+	}
+	shortWithArg := grepShortFlagsTakingArg
+	switch tool {
+	case "rg":
+		shortWithArg = rgShortFlagsTakingArg
+	case "ag":
+		shortWithArg = agShortFlagsTakingArg
+	}
+	for j := 1; j < len(t); j++ {
+		if strings.IndexByte(shortWithArg, t[j]) >= 0 {
+			if j == len(t)-1 {
+				return 2
+			}
+			break // the rest of the cluster is the value
+		}
+	}
+	return 1
 }
 
 // extractGrepPattern walks tokens after `grep`/`rg` and returns the search
@@ -350,17 +366,8 @@ func extractGrepPatternAt(tokens []string) (string, int, bool) {
 			}
 			return "", -1, false
 		}
-		// --flag=value: one token, skip.
-		if strings.HasPrefix(t, "--") && strings.Contains(t, "=") {
-			i++
-			continue
-		}
-		if grepFlagsTakingArg[t] {
-			i += 2
-			continue
-		}
 		if strings.HasPrefix(t, "-") && t != "-" {
-			i++
+			i += grepOptionWidth(tokens[0], t)
 			continue
 		}
 		return t, i, true

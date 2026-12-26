@@ -270,14 +270,8 @@ func bashSearchTargetsWorkspace(command, cwd string, action BashAction) bool {
 				scopes = append(scopes, tokens[i+1:]...)
 				break
 			}
-			if strings.HasPrefix(token, "--") && strings.Contains(token, "=") {
-				continue
-			}
-			if grepFlagsTakingArg[token] {
-				i++
-				continue
-			}
-			if strings.HasPrefix(token, "-") {
+			if strings.HasPrefix(token, "-") && token != "-" {
+				i += grepOptionWidth(tokens[0], token) - 1
 				continue
 			}
 			scopes = append(scopes, token)
@@ -306,6 +300,14 @@ func bashSearchTargetsWorkspace(command, cwd string, action BashAction) bool {
 func pathWithinWorkspace(cwd, scope string) bool {
 	if strings.TrimSpace(scope) == "" || scope == "-" {
 		return false
+	}
+	// The shell expands a leading `~`, so judge the path it will hand over.
+	if strings.HasPrefix(scope, "~") {
+		expanded, ok := literalShellPath(scope)
+		if !ok {
+			return false
+		}
+		scope = expanded
 	}
 	root, err := filepath.Abs(cwd)
 	if err != nil || strings.TrimSpace(cwd) == "" {
