@@ -341,3 +341,49 @@ async fn crate_case() -> Result<usize, ()> { Ok(make_store().await?.load()) }
 	require.False(t, rustAsyncHasCall(g, "src/foreign_use.rs::imported_case", "src/local.rs::Store.load"),
 		"a foreign import of the same name must not borrow the local function")
 }
+
+// TestRustAsyncChainSiblingInlineMods: two Store types in sibling
+// inline modules of one file share the "<file>::Store" member-of ID.
+// The shared ID alone must not let mod b's inherent clone receive a
+// hop produced in mod a, while mod a's own describe still binds.
+func TestRustAsyncChainSiblingInlineMods(t *testing.T) {
+	const file = "src/lib.rs"
+	g := rustAsyncResolvedGraph(t, map[string]string{file: `
+mod a {
+    pub struct Store;
+    impl Store {
+        pub async fn connect() -> Result<Self, ()> { Ok(Self) }
+        pub fn describe(&self) -> usize { 1 }
+    }
+    pub async fn decoy_case() -> usize { Store::connect().await.unwrap().clone() }
+    pub async fn positive_case() -> usize { Store::connect().await.unwrap().describe() }
+}
+mod b {
+    pub struct Store;
+    impl Store {
+        pub fn clone(&self) -> Self { Store }
+        pub fn describe(&self) -> usize { 9 }
+    }
+}
+`})
+	callsNamed := func(fromID, name string) []*graph.Node {
+		var out []*graph.Node
+		for _, e := range g.GetOutEdges(fromID) {
+			if e.Kind != graph.EdgeCalls {
+				continue
+			}
+			if n := g.GetNode(e.To); n != nil && n.Name == name {
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+	decoy := requireRustNode(t, g, "decoy_case", file, graph.KindFunction)
+	require.Empty(t, callsNamed(decoy.ID, "clone"),
+		"mod b's clone must not receive a hop produced in mod a")
+	positive := requireRustNode(t, g, "positive_case", file, graph.KindFunction)
+	matches := callsNamed(positive.ID, "describe")
+	require.Len(t, matches, 1, "exactly one describe binds")
+	_, module := rustFactoryModule(matches[0])
+	require.Equal(t, "a", module, "describe binds in the declaring inline module")
+}

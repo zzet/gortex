@@ -149,36 +149,24 @@ func (idx *rustScopeIndex) rustAsyncOwnerMethod(g graph.Reader, caller *graph.No
 // rustAsyncTypeRef is a type produced by one hop: its stamped path
 // ("Self" already resolved to the declaring method's owner), with the
 // declaring node as anchor. Bare and Self-produced types carry the
-// declaring method's crate/module and member-of type identity so the
-// next hop must land on that same type — never on a same-named type
-// in another module whose method merely shares the base name.
+// declaring method's crate/module so the next hop must land on that
+// same type — never on a same-named type in another module whose
+// method merely shares the base name. (Member-of IDs are
+// "<file>::<impl type>" strings shared by sibling inline modules, so
+// they cannot add identity beyond crate+module equality.)
 type rustAsyncTypeRef struct {
 	path        string
 	selfRef     bool
 	anchor      *graph.Node
 	moduleCrate string
 	modulePath  string
-	typeID      string
-}
-
-func rustAsyncAnchorInfo(g graph.Reader, method *graph.Node) (crate, module, typeID string) {
-	crate, module = rustFactoryModule(method)
-	if g != nil {
-		for _, e := range g.GetOutEdges(method.ID) {
-			if e.Kind == graph.EdgeMemberOf {
-				typeID = e.To
-				break
-			}
-		}
-	}
-	return crate, module, typeID
 }
 
 // rustAsyncProducedType validates a hop method's stamped return shell
 // against the transition the syntax applies after it and returns the
 // type produced. Unstamped declarations (lookalike Result/Option,
 // unknown shapes) never produce a type.
-func rustAsyncProducedType(g graph.Reader, method *graph.Node, trans string) (rustAsyncTypeRef, bool) {
+func rustAsyncProducedType(method *graph.Node, trans string) (rustAsyncTypeRef, bool) {
 	if method == nil || method.Meta == nil {
 		return rustAsyncTypeRef{}, false
 	}
@@ -193,8 +181,8 @@ func rustAsyncProducedType(g graph.Reader, method *graph.Node, trans string) (ru
 	if shell != "bare" && trans == "" {
 		return rustAsyncTypeRef{}, false
 	}
-	crate, module, typeID := rustAsyncAnchorInfo(g, method)
-	ref := rustAsyncTypeRef{anchor: method, moduleCrate: crate, modulePath: module, typeID: typeID}
+	crate, module := rustFactoryModule(method)
+	ref := rustAsyncTypeRef{anchor: method, moduleCrate: crate, modulePath: module}
 	if inner == "Self" {
 		owner := rustBaseTypeName(nodeReceiverType(method))
 		if owner == "" {
@@ -208,17 +196,18 @@ func rustAsyncProducedType(g graph.Reader, method *graph.Node, trans string) (ru
 }
 
 // rustAsyncAnchoredMethod finds the unique inherent method name on a
-// bare or Self-produced type, accepting only candidates that are
-// members of the declaring method's type or live in its crate and
+// bare or Self-produced type. Candidates come from the exact owner
+// key first, then must live in the declaring method's crate and
 // module. A derive/external-trait method on the real type has no
 // candidate here, and a same-named type elsewhere never qualifies.
-func (idx *rustScopeIndex) rustAsyncAnchoredMethod(g graph.Reader, caller *graph.Node, typ rustAsyncTypeRef, name string) *graph.Node {
+func (idx *rustScopeIndex) rustAsyncAnchoredMethod(caller *graph.Node, typ rustAsyncTypeRef, name string) *graph.Node {
 	var accepted *graph.Node
 	for _, cand := range idx.methodsByOwner[rustOwnerKey{repo: caller.RepoPrefix, owner: typ.path}] {
 		if cand.Name != name || !rustAsyncInherentMethod(cand) {
 			continue
 		}
-		if !rustAsyncSameType(g, typ, cand) {
+		crate, module := rustFactoryModule(cand)
+		if crate != typ.moduleCrate || module != typ.modulePath {
 			continue
 		}
 		if accepted != nil && accepted.ID != cand.ID {
@@ -229,18 +218,6 @@ func (idx *rustScopeIndex) rustAsyncAnchoredMethod(g graph.Reader, caller *graph
 	return accepted
 }
 
-func rustAsyncSameType(g graph.Reader, typ rustAsyncTypeRef, cand *graph.Node) bool {
-	if typ.typeID != "" && g != nil {
-		for _, e := range g.GetOutEdges(cand.ID) {
-			if e.Kind == graph.EdgeMemberOf && e.To == typ.typeID {
-				return true
-			}
-		}
-	}
-	crate, module := rustFactoryModule(cand)
-	return crate == typ.moduleCrate && module == typ.modulePath
-}
-
 // rustAsyncNextMethod finds the unique inherent method name on a
 // produced type. A qualified produced type is proven by module
 // anchored at its declaring node; any other qualified head (relative
@@ -248,7 +225,7 @@ func rustAsyncSameType(g graph.Reader, typ rustAsyncTypeRef, cand *graph.Node) b
 // segment.
 func (idx *rustScopeIndex) rustAsyncNextMethod(g graph.Reader, caller *graph.Node, typ rustAsyncTypeRef, name string) *graph.Node {
 	if typ.selfRef || !strings.Contains(typ.path, "::") {
-		return idx.rustAsyncAnchoredMethod(g, caller, typ, name)
+		return idx.rustAsyncAnchoredMethod(caller, typ, name)
 	}
 	head, _, _ := strings.Cut(typ.path, "::")
 	switch head {
@@ -444,7 +421,7 @@ func (idx *rustScopeIndex) resolveRustAsyncChain(g graph.Reader, e *graph.Edge, 
 	if base == nil || rustAsyncIsAsync(base) != awaitBase {
 		return "" // await syntax and declaration disagree
 	}
-	current, ok := rustAsyncProducedType(g, base, transBase)
+	current, ok := rustAsyncProducedType(base, transBase)
 	if !ok {
 		return ""
 	}
@@ -457,7 +434,7 @@ func (idx *rustScopeIndex) resolveRustAsyncChain(g graph.Reader, e *graph.Edge, 
 		if rustAsyncIsAsync(method) != awaitHop {
 			return ""
 		}
-		next, ok := rustAsyncProducedType(g, method, transHop)
+		next, ok := rustAsyncProducedType(method, transHop)
 		if !ok {
 			return ""
 		}
