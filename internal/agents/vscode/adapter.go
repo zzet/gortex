@@ -97,7 +97,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	internalutil.Logf(env.Stderr, "[gortex init] setting up VS Code / GitHub Copilot integration...")
 
 	path := filepath.Join(env.Root, ".vscode", "mcp.json")
-	action, err := agents.MergeJSON(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
+	action, err := agents.MergeJSONC(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
 		raw, exists := root["servers"]
 		servers, ok := raw.(map[string]any)
 		if !ok {

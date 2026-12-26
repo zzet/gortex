@@ -142,7 +142,9 @@ import (
 // path of that repository's go.mod, not by the names of its folders.
 // A Go use of a root package without a go.mod binds to the root folder of the
 // repository when its own imports show the module path, not to an external package.
-const ResolutionSemanticsVersion = 35
+// A Go or C# call whose method is away for a while is not linked to the only other
+// method of the name, and a Rust call on a value never binds to a function.
+const ResolutionSemanticsVersion = 36
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
