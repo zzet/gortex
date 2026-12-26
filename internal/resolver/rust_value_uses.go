@@ -238,7 +238,7 @@ func (r *Resolver) rustValueTarget(e *graph.Edge, raw string) *graph.Node {
 		},
 	}
 	return l.choose(e, caller, raw, func(head, item string) *graph.Node {
-		entry, _ := r.rustValueProviders.lookup(l.get, caller.RepoPrefix, caller.FilePath, head)
+		entry, _ := r.rustValueProviders.lookup(l.get, caller.RepoPrefix, caller.FilePath, head, false)
 		if entry == "" && e.Meta["rust_value_globs"] != nil && caller.RepoPrefix != "" {
 			// A resolved local edge will not be visited by the cross-repo
 			// pass. Leave mixed choices open until imports are settled.
@@ -310,7 +310,7 @@ func (cr *CrossRepoResolver) rustCrossRepoValue(e *graph.Edge, raw string) *grap
 		// In a mixed scope a Cargo path dependency can compete with a
 		// reachable foreign library just as a local crate:: module can.
 		if mixed {
-			if entry, _ := cr.rustValueProviders.lookup(l.get, caller.RepoPrefix, caller.FilePath, head); entry != "" {
+			if entry, _ := cr.rustValueProviders.lookup(l.get, caller.RepoPrefix, caller.FilePath, head, false); entry != "" {
 				target := l.lookup(entry, "", item, true)
 				if target == nil || !rustValueSameProject(caller, target) || !cr.crossWorkspaceEligible(cr.callerWorkspaceID(e), candidateWorkspaceID(target), head) {
 					return nil

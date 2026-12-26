@@ -6230,6 +6230,21 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	callerWorkspace := r.callerWorkspaceID(e)
 	goOwnership := r.goImportGateForEdge(e, importPath)
 	ambiguousQualName := false
+	// A grouped Rust use can reach a sibling crate whose package and
+	// checkout names differ. Only an explicit Cargo path can prove it.
+	if raw, ok := e.Meta["rust_source_use_path"].(string); ok && callerRepo != "" {
+		head, _, _ := strings.Cut(strings.TrimPrefix(raw, "::"), "::")
+		if head != "" && !rustCrateKeyword(head) && !rustStandardCrate(head) {
+			if entry, _ := r.rustValueProviders.lookup(r.requireGetNode, callerRepo, e.FilePath, head, true); entry != "" {
+				target := r.requireGetNode(entry)
+				if target != nil && r.externWorkspaceEligible(e, target, head) {
+					e.To, e.CrossRepo = target.ID, true
+					stats.Resolved++
+					return
+				}
+			}
+		}
+	}
 
 	// JS/TS relative + tsconfig-path-alias / baseUrl import: resolve the
 	// specifier onto the in-repo file (or exported symbol) it names. The

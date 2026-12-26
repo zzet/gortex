@@ -206,12 +206,16 @@ fn run() -> u32 { STEP }`,
 }
 
 func TestRustCrossCrateVariantAndAssociatedConstKeepParentType(t *testing.T) {
-	for _, separate := range []bool{false, true} {
-		name := "workspace"
-		if separate {
-			name = "separate repositories"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, providerProject string
+		separate, want        bool
+	}{
+		{"workspace", "client", false, true},
+		{"separate repositories", "client", true, true},
+		{"unrelated repository", "other", true, false},
+		{"unconfigured repository", "", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			g := graph.New()
 			for file, source := range map[string]string{
 				"a/src/lib.rs": `use alpha::{Kind, Meter};
@@ -230,8 +234,11 @@ impl Meter { pub const MAX: u32 = 3; }`,
 				require.NoError(t, err)
 				for _, n := range result.Nodes {
 					n.ProjectID = "client"
-					if separate {
+					if tc.separate {
 						n.RepoPrefix = file[:1]
+						if n.RepoPrefix == "b" {
+							n.ProjectID = tc.providerProject
+						}
 					}
 				}
 				addRustExtraction(g, result)
@@ -244,8 +251,11 @@ impl Meter { pub const MAX: u32 = 3; }`,
 				require.NoError(t, err)
 				for _, n := range manifest.Nodes {
 					n.ProjectID = "client"
-					if separate {
+					if tc.separate {
 						n.RepoPrefix = file[:1]
+						if n.RepoPrefix == "b" {
+							n.ProjectID = tc.providerProject
+						}
 					}
 				}
 				addRustExtraction(g, manifest)
@@ -254,6 +264,14 @@ impl Meter { pub const MAX: u32 = 3; }`,
 			NewCrossRepo(g).ResolveAll()
 			ResolveRustScopeCalls(g)
 			unit := requireRustNode(t, g, "unit", "a/src/lib.rs", graph.KindFunction)
+			if !tc.want {
+				refs := g.GetOutEdges(unit.ID)
+				require.NotEmpty(t, refs)
+				for _, e := range refs {
+					require.NotContains(t, e.To, "b/src/lib.rs::Kind")
+				}
+				return
+			}
 			requireEdge(t, g, unit.ID, "b/src/lib.rs::Kind", graph.EdgeReferences, "a cross-crate variant keeps its parent enum")
 			requireEdge(t, g, unit.ID, "b/src/lib.rs::Kind.Alpha", graph.EdgeReferences, "a cross-crate unit variant binds through the Cargo-aware path")
 			for _, kind := range []string{"assoc", "qualified"} {
