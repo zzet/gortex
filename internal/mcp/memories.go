@@ -241,6 +241,9 @@ func (mm *memoryManager) Update(id string, patch MemoryPatch) (persistence.Memor
 	mm.mu.Lock()
 	defer mm.mu.Unlock()
 
+	if err := mm.openLocked(); err != nil {
+		return persistence.MemoryEntry{}, err
+	}
 	idx := mm.findLocked(id)
 	if idx < 0 {
 		return persistence.MemoryEntry{}, fmt.Errorf("memory %q not found", id)
@@ -301,12 +304,12 @@ func (mm *memoryManager) Delete(id string) error {
 	mm.mu.Lock()
 	defer mm.mu.Unlock()
 
+	if err := mm.openLocked(); err != nil {
+		return err
+	}
 	idx := mm.findLocked(id)
 	if idx < 0 {
 		return nil
-	}
-	if err := mm.openLocked(); err != nil {
-		return err
 	}
 	if mm.sidecar != nil {
 		if err := mm.sidecar.DeleteMemory(mm.repoKey, id); err != nil {

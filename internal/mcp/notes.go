@@ -182,6 +182,9 @@ func (nm *notesManager) Update(id string, body *string, tags []string, pinned *b
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
 
+	if err := nm.openLocked(); err != nil {
+		return persistence.NoteEntry{}, err
+	}
 	idx := nm.findLocked(id)
 	if idx < 0 {
 		return persistence.NoteEntry{}, fmt.Errorf("note %q not found", id)
@@ -213,12 +216,12 @@ func (nm *notesManager) Delete(id string) error {
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
 
+	if err := nm.openLocked(); err != nil {
+		return err
+	}
 	idx := nm.findLocked(id)
 	if idx < 0 {
 		return nil
-	}
-	if err := nm.openLocked(); err != nil {
-		return err
 	}
 	if nm.sidecar != nil {
 		if err := nm.sidecar.DeleteNote(nm.repoKey, id); err != nil {

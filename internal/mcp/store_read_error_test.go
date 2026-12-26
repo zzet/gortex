@@ -1,3 +1,5 @@
+//go:build !gortex_mcp_sharded || gortex_mcp_shard1
+
 package mcp
 
 import (
@@ -251,4 +253,38 @@ func TestScopeStore_LazilyReloadsAfterAFailedFirstLoad(t *testing.T) {
 	require.True(t, ok, "a store whose first load failed must reload lazily")
 	require.Equal(t, []string{"api"}, got.Repos)
 	require.Len(t, st.list(), 1)
+}
+
+// TestNotesManager_RetriesAFailedOpenAndReloadsExistingRows covers the reload
+// path on notesManager (and open-before-lookup on Update/Delete): an earlier
+// stored note reappears once a transient open failure clears.
+func TestNotesManager_RetriesAFailedOpenAndReloadsExistingRows(t *testing.T) {
+	cache := tempSidecarDir(t)
+	repo := t.TempDir()
+	// Seed an existing note first.
+	seed := newNotesManager(cache, repo, nil)
+	existingID, err := seed.Save(persistence.NoteEntry{Body: "earlier note", WorkspaceID: "ws"})
+	require.NoError(t, err)
+	require.NoError(t, persistence.CloseSidecar(persistence.DefaultSidecarPath(cache)))
+
+	// Block the sidecar path with a directory swap.
+	sidecarFile := persistence.DefaultSidecarPath(cache)
+	savedSidecar := sidecarFile + ".saved"
+	require.NoError(t, os.Rename(sidecarFile, savedSidecar))
+	require.NoError(t, os.Mkdir(sidecarFile, 0o755))
+
+	nm := newNotesManager(cache, repo, nil)
+	require.Error(t, nm.openErr)
+	_, err = nm.Update(existingID, strPtr("blocked"), nil, nil, nil)
+	require.Error(t, err, "Update must report the open error instead of not found")
+	require.Error(t, nm.Delete(existingID), "Delete must report the open error instead of succeeding")
+
+	// Unblock and verify the next Save retries openLocked and reloads the earlier note.
+	require.NoError(t, os.Remove(sidecarFile))
+	require.NoError(t, os.Rename(savedSidecar, sidecarFile))
+	_, err = nm.Save(persistence.NoteEntry{Body: "after recovery", WorkspaceID: "ws"})
+	require.NoError(t, err)
+	got, ok := nm.Get(existingID)
+	require.True(t, ok, "earlier note must be reloaded after open retry")
+	require.Equal(t, "earlier note", got.Body)
 }
