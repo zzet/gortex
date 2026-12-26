@@ -855,6 +855,9 @@ type bindingQualifier struct {
 	// binds the first to the caller's own file and may leave the second
 	// unresolved, so they must not share a reused binding.
 	receiverSelf bool
+	// pythonModule is the module from which a relative import takes the called
+	// name. The import can change while the call stays the same.
+	pythonModule string
 }
 
 func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
@@ -868,6 +871,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		csharpReceiver:   csharpReceiver(e),
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
+		pythonModule:     stringMeta(e.Meta, "py_relative_import"),
 	}
 }
 
@@ -891,7 +895,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.csharpReceiver} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.csharpReceiver, q.pythonModule} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}

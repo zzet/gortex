@@ -6831,6 +6831,15 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// a same-file class definition so constructor calls resolve and
 	// SynthPythonInit can link them to `__init__`.
 	if e.Kind == graph.EdgeCalls && isPythonSourcePath(e.FilePath) {
+		// The file can have a class of the name as well: inside another class,
+		// or in case the import fails.
+		if pick := r.pickImportedPythonTypeCallee(e, candidates); pick != nil {
+			e.To = pick.ID
+			e.Origin = graph.OriginASTResolved
+			e.Confidence = 0.9
+			stats.Resolved++
+			return
+		}
 		var sameFileType *graph.Node
 		sameFileTypeCount := 0
 		for _, c := range candidates {
@@ -6864,15 +6873,6 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	if pick := r.pickImportEvidenceCallee(e.FilePath, funcName, candidates); pick != nil {
 		bindImportCall(e, pick, resolutionImportClosure, stats)
 		return
-	}
-	if e.Kind == graph.EdgeCalls && isPythonSourcePath(e.FilePath) {
-		if pick := r.pickImportedPythonTypeCallee(e.FilePath, candidates); pick != nil {
-			e.To = pick.ID
-			e.Origin = graph.OriginASTResolved
-			e.Confidence = 0.9
-			stats.Resolved++
-			return
-		}
 	}
 
 	// Prefer same-package (same directory) match. A unique direct call to the

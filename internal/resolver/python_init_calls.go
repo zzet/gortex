@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"path"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -481,72 +482,43 @@ func directPythonInitMethod(g graph.Store, cls *graph.Node) *graph.Node {
 }
 
 // pickImportedPythonTypeCallee resolves a bare Python constructor call (`Foo()`)
-// whose class was brought into scope by a file-level import (such as a relative
-// `from .models import Foo`, whose EdgeImports targets `pkg/models.py`). It
-// returns nil unless a single Python KindType candidate lives in a directly
-// imported file.
-func (r *Resolver) pickImportedPythonTypeCallee(callerFile string, candidates []*graph.Node) *graph.Node {
-	if callerFile == "" {
+// whose class a relative import takes from its module (`from .models import
+// Foo`). The extractor writes that module (`.models`) on the call. It returns
+// nil unless the module's file has a single class of the name, and no function.
+func (r *Resolver) pickImportedPythonTypeCallee(e *graph.Edge, candidates []*graph.Node) *graph.Node {
+	module, _ := e.Meta[pythonRelativeImportMeta].(string)
+	if module == "" || e.FilePath == "" {
 		return nil
 	}
-	var pyTypes []*graph.Node
-	for _, c := range candidates {
-		if isPythonClassNode(c) {
-			pyTypes = append(pyTypes, c)
-		}
-	}
-	if len(pyTypes) == 0 {
-		return nil
-	}
-	importedFiles := map[string]bool{}
-	var pyRelStems []string
-	for _, imp := range r.callerOutEdges(callerFile) {
-		if imp == nil || imp.Kind != graph.EdgeImports {
-			continue
-		}
-		if stem, ok := strings.CutPrefix(imp.To, "unresolved::pyrel::"); ok {
-			if stem != "" {
-				pyRelStems = append(pyRelStems, stem)
-			}
-			continue
-		}
-		if graph.IsUnresolvedTarget(imp.To) {
-			continue
-		}
-		if n := r.cachedGetNode(imp.To); n != nil && n.FilePath != "" {
-			importedFiles[n.FilePath] = true
-		}
-	}
-	if len(importedFiles) == 0 && len(pyRelStems) == 0 {
-		return nil
-	}
-	matchesImport := func(filePath string) bool {
-		if importedFiles[filePath] {
-			return true
-		}
-		for _, stem := range pyRelStems {
-			if pyRelStemMatchesFile(filePath, stem) {
-				return true
-			}
-		}
-		return false
-	}
-	for _, c := range candidates {
-		if c != nil && c.Kind == graph.KindFunction && matchesImport(c.FilePath) {
-			return nil // the file may have imported this function instead
-		}
-	}
+	stem, repo := pythonRelativeStem(e.FilePath, module), r.callerRepoPrefix(e)
 	var match *graph.Node
-	for _, c := range pyTypes {
-		if !matchesImport(c.FilePath) {
+	for _, c := range candidates {
+		if c == nil || c.RepoPrefix != repo || !pyRelStemMatchesFile(c.FilePath, stem) {
 			continue
 		}
-		if match != nil && match.ID != c.ID {
+		if c.Kind == graph.KindFunction || isPythonClassNode(c) && match != nil && match.ID != c.ID {
 			return nil
 		}
-		match = c
+		if isPythonClassNode(c) {
+			match = c
+		}
 	}
 	return match
+}
+
+// pythonRelativeImportMeta holds, on a call of a name that a relative import
+// binds, the module as the import writes it.
+const pythonRelativeImportMeta = "py_relative_import"
+
+// pythonRelativeStem returns the path, without its extension, of the module that
+// file means by a relative module name: `.models` in `pkg/use.py` is `pkg/models`.
+func pythonRelativeStem(file, module string) string {
+	name := strings.TrimLeft(module, ".")
+	dir := path.Dir(file)
+	for range len(module) - len(name) - 1 {
+		dir = path.Dir(dir)
+	}
+	return path.Join(dir, strings.ReplaceAll(name, ".", "/"))
 }
 
 // isPythonClassNode reports whether n is a Python class in a file. The node that

@@ -84,6 +84,10 @@ func (r *Resolver) edgeShape(e *graph.Edge) string {
 	if self, _ := e.Meta["receiver_self"].(bool); self {
 		recv += "\x1fself"
 	}
+	// An open call can have a target once its name comes from another module.
+	if module, _ := e.Meta[pythonRelativeImportMeta].(string); module != "" {
+		recv += "\x1f" + module
+	}
 	return e.From + "\x1f" + string(e.Kind) + "\x1f" + recv + "\x1f" + name
 }
 

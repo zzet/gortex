@@ -37,6 +37,7 @@ const (
 type pyName struct {
 	importPath string // dotted path an absolute import binds
 	relative   bool   // a relative import binds it
+	relativeOf string // the module as that import writes it (`.models`), if it is the only one and keeps the name
 	values     []pyValue
 	builtin    *string // cached builtinType
 }
@@ -135,6 +136,15 @@ func (s *pyScope) isRelativeImport(receiver string) bool {
 	head, _, _ := strings.Cut(receiver, ".")
 	n := s.lookup(head)
 	return n != nil && n.relative
+}
+
+// relativeModule returns the module, as the import writes it, from which a
+// relative import takes the name unchanged.
+func (s *pyScope) relativeModule(name string) string {
+	if n := s.lookup(name); n != nil && n.relative {
+		return n.relativeOf
+	}
+	return ""
 }
 
 func (s *pyScope) name(name string) *pyName {
@@ -399,6 +409,11 @@ func (w *pyScopeWalk) imports(n *sitter.Node, s *pyScope) {
 			continue
 		}
 		b := s.name(name)
+		if from := strings.TrimSuffix(prefix, "."); relative && path == name && (!b.relative || b.relativeOf == from) {
+			b.relativeOf = from
+		} else {
+			b.relativeOf = ""
+		}
 		if b.relative = relative; relative {
 			b.importPath = ""
 		} else {

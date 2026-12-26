@@ -487,6 +487,11 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				From: callerID, To: "unresolved::" + c.name,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 			}
+			// The link of a relative import holds only the module, not the
+			// names. So the call of such a name says where it comes from.
+			if module := scope.relativeModule(c.name); module != "" {
+				edge.Meta = map[string]any{"py_relative_import": module}
+			}
 			stampReturnUsage(edge, c.returnUsage)
 			result.Edges = append(result.Edges, edge)
 		}
