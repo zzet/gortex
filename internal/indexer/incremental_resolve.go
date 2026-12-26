@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"maps"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -62,6 +63,7 @@ type reuseKey struct {
 type reuseVal struct {
 	to         string
 	target     *graph.Node // set under the plain key only
+	openAt     []int       // lines where another reference with the key is open (linksOfDeletionImporter)
 	confidence float64
 	confLabel  string
 	origin     string
@@ -286,6 +288,25 @@ func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool
 		cur.origin != e.Origin || cur.tier != e.Tier || !maps.Equal(cur.semanticMeta, semMeta)
 }
 
+// pendingWithoutAddedNames makes the resolver decide again about the references
+// that were open before the reparse and whose name gained a declaration, as
+// addedDeclarations.dropReuse does for the linked ones. The forward pass skips
+// what looks like one of them, by name and whatever stands before it: an open
+// `s.get()` would keep a `requests.get()` open whose link dropReuse has just
+// dropped.
+func pendingWithoutAddedNames(pending []*graph.Edge, added map[string][]goTypeKey) []*graph.Edge {
+	if len(added) == 0 {
+		return pending
+	}
+	return slices.DeleteFunc(pending, func(e *graph.Edge) bool {
+		if e == nil {
+			return true
+		}
+		_, ok := added[reuseIdentifier(graph.UnresolvedName(e.To))]
+		return ok
+	})
+}
+
 // lookupReuseVal finds the captured resolution a freshly extracted pending
 // edge may take, or nil. A bare JS/TS call consults its scoped key first; a
 // poisoned scoped key ends the lookup rather than falling through to the
@@ -321,7 +342,7 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 		return nil
 	}
 	v := reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
-	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v)) {
+	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v) || slices.Contains(v.openAt, e.Line)) {
 		return nil
 	}
 	return v
@@ -712,7 +733,7 @@ func reuseKeyClaimant(e *graph.Edge) bool {
 // A Rust import can change providers while the call itself is unchanged.
 // Neither the reuse key nor the same-line carry encodes the use tree.
 func rustImportedCall(e *graph.Edge) bool {
-	return e.CrossRepo && e.Kind == graph.EdgeCalls && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil)
+	return e.Kind == graph.EdgeCalls && (e.Meta["resolution"] == "rust_use" || e.CrossRepo && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil))
 }
 
 func reusableResolvedEdge(e *graph.Edge) bool {
@@ -776,7 +797,7 @@ func edgeReceiverType(e *graph.Edge) string {
 // an unresolved target has been replaced by a symbol ID.
 type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
-	storeBinding, refContext                          string
+	storeBinding, refContext, csharpReceiver          string
 	rustParentGlob                                    bool
 	// receiverSelf separates a Python self./cls. call from a call typed
 	// by an annotation of the same name in the same caller: the resolver
@@ -793,9 +814,21 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
+		csharpReceiver:   csharpReceiver(e),
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
 	}
+}
+
+// csharpReceiver returns what stands before the member in a C# call, if the file does not
+// tell its type. That may be the name of a class. StringAssert.AreEqual of the repository
+// and Assert.AreEqual of a library are then two calls, and only the first has a target.
+func csharpReceiver(e *graph.Edge) string {
+	switch path.Ext(e.FilePath) {
+	case ".cs", ".razor", ".cshtml":
+		return stringMeta(e.Meta, "receiver_name")
+	}
+	return ""
 }
 
 // reuseKey keeps the ordinary map key small enough to store inline. Most
@@ -807,7 +840,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.csharpReceiver} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}

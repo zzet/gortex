@@ -325,11 +325,6 @@ func facadePublicCapabilitySchema(
 		}
 	}
 
-	// View selection is universal request context, so it is absent from legacy
-	// handler schemas and operation examples. Publish it explicitly here just
-	// as facadeToolDefinition does for the static tools/list contract.
-	properties[viewArgName] = viewSelectorSchemaFor(spec)
-
 	schema := map[string]any{
 		"type":                 "object",
 		"properties":           properties,
@@ -340,6 +335,9 @@ func facadePublicCapabilitySchema(
 	}
 	if spec.Facade == "session" && spec.Operation == "change" {
 		ensureContainer("arguments")["anyOf"] = changeArgumentSchemas()
+	}
+	if spec.Legacy == "detect_changes" {
+		ensureContainer("options")["not"] = map[string]any{"required": []string{"after_receipt", "after_transaction"}}
 	}
 	if spec.Facade == "edit" && spec.Operation == "batch" {
 		// Execution and preview need changes. Read-only status needs an ID.

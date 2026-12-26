@@ -26,7 +26,7 @@ func TestNotesManager_MigratesLegacyGobGz(t *testing.T) {
 		},
 	}))
 
-	nm := newNotesManager(cache, repo)
+	nm := newNotesManager(cache, repo, nil)
 	require.True(t, nm.HasData(), "legacy note imported")
 	got, ok := nm.Get("nt-legacy")
 	require.True(t, ok)
@@ -41,7 +41,7 @@ func TestNotesManager_MigratesLegacyGobGz(t *testing.T) {
 
 	// A fresh manager over the same cache sees the migrated note from
 	// the sidecar and does not re-import (idempotent).
-	nm2 := newNotesManager(cache, repo)
+	nm2 := newNotesManager(cache, repo, nil)
 	assert.Equal(t, 1, nm2.Count())
 }
 
@@ -56,7 +56,7 @@ func TestMemoryManager_MigratesLegacyGobGz(t *testing.T) {
 		},
 	}))
 
-	mm := newMemoryManager(cache, repo)
+	mm := newMemoryManager(cache, repo, nil)
 	out := mm.Query(MemoryQueryFilter{})
 	require.Len(t, out, 1)
 	assert.Equal(t, "mem-legacy", out[0].ID)
@@ -74,7 +74,7 @@ func TestScopeStore_MigratesLegacyJSON(t *testing.T) {
 	require.NoError(t, os.WriteFile(legacyPath,
 		[]byte(`[{"name":"backend","description":"be","repos":["api","core"]}]`), 0o644))
 
-	st := newScopeStore(legacyPath)
+	st := newScopeStore(legacyPath, nil)
 	got, ok := st.get("backend")
 	require.True(t, ok, "legacy scope imported")
 	assert.Equal(t, []string{"api", "core"}, got.Repos)
@@ -83,7 +83,7 @@ func TestScopeStore_MigratesLegacyJSON(t *testing.T) {
 	assert.NoError(t, errBak, ".bak preserved")
 
 	// A fresh store over the same dir reads from the sidecar.
-	st2 := newScopeStore(legacyPath)
+	st2 := newScopeStore(legacyPath, nil)
 	_, ok = st2.get("backend")
 	assert.True(t, ok)
 }
@@ -103,7 +103,7 @@ func TestNotebookManager_MigratesLegacyMarkdown(t *testing.T) {
 	})
 	require.NoError(t, os.WriteFile(filepath.Join(mdDir, "nbold.md"), []byte(md), 0o644))
 
-	nm := newNotebookManager(repo)
+	nm := newNotebookManager(repo, nil)
 	got, ok := nm.Get("nbold")
 	require.True(t, ok, "legacy markdown entry imported")
 	assert.Equal(t, "legacy nb", got.Title)
@@ -118,11 +118,11 @@ func TestNotebookManager_MigratesLegacyMarkdown(t *testing.T) {
 // survive a manager restart (the sidecar is the durable store).
 func TestNotebookManager_PersistsAcrossRestart(t *testing.T) {
 	repo := tempNotebookRepo(t)
-	nm1 := newNotebookManager(repo)
+	nm1 := newNotebookManager(repo, nil)
 	saved, err := nm1.Save(notebookEntry{Title: "t1", Body: "b1", Tags: []string{"x"}})
 	require.NoError(t, err)
 
-	nm2 := newNotebookManager(repo)
+	nm2 := newNotebookManager(repo, nil)
 	got, ok := nm2.Get(saved.ID)
 	require.True(t, ok, "entry survives a manager restart via the sidecar")
 	assert.Equal(t, "t1", got.Title)

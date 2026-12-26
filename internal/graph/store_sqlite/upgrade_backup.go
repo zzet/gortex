@@ -217,6 +217,7 @@ func backupBeforeUpgrade(space upgradeSpace, observe MigrationObserver, hook upg
 			space.available, space.estimate.Need, copyBytes))
 		return
 	}
+	report(MigrationBackupStarted, final)
 	if err := writeUpgradeBackup(space.path, final, func() { hook.at(upgradeBackupCopied, space.from) }); err != nil {
 		report(MigrationBackupSkipped, fmt.Sprintf("backup failed: %v", err))
 		return

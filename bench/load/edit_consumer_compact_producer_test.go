@@ -144,7 +144,11 @@ func TestEditConsumerCompactActualProducers(t *testing.T) {
 			if oracle.name == "consumer_verify" && (rich["return_usage"] == nil || !reflect.DeepEqual(body["return_usage"], rich["return_usage"])) {
 				t.Fatalf("compact lost actual JSON return-usage distribution: compact=%v JSON=%v", body["return_usage"], rich["return_usage"])
 			}
-			if oracle.name != "consumer_detect" {
+			if oracle.name == "consumer_detect" {
+				if !reflect.DeepEqual(body["impact_seed_ids"], []any{"main.go::" + marker}) || !reflect.DeepEqual(body["impact_seed_ids"], rich["impact_seed_ids"]) {
+					t.Fatalf("unexpected impact seeds: compact=%v JSON=%v", body["impact_seed_ids"], rich["impact_seed_ids"])
+				}
+			} else {
 				t.Run("gcx_request", func(t *testing.T) {
 					raw := call(t, oracle.call, "gcx")
 					gcx := oracle

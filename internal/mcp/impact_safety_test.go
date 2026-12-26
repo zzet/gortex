@@ -140,9 +140,19 @@ func TestImpactDetectKeepsBindingsInInventoryOnly(t *testing.T) {
 		changed = append(changed, row.(map[string]any)["id"].(string))
 	}
 	require.ElementsMatch(t, []string{target, local, param}, changed)
+	require.Equal(t, []any{target}, result["impact_seed_ids"])
 	require.EqualValues(t, 1, result["total_affected"])
 	require.Contains(t, fmt.Sprint(result["by_depth"]), "Caller")
 	require.NotContains(t, fmt.Sprint(result["by_depth"]), "BindingReader")
+
+	impact, err := srv.handleFacade(t.Context(), "change", makeReq("change", map[string]any{
+		"operation": "impact",
+		"target":    map[string]any{"symbols": result["impact_seed_ids"]},
+		"output":    map[string]any{"format": "json"},
+	}))
+	require.NoError(t, err)
+	require.False(t, impact.IsError, toolResultText(impact))
+	require.Equal(t, result["total_affected"], decodeJSONResult(t, impact)["total_affected"])
 }
 
 func TestImpactContractSummaryBeforePaging(t *testing.T) {

@@ -971,6 +971,14 @@ func (ss *sessionState) markCueOnce(key string) bool {
 	return true
 }
 
+// cueEmitted reports whether a cue was already emitted this session, without
+// spending it.
+func (ss *sessionState) cueEmitted(key string) bool {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	return ss.emittedCues[key]
+}
+
 type lastSearchState struct {
 	query string
 	// returned is the result IDs in rank order (0 = top); returnedIDs
@@ -2378,7 +2386,7 @@ func (s *Server) InitFeedback(cacheDir, repoPath string) {
 // Empty arguments yield an in-memory-only manager (still wired
 // to the tools, just doesn't flush to disk).
 func (s *Server) InitNotes(cacheDir, repoPath string) {
-	s.notes = newNotesManager(cacheDir, repoPath)
+	s.notes = newNotesManager(cacheDir, repoPath, s.logger)
 }
 
 // InitLearnedTools wires the per-workspace learned tool surface and hydrates
@@ -2487,7 +2495,7 @@ func (s *Server) workspaceIDForCWD(cwd string) string {
 // session) — notebook entries are committed to git so they travel
 // with the repo and surface in PR reviews.
 func (s *Server) InitNotebook(repoPath string) {
-	s.notebook = newNotebookManager(repoPath)
+	s.notebook = newNotebookManager(repoPath, s.logger)
 }
 
 // InitSuppressions initializes the durable per-repo review-finding
@@ -2501,14 +2509,14 @@ func (s *Server) InitSuppressions(cacheDir, repoPath string) {
 }
 
 func (s *Server) InitMemories(cacheDir, repoPath string) {
-	s.memories = newMemoryManager(cacheDir, repoPath)
+	s.memories = newMemoryManager(cacheDir, repoPath, s.logger)
 	// Mount the user-level global store. Defaults to ~/.gortex/memories;
 	// an absolute $XDG_DATA_HOME relocates it to
 	// <XDG_DATA_HOME>/gortex/memories. Failures (no $HOME, unreadable
 	// home) leave globalMemories nil; tools detect that and surface a
 	// clear error rather than silently dropping global writes.
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		s.globalMemories = newMemoryManager(platform.MemoriesDir(), "global")
+		s.globalMemories = newMemoryManager(platform.MemoriesDir(), "global", s.logger)
 	}
 }
 

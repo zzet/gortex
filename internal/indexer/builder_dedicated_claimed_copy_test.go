@@ -7,13 +7,18 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphview"
 )
 
 // A clean checkout whose HEAD tree is the tree the reservation names is the
@@ -116,6 +121,61 @@ func TestClaimedDedicatedBaseCopiesGenerationZeroOnACleanMatchingTree(t *testing
 		row.ExtractorVersions != request.Identity.ExtractorVersions ||
 		row.ResolverVersion != request.Identity.ResolverVersion || row.BaseGenerationID != 0 {
 		t.Fatalf("copied base did not keep its own reserved identity: %+v", row)
+	}
+}
+
+func TestClaimedDedicatedBaseCopyKeepsTheLinksWhoseSourceHasNoSymbol(t *testing.T) {
+	sourceless := map[string]string{
+		"ext.swift": "protocol P {}\nextension Int: P {}\n",
+		"spec.cpp":  "struct Base {};\ntemplate<class T> struct Foo {};\ntemplate<> struct Foo<int> : Base {};\n",
+	}
+	build := func(reparse bool) (*graphview.RepoView, string) {
+		builder, request, git := privateDedicatedBuilderFixture(t)
+		for name, body := range sourceless {
+			if err := os.WriteFile(filepath.Join(request.RootPath, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			git("add", name)
+		}
+		git("-c", "commit.gpgsign=false", "commit", "-qm", "links whose source has no symbol")
+		request.Identity.TreeOID, request.Identity.ProvenanceCommitOID = git("rev-parse", "HEAD^{tree}"), git("rev-parse", "HEAD")
+		claim := claimPrivateDedicatedBase(t, builder, request)
+		core, logs := observer.New(zap.InfoLevel)
+		builder.Logger = zap.New(core)
+		indexGenerationZero(t, builder, request)
+		if reparse {
+			if err := os.WriteFile(filepath.Join(request.RootPath, "uncommitted.go"), []byte("package dedicated\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		id := buildClaimedBase(t, builder, ClaimedDedicatedBaseRequest{
+			Claim: claim, RootPath: request.RootPath,
+			WorkspaceID: request.WorkspaceID, ProjectID: request.ProjectID,
+		})
+		route, reason := claimedRoute(t, logs)
+		want := "copy_generation_zero"
+		if reparse {
+			want = "reparse_git_tree"
+		}
+		if route != want {
+			t.Fatalf("route = %q (%s), want %q", route, reason, want)
+		}
+		return materializeClaimedBase(t, builder, request.Identity.GraphID, id), request.RepoPrefix
+	}
+	copied, prefix := build(false)
+	reparsed, _ := build(true)
+	_, gotEdges := claimedBasePayload(copied.Reader)
+	_, wantEdges := claimedBasePayload(reparsed.Reader)
+	for _, source := range []string{prefix + "/ext.swift::Int", prefix + "/spec.cpp::Foo<int>"} {
+		if reparsed.Reader.GetNode(source) != nil {
+			t.Fatalf("%q is a symbol, so this is not a link without one", source)
+		}
+		if !slices.ContainsFunc(wantEdges, func(edge string) bool { return strings.HasPrefix(edge, source+"\x00") }) {
+			t.Fatalf("the base read from the tree holds no link from %q:\n%v", source, wantEdges)
+		}
+	}
+	if strings.Join(gotEdges, "\n") != strings.Join(wantEdges, "\n") {
+		t.Fatalf("copied base edges differ from the re-parsed base:\ngot=%q\nwant=%q", gotEdges, wantEdges)
 	}
 }
 

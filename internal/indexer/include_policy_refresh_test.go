@@ -76,7 +76,7 @@ func TestIncludePolicyRefreshLifecycle(t *testing.T) {
 	}
 }
 
-func TestSourceSearchIncludeCompilationHoldsLock(t *testing.T) {
+func TestSourceSearchIncludeCompilationReleasesLock(t *testing.T) {
 	for _, buffer := range []bool{false, true} {
 		t.Run(map[bool]string{false: "disk", true: "buffer"}[buffer], func(t *testing.T) {
 			root := t.TempDir()
@@ -89,10 +89,11 @@ func TestSourceSearchIncludeCompilationHoldsLock(t *testing.T) {
 			core := zap.NewExample().Core()
 			idx.logger = zap.New(core, zap.Hooks(func(e zapcore.Entry) error {
 				warnings++
-				if idx.excludeMu.TryLock() {
-					idx.excludeMu.Unlock()
-					t.Error("include compilation read config without excludeMu")
+				if !idx.excludeMu.TryLock() {
+					t.Error("include compilation held excludeMu, so other searches waited for it")
+					return nil
 				}
+				idx.excludeMu.Unlock()
 				return nil
 			}))
 			writeFile(t, filepath.Join(root, "main.go"), "package app\n")

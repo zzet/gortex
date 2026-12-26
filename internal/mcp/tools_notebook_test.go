@@ -214,7 +214,7 @@ func TestNotebook_FrontmatterRoundTrip(t *testing.T) {
 }
 
 func TestNotebook_NoDirManagerStillSafe(t *testing.T) {
-	nm := newNotebookManager("")
+	nm := newNotebookManager("", nil)
 	// Save must NOT silently succeed — the prior behaviour returned a
 	// fresh ID and timestamps but never persisted, so subsequent
 	// list/find/show/used all returned empty and the caller had no
@@ -230,7 +230,7 @@ func TestNotebook_NoDirManagerStillSafe(t *testing.T) {
 
 func TestNotebook_PrunesByTTL(t *testing.T) {
 	dir := tempNotebookRepo(t)
-	nm := newNotebookManager(dir)
+	nm := newNotebookManager(dir, nil)
 	// TTL must comfortably exceed the Save→prune latency. pruneLocked's
 	// cutoff is computed *after* the fresh entry's Updated stamp is
 	// written, so a sub-millisecond TTL lets a loaded runner sweep the
@@ -259,7 +259,7 @@ func TestNotebook_PrunesByTTL(t *testing.T) {
 
 func TestNotebook_DeleteIdempotent(t *testing.T) {
 	dir := tempNotebookRepo(t)
-	nm := newNotebookManager(dir)
+	nm := newNotebookManager(dir, nil)
 	_, _ = nm.Save(notebookEntry{ID: "x", Title: "x"})
 	require.NoError(t, nm.Delete("x"))
 	require.NoError(t, nm.Delete("x"), "second delete on missing entry is not an error")

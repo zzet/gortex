@@ -163,13 +163,13 @@ func init() {
 	daemonStartCmd.Flags().StringVar(&daemonHTTPAddr, "http-addr", "",
 		"also expose /mcp and /v1 on this TCP address (e.g. 127.0.0.1:7411); non-empty overrides $GORTEX_DAEMON_HTTP_ADDR and daemon.http_addr config; unset in all three disables HTTP")
 	daemonStartCmd.Flags().StringVar(&daemonHTTPAuthToken, "http-auth-token", "",
-		"bearer token required on every Streamable HTTP request; prefer $GORTEX_DAEMON_HTTP_TOKEN, since a flag value is visible to other local users in the process list (empty allows unauthenticated localhost binds)")
+		"bearer token required for protected /mcp and /v1 requests, including on loopback; GET and HEAD /healthz are public. Prefer $GORTEX_DAEMON_HTTP_TOKEN to keep the token out of the process list. With neither set, a loopback bind uses the http-token file in the config directory, created on first use")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPAllowedOrigins, "http-allowed-origin", nil,
 		"web origin permitted to call /mcp and /v1 cross-origin (e.g. https://ui.example); repeatable. Empty refuses every browser origin — a loopback bind is reachable from any page the user visits")
 	daemonStartCmd.Flags().StringVar(&daemonHTTPCORSOrigin, "cors-origin", "",
 		"CORS response origin for /mcp and /v1 (default: disabled); browser access also requires --http-allowed-origin, even with '*'")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPAllowedHosts, "http-allowed-host", nil,
-		"extra Host name a token-less HTTP listener answers to, on /mcp and every /v1 route (localhost, 127.0.0.1 and [::1] always work); repeatable")
+		"extra Host name accepted by the HTTP Host check when no token is configured (localhost, 127.0.0.1 and [::1] always work); repeatable")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPConversationAllow, "conversation-host", nil,
 		"older spelling of --http-allowed-host; repeatable")
 	daemonStartCmd.Flags().StringVar(&daemonBackend, "backend", "sqlite",
@@ -187,7 +187,7 @@ func init() {
 	daemonStartCmd.Flags().StringVar(&daemonToolsMode, "tools-mode", "",
 		"how a --tools preset hides tools: hide (remove from tools/list + block calls) or defer (keep reachable via tools_search). Default hide")
 	daemonLogsCmd.Flags().IntVarP(&daemonTail, "tail", "n", 50,
-		"show only the last N log lines")
+		"show only the last N log lines (<= 0 shows every line)")
 	daemonStatusCmd.Flags().BoolVarP(&daemonStatusWatch, "watch", "w", false,
 		"continuously refresh the status until interrupted (alt-screen buffer)")
 	daemonStatusCmd.Flags().DurationVar(&daemonStatusInterval, "interval", 2*time.Second,
@@ -332,11 +332,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	httpAddr := resolveDaemonHTTPAddr(daemonHTTPAddr, os.Getenv("GORTEX_DAEMON_HTTP_ADDR"), gc)
 	var httpHandoff *migrationHTTPHandler
 	if httpAddr != "" {
-		token := daemonHTTPAuthToken
-		if token == "" {
-			token = os.Getenv("GORTEX_DAEMON_HTTP_TOKEN")
-		}
-		if err := httpTokenRequirementError(httpAddr, token); err != nil {
+		if err := httpTokenRequirementError(httpAddr, configuredDaemonHTTPToken()); err != nil {
 			startupReporter.Fail(err)
 			return err
 		}
@@ -651,27 +647,14 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	// TCP address using the in-process streamable.Transport;
 	// per-request session state is replayed out of an in-memory
 	// store so multiple workers / reverse-proxies could later share
-	// it. The auth token is mandatory for non-localhost binds —
-	// exposing an unauthenticated MCP server on an external
-	// interface is a footgun, not a feature.
+	// it. Protected routes always require a token. A loopback listener
+	// without a usable token can still serve the liveness probe.
 	if httpAddr != "" {
-		token := daemonHTTPAuthToken
-		if token == "" {
-			token = os.Getenv("GORTEX_DAEMON_HTTP_TOKEN")
-		}
-		if err := httpTokenRequirementError(httpAddr, token); err != nil {
+		if err := httpTokenRequirementError(httpAddr, configuredDaemonHTTPToken()); err != nil {
 			return err
 		}
-		// Resolve the expected token per request so $GORTEX_DAEMON_HTTP_TOKEN
-		// can be rotated without restarting the daemon. The flag, when set,
-		// is fixed for the process lifetime and wins; otherwise the env var
-		// is re-read on every request.
-		tokenFn := func() string {
-			if daemonHTTPAuthToken != "" {
-				return daemonHTTPAuthToken
-			}
-			return os.Getenv("GORTEX_DAEMON_HTTP_TOKEN")
-		}
+		tokenFn, tokenFile, tokenErr := daemonHTTPTokenSource(logger)
+		srv.SetHTTPToken(tokenFile, tokenErr)
 		// Router was already wired into the dispatcher above; reuse
 		// it here so the streamable transport sees the same proxy
 		// fan-out for cross-workspace tool calls.
@@ -730,7 +713,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		httpHandoff.publish(composeDaemonHTTPHandler(streamH, v1, tokenFn, daemonHTTPCORSOrigin))
 		logger.Info("daemon: HTTP surface configured (/mcp + /v1)",
 			zap.String("addr", httpAddr),
-			zap.Bool("authenticated", token != ""),
+			zap.Bool("authenticated", tokenFn() != ""),
 			zap.String("cors_origin", daemonHTTPCORSOrigin))
 	}
 
@@ -1272,59 +1255,108 @@ func spawnDetachedDaemonFor(childArgs []string, automatic bool) error {
 		sp.Start("Waiting for daemon socket")
 	}
 
-	// Wait until the socket is live or startup stops making progress. Store
-	// migrations run before Listen and can legitimately exceed a minute on a
-	// large existing database. The child publishes a PID-bound heartbeat while
-	// opening/migrating, so fresh progress extends the inactivity deadline;
-	// missing or stale progress still fails in 60 seconds.
 	start := time.Now()
-	const startupInactivityTimeout = 60 * time.Second
-	const startupProgressFreshness = 10 * time.Second
-	deadline := start.Add(startupInactivityTimeout)
-	for time.Now().Before(deadline) {
-		if daemon.IsRunning() {
-			elapsed := time.Since(start).Truncate(10 * time.Millisecond)
-			if sp != nil {
-				sp.Set("", fmt.Sprintf("socket up · %s", elapsed))
-				sp.Done()
-				emitDaemonStartSummary(os.Stderr, child.Process.Pid, elapsed)
-			} else {
-				fmt.Fprintf(os.Stderr, "[gortex daemon] detached (pid %d, log: %s, stderr: %s)\n",
-					child.Process.Pid, daemon.LogFilePath(), daemon.StderrLogFilePath())
-			}
-			return nil
-		}
-		st, stateOK := daemon.ReadRuntimeState()
-		if phase, active := daemonStartupProgress(st, stateOK, child.Process.Pid, time.Now(), startupProgressFreshness); active {
-			deadline = time.Now().Add(startupInactivityTimeout)
+	err = waitForDetachedDaemon(detachedDaemonWait{
+		pid:        child.Process.Pid,
+		exited:     exited,
+		running:    daemon.IsRunning,
+		socketOnly: automatic,
+		progress: func(phase string) {
 			if sp != nil {
 				sp.Set("", fmt.Sprintf("%s · %s", phase, time.Since(start).Truncate(100*time.Millisecond)))
 			}
+		},
+	})
+	if err != nil {
+		if sp != nil {
+			sp.Fail(err)
+		}
+		return err
+	}
+	elapsed := time.Since(start).Truncate(10 * time.Millisecond)
+	if sp != nil {
+		sp.Set("", fmt.Sprintf("socket up · %s", elapsed))
+		sp.Done()
+		emitDaemonStartSummary(os.Stderr, child.Process.Pid, elapsed)
+	} else {
+		fmt.Fprintf(os.Stderr, "[gortex daemon] detached (pid %d, log: %s, stderr: %s)\n",
+			child.Process.Pid, daemon.LogFilePath(), daemon.StderrLogFilePath())
+	}
+	return nil
+}
+
+// detachedDaemonWait is what waitForDetachedDaemon watches.
+type detachedDaemonWait struct {
+	pid     int
+	exited  <-chan error
+	running func() bool
+	// socketOnly accepts the socket alone. Autostart sets it: its caller is a
+	// client the daemon can already answer while the store opens.
+	socketOnly bool
+	progress   func(phase string)
+}
+
+// waitForDetachedDaemon waits until the spawned daemon is up, has exited, or
+// stops making progress. The socket answers before the store is opened, and
+// opening can still refuse the store and end the daemon, so up also needs the
+// child's record that its store was admitted. A running upgrade counts as
+// admitted: it can take longer than a minute, and nobody has to wait for it.
+//
+// The child publishes a PID-bound heartbeat while opening/migrating, so fresh
+// progress extends the inactivity deadline; missing or stale progress still
+// fails in 60 seconds.
+func waitForDetachedDaemon(w detachedDaemonWait) error {
+	const startupInactivityTimeout = 60 * time.Second
+	const startupProgressFreshness = 10 * time.Second
+	const maxFailedReads = 20 // about a second
+	deadline := time.Now().Add(startupInactivityTimeout)
+	recorded, failedReads := false, 0
+	for time.Now().Before(deadline) {
+		// The child writes its first record before it listens, so the file has
+		// to be read after the socket was asked.
+		running := w.running()
+		st, stateOK, readErr := daemon.LoadRuntimeStateOf(w.pid)
+		recorded = recorded || stateOK
+		if readErr != nil {
+			failedReads++
+		} else {
+			failedReads = 0
+		}
+		if running {
+			// Without a record the child could not write the file, and the
+			// socket is all there is. A failed read does not show that yet: on
+			// Windows it can meet the child replacing the file.
+			noRecord := !recorded && (readErr == nil || failedReads >= maxFailedReads)
+			if w.socketOnly || noRecord || daemonStoreAdmitted(st) {
+				return nil
+			}
+		}
+		if phase, active := daemonStartupProgress(st, stateOK, w.pid, time.Now(), startupProgressFreshness); active {
+			deadline = time.Now().Add(startupInactivityTimeout)
+			w.progress(phase)
 		}
 		// Bail out early if the child has already exited — no point
 		// waiting for an exited process's heartbeat to expire.
 		select {
-		case werr := <-exited:
-			failMsg := fmt.Errorf("daemon exited during startup (%v); check %s and %s",
-				werr, daemon.LogFilePath(), daemon.StderrLogFilePath())
-			st, stateOK := daemon.ReadRuntimeStateOf(child.Process.Pid)
-			if reason, recorded := daemonStartupFailure(st, stateOK, child.Process.Pid); recorded {
-				failMsg = fmt.Errorf("daemon exited during startup: %s (%v); check %s and %s",
+		case werr := <-w.exited:
+			st, stateOK := daemon.ReadRuntimeStateOf(w.pid)
+			if reason, recorded := daemonStartupFailure(st, stateOK, w.pid); recorded {
+				return fmt.Errorf("daemon exited during startup: %s (%v); check %s and %s",
 					reason, werr, daemon.LogFilePath(), daemon.StderrLogFilePath())
 			}
-			if sp != nil {
-				sp.Fail(failMsg)
-			}
-			return failMsg
+			return fmt.Errorf("daemon exited during startup (%v); check %s and %s",
+				werr, daemon.LogFilePath(), daemon.StderrLogFilePath())
 		default:
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	timeoutErr := fmt.Errorf("daemon startup made no progress for 60s; check %s and %s", daemon.LogFilePath(), daemon.StderrLogFilePath())
-	if sp != nil {
-		sp.Fail(timeoutErr)
-	}
-	return timeoutErr
+	return fmt.Errorf("daemon startup made no progress for 60s; check %s and %s", daemon.LogFilePath(), daemon.StderrLogFilePath())
+}
+
+// daemonStoreAdmitted reports whether st says the store can no longer be
+// refused. A start that failed after that is still a failed start.
+func daemonStoreAdmitted(st daemon.RuntimeState) bool {
+	return st.StoreAdmitted && st.StartupPhase != daemon.StartupFailed
 }
 
 // daemonStartupFailure returns the reason a startup child recorded before it
@@ -2067,6 +2099,15 @@ func renderDaemonHeader(w io.Writer, st daemon.StatusResponse) {
 			st.KillAtArmed, killpoint.EnvVar)})
 	}
 	t.AppendRow(table.Row{"socket", st.SocketPath})
+	if st.HTTPAddr != "" {
+		listen := st.HTTPAddr
+		if st.HTTPTokenError != "" {
+			listen += " (/mcp and /v1 refuse every request: " + st.HTTPTokenError + ")"
+		} else if st.HTTPTokenFile != "" {
+			listen += " (token in " + st.HTTPTokenFile + ")"
+		}
+		t.AppendRow(table.Row{"http", listen})
+	}
 	t.AppendRow(table.Row{"uptime", formatDuration(time.Duration(st.UptimeSeconds) * time.Second)})
 	switch {
 	case st.Ready && st.IndexHealthError != "":
@@ -2991,6 +3032,9 @@ func daemonControlClient() (*daemon.Client, error) {
 // tailLines returns the last n lines of f. Used by `daemon logs`. Small
 // implementation — log files are capped at a few MB so we can afford a
 // full read and slice rather than seeking from the end.
+//
+// n <= 0 means "every line": a negative --tail made the trim slice past the
+// end of the buffer (out[len(out)-n:]) and panic with a slice out of range.
 func tailLines(f io.Reader, n int) ([]string, error) {
 	buf, err := io.ReadAll(f)
 	if err != nil {
@@ -3008,7 +3052,7 @@ func tailLines(f io.Reader, n int) ([]string, error) {
 	if start < len(buf) {
 		out = append(out, string(buf[start:]))
 	}
-	if len(out) > n {
+	if n > 0 && len(out) > n {
 		out = out[len(out)-n:]
 	}
 	return out, nil

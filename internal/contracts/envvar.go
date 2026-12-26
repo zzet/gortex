@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/zzet/gortex/internal/graph"
 )
 
@@ -62,8 +64,9 @@ var (
 	// `# VAR=value` or `# export VAR=value`.
 	envFileCommentedLineRe = regexp.MustCompile(`(?m)^#[ \t]*(?:export[ \t]+)?([A-Z][A-Z0-9_]+)[ \t]*=`)
 
-	// docker-compose environment entries: - VAR=value or VAR: value
-	dockerEnvRe = regexp.MustCompile(`(?m)^\s*-?\s*([A-Z][A-Z0-9_]+)\s*[=:]`)
+	// composeEnvNameRe is the variable name in a docker-compose environment
+	// entry: VAR=value in a list, VAR: value in a mapping.
+	composeEnvNameRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]+$`)
 )
 
 func (e *EnvVarExtractor) SupportedLanguages() []string {
@@ -213,31 +216,84 @@ func (e *EnvVarExtractor) extractEnvFileProviders(filePath string, src []byte) [
 	return contracts
 }
 
+// extractDockerComposeProviders reads the `environment:` of every service, as
+// a list or a mapping. Entries reached through an alias or a `<<` merge are
+// reported where they are written, once.
 func (e *EnvVarExtractor) extractDockerComposeProviders(filePath string, src []byte) []Contract {
-	var contracts []Contract
-	text := string(src)
-	lines := strings.Split(text, "\n")
-
-	// Only look within environment: sections.
-	envIdx := strings.Index(text, "environment:")
-	if envIdx < 0 {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(src, &doc); err != nil {
 		return nil
 	}
 
-	section := text[envIdx:]
-	for _, m := range dockerEnvRe.FindAllStringSubmatchIndex(section, -1) {
-		varName := section[m[2]:m[3]]
+	var contracts []Contract
+	seen := make(map[*yaml.Node]bool)
+	add := func(n *yaml.Node, varName string) {
+		if seen[n] || !composeEnvNameRe.MatchString(varName) {
+			return
+		}
+		seen[n] = true
 		contracts = append(contracts, Contract{
 			ID:         fmt.Sprintf("env::%s", varName),
 			Type:       ContractEnv,
 			Role:       RoleProvider,
 			FilePath:   filePath,
-			Line:       lineNumber(lines, envIdx+m[0]),
+			Line:       n.Line,
 			Meta:       map[string]any{"var": varName, "source": "docker-compose"},
 			Confidence: 0.9,
 		})
 	}
 
+	var readEnv func(n *yaml.Node)
+	readEnv = func(n *yaml.Node) {
+		if n.Kind == yaml.AliasNode {
+			n = n.Alias
+		}
+		if seen[n] {
+			return // also ends a merge that contains itself
+		}
+		seen[n] = true
+		switch n.Kind {
+		case yaml.SequenceNode:
+			for _, item := range n.Content {
+				if name, _, ok := strings.Cut(item.Value, "="); ok && item.Kind == yaml.ScalarNode {
+					add(item, strings.TrimSpace(name))
+				}
+			}
+		case yaml.MappingNode:
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				key, value := n.Content[i], n.Content[i+1]
+				if key.Value != "<<" {
+					add(key, key.Value)
+					continue
+				}
+				if value.Kind == yaml.SequenceNode { // <<: [*a, *b]
+					for _, merged := range value.Content {
+						readEnv(merged)
+					}
+				} else {
+					readEnv(value)
+				}
+			}
+		}
+	}
+
+	var walk func(n *yaml.Node)
+	walk = func(n *yaml.Node) {
+		if n.Kind != yaml.MappingNode {
+			for _, child := range n.Content {
+				walk(child)
+			}
+			return
+		}
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if n.Content[i].Value == "environment" {
+				readEnv(n.Content[i+1])
+			} else {
+				walk(n.Content[i+1])
+			}
+		}
+	}
+	walk(&doc)
 	return contracts
 }
 

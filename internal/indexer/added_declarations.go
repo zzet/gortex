@@ -50,8 +50,10 @@ func newAddedDeclarations(g graph.Store, repoPrefix string, ownModules func() ma
 
 // addFile notes every name that fresh declares more often than prior does for
 // one kind and receiver. It ignores IDs, because some contain a line and change
-// when the declaration only moves. graphPath is the file's path in the store;
-// the fresh nodes and edges may still lack the repository prefix.
+// when the declaration only moves. Of several declarations with one ID, such as
+// a field and a method of the same name in Rust, the store has only the last
+// one, so only that one counts in fresh. graphPath is the file's path in the
+// store; the fresh nodes and edges may still lack the repository prefix.
 func (a *addedDeclarations) addFile(graphPath string, prior, fresh []*graph.Node, freshEdges []*graph.Edge) {
 	type declaration struct {
 		kind           graph.NodeKind
@@ -66,7 +68,8 @@ func (a *addedDeclarations) addFile(graphPath string, prior, fresh []*graph.Node
 		}
 	}
 	count(prior, -1)
-	count(fresh, 1)
+	stored, _ := storedExtractionIdentities(fresh, nil)
+	count(stored, 1)
 	isGo := strings.HasSuffix(graphPath, ".go")
 	for d, n := range counts {
 		if n <= 0 {
@@ -590,25 +593,12 @@ func (x *goEmbeddings) typesNamed(names []string, repo string) map[string][]*gra
 	}
 	if len(missing) > 0 {
 		for name, nodes := range nodesNamedInRepo(x.g, missing, repo) {
-			x.stored[goRepoName{repo, name}] = slices.DeleteFunc(slices.Clone(nodes), func(n *graph.Node) bool { return !isGoType(n) })
+			x.stored[goRepoName{repo, name}] = slices.DeleteFunc(slices.Clone(nodes), func(n *graph.Node) bool { return !isGoType(n) || n.RepoPrefix != repo })
 		}
 	}
 	named := make(map[string][]*graph.Node, len(names))
 	for _, name := range names {
 		named[name] = x.stored[goRepoName{repo, name}]
-	}
-	return named
-}
-
-func nodesNamedInRepo(g graph.Store, names []string, repoPrefix string) map[string][]*graph.Node {
-	if finder, ok := g.(graph.RepoNamesNodeFinder); ok {
-		return finder.FindNodesByNamesInRepo(names, repoPrefix)
-	}
-	named := g.FindNodesByNames(names)
-	for name, nodes := range named {
-		named[name] = slices.DeleteFunc(slices.Clone(nodes), func(n *graph.Node) bool {
-			return n == nil || n.RepoPrefix != repoPrefix
-		})
 	}
 	return named
 }

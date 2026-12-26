@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
@@ -1186,10 +1187,11 @@ func rustModuleDirectory(srcFile string) string {
 	return strings.TrimSuffix(srcFile, path.Ext(srcFile))
 }
 
-// maskRustNonCode blanks comments and string literals while preserving byte
-// positions and newlines. The use parser remains intentionally shallow (it
-// does not parse recursive use trees), but apparent `use` text in comments,
-// normal strings, byte strings, and raw strings cannot become import facts.
+// maskRustNonCode blanks comments, string literals, and character literals
+// while preserving byte positions and newlines. The use parser remains
+// intentionally shallow (it does not parse recursive use trees), but apparent
+// `use` text in comments, normal strings, byte strings, raw strings, and
+// character or byte literals cannot become import facts.
 func maskRustNonCode(src string) string {
 	masked := []byte(src)
 	mask := func(start, end int) {
@@ -1255,6 +1257,13 @@ func maskRustNonCode(src string) string {
 		case src[i] == 'r' || src[i] == 'b':
 			quote, hashes, ok := rawStart(i)
 			if !ok {
+				if src[i] == 'b' {
+					if end, ok := rustCharLiteralEnd(src, i+1); ok {
+						mask(i, end)
+						i = end
+						continue
+					}
+				}
 				i++
 				continue
 			}
@@ -1293,11 +1302,58 @@ func maskRustNonCode(src string) string {
 				}
 			}
 			mask(start, i)
+		case src[i] == '\'':
+			if end, ok := rustCharLiteralEnd(src, i); ok {
+				mask(i, end)
+				i = end
+				continue
+			}
+			i++
 		default:
 			i++
 		}
 	}
 	return string(masked)
+}
+
+// rustCharLiteralEnd reports the end offset of a Rust character literal or
+// byte literal body that starts at the opening single quote. It returns false
+// for a lifetime or loop label such as `'a` or `'outer`, which has no closing
+// quote. The caller passes start+1 for a `b'x'` byte literal so the prefix is
+// masked with the literal.
+func rustCharLiteralEnd(src string, start int) (int, bool) {
+	if start+1 >= len(src) || src[start] != '\'' {
+		return 0, false
+	}
+	j := start + 1
+	if src[j] == '\\' {
+		j++
+		if j >= len(src) {
+			return 0, false
+		}
+		switch src[j] {
+		case 'x':
+			j += 3 // the escape letter and two hex digits
+		case 'u':
+			if j+1 >= len(src) || src[j+1] != '{' {
+				return 0, false
+			}
+			close := strings.IndexByte(src[j+2:], '}')
+			if close < 0 {
+				return 0, false
+			}
+			j = j + 2 + close + 1
+		default:
+			j++
+		}
+	} else {
+		_, size := utf8.DecodeRuneInString(src[j:])
+		j += size
+	}
+	if j < len(src) && src[j] == '\'' {
+		return j + 1, true
+	}
+	return 0, false
 }
 
 // parseRustReExports extracts `pub use` re-export statements from a

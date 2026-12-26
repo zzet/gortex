@@ -1,6 +1,7 @@
 package releases
 
 import (
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -257,6 +258,80 @@ func TestEnrichGraphWithRepoPrefix_ScopesReleaseIDs(t *testing.T) {
 	// The unprefixed bare ID should NOT exist when a prefix is in play.
 	if g.GetNode("release::v0.1") != nil {
 		t.Errorf("bare release::v0.1 must not exist when repoA prefix is given")
+	}
+}
+
+// Two repositories in one store share a.go and b.go. Enriching one must not
+// touch or count the files of the other, in whatever order they run.
+func TestEnrichGraphForBranch_LeavesOtherReposAlone(t *testing.T) {
+	dirA := setupTaggedRepo(t) // a.go in v0.1, b.go in v0.2
+	dirB := t.TempDir()
+	runCmd(t, dirB, "git", "init", "-q")
+	runCmd(t, dirB, "git", "config", "user.email", "t@example.com")
+	runCmd(t, dirB, "git", "config", "user.name", "T")
+	writeFile(t, filepath.Join(dirB, "a.go"), "package b\n")
+	writeFile(t, filepath.Join(dirB, "b.go"), "package b\n")
+	runCmd(t, dirB, "git", "add", ".")
+	runCmd(t, dirB, "git", "commit", "-q", "-m", "first")
+	runCmd(t, dirB, "git", "tag", "b-1.0")
+
+	want := map[string]map[string]string{
+		"repoA": {"repoA/a.go": "v0.1", "repoA/b.go": "v0.2"},
+		"repoB": {"repoB/a.go": "b-1.0", "repoB/b.go": "b-1.0"},
+	}
+	dirs := map[string]string{"repoA": dirA, "repoB": dirB}
+	for _, order := range [][]string{{"repoA", "repoB"}, {"repoB", "repoA"}} {
+		g := graph.New()
+		for repo, files := range want {
+			for path := range files {
+				g.AddNode(&graph.Node{ID: path, Kind: graph.KindFile, FilePath: path, RepoPrefix: repo})
+			}
+		}
+		expected := map[string]string{}
+		for _, repo := range order {
+			count, err := EnrichGraphForBranch(g, dirs[repo], repo, "")
+			if err != nil {
+				t.Fatalf("enrich %s: %v", repo, err)
+			}
+			if count != len(want[repo]) {
+				t.Errorf("order %v: enriched %d files of %s, want %d", order, count, repo, len(want[repo]))
+			}
+			maps.Copy(expected, want[repo])
+			got := map[string]string{}
+			for _, e := range g.ReleaseRows("") {
+				got[e.NodeID] = e.AddedIn
+			}
+			if !maps.Equal(got, expected) {
+				t.Errorf("order %v, after %s: added_in = %v, want %v", order, repo, got, expected)
+			}
+		}
+	}
+}
+
+// A repository can hold a directory of its own name.
+func TestEnrichGraphForBranch_DirectoryNamedLikeTheRepo(t *testing.T) {
+	dir := setupTaggedRepo(t)
+	if err := os.MkdirAll(filepath.Join(dir, "app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "app", "a.go"), "package app\n")
+	runCmd(t, dir, "git", "add", ".")
+	runCmd(t, dir, "git", "commit", "-q", "-m", "app")
+	runCmd(t, dir, "git", "tag", "v0.3")
+
+	g := graph.New()
+	for _, path := range []string{"app/a.go", "app/app/a.go"} {
+		g.AddNode(&graph.Node{ID: path, Kind: graph.KindFile, FilePath: path, RepoPrefix: "app"})
+	}
+	if _, err := EnrichGraphForBranch(g, dir, "app", ""); err != nil {
+		t.Fatalf("enrich: %v", err)
+	}
+	got := map[string]string{}
+	for _, e := range g.ReleaseRows("") {
+		got[e.NodeID] = e.AddedIn
+	}
+	if want := map[string]string{"app/a.go": "v0.1", "app/app/a.go": "v0.3"}; !maps.Equal(got, want) {
+		t.Errorf("added_in = %v, want %v", got, want)
 	}
 }
 

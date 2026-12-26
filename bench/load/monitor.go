@@ -19,6 +19,8 @@ type phaseMonitor struct {
 	clientBefore map[string]Metric
 	groupBefore  map[string]Metric
 	peaks        map[string]Metric
+	firstSizes   storeSizes
+	lastSizes    storeSizes
 	// Linux pressure stall information, host-wide and for the run's cgroup.
 	pressureBefore map[string]map[string]Metric
 	pressurePeaks  map[string]Metric
@@ -53,6 +55,10 @@ func startMonitor(p *privateRun, sampler processSampler, group string) *phaseMon
 	return m
 }
 
+type storeSizes struct {
+	store, wal Metric
+}
+
 type walSampleObservation struct {
 	At    time.Time `json:"at"`
 	Bytes *float64  `json:"bytes"`
@@ -68,6 +74,10 @@ func (m *phaseMonitor) observe() {
 		}
 	}
 	wal := values["wal_bytes"]
+	m.lastSizes = storeSizes{store: values["store_bytes"], wal: wal}
+	if len(m.walRaw) == 0 {
+		m.firstSizes = m.lastSizes
+	}
 	m.walRaw = append(m.walRaw, walSampleObservation{At: time.Now(), Bytes: wal.Value, Error: wal.Reason})
 	if wal.Value != nil {
 		m.walSamples = append(m.walSamples, *wal.Value)

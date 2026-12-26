@@ -14,6 +14,57 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 )
 
+func TestFacadeVerifyRustCallerCoverage(t *testing.T) {
+	const known = "lib.rs::Book.decide"
+	const missing = "tests/common.rs::scenario"
+	g := graph.New()
+	for _, id := range []string{known, missing} {
+		g.AddNode(&graph.Node{ID: id, Kind: graph.KindFunction, Language: "rust", Meta: map[string]any{"signature": "fn decide()"}})
+	}
+	g.AddNode(&graph.Node{ID: "caller", Kind: graph.KindFunction})
+	g.AddEdge(&graph.Edge{From: "caller", To: known, Kind: graph.EdgeCalls})
+	for origin, kind := range map[string]graph.EdgeKind{
+		graph.OriginSpeculative: graph.EdgeCalls,
+		graph.OriginTextMatched: graph.EdgeCalls,
+		graph.OriginASTResolved: graph.EdgeReferences,
+	} {
+		g.AddNode(&graph.Node{ID: origin, Kind: graph.KindFunction})
+		g.AddEdge(&graph.Edge{From: origin, To: missing, Kind: kind, Origin: origin})
+	}
+	srv := gateServer(t, g)
+	verify := func(compact bool, ids ...string) string {
+		t.Helper()
+		var changes []map[string]any
+		for _, id := range ids {
+			changes = append(changes, map[string]any{"symbol_id": id, "new_signature": "fn decide(n: u8)"})
+		}
+		req := makeReq("change", map[string]any{
+			"operation": "verify", "source": map[string]any{"changes": changes},
+			"output": map[string]any{"format": "json", "compact": compact},
+		})
+		res, err := srv.handleFacade(t.Context(), "change", req)
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(res))
+		return compactWitnessPayload(t, res)
+	}
+	var r analysis.VerifyResult
+	require.NoError(t, json.Unmarshal([]byte(verify(false, missing)), &r))
+	require.False(t, r.Clean)
+	require.True(t, r.CallersLowerBound)
+	require.Zero(t, r.CheckedCallers)
+	require.Empty(t, r.ReturnUsage)
+	require.Empty(t, r.Violations)
+	require.Len(t, r.Errors, 1)
+	require.Contains(t, r.Errors[0], missing)
+
+	// The first change's caller cannot certify the second one.
+	text := verify(true, known, missing)
+	require.Contains(t, text, "verify_v1\tfalse\t1\t0\t1\t1\n")
+	require.Contains(t, text, "callers_lower_bound\ttrue\n")
+	require.Contains(t, text, r.Errors[0])
+	require.Contains(t, verify(true, known), "callers_lower_bound\ttrue\n")
+}
+
 func TestVerifyRustExternalTrait(t *testing.T) {
 	const source = `use std::fmt;
 struct X;

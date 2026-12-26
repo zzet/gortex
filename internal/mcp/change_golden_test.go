@@ -68,7 +68,7 @@ func newChangeAnalysisServer(t *testing.T) *Server {
 	require.True(t, server.releaseTransientAnalysisIfIdle())
 	server.session = newSessionState()
 	server.engine = query.NewEngine(store)
-	server.memories = newMemoryManager("", "")
+	server.memories = newMemoryManager("", "", nil)
 	// review_pack diffs the checkout the indexer names.
 	server.indexer = indexer.New(store, testRegistry(), config.Default().Index, zap.NewNop())
 	server.indexer.SetRootPath(dir)

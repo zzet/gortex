@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -52,6 +53,7 @@ type UnifiedDiffLine struct {
 // side. A hunk whose observed counts differ from its declared counts (short,
 // truncated or over-long body) is Malformed, with MalformedReason saying why.
 type UnifiedHunk struct {
+	RawDiff         string `json:"-"` // original @@ header and body, only for ParseReviewPatch
 	Header          string
 	OldStart        int
 	OldCount        int
@@ -85,6 +87,7 @@ func (h *UnifiedHunk) markMalformed(reason string) {
 // metadata, an invalid quoted path, ...). Consumers that turn a patch into a
 // verdict must refuse a Malformed entry rather than treat it as complete.
 type UnifiedFileDiff struct {
+	RawHeader       string `json:"-"` // original file header and metadata, only for ParseReviewPatch
 	OldPath         string
 	NewPath         string
 	Kind            FileChangeKind
@@ -243,8 +246,13 @@ func isMboxFromLine(line string) bool {
 // ill-formed patch is recorded on UnifiedFileDiff.Malformed (and on
 // UnifiedHunk.Malformed for count mismatches) so callers can refuse it.
 func ParseUnifiedDiff(text string) []UnifiedFileDiff {
+	files, _ := parseUnifiedDiff(text, nil)
+	return files
+}
+
+func parseUnifiedDiff(text string, patch *reviewPatchEntry) ([]UnifiedFileDiff, error) {
 	if text == "" {
-		return nil
+		return nil, nil
 	}
 
 	rest := text
@@ -282,8 +290,9 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 	}
 
 	var (
-		out []UnifiedFileDiff
-		cur *unifiedEntryBuilder
+		out       []UnifiedFileDiff
+		cur       *unifiedEntryBuilder
+		lineStart int
 		// curHunk is the hunk whose body is still being read: non-nil only
 		// while oldRem > 0 || newRem > 0.
 		curHunk *UnifiedHunk
@@ -298,6 +307,7 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 		oldSeen          int
 		newSeen          int
 		lastLineKind     byte
+		hasEdits         bool
 	)
 
 	resetHunkState := func() {
@@ -336,6 +346,9 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 			return
 		}
 		recordCounts(curHunk, "hunk line count mismatch")
+		if patch != nil && !hasEdits {
+			cur.markMalformed("context-only hunk")
+		}
 		lastFinishedHunk = curHunk
 		resetHunkState()
 	}
@@ -345,20 +358,37 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 		cur.markMalformed(curHunk.MalformedReason)
 	}
 
-	flushEntry := func() {
+	flushEntry := func() error {
 		closeActiveHunk("truncated hunk body")
 		lastFinishedHunk = nil
 		lastLineKind = 0
 		if cur == nil {
-			return
+			return nil
 		}
-		if fd, ok := finalizeUnifiedEntry(cur); ok {
+		if patch != nil {
+			patch.finishSection(cur, text, lineStart)
+		}
+		fd, ok := finalizeUnifiedEntry(cur, patch)
+		if patch != nil {
+			if err := patch.finishFile(&fd, text[patch.fileStart:lineStart]); err != nil {
+				return err
+			}
+			*patch = reviewPatchEntry{fileStart: lineStart, start: lineStart}
+		}
+		if ok {
 			out = append(out, fd)
 		}
 		cur = nil
+		return nil
 	}
 
 	startHunk := func(line string, oldStart, oldCount, newStart, newCount int) {
+		if patch != nil {
+			patch.finishSection(cur, text, lineStart)
+			if !cur.hasMinusHeader || !cur.hasPlusHeader {
+				cur.markMalformed("hunk without file header pair")
+			}
+		}
 		cur.hunks = append(cur.hunks, UnifiedHunk{
 			Header:   line,
 			OldStart: oldStart,
@@ -367,6 +397,7 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 			NewCount: newCount,
 		})
 		curHunk = &cur.hunks[len(cur.hunks)-1]
+		hasEdits = false
 		oldLine = oldStart
 		newLine = newStart
 		oldRem = oldCount
@@ -375,7 +406,25 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 		lastLineKind = 0
 	}
 
+	readMode := func(mode string, seen *bool) {
+		if patch != nil && (*seen || !validReviewMode(mode)) {
+			cur.markMalformed("invalid or duplicate file mode")
+		}
+		*seen = true
+		if len(cur.hunks) == 0 && strings.TrimSpace(mode) == "160000" {
+			cur.isSubmodule = true
+		}
+	}
+	readMovePath := func(raw string, seen *bool, inOrder bool) string {
+		if patch != nil && (*seen || !inOrder) {
+			cur.markMalformed("invalid or duplicate rename or copy header")
+		}
+		*seen = true
+		return cur.headerPath(raw)
+	}
+
 	for {
+		lineStart = len(text) - len(rest)
 		line, ok := nextLine()
 		if !ok {
 			break
@@ -383,8 +432,13 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 
 		// `diff --git ` always terminates any active hunk and entry.
 		if strings.HasPrefix(line, "diff --git ") {
-			flushEntry()
+			if err := flushEntry(); err != nil {
+				return nil, err
+			}
 			oldRaw, newRaw, valid := parseDiffGitFallbackRaw(line)
+			if patch != nil {
+				patch.gitPaths = strings.TrimPrefix(line, "diff --git ")
+			}
 			cur = &unifiedEntryBuilder{
 				fromDiffGit:       true,
 				diffGitValid:      valid,
@@ -395,6 +449,22 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 				cur.markMalformed("invalid diff --git header")
 			}
 			continue
+		}
+
+		if patch != nil {
+			if name := conflictPath(line); name != "" {
+				if err := flushEntry(); err != nil {
+					return nil, err
+				}
+				patch.conflict = true
+				cur = &unifiedEntryBuilder{}
+				name = cur.headerPath(name)
+				cur.gitFallbackOldRaw, cur.gitFallbackNewRaw = name, name
+				continue
+			}
+			if patch.conflict {
+				continue
+			}
 		}
 
 		// Any column-0 `@@` inside an entry is a hunk header: it ends the
@@ -423,6 +493,11 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 				target = lastFinishedHunk
 			}
 			if target != nil && lastLineKind != 0 {
+				if patch != nil && (line != "\\ No newline at end of file" ||
+					lastLineKind != '+' && oldRem > 0 || lastLineKind != '-' && newRem > 0) {
+					cur.markMalformed("invalid no-newline marker")
+					continue
+				}
 				switch lastLineKind {
 				case '-':
 					target.OldNoNewline = true
@@ -432,6 +507,9 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 					target.OldNoNewline = true
 					target.NewNoNewline = true
 				}
+				if patch != nil {
+					lastLineKind = 0
+				}
 				continue
 			}
 		}
@@ -440,98 +518,53 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 		// lines so deleted `-- ` (`--- `) or added `++ ` (`+++ `) lines never
 		// hijack file headers.
 		if curHunk != nil {
-			if line == "" {
-				// A bare blank line is a blank context line only while
-				// both sides still expect lines.
-				if oldRem > 0 && newRem > 0 {
-					curHunk.Lines = append(curHunk.Lines, UnifiedDiffLine{
-						Kind:    ' ',
-						Text:    "",
-						OldLine: oldLine,
-						NewLine: newLine,
-					})
-					oldLine++
-					newLine++
-					oldRem--
-					newRem--
-					oldSeen++
-					newSeen++
-					lastLineKind = ' '
-					completeHunkIfDone()
-					continue
-				}
-				closeActiveHunk("truncated hunk body")
-			} else {
-				consumed := true
-				switch line[0] {
-				case ' ':
-					curHunk.Lines = append(curHunk.Lines, UnifiedDiffLine{
-						Kind:    ' ',
-						Text:    line[1:],
-						OldLine: oldLine,
-						NewLine: newLine,
-					})
-					oldLine++
-					newLine++
-					oldRem--
-					newRem--
-					oldSeen++
-					newSeen++
-					lastLineKind = ' '
-					if oldRem < 0 || newRem < 0 {
-						overflow()
-					}
-				case '+':
-					curHunk.Lines = append(curHunk.Lines, UnifiedDiffLine{
-						Kind:    '+',
-						Text:    line[1:],
-						NewLine: newLine,
-					})
-					newLine++
-					newRem--
-					newSeen++
-					lastLineKind = '+'
-					if newRem < 0 {
-						overflow()
-					}
-				case '-':
-					curHunk.Lines = append(curHunk.Lines, UnifiedDiffLine{
-						Kind:    '-',
-						Text:    line[1:],
-						OldLine: oldLine,
-					})
-					oldLine++
-					oldRem--
-					oldSeen++
-					lastLineKind = '-'
-					if oldRem < 0 {
-						overflow()
-					}
-				default:
-					consumed = false
-				}
-				if consumed {
-					completeHunkIfDone()
-					continue
-				}
-				// A non-body line ends a short hunk and falls through to
-				// header detection.
-				closeActiveHunk("truncated hunk body")
+			// A bare blank is context only while both sides still need a line.
+			kind, content := byte(0), ""
+			if line != "" {
+				kind, content = line[0], line[1:]
+			} else if oldRem > 0 && newRem > 0 {
+				kind = ' '
 			}
+			if kind == ' ' || kind == '+' || kind == '-' {
+				// Only the graph projection consumes per-line records. The review
+				// reader needs counts and byte boundaries, even for very long hunks.
+				if patch == nil {
+					record := UnifiedDiffLine{Kind: kind, Text: content}
+					if kind != '+' {
+						record.OldLine = oldLine
+					}
+					if kind != '-' {
+						record.NewLine = newLine
+					}
+					curHunk.Lines = append(curHunk.Lines, record)
+				}
+				if kind != '+' {
+					oldLine++
+					oldRem--
+					oldSeen++
+				}
+				if kind != '-' {
+					newLine++
+					newRem--
+					newSeen++
+				}
+				hasEdits = hasEdits || kind != ' '
+				lastLineKind = kind
+				if oldRem < 0 || newRem < 0 {
+					overflow()
+				}
+				completeHunkIfDone()
+				continue
+			}
+			closeActiveHunk("truncated hunk body")
 		}
 
 		// Outside any active hunk body.
 
-		// RFC 3676 / git format-patch signature separator: the trailer
-		// that follows (`2.43.0`) is not part of any entry.
-		if line == "-- " {
-			flushEntry()
-			continue
-		}
-		// mbox separator of the next email in a concatenated format-patch
-		// series: its unindented commit message is not part of any entry.
-		if cur != nil && isMboxFromLine(line) {
-			flushEntry()
+		// Only the permissive parser skips format-patch trailers and mbox
+		// separators. A review patch must account for the entire input.
+		if patch == nil && (line == "-- " || cur != nil && isMboxFromLine(line)) {
+			_ = flushEntry()
 			continue
 		}
 
@@ -561,7 +594,11 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 		// `+++ ` on the very next line so stray prose or YAML frontmatter
 		// `--- ` never parses as a diff entry.
 		if strings.HasPrefix(line, "--- ") {
-			if cur != nil && !cur.hasMinusHeader && !cur.hasPlusHeader && len(cur.hunks) == 0 {
+			// A 100% rename or copy is already complete. In a pasted series
+			// the next plain ---/+++ pair belongs to a different entry.
+			completeMove := patch != nil && patch.scoreKind == "similarity" && !patch.partial &&
+				cur != nil && (cur.hasRenameTo || cur.hasCopyTo)
+			if cur != nil && !cur.hasMinusHeader && !cur.hasPlusHeader && len(cur.hunks) == 0 && (patch == nil || !cur.binary && !completeMove) {
 				rawOld := cur.headerPath(stripDiffTimestamp(strings.TrimPrefix(line, "--- ")))
 				cur.hasMinusHeader = true
 				cur.rawOldHeader = rawOld
@@ -571,7 +608,9 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 				continue
 			}
 			if next, hasNext := peekLine(); hasNext && strings.HasPrefix(next, "+++ ") {
-				flushEntry()
+				if err := flushEntry(); err != nil {
+					return nil, err
+				}
 				_, _ = nextLine()
 				b := &unifiedEntryBuilder{hasMinusHeader: true, hasPlusHeader: true}
 				b.rawOldHeader = b.headerPath(stripDiffTimestamp(strings.TrimPrefix(line, "--- ")))
@@ -581,12 +620,26 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 				cur = b
 				continue
 			}
+			if patch != nil {
+				return nil, fmt.Errorf("orphaned --- header at byte %d; expected a +++ header on the following line", lineStart)
+			}
 			if cur != nil && !cur.binary {
 				cur.markMalformed("orphaned file header")
 			}
 			continue
 		}
 
+		if patch != nil {
+			// After +++ or a binary notice only a hunk or a new file can
+			// follow. Those boundaries were handled above.
+			if cur == nil {
+				return nil, fmt.Errorf("expected diff --git or --- header at byte %d", lineStart)
+			}
+			if cur.binary || cur.hasPlusHeader || cur.hasMinusHeader != strings.HasPrefix(line, "+++ ") {
+				cur.markMalformed("unexpected text outside a hunk")
+				continue
+			}
+		}
 		if cur == nil {
 			continue
 		}
@@ -606,6 +659,9 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 		case strings.HasPrefix(line, "index "):
 			if len(cur.hunks) == 0 {
 				fields := strings.Fields(strings.TrimPrefix(line, "index "))
+				if patch != nil {
+					patch.readIndex(cur, fields)
+				}
 				if len(fields) > 0 {
 					if _, after, ok := strings.Cut(fields[0], ".."); ok && strings.Trim(after, "0") != "" {
 						cur.newIndexOID = strings.ToLower(after)
@@ -616,55 +672,60 @@ func ParseUnifiedDiff(text string) []UnifiedFileDiff {
 				}
 			}
 		case strings.HasPrefix(line, "old mode "):
-			cur.hasOldMode = true
-			if len(cur.hunks) == 0 && strings.TrimSpace(strings.TrimPrefix(line, "old mode ")) == "160000" {
-				cur.isSubmodule = true
+			mode := strings.TrimPrefix(line, "old mode ")
+			readMode(mode, &cur.hasOldMode)
+			if patch != nil {
+				patch.oldMode = mode
 			}
 		case strings.HasPrefix(line, "new mode "):
-			cur.hasNewMode = true
-			if len(cur.hunks) == 0 && strings.TrimSpace(strings.TrimPrefix(line, "new mode ")) == "160000" {
-				cur.isSubmodule = true
+			mode := strings.TrimPrefix(line, "new mode ")
+			if patch != nil && (!cur.hasOldMode || patch.oldMode == mode) {
+				cur.markMalformed("invalid mode change")
 			}
+			readMode(mode, &cur.hasNewMode)
 		case strings.HasPrefix(line, "new file mode "):
 			cur.added = true
-			cur.hasNewFileMode = true
-			if len(cur.hunks) == 0 && strings.TrimSpace(strings.TrimPrefix(line, "new file mode ")) == "160000" {
-				cur.isSubmodule = true
-			}
+			readMode(strings.TrimPrefix(line, "new file mode "), &cur.hasNewFileMode)
 		case strings.HasPrefix(line, "deleted file mode "):
 			cur.deleted = true
-			cur.hasDeletedFileMode = true
-			if len(cur.hunks) == 0 && strings.TrimSpace(strings.TrimPrefix(line, "deleted file mode ")) == "160000" {
-				cur.isSubmodule = true
-			}
+			readMode(strings.TrimPrefix(line, "deleted file mode "), &cur.hasDeletedFileMode)
 		case strings.HasPrefix(line, "rename from "):
 			cur.renamed = true
-			cur.hasRenameFrom = true
-			cur.renameFromRaw = cur.headerPath(strings.TrimPrefix(line, "rename from "))
+			cur.renameFromRaw = readMovePath(strings.TrimPrefix(line, "rename from "), &cur.hasRenameFrom, true)
 		case strings.HasPrefix(line, "rename to "):
 			cur.renamed = true
-			cur.hasRenameTo = true
-			cur.renameToRaw = cur.headerPath(strings.TrimPrefix(line, "rename to "))
+			cur.renameToRaw = readMovePath(strings.TrimPrefix(line, "rename to "), &cur.hasRenameTo, cur.hasRenameFrom)
 		case strings.HasPrefix(line, "copy from "):
-			cur.hasCopyFrom = true
-			cur.copyFromRaw = cur.headerPath(strings.TrimPrefix(line, "copy from "))
+			cur.copyFromRaw = readMovePath(strings.TrimPrefix(line, "copy from "), &cur.hasCopyFrom, true)
 		case strings.HasPrefix(line, "copy to "):
-			cur.hasCopyTo = true
-			cur.copyToRaw = cur.headerPath(strings.TrimPrefix(line, "copy to "))
+			cur.copyToRaw = readMovePath(strings.TrimPrefix(line, "copy to "), &cur.hasCopyTo, cur.hasCopyFrom)
 		case strings.HasPrefix(line, "Binary files ") || line == "GIT binary patch":
 			cur.binary = true
+			if patch != nil {
+				paths, ok := strings.CutSuffix(strings.TrimPrefix(line, "Binary files "), " differ")
+				if !ok || paths == "" {
+					cur.markMalformed("invalid or unsupported binary patch")
+				}
+				patch.binaryPaths = paths
+			}
+		case patch != nil && (strings.HasPrefix(line, "similarity index ") || strings.HasPrefix(line, "dissimilarity index ")):
+			patch.readSimilarity(cur, line)
 		case !cur.binary && line != "" && line != "---" && (line[0] == '+' || line[0] == '-'):
 			// Body lines with no hunk header in front of them, whether
 			// before the first hunk or after a blank line that ended one.
 			cur.markMalformed("diff body line without hunk header")
+		case patch != nil:
+			cur.markMalformed("unsupported diff metadata")
 		}
 	}
 
-	flushEntry()
-	return out
+	if err := flushEntry(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
-func finalizeUnifiedEntry(st *unifiedEntryBuilder) (UnifiedFileDiff, bool) {
+func finalizeUnifiedEntry(st *unifiedEntryBuilder, patch *reviewPatchEntry) (UnifiedFileDiff, bool) {
 	oldHdr := st.rawOldHeader
 	newHdr := st.rawNewHeader
 
@@ -696,6 +757,16 @@ func finalizeUnifiedEntry(st *unifiedEntryBuilder) (UnifiedFileDiff, bool) {
 	// and leading whitespace.
 	rawOld := st.gitFallbackOldRaw
 	rawNew := st.gitFallbackNewRaw
+	if patch != nil && st.fromDiffGit && rawOld == "" && rawNew == "" && !st.hasMinusHeader && !st.renamed && !st.hasCopyFrom {
+		// With no file or move headers, differing Git paths cannot prove a
+		// change. A unique a/... b/... split still identifies the file for
+		// diagnostics and filtering. Never guess between multiple splits.
+		left, right, split := strings.Cut(patch.gitPaths, " b/")
+		if split && strings.HasPrefix(left, "a/") && !strings.Contains(right, " b/") {
+			rawOld, rawNew = left[2:], right
+			st.markMalformed("different Git paths without file or move headers")
+		}
+	}
 	if st.hasCopyFrom {
 		rawOld = st.copyFromRaw
 	}
@@ -747,8 +818,14 @@ func finalizeUnifiedEntry(st *unifiedEntryBuilder) (UnifiedFileDiff, bool) {
 	unsafeOld := isUnsafeDiffPath(rawOld)
 	unsafeNew := isUnsafeDiffPath(rawNew)
 
-	oldPath := cleanDiffPath(rawOld)
-	newPath := cleanDiffPath(rawNew)
+	oldPath, newPath := rawOld, rawNew
+	if patch == nil {
+		oldPath = cleanDiffPath(rawOld)
+		newPath = cleanDiffPath(rawNew)
+	} else {
+		// Path filters must see the actual name, not a trimmed graph key.
+		patch.validate(st, rawOld, rawNew)
+	}
 
 	requiredPath := newPath
 	if kind == FileDeleted {
@@ -783,7 +860,9 @@ func finalizeUnifiedEntry(st *unifiedEntryBuilder) (UnifiedFileDiff, bool) {
 		MalformedReason: st.malformedReason,
 		Hunks:           st.hunks,
 	}
-	computeFileDiffSpans(&fd)
+	if patch == nil {
+		computeFileDiffSpans(&fd)
+	}
 	return fd, true
 }
 

@@ -68,8 +68,31 @@ func (s *Server) registerReviewTools() {
 	)
 
 	s.addTool(
+		mcp.NewTool("review_patch",
+			mcp.WithDescription("Read exact hunks without review gates. Follow next_cursor while present; see unavailable_reason for unreadable files."),
+			mcp.WithString("scope", mcp.Enum("unstaged", "staged", "all", "compare"), mcp.Description("Git diff scope (default unstaged). Untracked files are not included.")),
+			mcp.WithString("base", mcp.Description("Compare from the merge base of this Git ref and head.")),
+			mcp.WithString("head", mcp.Description("Compare endpoint (default HEAD).")),
+			mcp.WithString("base_ref", mcp.Description("Alternative to base. Omit scope or use compare.")),
+			mcp.WithString("diff", mcp.Description("Pasted unified diff instead of Git. Omit Git selectors and context_lines.")),
+			mcp.WithString("repo", mcp.Description("Repository prefix or path.")),
+			mcp.WithArray("paths", mcp.Description("Paths or globs as in find_files. Either rename path matches."), mcp.WithStringItems()),
+			mcp.WithArray("exclude_paths", mcp.Description("Path patterns to exclude; exclusions win."), mcp.WithStringItems()),
+			mcp.WithArray("hunk_ids", mcp.Description("Select these hunk IDs from the same changeset, intersected with paths."), mcp.WithStringItems()),
+			mcp.WithNumber("context_lines", mcp.Description("Git context lines per side (default 3; 0 for none).")),
+			mcp.WithString("cursor", mcp.Description("Resume from next_cursor with the same source and filters.")),
+			mcp.WithNumber("max_tokens", mcp.Description("Token budget per page.")),
+			mcp.WithString("format", mcp.Enum("json", "gcx", "toon"), mcp.Description("Output format.")),
+			mcp.WithNumber("max_bytes", mcp.Description("Byte budget per page.")),
+			// The access check shared with review_pack honours these.
+			withScopeParams("project", "ref", "workspace"),
+		),
+		s.handleReviewPatch,
+	)
+
+	s.addTool(
 		mcp.NewTool("review_pack",
-			mcp.WithDescription("Run the whole PR-review gate set over a changeset and fold the result into ONE packaged envelope. Composes the deterministic graph-grounded review (verdict + line-anchored findings), per-symbol semantic classification (feature/fix/refactor/test/config), per-file risk ranking, contract-impact + guard/architecture checks, and the impacted test targets — then derives a concrete `verification_command` to run and a privacy-safe risk receipt. The verdict is the worst-of the review report, upgraded to BLOCK when a contract breaks or a guard/architecture rule is violated. Pass `base`/`scope` to select the changeset (or a pasted `diff`); `include_pack` adds the tiered diff-hunk pack; `scrub` strips any path/symbol/email from the receipt. Use as the single entrypoint for an AST-grounded PR review."),
+			mcp.WithDescription("Run review gates; for exact lines use review_patch (compact: review.patch). Composes the deterministic graph-grounded review (verdict + line-anchored findings), per-symbol semantic classification (feature/fix/refactor/test/config), per-file risk ranking, contract-impact + guard/architecture checks, and the impacted test targets — then derives a concrete `verification_command` to run and a privacy-safe risk receipt. The verdict is the worst-of the review report, upgraded to BLOCK when a contract breaks or a guard/architecture rule is violated. Pass `base`/`scope` to select the changeset (or a pasted `diff`); `include_pack` adds the tiered diff-hunk pack; `scrub` strips any path/symbol/email from the receipt. Use as the single entrypoint for an AST-grounded PR review."),
 			mcp.WithString("base", mcp.Description("Base git ref (e.g. main). Selects the changeset as `git diff base...HEAD`. Alias for scope=compare + base_ref=base.")),
 			mcp.WithString("base_ref", mcp.Description("Base ref to compare with (default: main); omit scope or use compare. `base` takes precedence when both are set.")),
 			mcp.WithString("scope", mcp.Description("Changeset scope: unstaged (default), staged, all, or compare. Ignored when `base` or `diff` is set.")),
@@ -287,7 +310,10 @@ func (s *Server) handleSiblingDiffContext(ctx context.Context, req mcp.CallToolR
 		seen[f] = true
 
 		raw, derr := s.rawFileDiff(ctx, repoRoot, scope, baseRef, f)
-		if derr != nil || strings.TrimSpace(raw) == "" {
+		if derr != nil {
+			return mcp.NewToolResultError(derr.Error()), nil
+		}
+		if strings.TrimSpace(raw) == "" {
 			continue
 		}
 		relation, score := s.siblingRelation(ctx, f, focusList, repoPrefix)
@@ -517,10 +543,8 @@ func (s *Server) rawFileDiff(ctx context.Context, repoRoot, scope, baseRef, file
 	}
 	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, args...)
 	if err != nil {
-		// An empty diff for a path is not an error (e.g. mode-only change).
-		if len(out) == 0 {
-			return "", nil
-		}
+		// Git exits 0 for an empty diff, so an error always means that the
+		// diff was not read, with or without output.
 		return "", fmt.Errorf("git diff for %s failed: %w", file, err)
 	}
 	return string(out), nil
