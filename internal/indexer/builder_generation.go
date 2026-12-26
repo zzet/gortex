@@ -23,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/tsalias"
+	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/semantic"
 )
@@ -4215,10 +4216,12 @@ func (r *BuildReport) owesSemantic() bool {
 // major faults and store I/O on the report (the build-phases line's
 // prepublish_store_io), for the sparse builder and the edit delta alike.
 func (b *SparseGenerationBuilder) measurePrepublish(report *BuildReport, check func() error) error {
-	cpu, io, store := processCPUTime(), editDeltaProcessIO(), b.storeWaitMark()
+	cpu, io, store := platform.MarkProcessCPU(), editDeltaProcessIO(), b.storeWaitMark()
 	err := check()
 	report.PrepublishIO = storeWaitMillis(b.storeWaitMark().Split(store))
-	report.PrepublishIO["cpu_ms"] = float64((processCPUTime() - cpu).Microseconds()) / 1000
+	if used, ok := platform.MarkProcessCPU().Since(cpu); ok {
+		report.PrepublishIO["cpu_ms"] = float64(used.Microseconds()) / 1000
+	}
 	report.PrepublishIO["major_faults"] = float64(editDeltaProcessIO().since(io).majorFaults)
 	return err
 }

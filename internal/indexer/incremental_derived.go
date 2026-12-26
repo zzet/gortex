@@ -8,6 +8,7 @@ import (
 
 	"github.com/zzet/gortex/internal/entrypoints"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/resolver"
 )
@@ -83,7 +84,7 @@ type IncrementalDerivedReport struct {
 	PassFaults map[string]int64
 	// PassCPUMs is the process CPU per derived pass, keyed like PassFaults:
 	// set beside the pass's wall time, it says whether a slow pass worked or
-	// waited.
+	// waited. Nil when the platform reports no process CPU.
 	PassCPUMs       map[string]int64
 	PassWrites      map[string]store_sqlite.VFSIOSplit
 	FrameworkMs     int64
@@ -261,21 +262,23 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	// Major page faults per pass (the store's pages read from disk), keyed
 	// like the *_ms fields.
 	report.PassFaults = map[string]int64{}
-	faultsAt, cpuAt := editDeltaProcessIO(), processCPUTime()
+	faultsAt, cpuAt := editDeltaProcessIO(), platform.MarkProcessCPU()
 	writesAt := mi.writeCounterMark()
 	report.PassWrites = make(map[string]store_sqlite.VFSIOSplit)
 	notePassFaults := func(pass string) {
-		now, cpu := editDeltaProcessIO(), processCPUTime()
+		now, cpu := editDeltaProcessIO(), platform.MarkProcessCPU()
 		writes := mi.writeCounterMark()
 		report.PassWrites[pass] = addVFSIOSplit(report.PassWrites[pass], writes.Since(writesAt))
 		writesAt = writes
 		if f := now.since(faultsAt).majorFaults; f > 0 {
 			report.PassFaults[pass] += f
 		}
-		if report.PassCPUMs == nil {
-			report.PassCPUMs = make(map[string]int64)
+		if used, ok := cpu.Since(cpuAt); ok {
+			if report.PassCPUMs == nil {
+				report.PassCPUMs = make(map[string]int64)
+			}
+			report.PassCPUMs[pass] += used.Milliseconds()
 		}
-		report.PassCPUMs[pass] += (cpu - cpuAt).Milliseconds()
 		faultsAt, cpuAt = now, cpu
 	}
 
@@ -563,9 +566,11 @@ func (mi *MultiIndexer) logIncrementalDerived(report IncrementalDerivedReport, p
 		zap.Int64("cross_repo_ms", report.CrossRepoMs),
 		zap.Int64("contracts_ms", report.ContractsMs),
 		zap.Any("derived_faults", report.PassFaults),
-		zap.Any("derived_cpu_ms", report.PassCPUMs),
 		zap.Int("hierarchy_republished", report.HierarchyRepublished),
 		zap.Int64("duration_ms", report.DurationMs)}
+	if report.PassCPUMs != nil {
+		fields = append(fields, zap.Any("derived_cpu_ms", report.PassCPUMs))
+	}
 	for _, family := range []string{"prelude", "hierarchy", "tests", "capability", "framework", "external_calls", "cross_repo", "contracts"} {
 		fields = append(fields, writeCounterFields(family+"_", report.PassWrites[family])...)
 	}
