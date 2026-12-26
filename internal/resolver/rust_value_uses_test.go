@@ -164,23 +164,117 @@ model-kit = { path = "model" }`,
 	}
 }
 
+func TestRustCargoValueBinaryRoot(t *testing.T) {
+	const caller = "src/cli/args.rs"
+	for _, tc := range []struct {
+		name, library string
+		want          bool
+	}{
+		{"binary only", "", true},
+		{"separate library", "pub struct Marker;", true},
+		{"shared module", "mod cli; mod model;", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{
+				"src/main.rs":    "mod cli; mod model; fn main() {}",
+				"src/cli/mod.rs": "mod args; const LIMIT: u32 = 1;",
+				"src/model.rs":   "pub struct Config { pub n: u32 }\npub struct Marker;",
+				caller: `fn build() { let _ = crate::model::Config { n: super::LIMIT }; }
+fn marker() { let _ = crate::model::Marker; }
+fn not_a_value() { let _ = crate::model::Config; }`,
+				"src/loose.rs": "fn stray() { let _ = crate::model::Marker; }",
+			}
+			if tc.library != "" {
+				files["src/lib.rs"] = tc.library
+			}
+			g, _, _ := extractRustFixture(t, files)
+			New(g).ResolveAll()
+			if tc.want {
+				requireEdge(t, g, caller+"::build", "src/model.rs::Config", graph.EdgeInstantiates, "binary crate root")
+				requireEdge(t, g, caller+"::build", "src/cli/mod.rs::LIMIT", graph.EdgeReferences, "binary parent module")
+				requireEdge(t, g, caller+"::marker", "src/model.rs::Marker", graph.EdgeReferences, "unit struct value")
+			} else {
+				require.True(t, graph.IsUnresolvedTarget(storedOutEdge(t, g, caller+"::build", graph.EdgeInstantiates).To))
+			}
+			for from, name := range map[string]string{caller + "::not_a_value": "Config", "src/loose.rs::stray": "Marker"} {
+				// A qualified name can also carry a callback placeholder. No
+				// reference may bind; the actual value spelling must stay open.
+				var unresolved []string
+				for _, edge := range g.GetOutEdges(from) {
+					if edge.Kind == graph.EdgeReferences {
+						require.True(t, graph.IsUnresolvedTarget(edge.To), "%s incorrectly credited %s", from, edge.To)
+						unresolved = append(unresolved, graph.UnresolvedName(edge.To))
+					}
+				}
+				require.Contains(t, unresolved, "crate::model::"+name)
+			}
+		})
+	}
+}
+
+func TestRustCargoValueProviderScope(t *testing.T) {
+	const uses = `fn own() { let _ = app::Local {}; }
+fn dev() { let _ = tools::Options {}; }`
+	const lib, bin, test = "app/src/lib.rs", "app/src/main.rs", "app/tests/check.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		lib:                "pub struct Local {}\n" + uses,
+		bin:                uses,
+		test:               uses,
+		"tools/src/lib.rs": "pub struct Options {}",
+	})
+	manifest := func(file, source string) {
+		t.Helper()
+		result, err := languages.NewTOMLExtractor().Extract(file, []byte(source))
+		require.NoError(t, err)
+		addRustExtraction(g, result)
+	}
+	manifest("tools/Cargo.toml", "[package]\nname = \"tools\"\n")
+	manifest("app/Cargo.toml", `[package]
+name = "app"
+[dev-dependencies]
+tools = { path = "../tools" }`)
+	r := New(g)
+	r.ResolveFilesAndIncoming([]string{lib, bin, test})
+	for _, file := range []string{bin, test} {
+		requireEdge(t, g, file+"::own", lib+"::Local", graph.EdgeInstantiates, "package library")
+	}
+	requireEdge(t, g, test+"::dev", "tools/src/lib.rs::Options", graph.EdgeInstantiates, "dev-dependency")
+	for _, from := range []string{lib + "::own", lib + "::dev", bin + "::dev"} {
+		edge := storedOutEdge(t, g, from, graph.EdgeInstantiates)
+		require.True(t, graph.IsUnresolvedTarget(edge.To), "%s incorrectly credited %s", from, edge.To)
+	}
+
+	// A previous page's miss must not hide a newly declared dependency.
+	manifest("app/Cargo.toml", `[package]
+name = "app"
+[dependencies]
+tools = { path = "../tools" }`)
+	r.ResolveFilesAndIncoming([]string{lib})
+	requireEdge(t, g, lib+"::dev", "tools/src/lib.rs::Options", graph.EdgeInstantiates, "changed dependency")
+}
+
 func TestRustCargoValueCrossRepo(t *testing.T) {
 	for _, tc := range []struct {
-		name, project string
-		blocked       bool
+		name, project, library, want string
+		blocked                      bool
 	}{
-		{"reachable library", "client", false},
-		{"unrelated project", "unrelated", false},
-		{"workspace boundary", "client", true},
+		{"reachable library", "client", "", "b/src/lib.rs", false},
+		{"custom library", "client", "custom/root.rs", "b/custom/api.rs", false},
+		{"missing custom library", "client", "missing.rs", "", false},
+		{"unrelated project", "unrelated", "", "", false},
+		{"workspace boundary", "client", "", "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := graph.New()
+			const definitions = `pub struct Config { pub n: u32 }
+pub const LIMIT: u32 = 4;`
 			for file, source := range map[string]string{
 				"a/src/lib.rs": `extern crate b;
 use b::{Config, LIMIT};
 fn build() { let _ = Config { n: LIMIT }; }`,
-				"b/src/lib.rs": `pub struct Config { pub n: u32 }
-pub const LIMIT: u32 = 4;`,
+				"b/src/lib.rs":     definitions,
+				"b/custom/root.rs": "mod api;\npub use api::{Config, LIMIT};",
+				"b/custom/api.rs":  definitions,
 			} {
 				result, err := languages.NewRustExtractor().Extract(file, []byte(source))
 				require.NoError(t, err)
@@ -192,7 +286,11 @@ pub const LIMIT: u32 = 4;`,
 				}
 				addRustExtraction(g, result)
 			}
-			manifest, err := languages.NewTOMLExtractor().Extract("b/Cargo.toml", []byte("[package]\nname = \"b\"\n"))
+			cargo := "[package]\nname = \"b\"\n"
+			if tc.library != "" {
+				cargo += "[lib]\npath = \"" + tc.library + "\"\n"
+			}
+			manifest, err := languages.NewTOMLExtractor().Extract("b/Cargo.toml", []byte(cargo))
 			require.NoError(t, err)
 			for _, n := range manifest.Nodes {
 				n.RepoPrefix, n.ProjectID = "b", tc.project
@@ -208,10 +306,10 @@ pub const LIMIT: u32 = 4;`,
 			cr.ResolveAll()
 			for kind, name := range map[graph.EdgeKind]string{graph.EdgeInstantiates: "Config", graph.EdgeReferences: "LIMIT"} {
 				edge := storedOutEdge(t, g, "a/src/lib.rs::build", kind)
-				if tc.blocked || tc.project != "client" {
-					require.True(t, graph.IsUnresolvedTarget(edge.To), "false project hit: %s", edge.To)
+				if tc.want == "" {
+					require.True(t, graph.IsUnresolvedTarget(edge.To), "false provider hit: %s", edge.To)
 				} else {
-					require.Equal(t, "b/src/lib.rs::"+name, edge.To)
+					require.Equal(t, tc.want+"::"+name, edge.To)
 					require.True(t, edge.CrossRepo)
 				}
 			}

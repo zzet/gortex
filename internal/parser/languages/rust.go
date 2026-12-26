@@ -1425,6 +1425,9 @@ func (e *RustExtractor) emitStruct(m parser.QueryResult, filePath, fileID string
 	if findEnclosingRustContainer(def.Node, "block") != nil {
 		meta["rust_block_local"] = true
 	}
+	if def.Node.ChildByFieldName("body") == nil {
+		meta["rust_unit_struct"] = true
+	}
 	meta["type_flavor"] = "struct"
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,

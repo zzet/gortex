@@ -630,12 +630,13 @@ type Resolver struct {
 	// Shared by parallel resolution workers and the subsequent guard jobs.
 	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
 
-	// Page-local JS/TS binding and file evidence. Adjacency is prefetched
+	// Page-local JS/TS and Rust import evidence. Adjacency is prefetched
 	// for callers and loaded on demand for barrels outside that frontier.
-	importsByCaller map[string]*callerImportEvidence
-	importOutByFile map[string][]*graph.Edge
-	requireNodeByID map[string]*graph.Node
-	importFilesMu   sync.RWMutex
+	importsByCaller    map[string]*callerImportEvidence
+	importOutByFile    map[string][]*graph.Edge
+	requireNodeByID    map[string]*graph.Node
+	rustValueProviders map[rustValueProviderKey]string
+	importFilesMu      sync.RWMutex
 
 	// csharpNSByFile memoises each C# file's visible namespaces (usings
 	// + own namespace chain). Built lazily inside the parallel resolve
@@ -7062,8 +7063,11 @@ func pickTopLevelValueCallee(candidates []*graph.Node, funcName, callerDir strin
 // genuine cross-repo case with import-reachability evidence.
 func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveStats) {
 	if raw, ok := e.Meta["rust_value_path"].(string); ok {
+		if raw == "" {
+			raw = graph.UnresolvedName(e.To)
+		}
 		if target := r.rustValueTarget(e, raw); target != nil {
-			e.To = target.ID
+			bindRustValue(e, raw, target)
 			e.Origin, e.Confidence = graph.OriginASTResolved, 0.9
 			e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
 			stats.Resolved++

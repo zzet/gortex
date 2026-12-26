@@ -2130,8 +2130,12 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 		cr.resolveMethodCall(e, strings.TrimPrefix(target, "*."), stats)
 	case e.Meta["rust_value_path"] != nil && (e.Kind == graph.EdgeInstantiates || e.Kind == graph.EdgeReferences):
 		raw, _ := e.Meta["rust_value_path"].(string)
+		if raw == "" {
+			raw = target
+		}
 		if pick := cr.rustCrossRepoValue(e, raw); pick != nil {
-			e.To, e.CrossRepo = pick.ID, true
+			bindRustValue(e, raw, pick)
+			e.CrossRepo = true
 			e.Origin, e.Confidence = graph.OriginASTResolved, 0.9
 			e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
 			stats.Resolved++

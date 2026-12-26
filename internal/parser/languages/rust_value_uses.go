@@ -28,7 +28,16 @@ func (v *rustValueUses) scope(n *sitter.Node) rustStdModule {
 	for item := range n.NamedChildren() {
 		switch item.Type() {
 		case "use_declaration":
-			m.addUse(item.ChildByFieldName("argument"), "")
+			arg := item.ChildByFieldName("argument")
+			// Keep one unconditional glob's prefix in addUse's wildcard slot.
+			// Another glob (even in a group) clears it as ambiguous.
+			if arg != nil && arg.Type() == "use_wildcard" {
+				if _, seen := m.imports[""]; !seen && len(rustCollectAttributes(item)) == 0 {
+					m.imports[""] = strings.TrimSuffix(m.text(arg), "*")
+					continue
+				}
+			}
+			m.addUse(arg, "")
 		case "mod_item", "struct_item", "enum_item", "type_item", "const_item", "static_item", "function_item":
 			m.decls[m.text(item.ChildByFieldName("name"))] = item.Type()
 		}
@@ -45,7 +54,9 @@ func (v *rustValueUses) path(n *sitter.Node, raw string) string {
 		return raw
 	}
 	head, tail, qualified := strings.Cut(raw, "::")
-	for p := n.Parent(); p != nil; p = p.Parent() {
+	parent := n.Parent()
+	allowGlob := !qualified && parent.Type() == "struct_expression"
+	for p := parent; p != nil; p = p.Parent() {
 		switch p.Type() {
 		case "source_file", "block":
 		case "declaration_list":
@@ -56,15 +67,28 @@ func (v *rustValueUses) path(n *sitter.Node, raw string) string {
 			continue
 		}
 		m := v.scope(p)
-		if binding, imported := m.imports[head]; imported {
+		binding, imported := m.imports[head]
+		if allowGlob && !imported && m.decls[head] == "" {
+			if prefix, glob := m.imports[""]; glob {
+				if prefix == "" {
+					return raw // no single source; don't try an outer glob
+				}
+				binding, imported = prefix+head, true
+			}
+		}
+		if imported {
+			allowGlob = false
 			if binding == "" || m.decls[head] != "" {
 				return ""
 			}
 			if qualified {
 				binding += "::" + tail
 			}
-			raw = strings.Join(strings.Fields(binding), "")
-			head, _, _ = strings.Cut(raw, "::")
+			raw = binding
+			if strings.ContainsAny(raw, " \t\r\n") {
+				raw = strings.Join(strings.Fields(raw), "")
+			}
+			head, tail, qualified = strings.Cut(raw, "::")
 		}
 		if m.decls[head] != "" {
 			if p.Type() == "block" {
@@ -131,6 +155,9 @@ func (v *rustValueUses) emit(n *sitter.Node, kind graph.EdgeKind, owner string, 
 		if !qualified || isRustCapitalized(head) || head == "std" || head == "core" || head == "alloc" {
 			return false
 		}
+		if head != "" && isRustPrimitive(head) {
+			return true // u32::MAX is neither a crate lookup nor a type named MAX
+		}
 		if !isRustCapitalized(rustLastPathSegment(resolved)) {
 			return false
 		}
@@ -163,6 +190,9 @@ func (v *rustValueUses) emit(n *sitter.Node, kind graph.EdgeKind, owner string, 
 		// Keep the spelling used at the site until binding. An imported alias
 		// and its declaration can have different names; the path in Meta
 		// carries the expanded import for the resolver.
+		if resolved == raw {
+			resolved = "" // use the path already in the unresolved target
+		}
 		v.result.Edges = append(v.result.Edges, &graph.Edge{
 			From: owner, To: graph.UnresolvedMarker + raw, Kind: kind,
 			FilePath: file, Line: line, Origin: graph.OriginASTResolved,

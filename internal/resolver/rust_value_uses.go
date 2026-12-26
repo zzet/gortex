@@ -54,6 +54,13 @@ func rustValueLibrary(pkg *graph.Node) string {
 	return path.Join(path.Dir(pkg.FilePath), lib)
 }
 
+// Test targets can see dev-dependencies; tests and binaries can also
+// import the package's own library. Neither applies to the library itself.
+type rustValueProviderKey struct {
+	pkg, name string
+	dev, own  bool
+}
+
 func (r *Resolver) rustValueProvider(caller *graph.Node, name string) string {
 	var pkg *graph.Node
 	for dir := path.Dir(caller.FilePath); ; dir = path.Dir(dir) {
@@ -74,12 +81,34 @@ func (r *Resolver) rustValueProvider(caller *graph.Node, name string) string {
 	if !test && !strings.HasPrefix(rel, "src/") && caller.FilePath != rustValueLibrary(pkg) {
 		return ""
 	}
+	scope := rustValueProviderKey{
+		pkg: pkg.ID, name: name, dev: test,
+		own: (test || rel == "src/main.rs" || strings.HasPrefix(rel, "src/bin/")) && pkg.Meta["cargo_library_name"] == name,
+	}
+	r.importFilesMu.RLock()
+	file, ok := r.rustValueProviders[scope]
+	r.importFilesMu.RUnlock()
+	if ok {
+		return file
+	}
+	// Dependency walks use requireGetNode, which takes the same lock.
+	file = r.rustValueProviderFile(pkg, scope)
+	r.importFilesMu.Lock()
+	if r.rustValueProviders == nil {
+		r.rustValueProviders = make(map[rustValueProviderKey]string)
+	}
+	r.rustValueProviders[scope] = file
+	r.importFilesMu.Unlock()
+	return file
+}
+
+func (r *Resolver) rustValueProviderFile(pkg *graph.Node, scope rustValueProviderKey) string {
 	var file string
-	if (test || rel == "src/main.rs" || strings.HasPrefix(rel, "src/bin/")) && pkg.Meta["cargo_library_name"] == name {
+	if scope.own {
 		file = rustValueLibrary(pkg)
 	}
 	for _, key := range []string{"cargo_dependencies", "cargo_dev_dependencies"} {
-		if !test && key == "cargo_dev_dependencies" {
+		if !scope.dev && key == "cargo_dev_dependencies" {
 			continue
 		}
 		deps, _ := pkg.Meta[key].(map[string]any)
@@ -95,7 +124,7 @@ func (r *Resolver) rustValueProvider(caller *graph.Node, name string) string {
 			if dep["package"] != nil || provider.Meta["cargo_package_name"] != alias {
 				lib = strings.ReplaceAll(alias, "-", "_")
 			}
-			if lib != name {
+			if lib != scope.name {
 				continue
 			}
 			target := rustValueLibrary(provider)
@@ -167,10 +196,68 @@ func (l rustValueLookup) exportedPath(file, item string) (string, bool) {
 	return strings.TrimPrefix(strings.TrimPrefix(source, "crate::"), "self::"), true
 }
 
+// A crate root, including a custom [lib] path, owns modules beside it.
+// A non-root foo.rs owns them under foo/ just like foo/mod.rs does.
+func (l rustValueLookup) moduleFile(n *graph.Node, root bool) string {
+	if n == nil || n.Meta["rust_default_module_file"] != true {
+		return ""
+	}
+	dir := path.Dir(n.FilePath)
+	if !root && path.Base(n.FilePath) != "mod.rs" {
+		dir = strings.TrimSuffix(n.FilePath, ".rs")
+	}
+	stem := path.Join(dir, n.Name)
+	a, b := l.get(stem+".rs"), l.get(stem+"/mod.rs")
+	if (a == nil) == (b == nil) {
+		return ""
+	}
+	if a == nil {
+		a = b
+	}
+	return a.FilePath
+}
+
+// A source module can belong to main.rs, lib.rs, or both. Follow the
+// declarations back to the caller rather than guessing by sibling filename.
+func (l rustValueLookup) crateRoot(caller string) (string, string) {
+	crate, module := rustTraitCrateAndModule(caller)
+	src := path.Join(crate, "src")
+	if module == "" || !strings.HasPrefix(caller, src+"/") || rustNamedTypeInBinary(crate, caller) {
+		return caller, ""
+	}
+	var root string
+	hasRoot := false
+	for _, base := range []string{"lib.rs", "main.rs"} {
+		entry := path.Join(src, base)
+		if l.get(entry) == nil {
+			continue
+		}
+		hasRoot = true
+		file := entry
+		for name := range strings.SplitSeq(module, "::") {
+			file = l.moduleFile(l.member(file, "", name), file == entry)
+			if file == "" {
+				break
+			}
+		}
+		if file == caller {
+			if root != "" {
+				return "", ""
+			}
+			root = entry
+		}
+	}
+	if !hasRoot {
+		return caller, ""
+	}
+	return root, module
+}
+
 func (l rustValueLookup) lookup(file, scope, item string, public bool) *graph.Node {
 	if file == "" {
 		return nil
 	}
+	root := public || path.Base(file) == "lib.rs" || path.Base(file) == "main.rs"
 	reexport := false
 	if scope == "" && !strings.Contains(item, "::") {
 		item, reexport = l.exportedPath(file, item)
@@ -183,7 +270,7 @@ func (l rustValueLookup) lookup(file, scope, item string, public bool) *graph.No
 		}
 		if !more {
 			if l.kind == graph.EdgeInstantiates && n.Kind == graph.KindType && n.Meta["type_flavor"] == "struct" ||
-				l.kind == graph.EdgeReferences && n.Kind == graph.KindConstant {
+				l.kind == graph.EdgeReferences && (n.Kind == graph.KindConstant || n.Kind == graph.KindType && n.Meta["rust_unit_struct"] == true) {
 				return n
 			}
 			return nil
@@ -203,24 +290,11 @@ func (l rustValueLookup) lookup(file, scope, item string, public bool) *graph.No
 			scope = joinRustUsePath(scope, name)
 			continue
 		}
-		if n.Meta["rust_default_module_file"] != true {
+		file = l.moduleFile(n, root)
+		if file == "" {
 			return nil
 		}
-		dir := path.Dir(file)
-		switch path.Base(file) {
-		case "lib.rs", "main.rs", "mod.rs":
-		default:
-			dir = strings.TrimSuffix(file, ".rs")
-		}
-		stem := path.Join(dir, name)
-		a, b := l.get(stem+".rs"), l.get(stem+"/mod.rs")
-		if (a == nil) == (b == nil) {
-			return nil
-		}
-		if a == nil {
-			a = b
-		}
-		file, scope = a.FilePath, ""
+		scope, root = "", false
 	}
 	return nil
 }
@@ -242,11 +316,7 @@ func (r *Resolver) rustValueTarget(e *graph.Edge, raw string) *graph.Node {
 		return l.lookup(caller.FilePath, scope, strings.TrimPrefix(raw, "self::"), false)
 	}
 	if head == "crate" || head == "super" {
-		root, module := rustTraitCrateAndModule(caller.FilePath)
-		file := path.Join(root, "src/lib.rs")
-		if rustNamedTypeInBinary(root, caller.FilePath) || r.requireGetNode(file) == nil {
-			file = caller.FilePath
-		}
+		file, module := l.crateRoot(caller.FilePath)
 		if head == "super" {
 			parts := splitRustModulePath(joinRustUsePath(module, scope))
 			for strings.HasPrefix(raw, "super::") {
@@ -267,6 +337,15 @@ func (r *Resolver) rustValueTarget(e *graph.Edge, raw string) *graph.Node {
 	return target
 }
 
+// Binding replaces the unresolved spelling with a declaration ID. Keep
+// qualifications which would otherwise be lost if the target is parked.
+func bindRustValue(e *graph.Edge, path string, target *graph.Node) {
+	if path != target.Name {
+		e.Meta["rust_value_path"] = path
+	}
+	e.To = target.ID
+}
+
 func rustValueSameProject(caller, target *graph.Node) bool {
 	return caller.ProjectID == "" || target.ProjectID == "" || caller.ProjectID == target.ProjectID
 }
@@ -285,8 +364,14 @@ func (cr *CrossRepoResolver) rustCrossRepoValue(e *graph.Edge, raw string) *grap
 	if caller == nil || caller.Language != "rust" {
 		return nil
 	}
-	l := rustValueLookup{get: cr.requireGetNode, out: cr.graph.GetOutEdges, byName: cr.cachedFindNodesByName, repo: lib.repo, kind: e.Kind}
-	target := l.lookup(path.Join(lib.root, "src/lib.rs"), "", item, true)
+	var entry string
+	if pkg := cr.requireGetNode(path.Join(lib.root, "Cargo.toml::[package]")); pkg == nil {
+		entry = path.Join(lib.root, "src/lib.rs")
+	} else if pkg.RepoPrefix == lib.repo && pkg.Meta["cargo_library_name"] == head {
+		entry = rustValueLibrary(pkg)
+	}
+	l := rustValueLookup{get: cr.requireGetNode, out: cr.cachedOutEdges, byName: cr.cachedFindNodesByName, repo: lib.repo, kind: e.Kind}
+	target := l.lookup(entry, "", item, true)
 	if target == nil || !rustValueSameProject(caller, target) || !cr.crossWorkspaceEligible(cr.callerWorkspaceID(e), candidateWorkspaceID(target), "") {
 		return nil
 	}
