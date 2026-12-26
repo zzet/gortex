@@ -188,6 +188,7 @@ func TestGetTestTargetsIndirectRustTests(t *testing.T) {
 	s.graph.AddNode(&graph.Node{ID: inline, Kind: graph.KindFunction, Name: "inline_calls_cleanup", FilePath: "repro/src/lib.rs", Language: "rust", Meta: map[string]any{"is_test": true}})
 	s.graph.AddEdge(&graph.Edge{From: wrapper, To: seed, Kind: graph.EdgeCalls, Confidence: 1})
 	for _, from := range []string{integration, inline} {
+		s.graph.AddEdge(&graph.Edge{From: from, To: "annotation::rust::test", Kind: graph.EdgeAnnotated})
 		s.graph.AddEdge(&graph.Edge{From: from, To: wrapper, Kind: graph.EdgeCalls, Confidence: 1})
 	}
 

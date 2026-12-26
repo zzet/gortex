@@ -20,12 +20,97 @@ import (
 var cargoIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z_0-9-]*$`)
 
 type cargoTestManifest struct {
-	Package struct{ Name string }
-	Test    []struct {
-		Name, Path       string
-		Harness          *bool
-		RequiredFeatures []string `toml:"required-features"`
+	Package struct {
+		Name, Workspace              string
+		Autotests, Autobins, Autolib *bool
 	}
+	Workspace *struct {
+		Dependencies map[string]any
+	}
+	Test []cargoTarget
+	Bin  []cargoTarget
+	Lib  *cargoTarget
+
+	Dependencies    map[string]any
+	DevDependencies map[string]any `toml:"dev-dependencies"`
+}
+
+func (m *cargoTestManifest) library() (cargoTarget, bool) {
+	var lib cargoTarget
+	if m.Lib != nil {
+		lib = *m.Lib
+	} else if m.Package.Autolib != nil && !*m.Package.Autolib {
+		return lib, false
+	}
+	if lib.Name == "" {
+		lib.Name = strings.ReplaceAll(m.Package.Name, "-", "_")
+	}
+	if lib.Path == "" {
+		lib.Path = "src/lib.rs"
+	}
+	return lib, true
+}
+
+// Only an explicit workspace = true inherits a dependency. Its path is
+// relative to the workspace manifest, not to the consuming package.
+func (s *rustTestSearch) workspaceDependency(dir, key string) (string, map[string]any) {
+	workspace := s.manifests[dir].Package.Workspace
+	if workspace != "" {
+		dir = path.Join(dir, workspace)
+		if path.IsAbs(workspace) || strings.ContainsAny(workspace, `\:`) || !fs.ValidPath(dir) {
+			return "", nil
+		}
+	}
+	for ; ; dir = path.Dir(dir) {
+		m, exists := s.manifest(dir)
+		if m != nil && m.Workspace != nil {
+			dep, _ := m.Workspace.Dependencies[key].(map[string]any)
+			return dir, dep
+		}
+		if dir == "." || workspace != "" || exists && m == nil {
+			return "", nil
+		}
+	}
+}
+
+func (s *rustTestSearch) dependsOn(dir, target, selector, libName string) bool {
+	m, pkg := s.manifests[dir], s.manifests[target].Package.Name
+	for _, deps := range []map[string]any{m.Dependencies, m.DevDependencies} {
+		for key, value := range deps {
+			dep, ok := value.(map[string]any)
+			if !ok {
+				continue // a registry version, not a local dependency
+			}
+			// With package = "...", the dependency key, not the library
+			// target's name, is the crate name visible to the caller.
+			direct := key == pkg && selector == libName
+			alias := strings.ReplaceAll(key, "-", "_") == selector
+			if !direct && !alias {
+				continue
+			}
+			base := dir
+			if dep["workspace"] == true {
+				base, dep = s.workspaceDependency(dir, key)
+			}
+			if name, renamed := dep["package"]; renamed {
+				if !alias || name != pkg {
+					continue
+				}
+			} else if !direct {
+				continue
+			}
+			if rel, _ := dep["path"].(string); rel != "" && !path.IsAbs(rel) && path.Join(base, rel) == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type cargoTarget struct {
+	Name, Path       string
+	Harness          *bool
+	RequiredFeatures []string `toml:"required-features"`
 }
 
 const (
@@ -112,6 +197,21 @@ func (s *rustTestSearch) modules(dir string, names map[string][]nuCommandCaller,
 // A directory with neither a matching leaf nor a subdirectory cannot lead to
 // a command module. Check names before opening and parsing its module file.
 func (s *rustTestSearch) moduleEntries(dir string, names map[string][]nuCommandCaller) map[string]fs.DirEntry {
+	entries := s.directoryEntries(dir)
+	for _, e := range entries {
+		name, rs := strings.CutSuffix(e.Name(), ".rs")
+		if e.IsDir() || (rs && len(names[name]) != 0) {
+			files := make(map[string]fs.DirEntry, len(entries))
+			for _, entry := range entries {
+				files[entry.Name()] = entry
+			}
+			return files
+		}
+	}
+	return nil
+}
+
+func (s *rustTestSearch) directoryEntries(dir string) []fs.DirEntry {
 	if s.directories >= maxRustTestReads {
 		return nil
 	}
@@ -125,17 +225,7 @@ func (s *rustTestSearch) moduleEntries(dir string, names map[string][]nuCommandC
 	if (err != nil && err != io.EOF) || len(entries) > 512 {
 		return nil
 	}
-	for _, e := range entries {
-		name, rs := strings.CutSuffix(e.Name(), ".rs")
-		if e.IsDir() || (rs && len(names[name]) != 0) {
-			files := make(map[string]fs.DirEntry, len(entries))
-			for _, entry := range entries {
-				files[entry.Name()] = entry
-			}
-			return files
-		}
-	}
-	return nil
+	return entries
 }
 
 // Descend only declared, unconditional external modules.

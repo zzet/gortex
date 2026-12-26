@@ -1623,7 +1623,7 @@ func buildWorkingSetClusters(nodes []*graph.Node) []map[string]any {
 
 // collectSymbolTests preserves the direct, transitive and self links in the
 // static result. Self links contribute a file, but no test function name.
-func (s *Server) collectSymbolTests(ctx context.Context, node *graph.Node, depth int, files map[string]map[string]bool, inference *rustTestInference) bool {
+func (s *Server) collectSymbolTests(ctx context.Context, node *graph.Node, depth int, files map[string]map[string]bool) bool {
 	linked := false
 	link := func(n *graph.Node, includeName bool) {
 		linked = true
@@ -1649,9 +1649,6 @@ func (s *Server) collectSymbolTests(ctx context.Context, node *graph.Node, depth
 	}
 	if graph.NodeIsTest(testNodes, node) {
 		link(node, false)
-	}
-	if !linked {
-		inference.collect(node, callers)
 	}
 	return linked
 }
@@ -1679,11 +1676,29 @@ func (s *Server) testTargetsFor(ctx context.Context, ids []string, depth int) te
 	// Track which changed symbols are covered.
 	coveredSymbols := make(map[string]bool)
 	var inference rustTestInference
-
+	var rustSeeds []*graph.Node
+	eng := s.engineFor(ctx)
 	for _, id := range ids {
-		if node := s.engineFor(ctx).GetSymbol(id); node != nil && s.collectSymbolTests(ctx, node, depth, testFiles, &inference) {
+		node := eng.GetSymbol(id)
+		if node == nil {
+			continue
+		}
+		if node.Language == "rust" {
+			rustSeeds = append(rustSeeds, node)
+		} else if s.collectSymbolTests(ctx, node, depth, testFiles) {
 			coveredSymbols[id] = true
 		}
+	}
+	var runCommands []string
+	if len(rustSeeds) != 0 {
+		links := s.rustLinkedTests(ctx, rustSeeds, depth, &inference)
+		for file, names := range links.files {
+			testFiles[file] = names
+		}
+		for id := range links.covered {
+			coveredSymbols[id] = true
+		}
+		runCommands = links.commands
 	}
 	candidates, inferredCommands := s.rustTestCandidates(ctx, &inference)
 
@@ -1709,8 +1724,7 @@ func (s *Server) testTargetsFor(ctx context.Context, ids []string, depth int) te
 		sort.Strings(targets[i].Functions)
 	}
 
-	// Build run commands (Go-specific for now, extensible later).
-	var runCommands []string
+	// Append Go commands in the same stable order as their targets.
 	for _, t := range targets {
 		if strings.HasSuffix(t.File, "_test.go") {
 			// t.File is a graph path: it starts with the repo prefix, which is
