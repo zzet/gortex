@@ -194,6 +194,10 @@ func rustCargoFixture(t *testing.T, files map[string]string) (*Server, string) {
 			result, err := extractor.Extract(file, []byte(source))
 			require.NoError(t, err)
 			s.graph.AddBatch(result.Nodes, result.Edges)
+		} else if filepath.Base(file) == "Cargo.toml" {
+			manifest, err := languages.NewTOMLExtractor().Extract(file, []byte(source))
+			require.NoError(t, err)
+			s.graph.AddBatch(manifest.Nodes, manifest.Edges)
 		}
 	}
 	return s, dir
