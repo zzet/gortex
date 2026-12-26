@@ -22,8 +22,9 @@
 //	  }
 //	}
 //
-// OpenCode 2 nests servers under mcp.servers and uses disabled instead
-// of enabled. We preserve an existing $schema reference.
+// Project files keep this layout for compatibility with both versions.
+// In the user config, OpenCode 2 nests servers under mcp.servers and uses
+// disabled instead of enabled. We preserve an existing $schema reference.
 //
 // # What lands where
 //
@@ -59,7 +60,9 @@ const Name = "opencode"
 const DocsURL = "https://opencode.ai/docs/mcp"
 const SchemaURL = "https://opencode.ai/config.json"
 
-type Adapter struct{}
+type Adapter struct {
+	majorVersion func() int // optional probe override for hermetic tests
+}
 
 func New() *Adapter                { return &Adapter{} }
 func (a *Adapter) Name() string    { return Name }
@@ -160,9 +163,7 @@ func openCodeMajor() int {
 	return 0
 }
 
-// Both installation scopes share the layout and migration rules.
-func upsertMCPServer(opts agents.ApplyOpts) func(map[string]any, bool) (bool, error) {
-	major := openCodeMajor()
+func upsertMCPServer(opts agents.ApplyOpts, major int) func(map[string]any, bool) (bool, error) {
 	return func(root map[string]any, _ bool) (bool, error) {
 		mcp, ok := root["mcp"].(map[string]any)
 		if !ok {
@@ -170,6 +171,14 @@ func upsertMCPServer(opts agents.ApplyOpts) func(map[string]any, bool) (bool, er
 				return false, fmt.Errorf("expected mcp to be an object")
 			}
 			mcp = make(map[string]any)
+		}
+		// An enabled-only entry toggles a server defined elsewhere. It
+		// isn't a complete server and can't move under mcp.servers.
+		if legacy, ok := mcp["gortex"].(map[string]any); ok {
+			kind, _ := legacy["type"].(string)
+			if strings.TrimSpace(kind) == "" {
+				return false, nil
+			}
 		}
 		servers, nested := mcp["servers"].(map[string]any)
 		// In v1 "servers" can itself be a user-defined server. Nesting
@@ -187,7 +196,8 @@ func upsertMCPServer(opts agents.ApplyOpts) func(map[string]any, bool) (bool, er
 			}
 			servers = make(map[string]any)
 		}
-		if _, exists := servers["gortex"]; exists && !opts.Force {
+		_, registered := servers["gortex"]
+		if registered && !opts.Force {
 			return false, nil
 		}
 
@@ -209,7 +219,11 @@ func upsertMCPServer(opts agents.ApplyOpts) func(map[string]any, bool) (bool, er
 			if _, set := entry["codemode"]; !set {
 				entry["codemode"] = false
 			}
-			delete(mcp, "gortex")
+			// Only remove the source of a migration. A pre-existing pair
+			// may contain different user settings.
+			if !registered {
+				delete(mcp, "gortex")
+			}
 			mcp["servers"] = servers
 		} else {
 			entry["enabled"] = true
@@ -273,7 +287,9 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 			internalutil.Logf(env.Stderr, "[gortex init] note: %s is no longer read by OpenCode; writing the MCP config to %s instead", legacy, filepath.Base(path))
 		}
 	}
-	action, err := agents.MergeJSONC(env.Stderr, path, upsertMCPServer(opts), opts)
+	// A committed project config must work for teammates on OpenCode 1.
+	// OpenCode 2 also reads the legacy layout, so never probe the host here.
+	action, err := agents.MergeJSONC(env.Stderr, path, upsertMCPServer(opts, 1), opts)
 	if err != nil {
 		return res, err
 	}
@@ -324,7 +340,11 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 	}
 	internalutil.Logf(env.Stderr, "[gortex install] setting up OpenCode integration...")
 
-	mcpAction, err := agents.MergeJSONC(env.Stderr, GlobalConfigPath(env.Home), upsertMCPServer(opts), opts)
+	probe := a.majorVersion
+	if probe == nil {
+		probe = openCodeMajor
+	}
+	mcpAction, err := agents.MergeJSONC(env.Stderr, GlobalConfigPath(env.Home), upsertMCPServer(opts, probe()), opts)
 	if err != nil {
 		return fmt.Errorf("opencode global config: %w", err)
 	}

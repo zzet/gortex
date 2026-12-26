@@ -2,40 +2,43 @@ package opencode
 
 import (
 	"os"
-	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/agentstest"
 )
 
-func stubOpenCode2(t *testing.T) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX version stub")
-	}
-	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte("#!/bin/sh\necho 'opencode v2.6.7'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin)
+func adapterForVersion(major int) *Adapter {
+	return &Adapter{majorVersion: func() int { return major }}
 }
 
 func TestOpenCode2MCP(t *testing.T) {
-	stubOpenCode2(t)
 	project, _ := agentstest.NewEnv(t)
-	if _, err := New().Apply(project, agents.ApplyOpts{}); err != nil {
+	if _, err := adapterForVersion(2).Apply(project, agents.ApplyOpts{ForceDetect: true}); err != nil {
 		t.Fatal(err)
 	}
 	root := readOpenCodeConfig(t, projectConfigPath(project.Root))
 	mcp := root["mcp"].(map[string]any)
-	servers, _ := mcp["servers"].(map[string]any)
-	entry, _ := servers["gortex"].(map[string]any)
-	if entry["type"] != "local" || entry["codemode"] != false || mcp["gortex"] != nil {
+	entry, _ := mcp["gortex"].(map[string]any)
+	if entry["type"] != "local" || entry["enabled"] != true || entry["codemode"] != nil || mcp["servers"] != nil {
 		t.Errorf("unexpected project registration: %v", mcp)
 	}
 
+	env, _ := globalEnv(t)
+	path := GlobalConfigPath(env.Home)
+	if _, err := adapterForVersion(2).Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
+		t.Fatal(err)
+	}
+	root = readOpenCodeConfig(t, path)
+	mcp = root["mcp"].(map[string]any)
+	servers, _ := mcp["servers"].(map[string]any)
+	entry, _ = servers["gortex"].(map[string]any)
+	if entry["type"] != "local" || entry["codemode"] != false || mcp["gortex"] != nil {
+		t.Fatalf("unexpected global registration: %v", mcp)
+	}
+}
+
+func TestOpenCode2MigratesGlobalServer(t *testing.T) {
 	env, _ := globalEnv(t)
 	path := GlobalConfigPath(env.Home)
 	writeOpenCodeFile(t, path, `{
@@ -43,13 +46,13 @@ func TestOpenCode2MCP(t *testing.T) {
 		"theme":"dark","mcp":{
 		"gortex":{"type":"local","command":["custom"],"enabled":false,"environment":{"NAME":"value"}},
 		"servers":{"other":{"type":"local","command":["other"]}}}}`)
-	if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+	if _, err := adapterForVersion(2).Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
 		t.Fatal(err)
 	}
-	root = readOpenCodeConfig(t, path)
-	mcp = root["mcp"].(map[string]any)
-	servers = mcp["servers"].(map[string]any)
-	entry, _ = servers["gortex"].(map[string]any)
+	root := readOpenCodeConfig(t, path)
+	mcp := root["mcp"].(map[string]any)
+	servers := mcp["servers"].(map[string]any)
+	entry, _ := servers["gortex"].(map[string]any)
 	if mcp["gortex"] != nil || entry["disabled"] != true || entry["enabled"] != nil ||
 		entry["command"].([]any)[0] != "custom" || entry["environment"].(map[string]any)["NAME"] != "value" {
 		t.Fatalf("migration lost settings: %v", mcp)
@@ -72,15 +75,32 @@ func TestOpenCodeLegacyServerNamedServers(t *testing.T) {
 	path := GlobalConfigPath(env.Home)
 	const data = `{"mcp":{"servers":{"type":"local","command":["other"]},"gortex":{"type":"local","command":["custom"]}}}`
 	writeOpenCodeFile(t, path, data)
-	t.Setenv("PATH", t.TempDir())
-	if _, err := New().Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
+	if _, err := adapterForVersion(0).Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
 		t.Fatal(err)
 	}
-	stubOpenCode2(t)
-	if _, err := New().Apply(env, agents.ApplyOpts{}); err == nil {
+	if _, err := adapterForVersion(2).Apply(env, agents.ApplyOpts{ForceDetect: true}); err == nil {
 		t.Fatal("expected a conflict instead of nesting gortex in another server")
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != data {
 		t.Fatalf("legacy server changed: %s, %v", got, err)
+	}
+}
+
+func TestOpenCodeKeepsEnabledOnlyOverrides(t *testing.T) {
+	for _, mode := range []agents.Mode{agents.ModeProject, agents.ModeGlobal} {
+		env, _ := agentstest.NewEnv(t)
+		env.Mode = mode
+		path := projectConfigPath(env.Root)
+		if mode == agents.ModeGlobal {
+			path = GlobalConfigPath(env.Home)
+		}
+		const toggle = `{"mcp":{"gortex":{"enabled":false}}}`
+		writeOpenCodeFile(t, path, toggle)
+		if _, err := adapterForVersion(2).Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != toggle {
+			t.Errorf("override changed for %v: %s, %v", mode, got, err)
+		}
 	}
 }
