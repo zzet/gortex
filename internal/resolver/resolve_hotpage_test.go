@@ -19,13 +19,18 @@ func (s *unresolvedPageRecordingStore) BeginUnresolvedEdgeScan(context.Context) 
 }
 
 func (s *unresolvedPageRecordingStore) ReadUnresolvedEdgePage(
-	_ context.Context, _ graph.UnresolvedEdgeScan, _ int64, maxRows, maxBytes int,
+	_ context.Context, scan graph.UnresolvedEdgeScan, _ int64, maxRows, maxBytes int,
 ) (graph.UnresolvedEdgePage, error) {
 	s.calls++
 	s.maxRows = maxRows
 	s.maxBytes = maxBytes
+	edge := &graph.Edge{From: "caller", To: graph.UnresolvedMarker + "Target", Kind: graph.EdgeCalls}
+	var edges []*graph.Edge
+	if edgeMatchesScanKinds(edge, scan.Kinds) {
+		edges = []*graph.Edge{edge}
+	}
 	return graph.UnresolvedEdgePage{
-		Edges:     []*graph.Edge{{From: "caller", To: graph.UnresolvedMarker + "Target", Kind: graph.EdgeCalls}},
+		Edges:     edges,
 		NextID:    1,
 		Exhausted: true,
 	}, nil
@@ -43,8 +48,9 @@ func TestUnresolvedSQLiteScanPageAmortisesWarmCacheWithByteBound(t *testing.T) {
 	if !done || len(page) != 1 {
 		t.Fatalf("page done=%v rows=%d, want true/1", done, len(page))
 	}
-	if store.calls != 1 {
-		t.Fatalf("pager calls=%d, want 1", store.calls)
+	// Phase 1 requests EdgeImports (empty+exhausted); phase 2 fetches the EdgeCalls edge.
+	if store.calls != 2 {
+		t.Fatalf("pager calls=%d, want 2", store.calls)
 	}
 	if resolvePendingScanPageRows != 16*1024 {
 		t.Fatalf("scan row constant=%d, want 16384", resolvePendingScanPageRows)

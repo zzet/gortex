@@ -154,10 +154,10 @@ func (b *unresolvedSpoolBucket) nextRecords(maxRows, maxBytes int) ([]unresolved
 // records are partitioned into their own bucket and replayed ahead of all
 // non-import records with a strict phase/page boundary.
 type unresolvedLegacySpool struct {
-	unresolvedSpoolBucket // non-import records; embedded for existing test field inspection
-	imports               unresolvedSpoolBucket
-	store                 graph.Store
-	count                 int
+	imports unresolvedSpoolBucket
+	rest    unresolvedSpoolBucket
+	store   graph.Store
+	count   int
 }
 
 func newUnresolvedLegacySpoolContext(ctx context.Context, store graph.Store) (*unresolvedLegacySpool, error) {
@@ -184,7 +184,7 @@ func newUnresolvedLegacySpoolContext(ctx context.Context, store graph.Store) (*u
 		if record.Kind == graph.EdgeImports {
 			err = spool.imports.append(record, "gortex-unresolved-imports-*")
 		} else {
-			err = spool.unresolvedSpoolBucket.append(record, "gortex-unresolved-*")
+			err = spool.rest.append(record, "gortex-unresolved-*")
 		}
 		if err != nil {
 			spool.close()
@@ -196,7 +196,7 @@ func newUnresolvedLegacySpoolContext(ctx context.Context, store graph.Store) (*u
 		spool.close()
 		return nil, err
 	}
-	if err := spool.unresolvedSpoolBucket.beginRead(); err != nil {
+	if err := spool.rest.beginRead(); err != nil {
 		spool.close()
 		return nil, err
 	}
@@ -212,7 +212,7 @@ func (s *unresolvedLegacySpool) close() {
 		return
 	}
 	s.imports.close()
-	s.unresolvedSpoolBucket.close()
+	s.rest.close()
 }
 
 func (s *unresolvedLegacySpool) nextPage(maxRows, maxBytes int) ([]*graph.Edge, bool, bool, error) {
@@ -231,18 +231,18 @@ func (s *unresolvedLegacySpool) nextPage(maxRows, maxBytes int) ([]*graph.Edge, 
 		if s.imports.remaining() == 0 {
 			s.imports.close()
 		}
-		exhausted := s.imports.remaining() == 0 && s.unresolvedSpoolBucket.remaining() == 0
+		exhausted := s.imports.remaining() == 0 && s.rest.remaining() == 0
 		return edges, true, exhausted, nil
 	}
-	if s.unresolvedSpoolBucket.remaining() <= 0 {
+	if s.rest.remaining() <= 0 {
 		return nil, false, true, nil
 	}
-	records, err := s.unresolvedSpoolBucket.nextRecords(maxRows, maxBytes)
+	records, err := s.rest.nextRecords(maxRows, maxBytes)
 	if err != nil {
 		return nil, false, false, err
 	}
 	edges := s.rehydrate(records)
-	exhausted := s.unresolvedSpoolBucket.remaining() == 0
+	exhausted := s.rest.remaining() == 0
 	return edges, false, exhausted, nil
 }
 

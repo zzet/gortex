@@ -52,20 +52,17 @@ const (
 // Both backends replay all pending EdgeImports pages before any non-import page
 // so import-derived reachability does not depend on shard order or page boundaries.
 type unresolvedEdgeStream struct {
-	ctx                     context.Context
-	pager                   graph.UnresolvedEdgePager
-	scan                    graph.UnresolvedEdgeScan
-	legacy                  *unresolvedLegacySpool
-	afterID                 int64
-	initErr                 error
-	countKnown              bool
-	exhausted               bool
-	phase                   unresolvedStreamPhase
-	lastPageImports         bool
-	pageRows                int
-	pagerIgnoredKinds       bool
-	phase1SkippedNonImports int
-	deferredNonImports      []*graph.Edge
+	ctx             context.Context
+	pager           graph.UnresolvedEdgePager
+	scan            graph.UnresolvedEdgeScan
+	legacy          *unresolvedLegacySpool
+	afterID         int64
+	initErr         error
+	countKnown      bool
+	exhausted       bool
+	phase           unresolvedStreamPhase
+	lastPageImports bool
+	pageRows        int
 }
 
 func newUnresolvedEdgeStream(store graph.Store) *unresolvedEdgeStream {
@@ -106,7 +103,6 @@ func newUnresolvedEdgeStreamContext(ctx context.Context, store graph.Store) *unr
 }
 
 func (s *unresolvedEdgeStream) close() {
-	s.deferredNonImports = nil
 	if s.legacy != nil {
 		s.legacy.close()
 	}
@@ -143,17 +139,9 @@ func (s *unresolvedEdgeStream) nextPagerPage() ([]*graph.Edge, bool, error) {
 		maxRows = s.pageRows
 	}
 	for {
-		if s.phase == unresolvedPhaseNonImports && len(s.deferredNonImports) > 0 {
-			out := s.deferredNonImports
-			s.deferredNonImports = nil
-			s.lastPageImports = false
-			s.exhausted = true
-			return out, true, nil
-		}
 		if s.phase == unresolvedPhaseImports {
 			importScan := s.scan
 			importScan.Kinds = []graph.EdgeKind{graph.EdgeImports}
-			startAfterID := s.afterID
 			page, err := s.pager.ReadUnresolvedEdgePage(
 				s.ctx, importScan, s.afterID, maxRows, resolvePendingPageBytes,
 			)
@@ -163,41 +151,17 @@ func (s *unresolvedEdgeStream) nextPagerPage() ([]*graph.Edge, bool, error) {
 			if page.NextID <= s.afterID && !page.Exhausted {
 				return nil, false, fmt.Errorf("unresolved edge pager did not advance after %d", s.afterID)
 			}
-			var imports, nonImports []*graph.Edge
+			// Defensive filter: scan.Kinds is part of the pager contract, and
+			// phase 2 visits any non-import row that slips through here.
+			var imports []*graph.Edge
 			for _, edge := range page.Edges {
-				if edge == nil {
-					continue
-				}
-				if edge.Kind == graph.EdgeImports {
+				if edge != nil && edge.Kind == graph.EdgeImports {
 					imports = append(imports, edge)
-				} else {
-					nonImports = append(nonImports, edge)
 				}
-			}
-			if len(nonImports) > 0 {
-				// Pager ignored scan.Kinds. On a single exhausted page, avoid
-				// issuing a redundant second scan.
-				if startAfterID == 0 && !s.pagerIgnoredKinds && page.Exhausted {
-					if len(imports) == 0 {
-						s.phase = unresolvedPhaseNonImports
-						s.lastPageImports = false
-						s.exhausted = true
-						return nonImports, true, nil
-					}
-					s.deferredNonImports = nonImports
-					s.phase = unresolvedPhaseNonImports
-					s.afterID = 0
-					s.lastPageImports = true
-					s.exhausted = false
-					return imports, false, nil
-				}
-				s.pagerIgnoredKinds = true
-				s.phase1SkippedNonImports += len(nonImports)
 			}
 			if page.Exhausted {
 				s.phase = unresolvedPhaseNonImports
 				s.afterID = 0
-				s.phase1SkippedNonImports = 0
 				if len(imports) > 0 {
 					s.lastPageImports = true
 					s.exhausted = false
@@ -2110,10 +2074,6 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			}
 			raw, done, err := pendingStream.nextPage()
 			if err != nil {
-				if !pendingStream.countKnown && pendingStream.phase1SkippedNonImports > 0 {
-					pendingBefore += pendingStream.phase1SkippedNonImports
-					pendingTotal.Store(int64(pendingBefore))
-				}
 				return nil, err
 			}
 			streamDone = done
@@ -2355,12 +2315,12 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			return resolveError(err)
 		}
 		if sawImportsPhase && !pendingStream.lastPageImports {
-			// Flush import-reachability state when leaving phase 1 so phase 2
-			// rebuilds reachable directories from the committed import targets.
-			clear(passIndexes.reachabilityFiles)
-			clear(passIndexes.importAdjacency)
-			passIndexes.importAdjacencyGen = r.importEdgeGen
-			clear(r.importDirtyFiles)
+			// Clear caches that can retain pre-resolution EdgeImports targets
+			// loaded during phase 1: goImportsByFile records filePathDir(e.To)
+			// from callerOutEdges, and clearImportEvidence drops importOutByFile,
+			// importsByCaller, and requireNodeByID. reachabilityFiles never
+			// stores files with unresolved imports, and importAdjacency is
+			// already invalidated per file via importDirtyFiles/importEdgeGen.
 			r.goImportsByFile.Clear()
 			r.clearImportEvidence()
 			sawImportsPhase = false
@@ -8311,7 +8271,7 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 				stable = false
 			case strings.HasPrefix(targetID, "external::") || graph.IsStdlibStub(targetID) || strings.HasPrefix(targetID, "dep::"):
 			default:
-				if target, ok := targets[targetID]; ok && target.FilePath != "" && target.Kind != graph.KindContract {
+				if target, ok := targets[targetID]; ok && target.FilePath != "" && target.Kind == graph.KindFile {
 					importedDir = filePathDir(target.FilePath)
 					dirs[target.FilePath] = importedDir
 				}

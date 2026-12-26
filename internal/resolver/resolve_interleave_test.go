@@ -44,14 +44,20 @@ func (s *resolveInterleavePagingStore) BeginUnresolvedEdgeScan(context.Context) 
 }
 
 func (s *resolveInterleavePagingStore) ReadUnresolvedEdgePage(
-	_ context.Context, _ graph.UnresolvedEdgeScan, afterID int64, _, _ int,
+	_ context.Context, scan graph.UnresolvedEdgeScan, afterID int64, _, _ int,
 ) (graph.UnresolvedEdgePage, error) {
 	s.pageCalls++
 	if afterID >= int64(len(s.pageEdges)) {
 		return graph.UnresolvedEdgePage{NextID: afterID, Exhausted: true}, nil
 	}
+	edges := make([]*graph.Edge, 0, len(s.pageEdges))
+	for _, e := range s.pageEdges {
+		if edgeMatchesScanKinds(e, scan.Kinds) {
+			edges = append(edges, e)
+		}
+	}
 	return graph.UnresolvedEdgePage{
-		Edges:     append([]*graph.Edge(nil), s.pageEdges...),
+		Edges:     edges,
 		NextID:    int64(len(s.pageEdges)),
 		Exhausted: true,
 	}, nil
@@ -188,8 +194,9 @@ func TestResolveAllRefreshesCurrentPageAfterSameResolverInterleave(t *testing.T)
 	if generationAfterHook <= generationBeforeHook {
 		t.Fatalf("incremental interleave generation=%d after %d, want an actual cache clear", generationAfterHook, generationBeforeHook)
 	}
-	if store.beginCalls != 1 || store.pageCalls != 1 {
-		t.Fatalf("unresolved scan calls=begin:%d page:%d, want 1/1", store.beginCalls, store.pageCalls)
+	// Phase 1 scans EdgeImports (empty+exhausted); phase 2 fetches the non-import page.
+	if store.beginCalls != 1 || store.pageCalls != 2 {
+		t.Fatalf("unresolved scan calls=begin:%d page:%d, want 1/2", store.beginCalls, store.pageCalls)
 	}
 	if stats.PendingBefore != 2 || stats.Resolved != 2 {
 		t.Fatalf("cold stats pending=%d resolved=%d, want 2/2", stats.PendingBefore, stats.Resolved)
