@@ -50,15 +50,6 @@ func (idx *Indexer) extractPackageWorkspace() {
 			FilePath: mem.ManifestPath,
 			Language: manifestLanguage(mem.ManifestPath),
 		}
-		// The store keeps this node instead of the one with cargo_library_name.
-		// The name is kept under another key, for the rules that ask for it.
-		if n.Name == "Cargo.toml" {
-			if src, err := idx.readFileContent(filepath.Join(idx.rootPath, mem.ManifestPath)); err == nil {
-				if name := modules.CargoLibraryName(src); name != "" {
-					n.Meta = map[string]any{"cargo_member_library": name}
-				}
-			}
-		}
 		nodes = append(nodes, n)
 	}
 	idx.applyRepoPrefix(nodes, edges)
@@ -70,10 +61,16 @@ func (idx *Indexer) extractPackageWorkspace() {
 	}
 	existing := idx.graph.GetNodesByIDs(ids)
 	missing := nodes[:1]
-	for _, member := range nodes[1:] {
-		if existing[member.ID] == nil {
-			missing = append(missing, member)
+	for i, member := range nodes[1:] {
+		if existing[member.ID] != nil {
+			continue
 		}
+		if member.Name == "Cargo.toml" {
+			if src, err := idx.readFileContent(filepath.Join(idx.rootPath, members[i].ManifestPath)); err == nil {
+				modules.ApplyCargoTargets(member, src)
+			}
+		}
+		missing = append(missing, member)
 	}
 	idx.graph.AddBatch(missing, edges)
 }
