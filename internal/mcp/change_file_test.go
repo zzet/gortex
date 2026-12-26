@@ -285,7 +285,14 @@ func TestChangeFileCargoLockImpact(t *testing.T) {
 	s.graph.AddNode(&graph.Node{ID: manifest + "::[package]", Kind: graph.KindType, FilePath: manifest, Language: "toml"})
 	require.Contains(t, refusal("not_indexed")["suggestion"], manifest)
 	s.graph.AddNode(&graph.Node{ID: lock, Kind: graph.KindFile, FilePath: lock})
-	require.Contains(t, refusal("no_symbols")["suggestion"], "change.impact")
+	suggestion := refusal("no_symbols")["suggestion"]
+	require.Contains(t, suggestion, manifest)
+	other := changeFileCall(t, s, "tests", lock, nil)
+	require.True(t, other.IsError)
+	var err StructuredError
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(other)), &err))
+	require.Equal(t, suggestion, err.Data["suggestion"])
+	require.NotContains(t, suggestion, "change.impact")
 	res := changeFileCall(t, s, "impact", manifest, nil)
 	require.False(t, res.IsError, toolResultText(res))
 }
