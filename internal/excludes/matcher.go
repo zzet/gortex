@@ -16,7 +16,7 @@ import (
 type Matcher struct {
 	includes        *Matcher
 	literalIncludes []string
-	ign             *ignore.GitIgnore
+	ign             *ignoreLines
 	patterns        []string
 	// Required literals cheaply rule out simple positive patterns. Positive
 	// patterns with uncertain syntax retain their original compiled matcher.
@@ -25,7 +25,7 @@ type Matcher struct {
 	// Directories are matched without a trailing slash, against patterns
 	// with their directory-only marker removed. This prevents child globs
 	// such as a/b/* from matching the parent a/b/ with an empty child name.
-	dirs        *ignore.GitIgnore
+	dirs        *ignoreLines
 	hasNegation bool
 	// A non-empty list rules out negations missing all required literals.
 	// Any uncertain negation keeps the parent check unfiltered.
@@ -56,35 +56,14 @@ type Matcher struct {
 // text in patterns — the rewrite is a compiler detail and must never
 // reach a user-visible surface.
 func New(patterns []string) *Matcher {
-	cleaned := make([]string, 0, len(patterns))
-	compiled := make([]string, 0, len(patterns))
-	for _, p := range patterns {
-		p = strings.TrimSpace(p)
-		if p == "" || strings.HasPrefix(p, "#") {
-			continue
-		}
-		p = pathkey.Normalize(p)
-		cleaned = append(cleaned, p)
-		compiled = append(compiled, literalizePattern(p))
-	}
-	directories := make([]string, len(cleaned))
+	cleaned, compiled, directories := compilerLines(patterns)
+	literals := make([]string, len(cleaned))
 	for i, p := range cleaned {
-		// The dependency's terminal /** also matches the parent. For
-		// directory queries, /* has the same descendant coverage without
-		// matching the parent itself. File queries keep their old behavior.
-		dirPattern := strings.TrimSuffix(p, "/")
-		// Repeated trailing slashes must stay non-matching, as in the file form.
-		if strings.HasSuffix(dirPattern, "/") {
-			dirPattern = p
-		}
-		if strings.HasSuffix(dirPattern, "/**") {
-			dirPattern = strings.TrimSuffix(dirPattern, "**") + "*"
-		}
-		directories[i] = literalizePattern(dirPattern)
+		literals[i] = lineLiteral(p)
 	}
 	m := &Matcher{
-		ign:      ignore.CompileIgnoreLines(compiled...),
-		dirs:     ignore.CompileIgnoreLines(directories...),
+		ign:      compileIgnoreLines(compiled, literals),
+		dirs:     compileIgnoreLines(directories, literals),
 		patterns: cleaned,
 	}
 	var unfiltered []string
@@ -93,11 +72,8 @@ func New(patterns []string) *Matcher {
 	for i, p := range cleaned {
 		if strings.HasPrefix(p, "!") {
 			m.hasNegation = true
-			// After the negation "!", the compiler strips one more leading
-			// "!" or "#", so "!!x" and "!#x" both negate "x". Their match
-			// does not need that character, so they get no prefilter literal.
-			if literal := requiredLiteral(p[1:]); literal != "" && !strings.HasPrefix(p[1:], "!") && !strings.HasPrefix(p[1:], "#") {
-				m.negationLiterals = append(m.negationLiterals, literal)
+			if literals[i] != "" {
+				m.negationLiterals = append(m.negationLiterals, literals[i])
 			} else {
 				unfilteredNegation = true
 			}
@@ -106,7 +82,7 @@ func New(patterns []string) *Matcher {
 		if p == "/**" || strings.HasSuffix(p, "**/") || strings.Contains(p, `\`) {
 			m.checkUnmatchedParents = true
 		}
-		literal := requiredLiteral(p)
+		literal := literals[i]
 		if literal == "" {
 			unfiltered = append(unfiltered, compiled[i])
 		} else if !seen[literal] {
@@ -121,6 +97,68 @@ func New(patterns []string) *Matcher {
 		m.unfiltered = ignore.CompileIgnoreLines(unfiltered...)
 	}
 	return m
+}
+
+// compilerLines returns the cleaned pattern list and, index-aligned with it,
+// the lines go-gitignore gets for file and for directory queries.
+func compilerLines(patterns []string) (cleaned, files, directories []string) {
+	cleaned = make([]string, 0, len(patterns))
+	files = make([]string, 0, len(patterns))
+	for _, p := range patterns {
+		p = strings.TrimSpace(p)
+		if p == "" || strings.HasPrefix(p, "#") {
+			continue
+		}
+		p = pathkey.Normalize(p)
+		cleaned = append(cleaned, p)
+		files = append(files, literalizePattern(p))
+	}
+	directories = make([]string, len(cleaned))
+	for i, p := range cleaned {
+		// The dependency's terminal /** also matches the parent. For
+		// directory queries, /* has the same descendant coverage without
+		// matching the parent itself. File queries keep their old behavior.
+		dirPattern := strings.TrimSuffix(p, "/")
+		// Repeated trailing slashes must stay non-matching, as in the file form.
+		if strings.HasSuffix(dirPattern, "/") {
+			dirPattern = p
+		}
+		if strings.HasSuffix(dirPattern, "/**") {
+			dirPattern = strings.TrimSuffix(dirPattern, "**") + "*"
+		}
+		directories[i] = keepFinalSpace(literalizePattern(dirPattern))
+	}
+	return cleaned, files, directories
+}
+
+// keepFinalSpace protects a final space or CR of a literalized line. The
+// compiler would trim it, and the directory form of "x /", which names a
+// folder "x ", would match "x".
+func keepFinalSpace(line string) string {
+	body, final := line, ""
+	for _, space := range []string{" ", "\r"} {
+		if rest, ok := strings.CutSuffix(line, space); ok {
+			body, final = rest, "["+space+"]"
+		}
+	}
+	// An escaped space loses its backslash, which would escape the bracket.
+	if escapes := len(body) - len(strings.TrimRight(body, `\`)); final != "" && escapes%2 == 1 {
+		body = body[:len(body)-1]
+	}
+	return body + final
+}
+
+// lineLiteral returns text every path matched by an ignore line contains, or
+// "" when that is unknown.
+func lineLiteral(line string) string {
+	body, negated := strings.CutPrefix(line, "!")
+	// After the negation "!", the compiler strips one more leading "!" or
+	// "#", so "!!x" and "!#x" both negate "x". Their match does not need
+	// that character.
+	if negated && (strings.HasPrefix(body, "!") || strings.HasPrefix(body, "#")) {
+		return ""
+	}
+	return requiredLiteral(body)
 }
 
 // requiredLiteral returns a substring every match of a simple glob must
@@ -207,9 +245,8 @@ func (m *Matcher) ExcludedNegationParent(pattern string) (string, string) {
 		if excluded, ip := m.dirs.MatchesPathHow(pathkey.Normalize(parent)); excluded && ip != nil {
 			// The dependency can match an unrooted negation at other
 			// depths. A root-only exclude cannot prove all those matches
-			// blocked. Its generated regexp uses ^(|/) for rooted rules
-			// and ^(|.*/) for unrooted rules; require the latter here.
-			if rooted || strings.HasPrefix(ip.Pattern.String(), "^(|.*/)") {
+			// blocked.
+			if rooted || ip.anyDepth(pathkey.Normalize(parent)) {
 				_, rule := m.explainPattern(excluded, ip)
 				return parent, rule
 			}
@@ -298,7 +335,7 @@ func (m *Matcher) MatchRelEither(relPath string) bool {
 		// A matched file already crossed a directory-only marker. Only a
 		// terminal /** (or repeated slash) can change this positive verdict
 		// in the directory form; ordinary default rules need no second pass.
-		line := strings.TrimSuffix(m.patterns[ip.LineNo-1], "/")
+		line := strings.TrimSuffix(m.patterns[ip.line], "/")
 		if !strings.HasSuffix(line, "/") && !strings.HasSuffix(line, "/**") {
 			return true
 		}
@@ -356,16 +393,11 @@ func (m *Matcher) explainRel(rel string, withPattern bool) (bool, string) {
 	return m.explainPattern(matched, ip)
 }
 
-func (m *Matcher) explainPattern(matched bool, ip *ignore.IgnorePattern) (bool, string) {
+func (m *Matcher) explainPattern(matched bool, ip *ignoreLine) (bool, string) {
 	if !matched || ip == nil {
 		return matched, ""
 	}
-	// LineNo is 1-based into the slice New handed the compiler, which is
-	// index-aligned with m.patterns.
-	if ip.LineNo >= 1 && ip.LineNo <= len(m.patterns) {
-		return true, m.patterns[ip.LineNo-1]
-	}
-	return true, ip.Line
+	return true, m.patterns[ip.line]
 }
 
 // MatchAbs reports whether an absolute path under root is excluded.

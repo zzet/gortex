@@ -142,3 +142,82 @@ func TestMatcherBuiltinDirectoryWitnesses(t *testing.T) {
 		})
 	}
 }
+
+// The whole Matcher over edge patterns, prefilters included. The first group
+// was recorded before each line got its own literal check, so it holds the
+// verdicts and the reported rules in place.
+func TestMatcherEdgePatternVerdicts(t *testing.T) {
+	for _, tc := range []struct {
+		patterns    []string
+		path        string
+		rel, either bool
+		rule        string
+	}{
+		{[]string{"dir/", "!dir/keep"}, "dir", false, false, ""},
+		{[]string{"dir/", "!dir/keep"}, "dir/", true, false, "dir/"},
+		{[]string{"dir/", "!dir/keep"}, "dir/keep", true, true, "dir/"},
+		{[]string{"dir/", "!dir/keep"}, "dir/drop", true, true, "dir/"},
+		{[]string{"dir/", "!dir/keep"}, "a/dir/keep", true, true, "dir/"},
+		{[]string{"dir/*", "!dir/keep"}, "dir/", false, false, ""},
+		{[]string{"dir/*", "!dir/keep"}, "dir/keep", false, false, ""},
+		{[]string{"dir/*", "!dir/keep"}, "dir/keep/a.go", false, false, ""},
+		{[]string{"dir/*", "!dir/keep"}, "dir/drop", true, true, "dir/*"},
+		{[]string{"/dist/"}, "dist", false, false, ""},
+		{[]string{"/dist/"}, "dist/", true, false, "/dist/"},
+		{[]string{"/dist/"}, "dist/a.js", true, true, "/dist/"},
+		{[]string{"/dist/"}, "a/dist/", false, false, ""},
+		{[]string{"/dist/"}, "a/dist/a.js", false, false, ""},
+		{[]string{"**/tmp", "!x/tmp/"}, "tmp", true, true, "**/tmp"},
+		{[]string{"**/tmp", "!x/tmp/"}, "tmp/a", true, true, "**/tmp"},
+		{[]string{"**/tmp", "!x/tmp/"}, "x/tmp", true, false, "**/tmp"},
+		{[]string{"**/tmp", "!x/tmp/"}, "x/tmp/", false, false, ""},
+		{[]string{"**/tmp", "!x/tmp/"}, "x/tmp/a", false, false, ""},
+		{[]string{"**/tmp", "!x/tmp/"}, "y/tmp/a", true, true, "**/tmp"},
+		{[]string{"*.log", "!keep.log"}, "a.log", true, true, "*.log"},
+		{[]string{"*.log", "!keep.log"}, "keep.log", false, false, ""},
+		{[]string{"*.log", "!keep.log"}, "x/keep.log", false, false, ""},
+		{[]string{"*.log", "!keep.log"}, "a.log/keep.log", true, true, "*.log"},
+		{[]string{"*", "!!bang", "!#x"}, "a", true, true, "*"},
+		{[]string{"*", "!!bang", "!#x"}, "bang", false, false, ""},
+		{[]string{"*", "!!bang", "!#x"}, "!bang", true, true, "*"},
+		{[]string{"*", "!!bang", "!#x"}, "x", false, false, ""},
+		{[]string{"*", "!!bang", "!#x"}, "#x", true, true, "*"},
+
+		// A space or CR before the slash belongs to the folder name, as in
+		// git: "x /" excludes the folder "x " and leaves "x" alone.
+		{[]string{"x /"}, "x", false, false, ""},
+		{[]string{"x /"}, "x/", false, false, ""},
+		{[]string{"x /"}, "x/foo/", false, false, ""},
+		{[]string{"x /"}, "x/a.go", false, false, ""},
+		{[]string{"x /"}, "x /", true, false, "x /"},
+		{[]string{"x /"}, "x /a.go", true, true, "x /"},
+		{[]string{"x /", "fo"}, "x/", false, false, ""},
+		{[]string{"x /", "fo"}, "x/foo/", false, false, ""},
+		{[]string{"x /", "fo"}, "x /foo/", true, true, "x /"},
+		{[]string{"x /", "fo"}, "fo/", true, true, "fo"},
+		{[]string{"x /", "!x /y"}, "x/", false, false, ""},
+		{[]string{"x /", "!x /y"}, "x/foo/", false, false, ""},
+		{[]string{"x /", "!x /y"}, "x /y", true, true, "x /"},
+		{[]string{"x /", "!x /y"}, "x /z", true, true, "x /"},
+		{[]string{"foo /"}, "foo/", false, false, ""},
+		{[]string{"foo /"}, "foo/a.go", false, false, ""},
+		{[]string{"foo /"}, "foo /a.go", true, true, "foo /"},
+		{[]string{"bang\r/"}, "bang/", false, false, ""},
+		{[]string{"bang\r/"}, "bang/a.go", false, false, ""},
+		{[]string{"bang\r/"}, "bang\r/a.go", true, true, "bang\r/"},
+		{[]string{"x\\ /"}, "x/", false, false, ""},
+		{[]string{"x\\ /"}, "x /", true, false, "x\\ /"},
+		{[]string{"x\\ /"}, "x /a.go", true, true, "x\\ /"},
+	} {
+		m := New(tc.patterns)
+		if got := m.MatchRel(tc.path); got != tc.rel {
+			t.Errorf("%q %q: MatchRel=%v, want %v", tc.patterns, tc.path, got, tc.rel)
+		}
+		if got := m.MatchRelEither(tc.path); got != tc.either {
+			t.Errorf("%q %q: MatchRelEither=%v, want %v", tc.patterns, tc.path, got, tc.either)
+		}
+		if got, rule := m.Explain(tc.path); got != tc.rel || rule != tc.rule {
+			t.Errorf("%q %q: Explain=%v by %q, want %v by %q", tc.patterns, tc.path, got, rule, tc.rel, tc.rule)
+		}
+	}
+}

@@ -217,6 +217,8 @@ type Watcher struct {
 	excludePolicyMu            sync.Mutex
 	excludePolicyPatterns      []string
 	excludePolicyMatcher       *excludes.Matcher
+	excludePolicyReused        bool        // the backend filter reuses the matcher; a check is scheduled
+	excludePolicyCheck         *time.Timer // that check; guarded by mu, holds one asyncWork token
 	events                     chan GraphChangeEvent
 	history                    []GraphChangeEvent
 	historyMu                  sync.Mutex
@@ -2142,16 +2144,20 @@ func (w *Watcher) matchingInitialReplayReceipts(
 
 // Stop halts the watcher and cleans up resources.
 func (w *Watcher) Stop() error {
-	// Close global admission first. Every point timer and auxiliary reconcile
-	// drainer takes an asyncWork token while holding this same gate, so no Add
-	// can race the Wait below. A timer whose Stop succeeds hands its token back
-	// here; a callback that is already runnable retains ownership until return.
+	// Close global admission first. Every point timer, exclude-policy check
+	// and auxiliary reconcile drainer takes an asyncWork token while holding
+	// this same gate, so no Add can race the Wait below. A timer whose Stop
+	// succeeds hands its token back here; a callback that is already runnable
+	// retains ownership until return.
 	w.mu.Lock()
 	w.stopping = true
 	for _, timer := range w.pending {
 		if timer.Stop() {
 			w.asyncWork.Done()
 		}
+	}
+	if w.excludePolicyCheck != nil && w.excludePolicyCheck.Stop() {
+		w.asyncWork.Done()
 	}
 	w.pending = make(map[string]*time.Timer)
 	w.pendingGeneration = make(map[string]uint64)
@@ -5150,6 +5156,58 @@ func (w *Watcher) perFolderIgnores() *excludes.Hierarchical {
 		root = w.indexer.rootPath
 	}
 	return idx.perFolderIgnores(root)
+}
+
+// excludePolicyReuse is how long the backend filter reuses one check of the
+// exclude policy. A check stats every ignore file of the chain, which costs
+// more than matching the path.
+const excludePolicyReuse = 50 * time.Millisecond
+
+// recentExcludeMatcher is currentExcludeMatcher for the backend filter, which
+// runs on every raw event, those below ignored trees too. The first event
+// checks the policy, and the events of the next excludePolicyReuse reuse the
+// result.
+//
+// A policy change in that window cannot hide a file for good: every reuse is
+// followed by the scheduled check, without waiting for another event. It
+// finds the change and starts the full reconcile, which reads the tree after
+// the change.
+func (w *Watcher) recentExcludeMatcher() *excludes.Matcher {
+	if w.currentExcludePatterns == nil {
+		return w.excludes
+	}
+	w.excludePolicyMu.Lock()
+	if w.excludePolicyReused {
+		m := w.excludePolicyMatcher
+		w.excludePolicyMu.Unlock()
+		return m
+	}
+	w.excludePolicyMu.Unlock()
+
+	m := w.currentExcludeMatcher()
+	w.excludePolicyMu.Lock()
+	schedule := !w.excludePolicyReused
+	w.excludePolicyReused = true
+	w.excludePolicyMu.Unlock()
+	if schedule {
+		w.mu.Lock()
+		if !w.stopping {
+			w.asyncWork.Add(1)
+			w.excludePolicyCheck = time.AfterFunc(excludePolicyReuse, w.recheckExcludePolicy)
+		}
+		w.mu.Unlock()
+	}
+	return m
+}
+
+// recheckExcludePolicy ends a reuse window. It ends the window before the
+// check, so an event that reused the old result is always checked after.
+func (w *Watcher) recheckExcludePolicy() {
+	defer w.asyncWork.Done()
+	w.excludePolicyMu.Lock()
+	w.excludePolicyReused = false
+	w.excludePolicyMu.Unlock()
+	w.currentExcludeMatcher()
 }
 
 // currentExcludeMatcher refreshes only when ConfigManager's immutable merged
