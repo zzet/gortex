@@ -287,8 +287,9 @@ func (e *Engine) viewTextCandidatesContextErr(
 	// composed tree has no symbol of that name, so it falls through to the
 	// full-text tier; the short circuit here never read those fuzzy hits, and
 	// without this the view would lose them. It runs only under exactTier,
-	// which is off during an edit (pending changes / repository-scoped reads)
-	// and when an editor buffer sits above the view.
+	// which is off during an edit (a pending corpus), when the indexed corpus
+	// fell back to an unscoped search, and when an editor buffer sits above
+	// the view. Every re-read keeps the request's repositories.
 	fallThrough := func(fetch int) error {
 		if !exactTier {
 			return nil
@@ -316,7 +317,7 @@ func (e *Engine) viewTextCandidatesContextErr(
 			}
 			// Mark before the read so an unsupported backend is not retried.
 			fullText[i] = true
-			results, handled, err := requestFullTextTierErr(ctx, viewSourceBackend(i), query, nil, fetch)
+			results, handled, err := requestFullTextTierErr(ctx, viewSourceBackend(i), query, scope.repoAllow, fetch)
 			if err != nil {
 				return err
 			}
@@ -381,7 +382,7 @@ func (e *Engine) viewTextCandidatesContextErr(
 			active = true
 			previous := len(raw[0])
 			if fullText[0] {
-				results, handled, err := requestFullTextTierErr(ctx, viewSourceBackend(0), query, nil, nextFetch)
+				results, handled, err := requestFullTextTierErr(ctx, viewSourceBackend(0), query, scope.repoAllow, nextFetch)
 				if err != nil {
 					return nil, err
 				}
@@ -432,7 +433,7 @@ func (e *Engine) viewTextCandidatesContextErr(
 					return nil, ctx.Err()
 				}
 				previous := len(raw[i+1])
-				results, handled, err := requestFullTextTierErr(ctx, layer.Search, query, nil, nextFetch)
+				results, handled, err := requestFullTextTierErr(ctx, layer.Search, query, scope.repoAllow, nextFetch)
 				if err != nil {
 					return nil, err
 				}

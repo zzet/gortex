@@ -740,3 +740,35 @@ func TestLayeredViewSearchReadsPastAMaskedBasePage(t *testing.T) {
 		t.Fatalf("base refill widths = %v, want [4]", widths)
 	}
 }
+
+// A request narrowed to one repository falls through to the full-text tier in
+// that repository only. The commit deletes the only exact name, so the view
+// re-reads the full-text tier; another repository's stronger hits must not take
+// the page's slots and leave it short of a fresh scoped index's answer.
+func TestLayeredViewSearchFallsThroughToFullTextInTheRequestsRepositories(t *testing.T) {
+	base := []layeredSymbol{
+		{"alpha/k.go", "Config", "config", 3},
+		{"alpha/c1.go", "ConfigOne", "config one of the alpha repository", 3},
+		{"alpha/c2.go", "ConfigTwo", "config two of the alpha repository", 3},
+		{"alpha/c3.go", "ConfigThree", "config three of the alpha repository", 3},
+	}
+	for i := range 40 {
+		base = append(base, layeredSymbol{fmt.Sprintf("beta/b%02d.go", i), fmt.Sprintf("ConfigBeta%02d", i), "config", 3})
+	}
+	commits := []layeredCommit{{deleted: []string{"alpha/k.go"}}}
+	view := newLayeredViewEngine(t, base, commits)
+	fresh := newFreshEngine(t, layeredFinalTree(base, commits))
+	opts := QueryOptions{RepoAllow: map[string]bool{"alpha": true}}
+
+	for _, limit := range []int{2, 3} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			want := candidateLanes(fresh, "Config", limit, opts)
+			if len(want) < limit {
+				t.Fatalf("the fresh scoped index answered %v, want at least %d hits", want, limit)
+			}
+			if got := candidateLanes(view, "Config", limit, opts); !slices.Equal(got, want) {
+				t.Fatalf("scoped view candidates = %v, want the fresh index's %v", got, want)
+			}
+		})
+	}
+}
