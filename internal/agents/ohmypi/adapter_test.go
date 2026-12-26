@@ -1150,3 +1150,10 @@ func TestRemoveProjectPreservesManualBinSidecar(t *testing.T) {
 	require.FileExists(t, sidecar)
 	require.FileExists(t, projectMCPPath(root))
 }
+
+// TestOhMyPiRejectsWrongTypedMCPServers keeps a wrongly typed mcpServers
+// value intact and stops setup instead of replacing it (#3286).
+func TestOhMyPiRejectsWrongTypedMCPServers(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	agentstest.AssertRejectsWrongTypedMCPServers(t, New(), env, projectMCPPath(env.Root), agents.ApplyOpts{ForceDetect: true})
+}
