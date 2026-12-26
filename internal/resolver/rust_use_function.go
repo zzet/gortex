@@ -288,9 +288,10 @@ func (r *Resolver) rustPathReaches(path []string, from rustPlace, n *graph.Node,
 		var globs []string
 		for _, source := range r.rustReexportsOf(base + name) {
 			for _, use := range expandRustUseTree("", normalizeRustUsePath(source)) {
-				if use.local == "*" {
+				switch use.local {
+				case "*":
 					globs = append(globs, strings.TrimSuffix(use.source, "::*"))
-				} else if use.local == n.Name {
+				case n.Name:
 					if named != "" && named != use.source {
 						return false // one per feature
 					}
