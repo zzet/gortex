@@ -16,7 +16,7 @@ import (
 // (`Vec<T>`, `HashMap<K,V>`) and optionality (`Option<T>`) can be
 // read out of the type string.
 var rustFieldLineRe = regexp.MustCompile(
-	`^\s*(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:\s*([A-Za-z_][\w:]*(?:<[^>]+>)?)\s*,?\s*$`,
+	`^\s*(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:\s*([A-Za-z_][\w:]*(?:<.+>)?)\s*,?\s*$`,
 )
 
 // rustSerdeAttrRe catches serde attribute macros on the preceding
@@ -26,6 +26,23 @@ var rustSerdeAttrRe = regexp.MustCompile(`#\[serde\(([^)]*)\)\]`)
 // rustSerdeRenameRe isolates the `rename = "wire"` assignment inside
 // a serde attribute body.
 var rustSerdeRenameRe = regexp.MustCompile(`rename\s*=\s*"([^"]+)"`)
+
+// isOneRustType reports whether the generic arguments of typ end where typ
+// does, which rules out several fields on one line.
+func isOneRustType(typ string) bool {
+	depth := 0
+	for i := 0; i < len(typ); i++ {
+		switch typ[i] {
+		case '<':
+			depth++
+		case '>':
+			if depth--; depth == 0 {
+				return i == len(typ)-1
+			}
+		}
+	}
+	return depth == 0
+}
 
 // extractRustShape reads a Rust struct body and returns its fields.
 // Enum variants are not currently handled — contracts rarely use
@@ -69,12 +86,13 @@ func extractRustShape(src []byte, startLine, endLine int) *Shape {
 		if line == "" || strings.HasPrefix(line, "//") || strings.HasPrefix(line, "///") {
 			continue
 		}
-		if strings.HasPrefix(line, "#[") {
-			pendingAttrs = append(pendingAttrs, line)
+		attrs, line := splitLeadingAttributes(line, "#[")
+		pendingAttrs = append(pendingAttrs, attrs...)
+		if line == "" {
 			continue
 		}
 		m := rustFieldLineRe.FindStringSubmatch(line)
-		if m == nil {
+		if m == nil || !isOneRustType(m[2]) {
 			pendingAttrs = nil
 			continue
 		}
@@ -104,16 +122,16 @@ func extractRustShape(src []byte, startLine, endLine int) *Shape {
 		pendingAttrs = nil
 
 		nullable := strings.HasPrefix(typeExpr, "Option<") || skipSerializing || hasDefault
+		// Peel one level of Option and then of Vec for the display type
+		// so `Option<String>` shows as `String` with ?, `Vec<Item>`
+		// shows as `Item[]`, mirroring other languages.
+		if strings.HasPrefix(typeExpr, "Option<") && strings.HasSuffix(typeExpr, ">") {
+			typeExpr = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(typeExpr, "Option<"), ">"))
+		}
 		repeated := strings.HasPrefix(typeExpr, "Vec<") ||
 			strings.HasPrefix(typeExpr, "HashSet<") ||
 			strings.HasPrefix(typeExpr, "BTreeSet<")
 		effective := stripGenericsRust(typeExpr)
-		// Peel one level of Option / Box / Vec for the display type
-		// so `Option<String>` shows as `String` with ?, `Vec<Item>`
-		// shows as `Item[]`, mirroring other languages.
-		if strings.HasPrefix(typeExpr, "Option<") && strings.HasSuffix(typeExpr, ">") {
-			effective = stripGenericsRust(strings.TrimSuffix(strings.TrimPrefix(typeExpr, "Option<"), ">"))
-		}
 		if repeated {
 			// Strip the outer container.
 			idx := strings.Index(typeExpr, "<")

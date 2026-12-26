@@ -21,6 +21,8 @@ var protoFieldRe = regexp.MustCompile(
 
 var protoJSONNameRe = regexp.MustCompile(`json_name\s*=\s*"([^"]+)"`)
 
+var protoOneofRe = regexp.MustCompile(`^oneof\s+\w+\s*\{\s*(?://.*)?$`)
+
 // extractProtoShape reads a proto `message` body and returns its
 // fields. Only the outermost depth is walked — nested messages
 // (embedded definitions) get their own contract rows elsewhere.
@@ -56,12 +58,18 @@ func extractProtoShape(src []byte, startLine, endLine int) *Shape {
 
 	shape := &Shape{Kind: "message"}
 	nesting := 0
+	inOneof := false
 	for _, raw := range strings.Split(inner, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "//") {
 			continue
 		}
 		// Track nested message / enum blocks to skip their fields.
+		// The fields of a oneof belong to this message.
+		if nesting == 0 && protoOneofRe.MatchString(line) {
+			inOneof = true
+			continue
+		}
 		if strings.HasSuffix(line, "{") {
 			nesting++
 			continue
@@ -69,6 +77,8 @@ func extractProtoShape(src []byte, startLine, endLine int) *Shape {
 		if line == "}" {
 			if nesting > 0 {
 				nesting--
+			} else {
+				inOneof = false
 			}
 			continue
 		}
@@ -100,8 +110,9 @@ func extractProtoShape(src []byte, startLine, endLine int) *Shape {
 		// proto3 non-optional scalar fields use defaults rather than
 		// true "required" semantics, but from an API-contract view
 		// we treat `optional` / missing-at-runtime as optional and
-		// everything else as required. `required` is proto2 only.
-		required := mod != "optional"
+		// everything else as required. `required` is proto2 only. At
+		// most one field of a oneof is set.
+		required := mod != "optional" && !inOneof
 		shape.Fields = append(shape.Fields, ShapeField{
 			Name:     wireName,
 			Type:     typeExpr,

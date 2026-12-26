@@ -75,8 +75,9 @@ func extractCSharpShape(src []byte, startLine, endLine int) *Shape {
 		if line == "" || strings.HasPrefix(line, "//") || strings.HasPrefix(line, "///") {
 			continue
 		}
-		if strings.HasPrefix(line, "[") {
-			pendingAttrs = append(pendingAttrs, line)
+		attrs, line := splitLeadingAttributes(line, "[")
+		pendingAttrs = append(pendingAttrs, attrs...)
+		if line == "" {
 			continue
 		}
 		m := csPropertyRe.FindStringSubmatch(line)
