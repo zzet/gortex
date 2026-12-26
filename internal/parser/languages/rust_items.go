@@ -76,7 +76,7 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 	if doc := ExtractDocAbove(src, int(def.StartPoint().Row), DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
 	}
-	emitRustDeclaration(result, def, src, annotationSeen, &graph.Node{
+	emitRustDeclaration(result, def, src, nil, &graph.Node{
 		ID: id, Kind: graph.KindPackage, Name: name,
 		FilePath: filePath, Language: "rust", Meta: meta,
 	})
@@ -84,6 +84,7 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 		From: fileID, To: id, Kind: graph.EdgeDefines,
 		FilePath: filePath, Line: int(def.StartPoint().Row) + 1,
 	})
+	emitRustAnnotationEdges(rustCollectAttributes(def), id, filePath, src, result, annotationSeen)
 	return id
 }
 
