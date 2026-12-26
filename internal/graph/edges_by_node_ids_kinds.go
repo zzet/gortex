@@ -43,7 +43,7 @@ func OutEdgesByNodeIDsOfKinds(s Reader, ids []string, kinds []EdgeKind) map[stri
 }
 
 // InEdgesByNodeIDsOfKinds is the incoming twin of OutEdgesByNodeIDsOfKinds.
-func InEdgesByNodeIDsOfKinds(s Store, ids []string, kinds []EdgeKind) map[string][]*Edge {
+func InEdgesByNodeIDsOfKinds(s Reader, ids []string, kinds []EdgeKind) map[string][]*Edge {
 	if len(kinds) == 0 {
 		return s.GetInEdgesByNodeIDs(ids)
 	}
