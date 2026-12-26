@@ -189,8 +189,10 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 			continue
 		}
 		lang := strings.ToLower(n.Language)
+		rel := repoRelativePath(n)
 		out = append(out, astquery.Target{
 			AbsPath:   abs,
+			RelPath:   rel,
 			GraphPath: n.FilePath,
 			Language:  lang,
 			Confine:   confine,
@@ -203,6 +205,7 @@ func (s *Server) buildASTTargets(ctx context.Context, language, pathPrefix strin
 		if lang == "typescript" && strings.HasSuffix(strings.ToLower(n.FilePath), ".tsx") {
 			out = append(out, astquery.Target{
 				AbsPath:   abs,
+				RelPath:   rel,
 				GraphPath: n.FilePath,
 				Language:  "tsx",
 				Confine:   confine,
