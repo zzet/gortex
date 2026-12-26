@@ -22,9 +22,12 @@ func (s *cancelingUnresolvedPager) BeginUnresolvedEdgeScan(context.Context) (gra
 }
 
 func (s *cancelingUnresolvedPager) ReadUnresolvedEdgePage(
-	ctx context.Context, _ graph.UnresolvedEdgeScan, afterID int64, _, _ int,
+	ctx context.Context, scan graph.UnresolvedEdgeScan, afterID int64, _, _ int,
 ) (graph.UnresolvedEdgePage, error) {
 	s.pageCalls++
+	if !edgeMatchesScanKinds(s.edge, scan.Kinds) {
+		return graph.UnresolvedEdgePage{NextID: afterID, Exhausted: true}, nil
+	}
 	if afterID == 0 {
 		return graph.UnresolvedEdgePage{Edges: []*graph.Edge{s.edge}, NextID: 1}, nil
 	}
@@ -50,8 +53,10 @@ func TestResolveAllContextStopsBeforeReadinessAndTailsOnPagerCancel(t *testing.T
 	if ready {
 		t.Fatal("canceled resolve published compute readiness")
 	}
-	if store.pageCalls != 2 {
-		t.Fatalf("pager calls = %d, want 2", store.pageCalls)
+	// Phase 1 scans EdgeImports (empty+exhausted), phase 2 yields the call
+	// edge, then cancels on the next page read.
+	if store.pageCalls != 3 {
+		t.Fatalf("pager calls = %d, want 3", store.pageCalls)
 	}
 	if stats == nil || stats.PendingBefore != 1 {
 		t.Fatalf("partial stats = %+v, want one dynamically counted pending edge", stats)
@@ -139,11 +144,11 @@ func TestUnresolvedEdgeStreamKeepsSmallLegacyCorpusInline(t *testing.T) {
 	if stream.legacy == nil {
 		t.Fatal("in-memory graph unexpectedly selected the native pager")
 	}
-	if stream.legacy.file != nil || stream.legacy.decoder != nil {
+	if stream.legacy.rest.file != nil || stream.legacy.rest.decoder != nil {
 		t.Fatal("small legacy frontier opened a disk spool")
 	}
-	if len(stream.legacy.records) != len(edges) {
-		t.Fatalf("inline records = %d, want %d", len(stream.legacy.records), len(edges))
+	if len(stream.legacy.rest.records) != len(edges) {
+		t.Fatalf("inline records = %d, want %d", len(stream.legacy.rest.records), len(edges))
 	}
 
 	page, done, err := stream.nextPage()
@@ -168,7 +173,7 @@ func TestUnresolvedEdgeStreamBoundsLegacyCorpus(t *testing.T) {
 
 	stream := newUnresolvedEdgeStream(store)
 	defer stream.close()
-	if stream.legacy == nil || stream.legacy.file == nil {
+	if stream.legacy == nil || stream.legacy.rest.file == nil {
 		t.Fatal("large legacy frontier did not spill to disk")
 	}
 	total, peak := 0, 0

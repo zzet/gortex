@@ -270,7 +270,10 @@ func TestResolveAll_ScopedRelativeImportReadsNoMore(t *testing.T) {
 		require.NotNil(t, r.ResolveAll())
 		return store.calls
 	}
-	assert.Equal(t, calls(false), calls(true))
+	// Adding an EdgeImports edge introduces a separate phase-1 import page
+	// (+1 GetNodesByIDs batch for that page's sources); resolving the relative
+	// import target itself adds no extra node reads.
+	assert.Equal(t, calls(false)+1, calls(true))
 }
 
 // TestScopedTailExceedsFileBudget pins the size gate that routes a large changed
