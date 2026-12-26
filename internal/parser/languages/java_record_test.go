@@ -190,3 +190,28 @@ record Props(String name) {}`)
 		t.Errorf("spring_config_keys = %v, want [app.*]", keys)
 	}
 }
+
+// TestJavaExtractor_RecordComponentKeepsOtherReceivers gives a record component
+// the name of a field and of a `var` in another class of the file: calls on those
+// keep their own type.
+func TestJavaExtractor_RecordComponentKeepsOtherReceivers(t *testing.T) {
+	for name, src := range map[string]string{
+		"field":        "class Service {\n  record Request(String repo) {}\n  private final OrderRepo repo;\n  void run() { repo.save(); }\n}",
+		"other record": "record Request(Other repo) {}\nclass Service {\n  private final OrderRepo repo;\n  void run() { repo.save(); }\n}",
+		"var":          "class Service {\n  record Request(Other repo) {}\n  void run() { var repo = new OrderRepo(); repo.save(); }\n}",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, edges := runJavaExtract(t, "A.java", src)
+			for _, e := range edgesByKind(edges, graph.EdgeCalls) {
+				if e.To != "unresolved::*.save" {
+					continue
+				}
+				if got := e.Meta["receiver_type"]; got != "OrderRepo" {
+					t.Errorf("receiver type = %v, want OrderRepo", got)
+				}
+				return
+			}
+			t.Fatal("no call to save")
+		})
+	}
+}

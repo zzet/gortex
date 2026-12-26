@@ -238,15 +238,11 @@ func (e *JavaExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 		case m.Captures["rcomp.def"] != nil:
 			e.emitRecordComponent(m, filePath, fileID, src, result, seen)
-			// A record component is a field of the record: it seeds the
-			// type env and references its declared type exactly like a
-			// `Foo bar;` field declaration does.
-			varBuf = append(varBuf, javaDeferredVar{
-				name:     m.Captures["rcomp.name"].Text,
-				explicit: normalizeJavaTypeName(m.Captures["rcomp.type"].Text),
-				defNode:  m.Captures["rcomp.def"].Node,
-				isLocal:  false,
-			})
+			// A record component references its declared type like a
+			// `Foo bar;` field declaration does. It isn't added to varBuf:
+			// the type env holds one type per name for the whole file, so
+			// the component's type would hide the one of a field or a `var`
+			// of the same name in another class.
 			typeUses = append(typeUses, javaTypeUse{
 				typeText: m.Captures["rcomp.type"].Text,
 				line:     m.Captures["rcomp.def"].StartLine + 1,
