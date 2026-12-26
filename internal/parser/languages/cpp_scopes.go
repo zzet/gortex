@@ -20,8 +20,12 @@ import (
 type cppScope struct {
 	head, open, end int  // head is where the text before the opening brace starts; end is 0 without a closing one
 	parent          int  // index of the scope around it, or -1
+	same            int  // its own index, or that of its counterpart in the first branch of an #if, whose end holds for both
 	unclear         bool // where it ends depends on an #if; end is the first possible place
 }
+
+// maxCppNesting bounds the copies of the open scopes that every #if keeps.
+const maxCppNesting = 1000
 
 // cppScopes holds the scopes of one file in the order in which they open. They
 // are read only when the tree has an error in a type.
@@ -45,29 +49,43 @@ func (s *cppScopes) bodyEnd(typeNode, body *sitter.Node) int {
 	}
 	open := int(body.StartByte())
 	i := sort.Search(len(s.scopes), func(i int) bool { return s.scopes[i].open >= open })
-	if i == len(s.scopes) || s.scopes[i].open != open || s.scopes[i].unclear {
+	if i == len(s.scopes) || s.scopes[i].open != open {
 		return 0
 	}
-	return s.scopes[i].end
+	scope := s.scope(i)
+	if scope.unclear {
+		return 0
+	}
+	return scope.end
+}
+
+// scope returns the scope that decides where the scope with index i ends.
+func (s *cppScopes) scope(i int) cppScope {
+	for s.scopes[i].same != i {
+		i = s.scopes[i].same
+	}
+	return s.scopes[i]
 }
 
 // typeAround returns the name of the class, struct or union whose braces hold
 // offset at, or "" if at lies in no braces, a namespace or something else.
 func (s *cppScopes) typeAround(at int) string {
 	i := sort.Search(len(s.scopes), func(i int) bool { return s.scopes[i].open >= at }) - 1
-	for i >= 0 && s.scopes[i].end > 0 && s.scopes[i].end < at {
-		i = s.scopes[i].parent
+	for i >= 0 {
+		scope := s.scope(i)
+		if scope.end == 0 || scope.end > at {
+			return cppTypeOfHead(s.src[scope.head:scope.open])
+		}
+		i = scope.parent
 	}
-	if i < 0 {
-		return ""
-	}
-	return cppTypeOfHead(s.src[s.scopes[i].head:s.scopes[i].open])
+	return ""
 }
 
 // readCppScopes pairs the braces outside comments, literals and preprocessor
 // lines. The first branch of an #if decides what stays open after it. If the
 // branches leave a different number of braces open, or one closes a brace from
-// before the #if, the end of the scopes concerned is unclear.
+// before the #if, the end of the scopes concerned is unclear. Nesting that no
+// real file has gives no scopes at all.
 func readCppScopes(src []byte) []cppScope {
 	type branches struct {
 		before, first []int // open scopes before the #if and after its first branch
@@ -81,12 +99,20 @@ func readCppScopes(src []byte) []cppScope {
 		head      int
 		lineStart = true
 	)
-	// compare marks what is open before and after two branches that don't leave
-	// the same number of braces open.
-	compare := func(b *branches, other []int) {
+	// endBranch compares what is open after a branch with the first branch, or
+	// with what was open before the #if. Scopes at the same depth share an end.
+	endBranch := func(b *branches) {
+		other := b.before
+		if b.more {
+			other = b.first
+		}
 		if len(other) != len(stack) {
 			for _, i := range slices.Concat(b.before, other, stack) {
 				scopes[i].unclear = true
+			}
+		} else if b.more {
+			for depth, i := range stack {
+				scopes[i].same = other[depth]
 			}
 		}
 	}
@@ -103,21 +129,22 @@ func readCppScopes(src []byte) []cppScope {
 			name := cppDirectiveName(src[i+1 : end])
 			switch {
 			case name == "if" || name == "ifdef" || name == "ifndef":
+				if len(stack) > maxCppNesting || len(ifs) > maxCppNesting {
+					return nil
+				}
 				ifs = append(ifs, branches{before: slices.Clone(stack), scopes: len(scopes)})
 			case len(ifs) == 0:
 			case name == "endif":
 				b := &ifs[len(ifs)-1]
+				endBranch(b)
 				if b.more {
-					compare(b, b.first)
 					stack = b.first
-				} else {
-					compare(b, b.before)
 				}
 				ifs = ifs[:len(ifs)-1]
 			case name == "else" || name == "elif" || name == "elifdef" || name == "elifndef":
 				b := &ifs[len(ifs)-1]
 				if b.more {
-					compare(b, b.first)
+					endBranch(b)
 				} else {
 					b.first, b.more = stack, true
 				}
@@ -147,7 +174,7 @@ func readCppScopes(src []byte) []cppScope {
 					parent = stack[len(stack)-1]
 				}
 				stack = append(stack, len(scopes))
-				scopes = append(scopes, cppScope{head: head, open: i, parent: parent})
+				scopes = append(scopes, cppScope{head: head, open: i, parent: parent, same: len(scopes)})
 			case '}':
 				if len(stack) > 0 {
 					top := stack[len(stack)-1]

@@ -583,6 +583,9 @@ func skipCppQuoted(src []byte, i int, quote byte) int {
 		switch src[i] {
 		case '\\':
 			i++
+			if i+1 < len(src) && src[i] == '\r' && src[i+1] == '\n' {
+				i++
+			}
 		case quote:
 			return i + 1
 		case '\n':

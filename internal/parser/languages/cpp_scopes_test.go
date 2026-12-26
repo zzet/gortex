@@ -122,6 +122,16 @@ MACRO INLINE auto write_two(Out out, const Specs& specs) -> Out {
 			free, own,
 		},
 		{
+			"line continued with CRLF after an open quote",
+			strings.ReplaceAll("namespace ns {\n"+strings.Replace(cppPadding, "  int own()", "#define LIMIT 1'000 \\\n  + f(x) }\n  int own()", 1)+after, "\n", "\r\n"),
+			free, own,
+		},
+		{
+			"head of the type in both branches",
+			"namespace ns {\n" + strings.Replace(cppPadding, "struct Padding {\n", "#if A\nstruct Padding : Base {\n#else\nstruct Padding {\n#endif\n", 1) + after,
+			free, own,
+		},
+		{
 			"member of the type around it", `namespace ns {
 class Outer {
   template <typename T> struct Padding : Node<> {
@@ -173,6 +183,13 @@ int after() { return 1; }
 			assert.Equal(t, tc.links, links)
 		})
 	}
+}
+
+// Every #if keeps a copy of the open scopes, so nesting has a limit.
+func TestReadCppScopesGivesUpOnEndlessNesting(t *testing.T) {
+	assert.Len(t, readCppScopes([]byte(strings.Repeat("{\n#if A\n", 500))), 500)
+	assert.Nil(t, readCppScopes([]byte(strings.Repeat("{\n#if A\n", 5000))))
+	assert.Nil(t, readCppScopes([]byte(strings.Repeat("{\n", 900)+strings.Repeat("#if A\n", 5000))))
 }
 
 func TestCppTypeOfHead(t *testing.T) {
