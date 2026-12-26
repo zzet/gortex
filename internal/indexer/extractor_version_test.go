@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -437,5 +438,18 @@ func TestExtractorVersionStaleLangsWhenSwitchingFromNewerExtractor(t *testing.T)
 	}
 	if got := ExtractorVersionStaleLangs(string(data)); !reflect.DeepEqual(got, []string{"rust"}) {
 		t.Fatalf("higher Rust epoch must invalidate Rust files only: got %v", got)
+	}
+}
+
+func TestSolidityExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	if got := ExtractorLangForFile("src/Vault.sol"); got != "solidity" {
+		t.Fatalf("language of a .sol file: got %q", got)
+	}
+	if got := merkleSaltFor("src/Vault.sol"); !strings.Contains(got, "|solidity@2") {
+		t.Fatalf("salt of a .sol file: got %q", got)
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "solidity"))
+	if !reflect.DeepEqual(got, []string{"solidity"}) {
+		t.Fatalf("an index without a Solidity version must restage Solidity only: got %v", got)
 	}
 }
