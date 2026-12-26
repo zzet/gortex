@@ -516,7 +516,9 @@ func decorateResultWithFreshness(res *mcp.CallToolResult, rider map[string]any) 
 		for key, value := range rider {
 			existing[key] = value
 		}
+		reconcileFreshnessConsistency(existing)
 	} else {
+		reconcileFreshnessConsistency(rider)
 		asObj["freshness"] = rider
 	}
 	body, err := json.Marshal(asObj)
@@ -524,6 +526,51 @@ func decorateResultWithFreshness(res *mcp.CallToolResult, rider map[string]any) 
 		return res
 	}
 	return rebuildTextResult(res, string(body))
+}
+
+// reconcileFreshnessConsistency guarantees that an incomplete answer
+// (complete: false) never simultaneously claims fresh: true. When the route
+// wait succeeded but the tier answer itself is still pending/failed/incomplete,
+// fresh is downgraded to false and fresh_reason names the cause unless a more
+// specific reason is already set.
+func reconcileFreshnessConsistency(fields map[string]any) {
+	if len(fields) == 0 {
+		return
+	}
+	complete, hasComplete := fields["complete"].(bool)
+	if !hasComplete || complete {
+		return
+	}
+	if fresh, ok := fields["fresh"].(bool); ok && fresh {
+		fields["fresh"] = false
+		if reason, _ := fields["fresh_reason"].(string); reason == "" {
+			if state, _ := fields["graph_freshness"].(string); state != "" && state != "fresh" {
+				fields["fresh_reason"] = "graph_" + state
+			} else {
+				fields["fresh_reason"] = "incomplete_answer"
+			}
+		}
+	}
+}
+
+// syncReconciledFreshnessMeta mirrors a reconciled non-fresh rider (including
+// complete: false and graph_freshness) into the result _meta.freshness block
+// so _meta never disagrees with the body rider.
+func syncReconciledFreshnessMeta(res *mcp.CallToolResult, rider map[string]any) *mcp.CallToolResult {
+	if fresh, ok := rider["fresh"].(bool); !ok || fresh {
+		return res
+	}
+	sync := map[string]any{"fresh": false}
+	if reason, _ := rider["fresh_reason"].(string); reason != "" {
+		sync["fresh_reason"] = reason
+	}
+	if complete, ok := rider["complete"].(bool); ok && !complete {
+		sync["complete"] = false
+	}
+	if state, _ := rider["graph_freshness"].(string); state != "" {
+		sync["graph_freshness"] = state
+	}
+	return mergeFreshnessResultMeta(res, sync)
 }
 
 // Routed requests apply their view identity after the tier rider. Keep both
@@ -536,6 +583,7 @@ func mergeFreshnessResultMeta(res *mcp.CallToolResult, fields map[string]any) *m
 			fields = combined
 		}
 	}
+	reconcileFreshnessConsistency(fields)
 	return mergeResultMeta(res, map[string]any{"freshness": fields})
 }
 
@@ -577,6 +625,7 @@ func freshnessLineText(fields map[string]any) string {
 }
 
 func renderFreshnessLine(res *mcp.CallToolResult, fields map[string]any) *mcp.CallToolResult {
+	reconcileFreshnessConsistency(fields)
 	if looksLikeRenderedTextReadOrSearch(res) {
 		res = mergeFreshnessResultMeta(res, fields)
 	}
