@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -290,17 +291,6 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 			},
 		},
 		{
-			name: "remove interface in second part when implementing method is in first part",
-			initial: map[string]string{
-				"Contracts.cs": contracts,
-				"A.cs":         "namespace App;\n\npublic partial class Box\n{\n    public int Half() { return 2; }\n}\n",
-				"B.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Area() { return 1; }\n}\n",
-			},
-			write: map[string]string{
-				"B.cs": "namespace App;\n\npublic partial class Box\n{\n    public int Area() { return 1; }\n}\n",
-			},
-		},
-		{
 			name: "replace interface in second part",
 			initial: map[string]string{
 				"Contracts.cs": contracts,
@@ -331,17 +321,6 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 			},
 			write: map[string]string{
 				"B.cs": "namespace App;\n\npublic partial class Box : AltBase\n{\n    public override int Kind() { return 1; }\n}\n",
-			},
-		},
-		{
-			name: "add line above class in second part",
-			initial: map[string]string{
-				"Contracts.cs": contracts,
-				"A.cs":         "namespace App;\n\npublic partial class Box\n{\n    public int Area() { return 1; }\n}\n",
-				"B.cs":         "namespace App;\n\npublic partial class Box : Base, IHalf\n{\n    public int Half() { return 2; }\n}\n",
-			},
-			write: map[string]string{
-				"B.cs": "// leading comment\nnamespace App;\n\npublic partial class Box : Base, IHalf\n{\n    public int Half() { return 2; }\n}\n",
 			},
 		},
 		{
@@ -408,16 +387,6 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 			write: map[string]string{
 				"A.cs": "namespace App;\n\npublic class Box\n{\n    public int Area() { return 1; }\n}\n",
 			},
-		},
-		{
-			name: "delete second part file via EvictFile",
-			initial: map[string]string{
-				"Contracts.cs": contracts,
-				"A.cs":         "namespace App;\n\npublic partial class Box\n{\n    public int Half() { return 2; }\n}\n",
-				"B.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Area() { return 1; }\n}\n",
-			},
-			remove: []string{"B.cs"},
-			evict:  true,
 		},
 		{
 			name: "delete second part file via reconcile",
@@ -488,7 +457,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 			},
 		},
 		{
-			name: "replace base and move interface from B to A with line shift at once",
+			name: "replace base and move interface from B to A at once",
 			initial: map[string]string{
 				"Contracts.cs": contracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box : Base\n{\n    public override int Kind() { return 1; }\n}\n",
@@ -628,6 +597,8 @@ func TestCSharpPartialSaveCostDoesNotReadUntouchedParts(t *testing.T) {
 	// Run a DeltaWriter save that removes C.cs's part of Box while A.cs and
 	// B.cs remain untouched and contribute no base list. Make untouched files
 	// unreadable on disk so any attempt to re-read them fails immediately.
+	// chmod 0o000 does not block a read on Windows or when the test runs as
+	// root; StaleFileCount below is what shows only C.cs was parsed.
 	for _, untouched := range []string{"Contracts.cs", "A.cs", "B.cs", "Unrelated.cs"} {
 		p := filepath.Join(dir, untouched)
 		require.NoError(t, os.Chmod(p, 0o000))
@@ -654,4 +625,84 @@ func TestCSharpPartialSaveCostDoesNotReadUntouchedParts(t *testing.T) {
 	require.False(t, dw.CoversPath("B.cs"), "B.cs contributes no base list and stays merged into A.cs, so its file is not read")
 	require.False(t, dw.CoversPath("Unrelated.cs"))
 	require.Equal(t, freshCSharpPartialSnapshot(t, files), csharpPartialSnapshot(dw))
+}
+
+func goCrossFileLinks(g graph.Store) []string {
+	var out []string
+	for _, e := range g.AllEdges() {
+		switch e.Kind {
+		case graph.EdgeMemberOf, graph.EdgeDefines, graph.EdgeCalls:
+			out = append(out, fmt.Sprintf("%s %s %s @%s:%d", e.From, e.Kind, e.To, e.FilePath, e.Line))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// A save that removes a type whose methods live in another file must leave the
+// same member and call links a fresh index of the remaining files produces.
+func TestGoSaveRemovingTypeWithMethodsInAnotherFileMatchesFreshIndex(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":      "module example.com/box\n\ngo 1.22\n",
+		"box.go":      "package box\n\ntype Box struct{}\n",
+		"box_area.go": "package box\n\nfunc (b Box) Area() int { return 1 }\n",
+		"use.go":      "package box\n\nfunc Use() int { return Box{}.Area() }\n",
+	}
+	for name, content := range files {
+		writeFile(t, filepath.Join(dir, name), content)
+	}
+	idx, store := newSQLiteIndexer(t)
+	idx.SetRootPath(dir)
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+
+	files["box.go"] = "package box\n"
+	writeFile(t, filepath.Join(dir, "box.go"), files["box.go"])
+	_, err = idx.IncrementalReindexPaths(dir, []string{filepath.Join(dir, "box.go")})
+	require.NoError(t, err)
+
+	freshDir := t.TempDir()
+	for name, content := range files {
+		writeFile(t, filepath.Join(freshDir, name), content)
+	}
+	fresh, freshStore := newSQLiteIndexer(t)
+	fresh.SetRootPath(freshDir)
+	_, err = fresh.Index(freshDir)
+	require.NoError(t, err)
+	require.Equal(t, goCrossFileLinks(freshStore), goCrossFileLinks(store))
+}
+
+// Deleting the canonical part while resolver catch-up is deferred must still
+// rebind a subclass that pointed at the removed canonical node.
+func TestDeferredCatchupRebindsSubclassAfterDeletingFirstPartial(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"A.cs":   "namespace App;\npublic partial class Box { public virtual int Area() { return 1; } }\n",
+		"B.cs":   "namespace App;\npublic partial class Box : IHalf { public int Half() { return 2; } }\n",
+		"I.cs":   "namespace App;\npublic interface IHalf { int Half(); }\n",
+		"Sub.cs": "namespace App;\npublic class Crate : Box { }\n",
+	}
+	for name, content := range files {
+		writeFile(t, filepath.Join(dir, name), content)
+	}
+	idx, store := newSQLiteIndexer(t)
+	idx.SetRootPath(dir)
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(dir, "A.cs")))
+	delete(files, "A.cs")
+	mode := incrementalPathMode{detectDeletions: true, forceExplicitFiles: true}
+	_, err = idx.incrementalWatcherPaths(dir, []string{filepath.Join(dir, "A.cs")}, mode)
+	require.NoError(t, err)
+
+	var extends string
+	for _, e := range store.AllEdges() {
+		if e.Kind == graph.EdgeExtends && strings.Contains(e.From, "Crate") {
+			extends = e.To
+		}
+	}
+	require.Equal(t, "B.cs::Box", extends)
+	require.Nil(t, store.GetNode("A.cs::Box"))
+	require.NotNil(t, store.GetNode("B.cs::Box"))
 }

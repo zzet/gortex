@@ -1447,7 +1447,7 @@ func (idx *Indexer) RunDeferredPasses(ctx context.Context) {
 		reporter.Report("resolving references", 0, 0)
 		idx.populateCppIncludeDirs(false)
 		stats := idx.resolver.ResolveAll()
-		if stats != nil && stats.PendingBefore == 0 {
+		if stats != nil && stats.AttributionSkipped {
 			_ = idx.resolver.MergeCSharpPartialTypes()
 		}
 		idx.materializeDataflowParams()
@@ -5275,7 +5275,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		}
 		resolveStarted := time.Now()
 		resolveStats, resolveErr := idx.resolver.ResolveAllContext(ctx)
-		if resolveErr == nil && resolveStats != nil && resolveStats.PendingBefore == 0 {
+		if resolveErr == nil && resolveStats != nil && resolveStats.AttributionSkipped {
 			resolveErr = idx.resolver.MergeCSharpPartialTypes()
 		}
 		switch {
@@ -6249,7 +6249,7 @@ func (idx *Indexer) indexFile(
 		var partialIDs []string
 		ownerSet := make(map[string]struct{})
 		for _, n := range priorNodes {
-			if n == nil || n.Kind != graph.KindType || n.Language != "csharp" {
+			if !csharpPartialNode(n) {
 				continue
 			}
 			partialIDs = append(partialIDs, n.ID)
@@ -6750,7 +6750,7 @@ func (idx *Indexer) ResolveAll() {
 func (idx *Indexer) resolveAll() error {
 	idx.populateCppIncludeDirs(true)
 	resolveStats, resolveErr := idx.resolver.ResolveAllContext(context.Background())
-	if resolveErr == nil && resolveStats != nil && resolveStats.PendingBefore == 0 {
+	if resolveErr == nil && resolveStats != nil && resolveStats.AttributionSkipped {
 		resolveErr = idx.resolver.MergeCSharpPartialTypes()
 	}
 	if resolveErr != nil && !errors.Is(resolveErr, resolver.ErrReindexWriteRefused) {

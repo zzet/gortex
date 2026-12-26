@@ -378,7 +378,8 @@ func TestReconcileCSharpPartialTypes_DeletionUnmergesAndPromotes(t *testing.T) {
 		prior := CollectPriorCSharpPartials(g.GetFileNodes("A.cs"), g.GetOutEdgesByNodeIDs([]string{"A.cs::Box"}), nil)
 		g.EvictFile("A.cs")
 
-		affected, rebindNames := r.ReconcileCSharpPartialTypes(prior)
+		affected, rebindNames, err := r.ReconcileCSharpPartialTypes(prior)
+		assert.NoError(t, err)
 		assert.Equal(t, []string{"B.cs::Box"}, affected)
 		assert.Equal(t, []string{"Box"}, rebindNames)
 		assert.True(t, hasOutEdge(g.GetOutEdges("B.cs::Box"), graph.EdgeImplements, "I.cs::IB"))
@@ -413,7 +414,8 @@ func TestReconcileCSharpPartialTypes_DeletionUnmergesAndPromotes(t *testing.T) {
 		g.ReindexEdges([]graph.EdgeReindex{{Edge: mC, OldTo: "A.cs::Box"}})
 		g.EvictFile("A.cs")
 
-		affected, rebindNames := r.ReconcileCSharpPartialTypes(prior)
+		affected, rebindNames, err := r.ReconcileCSharpPartialTypes(prior)
+		assert.NoError(t, err)
 		assert.Equal(t, []string{"B.cs::Box"}, affected)
 		assert.Equal(t, []string{"Box"}, rebindNames)
 		assert.True(t, hasOutEdge(g.GetOutEdges("B.cs::Box"), graph.EdgeImplements, "I.cs::IB"))

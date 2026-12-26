@@ -75,11 +75,16 @@ func (r *Resolver) MergeCSharpPartialTypes() error {
 	if len(r.scope) == 0 {
 		r.mergeCSharpPartialTypes()
 	} else {
-		nodesByFile := make(map[string][]*graph.Node)
-		for _, fp := range r.scopedFiles() {
-			nodesByFile[fp] = r.graph.GetFileNodes(fp)
+		groups := make(map[csharpTypeKey][]*graph.Node)
+		for n := range r.nodesByKindLang(graph.KindType, "csharp") {
+			if n.Name == "" || n.FilePath == "" || !r.csharpPartialInScope(n) {
+				continue
+			}
+			if k, ok := csharpTypeKeyOf(n); ok {
+				groups[k] = append(groups[k], n)
+			}
 		}
-		r.mergeCSharpPartialTypesForFiles(nodesByFile)
+		r.mergeCSharpPartialGroups(groups, nil, nil)
 	}
 	restore()
 	if refused {
@@ -164,12 +169,15 @@ func (r *Resolver) SetPriorCSharpPartials(prior []PriorCSharpPartial) {
 // deleted or replaced C# partial type nodes and returns the surviving type IDs
 // whose hierarchy may have changed along with any evicted canonical names that
 // still have a surviving part to rebind incoming references onto.
-func (r *Resolver) ReconcileCSharpPartialTypes(prior []PriorCSharpPartial) (affectedTypes, rebindNames []string) {
+func (r *Resolver) ReconcileCSharpPartialTypes(prior []PriorCSharpPartial) (affectedTypes, rebindNames []string, err error) {
 	if len(prior) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	var refused bool
+	restore := r.trackPassWriteRefused(&refused)
+	defer restore()
 	keys := make(map[csharpTypeKey]bool, len(prior))
 	reparsedFiles := make(map[string]struct{}, len(prior))
 	for _, p := range prior {
@@ -181,10 +189,15 @@ func (r *Resolver) ReconcileCSharpPartialTypes(prior []PriorCSharpPartial) (affe
 		}
 	}
 	if len(keys) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	groups := r.collectCSharpPartialGroupsByKeys(keys)
-	return r.mergeCSharpPartialGroups(groups, prior, reparsedFiles)
+	affectedTypes, rebindNames = r.mergeCSharpPartialGroups(groups, prior, reparsedFiles)
+	if refused {
+		r.notePendingTailRetryLocked()
+		return affectedTypes, rebindNames, fmt.Errorf("%w: csharp partial reconcile", ErrReindexWriteRefused)
+	}
+	return affectedTypes, rebindNames, nil
 }
 
 // mergeCSharpPartialTypesForFiles is the changed-file scope of
@@ -193,26 +206,18 @@ func (r *Resolver) ReconcileCSharpPartialTypes(prior []PriorCSharpPartial) (affe
 // type scan or untouched-file read on save.
 func (r *Resolver) mergeCSharpPartialTypesForFiles(nodesByFile map[string][]*graph.Node) (affectedTypes, rebindNames []string) {
 	keys := make(map[csharpTypeKey]bool)
-	reparsedFiles := make(map[string]struct{}, len(nodesByFile)+len(r.priorCSharpPartials))
-	for path, nodes := range nodesByFile {
-		if path != "" {
-			reparsedFiles[path] = struct{}{}
-		}
+	for _, nodes := range nodesByFile {
 		for _, n := range nodes {
 			if n == nil || n.Kind != graph.KindType || n.Language != "csharp" ||
 				n.Name == "" || n.FilePath == "" {
 				continue
 			}
-			reparsedFiles[n.FilePath] = struct{}{}
 			if k, ok := csharpTypeKeyOf(n); ok {
 				keys[k] = true
 			}
 		}
 	}
 	for _, p := range r.priorCSharpPartials {
-		if p.FilePath != "" {
-			reparsedFiles[p.FilePath] = struct{}{}
-		}
 		if p.Identity != "" && p.Name != "" {
 			keys[csharpTypeKey{p.RepoPrefix, p.Identity, p.Name}] = true
 		}
@@ -220,8 +225,39 @@ func (r *Resolver) mergeCSharpPartialTypesForFiles(nodesByFile map[string][]*gra
 	if len(keys) == 0 {
 		return nil, nil
 	}
+	reparsedFiles := make(map[string]struct{}, len(nodesByFile)+len(r.priorCSharpPartials))
+	for path, nodes := range nodesByFile {
+		if path != "" {
+			reparsedFiles[path] = struct{}{}
+		}
+		for _, n := range nodes {
+			if n != nil && n.FilePath != "" {
+				reparsedFiles[n.FilePath] = struct{}{}
+			}
+		}
+	}
+	for _, p := range r.priorCSharpPartials {
+		if p.FilePath != "" {
+			reparsedFiles[p.FilePath] = struct{}{}
+		}
+	}
 	groups := r.collectCSharpPartialGroupsByKeys(keys)
 	return r.mergeCSharpPartialGroups(groups, r.priorCSharpPartials, reparsedFiles)
+}
+
+func (r *Resolver) csharpPartialInScope(n *graph.Node) bool {
+	if len(r.scope) == 0 || n == nil {
+		return true
+	}
+	prefix := n.RepoPrefix
+	if prefix == "" {
+		prefix = graph.RepoPrefixOfID(n.ID)
+	}
+	if prefix == "" {
+		return true
+	}
+	_, ok := r.scope[prefix]
+	return ok
 }
 
 func (r *Resolver) collectCSharpPartialGroupsByKeys(keys map[csharpTypeKey]bool) map[csharpTypeKey][]*graph.Node {
@@ -289,19 +325,18 @@ func csharpTypeKeyOf(n *graph.Node) (csharpTypeKey, bool) {
 	return csharpTypeKey{n.RepoPrefix, identity, n.Name}, identity != ""
 }
 
+// partialSavedEdge stores only the fields a later save needs to rebuild a
+// fragment's outgoing row. Edge Meta stays out: encoding/json would turn ints
+// into float64 and string slices into []any, and the restored row would never
+// compare equal to the live one.
 type partialSavedEdge struct {
-	To              string         `json:"to"`
-	RawName         string         `json:"raw,omitempty"`
-	Kind            graph.EdgeKind `json:"kind"`
-	FilePath        string         `json:"file_path,omitempty"`
-	Line            int            `json:"line,omitempty"`
-	Confidence      float64        `json:"confidence,omitempty"`
-	ConfidenceLabel string         `json:"confidence_label,omitempty"`
-	Origin          string         `json:"origin,omitempty"`
-	Tier            string         `json:"tier,omitempty"`
-	CrossRepo       bool           `json:"cross_repo,omitempty"`
-	Alias           string         `json:"alias,omitempty"`
-	Meta            map[string]any `json:"meta,omitempty"`
+	To       string         `json:"to"`
+	RawName  string         `json:"raw,omitempty"`
+	Kind     graph.EdgeKind `json:"kind"`
+	FilePath string         `json:"file_path,omitempty"`
+	Line     int            `json:"line,omitempty"`
+	Origin   string         `json:"origin,omitempty"`
+	Tier     string         `json:"tier,omitempty"`
 }
 
 func partialEdgeRawName(e *graph.Edge) string {
@@ -337,23 +372,14 @@ func encodePartialOutEdges(edges []*graph.Edge) string {
 		if e == nil || isMethodSetGuess(e) {
 			continue
 		}
-		var meta map[string]any
-		if len(e.Meta) > 0 {
-			meta = maps.Clone(e.Meta)
-		}
 		saved = append(saved, partialSavedEdge{
-			To:              e.To,
-			RawName:         partialEdgeRawName(e),
-			Kind:            e.Kind,
-			FilePath:        e.FilePath,
-			Line:            e.Line,
-			Confidence:      e.Confidence,
-			ConfidenceLabel: e.ConfidenceLabel,
-			Origin:          e.Origin,
-			Tier:            e.Tier,
-			CrossRepo:       e.CrossRepo,
-			Alias:           e.Alias,
-			Meta:            meta,
+			To:       e.To,
+			RawName:  partialEdgeRawName(e),
+			Kind:     e.Kind,
+			FilePath: e.FilePath,
+			Line:     e.Line,
+			Origin:   e.Origin,
+			Tier:     e.Tier,
 		})
 	}
 	if len(saved) == 0 {
@@ -383,23 +409,14 @@ func (se partialSavedEdge) toEdge(from, defaultFile string) *graph.Edge {
 	if fp == "" {
 		fp = defaultFile
 	}
-	var meta map[string]any
-	if len(se.Meta) > 0 {
-		meta = maps.Clone(se.Meta)
-	}
 	return &graph.Edge{
-		From:            from,
-		To:              se.To,
-		Kind:            se.Kind,
-		FilePath:        fp,
-		Line:            se.Line,
-		Confidence:      se.Confidence,
-		ConfidenceLabel: se.ConfidenceLabel,
-		Origin:          se.Origin,
-		Tier:            se.Tier,
-		CrossRepo:       se.CrossRepo,
-		Alias:           se.Alias,
-		Meta:            meta,
+		From:     from,
+		To:       se.To,
+		Kind:     se.Kind,
+		FilePath: fp,
+		Line:     se.Line,
+		Origin:   se.Origin,
+		Tier:     se.Tier,
 	}
 }
 
@@ -412,25 +429,56 @@ func partialOutEdgeEqual(a, b *graph.Edge) bool {
 		a.Kind == b.Kind &&
 		a.FilePath == b.FilePath &&
 		a.Line == b.Line &&
-		a.Confidence == b.Confidence &&
-		a.ConfidenceLabel == b.ConfidenceLabel &&
 		a.Origin == b.Origin &&
-		a.Tier == b.Tier &&
-		a.CrossRepo == b.CrossRepo &&
-		a.Alias == b.Alias &&
-		maps.Equal(a.Meta, b.Meta)
+		a.Tier == b.Tier
 }
 
-func (r *Resolver) validateRestoredPartialEdge(e *graph.Edge, rawName string) {
+func (r *Resolver) validateRestoredPartialEdges(edges []*graph.Edge, rawNames []string) {
+	if len(edges) == 0 {
+		return
+	}
+	idSet := make(map[string]struct{})
+	for _, e := range edges {
+		if e == nil || e.To == "" || graph.IsUnresolvedTarget(e.To) || graph.IsStub(e.To) ||
+			strings.HasPrefix(e.To, "dep::") || strings.HasPrefix(e.To, "external::") {
+			continue
+		}
+		idSet[e.To] = struct{}{}
+	}
+	var nodes map[string]*graph.Node
+	if len(idSet) > 0 {
+		ids := make([]string, 0, len(idSet))
+		for id := range idSet {
+			ids = append(ids, id)
+		}
+		nodes = r.graph.GetNodesByIDs(ids)
+	}
+	for i, e := range edges {
+		raw := ""
+		if i < len(rawNames) {
+			raw = rawNames[i]
+		}
+		r.validateRestoredPartialEdge(e, raw, nodes)
+	}
+}
+
+func (r *Resolver) validateRestoredPartialEdge(e *graph.Edge, rawName string, nodes map[string]*graph.Node) {
 	if e == nil {
 		return
 	}
 	if rawName == "" {
 		rawName = partialEdgeRawName(e)
 	}
+	missing := false
 	if !graph.IsUnresolvedTarget(e.To) && !graph.IsStub(e.To) &&
-		!strings.HasPrefix(e.To, "dep::") && !strings.HasPrefix(e.To, "external::") &&
-		r.graph.GetNode(e.To) == nil {
+		!strings.HasPrefix(e.To, "dep::") && !strings.HasPrefix(e.To, "external::") {
+		if nodes != nil {
+			missing = nodes[e.To] == nil
+		} else {
+			missing = r.graph.GetNode(e.To) == nil
+		}
+	}
+	if missing {
 		if rawName != "" {
 			e.To = graph.UnresolvedMarker + rawName
 		}
@@ -553,7 +601,32 @@ func (r *Resolver) mergeCSharpPartialGroups(
 		existingOwners = r.graph.GetNodesByIDs(missingOwnerIDs)
 	}
 	allIDs := sortedIDSet(allIDSet)
-	inByNode := r.graph.GetInEdgesByNodeIDs(allIDs)
+	// Incoming rows are needed to retarget a non-canonical part, and to move
+	// a former canonical node's member links when that node is outside the
+	// group. The current canonical node does not need its incoming rows.
+	inIDSet := make(map[string]struct{})
+	for _, k := range keys {
+		frags := groups[k]
+		group := make(map[string]struct{}, len(frags))
+		for _, n := range frags {
+			group[n.ID] = struct{}{}
+		}
+		if len(frags) >= 2 {
+			for _, n := range frags[1:] {
+				inIDSet[n.ID] = struct{}{}
+			}
+		}
+		for _, n := range frags {
+			owner, _ := n.Meta[metaPartialMergedInto].(string)
+			if owner == "" {
+				continue
+			}
+			if _, inside := group[owner]; !inside {
+				inIDSet[owner] = struct{}{}
+			}
+		}
+	}
+	inByNode := r.graph.GetInEdgesByNodeIDs(sortedIDSet(inIDSet))
 	outByNode := r.graph.GetOutEdgesByNodeIDs(allIDs)
 
 	var batch []graph.EdgeReindex
@@ -610,7 +683,6 @@ func (r *Resolver) mergeCSharpPartialGroups(
 			for _, le := range liveForFile {
 				c := clonePartialEdge(le)
 				c.From = n.ID
-				r.validateRestoredPartialEdge(c, partialEdgeRawName(le))
 				own = append(own, c)
 			}
 			return own
@@ -618,6 +690,8 @@ func (r *Resolver) mergeCSharpPartialGroups(
 
 		usedLive := make([]bool, len(liveForFile))
 		own := make([]*graph.Edge, 0, len(saved))
+		var restored []*graph.Edge
+		var restoredNames []string
 		for _, se := range saved {
 			var picked *graph.Edge
 			for i, le := range liveForFile {
@@ -629,12 +703,14 @@ func (r *Resolver) mergeCSharpPartialGroups(
 			}
 			if picked == nil {
 				picked = se.toEdge(n.ID, n.FilePath)
+				restored = append(restored, picked)
+				restoredNames = append(restoredNames, se.RawName)
 			} else {
 				picked.From = n.ID
 			}
-			r.validateRestoredPartialEdge(picked, se.RawName)
 			own = append(own, picked)
 		}
+		r.validateRestoredPartialEdges(restored, restoredNames)
 		return own
 	}
 
@@ -767,7 +843,19 @@ func (r *Resolver) mergeCSharpPartialGroups(
 			detachFromFormerOwner(canonical, oldOwner, canonical.ID, groupSet)
 		}
 
-		membershipChanged := canonical.Meta["partial"] != true
+		// The freshly parsed canonical node never carries partial=true, so
+		// membership comes from the snapshot taken before the save.
+		wasCanonical := false
+		for _, ownerID := range priorOwnerByKey[k] {
+			if ownerID == canonical.ID {
+				wasCanonical = true
+				break
+			}
+		}
+		if len(prior) == 0 {
+			wasCanonical = canonical.Meta["partial"] == true
+		}
+		membershipChanged := !wasCanonical
 		for _, memberID := range priorMembersByKey[k] {
 			if _, stillPresent := groupSet[memberID]; !stillPresent {
 				membershipChanged = true
@@ -848,9 +936,11 @@ func (r *Resolver) mergeCSharpPartialGroups(
 		}
 		newParents := make(map[string]struct{})
 		collectConcreteOverrideParents(newParents, desiredOut)
+		groupLost := 0
 		for parentID := range oldParents {
 			if _, kept := newParents[parentID]; !kept {
 				lostParents = append(lostParents, guessedPair{typeID: canonical.ID, ifaceID: parentID})
+				groupLost++
 			}
 		}
 
@@ -887,7 +977,7 @@ func (r *Resolver) mergeCSharpPartialGroups(
 				}
 			}
 		}
-		if membershipChanged || outTargetsChanged || len(lostParents) > 0 {
+		if membershipChanged || outTargetsChanged || groupLost > 0 {
 			affectedTypeSet[canonical.ID] = struct{}{}
 		}
 		merged++

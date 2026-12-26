@@ -362,7 +362,11 @@ type reparsePendingEnrichmentBatch struct {
 	reboundCSharpParent bool
 	priorParentBindings map[string]resolver.PriorParentBinding
 	priorCSharpPartials []resolver.PriorCSharpPartial
-	resolution          resolutionCompletion
+	// rebindPartialNames are canonical partial names whose incoming references
+	// must be rebound after a deferred catch-up. The deletion path reconciles
+	// immediately, but the name pass waits until the catch-up resolves.
+	rebindPartialNames []string
+	resolution         resolutionCompletion
 	// resolutionFenced records that this mutation already cleared the stored
 	// alias digest (resolution_inputs.go ensureResolutionFenced), so later
 	// binding writers of the same mutation need not fence again.

@@ -426,7 +426,7 @@ func derivedPlanForDelta(prior, fresh derivedFingerprints, semanticChanged bool,
 		for _, node := range nodes {
 			if node != nil && isTypeFrontierNodeKind(node.Kind) {
 				plan.TypeIDs = append(plan.TypeIDs, node.ID)
-				if owner := resolver.PartialParentOwner(node); owner != "" {
+				if owner := resolver.PartialParentOwner(node); owner != "" && owner != node.ID {
 					plan.TypeIDs = append(plan.TypeIDs, owner)
 				}
 			}

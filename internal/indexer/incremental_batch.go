@@ -1242,12 +1242,40 @@ func structuralPriorIDs(stages []*incrementalBatchStage) map[string]struct{} {
 	return ids
 }
 
+func csharpPartialNode(n *graph.Node) bool {
+	if n == nil || n.Kind != graph.KindType || n.Language != "csharp" || n.Meta == nil {
+		return false
+	}
+	if resolver.PartialParentOwner(n) != "" {
+		return true
+	}
+	identity, _ := n.Meta[graph.MetaPartialIdentity].(string)
+	return identity != ""
+}
+
+func stageHasCSharpPartial(stage *incrementalBatchStage) bool {
+	if stage == nil {
+		return false
+	}
+	for _, n := range stage.priorNodes {
+		if csharpPartialNode(n) {
+			return true
+		}
+	}
+	return false
+}
+
 func metadataStageIndependent(
 	stage *incrementalBatchStage,
 	outByNode map[string][]*graph.Edge,
 	evicted map[string]struct{},
 	incoming ...map[string][]*graph.Edge,
 ) bool {
+	// Nothing in the batch was structurally replaced, so a metadata-only
+	// file cannot depend on an eviction.
+	if len(evicted) == 0 {
+		return true
+	}
 	// A preserved raw edge vector may contain pseudo-source IDs absent from
 	// priorNodes. The captured incoming adjacency still sees its dependency on
 	// a structurally replaced sibling; exact recording ownership must block it.
@@ -1281,11 +1309,17 @@ func metadataStageIndependent(
 			if _, dependency := evicted[edge.To]; dependency {
 				return false
 			}
-			if edge.FilePath != "" && edge.FilePath != stage.graphPath {
+			// A merged C# partial keeps another part's outgoing row on the
+			// canonical node. Other languages do not park a sibling file's
+			// rows on this node, so the file check stays partial-only.
+			if stageHasCSharpPartial(stage) && edge.FilePath != "" && edge.FilePath != stage.graphPath {
 				if _, dependency := evicted[edge.FilePath]; dependency {
 					return false
 				}
 			}
+		}
+		if !stageHasCSharpPartial(stage) {
+			continue
 		}
 		for _, byNode := range incoming {
 			for _, edge := range byNode[node.ID] {
@@ -1361,7 +1395,7 @@ func captureIncrementalStateFromView(
 			continue
 		}
 		for _, edge := range outByNode[node.ID] {
-			if edge == nil || edge.To == "" || (edge.FilePath != "" && node.FilePath != "" && edge.FilePath != node.FilePath) {
+			if edge == nil || edge.To == "" || canonicalPartialForeignEdge(node, edge) {
 				continue
 			}
 			if graph.IsUnresolvedTarget(edge.To) {
@@ -3788,15 +3822,24 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 			idx.indexSharedAnnotations(stages)
 		}
 		if len(deletedPartials) > 0 && idx.resolver != nil {
-			affected, rebindNames := idx.resolver.ReconcileCSharpPartialTypes(deletedPartials)
+			affected, rebindNames, reconcileErr := idx.resolver.ReconcileCSharpPartialTypes(deletedPartials)
+			if reconcileErr != nil && idx.bindingWriteErr == nil {
+				idx.bindingWriteErr = reconcileErr
+			}
 			if len(affected) > 0 && plan != nil {
 				plan.TypeIDs = appendUniqueSorted(plan.TypeIDs, affected...)
 				plan.Flags |= DerivedInvalidatesDeclarations
 				plan.CSharpHierarchyChanged = true
 				plan.HierarchyUnchanged = nil
 			}
-			if len(rebindNames) > 0 && (markerBatch == nil || !markerBatch.deferResolverCatchup) {
-				markerBatch.recordResolveStats(idx.resolver.ResolveIncomingForNames(rebindNames, []string{idx.repoPrefix}))
+			if len(rebindNames) > 0 {
+				if markerBatch != nil && markerBatch.deferResolverCatchup {
+					markerBatch.rebindPartialNames = appendUniqueSorted(markerBatch.rebindPartialNames, rebindNames...)
+				} else if markerBatch != nil {
+					markerBatch.recordResolveStats(idx.resolver.ResolveIncomingForNames(rebindNames, []string{idx.repoPrefix}))
+				} else {
+					idx.resolver.ResolveIncomingForNames(rebindNames, []string{idx.repoPrefix})
+				}
 			}
 		}
 		parked = append(parked, idx.parkModuleDependents(deletionJSModuleDeltas(graphPaths), markerBatch.priorJSForwardersOf(), markerBatch)...)

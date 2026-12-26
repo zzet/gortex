@@ -228,6 +228,11 @@ type ResolveStats struct {
 	// reduction is visible. Zero (omitted) on the unscoped whole-graph path.
 	PendingBefore int `json:"pending_before,omitempty"`
 	PendingAfter  int `json:"pending_after,omitempty"`
+	// AttributionSkipped is set when ResolveAllContext returned before the
+	// attribution tail, including the C# partial merge. A full pass can also
+	// run with zero pending edges and still attribute, so callers must not
+	// treat PendingBefore == 0 as "the merge was skipped".
+	AttributionSkipped bool `json:"-"`
 	// IncomingAdmission* carry the bounded incoming-stub admission's
 	// completeness fact for this pass (graph.IncomingSourceAdmission). A file
 	// defining a common name parks unbound references from the whole corpus on
@@ -2026,7 +2031,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 		return &ResolveStats{PendingBefore: pendingBefore, PendingAfter: pendingAfter}, pendingErr
 	}
 	if len(pending) == 0 && streamDone && !r.hasDeferredLSPRetryForScope() && !r.hasPendingTailWorkForScopeLocked() {
-		return &ResolveStats{PendingBefore: pendingBefore, PendingAfter: pendingAfter}, nil
+		return &ResolveStats{PendingBefore: pendingBefore, PendingAfter: pendingAfter, AttributionSkipped: true}, nil
 	}
 
 	passIndexes := newResolveAllPassIndexes(r)

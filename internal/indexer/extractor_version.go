@@ -41,7 +41,7 @@ var extractorVersions = map[string]int{
 	//   "go": 2,
 	"c":          4,  // member calls through structs declared in a header or named by a typedef are function-pointer calls (was: generated parser projection covers all strictly detected table sizes); never below generatedParserProjectionPolicyVersion
 	"php":        6,  // `new Foo` records the full name of the class it constructs, so its constructor call no longer ends at a class of the same name in another namespace (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: framework edges and attribute args are emitted in a stable order; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept; class/interface inheritance now emits typed structural edges))
-	"csharp":     29, // `partial` types carry their namespace, enclosing types and arity, so only parts of one type merge; nested types carry the name of the type around them (was: member-access receivers that name the enclosing type's own field, property or primary-constructor parameter carry its type; HTTP consumers record host/external metadata and skip unresolved dynamic root calls; body-less interface members carry "bodyless", so the dead-code report tells them from default implementations; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
+	"csharp":     30, // partial fragments store their own outgoing rows, because an older index dropped a duplicate parent row and cannot rebuild it from the merged node (was: `partial` types carry their namespace, enclosing types and arity, so only parts of one type merge; nested types carry the name of the type around them)
 	"rust":       14, // re-resolve Rust calls without the workspace name-only fallback
 	"vbnet":      2,  // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
 	"scala":      4,  // tree-sitter-scala v0.26.15 parses `val a, List(b) = …` as one val_definition instead of an ERROR (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls; explicitly instantiated generic calls emit call edges)
@@ -101,7 +101,7 @@ var extractorVersions = map[string]int{
 // current output. Record the language's new version here in the same change
 // that raises it in extractorVersions.
 var extractorRestateVersions = map[string]int{
-	"csharp": 29, // drop stored merges of types that are not parts of one `partial` type
+	"csharp": 30, // re-read partial fragments so each part records the outgoing rows an older merge collapsed
 	"go":     18, // re-derive Go calls with package-clause evidence so foo and foo_test stay separate (was: drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again)
 	"rust":   14, // drop previously stored calls to unrelated same-named methods
 }

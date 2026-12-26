@@ -2144,7 +2144,7 @@ func (mi *MultiIndexer) runMasterResolveHookedContext(ctx context.Context, scope
 	}
 	mt := time.Now()
 	stats, err := master.ResolveAllContext(ctx)
-	if err == nil && stats != nil && stats.PendingBefore == 0 && ctx.Err() == nil {
+	if err == nil && stats != nil && stats.AttributionSkipped && ctx.Err() == nil {
 		err = master.MergeCSharpPartialTypes()
 	}
 	if (err == nil || errors.Is(err, resolver.ErrReindexWriteRefused)) && ctx.Err() == nil {
