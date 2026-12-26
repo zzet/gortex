@@ -171,26 +171,26 @@ func linkedByMemory(e *graph.Edge, stashed, former bool) bool {
 		!graph.HasRestubProvenance(e) && len(graph.FormerTargets(e)) == 0
 }
 
-// remembersAnotherMethod reports whether a Go call was linked to the method of another
+// remembersAnotherMethod reports whether a Go or C# call was linked to the method of another
 // type in another directory than target until a save took that away: then target is not
 // the method that the call means, although it is the only one of the name or its type has
-// the same one. It is if the old type is only another name for that one now or embeds it,
-// or if it is gone, because it has moved. But where the caller names it with its package,
-// it has not: its file may just be half written.
+// the same one. It is if the old type is only another name for that one now, embeds it or
+// inherits from it, or if it is gone, because it has moved. But where the caller names it
+// with its package, it has not: its file may just be half written.
 func (r *Resolver) remembersAnotherMethod(e *graph.Edge, target *graph.Node) bool {
-	if target == nil || target.Language != "go" {
+	if target == nil || target.Language != "go" && target.Language != "csharp" {
 		return false
 	}
 	of, dir := nodeReceiverType(target), path.Dir(target.FilePath)
 	return slices.ContainsFunc(graph.FormerTargets(e), func(link graph.FormerTarget) bool {
-		owner, method := strings.CutSuffix(link.ID, "."+target.Name)
+		owner, method := strings.CutSuffix(idWithoutLine(link.ID), "."+target.Name)
 		file, name, found := strings.Cut(owner, "::")
 		if !found || !method || path.Dir(file) == dir {
 			return false
 		}
 		if slices.ContainsFunc(r.graph.GetOutEdges(owner), func(up *graph.Edge) bool {
 			return up.Kind == graph.EdgeComposes && strings.HasSuffix(up.To, "::"+of)
-		}) {
+		}) || r.inheritedMethod(e, name, []*graph.Node{target}) != nil {
 			return false
 		}
 		if old := r.cachedGetNode(owner); old != nil || name != of {
