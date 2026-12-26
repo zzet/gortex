@@ -146,6 +146,9 @@ func (b rustReceiverBindings) lookup(site *sitter.Node, name string) (typ, chain
 }
 
 func (b rustReceiverBindings) selector(c rustDeferredCall) map[string]any {
+	if c.macroReceiverType != "" {
+		return map[string]any{"receiver_type": c.macroReceiverType}
+	}
 	chain, site := c.receiverChain, c.site
 	var typ string
 	if chain == "" {

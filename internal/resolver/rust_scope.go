@@ -324,9 +324,10 @@ type rustScopeIndex struct {
 	methodsByOwner map[rustOwnerKey][]*graph.Node
 	// A glob needs a declaration, not just an impl with a matching name.
 	globTypes map[rustScopedOwner]string // declaration visibility; empty blocks the name
-	// Manifest lookups are needed only for a named library path.
-	getNode   func(string) *graph.Node
-	libraries rustLibraryNames
+	// Lazy lookups for named libraries and crate:: paths outside src/.
+	store         graph.Store
+	libraries     rustLibraryNames
+	moduleParents map[string]*graph.Node
 	// traitTargets resolves a bound path relative to its caller to a concrete
 	// trait node. traitMethodsByID keeps direct and inherited methods attached
 	// to that concrete identity so same-named traits in different modules do
@@ -386,7 +387,7 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 	extendsResolved := resolveRustTraitExtendsWithIndex(g, traitTargets, typeAliases)
 	idx := &rustScopeIndex{
 		methodsByOwner:    map[rustOwnerKey][]*graph.Node{},
-		getNode:           g.GetNode,
+		store:             g,
 		traitTargets:      traitTargets,
 		traitMethodsByID:  map[string][]*graph.Node{},
 		typeAliases:       typeAliases,
@@ -750,6 +751,16 @@ func (idx *rustScopeIndex) ownerPath(caller *graph.Node, owner string) (string, 
 		return owner, false, true
 	}
 	head, tail, qualified := strings.Cut(owner, "::")
+	if scope := rustNodeImportScope(caller); scope.inline != "" {
+		if use, found := aliases.inlineUses[rustScopedOwner{scope, head}]; found {
+			return joinRustUsePath(use.source, tail), true, !use.ambiguous
+		}
+		// A file-root import is not inherited by a child module. Only
+		// a direct, unshadowed super glob can bring it into scope.
+		if strings.Contains(scope.inline, "::") || idx.globPrefix(caller, head) != "super" {
+			return owner, false, true
+		}
+	}
 	if !qualified {
 		if path, aliased, ok := aliases.resolve(caller, owner); aliased || !ok {
 			return path, aliased, ok
@@ -777,7 +788,7 @@ func (idx *rustScopeIndex) ownerMethod(caller *graph.Node, owner, name string) (
 // Compare the entire module path; a single matching directory is not proof.
 func (idx *rustScopeIndex) matchesLibrary(n *graph.Node, root, module, prefix string) bool {
 	lib, rest, _ := strings.Cut(prefix, "::")
-	if module != rest || n.Meta["visibility"] != "public" || idx.getNode == nil || rustNamedTypeInBinary(root, n.FilePath) {
+	if module != rest || n.Meta["visibility"] != "public" || idx.store == nil || rustNamedTypeInBinary(root, n.FilePath) {
 		return false
 	}
 	if idx.libraries == nil {
@@ -787,7 +798,7 @@ func (idx *rustScopeIndex) matchesLibrary(n *graph.Node, root, module, prefix st
 	if root != "" {
 		manifest = root + "/Cargo.toml"
 	}
-	name, _ := idx.libraries.lookup(idx.getNode, graph.NodePlacement{RepoPrefix: n.RepoPrefix, FilePath: manifest})
+	name, _ := idx.libraries.lookup(idx.store.GetNode, graph.NodePlacement{RepoPrefix: n.RepoPrefix, FilePath: manifest})
 	return name != "" && name == lib
 }
 
@@ -843,11 +854,17 @@ func (idx *rustScopeIndex) uniqueMethod(caller *graph.Node, path, name, trait st
 		}
 	}
 	module := scope
-	library := ""
+	var library, declaredRoot string
 	if qualified {
 		head, tail, _ := strings.Cut(prefix, "::")
 		switch head {
 		case "crate":
+			if crate == "" && !strings.HasPrefix(caller.FilePath, "src/") && idx.store != nil {
+				declaredRoot, scope = idx.declaredModule(caller)
+				if declaredRoot == "" {
+					return nil
+				}
+			}
 			module = tail
 		case "self":
 			module = joinRustUsePath(scope, tail)
@@ -878,25 +895,33 @@ func (idx *rustScopeIndex) uniqueMethod(caller *graph.Node, path, name, trait st
 		if n.Name != name {
 			continue
 		}
-		targetCrate, targetModule := rustFactoryModule(n)
-		_, targetTest := rustIntegrationTestRoot(n.FilePath)
-		local := crate == targetCrate && (n.FilePath == caller.FilePath || !integration && !targetTest &&
-			!rustNamedTypeInBinary(crate, caller.FilePath) && !rustNamedTypeInBinary(targetCrate, n.FilePath))
-		if qualified || crate != "" || strings.HasPrefix(caller.FilePath, "src/") {
-			local = local && module == targetModule
+		if declaredRoot != "" {
+			root, targetModule := idx.declaredModule(n)
+			if root != declaredRoot || targetModule != module {
+				continue
+			}
+		} else {
+			targetCrate, targetModule := rustFactoryModule(n)
+			_, targetTest := rustIntegrationTestRoot(n.FilePath)
+			local := crate == targetCrate && (n.FilePath == caller.FilePath || !integration && !targetTest &&
+				!rustNamedTypeInBinary(crate, caller.FilePath) && !rustNamedTypeInBinary(targetCrate, n.FilePath))
+			if qualified || crate != "" || strings.HasPrefix(caller.FilePath, "src/") {
+				local = local && module == targetModule
+			}
+			if !local && (library == "" || !idx.matchesLibrary(n, targetCrate, targetModule, library)) {
+				continue
+			}
 		}
-		if !local && (library == "" || !idx.matchesLibrary(n, targetCrate, targetModule, library)) {
-			continue
-		}
+		var visibility string
 		if glob != "" {
-			visibility := idx.globTypes[rustScopedOwner{rustNodeImportScope(n), owner}]
+			visibility = idx.globTypes[rustScopedOwner{rustNodeImportScope(n), owner}]
 			if visibility == "" || glob == "super" && n.FilePath != caller.FilePath {
 				continue
 			}
-			if (visibility == "private" || n.Meta["visibility"] == "private") &&
-				module != "" && module != scope && !strings.HasPrefix(scope, module+"::") {
-				continue
-			}
+		}
+		if (glob != "" || declaredRoot != "") && (visibility == "private" || n.Meta["visibility"] == "private") &&
+			module != "" && module != scope && !strings.HasPrefix(scope, module+"::") {
+			continue
 		}
 		if trait != "" && !idx.implementsTrait(caller, n, trait) {
 			continue

@@ -147,7 +147,8 @@ type rustDeferredCall struct {
 	// ("" for an ordinary call_expression). Recovered sites are token
 	// matches rather than parsed expressions, so consumers that want
 	// only grammar-certain edges can filter on it.
-	viaMacro string
+	viaMacro          string
+	macroReceiverType string // explicit parameter type of a closure inside a token tree
 	// isMacro marks the site as a macro invocation rather than a
 	// function call, so it can bind to a `macro_rules!` node.
 	isMacro bool
@@ -289,18 +290,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				}
 				calls = append(calls, c)
 			}
-			for _, mc := range scanRustMacroCalls(inv.Node, src) {
-				calls = append(calls, rustDeferredCall{
-					site:       inv.Node,
-					name:       mc.name,
-					receiver:   mc.receiver,
-					path:       mc.path,
-					line:       mc.line,
-					isSelector: mc.isSelector,
-					viaMacro:   mc.macroName,
-					isMacro:    mc.isMacro,
-				})
-			}
+			scanRustMacroCalls(inv.Node, src, &calls)
 
 		case m.Captures["lvar.def"] != nil:
 			d := rustDeferredLet{
