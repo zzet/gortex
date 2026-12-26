@@ -72,6 +72,7 @@ var extractorVersions = map[string]int{
 	"svelte":     7,  // an apostrophe in the markup text no longer hides the template calls after it (was: embedded scripts: a top-level declaration keeps its plain ID and is kept beside a nested function of the same name (was: embedded scripts: a named class expression is a type with its own methods and parent, and the methods of a class expression no longer belong to the class around it (was: embedded TypeScript: a bare `@name` decorator is a call to it; embedded TypeScript parameter evidence and optionality)))
 	"astro":      7,  // an apostrophe in the markup text no longer hides the template calls after it (was: embedded scripts: a top-level declaration keeps its plain ID and is kept beside a nested function of the same name (was: embedded scripts: a named class expression is a type with its own methods and parent, and the methods of a class expression no longer belong to the class around it (was: embedded TypeScript: a bare `@name` decorator is a call to it; embedded TypeScript parameter evidence and optionality)))
 	"html":       3,  // embedded scripts: a top-level declaration keeps its plain ID and is kept beside a nested function of the same name
+	"helm":       2,  // an include after an inner `{{ end }}` is called by the define around it, and actions quoted in a comment are not calls (was: unversioned, the implicit baseline 1)
 	"markdown":   4,  // link syntax inside a code span is literal and emits no edge; a link around an image keeps its own target, so badge links reach the page they point to (was: relative path links are marked so the resolver binds them to the linked file)
 	"orgmode":    2,  // an explicit relative file: link is marked so the resolver binds it to the linked file (was: unversioned, the implicit baseline 1)
 	// Config files: node metadata (signatures, search signatures) now has
@@ -137,6 +138,7 @@ var extractorSaltExtLang = map[string]string{
 	".astro":  "astro",
 	".html":   "html",
 	".htm":    "html",
+	".tpl":    "helm",
 	".java":   "java",
 	".rb":     "ruby",
 	".thrift": "thrift",
