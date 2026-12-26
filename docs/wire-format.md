@@ -272,8 +272,6 @@ inbound call can be decided by combining that scope with the request's
 `repo` parameter. All three shapes are first-class GCX1 sections and
 must round-trip byte-identically across `gcx-go` and `gcx-ts`.
 
-[adr2]: ../../adr/0002-workspace-aware-mcp-bind.md
-
 ### `tool_definitions`
 
 Section for the per-tool scope registry. Layout:
