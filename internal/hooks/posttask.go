@@ -423,13 +423,14 @@ func renderUnattributedFiles(attr attribution) string {
 type stopReport struct {
 	Body      string
 	Hunks     hunkReport
+	Checks    string
 	Contracts string
 	Footer    string
 }
 
 // text assembles the full briefing.
 func (r stopReport) text() string {
-	return r.Body + r.Hunks.text + r.Contracts + r.Footer
+	return r.Body + r.Hunks.text + r.Checks + r.Contracts + r.Footer
 }
 
 // riskNote qualifies the risk tier: detect_changes and explain_change_impact
@@ -525,6 +526,9 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 			"Untracked (never `git add`ed) files are invisible to this check entirely.\n\n")
 	}
 
+	report.Body = sb.String()
+	sb.Reset()
+
 	// Test targets — what covers the changed symbols.
 	if tests != "" {
 		sb.WriteString("### Tests Covering These Symbols\n\n")
@@ -564,7 +568,7 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 		sb.WriteString(flags)
 		sb.WriteString("\n")
 	}
-	report.Body = sb.String()
+	report.Checks = sb.String()
 
 	// Contract mismatches, in this session's files when they are known.
 	if contracts := renderContractMismatches(port, attr, changes.Repo); contracts != "" {

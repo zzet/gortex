@@ -112,7 +112,7 @@ func gateStopReport(sessionID string, report stopReport) string {
 	defer release()
 
 	prev := loadStopReportState(path)
-	next := stopReportState{BodyKey: linesKey(report.Body), ContractsKey: linesKey(report.Contracts)}
+	next := stopReportState{BodyKey: linesKey(report.Body, report.Checks), ContractsKey: linesKey(report.Contracts)}
 	// A missed hunk deadline isn't a change. Keep the last complete key so
 	// neither the timeout nor recovery repeats an otherwise identical report.
 	if report.Hunks.timedOut {
@@ -134,11 +134,13 @@ func gateStopReport(sessionID string, report stopReport) string {
 
 // linesKey digests text as a set of lines: blank lines are dropped and the
 // rest sorted, so a reordering is not a change. Empty text has an empty key.
-func linesKey(text string) string {
+func linesKey(parts ...string) string {
 	var lines []string
-	for _, line := range strings.Split(text, "\n") {
-		if line = strings.TrimSpace(line); line != "" {
-			lines = append(lines, line)
+	for _, part := range parts {
+		for line := range strings.SplitSeq(part, "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				lines = append(lines, line)
+			}
 		}
 	}
 	if len(lines) == 0 {

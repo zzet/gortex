@@ -124,7 +124,7 @@ func TestStopSessionHunksMixedLineAndNativePath(t *testing.T) {
 	_, linked := hunkCheckout(t, name, "base X\n")
 	path := filepath.Join(linked, name)
 	writeFixtureFile(t, path, after)
-	changes := changeSet{RepoRoot: linked, ChangedFiles: []string{name}, ChangedSymbols: []changedSymbol{{ID: name + "::Foo"}}}
+	changes := changeSet{RepoRoot: linked, ChangedFiles: []string{name, "other.go"}, ChangedSymbols: []changedSymbol{{ID: name + "::Foo"}}}
 	port := hunkServer(t, changes)
 	state := sessionState{WrittenPaths: []string{path}}
 	saveSessionState("native", state)
@@ -135,13 +135,37 @@ func TestStopSessionHunksMixedLineAndNativePath(t *testing.T) {
 		TransactionID: "one", Edits: []verifiedSplice{{Offset: 5, Removed: 1, Inserted: 1}}}}
 	saveSessionState("batch", state)
 	got := stopHook(t, port, "batch", linked)
-	if !strings.Contains(got, "mixed/unverified): L1") || !strings.Contains(got, "TestFoo") ||
+	files, checks, found := strings.Cut(got, "mixed/unverified): L1")
+	if !found || !strings.Contains(files, "other.go") || !strings.Contains(checks, "TestFoo") ||
 		strings.Contains(got, "Your edits this session") || strings.Contains(got, "verified session:") {
-		t.Errorf("file diagnostics misattributed a shared line: %s", got)
+		t.Errorf("expected a shared hunk between the file list and symbol checks: %s", got)
 	}
 	changes.ChangedSymbols = nil
 	if got := stopHook(t, hunkServer(t, changes), "native", linked); got != "" {
 		t.Errorf("native file without symbols should stay quiet: %s", got)
+	}
+}
+
+func TestStopSessionHunksSymlinkedParent(t *testing.T) {
+	const before, after = "before\n", "after\n"
+	_, linked := hunkCheckout(t, "file.txt", before)
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(filepath.Dir(linked), alias); err != nil {
+		t.Skipf("directory symlinks unavailable: %v", err)
+	}
+	root := filepath.Join(alias, filepath.Base(linked))
+	writeFixtureFile(t, filepath.Join(linked, "file.txt"), after)
+
+	// The committing server and detect_changes both name the checkout via
+	// the alias. Resolving only the stored path loses the dirty-file match.
+	input, proof, file := batchFixture(t, before, after)
+	input.CWD = root
+	file["path"] = filepath.Join(root, "file.txt")
+	proof["checkout_root"], proof["checkout_id"], proof["checkout_incarnation"] = root, "linked", "one"
+	recordFixture(t, input, proof)
+	port := hunkServer(t, changeSet{RepoRoot: root, ChangedFiles: []string{"file.txt"}})
+	if got := stopHook(t, port, input.SessionID, root); !strings.Contains(got, "verified session: L1") {
+		t.Errorf("verified edit disappeared under a symlinked parent: %s", got)
 	}
 }
 
