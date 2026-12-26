@@ -269,8 +269,7 @@ waitingForReady:
 		if err == nil {
 			deferred := mi.RunDeferredPassesAllResult(t.Context())
 			mi.ReconcileContractEdges()
-			mi.EndBatchContext(t.Context())
-			err = t.Context().Err()
+			err = mi.EndBatchContext(t.Context())
 			if err == nil {
 				t.Logf("ACTUAL_STARTUP_RESOLVE resolve_ok=true deferred=%+v end_batch_returned=true", deferred)
 				mi.CompleteStartupRelations()

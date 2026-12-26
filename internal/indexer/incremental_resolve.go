@@ -500,7 +500,7 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 			continue
 		}
 		for _, e := range byNode[n.ID] {
-			if e == nil || e.To == "" {
+			if e == nil || e.To == "" || canonicalPartialForeignEdge(n, e) {
 				continue
 			}
 			if graph.IsUnresolvedTarget(e.To) {
@@ -751,6 +751,18 @@ func (idx *Indexer) reresolveCSharpGlobalUsingDependents(changed []string, exclu
 	}
 	idx.observeIncrementalCatchup("resolve", resolveList)
 	batch.recordResolveStats(idx.resolver.ResolveFilesAndIncoming(resolveList))
+}
+
+// canonicalPartialForeignEdge reports an outgoing row that a C# partial merge
+// parked on the canonical type even though another file recorded it. Reusing
+// that row while saving the canonical file would copy the other part's link
+// onto this file's fresh edges. Other languages keep their existing reuse.
+func canonicalPartialForeignEdge(n *graph.Node, e *graph.Edge) bool {
+	if n == nil || e == nil || e.FilePath == "" || n.FilePath == "" || e.FilePath == n.FilePath {
+		return false
+	}
+	partial, _ := n.Meta["partial"].(bool)
+	return partial && n.Language == "csharp"
 }
 
 // reuseKeyClaimant reports a resolved edge whose target name claims its reuse
