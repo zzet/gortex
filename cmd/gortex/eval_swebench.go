@@ -29,15 +29,15 @@ func init() {
 	evalCmd.AddCommand(evalSwebenchCmd)
 }
 
-func runEvalSwebench(_ *cobra.Command, args []string) error {
-	script := evalSwebenchScript
-	python := evalSwebenchPython
+func parseEvalSwebenchArgs(args []string, defaultScript, defaultPython string) (script, python string, passthrough []string) {
+	script = defaultScript
+	python = defaultPython
 	// Consume gortex's own options here and keep everything else for the
 	// harness. Each option is dropped from the forwarded argv as it is
 	// consumed: re-deriving the passthrough from the original args on every
 	// match put an earlier `--script X` back on the forwarded argv whenever
 	// `--python Y` matched later.
-	passthrough := make([]string, 0, len(args))
+	passthrough = make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		name, inline, hasInline := strings.Cut(a, "=")
@@ -65,6 +65,11 @@ func runEvalSwebench(_ *cobra.Command, args []string) error {
 			passthrough = append(passthrough, a)
 		}
 	}
+	return script, python, passthrough
+}
+
+func runEvalSwebench(_ *cobra.Command, args []string) error {
+	script, python, passthrough := parseEvalSwebenchArgs(args, evalSwebenchScript, evalSwebenchPython)
 
 	if _, err := os.Stat(script); err != nil {
 		abs, _ := filepath.Abs(script)

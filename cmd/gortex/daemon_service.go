@@ -793,10 +793,12 @@ WantedBy=default.target
 // systemd splits ExecStart= on whitespace — an unquoted `/home/u/my
 // dir/gortex` is read as the command `/home/u/my` and the unit refuses to
 // start. `%` is escaped to `%%` (a specifier introducer across the whole
-// unit file, see systemd.unit(5)), so a directory like `/opt/100%d` survives
-// too.
+// unit file, see systemd.unit(5)) and `$` is escaped to `$$`
+// (environment-variable expansion in ExecStart=), so a directory like
+// `/opt/100%d/$app` survives too.
 func systemdExecArg(arg string) string {
 	arg = strings.ReplaceAll(arg, "%", "%%")
+	arg = strings.ReplaceAll(arg, "$", "$$")
 	if !strings.ContainsAny(arg, " \t\n\\\"'") {
 		return arg
 	}

@@ -43,7 +43,7 @@ repo. Requires a running daemon that tracks the repo.`,
 func init() {
 	memoryCmd.PersistentFlags().StringVar(&memoryIndex, "index", ".", "repository path the daemon must track")
 	memoryCmd.PersistentFlags().StringVar(&memoryIndex, "repo", ".", "alias for --index")
-	memoryCmd.PersistentFlags().StringVar(&memoryFormat, "format", "text", "output format: text|json")
+	memoryCmd.PersistentFlags().StringVar(&memoryFormat, "format", "json", "output format: json|text")
 
 	memoryCmd.AddCommand(memoryNoteCmd)
 	memoryCmd.AddCommand(memoryNotesCmd)
@@ -55,15 +55,15 @@ func init() {
 	rootCmd.AddCommand(memoryCmd)
 }
 
-// runMemoryTool calls the daemon tool and renders the result. With --format
-// json (or as the fallback for any shape) it pretty-prints the JSON; otherwise
-// it runs the supplied text renderer. A nil renderer falls through to JSON.
+// runMemoryTool calls the daemon tool and renders the result. JSON is the
+// default so callers reading these verbs keep the raw payload; pass --format
+// text to use the supplied text renderer. A nil renderer falls through to JSON.
 func runMemoryTool(cmd *cobra.Command, tool string, args map[string]any, text func(*cobra.Command, json.RawMessage) error) error {
 	raw, err := memoryDaemonTool(memoryIndex, tool, args)
 	if err != nil {
 		return err
 	}
-	if memoryFormat == "json" || text == nil {
+	if memoryFormat != "text" || text == nil {
 		return emitDaemonJSON(cmd, raw)
 	}
 	return text(cmd, raw)
