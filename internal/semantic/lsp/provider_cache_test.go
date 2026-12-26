@@ -1,11 +1,13 @@
 package lsp
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -19,11 +21,121 @@ type discardWriteCloser struct{}
 func (discardWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
 func (discardWriteCloser) Close() error                { return nil }
 
+func TestEnsureFileOpen_RefreshesDiagnosticsAfterDiskEdit(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "main.go")
+	require.NoError(t, os.WriteFile(path, []byte("package old\n"), 0o600))
+	server, addr := newFakeLSPSocketServer(t, "tcp")
+	p := passiveProvider(t, "tcp", addr, false)
+	defer p.Close()
+	require.NoError(t, p.EnsureClient(root))
+	require.NoError(t, p.EnsureFileOpen(root, "main.go"))
+
+	changes := make(chan json.RawMessage, 2)
+	server.mu.Lock()
+	conn := server.conn
+	server.onNotification = func(method string, params json.RawMessage) {
+		if method == "textDocument/didChange" {
+			changes <- params
+		}
+	}
+	server.mu.Unlock()
+	publish := func(version int, message string) {
+		t.Helper()
+		writeFramed(t, conn, jsonRPCNotification{
+			JSONRPC: "2.0", Method: "textDocument/publishDiagnostics",
+			Params: PublishDiagnosticsParams{
+				URI: pathToURI(path), Version: &version, Diagnostics: []Diagnostic{{Message: message}},
+			},
+		})
+		// The response follows the publish on the same stream.
+		require.NoError(t, callMethod(t, p, "textDocument/codeAction"))
+	}
+	publish(1, "old")
+	require.NoError(t, p.EnsureFileOpen(root, "main.go"))
+	before, ok := p.LastDiagnostics(path)
+	require.True(t, ok)
+	require.Len(t, before, 1)
+	require.Equal(t, "old", before[0].Message)
+	require.NoError(t, callMethod(t, p, "textDocument/codeAction"))
+	require.Empty(t, changes)
+
+	// A same-size edit must invalidate the old result even before the
+	// language server has finished analysing the new text.
+	require.NoError(t, os.WriteFile(path, []byte("package new\n"), 0o600))
+	require.NoError(t, p.EnsureFileOpen(root, "main.go"))
+	_, ok = p.LastDiagnostics(path)
+	require.False(t, ok, "returned diagnostics for the previous file contents")
+	publish(1, "late")
+	_, ok = p.LastDiagnostics(path)
+	require.False(t, ok, "a late version 1 publish replaced the current diagnostics")
+	require.Len(t, changes, 1)
+	var change DidChangeTextDocumentParams
+	require.NoError(t, json.Unmarshal(<-changes, &change))
+	require.Equal(t, VersionedTextDocumentIdentifier{URI: pathToURI(path), Version: 2}, change.TextDocument)
+	require.Equal(t, []TextDocumentContentChangeEvent{{Text: "package new\n"}}, change.ContentChanges)
+	publish(2, "new")
+	after, ok := p.LastDiagnostics(path)
+	require.True(t, ok)
+	require.Len(t, after, 1)
+	require.Equal(t, "new", after[0].Message)
+	require.Equal(t, "package new\n", string(p.Source(root, "main.go")))
+}
+
+func TestOpenDocument_ClosesIdleFile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n"), 0o600))
+		server := newFakeLSPServer()
+		p, cleanup := providerWithFakeServer(t, server, []string{"go"})
+		defer cleanup()
+		require.NoError(t, p.EnsureFileOpen(root, "main.go"))
+		time.Sleep(documentIdleTimeout / 2)
+		require.NoError(t, p.EnsureFileOpen(root, "main.go"))
+		time.Sleep(documentIdleTimeout / 2)
+		synctest.Wait()
+		require.Equal(t, []string{"textDocument/didOpen"}, server.notifications(), "an unchanged open renews the idle timeout")
+		time.Sleep(documentIdleTimeout / 2)
+		synctest.Wait()
+		require.Nil(t, p.Source(root, "main.go"), "idle document still holds the file contents")
+		require.NoError(t, p.EnsureFileOpen(root, "main.go"))
+		synctest.Wait()
+		require.Equal(t, []string{"textDocument/didOpen", "textDocument/didClose", "textDocument/didOpen"}, server.notifications())
+	})
+}
+
+func TestOpenDocument_KeepsDiagnosticWaiterUntilPublish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		path := filepath.Join(root, "main.go")
+		require.NoError(t, os.WriteFile(path, []byte("package main\n"), 0o600))
+		p, cleanup := providerWithFakeServer(t, newFakeLSPServer(), []string{"go"})
+		defer cleanup()
+		require.NoError(t, p.EnsureFileOpen(root, "main.go"))
+		require.NoError(t, p.PushSimulatedContent(path, "package changed\n"))
+		result := make(chan []Diagnostic, 1)
+		go func() { result <- p.WaitForDiagnostics(t.Context(), path, 2*documentIdleTimeout) }()
+		synctest.Wait()
+		time.Sleep(documentIdleTimeout)
+		synctest.Wait()
+		require.Equal(t, "package changed\n", string(p.Source(root, "main.go")))
+		oldVersion := 1
+		p.fanoutDiagnostics(path, &oldVersion, []Diagnostic{{Message: "stale"}})
+		p.fanoutDiagnostics(path, nil, []Diagnostic{{Message: "fresh"}})
+		require.Equal(t, []Diagnostic{{Message: "fresh"}}, <-result)
+		time.Sleep(documentIdleTimeout)
+		synctest.Wait()
+		require.Nil(t, p.Source(root, "main.go"))
+		_, ok := p.LastDiagnostics(path)
+		require.False(t, ok)
+	})
+}
+
 // TestOpenDocument_ConcurrentIsRaceFree reproduces the #714 crash shape:
 // concurrent tool requests (e.g. relations.callers → ConfirmSymbolRefs →
 // EnsureFileOpen) open overlapping file sets on one provider. On the
 // unfixed code the unguarded sourceCache writes are a fatal concurrent
-// map writes error under -race; with the docMu claim, every file is
+// map writes error under -race; with serialized opens, every file is
 // didOpen'd exactly once and the cache holds one entry per file.
 func TestOpenDocument_ConcurrentIsRaceFree(t *testing.T) {
 	const files = 12
@@ -89,8 +201,8 @@ func TestOpenDocument_FailedOpenLeavesNoClaim(t *testing.T) {
 	missing := filepath.Join(repoRoot, "gone.go")
 	require.Error(t, p.EnsureFileOpen(repoRoot, "gone.go"))
 
+	_, openClaimed := p.openDocs[missing]
 	p.docMu.RLock()
-	openClaimed := p.openDocs[missing]
 	cacheLen := len(p.sourceCache)
 	p.docMu.RUnlock()
 	assert.False(t, openClaimed, "a failed open must not leave the path claimed open")
@@ -112,7 +224,7 @@ func TestOpenDocument_FailedOpenLeavesNoClaim(t *testing.T) {
 func TestCloseDocument_DropsSourceCache(t *testing.T) {
 	const abs = "/work/main.go"
 	p := &Provider{
-		openDocs:    map[string]bool{abs: true},
+		openDocs:    map[string]time.Time{abs: time.Now()},
 		docVersions: map[string]int{abs: 1},
 		lastDiag:    map[string][]Diagnostic{},
 		sourceCache: map[string][]byte{abs: []byte("package main")},
@@ -125,7 +237,7 @@ func TestCloseDocument_DropsSourceCache(t *testing.T) {
 	if _, ok := p.sourceCache[abs]; ok {
 		t.Fatalf("sourceCache still holds %q after closeDocument", abs)
 	}
-	if p.openDocs[abs] {
+	if _, open := p.openDocs[abs]; open {
 		t.Fatalf("openDocs still marks %q open after closeDocument", abs)
 	}
 }
@@ -136,7 +248,7 @@ func TestCloseDocument_DropsSourceCache(t *testing.T) {
 // shutdown handshake.
 func TestResetForReconnect_ClearsSourceCache(t *testing.T) {
 	p := &Provider{
-		openDocs:    map[string]bool{"/a": true},
+		openDocs:    map[string]time.Time{"/a": time.Now()},
 		docVersions: map[string]int{"/a": 1},
 		lastDiag:    map[string][]Diagnostic{"/a": nil},
 		sourceCache: map[string][]byte{"/a": []byte("x"), "/b": []byte("y")},
