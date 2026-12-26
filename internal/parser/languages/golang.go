@@ -1137,6 +1137,15 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				edge.Meta = map[string]any{"recv_field": f}
 			}
 		}
+		// A receiver that is a type assertion (`w.(*file).Close()`) has no
+		// receiver type the resolver can read from its text. Stamp the asserted
+		// type so the incremental reuse key tells `w.(*file)` from `w.(*late)`.
+		if asserted := goAssertedReceiverType(c.callNode, src); asserted != "" {
+			if edge.Meta == nil {
+				edge.Meta = map[string]any{}
+			}
+			edge.Meta["go_asserted_type"] = asserted
+		}
 		if !stampRecvType(edge, callerID, c.receiver) && (strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(")) {
 			// Chain walk needs both the file-wide tenv and the
 			// enclosing function's parameter scope as one map. Compose
@@ -1479,6 +1488,28 @@ func goFuncBody(decl *sitter.Node) *sitter.Node {
 		}
 	}
 	return nil
+}
+
+// goAssertedReceiverType returns the type a method call's receiver asserts:
+// `w.(*file).Close()` gives "file" and `w.(pkg.T).M()` gives "pkg.T". It
+// returns "" when the call's receiver is not a type assertion.
+func goAssertedReceiverType(call *sitter.Node, src []byte) string {
+	if call == nil {
+		return ""
+	}
+	fn := call.ChildByFieldName("function")
+	if fn == nil || fn.Type() != "selector_expression" {
+		return ""
+	}
+	op := fn.ChildByFieldName("operand")
+	if op == nil || op.Type() != "type_assertion_expression" {
+		return ""
+	}
+	typ := op.ChildByFieldName("type")
+	if typ == nil {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(typ.Content(src)), "*"))
 }
 
 // ownReceiverField returns the single field name when a selector-call receiver
