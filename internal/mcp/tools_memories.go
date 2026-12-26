@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -125,7 +126,12 @@ func (s *Server) handleStoreMemory(ctx context.Context, req mcp.CallToolRequest)
 	kind := strings.TrimSpace(req.GetString("kind", ""))
 	source := strings.TrimSpace(req.GetString("source", ""))
 	importance := req.GetInt("importance", 0)
-	confidence := float32(req.GetFloat("confidence", 0))
+	rawConfidence := req.GetFloat("confidence", 0)
+	confidence := float32(rawConfidence)
+	confidenceSet := requestHasArg(req, "confidence")
+	if confidenceSet && (math.IsNaN(rawConfidence) || math.IsInf(rawConfidence, 0) || rawConfidence < 0 || rawConfidence > 1) {
+		return mcp.NewToolResultError("store_memory: confidence must be between 0 and 1"), nil
+	}
 	pinned := req.GetBool("pinned", false)
 	pinnedSet := requestHasArg(req, "pinned")
 	supersedes := splitCSV(req.GetString("supersedes", ""))
@@ -166,7 +172,7 @@ func (s *Server) handleStoreMemory(ctx context.Context, req mcp.CallToolRequest)
 		if importance != 0 {
 			patch.Importance = &importance
 		}
-		if confidence > 0 {
+		if confidenceSet {
 			patch.Confidence = &confidence
 		}
 		if tags != nil {
@@ -268,6 +274,12 @@ func (s *Server) handleStoreMemory(ctx context.Context, req mcp.CallToolRequest)
 	newID, err := store.Save(entry)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("save memory: %v", err)), nil
+	}
+	if confidenceSet && confidence == 0 {
+		zero := float32(0)
+		if _, err := store.Update(newID, MemoryPatch{Confidence: &zero}); err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("save memory confidence: %v", err)), nil
+		}
 	}
 	s.noteMemoryCreated(ctx, newID)
 

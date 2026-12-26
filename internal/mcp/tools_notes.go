@@ -106,11 +106,18 @@ func (s *Server) handleSaveNote(ctx context.Context, req mcp.CallToolRequest) (*
 			addLinks = append(addLinks, autoLinkBody(body, s.readerFor(ctx), sessionWorkspaceIDOrEmpty(s, ctx), defaultAutoLinkOptions())...)
 		}
 		addLinks = append(addLinks, links...)
+		var symbolPtr, filePathPtr *string
+		if requestHasArg(req, "symbol_id") {
+			symbolPtr = &symbolID
+		}
+		if requestHasArg(req, "file_path") {
+			filePathPtr = &filePath
+		}
 		if current, ok := s.notes.Get(id); ok && !s.sideStoreEntryWritable(ctx, current.WorkspaceID,
 			current.SessionID == SessionIDFromContext(ctx)) {
 			return mcp.NewToolResultError(fmt.Sprintf("update note: note %q not found", id)), nil
 		}
-		updated, err := s.notes.Update(id, bodyPtr, tags, pinnedPtr, addLinks)
+		updated, err := s.notes.Update(id, bodyPtr, tags, pinnedPtr, addLinks, symbolPtr, filePathPtr)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("update note: %v", err)), nil
 		}

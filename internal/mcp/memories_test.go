@@ -373,6 +373,69 @@ func TestHandleStoreMemory_Update(t *testing.T) {
 	assert.Equal(t, true, out2["pinned"])
 }
 
+func TestHandleStoreMemory_UpdateConfidenceZero(t *testing.T) {
+	s := newMemoryTestServer(t)
+	res := callMemHandler(t, s.handleStoreMemory, map[string]any{
+		"body":       "draft",
+		"symbol_ids": "pkg/foo.go::Bar",
+		"confidence": 0.75,
+	})
+	id := unmarshalMemResult(t, res)["id"].(string)
+
+	callMemHandler(t, s.handleStoreMemory, map[string]any{
+		"id":         id,
+		"confidence": 0.0,
+	})
+	stored, ok := s.memories.Get(id)
+	require.True(t, ok)
+	assert.Equal(t, float32(0), stored.Confidence, "explicit confidence:0 must replace the old value")
+
+	createdZeroRes := callMemHandler(t, s.handleStoreMemory, map[string]any{
+		"body":       "created zero",
+		"symbol_ids": "pkg/foo.go::Bar",
+		"confidence": 0.0,
+	})
+	createdZeroID := unmarshalMemResult(t, createdZeroRes)["id"].(string)
+	createdZero, ok := s.memories.Get(createdZeroID)
+	require.True(t, ok)
+	assert.Equal(t, float32(0), createdZero.Confidence, "explicit confidence:0 on create must be preserved")
+
+	trustedRes := callMemHandler(t, s.handleStoreMemory, map[string]any{
+		"body":       "trusted",
+		"symbol_ids": "pkg/foo.go::Bar",
+		"confidence": 1.0,
+	})
+	trustedID := unmarshalMemResult(t, trustedRes)["id"].(string)
+
+	surfRes := callMemHandler(t, s.handleSurfaceMemories, map[string]any{
+		"symbol_ids":    "pkg/foo.go::Bar",
+		"mark_accessed": false,
+	})
+	mems := unmarshalMemResult(t, surfRes)["memories"].([]any)
+	scores := map[string]float64{}
+	for _, m := range mems {
+		row := m.(map[string]any)
+		scores[row["id"].(string)] = row["score"].(float64)
+	}
+	assert.Equal(t, float64(0), scores[id], "confidence:0 after update must score 0 when surfaced")
+	assert.Equal(t, float64(0), scores[createdZeroID], "confidence:0 on create must score 0 when surfaced")
+	assert.Greater(t, scores[trustedID], scores[id], "trusted memory must outrank confidence:0 memory")
+
+	for _, bad := range []float64{-0.1, 1.5} {
+		req := mcp.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"body": "bad", "confidence": bad}
+		errRes, err := s.handleStoreMemory(context.Background(), req)
+		require.NoError(t, err)
+		assert.True(t, errRes.IsError, "create should reject confidence %v", bad)
+
+		reqUp := mcp.CallToolRequest{}
+		reqUp.Params.Arguments = map[string]any{"id": id, "confidence": bad}
+		errRes, err = s.handleStoreMemory(context.Background(), reqUp)
+		require.NoError(t, err)
+		assert.True(t, errRes.IsError, "update should reject confidence %v", bad)
+	}
+}
+
 func TestHandleStoreMemory_SupersedesOlder(t *testing.T) {
 	s := newMemoryTestServer(t)
 	oldRes := callMemHandler(t, s.handleStoreMemory, map[string]any{

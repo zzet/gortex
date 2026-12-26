@@ -204,8 +204,26 @@ func (s *Server) handleRunInspections(ctx context.Context, req mcp.CallToolReque
 			want[sp.ID] = true
 		}
 	} else {
+		validIDs := make([]string, 0, len(all))
+		known := make(map[string]bool, len(all))
+		for _, sp := range all {
+			validIDs = append(validIDs, sp.ID)
+			known[sp.ID] = true
+		}
+		sort.Strings(validIDs)
+		var unknown []string
 		for _, id := range splitCSV(idsArg) {
+			if !known[id] {
+				unknown = append(unknown, id)
+				continue
+			}
 			want[id] = true
+		}
+		if len(unknown) > 0 {
+			sort.Strings(unknown)
+			return mcp.NewToolResultError(fmt.Sprintf(
+				"run_inspections: unknown inspection(s): %s; valid inspections: %s (or all)",
+				toolArgGuardEcho(unknown), strings.Join(validIDs, ", "))), nil
 		}
 	}
 

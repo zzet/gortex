@@ -77,7 +77,7 @@ func TestNotesManager_Update(t *testing.T) {
 
 	newBody := "second body"
 	pinned := true
-	updated, err := nm.Update(id, &newBody, []string{"final"}, &pinned, []string{"pkg/x.go::Bar"})
+	updated, err := nm.Update(id, &newBody, []string{"final"}, &pinned, []string{"pkg/x.go::Bar"}, nil, nil)
 	require.NoError(t, err)
 
 	assert.Equal(t, newBody, updated.Body)
@@ -93,7 +93,7 @@ func TestNotesManager_Update(t *testing.T) {
 
 func TestNotesManager_UpdateMissingID(t *testing.T) {
 	nm := newNotesManager("", "")
-	_, err := nm.Update("nope", nil, nil, nil, nil)
+	_, err := nm.Update("nope", nil, nil, nil, nil, nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
 }
@@ -360,6 +360,22 @@ func TestHandleSaveNote_Update(t *testing.T) {
 	assert.Equal(t, true, out2["pinned"])
 	links, _ := out2["links"].([]any)
 	require.NotEmpty(t, links)
+}
+
+func TestHandleSaveNote_UpdateSymbolAndFile(t *testing.T) {
+	s := newTestServer(t)
+	res := callHandler(t, s.handleSaveNote, map[string]any{"body": "draft"})
+	id := unmarshalResult(t, res)["id"].(string)
+
+	callHandler(t, s.handleSaveNote, map[string]any{
+		"id":        id,
+		"symbol_id": "pkg/foo.go::Bar",
+		"file_path": "pkg/foo.go",
+	})
+	stored, ok := s.notes.Get(id)
+	require.True(t, ok)
+	assert.Equal(t, "pkg/foo.go::Bar", stored.SymbolID)
+	assert.Equal(t, "pkg/foo.go", stored.FilePath)
 }
 
 func TestHandleQueryNotes_FilterBySymbolAndTag(t *testing.T) {

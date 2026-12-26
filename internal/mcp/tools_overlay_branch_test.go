@@ -359,6 +359,32 @@ func TestOverlayBranch_CompareBranches(t *testing.T) {
 	require.Contains(t, body, "Caller", "compare_branches must surface the differing caller set")
 }
 
+func TestCompareBranches_UnknownKindErrors(t *testing.T) {
+	srv, _, _, _, _, ctx := branchBootstrap(t)
+	res, body := invokeTool(t, srv, ctx, "compare_branches", map[string]any{
+		"a":    "main",
+		"b":    "main",
+		"kind": "not_a_kind",
+		"id":   "target.go::Target",
+	})
+	require.True(t, res.IsError, "unknown kind must be rejected")
+	require.Contains(t, body, "not_a_kind")
+	require.Contains(t, body, "find_usages")
+	require.Contains(t, body, "get_dependents")
+}
+
+func TestCompareWithOverlay_UnknownKindErrors(t *testing.T) {
+	srv, _, _, _, _, ctx := branchBootstrap(t)
+	res, body := invokeTool(t, srv, ctx, "compare_with_overlay", map[string]any{
+		"kind": "not_a_kind",
+		"id":   "target.go::Target",
+	})
+	require.True(t, res.IsError, "unknown kind must be rejected")
+	require.Contains(t, body, "not_a_kind")
+	require.Contains(t, body, "find_usages")
+	require.Contains(t, body, "get_dependents")
+}
+
 // TestOverlayBranch_BackwardCompat is requirement 12: without any
 // branch tool calls, every existing overlay tool behaves identically
 // to the pre-branching world (push / list / delete / drop /

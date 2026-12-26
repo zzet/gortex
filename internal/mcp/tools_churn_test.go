@@ -92,6 +92,20 @@ func TestChurnRate_BothFunctionsSurface(t *testing.T) {
 	require.Len(t, symbols, 2, "both dead and live should surface")
 }
 
+func TestChurnRate_UnknownSortByErrors(t *testing.T) {
+	s := seedChurnGraph(t)
+	req := mcp.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"sort_by": "bogus"}
+	res, err := s.handleGetChurnRate(context.Background(), req)
+	require.NoError(t, err)
+	require.True(t, res.IsError, "an unknown sort_by must be rejected")
+	body := toolText(res)
+	assert.Contains(t, body, "bogus")
+	assert.Contains(t, body, "churn_rate")
+	assert.Contains(t, body, "commit_count")
+	assert.Contains(t, body, "age_days")
+}
+
 func TestChurnRate_SortByCommitCount(t *testing.T) {
 	s := seedChurnGraph(t)
 	out := callChurnHandler(t, s, map[string]any{"sort_by": "commit_count"})

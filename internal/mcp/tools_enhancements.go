@@ -1143,6 +1143,24 @@ func stringArg(args map[string]any, key string) string {
 	return ""
 }
 
+func floatArgValue(args map[string]any, key string) (float64, bool) {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case float32:
+		return float64(x), true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	}
+	return 0, false
+}
+
 // handleAnalyzeCoverage parses a Go cover profile and stamps
 // meta.coverage_pct + meta.coverage on every executable symbol it
 // can map to a profile segment by line range. Requires a `profile`
@@ -1257,7 +1275,7 @@ func (s *Server) handleAnalyzeCoverage(ctx context.Context, req mcp.CallToolRequ
 func (s *Server) handleAnalyzeStaleCode(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
 	olderThanDays := 365.0
-	if v, ok := args["older_than"].(float64); ok && v > 0 {
+	if v, ok := floatArgValue(args, "older_than"); ok && v >= 0 {
 		olderThanDays = v
 	}
 	emailFilter := strings.TrimSpace(stringArg(args, "email"))
@@ -1583,12 +1601,17 @@ func tsFromMeta(raw any) int64 {
 func (s *Server) handleAnalyzeCoverageGaps(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
 	maxPct := 100.0
-	if v, ok := args["max_pct"].(float64); ok && v > 0 {
+	if v, ok := floatArgValue(args, "max_pct"); ok && v >= 0 {
 		maxPct = v
 	}
 	minPct := 0.0
-	if v, ok := args["min_pct"].(float64); ok && v >= 0 {
+	if v, ok := floatArgValue(args, "min_pct"); ok && v >= 0 {
 		minPct = v
+	}
+	if maxPct <= minPct {
+		return mcp.NewToolResultError(fmt.Sprintf(
+			"coverage_gaps: max_pct (%g) must be greater than min_pct (%g); max_pct is an exclusive upper bound",
+			maxPct, minPct)), nil
 	}
 	pathPrefix := strings.TrimSpace(stringArg(args, "path_prefix"))
 
@@ -1710,7 +1733,7 @@ func (s *Server) handleAnalyzeCoverageGaps(ctx context.Context, req mcp.CallTool
 func (s *Server) handleAnalyzeStaleFlags(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
 	olderThanDays := 365.0
-	if v, ok := args["older_than"].(float64); ok && v > 0 {
+	if v, ok := floatArgValue(args, "older_than"); ok && v >= 0 {
 		olderThanDays = v
 	}
 	providerFilter := strings.TrimSpace(stringArg(args, "provider"))
