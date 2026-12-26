@@ -302,6 +302,7 @@ func (p *FnValuePrior) FollowedBy(next *FnValuePrior) *FnValuePrior {
 	maps.DeleteFunc(added.candidates, func(k, _ string) bool { return inBoth(k) })
 	maps.DeleteFunc(added.registrations, func(k string, _ []*graph.Edge) bool { return inBoth(k) })
 	maps.DeleteFunc(added.groups, func(k string, _ *fnValueGroup) bool { return inBoth(k) })
+	maps.DeleteFunc(added.goPackages, func(k, _ string) bool { return inBoth(k) })
 	for _, ids := range added.callables {
 		maps.DeleteFunc(ids, func(id string, _ struct{}) bool { return inBoth(id) })
 	}
