@@ -4186,8 +4186,8 @@ type incrementalFileFrontier struct {
 	// treat a refused frontier as an exhaustive one.
 	incomingAdmission graph.IncomingSourceAdmission
 	incomingRefusal   error
-	// newTypes are the types that the save has newly declared, if it was refused.
-	newTypes []newType
+	// declared is what the save has newly declared, if it was refused.
+	declared []newDeclaration
 	// carry is the set of stub keys the mutation provably left unchanged
 	// (nil without prior declaration evidence); carriedSkipped counts the
 	// parked references on those keys the incoming leg did not admit and
@@ -4639,7 +4639,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	}
 	beforeIncoming := *stats
 	finish = r.startIncrementalPhase(logger, "resolve_incoming")
-	r.resolveIncomingStubKeysLocked(frontier.incomingKeys(), frontier.newTypes, stats, frontier.detached...)
+	r.resolveIncomingStubKeysLocked(frontier.incomingKeys(), frontier.declared, stats, frontier.detached...)
 	incomingDuration = finish(
 		zap.Int("resolved", stats.Resolved-beforeIncoming.Resolved),
 		zap.Int("unresolved", stats.Unresolved-beforeIncoming.Unresolved),
@@ -5402,7 +5402,7 @@ func (r *Resolver) resolveIncomingLocked(filePath string, stats *ResolveStats) {
 // resolveIncomingStubKeysLocked binds a deduped unresolved-target frontier in
 // one incoming-edge read and one batched mutation. detached are the copies of
 // dataflow edges the pass still reads after this leg. Caller holds r.mu.
-func (r *Resolver) resolveIncomingStubKeysLocked(stubKeys []string, types []newType, stats *ResolveStats, detached ...*graph.Edge) {
+func (r *Resolver) resolveIncomingStubKeysLocked(stubKeys []string, declared []newDeclaration, stats *ResolveStats, detached ...*graph.Edge) {
 	if len(stubKeys) == 0 {
 		return
 	}
@@ -5411,7 +5411,7 @@ func (r *Resolver) resolveIncomingStubKeysLocked(stubKeys []string, types []newT
 	// charged against the shared incoming-source ceiling — the same constant the
 	// preparation leg charged, against a budget of its own — and refuses whole, so a
 	// corpus-wide fan-out on a common name cannot become a corpus-wide write.
-	inByStub, refused := r.admitWaitingLocked("resolve", stubKeys, types, stats)
+	inByStub, refused := r.admitWaitingLocked("resolve", stubKeys, declared, stats)
 	if refused && len(inByStub) == 0 {
 		return
 	}
