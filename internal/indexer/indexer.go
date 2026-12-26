@@ -707,6 +707,9 @@ type Indexer struct {
 	forcedReparse map[string]struct{}
 	// deletionImporters are those importers, by graph path.
 	deletionImporters map[string]struct{}
+	// addedFiles are the graph paths that a batch has read and that had no rows
+	// before, until importersOfAddedFiles takes them (added_importers.go).
+	addedFiles []string
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).

@@ -1,0 +1,179 @@
+package indexer
+
+import (
+	"cmp"
+	"maps"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/resolver"
+)
+
+// Files that are added, and the imports that led nowhere before.
+//
+// When a file is deleted, its importers are read again (deletion_importers.go). Their imports
+// then end at `external::<specifier>`, and in some languages their calls end outside the
+// repository too. When the file comes back, or somebody writes the import first and the file
+// later, a whole index links all of it. A save has to read these importers again for that:
+// nothing in the added file leads to them.
+
+// maxGuessedImporters is how many files are read again for one added file because their
+// imports end with the same names. Names like "errors" or "types" can be in hundreds of files,
+// and none of them has to mean the added one. The imports beyond that stay as they are.
+const maxGuessedImporters = 5
+
+// addedFileNames are the names under which an import can mean one of the added files.
+type addedFileNames struct {
+	files map[string]struct{} // their graph paths
+	names map[string]string   // names of paths (see add) and an added file with each
+}
+
+// importersOfAddedFiles returns the absolute paths of the files with an import that led nowhere
+// and that means a file which the batch has added by now, and has them read again whatever their
+// fingerprints say. The files that the batch has read already are left out: their imports are
+// looked up after it anyway.
+func (idx *Indexer) importersOfAddedFiles(read []string) []string {
+	added := idx.addedFiles
+	idx.addedFiles = nil
+	names := addedFileNames{map[string]struct{}{}, map[string]string{}}
+	for _, file := range added {
+		// Rust has rules of its own for calls whose target is away.
+		if !strings.HasSuffix(file, ".rs") {
+			names.add(file, strings.TrimPrefix(file, idx.prefixPath("")))
+		}
+	}
+	if len(names.files) == 0 {
+		return nil
+	}
+	var targets []string
+	for _, target := range graph.ExternalImportTargets(idx.graph) {
+		if names.canMean(externalSpecifier(target)) {
+			targets = append(targets, target)
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	found := map[string]map[string]struct{}{} // by the name that importMeans returns
+	for target, edges := range idx.graph.GetInEdgesByNodeIDs(targets) {
+		specifier := externalSpecifier(target)
+		for _, e := range edges {
+			if e == nil || e.Kind != graph.EdgeImports && e.Kind != graph.EdgeReExports {
+				continue
+			}
+			rel, own := strings.CutPrefix(e.FilePath, idx.prefixPath(""))
+			abs := filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(rel)))
+			if !own {
+				continue
+			}
+			if name, ok := idx.importMeans(names, e.FilePath, specifier); ok {
+				if found[name] == nil {
+					found[name] = map[string]struct{}{}
+				}
+				found[name][abs] = struct{}{}
+			}
+		}
+	}
+	importers, guessed := map[string]struct{}{}, map[string]int{}
+	for _, name := range slices.SortedFunc(maps.Keys(found), func(a, b string) int {
+		return cmp.Or(len(found[a])-len(found[b]), strings.Compare(a, b))
+	}) {
+		if file := names.names[name]; file != "" {
+			if guessed[file] += len(found[name]); guessed[file] > maxGuessedImporters {
+				continue
+			}
+		}
+		for abs := range found[name] {
+			if !slices.Contains(read, abs) && idx.importerOnDisk(abs) {
+				importers[abs] = struct{}{}
+			}
+		}
+	}
+	forced := maps.Clone(importers)
+	maps.Copy(forced, idx.forcedReparse)
+	idx.forcedReparse = forced
+	return slices.Sorted(maps.Keys(importers))
+}
+
+// importMeans reports whether an import in the file importer can mean an added file. For
+// JavaScript and TypeScript the resolver's rules say that. For other languages the last two
+// names have to be the same, or the only one if the standard library has no such module, and
+// these names are returned too. That is a guess: a file read again without need gets the links
+// that a save of it gives.
+func (idx *Indexer) importMeans(names addedFileNames, importer, specifier string) (string, bool) {
+	if closureJSTSPath(importer) {
+		means := resolver.MatchesJSTSFileSet(names.files, idx.resolvePathAliasImport, idx.resolveNpmAliasImport, importer, specifier)
+		if means && idx.declaresExternalNpmDep(importer, specifier) {
+			// The package comes from node_modules, unless an alias leads into the repository.
+			means = resolver.ProbeJSTSFileInSet(names.files, idx.resolvePathAliasImport(importer, specifier)) != ""
+		}
+		return "", means
+	}
+	ext := path.Ext(importer)
+	if ext == ".py" && strings.Contains(specifier, "/") {
+		return "", false // a relative import: its links come back without reading the file
+	}
+	specifier = strings.ReplaceAll(specifier, `\`, "/")
+	if !strings.Contains(specifier, "/") {
+		specifier = strings.ReplaceAll(specifier, ".", "/")
+	}
+	folder, last := lastTwoNames(specifier)
+	if folder == "" {
+		if resolver.IsStdlibImport(importer, last) {
+			return "", false
+		}
+		folder = "*"
+	}
+	name := ext + ":" + folder + "/" + last
+	if names.names[name] == "" {
+		name = ext + ":/" + last
+	}
+	return name, names.names[name] != ""
+}
+
+// add takes the file with the given graph path, which is rel in its repository. The names are
+// the last ones of its path and, if an import can mean that, of its folder. For languages other
+// than JavaScript and TypeScript also the last two behind the extension, where "*" is any name.
+func (n addedFileNames) add(file, rel string) {
+	n.files[file] = struct{}{}
+	dir, base, ext := path.Dir(rel), path.Base(rel), path.Ext(rel)
+	stem, _, _ := strings.Cut(base, ".")
+	means := []string{rel, strings.TrimSuffix(rel, ext), dir + "/" + stem}
+	if !closureJSTSPath(file) || stem == "index" {
+		means = append(means, dir)
+	}
+	for _, name := range means {
+		folder, last := lastTwoNames(name)
+		for _, key := range []string{last, ext + ":" + folder + "/" + last, ext + ":*/" + last} {
+			if n.names[key] == "" {
+				n.names[key] = file
+			}
+		}
+	}
+}
+
+// canMean is the first look at a specifier, without the file that has the import. The imports
+// through an alias of tsconfig.json aren't needed here: their links come back without this.
+func (n addedFileNames) canMean(specifier string) bool {
+	_, last := lastTwoNames(strings.TrimSuffix(strings.ReplaceAll(specifier, `\`, "/"), "/"))
+	dot := strings.LastIndexByte(last, '.')
+	return slices.ContainsFunc([]string{last, last[dot+1:], last[:max(dot, 0)]}, func(name string) bool {
+		return name != "" && n.names[name] != ""
+	})
+}
+
+// lastTwoNames returns the last two names of a path in lower case. folder is empty if there is
+// only one.
+func lastTwoNames(name string) (folder, last string) {
+	dir, last := path.Split(strings.ToLower(name))
+	return strings.TrimPrefix(path.Base(dir), "."), last
+}
+
+// externalSpecifier is what the import statement of an `external::` target names.
+func externalSpecifier(target string) string {
+	specifier, _, _ := strings.Cut(strings.TrimPrefix(target, "external::"), "::")
+	return specifier
+}

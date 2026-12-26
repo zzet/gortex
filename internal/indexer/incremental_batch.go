@@ -203,6 +203,9 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 			}
 		}
 	}
+	// The importers of an added file join the forced files until the batch ends
+	// (added_importers.go).
+	defer func(prior map[string]struct{}) { idx.forcedReparse, idx.addedFiles = prior, nil }(idx.forcedReparse)
 	var invalidation DerivedInvalidationPlan
 	// The surviving importers of a deleted file are re-derived from source in
 	// this batch (deletion_importers.go), read before the eviction removes
@@ -313,7 +316,7 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	}
 
 	if markerBatch != nil && markerBatch.overtaken != nil && len(staleFiles) == 1 && len(failed) == 1 &&
-		slices.Equal(failed, versionChanged) && markerBatch.overtaken() {
+		slices.Equal(failed, versionChanged) && slices.Equal(failed, staleFiles) && markerBatch.overtaken() {
 		// The queued newer edit applies this file from its own read. Applying
 		// it here too would only hold the lane for the same work twice.
 		markerBatch.bodyOvertaken = true
@@ -366,7 +369,14 @@ func (idx *Indexer) reindexIncrementalStalePass(
 ) (DerivedInvalidationPlan, []string, []string, []string) {
 	var plan DerivedInvalidationPlan
 	var reparsed, failed, versionChanged []string
-	for start := 0; start < len(files); {
+	for start, withImporters := 0, false; ; {
+		if start == len(files) && !withImporters {
+			withImporters = true
+			files = append(files[:start:start], idx.importersOfAddedFiles(files)...)
+		}
+		if start == len(files) {
+			break
+		}
 		if idx.warmupWriteBoundary != nil {
 			if err := idx.warmupWriteBoundary(); err != nil {
 				idx.contractRestatementErr = err
@@ -457,6 +467,9 @@ func (idx *Indexer) reindexIncrementalChunk(
 		priorNodes, legacyIDs, legacyPath := mergeLegacyFilePrior(nativePath, priorNodes, legacyByFile[nativePath])
 		storedGraph := storedExtractionGraphFingerprints(priorNodes)
 		storedDerived := storedDerivedFingerprints(priorNodes)
+		if len(priorNodes) == 0 {
+			idx.addedFiles = append(idx.addedFiles, graphPath)
+		}
 		// A prior row stamped before derived fingerprints existed is given
 		// its content's fingerprints when a source for them is installed
 		// (edit_delta_prior_fingerprints.go), instead of invalidating every
@@ -673,7 +686,10 @@ func (idx *Indexer) reindexIncrementalChunk(
 		}
 	}
 	if markerBatch != nil && markerBatch.overtaken != nil && len(receipts) == 1 {
-		markerBatch.bodyRead = receipts[0].readVersion
+		// The importer of an added file is not the file that was saved.
+		if _, forced := idx.forcedReparse[receipts[0].absPath]; !forced {
+			markerBatch.bodyRead = receipts[0].readVersion
+		}
 	}
 	freshPaths, stalePaths := idx.recordFileReadVersionsBatched(receipts)
 	mtimes.end()
