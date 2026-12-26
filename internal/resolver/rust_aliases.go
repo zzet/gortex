@@ -22,9 +22,10 @@ type rustExportAliasKey struct {
 }
 
 type rustAliasEntry struct {
-	source    string
-	file      string
-	ambiguous bool
+	source     string
+	file       string
+	visibility string
+	ambiguous  bool
 }
 
 type rustTypeAliasIndex struct {
@@ -34,6 +35,8 @@ type rustTypeAliasIndex struct {
 	local      map[rustAliasKey]rustAliasEntry
 	exported   map[rustExportAliasKey]rustAliasEntry
 	foreign    map[rustAliasKey]bool // imported libraries, keyed by file and crate name
+
+	moduleGlobs map[rustAliasKey][]string
 }
 
 type rustUseBinding struct {
@@ -116,9 +119,23 @@ func (idx *rustTypeAliasIndex) addImportPage(g graph.Store, page []*graph.Edge, 
 		if source != "" {
 			uses := parseRustUseBindings(source)
 			idx.uses[key] = append(idx.uses[key], uses...)
-			if edge.Meta["rust_use_non_root"] != true {
+			scope, _ := edge.Meta["scope_mod"].(string)
+			if edge.Meta["rust_use_non_root"] != true || scope != "" {
+				entry := rustAliasEntry{file: edge.From, visibility: rustModuleVisibility(edge.Meta)}
+				key = (rustCallModule{file: edge.From, scope: scope}).key(repo, "")
+				if strings.HasPrefix(source, "::") || rustAbsoluteUseGroupItem.MatchString(source) {
+					entry.ambiguous = true // an absolute path names the extern prelude
+				}
 				for _, binding := range uses {
-					addRustAlias(idx.rootUses, rustAliasKey{repo: repo, file: edge.From, name: binding.local}, rustAliasEntry{source: binding.source, file: edge.From})
+					key.name, entry.source = binding.local, binding.source
+					addRustAlias(idx.rootUses, key, entry)
+				}
+				if scope != "" && strings.Contains(source, "*") {
+					idx.addModuleGlobs(key, source)
+				}
+				if base, all := strings.CutSuffix(source, "::*"); all && (edge.Meta["reexport"] == true || base == "super" && scope != "") {
+					key.name, entry.source = "*", base
+					addRustAlias(idx.rootUses, key, entry)
 				}
 			}
 		}
@@ -141,13 +158,29 @@ func (idx *rustTypeAliasIndex) addImportPage(g graph.Store, page []*graph.Edge, 
 	}
 }
 
+// Keep the sources separate: two globs compete only when both provide
+// the requested module, not merely because they occur in the same scope.
+func (idx *rustTypeAliasIndex) addModuleGlobs(key rustAliasKey, source string) {
+	key.name = ""
+	for _, binding := range expandRustUseTree("", source) {
+		base, all := strings.CutSuffix(binding.source, "::*")
+		if !all {
+			continue
+		}
+		if idx.moduleGlobs == nil {
+			idx.moduleGlobs = make(map[rustAliasKey][]string)
+		}
+		idx.moduleGlobs[key] = append(idx.moduleGlobs[key], base)
+	}
+}
+
 func addRustAlias[K comparable](aliases map[K]rustAliasEntry, key K, entry rustAliasEntry) {
 	current, exists := aliases[key]
 	if !exists {
 		aliases[key] = entry
 		return
 	}
-	if current.ambiguous || entry.ambiguous || current.source != entry.source {
+	if current.ambiguous || entry.ambiguous || current.source != entry.source || current.visibility != entry.visibility {
 		current.ambiguous = true
 		aliases[key] = current
 	}

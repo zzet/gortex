@@ -98,6 +98,12 @@ extern crate c;
 use b::parse;
 use b::{parse as decode, Parser};
 use std::sync::Arc;
+mod left { mod tests {} }
+mod right {
+    pub mod tests { pub fn new() {} }
+    pub mod helpers {}
+}
+fn mixed() { crate::right::tests::new(); b::Parser::new(); b::Ledger::new(); }
 fn bare() { parse(); }
 fn qualified() { b::parse(); }
 fn alias() { decode(); }
@@ -128,7 +134,27 @@ fn fixture() { control(); }`
 					r.ResolveFilesAndIncoming([]string{caller})
 					cr.ResolveFilesAndIncoming([]string{caller})
 				}
+				// Same-line calls carry full-path stubs. Only the foreign paths
+				// should bind before Rust scope resolution.
+				type call struct {
+					path, target string
+					crossRepo    bool
+				}
+				var mixed []call
+				for _, e := range g.GetOutEdges(caller + "::mixed") {
+					if e.Kind == graph.EdgeCalls {
+						path, _ := e.Meta["rust_path"].(string)
+						mixed = append(mixed, call{path, e.To, e.CrossRepo})
+					}
+				}
+				require.ElementsMatch(t, []call{
+					{"crate::right::tests::new", "unresolved::crate::right::tests::new", false},
+					{"b::Parser::new", "b/src/lib.rs::Parser.new", true},
+					{"b::Ledger::new", "b/src/lib.rs::Ledger.new", true},
+				}, mixed)
+
 				ResolveRustScopeCalls(g)
+				require.Contains(t, rustCallTargets(g, caller+"::mixed"), caller+"::new")
 				for fn, want := range map[string]string{
 					"bare":      "b/src/lib.rs::parse",
 					"qualified": "b/src/lib.rs::parse",
