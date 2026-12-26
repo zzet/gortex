@@ -122,11 +122,10 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 		entry := agents.DefaultGortexMCPEntry()
 		entry["alwaysAllow"] = alwaysAllow
 		action, err := agents.MergeJSON(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
-			return agents.UpsertMCPServerApprovalList(root, "gortex", "alwaysAllow", alwaysAllow, entry, opts, v060AlwaysAllow), nil
+			return agents.UpsertMCPServerApprovalListChecked(root, "gortex", "alwaysAllow", alwaysAllow, entry, opts, v060AlwaysAllow)
 		}, opts)
 		if err != nil {
-			internalutil.Warnf(env.Stderr, "could not configure Cline at %s: %v", path, err)
-			continue
+			return res, err
 		}
 		res.Files = append(res.Files, action)
 	}

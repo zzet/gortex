@@ -3385,6 +3385,8 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, detail string) map[s
 			out["request_shape"] = requestShape
 			if spec.Legacy == changeToolName {
 				out["examples"] = changeExamples()
+			} else if spec.Facade == "review" {
+				addReviewOutputCapability(out, spec.Operation)
 			}
 			out["request_shape_note"] = fmt.Sprintf("Pass each request_shape field directly in the %s tool call; do not nest the object under arguments or params.", spec.Facade)
 			if raw, err := json.Marshal(inputSchema); err == nil {
@@ -3394,6 +3396,69 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, detail string) map[s
 		}
 	}
 	return out
+}
+
+// Response documentation is separate from the public input schema and its hash.
+func addReviewOutputCapability(out map[string]any, operation string) {
+	patch := func(cursor string) map[string]any {
+		options := map[string]any{"base_ref": "HEAD^", "paths": []string{"internal/**/*.go"}}
+		if cursor != "" {
+			options["cursor"] = cursor
+		}
+		return map[string]any{
+			"operation": "patch",
+			"source":    map[string]any{"scope": "compare"},
+			"options":   options,
+			"output":    map[string]any{"format": "json", "max_bytes": 2048},
+		}
+	}
+	switch operation {
+	case "patch":
+		out["response_schema"] = map[string]string{
+			"patch.files[]":                 "File and header; file-only records (e.g. mode changes) can have no hunks.",
+			"patch.files[].hunks[].hunk_id": "Source hunk ID in this changeset, stable across pages.",
+			"patch.files[].hunks[].old":     "Old line range: start and count.",
+			"patch.files[].hunks[].new":     "New line range: start and count.",
+			"patch.files[].hunks[].diff":    "Exact unified text including @@, removals, additions and context.",
+			"patch.files[].partial":         "Split file header; reassemble by byte offset and total_bytes.",
+			"patch.files[].hunks[].partial": "Split diff; reassemble by hunk_id, byte offset and total_bytes.",
+			"patch.complete":                "True only at the end of the selected stream with no unavailable files.",
+			"patch.unavailable_files":       "Count of unreadable entries; see files[].unavailable_reason even if no cursor remains.",
+			"next_cursor":                   "While present, repeat the same source and filters. Replace <next_cursor> in options.cursor with this value.",
+		}
+		out["examples"] = []map[string]any{patch(""), patch("<next_cursor>")}
+	case "diff_context":
+		out["response_schema"] = map[string]string{
+			"files[].file_path":    "Changed file with graph context, not a patch. For exact lines use patch with the same scope/base and selected paths.",
+			"files[].risk":         "File risk ranking.",
+			"files[].symbols[].id": "Changed declaration; source, callers and callees may be available.",
+			"next_cursor":          "Continue symbol context via options.cursor, not patch pagination.",
+		}
+		out["examples"] = []map[string]any{{
+			"operation": "diff_context",
+			"source":    map[string]any{"scope": "compare"},
+			"options":   map[string]any{"base_ref": "HEAD^"},
+			"output":    map[string]any{"format": "json"},
+		}, patch("")}
+	case "pack":
+		out["response_schema"] = map[string]string{
+			"verdict":                  "Review gate decision. Set options.include_pack=true for the optional symbol tiers.",
+			"checks":                   "Rulepack and impact status, including incomplete checks.",
+			"pack.changed[].id":        "Changed symbol ID.",
+			"pack.changed[].file":      "Symbol file path.",
+			"pack.changed[].diff":      "Review fragment; may overlap or be absent. Use patch for completeness, not deduplication.",
+			"pack.callers[].source":    "Direct caller source when available.",
+			"pack.outline[].signature": "Wider context by signature.",
+			"pack.truncated":           "Pack token budget exceeded before transport (GCX summary: pack_truncated).",
+			"_truncated_by_budget":     "Transport cut the response (GCX summary: truncated_by_budget).",
+		}
+		out["examples"] = []map[string]any{{
+			"operation": "pack",
+			"source":    map[string]any{"base": "HEAD^"},
+			"options":   map[string]any{"include_pack": true},
+			"output":    map[string]any{"format": "gcx"},
+		}}
+	}
 }
 
 // analyzeFacadeCapabilitySchema turns the legacy unified dispatcher schema

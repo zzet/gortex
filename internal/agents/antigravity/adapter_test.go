@@ -511,3 +511,11 @@ func TestAntigravityEditGuidanceAllowsNativeFallbackAndPrefersSingleFile(t *test
 	}
 	assertGuidance(t, "migrated KI", string(migrated))
 }
+
+// TestAntigravityRejectsWrongTypedMCPServers keeps a wrongly typed mcpServers
+// value intact and stops setup instead of replacing it (#3286).
+func TestAntigravityRejectsWrongTypedMCPServers(t *testing.T) {
+	env := globalEnv(t)
+	path := mcpConfigPaths(env.Home)[0]
+	agentstest.AssertRejectsWrongTypedMCPServers(t, New(), env, path, agents.ApplyOpts{})
+}

@@ -118,7 +118,7 @@ func (nm *notebookManager) openLocked() error {
 	nm.sidecar = sidecar
 	nm.openErr = nil
 	if err := sidecar.MigrateLegacyNotebook(nm.repoKey, nm.legacyDir, importLegacyNotebookMD); err != nil {
-		nm.warn("migrate legacy notebook failed", zap.Error(err))
+		nm.warn(legacyImportFailedMsg, zap.Error(err))
 	}
 	return nil
 }

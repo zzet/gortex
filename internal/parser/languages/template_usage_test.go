@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser"
 )
 
 func TestTemplateUsage(t *testing.T) {
@@ -269,5 +270,60 @@ func TestTemplateMustacheSpans_MultiLine(t *testing.T) {
 	body := string(b[spans[0].start:spans[0].end])
 	if want := "posts.map((p) => (\n  fmt(p)\n))"; body != want {
 		t.Errorf("span body = %q (want %q)", body, want)
+	}
+}
+
+func TestTemplateExpr_ApostropheInText(t *testing.T) {
+	cases := []struct {
+		name string
+		ext  interface {
+			Extract(string, []byte) (*parser.ExtractionResult, error)
+		}
+		file, comp, src string
+		want            []string
+	}{
+		{
+			name: "svelte text", ext: NewSvelteExtractor(), file: "Cart.svelte", comp: "Cart.svelte::Cart",
+			src:  "<p>You don't have any items.</p>\n<b class=\"total {tone(sum)}\">{fmt(sum)}</b>\n",
+			want: []string{"tone", "fmt"},
+		},
+		{
+			name: "vue text", ext: NewVueExtractor(), file: "Cart.vue", comp: "Cart.vue::Cart",
+			src:  "<template>\n<p>You don't have any items.</p>\n<b>{{ fmt(sum) }}</b>\n</template>\n",
+			want: []string{"fmt"},
+		},
+		{
+			name: "astro text", ext: NewAstroExtractor(), file: "Cart.astro", comp: "Cart.astro::Cart",
+			src:  "<p>You don't have any items.</p>\n<b>{fmt(sum)}</b>\n",
+			want: []string{"fmt"},
+		},
+		{
+			name: "astro text inside a group", ext: NewAstroExtractor(), file: "Cart.astro", comp: "Cart.astro::Cart",
+			src:  "{empty(cart) && <p>You don't have any items.</p>}\n<b>{fmt(sum)}</b>\n",
+			want: []string{"empty", "fmt"},
+		},
+		{
+			name: "astro leading apostrophe inside a group", ext: NewAstroExtractor(), file: "Cart.astro", comp: "Cart.astro::Cart",
+			src:  "{old(cart) && (\n  <p>Music from the '90s</p>\n)}\n<b>{fmt(sum)}</b>\n",
+			want: []string{"old", "fmt"},
+		},
+		{
+			name: "brace in a string", ext: NewSvelteExtractor(), file: "Cart.svelte", comp: "Cart.svelte::Cart",
+			src:  "<p>Don't</p>\n{wrap('}', \"it's\")}{fmt(sum)}\n",
+			want: []string{"wrap", "fmt"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := tc.ext.Extract(tc.file, []byte(tc.src))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range tc.want {
+				if templateExprCall(res.Edges, tc.comp, name) == nil {
+					t.Errorf("no template_expr call to %s", name)
+				}
+			}
+		})
 	}
 }

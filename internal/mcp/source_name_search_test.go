@@ -57,7 +57,9 @@ func TestSourceNameSearchPendingUsesCurrentDeclarations(t *testing.T) {
 		require.NotContains(t, result, "fan_out")
 	}
 	rider := resultFreshness(t, res)
-	require.Equal(t, true, rider["fresh"])
+	require.Equal(t, false, rider["complete"])
+	require.Equal(t, false, rider["fresh"])
+	require.Equal(t, "graph_pending", rider["fresh_reason"])
 	require.Equal(t, "declarations", rider["freshness_scope"])
 	require.Equal(t, "pending", rider["graph_freshness"])
 	require.NoError(t, os.Remove(filepath.Join(stack.worktreeRoot, "keep.go")))

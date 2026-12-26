@@ -212,3 +212,18 @@ func TestPotionProvider_GoldenAgainstReference(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadSafetensorsF16_HugeHeaderSize(t *testing.T) {
+	// 8 + the declared header size wraps around for these values.
+	for _, hlen := range []uint64{math.MaxUint64, math.MaxUint64 - 7} {
+		path := filepath.Join(t.TempDir(), potionWeightsFile)
+		raw := binary.LittleEndian.AppendUint64(nil, hlen)
+		raw = append(raw, "{}"...)
+		if err := os.WriteFile(path, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := loadSafetensorsF16(path); err == nil {
+			t.Errorf("header size %d: expected an error", hlen)
+		}
+	}
+}

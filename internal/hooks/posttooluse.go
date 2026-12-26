@@ -20,12 +20,14 @@ import (
 type postHookInput struct {
 	HookEventName string         `json:"hook_event_name"`
 	ToolName      string         `json:"tool_name"`
+	ToolUseID     string         `json:"tool_use_id"`
+	AgentID       string         `json:"agent_id"`
 	ToolInput     map[string]any `json:"tool_input"`
 	ToolResponse  any            `json:"tool_response"`
 	CWD           string         `json:"cwd"`
 	// SessionID scopes the mutation briefing to this session's own edits.
-	// Absent from Codex payloads, which therefore fall back to the labeled
-	// whole-tree briefing.
+	// Claude and Codex both supply it. Older hosts that omit it fall back
+	// to the labeled whole-tree briefing.
 	SessionID string `json:"session_id"`
 
 	// Codex normalizes some Bash results to native tool shapes. Only the
@@ -66,6 +68,13 @@ func runPostToolUseWithOrigin(data []byte, fromBash bool) {
 	input.fromBash = fromBash
 	if input.HookEventName != "PostToolUse" {
 		return
+	}
+	if isCommitBatch(input.ToolName, input.ToolInput) {
+		response, _ := input.ToolResponse.(map[string]any)
+		observeHookBatch("claude", HookInput{
+			ToolName: input.ToolName, ToolInput: input.ToolInput, ToolUseID: input.ToolUseID,
+			SessionID: input.SessionID, AgentID: input.AgentID, CWD: input.CWD,
+		}, input.ToolResponse != nil && response["isError"] != true && response["is_error"] != true)
 	}
 	// Mutation response observation is local and remains useful with an older
 	// or newly unreachable daemon; it never probes/starts one.

@@ -114,12 +114,12 @@ func TestViewsGuideStatesTheRequestLevelFreshnessContract(t *testing.T) {
 		// what the coordinator did. A caller cannot check that itself — it
 		// sees one rider — so the condition has to be written down.
 		"the same checkout, served exactly, at the same route epoch",
-		// require_exact + require_fresh refuses on EVERY unfresh outcome, not
-		// only on an expired deadline. A caller that reads require_exact as
-		// "never hand me something I did not ask for" must find that written
-		// down, because the alternative reading — a stale route with
-		// fresh:false and no refusal — is the one that silently loses data.
-		"every " + "`fresh:false`" + " outcome refuses",
+		// require_exact + require_fresh refuses on every failure to reach a
+		// fresh route, not only on an expired deadline. An answer that turns
+		// out incomplete after the read is served, marked as such. A caller
+		// must find both written down, so that it checks the rider.
+		"pre-read route-wait failures refuse instead",
+		"comes back as a served answer with `complete:false` and `fresh:false`",
 	} {
 		require.Contains(t, guideViews, required,
 			"the views guide omits %q", required)

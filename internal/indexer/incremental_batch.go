@@ -3000,13 +3000,8 @@ func (idx *Indexer) persistIncrementalSidecars(stages []*incrementalBatchStage) 
 		constRows = append(constRows, rows...)
 		constFiles = append(constFiles, stage.graphPath)
 	}
-	persistFileMetaRows(idx.graph, idx.repoPrefix, fileRows)
-	if writer, ok := idx.graph.(graph.ConstantValueWriter); ok {
-		_ = writer.DeleteConstantValuesByFiles(idx.repoPrefix, constFiles)
-		if len(constRows) > 0 {
-			_ = writer.BulkSetConstantValues(idx.repoPrefix, constRows)
-		}
-	}
+	idx.persistFileMetaRows(idx.graph, fileRows)
+	idx.persistConstantValueRows(idx.graph, constFiles, constRows)
 }
 
 // persistInertFileMeta writes the metadata rows of inert files whose stored

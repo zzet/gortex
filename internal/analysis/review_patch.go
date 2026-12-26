@@ -8,14 +8,16 @@ import (
 	"unicode/utf8"
 )
 
-// ParseReviewPatch preserves raw unified sections without building graph spans.
+// ParseReviewPatch preserves and validates every raw section. A non-nil
+// wantSpans selects files that also need per-line records and edited spans;
+// it receives the decoded, repository-relative paths before the first hunk.
 // A malformed file with a safe identity is a file-only record: callers can
 // filter it out and still read its neighbors. Never return its partial text.
-func ParseReviewPatch(text string) ([]UnifiedFileDiff, error) {
+func ParseReviewPatch(text string, wantSpans func(oldPath, newPath string) bool) ([]UnifiedFileDiff, error) {
 	if text != "" && !strings.HasPrefix(text, "diff --git ") && !strings.HasPrefix(text, "--- ") && conflictPath(text) == "" {
 		return nil, fmt.Errorf("a pasted patch must start at a diff --git or --- header; remove commit messages and mail headers")
 	}
-	return parseUnifiedDiff(text, &reviewPatchEntry{})
+	return parseUnifiedDiff(text, &reviewPatchEntry{wantSpans: wantSpans})
 }
 
 // Combined diffs have multiple parents and cannot be described by one old
@@ -56,6 +58,8 @@ func (p *reviewPatchEntry) finishFile(fd *UnifiedFileDiff, raw string) error {
 // at a file boundary or @@ line and ends immediately before the next one.
 // This includes markers after the declared body counts have been met.
 type reviewPatchEntry struct {
+	wantSpans             func(oldPath, newPath string) bool
+	withSpans             bool
 	start, fileStart      int
 	conflict              bool
 	header                string
