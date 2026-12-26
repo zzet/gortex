@@ -1308,9 +1308,10 @@ func upsertGlobalMCPConfig(w io.Writer, path string, opts agents.ApplyOpts) (age
 	// timestamped backup already. UpsertMCPServerWithMigration rewrites
 	// a stale Gortex-authored stanza (including the older absolute-path
 	// form) in place without clobbering a user's hand-rolled wrapper.
+	wasMalformed := claudeConfigMalformed(path)
 	action, err := agents.MergeJSON(w, path, func(root map[string]any, existed bool) (bool, error) {
 		_ = existed
-		return agents.UpsertMCPServerWithMigration(root, "gortex", entry, agents.ApplyOpts{Force: opts.Force}), nil
+		return agents.UpsertMCPServerWithMigrationChecked(root, "gortex", entry, agents.ApplyOpts{Force: opts.Force})
 	}, opts)
 	if err != nil {
 		return agents.FileAction{}, err
@@ -1321,12 +1322,25 @@ func upsertGlobalMCPConfig(w io.Writer, path string, opts agents.ApplyOpts) (age
 	// uses a plain ".bak" name; we mirror the timestamp-suffix
 	// convention for global mode because the user is more likely
 	// to have edited ~/.claude.json than a project .mcp.json.
-	if existing, statErr := os.Stat(path + ".bak"); statErr == nil && !existing.IsDir() {
-		if err := os.Rename(path+".bak", fmt.Sprintf("%s.bak-%d", path, time.Now().Unix())); err != nil {
-			logWarn(w, "could not timestamp malformed-config backup: %v", err)
+	// Only rename a backup this run just wrote, and never during a
+	// dry run.
+	if !opts.DryRun && wasMalformed {
+		if existing, statErr := os.Stat(path + ".bak"); statErr == nil && !existing.IsDir() {
+			if err := os.Rename(path+".bak", fmt.Sprintf("%s.bak-%d", path, time.Now().Unix())); err != nil {
+				logWarn(w, "could not timestamp malformed-config backup: %v", err)
+			}
 		}
 	}
 	return action, nil
+}
+
+func claudeConfigMalformed(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil || len(strings.TrimSpace(string(data))) == 0 {
+		return false
+	}
+	var root map[string]any
+	return json.Unmarshal(data, &root) != nil
 }
 
 // userScopeGortexRegistered reports whether ~/.claude.json already

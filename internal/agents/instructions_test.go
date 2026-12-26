@@ -1,7 +1,10 @@
 package agents
 
 import (
+	"io"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -148,5 +151,49 @@ func TestRenderedSharedCommandScopesNativeRestrictionsToAvailableSteps(t *testin
 	}
 	if !strings.Contains(InstructionsBody, "When Gortex can serve the step:\n\n1.") {
 		t.Fatal("shared instruction workflow is not scoped to an available step")
+	}
+}
+
+func TestUpsertMarkedBlockUsesAtomicWriteAndPreservesPerm(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "AGENTS.md")
+	const before = "user text\n" + CommunitiesStartMarker + "\nold\n" + CommunitiesEndMarker + "\n"
+	if err := os.WriteFile(path, []byte(before), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	action, err := UpsertMarkedBlock(io.Discard, path, "new", CommunitiesStartMarker, CommunitiesEndMarker, ApplyOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if action.Action != ActionMerge {
+		t.Fatalf("action = %v, want merge", action.Action)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("mode = %o, want 600", perm)
+	}
+	body, _ := os.ReadFile(path)
+	if !strings.Contains(string(body), "new") || !strings.Contains(string(body), "user text") {
+		t.Errorf("unexpected content: %s", body)
+	}
+
+	// With the directory unwritable an atomic write must fail without
+	// truncating the existing file; a plain os.WriteFile would succeed.
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	if _, err := UpsertMarkedBlock(io.Discard, path, "changed-again", CommunitiesStartMarker, CommunitiesEndMarker, ApplyOpts{}); err == nil {
+		t.Fatal("expected atomic write to fail in read-only directory")
+	}
+	after, _ := os.ReadFile(path)
+	if string(after) != string(body) {
+		t.Fatalf("file was modified despite failed write: %s", after)
 	}
 }

@@ -1661,3 +1661,50 @@ func TestInitTeamDryRunMatchesRun(t *testing.T) {
 		})
 	}
 }
+
+// TestUpsertGlobalMCPConfigBackupOnlyFromThisRun guards issue #3161: a dry
+// run must leave an existing .bak alone, and a valid config must not rename
+// a backup left over from an earlier run.
+func TestUpsertGlobalMCPConfigBackupOnlyFromThisRun(t *testing.T) {
+	t.Run("dry run leaves existing backup", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, ".claude.json")
+		writeSettingsFile(t, path, `{"mcpServers":[]}`)
+		bak := path + ".bak"
+		writeSettingsFile(t, bak, "previous backup")
+		before, _ := os.ReadFile(path)
+
+		if _, err := upsertGlobalMCPConfig(io.Discard, path, agents.ApplyOpts{DryRun: true}); err == nil {
+			t.Fatal("expected error for non-object mcpServers")
+		}
+		if after, _ := os.ReadFile(path); string(after) != string(before) {
+			t.Fatalf("dry run changed %s", path)
+		}
+		if got, err := os.ReadFile(bak); err != nil || string(got) != "previous backup" {
+			t.Fatalf("backup was renamed or changed: err=%v body=%q", err, got)
+		}
+		matches, _ := filepath.Glob(path + ".bak-*")
+		if len(matches) != 0 {
+			t.Fatalf("dry run created timestamped backups: %v", matches)
+		}
+	})
+
+	t.Run("valid config leaves old backup", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, ".claude.json")
+		writeSettingsFile(t, path, `{"mcpServers":{"other":{"command":"other"}}}`)
+		bak := path + ".bak"
+		writeSettingsFile(t, bak, "old backup")
+
+		if _, err := upsertGlobalMCPConfig(io.Discard, path, agents.ApplyOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(bak); err != nil || string(got) != "old backup" {
+			t.Fatalf("unrelated backup was renamed or changed: err=%v body=%q", err, got)
+		}
+		matches, _ := filepath.Glob(path + ".bak-*")
+		if len(matches) != 0 {
+			t.Fatalf("renamed an unrelated backup: %v", matches)
+		}
+	})
+}
