@@ -59,6 +59,7 @@ func TestVerifyChanges_RustReturnConsumers(t *testing.T) {
 		{"tuple rest", pair, "(u8, u16, bool)", "let (x, ..) = crate::values();", "", true},
 		{"same tuple", pair, "(u8, /* slot */ u16)", "let (x, y) = crate::values();", "", false},
 		{"discarded", pair, "u8", "let _ = crate::values();", "", false},
+		{"plain binding", pair, "u8", "let p = crate::values();", "", true},
 		{"for", pairs, triples, "for (x, y) in crate::values() {}", "iterator item consumed by for tuple arity changed from 2 to 3", false},
 		{"closure", pairs, triples, "let _ = crate::values().map(|(x, y)| x);", "consumed by map tuple arity changed", false},
 		{"next", pairs, triples, "if let Some((x, y)) = crate::values().next() {}", "consumed by next tuple arity changed", false},
