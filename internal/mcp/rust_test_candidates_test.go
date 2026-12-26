@@ -353,6 +353,7 @@ func TestRustCargoImportedModuleCalls(t *testing.T) {
 #[cfg(test)] mod tests {
     use super::*;
     use std::{fs, io};
+    use std::io::*;
     #[test] fn from_parent() { util::helper(); }
 }
 #[cfg(test)] mod grouped {
@@ -365,9 +366,15 @@ func TestRustCargoImportedModuleCalls(t *testing.T) {
     use std::{fs, io::{self as util, Read}};
     #[test] fn alias_shadows_parent() { util::helper(); }
 }
+#[cfg(test)] mod external {
+    use std::{fs, io::{self, *}};
+    use super::*;
+    #[test] fn standard_glob() { util::helper(); }
+}
 #[cfg(test)] mod competing {
     use std::{fs, io::{self, *}};
     use super::*;
+    mod std { pub mod io { pub mod util {} } }
     #[test] fn ambiguous_glob() { util::helper(); }
 }
 #[cfg(test)] mod explicit {
@@ -385,12 +392,13 @@ func TestRustCargoImportedModuleCalls(t *testing.T) {
 	})
 	resolver.ResolveRustScopeCalls(s.graph)
 	got := s.testTargetsFor(t.Context(), []string{"src/util.rs::helper"}, 1)
-	require.Equal(t, []testTarget{{File: "src/lib.rs", Functions: []string{"from_alias", "from_crate", "from_group", "from_parent"}}}, got.targets)
+	require.Equal(t, []testTarget{{File: "src/lib.rs", Functions: []string{"from_alias", "from_crate", "from_group", "from_parent", "standard_glob"}}}, got.targets)
 	manifest, ok := textsafe.ShellQuote(filepath.Join(dir, "Cargo.toml"))
 	require.True(t, ok)
 	base := "cargo test --manifest-path " + manifest + " -p planner --lib -- --exact "
 	require.Equal(t, []string{
 		base + "explicit::from_crate",
+		base + "external::standard_glob",
 		base + "grouped::from_alias",
 		base + "grouped::from_group",
 		base + "tests::from_parent",

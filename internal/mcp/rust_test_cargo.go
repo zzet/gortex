@@ -119,7 +119,8 @@ type rustTestMount struct {
 type rustTestFile struct {
 	root    bool
 	mounts  []rustTestMount
-	imports map[string]string // inline scope + local name -> anchored use path
+	imports map[string]string   // inline scope + local name -> anchored use path
+	globs   map[string][]string // inline scope -> wildcard sources
 }
 
 // Import edges are file-wide. Keep the lexical scope from the same parse
@@ -141,6 +142,13 @@ func (f *rustTestFile) binding(n *sitter.Node, src []byte, scope string) {
 		rustTestUse(n.ChildByFieldName("argument"), src, "", func(name, target string) {
 			if conditional {
 				target = ""
+			}
+			if name == "*" {
+				if f.globs == nil {
+					f.globs = make(map[string][]string)
+				}
+				f.globs[scope] = append(f.globs[scope], target)
+				return
 			}
 			f.recordBinding(scope+name, target)
 		})
@@ -164,11 +172,7 @@ func rustTestUse(arg *sitter.Node, src []byte, prefix string, bind func(name, ta
 		}
 		return
 	case "use_wildcard":
-		if prefix+arg.Content(src) == "super::*" {
-			bind("*", "super")
-		} else {
-			bind("*", "")
-		}
+		bind("*", strings.TrimSuffix(prefix+arg.Content(src), "::*"))
 		return
 	case "use_as_clause":
 		name, item = rustField(arg, "alias", src), rustField(arg, "path", src)
@@ -193,6 +197,26 @@ func rustTestUse(arg *sitter.Node, src []byte, prefix string, bind func(name, ta
 		return
 	}
 	bind(name, prefix+item)
+}
+
+// Check after collecting the entire scope: a later alias or module can
+// shadow even a standard-library name. Unknown sources still compete.
+func (f rustTestFile) importsParent(scope string) bool {
+	parent := false
+	for _, source := range f.globs[scope] {
+		if source == "super" {
+			parent = true
+			continue
+		}
+		head, _, _ := strings.Cut(source, "::")
+		if head != "std" && head != "core" && head != "alloc" {
+			return false
+		}
+		if _, local := f.imports[scope+head]; local {
+			return false
+		}
+	}
+	return parent
 }
 
 func (f *rustTestFile) recordBinding(key, target string) {
@@ -344,7 +368,7 @@ func (t *rustTestTarget) matches(from, to *graph.Node, p string, test *graph.Nod
 			if head != "crate" && head != "self" && head != "super" && len(t.modules[file]) != 0 {
 				return false // unanchored imports need separate proof
 			}
-		} else if len(t.modules[file]) != 0 && imports[scope+"*"] == "super" {
+		} else if len(t.modules[file]) != 0 && t.cache[caller].importsParent(scope) {
 			head, p = "super", "super::"+p
 		}
 	}
