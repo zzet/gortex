@@ -353,3 +353,27 @@ func TestResolvePythonInitCalls_NarrowsWalkToPythonFiles(t *testing.T) {
 		assert.Len(t, findCallEdges(g, "app.py::run", "app.py::PySvc.__init__"), 1)
 	})
 }
+
+// A decorator (`@setup`) leaves a node of its name that every use shares and
+// that carries the path of one of them. It isn't a class: the call of the
+// decorator still ends at its function, in the file with that path and in one
+// that imports from it.
+func TestPythonDecoratorCallKeepsItsFunction(t *testing.T) {
+	g := indexPythonInitTestGraph(t, map[string]string{
+		"pkg/__init__.py": "",
+		"pkg/scaffold.py": "def setup(f):\n    return f\n",
+		"pkg/app.py":      "from .scaffold import setup\n\n\nclass App:\n    @setup\n    def run(self):\n        pass\n",
+		"pkg/blue.py":     "from .app import App\nfrom .scaffold import setup\n\n\nclass Blue:\n    @setup\n    def run(self):\n        return App()\n",
+	})
+	require.NotNil(t, g.GetNode("annotation::python::setup"), "the case needs the shared node")
+	for _, file := range []string{"pkg/app.py", "pkg/blue.py"} {
+		var to []string
+		for _, e := range g.GetOutEdges(file) {
+			if e.Kind == graph.EdgeCalls {
+				to = append(to, e.To)
+			}
+		}
+		assert.Equal(t, []string{"pkg/scaffold.py::setup"}, to, "calls of %s", file)
+	}
+	assert.Len(t, findCallEdges(g, "pkg/blue.py::Blue.run", "pkg/app.py::App"), 1, "a class is still found")
+}

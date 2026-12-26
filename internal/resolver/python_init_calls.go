@@ -461,7 +461,7 @@ func (r *Resolver) pickImportedPythonTypeCallee(callerFile string, candidates []
 	}
 	var pyTypes []*graph.Node
 	for _, c := range candidates {
-		if c != nil && c.Kind == graph.KindType && c.Language == "python" && c.FilePath != "" {
+		if isPythonClassNode(c) {
 			pyTypes = append(pyTypes, c)
 		}
 	}
@@ -512,6 +512,13 @@ func (r *Resolver) pickImportedPythonTypeCallee(callerFile string, candidates []
 		match = c
 	}
 	return match
+}
+
+// isPythonClassNode reports whether n is a Python class in a file. The node that
+// all uses of a decorator share is a type as well, but no class.
+func isPythonClassNode(n *graph.Node) bool {
+	return n != nil && n.Kind == graph.KindType && n.Language == "python" && n.FilePath != "" &&
+		n.Meta["kind"] != "annotation"
 }
 
 func pyRelStemMatchesFile(filePath, stem string) bool {
