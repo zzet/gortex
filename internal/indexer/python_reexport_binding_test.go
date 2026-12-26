@@ -244,6 +244,13 @@ func TestPythonReexportRemovedBySaveKeepsOldTarget(t *testing.T) {
 
 func indexPythonRepo(t *testing.T, storeKind, dir string) (graph.Store, *Indexer) {
 	t.Helper()
+	return indexPythonRepoWithPrefix(t, storeKind, dir, "repo")
+}
+
+// indexPythonRepoWithPrefix is indexPythonRepo with the repository prefix
+// given; "" indexes a single-repository graph.
+func indexPythonRepoWithPrefix(t *testing.T, storeKind, dir, prefix string) (graph.Store, *Indexer) {
+	t.Helper()
 	var store graph.Store = graph.New()
 	if storeKind == "sqlite" {
 		_, store = newSQLiteIndexer(t)
@@ -251,7 +258,9 @@ func indexPythonRepo(t *testing.T, storeKind, dir string) (graph.Store, *Indexer
 	registry := newTestRegistry()
 	registry.Register(languages.NewPythonExtractor())
 	idx := New(store, registry, config.Default().Index, zap.NewNop())
-	idx.SetRepoPrefix("repo")
+	if prefix != "" {
+		idx.SetRepoPrefix(prefix)
+	}
 	_, err := idx.Index(dir)
 	require.NoError(t, err)
 	idx.ResolveAll()
