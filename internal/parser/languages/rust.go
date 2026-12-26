@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -468,6 +469,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	assertedArc := emitRustAssertedFields(root, funcRanges, filePath, src, result)
 	parentGlobNames, parentGlob := rustParentGlobImports(root, src)
+	selectorEvidence := map[string]string{}
 	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
 		if callerID == "" {
@@ -498,6 +500,23 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			} else {
 				bindings := rustReceiverBindings{paramsByFunc[callerID], fallibleLocals[callerID], locals, src}
 				edge.Meta = bindings.selector(c)
+				// Same-line selector calls with the same name but
+				// different receiver evidence would collapse to one
+				// graph edge (identity is from/to/kind/file/line),
+				// overwriting the first call's evidence. Give later
+				// distinct evidence its own placeholder identity;
+				// identical evidence keeps collapsing as before.
+				if strings.HasPrefix(target, "*.") {
+					sig := rustSelectorCollisionSig(c, edge.Meta)
+					ekey := callerID + "\x00" + target + "\x00" + strconv.Itoa(c.line)
+					if prev, seen := selectorEvidence[ekey]; seen {
+						if prev != sig {
+							edge.To = graph.UnresolvedMarker + "rust_recvsel/" + sig + "/" + target
+						}
+					} else {
+						selectorEvidence[ekey] = sig
+					}
+				}
 			}
 			// Record a self/Self receiver so the Rust scope resolver can
 			// bind a `self.method()` selector to the enclosing impl type

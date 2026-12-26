@@ -2,6 +2,7 @@ package languages
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -241,6 +242,26 @@ func (b rustReceiverBindings) selector(c rustDeferredCall) map[string]any {
 		chain, site = previous+"."+tail, at
 	}
 	return nil
+}
+
+// rustSelectorCollisionSig fingerprints a selector call's receiver
+// evidence so same-line calls with the same method name but different
+// receivers keep distinct placeholder identities (graph edge identity
+// is from/to/kind/file/line, so identical placeholders would collapse
+// and overwrite each other's evidence).
+func rustSelectorCollisionSig(c rustDeferredCall, meta map[string]any) string {
+	parts := []string{c.receiver, c.receiverChain}
+	for _, k := range []string{"receiver_type", "rust_recv_expr", "rust_chain_root", "rust_recv", "macroReceiverType"} {
+		if v, _ := meta[k].(string); v != "" {
+			parts = append(parts, v)
+		}
+	}
+	h := uint32(2166136261)
+	for _, b := range []byte(strings.Join(parts, "\x00")) {
+		h ^= uint32(b)
+		h *= 16777619
+	}
+	return strconv.FormatUint(uint64(h), 16)
 }
 
 func plainRustTypeName(value string) bool {
