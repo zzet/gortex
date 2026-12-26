@@ -200,7 +200,8 @@ func (r *phpNameResolver) namespaceAt(line int) string {
 // name is an import if the file imports it, and otherwise names a class in the
 // current namespace. Returns "" when nothing can be said.
 func (r *phpNameResolver) resolve(raw string, line int) string {
-	raw = strings.TrimSpace(raw)
+	// The nullable `?` is not part of the class name.
+	raw = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "?"))
 	if raw == "" {
 		return ""
 	}
