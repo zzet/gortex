@@ -173,7 +173,6 @@ func emitMakeRecipeCallEdges(filePath string, lines []string, tops []makeTopHit,
 			}
 		}
 		fromID := filePath + "::" + t.name
-		seenCallEdges := map[string]bool{}
 		// Recipe lines are indented (tab or space) — not the target
 		// header line itself.
 		for ln := t.line + 1; ln <= end && ln <= len(lines); ln++ {
@@ -189,11 +188,6 @@ func emitMakeRecipeCallEdges(filePath string, lines []string, tops []makeTopHit,
 			if callee == "" || callee == t.name {
 				continue
 			}
-			key := callee + "@" + lineToKey(ln)
-			if seenCallEdges[key] {
-				continue
-			}
-			seenCallEdges[key] = true
 			result.Edges = append(result.Edges, &graph.Edge{
 				From:     fromID,
 				To:       filePath + "::" + callee,
@@ -277,10 +271,6 @@ func firstWord(s string) string {
 		}
 	}
 	return s
-}
-
-func lineToKey(ln int) string {
-	return strings.Repeat(" ", ln%8) + "."
 }
 
 // isMakeDirective filters out reserved-word collisions that the

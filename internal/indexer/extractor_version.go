@@ -58,6 +58,7 @@ var extractorVersions = map[string]int{
 	"dart":       3,  // HTTP consumers record host/external metadata and skip unresolved dynamic root calls (was: a type's `implements` clause emits declared implements edges)
 	"objc":       2,  // an @interface's adopted protocols emit declared implements edges
 	"objcpp":     2,  // .mm files run the Objective-C extractor: adopted protocols emit declared implements edges
+	"makefile":   2,  // the same recipe call eight lines apart keeps both call edges
 	"sql":        2,  // dollar-quoted bodies are blanked before parsing so a plpgsql body the grammar cannot read no longer drops its CREATE FUNCTION; CREATE PROCEDURE is indexed
 	"nelua":      1,  // initial Tree-sitter extractor
 	"julia":      3,  // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
@@ -187,6 +188,8 @@ var extractorSaltExtLang = map[string]string{
 	".properties": "properties",
 	".ini":        "ini",
 	".env":        "dotenv",
+	".mk":         "makefile",
+	".make":       "makefile",
 }
 
 // ExtractorLangForFile returns the primary extractor-staleness language key for a
@@ -206,6 +209,10 @@ func extractorVersionExtension(rel string) string {
 	}
 	if strings.HasPrefix(base, ".env.") {
 		return ".env"
+	}
+	switch base {
+	case "Makefile", "GNUmakefile", "makefile":
+		return ".mk"
 	}
 	ext := filepath.Ext(rel)
 	switch ext {
