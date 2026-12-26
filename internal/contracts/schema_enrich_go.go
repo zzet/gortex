@@ -40,10 +40,10 @@ var goStdlibEncodeRe = regexp.MustCompile(`json\.NewEncoder\([^)]+\)\.Encode\(\s
 // only for the leading letter so `WriteJSON` still matches.
 var goWriteJSONRe = regexp.MustCompile(`\b(?:[A-Za-z_]\w*\.)?(?:[Rr]espond|[Ww]rite|[Ss]end|[Rr]ender)(?:JSON|Json)\(\s*\w+\s*,\s*([^,]+?)\s*,\s*([^)]+?)\s*\)`)
 
-// (Envelope splitting now uses splitMapLiteralBody — a brace/bracket-
-// balanced byte walker — rather than a regex. The regex form
-// truncated nested literals like `[]any{evt1, evt2}` at the first
-// `}` and produced unusable expr values like `"[]any{"`.)
+// (Envelope splitting now reads the map literal's entries from the Go AST,
+// see buildEnvelopeFromEntries in bodyfacts_apply.go, rather than a regex.
+// The regex form truncated nested literals like `[]any{evt1, evt2}` at the
+// first `}` and produced unusable expr values like `"[]any{"`.)
 
 // r.URL.Query().Get("x"), r.FormValue("x"), r.PostFormValue("x").
 var goQueryParamRe = regexp.MustCompile(`\b(?:URL\.Query\(\)\.Get|FormValue|PostFormValue)\(\s*["` + "`" + `]([^"` + "`" + `]+)["` + "`" + `]\s*\)`)

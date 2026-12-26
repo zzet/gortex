@@ -3,8 +3,9 @@ package mcp
 // MCP entrypoint for the Temporal dispatch LLM verification pass.
 //
 // PURPOSE — make resolver.VerifyTemporalEdges reachable from the MCP `analyze`
-// surface (the CLI host that originally drove it was removed; analyze is now
-// MCP-only). `analyze kind=temporal_verify` runs the precision backstop over
+// surface (the CLI host that originally drove it was removed; the CLI now
+// reaches it through this tool as `gortex analyze --kind temporal_verify`).
+// `analyze kind=temporal_verify` runs the precision backstop over
 // the active graph's low-confidence Temporal dispatch edges, promoting LLM-
 // confirmed edges and suppressing rejected ones, and returns the canonical
 // verify report.

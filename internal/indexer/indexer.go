@@ -5503,8 +5503,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// impact seed here. The eager pass was retired because the
 			// breakeven was untenable on monorepo graphs (k8s:
 			// ~2000 s build to save ~10 ms per query, ~200 k-query
-			// breakeven). reach.Lookup now computes the BFS on first
-			// access per seed and caches the result. The
+			// breakeven). reach.Lookup now computes the BFS on demand
+			// for a seed with no stamped tiers and does not store the
+			// result. The
 			// InvalidateIndex call bumps the build counter so any
 			// stale stamps from a prior build (e.g. snapshot reload
 			// before a partial mutation) no longer shadow the live

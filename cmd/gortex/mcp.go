@@ -758,7 +758,7 @@ func serveEmbeddedMCP(cmd *cobra.Command, logger *zap.Logger, start embeddedMCPS
 // The coalescing that makes an idle agent session cheap was built for the
 // daemon: a long-lived process where losing the last minute of accounting on
 // a crash is nothing against the ~37 KB sidecar transaction every read-only
-// tool call used to pay. A `gortex mcp` / `gortex server` process is the
+// tool call used to pay. A `gortex mcp` process is the
 // other shape — MCP hosts SIGKILL their stdio servers, and a whole session
 // can be shorter than the default window, which is the flat-file era's
 // "permanently empty under SIGKILLing MCP clients" bug all over again. So the
