@@ -4066,6 +4066,12 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 		r.notePendingAttributionFilesLocked([]string{filePath})
 		return stats
 	}
+	stats.ownFiles = ownFileSet([]string{filePath})
+	r.relinkGoRootPackageUses([]string{filePath}, stats)
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked([]string{filePath})
+		return stats
+	}
 
 	// Establish whether this edit left any work before building the four
 	// graph-wide pass indexes. Generated assets and source saves that carry
@@ -4563,6 +4569,15 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		outcome = "write_refused"
 		return stats
 	}
+	// The relink binds uses before the frontier is read, so the pass names its
+	// own files here.
+	stats.ownFiles = ownFileSet(filePaths)
+	r.relinkGoRootPackageUses(filePaths, stats)
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked(filePaths)
+		outcome = "write_refused"
+		return stats
+	}
 
 	finish = r.startIncrementalPhase(logger, "pending_collect")
 	frontier = r.collectIncrementalFileFrontier(filePaths)
@@ -4571,10 +4586,6 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		r.notePendingAttributionFilesLocked(frontier.paths)
 		outcome = "write_refused"
 		return stats
-	}
-	stats.ownFiles = make(map[string]struct{}, len(frontier.paths))
-	for _, path := range frontier.paths {
-		stats.ownFiles[path] = struct{}{}
 	}
 	// Compare after both legs: the incoming one may bind a still-pending
 	// outgoing parent. A refused outgoing write has no complete new surface.
@@ -6133,6 +6144,14 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 		if c := r.goRootPackageByClause(e, importPath, callerRepo, candidates, goOwnership); c != nil {
 			e.To = c.ID
 			e.CrossRepo = false
+			// Only the import path ties the use to the root folder. A restub
+			// leaves the bare name, so the path has to stay with the edge for the
+			// use to find the package again (relinkGoRootPackageUses).
+			e.Meta = maps.Clone(e.Meta)
+			if e.Meta == nil {
+				e.Meta = make(map[string]any)
+			}
+			e.Meta[goSelectorMeta] = spec
 			stats.Resolved++
 			return
 		}

@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -160,5 +161,162 @@ func TestGoRootPackageUsesStayInRepository(t *testing.T) {
 				require.Equal(t, tc.want, links(g, prefix))
 			})
 		}
+	}
+}
+
+// Nothing ties the import path of a root package without a go.mod to its
+// folder, so a save of a root file has to find the uses in other packages.
+func TestGoRootPackageUsesRelinkAfterRootFileSave(t *testing.T) {
+	const declared = "package root\n\ntype R struct{}\n\nfunc F() {}\n"
+	files := map[string]string{
+		"r.go":      declared,
+		"r_test.go": goSelectorUse("root_test", "example.com/root"),
+		"cmd/m.go":  goSelectorUse("main", "example.com/root"),
+		"cmd/s.go":  "package main\n\nimport _ \"example.com/root/sub\"\n", // shows the path of the root
+		"sub/s.go":  "package sub\n",
+	}
+	users := []string{"repo/r_test.go", "repo/cmd/m.go"}
+	const gone = "\x00" // the save deletes the file
+	for name, tc := range map[string]struct {
+		extra map[string]string   // optional file overrides before indexing
+		saves []map[string]string // each is one incremental save
+		want  []string            // where the uses link at the end
+	}{
+		"root file deleted and restored": {
+			saves: []map[string]string{{"r.go": gone}, {"r.go": declared}},
+			want:  []string{"repo/r.go::F", "repo/r.go::R"},
+		},
+		"code moves to another root file in one save": {
+			saves: []map[string]string{{"r.go": "package root\n", "moved.go": declared}},
+			want:  []string{"repo/moved.go::F", "repo/moved.go::R"},
+		},
+		"code moves to another root file, the old file saved first": {
+			saves: []map[string]string{{"r.go": "package root\n"}, {"moved.go": declared}},
+			want:  []string{"repo/moved.go::F", "repo/moved.go::R"},
+		},
+		"code moves to another root file with rival symbols in another package": {
+			extra: map[string]string{"sub/s.go": "package sub\n\ntype R struct{}\n\nfunc F() {}\n"},
+			saves: []map[string]string{{"r.go": "package root\n"}, {"moved.go": declared}},
+			want:  []string{"repo/moved.go::F", "repo/moved.go::R"},
+		},
+		"code moves to another root file, the new file saved first": {
+			saves: []map[string]string{{"moved.go": declared}, {"r.go": "package root\n"}},
+			want:  []string{"repo/moved.go::F", "repo/moved.go::R"},
+		},
+		"code moves to a new root file and the old file is deleted": {
+			saves: []map[string]string{{"r.go": gone}, {"moved.go": declared}},
+			want:  []string{"repo/moved.go::F", "repo/moved.go::R"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			for file, body := range files {
+				writeFileMk(t, filepath.Join(dir, filepath.FromSlash(file)), body)
+			}
+			for file, body := range tc.extra {
+				writeFileMk(t, filepath.Join(dir, filepath.FromSlash(file)), body)
+			}
+			// Every edge of the using files, so the saves have to leave what an index leaves.
+			uses := func(g graph.Store) (edges, targets []string) {
+				for _, e := range g.AllEdges() {
+					if !slices.Contains(users, e.FilePath) {
+						continue
+					}
+					edges = append(edges, e.From+" -"+string(e.Kind)+"-> "+e.To+" ("+e.Origin+")")
+					if (strings.HasSuffix(e.To, "::R") || strings.HasSuffix(e.To, "::F")) && !slices.Contains(targets, e.To) {
+						targets = append(targets, e.To)
+					}
+				}
+				slices.Sort(edges)
+				slices.Sort(targets)
+				return edges, targets
+			}
+			mi, store := fnValueSQLiteMultiIndexer(t, dir)
+			_, linked := uses(store)
+			require.Equal(t, []string{"repo/r.go::F", "repo/r.go::R"}, linked, "new index")
+			for _, save := range tc.saves {
+				var paths []string
+				for file, body := range save {
+					path := filepath.Join(dir, filepath.FromSlash(file))
+					if body == gone {
+						require.NoError(t, os.Remove(path))
+					} else {
+						writeFile(t, path, body)
+					}
+					paths = append(paths, path)
+				}
+				_, err := mi.IncrementalReindexRepo("repo", paths)
+				require.NoError(t, err)
+			}
+			edges, linked := uses(store)
+			require.Equal(t, tc.want, linked, "after the last save")
+			_, full := fnValueSQLiteMultiIndexer(t, dir)
+			wantEdges, _ := uses(full)
+			require.Equal(t, wantEdges, edges, "the edges of a full reindex")
+		})
+	}
+}
+
+// Single-file saves via IndexFile (ResolveFileAndIncoming) and disabled
+// external-call synthesis (dep::<path>::<name> calls) must also relink.
+func TestGoRootPackageUsesRelinkViaIndexFile(t *testing.T) {
+	const declared = "package root\n\ntype R struct{}\n\nfunc F() {}\n"
+	files := map[string]string{
+		"r.go":      declared,
+		"r_test.go": goSelectorUse("root_test", "example.com/root"),
+		"cmd/m.go":  goSelectorUse("main", "example.com/root"),
+		"cmd/s.go":  "package main\n\nimport _ \"example.com/root/sub\"\n",
+		"sub/s.go":  "package sub\n\ntype R struct{}\n\nfunc F() {}\n",
+	}
+	users := []string{"r_test.go", "cmd/m.go"}
+	uses := func(g graph.Store) (edges, targets []string) {
+		for _, e := range g.AllEdges() {
+			if !slices.Contains(users, e.FilePath) {
+				continue
+			}
+			edges = append(edges, e.From+" -"+string(e.Kind)+"-> "+e.To+" ("+e.Origin+")")
+			if (strings.HasSuffix(e.To, "::R") || strings.HasSuffix(e.To, "::F")) && !slices.Contains(targets, e.To) {
+				targets = append(targets, e.To)
+			}
+		}
+		slices.Sort(edges)
+		slices.Sort(targets)
+		return edges, targets
+	}
+	for _, synth := range []bool{true, false} {
+		label := "synth_on"
+		if !synth {
+			label = "synth_off"
+		}
+		t.Run(label, func(t *testing.T) {
+			dir := t.TempDir()
+			for file, body := range files {
+				writeFileMk(t, filepath.Join(dir, filepath.FromSlash(file)), body)
+			}
+			cfg := config.Default().Index
+			synthVal := synth
+			cfg.SynthesizeExternalCalls = &synthVal
+			store := graph.New()
+			idx := New(store, newTestRegistry(), cfg, zap.NewNop())
+			_, err := idx.Index(dir)
+			require.NoError(t, err)
+			_, linked := uses(store)
+			require.Equal(t, []string{"r.go::F", "r.go::R"}, linked, "new index")
+
+			// Two-save move via IndexFile with rival R/F in sub/s.go.
+			writeFile(t, filepath.Join(dir, "r.go"), "package root\n")
+			require.NoError(t, idx.IndexFile(filepath.Join(dir, "r.go")))
+			writeFile(t, filepath.Join(dir, "moved.go"), declared)
+			require.NoError(t, idx.IndexFile(filepath.Join(dir, "moved.go")))
+
+			edges, linked := uses(store)
+			require.Equal(t, []string{"moved.go::F", "moved.go::R"}, linked, "after IndexFile move")
+
+			full := graph.New()
+			_, err = New(full, newTestRegistry(), cfg, zap.NewNop()).Index(dir)
+			require.NoError(t, err)
+			wantEdges, _ := uses(full)
+			require.Equal(t, wantEdges, edges, "the edges of a full reindex")
+		})
 	}
 }

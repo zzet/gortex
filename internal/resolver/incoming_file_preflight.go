@@ -100,6 +100,16 @@ func incrementalFilePaths(filePaths []string) []string {
 	return paths
 }
 
+// ownFileSet is the frontier of filePaths as the set a pass keeps of its own files.
+func ownFileSet(filePaths []string) map[string]struct{} {
+	paths := incrementalFilePaths(filePaths)
+	own := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		own[path] = struct{}{}
+	}
+	return own
+}
+
 // incomingStubKeys is the deduplicated stub-key set an incoming leg reads for
 // nodes, followed by extra.
 func incomingStubKeys(nodes iter.Seq[*graph.Node], extra []string) []string {

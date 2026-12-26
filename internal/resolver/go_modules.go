@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"context"
 	"maps"
 	"path"
 	"slices"
@@ -277,6 +278,184 @@ func (r *Resolver) goFolderInRepo(repo, folder string) bool {
 	return false
 }
 
+// relinkGoRootPackageUses links again the uses that a root package without a
+// go.mod lost with a declaration. Only the import path ties such a use to the
+// root folder, and the incoming leg looks for a name:
+//
+//   - Deleting a root file reads its importers again from source. That leaves
+//     them at dep::<path>::<name>, a call at the external-call node of the path.
+//   - Taking a declaration out of a root file parks them under the bare name,
+//     with the path in go_selector.
+//
+// Each use is resolved from the extern form that a whole index resolves, and
+// stays as it is unless that links it to a declaration. The caller runs this
+// before it reads its frontier, which then holds the uses as this leaves them.
+func (r *Resolver) relinkGoRootPackageUses(filePaths []string, stats *ResolveStats) {
+	var saved []string
+	for _, file := range filePaths {
+		// A root file is <name>.go, in a prefixed graph <repository>/<name>.go.
+		if strings.HasSuffix(file, ".go") && strings.Count(file, "/") <= 1 {
+			saved = append(saved, file)
+		}
+	}
+	if len(saved) == 0 {
+		return
+	}
+	nodesByFile := r.graph.GetFileNodesByPaths(saved)
+	specs := make(map[string]string)             // dep::<path>::<name> -> <path>::<name>
+	calls := make(map[string]struct{})           // external-call::dep::<path>
+	imported := make(map[string]map[string]bool) // repository -> import paths of its Go files
+	rootRepos := make(map[string]struct{})
+	var roots []string
+	var declared []*graph.Node
+	for _, file := range saved {
+		nodes := nodesByFile[file]
+		if len(nodes) == 0 || nodes[0] == nil {
+			continue // deleted: its importers were read again from source
+		}
+		repo := nodes[0].RepoPrefix
+		if r.goModules[repo] != "" || filePathDir(file) != goRootDir(repo) {
+			continue
+		}
+		roots = append(roots, file)
+		rootRepos[repo] = struct{}{}
+		for _, n := range nodes {
+			if n == nil || n.Language != "go" || n.Name == "" || !goPackageLevelKind(n.Kind) {
+				continue
+			}
+			pkg := r.goPackageForNode(n)
+			if pkg == "" || pkg == "main" {
+				continue
+			}
+			declared = append(declared, n)
+			paths, read := imported[repo]
+			if !read {
+				paths = make(map[string]bool)
+				for _, imp := range graph.ReadRepoNodesByKindsWithMetaKey(r.graph, repo, "", []graph.NodeKind{graph.KindImport}, "path") {
+					if importPath, _ := imp.Meta["path"].(string); imp.Language == "go" && importPath != "" {
+						paths[importPath] = true
+					}
+				}
+				imported[repo] = paths
+			}
+			for importPath := range paths {
+				if importPath[strings.LastIndexByte(importPath, '/')+1:] == pkg {
+					specs["dep::"+importPath+"::"+n.Name] = importPath + "::" + n.Name
+					calls[externalCallPrefix+"dep::"+importPath] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(roots) == 0 {
+		return
+	}
+	// Admit dep/external-call keys separately from unresolved::<name> keys so a
+	// large bare-name bucket cannot starve dep relinking, and so the unresolved
+	// key set matches the frontier's admission charge key.
+	depKeys := make([]string, 0, len(specs)+len(calls))
+	depKeys = append(depKeys, slices.Sorted(maps.Keys(specs))...)
+	depKeys = append(depKeys, slices.Sorted(maps.Keys(calls))...)
+	stubKeys := incomingStubKeys(slices.Values(declared), r.vanishedDeclarationKeys(roots, nodesByFile))
+	if len(depKeys) == 0 && len(stubKeys) == 0 {
+		return
+	}
+	var stored, probes []*graph.Edge
+	collect := func(keys []string) {
+		if len(keys) == 0 {
+			return
+		}
+		inByKey, fact, err := graph.AdmitIncomingRowsBounded(context.Background(), r.graph.GetInEdgesByNodeIDs, keys, nil)
+		recordIncomingAdmission(stats, keys, fact, err)
+		if err != nil {
+			logIncomingAdmissionRefusal(r.logger, "go_root_package", len(keys), fact, err)
+			return
+		}
+		for _, key := range keys {
+			for _, e := range inByKey[key] {
+				if e == nil || e.To != key || !strings.HasSuffix(e.FilePath, ".go") {
+					continue
+				}
+				spec := specs[key]
+				_, call := calls[key]
+				if call {
+					target, _ := e.Meta["go_extern_target"].(string)
+					spec = specs[target]
+				} else if graph.IsUnresolvedTarget(key) {
+					spec, _ = e.Meta[goSelectorMeta].(string)
+					if !strings.HasSuffix(spec, "::"+graph.UnresolvedName(key)) {
+						continue // parked under the name for another reason
+					}
+				}
+				if spec == "" {
+					continue
+				}
+				callerRepo := r.callerRepoPrefix(e)
+				if _, inScope := rootRepos[callerRepo]; !inScope || r.goModules[callerRepo] != "" {
+					continue
+				}
+				probe := *e
+				probe.Meta = maps.Clone(e.Meta)
+				if call {
+					// As the call was before it moved to the node of its package.
+					probe.Origin, probe.Confidence, probe.ConfidenceLabel = "", 0, ""
+					delete(probe.Meta, "external_call")
+					delete(probe.Meta, "go_extern_target")
+				}
+				// Re-prove go_selector during resolveEdge rather than carrying a stale value.
+				delete(probe.Meta, goSelectorMeta)
+				probe.To = graph.UnresolvedMarker + "extern::" + spec
+				stored, probes = append(stored, e), append(probes, &probe)
+			}
+		}
+	}
+	collect(depKeys)
+	collect(stubKeys)
+	if len(probes) == 0 {
+		return
+	}
+	if err := r.warmLookupCache(probes); err != nil {
+		r.logger.Warn("resolver: lookup cache warm failed for Go root package relink", zap.Error(err))
+		return
+	}
+	defer r.clearLookupCache()
+	clear := r.buildPassIndexesForPending(probes)
+	defer clear()
+	var batch []graph.EdgeReindex
+	var jobs []reindexJob
+	for i, probe := range probes {
+		stashed, prevTo := restubStash(probe)
+		// The pass counts the links it writes, not the uses that stay as they are.
+		oldTo, changed := r.resolveEdge(probe, &ResolveStats{})
+		if !changed || graph.IsUnresolvedTarget(probe.To) || isSyntheticResolveTarget(probe.To) {
+			continue
+		}
+		graph.RestoreRestubProvenance(probe)
+		clearEdgeTerminal(probe)
+		e := stored[i]
+		reindex := graph.EdgeReindex{Edge: e, OldTo: e.To, OldKind: e.Kind}
+		*e = *probe
+		batch = append(batch, reindex)
+		roundTrip := stashed && prevTo != "" && prevTo == e.To
+		// oldTo is the extern form, which keeps the link out of the guard
+		// against name-only guesses, as in a whole index.
+		jobs = append(jobs, reindexJob{
+			edge: e, oldTo: oldTo, oldKind: reindex.OldKind, newTo: e.To, kind: e.Kind,
+			confidence: e.Confidence, origin: e.Origin,
+			restubRoundTrip: roundTrip,
+			parentRebind:    !roundTrip && concreteParentBinding(e),
+		})
+		stats.Resolved++
+		stats.noteBound(e)
+		if !roundTrip && e.FilePath != "" {
+			if stats.ReboundFiles == nil {
+				stats.ReboundFiles = make(map[string]struct{})
+			}
+			stats.ReboundFiles[e.FilePath] = struct{}{}
+		}
+	}
+	r.applyIncrementalReindexesLocked(batch, jobs, stats)
+}
+
 func goModulePreciseLocal(modules map[string]string, importPath string, candidates []*graph.Node, callerRepo, replacementDir string) goModuleMatch {
 	ownModule := modules[callerRepo]
 	ownDir := ""
@@ -460,16 +639,28 @@ func (r *Resolver) tryResolvePreservedGoSelector(e *graph.Edge, funcName string,
 		return false
 	}
 	importPath := spec[:sep]
+	callerRepo := r.callerRepoPrefix(e)
 	candidates, err := r.cachedFindExternNodesByName(funcName, e)
 	if err != nil {
 		r.logger.Warn("resolver: preserved Go selector candidate lookup failed",
 			zap.String("selector", spec), zap.Error(err))
+		if r.goModules[callerRepo] == "" {
+			stats.Unresolved++
+			return true
+		}
 		return false
 	}
 	probe := *e
 	probe.To = graph.UnresolvedMarker + "extern::" + spec
 	gate := r.goImportGateForEdge(&probe, importPath)
-	if !r.resolveGoModuleExtern(&probe, importPath, r.callerRepoPrefix(e), gate.filterNodes(candidates), stats) {
+	if !r.resolveGoModuleExtern(&probe, importPath, callerRepo, gate.filterNodes(candidates), stats) {
+		if r.goModules[callerRepo] == "" {
+			// A package-qualified selector in a go.mod-less repo must stay
+			// parked until its package declares the symbol again; falling
+			// through to bare-name matching would hijack it to another package.
+			stats.Unresolved++
+			return true
+		}
 		return false
 	}
 	*e = probe
