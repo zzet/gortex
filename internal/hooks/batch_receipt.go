@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/agents"
@@ -31,7 +32,11 @@ func localBatchServer(host string, input HookInput) bool {
 		config := firstNonEmpty(os.Getenv("CLAUDE_CONFIG_DIR"), home)
 		paths = []string{filepath.Join(project, ".mcp.json"), filepath.Join(config, ".claude.json")}
 	case "opencode":
-		paths = []string{filepath.Join(input.CWD, "opencode.jsonc"), filepath.Join(input.CWD, "opencode.json"), opencode.GlobalConfigPath(home)}
+		paths = []string{filepath.Join(input.CWD, "opencode.jsonc"), filepath.Join(input.CWD, "opencode.json")}
+		// OPENCODE_CONFIG may itself point to the project file.
+		if global := filepath.Clean(opencode.GlobalConfigPath(home)); !slices.Contains(paths, global) {
+			paths = append(paths, global)
+		}
 	case "antigravity":
 		paths = []string{filepath.Join(home, ".gemini", "config", "mcp_config.json"), filepath.Join(home, ".gemini", "antigravity", "mcp_config.json")}
 	}
@@ -51,6 +56,24 @@ func localBatchServer(host string, input HookInput) bool {
 		}
 		servers, _ := config[section].(map[string]any)
 		raw, present := servers["gortex"]
+		if host == "opencode" {
+			// V2 moved registrations under mcp.servers. The native tool event,
+			// not a codemode setting, identifies a direct call. Never guess
+			// between registrations or across config scopes.
+			nested, ok := servers["servers"].(map[string]any)
+			if _, configured := servers["servers"]; configured && !ok {
+				return false
+			}
+			if v2, exists := nested["gortex"]; exists {
+				if present {
+					return false
+				}
+				raw, present = v2, true
+			}
+			if found && present {
+				return false
+			}
+		}
 		if !present {
 			continue
 		}
@@ -100,23 +123,34 @@ func batchCallIdentity(host string, input HookInput) string {
 	return localizationStateHash([]string{host, input.SessionID, input.AgentID, filepath.Clean(input.CWD), input.ToolName, input.ToolUseID})
 }
 
+// Keep the existing path-only attribution when a committing request cannot
+// arm a receipt. Once armed, only verified PostToolUse evidence earns credit.
 func prepareHookBatch(host string, input HookInput) map[string]any {
 	if !isCommitBatch(input.ToolName, input.ToolInput) {
 		return nil
 	}
-	call := batchCallIdentity(host, input)
-	if call == "" || !localBatchServer(host, input) {
+	raw, explicit := batchArgument(input.ToolInput, "commit_evidence")
+	version, _ := raw.(string)
+	if explicit && version != "v1" && version != "v2" {
 		return nil
 	}
-	version, explicit := batchArgument(input.ToolInput, "commit_evidence")
-	if explicit && version != "v1" && version != "v2" {
+	updated := armHookBatch(host, input, version)
+	if updated == nil {
+		recordSessionWriteTargets(input)
+	}
+	return updated
+}
+
+func armHookBatch(host string, input HookInput, version string) map[string]any {
+	call := batchCallIdentity(host, input)
+	if call == "" || !localBatchServer(host, input) {
 		return nil
 	}
 	ack := hookBatchHandshake(input.CWD)
 	if !ack.HookBatchReceipt || ack.HookBatchEvidence != "v2" {
 		return nil
 	}
-	if !explicit {
+	if version == "" {
 		version = ack.HookBatchEvidence
 	}
 	updated := maps.Clone(input.ToolInput)

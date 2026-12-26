@@ -217,11 +217,13 @@ func bridgeToolCall(ev BridgeEvent, port int, mode Mode) (decision BridgeDecisio
 		}
 		input := bridgeWriteInput(ev)
 		if ev.IsGortexTool && ev.Event == "tool.execute.before" && isBatchTool(input.ToolName, input.ToolInput) {
-			if !ev.RecordOnly {
-				updated := prepareHookBatch("opencode", input)
-				decision.BatchAuth, _ = updated[localizationauth.ArgumentKey].(string)
-				decision.CommitEvidence, _ = updated["commit_evidence"].(string)
+			if ev.RecordOnly {
+				// Like an older plugin, a record-only event cannot pair a reply.
+				input.ToolUseID = ""
 			}
+			updated := prepareHookBatch("opencode", input)
+			decision.BatchAuth, _ = updated[localizationauth.ArgumentKey].(string)
+			decision.CommitEvidence, _ = updated["commit_evidence"].(string)
 			return
 		}
 		recordSessionWriteTargets(input)

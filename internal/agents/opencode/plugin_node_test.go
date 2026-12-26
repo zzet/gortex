@@ -214,26 +214,32 @@ func TestPluginBatchReceiptBridge(t *testing.T) {
 		t.Run(generation, func(t *testing.T) {
 			driver := `import plugin from "./gortex.mjs";
 const call = { tool: "gortex_edit", sessionID: "native", id: "c1" };
-const args = { operation: "batch", changes: [{ path: "test.go" }], options: { transaction_id: "tx" } };
+const original = { operation: "batch", changes: [{ path: "test.go" }], options: { transaction_id: "tx" } };
+const wire = (args) => JSON.parse(JSON.stringify(args));
 const hooks = {};
-let result;
+let result, sent;
 if ("` + generation + `" === "v2") {
   await plugin.setup({ tool: { hook: (name, cb) => { hooks[name] = cb; } } });
-  await hooks["execute.before"]({ ...call, input: args });
-  const after = { ...call, status: "completed", input: args, result: { content: "ORIGINAL" } };
+  const before = { ...call, input: wire(original) };
+  await hooks["execute.before"](before);
+  sent = wire(before.input);
+  const after = { ...call, status: "completed", input: wire(sent), result: { content: "ORIGINAL" } };
   await hooks["execute.after"](after);
   await hooks["execute.after"](after);
   result = after.result.content;
 } else {
   const v1 = await plugin.server();
-  const input = { ...call, callID: call.id, args };
-  await v1["tool.execute.before"](input, { args });
+  const input = { tool: call.tool, sessionID: call.sessionID, callID: call.id };
+  const before = { args: wire(original) };
+  await v1["tool.execute.before"](input, before);
+  sent = wire(before.args);
+  const after = { ...input, args: wire(sent) };
   const output = { output: "ORIGINAL" };
-  await v1["tool.execute.after"](input, output);
-  await v1["tool.execute.after"](input, output);
+  await v1["tool.execute.after"](after, output);
+  await v1["tool.execute.after"](after, output);
   result = output.output;
 }
-console.log(JSON.stringify({ toolOutput: result, structured: args }));
+console.log(JSON.stringify({ toolOutput: result, structured: sent }));
 `
 			got, capture := runDriver(t, node, driver, "batch")
 			if got.ToolOutput != "ORIGINAL" {
@@ -258,6 +264,9 @@ console.log(JSON.stringify({ toolOutput: result, structured: args }));
 				}
 				if ev["event"] != event || ev["tool_name"] != "gortex_edit" || ev["tool_use_id"] != "c1" || ev["session_id"] != "native" || ev["is_gortex_tool"] != true {
 					t.Fatalf("lost native call identity: %v", ev)
+				}
+				if i == 0 && ev["tool_input"].(map[string]any)["_gortex_terminal_auth"] != nil {
+					t.Fatalf("before-hook saw injected credentials: %v", ev)
 				}
 				if i == 1 && (ev["tool_succeeded"] != true || ev["tool_input"].(map[string]any)["_gortex_terminal_auth"] != "nonce" || strings.Contains(events[i], "ORIGINAL")) {
 					t.Fatalf("bad completion: %v", ev)

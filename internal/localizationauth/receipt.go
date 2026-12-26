@@ -1,5 +1,11 @@
 // Package localizationauth carries one-shot terminal and batch receipts
 // between the Gortex MCP server and short-lived native hook processes.
+//
+// The daemon and hooks must share the same private session directory. If
+// GORTEX_HOOK_SESSION_DIR overrides the default cache, set it for both and
+// allow access only to their user. Nonces pair calls across processes, not
+// across mutually untrusted users. A batch receipt is not proof by itself:
+// the hook checks the requested edits and both file digests against disk.
 package localizationauth
 
 import (

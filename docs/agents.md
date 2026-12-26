@@ -686,10 +686,16 @@ omp plugin install github:gortexhq/ohmypi
 The MCP config is written to a root `opencode.json` (or merged into an
 existing `opencode.json` / `opencode.jsonc`) — the files OpenCode
 actually reads. It does **not** read `.opencode/config.json`, which
-Gortex wrote historically. OpenCode's schema also differs from the
-canonical form: top-level `mcp.<name>` (not `mcpServers`), `command` is
-an array, env key is `environment`, plus a `$schema` pointer at
-`https://opencode.ai/config.json`.
+Gortex wrote historically. OpenCode 1 uses `mcp.gortex`, not `mcpServers`.
+
+**OpenCode 2:** the installer writes the older layout. For direct MCP calls,
+move the local entry to `mcp.servers.gortex` and set `codemode: false` on
+that entry. Use the same executable for the server and hook. Keep just one
+registration; the hook cannot verify which server ran an ambiguous call.
+Load the installed `gortex.js` from OpenCode 2's `plugins/` directory (plural),
+or put it in a local plugin directory as `index.js` and list the directory
+in `plugins`. See [MCP servers](https://opencode.ai/docs/mcp-servers/) and
+[plugin loading](https://opencode.ai/docs/plugins/).
 
 ### openclaw
 

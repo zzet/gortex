@@ -195,10 +195,7 @@ func boundHandler[Req, Res any](
 
 		select {
 		case got := <-done:
-			// A ready result must not authorize a receipt after the child
-			// deadline, even when both branches are ready and the parent lives.
-			if kind == "tool" && (name == "explore" && localizationContinuationChildExpired(ctx, callCtx) ||
-				(name == "edit" || name == "batch_edit") && ctx.Value(batchReceiptKey{}) != nil && receiptDeadlineExpired(callCtx)) {
+			if kind == "tool" && finishedToolResultExpired(ctx, callCtx, name) {
 				if err := ctx.Err(); err != nil {
 					var zero Res
 					return zero, err
@@ -576,6 +573,21 @@ func abandonedToolMessage(name string, timeout time.Duration, verdict mutationCo
 	return base
 }
 
+// When both select arms are ready, localization still guards its session
+// transition. Batch hooks only observe the race: suppress a late receipt,
+// never replace the result that an unhooked caller would have received.
+func finishedToolResultExpired(parent, child context.Context, name string) bool {
+	switch name {
+	case "explore":
+		return localizationContinuationChildExpired(parent, child)
+	case "edit", "batch_edit":
+		if window, _ := parent.Value(batchReceiptKey{}).(*batchReplyWindow); window != nil {
+			window.late = receiptDeadlineExpired(child)
+		}
+	}
+	return false
+}
+
 func (s *Server) boundToolHandler(h mcpserver.ToolHandlerFunc) mcpserver.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if s != nil && measuredSourceEdit(req) {
@@ -597,10 +609,11 @@ func (s *Server) runAcknowledgedEdit(ctx context.Context, req mcp.CallToolReques
 	// committer that finishes after the deadline response.
 	if req.Params.Name == "edit" || req.Params.Name == "batch_edit" {
 		if claim := localizationauth.TakeBatch(req.Params.Name, req.GetArguments()); claim != nil {
-			ctx = context.WithValue(ctx, batchReceiptKey{}, true)
+			window := &batchReplyWindow{}
+			ctx = context.WithValue(ctx, batchReceiptKey{}, window)
 			defer func() {
-				if err == nil && !receiptDeadlineExpired(ctx) {
-					publishBatchReceipt(claim, result)
+				if err == nil {
+					window.publishBatchReceipt(ctx, claim, result)
 				}
 			}()
 		}

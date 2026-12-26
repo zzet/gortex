@@ -139,6 +139,32 @@ func testOriginalWorktreeCommit(t *testing.T, version string) {
 	absent(ordinary)
 }
 
+// Model a ready result winning the select after its deadline. Ordering two
+// already-ready channels in a real select would make this check probabilistic.
+func TestBatchHookReceiptReadyAfterDeadline(t *testing.T) {
+	t.Setenv("GORTEX_HOOK_SESSION_DIR", t.TempDir())
+	for _, tool := range []string{"edit", "batch_edit"} {
+		t.Run(tool, func(t *testing.T) {
+			args := map[string]any{"commit_evidence": "v2", "edits": []batchEditItem{atomicFileEdit("f", "old", "new")}}
+			args[localizationauth.ArgumentKey] = localizationauth.BeginBatch("call", tool, args)
+			claim := localizationauth.TakeBatch(tool, args)
+			require.NotNil(t, claim)
+			window := &batchReplyWindow{}
+			parent := context.WithValue(t.Context(), batchReceiptKey{}, window)
+			child, cancel := context.WithDeadline(parent, time.Now().Add(-time.Second))
+			defer cancel()
+			slot := batchHandoffSlot{data: &batchHandoff{
+				Version: "v2", Transaction: "late", DiskStatus: "committed", Files: []batchHandoffFile{{Path: "f"}},
+			}}
+			result := slot.attach(mcplib.NewToolResultText("successful commit"))
+			require.False(t, finishedToolResultExpired(parent, child, tool), "receipt must not turn a ready reply into an error")
+			window.publishBatchReceipt(parent, claim, result)
+			_, proof := localizationauth.ConsumeBatch("call", tool, args)
+			require.Nil(t, proof, "a result past the child deadline must not arm a receipt")
+		})
+	}
+}
+
 func TestBatchHookReceiptDeadline(t *testing.T) {
 	t.Setenv("GORTEX_HOOK_SESSION_DIR", t.TempDir())
 	srv := newAtomicBatchTestServer(t, mutationTestWatcher{})
@@ -148,14 +174,16 @@ func TestBatchHookReceiptDeadline(t *testing.T) {
 		args[localizationauth.ArgumentKey] = localizationauth.BeginBatch("call", "batch_edit", args)
 		require.NotEmpty(t, args[localizationauth.ArgumentKey])
 		req := mcplib.CallToolRequest{Params: mcplib.CallToolParams{Name: "batch_edit", Arguments: args}}
+		finish := make(chan struct{})
 		handler := srv.boundToolHandler(func(child context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
-			<-child.Done()
+			<-finish // force the timeout arm to win before the late commit
 			slot := batchHandoffSlot{data: &batchHandoff{
 				Version: "v2", Transaction: "late", DiskStatus: "committed", Files: []batchHandoffFile{{Path: "f"}},
 			}}
 			return slot.attach(mcplib.NewToolResultText("late successful commit")), nil
 		})
 		result, err := handler(t.Context(), req)
+		close(finish)
 		require.NoError(t, err)
 		require.True(t, result.IsError)
 		require.Contains(t, viewResultText(t, result), "deadline")

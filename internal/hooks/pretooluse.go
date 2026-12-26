@@ -129,10 +129,10 @@ func runPreToolUseForHost(data []byte, gortexPort int, mode Mode, host preToolUs
 	// permissive permission mode. For a tool that writes nothing this returns
 	// before touching disk, so the no-op contract below still holds.
 	if host == preToolUseClaude && isBatchTool(input.ToolName, input.ToolInput) {
-		// Batch attempts, including previews and status calls, never establish
-		// ownership. Only PostToolUse can observe a verified commit.
 		updatedInput = prepareHookBatch("claude", input)
-		host = preToolUseClaudeBatch
+		if updatedInput != nil {
+			host = preToolUseClaudeBatch
+		}
 	} else {
 		recordSessionWriteTargets(input)
 	}

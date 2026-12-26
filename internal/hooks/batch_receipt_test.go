@@ -112,7 +112,7 @@ func TestClaudeBatchReceiptNativeIdentity(t *testing.T) {
 }
 
 func TestClaudeBatchReceiptNoWrite(t *testing.T) {
-	for _, scenario := range []string{"preview", "status", "invalid", "old daemon", "remote", "missing ID", "visible response"} {
+	for _, scenario := range []string{"preview", "status", "invalid", "visible response"} {
 		t.Run(scenario, func(t *testing.T) {
 			input, _ := nativeBatchFixture(t)
 			switch scenario {
@@ -122,12 +122,6 @@ func TestClaudeBatchReceiptNoWrite(t *testing.T) {
 				input.ToolInput["options"].(map[string]any)["status_only"] = true
 			case "invalid":
 				input.ToolInput["commit_evidence"] = "v3"
-			case "old daemon":
-				hookBatchHandshake = func(string) daemon.HandshakeAck { return daemon.HandshakeAck{HookBatchEvidence: "v2"} }
-			case "remote":
-				require.NoError(t, os.WriteFile(filepath.Join(input.CWD, ".mcp.json"), []byte(`{"mcpServers":{"gortex":{"url":"https://example.org"}}}`), 0o600))
-			case "missing ID":
-				input.ToolUseID = ""
 			case "visible response":
 				input.PermissionMode = "bypassPermissions"
 			}
@@ -144,6 +138,50 @@ func TestClaudeBatchReceiptNoWrite(t *testing.T) {
 				require.Nil(t, pre.UpdatedInput)
 			}
 			require.Empty(t, loadSessionState("native").WrittenPaths)
+		})
+	}
+}
+
+func TestBatchReceiptFallbackKeepsPathCredit(t *testing.T) {
+	for _, scenario := range []string{"old daemon", "remote", "missing ID", "Antigravity handshake failure", "old OpenCode plugin", "OpenCode record only"} {
+		t.Run(scenario, func(t *testing.T) {
+			input, path := nativeBatchFixture(t)
+			switch scenario {
+			case "Antigravity handshake failure":
+				hookBatchHandshake = func(string) daemon.HandshakeAck { return daemon.HandshakeAck{} }
+				call := agyGortexCall("edit", input.ToolInput)
+				call["id"] = input.ToolUseID
+				event := map[string]any{"toolCall": call, "conversationId": input.SessionID, "workspacePaths": []string{input.CWD}}
+				out, _ := handleAntigravity(copilotPayload(t, event), 0, ModeDeny, "PreToolUse")
+				pre := agyDecision(t, out)
+				require.Equal(t, "allow", pre.Decision)
+				require.Empty(t, pre.Overwrite)
+			case "old OpenCode plugin", "OpenCode record only":
+				// Pre-receipt plugins forwarded only the before event, without a call ID.
+				event := map[string]any{
+					"event": "tool.execute.before", "tool_name": "gortex_edit", "tool_input": input.ToolInput,
+					"is_gortex_tool": true, "session_id": input.SessionID, "cwd": input.CWD,
+				}
+				if scenario == "OpenCode record only" {
+					event["tool_use_id"], event["record_only"] = input.ToolUseID, true
+				}
+				require.Equal(t, BridgeDecision{}, handleOpenCode(copilotPayload(t, event), 0, ModeDeny))
+			default:
+				switch scenario {
+				case "old daemon":
+					hookBatchHandshake = func(string) daemon.HandshakeAck { return daemon.HandshakeAck{HookBatchEvidence: "v2"} }
+				case "remote":
+					require.NoError(t, os.WriteFile(filepath.Join(input.CWD, ".mcp.json"), []byte(`{"mcpServers":{"gortex":{"url":"https://example.org"}}}`), 0o600))
+				case "missing ID":
+					input.ToolUseID = ""
+				}
+				if pre := claudeBatchPre(t, input); pre != nil {
+					require.Nil(t, pre.UpdatedInput)
+				}
+			}
+			state := loadSessionState(input.SessionID)
+			require.Equal(t, []string{path}, state.WrittenPaths)
+			require.Empty(t, state.VerifiedEdits, "fallback paths are not verified edits")
 		})
 	}
 }
@@ -176,6 +214,54 @@ func TestAntigravityBatchReceipt(t *testing.T) {
 			call["id"], event["stepIdx"] = "call", 4
 			post()
 			require.Equal(t, []string{path}, loadSessionState("native").WrittenPaths)
+		})
+	}
+}
+
+func TestOpenCodeBatchReceiptV2Config(t *testing.T) {
+	for _, scenario := range []string{"direct", "implicit mode", "remote", "disabled", "mixed versions", "multiple scopes"} {
+		t.Run(scenario, func(t *testing.T) {
+			input, path := nativeBatchFixture(t)
+			exe, err := os.Executable()
+			require.NoError(t, err)
+			entry := map[string]any{"type": "local", "command": []string{exe, "mcp"}, "codemode": false}
+			mcp := map[string]any{"servers": map[string]any{"gortex": entry}}
+			project := filepath.Join(input.CWD, "opencode.json")
+			switch scenario {
+			case "direct":
+				t.Setenv("OPENCODE_CONFIG", project)
+			case "implicit mode":
+				delete(entry, "codemode")
+			case "remote":
+				entry["type"], entry["url"] = "remote", "https://example.org"
+			case "disabled":
+				entry["disabled"] = true
+			case "mixed versions":
+				mcp["gortex"] = map[string]any{"type": "local", "command": []string{exe, "mcp"}}
+			case "multiple scopes":
+				global := filepath.Join(t.TempDir(), "opencode.json")
+				require.NoError(t, os.Rename(project, global))
+				t.Setenv("OPENCODE_CONFIG", global)
+			}
+			require.NoError(t, os.WriteFile(project, copilotPayload(t, map[string]any{"mcp": mcp}), 0o600))
+			event := map[string]any{
+				"event": "tool.execute.before", "tool_name": "gortex_edit", "tool_input": input.ToolInput,
+				"is_gortex_tool": true, "session_id": input.SessionID, "tool_use_id": input.ToolUseID, "cwd": input.CWD,
+			}
+			pre := handleOpenCode(copilotPayload(t, event), 0, ModeDeny)
+			if scenario != "direct" && scenario != "implicit mode" {
+				require.Empty(t, pre.BatchAuth)
+				require.Empty(t, pre.CommitEvidence)
+				require.Equal(t, []string{path}, loadSessionState(input.SessionID).WrittenPaths)
+				return
+			}
+			require.Equal(t, "v2", pre.CommitEvidence)
+			input.ToolInput["commit_evidence"] = pre.CommitEvidence
+			input.ToolInput[localizationauth.ArgumentKey] = pre.BatchAuth
+			completeNativeBatch(t, input.ToolInput, path)
+			event["event"], event["tool_succeeded"] = "tool.execute.after", true
+			require.Equal(t, BridgeDecision{}, handleOpenCode(copilotPayload(t, event), 0, ModeDeny))
+			require.Equal(t, []string{path}, loadSessionState(input.SessionID).WrittenPaths)
 		})
 	}
 }
