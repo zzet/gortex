@@ -154,7 +154,9 @@ import (
 // to the module's file in the repository, not to an external package.
 // The parts of a C# `partial` type each keep their own outgoing links, so a save
 // or a deletion of one part leaves the links of the others.
-const ResolutionSemanticsVersion = 37
+// Python calls through a relative import bind to the imported module even
+// when a sibling defines a function with the same name.
+const ResolutionSemanticsVersion = 38
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

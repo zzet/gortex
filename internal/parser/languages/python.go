@@ -354,7 +354,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	// `@staticmethod` and `@classmethod` are neither, so they add no edge.
 	for _, d := range bareDecorators {
 		n := scopes.of(d.expr).lookup(d.name)
-		if n != nil && (n.importPath != "" || n.relative ||
+		if n != nil && (n.importPath != "" || n.relative != nil ||
 			n == scopes.module.names[d.name] && pyDefinesModuleCallable(result.Nodes, filePath, d.name)) {
 			calls = append(calls, d)
 		}
@@ -395,7 +395,16 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			continue
 		}
 		scope := scopes.of(c.expr)
-		if c.isAttr {
+		if stem, name := scope.relativeCall(filePath, &c); stem != "" {
+			importPath := graph.PyRelativeReexportSource + stem
+			edge := &graph.Edge{
+				From: callerID, To: "unresolved::extern::" + importPath + "::" + name,
+				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
+				Meta: map[string]any{"py_import_path": importPath},
+			}
+			stampReturnUsage(edge, c.returnUsage)
+			result.Edges = append(result.Edges, edge)
+		} else if c.isAttr {
 			// Module-qualified call (requests.get, np.array, os.path.join):
 			// attach the import path so resolver can classify externally.
 			if importPath, ok := scope.lookupImport(c.receiver); ok {
@@ -466,16 +475,9 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			stampReturnUsage(edge, c.returnUsage)
 			result.Edges = append(result.Edges, edge)
 			continue
-		}
-
-		// Plain call. When the call name itself is bound by a
-		// `from X import Y [as Z]` (or `import X as Y`) statement,
-		// route the edge through the same module-attributed
-		// extern stub the attribute-call branch uses — that's
-		// what makes `from numpy import array; array(...)` and
-		// `import numpy as np; np.array(...)` both attribute to
-		// numpy after the resolver post-pass.
-		if importPath, ok := scope.lookupImport(c.name); ok {
+		} else if importPath, ok := scope.lookupImport(c.name); ok {
+			// A plain call through an absolute import uses the same extern
+			// stub as a qualified call (array() and np.array()).
 			edge := &graph.Edge{
 				From: callerID, To: "unresolved::extern::" + importPath + "::" + c.name,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
@@ -495,7 +497,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		// edge from the enclosing function to the first identifier
 		// argument of Depends so the target shows up as a caller
 		// relationship.
-		if c.name == "Depends" && c.expr != nil {
+		if !c.isAttr && c.name == "Depends" && c.expr != nil {
 			if dep := firstIdentifierArg(c.expr, src); dep != "" {
 				result.Edges = append(result.Edges, &graph.Edge{
 					From: callerID, To: "unresolved::" + dep,

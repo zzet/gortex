@@ -314,7 +314,34 @@ func matchPythonModuleNode(candidates []*graph.Node, matchFile func(string) bool
 // `@overload` stubs yielding to the function with a body). Methods never
 // match: an import binds module attributes, not class members.
 func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, callerRepo string, stats *ResolveStats) bool {
-	if !isPythonSourcePath(e.FilePath) || !isDottedPythonModule(importPath) {
+	if !isPythonSourcePath(e.FilePath) {
+		return false
+	}
+	if stem, ok := strings.CutPrefix(importPath, graph.PyRelativeReexportSource); ok {
+		// A relative call names one exact module. On a miss, keep it
+		// pending instead of guessing another sibling or a dependency.
+		if callerRepo != "" {
+			stem = callerRepo + "/" + stem
+		}
+		candidates, err := r.cachedFindExternNodesByName(symbol, e)
+		if err != nil {
+			stats.Unresolved++
+			return true
+		}
+		match := matchPythonModuleNode(candidates, func(fp string) bool {
+			return fp == stem+".py" || fp == stem+"/__init__.py"
+		}, callerRepo)
+		if match == nil {
+			match = r.pythonReexportedNode(e, r.pythonInitsAtStem(stem), symbol, callerRepo)
+		}
+		if match == nil {
+			stats.Unresolved++
+		} else {
+			r.bindPythonModuleExtern(e, match, callerRepo, stats)
+		}
+		return true
+	}
+	if !isDottedPythonModule(importPath) {
 		return false
 	}
 	type reading struct{ module, name string }
@@ -348,7 +375,8 @@ func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, 
 		readings[0], readings[1] = readings[1], readings[0]
 	}
 	for _, rd := range readings {
-		if match := r.pythonReexportedNode(e, rd.module, rd.name, callerRepo); match != nil {
+		inits := r.pythonPackageInits(rd.module, callerRepo)
+		if match := r.pythonReexportedNode(e, inits, rd.name, callerRepo); match != nil {
 			r.bindPythonModuleExtern(e, match, callerRepo, stats)
 			return true
 		}
@@ -374,8 +402,7 @@ const pythonReexportMaxDepth = 8
 // pythonReexportMaxDepth. It binds only on one definition: packages that
 // match the module but disagree, or a source module with several candidates,
 // give nil, as does a name no package re-exports.
-func (r *Resolver) pythonReexportedNode(e *graph.Edge, module, name, callerRepo string) *graph.Node {
-	inits := r.pythonPackageInits(module, callerRepo)
+func (r *Resolver) pythonReexportedNode(e *graph.Edge, inits []*graph.Node, name, callerRepo string) *graph.Node {
 	seen := map[string]bool{}
 	for depth := 0; depth < pythonReexportMaxDepth && len(inits) > 0; depth++ {
 		source, orig := "", ""
