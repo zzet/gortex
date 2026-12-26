@@ -376,8 +376,6 @@ func (s *Server) handleAnalyzeDefUse(ctx context.Context, req mcp.CallToolReques
 	})
 }
 
-// symbolIDList parses the def_use id arguments: `ids` as a comma-
-// separated string or JSON array, falling back to a single `id`.
 // splitSymbolIDField decodes every encoding a symbol-id list arrives in: a
 // real array, the legacy comma-separated string, or the JSON array the facade
 // emits when it lowers target:{symbols}. Comma-splitting a JSON array yields
@@ -393,7 +391,9 @@ func splitSymbolIDField(raw any) []string {
 	}
 	switch value := raw.(type) {
 	case string:
-		if trimmed := strings.TrimSpace(value); strings.HasPrefix(trimmed, "[") {
+		if trimmed := strings.TrimSpace(value); trimmed == "" {
+			return nil
+		} else if strings.HasPrefix(trimmed, "[") {
 			var decoded []string
 			if err := json.Unmarshal([]byte(trimmed), &decoded); err == nil {
 				for _, item := range decoded {
@@ -402,7 +402,9 @@ func splitSymbolIDField(raw any) []string {
 				return out
 			}
 		}
-		for _, part := range strings.Split(value, ",") {
+		parts := splitSymbolIDList(value)
+		out = parts[:0]
+		for _, part := range parts {
 			add(part)
 		}
 	case []string:
@@ -419,6 +421,7 @@ func splitSymbolIDField(raw any) []string {
 	return out
 }
 
+// symbolIDList parses def_use selectors, falling back to a single id.
 func symbolIDList(args map[string]any) []string {
 	out := splitSymbolIDField(args["ids"])
 	if len(out) == 0 {

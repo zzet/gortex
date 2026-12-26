@@ -1280,7 +1280,7 @@ func parseBatchSymbolIDs(raw any) ([]string, bool) {
 		} else {
 			// Backward compatibility for the original CLI/MCP shorthand. Scalar
 			// values are the only shape where commas mean multiple IDs.
-			ids = strings.Split(value, ",")
+			ids = splitSymbolIDList(value)
 		}
 	case []string:
 		ids = append(ids, value...)
@@ -2016,9 +2016,9 @@ func (s *Server) handleGetEditPlan(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultError("ids is required"), nil
 	}
 
-	ids := strings.Split(idsStr, ",")
+	ids := splitSymbolIDField(idsStr)
 	for i := range ids {
-		ids[i] = s.resolveSymbolID(ctx, strings.TrimSpace(ids[i]))
+		ids[i] = s.resolveSymbolID(ctx, ids[i])
 	}
 
 	if err := s.awaitConsumerFreshness(ctx, req, "relations", ids, nil, time.Time{}); err != nil {

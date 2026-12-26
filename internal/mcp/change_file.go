@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -176,17 +175,7 @@ func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string
 	if refusal != nil {
 		return selected, refusal
 	}
-	needsJSON := false
-	for _, id := range selected.IDs {
-		needsJSON = needsJSON || strings.Contains(id, ",")
-	}
-	// Commas can be part of a path or a signature, not just separators.
-	if needsJSON {
-		encoded, _ := json.Marshal(selected.IDs)
-		args["ids"] = string(encoded)
-	} else {
-		args["ids"] = strings.Join(selected.IDs, ",")
-	}
+	args["ids"] = encodeSymbolIDField(selected.IDs)
 	delete(args, "path")
 	return selected, nil
 }
