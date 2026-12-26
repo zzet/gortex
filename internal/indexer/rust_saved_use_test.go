@@ -33,8 +33,11 @@ func rustUseRows(g graph.Store) []string {
 // that are not saved with it. The links of a saved file are those of a new index.
 func TestSavedRustFileLinksLikeANewIndex(t *testing.T) {
 	const (
-		config = "pub const LIMIT: u8 = 1;\n\npub struct Config {\n    pub size: u8,\n}\n"
-		uses   = "use crate::low::{Config, LIMIT};\n\npub fn run() -> u8 {\n    let config = Config { size: LIMIT };\n    config.size\n}\n"
+		config  = "pub const LIMIT: u8 = 1;\n\npub struct Config {\n    pub size: u8,\n}\n"
+		uses    = "use crate::low::{Config, LIMIT};\n\npub fn run() -> u8 {\n    let config = Config { size: LIMIT };\n    config.size\n}\n"
+		library = "pub struct Book;\nimpl Book {\n    pub fn decide(&self) {}\n}\n"
+		mount   = "\n#[path = \"../../common/checks.rs\"]\nmod checks;\n\n#[test]\nfn run() {\n    checks::scenario(&Book);\n}\n"
+		step    = "use crate::Book;\n\npub fn step(book: &Book) {\n    Book::decide(book);\n}\n"
 	)
 	for _, tc := range []struct {
 		name        string
@@ -48,6 +51,17 @@ func TestSavedRustFileLinksLikeANewIndex(t *testing.T) {
 			"app/src/call.rs": uses,
 		}, map[string]string{"app/src/call.rs": strings.Replace(uses, "crate::low", "crate::high", 1)},
 			[]string{"app/src/high.rs::LIMIT", "app/src/high.rs::Config"}},
+		{"module of a fixture that two packages share", map[string]string{
+			"app/shop/Cargo.toml":   "[package]\nname = \"shop\"\nedition = \"2021\"\n",
+			"app/shop/src/lib.rs":   library,
+			"app/shop/tests/run.rs": "use shop::Book;\n" + mount,
+			"app/bank/Cargo.toml":   "[package]\nname = \"bank\"\nedition = \"2021\"\n",
+			"app/bank/src/lib.rs":   library,
+			"app/bank/tests/run.rs": "use bank::Book;\n" + mount,
+			"app/common/checks.rs":  "mod steps;\n\npub fn scenario(book: &crate::Book) {\n    steps::step(book);\n}\n",
+			"app/common/steps.rs":   step,
+		}, map[string]string{"app/common/steps.rs": step + "\npub fn later() {}\n"},
+			[]string{"app/shop/src/lib.rs::Book.decide", "app/bank/src/lib.rs::Book.decide"}},
 	} {
 		for _, how := range []string{"together", "while off"} {
 			t.Run(tc.name+"/"+how, func(t *testing.T) {
