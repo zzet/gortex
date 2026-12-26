@@ -12,11 +12,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
@@ -735,4 +737,278 @@ func TestKeepUnreadFilesChangedWhenMerkleTreeCannotBeSaved(t *testing.T) {
 		writeTestFile(t, filepath.Join(tree, "held"), "")
 		require.False(t, idx.keepUnreadFilesChanged(dir, true))
 	})
+}
+
+const (
+	gitStopFiles     = 12
+	gitStopUnchanged = 30
+)
+
+type gitStopFixture struct {
+	dir, first, second string
+	files              []string
+	sqlite             bool
+}
+
+func newGitStopFixture(t *testing.T, sqlite bool) *gitStopFixture {
+	t.Helper()
+	dir, _ := initGitWatcherRepo(t)
+	f := &gitStopFixture{dir: dir, sqlite: sqlite}
+	writeTestFile(t, filepath.Join(dir, "helper.go"), "package main\n\nfunc Helper() {}\n")
+	writeTestFile(t, filepath.Join(dir, "gone.go"), "package main\n\nfunc Gone() {}\n")
+	for i := range gitStopFiles {
+		f.files = append(f.files, fmt.Sprintf("f%02d.go", i))
+		writeTestFile(t, filepath.Join(dir, f.files[i]), fmt.Sprintf("package main\n\nfunc F%02d() {}\n", i))
+	}
+	for i := range gitStopUnchanged {
+		writeTestFile(t, filepath.Join(dir, fmt.Sprintf("u%02d.go", i)), fmt.Sprintf("package main\n\nfunc U%02d() {}\n", i))
+	}
+	commit := func() string {
+		runGitWatcherGit(t, dir, "add", "-A")
+		runGitWatcherGit(t, dir, "commit", "-m", "change")
+		return runGitWatcherGit(t, dir, "rev-parse", "HEAD")
+	}
+	f.first = commit()
+	runGitWatcherGit(t, dir, "checkout", "-b", "other")
+	for i, name := range f.files {
+		writeTestFile(t, filepath.Join(dir, name), fmt.Sprintf("package main\n\nfunc F%02d() { Helper() }\n", i))
+	}
+	require.NoError(t, os.Remove(filepath.Join(dir, "gone.go")))
+	writeTestFile(t, filepath.Join(dir, "added.go"), "package main\n\nfunc Added() { Helper() }\n")
+	f.files = append(f.files, "added.go")
+	slices.Sort(f.files)
+	f.second = commit()
+	return f
+}
+
+func (f *gitStopFixture) checkout(t *testing.T, rev string, age time.Duration) {
+	t.Helper()
+	runGitWatcherGit(t, f.dir, "checkout", "--detach", rev)
+	at := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).Add(age)
+	paths, err := filepath.Glob(filepath.Join(f.dir, "*.go"))
+	require.NoError(t, err)
+	for _, path := range paths {
+		stamp := at
+		if !slices.Contains(f.files, filepath.Base(path)) {
+			stamp = at.Add(-age)
+		}
+		require.NoError(t, os.Chtimes(path, stamp, stamp))
+	}
+}
+
+type gitStopRun struct {
+	store     graph.Store
+	dbPath    string
+	mi        *MultiIndexer
+	mw        *MultiWatcher
+	w         *Watcher
+	gw        *GitWatcher
+	extractor *gatedGoExtractor
+	logger    *zap.Logger
+	logs      *observer.ObservedLogs
+	drained   chan int
+	entry     config.RepoEntry
+	cm        *config.ConfigManager
+}
+
+func (f *gitStopFixture) open(t *testing.T, r *gitStopRun) {
+	t.Helper()
+	if f.sqlite {
+		s, err := store_sqlite.Open(r.dbPath)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = s.Close() })
+		r.store = s
+	}
+	reg := parser.NewRegistry()
+	reg.Register(r.extractor)
+	r.mi = NewMultiIndexer(r.store, reg, search.NewNull(), r.cm, r.logger)
+}
+
+func (f *gitStopFixture) start(t *testing.T) *gitStopRun {
+	t.Helper()
+	f.checkout(t, f.first, 0)
+	cm, err := config.NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+	require.NoError(t, err)
+	r := &gitStopRun{
+		store:     graph.New(),
+		dbPath:    filepath.Join(t.TempDir(), "g.sqlite"),
+		extractor: &gatedGoExtractor{GoExtractor: languages.NewGoExtractor()},
+		drained:   make(chan int, 8),
+		entry:     config.RepoEntry{Path: f.dir, Name: "repo"},
+		cm:        cm,
+	}
+	core, logs := observer.New(zap.InfoLevel)
+	r.logger, r.logs = zap.New(core), logs
+	cm.Global().ReplaceRepos([]config.RepoEntry{r.entry})
+	f.open(t, r)
+	_, err = r.mi.TrackRepoCtx(t.Context(), r.entry)
+	require.NoError(t, err)
+
+	r.mw, err = NewMultiWatcher(r.mi, map[string]config.WatchConfig{"repo": {Enabled: true, DebounceMs: 10}}, r.logger)
+	require.NoError(t, err)
+	r.w = r.mw.watchers["repo"]
+	require.NotNil(t, r.w)
+	r.w.degradedNoFsnotify = true
+
+	f.checkout(t, f.second, time.Hour)
+	r.gw, err = NewGitWatcher(f.dir, r.mi.GetIndexer("repo"), r.logger)
+	require.NoError(t, err)
+	r.gw.setTopologyOwner(false)
+	r.mw.configureGitWatcher("repo", r.gw)
+	r.gw.drained = func(n int) { r.drained <- n }
+	require.NoError(t, r.gw.Start())
+	r.gw.mu.Lock()
+	r.gw.lastSHA, r.gw.debounce = f.first, 0
+	r.gw.mu.Unlock()
+	r.mw.mu.Lock()
+	r.mw.started["repo"] = true
+	r.mw.installStartedGitWatcherLocked("repo", r.gw)
+	r.mw.mu.Unlock()
+	t.Cleanup(func() { _ = r.mw.Stop() })
+	return r
+}
+
+func (r *gitStopRun) lastSHA() string {
+	r.gw.mu.Lock()
+	defer r.gw.mu.Unlock()
+	return r.gw.lastSHA
+}
+
+func (f *gitStopFixture) nextStart(t *testing.T, r *gitStopRun) {
+	t.Helper()
+	_, release := r.extractor.arm()
+	close(release)
+	if !f.sqlite {
+		_, err := r.mi.IncrementalReindexRepo("repo", nil)
+		require.NoError(t, err)
+		return
+	}
+	require.NoError(t, r.store.(*store_sqlite.Store).Close())
+	f.open(t, r)
+	_, err := r.mi.ReconcileRepoCtx(t.Context(), r.entry, r.store.(*store_sqlite.Store).LoadFileMtimes("repo"))
+	require.NoError(t, err)
+}
+
+func TestStopEndsBranchSwitchReconcileAfterCurrentFile(t *testing.T) {
+	for name, sqlite := range map[string]bool{"memory": false, "sqlite": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newGitStopFixture(t, sqlite)
+
+			whole := f.start(t)
+			whole.gw.scheduleReconcile("test")
+			<-whole.drained
+			require.Equal(t, f.second, whole.lastSHA())
+			require.NoError(t, whole.mw.Stop())
+			f.nextStart(t, whole)
+			want := graphRows(t, whole.store)
+
+			r := f.start(t)
+			entered, release := r.extractor.arm()
+			r.gw.scheduleReconcile("test")
+			<-entered
+			stopDone := make(chan error, 1)
+			go func() { stopDone <- r.mw.Stop() }()
+			<-r.w.done
+			close(release)
+			require.NoError(t, <-stopDone)
+
+			finished := r.extractor.readFiles()
+			require.Len(t, finished, 1)
+			require.Equal(t, f.first, r.lastSHA(), "the stopped branch switch was recorded as done")
+			require.Empty(t, r.drained)
+			require.Zero(t, r.logs.FilterMessage("git-watcher: reconciled ref change").Len())
+			require.Empty(t, r.logs.FilterLevelExact(zap.WarnLevel).All())
+			require.Empty(t, r.logs.FilterLevelExact(zap.ErrorLevel).All())
+
+			f.nextStart(t, r)
+			unread := slices.DeleteFunc(slices.Clone(f.files), func(name string) bool { return slices.Contains(finished, name) })
+			require.Equal(t, unread, r.extractor.readFiles(), "read before the stop: %v", finished)
+			if sqlite {
+				requireNoUnreadMark(t, r.store.(*store_sqlite.Store))
+			}
+			require.Equal(t, want, graphRows(t, r.store))
+		})
+	}
+}
+
+func TestStopKeepsSharedBranchSwitchPassForOtherCallers(t *testing.T) {
+	for name, readRepair := range map[string]bool{"explicit": false, "read_repair": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newGitStopFixture(t, false)
+			r := f.start(t)
+			idx := r.mi.GetIndexer("repo")
+			coordinator := idx.repositoryMutations()
+			queued := func(n int) func() bool {
+				return func() bool {
+					coordinator.mu.Lock()
+					defer coordinator.mu.Unlock()
+					return len(coordinator.waiters) == n
+				}
+			}
+			held, unhold := make(chan struct{}), make(chan struct{})
+			holderDone := make(chan error, 1)
+			go func() {
+				holderDone <- idx.coordinateRepositoryMutation(context.Background(), OutputEntryGitWatcherFinalize, func() error {
+					close(held)
+					<-unhold
+					return nil
+				})
+			}()
+			<-held
+			entered, release := r.extractor.arm()
+			r.gw.scheduleReconcile("test")
+			require.Eventually(t, queued(1), 20*time.Second, time.Millisecond)
+			other := make(chan error, 1)
+			go func() {
+				var observed *ReadRepairObserver
+				if readRepair {
+					observed = &ReadRepairObserver{Complete: func(ReadRepairObservation) {}}
+				}
+				_, err := r.mi.IncrementalReindexRepoObserved("repo", nil, observed)
+				other <- err
+			}()
+			require.Eventually(t, queued(2), 20*time.Second, time.Millisecond)
+			close(unhold)
+			require.NoError(t, <-holderDone)
+
+			<-entered
+			stopDone := make(chan error, 1)
+			go func() { stopDone <- r.mw.Stop() }()
+			<-r.w.done
+			close(release)
+			require.NoError(t, <-other)
+			require.NoError(t, <-stopDone)
+			require.Subset(t, r.extractor.readFiles(), f.files)
+			require.Equal(t, f.second, r.lastSHA())
+		})
+	}
+}
+
+func TestStoppedWatcherStartsNoFollowUpBranchSwitchReconcile(t *testing.T) {
+	f := newGitStopFixture(t, false)
+	r := f.start(t)
+	var passes atomic.Int32
+	reindex := r.gw.batchReindex
+	r.gw.batchReindex = func(paths []string) (*IndexResult, error) {
+		passes.Add(1)
+		return reindex(paths)
+	}
+	entered, release := r.extractor.arm()
+	r.gw.scheduleReconcile("test")
+	<-entered
+	r.gw.scheduleReconcile("test")
+	require.Eventually(t, func() bool {
+		r.gw.mu.Lock()
+		defer r.gw.mu.Unlock()
+		return r.gw.rerun
+	}, 20*time.Second, time.Millisecond)
+	require.NoError(t, r.w.Stop())
+	r.mw.mu.Lock()
+	r.mw.started["repo"] = false
+	r.mw.mu.Unlock()
+	close(release)
+	r.gw.reconcileTimerWG.Wait()
+
+	require.Equal(t, int32(1), passes.Load())
+	require.Equal(t, f.first, r.lastSHA())
 }
