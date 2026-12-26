@@ -282,3 +282,113 @@ pub fn pattern_from_bytes(p: &[u8]) -> Result<&str, OtherErr> { todo!() }`,
 		assert.NotContains(t, callTargetsFromRust(g, from), "src/decoy_factory.rs::OtherErr.valid_up_to", from)
 	}
 }
+
+// Identical grammar to the real searcher row: lifetimes and generics on
+// Core, Matcher bound on the impl, and the contains() call nested in a
+// further if inside the Some arm's consequence.
+func TestRustReceiverChain_IfLetTraitOptionLifetimes(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"src/lib.rs": `pub struct ByteSet;
+impl ByteSet { pub fn contains(&self, b: u8) -> bool { true } }
+pub trait Matcher { fn non_matching_bytes(&self) -> Option<&ByteSet>; }
+pub struct Config { pub line_term: u8 }
+pub struct Core<'s, M: 's, S> { config: &'s Config, matcher: M, sink: S }
+impl<'s, M: Matcher, S> Core<'s, M, S> {
+    fn f(&self) -> bool {
+        if let Some(non_matching) = self.matcher.non_matching_bytes() {
+            if non_matching.contains(self.config.line_term) {
+                return true;
+            }
+        }
+        false
+    }
+}`,
+	})
+	require.Contains(t, callTargetsFromRust(g, "src/lib.rs::Core<'s, M, S>.f"), "src/lib.rs::ByteSet.contains")
+}
+
+// Identical return spelling to the real row: anyhow::Result<T> alias.
+func TestRustReceiverChain_TryAnyhowAlias(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"src/lib.rs": `pub mod anyhow { pub type Result<T> = std::result::Result<T, String>; }
+pub struct WalkBuilder;
+impl WalkBuilder { pub fn build_parallel(&self) -> bool { true } }
+pub struct Args;
+impl Args { pub fn walk_builder(&self) -> anyhow::Result<WalkBuilder> { todo!() } }
+pub fn f(args: &Args) -> anyhow::Result<bool> { args.walk_builder()?.build_parallel() }`,
+	})
+	require.Contains(t, callTargetsFromRust(g, "src/lib.rs::f"), "src/lib.rs::WalkBuilder.build_parallel")
+}
+
+// Identical grammar to the real pattern.rs row: #[cfg(test)] mod tests
+// with use super::*, unwrap_err binding, assert_eq! macro around the
+// terminal call.
+func TestRustReceiverChain_UnwrapErrInTestModuleMacro(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"src/lib.rs": `pub struct InvalidPatternError;
+impl InvalidPatternError { pub fn valid_up_to(&self) -> usize { 3 } }
+pub fn pattern_from_bytes(p: &[u8]) -> Result<&str, InvalidPatternError> { todo!() }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bytes() {
+        let pat = b"abc";
+        let err = pattern_from_bytes(pat).unwrap_err();
+        assert_eq!(3, err.valid_up_to());
+    }
+}`,
+	})
+	require.Contains(t, callTargetsFromRust(g, "src/lib.rs::bytes"), "src/lib.rs::InvalidPatternError.valid_up_to")
+}
+
+// Identical field shapes to the real searcher rows: lifetime-carrying
+// &'s Config fields and generic owners, duplicate Config identities.
+func TestRustReceiverChain_FieldIdentityLifetimes(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"src/lib.rs": `pub mod line_buffer; pub mod searcher;`,
+		"src/line_buffer.rs": `pub struct BinaryDetection;
+impl BinaryDetection { pub fn other(&self) -> bool { false } }
+pub struct Config { pub binary: BinaryDetection }`,
+		"src/searcher/mod.rs": `pub mod core; pub mod glue;
+pub struct BinaryDetection;
+impl BinaryDetection { pub fn quit_byte(&self) -> Option<u8> { None } }
+pub struct Config { pub binary: BinaryDetection }`,
+		"src/searcher/core.rs": `use crate::line_buffer::BinaryDetection;
+use crate::searcher::Config;
+pub struct Core<'s, M, S> { config: &'s Config, matcher: M, sink: S }
+impl<'s, M, S> Core<'s, M, S> {
+    pub fn detect_binary(&self) -> bool { self.config.binary.quit_byte().is_some() }
+}`,
+		"src/searcher/glue.rs": `use crate::searcher::Config;
+pub struct ReadByLine<'s, M, R, S> { config: &'s Config, core: M, rdr: R, sink: S }
+impl<'s, M, R, S> ReadByLine<'s, M, R, S> {
+    fn should_binary_quit(&self) -> bool { self.config.binary.quit_byte().is_some() }
+}`,
+	})
+	require.Contains(t, callTargetsFromRust(g, "src/searcher/core.rs::Core<'s, M, S>.detect_binary"), "src/searcher/mod.rs::BinaryDetection.quit_byte")
+	require.Contains(t, callTargetsFromRust(g, "src/searcher/glue.rs::ReadByLine<'s, M, R, S>.should_binary_quit"), "src/searcher/mod.rs::BinaryDetection.quit_byte")
+}
+
+// Identical placement to the real tests: rgtest! at file top level
+// (caller is the file node), eqnice! nested inside the closure body.
+func TestRustReceiverChain_MacroDirCommandTopLevel(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"tests/tests.rs": `mod util; mod feature;`,
+		"tests/util.rs": `pub struct Dir;
+impl Dir { pub fn command(&self) -> TestCommand { TestCommand } }
+pub struct TestCommand;
+impl TestCommand {
+    pub fn args(&mut self, a: &[&str]) {}
+    pub fn stdout(&self) -> String { String::new() }
+}`,
+		"tests/feature.rs": `use crate::util::{Dir, TestCommand};
+rgtest!(t1, |dir: Dir, mut cmd: TestCommand| {
+    let mut cmd = dir.command();
+    cmd.args(&["-e", "foo"]);
+    eqnice!(expected, cmd.stdout());
+});`,
+	})
+	assert.Len(t, rustAnyCallTarget(g, "TestCommand.args"), 1)
+	assert.Len(t, rustAnyCallTarget(g, "TestCommand.stdout"), 1)
+}

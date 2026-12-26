@@ -32,6 +32,12 @@ func rustScopedCallChain(node *sitter.Node, src []byte) string {
 		case "pointer_expression", "reference_expression", "parenthesized_expression":
 			node = rustInnerExpr(node)
 			continue
+		case "unary_expression":
+			if !rustHasToken(node, "*") {
+				return ""
+			}
+			node = rustInnerExpr(node)
+			continue
 		case "field_expression":
 			field := node.ChildByFieldName("field")
 			if field == nil || field.Type() != "field_identifier" {

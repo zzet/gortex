@@ -23,11 +23,27 @@ func rustStripExpr(node *sitter.Node) *sitter.Node {
 		switch node.Type() {
 		case "pointer_expression", "reference_expression", "parenthesized_expression", "try_expression":
 			node = rustInnerExpr(node)
+		case "unary_expression":
+			// `*self` derefs parse as unary_expression; only the *
+			// operator is transparent for receiver purposes.
+			if !rustHasToken(node, "*") {
+				return node
+			}
+			node = rustInnerExpr(node)
 		default:
 			return node
 		}
 	}
 	return node
+}
+
+func rustHasToken(node *sitter.Node, tok string) bool {
+	for i := 0; i < int(node.ChildCount()); i++ {
+		if c := node.Child(i); c != nil && c.Type() == tok {
+			return true
+		}
+	}
+	return false
 }
 
 func rustMatchScrutinee(arm *sitter.Node) *sitter.Node {
