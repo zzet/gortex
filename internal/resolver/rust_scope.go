@@ -633,6 +633,33 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 	if !strings.Contains(path, "::") {
 		return ""
 	}
+	if strings.HasPrefix(path, "<") {
+		// `<X as Trait>::name` is never a module path: bind to the method of
+		// a repository trait (or of X's impl), otherwise stay open.
+		end := strings.LastIndex(path, ">::")
+		if end < 0 {
+			return ""
+		}
+		name := path[end+3:]
+		inner := path[1:end]
+		typ, trait, ok := strings.Cut(inner, " as ")
+		if !ok || name == "" || strings.Contains(name, "::") {
+			return ""
+		}
+		if id, _, _ := idx.ownerMethod(caller, strings.TrimSpace(typ), name); id != "" {
+			idx.set(graph.OriginASTResolved, 0.9, "impl_owner")
+			return id
+		}
+		trait = rustUseBindingName(rustBaseTypeName(strings.TrimSpace(trait)))
+		if trait == "" {
+			return ""
+		}
+		if id := idx.uniqueMethod(repo, trait, name); id != "" {
+			idx.set(graph.OriginASTResolved, 0.88, "qualified_trait_path")
+			return id
+		}
+		return ""
+	}
 	segments := strings.Split(path, "::")
 	last := segments[len(segments)-1]
 	if last == "" {

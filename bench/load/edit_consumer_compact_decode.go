@@ -92,6 +92,7 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 		body["scope"] = str(header[1])
 		counts["changed_files"], counts["changed_symbols"] = num(header[2]), num(header[3])
 		body["changed_files"], body["changed_symbols"] = []any{}, []any{}
+		body["impact_seed_ids"] = []any{}
 	default:
 		return nil, errors.New("missing or mismatched compact consumer census header")
 	}
@@ -179,6 +180,13 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 			}
 			seen["changed_symbol:"+id] = true
 			appendRow("changed_symbols", map[string]any{"kind": str(fields[1]), "id": id, "name": str(fields[3]), "file_path": str(fields[4]), "start_line": num(fields[5])})
+		case operation == "change.detect" && tag == "impact_seed_id" && len(fields) == 2:
+			id := str(fields[1])
+			if !seen["changed_symbol:"+id] || seen["impact_seed_id:"+id] {
+				return nil, errors.New("unknown or duplicate compact impact seed")
+			}
+			seen["impact_seed_id:"+id] = true
+			appendRow("impact_seed_ids", id)
 		case operation == "change.detect" && tag == "complete" && len(fields) == 2 && !seen[tag]:
 			body[tag] = boolean(fields[1])
 			seen[tag] = true

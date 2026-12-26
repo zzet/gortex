@@ -45,10 +45,8 @@ func TestChangeImpactRejectsExplicitBindingsButKeepsTheFileCaller(t *testing.T) 
 	require.Contains(t, toolResultText(res), "caller.go::Caller")
 }
 
-// change.detect reports a function's parameters and locals next to it, and
-// the agent instructions pass those IDs to the contract. The contract keeps
-// them in the inventory its rules evaluate, as the diff and edit sources do,
-// and seeds impact only from the declaration.
+// Callers can pass the full changed_symbols inventory instead of impact_seed_ids.
+// The contract keeps bindings for rule evaluation but not for impact.
 func TestChangeContractKeepsDetectBindingsInTheInventory(t *testing.T) {
 	s, _, _, _ := setupOverlayServer(t)
 	const owner = "target.go::Target"

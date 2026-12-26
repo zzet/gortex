@@ -239,7 +239,7 @@ func TestReadSymbolsFileRefusalsAndCapabilityAgree(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	spec, ok := srv.facades.operation("read", "symbols")
 	require.True(t, ok)
-	capability := srv.facadeCapability(spec, true)
+	capability := srv.facadeCapability(spec, "schema")
 	schema := facadeSchemaMapForTest(t, capability["input_schema"])
 	target := schema["properties"].(map[string]any)["target"].(map[string]any)
 	require.Contains(t, target["properties"], "file", "read.symbols capability must advertise target.file")

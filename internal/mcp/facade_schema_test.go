@@ -22,7 +22,7 @@ func TestFacadeCapabilityRequestShapeIsDirectCallerInput(t *testing.T) {
 		t.Run(test.domain+"."+test.operation, func(t *testing.T) {
 			spec, ok := srv.facades.operation(test.domain, test.operation)
 			require.True(t, ok)
-			capability := srv.facadeCapability(spec, true)
+			capability := srv.facadeCapability(spec, "schema")
 			requestShape := capability["request_shape"].(map[string]any)
 			publicSchema := facadeSchemaMapForTest(t, capability["input_schema"])
 
@@ -88,7 +88,7 @@ func TestFacadeCapabilitiesPublicSchemasMatchEveryAvailableOperation(t *testing.
 			checked++
 			name := domain + "." + spec.Operation
 			t.Run(name, func(t *testing.T) {
-				capability := srv.facadeCapability(spec, true)
+				capability := srv.facadeCapability(spec, "schema")
 				publicSchema := facadeSchemaMapForTest(t, capability["input_schema"])
 				arguments := capability["request_shape"].(map[string]any)
 
@@ -123,7 +123,12 @@ func assertFacadeSchemaWithinStatic(t *testing.T, public, static map[string]any,
 	}
 	publicProperties, _ := public["properties"].(map[string]any)
 	staticProperties, _ := static["properties"].(map[string]any)
-	staticAdditional, _ := static["additionalProperties"].(bool)
+	// A bare object in tools/list accepts arbitrary properties. Still require
+	// explicit fields for structured objects unless they opt into extras.
+	staticAdditional, constrained := static["additionalProperties"].(bool)
+	if !constrained && staticProperties == nil && static["type"] == "object" {
+		staticAdditional = true
+	}
 	for field, raw := range publicProperties {
 		staticRaw, declared := staticProperties[field]
 		if !declared {
@@ -149,7 +154,12 @@ func facadeSchemaDeclaresProperty(schema map[string]any, field string) bool {
 	if _, exists := properties[field]; exists {
 		return true
 	}
-	for _, raw := range properties {
+	for name, raw := range properties {
+		// Only operation argument containers can override a fixed field.
+		// For example, view.kind selects a graph, not an analysis kind.
+		if !facadePublicContainer(name) {
+			continue
+		}
 		if child, ok := raw.(map[string]any); ok && facadeSchemaDeclaresProperty(child, field) {
 			return true
 		}
