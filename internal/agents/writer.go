@@ -245,7 +245,7 @@ func MergePrivateJSONC(w io.Writer, path string, mutate func(root map[string]any
 func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existed bool) (changed bool, err error), opts ApplyOpts, jsonc bool, defaultPerm os.FileMode) (FileAction, error) {
 	existed := false
 	root := make(map[string]any)
-	var backupPath string
+	var backupPath, backupReason string
 	var existingPerm os.FileMode
 
 	var backupData []byte
@@ -264,8 +264,8 @@ func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existe
 			// that encoding/json rejects. Sanitize those before the
 			// parse so a commented config merges instead of being
 			// treated as malformed and clobbered. Comments are not
-			// round-tripped through the re-marshal — same policy as
-			// MergeTOML.
+			// round-tripped through the re-marshal, so the original is
+			// kept beside the new file.
 			parse := data
 			if jsonc {
 				parse = stripJSONComments(data)
@@ -276,11 +276,17 @@ func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existe
 				// written only on the real write path below, so a DryRun
 				// never touches disk.
 				backupPath, backupData = path+".bak", data
+				backupReason = "was malformed"
 				root = make(map[string]any)
 			} else if root == nil {
 				// A file holding only `null` decodes to a nil map, which
 				// mutate cannot write into: it is an empty object too.
 				root = make(map[string]any)
+			} else if jsonc && !json.Valid(stripTrailingCommas(data)) {
+				// It has comments, which would be lost. The time in the
+				// name keeps an older backup safe.
+				backupPath, backupData = fmt.Sprintf("%s.bak-%d", path, time.Now().Unix()), data
+				backupReason = "had comments, which are not kept"
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -310,10 +316,10 @@ func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existe
 		return FileAction{}, fmt.Errorf("marshal %s: %w", path, err)
 	}
 	if backupPath != "" {
-		// Back up the malformed original with private permissions, just
-		// before we overwrite it (never under DryRun — that returned
-		// above). AtomicWriteFile ensures an existing backup cannot retain
-		// wider permissions. Without a backup the original must stay.
+		// Back up the original with private permissions, just before we
+		// overwrite it (never under DryRun — that returned above).
+		// AtomicWriteFile ensures an existing backup cannot retain wider
+		// permissions. Without a backup the original must stay.
 		backupPerm := os.FileMode(0o600)
 		if existed && existingPerm != 0 {
 			if restricted := existingPerm & 0o600; restricted != 0 {
@@ -337,7 +343,7 @@ func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existe
 		action = ActionMerge
 	}
 	if backupPath != "" {
-		logf(w, "[gortex init] %s was malformed; backup saved to %s", path, backupPath)
+		logf(w, "[gortex init] %s %s; backup saved to %s", path, backupReason, backupPath)
 	}
 	logf(w, "[gortex init] %s %s", actionVerb(action), path)
 	return FileAction{Path: path, Action: action, Keys: keys}, nil
