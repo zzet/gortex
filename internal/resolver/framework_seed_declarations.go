@@ -204,6 +204,15 @@ var frameworkSynthSeedDeclarations = map[string]frameworkSeedDeclaration{
 	// Binds the changed files' own unresolved Depends / router placeholders,
 	// looking each name up itself (ResolveByConvention).
 	SynthFastAPIResolve: frameworkSeedNone,
+	// Counts a resolved call to a Python class as a call to its `__init__`
+	// method when the class defines or inherits one. Caller-file changes see
+	// their own outgoing calls and resolve the target class / `__init__` by
+	// point lookup; class-file changes need incoming calls to the class (and
+	// base-class edits follow incoming `EdgeExtends` to unchanged subclasses).
+	SynthPythonInit: {
+		incoming:  []graph.EdgeKind{graph.EdgeCalls},
+		languages: []string{"python"},
+	},
 	// Re-decides every MediatR dispatch, bound or not, against the handlers
 	// its placeholder names.
 	SynthMediatR: {
