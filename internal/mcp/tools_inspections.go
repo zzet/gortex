@@ -137,7 +137,7 @@ func inspectionRegistry() []inspectionSpec {
 		},
 		{
 			ID: "guards", Category: "guards", Severity: "info",
-			Description: "Symbols covered by a named project guard rule (file under the rule's source, not excepted). A pointer, not a violation: check_guards evaluates the rules.",
+			Description: "Symbols covered by a named co-change or boundary guard rule (file under the rule's source, not excepted). A pointer, not a violation: check_guards evaluates the rules.",
 			Run:         runGuardsInspection,
 		},
 		{

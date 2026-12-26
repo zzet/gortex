@@ -46,9 +46,9 @@ func matchesAnyGlob(p string, globs []string) bool {
 	return false
 }
 
-// GuardRuleCovers reports whether a changed symbol in filePath would put the
-// rule to the test: EvaluateGuards knows the rule's kind, the file lies under
-// its Source and no Except glob exempts it.
+// GuardRuleCovers reports whether EvaluateGuards would test the rule against a
+// changed symbol in filePath: the rule has a kind EvaluateGuards evaluates,
+// filePath is under its Source and no Except glob matches it.
 func GuardRuleCovers(rule config.GuardRule, filePath string) bool {
 	if rule.Kind != "co-change" && rule.Kind != "boundary" {
 		return false
