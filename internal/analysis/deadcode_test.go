@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/entrypoints"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"pgregory.net/rapid"
@@ -34,6 +35,58 @@ func TestFindDeadCode_RustHarness(t *testing.T) {
 	dead := FindDeadCode(g, nil, nil)
 	require.Len(t, dead, 1)
 	assert.Equal(t, unused, dead[0].ID)
+}
+
+func TestFindDeadCode_RustRstestFixtures(t *testing.T) {
+	const file = "tests/db.rs"
+	result, err := languages.NewRustExtractor().Extract(file, []byte(`
+use rstest::{fixture, rstest};
+
+#[fixture]
+fn pool() -> u32 { 4 }
+#[rstest::fixture]
+fn limit() -> u32 { 3 }
+#[rstest]
+fn reads(pool: u32, limit: u32) { assert!(pool >= limit); }
+fn old_pool() -> u32 { 1 }
+`))
+	require.NoError(t, err)
+	entrypoints.Detect(file, "rust", result.Nodes, result.Edges)
+	g := graph.New()
+	g.AddBatch(result.Nodes, result.Edges)
+	for _, name := range []string{"pool", "limit"} {
+		n := g.GetNode(file + "::" + name)
+		require.NotNil(t, n, name)
+		assert.NotEqual(t, true, n.Meta[entrypoints.MetaEntryPoint], name)
+	}
+	root := g.GetNode(file + "::reads")
+	require.NotNil(t, root)
+	assert.Equal(t, "rust:test", root.Meta[entrypoints.MetaEntryKind])
+	dead := FindDeadCode(g, nil, nil)
+	require.Len(t, dead, 1)
+	assert.Equal(t, file+"::old_pool", dead[0].ID)
+}
+
+func TestFindDeadCode_RustProptestStrategy(t *testing.T) {
+	const file = "tests/keys.rs"
+	result, err := languages.NewRustExtractor().Extract(file, []byte(`
+use proptest::prelude::*;
+
+fn arb_key() -> impl Strategy<Value = String> { Just(String::new()) }
+fn arb_stale() -> impl Strategy<Value = String> { Just(String::new()) }
+
+proptest! {
+    #[test]
+    fn keys(k in arb_key()) { prop_assert!(k.is_empty()); }
+}
+`))
+	require.NoError(t, err)
+	g := graph.New()
+	g.AddBatch(result.Nodes, result.Edges)
+	require.NotNil(t, g.GetNode(file+"::arb_key"))
+	dead := FindDeadCode(g, nil, nil)
+	require.Len(t, dead, 1)
+	assert.Equal(t, file+"::arb_stale", dead[0].ID)
 }
 
 func TestFindDeadCode_RustVisibilityOnlyInTestFiles(t *testing.T) {

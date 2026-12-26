@@ -636,7 +636,7 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 				}
 			}
 		}
-		if !incomplete && !graph.HasRustHarnessAttribute(rustAttrs[n.ID]) {
+		if !incomplete && !rustFunctionRoot(n.FilePath, rustAttrs[n.ID]) {
 			filtered = append(filtered, entry)
 		}
 	}
@@ -651,6 +651,24 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 	})
 
 	return result
+}
+
+// rstest injects fixture functions by parameter name. In test files they
+// are live like harness roots, but are not runnable tests themselves.
+func rustFunctionRoot(file string, out []*graph.Edge) bool {
+	for _, e := range out {
+		if e.Kind != graph.EdgeAnnotated {
+			continue
+		}
+		name := graph.RustAnnotationName(e.To)
+		if graph.RustHarnessKind(name) != "" {
+			return true
+		}
+		if (name == "fixture" || name == "rstest::fixture" || name == "::rstest::fixture") && isTestFile(file) {
+			return true
+		}
+	}
+	return false
 }
 
 // collectDeadCodeCandidates is the candidate-set splitter for
