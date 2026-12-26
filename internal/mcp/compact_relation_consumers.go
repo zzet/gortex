@@ -24,6 +24,9 @@ func compactConsumerPendingFiles(b *strings.Builder, label relationFreshness) {
 func compactVerifyConsumer(result *analysis.VerifyResult, label relationFreshness) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "verify_v1\t%t\t%d\t%d\t%d\t%d\n", result.Clean, result.CheckedCallers, result.CheckedImpls, len(result.Violations), len(result.Errors))
+	if result.CallersLowerBound {
+		b.WriteString("callers_lower_bound\ttrue\n")
+	}
 	for _, row := range result.Violations {
 		fmt.Fprintf(&b, "violation\t%q\t%q\t%q\t%q\t%d\t%q\n", row.Kind, row.SymbolID, row.Name, row.FilePath, row.Line, row.Description)
 	}

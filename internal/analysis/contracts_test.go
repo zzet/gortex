@@ -847,7 +847,7 @@ impl Handler for X { fn handle(&self, n: u8) {} }`})
 		return VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: "lib.rs::" + id, NewSignature: proposal}})
 	}
 	r := verify("X.handle", "fn handle(&self, x: bool)")
-	require.True(t, r.Clean, "%+v", r)
+	require.Empty(t, r.Violations, "the unrelated trait must not create a conflict")
 	require.Zero(t, r.CheckedImpls)
 	for _, proposal := range []string{"fn handle(&self)", "fn handle(&self, n: u16)"} {
 		r = verify("X.handle_L4", proposal)
