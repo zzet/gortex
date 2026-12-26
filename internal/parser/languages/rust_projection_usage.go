@@ -241,22 +241,19 @@ type rustTrackedBinding struct {
 type rustProjectionScanner struct {
 	src     []byte
 	scopes  []map[string]rustTrackedBinding
-	byTop   map[rustSpanKey]*rustProjectionRecord
+	byTop   map[rustSpanKey]*rustProjectionRecord // by chain-top span, for binding a let/assignment value
+	bySpan  map[rustSpanKey]*rustProjectionRecord
 	order   []*rustProjectionRecord
-	bySite  map[rustSiteKey][]*rustProjectionRecord
 	visits  int
 	aborted bool
 }
 
-type rustSiteKey struct {
-	line     int
-	name     string
-	receiver string
-	selector bool
-}
-
-func rustNormalizeReceiver(s string) string {
-	return strings.Join(strings.Fields(s), " ")
+// rustCallSpan is the byte span captured for one deferred call.
+func rustCallSpan(n *sitter.Node) [2]int {
+	if n == nil {
+		return [2]int{}
+	}
+	return [2]int{n.StartByte(), n.EndByte()}
 }
 
 func (s *rustProjectionScanner) pushScope() {
@@ -304,39 +301,10 @@ func (s *rustProjectionScanner) killPatternNames(pattern *sitter.Node) {
 	}
 }
 
-// visitCall registers one call_expression: its immediate projection
-// chain, and the match key the deferred-call list is joined on.
+// visitCall registers one call_expression under its exact byte span:
+// its immediate projection chain, plus the chain-top span a binding
+// of its value is recognized by.
 func (s *rustProjectionScanner) visitCall(node *sitter.Node) *rustProjectionRecord {
-	fn := node.ChildByFieldName("function")
-	for fn != nil && fn.Type() == "generic_function" {
-		fn = fn.ChildByFieldName("function")
-	}
-	if fn == nil {
-		return nil
-	}
-	var name, receiver string
-	selector := false
-	switch fn.Type() {
-	case "identifier":
-		name = strings.TrimSpace(fn.Content(s.src))
-	case "scoped_identifier":
-		if n := fn.ChildByFieldName("name"); n != nil {
-			name = strings.TrimSpace(n.Content(s.src))
-		}
-	case "field_expression":
-		selector = true
-		if f := fn.ChildByFieldName("field"); f != nil {
-			name = strings.TrimSpace(f.Content(s.src))
-		}
-		if v := fn.ChildByFieldName("value"); v != nil {
-			receiver = rustNormalizeReceiver(v.Content(s.src))
-		}
-	default:
-		return nil
-	}
-	if name == "" {
-		return nil
-	}
 	steps, top := rustProjectionChain(node, s.src)
 	rec := &rustProjectionRecord{steps: steps}
 	ctx := rustProjectionTerminal(top)
@@ -344,8 +312,7 @@ func (s *rustProjectionScanner) visitCall(node *sitter.Node) *rustProjectionReco
 	rec.addChain(steps, ctx)
 	s.order = append(s.order, rec)
 	s.byTop[rustSpanOf(top)] = rec
-	key := rustSiteKey{line: int(node.StartPoint().Row) + 1, name: name, receiver: receiver, selector: selector}
-	s.bySite[key] = append(s.bySite[key], rec)
+	s.bySpan[rustSpanOf(node)] = rec
 	return rec
 }
 
@@ -601,14 +568,15 @@ func (s *rustProjectionScanner) walkAssignment(node *sitter.Node) {
 }
 
 // applyRustProjections runs the single stored-value pass over the file
-// and joins its records onto the deferred calls in capture order
-// (both walk the document forwards, so equal keys pair up in order).
+// and joins its records onto the deferred calls one-to-one by the
+// call expression's exact byte span. Calls the pass never reached
+// (visit cap) are marked incomplete instead of silently clean.
 func applyRustProjections(calls []rustDeferredCall, root *sitter.Node, src []byte) {
 	if root == nil || len(calls) == 0 {
 		return
 	}
 	scanner := &rustProjectionScanner{
-		src: src, byTop: map[rustSpanKey]*rustProjectionRecord{}, bySite: map[rustSiteKey][]*rustProjectionRecord{},
+		src: src, byTop: map[rustSpanKey]*rustProjectionRecord{}, bySpan: map[rustSpanKey]*rustProjectionRecord{},
 	}
 	scanner.pushScope()
 	scanner.walk(root)
@@ -622,13 +590,11 @@ func applyRustProjections(calls []rustDeferredCall, root *sitter.Node, src []byt
 		if c.viaMacro != "" || c.isMacro {
 			continue
 		}
-		key := rustSiteKey{line: c.line, name: c.name, receiver: rustNormalizeReceiver(c.receiver), selector: c.isSelector}
-		queue := scanner.bySite[key]
-		if len(queue) == 0 {
-			continue
+		if rec := scanner.bySpan[rustSpanKey{c.callSpan[0], c.callSpan[1]}]; rec != nil {
+			c.projection = rec.evidence()
+		} else if scanner.aborted {
+			c.projection.Incomplete = true
 		}
-		c.projection = queue[0].evidence()
-		scanner.bySite[key] = queue[1:]
 	}
 }
 

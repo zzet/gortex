@@ -50,6 +50,29 @@ fn sink(_: u8) {}
 	assert.Contains(t, stamp, "t:0,f:title")
 }
 
+func TestRustProjectionSameLineSameCalleeSpanJoin(t *testing.T) {
+	// Two calls to the same callee on one line: the discarded
+	// projection and the bound-then-used projection must land on
+	// their own edges, paired by call span, not by walk order.
+	src := []byte(`
+fn caller() { make().title; let v = make(); sink(v.title); }
+fn sink(_: u8) {}
+`)
+	result, err := NewRustExtractor().Extract("main.rs", src)
+	require.NoError(t, err)
+
+	var stamps []string
+	for _, e := range result.Edges {
+		if e.Kind != graph.EdgeCalls || !strings.HasSuffix(e.To, "::make") {
+			continue
+		}
+		stamp, _ := e.Meta["rust_projection"].(string)
+		stamps = append(stamps, stamp)
+	}
+	require.Len(t, stamps, 2)
+	assert.ElementsMatch(t, []string{"f:title;d", "f:title;u"}, stamps)
+}
+
 func TestRustProjectionStoredBindingAndAssertion(t *testing.T) {
 	src := []byte(`
 fn caller() {
