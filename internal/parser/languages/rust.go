@@ -1422,6 +1422,12 @@ func (e *RustExtractor) emitStruct(m parser.QueryResult, filePath, fileID string
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
 	}
+	if findEnclosingRustContainer(def.Node, "block") != nil {
+		meta["rust_block_local"] = true
+	}
+	if def.Node.ChildByFieldName("body") == nil {
+		meta["rust_unit_struct"] = true
+	}
 	meta["type_flavor"] = "struct"
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
@@ -1610,6 +1616,10 @@ func (e *RustExtractor) emitNamed(m parser.QueryResult, kind, filePath, fileID s
 		meta["doc"] = doc
 	}
 
+	if findEnclosingRustContainer(def.Node, "block") != nil {
+		meta["rust_block_local"] = true
+	}
+
 	// An associated const belongs to its impl or trait. Emitting it at
 	// file scope meant `impl A { const MAX }` and `impl B { const MAX }`
 	// fought over one id and the loser was dropped entirely.
@@ -1673,6 +1683,9 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 		}
 		if v := rustVisibility(def.Node, src); v == VisibilityPublic || v == VisibilityInternal {
 			edge.Meta["reexport"] = true
+			if v == VisibilityPublic && rustAtFileRoot(def.Node) {
+				edge.Meta["rust_public_use"] = true
+			}
 		}
 	}
 	result.Edges = append(result.Edges, edge)
