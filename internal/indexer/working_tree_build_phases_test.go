@@ -44,6 +44,7 @@ func TestWorkingTreeBuildLogsWhereItsPlanWent(t *testing.T) {
 	}
 	for _, key := range []string{
 		"plan_ms", "closure", "dependents", "declared", "parser_inputs",
+		"layer_field_lookup_cap_hit",
 		"plan_prepare_sample_ms", "plan_prepare_manifest_ms", "plan_prepare_disk_truth_ms",
 		"phase_plan_ms", "phase_pass_ms", "phase_publish_ms",
 	} {

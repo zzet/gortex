@@ -719,6 +719,10 @@ type Store struct {
 	// ending, and so releases its WAL snapshot. Nil reads with no deadline.
 	readCtx context.Context
 
+	// rebindWaits, when set, limits how long this handle's rebinds wait for the
+	// writer in total. Other handles keep their full wait.
+	rebindWaits *rebindWaitLimit
+
 	// Pool selection belongs to this read binding, never to the shared core.
 	backgroundRead bool
 
