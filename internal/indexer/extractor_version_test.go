@@ -383,7 +383,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		// A lowercase .h file's extractor is chosen from its content, so its
 		// salt carries every header language's bumped version: a C++ or
 		// Objective-C extractor bump must reach an unchanged header too.
-		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@8|objc@2"; got != want {
+		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@8|objc@3"; got != want {
 			t.Errorf("ambiguous lowercase header extractor salt = %q, want %q", got, want)
 		}
 		if got := merkleSaltFor("README.zzz"); got != "" {

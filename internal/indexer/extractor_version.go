@@ -57,8 +57,8 @@ var extractorVersions = map[string]int{
 	"java":       6,  // constructors, fields and methods of enums and records belong to their own type rather than an outer class (was: methods of a top-level record carry their record as the receiver (was: a type name with a leading underscore (`@_Internal`) passes the case test; parameter scope evidence and class ownership of extends/implements references; HTTP client consumers record host/external metadata and skip unresolved dynamic root calls))
 	"kotlin":     4,  // receivers that name a parameter or a constructor property carry its declared type, and bare calls in an extension function carry the extended type (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls; a class's or object's bare supertypes and `by` delegations emit declared implements edges)
 	"dart":       3,  // HTTP consumers record host/external metadata and skip unresolved dynamic root calls (was: a type's `implements` clause emits declared implements edges)
-	"objc":       2,  // an @interface's adopted protocols emit declared implements edges
-	"objcpp":     2,  // .mm files run the Objective-C extractor: adopted protocols emit declared implements edges
+	"objc":       3,  // the same method in a second @implementation gets its own node and keeps its calls
+	"objcpp":     3,  // .mm files run the Objective-C extractor: a repeated method in a second @implementation gets its own node
 	"makefile":   2,  // the same recipe call eight lines apart keeps both call edges
 	"protobuf":   2,  // messages and enums declared inside a message are indexed, under the name of the message around them
 	"sql":        3,  // table names quoted part by part (`"public"."users"`, `[dbo].[users]`) are split into schema and table (was: dollar-quoted bodies are blanked before parsing so a plpgsql body the grammar cannot read no longer drops its CREATE FUNCTION; CREATE PROCEDURE is indexed)
