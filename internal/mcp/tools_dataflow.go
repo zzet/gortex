@@ -93,7 +93,10 @@ func (s *Server) handleFlowBetween(ctx context.Context, req mcp.CallToolRequest)
 	// an overlay or a routed view. Under a view that is a base-scoped answer
 	// the caller has to be told about.
 	engine := dataflow.New(s.graph).WithRefiner(s.dataflowRefiner(ctx))
-	paths := engine.FlowBetweenWithTier(source, sink, maxDepth, maxPaths, minTier)
+	paths, err := engine.FlowBetweenWithTier(ctx, source, sink, maxDepth, maxPaths, minTier)
+	if err != nil {
+		return mcp.NewToolResultError("flow_between stopped before the search finished: " + err.Error()), nil
+	}
 	annotateBaseScoped(ctx, graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
 
 	if s.isGCX(ctx, req) {
@@ -174,7 +177,10 @@ func (s *Server) handleTaintPaths(ctx context.Context, req mcp.CallToolRequest) 
 	// carries an overlay or a routed view, and say so on the response under
 	// one.
 	engine := dataflow.New(s.graph).WithRefiner(s.dataflowRefiner(ctx))
-	findings := engine.TaintPathsWithTier(src, sink, maxDepth, limit, minTier)
+	findings, err := engine.TaintPathsWithTier(ctx, src, sink, maxDepth, limit, minTier)
+	if err != nil {
+		return mcp.NewToolResultError("taint_paths stopped before the search finished: " + err.Error()), nil
+	}
 	annotateBaseScoped(ctx, graphview.CapSyntaxGraph, graphview.CapResolutionLocal)
 
 	if s.isGCX(ctx, req) {
