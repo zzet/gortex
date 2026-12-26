@@ -150,6 +150,8 @@ import (
 // A commit or working-tree layer no longer hides the outgoing links that other
 // files record at a builtin or at an external symbol of the type checker, so
 // stored layers that hide them must rebuild.
+// The import of a dotted Python module (`import a.b`, `from a.b import f`) binds
+// to the module's file in the repository, not to an external package.
 const ResolutionSemanticsVersion = 37
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
