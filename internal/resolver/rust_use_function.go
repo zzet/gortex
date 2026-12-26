@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"path"
 	"slices"
 	"strings"
 
@@ -41,7 +42,7 @@ func (r *Resolver) rustUsedFunction(e *graph.Edge, name string, candidates []*gr
 	if inline {
 		from = from.in(caller)
 	}
-	blocked := bare && r.rustLeavesCrate(path, e.FilePath)
+	blocked := bare && r.rustLeavesCrate(path[0], e.FilePath)
 	var target *graph.Node
 	for _, n := range candidates {
 		if n.Kind != graph.KindFunction || n.Language != "rust" || nodeReceiverType(n) != "" {
@@ -62,12 +63,38 @@ func (r *Resolver) rustUsedFunction(e *graph.Edge, name string, candidates []*gr
 	return target, target == nil && blocked
 }
 
-// rustLeavesCrate reports whether a path written in file starts in another crate. One that
-// stays in the crate can lead through a module that the graph doesn't know: if it reaches
-// nothing, that is no evidence against a function nearby.
-func (r *Resolver) rustLeavesCrate(path []string, file string) bool {
-	module := r.cachedGetNode(file + "::" + path[0])
-	return !rustCrateKeyword(path[0]) && (module == nil || module.Kind != graph.KindPackage)
+// rustLeavesCrate reports whether a path that file begins with head starts in another
+// crate. One that stays in the crate can lead through a module that the graph doesn't know:
+// if it reaches nothing, that is no evidence against a function nearby.
+func (r *Resolver) rustLeavesCrate(head, file string) bool {
+	if rustCrateKeyword(head) {
+		return false
+	}
+	if n := r.cachedGetNode(file + "::" + head); n != nil && (n.Kind == graph.KindPackage || n.Meta["kind"] == "enum") {
+		return false
+	}
+	if rustStandardCrate(head) {
+		return true
+	}
+	// A macro can declare the module, and in the 2015 edition the path starts at the root
+	// of the crate. Then only the file of the module shows that it is one.
+	below, name := path.Split(strings.TrimSuffix(file, ".rs"))
+	if name != "lib" && name != "main" && name != "mod" {
+		below += name + "/"
+	}
+	place := r.rustUsePlace(file)
+	root := place.crate + "/"
+	if place.src {
+		root += "src/"
+	}
+	for _, dir := range []string{below, strings.TrimPrefix(root, "/")} {
+		for _, module := range []string{dir + head + ".rs", dir + head + "/mod.rs"} {
+			if module != file && r.cachedGetNode(module) != nil {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // rustPlace is a module of a crate, as seen from one file.

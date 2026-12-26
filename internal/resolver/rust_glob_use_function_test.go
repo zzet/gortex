@@ -138,6 +138,36 @@ func TestRustGlobUseLeadsToTheFunction(t *testing.T) {
 	}
 }
 
+// A glob use whose head isn't declared as a module in the file can still stay in the crate.
+// Then it says nothing against the only function of the name.
+func TestRustGlobUseThatStaysInTheCrate(t *testing.T) {
+	const lib, page = "crates/app/src/lib.rs", "crates/app/src/ui/page.rs"
+	for _, tc := range []struct{ name, caller, source, file, want string }{
+		{"module in a macro", lib, "cfg_net! { mod imp; } use imp::*; fn call() { open(); }", "crates/app/src/imp.rs", "crates/app/src/imp.rs::open"},
+		{"module in a macro of a module", "crates/app/src/ui/mod.rs", "cfg_net! { mod imp; } use imp::*; fn call() { open(); }", "crates/app/src/ui/imp.rs", "crates/app/src/ui/imp.rs::open"},
+		{"path from the root, as in the 2015 edition", "crates/app/src/a.rs", "use util::*; fn call() { open(); }", "crates/app/src/util.rs", "crates/app/src/util.rs::open"},
+		{"module in a macro of a test", "crates/app/tests/a.rs", "cfg_net! { mod imp; } use imp::*; fn call() { open(); }", "crates/app/tests/imp.rs", "crates/app/tests/imp.rs::open"},
+		{"module in a macro, no folder of the crate", "main.rs", "cfg_net! { mod imp; } use imp::*; fn call() { open(); }", "imp.rs", "imp.rs::open"},
+		{"enum of the file, next to an included file", lib, "pub enum Kind { A } use Kind::*; include!(\"gen.rs\"); fn call() { open(); }", "crates/app/src/gen.rs", "crates/app/src/gen.rs::open"},
+
+		{"library", lib, "use tokio::*; fn call() { open(); }", "crates/app/src/imp.rs", ""},
+		{"library that the file is named after", "crates/app/src/tokio.rs", "use tokio::*; fn call() { open(); }", "crates/app/src/imp.rs", ""},
+		{"standard library, next to a module of the name", page, "use core::mem::*; fn call() { open(); }", "crates/app/src/ui/page/core.rs", ""},
+		{"struct named as a library", lib, "pub struct tokio; use tokio::*; fn call() { open(); }", "crates/app/src/imp.rs", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, _, _ := extractRustFixture(t, map[string]string{tc.caller: tc.source, tc.file: "pub fn open() {}"})
+			New(g).ResolveAll()
+			got := rustGlobCallTarget(t, g, tc.caller)
+			if tc.want == "" {
+				require.True(t, graph.IsUnresolvedTarget(got), "bound to %s", got)
+				return
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 // TestRustGlobUseSwitchesWhenImportChangesOnSave saves the calling file with
 // its glob import moved from one module to another: the parked call must
 // follow the new import, not the module it used to name.

@@ -58,7 +58,7 @@ func (r *Resolver) rustGlobUsedFunction(e *graph.Edge, name string, candidates [
 	blocked := false // every glob in scope is of another crate
 	for _, glob := range globs {
 		if glob.inline || lookup.seesFile {
-			if blocked = r.rustLeavesCrate(glob.path, e.FilePath); !blocked {
+			if blocked = r.rustLeavesCrate(glob.path[0], e.FilePath); !blocked {
 				break
 			}
 		}
