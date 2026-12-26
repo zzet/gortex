@@ -102,8 +102,8 @@ func (c *analysisPassControl) checkpoint(stage string) bool {
 }
 
 // analysisShouldYield reports whether a background pass should wait: an edit
-// cycle holds the build lane, or a tool call is in flight and no call waits for
-// the pass to release analysisRunMu.
+// cycle holds the build lane, or more tool calls are in flight than are waiting
+// for the pass to release analysisRunMu.
 func (s *Server) analysisShouldYield() bool {
 	if yield := s.analysisYield; yield != nil && yield() {
 		return true
@@ -111,7 +111,7 @@ func (s *Server) analysisShouldYield() bool {
 	if s.editLaneBusy() {
 		return true
 	}
-	return s.analysisRunWaiters.Load() == 0 && runtimeactivity.Current().ByKind["mcp"] > 0
+	return runtimeactivity.Current().ByKind["mcp"] > s.analysisRunWaiters.Load()
 }
 
 type analysisRunLock struct {
@@ -126,7 +126,13 @@ func (l *analysisRunLock) slot() chan struct{} {
 
 func (l *analysisRunLock) Lock() { l.slot() <- struct{}{} }
 
-func (l *analysisRunLock) Unlock() { <-l.slot() }
+func (l *analysisRunLock) Unlock() {
+	select {
+	case <-l.slot():
+	default:
+		panic("mcp: unlock of unlocked analysisRunLock")
+	}
+}
 
 func (l *analysisRunLock) LockContext(ctx context.Context) error {
 	select {
