@@ -122,11 +122,19 @@ func (s *Server) maybeAttachMomentumNote(ctx context.Context, toolName string, r
 	streak := sess.momentumStreak
 	exploreUsed := sess.momentumExploreUsed
 	sess.mu.Unlock()
+	if !fireNudge && !fireEscalation {
+		return res
+	}
+	var note string
 	if fireNudge {
-		res.Content = append(res.Content, mcp.NewTextContent(momentumNote(n)))
+		note = momentumNote(n)
+	} else {
+		note = momentumEscalationNote(streak, exploreUsed)
 	}
-	if fireEscalation {
-		res.Content = append(res.Content, mcp.NewTextContent(momentumEscalationNote(streak, exploreUsed)))
+	// Clients may join adjacent text blocks, turning a note into source past EOF.
+	if toolName == "read_file" {
+		return appendResultDiagnostics(res, note)
 	}
+	res.Content = append(res.Content, mcp.NewTextContent(note))
 	return res
 }
