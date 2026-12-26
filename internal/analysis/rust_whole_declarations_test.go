@@ -7,7 +7,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // Fixtures are real extracted Rust: trait_decl members, trait_override
@@ -28,8 +30,28 @@ impl Store for Disk {
     fn get(&self, id: u64) -> String { String::new() }
 }
 pub fn fetch<S: Store>(s: S, id: u64) -> String { s.get(id) }
-pub fn fetch_label<S: Store>(s: &S) -> String { s.label() }
+pub fn fetch_label<S: Store>(s: S) -> String { s.label() }
 `
+
+// Derive evidence hangs off resolved type-use edges (typed_as / returns /
+// references), which only the generic resolver rebinds to the type node;
+// mirror the production pipeline for that fixture.
+func verifyRustWholeResolved(t *testing.T, src string) func(string, string) *VerifyResult {
+	t.Helper()
+	g := graph.New()
+	extracted, err := languages.NewRustExtractor().Extract("src/lib.rs", []byte(src))
+	require.NoError(t, err)
+	if extracted.Tree != nil {
+		defer extracted.Tree.Close()
+	}
+	g.AddBatch(extracted.Nodes, extracted.Edges)
+	resolver.New(g).ResolveAll()
+	resolver.ResolveRustScopeCalls(g)
+	engine := query.NewEngine(g)
+	return func(id, proposal string) *VerifyResult {
+		return VerifyChanges(g, engine, []SignatureChange{{SymbolID: id, NewSignature: proposal}})
+	}
+}
 
 func verifyRustWholeTrait(t *testing.T, src string) func(string, string) *VerifyResult {
 	t.Helper()
@@ -279,7 +301,7 @@ func deriveErrors(r *VerifyResult) string {
 }
 
 func TestVerifyChanges_RustDeriveRemoval(t *testing.T) {
-	verify := verifyRustWholeTrait(t, rustWholeDeriveSource)
+	verify := verifyRustWholeResolved(t, rustWholeDeriveSource)
 	const pointID = "src/lib.rs::Point"
 
 	// Proven use of Clone, unproven Debug: one violation, one incomplete.

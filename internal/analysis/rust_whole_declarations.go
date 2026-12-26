@@ -84,9 +84,30 @@ func (r *VerifyResult) checkRustWholeTrait(g graph.Reader, trait *graph.Node, pr
 	if ambiguous {
 		r.traitIncomplete(trait.ID, "duplicate indexed trait method names")
 	}
-	if names, present := traitMethodNamesMeta(trait); present && len(names) != memberCount {
-		r.traitIncomplete(trait.ID, fmt.Sprintf("indexed trait member list (%d) disagrees with member nodes (%d); reindex before trusting additions or removals", len(names), memberCount))
-		return
+	// Meta["methods"] lists signature-only (required) members only; the
+	// parser never counted default methods there. Compare that inventory:
+	// every listed name must have a member node, and every member stamped
+	// required must be listed.
+	if names, present := traitMethodNamesMeta(trait); present {
+		listed := map[string]bool{}
+		for _, name := range names {
+			listed[name] = true
+		}
+		mismatch := len(listed) != len(names)
+		for name := range listed {
+			if indexed[name] == nil {
+				mismatch = true
+			}
+		}
+		for name, decl := range indexed {
+			if hasDefault, known := rustTraitHasDefault(decl); known && !hasDefault && !listed[name] {
+				mismatch = true
+			}
+		}
+		if mismatch {
+			r.traitIncomplete(trait.ID, fmt.Sprintf("indexed trait member list (%d) disagrees with member nodes (%d); reindex before trusting additions or removals", len(names), memberCount))
+			return
+		}
 	}
 	if parsed.headerExtra {
 		r.traitIncomplete(trait.ID, "trait type parameters and supertrait bounds are not verified")
@@ -511,8 +532,21 @@ func (r *VerifyResult) checkRustDeriveRemoval(g graph.Reader, node *graph.Node, 
 	userSet := map[string]bool{}
 	for _, e := range g.GetInEdges(node.ID) {
 		switch e.Kind {
-		case graph.EdgeReferences, graph.EdgeInstantiates, graph.EdgeMemberOf:
+		case graph.EdgeReferences, graph.EdgeInstantiates, graph.EdgeMemberOf, graph.EdgeTypedAs, graph.EdgeReturns:
 			userSet[e.From] = true
+		}
+	}
+	// Parameter type edges hang off the param node, not the function;
+	// expand those to their enclosing function, which owns the calls.
+	userNodes := g.GetNodesByIDs(slices.Sorted(maps.Keys(userSet)))
+	for id, u := range userNodes {
+		if u == nil || u.Kind != graph.KindParam {
+			continue
+		}
+		for _, e := range g.GetOutEdges(id) {
+			if e.Kind == graph.EdgeParamOf {
+				userSet[e.To] = true
+			}
 		}
 	}
 	userIDs := slices.Sorted(maps.Keys(userSet))
