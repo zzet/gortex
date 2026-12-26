@@ -201,7 +201,7 @@ func (r *Resolver) goRootPackageByClause(e *graph.Edge, importPath, repo string,
 	}
 	var match *graph.Node
 	for _, c := range candidates {
-		if c.RepoPrefix == repo && c.Language == "go" && goPackageLevelKind(c.Kind) && r.dirFor(c.FilePath) == root && r.goPackageForNode(c) == name {
+		if c.RepoPrefix == repo && c.Language == "go" && goPackageLevelKind(c.Kind) && r.dirFor(c.FilePath) == root && r.goPackageForNode(c) == name && !goExternalTestPackage(c.FilePath, name) {
 			match = pickGoModuleCandidate(match, c)
 		}
 	}

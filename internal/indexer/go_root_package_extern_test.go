@@ -86,6 +86,17 @@ func TestGoRootPackageUsesStayInRepository(t *testing.T) {
 			},
 			save: "cmd/m.go",
 		},
+		"without go.mod the external test package cannot be imported": {
+			files: map[string]string{
+				"r.go":      "package root\n",
+				"r_test.go": "package root_test\n\ntype R struct{}\n",
+				"cmd/m.go":  goSelectorUse("main", "example.com/root_test"),
+				"cmd/s.go":  "package main\n\nimport _ \"example.com/root_test/sub\"\n",
+				"sub/s.go":  "package sub\n",
+			},
+			want: map[string][]string{"cmd/m.go": outside("example.com/root_test")},
+			save: "cmd/m.go",
+		},
 		"without go.mod nothing shows the path of the root": {
 			files: map[string]string{
 				"r.go":          declare("root"),
