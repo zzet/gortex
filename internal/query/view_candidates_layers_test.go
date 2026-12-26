@@ -420,10 +420,11 @@ func TestLayeredViewSearchExactRuleSeesOnlyMasksTheStackCarries(t *testing.T) {
 	t.Fatalf("the layer's symbol is missing from the candidates")
 }
 
-// A stack holding a corpus that scores on its own scale, a pending edit's name
-// corpus, keeps the rank-position merge: its scores say nothing next to the
+// A stack holding a corpus that scores on its own scale, such as a pending
+// edit's name corpus, merges the store-backed corpora by score and rank-merges
+// the pending corpus against that list: its scores say nothing next to the
 // table's.
-func TestLayeredViewSearchWithAPendingNameCorpusKeepsTheRankMerge(t *testing.T) {
+func TestLayeredViewSearchRankMergesAPendingNameCorpusAgainstStoreLayers(t *testing.T) {
 	base := append(slices.Clone(layeredBase), layeredFiller()...)
 	view := newLayeredViewEngine(t, base, layeredCommits)
 	pending := &contextPlainBackend{results: []search.SearchResult{{ID: "repo/p.go::Pending", Score: 3}}}
@@ -440,6 +441,142 @@ func TestLayeredViewSearchWithAPendingNameCorpusKeepsTheRankMerge(t *testing.T) 
 	}
 	if got := view.viewTextCandidatesContext(context.Background(), "config loader", 20, first, nil); len(got) < 2 || got[1].ID != "repo/zz2.go::Second" {
 		t.Fatalf("without the pending corpus the stack should merge by score: %v", got)
+	}
+}
+
+// An unpublished edit's name corpus scores on its own scale, but it must not
+// turn the score merge off for the store-backed generations beside it: the
+// store part of a view with two commit layers and a pending projection still
+// answers in the fresh index's order, with only the pending hits interleaved by
+// rank.
+func TestLayeredViewSearchMergesStoreLayersByScoreBesideAPendingProjection(t *testing.T) {
+	base := append(slices.Clone(layeredBase), layeredFiller()...)
+	view := newLayeredViewEngine(t, base, layeredCommits)
+	fresh := newFreshEngine(t, layeredFinalTree(base, layeredCommits))
+	const pendingID = "repo/pending.go::PendingEdit"
+	pending := &contextPlainBackend{results: []search.SearchResult{{ID: pendingID, Score: 500}}}
+	mixed := view.WithViewLayers(view.g, append(slices.Clone(view.viewLayers), ViewLayerSource{Search: pending}))
+
+	const query = "config loader"
+	for _, limit := range []int{3, 5, 20} {
+		wantHits := fresh.viewTextCandidatesContext(context.Background(), query, limit, fresh.getSearch().Search(query, limit), nil)
+		want := make([]string, 0, len(wantHits))
+		for _, hit := range wantHits {
+			want = append(want, hit.ID)
+		}
+		if len(want) < 2 {
+			t.Fatalf("the fresh index answered %q with too few hits: %v", query, want)
+		}
+
+		gotHits := mixed.viewTextCandidatesContext(context.Background(), query, limit, view.getSearch().Search(query, limit), nil)
+		gotStore := make([]string, 0, len(gotHits))
+		pendingSeen := false
+		for _, hit := range gotHits {
+			if hit.ID == pendingID {
+				pendingSeen = true
+				continue
+			}
+			gotStore = append(gotStore, hit.ID)
+		}
+		if !pendingSeen {
+			t.Fatalf("limit %d: the pending projection is missing from %v", limit, gotHits)
+		}
+		wantStore := want[:min(len(want), limit-1)]
+		if len(gotStore) > len(wantStore) {
+			gotStore = gotStore[:len(wantStore)]
+		}
+		if !slices.Equal(gotStore, wantStore) {
+			t.Fatalf("limit %d: store part of the view = %v, want the fresh index's order %v", limit, gotStore, wantStore)
+		}
+	}
+}
+
+// When the base's hits come from an unscored lane (baseUnscored), the
+// store-backed commit layers still merge by score while the base is
+// rank-merged against them.
+func TestLayeredViewSearchWithUnscoredBaseScoreMergesLayersAndRankMergesBase(t *testing.T) {
+	base := append(slices.Clone(layeredBase), layeredFiller()...)
+	view := newLayeredViewEngine(t, base, layeredCommits)
+	fresh := newFreshEngine(t, layeredFinalTree(base, layeredCommits))
+
+	const query = "config loader"
+	unscoredBase := []search.SearchResult{
+		{ID: "repo/unscored1.go::UnscoredFirst", Score: 0.01},
+		{ID: "repo/unscored2.go::UnscoredSecond", Score: 0.005},
+	}
+	got, err := view.viewTextCandidatesContextErr(context.Background(), query, 10, unscoredBase, nil, viewTextScope{baseUnscored: true})
+	if err != nil {
+		t.Fatalf("viewTextCandidatesContextErr: %v", err)
+	}
+	if len(got) < 3 {
+		t.Fatalf("expected unscored base and score-merged layer hits, got %v", got)
+	}
+	pos := make(map[string]int, len(got))
+	for i, h := range got {
+		pos[h.ID] = i
+	}
+	firstPos, ok := pos["repo/unscored1.go::UnscoredFirst"]
+	if !ok || firstPos > 1 {
+		t.Fatalf("expected unscored base rank-0 hit in top rank pair (tie-broken by ID), got %v", got)
+	}
+	if secondPos, ok := pos["repo/unscored2.go::UnscoredSecond"]; !ok || secondPos <= firstPos {
+		t.Fatalf("expected unscored base rank-1 hit after rank-0 hit, got %v", got)
+	}
+	var layerIDs []string
+	for _, h := range got {
+		if h.ID == "repo/unscored1.go::UnscoredFirst" || h.ID == "repo/unscored2.go::UnscoredSecond" {
+			continue
+		}
+		layerIDs = append(layerIDs, h.ID)
+	}
+	if len(layerIDs) < 2 {
+		t.Fatalf("expected score-merged layer hits beside unscored base, got %v", got)
+	}
+	// Verify layer hits are in the same relative order as the score-only view.
+	wantAll := fresh.viewTextCandidatesContext(context.Background(), query, 20, fresh.getSearch().Search(query, 20), nil)
+	wantPos := make(map[string]int, len(wantAll))
+	for i, h := range wantAll {
+		wantPos[h.ID] = i
+	}
+	for i := 1; i < len(layerIDs); i++ {
+		if p0, ok0 := wantPos[layerIDs[i-1]]; ok0 {
+			if p1, ok1 := wantPos[layerIDs[i]]; ok1 && p0 > p1 {
+				t.Fatalf("layer hits out of score order (%s before %s): %v", layerIDs[i-1], layerIDs[i], layerIDs)
+			}
+		}
+	}
+}
+
+// With a pending corpus present, the completeness floor still comes from the
+// score-merged store corpora, so a mostly masked base page must still refill.
+func TestLayeredViewSearchReadsPastAMaskedBasePageWithAPendingCorpus(t *testing.T) {
+	stack := newViewStack(t)
+	e := stack.viewEngine()
+	pending := &contextPlainBackend{results: []search.SearchResult{{ID: "repo/p.go::Pending", Score: 999}}}
+	mixed := e.WithViewLayers(e.g, append(slices.Clone(e.viewLayers), ViewLayerSource{Search: pending}))
+
+	base := []search.SearchResult{
+		{ID: viewOldID, Score: 9},
+		{ID: viewDoomedID, Score: 8},
+		{ID: viewStayerID, Score: 7},
+		{ID: "repo/other.go::Other", Score: 6},
+	}
+	var widths []int
+	refill := func(limit int) []search.SearchResult {
+		widths = append(widths, limit)
+		return base[:min(limit, len(base))]
+	}
+
+	got := mixed.viewTextCandidatesContext(context.Background(), viewProseQuery, 2, base[:2], refill)
+	ids := make([]string, 0, len(got))
+	for _, hit := range got {
+		ids = append(ids, hit.ID)
+	}
+	if !slices.Contains(ids, viewStayerID) {
+		t.Fatalf("candidates = %v, want the base's stronger visible hit %s after refill", ids, viewStayerID)
+	}
+	if !slices.Equal(widths, []int{4}) {
+		t.Fatalf("base refill widths = %v, want [4]", widths)
 	}
 }
 
