@@ -5,6 +5,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/rustshape"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 	"github.com/zzet/gortex/internal/parser/tsitter/rust"
 )
@@ -590,8 +591,9 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// type-use pass above does not cover. Owner attribution reuses the same
 	// funcRanges line map (file-node fallback).
 	emitRustReferenceForms(root, funcRanges, fileID, filePath, src, result)
-	emitRustVariantUses(root, fileID, filePath, src, result)
-	emitRustStdCalls(root, funcRanges, filePath, src, result)
+	module := collectRustStdModule(root, funcRanges, src)
+	emitRustVariantUses(root, fileID, filePath, module, result)
+	emitRustStdCalls(root, funcRanges, filePath, module, result)
 
 	captureValueRefCandidates(result, root, filePath, src)
 	captureFnValueCandidates(result, root, filePath, src)
@@ -1452,6 +1454,7 @@ func (e *RustExtractor) emitStruct(m parser.QueryResult, filePath, fileID string
 	}
 	containers.register(def.Node, id)
 	meta := map[string]any{"visibility": rustVisibility(def.Node, src)}
+	rustshape.Stamp(meta, def.Node, src)
 	applyRustScopeMod(meta, def.Node, src)
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
@@ -1480,6 +1483,7 @@ func (e *RustExtractor) emitEnum(m parser.QueryResult, filePath, fileID string, 
 		"type_flavor": "enum",
 		"visibility":  rustVisibility(def.Node, src),
 	}
+	rustshape.Stamp(meta, def.Node, src)
 	applyRustScopeMod(meta, def.Node, src)
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
@@ -1560,6 +1564,7 @@ func (e *RustExtractor) emitVariant(m parser.QueryResult, filePath string, src [
 		FilePath: filePath, Language: "rust",
 		Meta: map[string]any{"receiver": enumName, "kind": "enum_variant"},
 	})
+	rustshape.Stamp(result.Nodes[len(result.Nodes)-1].Meta, def.Node, src)
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: variantID, To: enumID, Kind: graph.EdgeMemberOf,
 		FilePath: filePath, Line: def.StartLine + 1,
