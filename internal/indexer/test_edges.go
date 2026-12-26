@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // markTestSymbolsAndEmitEdgesForFilesContext keeps cancellation between complete
@@ -346,7 +347,7 @@ func markTestSymbolsAndEmitEdgesForFilesLocked(g graph.Store, changedFiles []str
 	seenTargets := make(map[string]struct{})
 	for _, source := range sourceIDs {
 		for _, edge := range sourceAdjacency[source] {
-			if edge == nil || edge.Kind != graph.EdgeCalls {
+			if !isTestedCall(edge) {
 				continue
 			}
 			target := testedTarget(edge)
@@ -365,7 +366,7 @@ func markTestSymbolsAndEmitEdgesForFilesLocked(g graph.Store, changedFiles []str
 	edges := make([]*graph.Edge, 0)
 	for _, source := range sourceIDs {
 		for _, edge := range sourceAdjacency[source] {
-			if edge == nil || edge.Kind != graph.EdgeCalls {
+			if !isTestedCall(edge) {
 				continue
 			}
 			target := testedTarget(edge)
@@ -395,6 +396,13 @@ func markTestSymbolsAndEmitEdgesForFilesLocked(g graph.Store, changedFiles []str
 		return markedTests, 0, err
 	}
 	return markedTests, len(edges), publishTestProjectionLocked(g, changedNodes, edges, localNodes)
+}
+
+// isTestedCall reports whether a call of a test gets a tests row. The call of a
+// Python class does; the `__init__` call derived from it is made after the test
+// edges of a new index, and gets none after a save either.
+func isTestedCall(edge *graph.Edge) bool {
+	return edge != nil && edge.Kind == graph.EdgeCalls && !resolver.IsSynthesizedBy(edge, resolver.SynthPythonInit)
 }
 
 // testedTarget is what a call of a test reaches. A Go call into another module
@@ -830,7 +838,7 @@ func emitTestEdgesAndPersistLockedContext(ctx context.Context, g graph.Store, te
 		out = append(out, pending{from: from, to: to, file: file, line: line})
 	}
 	process := func(e *graph.Edge) {
-		if e != nil && e.Kind == graph.EdgeCalls {
+		if isTestedCall(e) {
 			processFields(e.From, testedTarget(e), e.FilePath, e.Line)
 		}
 	}
