@@ -305,7 +305,7 @@ func testInstallPriorRoutingPolicy(t *testing.T, version string) {
 	for _, suffix := range []string{"", "custom edit"} {
 		want := map[string]string{}
 		for name, body := range current {
-			prior := strings.Replace(body, " or `change.detect` for IDs", "", 1)
+			prior := strings.Replace(body, " or `change.detect` IDs", "", 1)
 			if version == "v2" {
 				prior = strings.Replace(prior, "Inactive ref/commit views have no working-copy LSP or edits. Exact `git_ref`: bounded literal `search.text`.", "Inactive ref/commit views are immutable source/structure: no working-copy LSP, `search.text`, or edits.", 1)
 			}
