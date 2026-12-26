@@ -56,11 +56,15 @@ fn qualified() { let _ = crate::kinds::Kind::Alpha; }
 		}
 		return false
 	}
-	// Every form keeps a parent-enum reference: AST spellings through the
-	// classic static-access edge or the values pass's precise parent edge,
-	// never a duplicate rust_variant_enum candidate.
-	for _, fn := range []string{"src/lib.rs::named", "src/lib.rs::unit", "src/lib.rs::tuple", "src/lib.rs::pattern"} {
+	// Every form keeps exactly one parent-enum candidate: named/unit via
+	// the values pass's precise parent edge, tuple/pattern via the variant
+	// pass's rust_variant_enum candidate (their basename rows are suppressed
+	// when the variant pass will claim the spelling).
+	for _, fn := range []string{"src/lib.rs::named", "src/lib.rs::unit"} {
 		require.True(t, has(fn, "unresolved::Kind"), "%s retains its parent enum edge", fn)
+	}
+	for _, fn := range []string{"src/lib.rs::tuple", "src/lib.rs::pattern"} {
+		require.True(t, has(fn, "unresolved::rust_variant_enum::Kind"), "%s retains its parent enum candidate", fn)
 	}
 	require.True(t, has("src/lib.rs::named", "unresolved::rust_variant::Kind::Beta"), "named variant edge")
 	require.True(t, has("src/lib.rs::tuple", "unresolved::rust_variant::Kind::Gamma"), "tuple variant edge")
@@ -70,7 +74,7 @@ fn qualified() { let _ = crate::kinds::Kind::Alpha; }
 	require.True(t, has("src/lib.rs::pattern", "unresolved::rust_variant::Kind::Alpha"), "unit pattern variant")
 	require.True(t, has("src/lib.rs::pattern", "unresolved::rust_variant::Kind::Gamma"), "tuple pattern variant")
 	require.True(t, has("src/lib.rs::bare", "unresolved::rust_variant::kinds::Kind::Beta"), "directly imported variant")
-	require.True(t, has("src/lib.rs::bare", "unresolved::kinds::Kind"), "directly imported variant keeps its enum via the values parent edge")
+	require.True(t, has("src/lib.rs::bare", "unresolved::self::kinds::Kind"), "directly imported variant keeps its enum via the values parent edge")
 	require.True(t, has("src/lib.rs::qualified", "unresolved::crate::kinds::Kind"), "qualified unit form keeps its enum via the values parent edge")
 	require.True(t, has("src/lib.rs::qualified", "unresolved::crate::kinds::Kind::Alpha"), "qualified unit variant via the values pass")
 }

@@ -66,6 +66,8 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 	// type, so only the declaration site distinguishes them.
 	typeParams := rustDeclaredTypeParams(root, src)
 	values := rustValueUses{src: src, result: result, seen: seen}
+	evidence := collectRustTypeEvidence(root, src)
+	variantScopes := rustVariantScopes{src: src, blocks: map[rustVariantByteRange]map[string]bool{}}
 
 	owner := func(line int) string {
 		if id := findEnclosingFunc(funcRanges, line); id != "" {
@@ -159,9 +161,16 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 				// view (EdgeInstantiates); any other associated function is
 				// a static-access reference. The base extractor's call pass
 				// already emits the EdgeCalls for the method itself.
-				// Tuple variants keep this receiver reference: it is the
-				// parent-enum link the variant pass cannot bind for
-				// cross-crate, re-exported or binary-caller spellings.
+				// Tuple variants keep this receiver reference unless the
+				// variant pass will claim the spelling: then its single
+				// parent candidate (exact-first, value-meta fallback)
+				// replaces this basename row.
+				if _, _, shape := rustVariantPathShape(fn.Content(src)); shape {
+					head, _, _ := strings.Cut(strings.TrimSpace(fn.Content(src)), "::")
+					if rustVariantLocalEvidence(head, evidence) && !variantScopes.mayShadow(fn, head) {
+						break
+					}
+				}
 				if resolved, _ := values.path(fn, strings.Join(strings.Fields(fn.Content(src)), "")); strings.HasPrefix(resolved, "std::") || strings.HasPrefix(resolved, "core::") || strings.HasPrefix(resolved, "alloc::") {
 					if _, _, shape := rustVariantPathShape(resolved); shape {
 						break
@@ -227,6 +236,15 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 			// function child.
 			if isRustCalleePath(n) {
 				break
+			}
+			if p := n.Parent(); p != nil && p.Type() == "struct_expression" {
+				break // the literal's values edge carries its exact parent type
+			}
+			if rustVariantScopedClaim(n, src) {
+				head, _, _ := strings.Cut(strings.TrimSpace(n.Content(src)), "::")
+				if rustVariantLocalEvidence(head, evidence) && !variantScopes.mayShadow(n, head) {
+					break // the variant pass's single parent candidate replaces the values/basename rows
+				}
 			}
 			// Variant-shaped std/core/alloc paths cannot bind to a graph
 			// type; the values pass rejects those heads and a

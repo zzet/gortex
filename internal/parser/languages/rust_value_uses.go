@@ -330,11 +330,10 @@ func (v *rustValueUses) emit(n *sitter.Node, kind graph.EdgeKind, owner string, 
 		// that as a precise type reference through this same lookup (which
 		// walks imports, re-exports and Cargo providers) so cross-crate,
 		// re-exported and binary-caller spellings keep their type link
-		// even where the variant resolver cannot bind. Bare named
-		// literals (raw without ::) have no static-access fallthrough, so
-		// they get the parent edge on Instantiates too; qualified named
-		// literals are already referenced by that pass.
-		if typePath, _, shape := rustVariantPathShape(resolved); shape && (kind == graph.EdgeReferences || !strings.Contains(raw, "::")) {
+		// even where the variant resolver cannot bind. Named literals get
+		// it here too: the static-access pass deliberately skips literal
+		// names, and a basename reference would bypass this exact path.
+		if typePath, _, shape := rustVariantPathShape(resolved); shape {
 			rawParent, parentResolved := typePath, typePath
 			if i := strings.LastIndex(raw, "::"); i >= 0 {
 				rawParent = raw[:i]
