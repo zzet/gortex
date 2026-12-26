@@ -3292,9 +3292,16 @@ func encodeReviewPack(result map[string]any, budget int) ([]byte, error) {
 		breaking = ci.Breaking
 	}
 	checks := extractReviewChecks(result)
+	meta := reviewReceiptMeta(reviewChecksMetaKV(checks), result)
+	pack, _ := result["pack"].(*review.ReviewPack)
+	if pack != nil {
+		meta = append(meta, "pack_truncated", strconv.FormatBool(pack.Truncated), "pack_token_budget", strconv.Itoa(pack.Budget),
+			"pack_changed", strconv.Itoa(len(pack.Changed)), "pack_callers", strconv.Itoa(len(pack.Callers)),
+			"pack_outline", strconv.Itoa(len(pack.Outline)), "truncated_by_budget", "false")
+	}
 	sumEnc := newGCX(&buf, "review_pack.summary",
 		[]string{"verdict", "findings", "depth", "guard_violations", "contract_breaking", "verification_command", "summary"},
-		reviewReceiptMeta(reviewChecksMetaKV(checks), result)...,
+		meta...,
 	)
 	if err := sumEnc.WriteRow(verdict, total, depth, len(guards), breaking, verCmd, summary); err != nil {
 		return nil, err
@@ -3363,7 +3370,9 @@ func encodeReviewPack(result map[string]any, budget int) ([]byte, error) {
 	if err := writeReviewRiskEvidence(&buf, "review_pack", result, budget); err != nil {
 		return nil, err
 	}
-
+	if pack != nil {
+		return appendReviewPackGCX(&buf, pack, budget)
+	}
 	return buf.Bytes(), nil
 }
 

@@ -525,6 +525,11 @@ func (s *Server) respondJSONOrTOON(ctx context.Context, req mcp.CallToolRequest,
 		}
 	}
 	if fitCap > 0 {
+		if !asTOON && req.Params.Name == "review_pack" {
+			if fields, ok := payload.(map[string]any); ok && fields["pack"] != nil {
+				return reviewPackJSON(ctx, req, fields, fitCap)
+			}
+		}
 		// The token-budget decoration lands after the fit; reserve its
 		// bytes so the decorated payload stays in cap. A budget the
 		// reserve itself cannot fit inside drops the decoration instead

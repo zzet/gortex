@@ -475,6 +475,69 @@ The result includes `surface_version`, `operation`, `effect`, `available`, and `
 
 The request-level freshness controls (`require_exact`, `require_fresh`, `wait_deadline`, `freshness_scope`) can be sent at the top level, inside `options` or `arguments` when present, or inside `view`. `session` operation `change` refuses them and omits them. Subscription schemas leave the top level and `arguments` open and list the controls inside `view`.
 
+### Choosing review output
+
+Ask `capabilities` for `{"domain":"review","operation":"patch","detail":"schema"}`
+(or use `diff_context` or `pack`). Both schema modes add `response_schema` field
+notes and `examples` for these three operations only. The examples are direct
+`review` inputs. The default listing and input `schema_hash` do not depend on
+these output notes.
+
+**Read exact changes with `patch`.** This compares the last commit and selects
+Go files under `internal/`, whether indexed or not:
+
+```json
+{"operation":"patch","source":{"scope":"compare"},"options":{"base_ref":"HEAD^","paths":["internal/**/*.go"]},"output":{"format":"json","max_bytes":2048}}
+```
+
+`patch.files[]` carries each file header, including file-only changes with no
+hunks. Each `hunks[]` item has a `hunk_id`, `old` and `new` ranges (`start` and
+`count`), and unified `diff` text with `@@`, removals and additions. For a
+`partial` header or hunk, join the pieces by byte `offset` and `total_bytes`
+for that file index or hunk ID. While `next_cursor` is present, replace
+`<next_cursor>` below with its value, keeping source and filters unchanged:
+
+```json
+{"operation":"patch","source":{"scope":"compare"},"options":{"base_ref":"HEAD^","paths":["internal/**/*.go"],"cursor":"<next_cursor>"},"output":{"format":"json","max_bytes":2048}}
+```
+
+`patch.complete` refers to the whole traversal, not one page. Even without a
+cursor, a nonzero `patch.unavailable_files` keeps it false; check each affected
+file's `unavailable_reason`.
+
+**Investigate affected code with `diff_context`.** This pages graph context
+(`files[].file_path`, risk, changed symbols and their neighbors), not changed
+lines. To read those lines, carry the same scope and base into the first
+`patch` example and select the paths of interest. Cursors are not shared.
+
+```json
+{"operation":"diff_context","source":{"scope":"compare"},"options":{"base_ref":"HEAD^"},"output":{"format":"json"}}
+```
+
+**Run gates with `pack`.** The default includes a verdict and check results
+without the optional tiers. To request those as well:
+
+```json
+{"operation":"pack","source":{"base":"HEAD^"},"options":{"include_pack":true},"output":{"format":"gcx"}}
+```
+
+GCX keeps the gate sections first. The existing `review_pack.changed_symbols`
+classifies symbols. The optional tiers follow the gates as
+`review_pack.pack_changed`, `review_pack.pack_callers` and
+`review_pack.pack_outline`. With `output.format:"json"`, these are
+`pack.changed[]` (`id`, `file`, optional `diff`), `pack.callers[]` (source) and
+`pack.outline[]` (signature). Symbol fragments can overlap or be missing.
+Use `patch` for complete lines; deduplicating text loses edits.
+
+`pack.truncated` (GCX summary `pack_truncated`) reports pack construction
+exceeding its token budget. Separately, `_truncated_by_budget` (GCX summary
+`truncated_by_budget`) signals a transport cut. Compare GCX row counts with
+`pack_changed`, `pack_callers` and `pack_outline` in the summary to see which
+requested entries did not fit. If even the gates exceed the cap, findings
+and guards can be incomplete or absent. The verdict and checks take priority;
+retry with a larger budget before treating missing rows as no violations.
+Neither flag proves patch coverage.
+
 ## 10. Canonical operation registry
 
 Facade routing and legacy compatibility are driven by one per-server operation registry. Its implemented contract is equivalent to:
