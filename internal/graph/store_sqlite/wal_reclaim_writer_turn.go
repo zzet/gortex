@@ -31,8 +31,14 @@ import (
 // So a turn resets the log when every read in flight ends, and the last writes
 // are copied, within walReclaimWriterTurnHold. Reads that overlap without a gap
 // and each last longer than that can still keep the log from a reset: no hold
-// shorter than the reads can end them all. Nor does a turn run inside a bulk
-// window.
+// shorter than the reads can end them all.
+//
+// Inside a bulk window a turn runs only for an attempt that may override the
+// window's lease. The window's drain and another background writer queue behind
+// each other there, so the short holds rarely find the gate without a writer.
+// It takes the gate between the window's own transactions. As outside a window,
+// edits and other writes queued behind it wait for up to walReclaimWriterTurnHold,
+// and new reads wait too while the turn has the read gate closed.
 var (
 	walReclaimWriterTurnAfter = 10 * time.Second
 	walReclaimWriterTurnHold  = 500 * time.Millisecond
@@ -141,7 +147,7 @@ func (s *Store) reclaimWALWriterTurn(ctx context.Context, ckptDB *sql.DB, res *w
 	// The copy hands the writer back if its sync outlasts the hold. The reset
 	// cannot, so it runs only once there is nothing left to copy.
 	copyTail := func() error {
-		_, err := writer.passive(hctx, ctx, ckptDB, time.Until(deadline), false)
+		_, err := writer.passive(hctx, ctx, ckptDB, time.Until(deadline), res.pinnedWriterAllowed())
 		if err == nil && !writer.held {
 			err = errWALReclaimReadersInFlight
 		}

@@ -150,3 +150,44 @@ func TestWarmupShrinkWithdrawalBeforeJournalRestoreRetainsPendingCleanup(t *test
 	require.NoError(t, s.restoreWriterJournalLimit(t.Context()))
 	require.False(t, s.walShrinkPending.Load())
 }
+
+// A reset in place frees the frames and leaves the file at its size. A checkout
+// build refused on that size does not wait in the store, so the busy lane kept
+// the shrink, and every retry, waiting until the edits stopped. Its request
+// admits the shrink down to the size it needs; an edit still wins.
+func TestRefusedCheckoutGetsItsShrinkInABusyLane(t *testing.T) {
+	s, db := f2CheckpointFixture(t)
+	size := walShrinkKeepBytes + 2*walShrinkMinSlice
+	previous := walShrinkInPlaceBytes
+	walShrinkInPlaceBytes = size
+	defer func() { walShrinkInPlaceBytes = previous }()
+	makeF2WALDeadTail(t, s, size)
+	path := s.dbPath + "-wal"
+	s.walReclaim.update(func(st *WALReclaimStats) { st.CeilingBytes = 2 * (size - 1) })
+	lane := &fakeBuildLane{}
+	lane.install(s)
+	lane.held.Store(true)
+	defer lane.held.Store(false)
+	defer s.AnnounceCheckoutRefresh()()
+	shrink := func(wait time.Duration) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), wait)
+		defer cancel()
+		_, _, _, _ = s.shrinkWALBoundedWithReason(ctx, db, 0)
+	}
+
+	shrink(3 * walReclaimYieldPoll)
+	require.Equal(t, size, walFileSize(path), "nobody asked for a smaller file")
+
+	s.RequestWALReclaim()
+	release := s.AnnounceWrite()
+	defer release()
+	shrink(3 * walReclaimYieldPoll)
+	require.Equal(t, size, walFileSize(path), "an announced edit wins")
+	release()
+
+	shrink(2 * time.Second)
+	require.Less(t, walFileSize(path), size)
+	require.False(t, s.walShrinkOwed(), "the file fits now")
+	require.True(t, s.walShrinkPending.Load(), "the rest waits for a quiet lane")
+}

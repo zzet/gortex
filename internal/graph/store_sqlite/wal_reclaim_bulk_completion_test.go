@@ -157,7 +157,7 @@ func busyBulkPressureFixture(t *testing.T) (*Store, *sql.DB, walReclaimConfig) {
 }
 
 func TestWALBulkPressureWhileBuildLaneBusy(t *testing.T) {
-	for _, scenario := range []string{"at_ceiling", "in_place", "below_ceiling", "interactive_read", "announced_write"} {
+	for _, scenario := range []string{"at_ceiling", "in_place", "below_ceiling", "requested", "requested_idle_lane", "interactive_read", "announced_write"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, ckpt, cfg := busyBulkPressureFixture(t)
 			path := s.dbPath + "-wal"
@@ -172,6 +172,12 @@ func TestWALBulkPressureWhileBuildLaneBusy(t *testing.T) {
 				before = s.WALWriteMark()
 			case "below_ceiling":
 				cfg.ceilingBytes++
+			case "requested", "requested_idle_lane": // a checkout build was refused on the log's size
+				cfg.ceilingBytes++
+				s.RequestWALReclaim()
+				if scenario == "requested_idle_lane" {
+					s.SetBuildLaneBusy(func() bool { return false })
+				}
 			case "interactive_read":
 				defer s.AnnounceInteractiveRead()()
 			case "announced_write":
@@ -187,18 +193,15 @@ func TestWALBulkPressureWhileBuildLaneBusy(t *testing.T) {
 			case "below_ceiling":
 				require.Equal(t, "checkpoint_lease", res.reason)
 				require.False(t, res.leaseOverride)
-			case "interactive_read", "announced_write":
-				if scenario == "interactive_read" {
-					require.True(t, res.deferredInteractiveRead, res.reason)
-				} else {
-					require.Equal(t, "writer_waiting", res.reason)
-				}
+			case "interactive_read":
+				require.True(t, res.deferredInteractiveRead, res.reason)
 				require.Zero(t, res.writerHold)
 				require.False(t, walLogIsReset(s.dbPath, path))
 				require.True(t, s.leaseOverrideDue(time.Now()), "a refusal before writer admission must not spend spacing")
-			case "at_ceiling", "in_place":
+			default: // an announcement alone does not need the writer
 				require.Equal(t, walReclaimReset, res.outcome, res.reason)
-				require.EqualValues(t, 1, s.WALCopyStats().PressureLaneResets)
+				require.True(t, res.pressure)
+				require.EqualValues(t, 1, s.WALCopyStats().PressureLaneResets, "only the short pressure reset")
 				require.True(t, res.leaseOverride)
 				require.False(t, res.bulkCompletion, "must not borrow the bulk completion hold")
 				if scenario == "in_place" {
@@ -231,6 +234,7 @@ func assertBulkPressureCooldown(t *testing.T, s *Store, ckpt *sql.DB, cfg walRec
 
 func TestWALBulkPressureYieldsToParkedWriter(t *testing.T) {
 	s, ckpt, cfg := busyBulkPressureFixture(t)
+	setPressureWriterWait(t, 100*time.Millisecond)
 	s.writeMu.Lock()
 	writer := f2Async(t, func() error { return f2WritePayload(t.Context(), s, "queued edit") })
 	res := func() walReclaimResult {
@@ -244,19 +248,74 @@ func TestWALBulkPressureYieldsToParkedWriter(t *testing.T) {
 	require.True(t, s.leaseOverrideDue(time.Now()))
 }
 
+// setPressureWriterWait bounds an attempt's retries.
+func setPressureWriterWait(t *testing.T, wait time.Duration) {
+	t.Helper()
+	previous := walReclaimPressureWriterWait
+	walReclaimPressureWriterWait = wait
+	t.Cleanup(func() { walReclaimPressureWriterWait = previous })
+}
+
+// Two background producers queue behind each other inside a bulk window, so
+// every short hold finds a writer waiting. Once that has lasted for
+// walReclaimWriterTurnAfter the override takes a turn on the pinned connection.
+func TestWALBulkPressureTakesATurnBetweenProducers(t *testing.T) {
+	setWriterTurn(t, 10*time.Second, 2*time.Second)
+	s, ckpt, cfg := busyBulkPressureFixture(t)
+	setPressureWriterWait(t, 100*time.Millisecond)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	defer func() { close(stop); wg.Wait() }()
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				s.writeMu.Lock()
+				time.Sleep(5 * time.Millisecond)
+				s.writeMu.Unlock()
+			}
+		}()
+	}
+	require.Eventually(t, func() bool { return s.writeMu.waiting() == 2 }, 5*time.Second, time.Millisecond)
+	path := s.dbPath + "-wal"
+	res := s.reclaimWALOnce(cfg, ckpt, path)
+	require.Equal(t, walReclaimDeferred, res.outcome)
+	require.Equal(t, "writer_waiting", res.reason)
+	require.True(t, s.leaseOverrideDue(time.Now()))
+
+	s.walReclaim.starvation.since.Store(time.Now().Add(-walReclaimWriterTurnAfter).UnixNano())
+	res = s.reclaimWALOnce(cfg, ckpt, path)
+	require.Equal(t, walReclaimReset, res.outcome, res.reason)
+	require.True(t, res.leaseOverride)
+	require.True(t, walLogIsReset(s.dbPath, path))
+	require.LessOrEqual(t, res.writerSpent, walReclaimWriterTurnHold+testTimingSlack(100*time.Millisecond))
+	require.False(t, s.leaseOverrideDue(time.Now()), "a reset spends the spacing")
+}
+
 func TestWALBulkPressureCooldownAfterAdmission(t *testing.T) {
 	for _, scenario := range []string{"writer", "interactive_read", "exhausted"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, ckpt, cfg := busyBulkPressureFixture(t)
 			path := s.dbPath + "-wal"
+			setPressureWriterWait(t, 100*time.Millisecond)
 			previous := walPressureResetHook
 			var release func()
+			var writers sync.WaitGroup
 			walPressureResetHook = func(ctx context.Context) {
 				switch scenario {
 				case "writer":
-					release = s.AnnounceWrite()
+					writers.Go(func() { s.writeMu.Lock(); s.writeMu.Unlock() }) //nolint:staticcheck // only the queueing matters
+					<-ctx.Done()
 				case "interactive_read":
-					release = s.AnnounceInteractiveRead()
+					if release == nil {
+						release = s.AnnounceInteractiveRead()
+					}
 				case "exhausted":
 					<-ctx.Done()
 				}
@@ -267,6 +326,7 @@ func TestWALBulkPressureCooldownAfterAdmission(t *testing.T) {
 					if release != nil {
 						release()
 					}
+					writers.Wait()
 				}()
 				return s.reclaimWALAttempt(cfg, ckpt, path)
 			}()
@@ -282,6 +342,102 @@ func TestWALBulkPressureCooldownAfterAdmission(t *testing.T) {
 			require.Equal(t, walReclaimReset, retry.outcome, "first hold %s: %s; retry: %s", res.writerSpent, res.reason, retry.reason)
 			require.True(t, walLogIsReset(s.dbPath, path))
 		})
+	}
+}
+
+// An open reader keeps an override from resetting the log, in its short holds
+// and in a writer turn, and keeps its snapshot. The reset follows once it ends.
+func TestWALBulkPressureWaitsForAnOpenReader(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		behindCommit, turn bool
+	}{
+		{name: "reader_at_the_end_of_the_log"},
+		{name: "reader_behind_a_commit", behindCommit: true},
+		{name: "writer_turn", behindCommit: true, turn: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setWriterTurn(t, 10*time.Second, 100*time.Millisecond)
+			s, ckpt, cfg := busyBulkPressureFixture(t)
+			setPressureWriterWait(t, 100*time.Millisecond)
+			path := s.dbPath + "-wal"
+			payload := func(q interface {
+				QueryRowContext(context.Context, string, ...any) *sql.Row
+			}) (got string) {
+				t.Helper()
+				require.NoError(t, q.QueryRowContext(t.Context(), `SELECT payload FROM wal_churn WHERE id = 1`).Scan(&got))
+				return got
+			}
+			reader, err := s.db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+			require.NoError(t, err)
+			defer func() { _ = reader.Rollback() }()
+			require.Equal(t, "in bulk window", payload(reader))
+			latest := "in bulk window"
+			if tc.behindCommit {
+				latest = "after the reader"
+				require.NoError(t, f2WritePayload(t.Context(), s, latest))
+			}
+			if tc.turn {
+				s.walReclaim.starvation.since.Store(time.Now().Add(-walReclaimWriterTurnAfter).UnixNano())
+			}
+
+			res := s.reclaimWALOnce(cfg, ckpt, path)
+			require.True(t, res.leaseOverride)
+			require.Positive(t, res.writerHolds, "the attempt must get as far as the writer")
+			require.NotEqual(t, walReclaimReset, res.outcome)
+			require.False(t, walLogIsReset(s.dbPath, path))
+			require.Equal(t, tc.turn, s.walReclaim.starvation.turn.Load() != 0)
+			require.Equal(t, "in bulk window", payload(reader), "the reader lost its snapshot")
+			require.Equal(t, latest, payload(s.db), "a new read sees the last commit")
+
+			require.NoError(t, reader.Rollback())
+			s.walReclaim.cycle.lastLeaseOverride.Store(0) // not what this case is about
+			res = s.reclaimWALOnce(cfg, ckpt, path)
+			require.Equal(t, walReclaimReset, res.outcome, res.reason)
+			require.True(t, res.leaseOverride)
+			require.True(t, walLogIsReset(s.dbPath, path))
+			require.Equal(t, latest, payload(s.db))
+		})
+	}
+}
+
+// Checkout builds refused on the log's size wake the loop past its backoff, so
+// attempts can follow each other at once. What bounds them is the writer time
+// of the cheap refusals together, not of each one.
+func TestCheapRefusalsShareOneHoldPerSpacing(t *testing.T) {
+	s, _ := finalBackfillFixture(t)
+	refusal := walReclaimResult{pressure: true, leaseOverride: true, outcome: walReclaimDeferred,
+		writerHold: walReclaimPressureHold / 10, writerSpent: walReclaimPressureHold / 5}
+	for range 2 { // the budget is back once the spacing was spent
+		s.walReclaim.cycle.lastLeaseOverride.Store(0)
+		for n := range 5 {
+			require.True(t, s.leaseOverrideDue(time.Now()), "attempt %d", n)
+			s.spendLeaseOverride(&refusal, time.Now().UnixNano())
+		}
+		require.False(t, s.leaseOverrideDue(time.Now()))
+	}
+
+	s.walReclaim.cycle.lastLeaseOverride.Store(0)
+	refusal.writerSpent = walReclaimPressureHold
+	s.spendLeaseOverride(&refusal, time.Now().UnixNano())
+	require.False(t, s.leaseOverrideDue(time.Now()), "one attempt's holds add up too")
+}
+
+func TestCheapPressureRefusal(t *testing.T) {
+	s, _ := finalBackfillFixture(t)
+	short, long := walReclaimPressureHold/10, walReclaimPressureHold/2
+	for _, tc := range []struct {
+		name  string
+		res   walReclaimResult
+		cheap bool
+	}{
+		{"short_holds", walReclaimResult{pressure: true, outcome: walReclaimDeferred, writerHold: short, writerSpent: 2 * short}, true},
+		{"long_hold", walReclaimResult{pressure: true, outcome: walReclaimDeferred, writerHold: long, writerSpent: long}, false},
+		{"reset", walReclaimResult{pressure: true, outcome: walReclaimReset, writerHold: short}, false},
+		{"closed_read_gate", walReclaimResult{pressure: true, outcome: walReclaimDeferred, writerHold: short, pauseClosed: true}, false},
+		{"bulk_completion", walReclaimResult{bulkCompletion: true, outcome: walReclaimDeferred, writerHold: short}, false},
+	} {
+		require.Equal(t, tc.cheap, s.cheapPressureRefusal(&tc.res), tc.name)
 	}
 }
 
@@ -324,6 +480,7 @@ func TestWALBulkPressureResetsDuringWriteStorm(t *testing.T) {
 
 	var storm sync.Mutex // held by a commit, and by the reset that has its gap
 	resets, gap := 0, false
+	var spent time.Duration // by attempts since the spacing was last spent
 	previous := walPressureResetHook
 	walPressureResetHook = func(ctx context.Context) {
 		if resets++; resets <= 2 {
@@ -364,13 +521,15 @@ func TestWALBulkPressureResetsDuringWriteStorm(t *testing.T) {
 				storm.Unlock()
 			}
 			if res.outcome != walReclaimReset {
+				spent += res.writerSpent
 				if !s.leaseOverrideDue(time.Now()) {
 					// On a busy machine an edit can take so long to end the attempt
-					// that it spends the cooldown. One that ended early must not.
+					// that it spends the cooldown. Ones that ended early must not.
 					cause := walReclaimInterruption(res.attempt.reclaimInterruption.Load())
 					require.Contains(t, []walReclaimInterruption{walReclaimWriterParked, walReclaimWriteIntent}, cause, "no edit ended the attempt: %s", res.reason)
-					require.GreaterOrEqual(t, res.writerSpent, s.walPressureHold()/2, "the attempt spent the cooldown: %s", res.reason)
-					t.Logf("an edit ended the attempt after %s of writer time", res.writerSpent)
+					require.GreaterOrEqual(t, spent, s.walPressureHold()/2, "the attempts spent the cooldown: %s", res.reason)
+					t.Logf("edits ended the attempts after %s of writer time", spent)
+					spent = 0
 					s.walReclaim.cycle.lastLeaseOverride.Store(0)
 				}
 				write()
