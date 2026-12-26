@@ -356,6 +356,7 @@ type Watcher struct {
 	reconcilePending    bool
 	reconcileGeneration uint64
 	reconcileFn         func()
+	reconcilePace       reconcilePace
 
 	// pendingScanDirs coalesces newly-created directories awaiting a
 	// scoped subtree re-index — the new-subdir race (see enqueueDirScan).
@@ -2597,23 +2598,32 @@ func (w *Watcher) beginReconcileWork() bool {
 // collapses into at most one reconcile in flight: the first caller sets
 // One worker drains reconcileGeneration off the event loop. Concurrent
 // callers only advance the dirty generation and return; the active worker
-// observes it after the current walk and runs one follow-up. Best-effort and
-// logged — the event loop is never blocked.
+// observes it after the current walk and runs one follow-up. Walks after the
+// first keep a pause (see reconcilePace). Best-effort and logged — the event
+// loop is never blocked.
 func (w *Watcher) triggerOverflowReconcile(reason string) {
 	w.triggerFullTreeReconcile(reason, false)
 }
 
+// triggerFullTreeReconcile schedules the walk. An expected one answers a known
+// change of state rather than lost events, so it does not wait for the pause.
 func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 	if !w.beginReconcileWork() {
 		return
 	}
 	w.reconcileGeneration++
+	if expected {
+		w.reconcilePace.hurry()
+	}
 	if w.reconcilePending {
 		w.reconcileMu.Unlock()
 		w.asyncWork.Done()
 		return
 	}
 	w.reconcilePending = true
+	now := time.Now()
+	w.reconcilePace.signalled(now)
+	delay := w.reconcilePace.delay(now)
 	w.reconcileMu.Unlock()
 
 	if w.logger != nil {
@@ -2624,6 +2634,7 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 		} else {
 			w.logger.Warn("watcher: event signal lost — scheduling full-tree reconcile",
 				zap.String("reason", reason),
+				zap.Duration("delay", delay),
 				zap.String("root", w.indexer.rootPath))
 		}
 	}
@@ -2636,27 +2647,26 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 				return
 			}
 			w.reconcileMu.Lock()
+			w.reconcilePace.finished(time.Now(), false)
 			w.reconcilePending = false
 			w.reconcileMu.Unlock()
 		}()
 		defer w.guardWatcherPanic("overflow-reconcile")
 
 		for {
-			w.reconcileMu.Lock()
-			generation := w.reconcileGeneration
-			fn := w.reconcileFn
-			w.reconcileMu.Unlock()
+			generation, fn := w.awaitReconcileTurn()
 
+			var result *IndexResult
 			var err error
 			switch {
 			case fn != nil:
 				fn()
 			case w.treeReindex != nil:
-				_, err = w.treeReindex(w.stopCtx)
+				result, err = w.treeReindex(w.stopCtx)
 			case w.batchReindex != nil:
-				_, err = w.batchReindex(nil)
+				result, err = w.batchReindex(nil)
 			default:
-				_, err = w.indexer.reconcileTreeUntil(w.stopCtx)
+				result, err = w.indexer.reconcileTreeUntil(w.stopCtx)
 			}
 			if errors.Is(err, errReindexStopped) {
 				return
@@ -2667,7 +2677,13 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 					zap.Error(err))
 			}
 
+			// A walk that finds a change did useful work, so the pause does not
+			// grow after it. A generator that keeps writing sources still gets
+			// about one walk per second.
+			foundChange := err == nil && result != nil &&
+				(result.StaleFileCount > 0 || result.DeletedFileCount > 0 || result.FullRetrack)
 			w.reconcileMu.Lock()
+			w.reconcilePace.finished(time.Now(), foundChange)
 			if w.reconcileGeneration == generation {
 				w.reconcilePending = false
 				normalExit = true
@@ -5174,7 +5190,7 @@ func (w *Watcher) currentExcludeMatcher() *excludes.Matcher {
 		// A policy change affects existing payload too. Reuse the bounded,
 		// coalesced full reconcile to withdraw newly ignored files and discover
 		// newly unignored source even when those files receive no own event.
-		w.triggerOverflowReconcile("exclude-policy-changed")
+		w.triggerFullTreeReconcile("exclude-policy-changed", true)
 	}
 	return m
 }
