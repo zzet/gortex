@@ -87,9 +87,14 @@ func TestSavePastThePageLimitIsFinishedByTheNextSave(t *testing.T) {
 		files[name] = content
 	}
 	save("file.go", "package sample\ntype File struct{}\nfunc (f *File) Close() {}\n")
-	require.True(t, f.idx.hasPendingResolutionRetry())
+	require.True(t, f.idx.owesResolution())
 	require.Nil(t, f.idx.appliedResolution.Load(), "an unfinished resolution was certified")
-	for i := 0; f.idx.hasPendingResolutionRetry(); i++ {
+	// The backlog alone does not make a save wait for its relations.
+	require.False(t, f.idx.hasPendingResolutionRetry())
+	files["file.go"] += "func Free() {}\n"
+	f.park(t, "file.go", files["file.go"])
+	require.True(t, f.idx.owesResolution())
+	for i := 0; f.idx.owesResolution(); i++ {
 		require.Less(t, i, 4, "the saves do not finish the leg")
 		save("other.go", "package sample\nfunc Other() {}\n"+strings.Repeat("// more\n", i+1)+strings.Repeat("func more() {}\n", i%2))
 	}

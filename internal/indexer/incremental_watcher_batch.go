@@ -807,7 +807,15 @@ func (idx *Indexer) hasPendingResolutionRetry() bool {
 	}
 	idx.pendingResolutionMu.Lock()
 	defer idx.pendingResolutionMu.Unlock()
-	return idx.pendingResolutionFull || len(idx.pendingResolutionFiles) > 0 || idx.resolver.OwesIncoming()
+	return idx.pendingResolutionFull || len(idx.pendingResolutionFiles) > 0
+}
+
+// owesResolution reports whether the repository's resolution is not complete: a
+// retry is queued, or passes left parked references in the incoming backlog. The
+// backlog alone holds back only the certificate. Every catch-up goes on with it,
+// also one that was parked, so it needs no retry of its own.
+func (idx *Indexer) owesResolution() bool {
+	return idx.hasPendingResolutionRetry() || idx.resolver.OwesIncoming()
 }
 
 func (idx *Indexer) incrementalWatcherPaths(root string, paths []string, mode incrementalPathMode) (*IndexResult, error) {
