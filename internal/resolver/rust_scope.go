@@ -590,7 +590,7 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 	// module, never the call site's (a return type like `First` need
 	// not be imported by the caller at all).
 	ctx := caller
-	defaultOwner := ""
+	derivedDefault := false
 	if owner, _ := e.Meta["rust_chain_root"].(string); owner != "" {
 		currentType = owner
 	} else if fn, ok := strings.CutSuffix(root, "()"); ok {
@@ -629,7 +629,7 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 		} else if name == "default" {
 			// Default derives have no function node. Require the derive
 			// on the owner of the first proven selector instead.
-			defaultOwner = owner
+			currentType, derivedDefault = owner, true
 		} else {
 			return ""
 		}
@@ -680,15 +680,10 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 				hopCtx = caller
 			}
 			found := idx.chainMethodOn(hopCtx, currentType, token, lookup)
-			if found == nil {
+			if found == nil || derivedDefault && !rustMethodOwnerDerivesDefault(g, found) {
 				return ""
 			}
-			if defaultOwner != "" {
-				if !rustMethodOwnerDerivesDefault(g, found) {
-					return ""
-				}
-				defaultOwner = ""
-			}
+			derivedDefault = false
 			method = found
 			ctx = found
 			currentType = rustChainReturnRaw(method)
