@@ -1032,6 +1032,9 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		if r.csharpUsingStaticGuardKeep(j.edge, callerFile, target) {
 			continue
 		}
+		if r.cppQualifierGuardKeep(j.edge, target) {
+			continue
+		}
 		// Not reachable — revert to the unresolved placeholder and
 		// re-index against the resolved target we are abandoning.
 		// SetEdgeProvenance("") drops the resolution provenance so

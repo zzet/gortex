@@ -6713,6 +6713,11 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 
+	if qualifier := scopeMetaString(e.Meta, MetaScopeQualifier); qualifier != "" {
+		r.resolveCppQualifiedCall(e, candidates, stats)
+		return
+	}
+
 	own := r.cppOwnClassMethods(e, candidates)
 	if len(own) > 0 {
 		candidates = own

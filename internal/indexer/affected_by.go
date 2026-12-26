@@ -514,6 +514,16 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 	if _, ok := n.Meta["cpp_variadic"]; ok {
 		b.WriteString("|cppv")
 	}
+	// A qualified C++ call finds a symbol by its namespace, which its ID
+	// doesn't have.
+	if n.Language == "cpp" {
+		for _, key := range []string{"scope_ns", "scope_ns_visible"} {
+			if ns, _ := n.Meta[key].(string); ns != "" {
+				b.WriteString("|ns:")
+				b.WriteString(ns)
+			}
+		}
+	}
 	// Language-agnostic parameter shape: the function-shape extractors
 	// emit one KindParam node per parameter, linked to the owner by an
 	// inbound EdgeParamOf, carrying position + type Meta. Sort by
