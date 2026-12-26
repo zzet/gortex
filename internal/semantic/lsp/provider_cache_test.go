@@ -82,6 +82,52 @@ func TestEnsureFileOpen_RefreshesDiagnosticsAfterDiskEdit(t *testing.T) {
 	require.Equal(t, "package new\n", string(p.Source(root, "main.go")))
 }
 
+func TestEnsureFileOpen_RetriesFailedDidChange(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "main.go")
+	require.NoError(t, os.WriteFile(path, []byte("package old\n"), 0o600))
+	server, addr := newFakeLSPSocketServer(t, "tcp")
+	p := passiveProvider(t, "tcp", addr, false)
+	defer p.Close()
+	require.NoError(t, p.EnsureClient(root))
+	require.NoError(t, p.EnsureFileOpen(root, "main.go"))
+	require.NoError(t, os.WriteFile(path, []byte("package new\n"), 0o600))
+
+	// Refuse the send before any bytes reach the peer. Keep the live
+	// connection so the retry cannot rely on reconnect resetting state.
+	p.lifetimeMu.Lock()
+	live := p.client
+	p.client = &Client{closed: true}
+	p.lifetimeMu.Unlock()
+	err := p.EnsureFileOpen(root, "main.go")
+	p.lifetimeMu.Lock()
+	p.client = live
+	p.lifetimeMu.Unlock()
+	require.Error(t, err)
+	require.Equal(t, "package old\n", string(p.Source(root, "main.go")))
+	p.docMu.RLock()
+	version := p.docVersions[path]
+	p.docMu.RUnlock()
+	require.Equal(t, 1, version)
+
+	changes := make(chan json.RawMessage, 2)
+	server.mu.Lock()
+	server.onNotification = func(method string, params json.RawMessage) {
+		if method == "textDocument/didChange" {
+			changes <- params
+		}
+	}
+	server.mu.Unlock()
+	require.NoError(t, p.EnsureFileOpen(root, "main.go"))
+	require.NoError(t, callMethod(t, p, "textDocument/codeAction"))
+	require.Len(t, changes, 1)
+	var change DidChangeTextDocumentParams
+	require.NoError(t, json.Unmarshal(<-changes, &change))
+	require.Equal(t, VersionedTextDocumentIdentifier{URI: pathToURI(path), Version: 2}, change.TextDocument)
+	require.Equal(t, []TextDocumentContentChangeEvent{{Text: "package new\n"}}, change.ContentChanges)
+	require.Equal(t, "package new\n", string(p.Source(root, "main.go")))
+}
+
 func TestOpenDocument_ClosesIdleFile(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		root := t.TempDir()
