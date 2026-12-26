@@ -351,7 +351,7 @@ func upsertGortexText(data []byte, entry map[string]any, force bool) ([]byte, bo
 		if !force {
 			return data, false, nil
 		}
-		indent := lineIndent(data, inner[gIdx].valueStart)
+		indent := lineIndent(data, inner[gIdx].keyStart)
 		repl := formatJSONValue(entry, indent)
 		out := make([]byte, 0, len(data)+len(repl))
 		out = append(out, data[:inner[gIdx].valueStart]...)
@@ -359,7 +359,7 @@ func upsertGortexText(data []byte, entry map[string]any, force bool) ([]byte, bo
 		out = append(out, data[inner[gIdx].valueEnd:]...)
 		return out, true, nil
 	}
-	indent := lineIndent(data, cs.valueStart)
+	indent := lineIndent(data, cs.keyStart)
 	repl := formatJSONValue(map[string]any{"gortex": entry}, indent)
 	out := make([]byte, 0, len(data)+len(repl))
 	out = append(out, data[:cs.valueStart]...)
