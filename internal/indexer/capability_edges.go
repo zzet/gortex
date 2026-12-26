@@ -293,8 +293,17 @@ func synthesizeCapabilityEdgesScopedContext(ctx context.Context, g graph.Store, 
 
 			key := edgeKey{from: candidate.from, to: candidate.to, kind: candidate.kind}
 			current, exists := baseByKey[key]
-			if !exists || lessSource(candidate.source, current.source) {
+			if !exists {
 				baseByKey[key] = candidate
+			} else {
+				merged := mergeFieldAccess(current.access, candidate.access)
+				if lessSource(candidate.source, current.source) {
+					candidate.access = merged
+					baseByKey[key] = candidate
+				} else {
+					current.access = merged
+					baseByKey[key] = current
+				}
 			}
 		}
 		return true

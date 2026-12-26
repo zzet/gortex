@@ -493,6 +493,22 @@ func writeCapabilityEdgesForSources(
 				if add(edge.From, edge.To, graph.EdgeAccessesField, graph.OriginASTResolved,
 					edge.FilePath, edge.Line, map[string]any{"access": access}) {
 					fieldAccess++
+				} else {
+					for i := range pending {
+						s := &pending[i]
+						sVia, _ := s.meta["via"].(string)
+						if s.from == edge.From && s.to == edge.To && s.kind == graph.EdgeAccessesField && sVia == "" {
+							cur, _ := s.meta["access"].(string)
+							merged := mergeFieldAccess(cur, access)
+							if merged != cur {
+								if s.meta == nil {
+									s.meta = map[string]any{}
+								}
+								s.meta["access"] = merged
+							}
+							break
+						}
+					}
 				}
 			case graph.EdgeCalls:
 				mechanism := processExecMechanism(edge.To)
@@ -564,7 +580,26 @@ func collapseCapabilityIdentities(edges []*graph.Edge) []*graph.Edge {
 	for _, e := range edges {
 		key := identity{from: e.From, to: e.To, file: e.FilePath, kind: e.Kind, line: e.Line}
 		if i, dup := at[key]; dup {
-			if via(e) < via(out[i]) {
+			existing := out[i]
+			if e.Kind == graph.EdgeAccessesField {
+				cur, _ := existing.Meta["access"].(string)
+				next, _ := e.Meta["access"].(string)
+				merged := mergeFieldAccess(cur, next)
+				if via(e) < via(existing) {
+					if merged != "" {
+						if e.Meta == nil {
+							e.Meta = map[string]any{}
+						}
+						e.Meta["access"] = merged
+					}
+					out[i] = e
+				} else if merged != cur {
+					if existing.Meta == nil {
+						existing.Meta = map[string]any{}
+					}
+					existing.Meta["access"] = merged
+				}
+			} else if via(e) < via(existing) {
 				out[i] = e
 			}
 			continue

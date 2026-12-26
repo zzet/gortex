@@ -200,7 +200,20 @@ func capabilityAccessIsWrite(edge *graph.Edge) bool {
 		return false
 	}
 	access, _ := edge.Meta["access"].(string)
-	return access == "write"
+	return access == "write" || access == "read,write"
+}
+
+func mergeFieldAccess(a, b string) string {
+	if a == "" {
+		return b
+	}
+	if b == "" || a == b {
+		return a
+	}
+	if (a == "read" && b == "write") || (a == "write" && b == "read") || a == "read,write" || b == "read,write" {
+		return "read,write"
+	}
+	return a
 }
 
 // captureCapabilityPrior reads the capability state of the structural stages
