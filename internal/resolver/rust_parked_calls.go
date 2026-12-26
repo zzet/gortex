@@ -292,19 +292,24 @@ func (m *RustMoves) now(owner, file string, before []*graph.Node) (gone, renamed
 
 // others returns the files with the other types of the name owner in the crate of method,
 // one per line, except those that stand for the one that method belongs to. Its old file
-// may re-export the other one now, or that is a copy, since the new file of a type that
-// moves can be saved first. If the type is only renamed, a copy is just another type.
+// may re-export the other one now, or take its name from it, or that is a copy, since the
+// new file of a type that moves can be saved first. If the type is only renamed, the last
+// two are just other types.
 func (m *RustMoves) others(owner string, method *graph.Node, before []*graph.Node, renamed bool) string {
 	types := rustTypesInCrate(m.g.FindNodesByNameInRepo(owner, method.RepoPrefix), method.FilePath)
 	if len(types) <= 1 {
 		return ""
 	}
 	members, own := rustMembers(before, owner), 0
+	if m.fresh != nil && !rustTypeNames(m.fresh.Nodes)[owner] {
+		stay := rustMemberNames(m.fresh.Nodes, owner) // the methods of another impl block
+		members = slices.DeleteFunc(members, func(n *graph.Node) bool { return slices.Contains(stay, n.Name) })
+	}
 	var files []string
 	for _, t := range types {
 		if t.FilePath == method.FilePath {
 			own++
-		} else if !m.reexports(t, owner) && (renamed || !m.copyOf(t, owner, members)) {
+		} else if !m.uses(t, owner, rustReexports) && (renamed || !m.uses(t, owner, rustUseBrings) && !m.copyOf(t, owner, members)) {
 			files = append(files, t.FilePath)
 		}
 	}
@@ -314,21 +319,24 @@ func (m *RustMoves) others(owner string, method *graph.Node, before []*graph.Nod
 	return strings.Join(files, "\n")
 }
 
-func (m *RustMoves) reexports(t *graph.Node, owner string) bool {
+// uses reports whether a use line of the saved file brings in the type t under its name.
+func (m *RustMoves) uses(t *graph.Node, owner string, brings func(e *graph.Edge, n *graph.Node, name string) bool) bool {
 	return m.fresh != nil && slices.ContainsFunc(m.fresh.Edges, func(e *graph.Edge) bool {
-		return e.Kind == graph.EdgeImports && rustReexports(e, t, owner)
+		return e.Kind == graph.EdgeImports && brings(e, t, owner)
 	})
 }
 
-// copyOf reports whether t has just these members, of the type of the same name owner,
-// and they are the same code, as far as their nodes tell. That nothing uses t yet says
-// little: the graph may have linked its uses to the other one.
+// copyOf reports whether t, of the type of the same name owner, has all these members. If
+// none of them is a field, it must have no others, and they must be the same code, as far
+// as their nodes tell: many types have only new(). That nothing uses t yet says little:
+// the graph may have linked its uses to the other one.
 func (m *RustMoves) copyOf(t *graph.Node, owner string, members []*graph.Node) bool {
 	theirs := rustMembers(m.g.GetFileNodes(t.FilePath), owner)
-	return len(theirs) == len(members) && !slices.ContainsFunc(members, func(n *graph.Node) bool {
+	fields := slices.ContainsFunc(members, func(n *graph.Node) bool { return n.Kind != graph.KindMethod })
+	return (fields || len(theirs) == len(members)) && !slices.ContainsFunc(members, func(n *graph.Node) bool {
 		return !slices.ContainsFunc(theirs, func(o *graph.Node) bool {
-			return o.Kind == n.Kind && o.Name == n.Name && o.EndLine-o.StartLine == n.EndLine-n.StartLine &&
-				o.Meta["signature"] == n.Meta["signature"] && o.Meta["field_type"] == n.Meta["field_type"]
+			return o.Kind == n.Kind && o.Name == n.Name &&
+				(fields || o.EndLine-o.StartLine == n.EndLine-n.StartLine && o.Meta["signature"] == n.Meta["signature"])
 		})
 	})
 }

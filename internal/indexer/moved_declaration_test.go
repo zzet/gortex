@@ -62,6 +62,10 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 	}
 	cargo := func(name string) string { return strings.Replace(toml, "one", name, 1) }
 	cell := only("Cell", "    pub fn turn(&self) {}\n")
+	unit := func(names string) string {
+		return "#[cfg(test)]\nmod tests {\n    use " + names + ";\n    #[test]\n    fn works() {\n        assert_eq!(Config::new().v, 1);\n        const ONE: Config = Config::new();\n    }\n}\nimpl From<u8> for Config {\n    fn from(v: u8) -> Self {\n        Self::new()\n    }\n}\nimpl Config {\n    pub fn more(&self) -> u8 {\n        self.load()\n    }\n}\n"
+	}
+	beside := files{"src/lib.rs": "pub mod a;\npub mod far;\npub mod user;\n", "src/a.rs": made("Config"), "src/far.rs": rsNone, "src/user.rs": "pub fn go() {\n    crate::a::make().load();\n}\n"}
 	const testTurn = "mod tests {\n    fn turn() {}\n}\n"
 	two := files{"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\n", "src/a.rs": conf, "src/b.rs": twin, "src/user.rs": use("crate::a")}
 	for _, tc := range []struct {
@@ -180,6 +184,23 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 				"4 src/a/inner.rs::Config.load, 5 src/cell/inner.rs::Cell.turn, 6 src/a/inner.rs::Config.new, 7 src/cell/inner.rs::Cell.new", "",
 				"4 src/a/inner.rs::Config.load, 5 src/cell.rs::Cell.turn, 6 src/a/inner.rs::Config.new, 7 src/cell.rs::Cell.new",
 				"4 src/a.rs::Config.load, 5 src/cell.rs::Cell.turn, 6 src/a.rs::Config.new, 7 src/cell.rs::Cell.new"}},
+		// The type moves, but not all of its impl blocks. Its file and the tests in it have the calls.
+		{"a type and its unit tests, first the old file back", files{"src/lib.rs": "pub mod far;\npub mod user;\n", "src/far.rs": rsNone, "src/user.rs": conf + unit("super::*")},
+			[]files{{"src/user.rs": unit("super::*")}, {"src/far.rs": conf}, {"src/user.rs": conf + unit("super::*")}, {"src/far.rs": rsNone}},
+			[]string{"12 open, 17 open, 6 open, 6 open, 7 open",
+				"12 src/far.rs::Config.new, 17 src/far.rs::Config.load, 6 open, 6 src/far.rs::Config.new, 7 src/far.rs::Config.new",
+				"17 open, 17 open, 18 open, 23 open, 28 src/far.rs::Config.load",
+				"17 open, 17 src/user.rs::Config.new, 18 src/user.rs::Config.new, 23 src/user.rs::Config.new, 28 src/user.rs::Config.load"}},
+		// The type changes in the same move, and nobody saves the file with the call.
+		{"a type that gets another field, first the new file", beside,
+			[]files{{"src/far.rs": strings.Replace(conf, "v: u8,", "v: u8, pub w: u8,", 1)}, {"src/a.rs": "pub fn make() -> crate::far::Config {\n    todo!()\n}\n"}},
+			[]string{"2 src/a.rs::Config.load, 2 src/a.rs::make", "2 src/a.rs::make, 2 src/far.rs::Config.load"}},
+		{"a type whose field gets another name, first the new file", beside,
+			[]files{{"src/far.rs": strings.ReplaceAll(conf, "v", "w")}, {"src/a.rs": "use crate::far::Config;\npub fn make() -> Config {\n    todo!()\n}\n"}},
+			[]string{"2 src/a.rs::Config.load, 2 src/a.rs::make", "2 src/a.rs::make, 2 src/far.rs::Config.load"}},
+		{"a type, and unit tests of another one that goes", files{"src/lib.rs": "pub mod far;\npub mod user;\n", "src/far.rs": conf, "src/user.rs": conf + unit("crate::far::*")},
+			[]files{{"src/far.rs": rsNone}},
+			[]string{"17 open, 17 open, 18 open, 23 src/user.rs::Config.new, 28 src/user.rs::Config.load"}},
 		// note.rs has two methods of the name, as cell.rs has one: only the file tells.
 		{"two methods of one name in a file that is read again", files{"src/lib.rs": "pub mod cell;\npub mod draw;\npub mod gone;\npub mod note;\npub trait Styled {\n    fn style(&self) -> u8;\n}\n", "src/cell.rs": only("Cell", "    pub fn style(&self) -> u8 {\n        1\n    }\n"), "src/gone.rs": only("Gone", ""), "src/note.rs": note,
 			"src/draw.rs": "pub mod user;\n", "src/draw/user.rs": "use crate::note::Note;\npub fn go() {\n    Note::new().plain().style(1);\n}\n"},

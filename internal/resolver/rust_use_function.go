@@ -105,15 +105,15 @@ func (r *Resolver) rustUsePath(e *graph.Edge, name string) (path []string, inlin
 	}
 	// An inline module has the names of the file only with use super::*.
 	scope, _ := caller.Meta["scope_mod"].(string)
-	outside := strings.Repeat("super::", len(splitRustModulePath(scope)))
-	seesFile := scope == ""
+	depth := len(splitRustModulePath(scope))
+	seesFile := depth == 0
 	var source, root string
 	for _, use := range r.callerOutEdges(e.FilePath) {
 		if use.Kind != graph.EdgeImports {
 			continue
 		}
 		raw, _ := use.Meta["rust_source_use_path"].(string)
-		if !seesFile && strings.HasPrefix(raw, outside) && strings.Contains(raw, "*") && r.rustLineInScope(caller, use.Line) {
+		if !seesFile && rustSuperGlob(raw) == depth && r.rustLineInScope(caller, use.Line) {
 			seesFile = true
 		}
 		if !strings.Contains(raw, name) {
@@ -145,6 +145,43 @@ func (r *Resolver) rustUsePath(e *graph.Edge, name string) (path []string, inlin
 		return nil, false
 	}
 	return strings.Split(module, "::"), inline
+}
+
+// rustSuperGlob returns how many modules further out a use line takes all names from: 1 for
+// use super::*, and 0 for a line that does not.
+func rustSuperGlob(raw string) int {
+	rest, out := normalizeRustUsePath(raw), 0
+	for strings.HasPrefix(rest, "super::") {
+		rest, out = rest[len("super::"):], out+1
+	}
+	names := []string{rest}
+	if group, ok := strings.CutPrefix(rest, "{"); ok {
+		names = splitRustUseGroup(strings.TrimSuffix(group, "}"))
+	}
+	if !slices.Contains(names, "*") {
+		return 0
+	}
+	return out
+}
+
+// rustNamesFrom returns the modules whose names a path of the caller can begin with: its
+// own, and those around it in the file that it takes all names from.
+func (r *Resolver) rustNamesFrom(caller *graph.Node) []string {
+	_, own := rustFactoryModule(caller)
+	modules := []string{own}
+	scope, _ := caller.Meta["scope_mod"].(string)
+	depth := len(splitRustModulePath(scope))
+	if depth == 0 {
+		return modules
+	}
+	for _, use := range r.callerOutEdges(caller.FilePath) {
+		raw, _ := use.Meta["rust_source_use_path"].(string)
+		if out := rustSuperGlob(raw); use.Kind == graph.EdgeImports && out > 0 && out <= depth && r.rustLineInScope(caller, use.Line) {
+			in := splitRustModulePath(own)
+			modules = append(modules, strings.Join(in[:len(in)-out], "::"))
+		}
+	}
+	return modules
 }
 
 // rustLineInScope reports whether a line is in the function n or in its inline module.
@@ -222,7 +259,7 @@ func (r *Resolver) rustPathReaches(path []string, from rustPlace, n *graph.Node,
 // rustModuleInCrate returns the module that path, written in the module from, names in the
 // crate of n, which is declared in to. It is false if the path leads to another crate.
 func (r *Resolver) rustModuleInCrate(path []string, from, to rustPlace, n *graph.Node) (string, bool) {
-	if !from.ok || !to.ok {
+	if !to.ok {
 		return "", false
 	}
 	if !rustCrateKeyword(path[0]) {
@@ -230,7 +267,7 @@ func (r *Resolver) rustModuleInCrate(path []string, from, to rustPlace, n *graph
 			return strings.Join(path[1:], "::"), to.src && rustNamesCrate(path[0], to.crate, r.rustLibraryOf(n))
 		}
 	}
-	if from.crate != to.crate {
+	if !from.ok || from.crate != to.crate {
 		return "", false
 	}
 	in := splitRustModulePath(from.module)
