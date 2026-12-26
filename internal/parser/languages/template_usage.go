@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"bytes"
 	"regexp"
 	"strconv"
 	"strings"
@@ -180,53 +181,175 @@ var templateExprKeywords = map[string]bool{
 // `}` in blanked SFC markup.
 type mustacheSpan struct{ start, end int }
 
+// templateVoidTags are the HTML elements that never have a closing tag.
+var templateVoidTags = map[string]bool{
+	"area": true, "base": true, "br": true, "col": true, "embed": true,
+	"hr": true, "img": true, "input": true, "link": true, "meta": true,
+	"source": true, "track": true, "wbr": true,
+}
+
+// templateBrace is the scan state inside one open `{`. The content starts out as
+// script; markup nested in it (`{ok && <p>Hi</p>}`) raises elems while an
+// element is open, and what lies between its tags is text.
+type templateBrace struct {
+	elems int // elements opened and not yet closed
+	tag   int // offset after the `<` of the tag being read, 0 outside a tag
+}
+
 // templateMustacheSpans returns every top-level `{...}` group's content span,
-// tracking brace depth and skipping braces inside string / template literals
-// (so a nested template literal and `"{"` do not confuse the depth count). A group that
-// opens on one line and closes many lines later is returned as a single span.
+// tracking brace depth. A group that opens on one line and closes many lines
+// later is returned as a single span.
 //
-// Quotes only delimit strings inside a group. Outside one they are text or
-// attribute delimiters, and an apostrophe in prose (`<p>Don't</p>`) has no
-// partner. Markup nested in a group (`{ok && <p>Don't</p>}`) can hold prose
-// too, so there a `'` right after a word character is an apostrophe, and a
-// '…' or "…" string ends with its line, as it does in JavaScript.
+// Braces do not count in a string, template literal, regular expression or
+// comment. These exist only in the script part of a group. In text, inside a
+// group or outside one, a quote is a plain character: the apostrophe in
+// `<p>the '90s</p>` has no partner.
 func templateMustacheSpans(b []byte) []mustacheSpan {
 	var spans []mustacheSpan
-	depth, spanStart := 0, -1
-	var strCh byte
+	var open []templateBrace
+	spanStart := 0
+	lastComment, lastHTMLComment := bytes.LastIndex(b, []byte("*/")), bytes.LastIndex(b, []byte("-->"))
+	last := 0          // offset of the last byte that is neither blank nor in a comment
+	noRegexBefore := 0 // the rest of this line has no complete regular expression
 	for i := 0; i < len(b); i++ {
 		c := b[i]
-		if strCh != 0 {
-			if c == '\\' {
-				i++
-				continue
-			}
-			if c == strCh || (c == '\n' && strCh != '`') {
-				strCh = 0
+		if len(open) == 0 {
+			if c == '{' {
+				open = append(open, templateBrace{})
+				spanStart, last = i+1, i
 			}
 			continue
 		}
-		switch c {
-		case '"', '\'', '`':
-			if depth > 0 && (c != '\'' || !isTemplateWordByte(b[i-1])) {
-				strCh = c
+		cur := &open[len(open)-1]
+		var next byte
+		if i+1 < len(b) {
+			next = b[i+1]
+		}
+		switch {
+		case c == ' ', c == '\t', c == '\r', c == '\n':
+			continue
+		case c == '{':
+			open = append(open, templateBrace{})
+		case c == '}':
+			open = open[:len(open)-1]
+			if len(open) == 0 {
+				spans = append(spans, mustacheSpan{spanStart, i})
 			}
-		case '{':
-			if depth == 0 {
-				spanStart = i + 1
-			}
-			depth++
-		case '}':
-			if depth > 0 {
-				depth--
-				if depth == 0 && spanStart >= 0 {
-					spans = append(spans, mustacheSpan{spanStart, i})
-					spanStart = -1
+		case cur.tag > 0:
+			switch c {
+			case '"', '\'', '`':
+				// An attribute value can span lines and has no escapes.
+				if n := bytes.IndexByte(b[i+1:], c); n >= 0 {
+					i += 1 + n
 				}
+			case '>':
+				cur.endTag(b[cur.tag:i])
+			}
+		case c == '<' && i < lastHTMLComment && bytes.HasPrefix(b[i:], []byte("<!--")):
+			i += bytes.Index(b[i:], []byte("-->")) + 2
+			continue
+		case c == '<':
+			if (unicode.IsLetter(rune(next)) || next == '/' || next == '>') && (cur.elems > 0 || !templateOperandBefore(b[:last+1])) {
+				cur.tag = i + 1
+			}
+		case cur.elems > 0:
+			// Text of a nested element.
+		case c == '`', c == '"', c == '\'' && !isTemplateWordByte(b[i-1]):
+			i = templateStringEnd(b, i)
+		case c == '/' && next == '*' && i+1 < lastComment:
+			i += 2 + bytes.Index(b[i+2:], []byte("*/")) + 1
+			continue
+		case c == '/' && next == '/':
+			i = templateLineEnd(b, i)
+			continue
+		// A slash that opens the group closes a Svelte block (`{/if}`).
+		case c == '/' && last >= spanStart && i >= noRegexBefore && !templateOperandBefore(b[:last+1]):
+			if end := templateRegexEnd(b, i); end > 0 {
+				i = end
+			} else {
+				noRegexBefore = templateLineEnd(b, i)
+			}
+		}
+		last = i
+	}
+	return spans
+}
+
+// endTag leaves the tag whose text between `<` and `>` is given.
+func (t *templateBrace) endTag(tag []byte) {
+	t.tag = 0
+	switch {
+	case bytes.HasPrefix(tag, []byte("/")):
+		t.elems = max(t.elems-1, 0)
+	case bytes.HasSuffix(tag, []byte("/")):
+	default:
+		name := tag
+		if n := bytes.IndexAny(tag, " \t\r\n"); n >= 0 {
+			name = tag[:n]
+		}
+		if !templateVoidTags[string(name)] {
+			t.elems++
+		}
+	}
+}
+
+// templateOperandBefore reports whether b, which runs up to the last script byte
+// read, ends with an operand. A `<` or `/` after one is an operator; elsewhere
+// it starts a tag or a regular expression.
+func templateOperandBefore(b []byte) bool {
+	switch b[len(b)-1] {
+	case ')', ']', '}', '"', '\'', '`':
+		return true
+	}
+	start := len(b)
+	for start > 0 && (isTemplateWordByte(b[start-1]) || b[start-1] == '_' || b[start-1] == '$') {
+		start--
+	}
+	return start < len(b) && !templateExprKeywords[string(b[start:])]
+}
+
+// templateStringEnd returns the offset of the quote that closes the string opened
+// at b[i]. A '…' or "…" string ends with its line at the latest, as in JavaScript.
+func templateStringEnd(b []byte, i int) int {
+	quote := b[i]
+	for i++; i < len(b); i++ {
+		switch {
+		case b[i] == '\\':
+			i++
+		case b[i] == quote, b[i] == '\n' && quote != '`':
+			return i
+		}
+	}
+	return i
+}
+
+// templateRegexEnd returns the offset of the `/` that closes the regular
+// expression opened at b[i], or 0 if there is none on the line.
+func templateRegexEnd(b []byte, i int) int {
+	class := false
+	for i++; i < len(b) && b[i] != '\n'; i++ {
+		switch b[i] {
+		case '\\':
+			i++
+		case '[':
+			class = true
+		case ']':
+			class = false
+		case '/':
+			if !class {
+				return i
 			}
 		}
 	}
-	return spans
+	return 0
+}
+
+// templateLineEnd returns the offset of the newline that ends the line of b[i].
+func templateLineEnd(b []byte, i int) int {
+	if n := bytes.IndexByte(b[i:], '\n'); n >= 0 {
+		return i + n
+	}
+	return len(b)
 }
 
 // isTemplateWordByte reports whether c can end a word: an ASCII letter or digit,
