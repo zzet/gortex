@@ -319,16 +319,6 @@ jobs:
       - name: Type-check for macOS
         run: go run ./scripts/ci-darwin-types
 
-      - name: Verify edit-loop checker and admitted regression seeds
-        shell: bash
-        env:
-          CGO_ENABLED: '1'
-          GOTOOLCHAIN: local
-        run: |
-          # Keep the regex end anchor literal through Bash and Make.
-          make test "PKGS=-count=1 -run '^TestEditLoopCommandRetainsActualRowsAndSeededBreaches\$\$' ./bench/check-budgets"
-          make test "PKGS=-count=1 -tags=gortex_edit_gate_seed -run '^(TestEditGateACKSeedRunsInsideActualAdmittedWrite|TestEditGateClosedSeedUsesRealAdmissionAndPauseCounter)\$\$' ./internal/mcp ./internal/graph/store_sqlite"
-
       # The linter nearly fills the memory of a 16 GB runner, and some of these
       # jobs were shut down halfway. The limits below keep it smaller, and the
       # swap is there for what they do not catch.
@@ -348,7 +338,8 @@ jobs:
           GOGC: '50'
         with:
           version: v2.14.0
-          args: --timeout=15m
+          # Usually 10 to 13 minutes, but a slow runner has needed 17.
+          args: --timeout=25m
           # Let PRs restore the lint cache without saving a PR-scoped entry on a miss.
           skip-save-cache: ${{ env.CI_CACHE_WRITE != 'true' || job.status != 'success' }}
 
@@ -366,6 +357,38 @@ jobs:
             echo "FATAL: go.mod/go.sum are not tidy — run \`go mod tidy\` and commit the result" >&2
             exit 1
           fi
+
+  # The tests that show the edit-loop gate catches its seeded regressions. They
+  # need a race build of the module, which the test cache holds and the lint
+  # job's cache does not. `make test` cannot use that cache: it builds with
+  # -trimpath, so it would compile everything again. The mcp shard tag leaves
+  # out the other half of that package's tests, which no seed test needs.
+  edit-loop:
+    needs: plan
+    if: needs.plan.outputs.scope != 'docs-only'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *setup-go
+      - *locate-go-cache
+      - *restore-test-cache
+      - name: Verify edit-loop checker and admitted regression seeds
+        shell: bash
+        env:
+          CGO_ENABLED: '1'
+          GOTOOLCHAIN: local
+        run: |
+          # go test passes when -run matches nothing, so count the seed tests.
+          run() {
+            want="$1"; shift
+            go test -race -gcflags=modernc.org/sqlite/lib=-race=false -gcflags=modernc.org/libc/...=-race=false -count=1 -v "$@" | tee "$RUNNER_TEMP/seeds.log"
+            test "$(grep -c '^--- PASS: Test' "$RUNNER_TEMP/seeds.log")" -eq "$want"
+          }
+          run 1 -run '^TestEditLoopCommandRetainsActualRowsAndSeededBreaches$' ./bench/check-budgets
+          run 2 -tags=gortex_edit_gate_seed,gortex_mcp_sharded,gortex_mcp_shard1 \
+            -run '^(TestEditGateACKSeedRunsInsideActualAdmittedWrite|TestEditGateClosedSeedUsesRealAdmissionAndPauseCounter)$' \
+            ./internal/mcp ./internal/graph/store_sqlite
 
   build-onnx:
     needs: plan
@@ -427,7 +450,7 @@ jobs:
     # of a pull request starts only when the cancelled one has ended, and with
     # always() that one would wait for a machine first.
     if: ${{ !cancelled() }}
-    needs: [plan, test, smoke, build-native, lint, build-linux-static, build-onnx, benchmark, parser-stress]
+    needs: [plan, test, smoke, build-native, lint, edit-loop, build-linux-static, build-onnx, benchmark, parser-stress]
     runs-on: ubuntu-24.04
     # actions: read lets the gate list this run's jobs, to tell a macOS row
     # GitHub never gave a runner from one that ran and failed.

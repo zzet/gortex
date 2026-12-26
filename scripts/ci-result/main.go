@@ -147,14 +147,14 @@ func checkCIResult(needs map[string]ciNeed, event string, jobs listJobs, notice 
 	}
 	expected := map[string]string{
 		"test": "success", "smoke": "success", "build-native": "success",
-		"lint": "success", "build-linux-static": "success", "build-onnx": "success",
+		"lint": "success", "edit-loop": "success", "build-linux-static": "success", "build-onnx": "success",
 		"benchmark": "skipped", "parser-stress": "skipped",
 	}
 	if outputs["has_tests"] == "false" {
 		expected["test"] = "skipped"
 	}
 	if outputs["scope"] == citest.ScopeDocsOnly {
-		expected["lint"] = "skipped"
+		expected["lint"], expected["edit-loop"] = "skipped", "skipped"
 	}
 	if outputs["scope"] == citest.ScopeDocsOnly || outputs["scope"] == citest.ScopeBenchOnly {
 		for _, name := range []string{"smoke", "build-native", "build-linux-static", "build-onnx"} {
@@ -170,7 +170,7 @@ func checkCIResult(needs map[string]ciNeed, event string, jobs listJobs, notice 
 		expected["parser-stress"] = "success"
 	}
 	// Stable ordering also makes receipts with multiple failures diagnostic.
-	for _, name := range []string{"test", "smoke", "build-native", "lint", "build-linux-static", "build-onnx", "benchmark", "parser-stress"} {
+	for _, name := range []string{"test", "smoke", "build-native", "lint", "edit-loop", "build-linux-static", "build-onnx", "benchmark", "parser-stress"} {
 		if err := require(name, expected[name]); err != nil {
 			return err
 		}
