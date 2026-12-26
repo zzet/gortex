@@ -471,7 +471,7 @@ func rustProvenTypePath(text string, fn *sitter.Node, src []byte) (string, bool)
 	if module == nil {
 		return "", false
 	}
-	if rustOwnsNominalType(module, text) {
+	if rustOwnsNominalType(module, text, src) {
 		return text, true
 	}
 	if source := rustUseBindingSource(module, text, src); source != "" {
