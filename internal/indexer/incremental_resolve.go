@@ -848,6 +848,9 @@ type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
 	storeBinding, refContext, csharpReceiver          string
 	rustParentGlob                                    bool
+	// Resolution replaces the extern target with a node ID. Keep the Python
+	// import path so a different module's same-named symbol gets a fresh lookup.
+	pythonImport string
 	// receiverSelf separates a Python self./cls. call from a call typed
 	// by an annotation of the same name in the same caller: the resolver
 	// binds the first to the caller's own file and may leave the second
@@ -864,6 +867,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
 		csharpReceiver:   csharpReceiver(e),
+		pythonImport:     stringMeta(e.Meta, "py_import_path"),
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
 	}
@@ -889,7 +893,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.csharpReceiver} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.csharpReceiver, q.pythonImport} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}
