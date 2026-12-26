@@ -1670,10 +1670,8 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 	// carries no tag and never forwards a name to a downstream consumer.
 	if def := m.Captures["use.def"]; def != nil {
 		if !rustAtFileRoot(def.Node) {
+			stampRustUseScope(edge.Meta, def.Node, src)
 			edge.Meta["rust_use_non_root"] = true
-			for key, value := range rustUseScope(def.Node, src) {
-				edge.Meta[key] = value
-			}
 		}
 		if v := rustVisibility(def.Node, src); v == VisibilityPublic || v == VisibilityInternal {
 			edge.Meta["reexport"] = true
@@ -1682,36 +1680,25 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 	result.Edges = append(result.Edges, edge)
 }
 
-// rustUseScope identifies the item a use line is scoped to: the nearest
-// enclosing function or module. Line ranges alone cannot tell items on
-// one line apart, so consumers match a caller against this identity
-// (function name and start line, or the enclosing module path) instead
-// of the use line alone.
-func rustUseScope(def *sitter.Node, src []byte) map[string]any {
+// Two functions or modules on the same line can have different imports.
+func stampRustUseScope(meta map[string]any, def *sitter.Node, src []byte) {
 	for p := def.Parent(); p != nil; p = p.Parent() {
 		switch p.Type() {
 		case "function_item":
-			name := p.ChildByFieldName("name")
-			if name == nil {
-				return nil
+			if name := p.ChildByFieldName("name"); name != nil {
+				meta["rust_use_scope_kind"] = "fn"
+				meta["rust_use_scope_name"] = name.Content(src)
+				meta["rust_use_scope_start"] = int(p.StartPoint().Row) + 1
 			}
-			return map[string]any{
-				"rust_use_scope_kind":  "fn",
-				"rust_use_scope_name":  name.Content(src),
-				"rust_use_scope_start": int(p.StartPoint().Row) + 1,
-			}
+			return
 		case "mod_item":
-			path := rustEnclosingModulePath(def, src)
-			if path == "" {
-				return nil
+			if path := rustEnclosingModulePath(def, src); path != "" {
+				meta["rust_use_scope_kind"] = "mod"
+				meta["rust_use_scope_name"] = path
 			}
-			return map[string]any{
-				"rust_use_scope_kind": "mod",
-				"rust_use_scope_name": path,
-			}
+			return
 		}
 	}
-	return nil
 }
 
 // --- Helpers --------------------------------------------------------
