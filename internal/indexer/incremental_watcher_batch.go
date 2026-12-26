@@ -276,6 +276,18 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 			if stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) {
 				out.refused = true
 			}
+			if stats != nil && len(stats.RebindPartialNames) > 0 {
+				batch.rebindPartialNames = appendUniqueSorted(batch.rebindPartialNames, stats.RebindPartialNames...)
+			}
+			if len(batch.rebindPartialNames) > 0 && idx.resolver != nil {
+				nameStats := idx.resolver.ResolveIncomingForNames(batch.rebindPartialNames, []string{idx.repoPrefix})
+				batch.rebindPartialNames = nil
+				batch.recordResolveStats(nameStats)
+				out.rebound = appendUniqueSorted(out.rebound, idx.reboundFactFiles(nameStats)...)
+				if nameStats != nil && (nameStats.WriteRefused || len(nameStats.DroppedFiles) > 0) {
+					out.refused = true
+				}
+			}
 		})
 		resolve.end()
 		resolveRefused = out.refused
