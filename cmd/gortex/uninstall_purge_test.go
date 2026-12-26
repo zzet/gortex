@@ -71,6 +71,15 @@ func TestPurgeBinaryNoteByMethod(t *testing.T) {
 // TestPurgeWizardItems proves the preview lists the daemon stop, the service
 // unit, each data dir, and the binary (script method only) — and omits each
 // when it doesn't apply.
+func TestPurgePreservesBinaryWhenServiceRemovalFails(t *testing.T) {
+	assert.False(t, shouldRemovePurgeBinary(true, true))
+	assert.True(t, shouldRemovePurgeBinary(true, false))
+	assert.False(t, shouldRemovePurgeBinary(false, false))
+}
+
+// TestPurgeWizardItems proves the preview lists the daemon stop, the service
+// unit, each data dir, and the binary (script method only) — and omits each
+// when it doesn't apply.
 func TestPurgeWizardItems(t *testing.T) {
 	full := purgePlan{
 		dirs:           []string{"/home/u/.gortex"},
