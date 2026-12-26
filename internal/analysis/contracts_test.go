@@ -1133,8 +1133,8 @@ func TestVerifyChanges_NoParameters(t *testing.T) {
 	}
 }
 
-// Only functions and methods have parameters to compare. Anything else is
-// reported as unsupported, not as an unreadable signature or as clean.
+// A mixed batch distinguishes individual members from complete Rust type
+// proposals and keeps checking the supported function changes.
 func TestVerifyChanges_UnsupportedSymbols(t *testing.T) {
 	const caseField, bookField, fn = "lib.rs::Case.commercial_revision", "lib.rs::Origin.Book.revision", "lib.rs::load"
 	g, _ := indexedRustCallee(t, `struct Case { commercial_revision: i64 }
@@ -1152,11 +1152,14 @@ fn load(a: u8) {}`, "load")
 		{SymbolID: "lib.rs::Case", NewSignature: "struct Case { commercial_revision: Revision }"},
 		{SymbolID: fn, NewSignature: "fn load(a: u8, b: u8)"},
 	})
-	const field = ": signature verification does not support field symbols, only functions and methods; nothing was checked"
-	require.Equal(t, []string{
-		caseField + field, bookField + field, "A.java::A.size" + field,
-		"lib.rs::Case: signature verification does not support type symbols, only functions and methods; nothing was checked",
-	}, r.Errors)
+	require.Len(t, r.Errors, 4)
+	for i, id := range []string{caseField, bookField} {
+		require.Contains(t, r.Errors[i], id)
+		require.Contains(t, r.Errors[i], "owning struct or enum")
+		require.Contains(t, r.Errors[i], "relations.references")
+	}
+	require.Contains(t, r.Errors[2], "A.java::A.size: signature verification does not support field symbols")
+	require.Contains(t, r.Errors[3], "lib.rs::Case field commercial_revision type needs review")
 	require.False(t, r.Clean)
 	require.Equal(t, 1, r.CheckedCallers, "only the function's caller is checked")
 	require.Len(t, r.Violations, 1)

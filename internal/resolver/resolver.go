@@ -648,12 +648,13 @@ type Resolver struct {
 	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
 	goRootPathProof sync.Map // goRootPath -> func() bool, cleared after each pass
 
-	// Page-local JS/TS binding and file evidence. Adjacency is prefetched
+	// Page-local JS/TS and Rust import evidence. Adjacency is prefetched
 	// for callers and loaded on demand for barrels outside that frontier.
-	importsByCaller map[string]*callerImportEvidence
-	importOutByFile map[string][]*graph.Edge
-	requireNodeByID map[string]*graph.Node
-	importFilesMu   sync.RWMutex
+	importsByCaller    map[string]*callerImportEvidence
+	importOutByFile    map[string][]*graph.Edge
+	requireNodeByID    map[string]*graph.Node
+	rustValueProviders rustCargoProviders
+	importFilesMu      sync.RWMutex
 
 	// csharpNSByFile memoises each C# file's visible namespaces (usings
 	// + own namespace chain). Built lazily inside the parallel resolve
@@ -6716,12 +6717,17 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 
-	if pick := r.rustUsedFunction(e, funcName, candidates); pick != nil {
+	if pick, blocked := r.rustUsedFunction(e, funcName, candidates); pick != nil {
 		e.To = pick.ID
 		e.Origin = graph.OriginASTResolved
 		e.Confidence = 0.9
 		e.Meta["resolution"] = "rust_use"
 		stats.Resolved++
+		return
+	} else if blocked {
+		// An import in scope binds the name but reaches no candidate:
+		// a same-named function elsewhere must not take its place.
+		stats.Unresolved++
 		return
 	}
 
@@ -7188,6 +7194,20 @@ func pickTopLevelValueCallee(candidates []*graph.Node, funcName, callerDir strin
 // match here would be a name-only guess; CrossRepoResolver handles the
 // genuine cross-repo case with import-reachability evidence.
 func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveStats) {
+	if raw, ok := e.Meta["rust_value_path"].(string); ok {
+		if raw == "" {
+			raw = graph.UnresolvedName(e.To)
+		}
+		if target := r.rustValueTarget(e, raw); target != nil {
+			bindRustValue(e, raw, target)
+			e.Origin, e.Confidence = graph.OriginASTResolved, 0.9
+			e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
+			stats.Resolved++
+		} else {
+			stats.Unresolved++
+		}
+		return // no basename or function fallback for a value path
+	}
 	callerRepo := r.callerRepoPrefix(e)
 	if e.Kind == graph.EdgeInstantiates {
 		if target := r.imbaImportedType(e.FilePath, name); target != nil && target.RepoPrefix == callerRepo {

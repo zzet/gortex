@@ -1569,6 +1569,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		if stage.legacyPath != "" {
 			legacyPaths = append(legacyPaths, stage.legacyPath)
 		}
+		carryRustTestMountFiles(stage.graphPath, stage.priorNodes, stage.result.Nodes)
 		nodes = append(nodes, stage.result.Nodes...)
 		edges = append(edges, stage.result.Edges...)
 		priorPending = append(priorPending, stage.priorPending...)
@@ -1976,6 +1977,20 @@ func parkMarkdownPathLinks(edges []*graph.Edge, fileID string, evicted map[strin
 		e.To = "external::" + target
 	}
 	return moves
+}
+
+// A SQL call is not a host-language reference. Preserve the extractor's
+// namespace when its target disappears, even when no SQL function remains.
+func parkSQLCallsite(e *graph.Edge) bool {
+	if e.Kind != graph.EdgeCalls || e.Meta["via"] != "sql.callsite" {
+		return false
+	}
+	schema, _ := e.Meta["sql_schema"].(string)
+	name, _ := e.Meta["sql_function"].(string)
+	e.To = graph.SQLFunctionPlaceholder(schema, name)
+	e.CrossRepo, e.Origin, e.Tier, e.Confidence, e.ConfidenceLabel = false, graph.OriginASTInferred, "", 0, ""
+	resolver.UnstampSynthesized(e)
+	return true
 }
 
 // restubStubForEdge returns the stub an edge into node is parked on, and
@@ -2690,6 +2705,10 @@ func planIncomingRestub(
 					}
 					carriedSeen[edge] = struct{}{}
 					carried = append(carried, edge)
+					continue
+				}
+				if parkSQLCallsite(edge) {
+					reindexes = append(reindexes, graph.EdgeReindex{Edge: edge, OldTo: oldTo})
 					continue
 				}
 				edgeStub, isRenamed := restubStubForEdge(edge, node, defaultStub)

@@ -27,12 +27,8 @@ import (
 //
 //  3. module-path. `crate::module::func()`, `super::func()`,
 //     `self::func()` and `module::func()` resolve to a free function
-//     named by the path's trailing segment. Gortex does not model the
-//     Rust module tree as graph nodes, so the binding matches the
-//     trailing segment against free functions in the caller's repo,
-//     refusing ambiguous names rather than guessing by directory.
-//     Resolved at ast_inferred — the module prefix is not verified
-//     against a real module node.
+//     reached through module declarations and explicit use bindings.
+//     A matching name elsewhere in the repository is not a fallback.
 //
 // Local-shadows-import precedence: before binding a module-path call to
 // a free function, the pass checks whether the caller has a parameter
@@ -40,22 +36,14 @@ import (
 // item of the same identifier). When it does, the call is left
 // unresolved rather than bound to the (shadowed) import target.
 //
-// The pass only ever rewrites an edge whose target is still an
-// `unresolved::` placeholder, so it never fights or overrides a binding
-// the generic resolver already landed; it strictly fills in the
-// residual the generic pass missed. It is a full recompute and
-// idempotent — each candidate edge's target is recomputed from its own
-// Meta on every run, so a reindex of either endpoint's file leaves the
-// edge's resolution stable. graph.ReindexEdges keeps the out/in buckets
-// consistent.
+// Ordinary scope resolution fills unresolved placeholders. Cargo test
+// mounts then reconcile even already-bound sites: the same fixture may
+// have a different crate root (and hence a different target) in each test.
 //
 // Ambiguity is resolved conservatively: when more than one candidate
 // matches, the pass skips the edge (zero false positives over breadth).
 //
-// Out of scope (left for the generic resolver, the cross-repo resolver,
-// or future work): cross-repo Rust calls, fully-qualified
-// `<T as Trait>::method` UFCS, and resolving a module path against a real
-// module-tree node (only the trailing free-function name is used today).
+// Cross-repository calls are handled separately by the cross-repo resolver.
 //
 // Returns the number of Rust module-import, supertrait, override, and call
 // edges this pass landed on concrete nodes.
@@ -86,13 +74,15 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 	idx, extendsResolved := buildRustScopeIndex(g, snap)
 	bound += extendsResolved
 	if idx == nil {
-		return bound
+		// A test root may contain only module declarations and imports.
+		return bound + resolveRustTestMounts(g, nil)
 	}
 
 	// Trait-impl override edges bind independently of unresolved call edges,
 	// so resolve them before the call-edge early-out below.
 	resolved := resolveRustTraitOverrides(g, idx)
-	resolved += resolveRustVariantReferences(g, cands)
+	var mounts rustMountFiles
+	resolved += resolveRustVariantReferences(g, cands, &mounts)
 	var reindexBatch []graph.EdgeReindex
 
 	// Collect candidate edges (still-unresolved Rust EdgeCalls) plus the
@@ -111,7 +101,7 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		if e == nil {
 			continue
 		}
-		if !graph.IsUnresolvedTarget(e.To) {
+		if mounts.collect(e) || !graph.IsUnresolvedTarget(e.To) {
 			continue
 		}
 		if !rustScopeEdgeCandidate(e) || graph.RestubConfined(e) {
@@ -123,7 +113,7 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		}
 	}
 	if len(callCands) == 0 {
-		return bound + resolved
+		return bound + resolved + resolveRustTestMounts(g, mounts)
 	}
 
 	fromList := make([]string, 0, len(fromIDs))
@@ -165,7 +155,7 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 	if len(reindexBatch) > 0 {
 		g.ReindexEdges(reindexBatch)
 	}
-	return bound + resolved
+	return bound + resolved + resolveRustTestMounts(g, mounts)
 }
 
 // resolveRustTraitOverrides binds the unresolved EdgeOverrides the extractor
@@ -282,6 +272,7 @@ type rustScopeIndex struct {
 	typeAliases *rustTypeAliasIndex
 	// Built lazily only for Arc trait-object calls.
 	arcImplTraits map[rustNameKey]bool
+	moduleCalls   rustModuleCalls
 	// freeFuncsByName: (repo, name) → free function nodes.
 	freeFuncsByName map[rustNameKey][]*graph.Node
 	// paramsByOwner: caller function/method ID → set of param names,
@@ -327,6 +318,7 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 		traitTargets:      traitTargets,
 		traitMethodsByID:  map[string][]*graph.Node{},
 		typeAliases:       typeAliases,
+		moduleCalls:       rustModuleCalls{g: g},
 		freeFuncsByName:   map[rustNameKey][]*graph.Node{},
 		paramsByOwner:     map[string]map[string]struct{}{},
 		fieldTypesByOwner: map[rustFieldKey]string{},
@@ -728,16 +720,10 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		return ""
 
 	default:
-		// Only self:: names the current module; a nearby definition
-		// is not evidence for another module's path.
-		if idx.callerShadows(e.From, last) {
+		if e.Meta["rust_macro"] == true || idx.callerShadows(e.From, last) {
 			return ""
 		}
-		localFile := ""
-		if qualifier == "self" {
-			localFile = caller.FilePath
-		}
-		if id := idx.uniqueFreeFunc(repo, last, localFile); id != "" {
+		if id := idx.uniqueFreeFunc(caller, segments); id != "" {
 			idx.set(graph.OriginASTInferred, 0.75, "module_path")
 			return id
 		}
@@ -983,22 +969,6 @@ func (idx *rustScopeIndex) uniqueGenericBoundTraitMethod(repo string, caller *gr
 		}
 	}
 	return hit
-}
-
-// uniqueFreeFunc requires a single free function, restricted to callerFile
-// when the path explicitly names the caller's own module.
-func (idx *rustScopeIndex) uniqueFreeFunc(repo, name, callerFile string) string {
-	var id string
-	for _, f := range idx.freeFuncsByName[rustNameKey{repo: repo, name: name}] {
-		if callerFile != "" && f.FilePath != callerFile {
-			continue
-		}
-		if id != "" {
-			return ""
-		}
-		id = f.ID
-	}
-	return id
 }
 
 // callerShadows reports whether the calling function/method declares a

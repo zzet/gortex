@@ -226,13 +226,15 @@ func (s *Server) changeCheckFor(ctx context.Context, reader graph.Reader, id, pr
 		work.VerifiedReused++
 		return prior
 	}
-	if node := reader.GetNode(id); node != nil && !analysis.HasCallSignature(node) {
+	node := reader.GetNode(id)
+	shape := analysis.HasRustTypeShape(node)
+	if node != nil && !shape && !analysis.HasCallSignature(node) {
 		return &changeCheck{State: changeUnverified, Sites: []analysis.ContractViolation{}, Witness: witness,
 			Detail: analysis.UnsupportedSignature(node)}
 	}
-	if match == analysis.SignatureUnknown {
-		// VerifyChanges would read a missing signature as one without
-		// parameters, and find or miss conflicts by accident.
+	// Data types have no call signature. Their evidence is the declaration
+	// and its members, not the result of the parameter comparison.
+	if !shape && match == analysis.SignatureUnknown {
 		return &changeCheck{State: changeUnverified, Sites: []analysis.ContractViolation{}, Witness: witness,
 			Detail: "the indexed or the proposed signature is missing or cannot be read"}
 	}
@@ -248,6 +250,9 @@ func (s *Server) changeCheckFor(ctx context.Context, reader graph.Reader, id, pr
 	case len(result.Violations) > 0:
 		// A known conflict stands whatever else could not be read.
 		check.State = changeIncompatible
+		if shape {
+			check.Detail = strings.Join(result.Errors, "; ")
+		}
 	case len(result.Errors) > 0:
 		check.State, check.Detail = changeUnverified, strings.Join(result.Errors, "; ")
 	case capped:
@@ -266,6 +271,11 @@ func (s *Server) changeCheckFor(ctx context.Context, reader graph.Reader, id, pr
 // an earlier version of declaration is gone. A call that is still there is not
 // fixed: the graph does not say which arguments it passes.
 func changeSiteFixed(reader graph.Reader, declaration *graph.Node, site analysis.ContractViolation) bool {
+	if analysis.HasRustTypeShape(declaration) {
+		// Losing an edge to a removed variant doesn't prove that its uses
+		// were fixed. Keep these sites unconfirmed until checked by Rust.
+		return false
+	}
 	if site.Kind == "receiver_change" {
 		return false // the graph does not know which receivers are addressable
 	}

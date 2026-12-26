@@ -1,0 +1,210 @@
+package resolver
+
+import (
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/zzet/gortex/internal/graph"
+)
+
+const rustTestMountVia = "rust_test_mount"
+
+func rustTestMountCandidate(e graph.FrameworkCensusEdge) bool { return e.Via == rustTestMountVia }
+
+// Collect the previous cohort during the existing call and reference walks,
+// including on a direct resolve where there is no shared framework census.
+type rustMountFiles map[string]bool
+
+func (files *rustMountFiles) collect(e *graph.Edge) bool {
+	if e.Meta["via"] != rustTestMountVia {
+		return false
+	}
+	if *files == nil {
+		*files = make(rustMountFiles)
+	}
+	(*files)[e.FilePath] = true
+	return true
+}
+
+// The generic and Rust scope passes can already have picked a single target.
+// Fetch current outgoing edges, not just unresolved census rows.
+func resolveRustTestMounts(g graph.Store, files rustMountFiles) int {
+	if files == nil {
+		files = make(rustMountFiles)
+	}
+	idx := indexRustTestMounts(g, files)
+	kinds := []graph.EdgeKind{graph.EdgeCalls, graph.EdgeReferences}
+	if len(files) == 0 {
+		return 0
+	}
+	var ids []string
+	callers := make(map[string]rustMountSite)
+	for _, nodes := range g.GetFileNodesByPaths(slices.Collect(maps.Keys(files))) {
+		for _, n := range nodes {
+			if n.Kind == graph.KindFunction || n.Kind == graph.KindMethod || n.Kind == graph.KindFile {
+				ids = append(ids, n.ID)
+				callers[n.ID] = rustNodeSite(n)
+			}
+		}
+	}
+	var delta rustMountDelta
+	for id, edges := range graph.OutEdgesByNodeIDsOfKinds(g, ids, kinds) {
+		idx.reconcile(&delta, callers[id], edges)
+	}
+	// A basename-only match in a different integration target cannot
+	// establish reachability of a helper compiled into this one.
+	for _, edges := range graph.InEdgesByNodeIDsOfKinds(g, ids, kinds) {
+		for _, e := range edges {
+			if files[e.FilePath] || !strings.HasSuffix(e.FilePath, ".rs") {
+				continue
+			}
+			if _, integration := rustIntegrationTestRoot(e.FilePath); !integration {
+				continue
+			}
+			if caller := g.GetNode(e.From); caller != nil {
+				idx.reconcile(&delta, rustNodeSite(caller), []*graph.Edge{e})
+			}
+		}
+	}
+	graph.RemoveEdgesExact(g, delta.remove)
+	if len(delta.update) != 0 {
+		g.ReindexEdges(delta.update)
+	}
+	if len(delta.add) != 0 {
+		g.AddBatch(nil, delta.add)
+	}
+	return len(delta.update) + len(delta.add) + len(delta.remove)
+}
+
+type rustMountDelta struct {
+	update []graph.EdgeReindex
+	add    []*graph.Edge
+	remove []*graph.Edge
+}
+
+// All edges passed here have one caller. A shared physical site can name
+// distinct declarations, or one declaration from several Cargo targets.
+func (idx *rustMountIndex) reconcile(delta *rustMountDelta, site rustMountSite, edges []*graph.Edge) {
+	type key struct {
+		line int
+		kind graph.EdgeKind
+		expr string
+	}
+	groups := make(map[key][]*graph.Edge)
+	for _, e := range edges {
+		if e.CrossRepo || e.Origin == graph.OriginLSPResolved || e.Origin == graph.OriginLSPDispatch {
+			continue
+		}
+		if expr := idx.expression(e); expr != "" {
+			k := key{e.Line, e.Kind, expr}
+			groups[k] = append(groups[k], e)
+		}
+	}
+	for k, group := range groups {
+		wanted := make(map[string][]string)
+		anchored := group[0].Meta["via"] == rustTestMountVia
+		if file, _, _ := strings.Cut(group[0].To, "::"); file != site.file {
+			for _, target := range idx.modules[rustMountSite{file: file}] {
+				anchored = anchored || target.root.mounted
+			}
+		}
+		for _, m := range idx.modules[site] {
+			item, known := idx.lookup(m, m, k.expr, 0)
+			anchored = anchored || known
+			if item == nil || (k.kind == graph.EdgeReferences && item.Kind != graph.KindType) ||
+				(k.kind == graph.EdgeCalls && item.Kind != graph.KindFunction && item.Kind != graph.KindMethod) {
+				continue
+			}
+			wanted[item.ID] = append(wanted[item.ID], m.root.file)
+		}
+		if len(wanted) == 0 {
+			if !anchored {
+				continue
+			}
+			// Preserve the spelling for reattachment, without letting a later
+			// basename fallback award credit to the just-detached target.
+			wanted[graph.UnresolvedMarker+rustTestMountVia+"/"+k.expr] = nil
+		}
+		delta.replace(group, k.expr, wanted)
+	}
+}
+
+func (idx *rustMountIndex) expression(e *graph.Edge) string {
+	if e.Meta["via"] == rustTestMountVia {
+		expr, _ := e.Meta["rust_mount_expr"].(string)
+		return expr
+	}
+	if e.Meta["via"] != nil || e.Meta["rust_macro"] == true || e.Meta["rust_recv"] != nil {
+		return ""
+	}
+	if p, _ := e.Meta["rust_path"].(string); p != "" {
+		return p
+	}
+	receiver, _ := e.Meta["receiver_type"].(string)
+	chain, _ := e.Meta["rust_recv_expr"].(string)
+	factory := strings.Contains(chain, "::")
+	if receiver == "" && !factory && e.Meta["rust_bare_call"] != true && e.Meta["ref_context"] != "static_access" {
+		return ""
+	}
+	name := graph.UnresolvedName(e.To)
+	if name == "" {
+		if item := idx.g.GetNode(e.To); item != nil {
+			name = item.Name
+		}
+	}
+	if name == "" || strings.Contains(name, "::") {
+		return "" // e.g. a lexically shadowed local callable
+	}
+	name = strings.TrimPrefix(name, "*.")
+	if factory {
+		return chain + "." + name
+	}
+	return joinRustUsePath(rustBaseTypeName(receiver), name)
+}
+
+func (delta *rustMountDelta) replace(group []*graph.Edge, expr string, wanted map[string][]string) {
+	// Keep stationary identities. Reuse an existing row for a move and
+	// add only the other endpoints; never collapse separate source lines.
+	spare := group[:0]
+	for _, edge := range group {
+		if roots, keep := wanted[edge.To]; keep {
+			delta.bind(edge, expr, edge.To, roots, false)
+			delete(wanted, edge.To)
+		} else {
+			spare = append(spare, edge)
+		}
+	}
+	for to, roots := range wanted {
+		if len(spare) != 0 {
+			delta.bind(spare[0], expr, to, roots, false)
+			spare = spare[1:]
+		} else {
+			copy := *group[0]
+			copy.Meta = maps.Clone(copy.Meta)
+			delta.bind(&copy, expr, to, roots, true)
+		}
+	}
+	delta.remove = append(delta.remove, spare...)
+}
+
+func (delta *rustMountDelta) bind(e *graph.Edge, expr, to string, roots []string, added bool) {
+	slices.Sort(roots)
+	targets := strings.Join(slices.Compact(roots), "\x00")
+	if !added && e.To == to && e.Meta["rust_test_targets"] == targets {
+		return
+	}
+	old := e.To
+	e.To, e.Origin, e.Confidence = to, graph.OriginASTResolved, 0.9
+	if len(roots) == 0 {
+		e.Origin, e.Confidence = "", 0
+	}
+	e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
+	e.Meta["via"], e.Meta["rust_mount_expr"], e.Meta["rust_test_targets"] = rustTestMountVia, expr, targets
+	delete(e.Meta, "rust_resolution")
+	if added {
+		delta.add = append(delta.add, e)
+	} else {
+		delta.update = append(delta.update, graph.EdgeReindex{Edge: e, OldTo: old})
+	}
+}

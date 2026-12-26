@@ -5,6 +5,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/rustshape"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 	"github.com/zzet/gortex/internal/parser/tsitter/rust"
 )
@@ -138,10 +139,8 @@ type rustDeferredCall struct {
 	isSelector    bool
 	localBinding  bool // bare call on a lexically bound value
 	isBareCall    bool // parsed identifier rather than a selector, path, or macro
-	// returnUsage is how the call site consumes the return value
-	// (graph.ReturnUsage* label), classified at capture time and
-	// stamped as edge Meta on the EdgeCalls emitted for this site.
-	returnUsage string
+	// callContext supplies the consumer syntax at edge emission.
+	callContext *sitter.Node
 	// viaMacro names the macro whose body the site was recovered from
 	// ("" for an ordinary call_expression). Recovered sites are token
 	// matches rather than parsed expressions, so consumers that want
@@ -203,7 +202,12 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	var funcDefs []rustFuncDef
 	var implBlockEdges []*graph.Edge // edges sourced at an impl block's target type
 
+	var sqlxQueries rustSQLxQueries
+	hasSQLx := rustHasSQLx(src)
 	parser.EachMatch(e.qAll, root, src, func(m parser.QueryResult) {
+		if hasSQLx {
+			sqlxQueries.capture(m)
+		}
 		switch {
 
 		case m.Captures["func.def"] != nil:
@@ -213,12 +217,12 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			if owner == "" {
 				owner = rustTraitMethodOwner(fd.Node, src)
 			}
-			funcDefs = append(funcDefs, rustFuncDef{node: fd.Node, owner: owner, line: fd.StartLine + 1})
+			funcDefs = append(funcDefs, rustFuncDef{node: fd.Node, owner: owner, line: m.Captures["func.name"].StartLine + 1})
 
 		case m.Captures["sig.def"] != nil:
 			e.recordTraitMethod(m, filePath, fileID, src, result, traitMethods, seen, annotationSeen)
 			sd := m.Captures["sig.def"]
-			funcDefs = append(funcDefs, rustFuncDef{node: sd.Node, owner: rustTraitMethodOwner(sd.Node, src), line: sd.StartLine + 1})
+			funcDefs = append(funcDefs, rustFuncDef{node: sd.Node, owner: rustTraitMethodOwner(sd.Node, src), line: m.Captures["sig.name"].StartLine + 1})
 
 		case m.Captures["struct.def"] != nil:
 			e.emitStruct(m, filePath, fileID, src, result, seen, annotationSeen, containers)
@@ -334,7 +338,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				selfField:     rustSelfFieldReceiver(m.Captures["callm.receiver"].Node, src),
 				line:          expr.StartLine + 1,
 				isSelector:    true,
-				returnUsage:   classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
+				callContext:   expr.Node,
 			})
 
 		case m.Captures["callp.expr"] != nil:
@@ -342,7 +346,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			c := rustDeferredCall{
 				name:        m.Captures["callp.name"].Text,
 				line:        expr.StartLine + 1,
-				returnUsage: classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
+				callContext: expr.Node,
 			}
 			// The query only captures the scoped_identifier's trailing
 			// segment, so the qualifier (Foo / Self / crate / super /
@@ -365,7 +369,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				localBinding: rustCallHasLocalBinding(expr.Node, name, src),
 				isBareCall:   true,
 				line:         expr.StartLine + 1,
-				returnUsage:  classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
+				callContext:  expr.Node,
 			})
 
 		case m.Captures["callgm.expr"] != nil:
@@ -377,7 +381,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				selfField:     rustSelfFieldReceiver(m.Captures["callgm.receiver"].Node, src),
 				line:          expr.StartLine + 1,
 				isSelector:    true,
-				returnUsage:   classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
+				callContext:   expr.Node,
 			})
 
 		case m.Captures["callgp.expr"] != nil:
@@ -385,7 +389,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			c := rustDeferredCall{
 				name:        m.Captures["callgp.name"].Text,
 				line:        expr.StartLine + 1,
-				returnUsage: classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
+				callContext: expr.Node,
 			}
 			if fn := expr.Node.ChildByFieldName("function"); fn != nil {
 				if inner := fn.ChildByFieldName("function"); inner != nil {
@@ -399,7 +403,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			calls = append(calls, rustDeferredCall{
 				name:        m.Captures["callg.name"].Text,
 				line:        expr.StartLine + 1,
-				returnUsage: classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
+				callContext: expr.Node,
 			})
 		}
 	})
@@ -445,6 +449,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// All function/method nodes have been emitted; map call sites to
 	// their enclosing definition.
 	funcRanges := buildFuncRanges(result)
+	sqlxQueries.emit(funcRanges, filePath, src, result)
 	fallibleLocals := rustFallibleLocals(lets, funcDefs, funcRanges, src)
 
 	// Per-function receiver scope: map each function/method's parameters and
@@ -481,7 +486,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	assertedArc := emitRustAssertedFields(root, funcRanges, filePath, src, result)
 	parentGlobNames, parentGlob := rustParentGlobImports(root, src)
-	for _, c := range calls {
+	for i, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
 		if callerID == "" {
 			// A call outside any function body — e.g. inside a const/static
@@ -529,7 +534,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				}
 				edge.Meta["rust_recv"] = c.receiver
 			}
-			stampReturnUsage(edge, c.returnUsage)
+			stampRustReturnUsage(edge, c.callContext, src)
 			stampRustMacroOrigin(edge, c)
 			result.Edges = append(result.Edges, edge)
 			continue
@@ -547,16 +552,19 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		}
 		// Preserve the full scoped path (e.g. "Foo::new",
 		// "crate::util::helper") for the Rust scope resolver — the
-		// extractor's call target keeps only the trailing segment.
+		// extractor's call target normally keeps only the trailing segment.
 		if c.path != "" && strings.Contains(c.path, "::") {
 			edge.Meta = map[string]any{"rust_path": c.path}
+			if rustPathSharesCallName(calls, i) {
+				edge.To = graph.UnresolvedMarker + c.path
+			}
 		} else if c.isBareCall {
 			edge.Meta = map[string]any{"rust_bare_call": true}
 			if parentGlob && !c.localBinding && !parentGlobNames[c.name] {
 				edge.Meta["rust_parent_glob"] = true
 			}
 		}
-		stampReturnUsage(edge, c.returnUsage)
+		stampRustReturnUsage(edge, c.callContext, src)
 		stampRustMacroOrigin(edge, c)
 		result.Edges = append(result.Edges, edge)
 	}
@@ -586,8 +594,9 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// type-use pass above does not cover. Owner attribution reuses the same
 	// funcRanges line map (file-node fallback).
 	emitRustReferenceForms(root, funcRanges, fileID, filePath, src, result)
-	emitRustVariantUses(root, fileID, filePath, src, result)
-	emitRustStdCalls(root, funcRanges, filePath, src, result)
+	module := collectRustStdModule(root, funcRanges, src)
+	emitRustVariantUses(root, fileID, filePath, module, result)
+	emitRustStdCalls(root, funcRanges, filePath, module, result)
 
 	captureValueRefCandidates(result, root, filePath, src)
 	captureFnValueCandidates(result, root, filePath, src)
@@ -654,10 +663,9 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 			meta["type_params"] = typeParams
 		}
 		ApplyComplexityMeta(meta, complexity, cognitive, loopDepth)
-		result.Nodes = append(result.Nodes, &graph.Node{
+		emitRustDeclaration(result, def.Node, src, annotationSeen, &graph.Node{
 			ID: id, Kind: graph.KindMethod, Name: name,
-			FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
-			Language: "rust", Meta: meta,
+			FilePath: filePath, Language: "rust", Meta: meta,
 		})
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: startLine1,
@@ -679,7 +687,6 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 				Kind: graph.EdgeOverrides, FilePath: filePath, Line: startLine1,
 			})
 		}
-		emitRustAnnotationEdges(rustCollectAttributes(def.Node), id, filePath, src, result, annotationSeen)
 		emitRustThrowsEdges(def.Node, src, id, filePath, startLine1, result)
 		emitRustFunctionShape(id, def.Node, src, filePath, startLine1, result)
 		return
@@ -708,8 +715,11 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 	if doc != "" {
 		meta["doc"] = doc
 	}
+	stampRustModuleRestriction(meta, def.Node, src)
 	if p := def.Node.Parent(); p != nil && p.Type() == "source_file" {
 		meta["rust_root_function"] = true
+	} else if p != nil && p.Type() == "block" {
+		meta["rust_block_function"] = true
 	}
 	// Parity with the impl-method and trait-method paths, which have
 	// always stamped return_type — a free function is just as worth
@@ -721,15 +731,13 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 		meta["type_params"] = typeParams
 	}
 	ApplyComplexityMeta(meta, complexity, cognitive, loopDepth)
-	result.Nodes = append(result.Nodes, &graph.Node{
+	emitRustDeclaration(result, def.Node, src, annotationSeen, &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
-		FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
-		Language: "rust", Meta: meta,
+		FilePath: filePath, Language: "rust", Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: startLine1,
 	})
-	emitRustAnnotationEdges(rustCollectAttributes(def.Node), id, filePath, src, result, annotationSeen)
 	emitRustThrowsEdges(def.Node, src, id, filePath, startLine1, result)
 	emitRustFunctionShape(id, def.Node, src, filePath, startLine1, result)
 }
@@ -787,8 +795,16 @@ func rebindRustLocalGenericMemberOwners(filePath string, result *parser.Extracti
 // is optional. Multi-trait bounds (`T: Send + Sync`) are joined with
 // " + ".
 func rustTypeParams(item *sitter.Node, src []byte) []map[string]string {
+	var out []map[string]string
+	visitRustTypeParams(item, src, func(_ *sitter.Node, entry map[string]string) {
+		out = append(out, entry)
+	})
+	return out
+}
+
+func visitRustTypeParams(item *sitter.Node, src []byte, visit func(*sitter.Node, map[string]string)) {
 	if item == nil {
-		return nil
+		return
 	}
 	tps := item.ChildByFieldName("type_parameters")
 	if tps == nil {
@@ -803,9 +819,8 @@ func rustTypeParams(item *sitter.Node, src []byte) []map[string]string {
 		}
 	}
 	if tps == nil {
-		return nil
+		return
 	}
-	var out []map[string]string
 	for i, _nc := 0, int(tps.NamedChildCount()); i < _nc; i++ {
 		tp := tps.NamedChild(i)
 		if tp == nil {
@@ -817,7 +832,7 @@ func rustTypeParams(item *sitter.Node, src []byte) []map[string]string {
 		}
 		// Plain identifier — `<T>`.
 		if tp.Type() == "type_identifier" {
-			out = append(out, map[string]string{"name": tp.Content(src)})
+			visit(tp, map[string]string{"name": tp.Content(src)})
 			continue
 		}
 		// Constrained — `<T: Clone>` or `<T = u8>`. Older grammar
@@ -850,10 +865,9 @@ func rustTypeParams(item *sitter.Node, src []byte) []map[string]string {
 			}
 		}
 		if entry["name"] != "" {
-			out = append(out, entry)
+			visit(tp, entry)
 		}
 	}
-	return out
 }
 
 // rustEffectiveTypeParams returns the generic parameters visible inside a
@@ -1189,6 +1203,35 @@ func rustErrorTypeFromResult(rt string) string {
 	return errPart
 }
 
+// emitRustDeclaration keeps the identifier position in the lightweight graph
+// projection. The full node also owns the prefix (visibility, fn, attributes)
+// for source reads, edits and byte comparisons. Attribute registry nodes are
+// shared uses, not separate declarations of the same source.
+func emitRustDeclaration(result *parser.ExtractionResult, def *sitter.Node, src []byte, annotationSeen map[string]bool, node *graph.Node) {
+	attrs := rustCollectAttributes(def)
+	start := def.StartPoint()
+	if len(attrs) > 0 {
+		// Signatures start at the item, even when an attribute shares its
+		// line. Reads and edits start at the outermost attribute instead.
+		node.Meta["rust_header_line"] = int(start.Row) + 1
+		node.Meta["rust_header_column"] = int(start.Column)
+		start = attrs[len(attrs)-1].StartPoint()
+	}
+	name, end := def.ChildByFieldName("name").StartPoint(), def.EndPoint()
+	node.StartLine, node.StartColumn = int(name.Row)+1, int(name.Column)
+	node.EndLine, node.EndColumn = int(end.Row)+1, int(end.Column)
+	if start.Row != name.Row {
+		node.Meta["rust_source_line"] = int(start.Row) + 1
+	}
+	if start.Column != name.Column {
+		node.Meta["rust_source_column"] = int(start.Column)
+	}
+	result.Nodes = append(result.Nodes, node)
+	if annotationSeen != nil {
+		emitRustAnnotationEdges(attrs, node.ID, node.FilePath, src, result, annotationSeen)
+	}
+}
+
 // rustCollectAttributes walks the previous siblings of an item node
 // and returns each `attribute_item` (#[...]) attached to it. Walks
 // stop on the first non-attribute sibling. Outer attributes are the
@@ -1398,15 +1441,13 @@ func (e *RustExtractor) emitForeignFunction(m parser.QueryResult, filePath, file
 	if rt := extractRustReturnType(def.Node, src); rt != "" {
 		meta["return_type"] = rt
 	}
-	result.Nodes = append(result.Nodes, &graph.Node{
+	emitRustDeclaration(result, def.Node, src, annotationSeen, &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
-		FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
-		Language: "rust", Meta: meta,
+		FilePath: filePath, Language: "rust", Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: startLine1,
 	})
-	emitRustAnnotationEdges(rustCollectAttributes(def.Node), id, filePath, src, result, annotationSeen)
 	emitRustFunctionShape(id, def.Node, src, filePath, startLine1, result)
 }
 
@@ -1419,22 +1460,26 @@ func (e *RustExtractor) emitStruct(m parser.QueryResult, filePath, fileID string
 	}
 	containers.register(def.Node, id)
 	meta := map[string]any{"visibility": rustVisibility(def.Node, src)}
+	rustshape.Stamp(meta, def.Node, src)
 	applyRustScopeMod(meta, def.Node, src)
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
 	}
+	if findEnclosingRustContainer(def.Node, "block") != nil {
+		meta["rust_block_local"] = true
+	}
+	if def.Node.ChildByFieldName("body") == nil {
+		meta["rust_unit_struct"] = true
+	}
 	meta["type_flavor"] = "struct"
-	result.Nodes = append(result.Nodes, &graph.Node{
+	emitRustDeclaration(result, def.Node, src, annotationSeen, &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
-		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "rust",
-		Meta:     meta,
+		FilePath: filePath, Language: "rust", Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: def.StartLine + 1,
 	})
-	emitRustAnnotationEdges(rustCollectAttributes(def.Node), id, filePath, src, result, annotationSeen)
-	emitRustGenericParamNodes(id, def.Node, src, filePath, def.StartLine+1, result)
+	emitRustGenericParamNodes(id, def.Node, src, filePath, result)
 }
 
 func (e *RustExtractor) emitEnum(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen, annotationSeen map[string]bool, containers rustContainerIDs) {
@@ -1450,21 +1495,19 @@ func (e *RustExtractor) emitEnum(m parser.QueryResult, filePath, fileID string, 
 		"type_flavor": "enum",
 		"visibility":  rustVisibility(def.Node, src),
 	}
+	rustshape.Stamp(meta, def.Node, src)
 	applyRustScopeMod(meta, def.Node, src)
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
 	}
-	result.Nodes = append(result.Nodes, &graph.Node{
+	emitRustDeclaration(result, def.Node, src, annotationSeen, &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
-		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "rust",
-		Meta:     meta,
+		FilePath: filePath, Language: "rust", Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: def.StartLine + 1,
 	})
-	emitRustAnnotationEdges(rustCollectAttributes(def.Node), id, filePath, src, result, annotationSeen)
-	emitRustGenericParamNodes(id, def.Node, src, filePath, def.StartLine+1, result)
+	emitRustGenericParamNodes(id, def.Node, src, filePath, result)
 }
 
 func (e *RustExtractor) emitTrait(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen, annotationSeen map[string]bool, traitMethods map[string][]string, containers rustContainerIDs) {
@@ -1487,10 +1530,9 @@ func (e *RustExtractor) emitTrait(m parser.QueryResult, filePath, fileID string,
 	if rustAtFileRoot(def.Node) {
 		meta["rust_file_root"] = true
 	}
-	result.Nodes = append(result.Nodes, &graph.Node{
+	emitRustDeclaration(result, def.Node, src, annotationSeen, &graph.Node{
 		ID: id, Kind: graph.KindInterface, Name: name,
-		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "rust", Meta: meta,
+		FilePath: filePath, Language: "rust", Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: def.StartLine + 1,
@@ -1513,8 +1555,7 @@ func (e *RustExtractor) emitTrait(m parser.QueryResult, filePath, fileID string,
 			})
 		}
 	}
-	emitRustAnnotationEdges(rustCollectAttributes(def.Node), id, filePath, src, result, annotationSeen)
-	emitRustGenericParamNodes(id, def.Node, src, filePath, def.StartLine+1, result)
+	emitRustGenericParamNodes(id, def.Node, src, filePath, result)
 }
 
 func (e *RustExtractor) emitVariant(m parser.QueryResult, filePath string, src []byte, result *parser.ExtractionResult, containers rustContainerIDs) {
@@ -1530,14 +1571,12 @@ func (e *RustExtractor) emitVariant(m parser.QueryResult, filePath string, src [
 	variantName := m.Captures["variant.name"].Text
 	enumID := containers.lookup(enumNode, filePath+"::"+enumName)
 	variantID := enumID + "." + variantName
-	result.Nodes = append(result.Nodes, &graph.Node{
+	emitRustDeclaration(result, def.Node, src, nil, &graph.Node{
 		ID: variantID, Kind: graph.KindVariable, Name: variantName,
-		FilePath:  filePath,
-		StartLine: def.StartLine + 1,
-		EndLine:   def.EndLine + 1,
-		Language:  "rust",
-		Meta:      map[string]any{"receiver": enumName, "kind": "enum_variant"},
+		FilePath: filePath, Language: "rust",
+		Meta: map[string]any{"receiver": enumName, "kind": "enum_variant"},
 	})
+	rustshape.Stamp(result.Nodes[len(result.Nodes)-1].Meta, def.Node, src)
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: variantID, To: enumID, Kind: graph.EdgeMemberOf,
 		FilePath: filePath, Line: def.StartLine + 1,
@@ -1573,13 +1612,10 @@ func (e *RustExtractor) emitField(m parser.QueryResult, filePath string, src []b
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
 	}
-	result.Nodes = append(result.Nodes, &graph.Node{
+	emitRustDeclaration(result, def.Node, src, nil, &graph.Node{
 		ID: fieldID, Kind: graph.KindField, Name: fieldName,
-		FilePath:  filePath,
-		StartLine: def.StartLine + 1,
-		EndLine:   def.EndLine + 1,
-		Language:  "rust",
-		Meta:      meta,
+		FilePath: filePath, Language: "rust",
+		Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fieldID, To: structID, Kind: graph.EdgeMemberOf,
@@ -1611,6 +1647,10 @@ func (e *RustExtractor) emitNamed(m parser.QueryResult, kind, filePath, fileID s
 		meta["doc"] = doc
 	}
 
+	if findEnclosingRustContainer(def.Node, "block") != nil {
+		meta["rust_block_local"] = true
+	}
+
 	// An associated const belongs to its impl or trait. Emitting it at
 	// file scope meant `impl A { const MAX }` and `impl B { const MAX }`
 	// fought over one id and the loser was dropped entirely.
@@ -1638,10 +1678,9 @@ func (e *RustExtractor) emitNamed(m parser.QueryResult, kind, filePath, fileID s
 		}
 	}
 
-	result.Nodes = append(result.Nodes, &graph.Node{
+	emitRustDeclaration(result, def.Node, src, annotationSeen, &graph.Node{
 		ID: id, Kind: nodeKind, Name: name,
-		FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
-		Language: "rust", Meta: meta,
+		FilePath: filePath, Language: "rust", Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: startLine1,
@@ -1652,7 +1691,6 @@ func (e *RustExtractor) emitNamed(m parser.QueryResult, kind, filePath, fileID s
 			Kind: graph.EdgeMemberOf, FilePath: filePath, Line: startLine1,
 		})
 	}
-	emitRustAnnotationEdges(rustCollectAttributes(def.Node), id, filePath, src, result, annotationSeen)
 }
 
 func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult) {
@@ -1669,14 +1707,43 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 	// tell a transparent forward from a private `use`. A plain `use`
 	// carries no tag and never forwards a name to a downstream consumer.
 	if def := m.Captures["use.def"]; def != nil {
+		stampRustModuleRestriction(edge.Meta, def.Node, src)
 		if !rustAtFileRoot(def.Node) {
+			stampRustUseScope(edge.Meta, def.Node, src)
 			edge.Meta["rust_use_non_root"] = true
+			if p := def.Node.Parent(); p != nil && p.Type() == "declaration_list" {
+				applyRustScopeMod(edge.Meta, def.Node, src)
+			}
 		}
 		if v := rustVisibility(def.Node, src); v == VisibilityPublic || v == VisibilityInternal {
 			edge.Meta["reexport"] = true
+			if v == VisibilityPublic && rustAtFileRoot(def.Node) {
+				edge.Meta["rust_public_use"] = true
+			}
 		}
 	}
 	result.Edges = append(result.Edges, edge)
+}
+
+// Two functions or modules on the same line can have different imports.
+func stampRustUseScope(meta map[string]any, def *sitter.Node, src []byte) {
+	for p := def.Parent(); p != nil; p = p.Parent() {
+		switch p.Type() {
+		case "function_item":
+			if name := p.ChildByFieldName("name"); name != nil {
+				meta["rust_use_scope_kind"] = "fn"
+				meta["rust_use_scope_name"] = name.Content(src)
+				meta["rust_use_scope_start"] = int(p.StartPoint().Row) + 1
+			}
+			return
+		case "mod_item":
+			if path := rustEnclosingModulePath(def, src); path != "" {
+				meta["rust_use_scope_kind"] = "mod"
+				meta["rust_use_scope_name"] = path
+			}
+			return
+		}
+	}
 }
 
 // --- Helpers --------------------------------------------------------
@@ -1871,10 +1938,9 @@ func (e *RustExtractor) emitTraitMethodNode(traitName, name string, def *parser.
 		meta["type_params"] = tps
 	}
 	ApplyComplexityMeta(meta, complexity, cognitive, loopDepth)
-	result.Nodes = append(result.Nodes, &graph.Node{
+	emitRustDeclaration(result, def.Node, src, annotationSeen, &graph.Node{
 		ID: id, Kind: graph.KindMethod, Name: name,
-		FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
-		Language: "rust", Meta: meta,
+		FilePath: filePath, Language: "rust", Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: startLine1,
@@ -1882,7 +1948,6 @@ func (e *RustExtractor) emitTraitMethodNode(traitName, name string, def *parser.
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: id, To: filePath + "::" + traitName, Kind: graph.EdgeMemberOf, FilePath: filePath, Line: startLine1,
 	})
-	emitRustAnnotationEdges(rustCollectAttributes(def.Node), id, filePath, src, result, annotationSeen)
 	emitRustThrowsEdges(def.Node, src, id, filePath, startLine1, result)
 	emitRustFunctionShape(id, def.Node, src, filePath, startLine1, result)
 }

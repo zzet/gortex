@@ -65,6 +65,7 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 	// type-param is spelled with the same `type_identifier` node as a real
 	// type, so only the declaration site distinguishes them.
 	typeParams := rustDeclaredTypeParams(root, src)
+	values := rustValueUses{src: src, result: result, seen: seen}
 
 	owner := func(line int) string {
 		if id := findEnclosingFunc(funcRanges, line); id != "" {
@@ -122,11 +123,17 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 		line := int(n.StartPoint().Row) + 1
 		switch n.Type() {
 
+		case "use_declaration":
+			return false // imports are bindings, not reads of their last segment
+
 		case "struct_expression":
-			// `Foo { field: .. }` — the type is the first child.
-			if tn := n.NamedChild(0); tn != nil &&
-				(tn.Type() == "type_identifier" || tn.Type() == "scoped_type_identifier" || tn.Type() == "generic_type") {
-				emitInstantiate(owner(line), tn.Content(src), line)
+			if name := n.ChildByFieldName("name"); name != nil {
+				values.emit(name, graph.EdgeInstantiates, owner(line), line)
+			}
+
+		case "identifier":
+			if rustValueOperand(n) {
+				values.emit(n, graph.EdgeReferences, owner(line), line)
 			}
 
 		case "call_expression":
@@ -210,6 +217,12 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 			// would double-count, so skip a scoped node that is a call's
 			// function child.
 			if isRustCalleePath(n) {
+				break
+			}
+			if p := n.Parent(); p != nil && p.Type() == "struct_expression" {
+				break // the literal already retained the complete path
+			}
+			if n.Type() == "scoped_identifier" && values.emit(n, graph.EdgeReferences, owner(line), line) {
 				break
 			}
 			if name := rustPathAccessType(n, src); name != "" {

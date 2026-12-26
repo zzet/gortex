@@ -2,6 +2,7 @@ package languages
 
 import (
 	"bytes"
+	"path"
 	"strconv"
 	"strings"
 
@@ -62,6 +63,7 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 		"visibility":  rustVisibility(def, src),
 		"type_flavor": "module",
 	}
+	stampRustModuleRestriction(meta, def, src)
 	// `mod foo;` (no body) points at another file — worth distinguishing
 	// from an inline module because the resolver has to go find it.
 	if def.ChildByFieldName("body") == nil {
@@ -70,26 +72,57 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 			meta["rust_default_module_file"] = true
 		}
 	}
+	recordRustModulePath(meta, def, src)
 	if path := rustEnclosingModulePath(def, src); path != "" {
 		meta["scope_mod"] = path
 	}
 	if doc := ExtractDocAbove(src, int(def.StartPoint().Row), DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
 	}
-	result.Nodes = append(result.Nodes, &graph.Node{
+	emitRustDeclaration(result, def, src, nil, &graph.Node{
 		ID: id, Kind: graph.KindPackage, Name: name,
-		FilePath:  filePath,
-		StartLine: int(def.StartPoint().Row) + 1,
-		EndLine:   int(def.EndPoint().Row) + 1,
-		Language:  "rust",
-		Meta:      meta,
+		FilePath: filePath, Language: "rust", Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines,
 		FilePath: filePath, Line: int(def.StartPoint().Row) + 1,
 	})
+	first := len(result.Edges)
 	emitRustAnnotationEdges(rustCollectAttributes(def), id, filePath, src, result, annotationSeen)
+	recordRustPathHint(result.Edges[first:], meta, def, src)
 	return id
+}
+
+// A fixture save needs to find its declaring modules without opening every
+// annotated file. Give the reverse annotation index a relative lookup hint;
+// only walking from a Cargo root can prove the actual module directory.
+func recordRustPathHint(edges []*graph.Edge, meta map[string]any, def *sitter.Node, src []byte) {
+	target, _ := meta["rust_module_path"].(string)
+	if target == "" || meta["declaration_only"] != true {
+		return
+	}
+	inline := false
+	for p := findEnclosingRustContainer(def, "mod_item"); p != nil; p = findEnclosingRustContainer(p, "mod_item") {
+		parent := make(map[string]any)
+		recordRustModulePath(parent, p, src)
+		dir, _ := parent["rust_module_path"].(string)
+		inline = dir == ""
+		if inline {
+			dir = rustDeclName(p, src)
+		}
+		target = path.Join(dir, target)
+	}
+	for _, e := range edges {
+		if e.Kind == graph.EdgeAnnotated && e.To == AnnotationNodeID("rust", "path") {
+			if e.Meta == nil {
+				e.Meta = make(map[string]any)
+			}
+			e.Meta["rust_path_hint"] = target
+			if inline {
+				e.Meta["rust_path_inline"] = true
+			}
+		}
+	}
 }
 
 // emitRustTypeAlias mints a node for `type Alias<T> = Target;`. The alias
@@ -116,19 +149,14 @@ func emitRustTypeAlias(def *sitter.Node, name, filePath, fileID string, src []by
 	if scope := rustEnclosingModulePath(def, src); scope != "" {
 		meta["scope_mod"] = scope
 	}
-	result.Nodes = append(result.Nodes, &graph.Node{
+	emitRustDeclaration(result, def, src, annotationSeen, &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
-		FilePath:  filePath,
-		StartLine: line,
-		EndLine:   int(def.EndPoint().Row) + 1,
-		Language:  "rust",
-		Meta:      meta,
+		FilePath: filePath, Language: "rust", Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: line,
 	})
-	emitRustAnnotationEdges(rustCollectAttributes(def), id, filePath, src, result, annotationSeen)
-	emitRustGenericParamNodes(id, def, src, filePath, line, result)
+	emitRustGenericParamNodes(id, def, src, filePath, result)
 }
 
 // emitRustUnion mints a node for a `union`. Its fields flow through the
@@ -153,19 +181,14 @@ func emitRustUnion(def *sitter.Node, name, filePath, fileID string, src []byte, 
 	if scope := rustEnclosingModulePath(def, src); scope != "" {
 		meta["scope_mod"] = scope
 	}
-	result.Nodes = append(result.Nodes, &graph.Node{
+	emitRustDeclaration(result, def, src, annotationSeen, &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
-		FilePath:  filePath,
-		StartLine: line,
-		EndLine:   int(def.EndPoint().Row) + 1,
-		Language:  "rust",
-		Meta:      meta,
+		FilePath: filePath, Language: "rust", Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: line,
 	})
-	emitRustAnnotationEdges(rustCollectAttributes(def), id, filePath, src, result, annotationSeen)
-	emitRustGenericParamNodes(id, def, src, filePath, line, result)
+	emitRustGenericParamNodes(id, def, src, filePath, result)
 }
 
 // emitRustMacroDef mints a node for a `macro_rules!` definition so
@@ -206,18 +229,13 @@ func emitRustMacroDef(def *sitter.Node, name, filePath, fileID string, src []byt
 	if arms > 0 {
 		meta["rules"] = arms
 	}
-	result.Nodes = append(result.Nodes, &graph.Node{
+	emitRustDeclaration(result, def, src, annotationSeen, &graph.Node{
 		ID: id, Kind: graph.KindMacro, Name: name,
-		FilePath:  filePath,
-		StartLine: line,
-		EndLine:   int(def.EndPoint().Row) + 1,
-		Language:  "rust",
-		Meta:      meta,
+		FilePath: filePath, Language: "rust", Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: line,
 	})
-	emitRustAnnotationEdges(rustCollectAttributes(def), id, filePath, src, result, annotationSeen)
 }
 
 // emitRustExternCrate records a 2015-edition `extern crate serde;` as an
@@ -287,13 +305,9 @@ func emitRustAssociatedType(def *sitter.Node, filePath string, src []byte, resul
 			break
 		}
 	}
-	result.Nodes = append(result.Nodes, &graph.Node{
+	emitRustDeclaration(result, def, src, nil, &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
-		FilePath:  filePath,
-		StartLine: line,
-		EndLine:   int(def.EndPoint().Row) + 1,
-		Language:  "rust",
-		Meta:      meta,
+		FilePath: filePath, Language: "rust", Meta: meta,
 	})
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: id, To: ownerID, Kind: graph.EdgeMemberOf, FilePath: filePath, Line: line,
@@ -447,8 +461,9 @@ func emitRustTupleFields(list *sitter.Node, filePath string, src []byte, result 
 		}
 		result.Nodes = append(result.Nodes, &graph.Node{
 			ID: id, Kind: graph.KindField, Name: name,
-			FilePath: filePath, StartLine: line, EndLine: int(c.EndPoint().Row) + 1,
-			Language: "rust",
+			FilePath: filePath, Language: "rust",
+			StartLine: line, StartColumn: int(c.StartPoint().Column),
+			EndLine: int(c.EndPoint().Row) + 1, EndColumn: int(c.EndPoint().Column),
 			Meta: map[string]any{
 				"receiver":   ownerName,
 				"field_type": typeText,

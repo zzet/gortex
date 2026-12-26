@@ -58,14 +58,17 @@ type ReturnUsageSummary struct {
 }
 
 // HasCallSignature reports whether node is a function or method. Other symbols,
-// such as fields, take no arguments, so VerifyChanges cannot check them.
+// such as fields and Rust data types, don't have a call signature.
 func HasCallSignature(node *graph.Node) bool {
 	return node != nil && (node.Kind == graph.KindFunction || node.Kind == graph.KindMethod)
 }
 
 // UnsupportedSignature explains why VerifyChanges does not check node.
 func UnsupportedSignature(node *graph.Node) string {
-	return fmt.Sprintf("signature verification does not support %s symbols, only functions and methods; nothing was checked", node.Kind)
+	if node.Language == "rust" && (node.Kind == graph.KindField || node.Meta["kind"] == "enum_variant") {
+		return "Rust shape verification incomplete: propose the complete declaration on the owning struct or enum and inspect relations.references on this member"
+	}
+	return fmt.Sprintf("signature verification does not support %s symbols; nothing was checked", node.Kind)
 }
 
 // summarizeReturnUsage builds the return-usage distribution for one
@@ -144,9 +147,10 @@ func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
 // change. A result that reached it may be missing callers.
 const MaxVerifiedCallers = 500
 
-// VerifyChanges checks parameter changes against direct callers and interface
+// VerifyChanges checks Rust structs and enums against indexed constructions
+// and patterns. It checks parameter changes against direct callers and interface
 // implementors, and reports Go receiver changes on the method itself. It
-// summarizes return usage, not return-type compatibility.
+// summarizes return usage and checks Rust tuple and iterator consumers.
 func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChange) *VerifyResult {
 	result := &VerifyResult{}
 	cache := rustImportCache{}
@@ -156,6 +160,10 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		if node == nil {
 			// Report error for missing symbol, continue checking others
 			result.Errors = append(result.Errors, fmt.Sprintf("symbol not found: %s", change.SymbolID))
+			continue
+		}
+		if HasRustTypeShape(node) {
+			result.checkRustShape(g, node, change.NewSignature)
 			continue
 		}
 		if !HasCallSignature(node) {
@@ -178,6 +186,9 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		// not "this site is safe to change".
 		if summary := summarizeReturnUsage(g, node); summary != nil {
 			result.ReturnUsage = append(result.ReturnUsage, *summary)
+			if node.Language == "rust" && oldOK && newOK {
+				result.checkRustReturns(g, node, oldSig.rust.Return, newSig.rust.Return)
+			}
 		}
 
 		// A changed Rust borrow relationship needs review, not a definite

@@ -634,7 +634,9 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 		if isHierarchyNodeKind(node.Kind) {
 			hierarchy = append(hierarchy, derived)
 		}
-		if isImportNodeKind(node.Kind) {
+		// Cargo's test roots and library settings live on the file node.
+		// Changing just a target path must still invalidate the Rust pass.
+		if isImportNodeKind(node.Kind) || node.Kind == graph.KindFile && node.Meta["cargo_library_name"] != nil {
 			imports = append(imports, derived)
 		}
 		if artifact {
@@ -867,6 +869,29 @@ func (idx *Indexer) rawEdgesPriorCompleted(graphPath string, prior []*graph.Node
 	}
 	after := physical.ContractReceiptWriteStates(idx.repoPrefix, "", []string{graphPath})[graphPath]
 	return before == after
+}
+
+// A structural manifest replacement discards derived metadata. Retain the
+// prior mount worklist (never the old Cargo settings) until reconciliation
+// can detach calls sourced by tests that the new manifest no longer runs.
+func carryRustTestMountFiles(file string, prior, fresh []*graph.Node) {
+	if !strings.HasSuffix(file, "Cargo.toml") {
+		return
+	}
+	for _, old := range prior {
+		if old.ID != file || old.Meta["rust_test_mount_files"] == nil {
+			continue
+		}
+		for _, n := range fresh {
+			if n.ID == file {
+				if n.Meta == nil {
+					n.Meta = make(map[string]any)
+				}
+				n.Meta["rust_test_mount_files"] = old.Meta["rust_test_mount_files"]
+				return
+			}
+		}
+	}
 }
 
 func mergeRefreshMeta(oldMeta, freshMeta map[string]any) map[string]any {

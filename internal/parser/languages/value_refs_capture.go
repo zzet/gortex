@@ -39,6 +39,9 @@ func captureValueRefCandidatesWithGoWork(result *parser.ExtractionResult, root *
 			if n.Kind != graph.KindConstant && n.Kind != graph.KindVariable {
 				continue
 			}
+			if n.Meta["rust_block_local"] == true {
+				continue
+			}
 			if isDistinctiveConstName(n.Name) {
 				consts[n.Name] = true
 			}
@@ -58,6 +61,13 @@ func captureValueRefCandidatesWithGoWork(result *parser.ExtractionResult, root *
 	visit := func(n *sitter.Node, name string) {
 		if !consts[name] {
 			return
+		}
+		// A Rust path names a value in the selected module, not a local
+		// constant that happens to share a segment of that path.
+		if goWork == nil && result.Nodes[0].Language == "rust" {
+			if p := n.Parent(); p != nil && p.Type() == "scoped_identifier" {
+				return
+			}
 		}
 		line := int(n.StartPoint().Row) + 1
 		fromID := findEnclosingFunc(funcRanges, line)
