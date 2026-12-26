@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"maps"
 	"regexp"
 	"strings"
 
@@ -77,10 +78,42 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 		e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
 		batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 	}
-	if len(batch) > 0 {
-		g.ReindexEdges(batch)
+	resolved := len(batch)
+	if resolved > 0 {
+		g.ReindexEdges(withRustShapeSiteUpdates(g, batch))
 	}
-	return len(batch)
+	return resolved
+}
+
+// A type annotation and pattern can point to the same declaration on one
+// line. Reindexing folds the moving reference into the stationary one, so
+// copy the verified syntax to that row as well. Keep its original context.
+func withRustShapeSiteUpdates(g graph.Store, batch []graph.EdgeReindex) []graph.EdgeReindex {
+	var sites []graph.EdgeIdentity
+	for _, move := range batch {
+		if move.Edge.Meta["rust_site"] != nil {
+			sites = append(sites, graph.EdgeIdentityFor(move.Edge))
+		}
+	}
+	if len(sites) == 0 {
+		return batch
+	}
+	byID := findFrameworkEdgesByIdentities(g, sites)
+	if len(byID) == 0 {
+		return batch
+	}
+	for _, move := range batch {
+		e := move.Edge
+		old := byID[graph.EdgeIdentityFor(e)]
+		if old == nil || e.Meta["rust_site"] == nil || old.Meta["rust_site"] != nil {
+			continue
+		}
+		merged := *old
+		merged.Meta = maps.Clone(e.Meta)
+		maps.Copy(merged.Meta, old.Meta)
+		batch = append(batch, graph.EdgeReindex{Edge: &merged, OldTo: old.To})
+	}
+	return batch
 }
 
 func rustVariantImportEvidence(edge *graph.Edge) string {
