@@ -68,28 +68,29 @@ func extractDartShape(src []byte, startLine, endLine int) *Shape {
 		if line == "" || strings.HasPrefix(line, "//") {
 			continue
 		}
-		if strings.HasPrefix(line, "@") {
-			pendingAnnotations = append(pendingAnnotations, line)
+		annotations, line := splitLeadingAnnotations(line)
+		pendingAnnotations = append(pendingAnnotations, annotations...)
+		if line == "" {
 			continue
 		}
 		// Track nested method bodies so we don't misread local
 		// variable declarations inside them as fields.
-		opens := strings.Count(line, "{")
-		closes := strings.Count(line, "}")
 		if nesting > 0 {
-			nesting += opens - closes
+			nesting += braceDelta(line)
 			pendingAnnotations = nil
 			continue
 		}
-		if strings.Contains(line, "(") && strings.Contains(line, "{") {
-			// method / ctor body opens on this line.
-			nesting += opens - closes
-			pendingAnnotations = nil
-			continue
+		if paren := strings.Index(line, "("); paren >= 0 && strings.Contains(line, "{") {
+			nesting += braceDelta(line)
+			if !assignsBefore(line, paren) {
+				// method / ctor body opens on this line.
+				pendingAnnotations = nil
+				continue
+			}
 		}
 		// Skip lines that look like method / ctor declarations
 		// without a body (abstract, arrow-body, constructor).
-		if looksLikeDartMethod(line) {
+		if looksLikeDartMethod(line) || strings.HasPrefix(line, "static ") {
 			pendingAnnotations = nil
 			continue
 		}
@@ -137,11 +138,10 @@ func extractDartShape(src []byte, startLine, endLine int) *Shape {
 //	void save();
 //	Foo copyWith({String? x});
 //
-// by requiring a `(` before any `;`. Field declarations never have
-// parens before the terminator.
+// by requiring a `(` before any `;` that is not part of a default value.
 func looksLikeDartMethod(line string) bool {
 	paren := strings.Index(line, "(")
-	if paren < 0 {
+	if paren < 0 || assignsBefore(line, paren) {
 		return false
 	}
 	semi := strings.Index(line, ";")

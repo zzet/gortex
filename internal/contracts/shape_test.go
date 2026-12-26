@@ -1,6 +1,7 @@
 package contracts
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -200,6 +201,137 @@ func TestShape_Proto_MessageFields(t *testing.T) {
 		"items":       {Name: "items", Type: "map<string, Foo>", Required: true, Repeated: true},
 	}
 	assertShapeFields(t, s, want)
+}
+
+// -----------------------------------------------------------------------------
+// Field forms on one line, defaults, nesting
+// -----------------------------------------------------------------------------
+
+func TestShape_FieldForms(t *testing.T) {
+	tests := []struct {
+		name, file, src string
+		want            map[string]ShapeField
+	}{
+		{"java", "User.java", `public class User {
+    private static final long serialVersionUID = 1L;
+    private static final Logger LOG = LoggerFactory.getLogger(User.class);
+    @JsonProperty("user_name") private String userName;
+    @Nullable @JsonProperty(value = "nick)") private String nick;
+    private List<String> tags = new ArrayList<>();
+    @Size(
+        max = 3)
+    private String code;
+    @JsonSubTypes({
+        @JsonSubTypes.Type(value = Dog.class, name = "dog"),
+    })
+    private Animal pet;
+    @Override public String toString() { return code; }
+    public int size() {
+        int n = tags.size();
+        String local = brace.trim();
+        return n;
+    }
+    static class Inner {
+        private String hidden;
+    }
+    private String last;
+}
+`, map[string]ShapeField{
+			"user_name": {Type: "String", JSONTag: "user_name", Required: true},
+			"nick)":     {Type: "String", JSONTag: "nick)"},
+			"tags":      {Type: "List", Required: true, Repeated: true},
+			"code":      {Type: "String", Required: true},
+			"pet":       {Type: "Animal", Required: true},
+			"last":      {Type: "String", Required: true},
+		}},
+		{"kotlin", "User.kt", `class User {
+    var tags: List<String> = listOf()
+    val name: String = "a"
+    fun size(): Int = tags.count()
+}
+`, map[string]ShapeField{
+			"tags": {Type: "List", Required: true, Repeated: true},
+			"name": {Type: "String", Required: true},
+		}},
+		{"csharp", "User.cs", `public class User
+{
+    [JsonPropertyName("id")] public string Id { get; set; }
+    public string Name { get; set; }
+    [Required][JsonPropertyName("tags[]")] public List<string> Tags { get; set; } = new();
+    [JsonIgnore] public string Secret { get; set; }
+    public string? Nick { get; set; }
+}
+`, map[string]ShapeField{
+			"id":     {Type: "string", JSONTag: "id", Required: true},
+			"Name":   {Type: "string", Required: true},
+			"tags[]": {Type: "List", JSONTag: "tags[]", Required: true, Repeated: true},
+			"Nick":   {Type: "string"},
+		}},
+		{"dart", "user.dart", `class User {
+  static final Logger log = Logger('user');
+  @JsonKey(name: 'user_id') final String userId;
+  final DateTime created = DateTime.now();
+  final Map<String, int> counts = Map.from({});
+  String get label => describe(userId);
+  @override
+  bool operator ==(Object other) => identical(this, other);
+  void save() {
+    final String local = userId.trim();
+  }
+  final String last;
+}
+`, map[string]ShapeField{
+			"user_id": {Type: "String", JSONTag: "user_id", Required: true},
+			"created": {Type: "DateTime", Required: true},
+			"counts":  {Type: "Map", Required: true},
+			"last":    {Type: "String", Required: true},
+		}},
+		{"rust", "user.rs", `pub struct User {
+    pub tags: Option<Vec<String>>,
+    pub index: HashMap<String, Vec<u8>>,
+    #[serde(rename = "userName")] pub name: String,
+    pub plain: Vec<Item>,
+    pub label: Cow<'a, str>,
+    pub a: Vec<A>, pub b: Vec<B>,
+}
+`, map[string]ShapeField{
+			"tags":     {Type: "String", Repeated: true},
+			"index":    {Type: "HashMap", Required: true},
+			"userName": {Type: "String", JSONTag: "userName", Required: true},
+			"plain":    {Type: "Item", Required: true, Repeated: true},
+			"label":    {Type: "Cow", Required: true},
+		}},
+		{"proto", "user.proto", `message User {
+  oneof contact { // one of them
+    string email = 1;
+    Phone phone = 2 [json_name = "phoneNumber"];
+  }
+  message Phone {
+    string number = 1;
+  }
+  string name = 3;
+}
+`, map[string]ShapeField{
+			"email":       {Type: "string"},
+			"phoneNumber": {Type: "Phone", JSONTag: "phoneNumber"},
+			"name":        {Type: "string", Required: true},
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := ExtractShape(tt.file, []byte(tt.src), 1, strings.Count(tt.src, "\n"))
+			if s == nil {
+				t.Fatal("expected shape, got nil")
+				return
+			}
+			assertShapeFields(t, s, tt.want)
+			for _, f := range s.Fields {
+				if f.JSONTag != tt.want[f.Name].JSONTag {
+					t.Errorf("%s.JSONTag = %q, want %q", f.Name, f.JSONTag, tt.want[f.Name].JSONTag)
+				}
+			}
+		})
+	}
 }
 
 // -----------------------------------------------------------------------------

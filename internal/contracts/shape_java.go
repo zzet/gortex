@@ -20,6 +20,8 @@ var (
 	kotlinFieldLineRe = regexp.MustCompile(
 		`^\s*(?:(?:public|private|protected|internal)\s+)?(?:val|var)\s+(\w+)\s*:\s*([A-Za-z_][\w<>,\s.?]*?)\s*(?:=.+)?$`,
 	)
+	// javaStaticRe matches a static member, which is never serialised.
+	javaStaticRe       = regexp.MustCompile(`^(?:(?:public|private|protected|final)\s+)*static\s`)
 	javaJSONPropertyRe = regexp.MustCompile(`@JsonProperty\(\s*(?:value\s*=\s*)?"([^"]+)"`)
 	javaNullableRe     = regexp.MustCompile(`@(?:Nullable|org\.\w+\.Nullable)\b`)
 )
@@ -60,24 +62,30 @@ func extractJavaShape(src []byte, startLine, endLine int) *Shape {
 	lines := strings.Split(inner, "\n")
 	shape := &Shape{Kind: "class"}
 	var pendingAnnotations []string
+	nesting := 0
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "//") {
 			continue
 		}
-		if strings.HasPrefix(line, "@") {
-			pendingAnnotations = append(pendingAnnotations, line)
+		if strings.HasPrefix(line, "*") || strings.HasPrefix(line, "/*") {
 			continue
 		}
-		// Skip nested class / enum / method bodies (we're not
-		// recursing). A line ending in `{` that doesn't also close
-		// on the same line means we'd be entering a nested scope —
-		// but since we only scan the outermost depth-1 body, brace
-		// counting above already limits us. Inner braces appear
-		// inside method bodies, which we want to skip entirely.
-		// Crude but effective: if the line contains `(` that isn't
-		// part of a type annotation, treat as a method and skip.
-		if looksLikeJavaMethod(line) {
+		// Skip the bodies of methods and nested types: their locals and
+		// members are not fields of this type.
+		if nesting > 0 {
+			nesting += braceDelta(line)
+			continue
+		}
+		// Counted with the annotations: one that closes on a later line can
+		// open a brace here.
+		nesting += braceDelta(line)
+		annotations, line := splitLeadingAnnotations(line)
+		pendingAnnotations = append(pendingAnnotations, annotations...)
+		if line == "" {
+			continue
+		}
+		if looksLikeJavaMethod(line) || javaStaticRe.MatchString(line) {
 			pendingAnnotations = nil
 			continue
 		}
@@ -154,12 +162,11 @@ func extractJavaShape(src []byte, startLine, endLine int) *Shape {
 }
 
 // looksLikeJavaMethod detects method declarations. Heuristic: the line
-// contains an open paren whose position is well before any `=` or
-// terminating `;`, and the char before the paren is an identifier
-// character. Covers both `public void foo()` and `void foo(` starts.
+// contains an open paren that is not part of a default value, and the
+// char before the paren is an identifier character. Covers both `public void foo()` and `void foo(` starts.
 func looksLikeJavaMethod(line string) bool {
 	paren := strings.Index(line, "(")
-	if paren <= 0 {
+	if paren <= 0 || assignsBefore(line, paren) {
 		return false
 	}
 	// `foo(` as an expression assignment is rare at class scope;
