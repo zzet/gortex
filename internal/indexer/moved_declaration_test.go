@@ -72,10 +72,10 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		{"moved, declared again, and the moved one changes", files{"src/lib.rs": lib("first"), "src/first.rs": rs, "src/second.rs": rsNone, "src/user.rs": rsUser},
 			[]files{{"src/first.rs": rsNone, "src/second.rs": rs, "src/lib.rs": lib("second")}, {"src/first.rs": rs}, {"src/second.rs": rs2}},
 			[]string{"3 src/second.rs::area, 4 src/second.rs::area", "", ""}},
-		// Which of two the crate exports now does not tell a call under a bare name.
+		// The use line leads to the one that the crate exports. A path call has no such line.
 		{"moved to two places, declared again", files{"src/lib.rs": lib("first"), "src/first.rs": rs, "src/second.rs": rsNone, "src/third.rs": rsNone, "src/user.rs": rsUser},
 			[]files{{"src/first.rs": rsNone, "src/second.rs": rs, "src/third.rs": rs, "src/lib.rs": lib("second")}, {"src/first.rs": rs}},
-			[]string{"3 open, 4 open", "3 src/first.rs::area, 4 src/first.rs::area"}},
+			[]string{"3 src/second.rs::area, 4 open", "3 src/second.rs::area, 4 src/first.rs::area"}},
 		{"beside another type of the name, in one save", two,
 			[]files{{"src/a.rs": inner, "src/a/inner.rs": conf}, {"src/pad1.rs": "pub fn more() {}\n"}},
 			[]string{"3 src/a/inner.rs::Config.load, 4 open, 5 src/a/inner.rs::Config.new, 6 open, 6 open", ""}},
@@ -184,6 +184,9 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 			"src/draw.rs": "pub mod user;\n", "src/draw/user.rs": "use crate::note::Note;\npub fn go() {\n    Note::new().plain().style(1);\n}\n"},
 			[]files{{"src/note.rs": note + "// more\n"}, {"src/gone.rs": deleted}},
 			[]string{"3 src/note.rs::Note<'a>.new, 3 src/note.rs::Note<'a>.plain, 3 src/note.rs::Note<'a>.style", ""}},
+		{"two functions of one name, another use line", files{"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\n", "src/a.rs": rs, "src/b.rs": rs, "src/user.rs": "use crate::a::area;\npub fn go() {\n    area(1);\n}\n"},
+			[]files{{"src/user.rs": "use crate::b::area;\npub fn go() {\n    area(1);\n}\n"}, {"src/b.rs": strings.ReplaceAll(rs, "area(", "area(more: u8, ")}, {"src/user.rs": "use crate::a::area;\npub fn go() {\n    area(1);\n}\n"}},
+			[]string{"3 src/b.rs::area", "", "3 src/a.rs::area"}},
 		{"csharp: two lines above overloads that are two lines apart", files{"src/T.cs": sharp(""), "src/user.cs": "class User {\n    void Go(T t) {\n        t.F(1);\n        t.F(1, 2);\n        t.F(1, 2, 3);\n    }\n}\n"},
 			[]files{{"src/pad0.rs": "// more\n"}, {"src/T.cs": sharp("    //\n    //\n")}, {"src/T.cs": sharp("    //\n    //\n    //\n")}, {"src/T.cs": sharp("")}},
 			[]string{"3 src/T.cs::T.F, 4 src/T.cs::T.F_L4, 5 src/T.cs::T.F_L6", "3 src/T.cs::T.F, 4 src/T.cs::T.F_L6, 5 src/T.cs::T.F_L8", "3 src/T.cs::T.F, 4 src/T.cs::T.F_L7, 5 src/T.cs::T.F_L9", "3 src/T.cs::T.F, 4 src/T.cs::T.F_L4, 5 src/T.cs::T.F_L6"}},

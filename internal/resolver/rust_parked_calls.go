@@ -143,14 +143,14 @@ func (r *Resolver) rustTypesFrom(file, owner string, types []*graph.Node) []*gra
 	})
 }
 
-// rustReexportsOf returns the paths that file re-exports. It reads them once in a pass.
+// rustReexportsOf returns the paths that file re-exports at its root. It reads them once in a pass.
 func (r *Resolver) rustReexportsOf(file string) []string {
 	r.targetMarksMu.Lock()
 	defer r.targetMarksMu.Unlock()
 	sources, read := r.rustReexports[file]
 	if !read {
 		for _, e := range r.graph.GetOutEdges(file) {
-			if source, _ := e.Meta["rust_source_use_path"].(string); e.Kind == graph.EdgeImports && e.Meta["reexport"] == true && source != "" {
+			if source, _ := e.Meta["rust_source_use_path"].(string); e.Kind == graph.EdgeImports && e.Meta["reexport"] == true && e.Meta["rust_use_non_root"] != true && source != "" {
 				sources = append(sources, source)
 			}
 		}
