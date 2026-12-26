@@ -369,6 +369,29 @@ func (idx *Indexer) observeDerivedFanoutPass(pass string, fact affectedByTruncat
 type symbolShape struct {
 	kind  graph.NodeKind
 	shape string
+	ids   []string // of its declarations, in the order of the source
+}
+
+// sameDeclarations reports whether a name still stands for the same declarations to its
+// referrers. If it has several, their IDs hold lines: a line above them more or less can
+// give one of them the ID that another one had, and its referrers with it.
+func sameDeclarations(old, now symbolShape) bool {
+	if now.kind != old.kind || now.shape != old.shape {
+		return false
+	}
+	if len(old.ids) < 2 || slices.Equal(old.ids, now.ids) {
+		return true
+	}
+	at := make(map[string]int, len(now.ids))
+	for i, id := range now.ids {
+		at[id] = i
+	}
+	for i, id := range old.ids {
+		if place, kept := at[id]; kept && place != i {
+			return false
+		}
+	}
+	return true
 }
 
 // stableSymbolKey is the line-insensitive identity the delta is keyed
@@ -785,6 +808,7 @@ func semanticShapeSet(nodes []*graph.Node, adj symbolShapeAdjacency) map[string]
 		shape := shapes[key]
 		shape.kind = node.Kind
 		shape.shape += symbolShapeFromAdjacency(node, adj) + "\n"
+		shape.ids = append(shape.ids, node.ID)
 		shapes[key] = shape
 	}
 	return shapes
@@ -793,8 +817,7 @@ func semanticShapeSet(nodes []*graph.Node, adj symbolShapeAdjacency) map[string]
 func semanticShapeDelta(before, after map[string]symbolShape) []string {
 	var delta []string
 	for key, old := range before {
-		now, exists := after[key]
-		if !exists || now.kind != old.kind || now.shape != old.shape {
+		if now, exists := after[key]; !exists || !sameDeclarations(old, now) {
 			delta = append(delta, key)
 		}
 	}
