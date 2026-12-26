@@ -555,7 +555,7 @@ func (res *surfaceResult) diagnoseEmptyAnchoredResult(
 //	+0.4  if pinned
 //	+0.3  if updated within the last 30 days
 //	+0.2  if AccessCount > 0 (already proven useful)
-//	*= confidence (when 0 < confidence < 1)
+//	*= confidence (when confidence < 1)
 //
 // Containing files of anchor symbols are added to the file set
 // automatically — a memory anchored to the file usually applies
@@ -673,7 +673,7 @@ func (mm *memoryManager) Surface(opts SurfaceOptions, resolveNode func(string) *
 		if e.AccessCount > 0 {
 			score += 0.2
 		}
-		if e.Confidence > 0 && e.Confidence < 1 {
+		if e.Confidence < 1 {
 			score *= e.Confidence
 		}
 

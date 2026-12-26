@@ -223,7 +223,7 @@ func (s *Server) handleRunInspections(ctx context.Context, req mcp.CallToolReque
 			sort.Strings(unknown)
 			return mcp.NewToolResultError(fmt.Sprintf(
 				"run_inspections: unknown inspection(s): %s; valid inspections: %s (or all)",
-				strings.Join(unknown, ", "), strings.Join(validIDs, ", "))), nil
+				toolArgGuardEcho(unknown), strings.Join(validIDs, ", "))), nil
 		}
 	}
 

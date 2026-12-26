@@ -140,6 +140,13 @@ func TestRunInspections_UnknownNameErrors(t *testing.T) {
 	require.Contains(t, body, "not_a_real_inspection")
 	require.Contains(t, body, "dead_code")
 	require.Contains(t, body, "coverage_gaps")
+
+	manyReq := mcp.CallToolRequest{}
+	manyReq.Params.Arguments = map[string]any{"inspections": "u1,u2,u3,u4,u5,u6,u7"}
+	manyRes, err := s.handleRunInspections(context.Background(), manyReq)
+	require.NoError(t, err)
+	require.True(t, manyRes.IsError)
+	require.Contains(t, toolText(manyRes), "(+2 more)")
 }
 
 func TestRunInspections_SeverityFilter(t *testing.T) {

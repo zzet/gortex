@@ -5,6 +5,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -87,18 +88,30 @@ func TestAnalyzeCoverageGaps_BandFilter(t *testing.T) {
 	}
 }
 
-func TestAnalyzeCoverageGaps_MaxPctZeroIsHonored(t *testing.T) {
+func TestAnalyzeCoverageGaps_MaxPctNotAboveMinPctErrors(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	addCoveredNode(srv.graph, "f.go::A", "f.go", 0, 10, 0)
 	addCoveredNode(srv.graph, "f.go::B", "f.go", 50, 4, 2)
 
-	out := callAnalyzeCoverageGaps(t, srv, map[string]any{"max_pct": 0.0})
-	rows, _ := out["gaps"].([]any)
-	if len(rows) != 0 {
-		t.Errorf("expected 0 gaps with max_pct=0, got %d", len(rows))
-	}
-	if got, _ := out["max_pct"].(float64); got != 0 {
-		t.Errorf("expected max_pct echo 0, got %v", out["max_pct"])
+	for _, args := range []map[string]any{
+		{"kind": "coverage_gaps", "max_pct": 0.0},
+		{"kind": "coverage_gaps", "min_pct": 50.0, "max_pct": 50.0},
+		{"kind": "coverage_gaps", "min_pct": 60.0, "max_pct": 20.0},
+	} {
+		req := mcplib.CallToolRequest{}
+		req.Params.Name = "analyze"
+		req.Params.Arguments = args
+		res, err := srv.handleAnalyze(context.Background(), req)
+		if err != nil {
+			t.Fatalf("handleAnalyze(%v): %v", args, err)
+		}
+		if !res.IsError {
+			t.Fatalf("expected error for %v, got %+v", args, res.Content)
+		}
+		msg := res.Content[0].(mcplib.TextContent).Text
+		if !strings.Contains(msg, "exclusive") {
+			t.Errorf("error for %v should explain exclusive upper bound, got %q", args, msg)
+		}
 	}
 }
 
