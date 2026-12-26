@@ -145,17 +145,18 @@ func (p *Provider) runIndexerContext(ctx context.Context, repoRoot string) (stri
 	outputPath := filepath.Join(tmpDir, "index.scip")
 
 	// Some indexers ignore --output and drop index.scip/dump.scip in the
-	// repository root instead. Only a fallback created by this run may be
-	// taken as its output: one that predates the run is the user's file and
-	// must be left alone, so record which fallback paths already exist now.
+	// repository root instead. Only a fallback this run produced may be
+	// taken as its output: one that predates the run is the user's file, so
+	// record its FileInfo now to tell an untouched file from one the
+	// indexer rewrote in place.
 	alternatives := []string{
 		filepath.Join(repoRoot, "index.scip"),
 		filepath.Join(repoRoot, "dump.scip"),
 	}
-	preExisting := make(map[string]bool, len(alternatives))
+	before := make(map[string]os.FileInfo, len(alternatives))
 	for _, alt := range alternatives {
-		if _, err := os.Stat(alt); err == nil {
-			preExisting[alt] = true
+		if info, err := os.Stat(alt); err == nil {
+			before[alt] = info
 		}
 	}
 
@@ -192,13 +193,19 @@ func (p *Provider) runIndexerContext(ctx context.Context, repoRoot string) (stri
 	}
 
 	// The indexer used a different output convention: copy a fallback this
-	// run created into the temp dir. The original is removed only after the
-	// copy succeeds, so a failed copy never loses the index.
+	// run produced into the temp dir. A fallback is this run's output when
+	// it appeared now, or when it predates the run but the indexer rewrote
+	// it in place — such a tool may keep the same file, so identity alone
+	// cannot tell, and size or mtime must differ too. An untouched
+	// pre-existing file is the user's and stays ignored.
 	for _, alt := range alternatives {
-		if preExisting[alt] {
+		after, err := os.Stat(alt)
+		if err != nil {
 			continue
 		}
-		if _, err := os.Stat(alt); err != nil {
+		beforeInfo, existed := before[alt]
+		if existed && os.SameFile(beforeInfo, after) &&
+			after.Size() == beforeInfo.Size() && after.ModTime().Equal(beforeInfo.ModTime()) {
 			continue
 		}
 		data, err := os.ReadFile(alt)
@@ -210,9 +217,24 @@ func (p *Provider) runIndexerContext(ctx context.Context, repoRoot string) (stri
 			_ = os.RemoveAll(tmpDir)
 			return "", fmt.Errorf("copy scip fallback output %s to %s: %w", alt, outputPath, err)
 		}
+		if existed {
+			// The file was the user's before the run and the indexer
+			// rewrote it: the copy is taken, the file itself is left
+			// in place.
+			return outputPath, nil
+		}
+		// The original is removed only after the copy succeeds, so a
+		// failed copy never loses the index. A failed removal leaves a
+		// valid index in hand, so it warns instead of failing the run.
 		if err := os.Remove(alt); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return "", fmt.Errorf("remove scip fallback output %s after copying it: %w", alt, err)
+			if p.logger != nil {
+				p.logger.Warn("scip: copied fallback output but could not remove the original; continuing with the copy",
+					zap.String("path", alt),
+					zap.String("output", outputPath),
+					zap.Error(err),
+				)
+			}
+			return outputPath, nil
 		}
 		return outputPath, nil
 	}
