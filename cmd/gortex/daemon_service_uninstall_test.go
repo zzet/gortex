@@ -83,9 +83,11 @@ func TestUninstallSystemd(t *testing.T) {
 		"not installed, no user session":  {results: map[string]error{"disable": refused, "daemon-reload": refused}, stateErr: refused},
 		"no systemd":                      {installed: true, results: map[string]error{"disable": exec.ErrNotFound, "daemon-reload": exec.ErrNotFound}, stateErr: errNoSystemd},
 		"still running":                   {installed: true, results: map[string]error{"disable": refused}, state: "active", want: "still active"},
+		"still starting":                  {installed: true, results: map[string]error{"disable": refused}, state: "activating", want: "still activating"},
+		"still stopping":                  {installed: true, state: "deactivating", want: "still deactivating"},
 		"still running without unit file": {results: map[string]error{"disable": refused}, state: "active", want: "still active"},
 		"systemd cannot be asked":         {installed: true, results: map[string]error{"disable": refused}, stateErr: refused, want: "systemd did not say"},
-		"disable refused":                 {installed: true, results: map[string]error{"disable": refused}, state: "inactive", want: "systemctl disable: exit status 1"},
+		"disable refused":                 {installed: true, results: map[string]error{"disable": refused}, state: "inactive", want: "run this again as the user who installed the service"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := serviceFileInTempHome(t, systemdUnitPath, tc.installed)
@@ -93,6 +95,12 @@ func TestUninstallSystemd(t *testing.T) {
 			err := uninstallSystemd(&out, fakeRunner(tc.results), func() (string, error) { return tc.state, tc.stateErr })
 			requireUninstall(t, err, &out, tc.want)
 			requireServiceFile(t, path, tc.installed && tc.want != "")
+			if tc.want != "" {
+				out.Reset()
+				err := uninstallSystemd(&out, fakeRunner(nil), func() (string, error) { return "inactive", nil })
+				requireUninstall(t, err, &out, "")
+				requireServiceFile(t, path, false)
+			}
 		})
 	}
 }
@@ -116,17 +124,22 @@ func TestUninstallLaunchd(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := serviceFileInTempHome(t, launchdPlistPath, tc.installed)
-			f := tc.launchd
-			launchd := launchdReload{uid: 501, run: f.run, probe: f.probe, pause: func() bool {
-				f.pauses++
-				return f.pauses < pausesAllowed
-			}}
+			uninstall := func(out *bytes.Buffer, f *fakeLaunchd) error {
+				return uninstallLaunchd(out, fakeRunner(nil), launchdReload{uid: 501, run: f.run, probe: f.probe, pause: func() bool {
+					f.pauses++
+					return f.pauses < pausesAllowed
+				}})
+			}
 			var out bytes.Buffer
-			requireUninstall(t, uninstallLaunchd(&out, fakeRunner(nil), launchd), &out, tc.want)
+			requireUninstall(t, uninstall(&out, tc.launchd), &out, tc.want)
 			requireServiceFile(t, path, tc.installed && tc.want != "")
 			if tc.want == "" {
-				require.Empty(t, f.loaded)
+				require.Empty(t, tc.launchd.loaded)
+				return
 			}
+			out.Reset()
+			requireUninstall(t, uninstall(&out, &fakeLaunchd{}), &out, "")
+			requireServiceFile(t, path, false)
 		})
 	}
 }
