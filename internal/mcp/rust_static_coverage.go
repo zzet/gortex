@@ -126,10 +126,15 @@ func rustTestRoots(ctx context.Context, reader graph.Reader, nodes []*graph.Node
 // (`let s = S::new(); s.run()`) bind through the receiver rather than a
 // path, and qualify only on typed/selector provenance the resolver or
 // extractor actually stamped: a receiver_type, a self/Self rust_recv, a
-// typed chain result (receiver_results), or a receiver rust_resolution
-// reason. Confidence alone is not proof: the lone-method lift stamps
-// ast_inferred at 0.7 for any unique reachable name, receiver or not,
-// so an inferred edge carrying none of the above never qualifies.
+// typed chain result (receiver_results), a receiver rust_resolution
+// reason, or the parser's recorded selector form (recorded_on_object:
+// the target was parsed as `*.name`, a call on an object — the shape
+// `let s = S::new(); s.run()` keeps when the constructor returns the
+// explicit type name and no receiver_type is stamped). Confidence or a
+// macro origin alone is not proof: the lone-method lift stamps
+// ast_inferred at 0.7 for any unique reachable name, and via_macro
+// merely labels a macro-scan recovery, so an inferred edge carrying
+// none of the above never qualifies.
 func rustCoverageCall(e *graph.Edge) bool {
 	if e == nil || e.Kind != graph.EdgeCalls || e.IsSpeculative() {
 		return false
@@ -154,6 +159,9 @@ func rustCoverageCall(e *graph.Edge) bool {
 		return true
 	}
 	if _, ok := e.Meta[graph.MetaReceiverResults]; ok {
+		return true
+	}
+	if graph.RecordedOnObject(e) {
 		return true
 	}
 	switch reason, _ := e.Meta["rust_resolution"].(string); reason {

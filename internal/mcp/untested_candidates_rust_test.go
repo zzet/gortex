@@ -40,6 +40,8 @@ func TestRustStaticCoverageCreditsOnlyRunnableTestCalls(t *testing.T) {
 		inferredFn  = "support/src/lib.rs::inferred_fn"
 		foreignFn   = "support/src/lib.rs::foreign_fn"
 		receiverFn  = "support/src/lib.rs::receiver_fn"
+		explicitFn  = "support/src/lib.rs::explicit_fn"
+		macroFn     = "support/src/lib.rs::macro_fn"
 		lowConfFn   = "support/src/lib.rs::lowconf_fn"
 		propFn      = "support/src/lib.rs::proptest_fn"
 		propTest    = "support/src/lib.rs::props"
@@ -52,6 +54,8 @@ func TestRustStaticCoverageCreditsOnlyRunnableTestCalls(t *testing.T) {
 		guessedID = "checks/tests/policy.rs::guessed_case"
 		inferID   = "checks/tests/policy.rs::inferred_case"
 		recvID    = "checks/tests/policy.rs::receiver_case"
+		explID    = "checks/tests/policy.rs::explicit_case"
+		macroID   = "checks/tests/policy.rs::macro_case"
 		lowID     = "checks/tests/policy.rs::lowconf_case"
 
 		foreignTest   = "foreign/tests/foreign.rs::foreign_test"
@@ -79,6 +83,8 @@ func TestRustStaticCoverageCreditsOnlyRunnableTestCalls(t *testing.T) {
 		rust(inferredFn, "support/src/lib.rs", "support"),
 		rust(foreignFn, "support/src/lib.rs", "support"),
 		rust(receiverFn, "support/src/lib.rs", "support"),
+		rust(explicitFn, "support/src/lib.rs", "support"),
+		rust(macroFn, "support/src/lib.rs", "support"),
 		rust(lowConfFn, "support/src/lib.rs", "support"),
 		rust(propFn, "support/src/lib.rs", "support"),
 		rust(propTest, "support/src/lib.rs", "support"),
@@ -93,6 +99,8 @@ func TestRustStaticCoverageCreditsOnlyRunnableTestCalls(t *testing.T) {
 		testStamped(rust(guessedID, "checks/tests/policy.rs", "checks")),
 		testStamped(rust(inferID, "checks/tests/policy.rs", "checks")),
 		testStamped(rust(recvID, "checks/tests/policy.rs", "checks")),
+		testStamped(rust(explID, "checks/tests/policy.rs", "checks")),
+		testStamped(rust(macroID, "checks/tests/policy.rs", "checks")),
 		testStamped(rust(lowID, "checks/tests/policy.rs", "checks")),
 		testStamped(rust(setupID, "checks/tests/fixtures.rs", "checks")),
 		testStamped(rust(fixtureID, "checks/tests/fixtures.rs", "checks")),
@@ -122,6 +130,15 @@ func TestRustStaticCoverageCreditsOnlyRunnableTestCalls(t *testing.T) {
 		// no rust_path, qualifying on the extractor's receiver_type stamp
 		// (its 0.7 confidence is incidental — see the plain case below).
 		{From: recvID, To: receiverFn, Kind: graph.EdgeCalls, Origin: graph.OriginASTInferred, Confidence: 0.7, Meta: map[string]any{"receiver_type": "Policy"}},
+		{From: explID, To: "annotation::rust::test", Kind: graph.EdgeAnnotated},
+		// `let s = S::new(); s.run()` with `new() -> S`: no receiver_type,
+		// only the parser's recorded selector form (plus the incidental
+		// assert! macro origin). The selector form is the proof.
+		{From: explID, To: explicitFn, Kind: graph.EdgeCalls, Origin: graph.OriginASTInferred, Confidence: 0.7, Meta: map[string]any{"recorded_on_object": true, "via_macro": "assert"}},
+		{From: macroID, To: "annotation::rust::test", Kind: graph.EdgeAnnotated},
+		// via_macro alone labels a macro-scan recovery, not a receiver:
+		// it stamps bare-name calls inside macros too, so it proves nothing.
+		{From: macroID, To: macroFn, Kind: graph.EdgeCalls, Origin: graph.OriginASTInferred, Confidence: 0.7, Meta: map[string]any{"via_macro": "assert"}},
 		{From: lowID, To: "annotation::rust::test", Kind: graph.EdgeAnnotated},
 		// Plain ast_inferred at the lone-method lift confidence (0.7) with
 		// no receiver/path provenance is still a unique-name guess.
@@ -144,16 +161,16 @@ func TestRustStaticCoverageCreditsOnlyRunnableTestCalls(t *testing.T) {
 	for _, id := range []string{directTest, sqlxTest, propTest, checksID, setupID, fixtureID, goTest} {
 		require.False(t, candidateIDs[id], "%s is test code, not a candidate", id)
 	}
-	for _, id := range []string{directFn, policyCheck, viaHelper, isolatedFn, referenceFn, speculFn, guessedFn, inferredFn, foreignFn, foreignHelper, receiverFn, lowConfFn, propFn, goCovered} {
+	for _, id := range []string{directFn, policyCheck, viaHelper, isolatedFn, referenceFn, speculFn, guessedFn, inferredFn, foreignFn, foreignHelper, receiverFn, explicitFn, macroFn, lowConfFn, propFn, goCovered} {
 		require.True(t, candidateIDs[id], "%s should be a candidate", id)
 	}
 
 	covered, fanIn, err := candidateTestCoverage(t.Context(), reader, candidates)
 	require.NoError(t, err)
-	for _, id := range []string{directFn, policyCheck, viaHelper, inferredFn, foreignFn, setupID, receiverFn, propFn, goCovered} {
+	for _, id := range []string{directFn, policyCheck, viaHelper, inferredFn, foreignFn, setupID, receiverFn, explicitFn, propFn, goCovered} {
 		require.True(t, covered[id], "%s is reached from a runnable test", id)
 	}
-	for _, id := range []string{isolatedFn, referenceFn, speculFn, guessedFn, lowConfFn} {
+	for _, id := range []string{isolatedFn, referenceFn, speculFn, guessedFn, lowConfFn, macroFn} {
 		require.False(t, covered[id], "%s has no qualifying test call", id)
 	}
 	require.Equal(t, 1, fanIn[directFn])
@@ -167,6 +184,8 @@ func TestRustStaticCoverageCreditsOnlyRunnableTestCalls(t *testing.T) {
 	require.Equal(t, 1, fanIn[receiverFn], "receiver-resolved inferred call counts as coverage fan-in")
 	require.Equal(t, 1, fanIn[propFn])
 	require.Zero(t, fanIn[lowConfFn], "plain inferred at 0.7 without receiver provenance is not coverage fan-in")
+	require.Equal(t, 1, fanIn[explicitFn], "recorded selector form is receiver provenance")
+	require.Zero(t, fanIn[macroFn], "via_macro alone is not receiver provenance")
 
 	// The whole-corpus oracle agrees with the closure walk, Rust included.
 	wantCovered := reachableFromTests(reader)
@@ -190,6 +209,11 @@ impl Policy {
     pub fn check(&self) -> bool { true }
     pub fn unused_method(&self) -> bool { false }
 }
+pub struct S;
+impl S {
+    pub fn new() -> S { S }
+    pub fn run(&self) -> bool { true }
+}
 pub fn direct_fn() -> bool { true }
 pub fn helper_fn() -> bool { true }
 pub fn isolated_fn() -> bool { true }
@@ -202,6 +226,8 @@ mod tests {
     fn fixture() -> bool { isolated_fn() }
     #[test]
     fn direct() { assert!(direct_fn()); let policy = Policy::new(); assert!(policy.check()); }
+    #[test]
+    fn receiver_explicit() { let s = S::new(); assert!(s.run()); }
     #[test]
     fn via_helper() { assert!(helper()); }
     #[sqlx::test]
@@ -234,6 +260,7 @@ mod tests {
 		require.True(t, found, "index must resolve an edge from %q to a %q callee", fromPart, toSuffix)
 	}
 	requireQualifyingEdge("::direct", "Policy.check")
+	requireQualifyingEdge("::receiver_explicit", "S.run")
 	requireQualifyingEdge("fixture_entry", "::isolated_fn")
 	srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
 
@@ -250,7 +277,7 @@ mod tests {
 	for _, e := range resp.Untested {
 		flagged[e.Name] = true
 	}
-	for _, name := range []string{"direct_fn", "helper_fn", "sqlx_fn", "check", "helper"} {
+	for _, name := range []string{"direct_fn", "helper_fn", "sqlx_fn", "check", "helper", "run"} {
 		assert.False(t, flagged[name], "%s is reached from a Rust test", name)
 	}
 	for _, name := range []string{"unused_method", "isolated_fn", "fixture"} {
