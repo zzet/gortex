@@ -253,3 +253,76 @@ func replace() error { return syscall.Exec("/bin/ls", nil, nil) }
 		})
 	}
 }
+
+// A function that both reads and writes the same field must keep both kinds
+// of access on its single accesses_field edge (same-line read-modify-write
+// like s.n = s.n + 1), regardless of input order.
+func TestSynthesizeCapabilityEdges_FieldReadAndWrite(t *testing.T) {
+	for _, writeFirst := range []bool{false, true} {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "svc.go::F", Kind: graph.KindFunction, Name: "F", FilePath: "svc.go"})
+		g.AddNode(&graph.Node{ID: "svc.go::F.n", Kind: graph.KindField, Name: "n", FilePath: "svc.go"})
+		read := &graph.Edge{From: "svc.go::F", To: "svc.go::F.n", Kind: graph.EdgeReads, FilePath: "svc.go", Line: 5}
+		write := &graph.Edge{From: "svc.go::F", To: "svc.go::F.n", Kind: graph.EdgeWrites, FilePath: "svc.go", Line: 5}
+		if writeFirst {
+			g.AddEdge(write)
+			g.AddEdge(read)
+		} else {
+			g.AddEdge(read)
+			g.AddEdge(write)
+		}
+
+		_, _, fa := synthesizeCapabilityEdges(g)
+		require.Equal(t, 1, fa)
+		var access *graph.Edge
+		for _, e := range g.AllEdges() {
+			if e.Kind == graph.EdgeAccessesField {
+				require.Nil(t, access, "only one accesses_field edge per function and field")
+				access = e
+			}
+		}
+		require.NotNil(t, access)
+		accessValue, _ := access.Meta["access"].(string)
+		require.Contains(t, accessValue, "read", "access=%v, want read recorded", access.Meta["access"])
+		require.Contains(t, accessValue, "write", "access=%v, want write recorded", access.Meta["access"])
+	}
+}
+
+// Per-save scoped derivation must merge read+write identically to the full pass
+// (preserving the read representative's file/line) and return to "read" when a
+// subsequent save removes the write.
+func TestSynthesizeCapabilityEdgesScoped_FieldReadWriteAndDropWrite(t *testing.T) {
+	g := graph.New()
+	fn := &graph.Node{ID: "svc.go::F", Kind: graph.KindFunction, Name: "F", FilePath: "svc.go"}
+	field := &graph.Node{ID: "svc.go::F.n", Kind: graph.KindField, Name: "n", FilePath: "svc.go"}
+	g.AddNode(fn)
+	g.AddNode(field)
+	g.AddEdge(&graph.Edge{From: fn.ID, To: field.ID, Kind: graph.EdgeWrites, FilePath: "svc.go", Line: 9})
+	g.AddEdge(&graph.Edge{From: fn.ID, To: field.ID, Kind: graph.EdgeReads, FilePath: "svc.go", Line: 5})
+
+	synthesizeCapabilityEdgesScoped(g, nil, "svc.go")
+	var access *graph.Edge
+	for _, e := range g.AllEdges() {
+		if e.Kind == graph.EdgeAccessesField {
+			require.Nil(t, access, "only one accesses_field edge per function and field")
+			access = e
+		}
+	}
+	require.NotNil(t, access)
+	require.Equal(t, "svc.go", access.FilePath)
+	require.Equal(t, 5, access.Line)
+	require.Equal(t, "read,write", access.Meta["access"])
+
+	// Subsequent save drops the write edge; scoped re-derivation must downgrade back to "read".
+	require.True(t, g.RemoveEdge(fn.ID, field.ID, graph.EdgeWrites))
+	synthesizeCapabilityEdgesScoped(g, nil, "svc.go")
+	access = nil
+	for _, e := range g.AllEdges() {
+		if e.Kind == graph.EdgeAccessesField {
+			require.Nil(t, access, "only one accesses_field edge per function and field")
+			access = e
+		}
+	}
+	require.NotNil(t, access)
+	require.Equal(t, "read", access.Meta["access"])
+}
