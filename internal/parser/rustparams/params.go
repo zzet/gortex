@@ -205,24 +205,31 @@ func Parse(signature string, foreign bool) (Shape, bool) {
 	return ParseWithImports(signature, foreign, nil)
 }
 
-// ParseWithImports expands explicit use bindings in comparison keys only.
-// imports maps each unambiguous local name to its Rust source path.
-func ParseWithImports(signature string, foreign bool, imports map[string]string) (Shape, bool) {
+// parseRustDeclaration finds the single function declaration in a stored
+// signature spelling ("fn f(x: u8) -> T"). It returns the declaration
+// node over src (valid until close is called) and the import map with
+// the declaration's own type parameters unshadowed. Comments anywhere
+// are accepted; anything beyond the one declaration (other than the
+// terminator appended here) is rejected.
+func parseRustDeclaration(signature string, imports map[string]string) (*sitter.Node, []byte, map[string]string, func(), bool) {
 	sig := strings.TrimSpace(signature)
 	if sig == "" {
-		return Shape{}, false
+		return nil, nil, nil, nil, false
 	}
 	// The index stores declarations without a body or semicolon. Terminate
 	// them as function_signature_items. A newline ends any trailing // comment.
 	src := append([]byte(sig), '\n', ';')
 	tree, err := parser.ParseFile(src, rust.GetLanguage())
 	if err != nil {
-		return Shape{}, false
+		return nil, nil, nil, nil, false
 	}
-	defer tree.Close()
+	fail := func() (*sitter.Node, []byte, map[string]string, func(), bool) {
+		tree.Close()
+		return nil, nil, nil, nil, false
+	}
 	root := tree.RootNode()
 	if root.HasError() {
-		return Shape{}, false
+		return fail()
 	}
 	var fn *sitter.Node
 	for item := range root.NamedChildren() {
@@ -230,29 +237,42 @@ func ParseWithImports(signature string, foreign bool, imports map[string]string)
 		case "line_comment", "block_comment":
 		case "attribute_item":
 			if fn != nil {
-				return Shape{}, false
+				return fail()
 			}
 		case "empty_statement":
 			// If the input already contained a body or terminator, only
 			// the semicolon we appended may follow the declaration.
 			if int(item.StartByte()) != len(src)-1 {
-				return Shape{}, false
+				return fail()
 			}
 		case "function_item", "function_signature_item":
 			if fn != nil {
-				return Shape{}, false
+				return fail()
 			}
 			fn = item
 		default:
-			return Shape{}, false
+			return fail()
 		}
 	}
 	if fn == nil {
-		return Shape{}, false
+		return fail()
 	}
 	if len(imports) != 0 {
 		imports = unshadowedImports(imports, fn.ChildByFieldName("type_parameters"), src)
 	}
+	return fn, src, imports, func() { tree.Close() }, true
+}
+
+// ParseWithImports expands explicit use bindings in comparison keys only.
+// imports maps each unambiguous local name to its Rust source path.
+func ParseWithImports(signature string, foreign bool, imports map[string]string) (Shape, bool) {
+	fn, src, effective, closeTree, ok := parseRustDeclaration(signature, imports)
+	if !ok {
+		return Shape{}, false
+	}
+	defer closeTree()
+	imports = effective
+	sig := strings.TrimSpace(signature)
 	var lifetimes inputLifetimes
 	hasLifetimes := strings.Contains(sig, "'")
 	if hasLifetimes {

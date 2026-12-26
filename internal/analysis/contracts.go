@@ -282,6 +282,7 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 			if node.Kind == graph.KindMethod {
 				result.checkRustTrait(g, node, &oldSig, &newSig, cache)
 			}
+			result.checkRustReturnProjections(g, node, stored, change.NewSignature, imports)
 			// Reverse edges cannot prove all Cargo targets and receiver dispatches
 			// were resolved. The seed itself is not a checked caller.
 			if !oldSig.sameArity(&newSig) {

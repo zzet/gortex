@@ -129,6 +129,10 @@ func (e *RustExtractor) Extensions() []string { return []string{".rs"} }
 // --- Deferred match buffers ----------------------------------------
 
 type rustDeferredCall struct {
+	// Join stored uses to this expression, even for calls sharing a line.
+	callSpan   rustSpanKey
+	projection rustCallProjection
+
 	name          string
 	receiver      string // selector receiver text (empty for plain/path calls)
 	receiverChain string // qualified factory followed by method names, from the AST
@@ -328,6 +332,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["callm.expr"] != nil:
 			expr := m.Captures["callm.expr"]
 			calls = append(calls, rustDeferredCall{
+				callSpan:      rustSpanOf(expr.Node),
 				name:          m.Captures["callm.method"].Text,
 				receiver:      m.Captures["callm.receiver"].Text,
 				receiverChain: rustScopedCallChain(m.Captures["callm.receiver"].Node, src),
@@ -340,6 +345,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["callp.expr"] != nil:
 			expr := m.Captures["callp.expr"]
 			c := rustDeferredCall{
+				callSpan:    rustSpanOf(expr.Node),
 				name:        m.Captures["callp.name"].Text,
 				line:        expr.StartLine + 1,
 				returnUsage: classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
@@ -361,6 +367,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			expr := m.Captures["call.expr"]
 			name := m.Captures["call.name"].Text
 			calls = append(calls, rustDeferredCall{
+				callSpan:     rustSpanOf(expr.Node),
 				name:         name,
 				localBinding: rustCallHasLocalBinding(expr.Node, name, src),
 				isBareCall:   true,
@@ -371,6 +378,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["callgm.expr"] != nil:
 			expr := m.Captures["callgm.expr"]
 			calls = append(calls, rustDeferredCall{
+				callSpan:      rustSpanOf(expr.Node),
 				name:          m.Captures["callgm.method"].Text,
 				receiver:      m.Captures["callgm.receiver"].Text,
 				receiverChain: rustScopedCallChain(m.Captures["callgm.receiver"].Node, src),
@@ -383,6 +391,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["callgp.expr"] != nil:
 			expr := m.Captures["callgp.expr"]
 			c := rustDeferredCall{
+				callSpan:    rustSpanOf(expr.Node),
 				name:        m.Captures["callgp.name"].Text,
 				line:        expr.StartLine + 1,
 				returnUsage: classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
@@ -397,6 +406,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["callg.expr"] != nil:
 			expr := m.Captures["callg.expr"]
 			calls = append(calls, rustDeferredCall{
+				callSpan:    rustSpanOf(expr.Node),
 				name:        m.Captures["callg.name"].Text,
 				line:        expr.StartLine + 1,
 				returnUsage: classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
@@ -480,6 +490,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	}
 
 	assertedArc := emitRustAssertedFields(root, funcRanges, filePath, src, result)
+	applyRustProjections(calls, root, src)
 	parentGlobNames, parentGlob := rustParentGlobImports(root, src)
 	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
@@ -531,6 +542,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			}
 			stampReturnUsage(edge, c.returnUsage)
 			stampRustMacroOrigin(edge, c)
+			stampRustCallProjection(edge, c.projection)
 			result.Edges = append(result.Edges, edge)
 			continue
 		}
@@ -558,6 +570,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		}
 		stampReturnUsage(edge, c.returnUsage)
 		stampRustMacroOrigin(edge, c)
+		stampRustCallProjection(edge, c.projection)
 		result.Edges = append(result.Edges, edge)
 	}
 
