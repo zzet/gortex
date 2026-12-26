@@ -586,10 +586,9 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 // change set. The hook is advisory: an unavailable daemon or an edit touching
 // no indexed symbol yields no output and never changes the completed mutation.
 //
-// Threaded with the same sessionScope as the Stop briefing so the two share one
-// attribution path. Note that Codex's PreToolUse payload carries no session_id,
-// so nothing is ever recorded for it and it always resolves to the labeled
-// whole-tree fallback — this does not give Codex attribution coverage.
+// Codex supplies session_id on both hooks, so this and Stop can attribute
+// patch targets and single-file edits alongside verified batches. Hosts that
+// omit it get the explicitly labeled whole-tree fallback.
 func buildMutationBriefing(port int, scope sessionScope) string {
 	changes, answered := detectChangeSet(port)
 	if answered && changes == nil {

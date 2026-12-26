@@ -17,6 +17,10 @@ func codexBatchFixture(t *testing.T) (map[string]any, map[string]any) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Stop the project-config walk here even when TMPDIR is under a user's home.
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv(hookSessionDirEnvVar, t.TempDir())
 	t.Setenv("GORTEX_HOOK_LOG", filepath.Join(t.TempDir(), "hooks.jsonl"))
 	t.Setenv("CODEX_HOME", t.TempDir())
@@ -60,6 +64,78 @@ func codexBatchHook(t *testing.T, event map[string]any, mode CodexMode) string {
 	t.Helper()
 	data := codexLocalizationPayload(t, event)
 	return captureStdout(t, func() { runCodex(data, 0, mode) })
+}
+
+func TestCodexBatchAndNativeMutationFollowUp(t *testing.T) {
+	event, proof := codexBatchFixture(t)
+	event["tool_input"].(map[string]any)["commit_evidence"] = "v2"
+	codexBatchHook(t, event, CodexModeEnrich)
+	event["hook_event_name"] = "PostToolUse"
+	event["tool_response"] = map[string]any{"content": []any{}, "_meta": map[string]any{"gortex/commit_evidence": proof}}
+	codexBatchHook(t, event, CodexModeEnrich)
+
+	root := event["cwd"].(string)
+	delete(event, "tool_response")
+	event["hook_event_name"] = "PreToolUse"
+	event["tool_use_id"] = "single"
+	event["tool_input"] = map[string]any{
+		"operation": "file", "target": map[string]any{"file": filepath.Join(root, "single.go")},
+		"match": "old", "replacement": "new",
+	}
+	codexBatchHook(t, event, CodexModeEnrich)
+	event["tool_name"] = "apply_patch"
+	event["tool_use_id"] = "patch"
+	event["cwd"] = filepath.Join(root, "pkg")
+	event["tool_input"] = map[string]any{"command": "*** Begin Patch\n*** Update File: native.go\n@@\n-old\n+new\n*** End Patch\n"}
+	codexBatchHook(t, event, CodexModeEnrich)
+
+	// Only the patch touched an indexed symbol. Missing it would silence the
+	// entire follow-up once a verified batch switches on session attribution.
+	changed := codexLocalizationPayload(t, map[string]any{
+		"repo_root": root, "changed_files": []string{"file.txt", "single.go", "pkg/native.go"},
+		"changed_symbols": []any{map[string]any{"id": "pkg/native.go::Patched"}},
+	})
+	srv := newFakeServer(map[string]string{
+		"detect_changes": string(changed), "get_test_targets": "pkg/native_test.go::TestPatched",
+		"check_guards": "no guard rule violations", "contracts": "matched: 0 pairs",
+	})
+	defer srv.Close()
+	event["hook_event_name"] = "PostToolUse"
+	event["tool_response"] = "Done!"
+	payload := codexLocalizationPayload(t, event)
+	out := captureStdout(t, func() { runCodex(payload, portFromURL(t, srv.URL)) })
+	for _, want := range []string{"mutation follow-up", "1 symbol(s) across 3 file(s)", "pkg/native.go::Patched", "TestPatched"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in mixed-session follow-up: %s", want, out)
+		}
+	}
+}
+
+func TestCodexNativeWriteHeadersAndPreviews(t *testing.T) {
+	event, _ := codexBatchFixture(t)
+	root := event["cwd"].(string)
+	event["tool_name"] = "gortex__edit_file"
+	event["tool_input"] = map[string]any{"path": "preview.go", "dry_run": true}
+	codexBatchHook(t, event, CodexModeEnrich)
+	event["tool_input"] = map[string]any{"path": "single.go"}
+	codexBatchHook(t, event, CodexModeEnrich)
+	event["tool_name"] = "apply_patch"
+	event["tool_input"] = map[string]any{"command": strings.Join([]string{
+		"*** Begin Patch", "*** Add File: a b.go", "+*** Update File: not-a-target.go",
+		"*** Update File: old.go", "*** Move to: new.go", "@@", "-removed", "+added",
+		"*** Delete File: gone.go", "*** End Patch",
+	}, "\r\n")}
+	codexBatchHook(t, event, CodexModeEnrich)
+	st := loadSessionState("codex-session")
+	want := []string{"single.go", filepath.Join(root, "a b.go"), filepath.Join(root, "old.go"), filepath.Join(root, "new.go"), filepath.Join(root, "gone.go")}
+	if len(st.WrittenPaths) != len(want) {
+		t.Fatalf("unexpected patch targets: %v", st.WrittenPaths)
+	}
+	for _, path := range want {
+		if main, sub := st.writersOf(path); main || !sub {
+			t.Fatalf("missing subagent credit for %q: %+v", path, st)
+		}
+	}
 }
 
 func TestCodexBatchAttribution(t *testing.T) {
