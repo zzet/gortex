@@ -216,6 +216,7 @@ func (e *Engine) viewTextCandidatesContextErr(
 	}
 	raw := make([][]search.SearchResult, len(e.viewLayers)+1)
 	exhausted := make([]bool, len(raw))
+	fullText := make([]bool, len(raw))
 	raw[0] = base
 	exhausted[0] = refillBase == nil || len(base) < fetch
 	for i, layer := range e.viewLayers {
@@ -269,6 +270,65 @@ func (e *Engine) viewTextCandidatesContextErr(
 		}
 	}
 
+	// viewSourceBackend is the backend that answered source i: the indexed
+	// corpus's own backend for source 0, each generation's handle above it.
+	viewSourceBackend := func(source int) search.Backend {
+		if source == 0 {
+			if e.viewExcludesBase {
+				return nil
+			}
+			return e.getSearch()
+		}
+		return e.viewLayers[source-1].Search
+	}
+
+	// fallThrough re-reads a corpus that answered with the exact-name tier but
+	// whose exact hits a generation above it masks. A fresh index of the
+	// composed tree has no symbol of that name, so it falls through to the
+	// full-text tier; the short circuit here never read those fuzzy hits, and
+	// without this the view would lose them. It runs only under exactTier,
+	// which is off during an edit (pending changes / repository-scoped reads)
+	// and when an editor buffer sits above the view.
+	fallThrough := func(fetch int) error {
+		if !exactTier {
+			return nil
+		}
+		hasExact := false
+		for i := range raw {
+			if !fullText[i] && exactNameAnswer(raw[i]) {
+				hasExact = true
+				break
+			}
+		}
+		if !hasExact {
+			return nil
+		}
+		composed := append([][]search.SearchResult(nil), raw...)
+		e.composeViewSources(composed)
+		for i := range composed {
+			if len(composed[i]) > 0 && exactNameAnswer(raw[i]) {
+				return nil // the exact-name tier still answers for the view
+			}
+		}
+		for i := range raw {
+			if fullText[i] || !exactNameAnswer(raw[i]) {
+				continue
+			}
+			// Mark before the read so an unsupported backend is not retried.
+			fullText[i] = true
+			results, handled, err := requestFullTextTierErr(ctx, viewSourceBackend(i), query, nil, fetch)
+			if err != nil {
+				return err
+			}
+			if !handled {
+				continue
+			}
+			raw[i] = results
+			exhausted[i] = len(raw[i]) < fetch
+		}
+		return nil
+	}
+
 	// complete reports that merged already holds the view's whole answer
 	// within limit, so no source needs a deeper read.
 	compose := func() (sources [][]search.SearchResult, merged []search.SearchResult, complete bool) {
@@ -300,6 +360,9 @@ func (e *Engine) viewTextCandidatesContextErr(
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if err := fallThrough(fetch); err != nil {
+			return nil, err
+		}
 		sources, merged, complete := compose()
 		if complete {
 			return finish(sources, merged), nil
@@ -317,9 +380,21 @@ func (e *Engine) viewTextCandidatesContextErr(
 			}
 			active = true
 			previous := len(raw[0])
-			raw[0], err = refillBase(nextFetch)
-			if err != nil {
-				return nil, err
+			if fullText[0] {
+				results, handled, err := requestFullTextTierErr(ctx, viewSourceBackend(0), query, nil, nextFetch)
+				if err != nil {
+					return nil, err
+				}
+				if !handled {
+					exhausted[0] = true
+				} else {
+					raw[0] = results
+				}
+			} else {
+				raw[0], err = refillBase(nextFetch)
+				if err != nil {
+					return nil, err
+				}
 			}
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -327,18 +402,50 @@ func (e *Engine) viewTextCandidatesContextErr(
 			if len(raw[0]) > previous {
 				grew = true
 			}
-			exhausted[0] = len(raw[0]) < nextFetch || len(raw[0]) <= previous
+			if !exhausted[0] {
+				exhausted[0] = len(raw[0]) < nextFetch || len(raw[0]) <= previous
+			}
 		}
 
 		pendingLayers := make([]ViewLayerSource, len(e.viewLayers))
 		pending := false
+		pendingFullText := false
 		for i, layer := range e.viewLayers {
 			if exhausted[i+1] || layer.Search == nil {
+				continue
+			}
+			if fullText[i+1] {
+				pendingFullText = true
+				active = true
 				continue
 			}
 			pendingLayers[i] = layer
 			pending = true
 			active = true
+		}
+		if pendingFullText {
+			for i, layer := range e.viewLayers {
+				if exhausted[i+1] || layer.Search == nil || !fullText[i+1] {
+					continue
+				}
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				previous := len(raw[i+1])
+				results, handled, err := requestFullTextTierErr(ctx, layer.Search, query, nil, nextFetch)
+				if err != nil {
+					return nil, err
+				}
+				if !handled {
+					exhausted[i+1] = true
+					continue
+				}
+				raw[i+1] = results
+				if len(raw[i+1]) > previous {
+					grew = true
+				}
+				exhausted[i+1] = len(raw[i+1]) < nextFetch || len(raw[i+1]) <= previous
+			}
 		}
 		if pending {
 			batched, handled, err := requestViewTextBatchErr(ctx, pendingLayers, query, scope.repoAllow, nextFetch)
@@ -611,6 +718,24 @@ func viewMergeComplete(raw [][]search.SearchResult, exhausted []bool, scored []b
 		}
 	}
 	return true
+}
+
+// requestFullTextTierErr asks backend for its full-text symbol tier alone.
+// handled=false means the backend cannot serve it; the caller leaves the
+// source as it was.
+func requestFullTextTierErr(ctx context.Context, backend search.Backend, query string, repoAllow []string, limit int) ([]search.SearchResult, bool, error) {
+	ctx = liveRequestContext(ctx)
+	if ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	if backend == nil {
+		return nil, false, nil
+	}
+	searcher, ok := backend.(search.ContextFullTextSymbolSearchBackend)
+	if !ok {
+		return nil, false, nil
+	}
+	return searcher.SearchFullTextContextErr(ctx, query, repoAllow, limit)
 }
 
 // viewBaseTextRefillContext repeats only the indexed corpus's text lane at a
