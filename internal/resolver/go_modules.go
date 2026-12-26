@@ -189,6 +189,9 @@ func (r *Resolver) goRootPackageByClause(e *graph.Edge, importPath, repo string,
 	if !strings.HasSuffix(e.FilePath, ".go") || r.goModules[repo] != "" || isStdlibLike(importPath) {
 		return nil
 	}
+	if gate.lookup == nil {
+		return nil // nothing can tell which files are in a module
+	}
 	name, root := importPath[strings.LastIndexByte(importPath, '/')+1:], goRootDir(repo)
 	if name == "main" {
 		return nil
@@ -232,14 +235,14 @@ type goRootPath struct{ repo, path string }
 // <sub> is a folder with Go files here. An outside package <path>/<sub> with a
 // folder <sub> here counts too: the two look the same. The caller has built the
 // directory index.
-func (r *Resolver) goRootPathProven(repo, path string, gate goImportCandidateGate) bool {
-	key := goRootPath{repo, path}
+func (r *Resolver) goRootPathProven(repo, importPath string, gate goImportCandidateGate) bool {
+	key := goRootPath{repo, importPath}
 	proven, ok := r.goRootPathProof.Load(key)
 	if !ok {
 		proven, _ = r.goRootPathProof.LoadOrStore(key, sync.OnceValue(func() bool {
 			for _, n := range graph.ReadRepoNodesByKindsWithMetaKey(r.graph, repo, "", []graph.NodeKind{graph.KindImport}, "path") {
 				imported, _ := n.Meta["path"].(string)
-				sub, below := strings.CutPrefix(imported, path+"/")
+				sub, below := strings.CutPrefix(imported, importPath+"/")
 				if !below || n.Language != "go" || !r.goFolderInRepo(repo, sub) {
 					continue
 				}
