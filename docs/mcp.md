@@ -1161,6 +1161,8 @@ Identical concurrent `detect_changes` calls on a repository's primary checkout s
 | `check_guards` | Evaluate project guard rules (`.gortex.yaml`) against changed symbols |
 | `audit_agent_config` | Scan CLAUDE.md / AGENTS.md / `.cursor/rules` / `.github/copilot-instructions.md` / `.windsurf/rules` / `.antigravity/rules` for stale symbol references, dead file paths, and bloat — validated against the live graph. Only files inside the indexed repositories are read; cited paths outside them are listed under `unchecked_paths` instead of being checked for existence |
 
+For a Rust argument count change, `callers_lower_bound: true` means `checked_callers` counts only the callers the graph resolved. If no caller was checked, the result is not clean: review receiver dispatch and Cargo test targets before applying the change.
+
 For Rust, `checked_impls` counts implementing methods tied to the same trait declaration, not types that happen to have a method with the same name. An unresolved trait override is a verification error only when the proposed parameters change. An unambiguous indexed `use` can match a short parameter type to its full path within a file. Across files, a relative import alone proves neither equality nor a mismatch. Identical type tokens conflict only when both files bind the same name to different absolute paths.
 
 ## Code quality

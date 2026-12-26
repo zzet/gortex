@@ -237,6 +237,7 @@ func assemblePRReviewVerify(pre *precomputedPRReviewVerify, kept []analysis.Chan
 			changedRepos[rp] = true
 		}
 		merged.CheckedCallers += res.CheckedCallers
+		merged.CallersLowerBound = merged.CallersLowerBound || res.CallersLowerBound
 		merged.CheckedImpls += res.CheckedImpls
 		merged.ReturnUsage = append(merged.ReturnUsage, res.ReturnUsage...)
 		for _, e := range res.Errors {

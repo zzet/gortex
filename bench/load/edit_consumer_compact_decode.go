@@ -190,7 +190,7 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 			}
 			seen["impact_seed_id:"+id] = true
 			appendRow("impact_seed_ids", id)
-		case operation == "change.detect" && tag == "complete" && len(fields) == 2 && !seen[tag]:
+		case (operation == "change.detect" && tag == "complete" || operation == "change.verify" && tag == "callers_lower_bound") && len(fields) == 2 && !seen[tag]:
 			body[tag] = boolean(fields[1])
 			seen[tag] = true
 		case (operation == "change.detect" && (tag == "risk" || tag == "summary" || tag == "note" || tag == "graph_status" || tag == "detail" || tag == "repo" || tag == "repo_root") || operation == "analyze.dead_code" && tag == "note") && len(fields) == 2 && !seen[tag]:
