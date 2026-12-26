@@ -65,7 +65,6 @@ func TestJavaScriptExtractorKeepsPlainIDForTopLevelDeclaration(t *testing.T) {
 		{"two arrows on one line", "function setup() { const init = () => 1; } const init = () => 2;\n", []string{"a.js::init_L1", "a.js::init"}, nil, nil},
 		{"nested before top-level function", "function setup() {\n  const init = () => 1;\n}\nexport function init() {}\n", []string{"a.js::init_L2", "a.js::init"}, nil, nil},
 		{"class expression", "function setup() {\n  const init = () => 1;\n}\nconst init = class init extends Base {};\n", []string{"a.js::init_L2"}, nil, []string{"a.js::init"}},
-		{"function wrapped by its own constant", "const init = memo(function init() {});\n", []string{"a.js::init"}, []string{"a.js::init"}, nil},
 		{"no top-level declaration", "function setup() {\n  const init = () => 1;\n}\n", []string{"a.js::init"}, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

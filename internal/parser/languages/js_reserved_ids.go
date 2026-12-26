@@ -34,6 +34,9 @@ func jsReservedIDs(root *sitter.Node, filePath string, src []byte) map[string]bo
 	return reserved
 }
 
+// jsFunctionID gives the plain ID to the top-level declaration of a reserved
+// name. Releasing the reservation lets that declaration claim the ID even when a
+// nested function of the same name came first and marked it as taken.
 func jsFunctionID(seen, reserved map[string]bool, baseID, name string, def *parser.CapturedNode, src []byte) (id string, ok bool) {
 	if reserved[baseID] {
 		if jsDeclaresTopLevelName(def.Node, name, src) {
