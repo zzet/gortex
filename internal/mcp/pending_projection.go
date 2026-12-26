@@ -115,9 +115,13 @@ type projectionEntry struct {
 	size          int64
 	tombstone     bool
 	readDelete    *canonicalReadDelete
-	// suspect is set by a watcher event for the path; the next lookup
-	// re-reads the file before serving the entry.
-	suspect                 atomic.Bool
+	// suspect is set by a watcher event for the path; the next read of the
+	// file checks its bytes before serving the entry.
+	suspect atomic.Bool
+	// externalWriteSeen records that this entry's external write is counted,
+	// or that a tool wrote the file without publishing a projection.
+	// Guarded by the owning registry mutex; it uses existing padding.
+	externalWriteSeen       bool
 	sourceEvents            uint64 // source-event revision, guarded by pendingProjections.mu
 	acknowledgementRevision uint64 // deferred retirement source-event revision, guarded by mu
 	// Permission for one fresh source attempt, never freshness of this old owner.
@@ -467,37 +471,38 @@ func (p *pendingProjections) publishReadExpected(e *projectionEntry, observed pr
 	return nil
 }
 
-// lookup returns the live projection of path, or nil when there is none.
-// The file is stat-ed before an entry is served; when it no longer holds the
-// projected bytes the entry is dropped and errProjectionExternalWrite
-// returned, so the caller re-projects or reads the store.
-func (p *pendingProjections) lookup(path string) (*projectionEntry, error) {
-	snap := p.snap.Load()
-	if len(snap.entries) == 0 {
-		return nil, nil
+// noteExternalWrite counts one write from outside the tools: a read found the
+// file of e deleted, recreated or holding other bytes. An entry counts once,
+// however many reads find it, and one that no longer owns its path does not
+// count: a tool write or another read has already replaced or retired it.
+// While a tool works on the path, the bytes can be its own write that it has
+// not published yet, so nothing is counted. The lock is checked before the
+// owner: once it is free, the tool's projection owns the path, or
+// noteUnpublishedToolWrite has marked the entry that still does.
+func (p *pendingProjections) noteExternalWrite(e *projectionEntry) {
+	if mutationPathBusy(e.key) {
+		return
 	}
-	e := snap.entries[pathkey.MutationKey(path)]
-	if e == nil {
-		return nil, nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e.externalWriteSeen || p.snap.Load().entries[e.key] != e {
+		return
 	}
-	if !e.onDisk() {
-		p.drop(e)
-		p.externalWrites.Add(1)
-		return nil, errProjectionExternalWrite
-	}
-	return e, nil
+	e.externalWriteSeen = true
+	p.externalWrites.Add(1)
 }
 
-func (e *projectionEntry) onDisk() bool {
-	stamp, err := statDiskStamp(e.absPath)
-	if err != nil || !e.disk.matches(stamp) {
-		return false
+// noteUnpublishedToolWrite keeps a tool's own write from being counted as an
+// external one when its projection was refused: the entry that still owns the
+// path is marked as if its write were counted. sequence is the commit sequence
+// of the write; an entry that carries it is the published projection and stays
+// unmarked. Call it while the path is still held.
+func (p *pendingProjections) noteUnpublishedToolWrite(key string, sequence uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.snap.Load().entries[key]; e != nil && e.commitSeq != sequence {
+		e.externalWriteSeen = true
 	}
-	if e.tombstone || !e.suspect.Swap(false) {
-		return true
-	}
-	raw, err := readRegularFile(e.absPath)
-	return err == nil && blake3.Sum256(raw) == e.rawHash
 }
 
 // outdated reports whether e still owns its path although the file on disk is
@@ -507,7 +512,7 @@ func (e *projectionEntry) outdated() bool {
 	return err == nil && !e.disk.matches(stamp) && pendingFileProjections.snap.Load().entries[e.key] == e
 }
 
-// markSuspect makes the next lookup of path re-read the file before serving
+// markSuspect makes the next read of path check the file's bytes before serving
 // its entry. The watcher calls it for every event, before debouncing.
 func (p *pendingProjections) markSuspect(path string) {
 	snap := p.snap.Load()
@@ -520,10 +525,6 @@ func (p *pendingProjections) markSuspect(path string) {
 		e.sourceEvents++
 		e.suspect.Store(true)
 	}
-}
-
-func (p *pendingProjections) drop(e *projectionEntry) {
-	p.dropAll([]*projectionEntry{e})
 }
 
 // dropAll removes each entry that is still the live one for its file; an

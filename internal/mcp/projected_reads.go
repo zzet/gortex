@@ -296,6 +296,9 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 		return nil, projectionSuperseded
 	}
 	if before.info == nil {
+		if expected != nil && !expected.tombstone {
+			pendingFileProjections.noteExternalWrite(expected)
+		}
 		if expected != nil && expected.tombstone && liveProjectionForAcknowledgement(expected) {
 			if sameVersion == nil && s.retireCaughtUpProjection(buildCtx, requestCtx, root, idx, expected) {
 				return nil, nil // the graph has published this deletion
@@ -344,8 +347,8 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 	if err := buildCtx.Err(); err != nil {
 		return nil, err
 	}
-	// This path already read the bounded, confined current bytes. Never call
-	// legacy lookup/onDisk here: its suspect rehash performs another raw read.
+	// This path already read the bounded, confined current bytes: hash those,
+	// never read the file again to check a suspect entry.
 	var rawHash [32]byte
 	if expected != nil {
 		rawHash = blake3.Sum256(raw)
@@ -415,6 +418,9 @@ func (s *Server) projectCurrentTrackedFileVersion(buildCtx, requestCtx context.C
 			}
 			return entry, nil
 		}
+	}
+	if sameVersion == nil && expected != nil && (expected.tombstone || expected.rawHash != rawHash) {
+		pendingFileProjections.noteExternalWrite(expected)
 	}
 	if sameVersion != nil {
 		return nil, projectionSuperseded // no new bytes, SQL admission or parse may prove this old selection
