@@ -265,6 +265,31 @@ func TestChangeFileGuardsAndTestsUseFileDefinitions(t *testing.T) {
 	}
 }
 
+func TestChangeFileCargoLockImpact(t *testing.T) {
+	s, root := newRelationFixture(t)
+	const lock = "app/Cargo.lock"
+	const manifest = "app/Cargo.toml"
+	require.NoError(t, os.Mkdir(filepath.Join(root, "app"), 0o755))
+	writeUnindexed(t, root, lock, "version = 4\n")
+	refusal := func(state string) map[string]any {
+		t.Helper()
+		res := changeFileCall(t, s, "impact", lock, nil)
+		require.True(t, res.IsError)
+		var err StructuredError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(res)), &err))
+		require.Equal(t, ErrCodeFileNotIndexed, err.ErrorCode)
+		require.Equal(t, state, err.Data["file_state"])
+		return err.Data
+	}
+	require.NotContains(t, refusal("not_indexed"), "suggestion")
+	s.graph.AddNode(&graph.Node{ID: manifest + "::[package]", Kind: graph.KindType, FilePath: manifest, Language: "toml"})
+	require.Contains(t, refusal("not_indexed")["suggestion"], manifest)
+	s.graph.AddNode(&graph.Node{ID: lock, Kind: graph.KindFile, FilePath: lock})
+	require.Contains(t, refusal("no_symbols")["suggestion"], "change.impact")
+	res := changeFileCall(t, s, "impact", manifest, nil)
+	require.False(t, res.IsError, toolResultText(res))
+}
+
 func TestChangeFileSelectorsFailClosed(t *testing.T) {
 	s, root := newRelationFixture(t)
 	writeUnindexed(t, root, "target.go", "package p\n\nfunc Target() { println(1) }\n")

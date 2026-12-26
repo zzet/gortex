@@ -413,6 +413,8 @@ with `file_state: "absent"` and `total_affected: 0`, but also with
 `risk: "UNKNOWN"` and `complete: false`: the server cannot tell a new file
 from a mistyped path. For only the changed definitions,
 pass `detect`'s nonempty `impact_seed_ids` as `target.symbols`.
+For a `Cargo.lock` without symbols, the error suggests a sibling `Cargo.toml`
+when it has indexed definitions. Manifest impact does not cover locked versions.
 
 `detect` returns the distinct IDs used for impact analysis, in inventory
 order. `changed_symbols` keeps the full inventory, including locals,

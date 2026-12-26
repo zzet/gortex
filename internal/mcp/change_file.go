@@ -230,7 +230,8 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (fileSymbols, *mcp.
 		})
 	}
 	var ids []string
-	if reader := s.readerFor(ctx); reader != nil {
+	reader := s.readerFor(ctx)
+	if reader != nil {
 		for _, node := range reader.GetFileNodes(file) {
 			if node == nil || !exploreLocalizableKind(node.Kind) || !s.nodeInSessionScope(ctx, node) {
 				continue
@@ -245,6 +246,15 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (fileSymbols, *mcp.
 		if state != "" {
 			data["file_state"] = state
 			message += unindexedFileReason[state]
+		}
+		if reader != nil && (state == fileStateUnindexed || state == fileStateNoSymbols) && filepath.Base(file) == "Cargo.lock" {
+			manifest := strings.TrimSuffix(file, ".lock") + ".toml"
+			for _, n := range reader.GetFileNodes(manifest) {
+				if n != nil && exploreLocalizableKind(n.Kind) && s.nodeInSessionScope(ctx, n) {
+					data["suggestion"] = fmt.Sprintf("For manifest-level impact, use change.impact with target.file=%q. Check resolved versions separately in the lockfile.", manifest)
+					break
+				}
+			}
 		}
 		return fileSymbols{File: file, State: state}, NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeFileNotIndexed, Message: message, Data: data,
