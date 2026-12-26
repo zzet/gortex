@@ -2101,7 +2101,8 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 	}
 
 	switch {
-	case e.Kind == graph.EdgeCalls && (e.Meta["rust_path"] != nil || e.Meta["rust_bare_call"] == true):
+	case e.Kind == graph.EdgeCalls && (e.Meta["rust_path"] != nil || e.Meta["rust_bare_call"] == true ||
+		strings.HasPrefix(target, "*.") && strings.HasSuffix(e.FilePath, ".rs")):
 		// Local paths belong to the Rust scope pass. Only an unambiguous
 		// foreign binding may bypass it, never a trailing-name match.
 		if pick := cr.rustCrossRepoCall(e, target); pick != nil {
@@ -2790,10 +2791,6 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 
 func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string, stats *CrossRepoStats) {
 	if pythonBuiltinReceiverCall(e) {
-		stats.Unresolved++
-		return
-	}
-	if _, ok := rustStaticReceiverChain(e); ok {
 		stats.Unresolved++
 		return
 	}

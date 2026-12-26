@@ -43,6 +43,8 @@ impl Builder {
 		"src/product.rs": `pub struct Product;
 impl Product { pub fn run(&self) -> u8 { 1 } }`,
 		"src/user.rs": `use crate::builder::Builder;
+struct Product;
+impl Product { fn run(&self) {} }
 fn uses() { Builder::new().build().run(); }`,
 	})
 	New(g).ResolveAll()
@@ -85,14 +87,10 @@ func TestRustFactoryChainBinCrate(t *testing.T) {
 	}
 }
 
-// TestRustFactoryChainBuilderProductStaysUnresolved pins an accepted recall
-// loss: a chain whose intermediate return type lives in another file is left
-// unresolved rather than guessed.
-func TestRustFactoryChainBuilderProductStaysUnresolved(t *testing.T) {
+// The intermediate return is explicitly imported by the builder's module.
+// A different or absent import at the call site must not redirect that hop.
+func TestRustFactoryChainBuilderProductFollowsReturnImport(t *testing.T) {
 	g := rustFactoryChainScopeGraph(t)
-	for _, to := range rustCallTargets(g, "src/user.rs::uses") {
-		if to == "src/product.rs::Product.run" {
-			t.Errorf("Builder::new().build().run() bound to Product.run; the chain is expected to stay unresolved")
-		}
-	}
+	requireEdge(t, g, "src/user.rs::uses", "src/product.rs::Product.run", graph.EdgeCalls,
+		"resolve the result type in the module declaring build")
 }

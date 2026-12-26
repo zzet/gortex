@@ -62,6 +62,7 @@ impl Derived {
 pub struct NoDefault;
 impl NoDefault { pub fn with_timeout(self, _: u64) -> Self { self } }`,
 	})
+	addRustDispatchManifest(t, g, "Cargo.toml", "demo")
 	New(g).ResolveAll()
 	ResolveRustScopeCalls(g)
 	for _, tc := range []struct{ caller, target string }{

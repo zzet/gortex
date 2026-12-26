@@ -4,6 +4,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
 )
 
 // A `mat.buffer()` selector call, where `mat` is a param typed with a
@@ -29,4 +32,146 @@ fn take(mat: &SinkMatch<'_>) {
 	ResolveRustScopeCalls(g)
 	targets := callTargetsFromRust(g, "lib.rs::take")
 	require.Contains(t, targets, "lib.rs::SinkMatch<'b>.buffer")
+}
+
+func TestRustDispatchReceiverEvidence(t *testing.T) {
+	const file = "demo/src/lib.rs"
+	g := buildRustGraph(t, map[string]string{file: `
+struct Book;
+impl Book {
+    fn for_approval(&self) {}
+    fn marked(&self) -> Self { Book }
+}
+struct Store;
+impl Store {
+    fn for_approval(&self) {}
+    fn book(&self) -> Book { Book }
+    fn collect(&self) {}
+    fn forward(&self) { self.book().marked().for_approval(); }
+    fn unproven(&self) { external().for_approval(); }
+}
+fn read() -> Book { Book }
+fn factory() { read().for_approval(); }
+fn typed(s: &Store) { s.book().for_approval(); }
+fn local(s: &Store) {
+    let item = s.book();
+    let s = Book;
+    item.for_approval();
+}
+fn other() {
+    let item: Store = Store;
+    item.for_approval();
+}
+fn unrelated() {
+    let item = external();
+    item.for_approval();
+}
+fn iterator(items: &[u8]) -> Vec<u8> { items.iter().copied().collect::<Vec<_>>() }
+fn direct(items: impl Iterator<Item = u8>) -> Vec<u8> { items.collect() }
+fn custom(store: &Store) { store.collect(); }
+`})
+	New(g).ResolveAll()
+	NewCrossRepo(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	ResolveFactoryChains(g)
+	for _, caller := range []string{"Store.forward", "factory", "typed", "local"} {
+		targets := callTargetsFromRust(g, file+"::"+caller)
+		require.Contains(t, targets, file+"::Book.for_approval", caller)
+		require.NotContains(t, targets, file+"::Store.for_approval", caller)
+	}
+	require.Contains(t, callTargetsFromRust(g, file+"::Store.forward"), file+"::Book.marked")
+	require.Contains(t, callTargetsFromRust(g, file+"::other"), file+"::Store.for_approval")
+	require.Contains(t, callTargetsFromRust(g, file+"::custom"), file+"::Store.collect")
+	for _, caller := range []string{"Store.unproven", "unrelated"} {
+		require.Contains(t, callTargetsFromRust(g, file+"::"+caller), "unresolved::*.for_approval", caller)
+	}
+	for _, caller := range []string{"iterator", "direct"} {
+		require.Contains(t, callTargetsFromRust(g, file+"::"+caller), "unresolved::*.collect", caller)
+	}
+}
+
+func TestRustDispatchTraitAndQualifiedImpl(t *testing.T) {
+	const file = "demo/src/lib.rs"
+	g := buildRustGraph(t, map[string]string{file: `
+trait Approve { fn check(&self); }
+trait Inspect { fn check(&self); }
+struct Book;
+impl Book { fn check(&self) {} }
+impl Approve for Book { fn check(&self) {} }
+struct T;
+impl T { fn check(&self) {} }
+fn generic<T: Approve>(book: T) { book.check(); }
+fn borrowed(book: &dyn Approve) { book.check(); }
+fn opaque(book: impl Approve) { book.check(); }
+fn ambiguous<U: Approve + Inspect>(book: U) { book.check(); }
+fn qualified(book: &Book) { <Book as Approve>::check(book); }
+`})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	for _, caller := range []string{"generic", "borrowed", "opaque"} {
+		require.Equal(t, []string{file + "::Approve.check"}, callTargetsFromRust(g, file+"::"+caller), caller)
+	}
+	require.Equal(t, []string{"unresolved::*.check"}, callTargetsFromRust(g, file+"::ambiguous"))
+	var implementation string
+	for _, edge := range g.GetInEdges(file + "::Approve.check") {
+		if edge.Kind == graph.EdgeOverrides {
+			implementation = edge.From
+		}
+	}
+	require.NotEmpty(t, implementation)
+	require.NotEqual(t, file+"::Book.check", implementation)
+	require.Equal(t, []string{implementation}, callTargetsFromRust(g, file+"::qualified"))
+}
+
+func addRustDispatchManifest(t *testing.T, g graph.Store, file, name string) {
+	t.Helper()
+	manifest, err := languages.NewTOMLExtractor().Extract(file, []byte("[package]\nname = \""+name+"\"\n"))
+	require.NoError(t, err)
+	addRustExtraction(g, manifest)
+}
+
+func TestRustDispatchCargoOwners(t *testing.T) {
+	const app = "crates/app/src/lib.rs"
+	const library = "crates/storage/src/lib.rs"
+	g := buildRustGraph(t, map[string]string{
+		app: `use catalog::Book as Imported;
+struct Book;
+impl Book {
+    fn for_approval(&self) {}
+    fn local(&self) { self.for_approval(); }
+}
+fn typed(item: &Book) { item.for_approval(); }
+fn associated(item: &Book) { Book::for_approval(item); }
+fn imported(item: &Imported) { item.for_approval(); }
+fn explicit(item: &catalog::Book) { item.for_approval(); }
+fn absent(item: &Book) { item.other(); }
+fn missing() { crate::absent::Book::other(); }
+fn foreign() { elsewhere::Book::for_approval(); }
+fn qualified() { catalog::Book::make().for_approval(); }`,
+		library: `pub struct Book;
+impl Book {
+    pub fn make() -> Self { Self }
+    pub fn for_approval(&self) {}
+    pub fn other(&self) {}
+}`,
+		"crates/decoy/src/lib.rs": `pub struct Book;
+impl Book { pub fn for_approval(&self) {} }`,
+	})
+	addRustDispatchManifest(t, g, "crates/storage/Cargo.toml", "catalog")
+	New(g).ResolveAll()
+	NewCrossRepo(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	for _, caller := range []string{"typed", "Book.local", "associated"} {
+		require.Equal(t, []string{app + "::Book.for_approval"}, callTargetsFromRust(g, app+"::"+caller), caller)
+	}
+	for _, caller := range []string{"imported", "explicit", "qualified"} {
+		targets := callTargetsFromRust(g, app+"::"+caller)
+		require.Contains(t, targets, library+"::Book.for_approval", caller)
+		require.NotContains(t, targets, app+"::Book.for_approval", caller)
+	}
+	for _, caller := range []string{"absent", "missing", "foreign"} {
+		targets := callTargetsFromRust(g, app+"::"+caller)
+		require.Len(t, targets, 1, caller)
+		require.True(t, graph.IsUnresolvedTarget(targets[0]), "%s: %v", caller, targets)
+	}
 }
