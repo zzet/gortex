@@ -172,13 +172,13 @@ func (idx *Indexer) pointResolutionInputsUnchanged(filePath string) bool {
 //
 // relPath / src are the pre-repo-prefix path and the (transformed) content;
 // the persisted file_path is repo-prefixed so it matches the graph node ids.
-// The file's prior row is deleted first so a reindex replaces it cleanly.
+// The write is one upsert, so it replaces the file's prior row.
 func (idx *Indexer) persistFileMeta(relPath string, src []byte, result *parser.ExtractionResult) {
 	row, ok := idx.prepareFileMeta(relPath, src, result)
 	if !ok {
 		return
 	}
-	persistFileMetaRows(idx.graph, idx.repoPrefix, []graph.FileMetaRow{row})
+	idx.persistFileMetaRows(idx.graph, []graph.FileMetaRow{row})
 }
 
 func (idx *Indexer) prepareFileMeta(relPath string, src []byte, result *parser.ExtractionResult) (graph.FileMetaRow, bool) {
@@ -208,19 +208,18 @@ func (idx *Indexer) prepareFileMeta(relPath string, src []byte, result *parser.E
 	}, true
 }
 
-func persistFileMetaRows(target graph.Store, repoPrefix string, rows []graph.FileMetaRow) {
+// persistFileMetaRows replaces the metadata rows of the files in rows. There is
+// one row per file, so the upsert is the whole replacement. A failure leaves
+// the prior rows in place and is logged.
+func (idx *Indexer) persistFileMetaRows(target graph.Store, rows []graph.FileMetaRow) {
 	fw, ok := target.(graph.FileMetaWriter)
 	if !ok || len(rows) == 0 {
 		return
 	}
-	files := make([]string, 0, len(rows))
-	for _, row := range rows {
-		if row.FilePath != "" {
-			files = append(files, row.FilePath)
-		}
+	if err := fw.SetFileMetas(idx.repoPrefix, rows); err != nil {
+		idx.logger.Warn("indexer: persist file metadata failed; keeping the prior rows",
+			zap.String("repo", idx.repoPrefix), zap.Int("files", len(rows)), zap.Error(err))
 	}
-	_ = fw.DeleteFileMetasByFiles(repoPrefix, files)
-	_ = fw.SetFileMetas(repoPrefix, rows)
 }
 
 // setReparsePendingEnrichment sets or clears
