@@ -846,7 +846,7 @@ func edgeReceiverType(e *graph.Edge) string {
 // an unresolved target has been replaced by a symbol ID.
 type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
-	storeBinding, refContext, csharpReceiver          string
+	storeBinding, refContext, staticReceiver          string
 	rustParentGlob                                    bool
 	// receiverSelf separates a Python self./cls. call from a call typed
 	// by an annotation of the same name in the same caller: the resolver
@@ -863,19 +863,26 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
-		csharpReceiver:   csharpReceiver(e),
+		staticReceiver:   staticReceiver(e),
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
 	}
 }
 
-// csharpReceiver returns what stands before the member in a C# call, if the file does not
-// tell its type. That may be the name of a class. StringAssert.AreEqual of the repository
-// and Assert.AreEqual of a library are then two calls, and only the first has a target.
-func csharpReceiver(e *graph.Edge) string {
-	switch path.Ext(e.FilePath) {
-	case ".cs", ".razor", ".cshtml":
+// staticReceiver separates same-named methods when the extractor knows the
+// receiver spelling but not its type. JS and TS also stamp receiver_name on
+// local variables: renaming one must not discard a confirmed call.
+func staticReceiver(e *graph.Edge) string {
+	if e.Meta == nil {
+		return ""
+	}
+	switch ExtractorLangForFile(e.FilePath) {
+	case "csharp", "java", "kotlin", "python":
 		return stringMeta(e.Meta, "receiver_name")
+	case "ruby":
+		return stringMeta(e.Meta, "recv_const")
+	case "php":
+		return stringMeta(e.Meta, "scope_kind")
 	}
 	return ""
 }
@@ -889,7 +896,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.csharpReceiver} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.staticReceiver} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}

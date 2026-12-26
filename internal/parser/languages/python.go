@@ -449,6 +449,8 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 					stampFactoryChainReceiver(edge, c.receiver,
 						resolveChainType(c.receiver, scoped.flatten(ownerFunc), result))
+				} else if c.receiver != "" && isUpperASCII(c.receiver[0]) && c.recvNode.Type() == "identifier" {
+					edge.Meta = map[string]any{"receiver_name": c.receiver}
 				}
 			}
 			// Absolute module calls took the extern path above, and a
