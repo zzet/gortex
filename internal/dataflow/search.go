@@ -13,6 +13,8 @@ type flowSearch struct {
 	ctx     context.Context
 	minTier string
 	out     map[string][]*graph.Edge
+
+	readBudget int
 }
 
 type sinkWalk struct {
@@ -23,7 +25,7 @@ type sinkWalk struct {
 }
 
 func (e *Engine) newFlowSearch(ctx context.Context, minTier string) *flowSearch {
-	return &flowSearch{Engine: e, ctx: ctx, minTier: minTier, out: map[string][]*graph.Edge{}}
+	return &flowSearch{Engine: e, ctx: ctx, minTier: minTier, out: map[string][]*graph.Edge{}, readBudget: e.readBudget}
 }
 
 func newSinkWalk(sinkID string) *sinkWalk {

@@ -53,6 +53,8 @@ const DefaultMaxDepth = 8
 // plausible paths first.
 const DefaultMaxPaths = 10
 
+const defaultReadBudget = 2000
+
 // EdgeStep is one hop along a flow path. It carries the edge kind,
 // origin tier, and coarse tier label so the caller can distinguish a
 // strong intra-procedural chain from a heuristic inter-procedural
@@ -91,12 +93,13 @@ func (p Path) Length() int { return len(p.Edges) }
 // unless a Refiner is attached (refiners cache per-function CFGs and
 // are meant for a single query).
 type Engine struct {
-	g       graph.Store
-	refiner *Refiner
+	g          graph.Store
+	refiner    *Refiner
+	readBudget int
 }
 
 // New returns an engine backed by the given graph.
-func New(g graph.Store) *Engine { return &Engine{g: g} }
+func New(g graph.Store) *Engine { return &Engine{g: g, readBudget: defaultReadBudget} }
 
 // WithRefiner attaches a CFG-backed reaching-definitions refiner:
 // FlowBetween / TaintPaths results get per-hop
@@ -146,13 +149,51 @@ func (s *flowSearch) paths(sourceID string, walk *sinkWalk, maxDepth, maxPaths i
 		maxPaths = DefaultMaxPaths
 	}
 
-	// DFS with depth bound. We track the current path's node set
-	// to prevent cycles.
-	near, err := s.reach(sourceID, walk, maxDepth)
+	paths, complete, err := s.walkPaths(sourceID, sinkID, maxDepth, maxPaths, s.spendRead, func(string, int) bool { return true })
 	if err != nil {
 		return nil, err
 	}
+	if !complete {
+		near, err := s.reach(sourceID, walk, maxDepth)
+		if err != nil {
+			return nil, err
+		}
+		paths, _, err = s.walkPaths(sourceID, sinkID, maxDepth, maxPaths, func() bool { return true }, func(id string, hops int) bool {
+			return walk.within(near, id, hops)
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// CFG-backed refinement: judge same-function value_flow hops
+	// with reaching-definition chains before ranking, so pruned
+	// paths sink below confirmed ones.
+	if s.refiner != nil {
+		s.refiner.refinePaths(paths)
+	}
+
+	rankPaths(paths)
+	if len(paths) > maxPaths {
+		paths = paths[:maxPaths]
+	}
+	return paths, nil
+}
+
+func (s *flowSearch) spendRead() bool {
+	if s.readBudget <= 0 {
+		return false
+	}
+	s.readBudget--
+	return true
+}
+
+func (s *flowSearch) walkPaths(sourceID, sinkID string, maxDepth, maxPaths int, expand func() bool, admit func(string, int) bool) ([]Path, bool, error) {
+	// DFS with depth bound. We track the current path's node set
+	// to prevent cycles.
 	var paths []Path
+	var err error
+	complete := true
 	visited := make(map[string]bool, 32)
 	stack := []string{sourceID}
 	steps := []EdgeStep{}
@@ -160,10 +201,14 @@ func (s *flowSearch) paths(sourceID string, walk *sinkWalk, maxDepth, maxPaths i
 
 	var dfs func(nodeID string, depth int)
 	dfs = func(nodeID string, depth int) {
-		if err != nil || len(paths) >= maxPaths {
+		if err != nil || !complete || len(paths) >= maxPaths {
 			return
 		}
 		if depth >= maxDepth {
+			return
+		}
+		if !expand() {
+			complete = false
 			return
 		}
 		var out []*graph.Edge
@@ -174,7 +219,7 @@ func (s *flowSearch) paths(sourceID string, walk *sinkWalk, maxDepth, maxPaths i
 			if visited[ed.To] {
 				continue
 			}
-			if ed.To != sinkID && !walk.within(near, ed.To, maxDepth-depth-1) {
+			if ed.To != sinkID && !admit(ed.To, maxDepth-depth-1) {
 				continue
 			}
 			origin := edgeOrigin(ed)
@@ -211,21 +256,9 @@ func (s *flowSearch) paths(sourceID string, walk *sinkWalk, maxDepth, maxPaths i
 	}
 	dfs(sourceID, 0)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-
-	// CFG-backed refinement: judge same-function value_flow hops
-	// with reaching-definition chains before ranking, so pruned
-	// paths sink below confirmed ones.
-	if s.refiner != nil {
-		s.refiner.refinePaths(paths)
-	}
-
-	rankPaths(paths)
-	if len(paths) > maxPaths {
-		paths = paths[:maxPaths]
-	}
-	return paths, nil
+	return paths, complete, nil
 }
 
 // edgeOrigin returns the stamped Origin on an edge, falling back to

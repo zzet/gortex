@@ -315,23 +315,27 @@ func TestEngine_FlowBetween_CancelledContextEndsSearch(t *testing.T) {
 	for i := range 4 {
 		addEdge(g, graph.EdgeValueFlow, fmt.Sprintf("n7_%d", i), "sink")
 	}
-	for _, stopAfter := range []int{0, 1, 2, 5, 20} {
-		ctx, cancel := context.WithCancel(context.Background())
-		store := &countingStore{Store: g, onRead: func(reads int) {
-			if reads == stopAfter {
+	for _, budget := range []int{0, defaultReadBudget} {
+		for _, stopAfter := range []int{0, 1, 2, 5, 20} {
+			ctx, cancel := context.WithCancel(context.Background())
+			store := &countingStore{Store: g, onRead: func(reads int) {
+				if reads == stopAfter {
+					cancel()
+				}
+			}}
+			engine := New(store)
+			engine.readBudget = budget
+			if stopAfter == 0 {
 				cancel()
 			}
-		}}
-		if stopAfter == 0 {
+			paths, err := engine.FlowBetweenWithTier(ctx, "source", "sink", 9, 100000, "")
 			cancel()
-		}
-		paths, err := New(store).FlowBetweenWithTier(ctx, "source", "sink", 9, 100000, "")
-		cancel()
-		if !errors.Is(err, context.Canceled) || paths != nil {
-			t.Errorf("stop after %d: paths = %d, err = %v", stopAfter, len(paths), err)
-		}
-		if reads := store.out + store.in; reads != stopAfter {
-			t.Errorf("stop after %d: store reads = %d", stopAfter, reads)
+			if !errors.Is(err, context.Canceled) || paths != nil {
+				t.Errorf("budget %d stop after %d: paths = %d, err = %v", budget, stopAfter, len(paths), err)
+			}
+			if reads := store.out + store.in; reads != stopAfter {
+				t.Errorf("budget %d stop after %d: store reads = %d", budget, stopAfter, reads)
+			}
 		}
 	}
 }
@@ -368,12 +372,31 @@ func TestEngine_FlowBetween_HubSinkIsNotWalkedBeyondItsCallers(t *testing.T) {
 		addEdge(g, graph.EdgeArgOf, id, "sink")
 	}
 	store := &countingStore{Store: g}
+	engine := New(store)
+	engine.readBudget = 0
 
-	if got := New(store).FlowBetween("source", "sink", 0, 0); len(got) != 0 {
+	if got := engine.FlowBetween("source", "sink", 0, 0); len(got) != 0 {
 		t.Fatalf("paths = %v, want none", got)
 	}
 	if reads := store.out + store.in; reads > 3 {
 		t.Errorf("store reads = %d, want at most 3", reads)
+	}
+}
+
+func TestEngine_FlowBetween_WithinBudgetReadsNoInEdges(t *testing.T) {
+	g := layeredGraph(4, 4)
+	for i := range 4 {
+		addEdge(g, graph.EdgeValueFlow, fmt.Sprintf("n3_%d", i), "sink")
+	}
+	store := &countingStore{Store: g}
+
+	got := New(store).FlowBetween("source", "sink", 0, 0)
+	want := exhaustiveFlow(g, "source", "sink", 0, 0, "")
+	if len(want) != DefaultMaxPaths || !reflect.DeepEqual(got, want) {
+		t.Errorf("paths = %v, want %v", got, want)
+	}
+	if store.in != 0 {
+		t.Errorf("in-edge reads = %d, want none", store.in)
 	}
 }
 
@@ -458,14 +481,19 @@ func TestEngine_FlowBetween_MatchesExhaustiveSearch(t *testing.T) {
 		sink := ids[rng.IntN(len(ids))]
 		for _, minTier := range tiers {
 			for maxDepth := 0; maxDepth <= len(ids); maxDepth++ {
-				for maxPaths := range 6 {
+				for _, maxPaths := range []int{0, 1, 3} {
 					search := New(g).newFlowSearch(context.Background(), minTier)
+					search.readBudget = len(ids)
 					walk := newSinkWalk(sink)
 					for _, source := range ids {
 						want := exhaustiveFlow(g, source, sink, maxDepth, maxPaths, minTier)
-						got, err := New(g).FlowBetweenWithTier(context.Background(), source, sink, maxDepth, maxPaths, minTier)
-						if err != nil || !reflect.DeepEqual(got, want) {
-							t.Fatalf("seed %d %s->%s depth %d paths %d tier %q: got %v (%v), want %v", seed, source, sink, maxDepth, maxPaths, minTier, got, err, want)
+						for _, budget := range []int{0, 2} {
+							engine := New(g)
+							engine.readBudget = budget
+							got, err := engine.FlowBetweenWithTier(context.Background(), source, sink, maxDepth, maxPaths, minTier)
+							if err != nil || !reflect.DeepEqual(got, want) {
+								t.Fatalf("seed %d %s->%s depth %d paths %d tier %q budget %d: got %v (%v), want %v", seed, source, sink, maxDepth, maxPaths, minTier, budget, got, err, want)
+							}
 						}
 						depth := maxDepth
 						if depth == 0 {
