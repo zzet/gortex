@@ -238,7 +238,7 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	priorBatchPaths := idx.deletionBatchGraphPaths
 	idx.deletionBatchGraphPaths = idx.deletionBatchPathSet(staleFiles, deletedFiles)
 	defer func() { idx.deletionBatchGraphPaths = priorBatchPaths }()
-	if importers, deletedKeys, lineReuse := idx.deletionImporterFiles(deletedFiles); len(importers) > 0 {
+	if importers, deletedKeys, lineReuse := idx.deletionImporterFiles(deletedFiles, staleFiles); len(importers) > 0 {
 		ofTheBatch := make(map[string]struct{}, len(staleFiles))
 		for _, path := range staleFiles {
 			ofTheBatch[filepath.Clean(path)] = struct{}{}
@@ -283,12 +283,12 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		idx.deletionImporters = make(map[string]struct{}, len(importers))
 		idx.savedImporters = make(map[string]struct{})
 		for _, path := range importers {
-			forced[path] = struct{}{}
-			if _, own := ofTheBatch[path]; !own {
-				idx.deletionImporters[idx.prefixPath(idx.relKey(path))] = struct{}{}
-			} else if !idx.forceReparseDropsResolutions(path) {
-				idx.savedImporters[idx.prefixPath(idx.relKey(path))] = struct{}{}
+			if _, own := ofTheBatch[path]; own {
+				idx.savedImporters[path] = struct{}{}
+				continue
 			}
+			forced[path] = struct{}{}
+			idx.deletionImporters[idx.prefixPath(idx.relKey(path))] = struct{}{}
 		}
 		idx.forcedReparse = forced
 		idx.noteDeletionImporterPHP(markerBatch, importers)
@@ -621,7 +621,8 @@ func (idx *Indexer) reindexIncrementalChunk(
 			probe.fingerprints.metadata == storedGraph.metadata &&
 			unchangedProbeContractInputs(priorNodes, probe)
 		if idx.contractCoreInputs == nil && forced && inert && idx.inertReparsed != nil &&
-			!idx.forceReparseDropsResolutions(filePath) && !idx.isDeletionImporter(filePath) {
+			!idx.forceReparseDropsResolutions(filePath) && !idx.isDeletionImporter(filePath) &&
+			!idx.importsDeleted(filePath) {
 			// The delta's change set is re-derived whatever its
 			// fingerprints say; an inert one has its prior rows restated
 			// after the passes (edit_delta.go).
@@ -3108,13 +3109,8 @@ func (idx *Indexer) persistIncrementalSidecars(stages []*incrementalBatchStage) 
 		constRows = append(constRows, rows...)
 		constFiles = append(constFiles, stage.graphPath)
 	}
-	persistFileMetaRows(idx.graph, idx.repoPrefix, fileRows)
-	if writer, ok := idx.graph.(graph.ConstantValueWriter); ok {
-		_ = writer.DeleteConstantValuesByFiles(idx.repoPrefix, constFiles)
-		if len(constRows) > 0 {
-			_ = writer.BulkSetConstantValues(idx.repoPrefix, constRows)
-		}
-	}
+	idx.persistFileMetaRows(idx.graph, fileRows)
+	idx.persistConstantValueRows(idx.graph, constFiles, constRows)
 }
 
 // persistInertFileMeta writes the metadata rows of inert files whose stored

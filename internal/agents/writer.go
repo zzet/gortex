@@ -295,7 +295,7 @@ func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existe
 
 	changed, err := mutate(root, existed)
 	if err != nil {
-		return FileAction{}, err
+		return FileAction{}, fmt.Errorf("%s: %w", path, err)
 	}
 	if !changed {
 		return FileAction{Path: path, Action: ActionSkip, Reason: "already-configured"}, nil

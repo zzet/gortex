@@ -133,9 +133,10 @@ type apiContentBlock struct {
 }
 
 type apiResponse struct {
-	Content []apiContentBlock `json:"content"`
-	Usage   *apiUsage         `json:"usage"`
-	Error   *struct {
+	Content    []apiContentBlock `json:"content"`
+	StopReason string            `json:"stop_reason"`
+	Usage      *apiUsage         `json:"usage"`
+	Error      *struct {
 		Type    string `json:"type"`
 		Message string `json:"message"`
 	} `json:"error"`
@@ -237,7 +238,9 @@ func toTokenUsage(u httpx.Usage) llm.TokenUsage {
 // attempt issues one Messages request and extracts the reply. A fresh
 // body reader is built per call so httpx.Complete can retry. A 200
 // whose content blocks carry no usable text (a missing forced-tool
-// block, or an empty freeform body) is reported as hollow.
+// block, or an empty freeform body) is reported as hollow. A structured
+// or empty reply cut at a token limit is a terminal error: the partial
+// tool input is not an answer, and a retry ends the same way.
 func (p *Provider) attempt(ctx context.Context, raw []byte, structured bool) httpx.Result {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/v1/messages", bytes.NewReader(raw))
 	if err != nil {
@@ -269,6 +272,12 @@ func (p *Provider) attempt(ctx context.Context, raw []byte, structured bool) htt
 	}
 
 	text, err := extractText(parsed.Content, structured)
+	switch parsed.StopReason {
+	case "max_tokens", "model_context_window_exceeded":
+		if structured || strings.TrimSpace(text) == "" {
+			return httpx.Result{Err: fmt.Errorf("anthropic: response truncated (stop_reason=%s)", parsed.StopReason)}
+		}
+	}
 	if err != nil || strings.TrimSpace(text) == "" {
 		// A 200 with no extractable text — a missing forced-tool
 		// block or an empty body — is a hollow response: retry it.

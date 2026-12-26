@@ -1082,7 +1082,7 @@ func TestDeletionImporterSingleFileFallbackKeepsConfirmedLink(t *testing.T) {
 	_, err := idx.Index(repo)
 	require.NoError(t, err)
 
-	importers, keys, lines := idx.deletionImporterFiles([]string{"App/Util/Helper.php"})
+	importers, keys, lines := idx.deletionImporterFiles([]string{"App/Util/Helper.php"}, nil)
 	require.NotEmpty(t, importers)
 	idx.deletionImporterKeys = keys
 	idx.deletionImporterLines = lines

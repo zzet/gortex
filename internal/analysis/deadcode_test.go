@@ -8,9 +8,133 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/entrypoints"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"pgregory.net/rapid"
 )
+
+func TestFindDeadCode_RustHarness(t *testing.T) {
+	g := graph.New()
+	const file = "app/tests/test_store.rs"
+	add := func(name string, meta map[string]any) string {
+		id := file + "::" + name
+		meta["is_test"] = true // the indexer stamps helpers in test files too
+		g.AddNode(&graph.Node{ID: id, Kind: graph.KindFunction, FilePath: file, Name: name, Language: "rust", Meta: meta})
+		g.AddEdge(&graph.Edge{From: file, To: id, Kind: graph.EdgeDefines})
+		return id
+	}
+	add("check_key", map[string]any{"visibility": "private", "entry_point": true, "entry_point_kind": "rust:test"})
+	db := add("round_trip", map[string]any{"visibility": "private"})
+	g.AddEdge(&graph.Edge{From: db, To: "app/annotation::rust::sqlx::test", Kind: graph.EdgeAnnotated})
+	used := add("make_key", map[string]any{"visibility": "private"})
+	g.AddEdge(&graph.Edge{From: db, To: used, Kind: graph.EdgeCalls})
+	unused := add("old_key", map[string]any{"visibility": "private"})
+	g.AddEdge(&graph.Edge{From: unused, To: "app/annotation::rust::cfg", Kind: graph.EdgeAnnotated})
+
+	dead := FindDeadCode(g, nil, nil)
+	require.Len(t, dead, 1)
+	assert.Equal(t, unused, dead[0].ID)
+}
+
+func TestFindDeadCode_RustRstestFixtures(t *testing.T) {
+	const file = "tests/db.rs"
+	result, err := languages.NewRustExtractor().Extract(file, []byte(`
+use rstest::{fixture, rstest};
+
+#[fixture]
+fn pool() -> u32 { 4 }
+#[rstest::fixture]
+fn limit() -> u32 { 3 }
+#[rstest]
+fn reads(pool: u32, limit: u32) { assert!(pool >= limit); }
+fn old_pool() -> u32 { 1 }
+`))
+	require.NoError(t, err)
+	entrypoints.Detect(file, "rust", result.Nodes, result.Edges)
+	g := graph.New()
+	g.AddBatch(result.Nodes, result.Edges)
+	for _, name := range []string{"pool", "limit"} {
+		n := g.GetNode(file + "::" + name)
+		require.NotNil(t, n, name)
+		assert.NotEqual(t, true, n.Meta[entrypoints.MetaEntryPoint], name)
+	}
+	root := g.GetNode(file + "::reads")
+	require.NotNil(t, root)
+	assert.Equal(t, "rust:test", root.Meta[entrypoints.MetaEntryKind])
+	dead := FindDeadCode(g, nil, nil)
+	require.Len(t, dead, 1)
+	assert.Equal(t, file+"::old_pool", dead[0].ID)
+}
+
+func TestFindDeadCode_RustProptestStrategy(t *testing.T) {
+	const file = "tests/keys.rs"
+	result, err := languages.NewRustExtractor().Extract(file, []byte(`
+use proptest::prelude::*;
+
+fn arb_key() -> impl Strategy<Value = String> { Just(String::new()) }
+fn arb_stale() -> impl Strategy<Value = String> { Just(String::new()) }
+
+proptest! {
+    #[test]
+    fn keys(k in arb_key()) { prop_assert!(k.is_empty()); }
+}
+`))
+	require.NoError(t, err)
+	g := graph.New()
+	g.AddBatch(result.Nodes, result.Edges)
+	require.NotNil(t, g.GetNode(file+"::arb_key"))
+	dead := FindDeadCode(g, nil, nil)
+	require.Len(t, dead, 1)
+	assert.Equal(t, file+"::arb_stale", dead[0].ID)
+}
+
+func TestFindDeadCode_RustVisibilityOnlyInTestFiles(t *testing.T) {
+	g := graph.New()
+	extractor := languages.NewRustExtractor()
+	add := func(file, src string, names ...string) {
+		t.Helper()
+		result, err := extractor.Extract(file, []byte(src))
+		require.NoError(t, err)
+		g.AddBatch(result.Nodes, result.Edges)
+		for _, name := range names {
+			require.NotNil(t, g.GetNode(file+"::"+name), name)
+		}
+	}
+
+	add("src/lib.rs", `
+fn default_limit() -> u32 { 10 }
+#[derive(serde::Deserialize)]
+struct Options {
+    #[serde(default = "default_limit")]
+    limit: u32,
+}
+
+#[get("/")]
+pub(crate) fn home() -> &'static str { "ok" }
+pub fn endpoints() -> Vec<rocket::Route> { routes![home] }
+`, "default_limit", "home")
+	add("benches/store.rs", `
+fn lookup(c: &mut Criterion) { c.bench_function("lookup", |b| b.iter(read_key)); }
+criterion_group!(benches, lookup);
+criterion_main!(benches);
+`, "lookup")
+
+	// Attribute edges alone must protect roots in older indexes, but
+	// visibility still distinguishes private helpers from public ones.
+	add("tests/store.rs", `
+#[wasm_bindgen_test]
+fn browser() {}
+#[divan::bench]
+fn measure() {}
+pub fn shared() {}
+pub(crate) fn stale() {}
+`, "browser", "measure", "shared", "stale")
+
+	dead := FindDeadCode(g, nil, nil)
+	require.Len(t, dead, 1)
+	assert.Equal(t, "tests/store.rs::stale", dead[0].ID)
+}
 
 // Feature: gortex-enhancements, Property 5: Dead code has zero incoming edges
 

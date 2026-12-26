@@ -949,9 +949,15 @@ measurements separately; changing the mode does not establish a latency target.
 
 `readback_exact:true` means the written bytes can be used immediately; continue
 without polling. Graph relations and derived analyses can publish later. Check
-`graph_freshness` before acting on callers, usages, impact, or rename plans.
-Before a rename, deletion, or signature change, send `require_fresh:true`,
-`freshness_scope:"relations"`, and an absolute RFC3339 `wait_deadline`.
+`graph_freshness` and `complete` (not `fresh` alone) before acting on callers,
+usages, impact, or rename plans. Before a rename, deletion, or signature change,
+send `require_fresh:true`, `freshness_scope:"relations"`, and an absolute
+RFC3339 `wait_deadline`, and confirm that `graph_freshness` is `"fresh"` and
+`complete` is not `false`. An answer with `complete:false` never reports
+`fresh:true`; `fresh_reason` names the cause (`graph_<state>` such as
+`graph_pending` or `graph_failed` when a non-fresh `graph_freshness` state is
+present, or `incomplete_answer` when `complete:false` has no more specific
+graph state).
 `freshness_scope` accepts `file`, `relations`, and `derived` as request metadata;
 it is intentionally absent from tool schemas. Text and declaration capability
 scopes do not select a publication tier.
@@ -1234,6 +1240,47 @@ Follow `next_cursor` until absent. `patch.returned_files` counts files on
 non-UTF-8 diff is listed without hunks and with an `unavailable_reason`.
 If `patch.unavailable_files` is nonzero, `patch.complete` stays false even
 on the last page. Resolve or exclude those files to read a complete selection.
+
+Git patch headers include full blob IDs. To navigate from a hunk to the
+symbols its edits touch, add `options.include_symbols:true`:
+
+```json
+{"operation":"patch","source":{"base":"main"},"options":{"paths":["src/**"],"include_symbols":true}}
+```
+
+Each hunk's `symbols` is a sorted list of exact IDs, not names. GCX shows
+`symbol_count` and links `review_patch.symbols` rows by `hunk_id`. Context
+lines do not count. One edit can touch several symbols, and a symbol can
+occur in several hunks. For the reverse direction, copy IDs from a hunk,
+`pack.changed[].id` or `diff_context` into `source.symbols`:
+
+```json
+{"operation":"patch","source":{"base":"main","symbols":["src/cart.go::Total","src/cart.go::Discount"]},"options":{"paths":["src/**"]}}
+```
+
+Supply up to 64 IDs. This selects the union of matching hunks, intersected
+with `paths`, `exclude_paths` and `hunk_ids`. Only file sides that can match
+those IDs need graph evidence. An unrelated unindexed or deleted file does
+not block the selection. Resume with the same selectors. A change to
+which requested IDs match which hunks requires restarting without a cursor;
+annotations alone do not change hunk IDs or invalidate a cursor. Classic
+clients pass `symbols` and `include_symbols` at the top level.
+
+Check `graph.complete` and `graph.reasons` (`graph_complete` and
+`graph_reasons` in GCX) separately from `patch.complete`. Git additions
+and replacements require an indexed post-image matching the selected
+checkout and Git blob. A deletion-only edit needs the old file's indexed
+content, never the nearby current lines. Old sides and pasted diffs can be
+verified only when the patch supplies the entire relevant image. Missing,
+pending or stale graph data can leave out IDs. Pages prefer whole hunks
+with their IDs. If even one won't fit, `annotations_omitted` means the page
+prioritized text over the IDs. An uncertain symbol filter
+returns an error with `data.path_only_request`; retry it in the same view.
+
+To investigate a declaration, use its ID as `target.symbol` with
+`relations(operation:"callers")`, `change(operation:"tests")` or
+`change(operation:"impact")` for risk. These are separate requests;
+reading a patch does not run them.
 
 When graph impact sets a HIGH or CRITICAL file tier, `risk_driver` in
 `file_risk` identifies the changed symbol that accounts for the tier and shows

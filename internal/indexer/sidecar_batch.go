@@ -41,6 +41,10 @@ func newParseSidecarBatch(idx *Indexer) *parseSidecarBatch {
 func (b *parseSidecarBatch) add(relPath string, src []byte, result *parser.ExtractionResult) {
 	row, hasFileRow := b.idx.prepareFileMeta(relPath, src, result)
 	constRows, constFiles := b.idx.prepareConstValues(result)
+	if hasFileRow {
+		// Also without a constant: the file may have had one before.
+		constFiles = append(constFiles, row.FilePath)
+	}
 	b.addPrepared(row, hasFileRow, constRows, constFiles)
 }
 
@@ -92,8 +96,8 @@ func (b *parseSidecarBatch) takeLocked() compactSidecarPayload {
 }
 
 func (b *parseSidecarBatch) persist(payload compactSidecarPayload) {
-	persistFileMetaRows(b.target, b.idx.repoPrefix, payload.fileRows)
-	persistConstantValueRows(b.target, b.idx.repoPrefix, payload.constFiles, payload.constRows)
+	b.idx.persistFileMetaRows(b.target, payload.fileRows)
+	b.idx.persistConstantValueRows(b.target, payload.constFiles, payload.constRows)
 }
 
 // resetShadowCloneCorpus runs before the first node-drain write. SQLite's

@@ -85,7 +85,7 @@ func (mm *memoryManager) openLocked() error {
 		mm.sidecar = sidecar
 		mm.openErr = nil
 		if err := sidecar.MigrateLegacyMemories(mm.repoKey, mm.legacyDir); err != nil {
-			mm.warn("migrate legacy memories failed", zap.Error(err))
+			mm.warn(legacyImportFailedMsg, zap.Error(err))
 		}
 		rows, err := sidecar.LoadMemoriesRows(mm.repoKey)
 		if err != nil {
@@ -108,7 +108,7 @@ func newMemoryManagerFromSidecar(sidecar *persistence.SidecarStore, repoKey, leg
 	mm := &memoryManager{sidecar: sidecar, repoKey: repoKey, legacyDir: legacyDir, logger: logger}
 	if sidecar != nil {
 		if err := sidecar.MigrateLegacyMemories(repoKey, legacyDir); err != nil {
-			mm.warn("migrate legacy memories failed", zap.Error(err))
+			mm.warn(legacyImportFailedMsg, zap.Error(err))
 		}
 		rows, err := sidecar.LoadMemoriesRows(repoKey)
 		if err != nil {
