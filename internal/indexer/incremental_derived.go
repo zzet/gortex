@@ -212,6 +212,14 @@ func (mi *MultiIndexer) RunIncrementalDerivedPasses(
 	return mi.runIncrementalDerivedPassesTopologyHeld(ctx, plans)
 }
 
+func (mi *MultiIndexer) RunStartupDerivedPasses(ctx context.Context, plans map[string]DerivedInvalidationPlan) (IncrementalDerivedReport, error) {
+	var report IncrementalDerivedReport
+	err := mi.repeatRefusedDerivation(ctx, func() {
+		report = mi.RunIncrementalDerivedPasses(ctx, plans)
+	})
+	return report, err
+}
+
 // runIncrementalDerivedPassesTopologyHeld is the non-reentrant implementation
 // for mutation pipelines that already own the topology-writer gates of every
 // repository the mutation can affect.

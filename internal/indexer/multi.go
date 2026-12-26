@@ -684,6 +684,7 @@ func (mi *MultiIndexer) SeedPendingEnrichAll() int {
 type DeferredPassesResult struct {
 	EnrichScheduled                int
 	EnrichErr                      error
+	DerivedErr                     error
 	ExactCrossRepoComplete         bool
 	CrossRepoComplete              bool
 	CrossRepoMutationRevision      uint64
@@ -3035,12 +3036,12 @@ func (mi *MultiIndexer) scopedGlobalPassesEnabled() bool {
 }
 
 func (mi *MultiIndexer) EndBatch() {
-	mi.EndBatchContext(context.Background())
+	_ = mi.EndBatchContext(context.Background())
 }
 
 // EndBatchContext releases batch mode and gives its derived work the owning
 // producer's cancellation. ResetBatch remains the no-derived-work exit.
-func (mi *MultiIndexer) EndBatchContext(ctx context.Context) {
+func (mi *MultiIndexer) EndBatchContext(ctx context.Context) error {
 	mi.batchMutationGate.Lock()
 	defer mi.batchMutationGate.Unlock()
 
@@ -3056,10 +3057,12 @@ func (mi *MultiIndexer) EndBatchContext(ctx context.Context) {
 
 	// Keep the transition write side through the complete global pass: a
 	// watcher admitted before or during EndBatch runs wholly before or after it.
-	if ctx.Err() != nil {
-		return
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	mi.runGlobalGraphPasses(ctx, state.scope, state.censusEligible)
+	return mi.repeatRefusedDerivation(ctx, func() {
+		mi.runGlobalGraphPasses(ctx, state.scope, state.censusEligible)
+	})
 }
 
 // ResetBatch clears deferred-batch mode WITHOUT running the graph-wide

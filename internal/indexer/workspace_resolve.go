@@ -564,6 +564,25 @@ func refusedRebinds(g graph.Store) int64 {
 	return 0
 }
 
+const derivationTries = 2
+
+func (mi *MultiIndexer) repeatRefusedDerivation(ctx context.Context, derive func()) error {
+	for try := 1; ; try++ {
+		before := refusedRebinds(mi.graph)
+		derive()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if refusedRebinds(mi.graph) == before {
+			return nil
+		}
+		if try == derivationTries {
+			return fmt.Errorf("derive links: %w", resolver.ErrReindexWriteRefused)
+		}
+		mi.logger.Warn("indexer: the store refused a write of the derived links; deriving them again")
+	}
+}
+
 // SetResolveRecoveredRepoHookForTest installs a hook on mi that fires inside
 // ResolveRecoveredRepo at deterministic phase boundaries ("before_publish"
 // before acquiring the reachability topology writer, and "mid_publish" inside
