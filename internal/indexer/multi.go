@@ -2267,6 +2267,7 @@ func (mi *MultiIndexer) runMasterResolveNamesForRepo(repoPrefix string, names []
 	master.SetRetryBridgeRepoPrefix(repoPrefix)
 	mt := time.Now()
 	stats := master.ResolveIncomingForNames(names, []string{repoPrefix})
+	mi.reconcileRetargetedTestCalls(master.TakeRetargetedTestCallFiles())
 	mi.logger.Info("DEFERRED-TIMING master.ResolveIncomingForNames",
 		zap.Duration("elapsed", time.Since(mt)),
 		zap.String("repo", repoPrefix),
@@ -2304,6 +2305,7 @@ func (mi *MultiIndexer) runMasterResolveNames(names []string) *resolver.ResolveS
 	sort.Strings(prefixes)
 	mt := time.Now()
 	stats := master.ResolveIncomingForNames(names, prefixes)
+	mi.reconcileRetargetedTestCalls(master.TakeRetargetedTestCallFiles())
 	mi.logger.Info("DEFERRED-TIMING master.ResolveIncomingForNames",
 		zap.Duration("elapsed", time.Since(mt)),
 		zap.Int("names", len(names)),
