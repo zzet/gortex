@@ -45,6 +45,29 @@ func ResolvePythonInitCalls(g graph.Store) int {
 	}
 
 	initByClass := map[string]*graph.Node{}
+	scoped := isFrameworkScopedView(g)
+	var affectedSites map[pythonInitCallSite]struct{}
+	var callerIDs []string
+	var seenCaller map[string]struct{}
+	if scoped {
+		affectedSites = make(map[pythonInitCallSite]struct{})
+		seenCaller = make(map[string]struct{})
+		for _, e := range candidateCalls {
+			cls := targetNodes[e.To]
+			if cls == nil || cls.Kind != graph.KindType || cls.Language != "python" {
+				continue
+			}
+			affectedSites[pythonInitCallSite{from: e.From, filePath: e.FilePath, line: e.Line}] = struct{}{}
+			if _, ok := seenCaller[e.From]; !ok {
+				seenCaller[e.From] = struct{}{}
+				callerIDs = append(callerIDs, e.From)
+			}
+		}
+		if len(callerIDs) > 0 {
+			reconcileScopedPythonInitEdges(g, callerIDs, affectedSites, targetNodes, initByClass, existing, &synthesized)
+		}
+	}
+
 	var toAdd []*graph.Edge
 	for _, e := range candidateCalls {
 		cls := targetNodes[e.To]
@@ -90,6 +113,99 @@ func ResolvePythonInitCalls(g graph.Store) int {
 		g.AddEdge(edge)
 	}
 	return synthesized
+}
+
+type pythonInitCallSite struct {
+	from     string
+	filePath string
+	line     int
+}
+
+// reconcileScopedPythonInitEdges drops stale `python-init-call` edges at every
+// evaluated call site whose computed `__init__` target changed or disappeared
+// (for example when a subclass gains its own `__init__` or changes its base).
+func reconcileScopedPythonInitEdges(
+	g graph.Store,
+	callerIDs []string,
+	affectedSites map[pythonInitCallSite]struct{},
+	targetNodes map[string]*graph.Node,
+	initByClass map[string]*graph.Node,
+	existing map[graph.EdgeIdentity]bool,
+	synthesized *int,
+) {
+	outByCaller := graph.OutEdgesForNodes(g, callerIDs)
+	synthBySite := make(map[pythonInitCallSite][]*graph.Edge)
+	callsBySite := make(map[pythonInitCallSite][]*graph.Edge)
+	for _, callerID := range callerIDs {
+		for _, e := range outByCaller[callerID] {
+			if e == nil || e.Kind != graph.EdgeCalls {
+				continue
+			}
+			site := pythonInitCallSite{from: e.From, filePath: e.FilePath, line: e.Line}
+			if _, ok := affectedSites[site]; !ok {
+				continue
+			}
+			if IsSynthesizedBy(e, SynthPythonInit) {
+				synthBySite[site] = append(synthBySite[site], e)
+			} else if !graph.IsUnresolvedTarget(e.To) {
+				callsBySite[site] = append(callsBySite[site], e)
+			}
+		}
+	}
+	if len(synthBySite) == 0 {
+		return
+	}
+
+	var missingIDs []string
+	seenMissing := make(map[string]struct{})
+	for site := range synthBySite {
+		for _, e := range callsBySite[site] {
+			if _, ok := targetNodes[e.To]; ok {
+				continue
+			}
+			if _, dup := seenMissing[e.To]; dup {
+				continue
+			}
+			seenMissing[e.To] = struct{}{}
+			missingIDs = append(missingIDs, e.To)
+		}
+	}
+	if len(missingIDs) > 0 {
+		for id, node := range g.GetNodesByIDs(missingIDs) {
+			targetNodes[id] = node
+		}
+	}
+
+	var toRemove []*graph.Edge
+	for site, synthEdges := range synthBySite {
+		desired := make(map[string]bool, len(callsBySite[site]))
+		for _, e := range callsBySite[site] {
+			cls := targetNodes[e.To]
+			if cls == nil || cls.Kind != graph.KindType || cls.Language != "python" {
+				continue
+			}
+			if initNode := resolvePythonInitMethod(g, cls, initByClass); initNode != nil && e.From != initNode.ID {
+				desired[initNode.ID] = true
+			}
+		}
+		for _, se := range synthEdges {
+			id := graph.EdgeIdentityFor(se)
+			if desired[se.To] {
+				existing[id] = true
+				continue
+			}
+			toRemove = append(toRemove, se)
+			if existing[id] {
+				delete(existing, id)
+				if *synthesized > 0 {
+					*synthesized--
+				}
+			}
+		}
+	}
+	if len(toRemove) > 0 {
+		graph.RemoveEdgesExact(g, toRemove)
+	}
 }
 
 func unwrapFrameworkBatchStore(g graph.Store) graph.Store {

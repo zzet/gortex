@@ -96,6 +96,15 @@ func (s *frameworkEdgeBatchStore) ReindexEdges(batch []graph.EdgeReindex) {
 	s.Store.ReindexEdges(batch)
 }
 
+func (s *frameworkEdgeBatchStore) RemoveEdgesExact(edges []*graph.Edge) int {
+	for _, edge := range edges {
+		if edge != nil {
+			delete(s.staged, graph.EdgeIdentityFor(edge))
+		}
+	}
+	return graph.RemoveEdgesExact(s.Store, edges)
+}
+
 func (s *frameworkEdgeBatchStore) EvictFile(filePath string) (nodesRemoved, edgesRemoved int) {
 	// A file eviction can remove declarations and member_of edges together.
 	// Clear before forwarding; a failed/no-op eviction merely loses cache hits.

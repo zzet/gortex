@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // parkRepoIncoming parks the links other repositories keep into repo before
@@ -63,6 +64,9 @@ func parkRepoIncoming(target graph.Store, repo string) ([]graph.EdgeIdentity, er
 			for _, e := range candidates.Site(link.From, link.Line, link.Kind) {
 				if graph.EdgeIdentityFor(e) != link {
 					continue
+				}
+				if resolver.IsSynthesizedBy(e, resolver.SynthPythonInit) {
+					break
 				}
 				if stub := goModuleRestubTarget(e, ""); stub != "" && graph.IsResolvableRefEdge(e.Kind) {
 					// The module pass decides these again from the import.
