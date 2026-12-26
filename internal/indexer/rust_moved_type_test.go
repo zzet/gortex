@@ -68,25 +68,24 @@ func TestSaveMovesRustCallsWithTheirType(t *testing.T) {
 	between := files{"app/src/other.rs": "pub struct Other;\nimpl Other {\n    pub fn run(self) -> u8 { 1 }\n}\n"}
 	at := files{"app/src/arg.rs": reexport, "app/src/arg/moved.rs": rustArg}
 	early := files{"app/src/other.rs": "use crate::arg::moved::Arg;\npub fn early(arg: Arg) { arg.long(\"x\"); }\n"}
-	saved, all := []string{"together"}, []string{"together", "while off"}
+	all := []string{"together", "while off"}
 	for _, tc := range []struct {
 		name  string
 		steps []files
-		how   []string // a start does not know the names that a file no longer declares
 		// The removal of a file reads its callers again. Their test links are made
 		// before the Rust pass links the calls, as in a new index.
 		reread bool
 	}{
-		{"at once", []files{at}, all, false},
-		{"first the new file", []files{moved, old}, saved, false},
-		{"another file in between", []files{moved, between, old}, saved, false},
-		{"first the old file", []files{old, moved}, saved, false},
-		{"first the old file, another one in between", []files{old, between, moved}, saved, false},
-		{"a caller of the new type in between", []files{moved, early, old}, saved, false},
-		{"there and back", []files{at, back}, all, true},
-		{"another signature", []files{{"app/src/arg.rs": strings.ReplaceAll(rustArg, "l: &str", "l: &str, short: bool")}}, all, false},
+		{"at once", []files{at}, false},
+		{"first the new file", []files{moved, old}, false},
+		{"another file in between", []files{moved, between, old}, false},
+		{"first the old file", []files{old, moved}, false},
+		{"first the old file, another one in between", []files{old, between, moved}, false},
+		{"a caller of the new type in between", []files{moved, early, old}, false},
+		{"there and back", []files{at, back}, true},
+		{"another signature", []files{{"app/src/arg.rs": strings.ReplaceAll(rustArg, "l: &str", "l: &str, short: bool")}}, false},
 	} {
-		for _, how := range tc.how {
+		for _, how := range all {
 			t.Run(tc.name+"/"+how, func(t *testing.T) {
 				w, now := saveRustSteps(t, rustArgFiles(), tc.steps, how)
 				requireRustCallsFollowed(t, w, now, !tc.reread)

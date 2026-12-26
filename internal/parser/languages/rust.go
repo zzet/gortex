@@ -469,7 +469,11 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	assertedArc := emitRustAssertedFields(root, funcRanges, filePath, src, result)
 	parentGlobNames, parentGlob := rustParentGlobImports(root, src)
-	selectorEvidence := map[string]string{}
+	type selectorSite struct {
+		line int
+		name string
+	}
+	selectors := make(map[selectorSite]int)
 	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
 		if callerID == "" {
@@ -500,22 +504,14 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			} else {
 				bindings := rustReceiverBindings{paramsByFunc[callerID], fallibleLocals[callerID], locals, src}
 				edge.Meta = bindings.selector(c)
-				// Same-line selector calls with the same name but
-				// different receiver evidence would collapse to one
-				// graph edge (identity is from/to/kind/file/line),
-				// overwriting the first call's evidence. Give later
-				// distinct evidence its own placeholder identity;
-				// identical evidence keeps collapsing as before.
+				// A graph edge is keyed by caller, target, kind, file and line.
+				// Keep each receiver until we know if the targets really coincide.
 				if strings.HasPrefix(target, "*.") {
-					sig := rustSelectorCollisionSig(c, edge.Meta)
-					ekey := callerID + "\x00" + target + "\x00" + strconv.Itoa(c.line)
-					if prev, seen := selectorEvidence[ekey]; seen {
-						if prev != sig {
-							edge.To = graph.UnresolvedMarker + "rust_recvsel/" + sig + "/" + target
-						}
-					} else {
-						selectorEvidence[ekey] = sig
+					site := selectorSite{c.line, c.name}
+					if ordinal := selectors[site]; ordinal != 0 {
+						edge.To = graph.UnresolvedMarker + "rust_recvsel/" + strconv.Itoa(ordinal) + "/" + target
 					}
+					selectors[site]++
 				}
 			}
 			// Record a self/Self receiver so the Rust scope resolver can
