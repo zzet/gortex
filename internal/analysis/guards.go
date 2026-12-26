@@ -46,6 +46,16 @@ func matchesAnyGlob(p string, globs []string) bool {
 	return false
 }
 
+// GuardRuleCovers reports whether EvaluateGuards would test the rule against a
+// changed symbol in filePath: the rule has a kind EvaluateGuards evaluates,
+// filePath is under its Source and no Except glob matches it.
+func GuardRuleCovers(rule config.GuardRule, filePath string) bool {
+	if rule.Kind != "co-change" && rule.Kind != "boundary" {
+		return false
+	}
+	return graphpath.HasPrefix(filePath, rule.Source) && !matchesAnyGlob(filePath, rule.Except)
+}
+
 // EvaluateGuards checks the given guard rules against a set of changed symbol IDs
 // and the graph's edge structure, returning any violations found.
 //
@@ -122,10 +132,7 @@ func evaluateBoundary(g graph.Reader, rule config.GuardRule, changedNodes []*gra
 	seen := make(map[string]bool)
 
 	for _, n := range changedNodes {
-		if !graphpath.HasPrefix(n.FilePath, rule.Source) {
-			continue
-		}
-		if matchesAnyGlob(n.FilePath, rule.Except) {
+		if !GuardRuleCovers(rule, n.FilePath) {
 			continue
 		}
 
