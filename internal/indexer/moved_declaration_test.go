@@ -127,8 +127,9 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 			[]string{"3 crates/one/src/a.rs::Config.load, 4 crates/one/src/a.rs::Config.new, 5 crates/one/src/a.rs::Config.new, 6 crates/one/src/a.rs::Config.new, 6 open"}},
 		{"another name and a new method, exported under the old name", files{"src/lib.rs": "pub mod a;\npub mod user;\npub use a::Config;\n", "src/a.rs": conf, "src/user.rs": use("crate")},
 			[]files{{"src/a.rs": strings.ReplaceAll(conf, "Config", "Settings") + "impl Settings {\n    pub fn more(&self) {}\n}\n", "src/lib.rs": "pub mod a;\npub mod user;\npub use a::Settings as Config;\n"}},
-			// A new index leaves the calls open that name such a type in their path.
-			[]string{"3 src/a.rs::Settings.load, 4 open, 5 open, 6 open, 6 src/a.rs::Settings.load"}},
+			// A new index leaves the calls open that name such a type in their path, and since
+			// #2980 also a call on what such a call returns.
+			[]string{"3 src/a.rs::Settings.load, 4 open, 5 open, 6 open, 6 open"}},
 		{"another type with its only method appears while it is away", files{"src/lib.rs": "pub mod a;\npub mod user;\n", "src/a.rs": only("Config", ""), "src/user.rs": "use crate::a::Config;\npub fn go() {\n    Config::new();\n    crate::a::Config::new();\n}\n"},
 			[]files{{"src/a.rs": "mod inner;\npub use inner::Config;\n" + only("Other", "    pub fn load(&self) {}\n")}, {"src/a/inner.rs": only("Config", "")}},
 			[]string{"3 open, 4 open", "3 src/a/inner.rs::Config.new, 4 src/a/inner.rs::Config.new"}},
@@ -157,9 +158,9 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 			[]files{{"one/src/lib.rs": ""}, {"crates/one/Cargo.toml": toml, "crates/one/src/lib.rs": conf}},
 			[]string{"3 open, 4 three/src/lib.rs::Config.new, 5 open, 5 three/src/lib.rs::Config.new", "3 crates/one/src/lib.rs::Config.load, 4 three/src/lib.rs::Config.new, 5 open, 5 three/src/lib.rs::Config.new"}},
 		{"a trait method gets another signature, the calling file has a function of the name", files{"src/lib.rs": "pub mod a;\npub mod x;\npub mod user;\n", "src/x.rs": "pub struct X;\n", "src/a.rs": "pub trait Parse { fn parse(&self); }\nimpl Parse for crate::x::X {\n    fn parse(&self) {}\n}\n",
-			"src/user.rs": "use crate::a::Parse;\nuse crate::x::X;\npub fn go(x: X) {\n    x.parse();\n    build().parse();\n}\npub fn parse() {}\n"},
-			[]files{{"src/a.rs": "pub trait Parse { fn parse(&self, deep: bool); }\nimpl Parse for crate::x::X {\n    fn parse(&self, deep: bool) {}\n}\n"}, {"src/a.rs": "pub trait Parse { fn parse(&self, deep: bool); }\n"}},
-			[]string{"4 src/a.rs::Parse.parse, 5 open, 5 open", "4 src/a.rs::Parse.parse, 5 open, 5 src/a.rs::Parse.parse"}},
+			"src/user.rs": "use crate::a::Parse;\npub fn go(x: &Parse) {\n    x.parse();\n    build().parse();\n}\npub fn parse() {}\n"},
+			[]files{{"src/pad1.rs": rsNone}, {"src/a.rs": "pub trait Parse { fn parse(&self, deep: bool); }\nimpl Parse for crate::x::X {\n    fn parse(&self, deep: bool) {}\n}\n"}, {"src/a.rs": "pub trait Parse { fn parse(&self, deep: bool); }\n"}, {"src/a.rs": "pub trait Parse {}\n"}},
+			[]string{"3 src/a.rs::Parse.parse, 4 open, 4 open", "", "3 src/a.rs::Parse.parse, 4 open, 4 src/a.rs::Parse.parse", "3 open, 4 open, 4 open"}},
 		{"two of one name to mod.rs in one save", two,
 			[]files{{"src/a.rs": "", "src/b.rs": "", "src/a/mod.rs": conf, "src/b/mod.rs": twin}},
 			[]string{"3 src/a/mod.rs::Config.load, 4 open, 5 src/a/mod.rs::Config.new, 6 open, 6 open"}},
@@ -229,7 +230,9 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 			[]string{"5 pkg/second.py::Rect.area", ""}},
 		{"python: another name, the old one beside it, then the new one changes", files{"pkg/__init__.py": "", "pkg/first.py": rect("w"), "user.py": "from pkg import first\n\n\ndef go(r):\n    return r.area(1)\n"},
 			[]files{{"pkg/first.py": area("w")}, {"pkg/first.py": area("w") + "\n\n" + rect("w")}, {"pkg/first.py": area("w, h=1") + "\n\n" + rect("w")}},
-			[]string{"5 pkg/first.py::Area.area", "", ""}},
+			// Nothing says what r is. With two methods of the name the call is open since #2980, as
+			// in a new index.
+			[]string{"5 pkg/first.py::Area.area", "5 open", ""}},
 		{"go: the same", files{"go.mod": "module app\n\ngo 1.22\n", "one/one.go": goOne("One", ""), "use/user.go": "package use\n\nimport \"app/one\"\n\nfunc Use() int { return one.Make().Turn() }\n"},
 			[]files{{"one/one.go": goOne("Uno", "")}, {"one/one.go": goOne("Uno", "") + goBeside}, {"one/one.go": goOne("Uno", "n ...int") + goBeside}},
 			[]string{"5 one/one.go::Make, 5 one/one.go::Uno.Turn", "5 one/one.go::Make, 5 open", ""}},

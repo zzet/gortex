@@ -376,6 +376,53 @@ func TestFunctionValuesKeepTheirTargetWhenSavesJoin(t *testing.T) {
 	}
 }
 
+// A Go file's values lead only to packages that it imports. When two saves of it
+// join, the links of before the first one hold only if the import is still as it
+// was before the first one.
+func TestGoFunctionValuesFollowAnImportThatAJoinedSaveChanges(t *testing.T) {
+	const (
+		body    = "\ntype entry struct{ Caption string }\n\nfunc title(e entry) { show(e.Caption) }\n\nfunc show(any) {}\n"
+		without = "package report\n\n\n\n\n" + body
+		with    = "package report\n\nimport \"example.com/p/shapes\"\n\nvar _ shapes.Shape\n" + body
+	)
+	index := func(report string) *catchupCarryFixture {
+		return newCatchupCarryFixture(t, map[string]string{
+			"go.mod":           "module example.com/p\n\ngo 1.22\n",
+			"shapes/shape.go":  "package shapes\n\ntype Shape struct{}\n\nfunc (Shape) Caption() string { return \"\" }\n",
+			"report/report.go": report,
+		})
+	}
+	values := func(g graph.Store) (rows []string) {
+		for _, row := range allEdges(g) {
+			if strings.Contains(row, "repo/report/report.go::title -references-> ") {
+				rows = append(rows, row)
+			}
+		}
+		return rows
+	}
+	linked, open := values(index(with).store), values(index(without).store)
+	require.Contains(t, fmt.Sprint(linked), "repo/shapes/shape.go::Shape.Caption")
+	require.NotContains(t, fmt.Sprint(open), "repo/shapes/shape.go::Shape.Caption")
+	for name, tc := range map[string]struct {
+		start, first, second string
+		want                 []string
+	}{
+		"added in the first save":    {without, with, with + "\n", linked},
+		"added in the second save":   {without, without + "\n", with, linked},
+		"removed in the first save":  {with, without, without + "\n", open},
+		"removed in the second save": {with, with + "\n", without, open},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := index(tc.start)
+			f.park(t, "report/report.go", tc.first)
+			f.park(t, "report/report.go", tc.second)
+			_, err := f.idx.resumeCatchup(nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, values(f.store))
+		})
+	}
+}
+
 // The state of the second file is read while the links derived from the first
 // one are missing. A value that is a function of the first file keeps its link.
 func TestFunctionValuesOfAnotherFileStayWhenSavesJoin(t *testing.T) {

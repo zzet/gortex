@@ -60,7 +60,7 @@ func newCatchupCarryFixtureFor(t *testing.T, registry *parser.Registry, files ma
 	t.Cleanup(func() { _ = store.Close() })
 	f.store = store
 	for name, content := range files {
-		writeFile(t, filepath.Join(f.root, name), content)
+		writeFileMk(t, filepath.Join(f.root, name), content)
 	}
 	f.entry = config.RepoEntry{Path: f.root, Name: "repo"}
 	f.cm.Global().ReplaceRepos([]config.RepoEntry{f.entry})
