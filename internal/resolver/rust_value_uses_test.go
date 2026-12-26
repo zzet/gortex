@@ -403,3 +403,35 @@ mod mixed {
 		})
 	}
 }
+
+// A path that ends in a value also uses the type in front of it. A module in
+// front of it is not a type, and the value is not a type of the same name.
+func TestRustValuePathKeepsItsType(t *testing.T) {
+	const caller = "src/call.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		"src/lib.rs":    "pub mod kinds;\npub mod limits;\npub mod other;\npub mod call;\n",
+		"src/kinds.rs":  "pub enum Kind { Alpha, Beta }\npub struct Config;\nimpl Config { pub const SIZE: u32 = 1; }\n",
+		"src/limits.rs": "pub const MAX: u32 = 1;\n",
+		"src/other.rs":  "#[allow(non_camel_case_types)]\npub struct limits;\npub struct MAX;\n",
+		caller: `use crate::kinds::{Config, Kind};
+fn take(_: Kind) {}
+fn variant() { take(Kind::Alpha); }
+fn associated() -> u32 { let size = Config::SIZE; size }
+fn constant() -> u32 { let max = crate::limits::MAX; max }
+`,
+	})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	for fn, want := range map[string][]string{
+		"variant":    {"src/kinds.rs::Kind", "src/kinds.rs::Kind.Alpha"},
+		"associated": {"src/kinds.rs::Config"},
+		"constant":   {"src/limits.rs::MAX"},
+	} {
+		for _, to := range want {
+			requireEdge(t, g, caller+"::"+fn, to, graph.EdgeReferences, fn)
+		}
+	}
+	for _, edge := range g.GetOutEdges(caller + "::constant") {
+		require.False(t, strings.HasPrefix(edge.To, "src/other.rs::"), "constant also leads to %s", edge.To)
+	}
+}
