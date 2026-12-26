@@ -115,7 +115,12 @@ func scanRustMacroModuleTree(tt *sitter.Node, src []byte, atRoot bool, out *[]ru
 			continue
 		}
 		nameNode := tt.Child(i + 1)
-		if !isRustMacroTokenLeaf(nameNode) || !isRustModuleName(nameNode.Content(src)) {
+		if !isRustMacroTokenLeaf(nameNode) {
+			continue
+		}
+		// A raw identifier name (mod r#type;) loses its r# prefix.
+		modName := strings.TrimPrefix(nameNode.Content(src), "r#")
+		if !isRustModuleName(modName) {
 			continue
 		}
 		after := tt.Child(i + 2)
@@ -128,7 +133,7 @@ func scanRustMacroModuleTree(tt *sitter.Node, src []byte, atRoot bool, out *[]ru
 			continue
 		}
 		mod := rustMacroModule{
-			name:       nameNode.Content(src),
+			name:       modName,
 			line:       int(c.StartPoint().Row) + 1,
 			end:        int(after.EndPoint().Row) + 1,
 			declOnly:   declOnly,
@@ -157,6 +162,29 @@ func scanRustMacroModuleTree(tt *sitter.Node, src []byte, atRoot bool, out *[]ru
 					mod.atRoot = false
 				}
 				j--
+			case prev.Type() == "token_tree" && strings.HasPrefix(text, "["):
+				// An attribute body: in a token tree the `#` (and the
+				// inner-attribute `!`) are separate raw tokens just
+				// before the bracket tree, not part of it.
+				k := j - 1
+				for k >= 0 && isRustCommentToken(tt.Child(k)) {
+					k--
+				}
+				if k >= 0 && tt.Child(k) != nil && tt.Child(k).Content(src) == "!" {
+					k--
+					for k >= 0 && isRustCommentToken(tt.Child(k)) {
+						k--
+					}
+				}
+				if k < 0 || tt.Child(k) == nil || tt.Child(k).Content(src) != "#" {
+					mod.atRoot = false // a bracket grouping may redirect the file
+					j = -1
+					break
+				}
+				if isRustPathAttributeBody(text) {
+					mod.atRoot = false
+				}
+				j = k - 1
 			case prev.Type() == "token_tree" && strings.HasPrefix(text, "("):
 				// pub(crate)/pub(super)/pub(in …) visibility grouping.
 				k := j - 1
@@ -215,6 +243,14 @@ func isRustCommentToken(n *sitter.Node) bool {
 func isRustPathAttribute(text string) bool {
 	compact := strings.Join(strings.Fields(text), "")
 	return strings.HasPrefix(compact, "#[path=")
+}
+
+// isRustPathAttributeBody reports whether a bracket attribute body
+// ([path = "..."], the `#` standing outside it in a token tree) is the
+// path attribute.
+func isRustPathAttributeBody(text string) bool {
+	compact := strings.Join(strings.Fields(text), "")
+	return strings.HasPrefix(strings.TrimPrefix(compact, "["), "path=")
 }
 
 func isRustModuleName(name string) bool {

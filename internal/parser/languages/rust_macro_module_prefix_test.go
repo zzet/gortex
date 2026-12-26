@@ -28,6 +28,7 @@ feature! {
     pub(crate) mod inner;
     pub mod plain;
     mod after;
+    mod r#type;
 }
 `))
 	require.NoError(t, err)
@@ -49,6 +50,7 @@ feature! {
 	require.Equal(t, VisibilityInternal, atDefault("inner").Meta["visibility"])
 	require.Equal(t, VisibilityPublic, atDefault("plain").Meta["visibility"])
 	atDefault("after")
+	atDefault("type")
 
 	moved, ok := byName["moved"]
 	require.True(t, ok, "path-attributed module exists")
