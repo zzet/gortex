@@ -201,6 +201,36 @@ func TestCritiqueReview_MaxBytesBudget(t *testing.T) {
 	require.LessOrEqual(t, len(toolText(res)), 4096, "the response respects a tight byte budget")
 }
 
+// Findings are critiqued against the changeset diff. When git cannot produce
+// it, the call fails before the model is asked.
+func TestCritiqueReview_GitFailureIsAnError(t *testing.T) {
+	dir, _, _, _ := siblingDiffGitRepo(t)
+	srv := indexedSiblingServer(t, dir)
+	var prompts []string
+	srv.critiqueLLMGenOverride = func() review.LLMGen {
+		return func(_ context.Context, prompt string, _ int) (string, error) {
+			prompts = append(prompts, prompt)
+			return "[]", nil
+		}
+	}
+	call := func(base string) (bool, string) {
+		res := callToolByName(t, srv, t.Context(), "critique_review", map[string]any{
+			"findings": critiqueFindingsJSON, "base": base,
+		})
+		return res.IsError, toolText(res)
+	}
+
+	isErr, text := call("no-such-ref")
+	require.True(t, isErr, "got: %s", text)
+	require.Contains(t, text, "git diff failed")
+	require.Empty(t, prompts, "the model must not be asked without the diff")
+
+	isErr, text = call("base-ref")
+	require.False(t, isErr, "got: %s", text)
+	require.Len(t, prompts, 1)
+	require.Contains(t, prompts[0], "diff --git")
+}
+
 // TestCritiqueReview_InvalidFindingsJSON returns a structured error for malformed
 // findings input.
 func TestCritiqueReview_InvalidFindingsJSON(t *testing.T) {
