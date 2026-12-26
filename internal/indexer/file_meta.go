@@ -306,6 +306,9 @@ type reparsePendingEnrichmentBatch struct {
 	// to the deferred resolver catch-up (resolver_scope.go).
 	deferredPriorDeclarations map[string]resolver.DeclarationSurface
 	deferredPriorPending      []*graph.Edge
+	// deletedNames are the stub keys of what each deleted file declared
+	// (withDeletedNames).
+	deletedNames map[string]resolver.DeclarationSurface
 	// First structural observation is independent of declaration eligibility:
 	// a C# visibility change or an empty pending set must still mark the file.
 	deferredResolverFiles map[string]struct{}
