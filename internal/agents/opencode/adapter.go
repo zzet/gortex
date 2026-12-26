@@ -22,7 +22,8 @@
 //	  }
 //	}
 //
-// We preserve any existing $schema reference and add one if absent.
+// OpenCode 2 nests servers under mcp.servers and uses disabled instead
+// of enabled. We preserve an existing $schema reference.
 //
 // # What lands where
 //
@@ -40,14 +41,18 @@
 package opencode
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/internalutil"
+	"github.com/zzet/gortex/internal/platform"
+	"github.com/zzet/gortex/internal/version"
 )
 
 const Name = "opencode"
@@ -136,26 +141,81 @@ func isRealUserHome(home string) bool {
 	return err == nil && real != "" && real == home
 }
 
-// upsertMCPServer returns the mutation both scopes share. Project and
-// user configs take the identical `mcp.gortex` entry, and OpenCode's
-// schema differs enough from the canonical shape (a `command` array
-// rather than command+args, `environment` rather than `env`) that a
-// second copy of it would be a standing invitation to drift.
-func upsertMCPServer(opts agents.ApplyOpts) func(map[string]any, bool) (bool, error) {
-	return func(root map[string]any, _ bool) (bool, error) {
-		mcpSection, ok := root["mcp"].(map[string]any)
-		if !ok {
-			mcpSection = make(map[string]any)
+// OpenCode prints either "1.x.y" or "opencode v2.x.y". A missing CLI or
+// an unrecognised banner leaves the existing layout in charge.
+func openCodeMajor() int {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "opencode", "--version")
+	platform.ConfigureBackgroundCommand(cmd)
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err == nil {
+		for _, field := range strings.Fields(string(out)) {
+			if v, err := version.Parse(field); err == nil {
+				return v.Major
+			}
 		}
-		if _, exists := mcpSection["gortex"]; exists && !opts.Force {
+	}
+	return 0
+}
+
+// Both installation scopes share the layout and migration rules.
+func upsertMCPServer(opts agents.ApplyOpts) func(map[string]any, bool) (bool, error) {
+	major := openCodeMajor()
+	return func(root map[string]any, _ bool) (bool, error) {
+		mcp, ok := root["mcp"].(map[string]any)
+		if !ok {
+			if root["mcp"] != nil {
+				return false, fmt.Errorf("expected mcp to be an object")
+			}
+			mcp = make(map[string]any)
+		}
+		servers, nested := mcp["servers"].(map[string]any)
+		// In v1 "servers" can itself be a user-defined server. Nesting
+		// gortex inside that entry would leave it invisible to OpenCode.
+		_, namedServer := servers["type"].(string)
+		v2 := major >= 2 || (major == 0 && nested && !namedServer)
+		if v2 && namedServer {
+			return false, fmt.Errorf("mcp.servers is a legacy server, rename it before installing OpenCode 2 support")
+		}
+		if !v2 {
+			servers = mcp
+		} else if !nested {
+			if mcp["servers"] != nil {
+				return false, fmt.Errorf("expected mcp.servers to be an object")
+			}
+			servers = make(map[string]any)
+		}
+		if _, exists := servers["gortex"]; exists && !opts.Force {
 			return false, nil
 		}
-		mcpSection["gortex"] = map[string]any{
-			"type":    "local",
-			"command": []string{"gortex", "mcp"},
-			"enabled": true,
+
+		entry := map[string]any{"type": "local", "command": []string{"gortex", "mcp"}}
+		if v2 {
+			// Keep custom commands, environment and explicit preferences.
+			if old, exists := mcp["gortex"]; exists && !opts.Force {
+				entry, ok = old.(map[string]any)
+				if !ok {
+					return false, fmt.Errorf("cannot migrate non-object mcp.gortex")
+				}
+				if enabled, ok := entry["enabled"].(bool); ok {
+					if _, set := entry["disabled"]; !set {
+						entry["disabled"] = !enabled
+					}
+					delete(entry, "enabled")
+				}
+			}
+			if _, set := entry["codemode"]; !set {
+				entry["codemode"] = false
+			}
+			delete(mcp, "gortex")
+			mcp["servers"] = servers
+		} else {
+			entry["enabled"] = true
 		}
-		root["mcp"] = mcpSection
+		servers["gortex"] = entry
+		root["mcp"] = mcp
 		if _, hasSchema := root["$schema"]; !hasSchema {
 			root["$schema"] = SchemaURL
 		}
@@ -213,7 +273,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 			internalutil.Logf(env.Stderr, "[gortex init] note: %s is no longer read by OpenCode; writing the MCP config to %s instead", legacy, filepath.Base(path))
 		}
 	}
-	action, err := agents.MergeJSON(env.Stderr, path, upsertMCPServer(opts), opts)
+	action, err := agents.MergeJSONC(env.Stderr, path, upsertMCPServer(opts), opts)
 	if err != nil {
 		return res, err
 	}
@@ -264,7 +324,7 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 	}
 	internalutil.Logf(env.Stderr, "[gortex install] setting up OpenCode integration...")
 
-	mcpAction, err := agents.MergeJSON(env.Stderr, GlobalConfigPath(env.Home), upsertMCPServer(opts), opts)
+	mcpAction, err := agents.MergeJSONC(env.Stderr, GlobalConfigPath(env.Home), upsertMCPServer(opts), opts)
 	if err != nil {
 		return fmt.Errorf("opencode global config: %w", err)
 	}

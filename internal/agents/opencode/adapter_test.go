@@ -15,6 +15,7 @@ import (
 // `opencode.json`, the file OpenCode actually reads (not the legacy
 // `.opencode/config.json`).
 func TestOpenCodeUsesMCPSectionKey(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // Exercise the legacy layout without a host CLI.
 	env, _ := agentstest.NewEnv(t)
 	// `.opencode/` is OpenCode's detection sentinel (it holds agents,
 	// commands, skills) — present, but the MCP config does not live in it.
@@ -64,6 +65,7 @@ func TestOpenCodeUsesMCPSectionKey(t *testing.T) {
 // already has an opencode.json, we merge into it without clobbering
 // the user's own keys, rather than creating a competing file.
 func TestOpenCodeMergesIntoExistingJSON(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // Exercise the legacy layout without a host CLI.
 	env, _ := agentstest.NewEnv(t)
 	cfgPath := filepath.Join(env.Root, "opencode.json")
 	agentstest.WriteJSON(t, cfgPath, map[string]any{
@@ -106,6 +108,7 @@ func TestOpenCodeMergesIntoExistingJSON(t *testing.T) {
 // we merge into, the user's data survives, and no competing
 // opencode.json is created.
 func TestOpenCodeMergesIntoExistingJSONC(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // Exercise the legacy layout without a host CLI.
 	env, _ := agentstest.NewEnv(t)
 	jsoncPath := filepath.Join(env.Root, "opencode.jsonc")
 	const jsonc = `{

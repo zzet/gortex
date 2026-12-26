@@ -25,6 +25,7 @@ import (
 
 // TestGlobalInstallRegistersTheMCPServer is the direct regression.
 func TestGlobalInstallRegistersTheMCPServer(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // Exercise the legacy layout without a host CLI.
 	env, _ := globalEnv(t)
 
 	if _, err := New().Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
@@ -48,6 +49,7 @@ func TestGlobalInstallRegistersTheMCPServer(t *testing.T) {
 // as a test, so a future change that adds another user-level teaching
 // surface cannot reintroduce the same asymmetry by accident.
 func TestGlobalInstallNeverShipsGuidanceWithoutTools(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // Exercise the legacy layout without a host CLI.
 	env, _ := globalEnv(t)
 
 	if _, err := New().Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
@@ -79,6 +81,7 @@ func TestGlobalInstallNeverShipsGuidanceWithoutTools(t *testing.T) {
 // TestGlobalInstallPreservesAUserConfig pins the merge: we add one key to
 // a file the user owns and touch nothing else in it.
 func TestGlobalInstallPreservesAUserConfig(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // Exercise the legacy layout without a host CLI.
 	env, _ := globalEnv(t)
 	writeOpenCodeFile(t, filepath.Join(globalConfigDir(env.Home), "opencode.json"), userGlobalOpenCodeConfig)
 
@@ -116,6 +119,7 @@ func TestGlobalConfigPathPrefersAnExistingJSONC(t *testing.T) {
 // TestGlobalInstallMergesIntoAJSONCConfig is the end-to-end of the above:
 // the comment-bearing file is the one that gains the server.
 func TestGlobalInstallMergesIntoAJSONCConfig(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // Exercise the legacy layout without a host CLI.
 	env, _ := globalEnv(t)
 	jsonc := filepath.Join(globalConfigDir(env.Home), "opencode.jsonc")
 	writeOpenCodeFile(t, jsonc, "{\n  // hand written\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n")

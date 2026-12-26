@@ -677,10 +677,11 @@ omp plugin install github:gortexhq/ohmypi
 The MCP config is written to a root `opencode.json` (or merged into an
 existing `opencode.json` / `opencode.jsonc`) — the files OpenCode
 actually reads. It does **not** read `.opencode/config.json`, which
-Gortex wrote historically. OpenCode's schema also differs from the
-canonical form: top-level `mcp.<name>` (not `mcpServers`), `command` is
-an array, env key is `environment`, plus a `$schema` pointer at
-`https://opencode.ai/config.json`.
+Gortex wrote historically. OpenCode 1 uses `mcp.gortex`. On OpenCode 2,
+Gortex registers `mcp.servers.gortex` with `codemode: false` for direct
+calls and moves an existing legacy entry there, retaining custom commands,
+environment variables and disabled status. Both layouts use a `command`
+array and the `environment` key. Global uninstall recognizes both layouts.
 
 ### openclaw
 
