@@ -564,6 +564,79 @@ func refusedRebinds(g graph.Store) int64 {
 	return 0
 }
 
+const (
+	derivationTries       = 2
+	derivationRetryBudget = 5 * time.Second
+)
+
+func (mi *MultiIndexer) SetDerivationRetryBudgetForTest(budget time.Duration) {
+	mi.derivationBudget = budget
+}
+
+func (mi *MultiIndexer) retryBudget() time.Duration {
+	if mi.derivationBudget > 0 {
+		return mi.derivationBudget
+	}
+	return derivationRetryBudget
+}
+
+func (mi *MultiIndexer) graphWithRebindBudget(budget time.Duration) graph.Store {
+	if limiter, ok := mi.graph.(interface {
+		WithRebindWaitBudget(time.Duration) graph.Store
+	}); ok {
+		return limiter.WithRebindWaitBudget(budget)
+	}
+	return mi.graph
+}
+
+// RetryStartupDerivation derives the links of the whole graph again, without
+// resolving references. It holds the batch gate's write side meanwhile, so edits
+// wait for it, and it fails if the store refuses one of its writes, as in
+// RetryStartupResolve: keep the two in step.
+func (mi *MultiIndexer) RetryStartupDerivation(ctx context.Context) error {
+	mi.batchMutationGate.Lock()
+	held := time.Now()
+	defer func() {
+		mi.batchMutationGate.Unlock()
+		mi.logger.Info("indexer: startup derivation retry released mutation admission", zap.Duration("held", time.Since(held)))
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
+	defer finishTopologyMutation(true)
+	refusedBefore := refusedRebinds(mi.graph)
+	mi.runGlobalGraphPassesOn(ctx, mi.graphWithRebindBudget(mi.retryBudget()), nil, false)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if refusedRebinds(mi.graph) != refusedBefore {
+		return fmt.Errorf("derive links: %w", resolver.ErrReindexWriteRefused)
+	}
+	return nil
+}
+
+func (mi *MultiIndexer) repeatRefusedDerivation(ctx context.Context, derive func(graph.Store)) error {
+	g := mi.graph
+	for try := 1; ; try++ {
+		before := refusedRebinds(mi.graph)
+		started := time.Now()
+		derive(g)
+		took := time.Since(started)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if refusedRebinds(mi.graph) == before {
+			return nil
+		}
+		if try == derivationTries {
+			return fmt.Errorf("derive links: %w", resolver.ErrReindexWriteRefused)
+		}
+		mi.logger.Warn("indexer: the store refused a write of the derived links; deriving them again")
+		g = mi.graphWithRebindBudget(min(mi.retryBudget(), took))
+	}
+}
+
 // SetResolveRecoveredRepoHookForTest installs a hook on mi that fires inside
 // ResolveRecoveredRepo at deterministic phase boundaries ("before_publish"
 // before acquiring the reachability topology writer, and "mid_publish" inside
