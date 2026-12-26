@@ -50,29 +50,41 @@ func (r *Resolver) ResolvePHPOverrideDispatchInFiles(files []string) int {
 		}
 	}
 	r.phpDispatchFiles = set
-	r.phpDispatchDirect, r.phpDispatchClosure = r.phpTypeHierarchy()
+	r.phpDispatchLazy = newPHPLazyHierarchy(r)
+	r.phpDispatchDirect, r.phpDispatchClosure = r.phpDispatchLazy.direct, r.phpDispatchLazy.closure
 	r.phpDispatchHierarchyBuilt = true
 	defer func() {
 		r.phpDispatchFiles = nil
 		r.phpDispatchDirect, r.phpDispatchClosure = nil, nil
 		r.phpDispatchHierarchyBuilt = false
+		r.phpDispatchLazy = nil
 	}()
 	// The importers' own call edges, not the whole unresolved census. A
 	// deletion reparse has already read these files; the census grows with
 	// the index and then filters back down to the same files.
-	n := r.resolvePHPOverrideDispatchCandidates(overrideDispatchCandidates{exact: true, direct: r.phpDispatchFileCalls(true)})
-	if heuristic := r.heuristicPHPDispatchEdges(); len(heuristic) > 0 {
+	scope := r.loadPHPDispatchScope()
+	n := r.resolvePHPOverrideDispatchCandidates(overrideDispatchCandidates{exact: true, direct: r.phpDispatchFileCalls(scope, true)})
+	// The first pass rewrites and adds call edges. The heuristic step and
+	// the sibling restore inspect those writes, so the out-edge snapshot is
+	// refreshed once after that pass. The file-node list is not read again.
+	scope.reload(r.graph)
+	if heuristic := r.heuristicPHPDispatchEdges(scope); len(heuristic) > 0 {
 		n += r.resolvePHPOverrideDispatchCandidates(overrideDispatchCandidates{exact: true, direct: heuristic})
+		scope.reload(r.graph)
 	}
-	n += r.restorePHPInterfaceOverrideSiblings()
+	n += r.restorePHPInterfaceOverrideSiblings(scope)
 	return n
 }
 
-// phpDispatchFileCalls returns call edges recorded in the scoped files.
-// unresolvedOnly keeps the unresolved member calls the census used to supply.
-func (r *Resolver) phpDispatchFileCalls(unresolvedOnly bool) []*graph.Edge {
+// phpDispatchScope is the file nodes and out-edges of one scoped dispatch.
+type phpDispatchScope struct {
+	ids  []string
+	outs map[string][]*graph.Edge
+}
+
+func (r *Resolver) loadPHPDispatchScope() phpDispatchScope {
 	if r == nil || r.graph == nil || len(r.phpDispatchFiles) == 0 {
-		return nil
+		return phpDispatchScope{}
 	}
 	var ids []string
 	for file := range r.phpDispatchFiles {
@@ -82,8 +94,24 @@ func (r *Resolver) phpDispatchFileCalls(unresolvedOnly bool) []*graph.Edge {
 			}
 		}
 	}
+	return phpDispatchScope{ids: ids, outs: graph.OutEdgesForNodes(r.graph, ids)}
+}
+
+func (s *phpDispatchScope) reload(g graph.Store) {
+	if s == nil || g == nil {
+		return
+	}
+	s.outs = graph.OutEdgesForNodes(g, s.ids)
+}
+
+// phpDispatchFileCalls returns call edges recorded in the scoped files.
+// unresolvedOnly keeps the unresolved member calls the census used to supply.
+func (r *Resolver) phpDispatchFileCalls(scope phpDispatchScope, unresolvedOnly bool) []*graph.Edge {
+	if r == nil || len(r.phpDispatchFiles) == 0 {
+		return nil
+	}
 	var edges []*graph.Edge
-	for _, outs := range graph.OutEdgesForNodes(r.graph, ids) {
+	for _, outs := range scope.outs {
 		for _, edge := range outs {
 			if edge == nil || edge.Kind != graph.EdgeCalls || edge.IsSpeculative() {
 				continue
@@ -108,21 +136,13 @@ func (r *Resolver) phpDispatchFileCalls(unresolvedOnly bool) []*graph.Edge {
 // confirmed or property bind stays, and a sibling is added only when this
 // caller does not already have that target, which is the whole-graph
 // idempotency rule.
-func (r *Resolver) restorePHPInterfaceOverrideSiblings() int {
+func (r *Resolver) restorePHPInterfaceOverrideSiblings(scope phpDispatchScope) int {
 	if r == nil || r.graph == nil || len(r.phpDispatchFiles) == 0 {
 		return 0
 	}
 	_, closure := r.phpDispatchHierarchy()
-	var ids []string
-	for file := range r.phpDispatchFiles {
-		for _, node := range r.graph.GetFileNodes(file) {
-			if node != nil && node.ID != "" {
-				ids = append(ids, node.ID)
-			}
-		}
-	}
 	n := 0
-	for _, outs := range graph.OutEdgesForNodes(r.graph, ids) {
+	for _, outs := range scope.outs {
 		present := make(map[string]struct{}, len(outs))
 		for _, edge := range outs {
 			if edge != nil && edge.Kind == graph.EdgeCalls && edge.To != "" {
@@ -145,6 +165,7 @@ func (r *Resolver) restorePHPInterfaceOverrideSiblings() int {
 			}
 			repo := r.callerRepoPrefix(edge)
 			cands := phpOverrideCandidates(r.cachedFindNodesByNameInRepo(target.Name, repo))
+			r.phpPrepareCandidateTypes(cands)
 			if len(cands) < 2 || len(cands) > phpOverrideDispatchCap || !javaOverridesRelated(cands, closure) {
 				continue
 			}
@@ -198,20 +219,12 @@ func (r *Resolver) phpReceiverIsInterface(method *graph.Node) bool {
 // files that a name-only bind produced. A fresh index leaves those calls
 // unresolved and fans them out; the incremental resolver can bind one
 // candidate, and the unresolved census would then skip the call.
-func (r *Resolver) heuristicPHPDispatchEdges() []*graph.Edge {
-	if r == nil || r.graph == nil || len(r.phpDispatchFiles) == 0 {
+func (r *Resolver) heuristicPHPDispatchEdges(scope phpDispatchScope) []*graph.Edge {
+	if r == nil || len(r.phpDispatchFiles) == 0 {
 		return nil
 	}
-	var ids []string
-	for file := range r.phpDispatchFiles {
-		for _, node := range r.graph.GetFileNodes(file) {
-			if node != nil && node.ID != "" {
-				ids = append(ids, node.ID)
-			}
-		}
-	}
 	var edges []*graph.Edge
-	for _, outs := range graph.OutEdgesForNodes(r.graph, ids) {
+	for _, outs := range scope.outs {
 		for _, edge := range outs {
 			if edge == nil || edge.Kind != graph.EdgeCalls || edge.IsSpeculative() {
 				continue
@@ -295,7 +308,11 @@ func (r *Resolver) resolvePHPOverrideDispatchCandidates(candidates overrideDispa
 		// Scope path: parent:: / self:: / static:: bind precisely up the
 		// enclosing class's ancestor chain.
 		// Equal short names can hide a valid, fully-qualified parent chain.
-		if len(direct) == 0 && phpEdgeMetaString(e, "scope_kind") != "parent" {
+		// The full pass skips when the store-wide hierarchy is empty. The
+		// scoped pass cannot answer that without walking every type, so it
+		// loads only the names this call asks about and lets a missing
+		// parent chain fail the inherited lookup and the relatedness gate.
+		if r.phpDispatchLazy == nil && len(direct) == 0 && phpEdgeMetaString(e, "scope_kind") != "parent" {
 			continue
 		}
 		if sk := phpEdgeMetaString(e, "scope_kind"); sk == "parent" || sk == "self" {
@@ -375,6 +392,7 @@ func (r *Resolver) resolvePHPOverrideDispatchCandidates(candidates overrideDispa
 		if len(cands) < 2 || len(cands) > phpOverrideDispatchCap {
 			continue
 		}
+		r.phpPrepareCandidateTypes(cands)
 		if !javaOverridesRelated(cands, closure) {
 			continue
 		}
@@ -513,10 +531,139 @@ func (r *Resolver) phpTypeHierarchy() (direct, closure map[string]map[string]boo
 	return direct, closure
 }
 
+// phpLazyHierarchy loads the PHP parent chain of the names a scoped dispatch
+// asks about. Each name reads the matching types and interfaces, their parent
+// and interface meta, and their extends edges, then follows those parents.
+type phpLazyHierarchy struct {
+	r       *Resolver
+	direct  map[string]map[string]bool
+	closure map[string]map[string]bool
+	seen    map[string]bool
+}
+
+func newPHPLazyHierarchy(r *Resolver) *phpLazyHierarchy {
+	return &phpLazyHierarchy{
+		r:       r,
+		direct:  map[string]map[string]bool{},
+		closure: map[string]map[string]bool{},
+		seen:    map[string]bool{},
+	}
+}
+
+func (r *Resolver) phpPrepareTypes(names ...string) {
+	if r == nil || r.phpDispatchLazy == nil {
+		return
+	}
+	r.phpDispatchLazy.prepare(names...)
+}
+
+func (r *Resolver) phpPrepareCandidateTypes(cands []*graph.Node) {
+	if r == nil || r.phpDispatchLazy == nil || len(cands) == 0 {
+		return
+	}
+	names := make([]string, 0, len(cands))
+	for _, cand := range cands {
+		if recv := nodeReceiverType(cand); recv != "" {
+			names = append(names, recv)
+		}
+	}
+	r.phpDispatchLazy.prepare(names...)
+}
+
+func (h *phpLazyHierarchy) prepare(names ...string) {
+	if h == nil {
+		return
+	}
+	for _, name := range names {
+		h.load(phpBaseTypeName(name))
+	}
+	for _, name := range names {
+		h.fillClosure(phpBaseTypeName(name))
+	}
+}
+
+func (h *phpLazyHierarchy) add(child, parent string) {
+	child = phpBaseTypeName(child)
+	parent = phpBaseTypeName(parent)
+	if child == "" || parent == "" || child == parent {
+		return
+	}
+	set := h.direct[child]
+	if set == nil {
+		set = map[string]bool{}
+		h.direct[child] = set
+	}
+	set[parent] = true
+}
+
+func (h *phpLazyHierarchy) load(name string) {
+	if h == nil || h.r == nil || h.r.graph == nil || name == "" || h.seen[name] {
+		return
+	}
+	h.seen[name] = true
+	var parents []string
+	for _, n := range h.r.cachedFindNodesByNameWithStubs(name) {
+		if n == nil || n.Language != "php" || n.Name != name {
+			continue
+		}
+		if n.Kind != graph.KindType && n.Kind != graph.KindInterface {
+			continue
+		}
+		if graph.IsStub(n.ID) || graph.IsUnresolvedTarget(n.ID) {
+			continue
+		}
+		if n.Meta != nil {
+			if p, ok := n.Meta[MetaScopeParentClass].(string); ok {
+				parents = append(parents, p)
+			}
+			if ifaces, ok := n.Meta["scope_interfaces"].(string); ok && ifaces != "" {
+				parents = append(parents, strings.Split(ifaces, ",")...)
+			}
+		}
+		for _, edge := range h.r.graph.GetOutEdges(n.ID) {
+			if edge == nil || edge.Kind != graph.EdgeExtends {
+				continue
+			}
+			parents = append(parents, phpEdgeTargetName(h.r.graph, edge.To))
+		}
+	}
+	for _, parent := range parents {
+		h.add(name, parent)
+		h.load(phpBaseTypeName(parent))
+	}
+}
+
+func (h *phpLazyHierarchy) fillClosure(name string) {
+	if h == nil || name == "" {
+		return
+	}
+	if _, ok := h.closure[name]; ok {
+		return
+	}
+	acc := map[string]bool{}
+	var visit func(t string, seen map[string]bool)
+	visit = func(t string, seen map[string]bool) {
+		for p := range h.direct[t] {
+			if seen[p] {
+				continue
+			}
+			seen[p] = true
+			acc[p] = true
+			visit(p, seen)
+		}
+	}
+	visit(name, map[string]bool{name: true})
+	h.closure[name] = acc
+}
+
 // nearestPHPMethod walks up the hierarchy from start (breadth-first, nearest
 // first) to the first ancestor type declaring method name, returning that
 // method node. Used by the parent::/self:: scope bind.
 func (r *Resolver) nearestPHPMethod(name string, start []string, direct map[string]map[string]bool, repo string) *graph.Node {
+	r.phpPrepareTypes(start...)
+	if r != nil && r.phpDispatchLazy != nil {
+		direct = r.phpDispatchDirect
+	}
 	byRecv := map[string]*graph.Node{}
 	for _, m := range r.cachedFindNodesByNameInRepo(name, repo) {
 		if m == nil || m.Language != "php" || m.Kind != graph.KindMethod {

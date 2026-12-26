@@ -461,6 +461,11 @@ func lineReuseRecv(e *graph.Edge) string {
 	if path := stringMeta(e.Meta, "php_property_path"); path != "" {
 		return "php:" + path
 	}
+	// A self-field call has no receiver_type until the Rust scope pass.
+	// The field expression is on both the prior bind and the fresh edge.
+	if expr := stringMeta(e.Meta, "rust_recv_expr"); expr != "" {
+		return "rust:" + expr
+	}
 	return ""
 }
 
@@ -472,6 +477,13 @@ func lineReuseName(e *graph.Edge, target *graph.Node) string {
 		return ""
 	}
 	if raw := graph.UnresolvedName(e.To); raw != "" {
+		// Plain reuse refuses rust_self_field so the Rust scope pass
+		// re-resolves the field. An unchanged deletion importer still
+		// needs the method name: with two types of that field's name the
+		// scope pass cannot put the surviving call back.
+		if method := rustSelfFieldMethod(raw); method != "" {
+			return method
+		}
 		return reuseIdentifier(raw)
 	}
 	name := e.To
@@ -525,11 +537,10 @@ func isSemanticConfirmedCall(e *graph.Edge) bool {
 // unconfirmed one, and its fan-out must still poison reuse. Without source,
 // the site is still keyed by method name so a confirmed call does not hide a
 // different method on the same line.
-func confirmedCallSites(nodes []*graph.Node, outByNode map[string][]*graph.Edge, nodesByID map[string]*graph.Node, src []byte) map[confirmedCallSite]struct{} {
+func confirmedCallSites(nodes []*graph.Node, outByNode map[string][]*graph.Edge, nodesByID map[string]*graph.Node, lines *sourceLines) map[confirmedCallSite]struct{} {
 	if !fileHasOverrideFanout(nodes, outByNode) {
 		return nil
 	}
-	lines := indexSourceLines(src)
 	var sites map[confirmedCallSite]struct{}
 	for _, n := range nodes {
 		if n == nil {
@@ -723,7 +734,7 @@ func fileMetadataFingerprint(nodes []*graph.Node) string {
 
 // fileLinesUnchanged reports that prior edges still sit on the lines the fresh
 // extraction will use. The semantic fingerprint ignores line numbers, so a
-// comment-only edit keeps it and still shifts every later line. The metadata
+// blank-line shift can keep it and still move every later line. The metadata
 // fingerprint includes those lines.
 func fileLinesUnchanged(prior, fresh []*graph.Node) bool {
 	semantic := fileSemanticFingerprint(prior)
@@ -733,8 +744,13 @@ func fileLinesUnchanged(prior, fresh []*graph.Node) bool {
 		metadata == fileMetadataFingerprint(fresh)
 }
 
-func fileContentUnchanged(prior, fresh []*graph.Node) bool {
-	return fileLinesUnchanged(prior, fresh)
+// fanoutSourceLines indexes src once when the file has override fan-out.
+// A file with no fan-out does not need the line counts.
+func fanoutSourceLines(nodes []*graph.Node, outByNode map[string][]*graph.Edge, src []byte) *sourceLines {
+	if len(src) == 0 || !fileHasOverrideFanout(nodes, outByNode) {
+		return nil
+	}
+	return indexSourceLines(src)
 }
 
 // priorCallSource returns src only when it is the source the prior edges were
@@ -809,8 +825,8 @@ func captureIncrementalStateSrc(g graph.Store, graphPath string, src []byte) (re
 	if len(targetIDs) > 0 {
 		targets = g.GetNodesByIDs(targetIDs)
 	}
-	lines := indexSourceLines(src)
-	confirmed := confirmedCallSites(nodes, byNode, targets, src)
+	lines := fanoutSourceLines(nodes, byNode, src)
+	confirmed := confirmedCallSites(nodes, byNode, targets, lines)
 	for _, n := range nodes {
 		if n == nil {
 			continue
@@ -1201,6 +1217,18 @@ func (q bindingQualifier) reuseKey() string {
 // reuseIdentifier mirrors resolver.identifierFromTarget for the reuse key:
 // it extracts the bare referenced name and returns "" for targets a dedicated
 // global pass owns (import/grpc), so those are never reused here.
+// rustSelfFieldMethod returns the method in rust_self_field/self.<field>.<method>.
+func rustSelfFieldMethod(raw string) string {
+	rest, ok := strings.CutPrefix(raw, "rust_self_field/")
+	if !ok {
+		return ""
+	}
+	if i := strings.LastIndex(rest, "."); i >= 0 && i+1 < len(rest) {
+		return rest[i+1:]
+	}
+	return ""
+}
+
 func reuseIdentifier(target string) string {
 	switch {
 	case strings.HasPrefix(target, "*."):

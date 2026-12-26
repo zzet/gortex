@@ -128,16 +128,22 @@ func (idx *Indexer) deletionImporterFiles(deleted []string) ([]string, map[strin
 		callerOut = graph.OutEdgesForNodes(idx.graph, ids)
 	}
 	unchangedSrc := idx.unchangedImporterSources(out, importerGraph)
+	srcLinesByAbs := map[string]*sourceLines{}
 	for _, abs := range out {
 		src := unchangedSrc[abs]
+		var srcLines *sourceLines
 		for _, edge := range incoming[abs] {
-			if deletionFanoutShadowed(edge, callerOut[edge.From], nodesByID, src) {
+			if srcLines == nil && len(src) > 0 && edge != nil && edge.Meta != nil && edge.Meta["dispatch"] == "override" {
+				srcLines = indexSourceLines(src)
+				srcLinesByAbs[abs] = srcLines
+			}
+			if deletionFanoutShadowed(edge, callerOut[edge.From], nodesByID, srcLines) {
 				continue
 			}
 			recordDeletedReuseKeys(poisoned[abs], edge, nodesByID[edge.To])
 		}
 	}
-	idx.poisonDeletionTypeReceivers(out, importerGraph, deletedTypes, nodesByID, poisoned, lines, unchangedSrc)
+	idx.poisonDeletionTypeReceivers(out, importerGraph, deletedTypes, nodesByID, poisoned, lines, unchangedSrc, srcLinesByAbs)
 	sort.Strings(out)
 	return out, poisoned, lines
 }
@@ -147,7 +153,7 @@ func (idx *Indexer) deletionImporterFiles(deleted []string) ([]string, map[strin
 // target survives but was resolved through that type. It also records the
 // line bindings of surviving targets so an unchanged importer can keep a call
 // the plain key cannot tell apart from a deleted one.
-func (idx *Indexer) poisonDeletionTypeReceivers(importers []string, importerGraph map[string]string, deletedTypes map[string]struct{}, deletedNodes map[string]*graph.Node, poisoned map[string]map[reuseKey]struct{}, lines map[string]map[lineReuseKey]*reuseVal, unchangedSrc map[string][]byte) {
+func (idx *Indexer) poisonDeletionTypeReceivers(importers []string, importerGraph map[string]string, deletedTypes map[string]struct{}, deletedNodes map[string]*graph.Node, poisoned map[string]map[reuseKey]struct{}, lines map[string]map[lineReuseKey]*reuseVal, unchangedSrc map[string][]byte, srcLinesByAbs map[string]*sourceLines) {
 	graphPaths := make([]string, 0, len(importers))
 	for _, abs := range importers {
 		graphPaths = append(graphPaths, importerGraph[abs])
@@ -189,10 +195,18 @@ func (idx *Indexer) poisonDeletionTypeReceivers(importers []string, importerGrap
 		graphPath := importerGraph[abs]
 		nodes := nodesByPath[graphPath]
 		src := unchangedSrc[abs]
-		srcLines := indexSourceLines(src)
-		confirmed := confirmedCallSites(nodes, outByNode, nodesByID, src)
+		srcLines := srcLinesByAbs[abs]
+		if srcLines == nil {
+			srcLines = fanoutSourceLines(nodes, outByNode, src)
+		}
+		// Confirmed-receiver recovery reads the call line even when the file
+		// has no override fan-out. That index is still built once.
+		if srcLines == nil && len(src) > 0 && phpConfirmedRecvNeedsSource(nodes, outByNode) {
+			srcLines = indexSourceLines(src)
+		}
+		confirmed := confirmedCallSites(nodes, outByNode, nodesByID, srcLines)
 		fieldTypes := phpFieldTypes(nodes, outByNode, nodesByID)
-		if len(src) > 0 {
+		if len(src) > 0 && strings.HasSuffix(graphPath, ".php") {
 			for field, typ := range phpDocPropertyTypes(src) {
 				if fieldTypes == nil {
 					fieldTypes = map[string][]string{}
@@ -225,7 +239,7 @@ func (idx *Indexer) poisonDeletionTypeReceivers(importers []string, importerGrap
 				}
 				recv := lineReuseRecv(edge)
 				if recv == "" && isSemanticConfirmedCall(edge) {
-					recv = recoverPHPConfirmedLineRecv(src, edge.Line, target, fieldTypes)
+					recv = recoverPHPConfirmedLineRecv(srcLines, edge.Line, target, fieldTypes)
 				}
 				key := lineReuseKey{from: edge.From, line: edge.Line, kind: edge.Kind, name: target.Name, recv: recv}
 				if cur, seen := lineVals[key]; seen {
@@ -250,7 +264,7 @@ func (idx *Indexer) poisonDeletionTypeReceivers(importers []string, importerGrap
 // deletionFanoutShadowed reports an unconfirmed override fan-out whose call
 // site has one confirmed call of the same method. A line with more than one
 // call of that name keeps the fan-out, so the second call still poisons reuse.
-func deletionFanoutShadowed(edge *graph.Edge, outs []*graph.Edge, deletedNodes map[string]*graph.Node, src []byte) bool {
+func deletionFanoutShadowed(edge *graph.Edge, outs []*graph.Edge, deletedNodes map[string]*graph.Node, lines *sourceLines) bool {
 	if edge == nil || edge.Kind != graph.EdgeCalls || edge.Line <= 0 || edge.Meta == nil {
 		return false
 	}
@@ -264,7 +278,6 @@ func deletionFanoutShadowed(edge *graph.Edge, outs []*graph.Edge, deletedNodes m
 	if name == "" {
 		name = lineReuseName(edge, nil)
 	}
-	lines := indexSourceLines(src)
 	if name == "" || lines == nil || lines.methodCallCount(edge.Line, name) != 1 {
 		return false
 	}
@@ -293,13 +306,21 @@ func (idx *Indexer) unchangedImporterSources(importers []string, importerGraph m
 	}
 	paths := make([]string, 0, len(importers))
 	for _, abs := range importers {
-		paths = append(paths, importerGraph[abs])
+		if strings.HasSuffix(importerGraph[abs], ".php") {
+			paths = append(paths, importerGraph[abs])
+		}
+	}
+	if len(paths) == 0 {
+		return out
 	}
 	rows, err := reader.FileMetasByPaths(idx.repoPrefix, paths)
 	if err != nil {
 		return out
 	}
 	for _, abs := range importers {
+		if !strings.HasSuffix(importerGraph[abs], ".php") {
+			continue
+		}
 		src, err := os.ReadFile(abs)
 		if err != nil {
 			continue
@@ -311,6 +332,22 @@ func (idx *Indexer) unchangedImporterSources(importers []string, importerGraph m
 		out[abs] = src
 	}
 	return out
+}
+
+// phpConfirmedRecvNeedsSource reports a confirmed PHP call whose receiver path
+// semantic confirmation cleared. Restoring that path reads the call line.
+func phpConfirmedRecvNeedsSource(nodes []*graph.Node, outByNode map[string][]*graph.Edge) bool {
+	for _, node := range nodes {
+		if node == nil {
+			continue
+		}
+		for _, edge := range outByNode[node.ID] {
+			if edge != nil && edge.Kind == graph.EdgeCalls && edge.Line > 0 && isSemanticConfirmedCall(edge) && lineReuseRecv(edge) == "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // phpDocPropertyTypes reads `/** @var T */` on an untyped property. The graph
@@ -546,8 +583,8 @@ func stripLineReuseSemanticMeta(lines map[lineReuseKey]*reuseVal) {
 // that path, so the line bind has to be keyed by the same receiver evidence.
 // The property is the one called with this method on the line whose declared
 // type is the confirmed target's receiver. An ambiguous line recovers nothing.
-func recoverPHPConfirmedLineRecv(src []byte, line int, target *graph.Node, fieldTypes map[string][]string) string {
-	if len(src) == 0 || line <= 0 || target == nil || target.Name == "" || len(fieldTypes) == 0 {
+func recoverPHPConfirmedLineRecv(lines *sourceLines, line int, target *graph.Node, fieldTypes map[string][]string) string {
+	if lines == nil || line <= 0 || target == nil || target.Name == "" || len(fieldTypes) == 0 {
 		return ""
 	}
 	want := ""
@@ -557,10 +594,7 @@ func recoverPHPConfirmedLineRecv(src []byte, line int, target *graph.Node, field
 	if want == "" {
 		return ""
 	}
-	text := ""
-	if indexed := indexSourceLines(src); indexed != nil {
-		text = indexed.text(line)
-	}
+	text := lines.text(line)
 	match := ""
 	for _, prop := range phpThisPropertyCalls(text, target.Name) {
 		if !fieldTypeIs(fieldTypes[prop], want) {

@@ -695,9 +695,12 @@ type Resolver struct {
 	// phpDispatchDirect / phpDispatchClosure cache the PHP hierarchy for one
 	// file-scoped dispatch. That pass used to rebuild it for the unresolved
 	// walk, the heuristic rebind, and the interface sibling restore.
+	// phpDispatchLazy fills those maps for the names the scoped pass asks
+	// about, instead of walking every type in the store.
 	phpDispatchDirect         map[string]map[string]bool
 	phpDispatchClosure        map[string]map[string]bool
 	phpDispatchHierarchyBuilt bool
+	phpDispatchLazy           *phpLazyHierarchy
 	// priorBindings are the forward leg's carried bindings (prior_bindings.go);
 	// carriedReindex / carriedJobs are the carried edges awaiting the outgoing
 	// leg's apply.

@@ -984,7 +984,7 @@ func phpSameLineNoteTree(runner string) map[string]string {
 	}
 }
 
-const phpSameLineNoteRunner = `<?php
+const phpCommentShiftRunner = `<?php
 namespace App\Run;
 use App\Log\Logger;
 use App\Util\Helper;
@@ -995,6 +995,7 @@ class Runner {
     private Helper $helper;
     public function __construct(Logger $log, Helper $helper) { $this->log = $log; $this->helper = $helper; }
     public function run(): void {
+        $this->log->note("a");
         $this->log->note($this->other->note("x"));
         $this->log->flush();
         $this->helper->tidy("x");
@@ -1002,23 +1003,26 @@ class Runner {
 }
 `
 
-// TestDeletionImporterCommentShiftKeepsSameLineFanout inserts a comment above
-// the two-call line. The semantic fingerprint ignores that shift, so prior
-// line numbers must not be read against the new source.
+// TestDeletionImporterCommentShiftKeepsSameLineFanout inserts a blank line
+// above a single note call and the two-call line under it. A `//` comment
+// changes the semantic fingerprint, so it never reaches the line guard. A
+// blank line keeps that fingerprint and moves the metadata fingerprint. Prior
+// line numbers must not be read against the new source: the stale line of the
+// two-call site then holds exactly one note call.
 func TestDeletionImporterCommentShiftKeepsSameLineFanout(t *testing.T) {
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
 	builderIsolateGit(t)
 	repo := builderTempDir(t, "php-comment-shift")
 	builderGit(t, repo, "init", "--initial-branch=main")
-	builderWriteTree(t, repo, phpSameLineNoteTree(phpSameLineNoteRunner))
+	builderWriteTree(t, repo, phpSameLineNoteTree(phpCommentShiftRunner))
 
 	store := builderOpenStore(t, "php-comment-shift")
 	idx := newPHPDeletionTestIndexer(t, store)
 	_, err := idx.Index(repo)
 	require.NoError(t, err)
 
-	shifted := strings.Replace(phpSameLineNoteRunner, "        $this->log->note($this->other->note(\"x\"));\n", "        // shifted\n        $this->log->note($this->other->note(\"x\"));\n", 1)
-	require.NotEqual(t, phpSameLineNoteRunner, shifted)
+	shifted := strings.Replace(phpCommentShiftRunner, "        $this->log->note(\"a\");\n", "\n        $this->log->note(\"a\");\n", 1)
+	require.NotEqual(t, phpCommentShiftRunner, shifted)
 	require.NoError(t, os.WriteFile(filepath.Join(repo, "App/Run/Runner.php"), []byte(shifted), 0o644))
 	require.NoError(t, os.Remove(filepath.Join(repo, "App/Util/Helper.php")))
 	_, err = idx.IncrementalReindexPaths(repo, []string{"App/Run/Runner.php", "App/Util/Helper.php"})
@@ -1032,7 +1036,7 @@ func TestDeletionImporterCommentShiftKeepsSameLineFanout(t *testing.T) {
 	runID := builderRepoPrefix + "/App/Run/Runner.php::Runner.run"
 	line := sourceLineNumber(t, repo, "App/Run/Runner.php", `$this->log->note($this->other->note("x"));`)
 	require.Equal(t, callEdgesOnLine(clean, runID, line), callEdgesOnLine(store, runID, line),
-		"a comment inserted above two note calls must keep the fresh index edges on the shifted line")
+		"a blank line inserted above two note calls must keep the fresh index edges on the shifted line")
 }
 
 // TestDeletionImporterDeferredCatchupKeepsConfirmedLinks drives the watcher
@@ -1191,7 +1195,9 @@ export function run(text: string): string {
 	require.NoError(t, err)
 
 	keepID := builderRepoPrefix + "/keep.ts::keep"
-	require.NotEmpty(t, usageCallers(store, keepID))
+	runID := builderRepoPrefix + "/main.ts::run"
+	before := callEdgeProvenance(store, runID, keepID)
+	require.NotEmpty(t, before)
 
 	require.NoError(t, os.Remove(filepath.Join(repo, "helper.ts")))
 	_, err = idx.IncrementalReindexPaths(repo, []string{"helper.ts"})
@@ -1203,4 +1209,216 @@ export function run(text: string): string {
 	require.NoError(t, err)
 	require.Equal(t, usageCallers(clean, keepID), usageCallers(store, keepID),
 		"deleting helper.ts must keep the surviving call to keep")
+	require.Equal(t, callEdgeProvenance(clean, runID, keepID), callEdgeProvenance(store, runID, keepID),
+		"deleting helper.ts must keep the surviving keep call's origin and confidence")
+	require.Equal(t, before, callEdgeProvenance(store, runID, keepID))
+}
+
+func newRustDeletionTestIndexer(t *testing.T, store graph.Store) *Indexer {
+	t.Helper()
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewRustExtractor())
+	mgr := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
+	mgr.RegisterProvider(tstypes.NewProvider(tstypes.RustSpec(), zap.NewNop()))
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	idx := New(store, reg, config.Default().Index, zap.NewNop())
+	t.Cleanup(func() { idx.Close() })
+	idx.SetRepoPrefix(builderRepoPrefix)
+	idx.SetWorkspaceID(builderRepoPrefix)
+	idx.SetProjectID(builderRepoPrefix)
+	idx.SetSemanticManager(mgr)
+	return idx
+}
+
+func rustDeletionFixtureTree() map[string]string {
+	main := `use core_kit::layout::Layout;
+
+struct App {
+    tab: Tab,
+}
+
+#[derive(Clone, Copy)]
+enum Tab {
+    One,
+    Two,
+}
+
+impl App {
+    fn step(&mut self) {
+        self.tab = self.tab.following();
+    }
+
+    fn draw(&self) {
+        let _ = Layout::plain();
+    }
+}
+
+impl Tab {
+    fn following(self) -> Self {
+        Tab::Two
+    }
+}
+
+fn main() {
+    let mut app = App { tab: Tab::One };
+    app.step();
+    app.draw();
+}
+`
+	crateManifest := func(name string) string {
+		return fmt.Sprintf("[package]\nname = %q\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore_kit = { path = \"../core_kit\" }\n", name)
+	}
+	return map[string]string{
+		"Cargo.toml":             "[workspace]\nmembers = [\"core_kit\", \"flex\", \"grid\"]\n",
+		"core_kit/Cargo.toml":    "[package]\nname = \"core_kit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		"core_kit/src/lib.rs":    "pub mod layout;\n",
+		"core_kit/src/layout.rs": "pub struct Layout;\n\nimpl Layout {\n    pub fn plain() -> Self {\n        Layout\n    }\n}\n",
+		"flex/Cargo.toml":        crateManifest("flex"),
+		"flex/src/main.rs":       main,
+		"grid/Cargo.toml":        crateManifest("grid"),
+		"grid/src/main.rs":       main,
+	}
+}
+
+// TestDeletionImporterKeepsRustFieldCall deletes the layout module both
+// programs use. self.tab.following() is unchanged, and Tab is declared in
+// both crates, so a name-only re-resolve cannot put the call back.
+func TestDeletionImporterKeepsRustFieldCall(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	builderIsolateGit(t)
+	repo := builderTempDir(t, "rust-field-delete")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	builderWriteTree(t, repo, rustDeletionFixtureTree())
+
+	store := builderOpenStore(t, "rust-inc")
+	idx := newRustDeletionTestIndexer(t, store)
+	_, err := idx.Index(repo)
+	require.NoError(t, err)
+
+	flexFollowing := builderRepoPrefix + "/flex/src/main.rs::Tab.following"
+	gridFollowing := builderRepoPrefix + "/grid/src/main.rs::Tab.following"
+	flexStep := builderRepoPrefix + "/flex/src/main.rs::App.step"
+	gridStep := builderRepoPrefix + "/grid/src/main.rs::App.step"
+	require.NotEmpty(t, usageCallers(store, flexFollowing), "fresh index must link flex App.step to Tab.following")
+	require.NotEmpty(t, usageCallers(store, gridFollowing), "fresh index must link grid App.step to Tab.following")
+
+	require.NoError(t, os.Remove(filepath.Join(repo, "core_kit/src/layout.rs")))
+	_, err = idx.IncrementalReindexPaths(repo, []string{"core_kit/src/layout.rs"})
+	require.NoError(t, err)
+
+	clean := builderOpenStore(t, "rust-clean")
+	cleanIdx := newRustDeletionTestIndexer(t, clean)
+	_, err = cleanIdx.Index(repo)
+	require.NoError(t, err)
+	require.Equal(t, usageCallers(clean, flexFollowing), usageCallers(store, flexFollowing),
+		"deleting layout.rs must keep flex App.step as a caller of Tab.following")
+	require.Equal(t, usageCallers(clean, gridFollowing), usageCallers(store, gridFollowing),
+		"deleting layout.rs must keep grid App.step as a caller of Tab.following")
+	require.Equal(t, callEdgeProvenance(clean, flexStep, flexFollowing), callEdgeProvenance(store, flexStep, flexFollowing))
+	require.Equal(t, callEdgeProvenance(clean, gridStep, gridFollowing), callEdgeProvenance(store, gridStep, gridFollowing))
+
+	layout := rustDeletionFixtureTree()["core_kit/src/layout.rs"]
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "core_kit/src/layout.rs"), []byte(layout), 0o644))
+	_, err = idx.IncrementalReindexPaths(repo, []string{"core_kit/src/layout.rs"})
+	require.NoError(t, err)
+
+	restored := builderOpenStore(t, "rust-restored")
+	restoredIdx := newRustDeletionTestIndexer(t, restored)
+	_, err = restoredIdx.Index(repo)
+	require.NoError(t, err)
+	require.Equal(t, usageCallers(restored, flexFollowing), usageCallers(store, flexFollowing),
+		"restoring layout.rs must keep flex App.step as a caller of Tab.following")
+	require.Equal(t, usageCallers(restored, gridFollowing), usageCallers(store, gridFollowing),
+		"restoring layout.rs must keep grid App.step as a caller of Tab.following")
+}
+
+// TestDeletionImporterSameLineSameReceiverSharesConfirmedTarget pins the
+// known limit: after a line shift drops the prior source, two calls of one
+// method on one line with the same receiver type can share the one confirmed
+// target.
+func TestDeletionImporterSameLineSameReceiverSharesConfirmedTarget(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	builderIsolateGit(t)
+	repo := builderTempDir(t, "php-same-recv-limit")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	runner := `<?php
+namespace App\Run;
+use App\Log\Logger;
+use App\Util\Helper;
+class Runner {
+    /** @var Logger */
+    protected $log;
+    /** @var Logger */
+    protected $other;
+    private Helper $helper;
+    public function __construct(Logger $log, Logger $other, Helper $helper) {
+        $this->log = $log;
+        $this->other = $other;
+        $this->helper = $helper;
+    }
+    public function run(): void {
+        $this->log->note("a"); $this->other->note("b");
+        $this->helper->tidy("x");
+    }
+}
+`
+	builderWriteTree(t, repo, phpSameLineNoteTree(runner))
+
+	store := builderOpenStore(t, "php-same-recv")
+	idx := newPHPDeletionTestIndexer(t, store)
+	_, err := idx.Index(repo)
+	require.NoError(t, err)
+
+	shifted := strings.Replace(runner, "        $this->log->note(\"a\"); $this->other->note(\"b\");\n", "        // shifted\n        $this->log->note(\"a\"); $this->other->note(\"b\");\n", 1)
+	require.NotEqual(t, runner, shifted)
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "App/Run/Runner.php"), []byte(shifted), 0o644))
+	require.NoError(t, os.Remove(filepath.Join(repo, "App/Util/Helper.php")))
+	_, err = idx.IncrementalReindexPaths(repo, []string{"App/Run/Runner.php", "App/Util/Helper.php"})
+	require.NoError(t, err)
+
+	runID := builderRepoPrefix + "/App/Run/Runner.php::Runner.run"
+	line := sourceLineNumber(t, repo, "App/Run/Runner.php", `$this->log->note("a"); $this->other->note("b");`)
+	clean := builderOpenStore(t, "php-same-recv-clean")
+	cleanIdx := newPHPDeletionTestIndexer(t, clean)
+	_, err = cleanIdx.Index(repo)
+	require.NoError(t, err)
+	// Known limit: the line shift drops the prior source, and the two note
+	// calls share a method name and receiver type. Pin the incremental
+	// edges, and record that a fresh index still keeps both calls.
+	// The edge key is caller, line, and target, so both note calls share one
+	// Logger.note edge. Without the prior source, the fan-out follows the
+	// confirmed property path. A fresh index still records the other call.
+	require.Equal(t, []string{
+		builderRepoPrefix + "/App/Log/FileLogger.php::FileLogger.note ast_inferred log",
+		builderRepoPrefix + "/App/Log/Logger.php::Logger.note ast_resolved log",
+		builderRepoPrefix + "/App/Log/NullLogger.php::NullLogger.note ast_inferred log",
+	}, callEdgesOnLineWithPath(store, runID, line))
+	require.Equal(t, []string{
+		builderRepoPrefix + "/App/Log/FileLogger.php::FileLogger.note ast_inferred ",
+		builderRepoPrefix + "/App/Log/Logger.php::Logger.note ast_resolved ",
+		builderRepoPrefix + "/App/Log/NullLogger.php::NullLogger.note ast_inferred other",
+	}, callEdgesOnLineWithPath(clean, runID, line))
+}
+
+func callEdgesOnLineWithPath(store graph.Store, from string, line int) []string {
+	var out []string
+	for _, edge := range store.GetOutEdges(from) {
+		if edge != nil && edge.Kind == graph.EdgeCalls && edge.Line == line {
+			out = append(out, edge.To+" "+string(edge.Origin)+" "+stringMeta(edge.Meta, "php_property_path"))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func callEdgeProvenance(store graph.Store, from, to string) []string {
+	var out []string
+	for _, edge := range store.GetOutEdges(from) {
+		if edge != nil && edge.Kind == graph.EdgeCalls && edge.To == to {
+			out = append(out, fmt.Sprintf("%s %.2f", edge.Origin, edge.Confidence))
+		}
+	}
+	slices.Sort(out)
+	return out
 }

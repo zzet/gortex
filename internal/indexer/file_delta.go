@@ -1001,7 +1001,7 @@ func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, 
 		newIDs[n.ID] = struct{}{}
 	}
 
-	reuse, _, priorVis := captureIncrementalStateSrc(g, graphPath, priorCallSource(fileContentUnchanged(priorNodes, freshNodes), src))
+	reuse, _, priorVis := captureIncrementalStateSrc(g, graphPath, priorCallSource(fileLinesUnchanged(priorNodes, freshNodes), src))
 	if priorVis != csharpVisibilityStampForNodes(freshNodes) {
 		// A using-stamp change re-prices visibility-narrowed resolutions —
 		// a metadata-only refresh could keep verdicts the new usings

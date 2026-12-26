@@ -352,6 +352,62 @@ func TestResolvePHPOverrideDispatch_ReceiverTypeBindsThroughTrait(t *testing.T) 
 	assert.Equal(t, tr+"::LogsMessages.logInfo", s.GetOutEdges(caller)[0].To)
 }
 
+// The file-scoped pass builds the hierarchy only for the names it asks about.
+// An unrelated type in the same store must not be required for the fan-out or
+// the inherited bind.
+func TestResolvePHPOverrideDispatchInFiles_LazyHierarchy(t *testing.T) {
+	var s graph.Store = graph.New()
+	iface := "src/HandlerInterface.php"
+	th := "src/TestHandler.php"
+	sh := "src/StreamHandler.php"
+	app := "src/app.php"
+	other := "src/Other.php"
+
+	phpIface(s, iface+"::HandlerInterface", "HandlerInterface", nil)
+	phpMethod(s, iface+"::HandlerInterface.handle", "handle", "HandlerInterface")
+	phpType(s, th+"::TestHandler", "TestHandler", map[string]any{"scope_interfaces": "HandlerInterface"})
+	phpMethod(s, th+"::TestHandler.handle", "handle", "TestHandler")
+	phpType(s, sh+"::StreamHandler", "StreamHandler", map[string]any{"scope_interfaces": "HandlerInterface"})
+	phpMethod(s, sh+"::StreamHandler.handle", "handle", "StreamHandler")
+	phpType(s, other+"::Other", "Other", map[string]any{MetaScopeParentClass: "Missing"})
+	phpMethod(s, other+"::Other.unrelated", "unrelated", "Other")
+
+	caller := app + "::run"
+	s.AddNode(&graph.Node{ID: caller, Kind: graph.KindFunction, Name: "run", FilePath: app, Language: "php"})
+	s.AddEdge(&graph.Edge{From: caller, To: "unresolved::*.handle", Kind: graph.EdgeCalls, FilePath: app, Line: 5})
+
+	base := "src/TestCase.php"
+	leaf := "src/StreamHandlerTest.php"
+	phpType(s, base+"::TestCase", "TestCase", nil)
+	phpMethod(s, base+"::TestCase.getRecord", "getRecord", "TestCase")
+	phpType(s, leaf+"::StreamHandlerTest", "StreamHandlerTest", map[string]any{MetaScopeParentClass: "TestCase"})
+	inherited := leaf + "::StreamHandlerTest.testWrite"
+	s.AddNode(&graph.Node{ID: inherited, Kind: graph.KindMethod, Name: "testWrite", FilePath: leaf, Language: "php",
+		Meta: map[string]any{"receiver": "StreamHandlerTest"}})
+	s.AddEdge(&graph.Edge{
+		From: inherited, To: "unresolved::*.getRecord", Kind: graph.EdgeCalls,
+		FilePath: leaf, Line: 12,
+		Meta: map[string]any{"receiver_type": "StreamHandlerTest"},
+	})
+
+	require.Positive(t, New(s).ResolvePHPOverrideDispatchInFiles([]string{app, leaf}))
+	for _, target := range []string{
+		iface + "::HandlerInterface.handle",
+		th + "::TestHandler.handle",
+		sh + "::StreamHandler.handle",
+	} {
+		var found *graph.Edge
+		for _, in := range s.GetInEdges(target) {
+			if in.From == caller && in.Kind == graph.EdgeCalls {
+				found = in
+				break
+			}
+		}
+		require.NotNil(t, found, "scoped dispatch should fan out run→%s", target)
+	}
+	require.Equal(t, base+"::TestCase.getRecord", s.GetOutEdges(inherited)[0].To)
+}
+
 // A PHP "package" is one directory holding every sibling implementation, so the
 // generic resolver's locality fallback — pick a same-directory method of the
 // same name — is exactly wrong for an inherited call: `$this->getFormatter()`

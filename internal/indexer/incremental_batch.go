@@ -178,8 +178,16 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	if markerBatch == nil || !markerBatch.deferResolverCatchup {
 		idx.phpDeletionDispatchOnce = true
 		idx.phpDeletionDispatchFiles = nil
+		idx.phpDeletionDispatchWriteRefused = false
 		defer func() {
 			idx.phpDeletionDispatchOnce = false
+			// A refused binding write leaves the retry in charge of these
+			// files. The deferred catch-up skips dispatch in that case too.
+			if idx.phpDeletionDispatchWriteRefused || idx.batchRefusal() != nil {
+				idx.phpDeletionDispatchFiles = nil
+				idx.phpDeletionDispatchWriteRefused = false
+				return
+			}
 			idx.finishPHPDeletionDispatch()
 		}()
 	}
@@ -304,7 +312,11 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 				return
 			}
 			idx.observeIncrementalCatchup("resolve", sameRepoRenamed)
-			markerBatch.recordResolveStats(idx.resolver.ResolveFilesOutgoing(sameRepoRenamed))
+			renamedStats := idx.resolver.ResolveFilesOutgoing(sameRepoRenamed)
+			if renamedStats != nil && renamedStats.WriteRefused {
+				idx.phpDeletionDispatchWriteRefused = true
+			}
+			markerBatch.recordResolveStats(renamedStats)
 			idx.observeIncrementalCatchup("dataflow", sameRepoRenamed)
 			idx.materializeDataflowParamsForFiles(sameRepoRenamed)
 			idx.observeIncrementalCatchup("ref_facts", sameRepoRenamed)
@@ -1395,8 +1407,8 @@ func captureIncrementalStateFromView(
 ) (map[reuseKey]*reuseVal, []*graph.Edge) {
 	reuse := make(map[reuseKey]*reuseVal)
 	var priorPending []*graph.Edge
-	lines := indexSourceLines(src)
-	confirmed := confirmedCallSites(nodes, outByNode, nodesByID, src)
+	lines := fanoutSourceLines(nodes, outByNode, src)
+	confirmed := confirmedCallSites(nodes, outByNode, nodesByID, lines)
 	for _, node := range nodes {
 		if node == nil {
 			continue
@@ -1678,6 +1690,9 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 			idx.resolver.SetPriorParentBindings(markerBatch.priorParentBindings)
 		}
 		stats := idx.resolver.ResolveFilesAndIncoming(paths)
+		if stats != nil && stats.WriteRefused {
+			idx.phpDeletionDispatchWriteRefused = true
+		}
 		markerBatch.retainUncertainParentBindings(paths, stats)
 		markerBatch.recordResolveStats(stats)
 		rebound = idx.reboundFactFiles(stats)
@@ -1687,7 +1702,11 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.dispatchDeletionImporterPHP(stages)
 		if len(sameRepoRenamed) > 0 {
 			idx.observeIncrementalCatchup("resolve", sameRepoRenamed)
-			markerBatch.recordResolveStats(idx.resolver.ResolveFilesOutgoing(sameRepoRenamed))
+			renamedStats := idx.resolver.ResolveFilesOutgoing(sameRepoRenamed)
+			if renamedStats != nil && renamedStats.WriteRefused {
+				idx.phpDeletionDispatchWriteRefused = true
+			}
+			markerBatch.recordResolveStats(renamedStats)
 		}
 		idx.observeIncrementalCatchup("dataflow", paths)
 		idx.materializeDataflowParamsForStages(stages)

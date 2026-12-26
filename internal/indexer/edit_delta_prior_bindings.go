@@ -108,8 +108,8 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 		var exactPoisoned map[refKey]bool
 		var targetIDs []string
 		priorSrc := priorCallSource(stagePriorLinesStable(stage), stage.src)
-		priorLines := indexSourceLines(priorSrc)
-		confirmed := confirmedCallSites(stage.priorNodes, view.outByNode, view.nodesByID, priorSrc)
+		priorLines := fanoutSourceLines(stage.priorNodes, view.outByNode, priorSrc)
+		confirmed := confirmedCallSites(stage.priorNodes, view.outByNode, view.nodesByID, priorLines)
 		linesMayShift := len(stage.deletedReuseKeys) > 0 &&
 			(stage.storedGraph.semantic == "" || stage.probe.fingerprints.semantic != stage.storedGraph.semantic ||
 				stage.storedGraph.metadata == "" || stage.probe.fingerprints.metadata != stage.storedGraph.metadata)

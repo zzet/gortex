@@ -722,8 +722,9 @@ type Indexer struct {
 	// phpDeletionDispatchOnce holds PHP override dispatch until the deletion
 	// batch has reparsed every importer. A chunk, and the single-file
 	// fallback, would otherwise rebuild the type hierarchy again.
-	phpDeletionDispatchOnce  bool
-	phpDeletionDispatchFiles []string
+	phpDeletionDispatchOnce         bool
+	phpDeletionDispatchFiles        []string
+	phpDeletionDispatchWriteRefused bool
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
@@ -6317,7 +6318,7 @@ func (idx *Indexer) indexFile(
 		dropReuseOfAddedNames(reuseIdx, addedNames)
 	}
 	var lineReuse map[lineReuseKey]*reuseVal
-	if idx.isDeletionImporter(absPath) && len(reuseIdx) > 0 && fileContentUnchanged(priorNodes, result.Nodes) {
+	if idx.isDeletionImporter(absPath) && len(reuseIdx) > 0 && fileLinesUnchanged(priorNodes, result.Nodes) {
 		lineReuse = idx.deletionImporterLines[filepath.Clean(absPath)]
 	}
 	if reused := applyResolvedOutEdgesRestoring(idx.graph, result.Edges, reuseIdx, newNodeIDs, lineReuse); reused > 0 {
@@ -6416,6 +6417,9 @@ func (idx *Indexer) indexFile(
 		}
 		resolveStarted := time.Now()
 		resolveStats := idx.resolver.ResolveFileAndIncoming(graphPath)
+		if resolveStats != nil && resolveStats.WriteRefused {
+			idx.phpDeletionDispatchWriteRefused = true
+		}
 		markerBatch.recordResolveStats(resolveStats)
 		resolveDuration = time.Since(resolveStarted)
 		idx.resolver.SetIncrementalSkip(nil)
