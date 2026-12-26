@@ -344,6 +344,10 @@ func (s *Server) refreshIndexHealthFileFailures(ctx context.Context, baseline ma
 // their estimated size, what publishing refused and why, and how many
 // retired entries disagreed with the store. It is nil until the registry has
 // done anything, and it reads only in-memory state.
+//
+// external_writes is a lower bound. Only a tool read finds an external write,
+// each projection counts one at most, and nothing is counted while a tool holds
+// or waits for the path, or for an entry a tool wrote over without publishing.
 func pendingProjectionHealth(p *pendingProjections) map[string]any {
 	snap := p.snap.Load()
 	p.mu.Lock()

@@ -118,7 +118,8 @@ type projectionEntry struct {
 	// suspect is set by a watcher event for the path; the next read of the
 	// file checks its bytes before serving the entry.
 	suspect atomic.Bool
-	// externalWriteSeen records that this entry's external write is counted.
+	// externalWriteSeen records that this entry's external write is counted,
+	// or that a tool wrote the file without publishing a projection.
 	// Guarded by the owning registry mutex; it uses existing padding.
 	externalWriteSeen       bool
 	sourceEvents            uint64 // source-event revision, guarded by pendingProjections.mu
@@ -476,7 +477,8 @@ func (p *pendingProjections) publishReadExpected(e *projectionEntry, observed pr
 // count: a tool write or another read has already replaced or retired it.
 // While a tool works on the path, the bytes can be its own write that it has
 // not published yet, so nothing is counted. The lock is checked before the
-// owner: once it is free, the tool's projection already owns the path.
+// owner: once it is free, the tool's projection owns the path, or
+// noteUnpublishedToolWrite has marked the entry that still does.
 func (p *pendingProjections) noteExternalWrite(e *projectionEntry) {
 	if mutationPathBusy(e.key) {
 		return
@@ -488,6 +490,19 @@ func (p *pendingProjections) noteExternalWrite(e *projectionEntry) {
 	}
 	e.externalWriteSeen = true
 	p.externalWrites.Add(1)
+}
+
+// noteUnpublishedToolWrite keeps a tool's own write from being counted as an
+// external one when its projection was refused: the entry that still owns the
+// path is marked as if its write were counted. sequence is the commit sequence
+// of the write; an entry that carries it is the published projection and stays
+// unmarked. Call it while the path is still held.
+func (p *pendingProjections) noteUnpublishedToolWrite(key string, sequence uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.snap.Load().entries[key]; e != nil && e.commitSeq != sequence {
+		e.externalWriteSeen = true
+	}
 }
 
 // outdated reports whether e still owns its path although the file on disk is

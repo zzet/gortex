@@ -52,7 +52,9 @@ func (s *Server) publishCommittedFileProjection(ctx context.Context, record *mut
 	record.mu.Lock()
 	record.fileReason = reason
 	record.readbackExact = exact
+	sequence := record.commitSeq
 	record.mu.Unlock()
+	pendingFileProjections.noteUnpublishedToolWrite(prepared.key, sequence)
 }
 
 func (record *mutationCommitRecord) attachFileProjection(response map[string]any) {
