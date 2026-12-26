@@ -181,6 +181,7 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	// base ID (a redefined function, a class method redeclared) both survive
 	// as distinct nodes instead of one overwriting the other.
 	seenIDs := map[string]bool{}
+	topLevelArrows := map[string]bool{}
 	var classExprs []*parser.CapturedNode
 	var classMembers []parser.QueryResult
 	var classIDs map[uint32]string
@@ -195,6 +196,9 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 			e.emitFunctionExpression(m, filePath, fileID, src, result, seenIDs)
 
 		case m.Captures["arrow.def"] != nil:
+			if jsIsTopLevelDeclaration(m.Captures["arrow.def"].Node) {
+				topLevelArrows[m.Captures["arrow.name"].Text] = true
+			}
 			e.emitArrow(m, filePath, fileID, src, result, arrowNames, seenIDs)
 
 		case m.Captures["class.def"] != nil:
@@ -309,8 +313,9 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	for _, def := range classExprs {
 		name := def.Node.ChildByFieldName("name").Content(src)
 		id := classIDs[def.Node.StartByte()]
-		if classExprNames.bound[name] != nil && id == filePath+"::"+name {
+		if (id == filePath+"::"+name || arrowNames[name]) && jsBindingDeclaration(def.Node, name, src) != nil {
 			arrowNames[name] = true
+			topLevelArrows[name] = true
 		}
 		e.emitClass(name, id, def, filePath, fileID, src, result)
 	}
@@ -325,7 +330,7 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	// Module-level variable emission — skip names already emitted as
 	// arrow functions (const-arrow-vs-var dedupe).
 	for _, v := range vars {
-		if arrowNames[v.name] {
+		if topLevelArrows[v.name] {
 			continue
 		}
 		parent := v.defNode.Parent()
@@ -336,6 +341,12 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 			continue
 		}
 		id := filePath + "::" + v.name
+		if arrowNames[v.name] {
+			var ok bool
+			if id, ok = disambiguateIDAt(seenIDs, id, v.line, int(v.defNode.StartPoint().Column)); !ok {
+				continue
+			}
+		}
 		node := &graph.Node{
 			ID: id, Kind: graph.KindVariable, Name: v.name,
 			FilePath: filePath, StartLine: v.line, EndLine: v.endLine,

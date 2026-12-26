@@ -326,14 +326,14 @@ func TestStaleLangsDetection(t *testing.T) {
 			t.Errorf("snapshot stored before named export evidence = %v, want [javascript typescript]", got)
 		}
 		for path, want := range map[string]string{
-			"model.js":     policySalt + "|javascript@11",
+			"model.js":     policySalt + "|javascript@12",
 			"model.ts":     policySalt + "|typescript@20",
 			"model.tsx":    policySalt + "|typescript@20",
 			"model.mts":    policySalt + "|typescript@20",
 			"model.cts":    policySalt + "|typescript@20",
-			"App.vue":      policySalt + "|vue@6",
-			"App.svelte":   policySalt + "|svelte@5",
-			"App.astro":    policySalt + "|astro@5",
+			"App.vue":      policySalt + "|vue@7",
+			"App.svelte":   policySalt + "|svelte@6",
+			"App.astro":    policySalt + "|astro@6",
 			"model.py":     policySalt + "|python@13",
 			"model.pyi":    policySalt + "|python@13",
 			"Model.java":   policySalt + "|java@5",
@@ -341,7 +341,7 @@ func TestStaleLangsDetection(t *testing.T) {
 			"app.dart":     policySalt + "|dart@3",
 			"Client.swift": policySalt + "|swift@4",
 			"Client.scala": policySalt + "|scala@4",
-			"index.htm":    policySalt + "|html@2",
+			"index.htm":    policySalt + "|html@3",
 		} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
