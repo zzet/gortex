@@ -80,7 +80,7 @@ var extractorVersions = map[string]int{
 	// once on upgrade instead of keeping the old, unredacted signatures.
 	"yaml":       3, // contract shapes: only a Compose service's environment block gives environment variables, not every later KEY=value
 	"graphql":    2, // contract shapes: arguments of a field are not query fields
-	"toml":       3, // Cargo library names for integration-test ownership
+	"toml":       4, // Cargo manifest and target evidence for Rust references
 	"json":       2,
 	"hcl":        2,
 	"properties": 2,
