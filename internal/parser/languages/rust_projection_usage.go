@@ -35,7 +35,7 @@ const (
 	rustProjectionVisitLimit    = 300000
 )
 
-type rustSpanKey struct{ start, end int }
+type rustSpanKey struct{ start, end uint32 }
 
 func rustSpanOf(n *sitter.Node) rustSpanKey {
 	if n == nil {
