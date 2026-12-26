@@ -553,6 +553,26 @@ func reconcileFreshnessConsistency(fields map[string]any) {
 	}
 }
 
+// syncReconciledFreshnessMeta mirrors a reconciled non-fresh rider (including
+// complete: false and graph_freshness) into the result _meta.freshness block
+// so _meta never disagrees with the body rider.
+func syncReconciledFreshnessMeta(res *mcp.CallToolResult, rider map[string]any) *mcp.CallToolResult {
+	if fresh, ok := rider["fresh"].(bool); !ok || fresh {
+		return res
+	}
+	sync := map[string]any{"fresh": false}
+	if reason, _ := rider["fresh_reason"].(string); reason != "" {
+		sync["fresh_reason"] = reason
+	}
+	if complete, ok := rider["complete"].(bool); ok && !complete {
+		sync["complete"] = false
+	}
+	if state, _ := rider["graph_freshness"].(string); state != "" {
+		sync["graph_freshness"] = state
+	}
+	return mergeFreshnessResultMeta(res, sync)
+}
+
 // Routed requests apply their view identity after the tier rider. Keep both
 // decisions in the same envelope block.
 func mergeFreshnessResultMeta(res *mcp.CallToolResult, fields map[string]any) *mcp.CallToolResult {

@@ -495,8 +495,9 @@ func TestSourceSearchTimeoutGrantScopeIsolation(t *testing.T) {
 			require.NotContains(t, baseJSON, "partial_note")
 			freshness, ok := baseJSON["freshness"].(map[string]any)
 			require.True(t, ok, "response metadata must carry freshness: %v", baseJSON)
-			require.Equal(t, true, freshness["fresh"])
-			require.NotContains(t, freshness, "fresh_reason")
+			require.Equal(t, false, freshness["complete"])
+			require.Equal(t, false, freshness["fresh"])
+			require.Equal(t, "graph_pending", freshness["fresh_reason"])
 
 			if entry != nil {
 				setGrant(t, stack, entry(stack), grant)

@@ -2821,13 +2821,7 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 			rider[name] = value
 		}
 		reconcileFreshnessConsistency(rider)
-		if fresh, ok := rider["fresh"].(bool); ok && !fresh {
-			sync := map[string]any{"fresh": false}
-			if reason, _ := rider["fresh_reason"].(string); reason != "" {
-				sync["fresh_reason"] = reason
-			}
-			res = mergeFreshnessResultMeta(res, sync)
-		}
+		res = syncReconciledFreshnessMeta(res, rider)
 		asObj["freshness"] = rider
 		body, err := json.Marshal(asObj)
 		if err != nil {
