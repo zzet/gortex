@@ -435,11 +435,11 @@ func TestRestartAfterStoppedReconcileReadsOnlyUnreadFiles(t *testing.T) {
 			gone:        "export function gone() {}\n",
 			before:      "export function f%02d() {}\n",
 			after:       "import { helper } from \"./helper\";\nexport function f%02d() { helper() }\n",
-			importsGone: "import { gone } from \"./gone\";\nexport function user() { gone() }\n",
+			importsGone: "import { gone } from \"./away\";\nexport function user() { gone() }\n",
 		},
 	} {
-		for _, deletion := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s_deletion_%t", lang.name, deletion), func(t *testing.T) {
+		for _, also := range []string{"nothing", "deletion", "addition"} { // of a file that another one imports
+			t.Run(fmt.Sprintf("%s_%s", lang.name, also), func(t *testing.T) {
 				dir := t.TempDir()
 				write := func(name, src string, at time.Time) {
 					path := filepath.Join(dir, name)
@@ -451,7 +451,11 @@ func TestRestartAfterStoppedReconcileReadsOnlyUnreadFiles(t *testing.T) {
 				var changed []string
 				seed := func() {
 					write("helper"+lang.ext, lang.helper, earlier)
-					write("gone"+lang.ext, lang.gone, earlier)
+					if also != "addition" {
+						write("away"+lang.ext, lang.gone, earlier)
+					} else {
+						require.NoError(t, os.RemoveAll(filepath.Join(dir, "away"+lang.ext)))
+					}
 					write("user"+lang.ext, lang.importsGone, earlier)
 					for i := range stopRestartUnchanged {
 						write(fmt.Sprintf("u%03d%s", i, lang.ext), fmt.Sprintf(lang.before, 100+i), earlier)
@@ -467,8 +471,11 @@ func TestRestartAfterStoppedReconcileReadsOnlyUnreadFiles(t *testing.T) {
 					for i, name := range changed {
 						write(name, fmt.Sprintf(lang.after, i), later)
 					}
-					if deletion {
-						require.NoError(t, os.Remove(filepath.Join(dir, "gone"+lang.ext)))
+					switch also {
+					case "deletion":
+						require.NoError(t, os.Remove(filepath.Join(dir, "away"+lang.ext)))
+					case "addition":
+						write("away"+lang.ext, lang.gone, later)
 					}
 				}
 
@@ -520,8 +527,14 @@ func TestRestartAfterStoppedReconcileReadsOnlyUnreadFiles(t *testing.T) {
 					close(release)
 					require.NoError(t, <-stopDone)
 					finished := extractor.readFiles()
-					if !deletion {
+					switch {
+					case also == "nothing":
 						require.Len(t, finished, 1)
+					case also == "addition" && lang.ext == ".ts":
+						// Its content is as it was, so only this pass can tell that its import has a target now.
+						require.Equal(t, []string{"away.ts", "user.ts"}, finished)
+					case also == "addition":
+						require.Equal(t, []string{"away.go"}, finished)
 					}
 
 					_, release = extractor.arm()
@@ -529,7 +542,7 @@ func TestRestartAfterStoppedReconcileReadsOnlyUnreadFiles(t *testing.T) {
 					store, _ = restart(store, path)
 					defer func() { require.NoError(t, store.Close()) }()
 					unread := slices.DeleteFunc(slices.Clone(changed), func(name string) bool { return slices.Contains(finished, name) })
-					if deletion {
+					if also == "deletion" {
 						require.Contains(t, finished, "user"+lang.ext)
 					}
 					require.Equal(t, unread, extractor.readFiles(), "read before the stop: %v", finished)

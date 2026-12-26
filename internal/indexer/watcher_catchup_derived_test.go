@@ -15,6 +15,8 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/resolver"
 )
 
@@ -280,6 +282,164 @@ func Wire() {
 			_, err := f.idx.resumeCatchup(nil)
 			require.NoError(t, err)
 			require.Equal(t, allEdges(newCatchupCarryFixture(t, files).store), allEdges(f.store))
+		})
+	}
+}
+
+// A file can have several functions of one name, and which of them a value is
+// linked to depends on the order of the rows: the store's isn't the one of the
+// index in memory. So a save must keep the choice it finds, also when the saves
+// of several files join, unless one of them changed the functions of that name.
+func TestFunctionValuesKeepTheirTargetWhenSavesJoin(t *testing.T) {
+	const view = "import { list } from './list'\nexport interface Options {\n  remove(el: any): void\n  add(el: any): void\n}\n\nfunction use(f: any) {}\n\nexport function move(el: any) {\n" +
+		"  const remove = () => {\n    el.x = 1\n  }\n  use(remove)\n  const add = () => {\n    el.x = list()\n  }\n  use(add)\n}\n"
+	files := map[string]string{"view.ts": view, "tree.ts": view, "list.ts": "export function list() {\n  return 1\n}\n"}
+	renamed := strings.Replace(view, "const remove =", "const detach =", 1)
+	deleted := strings.Replace(view, "  const remove = () => {\n    el.x = 1\n  }\n", "\n\n\n", 1)
+	type save struct{ name, content string }
+	more := func(name string, lines int) save { return save{name, files[name] + strings.Repeat("\n", lines)} }
+	for name, tc := range map[string]struct {
+		saves   []save
+		both    bool // then view.ts and tree.ts are saved at once
+		apart   bool // each save is finished before the next one
+		without bool // view.ts has no function remove any more
+	}{
+		"one file":                              {saves: []save{more("view.ts", 1)}},
+		"one file twice":                        {saves: []save{more("view.ts", 1), more("view.ts", 2)}},
+		"two files":                             {saves: []save{more("view.ts", 1), more("tree.ts", 1)}},
+		"two files, the other way round":        {saves: []save{more("tree.ts", 1), more("view.ts", 1)}},
+		"two files, one after the other":        {saves: []save{more("view.ts", 1), more("tree.ts", 1)}, apart: true},
+		"a file they import has another export": {saves: []save{{"list.ts", "export function rows() {\n  return 1\n}\n"}}},
+		"another export, then one of them":      {saves: []save{{"list.ts", "export function rows() {\n  return 1\n}\n"}, more("view.ts", 1)}},
+		"three files":                           {saves: []save{more("view.ts", 1), more("list.ts", 1), more("tree.ts", 1)}},
+		"one file, then two at once":            {saves: []save{more("view.ts", 1)}, both: true},
+		"the first file again":                  {saves: []save{more("view.ts", 1), more("tree.ts", 1), more("view.ts", 2)}},
+		"renamed, another file, renamed back":   {saves: []save{{"view.ts", renamed}, more("tree.ts", 1), more("view.ts", 1)}},
+		"deleted, another file, back":           {saves: []save{{"view.ts", deleted}, more("tree.ts", 1), more("view.ts", 1)}},
+		"renamed, then another file":            {saves: []save{{"view.ts", renamed}, more("tree.ts", 1)}, without: true},
+		"another file, then renamed":            {saves: []save{more("tree.ts", 1), {"view.ts", renamed}}, without: true},
+		"deleted, then another file":            {saves: []save{{"view.ts", deleted}, more("tree.ts", 1)}, without: true},
+		"another file, then deleted":            {saves: []save{more("tree.ts", 1), {"view.ts", deleted}}, without: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			registry := parser.NewRegistry()
+			registry.Register(languages.NewTypeScriptExtractor())
+			f := newCatchupCarryFixtureFor(t, registry, files)
+			links := func() map[string][]string {
+				out := make(map[string][]string)
+				for _, row := range allEdges(f.store) {
+					if strings.HasSuffix(row, " callback_registration") {
+						_, of, _ := strings.Cut(row, "@repo/")
+						out[of[:strings.Index(of, " ")]] = append(out[of[:strings.Index(of, " ")]], row)
+					}
+				}
+				return out
+			}
+			// The index in memory can take the function in move.
+			chosen := 0
+			for _, edge := range f.store.AllEdges() {
+				target, member, ok := strings.Cut(edge.To, "::Options.")
+				if ok && edge.Meta["via"] == "callback_registration" && strings.HasSuffix(edge.From, "::move") {
+					require.True(t, f.store.RemoveEdge(edge.From, edge.To, edge.Kind))
+					edge.To = target + "::" + member
+					f.store.AddEdge(edge)
+					chosen++
+				}
+			}
+			require.Equal(t, 4, chosen)
+			want := links()
+			for _, s := range tc.saves {
+				f.park(t, s.name, s.content)
+				if tc.apart {
+					_, err := f.idx.resumeCatchup(nil)
+					require.NoError(t, err)
+				}
+			}
+			if tc.both {
+				writeFile(t, filepath.Join(f.root, "tree.ts"), more("tree.ts", 1).content)
+				f.park(t, "view.ts", more("view.ts", 2).content, "tree.ts")
+			}
+			_, err := f.idx.resumeCatchup(nil)
+			require.NoError(t, err)
+			got := links()
+			if tc.without {
+				// Only the values called remove are linked anew.
+				require.NotEmpty(t, got["view.ts:13"])
+				require.NotContains(t, fmt.Sprint(got), "view.ts::remove ")
+				for _, place := range []string{"view.ts:10", "view.ts:13"} {
+					delete(got, place)
+					delete(want, place)
+				}
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+// A Go file's values lead only to packages that it imports. When two saves of it
+// join, the links of before the first one hold only if the import is still as it
+// was before the first one.
+func TestGoFunctionValuesFollowAnImportThatAJoinedSaveChanges(t *testing.T) {
+	const (
+		body    = "\ntype entry struct{ Caption string }\n\nfunc title(e entry) { show(e.Caption) }\n\nfunc show(any) {}\n"
+		without = "package report\n\n\n\n\n" + body
+		with    = "package report\n\nimport \"example.com/p/shapes\"\n\nvar _ shapes.Shape\n" + body
+	)
+	index := func(report string) *catchupCarryFixture {
+		return newCatchupCarryFixture(t, map[string]string{
+			"go.mod":           "module example.com/p\n\ngo 1.22\n",
+			"shapes/shape.go":  "package shapes\n\ntype Shape struct{}\n\nfunc (Shape) Caption() string { return \"\" }\n",
+			"report/report.go": report,
+		})
+	}
+	values := func(g graph.Store) (rows []string) {
+		for _, row := range allEdges(g) {
+			if strings.Contains(row, "repo/report/report.go::title -references-> ") {
+				rows = append(rows, row)
+			}
+		}
+		return rows
+	}
+	linked, open := values(index(with).store), values(index(without).store)
+	require.Contains(t, fmt.Sprint(linked), "repo/shapes/shape.go::Shape.Caption")
+	require.NotContains(t, fmt.Sprint(open), "repo/shapes/shape.go::Shape.Caption")
+	for name, tc := range map[string]struct {
+		start, first, second string
+		want                 []string
+	}{
+		"added in the first save":    {without, with, with + "\n", linked},
+		"added in the second save":   {without, without + "\n", with, linked},
+		"removed in the first save":  {with, without, without + "\n", open},
+		"removed in the second save": {with, with + "\n", without, open},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := index(tc.start)
+			f.park(t, "report/report.go", tc.first)
+			f.park(t, "report/report.go", tc.second)
+			_, err := f.idx.resumeCatchup(nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, values(f.store))
+		})
+	}
+}
+
+// The state of the second file is read while the links derived from the first
+// one are missing. A value that is a function of the first file keeps its link.
+func TestFunctionValuesOfAnotherFileStayWhenSavesJoin(t *testing.T) {
+	files := map[string]string{"handler.c": "void handler(int n) {}\n", "setup.c": "void setup(void) {\n  install(&handler);\n}\n"}
+	for _, order := range [][]string{{"handler.c", "setup.c"}, {"setup.c", "handler.c"}} {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			registry := parser.NewRegistry()
+			registry.Register(languages.NewCExtractor())
+			f := newCatchupCarryFixtureFor(t, registry, files)
+			before := allEdges(f.store)
+			require.Contains(t, fmt.Sprint(before), "repo/setup.c::setup -references-> repo/handler.c::handler @repo/setup.c:2 callback_registration")
+			for _, name := range order {
+				f.park(t, name, files[name]+"\n")
+			}
+			_, err := f.idx.resumeCatchup(nil)
+			require.NoError(t, err)
+			require.Equal(t, before, allEdges(f.store))
 		})
 	}
 }

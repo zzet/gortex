@@ -92,7 +92,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	}
 	internalutil.Logf(env.Stderr, "[gortex init] setting up Gemini CLI integration...")
 
-	action, err := agents.MergeJSON(env.Stderr, configPath(env), func(root map[string]any, _ bool) (bool, error) {
+	action, err := agents.MergeJSONC(env.Stderr, configPath(env), func(root map[string]any, _ bool) (bool, error) {
 		mcp, err := agents.UpsertMCPServerChecked(root, "gortex", agents.DefaultGortexMCPEntry(), opts)
 		if err != nil {
 			return false, err

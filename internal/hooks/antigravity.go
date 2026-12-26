@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zzet/gortex/internal/localizationauth"
 	"github.com/zzet/gortex/internal/modelhint"
 )
 
@@ -20,7 +21,7 @@ import (
 //
 //  1. Event Context on Stdin: Antigravity passes camelCase protojson with
 //     `conversationId`, `workspacePaths` (slice of active workspace roots),
-//     `transcriptPath`, `modelName`, and for tool events `toolCall: {name, args}`
+//     `transcriptPath`, `modelName`, and for tool events `toolCall: {id, name, args}`
 //     plus `stepIdx`. Because hook commands execute with CWD set to the
 //     directory containing `hooks.json` (~/.gemini/config), the active
 //     repository root MUST be taken from `workspacePaths[0]`.
@@ -57,6 +58,7 @@ var antigravityToolNames = map[string]string{
 }
 
 type antigravityToolCall struct {
+	ID   string         `json:"id"`
 	Name string         `json:"name"`
 	Args map[string]any `json:"args"`
 }
@@ -123,9 +125,16 @@ func (in antigravityInput) model() string {
 	return m
 }
 
+func (in antigravityInput) nativeToolID() string {
+	if in.ToolCall != nil && strings.TrimSpace(in.ToolCall.ID) != "" {
+		return strings.TrimSpace(in.ToolCall.ID)
+	}
+	return strings.TrimSpace(in.ToolUseID)
+}
+
 func (in antigravityInput) toolUseID() string {
-	if strings.TrimSpace(in.ToolUseID) != "" {
-		return strings.TrimSpace(in.ToolUseID)
+	if id := in.nativeToolID(); id != "" {
+		return id
 	}
 	if in.StepIdx != nil {
 		return "step-" + strconv.Itoa(*in.StepIdx)
@@ -390,6 +399,17 @@ func antigravityPreInvocation(in antigravityInput, cwd string) (string, int) {
 	}), 0
 }
 
+// Antigravity includes toolSummary in both eager hook events but drops it
+// before MCP dispatch. Bind the receipt to the dispatched arguments only.
+// A lazy call's inner Arguments are already the MCP payload, not host fields.
+func antigravityBatchArgs(name string, args map[string]any) map[string]any {
+	if _, present := args["toolSummary"]; present && strings.HasPrefix(strings.ToLower(name), "mcp_gortex_") {
+		args = cloneStringAnyMap(args)
+		delete(args, "toolSummary")
+	}
+	return args
+}
+
 func antigravityPreToolUse(in antigravityInput, cwd string, port int, mode Mode) (string, int) {
 	started := time.Now()
 	name, args := in.rawToolAndArgs()
@@ -419,9 +439,25 @@ func antigravityPreToolUse(in antigravityInput, cwd string, port int, mode Mode)
 		}
 	}
 	updatedInput := localizationPreToolUpdatedInput(input, authToken, terminalTurn.ProblemStatement)
+	if isBatchTool(input.ToolName, input.ToolInput) {
+		// Step indices can be reused. Only the native call ID can authorize
+		// a batch, even when older navigation hooks fall back to a step.
+		batch := input
+		batch.ToolUseID = in.nativeToolID()
+		batch.ToolInput = antigravityBatchArgs(name, mappedArgs)
+		updatedInput = prepareHookBatch("antigravity", batch)
+		if updatedInput != nil && !strings.EqualFold(name, "call_mcp_tool") {
+			// Eager arguments merge shallowly; lazy Arguments replaces the
+			// entire inner map and must retain the user's changes and guards.
+			updatedInput = map[string]any{
+				"commit_evidence":            updatedInput["commit_evidence"],
+				localizationauth.ArgumentKey: updatedInput[localizationauth.ArgumentKey],
+			}
+		}
+	} else {
+		recordSessionWriteTargets(input)
+	}
 	overwrite := antigravityWrapOverwrite(name, args, updatedInput)
-
-	recordSessionWriteTargets(input)
 
 	isGortexTool := isGortexMCPToolName(rawTool)
 	if isGortexTool && mode == ModeConsultUnlock {
@@ -469,6 +505,13 @@ func antigravityWrapOverwrite(rawToolName string, rawArgs, updatedInput map[stri
 				argKey = "arguments"
 			}
 		}
+		if _, encoded := rawArgs[argKey].(string); encoded {
+			data, err := json.Marshal(updatedInput)
+			if err != nil {
+				return nil
+			}
+			return map[string]any{argKey: string(data)}
+		}
 		return map[string]any{argKey: updatedInput}
 	}
 	return updatedInput
@@ -515,6 +558,12 @@ func antigravityPostToolUse(in antigravityInput, cwd string) (string, int) {
 		}
 	}()
 
+	if isCommitBatch(mappedTool, mappedArgs) {
+		observeHookBatch("antigravity", HookInput{
+			ToolName: mappedTool, ToolInput: antigravityBatchArgs(name, mappedArgs), ToolUseID: in.nativeToolID(),
+			SessionID: in.sessionID(), CWD: cwd,
+		}, in.Error == "")
+	}
 	if localizationNavigationTool(mappedTool) {
 		normBytes, err := json.Marshal(localizationTerminalHookInput{
 			HookEventName: "PostToolUse",

@@ -373,7 +373,7 @@ func parseUnifiedDiff(text string, patch *reviewPatchEntry) ([]UnifiedFileDiff, 
 			if err := patch.finishFile(&fd, text[patch.fileStart:lineStart]); err != nil {
 				return err
 			}
-			*patch = reviewPatchEntry{fileStart: lineStart, start: lineStart}
+			*patch = reviewPatchEntry{wantSpans: patch.wantSpans, fileStart: lineStart, start: lineStart}
 		}
 		if ok {
 			out = append(out, fd)
@@ -387,6 +387,8 @@ func parseUnifiedDiff(text string, patch *reviewPatchEntry) ([]UnifiedFileDiff, 
 			patch.finishSection(cur, text, lineStart)
 			if !cur.hasMinusHeader || !cur.hasPlusHeader {
 				cur.markMalformed("hunk without file header pair")
+			} else if len(cur.hunks) == 0 && patch.wantSpans != nil {
+				patch.withSpans = patch.wantSpans(cur.fileHeaderPaths())
 			}
 		}
 		cur.hunks = append(cur.hunks, UnifiedHunk{
@@ -526,9 +528,8 @@ func parseUnifiedDiff(text string, patch *reviewPatchEntry) ([]UnifiedFileDiff, 
 				kind = ' '
 			}
 			if kind == ' ' || kind == '+' || kind == '-' {
-				// Only the graph projection consumes per-line records. The review
-				// reader needs counts and byte boundaries, even for very long hunks.
-				if patch == nil {
+				// Plain patch reads only need counts and byte boundaries.
+				if patch == nil || patch.withSpans {
 					record := UnifiedDiffLine{Kind: kind, Text: content}
 					if kind != '+' {
 						record.OldLine = oldLine
@@ -725,7 +726,7 @@ func parseUnifiedDiff(text string, patch *reviewPatchEntry) ([]UnifiedFileDiff, 
 	return out, nil
 }
 
-func finalizeUnifiedEntry(st *unifiedEntryBuilder, patch *reviewPatchEntry) (UnifiedFileDiff, bool) {
+func (st *unifiedEntryBuilder) fileHeaderPaths() (string, string) {
 	oldHdr := st.rawOldHeader
 	newHdr := st.rawNewHeader
 
@@ -751,6 +752,17 @@ func finalizeUnifiedEntry(st *unifiedEntryBuilder, patch *reviewPatchEntry) (Uni
 			newHdr = strings.TrimPrefix(newHdr, "b/")
 		}
 	}
+	if st.rawOldHeader == "/dev/null" {
+		oldHdr = ""
+	}
+	if st.rawNewHeader == "/dev/null" {
+		newHdr = ""
+	}
+	return oldHdr, newHdr
+}
+
+func finalizeUnifiedEntry(st *unifiedEntryBuilder, patch *reviewPatchEntry) (UnifiedFileDiff, bool) {
+	oldHdr, newHdr := st.fileHeaderPaths()
 
 	// Determine the final winning raw path for each side strictly before
 	// cleanDiffPath so path-safety detection sees uncollapsed `..` segments
@@ -780,18 +792,10 @@ func finalizeUnifiedEntry(st *unifiedEntryBuilder, patch *reviewPatchEntry) (Uni
 		rawNew = st.renameToRaw
 	}
 	if st.hasMinusHeader {
-		if st.rawOldHeader == "/dev/null" {
-			rawOld = ""
-		} else {
-			rawOld = oldHdr
-		}
+		rawOld = oldHdr
 	}
 	if st.hasPlusHeader {
-		if st.rawNewHeader == "/dev/null" {
-			rawNew = ""
-		} else {
-			rawNew = newHdr
-		}
+		rawNew = newHdr
 	}
 
 	copied := st.hasCopyFrom && st.hasCopyTo
@@ -860,7 +864,7 @@ func finalizeUnifiedEntry(st *unifiedEntryBuilder, patch *reviewPatchEntry) (Uni
 		MalformedReason: st.malformedReason,
 		Hunks:           st.hunks,
 	}
-	if patch == nil {
+	if patch == nil || patch.withSpans && !fd.Malformed {
 		computeFileDiffSpans(&fd)
 	}
 	return fd, true

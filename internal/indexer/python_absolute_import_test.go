@@ -192,4 +192,11 @@ func TestIndex_PythonLocalPackageImportsStayOffPyPI(t *testing.T) {
 		require.NotContains(t, edgesTo("app/sub_only.py", kind), "module::pypi:pkg", "%s edge of sub_only.py", kind)
 	}
 	require.Contains(t, edgesTo("app/main.py", graph.EdgeImports), "module::pypi:requests")
+	// The statement-level edge of `from pkg.consts import MAX_SIZE` names the
+	// dotted module, which lands on its file; it used to fall through to an
+	// external stub that attribution recorded as `module::pypi:pkg` (#3074).
+	require.Contains(t, edgesTo("app/main.py", graph.EdgeImports), "pkg/consts.py")
+	for _, kind := range []graph.EdgeKind{graph.EdgeImports, graph.EdgeDependsOnModule} {
+		require.NotContains(t, edgesTo("app/main.py", kind), "module::pypi:pkg", "%s edge of main.py", kind)
+	}
 }

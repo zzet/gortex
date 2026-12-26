@@ -63,7 +63,7 @@ func (r *Resolver) loadIncrementalSiblings() {
 // runFileAttributionPassesForFilesLocked preserves the whole-graph pass order
 // across a changed-file frontier. Each pass consumes the preloaded node/edge
 // cache, and mutations are flushed by pass rather than by file.
-func (r *Resolver) runFileAttributionPassesForFilesLocked(frontier incrementalFileFrontier) {
+func (r *Resolver) runFileAttributionPassesForFilesLocked(frontier incrementalFileFrontier, stats *ResolveStats) {
 	legs := newAttributionLegs()
 	defer func() { r.logger.Info("resolver: attribution legs", legs.fields()...) }()
 	// The receiver rebind's sub-laps: its file-node reads (count and wall)
@@ -120,7 +120,7 @@ func (r *Resolver) runFileAttributionPassesForFilesLocked(frontier incrementalFi
 		return
 	}
 
-	r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+	stats.recordPartialMerge(r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile))
 	legs.lap("csharp_partials")
 	if r.writeRefused() {
 		return

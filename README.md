@@ -153,7 +153,7 @@ Contracts get canonical IDs such as `http::GET::/api/users/{id}`, so orphans and
 - **Memory that outlives the session.** Decisions, gotchas and invariants are stored against the symbols they concern and surface
   when the next agent touches that code.
 - **Share one graph over HTTP.** `gortex daemon --http-addr` serves the MCP Streamable HTTP endpoint and a versioned `/v1` REST API,
-  with token auth for non-local binds ([server](docs/server.md)).
+  with token auth ([server](docs/server.md)).
 
 ## Languages
 
