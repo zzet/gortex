@@ -95,9 +95,10 @@ func TestRustMovesKeepsCallsFromAnotherType(t *testing.T) {
 		return member(file, graph.KindMethod, "long", sign, lines)
 	}
 	short := func(file string) *graph.Node { return member(file, graph.KindMethod, "short", "fn short()", 0) }
+	more := func(file string) *graph.Node { return member(file, graph.KindMethod, "more", "fn more()", 1) }
 	field := func(file, name string) *graph.Node { return member(file, graph.KindField, name, "", 0) }
-	reexport := func(path string) []*graph.Edge {
-		return []*graph.Edge{{From: here, Kind: graph.EdgeImports, Meta: map[string]any{"reexport": true, "rust_source_use_path": path}}}
+	use := func(path, mark string) []*graph.Edge {
+		return []*graph.Edge{{From: here, Kind: graph.EdgeImports, Meta: map[string]any{mark: true, "rust_source_use_path": path}}}
 	}
 	const sign = "fn long(self)"
 	for _, tc := range []struct {
@@ -108,13 +109,15 @@ func TestRustMovesKeepsCallsFromAnotherType(t *testing.T) {
 	}{
 		{"alone", nil, true, nil},
 		{"a copy", []*graph.Node{typ(there, ""), field(there, "id"), long(there, sign, 2), short(there)}, true, nil},
-		{"another signature", []*graph.Node{typ(there, ""), field(there, "id"), long(there, "fn long(self, l: &str)", 2), short(there)}, false, nil},
-		{"another length", []*graph.Node{typ(there, ""), field(there, "id"), long(there, sign, 5), short(there)}, false, nil},
+		{"a copy with another signature", []*graph.Node{typ(there, ""), field(there, "id"), long(there, "fn long(self, l: &str)", 5), short(there)}, true, nil},
 		{"other fields", []*graph.Node{typ(there, ""), field(there, "raw"), long(there, sign, 2), short(there)}, false, nil},
-		{"another field too", []*graph.Node{typ(there, ""), field(there, "id"), field(there, "raw"), long(there, sign, 2), short(there)}, false, nil},
+		{"a copy with another field", []*graph.Node{typ(there, ""), field(there, "id"), field(there, "raw"), long(there, sign, 2), short(there)}, true, nil},
 		{"without one of the methods", []*graph.Node{typ(there, ""), field(there, "id"), long(there, sign, 2)}, false, nil},
-		{"re-exported by its old file", []*graph.Node{typ(there, ""), long(there, sign, 2)}, true, reexport("crate::new::Arg")},
-		{"of a library re-exported by its old file", []*graph.Node{typ(there, ""), long(there, sign, 2)}, false, reexport("library::Arg")},
+		{"a copy with another method", []*graph.Node{typ(there, ""), field(there, "id"), long(there, sign, 2), short(there), more(there)}, true, nil},
+		{"re-exported by its old file", []*graph.Node{typ(there, ""), long(there, sign, 2)}, true, use("crate::new::Arg", "reexport")},
+		{"of a library re-exported by its old file", []*graph.Node{typ(there, ""), long(there, sign, 2)}, false, use("library::Arg", "reexport")},
+		{"brought in by its old file", []*graph.Node{typ(there, ""), long(there, sign, 2)}, true, use("crate::new::Arg", "")},
+		{"brought in by a module of its old file", []*graph.Node{typ(there, ""), long(there, sign, 2)}, false, use("crate::new::Arg", "rust_use_non_root")},
 		{"in the same file", []*graph.Node{typ(here, "_L9")}, false, nil},
 		{"in another crate", []*graph.Node{typ("app/two/src/arg.rs", "")}, true, nil},
 	} {
