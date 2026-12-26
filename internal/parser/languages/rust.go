@@ -5,6 +5,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/rustparams"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 	"github.com/zzet/gortex/internal/parser/tsitter/rust"
 )
@@ -1476,6 +1477,9 @@ func (e *RustExtractor) emitTrait(m parser.QueryResult, filePath, fileID string,
 	}
 	containers.register(def.Node, id)
 	meta := map[string]any{"visibility": rustVisibility(def.Node, src)}
+	if header := rustparams.DeclarationHeader(def.Node, src); header != "" {
+		meta["rust_trait_header"] = header
+	}
 	applyRustScopeMod(meta, def.Node, src)
 	if methods, ok := traitMethods[name]; ok {
 		meta["methods"] = methods
@@ -1619,6 +1623,9 @@ func (e *RustExtractor) emitNamed(m parser.QueryResult, kind, filePath, fileID s
 	if ownerName != "" {
 		base = containers.lookup(ownerNode, filePath+"::"+ownerName) + "." + name
 		meta["receiver"] = ownerName
+	}
+	if ownerNode != nil && ownerNode.Type() == "trait_item" {
+		meta["signature"] = strings.Join(strings.Fields(strings.TrimSpace(def.Node.Content(src))), " ")
 	}
 	id, ok := disambiguateID(seen, base, startLine1)
 	if !ok {
@@ -1845,13 +1852,18 @@ func (e *RustExtractor) emitTraitMethodNode(traitName, name string, def *parser.
 		return
 	}
 	complexity, cognitive, loopDepth := 0, 0, 0
+	hasDefault := def.Node.ChildByFieldName("body") != nil
 	if body := def.Node.ChildByFieldName("body"); body != nil {
 		complexity, cognitive, loopDepth = BodyComplexityMetrics(body, "rust")
 	}
 	meta := map[string]any{
 		"receiver":   traitName,
 		"trait_decl": "true",
-		"signature":  buildRustSignature(def.Node, name, src),
+		// A signature-only member is required of every implementor; a
+		// member with a body supplies the default. change.verify needs
+		// the distinction to tell a breaking addition from a safe one.
+		"rust_trait_has_default": hasDefault,
+		"signature":              buildRustSignature(def.Node, name, src),
 		// A trait member carries no visibility modifier of its own — it
 		// is exactly as reachable as the trait that declares it. Reading
 		// the absent modifier as "private" made every method of every

@@ -278,6 +278,7 @@ func emitRustAssociatedType(def *sitter.Node, filePath string, src []byte, resul
 	meta := map[string]any{
 		"receiver":    ownerName,
 		"type_flavor": "associated_type",
+		"signature":   strings.Join(strings.Fields(strings.TrimSpace(def.Content(src))), " "),
 	}
 	// A bound on an associated type (`type Item: Display;`) is part of
 	// the contract callers can rely on.
