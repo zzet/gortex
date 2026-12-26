@@ -179,6 +179,12 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 			result.ReturnUsage = append(result.ReturnUsage, *summary)
 		}
 
+		// A changed Rust borrow relationship needs review, not a definite
+		// mismatch on every caller. Report a concrete type change first.
+		if oldOK && newOK && oldSig.rust != nil && !oldSig.rust.SameLifetimeConstraints(newSig.rust) && oldSig.sameParams(&newSig) {
+			result.addUnknown(fmt.Sprintf("%s: Rust parameter lifetime constraints may have changed; caller compatibility unknown", change.SymbolID))
+		}
+
 		// Check callers for parameter mismatches
 		callerSG := engine.GetCallers(change.SymbolID, query.QueryOptions{Depth: 1, Limit: MaxVerifiedCallers})
 		for _, callerNode := range callerSG.Nodes {

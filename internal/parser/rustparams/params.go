@@ -3,6 +3,7 @@ package rustparams
 
 import (
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/parser"
@@ -30,6 +31,85 @@ type Shape struct {
 	Keys     []string
 	Variadic bool               // Types contains only the fixed prefix
 	sources  map[int]typeSource // only parameters with an expanded import
+
+	constraints []lifetimeConstraint
+}
+
+// A locally bound lifetime used by just one input is equivalent to elision.
+// A repeated lifetime relates two input slots. An outer or bounded lifetime
+// can impose a constraint even on one input. Neither is a different referent.
+type lifetimeConstraint struct {
+	slot, first int
+	name        string // only for lifetimes we can't rename locally
+}
+
+// SameLifetimeConstraints compares input relationships, not the spelling of
+// independent borrows. Call edges alone can't prove borrow compatibility.
+func (s *Shape) SameLifetimeConstraints(other *Shape) bool {
+	return slices.Equal(s.constraints, other.constraints)
+}
+
+type inputLifetimes struct {
+	slot        int
+	first       map[string]int // unbounded local name -> first slot, starting at 1
+	constraints []lifetimeConstraint
+}
+
+func (l *inputLifetimes) bind(fn *sitter.Node, src []byte) {
+	params := fn.ChildByFieldName("type_parameters")
+	if params == nil {
+		return
+	}
+	for p := range params.NamedChildren() {
+		if p.Type() == "lifetime" || p.Type() == "lifetime_parameter" && p.ChildByFieldName("bounds") == nil {
+			if l.first == nil {
+				l.first = make(map[string]int)
+			}
+			l.first[p.Content(src)] = 0
+		}
+	}
+	if len(l.first) == 0 {
+		return
+	}
+	for p := range params.NamedChildren() {
+		if bounds := p.ChildByFieldName("bounds"); bounds != nil {
+			l.constrain(bounds, src)
+		}
+	}
+	for item := range fn.NamedChildren() {
+		if item.Type() == "where_clause" {
+			l.constrain(item, src)
+		}
+	}
+}
+
+// A lifetime mentioned by another bound or by self isn't independent.
+func (l *inputLifetimes) constrain(n *sitter.Node, src []byte) {
+	if len(l.first) == 0 {
+		return
+	}
+	if n.Type() == "lifetime" {
+		delete(l.first, n.Content(src))
+		return
+	}
+	for child := range n.NamedChildren() {
+		l.constrain(child, src)
+	}
+}
+
+func (l *inputLifetimes) record(name string) {
+	if name == "'_" {
+		return
+	}
+	first, local := l.first[name]
+	if local && first == 0 {
+		l.first[name] = l.slot
+		return
+	}
+	if local {
+		name = "" // identify a shared borrow by position, not binder spelling
+	}
+	l.constraints = append(l.constraints, lifetimeConstraint{slot: l.slot, first: first, name: name})
 }
 
 // An import use records which token in the original type was expanded. The
@@ -173,6 +253,11 @@ func ParseWithImports(signature string, foreign bool, imports map[string]string)
 	if len(imports) != 0 {
 		imports = unshadowedImports(imports, fn.ChildByFieldName("type_parameters"), src)
 	}
+	var lifetimes inputLifetimes
+	hasLifetimes := strings.Contains(sig, "'")
+	if hasLifetimes {
+		lifetimes.bind(fn, src)
+	}
 	params := fn.ChildByFieldName("parameters")
 	var shape Shape
 	for i := 0; i < int(params.ChildCount()); i++ {
@@ -186,7 +271,10 @@ func ParseWithImports(signature string, foreign bool, imports map[string]string)
 			return Shape{}, false // ... must be the final argument
 		}
 		switch kind {
-		case "self_parameter", "attribute_item":
+		case "self_parameter":
+			lifetimes.constrain(decl, src)
+			continue
+		case "attribute_item":
 			continue
 		case "variadic_parameter":
 			shape.Variadic = true
@@ -194,6 +282,7 @@ func ParseWithImports(signature string, foreign bool, imports map[string]string)
 		case "parameter":
 			_, typ := Binding(decl)
 			if typ == nil {
+				lifetimes.constrain(decl, src)
 				continue // self: Type
 			}
 			decl = typ
@@ -204,7 +293,11 @@ func ParseWithImports(signature string, foreign bool, imports map[string]string)
 		if decl.ChildCount() != 0 || (imports[text] != "" && decl.Type() == "type_identifier") {
 			var b strings.Builder
 			var uses []importUse
-			writeTypeTokens(&b, decl, src, imports, &uses)
+			if hasLifetimes {
+				lifetimes.writeTokens(&b, decl, src, imports, &uses)
+			} else {
+				writeTypeTokens(&b, decl, src, imports, &uses)
+			}
 			key = b.String()
 			if len(uses) != 0 {
 				original := typeSource{raw: key, uses: uses}
@@ -223,6 +316,7 @@ func ParseWithImports(signature string, foreign bool, imports map[string]string)
 	if shape.Variadic && len(shape.Types) == 0 && !foreign && sig == "fn "+fn.ChildByFieldName("name").Content(src)+"(...)" {
 		return Shape{}, false
 	}
+	shape.constraints = lifetimes.constraints
 	return shape, true
 }
 
@@ -267,8 +361,31 @@ func typePathHead(n *sitter.Node) bool {
 	return n.Type() == "type_identifier"
 }
 
+// writeTypeTokens preserves literal lifetime tokens outside input binding.
 func writeTypeTokens(b *strings.Builder, n *sitter.Node, src []byte, imports map[string]string, uses *[]importUse) {
-	switch n.Type() {
+	(*inputLifetimes)(nil).writeTokens(b, n, src, imports, uses)
+}
+
+func (lifetimes *inputLifetimes) writeTokens(b *strings.Builder, n *sitter.Node, src []byte, imports map[string]string, uses *[]importUse) {
+	kind := n.Type()
+	if lifetimes != nil && kind == "reference_type" {
+		lifetimes.slot++ // count elided borrows too, including nested references
+	}
+	switch kind {
+	case "lifetime":
+		name := n.Content(src)
+		if lifetimes != nil && name != "'static" {
+			switch n.Parent().Type() {
+			case "reference_type":
+				lifetimes.record(name)
+				return
+			case "type_arguments":
+				lifetimes.slot++
+				lifetimes.record(name)
+				b.WriteString("\x00'_") // preserve the generic argument slot
+				return
+			}
+		}
 	case "line_comment", "block_comment":
 		return
 	case "token_tree", "string_literal", "raw_string_literal":
@@ -276,7 +393,7 @@ func writeTypeTokens(b *strings.Builder, n *sitter.Node, src []byte, imports map
 	default:
 		if count := int(n.ChildCount()); count != 0 {
 			for i := 0; i < count; i++ {
-				writeTypeTokens(b, n.Child(i), src, imports, uses)
+				lifetimes.writeTokens(b, n.Child(i), src, imports, uses)
 			}
 			return
 		}
