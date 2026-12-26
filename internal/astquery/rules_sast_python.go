@@ -143,6 +143,7 @@ func registerPythonDeserialisation() {
 				"python": `((call function: (attribute object: (identifier) @mod attribute: (identifier) @attr)) @match
                               (#eq? @mod "yaml") (#eq? @attr "load"))`,
 			},
+			PostFilter: pyYAMLLoaderNotSafe,
 		},
 		sastRule{
 			Name:        "py-shelve-open",
