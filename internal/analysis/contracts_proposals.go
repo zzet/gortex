@@ -411,13 +411,18 @@ func localNameCallers(g graph.Reader, cache *proposalCache, fileNodes []*graph.N
 	var targetIDs []string
 	for _, n := range fileNodes {
 		for _, e := range g.GetOutEdges(n.ID) {
-			if e.Kind != graph.EdgeCalls || query.IsSpeculativeUsageEdge(e) || query.IsSuppressibleUsageNameMatch(e) {
+			if e.Kind != graph.EdgeCalls || query.IsSpeculativeUsageEdge(e) {
 				continue
 			}
 			if graph.IsUnresolvedTarget(e.To) {
+				// Bare free calls only: a selector call (*.name) invokes
+				// some receiver's method, never this free function.
 				if graph.UnresolvedName(e.To) == name {
 					unresolved = append(unresolved, n.ID)
 				}
+				continue
+			}
+			if query.IsSuppressibleUsageNameMatch(e) {
 				continue
 			}
 			resolved = append(resolved, resolvedCall{caller: n.ID, to: e.To})
@@ -484,16 +489,19 @@ func unenumerableTraitShadow(g graph.Reader, cache *proposalCache, fileNodes []*
 	var targetIDs []string
 	for _, n := range fileNodes {
 		for _, e := range g.GetOutEdges(n.ID) {
-			if e.Kind != graph.EdgeCalls || query.IsSpeculativeUsageEdge(e) || query.IsSuppressibleUsageNameMatch(e) {
+			if e.Kind != graph.EdgeCalls || query.IsSpeculativeUsageEdge(e) {
 				continue
 			}
 			if !callOnOwner(e, n, owner) {
 				continue
 			}
 			if graph.IsUnresolvedTarget(e.To) {
-				if graph.UnresolvedName(e.To) == name {
+				if unresolvedCallNamed(e.To, name) {
 					callers = append(callers, n.ID)
 				}
+				continue
+			}
+			if query.IsSuppressibleUsageNameMatch(e) {
 				continue
 			}
 			resolved = append(resolved, resolvedCall{caller: n.ID, to: e.To})
@@ -520,6 +528,19 @@ func unenumerableTraitShadow(g graph.Reader, cache *proposalCache, fileNodes []*
 		traits = append(traits, traitName)
 	}
 	return traits, callers
+}
+
+// unresolvedCallNamed reports whether an unresolved call target names the
+// proposed symbol, in either parked form: free calls park on
+// "unresolved::<name>", selector (method) calls on
+// "unresolved::*.<name>" — graph.UnresolvedName alone returns
+// "*.clone" for the latter, never the bare name. Method proposals only:
+// callers must also carry receiver evidence for the owner, so an
+// unrelated object's *.name call never counts. Free-function proposals
+// match the bare form exactly.
+func unresolvedCallNamed(to, name string) bool {
+	suffix := graph.UnresolvedName(to)
+	return suffix == name || suffix == "*."+name
 }
 
 // callOnOwner reports whether a call edge carries receiver evidence tying
