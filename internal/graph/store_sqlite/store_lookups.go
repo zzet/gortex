@@ -1,9 +1,11 @@
 package store_sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -725,6 +727,8 @@ func (s *Store) queryEdgeCandidatesSQLContext(ctx context.Context, query string,
 
 // edgesByNodeIDs runs the chunked IN-list edge fetch keyed on the given
 // column (from_key or to_key), grouping results by the supplied key extractor.
+// The edges of a source come by line, kind and row id (edgeReader.sources), those
+// of a target by kind and row id, as its index has them.
 func (s *Store) edgesByNodeIDs(ids []string, col string, key func(*graph.Edge) string) map[string][]*graph.Edge {
 	out, err := s.edgesByNodeIDsContext(context.Background(), ids, col, key)
 	panicOnFatal(err)
@@ -744,13 +748,15 @@ func (s *Store) edgesByNodeIDsContext(ctx context.Context, ids []string, col str
 		if err != nil {
 			return out, err
 		}
-		edges, err := read.all(rows)
-		for _, e := range edges {
-			if e == nil {
-				continue
+		if col == "from_key" {
+			err = read.sources(rows, out)
+		} else {
+			var edges []*graph.Edge
+			edges, err = read.all(rows)
+			for _, e := range edges {
+				k := key(e)
+				out[k] = append(out[k], e)
 			}
-			k := key(e)
-			out[k] = append(out[k], e)
 		}
 		if err != nil {
 			return out, err
@@ -767,7 +773,61 @@ var edgeLookupSizes = [...]int{4, 64, 256}
 
 // edgeLookupSQL binds the reader's bounds, size ids and the generation.
 func edgeLookupSQL(end edgeEnd, size int) string {
-	return boundEdgeSQL(edgesOfSQL(lookupEdgeCols, end, size), end.column, `wanted.text`)
+	return boundEdgeSQL(edgesOfSQL(end.lookupCols(), end, size), end.column, `wanted.text`)
+}
+
+// lookupCols has the row id in front where edgeReader.sources reads the rows.
+func (end edgeEnd) lookupCols() string {
+	if end == edgesOfSource {
+		return `id, ` + lookupEdgeCols
+	}
+	return lookupEdgeCols
+}
+
+// rowEdge is an edge and its row id, the last part of its order.
+type rowEdge struct {
+	*graph.Edge
+	row int64
+}
+
+func bySourceOrder(a, b rowEdge) int {
+	return cmp.Or(cmp.Compare(a.Line, b.Line), cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.row, b.row))
+}
+
+// sources reads rows of the row id and lookupEdgeCols into out, the edges of each
+// source by line, kind and row id. Rows of one place must come as the file states
+// them: when the statement and a name of one import both move to the module's file,
+// the first keeps the row, and only the statement's says what was imported. The
+// index that serves these reads has the key of the target before the row id, and
+// that key depends on which file named the target first.
+func (r *edgeReader) sources(rows *sql.Rows, out map[string][]*graph.Edge) error {
+	defer func() { _ = rows.Close() }()
+	found := make(map[string][]rowEdge)
+	scanner := analysisEdgePageScanner{rows: rows}
+	var err error
+	for rows.Next() {
+		var e *graph.Edge
+		if e, err = r.scan(&scanner); err != nil {
+			break
+		}
+		if e != nil {
+			found[e.From] = append(found[e.From], rowEdge{e, scanner.id})
+		}
+	}
+	for source, held := range found {
+		if !slices.IsSortedFunc(held, bySourceOrder) {
+			slices.SortFunc(held, bySourceOrder)
+		}
+		edges := make([]*graph.Edge, len(held))
+		for i := range held {
+			edges[i] = held[i].Edge
+		}
+		out[source] = edges
+	}
+	if err != nil {
+		return err
+	}
+	return rows.Err()
 }
 
 // edgeEnd is the column by which a read finds the edges of its node ids, and the
@@ -823,7 +883,7 @@ func (s *Store) queryEdgeLookupChunk(ctx context.Context, read *edgeReader, col 
 		}
 		break
 	}
-	return queryEdgesOf(ctx, s.db, read, lookupEdgeCols, end, ids, ``, s.viewGen)
+	return queryEdgesOf(ctx, s.db, read, end.lookupCols(), end, ids, ``, s.viewGen)
 }
 
 // dedupeNonEmpty drops empties and duplicates, preserving first-seen order.
