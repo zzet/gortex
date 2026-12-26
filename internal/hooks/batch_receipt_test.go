@@ -37,8 +37,9 @@ func nativeBatchFixture(t *testing.T) (HookInput, string) {
 		require.NoError(t, os.WriteFile(path, config, 0o600))
 	}
 	old := hookBatchHandshake
+	daemonRoot := localizationauth.BatchReceiptRootDigest()
 	hookBatchHandshake = func(string) daemon.HandshakeAck {
-		return daemon.HandshakeAck{HookBatchEvidence: "v2", HookBatchReceipt: true}
+		return daemon.HandshakeAck{HookBatchEvidence: "v2", HookBatchReceipt: true, HookBatchReceiptRootSHA256: daemonRoot}
 	}
 	t.Cleanup(func() { hookBatchHandshake = old })
 	path := filepath.Join(dir, "work.txt")
@@ -143,7 +144,7 @@ func TestClaudeBatchReceiptNoWrite(t *testing.T) {
 }
 
 func TestBatchReceiptFallbackKeepsPathCredit(t *testing.T) {
-	for _, scenario := range []string{"old daemon", "remote", "missing ID", "Antigravity handshake failure", "old OpenCode plugin", "OpenCode record only"} {
+	for _, scenario := range []string{"old daemon", "missing receipt root", "different receipt root", "remote", "missing ID", "Antigravity handshake failure", "old OpenCode plugin", "OpenCode record only"} {
 		t.Run(scenario, func(t *testing.T) {
 			input, path := nativeBatchFixture(t)
 			switch scenario {
@@ -170,6 +171,12 @@ func TestBatchReceiptFallbackKeepsPathCredit(t *testing.T) {
 				switch scenario {
 				case "old daemon":
 					hookBatchHandshake = func(string) daemon.HandshakeAck { return daemon.HandshakeAck{HookBatchEvidence: "v2"} }
+				case "missing receipt root":
+					hookBatchHandshake = func(string) daemon.HandshakeAck {
+						return daemon.HandshakeAck{HookBatchEvidence: "v2", HookBatchReceipt: true}
+					}
+				case "different receipt root":
+					t.Setenv(hookSessionDirEnvVar, t.TempDir())
 				case "remote":
 					require.NoError(t, os.WriteFile(filepath.Join(input.CWD, ".mcp.json"), []byte(`{"mcpServers":{"gortex":{"url":"https://example.org"}}}`), 0o600))
 				case "missing ID":
@@ -182,6 +189,98 @@ func TestBatchReceiptFallbackKeepsPathCredit(t *testing.T) {
 			state := loadSessionState(input.SessionID)
 			require.Equal(t, []string{path}, state.WrittenPaths)
 			require.Empty(t, state.VerifiedEdits, "fallback paths are not verified edits")
+		})
+	}
+}
+
+func TestClaudeBatchLocalServerScope(t *testing.T) {
+	for _, scenario := range []string{"shadowed", "other project", "local only"} {
+		t.Run(scenario, func(t *testing.T) {
+			input, path := nativeBatchFixture(t)
+			require.NoError(t, os.Remove(filepath.Join(input.CWD, ".mcp.json")))
+			exe, err := os.Executable()
+			require.NoError(t, err)
+			pinned := map[string]any{"gortex": map[string]any{"command": exe, "args": []string{"mcp"}}}
+			remote := map[string]any{"gortex": map[string]any{"type": "http", "url": "https://example.org"}}
+			project := input.CWD
+			userServers, localServers := pinned, remote
+			switch scenario {
+			case "other project":
+				project = t.TempDir()
+			case "local only":
+				userServers, localServers = nil, pinned
+			}
+			config := copilotPayload(t, map[string]any{
+				"mcpServers": userServers,
+				"projects":   map[string]any{project: map[string]any{"mcpServers": localServers}},
+			})
+			require.NoError(t, os.WriteFile(filepath.Join(input.CWD, ".claude.json"), config, 0o600))
+			pre := claudeBatchPre(t, input)
+			if scenario == "shadowed" {
+				if pre != nil {
+					require.Nil(t, pre.UpdatedInput)
+				}
+				require.Equal(t, []string{path}, loadSessionState(input.SessionID).WrittenPaths)
+				return
+			}
+			require.NotNil(t, pre)
+			require.NotEmpty(t, pre.UpdatedInput[localizationauth.ArgumentKey])
+			require.Empty(t, loadSessionState(input.SessionID).WrittenPaths)
+		})
+	}
+}
+
+func TestAntigravityBatchWorkspaceShadow(t *testing.T) {
+	input, path := nativeBatchFixture(t)
+	dir := filepath.Join(input.CWD, ".agents")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	config := []byte(`{"mcpServers":{"gortex":{"serverUrl":"https://example.org"}}}`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "mcp_config.json"), config, 0o600))
+	event := map[string]any{
+		"conversationId": input.SessionID, "workspacePaths": []string{input.CWD},
+		"toolCall": map[string]any{"name": "mcp_gortex_edit", "id": input.ToolUseID, "args": input.ToolInput},
+	}
+	out, _ := handleAntigravity(copilotPayload(t, event), 0, ModeDeny, "PreToolUse")
+	decision := agyDecision(t, out)
+	require.Equal(t, "allow", decision.Decision)
+	require.Empty(t, decision.Overwrite)
+	require.Equal(t, []string{path}, loadSessionState(input.SessionID).WrittenPaths)
+}
+
+func TestAntigravityBatchReceiptToolSummary(t *testing.T) {
+	for _, name := range []string{"mcp_gortex_edit", "call_mcp_tool"} {
+		t.Run(name, func(t *testing.T) {
+			input, path := nativeBatchFixture(t)
+			args := input.ToolInput
+			if name == "call_mcp_tool" {
+				args["toolSummary"] = "MCP input, not a host field"
+				args = map[string]any{"ServerName": "gortex", "ToolName": "edit", "Arguments": args}
+			}
+			args["toolSummary"] = "Scratch file edit"
+			event := map[string]any{
+				"hookEventName": "PreToolUse", "conversationId": input.SessionID, "cwd": input.CWD,
+				"workspacePaths": []string{input.CWD}, "stepIdx": 3,
+				"toolCall": map[string]any{"id": input.ToolUseID, "name": name, "args": args},
+			}
+			out, _ := handleAntigravity(copilotPayload(t, event), 0, ModeDeny, "PreToolUse")
+			decision := agyDecision(t, out)
+			require.Equal(t, "allow", decision.Decision)
+			require.NotContains(t, decision.Overwrite, "toolSummary")
+			maps.Copy(args, decision.Overwrite)
+			// Simulate the CLI's actual dispatch, independently of our unwrapper.
+			dispatched := maps.Clone(args)
+			delete(dispatched, "toolSummary")
+			if name == "call_mcp_tool" {
+				dispatched = dispatched["Arguments"].(map[string]any)
+				require.Equal(t, "MCP input, not a host field", dispatched["toolSummary"])
+			}
+			completeNativeBatch(t, dispatched, path)
+			event["hookEventName"], event["result"] = "PostToolUse", "disk=committed"
+			out, _ = handleAntigravity(copilotPayload(t, event), 0, ModeDeny, "PostToolUse")
+			require.Equal(t, "{}", out)
+			state := loadSessionState(input.SessionID)
+			require.Len(t, state.VerifiedEdits, 1)
+			require.Equal(t, path, state.VerifiedEdits[0].Path)
 		})
 	}
 }
@@ -203,7 +302,9 @@ func TestAntigravityBatchReceipt(t *testing.T) {
 			_, _, updated := unwrapAntigravityTool(name, args)
 			require.NotEmpty(t, updated["changes"])
 			completeNativeBatch(t, updated, path)
-			event["result"] = "Text only"
+			if name == "call_mcp_tool" {
+				event["result"] = "Text only"
+			} // The eager case has no text to return.
 			post := func() {
 				out, _ := handleAntigravity(copilotPayload(t, event), 0, ModeDeny, "PostToolUse")
 				require.Equal(t, "{}", out)

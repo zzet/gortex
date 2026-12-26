@@ -96,10 +96,12 @@ func Publish(token string, receipt Receipt) bool {
 		Receipt:         receipt,
 		CreatedUnixNano: time.Now().UnixNano(),
 	}
-	return writeReceipt(path, envelope)
+	return writeReceipt(path, envelope, true)
 }
 
-func writeReceipt(path string, envelope any) bool {
+// Batch pairing files need atomic visibility to the next process, not
+// durability across a machine restart. Terminal receipts retain their sync.
+func writeReceipt(path string, envelope any, durable bool) bool {
 	if path == "" {
 		return false
 	}
@@ -129,8 +131,10 @@ func writeReceipt(path string, envelope any) bool {
 	if _, err := tmp.Write(data); err != nil {
 		return false
 	}
-	if err := tmp.Sync(); err != nil {
-		return false
+	if durable {
+		if err := tmp.Sync(); err != nil {
+			return false
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		return false

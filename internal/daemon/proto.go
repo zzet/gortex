@@ -98,6 +98,8 @@ type HandshakeAck struct {
 	HookBatchEvidence string `json:"hook_batch_evidence,omitempty"`
 	// Separate from the proof format: older servers return _meta only.
 	HookBatchReceipt bool `json:"hook_batch_receipt,omitempty"`
+	// Both processes must see the same private directory to pair the call.
+	HookBatchReceiptRootSHA256 string `json:"hook_batch_receipt_root_sha256,omitempty"`
 
 	// For clients that want to compare before trusting the connection.
 	DaemonVersion  string `json:"daemon_version,omitempty"`

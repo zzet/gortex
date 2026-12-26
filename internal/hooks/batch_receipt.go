@@ -12,7 +12,18 @@ import (
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/opencode"
 	"github.com/zzet/gortex/internal/localizationauth"
+	"github.com/zzet/gortex/internal/pathkey"
 )
+
+// Large Claude user files also contain history and settings. Decode only
+// registration scopes; even unrelated server objects can stay opaque.
+type hookBatchConfig struct {
+	Servers  map[string]json.RawMessage `json:"mcpServers"`
+	OpenCode map[string]json.RawMessage `json:"mcp"`
+	Projects map[string]struct {
+		Servers map[string]json.RawMessage `json:"mcpServers"`
+	} `json:"projects"`
+}
 
 // A server name alone is not a capability. Only opt in for a local Gortex
 // registration using this hook's executable and a receipt-aware daemon.
@@ -22,15 +33,16 @@ func localBatchServer(host string, input HookInput) bool {
 		return false
 	}
 	var paths []string
+	var claudeProject, claudeUser string
 	switch host {
 	case "claude":
 		if strings.HasPrefix(input.ToolName, gortexPluginMCPToolPrefix) {
 			// The marketplace plugin bundles a fixed `gortex mcp` stanza.
 			return localBatchCommand("gortex")
 		}
-		project := firstNonEmpty(os.Getenv("CLAUDE_PROJECT_DIR"), input.CWD)
-		config := firstNonEmpty(os.Getenv("CLAUDE_CONFIG_DIR"), home)
-		paths = []string{filepath.Join(project, ".mcp.json"), filepath.Join(config, ".claude.json")}
+		claudeProject = firstNonEmpty(os.Getenv("CLAUDE_PROJECT_DIR"), input.CWD)
+		claudeUser = filepath.Join(firstNonEmpty(os.Getenv("CLAUDE_CONFIG_DIR"), home), ".claude.json")
+		paths = []string{filepath.Join(claudeProject, ".mcp.json"), claudeUser}
 	case "opencode":
 		paths = []string{filepath.Join(input.CWD, "opencode.jsonc"), filepath.Join(input.CWD, "opencode.json")}
 		// OPENCODE_CONFIG may itself point to the project file.
@@ -38,7 +50,11 @@ func localBatchServer(host string, input HookInput) bool {
 			paths = append(paths, global)
 		}
 	case "antigravity":
-		paths = []string{filepath.Join(home, ".gemini", "config", "mcp_config.json"), filepath.Join(home, ".gemini", "antigravity", "mcp_config.json")}
+		paths = []string{
+			filepath.Join(input.CWD, ".agents", "mcp_config.json"),
+			filepath.Join(home, ".gemini", "config", "mcp_config.json"),
+			filepath.Join(home, ".gemini", "antigravity", "mcp_config.json"),
+		}
 	}
 	found := false
 	for _, path := range paths {
@@ -46,67 +62,84 @@ func localBatchServer(host string, input HookInput) bool {
 		if os.IsNotExist(err) {
 			continue
 		}
-		var config map[string]any
-		if err != nil || json.Unmarshal(agents.StripJSONComments(data), &config) != nil {
+		var config hookBatchConfig
+		if err != nil || !decodeHookBatchConfig(data, &config) {
 			return false
 		}
-		section := "mcpServers"
-		if host == "opencode" {
-			section = "mcp"
-		}
-		servers, _ := config[section].(map[string]any)
-		raw, present := servers["gortex"]
-		if host == "opencode" {
-			// V2 moved registrations under mcp.servers. The native tool event,
-			// not a codemode setting, identifies a direct call. Never guess
-			// between registrations or across config scopes.
-			nested, ok := servers["servers"].(map[string]any)
-			if _, configured := servers["servers"]; configured && !ok {
-				return false
-			}
-			if v2, exists := nested["gortex"]; exists {
-				if present {
-					return false
-				}
-				raw, present = v2, true
-			}
-			if found && present {
-				return false
-			}
-		}
-		if !present {
-			continue
-		}
-		entry, _ := raw.(map[string]any)
-		if entry["url"] != nil || entry["serverUrl"] != nil || entry["disabled"] == true || entry["enabled"] == false {
-			return false
-		}
-		for _, key := range []string{"env", "environment"} {
-			if raw, present := entry[key]; present {
-				if env, ok := raw.(map[string]any); !ok || len(env) != 0 {
-					return false
+		if path == claudeUser {
+			// A local registration in the active project shadows user and
+			// shared project registrations. Never trust a different project's.
+			for dir, project := range config.Projects {
+				if raw := project.Servers["gortex"]; raw != nil && pathkey.EqualPaths(dir, claudeProject) {
+					return localBatchEntry(host, raw)
 				}
 			}
 		}
-		command, _ := entry["command"].(string)
+		raw := config.Servers["gortex"]
 		if host == "opencode" {
-			argv, _ := entry["command"].([]any)
-			if entry["type"] != "local" || len(argv) != 2 || argv[1] != "mcp" {
+			entry, valid := openCodeBatchEntry(config.OpenCode)
+			if !valid || found && entry != nil {
 				return false
 			}
-			command, _ = argv[0].(string)
-		} else {
-			args, _ := entry["args"].([]any)
-			if len(args) != 1 || args[0] != "mcp" || (entry["type"] != nil && entry["type"] != "stdio") {
+			raw = entry
+		}
+		if raw != nil {
+			if !localBatchEntry(host, raw) {
 				return false
 			}
+			found = true
 		}
-		if !localBatchCommand(command) {
-			return false
-		}
-		found = true
 	}
 	return found
+}
+
+func decodeHookBatchConfig(data []byte, config *hookBatchConfig) bool {
+	// Avoid copying a multi-megabyte JSON file through the JSONC stripper.
+	err := json.Unmarshal(data, config)
+	if _, commentsPossible := err.(*json.SyntaxError); commentsPossible {
+		err = json.Unmarshal(agents.StripJSONComments(data), config)
+	}
+	return err == nil
+}
+
+// V2 moved registrations under mcp.servers. The native tool event, not a
+// codemode setting, identifies a direct call. Never guess between versions.
+func openCodeBatchEntry(mcp map[string]json.RawMessage) (json.RawMessage, bool) {
+	legacy := mcp["gortex"]
+	if raw := mcp["servers"]; raw != nil {
+		var servers map[string]json.RawMessage
+		if json.Unmarshal(raw, &servers) != nil || servers == nil {
+			return nil, false
+		}
+		if entry := servers["gortex"]; entry != nil {
+			return entry, legacy == nil
+		}
+	}
+	return legacy, true
+}
+
+func localBatchEntry(host string, raw json.RawMessage) bool {
+	var entry struct {
+		Command          json.RawMessage
+		Args             []string
+		Type             string
+		URL, ServerURL   string
+		Disabled         bool
+		Enabled          *bool
+		Env, Environment map[string]json.RawMessage
+	}
+	if json.Unmarshal(raw, &entry) != nil || entry.URL != "" || entry.ServerURL != "" ||
+		entry.Disabled || (entry.Enabled != nil && !*entry.Enabled) || len(entry.Env) != 0 || len(entry.Environment) != 0 {
+		return false
+	}
+	if host == "opencode" {
+		var argv []string
+		return entry.Type == "local" && json.Unmarshal(entry.Command, &argv) == nil &&
+			len(argv) == 2 && argv[1] == "mcp" && localBatchCommand(argv[0])
+	}
+	var command string
+	return (entry.Type == "" || entry.Type == "stdio") && len(entry.Args) == 1 && entry.Args[0] == "mcp" &&
+		json.Unmarshal(entry.Command, &command) == nil && localBatchCommand(command)
 }
 
 func localBatchCommand(command string) bool {
@@ -147,7 +180,8 @@ func armHookBatch(host string, input HookInput, version string) map[string]any {
 		return nil
 	}
 	ack := hookBatchHandshake(input.CWD)
-	if !ack.HookBatchReceipt || ack.HookBatchEvidence != "v2" {
+	if !ack.HookBatchReceipt || ack.HookBatchEvidence != "v2" || ack.HookBatchReceiptRootSHA256 == "" ||
+		ack.HookBatchReceiptRootSHA256 != localizationauth.BatchReceiptRootDigest() {
 		return nil
 	}
 	if version == "" {

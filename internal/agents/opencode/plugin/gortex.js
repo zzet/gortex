@@ -242,9 +242,10 @@ function appendToToolContent(content, output, text) {
 // two host generations share. The entrypoints below only translate each
 // host's event shape into these calls, so V1 and V2 cannot drift apart on
 // what is sent to Go or what a decision means.
-function createBridge(cwd) {
-  // Park only guidance and whether to collect a batch receipt, never edit
-  // text or results. Presence of a key also records "this call was already
+function createBridge(cwd, keepBatchArgs = false) {
+  // Some 1.x releases omit args from the after-hook. Only that bridge
+  // retains the armed input by reference, until delivery or eviction.
+  // Presence of a key also records "this call was already
   // decided", which is what keeps the permission hook from asking the
   // same question twice for one tool call.
   const decided = new Map();
@@ -279,7 +280,7 @@ function createBridge(cwd) {
         try {
           args.commit_evidence = decision.commit_evidence;
           args._gortex_terminal_auth = decision.batch_auth;
-          batch = true;
+          batch = { tool, sessionID, args: keepBatchArgs ? args : undefined };
         } catch {
           // A read-only input loses attribution, never the tool call.
         }
@@ -293,12 +294,13 @@ function createBridge(cwd) {
     afterTool(tool, args, sessionID, callID, succeeded) {
       if (!callID || !decided.has(callID)) return "";
       const { tip, batch } = decided.get(callID);
+      if (batch && (batch.tool !== tool || batch.sessionID !== sessionID)) return "";
       decided.delete(callID);
-      if (batch && isGortexTool(tool)) {
+      if (batch) {
         callHook({
           event: "tool.execute.after",
           tool_name: tool,
-          tool_input: args,
+          tool_input: args ?? batch.args,
           tool_use_id: callID,
           tool_succeeded: succeeded,
           session_id: sessionID,
@@ -355,7 +357,7 @@ async function server({ directory, worktree } = {}) {
   // `worktree` is the git root and `directory` the CWD OpenCode started
   // in; prefer the former so a session opened in a subdirectory is still
   // recognised as covered.
-  const bridge = createBridge(worktree || directory || process.cwd());
+  const bridge = createBridge(worktree || directory || process.cwd(), true);
 
   return {
     // Throwing from tool.execute.before is OpenCode's documented way to

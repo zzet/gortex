@@ -399,6 +399,17 @@ func antigravityPreInvocation(in antigravityInput, cwd string) (string, int) {
 	}), 0
 }
 
+// Antigravity includes toolSummary in both eager hook events but drops it
+// before MCP dispatch. Bind the receipt to the dispatched arguments only.
+// A lazy call's inner Arguments are already the MCP payload, not host fields.
+func antigravityBatchArgs(name string, args map[string]any) map[string]any {
+	if _, present := args["toolSummary"]; present && strings.HasPrefix(strings.ToLower(name), "mcp_gortex_") {
+		args = cloneStringAnyMap(args)
+		delete(args, "toolSummary")
+	}
+	return args
+}
+
 func antigravityPreToolUse(in antigravityInput, cwd string, port int, mode Mode) (string, int) {
 	started := time.Now()
 	name, args := in.rawToolAndArgs()
@@ -431,8 +442,10 @@ func antigravityPreToolUse(in antigravityInput, cwd string, port int, mode Mode)
 	if isBatchTool(input.ToolName, input.ToolInput) {
 		// Step indices can be reused. Only the native call ID can authorize
 		// a batch, even when older navigation hooks fall back to a step.
-		input.ToolUseID = in.nativeToolID()
-		updatedInput = prepareHookBatch("antigravity", input)
+		batch := input
+		batch.ToolUseID = in.nativeToolID()
+		batch.ToolInput = antigravityBatchArgs(name, mappedArgs)
+		updatedInput = prepareHookBatch("antigravity", batch)
 		if updatedInput != nil && !strings.EqualFold(name, "call_mcp_tool") {
 			// Eager arguments merge shallowly; lazy Arguments replaces the
 			// entire inner map and must retain the user's changes and guards.
@@ -547,9 +560,9 @@ func antigravityPostToolUse(in antigravityInput, cwd string) (string, int) {
 
 	if isCommitBatch(mappedTool, mappedArgs) {
 		observeHookBatch("antigravity", HookInput{
-			ToolName: mappedTool, ToolInput: mappedArgs, ToolUseID: in.nativeToolID(),
+			ToolName: mappedTool, ToolInput: antigravityBatchArgs(name, mappedArgs), ToolUseID: in.nativeToolID(),
 			SessionID: in.sessionID(), CWD: cwd,
-		}, in.Error == "" && len(in.Result) > 0 && in.Result[0] == '"')
+		}, in.Error == "")
 	}
 	if localizationNavigationTool(mappedTool) {
 		normBytes, err := json.Marshal(localizationTerminalHookInput{

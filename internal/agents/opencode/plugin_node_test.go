@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -233,8 +234,9 @@ if ("` + generation + `" === "v2") {
   const before = { args: wire(original) };
   await v1["tool.execute.before"](input, before);
   sent = wire(before.args);
-  const after = { ...input, args: wire(sent) };
+  const after = { ...input }; // 1.x may omit args entirely.
   const output = { output: "ORIGINAL" };
+  await v1["tool.execute.after"]({ ...after, sessionID: "another" }, output);
   await v1["tool.execute.after"](after, output);
   await v1["tool.execute.after"](after, output);
   result = output.output;
@@ -268,7 +270,7 @@ console.log(JSON.stringify({ toolOutput: result, structured: sent }));
 				if i == 0 && ev["tool_input"].(map[string]any)["_gortex_terminal_auth"] != nil {
 					t.Fatalf("before-hook saw injected credentials: %v", ev)
 				}
-				if i == 1 && (ev["tool_succeeded"] != true || ev["tool_input"].(map[string]any)["_gortex_terminal_auth"] != "nonce" || strings.Contains(events[i], "ORIGINAL")) {
+				if i == 1 && (ev["tool_succeeded"] != true || !reflect.DeepEqual(ev["tool_input"], args) || strings.Contains(events[i], "ORIGINAL")) {
 					t.Fatalf("bad completion: %v", ev)
 				}
 			}

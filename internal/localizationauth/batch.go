@@ -29,13 +29,26 @@ type batchReceipt struct {
 	Created  int64
 }
 
-func batchPath(kind, key string) string {
-	base := receiptBase()
-	if base == "" {
+func batchReceiptRoot() string {
+	return filepath.Join(receiptBase(), "batch-handoff")
+}
+
+// BatchReceiptRootDigest lets a hook compare its receipt store with the
+// daemon's without putting a user-specific directory name on the wire. An
+// absolute path matters when the override is relative and the two processes
+// started in different directories. A missing digest never establishes a pair.
+func BatchReceiptRootDigest() string {
+	root, err := filepath.Abs(batchReceiptRoot())
+	if err != nil {
 		return ""
 	}
+	sum := sha256.Sum256([]byte(root))
+	return hex.EncodeToString(sum[:])
+}
+
+func batchPath(kind, key string) string {
 	sum := sha256.Sum256([]byte(key))
-	return filepath.Join(base, "batch-handoff", kind, hex.EncodeToString(sum[:])+".json")
+	return filepath.Join(batchReceiptRoot(), kind, hex.EncodeToString(sum[:])+".json")
 }
 
 // Hash the actual request before facade lowering or view selection. JSON maps
@@ -64,7 +77,7 @@ func BeginBatch(call, tool string, args map[string]any) string {
 		Call: call, Token: token, Request: batchRequest(call, token, tool, args),
 		Version: version, Created: time.Now().UnixNano(),
 	}
-	if ticket.Request == "" || !writeReceipt(batchPath("calls", call), ticket) || !writeReceipt(batchPath("pending", token), ticket) {
+	if ticket.Request == "" || !writeReceipt(batchPath("calls", call), ticket, false) || !writeReceipt(batchPath("pending", token), ticket, false) {
 		return ""
 	}
 	return token
@@ -103,7 +116,7 @@ func (c *BatchClaim) Publish(evidence json.RawMessage) bool {
 	c.ticket = batchTicket{}
 	return ticket.Token != "" && fresh(ticket.Created) && writeReceipt(batchPath("receipts", ticket.Token), batchReceipt{
 		Request: ticket.Request, Evidence: evidence, Created: ticket.Created,
-	})
+	}, false)
 }
 
 // ConsumeBatch authenticates before exposing evidence, returning the selected
