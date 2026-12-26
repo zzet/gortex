@@ -291,7 +291,8 @@ type Server struct {
 	// recompute, which shares the Leiden cache); analysisPassActive reports a
 	// pass in flight now that a pass no longer holds analysisMu. See
 	// analysis_pass.go.
-	analysisRunMu      sync.Mutex
+	analysisRunMu      analysisRunLock
+	analysisRunWaiters atomic.Int64
 	analysisPassActive atomic.Bool
 	analysisPassSkips  atomic.Int64
 	// analysisScopedHandle memoizes the view-scoped analysis handle
@@ -3471,7 +3472,7 @@ func (s *Server) getCommunities() *analysis.CommunityResult {
 // straight from the cache. The reported stats describe a no-op
 // incremental run (no changed packages, no repartitioned nodes) so
 // callers see the cache hit on the wire.
-func (s *Server) incrementalCommunities() (*analysis.CommunityResult, analysis.IncrementalCommunityStats) {
+func (s *Server) incrementalCommunities(ctx context.Context) (*analysis.CommunityResult, analysis.IncrementalCommunityStats, error) {
 	_ = s.ensureCommunitiesMaterialized()
 	_ = s.ensureLeidenMaterialized()
 	// The fast path reads under the read lock; the recompute runs outside
@@ -3479,12 +3480,14 @@ func (s *Server) incrementalCommunities() (*analysis.CommunityResult, analysis.I
 	// only its install takes the lock — a reader never waits for a Leiden
 	// run (analysis_pass.go).
 	if result, stats, ok := s.cachedIncrementalCommunities(); ok {
-		return result, stats
+		return result, stats, nil
 	}
-	s.analysisRunMu.Lock()
+	if err := s.lockAnalysisRunForCall(ctx); err != nil {
+		return nil, analysis.IncrementalCommunityStats{}, err
+	}
 	defer s.analysisRunMu.Unlock()
 	if result, stats, ok := s.cachedIncrementalCommunities(); ok {
-		return result, stats
+		return result, stats, nil
 	}
 	s.analysisMu.RLock()
 	cur := s.currentCommunityToken()
@@ -3519,7 +3522,7 @@ func (s *Server) incrementalCommunities() (*analysis.CommunityResult, analysis.I
 	s.hotspotsReady = false
 	s.hotspotsOwned = false
 	s.analysisEpoch++
-	return result, stats
+	return result, stats, nil
 }
 
 // cachedIncrementalCommunities is incrementalCommunities' cache hit: the

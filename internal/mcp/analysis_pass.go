@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -101,7 +102,8 @@ func (c *analysisPassControl) checkpoint(stage string) bool {
 }
 
 // analysisShouldYield reports whether a background pass should wait: an edit
-// cycle holds the build lane, or a tool call is in flight.
+// cycle holds the build lane, or a tool call is in flight and no call waits for
+// the pass to release analysisRunMu.
 func (s *Server) analysisShouldYield() bool {
 	if yield := s.analysisYield; yield != nil && yield() {
 		return true
@@ -109,7 +111,40 @@ func (s *Server) analysisShouldYield() bool {
 	if s.editLaneBusy() {
 		return true
 	}
-	return runtimeactivity.Current().ByKind["mcp"] > 0
+	return s.analysisRunWaiters.Load() == 0 && runtimeactivity.Current().ByKind["mcp"] > 0
+}
+
+type analysisRunLock struct {
+	once sync.Once
+	held chan struct{}
+}
+
+func (l *analysisRunLock) slot() chan struct{} {
+	l.once.Do(func() { l.held = make(chan struct{}, 1) })
+	return l.held
+}
+
+func (l *analysisRunLock) Lock() { l.slot() <- struct{}{} }
+
+func (l *analysisRunLock) Unlock() { <-l.slot() }
+
+func (l *analysisRunLock) LockContext(ctx context.Context) error {
+	select {
+	case l.slot() <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		l.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (s *Server) lockAnalysisRunForCall(ctx context.Context) error {
+	s.analysisRunWaiters.Add(1)
+	defer s.analysisRunWaiters.Add(-1)
+	return s.analysisRunMu.LockContext(ctx)
 }
 
 // yieldAnalysisPass waits, up to analysisYieldCap, while the pass should yield.
