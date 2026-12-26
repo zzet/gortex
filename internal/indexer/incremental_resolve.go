@@ -769,9 +769,11 @@ func canonicalPartialForeignEdge(n *graph.Node, e *graph.Edge) bool {
 // key, reusable or not. reuseKey cannot tell a bare call bound through an
 // import or a lexical scope from a same-named member call, so a bound edge that
 // is not itself reusable must still make its key ambiguous; otherwise the one
-// remaining candidate is copied onto the bound call.
+// remaining candidate is copied onto the bound call. The `__init__` call derived
+// from a call of a Python class is no call of the source and claims nothing:
+// `Base.__init__(self)` in the same function would take its target.
 func reuseKeyClaimant(e *graph.Edge) bool {
-	return e != nil && e.To != "" && !graph.IsUnresolvedTarget(e.To) && !strings.HasPrefix(e.To, "external::")
+	return e != nil && e.To != "" && !resolver.IsSynthesizedBy(e, resolver.SynthPythonInit) && !graph.IsUnresolvedTarget(e.To) && !strings.HasPrefix(e.To, "external::")
 }
 
 // reusableResolvedEdge reports a bind the plain reuse key may carry. An exact

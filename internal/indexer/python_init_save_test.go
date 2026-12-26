@@ -36,7 +36,9 @@ func TestPythonSaveKeepsCallsOfInit(t *testing.T) {
 		"pkg/deco.py":     "def register(cls):\n    return cls\n",
 		"pkg/models.py": "from pkg.deco import register\n\n\n@register\nclass Foo:\n    def __init__(self, a=1):\n        self.a = a\n\n\n" +
 			"class Bar(Foo):\n    def run(self):\n        return Foo(2)\n",
-		"pkg/use.py":        "from pkg.models import Bar, Foo\n\n\ndef make():\n    return Foo()\n\n\ndef make_bar():\n    return Bar()\n",
+		"pkg/use.py": "from pkg.models import Bar, Foo\n\n\ndef make():\n    return Foo()\n\n\ndef make_bar():\n    return Bar()\n",
+		"pkg/worker.py": "from threading import Thread\nfrom pkg.models import Foo\n\n\nclass Worker(Thread):\n    def __init__(self):\n        Thread.__init__(self)\n" +
+			"        self.box = Foo(1)\n\n    def again(self):\n        self.box = Foo(2); Thread.__init__(self)\n",
 		"tests/test_use.py": "from pkg.models import Bar, Foo\nfrom pkg.use import make\n\n\ndef test_make():\n    assert make().a == Foo().a\n\n\ndef test_bar():\n    assert Bar().a\n",
 	}
 	root := t.TempDir()
@@ -50,12 +52,12 @@ func TestPythonSaveKeepsCallsOfInit(t *testing.T) {
 	require.Contains(t, pythonInitRows(store), "repo/pkg/use.py::make:5 calls repo/pkg/models.py::Foo.__init__ ast_inferred")
 	require.Contains(t, pythonInitRows(store), "repo/pkg/use.py::make_bar:9 calls repo/pkg/models.py::Foo.__init__ ast_inferred")
 
-	names := []string{"pkg/models.py", "pkg/use.py", "tests/test_use.py", "pkg/deco.py"}
+	names := []string{"pkg/models.py", "pkg/use.py", "pkg/worker.py", "tests/test_use.py", "pkg/deco.py"}
 	for _, change := range []func(string) string{
 		func(body string) string { return body + "# saved\n" },
 		func(body string) string { return "# saved\n" + body },
 		func(body string) string {
-			return strings.ReplaceAll(body, ":\n    return ", ":\n    done = 1\n    return ")
+			return strings.NewReplacer(":\n    return ", ":\n    done = 1\n    return ", "        self.box", "        self.on = 1\n        self.box").Replace(body)
 		},
 	} {
 		for _, name := range names {

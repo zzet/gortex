@@ -124,7 +124,8 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 				if _, ok := priorBindingKinds[edge.Kind]; !ok {
 					continue
 				}
-				if edge.To == "" || graph.IsUnresolvedTarget(edge.To) || graph.IsStub(edge.To) || rustImportedCall(edge) {
+				if edge.To == "" || graph.IsUnresolvedTarget(edge.To) || graph.IsStub(edge.To) || rustImportedCall(edge) ||
+					resolver.IsSynthesizedBy(edge, resolver.SynthPythonInit) {
 					continue
 				}
 				// Prior lexical shadows, module shadows, and local require() bindings
