@@ -12,6 +12,8 @@ const spentRebindWait = 50 * time.Millisecond
 
 type rebindWaitLimit struct{ left atomic.Int64 }
 
+// WithRebindWaitBudget returns a handle on the same store whose rebinds wait
+// for a busy writer for budget in total; other handles keep their full wait.
 func (s *Store) WithRebindWaitBudget(budget time.Duration) graph.Store {
 	limited := *s
 	limited.ownsCore = false

@@ -220,6 +220,9 @@ func (mi *MultiIndexer) runIncrementalDerivedPasses(ctx context.Context, g graph
 	return mi.runIncrementalDerivedPassesOn(ctx, g, plans, nil)
 }
 
+// RunStartupDerivedPasses is RunIncrementalDerivedPasses for a startup: if the
+// store refuses a write, it derives once more with a limited wait, and it
+// returns an error if that repeat loses a write too.
 func (mi *MultiIndexer) RunStartupDerivedPasses(ctx context.Context, plans map[string]DerivedInvalidationPlan) (IncrementalDerivedReport, error) {
 	var report IncrementalDerivedReport
 	err := mi.repeatRefusedDerivation(ctx, func(g graph.Store) {
