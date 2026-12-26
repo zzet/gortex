@@ -25,7 +25,7 @@ func rustCallTargetCounts(t *testing.T, src string) map[string]int {
 }
 
 func TestRsExtractor_MatchesMacroExtractsExpressionCall(t *testing.T) {
-	calls := rustCallTargets(t, `fn do_it() -> Option<u32> { Some(1) }
+	calls := rustCallTargets(t, `fn do_it() -> Option<u32> { None }
 fn f() {
     let _ = matches!(do_it(), Some(_));
 }
@@ -39,7 +39,7 @@ fn f() {
 }
 
 func TestRsExtractor_AssertMatchesVariantsExtractExpressionCalls(t *testing.T) {
-	calls := rustCallTargets(t, `fn do_it() -> Option<u32> { Some(1) }
+	calls := rustCallTargets(t, `fn do_it() -> Option<u32> { None }
 fn f() {
     assert_matches!(do_it(), Some(_));
     debug_assert_matches!(do_it(), Some(_));
@@ -68,7 +68,7 @@ fn f(x: Option<u32>, s: &S) {
 }
 
 func TestRsExtractor_MatchMacroNestedInsideAssert(t *testing.T) {
-	calls := rustCallTargets(t, `fn do_it() -> Option<u32> { Some(1) }
+	calls := rustCallTargets(t, `fn do_it() -> Option<u32> { None }
 fn f() {
     assert!(matches!(do_it(), Some(_)));
     debug_assert!(matches!(do_it(), Some(_)));
@@ -82,7 +82,7 @@ fn f() {
 		"the nested matches! invocation itself is recorded")
 	assert.NotContains(t, calls, "unresolved::Some")
 
-	counts := rustCallTargetCounts(t, `fn do_it() -> Option<u32> { Some(1) }
+	counts := rustCallTargetCounts(t, `fn do_it() -> Option<u32> { None }
 fn f() { assert!(matches!(do_it(), Some(_))); }
 `)
 	assert.Equal(t, 1, counts["unresolved::do_it"],
@@ -162,21 +162,23 @@ func TestRsExtractor_MatchMacroShadowedCalleeStaysLocal(t *testing.T) {
 
 func TestRsExtractor_MatchMacroPatternBoundGuardCalleeNotGlobal(t *testing.T) {
 	calls := rustCallTargets(t, `fn check() -> bool { true }
+fn ready(b: bool) -> bool { b }
 fn other() -> bool { true }
 fn f(x: Option<fn() -> bool>) {
-    let _ = matches!(x, Some(check) if check() && other());
+    let _ = matches!(x, Some(check) if check() && ready(check()) && other());
 }
 `)
 	assert.NotContains(t, calls, "unresolved::check",
-		"check in the guard is the pattern binding, not the global function")
+		"check in the guard is the pattern binding, not the global function, at any nesting")
 	assert.NotContains(t, calls, "unresolved::rust_local_callable::check",
 		"no edge at all is minted for the shadowed guard callee")
+	require.Contains(t, calls, "unresolved::ready")
 	require.Contains(t, calls, "unresolved::other",
 		"an unshadowed guard callee is still recorded")
 }
 
 func TestRsExtractor_AssertMatchesFormatArgumentsAreScanned(t *testing.T) {
-	calls := rustCallTargets(t, `fn do_it() -> Option<u32> { Some(1) }
+	calls := rustCallTargets(t, `fn do_it() -> Option<u32> { None }
 fn describe() -> u32 { 0 }
 fn f() {
     assert_matches!(do_it(), Some(_) if ready(), "got {:?}", describe());

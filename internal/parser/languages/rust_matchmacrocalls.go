@@ -6,100 +6,123 @@ import (
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
-// rustMatchMacros carry a pattern between an expression and an optional
-// guard: `matches!(expr, pattern if guard)`, plus the `assert_matches!` /
-// `debug_assert_matches!` variants, which also allow trailing format
-// arguments. They are not in rustPatternMacros: the expression (and the
-// guard, and any trailing format arguments) hold real calls, only the
-// pattern segment must not be scanned — its constructors such as the
-// `Some` in `matches!(x, Some(_))` are not calls. rustMacroMatchBodyInfo
-// computes that segment for scanRustTokenTree to skip.
+// rustMatchMacros have the shape `matches!(expr, pattern if guard)` (the
+// assert variants also allow trailing format arguments). They are not in
+// rustPatternMacros: only the pattern segment must be skipped, the rest
+// is scanned by the ordinary walk.
+// rustMacroMatchInfo holds the pattern segment to skip in a whole match
+// body, the guard segment after it, and the names the pattern binds.
+// The zero value skips nothing.
 var rustMatchMacros = map[string]bool{
 	"matches": true, "assert_matches": true, "debug_assert_matches": true,
 }
 
-// rustMacroMatchInfo describes the pattern segment of one whole
-// match-macro body, and the guard segment after it. The zero value (any
-// non-body token tree) skips nothing.
 type rustMacroMatchInfo struct {
-	patLo, patHi     int // pattern children [patLo, patHi) of the body
-	guardLo, guardHi int // guard children [guardLo, guardHi); empty when no guard
+	patLo, patHi     int
+	guardLo, guardHi int
 	bound            map[string]bool
 }
 
-// rustMacroMatchBodyInfo returns the info for tt when tt is the whole
-// body of a match macro, and the zero value otherwise. Detection needs
-// the macro name the walk inherited (macroName) and proof that tt is
-// that macro's own body — its immediately preceding sibling is the `!`
-// of the invocation, itself preceded by the macro name — so ordinary
-// child token trees inside the body, which merely inherit macroName,
-// are not mistaken for bodies (and never get a pattern segment skipped
-// inside an expression or guard argument).
+// rustMacroMatchBodyInfo returns the info for a whole match body. For a
+// token tree nested inside one (ordinary groups inherit macroName), it
+// instead returns just the guard bindings when this tree lies in the
+// nearest enclosing body's guard segment, so bound callees nested in
+// guard arguments are still recognised as shadowed.
 func rustMacroMatchBodyInfo(tt *sitter.Node, src []byte, macroName string) rustMacroMatchInfo {
-	if !rustMacroIsMatchBody(tt, src, macroName) {
+	if name := rustMacroMatchBodyName(tt, src); name != "" && name == macroName {
+		return rustMacroBodyRanges(tt, src)
+	}
+	if !rustMatchMacros[macroName] {
 		return rustMacroMatchInfo{}
 	}
+	for anc := tt.Parent(); anc != nil; anc = anc.Parent() {
+		if rustMacroMatchBodyName(anc, src) == "" {
+			continue
+		}
+		info := rustMacroBodyRanges(anc, src)
+		if len(info.bound) == 0 {
+			return rustMacroMatchInfo{}
+		}
+		child := tt
+		for child.Parent() != nil && !child.Parent().Equal(anc) {
+			child = child.Parent()
+		}
+		for j := 0; j < int(anc.ChildCount()); j++ {
+			if anc.Child(j).Equal(child) && j >= info.guardLo && j < info.guardHi {
+				return rustMacroMatchInfo{guardHi: int(tt.ChildCount()), bound: info.bound}
+			}
+		}
+		return rustMacroMatchInfo{}
+	}
+	return rustMacroMatchInfo{}
+}
+
+// rustMacroBodyRanges computes the segments of a detected match body:
+// expression before the first top-level comma, pattern up to the next
+// top-level comma or `if`, guard after `if`, then any trailing format
+// arguments. Only the pattern segment is reported for skipping.
+func rustMacroBodyRanges(tt *sitter.Node, src []byte) rustMacroMatchInfo {
 	n := int(tt.ChildCount())
-	commas := rustMacroTopLevelCommas(tt, src)
+	commas := rustMacroTopLevelCommas(tt)
 	if len(commas) == 0 {
-		// No expression/pattern separator: not a well-formed match
-		// macro body, so treat the whole interior as pattern rather
-		// than mint calls from it. Children include the delimiters.
 		if n < 2 {
 			return rustMacroMatchInfo{}
 		}
 		return rustMacroMatchInfo{patLo: 1, patHi: n - 1}
 	}
 	info := rustMacroMatchInfo{patLo: commas[0] + 1, patHi: n}
-	patSegEnd := n
+	segEnd := n
 	if len(commas) > 1 {
-		patSegEnd = commas[1]
+		segEnd = commas[1]
 	}
 	guard := -1
-	for i := info.patLo; i < patSegEnd; i++ {
-		if c := tt.Child(i); c != nil && rustMacroIsIfToken(c, src) {
+	for i := info.patLo; i < segEnd; i++ {
+		if c := tt.Child(i); c != nil && (c.Type() == "if" || (c.Type() == "identifier" && c.Content(src) == "if")) {
 			guard = i
 			break
 		}
 	}
 	if guard < 0 {
-		info.patHi = patSegEnd
-	} else {
-		info.patHi = guard
-		info.guardLo = guard + 1
-		info.guardHi = patSegEnd
-		info.bound = rustMacroPatternBindings(tt, src, info.patLo, info.patHi)
+		info.patHi = segEnd
+		return info
+	}
+	info.patHi = guard
+	info.guardLo = guard + 1
+	info.guardHi = segEnd
+	info.bound = map[string]bool{}
+	rustMacroCollectBindings(tt, src, info.patLo, info.patHi, info.bound)
+	if len(info.bound) == 0 {
+		info.bound = nil
 	}
 	return info
 }
 
-// rustMacroIsMatchBody reports whether tt is the delimited body of a
-// `matches!`-family invocation: preceding sibling `!`, before that the
-// macro name (a plain identifier for a nested invocation, or a possibly
-// scoped macro path at the top level), and a parent that can hold an
-// invocation body.
-func rustMacroIsMatchBody(tt *sitter.Node, src []byte, macroName string) bool {
-	if tt == nil || !rustMatchMacros[macroName] {
-		return false
+// rustMacroMatchBodyName returns the macro name when tt is that macro's
+// own delimited body: previous meaningful sibling `!`, before it the
+// macro name, under a token_tree (nested) or macro_invocation (top)
+// parent. Child groups inside a body fail this, so they are not bodies.
+func rustMacroMatchBodyName(tt *sitter.Node, src []byte) string {
+	if tt == nil {
+		return ""
 	}
-	parent := tt.Parent()
-	if parent == nil || (parent.Type() != "token_tree" && parent.Type() != "macro_invocation") {
-		return false
+	if p := tt.Parent(); p == nil || (p.Type() != "token_tree" && p.Type() != "macro_invocation") {
+		return ""
 	}
-	bang := rustMacroPrevMeaningfulSibling(tt)
+	bang := rustMacroPrevSibling(tt)
 	if bang == nil || bang.Type() != "!" {
-		return false
+		return ""
 	}
-	nameNode := rustMacroPrevMeaningfulSibling(bang)
+	nameNode := rustMacroPrevSibling(bang)
 	if nameNode == nil {
-		return false
+		return ""
 	}
-	return rustLastPathSegment(nameNode.Content(src)) == macroName
+	if name := rustLastPathSegment(nameNode.Content(src)); rustMatchMacros[name] {
+		return name
+	}
+	return ""
 }
 
-// rustMacroPrevMeaningfulSibling is PrevSibling skipping comments,
-// which the grammar admits as extras between any two tokens.
-func rustMacroPrevMeaningfulSibling(n *sitter.Node) *sitter.Node {
+func rustMacroPrevSibling(n *sitter.Node) *sitter.Node {
 	for p := n.PrevSibling(); p != nil; p = p.PrevSibling() {
 		if t := p.Type(); t != "line_comment" && t != "block_comment" {
 			return p
@@ -108,22 +131,12 @@ func rustMacroPrevMeaningfulSibling(n *sitter.Node) *sitter.Node {
 	return nil
 }
 
-// rustMacroIsIfToken reports whether c is the guard-introducing `if`.
-// Keywords surface either as an anonymous token typed "if" or, in some
-// token trees, as an identifier whose text is "if".
-func rustMacroIsIfToken(c *sitter.Node, src []byte) bool {
-	return c.Type() == "if" || (c.Type() == "identifier" && c.Content(src) == "if")
-}
-
-// rustMacroTopLevelCommas returns the indexes of the commas separating
-// segments at the top level of tt. A comma inside generic arguments —
-// `matches!(parse::<Vec<u8>, String>(s), Some(_))` or
-// `matches!(<Wrapper<String, u32>>::build(), _)` — is not a separator.
-// Generic arguments are recognised only where `<` opens them (after
-// `::`, at the start of the body, after an operator or a keyword that
-// introduces an expression), so a comparison such as `a < b` in the
-// expression or guard cannot swallow the separating comma.
-func rustMacroTopLevelCommas(tt *sitter.Node, src []byte) []int {
+// rustMacroTopLevelCommas lists separator commas at tt's top level:
+// commas inside nested groups are in child token trees, and commas
+// inside generic arguments are excluded. `<` opens generics only after
+// `::`, at the start, or after an operator/expression keyword, so a
+// comparison `a < b` cannot swallow the separator.
+func rustMacroTopLevelCommas(tt *sitter.Node) []int {
 	var commas []int
 	depth := 0
 	for i := 0; i < int(tt.ChildCount()); i++ {
@@ -141,18 +154,13 @@ func rustMacroTopLevelCommas(tt *sitter.Node, src []byte) []int {
 		switch {
 		case c.Type() == ",":
 			commas = append(commas, i)
-		case c.Type() == "<" && rustMacroGenericOpen(tt, i, src):
+		case c.Type() == "<" && rustMacroGenericOpen(tt, i):
 			depth = 1
 		}
 	}
 	return commas
 }
 
-// rustMacroAngleDelta is the generic-argument depth change of one
-// anonymous token. Only punctuation tokens count: a `<` or `>` inside a
-// literal or identifier-sized token is text, not a bracket. A `>>`
-// closing two nested lists counts twice, whether the lexer emits it as
-// one token or as two `>` tokens.
 func rustMacroAngleDelta(c *sitter.Node) int {
 	switch c.Type() {
 	case "<":
@@ -161,18 +169,11 @@ func rustMacroAngleDelta(c *sitter.Node) int {
 		return -1
 	case ">>":
 		return -2
-	default:
-		return 0
 	}
+	return 0
 }
 
-// rustMacroGenericOpen reports whether the `<` at tt[i] opens generic
-// arguments rather than a comparison, by looking at the token before
-// it. After an operand (identifier, literal, group) `<` compares; after
-// `::` it is a turbofish, at the start of a scoped call `<T>::m()` it
-// opens the self type, and after an operator or an expression keyword
-// a scoped type may begin the next operand.
-func rustMacroGenericOpen(tt *sitter.Node, i int, src []byte) bool {
+func rustMacroGenericOpen(tt *sitter.Node, i int) bool {
 	if i == 0 {
 		return true
 	}
@@ -184,44 +185,27 @@ func rustMacroGenericOpen(tt *sitter.Node, i int, src []byte) bool {
 	case "::", "!", "&", "&&", "*", "-", "+", "=", "=>", "|", "||", "(", ",", ":", ";", "?", "if", "else", "return", "match", "while", "as":
 		return true
 	}
-	if prev.Type() == "identifier" {
-		switch prev.Content(src) {
-		case "if", "else", "return", "match", "while", "as":
-			return true
-		}
-	}
 	return false
 }
 
-// rustMacroPatternBindings collects the names a pattern binds, for
-// guard-shadow suppression. Only lowercase-start identifiers in binding
-// position count as known bindings: an identifier followed by a group
-// is a constructor (`Some(check)` binds check, not Some), one followed
-// by `::`, `:` (a struct field name) or `!` is a path/field/macro name,
-// and one preceded by `.`, `::` or a range operator is a path segment
-// or constant. `Foo { check, other: binding }` binds both check
-// (shorthand) and binding. Nested macro bodies in a pattern are not
-// descended into.
-func rustMacroPatternBindings(tt *sitter.Node, src []byte, lo, hi int) map[string]bool {
-	bound := map[string]bool{}
-	rustMacroCollectPatternBindings(tt, src, lo, hi, bound)
-	if len(bound) == 0 {
-		return nil
-	}
-	return bound
-}
-
-func rustMacroCollectPatternBindings(tt *sitter.Node, src []byte, lo, hi int, bound map[string]bool) {
+// rustMacroCollectBindings adds lowercase identifiers in binding
+// position within [lo,hi): `Some(check)` binds check, not Some (a
+// constructor is followed by a group); identifiers followed by `::`,
+// `:` or `!`, or preceded by `.`, `::` or a range, are names, not
+// bindings. Macro bodies inside the pattern are not descended into.
+func rustMacroCollectBindings(tt *sitter.Node, src []byte, lo, hi int, bound map[string]bool) {
 	for i := lo; i < hi; i++ {
 		c := tt.Child(i)
 		if c == nil {
 			continue
 		}
 		if c.Type() == "token_tree" {
-			if prev := tt.Child(i - 1); i > 0 && prev != nil && prev.Type() == "!" {
-				continue // a macro body inside the pattern
+			if i > 0 {
+				if p := tt.Child(i - 1); p != nil && p.Type() == "!" {
+					continue
+				}
 			}
-			rustMacroCollectPatternBindings(c, src, 0, int(c.ChildCount()), bound)
+			rustMacroCollectBindings(c, src, 0, int(c.ChildCount()), bound)
 			continue
 		}
 		if c.Type() != "identifier" {
@@ -240,8 +224,8 @@ func rustMacroCollectPatternBindings(tt *sitter.Node, src []byte, lo, hi int, bo
 			}
 		}
 		if i > 0 {
-			if prev := tt.Child(i - 1); prev != nil {
-				switch prev.Type() {
+			if p := tt.Child(i - 1); p != nil {
+				switch p.Type() {
 				case ".", "::", "..", "..=":
 					continue
 				}
@@ -251,70 +235,46 @@ func rustMacroCollectPatternBindings(tt *sitter.Node, src []byte, lo, hi int, bo
 	}
 }
 
-// rustMacroShadowedGuardCall reports whether the identifier at tt[i],
-// a plain (unqualified, non-selector) callee in the guard segment, is
-// known to be a pattern binding — `matches!(x, Some(check) if check())`
-// calls the bound value, not a global function named check, so the
-// site must not attach to one. Its argument group is still walked by
-// the caller loop, so calls inside the arguments are kept.
+// rustMacroShadowedGuardCall reports whether tt[i] is a plain callee in
+// the guard segment whose name the pattern binds — such a call invokes
+// the bound value, not a global function of that name.
 func rustMacroShadowedGuardCall(tt *sitter.Node, i int, info rustMacroMatchInfo, name string) bool {
-	if i < info.guardLo || i >= info.guardHi || len(info.bound) == 0 {
-		return false
-	}
-	if !info.bound[strings.TrimPrefix(name, "r#")] {
+	if i < info.guardLo || i >= info.guardHi || !info.bound[strings.TrimPrefix(name, "r#")] {
 		return false
 	}
 	if i > 0 {
-		if prev := tt.Child(i - 1); prev != nil && (prev.Type() == "." || prev.Type() == "::") {
+		if p := tt.Child(i - 1); p != nil && (p.Type() == "." || p.Type() == "::") {
 			return false
 		}
 	}
 	return true
 }
 
-// rustMacroEffectiveCallParen returns the node the caller's `nxt`
-// check should test. For every macro but the match family that is
-// exactly the next sibling, leaving their behaviour (including the
-// check that follows) untouched. Inside a match-macro walk it also
-// recognises a turbofish argument list, `name::<A, B>(args)`: the
-// identifier is followed by `::`, a balanced `<...>` list, then the
-// parenthesised group, which is returned instead. A generic path with
-// no trailing group (`Vec::<u8>::new`, a value, a type) falls back to
-// the next sibling and is rejected by the caller's check as before.
-func rustMacroEffectiveCallParen(tt *sitter.Node, i int, src []byte, macroName string) *sitter.Node {
-	nxt := tt.Child(i + 1)
-	if !rustMatchMacros[macroName] {
-		return nxt
+// rustMacroMatchTurbofish reports whether tt[i] is a call through a
+// turbofish list inside a match-family walk: `name::<A, B>(args)`.
+// It is consulted only when the ordinary next-sibling check fails, so
+// other macros keep exactly their previous behaviour.
+func rustMacroMatchTurbofish(tt *sitter.Node, i int, macroName string) bool {
+	if !rustMatchMacros[macroName] || i+2 >= int(tt.ChildCount()) {
+		return false
 	}
-	if nxt != nil && nxt.Type() == "token_tree" && strings.HasPrefix(nxt.Content(src), "(") {
-		return nxt
-	}
-	if nxt == nil || nxt.Type() != "::" {
-		return nxt
-	}
-	open := i + 2
-	if open >= int(tt.ChildCount()) {
-		return nxt
-	}
-	if o := tt.Child(open); o == nil || o.Type() != "<" {
-		return nxt
+	if sep, open := tt.Child(i+1), tt.Child(i+2); sep == nil || sep.Type() != "::" || open == nil || open.Type() != "<" {
+		return false
 	}
 	depth := 1
-	for j := open + 1; j < int(tt.ChildCount()); j++ {
+	for j := i + 3; j < int(tt.ChildCount()); j++ {
 		c := tt.Child(j)
 		if c == nil {
 			continue
 		}
 		depth += rustMacroAngleDelta(c)
 		if depth == 0 {
-			if grp := tt.Child(j + 1); grp != nil && grp.Type() == "token_tree" && strings.HasPrefix(grp.Content(src), "(") {
-				return grp
-			}
-			return nxt
+			grp := tt.Child(j + 1)
+			return grp != nil && grp.Type() == "token_tree" && grp.Child(0) != nil && grp.Child(0).Type() == "("
 		}
 		if depth < 0 {
-			return nxt
+			return false
 		}
 	}
-	return nxt
+	return false
 }

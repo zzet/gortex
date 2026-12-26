@@ -83,11 +83,11 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, out *[]rus
 	n := int(tt.ChildCount())
 	matchInfo := rustMacroMatchBodyInfo(tt, src, macroName)
 	for i := 0; i < n; i++ {
-		c := tt.Child(i)
-		if c == nil {
+		if i >= matchInfo.patLo && i < matchInfo.patHi {
 			continue
 		}
-		if i >= matchInfo.patLo && i < matchInfo.patHi {
+		c := tt.Child(i)
+		if c == nil {
 			continue
 		}
 		if c.Type() == "token_tree" {
@@ -126,9 +126,11 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, out *[]rus
 			continue
 		}
 
-		nxt := rustMacroEffectiveCallParen(tt, i, src, macroName)
-		if nxt == nil || nxt.Type() != "token_tree" || !strings.HasPrefix(nxt.Content(src), "(") {
-			continue
+		nxt := tt.Child(i + 1)
+		if nxt == nil || nxt.Type() != "token_tree" || nxt.Child(0).Type() != "(" {
+			if !rustMacroMatchTurbofish(tt, i, macroName) {
+				continue
+			}
 		}
 
 		// Classify by the separator token in front of the identifier.
