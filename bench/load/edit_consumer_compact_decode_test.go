@@ -47,6 +47,7 @@ func TestEditConsumerCompactCensusAndScope(t *testing.T) {
 		"checkout_unavailable":                 {"change.detect", "detect_v1\t\"unstaged\"\t1\t0\nchanged_file\t\"main.go\"\ncomplete\tfalse\ngraph_status\t\"pending\"\n", true},
 		"publication_deadline":                 {"change.detect", "detect_v1\t\"unstaged\"\t0\t0\npublication\t\"pending\"\t100\ncomplete\tfalse\n", true},
 		"publication_contradiction":            {"change.detect", "detect_v1\t\"unstaged\"\t0\t0\npublication\t\"superseded\"\t0\ncomplete\ttrue\n", false},
+		"publication_with_seeds":               {"change.detect", "detect_v1\t\"unstaged\"\t1\t1\npublication\t\"pending\"\t1\nchanged_file\t\"main.go\"\nchanged_symbol\t\"function\"\t\"main.go::F\"\t\"F\"\t\"main.go\"\t3\nimpact_seed_id\t\"main.go::F\"\ncomplete\tfalse\n", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			body, err := decodeEditProbeOutput(outputWire(tc.text, nil), "compact", tc.operation)

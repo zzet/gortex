@@ -223,7 +223,7 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 			if status != "pending" && status != "failed" && status != "superseded" {
 				return nil, errors.New("unknown compact detect publication status")
 			}
-			if body["complete"] != false || len(body["changed_symbols"].([]any)) != 0 {
+			if body["complete"] != false || len(body["changed_symbols"].([]any)) != 0 || len(body["impact_seed_ids"].([]any)) != 0 {
 				return nil, errors.New("unpublished compact detect cannot certify symbols")
 			}
 		}

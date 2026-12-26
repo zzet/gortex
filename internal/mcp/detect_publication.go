@@ -2,34 +2,44 @@ package mcp
 
 import (
 	"context"
-	"errors"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
-
-	"github.com/zzet/gortex/internal/indexer"
 )
 
 const detectPublicationUnavailable = "unavailable"
 
 type detectPublicationKey struct{}
 
-// A publication proves one write landed, not that every relation in the
-// current diff is fresh. Keep that evidence separate from graph_status.
+// A publication can cover an earlier edit without proving that every
+// relation in the current diff is fresh.
 type detectPublication struct {
 	target    detectTarget
 	status    string
+	selector  string
+	failure   string
 	waited    time.Duration
 	freshness requestFreshness
 	answerBy  time.Time
 }
 
 func (p *detectPublication) apply(result map[string]any) {
-	if p != nil {
-		result["publication_status"] = p.status
-		result["publication_wait_ms"] = p.waited.Milliseconds()
+	if p == nil {
+		return
+	}
+	result["publication_status"] = p.status
+	result["publication_wait_ms"] = p.waited.Milliseconds()
+	if p.status == mutationGraphFailed || p.status == mutationGraphSuperseded {
+		result["summary"] = "Publication status: " + p.status + "; symbols and impact were not computed"
+		if p.failure != "" {
+			result["detail"] = p.failure
+		}
+	}
+	if p.status == mutationGraphPending || result["graph_freshness"] == "pending" ||
+		(result["graph_status"] == "pending" && result["files_pending"] != true) {
+		result["detail"] = "Publication is pending. Repeat with the same " + p.selector + " and a later wait_deadline."
 	}
 }
 
@@ -104,8 +114,10 @@ func (s *Server) prepareDetectPublication(ctx context.Context, req mcp.CallToolR
 	waitCtx, cancel := context.WithDeadline(ctx, p.freshness.deadline)
 	defer cancel()
 	if batch {
-		p.status = s.waitDetectTransaction(waitCtx, target, id)
+		p.selector = "after_transaction"
+		p.status, p.failure = s.waitDetectTransaction(waitCtx, target, id)
 	} else {
+		p.selector = "after_receipt"
 		p.status = s.waitDetectReceipt(waitCtx, target, id)
 	}
 	p.waited = time.Since(started)
@@ -113,7 +125,7 @@ func (s *Server) prepareDetectPublication(ctx context.Context, req mcp.CallToolR
 		return nil, mcp.NewToolResultError(err.Error())
 	}
 	if p.status == detectPublicationUnavailable {
-		return nil, invalidDetectPublication("publication is unavailable in the selected repository and checkout; check the ID with change.receipt")
+		return nil, invalidDetectPublication("this daemon has no usable publication evidence for that ID in the selected repository and checkout. Check the ID and view; after a restart or expiry, run change.detect without after_receipt or after_transaction")
 	}
 	return p, nil
 }
@@ -164,42 +176,16 @@ func (s *Server) detectPublicationTicket(ctx context.Context, target detectTarge
 	return ticket
 }
 
-// Recovery may clear a current-view gap without ever publishing the original
-// edit. A checkout's applied generation is a route ID, not its ticket sequence.
-func detectTicketStatus(ticket *mutationReceipt) string {
+// Wait for done, not just completed: the publisher still retires related
+// failures and releases its generation lease between those two events.
+func waitDetectTicket(ctx context.Context, ticket *mutationReceipt) string {
 	if ticket == nil {
 		return detectPublicationUnavailable
 	}
-	ticket.mu.RLock()
-	defer ticket.mu.RUnlock()
-	if !ticket.completed {
-		return mutationGraphPending
-	}
-	result := ticket.result
-	switch {
-	case ticket.repaired:
-		return mutationGraphFailed
-	case errors.Is(result.Err, indexer.ErrCheckoutRefreshSuperseded), ticket.graphReason == committedReconcileSuperseded:
-		return mutationGraphSuperseded
-	case result.Err != nil || !result.Reindexed || result.RequestedGeneration != ticket.generation:
-		return mutationGraphFailed
-	case !ticket.checkoutScoped && result.AppliedGeneration > ticket.generation:
-		return mutationGraphSuperseded
-	case !ticket.checkoutScoped && result.AppliedGeneration < ticket.generation:
-		return mutationGraphFailed
-	default:
-		return mutationGraphFresh
-	}
-}
-
-func waitDetectTicket(ctx context.Context, ticket *mutationReceipt) string {
-	if status := detectTicketStatus(ticket); status != mutationGraphPending {
-		return status
-	}
 	select {
 	case <-ticket.done:
-		return detectTicketStatus(ticket)
 	case <-ctx.Done():
 		return mutationGraphPending
 	}
+	return ticket.publicationStatus()
 }

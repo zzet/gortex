@@ -64,13 +64,13 @@ func (s *Server) registerAnalysisTools() {
 
 	s.addTool(
 		mcp.NewTool("detect_changes",
-			mcp.WithDescription("Map Git changes to symbols and analyze impact. Check changed_files and file_changes even when changed_symbols is empty. Ignored files are excluded; only unstaged and all include untracked files."),
+			mcp.WithDescription("Map Git changes to symbols and impact; wait using after_receipt or after_transaction. Check changed_files even without symbols. Only unstaged/all include untracked; ignored files are excluded."),
 			mcp.WithString("scope", mcp.Description("unstaged, staged, all, or compare. Defaults to compare with base_ref, otherwise unstaged.")),
 			mcp.WithString("path", mcp.Description("One literal file in the selected working tree (either path of a rename).")),
 			mcp.WithString("base_ref", mcp.Description("Branch/commit for compare scope (default: main). Omit scope or set it to compare.")),
 			mcp.WithString("repo", mcp.Description("Repository prefix or path (multi-repo mode); defaults to the lone tracked repo or the session's cwd-bound repo")),
 			mcp.WithBoolean("summary_only", mcp.Description("Return only by_depth_counts and drop the per-depth row lists — the cheapest blast-radius shape.")),
-			mcp.WithNumber("offset", mcp.Description("Skip this many affected rows (depth order) before returning by_depth — pairs with limit to page a large blast radius.")),
+			mcp.WithNumber("offset", mcp.Description("Skip affected rows in depth order; page by_depth with limit.")),
 			mcp.WithNumber("limit", mcp.Description("Max affected rows to return in by_depth (default 100). by_depth_counts always reports the full per-depth totals.")),
 			mcp.WithString("after_receipt", mcp.Description("Wait for mutation_receipt or reindex_receipt (5s or wait_deadline).")),
 			mcp.WithString("after_transaction", mcp.Description("Wait for a batch transaction_id instead.")),
@@ -550,6 +550,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			budget.add(detectPhaseFreshness, label.waited)
 		}
 		result["timings_ms"] = budget.timingsMS()
+		publication.apply(result)
 		var res *mcp.CallToolResult
 		var err error
 		if isCompact(req) {
@@ -630,14 +631,10 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		}
 	}
 	if graphStatus != "ready" {
-		summary := "Git file changes are available; symbol mapping and impact await an exact published graph"
-		if publication != nil && graphStatus == "failed" {
-			summary = "Git file changes are available; publication failed or was superseded, so symbols and impact were not computed"
-		}
 		return respond(map[string]any{
 			"changed_symbols": []any{}, "changed_files": changedFiles, "file_changes": fileChanges,
 			"risk": "UNKNOWN", "complete": false, "graph_status": graphStatus,
-			"summary": summary,
+			"summary": "Git file changes are available; symbol mapping and impact await an exact published graph",
 			"detail":  graphDetail, "scope": scope, "repo": repoPrefix, "repo_root": repoRoot,
 			"counts": counts(0),
 		})

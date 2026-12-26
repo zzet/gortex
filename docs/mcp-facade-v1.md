@@ -382,20 +382,27 @@ Either name of a Git rename selects the pair. `target_file` echoes the
 repository-relative selection, even when no change was observed for that
 file. Empty file lists do not imply a clean checkout.
 
+For a specific edit, set `options.after_receipt` to its `mutation_receipt`
+or `reindex_receipt`. For a batch, set `options.after_transaction` to its
+`transaction_id` instead (not the timing-only `acknowledgement_receipt`).
+Use the same repository and view. For example:
+
+```js
+const options = {
+  after_transaction: batch.transaction_id,
+  wait_deadline: new Date(Date.now() + 30000).toISOString()
+};
+```
+
+The wait covers the entire batch even with `target.file`. It neither replays
+an edit nor limits the diff to that edit. For the current tree rather than
+a specific publication, use `options.require_fresh`. See [publication outcomes](mcp.md#waiting-for-an-edit).
+
 `unstaged` (default) and `all` include non-ignored untracked files. `staged`
 and `compare` only include tracked changes. `options.base_ref` sets the
 comparison base (default `main`) and selects `compare` when you omit the
 scope; with `unstaged`, `staged` or `all` it is an error. Use `options.repo`
 to select a repository.
-
-To wait for one edit before mapping symbols, pass its `mutation_receipt`
-or `reindex_receipt` as `options.after_receipt`. For a batch, use
-`options.after_transaction` with its `transaction_id` instead, not its
-timing-only `acknowledgement_receipt`. Keep the same `view` and repository.
-For example, set `options: {after_transaction: batch.transaction_id,
-wait_deadline: new Date(Date.now() + 30000).toISOString()}`. The wait does
-not filter the diff or replay the edit. See [change detection](mcp.md) for
-publication outcomes.
 
 Ask for the impact of one known symbol with the same selector shape used by
 `read` and `relations`:

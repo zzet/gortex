@@ -1462,15 +1462,12 @@ func (s *Server) joinBatchTransaction(ctx context.Context, state *batchTransacti
 }
 
 func (s *Server) batchTransactionStatus(ctx context.Context, transactionID string) (batchTransactionReceipt, error) {
-	receipt, state, err := s.batchTransactionEvidence(ctx, transactionID)
-	if err != nil {
-		return batchTransactionReceipt{}, err
-	}
-	return batchPublicationSnapshot(receipt, state != nil && state.ownsPublication(), s.mutationReceiptState), nil
+	receipt, _, err := s.batchTransactionEvidence(ctx, transactionID)
+	return receipt, err
 }
 
-// Keep the journal verdict distinct from the ordinary status projection: a
-// later publication can close a freshness gap without publishing this edit.
+// A read-only observation. Capture ownership with the receipt, before checkout
+// validation can outlast the owner and make a pending ACK look untracked.
 func (s *Server) batchTransactionEvidence(ctx context.Context, transactionID string) (batchTransactionReceipt, *batchTransactionState, error) {
 	id := strings.TrimSpace(transactionID)
 	if id == "" {
@@ -1494,16 +1491,25 @@ func (s *Server) batchTransactionEvidence(ctx context.Context, transactionID str
 		}
 	}
 	var state *batchTransactionState
+	var owned bool
 	if live {
 		state = value.(*batchTransactionState)
-		receipt, physical = state.snapshot(), state.physical
+		state.mu.RLock()
+		receipt, physical, owned = cloneBatchReceipt(state.receipt), state.physical, state.ownsPublication()
+		state.mu.RUnlock()
 	} else if receipt.Status == "prepared" {
 		receipt.DiskStatus = "unknown"
 	}
 	if err := s.validateBatchCheckout(ctx, receipt, physical); err != nil {
 		return batchTransactionReceipt{}, nil, err
 	}
-	return receipt, state, nil
+	if physical != nil && live && receipt.Status == "committed" && receipt.GraphStatus == "pending" &&
+		receipt.Error != "" && len(receipt.Files) != 0 && receipt.Files[0].ReindexReceipt == "" {
+		// A refused checkout admission has no completion signal. Only change
+		// this read's verdict; identical replay can still recover the journal.
+		receipt.GraphStatus = "failed"
+	}
+	return batchPublicationSnapshot(receipt, owned, s.mutationReceiptState), state, nil
 }
 
 // Observation never acquires recovery authority or admits publication work.

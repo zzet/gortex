@@ -27,6 +27,11 @@ func detectTransactionFixture(root string) batchTransactionReceipt {
 	}
 }
 
+func observedDetectTransaction(s *Server, ctx context.Context, target detectTarget, id string) string {
+	status, _ := s.waitDetectTransaction(ctx, target, id)
+	return status
+}
+
 func TestDetectTransactionWaitsForAdmissionAndEveryTicket(t *testing.T) {
 	target := detectTarget{root: t.TempDir(), file: "a.go"}
 	synctest.Test(t, func(t *testing.T) {
@@ -39,9 +44,12 @@ func TestDetectTransactionWaitsForAdmissionAndEveryTicket(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		result := make(chan string, 1)
-		go func() { result <- s.waitDetectTransaction(ctx, target, r.TransactionID) }()
+		go func() { result <- observedDetectTransaction(s, ctx, target, r.TransactionID) }()
 		synctest.Wait()
 		require.Empty(t, result, "the ACK alone cannot satisfy the wait")
+		state.publish(r, false)
+		synctest.Wait()
+		require.Empty(t, result, "another progress update is not admission")
 
 		a := pendingFreshnessReceipt(s, "first", "", r.Files[0].Path, 2)
 		b := pendingFreshnessReceipt(s, "second", "", r.Files[1].Path, 3)
@@ -50,7 +58,7 @@ func TestDetectTransactionWaitsForAdmissionAndEveryTicket(t *testing.T) {
 		now := time.Now()
 		r.CompletedAt = &now
 		state.publish(r, true)
-		completeFreshnessReceipt(a, indexer.MutationResult{RequestedGeneration: 2, AppliedGeneration: 2, Reindexed: true})
+		completeFreshnessReceipt(a, indexer.MutationResult{RequestedGeneration: 2, AppliedGeneration: 4, Reindexed: true})
 		synctest.Wait()
 		require.Empty(t, result, "a file filter does not narrow the batch")
 		completeFreshnessReceipt(b, indexer.MutationResult{RequestedGeneration: 3, AppliedGeneration: 3, Reindexed: true})
@@ -70,7 +78,7 @@ func TestDetectTransactionRejectsPartialEvidence(t *testing.T) {
 			state.publish(r, true)
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			return s.waitDetectTransaction(ctx, target, r.TransactionID)
+			return observedDetectTransaction(s, ctx, target, r.TransactionID)
 		}
 		require.Equal(t, detectPublicationUnavailable, wait(), "unowned pending ACK")
 		pendingFreshnessReceipt(s, "first", "", r.Files[0].Path, 1)
@@ -107,12 +115,12 @@ func TestDetectTransactionSharedCheckoutTicket(t *testing.T) {
 	state := &batchTransactionState{done: make(chan struct{})}
 	state.publish(r, true)
 	s.batchTransactions.Store(r.TransactionID, state)
-	require.Equal(t, mutationGraphFresh, s.waitDetectTransaction(ctx, target, r.TransactionID))
-	require.Equal(t, detectPublicationUnavailable, s.waitDetectTransaction(t.Context(), target, r.TransactionID))
+	require.Equal(t, mutationGraphFresh, observedDetectTransaction(s, ctx, target, r.TransactionID))
+	require.Equal(t, detectPublicationUnavailable, observedDetectTransaction(s, t.Context(), target, r.TransactionID))
 	control.Checkout.Incarnation = "replacement"
-	require.Equal(t, detectPublicationUnavailable, s.waitDetectTransaction(ctx, target, r.TransactionID))
+	require.Equal(t, detectPublicationUnavailable, observedDetectTransaction(s, ctx, target, r.TransactionID))
 	control.Checkout.Incarnation, control.Checkout.RootPath = r.Incarnation, t.TempDir()
-	require.Equal(t, detectPublicationUnavailable, s.waitDetectTransaction(ctx, target, r.TransactionID))
+	require.Equal(t, detectPublicationUnavailable, observedDetectTransaction(s, ctx, target, r.TransactionID))
 }
 
 func TestDetectTransactionDurableVerdict(t *testing.T) {
@@ -123,7 +131,7 @@ func TestDetectTransactionDurableVerdict(t *testing.T) {
 	r.Files[0].ReindexReceipt, r.Files[0].ReindexGeneration = "expired", 4
 	now := time.Now()
 	r.CompletedAt = &now
-	wait := func() string { return s.waitDetectTransaction(t.Context(), target, r.TransactionID) }
+	wait := func() string { return observedDetectTransaction(s, t.Context(), target, r.TransactionID) }
 	require.Equal(t, detectPublicationUnavailable, wait(), "unknown ID")
 	require.NoError(t, s.persistBatchManifest(r))
 	require.Equal(t, detectPublicationUnavailable, wait(), "pending without an owner")
@@ -133,14 +141,36 @@ func TestDetectTransactionDurableVerdict(t *testing.T) {
 	r.GraphStatus = "fresh"
 	r.Results = []batchEditResult{{Reindexed: true, ReindexGeneration: 4, ReindexAppliedGeneration: 6}}
 	require.NoError(t, s.persistBatchManifest(r))
-	require.Equal(t, mutationGraphSuperseded, wait())
+	require.Equal(t, mutationGraphFresh, wait())
+	r.Results[0].ReindexAppliedGeneration = 3
+	require.NoError(t, s.persistBatchManifest(r))
+	require.Equal(t, mutationGraphFailed, wait())
 	r.Results[0].ReindexAppliedGeneration = 4
 	require.NoError(t, s.persistBatchManifest(r))
 	require.Equal(t, mutationGraphFresh, wait())
 
-	// Ordinary freshness may have been projected using a newer covering
-	// publication. Never let the terminal snapshot bypass the original ticket.
+	// A live covering publication and a durable one give the same answer.
 	ticket := pendingFreshnessReceipt(s, r.Files[0].ReindexReceipt, "", r.Files[0].Path, 4)
 	completeFreshnessReceipt(ticket, indexer.MutationResult{RequestedGeneration: 4, AppliedGeneration: 5, Reindexed: true})
-	require.Equal(t, mutationGraphSuperseded, wait())
+	require.Equal(t, mutationGraphFresh, wait())
+}
+
+func TestDetectTransactionAdmissionRefused(t *testing.T) {
+	f := newViewStack(t)
+	checkout, found, err := f.store.Catalog().GetCheckout(t.Context(), viewTestWorktree)
+	require.NoError(t, err)
+	require.True(t, found)
+	r := detectTransactionFixture(f.worktreeRoot)
+	r.CheckoutID, r.Incarnation, r.CheckoutRoot = checkout.CheckoutID, checkout.Incarnation, checkout.RootPath
+	state := &batchTransactionState{done: make(chan struct{}), physical: &physicalBatchJournal{}}
+	f.srv.batchTransactions.Store(r.TransactionID, state)
+	f.srv.refreshCheckoutBatchGraph(t.Context(), state, r, errors.New("checkout admission refused"))
+	ctx := withCheckoutControl(t.Context(), &checkoutControlScope{Checkout: checkout, RepoPrefix: "repo", CheckoutScoped: true})
+	status, detail := f.srv.waitDetectTransaction(ctx, detectTarget{root: f.worktreeRoot, prefix: "repo"}, r.TransactionID)
+	require.Equal(t, mutationGraphFailed, status)
+	require.Equal(t, "checkout admission refused", detail)
+	observed, err := f.srv.batchTransactionStatus(ctx, r.TransactionID)
+	require.NoError(t, err)
+	require.Equal(t, status, observed.GraphStatus)
+	require.Equal(t, "pending", state.snapshot().GraphStatus, "observation must not prevent replay")
 }

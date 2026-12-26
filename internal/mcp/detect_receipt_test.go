@@ -25,7 +25,7 @@ func TestWaitDetectReceiptCommitEvidence(t *testing.T) {
 	}{
 		{"inline", mutationReindexOutcome{Reindexed: true}, mutationGraphFresh},
 		{"full ACK", mutationReindexOutcome{Reindexed: true, Generation: 7, AppliedGeneration: 7}, mutationGraphFresh},
-		{"later generation", mutationReindexOutcome{Reindexed: true, Generation: 7, AppliedGeneration: 8}, mutationGraphSuperseded},
+		{"later generation", mutationReindexOutcome{Reindexed: true, Generation: 7, AppliedGeneration: 8}, mutationGraphFresh},
 		{"unconfirmed", mutationReindexOutcome{Reindexed: true, Generation: 7}, mutationGraphFailed},
 		{"error", mutationReindexOutcome{Err: errors.New("publication failed")}, mutationGraphFailed},
 		{"superseded", mutationReindexOutcome{Err: indexer.ErrCheckoutRefreshSuperseded}, mutationGraphSuperseded},
@@ -40,6 +40,7 @@ func TestWaitDetectReceiptCommitEvidence(t *testing.T) {
 			r.markCommitted("blob", 4)
 			r.recordGraph(tc.outcome)
 			require.Equal(t, tc.want, s.waitDetectReceipt(ctx, target, r.id))
+			require.Equal(t, tc.want, s.mutationStatusPayload(r)["publication_status"])
 		})
 	}
 }
@@ -99,8 +100,22 @@ func TestWaitDetectReceiptFullACKAfterRepair(t *testing.T) {
 	outcome := ticket.outcome(false)
 	outcome.Receipt = ""
 	r.recordGraph(outcome)
-	require.Equal(t, mutationGraphFailed, s.waitDetectReceipt(ctx, target, ticket.id))
-	require.Equal(t, mutationGraphFailed, s.waitDetectReceipt(ctx, target, r.id))
+	require.Equal(t, mutationGraphFresh, s.waitDetectReceipt(ctx, target, ticket.id))
+	require.Equal(t, mutationGraphFresh, s.waitDetectReceipt(ctx, target, r.id))
+	require.Equal(t, mutationGraphFresh, s.mutationStatusPayload(r)["publication_status"])
 	s.expireMutationReceipt(ticket)
 	require.Equal(t, detectPublicationUnavailable, s.waitDetectReceipt(ctx, target, r.id))
+}
+
+func TestWaitDetectReceiptFinishesAfterCleanup(t *testing.T) {
+	s := &Server{}
+	target := detectTarget{root: t.TempDir()}
+	ticket := pendingFreshnessReceipt(s, "mutation-4", "", filepath.Join(target.root, "a.go"), 4)
+	ticket.result = indexer.MutationResult{RequestedGeneration: 4, AppliedGeneration: 5, Reindexed: true}
+	ticket.completed = true
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Equal(t, mutationGraphPending, s.waitDetectReceipt(ctx, target, ticket.id))
+	close(ticket.done)
+	require.Equal(t, mutationGraphFresh, s.waitDetectReceipt(t.Context(), target, ticket.id))
 }

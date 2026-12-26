@@ -46,13 +46,15 @@ func TestDetectPublicationSelectsThePublishedWorktree(t *testing.T) {
 			defer release.Stop()
 			result := f.facade(t, f.primary, "change", map[string]any{
 				"operation": "detect", "options": options, "output": map[string]any{"format": "json"},
-				"view": map[string]any{"kind": "worktree", "checkout_id": f.checkoutID},
+				"target": map[string]any{"file": "repo/edit.go"},
+				"view":   map[string]any{"kind": "worktree", "checkout_id": f.checkoutID},
 			})
 			payload := lifecycleResultPayload(t, result)
 			require.Equal(t, "fresh", payload["publication_status"])
 			require.Equal(t, f.worktree, payload["repo_root"])
 			require.Contains(t, payload["changed_files"], "edit.go")
-			require.Contains(t, viewResultText(t, result), "repo/edit.go::LifecycleBlocked")
+			require.Equal(t, "edit.go", payload["target_file"])
+			require.Contains(t, payload["impact_seed_ids"], "repo/edit.go::LifecycleBlocked")
 		})
 	}
 }
@@ -76,25 +78,24 @@ func TestDetectPublicationDeadlineAndTerminalResults(t *testing.T) {
 	require.Equal(t, "UNKNOWN", partial["risk"])
 	require.Equal(t, []any{"target.go"}, partial["changed_files"])
 	require.Empty(t, partial["changed_symbols"])
+	require.Equal(t, []any{}, partial["impact_seed_ids"])
+	require.Contains(t, partial["detail"], "same after_receipt")
+	require.Contains(t, partial["detail"], "later wait_deadline")
+	require.NotContains(t, partial["detail"], "require_fresh")
 
 	early := lifecycleResultPayload(t, call(map[string]any{"after_receipt": ticket.id, "answer_deadline": deadline()}))
 	require.Equal(t, true, early["files_pending"])
 	require.Equal(t, "pending", early["publication_status"])
+	require.Equal(t, []any{}, early["impact_seed_ids"])
 
 	completeFreshnessReceipt(ticket, indexer.MutationResult{RequestedGeneration: 12, AppliedGeneration: 13, Reindexed: true})
-	superseded := lifecycleResultPayload(t, call(map[string]any{"after_receipt": ticket.id}))
-	require.Equal(t, "superseded", superseded["publication_status"])
-	require.Equal(t, false, superseded["complete"])
-	require.Empty(t, superseded["changed_symbols"])
+	covered := lifecycleResultPayload(t, call(map[string]any{"after_receipt": ticket.id}))
+	require.Equal(t, "fresh", covered["publication_status"])
+	require.Contains(t, covered["impact_seed_ids"], targetID(t, s))
 
 	ordinary := lifecycleResultPayload(t, call(map[string]any{}))
 	require.NotContains(t, ordinary, "publication_status")
 	require.NotEmpty(t, ordinary["changed_symbols"])
-	current := pendingFreshnessReceipt(s, "mutation-13", "", path, 13)
-	completeFreshnessReceipt(current, indexer.MutationResult{RequestedGeneration: 13, AppliedGeneration: 13, Reindexed: true})
-	published := lifecycleResultPayload(t, call(map[string]any{"after_receipt": current.id}))
-	require.Equal(t, "fresh", published["publication_status"])
-	require.NotEmpty(t, published["changed_symbols"])
 
 	failed := pendingFreshnessReceipt(s, "mutation-14", "", path, 14)
 	completeFreshnessReceipt(failed, indexer.MutationResult{RequestedGeneration: 14, Err: errors.New("failed")})
@@ -102,6 +103,7 @@ func TestDetectPublicationDeadlineAndTerminalResults(t *testing.T) {
 	require.Contains(t, compact, "publication\t\"failed\"\t")
 	require.Contains(t, compact, "complete\tfalse")
 	require.NotContains(t, compact, "changed_symbol\t")
+	require.NotContains(t, compact, "impact_seed_id\t")
 }
 
 func TestDetectPublicationRejectsInvalidSelectors(t *testing.T) {
@@ -110,7 +112,9 @@ func TestDetectPublicationRejectsInvalidSelectors(t *testing.T) {
 	t.Setenv(batchTransactionDirEnv, filepath.Join(t.TempDir(), "transactions"))
 	spec, ok := s.facades.operation("change", "detect")
 	require.True(t, ok)
-	schema := facadeSchemaMapForTest(t, s.facadeCapability(spec, true)["input_schema"])
+	capability := s.facadeCapability(spec, "schema")
+	require.Contains(t, capability["summary"], "after_receipt")
+	schema := facadeSchemaMapForTest(t, capability["input_schema"])
 	for _, key := range []string{"after_receipt", "after_transaction"} {
 		require.NoError(t, validateFacadeSchema(schema, map[string]any{
 			"operation": "detect", "options": map[string]any{key: "publication-id", "wait_deadline": time.Now().Add(time.Minute).Format(time.RFC3339)},
@@ -124,5 +128,9 @@ func TestDetectPublicationRejectsInvalidSelectors(t *testing.T) {
 	} {
 		result := callEditOperationFrame(t, s, ctx, "change", map[string]any{"operation": "detect", "options": options})
 		assertToolError(t, result, "invalid_argument")
+		if options["after_receipt"] == "mutation-1234" || options["after_transaction"] == "absent" {
+			require.Contains(t, viewResultText(t, result), "after a restart or expiry")
+			require.Contains(t, viewResultText(t, result), "without after_receipt or after_transaction")
+		}
 	}
 }

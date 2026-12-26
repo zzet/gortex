@@ -157,9 +157,10 @@ type batchProjectionFileView struct {
 
 type batchProjectionResponse struct {
 	batchAcknowledgementResponse
-	CommitSeq    uint64                    `json:"commit_seq,omitempty"`
-	FileViews    []batchProjectionFileView `json:"file_views,omitempty"`
-	RecoveryHint string                    `json:"recovery_hint,omitempty"`
+	CommitSeq         uint64                    `json:"commit_seq,omitempty"`
+	FileViews         []batchProjectionFileView `json:"file_views,omitempty"`
+	RecoveryHint      string                    `json:"recovery_hint,omitempty"`
+	PublicationStatus string                    `json:"publication_status,omitempty"`
 }
 
 func (r batchProjectionResponse) referenceLine() string {

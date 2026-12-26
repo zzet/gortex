@@ -299,7 +299,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			ctx = context.WithValue(ctx, detectPublicationKey{}, publication)
 			// An explicit route wait spends only what remains of the same bound.
 			freshness = publication.freshness
-			viewless = publication.status != mutationGraphFresh
+			viewless = viewless || publication.status != mutationGraphFresh
 		}
 		ctx = s.withMutationPublicationStamps(ctx, req.Params.Name)
 		byteCtx, byteView, releaseByte, byteRefusal := s.prepareByteEditAuthority(ctx, &req, selector, freshness, capabilities)
