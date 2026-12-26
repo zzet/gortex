@@ -553,8 +553,9 @@ func (a *Adapter) RemoveGlobal(env agents.Env, opts agents.ApplyOpts) (removed i
 // GlobalArtifacts returns the user-level Claude Code paths gortex
 // install manages that currently carry a Gortex footprint — the MCP
 // config, settings files, and CLAUDE.md when they contain Gortex
-// entries, plus every installed skill / command / sub-agent. Sorted
-// for stable output. The config root honors the --claude-config-dir
+// entries, plus the unchanged shipped skill SKILL.md files (in
+// non-symlinked directories), commands, and sub-agents. Sorted for
+// stable output. The config root honors the --claude-config-dir
 // override / $CLAUDE_CONFIG_DIR. Used by `gortex uninstall --global`
 // to preview the blast radius before deleting.
 func GlobalArtifacts(home string) []string {
@@ -576,10 +577,18 @@ func GlobalArtifacts(home string) []string {
 		present = append(present, userClaudeMdPath(home))
 	}
 
-	// Owned files: present on disk AND still a body Gortex shipped — the
+	// Owned files: present on disk AND still a body Gortex shipped (and
+	// for skills, a real regular file in a non-symlinked folder) — the
 	// same rule RemoveGlobal applies, so the preview never promises to
-	// delete a file the user customised.
+	// delete a file the user customised or symlinked.
+	spec := globalSkillSpec(home)
 	for _, t := range globalOwnedTargets(home) {
+		if t.skillName != "" {
+			if p := spec.RemovableSkillPath(t.skillName); p != "" {
+				present = append(present, p)
+			}
+			continue
+		}
 		if isShippedClaudeTarget(t) {
 			present = append(present, t.path)
 		}
@@ -662,11 +671,12 @@ func removeGlobalHooks(w io.Writer, settingsPath string, opts agents.ApplyOpts) 
 // the bodies that count as ours. dir is the skill folder to prune after
 // its SKILL.md is deleted (empty for single-file commands and agents).
 type globalOwnedTarget struct {
-	path    string
-	dir     string
-	shipped string
-	hashes  []string
-	kind    string
+	path      string
+	dir       string
+	skillName string // non-empty for skill entries checked via RemovableSkillPath
+	shipped   string
+	hashes    []string
+	kind      string
 }
 
 // globalOwnedTargets resolves every user-level skill, command and
@@ -686,11 +696,12 @@ func globalOwnedTargets(home string) []globalOwnedTarget {
 	for _, name := range skillNames {
 		dir := filepath.Join(configDir, "skills", name)
 		targets = append(targets, globalOwnedTarget{
-			path:    filepath.Join(dir, "SKILL.md"),
-			dir:     dir,
-			shipped: spec.Rendered[name],
-			hashes:  spec.KnownHashes[name],
-			kind:    "skill",
+			path:      filepath.Join(dir, "SKILL.md"),
+			dir:       dir,
+			skillName: name,
+			shipped:   spec.Rendered[name],
+			hashes:    spec.KnownHashes[name],
+			kind:      "skill",
 		})
 	}
 
@@ -743,7 +754,18 @@ func isShippedClaudeTarget(t globalOwnedTarget) bool {
 // artifact is silently skipped; DryRun counts the target without
 // touching disk.
 func removeGlobalOwnedFiles(w io.Writer, home string, opts agents.ApplyOpts) (removed int, failures []string) {
+	spec := globalSkillSpec(home)
 	for _, t := range globalOwnedTargets(home) {
+		if t.skillName != "" && spec.RemovableSkillPath(t.skillName) == "" {
+			// Skip symlinked or non-regular skill trees silently; still warn
+			// when a real regular SKILL.md was customised in place.
+			if dirInfo, err := os.Lstat(t.dir); err == nil && dirInfo.IsDir() && dirInfo.Mode()&os.ModeSymlink == 0 {
+				if fileInfo, err := os.Lstat(t.path); err == nil && fileInfo.Mode().IsRegular() {
+					logWarn(w, "keeping customised %s %s", t.kind, t.path)
+				}
+			}
+			continue
+		}
 		n, f := removeOwnedClaudeTarget(w, t, opts)
 		removed += n
 		failures = append(failures, f...)
