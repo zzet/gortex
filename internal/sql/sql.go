@@ -37,7 +37,9 @@ import (
 
 // quotedName matches one quoted part of a name, from its opening to its
 // closing quote. A doubled closing quote belongs to the name. A part
-// with a placeholder (`"%s"`, `"{table}"`) is no name.
+// with a placeholder (`"%s"`, `"{table}"`) is no name. That also skips a
+// real name with one of these characters, such as "growth_%", on
+// purpose: in a query built in code, it is nearly always a placeholder.
 const quotedName = `"(?:[^"\n%{}]|"")+"|\x60(?:[^\x60\n%{}]|\x60\x60)+\x60|\[(?:[^\]\n%{}]|\]\])+\]`
 
 // tableName captures a table name as written, quotes and schema
