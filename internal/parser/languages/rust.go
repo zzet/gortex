@@ -142,6 +142,10 @@ type rustDeferredCall struct {
 	// (graph.ReturnUsage* label), classified at capture time and
 	// stamped as edge Meta on the EdgeCalls emitted for this site.
 	returnUsage string
+	// projection records field/index/?/await projections of the
+	// return value (see rust_projection_usage.go), filled by one
+	// post-capture pass and stamped beside returnUsage at emission.
+	projection rustCallProjection
 	// viaMacro names the macro whose body the site was recovered from
 	// ("" for an ordinary call_expression). Recovered sites are token
 	// matches rather than parsed expressions, so consumers that want
@@ -480,6 +484,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	}
 
 	assertedArc := emitRustAssertedFields(root, funcRanges, filePath, src, result)
+	applyRustProjections(calls, root, src)
 	parentGlobNames, parentGlob := rustParentGlobImports(root, src)
 	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
@@ -530,6 +535,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				edge.Meta["rust_recv"] = c.receiver
 			}
 			stampReturnUsage(edge, c.returnUsage)
+			stampRustCallProjection(edge, c.projection)
 			stampRustMacroOrigin(edge, c)
 			result.Edges = append(result.Edges, edge)
 			continue
@@ -557,6 +563,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			}
 		}
 		stampReturnUsage(edge, c.returnUsage)
+		stampRustCallProjection(edge, c.projection)
 		stampRustMacroOrigin(edge, c)
 		result.Edges = append(result.Edges, edge)
 	}
