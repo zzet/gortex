@@ -1580,7 +1580,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	if !deferResolverCatchup {
 		idx.observeIncrementalCatchup("resolve", paths)
 		idx.resolver.SetIncrementalSkip(priorPending)
-		idx.resolver.SetPriorDeclarations(stagePriorDeclarations(stages))
+		idx.resolver.SetPriorDeclarations(markerBatch.withDeletedNames(stagePriorDeclarations(stages)))
 		stats := idx.resolver.ResolveFilesAndIncoming(paths)
 		markerBatch.recordResolveStats(stats)
 		rebound = idx.reboundFactFiles(stats)
@@ -3649,6 +3649,7 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 			priorNodes := nodesByFile[graphPath]
 			stage := &incrementalBatchStage{graphPath: graphPath, priorNodes: priorNodes}
 			stages = append(stages, stage)
+			markerBatch.noteDeletedNames(graphPath, priorNodes)
 			priorDerived := storedDerivedFingerprints(priorNodes)
 			deletedPlan := derivedPlanForDelta(
 				priorDerived, derivedFingerprints{}, true, graphPath, priorNodes, nil,
