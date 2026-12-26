@@ -186,9 +186,8 @@ class Factory {
 	assert.NotContains(t, targets["scope.php::Factory.build"], "unresolved::*.halt")
 	assert.NotContains(t, targets["scope.php::class@anonymous:12.stop"], "unresolved::*.bottom")
 
-	refs := strings.Join(targets["scope.php::make"], " ")
 	for _, name := range []string{"E", "G", "I"} {
-		assert.Regexp(t, `\b`+name+`\b`, refs)
+		assert.Contains(t, targets["scope.php::make"], "unresolved::*."+name)
 	}
 }
 

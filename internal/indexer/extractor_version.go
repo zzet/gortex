@@ -174,6 +174,17 @@ var extractorSaltExtLang = map[string]string{
 	".md":     "markdown",
 	".mdx":    "markdown",
 	".org":    "orgmode",
+
+	// Assembly, Pascal and C also use .inc, so a PHP version bump reads a few
+	// files of those languages again.
+	".phtml":   "php",
+	".module":  "php",
+	".install": "php",
+	".inc":     "php",
+	".theme":   "php",
+	".profile": "php",
+	".engine":  "php",
+
 	// Config formats, so a redaction-policy bump re-extracts only them.
 	".yaml":       "yaml",
 	".yml":        "yaml",
@@ -187,14 +198,6 @@ var extractorSaltExtLang = map[string]string{
 	".properties": "properties",
 	".ini":        "ini",
 	".env":        "dotenv",
-
-	".phtml":   "php",
-	".module":  "php",
-	".install": "php",
-	".inc":     "php",
-	".theme":   "php",
-	".profile": "php",
-	".engine":  "php",
 }
 
 // ExtractorLangForFile returns the primary extractor-staleness language key for a
