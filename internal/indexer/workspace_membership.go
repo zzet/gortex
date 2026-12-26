@@ -20,8 +20,7 @@ import (
 //
 // Run from extractExternalModules, after the per-manifest module
 // extraction, so member manifest file nodes the module pass may have
-// created already exist; the synthetic member file nodes created here
-// are idempotent on ID and harmless when a real file node is present.
+// created already exist and may carry target metadata.
 func (idx *Indexer) extractPackageWorkspace() {
 	if !idx.config.Coverage.IsEnabled("modules") {
 		return
@@ -40,9 +39,7 @@ func (idx *Indexer) extractPackageWorkspace() {
 	// member directory excluded from the indexed file set (or skipped
 	// by an extractor) would leave the edge dangling after
 	// applyRepoPrefix runs. Mint an idempotent synthetic file node per
-	// member so the membership edge always has a real endpoint —
-	// graph.AddBatch dedups on ID, so a real file node already in the
-	// graph wins and the synthetic one is a no-op.
+	// missing member so the membership edge always has a real endpoint.
 	nodes := make([]*graph.Node, 0, len(edges)+1)
 	nodes = append(nodes, root)
 	for _, mem := range members {
@@ -65,5 +62,18 @@ func (idx *Indexer) extractPackageWorkspace() {
 		nodes = append(nodes, n)
 	}
 	idx.applyRepoPrefix(nodes, edges)
-	idx.graph.AddBatch(nodes, edges)
+	// AddBatch upserts by ID. Do not replace an indexed manifest (and its
+	// Cargo target evidence) with a path-only synthetic member.
+	ids := make([]string, 0, len(members))
+	for _, member := range nodes[1:] {
+		ids = append(ids, member.ID)
+	}
+	existing := idx.graph.GetNodesByIDs(ids)
+	missing := nodes[:1]
+	for _, member := range nodes[1:] {
+		if existing[member.ID] == nil {
+			missing = append(missing, member)
+		}
+	}
+	idx.graph.AddBatch(missing, edges)
 }
