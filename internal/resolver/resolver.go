@@ -694,6 +694,20 @@ type Resolver struct {
 	// single-file index path. nil on every batch/whole-graph pass.
 	incrementalSkip      map[string]struct{}
 	incrementalTerminals map[graph.EdgeIdentity]*graph.Edge
+	// phpDispatchFiles, when set, limits a PHP override-dispatch pass to
+	// calls recorded in those files. A deletion importer is re-resolved
+	// without the whole-graph tail, and its untyped calls have to fan out
+	// the way a full index does.
+	phpDispatchFiles map[string]struct{}
+	// phpDispatchDirect / phpDispatchClosure cache the PHP hierarchy for one
+	// file-scoped dispatch. That pass used to rebuild it for the unresolved
+	// walk, the heuristic rebind, and the interface sibling restore.
+	// phpDispatchLazy fills those maps for the names the scoped pass asks
+	// about, instead of walking every type in the store.
+	phpDispatchDirect         map[string]map[string]bool
+	phpDispatchClosure        map[string]map[string]bool
+	phpDispatchHierarchyBuilt bool
+	phpDispatchLazy           *phpLazyHierarchy
 	// priorBindings are the forward leg's carried bindings (prior_bindings.go);
 	// carriedReindex / carriedJobs are the carried edges awaiting the outgoing
 	// leg's apply.

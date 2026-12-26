@@ -972,12 +972,12 @@ func pairMetadataEdgeRefreshes(graphPath string, priorByID map[string]*graph.Nod
 }
 
 func metadataEdgeRefreshes(g graph.Store, graphPath string, priorNodes, freshNodes []*graph.Node, freshEdges []*graph.Edge) ([]graph.EdgeReindex, bool) {
-	return metadataEdgeRefreshesWithNuxt(g, graphPath, priorNodes, freshNodes, freshEdges, nil)
+	return metadataEdgeRefreshesWithNuxt(g, graphPath, priorNodes, freshNodes, freshEdges, nil, nil)
 }
 
 // metadataEdgeRefreshesWithNuxt is metadataEdgeRefreshes with the indexer's
 // Nuxt auto-import predicate for the scoped JS/TS reuse pruning.
-func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, freshNodes []*graph.Node, freshEdges []*graph.Edge, hasNuxtBinding func(caller, name string) bool) ([]graph.EdgeReindex, bool) {
+func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, freshNodes []*graph.Node, freshEdges []*graph.Edge, hasNuxtBinding func(caller, name string) bool, src []byte) ([]graph.EdgeReindex, bool) {
 	if len(freshNodes) == 0 {
 		return nil, false
 	}
@@ -1001,7 +1001,7 @@ func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, 
 		newIDs[n.ID] = struct{}{}
 	}
 
-	reuse, _, priorVis := captureIncrementalState(g, graphPath)
+	reuse, _, priorVis := captureIncrementalStateSrc(g, graphPath, priorCallSource(fileLinesUnchanged(priorNodes, freshNodes), src))
 	if priorVis != csharpVisibilityStampForNodes(freshNodes) {
 		// A using-stamp change re-prices visibility-narrowed resolutions —
 		// a metadata-only refresh could keep verdicts the new usings
@@ -1074,7 +1074,7 @@ func (idx *Indexer) applyPreparedMetadataRefresh(filePath string, priorNodes []*
 	var edgeUpdates []graph.EdgeReindex
 	if !preserveRawEdges {
 		var ok bool
-		edgeUpdates, ok = metadataEdgeRefreshesWithNuxt(idx.graph, graphPath, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
+		edgeUpdates, ok = metadataEdgeRefreshesWithNuxt(idx.graph, graphPath, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker(), prepared.src)
 		if !ok {
 			return nil, false, false
 		}

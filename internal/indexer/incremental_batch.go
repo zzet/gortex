@@ -56,6 +56,7 @@ type incrementalBatchStage struct {
 	priorRawEdgesCompleted bool
 	edgeRefreshes          []graph.EdgeReindex
 	abSnap                 *affectedBySnapshot
+	deletedReuseKeys       map[reuseKey]struct{}
 	reuse                  map[reuseKey]*reuseVal
 	priorPending           []*graph.Edge
 	bytes                  int64
@@ -171,6 +172,25 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 ) (DerivedInvalidationPlan, []string, []string, []string) {
 	idx.loadFileIndexFailures()
 	defer idx.flushFileIndexFailures()
+	// Non-deferred resolution finishes inside each chunk and each fallback.
+	// Hold PHP override dispatch until every importer of this batch is back,
+	// then fan out once.
+	if markerBatch == nil || !markerBatch.deferResolverCatchup {
+		idx.phpDeletionDispatchOnce = true
+		idx.phpDeletionDispatchFiles = nil
+		idx.phpDeletionDispatchWriteRefused = false
+		defer func() {
+			idx.phpDeletionDispatchOnce = false
+			// A refused binding write leaves the retry in charge of these
+			// files. The deferred catch-up skips dispatch in that case too.
+			if idx.phpDeletionDispatchWriteRefused || idx.batchRefusal() != nil {
+				idx.phpDeletionDispatchFiles = nil
+				idx.phpDeletionDispatchWriteRefused = false
+				return
+			}
+			idx.finishPHPDeletionDispatch()
+		}()
+	}
 	// A deletion's restub and eviction rewrite bindings; a deferred
 	// resolution fence lands before the first of them (and before the
 	// contract journal below opens). Deletions are rare, so this stays a
@@ -211,20 +231,55 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	var invalidation DerivedInvalidationPlan
 	// The surviving importers of a deleted file are re-derived from source in
 	// this batch (deletion_importers.go), read before the eviction removes
-	// the in-edges that name them.
-	if importers := idx.deletionImporterFiles(deletedFiles); len(importers) > 0 {
+	// the in-edges that name them. Only reuse keys claimed by edges into the
+	// deleted files are poisoned; unrelated confirmed links survive. A Rust
+	// importer that the batch reads for no other reason keeps the proven
+	// links main keeps.
+	priorBatchPaths := idx.deletionBatchGraphPaths
+	idx.deletionBatchGraphPaths = idx.deletionBatchPathSet(staleFiles, deletedFiles)
+	defer func() { idx.deletionBatchGraphPaths = priorBatchPaths }()
+	if importers, deletedKeys, lineReuse := idx.deletionImporterFiles(deletedFiles); len(importers) > 0 {
 		ofTheBatch := make(map[string]struct{}, len(staleFiles))
 		for _, path := range staleFiles {
 			ofTheBatch[filepath.Clean(path)] = struct{}{}
 		}
 		staleFiles = appendUniqueSorted(append([]string(nil), staleFiles...), importers...)
-		// A caller may already force files of its own (the per-file delta
-		// forces its change set); the importers join them for this batch.
 		prior := idx.forcedReparse
 		forced := make(map[string]struct{}, len(prior)+len(importers))
 		for path := range prior {
 			forced[path] = struct{}{}
 		}
+		priorKeys := idx.deletionImporterKeys
+		priorLines := idx.deletionImporterLines
+		priorImporters := idx.deletionImporters
+		priorSaved := idx.savedImporters
+		merged := make(map[string]map[reuseKey]struct{}, len(priorKeys)+len(deletedKeys))
+		for path, keys := range priorKeys {
+			cp := make(map[reuseKey]struct{}, len(keys))
+			for k := range keys {
+				cp[k] = struct{}{}
+			}
+			merged[path] = cp
+		}
+		for path, keys := range deletedKeys {
+			dst := merged[path]
+			if dst == nil {
+				dst = make(map[reuseKey]struct{}, len(keys))
+				merged[path] = dst
+			}
+			for k := range keys {
+				dst[k] = struct{}{}
+			}
+		}
+		mergedLines := make(map[string]map[lineReuseKey]*reuseVal, len(priorLines)+len(lineReuse))
+		for path, binds := range priorLines {
+			mergedLines[path] = binds
+		}
+		for path, binds := range lineReuse {
+			mergedLines[path] = binds
+		}
+		idx.deletionImporterKeys = merged
+		idx.deletionImporterLines = mergedLines
 		idx.deletionImporters = make(map[string]struct{}, len(importers))
 		idx.savedImporters = make(map[string]struct{})
 		for _, path := range importers {
@@ -236,12 +291,15 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 			}
 		}
 		idx.forcedReparse = forced
+		idx.noteDeletionImporterPHP(markerBatch, importers)
 		idx.passMustRead = make(map[string]struct{}, len(importers))
 		for _, path := range importers {
 			idx.passMustRead[path] = struct{}{}
 		}
 		defer func() {
-			idx.forcedReparse, idx.passMustRead, idx.deletionImporters, idx.savedImporters = prior, nil, nil, nil
+			idx.forcedReparse, idx.passMustRead = prior, nil
+			idx.deletionImporterKeys, idx.deletionImporterLines = priorKeys, priorLines
+			idx.deletionImporters, idx.savedImporters = priorImporters, priorSaved
 		}()
 	}
 	// A reference recorded in a file this batch re-derives from source is not
@@ -286,7 +344,11 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 				return
 			}
 			idx.observeIncrementalCatchup("resolve", sameRepoRenamed)
-			markerBatch.recordResolveStats(idx.resolver.ResolveFilesOutgoing(sameRepoRenamed))
+			renamedStats := idx.resolver.ResolveFilesOutgoing(sameRepoRenamed)
+			if renamedStats != nil && renamedStats.WriteRefused {
+				idx.phpDeletionDispatchWriteRefused = true
+			}
+			markerBatch.recordResolveStats(renamedStats)
 			idx.observeIncrementalCatchup("dataflow", sameRepoRenamed)
 			idx.materializeDataflowParamsForFiles(sameRepoRenamed)
 			idx.observeIncrementalCatchup("ref_facts", sameRepoRenamed)
@@ -558,7 +620,8 @@ func (idx *Indexer) reindexIncrementalChunk(
 			probe.fingerprints.semantic == storedGraph.semantic &&
 			probe.fingerprints.metadata == storedGraph.metadata &&
 			unchangedProbeContractInputs(priorNodes, probe)
-		if idx.contractCoreInputs == nil && forced && inert && idx.inertReparsed != nil && !idx.forceReparseDropsResolutions(filePath) {
+		if idx.contractCoreInputs == nil && forced && inert && idx.inertReparsed != nil &&
+			!idx.forceReparseDropsResolutions(filePath) && !idx.isDeletionImporter(filePath) {
 			// The delta's change set is re-derived whatever its
 			// fingerprints say; an inert one has its prior rows restated
 			// after the passes (edit_delta.go).
@@ -647,7 +710,8 @@ func (idx *Indexer) reindexIncrementalChunk(
 			legacyIDs: legacyIDs, legacyPath: legacyPath,
 			src: prepared.src, result: prepared.result, prepared: prepared, priorNodes: priorNodes,
 			storedGraph: storedGraph, storedDerived: storedDerived, probe: probe,
-			resolutionStale: resolutionStale,
+			resolutionStale:  resolutionStale,
+			deletedReuseKeys: idx.deletedImporterReuseKeys(filePath),
 			metadataOnly: !resolutionStale && !forced && storedGraph.semantic != "" &&
 				probe.fingerprints.semantic == storedGraph.semantic &&
 				unchangedProbeContractInputs(priorNodes, probe),
@@ -1035,7 +1099,10 @@ func (idx *Indexer) commitIncrementalStages(
 	var reopened []string
 	for _, stage := range stages {
 		stage.reuse, stage.priorPending = captureIncrementalStateFromView(
-			stage.priorNodes, view.outByNode, view.nodesByID,
+			stage.priorNodes, view.outByNode, view.nodesByID, priorCallSource(
+				stagePriorLinesStable(stage),
+				stage.src,
+			),
 		)
 		if stage.resolutionStale {
 			stage.reuse, stage.priorPending = nil, nil
@@ -1051,9 +1118,9 @@ func (idx *Indexer) commitIncrementalStages(
 			stage.metadataOnly = false
 		}
 		// The importer of a deleted file is re-derived because what its
-		// references bind to changed: neither the prior resolutions nor the
-		// references the deletion just parked may short-cut its resolution. A
-		// Rust file keeps its proven links to what neither goes nor changes.
+		// references bind to changed. Keys claimed by edges into the deleted
+		// files are poisoned; unrelated confirmed links survive. A Rust file
+		// keeps its proven links to what neither goes nor changes.
 		if len(stage.legacyIDs) > 0 {
 			stage.reuse, stage.priorPending = nil, nil
 			stage.metadataOnly = false
@@ -1061,13 +1128,37 @@ func (idx *Indexer) commitIncrementalStages(
 		if idx.forceReparse(stage.absPath) {
 			if idx.forceReparseDropsResolutions(stage.absPath) {
 				open := stage.priorPending
-				stage.reuse, stage.priorPending = idx.linksOfDeletionImporter(stage), nil
+				if idx.isDeletionImporter(stage.absPath) && !strings.HasSuffix(stage.graphPath, ".rs") {
+					idx.poisonDeletionImporterReuse(stage.absPath, stage.reuse)
+					stage.priorPending = nil
+					pruneBuiltinReuse(stage.reuse)
+					if !idx.keepsReparseResolutions(stage.absPath) && idx.inertReparsed == nil {
+						stripReuseSemanticMeta(stage.reuse)
+						stripLineReuseSemanticMeta(idx.deletionImporterLines[filepath.Clean(stage.absPath)])
+					}
+				} else {
+					stage.reuse, stage.priorPending = idx.linksOfDeletionImporter(stage), nil
+				}
 				if _, saved := idx.savedImporters[stage.graphPath]; saved {
 					stage.priorPending = open
 				}
 			} else {
-				// A per-file delta's change set (reparseKeepingResolutions).
+				if idx.isDeletionImporter(stage.absPath) {
+					idx.poisonDeletionImporterReuse(stage.absPath, stage.reuse)
+					stage.priorPending = nil
+				}
+				// A per-file delta keeps confirmation provenance on its change
+				// set. This forced branch re-reads a file whose prior
+				// resolutions are kept, including a deletion importer. It is
+				// not an ordinary watch save. Outside a per-file delta,
+				// provenance is stripped like the non-forced path below.
+				// inertReparsed == nil means this reparse is not inside a
+				// per-file delta.
 				pruneBuiltinReuse(stage.reuse)
+				if !idx.keepsReparseResolutions(stage.absPath) && idx.inertReparsed == nil {
+					stripReuseSemanticMeta(stage.reuse)
+					stripLineReuseSemanticMeta(idx.deletionImporterLines[filepath.Clean(stage.absPath)])
+				}
 			}
 			stage.metadataOnly = false
 		} else {
@@ -1171,7 +1262,7 @@ func (idx *Indexer) commitIncrementalStages(
 		existing[id] = struct{}{}
 	}
 	for _, stage := range structural {
-		applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing)
+		applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage))
 		keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 		if !idx.deferGlobalPasses.Load() {
 			stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
@@ -1184,7 +1275,7 @@ func (idx *Indexer) commitIncrementalStages(
 			// only happen if an in-memory adapter mutated the snapshot concurrently.
 			stage.metadataOnly = false
 			structural = append(structural, stage)
-			applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing)
+			applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing, idx.deletionLineReuse(stage))
 			keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 			if !idx.deferGlobalPasses.Load() {
 				stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
@@ -1379,9 +1470,12 @@ func captureIncrementalStateFromView(
 	nodes []*graph.Node,
 	outByNode map[string][]*graph.Edge,
 	nodesByID map[string]*graph.Node,
+	src []byte,
 ) (map[reuseKey]*reuseVal, []*graph.Edge) {
 	reuse := make(map[reuseKey]*reuseVal)
 	var priorPending []*graph.Edge
+	lines := fanoutSourceLines(nodes, outByNode, src)
+	confirmed := confirmedCallSites(nodes, outByNode, nodesByID, lines)
 	for _, node := range nodes {
 		if node == nil {
 			continue
@@ -1396,7 +1490,7 @@ func captureIncrementalStateFromView(
 				poisonUnresolvedJSReuseEdge(reuse, edge)
 				continue
 			}
-			if !reuseKeyClaimant(edge) {
+			if !reuseKeyClaimant(edge) || isShadowedOverrideDispatchFanout(edge, confirmed, nodesByID) || overrideFanoutBesideBoundCallLines(edge, outByNode[node.ID], nodesByID, lines) {
 				continue
 			}
 			target := nodesByID[edge.To]
@@ -1415,14 +1509,18 @@ func applyResolvedOutEdgesFromView(
 	edges []*graph.Edge,
 	reuse map[reuseKey]*reuseVal,
 	existing map[string]struct{},
+	lines map[lineReuseKey]*reuseVal,
 ) int {
-	if len(reuse) == 0 {
+	if len(reuse) == 0 && len(lines) == 0 {
 		return 0
 	}
 	reused := 0
 	var retargeted []graph.EdgeReindex
 	for _, edge := range edges {
 		value := lookupReuseVal(reuse, edge)
+		if value == nil {
+			value = lookupLineReuse(lines, edge)
+		}
 		if value == nil {
 			continue
 		}
@@ -1483,7 +1581,7 @@ func prepareMetadataRefreshFromView(
 		stage.edgeRefreshes = nil
 		return true
 	}
-	applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing)
+	applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing, nil)
 	for _, edge := range stage.result.Edges {
 		if edge != nil && priorByID[edge.From] == nil {
 			return false
@@ -1661,15 +1759,23 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 			idx.resolver.SetPriorParentBindings(markerBatch.priorParentBindings)
 		}
 		stats := idx.resolver.ResolveFilesAndIncoming(paths)
+		if stats != nil && stats.WriteRefused {
+			idx.phpDeletionDispatchWriteRefused = true
+		}
 		markerBatch.retainUncertainParentBindings(paths, stats)
 		markerBatch.recordResolveStats(stats)
 		rebound = idx.reboundFactFiles(stats)
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
 		idx.resolver.SetPriorParentBindings(nil)
+		idx.dispatchDeletionImporterPHP(stages)
 		if len(sameRepoRenamed) > 0 {
 			idx.observeIncrementalCatchup("resolve", sameRepoRenamed)
-			markerBatch.recordResolveStats(idx.resolver.ResolveFilesOutgoing(sameRepoRenamed))
+			renamedStats := idx.resolver.ResolveFilesOutgoing(sameRepoRenamed)
+			if renamedStats != nil && renamedStats.WriteRefused {
+				idx.phpDeletionDispatchWriteRefused = true
+			}
+			markerBatch.recordResolveStats(renamedStats)
 		}
 		idx.observeIncrementalCatchup("dataflow", paths)
 		idx.materializeDataflowParamsForStages(stages)
