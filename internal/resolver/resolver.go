@@ -6353,6 +6353,27 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	if strings.HasSuffix(e.FilePath, ".go") {
 		goImport = newGoForeignImport(importPath, callerRepo, r.goModules, r.goModulePaths, r.goModuleReplacements)
 	}
+	// A dotted Python module (`from pkg.consts import X`): the cascade below
+	// looks the dotted string up as a folder key and never finds it, so
+	// attribution would record its top-level package as a pypi module.
+	if callerLanguage == "python" && strings.Contains(importPath, ".") {
+		if to, firstParty := r.resolvePythonDottedImport(importPath, callerRepo); to != "" {
+			e.To = to
+			stats.Resolved++
+			return
+		} else if firstParty {
+			// External, not unresolved: a save skips every statement-level
+			// import of a file once one of them was unresolved before it
+			// (edgeShape gives them all one shape).
+			e.To = "external::" + importPath
+			if e.Meta == nil {
+				e.Meta = make(map[string]any)
+			}
+			e.Meta[pythonFirstPartyImportMeta] = true
+			stats.External++
+			return
+		}
+	}
 	const (
 		fallback = iota
 		folderMatch
