@@ -8734,6 +8734,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 	defer finalizeTiming.abort()
 	manifestPlan, manifestFailed := idx.refreshIncrementalContractManifests(manifestFiles)
 	invalidation.Merge(manifestPlan)
+	idx.refreshManifestModules(staleFiles, deletedFiles)
 	failedFiles = appendUniqueSorted(failedFiles, manifestFailed...)
 	failedFiles = appendUniqueSorted(failedFiles, discoveryFailed...)
 	failedFiles = appendUniqueSorted(failedFiles, missingRetry...)
@@ -11333,6 +11334,23 @@ func (idx *Indexer) extractOneModuleManifestSource(
 	ownPathFromSrc func([]byte) string,
 ) {
 	specs := parse(src)
+	idx.addManifestModules(relPath, src, specs)
+
+	// Connect each KindImport node to its matching module via
+	// longest-prefix path resolution. Repo-internal imports (the
+	// own-module path) are filtered inside LinkImports — when the
+	// manifest doesn't expose an own-name, the filter is a no-op
+	// which is safe (no own-module imports to match against).
+	var ownModulePath string
+	if ownPathFromSrc != nil {
+		ownModulePath = ownPathFromSrc(src)
+	}
+	modules.LinkImportsIn(idx.graph, idx.repoImportNodes(), specs, ownModulePath)
+}
+
+// addManifestModules writes the rows a manifest has of its own: its file node,
+// a node per module it requires, and the edges between them.
+func (idx *Indexer) addManifestModules(relPath string, src []byte, specs []modules.Spec) {
 	nodes, edges := modules.BuildGraphArtifacts(relPath, specs)
 	// Synthetic file node for the manifest — it isn't represented
 	// through the language-extractor pipeline (no extractor is
@@ -11367,17 +11385,6 @@ func (idx *Indexer) extractOneModuleManifestSource(
 	allNodes := append([]*graph.Node{manifestNode}, nodes...)
 	idx.applyRepoPrefix(allNodes, edges)
 	idx.graph.AddBatch(allNodes, edges)
-
-	// Connect each KindImport node to its matching module via
-	// longest-prefix path resolution. Repo-internal imports (the
-	// own-module path) are filtered inside LinkImports — when the
-	// manifest doesn't expose an own-name, the filter is a no-op
-	// which is safe (no own-module imports to match against).
-	var ownModulePath string
-	if ownPathFromSrc != nil {
-		ownModulePath = ownPathFromSrc(src)
-	}
-	modules.LinkImportsIn(idx.graph, idx.repoImportNodes(), specs, ownModulePath)
 }
 
 // repoImportNodes returns this repo's own import nodes. An unscoped import

@@ -1179,3 +1179,34 @@ func TestSQLiteOwningFanoutReceiptStillObservesTheDelta(t *testing.T) {
 		t.Fatalf("owning receipt reported a fan-out hole nobody recorded: %+v", receipt.FanoutTruncations)
 	}
 }
+
+// TestSQLiteMutationReceiptNamesTheFilesThatLoseAModuleLink is the in-memory
+// graph's test of the same name.
+func TestSQLiteMutationReceiptNamesTheFilesThatLoseAModuleLink(t *testing.T) {
+	link := &graph.Edge{From: "repo/a.ts::import::lodash", To: "module::npm:lodash@4.0.0", Kind: graph.EdgeDependsOnModule, FilePath: "repo/a.ts", Line: 1}
+	call := &graph.Edge{From: "repo/a.ts::use", To: "repo/b.ts::run", Kind: graph.EdgeCalls, FilePath: "repo/a.ts", Line: 2}
+	for _, tc := range []struct {
+		name     string
+		remove   []*graph.Edge
+		complete bool
+	}{
+		{name: "module link", remove: []*graph.Edge{link}, complete: true},
+		{name: "module link and call", remove: []*graph.Edge{link, call}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := openMutationReceiptStore(t)
+			store.AddBatch(nil, []*graph.Edge{link, call})
+			token := store.BeginMutationReceipt()
+			if got := store.RemoveEdgesExact(tc.remove); got != len(tc.remove) {
+				t.Fatalf("removed %d edges, want %d", got, len(tc.remove))
+			}
+			receipt := store.EndMutationReceipt(token)
+			if receipt.Complete != tc.complete || receipt.ResolutionRelevant {
+				t.Fatalf("receipt = %+v, want complete %v", receipt, tc.complete)
+			}
+			if tc.complete && !slices.Equal(receipt.ChangedFiles, []string{"repo/a.ts"}) {
+				t.Fatalf("changed files = %v", receipt.ChangedFiles)
+			}
+		})
+	}
+}

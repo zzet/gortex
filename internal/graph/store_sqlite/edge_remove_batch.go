@@ -113,7 +113,7 @@ func (s *Store) RemoveEdgesExact(edges []*graph.Edge) int {
 	committed = true
 	changed := removed > 0
 	s.finishAnalysisMutationLocked(changed)
-	if changed {
+	if changed && s.hasActiveMutationReceiptsLocked() {
 		if files, only := graph.SelfContainedRemovalFiles(edges); only {
 			delta := newSQLiteMutationReceiptAccumulator()
 			for _, file := range files {

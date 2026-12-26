@@ -1,0 +1,246 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
+package indexer
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+)
+
+const npmFixtureManifest = `{
+  "name": "app",
+  "scripts": { "build": "tsc" },
+  "dependencies": {
+    "@acme/ui": "^1.0.0",
+    "lodash": "^4.0.0"
+  },
+  "devDependencies": {
+    "left-pad": "^1.0.0"
+  }
+}
+`
+
+// npmFixture is a package whose files import a package by its name, below its
+// name, below a scoped name, from devDependencies, and one it does not
+// declare. The last file imports only its neighbour.
+func npmFixture() map[string]string {
+	return map[string]string{
+		"package.json":      npmFixtureManifest,
+		"src/dev.ts":        npmImporter("left-pad"),
+		"src/local.ts":      npmImporter("./whole"),
+		"src/scoped.ts":     npmImporter("@acme/ui/button"),
+		"src/sub.ts":        npmImporter("lodash/fp"),
+		"src/undeclared.ts": npmImporter("react"),
+		"src/whole.ts":      npmImporter("lodash"),
+	}
+}
+
+func npmImporter(specifier string) string {
+	return fmt.Sprintf("import { thing } from '%s';\n\nexport function use() {\n  return thing();\n}\n", specifier)
+}
+
+// npmLinkedImporters are the fixture files linked to a package it declares.
+var npmLinkedImporters = []string{"src/dev.ts", "src/scoped.ts", "src/sub.ts", "src/whole.ts"}
+
+// withManifestEdit is tree with old replaced by new in one of its files.
+func withManifestEdit(t *testing.T, tree map[string]string, manifest, old, new string) map[string]string {
+	t.Helper()
+	if !strings.Contains(tree[manifest], old) {
+		t.Fatalf("%s does not hold %q", manifest, old)
+	}
+	tree = maps.Clone(tree)
+	tree[manifest] = strings.Replace(tree[manifest], old, new, 1)
+	return tree
+}
+
+func assertRelinked(t *testing.T, c closureCase, want []string) {
+	t.Helper()
+	if got := c.report.ClosureDependentPaths; !slices.Equal(got, want) {
+		t.Errorf("dependents = %v, want %v", got, want)
+	}
+	assertManifestParity(t, c.composed, c.flat)
+}
+
+// TestAChangedPackageJSONReDerivesTheImportersItRelinks pins that an edit of
+// package.json re-derives the files whose imports it links to another module
+// and no others, and that the served view equals a clean index.
+func TestAChangedPackageJSONReDerivesTheImportersItRelinks(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		old, new string
+		want     []string
+	}{
+		{name: "version changed", old: `"lodash": "^4.0.0"`, new: `"lodash": "^4.1.0"`, want: []string{"src/sub.ts", "src/whole.ts"}},
+		{name: "scoped package changed", old: `"@acme/ui": "^1.0.0"`, new: `"@acme/ui": "^1.1.0"`, want: []string{"src/scoped.ts"}},
+		{name: "development package changed", old: `"left-pad": "^1.0.0"`, new: `"left-pad": "^1.1.0"`, want: []string{"src/dev.ts"}},
+		{name: "package added", old: `"lodash"`, new: `"react": "^18.0.0", "lodash"`, want: []string{"src/undeclared.ts"}},
+		{name: "package removed", old: ",\n    \"lodash\": \"^4.0.0\"", want: []string{"src/sub.ts", "src/whole.ts"}},
+		{name: "package replaced through an alias", old: `"lodash": "^4.0.0"`, new: `"lodash": "npm:lodash-es@^4.0.0"`, want: []string{"src/sub.ts", "src/whole.ts"}},
+		{name: "repository takes the name of a package", old: `"name": "app"`, new: `"name": "lodash"`, want: []string{"src/sub.ts", "src/whole.ts"}},
+		{name: "package moved between blocks", old: "    \"lodash\": \"^4.0.0\"\n  },\n  \"devDependencies\": {\n", new: "    \"left-pad\": \"^1.0.0\"\n  },\n  \"devDependencies\": {\n    \"lodash\": \"^4.0.0\",\n"},
+		{name: "nothing about packages", old: `"tsc"`, new: `"tsc -b"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := npmFixture()
+			assertRelinked(t, buildClosureCase(t, tree, withManifestEdit(t, tree, "package.json", tc.old, tc.new)), tc.want)
+		})
+	}
+}
+
+// TestAPackageJSONThatStopsOrStartsCountingRelinksEveryImporter pins the edits
+// that leave one side without a manifest to read.
+func TestAPackageJSONThatStopsOrStartsCountingRelinksEveryImporter(t *testing.T) {
+	with := npmFixture()
+	broken := withManifestEdit(t, with, "package.json", `"name": "app",`, `"name": "app"`)
+	without := npmFixture()
+	delete(without, "package.json")
+	for _, tc := range []struct {
+		name          string
+		before, after map[string]string
+	}{
+		{name: "added", before: without, after: with},
+		{name: "deleted", before: with, after: without},
+		{name: "new side does not parse", before: with, after: broken},
+		{name: "old side does not parse", before: broken, after: with},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertRelinked(t, buildClosureCase(t, tc.before, tc.after), npmLinkedImporters)
+		})
+	}
+}
+
+// TestEveryRootManifestReDerivesTheImportersItRelinks is the same rule for the
+// other manifests whose packages an import can be linked to. The npm lockfiles
+// stand beside a package.json that keeps its range, so an import is linked by
+// both and only one of its links moves.
+func TestEveryRootManifestReDerivesTheImportersItRelinks(t *testing.T) {
+	python := map[string]string{
+		"src/other.py": "import flask\n\n\ndef use():\n    return flask.run()\n",
+		"src/use.py":   "import requests\n\n\ndef use():\n    return requests.run()\n",
+	}
+	for _, tc := range []struct {
+		manifest, content string
+		tree              map[string]string
+		want              []string
+	}{
+		{
+			manifest: "package-lock.json",
+			content: `{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "app" },
+    "node_modules/left-pad": { "version": "1.0.0" },
+    "node_modules/lodash": { "version": "4.0.9" }
+  }
+}
+`,
+			tree: npmFixture(),
+			want: []string{"src/sub.ts", "src/whole.ts"},
+		},
+		{
+			manifest: "yarn.lock",
+			content:  "# yarn lockfile v1\n\n\nleft-pad@^1.0.0:\n  version \"1.0.0\"\n\nlodash@^4.0.0:\n  version \"4.0.9\"\n",
+			tree:     npmFixture(),
+			want:     []string{"src/sub.ts", "src/whole.ts"},
+		},
+		{
+			manifest: "pnpm-lock.yaml",
+			content:  "lockfileVersion: '6.0'\n\npackages:\n\n  /left-pad@1.0.0:\n    dev: true\n\n  /lodash@4.0.9:\n    dev: false\n",
+			tree:     npmFixture(),
+			want:     []string{"src/sub.ts", "src/whole.ts"},
+		},
+		{
+			manifest: "requirements.txt",
+			content:  "flask==1.0.0\nrequests==4.0.9\n",
+			tree:     python,
+			want:     []string{"src/use.py"},
+		},
+		{
+			manifest: "pyproject.toml",
+			content:  "[project]\nname = \"app\"\ndependencies = [\"flask==1.0.0\", \"requests==4.0.9\"]\n",
+			tree:     python,
+			want:     []string{"src/use.py"},
+		},
+	} {
+		t.Run(tc.manifest, func(t *testing.T) {
+			tree := maps.Clone(tc.tree)
+			tree[tc.manifest] = tc.content
+			assertRelinked(t, buildClosureCase(t, tree, withManifestEdit(t, tree, tc.manifest, "4.0.9", "4.0.10")), tc.want)
+		})
+	}
+}
+
+// TestAPackageJSONEditLeavesTheImportersOfAnotherManifestAlone pins that an
+// import linked by a manifest the change does not touch compares equal.
+func TestAPackageJSONEditLeavesTheImportersOfAnotherManifestAlone(t *testing.T) {
+	tree := goModFixture()
+	maps.Copy(tree, npmFixture())
+	assertRelinked(t, buildClosureCase(t, tree, withManifestEdit(t, tree, "package.json", `"lodash": "^4.0.0"`, `"lodash": "^4.1.0"`)),
+		[]string{"src/sub.ts", "src/whole.ts"})
+}
+
+// TestADirtyPackageJSONReDerivesTheImportersItRelinks is the same rule for an
+// uncommitted edit.
+func TestADirtyPackageJSONReDerivesTheImportersItRelinks(t *testing.T) {
+	tree := npmFixture()
+	assertRelinked(t, buildDirtyClosureCase(t, tree, withManifestEdit(t, tree, "package.json", `"lodash": "^4.0.0"`, `"lodash": "^4.1.0"`)),
+		[]string{"src/sub.ts", "src/whole.ts"})
+}
+
+// TestAPackageJSONWhoseOldContentIsNotAtHandReDerivesTheSameImporters pins a
+// build that cannot read its base state's files: the base's links answer.
+func TestAPackageJSONWhoseOldContentIsNotAtHandReDerivesTheSameImporters(t *testing.T) {
+	tree := npmFixture()
+	// A build given a content source of its own, not a pair of trees.
+	assertRelinked(t, buildClosureCaseWithEvidenceFailure(t, tree,
+		withManifestEdit(t, tree, "package.json", `"lodash": "^4.0.0"`, `"lodash": "^4.1.0"`), "no/such.go"),
+		[]string{"src/sub.ts", "src/whole.ts"})
+}
+
+// TestRelinkedImportersAreCutFirst pins what a full cap drops: with more
+// importers than the caps hold, the caller of a changed function is still
+// re-derived and the file that function calls into is still read.
+func TestRelinkedImportersAreCutFirst(t *testing.T) {
+	tree := map[string]string{
+		"package.json": npmFixtureManifest,
+		"actx.ts":      "export function near() {\n  return 1;\n}\n",
+		"core.go":      "package dedicated\n\nfunc Do() int { return help() }\n",
+		"zcaller.go":   "package dedicated\n\nfunc Use() int { return Do() }\n",
+		"zhelper.go":   "package dedicated\n\nfunc help() int { return 1 }\n",
+	}
+	for i := range 4 {
+		tree[fmt.Sprintf("a%d.ts", i)] = "import { near } from './actx';\n" + npmImporter("lodash") + "\nexport const n = near();\n"
+	}
+	f := newDeltaWriteSetFixture(t, tree)
+	f.builder.Config.AffectedByReresolveMax = 2
+	f.builder.Config.DeclaredContextMax = 2
+	edited := withManifestEdit(t, tree, "package.json", `"lodash": "^4.0.0"`, `"lodash": "^4.1.0"`)
+	edited = withManifestEdit(t, edited, "core.go", "Do()", "Do(n int)")
+	_, report := f.advance(t, edited)
+	if got, want := report.ClosureDependentPaths, []string{"a0.ts", "zcaller.go"}; !slices.Equal(got, want) {
+		t.Errorf("dependents = %v, want %v", got, want)
+	}
+	if got, want := report.ClosureDeclaredPaths, []string{"go.mod", "zhelper.go"}; !slices.Equal(got, want) {
+		t.Errorf("declared context = %v, want %v", got, want)
+	}
+	if !report.ClosureDependentsTruncated || !report.ClosureDeclaredTruncated {
+		t.Errorf("the build does not say it was cut: dependents %v, declared %v",
+			report.ClosureDependentsTruncated, report.ClosureDeclaredTruncated)
+	}
+}
+
+// TestAPackageJSONEditReDerivesNothingWithModulesOff pins the configuration
+// that links no import: there is nothing to compare the manifests with.
+func TestAPackageJSONEditReDerivesNothingWithModulesOff(t *testing.T) {
+	tree := npmFixture()
+	f := newDeltaWriteSetFixture(t, tree)
+	off := false
+	f.builder.Config.Coverage.Modules.Enabled = &off
+	_, report := f.advance(t, withManifestEdit(t, tree, "package.json", `"lodash": "^4.0.0"`, `"lodash": "^4.1.0"`))
+	if got := report.ClosureDependentPaths; len(got) != 0 {
+		t.Errorf("dependents = %v, want none", got)
+	}
+}

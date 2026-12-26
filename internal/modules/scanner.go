@@ -1018,18 +1018,22 @@ func LinkImportsIn(g graph.Store, importNodes []*graph.Node, specs []Spec, ownMo
 		if spec.Path == "" {
 			continue
 		}
-		moduleID := ModuleNodeID(spec.Ecosystem, spec.Path, spec.Version)
-		edges = append(edges, &graph.Edge{
-			From:     n.ID,
-			To:       moduleID,
-			Kind:     graph.EdgeDependsOnModule,
-			FilePath: n.FilePath,
-			Line:     n.StartLine,
-			Origin:   graph.OriginASTResolved,
-		})
+		edges = append(edges, ImportLink(n, ModuleNodeID(spec.Ecosystem, spec.Path, spec.Version)))
 	}
 	g.AddBatch(nil, edges)
 	return len(edges)
+}
+
+// ImportLink is the edge that links an import node to a module.
+func ImportLink(importNode *graph.Node, moduleID string) *graph.Edge {
+	return &graph.Edge{
+		From:     importNode.ID,
+		To:       moduleID,
+		Kind:     graph.EdgeDependsOnModule,
+		FilePath: importNode.FilePath,
+		Line:     importNode.StartLine,
+		Origin:   graph.OriginASTResolved,
+	}
 }
 
 // SpecsByPath indexes specs by path. When two specs share a path (which

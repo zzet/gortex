@@ -30,16 +30,17 @@ func RemoveEdgesExact(store Store, edges []*Edge) int {
 }
 
 // SelfContainedRemovalFiles returns the recording files of edges when each is a
-// dataflow edge or has a source that is no node. Removing one leaves nothing to
-// resolve: no name is bound to it or through it, and its recording file is the
-// whole change. A mutation receipt can therefore describe the removal exactly
-// instead of being voided.
+// dataflow edge, links an import to its module, or has a source that is no
+// node. Removing one leaves nothing to resolve: no name is bound to it or
+// through it, and its recording file is the whole change. A mutation receipt
+// can therefore describe the removal exactly instead of being voided.
 func SelfContainedRemovalFiles(edges []*Edge) (files []string, only bool) {
 	for _, edge := range edges {
 		if edge == nil {
 			continue
 		}
-		if edge.FilePath == "" || (!IsDataflowKind(edge.Kind) && !DetachedEdgeSource(edge.From)) {
+		if edge.FilePath == "" || (edge.Kind != EdgeDependsOnModule &&
+			!IsDataflowKind(edge.Kind) && !DetachedEdgeSource(edge.From)) {
 			return nil, false
 		}
 		if !slices.Contains(files, edge.FilePath) {

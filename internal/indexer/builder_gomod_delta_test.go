@@ -94,17 +94,18 @@ func goModLinks(r graph.Reader) []string {
 	return out
 }
 
-// assertGoModParity compares the served view with a clean index of the target
-// tree. What only the old go.mod declared keeps its node in the composed view,
-// with no edge on it, whichever files the build re-derives; those nodes are
-// left out of the comparison, and nothing else is.
-func assertGoModParity(t *testing.T, composed, flat graph.Reader) {
+// assertManifestParity compares the served view with a clean index of the
+// target tree. What only a manifest's old content declared keeps its node in
+// the composed view, with no edge on it, whichever files the build re-derives;
+// those nodes are left out of the comparison, and nothing else is.
+func assertManifestParity(t *testing.T, composed, flat graph.Reader) {
 	t.Helper()
 	builderSameStrings(t, "module links", goModLinks(composed), goModLinks(flat))
 	builderSameStrings(t, "edges", builderRenderEdges(composed.AllEdges()), builderRenderEdges(flat.AllEdges()))
 	nodes := slices.DeleteFunc(composed.AllNodes(), func(n *graph.Node) bool {
-		return n.FilePath == builderRepoPrefix+"/go.mod" && flat.GetNode(n.ID) == nil &&
-			len(composed.GetInEdges(n.ID)) == 0 && len(composed.GetOutEdges(n.ID)) == 0
+		return flat.GetNode(n.ID) == nil && slices.ContainsFunc(rootManifests(), func(m rootManifest) bool {
+			return n.FilePath == builderGraphPath(builderRepoPrefix, m.path)
+		}) && len(composed.GetInEdges(n.ID)) == 0 && len(composed.GetOutEdges(n.ID)) == 0
 	})
 	builderSameStrings(t, "nodes", builderRenderNodes(nodes), builderRenderNodes(flat.AllNodes()))
 }
@@ -172,7 +173,7 @@ func TestAChangedGoModReDerivesOnlyTheImportersOfItsChangedModules(t *testing.T)
 			if got := c.report.ClosureDependentPaths; !slices.Equal(got, tc.want) {
 				t.Errorf("dependents = %v, want %v", got, tc.want)
 			}
-			assertGoModParity(t, c.composed, c.flat)
+			assertManifestParity(t, c.composed, c.flat)
 		})
 	}
 }
@@ -333,16 +334,27 @@ func TestAGoModEditBeyondRequirementsReDerivesEveryImporter(t *testing.T) {
 // TestADirtyGoModReDerivesOnlyTheImportersOfItsChangedModules is the same rule
 // for an uncommitted edit, whose base state is HEAD's tree.
 func TestADirtyGoModReDerivesOnlyTheImportersOfItsChangedModules(t *testing.T) {
+	c := buildDirtyClosureCase(t, goModFixture(), goModEdit(t, "example.org/b v1.0.0", "example.org/b v1.1.0"))
+	if got, want := c.report.ClosureDependentPaths, []string{"useb/b.go", "usebsub/b.go"}; !slices.Equal(got, want) {
+		t.Errorf("dependents = %v, want %v", got, want)
+	}
+	assertManifestParity(t, c.composed, c.flat)
+}
+
+// buildDirtyClosureCase commits treeA, indexes it as the base corpus, and
+// builds the working-tree layer of an uncommitted treeB over it.
+func buildDirtyClosureCase(t *testing.T, treeA, treeB map[string]string) closureCase {
+	t.Helper()
 	builderIsolateGit(t)
 	dir := builderTempDir(t, "repo")
 	builderGit(t, dir, "init", "--initial-branch=main")
-	builderWriteTree(t, dir, goModFixture())
+	builderWriteTree(t, dir, treeA)
 	builderGit(t, dir, "add", "-A")
 	builderGit(t, dir, "commit", "-m", "A")
 	store := builderOpenStore(t, "base")
 	builderIndex(t, store, dir)
 
-	builderWriteTree(t, dir, goModEdit(t, "example.org/b v1.0.0", "example.org/b v1.1.0"))
+	builderWriteTree(t, dir, treeB)
 	generation, report, err := builderNewBuilder(store).BuildDirtyLayer(context.Background(), DirtyLayerRequest{
 		Identity: builderDirtyIdentity(),
 		Base:     store, CheckoutRoot: dir,
@@ -351,12 +363,9 @@ func TestADirtyGoModReDerivesOnlyTheImportersOfItsChangedModules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := report.ClosureDependentPaths, []string{"useb/b.go", "usebsub/b.go"}; !slices.Equal(got, want) {
-		t.Errorf("dependents = %v, want %v", got, want)
-	}
 	flat := builderOpenStore(t, "flat")
 	builderIndex(t, flat, dir)
-	assertGoModParity(t, builderComposed(t, store, generation), flat)
+	return closureCase{store: store, report: report, composed: builderComposed(t, store, generation), flat: flat}
 }
 
 // TestADedicatedBaseAdvanceReDerivesOnlyTheImportersOfItsChangedModules is the
