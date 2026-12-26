@@ -84,8 +84,8 @@ func perSaveRestoreTree() map[string]string {
 }
 
 // perSaveRestoreSheet is a module that declares the name area several times, in
-// two shapes and not in the order the store returns them. With any edit the
-// name counts as changed, and the call in web/draw.ts is bound again.
+// two shapes. With an edit that changes their order the name counts as changed,
+// though no declaration does, and the call in web/draw.ts is bound again.
 func perSaveRestoreSheet() map[string]string {
 	return map[string]string{
 		"web/sheet.ts": `export interface Sized { area(size: number): number }
@@ -151,7 +151,8 @@ func perSaveRestoreCases(t *testing.T) []perSaveRestoreCase {
 	parent := perSaveRestoreReplace(t, tree["shape/base.go"], "any { return nil }", "any { return &Base{} }")
 	root := perSaveRestoreReplace(t, tree["web/root.ts"], "return null", "return new Root()")
 	sheet := perSaveRestoreSheet()
-	sheetBody := perSaveRestoreReplace(t, sheet["web/sheet.ts"], "return null", "return new Dot()")
+	const dot = "export class Dot extends Square {\n  area(): number { return 0 }\n}\n"
+	sheetBody := dot + perSaveRestoreReplace(t, perSaveRestoreReplace(t, sheet["web/sheet.ts"], "return null", "return new Dot()"), dot, "")
 	split := maps.Clone(sheet)
 	split["shape/tri.go"] = "package shape\n\n// Tri is a Shape.\ntype Tri struct{}\n\n// Tris makes one.\nfunc Tris() any { return nil }\n"
 	split["shape/tri_area.go"] = "package shape\n\n// Area is the area.\nfunc (Tri) Area() int { return 3 }\n"

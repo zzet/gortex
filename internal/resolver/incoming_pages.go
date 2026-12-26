@@ -13,7 +13,8 @@ import (
 // its stub keys than one admission takes (graph.MaxIncomingSourceCandidateRows).
 // Callers can be among them, unlinked when the declaration left another file, and
 // only this leg or a whole-graph resolve binds those again. So a pass whose incoming
-// leg is refused goes on with the same keys in pages. Each page is within the
+// leg is refused first links what admitWaitingLocked selects, the references that
+// most likely bind, and then goes on with the same keys in pages. Each page is within the
 // ceiling, has its own write and takes the resolve lock for itself, so passes of
 // other repositories get their turn in between. The number of pages is bounded
 // too, and what is left waits in the IncomingBacklog. The entry points named
@@ -36,15 +37,21 @@ type incomingOverflow struct {
 	compare *incrementalFileFrontier
 }
 
+// parkedRows counts the rows of each key.
+func parkedRows[T any](keys []string, rows map[string][]T) (parked []parkedKey) {
+	for _, key := range keys {
+		if n := len(rows[key]); n > 0 {
+			parked = append(parked, parkedKey{key: key, rows: n})
+		}
+	}
+	return parked
+}
+
 // notingParked makes read note how many rows it returned for each key.
 func notingParked[T any](read func([]string) map[string][]T, parked *[]parkedKey) func([]string) map[string][]T {
 	return func(keys []string) map[string][]T {
 		rows := read(keys)
-		for _, key := range keys {
-			if n := len(rows[key]); n > 0 {
-				*parked = append(*parked, parkedKey{key: key, rows: n})
-			}
-		}
+		*parked = append(*parked, parkedRows(keys, rows)...)
 		return rows
 	}
 }
@@ -307,7 +314,9 @@ func (r *Resolver) closeIncomingLeg(stats *ResolveStats, files, ownBound []strin
 }
 
 // resolveIncomingPage takes the resolve lock, reads one page and resolves it. It
-// returns the references it attempted, and false when the leg must stop.
+// returns the references it attempted, and false when the leg must stop. For a store
+// that reads a key whole (DeltaWriter, the in-memory graph), that is everything on the
+// key: only the writes are cut, and the pass indexes and the lock hold cover all of it.
 func (r *Resolver) resolveIncomingPage(pages *incomingPages, read func() ([]string, map[string][]*graph.Edge, error), stats *ResolveStats, takeOpts func() RetryTakeOpts, observe func(started, acquired time.Time)) ([]*graph.Edge, bool) {
 	waiting := time.Now()
 	r.mu.Lock()

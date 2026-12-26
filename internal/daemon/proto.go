@@ -412,6 +412,13 @@ type StatusResponse struct {
 	UptimeSeconds int64               `json:"uptime_seconds"`
 	SocketPath    string              `json:"socket_path"`
 	TrackedRepos  []TrackedRepoStatus `json:"tracked_repos"`
+	// HTTPAddr is the TCP listen address of /mcp and /v1, empty when HTTP is
+	// off. HTTPTokenFile is where a client finds the bearer token, empty when
+	// the operator set one by flag or environment. HTTPTokenError says why the
+	// token file was refused; both routes then answer 401 to every request.
+	HTTPAddr       string `json:"http_addr,omitempty"`
+	HTTPTokenFile  string `json:"http_token_file,omitempty"`
+	HTTPTokenError string `json:"http_token_error,omitempty"`
 	// File indexing health is independent of query readiness. A health read
 	// error means completeness is unknown, not that indexing succeeded.
 	IndexHealthError string `json:"index_health_error,omitempty"`

@@ -185,6 +185,26 @@ func TestIncomingPagesPastTheLimitWaitForTheNextPass(t *testing.T) {
 	require.False(t, r.OwesIncoming())
 }
 
+// What most likely binds does not wait behind a common name.
+func TestIncomingPagesLinkTheRareNewNamesFirst(t *testing.T) {
+	const page = graph.MaxIncomingSourceCandidateRows
+	store, changed := sqliteFanOut(t, 2*page)
+	rare := graph.UnresolvedMarker + "Rare"
+	store.AddBatch([]*graph.Node{{ID: changed + "::Rare", Kind: graph.KindFunction, Name: "Rare", FilePath: changed}},
+		[]*graph.Edge{{From: "caller/c000001.go::Caller", To: rare, Kind: graph.EdgeCalls, FilePath: "caller/c000001.go", Line: 4}})
+	r := scopedResolver(t, store)
+	r.incomingBacklog.pages = 1
+	r.SetPriorDeclarations(map[string]DeclarationSurface{changed: {}})
+	logs, seen := observedResolverLogger()
+	r.SetLogger(logs)
+	stats := r.ResolveFilesAndIncoming([]string{changed})
+	require.Equal(t, 1, stats.IncomingPages)
+	require.Empty(t, parkedOn(store, rare))
+	require.Len(t, parkedOn(store, closeStub), page)
+	require.True(t, r.OwesIncoming())
+	require.Zero(t, seen.FilterMessage("resolver: uses of new declarations are over the limit too").Len(), "the pages come to them")
+}
+
 func TestShortPassesLeaveARefusedLegToTheNextPass(t *testing.T) {
 	const fanIn = graph.MaxIncomingSourceCandidateRows + 1
 	store, changed := sqliteFanOut(t, fanIn)

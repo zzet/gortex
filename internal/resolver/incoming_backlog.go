@@ -8,8 +8,10 @@ import (
 )
 
 // maxIncomingPages is how many pages one pass resolves. What is left then waits
-// in the backlog. Four pages hold every refused leg that a day's log of a large
-// workspace had (at most 49,538 references).
+// in the backlog. A save runs two passes, that of the repository and the
+// cross-repository one, and each has this limit for itself. Four pages hold
+// every refused leg that a day's log of a large workspace had (at most 49,538
+// references).
 const maxIncomingPages = 4
 
 // IncomingBacklog keeps the parked references that a pass owes and did not come
