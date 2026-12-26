@@ -862,3 +862,44 @@ func TestLayeredViewSearchRanksNoLayerForAnExactName(t *testing.T) {
 		})
 	}
 }
+
+// When masking empties the base's first page, only the base is read deeper: the
+// layer's page is full too, but its last hit is the page's lowest entry, so
+// nothing below it can enter the page.
+func TestLayeredViewSearchReadsOnlyTheMaskedSourceDeeper(t *testing.T) {
+	commits := []layeredCommit{{symbols: []layeredSymbol{
+		{"repo/m1.go", "WidgetPool", "widget thing pool", 3},
+		{"repo/m2.go", "WidgetCache", "widget thing cache", 3},
+		{"repo/m3.go", "WidgetStore", "widget thing store", 3},
+		{"repo/m4.go", "WidgetQueue", "widget thing queue", 3},
+	}}}
+	view, reads := newCountedLayeredViewEngine(t, layeredFiller(), commits)
+
+	// The base's hits outscore any of the layer's; the layer replaces the files
+	// of the first two.
+	base := []search.SearchResult{
+		{ID: "repo/m1.go::OldPool", Score: 90000},
+		{ID: "repo/m2.go::OldCache", Score: 80000},
+		{ID: "repo/fill01.go::Filler01", Score: 70000},
+		{ID: "repo/fill02.go::Filler02", Score: 60000},
+	}
+	var widths []int
+	refill := func(limit int) []search.SearchResult {
+		widths = append(widths, limit)
+		return base[:min(limit, len(base))]
+	}
+	got := view.viewTextCandidatesContext(context.Background(), "widget thing", 2, base[:2], refill)
+	var ids []string
+	for _, hit := range got {
+		ids = append(ids, hit.ID)
+	}
+	if want := []string{base[2].ID, base[3].ID}; !slices.Equal(ids, want) {
+		t.Fatalf("candidates = %v, want the base's visible hits %v", ids, want)
+	}
+	if !slices.Equal(widths, []int{4}) {
+		t.Fatalf("base refill widths = %v, want [4]", widths)
+	}
+	if want := []fullTextRead{{1, 2}}; !slices.Equal(*reads, want) {
+		t.Fatalf("full-text reads of the layer = %v, want only the first page %v", *reads, want)
+	}
+}
