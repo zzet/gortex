@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -147,6 +148,41 @@ fn absolute_qualified_tuple() { let _ = ::other::Payload::Ping(1); }`,
 	}
 	namedWins := requireRustNode(t, g, "named_wins", "demo/src/named_over_glob.rs", graph.KindFunction)
 	requireNoReferenceTo(t, g, namedWins.ID, errorFile+"::Failure.Sold")
+}
+
+// A one-segment glob prefix is a module (or a bare local enum), never
+// an extern crate: `use foreign::*` does not import the variants of
+// the enums inside that module, and an unrelated bare name under it
+// proves nothing. A glob of a bare local enum does import its variants.
+func TestRustImportedVariantSingleSegmentGlob(t *testing.T) {
+	g, _, _ := extractRustFixture(t, map[string]string{
+		"src/lib.rs": `pub mod foreign;
+pub mod local;
+use foreign::*;
+fn unrelated() {
+    let _ = Shipped(1);
+    let _ = Ok(1);
+}`,
+		"src/foreign.rs": `pub enum Thing { Shipped(u8) }`,
+		"src/local.rs": `pub enum Failure { Sold(u8), Gone }
+use Failure::*;
+fn genuine() { let _ = Sold(1); }
+fn genuine_unit() { let _ = Gone; }`,
+	})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+
+	unrelated := requireRustNode(t, g, "unrelated", "src/lib.rs", graph.KindFunction)
+	requireNoReferenceTo(t, g, unrelated.ID, "src/foreign.rs::Thing.Shipped")
+	for _, e := range g.GetOutEdges(unrelated.ID) {
+		if e.Kind == graph.EdgeReferences && !strings.Contains(e.To, "rust_variant::") {
+			require.FailNow(t, "no resolved variant reference from an unrelated bare name", "%s", e.To)
+		}
+	}
+	genuine := requireRustNode(t, g, "genuine", "src/local.rs", graph.KindFunction)
+	requireOneReferenceTo(t, g, genuine.ID, "src/local.rs::Failure.Sold")
+	unit := requireRustNode(t, g, "genuine_unit", "src/local.rs", graph.KindFunction)
+	requireOneReferenceTo(t, g, unit.ID, "src/local.rs::Failure.Gone")
 }
 
 func TestRustImportedVariantReferencesCrossCrate(t *testing.T) {

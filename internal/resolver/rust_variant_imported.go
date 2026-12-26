@@ -434,6 +434,13 @@ func rustVariantPublicEnum(n *graph.Node) bool {
 }
 
 func (r *rustVariantImported) externOwner(caller *graph.Node, segs []string) *graph.Node {
+	if len(segs) < 2 {
+		// A one-segment enum path names a type in scope, not an
+		// extern crate: `foreign::Ok` from a module glob has enum
+		// path `foreign`, and only a local enum of that name could
+		// own the variant (tried by the caller before reaching here).
+		return nil
+	}
 	// Cargo proof first: when the caller's package manifest is in the
 	// graph, its dependency tables decide which library the extern
 	// name is, and an undeclared name decides nothing.
