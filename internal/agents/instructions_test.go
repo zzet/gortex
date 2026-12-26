@@ -5,6 +5,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -185,6 +186,10 @@ func TestUpsertMarkedBlockUsesAtomicWriteAndPreservesPerm(t *testing.T) {
 
 	// With the directory unwritable an atomic write must fail without
 	// truncating the existing file; a plain os.WriteFile would succeed.
+	// os.Chmod(0o555) does not prevent file creation on Windows.
+	if runtime.GOOS == "windows" {
+		return
+	}
 	if err := os.Chmod(dir, 0o555); err != nil {
 		t.Fatal(err)
 	}
@@ -195,5 +200,34 @@ func TestUpsertMarkedBlockUsesAtomicWriteAndPreservesPerm(t *testing.T) {
 	after, _ := os.ReadFile(path)
 	if string(after) != string(body) {
 		t.Fatalf("file was modified despite failed write: %s", after)
+	}
+}
+
+func TestUpsertMarkedBlockPreservesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "AGENTS.md")
+	link := filepath.Join(dir, "CLAUDE.md")
+	if err := os.WriteFile(target, []byte("shared instructions\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := UpsertMarkedBlock(io.Discard, link, "community", CommunitiesStartMarker, CommunitiesEndMarker, ApplyOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("%s was replaced instead of keeping the symlink", link)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "shared instructions") || !strings.Contains(string(got), "community") {
+		t.Fatalf("target missing expected content: %s", got)
 	}
 }

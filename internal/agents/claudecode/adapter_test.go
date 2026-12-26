@@ -1669,13 +1669,13 @@ func TestUpsertGlobalMCPConfigBackupOnlyFromThisRun(t *testing.T) {
 	t.Run("dry run leaves existing backup", func(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, ".claude.json")
-		writeSettingsFile(t, path, `{"mcpServers":[]}`)
+		writeSettingsFile(t, path, `{not valid json`)
 		bak := path + ".bak"
 		writeSettingsFile(t, bak, "previous backup")
 		before, _ := os.ReadFile(path)
 
-		if _, err := upsertGlobalMCPConfig(io.Discard, path, agents.ApplyOpts{DryRun: true}); err == nil {
-			t.Fatal("expected error for non-object mcpServers")
+		if _, err := upsertGlobalMCPConfig(io.Discard, path, agents.ApplyOpts{DryRun: true}); err != nil {
+			t.Fatalf("dry run on malformed config failed: %v", err)
 		}
 		if after, _ := os.ReadFile(path); string(after) != string(before) {
 			t.Fatalf("dry run changed %s", path)
@@ -1686,6 +1686,20 @@ func TestUpsertGlobalMCPConfigBackupOnlyFromThisRun(t *testing.T) {
 		matches, _ := filepath.Glob(path + ".bak-*")
 		if len(matches) != 0 {
 			t.Fatalf("dry run created timestamped backups: %v", matches)
+		}
+	})
+
+	t.Run("malformed config creates timestamped backup on real run", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, ".claude.json")
+		writeSettingsFile(t, path, `{not valid json`)
+
+		if _, err := upsertGlobalMCPConfig(io.Discard, path, agents.ApplyOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		matches, _ := filepath.Glob(path + ".bak-*")
+		if len(matches) != 1 {
+			t.Fatalf("expected 1 timestamped backup, got %v", matches)
 		}
 	})
 
