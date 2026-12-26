@@ -51,7 +51,11 @@ func (idx *rustMountIndex) source(site rustMountSite) *rustMountSource {
 	if site.scope != "" {
 		return src // never apply a file-root import to a nested inline scope
 	}
-	for _, e := range idx.g.GetOutEdges(site.file) {
+	imports, loaded := idx.imports[site.file]
+	if !loaded {
+		imports = idx.g.GetOutEdges(site.file)
+	}
+	for _, e := range imports {
 		if e.Kind != graph.EdgeImports || e.Meta["rust_use_non_root"] == true {
 			continue
 		}

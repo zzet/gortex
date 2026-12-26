@@ -30,11 +30,12 @@ type rustTestModule struct {
 }
 
 type rustMountIndex struct {
-	g      graph.Store
-	probed map[string]bool
-	nodes  map[string][]*graph.Node
-	files  map[string]string // indexed Rust file -> repository
-	decls  map[rustMountSite]map[string]*graph.Node
+	g       graph.Store
+	probed  map[string]bool
+	nodes   map[string][]*graph.Node
+	imports map[string][]*graph.Edge
+	files   map[string]string // indexed Rust file -> repository
+	decls   map[rustMountSite]map[string]*graph.Node
 	// Ambiguous names are present but undecidable: lookup answers
 	// "unknown", never "absent".
 	ambiguous    map[rustMountSite]map[string]bool
@@ -358,7 +359,9 @@ func (idx *rustMountIndex) loadScoped(scope frameworkExecutionScope, sites map[s
 			// rediscovered here (no file scan), so ordinary sibling
 			// roots still expand after the last #[path] is removed.
 			if previous, _ := n.Meta["rust_test_mount_files"].(string); previous != "" {
-				for old := range strings.SplitSeq(previous, "\x00") {
+				prior := strings.Split(previous, "\x00")
+				idx.loadFiles(prior)
+				for _, old := range prior {
 					files[old] = true
 					follow(old)
 					addRoot(old)
@@ -371,6 +374,42 @@ func (idx *rustMountIndex) loadScoped(scope frameworkExecutionScope, sites map[s
 				}
 			}
 			break
+		}
+	}
+}
+
+// A library save can revisit hundreds of test roots. Batch their
+// declarations and imports once, including misses for removed files.
+func (idx *rustMountIndex) loadFiles(files []string) {
+	if idx.nodes == nil {
+		idx.nodes = make(map[string][]*graph.Node)
+	}
+	var missing []string
+	for _, file := range files {
+		if _, loaded := idx.nodes[file]; !loaded {
+			missing = append(missing, file)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	nodes := idx.g.GetFileNodesByPaths(missing)
+	imports := graph.OutEdgesByNodeIDsOfKinds(idx.g, missing, []graph.EdgeKind{graph.EdgeImports})
+	if idx.imports == nil {
+		idx.imports = make(map[string][]*graph.Edge, len(missing))
+	}
+	for _, file := range missing {
+		idx.nodes[file] = nodes[file]
+		idx.imports[file] = imports[file]
+		if idx.probed == nil {
+			continue // full pass already collected declarations and file identities
+		}
+		for _, n := range nodes[file] {
+			if n.Kind == graph.KindFile && n.Language == "rust" {
+				idx.probed[file] = true
+				idx.files[file] = n.RepoPrefix
+			}
+			idx.declare(n)
 		}
 	}
 }
@@ -414,7 +453,7 @@ func (idx *rustMountIndex) module(site rustMountSite, dir string, parent *rustTe
 
 func (idx *rustMountIndex) expand(m *rustTestModule, dir string, lazy bool) {
 	site := m.rustMountSite
-	if idx.nodes != nil {
+	if idx.probed != nil {
 		if _, loaded := idx.nodes[site.file]; !loaded {
 			nodes := idx.g.GetFileNodes(site.file)
 			idx.nodes[site.file] = nodes

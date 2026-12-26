@@ -44,8 +44,9 @@ func resolveRustTestMounts(g graph.Store, files rustMountFiles) int {
 	}
 	var ids []string
 	callers := make(map[string]rustMountSite)
-	for _, nodes := range g.GetFileNodesByPaths(slices.Collect(maps.Keys(files))) {
-		for _, n := range nodes {
+	idx.loadFiles(slices.Collect(maps.Keys(files)))
+	for file := range files {
+		for _, n := range idx.nodes[file] {
 			if n.Kind == graph.KindFunction || n.Kind == graph.KindMethod || n.Kind == graph.KindFile {
 				ids = append(ids, n.ID)
 				callers[n.ID] = rustNodeSite(n)
