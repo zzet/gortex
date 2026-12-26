@@ -68,7 +68,7 @@ func (r *Resolver) ResolveFilesOutgoing(filePaths []string) *ResolveStats {
 			defer r.clearDirIndexes()
 			finish := r.startIncrementalPhase(logger, "outgoing_attribution")
 			r.prepareIncrementalAttributionCache(frontier)
-			r.runFileAttributionPassesForFilesLocked(frontier)
+			r.runFileAttributionPassesForFilesLocked(frontier, stats)
 			r.clearIncrementalAttributionCache()
 			attributionDuration = finish()
 			if stats.WriteRefused {
@@ -84,7 +84,7 @@ func (r *Resolver) ResolveFilesOutgoing(filePaths []string) *ResolveStats {
 		}
 		outcome = "no_pending"
 		r.attributeFrontierGoBuiltins(frontier)
-		r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+		stats.recordPartialMerge(r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile))
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked(frontier.paths)
 			outcome = "write_refused"
@@ -119,7 +119,7 @@ func (r *Resolver) ResolveFilesOutgoing(filePaths []string) *ResolveStats {
 	}
 	finish = r.startIncrementalPhase(logger, "outgoing_attribution")
 	r.prepareIncrementalAttributionCache(frontier)
-	r.runFileAttributionPassesForFilesLocked(frontier)
+	r.runFileAttributionPassesForFilesLocked(frontier, stats)
 	r.clearIncrementalAttributionCache()
 	attributionDuration = finish()
 	if stats.WriteRefused {

@@ -1722,3 +1722,12 @@ func TestUpsertGlobalMCPConfigBackupOnlyFromThisRun(t *testing.T) {
 		}
 	})
 }
+
+// TestClaudeCodeRejectsWrongTypedMCPServers keeps a wrongly typed mcpServers
+// value intact and stops setup instead of replacing it (#3286).
+func TestClaudeCodeRejectsWrongTypedMCPServers(t *testing.T) {
+	env := pluginTestEnv(t)
+	env.Mode = agents.ModeGlobal
+	path := userClaudeJSONPath(env.Home)
+	agentstest.AssertRejectsWrongTypedMCPServers(t, New(), env, path, agents.ApplyOpts{})
+}

@@ -485,14 +485,18 @@ func (s sharedReceiptCallerFreshness) pendingOwnFile() bool {
 }
 
 func (s sharedReceiptCallerFreshness) consistent() bool {
-	if s.Fresh != nil && !*s.Fresh || s.PendingCount != nil && *s.PendingCount != 0 {
+	if s.PendingCount != nil && *s.PendingCount != 0 {
 		return false
 	}
 	if s.Graph == "unknown" {
 		// This checkout has no graph-wide authority witness. Accept the
-		// conservative label only with the watched wait and no pending files.
+		// conservative label only with no pending files and complete=false,
+		// fresh=false (an incomplete answer is never fresh).
 		// The original receipt and the independent physical edge still verify.
-		return s.Fresh != nil && *s.Fresh && s.Complete != nil && !*s.Complete && s.PendingCount != nil
+		return s.Fresh != nil && !*s.Fresh && s.Complete != nil && !*s.Complete && s.PendingCount != nil
+	}
+	if s.Fresh != nil && !*s.Fresh {
+		return false
 	}
 	return (s.Graph == "" || s.Graph == "fresh") && (s.Complete == nil || *s.Complete)
 }

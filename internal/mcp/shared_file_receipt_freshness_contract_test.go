@@ -130,13 +130,20 @@ func TestSharedReceiptCallersWaitForFreshRelationsWithinOriginalDeadline(t *test
 	require.Equal(t, 1, count)
 	require.False(t, got.B.RelationsAt.IsZero(), "first reply must follow actual B relations completion")
 	var freshness struct {
-		Fresh    bool   `json:"fresh"`
-		Scope    string `json:"freshness_scope"`
-		WaitedMS int64  `json:"waited_ms"`
-		Deadline string `json:"wait_deadline"`
+		Fresh          bool   `json:"fresh"`
+		Complete       *bool  `json:"complete"`
+		GraphFreshness string `json:"graph_freshness"`
+		FreshReason    string `json:"fresh_reason"`
+		Scope          string `json:"freshness_scope"`
+		WaitedMS       int64  `json:"waited_ms"`
+		Deadline       string `json:"wait_deadline"`
 	}
 	require.NoError(t, json.Unmarshal(body["freshness"], &freshness))
-	require.True(t, freshness.Fresh, "registered request must have used the real explicit-fresh outcome, not default partial decoration")
+	require.NotNil(t, freshness.Complete)
+	require.False(t, *freshness.Complete)
+	require.False(t, freshness.Fresh, "incomplete answer (graph_freshness=unknown) must never claim fresh=true")
+	require.Equal(t, "unknown", freshness.GraphFreshness)
+	require.Equal(t, "graph_unknown", freshness.FreshReason)
 	require.Equal(t, "relations", freshness.Scope)
 	require.Positive(t, freshness.WaitedMS, "actual pending B must be waited on, not a mocked argument mirror")
 	actualDeadline, err := time.Parse(time.RFC3339, freshness.Deadline)

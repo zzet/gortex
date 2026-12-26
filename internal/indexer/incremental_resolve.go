@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"maps"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -62,6 +63,7 @@ type reuseKey struct {
 type reuseVal struct {
 	to         string
 	target     *graph.Node // set under the plain key only
+	openAt     []int       // lines where another reference with the key is open (linksOfDeletionImporter)
 	confidence float64
 	confLabel  string
 	origin     string
@@ -297,10 +299,30 @@ func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct
 	}
 }
 
+// pendingWithoutAddedNames does the same for the references that were open
+// before the reparse. The forward pass skips what looks like one of them, by
+// name and whatever stands before it: an open `s.get()` would keep a
+// `requests.get()` open whose link dropReuseOfAddedNames has just dropped.
+func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) []*graph.Edge {
+	if len(added) == 0 {
+		return pending
+	}
+	return slices.DeleteFunc(pending, func(e *graph.Edge) bool {
+		if e == nil {
+			return true
+		}
+		_, ok := added[reuseIdentifier(graph.UnresolvedName(e.To))]
+		return ok
+	})
+}
+
 // collectAddedNames adds to names every name that fresh declares more often
-// than prior does for one kind and receiver. It ignores IDs, because some
-// contain a line and change when the declaration only moves.
+// than prior does for one kind and receiver. It does not compare IDs, because
+// some contain a line and change when the declaration only moves. Of several
+// declarations with one ID, such as a field and a method of the same name in
+// Rust, the store has only the last one, so only that one counts in fresh.
 func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
+	fresh, _ = storedExtractionIdentities(fresh, nil)
 	type declaration struct {
 		kind           graph.NodeKind
 		receiver, name string
@@ -357,7 +379,7 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 		return nil
 	}
 	v := reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
-	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v)) {
+	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v) || slices.Contains(v.openAt, e.Line)) {
 		return nil
 	}
 	return v
@@ -478,7 +500,7 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 			continue
 		}
 		for _, e := range byNode[n.ID] {
-			if e == nil || e.To == "" {
+			if e == nil || e.To == "" || canonicalPartialForeignEdge(n, e) {
 				continue
 			}
 			if graph.IsUnresolvedTarget(e.To) {
@@ -731,6 +753,18 @@ func (idx *Indexer) reresolveCSharpGlobalUsingDependents(changed []string, exclu
 	batch.recordResolveStats(idx.resolver.ResolveFilesAndIncoming(resolveList))
 }
 
+// canonicalPartialForeignEdge reports an outgoing row that a C# partial merge
+// parked on the canonical type even though another file recorded it. Reusing
+// that row while saving the canonical file would copy the other part's link
+// onto this file's fresh edges. Other languages keep their existing reuse.
+func canonicalPartialForeignEdge(n *graph.Node, e *graph.Edge) bool {
+	if n == nil || e == nil || e.FilePath == "" || n.FilePath == "" || e.FilePath == n.FilePath {
+		return false
+	}
+	partial, _ := n.Meta["partial"].(bool)
+	return partial && n.Language == "csharp"
+}
+
 // reuseKeyClaimant reports a resolved edge whose target name claims its reuse
 // key, reusable or not. reuseKey cannot tell a bare call bound through an
 // import or a lexical scope from a same-named member call, so a bound edge that
@@ -748,7 +782,7 @@ func reuseKeyClaimant(e *graph.Edge) bool {
 // A Rust import can change providers while the call itself is unchanged.
 // Neither the reuse key nor the same-line carry encodes the use tree.
 func rustImportedCall(e *graph.Edge) bool {
-	return e.CrossRepo && e.Kind == graph.EdgeCalls && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil)
+	return e.Kind == graph.EdgeCalls && (e.Meta["resolution"] == "rust_use" || e.CrossRepo && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil))
 }
 
 func reusableResolvedEdge(e *graph.Edge) bool {
@@ -812,7 +846,7 @@ func edgeReceiverType(e *graph.Edge) string {
 // an unresolved target has been replaced by a symbol ID.
 type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
-	storeBinding, refContext                          string
+	storeBinding, refContext, csharpReceiver          string
 	rustParentGlob                                    bool
 	// receiverSelf separates a Python self./cls. call from a call typed
 	// by an annotation of the same name in the same caller: the resolver
@@ -829,9 +863,21 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
+		csharpReceiver:   csharpReceiver(e),
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
 	}
+}
+
+// csharpReceiver returns what stands before the member in a C# call, if the file does not
+// tell its type. That may be the name of a class. StringAssert.AreEqual of the repository
+// and Assert.AreEqual of a library are then two calls, and only the first has a target.
+func csharpReceiver(e *graph.Edge) string {
+	switch path.Ext(e.FilePath) {
+	case ".cs", ".razor", ".cshtml":
+		return stringMeta(e.Meta, "receiver_name")
+	}
+	return ""
 }
 
 // reuseKey keeps the ordinary map key small enough to store inline. Most
@@ -843,7 +889,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.csharpReceiver} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}

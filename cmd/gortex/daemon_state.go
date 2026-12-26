@@ -454,6 +454,8 @@ type warmupTimings struct {
 	resolveErr        error // failed startup resolve: still queryable, but warmup_incomplete until a catch-up succeeds
 	masterFailed      bool  // the pre-enrichment (master) resolve failed: only a master + cross-repo rerun clears it
 	enrichErr         error // failed or partial semantic enrichment: reported as detail on enrichment_complete
+	derivedErr        error // links derived at startup were lost to a refused write: a later catch-up derives them again
+	derivedOnly       bool  // nothing but derivedErr failed: the catch-up need not resolve references again
 	prelude           time.Duration
 	prepareResolve    time.Duration
 	contractRehydrate time.Duration
@@ -1585,10 +1587,11 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		// Clear the outer batch flags first, then execute only the exact
 		// invalidation families carried by the reconciled files.
 		state.multiIndexer.ResetBatch()
-		report := state.multiIndexer.RunIncrementalDerivedPasses(ctx, deltaPlans)
+		report, err := state.multiIndexer.RunStartupDerivedPasses(ctx, deltaPlans)
+		timings.derivedErr = err
 		logger.Info("daemon: exact warm derived passes complete", zap.Any("report", report))
 	default:
-		state.multiIndexer.EndBatchContext(ctx)
+		timings.derivedErr = state.multiIndexer.EndBatchContext(ctx)
 	}
 	if ctx.Err() != nil {
 		return nil, timings
@@ -1626,6 +1629,12 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			resolveOK = timings.crossCatchupSucceeded(logger)
 		}
 		logger.Info("daemon: post-batch workspace eligibility change forced full cross-repo catch-up")
+	}
+	if timings.derivedErr != nil && ctx.Err() == nil {
+		timings.derivedOnly = timings.resolveErr == nil
+		timings.resolveErr = errors.Join(timings.resolveErr, timings.derivedErr)
+		resolveOK = false
+		logger.Warn("daemon: derived links of the startup are incomplete", zap.Error(timings.derivedErr))
 	}
 	timings.endBatch = time.Since(phaseStart)
 	logger.Info("daemon: warmup phase done",

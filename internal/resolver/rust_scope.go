@@ -108,7 +108,7 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		if mounts.collect(e) || !graph.IsUnresolvedTarget(e.To) {
 			continue
 		}
-		if !rustScopeEdgeCandidate(e) {
+		if !rustScopeEdgeCandidate(e) || graph.RestubConfined(e) {
 			continue
 		}
 		callCands = append(callCands, candEdge{edge: e})

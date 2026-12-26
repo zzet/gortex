@@ -15,6 +15,7 @@ import (
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/review"
 )
@@ -290,6 +291,165 @@ func shouldSkipGraphNode(n *graph.Node) bool {
 // --------------------------------------------------------------------
 // Hand-tuned encoders for the top-10 hot-path tools.
 // --------------------------------------------------------------------
+
+// listCheckoutsFamilyColumns is the family section's column order. The
+// branch trio rides beside the primary corpus because a caller opening this
+// tool usually wants to know which branch the family builds over and whether
+// the primary has drifted off the default one.
+var listCheckoutsFamilyColumns = []string{
+	"family_id", "common_dir", "state", "primary_epoch",
+	"primary_graph_id", "primary_repo_prefix", "primary_in_other_workspace",
+	"default_branch", "primary_branch", "primary_off_default_branch",
+	"checkouts", "graphs",
+}
+
+// listCheckoutsCheckoutColumns is the checkout section's column order. The
+// administrative columns — lock, prunable, the in-flight transition and the
+// last reconcile error — are what a caller asks this tool for when a working
+// copy misbehaves, so they ride with the identity columns instead of being
+// left to the JSON view.
+var listCheckoutsCheckoutColumns = []string{
+	"family_id", "checkout_id", "admin_name", "root_path", "git_dir",
+	"state", "desired_mode", "effective_mode", "head_ref", "head_commit",
+	"graph_id", "coordinator_live", "locked", "prunable", "transition",
+	"last_error",
+}
+
+// encodeListCheckouts emits the checkout overview as a GCX family section
+// followed by one row per registered checkout. Families keep their summary
+// fields in the first section so the payload's tool name matches the tool
+// that produced it.
+//
+// A sparse `fields` request narrows the family section's columns the way
+// applyFieldsFilter narrows JSON and TOON: the checkout section keeps all of
+// its columns when `fields` is empty or includes `checkouts`, and is omitted
+// otherwise.
+func encodeListCheckouts(overview indexer.FamiliesOverview, fields []string) ([]byte, error) {
+	var buf bytes.Buffer
+	checkoutCount := 0
+	for _, f := range overview.Families {
+		checkoutCount += len(f.Checkouts)
+	}
+
+	if familyCols := gcxSelectedColumns(listCheckoutsFamilyColumns, fields); len(familyCols) > 0 {
+		famEnc := newGCX(&buf, "list_checkouts", familyCols,
+			"count", fmt.Sprintf("%d", len(overview.Families)),
+		)
+		for _, f := range overview.Families {
+			values := map[string]any{
+				"family_id":                  f.FamilyID,
+				"common_dir":                 f.CommonDir,
+				"state":                      f.State,
+				"primary_epoch":              f.PrimaryEpoch,
+				"primary_graph_id":           f.PrimaryGraphID,
+				"primary_repo_prefix":        f.PrimaryRepoPrefix,
+				"primary_in_other_workspace": f.PrimaryInOtherWorkspace,
+				"default_branch":             f.DefaultBranch,
+				"primary_branch":             f.PrimaryBranch,
+				"primary_off_default_branch": f.PrimaryOffDefaultBranch,
+				"checkouts":                  len(f.Checkouts),
+				"graphs":                     len(f.Graphs),
+			}
+			if err := famEnc.WriteRow(gcxRowValues(familyCols, values)...); err != nil {
+				return nil, err
+			}
+		}
+		if err := famEnc.Close(); err != nil {
+			return nil, err
+		}
+	}
+
+	if gcxIncludesField(fields, "checkouts") {
+		checkoutCols := listCheckoutsCheckoutColumns
+		chkEnc := newGCX(&buf, "list_checkouts.checkouts", checkoutCols,
+			"count", fmt.Sprintf("%d", checkoutCount),
+		)
+		for _, f := range overview.Families {
+			for _, c := range f.Checkouts {
+				values := map[string]any{
+					"family_id":        f.FamilyID,
+					"checkout_id":      c.CheckoutID,
+					"admin_name":       c.AdminName,
+					"root_path":        c.RootPath,
+					"git_dir":          c.GitDir,
+					"state":            c.State,
+					"desired_mode":     c.DesiredMode,
+					"effective_mode":   c.EffectiveMode,
+					"head_ref":         c.HeadRef,
+					"head_commit":      c.HeadCommit,
+					"graph_id":         c.GraphID,
+					"coordinator_live": c.CoordinatorLive,
+					"locked":           c.Locked,
+					"prunable":         c.Prunable,
+					"transition":       c.Transition,
+					"last_error":       c.LastError,
+				}
+				if err := chkEnc.WriteRow(gcxRowValues(checkoutCols, values)...); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if err := chkEnc.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return buf.Bytes(), nil
+}
+
+// gcxIncludesField reports whether a sparse `fields` selector keeps a nested
+// section: an empty selector keeps every section, matching applyFieldsFilter.
+func gcxIncludesField(fields []string, target string) bool {
+	if len(fields) == 0 {
+		return true
+	}
+	hasNonEmpty := false
+	for _, f := range fields {
+		name := strings.TrimSpace(f)
+		if name == "" {
+			continue
+		}
+		hasNonEmpty = true
+		if name == target {
+			return true
+		}
+	}
+	return !hasNonEmpty
+}
+
+// gcxSelectedColumns narrows cols to the requested sparse fieldset. An
+// empty `fields` keeps every column, matching applyFieldsFilter's no-op
+// contract on the JSON and TOON paths.
+func gcxSelectedColumns(cols, fields []string) []string {
+	if len(fields) == 0 {
+		return cols
+	}
+	keep := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		if name := strings.TrimSpace(f); name != "" {
+			keep[name] = true
+		}
+	}
+	if len(keep) == 0 {
+		return cols
+	}
+	out := make([]string, 0, len(cols))
+	for _, col := range cols {
+		if keep[col] {
+			out = append(out, col)
+		}
+	}
+	return out
+}
+
+// gcxRowValues orders one row's values by its column list so a filtered
+// section stays aligned with its own header.
+func gcxRowValues(cols []string, values map[string]any) []any {
+	row := make([]any, 0, len(cols))
+	for _, col := range cols {
+		row = append(row, values[col])
+	}
+	return row
+}
 
 // encodeWinnowSymbols emits one row per ranked hit with per-axis score
 // contributions. The contributions column is a pipe-separated list of
@@ -882,11 +1042,11 @@ func encodeAnalyze(kind string, payload any) ([]byte, error) {
 	case "def_use":
 		items, _ := payload.([]defUseItem)
 		enc := newGCX(&buf, "analyze.def_use",
-			[]string{"symbol", "var", "use_line", "use_text", "def_lines"},
+			[]string{"symbol", "var", "use_line", "use_text", "def_lines", "error"},
 			"count", fmt.Sprintf("%d", len(items)),
 		)
 		for _, it := range items {
-			if err := enc.WriteRow(it.Symbol, it.Var, it.UseLine, it.UseText, it.DefLines); err != nil {
+			if err := enc.WriteRow(it.Symbol, it.Var, it.UseLine, it.UseText, it.DefLines, it.Error); err != nil {
 				return nil, err
 			}
 		}
@@ -3132,9 +3292,16 @@ func encodeReviewPack(result map[string]any, budget int) ([]byte, error) {
 		breaking = ci.Breaking
 	}
 	checks := extractReviewChecks(result)
+	meta := reviewReceiptMeta(reviewChecksMetaKV(checks), result)
+	pack, _ := result["pack"].(*review.ReviewPack)
+	if pack != nil {
+		meta = append(meta, "pack_truncated", strconv.FormatBool(pack.Truncated), "pack_token_budget", strconv.Itoa(pack.Budget),
+			"pack_changed", strconv.Itoa(len(pack.Changed)), "pack_callers", strconv.Itoa(len(pack.Callers)),
+			"pack_outline", strconv.Itoa(len(pack.Outline)), "truncated_by_budget", "false")
+	}
 	sumEnc := newGCX(&buf, "review_pack.summary",
 		[]string{"verdict", "findings", "depth", "guard_violations", "contract_breaking", "verification_command", "summary"},
-		reviewReceiptMeta(reviewChecksMetaKV(checks), result)...,
+		meta...,
 	)
 	if err := sumEnc.WriteRow(verdict, total, depth, len(guards), breaking, verCmd, summary); err != nil {
 		return nil, err
@@ -3203,7 +3370,9 @@ func encodeReviewPack(result map[string]any, budget int) ([]byte, error) {
 	if err := writeReviewRiskEvidence(&buf, "review_pack", result, budget); err != nil {
 		return nil, err
 	}
-
+	if pack != nil {
+		return appendReviewPackGCX(&buf, pack, budget)
+	}
 	return buf.Bytes(), nil
 }
 

@@ -288,6 +288,7 @@ func (dw *DeltaWriter) edgeClaimRestated(id string, inFinal func(string) bool, i
 // an identity that no pass of a save re-derives or re-decides when the
 // identity's file is re-derived and the identity survives: a method's
 // member_of its receiver type (derived from the method's own declaration), a
+// partial type's defines edge from another file declaring a part of it, a
 // test's tests edge into the function it exercises, a goroutine launch's
 // spawns into the launched function, and a JSX parent's renders_child into
 // the child component (each derived from the source's own file and bound by
@@ -297,7 +298,7 @@ func (dw *DeltaWriter) edgeClaimRestated(id string, inFinal func(string) bool, i
 // the delta's clone carry decides and re-states.
 func EdgeKeptByOtherFile(k EdgeKind) bool {
 	switch k {
-	case EdgeMemberOf, EdgeTests, EdgeSpawns, EdgeRendersChild:
+	case EdgeMemberOf, EdgeDefines, EdgeTests, EdgeSpawns, EdgeRendersChild:
 		return true
 	}
 	return false
