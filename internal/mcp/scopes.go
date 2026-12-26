@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/persistence"
 	"github.com/zzet/gortex/internal/platform"
 )
@@ -36,6 +38,8 @@ type scopeStore struct {
 	mu      sync.Mutex
 	sidecar *persistence.SidecarStore
 	byName  map[string]SavedScope
+	openErr error
+	logger  *zap.Logger
 }
 
 // scopesFilePath returns the legacy on-disk location of the saved-scope
@@ -54,20 +58,33 @@ func scopesFilePath() string {
 // legacy scopes.json path. Any scopes.json present is imported once,
 // then the in-memory map is hydrated from the sidecar. A nil sidecar
 // (open failure) yields an in-memory-only store.
-func newScopeStore(legacyPath string) *scopeStore {
+func newScopeStore(legacyPath string, loggers ...*zap.Logger) *scopeStore {
 	sidecarPath := persistence.DefaultSidecarPath(filepath.Dir(legacyPath))
-	sidecar, _ := persistence.OpenSidecar(sidecarPath)
-	return newScopeStoreFromSidecar(sidecar, legacyPath)
+	sidecar, err := persistence.OpenSidecar(sidecarPath)
+	st := newScopeStoreFromSidecar(sidecar, legacyPath, loggers...)
+	st.openErr = err
+	if err != nil {
+		st.warn("open scope store sidecar failed", zap.String("path", sidecarPath), zap.Error(err))
+	}
+	return st
 }
 
 // newScopeStoreFromSidecar builds a scope store bound to an already-open
 // sidecar, importing legacyPath/scopes.json once. Used by the daemon
 // path where the sidecar is opened once and shared.
-func newScopeStoreFromSidecar(sidecar *persistence.SidecarStore, legacyPath string) *scopeStore {
+func newScopeStoreFromSidecar(sidecar *persistence.SidecarStore, legacyPath string, loggers ...*zap.Logger) *scopeStore {
 	st := &scopeStore{sidecar: sidecar, byName: map[string]SavedScope{}}
+	if len(loggers) > 0 {
+		st.logger = loggers[0]
+	}
 	if sidecar != nil {
-		_ = sidecar.MigrateLegacyScopes(legacyPath)
-		if rows, err := sidecar.LoadScopes(); err == nil {
+		if err := sidecar.MigrateLegacyScopes(legacyPath); err != nil {
+			st.warn("migrate legacy scopes failed", zap.Error(err))
+		}
+		rows, err := sidecar.LoadScopes()
+		if err != nil {
+			st.warn("load saved scopes failed", zap.Error(err))
+		} else {
 			for _, r := range rows {
 				if r.Name != "" {
 					st.byName[r.Name] = SavedScope{Name: r.Name, Description: r.Description, Repos: r.Repos, Paths: r.Paths}
@@ -76,6 +93,12 @@ func newScopeStoreFromSidecar(sidecar *persistence.SidecarStore, legacyPath stri
 		}
 	}
 	return st
+}
+
+func (st *scopeStore) warn(msg string, fields ...zap.Field) {
+	if st.logger != nil {
+		st.logger.Warn(msg, fields...)
+	}
 }
 
 func (st *scopeStore) get(name string) (SavedScope, bool) {
@@ -99,13 +122,18 @@ func (st *scopeStore) list() []SavedScope {
 func (st *scopeStore) put(sc SavedScope) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.byName[sc.Name] = sc
-	if st.sidecar == nil {
-		return nil
+	if st.openErr != nil {
+		return st.openErr
 	}
-	return st.sidecar.UpsertScope(persistence.ScopeRow{
-		Name: sc.Name, Description: sc.Description, Repos: sc.Repos, Paths: sc.Paths,
-	})
+	if st.sidecar != nil {
+		if err := st.sidecar.UpsertScope(persistence.ScopeRow{
+			Name: sc.Name, Description: sc.Description, Repos: sc.Repos, Paths: sc.Paths,
+		}); err != nil {
+			return err
+		}
+	}
+	st.byName[sc.Name] = sc
+	return nil
 }
 
 func (st *scopeStore) remove(name string) (bool, error) {
@@ -114,17 +142,22 @@ func (st *scopeStore) remove(name string) (bool, error) {
 	if _, ok := st.byName[name]; !ok {
 		return false, nil
 	}
-	delete(st.byName, name)
-	if st.sidecar == nil {
-		return true, nil
+	if st.openErr != nil {
+		return false, st.openErr
 	}
-	return true, st.sidecar.DeleteScope(name)
+	if st.sidecar != nil {
+		if err := st.sidecar.DeleteScope(name); err != nil {
+			return false, err
+		}
+	}
+	delete(st.byName, name)
+	return true, nil
 }
 
 // scopeStoreOrInit lazily constructs the per-server saved-scope store.
 func (s *Server) scopeStoreOrInit() *scopeStore {
 	s.scopesOnce.Do(func() {
-		s.scopes = newScopeStore(scopesFilePath())
+		s.scopes = newScopeStore(scopesFilePath(), s.logger)
 	})
 	return s.scopes
 }

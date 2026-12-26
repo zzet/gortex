@@ -11,6 +11,8 @@ import (
 	"time"
 	"unicode"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/persistence"
@@ -35,6 +37,8 @@ type notesManager struct {
 	store   persistence.NoteStore
 	sidecar *persistence.SidecarStore
 	repoKey string
+	openErr error
+	logger  *zap.Logger
 }
 
 // newNotesManager constructs a manager, lazily loading any existing
@@ -42,30 +46,54 @@ type notesManager struct {
 // manager. The sidecar lives at <cacheDir>/sidecar.sqlite; any legacy
 // notes.gob.gz under the per-repo cache subdir is imported once, then
 // renamed to *.bak.
-func newNotesManager(cacheDir, repoPath string) *notesManager {
+func newNotesManager(cacheDir, repoPath string, loggers ...*zap.Logger) *notesManager {
+	nm := &notesManager{}
+	if len(loggers) > 0 {
+		nm.logger = loggers[0]
+	}
 	if cacheDir == "" || repoPath == "" {
-		return &notesManager{}
+		return nm
 	}
-	sidecar, err := persistence.OpenSidecar(persistence.DefaultSidecarPath(cacheDir))
+	sidecarPath := persistence.DefaultSidecarPath(cacheDir)
+	sidecar, err := persistence.OpenSidecar(sidecarPath)
 	if err != nil || sidecar == nil {
-		return &notesManager{}
+		if err == nil {
+			err = fmt.Errorf("notes sidecar unavailable at %s", sidecarPath)
+		}
+		nm.openErr = err
+		nm.warn("open notes sidecar failed", zap.String("path", sidecarPath), zap.Error(err))
+		return nm
 	}
-	return newNotesManagerFromSidecar(sidecar, persistence.RepoCacheKey(repoPath), persistence.NotesDir(cacheDir, repoPath))
+	return newNotesManagerFromSidecar(sidecar, persistence.RepoCacheKey(repoPath), persistence.NotesDir(cacheDir, repoPath), nm.logger)
 }
 
 // newNotesManagerFromSidecar builds a notes manager bound to an
 // already-open sidecar + repo key, importing legacyDir/notes.gob.gz
 // once. Used by the daemon path where the sidecar is opened once and
 // shared across managers.
-func newNotesManagerFromSidecar(sidecar *persistence.SidecarStore, repoKey, legacyDir string) *notesManager {
+func newNotesManagerFromSidecar(sidecar *persistence.SidecarStore, repoKey, legacyDir string, loggers ...*zap.Logger) *notesManager {
 	nm := &notesManager{sidecar: sidecar, repoKey: repoKey}
+	if len(loggers) > 0 {
+		nm.logger = loggers[0]
+	}
 	if sidecar != nil {
-		_ = sidecar.MigrateLegacyNotes(repoKey, legacyDir)
-		if rows, err := sidecar.LoadNotesRows(repoKey); err == nil {
+		if err := sidecar.MigrateLegacyNotes(repoKey, legacyDir); err != nil {
+			nm.warn("migrate legacy notes failed", zap.Error(err))
+		}
+		rows, err := sidecar.LoadNotesRows(repoKey)
+		if err != nil {
+			nm.warn("load notes failed", zap.Error(err))
+		} else {
 			nm.store.Entries = rows
 		}
 	}
 	return nm
+}
+
+func (nm *notesManager) warn(msg string, fields ...zap.Field) {
+	if nm.logger != nil {
+		nm.logger.Warn(msg, fields...)
+	}
 }
 
 // NoteQueryFilter constrains a Query call. Zero-value fields disable
@@ -109,10 +137,10 @@ func (nm *notesManager) Save(entry persistence.NoteEntry) (string, error) {
 	entry.AutoLinks = dedupeStrings(entry.AutoLinks)
 	entry.Tags = dedupeStrings(normaliseTags(entry.Tags))
 
-	nm.store.Entries = append(nm.store.Entries, entry)
 	if err := nm.persistLocked(entry); err != nil {
 		return entry.ID, err
 	}
+	nm.store.Entries = append(nm.store.Entries, entry)
 	nm.trimLocked()
 	return entry.ID, nil
 }
@@ -142,10 +170,10 @@ func (nm *notesManager) Update(id string, body *string, tags []string, pinned *b
 		e.AutoLinks = dedupeStrings(append(append([]string{}, e.AutoLinks...), addLinks...))
 	}
 	e.UpdatedAt = time.Now().UTC()
-	nm.store.Entries[idx] = e
 	if err := nm.persistLocked(e); err != nil {
 		return e, err
 	}
+	nm.store.Entries[idx] = e
 	return e, nil
 }
 
@@ -159,11 +187,16 @@ func (nm *notesManager) Delete(id string) error {
 	if idx < 0 {
 		return nil
 	}
-	nm.store.Entries = append(nm.store.Entries[:idx], nm.store.Entries[idx+1:]...)
-	if nm.sidecar == nil {
-		return nil
+	if nm.openErr != nil {
+		return nm.openErr
 	}
-	return nm.sidecar.DeleteNote(nm.repoKey, id)
+	if nm.sidecar != nil {
+		if err := nm.sidecar.DeleteNote(nm.repoKey, id); err != nil {
+			return err
+		}
+	}
+	nm.store.Entries = append(nm.store.Entries[:idx], nm.store.Entries[idx+1:]...)
+	return nil
 }
 
 // Get returns a single note by ID, or (zero, false) when not found.
@@ -268,6 +301,9 @@ func (nm *notesManager) findLocked(id string) int {
 // persistLocked writes a single note row to the sidecar. No-op for an
 // in-memory-only manager. Callers hold nm.mu.
 func (nm *notesManager) persistLocked(e persistence.NoteEntry) error {
+	if nm.openErr != nil {
+		return nm.openErr
+	}
 	if nm.sidecar == nil {
 		return nil
 	}
@@ -282,9 +318,12 @@ func (nm *notesManager) trimLocked() {
 		return
 	}
 	if err := nm.sidecar.TrimNotes(nm.repoKey, maxNotesCap); err != nil {
+		nm.warn("trim notes failed", zap.Error(err))
 		return
 	}
-	if rows, err := nm.sidecar.LoadNotesRows(nm.repoKey); err == nil {
+	if rows, err := nm.sidecar.LoadNotesRows(nm.repoKey); err != nil {
+		nm.warn("reload notes after trim failed", zap.Error(err))
+	} else {
 		nm.store.Entries = rows
 	}
 }

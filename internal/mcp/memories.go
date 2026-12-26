@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/persistence"
 )
@@ -35,6 +37,8 @@ type memoryManager struct {
 	store   persistence.MemoryStore
 	sidecar *persistence.SidecarStore
 	repoKey string
+	openErr error
+	logger  *zap.Logger
 }
 
 // newMemoryManager constructs a manager, lazily loading any existing
@@ -42,30 +46,54 @@ type memoryManager struct {
 // manager. The sidecar lives at <cacheDir>/sidecar.sqlite; any legacy
 // memories.gob.gz under the per-repo cache subdir is imported once,
 // then renamed to *.bak.
-func newMemoryManager(cacheDir, repoPath string) *memoryManager {
+func newMemoryManager(cacheDir, repoPath string, loggers ...*zap.Logger) *memoryManager {
+	mm := &memoryManager{}
+	if len(loggers) > 0 {
+		mm.logger = loggers[0]
+	}
 	if cacheDir == "" || repoPath == "" {
-		return &memoryManager{}
+		return mm
 	}
-	sidecar, err := persistence.OpenSidecar(persistence.DefaultSidecarPath(cacheDir))
+	sidecarPath := persistence.DefaultSidecarPath(cacheDir)
+	sidecar, err := persistence.OpenSidecar(sidecarPath)
 	if err != nil || sidecar == nil {
-		return &memoryManager{}
+		if err == nil {
+			err = fmt.Errorf("memories sidecar unavailable at %s", sidecarPath)
+		}
+		mm.openErr = err
+		mm.warn("open memories sidecar failed", zap.String("path", sidecarPath), zap.Error(err))
+		return mm
 	}
-	return newMemoryManagerFromSidecar(sidecar, persistence.RepoCacheKey(repoPath), persistence.MemoriesDir(cacheDir, repoPath))
+	return newMemoryManagerFromSidecar(sidecar, persistence.RepoCacheKey(repoPath), persistence.MemoriesDir(cacheDir, repoPath), mm.logger)
 }
 
 // newMemoryManagerFromSidecar builds a memory manager bound to an
 // already-open sidecar + repo key, importing legacyDir/memories.gob.gz
 // once. Used by the daemon path where the sidecar is opened once and
 // shared across managers.
-func newMemoryManagerFromSidecar(sidecar *persistence.SidecarStore, repoKey, legacyDir string) *memoryManager {
+func newMemoryManagerFromSidecar(sidecar *persistence.SidecarStore, repoKey, legacyDir string, loggers ...*zap.Logger) *memoryManager {
 	mm := &memoryManager{sidecar: sidecar, repoKey: repoKey}
+	if len(loggers) > 0 {
+		mm.logger = loggers[0]
+	}
 	if sidecar != nil {
-		_ = sidecar.MigrateLegacyMemories(repoKey, legacyDir)
-		if rows, err := sidecar.LoadMemoriesRows(repoKey); err == nil {
+		if err := sidecar.MigrateLegacyMemories(repoKey, legacyDir); err != nil {
+			mm.warn("migrate legacy memories failed", zap.Error(err))
+		}
+		rows, err := sidecar.LoadMemoriesRows(repoKey)
+		if err != nil {
+			mm.warn("load memories failed", zap.Error(err))
+		} else {
 			mm.store.Entries = rows
 		}
 	}
 	return mm
+}
+
+func (mm *memoryManager) warn(msg string, fields ...zap.Field) {
+	if mm.logger != nil {
+		mm.logger.Warn(msg, fields...)
+	}
 }
 
 // allEntries returns a snapshot copy of every stored memory entry, for callers
@@ -169,10 +197,10 @@ func (mm *memoryManager) Save(entry persistence.MemoryEntry) (string, error) {
 		entry.Source = "manual"
 	}
 
-	mm.store.Entries = append(mm.store.Entries, entry)
 	if err := mm.persistLocked(entry); err != nil {
 		return entry.ID, err
 	}
+	mm.store.Entries = append(mm.store.Entries, entry)
 	mm.trimLocked()
 	return entry.ID, nil
 }
@@ -231,10 +259,10 @@ func (mm *memoryManager) Update(id string, patch MemoryPatch) (persistence.Memor
 		e.AutoLinks = dedupeStrings(append(append([]string{}, e.AutoLinks...), patch.AddLinks...))
 	}
 	e.UpdatedAt = time.Now().UTC()
-	mm.store.Entries[idx] = e
 	if err := mm.persistLocked(e); err != nil {
 		return e, err
 	}
+	mm.store.Entries[idx] = e
 	return e, nil
 }
 
@@ -247,11 +275,16 @@ func (mm *memoryManager) Delete(id string) error {
 	if idx < 0 {
 		return nil
 	}
-	mm.store.Entries = append(mm.store.Entries[:idx], mm.store.Entries[idx+1:]...)
-	if mm.sidecar == nil {
-		return nil
+	if mm.openErr != nil {
+		return mm.openErr
 	}
-	return mm.sidecar.DeleteMemory(mm.repoKey, id)
+	if mm.sidecar != nil {
+		if err := mm.sidecar.DeleteMemory(mm.repoKey, id); err != nil {
+			return err
+		}
+	}
+	mm.store.Entries = append(mm.store.Entries[:idx], mm.store.Entries[idx+1:]...)
+	return nil
 }
 
 // Get returns a single memory by ID, or (zero, false) when not found.
@@ -386,6 +419,9 @@ func (mm *memoryManager) findLocked(id string) int {
 // persistLocked writes a single memory row to the sidecar. No-op for
 // an in-memory-only manager. Callers hold mm.mu.
 func (mm *memoryManager) persistLocked(e persistence.MemoryEntry) error {
+	if mm.openErr != nil {
+		return mm.openErr
+	}
 	if mm.sidecar == nil {
 		return nil
 	}
@@ -400,9 +436,12 @@ func (mm *memoryManager) trimLocked() {
 		return
 	}
 	if err := mm.sidecar.TrimMemories(mm.repoKey, maxMemoriesCap); err != nil {
+		mm.warn("trim memories failed", zap.Error(err))
 		return
 	}
-	if rows, err := mm.sidecar.LoadMemoriesRows(mm.repoKey); err == nil {
+	if rows, err := mm.sidecar.LoadMemoriesRows(mm.repoKey); err != nil {
+		mm.warn("reload memories after trim failed", zap.Error(err))
+	} else {
 		mm.store.Entries = rows
 	}
 }
