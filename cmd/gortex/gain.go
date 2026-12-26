@@ -88,16 +88,18 @@ func runGain(cmd *cobra.Command, _ []string) error {
 			autoFound = true
 		}
 	}
-	var tmpBench string
 	if benchPath == "" {
-		f, err := os.CreateTemp("", "gortex-gain-*.json")
+		// `bench tokens --out-dir DIR` always writes a file named
+		// tokens.json. Hand it a private directory so that fixed name
+		// cannot collide with — and overwrite — an unrelated tokens.json
+		// another program left in the shared temp dir.
+		tmpDir, err := os.MkdirTemp("", "gortex-gain-*")
 		if err != nil {
 			return err
 		}
-		tmpBench = f.Name()
-		_ = f.Close()
-		defer func() { _ = os.Remove(tmpBench) }()
-		if err := runBenchTokensInto(tmpBench); err != nil {
+		defer func() { _ = os.RemoveAll(tmpDir) }()
+		tmpBench := filepath.Join(tmpDir, "tokens.json")
+		if err := gainBenchTokensRun(tmpBench); err != nil {
 			return fmt.Errorf("running bench tokens: %w", err)
 		}
 		benchPath = tmpBench
@@ -208,6 +210,11 @@ func findLatestBenchTokens() (string, bool) {
 	}
 	return best.path, true
 }
+
+// gainBenchTokensRun is the bench-subprocess seam: indirected through a
+// package var so tests can drive the temp-artifact path without re-execing
+// gortex itself.
+var gainBenchTokensRun = runBenchTokensInto
 
 // runBenchTokensInto invokes `gortex bench tokens --out-dir <tmp>
 // --format markdown` so we get the JSON sidecar (the bench command
