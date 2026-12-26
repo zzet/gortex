@@ -1569,7 +1569,7 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 	var fields map[string]any
 	if json.Unmarshal([]byte(body), &fields) == nil && fields != nil {
 		rider, labelled := fields["freshness"].(map[string]any)
-		if !labelled {
+		if !labelled && !reviewPackWithTiers(req) {
 			return res
 		}
 		// Step 1a: shed bulky optional pending_files before sacrificing any result rows.
@@ -1671,6 +1671,9 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 				}
 			}
 		}
+		if reviewPackWithTiers(req) && fields["pack"] != nil {
+			return fitReviewPackJSON(ctx, req, res, fields, budget)
+		}
 		// Never generically discard committed v:2 search_symbols rows; diff_context trims
 		// trailing symbols cleanly with an adjusted cursor before falling back.
 		if isCommittedSymbolPage(req, fields) {
@@ -1725,7 +1728,12 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 		return responseBudgetError(len(body), budget)
 	}
 	if strings.HasPrefix(body, wire.Tag) {
-		trimmed := trimGCXSections([]byte(body), budget, true)
+		var trimmed []byte
+		if reviewPackWithTiers(req) {
+			trimmed = trimReviewPackGCX([]byte(body), budget)
+		} else {
+			trimmed = trimGCXSections([]byte(body), budget, true)
+		}
 		if len(trimmed) <= budget {
 			return rebuildTextResult(res, string(trimmed))
 		}
