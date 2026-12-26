@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -180,6 +181,38 @@ func TestWatcherExcludePolicyChangeDuringBurst(t *testing.T) {
 		synctest.Wait()
 		require.Len(t, reconciles, 1, "an unchanged policy does not reconcile again")
 		require.Equal(t, 4, checked(), "a quiet tree is not checked")
+	})
+}
+
+// Stop cancels the scheduled policy check instead of waiting for it, and
+// nothing reads the policy after Stop returned.
+func TestWatcherStopCancelsExcludePolicyCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		policy := []string{"gen/"}
+		var checks atomic.Int64
+		w := &Watcher{
+			indexer: &Indexer{rootPath: root},
+			currentExcludePatterns: func() []string {
+				checks.Add(1)
+				return policy
+			},
+			currentIncludePatterns: func() []string { return nil },
+			degradedNoFsnotify:     true,
+			done:                   make(chan struct{}),
+		}
+		w.excludePolicyPatterns = policy
+		w.excludePolicyMatcher = excludes.New(policy)
+		filter := &watcherExcludeFilter{w: w}
+		filter.ShouldInclude(filepath.Join(root, "a.go"))
+
+		start := time.Now()
+		require.NoError(t, w.Stop())
+		require.Zero(t, time.Since(start), "Stop must not wait for the reuse window")
+		filter.ShouldInclude(filepath.Join(root, "a.go")) // The backend's last event.
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		require.EqualValues(t, 1, checks.Load())
 	})
 }
 

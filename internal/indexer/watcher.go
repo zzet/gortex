@@ -217,7 +217,8 @@ type Watcher struct {
 	excludePolicyMu            sync.Mutex
 	excludePolicyPatterns      []string
 	excludePolicyMatcher       *excludes.Matcher
-	excludePolicyReused        bool // the backend filter reuses the matcher; a check is scheduled
+	excludePolicyReused        bool        // the backend filter reuses the matcher; a check is scheduled
+	excludePolicyCheck         *time.Timer // that check; guarded by mu, holds one asyncWork token
 	events                     chan GraphChangeEvent
 	history                    []GraphChangeEvent
 	historyMu                  sync.Mutex
@@ -2143,16 +2144,20 @@ func (w *Watcher) matchingInitialReplayReceipts(
 
 // Stop halts the watcher and cleans up resources.
 func (w *Watcher) Stop() error {
-	// Close global admission first. Every point timer and auxiliary reconcile
-	// drainer takes an asyncWork token while holding this same gate, so no Add
-	// can race the Wait below. A timer whose Stop succeeds hands its token back
-	// here; a callback that is already runnable retains ownership until return.
+	// Close global admission first. Every point timer, exclude-policy check
+	// and auxiliary reconcile drainer takes an asyncWork token while holding
+	// this same gate, so no Add can race the Wait below. A timer whose Stop
+	// succeeds hands its token back here; a callback that is already runnable
+	// retains ownership until return.
 	w.mu.Lock()
 	w.stopping = true
 	for _, timer := range w.pending {
 		if timer.Stop() {
 			w.asyncWork.Done()
 		}
+	}
+	if w.excludePolicyCheck != nil && w.excludePolicyCheck.Stop() {
+		w.asyncWork.Done()
 	}
 	w.pending = make(map[string]*time.Timer)
 	w.pendingGeneration = make(map[string]uint64)
@@ -5185,7 +5190,12 @@ func (w *Watcher) recentExcludeMatcher() *excludes.Matcher {
 	w.excludePolicyReused = true
 	w.excludePolicyMu.Unlock()
 	if schedule {
-		time.AfterFunc(excludePolicyReuse, w.recheckExcludePolicy)
+		w.mu.Lock()
+		if !w.stopping {
+			w.asyncWork.Add(1)
+			w.excludePolicyCheck = time.AfterFunc(excludePolicyReuse, w.recheckExcludePolicy)
+		}
+		w.mu.Unlock()
 	}
 	return m
 }
@@ -5193,12 +5203,11 @@ func (w *Watcher) recentExcludeMatcher() *excludes.Matcher {
 // recheckExcludePolicy ends a reuse window. It ends the window before the
 // check, so an event that reused the old result is always checked after.
 func (w *Watcher) recheckExcludePolicy() {
+	defer w.asyncWork.Done()
 	w.excludePolicyMu.Lock()
 	w.excludePolicyReused = false
 	w.excludePolicyMu.Unlock()
-	if !w.isStopping() {
-		w.currentExcludeMatcher()
-	}
+	w.currentExcludeMatcher()
 }
 
 // currentExcludeMatcher refreshes only when ConfigManager's immutable merged
