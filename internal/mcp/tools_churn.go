@@ -54,7 +54,7 @@ func (s *Server) handleGetChurnRate(ctx context.Context, req mcp.CallToolRequest
 	pathPrefix := strings.TrimSpace(req.GetString("path_prefix", ""))
 	minCommits := max(req.GetInt("min_commits", 1), 0)
 	limit := max(req.GetInt("limit", 100), 1)
-	sortBy := strings.TrimSpace(req.GetString("sort_by", "churn_rate"))
+	sortBy := defaultIfEmpty(strings.TrimSpace(req.GetString("sort_by", "")), "churn_rate")
 	switch sortBy {
 	case "churn_rate", "commit_count", "age_days":
 	default:

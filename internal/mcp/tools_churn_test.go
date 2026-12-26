@@ -106,6 +106,12 @@ func TestChurnRate_UnknownSortByErrors(t *testing.T) {
 	assert.Contains(t, body, "age_days")
 }
 
+func TestChurnRate_EmptySortByUsesDefault(t *testing.T) {
+	s := seedChurnGraph(t)
+	out := callChurnHandler(t, s, map[string]any{"sort_by": ""})
+	assert.Equal(t, "churn_rate", out["sort_by"])
+}
+
 func TestChurnRate_SortByCommitCount(t *testing.T) {
 	s := seedChurnGraph(t)
 	out := callChurnHandler(t, s, map[string]any{"sort_by": "commit_count"})

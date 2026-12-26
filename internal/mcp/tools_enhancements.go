@@ -1143,6 +1143,8 @@ func stringArg(args map[string]any, key string) string {
 	return ""
 }
 
+// floatArgValue returns args[key] as a float64; ok is false when the key is
+// missing, null or not a numeric type.
 func floatArgValue(args map[string]any, key string) (float64, bool) {
 	v, ok := args[key]
 	if !ok || v == nil {

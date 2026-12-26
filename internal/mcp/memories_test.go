@@ -395,7 +395,9 @@ func TestHandleStoreMemory_UpdateConfidenceZero(t *testing.T) {
 		"symbol_ids": "pkg/foo.go::Bar",
 		"confidence": 0.0,
 	})
-	createdZeroID := unmarshalMemResult(t, createdZeroRes)["id"].(string)
+	createdZeroWire := unmarshalMemResult(t, createdZeroRes)
+	assert.Equal(t, float64(0), createdZeroWire["confidence"], "a stored 0 must appear in the output")
+	createdZeroID := createdZeroWire["id"].(string)
 	createdZero, ok := s.memories.Get(createdZeroID)
 	require.True(t, ok)
 	assert.Equal(t, float32(0), createdZero.Confidence, "explicit confidence:0 on create must be preserved")
@@ -416,12 +418,16 @@ func TestHandleStoreMemory_UpdateConfidenceZero(t *testing.T) {
 	for _, m := range mems {
 		row := m.(map[string]any)
 		scores[row["id"].(string)] = row["score"].(float64)
+		assert.Contains(t, row, "confidence", "surfaced rows must always carry confidence")
 	}
+	require.Contains(t, scores, id)
+	require.Contains(t, scores, createdZeroID)
+	require.Contains(t, scores, trustedID)
 	assert.Equal(t, float64(0), scores[id], "confidence:0 after update must score 0 when surfaced")
 	assert.Equal(t, float64(0), scores[createdZeroID], "confidence:0 on create must score 0 when surfaced")
 	assert.Greater(t, scores[trustedID], scores[id], "trusted memory must outrank confidence:0 memory")
 
-	for _, bad := range []float64{-0.1, 1.5} {
+	for _, bad := range []any{-0.1, 1.5, nil, "high"} {
 		req := mcp.CallToolRequest{}
 		req.Params.Arguments = map[string]any{"body": "bad", "confidence": bad}
 		errRes, err := s.handleStoreMemory(context.Background(), req)

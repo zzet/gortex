@@ -135,10 +135,23 @@ type memoryOrigin struct {
 // mistaken for a memory from before origins were recorded.
 const memoryOriginUnbound = "(unbound session)"
 
+type memorySaveOptions struct{ keepConfidence bool }
+
+type memorySaveOption func(*memorySaveOptions)
+
+// keepConfidence makes Save store entry.Confidence as given, including 0.
+func keepConfidence(o *memorySaveOptions) { o.keepConfidence = true }
+
 // Save persists a new entry, returning the generated ID. Defaults
 // for missing fields: Confidence=1.0, Importance=3, Kind="reference",
-// Source="manual".
-func (mm *memoryManager) Save(entry persistence.MemoryEntry) (string, error) {
+// Source="manual". Pass keepConfidence when entry.Confidence was chosen
+// deliberately, so that 0 is stored as 0 rather than defaulted.
+func (mm *memoryManager) Save(entry persistence.MemoryEntry, opts ...memorySaveOption) (string, error) {
+	var o memorySaveOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+
 	mm.mu.Lock()
 	defer mm.mu.Unlock()
 
@@ -156,7 +169,7 @@ func (mm *memoryManager) Save(entry persistence.MemoryEntry) (string, error) {
 	entry.FilePaths = dedupeStrings(entry.FilePaths)
 	entry.Tags = dedupeStrings(normaliseTags(entry.Tags))
 
-	if entry.Confidence == 0 {
+	if entry.Confidence == 0 && !o.keepConfidence {
 		entry.Confidence = 1.0
 	}
 	if entry.Importance == 0 {
@@ -464,7 +477,7 @@ type surfaceHit struct {
 	SymbolIDs    []string  `json:"symbol_ids,omitempty"`
 	FilePaths    []string  `json:"file_paths,omitempty"`
 	Importance   int       `json:"importance,omitempty"`
-	Confidence   float32   `json:"confidence,omitempty"`
+	Confidence   float32   `json:"confidence"`
 	Pinned       bool      `json:"pinned,omitempty"`
 	Score        float32   `json:"score"`
 	UpdatedAt    time.Time `json:"updated_at"`
