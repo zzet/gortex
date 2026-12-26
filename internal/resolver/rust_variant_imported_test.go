@@ -51,6 +51,7 @@ pub mod named_over_glob;
 pub mod competing;
 pub mod ambiguous_named;
 pub mod deceptive;
+pub mod absolute_alias;
 pub use error::Failure;
 mod inline_checks {
     use super::error::Failure::Sold;
@@ -59,6 +60,7 @@ mod inline_checks {
 		"demo/src/error.rs": `pub enum Failure { TooOld { required: &'static str }, Sold(u8), Gone }
 pub enum Hidden { Sealed(u8) }`,
 		"demo/src/other.rs": `pub enum Other { Sold(u8), Gone }
+pub enum Payload { Present { x: u8 }, Ping(u8) }
 pub fn Sold(_: u8) {}`,
 		"demo/src/use_local.rs": `use crate::error::Failure::TooOld;
 use crate::error::Failure::Sold as Shipped;
@@ -90,6 +92,10 @@ fn ambiguous_named() { let _ = Sold(1); }`,
 		"demo/src/deceptive.rs": `use crate::error::Failure::*;
 use crate::other::Sold;
 fn deceptive_named() { let _ = Sold(1); }`,
+		"demo/src/absolute_alias.rs": `use ::other::Payload as Ext;
+fn absolute_alias_struct() { let _ = Ext::Present { x: 1 }; }
+fn absolute_alias_tuple() { let _ = Ext::Ping(1); }
+fn absolute_qualified_tuple() { let _ = ::other::Payload::Ping(1); }`,
 	})
 	addRustPackage(t, g, "demo", "demo")
 	New(g).ResolveAll()
@@ -129,6 +135,15 @@ fn deceptive_named() { let _ = Sold(1); }`,
 		fn := requireRustNode(t, g, tc.name, tc.file, graph.KindFunction)
 		requireNoReferenceTo(t, g, fn.ID, errorFile+"::Failure.Sold")
 		requireNoReferenceTo(t, g, fn.ID, otherFile+"::Other.Sold")
+	}
+	// An absolute import names the extern prelude, not the same-crate
+	// module of the same name: neither the alias nor the qualified
+	// spelling may claim the sibling module's variant.
+	for _, name := range []string{"absolute_alias_struct", "absolute_alias_tuple", "absolute_qualified_tuple"} {
+		fn := requireRustNode(t, g, name, "demo/src/absolute_alias.rs", graph.KindFunction)
+		requireNoReferenceTo(t, g, fn.ID, otherFile+"::Payload.Present")
+		requireNoReferenceTo(t, g, fn.ID, otherFile+"::Payload.Present.x")
+		requireNoReferenceTo(t, g, fn.ID, otherFile+"::Payload.Ping")
 	}
 	namedWins := requireRustNode(t, g, "named_wins", "demo/src/named_over_glob.rs", graph.KindFunction)
 	requireNoReferenceTo(t, g, namedWins.ID, errorFile+"::Failure.Sold")

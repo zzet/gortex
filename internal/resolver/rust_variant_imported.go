@@ -286,6 +286,16 @@ func (r *rustVariantImported) enumOwner(caller *graph.Node, enumPath string, abs
 	}
 	enumName := segs[len(segs)-1]
 	rest := segs[:len(segs)-1]
+	if absolute {
+		// A leading :: path names the extern prelude, never a module
+		// of the caller's own crate: a same-named local module or
+		// relative path must not claim it.
+		switch segs[0] {
+		case "crate", "self", "super", "std", "core", "alloc":
+			return nil
+		}
+		return r.externOwner(caller, segs)
+	}
 	crateRoot := rustVariantCallerCrate(caller.FilePath)
 	origRoot, _ := rustTraitCrateAndModule(caller.FilePath)
 	if rustNamedTypeInBinary(origRoot, caller.FilePath) {
