@@ -88,6 +88,7 @@ type proposalCache struct {
 type proposalImports struct {
 	paths map[string]string
 	glob  bool
+	raws  []string
 }
 
 func newProposalCache() *proposalCache {
@@ -121,12 +122,16 @@ func (c *proposalCache) fileImports(g graph.Reader, file string) proposalImports
 	if !ok {
 		imp.paths = resolver.RustRootUsePaths(g, file)
 		for _, e := range g.GetOutEdges(file) {
-			if e.Kind != graph.EdgeImports {
+			if e.Kind != graph.EdgeImports || e.Meta["rust_use_non_root"] == true {
 				continue
 			}
-			if raw, _ := e.Meta["rust_source_use_path"].(string); strings.Contains(raw, "*") {
+			raw, _ := e.Meta["rust_source_use_path"].(string)
+			if raw == "" {
+				continue
+			}
+			imp.raws = append(imp.raws, raw)
+			if strings.Contains(raw, "*") {
 				imp.glob = true
-				break
 			}
 		}
 		c.imports[file] = imp
@@ -279,6 +284,11 @@ func verifyRustProposal(g graph.Reader, change SignatureChange, cache *proposalC
 				fmt.Sprintf("%s: proposed Rust function %s shadows import %s in %s; nothing was checked", id, name, path, file),
 				"imported name")
 		}
+		if raw, bound := importRawBinds(imp.raws, name); bound {
+			return unverifiedProposal(
+				fmt.Sprintf("%s: proposed Rust function %s shadows import %s in %s; nothing was checked", id, name, raw, file),
+				"imported name")
+		}
 		if targets, callers, unresolved := localNameCallers(g, nodes, file, name); len(targets) > 0 {
 			return unverifiedProposal(
 				fmt.Sprintf("%s: callers in %s already resolve %s to %s; a local definition would rebind them (callers: %s); nothing was checked", id, file, name, candidateList(targets), candidateList(callers)),
@@ -312,6 +322,29 @@ func verifyRustProposal(g graph.Reader, change SignatureChange, cache *proposalC
 		repoPrefix:        repoPrefix,
 		callersLowerBound: true,
 	}
+}
+
+// importRawBinds reports whether any recorded root use path binds name
+// explicitly (a trailing ::name segment, or a name item inside a use
+// group), covering bindings the root-paths index drops as ambiguous.
+func importRawBinds(raws []string, name string) (string, bool) {
+	for _, raw := range raws {
+		trimmed := strings.TrimSpace(raw)
+		if strings.HasSuffix(trimmed, "::"+name) {
+			return trimmed, true
+		}
+		if open := strings.IndexByte(trimmed, '{'); open >= 0 {
+			if close := strings.IndexByte(trimmed[open:], '}'); close >= 0 {
+				for _, item := range strings.Split(trimmed[open+1:open+close], ",") {
+					item = strings.TrimSpace(item)
+					if item == name || strings.HasSuffix(item, "::"+name) {
+						return trimmed, true
+					}
+				}
+			}
+		}
+	}
+	return "", false
 }
 
 func proposalKindWord(hasOwner bool) string {
@@ -364,16 +397,34 @@ func localNameCallers(g graph.Reader, fileNodes []*graph.Node, file, name string
 // owner type implements. An inherent method of the same name takes
 // precedence over them, silently rebinding existing callers.
 func traitMethodShadow(g graph.Reader, cache *proposalCache, ownerNode *graph.Node, name string) []string {
-	var ids []string
+	// Implements edges commonly target the trait by its unresolved
+	// name ("unresolved::Named"); resolution to the trait node is
+	// not guaranteed, so collect trait names first and match methods
+	// by owner segment against them.
+	traitNames := make(map[string]bool)
+	var traits []*graph.Node
 	for _, e := range g.GetOutEdges(ownerNode.ID) {
 		if e.Kind != graph.EdgeImplements {
 			continue
 		}
-		trait := g.GetNode(e.To)
-		if trait == nil || trait.Language != "rust" {
+		if trait := g.GetNode(e.To); trait != nil {
+			if trait.Language == "rust" {
+				traits = append(traits, trait)
+				traitNames[trait.Name] = true
+			}
 			continue
 		}
-		before := len(ids)
+		if graph.IsUnresolvedTarget(e.To) {
+			if traitName := graph.UnresolvedName(e.To); traitName != "" {
+				traitNames[traitName] = true
+			}
+		}
+	}
+	if len(traitNames) == 0 {
+		return nil
+	}
+	var ids []string
+	for _, trait := range traits {
 		for _, member := range g.GetInEdges(trait.ID) {
 			if member.Kind != graph.EdgeMemberOf {
 				continue
@@ -382,17 +433,14 @@ func traitMethodShadow(g graph.Reader, cache *proposalCache, ownerNode *graph.No
 				ids = append(ids, m.ID)
 			}
 		}
-		if len(ids) == before {
-			// Some indexes carry trait methods without a member edge;
-			// the exact-name index under the trait's own id is the
-			// same scoped lookup.
-			for _, cand := range cache.nodesNamed(g, name) {
-				if cand.Language != "rust" {
-					continue
-				}
-				if candOwner, has := nodeOwnerSegment(cand); has && candOwner == trait.Name {
-					ids = append(ids, cand.ID)
-				}
+	}
+	if len(ids) == 0 {
+		for _, cand := range cache.nodesNamed(g, name) {
+			if cand.Language != "rust" {
+				continue
+			}
+			if candOwner, has := nodeOwnerSegment(cand); has && traitNames[candOwner] {
+				ids = append(ids, cand.ID)
 			}
 		}
 	}
