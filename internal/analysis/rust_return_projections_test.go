@@ -17,6 +17,9 @@ func rustProjectionGraph(t *testing.T, src string) (*graph.Graph, string) {
 	require.NoError(t, err)
 	g := graph.New()
 	g.AddBatch(extracted.Nodes, extracted.Edges)
+	// Production order: the generic resolver binds bare same-file
+	// calls, then the Rust scope pass binds receiver/path calls.
+	resolver.New(g).ResolveAll()
 	resolver.ResolveRustScopeCalls(g)
 	id := "lib.rs::make"
 	require.NotNil(t, g.GetNode(id), "extraction did not produce the callee")
@@ -229,6 +232,7 @@ fn sink(_: u8) {}
 	for _, n := range other.AllNodes() {
 		g.AddNode(n)
 	}
+	resolver.New(g).ResolveAll()
 	resolver.ResolveRustScopeCalls(g)
 	id := "a.rs::make"
 	require.NotNil(t, g.GetNode(id))

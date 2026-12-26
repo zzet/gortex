@@ -89,10 +89,12 @@ func rustAllDigits(s string) bool {
 // that names a method call stops the chain before the field: the
 // method's result is not a projection of this value.
 func rustProjectionChain(node *sitter.Node, src []byte) ([]string, *sitter.Node) {
-	var reversed []string
+	// Walking upward appends steps innermost-first, which is already
+	// source order: the first projection applied to the value is the
+	// first step encountered.
+	var steps []string
 	finish := func(cur *sitter.Node) ([]string, *sitter.Node) {
-		slices.Reverse(reversed)
-		return reversed, cur
+		return steps, cur
 	}
 	cur := node
 	for hops := 0; cur != nil && hops < 32; hops++ {
@@ -110,14 +112,14 @@ func rustProjectionChain(node *sitter.Node, src []byte) ([]string, *sitter.Node)
 					return finish(cur)
 				}
 			}
-			reversed = append(reversed, "await")
+			steps = append(steps, "await")
 			cur = parent
 		case "try_expression":
 			first := parent.NamedChild(0)
 			if first == nil || !sameSpan(first, cur) {
 				return finish(cur)
 			}
-			reversed = append(reversed, "?")
+			steps = append(steps, "?")
 			cur = parent
 		case "field_expression":
 			if !rustChildInField(parent, "value", cur) || rustIsMethodFunction(parent) {
@@ -133,33 +135,44 @@ func rustProjectionChain(node *sitter.Node, src []byte) ([]string, *sitter.Node)
 			text := strings.TrimSpace(field.Content(src))
 			switch {
 			case text == "await":
-				reversed = append(reversed, "await")
+				steps = append(steps, "await")
 			case rustAllDigits(text):
-				reversed = append(reversed, "t:"+text)
+				steps = append(steps, "t:"+text)
 			case text != "":
-				reversed = append(reversed, "f:"+text)
+				steps = append(steps, "f:"+text)
 			default:
 				return finish(cur)
 			}
 			cur = parent
 		case "index_expression":
-			if !rustChildInField(parent, "value", cur) {
+			// The Rust grammar gives index_expression unnamed
+			// brackets and positional children: named child 0 is
+			// the indexed value, named child 1 the index.
+			value := parent.ChildByFieldName("value")
+			if value == nil {
+				value = parent.NamedChild(0)
+			}
+			if value == nil || !sameSpan(value, cur) {
 				return finish(cur)
 			}
 			step := "i"
-			if idx := parent.ChildByFieldName("index"); idx != nil && idx.Type() == "integer_literal" {
+			idx := parent.ChildByFieldName("index")
+			if idx == nil && parent.NamedChildCount() > 1 {
+				idx = parent.NamedChild(1)
+			}
+			if idx != nil && idx.Type() == "integer_literal" {
 				if n, err := strconv.Atoi(strings.TrimSpace(idx.Content(src))); err == nil {
 					step = "i:" + strconv.Itoa(n)
 				}
 			}
-			reversed = append(reversed, step)
+			steps = append(steps, step)
 			cur = parent
 		case "unary_expression":
 			op := parent.ChildByFieldName("operator")
 			if op == nil || op.Content(src) != "*" || !rustChildInField(parent, "argument", cur) {
 				return finish(cur)
 			}
-			reversed = append(reversed, "*")
+			steps = append(steps, "*")
 			cur = parent
 		default:
 			return finish(cur)
