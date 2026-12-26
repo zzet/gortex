@@ -1,0 +1,231 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard2
+
+package indexer
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
+)
+
+const (
+	cppWidthClass = `class WidthFormatter {
+ public:
+  int format(int width) { return width; }
+  int begin() { return 0; }
+};
+`
+	cppWidgetHeader  = "class Widget {\n public:\n  static int create() { return 1; }\n};\n"
+	cppFactoryHeader = "class Factory {\n public:\n  static int create() { return 2; }\n};\n"
+)
+
+func TestCppQualifiedCallEndsInWhatStandsInFront(t *testing.T) {
+	const nothing = "nothing"
+	for _, tc := range []struct {
+		name  string
+		files map[string]string // run in main.cc makes one call
+		want  string
+		open  bool
+	}{
+		{
+			name: "namespace",
+			files: map[string]string{
+				"format.h":      "namespace fmt {\ninline int format(const char* text) { return text != nullptr; }\n}\n",
+				"test/width.cc": cppWidthClass,
+				"test/main.cc":  "#include \"../format.h\"\n\nint run() { return fmt::format(\"{}\"); }\n",
+			},
+			want: "format.h::format",
+		},
+		{
+			name: "namespace outside the project",
+			files: map[string]string{
+				"test/width.cc": cppWidthClass,
+				"test/main.cc":  "#include <iterator>\n\nint run(int (&numbers)[3]) { return *std::begin(numbers); }\n",
+			},
+			want: nothing,
+		},
+		{
+			name: "nested namespace",
+			files: map[string]string{
+				"a.h":     "namespace a {\nint c() { return 0; }\nnamespace b {\nint c() { return 1; }\n}\n}\n",
+				"main.cc": "#include \"a.h\"\n\nint run() { return a::b::c(); }\n",
+			},
+			want: "a.h::c_L4",
+		},
+		{
+			name: "from inside the outer namespace",
+			files: map[string]string{
+				"a.h":     "namespace b {\nint c() { return 0; }\n}\nnamespace a::b {\nint c() { return 1; }\n}\n",
+				"main.cc": "#include \"a.h\"\n\nnamespace a {\nint run() { return b::c(); }\n}\n",
+			},
+			want: "a.h::c_L5",
+		},
+		{
+			name: "inline namespace",
+			files: map[string]string{
+				"format.h":   "namespace fmt {\ninline namespace v11 {\nint format(int) { return 1; }\n}\n}\n",
+				"detail.h":   "namespace fmt::detail {\nint format(int) { return 2; }\n}\n",
+				"main.cc":    "#include \"detail.h\"\n#include \"format.h\"\n\nint run() { return fmt::format(1); }\n",
+				"formats.cc": cppWidthClass,
+			},
+			want: "format.h::format",
+		},
+		{
+			name: "namespace opened by a macro",
+			files: map[string]string{
+				"format.h": "#define FMT_BEGIN_NAMESPACE namespace fmt {\n#define FMT_END_NAMESPACE }\nFMT_BEGIN_NAMESPACE\nint format(const char* text) { return text != nullptr; }\nFMT_END_NAMESPACE\n",
+				"width.cc": cppWidthClass,
+				"main.cc":  "#include \"format.h\"\n\nint run() { return fmt::format(\"{}\"); }\n",
+			},
+			want: "format.h::format",
+			open: true,
+		},
+		{
+			name: "namespace opened by a macro, from another folder",
+			files: map[string]string{
+				"include/fmt/format.h": "#define FMT_BEGIN_NAMESPACE namespace fmt {\n#define FMT_END_NAMESPACE }\nFMT_BEGIN_NAMESPACE\nint format(const char* text) { return text != nullptr; }\nFMT_END_NAMESPACE\n",
+				"test/other.cc":        "int format(double) { return 0; }\n",
+				"test/main.cc":         "#include <fmt/format.h>\n\nint run() { return fmt::format(\"{}\"); }\n",
+			},
+			want: "include/fmt/format.h::format",
+			open: true,
+		},
+		{
+			name: "constructor defined outside its class",
+			files: map[string]string{
+				"pipe.h":  "#pragma once\nnamespace fmt {\nclass pipe {\npublic:\n  pipe();\n};\n}\n",
+				"pipe.cc": "#include \"pipe.h\"\nnamespace fmt {\npipe::pipe() {}\n}\n",
+				"main.cc": "#include \"pipe.h\"\n\nvoid run() { auto p = fmt::pipe(); }\n",
+			},
+			want: "pipe.cc::pipe",
+		},
+		{
+			name: "std is not a macro's namespace",
+			files: map[string]string{
+				"math.h":  "#pragma once\ntemplate <typename T>\nT max(T a, T b) { return a < b ? b : a; }\n",
+				"main.cc": "#include \"math.h\"\n\nint run() { return std::max(1, 2); }\n",
+			},
+			want: nothing,
+		},
+		{
+			name: "namespace alias",
+			files: map[string]string{
+				"files.h": "namespace app::files {\nint size() { return 1; }\n}\n",
+				"array.h": cppArrayHeader,
+				"main.cc": "#include \"files.h\"\n\nnamespace fs = app::files;\nint run() { return fs::size(); }\n",
+			},
+			want: "files.h::size",
+		},
+		{
+			name: "alias of a namespace outside the project",
+			files: map[string]string{
+				"array.h": cppArrayHeader,
+				"main.cc": "#include <filesystem>\n\nnamespace fs = std::filesystem;\nint run() { return fs::size(\"a\"); }\n",
+			},
+			want: nothing,
+		},
+		{
+			name: "class",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader, "widget.h": cppWidgetHeader,
+				"main.cc": "#include \"widget.h\"\n\nint run() { return Widget::create(); }\n",
+			},
+			want: "widget.h::Widget.create",
+		},
+		{
+			name: "class in a namespace",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader, "widget.h": "namespace ui {\n" + cppWidgetHeader + "}\n",
+				"main.cc": "#include \"widget.h\"\n\nint run() { return ui::Widget::create(); }\n",
+			},
+			want: "widget.h::Widget.create",
+		},
+		{
+			name: "derived class",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader, "widget.h": cppWidgetHeader,
+				"button.h": "#include \"widget.h\"\n\nclass Button : public Widget {\n public:\n  int depth;\n};\n",
+				"main.cc":  "#include \"button.h\"\n\nint run() { return Button::create(); }\n",
+			},
+			want: "widget.h::Widget.create",
+		},
+		{
+			name: "class alias",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader, "widget.h": cppWidgetHeader,
+				"main.cc": "#include \"widget.h\"\n\nint run() {\n  using Base = Widget;\n  return Base::create();\n}\nint other() {\n  using Base = Factory;\n  return 0;\n}\n",
+			},
+			want: "widget.h::Widget.create",
+		},
+		{
+			name: "typedef",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader, "widget.h": "template <typename T>\n" + cppWidgetHeader,
+				"main.cc": "#include \"widget.h\"\n\ntypedef Widget<int> IntWidget;\nint run() { return IntWidget::create(); }\n",
+			},
+			want: "widget.h::Widget.create",
+		},
+		{
+			name: "class without such a method",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader,
+				"main.cc":   "class Widget : public Base {\n  int depth;\n};\nint create() { return 0; }\nint run() { return Widget::create(); }\n",
+			},
+			want: nothing,
+		},
+		{
+			name: "constructor",
+			files: map[string]string{
+				"buffer.h": "namespace fmt {\nclass Buffer {\n public:\n  Buffer(int size) {}\n};\n}\n",
+				"main.cc":  "#include \"buffer.h\"\n\nvoid use(fmt::Buffer);\nint run() { use(fmt::Buffer(1)); return 0; }\n",
+			},
+			want: "buffer.h::Buffer.Buffer",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, _, _ := indexCppFiles(t, tc.files)
+			found := nothing
+			for _, n := range g.AllNodes() {
+				if n.Name != "run" {
+					continue
+				}
+				for _, call := range cppCallsFrom(g, n.ID) {
+					if graph.IsUnresolvedTarget(call.To) || g.GetNode(call.To) == nil {
+						continue
+					}
+					found = call.To
+					assert.Equal(t, tc.open, call.Origin == "")
+				}
+			}
+			assert.Equal(t, tc.want, found)
+		})
+	}
+}
+
+func TestCppQualifiedCallAfterSavesMatchesAFreshIndex(t *testing.T) {
+	source := func(call string) string {
+		return "#include \"a.h\"\n#include \"b.h\"\n\nint run() { return " + call + "; }\n"
+	}
+	header := func(ns string) string { return "namespace " + ns + " {\nint size() { return 1; }\n}\n" }
+	files := map[string]string{"a.h": header("a"), "b.h": header("b"), "main.cc": source("a::size()")}
+	g, idx, dir := indexCppFiles(t, files)
+	require.Equal(t, "a.h::size", cppCallsFrom(g, "main.cc::run")[4].To)
+
+	for _, save := range []struct{ file, body, want string }{
+		{"main.cc", source("b::size()"), "b.h::size"},
+		{"b.h", "// Sizes.\n" + header("b"), "b.h::size"},
+		{"b.h", header("c"), "unresolved::size"},
+		{"b.h", header("b"), "b.h::size"},
+	} {
+		files[save.file] = save.body
+		writeCppFiles(t, dir, map[string]string{save.file: save.body})
+		require.NoError(t, idx.IndexFile(filepath.Join(dir, save.file)))
+		fresh, _, _ := indexCppFiles(t, files)
+		assert.Equal(t, save.want, cppCallsFrom(fresh, "main.cc::run")[4].To, "fresh index")
+		assert.Equal(t, save.want, cppCallsFrom(g, "main.cc::run")[4].To, "after the save")
+	}
+}

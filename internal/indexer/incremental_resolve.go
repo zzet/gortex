@@ -805,6 +805,10 @@ func edgeReceiverType(e *graph.Edge) string {
 	if e.Meta["scope_kind"] == "unqualified" {
 		return "cpp:bare"
 	}
+	// `fmt::format()` and `text::format()` are different functions.
+	if q, _ := e.Meta["scope_qualifier"].(string); q != "" {
+		return "cpp::" + q
+	}
 	return ""
 }
 

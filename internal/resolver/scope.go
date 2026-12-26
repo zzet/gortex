@@ -24,6 +24,14 @@ const (
 	// on call edges (the namespace of the *caller*).
 	MetaScopeNamespace = "scope_ns"
 
+	// MetaScopeVisibleNamespace — MetaScopeNamespace without the inline
+	// namespaces in it (`fmt` for `fmt::v11`), if there are any.
+	MetaScopeVisibleNamespace = "scope_ns_visible"
+
+	// MetaScopeQualifier — what stands in front of the name in a C++ call:
+	// `a::b` for `a::b::c()`, with an alias declared in the file replaced.
+	MetaScopeQualifier = "scope_qualifier"
+
 	// MetaScopeClass — name of the enclosing class for class-bound
 	// callers / definitions (`User`, `App\Repository\UserRepo`).
 	MetaScopeClass = "scope_class"
@@ -335,12 +343,18 @@ func (r *Resolver) cppOwnClassMethods(e *graph.Edge, candidates []*graph.Node) [
 		!slices.ContainsFunc(candidates, func(c *graph.Node) bool { return c.Kind == graph.KindMethod }) {
 		return nil
 	}
+	return r.cppClassMethods(e, callerEnclosingClass(caller), scopeMetaString(caller.Meta, MetaScopeNamespace), candidates)
+}
+
+// cppClassMethods returns the candidates that are methods of the class name in
+// the namespace ns, or else of the nearest classes it derives from.
+func (r *Resolver) cppClassMethods(e *graph.Edge, name, ns string, candidates []*graph.Node) []*graph.Node {
 	nearDirs := map[string]bool{r.dirFor(e.FilePath): true}
 	for dir := range r.reachableDirsByFile[e.FilePath] {
 		nearDirs[dir] = true
 	}
 	type classRef struct{ name, ns string }
-	level := []classRef{{callerEnclosingClass(caller), scopeMetaString(caller.Meta, MetaScopeNamespace)}}
+	level := []classRef{{name, ns}}
 	seen := map[classRef]bool{}
 	for hops := 0; hops < 8 && len(level) > 0; hops++ {
 		var found []*graph.Node

@@ -1030,6 +1030,11 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		if r.csharpUsingStaticGuardKeep(j.edge, callerFile, target) {
 			continue
 		}
+		// A qualified C++ call was compared with the namespace or class of
+		// every candidate, which says more than an include.
+		if scopeMetaString(j.edge.Meta, MetaScopeQualifier) != "" {
+			continue
+		}
 		// Not reachable — revert to the unresolved placeholder and
 		// re-index against the resolved target we are abandoning.
 		// SetEdgeProvenance("") drops the resolution provenance so

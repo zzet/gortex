@@ -53,9 +53,7 @@ func (e *CppExtractor) emitOutOfLineMember(fnNode *sitter.Node, startLine, endLi
 	seen[id] = true
 
 	meta := map[string]any{}
-	if ns := cppJoinNamespace(enclosingCppNamespace(fnNode, src), nsParts); ns != "" {
-		meta["scope_ns"] = ns
-	}
+	stampCppNamespace(meta, fnNode, nsParts, src)
 	if rt := cppReturnType(fnNode, src); rt != "" {
 		meta["return_type"] = rt
 	}
