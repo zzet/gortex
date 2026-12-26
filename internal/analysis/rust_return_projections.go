@@ -224,8 +224,8 @@ func (c *rustProjectionChecker) checkStamp(oldType, newType *rustparams.Projecti
 	// the output type directly, so an async change is invisible to the
 	// type walk unless a chain actually awaits.
 	if c.oldAsync != c.newAsync {
-		awaited := func(chain []rustProjectionStep) bool {
-			for _, s := range chain.steps {
+		awaited := func(steps []rustProjectionStep) bool {
+			for _, s := range steps {
 				if s.kind == "await" {
 					return true
 				}
