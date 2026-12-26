@@ -98,9 +98,9 @@ func objcMethodDecls(src []byte, lines []string, filePath string) []objcMethodDe
 
 // objcMethodRanges returns the line span of every Objective-C method (keyed by
 // its file-qualified selector id), used to attribute message-sends.
-func objcMethodRanges(src []byte, lines []string, filePath string) []objcSpan {
+func objcMethodRanges(lines []string, decls []objcMethodDecl) []objcSpan {
 	var spans []objcSpan
-	for _, decl := range objcMethodDecls(src, lines, filePath) {
+	for _, decl := range decls {
 		spans = append(spans, objcSpan{id: decl.id, start: decl.line, end: findBlockEnd(lines, decl.line)})
 	}
 	return spans

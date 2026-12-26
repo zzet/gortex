@@ -144,7 +144,8 @@ func (e *ObjCExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	// Methods: build a selector name and capture the +/- class-vs-instance
 	// marker and the return type.
-	for _, decl := range objcMethodDecls(src, lines, filePath) {
+	methodDecls := objcMethodDecls(src, lines, filePath)
+	for _, decl := range methodDecls {
 		if !decl.first || seen[decl.id] {
 			continue
 		}
@@ -252,7 +253,7 @@ func (e *ObjCExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	// Message-send call edges: attribute each [recv selector:...] to the method
 	// whose body it appears in. This is the no-LSP call graph for Objective-C.
-	methodRanges := objcMethodRanges(src, lines, filePath)
+	methodRanges := objcMethodRanges(lines, methodDecls)
 	for _, ms := range objcMessageSends(src) {
 		from := objcEnclosing(methodRanges, ms.line)
 		if from == "" {
