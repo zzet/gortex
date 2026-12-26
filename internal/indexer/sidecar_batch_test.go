@@ -3,12 +3,16 @@
 package indexer
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/parser"
@@ -16,11 +20,10 @@ import (
 
 type countingSidecarGraph struct {
 	*graph.Graph
-	mu           sync.Mutex
-	fileDeletes  int
-	fileSets     int
-	constDeletes int
-	constSets    int
+	mu            sync.Mutex
+	fileDeletes   int
+	fileSets      int
+	constReplaces int
 }
 
 func (s *countingSidecarGraph) DeleteFileMetasByFiles(repoPrefix string, files []string) error {
@@ -37,24 +40,17 @@ func (s *countingSidecarGraph) SetFileMetas(repoPrefix string, rows []graph.File
 	return s.Graph.SetFileMetas(repoPrefix, rows)
 }
 
-func (s *countingSidecarGraph) DeleteConstantValuesByFiles(repoPrefix string, files []string) error {
+func (s *countingSidecarGraph) ReplaceConstantValuesByFiles(repoPrefix string, files []string, rows []graph.ConstantValueRow) error {
 	s.mu.Lock()
-	s.constDeletes++
+	s.constReplaces++
 	s.mu.Unlock()
-	return s.Graph.DeleteConstantValuesByFiles(repoPrefix, files)
+	return s.Graph.ReplaceConstantValuesByFiles(repoPrefix, files, rows)
 }
 
-func (s *countingSidecarGraph) BulkSetConstantValues(repoPrefix string, rows []graph.ConstantValueRow) error {
-	s.mu.Lock()
-	s.constSets++
-	s.mu.Unlock()
-	return s.Graph.BulkSetConstantValues(repoPrefix, rows)
-}
-
-func (s *countingSidecarGraph) writeCounts() (int, int, int, int) {
+func (s *countingSidecarGraph) writeCounts() (int, int, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.fileDeletes, s.fileSets, s.constDeletes, s.constSets
+	return s.fileDeletes, s.fileSets, s.constReplaces
 }
 
 func TestParseSidecarBatchBoundsWritesAndPreservesRows(t *testing.T) {
@@ -83,11 +79,10 @@ func TestParseSidecarBatchBoundsWritesAndPreservesRows(t *testing.T) {
 	wg.Wait()
 	batch.flush()
 
-	fileDeletes, fileSets, constDeletes, constSets := store.writeCounts()
-	require.Equal(t, 3, fileDeletes)
+	fileDeletes, fileSets, constReplaces := store.writeCounts()
+	require.Zero(t, fileDeletes)
 	require.Equal(t, 3, fileSets)
-	require.Equal(t, 3, constDeletes)
-	require.Equal(t, 3, constSets)
+	require.Equal(t, 3, constReplaces)
 
 	fileRows, err := store.FileMetasForRepo("repo")
 	require.NoError(t, err)
@@ -100,6 +95,91 @@ func TestParseSidecarBatchBoundsWritesAndPreservesRows(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, values, fileCount)
 	require.Equal(t, "42", values["repo/pkg/f042.go::C"])
+}
+
+// A file whose last literal constant became computed (or was removed) must not
+// keep the old value, whichever path re-indexes it.
+func TestReindexDropsConstantValuesOfFileWithoutLiterals(t *testing.T) {
+	const id = "fixture/constant.go::Name"
+	reindex := map[string]func(*Indexer, string) error{
+		"single file": func(idx *Indexer, root string) error {
+			return idx.IndexFile(filepath.Join(root, "constant.go"))
+		},
+		"batch": func(idx *Indexer, root string) error {
+			_, err := idx.IncrementalReindexPaths(root, []string{"constant.go"})
+			return err
+		},
+	}
+	for name, run := range reindex {
+		for edit, source := range map[string]string{
+			"computed only": "package fixture\n\nconst Name = len(\"literal\") + 1\n",
+			"removed":       "package fixture\n\nfunc Other() {}\n",
+		} {
+			t.Run(name+"/"+edit, func(t *testing.T) {
+				root := t.TempDir()
+				path := filepath.Join(root, "constant.go")
+				writeFile(t, path, "package fixture\n\nconst Name = \"old\"\n")
+				store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, store.Close()) })
+				idx := newTestIndexer(store)
+				idx.SetRepoPrefix("fixture")
+				t.Cleanup(idx.Close)
+				_, err = idx.Index(root)
+				require.NoError(t, err)
+				values, err := store.ConstantValuesByNodeIDs([]string{id})
+				require.NoError(t, err)
+				require.Equal(t, map[string]string{id: "old"}, values)
+
+				writeFile(t, path, source)
+				require.NoError(t, run(idx, root))
+				values, err = store.ConstantValuesByNodeIDs([]string{id})
+				require.NoError(t, err)
+				require.Empty(t, values)
+			})
+		}
+	}
+}
+
+func TestParseSidecarBatchClearsFilesWithoutConstants(t *testing.T) {
+	store := graph.New()
+	require.NoError(t, store.BulkSetConstantValues("repo", []graph.ConstantValueRow{
+		{NodeID: "repo/a.go::C", FilePath: "repo/a.go", Value: "stale"},
+		{NodeID: "repo/other.go::C", FilePath: "repo/other.go", Value: "kept"},
+	}))
+	batch := newParseSidecarBatch(&Indexer{graph: store, repoPrefix: "repo"})
+	batch.add("a.go", []byte("package a"), &parser.ExtractionResult{})
+	batch.flush()
+	values, err := store.ConstantValuesByNodeIDs([]string{"repo/a.go::C", "repo/other.go::C"})
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"repo/other.go::C": "kept"}, values)
+}
+
+type failingSidecarGraph struct{ *graph.Graph }
+
+func (failingSidecarGraph) SetFileMetas(string, []graph.FileMetaRow) error {
+	return errors.New("disk full")
+}
+
+func (failingSidecarGraph) ReplaceConstantValuesByFiles(string, []string, []graph.ConstantValueRow) error {
+	return errors.New("disk full")
+}
+
+func TestSidecarWriteFailuresAreLogged(t *testing.T) {
+	store := failingSidecarGraph{graph.New()}
+	old := graph.FileMetaRow{FilePath: "repo/a.go", ContentHash: "old"}
+	require.NoError(t, store.Graph.SetFileMetas("repo", []graph.FileMetaRow{old}))
+	core, logs := observer.New(zap.WarnLevel)
+	idx := &Indexer{graph: store, repoPrefix: "repo", logger: zap.New(core)}
+
+	idx.persistFileMeta("a.go", []byte("package a"), &parser.ExtractionResult{})
+	idx.persistConstValues("repo/a.go", &parser.ExtractionResult{})
+
+	require.Equal(t, 1, logs.FilterMessageSnippet("file metadata").Len())
+	require.Equal(t, 1, logs.FilterMessageSnippet("constant values").Len())
+	rows, err := store.FileMetasForRepo("repo")
+	require.NoError(t, err)
+	require.Equal(t, []graph.FileMetaRow{old}, rows, "a failed write must not lose the prior row")
 }
 
 func TestPersistShadowCompactSidecarsReplacesSQLiteProjection(t *testing.T) {

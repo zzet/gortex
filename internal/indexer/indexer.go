@@ -6323,7 +6323,7 @@ func (idx *Indexer) indexFile(
 	endReplace()
 	idx.persistFileMeta(relPath, src, result)
 	endFileReplace()
-	idx.persistConstValues(result)
+	idx.persistConstValues(graphPath, result)
 	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges, resolutionStale); !delta.empty() {
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
 	}

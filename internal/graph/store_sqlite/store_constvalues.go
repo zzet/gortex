@@ -36,33 +36,9 @@ func (s *Store) BulkSetConstantValues(repoPrefix string, rows []graph.ConstantVa
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after Commit is a no-op
 
-	changed := false
-	for start := 0; start < len(rows); start += constValueChunk {
-		end := start + constValueChunk
-		if end > len(rows) {
-			end = len(rows)
-		}
-		batch := rows[start:end]
-		args := make([]any, 0, len(batch)*5)
-		stmt := make([]byte, 0, 96+len(batch)*16)
-		stmt = append(stmt, "INSERT INTO constant_values (view_gen, node_id, repo_prefix, file_path, value) VALUES "...)
-		for i, r := range batch {
-			if i > 0 {
-				stmt = append(stmt, ',')
-			}
-			stmt = append(stmt, "(?, ?, ?, ?, ?)"...)
-			args = append(args, s.viewGen, r.NodeID, repoPrefix, r.FilePath, r.Value)
-		}
-		stmt = append(stmt, " ON CONFLICT(view_gen,node_id) DO UPDATE SET repo_prefix=excluded.repo_prefix,file_path=excluded.file_path,value=excluded.value WHERE repo_prefix IS NOT excluded.repo_prefix OR file_path IS NOT excluded.file_path OR value IS NOT excluded.value"...)
-		result, err := tx.Exec(string(stmt), args...)
-		if err != nil {
-			return err
-		}
-		n, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		changed = changed || n > 0
+	changed, err := s.setConstantValuesTx(tx, repoPrefix, rows)
+	if err != nil {
+		return err
 	}
 	return s.commitConstantInput(tx, changed)
 }
@@ -128,6 +104,75 @@ func (s *Store) DeleteConstantValuesByFiles(repoPrefix string, files []string) e
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after Commit is a no-op
 
+	changed, err := s.deleteConstantValuesTx(tx, repoPrefix, files)
+	if err != nil {
+		return err
+	}
+	return s.commitConstantInput(tx, changed)
+}
+
+// ReplaceConstantValuesByFiles makes rows everything that is stored for the
+// supplied files, in one transaction: a failed insert keeps the prior rows.
+func (s *Store) ReplaceConstantValuesByFiles(repoPrefix string, files []string, rows []graph.ConstantValueRow) error {
+	if len(files) == 0 && len(rows) == 0 {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.beginWrite()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // rollback after Commit is a no-op
+
+	deleted, err := s.deleteConstantValuesTx(tx, repoPrefix, files)
+	if err != nil {
+		return err
+	}
+	set, err := s.setConstantValuesTx(tx, repoPrefix, rows)
+	if err != nil {
+		return err
+	}
+	return s.commitConstantInput(tx, deleted || set)
+}
+
+// setConstantValuesTx upserts rows and reports whether any of them changed.
+func (s *Store) setConstantValuesTx(tx *sql.Tx, repoPrefix string, rows []graph.ConstantValueRow) (bool, error) {
+	changed := false
+	for start := 0; start < len(rows); start += constValueChunk {
+		end := start + constValueChunk
+		if end > len(rows) {
+			end = len(rows)
+		}
+		batch := rows[start:end]
+		args := make([]any, 0, len(batch)*5)
+		stmt := make([]byte, 0, 96+len(batch)*16)
+		stmt = append(stmt, "INSERT INTO constant_values (view_gen, node_id, repo_prefix, file_path, value) VALUES "...)
+		for i, r := range batch {
+			if i > 0 {
+				stmt = append(stmt, ',')
+			}
+			stmt = append(stmt, "(?, ?, ?, ?, ?)"...)
+			args = append(args, s.viewGen, r.NodeID, repoPrefix, r.FilePath, r.Value)
+		}
+		stmt = append(stmt, " ON CONFLICT(view_gen,node_id) DO UPDATE SET repo_prefix=excluded.repo_prefix,file_path=excluded.file_path,value=excluded.value WHERE repo_prefix IS NOT excluded.repo_prefix OR file_path IS NOT excluded.file_path OR value IS NOT excluded.value"...)
+		result, err := tx.Exec(string(stmt), args...)
+		if err != nil {
+			return false, err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		changed = changed || n > 0
+	}
+	return changed, nil
+}
+
+// deleteConstantValuesTx deletes the rows of files and reports whether there
+// were any.
+func (s *Store) deleteConstantValuesTx(tx *sql.Tx, repoPrefix string, files []string) (bool, error) {
 	changed := false
 	for start := 0; start < len(files); start += constValueChunk {
 		end := start + constValueChunk
@@ -149,15 +194,15 @@ func (s *Store) DeleteConstantValuesByFiles(repoPrefix string, files []string) e
 		stmt = append(stmt, ')')
 		result, err := tx.Exec(string(stmt), args...)
 		if err != nil {
-			return err
+			return false, err
 		}
 		n, err := result.RowsAffected()
 		if err != nil {
-			return err
+			return false, err
 		}
 		changed = changed || n > 0
 	}
-	return s.commitConstantInput(tx, changed)
+	return changed, nil
 }
 
 // ConstantValuesByNodeIDs returns the persisted values for the supplied

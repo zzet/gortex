@@ -73,6 +73,22 @@ func (dw *DeltaWriter) BulkSetConstantValues(repo string, rows []ConstantValueRo
 // retains that claim through equal-graph payload pruning. Missing legacy input
 // refuses the write; accepted metadata is never invented for it.
 func (dw *DeltaWriter) DeleteConstantValuesByFiles(repo string, paths []string) error {
+	return dw.replaceConstantFiles(repo, paths, func(w ConstantValueWriter) error {
+		return w.DeleteConstantValuesByFiles(repo, paths)
+	})
+}
+
+// ReplaceConstantValuesByFiles is authoritative in the same way, with rows as
+// the new values. A refused claim writes nothing.
+func (dw *DeltaWriter) ReplaceConstantValuesByFiles(repo string, paths []string, rows []ConstantValueRow) error {
+	return dw.replaceConstantFiles(repo, paths, func(w ConstantValueWriter) error {
+		return w.ReplaceConstantValuesByFiles(repo, paths, rows)
+	})
+}
+
+// replaceConstantFiles runs write, which leaves the sidecar with everything
+// known about paths, and claims those files for this generation.
+func (dw *DeltaWriter) replaceConstantFiles(repo string, paths []string, write func(ConstantValueWriter) error) error {
 	if len(paths) == 0 {
 		return nil
 	}
@@ -122,7 +138,7 @@ func (dw *DeltaWriter) DeleteConstantValuesByFiles(repo string, paths []string) 
 			return dw.recordConstantError(err)
 		}
 	}
-	if err := writer.DeleteConstantValuesByFiles(repo, paths); err != nil {
+	if err := write(writer); err != nil {
 		return dw.recordConstantError(err)
 	}
 	dw.coverPaths(paths)
