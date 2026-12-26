@@ -113,9 +113,11 @@ func (s *Server) handleCritiqueReview(ctx context.Context, req mcp.CallToolReque
 				if err != nil {
 					return mcp.NewToolResultError(err.Error()), nil
 				}
-				if raw, derr := s.changesetRawDiff(ctx, repoRoot, scope, baseRef); derr == nil {
-					grounding = raw
+				raw, derr := s.changesetRawDiff(ctx, repoRoot, scope, baseRef)
+				if derr != nil {
+					return mcp.NewToolResultError(derr.Error()), nil
 				}
+				grounding = raw
 			}
 		}
 	}
@@ -260,10 +262,10 @@ func (s *Server) changesetRawDiff(ctx context.Context, repoRoot, scope, baseRef 
 	}
 	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, siblingDiffArgs(scope, baseRef)...)
 	if err != nil {
-		if len(out) == 0 {
-			return "", nil
-		}
-		return "", err
+		// An unchanged tree is not an error: git exits 0 with empty output.
+		// A non-zero exit (missing base ref, timeout, cancelled call) must
+		// surface instead of grounding the critique on an empty diff.
+		return "", fmt.Errorf("git diff of the changeset failed: %w", err)
 	}
 	return string(out), nil
 }
