@@ -92,6 +92,10 @@ func TestVerifyChanges_RustProposedNewDeclarations(t *testing.T) {
 	require.Equal(t, 1, r.Items[4].CheckedCallers)
 	require.Equal(t, 1, r.Items[0].Violations)
 	require.Equal(t, 1, r.Items[4].Violations)
+	// The duplicated declaration still yields one global return-usage
+	// summary (per-item rows above repeat, global lists do not).
+	require.Len(t, r.ReturnUsage, 1)
+	require.Equal(t, "lib.rs::Book.decide", r.ReturnUsage[0].SymbolID)
 
 	// New declarations carry their own evidence and no invented callers.
 	require.Contains(t, r.Items[1].Evidence, "new async function fetch")

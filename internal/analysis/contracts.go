@@ -346,6 +346,17 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 	// Deduplicate violations by (SymbolID, Kind, Description)
 	result.Violations = deduplicateViolations(result.Violations)
 
+	// One return-usage summary per changed symbol, however often the
+	// batch repeats it; per-item rows in Items still repeat.
+	seenUsage := make(map[string]bool, len(result.ReturnUsage))
+	result.ReturnUsage = slices.DeleteFunc(result.ReturnUsage, func(row ReturnUsageSummary) bool {
+		if seenUsage[row.SymbolID] {
+			return true
+		}
+		seenUsage[row.SymbolID] = true
+		return false
+	})
+
 	// Detect cross-repo violations: check if any violation comes from
 	// a different repo than the changed symbol.
 	changedRepos := make(map[string]bool)
