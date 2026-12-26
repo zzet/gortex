@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -19,7 +20,11 @@ import (
 
 func indexRustMounts(t *testing.T, files map[string]string) graph.Store {
 	t.Helper()
-	dir := t.TempDir()
+	return newRustMountIndexer(t, t.TempDir(), files).graph
+}
+
+func newRustMountIndexer(t *testing.T, dir string, files map[string]string) *Indexer {
+	t.Helper()
 	for file, body := range files {
 		writeWorkspaceFile(t, dir, file, body)
 	}
@@ -27,9 +32,10 @@ func indexRustMounts(t *testing.T, files map[string]string) graph.Store {
 	reg.Register(languages.NewRustExtractor())
 	reg.Register(languages.NewTOMLExtractor())
 	g := graph.New()
-	_, err := New(g, reg, config.Default().Index, zap.NewNop()).Index(dir)
+	idx := New(g, reg, config.Default().Index, zap.NewNop())
+	_, err := idx.Index(dir)
 	require.NoError(t, err)
-	return g
+	return idx
 }
 
 func TestRustPathMountNestedCallers(t *testing.T) {
@@ -69,6 +75,76 @@ impl Book { pub fn decide(&self) {} }`,
 	for _, e := range g.GetInEdges("app/tests/suite/cases.rs::Book.decide") {
 		require.NotEqual(t, fixture, e.FilePath, "the valid #[path] overrides the ordinary module file")
 	}
+}
+
+func TestRustPathMountScopedSaves(t *testing.T) {
+	const shared = "common/checks.rs"
+	const scenario = shared + "::scenario"
+	const one = "one/tests/profile.rs"
+	const two = "two/checks/smoke.rs"
+	const library = "pub struct Book; impl Book { pub fn decide(&self) {} }"
+	const fixture = "use crate::Book;\npub fn scenario(book: &Book) { Book::decide(book); }"
+	const mount = `#[path = "../../common/checks.rs"] mod checks;
+#[test]
+fn run() { checks::scenario(&Book); }`
+	dir := t.TempDir()
+	idx := newRustMountIndexer(t, dir, map[string]string{
+		"one/Cargo.toml": "[package]\nname = 'one'\nedition = '2021'\n",
+		"one/src/lib.rs": library,
+		one:              "use one::Book;\n" + mount,
+		"two/Cargo.toml": "[package]\nname = 'two'\nautotests = false\n[[test]]\nname = 'smoke'\npath = 'checks/smoke.rs'\n",
+		"two/src/lib.rs": library,
+		two:              "use two::Book;\n" + mount,
+		shared:           fixture,
+	})
+	g := idx.graph
+	save := func(file, body string) {
+		t.Helper()
+		writeWorkspaceFile(t, dir, file, body)
+		require.NoError(t, idx.IndexFile(filepath.Join(dir, file)))
+		resolver.RunFrameworkSynthesizersScopedForFiles(g, nil, []string{file}, false)
+	}
+	check := func(roots, owners []string) {
+		t.Helper()
+		var callers, calls, refs []string
+		for _, e := range g.GetInEdges(scenario) {
+			if e.Kind == graph.EdgeCalls {
+				callers = append(callers, e.From)
+			}
+		}
+		for _, e := range g.GetOutEdges(scenario) {
+			if graph.IsUnresolvedTarget(e.To) {
+				continue
+			}
+			switch e.Kind {
+			case graph.EdgeCalls:
+				calls = append(calls, strings.TrimSuffix(e.To, ".decide"))
+			case graph.EdgeReferences:
+				refs = append(refs, e.To)
+			}
+		}
+		require.ElementsMatch(t, roots, callers)
+		require.ElementsMatch(t, owners, calls)
+		require.ElementsMatch(t, owners, refs)
+	}
+	both := []string{one + "::run", two + "::run"}
+	owners := []string{"one/src/lib.rs::Book", "two/src/lib.rs::Book"}
+	check(both, owners)
+	save(shared, "\n"+fixture)
+	check(both, owners)
+	save(two, "use two::Book;\n\n"+mount)
+	check(both, owners)
+	save(two, "#[test] fn other() {}")
+	check(both[:1], owners[:1])
+	save(one, "#[test] fn other() {}")
+	check(nil, nil)
+	// The first #[path] may be added below an existing mod declaration.
+	save(one, "use one::Book;\nmod suite;")
+	save("one/tests/suite/mod.rs", "use crate::Book;\n"+strings.Replace(mount, "../../common", "../../../common", 1))
+	nested := "one/tests/suite/mod.rs::run"
+	check([]string{nested}, owners[:1])
+	save(two, "use two::Book;\n"+mount)
+	check([]string{nested, two + "::run"}, owners)
 }
 
 func TestRustPathMountSharedTargets(t *testing.T) {

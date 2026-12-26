@@ -21,7 +21,11 @@ func (idx *rustMountIndex) source(site rustMountSite) *rustMountSource {
 	}
 	src := &rustMountSource{items: make(map[string]*graph.Node)}
 	idx.sources[site] = src
-	for _, n := range idx.g.GetFileNodes(site.file) {
+	nodes, loaded := idx.nodes[site.file]
+	if !loaded {
+		nodes = idx.g.GetFileNodes(site.file)
+	}
+	for _, n := range nodes {
 		if n.Language != "rust" || rustNodeSite(n) != site {
 			continue
 		}
@@ -81,6 +85,10 @@ func (idx *rustMountIndex) lookup(caller, m *rustTestModule, p string, depth int
 		return idx.lookup(caller, m, tail, depth+1)
 	case "super":
 		return idx.lookup(caller, m.parent, tail, depth+1)
+	}
+	if m.lazyDir != "" {
+		idx.expand(m, m.lazyDir, true)
+		m.lazyDir = ""
 	}
 	if decl, declared := idx.decls[m.rustMountSite][head]; declared {
 		if decl == nil || !m.visible(caller, decl) {

@@ -12,36 +12,29 @@ const rustTestMountVia = "rust_test_mount"
 
 func rustTestMountCandidate(e graph.FrameworkCensusEdge) bool { return e.Via == rustTestMountVia }
 
+// Collect the previous cohort during the existing call and reference walks,
+// including on a direct resolve where there is no shared framework census.
+type rustMountFiles map[string]bool
+
+func (files *rustMountFiles) collect(e *graph.Edge) bool {
+	if e.Meta["via"] != rustTestMountVia {
+		return false
+	}
+	if *files == nil {
+		*files = make(rustMountFiles)
+	}
+	(*files)[e.FilePath] = true
+	return true
+}
+
 // The generic and Rust scope passes can already have picked a single target.
-// Fetch current outgoing edges, not just unresolved census rows. Keep previously
-// mounted sources in the cohort so removing a mod declaration retracts its proof.
-func resolveRustTestMounts(g graph.Store, cands *frameworkPassCandidates) int {
-	idx := indexRustTestMounts(g)
-	files := make(map[string]bool)
-	for site, mounts := range idx.modules {
-		for _, m := range mounts {
-			if m.root.mounted {
-				files[site.file] = true
-				break
-			}
-		}
+// Fetch current outgoing edges, not just unresolved census rows.
+func resolveRustTestMounts(g graph.Store, files rustMountFiles) int {
+	if files == nil {
+		files = make(rustMountFiles)
 	}
+	idx := indexRustTestMounts(g, files)
 	kinds := []graph.EdgeKind{graph.EdgeCalls, graph.EdgeReferences}
-	if cands == nil {
-		for e := range graph.FrameworkCensusEdgesSeq(g, kinds...) {
-			if rustTestMountCandidate(e) {
-				files[e.FilePath] = true
-			}
-		}
-	} else {
-		for _, edges := range [][]*graph.Edge{cands.calls, cands.refs} {
-			for _, e := range edges {
-				if e.Meta["via"] == rustTestMountVia {
-					files[e.FilePath] = true
-				}
-			}
-		}
-	}
 	if len(files) == 0 {
 		return 0
 	}
