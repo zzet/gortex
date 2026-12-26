@@ -50,6 +50,7 @@ export GORTEX_HOOK_MODE=enrich      # posture for the Claude Code plugin's hooks
 # Daemon lifecycle (also spawned by `gortex install --start`):
 gortex daemon start --detach        # spawn in background
 gortex daemon start --detach --http-addr 127.0.0.1:7411 --log-level debug
+                                    # HTTP requests need the token in ~/.gortex/http-token, or the one you configure.
                                     # --detach forwards every other flag to the background process,
                                     # so a detached start behaves like the same command without it
 gortex daemon status                # PID, uptime, memory, tracked repos, sessions, server roster, search backend, warmup + enrichment progress
@@ -720,7 +721,7 @@ The skill-driven CLI path trades the live transport features (server-pushed `not
 ## Other commands
 
 ```bash
-gortex track . && gortex daemon start --http-addr 127.0.0.1:7411  # HTTP/JSON API on :7411 (/v1/* + /mcp). UI lives at github.com/gortexhq/web.
+gortex track . && gortex daemon start --http-addr 127.0.0.1:7411  # HTTP/JSON API on :7411 (/v1/* + /mcp); requests need the token in ~/.gortex/http-token. UI lives at github.com/gortexhq/web.
 gortex savings [--verbose] [--json]      # Today / Last 7 days / All time bar-chart dashboard + $ avoided
 gortex bench <sub>                       # user-facing benchmark suite (recall / tokens / tokens-efficiency / perf / daemon-latency / embedders / swebench / all)
 gortex audit [--badge|--format svg|json|text]  # A-F repo health grade + README-ready SVG shield

@@ -382,11 +382,34 @@ Either name of a Git rename selects the pair. `target_file` echoes the
 repository-relative selection, even when no change was observed for that
 file. Empty file lists do not imply a clean checkout.
 
+For a specific edit, set `options.after_receipt` to its `mutation_receipt`
+or `reindex_receipt`. For a batch, set `options.after_transaction` to its
+`transaction_id` instead (not the timing-only `acknowledgement_receipt`).
+Use the same repository and view. For example:
+
+```js
+const options = {
+  after_transaction: batch.transaction_id,
+  wait_deadline: new Date(Date.now() + 30000).toISOString()
+};
+```
+
+The wait covers the entire batch even with `target.file`. It neither replays
+an edit nor limits the diff to that edit. For the current tree rather than
+a specific publication, use `options.require_fresh`. See [publication outcomes](mcp.md#waiting-for-an-edit).
+
 `unstaged` (default) and `all` include non-ignored untracked files. `staged`
 and `compare` only include tracked changes. `options.base_ref` sets the
 comparison base (default `main`) and selects `compare` when you omit the
 scope; with `unstaged`, `staged` or `all` it is an error. Use `options.repo`
 to select a repository.
+
+When post-edit checks need symbol IDs, set `options.require_fresh:true`,
+`options.freshness_scope:"relations"` and `options.wait_deadline` to a future
+RFC3339 timestamp on the first `detect` call. Keep `options.answer_deadline`
+later if supplied. For a file list alone, omit the wait. An incomplete result
+with `graph_status:pending` on an automatic worktree or `graph_freshness:pending`
+on the primary does not mean no symbols changed.
 
 Ask for the impact of one known symbol with the same selector shape used by
 `read` and `relations`:
@@ -413,6 +436,8 @@ with `file_state: "absent"` and `total_affected: 0`, but also with
 `risk: "UNKNOWN"` and `complete: false`: the server cannot tell a new file
 from a mistyped path. For only the changed definitions,
 pass `detect`'s nonempty `impact_seed_ids` as `target.symbols`.
+For a `Cargo.lock` without symbols, the error suggests a sibling `Cargo.toml`
+when it has indexed definitions. Manifest impact does not cover locked versions.
 
 `detect` returns the distinct IDs used for impact analysis, in inventory
 order. `changed_symbols` keeps the full inventory, including locals,
@@ -449,6 +474,69 @@ The result includes `surface_version`, `operation`, `effect`, `available`, and `
 `schema` lists the optional `view` object's fields, types and allowed kinds without checking which fields combine. This applies both to a single operation and to every entry in a domain listing. For validation of kind-specific requirements, request `{"domain":"read","operation":"file","detail":"full_schema"}`. The returned `input_schema` includes the conditional selector inline, for example requiring exactly one of `checkout_id` and `path` for `worktree`. Neither mode requires resolving external references.
 
 The request-level freshness controls (`require_exact`, `require_fresh`, `wait_deadline`, `freshness_scope`) can be sent at the top level, inside `options` or `arguments` when present, or inside `view`. `session` operation `change` refuses them and omits them. Subscription schemas leave the top level and `arguments` open and list the controls inside `view`.
+
+### Choosing review output
+
+Ask `capabilities` for `{"domain":"review","operation":"patch","detail":"schema"}`
+(or use `diff_context` or `pack`). Both schema modes add `response_schema` field
+notes and `examples` for these three operations only. The examples are direct
+`review` inputs. The default listing and input `schema_hash` do not depend on
+these output notes.
+
+**Read exact changes with `patch`.** This compares the last commit and selects
+Go files under `internal/`, whether indexed or not:
+
+```json
+{"operation":"patch","source":{"scope":"compare"},"options":{"base_ref":"HEAD^","paths":["internal/**/*.go"]},"output":{"format":"json","max_bytes":2048}}
+```
+
+`patch.files[]` carries each file header, including file-only changes with no
+hunks. Each `hunks[]` item has a `hunk_id`, `old` and `new` ranges (`start` and
+`count`), and unified `diff` text with `@@`, removals and additions. For a
+`partial` header or hunk, join the pieces by byte `offset` and `total_bytes`
+for that file index or hunk ID. While `next_cursor` is present, replace
+`<next_cursor>` below with its value, keeping source and filters unchanged:
+
+```json
+{"operation":"patch","source":{"scope":"compare"},"options":{"base_ref":"HEAD^","paths":["internal/**/*.go"],"cursor":"<next_cursor>"},"output":{"format":"json","max_bytes":2048}}
+```
+
+`patch.complete` refers to the whole traversal, not one page. Even without a
+cursor, a nonzero `patch.unavailable_files` keeps it false; check each affected
+file's `unavailable_reason`.
+
+**Investigate affected code with `diff_context`.** This pages graph context
+(`files[].file_path`, risk, changed symbols and their neighbors), not changed
+lines. To read those lines, carry the same scope and base into the first
+`patch` example and select the paths of interest. Cursors are not shared.
+
+```json
+{"operation":"diff_context","source":{"scope":"compare"},"options":{"base_ref":"HEAD^"},"output":{"format":"json"}}
+```
+
+**Run gates with `pack`.** The default includes a verdict and check results
+without the optional tiers. To request those as well:
+
+```json
+{"operation":"pack","source":{"base":"HEAD^"},"options":{"include_pack":true},"output":{"format":"gcx"}}
+```
+
+GCX keeps the gate sections first. The existing `review_pack.changed_symbols`
+classifies symbols. The optional tiers follow the gates as
+`review_pack.pack_changed`, `review_pack.pack_callers` and
+`review_pack.pack_outline`. With `output.format:"json"`, these are
+`pack.changed[]` (`id`, `file`, optional `diff`), `pack.callers[]` (source) and
+`pack.outline[]` (signature). Symbol fragments can overlap or be missing.
+Use `patch` for complete lines; deduplicating text loses edits.
+
+`pack.truncated` (GCX summary `pack_truncated`) reports pack construction
+exceeding its token budget. Separately, `_truncated_by_budget` (GCX summary
+`truncated_by_budget`) signals a transport cut. Compare GCX row counts with
+`pack_changed`, `pack_callers` and `pack_outline` in the summary to see which
+requested entries did not fit. If even the gates exceed the cap, findings
+and guards can be incomplete or absent. The verdict and checks take priority;
+retry with a larger budget before treating missing rows as no violations.
+Neither flag proves patch coverage.
 
 ## 10. Canonical operation registry
 

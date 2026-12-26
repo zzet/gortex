@@ -278,6 +278,42 @@ func TestRowCountersSeedOnlyMissingDocumentCounts(t *testing.T) {
 	require.Equal(t, 15, docs)
 }
 
+// A converted edges table has lost its triggers, so the kept node and edge
+// counts can be stale although they are marked as seeded: count everything.
+func TestRowCountersCountAgainWithoutAnEdgeTrigger(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "0")
+	path := filepath.Join(t.TempDir(), "converted.sqlite")
+	s, err := openPristine(t, path)
+	require.NoError(t, err)
+	nodes, edges := rowCounterFixture("repo/a.go", 20)
+	s.AddBatch(nodes, edges)
+	require.NoError(t, s.EnsureRowCounters(t.Context()))
+	requireCountersExact(t, s, 0)
+
+	s.writeMu.Lock()
+	_, err = s.writerDB.ExecContext(t.Context(), `DROP TRIGGER `+rowCountsTable+`_edges_insert`)
+	s.writeMu.Unlock()
+	require.NoError(t, err)
+	// These edges are not counted.
+	moreNodes, moreEdges := rowCounterFixture("repo/b.go", 5)
+	s.AddBatch(moreNodes, moreEdges)
+	var seeded, kept, actual int
+	require.NoError(t, s.db.QueryRowContext(t.Context(), `SELECT seeded FROM `+rowCountsState+` WHERE id = 1`).Scan(&seeded))
+	require.Equal(t, 1, seeded)
+	require.NoError(t, s.db.QueryRowContext(t.Context(), `SELECT edges FROM `+rowCountsTable+` WHERE view_gen = 0`).Scan(&kept))
+	require.NoError(t, s.db.QueryRowContext(t.Context(), `SELECT count(*) FROM edges WHERE view_gen = 0`).Scan(&actual))
+	require.Less(t, kept, actual)
+	require.NoError(t, s.Close())
+
+	s, err = Open(path)
+	require.NoError(t, err)
+	defer func() { _ = s.Close() }()
+	require.NoError(t, s.EnsureRowCounters(t.Context()))
+	require.True(t, s.RowCountersReady())
+	requireCountersExact(t, s, 0)
+	require.Equal(t, actual, s.EdgeCount())
+}
+
 // A drifted counter is reported, repaired by the snapshot's difference, and
 // NodeCount reads the counter (so a drift would be visible there).
 func TestRowCountersDriftIsReportedAndRepaired(t *testing.T) {

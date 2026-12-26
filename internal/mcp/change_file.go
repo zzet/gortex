@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -176,17 +175,7 @@ func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string
 	if refusal != nil {
 		return selected, refusal
 	}
-	needsJSON := false
-	for _, id := range selected.IDs {
-		needsJSON = needsJSON || strings.Contains(id, ",")
-	}
-	// Commas can be part of a path or a signature, not just separators.
-	if needsJSON {
-		encoded, _ := json.Marshal(selected.IDs)
-		args["ids"] = string(encoded)
-	} else {
-		args["ids"] = strings.Join(selected.IDs, ",")
-	}
+	args["ids"] = encodeSymbolIDField(selected.IDs)
 	delete(args, "path")
 	return selected, nil
 }
@@ -230,7 +219,8 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (fileSymbols, *mcp.
 		})
 	}
 	var ids []string
-	if reader := s.readerFor(ctx); reader != nil {
+	reader := s.readerFor(ctx)
+	if reader != nil {
 		for _, node := range reader.GetFileNodes(file) {
 			if node == nil || !exploreLocalizableKind(node.Kind) || !s.nodeInSessionScope(ctx, node) {
 				continue
@@ -245,6 +235,15 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (fileSymbols, *mcp.
 		if state != "" {
 			data["file_state"] = state
 			message += unindexedFileReason[state]
+		}
+		if reader != nil && (state == fileStateUnindexed || state == fileStateNoSymbols) && filepath.Base(file) == "Cargo.lock" {
+			manifest := strings.TrimSuffix(file, ".lock") + ".toml"
+			for _, n := range reader.GetFileNodes(manifest) {
+				if n != nil && exploreLocalizableKind(n.Kind) && s.nodeInSessionScope(ctx, n) {
+					data["suggestion"] = fmt.Sprintf("The sibling manifest %q has indexed definitions. Check resolved versions separately in the lockfile.", manifest)
+					break
+				}
+			}
 		}
 		return fileSymbols{File: file, State: state}, NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeFileNotIndexed, Message: message, Data: data,

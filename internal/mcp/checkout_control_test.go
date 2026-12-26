@@ -503,12 +503,15 @@ func TestCheckoutControlDoesNotRelaxExactAutoCWDQueries(t *testing.T) {
 }
 
 func TestDetectChangesUsesSelectedCheckoutAndLabelsPendingGraph(t *testing.T) {
-	for _, pending := range []bool{false, true} {
-		name := "ready"
-		if pending {
-			name = "pending"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		pending, wait bool
+	}{
+		{name: "ready"},
+		{name: "pending", pending: true},
+		{name: "wait_expired", pending: true, wait: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			stack := newViewStack(t)
 			for _, dir := range []string{stack.repoRoot, stack.worktreeRoot} {
 				checkoutMutationGit(t, dir, "init", "--initial-branch=main")
@@ -520,32 +523,49 @@ func TestDetectChangesUsesSelectedCheckoutAndLabelsPendingGraph(t *testing.T) {
 			}
 			require.NoError(t, os.WriteFile(filepath.Join(stack.repoRoot, "keep.go"), []byte("package repo\nfunc PrimaryOnlyChanged() {}\n"), 0o644))
 			require.NoError(t, os.WriteFile(filepath.Join(stack.worktreeRoot, "edit.go"), []byte("package repo\n\nfunc New() { println(\"changed\") }\n"), 0o644))
-			if pending {
-				require.NoError(t, stack.store.Catalog().DeleteCheckoutRoute(context.Background(), viewTestWorktree))
+			args := map[string]any{"scope": "unstaged", "format": "json"}
+			if tc.wait {
+				// The route is still readable, but the edit has not published.
+				checkout, found, err := stack.store.Catalog().GetCheckout(t.Context(), viewTestWorktree)
+				require.NoError(t, err)
+				require.True(t, found)
+				receipt := pendingFreshnessReceipt(stack.srv, "pending-edit", "repo", filepath.Join(stack.worktreeRoot, "edit.go"), 1)
+				receipt.checkoutScoped, receipt.checkoutID, receipt.checkoutIncarnation = true, checkout.CheckoutID, checkout.Incarnation
+				stack.srv.freshnessWaiter = &fakeFreshnessWaiter{
+					answer: func(_ int, checkoutID, root string) (*indexer.CheckoutRefreshTicket, error) {
+						return pendingTicket(checkoutID, root), nil
+					},
+				}
+				args["require_fresh"] = true
+				args["freshness_scope"] = "relations"
+				args["wait_deadline"] = time.Now().Add(200 * time.Millisecond).Format(time.RFC3339Nano)
+			} else if tc.pending {
+				require.NoError(t, stack.store.Catalog().DeleteCheckoutRoute(t.Context(), viewTestWorktree))
 			}
-			args := worktreeViewArgs()
-			args["scope"] = "unstaged"
-			res, err := stack.callWithView(t, stack.repoRoot, "detect_changes", args,
-				func(ctx context.Context) (*mcp.CallToolResult, error) {
-					req := mcp.CallToolRequest{}
-					req.Params.Name, req.Params.Arguments = "detect_changes", args
-					return stack.srv.handleDetectChanges(ctx, req)
-				})
-			require.NoError(t, err)
-			require.False(t, res.IsError, viewResultText(t, res))
+			res := stack.callRegisteredWithView(t, "detect_changes", args)
 			payload := decodeFileOpsResult(t, res)
 			require.Equal(t, stack.worktreeRoot, payload["repo_root"])
 			files, ok := payload["changed_files"].([]any)
 			require.True(t, ok)
 			require.Len(t, files, 1)
 			require.True(t, strings.HasSuffix(files[0].(string), "edit.go"))
-			if pending {
+			if tc.pending {
 				require.Equal(t, false, payload["complete"])
 				require.Equal(t, "pending", payload["graph_status"])
+				if tc.wait {
+					require.Equal(t, freshReasonDeadlineExceeded, resultFreshness(t, res)["fresh_reason"])
+					require.Contains(t, payload["detail"], "publication is pending")
+					require.NotContains(t, payload["detail"], "require_fresh:true")
+				} else {
+					require.Contains(t, payload["detail"], "require_fresh:true")
+					require.Contains(t, payload["detail"], `freshness_scope:"relations"`)
+					require.Contains(t, payload["detail"], "RFC3339 wait_deadline")
+				}
 				require.Equal(t, "UNKNOWN", payload["risk"])
 				require.Empty(t, payload["changed_symbols"])
 			} else {
 				require.NotEmpty(t, payload["changed_symbols"])
+				require.NotContains(t, viewResultText(t, res), "require_fresh:true")
 			}
 		})
 	}

@@ -91,6 +91,52 @@ def test_cart():
 	}
 }
 
+// `import shop.pricing` makes the package and the module available: a call
+// through `shop` is one into __init__.py (#3183).
+func TestIndex_PythonDottedImportReachesPackageAndModule(t *testing.T) {
+	dir := t.TempDir()
+	for rel, src := range map[string]string{
+		"shop/__init__.py": "def setup():\n    return 1\n",
+		"shop/pricing.py":  "def setup():\n    return 2\n",
+		"main.py":          "import shop.pricing\n\n\ndef package():\n    return shop.setup()\n\n\ndef module():\n    return shop.pricing.setup()\n",
+	} {
+		path := filepath.Join(dir, rel)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		writeFile(t, path, src)
+	}
+
+	g := graph.New()
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewPythonExtractor())
+	idx := New(g, reg, config.Default().Index, zap.NewNop())
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+
+	check := func(stage string) {
+		for from, want := range map[string]string{
+			"main.py::package": "shop/__init__.py::setup",
+			"main.py::module":  "shop/pricing.py::setup",
+		} {
+			var calls []string
+			for _, e := range g.GetOutEdges(from) {
+				if e.Kind == graph.EdgeCalls {
+					calls = append(calls, e.To)
+				}
+			}
+			require.Equal(t, []string{want}, calls, stage+": "+from)
+		}
+	}
+	check("fresh index")
+
+	// Saving the caller resolves through the narrower save pass.
+	caller := filepath.Join(dir, "main.py")
+	src, err := os.ReadFile(caller)
+	require.NoError(t, err)
+	writeFile(t, caller, "# edited\n"+string(src))
+	require.NoError(t, idx.IndexFile(caller))
+	check("caller save")
+}
+
 // TestIndex_PythonLocalPackageImportsStayOffPyPI indexes a local package and
 // importers of the names resolvePythonModuleExtern cannot bind: a submodule,
 // a module-level constant and a sibling script's constant. Their per-name
@@ -146,4 +192,11 @@ func TestIndex_PythonLocalPackageImportsStayOffPyPI(t *testing.T) {
 		require.NotContains(t, edgesTo("app/sub_only.py", kind), "module::pypi:pkg", "%s edge of sub_only.py", kind)
 	}
 	require.Contains(t, edgesTo("app/main.py", graph.EdgeImports), "module::pypi:requests")
+	// The statement-level edge of `from pkg.consts import MAX_SIZE` names the
+	// dotted module, which lands on its file; it used to fall through to an
+	// external stub that attribution recorded as `module::pypi:pkg` (#3074).
+	require.Contains(t, edgesTo("app/main.py", graph.EdgeImports), "pkg/consts.py")
+	for _, kind := range []graph.EdgeKind{graph.EdgeImports, graph.EdgeDependsOnModule} {
+		require.NotContains(t, edgesTo("app/main.py", kind), "module::pypi:pkg", "%s edge of main.py", kind)
+	}
 }

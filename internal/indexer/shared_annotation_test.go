@@ -50,6 +50,13 @@ func newAnnotationRepo(t *testing.T, sqlite bool, files map[string]string) *anno
 	registry := parser.NewRegistry()
 	registry.Register(languages.NewJavaExtractor())
 	registry.Register(languages.NewPythonExtractor())
+	registry.Register(languages.NewKotlinExtractor())
+	registry.Register(languages.NewCSharpExtractor())
+	registry.Register(languages.NewPHPExtractor())
+	registry.Register(languages.NewRustExtractor())
+	registry.Register(languages.NewTypeScriptExtractor())
+	registry.Register(languages.NewSwiftExtractor())
+	registry.Register(languages.NewScalaExtractor())
 	r.mi = NewMultiIndexer(r.store, registry, search.NewNull(), cm, zap.NewNop())
 	_, err := r.mi.IndexAll()
 	require.NoError(t, err)
@@ -75,11 +82,18 @@ func (r *annotationRepo) change(changed map[string]string) []string {
 	return paths
 }
 
-func (r *annotationRepo) saveBatch(changed map[string]string) {
+// saveBatch returns the names of the files that the batch read again.
+func (r *annotationRepo) saveBatch(changed map[string]string) []string {
 	r.t.Helper()
 	paths := r.change(changed)
-	_, err := r.mi.GetIndexer("repo").IncrementalReindexPaths(r.root, paths)
+	result, err := r.mi.GetIndexer("repo").IncrementalReindexPaths(r.root, paths)
 	require.NoError(r.t, err)
+	var read []string
+	for _, path := range result.ReparsedFiles {
+		read = append(read, filepath.Base(path))
+	}
+	slices.Sort(read)
+	return read
 }
 
 func (r *annotationRepo) saveSingle(name, content string) {
@@ -96,14 +110,16 @@ func (r *annotationRepo) deleteSingle(name string) {
 
 func (r *annotationRepo) annotations() []string {
 	var out []string
+	shared := map[string]bool{}
 	for _, n := range r.store.AllNodes() {
 		if n.Meta["kind"] == "annotation" {
+			shared[n.ID] = true
 			out = append(out, fmt.Sprintf("node %s @%s:%d-%d", n.ID, n.FilePath, n.StartLine, n.EndLine))
 		}
 	}
 	for _, e := range r.store.AllEdges() {
-		if e.Kind == graph.EdgeAnnotated {
-			out = append(out, fmt.Sprintf("use %s -> %s @%s:%d", e.From, e.To, e.FilePath, e.Line))
+		if e.Kind == graph.EdgeAnnotated || shared[e.To] {
+			out = append(out, fmt.Sprintf("%s %s -> %s @%s:%d", e.Kind, e.From, e.To, e.FilePath, e.Line))
 		}
 	}
 	slices.Sort(out)
@@ -196,6 +212,93 @@ func TestSharedAnnotationSurvivesSaves(t *testing.T) {
 	}
 }
 
+func TestDeletingTheAnnotationOwnerReadsNoOtherUse(t *testing.T) {
+	// %[1]s is the name of the file's own declaration.
+	for ext, source := range map[string]string{
+		".java":  "class %[1]s {\n    @Deprecated\n    void m%[1]s() {\n    }\n}\n",
+		".py":    "from tenacity import retry\n\n\n@retry\ndef m%[1]s():\n    pass\n",
+		".kt":    "class %[1]s {\n    @Deprecated(\"old\")\n    fun m%[1]s() {\n    }\n}\n",
+		".cs":    "class %[1]s\n{\n    [Obsolete]\n    void M%[1]s() {}\n}\n",
+		".php":   "<?php\nclass %[1]s {\n    #[Deprecated]\n    function m%[1]s() {}\n}\n",
+		".rs":    "#[inline]\nfn m%[1]s() {}\n",
+		".ts":    "class %[1]s {\n  @Input()\n  m%[1]s() {}\n}\n",
+		".swift": "class %[1]s {\n    @objc func m%[1]s() {}\n}\n",
+		".scala": "class %[1]s {\n  @deprecated\n  def m%[1]s(): Unit = {}\n}\n",
+	} {
+		t.Run(ext[1:], func(t *testing.T) {
+			files := map[string]string{}
+			for _, name := range []string{"First", "Second", "Third", "Zeta"} {
+				files[name+ext] = fmt.Sprintf(source, name)
+			}
+			first, second := "First"+ext, "Second"+ext
+			r := newAnnotationRepo(t, true, files)
+			require.NotEmpty(t, r.annotations())
+			step := func(label string, changed map[string]string, read ...string) {
+				t.Helper()
+				got := r.saveBatch(changed)
+				r.requireFresh(label)
+				require.Equal(t, read, got, label)
+			}
+			step("owner deleted", map[string]string{first: ""})
+			step("next owner deleted", map[string]string{second: ""})
+			step("owner is back", map[string]string{first: files[first]}, first)
+			step("deleted again, another use saved unchanged", map[string]string{first: "", "Zeta" + ext: files["Zeta"+ext]}, "Zeta"+ext)
+		})
+	}
+}
+
+func TestDeletingTheAnnotationOwnerReadsItsCallers(t *testing.T) {
+	r := newAnnotationRepo(t, true, map[string]string{
+		"First.java":  "class First {\n    @Deprecated\n    static void help() {\n    }\n}\n",
+		"Second.java": "class Second {\n    @Deprecated\n    void run() {\n        First.help();\n    }\n}\n",
+		"Third.java":  "class Third {\n    @Deprecated\n    void run() {\n    }\n}\n",
+	})
+	require.Equal(t, []string{"Second.java"}, r.saveBatch(map[string]string{"First.java": ""}))
+	r.requireFresh("owner with a caller deleted")
+}
+
+// The type analysis links calls that a save alone cannot link, and it does not run
+// after a save. So a file that is saved while a file it uses goes keeps its links.
+func TestSavedFileKeepsItsLinksWhenAFileItUsesIsDeleted(t *testing.T) {
+	for _, tc := range []struct{ name, use string }{
+		{"owner of a shared annotation", ""},
+		{"file with a called method", "        First.old();\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := "class User {\n    @Deprecated\n    int run(Reader in) {\n" + tc.use + "        return in.peek();\n    }\n}\n"
+			reader := "class Reader {\n    int peek() {\n        return 0;\n    }\n}\n"
+			r := newAnnotationRepo(t, true, map[string]string{
+				"First.java":  "class First {\n    @Deprecated\n    static void old() {\n    }\n}\n",
+				"Reader.java": reader,
+				"Tree.java":   strings.ReplaceAll(reader, "Reader", "Tree"),
+				"User.java":   user,
+			})
+			const caller, open, peek = "repo/User.java::User.run", "unresolved::*.peek", "repo/Reader.java::Reader.peek"
+			targets := func() []string {
+				var out []string
+				for _, e := range r.store.GetOutEdges(caller) {
+					if e.Kind == graph.EdgeCalls {
+						out = append(out, e.To)
+					}
+				}
+				return out
+			}
+			for _, e := range r.store.GetOutEdges(caller) {
+				if e.Kind == graph.EdgeCalls && e.To == open {
+					linked := *e
+					linked.To, linked.Origin = peek, graph.OriginASTResolved
+					r.store.ReindexEdge(&linked, open)
+				}
+			}
+			require.Contains(t, targets(), peek)
+			r.saveBatch(map[string]string{"First.java": "", "Reader.java": "// note\n" + reader, "User.java": "// note\n" + user})
+			require.Contains(t, targets(), peek)
+			require.NotContains(t, targets(), "repo/First.java::First.old")
+			r.requireFresh("a used file deleted")
+		})
+	}
+}
+
 func TestSharedAnnotationOwnerLineIsItsFirstUse(t *testing.T) {
 	for _, sqlite := range []bool{false, true} {
 		t.Run(fmt.Sprintf("sqlite=%t", sqlite), func(t *testing.T) {
@@ -221,9 +324,16 @@ func TestSharedAnnotationSurvivesWorktreeEdits(t *testing.T) {
 		{"owner", "a/First.java", "// note\n" + annotatedJava("First", "one")},
 		{"owner drops it", "a/First.java", "class First {\n}\n"},
 		{"new owner", "b/Second.java", "// note\n" + annotatedJava("Second", "one")},
+		{"new owner deleted", "b/Second.java", ""},
 	}
 	for _, step := range steps {
-		out := mcpEdit(t, l, f, func() { builderWriteFile(t, f.worktree, step.path, step.source) })
+		out := mcpEdit(t, l, f, func() {
+			if step.source == "" {
+				require.NoError(t, os.Remove(filepath.Join(f.worktree, step.path)))
+				return
+			}
+			builderWriteFile(t, f.worktree, step.path, step.source)
+		})
 		require.NotNil(t, LastEditDeltaReport(), step.label)
 		view := chainMaterialize(t, f)
 		kindParityCheck(t, "shared-annotation/"+step.label, f.worktree, view.Reader,
@@ -314,7 +424,7 @@ func TestSharedAnnotationAddsNoReadPerAnnotation(t *testing.T) {
 				case "delete batch":
 					r.saveBatch(map[string]string{"First.java": ""})
 				}
-				require.Len(t, r.annotations(), map[bool]int{false: 3, true: 2}[strings.HasPrefix(mode, "delete")]*count)
+				require.Len(t, r.annotations(), map[bool]int{false: 5, true: 3}[strings.HasPrefix(mode, "delete")]*count)
 				return counter.reads
 			}
 			one := reads(1)

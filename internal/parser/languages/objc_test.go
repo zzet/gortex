@@ -266,3 +266,62 @@ func TestObjCExtractor_ProtocolConformanceAfterBlankLine(t *testing.T) {
 	}
 	assert.True(t, found, "the adopted protocol is a declared implements edge")
 }
+
+func TestObjCExtractor_SameMethodInTwoImplementations(t *testing.T) {
+	const src = `@interface A : NSObject
+- (void)run;
+@end
+
+@implementation A
+- (void)run {
+    [self first];
+}
+@end
+
+@implementation B
+- (void)run {
+    [self second];
+}
+@end
+`
+	res, err := NewObjCExtractor().Extract("a.m", []byte(src))
+	require.NoError(t, err)
+
+	var methods []string
+	for _, n := range res.Nodes {
+		if n.Kind == graph.KindMethod {
+			methods = append(methods, n.ID)
+		}
+	}
+	require.Len(t, methods, 2)
+	assert.Equal(t, "a.m::run", methods[0])
+	assert.Contains(t, methods[1], "a.m::run_L")
+
+	calls := map[string][]string{}
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeReferences {
+			calls[e.From] = append(calls[e.From], e.To)
+		}
+	}
+	assert.Equal(t, []string{"unresolved::first"}, calls[methods[0]])
+	assert.Equal(t, []string{"unresolved::second"}, calls[methods[1]])
+}
+
+func TestObjCExtractor_MethodNamedLikeItsClassKeepsOneNode(t *testing.T) {
+	const src = `@implementation Widget
++ (instancetype)Widget {
+    return nil;
+}
+@end
+`
+	res, err := NewObjCExtractor().Extract("a.m", []byte(src))
+	require.NoError(t, err)
+
+	var kinds []graph.NodeKind
+	for _, n := range res.Nodes {
+		if n.ID == "a.m::Widget" {
+			kinds = append(kinds, n.Kind)
+		}
+	}
+	assert.Equal(t, []graph.NodeKind{graph.KindType}, kinds)
+}

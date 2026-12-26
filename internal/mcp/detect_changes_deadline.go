@@ -94,8 +94,16 @@ func detectAnswerDeadline(req mcp.CallToolRequest) (time.Time, bool) {
 // its writes lie there, instead of getting no answer at all. answered is false
 // when the caller did not ask. Both answers use the same resolved target.
 func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRequest, target detectTarget) (result *mcp.CallToolResult, answered bool) {
-	deadline, ok := detectAnswerDeadline(req)
-	if !ok {
+	var deadline time.Time
+	if publication, _ := ctx.Value(detectPublicationKey{}).(*detectPublication); publication != nil {
+		deadline = publication.answerBy
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return s.detectDeadlinePending(ctx, req, target), true
+		}
+	} else {
+		deadline, _ = detectAnswerDeadline(req)
+	}
+	if deadline.IsZero() {
 		return nil, false
 	}
 	if callerDeadline, ok := ctx.Deadline(); ok && !deadline.Before(callerDeadline) {
@@ -159,6 +167,10 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 	if err := ctx.Err(); err != nil {
 		return mcp.NewToolResultError(err.Error()), true
 	}
+	return s.detectDeadlinePending(ctx, req, target), true
+}
+
+func (s *Server) detectDeadlinePending(ctx context.Context, req mcp.CallToolRequest, target detectTarget) *mcp.CallToolResult {
 	pending := map[string]any{
 		"changed_symbols": []any{}, "changed_files": []string{}, "file_changes": []any{},
 		"impact_seed_ids": []string{},
@@ -166,15 +178,17 @@ func (s *Server) detectChangesByDeadline(ctx context.Context, req mcp.CallToolRe
 		"summary": "the full answer was not ready by answer_deadline; this names the tree being diffed",
 		"scope":   target.scope, "repo": target.prefix, "repo_root": target.root,
 	}
+	publication, _ := ctx.Value(detectPublicationKey{}).(*detectPublication)
+	publication.apply(pending, false)
 	if target.file != "" {
 		pending["target_file"] = target.file
 	}
 	if isCompact(req) {
-		return mcp.NewToolResultText(compactDetectConsumer(pending, nil, nil, relationFreshness{})), true
+		return mcp.NewToolResultText(compactDetectConsumer(pending, nil, nil, relationFreshness{}))
 	}
 	res, err := s.respondJSONOrTOON(ctx, req, pending)
 	if err != nil {
-		return mcp.NewToolResultError(err.Error()), true
+		return mcp.NewToolResultError(err.Error())
 	}
-	return res, true
+	return res
 }

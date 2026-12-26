@@ -1,6 +1,10 @@
 package indexer
 
 import (
+	"errors"
+
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 )
@@ -16,11 +20,12 @@ import (
 // paths (they are stamped at extraction time, before applyRepoPrefix
 // rewrites the node ids). This helper replicates that same prefix
 // transform so the persisted node_id matches the final graph node id the
-// resolver looks up by, independent of when applyRepoPrefix ran. Each
-// file's prior rows are deleted first so a reindex replaces them cleanly.
-func (idx *Indexer) persistConstValues(result *parser.ExtractionResult) {
-	rows, files := idx.prepareConstValues(result)
-	persistConstantValueRows(idx.graph, idx.repoPrefix, files, rows)
+// resolver looks up by, independent of when applyRepoPrefix ran. The
+// rows replace the file's prior ones, also when the file has no literal
+// constant left.
+func (idx *Indexer) persistConstValues(graphPath string, result *parser.ExtractionResult) {
+	rows, _ := idx.prepareConstValues(result)
+	idx.persistConstantValueRows(idx.graph, []string{graphPath}, rows)
 }
 
 func (idx *Indexer) prepareConstValues(result *parser.ExtractionResult) ([]graph.ConstantValueRow, []string) {
@@ -48,11 +53,16 @@ func (idx *Indexer) prepareConstValues(result *parser.ExtractionResult) ([]graph
 	return rows, files
 }
 
-func persistConstantValueRows(target graph.Store, repoPrefix string, files []string, rows []graph.ConstantValueRow) {
+// persistConstantValueRows makes rows everything that is stored for files. A
+// failure leaves the prior rows in place and is logged, except on a delta
+// writer without a side store: it keeps no constant values at all.
+func (idx *Indexer) persistConstantValueRows(target graph.Store, files []string, rows []graph.ConstantValueRow) {
 	cw, ok := target.(graph.ConstantValueWriter)
-	if !ok || len(rows) == 0 {
+	if !ok || len(files) == 0 {
 		return
 	}
-	_ = cw.DeleteConstantValuesByFiles(repoPrefix, files)
-	_ = cw.BulkSetConstantValues(repoPrefix, rows)
+	if err := cw.ReplaceConstantValuesByFiles(idx.repoPrefix, files, rows); err != nil && !errors.Is(err, graph.ErrConstantProjectionUnsupported) {
+		idx.logger.Warn("indexer: persist constant values failed; keeping the prior rows",
+			zap.String("repo", idx.repoPrefix), zap.Int("files", len(files)), zap.Error(err))
+	}
 }

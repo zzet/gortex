@@ -251,12 +251,19 @@ const (
 // parameter rules of VerifyChanges. It reads no callers.
 func CompareSignature(g graph.Reader, node *graph.Node, proposed string) SignatureMatch {
 	stored, _ := node.Meta["signature"].(string)
-	stored, proposed = strings.Join(strings.Fields(stored), " "), strings.Join(strings.Fields(proposed), " ")
+	// Rust line comments end at a newline. Collapsing whitespace before
+	// parsing can hide parameters, or equate two different literal values.
+	stored, proposed = strings.TrimSpace(stored), strings.TrimSpace(proposed)
 	if stored == "" || proposed == "" {
 		return SignatureUnknown
 	}
 	if stored == proposed {
 		return SignatureSame
+	}
+	if node.Language != "rust" || (!strings.ContainsAny(stored, `/"!`) && !strings.ContainsAny(proposed, `/"!`)) {
+		if strings.Join(strings.Fields(stored), " ") == strings.Join(strings.Fields(proposed), " ") {
+			return SignatureSame
+		}
 	}
 	var scratch VerifyResult
 	imports := rustContractImports(g, node, rustImportCache{})

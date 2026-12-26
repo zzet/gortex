@@ -129,8 +129,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 
 	var landed []*graph.Edge
 	if prior != nil {
-		changed := prior.changedNames(g)
-		reusable := prior.reusableRegistrations(g, candidates, changed, goPackages)
+		reusable := prior.reusableRegistrations(g, candidates, goPackages)
 		resolve := candidates[:0:0]
 		for i, edge := range candidates {
 			regs, ok := reusable[i]

@@ -174,6 +174,7 @@ func (s *Server) handleGetChurnRate(ctx context.Context, req mcp.CallToolRequest
 		}
 		return rows[i].ID < rows[j].ID
 	})
+	total := len(rows)
 	truncated := false
 	if len(rows) > limit {
 		rows = rows[:limit]
@@ -182,7 +183,7 @@ func (s *Server) handleGetChurnRate(ctx context.Context, req mcp.CallToolRequest
 
 	return s.respondJSONOrTOON(ctx, req, map[string]any{
 		"symbols":       rows,
-		"total":         len(rows),
+		"total":         total,
 		"truncated":     truncated,
 		"scanned_files": len(seenFiles),
 		"sort_by":       sortBy,

@@ -587,6 +587,7 @@ func (r *reviewBatchRunner) add(ctx context.Context, target astquery.Target, met
 	key := fmt.Sprintf("%s%d", r.keyPrefix, r.nextIdx)
 	r.nextIdx++
 	target.GraphPath = key
+	target.RelPath = meta.relPath
 	r.metas[key] = meta
 	r.targets = append(r.targets, target)
 	r.batchBytes += sz
@@ -936,7 +937,7 @@ func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangese
 
 		eligible := !f.UnsafeNewPath &&
 			(len(f.Hunks) > 0 || f.Kind == analysis.FileAdded) &&
-			!astquery.IsTestPath(fs.absPath) &&
+			!astquery.IsTestPath(f.NewPath) &&
 			reviewLangs[fs.lang] &&
 			!seenRulepackPath[f.NewPath]
 		if eligible {
@@ -1311,7 +1312,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 				}
 			}
 			fs.absPath = syntheticAbsPath(opts.repoRoot, f.NewPath, f.UnsafeNewPath)
-			prelimRulepack := (len(f.Hunks) > 0) && !astquery.IsTestPath(fs.absPath) && reviewLangs[fs.lang]
+			prelimRulepack := (len(f.Hunks) > 0) && !astquery.IsTestPath(f.NewPath) && reviewLangs[fs.lang]
 			if !prelimRulepack && opts.needImpact {
 				if !pkNew {
 					if l, _ := ensureNonRulepackIndexed(f.NewPath, f.UnsafeNewPath); l != "" && fs.lang == "" {
@@ -1330,7 +1331,7 @@ func (s *Server) preparePastedDiffChangeset(ctx context.Context, opts reviewChan
 			fs.absPath = syntheticAbsPath(opts.repoRoot, f.NewPath, f.UnsafeNewPath)
 		}
 		fs.rulepackEligible = (len(f.Hunks) > 0 || f.Kind == analysis.FileAdded) &&
-			!astquery.IsTestPath(fs.absPath) &&
+			!astquery.IsTestPath(f.NewPath) &&
 			reviewLangs[fs.lang]
 
 		// Zero-hunk entries handled before anchor checks.
@@ -2658,11 +2659,11 @@ func (s *Server) collectReviewRulepackTargets(
 			continue
 		}
 		abs, err := s.resolveNodePath(ctx, fileNode)
-		if err != nil || astquery.IsTestPath(abs) {
+		if err != nil {
 			continue
 		}
 		root, rel, ok := s.reviewCheckoutRelPath(ctx, fileNode, abs)
-		if !ok {
+		if !ok || astquery.IsTestPath(rel) {
 			continue
 		}
 		conf := confineFor(root)
@@ -2675,10 +2676,10 @@ func (s *Server) collectReviewRulepackTargets(
 		}
 		group := make([]astquery.Target, 0, 2)
 		if wantBase {
-			group = append(group, astquery.Target{AbsPath: abs, GraphPath: fileNode.FilePath, Language: lang, Source: data})
+			group = append(group, astquery.Target{AbsPath: abs, RelPath: rel, GraphPath: fileNode.FilePath, Language: lang, Source: data})
 		}
 		if wantTSX {
-			group = append(group, astquery.Target{AbsPath: abs, GraphPath: fileNode.FilePath, Language: "tsx", Source: data})
+			group = append(group, astquery.Target{AbsPath: abs, RelPath: rel, GraphPath: fileNode.FilePath, Language: "tsx", Source: data})
 		}
 		if err := emit(group, len(data)); err != nil {
 			return err

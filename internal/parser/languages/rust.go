@@ -290,7 +290,18 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				}
 				calls = append(calls, c)
 			}
-			scanRustMacroCalls(inv.Node, src, &calls)
+			for _, mc := range scanRustMacroCalls(inv.Node, src) {
+				calls = append(calls, rustDeferredCall{
+					name:         mc.name,
+					receiver:     mc.receiver,
+					path:         mc.path,
+					line:         mc.line,
+					isSelector:   mc.isSelector,
+					viaMacro:     mc.macroName,
+					isMacro:      mc.isMacro,
+					localBinding: !mc.isSelector && mc.path == "" && !mc.isMacro && rustCallHasLocalBinding(inv.Node, mc.name, src),
+				})
+			}
 
 		case m.Captures["lvar.def"] != nil:
 			d := rustDeferredLet{

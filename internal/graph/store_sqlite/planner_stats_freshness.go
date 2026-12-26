@@ -103,8 +103,8 @@ import (
 //
 // The price of that scoping, stated so nobody reads it as free: a store growing
 // proportionally pays TWO verdicts per doubling rather than one. The critical
-// list holds ten indexes — seven on nodes, three on edges — so a doubling costs
-// up to ten gate-holding boundaries (seven for the nodes verdict, three for the
+// list holds twelve indexes — nine on nodes, three on edges — so a doubling costs
+// up to twelve gate-holding boundaries (nine for the nodes verdict, three for the
 // edges one) spread over however many pipeline boundaries the budget takes to
 // finish them, and recycles the read pool twice, once per completed family.
 // That is the intended trade: the alternative is one verdict per doubling with
@@ -1545,7 +1545,7 @@ func (s *Store) plannerStatsPresentIndexList(ctx context.Context) ([]string, err
 // plannerStatsWorkList scopes a refresh to the indexes one verdict is actually
 // about.
 //
-// The batch refresh analyzes all ten critical indexes, which is right for a
+// The batch refresh analyzes all twelve critical indexes, which is right for a
 // cold-load finalize — it owns the store and every index was just rebuilt —
 // and wrong for a growth verdict at runtime, where the gate is taken and
 // released once per index and the cost is paid against live traffic. A
@@ -1820,7 +1820,7 @@ type plannerStatsFamilies struct {
 // index sits on, and the difference is the whole point. The growth rules read
 // exactly three rows — nodes_by_kind (falling back to nodes_by_file) and
 // edges_by_kind — so those are the only rows an ANALYZE can bring back into
-// agreement with the store. Seven critical indexes sit on nodes; a pass that
+// agreement with the store. Nine critical indexes sit on nodes; a pass that
 // rebuilt only nodes_go_receiver_type (the work list a receiver-only "missing:"
 // verdict produces) has not touched the row the nodes verdict is judged from,
 // and moving the nodes anchor for it lets the nodes family reach FOUR times the

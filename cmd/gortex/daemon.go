@@ -163,13 +163,13 @@ func init() {
 	daemonStartCmd.Flags().StringVar(&daemonHTTPAddr, "http-addr", "",
 		"also expose /mcp and /v1 on this TCP address (e.g. 127.0.0.1:7411); non-empty overrides $GORTEX_DAEMON_HTTP_ADDR and daemon.http_addr config; unset in all three disables HTTP")
 	daemonStartCmd.Flags().StringVar(&daemonHTTPAuthToken, "http-auth-token", "",
-		"bearer token required on every Streamable HTTP request; prefer $GORTEX_DAEMON_HTTP_TOKEN, since a flag value is visible to other local users in the process list (empty allows unauthenticated localhost binds)")
+		"bearer token required for protected /mcp and /v1 requests, including on loopback; GET and HEAD /healthz are public. Prefer $GORTEX_DAEMON_HTTP_TOKEN to keep the token out of the process list. With neither set, a loopback bind uses the http-token file in the config directory, created on first use")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPAllowedOrigins, "http-allowed-origin", nil,
 		"web origin permitted to call /mcp and /v1 cross-origin (e.g. https://ui.example); repeatable. Empty refuses every browser origin — a loopback bind is reachable from any page the user visits")
 	daemonStartCmd.Flags().StringVar(&daemonHTTPCORSOrigin, "cors-origin", "",
 		"CORS response origin for /mcp and /v1 (default: disabled); browser access also requires --http-allowed-origin, even with '*'")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPAllowedHosts, "http-allowed-host", nil,
-		"extra Host name a token-less HTTP listener answers to, on /mcp and every /v1 route (localhost, 127.0.0.1 and [::1] always work); repeatable")
+		"extra Host name accepted by the HTTP Host check when no token is configured (localhost, 127.0.0.1 and [::1] always work); repeatable")
 	daemonStartCmd.Flags().StringSliceVar(&daemonHTTPConversationAllow, "conversation-host", nil,
 		"older spelling of --http-allowed-host; repeatable")
 	daemonStartCmd.Flags().StringVar(&daemonBackend, "backend", "sqlite",
@@ -187,7 +187,7 @@ func init() {
 	daemonStartCmd.Flags().StringVar(&daemonToolsMode, "tools-mode", "",
 		"how a --tools preset hides tools: hide (remove from tools/list + block calls) or defer (keep reachable via tools_search). Default hide")
 	daemonLogsCmd.Flags().IntVarP(&daemonTail, "tail", "n", 50,
-		"show only the last N log lines")
+		"show only the last N log lines (<= 0 shows every line)")
 	daemonStatusCmd.Flags().BoolVarP(&daemonStatusWatch, "watch", "w", false,
 		"continuously refresh the status until interrupted (alt-screen buffer)")
 	daemonStatusCmd.Flags().DurationVar(&daemonStatusInterval, "interval", 2*time.Second,
@@ -332,11 +332,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	httpAddr := resolveDaemonHTTPAddr(daemonHTTPAddr, os.Getenv("GORTEX_DAEMON_HTTP_ADDR"), gc)
 	var httpHandoff *migrationHTTPHandler
 	if httpAddr != "" {
-		token := daemonHTTPAuthToken
-		if token == "" {
-			token = os.Getenv("GORTEX_DAEMON_HTTP_TOKEN")
-		}
-		if err := httpTokenRequirementError(httpAddr, token); err != nil {
+		if err := httpTokenRequirementError(httpAddr, configuredDaemonHTTPToken()); err != nil {
 			startupReporter.Fail(err)
 			return err
 		}
@@ -651,27 +647,14 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	// TCP address using the in-process streamable.Transport;
 	// per-request session state is replayed out of an in-memory
 	// store so multiple workers / reverse-proxies could later share
-	// it. The auth token is mandatory for non-localhost binds —
-	// exposing an unauthenticated MCP server on an external
-	// interface is a footgun, not a feature.
+	// it. Protected routes always require a token. A loopback listener
+	// without a usable token can still serve the liveness probe.
 	if httpAddr != "" {
-		token := daemonHTTPAuthToken
-		if token == "" {
-			token = os.Getenv("GORTEX_DAEMON_HTTP_TOKEN")
-		}
-		if err := httpTokenRequirementError(httpAddr, token); err != nil {
+		if err := httpTokenRequirementError(httpAddr, configuredDaemonHTTPToken()); err != nil {
 			return err
 		}
-		// Resolve the expected token per request so $GORTEX_DAEMON_HTTP_TOKEN
-		// can be rotated without restarting the daemon. The flag, when set,
-		// is fixed for the process lifetime and wins; otherwise the env var
-		// is re-read on every request.
-		tokenFn := func() string {
-			if daemonHTTPAuthToken != "" {
-				return daemonHTTPAuthToken
-			}
-			return os.Getenv("GORTEX_DAEMON_HTTP_TOKEN")
-		}
+		tokenFn, tokenFile, tokenErr := daemonHTTPTokenSource(logger)
+		srv.SetHTTPToken(tokenFile, tokenErr)
 		// Router was already wired into the dispatcher above; reuse
 		// it here so the streamable transport sees the same proxy
 		// fan-out for cross-workspace tool calls.
@@ -730,7 +713,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		httpHandoff.publish(composeDaemonHTTPHandler(streamH, v1, tokenFn, daemonHTTPCORSOrigin))
 		logger.Info("daemon: HTTP surface configured (/mcp + /v1)",
 			zap.String("addr", httpAddr),
-			zap.Bool("authenticated", token != ""),
+			zap.Bool("authenticated", tokenFn() != ""),
 			zap.String("cors_origin", daemonHTTPCORSOrigin))
 	}
 
@@ -972,7 +955,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		compactionScheduled = scheduleDaemonCompactionWithGate(compactionTask, warmupTask, compactionGate, state, logger)
 		if warmup != nil && warmup.resolveErr != nil {
 			catchupTask.start(func(ctx context.Context) {
-				retryWarmupCatchup(ctx, state, controller, logger, warmup, start, warmupCatchupRetryDelays)
+				retryWarmupCatchup(ctx, state, controller, logger, warmup, start, catchupRetryDelays(warmup))
 			})
 		}
 	})
@@ -2116,6 +2099,15 @@ func renderDaemonHeader(w io.Writer, st daemon.StatusResponse) {
 			st.KillAtArmed, killpoint.EnvVar)})
 	}
 	t.AppendRow(table.Row{"socket", st.SocketPath})
+	if st.HTTPAddr != "" {
+		listen := st.HTTPAddr
+		if st.HTTPTokenError != "" {
+			listen += " (/mcp and /v1 refuse every request: " + st.HTTPTokenError + ")"
+		} else if st.HTTPTokenFile != "" {
+			listen += " (token in " + st.HTTPTokenFile + ")"
+		}
+		t.AppendRow(table.Row{"http", listen})
+	}
 	t.AppendRow(table.Row{"uptime", formatDuration(time.Duration(st.UptimeSeconds) * time.Second)})
 	switch {
 	case st.Ready && st.IndexHealthError != "":
@@ -3040,6 +3032,9 @@ func daemonControlClient() (*daemon.Client, error) {
 // tailLines returns the last n lines of f. Used by `daemon logs`. Small
 // implementation — log files are capped at a few MB so we can afford a
 // full read and slice rather than seeking from the end.
+//
+// n <= 0 means "every line": a negative --tail made the trim slice past the
+// end of the buffer (out[len(out)-n:]) and panic with a slice out of range.
 func tailLines(f io.Reader, n int) ([]string, error) {
 	buf, err := io.ReadAll(f)
 	if err != nil {
@@ -3057,7 +3052,7 @@ func tailLines(f io.Reader, n int) ([]string, error) {
 	if start < len(buf) {
 		out = append(out, string(buf[start:]))
 	}
-	if len(out) > n {
+	if n > 0 && len(out) > n {
 		out = out[len(out)-n:]
 	}
 	return out, nil

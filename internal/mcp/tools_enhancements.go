@@ -472,12 +472,7 @@ func (s *Server) handlePrefetchContext(ctx context.Context, req mcp.CallToolRequ
 	}
 
 	// Gather recent symbols from parameter or session state.
-	var recentIDs []string
-	if recentStr != "" {
-		for id := range strings.SplitSeq(recentStr, ",") {
-			recentIDs = append(recentIDs, strings.TrimSpace(id))
-		}
-	}
+	recentIDs := splitSymbolIDField(recentStr)
 	if len(recentIDs) == 0 {
 		sess := s.sessionFor(ctx)
 		sess.mu.Lock()
@@ -5965,9 +5960,9 @@ func (s *Server) handleRecordFeedback(ctx context.Context, req mcp.CallToolReque
 		return mcp.NewToolResultError("task is required"), nil
 	}
 
-	useful := splitCSV(req.GetString("useful", ""))
-	notNeeded := splitCSV(req.GetString("not_needed", ""))
-	missing := splitCSV(req.GetString("missing", ""))
+	useful := splitSymbolIDField(req.GetString("useful", ""))
+	notNeeded := splitSymbolIDField(req.GetString("not_needed", ""))
+	missing := splitSymbolIDField(req.GetString("missing", ""))
 
 	if len(useful) == 0 && len(notNeeded) == 0 && len(missing) == 0 {
 		return mcp.NewToolResultError("at least one of useful, not_needed, or missing must be provided"), nil

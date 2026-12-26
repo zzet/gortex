@@ -17,6 +17,10 @@ type pyScope struct {
 	names  map[string]*pyName
 	// outer sends a name declared `global` or `nonlocal` to its scope.
 	outer map[string]*pyScope
+	// modules holds the dotted modules the file imports without an alias,
+	// parent packages included: `import a.b.c` adds `a.b` and `a.b.c`. All
+	// scopes of a file share it.
+	modules map[string]bool
 }
 
 type pyScopeKind int
@@ -81,7 +85,13 @@ func (p *pyScopes) isModuleClass(s *pyScope, name string) bool {
 }
 
 func newPyScope(parent *pyScope, kind pyScopeKind) *pyScope {
-	return &pyScope{parent: parent, kind: kind, names: map[string]*pyName{}}
+	s := &pyScope{parent: parent, kind: kind, names: map[string]*pyName{}}
+	if parent != nil {
+		s.modules = parent.modules
+	} else {
+		s.modules = map[string]bool{}
+	}
+	return s
 }
 
 // lookup returns what name is bound to where scope s runs, nil for a built-in
@@ -102,13 +112,22 @@ func (s *pyScope) lookup(name string) *pyName {
 }
 
 // lookupImport returns the module path behind a call's receiver or name. Only
-// the first part of a dotted receiver (`os.path`) is a name.
+// the first part of a dotted receiver (`os.path`) is a name; the parts after
+// it count as far as the file imports them as a module.
 func (s *pyScope) lookupImport(receiver string) (string, bool) {
 	head, _, _ := strings.Cut(receiver, ".")
-	if n := s.lookup(head); n != nil && n.importPath != "" {
-		return n.importPath, true
+	n := s.lookup(head)
+	if n == nil || n.importPath == "" {
+		return "", false
 	}
-	return "", false
+	if n.importPath == head {
+		for m := receiver; len(m) > len(head); m = m[:strings.LastIndexByte(m, '.')] {
+			if s.modules[m] {
+				return m, true
+			}
+		}
+	}
+	return n.importPath, true
 }
 
 // isRelativeImport reports whether a relative import binds the receiver.
@@ -365,7 +384,12 @@ func (w *pyScopeWalk) imports(n *sitter.Node, s *pyScope) {
 		switch c.Type() {
 		case "dotted_name":
 			path = c.Content(w.src)
-			name, _, _ = strings.Cut(path, ".") // `import os.path` binds `os`
+			name, _, _ = strings.Cut(path, ".")
+			// `import os.path` binds `os`, the package.
+			for m := path; len(m) > len(name); m = m[:strings.LastIndexByte(m, '.')] {
+				s.modules[m] = true
+			}
+			path = name
 		case "aliased_import":
 			if p, a := c.ChildByFieldName("name"), c.ChildByFieldName("alias"); p != nil && a != nil {
 				path, name = p.Content(w.src), a.Content(w.src)

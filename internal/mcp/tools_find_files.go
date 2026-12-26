@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphpath"
 	querypkg "github.com/zzet/gortex/internal/query"
 )
 
@@ -35,7 +36,7 @@ func (s *Server) registerFindFilesTool() {
 			mcp.WithString("query", mcp.Description("Filename or path substring to match (case-insensitive). Ranked basename-exact > prefix > substring > path-substring.")),
 			mcp.WithString("glob", mcp.Description("Path glob over the repo-relative path. `*` stays within a segment, `**` crosses segments anywhere, `dir/*` is a directory prefix (whole subtree), a bare basename pattern like `*_test.go` matches basenames. ANDed with `query` when both are given.")),
 			mcp.WithBoolean("fuzzy", mcp.Description("Also accept fuzzy subsequence matches of `query` against the basename (e.g. \"tcgo\" matches \"tools_coding.go\"). Lowest-ranked. Default false.")),
-			mcp.WithString("path", mcp.Description("Restrict to one or more anchored sub-path prefixes (comma-separated), repo-root-relative — the monorepo-service slice.")),
+			mcp.WithString("path", mcp.Description(searchPathDescription)),
 			mcp.WithString("repo", mcp.Description("Restrict to a single repository prefix.")),
 			mcp.WithString("project", mcp.Description("Restrict to repositories in a specific project.")),
 			mcp.WithString("workspace", mcp.Description("Restrict to the active workspace slug; daemon sessions may only name their own workspace.")),
@@ -95,11 +96,11 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 	// off the normalised pattern, because that is what the matcher sees —
 	// reading them off the raw string let a native-separator glob count as
 	// one segment here and expand to many at match time.
-	compiledGlob := compileGlob(glob)
-	if compiledGlob.tooComplex() {
+	compiledGlob := graphpath.CompileGlob(glob)
+	if compiledGlob.TooComplex() {
 		return mcp.NewToolResultError(fmt.Sprintf(
 			"find_files: `glob` is too large (%d bytes, %d segments); the limits are %d bytes and %d segments",
-			len(compiledGlob.pattern), compiledGlob.segmentCount(), maxGlobBytes, maxGlobSegments)), nil
+			len(glob), compiledGlob.SegmentCount(), graphpath.MaxGlobBytes, graphpath.MaxGlobSegments)), nil
 	}
 	fuzzy := req.GetBool("fuzzy", false)
 	if debug {
@@ -126,8 +127,7 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 	if applyPinnedRepo(&resolved, pf.pinnedRepo) {
 		return s.respondScopedJSONOrTOON(ctx, req, map[string]any{"query": query, "glob": glob, "files": []fileHit{}, "count": 0, "truncated": false}, resolved)
 	}
-	pathFilter := normalizePathPrefixes(pf.paths)
-	activeRepos := scopedRepoPrefixes(pf.tracked, resolved.RepoAllow)
+	filters := compileSearchPaths(pf.paths, scopedRepoPrefixes(pf.tracked, resolved.RepoAllow))
 	scopeOpts := querypkg.QueryOptions{
 		WorkspaceID: resolved.WorkspaceID,
 		ProjectID:   resolved.ProjectID,
@@ -198,7 +198,7 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 		if !granted {
 			rel = repoRelativePath(n)
 		}
-		if len(pathFilter) > 0 && ((granted && !pathMatchesAnyPrefix(rel, pathFilter)) || (!granted && !nodeMatchesPathFilter(n, pathFilter, activeRepos))) {
+		if !filters.match(n.RepoPrefix, rel) {
 			continue
 		}
 		pathAccepted++
@@ -206,7 +206,7 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 
 		score := 0
 		if glob != "" {
-			if !compiledGlob.match(rel) {
+			if !compiledGlob.Match(rel) {
 				continue
 			}
 			score += 5
@@ -271,7 +271,7 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 		if pathAccepted == 0 {
 			response["coverage"] = "no_indexed_files"
 		}
-		if glob == "" && !fuzzy && len(pathFilter) == 0 && s.fileQueryExcluded(ctx, resolved, query) {
+		if glob == "" && !fuzzy && !filters.restricted() && s.fileQueryExcluded(ctx, resolved, query) {
 			response["query_path_excluded_by_policy"] = true
 			response["scope_note"] = "No matching indexed or granted files in scope. As a repository-relative path the query is excluded by index policy; file existence was not checked."
 		}
@@ -286,7 +286,7 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 // A filename query is a substring, not an exact path. Qualify only its
 // literal spelling against one known index policy, never probe for a miss.
 func (s *Server) fileQueryExcluded(ctx context.Context, scope ResolvedScope, query string) bool {
-	if len(query) > maxGlobBytes || path.IsAbs(query) || path.Clean(query) != query || strings.ContainsAny(query, `\*?[]`) {
+	if len(query) > graphpath.MaxGlobBytes || path.IsAbs(query) || path.Clean(query) != query || strings.ContainsAny(query, `\*?[]`) {
 		return false
 	}
 	view := requestViewFromContext(ctx)
