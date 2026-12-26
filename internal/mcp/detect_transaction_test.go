@@ -156,7 +156,10 @@ func TestDetectTransactionDurableVerdict(t *testing.T) {
 }
 
 func TestDetectTransactionAdmissionRefused(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "facade-v1")
 	f := newViewStack(t)
+	checkoutMutationGit(t, f.worktreeRoot, "init", "--initial-branch=main")
+	checkoutMutationGit(t, f.worktreeRoot, "commit", "--allow-empty", "-m", "base")
 	checkout, found, err := f.store.Catalog().GetCheckout(t.Context(), viewTestWorktree)
 	require.NoError(t, err)
 	require.True(t, found)
@@ -165,12 +168,28 @@ func TestDetectTransactionAdmissionRefused(t *testing.T) {
 	state := &batchTransactionState{done: make(chan struct{}), physical: &physicalBatchJournal{}}
 	f.srv.batchTransactions.Store(r.TransactionID, state)
 	f.srv.refreshCheckoutBatchGraph(t.Context(), state, r, errors.New("checkout admission refused"))
-	ctx := withCheckoutControl(t.Context(), &checkoutControlScope{Checkout: checkout, RepoPrefix: "repo", CheckoutScoped: true})
-	status, detail := f.srv.waitDetectTransaction(ctx, detectTarget{root: f.worktreeRoot, prefix: "repo"}, r.TransactionID)
-	require.Equal(t, mutationGraphFailed, status)
-	require.Equal(t, "checkout admission refused", detail)
-	observed, err := f.srv.batchTransactionStatus(ctx, r.TransactionID)
-	require.NoError(t, err)
-	require.Equal(t, status, observed.GraphStatus)
+	observe := func(operation, key string) map[string]any {
+		t.Helper()
+		return lifecycleResultPayload(t, f.callRegisteredWithView(t, "change", map[string]any{
+			"operation": operation,
+			"options":   map[string]any{key: r.TransactionID},
+			"output":    map[string]any{"format": "json"},
+		}))
+	}
+	receipt := observe("receipt", "transaction_id")
+	require.Equal(t, "failed", receipt["graph_status"])
+	require.Equal(t, "checkout admission refused", receipt["error"])
+	require.Contains(t, receipt["recovery_hint"], "Replay identical changes with the same transaction_id")
+	detect := observe("detect", "after_transaction")
+	require.Equal(t, "failed", detect["publication_status"])
+	require.Contains(t, detect["detail"], "checkout admission refused")
+	require.Contains(t, detect["detail"], receipt["recovery_hint"])
 	require.Equal(t, "pending", state.snapshot().GraphStatus, "observation must not prevent replay")
+
+	// A terminal failure can also have an error and no ticket, but replay
+	// cannot re-admit it.
+	r.GraphStatus, r.Error = "failed", "checkout conflict"
+	state.publish(r, true)
+	require.NotContains(t, observe("receipt", "transaction_id"), "recovery_hint")
+	require.Equal(t, "checkout conflict", observe("detect", "after_transaction")["detail"])
 }

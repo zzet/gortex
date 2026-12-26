@@ -31,6 +31,9 @@ func (s *Server) waitDetectTransaction(ctx context.Context, target detectTarget,
 			}
 			continue
 		}
+		if receipt.admissionRefused {
+			return mutationGraphFailed, receipt.Error + ". " + batchReplayHint
+		}
 		status, tickets := s.batchPublicationStatus(&receipt, &target)
 		if status == mutationGraphPending {
 			for _, ticket := range tickets {

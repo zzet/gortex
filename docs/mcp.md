@@ -1130,12 +1130,12 @@ Gortex captures every large tool response into a bounded per-session ring; these
 
 `publication_wait_ms` measures the wait. Read `publication_status` separately from graph freshness and `complete`:
 
-- `fresh`: publication covered the edit. A later successful generation of the same watched path can cover an earlier one. Detection reads the current diff, not a snapshot of the edit.
+- `fresh`: publication covered the edit. A later successful generation of the same watched path can cover an earlier one. Detection reads the current diff, not a snapshot of the edit. If other edits are still pending, use `require_fresh:true` to wait for the current tree rather than repeating the receipt wait.
 - `pending`: retry with the same selector and a later deadline.
 - `superseded`: the checkout or committed version was replaced. Use the newer receipt or detect the current tree.
-- `failed`: inspect `change.receipt` and correct the publication error. Waiting longer does not repair it. A repair can clear the publication barrier without rewriting the original failure in `graph_status`.
+- `failed`: inspect `change.receipt`. If the checkout refused batch admission and the response recommends replay, resend the identical batch with the same `transaction_id` to retry publication without repeating the writes. Otherwise correct the publication error. Waiting longer does not repair it. A repair can clear the publication barrier without rewriting the original failure in `graph_status`.
 
-Unpublished answers are incomplete and have no symbols or impact seeds. The daemon keeps individual receipts in memory. A terminal batch journal can survive a restart, but missing or expired evidence cannot be waited on. Verify the selected checkout and run detection without either selector; do not reapply a committed edit.
+Unpublished answers are incomplete and have no symbols or impact seeds. The daemon keeps individual receipts in memory. A terminal batch journal can survive a restart, but missing or expired evidence cannot be waited on. Verify the selected checkout and run detection without either selector; do not submit a committed edit as a new transaction.
 
 Identical concurrent `detect_changes` calls on a repository's primary checkout share one computation of the symbol join and impact walk while the graph stays the same, so a client that retries after a timeout does not start a second one. A call that starts after a change was indexed computes its own answer. Each call still runs its own git diff and freshness wait and shapes its own response. A call that joined another's computation carries `coalesced:true` and `coalesced_age_ms`; if its deadline comes first it answers with the changed files, no symbols, `lowering_truncated:true` and `complete:false`. The computation stops when the last waiting call leaves, and nothing is cached once it ends.
 

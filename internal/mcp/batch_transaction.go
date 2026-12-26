@@ -116,6 +116,8 @@ type batchTransactionReceipt struct {
 	// ParseGate lists the files allow_parse_errors let through with new
 	// parse errors, as edit_file reports its override.
 	ParseGate []batchParseGateFile `json:"parse_gate,omitempty"`
+	// Read-only verdict; not part of the durable journal or the replay decision.
+	admissionRefused bool
 }
 
 type batchTransactionState struct {
@@ -1508,6 +1510,7 @@ func (s *Server) batchTransactionEvidence(ctx context.Context, transactionID str
 		// A refused checkout admission has no completion signal. Only change
 		// this read's verdict; identical replay can still recover the journal.
 		receipt.GraphStatus = "failed"
+		receipt.admissionRefused = true
 	}
 	return batchPublicationSnapshot(receipt, owned, s.mutationReceiptState), state, nil
 }

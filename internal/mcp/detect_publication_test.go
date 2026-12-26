@@ -97,6 +97,15 @@ func TestDetectPublicationDeadlineAndTerminalResults(t *testing.T) {
 	require.NotContains(t, ordinary, "publication_status")
 	require.NotEmpty(t, ordinary["changed_symbols"])
 
+	// The selected receipt is covered, but another changed file is not.
+	other := writeUnindexed(t, root, "caller.go", "package p\n\nfunc Caller() { Target(); Target() }\n")
+	pendingFreshnessReceipt(s, "mutation-15", "", other, 15)
+	lagging := lifecycleResultPayload(t, call(map[string]any{"after_receipt": ticket.id, "wait_deadline": deadline()}))
+	require.Equal(t, "fresh", lagging["publication_status"])
+	require.Equal(t, "pending", lagging["graph_freshness"])
+	require.Contains(t, lagging["detail"], "require_fresh:true")
+	require.NotContains(t, lagging["detail"], "same after_receipt")
+
 	failed := pendingFreshnessReceipt(s, "mutation-14", "", path, 14)
 	completeFreshnessReceipt(failed, indexer.MutationResult{RequestedGeneration: 14, Err: errors.New("failed")})
 	compact := freshnessToolResultText(call(map[string]any{"after_receipt": failed.id, "compact": true}))

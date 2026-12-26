@@ -37,8 +37,10 @@ func (p *detectPublication) apply(result map[string]any, graphPending bool) {
 			result["detail"] = p.failure
 		}
 	}
-	if p.status == mutationGraphPending || graphPending {
-		result["detail"] = "Graph data is pending. Repeat with the same " + p.selector + " and a later wait_deadline."
+	if p.status == mutationGraphPending {
+		result["detail"] = "Publication is pending. Repeat with the same " + p.selector + " and a later wait_deadline."
+	} else if p.status == mutationGraphFresh && graphPending && !p.freshness.requireFresh {
+		result["detail"] = `The edit is covered but the graph is still pending. For current symbols, use require_fresh:true, freshness_scope:"relations" and a future RFC3339 wait_deadline.`
 	}
 }
 

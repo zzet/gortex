@@ -171,10 +171,12 @@ func (r batchProjectionResponse) referenceLine() string {
 	return line
 }
 
+const batchReplayHint = "Replay identical changes with the same transaction_id to recover the original transaction."
+
 func (s *Server) batchProjectionResponse(receipt batchTransactionReceipt) batchProjectionResponse {
 	response := batchProjectionResponse{batchAcknowledgementResponse: s.batchAcknowledgementResponse(receipt)}
-	if receipt.GraphStatus == "untracked" || (receipt.Status == "prepared" && receipt.DiskStatus == "unknown") {
-		response.RecoveryHint = "Replay identical changes with the same transaction_id to recover the original transaction."
+	if receipt.admissionRefused || receipt.GraphStatus == "untracked" || (receipt.Status == "prepared" && receipt.DiskStatus == "unknown") {
+		response.RecoveryHint = batchReplayHint
 	}
 	if value, ok := s.batchTransactions.Load(receipt.TransactionID); ok {
 		if state, ok := value.(*batchTransactionState); ok {
