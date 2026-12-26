@@ -49,3 +49,24 @@ func TestZedUsesContextServersKey(t *testing.T) {
 		t.Fatalf("expected source=custom, got %v", gortex["source"])
 	}
 }
+
+func TestZedLeavesUnexpectedContextServers(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	p := userSettingsPath(env.Home)
+	if p == "" {
+		t.Skip("unsupported OS for zed test")
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	before := `{"context_servers":["existing"]}`
+	if err := os.WriteFile(p, []byte(before), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err == nil {
+		t.Fatal("expected error for non-object context_servers")
+	}
+	if after, _ := os.ReadFile(p); string(after) != before {
+		t.Fatalf("file changed: %s", after)
+	}
+}

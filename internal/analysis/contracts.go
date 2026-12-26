@@ -41,6 +41,7 @@ type VerifyResult struct {
 	Errors              []string             `json:"errors,omitempty"`
 	CrossRepoViolations bool                 `json:"cross_repo_violations,omitempty"`
 	ReturnUsage         []ReturnUsageSummary `json:"return_usage,omitempty"`
+	CallersLowerBound   bool                 `json:"callers_lower_bound,omitempty"`
 }
 
 // ReturnUsageSummary aggregates how the call sites of one changed
@@ -83,7 +84,7 @@ func summarizeReturnUsage(g graph.Reader, node *graph.Node) *ReturnUsageSummary 
 		// and the rest) hide them by default, so counting them here would
 		// make this distribution disagree with the call sites a user
 		// actually sees.
-		if e.IsSpeculative() {
+		if query.IsSpeculativeUsageEdge(e) || node.Language == "rust" && query.IsSuppressibleUsageNameMatch(e) {
 			continue
 		}
 		summary.CallSites++
@@ -179,8 +180,25 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 			result.ReturnUsage = append(result.ReturnUsage, *summary)
 		}
 
+		// A changed Rust borrow relationship needs review, not a definite
+		// mismatch on every caller. Report a concrete type change first.
+		if oldOK && newOK && oldSig.rust != nil && !oldSig.rust.SameLifetimeConstraints(newSig.rust) && oldSig.sameParams(&newSig) {
+			result.addUnknown(fmt.Sprintf("%s: Rust parameter lifetime constraints may have changed; caller compatibility unknown", change.SymbolID))
+		}
+
 		// Check callers for parameter mismatches
 		callerSG := engine.GetCallers(change.SymbolID, query.QueryOptions{Depth: 1, Limit: MaxVerifiedCallers})
+		if node.Language == "rust" {
+			// GetCallers also includes references (such as passing a function
+			// as a value). Neither those nor name-only matches prove a call.
+			before := len(callerSG.Edges)
+			callerSG.Edges = slices.DeleteFunc(callerSG.Edges, func(e *graph.Edge) bool {
+				return e.Kind != graph.EdgeCalls || query.IsSpeculativeUsageEdge(e) || query.IsSuppressibleUsageNameMatch(e)
+			})
+			if len(callerSG.Edges) != before {
+				query.SelectCallerGraph(callerSG, node.ID, "", false) // prune disconnected nodes
+			}
+		}
 		for _, callerNode := range callerSG.Nodes {
 			if callerNode.ID == change.SymbolID {
 				continue
@@ -259,12 +277,21 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 			}
 		}
 
-		if node.Kind == graph.KindMethod {
-			if node.Language == "rust" {
+		if node.Language == "rust" {
+			violations, errors := len(result.Violations), len(result.Errors)
+			if node.Kind == graph.KindMethod {
 				result.checkRustTrait(g, node, &oldSig, &newSig, cache)
-			} else {
-				checkInterfaceViolations(g, engine, node, &newSig, result)
 			}
+			// Reverse edges cannot prove all Cargo targets and receiver dispatches
+			// were resolved. The seed itself is not a checked caller.
+			if !oldSig.sameArity(&newSig) {
+				result.CallersLowerBound = true
+				if len(callerSG.Nodes) <= 1 && len(result.Violations) == violations && len(result.Errors) == errors {
+					result.addUnknown(node.ID + ": Rust arity changed but no direct callers were verified; check unresolved dispatch and Cargo test targets")
+				}
+			}
+		} else if node.Kind == graph.KindMethod {
+			checkInterfaceViolations(g, engine, node, &newSig, result)
 		}
 	}
 

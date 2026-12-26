@@ -151,11 +151,20 @@ func TestIndexFileFailures_PartialExtractionInSelectedReader(t *testing.T) {
 }
 
 func TestScopedIndexFileFailures(t *testing.T) {
-	failures := []indexer.FileIndexFailure{
+	srv, g := setupContractMultiRepoServer(t, "alpha", "beta", "gamma")
+	srv.indexer = indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+	for _, failure := range []indexer.FileIndexFailure{
 		{Path: "alpha/svc/blocked.go", RepoPrefix: "alpha", WorkspaceID: "shared", ProjectID: "backend"},
 		{Path: "beta/svc/blocked.go", RepoPrefix: "beta", WorkspaceID: "shared", ProjectID: "frontend"},
 		{Path: "gamma/svc/blocked.go", RepoPrefix: "gamma", WorkspaceID: "other", ProjectID: "backend"},
 		{Path: "svc/unowned.go"},
+	} {
+		if failure.RepoPrefix != "" {
+			idx := srv.multiIndexer.GetIndexer(failure.RepoPrefix)
+			idx.SetWorkspaceID(failure.WorkspaceID)
+			idx.SetProjectID(failure.ProjectID)
+		}
+		require.NoError(t, g.ReplaceFileIndexFailures(failure.RepoPrefix, []graph.FileIndexFailure{failure}))
 	}
 	for _, tc := range []struct {
 		name  string
@@ -168,17 +177,29 @@ func TestScopedIndexFileFailures(t *testing.T) {
 		{"project", ResolvedScope{ProjectID: "backend"}, nil, []string{"alpha/svc/blocked.go", "gamma/svc/blocked.go"}},
 		{"combined", ResolvedScope{WorkspaceID: "shared", ProjectID: "backend"}, []string{"svc"}, []string{"alpha/svc/blocked.go"}},
 		{"prefixed path", ResolvedScope{}, []string{"beta/svc"}, []string{"beta/svc/blocked.go"}},
+		{"prefixed glob", ResolvedScope{}, []string{"beta/*.go"}, []string{"beta/svc/blocked.go"}},
+		{"shared and prefixed", ResolvedScope{}, []string{"beta/svc/*", "*.go"}, []string{"alpha/svc/blocked.go", "beta/svc/blocked.go", "gamma/svc/blocked.go", "svc/unowned.go"}},
 		{"path boundary", ResolvedScope{}, []string{"sv"}, nil},
 		{"other path", ResolvedScope{}, []string{"tests"}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var paths []string
-			for _, failure := range scopedIndexFileFailures(failures, tc.scope, tc.paths) {
+			failures, err := srv.readIndexFileFailures(context.Background(), tc.scope, tc.paths)
+			require.NoError(t, err)
+			for _, failure := range failures {
 				paths = append(paths, failure.Path)
 			}
 			require.Equal(t, tc.want, paths)
 		})
 	}
+
+	// A failed root walk hides even a narrow glob, but only in its owner.
+	require.NoError(t, g.ReplaceFileIndexFailures("alpha", []graph.FileIndexFailure{{Path: "alpha/.", IsDir: true}}))
+	ctx := context.Background()
+	require.NotNil(t, srv.indexFileFailureWarning(ctx, ResolvedScope{}, []string{"alpha/pkg/*/x.go"}))
+	require.NotNil(t, srv.indexFileFailureWarning(ctx, ResolvedScope{RepoAllow: map[string]bool{"alpha": true}}, []string{"pkg/file.go"}))
+	require.Nil(t, srv.indexFileFailureWarning(ctx, ResolvedScope{RepoAllow: map[string]bool{"beta": true}}, []string{"pkg/file.go"}))
+	require.Nil(t, srv.indexFileFailureWarning(ctx, ResolvedScope{}, []string{"beta/pkg/*/x.go"}))
 }
 
 func TestIndexFileFailureSummaryBoundsSamples(t *testing.T) {
@@ -284,14 +305,24 @@ func TestIndexFileFailures_DirectoryFailureQualifiesNestedSearch(t *testing.T) {
 	g := graph.New()
 	idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
 	srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
-	require.NoError(t, g.ReplaceFileIndexFailures("", []graph.FileIndexFailure{{Path: "restricted", Error: "permission denied", PermissionDenied: true}}))
+	require.NoError(t, g.ReplaceFileIndexFailures("", []graph.FileIndexFailure{
+		{Path: "restricted.v1", IsDir: true, Error: "permission denied", PermissionDenied: true},
+		{Path: "pkg/a.go", Error: "permission denied", PermissionDenied: true},
+		{Path: "pkg/noext", Error: "permission denied", PermissionDenied: true},
+	}))
 	for _, tc := range []struct {
 		path    string
 		warning bool
 	}{
-		{"restricted/nested/file.go", true},
-		{"restricted", true},
-		{"restricted-other/file.go", false},
+		{"restricted.v1/nested/file.go", true},
+		{"res*/**/*.go", true},
+		{"other*/*.go", false},
+		{"restricted.v1", true},
+		{"restricted.v1-other/file.go", false},
+		{"pkg/*/x.go", false},
+		{"pkg/a.go/*.go", false},
+		{"pkg/noext/*.go", false},
+		{"pkg/*.go", true},
 	} {
 		result, err := srv.handleSearchText(context.Background(), makeReq("search_text", map[string]any{"query": "MissingNeedle", "path": tc.path, "format": "json"}))
 		require.NoError(t, err)
@@ -301,13 +332,12 @@ func TestIndexFileFailures_DirectoryFailureQualifiesNestedSearch(t *testing.T) {
 		_, warned := payload["index_warning"]
 		require.Equal(t, tc.warning, warned, tc.path)
 	}
-	failures := []indexer.FileIndexFailure{{Path: "repo/restricted", RepoPrefix: "repo"}}
-	require.Len(t, scopedIndexFileFailures(failures, ResolvedScope{}, []string{"restricted/nested/file.go"}), 1)
-	require.Empty(t, scopedIndexFileFailures(failures, ResolvedScope{}, []string{"restricted-other/file.go"}))
-	rootFailure := []indexer.FileIndexFailure{{Path: "repo/.", RepoPrefix: "repo"}}
-	require.Len(t, scopedIndexFileFailures(rootFailure, ResolvedScope{RepoAllow: map[string]bool{"repo": true}}, []string{"pkg/file.go"}), 1)
-	require.Empty(t, scopedIndexFileFailures(rootFailure, ResolvedScope{RepoAllow: map[string]bool{"other": true}}, []string{"pkg/file.go"}))
-	require.Len(t, scopedIndexFileFailures([]indexer.FileIndexFailure{{Path: "."}}, ResolvedScope{}, []string{"pkg/file.go"}), 1)
+	ctx := context.Background()
+	require.NoError(t, g.ReplaceFileIndexFailures("", []graph.FileIndexFailure{{Path: "restricted"}}))
+	require.NotNil(t, srv.indexFileFailureWarning(ctx, ResolvedScope{}, []string{"restricted/nested/file.go"}), "legacy ledger without a directory marker")
+	require.Nil(t, srv.indexFileFailureWarning(ctx, ResolvedScope{}, []string{"restricted-other/file.go"}))
+	require.NoError(t, g.ReplaceFileIndexFailures("", []graph.FileIndexFailure{{Path: "."}}))
+	require.NotNil(t, srv.indexFileFailureWarning(ctx, ResolvedScope{}, []string{"pkg/file.go"}))
 }
 
 func TestIndexFileFailures_HealthCacheRefreshesLiveLedger(t *testing.T) {

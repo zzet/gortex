@@ -6,7 +6,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search/trigram"
 )
@@ -76,7 +75,7 @@ func (s *Server) searchSymbolsContentFallback(
 	term string,
 	resolved ResolvedScope,
 	scope query.QueryOptions,
-	pathPrefixes, activeRepos []string,
+	paths searchPaths,
 ) *searchSymbolsContentFallbackSection {
 	if s == nil || term == "" || ctx.Err() != nil {
 		return nil
@@ -104,15 +103,14 @@ func (s *Server) searchSymbolsContentFallback(
 	// reporting the same notion of "exact".
 	exact := make([]trigram.Match, 0, len(search.matches))
 	for _, match := range search.matches {
-		// The literal backend can stamp the repository onto a hit. Match
-		// the symbol query's path filter on one spelling, but keep the original
-		// path for scope checks, redaction and declaration lookup.
-		if len(pathPrefixes) > 0 {
-			path := match.Path
-			if exploreSourceLiteralUnprefixedPath(path, search.lookupRepoPrefix) == "" {
-				path = joinRepoPrefix(search.lookupRepoPrefix, path)
+		// Match the search's compiled filters against the relative path, but
+		// retain the original spelling for redaction and declaration lookup.
+		if paths.restricted() {
+			rel := match.Path
+			if repo := search.lookupRepoPrefix; repo != "" {
+				rel = strings.TrimPrefix(rel, repo+"/")
 			}
-			if !nodeMatchesPathFilter(&graph.Node{FilePath: path, RepoPrefix: search.lookupRepoPrefix}, pathPrefixes, activeRepos) {
+			if !paths.match(search.lookupRepoPrefix, rel) {
 				continue
 			}
 		}
