@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -25,8 +24,8 @@ func daemonBatchHandshake(cwd string) daemon.HandshakeAck {
 	return c.Ack
 }
 
-// A server name alone cannot tell us whether a hook's local daemon actually
-// serves that client. In particular, never infer what the host's PATH resolves.
+// Callers resolve the configured command according to the host's rules.
+// Compare the resulting absolute path with the running hook's executable.
 func sameHookExecutable(command string) bool {
 	if !filepath.IsAbs(command) {
 		return false
@@ -242,7 +241,12 @@ func recordBatchEvidence(input HookInput, evidence json.RawMessage) {
 	if root == "" {
 		return
 	}
-	verifier := batchVerifier{root: root, items: items, version: proof.Version, work: 64 << 20, masks: 64 << 10}
+	checkout, err := os.OpenRoot(root)
+	if err != nil {
+		return
+	}
+	defer checkout.Close()
+	verifier := batchVerifier{root: checkout, items: items, version: proof.Version, work: 64 << 20, masks: 64 << 10}
 	seen := make(map[string]bool, len(proof.Files))
 	var verified []verifiedBatchFile
 	occurrences := 0
@@ -254,7 +258,10 @@ func recordBatchEvidence(input HookInput, evidence json.RawMessage) {
 		if f.Reason != "" || len(f.Replacements) == 0 {
 			continue
 		}
-		f.Path = batchPhysicalPath(f.Path)
+		// Verify and deduplicate by physical path. For attribution retain the
+		// server's spelling: detect_changes returns repo_root in that spelling.
+		serverPath := f.Path
+		f.Path = batchPhysicalPath(serverPath)
 		if f.Path == "" {
 			continue
 		}
@@ -264,7 +271,7 @@ func recordBatchEvidence(input HookInput, evidence json.RawMessage) {
 		seen[f.Path] = true
 		if edits := verifier.verify(f); len(edits) > 0 {
 			verified = append(verified, verifiedBatchFile{
-				Path: f.Path, TransactionID: proof.TransactionID, AgentID: input.AgentID,
+				Path: serverPath, TransactionID: proof.TransactionID, AgentID: input.AgentID,
 				BeforeSHA256: f.BeforeSHA256, AfterSHA256: f.AfterSHA256, Edits: edits,
 			})
 		}
@@ -295,30 +302,8 @@ func (st *sessionState) recordVerifiedBatch(files []verifiedBatchFile) bool {
 		splices += len(f.Edits)
 	}
 
-	// The ordinary path recorder stops at capacity. Reserve space first so a
-	// long session can still report a new verified write. Never evict a path
-	// that this same batch is about to update.
-	excess := len(st.WrittenPaths) + len(files) - sessionWrittenPathsCap
-	if excess > 0 {
-		for _, path := range st.WrittenPaths {
-			if _, incoming := want[path]; incoming {
-				excess--
-			}
-		}
-		if excess > 0 {
-			st.WrittenPathsTruncated = true
-			st.WrittenPaths = slices.DeleteFunc(st.WrittenPaths, func(path string) bool {
-				if excess == 0 || want[path] != "" {
-					return false
-				}
-				excess--
-				delete(st.SubagentPaths, path)
-				want[path] = "" // also retire its proof history below
-				return true
-			})
-		}
-	}
-
+	// Compact only the proof history. recordWrites owns the independent
+	// path cap and deliberately keeps the earliest targets in a long session.
 	history := st.VerifiedEdits
 	first := len(history)
 	for i := len(history) - 1; i >= 0; i-- {
@@ -329,7 +314,6 @@ func (st *sessionState) recordVerifiedBatch(files []verifiedBatchFile) bool {
 		}
 		splices += len(f.Edits)
 		if len(history)-first+len(files) >= sessionWrittenPathsCap || splices > 4096 {
-			st.WrittenPathsTruncated = true
 			break
 		}
 		want[f.Path] = f.BeforeSHA256
