@@ -635,7 +635,7 @@ type Resolver struct {
 	importsByCaller    map[string]*callerImportEvidence
 	importOutByFile    map[string][]*graph.Edge
 	requireNodeByID    map[string]*graph.Node
-	rustValueProviders map[rustValueProviderKey]string
+	rustValueProviders rustCargoProviders
 	importFilesMu      sync.RWMutex
 
 	// csharpNSByFile memoises each C# file's visible namespaces (usings

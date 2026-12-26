@@ -1909,8 +1909,8 @@ func (r *Resolver) clearImportEvidence() {
 	r.importsByCaller = nil
 	r.importOutByFile = nil
 	r.requireNodeByID = nil
-	r.rustValueProviders = nil
 	r.importFilesMu.Unlock()
+	r.rustValueProviders.clear()
 }
 
 func (r *Resolver) requireGetNode(id string) *graph.Node {

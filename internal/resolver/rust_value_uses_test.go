@@ -255,6 +255,69 @@ tools = { path = "../tools" }`)
 	requireEdge(t, g, lib+"::dev", "tools/src/lib.rs::Options", graph.EdgeInstantiates, "changed dependency")
 }
 
+func TestRustCargoValueMixedGlobProviderEvidence(t *testing.T) {
+	const lib = "a/app/src/lib.rs"
+	const test = "a/app/tests/deep/check.rs"
+	const other = "b/app/src/lib.rs"
+	const uses = `use model::*;
+use proptest::prelude::*;
+fn build() { let _ = Config {}; }`
+	g := &rustImportReadCounter{Store: graph.New(), readsByID: make(map[string]int)}
+	for file, src := range map[string]string{
+		lib: uses, test: uses, other: uses,
+		"a/model/src/lib.rs": "pub struct Config {}",
+		"b/model/src/lib.rs": "pub struct Config {}",
+	} {
+		result, err := languages.NewRustExtractor().Extract(file, []byte(src))
+		require.NoError(t, err)
+		for _, n := range result.Nodes {
+			n.RepoPrefix = file[:1]
+		}
+		addRustExtraction(g, result)
+	}
+	manifest := func(file, src string) {
+		t.Helper()
+		result, err := languages.NewTOMLExtractor().Extract(file, []byte(src))
+		require.NoError(t, err)
+		for _, n := range result.Nodes {
+			n.RepoPrefix = file[:1]
+		}
+		addRustExtraction(g, result)
+	}
+	const regular = "[package]\nname='app'\n[dependencies]\nmodel={path='../model'}"
+	manifest("a/app/Cargo.toml", "[package]\nname='app'\n[dev-dependencies]\nmodel={path='../model'}")
+	manifest("b/app/Cargo.toml", regular)
+	for _, repo := range []string{"a", "b"} {
+		manifest(repo+"/model/Cargo.toml", "[package]\nname='model'")
+	}
+
+	cr := NewCrossRepo(g)
+	cr.buildReachableReposIndex()
+	// Use small pages: page-local node caching alone would repeat both the
+	// ancestor walk and the provider probes on the second page.
+	for range 2 {
+		for file, want := range map[string]string{lib: "", test: "a/model/src/lib.rs::Config", other: "b/model/src/lib.rs::Config"} {
+			e := storedOutEdge(t, g, file+"::build", graph.EdgeInstantiates)
+			got := cr.rustCrossRepoValue(e, graph.UnresolvedName(e.To))
+			if want == "" {
+				require.Nil(t, got, "dev-dependency leaked into the library")
+			} else {
+				require.NotNil(t, got, file)
+				require.Equal(t, want, got.ID, file)
+			}
+		}
+		cr.clearLookupCache()
+	}
+	cr.clearReachableReposIndex()
+	for _, dir := range []string{"a/app/tests/deep", "a/app/src", "a/app", "a/model", "b/model"} {
+		require.Equal(t, 1, g.readsByID[dir+"/Cargo.toml::[package]"], dir)
+	}
+
+	manifest("a/app/Cargo.toml", regular)
+	cr.ResolveForFile("a", lib)
+	requireEdge(t, g, lib+"::build", "a/model/src/lib.rs::Config", graph.EdgeInstantiates, "saved dependency")
+}
+
 func TestRustCargoValueCrossRepo(t *testing.T) {
 	for _, tc := range []struct {
 		name, project, library, want string

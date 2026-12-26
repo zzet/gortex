@@ -7,26 +7,9 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-func (r *Resolver) rustValueProvider(caller *graph.Node, name string) string {
-	pkg, scope := rustCargoScope(r.requireGetNode, caller.RepoPrefix, caller.FilePath, name)
-	if pkg == nil {
-		return ""
-	}
-	r.importFilesMu.RLock()
-	file, ok := r.rustValueProviders[scope]
-	r.importFilesMu.RUnlock()
-	if ok {
-		return file
-	}
-	// Dependency walks use requireGetNode, which takes the same lock.
-	file = rustValueProviderFile(r.requireGetNode, pkg, scope)
-	r.importFilesMu.Lock()
-	if r.rustValueProviders == nil {
-		r.rustValueProviders = make(map[rustValueProviderKey]string)
-	}
-	r.rustValueProviders[scope] = file
-	r.importFilesMu.Unlock()
-	return file
+func (c *rustCargoProviders) clear() {
+	c.packages.Clear()
+	c.files.Clear()
 }
 
 // rustValueLookup walks declarations starting from a proven file. Candidate
@@ -237,7 +220,7 @@ func (r *Resolver) rustValueTarget(e *graph.Edge, raw string) *graph.Node {
 		},
 	}
 	return l.choose(e, caller, raw, func(head, item string) *graph.Node {
-		entry := r.rustValueProvider(caller, head)
+		entry, _ := r.rustValueProviders.lookup(l.get, caller.RepoPrefix, caller.FilePath, head)
 		if entry == "" && e.Meta["rust_value_globs"] != nil && caller.RepoPrefix != "" {
 			// A resolved local edge will not be visited by the cross-repo
 			// pass. Leave mixed choices open until imports are settled.
@@ -309,14 +292,12 @@ func (cr *CrossRepoResolver) rustCrossRepoValue(e *graph.Edge, raw string) *grap
 		// In a mixed scope a Cargo path dependency can compete with a
 		// reachable foreign library just as a local crate:: module can.
 		if mixed {
-			if pkg, key := rustCargoScope(l.get, caller.RepoPrefix, caller.FilePath, head); pkg != nil {
-				if entry := rustValueProviderFile(l.get, pkg, key); entry != "" {
-					target := l.lookup(entry, "", item, true)
-					if target == nil || !rustValueSameProject(caller, target) || !cr.crossWorkspaceEligible(cr.callerWorkspaceID(e), candidateWorkspaceID(target), head) {
-						return nil
-					}
-					return target
+			if entry, _ := cr.rustValueProviders.lookup(l.get, caller.RepoPrefix, caller.FilePath, head); entry != "" {
+				target := l.lookup(entry, "", item, true)
+				if target == nil || !rustValueSameProject(caller, target) || !cr.crossWorkspaceEligible(cr.callerWorkspaceID(e), candidateWorkspaceID(target), head) {
+					return nil
 				}
+				return target
 			}
 		}
 		if file == nil {

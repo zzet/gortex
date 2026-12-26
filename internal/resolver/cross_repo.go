@@ -137,6 +137,7 @@ type CrossRepoResolver struct {
 	importedDirsByFile map[string]map[string]struct{}
 	jsTSBindingsByFile map[string]map[string]string
 	rustImportsByFile  map[string]*rustCallImports
+	rustValueProviders rustCargoProviders
 	// Per-pass cache for JS/TS local require() resolution so parallel workers
 	// share out-edge adjacency, node lookups, and tracked-npm target/probe lookups without N+1 reads.
 	requireCacheMu     sync.RWMutex
@@ -1195,6 +1196,9 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 				} else {
 					cr.clearRequireCache()
 				}
+				if mutated {
+					cr.rustValueProviders.clear()
+				}
 				bridge.reabsorb(RetryTakeOpts{AllRepos: true}, mutated)
 				if err := ctx.Err(); err != nil {
 					return stats, err
@@ -1597,6 +1601,10 @@ func (cr *CrossRepoResolver) clearDirIndexes() {
 // import-path match — so by the time this index is built the import
 // graph is settled enough to be trustworthy evidence.
 func (cr *CrossRepoResolver) buildReachableReposIndex() {
+	// A scoped save can interrupt ResolveAll between chunks.
+	if cr.reachableReposByFile != nil {
+		cr.clearReachableReposIndex()
+	}
 	idx := make(map[string]map[string]struct{})
 	dirs := make(map[string]map[string]struct{})
 	cr.jsTSBindingsByFile = make(map[string]map[string]string)
@@ -1705,6 +1713,7 @@ func (cr *CrossRepoResolver) clearReachableReposIndex() {
 	cr.importedDirsByFile = nil
 	cr.jsTSBindingsByFile = nil
 	cr.rustImportsByFile = nil
+	cr.rustValueProviders.clear()
 	cr.clearRequireCache()
 }
 
