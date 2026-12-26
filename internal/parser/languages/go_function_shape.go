@@ -950,6 +950,10 @@ func emitGoSpawnEdge(c goDeferredCall, callerID, target, filePath string, result
 	if !c.spawn {
 		return
 	}
+	meta := map[string]any{"mode": "goroutine"}
+	if c.localCallee {
+		meta["local_shadow"] = true
+	}
 	result.Edges = append(result.Edges, &graph.Edge{
 		From:     callerID,
 		To:       target,
@@ -957,9 +961,7 @@ func emitGoSpawnEdge(c goDeferredCall, callerID, target, filePath string, result
 		FilePath: filePath,
 		Line:     c.line,
 		Origin:   graph.OriginASTResolved,
-		Meta: map[string]any{
-			"mode": "goroutine",
-		},
+		Meta:     meta,
 	})
 }
 

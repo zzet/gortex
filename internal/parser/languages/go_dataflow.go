@@ -157,6 +157,9 @@ type goFlowWalker struct {
 	// shape the call extractor uses — instead of collapsing the
 	// qualifier to `*.` and losing the resolution evidence.
 	imports map[string]string
+	// locals tells a call through a local variable from a call to the package
+	// function with the same name.
+	locals *goLocalNames
 }
 
 // goArgumentKey is what tells one arg_of edge of a file from another.
@@ -489,6 +492,7 @@ func (w *goFlowWalker) handleCall(n *sitter.Node, lhsLocals []string) {
 		return
 	}
 	calleeText := w.calleeRef(n)
+	callee := w.localCallee(n, calleeText)
 	args := w.callArguments(n)
 	line := int(n.StartPoint().Row) + 1
 
@@ -502,10 +506,10 @@ func (w *goFlowWalker) handleCall(n *sitter.Node, lhsLocals []string) {
 			w.walk(arg)
 			sources := w.exprSources(arg)
 			for _, src := range sources {
-				if src == "" {
+				if src == "" || callee == "" {
 					continue
 				}
-				w.emitArgOf(src, calleeText, i, line)
+				w.emitArgOf(src, callee, i, line)
 			}
 		}
 		// returns_to: emitted with placeholder From=ownerID. The
@@ -642,6 +646,19 @@ func (w *goFlowWalker) calleeRef(call *sitter.Node) string {
 	return ""
 }
 
+// localCallee returns the binding a call goes through when the function declares
+// the called name itself, and ref otherwise.
+func (w *goFlowWalker) localCallee(call *sitter.Node, ref string) string {
+	name, bare := strings.CutPrefix(ref, "unresolved::")
+	if !bare || !w.locals.declared(name, call.StartByte()) {
+		return ref
+	}
+	if bindings := w.scope.bindings[name]; len(bindings) > 0 {
+		return bindings[0]
+	}
+	return ""
+}
+
 // exprSources computes the dataflow source IDs for an expression.
 // Constants and unsupported shapes return an empty slice. Flow is
 // over-approximated: a binary expression contributes both operand
@@ -698,6 +715,9 @@ func (w *goFlowWalker) exprSources(n *sitter.Node) []string {
 		// Recurse into arguments so nested calls emit their own
 		// arg_of edges; the call's value source is the callee.
 		w.handleCall(n, nil)
+		if ref = w.localCallee(n, ref); ref == "" {
+			return nil
+		}
 		return []string{ref}
 	case "parenthesized_expression":
 		for i, _nc := 0, int(n.NamedChildCount()); i < _nc; i++ {

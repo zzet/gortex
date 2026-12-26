@@ -196,8 +196,8 @@ func TestReplaceFileRowsMatchesWholeIndex(t *testing.T) {
 	}
 }
 
-// The argument of `add(One())` is recorded in the caller's file but leaves the
-// hub's function. While it names a local value it stays unresolved, and saving
+// The argument of `box.add(One())` is recorded in the caller's file but leaves
+// the hub's function. While it names a field it stays unresolved, and saving
 // the hub must not resolve the caller again for it. References the save does
 // take the target from follow it. Rows under no node, which the hub's own
 // nested library call leaves, change neither.
@@ -212,7 +212,7 @@ func TestSaveResolvesOnlyFilesWithNewReferences(t *testing.T) {
 				"go.mod":        "module example.com/fixture\n\ngo 1.22\n",
 				"lib/hub.go":    hub,
 				"lib/other.go":  "package lib\n\nfunc take(n int) int { return n }\n\nfunc keep(s string) string { return s }\n",
-				"lib/caller.go": "package lib\n\nfunc Local() int {\n\tadd := func(n int) {}\n\tadd(One())\n\treturn take(One())\n}\n",
+				"lib/caller.go": "package lib\n\nfunc Local(box struct{ add func(int) }) int {\n\tbox.add(One())\n\treturn take(One())\n}\n",
 			}
 			links := func(f *pointEditWriteFixture) (out []string) {
 				for _, e := range f.store.AllEdges() {
