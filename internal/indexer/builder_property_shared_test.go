@@ -469,14 +469,25 @@ func propComposeStack(t *testing.T, store *store_sqlite.Store, commitGeneration,
 }
 
 // propAssertRedundantPathlessPruned is the clause for the invariant "a
-// pathless node identical to the layer below owns no adjacency": the
-// generation carries no pathless node (builtins aside, which it claims for
-// their stamped row) whose layer-below copy is identical, because a carried
-// one would own, and so hide, every other file's edges out of it.
+// generation does not own the adjacency of a pathless node the layer below
+// serves": it carries no such node whose layer-below copy is identical, because
+// a carried one would own, and so hide, every other file's edges out of it. A
+// builtin is carried for its stamped row, so it must own none of its edges.
 func propAssertRedundantPathlessPruned(t *testing.T, store *store_sqlite.Store, generationID int64, below graph.Reader) {
 	t.Helper()
-	for _, node := range store.AtGeneration(generationID).AllNodes() {
-		if node == nil || node.FilePath != "" || node.Kind == graph.KindBuiltin {
+	handle := store.AtGeneration(generationID)
+	layer, err := graphview.NewGenerationLayer(handle)
+	if err != nil {
+		t.Fatalf("NewGenerationLayer(%d): %v", generationID, err)
+	}
+	for _, node := range handle.AllNodes() {
+		if node == nil || graph.IsAuditableRepoSourcePath(node.FilePath) {
+			continue
+		}
+		if node.Kind == graph.KindBuiltin {
+			if layer.OwnsOutEdges(node.ID) {
+				t.Errorf("generation %d owns the outgoing edges of builtin %s; it hides the ones other files record", generationID, node.ID)
+			}
 			continue
 		}
 		if pathlessNodeEquivalent(node, below.GetNode(node.ID)) {
