@@ -209,7 +209,7 @@ func goModulePreciseLocal(modules map[string]string, importPath string, candidat
 		}
 		// Legacy same-repo directory hints remain a fallback selection, never
 		// proof of package identity.
-		if dir == importPath || strings.HasSuffix(dir, "/"+importPath) {
+		if goFolderHolds(dir, callerRepo, ownModule, importPath) {
 			fallback = pickGoModuleCandidate(fallback, c)
 		}
 	}

@@ -98,7 +98,8 @@ func (g goImportCandidateGate) filterNodes(nodes []*graph.Node) []*graph.Node {
 // Like the other resolver configuration setters, call only before resolution,
 // under the owning indexer's lifecycle exclusion; not while a pass is active
 // (including its inter-chunk mutex yields). Install a fresh immutable provider
-// for a new target/config. Passing nil restores existing resolution behavior.
+// for a new target/config. Passing nil restores resolution without ownership:
+// module paths decide, then the folder closest to the import (goImportFolder).
 func (r *Resolver) SetGoPackageOwnership(lookup GoPackageOwnershipLookup) {
 	r.goPackageOwnership = lookup
 }

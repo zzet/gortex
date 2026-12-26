@@ -403,8 +403,11 @@ type Resolver struct {
 	logger                      *zap.Logger
 	dirIndex                    map[string][]graph.FileNodeIdentity
 	lastDirIndex                map[string][]graph.FileNodeIdentity
-	neluaByBase                 map[string][]graph.FileNodeIdentity
-	buildPendingDirIndex        func()
+	// pythonInitMemo memoizes Python package __init__ lookups for re-export
+	// following; it is replaced whenever dirIndex is built, grown or cleared.
+	pythonInitMemo       *sync.Map
+	neluaByBase          map[string][]graph.FileNodeIdentity
+	buildPendingDirIndex func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
 	// the parallel compute loop has committed — BEFORE the deferred LSP
 	// batch and the serial refinement tail (guard, attribution, dispatch
@@ -3453,6 +3456,7 @@ func (r *Resolver) buildDirIndexes() {
 	r.neluaByBase = nil
 	r.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
+	r.pythonInitMemo = &sync.Map{}
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 		dir := filePathDir(file.FilePath)
 		r.indexNeluaModule(file)
@@ -3474,6 +3478,7 @@ func (r *Resolver) buildDirIndexes() {
 func (r *Resolver) clearDirIndexes() {
 	r.dirIndex = nil
 	r.lastDirIndex = nil
+	r.pythonInitMemo = nil
 	r.neluaByBase = nil
 	r.buildPendingDirIndex = nil
 	r.receiverTypeIdxByDir = nil
@@ -5907,7 +5912,8 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 //
 // Resolution order:
 //  1. For Go, match a tracked go.mod module and its package-relative directory.
-//  2. Fall back to <symbol> in a file whose dir matches the import path.
+//  2. Fall back to <symbol> in a file whose dir matches the import path; for
+//     Go, goImportFolder decides which folder that is.
 //  3. Otherwise, keep the package-qualified target so the UI can render
 //     "crosses web → encoding/json" instead of a bare em-dash. The
 //     prefix chosen encodes whether the path looks stdlib-like (no dot
@@ -5981,7 +5987,12 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 	if strings.HasSuffix(e.FilePath, ".go") {
 		modules = r.goModules
 	}
-	trackedImport := strings.HasSuffix(e.FilePath, ".go") && trackedGoImport(r.goModulePaths, importPath)
+	goCaller := strings.HasSuffix(e.FilePath, ".go")
+	trackedImport := goCaller && trackedGoImport(r.goModulePaths, importPath)
+	goFolder := ""
+	if goCaller {
+		goFolder = r.goImportFolder(candidates, callerRepo, importPath, goOwnership)
+	}
 	// A Go selector into a caller-local package must agree with resolveImport,
 	// which prefers the caller's own instance of a duplicated module. Keep the
 	// first eligible foreign candidate as a fallback instead of letting global
@@ -6014,6 +6025,8 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 			// (`*/go`) resolved every tree-sitter binding's
 			// `Language` to whichever repo sorted first.
 			matches = dirMatchesImport(dir, importPath)
+		} else if goCaller {
+			matches = goFolder != "" && dir == goFolder && goPackageLevelKind(c.Kind)
 		} else {
 			matches = strings.HasSuffix(dir, "/"+lastPathComponent(importPath)) || dir == importPath || strings.HasSuffix(dir, importPath)
 		}
