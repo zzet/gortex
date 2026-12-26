@@ -43,7 +43,7 @@ func PreflightIncomingFiles(ctx context.Context, g graph.Store, filePaths []stri
 	if err := ctx.Err(); err != nil {
 		return graph.IncomingSourceAdmission{}, err
 	}
-	_, fact, err := admitIncomingIdentities(ctx, g, keys)
+	_, fact, err := admitIncomingIdentities(ctx, g, keys, nil)
 	if fact.Refused {
 		logIncomingAdmissionRefusal(logger, "preparation", len(keys), fact, err)
 	}
@@ -132,10 +132,14 @@ func incomingStubKeys(nodes iter.Seq[*graph.Node], extra []string) []string {
 	return keys
 }
 
-// admitIncomingIdentities is the bounded identity-only incoming read.
-func admitIncomingIdentities(ctx context.Context, g graph.Store, keys []string) (map[string][]graph.EdgeIdentity, graph.IncomingSourceAdmission, error) {
-	return graph.AdmitIncomingRowsBounded(ctx,
-		func(keys []string) map[string][]graph.EdgeIdentity {
-			return graph.InEdgeIdentitiesByNodeIDs(g, keys)
-		}, keys, nil)
+// admitIncomingIdentities is the bounded identity-only incoming read. It notes
+// in parked, unless that is nil, how many references each key has.
+func admitIncomingIdentities(ctx context.Context, g graph.Store, keys []string, parked *[]parkedKey) (map[string][]graph.EdgeIdentity, graph.IncomingSourceAdmission, error) {
+	read := func(keys []string) map[string][]graph.EdgeIdentity {
+		return graph.InEdgeIdentitiesByNodeIDs(g, keys)
+	}
+	if parked != nil {
+		read = notingParked(read, parked)
+	}
+	return graph.AdmitIncomingRowsBounded(ctx, read, keys, nil)
 }

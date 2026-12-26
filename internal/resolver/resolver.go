@@ -255,6 +255,15 @@ type ResolveStats struct {
 	// makes a claim about a count of REFERENCES, so charging the second leg
 	// again would report twice the hole that exists.
 	IncomingAdmissionDropped int `json:"incoming_admission_dropped,omitempty"`
+	// IncomingPages is how many pages resolved an incoming leg that the ceiling
+	// had refused (finishIncomingLeg). Refused and Dropped then report only what
+	// the pages left undone.
+	IncomingPages int `json:"incoming_pages,omitempty"`
+
+	// pageIncoming is set for a pass that resolves a refused incoming leg in
+	// pages, and incomingOverflow is what is left for them.
+	pageIncoming     bool
+	incomingOverflow *incomingOverflow
 
 	// incomingAdmissionCharged is the set of refused key sets already charged
 	// to IncomingAdmissionDropped: each admission's key-set digest
@@ -372,6 +381,10 @@ func logIncomingAdmissionRefusal(logger *zap.Logger, leg string, stubKeys int, f
 // a refusal has already emptied of every incoming entry.
 func recordFrontierIncomingAdmission(logger *zap.Logger, stats *ResolveStats, frontier incrementalFileFrontier, leg string) {
 	recordIncomingAdmission(stats, frontier.stubKeys, frontier.incomingAdmission, frontier.incomingRefusal)
+	if frontier.incomingAdmission.Refused && stats.pageIncoming {
+		stats.incomingOverflow = &incomingOverflow{parked: frontier.parkedRows, carry: frontier.carry}
+		return
+	}
 	logIncomingAdmissionRefusal(logger, leg, len(frontier.stubKeys), frontier.incomingAdmission, frontier.incomingRefusal)
 }
 
@@ -4004,10 +4017,17 @@ func (r *Resolver) ResolveFile(filePath string) *ResolveStats {
 // ResolveIncomingForFile back-to-back, which built and tore down the
 // same four indexes twice per save.
 func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
+	stats := &ResolveStats{pageIncoming: true}
+	r.resolveFileAndIncoming(filePath, stats)
+	files := []string{filePath}
+	r.finishIncomingLeg(stats, files, func() RetryTakeOpts { return r.retryOptsForFilesLocked(files) }, 0)
+	return stats
+}
+
+func (r *Resolver) resolveFileAndIncoming(filePath string, stats *ResolveStats) {
 	started := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	stats := &ResolveStats{}
 	retryOpts := r.retryOptsForFilesLocked([]string{filePath})
 	allowedRepo := r.allowedRepoFuncForOptsLocked(retryOpts)
 	allowedRepoint := r.allowedRepointFuncForOptsLocked(retryOpts, allowedRepo)
@@ -4022,7 +4042,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	matchStub := r.declaredStubNamesForFilesLocked([]string{filePath})
 	if !r.flushFrontierRetryWritesLocked([]string{filePath}, matchStub, allowedRepo) {
 		r.notePendingAttributionFilesLocked([]string{filePath})
-		return stats
+		return
 	}
 
 	// Establish whether this edit left any work before building the four
@@ -4055,14 +4075,14 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 			r.runFileAttributionPassesForFileLocked(filePath)
 			if stats.WriteRefused {
 				r.notePendingAttributionFilesLocked([]string{filePath})
-				return stats
+				return
 			}
 			r.clearPendingAttributionFilesLocked([]string{filePath})
 			if !stats.IncomingAdmissionRefused {
 				r.restoreIncrementalTerminalStampsLocked([]string{filePath})
 			}
 			r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
-			return stats
+			return
 		}
 		r.rebindFrontierGoReceivers(frontier)
 		if !stats.WriteRefused {
@@ -4073,13 +4093,13 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 		}
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked([]string{filePath})
-			return stats
+			return
 		}
 		if !stats.IncomingAdmissionRefused {
 			r.restoreIncrementalTerminalStampsLocked([]string{filePath})
 		}
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
-		return stats
+		return
 	}
 
 	indexStarted := time.Now()
@@ -4099,7 +4119,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 		r.clearLookupCache()
 		r.logger.Warn("resolver: Go package preparation failed", zap.Error(err))
 		stats.Unresolved = len(pending)
-		return stats
+		return
 	}
 	warmDuration := time.Since(warmStarted)
 	defer r.clearLookupCache()
@@ -4109,7 +4129,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	forwardDuration := time.Since(forwardStarted)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked([]string{filePath})
-		return stats
+		return
 	}
 	attributionStarted := time.Now()
 	r.incrementalDetached = map[string][]*graph.Edge{filePath: frontier.detached}
@@ -4118,7 +4138,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	attributionDuration := time.Since(attributionStarted)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked([]string{filePath})
-		return stats
+		return
 	}
 	r.clearPendingAttributionFilesLocked([]string{filePath})
 	incomingStarted := time.Now()
@@ -4144,7 +4164,6 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 			zap.Duration("incoming", incomingDuration),
 			zap.Duration("total", elapsed))
 	}
-	return stats
 }
 
 // incrementalFileFrontier gathers the unresolved edges the forward and reverse
@@ -4187,6 +4206,8 @@ type incrementalFileFrontier struct {
 	// refused frontier as an exhaustive one.
 	incomingAdmission graph.IncomingSourceAdmission
 	incomingRefusal   error
+	// parkedRows counts the references per stub key that the admission read.
+	parkedRows []parkedKey
 	// carry is the set of stub keys the mutation provably left unchanged
 	// (nil without prior declaration evidence); carriedSkipped counts the
 	// parked references on those keys the incoming leg did not admit and
@@ -4348,7 +4369,7 @@ func collectIncrementalFileFrontierKeys(
 		// read in full: a carried key admits only restubbed references, and
 		// the restub mark rides the edge Meta, which the identity projection
 		// omits.
-		idsByStub, fact, err := admitIncomingIdentities(context.Background(), g, frontier.stubKeys)
+		idsByStub, fact, err := admitIncomingIdentities(context.Background(), g, frontier.stubKeys, &frontier.parkedRows)
 		frontier.incomingAdmission, frontier.incomingRefusal = fact, err
 		frontier.incomingIDs = time.Since(incomingStarted)
 		parked := make([]string, 0)
@@ -4384,7 +4405,7 @@ func collectIncrementalFileFrontierKeys(
 			}
 		}
 	} else if lightweightIncoming {
-		inByStub, fact, err := admitIncomingIdentities(context.Background(), g, frontier.stubKeys)
+		inByStub, fact, err := admitIncomingIdentities(context.Background(), g, frontier.stubKeys, &frontier.parkedRows)
 		frontier.incomingAdmission, frontier.incomingRefusal = fact, err
 		for _, key := range frontier.stubKeys {
 			for _, identity := range inByStub[key] {
@@ -4401,7 +4422,7 @@ func collectIncrementalFileFrontierKeys(
 		}
 	} else {
 		inByStub, fact, err := graph.AdmitIncomingRowsBounded(
-			context.Background(), g.GetInEdgesByNodeIDs, frontier.stubKeys, nil)
+			context.Background(), notingParked(g.GetInEdgesByNodeIDs, &frontier.parkedRows), frontier.stubKeys, nil)
 		frontier.incomingAdmission, frontier.incomingRefusal = fact, err
 		for _, key := range frontier.stubKeys {
 			for _, edge := range inByStub[key] {
@@ -4422,9 +4443,15 @@ func collectIncrementalFileFrontierKeys(
 // four pass indexes and re-run the whole-graph attribution sweeps once
 // per file, turning a bounded fan-out into N whole-graph passes.
 func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(started, acquired time.Time), maxWait time.Duration) *ResolveStats {
-	stats := &ResolveStats{}
+	stats := &ResolveStats{pageIncoming: true}
+	r.resolveFilesAndIncomingPass(filePaths, stats, observe, maxWait)
+	r.finishIncomingLeg(stats, filePaths, func() RetryTakeOpts { return r.retryOptsForFilesLocked(filePaths) }, maxWait)
+	return stats
+}
+
+func (r *Resolver) resolveFilesAndIncomingPass(filePaths []string, stats *ResolveStats, observe func(started, acquired time.Time), maxWait time.Duration) {
 	if len(filePaths) == 0 {
-		return stats
+		return
 	}
 	started := time.Now()
 	logger := r.logger.With(zap.Int("input_files", len(filePaths)))
@@ -4439,6 +4466,9 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		// through, so no future early return can reintroduce the mislabel.
 		if stats.IncomingAdmissionRefused && (outcome == "complete" || outcome == "no_pending") {
 			outcome = "incoming_refused"
+			if stats.incomingOverflow != nil {
+				outcome = "incoming_paged"
+			}
 		}
 		logger.Info("resolver: incremental files phases",
 			zap.String("outcome", outcome),
@@ -4510,7 +4540,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	if !r.flushFrontierRetryWritesLocked(filePaths, matchStub, allowedRepo) {
 		r.notePendingAttributionFilesLocked(filePaths)
 		outcome = "write_refused"
-		return stats
+		return
 	}
 
 	finish = r.startIncrementalPhase(logger, "pending_collect")
@@ -4524,7 +4554,12 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	outgoingComplete := false
 	if len(r.priorParentBindings) > 0 {
 		defer func() {
-			if outgoingComplete {
+			switch {
+			case !outgoingComplete:
+			case stats.incomingOverflow != nil:
+				// The incoming leg is not over: finishIncomingLeg compares.
+				stats.incomingOverflow.compare = &frontier
+			default:
 				r.recordOutgoingParentBindings(frontier, stats)
 			}
 		}()
@@ -4577,7 +4612,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 			if stats.WriteRefused {
 				r.notePendingAttributionFilesLocked(frontier.paths)
 				outcome = "write_refused"
-				return stats
+				return
 			}
 			r.clearPendingAttributionFilesLocked(frontier.paths)
 			if !stats.IncomingAdmissionRefused {
@@ -4585,7 +4620,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 			}
 			r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 			outcome = "complete"
-			return stats
+			return
 		}
 		outcome = "no_pending"
 		r.rebindFrontierGoReceivers(frontier)
@@ -4598,13 +4633,13 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked(frontier.paths)
 			outcome = "write_refused"
-			return stats
+			return
 		}
 		if !stats.IncomingAdmissionRefused {
 			r.restoreIncrementalTerminalStampsLocked(frontier.paths)
 		}
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
-		return stats
+		return
 	}
 	// The pass indexes cover the carried edges too (the attribution passes
 	// below read them for the changed files, as they do after any resolve);
@@ -4620,7 +4655,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		outcome = "metadata_error"
 		stats.Unresolved = len(frontier.pending)
 		logger.Warn("resolver: Go package preparation failed", zap.Error(err))
-		return stats
+		return
 	}
 	warmDuration = finish()
 	defer r.clearLookupCache()
@@ -4643,7 +4678,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked(frontier.paths)
 		outcome = "write_refused"
-		return stats
+		return
 	}
 	outgoingComplete = true
 	beforeIncoming := *stats
@@ -4656,7 +4691,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked(frontier.paths)
 		outcome = "write_refused"
-		return stats
+		return
 	}
 	finish = r.startIncrementalPhase(logger, "attribution")
 	r.prepareIncrementalAttributionCache(frontier)
@@ -4666,7 +4701,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked(frontier.paths)
 		outcome = "write_refused"
-		return stats
+		return
 	}
 	r.clearPendingAttributionFilesLocked(frontier.paths)
 	if !stats.IncomingAdmissionRefused {
@@ -4674,7 +4709,6 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	}
 	r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 	outcome = "complete"
-	return stats
 }
 
 // Keep one bounded summary per pass, never one log record per admitted edge.
@@ -5225,9 +5259,16 @@ func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string) {
 // so an ambiguous name binds no differently and unsafe matches stay
 // pending for the periodic ResolveAll.
 func (r *Resolver) ResolveIncomingForFile(filePath string) *ResolveStats {
+	stats := &ResolveStats{pageIncoming: true}
+	r.resolveIncomingForFile(filePath, stats)
+	files := []string{filePath}
+	r.finishIncomingLeg(stats, files, func() RetryTakeOpts { return r.retryOptsForFilesLocked(files) }, 0)
+	return stats
+}
+
+func (r *Resolver) resolveIncomingForFile(filePath string, stats *ResolveStats) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	stats := &ResolveStats{}
 	retryOpts := r.retryOptsForFilesLocked([]string{filePath})
 	allowedRepo := r.allowedRepoFuncForOptsLocked(retryOpts)
 	allowedRepoint := r.allowedRepointFuncForOptsLocked(retryOpts, allowedRepo)
@@ -5239,7 +5280,7 @@ func (r *Resolver) ResolveIncomingForFile(filePath string) *ResolveStats {
 	r.scopedCSharpVisibilityInvalidate([]string{filePath})
 	matchStub := r.declaredStubNamesForFilesLocked([]string{filePath})
 	if !r.flushFrontierRetryWritesLocked([]string{filePath}, matchStub, allowedRepo) {
-		return stats
+		return
 	}
 
 	clear := r.buildPassIndexes()
@@ -5249,7 +5290,6 @@ func (r *Resolver) ResolveIncomingForFile(filePath string) *ResolveStats {
 	if !stats.WriteRefused {
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 	}
-	return stats
 }
 
 // ResolveIncomingForNames rebinds the pending references parked under the
@@ -5263,10 +5303,16 @@ func (r *Resolver) ResolveIncomingForFile(filePath string) *ResolveStats {
 // resolveEdge refuses ambiguity identically here, so a name whose surviving
 // candidates are still ambiguous binds no differently and stays pending.
 func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *ResolveStats {
-	stats := &ResolveStats{}
+	stats := &ResolveStats{pageIncoming: true}
 	if len(names) == 0 {
 		return stats
 	}
+	r.resolveIncomingForNames(names, repoPrefixes, stats)
+	r.finishIncomingLeg(stats, nil, func() RetryTakeOpts { return r.retryOptsForNamesLocked(repoPrefixes) }, 0)
+	return stats
+}
+
+func (r *Resolver) resolveIncomingForNames(names, repoPrefixes []string, stats *ResolveStats) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	retryOpts := r.retryOptsForNamesLocked(repoPrefixes)
@@ -5294,7 +5340,7 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 		}
 	}
 	if !r.flushFrontierRetryWritesLocked(nil, matchStub, allowedRepo) {
-		return stats
+		return
 	}
 
 	seen := make(map[string]struct{}, len(names))
@@ -5321,7 +5367,7 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	}
 	if len(stubKeys) == 0 {
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
-		return stats
+		return
 	}
 	// Probe the pending buckets before paying for the pass indexes: the
 	// receipt consumers call this on every apply, and the common case is
@@ -5334,13 +5380,19 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	// The probe's read is the same admission the resolution helper below then
 	// writes back from, so it carries the same bound and the same whole-batch
 	// refusal (graph.AdmitIncomingRowsBounded).
+	var parked []parkedKey
 	inByStub, fact, err := graph.AdmitIncomingRowsBounded(
-		context.Background(), r.graph.GetInEdgesByNodeIDs, stubKeys, nil)
+		context.Background(), notingParked(r.graph.GetInEdgesByNodeIDs, &parked), stubKeys, nil)
 	recordIncomingAdmission(stats, stubKeys, fact, err)
+	if fact.Refused {
+		stats.incomingOverflow = &incomingOverflow{parked: parked}
+		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
+		return
+	}
 	if err != nil {
 		logIncomingAdmissionRefusal(r.logger, "names_probe", len(stubKeys), fact, err)
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
-		return stats
+		return
 	}
 	var pending []*graph.Edge
 	for _, edges := range inByStub {
@@ -5352,7 +5404,7 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	}
 	if len(pending) == 0 {
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
-		return stats
+		return
 	}
 	// The pass indexes for exactly these references (their repositories and
 	// caller files), not graph-wide ones: the whole-graph build scales with
@@ -5364,7 +5416,6 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	if !stats.WriteRefused {
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 	}
-	return stats
 }
 
 // nothingLeftBehindLocked reports that no earlier pass left a write behind. A
@@ -5440,7 +5491,7 @@ func (r *Resolver) resolveIncomingLocked(filePath string, stats *ResolveStats) {
 // one incoming-edge read and one batched mutation. detached are the copies of
 // dataflow edges the pass still reads after this leg. Caller holds r.mu.
 func (r *Resolver) resolveIncomingStubKeysLocked(stubKeys []string, stats *ResolveStats, detached ...*graph.Edge) {
-	if len(stubKeys) == 0 {
+	if len(stubKeys) == 0 || stats.incomingOverflow != nil {
 		return
 	}
 	// This read is the reverse leg's write amplification: every row it admits
@@ -5448,9 +5499,14 @@ func (r *Resolver) resolveIncomingStubKeysLocked(stubKeys []string, stats *Resol
 	// charged against the shared incoming-source ceiling — the same constant the
 	// preparation leg charged, against a budget of its own — and refuses whole, so a
 	// corpus-wide fan-out on a common name cannot become a corpus-wide write.
+	var parked []parkedKey
 	inByStub, fact, err := graph.AdmitIncomingRowsBounded(
-		context.Background(), r.graph.GetInEdgesByNodeIDs, stubKeys, nil)
+		context.Background(), notingParked(r.graph.GetInEdgesByNodeIDs, &parked), stubKeys, nil)
 	recordIncomingAdmission(stats, stubKeys, fact, err)
+	if fact.Refused && stats.pageIncoming {
+		stats.incomingOverflow = &incomingOverflow{parked: parked, carry: r.incomingCarried}
+		return
+	}
 	if err != nil {
 		logIncomingAdmissionRefusal(r.logger, "resolve", len(stubKeys), fact, err)
 		return

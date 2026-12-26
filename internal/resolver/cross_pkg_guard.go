@@ -1632,6 +1632,20 @@ func (r *Resolver) buildImportClosureForCallerFiles(files []string) map[string]m
 			}
 		}
 	}
+	// A file node's ID is its path. The file-scoped projection reads the whole
+	// list of files again for every page, which takes minutes for the callers of
+	// a common name, so it is left to a file whose node has another ID.
+	if len(unknown) > 0 {
+		placements := graph.NodePlacementsByIDs(r.graph, unknown)
+		unknown = slices.DeleteFunc(slices.Clone(unknown), func(file string) bool {
+			at, found := placements[file]
+			if !found || at.Kind != graph.KindFile || at.FilePath != file {
+				return false
+			}
+			seed(file)
+			return true
+		})
+	}
 	if len(unknown) > 0 {
 		for node := range graph.NodesInScopeSeq(r.graph, nil, unknown, graph.KindFile) {
 			if node == nil || node.FilePath == "" {

@@ -157,6 +157,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.GoMethodReceiverBatchRebinder":                  "set-oriented Go receiver repair; the resolver's predicate fallback rebinds through Store reads and writes the delta records",
 	"graph.GoMethodReceiverRebinder":                       "set-oriented Go receiver repair; the resolver's predicate fallback rebinds through Store reads and writes the delta records",
 	"graph.InDegreeForNodes":                               "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
+	"graph.InEdgePageReader":                               "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.IncomingSourceNodeChecker":                      "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.LightEdgeScanner":                               "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.LightEdgeSequencer":                             "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",

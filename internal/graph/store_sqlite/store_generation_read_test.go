@@ -859,6 +859,13 @@ func generationReadProbes() []genProbe {
 			}
 			return edgeSliceMapTokens(m)
 		}},
+		{name: "InEdgesPage", run: func(t *testing.T, s *Store) []string {
+			var out []*graph.Edge
+			for _, id := range genReadProbeIDs() {
+				out = append(out, readInEdgePages(t, s, id, 1, nil)...)
+			}
+			return edgeTokens(out)
+		}},
 		{name: "GetInEdgesByNodeIDsFromRepos", run: func(t *testing.T, s *Store) []string {
 			m, handled, err := s.GetInEdgesByNodeIDsFromRepos(genReadProbeIDs(), []string{"", genReadRepo, genReadOtherRepo, "extra"})
 			if err != nil || !handled {
@@ -2358,6 +2365,7 @@ func generationCapabilityChecklist() []capabilityCase {
 		{iface: (*graph.InDegreeForNodes)(nil), probe: "InDegreeForNodes"},
 		{iface: (*graph.InEdgeCounter)(nil), probe: "InEdgeCountsByKind"},
 		{iface: (*graph.InEdgeIdentityBatchReader)(nil), probe: "GetInEdgeIdentitiesByNodeIDs"},
+		{iface: (*graph.InEdgePageReader)(nil), probe: "InEdgesPage"},
 		{iface: (*graph.LightEdgeScanner)(nil), probe: "AllEdgesLight"},
 		{iface: (*graph.LightEdgeSequencer)(nil), probe: "EdgesLightSeq"},
 		{iface: (*graph.MemberMethodsByType)(nil), probe: "MemberMethodsByType"},

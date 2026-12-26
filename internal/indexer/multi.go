@@ -2209,8 +2209,26 @@ func (mi *MultiIndexer) runMasterResolveFilesForRepoObservedWithTimeout(repoPref
 		master.SetRetryBridgeRepoPrefix(repoPrefix)
 	}
 	master.InheritIncrementalEvidence(evidence)
+	return mi.runMasterFilePass(master, files, useLSP, maxWait, func() *resolver.ResolveStats {
+		return master.ResolveFilesAndIncomingObservedWithTimeout(files, observe, maxWait)
+	})
+}
+
+// runMasterResolveFilesBounded reports a refused incoming leg instead of
+// resolving it in pages, for the start, which then runs the whole-graph pass.
+func (mi *MultiIndexer) runMasterResolveFilesBounded(files []string, useLSP bool) *resolver.ResolveStats {
+	master := mi.newMasterResolver(useLSP)
+	if len(files) == 0 || master == nil {
+		return nil
+	}
+	return mi.runMasterFilePass(master, files, useLSP, 0, func() *resolver.ResolveStats {
+		return master.ResolveFilesAndIncomingBounded(files)
+	})
+}
+
+func (mi *MultiIndexer) runMasterFilePass(master *resolver.Resolver, files []string, useLSP bool, maxWait time.Duration, resolve func() *resolver.ResolveStats) *resolver.ResolveStats {
 	mt := time.Now()
-	stats := master.ResolveFilesAndIncomingObservedWithTimeout(files, observe, maxWait)
+	stats := resolve()
 	mi.logger.Info("DEFERRED-TIMING master.ResolveFilesAndIncoming",
 		zap.Duration("elapsed", time.Since(mt)),
 		zap.Bool("lsp_enabled", useLSP && mi.resolverLSPHelper != nil),
@@ -2432,7 +2450,7 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 		}
 		incomingRefused = admission.Refused
 		if !incomingRefused {
-			if stats := mi.runMasterResolveFiles(files, true); stats != nil {
+			if stats := mi.runMasterResolveFilesBounded(files, true); stats != nil {
 				incomingRefused = stats.IncomingAdmissionRefused
 				// Kept if a later step fails: the pass that repeats this one
 				// finds these calls bound already.
