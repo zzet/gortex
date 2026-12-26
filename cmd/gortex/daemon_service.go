@@ -787,8 +787,27 @@ StandardError=append:{{.LogPath}}
 WantedBy=default.target
 `
 
+// systemdExecArg renders one ExecStart= argument safe for systemd. A bare
+// path is emitted as-is, but a path containing whitespace, a quote or a
+// backslash is double-quoted (with those characters escaped) because
+// systemd splits ExecStart= on whitespace — an unquoted `/home/u/my
+// dir/gortex` is read as the command `/home/u/my` and the unit refuses to
+// start. `%` is escaped to `%%` (a specifier introducer across the whole
+// unit file, see systemd.unit(5)) and `$` is escaped to `$$`
+// (environment-variable expansion in ExecStart=), so a directory like
+// `/opt/100%d/$app` survives too.
+func systemdExecArg(arg string) string {
+	arg = strings.ReplaceAll(arg, "%", "%%")
+	arg = strings.ReplaceAll(arg, "$", "$$")
+	if !strings.ContainsAny(arg, " \t\n\\\"'") {
+		return arg
+	}
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	return `"` + r.Replace(arg) + `"`
+}
+
 // renderSystemdUnit fills systemdUnitTemplate, quoting Environment=
-// assignments that need it.
+// assignments and the ExecStart= program path that need it.
 func renderSystemdUnit(exe, logPath string, env []serviceEnvVar) (string, error) {
 	if path := servicePath(nil); path != "" {
 		env = append([]serviceEnvVar{{Key: "PATH", Value: path}}, env...)
@@ -797,7 +816,7 @@ func renderSystemdUnit(exe, logPath string, env []serviceEnvVar) (string, error)
 		Exe, LogPath string
 		EnvVars      []string
 	}{
-		Exe: exe,
+		Exe: systemdExecArg(exe),
 		// systemd expands % specifiers in StandardOutput= and StandardError=
 		// paths too, so escape them as systemdEnvValue does.
 		LogPath: strings.ReplaceAll(logPath, "%", "%%"),

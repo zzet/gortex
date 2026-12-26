@@ -43,7 +43,7 @@ repo. Requires a running daemon that tracks the repo.`,
 func init() {
 	memoryCmd.PersistentFlags().StringVar(&memoryIndex, "index", ".", "repository path the daemon must track")
 	memoryCmd.PersistentFlags().StringVar(&memoryIndex, "repo", ".", "alias for --index")
-	memoryCmd.PersistentFlags().StringVar(&memoryFormat, "format", "text", "output format: text|json")
+	memoryCmd.PersistentFlags().StringVar(&memoryFormat, "format", "json", "output format: json|text")
 
 	memoryCmd.AddCommand(memoryNoteCmd)
 	memoryCmd.AddCommand(memoryNotesCmd)
@@ -55,15 +55,15 @@ func init() {
 	rootCmd.AddCommand(memoryCmd)
 }
 
-// runMemoryTool calls the daemon tool and renders the result. With --format
-// json (or as the fallback for any shape) it pretty-prints the JSON; otherwise
-// it runs the supplied text renderer. A nil renderer falls through to JSON.
+// runMemoryTool calls the daemon tool and renders the result. JSON is the
+// default so callers reading these verbs keep the raw payload; pass --format
+// text to use the supplied text renderer. A nil renderer falls through to JSON.
 func runMemoryTool(cmd *cobra.Command, tool string, args map[string]any, text func(*cobra.Command, json.RawMessage) error) error {
 	raw, err := memoryDaemonTool(memoryIndex, tool, args)
 	if err != nil {
 		return err
 	}
-	if memoryFormat == "json" || text == nil {
+	if memoryFormat != "text" || text == nil {
 		return emitDaemonJSON(cmd, raw)
 	}
 	return text(cmd, raw)
@@ -113,7 +113,7 @@ symbols mentioned in --body. Pass --id to update an existing note.`,
 		if cmd.Flags().Changed("no-autolink") {
 			toolArgs["no_autolink"] = memoryNoteNoAutolink
 		}
-		return runMemoryTool(cmd, "save_note", toolArgs, nil)
+		return runMemoryTool(cmd, "save_note", toolArgs, renderMemoryNoteText)
 	},
 }
 
@@ -161,7 +161,7 @@ recency. Pass --session all to query every session for the workspace.`,
 		if cmd.Flags().Changed("pinned") {
 			toolArgs["pinned_only"] = memoryNotesPinned
 		}
-		return runMemoryTool(cmd, "query_notes", toolArgs, nil)
+		return runMemoryTool(cmd, "query_notes", toolArgs, renderMemoryNotesText)
 	},
 }
 
@@ -198,7 +198,7 @@ distill every session for the workspace.`,
 		if cmd.Flags().Changed("max-recent") {
 			toolArgs["max_recent"] = memoryDistillMaxRecent
 		}
-		return runMemoryTool(cmd, "distill_session", toolArgs, nil)
+		return runMemoryTool(cmd, "distill_session", toolArgs, renderMemoryDistillText)
 	},
 }
 
@@ -272,7 +272,7 @@ surfacing. Pass --id to update; --supersedes to replace older memories.`,
 		if cmd.Flags().Changed("no-autolink") {
 			toolArgs["no_autolink"] = memoryStoreNoAutolink
 		}
-		return runMemoryTool(cmd, "store_memory", toolArgs, nil)
+		return runMemoryTool(cmd, "store_memory", toolArgs, renderMemoryStoredText)
 	},
 }
 
@@ -340,7 +340,7 @@ author, free-text, recency, or importance. Workspace-wide; no session boundary.`
 		if cmd.Flags().Changed("scope") {
 			toolArgs["scope"] = memoryRecallScope
 		}
-		return runMemoryTool(cmd, "query_memories", toolArgs, nil)
+		return runMemoryTool(cmd, "query_memories", toolArgs, renderMemoryRecallText)
 	},
 }
 
@@ -385,7 +385,7 @@ recency, and confidence. The memory analogue of smart_context.`,
 		if cmd.Flags().Changed("scope") {
 			toolArgs["scope"] = memorySurfaceScope
 		}
-		return runMemoryTool(cmd, "surface_memories", toolArgs, nil)
+		return runMemoryTool(cmd, "surface_memories", toolArgs, renderMemorySurfaceText)
 	},
 }
 
