@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -30,19 +31,38 @@ func init() {
 
 func runEvalSwebench(_ *cobra.Command, args []string) error {
 	script := evalSwebenchScript
-	passthrough := args
-	for i, a := range args {
-		switch a {
-		case "--script":
-			if i+1 < len(args) {
-				script = args[i+1]
-				passthrough = append(append([]string{}, args[:i]...), args[i+2:]...)
+	python := evalSwebenchPython
+	// Consume gortex's own options here and keep everything else for the
+	// harness. Each option is dropped from the forwarded argv as it is
+	// consumed: re-deriving the passthrough from the original args on every
+	// match put an earlier `--script X` back on the forwarded argv whenever
+	// `--python Y` matched later.
+	passthrough := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		name, inline, hasInline := strings.Cut(a, "=")
+		switch name {
+		case "--script", "--python":
+			value := ""
+			switch {
+			case hasInline:
+				value = inline
+			case i+1 < len(args):
+				value = args[i+1]
+				i++
+			default:
+				// Trailing option with no value: leave it for the harness
+				// rather than swallowing it.
+				passthrough = append(passthrough, a)
+				continue
 			}
-		case "--python":
-			if i+1 < len(args) {
-				evalSwebenchPython = args[i+1]
-				passthrough = append(append([]string{}, args[:i]...), args[i+2:]...)
+			if name == "--script" {
+				script = value
+			} else {
+				python = value
 			}
+		default:
+			passthrough = append(passthrough, a)
 		}
 	}
 
@@ -51,7 +71,7 @@ func runEvalSwebench(_ *cobra.Command, args []string) error {
 		return fmt.Errorf("SWE-bench harness not found at %s: %w", abs, err)
 	}
 
-	py := evalSwebenchPython
+	py := python
 	if py == "" {
 		py = os.Getenv("PYTHON")
 	}
