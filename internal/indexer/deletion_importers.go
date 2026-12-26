@@ -149,6 +149,13 @@ func (idx *Indexer) linksOfDeletionImporter(stage *incrementalBatchStage) map[re
 		_, read := idx.deletionReparsePaths[file]
 		return !strings.HasSuffix(file, ".rs") || read && !importer || graph.OriginRank(val.origin) < graph.OriginRank(graph.OriginASTResolved)
 	})
+	// The content is as it was, so the line tells an open call from a linked one of its name.
+	for _, open := range stage.priorPending {
+		name := reuseIdentifier(graph.UnresolvedName(open.To))
+		if val := stage.reuse[reuseKey{from: open.From, kind: open.Kind, recv: edgeReceiverType(open), qualifier: edgeBindingQualifier(open).reuseKey(), name: name}]; val != nil {
+			val.openAt = append(val.openAt, open.Line)
+		}
+	}
 	return stage.reuse
 }
 

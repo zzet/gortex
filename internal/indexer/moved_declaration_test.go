@@ -258,3 +258,42 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		})
 	}
 }
+
+// The type checker for Rust knows the type of Change { by: 1 }, but not that of a field.
+func TestOpenRustCallsBesideACheckedOneAfterADeletion(t *testing.T) {
+	w := newStartWorkspace(t, map[string]string{
+		"app/src/lib.rs":   "pub mod cell;\npub mod color;\npub mod user;\n",
+		"app/src/cell.rs":  "pub struct Cell { pub fg: crate::color::Color }\n",
+		"app/src/color.rs": "pub struct Color(pub u8);\nimpl Color {\n    pub fn turn(self) {}\n}\n",
+		"app/src/user.rs": "use crate::cell::Cell;\npub fn go(cell: Cell) {\n    cell.fg.turn();\n    Change { by: 1 }.turn();\n    cell.fg.turn();\n}\n" +
+			"pub struct Change { pub by: u8 }\nimpl Change {\n    pub fn turn(self) {}\n}\n",
+	}, languages.NewRustExtractor())
+	const caller, checked = "app/src/user.rs::go", "app/src/user.rs::Change.turn"
+	var open string
+	var calls []*graph.Edge
+	for _, e := range w.store.GetOutEdges(caller) {
+		if e.Kind == graph.EdgeCalls {
+			require.True(t, graph.IsUnresolvedTarget(e.To))
+			open = e.To
+			if e.Line == 4 {
+				e.To, e.Origin, e.Confidence = checked, graph.OriginASTResolved, 0.95
+			}
+			calls = append(calls, e)
+		}
+	}
+	require.Len(t, calls, 3)
+	require.True(t, w.store.RemoveEdge(caller, open, graph.EdgeCalls))
+	w.store.AddBatch(nil, calls)
+
+	gone := filepath.Join(w.repos[0].Path, "src/cell.rs")
+	require.NoError(t, os.Remove(gone))
+	_, err := w.mi.IncrementalReindexRepo("app", []string{gone})
+	require.NoError(t, err)
+	got := map[int]string{}
+	for _, e := range w.store.GetOutEdges(caller) {
+		if e.Kind == graph.EdgeCalls {
+			got[e.Line] = e.To
+		}
+	}
+	require.Equal(t, map[int]string{3: open, 4: checked, 5: open}, got)
+}
