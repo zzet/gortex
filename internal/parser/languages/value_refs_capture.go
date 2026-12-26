@@ -58,6 +58,7 @@ func captureValueRefCandidatesWithGoWork(result *parser.ExtractionResult, root *
 		return
 	}
 	seen := map[string]bool{}
+	var rustBlockConsts map[rustVariantByteRange]map[string]*sitter.Node // allocated on first Rust read
 	visit := func(n *sitter.Node, name string) {
 		if !consts[name] {
 			return
@@ -68,9 +69,18 @@ func captureValueRefCandidatesWithGoWork(result *parser.ExtractionResult, root *
 			if p := n.Parent(); p != nil && p.Type() == "scoped_identifier" {
 				return
 			}
+			// A parameter or let binding of the innermost fn shadows the
+			// name: the read can never mean the file-scope constant, so
+			// no candidate (the resolver has no local node to drop it by).
+			if rustCallHasLocalBinding(n, name, src) {
+				return
+			}
 			// A block-local const owns this read; the value-uses pass
 			// already emitted its link, so no file-scope candidate.
-			if rustBlockLocalConstDecl(n, name, src) != nil && !rustCallHasLocalBinding(n, name, src) {
+			if rustBlockConsts == nil {
+				rustBlockConsts = make(map[rustVariantByteRange]map[string]*sitter.Node)
+			}
+			if rustBlockLocalConstDecl(n, name, src, rustBlockConsts) != nil {
 				return
 			}
 		}

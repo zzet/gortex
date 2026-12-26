@@ -66,7 +66,6 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 	// type, so only the declaration site distinguishes them.
 	typeParams := rustDeclaredTypeParams(root, src)
 	values := rustValueUses{src: src, result: result, seen: seen}
-	variantScopes := rustVariantScopes{src: src, blocks: map[rustVariantByteRange]map[string]bool{}}
 
 	owner := func(line int) string {
 		if id := findEnclosingFunc(funcRanges, line); id != "" {
@@ -160,12 +159,11 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 				// view (EdgeInstantiates); any other associated function is
 				// a static-access reference. The base extractor's call pass
 				// already emits the EdgeCalls for the method itself.
-				// A capitalized callee segment is a tuple variant instead:
-				// the variant pass owns its enum and variant references
-				// unless the head is shadowed in this block.
-				if _, _, shape := rustVariantPathShape(fn.Content(src)); shape {
-					head, _, _ := strings.Cut(strings.TrimSpace(fn.Content(src)), "::")
-					if !variantScopes.mayShadow(fn, head) {
+				// Tuple variants keep this receiver reference: it is the
+				// parent-enum link the variant pass cannot bind for
+				// cross-crate, re-exported or binary-caller spellings.
+				if resolved, _ := values.path(fn, strings.Join(strings.Fields(fn.Content(src)), "")); strings.HasPrefix(resolved, "std::") || strings.HasPrefix(resolved, "core::") || strings.HasPrefix(resolved, "alloc::") {
+					if _, _, shape := rustVariantPathShape(resolved); shape {
 						break
 					}
 				}
@@ -230,17 +228,20 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 			if isRustCalleePath(n) {
 				break
 			}
-			if p := n.Parent(); p != nil && p.Type() == "struct_expression" {
-				break // the literal already retained the complete path
-			}
-			if p := n.Parent(); p != nil && (p.Type() == "struct_pattern" || p.Type() == "tuple_struct_pattern") {
-				if _, _, shape := rustVariantPathShape(n.Content(src)); shape {
-					head, _, _ := strings.Cut(strings.TrimSpace(n.Content(src)), "::")
-					if !variantScopes.mayShadow(n, head) {
-						break // the variant pass owns the enum and variant links here
-					}
+			// Variant-shaped std/core/alloc paths cannot bind to a graph
+			// type; the values pass rejects those heads and a
+			// static-access row would stay unresolved forever. Other
+			// std type paths keep their classic reference below.
+			if resolved, _ := values.path(n, strings.Join(strings.Fields(n.Content(src)), "")); strings.HasPrefix(resolved, "std::") || strings.HasPrefix(resolved, "core::") || strings.HasPrefix(resolved, "alloc::") {
+				if _, _, shape := rustVariantPathShape(resolved); shape {
+					break
 				}
 			}
+			// The values pass emits variant/associated-const paths with
+			// their precise parent type; when it claims the spelling the
+			// basename static-access link would only duplicate it. When
+			// it declines (bare capitalized heads), fall through to the
+			// general static-access reference below.
 			if n.Type() == "scoped_identifier" && values.emit(n, graph.EdgeReferences, owner(line), line) {
 				break
 			}

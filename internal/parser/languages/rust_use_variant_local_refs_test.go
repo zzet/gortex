@@ -56,25 +56,27 @@ fn qualified() { let _ = crate::kinds::Kind::Alpha; }
 		}
 		return false
 	}
-	enumEdge := "unresolved::rust_variant_enum::Kind"
-	for fn, variant := range map[string]string{
-		"src/lib.rs::named":   "unresolved::rust_variant::Kind::Beta",
-		"src/lib.rs::unit":    "unresolved::rust_variant::Kind::Alpha",
-		"src/lib.rs::tuple":   "unresolved::rust_variant::Kind::Gamma",
-		"src/lib.rs::pattern": "unresolved::rust_variant::Kind::Beta",
-	} {
-		require.True(t, has(fn, variant), "%s variant edge", fn)
-		require.True(t, has(fn, enumEdge), "%s retains its parent enum edge", fn)
+	// Every form keeps a parent-enum reference: AST spellings through the
+	// classic static-access edge or the values pass's precise parent edge,
+	// never a duplicate rust_variant_enum candidate.
+	for _, fn := range []string{"src/lib.rs::named", "src/lib.rs::unit", "src/lib.rs::tuple", "src/lib.rs::pattern"} {
+		require.True(t, has(fn, "unresolved::Kind"), "%s retains its parent enum edge", fn)
 	}
+	require.True(t, has("src/lib.rs::named", "unresolved::rust_variant::Kind::Beta"), "named variant edge")
+	require.True(t, has("src/lib.rs::tuple", "unresolved::rust_variant::Kind::Gamma"), "tuple variant edge")
+	// Unit spellings the values pass binds carry the plain unresolved path.
+	require.True(t, has("src/lib.rs::unit", "unresolved::Kind::Alpha"), "unit variant edge via the values pass")
+	require.True(t, has("src/lib.rs::pattern", "unresolved::rust_variant::Kind::Beta"), "named pattern variant")
 	require.True(t, has("src/lib.rs::pattern", "unresolved::rust_variant::Kind::Alpha"), "unit pattern variant")
 	require.True(t, has("src/lib.rs::pattern", "unresolved::rust_variant::Kind::Gamma"), "tuple pattern variant")
 	require.True(t, has("src/lib.rs::bare", "unresolved::rust_variant::kinds::Kind::Beta"), "directly imported variant")
-	require.True(t, has("src/lib.rs::bare", "unresolved::rust_variant_enum::kinds::Kind"), "directly imported variant keeps its enum")
-	require.True(t, has("src/lib.rs::qualified", "unresolved::rust_variant_enum::crate::kinds::Kind"), "qualified unit form keeps its enum")
+	require.True(t, has("src/lib.rs::bare", "unresolved::kinds::Kind"), "directly imported variant keeps its enum via the values parent edge")
+	require.True(t, has("src/lib.rs::qualified", "unresolved::crate::kinds::Kind"), "qualified unit form keeps its enum via the values parent edge")
+	require.True(t, has("src/lib.rs::qualified", "unresolved::crate::kinds::Kind::Alpha"), "qualified unit variant via the values pass")
 }
 
 func TestRustUseTreeLeavesReferenceImportedTypes(t *testing.T) {
-	result, err := NewRustExtractor().Extract("src/lib.rs", []byte(`use crate::kinds::{Kind, Other as Renamed, MAX};
+	result, err := NewRustExtractor().Extract("src/lib.rs", []byte(`use crate::kinds::{Kind, Other as Renamed, MAX, AsyncRead, SHARED};
 use crate::kinds::*;
 use std::collections::HashMap;
 fn f() { use crate::kinds::Kind as LocalKind; let _ = LocalKind; }
@@ -97,8 +99,9 @@ fn f() { use crate::kinds::Kind as LocalKind; let _ = LocalKind; }
 		"unresolved::crate::kinds::Kind",
 		"unresolved::crate::kinds::Other",
 		"unresolved::crate::kinds::MAX",
-		"unresolved::std::collections::HashMap",
-	}, fileRefs, "grouped and aliased leaves reference their source types; the glob binds nothing specific")
+		"unresolved::crate::kinds::AsyncRead",
+		"unresolved::crate::kinds::SHARED",
+	}, fileRefs, "grouped trait/static/type leaves reference their source items; the glob and std leaves emit no rows")
 	require.True(t, fnUse, "a function-local use references its type from the function")
 }
 

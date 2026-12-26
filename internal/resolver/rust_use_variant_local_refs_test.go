@@ -1,12 +1,12 @@
 package resolver
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
 )
 
 func TestRustMacroDeclaredModuleStructLiteralInstantiates(t *testing.T) {
@@ -92,8 +92,10 @@ pub mod glob_only;`,
 		"demo/src/kinds.rs": `pub enum Kind { Alpha }
 pub struct Other { pub n: u32 }
 pub const MAX: u32 = 3;
+pub trait AsyncRead {}
+pub static SHARED: u32 = 0;
 pub struct HashMap { pub n: u32 }`,
-		"demo/src/user.rs": `use crate::kinds::{Kind, Other as Renamed, MAX};
+		"demo/src/user.rs": `use crate::kinds::{Kind, Other as Renamed, MAX, AsyncRead, SHARED};
 use std::collections::HashMap;
 fn local_use() { use crate::kinds::Other; let _ = Other { n: 1 }; }`,
 		"demo/src/glob_only.rs": `use crate::kinds::*;
@@ -105,19 +107,17 @@ pub fn nothing() {}`,
 		"demo/src/kinds.rs::Kind",
 		"demo/src/kinds.rs::Other",
 		"demo/src/kinds.rs::MAX",
+		"demo/src/kinds.rs::AsyncRead",
+		"demo/src/kinds.rs::SHARED",
 	} {
-		requireEdge(t, g, "demo/src/user.rs", target, graph.EdgeReferences, "grouped/aliased use leaf references its source")
+		requireEdge(t, g, "demo/src/user.rs", target, graph.EdgeReferences, "grouped/aliased use leaf references its source item (type, trait or static)")
 	}
 	localUse := requireRustNode(t, g, "local_use", "demo/src/user.rs", graph.KindFunction)
 	requireEdge(t, g, localUse.ID, "demo/src/kinds.rs::Other", graph.EdgeReferences, "a function-local use references its type from the function")
-	foundStd := false
 	for _, e := range g.GetOutEdges("demo/src/user.rs") {
 		require.NotEqual(t, "demo/src/kinds.rs::HashMap", e.To, "a std import must not bind the same-named local type")
-		if e.Kind == graph.EdgeReferences && strings.Contains(e.To, "std::collections::HashMap") {
-			foundStd = true
-		}
+		require.NotContains(t, e.To, "std::collections::HashMap", "std use leaves emit no permanent unresolved rows")
 	}
-	require.True(t, foundStd, "the std use stays an unresolved full path")
 	for _, e := range g.GetOutEdges("demo/src/glob_only.rs") {
 		if e.Kind == graph.EdgeReferences {
 			require.NotEqual(t, "demo/src/kinds.rs::Kind", e.To, "a glob import names no specific type")
@@ -203,4 +203,173 @@ fn run() -> u32 { STEP }`,
 			require.NotEqual(t, "demo/src/b.rs::STEP", e.To, "competing globs must not pick a provider")
 		}
 	}
+}
+
+func TestRustCrossCrateVariantAndAssociatedConstKeepParentType(t *testing.T) {
+	g := graph.New()
+	for file, source := range map[string]string{
+		"a/src/lib.rs": `extern crate alpha;
+use alpha::{Kind, Meter};
+fn unit() { let _ = Kind::Alpha; }
+fn assoc() { let _ = Meter::MAX; }`,
+		"b/src/lib.rs": `pub enum Kind { Alpha, Beta { size: u32 } }
+pub struct Meter;
+impl Meter { pub const MAX: u32 = 3; }`,
+	} {
+		result, err := languages.NewRustExtractor().Extract(file, []byte(source))
+		require.NoError(t, err)
+		for _, n := range result.Nodes {
+			n.RepoPrefix, n.ProjectID = file[:1], "client"
+		}
+		addRustExtraction(g, result)
+	}
+	manifest, err := languages.NewTOMLExtractor().Extract("b/Cargo.toml", []byte("[package]\nname = \"alpha\"\n"))
+	require.NoError(t, err)
+	for _, n := range manifest.Nodes {
+		n.RepoPrefix, n.ProjectID = "b", "client"
+	}
+	addRustExtraction(g, manifest)
+	New(g).ResolveAll()
+	NewCrossRepo(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	unit := requireRustNode(t, g, "unit", "a/src/lib.rs", graph.KindFunction)
+	requireEdge(t, g, unit.ID, "b/src/lib.rs::Kind", graph.EdgeReferences, "a cross-crate variant keeps its parent enum")
+	requireEdge(t, g, unit.ID, "b/src/lib.rs::Kind.Alpha", graph.EdgeReferences, "a cross-crate unit variant binds through the Cargo-aware path")
+	assoc := requireRustNode(t, g, "assoc", "a/src/lib.rs", graph.KindFunction)
+	requireEdge(t, g, assoc.ID, "b/src/lib.rs::Meter", graph.EdgeReferences, "a cross-crate associated const keeps its parent type")
+	requireEdge(t, g, assoc.ID, "b/src/lib.rs::Meter.MAX", graph.EdgeReferences, "a cross-crate associated const binds through the Cargo-aware path")
+}
+
+func TestRustReexportedEnumVariantKeepsParentType(t *testing.T) {
+	g, _, _ := extractRustFixture(t, map[string]string{
+		"demo/src/lib.rs": `pub mod kinds;
+pub use kinds::Kind;
+pub mod user;`,
+		"demo/src/kinds.rs": `pub enum Kind { Alpha, Gamma(u32) }`,
+		"demo/src/user.rs": `use crate::Kind;
+fn unit() { let _ = Kind::Alpha; }
+fn tuple() { let _ = Kind::Gamma(1); }`,
+	})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	for _, fnName := range []string{"unit", "tuple"} {
+		fn := requireRustNode(t, g, fnName, "demo/src/user.rs", graph.KindFunction)
+		requireEdge(t, g, fn.ID, "demo/src/kinds.rs::Kind", graph.EdgeReferences, "a re-exported enum keeps its parent type link")
+	}
+}
+
+func TestRustInlineModuleVariantKeepsParentType(t *testing.T) {
+	const lib = "demo/src/lib.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		lib: `pub mod kinds { pub enum Kind { Alpha, Beta { size: u32 } } }
+fn unit() { let _ = kinds::Kind::Alpha; }
+fn named() { let _ = kinds::Kind::Beta { size: 1 }; }
+fn pattern(k: kinds::Kind) -> u32 { match k { kinds::Kind::Beta { size } => size, _ => 0 } }`,
+	})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	for fnName, variant := range map[string]string{
+		"unit":    lib + "::Kind.Alpha",
+		"named":   lib + "::Kind.Beta",
+		"pattern": lib + "::Kind.Beta",
+	} {
+		fn := requireRustNode(t, g, fnName, lib, graph.KindFunction)
+		requireEdge(t, g, fn.ID, lib+"::Kind", graph.EdgeReferences, "an inline-module enum keeps its parent type link")
+		requireEdge(t, g, fn.ID, variant, graph.EdgeReferences, "an inline-module variant binds")
+	}
+	for _, fnName := range []string{"named", "pattern"} {
+		fn := requireRustNode(t, g, fnName, lib, graph.KindFunction)
+		requireEdge(t, g, fn.ID, lib+"::Kind.Beta.size", graph.EdgeReferences, "an inline-module payload field binds")
+	}
+}
+
+func TestRustBinaryCallerVariantKeepsParentType(t *testing.T) {
+	const main = "demo/src/main.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		main: `mod kinds { pub enum Kind { Alpha, Beta { size: u32 } } }
+fn unit() { let _ = kinds::Kind::Alpha; }
+fn named() { let _ = kinds::Kind::Beta { size: 1 }; }`,
+	})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	for _, fnName := range []string{"unit", "named"} {
+		fn := requireRustNode(t, g, fnName, main, graph.KindFunction)
+		requireEdge(t, g, fn.ID, main+"::Kind", graph.EdgeReferences, "a binary caller keeps its parent enum link")
+	}
+	unit := requireRustNode(t, g, "unit", main, graph.KindFunction)
+	requireEdge(t, g, unit.ID, main+"::Kind.Alpha", graph.EdgeReferences, "a binary caller binds the unit variant")
+	named := requireRustNode(t, g, "named", main, graph.KindFunction)
+	requireEdge(t, g, named.ID, main+"::Kind.Beta", graph.EdgeInstantiates, "a binary caller binds the named variant as its instantiation")
+}
+
+// A block const is visible inside a nested fn item in the same block, but
+// not across a nested mod boundary; a parameter or let binding inside the
+// nested fn shadows it, and none of these reads may fall through to the
+// crate-level const of the same name.
+func TestRustNestedFnBlockConstShadowsAndModBoundary(t *testing.T) {
+	const lib = "demo/src/lib.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		lib: `pub const STEP: u32 = 100;
+pub fn outer() -> u32 {
+    const STEP: u32 = 3;
+    fn nestedread() -> u32 { STEP }
+    nestedread()
+}
+pub fn paramshadow() -> u32 {
+    const STEP: u32 = 4;
+    fn nestedparam(STEP: u32) -> u32 { STEP }
+    nestedparam(STEP)
+}
+pub fn letshadow() -> u32 {
+    const STEP: u32 = 5;
+    fn nestedlet() -> u32 { let STEP = 9; STEP }
+    nestedlet()
+}
+pub fn withinmod() -> u32 {
+    const STEP: u32 = 6;
+    mod inner {
+        pub fn nestedmod() -> u32 { STEP }
+    }
+    inner::nestedmod()
+}`,
+	})
+	New(g).ResolveAll()
+	ResolveValueRefs(g)
+	ResolveRustScopeCalls(g)
+	var crateStep string
+	locals := map[int]string{}
+	for _, n := range g.FindNodesByName("STEP") {
+		if n.Kind != graph.KindConstant || n.FilePath != lib {
+			continue
+		}
+		if n.Meta["rust_block_local"] == true {
+			locals[n.StartLine] = n.ID
+		} else {
+			crateStep = n.ID
+		}
+	}
+	require.NotEmpty(t, crateStep, "the crate-level decoy exists")
+	require.Len(t, locals, 4, "four block-local STEP declarations")
+	noTo := func(fnID, target, why string) {
+		for _, e := range g.GetOutEdges(fnID) {
+			require.NotEqualf(t, target, e.To, "%s (via %s)", why, e.Kind)
+		}
+	}
+
+	nestedRead := requireRustNode(t, g, "nestedread", lib, graph.KindFunction)
+	requireEdge(t, g, nestedRead.ID, locals[3], graph.EdgeReads, "a nested fn reads the enclosing block const")
+	noTo(nestedRead.ID, crateStep, "the crate decoy must not steal the nested read")
+
+	nestedParam := requireRustNode(t, g, "nestedparam", lib, graph.KindFunction)
+	noTo(nestedParam.ID, crateStep, "a parameter shadow must not resolve to the crate const")
+	noTo(nestedParam.ID, locals[8], "a parameter shadow must not resolve to the block const either")
+	paramShadow := requireRustNode(t, g, "paramshadow", lib, graph.KindFunction)
+	requireEdge(t, g, paramShadow.ID, locals[8], graph.EdgeReads, "the call-site read in the enclosing body reads the block const")
+
+	nestedLet := requireRustNode(t, g, "nestedlet", lib, graph.KindFunction)
+	noTo(nestedLet.ID, crateStep, "a let shadow must not resolve to the crate const")
+	noTo(nestedLet.ID, locals[13], "a let shadow must not resolve to the block const either")
+
+	nestedMod := requireRustNode(t, g, "nestedmod", lib, graph.KindFunction)
+	noTo(nestedMod.ID, locals[18], "a nested mod is a new scope: the enclosing block const is not visible inside it")
 }

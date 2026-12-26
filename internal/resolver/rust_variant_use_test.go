@@ -114,7 +114,7 @@ fn ambiguous() { let _ = External::Present { x: 1 }; }`,
 	for _, tc := range []struct{ name, target, wrong, enumTarget string }{
 		{"relative", "demo/src/a/inner.rs::Payload.Present", "demo/src/inner.rs::Payload.Present", "demo/src/a/inner.rs::Payload"},
 		{"crate_relative", "demo/src/inner.rs::Payload.Present", "demo/src/a/inner.rs::Payload.Present", "demo/src/inner.rs::Payload"},
-		{"ambiguous", "unresolved::rust_variant::External::Present", "demo/src/foreign.rs::Payload.Present", "unresolved::rust_variant_enum::External"},
+		{"ambiguous", "unresolved::rust_variant::External::Present", "demo/src/foreign.rs::Payload.Present", "unresolved::External"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fn := requireRustNode(t, g, tc.name, child, graph.KindFunction)

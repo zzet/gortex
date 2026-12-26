@@ -35,7 +35,7 @@ func (l *rustValueLookup) member(file, scope, name string) *graph.Node {
 		if module != scope || n.Meta["rust_block_local"] == true {
 			continue
 		}
-		if n.Kind != graph.KindPackage && n.Kind != graph.KindType && n.Kind != graph.KindConstant {
+		if n.Kind != graph.KindPackage && n.Kind != graph.KindType && n.Kind != graph.KindConstant && n.Kind != graph.KindInterface && !(n.Kind == graph.KindVariable && n.Meta["decl"] == "static") {
 			continue
 		}
 		if found != nil && found.ID != n.ID {
@@ -150,8 +150,8 @@ func (l *rustValueLookup) lookup(file, scope, item string, public bool) *graph.N
 			return nil
 		}
 		if !more {
-			if l.typeRef && n.Kind == graph.KindType {
-				return n // a use leaf names the type itself, whatever its flavor
+			if l.typeRef && (n.Kind == graph.KindType || n.Kind == graph.KindInterface || n.Kind == graph.KindVariable && n.Meta["decl"] == "static") {
+				return n // a use leaf names the item itself: type, trait or static
 			}
 			if l.kind == graph.EdgeInstantiates && n.Kind == graph.KindType && n.Meta["type_flavor"] == "struct" ||
 				l.kind == graph.EdgeReferences && (n.Kind == graph.KindConstant || n.Kind == graph.KindType && n.Meta["rust_unit_struct"] == true) {

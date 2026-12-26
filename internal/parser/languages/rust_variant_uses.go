@@ -27,40 +27,55 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 		}
 	}
 	imports := rustStdModule{src: src, imports: map[string]string{}, decls: map[string]string{}}
-	emit := func(path, field string, n *sitter.Node) {
-		path = strings.Join(strings.Fields(path), "")
-		typePath, variant, ok := splitRustLastPath(path)
-		if !ok || strings.HasPrefix(typePath, "::") || !isRustCapitalized(rustLastPathSegment(typePath)) || !isRustCapitalized(variant) || strings.ContainsAny(path, "<>[]()") {
-			return
-		}
-		head, _, _ := strings.Cut(typePath, "::")
-		if head == "Self" || head == "super" {
-			return // these owners are not modelled by the resolver
-		}
-		// The resolver's import index is file-wide. A local use can shadow
-		// a name here, but it does not apply to a sibling function.
-		if scopes.mayShadow(n, head) {
-			return
-		}
-		line := int(n.StartPoint().Row) + 1
-		owner := rustVariantFunctionOwner(n, src, owners, fileID)
-		target := "unresolved::rust_variant::" + path
-		if field != "" {
-			target += "." + field
-		}
-		key := owner + "\x00" + target + "\x00" + strconv.Itoa(line)
-		if !seen[key] {
-			seen[key] = true
-			result.Edges = append(result.Edges, &graph.Edge{From: owner, To: target, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred})
-		}
-		if field == "" {
-			// Retain the parent enum as its own reference: resolving the
-			// variant alone would lose the type a reader names here.
-			enumTarget := "unresolved::rust_variant_enum::" + typePath
-			enumKey := owner + "\x00" + enumTarget + "\x00" + strconv.Itoa(line)
-			if !seen[enumKey] {
-				seen[enumKey] = true
-				result.Edges = append(result.Edges, &graph.Edge{From: owner, To: enumTarget, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred})
+	// Emissions are queued and flushed after the walk: whether a path has
+	// local evidence (a declaration or a non-std import) and whether the
+	// values pass will already bind it both need the complete import set,
+	// and items may be declared after their uses.
+	var pending []rustVariantPending
+	emit := func(path, field string, n *sitter.Node, withEnum, valuesMayEmit bool) {
+		pending = append(pending, rustVariantPending{path: path, field: field, node: n, withEnum: withEnum, valuesMayEmit: valuesMayEmit})
+	}
+	flush := func() {
+		for _, p := range pending {
+			path := strings.Join(strings.Fields(p.path), "")
+			typePath, _, ok := rustVariantPathShape(path)
+			if !ok {
+				continue
+			}
+			head, _, _ := strings.Cut(typePath, "::")
+			if !rustVariantLocalEvidence(head, imports) {
+				continue // std/core/alloc and other external types: the values pass owns proven links
+			}
+			if p.field == "" && p.valuesMayEmit && rustVariantValuesWillEmit(path, imports) {
+				continue // the values pass already binds this spelling (with its parent type)
+			}
+			// The resolver's import index is file-wide. A local use can shadow
+			// a name here, but it does not apply to a sibling function.
+			if scopes.mayShadow(p.node, head) {
+				continue
+			}
+			line := int(p.node.StartPoint().Row) + 1
+			owner := rustVariantFunctionOwner(p.node, src, owners, fileID)
+			target := "unresolved::rust_variant::" + path
+			if p.field != "" {
+				target += "." + p.field
+			}
+			key := owner + "\x00" + target + "\x00" + strconv.Itoa(line)
+			if !seen[key] {
+				seen[key] = true
+				result.Edges = append(result.Edges, &graph.Edge{From: owner, To: target, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred})
+			}
+			if p.field == "" && p.withEnum {
+				// Macro-token spellings have no AST path node for the
+				// static-access pass to reference, so retain the parent
+				// enum here; AST spellings get it from that pass (or the
+				// values pass) instead of a duplicate candidate.
+				enumTarget := "unresolved::rust_variant_enum::" + typePath
+				enumKey := owner + "\x00" + enumTarget + "\x00" + strconv.Itoa(line)
+				if !seen[enumKey] {
+					seen[enumKey] = true
+					result.Edges = append(result.Edges, &graph.Edge{From: owner, To: enumTarget, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred})
+				}
 			}
 		}
 	}
@@ -77,11 +92,13 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 			return false
 		case "mod_item":
 			imports.decls[imports.text(n.ChildByFieldName("name"))] = n.Type()
+		case "enum_item", "struct_item", "type_item", "trait_item", "union_item":
+			imports.decls[imports.text(n.ChildByFieldName("name"))] = n.Type()
 		case "struct_expression":
 			name, body := n.ChildByFieldName("name"), n.ChildByFieldName("body")
 			if name != nil && body != nil && name.Type() == "scoped_type_identifier" {
 				path := name.Content(src)
-				emit(path, "", name)
+				emit(path, "", name, false, false)
 				for child := range body.NamedChildren() {
 					var field *sitter.Node
 					switch child.Type() {
@@ -91,7 +108,7 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 						field = child.NamedChild(int(child.NamedChildCount()) - 1)
 					}
 					if field != nil {
-						emit(path, field.Content(src), field)
+						emit(path, field.Content(src), field, false, false)
 					}
 				}
 			} else if name != nil && name.Type() == "type_identifier" {
@@ -103,11 +120,11 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 					bare = append(bare, rustVariantBare{node: name, pattern: n})
 				}
 				path := name.Content(src)
-				emit(path, "", name)
+				emit(path, "", name, false, false)
 				for child := range n.NamedChildren() {
 					if child.Type() == "field_pattern" {
 						if field := child.ChildByFieldName("name"); field != nil {
-							emit(path, field.Content(src), field)
+							emit(path, field.Content(src), field, false, false)
 						}
 					}
 				}
@@ -119,7 +136,13 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 			// variant (or an associated const of that name) really
 			// exists under the resolved type.
 			if rustVariantScopedClaim(n, src) {
-				emit(n.Content(src), "", n)
+				callee := false
+				if p := n.Parent(); p != nil && p.Type() == "call_expression" {
+					if fn := p.ChildByFieldName("function"); fn != nil && fn.Equal(n) {
+						callee = true // tuple variants: the values pass never sees callees
+					}
+				}
+				emit(n.Content(src), "", n, false, !callee)
 			}
 		case "call_expression":
 			if fn := n.ChildByFieldName("function"); fn != nil && fn.Type() == "identifier" && isRustCapitalized(fn.Content(src)) {
@@ -153,7 +176,10 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 		if (b.unit || b.tupleCall) && rustCallHasLocalBinding(b.node, name, src) {
 			continue
 		}
-		emit(path, "", b.node)
+		// Bare patterns and tuple calls have no other parent-enum source;
+		// bare units get one from the values pass, bare named literals
+		// from its parent-type edge.
+		emit(path, "", b.node, b.pattern != nil || b.tupleCall, b.unit)
 		if b.structExpr != nil {
 			if body := b.structExpr.ChildByFieldName("body"); body != nil {
 				for child := range body.NamedChildren() {
@@ -165,7 +191,7 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 						field = child.NamedChild(int(child.NamedChildCount()) - 1)
 					}
 					if field != nil {
-						emit(path, field.Content(src), field)
+						emit(path, field.Content(src), field, false, false)
 					}
 				}
 			}
@@ -174,7 +200,7 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 			for child := range b.pattern.NamedChildren() {
 				if child.Type() == "field_pattern" {
 					if field := child.ChildByFieldName("name"); field != nil {
-						emit(path, field.Content(src), field)
+						emit(path, field.Content(src), field, false, false)
 					}
 				}
 			}
@@ -190,11 +216,67 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 		case "assert", "assert_eq", "assert_ne", "matches", "debug_assert", "debug_assert_eq", "debug_assert_ne":
 			for child := range n.NamedChildren() {
 				if child.Type() == "token_tree" {
-					scanRustVariantTokens(child, src, emit)
+					scanRustVariantTokens(child, src, func(path, field string, node *sitter.Node) {
+						emit(path, field, node, true, false)
+					})
 				}
 			}
 		}
 	}
+	flush()
+}
+
+type rustVariantPending struct {
+	path          string
+	field         string
+	node          *sitter.Node
+	withEnum      bool
+	valuesMayEmit bool
+}
+
+// rustVariantLocalEvidence reports whether the head of a Type::Variant
+// path is proven local to this crate's graph: a crate/self qualifier, a
+// declaration in this file, or a non-std import binding. Prelude and
+// std/core/alloc types have no such evidence and are left to the values
+// and static-access passes, which carry the proven links.
+func rustVariantLocalEvidence(head string, imports rustStdModule) bool {
+	switch head {
+	case "crate", "self":
+		return true
+	case "std", "core", "alloc", "":
+		return false
+	}
+	if imports.decls[head] != "" {
+		return true
+	}
+	if source, ok := imports.imports[head]; ok && source != "" {
+		switch first, _, _ := strings.Cut(source, "::"); first {
+		case "std", "core", "alloc":
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// rustVariantValuesWillEmit predicts whether the values pass will emit
+// (and bind) this exact spelling, making a variant-pass claim a duplicate
+// resolved row. It mirrors the values pass's head gate: a qualified path
+// whose expanded head is not capitalized is emitted; a bare capitalized
+// type head declared in this file is not. A module declaration head is
+// expanded to a self:: path by the values pass, so it counts as emitted.
+func rustVariantValuesWillEmit(path string, imports rustStdModule) bool {
+	canon := imports.canonical(path)
+	if canon == "" {
+		head, _, _ := strings.Cut(path, "::")
+		return imports.decls[head] == "mod_item"
+	}
+	head, _, _ := strings.Cut(canon, "::")
+	switch head {
+	case "std", "core", "alloc":
+		return false
+	}
+	return !isRustCapitalized(head)
 }
 
 type rustVariantFunction struct {

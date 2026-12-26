@@ -135,31 +135,86 @@ func scanRustMacroModuleTree(tt *sitter.Node, src []byte, atRoot bool, out *[]ru
 			visibility: VisibilityPrivate,
 			atRoot:     atRoot,
 		}
-		if i > 0 {
-			prev := tt.Child(i - 1)
+		// Scan backwards over the tokens that can precede `mod` in an
+		// item: comments, attributes and visibility, stacked in any of
+		// the orders a macro token tree may carry. Only a #[path]
+		// attribute (or an unrecognized grouping) moves the module file;
+		// #[cfg] and friends leave the default location. Anything else
+		// is not this item's prefix, so the tokens are not a declaration
+		// spliced at item position here.
+		skip := false
+		for j := i - 1; j >= 0 && !skip; {
+			prev := tt.Child(j)
+			if prev == nil {
+				break
+			}
+			text := prev.Content(src)
 			switch {
-			case prev == nil:
-			case prev.Content(src) == "pub":
-				mod.visibility = VisibilityPublic
-			case prev.Type() == "token_tree" && i > 1 && tt.Child(i-2) != nil && tt.Child(i-2).Content(src) == "pub":
-				text := prev.Content(src)
+			case isRustCommentToken(prev):
+				j--
+			case prev.Type() == "token_tree" && strings.HasPrefix(text, "#["):
+				if isRustPathAttribute(text) {
+					mod.atRoot = false
+				}
+				j--
+			case prev.Type() == "token_tree" && strings.HasPrefix(text, "("):
+				// pub(crate)/pub(super)/pub(in …) visibility grouping.
+				k := j - 1
+				for k >= 0 && isRustCommentToken(tt.Child(k)) {
+					k--
+				}
+				if k < 0 || tt.Child(k).Content(src) != "pub" {
+					mod.atRoot = false // a grouping may redirect the file
+					j = -1
+					break
+				}
 				if strings.HasPrefix(text, "(crate)") || strings.HasPrefix(text, "(super") || strings.HasPrefix(text, "(in") {
 					mod.visibility = VisibilityInternal
 				} else {
 					mod.visibility = VisibilityPublic
 				}
+				j = k - 1
+			case text == "pub":
+				mod.visibility = VisibilityPublic
+				j--
+			case prev.Type() == "token_tree" && strings.HasPrefix(text, "{"):
+				j = -1 // a braced body ends the previous item; it is not a prefix
 			case prev.Type() == "token_tree":
-				mod.atRoot = false // an attribute or grouping may redirect the file
-			case prev.Content(src) == ";" || prev.Content(src) == "{" || prev.Content(src) == "}":
+				mod.atRoot = false // an unrecognized grouping may redirect the file
+				j = -1
+			case text == ";" || text == "{" || text == "}":
+				j = -1 // previous item boundary
 			default:
-				continue
+				skip = true
 			}
+		}
+		if skip {
+			continue
 		}
 		*out = append(*out, mod)
 		if inline {
 			i += 2 // the inline body is opaque; its inner items are not this surface
 		}
 	}
+}
+
+func isRustCommentToken(n *sitter.Node) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Type() {
+	case "comment", "line_comment", "block_comment":
+		return true
+	}
+	return false
+}
+
+// isRustPathAttribute reports whether an attribute token tree is
+// #[path = "..."], the only attribute that moves a declaration-only
+// module's file away from the default location.
+func isRustPathAttribute(text string) bool {
+	compact := strings.Join(strings.Fields(text), "")
+	return strings.HasPrefix(compact, "#[path=")
 }
 
 func isRustModuleName(name string) bool {

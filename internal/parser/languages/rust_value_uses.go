@@ -12,13 +12,13 @@ import (
 // Rust resolves use trees at the enclosing block or module, not file-wide.
 // Cache each scope once, including declarations after the expression.
 type rustValueUses struct {
-	src     []byte
-	scopes  map[rustVariantByteRange]*rustValueScope
-	seen    map[string]bool
-	consts  map[rustVariantFunction]string
-	locals  map[rustVariantFunction]string
-	vscopes rustVariantScopes
-	result  *parser.ExtractionResult
+	src         []byte
+	scopes      map[rustVariantByteRange]*rustValueScope
+	seen        map[string]bool
+	consts      map[rustVariantFunction]string
+	locals      map[rustVariantFunction]string
+	blockConsts map[rustVariantByteRange]map[string]*sitter.Node
+	result      *parser.ExtractionResult
 }
 
 type rustValueScope struct {
@@ -286,18 +286,6 @@ func (v *rustValueUses) emit(n *sitter.Node, kind graph.EdgeKind, owner string, 
 		return true
 	}
 	if kind == graph.EdgeReferences {
-		// The variant pass owns Type::Variant spellings (unit, tuple, and
-		// pattern forms) unless a block-local binding shadows the head, in
-		// which case this scoped value path is the only correct claim.
-		if _, _, shape := rustVariantPathShape(resolved); shape {
-			headName, _, _ := strings.Cut(raw, "::")
-			if v.vscopes.blocks == nil {
-				v.vscopes = rustVariantScopes{src: v.src, blocks: map[rustVariantByteRange]map[string]bool{}}
-			}
-			if !v.vscopes.mayShadow(n, headName) {
-				return true
-			}
-		}
 		// Bare reads need an explicit import. Same-file reads have their
 		// own value-ref pass. A Type::MEMBER still names its receiver type.
 		// A glob import is an explicit import too: competing glob prefixes
@@ -338,6 +326,37 @@ func (v *rustValueUses) emit(n *sitter.Node, kind graph.EdgeKind, owner string, 
 	key := owner + "\x00" + resolved + "\x00" + globs + "\x00" + strconv.Itoa(line) + "\x00" + string(kind)
 	if !v.seen[key] {
 		v.seen[key] = true
+		// A Type::Variant/MEMBER spelling also names its parent type. Emit
+		// that as a precise type reference through this same lookup (which
+		// walks imports, re-exports and Cargo providers) so cross-crate,
+		// re-exported and binary-caller spellings keep their type link
+		// even where the variant resolver cannot bind. Bare named
+		// literals (raw without ::) have no static-access fallthrough, so
+		// they get the parent edge on Instantiates too; qualified named
+		// literals are already referenced by that pass.
+		if typePath, _, shape := rustVariantPathShape(resolved); shape && (kind == graph.EdgeReferences || !strings.Contains(raw, "::")) {
+			rawParent, parentResolved := typePath, typePath
+			if i := strings.LastIndex(raw, "::"); i >= 0 {
+				rawParent = raw[:i]
+				parentResolved = resolved[:strings.LastIndex(resolved, "::")]
+			}
+			parentKey := owner + "\x00parent\x00" + rawParent + "\x00" + globs + "\x00" + strconv.Itoa(line)
+			if !v.seen[parentKey] {
+				v.seen[parentKey] = true
+				parentPath := parentResolved
+				if parentResolved == rawParent {
+					parentPath = ""
+				}
+				parentMeta := map[string]any{"rust_value_path": parentPath, "rust_type_reference": true}
+				if globs != "" {
+					parentMeta["rust_value_globs"] = globs
+				}
+				v.result.Edges = append(v.result.Edges, &graph.Edge{
+					From: owner, To: graph.UnresolvedMarker + rawParent, Kind: graph.EdgeReferences,
+					FilePath: file, Line: line, Origin: graph.OriginASTResolved, Meta: parentMeta,
+				})
+			}
+		}
 		// Keep the spelling used at the site until binding. An imported alias
 		// and its declaration can have different names; the path in Meta
 		// carries the expanded import for the resolver.
@@ -358,27 +377,52 @@ func (v *rustValueUses) emit(n *sitter.Node, kind graph.EdgeKind, owner string, 
 }
 
 // rustBlockLocalConstDecl returns the innermost enclosing block's
-// const/static declaration of name, following lexical blocks outward and
-// stopping at the enclosing function item. It does not consider let or
-// parameter bindings, which shadow separately (rustCallHasLocalBinding).
-func rustBlockLocalConstDecl(n *sitter.Node, name string, src []byte) *sitter.Node {
+// const/static declaration of name, using cache for per-block indexes.
+// Blocks are searched outward through nested fn items too: an item
+// declared in a block is visible inside a nested fn item in the same
+// block, so crossing function_item does not end the search. A mod_item
+// does: a module is a new scope, and its items never see the enclosing
+// block's declarations. Bindings inside the innermost function shadow
+// separately (callers check rustCallHasLocalBinding); let and parameter
+// bindings are not considered here.
+func rustBlockLocalConstDecl(n *sitter.Node, name string, src []byte, cache map[rustVariantByteRange]map[string]*sitter.Node) *sitter.Node {
 	for p := n.Parent(); p != nil; p = p.Parent() {
-		if p.Type() == "function_item" {
+		if p.Type() == "mod_item" {
 			return nil
 		}
 		if p.Type() != "block" {
 			continue
 		}
-		for item := range p.NamedChildren() {
-			if item.Type() != "const_item" && item.Type() != "static_item" {
-				continue
-			}
-			if nm := item.ChildByFieldName("name"); nm != nil && nm.Content(src) == name {
-				return item
-			}
+		if decl := rustBlockConstDecls(p, src, cache)[name]; decl != nil {
+			return decl
 		}
 	}
 	return nil
+}
+
+// rustBlockConstDecls indexes one block's const/static declarations by
+// name. The cache keeps long functions linear: without it every
+// candidate read rescans every enclosing block's children.
+func rustBlockConstDecls(block *sitter.Node, src []byte, cache map[rustVariantByteRange]map[string]*sitter.Node) map[string]*sitter.Node {
+	key := rustVariantByteRange{start: block.StartByte(), end: block.EndByte()}
+	if decls, ok := cache[key]; ok {
+		return decls
+	}
+	decls := make(map[string]*sitter.Node)
+	for item := range block.NamedChildren() {
+		if item.Type() != "const_item" && item.Type() != "static_item" {
+			continue
+		}
+		if nm := item.ChildByFieldName("name"); nm != nil {
+			if name := nm.Content(src); decls[name] == nil {
+				decls[name] = item
+			}
+		}
+	}
+	if cache != nil {
+		cache[key] = decls
+	}
+	return decls
 }
 
 // localConstTarget returns the block-local const/static node that owns a
@@ -388,7 +432,10 @@ func (v *rustValueUses) localConstTarget(n *sitter.Node, name string) (string, b
 	if rustCallHasLocalBinding(n, name, v.src) {
 		return "", false
 	}
-	item := rustBlockLocalConstDecl(n, name, v.src)
+	if v.blockConsts == nil {
+		v.blockConsts = make(map[rustVariantByteRange]map[string]*sitter.Node)
+	}
+	item := rustBlockLocalConstDecl(n, name, v.src, v.blockConsts)
 	if item == nil {
 		return "", false
 	}
@@ -430,6 +477,11 @@ func (v *rustValueUses) emitUseReferences(decl *sitter.Node, owner string) {
 		path := strings.Join(strings.Fields(leaf.path), "")
 		last := rustLastPathSegment(path)
 		if path == "" || !isRustCapitalized(last) || last == "Self" || strings.ContainsAny(path, "<>[]()") {
+			continue
+		}
+		// std/core/alloc leaves can never bind to a graph type; emitting
+		// them would leave a permanent unresolved row per leaf.
+		if head, _, _ := strings.Cut(strings.TrimPrefix(path, "::"), "::"); head == "std" || head == "core" || head == "alloc" {
 			continue
 		}
 		line := int(leaf.node.StartPoint().Row) + 1
