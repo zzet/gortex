@@ -112,7 +112,7 @@ func TestSaveKeepsItsRebindWaitDuringAStartupCatchup(t *testing.T) {
 						return e
 					}
 				}
-				t.Error("the call into the other module is missing")
+				require.Fail(t, "the call into the other module is missing")
 				return nil
 			}
 			lost := externalCall()
@@ -160,7 +160,9 @@ func TestSaveKeepsItsRebindWaitDuringAStartupCatchup(t *testing.T) {
 				require.True(t, strings.HasPrefix(externalCall().To, "external-call::"))
 			}
 
+			store.mu.Lock()
 			store.save = func() { time.AfterFunc(50*budget, holdWriter()) }
+			store.mu.Unlock()
 			writeFileMk(t, save, "package shop\n\nimport \"example.org/label\"\n\nfunc first() int { label.Print(); return total() + 1 }\n")
 			_, err = mi.IncrementalReindexRepo("repo", []string{save})
 			require.NoError(t, err)

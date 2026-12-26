@@ -157,7 +157,9 @@ func retryWarmupCatchup(ctx context.Context, state *daemonState, controller *rea
 		warmup.globalWork.end()
 		state.multiIndexer.CompleteStartupRelations()
 		elapsed := time.Since(start)
-		logger.Warn("daemon: the retry does not correct references the startup had bound by name only, nor worktree bases it had published; these stay until their files or commits change")
+		if !warmup.derivedOnly {
+			logger.Warn("daemon: the retry does not correct references the startup had bound by name only, nor worktree bases it had published; these stay until their files or commits change")
+		}
 		markWarmupEnriched(controller, logger, warmup, elapsed)
 		logger.Info("daemon: warmup catch-up retry succeeded; enrichment complete", zap.Int("attempt", attempt+1), zap.Bool("master", warmup.masterFailed), zap.Duration("warmup", elapsed))
 		publishEnrichmentComplete(state, controller, elapsed)

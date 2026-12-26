@@ -591,7 +591,8 @@ func (mi *MultiIndexer) graphWithRebindBudget(budget time.Duration) graph.Store 
 
 // RetryStartupDerivation derives the links of the whole graph again, without
 // resolving references. It holds the batch gate's write side meanwhile, so edits
-// wait for it, and it fails if the store refuses one of its writes.
+// wait for it, and it fails if the store refuses one of its writes, as in
+// RetryStartupResolve: keep the two in step.
 func (mi *MultiIndexer) RetryStartupDerivation(ctx context.Context) error {
 	mi.batchMutationGate.Lock()
 	held := time.Now()

@@ -693,6 +693,7 @@ func TestStartupThatKeepsLosingDerivedLinksStaysIncomplete(t *testing.T) {
 	require.Equal(t, 4, start.derivedPasses())
 	require.Equal(t, 2, start.logs.FilterMessage("indexer: startup derivation retry released mutation admission").Len())
 	require.Zero(t, start.logs.FilterMessage("indexer: startup resolve retry released mutation admission").Len(), "the catch-up must not resolve references again")
+	require.Zero(t, start.logs.FilterMessageSnippet("the retry does not correct references").Len())
 	require.EqualValues(t, 3, start.store.Store.RefusedRebinds())
 	require.Len(t, start.store.budgets, 3, "the repeat and both catch-ups must have a budget")
 	for _, budget := range start.store.budgets {
