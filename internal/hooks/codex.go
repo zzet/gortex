@@ -176,10 +176,15 @@ func runCodexMutationPreToolUse(data []byte, mode CodexMode) {
 	case e.ToolName == "apply_patch":
 		recordCodexPatch(e.HookInput)
 	case isBatchTool(e.ToolName, e.ToolInput):
-		// Even a preview or an unsupported batch must not fall through to
-		// pre-execution path attribution. Only a verified PostToolUse counts.
-		if codexBatchTool(e.ToolName) && batchIdentity(e.HookInput) && isCommitBatch(e.ToolName, e.ToolInput) {
-			runCodexBatchPreToolUse(e, mode)
+		items := commitBatchItems(e.ToolName, e.ToolInput)
+		if !codexBatchTool(e.ToolName) || len(items) == 0 {
+			return // never record a preview or status lookup
+		}
+		if !batchIdentity(e.HookInput) || !runCodexBatchPreToolUse(e, mode) {
+			// Keep path-only attribution for unarmed requests, including legacy
+			// JSON-encoded edits. Armed calls must wait for verified evidence.
+			e.ToolInput = map[string]any{"changes": items}
+			recordSessionWriteTargets(e.HookInput)
 		}
 	case gortexMutationHookTool(e.ToolName, e.ToolInput):
 		if dry, present := batchArgument(e.ToolInput, "dry_run"); !present || dry == false {

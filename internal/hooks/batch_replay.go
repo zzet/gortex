@@ -18,7 +18,7 @@ import (
 const batchFileBytes = 4 << 20
 
 type batchVerifier struct {
-	root    string
+	root    *os.Root
 	items   []any
 	version string
 	work    int // shared budget for file reads, fragment expansion and splice copies
@@ -50,7 +50,7 @@ func (v *batchVerifier) matchesPath(target, path string) bool {
 	if !filepath.IsLocal(target) {
 		return false
 	}
-	if candidate := filepath.Join(v.root, target); candidate == path || batchPhysicalPath(candidate) == path {
+	if candidate := filepath.Join(v.root.Name(), target); candidate == path || batchPhysicalPath(candidate) == path {
 		return true
 	}
 	// A graph prefix is not necessarily the checkout's basename. Only strip
@@ -106,17 +106,21 @@ func batchDigest(data []byte) string {
 func (v *batchVerifier) verify(f batchProofFile) []verifiedSplice {
 	path := f.Path
 	if len(f.BeforeSHA256) != 64 || len(f.AfterSHA256) != 64 || f.BeforeSHA256 == f.AfterSHA256 ||
-		len(path) > 4096 || !pathWithinWorkspace(v.root, path) {
+		len(path) > 4096 {
 		return nil
 	}
-	if root, ok := gitstate.CheckoutMarkerRoot(filepath.Dir(path)); ok && root != v.root {
+	rel, err := filepath.Rel(v.root.Name(), path)
+	if err != nil || !filepath.IsLocal(rel) {
 		return nil
 	}
-	info, err := os.Lstat(path)
+	if root, ok := gitstate.CheckoutMarkerRoot(filepath.Dir(path)); ok && root != v.root.Name() {
+		return nil
+	}
+	info, err := v.root.Lstat(rel)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > batchFileBytes || info.Size() > int64(v.work) {
 		return nil
 	}
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	file, err := v.root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil
 	}
@@ -170,7 +174,7 @@ func (v *batchVerifier) verify(f batchProofFile) []verifiedSplice {
 	if batchDigest(image) != f.BeforeSHA256 {
 		return nil
 	}
-	current, err := os.Lstat(path)
+	current, err := v.root.Lstat(rel)
 	if err != nil || !os.SameFile(info, current) || info.Size() != current.Size() || !info.ModTime().Equal(current.ModTime()) {
 		return nil
 	}
