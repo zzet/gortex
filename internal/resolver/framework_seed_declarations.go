@@ -187,6 +187,13 @@ var frameworkSynthSeedDeclarations = map[string]frameworkSeedDeclaration{
 		candidateKinds: []graph.EdgeKind{graph.EdgeCalls, graph.EdgeReferences},
 		candidateEdge:  factoryChainCandidate,
 	},
+	// SQL declarations select the pass in the node census. Caller-only
+	// changes need a real SQL call, not just a file in a supported language.
+	// The pass looks up its own exact names and reverse keys.
+	SynthSQLCallsite: {
+		candidateKinds: []graph.EdgeKind{graph.EdgeCalls},
+		candidateEdge:  func(e *graph.Edge) bool { return frameworkEdgeVia(e) == sqlCallsiteVia },
+	},
 	// Binds each captured value to a definition in its own file, or looks
 	// it up by name itself.
 	SynthFnValue: frameworkSeedNone,
@@ -220,7 +227,7 @@ var frameworkSeedLegacyPasses = []string{
 	SynthEventChannel, SynthSwiftObjC, SynthReactNative, SynthReactNativePair,
 	SynthObserverChannel, SynthClosureCollection, SynthReactSetState,
 	SynthFlutterSetState, SynthKMPExpectActual, SynthExpoModules, SynthFabric,
-	SynthMyBatis, SynthSQLCallsite, SynthReduxThunk, SynthNgRxEffect,
+	SynthMyBatis, SynthReduxThunk, SynthNgRxEffect,
 	SynthObjectRegistry, SynthRTKQuery, SynthVuexDispatch, SynthCelery,
 	SynthSpringEvent, SynthSidekiq, SynthLaravelEvent, SynthFnPointerDispatch,
 	SynthMacroExpansion, SynthExpressResolve, SynthReactResolve,
@@ -732,6 +739,7 @@ func (s *frameworkScopedSeed) ensureIncident(kind graph.EdgeKind) {
 const temporalExecutorFieldVia = "temporal.executor-field"
 
 var frameworkCandidateGatedPasses = map[string]bool{
+	SynthSQLCallsite:     true,
 	SynthFactoryChain:    true,
 	SynthGRPCStub:        true,
 	SynthTemporalStub:    true,

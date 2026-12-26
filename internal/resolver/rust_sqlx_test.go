@@ -27,6 +27,42 @@ func addSQLxMigration(t *testing.T, g *graph.Graph, file, src string) {
 	g.AddBatch(ddl.Nodes, ddl.Edges)
 }
 
+func TestResolveSQLCallsites_TypeScriptSameFileOverload(t *testing.T) {
+	ts, err := languages.NewTypeScriptExtractor().Extract("app.ts", []byte(`
+export function load(client: any) {
+    client.rpc('lookup');
+    client.rpc('summary');
+}`))
+	require.NoError(t, err)
+	g := graph.New()
+	g.AddBatch(ts.Nodes, ts.Edges)
+	addSQLxMigration(t, g, "schema.sql", `
+CREATE FUNCTION public.lookup(id bigint) RETURNS bigint LANGUAGE sql AS $$ SELECT id $$;
+CREATE FUNCTION public.lookup(id text) RETURNS text LANGUAGE sql AS $$ SELECT id $$;
+CREATE FUNCTION public.summary() RETURNS bigint LANGUAGE sql AS $$ SELECT 1 $$;`)
+	resolver.RunFrameworkSynthesizers(g)
+	require.NotNil(t, g.GetNode("schema.sql::public.lookup"))
+	var calls []string
+	for _, edge := range g.GetOutEdges("app.ts::load") {
+		if edge.Meta["via"] == "sql.callsite" {
+			calls = append(calls, edge.To)
+		}
+	}
+	require.ElementsMatch(t, []string{"unresolved::sqlfn::lookup", "schema.sql::public.summary"}, calls)
+}
+
+func TestRustSQLxScopedSavesWithoutSQLEvidence(t *testing.T) {
+	g := rustSQLxGraph(t, `fn load() { helper(); }`)
+	addSQLxMigration(t, g, "schema.sql", `CREATE TABLE users (id bigint);`)
+	selection, err := resolver.NewFrameworkSynthesizerSelection([]string{resolver.SynthSQLCallsite})
+	require.NoError(t, err)
+	for _, file := range []string{"src/store.rs", "schema.sql"} {
+		require.NotEmpty(t, g.GetFileNodes(file))
+		report := resolver.RunFrameworkSynthesizersScopedForFilesWithSelection(g, nil, []string{file}, false, selection)
+		require.Zero(t, report.Per[0].ScopeRows, "SQL pass read candidates for %s", file)
+	}
+}
+
 func TestRustSQLxMigrationImpact(t *testing.T) {
 	g := rustSQLxGraph(t, `use sqlx::{query, query_scalar};
 async fn load(id: i64) {

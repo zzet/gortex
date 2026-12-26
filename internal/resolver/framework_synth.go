@@ -205,6 +205,14 @@ type FrameworkSynthesizerSelection struct {
 	// the chains that failed before a declaration-preserving save
 	// (WithFactoryChainPrior).
 	factoryChainPrior *FactoryChainPrior
+	sqlPriorNames     []string
+}
+
+// WithSQLCallsitePrior retains the names of SQL declarations that may have
+// disappeared. Removing an overload can make a parked call unambiguous.
+func (s FrameworkSynthesizerSelection) WithSQLCallsitePrior(names []string) FrameworkSynthesizerSelection {
+	s.sqlPriorNames = names
+	return s
 }
 
 // WithFactoryChainPrior returns the selection with the changed files'
@@ -893,6 +901,10 @@ func recordFrameworkNodeCandidates(markers map[string]int, n *graph.Node, family
 		markers[frameworkMarkerStrictFamilyPrefix+strict]++
 	}
 	switch language {
+	case "sql":
+		if n.Kind == graph.KindFunction && n.Name != "" {
+			markers[SynthSQLCallsite]++
+		}
 	case "swift":
 		markers[frameworkMarkerSwift]++
 	case "objc", "objective-c", "objectivec":
@@ -1041,10 +1053,10 @@ func shouldRunFrameworkSynthesizer(s FrameworkSynthesizer, scope map[string]bool
 	if frameworkSynthUsesScopedCandidates(s, scope) {
 		present = summary.scoped
 		markers = summary.scopedMarkers
-		// A file edit may show only one side of the SQLx bridge. Its
-		// counterpart is admitted by exact name or incoming edge, not census.
-		if s.Name() == SynthSQLCallsite && (present["rust"] > 0 || present["sql"] > 0) {
-			return true
+		// Either a changed declaration or a caller selected by the shared
+		// file-edge gate suffices. The other side is looked up by key.
+		if s.Name() == SynthSQLCallsite {
+			return markers[SynthSQLCallsite] > 0
 		}
 	}
 	if !frameworkSynthNodeGatesPass(s.Name(), present, markers) {
@@ -1506,6 +1518,9 @@ func runFrameworkSynthesizersScoped(
 		// cached on first use or streamed (framework_seed_declarations.go).
 		// The seed's time and consumed rows are reported after the loop.
 		genericSeed = newFrameworkDeclaredSeed(g, executionScope, filePaths)
+		if len(selection.sqlPriorNames) > 0 {
+			candidates.scopedMarkers[SynthSQLCallsite]++
+		}
 	} else {
 		// Node declarations are immutable throughout the framework registry.
 		// Share their decoded projections across passes under a hard run-local
@@ -1525,11 +1540,12 @@ func runFrameworkSynthesizersScoped(
 		// the changed files' rows) on behalf of every pass that asks next; it
 		// is timed apart so a pass's row is its own work.
 		candidateGated := false
-		if genericSeed != nil && executionScope != nil && frameworkCandidateGatedPasses[s.Name()] {
+		if genericSeed != nil && frameworkCandidateGatedPasses[s.Name()] && candidates.scopedMarkers[s.Name()] == 0 {
 			checkStart := time.Now()
 			has, witness := genericSeed.passCandidate(s.Name())
 			candidateGated = !has
 			if witness != nil {
+				candidates.scopedMarkers[s.Name()]++
 				if rep.CandidateWitness == nil {
 					rep.CandidateWitness = make(map[string]string)
 				}
@@ -1563,7 +1579,7 @@ func runFrameworkSynthesizersScoped(
 				case sf.name == SynthSQLCallsite && len(filePaths) > 0:
 					passScope = genericSeed.passStore(sf.name)
 					n = runLegacyFrameworkSynth(passScope, func(store graph.Store) int {
-						return resolveSQLCallsitesForFiles(store, filePaths)
+						return resolveSQLCallsitesForFiles(store, genericSeed.fileNodes, selection.sqlPriorNames)
 					})
 				case sf.name == SynthFnValue && selection.fnValuePrior != nil:
 					passScope = genericSeed.passStore(sf.name)

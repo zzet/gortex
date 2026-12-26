@@ -63,29 +63,24 @@ func ResolveSQLCallsites(g graph.Store) int {
 // A file frontier may contain only one side of the bridge. Look up all
 // declarations of the affected names (including overloads in other files),
 // and the parked or previously bound callers of edited SQL declarations.
-func resolveSQLCallsitesForFiles(g graph.Store, files []string) int {
-	var names, targets []string
-	edited := make(map[sqlFunctionKey]bool)
-	for _, nodes := range g.GetFileNodesByPaths(files) {
-		for _, n := range nodes {
-			keys := graph.SQLFunctionPlaceholders(n)
-			if len(keys) == 0 {
-				continue
-			}
-			schema, _ := n.Meta["schema"].(string)
-			edited[sqlFunctionKey{schema: schema, name: n.Name}] = true
-			names = append(names, n.Name)
-			targets = append(targets, keys...)
+func resolveSQLCallsitesForFiles(g graph.Store, files map[string]*graph.Node, previous []string) int {
+	edited := make(map[string]bool)
+	for _, name := range previous {
+		edited[name] = true
+	}
+	for _, n := range files {
+		if n.Language == "sql" && n.Kind == graph.KindFunction && n.Name != "" {
+			edited[n.Name] = true
 		}
+	}
+	var names []string
+	for name := range edited {
+		names = append(names, name)
 	}
 	var sites []*graph.Edge
 	for e := range g.EdgesByKind(graph.EdgeCalls) {
-		if e.Meta["via"] != sqlCallsiteVia {
-			continue
-		}
-		fn, _ := e.Meta["sql_function"].(string)
-		schema, _ := e.Meta["sql_schema"].(string)
-		if !edited[sqlFunctionKey{schema: schema, name: fn}] {
+		if frameworkEdgeVia(e) == sqlCallsiteVia {
+			fn, _ := e.Meta["sql_function"].(string)
 			sites = append(sites, e)
 			names = append(names, fn)
 		}
@@ -93,19 +88,31 @@ func resolveSQLCallsitesForFiles(g graph.Store, files []string) int {
 	if len(names) == 0 {
 		return 0
 	}
+	var targets []string
 	idx := sqlFunctionIndex{}
 	for _, nodes := range g.FindNodesByNames(names) {
 		for _, n := range nodes {
 			idx.add(n)
-			schema, _ := n.Meta["schema"].(string)
-			if n.Language == "sql" && n.Kind == graph.KindFunction && edited[sqlFunctionKey{schema: schema, name: n.Name}] {
-				targets = append(targets, n.ID)
+			if n.Language != "sql" || n.Kind != graph.KindFunction || !edited[n.Name] {
+				continue
 			}
+			// A bare RPC depends on every schema with this name. A qualified
+			// caller can also be parked after an overload was removed.
+			bare := graph.SQLFunctionPlaceholder("", n.Name)
+			targets = append(targets, n.ID, bare)
+			if n.RepoPrefix != "" {
+				targets = append(targets, n.RepoPrefix+"::"+bare)
+			}
+			targets = append(targets, graph.SQLFunctionPlaceholders(n)...)
 		}
 	}
 	if len(targets) > 0 {
 		for _, edges := range g.GetInEdgesByNodeIDs(targets) {
-			sites = append(sites, edges...)
+			for _, e := range edges {
+				if files[e.From] == nil && frameworkEdgeVia(e) == sqlCallsiteVia {
+					sites = append(sites, e)
+				}
+			}
 		}
 	}
 	return idx.resolve(g, slices.Values(sites))

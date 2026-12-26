@@ -38,6 +38,9 @@ func sqlCallerBoundaries(ctx context.Context, g Reader, ids []string, seeds map[
 	if len(keys) == 0 {
 		return out, false
 	}
+	if len(out) >= maxBoundaries {
+		return out, true
+	}
 	batch, err := ReadImpactEdges(ctx, g, keys, ImpactEdgeQuery{
 		Accept: func(kind EdgeKind) bool { return kind == EdgeCalls },
 		Limit:  maxBoundaries - len(out), ScanLimit: remaining,
