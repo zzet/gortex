@@ -320,10 +320,10 @@ var listCheckoutsCheckoutColumns = []string{
 // fields in the first section so the payload's tool name matches the tool
 // that produced it.
 //
-// A sparse `fields` request narrows both sections' columns the way
-// applyFieldsFilter narrows the JSON and TOON rows; a section whose columns
-// are all filtered out is omitted rather than emitted as a header with no
-// rows. An empty `fields` keeps every column.
+// A sparse `fields` request narrows the family section's columns the way
+// applyFieldsFilter narrows JSON and TOON: the checkout section keeps all of
+// its columns when `fields` is empty or includes `checkouts`, and is omitted
+// otherwise.
 func encodeListCheckouts(overview indexer.FamiliesOverview, fields []string) ([]byte, error) {
 	var buf bytes.Buffer
 	checkoutCount := 0
@@ -359,7 +359,8 @@ func encodeListCheckouts(overview indexer.FamiliesOverview, fields []string) ([]
 		}
 	}
 
-	if checkoutCols := gcxSelectedColumns(listCheckoutsCheckoutColumns, fields); len(checkoutCols) > 0 {
+	if gcxIncludesField(fields, "checkouts") {
+		checkoutCols := listCheckoutsCheckoutColumns
 		chkEnc := newGCX(&buf, "list_checkouts.checkouts", checkoutCols,
 			"count", fmt.Sprintf("%d", checkoutCount),
 		)
@@ -393,6 +394,26 @@ func encodeListCheckouts(overview indexer.FamiliesOverview, fields []string) ([]
 		}
 	}
 	return buf.Bytes(), nil
+}
+
+// gcxIncludesField reports whether a sparse `fields` selector keeps a nested
+// section: an empty selector keeps every section, matching applyFieldsFilter.
+func gcxIncludesField(fields []string, target string) bool {
+	if len(fields) == 0 {
+		return true
+	}
+	hasNonEmpty := false
+	for _, f := range fields {
+		name := strings.TrimSpace(f)
+		if name == "" {
+			continue
+		}
+		hasNonEmpty = true
+		if name == target {
+			return true
+		}
+	}
+	return !hasNonEmpty
 }
 
 // gcxSelectedColumns narrows cols to the requested sparse fieldset. An

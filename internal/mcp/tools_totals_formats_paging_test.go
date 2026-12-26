@@ -79,14 +79,39 @@ func TestListCheckoutsGCX_IncludesAdminAndBranchFieldsAndHonorsFields(t *testing
 	assert.Equal(t, "feature", famRows[0]["primary_branch"])
 	assert.Equal(t, "true", famRows[0]["primary_off_default_branch"])
 
-	narrowed, err := encodeListCheckouts(overview, []string{"family_id", "checkout_id", "last_error"})
+	// Sparse fields follows the JSON/TOON contract: it picks family columns,
+	// and keeps every checkout column when "checkouts" is selected.
+	narrowed, err := encodeListCheckouts(overview, []string{"family_id", "primary_graph_id", "checkouts"})
 	require.NoError(t, err)
 	narrowText := string(narrowed)
 	assert.Contains(t, narrowText, "family_id")
-	assert.Contains(t, narrowText, "checkout_id")
+	assert.Contains(t, narrowText, "primary_graph_id")
+	assert.Contains(t, narrowText, "list_checkouts.checkouts")
 	assert.Contains(t, narrowText, "last_error")
+	assert.Contains(t, narrowText, "root_path")
 	assert.NotContains(t, narrowText, "primary_branch")
-	assert.NotContains(t, narrowText, "root_path")
+
+	// Without "checkouts", the checkout section is omitted.
+	famOnly, err := encodeListCheckouts(overview, []string{"family_id", "primary_graph_id"})
+	require.NoError(t, err)
+	assert.Contains(t, string(famOnly), "family_id")
+	assert.NotContains(t, string(famOnly), "list_checkouts.checkouts")
+}
+
+func TestHandleListCheckouts_FormatGCXRoundTrip(t *testing.T) {
+	f := newCheckoutAdminFixture(t)
+	req := mcplib.CallToolRequest{}
+	req.Params.Name = "list_checkouts"
+	req.Params.Arguments = map[string]any{"format": "gcx"}
+	res, err := f.srv.handleListCheckouts(context.Background(), req)
+	require.NoError(t, err)
+	require.False(t, res.IsError, "%+v", res.Content)
+	text := extractTextFromContent(t, res.Content)
+	dec := wire.NewDecoder(strings.NewReader(text))
+	h, err := dec.Header()
+	require.NoError(t, err)
+	assert.Equal(t, "list_checkouts", h.Tool)
+	assert.Contains(t, text, "list_checkouts.checkouts")
 }
 
 func TestEncodeAnalyzeDefUseGCX_KeepsFailedSymbolError(t *testing.T) {
