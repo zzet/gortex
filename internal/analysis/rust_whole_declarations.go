@@ -80,8 +80,8 @@ func (r *VerifyResult) checkRustWholeTrait(g graph.Reader, trait *graph.Node, pr
 		r.traitIncomplete(trait.ID, fmt.Sprintf("expected one complete trait %s declaration without cfg-dependent or macro-generated members", trait.Name))
 		return
 	}
-	indexed, memberCount, ambiguous, indexedOthers := indexedTraitMembers(g, trait)
-	if ambiguous {
+	indexed, memberCount, ambiguousNames, indexedOthers := indexedTraitMembers(g, trait)
+	if len(ambiguousNames) > 0 {
 		r.traitIncomplete(trait.ID, "duplicate indexed trait method names")
 	}
 	// Meta["methods"] lists signature-only (required) members only; the
@@ -109,21 +109,19 @@ func (r *VerifyResult) checkRustWholeTrait(g graph.Reader, trait *graph.Node, pr
 			return
 		}
 	}
-	if parsed.headerExtra {
-		r.traitIncomplete(trait.ID, "trait type parameters and supertrait bounds are not verified")
-	}
-	proposedOthers := map[string]bool{}
-	for _, name := range parsed.others {
-		proposedOthers[name] = true
+	r.checkRustTraitHeader(trait, parsed.header)
+	proposedOthers := map[string]string{}
+	for _, other := range parsed.others {
+		proposedOthers[other.name] = other.sig
 	}
 	var addedOthers, removedOthers []string
 	for name := range proposedOthers {
-		if !indexedOthers[name] {
+		if _, ok := indexedOthers[name]; !ok {
 			addedOthers = append(addedOthers, name)
 		}
 	}
 	for name := range indexedOthers {
-		if !proposedOthers[name] {
+		if _, ok := proposedOthers[name]; !ok {
 			removedOthers = append(removedOthers, name)
 		}
 	}
@@ -131,6 +129,18 @@ func (r *VerifyResult) checkRustWholeTrait(g graph.Reader, trait *graph.Node, pr
 		slices.Sort(addedOthers)
 		slices.Sort(removedOthers)
 		r.traitIncomplete(trait.ID, fmt.Sprintf("associated items changed (added %s, removed %s); associated type/const compatibility is not verified", strings.Join(addedOthers, ","), strings.Join(removedOthers, ",")))
+	}
+	for _, name := range slices.Sorted(maps.Keys(indexedOthers)) {
+		propSig, kept := proposedOthers[name]
+		if !kept {
+			continue
+		}
+		indexedSig := indexedOthers[name]
+		if indexedSig == "" {
+			r.traitIncomplete(trait.ID, fmt.Sprintf("associated item %s declaration cannot be read from the index; compatibility is not verified", name))
+		} else if normalizeRustSig(indexedSig) != propSig {
+			r.traitIncomplete(trait.ID, fmt.Sprintf("associated item %s declaration changed; compatibility is not verified", name))
+		}
 	}
 
 	groups, signals := collectRustTraitImpls(g, trait, indexed)
@@ -169,7 +179,7 @@ func (r *VerifyResult) checkRustWholeTrait(g graph.Reader, trait *graph.Node, pr
 	}
 
 	for _, m := range parsed.methods {
-		if _, existed := indexed[m.name]; existed || m.hasDefault {
+		if _, existed := indexed[m.name]; existed || m.hasDefault || ambiguousNames[m.name] {
 			continue
 		}
 		relevant = true
@@ -200,11 +210,13 @@ func (r *VerifyResult) checkRustWholeTrait(g graph.Reader, trait *graph.Node, pr
 		}
 		decl := indexed[name]
 		stored, _ := decl.Meta["signature"].(string)
-		if stored != "" && rustSignatureReturnText(stored) != rustSignatureReturnText(prop.sig) {
+		returnChanged := stored != "" && rustSignatureReturnText(stored) != rustSignatureReturnText(prop.sig)
+		if returnChanged {
 			r.traitIncomplete(trait.ID, fmt.Sprintf("return type of method %s changed (%q -> %q); return-type compatibility is not verified", name, rustSignatureReturnText(stored), rustSignatureReturnText(prop.sig)))
 		}
 		if normalizeRustSig(stored) != normalizeRustSig(prop.sig) {
 			relevant = true
+			violationsBefore := len(r.Violations)
 			imports := rustContractImports(g, decl, cache)
 			oldSig, oldOK := r.contractSignature(decl, stored, "indexed", imports)
 			newSig, newOK := r.contractSignature(decl, prop.sig, "proposed", imports)
@@ -218,6 +230,9 @@ func (r *VerifyResult) checkRustWholeTrait(g graph.Reader, trait *graph.Node, pr
 					r.checkImplementor(impl, groups[key].receiver, &newSig, rustContractImports(g, impl, cache))
 				}
 				r.checkRustTraitCallers(g, decl, trait, &oldSig, &newSig)
+				if !returnChanged && len(r.Violations) == violationsBefore {
+					r.traitIncomplete(trait.ID, fmt.Sprintf("method %s declaration text changed outside its parameter types; compatibility is not verified", name))
+				}
 			}
 		}
 		if prop.hasDefault {
@@ -327,7 +342,11 @@ func (r *VerifyResult) checkRustTraitCallers(g graph.Reader, decl, trait *graph.
 }
 
 // indexedTraitMembers batches member lookups into one GetNodesByIDs call.
-func indexedTraitMembers(g graph.Reader, trait *graph.Node) (map[string]*graph.Node, int, bool, map[string]bool) {
+// Duplicate method names are excluded from the result and reported in
+// ambiguousNames so later passes skip them instead of misreading a kept
+// method as a new required one. others maps associated item names to
+// their indexed declaration text ("" when the index recorded none).
+func indexedTraitMembers(g graph.Reader, trait *graph.Node) (map[string]*graph.Node, int, map[string]bool, map[string]string) {
 	var ids []string
 	for _, e := range g.GetInEdges(trait.ID) {
 		if e.Kind == graph.EdgeMemberOf {
@@ -336,9 +355,9 @@ func indexedTraitMembers(g graph.Reader, trait *graph.Node) (map[string]*graph.N
 	}
 	nodes := g.GetNodesByIDs(ids)
 	out := map[string]*graph.Node{}
-	others := map[string]bool{}
+	others := map[string]string{}
+	ambiguousNames := map[string]bool{}
 	count := 0
-	ambiguous := false
 	for _, id := range ids {
 		m := nodes[id]
 		if m == nil {
@@ -346,21 +365,38 @@ func indexedTraitMembers(g graph.Reader, trait *graph.Node) (map[string]*graph.N
 		}
 		flavor, _ := m.Meta["type_flavor"].(string)
 		if flavor == "associated_type" || m.Kind == graph.KindConstant {
-			others[m.Name] = true
+			sig, _ := m.Meta["signature"].(string)
+			others[m.Name] = sig
 			continue
 		}
 		if m.Kind != graph.KindMethod || m.Meta["trait_decl"] != "true" {
 			continue
 		}
 		count++
+		if ambiguousNames[m.Name] {
+			continue
+		}
 		if prev, dup := out[m.Name]; dup && prev != m {
-			ambiguous = true
+			ambiguousNames[m.Name] = true
 			delete(out, m.Name)
 			continue
 		}
 		out[m.Name] = m
 	}
-	return out, count, ambiguous, others
+	return out, count, ambiguousNames, others
+}
+
+// checkRustTraitHeader compares the normalized proposal header with the
+// stamp recorded at extraction (item start through the body brace), so
+// visibility, unsafe, generics, supertraits, and where clause are all
+// covered on both sides by one string.
+func (r *VerifyResult) checkRustTraitHeader(trait *graph.Node, header string) {
+	indexed, ok := trait.Meta["rust_trait_header"].(string)
+	if !ok || indexed == "" {
+		r.traitIncomplete(trait.ID, "indexed trait header cannot be read")
+	} else if indexed != header {
+		r.traitIncomplete(trait.ID, fmt.Sprintf("trait header changed (%q -> %q); compatibility is not verified", indexed, header))
+	}
 }
 
 func traitMethodNamesMeta(trait *graph.Node) ([]string, bool) {
@@ -550,11 +586,19 @@ func (r *VerifyResult) checkRustDeriveRemoval(g graph.Reader, node *graph.Node, 
 		}
 	}
 	userIDs := slices.Sorted(maps.Keys(userSet))
+	usersTruncated := len(userIDs) > MaxVerifiedCallers
+	if usersTruncated {
+		userIDs = userIDs[:MaxVerifiedCallers]
+	}
 	users := g.GetNodesByIDs(userIDs)
-	reported := map[string]bool{}
-	proven := map[string]bool{}
-	truncated := false
-loop:
+	// Collect candidate calls first so target and owner lookups batch
+	// into one GetNodesByIDs each instead of one round trip per edge.
+	type deriveCall struct {
+		user *graph.Node
+		edge *graph.Edge
+	}
+	var calls []deriveCall
+	targetSet := map[string]bool{}
 	for _, userID := range userIDs {
 		user := users[userID]
 		if user == nil {
@@ -564,31 +608,64 @@ loop:
 			if e.Kind != graph.EdgeCalls || query.IsSpeculativeUsageEdge(e) || query.IsSuppressibleUsageNameMatch(e) {
 				continue
 			}
-			base := rustCallTraitBase(g, e)
-			if !removed[base] || reported[userID+"\x00"+base] || !rustCallReceiverIsType(e, node) {
-				continue
+			calls = append(calls, deriveCall{user, e})
+			if !graph.IsUnresolvedTarget(e.To) {
+				targetSet[e.To] = true
 			}
-			if len(r.Violations) >= MaxVerifiedCallers {
-				truncated = true
-				break loop
-			}
-			reported[userID+"\x00"+base] = true
-			proven[base] = true
-			line := e.Line
-			if line <= 0 {
-				line = user.StartLine
-			}
-			file := e.FilePath
-			if file == "" {
-				file = user.FilePath
-			}
-			r.Violations = append(r.Violations, ContractViolation{
-				SymbolID: user.ID, Name: user.Name, FilePath: file, Line: line,
-				Kind:        "derive_removal",
-				Description: fmt.Sprintf("calls %s method %s on %s, but the proposal removes #[derive(%s)] from %s", base, rustCallMethodName(g, e), node.Name, base, node.ID),
-				RepoPrefix:  user.RepoPrefix,
-			})
 		}
+	}
+	targetIDs := slices.Sorted(maps.Keys(targetSet))
+	targets := g.GetNodesByIDs(targetIDs)
+	ownerIDsSet := map[string]bool{}
+	memberOf := map[string][]string{}
+	for _, id := range targetIDs {
+		target := targets[id]
+		if target == nil || target.Meta["trait_decl"] == "true" {
+			continue
+		}
+		for _, out := range g.GetOutEdges(id) {
+			if out.Kind == graph.EdgeMemberOf {
+				ownerIDsSet[out.To] = true
+				memberOf[id] = append(memberOf[id], out.To)
+			}
+		}
+	}
+	owners := g.GetNodesByIDs(slices.Sorted(maps.Keys(ownerIDsSet)))
+	reported := map[string]bool{}
+	proven := map[string]bool{}
+	reportedCount := 0
+	truncated := false
+loop:
+	for _, call := range calls {
+		e := call.edge
+		base := rustCallTraitBase(e, targets, owners, memberOf)
+		if !removed[base] || reported[call.user.ID+"\x00"+base] || !rustCallReceiverIsType(e, node) {
+			continue
+		}
+		if reportedCount >= MaxVerifiedCallers {
+			truncated = true
+			break loop
+		}
+		reportedCount++
+		reported[call.user.ID+"\x00"+base] = true
+		proven[base] = true
+		line := e.Line
+		if line <= 0 {
+			line = call.user.StartLine
+		}
+		file := e.FilePath
+		if file == "" {
+			file = call.user.FilePath
+		}
+		r.Violations = append(r.Violations, ContractViolation{
+			SymbolID: call.user.ID, Name: call.user.Name, FilePath: file, Line: line,
+			Kind:        "derive_removal",
+			Description: fmt.Sprintf("calls %s method %s on %s, but the proposal removes #[derive(%s)] from %s", base, rustCallMethodName(e, targets), node.Name, base, node.ID),
+			RepoPrefix:  call.user.RepoPrefix,
+		})
+	}
+	if usersTruncated {
+		r.addUnknown(fmt.Sprintf("%s: Rust derive verification incomplete: at most %d referencing users checked", node.ID, MaxVerifiedCallers))
 	}
 	var incomplete []string
 	for base := range removed {
@@ -606,8 +683,8 @@ loop:
 	return true
 }
 
-func rustCallMethodName(g graph.Reader, e *graph.Edge) string {
-	if target := g.GetNode(e.To); target != nil && target.Name != "" {
+func rustCallMethodName(e *graph.Edge, targets map[string]*graph.Node) string {
+	if target := targets[e.To]; target != nil && target.Name != "" {
 		return target.Name
 	}
 	name := graph.UnresolvedName(e.To)
@@ -619,8 +696,8 @@ func rustCallMethodName(g graph.Reader, e *graph.Edge) string {
 
 // rustCallTraitBase names the trait whose method an edge calls: qualified
 // path first, then unresolved identity, trait_decl receiver, owning
-// interface.
-func rustCallTraitBase(g graph.Reader, e *graph.Edge) string {
+// interface. targets/owners are the batched lookups prepared by the caller.
+func rustCallTraitBase(e *graph.Edge, targets, owners map[string]*graph.Node, memberOf map[string][]string) string {
 	if path, _ := e.Meta["rust_path"].(string); path != "" {
 		if base := rustTraitBaseFromPath(path); base != "" {
 			return base
@@ -633,7 +710,7 @@ func rustCallTraitBase(g graph.Reader, e *graph.Edge) string {
 		}
 		return rustDeriveBase(name)
 	}
-	target := g.GetNode(e.To)
+	target := targets[e.To]
 	if target == nil {
 		return ""
 	}
@@ -642,11 +719,9 @@ func rustCallTraitBase(g graph.Reader, e *graph.Edge) string {
 			return rustDeriveBase(recv)
 		}
 	}
-	for _, out := range g.GetOutEdges(target.ID) {
-		if out.Kind == graph.EdgeMemberOf {
-			if owner := g.GetNode(out.To); owner != nil && owner.Kind == graph.KindInterface {
-				return owner.Name
-			}
+	for _, ownerID := range memberOf[e.To] {
+		if owner := owners[ownerID]; owner != nil && owner.Kind == graph.KindInterface {
+			return owner.Name
 		}
 	}
 	return ""

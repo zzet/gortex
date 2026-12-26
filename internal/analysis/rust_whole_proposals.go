@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/rustparams"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 	"github.com/zzet/gortex/internal/parser/tsitter/rust"
 )
@@ -18,10 +19,15 @@ type rustProposedTraitMethod struct {
 	hasDefault bool
 }
 
+type rustProposedOther struct {
+	name string
+	sig  string // normalized declaration text
+}
+
 type rustProposedTrait struct {
-	methods     []rustProposedTraitMethod
-	others      []string // associated type/const names
-	headerExtra bool     // type parameters or supertrait bounds after the name
+	methods []rustProposedTraitMethod
+	others  []rustProposedOther
+	header  string // normalized declaration prefix, comparable to the indexed stamp
 }
 
 func parseRustProposedTrait(proposal, name string) (rustProposedTrait, bool) {
@@ -57,12 +63,8 @@ func parseRustProposedTrait(proposal, name string) (rustProposedTrait, bool) {
 	if item == nil {
 		return rustProposedTrait{}, false
 	}
-	parsed := rustProposedTrait{}
+	parsed := rustProposedTrait{header: rustparams.DeclarationHeader(item, src)}
 	body := item.ChildByFieldName("body")
-	if nameNode := item.ChildByFieldName("name"); nameNode != nil && body != nil {
-		header := strings.Join(strings.Fields(string(src[nameNode.EndByte():body.StartByte()])), " ")
-		parsed.headerExtra = strings.Contains(header, "<") || strings.Contains(header, ":")
-	}
 	if body == nil {
 		return rustProposedTrait{}, false
 	}
@@ -102,7 +104,7 @@ func parseRustProposedTrait(proposal, name string) (rustProposedTrait, bool) {
 			if nameNode == nil {
 				return rustProposedTrait{}, false
 			}
-			parsed.others = append(parsed.others, nameNode.Content(src))
+			parsed.others = append(parsed.others, rustProposedOther{name: nameNode.Content(src), sig: normalizeRustSig(member.Content(src))})
 		default:
 			return rustProposedTrait{}, false
 		}
@@ -257,9 +259,12 @@ func rustSignatureReturnText(sig string) string {
 		case ')':
 			depth--
 			if depth == 0 {
-				rest := strings.TrimSpace(sig[i+1:])
+				rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(sig[i+1:]), "->"))
+				if rest == "where" || strings.HasPrefix(rest, "where ") {
+					return ""
+				}
 				rest, _, _ = strings.Cut(rest, " where ")
-				return normalizeRustSig(strings.TrimPrefix(rest, "->"))
+				return normalizeRustSig(rest)
 			}
 		}
 	}

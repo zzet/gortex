@@ -279,6 +279,7 @@ func TestVerifyChanges_RustWholeTraitAmbiguousEvidence(t *testing.T) {
 	r = verify(g, "pub trait Store { fn run(&self); }")
 	require.False(t, r.Clean)
 	require.Contains(t, strings.Join(r.Errors, "\n"), "duplicate indexed trait method names")
+	require.Empty(t, r.Violations, "%+v", r.Violations)
 }
 
 const rustWholeDeriveSource = `#[derive(Debug, Clone)]
@@ -366,4 +367,123 @@ func TestVerifyChanges_RustWholeDeclarationPreservesUnsupported(t *testing.T) {
 	require.Contains(t, strings.Join(r.Errors, "\n"), "does not support")
 	r = VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: "missing", NewSignature: "pub trait Store {}"}})
 	require.Contains(t, strings.Join(r.Errors, "\n"), "symbol not found: missing")
+}
+
+func TestVerifyChanges_RustWholeTraitHeaderChanges(t *testing.T) {
+	verify := verifyRustWholeTrait(t, `pub trait Store: Clone {
+    fn get(&self, id: u64) -> String;
+}
+pub struct Mem;
+impl Store for Mem {
+    fn get(&self, id: u64) -> String { String::new() }
+}
+pub fn fetch<S: Store>(s: S, id: u64) -> String { s.get(id) }
+`)
+	const traitID = "src/lib.rs::Store"
+	r := verify(traitID, "pub trait Store: Clone { fn get(&self, id: u64) -> String; }")
+	require.Empty(t, r.Errors, "%v", r.Errors)
+	require.True(t, r.Clean, "%+v", r)
+
+	for _, tc := range []struct{ proposal, want string }{
+		{"pub trait Store { fn get(&self, id: u64) -> String; }", "trait header changed"},
+		{"trait Store: Clone { fn get(&self, id: u64) -> String; }", "trait header changed"},
+		{"pub unsafe trait Store: Clone { fn get(&self, id: u64) -> String; }", "trait header changed"},
+	} {
+		r := verify(traitID, tc.proposal)
+		require.Empty(t, r.Violations, tc.proposal)
+		require.False(t, r.Clean, tc.proposal)
+		require.Contains(t, strings.Join(r.Errors, "\n"), tc.want, tc.proposal)
+	}
+
+	verifyGen := verifyRustWholeTrait(t, `pub trait Gen<T> { fn get(&self, id: T); }
+pub struct M;
+impl Gen<u64> for M { fn get(&self, id: u64) {} }
+`)
+	r = verifyGen("src/lib.rs::Gen", "pub trait Gen<T> { fn get(&self, id: T); }")
+	require.Empty(t, r.Errors, "%v", r.Errors)
+	require.True(t, r.Clean, "%+v", r)
+	r = verifyGen("src/lib.rs::Gen", "pub trait Gen { fn get(&self, id: u64); }")
+	require.False(t, r.Clean)
+	require.Contains(t, strings.Join(r.Errors, "\n"), "trait header changed")
+
+	// Removing a where clause is a header change too; keeping it is clean.
+	verifyWhere := verifyRustWholeTrait(t, `pub trait Put<T> where T: Send { fn put(&self, t: T); }
+pub struct M;
+impl Put<u64> for M { fn put(&self, t: u64) {} }
+`)
+	r = verifyWhere("src/lib.rs::Put", "pub trait Put<T> where T: Send { fn put(&self, t: T); }")
+	require.Empty(t, r.Errors, "%v", r.Errors)
+	require.True(t, r.Clean, "%+v", r)
+	r = verifyWhere("src/lib.rs::Put", "pub trait Put<T> { fn put(&self, t: T); }")
+	require.False(t, r.Clean)
+	require.Contains(t, strings.Join(r.Errors, "\n"), "trait header changed")
+}
+
+func TestVerifyChanges_RustWholeTraitMethodTextChanges(t *testing.T) {
+	verify := verifyRustWholeTrait(t, rustWholeTraitSource)
+	const traitID = "src/lib.rs::Store"
+	for _, proposal := range []string{
+		"pub trait Store { fn get(&mut self, id: u64) -> String; fn label(&self) -> String { String::new() } }",
+		"pub trait Store { fn get(self, id: u64) -> String; fn label(&self) -> String { String::new() } }",
+		"pub trait Store { unsafe fn get(&self, id: u64) -> String; fn label(&self) -> String { String::new() } }",
+		"pub trait Store { async fn get(&self, id: u64) -> String; fn label(&self) -> String { String::new() } }",
+		"pub trait Store { fn get(&self, id: u64) -> String where Self: Sized; fn label(&self) -> String { String::new() } }",
+	} {
+		r := verify(traitID, proposal)
+		require.Empty(t, r.Violations, "%s: %+v", proposal, r.Violations)
+		require.False(t, r.Clean, proposal)
+		require.Contains(t, strings.Join(r.Errors, "\n"), "declaration text changed outside its parameter types", proposal)
+	}
+
+	verifyPut := verifyRustWholeTrait(t, `pub trait Put { fn put<T>(&self, t: T); }
+pub struct M;
+impl Put for M { fn put<T>(&self, t: T) {} }
+`)
+	r := verifyPut("src/lib.rs::Put", "pub trait Put { fn put<T: Send>(&self, t: T); }")
+	require.Empty(t, r.Violations, "%+v", r.Violations)
+	require.Contains(t, strings.Join(r.Errors, "\n"), "declaration text changed outside its parameter types")
+
+	r = verifyPut("src/lib.rs::Put", "pub trait Put { fn put<const N: usize>(&self, t: [u8; N]); }")
+	require.False(t, r.Clean, "%+v", r)
+}
+
+func TestVerifyChanges_RustWholeTraitWhereClauseReturn(t *testing.T) {
+	verify := verifyRustWholeTrait(t, `pub trait Put {
+    fn put<T>(&self, t: T) where T: Send;
+    fn val(&self) -> u64 where Self: Sized;
+}
+pub struct M;
+impl Put for M {
+    fn put<T>(&self, t: T) where T: Send {}
+    fn val(&self) -> u64 where Self: Sized { 0 }
+}
+`)
+	const proposal = `pub trait Put {
+    fn put<T>(&self, t: T) where T: Send;
+    fn val(&self) -> u64 where Self: Sized;
+}`
+	r := verify("src/lib.rs::Put", proposal)
+	require.Empty(t, r.Errors, "%v", r.Errors)
+	require.True(t, r.Clean, "%+v", r)
+}
+
+func TestVerifyChanges_RustWholeTraitAssociatedItemChange(t *testing.T) {
+	verify := verifyRustWholeTrait(t, `pub trait Bag {
+    type Item;
+    fn get(&self) -> u64;
+}
+pub struct M;
+impl Bag for M {
+    type Item = u8;
+    fn get(&self) -> u64 { 0 }
+}
+`)
+	r := verify("src/lib.rs::Bag", "pub trait Bag { type Item; fn get(&self) -> u64; }")
+	require.Empty(t, r.Errors, "%v", r.Errors)
+	require.True(t, r.Clean, "%+v", r)
+
+	r = verify("src/lib.rs::Bag", "pub trait Bag { type Item: Clone; fn get(&self) -> u64; }")
+	require.Empty(t, r.Violations, "%+v", r.Violations)
+	require.False(t, r.Clean)
+	require.Contains(t, strings.Join(r.Errors, "\n"), "associated item Item declaration changed")
 }
