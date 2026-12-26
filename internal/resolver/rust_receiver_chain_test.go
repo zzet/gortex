@@ -28,6 +28,35 @@ func rustAnyCallTarget(g graph.Store, suffix string) []string {
 	return out
 }
 
+func TestRustReceiverChainLongBuilder(t *testing.T) {
+	const file = "app/src/lib.rs"
+	const body = `struct Builder;
+impl Builder {
+    fn new() -> Self { Builder }
+    fn configure(&mut self) -> &mut Self { self }
+    fn change(&mut self) -> Other { Other }
+    fn finish(&self) {}
+}
+struct Other;
+impl Other { fn finish(&self) {} }
+fn make() -> Result<Builder, ()> { Ok(Builder) }
+`
+	steps := strings.Repeat(".configure()", 24)
+	g := rustReceiverChainGraph(t, map[string]string{file: body +
+		"fn direct() { Builder::new()" + steps + ".finish(); }\n" +
+		"fn stored() { let mut b = Builder::new(); b" + steps + ".change().finish(); }\n" +
+		"fn fallible() -> Result<(), ()> { make()?.finish(); Ok(()) }\n"})
+	for caller, owner := range map[string]string{"direct": "Builder", "stored": "Other", "fallible": "Builder"} {
+		var got []string
+		for _, target := range callTargetsFromRust(g, file+"::"+caller) {
+			if strings.HasSuffix(target, ".finish") {
+				got = append(got, target)
+			}
+		}
+		require.Equal(t, []string{file + "::" + owner + ".finish"}, got, caller)
+	}
+}
+
 // A `ref err` Box field binding auto-derefs to the inherent method, but
 // the same binding's clone() is Box::clone, never the inner trait impl.
 func TestRustReceiverChain_BoxFieldDerefNotClone(t *testing.T) {

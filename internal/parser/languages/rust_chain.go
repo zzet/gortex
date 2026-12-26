@@ -8,13 +8,13 @@ import (
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
-// rustScopedCallChain records actual calls, never fields, arguments or
-// paths within arguments. Only the graph can prove the return type of each
-// step. Keep free functions distinct from bindings of the same name.
+// Record only receiver operations, never paths inside call arguments.
+// A fluent builder may have dozens of setters. Bound the total syntax we
+// revisit per selector while retaining the entire chain or none of it.
 func rustScopedCallChain(node *sitter.Node, src []byte) string {
 	var hops []string
 	tryNext := false
-	for node != nil && len(hops) < 16 {
+	for node != nil && len(hops) < 64 {
 		switch node.Type() {
 		case "identifier", "self":
 			if len(hops) == 0 {
@@ -224,7 +224,7 @@ func (b rustReceiverBindings) selector(c rustDeferredCall) map[string]any {
 	// might see a new binding of the same name.
 	for depth := 0; depth < 16; depth++ {
 		root, tail, _ := strings.Cut(chain, ".")
-		if strings.Contains(root, "::") || strings.HasSuffix(root, "()") {
+		if strings.Contains(root, "::") || strings.HasSuffix(strings.TrimSuffix(root, "?"), "()") {
 			meta := map[string]any{"rust_recv_expr": chain}
 			if typ != "" {
 				meta["receiver_type"] = typ
