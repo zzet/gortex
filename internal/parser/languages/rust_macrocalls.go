@@ -39,7 +39,6 @@ type rustMacroCall struct {
 // a call to `any`.
 var rustPatternMacros = map[string]bool{
 	"cfg": true, "cfg_if": true, "cfg_attr": true, "cfg_match": true,
-	"matches": true, "assert_matches": true, "debug_assert_matches": true,
 	"derive": true, "stringify": true, "concat": true, "concat_idents": true,
 	"include": true, "include_str": true, "include_bytes": true,
 	"env": true, "option_env": true, "line": true, "file": true,
@@ -82,9 +81,13 @@ func scanRustMacroCalls(inv *sitter.Node, src []byte) []rustMacroCall {
 // classifies the site by the token that precedes the identifier.
 func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, out *[]rustMacroCall) {
 	n := int(tt.ChildCount())
+	matchInfo := rustMacroMatchBodyInfo(tt, src, macroName)
 	for i := 0; i < n; i++ {
 		c := tt.Child(i)
 		if c == nil {
+			continue
+		}
+		if i >= matchInfo.patLo && i < matchInfo.patHi {
 			continue
 		}
 		if c.Type() == "token_tree" {
@@ -119,7 +122,11 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, out *[]rus
 			continue
 		}
 
-		nxt := tt.Child(i + 1)
+		if rustMacroShadowedGuardCall(tt, i, matchInfo, name) {
+			continue
+		}
+
+		nxt := rustMacroEffectiveCallParen(tt, i, src, macroName)
 		if nxt == nil || nxt.Type() != "token_tree" || !strings.HasPrefix(nxt.Content(src), "(") {
 			continue
 		}
