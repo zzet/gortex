@@ -91,7 +91,7 @@ type ViewsHealth struct {
 	RetirementBacklog *RetirementBacklog `json:"retirement_backlog,omitempty"`
 	// StoredCopies is, per repository, the full copies the store holds and why
 	// (checkout_stored_copies.go). Status renders it in its storage section.
-	// Nil when it could not be read.
+	// A repository whose active chain could not be verified is omitted.
 	StoredCopies []RepositoryStoredCopies `json:"-"`
 	// LiveCorpus is all of generation zero by its maintained counters, nil
 	// while they are not seeded. It exceeds the sum of the repositories'
@@ -209,6 +209,11 @@ func (l *CheckoutLifecycle) ViewsHealth(ctx context.Context) (ViewsHealth, error
 		}
 	}
 
+	// Read pointers before the newest-first listing. A base published after
+	// its first page would otherwise point outside the inventory we just read.
+	if heldErr == nil {
+		held.heads, heldErr = l.catalog.ListDedicatedBaseRetentions(ctx)
+	}
 	generations, err := l.listAllViewGenerations(ctx)
 	if err != nil {
 		return out, err

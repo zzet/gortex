@@ -170,6 +170,12 @@ func (s idleSettings) shortest() time.Duration {
 	}
 }
 
+// Both a stale worktree base and an unused graph use the shorter idle
+// interval. A zero releaseAfter disables both.
+func (s idleSettings) baseReleaseAfter() time.Duration {
+	return min(s.releaseAfter, staleBaseReleaseAfter)
+}
+
 // scanEvery is how often the idle scan runs.
 func (s idleSettings) scanEvery() time.Duration {
 	shortest := s.shortest()
@@ -592,9 +598,9 @@ func (l *CheckoutLifecycle) idleDecision(
 			in.LastUse = created
 		}
 	}
-	if held.routed && settings.releaseAfter > staleBaseReleaseAfter && now.Sub(in.LastUse) >= staleBaseReleaseAfter &&
+	if after := settings.baseReleaseAfter(); held.routed && settings.releaseAfter > after && now.Sub(in.LastUse) >= after &&
 		stale.holds(ctx, route.GraphID, route.CommitGenerationID) {
-		settings.releaseAfter = staleBaseReleaseAfter
+		settings.releaseAfter = after
 	}
 	action, reason := decideIdleAction(in, held, settings, sinceStart, now)
 	if action == idleKeep {

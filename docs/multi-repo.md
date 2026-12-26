@@ -433,6 +433,8 @@ order pays down the per-graph byte budget. Eviction never forces anything —
 every candidate is offered to the same guarded retire the coordinators use, so a
 routed, based-upon or leased generation is simply offered again next sweep. A
 selector whose payload was evicted resolves and rebuilds on its next selection.
+The same inactivity limit applies to a name that never produced a view (for
+example, a mistyped branch). A live build keeps the name until it finishes.
 
 The [ref-view and checkout byte limits](configuration.md#views) use indexed
 payload estimates, not source sizes. Ref views default to **24 GiB per graph**.
@@ -473,8 +475,8 @@ caches and its language servers stay, so the next use resumes it without a
 rebuild. One idle for `idle_checkout_days` is *released*: its layers go back to
 the retirement sweep and its next use rebuilds them. A quiet worktree whose
 layers stand on a replaced copy of the repository, one the retention window no
-longer keeps, is released after 15 minutes instead, because it is all that keeps
-that copy on disk. The primary checkout, a
+longer keeps, uses the shorter of 15 minutes and the configured release
+interval. The primary checkout, a
 dedicated checkout, a worktree that is activating or converging, and one with an
 uncommitted file modified within the interval are never parked or released.
 Last use is persisted (at most one write per worktree per minute), so a restart
@@ -503,6 +505,23 @@ that rebuild; a larger value keeps more of them on disk. The storage section of
 it, including the worktree that holds it. Language-server
 enrichment of a routed checkout has its own bounds — see
 [`semantic.checkout_lsp`](lsp.md#checkout-workspaces).
+
+After a sweep first finds no automatic checkout or named ref view, the
+repository keeps its committed base for the same interval (15 minutes or
+the shorter configured release interval), even with the rollback window
+disabled. A dormant worktree, a checkout moving
+back to automatic mode or a retained ref view still counts. A return resets
+the timer, even between sweeps. The timer survives restart. Setting
+`idle_checkout_days: 0` disables this release too.
+
+After an upgrade, existing unused bases start their timers on discovery.
+Several may become eligible together, but the worker releases at most one
+graph per turn. Readers and dependent layers can delay physical deletion.
+The primary checkout still uses its live index. Returning after cleanup
+may require a fresh committed base, even at the same commit. Until that
+base is ready, a new worktree uses the primary checkout's live index, so
+its results can include the primary's uncommitted changes to files the
+worktree hasn't changed.
 
 **Live worktree coordinators are capped.** Each selected linked worktree runs a
 coordinator that keeps its view current. Past `max_live_coordinators`, the

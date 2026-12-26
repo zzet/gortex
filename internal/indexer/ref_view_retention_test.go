@@ -629,7 +629,7 @@ func TestQueueRefViewRetirementBlockedAcrossSweeps(t *testing.T) {
 				// full worker discovery independently finds all failed builds.
 				l.queueRefViewRetirements(t.Context())
 				require.Equal(t, map[int64]struct{}{p: {}}, l.owedRetirementSet())
-				n, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{p}, nil, nil)
+				n, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{p}, nil, nil, nil)
 				require.NoError(t, err)
 				require.Zero(t, n)
 				require.True(t, pending)
@@ -673,6 +673,104 @@ func TestQueueRefViewRetirementExistingDebtStaysCharged(t *testing.T) {
 			require.Equal(t, map[int64]struct{}{p: {}, q: {}}, f.lifecycle.owedRetirementSet())
 		})
 	}
+}
+
+func TestRefViewRetentionUnbuiltSelectorsAcrossPages(t *testing.T) {
+	ctx := t.Context()
+	f := newRetentionFixture(t, RefViewRetention{RetainInactive: time.Hour})
+	l := f.lifecycle
+	l.refViewRetentionPageSize = 1
+	old := f.now.Add(-2 * time.Hour).Unix()
+	for _, row := range []struct {
+		id                 string
+		selected, resolved int64
+	}{
+		{"abandoned", old, old},
+		{"failed", 0, old},
+		{"legacy", 0, 0},
+		{"live", old, old},
+		{"pending", f.now.Unix(), 0},
+		{"retried", old, f.now.Unix()},
+		{"stale", old, 0},
+	} {
+		require.NoError(t, f.catalog.UpsertRefView(ctx, store_sqlite.RefView{
+			RefViewID: row.id, GraphID: retentionGraphID, SelectorKind: "git_ref", SelectorValue: row.id,
+			EnrichmentProfile: defaultEnrichmentProfile, State: store_sqlite.RefViewPending,
+			LastSelected: row.selected, LastResolved: row.resolved,
+		}))
+	}
+	activeSince := f.now.Add(-refViewBuildLiveness).Unix()
+	for id, progress := range map[string]int64{"abandoned": activeSince - 1, "live": activeSince} {
+		require.NoError(t, f.catalog.UpsertRefViewBuild(ctx, store_sqlite.RefViewBuild{
+			RefViewID: id, BuildID: id, BuildToken: id, BuildFingerprint: id,
+			State: store_sqlite.ViewGenerationBuilding, CreatedAt: old, LastProgress: progress,
+		}))
+	}
+	before := viewmetrics.Read()
+	l.queueRefViewRetirements(ctx)
+	require.True(t, l.baseRelease.requested.Swap(false))
+	require.Empty(t, l.owedRetirementSet())
+	views, err := f.catalog.ListRefViews(ctx, retentionGraphID)
+	require.NoError(t, err)
+	var ids []string
+	for _, view := range views {
+		ids = append(ids, view.RefViewID)
+	}
+	require.Equal(t, []string{"legacy", "live", "pending", "retried"}, ids)
+	require.EqualValues(t, 3, counterDeltaKey(before, viewmetrics.Read(), viewmetrics.RefViewEvictedTotal+"{reason="+viewmetrics.EvictedStale+"}"))
+	_, found, err := f.catalog.GetRefViewBuild(ctx, "live")
+	require.NoError(t, err)
+	require.True(t, found, "a live claim was cascaded away")
+
+	// Unknown age gets one window from discovery, not a fresh one per pass.
+	f.now = f.now.Add(time.Hour)
+	require.Zero(t, l.sweepRefViewRetention(ctx))
+	_, found, err = f.catalog.GetRefView(ctx, "legacy")
+	require.NoError(t, err)
+	require.True(t, found)
+	f.now = f.now.Add(time.Second)
+	l.queueRefViewRetirements(ctx)
+	views, err = f.catalog.ListRefViews(ctx, retentionGraphID)
+	require.NoError(t, err)
+	require.Empty(t, views)
+	require.Empty(t, l.owedRetirementSet())
+}
+
+func TestRefViewRetentionRechecksUnbuiltSnapshots(t *testing.T) {
+	ctx := t.Context()
+	f := newRetentionFixture(t, RefViewRetention{})
+	old := f.now.Add(-8 * 24 * time.Hour)
+	for _, id := range []string{"attached", "building", "epoch", "resolved", "selected"} {
+		f.serve(id, 0, old)
+	}
+	activeSince := f.now.Add(-refViewBuildLiveness).Unix()
+	page, err := f.catalog.ListInactiveUnbuiltRefViews(ctx, "", f.now.Add(-time.Hour).Unix(), activeSince, 0)
+	require.NoError(t, err)
+	require.Len(t, page, 5)
+
+	// Change just one guard per selector after the discovery snapshot.
+	generation := f.publishGeneration("attached")
+	f.serve("attached", generation, old)
+	f.serveInGraphAtEpoch(retentionGraphID, "epoch", 0, old, 1)
+	require.NoError(t, f.catalog.UpsertRefViewBuild(ctx, store_sqlite.RefViewBuild{
+		RefViewID: "building", BuildID: "build", BuildToken: "token", BuildFingerprint: "fp",
+		State: store_sqlite.ViewGenerationBuilding, LastProgress: f.now.Unix(),
+	}))
+	require.NoError(t, f.catalog.FailRefView(ctx, store_sqlite.FailRefViewRequest{
+		RefViewID: "resolved", LastResolved: f.now.Unix(), LastError: "missing",
+	}))
+	require.NoError(t, f.catalog.TouchRefViewSelection(ctx, store_sqlite.TouchRefViewSelectionRequest{
+		RefViewID: "selected", LastSelected: f.now.Unix(), LastResolved: old.Unix(),
+	}))
+	for _, candidate := range page {
+		removed, err := f.catalog.ExpireUnbuiltRefView(ctx, candidate, f.now.Unix(), activeSince)
+		require.NoError(t, err)
+		require.False(t, removed, candidate.RefViewID)
+		_, found, err := f.catalog.GetRefView(ctx, candidate.RefViewID)
+		require.NoError(t, err)
+		require.True(t, found, candidate.RefViewID)
+	}
+	requireGenerationStateWithPayload(t, f.store, generation, store_sqlite.ViewGenerationReady)
 }
 
 func TestQueueRefViewRetirementRejectsStalePointerCandidate(t *testing.T) {

@@ -47,8 +47,13 @@ func TestUpgradeKillPointSeamsFireInOrder(t *testing.T) {
 	for v := 41; v < generationRowsTogetherSchemaVersion; v++ {
 		want = append(want, fmt.Sprintf("%s@%d", upgradeInStep, v))
 	}
-	want = append(want, // one conversion does the work of the last two steps
-		fmt.Sprintf("convert@%d", edgeTextsOnceSchemaVersion), fmt.Sprintf("%s@%d", upgradeInStep, edgeTextsOnceSchemaVersion),
+	// Conversion targets the final store version, but completes the last
+	// graph step before any later in-place migrations run.
+	want = append(want, fmt.Sprintf("convert@%d", currentSchemaVersion))
+	for v := edgeTextsOnceSchemaVersion; v <= currentSchemaVersion; v++ {
+		want = append(want, fmt.Sprintf("%s@%d", upgradeInStep, v))
+	}
+	want = append(want,
 		fmt.Sprintf("%s@%d", upgradeIndexRecreation, currentSchemaVersion),
 		fmt.Sprintf("%s@%d", upgradeBeforeStamp, currentSchemaVersion))
 	require.Equal(t, want, points)
@@ -124,7 +129,7 @@ type upgradeKillPoint struct {
 func upgradeKillPoints(stored int) []upgradeKillPoint {
 	pending := pendingBetween(stored, currentSchemaVersion, schemaMigrations)
 	pending = slices.DeleteFunc(pending, func(m schemaMigration) bool {
-		return m.convertsGraph && m.version < currentSchemaVersion // the last such step converts for all of them
+		return m.convertsGraph && m.version < edgeTextsOnceSchemaVersion
 	})
 	if len(pending) == 0 {
 		return nil
@@ -343,7 +348,7 @@ func TestUpgradeKillPointsRecoverEveryFixture(t *testing.T) {
 	// on the newest one that still needs it.
 	converts := ""
 	for _, source := range sources {
-		if source.version < currentSchemaVersion {
+		if source.version < edgeTextsOnceSchemaVersion {
 			converts = source.name
 		}
 	}

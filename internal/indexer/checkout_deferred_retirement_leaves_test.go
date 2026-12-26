@@ -89,7 +89,7 @@ func drainRetirementLeafQueue(t testing.TB, s *store_sqlite.Store, ordered, pare
 			t.Fatal("retirement queue did not drain")
 		}
 		served = 0
-		n, _, err := l.serveDeferredRetirementBurst(t.Context(), gate, ordered, nil, nil)
+		n, _, err := l.serveDeferredRetirementBurst(t.Context(), gate, ordered, nil, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

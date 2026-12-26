@@ -324,7 +324,7 @@ type RefViewManager struct {
 	// would silently start starving the second repository if that ever stopped
 	// being true. Stamps older than the interval are dropped as they are
 	// passed, so the map holds only what it can still refuse.
-	lastBaseDemand map[string]time.Time
+	lastBaseDemand map[string]baseDemandStamp
 
 	buildGrace     time.Duration
 	buildHeartbeat time.Duration
@@ -374,7 +374,7 @@ func NewRefViewManager(cfg RefViewManagerConfig) (*RefViewManager, error) {
 		buildBarrier:      cfg.buildBarrier,
 		requestBase:       cfg.RequestBase,
 		oweRetirement:     cfg.OweRetirement,
-		lastBaseDemand:    map[string]time.Time{},
+		lastBaseDemand:    map[string]baseDemandStamp{},
 		buildGrace:        refViewWindow(cfg.buildGrace, refViewBuildGrace),
 		buildHeartbeat:    refViewWindow(cfg.buildHeartbeat, refViewBuildHeartbeat),
 		buildLiveness:     refViewWindow(cfg.buildLiveness, refViewBuildLiveness),
@@ -425,12 +425,14 @@ func (m *RefViewManager) EnsureRefView(ctx context.Context, req RefViewRequest) 
 		return RefViewResult{}, err
 	}
 	defer release()
-	base, owedBase, err := m.base(ctx, req.GraphID)
+	// Register demand before sampling a base. If release won the writer
+	// first, this selection must observe the fallback and ask for a new base.
+	viewID := refViewID(req)
+	view, err := m.row(ctx, viewID, req)
 	if err != nil {
 		return RefViewResult{}, err
 	}
-	viewID := refViewID(req)
-	view, err := m.row(ctx, viewID, req)
+	base, owedBase, err := m.base(ctx, req.GraphID)
 	if err != nil {
 		return RefViewResult{}, err
 	}
@@ -446,7 +448,7 @@ func (m *RefViewManager) EnsureRefView(ctx context.Context, req RefViewRequest) 
 	// AFTER m.row, because the publication it triggers is itself
 	// consumer-gated and THIS view is the consumer: InitialBasePublisher.publish
 	// re-reads the census (CheckoutLifecycle.dedicatedBaseConsumers, whose ref
-	// view arm is ListRefViews(graph) len > 0) on the publisher's own worker.
+	// view arm counts any selector row) on the publisher's own worker.
 	// Asking before the row is written races that worker: it sees zero ref
 	// views, skips with "no dependent checkout", and the ask is SPENT — the
 	// publisher's pending list no longer holds the prefix and the throttle
@@ -468,7 +470,7 @@ func (m *RefViewManager) EnsureRefView(ctx context.Context, req RefViewRequest) 
 	// re-selects onto it — the build fingerprint carries the base
 	// (refViewBuildFingerprint over identity), so activeIsCurrent says no and
 	// the next selection rebuilds over the published base.
-	m.demandCommittedBase(owedBase)
+	m.demandCommittedBase(owedBase, base.releaseEpoch)
 
 	identity := m.identity(ctx, req, viewID, base, resolved.TreeOID)
 	fingerprint := refViewBuildFingerprint(identity, req.EnrichmentProfile)
@@ -499,11 +501,8 @@ func (m *RefViewManager) EnsureRefView(ctx context.Context, req RefViewRequest) 
 // row finds the view's catalog row, reading before it writes.
 //
 // The read pool answers while the writer is saturated and the writer does
-// not, and for every selection after the first the row is already there. The
-// upsert this used to open with therefore charged every selection of an
-// established view a place in the writer's queue for a row it was not going
-// to change — and the pass ahead of it in that queue is usually the very
-// build the selection is about to report.
+// not. An established view, including one with a build to coalesce onto,
+// must not queue behind the build it is about to report.
 func (m *RefViewManager) row(
 	ctx context.Context,
 	viewID string,
@@ -514,7 +513,28 @@ func (m *RefViewManager) row(
 		return store_sqlite.RefView{}, err
 	}
 	if found {
-		return stored, nil
+		if stored.ActiveGenerationID != 0 || stored.DesiredBuildFingerprint != "" {
+			return stored, nil
+		}
+		// No resolution yet, so there is no build to coalesce onto. Renew
+		// demand before sampling the base, just like a first selection.
+		stored.LastSelected = time.Now().Unix()
+		err = m.withWriter(ctx, func(writeCtx context.Context) error {
+			return m.catalog.RenewUnresolvedRefView(writeCtx, viewID, stored.LastSelected)
+		})
+		if !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
+			return stored, err
+		}
+		// Retention deleted it or another selection resolved it first.
+	}
+	// Validate metadata only; the base the build uses must be chosen AFTER
+	// registration. A malformed graph must not acquire a durable consumer.
+	graph, err := m.viewGraph(ctx, req.GraphID)
+	if err != nil {
+		return store_sqlite.RefView{}, err
+	}
+	if err := m.validateNewViewGraph(ctx, graph); err != nil {
+		return store_sqlite.RefView{}, err
 	}
 	var created store_sqlite.RefView
 	err = m.withWriter(ctx, func(writeCtx context.Context) error {
@@ -527,6 +547,7 @@ func (m *RefViewManager) row(
 			EnrichmentProfile: req.EnrichmentProfile,
 			State:             store_sqlite.RefViewPending,
 			ExactView:         true,
+			LastSelected:      time.Now().Unix(),
 		})
 		return writeErr
 	})
@@ -560,6 +581,32 @@ func (m *RefViewManager) validate(req *RefViewRequest) error {
 	return nil
 }
 
+func (m *RefViewManager) viewGraph(ctx context.Context, graphID string) (store_sqlite.DedicatedGraph, error) {
+	graph, found, err := m.catalog.GetDedicatedGraph(ctx, graphID)
+	if err == nil && !found {
+		err = fmt.Errorf("indexer: graph %s has no dedicated-graph row to build over", graphID)
+	}
+	return graph, err
+}
+
+func (m *RefViewManager) validateNewViewGraph(ctx context.Context, graph store_sqlite.DedicatedGraph) error {
+	_, err := graphBase(ctx, m.catalog, graph)
+	if err == nil || graph.ActiveGenerationID == 0 {
+		return err
+	}
+	// The graph and its generation are separate reads. An already-due
+	// release can detach and retire the generation between them. Validate
+	// the replacement only if the pointer actually moved.
+	current, readErr := m.viewGraph(ctx, graph.GraphID)
+	if readErr != nil {
+		return readErr
+	}
+	if current.ActiveGenerationID != graph.ActiveGenerationID {
+		_, err = graphBase(ctx, m.catalog, current)
+	}
+	return err
+}
+
 // base resolves the corpus a view's layer sits on, and names the repository
 // that is OWED a committed base because the graph has published none.
 //
@@ -570,12 +617,9 @@ func (m *RefViewManager) validate(req *RefViewRequest) error {
 // A graph whose base is already a published generation returns an empty
 // prefix, which is what "nothing to ask for" is.
 func (m *RefViewManager) base(ctx context.Context, graphID string) (primaryBase, string, error) {
-	dedicated, found, err := m.catalog.GetDedicatedGraph(ctx, graphID)
+	dedicated, err := m.viewGraph(ctx, graphID)
 	if err != nil {
 		return primaryBase{}, "", err
-	}
-	if !found {
-		return primaryBase{}, "", fmt.Errorf("indexer: graph %s has no dedicated-graph row to build over", graphID)
 	}
 	base, err := graphBase(ctx, m.catalog, dedicated)
 	if err != nil || base.generationID != 0 {
@@ -611,7 +655,7 @@ func (m *RefViewManager) base(ctx context.Context, graphID string) (primaryBase,
 // Same interval as the dependent checkout's ask, and for the same reason: the
 // two are one policy about how often a reader may re-ask for a base that is
 // not there.
-func (m *RefViewManager) demandCommittedBase(repoPrefix string) {
+func (m *RefViewManager) demandCommittedBase(repoPrefix string, releaseEpoch int64) {
 	if m == nil || m.requestBase == nil || repoPrefix == "" {
 		return
 	}
@@ -621,7 +665,7 @@ func (m *RefViewManager) demandCommittedBase(repoPrefix string) {
 		// A manager built by struct literal rather than by NewRefViewManager
 		// (no test does today, and the constructor is the only production
 		// door) still throttles instead of panicking on the write below.
-		m.lastBaseDemand = map[string]time.Time{}
+		m.lastBaseDemand = map[string]baseDemandStamp{}
 	}
 	// Drop stamps the throttle can no longer act on. An entry older than the
 	// interval refuses nothing, so deleting it changes no decision, and it
@@ -629,16 +673,16 @@ func (m *RefViewManager) demandCommittedBase(repoPrefix string) {
 	// map holds at most the repositories asked for within the last interval,
 	// however many prefixes a manager is ever handed. The scan is over that
 	// same tiny set, on a path that runs at most once per selection.
-	for prefix, at := range m.lastBaseDemand {
-		if now.Sub(at) >= dedicatedBaseDemandInterval {
+	for prefix, stamp := range m.lastBaseDemand {
+		if now.Sub(stamp.at) >= dedicatedBaseDemandInterval {
 			delete(m.lastBaseDemand, prefix)
 		}
 	}
-	if last, asked := m.lastBaseDemand[repoPrefix]; asked && now.Sub(last) < dedicatedBaseDemandInterval {
+	if m.lastBaseDemand[repoPrefix].suppresses(now, releaseEpoch) {
 		m.baseDemandMu.Unlock()
 		return
 	}
-	m.lastBaseDemand[repoPrefix] = now
+	m.lastBaseDemand[repoPrefix] = baseDemandStamp{at: now, releaseEpoch: releaseEpoch}
 	m.baseDemandMu.Unlock()
 	m.requestBase(repoPrefix)
 }

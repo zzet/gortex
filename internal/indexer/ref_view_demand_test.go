@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"context"
+	"database/sql"
 	"sync"
 	"testing"
 	"time"
@@ -181,6 +182,77 @@ func TestARefViewOverAPublishedBaseComposesOverItAndAsksForNothing(t *testing.T)
 	overBase := refViewBuildFingerprint(manager.identity(ctx, req, viewID, published, treeB), req.EnrichmentProfile)
 	require.NotEqual(t, over0, overBase,
 		"a view built over generation 0 would keep serving it after the base landed")
+}
+
+func TestRefViewSelectsBaseAfterRegistration(t *testing.T) {
+	ctx := t.Context()
+	f := newRefViewFixture(t)
+	publishCommittedBase(t, f)
+	manager, demands := demandingManager(t, f)
+
+	// Put the pointer change of an already-due release immediately before
+	// registration. A separate writer cannot win after the INSERT: release
+	// rechecks for this very row in its transaction.
+	require.NoError(t, f.store.AwaitMaintenanceIdle(ctx))
+	db, err := sql.Open("sqlite", f.store.Path())
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `CREATE TRIGGER release_before_ref BEFORE INSERT ON ref_views BEGIN
+		UPDATE dedicated_graphs SET active_generation_id=NULL WHERE graph_id=NEW.graph_id;
+	END`)
+	require.NoError(t, db.Close())
+	require.NoError(t, err)
+
+	result, err := manager.EnsureRefView(ctx, f.request("refs/heads/main"))
+	require.NoError(t, err)
+	require.Equal(t, []string{builderRepoPrefix}, demands.asked(), "a one-shot selection must request the released base")
+	require.Equal(t, store_sqlite.RefViewReady, result.State)
+	require.Zero(t, f.generation(result.GenerationID).BaseGenerationID, "selection reused the pre-registration head")
+}
+
+func TestRefViewRegistrationRejectsInvalidGraphs(t *testing.T) {
+	ctx := t.Context()
+	f := newRefViewFixture(t)
+	manager, demands := demandingManager(t, f)
+	req := f.request("refs/heads/main")
+	req.GraphID = "missing"
+	_, err := manager.EnsureRefView(ctx, req)
+	require.ErrorContains(t, err, "has no dedicated-graph row")
+
+	req.GraphID = f.graphID
+	id := publishCommittedBase(t, f)
+	require.NoError(t, f.catalog.SetViewGenerationState(ctx, id, store_sqlite.ViewGenerationFailed, store_sqlite.ViewGenerationReady))
+	_, err = manager.EnsureRefView(ctx, req)
+	require.ErrorContains(t, err, "not a servable committed tree")
+	for _, graphID := range []string{"missing", f.graphID} {
+		rows, err := f.catalog.ListRefViews(ctx, graphID)
+		require.NoError(t, err)
+		require.Empty(t, rows, "an invalid graph acquired a durable consumer")
+	}
+	require.Empty(t, demands.asked())
+}
+
+func TestRefViewRegistrationRevalidatesRetiredHead(t *testing.T) {
+	ctx := t.Context()
+	f := newRefViewFixture(t)
+	manager, _ := demandingManager(t, f)
+	id := publishCommittedBase(t, f)
+	before, found, err := f.catalog.GetDedicatedGraph(ctx, f.graphID)
+	require.NoError(t, err)
+	require.True(t, found)
+	after := before
+	after.ActiveGenerationID = 0
+	require.NoError(t, f.catalog.UpsertDedicatedGraph(ctx, after))
+	require.NoError(t, f.catalog.DeleteViewGeneration(ctx, id))
+
+	// The old generation has gone, but the fallback is still usable. The
+	// same stale snapshot must not mask an invalid replacement either.
+	require.NoError(t, manager.validateNewViewGraph(ctx, before))
+	owner, found, err := f.catalog.GetCheckout(ctx, f.checkoutID)
+	require.NoError(t, err)
+	require.True(t, found)
+	owner.HeadTree = ""
+	require.NoError(t, f.catalog.UpsertCheckout(ctx, owner))
+	require.ErrorContains(t, manager.validateNewViewGraph(ctx, before), "names no committed tree")
 }
 
 // TestARefViewSelectionAsksTheDaemonForTheDeferredCommittedBase is the wiring
@@ -433,6 +505,61 @@ func TestARefViewSelectorThatResolvesToNothingAsksForNoBase(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	require.Equal(t, f.viewID("refs/heads/no-such-branch"), views[0].RefViewID)
+
+	// A later publication still has a consumer until the selector expires.
+	base := publishCommittedBase(t, f)
+	graph, found, err := f.catalog.GetDedicatedGraph(ctx, f.graphID)
+	require.NoError(t, err)
+	require.True(t, found)
+	const ttl = 3 * time.Hour
+	now := time.Unix(views[0].LastResolved, 0).Add(ttl)
+	l := &CheckoutLifecycle{
+		store: f.store, catalog: f.catalog, logger: manager.logger,
+		now: func() time.Time { return now }, refViewRetention: RefViewRetention{RetainInactive: ttl}.withDefaults(),
+	}
+	require.Zero(t, l.sweepRefViewRetention(ctx))
+	consumers, err := l.dedicatedBaseConsumers(ctx, graph)
+	require.NoError(t, err)
+	require.True(t, consumers, "the exact TTL boundary is still protected")
+	require.False(t, l.baseRelease.requested.Load())
+
+	now = now.Add(time.Second)
+	require.Zero(t, l.sweepRefViewRetention(ctx), "selector expiry is not a payload retirement")
+	consumers, err = l.dedicatedBaseConsumers(ctx, graph)
+	require.NoError(t, err)
+	require.False(t, consumers, "a missing branch kept the dedicated base in demand")
+	require.True(t, l.baseRelease.requested.Load())
+	require.Equal(t, store_sqlite.ViewGenerationReady, f.generation(base).State)
+}
+
+func TestRefViewRegistrationProtectsPendingSelectionAndRetry(t *testing.T) {
+	ctx := t.Context()
+	f := newRefViewFixture(t)
+	manager, _ := demandingManager(t, f)
+	req := f.request("refs/heads/unresolved")
+	req.EnrichmentProfile = defaultEnrichmentProfile
+	id := refViewID(req)
+	// Stop at the same point in EnsureRefView as a slow Git resolution.
+	pending, err := manager.row(ctx, id, req)
+	require.NoError(t, err)
+	require.Positive(t, pending.LastSelected)
+	require.Zero(t, pending.LastResolved)
+
+	pending.State = store_sqlite.RefViewFailed
+	pending.LastSelected -= 3600
+	pending.LastResolved = pending.LastSelected
+	require.NoError(t, f.catalog.UpsertRefView(ctx, pending))
+	now := time.Now()
+	activeSince := now.Add(-refViewBuildLiveness).Unix()
+	page, err := f.catalog.ListInactiveUnbuiltRefViews(ctx, "", now.Add(-time.Minute).Unix(), activeSince, 1)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	_, err = manager.row(ctx, id, req)
+	require.NoError(t, err)
+	removed, err := f.catalog.ExpireUnbuiltRefView(ctx, page[0], now.Unix(), activeSince)
+	require.NoError(t, err)
+	require.False(t, removed, "retention removed a retry before Git could answer")
+	require.Greater(t, f.view(id).LastSelected, pending.LastSelected)
 }
 
 // TestTheBaseDemandThrottleForgetsStampsItCanNoLongerRefuse states the bound on
@@ -444,13 +571,13 @@ func TestTheBaseDemandThrottleForgetsStampsItCanNoLongerRefuse(t *testing.T) {
 	manager, demands := demandingManager(t, f)
 
 	manager.baseDemandMu.Lock()
-	manager.lastBaseDemand = map[string]time.Time{
-		"stale-repo:": time.Now().Add(-2 * dedicatedBaseDemandInterval),
-		"fresh-repo:": time.Now(),
+	manager.lastBaseDemand = map[string]baseDemandStamp{
+		"stale-repo:": {at: time.Now().Add(-2 * dedicatedBaseDemandInterval)},
+		"fresh-repo:": {at: time.Now()},
 	}
 	manager.baseDemandMu.Unlock()
 
-	manager.demandCommittedBase(builderRepoPrefix)
+	manager.demandCommittedBase(builderRepoPrefix, 0)
 
 	manager.baseDemandMu.Lock()
 	defer manager.baseDemandMu.Unlock()

@@ -264,7 +264,7 @@ func TestAgedRetirementRefusalsDoNotInventProgressOrRefreshDebtAge(t *testing.T)
 			}
 			// Direct service permits the explicit-mutex refusal to be observed
 			// without blocking on the inventory phase's existing mutex.
-			_, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{id}, nil, nil)
+			_, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{id}, nil, nil, nil)
 			require.NoError(t, err)
 			require.True(t, pending)
 			require.Equal(t, before, l.deferredRetirementProgress.Load())
@@ -283,7 +283,7 @@ func TestRetirementEmptyCommitBeforeCatalogRefusalDoesNotBuyARetry(t *testing.T)
 			&store_sqlite.GenerationReferencedError{GenerationID: id, Refs: store_sqlite.ViewGenerationReferences{Based: true}}
 	}
 	before := DeferredRetirementProgress()
-	_, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{id}, nil, nil)
+	_, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{id}, nil, nil, nil)
 	require.NoError(t, err)
 	require.False(t, pending)
 	require.Equal(t, before, DeferredRetirementProgress())
@@ -702,7 +702,7 @@ func TestDeferredRetirementDropsFalsePositiveLiveContractAttachedDebt(t *testing
 	l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
 	l.owed[report.PayloadGeneration] = struct{}{}
 
-	retired, pending, err := l.serveDeferredRetirementBurst(ctx, gate, []int64{report.PayloadGeneration}, nil, nil)
+	retired, pending, err := l.serveDeferredRetirementBurst(ctx, gate, []int64{report.PayloadGeneration}, nil, nil, nil)
 	require.NoError(t, err)
 	require.Zero(t, retired)
 	require.False(t, pending)
@@ -736,7 +736,7 @@ func TestDeferredRetirementDropsFalsePositiveLiveDedicatedActiveDebt(t *testing.
 
 		// Normal reader leases must not force false-positive parking of the active base.
 		lease := l.leases.Acquire(live)
-		retired, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{live}, nil, nil)
+		retired, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{live}, nil, nil, nil)
 		lease.Release()
 		require.NoError(t, err)
 		require.Zero(t, retired)
@@ -777,7 +777,7 @@ func TestDeferredRetirementDropsFalsePositiveLiveDedicatedActiveDebt(t *testing.
 		l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
 		l.owed[sup] = struct{}{}
 
-		retired, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{sup}, nil, nil)
+		retired, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{sup}, nil, nil, nil)
 		require.NoError(t, err)
 		require.Zero(t, retired)
 		require.False(t, pending)
@@ -812,7 +812,7 @@ func TestDeferredRetirementDropsFalsePositiveParkedRoutedDebt(t *testing.T) {
 
 	for _, genID := range []int64{before.CommitGenerationID, before.DirtyGenerationID} {
 		l.owed[genID] = struct{}{}
-		retired, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{genID}, nil, nil)
+		retired, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{genID}, nil, nil, nil)
 		require.NoError(t, err)
 		require.Zero(t, retired)
 		require.False(t, pending)
@@ -918,7 +918,7 @@ func TestDeferredRetirementBurstHandlesPayloadGenerationInUseWithParkedRetention
 	// Active reader lease must block dropCoordinatorOwnedRetainedDebt on ErrPayloadGenerationInUse.
 	lease := l.leases.Acquire(before.DirtyGenerationID)
 	l.owed[before.DirtyGenerationID] = struct{}{}
-	retired, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{before.DirtyGenerationID}, nil, nil)
+	retired, pending, err := l.serveDeferredRetirementBurst(t.Context(), gate, []int64{before.DirtyGenerationID}, nil, nil, nil)
 	lease.Release()
 	require.NoError(t, err)
 	require.Zero(t, retired)
@@ -926,7 +926,7 @@ func TestDeferredRetirementBurstHandlesPayloadGenerationInUseWithParkedRetention
 	require.Contains(t, l.owedGenerations(), before.DirtyGenerationID)
 
 	// Within TTL with no lease, ErrPayloadGenerationInUse drops false-positive parked cache debt.
-	retired, pending, err = l.serveDeferredRetirementBurst(t.Context(), gate, []int64{before.DirtyGenerationID}, nil, nil)
+	retired, pending, err = l.serveDeferredRetirementBurst(t.Context(), gate, []int64{before.DirtyGenerationID}, nil, nil, nil)
 	require.NoError(t, err)
 	require.Zero(t, retired)
 	require.False(t, pending)
@@ -938,7 +938,7 @@ func TestDeferredRetirementBurstHandlesPayloadGenerationInUseWithParkedRetention
 	future := baseNow.Add(time.Hour)
 	l.now = func() time.Time { return future }
 	l.owed[before.DirtyGenerationID] = struct{}{}
-	retired, pending, err = l.serveDeferredRetirementBurst(t.Context(), gate, []int64{before.DirtyGenerationID}, nil, nil)
+	retired, pending, err = l.serveDeferredRetirementBurst(t.Context(), gate, []int64{before.DirtyGenerationID}, nil, nil, nil)
 	require.NoError(t, err)
 	require.Zero(t, retired)
 	require.True(t, pending)
@@ -1032,7 +1032,7 @@ func TestDropLiveCatalogDebtGuardsAndBurstCancellation(t *testing.T) {
 			}
 		}
 
-		retired, pending, err := l.serveDeferredRetirementBurst(burstCtx, gate, []int64{live}, nil, nil)
+		retired, pending, err := l.serveDeferredRetirementBurst(burstCtx, gate, []int64{live}, nil, nil, nil)
 		require.ErrorIs(t, err, context.Canceled)
 		require.Zero(t, retired)
 		require.True(t, pending)

@@ -246,6 +246,12 @@ type dedicatedBaseResult struct {
 }
 
 func (r *dedicatedBaseRuntime) acquire(ctx context.Context, graphID string) (func(), error) {
+	return r.acquireObservation(ctx, graphID, nil)
+}
+
+// An idle-only caller is itself counted on the owner. Never queue retirement
+// behind a publisher while holding the build lane: that publisher may need it.
+func (r *dedicatedBaseRuntime) acquireObservation(ctx context.Context, graphID string, idle *dedicatedBaseOwnerAdmission) (func(), error) {
 	if r == nil || ctx == nil || graphID == "" {
 		return nil, fmt.Errorf("%w: graph gate requires runtime, context and graph", errDedicatedBaseRuntimeInput)
 	}
@@ -253,6 +259,10 @@ func (r *dedicatedBaseRuntime) acquire(ctx context.Context, graphID string) (fun
 		return nil, err
 	}
 	r.mu.Lock()
+	if idle != nil && (idle.active != 1 || idle.closing || r.admissionClosed || r.gates[graphID] != nil) {
+		r.mu.Unlock()
+		return nil, nil
+	}
 	if r.gates == nil {
 		r.gates = make(map[string]*dedicatedBaseObservationGate)
 	}

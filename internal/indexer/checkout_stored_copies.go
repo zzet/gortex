@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"sort"
+	"sync"
 
 	"go.uber.org/zap"
 
@@ -77,14 +78,31 @@ type StoredCopyWorktreeHolder struct {
 	Dormant bool
 }
 
-// storedCopiesInput is what the views census has already listed. Holders must
-// be read before generations, so what they name is in the listing.
+// storedCopiesInput is what the views census has already listed. Read holders
+// and active heads before generations so what they name is in the listing.
 type storedCopiesInput struct {
 	graphs      []store_sqlite.DedicatedGraph
 	checkouts   map[string]store_sqlite.Checkout
 	routes      map[string]int64 // checkout -> commit generation, dormant ones included
 	refViews    []store_sqlite.RefView
+	heads       map[string]store_sqlite.DedicatedBaseRetention
 	generations []store_sqlite.ViewGeneration
+}
+
+// Keep only the last census's omissions. A complete listing or a removed
+// graph ends the streak, and one publication race never produces a warning.
+type storedCopyOmissions struct {
+	mu          sync.Mutex
+	consecutive map[string]int
+}
+
+func (s *storedCopyOmissions) record(current map[string]int) {
+	s.mu.Lock()
+	for graphID := range current {
+		current[graphID] = s.consecutive[graphID] + 1
+	}
+	s.consecutive = current
+	s.mu.Unlock()
 }
 
 // storedCopies explains every full copy of every repository.
@@ -105,9 +123,18 @@ func (l *CheckoutLifecycle) storedCopies(ctx context.Context, in storedCopiesInp
 		}
 		repos[repo.GraphID] = repo
 	}
-	active := map[string]int64{}
+	var omitted map[string]int
+	omit := func(graphID string) {
+		if omitted == nil {
+			omitted = make(map[string]int)
+		}
+		omitted[graphID] = 1
+	}
 	for _, graph := range in.graphs {
-		active[graph.GraphID] = graph.ActiveGenerationID
+		if _, listed := in.heads[graph.GraphID]; !listed && graph.ActiveGenerationID != 0 {
+			// The binding disappeared between listings. Don't call its active copy retired.
+			omit(graph.GraphID)
+		}
 		if repo := repos[graph.GraphID]; repo != nil {
 			repo.Repo = graph.RepoPrefix
 		} else {
@@ -134,30 +161,41 @@ func (l *CheckoutLifecycle) storedCopies(ctx context.Context, in storedCopiesInp
 	worktrees, refViews := l.storedCopyHolders(in, byID)
 
 	kept := map[int64]StoredCopyReason{}
-	for graphID, rows := range bases {
-		// Newest first, as the sweep walks them.
-		sort.Slice(rows, func(i, j int) bool { return rows[i].GenerationID > rows[j].GenerationID })
-		activeID, found := active[graphID]
-		window := l.supersededChainRetentionWindow()
-		if !found {
-			window = 0
+	// Start from the pointers, not the rows: even a graph with no listed
+	// bases can have an active head. Orphaned rows have no retention window.
+	for graphID, head := range in.heads {
+		rows := bases[graphID]
+		if len(rows) == 0 && head.ActiveGenerationID == 0 && head.PendingBaseID == 0 {
+			continue
 		}
-		retained := map[int64]struct{}{}
-		l.walkDedicatedChain(ctx, activeID, byID, retained)
-		for id := range retained {
-			kept[id] = StoredCopyActive
+		// The census preserves ListViewGenerations' newest-first order.
+		retained, complete := l.retainReplacedChains(head, rows, byID)
+		if !complete {
+			omit(graphID)
+			continue
 		}
-		l.retainReplacedChains(ctx, activeID, rows, window, byID, retained)
-		for id := range retained {
-			if _, isActive := kept[id]; !isActive {
-				kept[id] = StoredCopyRetention
+		for id, reason := range retained {
+			kept[id] = reason
+		}
+	}
+	l.copyOmissions.record(omitted)
+	for graphID, count := range omitted {
+		if count == 2 {
+			var prefix string
+			if repo := repos[graphID]; repo != nil {
+				prefix = repo.Repo
 			}
+			head := in.heads[graphID]
+			l.logger.Warn("checkout lifecycle: repeatedly incomplete dedicated base inventory; stored copies omitted and retirement may be delayed",
+				zap.String("repo", prefix), zap.String("graph_id", graphID),
+				zap.Int64("active_generation_id", head.ActiveGenerationID), zap.Int64("pending_base_id", head.PendingBaseID))
 		}
+		delete(repos, graphID)
 	}
 
 	abandonedBefore := l.clock().Add(-abandonedBuildingGrace).Unix()
 	for _, row := range in.generations {
-		if row.GraphID == "" {
+		if row.GraphID == "" || omitted[row.GraphID] != 0 {
 			continue
 		}
 		graphID := row.GraphID
