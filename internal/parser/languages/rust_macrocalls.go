@@ -101,6 +101,11 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, out *[]rus
 			continue
 		}
 		name := c.Content(src)
+		if nxt := tt.Child(i + 1); nxt == nil || nxt.Type() != "!" {
+			if rustMacroShadowedGuardCall(tt, i, matchInfo, name) {
+				continue
+			}
+		}
 		line := int(c.StartPoint().Row) + 1
 
 		// A nested macro invocation: `ident ! ( .. )`. Record the
@@ -121,11 +126,6 @@ func scanRustTokenTree(tt *sitter.Node, src []byte, macroName string, out *[]rus
 			}
 			continue
 		}
-
-		if rustMacroShadowedGuardCall(tt, i, matchInfo, name) {
-			continue
-		}
-
 		nxt := tt.Child(i + 1)
 		if nxt == nil || nxt.Type() != "token_tree" || nxt.Child(0).Type() != "(" {
 			if !rustMacroMatchTurbofish(tt, i, macroName) {
