@@ -259,3 +259,33 @@ func TestScalaExtractor_FactoryChainReceiver(t *testing.T) {
 		t.Errorf("build receiver_expr = %q, want builder().withX()", got)
 	}
 }
+
+func TestScalaTraitOverloadsKeepSeparateMethods(t *testing.T) {
+	res, err := NewScalaExtractor().Extract("a.scala", []byte(`trait T {
+  def f(a: Int): Unit = first(a)
+  def f(a: String): Unit = second(a)
+}
+`))
+	require.NoError(t, err)
+
+	var methods []string
+	for _, n := range res.Nodes {
+		if n.Kind == graph.KindMethod {
+			methods = append(methods, n.ID)
+		}
+	}
+	assert.Equal(t, []string{"a.scala::T.f", "a.scala::T.f_L3"}, methods)
+
+	var links []string
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeCalls || e.Kind == graph.EdgeMemberOf {
+			links = append(links, fmt.Sprintf("%s %s %s", e.From, e.Kind, e.To))
+		}
+	}
+	assert.ElementsMatch(t, []string{
+		"a.scala::T.f member_of a.scala::T",
+		"a.scala::T.f_L3 member_of a.scala::T",
+		"a.scala::T.f calls unresolved::*.first",
+		"a.scala::T.f_L3 calls unresolved::*.second",
+	}, links)
+}
