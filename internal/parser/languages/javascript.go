@@ -181,7 +181,7 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	// base ID (a redefined function, a class method redeclared) both survive
 	// as distinct nodes instead of one overwriting the other.
 	seenIDs := map[string]bool{}
-	topLevelArrows := map[string]bool{}
+	reservedIDs := jsReservedIDs(root, filePath, src)
 	var classExprs []*parser.CapturedNode
 	var classMembers []parser.QueryResult
 	var classIDs map[uint32]string
@@ -190,16 +190,13 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 		switch {
 
 		case m.Captures["func.def"] != nil:
-			e.emitFunction(m, filePath, fileID, src, result, seenIDs)
+			e.emitFunction(m, filePath, fileID, src, result, seenIDs, reservedIDs)
 
 		case m.Captures["fnexpr.def"] != nil:
-			e.emitFunctionExpression(m, filePath, fileID, src, result, seenIDs)
+			e.emitFunctionExpression(m, filePath, fileID, src, result, seenIDs, reservedIDs)
 
 		case m.Captures["arrow.def"] != nil:
-			if jsIsTopLevelDeclaration(m.Captures["arrow.def"].Node) {
-				topLevelArrows[m.Captures["arrow.name"].Text] = true
-			}
-			e.emitArrow(m, filePath, fileID, src, result, arrowNames, seenIDs)
+			e.emitArrow(m, filePath, fileID, src, result, arrowNames, seenIDs, reservedIDs)
 
 		case m.Captures["class.def"] != nil:
 			name := m.Captures["class.name"].Text
@@ -313,9 +310,8 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	for _, def := range classExprs {
 		name := def.Node.ChildByFieldName("name").Content(src)
 		id := classIDs[def.Node.StartByte()]
-		if (id == filePath+"::"+name || arrowNames[name]) && jsBindingDeclaration(def.Node, name, src) != nil {
+		if classExprNames.bound[name] != nil && id == filePath+"::"+name {
 			arrowNames[name] = true
-			topLevelArrows[name] = true
 		}
 		e.emitClass(name, id, def, filePath, fileID, src, result)
 	}
@@ -330,7 +326,7 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	// Module-level variable emission — skip names already emitted as
 	// arrow functions (const-arrow-vs-var dedupe).
 	for _, v := range vars {
-		if topLevelArrows[v.name] {
+		if arrowNames[v.name] {
 			continue
 		}
 		parent := v.defNode.Parent()
@@ -341,12 +337,6 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 			continue
 		}
 		id := filePath + "::" + v.name
-		if arrowNames[v.name] {
-			var ok bool
-			if id, ok = disambiguateIDAt(seenIDs, id, v.line, int(v.defNode.StartPoint().Column)); !ok {
-				continue
-			}
-		}
 		node := &graph.Node{
 			ID: id, Kind: graph.KindVariable, Name: v.name,
 			FilePath: filePath, StartLine: v.line, EndLine: v.endLine,
@@ -578,8 +568,8 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 
 // --- Per-match emit helpers -----------------------------------------
 
-func (e *JavaScriptExtractor) emitFunction(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool) {
-	e.emitNamedFunction(m.Captures["func.name"], m.Captures["func.def"], filePath, fileID, src, result, seenIDs)
+func (e *JavaScriptExtractor) emitFunction(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs, reservedIDs map[string]bool) {
+	e.emitNamedFunction(m.Captures["func.name"], m.Captures["func.def"], filePath, fileID, src, result, seenIDs, reservedIDs)
 }
 
 // emitFunctionExpression emits a *named* function expression — the
@@ -589,16 +579,16 @@ func (e *JavaScriptExtractor) emitFunction(m parser.QueryResult, filePath, fileI
 // named expression the same name/parameters/body shape as a
 // declaration, so it emits through the same path. Anonymous function
 // expressions carry no name field and never match the query pattern.
-func (e *JavaScriptExtractor) emitFunctionExpression(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool) {
-	e.emitNamedFunction(m.Captures["fnexpr.name"], m.Captures["fnexpr.def"], filePath, fileID, src, result, seenIDs)
+func (e *JavaScriptExtractor) emitFunctionExpression(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs, reservedIDs map[string]bool) {
+	e.emitNamedFunction(m.Captures["fnexpr.name"], m.Captures["fnexpr.def"], filePath, fileID, src, result, seenIDs, reservedIDs)
 }
 
-func (e *JavaScriptExtractor) emitNamedFunction(nameCap, def *parser.CapturedNode, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs map[string]bool) {
+func (e *JavaScriptExtractor) emitNamedFunction(nameCap, def *parser.CapturedNode, filePath, fileID string, src []byte, result *parser.ExtractionResult, seenIDs, reservedIDs map[string]bool) {
 	if nameCap == nil || def == nil {
 		return
 	}
 	name := nameCap.Text
-	id, ok := disambiguateID(seenIDs, filePath+"::"+name, def.StartLine+1)
+	id, ok := jsFunctionID(seenIDs, reservedIDs, filePath+"::"+name, name, def, src)
 	if !ok {
 		return
 	}
@@ -618,11 +608,13 @@ func (e *JavaScriptExtractor) emitNamedFunction(nameCap, def *parser.CapturedNod
 	}
 }
 
-func (e *JavaScriptExtractor) emitArrow(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, arrowNames map[string]bool, seenIDs map[string]bool) {
+func (e *JavaScriptExtractor) emitArrow(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, arrowNames map[string]bool, seenIDs, reservedIDs map[string]bool) {
 	name := m.Captures["arrow.name"].Text
 	def := m.Captures["arrow.def"]
-	arrowNames[name] = true
-	id, ok := disambiguateID(seenIDs, filePath+"::"+name, def.StartLine+1)
+	if jsIsTopLevelDeclaration(def.Node) {
+		arrowNames[name] = true
+	}
+	id, ok := jsFunctionID(seenIDs, reservedIDs, filePath+"::"+name, name, def, src)
 	if !ok {
 		return
 	}

@@ -66,17 +66,29 @@ func TestIncrementalSaveKeepsRepeatedJavaScriptDeclarations(t *testing.T) {
 	require.Equal(t, []string{"a.js::init variable"}, declarations())
 	require.Equal(t, javaScriptFreshRows(t, map[string]string{"a.js": constant + plain, "b.js": user}), javaScriptGraphRows(store))
 
+	importsConstant := func() bool {
+		for _, e := range store.GetInEdges("a.js::init") {
+			if e.From == "b.js" && e.Kind == graph.EdgeImports {
+				return store.GetNode("a.js::init").Kind == graph.KindVariable
+			}
+		}
+		return false
+	}
+	require.True(t, importsConstant())
+
 	for _, step := range []struct {
 		name, content string
 		declarations  []string
+		constant      bool
 	}{
-		{"second declaration added", constant + nested, []string{"a.js::init function", "a.js::init_L1 variable"}},
-		{"first declaration removed", nested, []string{"a.js::init function"}},
+		{"second declaration added", constant + nested, []string{"a.js::init variable", "a.js::init_L4 function"}, true},
+		{"first declaration removed", nested, []string{"a.js::init function"}, false},
 	} {
 		writeFile(t, path, step.content)
 		_, err = idx.IncrementalReindexPaths(dir, []string{path})
 		require.NoError(t, err)
 		require.Equal(t, step.declarations, declarations(), step.name)
+		require.Equal(t, step.constant, importsConstant(), step.name)
 		require.Equal(t, javaScriptFreshRows(t, map[string]string{"a.js": step.content, "b.js": user}), javaScriptGraphRows(store), step.name)
 	}
 }

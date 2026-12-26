@@ -30,16 +30,16 @@ func TestJavaScriptExtractorKeepsConstantBesideNestedArrow(t *testing.T) {
 		extractor        parser.Extractor
 		line             string
 	}{
-		{"a.js", "", script, NewJavaScriptExtractor(), "1"},
-		{"a.jsx", "", script, NewJavaScriptExtractor(), "1"},
-		{"a.html", "#script:1", "<script>\n" + script + "</script>\n", NewHTMLExtractor(), "2"},
-		{"a.vue", "#script:1", "<script>\n" + script + "</script>\n", NewVueExtractor(), "2"},
-		{"a.svelte", "#script:1", "<script>\n" + script + "</script>\n", NewSvelteExtractor(), "2"},
-		{"a.astro", "#script:1", "<script>\n" + script + "</script>\n", NewAstroExtractor(), "2"},
+		{"a.js", "", script, NewJavaScriptExtractor(), "4"},
+		{"a.jsx", "", script, NewJavaScriptExtractor(), "4"},
+		{"a.html", "#script:1", "<script>\n" + script + "</script>\n", NewHTMLExtractor(), "5"},
+		{"a.vue", "#script:1", "<script>\n" + script + "</script>\n", NewVueExtractor(), "5"},
+		{"a.svelte", "#script:1", "<script>\n" + script + "</script>\n", NewSvelteExtractor(), "5"},
+		{"a.astro", "#script:1", "<script>\n" + script + "</script>\n", NewAstroExtractor(), "5"},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
-			assert.Equal(t, []string{tc.path + tc.scope + "::init_L" + tc.line}, javaScriptInitIDs(t, tc.extractor, tc.path, tc.src, graph.KindVariable))
-			assert.Equal(t, []string{tc.path + tc.scope + "::init"}, javaScriptInitIDs(t, tc.extractor, tc.path, tc.src, graph.KindFunction))
+			assert.Equal(t, []string{tc.path + tc.scope + "::init"}, javaScriptInitIDs(t, tc.extractor, tc.path, tc.src, graph.KindVariable))
+			assert.Equal(t, []string{tc.path + tc.scope + "::init_L" + tc.line}, javaScriptInitIDs(t, tc.extractor, tc.path, tc.src, graph.KindFunction))
 		})
 	}
 }
@@ -54,15 +54,25 @@ func TestJavaScriptExtractorEmitsTopLevelArrowOnce(t *testing.T) {
 	}
 }
 
-func TestJavaScriptExtractorKeepsConstantOnTheLineOfANestedArrow(t *testing.T) {
-	const src = "const init = 42; function setup() { const init = () => 1; return init(); }\n"
-	assert.Equal(t, []string{"a.js::init_L1"}, javaScriptInitIDs(t, NewJavaScriptExtractor(), "a.js", src, graph.KindVariable))
-	assert.Equal(t, []string{"a.js::init"}, javaScriptInitIDs(t, NewJavaScriptExtractor(), "a.js", src, graph.KindFunction))
-}
-
-func TestJavaScriptExtractorKeepsClassExpressionBesideNestedArrow(t *testing.T) {
-	const src = "function setup() {\n  const init = () => 1;\n  return init();\n}\nconst init = class init extends Base {};\n"
-	assert.Equal(t, []string{"a.js::init_L5"}, javaScriptInitIDs(t, NewJavaScriptExtractor(), "a.js", src, graph.KindType))
-	assert.Equal(t, []string{"a.js::init"}, javaScriptInitIDs(t, NewJavaScriptExtractor(), "a.js", src, graph.KindFunction))
-	assert.Empty(t, javaScriptInitIDs(t, NewJavaScriptExtractor(), "a.js", src, graph.KindVariable))
+func TestJavaScriptExtractorKeepsPlainIDForTopLevelDeclaration(t *testing.T) {
+	for _, tc := range []struct {
+		name, src                   string
+		functions, variables, types []string
+	}{
+		{"nested function", "function setup() {\n  function init() {}\n}\nconst init = 42;\n", []string{"a.js::init_L2"}, []string{"a.js::init"}, nil},
+		{"named function expression", "run(function init() {});\nexport const init = 42;\n", []string{"a.js::init_L1"}, []string{"a.js::init"}, nil},
+		{"arrow on the same line", "const init = 42; function setup() { const init = () => 1; }\n", []string{"a.js::init_L1"}, []string{"a.js::init"}, nil},
+		{"two arrows on one line", "function setup() { const init = () => 1; } const init = () => 2;\n", []string{"a.js::init_L1", "a.js::init"}, nil, nil},
+		{"nested before top-level function", "function setup() {\n  const init = () => 1;\n}\nexport function init() {}\n", []string{"a.js::init_L2", "a.js::init"}, nil, nil},
+		{"class expression", "function setup() {\n  const init = () => 1;\n}\nconst init = class init extends Base {};\n", []string{"a.js::init_L2"}, nil, []string{"a.js::init"}},
+		{"function wrapped by its own constant", "const init = memo(function init() {});\n", []string{"a.js::init"}, []string{"a.js::init"}, nil},
+		{"no top-level declaration", "function setup() {\n  const init = () => 1;\n}\n", []string{"a.js::init"}, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewJavaScriptExtractor()
+			assert.Equal(t, tc.functions, javaScriptInitIDs(t, e, "a.js", tc.src, graph.KindFunction))
+			assert.Equal(t, tc.variables, javaScriptInitIDs(t, e, "a.js", tc.src, graph.KindVariable))
+			assert.Equal(t, tc.types, javaScriptInitIDs(t, e, "a.js", tc.src, graph.KindType))
+		})
+	}
 }
