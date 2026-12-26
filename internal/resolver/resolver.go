@@ -6556,6 +6556,15 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 
+	if pick := r.rustUsedFunction(e, funcName, candidates); pick != nil {
+		e.To = pick.ID
+		e.Origin = graph.OriginASTResolved
+		e.Confidence = 0.9
+		e.Meta["resolution"] = "rust_use"
+		stats.Resolved++
+		return
+	}
+
 	// Per-language scope-based static resolver. Consulted before the
 	// generic locality cascade so C file-static / C++ namespace +
 	// ADL / Java enclosing-class / PHP namespace + parent::/self::

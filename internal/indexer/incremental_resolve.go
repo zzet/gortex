@@ -726,7 +726,7 @@ func reuseKeyClaimant(e *graph.Edge) bool {
 // A Rust import can change providers while the call itself is unchanged.
 // Neither the reuse key nor the same-line carry encodes the use tree.
 func rustImportedCall(e *graph.Edge) bool {
-	return e.CrossRepo && e.Kind == graph.EdgeCalls && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil)
+	return e.Kind == graph.EdgeCalls && (e.Meta["resolution"] == "rust_use" || e.CrossRepo && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil))
 }
 
 func reusableResolvedEdge(e *graph.Edge) bool {
