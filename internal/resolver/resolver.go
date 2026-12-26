@@ -629,6 +629,7 @@ type Resolver struct {
 
 	// Shared by parallel resolution workers and the subsequent guard jobs.
 	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
+	goRootPathProof sync.Map // goRootPath -> func() bool, cleared after each pass
 
 	// Page-local JS/TS binding and file evidence. Adjacency is prefetched
 	// for callers and loaded on demand for barrels outside that frontier.
@@ -933,6 +934,7 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	r.pendingTailRetryScopes = nil
 	r.pendingAttribFiles = nil
 	r.goImportsByFile.Clear()
+	r.goRootPathProof.Clear()
 	r.clearImportEvidence()
 	if oldMu != nil {
 		oldMu.Unlock()
@@ -3939,6 +3941,7 @@ func (r *Resolver) buildPassIndexes() (clear func()) {
 
 func (r *Resolver) clearPassIndexes() {
 	r.goImportsByFile.Clear()
+	r.goRootPathProof.Clear()
 	r.passLSPHelper = nil
 	r.clearGoPackageOwnership()
 	r.clearImportEvidence()
@@ -6051,6 +6054,15 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 		e.CrossRepo = true
 		stats.Resolved++
 		return
+	}
+
+	if !trackedImport {
+		if c := r.goRootPackageByClause(e, importPath, callerRepo, candidates, goOwnership); c != nil {
+			e.To = c.ID
+			e.CrossRepo = false
+			stats.Resolved++
+			return
+		}
 	}
 
 	// Pass 2: classify the import path. "stdlib::" when the path looks

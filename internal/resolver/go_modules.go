@@ -5,6 +5,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/zzet/gortex/internal/graph"
 	"go.uber.org/zap"
@@ -168,6 +169,112 @@ func pickGoModuleCandidate(current, candidate *graph.Node) *graph.Node {
 		return candidate
 	}
 	return current
+}
+
+// goRootDir is the directory key of files at the root of a repository.
+func goRootDir(repoPrefix string) string {
+	if repoPrefix == "" {
+		return "."
+	}
+	return repoPrefix
+}
+
+// goRootPackageByClause finds an imported name in the package at the root of a
+// repository without a go.mod. The package clause must match the import, and
+// the repository must show that it lives at that path (goRootPathProven).
+// Anything that speaks for another package wins.
+//
+// Limits: a repository without a go.mod whose files import none of its own
+// folders shows no path, so uses of its root package stay open. When a save
+// adds or removes the import that shows the path, the links of other files
+// change only when those files are resolved again.
+func (r *Resolver) goRootPackageByClause(e *graph.Edge, importPath, repo string, candidates []*graph.Node, gate goImportCandidateGate) *graph.Node {
+	if !strings.HasSuffix(e.FilePath, ".go") || r.goModules[repo] != "" || isStdlibLike(importPath) {
+		return nil
+	}
+	if gate.lookup == nil {
+		return nil // nothing can tell which files are in a module
+	}
+	name, root := importPath[strings.LastIndexByte(importPath, '/')+1:], goRootDir(repo)
+	if name == "main" {
+		return nil
+	}
+	var match *graph.Node
+	for _, c := range candidates {
+		if c.RepoPrefix == repo && c.Language == "go" && goPackageLevelKind(c.Kind) && r.dirFor(c.FilePath) == root && r.goPackageForNode(c) == name {
+			match = pickGoModuleCandidate(match, c)
+		}
+	}
+	if match == nil {
+		return nil
+	}
+	if r.dirFor(e.FilePath) == root && r.goPackageForEdge(e) == name {
+		return nil // a package does not import itself
+	}
+	// Unknown means the importer has no go.mod of its own.
+	if gate.ownership(e.FilePath, repo, e.FilePath, nil) != GoPackageOwnershipUnknown {
+		return nil // the importer is in a module, the root is not
+	}
+	if !r.ensurePendingDirIndex() {
+		return nil // no index, no evidence
+	}
+	for _, files := range [][]graph.FileNodeIdentity{r.dirIndex[name], r.lastDirIndex[name]} {
+		for _, file := range files {
+			if file.RepoPrefix == repo && file.Language == "go" && r.dirFor(file.FilePath) != root {
+				return nil // a folder has the name of the import
+			}
+		}
+	}
+	if !r.goRootPathProven(repo, importPath, gate) {
+		return nil
+	}
+	return match
+}
+
+type goRootPath struct{ repo, path string }
+
+// goRootPathProven reports whether a repository without a go.mod shows that its
+// root has the import path: a file outside any module imports <path>/<sub>, and
+// <sub> is a folder with Go files here. An outside package <path>/<sub> with a
+// folder <sub> here counts too: the two look the same. The caller has built the
+// directory index.
+func (r *Resolver) goRootPathProven(repo, importPath string, gate goImportCandidateGate) bool {
+	key := goRootPath{repo, importPath}
+	proven, ok := r.goRootPathProof.Load(key)
+	if !ok {
+		proven, _ = r.goRootPathProof.LoadOrStore(key, sync.OnceValue(func() bool {
+			for _, n := range graph.ReadRepoNodesByKindsWithMetaKey(r.graph, repo, "", []graph.NodeKind{graph.KindImport}, "path") {
+				imported, _ := n.Meta["path"].(string)
+				sub, below := strings.CutPrefix(imported, importPath+"/")
+				if !below || n.Language != "go" || !r.goFolderInRepo(repo, sub) {
+					continue
+				}
+				// Check the module of the file supplying the evidence, not the original caller.
+				evidence := gate
+				evidence.query.ImporterFilePath = n.FilePath
+				evidence.query.ImportPath = imported
+				if evidence.ownership(n.FilePath, repo, n.FilePath, nil) == GoPackageOwnershipUnknown {
+					return true
+				}
+			}
+			return false
+		}))
+	}
+	return proven.(func() bool)()
+}
+
+// goFolderInRepo reports whether the folder, relative to the repository's root,
+// has Go files.
+func (r *Resolver) goFolderInRepo(repo, folder string) bool {
+	if repo != "" {
+		folder = repo + "/" + folder
+	}
+	for _, file := range r.dirIndex[folder] {
+		if file.RepoPrefix == repo && file.Language == "go" {
+			return true
+		}
+	}
+	return false
 }
 
 func goModulePreciseLocal(modules map[string]string, importPath string, candidates []*graph.Node, callerRepo, replacementDir string) goModuleMatch {
