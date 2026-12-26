@@ -224,7 +224,7 @@ func movedFieldForms() map[string]map[string]string {
 		maps.Copy(files, extra)
 		return files
 	}
-	return map[string]map[string]string{
+	forms := map[string]map[string]string{
 		"a field of the package": form(map[string]string{
 			"pkg/shapes/crate.go": "package shapes\n\ntype Crate struct{ Size int }\n\nfunc (c Crate) Holds(b *Box) int { return b.Size }\n\nfunc (c Crate) Room() int { return c.Size }\n",
 			"pkg/shapes/print.go": "package shapes\n\nimport \"fmt\"\n\nfunc Print(b *Box) { fmt.Println(b.Size) }\n",
@@ -237,6 +237,10 @@ func movedFieldForms() map[string]map[string]string {
 			"lib/shapes/box.go": "package shapes\n\ntype Box struct{ Size int }\n\nfunc Width(b *Box) int { return b.Size }\n",
 		}),
 	}
+	method := maps.Clone(forms["a field of the package"])
+	method["pkg/shapes/ring.go"] = "package shapes\n\ntype Ring struct{}\n\nfunc (r Ring) Size() int { return 0 }\n"
+	forms["a field and a method of the package"] = method
+	return forms
 }
 
 const (
@@ -269,13 +273,20 @@ func movedFieldSaves() map[string][]map[string]string {
 // in a later save than the one that took it away. Links of other uses of that
 // name stay.
 func TestFieldUsesFindATypeDeclaredInALaterSave(t *testing.T) {
-	uses := func(r *linkRepo, form string) []string {
+	uses := func(r *linkRepo, form, name string) []string {
 		return slices.DeleteFunc(r.edges(), func(e string) bool {
 			// Here the use in app stays open while the type is missing: its package
 			// has no field of that name, and no other type is called Box. A save that
 			// links an open use doesn't derive its accesses_field row, whichever file
 			// declares the field.
 			if form == "a field of the package" && strings.HasPrefix(e, "repo/app/app.go::Run -accesses_field-> ") {
+				return true
+			}
+			// Here the use in app is one row with the function value of its line while
+			// the type is missing, and the value's row stays. Only a save that reads the
+			// file again brings the use back.
+			if form == "a field and a method of the package" && name != "renamed, old name first" && name != "users saved in between" &&
+				strings.HasPrefix(e, "repo/app/app.go::Run -") && !strings.Contains(e, " -references-> ") {
 				return true
 			}
 			return !strings.Contains(e, ".Size @") || !slices.ContainsFunc([]string{"reads", "writes", "references", "accesses_field"}, func(kind string) bool {
@@ -310,7 +321,7 @@ func TestFieldUsesFindATypeDeclaredInALaterSave(t *testing.T) {
 							}
 						}
 					}
-					require.Equal(t, uses(newLinkRepo(t, r.files), form), uses(r, form))
+					require.Equal(t, uses(newLinkRepo(t, r.files), form, name), uses(r, form, name))
 					to := " repo/" + slices.Sorted(maps.Keys(saves[len(saves)-1]))[0] + "::Box.Size"
 					for _, use := range []string{"methods.go::Box.Area -reads->", "methods.go::Box.Grow -writes->", "use.go::Use -reads->"} {
 						r.requireEdge("repo/pkg/shapes/" + use + to)
@@ -424,11 +435,7 @@ func TestWorktreeFieldUsesFindATypeDeclaredInALaterSave(t *testing.T) {
 		}
 		return out
 	}
-	forms := movedFieldForms()
-	method := maps.Clone(forms["a field of the package"])
-	method["pkg/shapes/ring.go"] = "package shapes\n\ntype Ring struct{}\n\nfunc (r Ring) Size() int { return 0 }\n"
-	forms["a field and a method of the package"] = method
-	for form, files := range forms {
+	for form, files := range movedFieldForms() {
 		for _, name := range []string{"old file first", "users saved in between"} {
 			t.Run(form+"/"+name, func(t *testing.T) {
 				f, _, l := mcpChainFixture(t, files, false)
