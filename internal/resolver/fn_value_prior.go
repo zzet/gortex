@@ -576,6 +576,27 @@ func FnValueGateCounts() (reused, resolved int64) {
 	return fnValueReused.Load(), fnValueResolved.Load()
 }
 
+// ResolveFnValuesAgain gates the function values with the given names, by the function
+// that has them. One row can be both a read and a value's registration
+// (fnValuePromotedReads): when a save takes it for the read, the value has none.
+func ResolveFnValuesAgain(g graph.Store, names map[string]map[string]struct{}) int {
+	from := slices.Sorted(maps.Keys(names))
+	outByNode := g.GetOutEdgesByNodeIDs(from)
+	var candidates []*graph.Edge
+	for _, id := range from {
+		for _, edge := range outByNode[id] {
+			if edge == nil || edge.Kind != graph.EdgeReferences || edge.Meta["via"] != fnValueCandidateVia {
+				continue
+			}
+			name, _ := edge.Meta[metaFnValueName].(string)
+			if _, again := names[id][name]; again && !isFnValueNonTarget(name) {
+				candidates = append(candidates, edge)
+			}
+		}
+	}
+	return resolveFnValueCandidates(g, candidates, nil, newFnValueGoPackages(g, candidates))
+}
+
 // ResolveFnValueCallbacksForFiles gates the fn-value candidates recorded in
 // files, republishing from prior what the save cannot have moved. It is the
 // per-save pass for a save that re-parsed the files without moving anything
