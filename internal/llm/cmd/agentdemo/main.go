@@ -81,7 +81,7 @@ func main() {
 	question := flag.String("question", "who calls LoadConfig?", "question for the agent")
 	maxSteps := flag.Int("steps", 16, "max agent steps before giving up")
 	nCtx := flag.Int("ctx", 4096, "context size")
-	gpu := flag.Int("gpu", 999, "GPU layers to offload (Metal); 0 = CPU only")
+	gpu := flag.Int("gpu", llm.DefaultGPULayers, "GPU layers to offload (Metal); 0 = CPU only")
 	tmplName := flag.String("template", "chatml", "chat template: chatml | llama3")
 	backendName := flag.String("backend", "mock", "backend: mock | daemon")
 	gortexBin := flag.String("gortex-bin", "", "path to gortex binary (default: gortex on PATH)")
@@ -132,7 +132,7 @@ func main() {
 		Local: llm.LocalConfig{
 			Model:     *modelPath,
 			Ctx:       *nCtx,
-			GPULayers: *gpu,
+			GPULayers: gpu,
 			Template:  *tmplName,
 		},
 	}.ApplyDefaults()
