@@ -133,6 +133,61 @@ func TestGenerateSkill_CompressBraceBodies(t *testing.T) {
 	assert.True(t, hasCompressed)
 }
 
+// TestGenerateSkill_CompressPythonBodies is the regression for #3199:
+// `compress` is documented as eliding bodies for Go / TS / JS / Python,
+// but .py was not in the compressible extension list, so Python
+// reference files were written in full. Compression now runs through
+// the parser-based elider, which stubs the indented Python body.
+func TestGenerateSkill_CompressPythonBodies(t *testing.T) {
+	s := newGenerateSkillTestServer(t)
+	srcDir := t.TempDir()
+	pySrc := "CONFIG = {\n" +
+		"    \"retries\": 3,\n" +
+		"    \"timeout\": 30,\n" +
+		"}\n" +
+		"\n" +
+		"def run(n):\n" +
+		"    total = 0\n" +
+		"    for i in range(n):\n" +
+		"        total += i\n" +
+		"    return total\n"
+	require.NoError(t, os.WriteFile(filepath.Join(srcDir, "worker.py"), []byte(pySrc), 0o644))
+	outDir := t.TempDir()
+
+	out := callGenerateSkill(t, s, map[string]any{
+		"directory":  srcDir,
+		"output_dir": outDir,
+		"compress":   true,
+	})
+
+	body, err := os.ReadFile(filepath.Join(outDir, "references", "worker.py"))
+	require.NoError(t, err)
+	assert.Contains(t, string(body), "def run(n):", "signature kept")
+	assert.Contains(t, string(body), "lines elided", "run's body should be elided")
+	assert.NotContains(t, string(body), "total += i", "body statements dropped")
+	// A dict literal is data, not a body: the brace-balanced stripper
+	// would have collapsed CONFIG into a fake "elided" comment.
+	assert.Contains(t, string(body), `"retries": 3`, "dict literal survives")
+	assert.Contains(t, string(body), `"timeout": 30`, "dict literal survives")
+
+	compressed := map[string]bool{}
+	for _, r := range out["references"].([]any) {
+		m := r.(map[string]any)
+		compressed[m["rel_path"].(string)] = m["compressed"] == true
+	}
+	assert.True(t, compressed["worker.py"], "python reference must report compressed=true")
+
+	// compress=false must leave the Python file verbatim.
+	plainDir := t.TempDir()
+	callGenerateSkill(t, s, map[string]any{
+		"directory":  srcDir,
+		"output_dir": plainDir,
+	})
+	plain, err := os.ReadFile(filepath.Join(plainDir, "references", "worker.py"))
+	require.NoError(t, err)
+	assert.Equal(t, pySrc, string(plain), "uncompressed run writes the file verbatim")
+}
+
 func TestGenerateSkill_MaxReferencesCap(t *testing.T) {
 	s := newGenerateSkillTestServer(t)
 	srcDir := t.TempDir()
