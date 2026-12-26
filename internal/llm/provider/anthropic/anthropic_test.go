@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/llm"
@@ -200,5 +201,54 @@ func TestComplete_HollowResponseRetriesThenSucceeds(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Errorf("calls=%d want 2 (one hollow 200, then a retry)", calls)
+	}
+}
+
+// A reply cut at the token limit: the partial JSON of a structured request is
+// not an answer, an empty reply is not worth a retry, and partial prose is kept.
+func TestComplete_CutAtTokenLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		shape      llm.JSONShape
+		want       string // "" means a truncation error
+	}{
+		{"structured", `{"stop_reason":"max_tokens","content":[{"type":"tool_use","name":"respond","input":{"keep":["a"]}}]}`, llm.ShapeVerifyKeep, ""},
+		{"structured, context window full", `{"stop_reason":"model_context_window_exceeded","content":[{"type":"tool_use","name":"respond","input":{"keep":["a"]}}]}`, llm.ShapeVerifyKeep, ""},
+		{"empty", `{"stop_reason":"max_tokens","content":[]}`, llm.ShapeFreeform, ""},
+		{"prose", `{"stop_reason":"max_tokens","content":[{"type":"text","text":"Partial prose"}]}`, llm.ShapeFreeform, "Partial prose"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls++
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			t.Setenv("ANTHROPIC_API_KEY", "test-key")
+			p, err := New(llm.RemoteConfig{Model: "claude-x", BaseURL: srv.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+
+			resp, err := p.Complete(context.Background(), llm.CompletionRequest{
+				Messages:  []llm.Message{{Role: llm.RoleUser, Content: "Query: auth"}},
+				Shape:     tc.shape,
+				MaxTokens: 64,
+			})
+			if calls != 1 {
+				t.Errorf("calls=%d want 1", calls)
+			}
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "response truncated") {
+					t.Fatalf("want a truncation error, got text=%q err=%v", resp.Text, err)
+				}
+				return
+			}
+			if err != nil || resp.Text != tc.want {
+				t.Fatalf("text=%q err=%v want %q", resp.Text, err, tc.want)
+			}
+		})
 	}
 }
