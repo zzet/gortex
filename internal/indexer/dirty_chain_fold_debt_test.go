@@ -79,6 +79,9 @@ func TestChainFoldKeepsSemanticCompletenessAndDebt(t *testing.T) {
 	lasting := func(paths ...string) layer {
 		return layer{replaces: paths, state: store_sqlite.ProducerStateIncomplete, reason: "the build ran no type checker's stage"}
 	}
+	failed := func(paths ...string) layer {
+		return layer{replaces: paths, state: store_sqlite.ProducerStateIncomplete, reason: graphview.ReasonGoTypecheckFailed}
+	}
 	unchecked := func(paths ...string) layer {
 		return layer{replaces: paths, state: store_sqlite.ProducerStateIncomplete, reason: graphview.ReasonGoTypecheckNotRun}
 	}
@@ -138,6 +141,11 @@ func TestChainFoldKeepsSemanticCompletenessAndDebt(t *testing.T) {
 			state: graphview.StateComplete},
 		{name: "a new debt above a follow-up without a type checker", layers: []layer{deferred(a), unchecked(a), deferred(b)},
 			state: graphview.StateIncomplete, owed: []string{b}, folded: []string{a, b}},
+		{name: "a failed pass above an open debt", layers: []layer{deferred(a), failed(b)}, state: graphview.StateIncomplete,
+			owed: []string{a}, folded: []string{a, b}},
+		{name: "a failed pass above an open debt of the same file", layers: []layer{deferred(a), failed(a)}, state: graphview.StateIncomplete},
+		{name: "a failed pass below an open debt", layers: []layer{failed(b), deferred(a)}, state: graphview.StateIncomplete,
+			owed: []string{a}, folded: []string{a, b}},
 	} {
 		for name, copy := range map[string]chainCopier{"one-shot": c.copyChainAtOnce, "stepped": c.copyChainInline()} {
 			t.Run(tc.name+"/"+name, func(t *testing.T) {
@@ -340,17 +348,26 @@ func TestFollowupWithoutTypeCheckerStaysIncomplete(t *testing.T) {
 }
 
 // A follow-up over files without Go code has nothing to type-check: it
-// completes their debt.
+// completes their debt, although the repository and the layer below hold Go.
 func TestFollowupWithoutGoCodeIsComplete(t *testing.T) {
 	t.Setenv("GORTEX_ENRICHMENT_FOLLOWUP", "on")
 	f, c, _ := semanticChainFixtureProduct(t, kindParityTree())
 	c.followup.quiet = -1
 	c.followup.manual.Store(true)
 	coordinatorReconcile(t, c)
+	applyKindParityEdit(t, f.worktree, kindParityEdits()[0])
+	coordinatorReconcile(t, c)
+	require.Equal(t, followupLanded, c.runEnrichmentFollowup(t.Context()))
+	goLayer := f.route().DirtyGenerationID
+	require.Equal(t, graphview.StateComplete, readFold(t, f, c).view.State(graphview.CapSemantic))
+
 	applyKindParityEdit(t, f.worktree, kindParityEdit{write: map[string]string{"README.md": "# Title\n\nWords.\n"}})
 	coordinatorReconcile(t, c)
-	require.NotEmpty(t, readFold(t, f, c).owed[graphview.CapSemantic])
+	require.Equal(t, []string{builderRepoPrefix + "/README.md"}, readFold(t, f, c).owed[graphview.CapSemantic])
 	require.Equal(t, followupLanded, c.runEnrichmentFollowup(t.Context()))
+	require.True(t, carriesGo(f.store, builderRepoPrefix))
+	require.True(t, carriesGo(f.store.AtGeneration(goLayer), builderRepoPrefix))
+	require.False(t, carriesGo(f.store.AtGeneration(f.route().DirtyGenerationID), builderRepoPrefix))
 	done := readFold(t, f, c)
 	require.Empty(t, done.owed)
 	require.Equal(t, graphview.StateComplete, done.view.State(graphview.CapSemantic))

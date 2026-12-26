@@ -3969,6 +3969,9 @@ func enrichmentReason(out EnrichmentOutcome) string {
 
 // carriesGo reports whether the generation holds Go code, also where the
 // enrichment census leaves it out (too few symbols, generated or fixture files).
+// The count is the generation's own: Go files elsewhere in the repository don't
+// count, so a follow-up over a README alone, which leaves "go" out of Ran, owes
+// no type check.
 func carriesGo(handle *store_sqlite.Store, repoPrefix string) bool {
 	return slices.ContainsFunc(graph.ReadRepoLanguageFileCounts(handle, []string{repoPrefix}), func(row graph.RepoLanguageFileCount) bool {
 		return row.Language == "go" && row.Count > 0
