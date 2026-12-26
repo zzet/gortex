@@ -67,47 +67,57 @@ func codexBatchHook(t *testing.T, event map[string]any, mode CodexMode) string {
 }
 
 func TestCodexBatchAndNativeMutationFollowUp(t *testing.T) {
-	event, proof := codexBatchFixture(t)
-	event["tool_input"].(map[string]any)["commit_evidence"] = "v2"
-	codexBatchHook(t, event, CodexModeEnrich)
-	event["hook_event_name"] = "PostToolUse"
-	event["tool_response"] = map[string]any{"content": []any{}, "_meta": map[string]any{"gortex/commit_evidence": proof}}
-	codexBatchHook(t, event, CodexModeEnrich)
+	for _, which := range []string{"verified", "advisory"} {
+		t.Run(which, func(t *testing.T) {
+			event, proof := codexBatchFixture(t)
+			if which == "verified" {
+				event["tool_input"].(map[string]any)["commit_evidence"] = "v2"
+			}
+			codexBatchHook(t, event, CodexModeEnrich)
+			event["hook_event_name"] = "PostToolUse"
+			response := map[string]any{"content": []any{}}
+			if which == "verified" {
+				response["_meta"] = map[string]any{"gortex/commit_evidence": proof}
+			}
+			event["tool_response"] = response
+			codexBatchHook(t, event, CodexModeEnrich)
 
-	root := event["cwd"].(string)
-	delete(event, "tool_response")
-	event["hook_event_name"] = "PreToolUse"
-	event["tool_use_id"] = "single"
-	event["tool_input"] = map[string]any{
-		"operation": "file", "target": map[string]any{"file": filepath.Join(root, "single.go")},
-		"match": "old", "replacement": "new",
-	}
-	codexBatchHook(t, event, CodexModeEnrich)
-	event["tool_name"] = "apply_patch"
-	event["tool_use_id"] = "patch"
-	event["cwd"] = filepath.Join(root, "pkg")
-	event["tool_input"] = map[string]any{"command": "*** Begin Patch\n*** Update File: native.go\n@@\n-old\n+new\n*** End Patch\n"}
-	codexBatchHook(t, event, CodexModeEnrich)
+			root := event["cwd"].(string)
+			delete(event, "tool_response")
+			event["hook_event_name"] = "PreToolUse"
+			event["tool_use_id"] = "single"
+			event["tool_input"] = map[string]any{
+				"operation": "file", "target": map[string]any{"file": filepath.Join(root, "single.go")},
+				"match": "old", "replacement": "new",
+			}
+			codexBatchHook(t, event, CodexModeEnrich)
+			event["tool_name"] = "apply_patch"
+			event["tool_use_id"] = "patch"
+			event["cwd"] = filepath.Join(root, "pkg")
+			event["tool_input"] = map[string]any{"command": "*** Begin Patch\n*** Update File: native.go\n@@\n-old\n+new\n*** End Patch\n"}
+			codexBatchHook(t, event, CodexModeEnrich)
 
-	// Only the patch touched an indexed symbol. Missing it would silence the
-	// entire follow-up once a verified batch switches on session attribution.
-	changed := codexLocalizationPayload(t, map[string]any{
-		"repo_root": root, "changed_files": []string{"file.txt", "single.go", "pkg/native.go"},
-		"changed_symbols": []any{map[string]any{"id": "pkg/native.go::Patched"}},
-	})
-	srv := newFakeServer(map[string]string{
-		"detect_changes": string(changed), "get_test_targets": "pkg/native_test.go::TestPatched",
-		"check_guards": "no guard rule violations", "contracts": "matched: 0 pairs",
-	})
-	defer srv.Close()
-	event["hook_event_name"] = "PostToolUse"
-	event["tool_response"] = "Done!"
-	payload := codexLocalizationPayload(t, event)
-	out := captureStdout(t, func() { runCodex(payload, portFromURL(t, srv.URL)) })
-	for _, want := range []string{"mutation follow-up", "across 3 file(s)", "pkg/native.go::Patched", "TestPatched"} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("missing %q in mixed-session follow-up: %s", want, out)
-		}
+			// Only the patch touched an indexed symbol. Missing it would silence the
+			// entire follow-up whenever another edit switches on session attribution.
+			changed := codexLocalizationPayload(t, map[string]any{
+				"repo_root": root, "changed_files": []string{"file.txt", "single.go", "pkg/native.go"},
+				"changed_symbols": []any{map[string]any{"id": "pkg/native.go::Patched"}},
+			})
+			srv := newFakeServer(map[string]string{
+				"detect_changes": string(changed), "get_test_targets": "pkg/native_test.go::TestPatched",
+				"check_guards": "no guard rule violations", "contracts": "matched: 0 pairs",
+			})
+			defer srv.Close()
+			event["hook_event_name"] = "PostToolUse"
+			event["tool_response"] = "Done!"
+			payload := codexLocalizationPayload(t, event)
+			out := captureStdout(t, func() { runCodex(payload, portFromURL(t, srv.URL)) })
+			for _, want := range []string{"mutation follow-up", "across 3 file(s)", "pkg/native.go::Patched", "TestPatched"} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("missing %q in mixed-session follow-up: %s", want, out)
+				}
+			}
+		})
 	}
 }
 
@@ -225,6 +235,17 @@ func TestCodexBatchRewriteGuards(t *testing.T) {
 			}
 			if got := codexBatchHook(t, event, mode); got != "" {
 				t.Fatalf("unexpected automatic approval: %s", got)
+			}
+			st := loadSessionState("codex-session")
+			switch which {
+			case "preview", "status", "review", "remote", "foreign", "explicit":
+				if len(st.WrittenPaths) != 0 {
+					t.Fatalf("unexpected pre-execution path credit: %v", st.WrittenPaths)
+				}
+			default:
+				if len(st.WrittenPaths) != 1 || st.WrittenPaths[0] != filepath.Join(event["cwd"].(string), "file.txt") || len(st.VerifiedEdits) != 0 {
+					t.Fatalf("expected only an unverified path: %+v", st)
+				}
 			}
 		})
 	}

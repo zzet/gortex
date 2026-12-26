@@ -96,24 +96,25 @@ func (e *codexBatchEvent) fingerprint() string {
 	}
 	return batchDigest(data)
 }
+// runCodexBatchPreToolUse reports whether this call expects PostToolUse evidence.
 
-func runCodexBatchPreToolUse(e codexBatchEvent, mode CodexMode) {
+func runCodexBatchPreToolUse(e codexBatchEvent, mode CodexMode) bool {
 	version, explicit := batchArgument(e.ToolInput, "commit_evidence")
 	if explicit {
 		// An explicit choice requires no rewrite (and no permission decision).
 		if version != "v1" && version != "v2" {
-			return
+			return false
 		}
 	} else {
 		if mode != CodexModeRewrite || !isPermissivePermissionMode(e.PermissionMode) ||
 			!codexLocalBatchServer(e.CWD) || hookBatchHandshake(e.CWD).HookBatchEvidence != "v2" {
-			return
+			return false
 		}
 		e.ToolInput["commit_evidence"] = "v2"
 	}
 	digest := e.fingerprint()
 	if digest == "" {
-		return
+		return false
 	}
 	updateSessionState(e.SessionID, func(st *sessionState) bool {
 		if slices.Contains(st.CodexBatches, digest) {
@@ -134,6 +135,7 @@ func runCodexBatchPreToolUse(e codexBatchEvent, mode CodexMode) {
 			UpdatedInput:       e.ToolInput,
 		}})
 	}
+	return true
 }
 
 func observeCodexBatch(data []byte) {

@@ -192,8 +192,10 @@ func TestBatchEvidenceCanonicalParentsNotLeaf(t *testing.T) {
 			input.ToolInput["changes"].([]any)[0].(map[string]any)["path"] = f["path"]
 			st := recordFixture(t, input, proof)
 			if which == "parent" {
-				if len(st.VerifiedEdits) != 1 || st.VerifiedEdits[0].Path != real || !slices.Equal(st.WrittenPaths, []string{real}) {
-					t.Fatalf("alias did not resolve to the physical checkout: %+v", st)
+				changes := &changeSet{RepoRoot: link, ChangedFiles: []string{"file.txt"}}
+				attr := attributeChanges(sessionScope{SessionID: input.SessionID, CWD: link}, changes)
+				if len(st.VerifiedEdits) != 1 || st.VerifiedEdits[0].Path != f["path"] || !slices.Equal(attr.OwnedFiles, changes.ChangedFiles) {
+					t.Fatalf("server spelling lost in symlinked checkout: edits=%+v attribution=%+v", st.VerifiedEdits, attr)
 				}
 			} else if len(st.WrittenPaths) != 0 {
 				t.Fatalf("credited unsafe symlink: %+v", st)
@@ -236,12 +238,14 @@ func TestBatchEvidenceCreditsNewWritesAtCapacity(t *testing.T) {
 	saveSessionState(input.SessionID, full)
 	st := recordFixture(t, input, proof)
 	path := f["path"].(string)
-	if !st.WrittenPathsTruncated || len(st.WrittenPaths) > sessionWrittenPathsCap || !slices.Contains(st.WrittenPaths, path) ||
-		len(st.VerifiedEdits) > sessionWrittenPathsCap || len(st.VerifiedEdits) == 0 || st.VerifiedEdits[len(st.VerifiedEdits)-1].Path != path {
-		t.Fatalf("latest verified write not retained: %v", st.WrittenPaths)
+	if !st.WrittenPathsTruncated || !slices.Equal(st.WrittenPaths, full.WrittenPaths) {
+		t.Fatal("a new proof displaced an earlier write at the path cap")
 	}
-	if _, present := st.SubagentPaths[full.WrittenPaths[0]]; present {
-		t.Fatal("evicted path still credited to a subagent")
+	if main, sub := st.writersOf(full.WrittenPaths[0]); main || !sub {
+		t.Fatal("lost the original subagent credit")
+	}
+	if len(st.VerifiedEdits) > sessionWrittenPathsCap || len(st.VerifiedEdits) == 0 || st.VerifiedEdits[len(st.VerifiedEdits)-1].Path != path {
+		t.Fatal("expected the newest proof to survive history compaction")
 	}
 }
 
