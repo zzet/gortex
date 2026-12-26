@@ -134,29 +134,54 @@ func TestRustMountEvidenceCfgIfModuleKept(t *testing.T) {
 	require.Contains(t, mountEvidenceCalls(t, g, setup), "app/src/lib.rs::dial")
 }
 
-// Two pub-use globs in the library: a name only one of them provides
-// resolves through that glob; a name both provide is undecidable and
-// keeps its original edge instead of being detached.
+// Two pub-use globs in the library: a name only one provides resolves
+// through that glob. A name both provide is a genuine tie — the
+// generic pass abstains (no prior link), and the mount pass must not
+// guess one either. An explicit named re-export binding still wins.
 func TestRustMountEvidenceCompetingPubUse(t *testing.T) {
 	g := indexRustMounts(t, map[string]string{
+		"app/Cargo.toml": "[package]\nname = 'app'\nedition = '2021'\n",
+		"app/src/lib.rs": "mod a; mod b; pub use a::*; pub use b::*; pub use a::eval as chosen_eval;",
+		"app/src/a.rs":   "pub fn dial() {} pub fn eval() {}",
+		"app/src/b.rs":   "pub fn ping() {} pub fn eval() {}",
+		"app/tests/common/mod.rs": `use app::{dial, ping, eval, chosen_eval};
+pub fn setup() { dial(); ping(); eval(); }
+pub fn chosen() { chosen_eval(); }`,
+		"app/tests/profile.rs": "#[path = \"common/mod.rs\"] mod common;\n#[test] fn run() { common::setup(); }",
+	})
+	// Sole-provider names resolve; the tied name stays unchosen.
+	require.ElementsMatch(t, []string{"app/src/a.rs::dial", "app/src/b.rs::ping"},
+		mountEvidenceCalls(t, g, "app/tests/common/mod.rs::setup"))
+	// Explicit named binding over the same-name globs resolves.
+	require.Contains(t, mountEvidenceCalls(t, g, "app/tests/common/mod.rs::chosen"),
+		"app/src/a.rs::eval")
+}
+
+// Unknown must not lose an established edge: with a single glob the
+// fixture's eval link is real; adding the competing glob afterwards
+// makes lookup ambiguous, and the preexisting link is kept (not
+// detached, not retargeted to the other glob's eval).
+func TestRustMountEvidenceCompetingPubUseKeepsEstablishedEdge(t *testing.T) {
+	dir := t.TempDir()
+	const setup = "app/tests/common/mod.rs::setup"
+	idx := newRustMountIndexer(t, dir, map[string]string{
 		"app/Cargo.toml":          "[package]\nname = 'app'\nedition = '2021'\n",
-		"app/src/lib.rs":          "mod a; mod b; pub use a::*; pub use b::*;",
+		"app/src/lib.rs":          "mod a; mod b; pub use a::*;",
 		"app/src/a.rs":            "pub fn dial() {} pub fn eval() {}",
 		"app/src/b.rs":            "pub fn ping() {} pub fn eval() {}",
-		"app/tests/common/mod.rs": "use app::{dial, ping, eval};\npub fn setup() { dial(); ping(); eval(); }",
+		"app/tests/common/mod.rs": "use app::{dial, eval};\npub fn setup() { dial(); eval(); }",
 		"app/tests/profile.rs":    "#[path = \"common/mod.rs\"] mod common;\n#[test] fn run() { common::setup(); }",
 	})
-	calls := mountEvidenceCalls(t, g, "app/tests/common/mod.rs::setup")
-	require.Contains(t, calls, "app/src/a.rs::dial")
-	require.Contains(t, calls, "app/src/b.rs::ping")
-	// exactly one of the competing evals survives (the original edge)
-	evals := 0
-	for _, to := range calls {
-		if to == "app/src/a.rs::eval" || to == "app/src/b.rs::eval" {
-			evals++
-		}
-	}
-	require.Equal(t, 1, evals, "calls: %v", calls)
+	g := idx.graph
+	require.ElementsMatch(t, []string{"app/src/a.rs::dial", "app/src/a.rs::eval"},
+		mountEvidenceCalls(t, g, setup))
+
+	writeWorkspaceFile(t, dir, "app/src/lib.rs", "mod a; mod b; pub use a::*; pub use b::*;")
+	require.NoError(t, idx.IndexFile(filepath.Join(dir, "app/src/lib.rs")))
+	resolver.RunFrameworkSynthesizersScopedForFiles(g, nil, []string{"app/src/lib.rs"}, false)
+
+	require.ElementsMatch(t, []string{"app/src/a.rs::dial", "app/src/a.rs::eval"},
+		mountEvidenceCalls(t, g, setup))
 }
 
 // An impl block in a different file than the struct, and a trait impl
