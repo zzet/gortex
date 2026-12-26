@@ -84,6 +84,12 @@ func (r *Resolver) edgeShape(e *graph.Edge) string {
 	if self, _ := e.Meta["receiver_self"].(bool); self {
 		recv += "\x1fself"
 	}
+	if pyModClass, _ := e.Meta["py_module_class"].(bool); pyModClass {
+		recv += "\x1fpy_module_class"
+	}
+	if pyRelImp, _ := e.Meta["py_relative_import"].(bool); pyRelImp {
+		recv += "\x1fpy_relative_import"
+	}
 	return e.From + "\x1f" + string(e.Kind) + "\x1f" + recv + "\x1f" + name
 }
 

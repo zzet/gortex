@@ -291,3 +291,244 @@ func TestCovered(t *testing.T) { _ = Covered() }
 	assert.Equal(t, 1, resp.TotalUncovered)
 	assert.InDelta(t, 0.5, resp.CoverageRatio, 1e-9)
 }
+
+func TestGetUntestedSymbols_PythonConstructorCallsCoverInit(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"pkg/__init__.py": "",
+		"pkg/models.py": `class Direct:
+    def __init__(self, x=0):
+        self.x = x
+
+    def ping(self):
+        return self.x
+
+
+class Base:
+    def __init__(self, label=""):
+        self.label = label
+
+
+class Child(Base):
+    def describe(self):
+        return self.label
+
+
+class Uncalled:
+    def __init__(self):
+        self.ready = True
+`,
+		"pkg/tests/test_models.py": `from pkg.models import Child, Direct, Uncalled
+
+
+def annotate_only(x: Uncalled):
+    return x
+
+
+def test_constructors():
+    d = Direct(1)
+    assert d.ping() == 1
+    c = Child("ok")
+    assert c.describe() == "ok"
+`,
+	}
+	for name, body := range files {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, []byte(body), 0o644))
+	}
+
+	g := graph.New()
+	idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
+
+	resp := decodeUntested(t, callTool(t, srv, "get_untested_symbols", nil))
+	var flagged []string
+	for _, e := range resp.Untested {
+		flagged = append(flagged, e.ID)
+	}
+	assert.Equal(t, []string{"pkg/models.py::Uncalled.__init__"}, flagged,
+		"Direct.__init__ and inherited Base.__init__ must be covered by constructor calls, while type-annotated Uncalled.__init__ stays uncovered")
+}
+
+func TestGetUntestedSymbols_PythonBaseInitIncrementalReindex(t *testing.T) {
+	setup := func(t *testing.T) (string, string, string, *graph.Graph, *indexer.Indexer, *Server) {
+		t.Helper()
+		dir := t.TempDir()
+		basePath := filepath.Join(dir, "pkg", "base.py")
+		childPath := filepath.Join(dir, "pkg", "child.py")
+		files := map[string]string{
+			"pkg/__init__.py": "",
+			"pkg/base.py": `class Base:
+    def __init__(self, label=""):
+        self.label = label
+
+
+class LaterBase:
+    pass
+`,
+			"pkg/child.py": `from pkg.base import Base, LaterBase
+
+
+class Child(Base):
+    def describe(self):
+        return self.label
+
+
+class LaterChild(LaterBase):
+    def ping(self):
+        return 1
+`,
+			"pkg/tests/test_child.py": `from pkg.child import Child, LaterChild
+
+
+def test_subclasses():
+    c = Child("ok")
+    assert c.describe() == "ok"
+    lc = LaterChild()
+    assert lc.ping() == 1
+`,
+		}
+		for name, body := range files {
+			p := filepath.Join(dir, filepath.FromSlash(name))
+			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+			require.NoError(t, os.WriteFile(p, []byte(body), 0o644))
+		}
+
+		g := graph.New()
+		idx := indexer.New(g, testRegistry(), config.Default().Index, zap.NewNop())
+		_, err := idx.Index(dir)
+		require.NoError(t, err)
+		srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
+		return dir, basePath, childPath, g, idx, srv
+	}
+
+	callTargetsAtLine := func(g *graph.Graph, callerID string, line int) []string {
+		var targets []string
+		for _, e := range g.GetOutEdges(callerID) {
+			if e != nil && e.Kind == graph.EdgeCalls && e.Line == line {
+				targets = append(targets, e.To)
+			}
+		}
+		return targets
+	}
+
+	assertNoUnresolvedInit := func(t *testing.T, g *graph.Graph) {
+		t.Helper()
+		for e := range g.EdgesByKind(graph.EdgeCalls) {
+			if e != nil {
+				assert.NotEqual(t, "unresolved::__init__", e.To,
+					"stale unresolved::__init__ edge from %s:%d", e.From, e.Line)
+			}
+		}
+	}
+
+	const callerID = "pkg/tests/test_child.py::test_subclasses"
+
+	t.Run("modify_base_and_add_later_init", func(t *testing.T) {
+		dir, basePath, _, g, idx, srv := setup(t)
+
+		before := decodeUntested(t, callTool(t, srv, "get_untested_symbols", nil))
+		assert.Empty(t, before.Untested, "Base.__init__ should be covered via Child() on initial index")
+
+		// Modify Base.__init__ and add LaterBase.__init__ in pkg/base.py only, then
+		// run an incremental re-index of pkg/base.py.
+		updatedBase := `class Base:
+    def __init__(self, label="", tag="v2"):
+        self.label = label
+        self.tag = tag
+
+
+class LaterBase:
+    def __init__(self):
+        self.ready = True
+`
+		require.NoError(t, os.WriteFile(basePath, []byte(updatedBase), 0o644))
+		_, err := idx.IncrementalReindexPaths(dir, []string{basePath})
+		require.NoError(t, err)
+		require.NotNil(t, g.GetNode("pkg/base.py::Base.__init__"))
+		require.NotNil(t, g.GetNode("pkg/base.py::LaterBase.__init__"))
+
+		assert.ElementsMatch(t,
+			[]string{"pkg/child.py::Child", "pkg/base.py::Base.__init__"},
+			callTargetsAtLine(g, callerID, 5),
+			"line 5 Child() call must reach only Child and Base.__init__")
+		assert.ElementsMatch(t,
+			[]string{"pkg/child.py::LaterChild", "pkg/base.py::LaterBase.__init__"},
+			callTargetsAtLine(g, callerID, 7),
+			"line 7 LaterChild() call must reach only LaterChild and LaterBase.__init__")
+		assertNoUnresolvedInit(t, g)
+
+		after := decodeUntested(t, callTool(t, srv, "get_untested_symbols", nil))
+		var flagged []string
+		for _, e := range after.Untested {
+			flagged = append(flagged, e.ID)
+		}
+		assert.Empty(t, flagged,
+			"incremental re-index of pkg/base.py must preserve Base.__init__ coverage and synthesize LaterBase.__init__ coverage from unchanged subclass callers")
+	})
+
+	t.Run("remove_base_init", func(t *testing.T) {
+		dir, basePath, _, g, idx, _ := setup(t)
+
+		assert.ElementsMatch(t,
+			[]string{"pkg/child.py::Child", "pkg/base.py::Base.__init__"},
+			callTargetsAtLine(g, callerID, 5))
+
+		// Remove Base.__init__ from pkg/base.py and incrementally re-index.
+		removedBaseInit := `class Base:
+    pass
+
+
+class LaterBase:
+    pass
+`
+		require.NoError(t, os.WriteFile(basePath, []byte(removedBaseInit), 0o644))
+		_, err := idx.IncrementalReindexPaths(dir, []string{basePath})
+		require.NoError(t, err)
+		require.Nil(t, g.GetNode("pkg/base.py::Base.__init__"))
+
+		assert.ElementsMatch(t,
+			[]string{"pkg/child.py::Child"},
+			callTargetsAtLine(g, callerID, 5),
+			"removing Base.__init__ must leave Child() reaching no __init__")
+		assertNoUnresolvedInit(t, g)
+	})
+
+	t.Run("add_child_init", func(t *testing.T) {
+		dir, _, childPath, g, idx, _ := setup(t)
+
+		assert.ElementsMatch(t,
+			[]string{"pkg/child.py::Child", "pkg/base.py::Base.__init__"},
+			callTargetsAtLine(g, callerID, 5))
+
+		// Add Child.__init__ in pkg/child.py and incrementally re-index.
+		updatedChild := `from pkg.base import Base, LaterBase
+
+
+class Child(Base):
+    def __init__(self, label=""):
+        self.label = label
+
+    def describe(self):
+        return self.label
+
+
+class LaterChild(LaterBase):
+    def ping(self):
+        return 1
+`
+		require.NoError(t, os.WriteFile(childPath, []byte(updatedChild), 0o644))
+		_, err := idx.IncrementalReindexPaths(dir, []string{childPath})
+		require.NoError(t, err)
+		require.NotNil(t, g.GetNode("pkg/child.py::Child.__init__"))
+
+		assert.ElementsMatch(t,
+			[]string{"pkg/child.py::Child", "pkg/child.py::Child.__init__"},
+			callTargetsAtLine(g, callerID, 5),
+			"adding Child.__init__ must drop the old Base.__init__ edge and reach only Child and Child.__init__")
+		assertNoUnresolvedInit(t, g)
+	})
+}
