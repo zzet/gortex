@@ -228,22 +228,17 @@ type rustMethodResult struct {
 	state rustMethodState
 }
 
-type rustFileUses struct {
-	bindings []rustUseBinding
-}
-
-// typeMethod: the single concrete impl method for a type (split or
-// trait impl). MemberOf to the owner is exact; the name fallback
-// needs proof by exact module identity (implProof) — anything
-// plausible but unproven (trait defaults, unresolved re-exports)
-// is unknown, not absent.
+// A method that could belong to the owner but lacks an exact import
+// path is unknown, not evidence that an existing binding is wrong.
 func (idx *rustMountIndex) typeMethod(owner *graph.Node, step string, ownerModule *rustTestModule) (*graph.Node, rustMethodState) {
-	key := owner.ID + "\x00" + step
+	key := ownerModule.root.file + "\x00" + owner.ID + "\x00" + step
 	if idx.methodCache == nil {
 		idx.methodCache = make(map[string]rustMethodResult)
 	} else if result, ok := idx.methodCache[key]; ok {
 		return result.node, result.state
 	}
+	// A cyclic import can lead back through the same associated name.
+	idx.methodCache[key] = rustMethodResult{state: rustMethodUnknown}
 	var match *graph.Node
 	ambiguous := false
 	consider := func(method *graph.Node) {
@@ -270,19 +265,25 @@ func (idx *rustMountIndex) typeMethod(owner *graph.Node, step string, ownerModul
 		plausible := false
 		var traits map[string]bool
 		for _, n := range idx.g.FindNodesByNameInRepo(step, owner.RepoPrefix) {
-			if n == nil {
+			if n == nil || n.Kind != graph.KindMethod || n.Language != "rust" {
 				continue
 			}
 			receiver, _ := n.Meta["receiver"].(string)
 			if n.Meta["trait_decl"] == "true" {
-				// Default method: bind only on exact implements
-				// evidence for the declaring trait; otherwise this
-				// candidate is not the owner's at all (miss).
 				if traits == nil {
-					traits = idx.ownerTraits(owner, members)
+					traits = make(map[string]bool)
+					for _, e := range idx.g.GetOutEdges(owner.ID) {
+						if e.Kind == graph.EdgeImplements {
+							traits[e.To] = true
+						}
+					}
 				}
-				if traits[rustTraitBaseName(receiver)] {
+				// Only the trait's identity can establish a default. A
+				// name-only implements edge cannot disprove one either.
+				if traits[n.FilePath+"::"+receiver] {
 					consider(n)
+				} else if traits[graph.UnresolvedMarker+receiver] {
+					plausible = true
 				}
 				continue
 			}
@@ -293,18 +294,35 @@ func (idx *rustMountIndex) typeMethod(owner *graph.Node, step string, ownerModul
 				!strings.HasSuffix(receiver, "::"+owner.Name) {
 				continue
 			}
-			switch idx.implProof(n, owner, ownerModule) {
-			case proofRight:
+			if rustNodeSite(n) == rustNodeSite(owner) {
 				consider(n)
-			case proofUnproven:
-				plausible = true // could be the target: not proven absent
+				continue
+			}
+			// Resolve the impl's import with the normal module lookup. In
+			// particular a re-export need not end in the declaring file's name.
+			site := rustNodeSite(n)
+			binding, ok := idx.source(site).imports[owner.Name]
+			if !ok || binding.ambiguous {
+				plausible = true
+				continue
+			}
+			from := ownerModule.root
+			if strings.HasPrefix(binding.source, "super::") || strings.HasPrefix(binding.source, "self::") {
+				modules := idx.libraryModules(from, site)
+				if len(modules) != 1 {
+					plausible = true
+					continue
+				}
+				from = modules[0]
+			}
+			resolved, known := idx.lookup(from, from, binding.source, 0)
+			if !known {
+				plausible = true
+			} else if resolved != nil && resolved.ID == owner.ID {
+				consider(n)
 			}
 		}
-		if match == nil && plausible && !ambiguous {
-			result := rustMethodResult{state: rustMethodUnknown}
-			idx.methodCache[key] = result
-			return result.node, result.state
-		}
+		ambiguous = ambiguous || match == nil && plausible
 	}
 	result := rustMethodResult{state: rustMethodMiss}
 	switch {
@@ -315,151 +333,6 @@ func (idx *rustMountIndex) typeMethod(owner *graph.Node, step string, ownerModul
 	}
 	idx.methodCache[key] = result
 	return result.node, result.state
-}
-
-// rustTraitBaseName: bare trait name from an edge target in any form
-// (unresolved::Decide, unresolved::Decide.method, <file>::Decide).
-func rustTraitBaseName(s string) string {
-	s = strings.TrimPrefix(strings.TrimSpace(s), "unresolved::")
-	if i := strings.LastIndex(s, "::"); i >= 0 {
-		s = s[i+2:]
-	}
-	if i := strings.IndexAny(s, ".<"); i >= 0 {
-		s = s[:i]
-	}
-	return s
-}
-
-// ownerTraits: traits the owner implements — EdgeImplements out-edges
-// (parser emits unresolved::Trait; scoped seeds may type the target
-// node id) and traits of its MemberOf methods via Overrides edges.
-func (idx *rustMountIndex) ownerTraits(owner *graph.Node, members []*graph.Node) map[string]bool {
-	traits := make(map[string]bool)
-	for _, e := range idx.g.GetOutEdges(owner.ID) {
-		if e.Kind == graph.EdgeImplements {
-			if name := rustTraitBaseName(e.To); name != "" {
-				traits[name] = true
-			}
-		}
-	}
-	for _, m := range members {
-		if m == nil {
-			continue
-		}
-		for _, e := range idx.g.GetOutEdges(m.ID) {
-			if e.Kind == graph.EdgeOverrides {
-				if name := rustTraitBaseName(strings.TrimPrefix(e.To, "unresolved::")); name != "" {
-					traits[name] = true
-				}
-			}
-		}
-	}
-	return traits
-}
-
-func (idx *rustMountIndex) fileUsesOf(file string) rustFileUses {
-	if idx.fileUses == nil {
-		idx.fileUses = make(map[string]rustFileUses)
-	} else if uses, ok := idx.fileUses[file]; ok {
-		return uses
-	}
-	var uses rustFileUses
-	for _, e := range idx.g.GetOutEdges(file) {
-		if e.Kind != graph.EdgeImports || e.Meta["rust_use_non_root"] == true {
-			continue
-		}
-		raw, _ := e.Meta["rust_source_use_path"].(string)
-		uses.bindings = append(uses.bindings, parseRustUseBindings(raw)...)
-	}
-	idx.fileUses[file] = uses
-	return uses
-}
-
-type rustProof int
-
-const (
-	proofWrong rustProof = iota
-	proofUnproven
-	proofRight
-)
-
-// implProof: same declaring file, or a root import of the type whose
-// path resolves in the owner's module tree to the owner's exact
-// module site, following re-exports. Off-tree paths are unproven.
-func (idx *rustMountIndex) implProof(candidate, owner *graph.Node, ownerModule *rustTestModule) rustProof {
-	if candidate.FilePath == owner.FilePath {
-		return proofRight
-	}
-	if ownerModule == nil {
-		return proofUnproven
-	}
-	verdict, seen := proofWrong, false
-	for _, b := range idx.fileUsesOf(candidate.FilePath).bindings {
-		if b.local != owner.Name {
-			continue
-		}
-		seen = true
-		if v := idx.resolveSource(ownerModule.root, b.source, owner, 4); v > verdict {
-			verdict = v
-		}
-	}
-	if !seen {
-		return proofUnproven
-	}
-	return verdict
-}
-
-func (idx *rustMountIndex) resolveSource(from *rustTestModule, source string, owner *graph.Node, depth int) rustProof {
-	segs := strings.Split(source, "::")
-	if segs[len(segs)-1] != owner.Name {
-		return proofWrong
-	}
-	rest := segs[:len(segs)-1]
-	supers := 0
-heads:
-	for len(rest) > 0 {
-		switch rest[0] {
-		case "crate":
-			return idx.resolveModule(from.root, rest[1:], owner, depth)
-		case "self":
-			return idx.resolveModule(from, rest[1:], owner, depth)
-		case "super":
-			supers++
-			rest = rest[1:]
-		default:
-			break heads
-		}
-	}
-	base := from
-	for i := 0; i < supers && base.parent != nil; i++ {
-		base = base.parent
-	}
-	return idx.resolveModule(base, rest, owner, depth)
-}
-
-func (idx *rustMountIndex) resolveModule(mod *rustTestModule, segs []string, owner *graph.Node, depth int) rustProof {
-	if mod == nil || depth < 0 {
-		return proofUnproven
-	}
-	if mod.lazyDir != "" {
-		idx.expand(mod, mod.lazyDir, true)
-		mod.lazyDir = ""
-	}
-	if len(segs) > 0 {
-		child, ok := mod.children[segs[0]]
-		if !ok {
-			return proofUnproven
-		}
-		return idx.resolveModule(child, segs[1:], owner, depth)
-	}
-	if mod.rustMountSite == rustNodeSite(owner) {
-		return proofRight
-	}
-	binding, ok := idx.source(mod.rustMountSite).imports[owner.Name]
-	if !ok || binding.ambiguous {
-		return proofWrong // in-tree module neither defines nor re-exports it
-	}
-	return idx.resolveSource(mod, binding.source, owner, depth-1)
 }
 
 func (m *rustTestModule) visible(caller *rustTestModule, item *graph.Node) bool {

@@ -14,7 +14,7 @@ import (
 func TestRustMountReplaceAssignsSparesInSortedTargetOrder(t *testing.T) {
 	mk := func(marker string) *graph.Edge {
 		return &graph.Edge{
-			From: "app/tests/f.rs::run", To: "unresolved::mark",
+			From: "app/tests/f.rs::run", To: "old/" + marker + ".rs::mark",
 			Kind: graph.EdgeCalls, FilePath: "app/tests/f.rs", Line: 3,
 			Meta: map[string]any{"marker": marker},
 		}
@@ -33,10 +33,7 @@ func TestRustMountReplaceAssignsSparesInSortedTargetOrder(t *testing.T) {
 		require.Equal(t, "a/target.rs::mark", a.To, "first spare takes the smallest target (run %d)", i)
 		require.Equal(t, "m/target.rs::mark", b.To, "run %d", i)
 		require.Equal(t, "z/target.rs::mark", delta.add[0].To, "run %d", i)
-		// The copy is taken from group[0] after both spares were picked:
-		// spare removal shifts the shared backing array, leaving the
-		// last spare ("b") at group[0]. That aliasing is the existing
-		// allocation semantics; sorted target order makes it stable.
-		require.Equal(t, "b", delta.add[0].Meta["marker"], "copy comes from group[0] after spare picks (run %d)", i)
+		require.Equal(t, "a", a.Meta["marker"])
+		require.Equal(t, "b", b.Meta["marker"])
 	}
 }

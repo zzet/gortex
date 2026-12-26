@@ -26,10 +26,7 @@ type rustTestModule struct {
 	// test (built without cfg(test)); read via m.root.
 	libraryContext bool
 	lazyDir        string // library subtrees are opened only along a lookup path
-	// pathJump memoises whether this subtree contains a #[path]
-	// declaration (subtreeHasPathJump); checked is its guard.
-	pathJump        bool
-	pathJumpChecked bool
+	dir            string // original module directory, retained after expansion
 }
 
 type rustMountIndex struct {
@@ -51,7 +48,7 @@ type rustMountIndex struct {
 	packageDirs  map[string]bool              // package dirs whose root set was fully computed
 	packageRoots map[string]int               // processed package dir -> live root count
 	methodCache  map[string]rustMethodResult  // owner ID + step -> impl method verdict
-	fileUses     map[string]rustFileUses      // file -> its root use bindings/globs
+	pathSources  map[string]bool              // files containing #[path] and their ancestor directories
 }
 
 // cfgExcluded reports whether a module decl is compiled out in this
@@ -159,6 +156,7 @@ func indexRustTestMounts(g graph.Store, files rustMountFiles) *rustMountIndex {
 	repos := make(map[string]bool)
 	for n := range g.NodesByKind(graph.KindPackage) {
 		if n.Meta["rust_module_path"] != nil {
+			idx.notePathSource(n.FilePath)
 			repos[n.RepoPrefix] = true
 		}
 		idx.declare(n)
@@ -288,6 +286,7 @@ func (idx *rustMountIndex) loadScoped(scope frameworkExecutionScope, sites map[s
 			if e.Kind != graph.EdgeAnnotated {
 				continue
 			}
+			idx.notePathSource(e.FilePath)
 			if hint, _ := e.Meta["rust_path_hint"].(string); hint != "" {
 				target := path.Join(path.Dir(e.FilePath), hint)
 				parents[target] = append(parents[target], e.FilePath)
@@ -468,7 +467,7 @@ func (idx *rustMountIndex) expand(m *rustTestModule, dir string, lazy bool) {
 			m.children = make(map[string]*rustTestModule)
 		}
 		if lazy {
-			m.children[name] = &rustTestModule{rustMountSite: child, parent: m, root: m.root, lazyDir: childDir}
+			m.children[name] = &rustTestModule{rustMountSite: child, parent: m, root: m.root, lazyDir: childDir, dir: childDir}
 		} else {
 			m.children[name] = idx.module(child, childDir, m)
 		}
@@ -555,14 +554,10 @@ func (idx *rustMountIndex) libraryModules(lib *rustTestModule, site rustMountSit
 		}
 		for _, name := range slices.Sorted(maps.Keys(m.children)) {
 			child := m.children[name]
-			// Filesystem hierarchy alone must not prune: a #[path]
-			// declaration can jump to a file outside the child's
-			// directory tree (e.g. a sibling), so a subtree holding
-			// any #[path] declaration is always descended into.
-			if child.file == m.file || child.file == site.file ||
-				strings.HasPrefix(site.file, child.lazyDir+"/") ||
-				(child.lazyDir != "" && strings.HasPrefix(site.file, strings.TrimSuffix(child.lazyDir, ".rs")+"/")) ||
-				idx.subtreeHasPathJump(child) {
+			// A path attribute can jump sideways, outside the ordinary
+			// module hierarchy. Visit its ancestors, not the whole library.
+			if child.file == m.file || child.file == site.file || strings.HasPrefix(site.file, child.dir+"/") ||
+				idx.pathSources[child.file] || idx.pathSources[child.dir] {
 				stack = append(stack, child)
 			}
 		}
@@ -570,33 +565,13 @@ func (idx *rustMountIndex) libraryModules(lib *rustTestModule, site rustMountSit
 	return found
 }
 
-// subtreeHasPathJump reports whether m's subtree contains a #[path]
-// declaration, expanding lazy modules along the way. Memoised on the
-// module (objects persist for one index build), so later walks prune
-// by proven jump reachability rather than by filesystem hierarchy or
-// by whether an earlier walk happened to expand the node.
-func (idx *rustMountIndex) subtreeHasPathJump(m *rustTestModule) bool {
-	if m.pathJumpChecked {
-		return m.pathJump
+func (idx *rustMountIndex) notePathSource(file string) {
+	if idx.pathSources == nil {
+		idx.pathSources = make(map[string]bool)
 	}
-	m.pathJumpChecked = true // pre-set: a cycle would read as no jump
-	if m.lazyDir != "" {
-		idx.expand(m, m.lazyDir, true)
-		m.lazyDir = ""
+	for ; !idx.pathSources[file]; file = path.Dir(file) {
+		idx.pathSources[file] = true
 	}
-	for _, decl := range idx.decls[m.rustMountSite] {
-		if decl != nil && decl.Meta["rust_module_path"] != nil {
-			m.pathJump = true
-			return true
-		}
-	}
-	for _, child := range m.children {
-		if idx.subtreeHasPathJump(child) {
-			m.pathJump = true
-			return true
-		}
-	}
-	return false
 }
 
 // hasActivePackageAncestor: the nearest processed package containing
