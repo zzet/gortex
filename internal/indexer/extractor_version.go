@@ -50,6 +50,7 @@ var extractorVersions = map[string]int{
 	"cpp":        8,  // bare calls in a method are marked, and classes and structs record all their bases (was: method declarations no longer count as function-pointer fields, and function-pointer receivers take their type from the enclosing function (was: functions in a struct body and member templates are methods of their type; Unreal reflection/export macros and delegates, multi-base export heads, a definition replaces its forward declaration; explicit C++ dispatch for .C and .H))
 	"thrift":     2,  // fallback namespace selection orders scopes instead of depending on map iteration
 	"elixir":     2,  // Phoenix plug and HEEx component edges are emitted in a stable order
+	"haskell":    2,  // two instances of one class in a file each keep their own node (was: unversioned, the implicit baseline 1)
 	"imba":       1,  // initial Tree-sitter extractor
 	"ruby":       3,  // HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order)
 	"swift":      4,  // dotted generic calls with value arguments emit call edges (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls)
@@ -114,6 +115,8 @@ var extractorRestateVersions = map[string]int{
 // extractor that owns them.
 var extractorSaltExtLang = map[string]string{
 	".go":     "go",
+	".hs":     "haskell",
+	".lhs":    "haskell",
 	".py":     "python",
 	".pyi":    "python",
 	".js":     "javascript",
