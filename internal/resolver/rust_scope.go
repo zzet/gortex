@@ -1,7 +1,6 @@
 package resolver
 
 import (
-	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -366,8 +365,12 @@ type rustScopeIndex struct {
 	localModules map[rustCrateModule]struct{}
 	// declTried records owner names already census- or exact-read
 	// for declarations (see ownerDecls).
-	declTried map[rustOwnerKey]bool
-	manifests map[string]map[string]*graph.Node
+	declTried    map[rustOwnerKey]bool
+	manifestLibs map[string]map[string]string // repository -> library -> manifest
+	// exportBySource indexes module exports by (repo, crate, name,
+	// normalized source) so exportingModule is one lookup, built
+	// once after moduleExports is final.
+	exportBySource map[rustExportSourceKey]rustExportSource
 
 	lastOrigin     string
 	lastConfidence float64
@@ -1038,7 +1041,6 @@ func (idx *rustScopeIndex) indexGlobTypes(g graph.Store) {
 
 	// Do not treat an unqualified local module, alias or Cargo library as
 	// external just because the generic resolver left its glob unresolved.
-	checkLibraries := make(map[string]bool)
 	for head, scopes := range aliases.bareGlobs {
 		for _, scope := range scopes {
 			if use, ok := aliases.globs[scope]; !ok || use.ambiguous {
@@ -1048,40 +1050,8 @@ func (idx *rustScopeIndex) indexGlobTypes(g graph.Store) {
 			_, root := aliases.rootUses[rustAliasKey{scope.repo, scope.file, head}]
 			if named || root || localHeads[rustExportAliasKey{scope.repo, rustAliasCrate(scope.file), head}] {
 				delete(aliases.globs, scope)
-			} else {
-				checkLibraries[scope.repo] = true
-			}
-		}
-	}
-	for repo := range checkLibraries {
-		aliases.rejectLibraryGlobs(g, repo)
-	}
-}
-
-// A changed-file projection omits sibling manifests. Synthetic file nodes
-// are named Cargo.toml, but the TOML extractor names files by path. Its
-// table names give us exact lookups for those files too. Only the manifest
-// metadata can establish the library name, not a directory or a table.
-func (idx *rustTypeAliasIndex) rejectLibraryGlobs(g graph.Store, repo string) {
-	var manifests []string
-	for _, key := range []string{"Cargo.toml", "[package]", "[lib]", "package.name", "lib.name"} {
-		for _, n := range g.FindNodesByNameInRepo(key, repo) {
-			if n.RepoPrefix == repo && n.Language == "toml" &&
-				(n.FilePath == "Cargo.toml" || strings.HasSuffix(n.FilePath, "/Cargo.toml")) {
-				manifests = append(manifests, n.FilePath)
-			}
-		}
-	}
-	for ids := range slices.Chunk(manifests, resolvePendingPageRows) {
-		for _, file := range g.GetNodesByIDs(ids) {
-			if file.RepoPrefix != repo || file.Kind != graph.KindFile {
-				continue
-			}
-			name, _ := file.Meta["cargo_library_name"].(string)
-			for _, scope := range idx.bareGlobs[name] {
-				if scope.repo == repo {
-					delete(idx.globs, scope)
-				}
+			} else if _, library := idx.manifestLibraryIndex(scope.repo)[rustOwnerLibraryName(head)]; library {
+				delete(aliases.globs, scope)
 			}
 		}
 	}

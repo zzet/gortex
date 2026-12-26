@@ -416,16 +416,86 @@ pub fn probe<M: Matcher>(m: &M) -> u8 { m.non_matching_bytes() }
 
 func requireNoEdgeTo(t *testing.T, g graph.Store, from, to, message string) {
 	t.Helper()
+	// Every call edge is checked, not just up to the first open one,
+	// so a wrong target listed after an unresolved call still fails.
 	for _, edge := range g.GetOutEdges(from) {
 		if edge.Kind != graph.EdgeCalls {
 			continue
 		}
 		require.NotEqual(t, to, edge.To, "%s (from=%s)", message, from)
-		if strings.HasPrefix(edge.To, "unresolved::") {
-			return
-		}
 	}
-	// A call that resolved somewhere else entirely is also a failure
-	// to stay unresolved only when this helper is used for negatives;
-	// positives are covered by requireEdge.
+}
+
+// Competing globs exporting the same relative spelling must not
+// choose a module by the iteration order of its export table.
+func TestRustOwnerCompetingModuleAliases(t *testing.T) {
+	moved := `
+pub mod moved {
+    pub struct Arg;
+    impl Arg {
+        pub fn new() -> Self { Arg }
+    }
+}
+pub use moved::Arg;
+`
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		want  bool
+	}{
+		{"unique exporting module", map[string]string{
+			"demo/src/lib.rs":    "mod m1;\nmod caller;\n",
+			"demo/src/m1.rs":     moved,
+			"demo/src/caller.rs": "use crate::m1::Arg;\npub fn probe() { Arg::new(); }\n",
+		}, true},
+		{"competing exporting modules", map[string]string{
+			"demo/src/lib.rs":    "mod m1;\nmod m2;\nmod caller;\n",
+			"demo/src/m1.rs":     moved,
+			"demo/src/m2.rs":     moved,
+			"demo/src/caller.rs": "use crate::m1::*;\nuse crate::m2::*;\npub fn probe() { Arg::new(); }\n",
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, _, _ := extractRustFixture(t, tc.files)
+			ResolveRustScopeCalls(g)
+			probe := requireRustNode(t, g, "probe", "demo/src/caller.rs", graph.KindFunction)
+			newM1 := requireRustNode(t, g, "new", "demo/src/m1.rs", graph.KindMethod)
+			if tc.want {
+				requireEdge(t, g, probe.ID, newM1.ID, graph.EdgeCalls, "unique exporting module must resolve the collapsed path")
+			} else {
+				requireEdge(t, g, probe.ID, "unresolved::new", graph.EdgeCalls, "both imports compete")
+				requireNoEdgeTo(t, g, probe.ID, newM1.ID, "competing exporting modules must not guess m1")
+				newM2 := requireRustNode(t, g, "new", "demo/src/m2.rs", graph.KindMethod)
+				requireNoEdgeTo(t, g, probe.ID, newM2.ID, "competing exporting modules must not guess m2")
+			}
+		})
+	}
+}
+
+// A library known only through workspace membership still competes with super::*.
+func TestRustOwnerMembershipSiblingGlob(t *testing.T) {
+	const root = "demo/src/lib.rs"
+	g := buildRustGraph(t, map[string]string{
+		root: `
+struct Book;
+impl Book {
+    fn new() -> Self { Book }
+    fn check(&self) {}
+}
+mod competing_member {
+    use super::*;
+    use sibling::*;
+    fn member_conflict() { let b = Book::new(); b.check(); }
+}
+`,
+		"storage/src/lib.rs": rustDispatchPublicBook,
+	})
+	g.AddNode(frameworkTestNode("", "storage/Cargo.toml", "storage/Cargo.toml", graph.KindFile,
+		"Cargo.toml", "toml", map[string]any{"cargo_member_library": "sibling"}))
+	New(g).ResolveAll()
+	NewCrossRepo(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	require.ElementsMatch(t,
+		[]string{"unresolved::new", "unresolved::*.check"},
+		callTargetsFromRust(g, root+"::member_conflict"))
 }

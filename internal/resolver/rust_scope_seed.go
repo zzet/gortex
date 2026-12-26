@@ -69,7 +69,7 @@ func (s *rustScopeSeedNames) addPath(raw string) {
 	s.add(rustUseBindingName(rustTraitPathHead(rustBaseTypeName(raw))))
 }
 
-// call adds the names resolve, resolveStaticReceiverChain and
+// call adds the names resolve, resolveReceiverChain and
 // borrowedFieldTraitMethod look one open call up by.
 func (s *rustScopeSeedNames) call(e *graph.Edge) {
 	s.add(selectorCallName(e.To))

@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -144,49 +145,34 @@ func (idx *rustScopeIndex) libraryCrate(repo, name string) (string, bool) {
 	} else if crate, seen := idx.crateByLibrary[key]; seen {
 		return crate, crate != ""
 	}
-	crate := ""
-	for file, n := range idx.repoManifests(repo) {
-		if n == nil || n.Kind != graph.KindFile || n.RepoPrefix != repo {
-			continue
-		}
-		lib, _ := n.Meta["cargo_library_name"].(string)
-		if lib == "" {
-			// Workspace membership may have supplied the file node.
-			lib, _ = n.Meta["cargo_member_library"].(string)
-		}
-		if rustOwnerLibraryName(lib) != name {
-			continue
-		}
-		dir := path.Dir(file)
-		if dir == "." {
-			dir = ""
-		}
-		found := idx.libraryRootCrate(repo, dir)
-		if found == "" {
-			continue
-		}
-		if crate != "" && crate != found {
-			crate = "" // ambiguous library name: fail closed
-			break
-		}
-		crate = found
+	manifest, ok := idx.manifestLibraryIndex(repo)[name]
+	if !ok || manifest == "" {
+		idx.crateByLibrary[key] = ""
+		return "", false
 	}
+	dir := path.Dir(manifest)
+	if dir == "." {
+		dir = ""
+	}
+	crate := idx.libraryRootCrate(repo, dir)
 	idx.crateByLibrary[key] = crate
 	return crate, crate != ""
 }
 
-// Read manifest metadata once per repository, not once per external name.
-func (idx *rustScopeIndex) repoManifests(repo string) map[string]*graph.Node {
-	if nodes, ok := idx.manifests[repo]; ok {
-		return nodes
+// Load Cargo names once per repository, on demand. A duplicate name
+// still competes with a glob, but cannot select a unique library.
+func (idx *rustScopeIndex) manifestLibraryIndex(repo string) map[string]string {
+	if index, ok := idx.manifestLibs[repo]; ok {
+		return index
 	}
-	if idx.manifests == nil {
-		idx.manifests = make(map[string]map[string]*graph.Node)
+	if idx.manifestLibs == nil {
+		idx.manifestLibs = make(map[string]map[string]string)
 	}
+	g := idx.store
 	var manifests []string
 	seen := make(map[string]struct{})
 	for _, key := range []string{"Cargo.toml", "[package]", "[lib]", "package.name", "lib.name"} {
-		for _, n := range idx.store.FindNodesByNameInRepo(key, repo) {
+		for _, n := range g.FindNodesByNameInRepo(key, repo) {
 			if n == nil || n.Language != "toml" {
 				continue
 			}
@@ -201,8 +187,30 @@ func (idx *rustScopeIndex) repoManifests(repo string) map[string]*graph.Node {
 			manifests = append(manifests, file)
 		}
 	}
-	idx.manifests[repo] = idx.store.GetNodesByIDs(manifests)
-	return idx.manifests[repo]
+	index := make(map[string]string)
+	for ids := range slices.Chunk(manifests, resolvePendingPageRows) {
+		for _, file := range g.GetNodesByIDs(ids) {
+			if file.RepoPrefix != repo || file.Kind != graph.KindFile {
+				continue
+			}
+			lib, _ := file.Meta["cargo_library_name"].(string)
+			if lib == "" {
+				lib, _ = file.Meta["cargo_member_library"].(string)
+			}
+			lib = rustOwnerLibraryName(lib)
+			if lib == "" {
+				continue
+			}
+			path := strings.ReplaceAll(file.FilePath, "\\", "/")
+			if current, ok := index[lib]; ok && current != path {
+				index[lib] = ""
+				continue
+			}
+			index[lib] = path
+		}
+	}
+	idx.manifestLibs[repo] = index
+	return index
 }
 
 // libraryRootCrate returns the crate identity for the package rooted
@@ -336,30 +344,50 @@ func (idx *rustScopeIndex) buildRustOwnerPathIndexes(g graph.Store) {
 			}
 		}
 	}
+	// Index exports by (repo, crate, name, normalized source) once
+	// the table is final, so exportingModule is a single lookup
+	// instead of a table scan per call. Ambiguous and extern
+	// entries never enter the index.
+	idx.exportBySource = make(map[rustExportSourceKey]rustExportSource, len(idx.moduleExports))
+	for key, exp := range idx.moduleExports {
+		if exp.ambiguous || exp.extern {
+			continue
+		}
+		k := rustExportSourceKey{repo: key.repo, crate: key.crate, name: key.name, source: normalizeRustUsePath(exp.source)}
+		if current, ok := idx.exportBySource[k]; ok {
+			if current.ambiguous || current.module != key.module {
+				idx.exportBySource[k] = rustExportSource{ambiguous: true}
+			}
+			continue
+		}
+		idx.exportBySource[k] = rustExportSource{module: key.module}
+	}
+}
+
+type rustExportSourceKey struct {
+	repo, crate, name, source string
+}
+
+type rustExportSource struct {
+	module    string
+	ambiguous bool
 }
 
 // exportingModule finds the unique module whose re-export of owner
-// has exactly this source spelling. ownerPath collapses alias chains
-// to their final source (e.g. `moved::Arg` from arg.rs's re-export),
-// losing the exporting module; this recovers it so the relative
-// source can be resolved against the right module.
+// has exactly this source spelling, in one index lookup. ownerPath
+// collapses alias chains to their final source (e.g. `moved::Arg`
+// from arg.rs's re-export), losing the exporting module; this
+// recovers it so the relative source can be resolved against the
+// right module. Two modules exporting the same spelling are marked
+// ambiguous at build time and fail closed; duplicate entries for
+// the same module are idempotent, and the empty root module is a
+// valid hit.
 func (idx *rustScopeIndex) exportingModule(repo, crate, path, owner string) (string, bool) {
-	want := normalizeRustUsePath(path)
-	base := ""
-	found := false
-	for key, exp := range idx.moduleExports {
-		if key.repo != repo || key.crate != crate || key.name != owner || exp.ambiguous || exp.extern {
-			continue
-		}
-		if normalizeRustUsePath(exp.source) != want {
-			continue
-		}
-		if found && base != key.module {
-			return "", false
-		}
-		base, found = key.module, true
+	hit, ok := idx.exportBySource[rustExportSourceKey{repo: repo, crate: crate, name: owner, source: normalizeRustUsePath(path)}]
+	if !ok || hit.ambiguous {
+		return "", false
 	}
-	return base, found
+	return hit.module, true
 }
 
 func rustParentModule(module string) string {
