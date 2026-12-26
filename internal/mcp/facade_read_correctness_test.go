@@ -281,17 +281,19 @@ func TestParseBatchSymbolIDsKeepsArrayElementsAtomic(t *testing.T) {
 	want := []string{
 		"crates/searcher/src/searcher/glue.rs::MultiLine<'s, M, S>.run",
 		"crates/printer/src/util.rs::Replacer<M>.replace_all",
+		"src/a,b.cpp::Foo::operator<",
 	}
 	for name, raw := range map[string]any{
-		"json array":       []any{want[0], want[1]},
+		"json array":       []any{want[0], want[1], want[2]},
 		"typed array":      append([]string(nil), want...),
-		"facade transport": `["crates/searcher/src/searcher/glue.rs::MultiLine<'s, M, S>.run","crates/printer/src/util.rs::Replacer<M>.replace_all"]`,
+		"facade transport": `["crates/searcher/src/searcher/glue.rs::MultiLine<'s, M, S>.run","crates/printer/src/util.rs::Replacer<M>.replace_all","src/a,b.cpp::Foo::operator<"]`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, ok := parseBatchSymbolIDs(raw)
 			if !ok || !reflect.DeepEqual(got, want) {
 				t.Fatalf("parseBatchSymbolIDs(%T) = (%#v, %v), want (%#v, true)", raw, got, ok, want)
 			}
+			require.Equal(t, want, splitSymbolIDField(raw))
 		})
 	}
 }
@@ -400,6 +402,7 @@ func TestRustOutlineSymbolSelectors(t *testing.T) {
 func TestRustSymbolSelectorLists(t *testing.T) {
 	const first = "src/lib.rs::Table<'a, Result<K, V>, fn(K, V) -> V, [u8; 2]>.get"
 	const second = "src/other.rs::Pair<(A, B), C>.set"
+	const projected = "src/lib.rs::Wrap<<T as Trait<K, V>>::Item, U>.get"
 	for _, tc := range []struct {
 		raw  string
 		want []string
@@ -409,6 +412,10 @@ func TestRustSymbolSelectorLists(t *testing.T) {
 		{"f(A,B),g[K,V],h{a,b}", []string{"f(A,B)", "g[K,V]", "h{a,b}"}},
 		{"first, second", []string{"first", "second"}},
 		{"operator<,next", []string{"operator<", "next"}},
+		{"Foo::operator<,Foo::operator>", []string{"Foo::operator<", "Foo::operator>"}},
+		{"Foo.< , Foo.>", []string{"Foo.<", "Foo.>"}},
+		{"Foo.<=,Foo.<=>,Foo.>", []string{"Foo.<=", "Foo.<=>", "Foo.>"}},
+		{"Foo::operator<<," + projected + ",Foo::operator>>", []string{"Foo::operator<<", projected, "Foo::operator>>"}},
 	} {
 		got, ok := parseBatchSymbolIDs(tc.raw)
 		require.True(t, ok)

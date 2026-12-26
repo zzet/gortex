@@ -3,6 +3,7 @@ package mcp
 import (
 	"encoding/json"
 	"strings"
+	"unicode"
 )
 
 // splitSymbolIDList handles legacy CLI and MCP shorthand. Only top-level
@@ -25,11 +26,19 @@ func splitSymbolIDList(s string) []string {
 		case '{':
 			closers = append(closers, '}')
 		case '<':
-			// Other groups already shield commas, including in const
-			// expressions where < and > may be operators.
-			if len(closers) == 0 || closers[len(closers)-1] == '>' {
-				closers = append(closers, '>')
+			if len(closers) == 0 {
+				// Operator names can end in <, <<, <= or <=>. Look past a
+				// second < since Wrap<<T as Trait>::Item, U> is a generic.
+				tail := strings.TrimLeftFunc(strings.TrimPrefix(s[i+1:], "<"), unicode.IsSpace)
+				if tail == "" || tail[0] == ',' || tail[0] == '=' {
+					continue
+				}
+			} else if closers[len(closers)-1] != '>' {
+				// Other groups already shield commas, including in const
+				// expressions where < and > may be operators.
+				continue
 			}
+			closers = append(closers, '>')
 		case ')', ']', '}', '>':
 			if c == '>' && i > 0 && s[i-1] == '-' {
 				continue // function return arrow
@@ -44,7 +53,7 @@ func splitSymbolIDList(s string) []string {
 			}
 		}
 	}
-	// An unmatched opener (e.g. operator<) must not swallow later IDs.
+	// An unmatched opener must not swallow later IDs.
 	if len(closers) != 0 {
 		return append(ids, strings.Split(s[start:], ",")...)
 	}

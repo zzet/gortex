@@ -403,6 +403,7 @@ func splitSymbolIDField(raw any) []string {
 			}
 		}
 		parts := splitSymbolIDList(value)
+		// Compact in place: add writes at most one ID per part, never over unread parts.
 		out = parts[:0]
 		for _, part := range parts {
 			add(part)
