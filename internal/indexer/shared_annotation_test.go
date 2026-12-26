@@ -257,6 +257,48 @@ func TestDeletingTheAnnotationOwnerReadsItsCallers(t *testing.T) {
 	r.requireFresh("owner with a caller deleted")
 }
 
+// The type analysis links calls that a save alone cannot link, and it does not run
+// after a save. So a file that is saved while a file it uses goes keeps its links.
+func TestSavedFileKeepsItsLinksWhenAFileItUsesIsDeleted(t *testing.T) {
+	for _, tc := range []struct{ name, use string }{
+		{"owner of a shared annotation", ""},
+		{"file with a called method", "        First.old();\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := "class User {\n    @Deprecated\n    int run(Reader in) {\n" + tc.use + "        return in.peek();\n    }\n}\n"
+			reader := "class Reader {\n    int peek() {\n        return 0;\n    }\n}\n"
+			r := newAnnotationRepo(t, true, map[string]string{
+				"First.java":  "class First {\n    @Deprecated\n    static void old() {\n    }\n}\n",
+				"Reader.java": reader,
+				"Tree.java":   strings.ReplaceAll(reader, "Reader", "Tree"),
+				"User.java":   user,
+			})
+			const caller, open, peek = "repo/User.java::User.run", "unresolved::*.peek", "repo/Reader.java::Reader.peek"
+			targets := func() []string {
+				var out []string
+				for _, e := range r.store.GetOutEdges(caller) {
+					if e.Kind == graph.EdgeCalls {
+						out = append(out, e.To)
+					}
+				}
+				return out
+			}
+			for _, e := range r.store.GetOutEdges(caller) {
+				if e.Kind == graph.EdgeCalls && e.To == open {
+					linked := *e
+					linked.To, linked.Origin = peek, graph.OriginASTResolved
+					r.store.ReindexEdge(&linked, open)
+				}
+			}
+			require.Contains(t, targets(), peek)
+			r.saveBatch(map[string]string{"First.java": "", "Reader.java": "// note\n" + reader, "User.java": "// note\n" + user})
+			require.Contains(t, targets(), peek)
+			require.NotContains(t, targets(), "repo/First.java::First.old")
+			r.requireFresh("a used file deleted")
+		})
+	}
+}
+
 func TestSharedAnnotationOwnerLineIsItsFirstUse(t *testing.T) {
 	for _, sqlite := range []bool{false, true} {
 		t.Run(fmt.Sprintf("sqlite=%t", sqlite), func(t *testing.T) {

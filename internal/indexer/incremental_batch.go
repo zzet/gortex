@@ -228,12 +228,12 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		idx.deletionImporters = make(map[string]struct{}, len(importers))
 		idx.savedImporters = make(map[string]struct{})
 		for _, path := range importers {
-			forced[path] = struct{}{}
-			if _, own := ofTheBatch[path]; !own {
-				idx.deletionImporters[idx.prefixPath(idx.relKey(path))] = struct{}{}
-			} else if !idx.forceReparseDropsResolutions(path) {
-				idx.savedImporters[idx.prefixPath(idx.relKey(path))] = struct{}{}
+			if _, own := ofTheBatch[path]; own {
+				idx.savedImporters[path] = struct{}{}
+				continue
 			}
+			forced[path] = struct{}{}
+			idx.deletionImporters[idx.prefixPath(idx.relKey(path))] = struct{}{}
 		}
 		idx.forcedReparse = forced
 		idx.passMustRead = make(map[string]struct{}, len(importers))
@@ -558,7 +558,7 @@ func (idx *Indexer) reindexIncrementalChunk(
 			probe.fingerprints.semantic == storedGraph.semantic &&
 			probe.fingerprints.metadata == storedGraph.metadata &&
 			unchangedProbeContractInputs(priorNodes, probe)
-		if idx.contractCoreInputs == nil && forced && inert && idx.inertReparsed != nil && !idx.forceReparseDropsResolutions(filePath) {
+		if idx.contractCoreInputs == nil && forced && inert && idx.inertReparsed != nil && !idx.importsDeleted(filePath) {
 			// The delta's change set is re-derived whatever its
 			// fingerprints say; an inert one has its prior rows restated
 			// after the passes (edit_delta.go).
@@ -1061,14 +1061,12 @@ func (idx *Indexer) commitIncrementalStages(
 		}
 		if idx.forceReparse(stage.absPath) {
 			if idx.forceReparseDropsResolutions(stage.absPath) {
-				open := stage.priorPending
 				stage.reuse, stage.priorPending = idx.linksOfDeletionImporter(stage), nil
-				if _, saved := idx.savedImporters[stage.graphPath]; saved {
-					stage.priorPending = open
-				}
-			} else {
+			} else if _, delta := idx.reparseKeepingResolutions[filepath.Clean(stage.absPath)]; delta {
 				// A per-file delta's change set (reparseKeepingResolutions).
 				pruneBuiltinReuse(stage.reuse)
+			} else {
+				stripReuseSemanticMeta(stage.reuse)
 			}
 			stage.metadataOnly = false
 		} else {
