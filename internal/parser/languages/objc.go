@@ -144,20 +144,12 @@ func (e *ObjCExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	// Methods: build a selector name and capture the +/- class-vs-instance
 	// marker and the return type.
-	for _, m := range objcMethodRe.FindAllSubmatchIndex(src, -1) {
-		if m[4] < 0 {
+	for _, decl := range objcMethodDecls(src, lines, filePath) {
+		if !decl.first || seen[decl.id] {
 			continue
 		}
-		sel := objcBuildSelector(string(src[m[4]:m[5]]))
-		if sel == "" {
-			continue
-		}
-		id := filePath + "::" + sel
-		if seen[id] {
-			continue
-		}
+		m, sel, id, line := decl.match, decl.selector, decl.id, decl.line
 		seen[id] = true
-		line := lineAt(src, m[0])
 		meta := map[string]any{}
 		if string(src[m[2]:m[3]]) == "+" {
 			meta["is_static"] = true // class method
