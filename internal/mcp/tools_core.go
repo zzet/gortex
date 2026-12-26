@@ -3445,7 +3445,7 @@ func (s *Server) handleFindOverrides(ctx context.Context, req mcp.CallToolReques
 	var nodes []*graph.Node
 	switch direction {
 	case "parents", "overridden":
-		nodes = s.engineFor(ctx).FindOverridden(id)
+		nodes = s.engineFor(ctx).FindOverriddenMinTier(id, minTier)
 	default:
 		nodes = s.engineFor(ctx).FindOverridesMinTier(id, minTier)
 	}

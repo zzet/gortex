@@ -126,6 +126,7 @@ func (s *Server) handleStoreMemory(ctx context.Context, req mcp.CallToolRequest)
 	source := strings.TrimSpace(req.GetString("source", ""))
 	importance := req.GetInt("importance", 0)
 	confidence := float32(req.GetFloat("confidence", 0))
+	confidenceSet := requestHasArg(req, "confidence")
 	pinned := req.GetBool("pinned", false)
 	pinnedSet := requestHasArg(req, "pinned")
 	supersedes := splitCSV(req.GetString("supersedes", ""))
@@ -166,7 +167,7 @@ func (s *Server) handleStoreMemory(ctx context.Context, req mcp.CallToolRequest)
 		if importance != 0 {
 			patch.Importance = &importance
 		}
-		if confidence > 0 {
+		if confidenceSet {
 			patch.Confidence = &confidence
 		}
 		if tags != nil {

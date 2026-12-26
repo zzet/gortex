@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -54,6 +55,12 @@ func (s *Server) handleGetChurnRate(ctx context.Context, req mcp.CallToolRequest
 	minCommits := max(req.GetInt("min_commits", 1), 0)
 	limit := max(req.GetInt("limit", 100), 1)
 	sortBy := strings.TrimSpace(req.GetString("sort_by", "churn_rate"))
+	switch sortBy {
+	case "churn_rate", "commit_count", "age_days":
+	default:
+		return mcp.NewToolResultError(fmt.Sprintf(
+			"get_churn_rate: unknown sort_by %q; valid values: churn_rate, commit_count, age_days", sortBy)), nil
+	}
 
 	allowed := map[graph.NodeKind]struct{}{
 		graph.KindFunction: {},

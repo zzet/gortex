@@ -1136,6 +1136,24 @@ func (s *Server) handleAnalyzeTodos(ctx context.Context, req mcp.CallToolRequest
 
 // stringArg returns args[key] as a trimmed string, or "" when the
 // key is missing or the value isn't a string.
+func floatArgValue(args map[string]any, key string) (float64, bool) {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case float32:
+		return float64(x), true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	}
+	return 0, false
+}
+
 func stringArg(args map[string]any, key string) string {
 	if v, ok := args[key].(string); ok {
 		return v
@@ -1257,7 +1275,7 @@ func (s *Server) handleAnalyzeCoverage(ctx context.Context, req mcp.CallToolRequ
 func (s *Server) handleAnalyzeStaleCode(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
 	olderThanDays := 365.0
-	if v, ok := args["older_than"].(float64); ok && v > 0 {
+	if v, ok := floatArgValue(args, "older_than"); ok && v >= 0 {
 		olderThanDays = v
 	}
 	emailFilter := strings.TrimSpace(stringArg(args, "email"))
@@ -1583,11 +1601,11 @@ func tsFromMeta(raw any) int64 {
 func (s *Server) handleAnalyzeCoverageGaps(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
 	maxPct := 100.0
-	if v, ok := args["max_pct"].(float64); ok && v > 0 {
+	if v, ok := floatArgValue(args, "max_pct"); ok && v >= 0 {
 		maxPct = v
 	}
 	minPct := 0.0
-	if v, ok := args["min_pct"].(float64); ok && v >= 0 {
+	if v, ok := floatArgValue(args, "min_pct"); ok && v >= 0 {
 		minPct = v
 	}
 	pathPrefix := strings.TrimSpace(stringArg(args, "path_prefix"))

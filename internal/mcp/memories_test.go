@@ -373,6 +373,23 @@ func TestHandleStoreMemory_Update(t *testing.T) {
 	assert.Equal(t, true, out2["pinned"])
 }
 
+func TestHandleStoreMemory_UpdateConfidenceZero(t *testing.T) {
+	s := newMemoryTestServer(t)
+	res := callMemHandler(t, s.handleStoreMemory, map[string]any{
+		"body":       "draft",
+		"confidence": 0.75,
+	})
+	id := unmarshalMemResult(t, res)["id"].(string)
+
+	callMemHandler(t, s.handleStoreMemory, map[string]any{
+		"id":         id,
+		"confidence": 0.0,
+	})
+	stored, ok := s.memories.Get(id)
+	require.True(t, ok)
+	assert.Equal(t, float32(0), stored.Confidence, "explicit confidence:0 must replace the old value")
+}
+
 func TestHandleStoreMemory_SupersedesOlder(t *testing.T) {
 	s := newMemoryTestServer(t)
 	oldRes := callMemHandler(t, s.handleStoreMemory, map[string]any{

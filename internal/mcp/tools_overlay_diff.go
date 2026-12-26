@@ -2,12 +2,31 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/zzet/gortex/internal/query"
 )
+
+var compareQueryKinds = []string{
+	"find_usages",
+	"get_callers",
+	"get_call_chain",
+	"get_dependencies",
+	"get_dependents",
+}
+
+func validateCompareQueryKind(kind string) error {
+	for _, valid := range compareQueryKinds {
+		if kind == valid {
+			return nil
+		}
+	}
+	return fmt.Errorf("unknown kind %q; valid kinds: %s", kind, strings.Join(compareQueryKinds, ", "))
+}
 
 // registerOverlayDiffTool wires the `compare_with_overlay` MCP tool.
 // Called from registerOverlayTools so the tool only exists when
@@ -38,6 +57,9 @@ func (s *Server) registerOverlayDiffTool() {
 func (s *Server) handleCompareWithOverlay(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	kind, err := req.RequireString("kind")
 	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	if err := validateCompareQueryKind(kind); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	id, err := req.RequireString("id")

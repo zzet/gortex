@@ -375,6 +375,19 @@ func TestApplyCheckoutOverviewBudgetPreservesEachFamilyCheckoutHead(t *testing.T
 	}
 }
 
+func TestListCheckoutsRejectsViewArgument(t *testing.T) {
+	req := mcplib.CallToolRequest{}
+	req.Params.Name = "list_checkouts"
+	req.Params.Arguments = map[string]any{"view": "worktree"}
+	_, res := parseListCheckoutsFilter(req)
+	require.NotNil(t, res, "view is not an argument of list_checkouts")
+	require.True(t, res.IsError)
+	body := toolText(res)
+	require.Contains(t, body, "view")
+	require.Contains(t, body, "checkout_id")
+	require.Contains(t, body, "path")
+}
+
 func TestCheckoutOverviewTOONHonorsNormalAndTinyBudgets(t *testing.T) {
 	overview := checkoutBudgetOverview(257)
 

@@ -105,7 +105,6 @@ var listCheckoutsAllowedArgs = map[string]struct{}{
 	"family":      {},
 	"checkout_id": {},
 	"path":        {},
-	"view":        {},
 }
 
 var listCheckoutsValidArgs = []string{

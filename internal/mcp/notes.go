@@ -120,7 +120,7 @@ func (nm *notesManager) Save(entry persistence.NoteEntry) (string, error) {
 // Update mutates an existing note by ID. Pass nil for a field you
 // don't want to change. Returns os.ErrNotExist-shaped error when
 // the ID is unknown.
-func (nm *notesManager) Update(id string, body *string, tags []string, pinned *bool, addLinks []string) (persistence.NoteEntry, error) {
+func (nm *notesManager) Update(id string, body *string, tags []string, pinned *bool, addLinks []string, symbolID, filePath *string) (persistence.NoteEntry, error) {
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
 
@@ -131,6 +131,15 @@ func (nm *notesManager) Update(id string, body *string, tags []string, pinned *b
 	e := nm.store.Entries[idx]
 	if body != nil {
 		e.Body = *body
+	}
+	if symbolID != nil {
+		e.SymbolID = *symbolID
+		if *symbolID != "" {
+			addLinks = append(addLinks, *symbolID)
+		}
+	}
+	if filePath != nil {
+		e.FilePath = *filePath
 	}
 	if tags != nil {
 		e.Tags = dedupeStrings(normaliseTags(tags))

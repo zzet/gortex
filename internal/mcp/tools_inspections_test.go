@@ -129,6 +129,19 @@ func TestRunInspections_AllRunsEverything(t *testing.T) {
 	assert.GreaterOrEqual(t, len(results), 5, "every registry entry runs under inspections=all")
 }
 
+func TestRunInspections_UnknownNameErrors(t *testing.T) {
+	s := newInspectionsTestServer(t)
+	req := mcp.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"inspections": "dead_code,not_a_real_inspection"}
+	res, err := s.handleRunInspections(context.Background(), req)
+	require.NoError(t, err)
+	require.True(t, res.IsError, "an unknown inspection id must be rejected")
+	body := toolText(res)
+	require.Contains(t, body, "not_a_real_inspection")
+	require.Contains(t, body, "dead_code")
+	require.Contains(t, body, "coverage_gaps")
+}
+
 func TestRunInspections_SeverityFilter(t *testing.T) {
 	s := newInspectionsTestServer(t)
 	// info-only filter: dead_code (warning) drops out, todos (info) stays.

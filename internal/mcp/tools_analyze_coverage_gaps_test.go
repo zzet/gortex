@@ -87,6 +87,21 @@ func TestAnalyzeCoverageGaps_BandFilter(t *testing.T) {
 	}
 }
 
+func TestAnalyzeCoverageGaps_MaxPctZeroIsHonored(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	addCoveredNode(srv.graph, "f.go::A", "f.go", 0, 10, 0)
+	addCoveredNode(srv.graph, "f.go::B", "f.go", 50, 4, 2)
+
+	out := callAnalyzeCoverageGaps(t, srv, map[string]any{"max_pct": 0.0})
+	rows, _ := out["gaps"].([]any)
+	if len(rows) != 0 {
+		t.Errorf("expected 0 gaps with max_pct=0, got %d", len(rows))
+	}
+	if got, _ := out["max_pct"].(float64); got != 0 {
+		t.Errorf("expected max_pct echo 0, got %v", out["max_pct"])
+	}
+}
+
 func TestAnalyzeCoverageGaps_PathPrefix(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	addCoveredNode(srv.graph, "internal/auth/jwt.go::Verify", "internal/auth/jwt.go", 50, 4, 2)
