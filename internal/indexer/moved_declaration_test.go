@@ -47,6 +47,9 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		return "class Rect:\n    def area(self, " + args + "):\n        return w\n"
 	}
 	area := func(args string) string { return strings.ReplaceAll(rect(args), "Rect", "Area") }
+	sharp := func(above string) string {
+		return "public class T {\n" + above + "    public void F(int a) {}\n\n    public void F(int a, int b) {}\n\n    public void F(int a, int b, int c) {}\n}\n"
+	}
 	goOne := func(name, args string) string {
 		return "package one\n\ntype " + name + " struct{}\n\nfunc Make() *" + name + " { return &" + name + "{} }\n\nfunc (o *" + name + ") Turn(" + args + ") int { return 1 }\n"
 	}
@@ -181,6 +184,9 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 			"src/draw.rs": "pub mod user;\n", "src/draw/user.rs": "use crate::note::Note;\npub fn go() {\n    Note::new().plain().style(1);\n}\n"},
 			[]files{{"src/note.rs": note + "// more\n"}, {"src/gone.rs": deleted}},
 			[]string{"3 src/note.rs::Note<'a>.new, 3 src/note.rs::Note<'a>.plain, 3 src/note.rs::Note<'a>.style", ""}},
+		{"csharp: two lines above overloads that are two lines apart", files{"src/T.cs": sharp(""), "src/user.cs": "class User {\n    void Go(T t) {\n        t.F(1);\n        t.F(1, 2);\n        t.F(1, 2, 3);\n    }\n}\n"},
+			[]files{{"src/pad0.rs": "// more\n"}, {"src/T.cs": sharp("    //\n    //\n")}, {"src/T.cs": sharp("    //\n    //\n    //\n")}, {"src/T.cs": sharp("")}},
+			[]string{"3 src/T.cs::T.F, 4 src/T.cs::T.F_L4, 5 src/T.cs::T.F_L6", "3 src/T.cs::T.F, 4 src/T.cs::T.F_L6, 5 src/T.cs::T.F_L8", "3 src/T.cs::T.F, 4 src/T.cs::T.F_L7, 5 src/T.cs::T.F_L9", "3 src/T.cs::T.F, 4 src/T.cs::T.F_L4, 5 src/T.cs::T.F_L6"}},
 		{"python: two others have it, the package exports one", files{"pkg/__init__.py": "from .first import Rect\n", "pkg/first.py": rect("w"), "pkg/second.py": pyNone, "pkg/third.py": pyNone, "user.py": "from pkg import Rect\n\n\ndef go(r: Rect):\n    return r.area(1)\n"},
 			[]files{{"pkg/first.py": pyNone, "pkg/second.py": rect("w"), "pkg/third.py": rect("w"), "pkg/__init__.py": "from .second import Rect\n"}, {"pkg/first.py": rect("w")}},
 			[]string{"5 pkg/second.py::Rect.area", ""}},
@@ -202,7 +208,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 			for i := range 6 {
 				tree[fmt.Sprintf("app/src/pad%d.rs", i)] = fmt.Sprintf("pub fn pad%d() {}\n", i)
 			}
-			w := newStartWorkspace(t, tree, languages.NewRustExtractor(), languages.NewPythonExtractor(), languages.NewGoExtractor(), languages.NewTOMLExtractor())
+			w := newStartWorkspace(t, tree, languages.NewRustExtractor(), languages.NewPythonExtractor(), languages.NewGoExtractor(), languages.NewTOMLExtractor(), languages.NewCSharpExtractor())
 			links := func() string {
 				var out []string
 				for e := range w.store.EdgesByKind(graph.EdgeCalls) {
