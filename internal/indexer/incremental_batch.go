@@ -58,7 +58,10 @@ type incrementalBatchStage struct {
 	abSnap                 *affectedBySnapshot
 	reuse                  map[reuseKey]*reuseVal
 	priorPending           []*graph.Edge
-	bytes                  int64
+	// rustMount records prior Rust #[path] mount edges observed in this
+	// stage's prior out-edges during the capture read.
+	rustMount bool
+	bytes     int64
 	// jsExportDelta caches jsModuleExportDelta for the stage, computed once
 	// for the batch hazard guard and the structural commit.
 	jsExportDelta         jsModuleDelta
@@ -847,6 +850,11 @@ func (idx *Indexer) reindexIncrementalFallback(
 		fallback.storedDerived, freshDerived, semanticChanged,
 		fallback.graphPath, fallback.priorNodes, freshNodes,
 	))
+	if markerBatch != nil && markerBatch.rustMount {
+		// Recorded by indexFile's prior capture for this fallback.
+		plan.rustMount = true
+		markerBatch.rustMount = false
+	}
 	return nil
 }
 
@@ -1038,6 +1046,21 @@ func (idx *Indexer) commitIncrementalStages(
 		stage.reuse, stage.priorPending = captureIncrementalStateFromView(
 			stage.priorNodes, view.outByNode, view.nodesByID,
 		)
+		// Prior mount edges are evidence this file's framework-owned
+		// rows must be re-derived after its reparse, even when the
+		// edit moved no derived fingerprint. Observed here, in the
+		// same prior read, at no extra walk cost.
+		for _, node := range stage.priorNodes {
+			if stage.rustMount || node == nil {
+				continue
+			}
+			for _, e := range view.outByNode[node.ID] {
+				if e != nil && e.Meta["via"] == "rust_test_mount" {
+					stage.rustMount = true
+					break
+				}
+			}
+		}
 		if stage.resolutionStale {
 			stage.reuse, stage.priorPending = nil, nil
 			stage.metadataOnly = false
@@ -1245,6 +1268,9 @@ func (idx *Indexer) commitIncrementalStages(
 			stage.storedDerived, freshDerived, semanticChanged,
 			stage.graphPath, stage.priorNodes, stage.result.Nodes,
 		))
+		if stage.rustMount {
+			plan.rustMount = true
+		}
 	}
 	apply.end()
 	timing.complete(nil, zap.Int("structural_files", len(structural)), zap.Int("metadata_files", len(metadata)))

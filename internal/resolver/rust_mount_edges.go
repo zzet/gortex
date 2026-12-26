@@ -101,31 +101,58 @@ func (idx *rustMountIndex) reconcile(delta *rustMountDelta, site rustMountSite, 
 			groups[k] = append(groups[k], e)
 		}
 	}
+	if len(groups) != 0 {
+		idx.ensureLibraryModules(site)
+	}
 	for k, group := range groups {
 		wanted := make(map[string][]string)
-		anchored := group[0].Meta["via"] == rustTestMountVia
-		if file, _, _ := strings.Cut(group[0].To, "::"); file != site.file {
-			for _, target := range idx.modules[rustMountSite{file: file}] {
-				anchored = anchored || target.root.mounted
-			}
+		// mountOnly edges owe their existence to this pass: with no
+		// current found basis they are stale evidence and detach, even
+		// where the present context is merely unknown. Original edges
+		// are only refused on proven exclusion (below).
+		mountOnly := true
+		for _, e := range group {
+			mountOnly = mountOnly && e.Meta["via"] == rustTestMountVia
 		}
-		for _, m := range idx.modules[site] {
+		proven, unknown := false, false
+		var unknownRoots []string
+		mods := idx.modules[site]
+		for _, m := range mods {
 			item, known := idx.lookup(m, m, k.expr, 0)
-			anchored = anchored || known
-			if item == nil || (k.kind == graph.EdgeReferences && item.Kind != graph.KindType) ||
-				(k.kind == graph.EdgeCalls && item.Kind != graph.KindFunction && item.Kind != graph.KindMethod) {
+			if item != nil && !((k.kind == graph.EdgeReferences && item.Kind != graph.KindType) ||
+				(k.kind == graph.EdgeCalls && item.Kind != graph.KindFunction && item.Kind != graph.KindMethod)) {
+				wanted[item.ID] = append(wanted[item.ID], m.root.file)
 				continue
 			}
-			wanted[item.ID] = append(wanted[item.ID], m.root.file)
-		}
-		if len(wanted) == 0 {
-			if !anchored {
-				continue
+			if known {
+				proven = true // anchored here: absent, invisible, or another kind
+			} else {
+				unknown = true
+				unknownRoots = append(unknownRoots, m.root.file)
 			}
-			// Preserve the spelling for reattachment, without letting a later
-			// basename fallback award credit to the just-detached target.
-			wanted[graph.UnresolvedMarker+rustTestMountVia+"/"+k.expr] = nil
 		}
+		if len(wanted) != 0 {
+			if unknown && !mountOnly {
+				// A mount that could not decide may be the original
+				// target's owner: keep its edge alongside the proven
+				// ones instead of detaching it.
+				for _, e := range group {
+					if !graph.IsUnresolvedTarget(e.To) {
+						wanted[e.To] = append(wanted[e.To], unknownRoots...)
+					}
+				}
+			}
+			delta.replace(group, k.expr, wanted)
+			continue
+		}
+		detach := mountOnly || (proven && !unknown) ||
+			(len(mods) == 0 && idx.provenNotRoot(site))
+		if !detach {
+			continue // not understood here: keep the original edge(s)
+		}
+		// Preserve the spelling for reattachment, without letting a later
+		// basename fallback award credit to the just-detached target.
+		wanted[graph.UnresolvedMarker+rustTestMountVia+"/"+k.expr] = nil
 		delta.replace(group, k.expr, wanted)
 	}
 }

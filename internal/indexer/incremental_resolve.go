@@ -86,6 +86,24 @@ type reuseVal struct {
 	// module index and later export deltas read.
 	jsBindingName   string
 	jsBindingModule string
+	// mountExpr / mountTargets restore a Rust #[path] mount bind's
+	// provenance (via=rust_test_mount). The target alone is not enough:
+	// the scoped mount reconcile finds its prior cohort by that via, and
+	// a reused edge that lost it can neither be re-attached after its
+	// owners change nor detached when the last mount goes away.
+	mountExpr    string
+	mountTargets string
+}
+
+// rustMountReuseProvenance reads the mount bind a captured edge carries, or
+// empty values for any other edge.
+func rustMountReuseProvenance(e *graph.Edge) (string, string) {
+	if e == nil || e.Meta == nil || e.Meta["via"] != "rust_test_mount" {
+		return "", ""
+	}
+	expr, _ := e.Meta["rust_mount_expr"].(string)
+	targets, _ := e.Meta["rust_test_targets"].(string)
+	return expr, targets
 }
 
 // reuseResolutionTag reads the provenance tag a reuse must carry —
@@ -195,9 +213,11 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 			poisonReuse(reuse, k) // ambiguous -> never reuse
 		}
 	} else {
+		mountExpr, mountTargets := rustMountReuseProvenance(e)
 		reuse[k] = &reuseVal{
 			to: e.To, target: target, confidence: e.Confidence, confLabel: e.ConfidenceLabel,
 			origin: e.Origin, tier: e.Tier, resolution: reuseResolutionTag(e), semanticMeta: semMeta,
+			mountExpr: mountExpr, mountTargets: mountTargets,
 		}
 	}
 	if e.Kind != graph.EdgeCalls || e.Meta == nil {
@@ -280,8 +300,10 @@ func reuseTargetName(e *graph.Edge, target *graph.Node) string {
 // another left at its heuristic tier share it; reusing either bind for both
 // would move the confirmation from one site to the other.
 func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool {
+	expr, targets := rustMountReuseProvenance(e)
 	return cur.to != e.To || cur.confidence != e.Confidence || cur.confLabel != e.ConfidenceLabel ||
-		cur.origin != e.Origin || cur.tier != e.Tier || !maps.Equal(cur.semanticMeta, semMeta)
+		cur.origin != e.Origin || cur.tier != e.Tier || !maps.Equal(cur.semanticMeta, semMeta) ||
+		cur.mountExpr != expr || cur.mountTargets != targets
 }
 
 // dropReuseOfAddedNames makes the resolver decide every reference whose name
@@ -436,6 +458,13 @@ func applyReuseVal(e *graph.Edge, v *reuseVal) {
 	applyReuseResolutionTag(e, v.resolution)
 	applyReuseSemanticMeta(e, v.semanticMeta)
 	applyReuseJSBindingMeta(e, v)
+	if v.mountExpr != "" {
+		if e.Meta == nil {
+			e.Meta = map[string]any{}
+		}
+		e.Meta["via"], e.Meta["rust_mount_expr"], e.Meta["rust_test_targets"] = "rust_test_mount", v.mountExpr, v.mountTargets
+		delete(e.Meta, "rust_resolution")
+	}
 }
 
 // applyReuseResolutionTag re-stamps a reused edge with its captured tag.

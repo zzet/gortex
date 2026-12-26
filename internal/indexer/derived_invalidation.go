@@ -69,6 +69,12 @@ type DerivedInvalidationPlan struct {
 	// callerFiles are the files that joined Files only because references in
 	// them are bound again. They were not re-parsed and kept their own rows.
 	callerFiles []string
+	// rustMount records that a changed file carried Rust #[path] mount
+	// evidence in its prior read (a prior mount edge, a #[path] module
+	// declaration, or a manifest mount frontier). It only ever widens
+	// the scoped framework run to the changed files themselves; the
+	// resolver's scoped loader owns following mounts from there.
+	rustMount bool
 }
 
 // changedFiles is Files without callerFiles: the files that can have lost or
@@ -207,6 +213,7 @@ func (p *DerivedInvalidationPlan) Merge(other DerivedInvalidationPlan) {
 	p.InertFiles += other.InertFiles
 	p.LegacyFallback = p.LegacyFallback || other.LegacyFallback
 	p.CSharpHierarchyChanged = p.CSharpHierarchyChanged || other.CSharpHierarchyChanged
+	p.rustMount = p.rustMount || other.rustMount
 	files := appendUniqueSorted(p.Files, other.Files...)
 	if len(p.callerFiles)+len(other.callerFiles) > 0 {
 		// A file one of the plans names as changed is no mere caller.
@@ -424,7 +431,17 @@ func derivedPlanForDelta(prior, fresh derivedFingerprints, semanticChanged bool,
 	}
 	for _, nodes := range [][]*graph.Node{priorNodes, freshNodes} {
 		for _, node := range nodes {
-			if node != nil && isTypeFrontierNodeKind(node.Kind) {
+			if node == nil {
+				continue
+			}
+			// A #[path] declaration on either side, or the manifest's
+			// prior mount frontier, is mount evidence this save must
+			// reconcile even when no derived fingerprint moved.
+			if node.Meta["rust_module_path"] != nil ||
+				node.Kind == graph.KindFile && node.Meta["rust_test_mount_files"] != nil {
+				plan.rustMount = true
+			}
+			if isTypeFrontierNodeKind(node.Kind) {
 				plan.TypeIDs = append(plan.TypeIDs, node.ID)
 				if owner := resolver.PartialParentOwner(node); owner != "" && owner != node.ID {
 					plan.TypeIDs = append(plan.TypeIDs, owner)

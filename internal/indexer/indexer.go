@@ -6221,6 +6221,18 @@ func (idx *Indexer) indexFile(
 		// (priorUnresolved). Together this makes a save re-resolve only the
 		// references it actually changed instead of the whole file.
 		reuseIdx, priorUnresolved, priorVis = captureIncrementalState(idx.graph, graphPath)
+		if markerBatch != nil {
+			// The captured prior resolutions carry mount provenance for
+			// every mount edge reuse can represent; its presence is the
+			// trigger for re-deriving this file's mount rows in the
+			// derived tail, recorded here in the prior read itself.
+			for _, v := range reuseIdx {
+				if v != nil && v.mountExpr != "" {
+					markerBatch.rustMount = true
+					break
+				}
+			}
+		}
 		// The declaration surface the incoming leg compares against: which
 		// stub keys this save leaves with identical declarations.
 		priorDeclarations = resolver.DeclarationSurfaceOf(idx.graph.GetFileNodes(graphPath))

@@ -21,9 +21,14 @@ func recordRustModulePath(meta map[string]any, def *sitter.Node, src []byte) {
 		name, args := rustAttributeNameAndArgs(attr, src)
 		switch name {
 		case "cfg":
-			if strings.Join(strings.Fields(args), "") == "not(test)" {
-				meta["rust_mount_blocked"] = true
-				return
+			// test/not(test) is decidable per mount context (library
+			// linked by integration tests lacks cfg(test)); record the
+			// flag and keep following attributes such as #[path].
+			switch strings.Join(strings.Fields(args), "") {
+			case "test":
+				meta["rust_cfg_test"] = true
+			case "not(test)":
+				meta["rust_cfg_not_test"] = true
 			}
 		case "cfg_attr":
 			// The active path cannot be inferred without the build configuration.

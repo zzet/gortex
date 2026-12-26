@@ -22,18 +22,58 @@ type rustTestModule struct {
 	root     *rustTestModule
 	library  *rustTestModule
 	libName  string
-	mounted  bool
-	lazyDir  string // library subtrees are opened only along a lookup path
+	// libraryContext: this tree is a library linked by an integration
+	// test (built without cfg(test)); read via m.root.
+	libraryContext bool
+	lazyDir        string // library subtrees are opened only along a lookup path
 }
 
 type rustMountIndex struct {
-	g       graph.Store
-	probed  map[string]bool
-	nodes   map[string][]*graph.Node
-	files   map[string]string // indexed Rust file -> repository
-	decls   map[rustMountSite]map[string]*graph.Node
-	modules map[rustMountSite][]*rustTestModule
-	sources map[rustMountSite]*rustMountSource
+	g      graph.Store
+	probed map[string]bool
+	nodes  map[string][]*graph.Node
+	files  map[string]string // indexed Rust file -> repository
+	decls  map[rustMountSite]map[string]*graph.Node
+	// Ambiguous names are present but undecidable: lookup answers
+	// "unknown", never "absent".
+	ambiguous   map[rustMountSite]map[string]bool
+	modules     map[rustMountSite][]*rustTestModule
+	sources     map[rustMountSite]*rustMountSource
+	libraries   []*rustTestModule
+	libsByDir   map[string][]*rustTestModule // library roots keyed by their file's directory
+	libsIndexed int                          // len(libraries) reflected in libsByDir
+	libMiss     map[string]bool              // library tree provably has no module for a site
+	rootFiles   map[string]bool              // Cargo test roots of processed packages
+	packageDirs map[string]bool              // package dirs whose root set was fully computed
+	methodCache map[string]rustMethodResult  // owner ID + step -> impl method verdict
+	fileUses    map[string]rustFileUses      // file -> its root use bindings/globs
+}
+
+// cfgExcluded reports whether a module decl is compiled out in this
+// tree's context. Only the decidable test/not(test) pair is modelled;
+// every other cfg stays "unknown" via rust_mount_blocked.
+func rustDeclCfgExcluded(n *graph.Node, root *rustTestModule) bool {
+	if n == nil || root == nil {
+		return false
+	}
+	if root.libraryContext {
+		return n.Meta["rust_cfg_test"] == true
+	}
+	return n.Meta["rust_cfg_not_test"] == true
+}
+
+func (idx *rustMountIndex) markAmbiguous(site rustMountSite, name string) {
+	if idx.ambiguous == nil {
+		idx.ambiguous = make(map[rustMountSite]map[string]bool)
+	}
+	if idx.ambiguous[site] == nil {
+		idx.ambiguous[site] = make(map[string]bool)
+	}
+	idx.ambiguous[site][name] = true
+}
+
+func (idx *rustMountIndex) isAmbiguous(site rustMountSite, name string) bool {
+	return idx.ambiguous[site][name]
 }
 
 func rustNodeSite(n *graph.Node) rustMountSite {
@@ -49,11 +89,17 @@ func (idx *rustMountIndex) declare(n *graph.Node) {
 	if idx.decls[site] == nil {
 		idx.decls[site] = make(map[string]*graph.Node)
 	}
-	if _, duplicate := idx.decls[site][n.Name]; duplicate || n.Meta["rust_mount_blocked"] == true {
-		idx.decls[site][n.Name] = nil // competing declarations need cfg evidence
-	} else {
-		idx.decls[site][n.Name] = n
+	if _, duplicate := idx.decls[site][n.Name]; duplicate {
+		// Competing declarations need cfg evidence we do not model in
+		// general: keep the first node but flag the name ambiguous so
+		// lookup answers "unknown" instead of a false "absent".
+		idx.markAmbiguous(site, n.Name)
+		if idx.decls[site][n.Name] == nil {
+			idx.decls[site][n.Name] = n
+		}
+		return
 	}
+	idx.decls[site][n.Name] = n
 }
 
 func rustAutoTestManifest(file string) string {
@@ -96,6 +142,10 @@ func indexRustTestMounts(g graph.Store, files rustMountFiles) *rustMountIndex {
 	idx.files = make(map[string]string)
 	idx.modules = make(map[rustMountSite][]*rustTestModule)
 	idx.sources = make(map[rustMountSite]*rustMountSource)
+	idx.ambiguous = make(map[rustMountSite]map[string]bool)
+	idx.libMiss = make(map[string]bool)
+	idx.rootFiles = make(map[string]bool)
+	idx.packageDirs = make(map[string]bool)
 	if exact {
 		idx.loadScoped(scoped.scope, g.GetInEdgesByNodeIDs(annotations), files)
 		return idx
@@ -154,32 +204,48 @@ func (idx *rustMountIndex) indexPackage(manifest *graph.Node, auto []string) []s
 			}
 		}
 	}
+	if idx.packageDirs != nil {
+		idx.packageDirs[dir] = true
+	}
+	// Build the library before any root, for all roots: deciding it
+	// mid-iteration left plain roots with a nil library ("known, not
+	// there"), and gating on #[path] roots loses ordinary-root library
+	// evidence after the last #[path] is removed. Lazy, so cheap.
 	var library *rustTestModule
-	var mounted []string
-	for file := range roots {
+	{
+		p, _ := manifest.Meta["cargo_library_path"].(string)
+		if p == "" {
+			p = "src/lib.rs"
+		}
+		if f := path.Join(dir, p); idx.inRepo(f, manifest.RepoPrefix) {
+			library = &rustTestModule{rustMountSite: rustMountSite{file: f}, lazyDir: path.Dir(f), libraryContext: true}
+			library.root = library
+			seen := false
+			for _, existing := range idx.libraries {
+				seen = seen || existing.file == f
+			}
+			if !seen {
+				idx.libraries = append(idx.libraries, library)
+			}
+		}
+	}
+	var frontier []string
+	for _, file := range slices.Sorted(maps.Keys(roots)) {
 		if !idx.inRepo(file, manifest.RepoPrefix) {
 			continue
 		}
-		root := idx.module(rustMountSite{file: file}, path.Dir(file), nil)
-		if root.mounted && library == nil {
-			p, _ := manifest.Meta["cargo_library_path"].(string)
-			if p == "" {
-				p = "src/lib.rs"
-			}
-			if f := path.Join(dir, p); idx.inRepo(f, manifest.RepoPrefix) {
-				library = &rustTestModule{rustMountSite: rustMountSite{file: f}, lazyDir: path.Dir(f)}
-				library.root = library
-			}
+		if idx.rootFiles != nil {
+			idx.rootFiles[file] = true
 		}
+		root := idx.module(rustMountSite{file: file}, path.Dir(file), nil)
 		root.libName, root.library = lib, library
-		mounted = idx.register(root, mounted)
+		frontier = idx.register(root, frontier)
 	}
-	// Unlike a call into the fixture, a call from it into the library
-	// is not incident to the root. Keep the prior file frontier on the
-	// owning manifest so removing a root's last mod still revisits it.
-	slices.Sort(mounted)
-	mounted = slices.Compact(mounted)
-	current := strings.Join(mounted, "\x00")
+	// Keep the frontier on the manifest so removing a root's last
+	// mod still revisits the fixture (scoped loading reads it back).
+	slices.Sort(frontier)
+	frontier = slices.Compact(frontier)
+	current := strings.Join(frontier, "\x00")
 	previous, _ := manifest.Meta["rust_test_mount_files"].(string)
 	if current != previous {
 		updated := *manifest
@@ -191,7 +257,7 @@ func (idx *rustMountIndex) indexPackage(manifest *graph.Node, auto []string) []s
 		}
 		idx.g.AddNode(&updated)
 	}
-	return mounted
+	return frontier
 }
 
 // Only the annotation index is repository-wide. Follow it backwards from the
@@ -280,13 +346,14 @@ func (idx *rustMountIndex) loadScoped(scope frameworkExecutionScope, sites map[s
 			if n == nil || n.Kind != graph.KindFile || !scope.repos[n.RepoPrefix] {
 				continue
 			}
+			// Stored frontier: regular roots from a previous index are
+			// rediscovered here (no file scan), so ordinary sibling
+			// roots still expand after the last #[path] is removed.
 			if previous, _ := n.Meta["rust_test_mount_files"].(string); previous != "" {
 				for old := range strings.SplitSeq(previous, "\x00") {
 					files[old] = true
 					follow(old)
-					if rustAutoTestManifest(old) == id {
-						auto[id] = append(auto[id], old)
-					}
+					addRoot(old)
 				}
 			}
 			if len(files) != 0 || len(sites) != 0 {
@@ -313,7 +380,10 @@ func (idx *rustMountIndex) inRepo(file, repo string) bool {
 
 func (idx *rustMountIndex) register(m *rustTestModule, files []string) []string {
 	idx.modules[m.rustMountSite] = append(idx.modules[m.rustMountSite], m)
-	if m.root.mounted && m.scope == "" {
+	// All roots' files join the frontier (not only #[path] trees):
+	// scoped loading re-discovers sibling roots from it after the
+	// last #[path] is removed.
+	if m.scope == "" {
 		files = append(files, m.file)
 	}
 	for _, child := range m.children {
@@ -346,7 +416,7 @@ func (idx *rustMountIndex) expand(m *rustTestModule, dir string, lazy bool) {
 		}
 	}
 	for name, decl := range idx.decls[site] {
-		if decl == nil {
+		if decl == nil || idx.isAmbiguous(site, name) || decl.Meta["rust_mount_blocked"] == true || rustDeclCfgExcluded(decl, m.root) {
 			continue
 		}
 		literal, _ := decl.Meta["rust_module_path"].(string)
@@ -360,7 +430,6 @@ func (idx *rustMountIndex) expand(m *rustTestModule, dir string, lazy bool) {
 				base = path.Dir(site.file)
 			}
 			childDir = path.Join(base, literal)
-			m.root.mounted = true
 		}
 		child := rustMountSite{site.file, joinRustUsePath(site.scope, name)}
 		if decl.Meta["declaration_only"] == true {
@@ -369,6 +438,9 @@ func (idx *rustMountIndex) expand(m *rustTestModule, dir string, lazy bool) {
 			if literal == "" {
 				flat, nested := childDir+".rs", path.Join(childDir, "mod.rs")
 				if idx.inRepo(flat, repo) == idx.inRepo(nested, repo) {
+					if idx.inRepo(flat, repo) {
+						idx.markAmbiguous(site, name) // both exist: not decidable
+					}
 					continue // neither or both exist
 				}
 				file = flat
@@ -401,4 +473,95 @@ func (m *rustTestModule) contains(file string) bool {
 		}
 	}
 	return false
+}
+
+// Dual-compiled files get both crate:: roots. Only libraries whose
+// directory contains the site are candidates (ancestor-dir lookup).
+func (idx *rustMountIndex) ensureLibraryModules(site rustMountSite) {
+	if idx.libsIndexed != len(idx.libraries) {
+		idx.libsByDir = make(map[string][]*rustTestModule)
+		for _, lib := range idx.libraries {
+			dir := path.Dir(lib.file)
+			idx.libsByDir[dir] = append(idx.libsByDir[dir], lib)
+		}
+		idx.libsIndexed = len(idx.libraries)
+	}
+	var candidates []*rustTestModule
+	for dir := path.Dir(site.file); ; dir = path.Dir(dir) {
+		candidates = append(candidates, idx.libsByDir[dir]...)
+		if parent := path.Dir(dir); parent == dir {
+			break
+		}
+	}
+	for _, lib := range candidates {
+		registered := false
+		for _, m := range idx.modules[site] {
+			registered = registered || m.root == lib
+		}
+		if registered {
+			continue
+		}
+		key := lib.file + "\x00" + site.file + "\x00" + site.scope
+		if idx.libMiss != nil && idx.libMiss[key] {
+			continue
+		}
+		if m := idx.libraryModule(lib, site); m != nil {
+			if idx.modules == nil {
+				idx.modules = make(map[rustMountSite][]*rustTestModule)
+			}
+			idx.modules[site] = append(idx.modules[site], m)
+		} else {
+			if idx.libMiss == nil {
+				idx.libMiss = make(map[string]bool)
+			}
+			idx.libMiss[key] = true
+		}
+	}
+}
+
+func (idx *rustMountIndex) libraryModule(lib *rustTestModule, site rustMountSite) *rustTestModule {
+	stack := []*rustTestModule{lib}
+	visited := make(map[*rustTestModule]bool)
+	for len(stack) > 0 {
+		m := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if visited[m] {
+			continue
+		}
+		visited[m] = true
+		if m.rustMountSite == site {
+			return m
+		}
+		if m.lazyDir != "" {
+			idx.expand(m, m.lazyDir, true)
+			m.lazyDir = ""
+		}
+		for _, child := range m.children {
+			if child.rustMountSite == site {
+				return child
+			}
+			if child.file == m.file || child.file == site.file ||
+				strings.HasPrefix(site.file, child.lazyDir+"/") ||
+				(child.lazyDir != "" && strings.HasPrefix(site.file, strings.TrimSuffix(child.lazyDir, ".rs")+"/")) {
+				stack = append(stack, child)
+			}
+		}
+	}
+	return nil
+}
+
+// provenNotRoot reports whether a fully processed package's root set
+// excludes this file (e.g. autotests = false without an explicit
+// [[test]]): a positive proof the caller is not compiled as a test
+// root, as opposed to a package scoped loading never visited.
+func (idx *rustMountIndex) provenNotRoot(site rustMountSite) bool {
+	for dir := path.Dir(site.file); ; dir = path.Dir(dir) {
+		if idx.packageDirs[dir] {
+			return !idx.rootFiles[site.file]
+		}
+		parent := path.Dir(dir)
+		if parent == dir {
+			return false
+		}
+	}
 }
