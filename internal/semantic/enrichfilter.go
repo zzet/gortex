@@ -26,7 +26,7 @@ func IsLowValueForEnrichment(filePath string, userGlobs []string) bool {
 		return false
 	}
 	p := filepath.ToSlash(filePath)
-	lower := strings.ToLower(p)
+	lower := "/" + strings.ToLower(p)
 
 	for _, seg := range vendoredSegments {
 		if strings.Contains(lower, seg) {
@@ -35,7 +35,7 @@ func IsLowValueForEnrichment(filePath string, userGlobs []string) bool {
 	}
 	// Tree-sitter runtime headers (src/tree_sitter/{alloc,array,parser}.h) and
 	// generated grammar parsers/scanners.
-	if strings.Contains(lower, "/tree_sitter/") || strings.HasPrefix(lower, "tree_sitter/") {
+	if strings.Contains(lower, "/tree_sitter/") {
 		return true
 	}
 	switch strings.ToLower(path.Base(p)) {
@@ -92,19 +92,29 @@ func matchExcludeGlob(pattern, p string) bool {
 		return false
 	}
 	if strings.Contains(pattern, "**") {
-		idx := 0
-		for _, part := range strings.Split(pattern, "**") {
-			part = strings.Trim(part, "/")
-			if part == "" {
+		segments := strings.Split(p, "/")
+		// matched[i] means the pattern so far matches the first i segments.
+		matched := make([]bool, len(segments)+1)
+		// Graph keys can carry a repo prefix, so allow the match to start
+		// at any segment boundary. It must still reach the end of the path.
+		for i := range matched {
+			matched[i] = true
+		}
+		for part := range strings.SplitSeq(pattern, "/") {
+			if part == "**" {
+				// Consume zero or more whole segments.
+				for i := range segments {
+					matched[i+1] = matched[i+1] || matched[i]
+				}
 				continue
 			}
-			j := strings.Index(p[idx:], part)
-			if j < 0 {
-				return false
+			for i := len(segments) - 1; i >= 0; i-- {
+				ok, _ := path.Match(part, segments[i])
+				matched[i+1] = matched[i] && ok
 			}
-			idx += j + len(part)
+			matched[0] = false
 		}
-		return true
+		return matched[len(segments)]
 	}
 	if !strings.ContainsAny(pattern, "*?[") {
 		return strings.Contains(p, pattern) || path.Base(p) == pattern
