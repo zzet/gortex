@@ -110,10 +110,92 @@ func (idx *rustScopeIndex) declaredParent(file, repo string) (*graph.Node, bool)
 		found = cand
 	}
 	if found == nil {
+		// The name index may be seeded without the declaration;
+		// scan the legal parent files' own declaration edges.
+		var ambiguous bool
+		found, ambiguous = idx.declaredParentByFileScan(file, repo, name)
+		if ambiguous {
+			idx.moduleParents[file] = nil
+			return nil, true
+		}
+	}
+	if found == nil {
 		return nil, false
 	}
 	idx.moduleParents[file] = found
 	return found, true
+}
+
+// declaredParentByFileScan looks for the `mod name;` declaration
+// mounting file among the legal parent files for its spelling
+// (mod.rs/lib.rs/main.rs, the directory-named file such as
+// tests/tests.rs, and the sibling <dir>.rs), verified through each
+// candidate's own Defines edges to KindPackage nodes. It is the
+// point-read counterpart of the census: no directory is treated as
+// a crate, only an actual declaration counts.
+func (idx *rustScopeIndex) declaredParentByFileScan(file, repo, name string) (*graph.Node, bool) {
+	searchDir := path.Dir(file)
+	if path.Base(file) == "mod.rs" {
+		searchDir = path.Dir(searchDir)
+	}
+	candidates := []string{
+		path.Join(searchDir, "mod.rs"),
+		path.Join(searchDir, "lib.rs"),
+		path.Join(searchDir, "main.rs"),
+		path.Join(searchDir, path.Base(searchDir)+".rs"),
+	}
+	if searchDir != "." && searchDir != "/" && searchDir != "" {
+		candidates = append(candidates, searchDir+".rs")
+	}
+	var found *graph.Node
+	seen := make(map[string]struct{})
+	for _, candFile := range candidates {
+		if candFile == file {
+			continue
+		}
+		if _, dup := seen[candFile]; dup {
+			continue
+		}
+		seen[candFile] = struct{}{}
+		node := idx.store.GetNode(candFile)
+		if node == nil || node.RepoPrefix != repo || node.Kind != graph.KindFile {
+			continue
+		}
+		for _, e := range idx.store.GetOutEdges(node.ID) {
+			if e.Kind != graph.EdgeDefines {
+				continue
+			}
+			decl := idx.store.GetNode(e.To)
+			if decl == nil || decl.Kind != graph.KindPackage || decl.RepoPrefix != repo || decl.Name != name {
+				continue
+			}
+			if decl.Meta["rust_default_module_file"] != true {
+				continue
+			}
+			dir := strings.TrimSuffix(decl.FilePath, ".rs")
+			if rustStandaloneRoot(decl.FilePath) || path.Base(decl.FilePath) == "mod.rs" {
+				dir = path.Dir(decl.FilePath)
+			}
+			stem := path.Join(dir, decl.Name)
+			var other string
+			switch file {
+			case stem + ".rs":
+				other = stem + "/mod.rs"
+			case stem + "/mod.rs":
+				other = stem + ".rs"
+			default:
+				continue
+			}
+			if idx.store.GetNode(other) != nil {
+				continue
+			}
+			if found != nil && found.FilePath != decl.FilePath {
+				return nil, true
+			}
+			found = decl
+		}
+	}
+	return found, false
 }
 
 func (idx *rustScopeIndex) declaredModule(n *graph.Node) (root, module string) {

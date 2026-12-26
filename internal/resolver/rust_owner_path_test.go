@@ -53,7 +53,7 @@ impl<T> Gen<T> {
 
 func rustFacadeFixture(visibility string) map[string]string {
 	return map[string]string{
-		"crates/model/src/lib.rs": "mod stats;\nmod builder;\n" + visibility + " use stats::Stats;\n" + visibility + " use builder::Builder;\n",
+		"crates/model/src/lib.rs": "mod stats;\nmod builder;\nmod searcher;\n" + visibility + " use crate::{\n    stats::Stats,\n    builder::Builder,\n    searcher::Encoding,\n};\n",
 		"crates/model/src/stats.rs": `
 pub struct Stats;
 impl Stats {
@@ -67,10 +67,17 @@ impl Builder {
     pub fn trim_ascii(&mut self, yes: bool) -> &mut Self { self }
 }
 `,
-		"crates/facade/src/lib.rs": "pub extern crate model_api as model;\n",
-		"crates/app/src/lib.rs": `
+		"crates/model/src/searcher/mod.rs": `
+pub struct Encoding;
+impl Encoding {
+    pub fn new(label: &str) -> Self { Encoding }
+}
+`,
+		"crates/facade/src/lib.rs": "pub extern crate model_api as model;\npub extern crate model_api as searcher;\n",
+		"crates/app/main.rs": `
 pub fn show(stats: &facade::model::Stats) -> u64 { stats.matched_lines() }
 pub fn make() { let _b = facade::model::Builder::new(); }
+pub fn make_encoding() { let _e = facade::searcher::Encoding::new("utf-16"); }
 `,
 	}
 }
@@ -98,17 +105,21 @@ func TestRustOwnerFacadeReexportChain(t *testing.T) {
 			rustFacadeManifests(t, g)
 			ResolveRustScopeCalls(g)
 
-			show := requireRustNode(t, g, "show", "crates/app/src/lib.rs", graph.KindFunction)
-			makeFn := requireRustNode(t, g, "make", "crates/app/src/lib.rs", graph.KindFunction)
+			show := requireRustNode(t, g, "show", "crates/app/main.rs", graph.KindFunction)
+			makeFn := requireRustNode(t, g, "make", "crates/app/main.rs", graph.KindFunction)
+			encodingFn := requireRustNode(t, g, "make_encoding", "crates/app/main.rs", graph.KindFunction)
 			matched := requireRustNode(t, g, "matched_lines", "crates/model/src/stats.rs", graph.KindMethod)
 			newMethod := requireRustNode(t, g, "new", "crates/model/src/builder.rs", graph.KindMethod)
 
+			encodingNew := requireRustNode(t, g, "new", "crates/model/src/searcher/mod.rs", graph.KindMethod)
 			if tc.want {
 				requireEdge(t, g, show.ID, matched.ID, graph.EdgeCalls, "facade::model::Stats receiver must reach Stats::matched_lines")
 				requireEdge(t, g, makeFn.ID, newMethod.ID, graph.EdgeCalls, "facade::model::Builder::new must reach Builder::new")
+				requireEdge(t, g, encodingFn.ID, encodingNew.ID, graph.EdgeCalls, "facade::searcher::Encoding::new must reach Encoding::new")
 			} else {
 				requireNoEdgeTo(t, g, show.ID, matched.ID, "non-public re-export must not resolve across crates")
 				requireNoEdgeTo(t, g, makeFn.ID, newMethod.ID, "non-public re-export must not resolve across crates")
+				requireNoEdgeTo(t, g, encodingFn.ID, encodingNew.ID, "non-public re-export must not resolve across crates")
 			}
 		})
 	}
@@ -118,14 +129,14 @@ func TestRustOwnerFacadeReexportChain(t *testing.T) {
 // facade, then a setter chained off the constructor result.
 func TestRustOwnerFacadeBuilderChain(t *testing.T) {
 	files := rustFacadeFixture("pub")
-	files["crates/app/src/lib.rs"] = `
+	files["crates/app/main.rs"] = `
 pub fn trim() { facade::model::Builder::new().trim_ascii(true); }
 `
 	g, _, _ := extractRustFixture(t, files)
 	rustFacadeManifests(t, g)
 	ResolveRustScopeCalls(g)
 
-	trim := requireRustNode(t, g, "trim", "crates/app/src/lib.rs", graph.KindFunction)
+	trim := requireRustNode(t, g, "trim", "crates/app/main.rs", graph.KindFunction)
 	trimASCII := requireRustNode(t, g, "trim_ascii", "crates/model/src/builder.rs", graph.KindMethod)
 	requireEdge(t, g, trim.ID, trimASCII.ID, graph.EdgeCalls, "facade-constructed builder must chain to trim_ascii")
 }

@@ -245,6 +245,22 @@ func (idx *rustScopeIndex) rustQualifiedType(node *graph.Node, written string) s
 		return ""
 	}
 	if aliased {
+		// Alias sources are spelled relative to their exporting
+		// module (e.g. `searcher::Config` from lib.rs) while import
+		// sites spell them crate-rooted (`crate::searcher::Config`).
+		// Canonicalize same-crate relatives so identities compare
+		// equal; foreign library heads keep their spelling.
+		head, _, hasSeg := strings.Cut(path, "::")
+		switch head {
+		case "crate", "std", "alloc", "core", "self", "super":
+			return path
+		}
+		if hasSeg && idx.typeAliases != nil && idx.typeAliases.foreign[rustAliasKey{file: node.FilePath, name: head}] {
+			return path
+		}
+		if hasSeg {
+			return "crate::" + path
+		}
 		return path
 	}
 	if strings.Contains(path, "::") {
@@ -262,6 +278,16 @@ func (idx *rustScopeIndex) rustQualifiedType(node *graph.Node, written string) s
 		return "crate::" + module + "::" + path
 	}
 	return path
+}
+
+// rustQualifiedSuffix reports whether one qualified spelling is a
+// segment suffix of the other (crate::searcher::Config vs
+// searcher::Config), for identities spelled from different files.
+func rustQualifiedSuffix(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return strings.HasSuffix(a, "::"+b) || strings.HasSuffix(b, "::"+a)
 }
 
 // rustFieldWalkIdentity walks qualified field identities from the
@@ -312,7 +338,17 @@ func (idx *rustScopeIndex) rustFieldWalkFrom(caller *graph.Node, fields []string
 			if e.variant != "" {
 				continue
 			}
-			if e.repo != caller.RepoPrefix || e.field != f || !current[e.ownerQualified] {
+			if e.repo != caller.RepoPrefix || e.field != f {
+				continue
+			}
+			matched := false
+			for q := range current {
+				if q == e.ownerQualified || rustQualifiedSuffix(q, e.ownerQualified) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
 				continue
 			}
 			if e.typeQualified != "" {
@@ -358,13 +394,14 @@ func (idx *rustScopeIndex) rustFieldRawType(caller *graph.Node, currentType, fie
 	// Qualified owner matches win; base-name matches are the fallback
 	// for identities that could not be qualified. Variant hops match
 	// only that variant's declarations, plain hops only struct fields.
-	var qualifiedRaws, baseRaws map[string]bool
-	var qualifiedNode, baseNode *graph.Node
+	var qualifiedRaws, suffixRaws, baseRaws map[string]bool
+	var qualifiedNode, suffixNode, baseNode *graph.Node
 	for _, e := range entries {
 		if e.repo != caller.RepoPrefix || e.field != field || e.variant != variant {
 			continue
 		}
-		if qualified != "" && e.ownerQualified == qualified {
+		switch {
+		case qualified != "" && e.ownerQualified == qualified:
 			if qualifiedRaws == nil {
 				qualifiedRaws = map[string]bool{}
 			}
@@ -372,7 +409,15 @@ func (idx *rustScopeIndex) rustFieldRawType(caller *graph.Node, currentType, fie
 				qualifiedNode = e.node
 			}
 			qualifiedRaws[e.rawType] = true
-		} else if e.ownerBase == base {
+		case qualified != "" && rustQualifiedSuffix(qualified, e.ownerQualified):
+			if suffixRaws == nil {
+				suffixRaws = map[string]bool{}
+			}
+			if suffixNode == nil {
+				suffixNode = e.node
+			}
+			suffixRaws[e.rawType] = true
+		case e.ownerBase == base:
 			if baseRaws == nil {
 				baseRaws = map[string]bool{}
 			}
@@ -385,7 +430,7 @@ func (idx *rustScopeIndex) rustFieldRawType(caller *graph.Node, currentType, fie
 	for _, pair := range []struct {
 		raws map[string]bool
 		node *graph.Node
-	}{{qualifiedRaws, qualifiedNode}, {baseRaws, baseNode}} {
+	}{{qualifiedRaws, qualifiedNode}, {suffixRaws, suffixNode}, {baseRaws, baseNode}} {
 		if len(pair.raws) == 1 {
 			for r := range pair.raws {
 				return r, pair.node

@@ -371,6 +371,10 @@ type rustScopeIndex struct {
 	// manifestPaths caches each repository's Cargo manifest paths
 	// for lazy library resolution (see repoManifests).
 	manifestPaths map[string][]string
+	// libraryDirs maps a manifest directory to the crate identity
+	// census files under it produced; libraryCrate point-reads only
+	// these manifests (see libraryCrate).
+	libraryDirs map[rustLibraryDirKey]string
 
 	lastOrigin     string
 	lastConfidence float64

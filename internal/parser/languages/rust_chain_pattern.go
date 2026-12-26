@@ -241,12 +241,39 @@ func rustStructPatternField(pattern *sitter.Node, name string, src []byte) (enum
 		binds := false
 		if sub := child.ChildByFieldName("pattern"); sub != nil {
 			binds = rustPatternBinds(sub, name, src)
-		} else if nameNode.Type() == "shorthand_field_identifier" && nameNode.Content(src) == name {
+		} else if nameNode.Content(src) == name {
+			// Shorthand forms (`err`, `ref err`): no subpattern, the
+			// name node itself is the binding.
 			binds = true
 		}
 		if binds {
 			fields[nameNode.Content(src)] = true
 		}
+	}
+	if len(fields) == 0 {
+		// Fallback for shorthand shapes the field_pattern walk misses
+		// (e.g. `ref err` spelling the name node differently): any
+		// binding identifier under a field_pattern names its field.
+		var walkFn func(n *sitter.Node, depth int)
+		walkFn = func(n *sitter.Node, depth int) {
+			if n == nil || depth > 8 {
+				return
+			}
+			if (n.Type() == "identifier" || n.Type() == "shorthand_field_identifier") && n.Content(src) == name {
+				for p := n.Parent(); p != nil && p != sp; p = p.Parent() {
+					if p.Type() == "field_pattern" {
+						if nn := p.ChildByFieldName("name"); nn != nil {
+							fields[nn.Content(src)] = true
+						}
+						break
+					}
+				}
+			}
+			for i := 0; i < int(n.ChildCount()); i++ {
+				walkFn(n.Child(i), depth+1)
+			}
+		}
+		walkFn(sp, 0)
 	}
 	if len(fields) != 1 {
 		return "", "", "", false
