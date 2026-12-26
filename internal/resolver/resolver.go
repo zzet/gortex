@@ -5541,7 +5541,9 @@ func releaseResolverClone(clone *graph.Edge) {
 // calls edge itself refuses). The tests layer follows its calls edge; the
 // resolver never binds it.
 func resolutionExempt(e *graph.Edge) bool {
-	return e != nil && (e.Kind == graph.EdgeTests || (e.Kind == graph.EdgeCalls && e.Meta != nil && e.Meta["via"] == storeFactoryVia))
+	return e != nil && (e.Kind == graph.EdgeTests ||
+		(e.Kind == graph.EdgeCalls && e.Meta != nil &&
+			(e.Meta["via"] == storeFactoryVia || IsSynthesizedBy(e, SynthPythonInit))))
 }
 
 func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string, changed bool) {

@@ -254,6 +254,47 @@ func TestResolvePythonInitCalls_ScopedForFiles(t *testing.T) {
 		requireNoFrameworkGlobalScans(t, trap)
 		assert.Len(t, findCallEdges(trap.Store, "repo/test_child.py::test_child", "repo/base.py::Base.__init__"), 1)
 	})
+
+	t.Run("subclass adding direct init drops stale inherited init edge", func(t *testing.T) {
+		g := graph.New()
+		stale := &graph.Edge{
+			From: "repo/test_child.py::test_child", To: "repo/base.py::Base.__init__",
+			Kind: graph.EdgeCalls, FilePath: "repo/test_child.py", Line: 6,
+			Meta: map[string]any{"via": "constructor"},
+		}
+		StampSynthesizedTyped(stale, SynthPythonInit)
+		g.AddBatch([]*graph.Node{
+			{ID: "repo/base.py", Kind: graph.KindFile, Name: "base.py", FilePath: "repo/base.py", RepoPrefix: "repo", Language: "python"},
+			{ID: "repo/base.py::Base", Kind: graph.KindType, Name: "Base", FilePath: "repo/base.py", RepoPrefix: "repo", Language: "python"},
+			{ID: "repo/base.py::Base.__init__", Kind: graph.KindMethod, Name: "__init__", FilePath: "repo/base.py", RepoPrefix: "repo", Language: "python"},
+			{ID: "repo/child.py", Kind: graph.KindFile, Name: "child.py", FilePath: "repo/child.py", RepoPrefix: "repo", Language: "python"},
+			{ID: "repo/child.py::Child", Kind: graph.KindType, Name: "Child", FilePath: "repo/child.py", RepoPrefix: "repo", Language: "python"},
+			{ID: "repo/child.py::Child.__init__", Kind: graph.KindMethod, Name: "__init__", FilePath: "repo/child.py", RepoPrefix: "repo", Language: "python"},
+			{ID: "repo/test_child.py", Kind: graph.KindFile, Name: "test_child.py", FilePath: "repo/test_child.py", RepoPrefix: "repo", Language: "python"},
+			{ID: "repo/test_child.py::test_child", Kind: graph.KindFunction, Name: "test_child", FilePath: "repo/test_child.py", RepoPrefix: "repo", Language: "python"},
+		}, []*graph.Edge{
+			{From: "repo/base.py::Base.__init__", To: "repo/base.py::Base", Kind: graph.EdgeMemberOf, FilePath: "repo/base.py", Line: 2},
+			{From: "repo/child.py::Child", To: "repo/base.py::Base", Kind: graph.EdgeExtends, FilePath: "repo/child.py", Line: 3},
+			{From: "repo/child.py::Child.__init__", To: "repo/child.py::Child", Kind: graph.EdgeMemberOf, FilePath: "repo/child.py", Line: 4},
+			{From: "repo/test_child.py::test_child", To: "repo/child.py::Child", Kind: graph.EdgeCalls, FilePath: "repo/test_child.py", Line: 6},
+			stale,
+		})
+		trap := &frameworkScopeTrapStore{Store: g}
+		RunFrameworkSynthesizersScopedForFiles(trap, map[string]bool{"repo": true}, []string{"repo/child.py"}, false)
+		requireNoFrameworkGlobalScans(t, trap)
+		assert.Empty(t, findCallEdges(trap.Store, "repo/test_child.py::test_child", "repo/base.py::Base.__init__"))
+		assert.Len(t, findCallEdges(trap.Store, "repo/test_child.py::test_child", "repo/child.py::Child.__init__"), 1)
+	})
+
+	t.Run("parked synthesized init call is exempt from bare-name resolution", func(t *testing.T) {
+		parked := &graph.Edge{
+			From: "repo/test_child.py::test_child", To: "unresolved::__init__",
+			Kind: graph.EdgeCalls, FilePath: "repo/test_child.py", Line: 6,
+			Meta: map[string]any{"via": "constructor"},
+		}
+		StampSynthesizedTyped(parked, SynthPythonInit)
+		assert.True(t, resolutionExempt(parked))
+	})
 }
 
 type pythonInitWalkSpyStore struct {

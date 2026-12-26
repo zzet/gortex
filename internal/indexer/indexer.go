@@ -6981,6 +6981,9 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 			} else if !graph.IsResolvableRefEdge(e.Kind) {
 				continue
 			}
+			if resolver.IsSynthesizedBy(e, resolver.SynthPythonInit) {
+				continue
+			}
 			oldTo := e.To
 			if jsBindings && parkExactCall(e) {
 				if bindingCallers != nil {

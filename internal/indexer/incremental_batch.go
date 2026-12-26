@@ -2321,6 +2321,9 @@ func planIncomingRestub(
 				if edge == nil || !graph.IsResolvableRefEdge(edge.Kind) || graph.IsUnresolvedTarget(edge.To) {
 					continue
 				}
+				if restub && resolver.IsSynthesizedBy(edge, resolver.SynthPythonInit) {
+					continue
+				}
 				if _, sourceEvicted := evicted[edge.From]; sourceEvicted {
 					continue
 				}
@@ -2464,6 +2467,12 @@ func planIncomingRestub(
 					}
 					carriedSeen[edge] = struct{}{}
 					carried = append(carried, edge)
+					continue
+				}
+				if resolver.IsSynthesizedBy(edge, resolver.SynthPythonInit) {
+					// Synthesized Python constructor -> __init__ edges are owned
+					// by ResolvePythonInitCalls; drop on eviction instead of
+					// parking under a bare `unresolved::__init__` stub.
 					continue
 				}
 				edgeStub, isRenamed := restubStubForEdge(edge, node, defaultStub)
