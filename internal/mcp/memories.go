@@ -37,8 +37,12 @@ type memoryManager struct {
 	store   persistence.MemoryStore
 	sidecar *persistence.SidecarStore
 	repoKey string
-	openErr error
-	logger  *zap.Logger
+	// sidecarPath / legacyDir are what an open (or a retry of a failed one)
+	// needs. Empty when the manager was built without a cache dir.
+	sidecarPath string
+	legacyDir   string
+	openErr     error
+	logger      *zap.Logger
 }
 
 // newMemoryManager constructs a manager, lazily loading any existing
@@ -46,36 +50,62 @@ type memoryManager struct {
 // manager. The sidecar lives at <cacheDir>/sidecar.sqlite; any legacy
 // memories.gob.gz under the per-repo cache subdir is imported once,
 // then renamed to *.bak.
-func newMemoryManager(cacheDir, repoPath string, loggers ...*zap.Logger) *memoryManager {
-	mm := &memoryManager{}
-	if len(loggers) > 0 {
-		mm.logger = loggers[0]
-	}
+func newMemoryManager(cacheDir, repoPath string, logger *zap.Logger) *memoryManager {
+	mm := &memoryManager{logger: logger}
 	if cacheDir == "" || repoPath == "" {
 		return mm
 	}
-	sidecarPath := persistence.DefaultSidecarPath(cacheDir)
-	sidecar, err := persistence.OpenSidecar(sidecarPath)
-	if err != nil || sidecar == nil {
-		if err == nil {
-			err = fmt.Errorf("memories sidecar unavailable at %s", sidecarPath)
+	mm.sidecarPath = persistence.DefaultSidecarPath(cacheDir)
+	mm.repoKey = persistence.RepoCacheKey(repoPath)
+	mm.legacyDir = persistence.MemoriesDir(cacheDir, repoPath)
+	// The error is kept on mm.openErr so the first caller surfaces it.
+	_ = mm.openLocked()
+	return mm
+}
+
+// openLocked makes sure the store is open, retrying an open that failed at
+// construction. OpenSidecar caches only successful opens, so a transient
+// failure (another process holding the file during the rollback→WAL
+// conversion, routine on Windows) otherwise leaves the manager unable to
+// save until the process restarts. Callers hold mm.mu (or are the
+// constructor, before the manager is shared).
+func (mm *memoryManager) openLocked() error {
+	if mm.sidecar == nil && mm.sidecarPath != "" {
+		sidecar, err := persistence.OpenSidecar(mm.sidecarPath)
+		if err != nil || sidecar == nil {
+			if err == nil {
+				err = fmt.Errorf("memories sidecar unavailable at %s", mm.sidecarPath)
+			}
+			if mm.openErr == nil {
+				mm.warn("open memories sidecar failed", zap.String("path", mm.sidecarPath), zap.Error(err))
+			}
+			mm.openErr = err
+			return err
 		}
-		mm.openErr = err
-		mm.warn("open memories sidecar failed", zap.String("path", sidecarPath), zap.Error(err))
-		return mm
+		mm.sidecar = sidecar
+		mm.openErr = nil
+		if err := sidecar.MigrateLegacyMemories(mm.repoKey, mm.legacyDir); err != nil {
+			mm.warn("migrate legacy memories failed", zap.Error(err))
+		}
+		rows, err := sidecar.LoadMemoriesRows(mm.repoKey)
+		if err != nil {
+			mm.warn("load memories failed", zap.Error(err))
+		} else {
+			mm.store.Entries = rows
+		}
+		return nil
 	}
-	return newMemoryManagerFromSidecar(sidecar, persistence.RepoCacheKey(repoPath), persistence.MemoriesDir(cacheDir, repoPath), mm.logger)
+	// A manager that was deliberately built with no cache dir is
+	// in-memory only; one whose open failed reports that failure.
+	return mm.openErr
 }
 
 // newMemoryManagerFromSidecar builds a memory manager bound to an
 // already-open sidecar + repo key, importing legacyDir/memories.gob.gz
 // once. Used by the daemon path where the sidecar is opened once and
 // shared across managers.
-func newMemoryManagerFromSidecar(sidecar *persistence.SidecarStore, repoKey, legacyDir string, loggers ...*zap.Logger) *memoryManager {
-	mm := &memoryManager{sidecar: sidecar, repoKey: repoKey}
-	if len(loggers) > 0 {
-		mm.logger = loggers[0]
-	}
+func newMemoryManagerFromSidecar(sidecar *persistence.SidecarStore, repoKey, legacyDir string, logger *zap.Logger) *memoryManager {
+	mm := &memoryManager{sidecar: sidecar, repoKey: repoKey, legacyDir: legacyDir, logger: logger}
 	if sidecar != nil {
 		if err := sidecar.MigrateLegacyMemories(repoKey, legacyDir); err != nil {
 			mm.warn("migrate legacy memories failed", zap.Error(err))
@@ -275,8 +305,8 @@ func (mm *memoryManager) Delete(id string) error {
 	if idx < 0 {
 		return nil
 	}
-	if mm.openErr != nil {
-		return mm.openErr
+	if err := mm.openLocked(); err != nil {
+		return err
 	}
 	if mm.sidecar != nil {
 		if err := mm.sidecar.DeleteMemory(mm.repoKey, id); err != nil {
@@ -419,8 +449,8 @@ func (mm *memoryManager) findLocked(id string) int {
 // persistLocked writes a single memory row to the sidecar. No-op for
 // an in-memory-only manager. Callers hold mm.mu.
 func (mm *memoryManager) persistLocked(e persistence.MemoryEntry) error {
-	if mm.openErr != nil {
-		return mm.openErr
+	if err := mm.openLocked(); err != nil {
+		return err
 	}
 	if mm.sidecar == nil {
 		return nil

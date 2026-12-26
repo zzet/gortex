@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -38,8 +39,15 @@ type scopeStore struct {
 	mu      sync.Mutex
 	sidecar *persistence.SidecarStore
 	byName  map[string]SavedScope
-	openErr error
-	logger  *zap.Logger
+	// legacyPath / sidecarPath are what an open (or a retry of a failed one)
+	// needs; loaded records that byName has been hydrated from the store.
+	// A first load that failed leaves loaded false, so the next lookup
+	// retries it instead of serving an empty scope list until restart.
+	legacyPath  string
+	sidecarPath string
+	loaded      bool
+	openErr     error
+	logger      *zap.Logger
 }
 
 // scopesFilePath returns the legacy on-disk location of the saved-scope
@@ -58,41 +66,66 @@ func scopesFilePath() string {
 // legacy scopes.json path. Any scopes.json present is imported once,
 // then the in-memory map is hydrated from the sidecar. A nil sidecar
 // (open failure) yields an in-memory-only store.
-func newScopeStore(legacyPath string, loggers ...*zap.Logger) *scopeStore {
-	sidecarPath := persistence.DefaultSidecarPath(filepath.Dir(legacyPath))
-	sidecar, err := persistence.OpenSidecar(sidecarPath)
-	st := newScopeStoreFromSidecar(sidecar, legacyPath, loggers...)
-	st.openErr = err
-	if err != nil {
-		st.warn("open scope store sidecar failed", zap.String("path", sidecarPath), zap.Error(err))
+func newScopeStore(legacyPath string, logger *zap.Logger) *scopeStore {
+	st := &scopeStore{
+		byName:      map[string]SavedScope{},
+		legacyPath:  legacyPath,
+		sidecarPath: persistence.DefaultSidecarPath(filepath.Dir(legacyPath)),
+		logger:      logger,
 	}
+	st.syncLocked()
 	return st
 }
 
 // newScopeStoreFromSidecar builds a scope store bound to an already-open
 // sidecar, importing legacyPath/scopes.json once. Used by the daemon
 // path where the sidecar is opened once and shared.
-func newScopeStoreFromSidecar(sidecar *persistence.SidecarStore, legacyPath string, loggers ...*zap.Logger) *scopeStore {
-	st := &scopeStore{sidecar: sidecar, byName: map[string]SavedScope{}}
-	if len(loggers) > 0 {
-		st.logger = loggers[0]
-	}
-	if sidecar != nil {
-		if err := sidecar.MigrateLegacyScopes(legacyPath); err != nil {
-			st.warn("migrate legacy scopes failed", zap.Error(err))
-		}
-		rows, err := sidecar.LoadScopes()
-		if err != nil {
-			st.warn("load saved scopes failed", zap.Error(err))
-		} else {
-			for _, r := range rows {
-				if r.Name != "" {
-					st.byName[r.Name] = SavedScope{Name: r.Name, Description: r.Description, Repos: r.Repos, Paths: r.Paths}
-				}
-			}
-		}
-	}
+func newScopeStoreFromSidecar(sidecar *persistence.SidecarStore, legacyPath string, logger *zap.Logger) *scopeStore {
+	st := &scopeStore{sidecar: sidecar, byName: map[string]SavedScope{}, legacyPath: legacyPath, logger: logger}
+	st.syncLocked()
 	return st
+}
+
+// syncLocked opens the store when there is not one yet — a first open may
+// have failed transiently, and OpenSidecar caches only successful opens —
+// imports a legacy scopes.json once, then hydrates the in-memory map. The
+// hydration is repeated on the next call when it failed (loaded stays
+// false), so a store that could not be read does not report an empty scope
+// list for the rest of the process. Callers hold st.mu (or are the
+// constructor, before the store is shared).
+func (st *scopeStore) syncLocked() {
+	if st.sidecar == nil && st.sidecarPath != "" {
+		sidecar, err := persistence.OpenSidecar(st.sidecarPath)
+		if err != nil || sidecar == nil {
+			if err == nil {
+				err = fmt.Errorf("scope sidecar unavailable at %s", st.sidecarPath)
+			}
+			if st.openErr == nil {
+				st.warn("open scope store sidecar failed", zap.String("path", st.sidecarPath), zap.Error(err))
+			}
+			st.openErr = err
+			return
+		}
+		st.sidecar = sidecar
+		st.openErr = nil
+	}
+	if st.sidecar == nil || st.loaded {
+		return
+	}
+	if err := st.sidecar.MigrateLegacyScopes(st.legacyPath); err != nil {
+		st.warn("migrate legacy scopes failed", zap.Error(err))
+	}
+	rows, err := st.sidecar.LoadScopes()
+	if err != nil {
+		st.warn("load saved scopes failed", zap.Error(err))
+		return
+	}
+	for _, r := range rows {
+		if r.Name != "" {
+			st.byName[r.Name] = SavedScope{Name: r.Name, Description: r.Description, Repos: r.Repos, Paths: r.Paths}
+		}
+	}
+	st.loaded = true
 }
 
 func (st *scopeStore) warn(msg string, fields ...zap.Field) {
@@ -104,6 +137,7 @@ func (st *scopeStore) warn(msg string, fields ...zap.Field) {
 func (st *scopeStore) get(name string) (SavedScope, bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	st.syncLocked()
 	sc, ok := st.byName[name]
 	return sc, ok
 }
@@ -111,6 +145,7 @@ func (st *scopeStore) get(name string) (SavedScope, bool) {
 func (st *scopeStore) list() []SavedScope {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	st.syncLocked()
 	out := make([]SavedScope, 0, len(st.byName))
 	for _, sc := range st.byName {
 		out = append(out, sc)
@@ -122,6 +157,7 @@ func (st *scopeStore) list() []SavedScope {
 func (st *scopeStore) put(sc SavedScope) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	st.syncLocked()
 	if st.openErr != nil {
 		return st.openErr
 	}
@@ -139,6 +175,7 @@ func (st *scopeStore) put(sc SavedScope) error {
 func (st *scopeStore) remove(name string) (bool, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	st.syncLocked()
 	if _, ok := st.byName[name]; !ok {
 		return false, nil
 	}

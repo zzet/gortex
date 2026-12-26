@@ -47,6 +47,9 @@ type notebookManager struct {
 	mu      sync.Mutex
 	sidecar *persistence.SidecarStore
 	repoKey string
+	// sidecarPath is where the store lives; kept so a failed open can be
+	// retried. Empty when the manager was built without a repo path.
+	sidecarPath string
 	// legacyDir is the historical <repoPath>/.gortex/notebook/ markdown
 	// directory, kept so the one-shot migration can find + rename old
 	// <id>.md files. Empty when uninitialised.
@@ -59,41 +62,65 @@ type notebookManager struct {
 	logger  *zap.Logger
 }
 
+// errNotebookUninitialised is the no-disk manager's error: the manager was
+// built without a repo path, so there is no store at all (distinct from a
+// store that exists but could not be opened).
+var errNotebookUninitialised = errors.New("notebook is not initialised")
+
 // newNotebookManager returns a manager whose sidecar DB lives at
 // <repoPath>/.gortex/sidecar.sqlite. Empty repoPath yields a no-disk
 // manager (the methods are still safe to call, they just no-op the
 // persistence and Save returns an honest "not initialised" error). Any
 // legacy <repoPath>/.gortex/notebook/<id>.md files are imported once,
 // then renamed to <id>.md.bak.
-func newNotebookManager(repoPath string, loggers ...*zap.Logger) *notebookManager {
-	nm := &notebookManager{}
-	if len(loggers) > 0 {
-		nm.logger = loggers[0]
-	}
+func newNotebookManager(repoPath string, logger *zap.Logger) *notebookManager {
+	nm := &notebookManager{logger: logger}
 	if repoPath == "" {
 		return nm
 	}
 	gortexDir := filepath.Join(repoPath, ".gortex")
-	sidecarPath := persistence.DefaultSidecarPath(gortexDir)
-	sidecar, err := persistence.OpenSidecar(sidecarPath)
+	nm.sidecarPath = persistence.DefaultSidecarPath(gortexDir)
+	nm.repoKey = persistence.RepoCacheKey(repoPath)
+	nm.legacyDir = filepath.Join(gortexDir, "notebook")
+	nm.ttl = 30 * 24 * time.Hour
+	// The error is kept on nm.openErr so the first caller surfaces it.
+	_ = nm.openLocked()
+	return nm
+}
+
+// openLocked makes sure the store is open, retrying an open that failed at
+// construction. OpenSidecar caches only successful opens, so a transient
+// failure — another process holding the file during the rollback→WAL
+// conversion, which is routine on Windows — otherwise leaves the manager
+// unwritable until the process restarts. Callers hold nm.mu (or are the
+// constructor, before the manager is shared).
+func (nm *notebookManager) openLocked() error {
+	if nm.sidecar != nil {
+		return nil
+	}
+	if nm.sidecarPath == "" {
+		if nm.openErr != nil {
+			return nm.openErr
+		}
+		return errNotebookUninitialised
+	}
+	sidecar, err := persistence.OpenSidecar(nm.sidecarPath)
 	if err != nil || sidecar == nil {
 		if err == nil {
-			err = fmt.Errorf("notebook sidecar unavailable at %s", sidecarPath)
+			err = fmt.Errorf("notebook sidecar unavailable at %s", nm.sidecarPath)
+		}
+		if nm.openErr == nil {
+			nm.warn("open notebook sidecar failed", zap.String("path", nm.sidecarPath), zap.Error(err))
 		}
 		nm.openErr = err
-		nm.warn("open notebook sidecar failed", zap.String("path", sidecarPath), zap.Error(err))
-		return nm
-	}
-	repoKey := persistence.RepoCacheKey(repoPath)
-	legacyDir := filepath.Join(gortexDir, "notebook")
-	if err := sidecar.MigrateLegacyNotebook(repoKey, legacyDir, importLegacyNotebookMD); err != nil {
-		nm.warn("migrate legacy notebook failed", zap.Error(err))
+		return err
 	}
 	nm.sidecar = sidecar
-	nm.repoKey = repoKey
-	nm.legacyDir = legacyDir
-	nm.ttl = 30 * 24 * time.Hour
-	return nm
+	nm.openErr = nil
+	if err := sidecar.MigrateLegacyNotebook(nm.repoKey, nm.legacyDir, importLegacyNotebookMD); err != nil {
+		nm.warn("migrate legacy notebook failed", zap.Error(err))
+	}
+	return nil
 }
 
 func (nm *notebookManager) warn(msg string, fields ...zap.Field) {
@@ -162,11 +189,8 @@ func (nm *notebookManager) Save(entry notebookEntry) (notebookEntry, error) {
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
 
-	if nm.sidecar == nil {
-		if nm.openErr != nil {
-			return notebookEntry{}, fmt.Errorf("notebook storage unavailable: %w", nm.openErr)
-		}
-		return notebookEntry{}, errors.New("notebook is not initialised")
+	if err := nm.openLocked(); err != nil {
+		return notebookEntry{}, fmt.Errorf("notebook storage unavailable: %w", err)
 	}
 
 	if entry.ID == "" {
@@ -198,11 +222,8 @@ func (nm *notebookManager) Get(id string) (notebookEntry, bool) {
 func (nm *notebookManager) GetChecked(id string) (notebookEntry, bool, error) {
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
-	if nm.openErr != nil {
-		return notebookEntry{}, false, nm.openErr
-	}
-	if nm.sidecar == nil {
-		return notebookEntry{}, false, nil
+	if err := nm.openLocked(); err != nil {
+		return notebookEntry{}, false, err
 	}
 	row, ok, err := nm.sidecar.GetNotebookRowChecked(nm.repoKey, id)
 	if err != nil {
@@ -216,12 +237,17 @@ func (nm *notebookManager) GetChecked(id string) (notebookEntry, bool, error) {
 }
 
 // Delete removes an entry. Missing entries are not errors — callers
-// can use Delete unconditionally.
+// can use Delete unconditionally. A store that failed to open is, like every
+// other method here, reported rather than passed off as a successful delete.
 func (nm *notebookManager) Delete(id string) error {
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
-	if nm.sidecar == nil {
-		return nil
+	if err := nm.openLocked(); err != nil {
+		if errors.Is(err, errNotebookUninitialised) {
+			// No-disk manager: nothing was ever persisted, so nothing to delete.
+			return nil
+		}
+		return err
 	}
 	return nm.sidecar.DeleteNotebook(nm.repoKey, id)
 }
@@ -243,11 +269,8 @@ func (nm *notebookManager) ListChecked() ([]notebookEntry, error) {
 }
 
 func (nm *notebookManager) listLocked() ([]notebookEntry, error) {
-	if nm.openErr != nil {
-		return nil, nm.openErr
-	}
-	if nm.sidecar == nil {
-		return nil, nil
+	if err := nm.openLocked(); err != nil {
+		return nil, err
 	}
 	rows, err := nm.sidecar.LoadNotebookRows(nm.repoKey)
 	if err != nil {
@@ -308,11 +331,8 @@ func (nm *notebookManager) FindChecked(query string) ([]notebookEntry, error) {
 func (nm *notebookManager) MarkUsed(id string) (notebookEntry, error) {
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
-	if nm.openErr != nil {
-		return notebookEntry{}, nm.openErr
-	}
-	if nm.sidecar == nil {
-		return notebookEntry{}, fmt.Errorf("notebook is not initialised")
+	if err := nm.openLocked(); err != nil {
+		return notebookEntry{}, err
 	}
 	row, ok, err := nm.sidecar.GetNotebookRowChecked(nm.repoKey, id)
 	if err != nil {
