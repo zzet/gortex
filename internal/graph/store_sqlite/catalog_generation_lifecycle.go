@@ -61,7 +61,7 @@ func (c *Catalog) BeginViewGenerationRetirement(ctx context.Context, generationI
 		if err != nil {
 			return err
 		}
-		if referenced {
+		if referenced || (state == ViewGenerationReady && c.store.refFlights.hold(generationID)) {
 			return fmt.Errorf("%w: generation %d", ErrCatalogGenerationReferenced, generationID)
 		}
 		// Interrupted chunked sweeping can resume without an idle metadata write.

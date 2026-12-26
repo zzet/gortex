@@ -281,6 +281,7 @@ func parseTreeInventory(out []byte, keepNonContent bool) ([]string, map[string]*
 		meta := FileMeta{Path: rel, Size: size, Mode: fs.FileMode(mode & 0o777)}
 		if kind == modeSymlink {
 			meta.Symlink = true
+			meta.SymlinkBlob = true
 			meta.Mode = fs.ModeSymlink | 0o777
 		}
 		if _, dup := entries[rel]; !dup {

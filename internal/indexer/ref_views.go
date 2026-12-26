@@ -37,16 +37,15 @@ import (
 //     next selection. Idle movement therefore costs nothing: no watcher, no
 //     poll, no build. The cost is three git plumbing calls per selection.
 //
-//   - Two selections of one view share one build. The catalog's partial unique
-//     index on the in-flight builds is the lock, so the loser is handed the
-//     winner's build token rather than starting a second pass that would
-//     produce byte-identical payload.
+//   - Equivalent selectors over a certified, immutable base share one catalog
+//     claim. They share neither route epochs nor resolution metadata. A mutable
+//     base or degraded input cohort only coalesces within the same selector.
 //
 //   - What a build produces is adopted only if the world still agrees with it.
 //     A build takes as long as it takes, and a ref can move twice in that
 //     window. The publish step re-resolves the selector and re-reads the view
-//     under the epoch the build captured; a tree that moved makes the finished
-//     generation superseded rather than active. The one movement that does NOT
+//     under its captured epoch. A moved tree disqualifies that selector, not
+//     the others waiting on the same payload. The one movement that does NOT
 //     cost a rebuild is a new commit carrying the same tree — a rebase, an
 //     amend, an empty commit — because the payload is a function of the tree.
 //     That case adopts the generation and stamps the new commit beside it.
@@ -286,6 +285,7 @@ type RefViewManager struct {
 	leases          *graphview.LeaseManager
 	extractors      string
 	resolverVersion string
+	builderPolicy   string
 
 	// identityMu guards the per-target identity keys below.
 	//
@@ -369,6 +369,7 @@ func NewRefViewManager(cfg RefViewManagerConfig) (*RefViewManager, error) {
 		leases:            cfg.Leases,
 		extractors:        cfg.Builder.extractorVersionsFingerprint(),
 		resolverVersion:   resolverVersionFingerprint(),
+		builderPolicy:     refViewBuilderPolicy(cfg.Builder),
 		identityKeys:      map[string]refViewIdentityKeys{},
 		identityRefused:   map[string]refViewIdentityKeys{},
 		buildBarrier:      cfg.buildBarrier,
@@ -477,12 +478,12 @@ func (m *RefViewManager) EnsureRefView(ctx context.Context, req RefViewRequest) 
 		return RefViewResult{}, err
 	}
 	if !current {
-		coalesced, onto, err := m.coalesced(ctx, view, base, resolved, fingerprint)
+		build, inFlight, err := m.coalesced(ctx, view, base, resolved, fingerprint)
 		if err != nil {
 			return RefViewResult{}, err
 		}
-		if onto {
-			return coalesced, nil
+		if inFlight {
+			return m.followBuild(ctx, req, view, build, base, resolved, identity)
 		}
 	}
 
@@ -490,7 +491,12 @@ func (m *RefViewManager) EnsureRefView(ctx context.Context, req RefViewRequest) 
 	if err != nil {
 		return RefViewResult{}, err
 	}
-	if current {
+	// A concurrent selection may have changed the desire before our reread.
+	// Never borrow its epoch to stamp our metadata onto another payload.
+	if view.DesiredBuildFingerprint != fingerprint || view.DesiredTree != resolved.TreeOID {
+		return m.superseded(view, resolved, false), nil
+	}
+	if current && view.ActiveBuildFingerprint == fingerprint && view.ActiveGenerationID > 0 {
 		return m.adoptMetadata(ctx, view, resolved)
 	}
 	return m.startBuild(ctx, req, view, base, resolved, identity, fingerprint)
@@ -663,51 +669,24 @@ func (m *RefViewManager) activeIsCurrent(
 	return found && servableGeneration(row.State), nil
 }
 
-// coalesced answers a selection whose build is already in flight, from the
-// read pool alone.
-//
-// This is the answer that must never queue. Everything it needs is a read —
-// that the row already wants exactly this tree under exactly this
-// fingerprint, and that the attempt holding the slot is still alive — and the
-// store answers reads on a pool the writer's saturation does not reach.
-// Reaching the same conclusion through the writer meant every selection of a
-// building view waited out the build it was about to report, because the
-// build is what holds the mutation gate.
-//
-// The desire is checked, not re-stamped. The fast path answers only when what
-// the desire write WOULD record is already what the row says, so declining to
-// write it leaves the catalog in the state the slow path would have left it
-// in; anything else falls through and writes. What a coalescing selection
-// then skips is the selection clock beside it, which nothing reads back and
-// the next selection re-stamps.
+// A matching desire can join from the read pool without waiting for the
+// writer. A previous attempt may have left the desire but no live participant.
 func (m *RefViewManager) coalesced(
 	ctx context.Context,
 	view store_sqlite.RefView,
 	base primaryBase,
 	resolved gitstate.ResolvedSelector,
 	fingerprint string,
-) (RefViewResult, bool, error) {
+) (store_sqlite.RefViewBuild, bool, error) {
 	if view.DesiredTree != resolved.TreeOID || view.DesiredBuildFingerprint != fingerprint {
-		return RefViewResult{}, false, nil
+		return store_sqlite.RefViewBuild{}, false, nil
 	}
-	build, inFlight, err := m.catalog.InFlightRefViewBuild(ctx, store_sqlite.RefViewBuildKey{
+	return m.catalog.InFlightRefViewBuild(ctx, store_sqlite.RefViewBuildKey{
 		RefViewID:        view.RefViewID,
 		DesiredTree:      resolved.TreeOID,
 		BaseGenerationID: base.generationID,
 		BuildFingerprint: fingerprint,
 	}, time.Now().Unix()-int64(m.buildLiveness/time.Second))
-	if err != nil || !inFlight {
-		return RefViewResult{}, false, err
-	}
-	viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewCoalesced)
-	m.logger.Debug("ref view manager: selection coalesced onto a running build off the read pool",
-		zap.String("ref_view", view.RefViewID), zap.String("build_token", build.BuildToken))
-	return RefViewResult{
-		RefViewID:  view.RefViewID,
-		Resolved:   resolved,
-		State:      store_sqlite.RefViewBuilding,
-		BuildToken: build.BuildToken,
-	}, true, nil
 }
 
 // desire records what this selection resolved to and re-reads the row.
@@ -820,6 +799,7 @@ func (m *RefViewManager) startBuild(
 		CreatedAt:          now,
 		LastProgress:       now,
 	}
+	flight := m.catalog.RegisterRefPayload(attempt)
 	var claimed store_sqlite.RefViewBuild
 	err := m.withWriter(ctx, func(writeCtx context.Context) error {
 		var claimErr error
@@ -827,24 +807,30 @@ func (m *RefViewManager) startBuild(
 			writeCtx, attempt, now-int64(m.buildLiveness/time.Second))
 		return claimErr
 	})
-	if err != nil {
-		if errors.Is(err, store_sqlite.ErrRefViewBuildInFlight) {
-			viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewCoalesced)
-			// The build token is the id the caller polls on, so it is what
-			// makes two selections of one tree legible as one build.
-			m.logger.Debug("ref view manager: selection coalesced onto a running build",
-				zap.String("ref_view", view.RefViewID),
-				zap.String("build_token", claimed.BuildToken))
-			return RefViewResult{
-				RefViewID:  view.RefViewID,
-				Resolved:   resolved,
-				State:      store_sqlite.RefViewBuilding,
-				BuildToken: claimed.BuildToken,
-			}, nil
+	if err != nil || claimed.State == store_sqlite.ViewGenerationReady {
+		flight.Leave(view, false, nil)
+		if err == nil {
+			return m.adoptPayload(ctx, req, view, claimed, base, claimed.GenerationID, false)
 		}
-		return RefViewResult{}, err
+		if !errors.Is(err, store_sqlite.ErrRefViewBuildInFlight) {
+			return RefViewResult{}, err
+		}
+		return m.followBuild(ctx, req, view, claimed, base, resolved, identity)
 	}
-	return m.runDetached(ctx, req, view, claimed, base, resolved, identity)
+	return m.runDetached(ctx, req, view, claimed, base, resolved, identity, flight)
+}
+
+func (m *RefViewManager) followBuild(
+	ctx context.Context, req RefViewRequest, view store_sqlite.RefView, build store_sqlite.RefViewBuild,
+	base primaryBase, resolved gitstate.ResolvedSelector, identity GenerationIdentity,
+) (RefViewResult, error) {
+	viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewCoalesced)
+	if build.RefViewID != view.RefViewID {
+		if flight := m.catalog.JoinRefPayload(build.BuildToken, view); flight != nil {
+			return m.runDetached(ctx, req, view, build, base, resolved, identity, flight)
+		}
+	}
+	return m.building(view, build, resolved), nil
 }
 
 // runDetached runs a claimed build on a context the request cannot cancel, and
@@ -870,7 +856,9 @@ func (m *RefViewManager) runDetached(
 	base primaryBase,
 	resolved gitstate.ResolvedSelector,
 	identity GenerationIdentity,
+	flight *store_sqlite.RefPayloadFlight,
 ) (RefViewResult, error) {
+	owner := build.RefViewID == view.RefViewID
 	type outcome struct {
 		result RefViewResult
 		err    error
@@ -882,11 +870,41 @@ func (m *RefViewManager) runDetached(
 	if admissionErr != nil {
 		closingCtx, cancel := context.WithTimeout(context.Background(), m.writerBudget)
 		defer cancel()
-		m.completeBuild(closingCtx, build, store_sqlite.ViewGenerationFailed, 0, admissionErr.Error())
+		if owner {
+			m.completeBuild(closingCtx, build, store_sqlite.ViewGenerationFailed, 0, admissionErr.Error())
+		}
+		if id := flight.Leave(view, false, nil); id > 0 {
+			m.supersede(closingCtx, build, id)
+		}
 		return RefViewResult{}, admissionErr
 	}
 	go func() {
 		defer releaseBuild()
+		var finished outcome
+		defer func() {
+			var physicalErr error
+			if owner && finished.result.Built && buildCtx.Err() == nil {
+				physicalErr = finished.err
+			}
+			if id := flight.Leave(view, finished.result.State == store_sqlite.RefViewReady, physicalErr); id > 0 {
+				m.supersede(buildCtx, build, id)
+			}
+			done <- finished
+		}()
+		if !owner {
+			id, err := flight.Wait(buildCtx)
+			switch {
+			case buildCtx.Err() != nil:
+				finished.err = buildCtx.Err()
+			case err != nil:
+				finished.result, finished.err = m.failed(buildCtx, view, err)
+			case id == 0: // deferral or cancelled owner, not a failed build
+				finished.result = m.superseded(view, resolved, false)
+			default:
+				finished.result, finished.err = m.adoptPayload(buildCtx, req, view, build, base, id, false)
+			}
+			return
+		}
 		stop := m.heartbeat(buildCtx, build)
 		defer stop()
 		buildCtx := m.gate.withAttempt(buildCtx, "ref_view", view.RefViewID, nil)
@@ -900,14 +918,10 @@ func (m *RefViewManager) runDetached(
 					zap.String("ref_view", view.RefViewID),
 					zap.String("build_token", build.BuildToken),
 					zap.Error(err))
-				done <- outcome{result: RefViewResult{
-					RefViewID: view.RefViewID,
-					Resolved:  resolved,
-					State:     store_sqlite.RefViewBuilding,
-				}}
+				finished.result = m.building(view, store_sqlite.RefViewBuild{}, resolved)
 				return
 			}
-			done <- outcome{err: waitErr}
+			finished.err = waitErr
 			return
 		}
 		defer release()
@@ -915,9 +929,8 @@ func (m *RefViewManager) runDetached(
 			Kind: "ref_view", Root: req.RepoDir, Reason: view.RefViewID,
 			Priority: viewBuildPriorityLabel(ViewBuildInteractive),
 		})()
-		result, err := m.runBuild(buildCtx, req, view, build, base, resolved, identity)
-		attemptFrom(buildCtx).finishRef(result, err)
-		done <- outcome{result: result, err: err}
+		finished.result, finished.err = m.runBuild(buildCtx, req, view, build, base, resolved, identity, flight)
+		attemptFrom(buildCtx).finishRef(finished.result, finished.err)
 	}()
 
 	if !m.gate.Admitted() {
@@ -1031,6 +1044,7 @@ func (m *RefViewManager) runBuild(
 	base primaryBase,
 	resolved gitstate.ResolvedSelector,
 	identity GenerationIdentity,
+	flight *store_sqlite.RefPayloadFlight,
 ) (RefViewResult, error) {
 	var generationID int64
 	var report BuildReport
@@ -1045,9 +1059,10 @@ func (m *RefViewManager) runBuild(
 	if moved {
 		m.logger.Debug("ref view manager: base replaced while its build waited",
 			zap.String("ref_view", view.RefViewID), zap.Int64("base_generation", base.generationID))
-		retry := m.superseded(ctx, build, 0, view, resolved)
-		retry.Built = false
-		return retry, nil
+		// Nothing was built, so no flight closes this claim. Its followers
+		// see no payload and select again too.
+		m.completeBuild(ctx, build, store_sqlite.ViewGenerationSuperseded, 0, "")
+		return m.superseded(view, resolved, false), nil
 	}
 	if buildErr == nil {
 		buildErr = err
@@ -1083,17 +1098,39 @@ func (m *RefViewManager) runBuild(
 		m.logger.Warn("ref view manager: build closure truncated", fields...)
 	}
 
-	// Revalidation, git side: what does the selector name now? A tree that
-	// moved means the payload describes a state the view has left.
+	if flight != nil {
+		flight.Publish(generationID)
+	}
+	result, err := m.adoptPayload(ctx, req, view, build, base, generationID, true)
+	if flight == nil && result.State != store_sqlite.RefViewReady {
+		m.supersede(ctx, build, generationID)
+	}
+	return result, err
+}
+
+// Resolve each participant independently, including the first selector to hit
+// an already published payload after restart. Never copy the claimant's commit.
+func (m *RefViewManager) adoptPayload(
+	ctx context.Context,
+	req RefViewRequest,
+	view store_sqlite.RefView,
+	build store_sqlite.RefViewBuild,
+	base primaryBase,
+	generationID int64,
+	built bool,
+) (RefViewResult, error) {
 	published, err := gitstate.ResolveViewSelector(gitcmd.WithClass(ctx, gitcmd.Background), req.RepoDir, req.SelectorKind, req.SelectorValue)
 	if err != nil {
-		m.supersede(ctx, build, generationID)
 		result, failErr := m.failed(ctx, view, err)
-		result.Built = true
+		result.Built = built
 		return result, failErr
 	}
-	if published.TreeOID != resolved.TreeOID {
-		return m.superseded(ctx, build, generationID, view, published), nil
+	if published.TreeOID != build.DesiredTree {
+		return m.superseded(view, published, built), nil
+	}
+	if strings.HasPrefix(build.BuildFingerprint, store_sqlite.RefPayloadPrefix) &&
+		m.identity(ctx, req, view.RefViewID, base, published.TreeOID).LayerID != build.BuildFingerprint {
+		return m.superseded(view, published, built), nil
 	}
 
 	// Revalidation, catalog side: is the row still asking for what was built,
@@ -1104,10 +1141,10 @@ func (m *RefViewManager) runBuild(
 	// attempt in the same transaction, so a pass whose claim was reclaimed
 	// while it ran publishes nothing.
 	now := time.Now().Unix()
-	outcome, err := m.catalog.AdoptRefViewGeneration(ctx, store_sqlite.AdoptRefViewGenerationRequest{
+	adoption := store_sqlite.AdoptRefViewGenerationRequest{
 		RefViewID:                       view.RefViewID,
-		ExpectedRouteEpoch:              build.CapturedRouteEpoch,
-		ExpectedDesiredTree:             resolved.TreeOID,
+		ExpectedRouteEpoch:              view.RouteEpoch,
+		ExpectedDesiredTree:             build.DesiredTree,
 		ExpectedDesiredBuildFingerprint: build.BuildFingerprint,
 		BuildID:                         build.BuildID,
 		BuildToken:                      build.BuildToken,
@@ -1120,10 +1157,22 @@ func (m *RefViewManager) runBuild(
 		ExactView:                       true,
 		LastResolved:                    now,
 		LastSelected:                    now,
-	})
+	}
+	var outcome store_sqlite.RefViewAdoptionOutcome
+	if build.BuildID == "" {
+		// Reuse runs on the request, not the detached publisher. Bound the
+		// writer wait separately from Git resolution like all selection writes.
+		err = m.withWriter(ctx, func(writeCtx context.Context) error {
+			var writeErr error
+			outcome, writeErr = m.catalog.AdoptRefViewGeneration(writeCtx, adoption)
+			return writeErr
+		})
+	} else {
+		outcome, err = m.catalog.AdoptRefViewGeneration(ctx, adoption)
+	}
 	if err != nil {
-		if errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
-			return m.superseded(ctx, build, generationID, view, published), nil
+		if errors.Is(err, store_sqlite.ErrCatalogStaleGuard) || errors.Is(err, store_sqlite.ErrCatalogNotFound) {
+			return m.superseded(view, published, built), nil
 		}
 		return RefViewResult{}, err
 	}
@@ -1136,28 +1185,18 @@ func (m *RefViewManager) runBuild(
 		GenerationID: generationID,
 		Resolved:     published,
 		State:        store_sqlite.RefViewReady,
-		Built:        true,
+		Built:        built,
 	}, nil
 }
 
-// superseded takes a finished build out of the running and answers with a
-// retry. The view's active pointer is untouched: whatever it was serving is
-// still a legal thing to serve, and the next selection resolves the state the
-// selector actually moved to.
-func (m *RefViewManager) superseded(
-	ctx context.Context,
-	build store_sqlite.RefViewBuild,
-	generationID int64,
-	view store_sqlite.RefView,
-	published gitstate.ResolvedSelector,
-) RefViewResult {
-	m.supersede(ctx, build, generationID)
+// A selector whose desire moved retries without touching another route.
+func (m *RefViewManager) superseded(view store_sqlite.RefView, published gitstate.ResolvedSelector, built bool) RefViewResult {
 	viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewBuilding)
 	return RefViewResult{
 		RefViewID: view.RefViewID,
 		Resolved:  published,
 		State:     store_sqlite.RefViewBuilding,
-		Built:     true,
+		Built:     built,
 	}
 }
 
@@ -1168,16 +1207,19 @@ func (m *RefViewManager) superseded(
 // completeBuild gives — a cancellation is exactly when they matter most.
 func (m *RefViewManager) supersede(ctx context.Context, build store_sqlite.RefViewBuild, generationID int64) {
 	ctx = closingContext(ctx)
-	if generationID > 0 {
-		if err := m.store.MarkPayloadGenerationSuperseded(ctx, generationID); err != nil {
-			m.logger.Debug("ref view manager: could not supersede an unadopted generation",
-				zap.String("ref_view", build.RefViewID),
-				zap.Int64("generation", generationID), zap.Error(err))
-		} else {
-			defer m.enqueueRetirement(generationID)
-		}
-	}
 	m.completeBuild(ctx, build, store_sqlite.ViewGenerationSuperseded, generationID, "")
+	var activeSince int64
+	if strings.HasPrefix(build.BuildFingerprint, store_sqlite.RefPayloadPrefix) {
+		activeSince = time.Now().Add(-m.buildLiveness).Unix()
+	}
+	disposition, err := m.catalog.MarkUnreferencedRefViewGenerationSuperseded(ctx, generationID, activeSince)
+	if err != nil {
+		m.logger.Warn("ref view manager: could not supersede an unadopted generation",
+			zap.String("ref_view", build.RefViewID),
+			zap.Int64("generation", generationID), zap.Error(err))
+	} else if disposition == store_sqlite.RefViewGenerationDispositionSuperseded {
+		m.enqueueRetirement(generationID)
+	}
 }
 
 func (m *RefViewManager) enqueueRetirement(generationID int64) {
@@ -1277,10 +1319,9 @@ func (m *RefViewManager) identity(
 	ctx context.Context, req RefViewRequest, viewID string, base primaryBase, targetTree string,
 ) GenerationIdentity {
 	keys := m.identityKeysFor(ctx, req)
-	return GenerationIdentity{
+	identity := GenerationIdentity{
 		OwnerKind:            refViewOwnerKind,
 		GraphID:              base.graphID,
-		LayerID:              refViewLayerID(viewID),
 		GenerationKind:       CommitLayerGenerationKind,
 		BaseGenerationID:     base.generationID,
 		LowerViewFingerprint: base.treeOID,
@@ -1290,6 +1331,19 @@ func (m *RefViewManager) identity(
 		ResolverVersion:      m.resolverVersion,
 		DependencyRevision:   keys.dependencyRevision,
 	}
+	// Generation zero is mutable. Its HEAD tree is not a revision witness.
+	// A degraded cohort also cannot certify equivalence across selectors.
+	if base.generationID <= 0 || !strings.HasPrefix(keys.dependencyRevision, DependencyRevisionEncodingVersion+":") ||
+		strings.HasPrefix(keys.configHash, "unhashable-") || strings.HasPrefix(m.builderPolicy, "unhashable-") {
+		identity.LayerID = refViewLayerID(viewID)
+		return identity
+	}
+	// ConfigHash covers the graph's repo/workspace/project namespace. Include
+	// the actual builder policy too: manager and builder configs may differ.
+	identity.LayerID = m.builderPolicy
+	sum := sha256.Sum256([]byte(generationIdentityKey(identity) + req.EnrichmentProfile))
+	identity.LayerID = store_sqlite.RefPayloadPrefix + hex.EncodeToString(sum[:])
+	return identity
 }
 
 // InvalidateDependencyCohort drops the manager's cached identity keys so the
@@ -1571,9 +1625,10 @@ func (m *RefViewManager) cohortTopology(req RefViewRequest) string {
 	}.topologyToken()
 }
 
-// refViewLayerID names a ref view's layer. It is derived rather than
-// generated so the catalog's in-flight generation coalescing can recognise two
-// builds of the same layer as the same build.
+// refViewLayerID names the layer of a ref view that shares no payload (see
+// identity). It is derived rather than generated so the catalog's in-flight
+// generation coalescing can recognise two builds of the same layer as the same
+// build.
 //
 // v2 retires payloads built against the base's own rows alone. Over a base that
 // is itself a delta those are missing edges, and nothing else in the identity
@@ -1602,6 +1657,9 @@ func refViewID(req RefViewRequest) string {
 // profile it is served at. Two selections that agree on it would produce the
 // same payload, which is what makes one able to wait on the other.
 func refViewBuildFingerprint(identity GenerationIdentity, profile string) string {
+	if strings.HasPrefix(identity.LayerID, store_sqlite.RefPayloadPrefix) {
+		return identity.LayerID
+	}
 	sum := sha256.Sum256([]byte(generationIdentityKey(identity) + profile))
 	return hex.EncodeToString(sum[:16])
 }

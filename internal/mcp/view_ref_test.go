@@ -7,13 +7,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/indexer/source"
 )
 
 // The ref-view fixture: one real repository whose main branch is the indexed
@@ -346,6 +351,147 @@ func TestRefViewPrunedObjectWithdrawsTheSourceCapability(t *testing.T) {
 	if !found {
 		t.Error("the graph stopped answering after a source withdrawal")
 	}
+}
+
+func TestRefViewSourceProbeCoalescesAndExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var p refSourceProbes
+		var calls atomic.Int32
+		release := make(chan struct{})
+		probe := func() error {
+			calls.Add(1)
+			<-release
+			return source.ErrObjectMissing
+		}
+		results := make(chan error, 2)
+		for range 2 {
+			go func() { results <- p.check(t.Context(), 7, "first", probe) }()
+		}
+		synctest.Wait()
+		close(release)
+		for range 2 {
+			require.ErrorIs(t, <-results, source.ErrObjectMissing)
+		}
+		require.EqualValues(t, 1, calls.Load())
+		available := func() error { return nil }
+		require.ErrorIs(t, p.check(t.Context(), 7, "first", available), source.ErrObjectMissing)
+		require.NoError(t, p.check(t.Context(), 7, "new withdrawal", available))
+		require.NoError(t, p.check(t.Context(), 8, "first", available))
+		time.Sleep(2 * time.Second) // virtual clock
+		require.NoError(t, p.check(t.Context(), 7, "first", available))
+	})
+}
+
+func TestRefViewSharedSourceRecoversOnlyAfterAllBlobsReturn(t *testing.T) {
+	stack := newRefStack(t)
+	ctx := t.Context()
+	catalog := stack.store.Catalog()
+	const snapshot = string(graphview.CapSourceSnapshot)
+	// A committed base, not mutable generation zero, permits alias sharing.
+	base, err := catalog.CreateViewGeneration(ctx, store_sqlite.ViewGeneration{
+		OwnerKind: "dedicated_graph", GraphID: stack.graphID, CheckoutID: refTestCheckout,
+		GenerationKind: "dedicated", TreeOID: refGit(t, stack.repo, "rev-parse", "HEAD^{tree}"),
+		State: store_sqlite.ViewGenerationBuilding, CreatedAt: 102,
+	})
+	require.NoError(t, err)
+	require.NoError(t, stack.store.AtGeneration(base).SetProducerState(store_sqlite.ProducerCompleteness{
+		Producer: snapshot, State: store_sqlite.ProducerStateComplete,
+	}))
+	require.NoError(t, catalog.PublishViewGeneration(ctx, base, 103))
+	graph, found, err := catalog.GetDedicatedGraph(ctx, stack.graphID)
+	require.NoError(t, err)
+	require.True(t, found)
+	graph.ActiveGenerationID = base
+	require.NoError(t, catalog.UpsertDedicatedGraph(ctx, graph))
+
+	const branch = "refs/heads/feature"
+	stack.awaitRefViewReady(t, graphview.SelectorGitRef, branch)
+	stack.awaitRefViewReady(t, graphview.SelectorCommit, stack.featureCommit)
+	aliases, err := catalog.ListRefViews(ctx, stack.graphID)
+	require.NoError(t, err)
+	require.Len(t, aliases, 2)
+	id := aliases[0].ActiveGenerationID
+	require.Positive(t, id)
+	require.Equal(t, id, aliases[1].ActiveGenerationID)
+
+	commit := refSelector("commit", stack.featureCommit)
+	strictRead := func() *mcplib.CallToolResult {
+		t.Helper()
+		res, err := stack.call(t, "read_file", commit, map[string]any{
+			"path": "repo/edit.go", requireCompleteArgName: true,
+		}, stack.srv.handleReadFile)
+		require.NoError(t, err)
+		return res
+	}
+	prune := func(path string) func() {
+		t.Helper()
+		blob := refGit(t, stack.repo, "rev-parse", branch+":"+path)
+		loose := filepath.Join(stack.repo, ".git", "objects", blob[:2], blob[2:])
+		require.NoError(t, os.Rename(loose, loose+".pruned"))
+		return func() { require.NoError(t, os.Rename(loose+".pruned", loose)) }
+	}
+	restoreEdit := prune("edit.go")
+	res, err := stack.readFile(t, refSelector("git_ref", branch), "repo/edit.go")
+	require.NoError(t, err)
+	require.Contains(t, viewResultText(t, res), graphview.CodeSourceObjectMissing)
+	require.Contains(t, viewResultText(t, strictRead()), graphview.CodeCapabilityUnavailable)
+	restoreAdded := prune("added.go")
+	restoreEdit()
+	// Force a new guard: this must check the other missing object, not
+	// simply reuse the denial from edit.go.
+	require.NoError(t, catalog.WithdrawRefSource(ctx, id))
+	require.Contains(t, viewResultText(t, strictRead()), graphview.CodeCapabilityUnavailable)
+
+	graphRead := func() {
+		t.Helper()
+		res, err := stack.call(t, "find_files", commit, map[string]any{
+			"query": "added.go", requireCompleteArgName: true,
+		}, stack.srv.handleFindFiles)
+		require.NoError(t, err)
+		require.Contains(t, viewResultText(t, res), "repo/added.go")
+		require.Equal(t, store_sqlite.ProducerStateUnavailable, refProducerStates(t, stack, id)[snapshot])
+	}
+	graphRead()
+	restoreAdded()
+	graphRead()
+	require.Eventually(t, func() bool { return !strictRead().IsError }, 5*time.Second, 100*time.Millisecond)
+	require.Contains(t, refResultString(t, refResultObject(t, strictRead()), "content"), "func New()")
+	require.Equal(t, store_sqlite.ProducerStateComplete, refProducerStates(t, stack, id)[snapshot])
+
+	// A concurrent withdrawal of the base still denies the composed view.
+	require.NoError(t, catalog.WithdrawRefSource(ctx, id))
+	require.NoError(t, catalog.WithdrawProducer(ctx, base, snapshot, "base unavailable"))
+	require.Contains(t, viewResultText(t, strictRead()), graphview.CodeCapabilityUnavailable)
+	require.Equal(t, store_sqlite.ProducerStateUnavailable, refProducerStates(t, stack, base)[snapshot])
+	require.Equal(t, store_sqlite.ProducerStateComplete, refProducerStates(t, stack, id)[snapshot])
+	require.Contains(t, viewResultText(t, strictRead()), graphview.CodeCapabilityUnavailable)
+}
+
+func TestRefViewSourceRecoveryGuardsNewerOrUnrelatedFailures(t *testing.T) {
+	stack := newRefStack(t)
+	ctx := t.Context()
+	catalog := stack.store.Catalog()
+	stack.awaitRefViewReady(t, graphview.SelectorCommit, stack.featureCommit)
+	id := stack.refViewGeneration(t)
+	require.NoError(t, catalog.WithdrawRefSource(ctx, id))
+	guard, err := catalog.RefSourceWithdrawal(ctx, id, stack.featureTree)
+	require.NoError(t, err)
+	require.NoError(t, catalog.WithdrawRefSource(ctx, id))
+	require.ErrorIs(t, catalog.RestoreRefSource(ctx, id, guard), store_sqlite.ErrCatalogStaleGuard)
+
+	commit := refSelector("commit", stack.featureCommit)
+	read := func() *mcplib.CallToolResult {
+		t.Helper()
+		res, err := stack.call(t, "read_file", commit, map[string]any{
+			"path": "repo/edit.go", requiredCapabilitiesArgName: string(graphview.CapSourceSnapshot),
+		}, stack.srv.handleReadFile)
+		require.NoError(t, err)
+		return res
+	}
+	require.Contains(t, viewResultText(t, read()), "func New()")
+	require.NoError(t, catalog.WithdrawProducer(ctx, id, string(graphview.CapSourceSnapshot), "independent failure"))
+	require.ErrorIs(t, catalog.WithdrawRefSource(ctx, id), store_sqlite.ErrCatalogStaleGuard)
+	require.Contains(t, viewResultText(t, read()), graphview.CodeCapabilityUnavailable)
 }
 
 // TestRefViewEditingContextCompressesTheCommittedFile pins the whole-file read

@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -27,11 +31,9 @@ import (
 // go through the tree the view is pinned to, and a file location is reported
 // as a gortex-view:// identity rather than as a path that names nothing.
 
-// refViewWithdrawBudget bounds the one write a file read can make — the
-// withdrawal of the source capability when the object store no longer holds
-// the view's blobs. The record is best effort and the read's answer does not
-// depend on it, so waiting for a saturated writer buys nothing.
-const refViewWithdrawBudget = 2 * time.Second
+// Ref reads must not queue indefinitely behind a build to record a lost or
+// recovered source snapshot.
+const refViewProducerBudget = 2 * time.Second
 
 // refViewFiles serves file bytes out of one view's committed tree. It is built
 // per request and closed with it: the tree source spawns a git child on the
@@ -188,13 +190,78 @@ func (f *refViewFiles) withdrawLocked() {
 	// gate is held for as long as a build's transactions run, and a read that
 	// queued there would turn a missing blob into a request that never
 	// answers. The next read of the same absent object withdraws again.
-	ctx, cancel := context.WithTimeout(context.Background(), refViewWithdrawBudget)
+	ctx, cancel := context.WithTimeout(context.Background(), refViewProducerBudget)
 	defer cancel()
-	// A repeat withdrawal reports a stale guard, which is the right answer and
-	// nothing to act on: the capability is already gone.
-	_ = f.store.Catalog().WithdrawProducer(ctx, f.generationID,
-		string(graphview.CapSourceSnapshot),
-		"the object store no longer holds this view's blobs")
+	_ = f.store.Catalog().WithdrawRefSource(ctx, f.generationID)
+}
+
+// Coalesce an outstanding object walk and briefly remember only confirmed
+// missing objects. A slot collision costs another probe, never a false hit.
+type refSourceProbes struct {
+	flight singleflight.Group
+	misses [32]atomic.Pointer[refSourceMiss]
+}
+
+type refSourceMiss struct {
+	key   string
+	until time.Time
+}
+
+func (p *refSourceProbes) check(ctx context.Context, id int64, guard string, probe func() error) error {
+	key := strconv.FormatInt(id, 10) + ":" + guard
+	slot := &p.misses[id%int64(len(p.misses))]
+	result := p.flight.DoChan(key, func() (any, error) {
+		if miss := slot.Load(); miss != nil && miss.key == key && time.Now().Before(miss.until) {
+			return nil, source.ErrObjectMissing
+		}
+		err := probe()
+		if errors.Is(err, source.ErrObjectMissing) {
+			slot.Store(&refSourceMiss{key, time.Now().Add(time.Second)})
+		}
+		return nil, err
+	})
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case r := <-result:
+		return r.Err
+	}
+}
+
+// recheckRefSource verifies the entire local tree before lifting a missing-blob
+// withdrawal, not just the path this caller happens to read. A failed probe or
+// a busy writer leaves the original capability refusal in force.
+func (s *Server) recheckRefSource(ctx context.Context, view *requestView) graphview.CapabilityState {
+	f := view.files
+	if !f.available() || f.store == nil {
+		return graphview.StateUnavailable
+	}
+	catalog := f.store.Catalog()
+	guard, err := catalog.RefSourceWithdrawal(ctx, f.generationID, f.treeOID)
+	if err != nil || guard == "" {
+		// No withdrawal on this layer: keep the composed denial. In
+		// particular a missing base is not repaired by probing the tip.
+		return graphview.StateUnavailable
+	}
+	err = s.refSourceProbes.check(ctx, f.generationID, guard, func() error {
+		if err := source.VerifyGitTreeObjectsLocal(gitcmd.WithClass(ctx, gitcmd.Interactive), f.repoDir, f.treeOID); err != nil {
+			return err
+		}
+		writeCtx, cancel := context.WithTimeout(ctx, refViewProducerBudget)
+		defer cancel()
+		return catalog.RestoreRefSource(writeCtx, f.generationID, guard)
+	})
+	if err != nil && !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
+		return graphview.StateUnavailable
+	}
+	// Another alias may have won the guard. Recompose the pinned generation:
+	// even a successful repair cannot speak for its base's producer states.
+	fresh, err := s.materializer.MaterializeRefView(ctx, view.materialized.ID.BaseGraphID, f.generationID)
+	if err != nil {
+		return graphview.StateUnavailable
+	}
+	defer fresh.Close()
+	return fresh.Completeness.State(graphview.CapSourceSnapshot)
 }
 
 // relPath normalises a caller's path onto the tree's namespace.

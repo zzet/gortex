@@ -2904,7 +2904,11 @@ func (c *Catalog) AdoptRefViewGeneration(ctx context.Context, req AdoptRefViewGe
 		if closing.Valid {
 			return fmt.Errorf("%w: graph %s", ErrCatalogGraphClosing, closing.String)
 		}
-		if req.BuildID != "" {
+		if strings.HasPrefix(req.ExpectedDesiredBuildFingerprint, RefPayloadPrefix) {
+			if err := admitRefPayloadTx(ctx, tx, req); err != nil {
+				return err
+			}
+		} else if req.BuildID != "" {
 			err := execGuardedTx(ctx, tx, fmt.Sprintf("ref view build %s", req.BuildID), `
 UPDATE ref_view_builds SET state = ?, generation_id = ?, last_progress = ?, error = ''
  WHERE build_id = ? AND build_token = ? AND state = ?`,
@@ -3135,15 +3139,11 @@ ON CONFLICT(build_id) DO UPDATE SET
 // abandonedRefViewBuildError is what a reclaimed attempt records as its cause.
 const abandonedRefViewBuildError = "abandoned: the worker holding this claim stopped reporting progress"
 
-// ClaimRefViewBuild starts one build attempt, or reports the attempt that is
-// already running the same work.
-//
-// The partial unique index is the lock. A second claimer of the same ref view,
-// tree, base generation and fingerprint has its insert refused by the index,
-// and the row it collided with is read back inside the same transaction and
-// returned alongside ErrRefViewBuildInFlight — so the loser gets the winner's
-// build token instead of a bare failure, and never needs to guess whether the
-// work it wanted is being done.
+// ClaimRefViewBuild starts an attempt or reports its live owner alongside
+// ErrRefViewBuildInFlight. A shared payload already serving another selector
+// returns Ready with a generation and no claim. The lookup and reservation
+// share the writer transaction so a concurrent publication cannot slip between
+// them. Legacy keys retain the selector-local partial unique index.
 //
 // A unique failure that no in-flight row explains is not coalescing: it is a
 // caller reusing a build id or a build token, and it comes back unchanged.
@@ -3176,24 +3176,39 @@ func (c *Catalog) ClaimRefViewBuild(
 		if err := validateRefGraphAdmissionTx(ctx, tx, build.RefViewID); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, insertRefViewBuildSQL, refViewBuildInsertArgs(build)...)
-		if err == nil {
-			return nil
-		}
-		if !isSQLiteUniqueViolation(err) {
-			return err
-		}
-		row := tx.QueryRowContext(ctx, `
-SELECT build_id, `+refViewBuildColumns+` FROM ref_view_builds
- WHERE ref_view_id = ? AND desired_tree = ? AND base_generation_id = ?
-   AND build_fingerprint = ? AND state = ?`,
-			build.RefViewID, build.DesiredTree, build.BaseGenerationID,
-			build.BuildFingerprint, string(ViewGenerationBuilding))
-		switch lookupErr := scanRefViewBuild(row.Scan, &inFlight); {
-		case errors.Is(lookupErr, sql.ErrNoRows):
-			return err
-		case lookupErr != nil:
-			return lookupErr
+		if build.BaseGenerationID > 0 && strings.HasPrefix(build.BuildFingerprint, RefPayloadPrefix) {
+			row := tx.QueryRowContext(ctx, sharedRefBuildSQL, build.DesiredTree, build.BaseGenerationID,
+				build.BuildFingerprint, build.RefViewID)
+			err := scanRefViewBuild(row.Scan, &inFlight)
+			if errors.Is(err, sql.ErrNoRows) {
+				id, err := reusableRefPayloadTx(ctx, tx, build)
+				if err != nil {
+					return err
+				}
+				if id != 0 {
+					build.BuildID, build.BuildToken = "", ""
+					build.State, build.GenerationID = ViewGenerationReady, id
+					return nil
+				}
+				_, err = tx.ExecContext(ctx, insertRefViewBuildSQL, refViewBuildInsertArgs(build)...)
+				return err
+			}
+			if err != nil {
+				return err
+			}
+		} else {
+			_, err := tx.ExecContext(ctx, insertRefViewBuildSQL, refViewBuildInsertArgs(build)...)
+			if err == nil || !isSQLiteUniqueViolation(err) {
+				return err
+			}
+			row := tx.QueryRowContext(ctx, selectorRefBuildSQL,
+				build.RefViewID, build.DesiredTree, build.BaseGenerationID, build.BuildFingerprint)
+			switch lookupErr := scanRefViewBuild(row.Scan, &inFlight); {
+			case errors.Is(lookupErr, sql.ErrNoRows):
+				return err
+			case lookupErr != nil:
+				return lookupErr
+			}
 		}
 		if abandonedBefore > 0 && inFlight.LastProgress < abandonedBefore {
 			// Failing the dead attempt releases the index slot it held, so the
@@ -3374,12 +3389,14 @@ func (c *Catalog) InFlightRefViewBuild(
 	aliveAfter int64,
 ) (RefViewBuild, bool, error) {
 	var build RefViewBuild
-	row := c.store.db.QueryRowContext(ctx, `
-SELECT build_id, `+refViewBuildColumns+` FROM ref_view_builds
- WHERE ref_view_id = ? AND desired_tree = ? AND base_generation_id = ?
-   AND build_fingerprint = ? AND state = ?`,
-		key.RefViewID, key.DesiredTree, key.BaseGenerationID,
-		key.BuildFingerprint, string(ViewGenerationBuilding))
+	var row *sql.Row
+	if key.BaseGenerationID > 0 && strings.HasPrefix(key.BuildFingerprint, RefPayloadPrefix) {
+		row = c.store.db.QueryRowContext(ctx, sharedRefBuildSQL, key.DesiredTree,
+			key.BaseGenerationID, key.BuildFingerprint, key.RefViewID)
+	} else {
+		row = c.store.db.QueryRowContext(ctx, selectorRefBuildSQL, key.RefViewID,
+			key.DesiredTree, key.BaseGenerationID, key.BuildFingerprint)
+	}
 	err := scanRefViewBuild(row.Scan, &build)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RefViewBuild{}, false, nil

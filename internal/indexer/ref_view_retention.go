@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"cmp"
 	"container/heap"
 	"context"
 	"errors"
@@ -32,8 +33,8 @@ const defaultRefViewRetentionPageSize = 512
 
 // RefViewRetention bounds the ref-view payload one graph keeps.
 type RefViewRetention struct {
-	// RetainInactive is how long a generation survives after the last
-	// selection of the view serving it.
+	// RetainInactive protects each selector after its last selection.
+	// Any protected selector keeps the shared generation.
 	RetainInactive time.Duration
 	// MaxCachedGenerations caps how many ref-view generations one graph keeps.
 	MaxCachedGenerations int
@@ -83,9 +84,7 @@ type refViewInventoryEntry struct {
 	priced           bool
 	createdAt        int64
 	publishedAt      int64
-	refViewID        string
-	routeEpoch       int64
-	lastSelected     int64
+	selectors        []store_sqlite.RefViewPointer // oldest first; the newest protects the payload
 }
 
 // refViewGraphInventory holds one graph's complete non-in-flight ref-view
@@ -96,16 +95,11 @@ type refViewGraphInventory struct {
 	pricingFailed bool
 }
 
-// refViewCandidate is one ref-view generation the sweep is deciding about.
+// refViewCandidate offers a guarded selector release or an unpointed payload.
 type refViewCandidate struct {
 	generationID int64
 	state        store_sqlite.ViewGenerationState
-	detachOnly   bool // forget a stale selector, not its child-pinned payload
-	// refViewID is the view still pointing at this generation, empty when
-	// nothing does. The pointer is a reference the guarded retire refuses on,
-	// so evicting the payload means forgetting the view first — which is
-	// exactly what eviction means: the next selection of that selector
-	// resolves it again and rebuilds.
+	detachOnly   bool // a child or another fresh selector protects this payload
 	refViewID    string
 	routeEpoch   int64
 	lastSelected int64
@@ -131,7 +125,7 @@ func (l *CheckoutLifecycle) collectRefViewInventory(ctx context.Context) ([]refV
 }
 
 func (e refViewInventoryEntry) needsRecovery() bool {
-	return e.refViewID == "" && (e.state == store_sqlite.ViewGenerationReady || e.state == store_sqlite.ViewGenerationSuperseded)
+	return len(e.selectors) == 0 && (e.state == store_sqlite.ViewGenerationReady || e.state == store_sqlite.ViewGenerationSuperseded)
 }
 
 // Probe only unpointed payloads. An observed hold defers recovery until the
@@ -176,7 +170,7 @@ func (l *CheckoutLifecycle) collectRefViewInventoryWith(
 	ctx context.Context,
 	pageSize int,
 	listGenerations func(context.Context, int64, int) (store_sqlite.RefViewRetentionPage, error),
-	listPointers func(context.Context, []int64) (map[int64]store_sqlite.RefViewPointer, error),
+	listPointers func(context.Context, []int64) ([]store_sqlite.RefViewPointer, error),
 ) ([]refViewGraphInventory, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -233,11 +227,23 @@ func (l *CheckoutLifecycle) collectRefViewInventoryWith(
 				if r.GenerationID == 0 {
 					continue
 				}
-				p := pointers[r.GenerationID]
+				// Both streams descend by generation ID. Keep each selector
+				// snapshot on exactly one physical inventory entry.
+				n := 0
+				for n < len(pointers) && pointers[n].GenerationID == r.GenerationID {
+					n++
+				}
+				selectors := pointers[:n:n]
+				pointers = pointers[n:]
+				if n > 1 {
+					slices.SortFunc(selectors, func(a, b store_sqlite.RefViewPointer) int {
+						return cmp.Or(cmp.Compare(a.LastSelected, b.LastSelected), cmp.Compare(a.RefViewID, b.RefViewID))
+					})
+				}
 				byGraph[r.GraphID] = append(byGraph[r.GraphID], refViewInventoryEntry{
 					generationID: r.GenerationID, baseGenerationID: r.BaseGenerationID, state: r.State,
 					sourceBytes: r.SourceBytes, indexedBytes: r.IndexedBytesEstimate, priced: r.Accounting == store_sqlite.PayloadCostKnown,
-					createdAt: r.CreatedAt, publishedAt: r.PublishedAt, refViewID: p.RefViewID, routeEpoch: p.RouteEpoch, lastSelected: p.LastSelected,
+					createdAt: r.CreatedAt, publishedAt: r.PublishedAt, selectors: selectors,
 				})
 			}
 		}
@@ -272,30 +278,26 @@ func (l *CheckoutLifecycle) collectRefViewInventoryWith(
 	return out, nil
 }
 
-// dedupRefViewPointers ensures each ref_view_id appears on at most one
-// generation across multi-page pointer lookups. Because ref_view_id is the
-// primary key of ref_views (unique within one page query) and pages run
-// sequentially on SQLite WAL, a duplicate can only occur when a view moved to
-// an older generation between pages (including delete-and-recreate where
-// route_epoch resets to 0). The later page entry is unconditionally the newer
-// observation, so the displaced earlier entry becomes unpointed and the view
-// is not counted as kept twice.
+// A selector may move to an older generation between page reads. Keep the
+// last observation even if a delete/recreate reset its epoch. Only the moved
+// selector leaves its earlier generation; its siblings keep their own recency.
 func dedupRefViewPointers(entries []refViewInventoryEntry) {
-	var seen map[string]int
-	for i := range entries {
-		id := entries[i].refViewID
-		if id == "" {
-			continue
+	seen := map[string]bool{}
+	for i := len(entries) - 1; i >= 0; i-- {
+		selectors := entries[i].selectors
+		n := 0
+		for j := range selectors {
+			id := selectors[j].RefViewID
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			if n != j {
+				selectors[n] = selectors[j]
+			}
+			n++
 		}
-		if seen == nil {
-			seen = make(map[string]int)
-		}
-		if prevIdx, dup := seen[id]; dup {
-			entries[prevIdx].refViewID = ""
-			entries[prevIdx].routeEpoch = 0
-			entries[prevIdx].lastSelected = 0
-		}
-		seen[id] = i
+		entries[i].selectors = selectors[:n]
 	}
 }
 
@@ -493,10 +495,7 @@ func (l *CheckoutLifecycle) refViewEvictions(ctx context.Context, inventory refV
 	byID := make(map[int64]*refViewInventoryEntry, len(inventory.entries))
 	for i := range inventory.entries {
 		e := &inventory.entries[i]
-		prev := byID[e.generationID]
-		if prev == nil || e.refViewID != "" && (prev.refViewID == "" || e.lastSelected > prev.lastSelected || e.lastSelected == prev.lastSelected && e.refViewID < prev.refViewID) {
-			byID[e.generationID] = e
-		}
+		byID[e.generationID] = e
 	}
 	blocked := blockedRefViewChains(byID)
 	if len(blocked) > 0 {
@@ -514,18 +513,17 @@ func (l *CheckoutLifecycle) refViewEvictions(ctx context.Context, inventory refV
 			children[p]++
 		}
 	}
-	// Only ancestors need a pin set: each selector's own recency is on
-	// the entry. This avoids separate protected, eligible and survivor maps.
+	// A fresh selector protects its generation and all in-scope ancestors.
 	pinned := map[int64]bool{}
 	for id, p := range inScopeParent {
-		if e := byID[id]; e.refViewID != "" && e.lastSelected >= cutoff {
+		if byID[id].hasFreshSelector(cutoff) {
 			for ; p > 0 && !pinned[p]; p = inScopeParent[p] {
 				pinned[p] = true
 			}
 		}
 	}
 	protected := func(e *refViewInventoryEntry) bool {
-		return e.refViewID != "" && e.lastSelected >= cutoff || pinned[e.generationID]
+		return e.hasFreshSelector(cutoff) || pinned[e.generationID]
 	}
 	var leaves refViewLeafHeap
 	result.protected.Accounting = store_sqlite.PayloadCostKnown
@@ -568,7 +566,7 @@ evict:
 			break evict
 		}
 		heap.Pop(&leaves)
-		if !evict(e.candidate(reason)) {
+		if !e.offer(ctx, cutoff, reason, false, evict) {
 			// Keep the stale-selector pass from retrying this leaf or
 			// detaching one of its ancestors after a failed release.
 			if blocked == nil {
@@ -589,12 +587,12 @@ evict:
 			}
 		}
 	}
-	// Only a surviving child can still pin a stale selector's payload.
+	// A surviving child or a fresh sibling may still pin a stale selector's payload.
 	detach := leaves[:0]
 	result.remaining.Accounting = store_sqlite.PayloadCostKnown
 	for id, e := range byID {
 		result.remaining.add(e.sourceBytes, e.indexedBytes, e.priced)
-		if children[id] > 0 && !blocked[id] && e.refViewID != "" && e.lastSelected < cutoff {
+		if !blocked[id] && len(e.selectors) > 0 && e.selectors[0].LastSelected < cutoff {
 			detach = append(detach, e)
 		}
 	}
@@ -605,23 +603,38 @@ evict:
 		if ctx.Err() != nil {
 			break
 		}
-		candidate := e.candidate(viewmetrics.EvictedStale)
-		candidate.detachOnly = true
-		evict(candidate)
+		e.offer(ctx, cutoff, viewmetrics.EvictedStale, true, evict)
 	}
 	return result
 }
 
-func (e *refViewInventoryEntry) candidate(reason string) refViewCandidate {
-	return refViewCandidate{
-		generationID: e.generationID, state: e.state, refViewID: e.refViewID,
-		routeEpoch: e.routeEpoch, lastSelected: e.lastSelected, reason: reason,
+// Release stale selectors independently. A refused release (including a
+// concurrent touch) must not prevent another stale alias from detaching.
+// Only the catalog's last-consumer guard can authorize a payload handoff.
+func (e *refViewInventoryEntry) offer(ctx context.Context, cutoff int64, reason string, detachOnly bool, evict func(refViewCandidate) bool) bool {
+	c := refViewCandidate{generationID: e.generationID, state: e.state, reason: reason, detachOnly: detachOnly}
+	if len(e.selectors) == 0 {
+		return evict(c)
 	}
+	for _, p := range e.selectors {
+		if p.LastSelected >= cutoff || ctx.Err() != nil {
+			break
+		}
+		c.refViewID, c.routeEpoch, c.lastSelected = p.RefViewID, p.RouteEpoch, p.LastSelected
+		if evict(c) && !detachOnly {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *refViewInventoryEntry) hasFreshSelector(cutoff int64) bool {
+	return len(e.selectors) > 0 && e.selected() >= cutoff
 }
 
 func (e *refViewInventoryEntry) selected() int64 {
-	if e.refViewID != "" {
-		return e.lastSelected
+	if n := len(e.selectors); n > 0 {
+		return e.selectors[n-1].LastSelected
 	}
 	if e.publishedAt != 0 {
 		return e.publishedAt
