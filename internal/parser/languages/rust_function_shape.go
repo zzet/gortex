@@ -23,7 +23,7 @@ func emitRustFunctionShape(ownerID string, funcNode *sitter.Node, src []byte, fi
 	if rt := rustReturnTypeRaw(funcNode, src); rt != "" {
 		emitRustReturnEdges(ownerID, rt, filePath, declLine, result)
 	}
-	emitRustGenericParamNodes(ownerID, funcNode, src, filePath, declLine, result)
+	emitRustGenericParamNodes(ownerID, funcNode, src, filePath, result)
 	if body := funcNode.ChildByFieldName("body"); body != nil {
 		emitRustAsyncSpawns(ownerID, body, src, filePath, result)
 	}
@@ -172,14 +172,10 @@ func emitRustParamNodes(ownerID string, params *sitter.Node, src []byte, filePat
 			startLine = declLine
 		}
 		result.Nodes = append(result.Nodes, &graph.Node{
-			ID:        paramID,
-			Kind:      graph.KindParam,
-			Name:      name,
-			FilePath:  filePath,
-			StartLine: startLine,
-			EndLine:   int(decl.EndPoint().Row) + 1,
-			Language:  "rust",
-			Meta:      meta,
+			ID: paramID, Kind: graph.KindParam, Name: name,
+			FilePath: filePath, Language: "rust", Meta: meta,
+			StartLine: startLine, StartColumn: int(decl.StartPoint().Column),
+			EndLine: int(decl.EndPoint().Row) + 1, EndColumn: int(decl.EndPoint().Column),
 		})
 		result.Edges = append(result.Edges, &graph.Edge{
 			From:     paramID,
@@ -273,30 +269,21 @@ func emitRustTypeUseEdges(ownerID, typeText, filePath string, line int, result *
 	}
 }
 
-func emitRustGenericParamNodes(ownerID string, funcNode *sitter.Node, src []byte, filePath string, line int, result *parser.ExtractionResult) {
-	tparams := rustTypeParams(funcNode, src)
-	if len(tparams) == 0 {
-		return
-	}
-	for _, tp := range tparams {
+func emitRustGenericParamNodes(ownerID string, funcNode *sitter.Node, src []byte, filePath string, result *parser.ExtractionResult) {
+	visitRustTypeParams(funcNode, src, func(decl *sitter.Node, tp map[string]string) {
 		name := tp["name"]
-		if name == "" {
-			continue
-		}
+		start, end := decl.StartPoint(), decl.EndPoint()
+		line := int(start.Row) + 1
 		gpID := ownerID + "#tparam:" + name
 		meta := map[string]any{}
 		if b := tp["bound"]; b != "" {
 			meta["bound"] = b
 		}
 		result.Nodes = append(result.Nodes, &graph.Node{
-			ID:        gpID,
-			Kind:      graph.KindGenericParam,
-			Name:      name,
-			FilePath:  filePath,
-			StartLine: line,
-			EndLine:   line,
-			Language:  "rust",
-			Meta:      meta,
+			ID: gpID, Kind: graph.KindGenericParam, Name: name,
+			FilePath: filePath, Language: "rust", Meta: meta,
+			StartLine: line, StartColumn: int(start.Column),
+			EndLine: int(end.Row) + 1, EndColumn: int(end.Column),
 		})
 		result.Edges = append(result.Edges, &graph.Edge{
 			From:     gpID,
@@ -306,7 +293,7 @@ func emitRustGenericParamNodes(ownerID string, funcNode *sitter.Node, src []byte
 			Line:     line,
 			Origin:   graph.OriginASTResolved,
 		})
-	}
+	})
 }
 
 // canonicalizeRustTypeRef strips wrappers Rust idiomatic typing has

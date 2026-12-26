@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 )
 
 // LocalizationNodeScope is the storage-layer form of a request scope. It is
@@ -57,12 +58,25 @@ func (s LocalizationNodeScope) withFileExcluder(exclude func(string) bool) Local
 	return s
 }
 
+// IsRustAttribute identifies the shared target of annotation edges even on
+// metadata-free projections. Its location is one use, not a type declaration.
+func IsRustAttribute(n *Node) bool {
+	if n == nil || n.Kind != KindType || n.Language != "rust" {
+		return false
+	}
+	id := n.ID
+	if n.RepoPrefix != "" {
+		id = strings.TrimPrefix(id, n.RepoPrefix+"/")
+	}
+	return strings.HasPrefix(id, "annotation::rust::")
+}
+
 // Allows applies the same effective workspace/project and repository rules as
 // query.QueryOptions.ScopeAllows. Keep this predicate in lock-step with that
 // method: SQLite projections use the same rules in SQL while the in-memory and
 // overlay readers use this implementation.
 func (s LocalizationNodeScope) Allows(n *Node) bool {
-	if n == nil {
+	if n == nil || IsRustAttribute(n) {
 		return false
 	}
 	if len(s.Kinds) > 0 && !s.Kinds[n.Kind] {

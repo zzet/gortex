@@ -31,7 +31,7 @@ type projectionNameSearch struct {
 func newProjectionNameSearch(nodes []*graph.Node) *projectionNameSearch {
 	out := &projectionNameSearch{names: make([]projectionSearchName, 0, len(nodes))}
 	for _, node := range nodes {
-		if node == nil || node.Kind == graph.KindFile || node.Kind == graph.KindImport {
+		if node == nil || node.Kind == graph.KindFile || node.Kind == graph.KindImport || graph.IsRustAttribute(node) {
 			continue
 		}
 		out.names = append(out.names, projectionSearchName{node.ID, strings.ToLower(node.Name), strings.ToLower(node.QualName)})

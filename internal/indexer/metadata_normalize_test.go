@@ -338,7 +338,8 @@ func TestDeclarationSignaturePrefersColumnSpan(t *testing.T) {
 		Kind: graph.KindFunction, Name: "exact", StartLine: 1, EndLine: 1,
 		StartColumn: start, EndColumn: end,
 	}
-	if got := declarationSignature([]string{line}, n); got != "fn exact(value: Input) -> Output" {
+	normalizeExtractionMetadata(&parser.ExtractionResult{Nodes: []*graph.Node{n}}, []byte(line))
+	if got := n.RetrievalMetadata().Signature; got != "fn exact(value: Input) -> Output" {
 		t.Fatalf("signature = %q", got)
 	}
 }
@@ -363,7 +364,8 @@ func TestDeclarationSignatureLanguageAwareBodyBoundary(t *testing.T) {
 	t.Run("go receive-only channel", func(t *testing.T) {
 		line := "func relay(dst chan<- string, src <-chan string) { INLINE_SECRET := token }"
 		n := &graph.Node{Kind: graph.KindFunction, Name: "relay", Language: "go", StartLine: 1, EndLine: 1}
-		got := declarationSignature([]string{line}, n)
+		normalizeExtractionMetadata(&parser.ExtractionResult{Nodes: []*graph.Node{n}}, []byte(line))
+		got := n.RetrievalMetadata().Signature
 		if got != "func relay(dst chan<- string, src <-chan string)" || strings.Contains(got, "INLINE_SECRET") {
 			t.Fatalf("signature = %q", got)
 		}
@@ -371,7 +373,8 @@ func TestDeclarationSignatureLanguageAwareBodyBoundary(t *testing.T) {
 	t.Run("rust lifetimes", func(t *testing.T) {
 		source := "pub fn borrow<'a, T>(\n    value: &'a T,\n) -> impl for<'b> Trait<'b>\nwhere\n    T: 'a,\n{\n    let INLINE_SECRET = token;\n}\n"
 		n := &graph.Node{Kind: graph.KindFunction, Name: "borrow", Language: "rust", StartLine: 1, EndLine: 8}
-		got := declarationSignature(strings.Split(source, "\n"), n)
+		normalizeExtractionMetadata(&parser.ExtractionResult{Nodes: []*graph.Node{n}}, []byte(source))
+		got := n.RetrievalMetadata().Signature
 		want := "pub fn borrow<'a, T>( value: &'a T, ) -> impl for<'b> Trait<'b> where T: 'a,"
 		if got != want || strings.Contains(got, "INLINE_SECRET") {
 			t.Fatalf("signature = %q, want %q", got, want)
