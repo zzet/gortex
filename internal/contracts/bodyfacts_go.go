@@ -18,9 +18,9 @@ func init() {
 // per-response-call, and per-query-read tables. Subsequent method
 // calls are O(1) map lookups.
 //
-// Subsumes (and replaces in phase 1):
+// Subsumes these earlier helpers, most of them since removed:
 //   - findVarType / typeOfInlineExpr / readTypeIdent / hasComposite /
-//     splitMapLiteralBody / splitTopLevel in schema_enrich_go.go
+//     splitMapLiteralBody / splitTopLevel from schema_enrich_go.go
 //   - goCallBindRe / responseHelperCallRe / bindLiteralRegexes /
 //     bindLiteralTypeFromBody / traceVarTypeFromBody in indexer.go
 type goBodyFacts struct {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1198,6 +1199,7 @@ func linesFromDisk(raw []byte, startLine, endLine, contextLines int) (string, in
 	var lines []string
 	var totalChars int
 	scanner := bufio.NewScanner(bytes.NewReader(src))
+	scanner.Buffer(nil, math.MaxInt) // a line can be longer than the default 64 KiB
 	lineNum := 0
 	for scanner.Scan() {
 		lineNum++
@@ -1280,7 +1282,7 @@ func parseBatchSymbolIDs(raw any) ([]string, bool) {
 		} else {
 			// Backward compatibility for the original CLI/MCP shorthand. Scalar
 			// values are the only shape where commas mean multiple IDs.
-			ids = strings.Split(value, ",")
+			ids = splitSymbolIDList(value)
 		}
 	case []string:
 		ids = append(ids, value...)
@@ -2016,9 +2018,9 @@ func (s *Server) handleGetEditPlan(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultError("ids is required"), nil
 	}
 
-	ids := strings.Split(idsStr, ",")
+	ids := splitSymbolIDField(idsStr)
 	for i := range ids {
-		ids[i] = s.resolveSymbolID(ctx, strings.TrimSpace(ids[i]))
+		ids[i] = s.resolveSymbolID(ctx, ids[i])
 	}
 
 	if err := s.awaitConsumerFreshness(ctx, req, "relations", ids, nil, time.Time{}); err != nil {
@@ -3697,6 +3699,7 @@ func (s *Server) readSingleLineAt(ctx context.Context, absPath string, lineNum i
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(nil, math.MaxInt) // as in linesFromDisk
 	current := 0
 	for scanner.Scan() {
 		current++

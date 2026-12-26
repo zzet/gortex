@@ -82,6 +82,114 @@ func TestExtractTables_SchemaQualified(t *testing.T) {
 	}
 }
 
+// However a query quotes a schema and a table, the reference is the same.
+func TestQuotedSchemaAndTable(t *testing.T) {
+	names := []string{
+		`app.users`,
+		`"app"."users"`,
+		`"app".users`,
+		`app."users"`,
+		"`app`.`users`",
+		"`app.users`",
+		`[app].[users]`,
+		`[app].users`,
+		`app.[users]`,
+		`"main"."app"."users"`,
+		`[main].[app].[users]`,
+	}
+	for _, name := range names {
+		for _, c := range []struct{ query, op, colOp string }{
+			{"SELECT id FROM " + name, "select", "read"},
+			{"SELECT id FROM " + name + " WHERE id = 1", "select", "read"},
+			{"SELECT id FROM " + name + ";", "select", "read"},
+			{"INSERT INTO " + name + " (id) VALUES (1)", "insert", "write"},
+			{"UPDATE " + name + " SET id = 1", "update", "write"},
+			{"DELETE FROM " + name, "delete", ""},
+			{"TRUNCATE TABLE " + name, "truncate", ""},
+		} {
+			refs := ExtractTables(c.query)
+			if want := (TableRef{Schema: "app", Table: "users", Op: c.op}); len(refs) != 1 || refs[0] != want {
+				t.Errorf("ExtractTables(%q) = %+v, want %+v", c.query, refs, want)
+			}
+			if c.colOp == "" {
+				continue
+			}
+			cols := ExtractColumns(c.query)
+			if want := (ColumnRef{Schema: "app", Table: "users", Column: "id", Op: c.colOp}); len(cols) != 1 || cols[0] != want {
+				t.Errorf("ExtractColumns(%q) = %+v, want %+v", c.query, cols, want)
+			}
+		}
+
+		ddl := "CREATE TABLE " + name + " (id INT);"
+		if refs := ExtractCreateTables(ddl); len(refs) != 1 || refs[0].Schema != "app" || refs[0].Table != "users" {
+			t.Errorf("ExtractCreateTables(%q) = %+v", ddl, refs)
+		}
+		if defs := ExtractCreateTablesWithColumns(ddl); len(defs) != 1 || defs[0].Schema != "app" || defs[0].Table != "users" || len(defs[0].Columns) != 1 {
+			t.Errorf("ExtractCreateTablesWithColumns(%q) = %+v", ddl, defs)
+		}
+	}
+}
+
+// A quoted table at the end of a query has no word boundary after it.
+func TestExtractColumns_QuotedTable(t *testing.T) {
+	for _, name := range []string{`"users"`, "`users`", "[users]"} {
+		for _, end := range []string{"", ";", " WHERE id = 1"} {
+			q := "SELECT id FROM " + name + end
+			cols := ExtractColumns(q)
+			if want := (ColumnRef{Table: "users", Column: "id", Op: "read"}); len(cols) != 1 || cols[0] != want {
+				t.Errorf("ExtractColumns(%q) = %+v, want %+v", q, cols, want)
+			}
+		}
+	}
+}
+
+// A quoted part may hold more than a bare name can.
+func TestQuotedNameWithOtherCharacters(t *testing.T) {
+	for _, c := range []struct{ name, schema, table string }{
+		{`[dbo].[audit.log]`, "dbo", "audit.log"},
+		{`"public"."audit.log"`, "public", "audit.log"},
+		{"`app`.`audit.log`", "app", "audit.log"},
+		{`app."audit.log"`, "app", "audit.log"},
+		{`"my.app"."users"`, "my.app", "users"},
+		{`"main"."my.app"."users"`, "my.app", "users"},
+		{`"订单"`, "", "订单"},
+		{`"app"."订单"`, "app", "订单"},
+		{"`my-table`", "", "my-table"},
+		{`[dbo].[Order Details]`, "dbo", "Order Details"},
+		{`"app"."a"".b"`, "app", `a"".b`},
+		{`[dbo].[a]].b]`, "dbo", "a]].b"},
+	} {
+		for _, q := range []string{"SELECT id FROM " + c.name, "SELECT id FROM " + c.name + " WHERE id = 1"} {
+			refs := ExtractTables(q)
+			if want := (TableRef{Schema: c.schema, Table: c.table, Op: "select"}); len(refs) != 1 || refs[0] != want {
+				t.Errorf("ExtractTables(%q) = %+v, want %+v", q, refs, want)
+			}
+			cols := ExtractColumns(q)
+			if want := (ColumnRef{Schema: c.schema, Table: c.table, Column: "id", Op: "read"}); len(cols) != 1 || cols[0] != want {
+				t.Errorf("ExtractColumns(%q) = %+v, want %+v", q, cols, want)
+			}
+		}
+		ddl := "CREATE TABLE " + c.name + " (id INT);"
+		if refs := ExtractCreateTables(ddl); len(refs) != 1 || refs[0].Schema != c.schema || refs[0].Table != c.table {
+			t.Errorf("ExtractCreateTables(%q) = %+v", ddl, refs)
+		}
+	}
+}
+
+// A query that is put together at run time can end inside a name. Neither
+// a lone quote nor the schema is the table then.
+func TestUnfinishedTableName(t *testing.T) {
+	for _, name := range []string{`"`, "`", "[", `"users`, `"%s"`, "`{table}`", "app.", `app."`, `app."users`, `app."%s"`, `"app".`} {
+		q := "SELECT id FROM " + name
+		if refs := ExtractTables(q); len(refs) != 0 {
+			t.Errorf("ExtractTables(%q) = %+v, want none", q, refs)
+		}
+		if cols := ExtractColumns(q); len(cols) != 0 {
+			t.Errorf("ExtractColumns(%q) = %+v, want none", q, cols)
+		}
+	}
+}
+
 func TestExtractTables_DeduplicatesSameOpAndTable(t *testing.T) {
 	refs := ExtractTables(`SELECT * FROM users JOIN users u2 ON 1=1`)
 	// Both users references share op=select, schema="" — should dedupe.
@@ -116,6 +224,9 @@ func TestStripQuoting(t *testing.T) {
 		{"[users]", "users"},
 		{"users", "users"},
 		{`"`, `"`},
+		{`"public"."users"`, `"public"."users"`},
+		{"[dbo].[users]", "[dbo].[users]"},
+		{`"public.users"`, "public.users"},
 	}
 	for _, c := range cases {
 		if got := stripQuoting(c.in); got != c.want {
@@ -133,6 +244,7 @@ func TestSplitSchemaTable(t *testing.T) {
 		{"public.users", "public", "users"},
 		{"db.public.users", "public", "users"}, // database segment dropped
 		{`"public"."users"`, "public", "users"},
+		{"[dbo].[audit.log]", "dbo", "audit.log"},
 	}
 	for _, c := range cases {
 		s, t2 := splitSchemaTable(c.in)

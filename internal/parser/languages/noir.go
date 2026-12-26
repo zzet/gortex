@@ -47,7 +47,12 @@ func (e *NoirExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			return
 		}
 		id := filePath + "::" + name
-		if seen[id] {
+		if kind == graph.KindFunction {
+			var ok bool
+			if id, ok = disambiguateID(seen, id, start); !ok {
+				return
+			}
+		} else if seen[id] {
 			return
 		}
 		seen[id] = true
