@@ -126,9 +126,26 @@ func compilerLines(patterns []string) (cleaned, files, directories []string) {
 		if strings.HasSuffix(dirPattern, "/**") {
 			dirPattern = strings.TrimSuffix(dirPattern, "**") + "*"
 		}
-		directories[i] = literalizePattern(dirPattern)
+		directories[i] = keepFinalSpace(literalizePattern(dirPattern))
 	}
 	return cleaned, files, directories
+}
+
+// keepFinalSpace protects a final space or CR of a literalized line. The
+// compiler would trim it, and the directory form of "x /", which names a
+// folder "x ", would match "x".
+func keepFinalSpace(line string) string {
+	body, final := line, ""
+	for _, space := range []string{" ", "\r"} {
+		if rest, ok := strings.CutSuffix(line, space); ok {
+			body, final = rest, "["+space+"]"
+		}
+	}
+	// An escaped space loses its backslash, which would escape the bracket.
+	if escapes := len(body) - len(strings.TrimRight(body, `\`)); final != "" && escapes%2 == 1 {
+		body = body[:len(body)-1]
+	}
+	return body + final
 }
 
 // lineLiteral returns text every path matched by an ignore line contains, or
@@ -153,9 +170,6 @@ func requiredLiteral(pattern string) string {
 	}
 	var longest string
 	for _, part := range strings.FieldsFunc(pattern, func(r rune) bool { return r == '*' || r == '/' }) {
-		// The compiler trims outer spaces and a final CR, which can stand
-		// before the slash: the directory form of "x /" is "x ".
-		part = strings.Trim(part, " \r")
 		if len(part) > len(longest) {
 			longest = part
 		}
