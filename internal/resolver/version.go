@@ -152,6 +152,8 @@ import (
 // stored layers that hide them must rebuild.
 // The import of a dotted Python module (`import a.b`, `from a.b import f`) binds
 // to the module's file in the repository, not to an external package.
+// The parts of a C# `partial` type each keep their own outgoing links, so a save
+// or a deletion of one part leaves the links of the others.
 const ResolutionSemanticsVersion = 37
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
