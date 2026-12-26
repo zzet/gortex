@@ -86,6 +86,8 @@ type reuseVal struct {
 	// module index and later export deltas read.
 	jsBindingName   string
 	jsBindingModule string
+	// lines is on how many lines the file had this bind under the plain key.
+	lines int
 }
 
 // reuseResolutionTag reads the provenance tag a reuse must carry —
@@ -193,11 +195,13 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 	} else if cur, seen := reuse[k]; seen {
 		if cur != nil && reuseBindDiffers(cur, e, semMeta) {
 			poisonReuse(reuse, k) // ambiguous -> never reuse
+		} else if cur != nil {
+			cur.lines++
 		}
 	} else {
 		reuse[k] = &reuseVal{
 			to: e.To, target: target, confidence: e.Confidence, confLabel: e.ConfidenceLabel,
-			origin: e.Origin, tier: e.Tier, resolution: reuseResolutionTag(e), semanticMeta: semMeta,
+			origin: e.Origin, tier: e.Tier, resolution: reuseResolutionTag(e), semanticMeta: semMeta, lines: 1,
 		}
 	}
 	if e.Kind != graph.EdgeCalls || e.Meta == nil {
@@ -284,26 +288,13 @@ func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool
 		cur.origin != e.Origin || cur.tier != e.Tier || !maps.Equal(cur.semanticMeta, semMeta)
 }
 
-// dropReuseOfAddedNames makes the resolver decide every reference whose name
-// gained a declaration in the reparse. The captured target may have been a
-// guess: a call to a method its type did not declare yet binds to another
-// type's method of that name.
-func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct{}) {
-	if len(added) == 0 {
-		return
-	}
-	for key := range reuse {
-		if _, ok := added[key.name]; ok {
-			poisonReuse(reuse, key)
-		}
-	}
-}
-
-// pendingWithoutAddedNames does the same for the references that were open
-// before the reparse. The forward pass skips what looks like one of them, by
-// name and whatever stands before it: an open `s.get()` would keep a
-// `requests.get()` open whose link dropReuseOfAddedNames has just dropped.
-func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) []*graph.Edge {
+// pendingWithoutAddedNames makes the resolver decide again about the references
+// that were open before the reparse and whose name gained a declaration, as
+// addedDeclarations.dropReuse does for the linked ones. The forward pass skips
+// what looks like one of them, by name and whatever stands before it: an open
+// `s.get()` would keep a `requests.get()` open whose link dropReuse has just
+// dropped.
+func pendingWithoutAddedNames(pending []*graph.Edge, added map[string][]goTypeKey) []*graph.Edge {
 	if len(added) == 0 {
 		return pending
 	}
@@ -314,34 +305,6 @@ func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) 
 		_, ok := added[reuseIdentifier(graph.UnresolvedName(e.To))]
 		return ok
 	})
-}
-
-// collectAddedNames adds to names every name that fresh declares more often
-// than prior does for one kind and receiver. It does not compare IDs, because
-// some contain a line and change when the declaration only moves. Of several
-// declarations with one ID, such as a field and a method of the same name in
-// Rust, the store has only the last one, so only that one counts in fresh.
-func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
-	fresh, _ = storedExtractionIdentities(fresh, nil)
-	type declaration struct {
-		kind           graph.NodeKind
-		receiver, name string
-	}
-	counts := make(map[declaration]int)
-	count := func(nodes []*graph.Node, step int) {
-		for _, n := range nodes {
-			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
-				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name}] += step
-			}
-		}
-	}
-	count(prior, -1)
-	count(fresh, 1)
-	for d, n := range counts {
-		if n > 0 {
-			names[d.name] = struct{}{}
-		}
-	}
 }
 
 // lookupReuseVal finds the captured resolution a freshly extracted pending

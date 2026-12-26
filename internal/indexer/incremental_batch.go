@@ -1026,13 +1026,13 @@ func (idx *Indexer) commitIncrementalStages(
 	}()
 
 	nuxtCheck := idx.nuxtBindingChecker()
-	addedNames := make(map[string]struct{})
+	added := newAddedDeclarations(idx.graph, idx.repoPrefix, idx.resolver.GoModules)
 	stagedFiles := make([]string, 0, len(stages))
 	for _, stage := range stages {
-		collectAddedNames(addedNames, stage.priorNodes, extractionNodes(stage.result))
+		added.addFile(stage.graphPath, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result))
 		stagedFiles = append(stagedFiles, stage.graphPath)
 	}
-	markerBatch.reopenAddedNames(stagedFiles, addedNames)
+	markerBatch.reopenAddedNames(stagedFiles, added.owners)
 	var reopened []string
 	for _, stage := range stages {
 		stage.reuse, stage.priorPending = captureIncrementalStateFromView(
@@ -1078,8 +1078,9 @@ func (idx *Indexer) commitIncrementalStages(
 			reopened = append(reopened, stage.graphPath)
 		}
 		pruneJSReuseForStage(stage.graphPath, stage.reuse, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result), nuxtCheck)
-		dropReuseOfAddedNames(stage.reuse, addedNames)
-		stage.priorPending = pendingWithoutAddedNames(stage.priorPending, addedNames)
+		added.dropReuse(stage.reuse)
+		added.dropReuseOfMoreReferences(stage.reuse, extractionEdges(stage.result))
+		stage.priorPending = pendingWithoutAddedNames(stage.priorPending, added.owners)
 	}
 	markerBatch.reopenFiles(reopened)
 
