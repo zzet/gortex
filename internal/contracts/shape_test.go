@@ -221,6 +221,10 @@ func TestShape_FieldForms(t *testing.T) {
     @Size(
         max = 3)
     private String code;
+    @JsonSubTypes({
+        @JsonSubTypes.Type(value = Dog.class, name = "dog"),
+    })
+    private Animal pet;
     @Override public String toString() { return code; }
     public int size() {
         int n = tags.size();
@@ -237,6 +241,7 @@ func TestShape_FieldForms(t *testing.T) {
 			"nick)":     {Type: "String", JSONTag: "nick)"},
 			"tags":      {Type: "List", Required: true, Repeated: true},
 			"code":      {Type: "String", Required: true},
+			"pet":       {Type: "Animal", Required: true},
 			"last":      {Type: "String", Required: true},
 		}},
 		{"kotlin", "User.kt", `class User {

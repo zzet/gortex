@@ -77,12 +77,14 @@ func extractJavaShape(src []byte, startLine, endLine int) *Shape {
 			nesting += braceDelta(line)
 			continue
 		}
+		// Counted with the annotations: one that closes on a later line can
+		// open a brace here.
+		nesting += braceDelta(line)
 		annotations, line := splitLeadingAnnotations(line)
 		pendingAnnotations = append(pendingAnnotations, annotations...)
 		if line == "" {
 			continue
 		}
-		nesting += braceDelta(line)
 		if looksLikeJavaMethod(line) || javaStaticRe.MatchString(line) {
 			pendingAnnotations = nil
 			continue
