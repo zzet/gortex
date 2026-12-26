@@ -2,6 +2,7 @@ package languages
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -507,9 +508,10 @@ func (e *CppExtractor) emitAfterBody(node *sitter.Node, src []byte, scopes *cppS
 		if fn.Type() != "function_definition" {
 			return
 		}
-		nodes := len(result.Nodes)
+		nodes, edges := len(result.Nodes), len(result.Edges)
 		defer func() {
-			if len(result.Nodes) > nodes && result.Edges[len(result.Edges)-1].Kind != graph.EdgeMemberOf {
+			linked := slices.ContainsFunc(result.Edges[edges:], func(e *graph.Edge) bool { return e.Kind == graph.EdgeMemberOf })
+			if len(result.Nodes) > nodes && !linked {
 				scopes.loose = append(scopes.loose, result.Nodes[nodes])
 			}
 		}()

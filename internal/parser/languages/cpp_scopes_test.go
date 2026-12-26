@@ -111,6 +111,17 @@ MACRO INLINE auto write_two(Out out, const Specs& specs) -> Out {
 			free, own,
 		},
 		{
+			"quotes and comment openers in comments and preprocessor lines",
+			"namespace ns {\n" + strings.Replace(cppPadding, "  int own()",
+				"  // it's a \" and a {\n#if OLD\n#error \"don't use {\n#endif\n#define GLOB \"src/*.h\" // or lib/*.h\n  int own()", 1) + after,
+			free, own,
+		},
+		{
+			"in extern C, which opens and closes within an #ifdef",
+			"#ifdef __cplusplus\nextern \"C\" {\n#endif\nnamespace ns {\n" + cppPadding + after + "#ifdef __cplusplus\n}\n#endif\n",
+			free, own,
+		},
+		{
 			"member of the type around it", `namespace ns {
 class Outer {
   template <typename T> struct Padding : Node<> {
