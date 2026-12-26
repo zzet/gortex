@@ -63,6 +63,7 @@ type reuseKey struct {
 type reuseVal struct {
 	to         string
 	target     *graph.Node // set under the plain key only
+	openAt     []int       // lines where another reference with the key is open (linksOfDeletionImporter)
 	confidence float64
 	confLabel  string
 	origin     string
@@ -356,7 +357,7 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 		return nil
 	}
 	v := reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
-	if v != nil && otherGoForm(e, v.target) {
+	if v != nil && (otherGoForm(e, v.target) || slices.Contains(v.openAt, e.Line)) {
 		return nil
 	}
 	return v
