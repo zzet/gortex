@@ -61,7 +61,7 @@ func (s *Server) pendingTextFiles(ctx context.Context, resolved ResolvedScope, p
 	if s.multiIndexer != nil {
 		prefixes = s.multiIndexer.RepoPrefixes()
 	}
-	filters := expandPathPrefixesWithRepos(normalizePathPrefixes(pathFilters), prefixes)
+	filters := compileSearchPaths(pathFilters, prefixes)
 	files := make([]pendingTextFile, 0, len(paths))
 	admission := make(map[*indexer.Indexer]func(string) bool)
 	for abs := range paths {
@@ -83,11 +83,12 @@ func (s *Server) pendingTextFiles(ctx context.Context, resolved ResolvedScope, p
 			continue
 		}
 		prefix := owner.RepoPrefix()
-		path := filepath.ToSlash(relative)
+		relative = filepath.ToSlash(relative)
+		path := relative
 		if prefix != "" {
 			path = prefix + "/" + path
 		}
-		if resolved.RepoAllow != nil && !resolved.RepoAllow[prefix] || resolved.WorkspaceID != "" && resolved.WorkspaceID != owner.WorkspaceID() || resolved.ProjectID != "" && resolved.ProjectID != owner.ProjectID() || len(filters) > 0 && !pathMatchesAnyPrefix(path, filters) {
+		if resolved.RepoAllow != nil && !resolved.RepoAllow[prefix] || resolved.WorkspaceID != "" && resolved.WorkspaceID != owner.WorkspaceID() || resolved.ProjectID != "" && resolved.ProjectID != owner.ProjectID() || !filters.match(prefix, relative) {
 			continue
 		}
 		allow := admission[owner]
@@ -102,7 +103,7 @@ func (s *Server) pendingTextFiles(ctx context.Context, resolved ResolvedScope, p
 		if !allow(abs) {
 			continue
 		}
-		files = append(files, pendingTextFile{abs: abs, path: path, relative: filepath.ToSlash(relative), indexer: owner})
+		files = append(files, pendingTextFile{abs: abs, path: path, relative: relative, indexer: owner})
 		if len(files) > sourceSearchMaxFiles {
 			return nil, fmt.Errorf("%w: pending file bound", indexer.ErrSourceSearchBudget)
 		}

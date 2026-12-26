@@ -27,7 +27,7 @@ const capabilityFullSchema = "full_schema"
 // Catalogs that show only the first line still need the operation and argument names.
 var facadeDescriptions = map[string]string{
 	"explore":         "Investigate or locate code.",
-	"search":          "Search code/artifacts. text: literal by default; options.regexp:true for regex. files: filenames.",
+	"search":          "Search code/artifacts. text: literal by default; options.regexp:true. files: filenames.",
 	"read":            "Read files/symbols/context.",
 	"relations":       "Symbol relationships.",
 	"trace":           "Trace graph/data flow.",
@@ -164,7 +164,7 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 			operation,
 			mcpgo.WithString("query"),
 			mcpgo.WithObject("options",
-				mcpgo.Description("path,limit,repo,project,scope,regexp"),
+				mcpgo.Description("path(glob),limit,repo,project,scope,regexp"),
 				mcpgo.AdditionalProperties(true),
 			),
 			output,

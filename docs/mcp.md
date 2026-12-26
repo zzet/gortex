@@ -289,6 +289,16 @@ For legacy presets, `tool_profile` and `tools_search` are always kept. The compa
 
 **Client-aware default.** With no higher-precedence selection, every MCP client connection gets the compact 21-tool surface in `hide` mode. `clientInfo.name` is informational and does not select the surface: an empty name gets the same tools as a named client. Only internal session-less callers (the HTTP dashboard and `/v1` REST routes) retain the server default. Client identity and wire format are separate: an unknown named client still gets the compact tools but remains on JSON unless it is independently GCX-capable (or requests `format: "text"` explicitly on `read_file` / `search_text`). `GORTEX_TOOLS` always overrides. The `gortex mcp` proxy forwards its `GORTEX_TOOLS` / `--tools` to the daemon in the handshake, so a client's preset applies over the shared daemon (it can both narrow and widen the surface, not just subtract).
 
+### Search paths
+
+For `search.text`, `search.symbols` and `search.files`, `options.path` accepts comma-separated alternatives relative to the repository root. A literal file or directory selects that path and its descendants. Wildcards use the same rules as `search.files`'s `glob` and `fidelity_globs`:
+
+- `*_test.go` matches basenames at any depth. `internal/analysis/*_test.go` selects direct children, and `internal/analysis/**/*_test.go` includes nested directories.
+- `*` and `?` stay within a segment. A whole `**` spans zero or more segments. Both `internal/*` and `internal/**` select the entire subtree.
+- Without `*` or `?`, `routes/[id]` is a literal directory. In `routes/[id]/*.ts`, `[id]` matches one character (`i` or `d`); use `routes/[[]id]/*.ts` for a literal `[id]` directory.
+
+Text search filters files before its result limit. Symbol search narrows retrieval to a literal directory where possible, applies the glob to bounded candidate batches, and may fetch deeper for an underfilled page. A relaxed retry after a kind or language miss keeps explicit paths, saved-scope paths and inline globs such as `path:pkg/*.go`. Only a literal inline clause such as `path:pkg` can be dropped, and only when it is the sole path filter. Index exclusions still apply.
+
 ### Line-addressable text view (`read.file` and `search.text`)
 
 When `format` is omitted, recognized coding-agent MCP sessions (`knownAgentClients`, `antigravity` / `antigravity-client`, and `codex-mcp-client`) receive a multiline, line-addressable `text` view for `read(operation:"file")` (`read_file`) and `search(operation:"text")` (`search_text`) instead of single-line JSON or TOON. Every other tool keeps its existing format negotiation (`defaultFormatForClient`), and unknown clients, CLI `gortex call`, hooks, and session-less `/v1` HTTP routes stay on JSON by default.
