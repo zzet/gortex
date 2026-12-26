@@ -169,13 +169,14 @@ const pythonFirstPartyImportMeta = "py_first_party_import"
 // (`examples/flask/`, `tests/fixtures/requests/`, `app/http/` in package
 // `app`) is never taken for it.
 //
-// When no file matches but a folder on the module's path (`a`, `a/b`) holds
-// Python files under an import root, firstParty reports it: a namespace
-// package or a missing submodule of a local package. The caller then marks the
-// edge's external stub (pythonFirstPartyImportMeta), so module attribution
-// doesn't record a local package as a pypi dependency. A standard-library
-// top-level name, a relative or slash-shaped path, and a call without the
-// directory index return neither.
+// When no file matches but a folder on the module's path (`a`, `a/b`) is a
+// package under an import root, firstParty reports it: a missing submodule of
+// a local package. The caller then marks the edge's external stub
+// (pythonFirstPartyImportMeta), so module attribution doesn't record a local
+// package as a pypi dependency. A folder without an `__init__.py` doesn't
+// count, as Python takes an installed package before it (`flask/app.py` with
+// examples for flask). A standard-library top-level name, a relative or
+// slash-shaped path, and a call without the directory index return neither.
 func (r *Resolver) resolvePythonDottedImport(module, callerRepo string) (to string, firstParty bool) {
 	if strings.HasPrefix(module, ".") || !isDottedPythonModule(module) || !r.ensurePendingDirIndex() {
 		return "", false
@@ -204,7 +205,7 @@ func (r *Resolver) resolvePythonDottedImport(module, callerRepo string) (to stri
 // pythonModuleFileAt returns the file of module stem `a/b` under the
 // repo-relative import root (`""` or `src`): `a/b/__init__.py`, `a/b.py`,
 // `a/b/__init__.pyi`, `a/b.pyi`, in Python's order. With none, local reports
-// whether a folder on the module's path (`a/b`, `a`) holds Python files.
+// whether a folder on the module's path (`a/b`, `a`) is a package.
 func (r *Resolver) pythonModuleFileAt(root, stem, callerRepo string) (file string, local bool) {
 	bestRank := 0
 	consider := func(dir, name string, rankPy, rankPyi int) {
@@ -227,10 +228,8 @@ func (r *Resolver) pythonModuleFileAt(root, stem, callerRepo string) (file strin
 		return file, true
 	}
 	for dir := stem; dir != "."; dir = path.Dir(dir) {
-		for _, f := range r.dirIndex[pythonDirKey(path.Join(root, dir), callerRepo)] {
-			if isPythonSourcePath(f.FilePath) {
-				return "", true
-			}
+		if r.pythonDirIsPackage(path.Join(root, dir), callerRepo) {
+			return "", true
 		}
 	}
 	return "", false
