@@ -1,9 +1,11 @@
 package languages
 
 import (
+	"math/rand/v2"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -190,6 +192,42 @@ func TestReadCppScopesGivesUpOnEndlessNesting(t *testing.T) {
 	assert.Len(t, readCppScopes([]byte(strings.Repeat("{\n#if A\n", 500))), 500)
 	assert.Nil(t, readCppScopes([]byte(strings.Repeat("{\n#if A\n", 5000))))
 	assert.Nil(t, readCppScopes([]byte(strings.Repeat("{\n", 900)+strings.Repeat("#if A\n", 5000))))
+}
+
+// Branches that close a brace and open another must not make two scopes refer
+// to each other, or looking up where a scope ends never comes back.
+func TestCppScopesReferOnlyBackwards(t *testing.T) {
+	body := strings.TrimSuffix(strings.TrimPrefix(cppPadding, "struct Padding {\n"), "};\n")
+	src := "namespace n {\nstruct Padding {\n" + body + "#if X\n#else\n#if B\n}; struct C {\n#else\n#endif\n#endif\n" +
+		body + "};\nint later() { return 2; }\n}\n"
+	done := make(chan error, 1)
+	go func() {
+		_, err := NewCppExtractor().Extract("p.h", []byte(src))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("the extractor does not come back")
+	}
+
+	parts := []string{"#if A\n", "#if A\n", "#elif B\n", "#else\n", "#endif\n", "#endif\n", "struct S {\n", "{\n", "}\n", "}; struct C {\n", "int f();\n"}
+	random := rand.New(rand.NewPCG(1, 2))
+	for range 5000 {
+		var text strings.Builder
+		for range 5 + random.IntN(60) {
+			text.WriteString(parts[random.IntN(len(parts))])
+		}
+		src := []byte(text.String())
+		scopes := cppScopes{src: src, scopes: readCppScopes(src)}
+		for i, scope := range scopes.scopes {
+			require.LessOrEqual(t, scope.same, i, "scope %d of\n%s", i, src)
+		}
+		for at := 0; at < len(src); at += 7 {
+			scopes.typeAround(at)
+		}
+	}
 }
 
 func TestCppTypeOfHead(t *testing.T) {

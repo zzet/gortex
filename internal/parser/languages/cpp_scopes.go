@@ -100,7 +100,9 @@ func readCppScopes(src []byte) []cppScope {
 		lineStart = true
 	)
 	// endBranch compares what is open after a branch with the first branch, or
-	// with what was open before the #if. Scopes at the same depth share an end.
+	// with what was open before the #if. Scopes at the same depth share an end;
+	// only one that began in a later branch refers to another, which began
+	// before it, so following the references ends.
 	endBranch := func(b *branches) {
 		other := b.before
 		if b.more {
@@ -112,7 +114,9 @@ func readCppScopes(src []byte) []cppScope {
 			}
 		} else if b.more {
 			for depth, i := range stack {
-				scopes[i].same = other[depth]
+				if i >= b.scopes {
+					scopes[i].same = other[depth]
+				}
 			}
 		}
 	}
