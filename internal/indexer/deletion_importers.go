@@ -82,19 +82,23 @@ func (idx *Indexer) deletionImporterFiles(deleted []string, skip []string) []str
 			if _, covered := skipSet[abs]; covered {
 				continue
 			}
-			info, err := os.Stat(abs)
-			present := err == nil && !info.IsDir()
-			// A build that proves its reads records the answer: an importer
-			// skipped as gone is a payload that holds none of its rows.
-			idx.contentProof.probe(abs, present, true)
-			if !present {
-				continue
+			if idx.importerOnDisk(abs) {
+				out = append(out, abs)
 			}
-			out = append(out, abs)
 		}
 	}
 	sort.Strings(out)
 	return out
+}
+
+// importerOnDisk reports whether an importer can be read again.
+func (idx *Indexer) importerOnDisk(abs string) bool {
+	info, err := os.Stat(abs)
+	present := err == nil && !info.IsDir()
+	// A build that proves its reads records the answer: an importer
+	// skipped as gone is a payload that holds none of its rows.
+	idx.contentProof.probe(abs, present, true)
+	return present
 }
 
 // forceReparse reports that filePath must be re-derived from source in this

@@ -2318,6 +2318,7 @@ func generationCapabilityChecklist() []capabilityCase {
 		{iface: (*graph.EnrichmentStateStore)(nil), skip: skipSidecar},
 		{iface: (*graph.ExactEdgeBatchRemover)(nil), skip: skipWrite, writeFence: "TestGenerationScopedExactEdgeDelete"},
 		{iface: (*graph.ExistingNodeIDFinder)(nil), probe: "ExistingNodeIDs"},
+		{iface: (*graph.ExternalTargetReader)(nil), skip: "generation-shared by design: it reads the text dictionary, and the caller reads the edges of each target through its own handle"},
 		{iface: (*graph.ExtractCandidatesScanner)(nil), probe: "ExtractCandidates"},
 		{iface: (*graph.FileBatchEvicter)(nil), skip: skipWrite, writeFence: "TestGenerationScopedFileEvict"},
 		{iface: (*graph.FileIdentityBatchEvicter)(nil), skip: skipWrite, writeFence: "TestFileIdentityEvictionIsGenerationScoped"},
