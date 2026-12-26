@@ -160,6 +160,20 @@ func TestCallbackGateCrossModuleUngated(t *testing.T) {
 	assert.Equal(t, 0.45, e.Confidence, "cross-module binding rides the lower tier")
 }
 
+func TestCallbackGateRustNameDoesNotHideForeignCallback(t *testing.T) {
+	g := graph.New()
+	const caller = "web/main.js::run"
+	const local = "web/task.js::process"
+	const foreign = "core/src/lib.rs::process"
+	g.AddNode(&graph.Node{ID: caller, Kind: graph.KindFunction, FilePath: "web/main.js", Name: "run", Language: "javascript"})
+	g.AddNode(&graph.Node{ID: local, Kind: graph.KindFunction, FilePath: "web/task.js", Name: "process", Language: "javascript"})
+	g.AddNode(&graph.Node{ID: foreign, Kind: graph.KindFunction, FilePath: "core/src/lib.rs", Name: "process", Language: "rust"})
+	g.AddEdge(ungatedFnValueCandidateEdge(caller, "process", "web/main.js", 2))
+	ResolveFnValueCallbacks(g)
+	require.NotNil(t, boundCallbackEdge(g, caller, local))
+	require.Nil(t, boundCallbackEdge(g, caller, foreign))
+}
+
 func TestCallbackGateRustCrateBoundary(t *testing.T) {
 	const caller = "repo/app/src/run.rs"
 	const id = caller + "::run"
