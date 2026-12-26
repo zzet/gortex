@@ -144,6 +144,9 @@ import (
 // repository when its own imports show the module path, not to an external package.
 // A Go or C# call whose method is away for a while is not linked to the only other
 // method of the name, and a Rust call on a value never binds to a function.
+// A commit or working-tree layer no longer hides the outgoing links that other
+// files record at a builtin or at an external symbol of the type checker, so
+// stored layers that hide them must rebuild.
 const ResolutionSemanticsVersion = 36
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
