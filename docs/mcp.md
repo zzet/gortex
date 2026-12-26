@@ -1153,7 +1153,7 @@ Identical concurrent `detect_changes` calls on a repository's primary checkout s
 
 ## Proactive safety
 
-`verify_change` covers functions and methods only, plus proposed new Rust functions and methods that have no indexed node yet. A field, type or other symbol is reported in `errors` as unsupported.
+`verify_change` covers functions and methods only. A field, type or other symbol is reported in `errors` as unsupported.
 
 | Tool | Description |
 |------|-------------|

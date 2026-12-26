@@ -145,12 +145,6 @@ func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
 // change. A result that reached it may be missing callers.
 const MaxVerifiedCallers = 500
 
-// A change whose symbol_id names no indexed node is checked as a proposed
-// new Rust function or method when its file context validates against the
-// index (see verifyRustProposal); other missing symbols keep the legacy
-// "symbol not found" error. Every item lands in Items in input order,
-// duplicates included.
-//
 // VerifyChanges checks parameter changes against direct callers and interface
 // implementors, and reports Go receiver changes on the method itself. It
 // summarizes return usage, not return-type compatibility.

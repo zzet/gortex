@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -143,6 +144,45 @@ func TestEditConsumerCompactActualProducers(t *testing.T) {
 			}
 			if oracle.name == "consumer_verify" && (rich["return_usage"] == nil || !reflect.DeepEqual(body["return_usage"], rich["return_usage"])) {
 				t.Fatalf("compact lost actual JSON return-usage distribution: compact=%v JSON=%v", body["return_usage"], rich["return_usage"])
+			}
+			if oracle.name == "consumer_verify" {
+				// Single-change compact output is unchanged: no item records.
+				if rows, ok := editConsumerRows(body, "items"); !ok || len(rows) != 0 {
+					t.Fatalf("single-change compact gained item records: %v", body["items"])
+				}
+				// A multi-change batch carries one item record per change,
+				// matching the rich JSON items field for field (errors as
+				// a count on the compact wire).
+				multi := oracle.call
+				multi.Arguments = copyJSON(oracle.call.Arguments)
+				change := map[string]any{"symbol_id": corpus.Symbol, "new_signature": corpus.ProposedSignature}
+				multi.Arguments["source"] = map[string]any{"changes": []map[string]any{change, change}}
+				richMulti, err := decodeEditProbeOutput(call(t, multi, "json"), "json", multi.name())
+				if err != nil {
+					t.Fatal(err)
+				}
+				compactMulti, err := decodeEditProbeOutput(call(t, multi, "compact"), "compact", multi.name())
+				if err != nil {
+					t.Fatalf("multi-change compact cannot be decoded: %v", err)
+				}
+				richItems, _ := editConsumerRows(richMulti, "items")
+				compactItems, _ := editConsumerRows(compactMulti, "items")
+				if len(richItems) != 2 || len(compactItems) != 2 {
+					t.Fatalf("multi items rich=%v compact=%v", richItems, compactItems)
+				}
+				for i := range richItems {
+					richItem := richItems[i].(map[string]any)
+					compactItem := compactItems[i].(map[string]any)
+					for _, key := range []string{"index", "status", "symbol_id", "checked_callers", "checked_impls", "violations"} {
+						if !reflect.DeepEqual(compactItem[key], richItem[key]) {
+							t.Fatalf("item %d %s compact=%v JSON=%v", i, key, compactItem[key], richItem[key])
+						}
+					}
+					richErrors, _ := richItem["errors"].([]any)
+					if compactItem["errors"] == nil || fmt.Sprint(compactItem["errors"]) != fmt.Sprint(len(richErrors)) {
+						t.Fatalf("item %d errors compact=%v JSON=%v", i, compactItem["errors"], richItem["errors"])
+					}
+				}
 			}
 			if oracle.name == "consumer_detect" {
 				if !reflect.DeepEqual(body["impact_seed_ids"], []any{"main.go::" + marker}) || !reflect.DeepEqual(body["impact_seed_ids"], rich["impact_seed_ids"]) {

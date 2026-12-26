@@ -27,10 +27,10 @@ func compactVerifyConsumer(result *analysis.VerifyResult, label relationFreshnes
 	if result.CallersLowerBound {
 		b.WriteString("callers_lower_bound\ttrue\n")
 	}
-	// Item lines are additive: batches of indexed declarations only keep
-	// the established output byte-for-byte. They appear once a batch
-	// carries a proposed, unverified or missing item.
-	showItems := false
+	// Item lines appear for every multi-change batch, and for a single
+	// proposed or unchecked item, so its evidence is never lost. A single
+	// indexed change keeps the established output byte-for-byte.
+	showItems := len(result.Items) > 1
 	for _, item := range result.Items {
 		if item.Evidence != "" || item.Status == analysis.VerifyStatusUnverified || item.Status == analysis.VerifyStatusNotFound {
 			showItems = true

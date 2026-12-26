@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/bits"
 	"strconv"
 	"strings"
 )
@@ -83,7 +84,7 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 	case operation == "change.verify" && len(header) == 6 && header[0] == "verify_v1":
 		body["clean"], body["checked_callers"], body["checked_impls"] = boolean(header[1]), num(header[2]), num(header[3])
 		counts["violations"], counts["errors"] = num(header[4]), num(header[5])
-		body["violations"], body["errors"] = []any{}, []any{}
+		body["violations"], body["errors"], body["items"] = []any{}, []any{}, []any{}
 	case operation == "analyze.dead_code" && len(header) == 4 && header[0] == "dead_code_v1":
 		body["total"], body["pending_unknown_count"], body["truncated"] = num(header[1]), num(header[2]), boolean(header[3])
 		counts["dead_code"], counts["pending_unknown"] = body["total"].(json.Number), body["pending_unknown_count"].(json.Number)
@@ -141,6 +142,20 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 			appendRow("violations", map[string]any{"kind": str(fields[1]), "symbol_id": str(fields[2]), "name": str(fields[3]), "file_path": str(fields[4]), "line": num(fields[5]), "description": str(fields[6])})
 		case operation == "change.verify" && tag == "error" && len(fields) == 2:
 			appendRow("errors", str(fields[1]))
+		case operation == "change.verify" && tag == "item" && len(fields) == 9:
+			index, status, symbolID := num(fields[1]), str(fields[2]), str(fields[3])
+			if symbolID == "" {
+				return nil, errors.New("compact verify item has an empty symbol_id")
+			}
+			switch status {
+			case "checked", "violation", "unverified", "not_found":
+			default:
+				return nil, errors.New("compact verify item has an unknown status")
+			}
+			if want := strconv.Itoa(len(body["items"].([]any))); index.String() != want {
+				return nil, errors.New("compact verify item index is duplicate or out of sequence")
+			}
+			appendRow("items", map[string]any{"index": index, "status": status, "symbol_id": symbolID, "checked_callers": num(fields[4]), "checked_impls": num(fields[5]), "violations": num(fields[6]), "errors": num(fields[7]), "evidence": str(fields[8])})
 		case operation == "change.verify" && strings.HasPrefix(line, "return_usage "):
 			row, err := editCompactLegacyReturnUsage(line)
 			if err != nil {
@@ -234,6 +249,57 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 			if status != "ready" && body["complete"] != false {
 				return nil, errors.New("unavailable compact detect graph must remain incomplete")
 			}
+		}
+	}
+	if operation == "change.verify" {
+		// Per-item counts are pre-dedup; the header census is post-dedup,
+		// so violation and error sums may exceed it but never fall below.
+		var callers, impls, violations, itemErrors uint64
+		overflow := false
+		add := func(cur, v uint64) uint64 {
+			next, carry := bits.Add64(cur, v, 0)
+			overflow = overflow || carry != 0
+			return next
+		}
+		for _, raw := range body["items"].([]any) {
+			row := raw.(map[string]any)
+			count := func(key string) uint64 {
+				v, _ := strconv.ParseUint(row[key].(json.Number).String(), 10, 63)
+				return v
+			}
+			callers = add(callers, count("checked_callers"))
+			impls = add(impls, count("checked_impls"))
+			violations = add(violations, count("violations"))
+			itemErrors = add(itemErrors, count("errors"))
+			switch row["status"] {
+			case "checked":
+				if count("violations") > 0 || count("errors") > 0 {
+					return nil, errors.New("compact verify checked item contradicts its counts")
+				}
+			case "violation":
+				if count("violations") == 0 {
+					return nil, errors.New("compact verify violation item has no violations")
+				}
+			case "unverified", "not_found":
+				if count("errors") == 0 {
+					return nil, errors.New("compact verify unchecked item has no errors")
+				}
+			}
+		}
+		headerCount := func(key string, value any) uint64 {
+			var number json.Number
+			if key == "violations" || key == "errors" {
+				number = counts[key]
+			} else {
+				number = value.(json.Number)
+			}
+			v, _ := strconv.ParseUint(number.String(), 10, 63)
+			return v
+		}
+		headerErrors := headerCount("errors", nil)
+		if overflow || callers != headerCount("checked_callers", body["checked_callers"]) || impls != headerCount("checked_impls", body["checked_impls"]) ||
+			violations < headerCount("violations", nil) || itemErrors < headerErrors || headerErrors == 0 && itemErrors > 0 {
+			return nil, errors.New("compact verify items contradict the header census")
 		}
 	}
 	if operation == "change.verify" && body["clean"] != (len(body["violations"].([]any)) == 0 && len(body["errors"].([]any)) == 0) {

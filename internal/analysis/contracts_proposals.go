@@ -23,6 +23,11 @@ const (
 // VerifyItemResult is the outcome for one SignatureChange, in input order.
 // Violations and Errors are this item's own results before global
 // deduplication; the top-level lists keep their established totals.
+//
+// A change whose symbol_id names no indexed node is checked as a proposed
+// new Rust function or method when its file context validates against the
+// index (see verifyRustProposal); other missing symbols keep the legacy
+// "symbol not found" error.
 type VerifyItemResult struct {
 	Index          int      `json:"index"`
 	SymbolID       string   `json:"symbol_id"`
@@ -321,7 +326,14 @@ func parseRustProposalSignature(signature string) (name string, hasSelf, hasAsyn
 			}
 			name = nameNode.Content(src)
 			for i := range int(item.ChildCount()) {
-				if child := item.Child(i); !child.IsNamed() && child.Content(src) == "async" {
+				child := item.Child(i)
+				if child.Type() == "function_modifiers" {
+					for j := range int(child.ChildCount()) {
+						if tok := child.Child(j); tok != nil && tok.Content(src) == "async" {
+							hasAsync = true
+						}
+					}
+				} else if !child.IsNamed() && child.Content(src) == "async" {
 					hasAsync = true
 				}
 			}

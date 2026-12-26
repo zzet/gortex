@@ -85,6 +85,22 @@ func TestFacadeVerifyRustProposedDeclarations(t *testing.T) {
 	require.Contains(t, text, "item\t2\t\"checked\"\t\"lib.rs::Book.describe\"")
 	require.Contains(t, text, "item\t3\t\"unverified\"\t\"lib.rs::broken\"\t0\t0\t0\t1\t")
 
+	// A single indexed change keeps the established compact output, while
+	// a single proposed declaration still carries its item evidence.
+	single := func(change map[string]any) string {
+		t.Helper()
+		req := makeReq("change", map[string]any{
+			"operation": "verify", "source": map[string]any{"changes": []map[string]any{change}},
+			"output": map[string]any{"format": "json", "compact": true},
+		})
+		res, err := srv.handleFacade(t.Context(), "change", req)
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(res))
+		return compactWitnessPayload(t, res)
+	}
+	require.NotContains(t, single(changes[0]), "\nitem\t")
+	require.Contains(t, single(changes[1]), "item\t0\t\"checked\"\t\"lib.rs::fetch\"")
+
 	// The direct tool keeps the same per-item contract in compact output.
 	raw, err := json.Marshal(changes)
 	require.NoError(t, err)
