@@ -23,15 +23,30 @@ func NewPHPExtractor() *PHPExtractor {
 }
 
 func (e *PHPExtractor) Language() string { return "php" }
+
+// phpSourceExtensions is the extension list the PHP extractor indexes.
+// Drupal module files (.module/.install/.inc/.theme/.profile/.engine) are
+// PHP source whose function names follow the hook convention. `.phtml` is
+// the PHP-template extension Zend / Laminas / Magento use, and the grammar
+// is the HTML-framing one, so a template parses as PHP already.
+var phpSourceExtensions = []string{
+	".php", ".phtml",
+	".module", ".install", ".inc", ".theme", ".profile", ".engine",
+}
+
 func (e *PHPExtractor) Extensions() []string {
-	// Drupal module files (.module/.install/.inc/.theme/.profile/.engine) are
-	// PHP source whose function names follow the hook convention. `.phtml` is
-	// the PHP-template extension Zend / Laminas / Magento use, and the grammar
-	// is the HTML-framing one, so a template parses as PHP already.
-	return []string{
-		".php", ".phtml",
-		".module", ".install", ".inc", ".theme", ".profile", ".engine",
+	return append([]string(nil), phpSourceExtensions...)
+}
+
+// IsPHPSourcePath reports a path the PHP extractor indexes. A `.php` suffix
+// check misses the other extensions that parser reads.
+func IsPHPSourcePath(filePath string) bool {
+	for _, ext := range phpSourceExtensions {
+		if strings.HasSuffix(filePath, ext) {
+			return true
+		}
 	}
+	return false
 }
 
 func (e *PHPExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {

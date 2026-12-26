@@ -719,6 +719,11 @@ type Indexer struct {
 	// surviving call binds keyed by line and receiver evidence. A poisoned
 	// plain key can still restore the call that stayed on its line.
 	deletionImporterLines map[string]map[lineReuseKey]*reuseVal
+	// deletionBatchGraphPaths names the graph files this deletion batch
+	// rewrites or removes. A self-field call skips line reuse when the file
+	// that declares its struct is in this set, so the Rust scope pass can
+	// follow a field type that changed in the same batch.
+	deletionBatchGraphPaths map[string]struct{}
 	// phpDeletionDispatchOnce holds PHP override dispatch until the deletion
 	// batch has reparsed every importer. A chunk, and the single-file
 	// fallback, would otherwise rebuild the type hierarchy again.
@@ -6424,7 +6429,7 @@ func (idx *Indexer) indexFile(
 		resolveDuration = time.Since(resolveStarted)
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
-		if idx.isDeletionImporter(absPath) && strings.HasSuffix(graphPath, ".php") {
+		if idx.isDeletionImporter(absPath) && languages.IsPHPSourcePath(graphPath) {
 			idx.dispatchDeletionImporterPHPFiles([]string{graphPath})
 		}
 		// A global-using edit changes every dependent file's visibility

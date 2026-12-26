@@ -66,8 +66,11 @@ func (r *Resolver) ResolvePHPOverrideDispatchInFiles(files []string) int {
 	n := r.resolvePHPOverrideDispatchCandidates(overrideDispatchCandidates{exact: true, direct: r.phpDispatchFileCalls(scope, true)})
 	// The first pass rewrites and adds call edges. The heuristic step and
 	// the sibling restore inspect those writes, so the out-edge snapshot is
-	// refreshed once after that pass. The file-node list is not read again.
-	scope.reload(r.graph)
+	// refreshed once after that pass. A pass that changed nothing leaves the
+	// snapshot current. The file-node list is not read again.
+	if n > 0 {
+		scope.reload(r.graph)
+	}
 	if heuristic := r.heuristicPHPDispatchEdges(scope); len(heuristic) > 0 {
 		n += r.resolvePHPOverrideDispatchCandidates(overrideDispatchCandidates{exact: true, direct: heuristic})
 		scope.reload(r.graph)

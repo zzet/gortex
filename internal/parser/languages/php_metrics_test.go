@@ -9,6 +9,14 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
+func TestIsPHPSourcePathUsesParserExtensions(t *testing.T) {
+	for _, ext := range NewPHPExtractor().Extensions() {
+		assert.True(t, IsPHPSourcePath("src/View"+ext), ext)
+	}
+	assert.False(t, IsPHPSourcePath("src/View.php.bak"))
+	assert.False(t, IsPHPSourcePath("src/main.go"))
+}
+
 func TestPHPMetrics_ComplexityStampedOnMethods(t *testing.T) {
 	nodes := phpNodesByName(t, `<?php
 class Router {

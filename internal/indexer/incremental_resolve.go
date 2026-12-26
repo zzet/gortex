@@ -1214,9 +1214,6 @@ func (q bindingQualifier) reuseKey() string {
 	return string(key)
 }
 
-// reuseIdentifier mirrors resolver.identifierFromTarget for the reuse key:
-// it extracts the bare referenced name and returns "" for targets a dedicated
-// global pass owns (import/grpc), so those are never reused here.
 // rustSelfFieldMethod returns the method in rust_self_field/self.<field>.<method>.
 func rustSelfFieldMethod(raw string) string {
 	rest, ok := strings.CutPrefix(raw, "rust_self_field/")
@@ -1229,6 +1226,9 @@ func rustSelfFieldMethod(raw string) string {
 	return ""
 }
 
+// reuseIdentifier mirrors resolver.identifierFromTarget for the reuse key:
+// it extracts the bare referenced name and returns "" for targets a dedicated
+// global pass owns (import/grpc), so those are never reused here.
 func reuseIdentifier(target string) string {
 	switch {
 	case strings.HasPrefix(target, "*."):

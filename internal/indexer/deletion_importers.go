@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
 )
 
 // The per-save deletion frontier.
@@ -206,7 +207,7 @@ func (idx *Indexer) poisonDeletionTypeReceivers(importers []string, importerGrap
 		}
 		confirmed := confirmedCallSites(nodes, outByNode, nodesByID, srcLines)
 		fieldTypes := phpFieldTypes(nodes, outByNode, nodesByID)
-		if len(src) > 0 && strings.HasSuffix(graphPath, ".php") {
+		if len(src) > 0 && languages.IsPHPSourcePath(graphPath) {
 			for field, typ := range phpDocPropertyTypes(src) {
 				if fieldTypes == nil {
 					fieldTypes = map[string][]string{}
@@ -235,6 +236,12 @@ func (idx *Indexer) poisonDeletionTypeReceivers(importers []string, importerGrap
 					continue
 				}
 				if isShadowedOverrideDispatchFanout(edge, confirmed, nodesByID) || overrideFanoutBesideBoundCallLines(edge, outByNode[node.ID], nodesByID, srcLines) || !reusableResolvedEdge(edge) {
+					continue
+				}
+				// Plain reuse leaves a self-field call for the Rust scope pass.
+				// Line reuse would put the old target back even when this batch
+				// changed the file that declares the struct.
+				if idx.rustSelfFieldStructChanged(node, edge) {
 					continue
 				}
 				recv := lineReuseRecv(edge)
@@ -306,7 +313,7 @@ func (idx *Indexer) unchangedImporterSources(importers []string, importerGraph m
 	}
 	paths := make([]string, 0, len(importers))
 	for _, abs := range importers {
-		if strings.HasSuffix(importerGraph[abs], ".php") {
+		if languages.IsPHPSourcePath(importerGraph[abs]) {
 			paths = append(paths, importerGraph[abs])
 		}
 	}
@@ -318,7 +325,7 @@ func (idx *Indexer) unchangedImporterSources(importers []string, importerGraph m
 		return out
 	}
 	for _, abs := range importers {
-		if !strings.HasSuffix(importerGraph[abs], ".php") {
+		if !languages.IsPHPSourcePath(importerGraph[abs]) {
 			continue
 		}
 		src, err := os.ReadFile(abs)
@@ -542,6 +549,57 @@ func (idx *Indexer) keepsReparseResolutions(filePath string) bool {
 	return forced
 }
 
+func (idx *Indexer) deletionBatchPathSet(stale, deleted []string) map[string]struct{} {
+	if idx == nil {
+		return nil
+	}
+	out := make(map[string]struct{}, len(stale)+len(deleted))
+	for _, path := range append(append([]string(nil), stale...), deleted...) {
+		if path == "" {
+			continue
+		}
+		out[idx.graphFilePath(path)] = struct{}{}
+	}
+	return out
+}
+
+// rustSelfFieldStructChanged reports a self-field call whose struct is
+// declared in a file this batch rewrites. The field type may have changed,
+// so the old line bind must not be restored.
+func (idx *Indexer) rustSelfFieldStructChanged(caller *graph.Node, edge *graph.Edge) bool {
+	if idx == nil || caller == nil || edge == nil || len(idx.deletionBatchGraphPaths) == 0 || idx.graph == nil {
+		return false
+	}
+	if !strings.HasPrefix(stringMeta(edge.Meta, "rust_recv_expr"), "self.") {
+		return false
+	}
+	owner := stringMeta(caller.Meta, "receiver")
+	if owner == "" {
+		return false
+	}
+	callerCrate := rustGraphCrate(caller.FilePath)
+	for _, found := range idx.graph.FindNodesByName(owner) {
+		if found == nil || found.Language != "rust" || found.Kind != graph.KindType || found.Name != owner {
+			continue
+		}
+		if callerCrate != "" && rustGraphCrate(found.FilePath) != callerCrate {
+			continue
+		}
+		if _, changed := idx.deletionBatchGraphPaths[found.FilePath]; changed {
+			return true
+		}
+	}
+	return false
+}
+
+func rustGraphCrate(path string) string {
+	path = filepath.ToSlash(path)
+	if i := strings.Index(path, "/src/"); i >= 0 {
+		return path[:i]
+	}
+	return ""
+}
+
 func (idx *Indexer) isDeletionImporter(filePath string) bool {
 	if len(idx.deletionImporters) == 0 {
 		return false
@@ -673,7 +731,7 @@ func (idx *Indexer) dispatchDeletionImporterPHP(stages []*incrementalBatchStage)
 	}
 	var files []string
 	for _, stage := range stages {
-		if stage == nil || !strings.HasSuffix(stage.graphPath, ".php") || !idx.isDeletionImporter(stage.absPath) {
+		if stage == nil || !languages.IsPHPSourcePath(stage.graphPath) || !idx.isDeletionImporter(stage.absPath) {
 			continue
 		}
 		files = append(files, stage.graphPath)
@@ -722,7 +780,7 @@ func (idx *Indexer) noteDeletionImporterPHP(batch *reparsePendingEnrichmentBatch
 	}
 	for _, abs := range importers {
 		graphPath := idx.prefixPath(idx.relKey(abs))
-		if strings.HasSuffix(graphPath, ".php") {
+		if languages.IsPHPSourcePath(graphPath) {
 			batch.phpDeletionDispatchFiles = appendUniqueSorted(batch.phpDeletionDispatchFiles, graphPath)
 		}
 	}

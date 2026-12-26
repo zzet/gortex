@@ -230,6 +230,9 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	// this batch (deletion_importers.go), read before the eviction removes
 	// the in-edges that name them. Only reuse keys claimed by edges into the
 	// deleted files are poisoned; unrelated confirmed links survive.
+	priorBatchPaths := idx.deletionBatchGraphPaths
+	idx.deletionBatchGraphPaths = idx.deletionBatchPathSet(staleFiles, deletedFiles)
+	defer func() { idx.deletionBatchGraphPaths = priorBatchPaths }()
 	if importers, deletedKeys, lineReuse := idx.deletionImporterFiles(deletedFiles); len(importers) > 0 {
 		staleFiles = appendUniqueSorted(append([]string(nil), staleFiles...), importers...)
 		priorImporters := idx.deletionImporters

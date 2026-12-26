@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"iter"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -406,6 +407,65 @@ func TestResolvePHPOverrideDispatchInFiles_LazyHierarchy(t *testing.T) {
 		require.NotNil(t, found, "scoped dispatch should fan out run→%s", target)
 	}
 	require.Equal(t, base+"::TestCase.getRecord", s.GetOutEdges(inherited)[0].To)
+}
+
+// hierarchyGuardStore fails the scoped dispatch if it lists every type,
+// every interface, or every extends edge. The lazy build asks by name.
+type hierarchyGuardStore struct {
+	graph.Store
+	t *testing.T
+}
+
+func (s hierarchyGuardStore) NodesByKind(kind graph.NodeKind) iter.Seq[*graph.Node] {
+	if kind == graph.KindType || kind == graph.KindInterface {
+		s.t.Fatalf("scoped PHP dispatch listed every %s", kind)
+	}
+	return s.Store.NodesByKind(kind)
+}
+
+func (s hierarchyGuardStore) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
+	if kind == graph.EdgeExtends {
+		s.t.Fatal("scoped PHP dispatch listed every extends edge")
+	}
+	return s.Store.EdgesByKind(kind)
+}
+
+func (s hierarchyGuardStore) EdgesLightSeq(kinds ...graph.EdgeKind) iter.Seq[*graph.Edge] {
+	for _, kind := range kinds {
+		if kind == graph.EdgeExtends {
+			s.t.Fatal("scoped PHP dispatch listed every extends edge")
+		}
+	}
+	if seq, ok := s.Store.(graph.LightEdgeSequencer); ok {
+		return seq.EdgesLightSeq(kinds...)
+	}
+	return s.EdgesByKind(kinds[0])
+}
+
+func TestResolvePHPOverrideDispatchInFiles_LazyHierarchyDoesNotWalkStore(t *testing.T) {
+	inner := graph.New()
+	var s graph.Store = hierarchyGuardStore{Store: inner, t: t}
+	iface := "src/HandlerInterface.php"
+	th := "src/TestHandler.php"
+	app := "src/app.php"
+
+	phpIface(s, iface+"::HandlerInterface", "HandlerInterface", nil)
+	phpMethod(s, iface+"::HandlerInterface.handle", "handle", "HandlerInterface")
+	phpType(s, th+"::TestHandler", "TestHandler", map[string]any{"scope_interfaces": "HandlerInterface"})
+	phpMethod(s, th+"::TestHandler.handle", "handle", "TestHandler")
+
+	caller := app + "::run"
+	s.AddNode(&graph.Node{ID: caller, Kind: graph.KindFunction, Name: "run", FilePath: app, Language: "php"})
+	s.AddEdge(&graph.Edge{From: caller, To: "unresolved::*.handle", Kind: graph.EdgeCalls, FilePath: app, Line: 5})
+
+	require.Positive(t, New(s).ResolvePHPOverrideDispatchInFiles([]string{app}))
+	var found bool
+	for _, in := range inner.GetInEdges(th + "::TestHandler.handle") {
+		if in.From == caller && in.Kind == graph.EdgeCalls {
+			found = true
+		}
+	}
+	require.True(t, found, "scoped dispatch should still fan out through the lazy hierarchy")
 }
 
 // A PHP "package" is one directory holding every sibling implementation, so the

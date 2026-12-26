@@ -1331,6 +1331,8 @@ func TestDeletionImporterKeepsRustFieldCall(t *testing.T) {
 		"restoring layout.rs must keep flex App.step as a caller of Tab.following")
 	require.Equal(t, usageCallers(restored, gridFollowing), usageCallers(store, gridFollowing),
 		"restoring layout.rs must keep grid App.step as a caller of Tab.following")
+	require.Equal(t, callEdgeProvenance(restored, flexStep, flexFollowing), callEdgeProvenance(store, flexStep, flexFollowing))
+	require.Equal(t, callEdgeProvenance(restored, gridStep, gridFollowing), callEdgeProvenance(store, gridStep, gridFollowing))
 }
 
 // TestDeletionImporterSameLineSameReceiverSharesConfirmedTarget pins the
@@ -1406,6 +1408,208 @@ func callEdgesOnLineWithPath(store graph.Store, from string, line int) []string 
 	for _, edge := range store.GetOutEdges(from) {
 		if edge != nil && edge.Kind == graph.EdgeCalls && edge.Line == line {
 			out = append(out, edge.To+" "+string(edge.Origin)+" "+stringMeta(edge.Meta, "php_property_path"))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// TestDeletionImporterPHPIncludeReadsDocblockPropertyType deletes the file
+// that declares the docblock type of a property in a .inc importer. The PHP
+// parser indexes .inc, so the surviving call must match a fresh index.
+func TestDeletionImporterPHPIncludeReadsDocblockPropertyType(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	builderIsolateGit(t)
+	repo := builderTempDir(t, "php-inc-docblock")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	builderWriteTree(t, repo, map[string]string{
+		"App/Log/Logger.php": "<?php\nnamespace App\\Log;\ninterface Logger { public function note(string $text): void; }\n",
+		"App/Log/Child.php":  "<?php\nnamespace App\\Log;\ninterface Child extends Logger {}\n",
+		"App/Run/Runner.inc": `<?php
+namespace App\Run;
+use App\Log\Child;
+class Runner {
+    /** @var Child */
+    protected $log;
+    public function run(string $text): void { $this->log->note($text); }
+}
+`,
+	})
+	store := builderOpenStore(t, "php-inc-docblock")
+	idx := newPHPDeletionTestIndexer(t, store)
+	_, err := idx.Index(repo)
+	require.NoError(t, err)
+
+	noteID := builderRepoPrefix + "/App/Log/Logger.php::Logger.note"
+	require.NotEmpty(t, usageCallers(store, noteID))
+
+	require.NoError(t, os.Remove(filepath.Join(repo, "App/Log/Child.php")))
+	_, err = idx.IncrementalReindexPaths(repo, []string{"App/Log/Child.php"})
+	require.NoError(t, err)
+
+	clean := builderOpenStore(t, "php-inc-docblock-clean")
+	cleanIdx := newPHPDeletionTestIndexer(t, clean)
+	_, err = cleanIdx.Index(repo)
+	require.NoError(t, err)
+	require.Equal(t, usageCallers(clean, noteID), usageCallers(store, noteID),
+		"deleting Child.php must drop the Logger::note bind that a .inc docblock resolved through Child")
+	runID := builderRepoPrefix + "/App/Run/Runner.inc::Runner.run"
+	require.Equal(t, callEdgesFrom(clean, runID), callEdgesFrom(store, runID))
+}
+
+// TestDeletionImporterNoPHPInheritanceMatchesFreshIndex deletes an imported
+// file in a PHP tree where no class extends, implements, or uses anything.
+func TestDeletionImporterNoPHPInheritanceMatchesFreshIndex(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	builderIsolateGit(t)
+	repo := builderTempDir(t, "php-no-inherit")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	builderWriteTree(t, repo, map[string]string{
+		"App/Log/Logger.php":  "<?php\nnamespace App\\Log;\nclass Logger { public function note(string $text): void {} }\n",
+		"App/Util/Helper.php": "<?php\nnamespace App\\Util;\nclass Helper { public function tidy(string $text): string { return trim($text); } }\n",
+		"App/Run/Runner.php": `<?php
+namespace App\Run;
+use App\Log\Logger;
+use App\Util\Helper;
+class Runner {
+    /** @var Logger */
+    protected $log;
+    private Helper $helper;
+    public function __construct(Logger $log, Helper $helper) {
+        $this->log = $log;
+        $this->helper = $helper;
+    }
+    public function run(string $text): void {
+        $this->log->note($this->helper->tidy($text));
+        self::label();
+    }
+    public static function label(): string { return "run"; }
+}
+`,
+	})
+	store := builderOpenStore(t, "php-no-inherit")
+	idx := newPHPDeletionTestIndexer(t, store)
+	_, err := idx.Index(repo)
+	require.NoError(t, err)
+
+	require.NoError(t, os.Remove(filepath.Join(repo, "App/Util/Helper.php")))
+	_, err = idx.IncrementalReindexPaths(repo, []string{"App/Util/Helper.php"})
+	require.NoError(t, err)
+
+	clean := builderOpenStore(t, "php-no-inherit-clean")
+	cleanIdx := newPHPDeletionTestIndexer(t, clean)
+	_, err = cleanIdx.Index(repo)
+	require.NoError(t, err)
+	runID := builderRepoPrefix + "/App/Run/Runner.php::Runner.run"
+	require.Equal(t, callEdgesFrom(clean, runID), callEdgesFrom(store, runID),
+		"a PHP tree with no inheritance must match a fresh index after the imported file is deleted")
+}
+
+// TestDeletionImporterRustFieldTypeChangedInSameBatch changes the struct
+// field type in the same batch that deletes an unrelated file. The unchanged
+// impl's self.tab.following() call must follow the new field type.
+func TestDeletionImporterRustFieldTypeChangedInSameBatch(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	builderIsolateGit(t)
+	repo := builderTempDir(t, "rust-field-type-batch")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	builderWriteTree(t, repo, rustFieldTypeBatchTree(false))
+
+	store := builderOpenStore(t, "rust-field-type")
+	idx := newRustDeletionTestIndexer(t, store)
+	_, err := idx.Index(repo)
+	require.NoError(t, err)
+
+	flexTab := builderRepoPrefix + "/flex/src/types.rs::Tab.following"
+	flexStep := builderRepoPrefix + "/flex/src/main.rs::App.step"
+	require.NotEmpty(t, usageCallers(store, flexTab), "fresh index must link flex App.step to Tab.following")
+
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "flex/src/types.rs"), []byte(rustFieldTypeBatchTree(true)["flex/src/types.rs"]), 0o644))
+	require.NoError(t, os.Remove(filepath.Join(repo, "core_kit/src/layout.rs")))
+	_, err = idx.IncrementalReindexPaths(repo, []string{"flex/src/types.rs", "core_kit/src/layout.rs"})
+	require.NoError(t, err)
+
+	clean := builderOpenStore(t, "rust-field-type-clean")
+	cleanIdx := newRustDeletionTestIndexer(t, clean)
+	_, err = cleanIdx.Index(repo)
+	require.NoError(t, err)
+
+	flexOther := builderRepoPrefix + "/flex/src/types.rs::Other.following"
+	require.Equal(t, callEdgesFrom(clean, flexStep), callEdgesFrom(store, flexStep),
+		"changing App.tab in the deletion batch must rebind flex self.tab.following()")
+	require.Equal(t, usageCallers(clean, flexOther), usageCallers(store, flexOther))
+	require.Equal(t, callEdgeProvenance(clean, flexStep, flexOther), callEdgeProvenance(store, flexStep, flexOther))
+}
+
+func rustFieldTypeBatchTree(changed bool) map[string]string {
+	field := "Tab"
+	if changed {
+		field = "Other"
+	}
+	types := fmt.Sprintf(`pub struct App {
+    pub tab: %s,
+}
+
+#[derive(Clone, Copy)]
+pub enum Tab {
+    One,
+    Two,
+}
+
+impl Tab {
+    pub fn following(self) -> Self {
+        Tab::Two
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Other {
+    A,
+    B,
+}
+
+impl Other {
+    pub fn following(self) -> Self {
+        Other::B
+    }
+}
+`, field)
+	main := `mod types;
+use types::{App, Tab};
+use core_kit::layout::Layout;
+
+impl App {
+    fn step(&mut self) {
+        self.tab = self.tab.following();
+    }
+
+    fn draw(&self) {
+        let _ = Layout::plain();
+    }
+}
+
+fn main() {
+    let mut app = App { tab: Tab::One };
+    app.step();
+    app.draw();
+}
+`
+	return map[string]string{
+		"Cargo.toml":             "[workspace]\nmembers = [\"core_kit\", \"flex\"]\n",
+		"core_kit/Cargo.toml":    "[package]\nname = \"core_kit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		"core_kit/src/lib.rs":    "pub mod layout;\n",
+		"core_kit/src/layout.rs": "pub struct Layout;\n\nimpl Layout {\n    pub fn plain() -> Self {\n        Layout\n    }\n}\n",
+		"flex/Cargo.toml":        "[package]\nname = \"flex\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore_kit = { path = \"../core_kit\" }\n",
+		"flex/src/main.rs":       main,
+		"flex/src/types.rs":      types,
+	}
+}
+
+func callEdgesFrom(store graph.Store, from string) []string {
+	var out []string
+	for _, edge := range store.GetOutEdges(from) {
+		if edge != nil && edge.Kind == graph.EdgeCalls {
+			out = append(out, fmt.Sprintf("%s %s %.2f %d", edge.To, edge.Origin, edge.Confidence, edge.Line))
 		}
 	}
 	slices.Sort(out)
