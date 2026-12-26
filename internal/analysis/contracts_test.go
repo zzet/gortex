@@ -787,6 +787,8 @@ func TestVerifyChanges_RustTraitImportEvidence(t *testing.T) {
 		{"re-export", "use crate::model::CaseRef;", "use crate::prelude::CaseRef;", "CaseRef", "CaseRef", true},
 		{"mixed roots", "use ::policy::CaseRef;", "use crate::prelude::CaseRef;", "CaseRef", "CaseRef", true},
 		{"absolute conflict", "use ::a::CaseRef;", "use ::b::CaseRef;", "CaseRef", "CaseRef", false},
+		{"borrowed alias", "use ::a::Files as View;", "", "&'_ View", "&::a::Files", true},
+		{"borrowed conflict", "use ::a::Files;", "use ::b::Files;", "&'_ Files", "&Files", false},
 		{"nested absolute conflict", "use a::CaseRef; use ::a::Error;", "use b::CaseRef; use ::b::Error;", "Result<CaseRef, Error>", "Result<CaseRef,Error>", false},
 		{"absolute alias", "use ::policy::CaseRef as Case;", "", "Case", "::policy::CaseRef", true},
 		{"self", "use self::types::Id;", "", "Id", "self::types::Id", false},
@@ -905,6 +907,60 @@ impl Handler for Y { fn handle(&self, c: CaseRef) {} }`,
 	require.Equal(t, 2, r.CheckedImpls)
 	require.Equal(t, 1, reads.edges)
 	require.Equal(t, 1, reads.nodes)
+}
+
+func TestVerifyChanges_RustBorrowLifetimes(t *testing.T) {
+	for _, tc := range []struct {
+		name, stored, proposed string
+		mismatch               string
+	}{
+		{"explicit", "fn f(x: &Files)", "fn f<'a>(x: &'a Files)", ""},
+		{"elided", "fn f<'a>(x: &'a Files)", "fn f(x: &Files)", ""},
+		{"placeholder", "fn f(x: &mut Files)", "fn f(x: &'_ mut Files)", ""},
+		{"nested import", "fn f(x: Option<&mut Files>)", "fn f<'a>(x: Option<&'a /*borrow*/ mut model::Files>)", ""},
+		{"renamed shared", "fn f<'a>(x: &'a Files, y: View<'a, u8>)", "fn f<'b>(x: &'b Files, y: View<'b, u8>)", ""},
+		{"static", "fn f(x: &Files)", "fn f(x: &'static Files)", "parameter 1 type changed from &Files to &'static Files"},
+		{"mutable", "fn f(x: &Files)", "fn f<'a>(x: &'a mut Files)", "parameter 1 type changed from &Files to &'a mut Files"},
+		{"type argument", "fn f(x: &Vec<u8>)", "fn f<'a>(x: &'a Vec<u16>)", "parameter 1 type changed"},
+		{"import shadowed", "fn f(x: &Files)", "fn f<'a, Files>(x: &'a Files)", "parameter 1 type changed"},
+		{"later mismatch", "fn f(x: &Files, y: &u8)", "fn f<'a>(x: &'a Files, y: &'a u16)", "parameter 2 type changed from &u8 to &'a u16"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, id := indexedRustCallee(t, "use model::Files;\n"+tc.stored+" {}", "f")
+			r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: id, NewSignature: tc.proposed}})
+			require.Equal(t, 1, r.CheckedCallers)
+			require.Empty(t, r.Errors)
+			if tc.mismatch == "" {
+				require.True(t, r.Clean, "%+v", r.Violations)
+				require.Equal(t, SignatureParameters, CompareSignature(g, g.GetNode(id), tc.proposed))
+				return
+			}
+			require.Len(t, r.Violations, 1)
+			require.Equal(t, "caller_mismatch", r.Violations[0].Kind)
+			require.Contains(t, r.Violations[0].Description, tc.mismatch)
+		})
+	}
+}
+
+func TestVerifyChanges_RustBorrowConstraints(t *testing.T) {
+	for _, tc := range []struct{ name, stored, proposed string }{
+		{"shared", "fn f(x: &Files, y: &Files)", "fn f<'a>(x: &'a Files, y: &'a Files)"},
+		{"receiver", "fn f(&self, x: &Files)", "fn f<'a>(&'a self, x: &'a Files)"},
+		{"where bound", "fn f<T>(x: &T)", "fn f<'a, T>(x: &'a T) where T: 'a"},
+		{"shifted", "fn f<'a>(x: &'a Files, y: &Files, z: &'a Files)", "fn f<'a>(x: &Files, y: &'a Files, z: &'a Files)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, id := indexedRustCallee(t, "struct Index; impl Index { "+tc.stored+" {} }", "Index.f")
+			g.AddNode(&graph.Node{ID: "second", Kind: graph.KindFunction})
+			g.AddEdge(&graph.Edge{From: "second", To: id, Kind: graph.EdgeCalls})
+			r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{{SymbolID: id, NewSignature: tc.proposed}})
+			require.Equal(t, 2, r.CheckedCallers)
+			require.False(t, r.Clean)
+			require.Empty(t, r.Violations)
+			require.Len(t, r.Errors, 1)
+			require.Contains(t, r.Errors[0], "lifetime constraints")
+		})
+	}
 }
 
 func TestVerifyChanges_RustImportedParameter(t *testing.T) {
