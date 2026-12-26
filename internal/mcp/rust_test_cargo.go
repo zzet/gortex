@@ -125,45 +125,80 @@ type rustTestFile struct {
 // Import edges are file-wide. Keep the lexical scope from the same parse
 // that discovers mounts; a sibling module's use cannot justify a call.
 func (f *rustTestFile) binding(n *sitter.Node, src []byte, scope string) {
-	var name, target string
 	switch n.Type() {
 	case "mod_item":
-		name = rustField(n, "name", src)
-		target = "self::" + name // a local module shadows a glob
+		name := rustField(n, "name", src)
+		f.recordBinding(scope+name, "self::"+name) // a local module shadows a glob
 	case "struct_item", "enum_item", "type_item", "trait_item", "union_item":
-		name = rustField(n, "name", src)
+		f.recordBinding(scope+rustField(n, "name", src), "")
 	case "use_declaration":
-		arg := n.ChildByFieldName("argument")
-		if arg == nil {
-			return
-		}
-		switch arg.Type() {
-		case "scoped_identifier":
-			name, target = rustField(arg, "name", src), arg.Content(src)
-		case "use_as_clause":
-			name, target = rustField(arg, "alias", src), rustField(arg, "path", src)
-		case "identifier":
-			name = arg.Content(src)
-			target = name
-		default:
-			// An additional glob or group could supply the same name.
-			name = "*"
-			if arg.Content(src) == "super::*" {
-				target = "super"
-			}
-		}
+		conditional := false
 		rustPrecedingAttrs(n, src, func(attr string) {
 			if attr != "#[cfg(test)]" {
-				target = ""
+				conditional = true
 			}
 		})
+		rustTestUse(n.ChildByFieldName("argument"), src, "", func(name, target string) {
+			if conditional {
+				target = ""
+			}
+			f.recordBinding(scope+name, target)
+		})
+	}
+}
+
+// Groups introduce bindings at their leaves. Only a wildcard leaf can
+// compete with super::* for every name in the scope.
+func rustTestUse(arg *sitter.Node, src []byte, prefix string, bind func(name, target string)) {
+	if arg == nil {
+		return
+	}
+	var name, item string
+	switch arg.Type() {
+	case "scoped_use_list":
+		rustTestUse(arg.ChildByFieldName("list"), src, prefix+rustField(arg, "path", src)+"::", bind)
+		return
+	case "use_list":
+		for child := range arg.NamedChildren() {
+			rustTestUse(child, src, prefix, bind)
+		}
+		return
+	case "use_wildcard":
+		if prefix+arg.Content(src) == "super::*" {
+			bind("*", "super")
+		} else {
+			bind("*", "")
+		}
+		return
+	case "use_as_clause":
+		name, item = rustField(arg, "alias", src), rustField(arg, "path", src)
+	case "scoped_identifier":
+		name, item = rustField(arg, "name", src), arg.Content(src)
+	case "identifier", "self":
+		name = arg.Content(src)
+		item = name
 	default:
 		return
 	}
+	if item == "self" && prefix != "" {
+		// foo::{self} binds foo; foo::{self as bar} binds bar to foo.
+		target := strings.TrimSuffix(prefix, "::")
+		if name == "self" {
+			name = target
+			if i := strings.LastIndex(target, "::"); i >= 0 {
+				name = strings.TrimSpace(target[i+2:])
+			}
+		}
+		bind(name, target)
+		return
+	}
+	bind(name, prefix+item)
+}
+
+func (f *rustTestFile) recordBinding(key, target string) {
 	if f.imports == nil {
 		f.imports = make(map[string]string)
 	}
-	key := scope + name
 	if old, exists := f.imports[key]; exists && old != target {
 		target = "" // conditional or conflicting bindings are not proof
 	}
