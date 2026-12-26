@@ -13,18 +13,19 @@ func RustAnnotationName(id string) string {
 
 // RustHarnessKind is the shared attribute rule for test discovery and
 // reachability. Attribute arguments are separate from the path on the edge.
+// Only the last segment of the path counts. A name that ends in `_test` marks a
+// test as well, which covers aliases such as `maybe_tokio_test`: a `use … as …`
+// is not followed, and mistaking a function for a test is the cheaper error.
 func RustHarnessKind(name string) string {
-	switch name {
+	last := name[strings.LastIndexByte(name, ':')+1:]
+	switch last {
 	case "bench":
 		return "rust:bench"
-	case "test", "rstest", "test_case", "googletest", "wasm_bindgen_test":
+	case "test", "rstest", "test_case", "googletest":
 		return "rust:test"
 	}
-	if strings.HasSuffix(name, "::test") {
+	if strings.HasSuffix(last, "_test") {
 		return "rust:test"
-	}
-	if strings.HasSuffix(name, "::bench") {
-		return "rust:bench"
 	}
 	return ""
 }
