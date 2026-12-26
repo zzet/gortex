@@ -10,6 +10,7 @@ import (
 // (particularly crate:: and super::) are not.
 type rustMountSource struct {
 	items   map[string]*graph.Node
+	methods map[string]*graph.Node // by type and name; nil if there are several
 	imports map[string]rustAliasEntry
 	exports map[string]bool
 	glob    string
@@ -19,7 +20,7 @@ func (idx *rustMountIndex) source(site rustMountSite) *rustMountSource {
 	if src := idx.sources[site]; src != nil {
 		return src
 	}
-	src := &rustMountSource{items: make(map[string]*graph.Node)}
+	src := &rustMountSource{items: make(map[string]*graph.Node), methods: make(map[string]*graph.Node)}
 	idx.sources[site] = src
 	nodes, loaded := idx.nodes[site.file]
 	if !loaded {
@@ -35,6 +36,13 @@ func (idx *rustMountIndex) source(site rustMountSite) *rustMountSource {
 				continue
 			}
 		case graph.KindType:
+		case graph.KindMethod:
+			key := rustBaseTypeName(nodeReceiverType(n)) + "::" + n.Name
+			if _, conflict := src.methods[key]; conflict {
+				n = nil
+			}
+			src.methods[key] = n
+			continue
 		default:
 			continue
 		}
@@ -137,6 +145,14 @@ func (idx *rustMountIndex) lookup(caller, m *rustTestModule, p string, depth int
 			return nil, true
 		}
 		return item, anchored
+	}
+	// A type that a macro declares, as in pin_project! { pub struct Reader {} }, has no
+	// node of its own. Its methods in the file still show that it is declared here.
+	if method, found := src.methods[p]; found {
+		if method == nil || !m.visible(caller, method) {
+			return nil, true
+		}
+		return method, true
 	}
 	if head != "" && head == m.root.libName {
 		return idx.lookup(caller, m.root.library, tail, depth+1)

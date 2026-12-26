@@ -77,6 +77,25 @@ impl Book { pub fn decide(&self) {} }`,
 	}
 }
 
+// The macro's body is no declaration in the graph, so only the methods tell where the type is.
+func TestRustPathMountFindsTypeFromMacro(t *testing.T) {
+	const support = "tests/support/mod.rs"
+	g := indexRustMounts(t, map[string]string{
+		"Cargo.toml":   "[package]\nname = 'app'\nedition = '2021'\n",
+		"src/lib.rs":   "pub fn start() {}",
+		support:        "pin_project! { pub struct Reader<T> { #[pin] rx: T } }\nimpl<T> Reader<T> { pub fn new(rx: T) -> Self { Self { rx } } }",
+		"tests/one.rs": "#[path = \"support/mod.rs\"] mod support;\nuse support::Reader;\n#[test]\nfn run() { Reader::new(1); }",
+		"tests/two.rs": "mod support;\nuse support::Reader;\n#[test]\nfn run() { Reader::new(2); }",
+	})
+	var got []string
+	for _, e := range g.GetInEdges(support + "::Reader<T>.new") {
+		if e.Kind == graph.EdgeCalls {
+			got = append(got, e.From)
+		}
+	}
+	require.ElementsMatch(t, []string{"tests/one.rs::run", "tests/two.rs::run"}, got)
+}
+
 func TestRustPathMountScopedSaves(t *testing.T) {
 	const shared = "common/checks.rs"
 	const scenario = shared + "::scenario"
