@@ -95,7 +95,7 @@ func (rows *rustCallRows) pathNames(path []string, from string, caller, target *
 	}
 	own, _ := rustFactoryModule(caller)
 	if own != crate {
-		return rustNamesCrate(path[0], crate, rows.libraries.member(rows.GetNode, target)) && strings.Join(path[1:], "::") == module
+		return rustNamesCrate(path[0], crate, rows.libraries.of(rows.GetNode, target)) && strings.Join(path[1:], "::") == module
 	}
 	in := splitRustModulePath(from)
 	for ; len(path) > 0 && rustCrateKeyword(path[0]); path = path[1:] {
@@ -152,7 +152,7 @@ func (rows *rustCallRows) reexported(fn, caller *graph.Node, module, name string
 		if rustAliasCrate(e.From) != rustAliasCrate(caller.FilePath) {
 			continue
 		}
-		if rustReexports(e, fn, name, rows.libraries.member(rows.GetNode, fn)) {
+		if rustReexports(e, fn, name, rows.libraries.of(rows.GetNode, fn)) {
 			return true
 		}
 	}

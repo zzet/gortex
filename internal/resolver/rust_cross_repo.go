@@ -72,16 +72,9 @@ func (names rustLibraryNames) lookup(getNode func(string) *graph.Node, to graph.
 	return name, lib
 }
 
-// member is lookup for a crate that can be a member of a workspace: the node of its
-// manifest has the name under another key.
-func (names rustLibraryNames) member(getNode func(string) *graph.Node, n *graph.Node) string {
-	name, lib := names.lookup(getNode, graph.NodePlacement{RepoPrefix: n.RepoPrefix, FilePath: n.FilePath})
-	if name == "" && lib.root != "" {
-		if manifest := getNode(path.Join(lib.root, "Cargo.toml")); manifest != nil && manifest.RepoPrefix == lib.repo {
-			name, _ = manifest.Meta["cargo_member_library"].(string)
-			names[lib] = name
-		}
-	}
+// of is lookup for the crate of a node.
+func (names rustLibraryNames) of(getNode func(string) *graph.Node, n *graph.Node) string {
+	name, _ := names.lookup(getNode, graph.NodePlacement{RepoPrefix: n.RepoPrefix, FilePath: n.FilePath})
 	return name
 }
 

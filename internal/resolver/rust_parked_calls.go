@@ -170,7 +170,7 @@ func (r *Resolver) rustLibraryOf(n *graph.Node) string {
 	if r.rustLibraries == nil {
 		r.rustLibraries = make(rustLibraryNames)
 	}
-	return r.rustLibraries.member(r.cachedGetNode, n)
+	return r.rustLibraries.of(r.cachedGetNode, n)
 }
 
 // rustUseGives reports whether an import with this path has something of the name.
@@ -324,7 +324,7 @@ func (m *RustMoves) others(owner string, method *graph.Node, before []*graph.Nod
 // uses reports whether a use line of the saved file brings in the type t under its name.
 func (m *RustMoves) uses(t *graph.Node, owner string, brings func(e *graph.Edge, n *graph.Node, name, library string) bool) bool {
 	return m.fresh != nil && slices.ContainsFunc(m.fresh.Edges, func(e *graph.Edge) bool {
-		return e.Kind == graph.EdgeImports && brings(e, t, owner, m.libraries.member(m.g.GetNode, t))
+		return e.Kind == graph.EdgeImports && brings(e, t, owner, m.libraries.of(m.g.GetNode, t))
 	})
 }
 
