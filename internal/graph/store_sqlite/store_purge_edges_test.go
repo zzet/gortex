@@ -84,29 +84,30 @@ func (c purgeEdgeConnector) Connect(ctx context.Context) (driver.Conn, error) {
 // Every edges index except the UNIQUE autoindex leads with view_gen, so a
 // `to_id IN (...)` delete can only scan the table. Issued once per 900-node
 // batch, purging a large repository read the whole edges table once per
-// batch. The purge must never plan a full edges scan: outgoing deletes seek
-// the autoindex, incoming deletes walk bounded primary-key ranges once.
+// batch. The purge must never plan a full edges scan: outgoing and
+// incoming deletes share one walk of bounded primary-key ranges.
 func TestPurgeRepo_EdgeDeletePlansAreBounded(t *testing.T) {
 	for _, count := range []int{1, 2000} {
 		for _, edgeCount := range []int{3 * purgeEdgeChunkRows, 3*purgeEdgeChunkRows + 1} {
 			t.Run(strconv.Itoa(count)+"/"+strconv.Itoa(edgeCount), func(t *testing.T) {
 				// Given more than two 900-ID batches, edges in both directions,
-				// gapped rowids, one whole chunk with no matching incoming edge,
+				// gapped rowids, one whole chunk with no matching edge,
 				// and an exact or partial final chunk.
 				s := openPurgeStore(t)
 				tx, err := s.writerDB.Begin()
 				require.NoError(t, err)
 				defer tx.Rollback() //nolint:errcheck // rollback after commit is a no-op
+				writeTextEdges(t, tx)
 				for i := range count {
 					id := strconv.Itoa(i)
 					_, err := tx.Exec(`INSERT INTO nodes (id, kind, name, file_path, repo_prefix) VALUES (?, 'function', 'A', 'a.go', 'repoA')`, id)
 					require.NoError(t, err)
-					_, err = tx.Exec(`INSERT INTO edges (from_id, to_id, kind) VALUES (?, 'other', 'calls')`, id)
+					_, err = tx.Exec(`INSERT INTO edges_text (from_id, to_id, kind) VALUES (?, 'other', 'calls')`, id)
 					require.NoError(t, err)
 				}
 				_, err = tx.Exec(`WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i+1 < ?)
-INSERT INTO edges (id, from_id, to_id, kind, line)
-SELECT 100000+i*3, 'other', CASE WHEN i >= ?2 AND i < 2*?2 THEN 'kept' ELSE '0' END, 'calls', i FROM n`, edgeCount, purgeEdgeChunkRows)
+INSERT INTO edges_text (id, from_id, to_id, kind, line)
+SELECT 100000+i*3, 'other', CASE WHEN i >= ?2-?3 AND i < 2*?2-?3 THEN 'kept' ELSE '0' END, 'calls', i FROM n`, edgeCount, purgeEdgeChunkRows, count)
 				require.NoError(t, err)
 				require.NoError(t, tx.Commit())
 
@@ -131,10 +132,10 @@ SELECT 100000+i*3, 'other', CASE WHEN i >= ?2 AND i < 2*?2 THEN 'kept' ELSE '0' 
 
 				require.NoError(t, s.PurgeRepo("repoA"))
 
-				fromStatements, toStatements, emptyChunks := 0, 0, 0
-				// Outgoing deletes remove the per-node rows first, so the walk
-				// starts just below the first fixture key.
-				previousUpper := int64(100000 - 1)
+				toStatements, emptyChunks := 0, 0
+				// One walk deletes outgoing and incoming edges, so it starts at
+				// the first row of the table.
+				previousUpper := int64(0)
 				for _, statement := range statements {
 					shape := statement.query[:minInt(len(statement.query), 64)]
 					for _, detail := range statement.plan {
@@ -142,17 +143,13 @@ SELECT 100000+i*3, 'other', CASE WHEN i >= ?2 AND i < 2*?2 THEN 'kept' ELSE '0' 
 						require.NotContains(t, detail, "SCAN edges", "full edges scan: %s", shape)
 					}
 					switch {
-					case strings.HasPrefix(statement.query, "DELETE FROM edges WHERE from_id IN ("):
-						fromStatements++
-						require.NotEmpty(t, statement.args)
-						require.LessOrEqual(t, len(statement.args), 900)
-						require.Contains(t, strings.Join(statement.plan, "\n"), "SEARCH edges")
-					case strings.HasPrefix(statement.query, "DELETE FROM edges WHERE id > ? AND id <= ? AND to_id IN ("):
+					case strings.HasPrefix(statement.query, "DELETE FROM edges WHERE id > ? AND id <= ? AND"):
 						toStatements++
 						require.Len(t, statement.args, 2)
 						require.Equal(t, previousUpper, statement.args[0], "ranges must be contiguous")
 						previousUpper = statement.args[1].(int64)
-						wantUpper := int64(100000 + (minInt(toStatements*purgeEdgeChunkRows, edgeCount)-1)*3)
+						// The rows are count outgoing edges, then the gapped ones.
+						wantUpper := int64(100000 + (minInt(toStatements*purgeEdgeChunkRows, count+edgeCount)-count-1)*3)
 						require.Equal(t, wantUpper, previousUpper, "each range covers at most one chunk of rows")
 						require.Contains(t, statement.plan, "SEARCH edges USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)")
 						if statement.rowsAffected == 0 {
@@ -162,10 +159,9 @@ SELECT 100000+i*3, 'other', CASE WHEN i >= ?2 AND i < 2*?2 THEN 'kept' ELSE '0' 
 						t.Fatalf("unexpected edge DELETE: %s; plan: %v", statement.query, statement.plan)
 					}
 				}
-				// An exact multiple adds no empty tail statement, and the empty
+				// There is no empty tail statement, and the empty
 				// middle chunk does not end the walk before later matches.
-				require.Equal(t, (count+899)/900, fromStatements)
-				require.Equal(t, (edgeCount+purgeEdgeChunkRows-1)/purgeEdgeChunkRows, toStatements)
+				require.Equal(t, (count+edgeCount+purgeEdgeChunkRows-1)/purgeEdgeChunkRows, toStatements)
 				require.Equal(t, 1, emptyChunks)
 				var remaining int
 				require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM edges`).Scan(&remaining))

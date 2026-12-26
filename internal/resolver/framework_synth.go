@@ -1353,6 +1353,7 @@ func RunFrameworkSynthesizersWithSelection(
 	return rep
 }
 
+// RunFrameworkSynthesizersWithSelectionContext is RunFrameworkSynthesizersWithSelection that stops between passes when ctx is cancelled.
 func RunFrameworkSynthesizersWithSelectionContext(
 	ctx context.Context,
 	g graph.Store,

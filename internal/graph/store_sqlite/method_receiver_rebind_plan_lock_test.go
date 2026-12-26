@@ -59,10 +59,8 @@ func TestReceiverRebindPlanLockAcrossStatisticsRegimes(t *testing.T) {
 	var rebindAbandoned atomic.Bool
 
 	t.Run("no_stats", func(t *testing.T) {
-		if statsTableExists(t, s) {
-			t.Fatal("fixture created sqlite_stat1 without an explicit refresh")
-		}
 		withReceiverPlanLockWriter(t, s, func(ctx context.Context, conn *sql.Conn) {
+			pinnedStatsOnly(t, ctx, conn)
 			assertReceiverRebindPlansLocked(t, ctx, conn, methodFile)
 		})
 	})
@@ -612,13 +610,17 @@ func refreshReceiverPlanLockStats(t *testing.T, s *Store) {
 	}
 }
 
-func statsTableExists(t *testing.T, s *Store) bool {
+// pinnedStatsOnly leaves conn the statistics of a store never analysed: the
+// rows Open pins for the generation-first keys and nothing else.
+func pinnedStatsOnly(t *testing.T, ctx context.Context, conn *sql.Conn) {
 	t.Helper()
-	var exists bool
-	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1')`).Scan(&exists); err != nil {
-		t.Fatalf("probe sqlite_stat1: %v", err)
+	if _, err := conn.ExecContext(ctx, `DELETE FROM sqlite_stat1`); err != nil {
+		t.Fatalf("clear statistics: %v", err)
 	}
-	return exists
+	if err := pinGenerationKeyStats(ctx, conn); err != nil {
+		t.Fatalf("pin generation key statistics: %v", err)
+	}
+	reloadPlannerStats(t, ctx, conn)
 }
 
 func receiverStatOnConn(t *testing.T, ctx context.Context, conn *sql.Conn) string {

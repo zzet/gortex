@@ -54,9 +54,10 @@ func (d pendingHookDispatcher) Dispatch(ctx context.Context, session *daemon.Ses
 // A real watched edit is held after its SQLite apply and before relations
 // publish. Both briefing hook entry points (the Stop enrich hook and the
 // apply_patch PostToolUse enrich hook) reach the daemon over its socket during
-// that same held interval. Each must return within the half-second hook budget with a
-// pending relations briefing. The daemon can return the changed files,
-// name only the tree by answer_deadline, or miss the hook budget.
+// that same held interval. Each must return within the half-second hook budget.
+// During that held interval, Stop stays silent whether detect_changes returns
+// lagging relations, files_pending, or misses the hook budget (#2766), while
+// PostToolUse still reports the pending freshness label.
 func TestPendingWatchedEditReachesBothHookBriefings(t *testing.T) {
 	selectedProjectionRegistry(t)
 	home := t.TempDir()
@@ -154,6 +155,13 @@ func TestPendingWatchedEditReachesBothHookBriefings(t *testing.T) {
 			t.Fatalf("%s did not dispatch detect_changes through the daemon socket", sample.event)
 		}
 		require.LessOrEqual(t, elapsed, 500*time.Millisecond, "%s briefing exceeded the hook budget", sample.event)
+		if sample.event == "Stop" {
+			// During the held publication interval, Stop stays silent whether
+			// detect_changes returned lagging relations, files_pending, or no
+			// result inside the budget (#2766). PostToolUse still reports it below.
+			require.Empty(t, strings.TrimSpace(string(raw)), "Stop must stay silent while relations are pending")
+			continue
+		}
 		var reply struct {
 			Output struct {
 				Event   string `json:"hookEventName"`
@@ -168,13 +176,9 @@ func TestPendingWatchedEditReachesBothHookBriefings(t *testing.T) {
 		case strings.Contains(briefing, "relations: pending (detect_changes did not answer within 300ms)"):
 			require.NotContains(t, briefing, "Changed files:")
 		case strings.Contains(briefing, "relations: pending (detect_changes answered within 300ms before listing the changed files)"):
-			// files_pending names the tree, not the diff. Only Stop has a
-			// session write to attribute before the file list is available.
-			if sample.event == "Stop" {
-				require.Contains(t, briefing, "- `main.go`")
-			} else {
-				require.NotContains(t, briefing, "Changed files:")
-			}
+			// files_pending names the tree, not the diff, and PostToolUse has no
+			// session write to attribute here.
+			require.NotContains(t, briefing, "Changed files:")
 		default:
 			require.Contains(t, briefing, "relations: pending (1 files)")
 			require.Contains(t, briefing, "main.go")

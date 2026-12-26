@@ -240,9 +240,9 @@ func TestPromotedColumns_Migration(t *testing.T) {
 	}
 	_ = raw.Close()
 
-	// Keep this mechanical-column migration test on the historical v2 plan;
+	// Keep this mechanical-column migration test on a plan that changes nothing else;
 	// shipped v3 intentionally rebuilds pre-v3 topology for integrity.
-	s, err := openWith(path, 2, schemaMigrations[:1], false)
+	s, err := openWith(path, 2, []schemaMigration{{version: 2, name: "nothing", inPlace: func(*sql.Tx) error { return nil }}}, false)
 	if err != nil {
 		t.Fatalf("Open old-schema db: %v", err)
 	}

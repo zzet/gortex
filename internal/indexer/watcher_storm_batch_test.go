@@ -20,6 +20,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/semantic"
 )
 
@@ -357,10 +358,10 @@ func TestWatcherStormBatchDeletionFailureIsolationAndOneResolve(t *testing.T) {
 
 	resolveCalls := 0
 	var resolvedFiles []string
-	idx.incrementalResolveFilesHook = func(files []string) []string {
+	idx.incrementalResolveFilesHook = func(files []string) *resolver.ResolveStats {
 		resolveCalls++
 		resolvedFiles = append([]string(nil), files...)
-		return nil
+		return &resolver.ResolveStats{}
 	}
 
 	watcher, err := NewWatcher(idx, config.WatchConfig{}, zap.NewNop())
@@ -402,10 +403,10 @@ func TestMultiWatcherBatchCallbackRunsOneExactResolveAndDerivedCatchup(t *testin
 
 	resolveCalls := 0
 	var frontier []string
-	idx.incrementalResolveFilesHook = func(files []string) []string {
+	idx.incrementalResolveFilesHook = func(files []string) *resolver.ResolveStats {
 		resolveCalls++
 		frontier = append([]string(nil), files...)
-		return nil
+		return &resolver.ResolveStats{}
 	}
 	crossRepoCalls := 0
 	var crossRepoFrontier []string

@@ -290,6 +290,7 @@ var sidecarAddedAfterV14 = map[string]bool{"file_index_failures": true, "enrichm
 
 func downgradeSidecarsToV14(t *testing.T, db *sql.DB) {
 	t.Helper()
+	useTextEdges(t, db)
 	for _, sidecar := range viewGenSidecars {
 		if sidecarAddedAfterV14[sidecar.table] {
 			// Introduced after v14 (failures at v21; the resume table needs

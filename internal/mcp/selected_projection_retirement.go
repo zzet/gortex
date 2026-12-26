@@ -2,8 +2,11 @@ package mcp
 
 import (
 	"context"
+	"encoding/hex"
 	"maps"
 	"reflect"
+
+	"github.com/zeebo/blake3"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -43,6 +46,27 @@ func (s *Server) selectedViewHoldsProjection(ctx, requestCtx context.Context, en
 		return false, nil // the selected view holds other content
 	}
 	return false, ctx.Err()
+}
+
+// selectedViewHoldsSource reports whether the request's selected view indexed
+// exactly src, the current bytes of the file at abs as the index records them.
+// It needs no projection, so it also serves languages that have none. The error
+// is ctx's when the proof ran out of it before the view answered.
+func (s *Server) selectedViewHoldsSource(ctx, requestCtx context.Context, repoPrefix, abs, graphPath string, src []byte) (bool, error) {
+	adapter, release := s.selectedProjectionAdapter(ctx, requestCtx, &projectionEntry{
+		key: pathkey.MutationKey(abs), absPath: abs, graphPath: graphPath, repoPrefix: repoPrefix,
+	})
+	if adapter == nil {
+		return false, nil
+	}
+	defer release()
+	rows, err := adapter.FileMetasByPaths(repoPrefix, []string{graphPath})
+	if err != nil {
+		return false, ctx.Err()
+	}
+	row, ok := rows[graphPath]
+	hash := blake3.Sum256(src)
+	return ok && row.Size == len(src) && row.ContentHash == hex.EncodeToString(hash[:]), nil
 }
 
 // selectedProjectionAdapter binds entry to the request's leased selected

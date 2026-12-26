@@ -135,8 +135,7 @@ func managedGortexHookGroup(group map[string]any, event string) bool {
 // pairing a Gortex command from one handler with a generated status message
 // from another. A group is mutable only when every handler is managed.
 func managedGortexHookHandler(entry map[string]any, event string) bool {
-	command, _ := entry["command"].(string)
-	if !handlerInvokesGortex(command) {
+	if !handlerInvokesGortex(hookHandlerCommand(entry)) {
 		return false
 	}
 	status, _ := entry["statusMessage"].(string)
@@ -210,12 +209,25 @@ func hookGroupInvokesGortex(group map[string]any) bool {
 		if !ok {
 			continue
 		}
-		command, _ := entry["command"].(string)
-		if handlerInvokesGortex(command) {
+		if handlerInvokesGortex(hookHandlerCommand(entry)) {
 			return true
 		}
 	}
 	return false
+}
+
+// hookHandlerCommand returns the command line of one handler. Shell form has
+// all of it in command, exec form keeps the arguments in args.
+func hookHandlerCommand(entry map[string]any) string {
+	command, _ := entry["command"].(string)
+	args, _ := entry["args"].([]any)
+	parts := []string{command}
+	for _, arg := range args {
+		if s, ok := arg.(string); ok {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 func handlerInvokesGortex(command string) bool {

@@ -5,6 +5,7 @@ import (
 	"iter"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -65,8 +66,8 @@ func newPendingFrontierPassIndexes(r *Resolver) *resolveAllPassIndexes {
 	}
 }
 
-// pendingRepoPrefixes hydrates the page's source nodes while deriving its
-// repository scope. The returned map is deliberately non-nil even when every
+// pendingRepoPrefixes hydrates the page's source nodes, and the files its
+// relative Python imports can mean, while deriving its repository scope. The returned map is deliberately non-nil even when every
 // source is missing: callers can distinguish "hydrated with no hits" from
 // "not hydrated" without turning missing IDs into authoritative negatives.
 func pendingRepoPrefixes(r *Resolver, pending []*graph.Edge) ([]string, map[string]*graph.Node) {
@@ -74,6 +75,7 @@ func pendingRepoPrefixes(r *Resolver, pending []*graph.Edge) ([]string, map[stri
 	for _, edge := range pending {
 		if edge != nil && edge.From != "" {
 			idSet[edge.From] = struct{}{}
+			addPythonStemFiles(idSet, edge)
 		}
 	}
 	ids := make([]string, 0, len(idSet))
@@ -126,10 +128,25 @@ func pendingRepoPrefixes(r *Resolver, pending []*graph.Edge) ([]string, map[stri
 		if edge == nil {
 			continue
 		}
+		source := sources[edge.From]
+		if source != nil && source.RepoPrefix == "" && source.FilePath != "" &&
+			!graph.IsAuditableRepoSourcePath(source.FilePath) {
+			// An external node (ext::go:…, external-call::…) belongs to no
+			// repository. Its ID-derived guess is "" when the ID has no slash,
+			// which the check below would let widen the pass to the store.
+			continue
+		}
 		prefix := graph.RepoPrefixOfID(edge.From)
-		if source := sources[edge.From]; source != nil && source.RepoPrefix != "" {
+		if source != nil && source.RepoPrefix != "" {
 			// Confirmed by the hydrated node — authoritative.
 			prefix = source.RepoPrefix
+		} else if source != nil && graph.IsAuditableRepoSourcePath(source.FilePath) {
+			// An in-repo node without a prefix: the graph was indexed
+			// without one, so the ID's first segment is a directory, not a
+			// repository. Scope the pass like a full one. In a prefixed
+			// store every in-repo node carries its prefix; external nodes
+			// with a synthetic path were skipped above.
+			prefix = ""
 		} else if _, ok := confirmed[prefix]; ok {
 			// Confirmed by another hydrated source of the page.
 		} else if prefix != "" && len(knownPrefixes()) > 0 {
@@ -406,6 +423,8 @@ func (p *resolveAllPassIndexes) ensureDir(prefixes []string) {
 	for dir := range touchedDirs {
 		sortFileIdentities(p.resolver.dirIndex[dir])
 	}
+	p.resolver.pythonInitMemo = &sync.Map{} // the index grew
+
 	for last := range touchedLast {
 		sortFileIdentities(p.resolver.lastDirIndex[last])
 	}

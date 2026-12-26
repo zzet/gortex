@@ -341,16 +341,10 @@ func (mi *MultiIndexer) clearDeferredPassFor(owners []string, pass string) {
 // tracked repository whose contract attachment the asynchronous contract core
 // builds, and returns how many it dropped.
 //
-// A graceful stop must not force a re-parse on the next start, and for these
-// repositories it does not need one: the attachment resumes from the core's
-// own durable journal, and the module census the bit also stands for is
-// redone through the root manifests, whose read receipts the index's
-// post-publication step withdrew until the census certifies them
-// (finishColdManifests before contractsReady). On a graceful stop that step
-// always ran, so the next start sees those manifests as changed and refreshes
-// them on the manifest-only route. A kill can skip it, which is why the bit
-// exists. Legacy repositories (contract core off) keep the bit: their contract
-// registry lived only in memory.
+// The core resumes attachment from its journal, but only Go manifests have
+// read receipts that force a refresh. Keep the module census pending without
+// forcing a re-parse. Legacy repositories still need the contracts bit because
+// their registry lived only in memory.
 func (mi *MultiIndexer) SettleContractBitsOnGracefulStop() int {
 	if mi == nil || mi.graph == nil || derivedGenerationTarget(mi.graph) || mi.contractCoreRuntime.Load() == nil {
 		return 0
@@ -373,7 +367,8 @@ func (mi *MultiIndexer) SettleContractBitsOnGracefulStop() int {
 		if _, in := tracked[row.RepoPrefix]; !in {
 			continue
 		}
-		if err := ws.ClearRepoWorkPasses(row.RepoPrefix, graph.RepoWorkDeferredPasses, graph.DeferredPassContracts); err != nil {
+		row.Passes = append(withoutPass(row.Passes, graph.DeferredPassContracts), graph.DeferredPassModules)
+		if err := ws.BeginRepoWork(row); err != nil {
 			mi.logger.Warn("indexer: settle contract pass on graceful stop failed",
 				zap.String("repo", row.RepoPrefix), zap.Error(err))
 			continue

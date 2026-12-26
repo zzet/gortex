@@ -18,11 +18,12 @@ func hasOutEdge(edges []*graph.Edge, kind graph.EdgeKind, to string) bool {
 	return false
 }
 
+// csharpType is a type declared `partial` at the top level of ns.
 func csharpType(id, name, ns, file string) *graph.Node {
 	return &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
 		FilePath: file, Language: "csharp",
-		Meta: map[string]any{"scope_ns": ns},
+		Meta: map[string]any{"scope_ns": ns, graph.MetaPartialIdentity: ns + "||0"},
 	}
 }
 
@@ -110,7 +111,7 @@ func TestMergeCSharpPartialTypes_ThreeFragmentsAndIncomingRef(t *testing.T) {
 }
 
 // TestMergeCSharpPartialTypes_DifferentNamespacesNotMerged is the
-// reason the key is (namespace, name) and not bare name: two same-named
+// reason the key is not the bare name: two same-named
 // types in different namespaces are distinct and must NOT be fused.
 func TestMergeCSharpPartialTypes_DifferentNamespacesNotMerged(t *testing.T) {
 	g := graph.New()
@@ -130,6 +131,42 @@ func TestMergeCSharpPartialTypes_DifferentNamespacesNotMerged(t *testing.T) {
 	assert.Nil(t, g.GetNode("A.cs::Foo").Meta["partial"], "a non-collided type must not be flagged partial")
 }
 
+// TestMergeCSharpPartialTypes_OtherTypesNotMerged: a shared namespace and
+// name don't make two declarations one type. They must both be declared
+// `partial` (only those carry an identity) and have the same enclosing types
+// and number of type parameters.
+func TestMergeCSharpPartialTypes_OtherTypesNotMerged(t *testing.T) {
+	for _, tc := range []struct{ name, a, b string }{
+		{"neither is partial", "", ""},
+		{"only the first is partial", "App||0", ""},
+		{"only the second is partial", "", "App||0"},
+		{"different enclosing types", "App|One|0", "App|Two|0"},
+		{"different type parameters", "App||0", "App||1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			for file, identity := range map[string]string{"A.cs": tc.a, "B.cs": tc.b} {
+				n := csharpType(file+"::Foo", "Foo", "App", file)
+				n.Meta[graph.MetaPartialIdentity] = identity
+				g.AddNode(n)
+			}
+			g.AddNode(&graph.Node{ID: "B.cs::Foo.M", Kind: graph.KindMethod, Name: "M", FilePath: "B.cs", Language: "csharp"})
+			memberB := &graph.Edge{From: "B.cs::Foo.M", To: "B.cs::Foo", Kind: graph.EdgeMemberOf, FilePath: "B.cs", Line: 1}
+			g.AddEdge(memberB)
+
+			r := New(g)
+			r.mergeCSharpPartialTypes()
+			for _, file := range []string{"A.cs", "B.cs"} {
+				r.mergeCSharpPartialTypesForFiles(map[string][]*graph.Node{file: g.GetFileNodes(file)})
+			}
+
+			assert.Equal(t, "B.cs::Foo", memberB.To)
+			assert.Nil(t, g.GetNode("A.cs::Foo").Meta["partial"])
+			assert.Nil(t, g.GetNode("B.cs::Foo").Meta["partial_merged_into"])
+		})
+	}
+}
+
 // TestMergeCSharpPartialTypes_InterfacesNotMerged: the v1 merge is scoped
 // to class/struct/record. Partial INTERFACES are out of scope — InferImplements
 // reads interface method sets from Meta["methods"] (not member edges), which the
@@ -137,8 +174,8 @@ func TestMergeCSharpPartialTypes_DifferentNamespacesNotMerged(t *testing.T) {
 // satisfaction. Fragments must be left untouched.
 func TestMergeCSharpPartialTypes_InterfacesNotMerged(t *testing.T) {
 	g := graph.New()
-	g.AddNode(&graph.Node{ID: "A.cs::IFoo", Kind: graph.KindInterface, Name: "IFoo", FilePath: "A.cs", Language: "csharp", Meta: map[string]any{"scope_ns": "App"}})
-	g.AddNode(&graph.Node{ID: "B.cs::IFoo", Kind: graph.KindInterface, Name: "IFoo", FilePath: "B.cs", Language: "csharp", Meta: map[string]any{"scope_ns": "App"}})
+	g.AddNode(&graph.Node{ID: "A.cs::IFoo", Kind: graph.KindInterface, Name: "IFoo", FilePath: "A.cs", Language: "csharp", Meta: map[string]any{"scope_ns": "App", graph.MetaPartialIdentity: "App||0"}})
+	g.AddNode(&graph.Node{ID: "B.cs::IFoo", Kind: graph.KindInterface, Name: "IFoo", FilePath: "B.cs", Language: "csharp", Meta: map[string]any{"scope_ns": "App", graph.MetaPartialIdentity: "App||0"}})
 	g.AddNode(&graph.Node{ID: "B.cs::IFoo.M", Kind: graph.KindMethod, Name: "M", FilePath: "B.cs", Language: "csharp"})
 	memberB := &graph.Edge{From: "B.cs::IFoo.M", To: "B.cs::IFoo", Kind: graph.EdgeMemberOf, FilePath: "B.cs", Line: 1}
 	g.AddEdge(memberB)
@@ -239,4 +276,181 @@ func TestMergeCSharpPartialTypesForFile_ScopesToFileKeys(t *testing.T) {
 	// A file with no C# types is a cheap no-op.
 	r.mergeCSharpPartialTypesForFiles(map[string][]*graph.Node{"unrelated.go": g.GetFileNodes("unrelated.go")})
 	assert.Equal(t, "D.cs::Bar", barMember.To)
+}
+
+func TestMergeCSharpPartialTypesForFiles_UpdatesAndDropsStaleLinks(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "I.cs::IKeep", Kind: graph.KindInterface, Name: "IKeep", FilePath: "I.cs", Language: "csharp"})
+	g.AddNode(&graph.Node{ID: "I.cs::IDrop", Kind: graph.KindInterface, Name: "IDrop", FilePath: "I.cs", Language: "csharp"})
+	g.AddNode(&graph.Node{ID: "I.cs::IDrop.Run", Kind: graph.KindMethod, Name: "Run", FilePath: "I.cs", Language: "csharp"})
+	g.AddEdge(&graph.Edge{From: "I.cs::IDrop.Run", To: "I.cs::IDrop", Kind: graph.EdgeMemberOf, FilePath: "I.cs", Line: 2})
+	g.AddNode(&graph.Node{ID: "Base.cs::BaseOld", Kind: graph.KindType, Name: "BaseOld", FilePath: "Base.cs", Language: "csharp"})
+	g.AddNode(&graph.Node{ID: "Base.cs::BaseNew", Kind: graph.KindType, Name: "BaseNew", FilePath: "Base.cs", Language: "csharp"})
+
+	g.AddNode(csharpType("A.cs::Box", "Box", "App", "A.cs"))
+	g.AddNode(&graph.Node{ID: "A.cs::Box.Run", Kind: graph.KindMethod, Name: "Run", FilePath: "A.cs", Language: "csharp"})
+	g.AddEdge(&graph.Edge{From: "A.cs::Box.Run", To: "A.cs::Box", Kind: graph.EdgeMemberOf, FilePath: "A.cs", Line: 3})
+	g.AddEdge(&graph.Edge{From: "A.cs::Box", To: "I.cs::IKeep", Kind: graph.EdgeImplements, FilePath: "A.cs", Line: 2})
+
+	g.AddNode(csharpType("B.cs::Box", "Box", "App", "B.cs"))
+	g.AddEdge(&graph.Edge{From: "B.cs::Box", To: "Base.cs::BaseOld", Kind: graph.EdgeExtends, FilePath: "B.cs", Line: 2})
+	g.AddEdge(&graph.Edge{From: "B.cs::Box", To: "I.cs::IDrop", Kind: graph.EdgeImplements, FilePath: "B.cs", Line: 2})
+
+	r := New(g)
+	r.mergeCSharpPartialTypes()
+	g.AddEdge(&graph.Edge{
+		From: "A.cs::Box.Run", To: "I.cs::IDrop.Run",
+		Kind: graph.EdgeOverrides, Origin: graph.OriginASTInferred, FilePath: "A.cs", Line: 3,
+	})
+
+	// Simulate saving B.cs after removing IDrop and replacing BaseOld with BaseNew on line 6.
+	priorNodes := g.GetFileNodes("B.cs")
+	outMap := g.GetOutEdgesByNodeIDs([]string{"B.cs::Box", "A.cs::Box"})
+	prior := CollectPriorCSharpPartials(priorNodes, outMap, outMap)
+
+	g.EvictFile("B.cs")
+	g.AddNode(csharpType("B.cs::Box", "Box", "App", "B.cs"))
+	g.AddEdge(&graph.Edge{From: "B.cs::Box", To: "Base.cs::BaseNew", Kind: graph.EdgeExtends, FilePath: "B.cs", Line: 6})
+
+	r.SetPriorCSharpPartials(prior)
+	affected, rebindNames := r.mergeCSharpPartialTypesForFiles(map[string][]*graph.Node{"B.cs": g.GetFileNodes("B.cs")})
+	r.SetPriorCSharpPartials(nil)
+
+	assert.Equal(t, []string{"A.cs::Box"}, affected)
+	assert.Empty(t, rebindNames)
+	out := g.GetOutEdges("A.cs::Box")
+	assert.True(t, hasOutEdge(out, graph.EdgeImplements, "I.cs::IKeep"), "untouched canonical interface must stay")
+	assert.False(t, hasOutEdge(out, graph.EdgeImplements, "I.cs::IDrop"), "removed fragment interface must be dropped")
+	assert.False(t, hasOutEdge(out, graph.EdgeExtends, "Base.cs::BaseOld"), "replaced base class must be dropped")
+	assert.True(t, hasOutEdge(out, graph.EdgeExtends, "Base.cs::BaseNew"), "new base class must fold onto canonical")
+	for _, e := range out {
+		if e.Kind == graph.EdgeExtends && e.To == "Base.cs::BaseNew" {
+			assert.Equal(t, 6, e.Line, "updated base class line must match saved file")
+		}
+	}
+	assert.False(t, hasOutEdge(g.GetOutEdges("A.cs::Box.Run"), graph.EdgeOverrides, "I.cs::IDrop.Run"),
+		"derived overrides edge to removed interface must be dropped")
+}
+
+func TestMergeCSharpPartialTypesForFiles_DuplicateInterfaceShadowing(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "I.cs::IShared", Kind: graph.KindInterface, Name: "IShared", FilePath: "I.cs", Language: "csharp"})
+	g.AddNode(csharpType("A.cs::Box", "Box", "App", "A.cs"))
+	g.AddNode(csharpType("B.cs::Box", "Box", "App", "B.cs"))
+	g.AddEdge(&graph.Edge{From: "A.cs::Box", To: "I.cs::IShared", Kind: graph.EdgeImplements, FilePath: "A.cs", Line: 2})
+	g.AddEdge(&graph.Edge{From: "B.cs::Box", To: "I.cs::IShared", Kind: graph.EdgeImplements, FilePath: "B.cs", Line: 5})
+
+	r := New(g)
+	r.mergeCSharpPartialTypes()
+
+	// Save A.cs removing IShared while B.cs still declares IShared.
+	priorNodes := g.GetFileNodes("A.cs")
+	outMap := g.GetOutEdgesByNodeIDs([]string{"A.cs::Box"})
+	prior := CollectPriorCSharpPartials(priorNodes, outMap, nil)
+
+	g.EvictFile("A.cs")
+	g.AddNode(csharpType("A.cs::Box", "Box", "App", "A.cs"))
+
+	r.SetPriorCSharpPartials(prior)
+	r.mergeCSharpPartialTypesForFiles(map[string][]*graph.Node{"A.cs": g.GetFileNodes("A.cs")})
+	r.SetPriorCSharpPartials(nil)
+
+	out := g.GetOutEdges("A.cs::Box")
+	require.Len(t, out, 1)
+	assert.Equal(t, "I.cs::IShared", out[0].To)
+	assert.Equal(t, "B.cs", out[0].FilePath)
+	assert.Equal(t, 5, out[0].Line)
+}
+
+func TestReconcileCSharpPartialTypes_DeletionUnmergesAndPromotes(t *testing.T) {
+	t.Run("two_parts_unmerges_to_standalone", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "I.cs::IA", Kind: graph.KindInterface, Name: "IA", FilePath: "I.cs", Language: "csharp"})
+		g.AddNode(&graph.Node{ID: "I.cs::IB", Kind: graph.KindInterface, Name: "IB", FilePath: "I.cs", Language: "csharp"})
+		g.AddNode(csharpType("A.cs::Box", "Box", "App", "A.cs"))
+		g.AddNode(csharpType("B.cs::Box", "Box", "App", "B.cs"))
+		g.AddEdge(&graph.Edge{From: "A.cs::Box", To: "I.cs::IA", Kind: graph.EdgeImplements, FilePath: "A.cs", Line: 2})
+		g.AddEdge(&graph.Edge{From: "B.cs::Box", To: "I.cs::IB", Kind: graph.EdgeImplements, FilePath: "B.cs", Line: 4})
+
+		r := New(g)
+		r.mergeCSharpPartialTypes()
+
+		prior := CollectPriorCSharpPartials(g.GetFileNodes("A.cs"), g.GetOutEdgesByNodeIDs([]string{"A.cs::Box"}), nil)
+		g.EvictFile("A.cs")
+
+		affected, rebindNames, err := r.ReconcileCSharpPartialTypes(prior)
+		assert.NoError(t, err)
+		assert.Equal(t, []string{"B.cs::Box"}, affected)
+		assert.Equal(t, []string{"Box"}, rebindNames)
+		assert.True(t, hasOutEdge(g.GetOutEdges("B.cs::Box"), graph.EdgeImplements, "I.cs::IB"))
+		assert.False(t, hasOutEdge(g.GetOutEdges("B.cs::Box"), graph.EdgeImplements, "I.cs::IA"))
+		bNode := g.GetNode("B.cs::Box")
+		assert.Nil(t, bNode.Meta["partial"])
+		assert.Nil(t, bNode.Meta["partial_merged_into"])
+		assert.Nil(t, bNode.Meta["partial_out_edges"])
+	})
+
+	t.Run("three_parts_promotes_second_fragment", func(t *testing.T) {
+		g := graph.New()
+		g.AddNode(&graph.Node{ID: "I.cs::IA", Kind: graph.KindInterface, Name: "IA", FilePath: "I.cs", Language: "csharp"})
+		g.AddNode(&graph.Node{ID: "I.cs::IB", Kind: graph.KindInterface, Name: "IB", FilePath: "I.cs", Language: "csharp"})
+		g.AddNode(&graph.Node{ID: "Base.cs::BaseC", Kind: graph.KindType, Name: "BaseC", FilePath: "Base.cs", Language: "csharp"})
+		g.AddNode(csharpType("A.cs::Box", "Box", "App", "A.cs"))
+		g.AddNode(csharpType("B.cs::Box", "Box", "App", "B.cs"))
+		g.AddNode(csharpType("C.cs::Box", "Box", "App", "C.cs"))
+		g.AddNode(&graph.Node{ID: "C.cs::Box.MC", Kind: graph.KindMethod, Name: "MC", FilePath: "C.cs", Language: "csharp"})
+		mC := &graph.Edge{From: "C.cs::Box.MC", To: "C.cs::Box", Kind: graph.EdgeMemberOf, FilePath: "C.cs", Line: 3}
+		g.AddEdge(mC)
+		g.AddEdge(&graph.Edge{From: "A.cs::Box", To: "I.cs::IA", Kind: graph.EdgeImplements, FilePath: "A.cs", Line: 2})
+		g.AddEdge(&graph.Edge{From: "B.cs::Box", To: "I.cs::IB", Kind: graph.EdgeImplements, FilePath: "B.cs", Line: 2})
+		g.AddEdge(&graph.Edge{From: "C.cs::Box", To: "Base.cs::BaseC", Kind: graph.EdgeExtends, FilePath: "C.cs", Line: 2})
+
+		r := New(g)
+		r.mergeCSharpPartialTypes()
+
+		prior := CollectPriorCSharpPartials(g.GetFileNodes("A.cs"), g.GetOutEdgesByNodeIDs([]string{"A.cs::Box"}), nil)
+		// Mirror linkOffLostTarget moving C.cs's member_of back to C.cs::Box on eviction of A.cs.
+		mC.To = "C.cs::Box"
+		g.ReindexEdges([]graph.EdgeReindex{{Edge: mC, OldTo: "A.cs::Box"}})
+		g.EvictFile("A.cs")
+
+		affected, rebindNames, err := r.ReconcileCSharpPartialTypes(prior)
+		assert.NoError(t, err)
+		assert.Equal(t, []string{"B.cs::Box"}, affected)
+		assert.Equal(t, []string{"Box"}, rebindNames)
+		assert.True(t, hasOutEdge(g.GetOutEdges("B.cs::Box"), graph.EdgeImplements, "I.cs::IB"))
+		assert.True(t, hasOutEdge(g.GetOutEdges("B.cs::Box"), graph.EdgeExtends, "Base.cs::BaseC"))
+		assert.False(t, hasOutEdge(g.GetOutEdges("B.cs::Box"), graph.EdgeImplements, "I.cs::IA"))
+		assert.Equal(t, true, g.GetNode("B.cs::Box").Meta["partial"])
+		assert.Equal(t, "B.cs::Box", g.GetNode("C.cs::Box").Meta["partial_merged_into"])
+		assert.Equal(t, "B.cs::Box", mC.To)
+	})
+}
+
+func TestPartialSavedEdgeKeepsConfidenceAndStringMeta(t *testing.T) {
+	live := &graph.Edge{
+		From: "B.cs::Box", To: "Other.cs::IHalf", Kind: graph.EdgeImplements,
+		FilePath: "B.cs", Line: 2, Origin: graph.OriginASTResolved, Tier: "ast",
+		Confidence: 0.95, ConfidenceLabel: "confirmed", CrossRepo: false,
+		Meta: map[string]any{
+			"target_fqn":       "Other.IHalf",
+			"target_type_args": "Crate",
+			"dropped_int":      3,
+			"dropped_list":     []string{"Crate"},
+		},
+	}
+	encoded := encodePartialOutEdges([]*graph.Edge{live})
+	require.NotEmpty(t, encoded)
+	saved := decodePartialOutEdges(encoded)
+	require.Len(t, saved, 1)
+	restored := saved[0].toEdge("B.cs::Box", "B.cs")
+	assert.Equal(t, live.To, restored.To)
+	assert.Equal(t, live.Confidence, restored.Confidence)
+	assert.Equal(t, live.ConfidenceLabel, restored.ConfidenceLabel)
+	assert.Equal(t, live.CrossRepo, restored.CrossRepo)
+	assert.Equal(t, "Other.IHalf", restored.Meta["target_fqn"])
+	assert.Equal(t, "Crate", restored.Meta["target_type_args"])
+	assert.Nil(t, restored.Meta["dropped_int"])
+	assert.Nil(t, restored.Meta["dropped_list"])
+	assert.True(t, partialOutEdgeEqual(live, restored))
 }

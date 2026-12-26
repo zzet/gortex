@@ -70,6 +70,9 @@ import (
 // Temporal const aliases resolve to convergence; Temporal aliases follow the
 // literal ambiguity rule. A Go field read or write whose only evidence is a
 // same-directory match among two or more same-named fields stays unresolved.
+// A layer build counts same-named Go fields in the same folder in the layer
+// below (excluding paths the layer changed or deleted), so a field read that a
+// new index leaves unresolved stays unresolved in the layer too.
 // Java string constants sharing a name with different values are dropped from
 // the Temporal const deref map, as Go constants are.
 // Working-tree layers withdraw a stdlib stub (and its emptied module) whose last
@@ -85,7 +88,73 @@ import (
 // The cross-repository pass no longer binds a call to the first of several
 // same-named methods or functions of the caller's own repository, nor to the
 // only one in the languages where the main resolver decides about it.
-const ResolutionSemanticsVersion = 26
+// Overloads in one file count as one declaration there, if nothing else has
+// their name.
+// Go argument links into another tracked repository's module resolve after their
+// source was replaced.
+// A bare name in a Go file no longer binds to a method: `append(ids, id)` is
+// the builtin, and a variable passed by name is the variable. Nor does it bind
+// to a function of another package but through a dot import.
+// A link to one of several functions with the same name in the caller's file or
+// folder carries no origin, so answers show it instead of hiding it.
+// Taking a guessed call back keeps another call's link in the same row.
+// Go imports in a module with replace directives or a go.work bind only to the
+// package they name, not to a folder sharing the last path segment.
+// C# types merge only as parts of one type: declared `partial`, with the same
+// namespace, enclosing types and number of type parameters. An unqualified C#
+// type name means the nested type of a type around it before any other type.
+// A C function-pointer call whose slot has no registered function goes back to
+// its unresolved field, also when the graph has no registrations at all.
+// A receiver type that declares no method of the called name, and is no
+// interface, no longer lets a call bind to one of several same-named methods.
+// A method that the receiver type inherits binds to the nearest parent that
+// declares it.
+// A Go receiver assigned from a constructor has the type the constructor returns,
+// not the type its name suggests.
+// A bare Go name passed as a value binds to a function of its file, never to a
+// method.
+// A Python self/cls method call binds to the method in the caller's file; other
+// Python class-typed calls with matches in two or more modules of the caller's
+// directory stay unresolved instead of taking the first.
+// A bare call in a C++ method binds to a method of the caller's class, or of the
+// nearest class it derives from, before any other candidate.
+// A call on an object waits for rebinding under the form the parser recorded,
+// so after a save it binds again the way a fresh index binds it.
+// A Python call on a value of a built-in type never binds to a method of the
+// project.
+// A Go selector used as a value binds only to a declaration of its own package or
+// of one the file imports, and other repositories don't decide what is unique.
+// Bare Go calls distinguish same-folder package clauses (such as foo and
+// foo_test), confirming unique own-package calls as ast_resolved.
+// A relative Python import binds to its file also on a save and in a repository
+// with a prefix.
+// A Python call to a module function declared with `@overload` stubs binds to
+// the one implementation in that file.
+// In a graph indexed without a repository prefix, a save resolves an import
+// of an in-repository package like a fresh index instead of making it external.
+// A save gives a Python or Dart import of a standard-library or third-party
+// module the same module target and depends_on_module edge as a fresh index.
+// A Go call into another package binds inside its repository only to the folder
+// of that package: whole folder names are compared, a standard-library import
+// never ends at an ordinary folder, and equal matches leave the call open.
+// A Python call through a package that re-exports a name in its __init__.py binds
+// to the definition, also through a chain of packages and a renamed re-export.
+// A Rust call `<X as Trait>::name()` binds to the method of the repository trait
+// or of X, never to a free function with the same name.
+// A Go import of a package in another tracked repository binds by the module
+// path of that repository's go.mod, not by the names of its folders.
+// A Go use of a root package without a go.mod binds to the root folder of the
+// repository when its own imports show the module path, not to an external package.
+// A Go or C# call whose method is away for a while is not linked to the only other
+// method of the name, and a Rust call on a value never binds to a function.
+// A commit or working-tree layer no longer hides the outgoing links that other
+// files record at a builtin or at an external symbol of the type checker, so
+// stored layers that hide them must rebuild.
+// The import of a dotted Python module (`import a.b`, `from a.b import f`) binds
+// to the module's file in the repository, not to an external package.
+// The parts of a C# `partial` type each keep their own outgoing links, so a save
+// or a deletion of one part leaves the links of the others.
+const ResolutionSemanticsVersion = 37
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

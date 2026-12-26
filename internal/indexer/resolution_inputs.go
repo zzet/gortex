@@ -411,7 +411,7 @@ type resolutionCompletion struct {
 	failed                []string // absolute paths; empty on a failure of unknown extent
 	dropped               []string // graph paths from partially applied invalidation reindexes requiring re-extraction
 	retryResolveFiles     []string // graph paths from refused binding writes retried by resolution without re-extraction
-	retryScoped           bool     // true when catchupErr is a scoped refusal captured in pendingResolutionRetry
+	retryScoped           bool     // true when pendingResolutionRetry and failed hold all that a refused or stopped pass left
 	alwaysSuppressRefusal bool     // true on full index / eviction: suppress post-parse ErrReindexWriteRefused while surfacing DB invalidation errors
 	returnRefusal         bool     // true on watcher point/storm retry and forced single-file ReresolveFile
 	catchupErr            error    // interrupted whole-pass or refused-write catch-up error

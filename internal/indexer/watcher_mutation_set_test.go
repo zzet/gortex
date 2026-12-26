@@ -15,6 +15,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 func TestWatcherMutationSetParsesWholeFrontierBeforeResolution(t *testing.T) {
@@ -47,12 +48,12 @@ func TestWatcherMutationSetParsesWholeFrontierBeforeResolution(t *testing.T) {
 	var mu sync.Mutex
 	resolveCalls, crossCalls := 0, 0
 	targetPresent := false
-	idx.incrementalResolveFilesHook = func(files []string) []string {
+	idx.incrementalResolveFilesHook = func(files []string) *resolver.ResolveStats {
 		mu.Lock()
 		defer mu.Unlock()
 		resolveCalls++
 		targetPresent = len(g.FindNodesByName("Renamed")) == 1
-		return nil
+		return &resolver.ResolveStats{}
 	}
 	idx.incrementalCatchupHook = func(kind string, _ []string) {
 		if kind == "cross_repo" {

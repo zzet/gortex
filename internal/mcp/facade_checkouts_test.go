@@ -120,6 +120,32 @@ func TestWorkspaceCheckoutsFacadeCapabilitiesExposeFilters(t *testing.T) {
 	require.Equal(t, "Git family filter", property["description"])
 }
 
+func TestWorkspaceCheckoutsRepoRefusalNamesFamily(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	srv.facades.capture(mcpgo.NewTool("list_checkouts",
+		mcpgo.WithString("family"),
+	), func(context.Context, mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
+		return mcpgo.NewToolResultText("checkout-inventory-sentinel"), nil
+	})
+	spec, ok := srv.facades.operation("workspace", "checkouts")
+	require.True(t, ok)
+
+	refused := srv.validateFacadeInput(spec, map[string]any{
+		"operation": "checkouts", "arguments": map[string]any{"repo": "frontend"},
+	})
+	require.NotNil(t, refused)
+	var structured StructuredError
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(refused)), &structured))
+	require.Equal(t, ErrCodeInvalidArgument, structured.ErrorCode)
+	require.Equal(t, "arguments.family", structured.Data["suggested_field"])
+	require.Contains(t, structured.Message, "use arguments.family to select a repository")
+	require.NotContains(t, structured.Message, "set_active_project")
+
+	require.Nil(t, srv.validateFacadeInput(spec, map[string]any{
+		"operation": "checkouts", "arguments": map[string]any{"family": "frontend"},
+	}), "the suggested field must be accepted")
+}
+
 func TestCheckoutOverviewWorkspaceScope(t *testing.T) {
 	overview := indexer.FamiliesOverview{Families: []indexer.FamilyOverview{
 		{
@@ -154,6 +180,7 @@ func TestCheckoutOverviewWorkspaceScope(t *testing.T) {
 		require.Len(t, visible.Families, 1)
 		family := visible.Families[0]
 		require.Len(t, family.Graphs, 1)
+		require.False(t, family.PrimaryInOtherWorkspace)
 		require.Len(t, family.Checkouts, 3)
 		require.Equal(t, "dormant-overlay", family.Checkouts[1].CheckoutID)
 		require.Equal(t, "active-overlay", family.Checkouts[2].CheckoutID)
@@ -169,11 +196,24 @@ func TestCheckoutOverviewWorkspaceScope(t *testing.T) {
 		require.Empty(t, family.CommonDir)
 		require.Empty(t, family.PrimaryGraphID)
 		require.Empty(t, family.PrimaryRepoPrefix)
+		require.True(t, family.PrimaryInOtherWorkspace)
+		raw, err := json.Marshal(visible)
+		require.NoError(t, err)
+		require.NotContains(t, string(raw), "repo-primary")
+		require.NotContains(t, string(raw), "/primary")
 		require.Len(t, family.Graphs, 1)
 		require.Len(t, family.Checkouts, 1)
 		require.Equal(t, "other-owner", family.Checkouts[0].CheckoutID)
 		require.Len(t, family.RefViews, 1)
 		require.Equal(t, "other-ref-secret", family.RefViews[0].RefViewID)
+	})
+	t.Run("family without a primary is not reported as elsewhere", func(t *testing.T) {
+		none := indexer.FamiliesOverview{Families: []indexer.FamilyOverview{{
+			FamilyID: "shared", Graphs: []indexer.GraphOverview{{GraphID: "separate", RepoPrefix: "repo-separate"}},
+		}}}
+		visible := checkoutOverviewInScope(none, map[string]bool{"repo-separate": true}, true)
+		require.Len(t, visible.Families, 1)
+		require.False(t, visible.Families[0].PrimaryInOtherWorkspace)
 	})
 	t.Run("bound empty scope fails closed", func(t *testing.T) {
 		visible := checkoutOverviewInScope(overview, nil, true)

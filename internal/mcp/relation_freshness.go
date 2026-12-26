@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -243,8 +244,9 @@ func simpleCallBoundaryName(name string) bool {
 // of files (graph-keyed), or its current bytes name one of them as a whole
 // identifier, which is how a call added by an edit the graph has not read yet
 // shows up. An id that does not resolve contributes the file and name its
-// spelling carries, so it narrows the scope instead of widening it.
-func (s *Server) relationScope(ctx context.Context, ids, files []string) func(absPath string) bool {
+// spelling carries, so it narrows the scope instead of widening it. The file is
+// named by absolute path or by graph path.
+func (s *Server) relationScope(ctx context.Context, ids, files []string) func(path string) bool {
 	scoped := make(map[string]bool, len(files)+len(ids))
 	for _, file := range files {
 		scoped[s.graphRelPath(ctx, file)] = true
@@ -284,13 +286,25 @@ func (s *Server) relationScope(ctx context.Context, ids, files []string) func(ab
 		facts.mu.RUnlock()
 	}
 	named := make(map[string]bool)
-	return func(absPath string) bool {
-		rel := s.repoRelativeForRequest(ctx, absPath)
+	return func(path string) bool {
+		rel := s.repoRelativeForRequest(ctx, path)
 		if scoped[rel] {
 			return true
 		}
-		hit, seen := named[absPath]
+		hit, seen := named[path]
 		if !seen && len(names) > 0 {
+			absPath := path
+			if !filepath.IsAbs(path) {
+				// A graph path names a file of the checkout this request reads,
+				// not one below the daemon's working directory. Without such a
+				// file there are no pending bytes, and the graph has decided.
+				resolved, err := s.resolveGraphPath(ctx, path)
+				if err != nil {
+					named[path] = false
+					return false
+				}
+				absPath = resolved
+			}
 			data, err := readRegularFile(absPath)
 			// Unknown pending bytes cannot establish that a new caller is unrelated.
 			hit = err != nil || namesAnyIdentifier(data, names)
@@ -298,7 +312,7 @@ func (s *Server) relationScope(ctx context.Context, ids, files []string) func(ab
 				(s.multiIndexer == nil || boundary.prefix != "" && strings.HasPrefix(rel, boundary.prefix+"/")) {
 				hit = namesAnyIdentifier(data, boundary.names)
 			}
-			named[absPath] = hit
+			named[path] = hit
 		}
 		return hit
 	}

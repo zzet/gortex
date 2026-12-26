@@ -343,20 +343,58 @@ func splitReadFileTextOutput(t *testing.T, res *mcplib.CallToolResult) (string, 
 	t.Helper()
 	require.False(t, res.IsError, "unexpected error: %s", toolResultText(res))
 	require.Nil(t, res.StructuredContent, "text read_file must not duplicate payload in StructuredContent")
-	require.NotEmpty(t, res.Content)
-	if len(res.Content) > 1 {
-		// On read #6 in a session, maybeAttachMomentumNote appends a one-shot
-		// session note block; no other duplicate payload block may appear.
-		require.Len(t, res.Content, 2)
-		extra, ok := mcplib.AsTextContent(res.Content[1])
-		require.True(t, ok)
-		require.True(t, strings.HasPrefix(extra.Text, "(Session note: "), "unexpected second content block: %q", extra.Text)
-	}
+	require.Len(t, res.Content, 1, "session notes must not be joined to file content")
 	raw, ok := singleTextContent(res)
 	require.True(t, ok)
 	header, body, hasSep := strings.Cut(raw, "\n---\n")
 	require.True(t, hasSep, "text read_file must carry --- separator:\n%s", raw)
 	return raw, header, body
+}
+
+func TestReadFileTextMode_MomentumNotesStayOutOfSource(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	const source = "first\nlast"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "lines.txt"), []byte(source), 0o644))
+
+	legacy := srv.wrapToolHandler(srv.handleReadFile)
+	for _, tool := range []string{"read", "read_file"} {
+		t.Run(tool, func(t *testing.T) {
+			sessionID := "file_momentum_" + tool
+			if tool == "read" {
+				srv.NoteSessionClient(sessionID, "antigravity-client", "1.0")
+			}
+			ctx := WithSessionID(t.Context(), sessionID)
+			for i := 1; i <= momentumEscalateStreak+1; i++ {
+				var res *mcplib.CallToolResult
+				if tool == "read" {
+					res = callFacadeThroughMiddleware(t, srv, ctx, tool, map[string]any{
+						"operation": "file",
+						"target":    map[string]any{"file": "lines.txt"},
+					})
+				} else {
+					var err error
+					res, err = legacy(ctx, makeReq(tool, map[string]any{"path": "lines.txt", "format": "text"}))
+					require.NoError(t, err)
+				}
+				_, header, body := splitReadFileTextOutput(t, res)
+				require.Equal(t, "1-2/2", readHeaderField(header, "lines"))
+				require.Equal(t, source, body, "read %d", i)
+
+				var diagnostics any
+				if res.Meta != nil {
+					diagnostics = res.Meta.AdditionalFields["diagnostics"]
+				}
+				switch i {
+				case momentumReadThreshold:
+					require.Equal(t, []string{momentumNote(i)}, diagnostics)
+				case momentumEscalateStreak:
+					require.Equal(t, []string{momentumEscalationNote(i, false)}, diagnostics)
+				default:
+					require.Nil(t, diagnostics, "unexpected note on read %d", i)
+				}
+			}
+		})
+	}
 }
 
 func readHeaderField(header, key string) string {

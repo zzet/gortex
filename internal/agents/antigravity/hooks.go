@@ -14,8 +14,8 @@ const (
 	hookAgentFlag      = "antigravity"
 
 	// postToolUseMatcher limits PostToolUse to MCP calls, the only ones
-	// its handler acts on (localization receipts from Gortex navigation
-	// tools), so native tool calls stop spawning a gortex process. agy's
+	// its handler acts on (localization and batch commit receipts),
+	// so native tool calls stop spawning a gortex process. agy's
 	// bundled hooks docs define matchers as regexes over tool names
 	// ("run_command|view_file", "browser_.*"). Lazy MCP calls arrive as
 	// call_mcp_tool and eager ones as mcp_gortex_<op>; the leading and

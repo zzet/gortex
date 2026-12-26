@@ -3,18 +3,20 @@
 // ~/.codeium/mcp_config.json (documented 2026-04). Earlier Windsurf
 // releases used ~/.codeium/windsurf/mcp_config.json; we detect both
 // and prefer the new path, leaving the old file alone so users can
-// uninstall a stale install cleanly. --force upgrades by removing
-// the legacy file.
+// uninstall a stale install cleanly. --force takes the gortex entry
+// out of the legacy file; servers the user added stay there.
 //
 // Docs: https://docs.windsurf.com/plugins/cascade/mcp
 package windsurf
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"time"
 
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/internalutil"
@@ -98,21 +100,17 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	}
 	internalutil.Logf(env.Stderr, "[gortex init] setting up Windsurf integration...")
 
-	// Migrate: if the legacy path has an entry but the current
-	// path doesn't, move the gortex stanza over. Users who've
-	// hand-edited the legacy file shouldn't lose their changes;
-	// we leave the legacy file on disk unless --force.
-	if err := migrateLegacyWindsurfConfig(env, opts); err != nil {
-		internalutil.Warnf(env.Stderr, "windsurf: legacy-config migration failed: %v", err)
-	}
-
 	action, err := agents.MergeJSON(env.Stderr, currentConfigPath(env.Home), func(root map[string]any, _ bool) (bool, error) {
-		return agents.UpsertMCPServer(root, "gortex", agents.DefaultGortexMCPEntry(), opts), nil
+		return agents.UpsertMCPServerChecked(root, "gortex", agents.DefaultGortexMCPEntry(), opts)
 	}, opts)
 	if err != nil {
 		return res, err
 	}
 	res.Files = append(res.Files, action)
+
+	if err := cleanLegacyWindsurfConfig(env, opts); err != nil {
+		internalutil.Warnf(env.Stderr, "windsurf: legacy config left alone: %v", err)
+	}
 
 	// .windsurfrules gets a marker-guarded community-routing block
 	// when skills were generated. Skipped in global mode (the file
@@ -131,24 +129,52 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	return res, nil
 }
 
-// migrateLegacyWindsurfConfig copies a pre-existing gortex stanza
-// from the legacy ~/.codeium/windsurf/mcp_config.json to the
-// current path. Non-gortex servers the user added are not moved —
-// they may be intentionally Windsurf-specific.
-func migrateLegacyWindsurfConfig(env agents.Env, opts agents.ApplyOpts) error {
+// cleanLegacyWindsurfConfig drops the gortex entry from the legacy
+// ~/.codeium/windsurf/mcp_config.json under --force, once the current path
+// has it. Everything else in the file belongs to the user and stays. When
+// nothing else is left, the file is moved to a timestamped backup.
+func cleanLegacyWindsurfConfig(env agents.Env, opts agents.ApplyOpts) error {
 	legacy := legacyConfigPath(env.Home)
-	if _, err := os.Stat(legacy); errors.Is(err, os.ErrNotExist) {
+	data, err := os.ReadFile(legacy)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	internalutil.Logf(env.Stderr, "[gortex init] migrating Windsurf config from %s to %s", legacy, currentConfigPath(env.Home))
-	// No-op migration: we never overwrite the legacy file. The
-	// merge below handles inserting the gortex stanza into the
-	// current path. With --force we remove the legacy file.
-	if opts.Force && !opts.DryRun {
-		if err := os.Remove(legacy); err != nil {
+	if err != nil {
+		return err
+	}
+	if !opts.Force {
+		internalutil.Logf(env.Stderr, "[gortex init] legacy Windsurf config %s left in place", legacy)
+		return nil
+	}
+
+	// MergeJSON would read a malformed file as an empty one.
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return fmt.Errorf("parse %s: %w", legacy, err)
+	}
+	agents.RemoveMCPServer(root, "gortex")
+	if servers, ok := root["mcpServers"].(map[string]any); ok && len(servers) == 0 {
+		delete(root, "mcpServers")
+	}
+	if len(root) == 0 {
+		if opts.DryRun {
+			return nil
+		}
+		backup := fmt.Sprintf("%s.bak-%d", legacy, time.Now().Unix())
+		if err := os.Rename(legacy, backup); err != nil {
 			return err
 		}
-		internalutil.Logf(env.Stderr, "[gortex init] --force: removed legacy Windsurf config %s", legacy)
+		internalutil.Logf(env.Stderr, "[gortex init] --force: moved legacy Windsurf config %s to %s", legacy, backup)
+		return nil
+	}
+
+	if _, err := agents.MergePrivateJSON(env.Stderr, legacy, func(root map[string]any, _ bool) (bool, error) {
+		return agents.RemoveMCPServer(root, "gortex"), nil
+	}, opts); err != nil {
+		return err
+	}
+	if !opts.DryRun {
+		internalutil.Logf(env.Stderr, "[gortex init] --force: left everything else in legacy Windsurf config %s", legacy)
 	}
 	return nil
 }
