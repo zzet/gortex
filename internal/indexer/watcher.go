@@ -2677,6 +2677,9 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 					zap.Error(err))
 			}
 
+			// A walk that finds a change did useful work, so the pause does not
+			// grow after it. A generator that keeps writing sources still gets
+			// about one walk per second.
 			foundChange := err == nil && result != nil &&
 				(result.StaleFileCount > 0 || result.DeletedFileCount > 0 || result.FullRetrack)
 			w.reconcileMu.Lock()

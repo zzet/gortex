@@ -171,7 +171,7 @@ func TestWatcher_OverflowDuringReconcileSchedulesOneFollowUp(t *testing.T) {
 	close(releaseFirst)
 	select {
 	case <-secondStarted:
-	case <-time.After(2 * time.Second):
+	case <-time.After(reconcilePauseMin + 10*time.Second): // the follow-up waits for its pause
 		t.Fatal("overflow during the active walk did not schedule a follow-up")
 	}
 	w.asyncWork.Wait()

@@ -59,7 +59,8 @@ func (p *reconcilePace) hurry() {
 
 // awaitReconcileTurn waits for the pause between full-tree walks and claims the
 // signals the coming walk answers. A stop ends the pause but not the walk: the
-// stopped walk records what it leaves unread for the next watcher.
+// stopped walk records what it leaves unread for the next watcher. The pause
+// needs the stopCtx that NewWatcher sets, a bare Watcher literal has none.
 func (w *Watcher) awaitReconcileTurn() (generation uint64, fn func()) {
 	w.reconcileMu.Lock()
 	defer w.reconcileMu.Unlock()
