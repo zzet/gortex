@@ -16,6 +16,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/zzet/gortex/internal/analysis"
+	"github.com/zzet/gortex/internal/graphpath"
 )
 
 func (s *Server) handleReviewPatch(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -107,7 +108,7 @@ func parsePatchSelector(req mcp.CallToolRequest, name string) ([]string, error) 
 			return nil, fmt.Errorf("%s accepts at most 64 patterns", name)
 		}
 		for _, pattern := range values {
-			if len(pattern) > maxGlobBytes || strings.Count(pattern, "/") >= maxGlobSegments || !fs.ValidPath(pattern) || pattern == "." || strings.ContainsAny(pattern, "\\\x00") || (len(pattern) > 1 && pattern[1] == ':') {
+			if len(pattern) > graphpath.MaxGlobBytes || strings.Count(pattern, "/") >= graphpath.MaxGlobSegments || !fs.ValidPath(pattern) || pattern == "." || strings.ContainsAny(pattern, "\\\x00") || (len(pattern) > 1 && pattern[1] == ':') {
 				return nil, fmt.Errorf("%s requires safe repository-relative path patterns", name)
 			}
 			if _, err := path.Match(pattern, ""); err != nil {
@@ -122,12 +123,12 @@ func parsePatchSelector(req mcp.CallToolRequest, name string) ([]string, error) 
 	return slices.Compact(values), nil
 }
 
-type patchGlobs []compiledGlob
+type patchGlobs []graphpath.Glob
 
 func newPatchGlobs(patterns []string) patchGlobs {
 	globs := make(patchGlobs, len(patterns))
 	for i, p := range patterns {
-		globs[i] = compileGlob(p)
+		globs[i] = graphpath.CompileGlob(p)
 	}
 	return globs
 }
@@ -137,7 +138,7 @@ func (globs patchGlobs) matches(name string) bool {
 		return false
 	}
 	for _, g := range globs {
-		if g.match(name) {
+		if g.Match(name) {
 			return true
 		}
 	}

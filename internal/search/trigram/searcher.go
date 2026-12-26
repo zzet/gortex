@@ -2,6 +2,7 @@ package trigram
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -271,75 +272,32 @@ func (s *Searcher) Grep(query string, limit int) []Match {
 	return s.GrepPaths(query, nil, limit)
 }
 
-// GrepPaths is Grep restricted to documents under one of the
-// forward-slash path prefixes. The restriction runs BEFORE the limit
-// cut: a scoped query must surface scoped matches even when a wall of
-// out-of-scope files owns the head of the global ordering (issue #827).
-// Empty prefixes mean unscoped — identical to Grep. Prefixes are
-// matched on segment boundaries (trigram.PathUnderAnyPrefix): a prefix
-// matches when the path equals it exactly or continues past it at a
-// slash, so "pkg/su" does not match "pkg/sub/x.go" (#845).
+// GrepPaths applies repo-relative prefixes and globs before the limit (#827).
+// A literal prefix matches a whole path segment, so "pkg/su" cannot consume
+// a result slot on "pkg/sub/x.go" (#845). Empty filters mean unscoped.
 func (s *Searcher) GrepPaths(query string, prefixes []string, limit int) []Match {
-	return s.GrepPathsExcept(query, prefixes, nil, limit)
+	return s.GrepPathsExcept(context.Background(), query, graphpath.CompileFilters(prefixes), nil, limit)
 }
 
-// GrepPathsExcept removes owned pending files before opening candidates or
-// applying the result limit. Their caller supplies current-byte matches.
-func (s *Searcher) GrepPathsExcept(query string, prefixes []string, excluded map[string]struct{}, limit int) []Match {
-	if query == "" {
+// GrepPathsExcept uses precompiled filters and skips pending files before
+// opening candidates or applying the result limit.
+func (s *Searcher) GrepPathsExcept(ctx context.Context, query string, filters graphpath.Filters, excluded map[string]struct{}, limit int) []Match {
+	if query == "" || ctx.Err() != nil {
 		return nil
 	}
-	paths, reorder := s.snapshotOrder()
-	var matches []Match
-	confine := pathguard.NewConfiner(s.root)
-	for _, docID := range orderedDocIDs(s.candidates(query), paths, reorder) {
-		if int(docID) >= len(paths) {
-			continue
-		}
-		rel := paths[docID]
-		if _, skip := excluded[rel]; skip || !PathUnderAnyPrefix(rel, prefixes) {
-			continue
-		}
-		f, err := openConfined(confine, s.root, rel)
-		if err != nil {
-			continue
-		}
-		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-		line := 0
-		for scanner.Scan() {
-			line++
-			text := scanner.Text()
-			if strings.Contains(text, query) {
-				matches = append(matches, Match{Path: rel, Line: line, Text: text})
-				if limit > 0 && len(matches) >= limit {
-					_ = f.Close()
-					return matches
-				}
-			}
-		}
-		_ = f.Close()
-	}
-	return matches
+	return s.grepCandidates(ctx, s.candidates(query), limit, grepPathFilter(filters, excluded), func(text string) bool {
+		return strings.Contains(text, query)
+	})
 }
 
-// PathUnderAnyPrefix reports whether a forward-slash path sits under
-// one of the prefixes on segment boundaries: the path equals the prefix
-// exactly or continues past it at a slash — the same semantics the
-// post-filter's pathMatchesAnyPrefix applies, so an in-search prefix
-// cannot match a path the post-filter would then drop after it has
-// already consumed a limit slot (#845). An empty prefix set, or an
-// empty prefix entry, matches everything — the unscoped default.
-func PathUnderAnyPrefix(path string, prefixes []string) bool {
-	if len(prefixes) == 0 {
-		return true
+func grepPathFilter(filters graphpath.Filters, excluded map[string]struct{}) func(string) bool {
+	if len(excluded) == 0 {
+		return filters.Match
 	}
-	for _, pre := range prefixes {
-		if pre == "" || path == pre || strings.HasPrefix(path, pre+"/") {
-			return true
-		}
+	return func(rel string) bool {
+		_, skip := excluded[rel]
+		return !skip && filters.Match(rel)
 	}
-	return false
 }
 
 // DocCount returns the number of indexed files.
@@ -359,36 +317,22 @@ func (s *Searcher) DocCount() int { return s.ix.DocCount() }
 // the semantics these filters always had).
 func (s *Searcher) GrepRegexp(re *regexp.Regexp, requiredLiterals []string, pathPrefix string, limit int) []Match {
 	under := func(rel string) bool { return graphpath.HasPrefix(rel, pathPrefix) }
-	return s.grepRegexpUnder(re, requiredLiterals, limit, under)
+	return s.grepRegexpUnder(context.Background(), re, requiredLiterals, limit, under)
 }
 
-// GrepRegexpPaths is GrepRegexp restricted to documents under one of
-// the forward-slash path prefixes, matched on segment boundaries
-// (PathUnderAnyPrefix). The restriction runs BEFORE the limit cut,
-// mirroring GrepPaths — a regexp query scoped with `path` must surface
-// scoped matches even when out-of-scope files own the head of the
-// global ordering (issue #827 for regexp queries, #845). Empty
-// prefixes mean unscoped — identical to GrepRegexp with "".
+// GrepRegexpPaths applies the same path filters as GrepPaths before the
+// regexp result limit.
 func (s *Searcher) GrepRegexpPaths(re *regexp.Regexp, requiredLiterals []string, prefixes []string, limit int) []Match {
-	return s.grepRegexpUnder(re, requiredLiterals, limit, func(rel string) bool {
-		return PathUnderAnyPrefix(rel, prefixes)
-	})
+	return s.GrepRegexpPathsExcept(context.Background(), re, requiredLiterals, graphpath.CompileFilters(prefixes), nil, limit)
 }
 
 // GrepRegexpPathsExcept is the regexp counterpart of GrepPathsExcept.
-func (s *Searcher) GrepRegexpPathsExcept(re *regexp.Regexp, requiredLiterals []string, prefixes []string, excluded map[string]struct{}, limit int) []Match {
-	return s.grepRegexpUnder(re, requiredLiterals, limit, func(rel string) bool {
-		_, skip := excluded[rel]
-		return !skip && PathUnderAnyPrefix(rel, prefixes)
-	})
+func (s *Searcher) GrepRegexpPathsExcept(ctx context.Context, re *regexp.Regexp, requiredLiterals []string, filters graphpath.Filters, excluded map[string]struct{}, limit int) []Match {
+	return s.grepRegexpUnder(ctx, re, requiredLiterals, limit, grepPathFilter(filters, excluded))
 }
 
-// grepRegexpUnder is the shared body of GrepRegexp and GrepRegexpPaths:
-// the prefix restriction applies before the limit cut; the entry points
-// differ only in how a path qualifies (raw prefix vs segment
-// boundaries).
-func (s *Searcher) grepRegexpUnder(re *regexp.Regexp, requiredLiterals []string, limit int, under func(rel string) bool) []Match {
-	if re == nil {
+func (s *Searcher) grepRegexpUnder(ctx context.Context, re *regexp.Regexp, requiredLiterals []string, limit int, under func(rel string) bool) []Match {
+	if re == nil || ctx.Err() != nil {
 		return nil
 	}
 
@@ -431,10 +375,23 @@ func (s *Searcher) grepRegexpUnder(re *regexp.Regexp, requiredLiterals []string,
 		slices.Sort(docIDs)
 	}
 
+	return s.grepCandidates(ctx, docIDs, limit, under, re.MatchString)
+}
+
+// grepCandidates preserves file and line order across updates and checks the
+// scope before opening files or spending any of the result limit.
+func (s *Searcher) grepCandidates(ctx context.Context, docIDs []uint32, limit int, under, match func(string) bool) []Match {
+	if len(docIDs) == 0 {
+		return nil
+	}
 	paths, reorder := s.snapshotOrder()
 	var matches []Match
+	var buffer []byte
 	confine := pathguard.NewConfiner(s.root)
 	for _, docID := range orderedDocIDs(docIDs, paths, reorder) {
+		if ctx.Err() != nil {
+			break
+		}
 		if int(docID) >= len(paths) {
 			continue
 		}
@@ -446,13 +403,20 @@ func (s *Searcher) grepRegexpUnder(re *regexp.Regexp, requiredLiterals []string,
 		if err != nil {
 			continue
 		}
+		if buffer == nil {
+			buffer = make([]byte, 64*1024)
+		}
 		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		scanner.Buffer(buffer, 4*1024*1024)
 		line := 0
 		for scanner.Scan() {
+			if ctx.Err() != nil {
+				_ = f.Close()
+				return matches
+			}
 			line++
 			text := scanner.Text()
-			if re.MatchString(text) {
+			if match(text) {
 				matches = append(matches, Match{Path: rel, Line: line, Text: text})
 				if limit > 0 && len(matches) >= limit {
 					_ = f.Close()

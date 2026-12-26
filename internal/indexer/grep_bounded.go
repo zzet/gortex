@@ -20,20 +20,7 @@ func (idx *Indexer) GrepTextBounded(
 	if idx == nil || query == "" {
 		return nil, false
 	}
-	gen := idx.indexGen.Load()
-	idx.trigramMu.Lock()
-	searcher := idx.trigramSearcher
-	warm := searcher != nil && idx.trigramGen == gen
-	var release func()
-	var bytes int64
-	if warm {
-		idx.applyToolWritesLocked()
-		release = idx.trigramReleaseLocked()
-		bytes = searcher.ApproxIndexBytes()
-	}
-	idx.trigramMu.Unlock()
-	if warm {
-		idx.trigramBudget().touch(idx, release, bytes)
+	if searcher := idx.prepareTrigramSearcher(false); searcher != nil {
 		matches, stats := searcher.GrepBounded(ctx, query, limit, maxFiles)
 		return matches, stats.Incomplete
 	}
@@ -56,20 +43,7 @@ func (idx *Indexer) GrepLiteralBounded(
 	if idx == nil || query == "" {
 		return nil, false
 	}
-	gen := idx.indexGen.Load()
-	idx.trigramMu.Lock()
-	searcher := idx.trigramSearcher
-	warm := searcher != nil && idx.trigramGen == gen
-	var release func()
-	var bytes int64
-	if warm {
-		idx.applyToolWritesLocked()
-		release = idx.trigramReleaseLocked()
-		bytes = searcher.ApproxIndexBytes()
-	}
-	idx.trigramMu.Unlock()
-	if warm {
-		idx.trigramBudget().touch(idx, release, bytes)
+	if searcher := idx.prepareTrigramSearcher(false); searcher != nil {
 		matches, stats := searcher.GrepLiteralBounded(
 			ctx, query, limit, maxFiles, isProductionSourcePath,
 		)
