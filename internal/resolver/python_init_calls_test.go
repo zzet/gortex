@@ -377,3 +377,22 @@ func TestPythonDecoratorCallKeepsItsFunction(t *testing.T) {
 	}
 	assert.Len(t, findCallEdges(g, "pkg/blue.py::Blue.run", "pkg/app.py::App"), 1, "a class is still found")
 }
+
+// A file can import a function from one module (`from .testing import Column`)
+// and something else from the module of a class with the same name. The import
+// doesn't tell which of the two the file means, so the call isn't given to the
+// class.
+func TestPythonImportedFunctionKeepsItsCallNextToAClassOfTheName(t *testing.T) {
+	g := indexPythonInitTestGraph(t, map[string]string{
+		"pkg/__init__.py":     "",
+		"pkg/sql/schema.py":   "BLANK = 1\n\n\nclass Column:\n    def __init__(self, name):\n        self.name = name\n",
+		"pkg/testing.py":      "def Column(name):\n    return name\n",
+		"pkg/suite/tables.py": "from ..sql.schema import BLANK\nfrom ..testing import Column\n\n\ndef define():\n    return Column(BLANK)\n",
+		"pkg/plain.py":        "from .sql.schema import Column\n\n\ndef define():\n    return Column(1)\n",
+	})
+	assert.Empty(t, findCallEdges(g, "pkg/suite/tables.py::define", "pkg/sql/schema.py::Column"))
+	assert.Empty(t, findCallEdges(g, "pkg/suite/tables.py::define", "pkg/sql/schema.py::Column.__init__"))
+	assert.Len(t, findCallEdges(g, "pkg/suite/tables.py::define", "pkg/testing.py::Column"), 1)
+	assert.Len(t, findCallEdges(g, "pkg/plain.py::define", "pkg/sql/schema.py::Column"), 1)
+	assert.Len(t, findCallEdges(g, "pkg/plain.py::define", "pkg/sql/schema.py::Column.__init__"), 1)
+}
