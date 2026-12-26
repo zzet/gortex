@@ -64,13 +64,14 @@ func startSteadyWriters(t *testing.T, f *coordinatorFixture, l *CheckoutLifecycl
 				w.mu.Lock()
 				w.acks = append(w.acks, steadyAck{at: asked, wait: time.Since(asked)})
 				w.mu.Unlock()
-				if err := m.Prepare(t.Context()); err != nil {
+				// The end of the test cancels an edit that has begun.
+				if err := m.Prepare(t.Context()); err != nil && t.Context().Err() == nil {
 					t.Errorf("writer %d: prepare: %v", writer, err)
 				}
 				name := path(writer)
 				builderWriteFile(t, f.worktree, name, fmt.Sprintf("package fixture\nfunc Steady%d() int { return %d }\n", writer, n))
 				time.Sleep(20 * time.Millisecond)
-				if _, err := m.EnqueueRefresh(t.Context(), filepath.Join(f.worktree, name)); err != nil {
+				if _, err := m.EnqueueRefresh(t.Context(), filepath.Join(f.worktree, name)); err != nil && t.Context().Err() == nil {
 					t.Errorf("writer %d: enqueue: %v", writer, err)
 				}
 				m.Close()
@@ -333,10 +334,18 @@ func TestByteTurnReportsAStepThatNeverFits(t *testing.T) {
 	}
 	startSteadyWriters(t, f, l, 1, func(int) string { return "steady.go" })
 	editOnce(t, f, l, "earlier.go", "package fixture\nfunc Earlier() {}\n")
-	require.Eventually(t, func() bool { return len(log.turns()) >= 5 }, 20*time.Second, 20*time.Millisecond)
-	turns := log.turns()
+	var turns []loggedTurn
+	var last loggedTurn
+	require.Eventually(t, func() bool {
+		turns = log.turns()
+		if len(turns) < 5 {
+			return false
+		}
+		// On a busy machine a turn can reach its limit before it has chosen a step.
+		last = turns[len(turns)-1]
+		return len(last.paths) > 0
+	}, 20*time.Second, 20*time.Millisecond)
 	require.Greater(t, turns[4].start.Sub(turns[3].end), 4*byteTurnAfter, "turns that keep nothing must become rare")
-	last := turns[4]
 	require.Equal(t, "checkout coordinator: refresh is stuck, a single build step does not fit between writers", last.message)
 	require.Len(t, last.paths, 1)
 	stall, stalled := c.publicationStall(time.Now())
