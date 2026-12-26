@@ -26,7 +26,7 @@
 //
 // The window is not one size. The daemon — the process the write
 // amplification was measured on — runs on the minute-scale default. A
-// one-shot stdio server (`gortex mcp`, `gortex server`) is killed by its
+// one-shot stdio server (`gortex mcp`) is killed by its
 // host rather than shut down, and a whole session can be shorter than a
 // minute, so its entry point tightens the bound to OneshotFlushInterval /
 // OneshotFlushMax through Store.SetFlushBounds. Either way an explicit

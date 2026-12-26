@@ -382,11 +382,34 @@ Either name of a Git rename selects the pair. `target_file` echoes the
 repository-relative selection, even when no change was observed for that
 file. Empty file lists do not imply a clean checkout.
 
+For a specific edit, set `options.after_receipt` to its `mutation_receipt`
+or `reindex_receipt`. For a batch, set `options.after_transaction` to its
+`transaction_id` instead (not the timing-only `acknowledgement_receipt`).
+Use the same repository and view. For example:
+
+```js
+const options = {
+  after_transaction: batch.transaction_id,
+  wait_deadline: new Date(Date.now() + 30000).toISOString()
+};
+```
+
+The wait covers the entire batch even with `target.file`. It neither replays
+an edit nor limits the diff to that edit. For the current tree rather than
+a specific publication, use `options.require_fresh`. See [publication outcomes](mcp.md#waiting-for-an-edit).
+
 `unstaged` (default) and `all` include non-ignored untracked files. `staged`
 and `compare` only include tracked changes. `options.base_ref` sets the
 comparison base (default `main`) and selects `compare` when you omit the
 scope; with `unstaged`, `staged` or `all` it is an error. Use `options.repo`
 to select a repository.
+
+When post-edit checks need symbol IDs, set `options.require_fresh:true`,
+`options.freshness_scope:"relations"` and `options.wait_deadline` to a future
+RFC3339 timestamp on the first `detect` call. Keep `options.answer_deadline`
+later if supplied. For a file list alone, omit the wait. An incomplete result
+with `graph_status:pending` on an automatic worktree or `graph_freshness:pending`
+on the primary does not mean no symbols changed.
 
 Ask for the impact of one known symbol with the same selector shape used by
 `read` and `relations`:
@@ -413,6 +436,8 @@ with `file_state: "absent"` and `total_affected: 0`, but also with
 `risk: "UNKNOWN"` and `complete: false`: the server cannot tell a new file
 from a mistyped path. For only the changed definitions,
 pass `detect`'s nonempty `impact_seed_ids` as `target.symbols`.
+For a `Cargo.lock` without symbols, the error suggests a sibling `Cargo.toml`
+when it has indexed definitions. Manifest impact does not cover locked versions.
 
 `detect` returns the distinct IDs used for impact analysis, in inventory
 order. `changed_symbols` keeps the full inventory, including locals,
