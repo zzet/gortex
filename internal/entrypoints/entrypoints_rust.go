@@ -6,23 +6,16 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-const rustAnnoPrefix = "annotation::rust::"
-
 // rustEntryFnAnnos maps a function attribute to the entry-point kind it
 // implies. Each names a symbol some runtime other than application code
-// calls: an async runtime's generated main, a test harness, a benchmark
-// harness, or a foreign runtime reaching in across an FFI boundary.
+// calls: an async runtime's generated main or a foreign runtime reaching
+// across an FFI boundary. Harness attributes use graph.RustHarnessKind.
 var rustEntryFnAnnos = map[string]string{
 	"tokio::main":       "rust:async-main",
 	"actix_web::main":   "rust:async-main",
 	"actix_rt::main":    "rust:async-main",
 	"async_std::main":   "rust:async-main",
 	"rocket::main":      "rust:async-main",
-	"test":              "rust:test",
-	"tokio::test":       "rust:test",
-	"actix_rt::test":    "rust:test",
-	"async_std::test":   "rust:test",
-	"bench":             "rust:bench",
 	"no_mangle":         "rust:ffi-export",
 	"wasm_bindgen":      "rust:ffi-export",
 	"pyfunction":        "rust:ffi-export",
@@ -51,8 +44,8 @@ func detectRust(relPath string, nodes []*graph.Node, edges []*graph.Edge) int {
 		if e.Kind != graph.EdgeAnnotated {
 			continue
 		}
-		name, ok := strings.CutPrefix(e.To, rustAnnoPrefix)
-		if !ok {
+		name := graph.RustAnnotationName(e.To)
+		if name == "" {
 			continue
 		}
 		if annos[e.From] == nil {
@@ -67,9 +60,12 @@ func detectRust(relPath string, nodes []*graph.Node, edges []*graph.Edge) int {
 		case isFnOrMethod(n.Kind):
 			kind := ""
 			for a := range annos[n.ID] {
-				if k, ok := rustEntryFnAnnos[a]; ok {
-					kind = k
+				if harness := graph.RustHarnessKind(a); harness != "" {
+					kind = harness
 					break
+				}
+				if kind == "" {
+					kind = rustEntryFnAnnos[a]
 				}
 			}
 			// Cargo runs `fn main` in a binary or example target; the
