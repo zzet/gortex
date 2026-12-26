@@ -261,6 +261,10 @@ func (idx *Indexer) resolveWithDeferredEvidence(batch *reparsePendingEnrichmentB
 		idx.resolver.SetPriorParentBindings(batch.priorParentBindings)
 		defer idx.resolver.SetPriorParentBindings(nil)
 	}
+	if idx != nil && idx.resolver != nil && batch != nil && len(batch.priorCSharpPartials) > 0 {
+		idx.resolver.SetPriorCSharpPartials(batch.priorCSharpPartials)
+		defer idx.resolver.SetPriorCSharpPartials(nil)
+	}
 	if batch != nil {
 		bindings, batch.deferredPriorBindings = batch.deferredPriorBindings, nil
 	}
