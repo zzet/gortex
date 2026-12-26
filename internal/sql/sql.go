@@ -35,17 +35,27 @@ import (
 	"strings"
 )
 
+// quotedName matches one quoted part of a name, from its opening to its
+// closing quote. A doubled closing quote belongs to the name. A part
+// with a placeholder (`"%s"`, `"{table}"`) is no name.
+const quotedName = `"(?:[^"\n%{}]|"")+"|\x60(?:[^\x60\n%{}]|\x60\x60)+\x60|\[(?:[^\]\n%{}]|\]\])+\]`
+
+// tableName captures a table name as written, quotes and schema
+// included. A dot at the end is kept: the table is missing then, and
+// what stands before the dot must not be taken for it.
+const tableName = `((?:[a-zA-Z_][a-zA-Z0-9_]*|` + quotedName + `)(?:\.+(?:[a-zA-Z0-9_]+|` + quotedName + `))*\.*)`
+
 // tableRefPatterns enumerates the SQL clauses that introduce a
 // table reference. Each pattern uses a single capture group on the
 // table identifier. Case-insensitive match — SQL conventionally
 // uppercases keywords but we tolerate either form.
 var tableRefPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\bFROM\s+([a-zA-Z_"\x60\[][a-zA-Z0-9_."\x60\]]*)`),
-	regexp.MustCompile(`(?i)\bJOIN\s+([a-zA-Z_"\x60\[][a-zA-Z0-9_."\x60\]]*)`),
-	regexp.MustCompile(`(?i)\bINSERT\s+INTO\s+([a-zA-Z_"\x60\[][a-zA-Z0-9_."\x60\]]*)`),
-	regexp.MustCompile(`(?i)\bUPDATE\s+([a-zA-Z_"\x60\[][a-zA-Z0-9_."\x60\]]*)`),
-	regexp.MustCompile(`(?i)\bDELETE\s+FROM\s+([a-zA-Z_"\x60\[][a-zA-Z0-9_."\x60\]]*)`),
-	regexp.MustCompile(`(?i)\bTRUNCATE\s+(?:TABLE\s+)?([a-zA-Z_"\x60\[][a-zA-Z0-9_."\x60\]]*)`),
+	regexp.MustCompile(`(?i)\bFROM\s+` + tableName),
+	regexp.MustCompile(`(?i)\bJOIN\s+` + tableName),
+	regexp.MustCompile(`(?i)\bINSERT\s+INTO\s+` + tableName),
+	regexp.MustCompile(`(?i)\bUPDATE\s+` + tableName),
+	regexp.MustCompile(`(?i)\bDELETE\s+FROM\s+` + tableName),
+	regexp.MustCompile(`(?i)\bTRUNCATE\s+(?:TABLE\s+)?` + tableName),
 }
 
 // TableRef is a single resolved table reference.
@@ -149,16 +159,14 @@ func maskDeleteFromForFromPattern(query string) string {
 // stripQuoting removes the four shapes of SQL identifier quoting:
 // double quotes (ANSI), backticks (MySQL), brackets (T-SQL). The
 // inner content is returned unchanged otherwise.
+//
+// A name quoted part by part (`"public"."users"`) is left alone: its
+// first and last quote belong to different parts, and splitSchemaTable
+// strips each part after the split.
 func stripQuoting(name string) string {
 	name = strings.TrimSpace(name)
-	if len(name) >= 2 {
-		first, last := name[0], name[len(name)-1]
-		switch {
-		case first == '"' && last == '"',
-			first == '`' && last == '`',
-			first == '[' && last == ']':
-			return name[1 : len(name)-1]
-		}
+	if name != "" && quoteEnd(name, 0) == len(name)-1 {
+		return name[1 : len(name)-1]
 	}
 	return name
 }
@@ -166,14 +174,15 @@ func stripQuoting(name string) string {
 // splitSchemaTable separates `schema.table` into its parts.
 // Multi-dot identifiers (`db.schema.table`) collapse to schema=
 // "schema", table="table" — the leftmost segment is database-
-// scoped and rarely useful for graph queries.
+// scoped and rarely useful for graph queries. A dot inside a quoted
+// part belongs to that part (`[dbo].[audit.log]`).
 func splitSchemaTable(name string) (schema, table string) {
-	if i := strings.LastIndex(name, "."); i >= 0 {
+	if i := lastDot(name); i >= 0 {
 		schema = name[:i]
 		table = name[i+1:]
 		// If the schema piece itself has a database segment, keep
 		// only the immediate parent.
-		if j := strings.LastIndex(schema, "."); j >= 0 {
+		if j := lastDot(schema); j >= 0 {
 			schema = schema[j+1:]
 		}
 		return strings.TrimSpace(stripQuoting(schema)), strings.TrimSpace(stripQuoting(table))
@@ -181,11 +190,49 @@ func splitSchemaTable(name string) (schema, table string) {
 	return "", strings.TrimSpace(name)
 }
 
+// lastDot returns the index of the last dot outside quotes, -1 if there
+// is none.
+func lastDot(name string) int {
+	last := -1
+	for i := 0; i < len(name); i++ {
+		if end := quoteEnd(name, i); end >= 0 {
+			i = end
+		} else if name[i] == '.' {
+			last = i
+		}
+	}
+	return last
+}
+
+// quoteEnd returns the index of the quote that closes the one at start,
+// -1 if there is none. A doubled closing quote belongs to the name.
+func quoteEnd(name string, start int) int {
+	closing := name[start]
+	switch closing {
+	case '"', '`':
+	case '[':
+		closing = ']'
+	default:
+		return -1
+	}
+	for i := start + 1; i < len(name); i++ {
+		if name[i] != closing {
+			continue
+		}
+		if i+1 < len(name) && name[i+1] == closing {
+			i++
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
 // createTableRe matches CREATE TABLE [IF NOT EXISTS] declarations
 // across the four canonical identifier-quoting styles. Used by
 // ExtractCreateTables for migration-file extraction — distinct
 // from ExtractTables, which scans query strings rather than DDL.
-var createTableRe = regexp.MustCompile(`(?i)\bCREATE\s+(?:GLOBAL\s+TEMPORARY\s+|LOCAL\s+TEMPORARY\s+|TEMPORARY\s+|TEMP\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_"\x60\[][a-zA-Z0-9_."\x60\]]*)`)
+var createTableRe = regexp.MustCompile(`(?i)\bCREATE\s+(?:GLOBAL\s+TEMPORARY\s+|LOCAL\s+TEMPORARY\s+|TEMPORARY\s+|TEMP\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?` + tableName)
 
 // ExtractCreateTables returns the tables declared by CREATE TABLE
 // statements in a SQL source file. Schema-qualified names retain
@@ -424,17 +471,17 @@ type ColumnRef struct {
 
 // insertColsRe matches `INSERT INTO tbl (col1, col2, …)` with
 // optional schema-qualified table.
-var insertColsRe = regexp.MustCompile(`(?is)\bINSERT\s+INTO\s+([a-zA-Z_"\x60\[][a-zA-Z0-9_."\x60\]]*)\s*\(([^)]*)\)`)
+var insertColsRe = regexp.MustCompile(`(?is)\bINSERT\s+INTO\s+` + tableName + `\s*\(([^)]*)\)`)
 
 // updateSetRe matches `UPDATE tbl SET col = …, col2 = …` capturing
 // the table name and the SET clause's content (greedy until WHERE
 // or end of statement).
-var updateSetRe = regexp.MustCompile(`(?is)\bUPDATE\s+([a-zA-Z_"\x60\[][a-zA-Z0-9_."\x60\]]*)\s+SET\s+(.+?)(?:\bWHERE\b|\bRETURNING\b|;|$)`)
+var updateSetRe = regexp.MustCompile(`(?is)\bUPDATE\s+` + tableName + `\s+SET\s+(.+?)(?:\bWHERE\b|\bRETURNING\b|;|$)`)
 
 // selectFromRe matches `SELECT cols FROM tbl` for single-table
 // queries (no JOIN). Multi-table SELECTs return no column edges
 // because v1 can't disambiguate which table each column lives on.
-var selectFromRe = regexp.MustCompile(`(?is)\bSELECT\s+(.+?)\s+FROM\s+([a-zA-Z_"\x60\[][a-zA-Z0-9_."\x60\]]*)\b`)
+var selectFromRe = regexp.MustCompile(`(?is)\bSELECT\s+(.+?)\s+FROM\s+` + tableName)
 
 // joinDetectRe is used to suppress SELECT column extraction when
 // the query has any kind of JOIN — preserves correctness over
