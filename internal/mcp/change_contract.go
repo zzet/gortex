@@ -785,7 +785,9 @@ func buildVerificationCommand(p *prediction, locate review.GoPackageLocator) (st
 	testFiles := map[string]bool{}
 	if p.impact != nil {
 		for _, f := range p.impact.TestFiles {
-			if verificationPathInRepo(f, repoPrefix) {
+			// Rust tests have target-specific Cargo selectors. A directory is
+			// neither a Cargo invocation nor a Go package to pass to go test.
+			if path.Ext(f) != ".rs" && verificationPathInRepo(f, repoPrefix) {
 				testFiles[f] = true
 			}
 		}
@@ -893,6 +895,7 @@ func buildStopCondition(p *prediction, risk changeRisk, verCmd string) string {
 // assembleEnvelope is the EMIT stage — fold prediction + violations + risk +
 // classification into one verdict.
 func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations []analysis.GuardViolation) changeEnvelope {
+	p, cargoCommands := s.rustContractTests(ctx, p)
 	risk := s.scoreChangeRisk(p)
 	verdict := verdictAllow
 	var reasons []changeReason
@@ -987,6 +990,12 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 	inference := contractRustInference(p)
 	candidates, commands := s.rustTestCandidates(ctx, &inference)
 	verCmd, verificationErr := buildVerificationCommand(p, s.goPackageLocator(ctx))
+	if verificationErr == nil && len(cargoCommands) != 0 {
+		if strings.HasPrefix(verCmd, "go ") {
+			cargoCommands = append(cargoCommands, verCmd)
+		}
+		verCmd = strings.Join(cargoCommands, " && ")
+	}
 	if verificationErr != nil {
 		reasons = append(reasons, changeReason{
 			Family:     "verification",

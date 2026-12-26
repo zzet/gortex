@@ -20,12 +20,19 @@ import (
 var cargoIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z_0-9-]*$`)
 
 type cargoTestManifest struct {
-	Package struct{ Name string }
-	Test    []struct {
-		Name, Path       string
-		Harness          *bool
-		RequiredFeatures []string `toml:"required-features"`
+	Package struct {
+		Name                         string
+		Autotests, Autobins, Autolib *bool
 	}
+	Test []cargoTarget
+	Bin  []cargoTarget
+	Lib  *cargoTarget
+}
+
+type cargoTarget struct {
+	Name, Path       string
+	Harness          *bool
+	RequiredFeatures []string `toml:"required-features"`
 }
 
 const (
@@ -112,6 +119,21 @@ func (s *rustTestSearch) modules(dir string, names map[string][]nuCommandCaller,
 // A directory with neither a matching leaf nor a subdirectory cannot lead to
 // a command module. Check names before opening and parsing its module file.
 func (s *rustTestSearch) moduleEntries(dir string, names map[string][]nuCommandCaller) map[string]fs.DirEntry {
+	entries := s.directoryEntries(dir)
+	for _, e := range entries {
+		name, rs := strings.CutSuffix(e.Name(), ".rs")
+		if e.IsDir() || (rs && len(names[name]) != 0) {
+			files := make(map[string]fs.DirEntry, len(entries))
+			for _, entry := range entries {
+				files[entry.Name()] = entry
+			}
+			return files
+		}
+	}
+	return nil
+}
+
+func (s *rustTestSearch) directoryEntries(dir string) []fs.DirEntry {
 	if s.directories >= maxRustTestReads {
 		return nil
 	}
@@ -125,17 +147,7 @@ func (s *rustTestSearch) moduleEntries(dir string, names map[string][]nuCommandC
 	if (err != nil && err != io.EOF) || len(entries) > 512 {
 		return nil
 	}
-	for _, e := range entries {
-		name, rs := strings.CutSuffix(e.Name(), ".rs")
-		if e.IsDir() || (rs && len(names[name]) != 0) {
-			files := make(map[string]fs.DirEntry, len(entries))
-			for _, entry := range entries {
-				files[entry.Name()] = entry
-			}
-			return files
-		}
-	}
-	return nil
+	return entries
 }
 
 // Descend only declared, unconditional external modules.

@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/textsafe"
 )
 
@@ -52,26 +51,11 @@ func (r *rustTestInference) addRun(id, repo string) {
 	}
 }
 
-// change.tests already walked the callers to find static links. Narrow those
-// results to direct calls before admitting a method for override screening.
-func (r *rustTestInference) collect(helper *graph.Node, callers *query.SubGraph) {
-	if helper.Language != "rust" || len(r.runs) >= maxRustRunMethods {
-		return
-	}
-	for _, n := range callers.Nodes {
-		if n == nil || n.Kind != graph.KindMethod || n.Name != "run" || n.Language != "rust" || n.RepoPrefix != helper.RepoPrefix {
-			continue
-		}
-		for _, e := range callers.Edges {
-			if e.From == n.ID && e.To == helper.ID && e.Kind == graph.EdgeCalls {
-				r.addHelper(helper)
-				r.addRun(n.ID, n.RepoPrefix)
-				break
-			}
-		}
-		if len(r.runs) >= maxRustRunMethods {
-			return
-		}
+// Only a direct caller can suggest a command harness.
+func (r *rustTestInference) collect(helper, caller *graph.Node) {
+	if caller.Kind == graph.KindMethod && caller.Name == "run" && len(r.runs) < maxRustRunMethods {
+		r.addHelper(helper)
+		r.addRun(caller.ID, caller.RepoPrefix)
 	}
 }
 
@@ -143,7 +127,7 @@ func (r *rustTestInference) commandCallers(g graph.Reader) map[string][]*graph.N
 }
 
 func (s *Server) rustTestCandidates(ctx context.Context, r *rustTestInference) ([]inferredTestCandidate, []string) {
-	if len(r.runs) == 0 || requestReadsCommittedTree(ctx) || ctx.Err() != nil {
+	if len(r.helpers) == 0 || len(r.runs) == 0 || requestReadsCommittedTree(ctx) || ctx.Err() != nil {
 		return nil, nil
 	}
 	byRepo := r.commandCallers(s.readerFor(ctx))
@@ -151,18 +135,8 @@ func (s *Server) rustTestCandidates(ctx context.Context, r *rustTestInference) (
 	filters := map[rustTestBinary][]string{}
 	search := rustTestSearch{ctx: ctx}
 	for _, prefix := range slices.Sorted(maps.Keys(byRepo)) {
-		root := s.repoRootFor(prefix)
-		if view := requestViewPathRoot(ctx); view.root != "" {
-			if !view.serves(prefix) {
-				continue
-			}
-			root = view.root
-		}
-		if root == "" {
-			continue
-		}
-		disk, err := openReviewDiskConfine(root, s.reviewRootAuthorityForRequest(ctx))
-		if err != nil {
+		disk := s.rustTestDisk(ctx, prefix)
+		if disk == nil {
 			continue
 		}
 		search.disk = disk

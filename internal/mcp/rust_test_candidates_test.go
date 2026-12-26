@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/textsafe"
 )
 
@@ -153,7 +154,11 @@ func TestRustCommandTestCandidates(t *testing.T) {
 	// Restoring the candidate tree cannot promote it over a direct link.
 	write(tests+"mod.rs", "mod uniq; mod uniq_by;")
 	const linked = crate + "tests/direct.rs"
+	write(crate+"tests/main.rs", entry+"mod direct;\n")
+	write(linked, "#[test] fn checks() { uniq(); }")
 	s.graph.AddNode(&graph.Node{ID: linked + "::checks", Name: "checks", FilePath: linked, Kind: graph.KindFunction, Language: "rust"})
+	s.graph.AddEdge(&graph.Edge{From: linked + "::checks", To: "annotation::rust::test", Kind: graph.EdgeAnnotated})
+	s.graph.AddEdge(&graph.Edge{From: linked + "::checks", To: helper, Kind: graph.EdgeCalls, Confidence: 1})
 	s.graph.AddEdge(&graph.Edge{From: linked + "::checks", To: helper, Kind: graph.EdgeTests})
 	got = get()
 	require.Equal(t, 1, got.Count)
@@ -172,6 +177,128 @@ func TestRustCommandTestCandidates(t *testing.T) {
 	require.NotNil(t, linkedContract.EditStrategy)
 	require.Contains(t, linkedContract.EditStrategy.Safety, "1 test file(s) statically linked to the changed set")
 	require.Empty(t, linkedContract.InferredCandidates)
+}
+
+func rustCargoFixture(t *testing.T, files map[string]string) (*Server, string) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "working copy")
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	s := newReadGuardServer(t, dir)
+	extractor := languages.NewRustExtractor()
+	for file, source := range files {
+		abs := filepath.Join(dir, filepath.FromSlash(file))
+		require.NoError(t, os.MkdirAll(filepath.Dir(abs), 0755))
+		require.NoError(t, os.WriteFile(abs, []byte(source), 0644))
+		if strings.HasSuffix(file, ".rs") {
+			result, err := extractor.Extract(file, []byte(source))
+			require.NoError(t, err)
+			s.graph.AddBatch(result.Nodes, result.Edges)
+		}
+	}
+	return s, dir
+}
+
+func TestRustLinkedCargoTests(t *testing.T) {
+	const (
+		api    = "crates/support/src/lib.rs::prepare"
+		crate  = "crates/checks/"
+		helper = crate + "tests/fixtures.rs::setup"
+		cases  = crate + "tests/shared/cases.rs"
+		unused = crate + "tests/fixtures.rs::unused"
+	)
+	s, dir := rustCargoFixture(t, map[string]string{
+		"crates/support/Cargo.toml": "[package]\nname='support'\n",
+		"crates/support/src/lib.rs": "pub fn prepare() {}",
+		crate + "Cargo.toml": `[package]
+name = "checks"
+autotests = false
+[[test]]
+name = "database"
+path = "tests/entry.rs"
+[[test]]
+name = "other"
+path = "tests/unrelated.rs"
+`,
+		crate + "tests/entry.rs": `mod fixtures;
+#[path = "shared/cases.rs"] mod records;`,
+		crate + "tests/fixtures.rs": `pub fn setup() { support::prepare(); }
+pub fn unused() {}`,
+		cases: `use crate::fixtures::setup;
+#[sqlx::test(migrations = "./schema")] async fn persists() { support::prepare(); }
+#[test] fn loads() { setup(); }
+#[rstest::rstest] #[case(1)] fn generated(#[case] _n: u32) { setup(); }`,
+		crate + "tests/unrelated.rs": `#[test] fn unrelated() { let _f = support::prepare; }
+#[test] fn guessed() {}`,
+		crate + "tests/orphan.rs": "#[test] fn orphan() { support::prepare(); }",
+	})
+	// Use resolved identities as supplied by the caller graph. A test-path
+	// helper also has a derived tests edge, but isn't a libtest function.
+	s.graph.AddEdge(&graph.Edge{From: helper, To: api, Kind: graph.EdgeTests, Origin: graph.OriginASTInferred})
+	for from, to := range map[string]string{
+		helper:                            api,
+		cases + "::persists":              api,
+		cases + "::loads":                 helper,
+		cases + "::generated":             helper,
+		crate + "tests/orphan.rs::orphan": api,
+	} {
+		s.graph.AddEdge(&graph.Edge{From: from, To: to, Kind: graph.EdgeCalls, Origin: graph.OriginASTResolved, Confidence: 1})
+	}
+	// A shorter reference must neither qualify as a call nor hide a real
+	// two-hop path from the same test function.
+	s.graph.AddEdge(&graph.Edge{From: cases + "::loads", To: api, Kind: graph.EdgeReferences, Confidence: 1})
+	s.graph.AddEdge(&graph.Edge{From: crate + "tests/unrelated.rs::unrelated", To: api, Kind: graph.EdgeReferences, Confidence: 1})
+	s.graph.AddEdge(&graph.Edge{From: crate + "tests/unrelated.rs::guessed", To: api, Kind: graph.EdgeCalls, Origin: graph.OriginASTInferred})
+	manifest, ok := textsafe.ShellQuote(filepath.Join(dir, crate, "Cargo.toml"))
+	require.True(t, ok)
+	base := "cargo test --manifest-path " + manifest + " -p checks --test database -- "
+	commands := []string{base + "--exact records::loads", base + "--exact records::persists", base + "records::generated"}
+	var got struct {
+		Targets   []testTarget `json:"test_targets"`
+		Commands  []string     `json:"run_commands"`
+		Uncovered []string     `json:"uncovered"`
+	}
+	out := testTargetsText(t, s, map[string]any{"ids": api + "," + helper + "," + unused, "format": "json"})
+	require.NoError(t, json.Unmarshal([]byte(out), &got))
+	require.Equal(t, []testTarget{{File: cases, Functions: []string{"generated", "loads", "persists"}}}, got.Targets)
+	require.Equal(t, commands, got.Commands)
+	require.Equal(t, []string{unused}, got.Uncovered)
+	direct := s.testTargetsFor(t.Context(), []string{api}, 1)
+	require.Equal(t, []string{commands[1]}, direct.runCommands)
+	require.Empty(t, direct.uncovered)
+
+	req := mcp.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"symbols": api, "format": "json"}
+	res, err := s.handleChangeContract(t.Context(), req)
+	require.NoError(t, err)
+	var contract changeEnvelope
+	require.NoError(t, json.Unmarshal([]byte(readText(t, res)), &contract))
+	require.Equal(t, []any{cases}, contract.Blast["test_files"])
+	require.Equal(t, strings.Join(commands, " && "), contract.VerificationCommand)
+	require.Empty(t, contract.InferredCandidates)
+}
+
+func TestRustCargoTestSelectors(t *testing.T) {
+	const seed = "src/lib.rs::prepare"
+	s, dir := rustCargoFixture(t, map[string]string{
+		"Cargo.toml":           "[package]\nname='planner'\n",
+		"src/lib.rs":           "pub fn prepare() {}\n#[cfg(test)] mod checks;",
+		"src/checks.rs":        "mod nested { #[test] fn loads() { crate::prepare(); } }",
+		"tests/smoke.rs":       "#[test] fn checks() { planner::prepare(); }",
+		"tests/batch/main.rs":  "mod cases;",
+		"tests/batch/cases.rs": "#[test] fn loads() { planner::prepare(); }",
+	})
+	for _, from := range []string{"src/checks.rs::loads", "tests/smoke.rs::checks", "tests/batch/cases.rs::loads"} {
+		s.graph.AddEdge(&graph.Edge{From: from, To: seed, Kind: graph.EdgeCalls, Confidence: 1})
+	}
+	manifest, ok := textsafe.ShellQuote(filepath.Join(dir, "Cargo.toml"))
+	require.True(t, ok)
+	base := "cargo test --manifest-path " + manifest + " -p planner "
+	got := s.testTargetsFor(t.Context(), []string{seed}, 1)
+	require.Equal(t, []string{
+		base + "--lib -- --exact checks::nested::loads",
+		base + "--test batch -- --exact cases::loads",
+		base + "--test smoke -- --exact checks",
+	}, got.runCommands)
 }
 
 func TestRustInferenceScreensOnlyStructuralRunMethods(t *testing.T) {
