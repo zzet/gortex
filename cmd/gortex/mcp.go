@@ -70,10 +70,10 @@ func init() {
 	mcpCmd.Flags().IntVar(&mcpPort, "port", 8765, "port for HTTP server API when --server is set")
 	mcpCmd.Flags().BoolVar(&mcpWatch, "watch", false, "keep graph in sync with filesystem changes")
 	mcpCmd.Flags().IntVar(&mcpDebounce, "debounce", 150, "debounce delay in ms")
-	mcpCmd.Flags().BoolVar(&mcpServerAPI, "server", false, "start HTTP server API alongside MCP stdio")
-	mcpCmd.Flags().StringVar(&mcpBind, "bind", "127.0.0.1", "bind address for --server; requires --auth-token when not localhost")
-	mcpCmd.Flags().StringVar(&mcpAuthToken, "auth-token", "", "bearer token for --server's /v1/* requests; prefer $GORTEX_SERVER_TOKEN, since a flag value is visible to other local users in the process list")
-	mcpCmd.Flags().StringSliceVar(&mcpAllowedHosts, "http-allowed-host", nil, "extra Host name the token-less --server listener answers to (localhost, 127.0.0.1 and [::1] always work); repeatable")
+	mcpCmd.Flags().BoolVar(&mcpServerAPI, "server", false, "start authenticated HTTP server API alongside MCP stdio; requires --auth-token or $GORTEX_SERVER_TOKEN")
+	mcpCmd.Flags().StringVar(&mcpBind, "bind", "127.0.0.1", "bind address for --server")
+	mcpCmd.Flags().StringVar(&mcpAuthToken, "auth-token", "", "bearer token required for --server API requests, including on loopback; prefer $GORTEX_SERVER_TOKEN to keep the token out of the process list")
+	mcpCmd.Flags().StringSliceVar(&mcpAllowedHosts, "http-allowed-host", nil, "legacy Host allowlist flag; --server still requires a bearer token")
 	mcpCmd.Flags().StringVar(&mcpCORSOrigin, "cors-origin", "", "trusted web origin allowed to call the server API (default: refuse browser origins; '*' does not grant browser access)")
 	mcpCmd.Flags().StringSliceVar(&mcpTrack, "track", nil, "additional repository paths to track")
 	mcpCmd.Flags().StringVar(&mcpProject, "project", "", "active project name")
@@ -628,10 +628,7 @@ func serveEmbeddedMCP(cmd *cobra.Command, logger *zap.Logger, start embeddedMCPS
 			authToken = os.Getenv("GORTEX_SERVER_TOKEN")
 		}
 		if authToken == "" {
-			if !isLocalhostBind(mcpBind) {
-				return fmt.Errorf("--bind %q requires --auth-token (or $GORTEX_SERVER_TOKEN); refusing to expose unauthenticated server on external interface", mcpBind)
-			}
-			fmt.Fprintln(os.Stderr, "[gortex] server: unauthenticated mode; localhost only")
+			return fmt.Errorf("--server requires --auth-token (or $GORTEX_SERVER_TOKEN)")
 		}
 
 		serverHandler := server.NewHandler(srv.MCPServer(), g, version, logger)
