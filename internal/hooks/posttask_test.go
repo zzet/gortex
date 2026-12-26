@@ -162,6 +162,92 @@ func TestRunPostTask_PendingWithoutResult_StaysSilent(t *testing.T) {
 	}
 }
 
+// TestRunPostTask_LaggingRelations_StaysSilent covers the second path in #2766:
+// detect_changes answers within the budget, but with lagging relations
+// (graph_freshness / graph_status pending, or files_pending). Because no symbol
+// diagnostics run over lagging relations, Stop must stay silent instead of
+// emitting a "relations: pending" advisory that can start another turn over
+// nothing. PostToolUse still keeps its freshness label, and a ready change set
+// with findings is still briefed on Stop.
+func TestRunPostTask_LaggingRelations_StaysSilent(t *testing.T) {
+	withSessionDir(t)
+	root := t.TempDir()
+	saveSessionState("writer", sessionState{WrittenPaths: []string{filepath.Join(root, "a.go")}})
+
+	cases := map[string]map[string]any{
+		"primary_pending": {
+			"changed_files":      []string{"a.go"},
+			"changed_symbols":    []map[string]string{{"id": "a.go::A", "name": "A", "kind": "function"}},
+			"risk":               "LOW",
+			"complete":           false,
+			"graph_freshness":    "pending",
+			"pending_file_count": 1,
+			"repo_root":          root,
+		},
+		"worktree_pending": {
+			"changed_files":   []string{"a.go"},
+			"changed_symbols": []any{},
+			"risk":            "UNKNOWN",
+			"complete":        false,
+			"graph_status":    "pending",
+			"repo_root":       root,
+		},
+		"files_pending": {
+			"changed_files":   []string{},
+			"changed_symbols": []any{},
+			"risk":            "UNKNOWN",
+			"complete":        false,
+			"graph_status":    "pending",
+			"files_pending":   true,
+			"repo_root":       root,
+		},
+	}
+
+	for name, payload := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := newRecordingFakeServer(map[string]string{
+				"detect_changes":   string(mustJSON(t, payload)),
+				"get_test_targets": "a_test.go TestA\n",
+			})
+			defer srv.Close()
+			port := portFromURL(t, srv.URL)
+
+			for _, session := range []string{"", "writer"} {
+				before := srv.callCount("detect_changes")
+				data := mustJSON(t, map[string]any{"hook_event_name": "Stop", "stop_hook_active": false, "session_id": session, "cwd": root})
+				out := captureStdout(t, func() { runPostTask(data, port) })
+				if srv.callCount("detect_changes") != before+1 {
+					t.Fatalf("session %q: expected 1 detect_changes call", session)
+				}
+				if n := srv.callCount("get_test_targets"); n != 0 {
+					t.Errorf("session %q: diagnostics ran over lagging relations (%d get_test_targets calls)", session, n)
+				}
+				if out != "" {
+					t.Errorf("session %q: Stop emitted a lagging advisory with no finding:\n%s", session, out)
+				}
+			}
+
+			// PostToolUse keeps its freshness label on the same lagging answer.
+			postTool := buildMutationBriefing(port, sessionScope{SessionID: "writer", CWD: root})
+			if !strings.Contains(postTool, "relations: pending") {
+				t.Errorf("PostToolUse dropped its freshness label:\n%q", postTool)
+			}
+		})
+	}
+
+	// Once relations are ready, Stop still reports findings.
+	ready := newFakeServer(map[string]string{
+		"detect_changes":   `{"changed_files":["a.go"],"changed_symbols":[{"id":"a.go::A","name":"A","kind":"function"}],"risk":"LOW","summary":"1"}`,
+		"get_test_targets": "a_test.go TestA\n",
+	})
+	defer ready.Close()
+	data := []byte(`{"hook_event_name":"Stop","stop_hook_active":false}`)
+	out := captureStdout(t, func() { runPostTask(data, portFromURL(t, ready.URL)) })
+	if !strings.Contains(out, "Diagnostics") || !strings.Contains(out, "a_test.go") {
+		t.Errorf("ready change set was not briefed on Stop:\n%q", out)
+	}
+}
+
 // dropConnection takes the connection out of the server's hands and closes it
 // after delay without writing a response, so the client's request fails at the
 // transport level — like a refused dial, only at a time the test chooses.
@@ -478,8 +564,8 @@ func TestRunPostTask_DeadCodeFiltersToChanged(t *testing.T) {
 }
 
 // While the graph is still publishing edits, detect_changes answers with a
-// labelled partial. Both briefings must say so and name the changed files
-// rather than render diagnostics over lagging relations or fall silent.
+// labelled partial. PostToolUse prints the lagging label and changed files,
+// while Stop stays silent because no symbol diagnostics run (#2766).
 func TestPostTaskBriefingPrintsPendingRelations(t *testing.T) {
 	for name, detect := range map[string]string{
 		"primary": `{"changed_files":["a.go","b.go"],"changed_symbols":[{"id":"a.go::A","name":"A","kind":"function"}],
@@ -497,7 +583,11 @@ func TestPostTaskBriefingPrintsPendingRelations(t *testing.T) {
 				if name == "worktree" {
 					want = "relations: pending (1 files)"
 				}
-				if !strings.Contains(briefing, want) || !strings.Contains(briefing, "`a.go`") {
+				if event == "Stop" {
+					if briefing != "" {
+						t.Errorf("Stop briefing emitted lagging advisory with no finding:\n%s", briefing)
+					}
+				} else if !strings.Contains(briefing, want) || !strings.Contains(briefing, "`a.go`") {
 					t.Errorf("briefing missing %q and the changed files:\n%s", want, briefing)
 				}
 				if n := srv.callCount("get_test_targets"); n != 0 {
@@ -613,8 +703,9 @@ func TestPostTaskBriefingBoundedWhenDetectStalls(t *testing.T) {
 }
 
 // A detect_changes that answers at its deadline before git listed the files
-// (files_pending) names the tree it diffs. Only a session with a write inside
-// that tree is told; one whose writes all lie outside it is not (#1655).
+// (files_pending) names the tree it diffs. Stop stays silent on lagging
+// relations (#2766); on PostToolUse, only a session with a write inside that
+// tree is told, and one whose writes all lie outside it is not (#1655).
 func TestPostTaskBriefingAttributesFilesPendingAnswer(t *testing.T) {
 	t.Setenv(hookSessionDirEnvVar, t.TempDir())
 	root := t.TempDir()
@@ -636,10 +727,11 @@ func TestPostTaskBriefingAttributesFilesPendingAnswer(t *testing.T) {
 				if calls := srv.argsFor("detect_changes"); len(calls) != 1 || calls[0]["answer_deadline"] == nil {
 					t.Fatalf("detect_changes not asked to answer by a deadline: %v", calls)
 				}
+				shouldReport := event == "PostToolUse" && report
 				switch {
-				case !report && briefing != "":
-					t.Errorf("briefing warned a session whose writes lie outside the diffed tree:\n%q", briefing)
-				case report && (!strings.Contains(briefing, "before listing the changed files") || !strings.Contains(briefing, "`a.go`")):
+				case !shouldReport && briefing != "":
+					t.Errorf("briefing unexpectedly reported for %s/%s:\n%q", event, session, briefing)
+				case shouldReport && (!strings.Contains(briefing, "before listing the changed files") || !strings.Contains(briefing, "`a.go`")):
 					t.Errorf("briefing did not report the write inside the diffed tree:\n%q", briefing)
 				}
 			})

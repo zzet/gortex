@@ -42,7 +42,8 @@ type PostTaskInput struct {
 //
 // Degrades silently when: the bridge is unreachable, detect_changes gave no
 // result (not answered within its budget, or refused late by a busy daemon),
-// there are no changes, the session was already given the same report,
+// detect_changes answered with lagging relations (#2766), there are no
+// changes, the session was already given the same report,
 // GORTEX_HOOK_STOP_DIAGNOSTICS=off, or stop_hook_active is true. A host can
 // answer additionalContext on Stop with another turn (#2766), so whatever is
 // emitted here must carry something to act on.
@@ -249,11 +250,11 @@ func (c *changeSet) relationsLine() string {
 // symbol-level diagnostics left to a turn that can trust them. A stalled
 // detect_changes (nil changes) is reported the same way instead of as
 // silence, except to a session that recorded no writes: it has no change set
-// to warn about. Only the PostToolUse briefing passes nil changes: the Stop
-// briefing returns before here when detect_changes gave no result, since a
-// host that answers its additionalContext with another turn would begin it
-// with nothing to act on (#2766). lagging is false when the change set is
-// complete.
+// to warn about. Only the PostToolUse briefing emits this report: the Stop
+// briefing stays silent both when detect_changes gave no result and when its
+// answer reports lagging relations, since a host that answers its
+// additionalContext with another turn would begin it with nothing to act on
+// (#2766). lagging is false when the change set is complete.
 func laggingChangesBriefing(heading string, scope sessionScope, changes *changeSet, includeHunks bool) (stopReport, bool) {
 	line := fmt.Sprintf("relations: pending (detect_changes did not answer within %v)", detectChangesBudget)
 	why := ""
@@ -447,12 +448,14 @@ const riskNote = " (from caller fan-in, not a finding)"
 
 // buildPostTaskReport runs diagnostics on the changes this session made and
 // returns them as a compact markdown report. The report is empty when there's
-// nothing to report, and whenever detect_changes returned no change set: an
+// nothing to report, whenever detect_changes returned no change set (an
 // unreachable bridge, a daemon that did not answer within detectChangesBudget,
-// or one that refused the call once its wait_deadline had passed. Such a
-// pending advisory carries nothing to act on, and a Stop host that answers
-// additionalContext with another turn would begin it over nothing (#2766).
-// A change set that does arrive with lagging relations is still briefed.
+// or one that refused the call once its wait_deadline had passed), and whenever
+// the returned change set has lagging relations (no symbol-level diagnostics
+// to act on). Such a pending or lagging advisory carries nothing to act on,
+// and a Stop host that answers additionalContext with another turn would begin
+// it over nothing (#2766). PostToolUse still emits the lagging freshness label
+// via laggingChangesBriefing.
 //
 // detect_changes answers about the whole working tree, so on a shared checkout
 // it also carries a sibling session's in-flight edits. attributeChanges splits
@@ -468,8 +471,8 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 	if changes == nil {
 		return stopReport{}
 	}
-	if briefing, lagging := laggingChangesBriefing("## Gortex Working-Tree Diagnostics", scope, changes, true); lagging {
-		return briefing
+	if _, lagging := laggingChangesBriefing("## Gortex Working-Tree Diagnostics", scope, changes, false); lagging {
+		return stopReport{}
 	}
 
 	if len(changes.ChangedSymbols) == 0 && len(changes.ChangedFiles) == 0 {
