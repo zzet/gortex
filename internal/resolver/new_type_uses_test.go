@@ -93,7 +93,7 @@ func TestRefusedPassLinksUsesOfNewDeclarations(t *testing.T) {
 			r := New(g)
 			r.SetLogger(logs)
 			r.SetPriorDeclarations(prior)
-			stats := r.ResolveFilesAndIncoming(saved)
+			stats := r.ResolveFilesAndIncomingBounded(saved)
 			require.Equal(t, tc.name != "below the limit", stats.IncomingAdmissionRefused)
 			got := map[string]int{}
 			for name := range tc.uses {

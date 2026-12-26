@@ -144,7 +144,9 @@ import (
 // repository when its own imports show the module path, not to an external package.
 // A Go or C# call whose method is away for a while is not linked to the only other
 // method of the name, and a Rust call on a value never binds to a function.
-const ResolutionSemanticsVersion = 36
+// A save binds the callers waiting on a name that more references wait on than one
+// admission takes; a layer built before that has them unresolved.
+const ResolutionSemanticsVersion = 37
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

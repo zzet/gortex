@@ -230,6 +230,10 @@ func RestoreRestubProvenance(e *Edge) bool {
 	return restored
 }
 
+// RestubStashMetaKey is the Meta key that every edge with a restub stash has, for
+// a store that finds those edges without decoding the others.
+const RestubStashMetaKey = metaRestubPrevTo
+
 // FollowLastTarget gives e the provenance that its last link had when the resolver knows
 // that e.To is that same declaration, wherever it is now, and drops the memory. A
 // language server has confirmed the old place only.

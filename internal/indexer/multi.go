@@ -169,6 +169,9 @@ type MultiIndexer struct {
 	backlogGrowthEvents       atomic.Uint64
 	backlogDrainEvents        atomic.Uint64
 	beforeMasterResolveLock   func()
+	// incomingBacklog has the parked references that the short-lived resolvers
+	// left to a later pass.
+	incomingBacklog resolver.IncomingBacklog
 
 	// pendingRepositoryUntracks is guarded by mu. Entries are installed before
 	// a live repo is hidden and removed only after payload, vector, config, and
@@ -480,6 +483,7 @@ func (mi *MultiIndexer) newPerRepoIndexerGuardedWithMode(
 		if mi.logger != nil && mi.logger.Core().Enabled(zap.DebugLevel) {
 			idx.SetResolverLogger(mi.logger)
 		}
+		idx.resolver.SetIncomingBacklog(&mi.incomingBacklog)
 		idx.resolver.SetRetryStateBridge(
 			mi.takePendingMasterRetry,
 			mi.savePendingMasterRetry,
@@ -1264,6 +1268,7 @@ func (mi *MultiIndexer) clearPendingRetryForRepo(repoPrefix string) {
 	mi.refreshHasPendingCrossRepoLocked()
 	mi.retryClearEpoch.Store(newEpoch)
 	mi.pendingResolveRetryMu.Unlock()
+	mi.incomingBacklog.Drop(repoPrefix)
 }
 
 // PendingRetryBacklogStats snapshots the retained refused-write retry backlog
@@ -2071,6 +2076,7 @@ func (mi *MultiIndexer) newMasterResolver(useLSP bool) *resolver.Resolver {
 		return nil
 	}
 	master := resolver.New(mi.graph)
+	master.SetIncomingBacklog(&mi.incomingBacklog)
 	master.SetSinglePass(true)
 	master.SetLogger(mi.logger)
 	// The master resolve is the only pass with whole-graph evidence, so it is
@@ -2209,8 +2215,26 @@ func (mi *MultiIndexer) runMasterResolveFilesForRepoObservedWithTimeout(repoPref
 		master.SetRetryBridgeRepoPrefix(repoPrefix)
 	}
 	master.InheritIncrementalEvidence(evidence)
+	return mi.runMasterFilePass(master, files, useLSP, maxWait, func() *resolver.ResolveStats {
+		return master.ResolveFilesAndIncomingObservedWithTimeout(files, observe, maxWait)
+	})
+}
+
+// runMasterResolveFilesBounded reports a refused incoming leg instead of
+// resolving it in pages, for the start, which then runs the whole-graph pass.
+func (mi *MultiIndexer) runMasterResolveFilesBounded(files []string, useLSP bool) *resolver.ResolveStats {
+	master := mi.newMasterResolver(useLSP)
+	if len(files) == 0 || master == nil {
+		return nil
+	}
+	return mi.runMasterFilePass(master, files, useLSP, 0, func() *resolver.ResolveStats {
+		return master.ResolveFilesAndIncomingBounded(files)
+	})
+}
+
+func (mi *MultiIndexer) runMasterFilePass(master *resolver.Resolver, files []string, useLSP bool, maxWait time.Duration, resolve func() *resolver.ResolveStats) *resolver.ResolveStats {
 	mt := time.Now()
-	stats := master.ResolveFilesAndIncomingObservedWithTimeout(files, observe, maxWait)
+	stats := resolve()
 	mi.logger.Info("DEFERRED-TIMING master.ResolveFilesAndIncoming",
 		zap.Duration("elapsed", time.Since(mt)),
 		zap.Bool("lsp_enabled", useLSP && mi.resolverLSPHelper != nil),
@@ -2432,7 +2456,7 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 		}
 		incomingRefused = admission.Refused
 		if !incomingRefused {
-			if stats := mi.runMasterResolveFiles(files, true); stats != nil {
+			if stats := mi.runMasterResolveFilesBounded(files, true); stats != nil {
 				incomingRefused = stats.IncomingAdmissionRefused
 				// Kept if a later step fails: the pass that repeats this one
 				// finds these calls bound already.

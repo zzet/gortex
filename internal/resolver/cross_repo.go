@@ -222,6 +222,11 @@ type CrossRepoResolver struct {
 	hasPendingBridgeRepo func(string) bool
 	knownBridgePrefixes  func() []string
 	passReindexMaxWait   time.Duration
+	// incomingBacklog has the parked references that passes left to a later one.
+	// mutationRepo and incomingEvidence are set by SetMutation.
+	incomingBacklog  *IncomingBacklog
+	mutationRepo     string
+	incomingEvidence *IncomingEvidence
 	// chunkYieldHook is a deterministic inter-chunk interleave seam used by
 	// resolver tests. Nil in production.
 	chunkYieldHook func()
@@ -602,7 +607,7 @@ func (cr *CrossRepoResolver) TakeRetargetedTestCallFiles() []string {
 
 // NewCrossRepo creates a CrossRepoResolver for the given graph.
 func NewCrossRepo(g graph.Store) *CrossRepoResolver {
-	return &CrossRepoResolver{graph: g, mu: g.ResolveMutex(), logger: zap.NewNop()}
+	return &CrossRepoResolver{graph: g, mu: g.ResolveMutex(), logger: zap.NewNop(), incomingBacklog: NewIncomingBacklog()}
 }
 
 // SetLogger attaches a logger so ResolveAll emits pass progress (the
@@ -796,6 +801,12 @@ func (cr *CrossRepoResolver) ResolveAllContext(ctx context.Context) (retStats *C
 	}
 	cr.mu.Lock()
 	defer cr.mu.Unlock()
+	restore := cr.incomingBacklog.settle(true, nil)
+	defer func() {
+		if retErr != nil || retStats == nil || retStats.WriteRefused {
+			restore()
+		}
+	}()
 	bridge := cr.beginRetryBridgeLocked(RetryTakeOpts{AllRepos: true}, func() bool {
 		return (retStats != nil && retStats.WriteRefused) || errors.Is(retErr, ErrReindexWriteRefused)
 	})

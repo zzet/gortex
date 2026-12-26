@@ -795,7 +795,7 @@ func (idx *Indexer) settleCatchupRecord() {
 	idx.catchup.recordMu.Lock()
 	defer idx.catchup.recordMu.Unlock()
 	idx.catchup.owed = false
-	if !idx.catchup.recorded || idx.hasPendingResolutionRetry() || idx.deferResolve.Load() || idx.deferGlobalPasses.Load() {
+	if !idx.catchup.recorded || idx.owesResolution() || idx.deferResolve.Load() || idx.deferGlobalPasses.Load() {
 		return
 	}
 	idx.catchup.recorded = false

@@ -916,7 +916,8 @@ func (idx *Indexer) reresolveAffectedBy(changedPath string, snap *affectedBySnap
 	}
 	files, truncation := boundAffectedByFiles(files, idx.affectedByMaxFiles())
 	idx.reportAffectedByTruncation(changedPath, truncation)
-	stats := idx.resolver.ResolveFilesAndIncoming(files)
+	// These files did not change, so nothing waits on them for this mutation.
+	stats := idx.resolver.ResolveFilesAndIncomingBounded(files)
 	resolver.SynthesizeExternalCallsForFiles(idx.graph, idx.externalCallSynthesisEnabled(), files)
 	idx.persistRefFactsForFiles(files)
 	return stats.DroppedFiles

@@ -61,7 +61,7 @@ func TestRefusedPassLinksParkedRustCalls(t *testing.T) {
 			logs, observed := observedResolverLogger()
 			r := New(g)
 			r.SetLogger(logs)
-			stats := r.ResolveFilesAndIncoming([]string{file})
+			stats := r.ResolveFilesAndIncomingBounded([]string{file})
 			require.Equal(t, tc.refused, stats.IncomingAdmissionRefused)
 			require.Equal(t, tc.refused, observed.FilterMessage("resolver: incoming stub admission refused").Len() > 0)
 			over := observed.FilterMessage("resolver: parked references are over the limit too").All()
@@ -122,7 +122,7 @@ func TestRefusedPassLinksReferencesWhoseTargetIsBack(t *testing.T) {
 			{ID: calls + "::run", Kind: graph.KindMethod, Name: "run", FilePath: calls, Language: "ruby", RepoPrefix: "app"},
 			method("width", "def width"), method("height", "def height(unit)"),
 		}, edges)
-		require.True(t, New(g).ResolveFilesAndIncoming([]string{file}).IncomingAdmissionRefused)
+		require.True(t, New(g).ResolveFilesAndIncomingBounded([]string{file}).IncomingAdmissionRefused)
 		back := g.GetInEdges(file + "::Area.width")
 		require.Len(t, back, 1)
 		require.Equal(t, 1, back[0].Line)

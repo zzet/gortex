@@ -172,12 +172,12 @@ func TestGuardRevertPersistsAnEmptyOrigin(t *testing.T) {
 func TestDeclarationSurfaceIgnoresBodyDerivedMetadata(t *testing.T) {
 	whole := &graph.Node{ID: "pkg/a.go::Load", Kind: graph.KindFunction, Name: "Load", FilePath: "pkg/a.go",
 		Language: "go", Meta: map[string]any{
-			"signature": "func Load(path string) error", "clone_sig": "BGw/AN/Rp", "cognitive": 6,
+			"signature": "func Load(path string) error", "clone_sig": "BGw/AN/Rp", "clone_body": "t1", "cognitive": 6,
 			"loop_depth": 1, "max_access_depth": 4, "alloc_in_loop": true, "linear_scan_in_loop": true,
 			"recursion_in_loop": true, "body_hash": "h1", "snippet": "return nil",
 		}}
 	fresh := *whole
-	fresh.Meta = map[string]any{"signature": "func Load(path string) error", "cognitive": 7, "max_access_depth": 5}
+	fresh.Meta = map[string]any{"signature": "func Load(path string) error", "clone_body": "t2", "cognitive": 7, "max_access_depth": 5}
 	assert.Equal(t, DeclarationSurfaceOf([]*graph.Node{whole}), DeclarationSurfaceOf([]*graph.Node{&fresh}))
 
 	changed := fresh
