@@ -131,30 +131,62 @@ func patchEditedSpans(h *analysis.UnifiedHunk, visit func(analysis.MatchSpan, bo
 	}
 }
 
-func (s *Server) mapPatchSymbols(ctx context.Context, capture patchCapture, stream *patchStream, ids []string) error {
+// Resolve exact IDs once on the selected reader. A nil path set requests
+// annotation of every file. Otherwise only these repo-relative paths can
+// contribute a match, even if an unrelated file has no source proof.
+type patchSymbolScope struct {
+	reader graph.Reader
+	paths  map[string]bool
+	reason string
+}
+
+func (scope patchSymbolScope) contains(path string) bool {
+	return scope.paths == nil || scope.paths[path]
+}
+
+func (s *Server) resolvePatchSymbols(ctx context.Context, prefix string, ids []string) patchSymbolScope {
+	view := requestViewFromContext(ctx)
+	if view != nil && (view.sourceGraphPending || view.checkoutRouteBuilding || view.checkoutRouteBehind || view.routeless || view.rider != nil && !view.rider.Exact) {
+		return patchSymbolScope{reason: "pending"}
+	}
+	reader := s.readerFor(ctx)
+	if reader == nil {
+		return patchSymbolScope{reason: "missing_graph"}
+	}
+	if len(ids) == 0 {
+		return patchSymbolScope{reader: reader}
+	}
+	paths := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return patchSymbolScope{}
+		}
+		n := reader.GetNode(id)
+		if n == nil || n.ID != id || n.Kind == graph.KindFile || n.RepoPrefix != prefix || n.StartLine <= 0 || n.EndLine < n.StartLine {
+			return patchSymbolScope{reason: "unknown_symbol"}
+		}
+		// Only graph keys carry a prefix. A diff path beginning with the
+		// repository name is still a path inside that repository.
+		rel := analysis.RepoRelPath(prefix, n.FilePath, analysis.GraphKeyedPath)
+		if rel == "" || analysis.GraphKey(prefix, rel, analysis.RepoRelativePath) != n.FilePath {
+			return patchSymbolScope{reason: "unknown_symbol"}
+		}
+		paths[rel] = true
+	}
+	return patchSymbolScope{reader: reader, paths: paths}
+}
+
+func (s *Server) mapPatchSymbols(ctx context.Context, capture patchCapture, stream *patchStream, symbols patchSymbolScope) error {
 	coverage := &stream.graph
 	coverage.Status, coverage.Complete = "complete", new(true)
 	if stream.unavailable != 0 {
 		coverage.incomplete("unavailable_file")
 	}
-	view := requestViewFromContext(ctx)
-	if view != nil && (view.sourceGraphPending || view.checkoutRouteBuilding || view.checkoutRouteBehind || view.routeless || view.rider != nil && !view.rider.Exact) {
-		coverage.incomplete("pending")
+	if symbols.reason != "" {
+		coverage.incomplete(symbols.reason)
 		return nil
 	}
-	reader := s.readerFor(ctx)
-	if reader == nil {
-		coverage.incomplete("missing_graph")
-		return nil
-	}
-	for _, id := range ids {
-		n := reader.GetNode(id)
-		if n == nil || n.ID != id || n.Kind == graph.KindFile || n.RepoPrefix != capture.prefix || n.StartLine <= 0 || n.EndLine < n.StartLine {
-			coverage.incomplete("unknown_symbol")
-			return nil
-		}
-	}
-
+	reader := symbols.reader
 	// Gather just the sides touched by the filtered hunks, before doing any
 	// file reads. No file-change join: a rename is not a hit on every symbol.
 	var sides []patchSide
@@ -167,7 +199,9 @@ func (s *Server) mapPatchSymbols(ctx context.Context, capture patchCapture, stre
 			side := patchSide{item.file, old}
 			if !seen[side] {
 				seen[side] = true
-				sides = append(sides, side)
+				if symbols.contains(side.path()) {
+					sides = append(sides, side)
+				}
 			}
 		})
 	}
@@ -175,6 +209,9 @@ func (s *Server) mapPatchSymbols(ctx context.Context, capture patchCapture, stre
 		return nil
 	}
 	verified, proofs := s.verifyPatchSides(ctx, capture, reader, sides, coverage)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var spans []analysis.MatchSpan
 	var items []*patchItem
 	for i := range stream.items {
@@ -196,6 +233,9 @@ func (s *Server) mapPatchSymbols(ctx context.Context, capture patchCapture, stre
 		return err
 	}
 	dropped := s.reverifyFileProofs(ctx, reader, reader, proofs)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for i, span := range spans {
 		if !indexed[span.FilePath] {
 			coverage.incomplete("unindexed")

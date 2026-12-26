@@ -110,7 +110,9 @@ func (s patchStream) page(start, end patchPosition, omitHeader bool) patchPage {
 		}
 		if h := item.hunk; h != nil {
 			row := patchHunk{ID: item.id, Old: patchRange{h.OldStart, h.OldCount}, New: patchRange{h.NewStart, h.NewCount}, Diff: text[from:to], patchFragment: frag}
-			if s.includeSymbols {
+			if s.omitSymbols {
+				page.Graph.incomplete("annotations_omitted")
+			} else if s.includeSymbols {
 				row.Symbols = item.symbols
 				if row.Symbols == nil {
 					row.Symbols = []string{}
@@ -164,6 +166,7 @@ func (s patchStream) render(start patchPosition, budget int, encode func(patchPa
 	// by the page budget even if the remaining patch is many megabytes.
 	remaining := budget + start.offset
 	var ends []int
+	var symbolBytes, annotatedEnds int
 	for i := start.item; i < len(s.items); i++ {
 		remaining -= len(s.items[i].text())
 		if s.items[i].hunk == nil {
@@ -172,15 +175,42 @@ func (s patchStream) render(start patchPosition, budget int, encode func(patchPa
 		if remaining < 0 {
 			break
 		}
+		// Avoid expanding repeated IDs in any encoder once even the raw
+		// text and IDs together would exceed the budget.
+		if s.includeSymbols && symbolBytes <= remaining {
+			for _, id := range s.items[i].symbols {
+				symbolBytes += len(id)
+				if symbolBytes > remaining {
+					break
+				}
+			}
+		}
 		if s.items[i].hunk != nil || i+1 == len(s.items) || s.items[i+1].hunk == nil {
 			ends = append(ends, i+1)
+			if s.includeSymbols && symbolBytes <= remaining {
+				annotatedEnds = len(ends)
+			}
 		}
 	}
 	first := s.items[start.item]
 	repeatTooLarge := first.hunk != nil && len(first.file.RawHeader) > budget
+	// Prefer the largest whole annotated page. Only shed annotations if
+	// the first item itself doesn't fit; keep trying whole text before
+	// fragmenting it. These flags affect this page, not its cursor.
+	whole := func(limit int) ([]byte, error) {
+		body, _, err := fitPatchPrefix(limit, budget, func(n int) ([]byte, error) {
+			return encode(s.page(start, patchPosition{item: ends[n-1]}, false))
+		})
+		return body, err
+	}
+	if !repeatTooLarge && annotatedEnds > 0 {
+		if body, err := whole(annotatedEnds); err != nil || body != nil {
+			return body, err
+		}
+	}
+	s.omitSymbols = s.includeSymbols
 	if !repeatTooLarge {
-		body, _, err := fitPatchPrefix(len(ends), budget, func(n int) ([]byte, error) { return encode(s.page(start, patchPosition{item: ends[n-1]}, false)) })
-		if err != nil || body != nil {
+		if body, err := whole(len(ends)); err != nil || body != nil {
 			return body, err
 		}
 	}

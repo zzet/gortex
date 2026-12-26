@@ -1225,8 +1225,10 @@ occur in several hunks. For the reverse direction, copy IDs from a hunk,
 {"operation":"patch","source":{"base":"main","symbols":["src/cart.go::Total","src/cart.go::Discount"]},"options":{"paths":["src/**"]}}
 ```
 
-This selects the union of matching hunks, intersected with `paths`,
-`exclude_paths` and `hunk_ids`. Resume with the same selectors. A change to
+Supply up to 64 IDs. This selects the union of matching hunks, intersected
+with `paths`, `exclude_paths` and `hunk_ids`. Only file sides that can match
+those IDs need graph evidence. An unrelated unindexed or deleted file does
+not block the selection. Resume with the same selectors. A change to
 which requested IDs match which hunks requires restarting without a cursor;
 annotations alone do not change hunk IDs or invalidate a cursor. Classic
 clients pass `symbols` and `include_symbols` at the top level.
@@ -1237,8 +1239,9 @@ and replacements require an indexed post-image matching the selected
 checkout and Git blob. A deletion-only edit needs the old file's indexed
 content, never the nearby current lines. Old sides and pasted diffs can be
 verified only when the patch supplies the entire relevant image. Missing,
-pending or stale graph data can leave out IDs, and `annotations_omitted`
-means they did not fit alongside the text. An uncertain symbol filter
+pending or stale graph data can leave out IDs. Pages prefer whole hunks
+with their IDs. If even one won't fit, `annotations_omitted` means the page
+prioritized text over the IDs. An uncertain symbol filter
 returns an error with `data.path_only_request`; retry it in the same view.
 
 To investigate a declaration, use its ID as `target.symbol` with

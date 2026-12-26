@@ -10,39 +10,6 @@ import (
 	toon "github.com/toon-format/toon-go"
 )
 
-// A candidate window loses its optional IDs before it loses even one line.
-// This runs inside the pager, so fragments and full pages use the same rule.
-func (page patchPage) encodeWithinBudget(budget int, gcx, asTOON bool) ([]byte, error) {
-	if budget == 0 || page.Graph.Complete == nil {
-		return encodePatch(page, gcx, asTOON)
-	}
-	// One symbol can touch many hunks. Don't expand a very large repeated
-	// ID list in any encoder when even the raw IDs exceed the page budget.
-	remaining := budget
-	hasSymbols := false
-	for _, file := range page.Patch.Files {
-		for _, h := range file.Hunks {
-			hasSymbols = hasSymbols || h.Symbols != nil
-			for _, id := range h.Symbols {
-				remaining -= len(id)
-			}
-		}
-	}
-	if remaining >= 0 {
-		body, err := encodePatch(page, gcx, asTOON)
-		if err != nil || len(body) <= budget || !hasSymbols {
-			return body, err
-		}
-	}
-	for _, file := range page.Patch.Files {
-		for i := range file.Hunks {
-			file.Hunks[i].Symbols = nil
-		}
-	}
-	page.Graph.incomplete("annotations_omitted")
-	return encodePatch(page, gcx, asTOON)
-}
-
 // The pager fits the final encoding, not an estimate of the JSON shape.
 // Generic response trimmers must never move a committed cursor past lost rows.
 func encodePatch(page patchPage, gcx, asTOON bool) ([]byte, error) {

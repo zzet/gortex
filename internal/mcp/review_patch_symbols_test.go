@@ -81,9 +81,12 @@ func TestReviewPatchSymbolsFacade(t *testing.T) {
 		require.Equal(t, body, hunks[i].Diff)
 	}
 
+	// Explicit selectors do not need a path workaround for the unindexed neighbor.
+	delete(options, "exclude_paths")
 	source["symbols"] = []string{c, fn, a, fn}
 	union := call(4)
 	require.Equal(t, all.ChangesetID, union.ChangesetID)
+	require.True(t, *union.Graph.Complete)
 	require.Equal(t, 2, union.Patch.TotalHunks)
 	require.Equal(t, hunks[:2], union.Patch.Files[0].Hunks)
 	options["hunk_ids"] = []string{hunks[1].ID, hunks[2].ID}
@@ -99,6 +102,7 @@ func TestReviewPatchSymbolsFacade(t *testing.T) {
 	require.True(t, *empty.Graph.Complete)
 	require.Zero(t, empty.Patch.TotalFiles, "a context-only neighbor is not an edit")
 
+	options["exclude_paths"] = []string{"skip.rs"}
 	source["symbols"] = []string{"apply"} // No name search, not even a unique name.
 	refused := guardE2ECall(t, srv, ctx, 7, "review", args)
 	require.True(t, refused.IsError)
@@ -150,7 +154,7 @@ func TestReviewPatchSymbolsGraphCoverage(t *testing.T) {
 	check(ctx, srv, diff, "unindexed", true)
 	seedTestFileMeta(t, g, "", "x.go", "new\n")
 	check(withRequestView(ctx, &requestView{sourceGraphPending: true}), srv, diff, "pending", true)
-	check(ctx, srv, diff+"--- a/bad\n+++ b/bad\n@@ -1 +1 @@\n-lost\n", "unavailable_file", false)
+	check(ctx, srv, diff+"--- a/x.go\n+++ b/x.go\n@@ -1 +1 @@\n-lost\n", "unavailable_file", false)
 	// A pasted index header is not evidence that this hunk matches the indexed coordinates.
 	fake := "diff --git a/x.go b/x.go\nindex " + gitBlobSHA([]byte("old\n")) + ".." + gitBlobSHA([]byte("prefix\nnew\n")) + " 100644\n"
 	seedTestFileMeta(t, g, "", "x.go", "prefix\nnew\n")
@@ -176,6 +180,16 @@ func TestReviewPatchSymbolsGitProof(t *testing.T) {
 	require.Equal(t, plain.Patch.Files[0].Hunks[0].ID, hunk.ID)
 	require.Contains(t, hunk.Symbols, "a.go::Value")
 	require.Contains(t, hunk.Diff, "-func Value() int { return 1 }\n+func Value() int { return 2 }\n")
+	// Another staged file outside the graph should not block an exact ID.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.sum"), []byte("dependency\n"), 0o644))
+	runGitT(t, dir, "add", "go.sum")
+	args["symbols"] = []string{"a.go::Value"}
+	selected := decodeSymbolPatch(t, callSymbolPatch(t, ctx, srv, args))
+	require.True(t, *selected.Graph.Complete)
+	require.True(t, selected.Patch.Complete)
+	require.Equal(t, 1, selected.Patch.TotalFiles)
+	require.Equal(t, hunk.Diff, selected.Patch.Files[0].Hunks[0].Diff)
+	delete(args, "symbols")
 	// Disk and the graph can both be ahead of an unchanged staged patch.
 	later := strings.Replace(current, "return 2", "return 3", 1)
 	require.NoError(t, os.WriteFile(file, []byte(later), 0o644))
@@ -233,6 +247,126 @@ func TestReviewPatchSymbolsEditSides(t *testing.T) {
 	require.Equal(t, []string{newID}, page.Patch.Files[0].Hunks[0].Symbols)
 }
 
+func TestReviewPatchSymbolsRelevantFiles(t *testing.T) {
+	const target = "--- a/x.go\n+++ b/x.go\n@@ -1 +1 @@\n-old\n+new\n"
+	const deletion = "--- a/y.go\n+++ b/y.go\n@@ -1,2 +1 @@\n-removed\n kept\n"
+	const unavailable = "--- a/bad\n+++ b/bad\n@@ -1 +1 @@\n-lost\n"
+	g := graph.New()
+	srv := &Server{graph: g}
+	id := patchSymbolNode(g, "x.go", "X", 1, 1)
+	other := patchSymbolNode(g, "y.go", "Y", 1, 1)
+	seedTestFileMeta(t, g, "", "x.go", "new\n")
+	seedTestFileMeta(t, g, "", "y.go", "kept\n")
+	args := map[string]any{"format": "json", "include_symbols": true, "diff": deletion + target + unavailable}
+	ctx := t.Context()
+	all := decodeSymbolPatch(t, callSymbolPatch(t, ctx, srv, args))
+	require.False(t, all.Patch.Complete)
+	require.Contains(t, all.Graph.Reasons, "unverified_old")
+	require.Contains(t, all.Graph.Reasons, "unavailable_file")
+	args["symbols"] = []string{id}
+	selected := decodeSymbolPatch(t, callSymbolPatch(t, ctx, srv, args))
+	require.True(t, *selected.Graph.Complete)
+	require.True(t, selected.Patch.Complete)
+	require.Zero(t, selected.Patch.UnavailableFiles)
+	require.Equal(t, all.Patch.Files[1:2], selected.Patch.Files)
+
+	args["symbols"] = []string{id, other}
+	failure := callSymbolPatch(t, ctx, srv, args)
+	require.True(t, failure.IsError)
+	require.Contains(t, toolText(failure), "unverified_old")
+	args["hunk_ids"] = []string{selected.Patch.Files[0].Hunks[0].ID}
+	filtered := decodeSymbolPatch(t, callSymbolPatch(t, ctx, srv, args))
+	require.Equal(t, selected.Patch, filtered.Patch)
+	delete(args, "hunk_ids")
+
+	// The admission limit must apply after checking file relevance.
+	var many strings.Builder
+	for i := 0; i <= maxVerifiedDiffFiles; i++ {
+		fmt.Fprintf(&many, "--- a/%d.go\n+++ b/%d.go\n@@ -1 +1 @@\n-old\n+other\n", i, i)
+	}
+	args["diff"] = many.String() + target
+	args["symbols"] = []string{id}
+	last := decodeSymbolPatch(t, callSymbolPatch(t, ctx, srv, args))
+	require.True(t, *last.Graph.Complete)
+	require.Equal(t, 1, last.Patch.TotalFiles)
+	require.Equal(t, maxVerifiedDiffFiles+1, last.Patch.Files[0].FileIndex)
+	require.Equal(t, []string{id}, last.Patch.Files[0].Hunks[0].Symbols)
+}
+
+func TestReviewPatchSymbolsPrefixedRename(t *testing.T) {
+	const shadow = "--- a/new.go\n+++ b/new.go\n@@ -1 +1 @@\n-other\n+unindexed\n"
+	const rename = "diff --git a/old.go b/team/new.go\nsimilarity index 50%\nrename from old.go\nrename to team/new.go\n--- a/old.go\n+++ b/team/new.go\n"
+	const edit = "@@ -1,3 +1,2 @@\n-gone\n same\n-before\n+after\n"
+	srv, g := setupContractMultiRepoServer(t, "team", "other")
+	const newID = "team/team/new.go::Current"
+	const oldID = "team/old.go::Gone"
+	g.AddNode(&graph.Node{ID: newID, RepoPrefix: "team", FilePath: "team/team/new.go", Name: "Current", Kind: graph.KindFunction, StartLine: 2, EndLine: 2})
+	g.AddNode(&graph.Node{ID: oldID, RepoPrefix: "team", FilePath: "team/old.go", Name: "Gone", Kind: graph.KindFunction, StartLine: 1, EndLine: 1})
+	seedTestFileMeta(t, g, "team", "team/team/new.go", "same\nafter\n")
+	seedTestFileMeta(t, g, "team", "team/old.go", "stale\n")
+	ctx := t.Context()
+	args := map[string]any{"repo": "team", "format": "json", "diff": shadow + rename + edit, "include_symbols": true, "symbols": []string{newID}}
+	selected := decodeSymbolPatch(t, callSymbolPatch(t, ctx, srv, args))
+	require.True(t, *selected.Graph.Complete)
+	require.Equal(t, 1, selected.Patch.TotalFiles)
+	require.Equal(t, "team/new.go", selected.Patch.Files[0].File)
+	require.Equal(t, []string{newID}, selected.Patch.Files[0].Hunks[0].Symbols)
+	args["paths"] = []string{"old.go"}
+	require.Equal(t, selected.Patch, decodeSymbolPatch(t, callSymbolPatch(t, ctx, srv, args)).Patch)
+	args["symbols"] = []string{oldID, newID}
+	refused := callSymbolPatch(t, ctx, srv, args)
+	require.True(t, refused.IsError)
+	require.Contains(t, toolText(refused), "unverified_old")
+	args["exclude_paths"] = []string{"team/new.go"}
+	excluded := decodeSymbolPatch(t, callSymbolPatch(t, ctx, srv, args))
+	require.True(t, excluded.Patch.Complete)
+	require.Zero(t, excluded.Patch.TotalHunks)
+}
+
+type cancelPatchLookup struct {
+	*graph.Graph
+	cancel context.CancelFunc
+}
+
+func (g cancelPatchLookup) GetFileNodesContext(_ context.Context, path string) []*graph.Node {
+	g.cancel()
+	return g.GetFileNodes(path)
+}
+
+func TestReviewPatchSymbolsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	g := graph.New()
+	id := patchSymbolNode(g, "x.go", "X", 1, 1)
+	seedTestFileMeta(t, g, "", "x.go", "new\n")
+	srv := &Server{graph: cancelPatchLookup{g, cancel}}
+	args := map[string]any{"symbols": []string{id}, "diff": "--- a/x.go\n+++ b/x.go\n@@ -1 +1 @@\n-old\n+new\n"}
+	res := callSymbolPatch(t, ctx, srv, args)
+	require.True(t, res.IsError)
+	require.Contains(t, toolText(res), context.Canceled.Error())
+}
+
+func TestReviewPatchSymbolsInputLimit(t *testing.T) {
+	g := graph.New()
+	srv := &Server{graph: g}
+	id := patchSymbolNode(g, "x.go", "X", 1, 1)
+	seedTestFileMeta(t, g, "", "x.go", "new\n")
+	typed, jsonIDs := make([]string, 65), make([]any, 65)
+	for i := range typed {
+		typed[i], jsonIDs[i] = id, fmt.Sprintf("x.go::X%d", i)
+	}
+	args := map[string]any{"format": "json", "diff": "--- a/x.go\n+++ b/x.go\n@@ -1 +1 @@\n-old\n+new\n"}
+	for _, ids := range []any{typed, jsonIDs} {
+		args["symbols"] = ids
+		res := callSymbolPatch(t, t.Context(), srv, args)
+		require.True(t, res.IsError)
+		require.Contains(t, toolText(res), "at most 64")
+	}
+	args["symbols"] = typed[:64]
+	page := decodeSymbolPatch(t, callSymbolPatch(t, t.Context(), srv, args))
+	require.Equal(t, 1, page.Patch.TotalHunks)
+}
+
 func TestReviewPatchSymbolsCursorMembership(t *testing.T) {
 	g := graph.New()
 	srv := &Server{graph: g}
@@ -272,6 +406,100 @@ func TestReviewPatchSymbolsCursorMembership(t *testing.T) {
 	rest = decodeSymbolPatch(t, callSymbolPatch(t, ctx, srv, args))
 	require.True(t, rest.Patch.Complete)
 	require.Equal(t, []string{narrow, wide}, rest.Patch.Files[0].Hunks[1].Symbols)
+}
+
+func decodePatchDocument(t *testing.T, body, format string) patchPage {
+	t.Helper()
+	data := []byte(body)
+	if format == "toon" {
+		doc, err := toon.Decode(data, toon.WithStrictMode(true))
+		require.NoError(t, err)
+		data, err = json.Marshal(doc)
+		require.NoError(t, err)
+	}
+	var page patchPage
+	require.NoError(t, json.Unmarshal(data, &page))
+	return page
+}
+
+func TestReviewPatchSymbolsPreferAnnotatedPages(t *testing.T) {
+	const body = "--- a/x.go\n+++ b/x.go\n@@ -1 +1 @@\n-old\n+one\n@@ -2 +2 @@\n-old\n+two\n@@ -3 +3 @@\n-old\n+three\n"
+	g := graph.New()
+	srv := &Server{graph: g}
+	ctx := t.Context()
+	seedTestFileMeta(t, g, "", "x.go", "one\ntwo\nthree\n")
+	id := patchSymbolNode(g, "x.go", strings.Repeat("a", 1600), 1, 3)
+	// The text fits on one page, but the ID fits only once. Prefer one
+	// annotated hunk at each step, even when changing delivery format.
+	args := map[string]any{"diff": body, "format": "json", "max_bytes": 3000}
+	plain := decodeSymbolPatch(t, callSymbolPatch(t, ctx, srv, args))
+	require.Equal(t, 3, plain.Patch.ReturnedHunks)
+	args["include_symbols"] = true
+	for i, format := range []string{"json", "gcx", "toon"} {
+		args["format"] = format
+		res := callSymbolPatch(t, ctx, srv, args)
+		text := toolText(res)
+		require.False(t, res.IsError, text)
+		require.LessOrEqual(t, len(text), 3000)
+		want := plain.Patch.Files[0].Hunks[i]
+		var cursor string
+		if format == "gcx" {
+			header, err := wire.NewDecoder(strings.NewReader(text)).Header()
+			require.NoError(t, err)
+			require.Equal(t, "true", header.Meta["graph_complete"])
+			require.Equal(t, "1", header.Meta["returned_hunks"])
+			require.Contains(t, text, "hunk_id="+want.ID)
+			require.Contains(t, text, id)
+			cursor = header.Meta["next_cursor"]
+		} else {
+			page := decodePatchDocument(t, text, format)
+			require.True(t, *page.Graph.Complete)
+			require.Equal(t, 1, page.Patch.ReturnedHunks)
+			want.Symbols = []string{id}
+			require.Equal(t, []patchHunk{want}, page.Patch.Files[0].Hunks)
+			cursor = page.NextCursor
+		}
+		require.Equal(t, i == 2, cursor == "")
+		args["cursor"] = cursor
+	}
+}
+
+func TestReviewPatchSymbolsFragmentProgress(t *testing.T) {
+	g := graph.New()
+	srv := &Server{graph: g}
+	line := strings.Repeat("x", 3000) + "\n"
+	seedTestFileMeta(t, g, "", "x.go", line)
+	id := patchSymbolNode(g, "x.go", strings.Repeat("a", 1800), 1, 1)
+	hunk := "@@ -1 +1 @@\n-old\n+" + line
+	args := map[string]any{"diff": "--- a/x.go\n+++ b/x.go\n" + hunk, "format": "json", "max_bytes": 1400, "include_symbols": true, "symbols": []string{id}}
+	var rebuilt strings.Builder
+	var hunkID string
+	for i := 0; i < 16; i++ {
+		res := callSymbolPatch(t, t.Context(), srv, args)
+		require.LessOrEqual(t, len(toolText(res)), 1400)
+		page := extractTextResult(t, res)
+		require.Contains(t, page["graph"].(map[string]any)["reasons"], "annotations_omitted")
+		patch := page["patch"].(map[string]any)
+		file := patch["files"].([]any)[0].(map[string]any)
+		part := file["hunks"].([]any)[0].(map[string]any)
+		if i == 0 {
+			hunkID = part["hunk_id"].(string)
+		}
+		require.Equal(t, hunkID, part["hunk_id"])
+		require.Equal(t, float64(rebuilt.Len()), part["offset"])
+		require.NotEmpty(t, part["diff"])
+		rebuilt.WriteString(part["diff"].(string))
+		if page["next_cursor"] == nil {
+			require.Equal(t, true, patch["complete"])
+			require.Equal(t, float64(1), patch["returned_hunks"])
+			require.Equal(t, hunk, rebuilt.String())
+			return
+		}
+		require.Equal(t, false, patch["complete"])
+		require.Equal(t, float64(0), patch["returned_hunks"])
+		args["cursor"] = page["next_cursor"]
+	}
+	t.Fatal("oversized hunk did not finish")
 }
 
 func TestReviewPatchSymbolsWireBudget(t *testing.T) {
@@ -314,15 +542,7 @@ func TestReviewPatchSymbolsWireBudget(t *testing.T) {
 					}
 					continue
 				}
-				data := []byte(body)
-				if format == "toon" {
-					doc, err := toon.Decode(data, toon.WithStrictMode(true))
-					require.NoError(t, err)
-					data, err = json.Marshal(doc)
-					require.NoError(t, err)
-				}
-				var page patchPage
-				require.NoError(t, json.Unmarshal(data, &page))
+				page := decodePatchDocument(t, body, format)
 				require.True(t, page.Patch.Complete)
 				hunk := page.Patch.Files[0].Hunks[0]
 				require.Equal(t, diff, page.Patch.Files[0].Header+hunk.Diff)

@@ -29,18 +29,21 @@ func (s *Server) handleReviewPatch(ctx context.Context, req mcp.CallToolRequest)
 	}
 	includeSymbols := req.GetBool("include_symbols", false)
 	mapSymbols := includeSymbols || len(filters.Symbols) > 0
-	files, err := analysis.ParseReviewPatch(capture.text, mapSymbols)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+	var symbols patchSymbolScope
+	if mapSymbols {
+		symbols = s.resolvePatchSymbols(ctx, capture.prefix, filters.Symbols)
+		if err := ctx.Err(); err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 	}
-	stream, err := filters.selectPatch(files, capture.id, capture.scope)
+	stream, err := filters.selectPatch(capture, symbols)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	stream.includeSymbols = includeSymbols
 	if mapSymbols {
-		if err := s.mapPatchSymbols(ctx, capture, &stream, filters.Symbols); err != nil {
-			return nil, err
+		if err := s.mapPatchSymbols(ctx, capture, &stream, symbols); err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
 		}
 		if len(filters.Symbols) > 0 {
 			if len(stream.graph.Reasons) > 0 {
@@ -54,7 +57,7 @@ func (s *Server) handleReviewPatch(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	asGCX, asTOON := s.isGCX(ctx, req), s.isTOON(ctx, req)
 	budget := effectiveBudget(req)
@@ -62,7 +65,7 @@ func (s *Server) handleReviewPatch(ctx context.Context, req mcp.CallToolRequest)
 		budget = max(1, budget-routedViewJSONReserve(ctx, asTOON))
 	}
 	body, err := stream.render(start, budget, func(page patchPage) ([]byte, error) {
-		return page.encodeWithinBudget(budget, asGCX, asTOON)
+		return encodePatch(page, asGCX, asTOON)
 	})
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -108,11 +111,31 @@ func parsePatchSelector(req mcp.CallToolRequest, name string) ([]string, error) 
 	if !ok {
 		return nil, nil
 	}
+	// Bound both typed requests and JSON arrays before copying or sorting,
+	// including repetitions of the same symbol ID.
+	checkSize := func(n int) error {
+		if n > 64 {
+			switch name {
+			case "symbols":
+				return errors.New("source.symbols accepts at most 64 IDs")
+			case "paths", "exclude_paths":
+				return fmt.Errorf("%s accepts at most 64 patterns", name)
+			}
+		}
+		return nil
+	}
 	var values []string
 	switch v := raw.(type) {
 	case []string:
+		if err := checkSize(len(v)); err != nil {
+			return nil, err
+		}
 		values = slices.Clone(v)
 	case []any:
+		if err := checkSize(len(v)); err != nil {
+			return nil, err
+		}
+		values = make([]string, 0, len(v))
 		for _, item := range v {
 			str, ok := item.(string)
 			if !ok {
@@ -124,9 +147,6 @@ func parsePatchSelector(req mcp.CallToolRequest, name string) ([]string, error) 
 		return nil, fmt.Errorf("%s must be an array of strings", name)
 	}
 	if name == "paths" || name == "exclude_paths" {
-		if len(values) > 64 {
-			return nil, fmt.Errorf("%s accepts at most 64 patterns", name)
-		}
 		for _, pattern := range values {
 			if len(pattern) > maxGlobBytes || strings.Count(pattern, "/") >= maxGlobSegments || !fs.ValidPath(pattern) || pattern == "." || strings.ContainsAny(pattern, "\\\x00") || (len(pattern) > 1 && pattern[1] == ':') {
 				return nil, fmt.Errorf("%s requires safe repository-relative path patterns", name)
@@ -189,19 +209,35 @@ type patchStream struct {
 	files, hunks, unavailable int
 	graph                     patchGraph
 	includeSymbols            bool
+	omitSymbols               bool
 }
 
-func (filters patchFilters) selectPatch(files []analysis.UnifiedFileDiff, id, scope string) (patchStream, error) {
-	query, _ := json.Marshal([]any{id, filters})
-	stream := patchStream{id: id, scope: scope, fingerprint: sha256.Sum256(query)}
+func (filters patchFilters) selectPatch(capture patchCapture, symbols patchSymbolScope) (patchStream, error) {
 	include, exclude := newPatchGlobs(filters.Paths), newPatchGlobs(filters.ExcludePaths)
+	matches := func(old, new string) bool {
+		if !symbols.contains(old) && !symbols.contains(new) {
+			return false
+		}
+		match := func(globs patchGlobs) bool {
+			return globs.matches(new) || old != new && globs.matches(old)
+		}
+		return (len(include) == 0 || match(include)) && !match(exclude)
+	}
+	var wantSpans func(string, string) bool
+	if symbols.reader != nil {
+		wantSpans = matches
+	}
+	files, err := analysis.ParseReviewPatch(capture.text, wantSpans)
+	if err != nil {
+		return patchStream{}, err
+	}
+	id := capture.id
+	query, _ := json.Marshal([]any{id, filters})
+	stream := patchStream{id: id, scope: capture.scope, fingerprint: sha256.Sum256(query)}
 	wanted := setOfStrings(filters.HunkIDs)
 	for i := range files {
 		file := &files[i]
-		matches := func(globs patchGlobs) bool {
-			return globs.matches(file.Path()) || (file.OldPath != file.Path() && globs.matches(file.OldPath))
-		}
-		selected := (len(include) == 0 || matches(include)) && !matches(exclude)
+		selected := matches(file.OldPath, file.NewPath)
 		if !selected && len(wanted) == 0 {
 			continue
 		}
