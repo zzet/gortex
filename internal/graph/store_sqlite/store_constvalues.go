@@ -114,7 +114,7 @@ func (s *Store) DeleteConstantValuesByFiles(repoPrefix string, files []string) e
 // ReplaceConstantValuesByFiles makes rows everything that is stored for the
 // supplied files, in one transaction: a failed insert keeps the prior rows.
 func (s *Store) ReplaceConstantValuesByFiles(repoPrefix string, files []string, rows []graph.ConstantValueRow) error {
-	if len(files) == 0 && len(rows) == 0 {
+	if len(files) == 0 {
 		return nil
 	}
 	s.writeMu.Lock()

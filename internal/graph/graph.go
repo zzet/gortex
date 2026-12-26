@@ -1260,6 +1260,9 @@ func (g *Graph) DeleteConstantValuesByFiles(repoPrefix string, files []string) e
 
 // ReplaceConstantValuesByFiles swaps the rows of the supplied files for rows.
 func (g *Graph) ReplaceConstantValuesByFiles(repoPrefix string, files []string, rows []ConstantValueRow) error {
+	if len(files) == 0 {
+		return nil
+	}
 	g.constValuesMu.Lock()
 	defer g.constValuesMu.Unlock()
 	g.deleteConstantValuesLocked(repoPrefix, files)

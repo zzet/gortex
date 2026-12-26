@@ -1825,7 +1825,7 @@ type CloneCorpusInitialization interface {
 // for a set of re-indexed / evicted files so the snapshot stays in step
 // with the live graph. ReplaceConstantValuesByFiles does both in one step for
 // re-indexed files: rows becomes all that is stored for files, no rows clears
-// them, and a failure leaves the prior rows in place.
+// them, and a failure leaves the prior rows in place. No files is a no-op.
 type ConstantValueWriter interface {
 	BulkSetConstantValues(repoPrefix string, rows []ConstantValueRow) error
 	DeleteConstantValuesByFiles(repoPrefix string, files []string) error

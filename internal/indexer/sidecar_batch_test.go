@@ -97,8 +97,25 @@ func TestParseSidecarBatchBoundsWritesAndPreservesRows(t *testing.T) {
 	require.Equal(t, "42", values["repo/pkg/f042.go::C"])
 }
 
-// A file whose last literal constant became computed (or was removed) must not
-// keep the old value, whichever path re-indexes it.
+// persistConstValues runs when the incremental batch falls back to indexing one
+// file on its own.
+func TestPersistConstValuesClearsFileWithoutConstants(t *testing.T) {
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	require.NoError(t, store.BulkSetConstantValues("repo", []graph.ConstantValueRow{
+		{NodeID: "repo/a.go::C", FilePath: "repo/a.go", Value: "stale"},
+		{NodeID: "repo/other.go::C", FilePath: "repo/other.go", Value: "kept"},
+	}))
+	idx := &Indexer{graph: store, repoPrefix: "repo", logger: zap.NewNop()}
+	idx.persistConstValues("repo/a.go", &parser.ExtractionResult{})
+	values, err := store.ConstantValuesByNodeIDs([]string{"repo/a.go::C", "repo/other.go::C"})
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"repo/other.go::C": "kept"}, values)
+}
+
+// The same through the public entry points, which both use the incremental
+// batch: a file whose last literal constant became computed or was removed.
 func TestReindexDropsConstantValuesOfFileWithoutLiterals(t *testing.T) {
 	const id = "fixture/constant.go::Name"
 	reindex := map[string]func(*Indexer, string) error{
@@ -180,6 +197,13 @@ func TestSidecarWriteFailuresAreLogged(t *testing.T) {
 	rows, err := store.FileMetasForRepo("repo")
 	require.NoError(t, err)
 	require.Equal(t, []graph.FileMetaRow{old}, rows, "a failed write must not lose the prior row")
+}
+
+func TestDeltaWithoutSidecarDoesNotWarnAboutConstants(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	idx := &Indexer{graph: graph.NewDeltaWriter(graph.New(), nil), repoPrefix: "repo", logger: zap.New(core)}
+	idx.persistConstValues("repo/a.go", &parser.ExtractionResult{})
+	require.Zero(t, logs.Len())
 }
 
 func TestPersistShadowCompactSidecarsReplacesSQLiteProjection(t *testing.T) {

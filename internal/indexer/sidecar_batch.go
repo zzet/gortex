@@ -43,7 +43,7 @@ func (b *parseSidecarBatch) add(relPath string, src []byte, result *parser.Extra
 	constRows, constFiles := b.idx.prepareConstValues(result)
 	if hasFileRow {
 		// Also without a constant: the file may have had one before.
-		constFiles = []string{row.FilePath}
+		constFiles = append(constFiles, row.FilePath)
 	}
 	b.addPrepared(row, hasFileRow, constRows, constFiles)
 }

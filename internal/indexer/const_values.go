@@ -1,6 +1,8 @@
 package indexer
 
 import (
+	"errors"
+
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -52,13 +54,14 @@ func (idx *Indexer) prepareConstValues(result *parser.ExtractionResult) ([]graph
 }
 
 // persistConstantValueRows makes rows everything that is stored for files. A
-// failure leaves the prior rows in place and is logged.
+// failure leaves the prior rows in place and is logged, except on a delta
+// writer without a side store: it keeps no constant values at all.
 func (idx *Indexer) persistConstantValueRows(target graph.Store, files []string, rows []graph.ConstantValueRow) {
 	cw, ok := target.(graph.ConstantValueWriter)
 	if !ok || len(files) == 0 {
 		return
 	}
-	if err := cw.ReplaceConstantValuesByFiles(idx.repoPrefix, files, rows); err != nil {
+	if err := cw.ReplaceConstantValuesByFiles(idx.repoPrefix, files, rows); err != nil && !errors.Is(err, graph.ErrConstantProjectionUnsupported) {
 		idx.logger.Warn("indexer: persist constant values failed; keeping the prior rows",
 			zap.String("repo", idx.repoPrefix), zap.Int("files", len(files)), zap.Error(err))
 	}
