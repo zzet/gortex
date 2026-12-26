@@ -114,28 +114,34 @@ func TestSharedOwnerAndLicenseSurviveSaves(t *testing.T) {
 // Blame gives an owner known by email the links of what that person wrote. A
 // save must not drop those of the other files.
 func TestSharedOwnerKeepsAuthoredLinksOfOtherFiles(t *testing.T) {
-	for _, sqlite := range []bool{false, true} {
-		for _, single := range []bool{false, true} {
-			t.Run(fmt.Sprintf("sqlite=%t/single=%t", sqlite, single), func(t *testing.T) {
-				r := newAnnotationRepo(t, sqlite, map[string]string{
-					sharedOwnersFile: "*.java dev@example.com\n*.py dev@example.com\n",
-					"First.java":     licensedJava("First"),
-					"Second.py":      licensedPython("second"),
+	for _, tc := range []struct{ name, rules string }{
+		{"owns-both", "*.java dev@example.com\n*.py dev@example.com\n"},
+		{"owns-only-edited-file", "*.java dev@example.com\n"},
+	} {
+		for _, sqlite := range []bool{false, true} {
+			for _, single := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/sqlite=%t/single=%t", tc.name, sqlite, single), func(t *testing.T) {
+					r := newAnnotationRepo(t, sqlite, map[string]string{
+						sharedOwnersFile: tc.rules,
+						"First.java":     licensedJava("First"),
+						"Second.py":      licensedPython("second"),
+					})
+					link := &graph.Edge{From: "repo/team::dev@example.com", To: "repo/Second.py::second", Kind: graph.EdgeAuthored, FilePath: "repo/Second.py", Line: 2}
+					require.NotNil(t, r.store.GetNode(link.From))
+					require.NotNil(t, r.store.GetNode(link.To))
+					r.store.AddEdge(link)
+					updated := licensedJava("First", "more")
+					if single {
+						r.saveSingle("First.java", updated)
+					} else {
+						r.saveBatch(map[string]string{"First.java": updated})
+					}
+					r.requireFreshOwners("saved")
+					require.True(t, slices.ContainsFunc(r.store.GetOutEdges(link.From), func(e *graph.Edge) bool {
+						return e.Kind == graph.EdgeAuthored && e.To == link.To
+					}))
 				})
-				link := &graph.Edge{From: "repo/team::dev@example.com", To: "repo/Second.py::second", Kind: graph.EdgeAuthored, FilePath: "repo/Second.py", Line: 2}
-				require.NotNil(t, r.store.GetNode(link.From))
-				require.NotNil(t, r.store.GetNode(link.To))
-				r.store.AddEdge(link)
-				if single {
-					r.saveSingle("First.java", r.files["First.java"]+"// note\n")
-				} else {
-					r.saveBatch(map[string]string{"First.java": r.files["First.java"] + "// note\n"})
-				}
-				r.requireFreshOwners("saved")
-				require.True(t, slices.ContainsFunc(r.store.GetOutEdges(link.From), func(e *graph.Edge) bool {
-					return e.Kind == graph.EdgeAuthored && e.To == link.To
-				}))
-			})
+			}
 		}
 	}
 }

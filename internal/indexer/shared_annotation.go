@@ -54,8 +54,9 @@ func statesSharedNode(e *graph.Edge) bool {
 // asked with the end of the link that is not node. statedAt is the smallest path
 // of a re-parsed file that states the node itself, or empty: when it is smaller
 // than every surviving use, that file's own copy wins and the links are returned
-// without a node. With no surviving use both results are nil and the node goes
-// away. fileNode reads the new owner's file node.
+// without a node. The same happens when no surviving link states the node but a
+// re-parsed file does. With neither both results are nil and the node goes away.
+// fileNode reads the new owner's file node.
 func carrySharedNode(
 	node *graph.Node,
 	links []*graph.Edge,
@@ -83,11 +84,11 @@ func carrySharedNode(
 			first = e
 		}
 	}
+	if statedAt != "" && (first == nil || statedAt < first.FilePath) {
+		return carried, nil
+	}
 	if first == nil {
 		return nil, nil
-	}
-	if statedAt != "" && statedAt < first.FilePath {
-		return carried, nil
 	}
 	moved := *node
 	moved.Meta = maps.Clone(node.Meta)
