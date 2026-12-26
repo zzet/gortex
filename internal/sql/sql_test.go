@@ -143,9 +143,23 @@ func TestExtractColumns_QuotedTable(t *testing.T) {
 	}
 }
 
+func TestJoinAfterQuotedName(t *testing.T) {
+	q := `SELECT id FROM "audit JOIN history" JOIN users USING (id)`
+	refs := ExtractTables(q)
+	if len(refs) != 2 || refs[0].Table != "audit JOIN history" || refs[1].Table != "users" {
+		t.Errorf("ExtractTables(%q) = %+v", q, refs)
+	}
+	if cols := ExtractColumns(q); len(cols) != 0 {
+		t.Errorf("ExtractColumns(%q) = %+v, want no columns for a join", q, cols)
+	}
+}
+
 // A quoted part may hold more than a bare name can.
 func TestQuotedNameWithOtherCharacters(t *testing.T) {
 	for _, c := range []struct{ name, schema, table string }{
+		{`"audit JOIN history"`, "", "audit JOIN history"},
+		{`[audit DELETE FROM history]`, "", "audit DELETE FROM history"},
+		{"`audit UPDATE history`", "", "audit UPDATE history"},
 		{`[dbo].[audit.log]`, "dbo", "audit.log"},
 		{`"public"."audit.log"`, "public", "audit.log"},
 		{"`app`.`audit.log`", "app", "audit.log"},
