@@ -714,6 +714,9 @@ type Indexer struct {
 	// deletionImporters are those of them that the batch reads for no other reason,
 	// by graph path.
 	deletionImporters map[string]struct{}
+	// savedImporters are those that are saved in the batch, by graph path. What was
+	// open in them before stays open, as in any other saved file.
+	savedImporters map[string]struct{}
 	// addedFiles are the graph paths that a batch has read and that had no rows
 	// before, until importersOfAddedFiles takes them (added_importers.go).
 	addedFiles []string

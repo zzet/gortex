@@ -226,10 +226,13 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 			forced[path] = struct{}{}
 		}
 		idx.deletionImporters = make(map[string]struct{}, len(importers))
+		idx.savedImporters = make(map[string]struct{})
 		for _, path := range importers {
 			forced[path] = struct{}{}
 			if _, own := ofTheBatch[path]; !own {
 				idx.deletionImporters[idx.prefixPath(idx.relKey(path))] = struct{}{}
+			} else if !idx.forceReparseDropsResolutions(path) {
+				idx.savedImporters[idx.prefixPath(idx.relKey(path))] = struct{}{}
 			}
 		}
 		idx.forcedReparse = forced
@@ -237,7 +240,9 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		for _, path := range importers {
 			idx.passMustRead[path] = struct{}{}
 		}
-		defer func() { idx.forcedReparse, idx.passMustRead, idx.deletionImporters = prior, nil, nil }()
+		defer func() {
+			idx.forcedReparse, idx.passMustRead, idx.deletionImporters, idx.savedImporters = prior, nil, nil, nil
+		}()
 	}
 	// A reference recorded in a file this batch re-derives from source is not
 	// parked by the deletion: the reparse re-emits it from the extractor, and
@@ -1055,7 +1060,11 @@ func (idx *Indexer) commitIncrementalStages(
 		}
 		if idx.forceReparse(stage.absPath) {
 			if idx.forceReparseDropsResolutions(stage.absPath) {
+				open := stage.priorPending
 				stage.reuse, stage.priorPending = idx.linksOfDeletionImporter(stage), nil
+				if _, saved := idx.savedImporters[stage.graphPath]; saved {
+					stage.priorPending = open
+				}
 			} else {
 				// A per-file delta's change set (reparseKeepingResolutions).
 				pruneBuiltinReuse(stage.reuse)
