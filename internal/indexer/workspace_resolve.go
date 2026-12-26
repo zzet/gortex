@@ -515,13 +515,40 @@ func (mi *MultiIndexer) RunGlobalResolveContext(ctx context.Context) error {
 // runs wholly before or after it.
 //
 // Edits and watcher batches wait for the whole pass; the hold is logged.
+//
+// It runs over the complete graph, as the startup itself did when it could not
+// name the repositories it was working on. A late catch-up that knows which
+// repositories are still owed uses RetryStartupResolveScoped instead.
 func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) error {
+	return mi.retryStartupResolve(ctx, master, nil)
+}
+
+// RetryStartupResolveScoped is RetryStartupResolve limited to the repositories
+// that still need it: scope names the repositories whose references and
+// derived links the startup left unfinished, the ones its plans named. A nil or
+// empty scope means the complete graph, as RetryStartupResolve.
+//
+// The derived links are the expensive half of a late catch-up and only have
+// work in the repositories the startup indexed, so a scoped retry leaves every
+// other repository alone: an edit that arrives while the retry holds the batch
+// gate waits for the catch-up's own repositories, not for a pass over the rest
+// of the workspace. The scope is the same one the startup resolved with, so a
+// repository the startup could not name puts the whole graph back in scope.
+func (mi *MultiIndexer) RetryStartupResolveScoped(ctx context.Context, master bool, scope map[string]struct{}) error {
+	if len(scope) == 0 {
+		scope = nil // an empty scope would mean the whole graph
+	}
+	return mi.retryStartupResolve(ctx, master, scope)
+}
+
+func (mi *MultiIndexer) retryStartupResolve(ctx context.Context, master bool, scope map[string]struct{}) error {
 	mi.batchMutationGate.Lock()
 	held := time.Now()
 	defer func() {
 		mi.batchMutationGate.Unlock()
 		mi.logger.Info("indexer: startup resolve retry released mutation admission",
-			zap.Bool("master", master), zap.Duration("held", time.Since(held)))
+			zap.Bool("master", master), zap.Bool("scoped", scope != nil),
+			zap.Int("scoped_repos", len(scope)), zap.Duration("held", time.Since(held)))
 	}()
 	if err := ctx.Err(); err != nil {
 		return err
@@ -533,7 +560,7 @@ func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) er
 		// The gate's write side is held here, so the go.mod drain inside takes
 		// repository lanes only (goModGateHeld): batch admission would wait on
 		// this hold.
-		if err := mi.runPreEnrichResolve(ctx, nil, nil, goModGateHeld); err != nil {
+		if err := mi.runPreEnrichResolve(ctx, scope, nil, goModGateHeld); err != nil {
 			return err
 		}
 		// RunPreEnrichResolve's cross-repo pass leaves contract bridges to the
@@ -545,7 +572,7 @@ func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	mi.runGlobalGraphPassesTopologyHeld(ctx, nil, false)
+	mi.runGlobalGraphPassesTopologyHeld(ctx, scope, false)
 	// Those passes do not report a refused write themselves.
 	if refusedRebinds(mi.graph) != refusedBefore {
 		return fmt.Errorf("derive links after the startup resolve: %w", resolver.ErrReindexWriteRefused)

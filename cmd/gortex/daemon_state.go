@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -470,6 +471,12 @@ type warmupTimings struct {
 	// globalWork is the record of the workspace passes this startup owes. A
 	// failed resolve leaves it in place; retryWarmupCatchup ends it.
 	globalWork *warmupGlobalWork
+	// catchupScope names the repositories this startup indexed and resolved,
+	// when the startup could name them (its plans hold them). A late catch-up
+	// repeats the passes for those repositories only, so an edit made while it
+	// runs does not wait for a pass over the rest of the workspace. nil means
+	// the whole workspace.
+	catchupScope map[string]struct{}
 	// reposChanged is the number of tracked repos whose reindex actually did
 	// work this warmup (cold track, or a reconcile with stale/deleted files).
 	reposChanged int
@@ -1253,6 +1260,11 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// matching ArmBatchScope.
 	resolveScope := warmupResolveScope(changed, len(repos), anyChanged,
 		scopeUnknown.Load(), needsRebuild)
+	// The late catch-up repeats the same resolve and derived passes, so it runs
+	// over the same repositories. A startup that had to take the whole graph
+	// (scopeUnknown, a rebuild, the operator override, every repository changed)
+	// leaves nil here and keeps the complete pass in the retry too.
+	timings.catchupScope = maps.Clone(resolveScope)
 
 	// Resume enrichment for any repo a prior process left partial / abandoned,
 	// or that indexed files under a deferred-enrichment window it never closed.
