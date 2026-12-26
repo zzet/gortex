@@ -154,6 +154,16 @@ func TestRustOwnerFacadeReexportChain(t *testing.T) {
 
 // The chained form from the sample: a builder constructed through the
 // facade, then a setter chained off the constructor result.
+func TestRustOwnerWorkspaceMemberFacade(t *testing.T) {
+	g, _, _ := extractRustFixture(t, rustFacadeFixture("pub"))
+	for file, name := range map[string]string{"crates/model/Cargo.toml": "model_api", "crates/facade/Cargo.toml": "facade"} {
+		g.AddNode(&graph.Node{ID: file, Name: "Cargo.toml", Kind: graph.KindFile, Language: "toml", FilePath: file,
+			Meta: map[string]any{"cargo_member_library": name}})
+	}
+	rustResolveExternalThenScope(t, g)
+	requireEdge(t, g, "crates/app/main.rs::show", "crates/model/src/stats.rs::Stats.matched_lines", graph.EdgeCalls, "workspace membership retains the re-exported receiver")
+}
+
 func TestRustOwnerFacadeBuilderChain(t *testing.T) {
 	files := rustFacadeFixture("pub")
 	files["crates/app/main.rs"] = `

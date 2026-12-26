@@ -367,9 +367,7 @@ type rustScopeIndex struct {
 	// declTried records owner names already census- or exact-read
 	// for declarations (see ownerDecls).
 	declTried map[rustOwnerKey]bool
-	// manifestPaths caches each repository's Cargo manifest paths
-	// for lazy library resolution (see repoManifests).
-	manifestPaths map[string][]string
+	manifests map[string]map[string]*graph.Node
 
 	lastOrigin     string
 	lastConfidence float64

@@ -145,14 +145,15 @@ func (idx *rustScopeIndex) libraryCrate(repo, name string) (string, bool) {
 		return crate, crate != ""
 	}
 	crate := ""
-	manifests := idx.repoManifests(repo)
-	manifestNodes := idx.store.GetNodesByIDs(manifests)
-	for _, file := range manifests {
-		n := manifestNodes[file]
+	for file, n := range idx.repoManifests(repo) {
 		if n == nil || n.Kind != graph.KindFile || n.RepoPrefix != repo {
 			continue
 		}
 		lib, _ := n.Meta["cargo_library_name"].(string)
+		if lib == "" {
+			// Workspace membership may have supplied the file node.
+			lib, _ = n.Meta["cargo_member_library"].(string)
+		}
 		if rustOwnerLibraryName(lib) != name {
 			continue
 		}
@@ -174,16 +175,13 @@ func (idx *rustScopeIndex) libraryCrate(repo, name string) (string, bool) {
 	return crate, crate != ""
 }
 
-// repoManifests lists a repository's Cargo manifest paths, read once
-// per pass by exact name (the rejectLibraryGlobs key set) and cached;
-// passes that never spell an external library never pay for it.
-func (idx *rustScopeIndex) repoManifests(repo string) []string {
-	if idx.manifestPaths != nil {
-		if paths, ok := idx.manifestPaths[repo]; ok {
-			return paths
-		}
-	} else {
-		idx.manifestPaths = make(map[string][]string)
+// Read manifest metadata once per repository, not once per external name.
+func (idx *rustScopeIndex) repoManifests(repo string) map[string]*graph.Node {
+	if nodes, ok := idx.manifests[repo]; ok {
+		return nodes
+	}
+	if idx.manifests == nil {
+		idx.manifests = make(map[string]map[string]*graph.Node)
 	}
 	var manifests []string
 	seen := make(map[string]struct{})
@@ -203,8 +201,8 @@ func (idx *rustScopeIndex) repoManifests(repo string) []string {
 			manifests = append(manifests, file)
 		}
 	}
-	idx.manifestPaths[repo] = manifests
-	return manifests
+	idx.manifests[repo] = idx.store.GetNodesByIDs(manifests)
+	return idx.manifests[repo]
 }
 
 // libraryRootCrate returns the crate identity for the package rooted
