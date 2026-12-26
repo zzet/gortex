@@ -819,6 +819,11 @@ type bindingQualifier struct {
 	// binds the first to the caller's own file and may leave the second
 	// unresolved, so they must not share a reused binding.
 	receiverSelf bool
+
+	// goAssertedType is the type a Go method call's receiver asserts, as in
+	// `w.(*file).Close()`. The same text with another assertion is another call:
+	// the resolver binds each to its own type's method.
+	goAssertedType string
 }
 
 func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
@@ -831,6 +836,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		refContext:       stringMeta(e.Meta, "ref_context"),
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
+		goAssertedType:   stringMeta(e.Meta, "go_asserted_type"),
 	}
 }
 
@@ -843,7 +849,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.goAssertedType} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}
