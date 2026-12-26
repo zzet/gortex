@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphpath"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathguard"
@@ -126,36 +127,25 @@ func (s *Server) sourceSearchDomainFor(view *requestView, pathFilters []string, 
 	// A union of prefixes is not evidence that any single exclusion accounts
 	// for the whole scope. Absolute paths can also refer to separate grants.
 	var target string
-	if len(pathFilters) == 1 && len(normalized) == 1 && len(normalized[0]) <= maxGlobBytes && filepath.IsLocal(pathFilters[0]) {
+	if len(pathFilters) == 1 && len(normalized) == 1 && !graphpath.IsGlob(normalized[0]) && len(normalized[0]) <= graphpath.MaxGlobBytes && filepath.IsLocal(pathFilters[0]) {
 		target = strings.TrimPrefix(normalized[0], view.sourceRepoPrefix+"/")
 		if filepath.ToSlash(filepath.Clean(target)) != target {
 			target = ""
 		}
 	}
-	prefixes := expandPathPrefixesWithRepos(normalized, []string{view.sourceRepoPrefix})
-	allow := func(rel string) bool {
-		path := rel
-		if view.sourceRepoPrefix != "" {
-			path = view.sourceRepoPrefix + "/" + rel
-		}
-		return len(prefixes) == 0 || pathMatchesAnyPrefix(path, prefixes)
-	}
-	allowDir := func(rel string) bool {
-		if len(prefixes) == 0 {
-			return true
-		}
-		path := sourceSearchGraphPath(view, rel)
-		if pathMatchesAnyPrefix(path, prefixes) {
-			return true
-		}
-		for _, prefix := range prefixes {
-			if strings.HasPrefix(prefix, path+"/") {
-				return true
+	// Match the checkout-relative name only: a wildcard must not consume
+	// the repository stamp as if it were the first directory of the file.
+	if repo := view.sourceRepoPrefix; repo != "" {
+		for i, filter := range normalized {
+			if filter == repo {
+				normalized = nil
+				break
 			}
+			normalized[i] = strings.TrimPrefix(filter, repo+"/")
 		}
-		return false
 	}
-	return &sourceSearchDomain{idx: idx, allow: allow, allowDir: allowDir, target: target}, nil
+	filters := graphpath.CompileFilters(normalized)
+	return &sourceSearchDomain{idx: idx, allow: filters.Match, allowDir: filters.MayContain, target: target}, nil
 }
 
 type sourceSearchDeadlineKey struct{}

@@ -52,7 +52,11 @@ func TestFileIndexFailuresPersistAndScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []graph.FileIndexFailure{{Path: "repo/unreadable.go", Error: "open: permission denied", PermissionDenied: true, RepoPrefix: "repo", WorkspaceID: "workspace", ProjectID: "project"}}
+	want := []graph.FileIndexFailure{
+		{Path: "repo/.", IsDir: true, Error: "permission denied", PermissionDenied: true, RepoPrefix: "repo"},
+		{Path: "repo/pkg.v1", IsDir: true, Error: "permission denied", PermissionDenied: true, RepoPrefix: "repo"},
+		{Path: "repo/unreadable.go", Error: "open: permission denied", PermissionDenied: true, RepoPrefix: "repo", WorkspaceID: "workspace", ProjectID: "project"},
+	}
 	if err := s.ReplaceFileIndexFailures("repo", want); err != nil {
 		t.Fatal(err)
 	}

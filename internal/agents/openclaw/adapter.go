@@ -78,12 +78,20 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 
 	path := filepath.Join(env.Home, ".openclaw", "openclaw.json")
 	action, err := agents.MergeJSON(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
-		mcp, ok := root["mcp"].(map[string]any)
+		rawMCP, mcpExists := root["mcp"]
+		mcp, ok := rawMCP.(map[string]any)
 		if !ok {
+			if mcpExists && rawMCP != nil {
+				return false, fmt.Errorf("mcp in %s is not a JSON object; the file was left unchanged", path)
+			}
 			mcp = make(map[string]any)
 		}
-		servers, ok := mcp["servers"].(map[string]any)
+		rawServers, serversExists := mcp["servers"]
+		servers, ok := rawServers.(map[string]any)
 		if !ok {
+			if serversExists && rawServers != nil {
+				return false, fmt.Errorf("mcp.servers in %s is not a JSON object; the file was left unchanged", path)
+			}
 			servers = make(map[string]any)
 		}
 		if _, exists := servers["gortex"]; exists && !opts.Force {
