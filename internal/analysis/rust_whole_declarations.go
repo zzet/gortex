@@ -614,12 +614,12 @@ func (r *VerifyResult) checkRustDeriveRemoval(g graph.Reader, node *graph.Node, 
 			}
 		}
 	}
-	targetIDs := slices.Sorted(maps.Keys(targetSet))
-	targets := g.GetNodesByIDs(targetIDs)
+	callTargetIDs := slices.Sorted(maps.Keys(targetSet))
+	callTargets := g.GetNodesByIDs(callTargetIDs)
 	ownerIDsSet := map[string]bool{}
 	memberOf := map[string][]string{}
-	for _, id := range targetIDs {
-		target := targets[id]
+	for _, id := range callTargetIDs {
+		target := callTargets[id]
 		if target == nil || target.Meta["trait_decl"] == "true" {
 			continue
 		}
@@ -630,7 +630,7 @@ func (r *VerifyResult) checkRustDeriveRemoval(g graph.Reader, node *graph.Node, 
 			}
 		}
 	}
-	owners := g.GetNodesByIDs(slices.Sorted(maps.Keys(ownerIDsSet)))
+	callOwners := g.GetNodesByIDs(slices.Sorted(maps.Keys(ownerIDsSet)))
 	reported := map[string]bool{}
 	proven := map[string]bool{}
 	reportedCount := 0
@@ -638,7 +638,7 @@ func (r *VerifyResult) checkRustDeriveRemoval(g graph.Reader, node *graph.Node, 
 loop:
 	for _, call := range calls {
 		e := call.edge
-		base := rustCallTraitBase(e, targets, owners, memberOf)
+		base := rustCallTraitBase(e, callTargets, callOwners, memberOf)
 		if !removed[base] || reported[call.user.ID+"\x00"+base] || !rustCallReceiverIsType(e, node) {
 			continue
 		}
@@ -660,7 +660,7 @@ loop:
 		r.Violations = append(r.Violations, ContractViolation{
 			SymbolID: call.user.ID, Name: call.user.Name, FilePath: file, Line: line,
 			Kind:        "derive_removal",
-			Description: fmt.Sprintf("calls %s method %s on %s, but the proposal removes #[derive(%s)] from %s", base, rustCallMethodName(e, targets), node.Name, base, node.ID),
+			Description: fmt.Sprintf("calls %s method %s on %s, but the proposal removes #[derive(%s)] from %s", base, rustCallMethodName(e, callTargets), node.Name, base, node.ID),
 			RepoPrefix:  call.user.RepoPrefix,
 		})
 	}
