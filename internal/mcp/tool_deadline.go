@@ -21,6 +21,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/localizationauth"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -194,10 +195,10 @@ func boundHandler[Req, Res any](
 
 		select {
 		case got := <-done:
-			// A continuation may have finished at the same time its handler
-			// budget expired. The ready result cannot authorize a session
-			// transition after the child deadline, even with a live parent.
-			if kind == "tool" && name == "explore" && localizationContinuationChildExpired(ctx, callCtx) {
+			// A ready result must not authorize a receipt after the child
+			// deadline, even when both branches are ready and the parent lives.
+			if kind == "tool" && (name == "explore" && localizationContinuationChildExpired(ctx, callCtx) ||
+				(name == "edit" || name == "batch_edit") && ctx.Value(batchReceiptKey{}) != nil && receiptDeadlineExpired(callCtx)) {
 				if err := ctx.Err(); err != nil {
 					var zero Res
 					return zero, err
@@ -591,6 +592,19 @@ func (s *Server) boundToolHandler(h mcpserver.ToolHandlerFunc) mcpserver.ToolHan
 }
 
 func (s *Server) runAcknowledgedEdit(ctx context.Context, req mcp.CallToolRequest, h mcpserver.ToolHandlerFunc) (result *mcp.CallToolResult, err error) {
+	// Strip the reserved hook argument before validation, logging and facade
+	// lowering. Only the accepted outer reply may publish, never a detached
+	// committer that finishes after the deadline response.
+	if req.Params.Name == "edit" || req.Params.Name == "batch_edit" {
+		if claim := localizationauth.TakeBatch(req.Params.Name, req.GetArguments()); claim != nil {
+			ctx = context.WithValue(ctx, batchReceiptKey{}, true)
+			defer func() {
+				if err == nil && !receiptDeadlineExpired(ctx) {
+					publishBatchReceipt(claim, result)
+				}
+			}()
+		}
+	}
 	if s.editAckConfigErr != nil {
 		return mcp.NewToolResultError(s.editAckConfigErr.Error()), nil
 	}

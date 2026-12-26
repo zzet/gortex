@@ -128,7 +128,14 @@ func runPreToolUseForHost(data []byte, gortexPort int, mode Mode, host preToolUs
 	// Gortex MCP write short-circuits at the auto-approve branch under a
 	// permissive permission mode. For a tool that writes nothing this returns
 	// before touching disk, so the no-op contract below still holds.
-	recordSessionWriteTargets(input)
+	if host == preToolUseClaude && isBatchTool(input.ToolName, input.ToolInput) {
+		// Batch attempts, including previews and status calls, never establish
+		// ownership. Only PostToolUse can observe a verified commit.
+		updatedInput = prepareHookBatch("claude", input)
+		host = preToolUseClaudeBatch
+	} else {
+		recordSessionWriteTargets(input)
+	}
 
 	// The installed matcher is deliberately broad so terminal state can stop
 	// any tool. With no marker, tools outside the historical access-policy
@@ -400,6 +407,7 @@ type preToolUseHost uint8
 const (
 	preToolUseClaude preToolUseHost = iota
 	preToolUseCodex
+	preToolUseClaudeBatch // evidence only; keep Claude's ordinary permission flow
 )
 
 // normalizePreToolUseOutput applies the host-specific rewrite contract without
@@ -428,8 +436,9 @@ func normalizePreToolUseOutput(host preToolUseHost, permissionMode string, outpu
 		switch {
 		case host == preToolUseCodex || isPermissivePermissionMode(permissionMode):
 			normalized.PermissionDecision = "allow"
-		case host == preToolUseClaude && strings.TrimSpace(permissionMode) == "dontAsk":
+		case host == preToolUseClaudeBatch || host == preToolUseClaude && strings.TrimSpace(permissionMode) == "dontAsk":
 			// Claude evaluates its configured permissions on the rewritten input.
+			// A receipt alone must not force a new permission prompt.
 		default:
 			normalized.PermissionDecision = "ask"
 		}

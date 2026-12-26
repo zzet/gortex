@@ -35,6 +35,7 @@ printf '\n' >> "$GORTEX_STUB_CAPTURE"
 case "$GORTEX_STUB_MODE" in
   block)   printf '%s' '{"block":true,"reason":"[Gortex] call search_symbols instead"}' ;;
   tip)     printf '%s' '{"additional_context":"GRAPH TIP"}' ;;
+  batch)   printf '%s' '{"batch_auth":"nonce","commit_evidence":"v2"}' ;;
   orient)  printf '%s' '{"orientation":"BRIEFING","additional_context":"PROMPT CONTEXT"}' ;;
   garbage) printf '%s' 'this is not json' ;;
   crash)   exit 3 ;;
@@ -205,6 +206,65 @@ func requireNode(t *testing.T) string {
 		t.Skip("node not on PATH")
 	}
 	return node
+}
+
+func TestPluginBatchReceiptBridge(t *testing.T) {
+	node := requireNode(t)
+	for _, generation := range []string{"v1", "v2"} {
+		t.Run(generation, func(t *testing.T) {
+			driver := `import plugin from "./gortex.mjs";
+const call = { tool: "gortex_edit", sessionID: "native", id: "c1" };
+const args = { operation: "batch", changes: [{ path: "test.go" }], options: { transaction_id: "tx" } };
+const hooks = {};
+let result;
+if ("` + generation + `" === "v2") {
+  await plugin.setup({ tool: { hook: (name, cb) => { hooks[name] = cb; } } });
+  await hooks["execute.before"]({ ...call, input: args });
+  const after = { ...call, status: "completed", input: args, result: { content: "ORIGINAL" } };
+  await hooks["execute.after"](after);
+  await hooks["execute.after"](after);
+  result = after.result.content;
+} else {
+  const v1 = await plugin.server();
+  const input = { ...call, callID: call.id, args };
+  await v1["tool.execute.before"](input, { args });
+  const output = { output: "ORIGINAL" };
+  await v1["tool.execute.after"](input, output);
+  await v1["tool.execute.after"](input, output);
+  result = output.output;
+}
+console.log(JSON.stringify({ toolOutput: result, structured: args }));
+`
+			got, capture := runDriver(t, node, driver, "batch")
+			if got.ToolOutput != "ORIGINAL" {
+				t.Fatalf("changed tool output: %q", got.ToolOutput)
+			}
+			args := got.Structured.(map[string]any)
+			if args["commit_evidence"] != "v2" || args["_gortex_terminal_auth"] != "nonce" || args["options"].(map[string]any)["transaction_id"] != "tx" {
+				t.Fatalf("bad outgoing arguments: %v", args)
+			}
+			data, err := os.ReadFile(capture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			events := strings.Split(strings.TrimSpace(string(data)), "\n")
+			if len(events) != 2 {
+				t.Fatalf("expected one pre and one post, got %v", events)
+			}
+			for i, event := range []string{"tool.execute.before", "tool.execute.after"} {
+				var ev map[string]any
+				if err := json.Unmarshal([]byte(events[i]), &ev); err != nil {
+					t.Fatal(err)
+				}
+				if ev["event"] != event || ev["tool_name"] != "gortex_edit" || ev["tool_use_id"] != "c1" || ev["session_id"] != "native" || ev["is_gortex_tool"] != true {
+					t.Fatalf("lost native call identity: %v", ev)
+				}
+				if i == 1 && (ev["tool_succeeded"] != true || ev["tool_input"].(map[string]any)["_gortex_terminal_auth"] != "nonce" || strings.Contains(events[i], "ORIGINAL")) {
+					t.Fatalf("bad completion: %v", ev)
+				}
+			}
+		})
+	}
 }
 
 func TestPluginBehaviourUnderNode(t *testing.T) {

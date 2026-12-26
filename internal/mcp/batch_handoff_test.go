@@ -6,14 +6,18 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/localizationauth"
 	"github.com/zzet/gortex/internal/platform"
 )
 
@@ -49,6 +53,7 @@ func TestBatchHandoffOnlyForOriginalWorktreeCommit(t *testing.T) {
 }
 
 func testOriginalWorktreeCommit(t *testing.T, version string) {
+	t.Setenv("GORTEX_HOOK_SESSION_DIR", t.TempDir())
 	f := newWorktreeBatchFixture(t)
 	changes := worktreeBatchChanges("New")
 	call := func(id string, items []any, optIn, dry bool) *mcplib.CallToolResult {
@@ -64,9 +69,20 @@ func testOriginalWorktreeCommit(t *testing.T, version string) {
 		req.Params.Name, req.Params.Arguments = "edit", args
 		if optIn {
 			args["commit_evidence"] = version
+			args[localizationauth.ArgumentKey] = localizationauth.BeginBatch("call", "edit", args)
 		}
+		echo := maps.Clone(args)
 		result, err := f.srv.mcpServer.GetTool("edit").Handler(WithSessionCWD(context.Background(), f.primary), req)
 		require.NoError(t, err)
+		_, proof := localizationauth.ConsumeBatch("call", "edit", echo)
+		if result.Meta == nil || result.Meta.AdditionalFields[batchHandoffMeta] == nil {
+			require.Nil(t, proof, "preview, rejection, status and replay must leave no receipt")
+		} else {
+			want, err := json.Marshal(result.Meta.AdditionalFields[batchHandoffMeta])
+			require.NoError(t, err)
+			require.JSONEq(t, string(want), string(proof))
+			require.NotContains(t, viewResultText(t, result), echo[localizationauth.ArgumentKey])
+		}
 		return result
 	}
 	absent := func(r *mcplib.CallToolResult) {
@@ -121,6 +137,32 @@ func testOriginalWorktreeCommit(t *testing.T, version string) {
 	ordinary := call("ordinary", []any{map[string]any{"op": "edit_file", "path": "repo/edit.go", "old_string": "BatchChanged", "new_string": "Ordinary"}}, false, false)
 	require.Contains(t, viewResultText(t, ordinary), "disk=committed")
 	absent(ordinary)
+}
+
+func TestBatchHookReceiptDeadline(t *testing.T) {
+	t.Setenv("GORTEX_HOOK_SESSION_DIR", t.TempDir())
+	srv := newAtomicBatchTestServer(t, mutationTestWatcher{})
+	srv.ToolCallTimeout = time.Second
+	synctest.Test(t, func(t *testing.T) {
+		args := map[string]any{"commit_evidence": "v2", "edits": []batchEditItem{atomicFileEdit("f", "old", "new")}}
+		args[localizationauth.ArgumentKey] = localizationauth.BeginBatch("call", "batch_edit", args)
+		require.NotEmpty(t, args[localizationauth.ArgumentKey])
+		req := mcplib.CallToolRequest{Params: mcplib.CallToolParams{Name: "batch_edit", Arguments: args}}
+		handler := srv.boundToolHandler(func(child context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+			<-child.Done()
+			slot := batchHandoffSlot{data: &batchHandoff{
+				Version: "v2", Transaction: "late", DiskStatus: "committed", Files: []batchHandoffFile{{Path: "f"}},
+			}}
+			return slot.attach(mcplib.NewToolResultText("late successful commit")), nil
+		})
+		result, err := handler(t.Context(), req)
+		require.NoError(t, err)
+		require.True(t, result.IsError)
+		require.Contains(t, viewResultText(t, result), "deadline")
+		synctest.Wait()
+		_, proof := localizationauth.ConsumeBatch("call", "batch_edit", args)
+		require.Nil(t, proof)
+	})
 }
 
 func TestBatchEvidenceMissingReplacementsPreservesCommittedFiles(t *testing.T) {

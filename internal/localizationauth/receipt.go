@@ -1,5 +1,5 @@
-// Package localizationauth carries one-shot terminal receipts between the
-// Gortex MCP server and short-lived Claude Code hook processes.
+// Package localizationauth carries one-shot terminal and batch receipts
+// between the Gortex MCP server and short-lived native hook processes.
 package localizationauth
 
 import (
@@ -89,6 +89,13 @@ func Publish(token string, receipt Receipt) bool {
 		TokenDigest:     digest,
 		Receipt:         receipt,
 		CreatedUnixNano: time.Now().UnixNano(),
+	}
+	return writeReceipt(path, envelope)
+}
+
+func writeReceipt(path string, envelope any) bool {
+	if path == "" {
+		return false
 	}
 	data, err := json.Marshal(envelope)
 	if err != nil {
@@ -189,14 +196,19 @@ func receiptPath(token string) (string, string, bool) {
 }
 
 func receiptRoot() string {
-	base := strings.TrimSpace(os.Getenv(hookSessionDirEnvVar))
-	if base == "" {
-		base = filepath.Join(platform.OSCacheDir(), "sessions")
-	}
+	base := receiptBase()
 	if base == "" {
 		return ""
 	}
 	return filepath.Join(base, "localization-terminal-v3", "receipts")
+}
+
+func receiptBase() string {
+	base := strings.TrimSpace(os.Getenv(hookSessionDirEnvVar))
+	if base == "" {
+		base = filepath.Join(platform.OSCacheDir(), "sessions")
+	}
+	return base
 }
 
 func fresh(createdUnixNano int64) bool {

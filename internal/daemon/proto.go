@@ -96,6 +96,8 @@ type HandshakeAck struct {
 	// HookBatchEvidence advertises the batch proof format to installed hooks.
 	// Older daemons omit it; a hook must not infer support from a build string.
 	HookBatchEvidence string `json:"hook_batch_evidence,omitempty"`
+	// Separate from the proof format: older servers return _meta only.
+	HookBatchReceipt bool `json:"hook_batch_receipt,omitempty"`
 
 	// For clients that want to compare before trusting the connection.
 	DaemonVersion  string `json:"daemon_version,omitempty"`
