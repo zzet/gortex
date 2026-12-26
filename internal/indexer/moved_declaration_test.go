@@ -66,6 +66,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		return "#[cfg(test)]\nmod tests {\n    use " + names + ";\n    #[test]\n    fn works() {\n        assert_eq!(Config::new().v, 1);\n        const ONE: Config = Config::new();\n    }\n}\nimpl From<u8> for Config {\n    fn from(v: u8) -> Self {\n        Self::new()\n    }\n}\nimpl Config {\n    pub fn more(&self) -> u8 {\n        self.load()\n    }\n}\n"
 	}
 	beside := files{"src/lib.rs": "pub mod a;\npub mod far;\npub mod user;\n", "src/a.rs": made("Config"), "src/far.rs": rsNone, "src/user.rs": "pub fn go() {\n    crate::a::make().load();\n}\n"}
+	const inside = "mod tests {\n    use super::*;\n    fn works(c: &Config) {\n        Config::load(c);\n    }\n}\n"
 	const testTurn = "mod tests {\n    fn turn() {}\n}\n"
 	two := files{"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\n", "src/a.rs": conf, "src/b.rs": twin, "src/user.rs": use("crate::a")}
 	for _, tc := range []struct {
@@ -233,6 +234,13 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		{"rust: the same", files{"src/lib.rs": "pub mod a;\npub mod user;\n", "src/a.rs": made("Config"), "src/user.rs": "use crate::a::make;\npub fn go() {\n    let c = make();\n    c.load();\n    make().load();\n}\n"},
 			[]files{{"src/a.rs": made("Settings")}, {"src/a.rs": made("Settings") + conf}, {"src/a.rs": strings.ReplaceAll(made("Settings"), "load(&self)", "load(&self, x: u8)") + conf}},
 			[]string{"3 src/a.rs::make, 4 src/a.rs::Settings.load, 5 src/a.rs::Settings.load, 5 src/a.rs::make", "", ""}},
+		// The deletion reads other.go and app.rs again. Their own Turn and load are as before.
+		{"go: one of two types goes, a file that uses it has a function named like its method", files{"go.mod": "module app\n\ngo 1.22\n", "one/one.go": goOne("One", ""), "one/two.go": strings.Replace(goOne("Two", ""), "Make", "MakeTwo", 1), "one/user.go": "package one\n\nfunc Use() int { return get().Turn() }\n", "one/other.go": "package one\n\nfunc Turn() Two { return Two{} }\n"},
+			[]files{{"src/pad0.rs": "// more\n"}, {"one/two.go": deleted}},
+			[]string{"3 open, 3 open", "3 one/one.go::One.Turn, 3 open"}},
+		{"rust: a type is back in its file, the new file goes, and a file that uses it has a method named like one of its", files{"src/lib.rs": "pub mod app;\npub mod user;\n", "src/user.rs": conf + inside, "src/app.rs": "use crate::user::Config;\npub struct App(u8);\nimpl App {\n    fn load(&mut self) {\n        self.0 = 0;\n    }\n}\npub fn go() -> Config {\n    Config { v: 1 }\n}\n"},
+			[]files{{"src/user.rs": inner + inside}, {"src/user/inner.rs": "use super::*;\n" + conf}, {"src/user.rs": conf + inside}, {"src/user/inner.rs": deleted}},
+			[]string{"6 open", "6 src/user/inner.rs::Config.load", "15 open", "15 src/user.rs::Config.load"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tree := make(files)
