@@ -350,6 +350,7 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 
 	var result []DeadCodeEntry
 	var resultNodes []*graph.Node
+	var rustFunctions []string
 	for _, n := range candidates {
 		// Keep indexed and legacy readers on the same positive eligibility
 		// contract. A negative list silently admitted new local/structural
@@ -483,6 +484,9 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 		// and check if any implemented interface requires this method name.
 		if n.Kind == graph.KindMethod {
 			outEdges := methodOutEdges[n.ID]
+			if n.Language == "rust" && graph.HasRustHarnessAttribute(outEdges) {
+				continue
+			}
 			for _, e := range outEdges {
 				if e.Kind == graph.EdgeMemberOf {
 					if required, ok := ifaceRequiredMethods[e.To]; ok {
@@ -555,7 +559,9 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 		if entryPoints[n.ID] {
 			continue
 		}
-		if isTestFilePath(n.FilePath) {
+		// Rust marks individual functions, not every helper in a test file.
+		rustFunction := n.Language == "rust" && n.Kind == graph.KindFunction
+		if !rustFunction && isTestFilePath(n.FilePath) {
 			continue
 		}
 		if isExportedNode(n) && !isPackagePrivateByConvention(n.FilePath, n.Language) {
@@ -570,6 +576,20 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 			RepoPrefix: n.RepoPrefix, WorkspaceID: n.WorkspaceID, ProjectID: n.ProjectID,
 		})
 		resultNodes = append(resultNodes, n)
+		if rustFunction {
+			rustFunctions = append(rustFunctions, n.ID)
+		}
+	}
+
+	// Older snapshots can have the attribute edge without an entry-point
+	// stamp. Look up only the remaining candidates in the selected view.
+	var rustAttrs map[string][]*graph.Edge
+	if len(rustFunctions) != 0 {
+		if reader, ok := g.(graph.EdgesByNodeIDsKindsReader); ok {
+			rustAttrs = reader.GetOutEdgesByNodeIDsKinds(rustFunctions, []graph.EdgeKind{graph.EdgeAnnotated})
+		} else {
+			rustAttrs = g.GetOutEdgesByNodeIDs(rustFunctions)
+		}
 	}
 
 	// Resolve unresolved same-name evidence in one batched store query. These
@@ -616,7 +636,7 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 				}
 			}
 		}
-		if !incomplete {
+		if !incomplete && !rustFunctionRoot(n.FilePath, rustAttrs[n.ID]) {
 			filtered = append(filtered, entry)
 		}
 	}
@@ -631,6 +651,24 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 	})
 
 	return result
+}
+
+// rstest injects fixture functions by parameter name. In test files they
+// are live like harness roots, but are not runnable tests themselves.
+func rustFunctionRoot(file string, out []*graph.Edge) bool {
+	for _, e := range out {
+		if e.Kind != graph.EdgeAnnotated {
+			continue
+		}
+		name := graph.RustAnnotationName(e.To)
+		if graph.RustHarnessKind(name) != "" {
+			return true
+		}
+		if (name == "fixture" || name == "rstest::fixture" || name == "::rstest::fixture") && isTestFile(file) {
+			return true
+		}
+	}
+	return false
 }
 
 // collectDeadCodeCandidates is the candidate-set splitter for
@@ -1168,7 +1206,10 @@ func isPythonPropertyAccessor(n *graph.Node, out []*graph.Edge) bool {
 // keyword-visibility languages it trusts the recorded modifier; for
 // everything else it falls back to the name-based isExportedSymbol.
 func isExportedNode(n *graph.Node) bool {
-	if keywordVisibilityLangs[n.Language] {
+	// Only use Rust visibility for helpers in test files. In production,
+	// macro arguments and attribute strings can be the only callers.
+	rustTestFunction := n.Language == "rust" && n.Kind == graph.KindFunction && isTestFile(n.FilePath)
+	if keywordVisibilityLangs[n.Language] || rustTestFunction {
 		if v, ok := n.Meta["visibility"].(string); ok && v != "" {
 			// public / protected are reachable from outside the indexed
 			// graph (other packages, subclasses); private / package-private
