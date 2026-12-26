@@ -138,10 +138,8 @@ type rustDeferredCall struct {
 	isSelector    bool
 	localBinding  bool // bare call on a lexically bound value
 	isBareCall    bool // parsed identifier rather than a selector, path, or macro
-	// returnUsage is how the call site consumes the return value
-	// (graph.ReturnUsage* label), classified at capture time and
-	// stamped as edge Meta on the EdgeCalls emitted for this site.
-	returnUsage string
+	// callContext supplies the consumer syntax at edge emission.
+	callContext *sitter.Node
 	// viaMacro names the macro whose body the site was recovered from
 	// ("" for an ordinary call_expression). Recovered sites are token
 	// matches rather than parsed expressions, so consumers that want
@@ -333,7 +331,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				selfField:     rustSelfFieldReceiver(m.Captures["callm.receiver"].Node, src),
 				line:          expr.StartLine + 1,
 				isSelector:    true,
-				returnUsage:   classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
+				callContext:   expr.Node,
 			})
 
 		case m.Captures["callp.expr"] != nil:
@@ -341,7 +339,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			c := rustDeferredCall{
 				name:        m.Captures["callp.name"].Text,
 				line:        expr.StartLine + 1,
-				returnUsage: classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
+				callContext: expr.Node,
 			}
 			// The query only captures the scoped_identifier's trailing
 			// segment, so the qualifier (Foo / Self / crate / super /
@@ -364,7 +362,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				localBinding: rustCallHasLocalBinding(expr.Node, name, src),
 				isBareCall:   true,
 				line:         expr.StartLine + 1,
-				returnUsage:  classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
+				callContext:  expr.Node,
 			})
 
 		case m.Captures["callgm.expr"] != nil:
@@ -376,7 +374,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				selfField:     rustSelfFieldReceiver(m.Captures["callgm.receiver"].Node, src),
 				line:          expr.StartLine + 1,
 				isSelector:    true,
-				returnUsage:   classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
+				callContext:   expr.Node,
 			})
 
 		case m.Captures["callgp.expr"] != nil:
@@ -384,7 +382,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			c := rustDeferredCall{
 				name:        m.Captures["callgp.name"].Text,
 				line:        expr.StartLine + 1,
-				returnUsage: classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
+				callContext: expr.Node,
 			}
 			if fn := expr.Node.ChildByFieldName("function"); fn != nil {
 				if inner := fn.ChildByFieldName("function"); inner != nil {
@@ -398,7 +396,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			calls = append(calls, rustDeferredCall{
 				name:        m.Captures["callg.name"].Text,
 				line:        expr.StartLine + 1,
-				returnUsage: classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
+				callContext: expr.Node,
 			})
 		}
 	})
@@ -528,7 +526,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				}
 				edge.Meta["rust_recv"] = c.receiver
 			}
-			stampReturnUsage(edge, c.returnUsage)
+			stampRustReturnUsage(edge, c.callContext, src)
 			stampRustMacroOrigin(edge, c)
 			result.Edges = append(result.Edges, edge)
 			continue
@@ -555,7 +553,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				edge.Meta["rust_parent_glob"] = true
 			}
 		}
-		stampReturnUsage(edge, c.returnUsage)
+		stampRustReturnUsage(edge, c.callContext, src)
 		stampRustMacroOrigin(edge, c)
 		result.Edges = append(result.Edges, edge)
 	}
