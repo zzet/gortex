@@ -12,11 +12,13 @@ import (
 // Rust resolves use trees at the enclosing block or module, not file-wide.
 // Cache each scope once, including declarations after the expression.
 type rustValueUses struct {
-	src    []byte
-	scopes map[rustVariantByteRange]*rustValueScope
-	seen   map[string]bool
-	consts map[rustVariantFunction]string
-	result *parser.ExtractionResult
+	src     []byte
+	scopes  map[rustVariantByteRange]*rustValueScope
+	seen    map[string]bool
+	consts  map[rustVariantFunction]string
+	locals  map[rustVariantFunction]string
+	vscopes rustVariantScopes
+	result  *parser.ExtractionResult
 }
 
 type rustValueScope struct {
@@ -262,11 +264,40 @@ func (v *rustValueUses) emit(n *sitter.Node, kind graph.EdgeKind, owner string, 
 	if strings.ContainsAny(raw, " \t\r\n") {
 		raw = strings.Join(strings.Fields(raw), "")
 	}
+	// A function-local const is a real declaration node, but the file-wide
+	// value-ref pass deliberately ignores block locals (a same-named
+	// crate const must not win). The lexical ancestor chain decides here:
+	// the innermost enclosing block declaring the name owns the read.
+	if kind == graph.EdgeReferences && n.Type() == "identifier" && !strings.Contains(raw, "::") {
+		if id, ok := v.localConstTarget(n, raw); ok {
+			key := owner + "\x00local_read\x00" + id + "\x00" + strconv.Itoa(line)
+			if v.seen != nil && !v.seen[key] {
+				v.seen[key] = true
+				v.result.Edges = append(v.result.Edges, &graph.Edge{
+					From: owner, To: id, Kind: graph.EdgeReads,
+					FilePath: v.result.Nodes[0].FilePath, Line: line, Origin: graph.OriginASTResolved,
+				})
+			}
+			return true
+		}
+	}
 	resolved, globs := v.path(n, raw)
 	if resolved == "" {
 		return true
 	}
 	if kind == graph.EdgeReferences {
+		// The variant pass owns Type::Variant spellings (unit, tuple, and
+		// pattern forms) unless a block-local binding shadows the head, in
+		// which case this scoped value path is the only correct claim.
+		if _, _, shape := rustVariantPathShape(resolved); shape {
+			headName, _, _ := strings.Cut(raw, "::")
+			if v.vscopes.blocks == nil {
+				v.vscopes = rustVariantScopes{src: v.src, blocks: map[rustVariantByteRange]map[string]bool{}}
+			}
+			if !v.vscopes.mayShadow(n, headName) {
+				return true
+			}
+		}
 		// Bare reads need an explicit import. Same-file reads have their
 		// own value-ref pass. A Type::MEMBER still names its receiver type.
 		head, _, qualified := strings.Cut(resolved, "::")
@@ -322,4 +353,137 @@ func (v *rustValueUses) emit(n *sitter.Node, kind graph.EdgeKind, owner string, 
 		})
 	}
 	return true
+}
+
+// rustBlockLocalConstDecl returns the innermost enclosing block's
+// const/static declaration of name, following lexical blocks outward and
+// stopping at the enclosing function item. It does not consider let or
+// parameter bindings, which shadow separately (rustCallHasLocalBinding).
+func rustBlockLocalConstDecl(n *sitter.Node, name string, src []byte) *sitter.Node {
+	for p := n.Parent(); p != nil; p = p.Parent() {
+		if p.Type() == "function_item" {
+			return nil
+		}
+		if p.Type() != "block" {
+			continue
+		}
+		for item := range p.NamedChildren() {
+			if item.Type() != "const_item" && item.Type() != "static_item" {
+				continue
+			}
+			if nm := item.ChildByFieldName("name"); nm != nil && nm.Content(src) == name {
+				return item
+			}
+		}
+	}
+	return nil
+}
+
+// localConstTarget returns the block-local const/static node that owns a
+// bare read at n. A preceding let or parameter binding with the same
+// name shadows the const.
+func (v *rustValueUses) localConstTarget(n *sitter.Node, name string) (string, bool) {
+	if rustCallHasLocalBinding(n, name, v.src) {
+		return "", false
+	}
+	item := rustBlockLocalConstDecl(n, name, v.src)
+	if item == nil {
+		return "", false
+	}
+	if v.locals == nil {
+		v.locals = make(map[rustVariantFunction]string)
+		for _, decl := range v.result.Nodes {
+			if decl.Meta["rust_block_local"] != true {
+				continue
+			}
+			if decl.Kind == graph.KindConstant || decl.Meta["decl"] == "static" {
+				v.locals[rustVariantFunction{name: decl.Name, start: decl.StartLine, end: decl.EndLine}] = decl.ID
+			}
+		}
+	}
+	key := rustVariantFunction{name: name, start: int(item.StartPoint().Row) + 1, end: int(item.EndPoint().Row) + 1}
+	id := v.locals[key]
+	return id, id != ""
+}
+
+type rustUseLeaf struct {
+	path string
+	node *sitter.Node
+}
+
+// emitUseReferences records an actual reference from the enclosing owner
+// (the file node, or the enclosing function for a function-local use) to
+// every capitalized leaf a use tree binds: types, enums, variants and
+// constants, including grouped and aliased bindings. The full written
+// path travels in Meta so the resolver walks modules instead of matching
+// a bare name anywhere in the graph. Wildcards bind no specific name and
+// emit nothing; lowercase leaves (functions, modules) are owned by the
+// import and call passes.
+func (v *rustValueUses) emitUseReferences(decl *sitter.Node, owner string) {
+	if rustInactiveValueUse(decl, v.src) {
+		return
+	}
+	file := v.result.Nodes[0].FilePath
+	for _, leaf := range collectRustUseLeaves(decl.ChildByFieldName("argument"), "", v.src) {
+		path := strings.Join(strings.Fields(leaf.path), "")
+		last := rustLastPathSegment(path)
+		if path == "" || !isRustCapitalized(last) || last == "Self" || strings.ContainsAny(path, "<>[]()") {
+			continue
+		}
+		line := int(leaf.node.StartPoint().Row) + 1
+		key := owner + "\x00use\x00" + path + "\x00" + strconv.Itoa(line)
+		if v.seen != nil && v.seen[key] {
+			continue
+		}
+		if v.seen != nil {
+			v.seen[key] = true
+		}
+		v.result.Edges = append(v.result.Edges, &graph.Edge{
+			From: owner, To: graph.UnresolvedMarker + path, Kind: graph.EdgeReferences,
+			FilePath: file, Line: line, Origin: graph.OriginASTResolved,
+			Meta: map[string]any{"rust_value_path": path, "ref_context": "use"},
+		})
+	}
+}
+
+func collectRustUseLeaves(n *sitter.Node, prefix string, src []byte) []rustUseLeaf {
+	if n == nil {
+		return nil
+	}
+	text := func(c *sitter.Node) string {
+		if c == nil {
+			return ""
+		}
+		return strings.TrimSpace(c.Content(src))
+	}
+	switch n.Type() {
+	case "scoped_use_list":
+		return collectRustUseLeaves(n.ChildByFieldName("list"), prefix+text(n.ChildByFieldName("path"))+"::", src)
+	case "use_list":
+		var out []rustUseLeaf
+		for child := range n.NamedChildren() {
+			out = append(out, collectRustUseLeaves(child, prefix, src)...)
+		}
+		return out
+	case "use_wildcard":
+		return nil
+	case "use_as_clause":
+		return []rustUseLeaf{{path: prefix + text(n.ChildByFieldName("path")), node: n}}
+	case "identifier", "type_identifier", "scoped_identifier", "scoped_type_identifier":
+		path := text(n)
+		if path == "self" {
+			path = strings.TrimSuffix(prefix, "::")
+		} else {
+			path = prefix + path
+		}
+		return []rustUseLeaf{{path: path, node: n}}
+	default:
+		path := text(n)
+		if path == "self" {
+			path = strings.TrimSuffix(prefix, "::")
+		} else if path != "" {
+			path = prefix + path
+		}
+		return []rustUseLeaf{{path: path, node: n}}
+	}
 }

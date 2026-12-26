@@ -66,6 +66,7 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 	// type, so only the declaration site distinguishes them.
 	typeParams := rustDeclaredTypeParams(root, src)
 	values := rustValueUses{src: src, result: result, seen: seen}
+	variantScopes := rustVariantScopes{src: src, blocks: map[rustVariantByteRange]map[string]bool{}}
 
 	owner := func(line int) string {
 		if id := findEnclosingFunc(funcRanges, line); id != "" {
@@ -124,7 +125,8 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 		switch n.Type() {
 
 		case "use_declaration":
-			return false // imports are bindings, not reads of their last segment
+			values.emitUseReferences(n, owner(line))
+			return false // the use tree's own segments are not further reads
 
 		case "struct_expression":
 			if name := n.ChildByFieldName("name"); name != nil {
@@ -158,6 +160,15 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 				// view (EdgeInstantiates); any other associated function is
 				// a static-access reference. The base extractor's call pass
 				// already emits the EdgeCalls for the method itself.
+				// A capitalized callee segment is a tuple variant instead:
+				// the variant pass owns its enum and variant references
+				// unless the head is shadowed in this block.
+				if _, _, shape := rustVariantPathShape(fn.Content(src)); shape {
+					head, _, _ := strings.Cut(strings.TrimSpace(fn.Content(src)), "::")
+					if !variantScopes.mayShadow(fn, head) {
+						break
+					}
+				}
 				recv := rustScopedReceiverType(fn, src)
 				if recv == "" {
 					break
@@ -221,6 +232,14 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 			}
 			if p := n.Parent(); p != nil && p.Type() == "struct_expression" {
 				break // the literal already retained the complete path
+			}
+			if p := n.Parent(); p != nil && (p.Type() == "struct_pattern" || p.Type() == "tuple_struct_pattern") {
+				if _, _, shape := rustVariantPathShape(n.Content(src)); shape {
+					head, _, _ := strings.Cut(strings.TrimSpace(n.Content(src)), "::")
+					if !variantScopes.mayShadow(n, head) {
+						break // the variant pass owns the enum and variant links here
+					}
+				}
 			}
 			if n.Type() == "scoped_identifier" && values.emit(n, graph.EdgeReferences, owner(line), line) {
 				break

@@ -585,6 +585,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// casts, path / static access, derive attributes) the declaration-only
 	// type-use pass above does not cover. Owner attribution reuses the same
 	// funcRanges line map (file-node fallback).
+	emitRustMacroModules(root, filePath, fileID, src, result, seen)
 	emitRustReferenceForms(root, funcRanges, fileID, filePath, src, result)
 	emitRustVariantUses(root, fileID, filePath, src, result)
 	emitRustStdCalls(root, funcRanges, filePath, src, result)

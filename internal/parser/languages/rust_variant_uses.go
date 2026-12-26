@@ -53,10 +53,21 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 			seen[key] = true
 			result.Edges = append(result.Edges, &graph.Edge{From: owner, To: target, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred})
 		}
+		if field == "" {
+			// Retain the parent enum as its own reference: resolving the
+			// variant alone would lose the type a reader names here.
+			enumTarget := "unresolved::rust_variant_enum::" + typePath
+			enumKey := owner + "\x00" + enumTarget + "\x00" + strconv.Itoa(line)
+			if !seen[enumKey] {
+				seen[enumKey] = true
+				result.Edges = append(result.Edges, &graph.Edge{From: owner, To: enumTarget, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred})
+			}
+		}
 	}
 	// One walk: imports and declarations apply to the whole file, so macro
 	// paths are canonicalised after it has seen every use.
 	var macros []*sitter.Node
+	var bare []rustVariantBare
 	walkRustNodes(root, func(n *sitter.Node) bool {
 		switch n.Type() {
 		case "use_declaration":
@@ -83,9 +94,14 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 						emit(path, field.Content(src), field)
 					}
 				}
+			} else if name != nil && name.Type() == "type_identifier" {
+				bare = append(bare, rustVariantBare{node: name, structExpr: n})
 			}
 		case "struct_pattern", "tuple_struct_pattern":
 			if name := n.ChildByFieldName("type"); name != nil {
+				if name.Type() == "type_identifier" {
+					bare = append(bare, rustVariantBare{node: name, pattern: n})
+				}
 				path := name.Content(src)
 				emit(path, "", name)
 				for child := range n.NamedChildren() {
@@ -96,12 +112,74 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 					}
 				}
 			}
+		case "scoped_identifier":
+			// Unit variants (`Kind::Alpha`) and tuple variants
+			// (`Kind::Gamma(..)`) spell the same Type::Variant path in
+			// value position; the resolver only binds the edge when a
+			// variant (or an associated const of that name) really
+			// exists under the resolved type.
+			if rustVariantScopedClaim(n, src) {
+				emit(n.Content(src), "", n)
+			}
+		case "call_expression":
+			if fn := n.ChildByFieldName("function"); fn != nil && fn.Type() == "identifier" && isRustCapitalized(fn.Content(src)) {
+				bare = append(bare, rustVariantBare{node: fn, tupleCall: true})
+			}
+		case "identifier":
+			if isRustCapitalized(n.Content(src)) && rustValueOperand(n) {
+				bare = append(bare, rustVariantBare{node: n, unit: true})
+			}
 		case "macro_invocation":
 			macros = append(macros, n)
 			return false
 		}
 		return true
 	})
+	// Bare variant names (`Beta {}`, `Beta`, `Beta(..)`) only mean a variant
+	// when an import binds the name to a Type::Variant path, so they are
+	// resolved once every use in the file has been seen.
+	for _, b := range bare {
+		name := b.node.Content(src)
+		path := imports.canonical(name)
+		if path == name {
+			continue
+		}
+		if _, _, ok := rustVariantPathShape(path); !ok {
+			continue
+		}
+		if scopes.mayShadow(b.node, name) {
+			continue
+		}
+		if (b.unit || b.tupleCall) && rustCallHasLocalBinding(b.node, name, src) {
+			continue
+		}
+		emit(path, "", b.node)
+		if b.structExpr != nil {
+			if body := b.structExpr.ChildByFieldName("body"); body != nil {
+				for child := range body.NamedChildren() {
+					var field *sitter.Node
+					switch child.Type() {
+					case "field_initializer":
+						field = child.ChildByFieldName("field")
+					case "shorthand_field_initializer":
+						field = child.NamedChild(int(child.NamedChildCount()) - 1)
+					}
+					if field != nil {
+						emit(path, field.Content(src), field)
+					}
+				}
+			}
+		}
+		if b.pattern != nil && b.pattern.Type() == "struct_pattern" {
+			for child := range b.pattern.NamedChildren() {
+				if child.Type() == "field_pattern" {
+					if field := child.ChildByFieldName("name"); field != nil {
+						emit(path, field.Content(src), field)
+					}
+				}
+			}
+		}
+	}
 	for _, n := range macros {
 		name := n.ChildByFieldName("macro")
 		if name == nil {
@@ -181,6 +259,49 @@ func (s rustVariantScopes) blockNames(block *sitter.Node) map[string]bool {
 	}
 	s.blocks[key] = names
 	return names
+}
+
+type rustVariantBare struct {
+	node       *sitter.Node
+	structExpr *sitter.Node
+	pattern    *sitter.Node
+	unit       bool
+	tupleCall  bool
+}
+
+// rustVariantPathShape reports whether path spells Type::Variant with a
+// capitalized type and variant. The resolver is the authority on whether
+// the variant (or an associated const) exists under the resolved type.
+func rustVariantPathShape(path string) (string, string, bool) {
+	path = strings.Join(strings.Fields(path), "")
+	typePath, variant, ok := splitRustLastPath(path)
+	if !ok || strings.HasPrefix(typePath, "::") || !isRustCapitalized(rustLastPathSegment(typePath)) || !isRustCapitalized(variant) || strings.ContainsAny(path, "<>[]()") {
+		return "", "", false
+	}
+	head, _, _ := strings.Cut(typePath, "::")
+	if head == "Self" || head == "super" {
+		return "", "", false
+	}
+	return typePath, variant, true
+}
+
+// rustVariantScopedClaim decides whether a scoped_identifier in value or
+// pattern position names a variant (or an associated const) rather than a
+// module path, a receiver, or an import.
+func rustVariantScopedClaim(n *sitter.Node, src []byte) bool {
+	if _, _, ok := rustVariantPathShape(n.Content(src)); !ok {
+		return false
+	}
+	for p := n.Parent(); p != nil; p = p.Parent() {
+		switch p.Type() {
+		case "use_declaration", "scoped_use_list", "use_as_clause", "scoped_identifier", "scoped_type_identifier",
+			"field_expression", "generic_function", "struct_expression", "type_cast_expression":
+			return false
+		case "source_file":
+			return true
+		}
+	}
+	return true
 }
 
 func splitRustLastPath(value string) (string, string, bool) {

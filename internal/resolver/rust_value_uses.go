@@ -155,9 +155,15 @@ func (l *rustValueLookup) lookup(file, scope, item string, public bool) *graph.N
 			}
 			return nil
 		}
-		if n.Kind == graph.KindType && l.kind == graph.EdgeReferences && !strings.Contains(rest, "::") {
+		if n.Kind == graph.KindType && (l.kind == graph.EdgeReferences || l.kind == graph.EdgeInstantiates) && !strings.Contains(rest, "::") {
 			member := l.get(n.ID + "." + rest)
-			if member != nil && member.Kind == graph.KindConstant && (!public || member.Meta["visibility"] == "public") {
+			if member != nil && member.Kind == graph.KindConstant && l.kind == graph.EdgeReferences && (!public || member.Meta["visibility"] == "public") {
+				return member
+			}
+			// A Type::Variant value path (unit or tuple form) names the
+			// variant declaration under its enum; the enum's own
+			// visibility was already checked above for public paths.
+			if member != nil && member.Kind == graph.KindVariable && member.Meta["kind"] == "enum_variant" {
 				return member
 			}
 			return nil

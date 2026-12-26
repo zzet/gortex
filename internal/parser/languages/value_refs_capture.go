@@ -68,6 +68,11 @@ func captureValueRefCandidatesWithGoWork(result *parser.ExtractionResult, root *
 			if p := n.Parent(); p != nil && p.Type() == "scoped_identifier" {
 				return
 			}
+			// A block-local const owns this read; the value-uses pass
+			// already emitted its link, so no file-scope candidate.
+			if rustBlockLocalConstDecl(n, name, src) != nil && !rustCallHasLocalBinding(n, name, src) {
+				return
+			}
 		}
 		line := int(n.StartPoint().Row) + 1
 		fromID := findEnclosingFunc(funcRanges, line)
