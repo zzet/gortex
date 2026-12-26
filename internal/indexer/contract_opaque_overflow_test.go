@@ -168,6 +168,29 @@ func TestContractOpaqueOverflowRunsColdAndTracksProducerEdits(t *testing.T) {
 	}
 }
 
+// A file near the key limit of a receipt gets another name for each of its functions.
+// Its old and its new keys do not fit into one receipt, but each of them does.
+func TestContractReceiptOfALargeFileWithNewNames(t *testing.T) {
+	source := func(name string) string {
+		var b strings.Builder
+		b.WriteString("package fixture\n")
+		for i := range contractCoreReceiptKeyLimit/4 - 10 {
+			fmt.Fprintf(&b, "func %s%d() int { return %d }\n", name, i, i)
+		}
+		return b.String()
+	}
+	f := newContractJobFixture(t, map[string]string{"large.go": source("Before"), "helper.go": jobHelper})
+	for _, name := range []string{"After", "Later"} {
+		f.save("large.go", source(name))
+		row, _, err := f.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", "fixture/large.go")
+		require.NoError(t, err)
+		require.True(t, row.Accepted)
+		require.Greater(t, len(row.ProducedKeys), contractCoreReceiptKeyLimit/2, "the receipt lists its names")
+		require.NotEmpty(t, f.store.FindNodesByName(name+"0"))
+	}
+	require.Empty(t, f.store.FindNodesByName("Before0"))
+}
+
 func TestContractOpaqueOverflowSourceMoveCannotReuseContent(t *testing.T) {
 	files := map[string]string{"routes.go": opaqueRouteSource("/race-before"), "helper.go": jobHelper}
 	f := newContractJobFixture(t, files)

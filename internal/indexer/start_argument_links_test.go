@@ -18,6 +18,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/search"
 )
@@ -29,15 +30,17 @@ type startWorkspace struct {
 	repos []config.RepoEntry
 	store graph.Store
 	mi    *MultiIndexer
+	// languages are what the workspace parses besides Go.
+	languages []parser.Extractor
 	// repeats counts the resolves repeated because the store refused a write.
 	repeats int
 }
 
 // newStartWorkspace starts on an empty store, so every file is parsed and the
 // whole graph is resolved. files are named <repository>/<path>.
-func newStartWorkspace(t *testing.T, files map[string]string) *startWorkspace {
+func newStartWorkspace(t *testing.T, files map[string]string, languages ...parser.Extractor) *startWorkspace {
 	t.Helper()
-	w := &startWorkspace{t: t, store: builderOpenStore(t, "links")}
+	w := &startWorkspace{t: t, store: builderOpenStore(t, "links"), languages: languages}
 	roots := make(map[string]string)
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		repo, rel, _ := strings.Cut(name, "/")
@@ -70,7 +73,11 @@ func (w *startWorkspace) open() {
 	require.NoError(w.t, cfg.Save())
 	manager, err := config.NewConfigManager(cfg.ConfigPath())
 	require.NoError(w.t, err)
-	mi := NewMultiIndexer(w.store, newTestRegistry(), search.NewNull(), manager, zap.NewNop())
+	registry := newTestRegistry()
+	for _, language := range w.languages {
+		registry.Register(language)
+	}
+	mi := NewMultiIndexer(w.store, registry, search.NewNull(), manager, zap.NewNop())
 	w.t.Cleanup(func() { require.NoError(w.t, mi.Close(context.Background())) })
 	w.mi = mi
 }
@@ -125,8 +132,8 @@ func (w *startWorkspace) startAgain(between, ready func()) map[string]DerivedInv
 			if err != nil {
 				return err
 			}
+			require.False(w.t, result != nil && result.FullRetrack)
 			if result != nil && result.StaleFileCount > 0 {
-				require.False(w.t, result.FullRetrack)
 				plans[repo.Name] = result.DerivedInvalidation
 				files = append(files, result.DerivedInvalidation.Files...)
 			}

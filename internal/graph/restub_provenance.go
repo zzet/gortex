@@ -1,6 +1,13 @@
 package graph
 
-import "maps"
+import (
+	"maps"
+	"strings"
+)
+
+// FormerTargetMeta is the key of the link that an edge remembers for later saves. It is
+// a note of the passes over the graph and nothing that a reader of the edge is told.
+const FormerTargetMeta = "former_target"
 
 // Restub provenance handoff.
 //
@@ -19,11 +26,20 @@ import "maps"
 // tier), and always drops the transient keys. The restub pass (indexer) and the
 // incoming-resolve pass (resolver) live in different packages, so this handoff
 // rides the edge Meta between them.
+//
+// The restub keys end with that pass. Who finds them takes the edge for one that no pass
+// has decided: a mutation receipt leaves its file out of the files to resolve, and the
+// next restore would hand an old tier to a link made since. FormerTargetMeta, which may
+// stay for longer, says nothing about the present state of the edge, and only a pass
+// that links an open edge reads it (FormerTargets).
 const (
 	metaRestubPrevTo     = "restub_prev_to"
 	metaRestubPrevOrigin = "restub_prev_origin"
 	metaRestubPrevTier   = "restub_prev_tier"
 	metaRestubPrevConf   = "restub_prev_conf"
+	metaRestubOthers     = "restub_others"
+	metaRestubWaits      = "restub_waits"
+	metaRestubMark       = "restub_mark"
 	metaParkedPrevTo     = "parked_prev_to"
 )
 
@@ -42,7 +58,110 @@ func StashRestubProvenance(e *Edge) {
 	e.Meta[metaRestubPrevOrigin] = e.Origin
 	e.Meta[metaRestubPrevTier] = e.Tier
 	e.Meta[metaRestubPrevConf] = e.Confidence
+	delete(e.Meta, metaRestubMark)
 	e.Origin, e.Tier, e.Confidence = "", "", 0
+}
+
+// MarkRestub notes on a parked e a checksum of what its target was like, which goes away
+// with this save. With the note, e remembers the link after the pass that looks at it
+// next, whether that leaves it open or links it elsewhere: until the target is back, a
+// later save parks it again, or its own file is read again.
+//
+// file is that of the target that goes now. A link that e had before that one stays in
+// its memory only if it led to the same file: a type gets back the name that it had. No
+// import tells the two apart then. Between files it does, or a rule for names.
+func MarkRestub(e *Edge, mark, file string) {
+	if !HasRestubProvenance(e) {
+		return
+	}
+	if older := FormerTargets(e); len(older) > 0 && !strings.HasPrefix(older[0].ID, file+"::") {
+		delete(e.Meta, FormerTargetMeta)
+	}
+	if mark != "" {
+		e.Meta[metaRestubMark] = mark
+	}
+}
+
+// FormerTarget is a link that an edge had until a save took its target away.
+type FormerTarget struct {
+	ID, Mark, Origin, Tier string
+	Confidence             float64
+	Waits                  bool   // see ConfineRestub
+	Others                 string // see ConfineRestub
+}
+
+// FormerTargets returns the links that e remembers, the latest first: the one that a
+// save has just taken from it, and one from before.
+func FormerTargets(e *Edge) []FormerTarget {
+	if e == nil || e.Meta == nil {
+		return nil
+	}
+	var links []FormerTarget
+	if link := stashedLink(e); link.Mark != "" {
+		links = append(links, link)
+	}
+	if kept, ok := e.Meta[FormerTargetMeta].(map[string]any); ok {
+		link := FormerTarget{Waits: kept["waits"] == true}
+		link.Others, _ = kept["others"].(string)
+		link.ID, _ = kept["to"].(string)
+		link.Mark, _ = kept["mark"].(string)
+		link.Origin, _ = kept["origin"].(string)
+		link.Tier, _ = kept["tier"].(string)
+		link.Confidence, _ = kept["confidence"].(float64)
+		links = append(links, link)
+	}
+	return links
+}
+
+// stashedLink returns the link that a save has just taken from e, with a mark or without.
+func stashedLink(e *Edge) FormerTarget {
+	link := FormerTarget{Waits: e.Meta[metaRestubWaits] == true}
+	link.Others, _ = e.Meta[metaRestubOthers].(string)
+	link.ID, _ = e.Meta[metaRestubPrevTo].(string)
+	link.Mark, _ = e.Meta[metaRestubMark].(string)
+	link.Origin, _ = e.Meta[metaRestubPrevOrigin].(string)
+	link.Tier, _ = e.Meta[metaRestubPrevTier].(string)
+	link.Confidence, _ = e.Meta[metaRestubPrevConf].(float64)
+	return link
+}
+
+// LastLink returns the last link that e had, if it remembers one: from before the save
+// that parked e, or an earlier one that has left it open.
+func LastLink(e *Edge) FormerTarget {
+	if HasRestubProvenance(e) {
+		return stashedLink(e)
+	}
+	if links := FormerTargets(e); len(links) > 0 {
+		return links[0]
+	}
+	return FormerTarget{}
+}
+
+// RegainTarget gives e a link back that it remembers, as it was, and drops the memory,
+// also of another link that a guard has refused in the meantime.
+func RegainTarget(e *Edge, link FormerTarget) {
+	e.To, e.Origin, e.Tier, e.Confidence = link.ID, link.Origin, link.Tier, link.Confidence
+	dropRestubStash(e)
+	delete(e.Meta, FormerTargetMeta)
+	delete(e.Meta, "guard_reverted")
+}
+
+// dropRestubStash ends the save that parked e. If its target is gone, e remembers it
+// under FormerTargetMeta from now on.
+func dropRestubStash(e *Edge) {
+	if mark, _ := e.Meta[metaRestubMark].(string); mark != "" {
+		if link := FormerTargets(e)[0]; link.ID != e.To {
+			e.Meta[FormerTargetMeta] = map[string]any{"to": link.ID, "mark": link.Mark, "origin": link.Origin,
+				"tier": link.Tier, "confidence": link.Confidence, "waits": link.Waits, "others": link.Others}
+		}
+	}
+	delete(e.Meta, metaRestubPrevTo)
+	delete(e.Meta, metaRestubPrevOrigin)
+	delete(e.Meta, metaRestubPrevTier)
+	delete(e.Meta, metaRestubPrevConf)
+	delete(e.Meta, metaRestubOthers)
+	delete(e.Meta, metaRestubWaits)
+	delete(e.Meta, metaRestubMark)
 }
 
 // RestoreRestubProvenance re-applies stashed provenance to e when e is now
@@ -68,28 +187,60 @@ func RestoreRestubProvenance(e *Edge) bool {
 		prevOrigin, _ := e.Meta[metaRestubPrevOrigin].(string)
 		prevTier, _ := e.Meta[metaRestubPrevTier].(string)
 		prevConf, _ := e.Meta[metaRestubPrevConf].(float64)
-		// Restore only when the stashed provenance is at least as strong as
-		// the fresh tier the resolver assigned. An idempotent rebind keeps a
-		// stashed compiler-grade tier over a fresh heuristic one, while a
-		// fresh proof is never discarded in favor of weaker stashed text
-		// evidence. A different target never reaches this branch.
-		stashRank := OriginRank(EffectiveOriginFor(e.Kind, prevOrigin, prevConf, e.Meta))
-		curRank := OriginRank(e.EffectiveOrigin())
-		restore := stashRank > curRank ||
-			(stashRank == curRank && prevConf > e.Confidence) ||
-			(stashRank == curRank && prevConf == e.Confidence && (prevOrigin != "" || e.Origin == ""))
-		if restore {
+		// The link is as it was unless this pass has a stronger proof for it. A guess that
+		// is found again is no new evidence: it keeps its origin, also an empty one, and
+		// its confidence. Readers tell an empty origin from OriginTextMatched, although
+		// both have the same rank here.
+		stashed := EffectiveOriginFor(e.Kind, prevOrigin, prevConf, e.Meta)
+		if OriginRank(stashed) >= OriginRank(e.EffectiveOrigin()) {
 			e.Origin = prevOrigin
 			e.Tier = prevTier
 			e.Confidence = prevConf
 			restored = true
 		}
 	}
-	delete(e.Meta, metaRestubPrevTo)
-	delete(e.Meta, metaRestubPrevOrigin)
-	delete(e.Meta, metaRestubPrevTier)
-	delete(e.Meta, metaRestubPrevConf)
+	dropRestubStash(e)
 	return restored
+}
+
+// FollowLastTarget gives e the provenance that its last link had when the resolver knows
+// that e.To is that same declaration, wherever it is now, and drops the memory. A
+// language server has confirmed the old place only.
+func FollowLastTarget(e *Edge) {
+	link := LastLink(e)
+	if link.ID == "" {
+		return
+	}
+	if link.ID != e.To && OriginRank(link.Origin) > OriginRank(OriginASTResolved) {
+		link.Origin, link.Tier = OriginASTResolved, ""
+	}
+	link.ID = e.To
+	RegainTarget(e, link)
+}
+
+// ConfineRestub notes on a parked e that no rule for names may link it, because its
+// target is away and only looks like others of the name. others are the files that have
+// those, one per line: e may follow its target into another file, but into none of them.
+// The note goes with the memory.
+func ConfineRestub(e *Edge, others string) {
+	if HasRestubProvenance(e) {
+		e.Meta[metaRestubWaits] = true
+		if others != "" {
+			e.Meta[metaRestubOthers] = others
+		}
+	}
+}
+
+// RestubConfined reports whether ConfineRestub, in this save or an earlier one, has
+// noted files on e that it may not go to.
+func RestubConfined(e *Edge) bool {
+	return LastLink(e).Others != ""
+}
+
+// RestubWaits reports whether ConfineRestub, in this save or an earlier one, has noted
+// anything on e: its name alone says nothing.
+func RestubWaits(e *Edge) bool {
+	return LastLink(e).Waits
 }
 
 // HasRestubProvenance reports whether e still carries the restub stash — the
@@ -211,6 +362,7 @@ func ClearReplacedTarget(e *Edge) {
 	for _, key := range []string{
 		ReplacedTargetMeta, metaReplacedStub, metaReplacedCrossRepo, metaReplacedLabel,
 		metaRestubPrevTo, metaRestubPrevOrigin, metaRestubPrevTier, metaRestubPrevConf,
+		metaRestubOthers, metaRestubWaits, metaRestubMark, FormerTargetMeta,
 	} {
 		delete(e.Meta, key)
 	}

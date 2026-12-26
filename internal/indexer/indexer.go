@@ -705,6 +705,11 @@ type Indexer struct {
 	// surviving importers of a deleted file (deletion_importers.go). Set and
 	// cleared by reindexIncrementalFilesBatched, under the repository lane.
 	forcedReparse map[string]struct{}
+	// deletionImporters are those importers, by graph path.
+	deletionImporters map[string]struct{}
+	// addedFiles are the graph paths that a batch has read and that had no rows
+	// before, until importersOfAddedFiles takes them (added_importers.go).
+	addedFiles []string
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
@@ -5882,6 +5887,7 @@ func (idx *Indexer) indexFile(
 	}
 	priorEndpointFiles := outgoingEndpointFilesOfIDs(idx.graph, viewmetrics.ReplaceWindowSiteIndexFile, priorIDs)
 	var legacyCarried, coChange []*graph.Edge
+	var sharedNodes []*graph.Node
 	var bindingCallers []string
 	var oldFuncIDs []string
 	var renamedRequireCallers []string
@@ -5910,7 +5916,7 @@ func (idx *Indexer) indexFile(
 		var npmConsumers, batchRenamed []string
 		var err error
 		if len(legacyIDs) == 0 {
-			legacyCarried, npmConsumers, batchRenamed, err = idx.restubIncomingRefsForReplacement(graphPath, result, !parseSkipped(extractionNodes(result)), &bindingCallers, markerBatch)
+			legacyCarried, npmConsumers, batchRenamed, err = idx.restubIncomingRefsForReplacement(graphPath, result, !parseSkipped(extractionNodes(result)), &bindingCallers, &sharedNodes, markerBatch)
 		} else {
 			// Extraction is still unprefixed here. Build only the identity surface
 			// needed by the same incoming frontier used by the structural batch.
@@ -5930,6 +5936,7 @@ func (idx *Indexer) indexFile(
 			stages := []*incrementalBatchStage{stage}
 			legacyCarried, npmConsumers, batchRenamed, err = restubIncomingRefsFromViewWithCallers(idx.graph, stages, loadIncrementalPriorView(idx.graph, stages), markerBatch)
 			bindingCallers = stage.bindingCallers
+			sharedNodes = stage.sharedNodes
 		}
 		if err != nil {
 			return err
@@ -6056,7 +6063,8 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			evictExisting(nil)
-			idx.graph.AddBatch([]*graph.Node{n}, coChange)
+			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesInto(legacyCarried, sharedNodes), coChange...))
+			idx.indexSharedAnnotations([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
 			endReplace()
 			endFileReplace()
 			flushRenamedRequireCallers()
@@ -6090,7 +6098,8 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			evictExisting(nil)
-			idx.graph.AddBatch([]*graph.Node{n}, coChange)
+			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesInto(legacyCarried, sharedNodes), coChange...))
+			idx.indexSharedAnnotations([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
 			endReplace()
 			endFileReplace()
 			flushRenamedRequireCallers()
@@ -6306,7 +6315,7 @@ func (idx *Indexer) indexFile(
 	if ledgerStamped {
 		stampReparseLedger(result.Nodes)
 	}
-	idx.graph.AddBatch(result.Nodes, append(append(result.Edges, legacyCarried...), coChange...))
+	idx.graph.AddBatch(append(slices.Clip(result.Nodes), sharedNodes...), append(append(result.Edges, legacyCarried...), coChange...))
 	endReplace()
 	idx.persistFileMeta(relPath, src, result)
 	endFileReplace()
@@ -6334,7 +6343,7 @@ func (idx *Indexer) indexFile(
 	if batcher != nil {
 		ftsItems = make([]graph.SymbolFTSItem, 0, len(result.Nodes))
 	}
-	for _, n := range result.Nodes {
+	for _, n := range append(slices.Clip(result.Nodes), sharedNodes...) {
 		if !idx.shouldIndexForSearch(n) {
 			continue
 		}
@@ -6869,23 +6878,24 @@ func (idx *Indexer) reresolveFileScopedRaw(filePath string) error {
 // resolver uses, so this behaves identically on the in-memory and disk
 // stores.
 func (idx *Indexer) restubIncomingRefs(graphPath string) ([]string, error) {
-	_, npmConsumers, _, err := idx.restubIncomingRefsForReplacement(graphPath, nil, true, nil, nil)
+	_, npmConsumers, _, err := idx.restubIncomingRefsForReplacement(graphPath, nil, true, nil, nil, nil)
 	return npmConsumers, err
 }
 
 // jsBindings is false for a skipped parse, which says nothing about exports.
-func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *parser.ExtractionResult, jsBindings bool, bindingCallers *[]string, markerBatch *reparsePendingEnrichmentBatch) ([]*graph.Edge, []string, []string, error) {
+func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *parser.ExtractionResult, jsBindings bool, bindingCallers *[]string, sharedNodes *[]*graph.Node, markerBatch *reparsePendingEnrichmentBatch) ([]*graph.Edge, []string, []string, error) {
 	nodes := idx.graph.GetFileNodes(graphPath)
 	if len(nodes) == 0 {
 		return nil, nil, nil, nil
 	}
-	var survivingIDs map[string]struct{}
+	var survivingIDs idKinds
 	if result != nil {
 		freshNodes := extractionNodes(result)
-		survivingIDs = make(map[string]struct{}, len(freshNodes))
+		survivingIDs = make(idKinds, len(freshNodes))
 		for _, fn := range freshNodes {
 			if fn != nil && fn.ID != "" {
-				survivingIDs[idx.prefixPath(fn.ID)] = struct{}{}
+				id := idx.prefixPath(fn.ID)
+				survivingIDs[id] = append(survivingIDs[id], fn.Kind)
 			}
 		}
 	}
@@ -6924,7 +6934,26 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 	}
 	typeOwners := newGoTypeOwners(idx.graph, evicted, idx.prefixedGoTypes(extractionNodes(result)))
 	batch = append(batch, typeOwners.linksToAddedTypes()...)
+	rustMoves := resolver.NewRustMoves(idx.graph, result, resolver.RustRenames(map[string]*parser.ExtractionResult{graphPath: result}))
+	marks := resolver.NewTargetMarks(nodes, extractionNodes(result))
 	for _, n := range nodes {
+		if isSharedAnnotationNode(n) {
+			statedAt := ""
+			if _, stated := survivingIDs[n.ID]; stated {
+				statedAt = graphPath
+			}
+			links, owner := carrySharedAnnotation(n, inEdges[n.ID], func(e *graph.Edge) bool {
+				_, fromEvicted := evicted[e.From]
+				return !fromEvicted && e.FilePath != graphPath
+			}, statedAt)
+			if len(links) > 0 {
+				carried = append(carried, links...)
+				if owner != nil && sharedNodes != nil {
+					*sharedNodes = append(*sharedNodes, owner)
+				}
+				continue
+			}
+		}
 		if jsModule && n != nil && (!fileSurvives || n.Kind != graph.KindFile) {
 			var files []string
 			carried, batch, files = partitionJSImports(inEdges[n.ID], evicted, fresh, n, fileSurvives, carriedSeen, carried, batch, files)
@@ -7023,6 +7052,14 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				// rebinds to the same target (idempotent re-parse); a deleted or
 				// moved target leaves the stub honestly unresolved.
 				graph.StashRestubProvenance(e)
+				if !survivingIDs.keeps(n) {
+					marks.Note(e, n)
+					rustMoves.Park(e, n)
+				} else if marks.Shifted(n) {
+					marks.Note(e, n)
+				} else {
+					graph.MarkRestub(e, "", n.FilePath) // it follows its target of today from now on
+				}
 				e.To = goModuleRestubTarget(e, edgeStub)
 				if e.To != edgeStub {
 					e.CrossRepo, e.ConfidenceLabel = false, ""

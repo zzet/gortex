@@ -63,6 +63,7 @@ type reuseKey struct {
 type reuseVal struct {
 	to         string
 	target     *graph.Node // set under the plain key only
+	openAt     []int       // lines where another reference with the key is open (linksOfDeletionImporter)
 	confidence float64
 	confLabel  string
 	origin     string
@@ -297,9 +298,12 @@ func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) 
 }
 
 // collectAddedNames adds to names every name that fresh declares more often
-// than prior does for one kind and receiver. It ignores IDs, because some
-// contain a line and change when the declaration only moves.
+// than prior does for one kind and receiver. It does not compare IDs, because
+// some contain a line and change when the declaration only moves. Of several
+// declarations with one ID, such as a field and a method of the same name in
+// Rust, the store has only the last one, so only that one counts in fresh.
 func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
+	fresh, _ = storedExtractionIdentities(fresh, nil)
 	type declaration struct {
 		kind           graph.NodeKind
 		receiver, name string
@@ -356,7 +360,7 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 		return nil
 	}
 	v := reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
-	if v != nil && otherGoForm(e, v.target) {
+	if v != nil && (otherGoForm(e, v.target) || slices.Contains(v.openAt, e.Line)) {
 		return nil
 	}
 	return v
@@ -726,7 +730,7 @@ func reuseKeyClaimant(e *graph.Edge) bool {
 // A Rust import can change providers while the call itself is unchanged.
 // Neither the reuse key nor the same-line carry encodes the use tree.
 func rustImportedCall(e *graph.Edge) bool {
-	return e.CrossRepo && e.Kind == graph.EdgeCalls && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil)
+	return e.Kind == graph.EdgeCalls && (e.Meta["resolution"] == "rust_use" || e.CrossRepo && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil))
 }
 
 func reusableResolvedEdge(e *graph.Edge) bool {
@@ -785,7 +789,7 @@ func edgeReceiverType(e *graph.Edge) string {
 // an unresolved target has been replaced by a symbol ID.
 type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
-	storeBinding, refContext                          string
+	storeBinding, refContext, csharpReceiver          string
 	rustParentGlob                                    bool
 }
 
@@ -797,8 +801,20 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
+		csharpReceiver:   csharpReceiver(e),
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 	}
+}
+
+// csharpReceiver returns what stands before the member in a C# call, if the file does not
+// tell its type. That may be the name of a class. StringAssert.AreEqual of the repository
+// and Assert.AreEqual of a library are then two calls, and only the first has a target.
+func csharpReceiver(e *graph.Edge) string {
+	switch path.Ext(e.FilePath) {
+	case ".cs", ".razor", ".cshtml":
+		return stringMeta(e.Meta, "receiver_name")
+	}
+	return ""
 }
 
 // reuseKey keeps the ordinary map key small enough to store inline. Most
@@ -810,7 +826,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.csharpReceiver} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}
