@@ -6259,6 +6259,7 @@ func (idx *Indexer) indexFile(
 	}
 
 	idx.applyRepoPrefix(result.Nodes, result.Edges)
+	carryRustTestMountFiles(graphPath, priorNodes, result.Nodes)
 	evictExisting(result.Nodes)
 
 	// Reuse prior resolutions for edges whose source-side shape is unchanged

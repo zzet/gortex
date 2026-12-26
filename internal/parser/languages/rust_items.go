@@ -89,7 +89,9 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 		From: fileID, To: id, Kind: graph.EdgeDefines,
 		FilePath: filePath, Line: int(def.StartPoint().Row) + 1,
 	})
+	first := len(result.Edges)
 	emitRustAnnotationEdges(rustCollectAttributes(def), id, filePath, src, result, annotationSeen)
+	recordRustPathHint(result.Edges[first:], meta, def, src)
 	return id
 }
 

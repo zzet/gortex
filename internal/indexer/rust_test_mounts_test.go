@@ -147,6 +147,114 @@ fn run() { checks::scenario(&Book); }`
 	check([]string{nested, two + "::run"}, owners)
 }
 
+type rustMountReadTracker struct {
+	graph.Store
+	reads map[string]bool
+}
+
+func (g *rustMountReadTracker) GetFileNodes(file string) []*graph.Node {
+	g.reads[file] = true
+	return g.Store.GetFileNodes(file)
+}
+
+func (g *rustMountReadTracker) GetFileNodesByPaths(files []string) map[string][]*graph.Node {
+	for _, file := range files {
+		g.reads[file] = true
+	}
+	return g.Store.GetFileNodesByPaths(files)
+}
+
+func (g *rustMountReadTracker) GetOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
+	for _, id := range ids {
+		file, _, _ := strings.Cut(id, "::")
+		g.reads[file] = true
+	}
+	return g.Store.GetOutEdgesByNodeIDs(ids)
+}
+
+func TestRustPathMountScopedPackages(t *testing.T) {
+	dir := t.TempDir()
+	const root = `#[path = "../common/mod.rs"] mod common;
+#[test] fn run() { common::check(); }`
+	idx := newRustMountIndexer(t, dir, map[string]string{
+		"Cargo.toml":          "[package]\nname = 'outer'\n[workspace]\nmembers = ['inner']\n",
+		"tests/profile.rs":    root,
+		"common/mod.rs":       "pub fn check() { outer::verify(); }",
+		"src/lib.rs":          "pub fn verify() {}",
+		"inner/Cargo.toml":    "[package]\nname = 'inner'\n",
+		"inner/tests/run.rs":  root,
+		"inner/common/mod.rs": "pub fn check() { inner::verify(); }",
+		"inner/src/lib.rs":    "pub fn verify() {}",
+	})
+	g := &rustMountReadTracker{Store: idx.graph, reads: make(map[string]bool)}
+	const file = "inner/src/lib.rs"
+	writeWorkspaceFile(t, dir, file, "pub fn verify() { let _ = 1; }")
+	require.NoError(t, idx.IndexFile(filepath.Join(dir, file)))
+	resolver.RunFrameworkSynthesizersScopedForFiles(g, nil, []string{file}, false)
+	require.True(t, g.reads["inner/common/mod.rs"])
+	require.NotContains(t, g.reads, "common/mod.rs")
+	require.NotContains(t, g.reads, "tests/profile.rs")
+	for _, pkg := range []string{"", "inner/"} {
+		var got []string
+		for _, e := range g.GetOutEdges(pkg + "common/mod.rs::check") {
+			if e.Kind == graph.EdgeCalls {
+				got = append(got, e.To)
+			}
+		}
+		require.Equal(t, []string{pkg + "src/lib.rs::verify"}, got)
+	}
+}
+
+func TestRustPathMountManifestOnly(t *testing.T) {
+	dir := t.TempDir()
+	const manifest = "app/Cargo.toml"
+	const pkg = "[package]\nname = 'app'\nedition = '2021'\n"
+	const disabled = pkg + "autotests = false\n"
+	const test = "[[test]]\nname = 'smoke'\npath = 'checks/smoke.rs'\n"
+	const root = `use app::Book;
+#[path = "../../shared"] mod suite {
+    #[path = "cases.rs"] mod checks;
+    #[test] fn run() { checks::scenario(&crate::Book); }
+}`
+	const fixture = "use crate::Book;\npub fn scenario(book: &Book) { Book::decide(book); }"
+	idx := newRustMountIndexer(t, dir, map[string]string{
+		manifest:              pkg,
+		"app/src/lib.rs":      "pub struct Book; impl Book { pub fn decide(&self) {} }",
+		"app/tests/auto.rs":   root,
+		"app/checks/smoke.rs": root,
+		"shared/cases.rs":     fixture,
+	})
+	g := idx.graph
+	save := func(file, body string) {
+		t.Helper()
+		writeWorkspaceFile(t, dir, file, body)
+		require.NoError(t, idx.IndexFile(filepath.Join(dir, file)))
+		resolver.RunFrameworkSynthesizersScopedForFiles(g, nil, []string{file}, false)
+	}
+	check := func(want ...string) {
+		t.Helper()
+		var got []string
+		for _, e := range g.GetOutEdges("shared/cases.rs::scenario") {
+			if e.Kind == graph.EdgeCalls && !graph.IsUnresolvedTarget(e.To) {
+				require.Equal(t, "app/src/lib.rs::Book.decide", e.To)
+				got = append(got, e.Meta["rust_test_targets"].(string))
+			}
+		}
+		require.Equal(t, want, got)
+	}
+	check("app/tests/auto.rs")
+	save("shared/cases.rs", "\n"+fixture)
+	check("app/tests/auto.rs")
+	save(manifest, disabled)
+	check()
+	save(manifest, disabled+test)
+	check("app/checks/smoke.rs")
+	save(manifest, disabled+strings.Replace(test, "checks/smoke.rs", "tests/auto.rs", 1))
+	check("app/tests/auto.rs")
+	save(manifest, disabled)
+	check()
+}
+
 func TestRustPathMountSharedTargets(t *testing.T) {
 	const shared = "common/scenarios.rs"
 	const scenario = shared + "::scenario"

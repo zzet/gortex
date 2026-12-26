@@ -96,53 +96,53 @@ func indexRustTestMounts(g graph.Store, files rustMountFiles) *rustMountIndex {
 	idx.files = make(map[string]string)
 	idx.modules = make(map[rustMountSite][]*rustTestModule)
 	idx.sources = make(map[rustMountSite]*rustMountSource)
-	auto := make(map[string][]string)
-	var manifests map[string]*graph.Node
 	if exact {
-		manifests = idx.loadScoped(scoped.scope, g.GetInEdgesByNodeIDs(annotations), files, auto)
-	} else {
-		repos := make(map[string]bool)
-		for n := range g.NodesByKind(graph.KindPackage) {
-			if n.Meta["rust_module_path"] != nil {
-				repos[n.RepoPrefix] = true
-			}
-			idx.declare(n)
-		}
-		if len(repos) == 0 {
-			return idx
-		}
-		var ids []string
-		for file := range graph.FileNodeIdentitiesSeq(g, nil) {
-			if !repos[file.RepoPrefix] {
-				continue
-			}
-			if path.Base(file.FilePath) == "Cargo.toml" {
-				ids = append(ids, file.ID)
-			}
-			if file.Language != "rust" {
-				continue
-			}
-			idx.files[file.FilePath] = file.RepoPrefix
-			if manifest := rustAutoTestManifest(file.FilePath); manifest != "" {
-				auto[manifest] = append(auto[manifest], file.FilePath)
-			}
-		}
-		manifests = g.GetNodesByIDs(ids)
+		idx.loadScoped(scoped.scope, g.GetInEdgesByNodeIDs(annotations), files)
+		return idx
 	}
-	for _, manifest := range manifests {
-		idx.indexPackage(manifest, auto[manifest.FilePath], files)
+	repos := make(map[string]bool)
+	for n := range g.NodesByKind(graph.KindPackage) {
+		if n.Meta["rust_module_path"] != nil {
+			repos[n.RepoPrefix] = true
+		}
+		idx.declare(n)
+	}
+	if len(repos) == 0 {
+		return idx
+	}
+	auto := make(map[string][]string)
+	var ids []string
+	for file := range graph.FileNodeIdentitiesSeq(g, nil) {
+		if !repos[file.RepoPrefix] {
+			continue
+		}
+		if path.Base(file.FilePath) == "Cargo.toml" {
+			ids = append(ids, file.ID)
+		}
+		if file.Language != "rust" {
+			continue
+		}
+		idx.files[file.FilePath] = file.RepoPrefix
+		if manifest := rustAutoTestManifest(file.FilePath); manifest != "" {
+			auto[manifest] = append(auto[manifest], file.FilePath)
+		}
+	}
+	for _, manifest := range g.GetNodesByIDs(ids) {
+		for _, file := range idx.indexPackage(manifest, auto[manifest.FilePath]) {
+			files[file] = true
+		}
 	}
 	return idx
 }
 
-func (idx *rustMountIndex) indexPackage(manifest *graph.Node, auto []string, files rustMountFiles) {
+func (idx *rustMountIndex) indexPackage(manifest *graph.Node, auto []string) []string {
 	lib, _ := manifest.Meta["cargo_library_name"].(string)
-	if lib == "" {
-		return
+	if lib == "" && manifest.Meta["rust_test_mount_files"] == nil {
+		return nil
 	}
 	dir := path.Dir(manifest.FilePath)
 	roots := make(map[string]bool)
-	if manifest.Meta["cargo_autotests"] != false {
+	if lib != "" && manifest.Meta["cargo_autotests"] != false {
 		for _, file := range auto {
 			roots[file] = true
 		}
@@ -191,54 +191,53 @@ func (idx *rustMountIndex) indexPackage(manifest *graph.Node, auto []string, fil
 		}
 		idx.g.AddNode(&updated)
 	}
-	for _, file := range mounted {
-		files[file] = true
-	}
+	return mounted
 }
 
-// A save's package/file scans see only its seed. Discover current declarations
-// via the annotation's reverse index, then follow exact Cargo and module paths.
-// A prior source list is a worklist, never evidence that a module still exists.
-func (idx *rustMountIndex) loadScoped(scope frameworkExecutionScope, sites map[string][]*graph.Edge, files rustMountFiles, auto map[string][]string) map[string]*graph.Node {
+// Only the annotation index is repository-wide. Follow it backwards from the
+// save and from both sides of each affected package's mount change. A shared
+// fixture has to be reconciled against all its owners, even after an unmount.
+func (idx *rustMountIndex) loadScoped(scope frameworkExecutionScope, sites map[string][]*graph.Edge, files rustMountFiles) {
 	idx.probed = make(map[string]bool)
 	idx.nodes = make(map[string][]*graph.Node)
-	candidates := make(map[string]bool)
-	add := func(file string) {
-		if manifest := rustAutoTestManifest(file); manifest != "" {
-			auto[manifest] = append(auto[manifest], file)
-		}
-		for dir := path.Dir(file); ; dir = path.Dir(dir) {
-			id := path.Join(dir, "Cargo.toml")
-			if candidates[id] {
-				break
-			}
-			candidates[id] = true
-			if dir == "." || dir == "/" {
-				break
-			}
+	auto := make(map[string][]string)
+	addRoot := func(file string) {
+		if id := rustAutoTestManifest(file); id != "" {
+			auto[id] = append(auto[id], file)
 		}
 	}
-	for _, file := range scope.filePaths {
-		add(file)
-	}
+	parents := make(map[string][]string)
 	var nested map[string]bool
 	for _, edges := range sites {
 		for _, e := range edges {
 			if e.Kind != graph.EdgeAnnotated {
 				continue
 			}
-			add(e.FilePath)
-			// A new #[path] can first appear in a child of an ordinary
-			// test root. No previous mount then names the root. Probe the
-			// enclosing test directory's two possible root shapes; module
-			// traversal below still has to prove an actual declaration.
-			if _, edited := scope.fileSet[e.FilePath]; !edited || rustAutoTestManifest(e.FilePath) != "" {
+			if hint, _ := e.Meta["rust_path_hint"].(string); hint != "" {
+				target := path.Join(path.Dir(e.FilePath), hint)
+				parents[target] = append(parents[target], e.FilePath)
+				// An ordinary flat mod foo; uses foo/ as the base for
+				// inline children, unlike a crate root or a #[path] mount.
+				if e.Meta["rust_path_inline"] == true {
+					flat := path.Join(strings.TrimSuffix(e.FilePath, ".rs"), hint)
+					parents[flat] = append(parents[flat], e.FilePath)
+				}
+			}
+			if id := rustAutoTestManifest(e.FilePath); id != "" {
+				auto[id] = append(auto[id], e.FilePath)
 				continue
 			}
+			// A new #[path] or newly enabled autotests may have no prior
+			// root. Probe both shapes, but only for the edited package.
 			if root, ok := rustIntegrationTestRoot(e.FilePath); ok {
+				id := path.Join(root, "Cargo.toml")
+				_, edited := scope.fileSet[e.FilePath]
+				if _, changed := scope.fileSet[id]; !edited && !changed {
+					continue
+				}
 				tests := path.Join(root, "tests")
 				name, _, _ := strings.Cut(strings.TrimPrefix(e.FilePath, tests+"/"), "/")
-				add(path.Join(tests, name, "main.rs"))
+				addRoot(path.Join(tests, name, "main.rs"))
 				if nested == nil {
 					nested = make(map[string]bool)
 				}
@@ -250,33 +249,55 @@ func (idx *rustMountIndex) loadScoped(scope frameworkExecutionScope, sites map[s
 		for _, matches := range idx.g.FindNodesByNames(slices.Collect(maps.Keys(nested))) {
 			for _, n := range matches {
 				if n.Kind == graph.KindPackage && n.Language == "rust" && scope.repos[n.RepoPrefix] && path.Base(path.Dir(n.FilePath)) == "tests" {
-					add(n.FilePath)
+					addRoot(n.FilePath)
 				}
 			}
 		}
 	}
-	for file := range files {
-		add(file)
+
+	pending := make([]string, 0, len(scope.filePaths)+len(files))
+	follow := func(file string) {
+		pending = append(pending, parents[file]...)
+		delete(parents, file)
 	}
-	manifests := idx.g.GetNodesByIDs(slices.Collect(maps.Keys(candidates)))
-	for id, n := range manifests {
-		if !scope.repos[n.RepoPrefix] || n.Kind != graph.KindFile {
-			delete(manifests, id)
-			continue
-		}
-		if previous, _ := n.Meta["rust_test_mount_files"].(string); previous != "" {
-			for file := range strings.SplitSeq(previous, "\x00") {
-				files[file] = true
-				if rustAutoTestManifest(file) == id {
-					auto[id] = append(auto[id], file)
+	for _, file := range scope.filePaths {
+		addRoot(file)
+		pending = append(pending, file)
+	}
+	pending = slices.AppendSeq(pending, maps.Keys(files))
+	// Stop at the nearest manifest: a workspace root may itself be an
+	// unrelated package. Each directory is probed at most once.
+	seen := make(map[string]bool)
+	for len(pending) > 0 {
+		last := len(pending) - 1
+		file := pending[last]
+		pending = pending[:last]
+		follow(file)
+		for dir := path.Dir(file); !seen[dir]; dir = path.Dir(dir) {
+			seen[dir] = true
+			id := path.Join(dir, "Cargo.toml")
+			n := idx.g.GetNode(id)
+			if n == nil || n.Kind != graph.KindFile || !scope.repos[n.RepoPrefix] {
+				continue
+			}
+			if previous, _ := n.Meta["rust_test_mount_files"].(string); previous != "" {
+				for old := range strings.SplitSeq(previous, "\x00") {
+					files[old] = true
+					follow(old)
+					if rustAutoTestManifest(old) == id {
+						auto[id] = append(auto[id], old)
+					}
 				}
 			}
+			if len(files) != 0 || len(sites) != 0 {
+				for _, current := range idx.indexPackage(n, auto[id]) {
+					files[current] = true
+					follow(current)
+				}
+			}
+			break
 		}
 	}
-	if len(files) == 0 && len(sites) == 0 {
-		return nil // no current or previously mounted source, even for explicit tests
-	}
-	return manifests
 }
 
 func (idx *rustMountIndex) inRepo(file, repo string) bool {

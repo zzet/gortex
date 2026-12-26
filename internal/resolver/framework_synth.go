@@ -680,6 +680,10 @@ func summarizeFrameworkCandidatesCensus(
 		}
 		if !fullCensus {
 			recordFrameworkNodeCandidates(summary.scopedMarkers, n, family)
+			// A target can enter or leave the Rust test graph without an .rs edit.
+			if len(filePaths) > 0 && n.Kind == graph.KindFile && filepath.Base(n.FilePath) == "Cargo.toml" {
+				summary.scoped["rust"]++
+			}
 			if len(filePaths) > 0 && strings.EqualFold(strings.TrimSpace(n.Language), "csharp") {
 				summary.frontierCSharp++
 			}
