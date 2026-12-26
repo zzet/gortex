@@ -281,8 +281,14 @@ func (w *watcher) handleInotifyEvent(p *inotify, e *unix.InotifyEvent, now time.
 
 	isDir := (e.Mask & unix.IN_ISDIR) != 0
 	if isDir && (e.Mask&(unix.IN_CREATE|unix.IN_MOVED_TO) != 0) {
-		if parentWatch.Depth != WatchTopLevel {
-			if err := p.addWatch(w, &WatchPath{Path: path, Depth: WatchNested}); err != nil {
+		if parentWatch.Depth != WatchTopLevel && !shouldSkipWatchDir(w, parentWatch, path) {
+			nested := &WatchPath{
+				Path:      path,
+				Depth:     WatchNested,
+				filter:    parentWatch.filter,
+				eventMask: parentWatch.eventMask,
+			}
+			if err := p.addWatch(w, nested); err != nil {
 				w.logError("inotify add nested watch error", "error", err)
 			}
 		}
@@ -352,6 +358,18 @@ func mapInotifyMask(mask uint32) []EventType {
 	return uniqueEventTypes(evs)
 }
 
+func shouldSkipWatchDir(w *watcher, watchPath *WatchPath, dir string) bool {
+	if gf, ok := w.filter.(directoryFilter); ok && gf.ShouldSkipDir(dir) {
+		return true
+	}
+	if watchPath != nil {
+		if pf, ok := watchPath.filter.(directoryFilter); ok && pf.ShouldSkipDir(dir) {
+			return true
+		}
+	}
+	return false
+}
+
 // addWatch attaches a watch to a directory
 func (p *inotify) addWatch(w *watcher, watchPath *WatchPath) error {
 	path := watchPath.Path
@@ -385,6 +403,9 @@ func (p *inotify) addWatch(w *watcher, watchPath *WatchPath) error {
 		}
 		if !d.IsDir() || subp == path {
 			return nil
+		}
+		if shouldSkipWatchDir(w, watchPath, subp) {
+			return fs.SkipDir
 		}
 		wd2, err := unix.InotifyAddWatch(p.fd, subp, inotifyMask())
 		if err != nil {
