@@ -26,6 +26,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		twin     = "pub struct Config {\n    pub name: String,\n    pub deep: bool,\n}\nimpl Config {\n    pub fn new() -> Self {\n        todo!()\n    }\n    pub fn other(&self) {}\n}\n"
 		useOne   = "use one::Config;\npub fn go(c: Config) {\n    c.load();\n    Config::new();\n    one::Config::new().load();\n}\n"
 		deleted  = "-"
+		note     = "use crate::gone::Gone;\nuse crate::Styled;\npub struct Note<'a> {\n    pub text: &'a str,\n    pub gone: Gone,\n}\nimpl<'a> Note<'a> {\n    pub fn new() -> Self {\n        todo!()\n    }\n    pub fn plain(self) -> Self {\n        self\n    }\n    pub fn style(self, v: u8) -> Self {\n        self\n    }\n}\nimpl Styled for Note<'_> {\n    fn style(&self) -> u8 {\n        2\n    }\n}\n"
 		toml     = "[package]\nname = \"one\"\nversion = \"0.1.0\"\n"
 		inner    = "mod inner;\npub use inner::Config;\n"
 		split    = "use crate::x::Config;\nimpl Config {\n    pub fn new() -> Self {\n        Config\n    }\n    pub fn load(&self) -> u8 {\n        1\n    }\n}\n"
@@ -175,6 +176,11 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 				"4 src/a/inner.rs::Config.load, 5 src/cell/inner.rs::Cell.turn, 6 src/a/inner.rs::Config.new, 7 src/cell/inner.rs::Cell.new", "",
 				"4 src/a/inner.rs::Config.load, 5 src/cell.rs::Cell.turn, 6 src/a/inner.rs::Config.new, 7 src/cell.rs::Cell.new",
 				"4 src/a.rs::Config.load, 5 src/cell.rs::Cell.turn, 6 src/a.rs::Config.new, 7 src/cell.rs::Cell.new"}},
+		// note.rs has two methods of the name, as cell.rs has one: only the file tells.
+		{"two methods of one name in a file that is read again", files{"src/lib.rs": "pub mod cell;\npub mod draw;\npub mod gone;\npub mod note;\npub trait Styled {\n    fn style(&self) -> u8;\n}\n", "src/cell.rs": only("Cell", "    pub fn style(&self) -> u8 {\n        1\n    }\n"), "src/gone.rs": only("Gone", ""), "src/note.rs": note,
+			"src/draw.rs": "pub mod user;\n", "src/draw/user.rs": "use crate::note::Note;\npub fn go() {\n    Note::new().plain().style(1);\n}\n"},
+			[]files{{"src/note.rs": note + "// more\n"}, {"src/gone.rs": deleted}},
+			[]string{"3 src/note.rs::Note<'a>.new, 3 src/note.rs::Note<'a>.plain, 3 src/note.rs::Note<'a>.style", ""}},
 		{"python: two others have it, the package exports one", files{"pkg/__init__.py": "from .first import Rect\n", "pkg/first.py": rect("w"), "pkg/second.py": pyNone, "pkg/third.py": pyNone, "user.py": "from pkg import Rect\n\n\ndef go(r: Rect):\n    return r.area(1)\n"},
 			[]files{{"pkg/first.py": pyNone, "pkg/second.py": rect("w"), "pkg/third.py": rect("w"), "pkg/__init__.py": "from .second import Rect\n"}, {"pkg/first.py": rect("w")}},
 			[]string{"5 pkg/second.py::Rect.area", ""}},
