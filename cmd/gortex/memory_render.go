@@ -28,19 +28,22 @@ type memoryNoteWire struct {
 
 // memoryWire mirrors the daemon's memoryEntryToWire shape.
 type memoryWire struct {
-	ID         string   `json:"id"`
-	Title      string   `json:"title"`
-	Body       string   `json:"body"`
-	Kind       string   `json:"kind"`
-	Source     string   `json:"source"`
-	Importance int      `json:"importance"`
-	Confidence float64  `json:"confidence"`
-	Pinned     bool     `json:"pinned"`
-	Tags       []string `json:"tags"`
-	SymbolIDs  []string `json:"symbol_ids"`
-	FilePaths  []string `json:"file_paths"`
-	Scope      string   `json:"scope"`
-	UpdatedAt  string   `json:"updated_at"`
+	ID         string            `json:"id"`
+	Title      string            `json:"title"`
+	Body       string            `json:"body"`
+	Kind       string            `json:"kind"`
+	Source     string            `json:"source"`
+	Importance int               `json:"importance"`
+	Confidence float64           `json:"confidence"`
+	Pinned     bool              `json:"pinned"`
+	Tags       []string          `json:"tags"`
+	SymbolIDs  []string          `json:"symbol_ids"`
+	FilePaths  []string          `json:"file_paths"`
+	Scope      string            `json:"scope"`
+	Origin     map[string]string `json:"origin"`
+	Untrusted  bool              `json:"untrusted"`
+	TrustNote  string            `json:"trust_note"`
+	UpdatedAt  string            `json:"updated_at"`
 }
 
 // memorySurfaceHitWire mirrors the daemon's surfaceHit shape (a memory plus
@@ -61,11 +64,12 @@ func memoryTextFallback(cmd *cobra.Command, raw json.RawMessage, err error) erro
 	return emitDaemonJSON(cmd, raw)
 }
 
-// memoryExcerpt flattens a body to a single trimmed, length-capped line.
+// memoryExcerpt flattens a body to a single trimmed, rune-capped line.
 func memoryExcerpt(body string) string {
 	flat := strings.Join(strings.Fields(body), " ")
-	if len(flat) > memoryTextWidth {
-		flat = flat[:memoryTextWidth-1] + "…"
+	runes := []rune(flat)
+	if len(runes) > memoryTextWidth {
+		flat = string(runes[:memoryTextWidth-1]) + "…"
 	}
 	return flat
 }
@@ -169,6 +173,10 @@ func renderMemoryDistillText(cmd *cobra.Command, raw json.RawMessage) error {
 			Value string `json:"value"`
 			Count int    `json:"count"`
 		} `json:"top_tags"`
+		Decisions []struct {
+			ID   string `json:"id"`
+			Body string `json:"body"`
+		} `json:"decisions"`
 		PinnedNotes []struct {
 			ID   string `json:"id"`
 			Body string `json:"body"`
@@ -206,6 +214,12 @@ func renderMemoryDistillText(cmd *cobra.Command, raw json.RawMessage) error {
 		fmt.Fprintln(w, "  top tags:")
 		for _, t := range payload.TopTags {
 			fmt.Fprintf(w, "    %s  (%d)\n", t.Value, t.Count)
+		}
+	}
+	if len(payload.Decisions) > 0 {
+		fmt.Fprintln(w, "  decisions:")
+		for _, n := range payload.Decisions {
+			fmt.Fprintf(w, "    %s  %s\n", n.ID, memoryExcerpt(n.Body))
 		}
 	}
 	if len(payload.PinnedNotes) > 0 {
@@ -259,6 +273,11 @@ func renderMemoryStoredText(cmd *cobra.Command, raw json.RawMessage) error {
 	if m.Scope != "" {
 		fmt.Fprintln(w, "  scope: "+m.Scope)
 	}
+	if m.Untrusted {
+		if note := memoryTrustMarker(m); note != "" {
+			fmt.Fprintln(w, "  "+note)
+		}
+	}
 	return nil
 }
 
@@ -291,10 +310,12 @@ func renderMemoryRecallText(cmd *cobra.Command, raw json.RawMessage) error {
 // ranking score and the reasons the row matched.
 func renderMemorySurfaceText(cmd *cobra.Command, raw json.RawMessage) error {
 	var payload struct {
-		Task     string                 `json:"task"`
-		Total    int                    `json:"total"`
-		Memories []memorySurfaceHitWire `json:"memories"`
-		Anchors  []string               `json:"anchors"`
+		Task             string                 `json:"task"`
+		Total            int                    `json:"total"`
+		Truncated        bool                   `json:"truncated"`
+		AnchorDiagnostic string                 `json:"anchor_diagnostic"`
+		Memories         []memorySurfaceHitWire `json:"memories"`
+		Anchors          []string               `json:"anchors"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return memoryTextFallback(cmd, raw, err)
@@ -306,11 +327,17 @@ func renderMemorySurfaceText(cmd *cobra.Command, raw json.RawMessage) error {
 	}
 	if total == 0 {
 		fmt.Fprintln(w, "no memories surfaced")
+		if payload.AnchorDiagnostic != "" {
+			fmt.Fprintln(w, "  note: "+payload.AnchorDiagnostic)
+		}
 		return nil
 	}
 	head := fmt.Sprintf("%d surfaced memory(ies)", total)
 	if payload.Task != "" {
 		head += " for " + memoryExcerpt(payload.Task)
+	}
+	if payload.Truncated {
+		head += " (truncated)"
 	}
 	fmt.Fprintln(w, head)
 	for _, hit := range payload.Memories {
@@ -320,7 +347,26 @@ func renderMemorySurfaceText(cmd *cobra.Command, raw json.RawMessage) error {
 		}
 		fmt.Fprintln(w, row)
 	}
+	if payload.AnchorDiagnostic != "" {
+		fmt.Fprintln(w, "  note: "+payload.AnchorDiagnostic)
+	}
 	return nil
+}
+
+// memoryTrustMarker formats the cross-workspace provenance warning for global
+// memories authored outside the current session's workspace.
+func memoryTrustMarker(m memoryWire) string {
+	ws := m.Origin["workspace"]
+	switch {
+	case ws != "" && m.TrustNote != "":
+		return fmt.Sprintf("[untrusted: from workspace %s — %s]", ws, m.TrustNote)
+	case ws != "":
+		return fmt.Sprintf("[untrusted: from workspace %s]", ws)
+	case m.TrustNote != "":
+		return fmt.Sprintf("[untrusted: %s]", m.TrustNote)
+	default:
+		return "[untrusted: foreign workspace]"
+	}
 }
 
 // memoryRow renders one memory as "id · kind · title — excerpt [tags]".
@@ -342,5 +388,9 @@ func memoryRow(m memoryWire) string {
 	if body := memoryExcerpt(m.Body); body != "" {
 		row += "  " + body
 	}
-	return row + memoryTagSuffix(m.Tags)
+	row += memoryTagSuffix(m.Tags)
+	if m.Untrusted {
+		row += "  " + memoryTrustMarker(m)
+	}
+	return row
 }

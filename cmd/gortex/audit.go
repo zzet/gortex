@@ -94,8 +94,12 @@ func runAudit(cmd *cobra.Command, _ []string) error {
 
 	// --badge=false turns the SVG shield off. It is an alias of --format svg,
 	// so with the shield off and no other format asked for, the one-line text
-	// form is what is left to print.
+	// form is what is left to print. An explicit --badge=true alongside a
+	// non-svg --format is a contradiction; report it instead of ignoring one.
 	format := strings.ToLower(auditFormat)
+	if cmd.Flags().Changed("badge") && auditBadge && cmd.Flags().Changed("format") && format != "svg" {
+		return fmt.Errorf("--badge cannot be combined with --format %s", format)
+	}
 	if !auditBadge && format == "svg" {
 		format = "text"
 	}

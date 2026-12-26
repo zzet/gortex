@@ -187,7 +187,7 @@ func init() {
 	daemonStartCmd.Flags().StringVar(&daemonToolsMode, "tools-mode", "",
 		"how a --tools preset hides tools: hide (remove from tools/list + block calls) or defer (keep reachable via tools_search). Default hide")
 	daemonLogsCmd.Flags().IntVarP(&daemonTail, "tail", "n", 50,
-		"show only the last N log lines")
+		"show only the last N log lines (<= 0 shows every line)")
 	daemonStatusCmd.Flags().BoolVarP(&daemonStatusWatch, "watch", "w", false,
 		"continuously refresh the status until interrupted (alt-screen buffer)")
 	daemonStatusCmd.Flags().DurationVar(&daemonStatusInterval, "interval", 2*time.Second,
