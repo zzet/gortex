@@ -300,6 +300,26 @@ func TestUnrelatedCSharpPartialImportKeepsPriorHierarchy(t *testing.T) {
 	}
 }
 
+func TestUnrelatedCSharpPartialImportOnFirstPartKeepsPriorHierarchy(t *testing.T) {
+	const canonical = "namespace App;\npublic partial class Box { public void A() {} }\n"
+	const fragment = "namespace App;\npublic partial class Box : IBox { public void B() {} }\n"
+	r := newLinkRepo(t, map[string]string{
+		"A.cs": canonical, "B.cs": fragment,
+		"IBox.cs": "namespace App;\npublic interface IBox {}\n",
+	})
+	require.Equal(t, "repo/A.cs::Box", r.store.GetNode("repo/B.cs::Box").Meta["partial_merged_into"])
+	before := parentRebindHierarchy(r.store)
+	r.files["A.cs"] = "using System.Text;\n" + canonical
+	r.write("A.cs")
+	result, err := r.mi.IncrementalReindexRepo("repo", []string{filepath.Join(r.root, "A.cs")})
+	require.NoError(t, err)
+	require.True(t, result.DerivedInvalidation.Flags.Has(DerivedInvalidatesImports))
+	require.Contains(t, result.DerivedInvalidation.HierarchyUnchanged, "repo/A.cs", "plan: %+v", result.DerivedInvalidation)
+	require.False(t, result.DerivedInvalidation.Flags.Has(DerivedInvalidatesDeclarations))
+	require.False(t, result.DerivedInvalidation.CSharpHierarchyChanged)
+	require.Equal(t, before, parentRebindHierarchy(r.store))
+}
+
 func TestUnrelatedImportKeepsEmbeddedParentHierarchy(t *testing.T) {
 	const child = "package p\ntype Sub struct { Base }\nfunc (Sub) Run() {}\n"
 	r := newLinkRepo(t, map[string]string{
