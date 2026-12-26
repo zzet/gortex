@@ -39,6 +39,8 @@ func TestEditConsumerCompactCensusAndScope(t *testing.T) {
 		"malformed_quote":                      {"change.verify", strings.Replace(verify, "\"Caller\"", "Caller", 1), false},
 		"tool_error":                           {"change.verify", "verify_v1\tfalse\t0\t0\t0\t1\nerror\t\"unavailable symbol\"\n", false},
 		"malformed_return_usage":               {"change.verify", verify + "return_usage\t\"id\"\t1\t0\t\"bound\"\n", false},
+		"verify_item_on_dead_code":             {"analyze.dead_code", dead + "item\t0\t\"checked\"\t\"x\"\t0\t0\t0\t0\t\"\"\n", false},
+		"verify_item_short_row":                {"change.verify", verify + "item\t0\t\"checked\"\n", false},
 		"duplicate_identity_across_partitions": {"analyze.dead_code", "dead_code_v1\t1\t1\tfalse\ndead\t\"function\"\t\"main.go::helper\"\t\"helper\"\t\"main.go\"\t3\npending_unknown\t\"function\"\t\"main.go::helper\"\t\"helper\"\t\"main.go\"\t3\n", false},
 		"rename_missing_status":                {"refactor.rename", "rename_v1\t\"a\"\t\"b\"\ttrue\t0\n", false},
 		"rename_mutating":                      {"refactor.rename", "rename_v1\t\"a\"\t\"b\"\tfalse\t0\nrename_status\t\"applied\"\ttrue\n", false},
@@ -340,6 +342,111 @@ func TestEditConsumerCompactRenameRetainsPostACKSiteWitness(t *testing.T) {
 			}
 			if s.record.Consumers["consumer_rename"].SilentStale.Value != nil {
 				t.Fatal("a compact rename witness manufactured a freshness counter")
+			}
+		})
+	}
+}
+
+func TestEditConsumerCompactVerifyItems(t *testing.T) {
+	const violationRow = "violation\t\"caller_mismatch\"\t\"main.go::Caller\"\t\"Caller\"\t\"main.go\"\t4\t\"missing parameter\"\n"
+	for name, tc := range map[string]struct {
+		text    string
+		valid   bool
+		wantErr string
+	}{
+		"multi_indexed": {
+			"verify_v1\tfalse\t2\t0\t1\t0\n" +
+				"item\t0\t\"violation\"\t\"main.go::Caller\"\t1\t0\t1\t0\t\"\"\n" +
+				"item\t1\t\"checked\"\t\"main.go::Helper\"\t1\t0\t0\t0\t\"\"\n" + violationRow, true, ""},
+		"multi_with_callers_lower_bound": {
+			"verify_v1\tfalse\t2\t0\t1\t0\ncallers_lower_bound\ttrue\n" +
+				"item\t0\t\"violation\"\t\"a.rs::run\"\t1\t0\t1\t0\t\"\"\n" +
+				"item\t1\t\"checked\"\t\"a.rs::walk\"\t1\t0\t0\t0\t\"\"\n" + violationRow, true, ""},
+		"mixed_proposal_checked": {
+			"verify_v1\ttrue\t1\t0\t0\t0\n" +
+				"item\t0\t\"checked\"\t\"lib.rs::fetch\"\t0\t0\t0\t0\t\"new async function fetch in lib.rs; no collision, no indexed callers\"\n" +
+				"item\t1\t\"checked\"\t\"main.go::Helper\"\t1\t0\t0\t0\t\"\"\n", true, ""},
+		"unverified_row_accepted_then_payload_invalid": {
+			"verify_v1\tfalse\t0\t0\t0\t1\n" +
+				"item\t0\t\"unverified\"\t\"lib.rs::broken\"\t0\t0\t0\t1\t\"signature invalid\"\n" +
+				"error\t\"lib.rs::broken: proposed Rust signature is not a valid Rust function declaration; nothing was checked\"\n", false, "reports errors"},
+		"not_found_row_accepted_then_payload_invalid": {
+			"verify_v1\tfalse\t0\t0\t0\t1\n" +
+				"item\t0\t\"not_found\"\t\"nonexistent::Missing\"\t0\t0\t0\t1\t\"\"\n" +
+				"error\t\"symbol not found: nonexistent::Missing\"\n", false, "reports errors"},
+		"short_row": {
+			"verify_v1\ttrue\t0\t0\t0\t0\nitem\t0\t\"checked\"\t\"main.go::Helper\"\t0\t0\t0\t0\n", false, "unknown, malformed or duplicate"},
+		"long_row": {
+			"verify_v1\ttrue\t0\t0\t0\t0\nitem\t0\t\"checked\"\t\"main.go::Helper\"\t0\t0\t0\t0\t\"\"\t\"extra\"\n", false, "unknown, malformed or duplicate"},
+		"unquoted_status": {
+			"verify_v1\ttrue\t0\t0\t0\t0\nitem\t0\tchecked\t\"main.go::Helper\"\t0\t0\t0\t0\t\"\"\n", false, "string is not quoted"},
+		"unknown_status": {
+			"verify_v1\ttrue\t0\t0\t0\t0\nitem\t0\t\"bogus\"\t\"main.go::Helper\"\t0\t0\t0\t0\t\"\"\n", false, "unknown status"},
+		"negative_count": {
+			"verify_v1\ttrue\t0\t0\t0\t0\nitem\t0\t\"checked\"\t\"main.go::Helper\"\t-1\t0\t0\t0\t\"\"\n", false, "count is not an exact nonnegative integer"},
+		"leading_zero_count": {
+			"verify_v1\ttrue\t0\t0\t0\t0\nitem\t0\t\"checked\"\t\"main.go::Helper\"\t01\t0\t0\t0\t\"\"\n", false, "count is not an exact nonnegative integer"},
+		"overflow_count": {
+			"verify_v1\ttrue\t0\t0\t0\t0\nitem\t0\t\"checked\"\t\"main.go::Helper\"\t18446744073709551616\t0\t0\t0\t\"\"\n", false, "count is not an exact nonnegative integer"},
+		"duplicate_index": {
+			"verify_v1\ttrue\t0\t0\t0\t0\n" +
+				"item\t0\t\"checked\"\t\"main.go::Helper\"\t0\t0\t0\t0\t\"\"\n" +
+				"item\t0\t\"checked\"\t\"main.go::Other\"\t0\t0\t0\t0\t\"\"\n", false, "duplicate or out of sequence"},
+		"gap_index": {
+			"verify_v1\ttrue\t0\t0\t0\t0\n" +
+				"item\t0\t\"checked\"\t\"main.go::Helper\"\t0\t0\t0\t0\t\"\"\n" +
+				"item\t2\t\"checked\"\t\"main.go::Other\"\t0\t0\t0\t0\t\"\"\n", false, "duplicate or out of sequence"},
+		"empty_symbol": {
+			"verify_v1\ttrue\t0\t0\t0\t0\nitem\t0\t\"checked\"\t\"\"\t0\t0\t0\t0\t\"\"\n", false, "empty symbol_id"},
+		"checked_with_violation": {
+			"verify_v1\tfalse\t0\t0\t1\t0\nitem\t0\t\"checked\"\t\"main.go::Helper\"\t0\t0\t1\t0\t\"\"\n" + violationRow, false, "checked item contradicts"},
+		"violation_without_violations": {
+			"verify_v1\ttrue\t0\t0\t0\t0\nitem\t0\t\"violation\"\t\"main.go::Helper\"\t0\t0\t0\t0\t\"\"\n", false, "violation item has no violations"},
+		"unverified_without_errors": {
+			"verify_v1\ttrue\t0\t0\t0\t0\nitem\t0\t\"unverified\"\t\"lib.rs::broken\"\t0\t0\t0\t0\t\"signature invalid\"\n", false, "unchecked item has no errors"},
+		"caller_census_mismatch": {
+			"verify_v1\ttrue\t2\t0\t0\t0\nitem\t0\t\"checked\"\t\"main.go::Helper\"\t1\t0\t0\t0\t\"\"\n", false, "contradict the header census"},
+		"violation_census_short": {
+			"verify_v1\tfalse\t0\t0\t1\t0\nitem\t0\t\"checked\"\t\"main.go::Helper\"\t0\t0\t0\t0\t\"\"\n" + violationRow, false, "contradict the header census"},
+		"error_census_short": {
+			"verify_v1\tfalse\t0\t0\t0\t1\nitem\t0\t\"checked\"\t\"main.go::Helper\"\t0\t0\t0\t0\t\"\"\nerror\t\"symbol not found: main.go::Helper\"\n", false, "contradict the header census"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body, err := decodeEditProbeOutput(outputWire(tc.text, nil), "compact", "change.verify")
+			if (err == nil) != tc.valid {
+				t.Fatalf("valid=%v err=%v body=%v", tc.valid, err, body)
+			}
+			if !tc.valid {
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err=%v want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			rows, ok := editConsumerRows(body, "items")
+			if !ok || len(rows) == 0 {
+				t.Fatalf("decoded items lost: %v", body["items"])
+			}
+			for i, raw := range rows {
+				row := raw.(map[string]any)
+				if row["index"] != json.Number(fmt.Sprint(i)) {
+					t.Fatalf("item %d index changed: %v", i, row)
+				}
+			}
+			switch name {
+			case "multi_indexed":
+				first := rows[0].(map[string]any)
+				if first["status"] != "violation" || first["symbol_id"] != "main.go::Caller" || first["violations"] != json.Number("1") {
+					t.Fatalf("first item changed: %v", first)
+				}
+			case "mixed_proposal_checked":
+				first := rows[0].(map[string]any)
+				if first["status"] != "checked" || first["evidence"] != "new async function fetch in lib.rs; no collision, no indexed callers" {
+					t.Fatalf("proposal item changed: %v", first)
+				}
+			case "multi_with_callers_lower_bound":
+				if body["callers_lower_bound"] != true {
+					t.Fatalf("lower bound lost beside items: %v", body)
+				}
 			}
 		})
 	}
