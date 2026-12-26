@@ -17,6 +17,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/resolver"
 )
 
@@ -722,6 +723,59 @@ func TestCSharpPartialClassKeepsBasesWhenMethodItCallsIsRenamed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Every part of a partial class gives the parents and children of the class,
+// each once, also when a part has a copy of its base rows, as after an index
+// with semantic enrichment.
+func TestCSharpClassHierarchyIsTheSameForEveryPart(t *testing.T) {
+	dir := t.TempDir()
+	class := func(namespace, declaration string) string {
+		return "namespace " + namespace + ";\npublic " + declaration + " { }\n"
+	}
+	for name, content := range map[string]string{
+		"Base.cs":  class("One", "class Base"),
+		"IOne.cs":  class("One", "interface IOne"),
+		"A.cs":     class("One", "partial class Box"),
+		"B.cs":     class("One", "partial class Box : Base, IOne"),
+		"Child.cs": class("One", "class Child : Box"),
+		"Other.cs": class("Two", "class Other"),
+		"C.cs":     class("Two", "partial class Box"),
+		"D.cs":     class("Two", "partial class Box : Other"),
+	} {
+		writeFile(t, filepath.Join(dir, name), content)
+	}
+	idx, store := newSQLiteIndexer(t)
+	idx.SetRootPath(dir)
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+
+	check := func() {
+		t.Helper()
+		for part, want := range map[string][][]string{
+			"A.cs::Box": {{"A.cs::Box", "Base.cs::Base", "IOne.cs::IOne"}, {"A.cs::Box", "Child.cs::Child"}},
+			"B.cs::Box": {{"A.cs::Box", "Base.cs::Base", "IOne.cs::IOne"}, {"A.cs::Box", "Child.cs::Child"}},
+			"C.cs::Box": {{"C.cs::Box", "Other.cs::Other"}, {"C.cs::Box"}},
+			"D.cs::Box": {{"C.cs::Box", "Other.cs::Other"}, {"C.cs::Box"}},
+		} {
+			for i, direction := range []query.HierarchyDirection{query.HierarchyUp, query.HierarchyDown} {
+				sg := query.NewEngine(store).ClassHierarchy(part, direction, 1, false, query.QueryOptions{})
+				var got []string
+				for _, n := range sg.Nodes {
+					got = append(got, n.ID)
+				}
+				require.ElementsMatch(t, want[i], got, "%s %s", part, direction)
+				require.Len(t, sg.Edges, len(want[i])-1, "%s %s", part, direction)
+			}
+		}
+	}
+	check()
+	store.AddEdge(&graph.Edge{From: "B.cs::Box", To: "Base.cs::Base", Kind: graph.EdgeExtends, FilePath: "B.cs", Line: 2})
+	check()
+	writeFile(t, filepath.Join(dir, "B.cs"), "// moved\n"+class("One", "partial class Box : Base, IOne"))
+	_, err = idx.IncrementalReindexPaths(dir, []string{filepath.Join(dir, "B.cs")})
+	require.NoError(t, err)
+	check()
 }
 
 func TestCSharpPartialSaveCostDoesNotReadUntouchedParts(t *testing.T) {
