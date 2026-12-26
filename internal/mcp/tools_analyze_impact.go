@@ -621,7 +621,7 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 	}
 
 	if relationsPending {
-		reach.MarkParkedRead(ctx) // the ranking's cached reads carry no context
+		reach.MarkParkedRead(ctx) // the ranking's parked checks carry no context
 	}
 	total := len(rows)
 	truncated := false
