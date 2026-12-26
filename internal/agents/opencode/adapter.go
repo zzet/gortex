@@ -144,6 +144,19 @@ func isRealUserHome(home string) bool {
 	return err == nil && real != "" && real == home
 }
 
+// versionProbe reports the installed OpenCode major version for adapters
+// built by New. Tests in other packages replace it with SetVersionProbe so
+// their output does not depend on the OpenCode on PATH.
+var versionProbe = openCodeMajor
+
+// SetVersionProbe replaces the version probe used by adapters built by New
+// and returns a func that restores the previous one. It is meant for tests.
+func SetVersionProbe(probe func() int) (restore func()) {
+	prev := versionProbe
+	versionProbe = probe
+	return func() { versionProbe = prev }
+}
+
 // OpenCode prints either "1.x.y" or "opencode v2.x.y". A missing CLI or
 // an unrecognised banner leaves the existing layout in charge.
 func openCodeMajor() int {
@@ -342,7 +355,7 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 
 	probe := a.majorVersion
 	if probe == nil {
-		probe = openCodeMajor
+		probe = versionProbe
 	}
 	mcpAction, err := agents.MergeJSONC(env.Stderr, GlobalConfigPath(env.Home), upsertMCPServer(opts, probe()), opts)
 	if err != nil {
