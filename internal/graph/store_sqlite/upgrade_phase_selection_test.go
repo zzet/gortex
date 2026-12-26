@@ -17,15 +17,17 @@ func TestUpgradePhaseSelectionUsesActualPendingSteps(t *testing.T) {
 		stored int
 		steps  []int
 	}{
-		{"eight_pending", 45, []int{46, 50, edgeTextsOnceSchemaVersion}},
-		{"six_pending", 47, []int{48, 51, edgeTextsOnceSchemaVersion}},
-		{"five_pending", 48, []int{49, 51, edgeTextsOnceSchemaVersion}},
-		{"four_pending", 49, []int{50, 52, edgeTextsOnceSchemaVersion}},
-		{"three_pending", 50, []int{51, 52, edgeTextsOnceSchemaVersion}},
-		{"two_pending", 51, []int{52, edgeTextsOnceSchemaVersion}},
-		{"one_pending", 52, []int{edgeTextsOnceSchemaVersion}},
-		{"conversion_pending", generationRowsTogetherSchemaVersion, []int{edgeTextsOnceSchemaVersion}},
-		{"current", currentSchemaVersion, nil},
+		{"nine_pending", 45, []int{46, 50, v}},
+		{"eight_pending", 46, []int{47, 51, v}},
+		{"seven_pending", 47, []int{48, 51, v}},
+		{"six_pending", 48, []int{49, 52, v}},
+		{"five_pending", 49, []int{50, 52, v}},
+		{"four_pending", 50, []int{51, edgeTextsOnceSchemaVersion, v}},
+		{"three_pending", 51, []int{52, edgeTextsOnceSchemaVersion, v}},
+		{"two_pending", 52, []int{edgeTextsOnceSchemaVersion, v}},
+		{"edges_only_conversion", generationRowsTogetherSchemaVersion, []int{edgeTextsOnceSchemaVersion, v}},
+		{"one_pending", edgeTextsOnceSchemaVersion, []int{v}},
+		{"current", v, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			points := upgradeKillPoints(tc.stored)

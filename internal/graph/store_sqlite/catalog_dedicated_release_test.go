@@ -49,7 +49,9 @@ func TestDedicatedReleaseUpgradePreservesLivePublication(t *testing.T) {
 	for _, column := range []string{"release_epoch", "released_head_tree", "released_head_epoch"} {
 		f.exec(t, `ALTER TABLE dedicated_base_publications DROP COLUMN `+column)
 	}
-	f.exec(t, `PRAGMA user_version=52`)
+	if err := setUserVersion(f.store.writerDB, edgeTextsOnceSchemaVersion); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		if err := f.store.Close(); err != nil {
 			t.Fatal(err)

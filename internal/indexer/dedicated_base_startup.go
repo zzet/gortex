@@ -1050,6 +1050,11 @@ func (p *InitialBasePublisher) publish(ctx context.Context, req basePublishReque
 
 	observe := func(ctx context.Context) (dedicatedBaseObservation, error) {
 		observation, err := p.observe(ctx, graphID, repoPrefix, target)
+		if err == nil && out.Advanced && observation.ExpectedActiveGenerationID == 0 {
+			// Release won before admission to the advance. Don't turn it into
+			// a cold rebuild, even if ensureInitial discovered the warm head.
+			return dedicatedBaseObservation{}, errDedicatedBaseReleased
+		}
 		observation.HeldBy = func() []string { return p.heldBy(graph.FamilyID, req) }
 		observation.InputsRenewed = func() bool { return p.inputsRenewed(req) }
 		return observation, err
