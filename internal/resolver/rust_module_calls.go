@@ -183,11 +183,13 @@ func (c *rustModuleCalls) child(repo string, at rustCallModule, name string) rus
 	decl := c.g.GetNode(at.file + "::" + name)
 	if decl != nil && (at.scope != "" || decl.Meta["scope_mod"] != nil) {
 		// The extractor disambiguates repeated names with a line suffix.
-		// An inline module must not borrow a sibling's first declaration.
+		// Search only this file, not every `mod tests` in the workspace.
 		decl = nil
-		for _, n := range c.g.FindNodesByName(name) {
-			scope, _ := n.Meta["scope_mod"].(string)
-			if n.FilePath != at.file || n.Kind != graph.KindPackage || scope != at.scope {
+		for _, n := range c.g.GetFileNodes(at.file) {
+			if n.Kind != graph.KindPackage || n.Name != name {
+				continue
+			}
+			if scope, _ := n.Meta["scope_mod"].(string); scope != at.scope {
 				continue
 			}
 			if decl != nil {
