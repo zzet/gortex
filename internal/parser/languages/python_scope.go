@@ -36,19 +36,26 @@ const (
 // (`try: import x` / `except ImportError: x = None`).
 type pyName struct {
 	importPath string // dotted path an absolute import binds
-	relative   bool   // a relative import binds it
+	relative   *pyRelativeBinding
 	values     []pyValue
 	builtin    *string // cached builtinType
+}
+
+// A relative import keeps the module (including leading dots) separate
+// from the original name, even when the local binding is an alias.
+type pyRelativeBinding struct {
+	module, name string
 }
 
 // pyValue is one binding that isn't an import. With neither a type nor a
 // value that says more, the name can hold any object.
 type pyValue struct {
-	scope   *pyScope
-	typ     *sitter.Node // written annotation
-	value   *sitter.Node // assigned expression
-	builtin string       // type the syntax fixes: *args, **kwargs
-	class   bool         // a class definition
+	scope    *pyScope
+	typ      *sitter.Node // written annotation
+	value    *sitter.Node // assigned expression
+	builtin  string       // type the syntax fixes: *args, **kwargs
+	class    bool         // a class definition
+	function bool         // a function definition
 }
 
 // pyScopes tells the scope each call and decorator of a file runs in.
@@ -80,7 +87,7 @@ func (p *pyScopes) of(call *sitter.Node) *pyScope {
 // second class of that name anywhere in the file makes the answer no.
 func (p *pyScopes) isModuleClass(s *pyScope, name string) bool {
 	n := s.lookup(name)
-	return n != nil && n == p.module.names[name] && n.importPath == "" && !n.relative &&
+	return n != nil && n == p.module.names[name] && n.importPath == "" && n.relative == nil &&
 		len(n.values) == 1 && n.values[0].class && p.classes[name] == 1
 }
 
@@ -134,7 +141,40 @@ func (s *pyScope) lookupImport(receiver string) (string, bool) {
 func (s *pyScope) isRelativeImport(receiver string) bool {
 	head, _, _ := strings.Cut(receiver, ".")
 	n := s.lookup(head)
-	return n != nil && n.relative
+	return n != nil && n.relative != nil
+}
+
+// relativeCall maps a call through a relative import to a module stem and
+// symbol. In `from . import m; m.f()` the imported name is itself a module.
+func (s *pyScope) relativeCall(filePath string, c *pyDeferredCall) (stem, name string) {
+	local := c.name
+	if c.isAttr {
+		local = c.receiver
+	}
+	n := s.lookup(local)
+	if n == nil || n.relative == nil {
+		return "", ""
+	}
+	b := n.relative
+	module := strings.TrimLeft(b.module, ".")
+	// Only `from . import m` names a module here. A name imported
+	// from a module may be a class or object (`User.create()`), so
+	// keep those calls on the ordinary member path.
+	if c.isAttr && module != "" {
+		return "", ""
+	}
+	// An optional extension can have a local Python fallback under
+	// except ImportError. Leave the call available to that definition.
+	for _, v := range n.values {
+		if v.function {
+			return "", ""
+		}
+	}
+	stem = pyResolveRelativeStem(filePath, len(b.module)-len(module), module)
+	if c.isAttr && stem != "" {
+		return stem + "/" + b.name, c.name
+	}
+	return stem, b.name
 }
 
 func (s *pyScope) name(name string) *pyName {
@@ -178,7 +218,7 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 	case "call", "decorator":
 		w.calls[n.Id()] = s
 	case "function_definition":
-		w.targets(n.ChildByFieldName("name"), s, pyValue{})
+		w.targets(n.ChildByFieldName("name"), s, pyValue{function: true})
 		s = w.typeParams(n, s)
 		inner := newPyScope(s, pyFunctionScope)
 		w.params(n.ChildByFieldName("parameters"), s, inner)
@@ -373,7 +413,10 @@ func (w *pyScopeWalk) imports(n *sitter.Node, s *pyScope) {
 	prefix, relative := "", false
 	if module != nil {
 		relative = module.Type() == "relative_import"
-		prefix = module.Content(w.src) + "."
+		prefix = module.Content(w.src)
+		if !relative {
+			prefix += "."
+		}
 	}
 	for i, nc := 0, int(n.NamedChildCount()); i < nc; i++ {
 		c := n.NamedChild(i)
@@ -399,9 +442,11 @@ func (w *pyScopeWalk) imports(n *sitter.Node, s *pyScope) {
 			continue
 		}
 		b := s.name(name)
-		if b.relative = relative; relative {
+		if relative {
 			b.importPath = ""
+			b.relative = &pyRelativeBinding{module: prefix, name: path}
 		} else {
+			b.relative = nil
 			b.importPath = prefix + path
 		}
 	}
@@ -432,7 +477,7 @@ func (s *pyScope) receiverBuiltin(receiver *sitter.Node, src []byte) string {
 		return s.valueBuiltin(receiver, src)
 	}
 	n := s.lookup(receiver.Content(src))
-	if n == nil || n.importPath != "" || n.relative {
+	if n == nil || n.importPath != "" || n.relative != nil {
 		return ""
 	}
 	if n.builtin == nil {
