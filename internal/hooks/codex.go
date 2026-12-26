@@ -128,8 +128,8 @@ func runCodex(data []byte, port int, selected ...CodexMode) {
 		}
 	case peek.HookEventName == "PreToolUse" && CodeModeExecTool(peek.ToolName):
 		runCodexCodeMode(data, port, mode)
-	case peek.HookEventName == "PreToolUse" && codexBatchTool(peek.ToolName):
-		runCodexBatchPreToolUse(data, mode)
+	case peek.HookEventName == "PreToolUse" && (peek.ToolName == "apply_patch" || gortexMutationHookName(peek.ToolName)):
+		runCodexMutationPreToolUse(data, mode)
 	case peek.HookEventName == "PreToolUse" && codexLocalizationPreToolUseTool(peek.ToolName):
 		runCodexLocalizationPreToolUse(data, mode)
 	case peek.HookEventName == "PostToolUse" && (peek.ToolName == "Bash" || peek.ToolName == "apply_patch" || localizationNavigationTool(peek.ToolName) || gortexMutationHookName(peek.ToolName)):
@@ -165,6 +165,59 @@ func captureCodexModelHint(event, cwd, model string) {
 	// Tagged with the agent name; modelhint.SameClient bridges it to the
 	// "codex-mcp-client" the MCP session reports.
 	modelhint.Write(cwd, model, "codex")
+}
+
+func runCodexMutationPreToolUse(data []byte, mode CodexMode) {
+	var e codexBatchEvent
+	if !e.decode(data) || strings.TrimSpace(e.SessionID) == "" {
+		return
+	}
+	switch {
+	case e.ToolName == "apply_patch":
+		recordCodexPatch(e.HookInput)
+	case isBatchTool(e.ToolName, e.ToolInput):
+		// Even a preview or an unsupported batch must not fall through to
+		// pre-execution path attribution. Only a verified PostToolUse counts.
+		if codexBatchTool(e.ToolName) && batchIdentity(e.HookInput) && isCommitBatch(e.ToolName, e.ToolInput) {
+			runCodexBatchPreToolUse(e, mode)
+		}
+	case gortexMutationHookTool(e.ToolName, e.ToolInput):
+		if dry, present := batchArgument(e.ToolInput, "dry_run"); !present || dry == false {
+			recordSessionWriteTargets(e.HookInput)
+		}
+	}
+}
+
+// Codex sends the patch as tool_input.command, including when a shell call
+// was intercepted. Only headers in column zero name targets; a diff line can
+// itself contain a header. A move changes both the source and destination.
+func recordCodexPatch(input HookInput) {
+	patch, _ := input.ToolInput["command"].(string)
+	header, body, _ := strings.Cut(strings.TrimSpace(patch), "\n")
+	if strings.TrimSuffix(header, "\r") != "*** Begin Patch" || !strings.HasSuffix(body, "\n*** End Patch") {
+		return
+	}
+	var targets []string
+	for line := range strings.SplitSeq(body, "\n") {
+		kind, name, ok := strings.Cut(line, ": ")
+		if !ok {
+			continue
+		}
+		switch kind {
+		case "*** Add File", "*** Update File", "*** Delete File", "*** Move to":
+			if path, ok := hookAbsScopePath(name, input.CWD); ok {
+				appendCapped(&targets, path)
+			}
+		}
+		if len(targets) >= sessionWritePathsPerCall {
+			break
+		}
+	}
+	if len(targets) != 0 {
+		updateSessionState(input.SessionID, func(st *sessionState) bool {
+			return st.recordWrites(targets, strings.TrimSpace(input.AgentID) != "")
+		})
+	}
 }
 
 func runCodexBashHardDeny(data []byte, port int) {

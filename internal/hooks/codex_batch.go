@@ -84,7 +84,7 @@ func (e *codexBatchEvent) decode(data []byte) bool {
 	// Never round a numeric argument through float64 on the way to updatedInput.
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	return dec.Decode(e) == nil && !e.Remote && !e.ReviewOnly && batchIdentity(e.HookInput) && isCommitBatch(e.ToolName, e.ToolInput)
+	return dec.Decode(e) == nil && !e.Remote && !e.ReviewOnly
 }
 
 // Fingerprint only the paired fields: e.g. permission mode may legitimately
@@ -97,11 +97,7 @@ func (e *codexBatchEvent) fingerprint() string {
 	return batchDigest(data)
 }
 
-func runCodexBatchPreToolUse(data []byte, mode CodexMode) {
-	var e codexBatchEvent
-	if !e.decode(data) {
-		return
-	}
+func runCodexBatchPreToolUse(e codexBatchEvent, mode CodexMode) {
 	version, explicit := batchArgument(e.ToolInput, "commit_evidence")
 	if explicit {
 		// An explicit choice requires no rewrite (and no permission decision).
@@ -142,7 +138,7 @@ func runCodexBatchPreToolUse(data []byte, mode CodexMode) {
 
 func observeCodexBatch(data []byte) {
 	var e codexBatchEvent
-	if !e.decode(data) || !batchEvidenceRequested(e.ToolInput) {
+	if !e.decode(data) || !batchIdentity(e.HookInput) || !batchEvidenceRequested(e.ToolInput) || !isCommitBatch(e.ToolName, e.ToolInput) {
 		return
 	}
 	digest := e.fingerprint()

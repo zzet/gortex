@@ -26,17 +26,31 @@ type batchVerifier struct {
 	lookup  *hookRepoLookup
 }
 
+// Resolve directory aliases such as macOS /tmp, but keep the final component
+// intact: verify must Lstat the actual leaf, not follow a symlink it names.
+func batchPhysicalPath(path string) string {
+	if !filepath.IsAbs(path) || len(path) > 4096 {
+		return ""
+	}
+	dir, name := filepath.Split(path)
+	physical, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(physical, name)
+}
+
 func (v *batchVerifier) matchesPath(target, path string) bool {
 	if target == "" || len(target) > 4096 {
 		return false
 	}
 	if filepath.IsAbs(target) {
-		return filepath.Clean(target) == path
+		return target == path || batchPhysicalPath(target) == path
 	}
 	if !filepath.IsLocal(target) {
 		return false
 	}
-	if filepath.Join(v.root, target) == path {
+	if candidate := filepath.Join(v.root, target); candidate == path || batchPhysicalPath(candidate) == path {
 		return true
 	}
 	// A graph prefix is not necessarily the checkout's basename. Only strip
@@ -52,7 +66,8 @@ func (v *batchVerifier) matchesPath(target, path string) bool {
 	if repo.Prefix != "" {
 		target = strings.TrimPrefix(target, repo.Prefix+"/")
 	}
-	return filepath.Join(root, target) == path
+	candidate := filepath.Join(root, target)
+	return candidate == path || batchPhysicalPath(candidate) == path
 }
 
 // Resolve the exact old and new request bytes. A repeated edit index must be
@@ -89,13 +104,9 @@ func batchDigest(data []byte) string {
 }
 
 func (v *batchVerifier) verify(f batchProofFile) []verifiedSplice {
-	if f.Reason != "" || len(f.Replacements) == 0 || len(f.BeforeSHA256) != 64 || len(f.AfterSHA256) != 64 ||
-		f.BeforeSHA256 == f.AfterSHA256 || !filepath.IsAbs(f.Path) || len(f.Path) > 4096 || !pathWithinWorkspace(v.root, f.Path) {
-		return nil
-	}
-	// Do not accept a symlink, including a symlinked parent or a nested checkout.
-	path, err := filepath.EvalSymlinks(f.Path)
-	if err != nil || path != f.Path {
+	path := f.Path
+	if len(f.BeforeSHA256) != 64 || len(f.AfterSHA256) != 64 || f.BeforeSHA256 == f.AfterSHA256 ||
+		len(path) > 4096 || !pathWithinWorkspace(v.root, path) {
 		return nil
 	}
 	if root, ok := gitstate.CheckoutMarkerRoot(filepath.Dir(path)); ok && root != v.root {

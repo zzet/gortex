@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -171,8 +172,15 @@ func (p *batchProof) checkout(input HookInput) string {
 		root = cwd
 	}
 	linked := p.Root != "" || p.CheckoutID != "" || p.Incarnation != ""
-	if linked && (!filepath.IsAbs(p.Root) || p.CheckoutID == "" || p.Incarnation == "") {
-		return ""
+	var selected string
+	if linked {
+		if !filepath.IsAbs(p.Root) || p.CheckoutID == "" || p.Incarnation == "" {
+			return ""
+		}
+		selected, err = filepath.EvalSymlinks(p.Root)
+		if err != nil {
+			return ""
+		}
 	}
 	if selector, present := input.ToolInput["view"]; present {
 		view, ok := selector.(map[string]any)
@@ -186,16 +194,21 @@ func (p *batchProof) checkout(input HookInput) string {
 			}
 		case "worktree":
 			id, path := mapString(view, "checkout_id"), mapString(view, "path")
-			if !linked || (id == "" && path == "") || (id != "" && id != p.CheckoutID) ||
-				(path != "" && (!filepath.IsAbs(path) || !pathWithinWorkspace(p.Root, path))) {
+			if !linked || (id == "" && path == "") || (id != "" && id != p.CheckoutID) {
 				return ""
 			}
-			root = filepath.Clean(p.Root)
+			if path != "" {
+				physical, err := filepath.EvalSymlinks(path)
+				if err != nil || !filepath.IsAbs(path) || !pathWithinWorkspace(selected, physical) {
+					return ""
+				}
+			}
+			root = selected
 		default:
 			return ""
 		}
 	}
-	if linked && filepath.Clean(p.Root) != root {
+	if linked && selected != root {
 		return ""
 	}
 	return root
@@ -235,7 +248,17 @@ func recordBatchEvidence(input HookInput, evidence json.RawMessage) {
 	occurrences := 0
 	for _, f := range proof.Files {
 		occurrences += len(f.Replacements)
-		if occurrences > 1024 || seen[f.Path] {
+		if occurrences > 1024 {
+			return
+		}
+		if f.Reason != "" || len(f.Replacements) == 0 {
+			continue
+		}
+		f.Path = batchPhysicalPath(f.Path)
+		if f.Path == "" {
+			continue
+		}
+		if seen[f.Path] {
 			return
 		}
 		seen[f.Path] = true
@@ -250,24 +273,70 @@ func recordBatchEvidence(input HookInput, evidence json.RawMessage) {
 		return
 	}
 	updateSessionState(input.SessionID, func(st *sessionState) bool {
-		splices := 0
-		for _, saved := range st.VerifiedEdits {
-			if saved.TransactionID == proof.TransactionID {
-				return false // duplicate host delivery must not credit another agent
-			}
-			splices += len(saved.Edits)
-		}
-		paths := make([]string, 0, len(verified))
-		for _, f := range verified {
-			splices += len(f.Edits)
-			if len(st.VerifiedEdits) >= sessionWrittenPathsCap || splices > 4096 {
-				st.WrittenPathsTruncated = true
-				break
-			}
-			st.VerifiedEdits = append(st.VerifiedEdits, f)
-			paths = append(paths, f.Path)
-		}
-		st.recordWrites(paths, input.AgentID != "")
-		return true
+		return st.recordVerifiedBatch(verified)
 	})
+}
+
+// Keep a contiguous history for hunk attribution. An intervening write that
+// the server didn't verify breaks the chain, so its older ranges can no longer
+// be placed in the new image. Work backwards from the newest known preimages.
+func (st *sessionState) recordVerifiedBatch(files []verifiedBatchFile) bool {
+	for _, saved := range st.VerifiedEdits {
+		if saved.TransactionID == files[0].TransactionID {
+			return false // a duplicate delivery cannot credit a different agent
+		}
+	}
+	paths := make([]string, len(files))
+	want := make(map[string]string, len(files))
+	splices := 0
+	for i, f := range files {
+		paths[i] = f.Path
+		want[f.Path] = f.BeforeSHA256
+		splices += len(f.Edits)
+	}
+
+	// The ordinary path recorder stops at capacity. Reserve space first so a
+	// long session can still report a new verified write. Never evict a path
+	// that this same batch is about to update.
+	excess := len(st.WrittenPaths) + len(files) - sessionWrittenPathsCap
+	if excess > 0 {
+		for _, path := range st.WrittenPaths {
+			if _, incoming := want[path]; incoming {
+				excess--
+			}
+		}
+		if excess > 0 {
+			st.WrittenPathsTruncated = true
+			st.WrittenPaths = slices.DeleteFunc(st.WrittenPaths, func(path string) bool {
+				if excess == 0 || want[path] != "" {
+					return false
+				}
+				excess--
+				delete(st.SubagentPaths, path)
+				want[path] = "" // also retire its proof history below
+				return true
+			})
+		}
+	}
+
+	history := st.VerifiedEdits
+	first := len(history)
+	for i := len(history) - 1; i >= 0; i-- {
+		f := history[i]
+		if digest, known := want[f.Path]; known && f.AfterSHA256 != digest {
+			want[f.Path] = ""
+			continue
+		}
+		splices += len(f.Edits)
+		if len(history)-first+len(files) >= sessionWrittenPathsCap || splices > 4096 {
+			st.WrittenPathsTruncated = true
+			break
+		}
+		want[f.Path] = f.BeforeSHA256
+		first--
+		history[first] = f
+	}
+	st.VerifiedEdits = append(history[first:], files...)
+	st.recordWrites(paths, strings.TrimSpace(files[0].AgentID) != "")
+	return true
 }

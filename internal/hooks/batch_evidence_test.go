@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -161,6 +162,86 @@ func TestBatchEvidenceSelectedWorktree(t *testing.T) {
 	st := recordFixture(t, input, proof)
 	if len(st.WrittenPaths) != 1 || st.WrittenPaths[0] != file["path"] {
 		t.Fatalf("expected the selected checkout, not the caller's checkout: %+v", st)
+	}
+}
+
+func TestBatchEvidenceCanonicalParentsNotLeaf(t *testing.T) {
+	for _, which := range []string{"parent", "leaf", "escape"} {
+		t.Run(which, func(t *testing.T) {
+			input, proof, f := batchFixture(t, "before", "after")
+			root, real := input.CWD, f["path"].(string)
+			link := filepath.Join(t.TempDir(), "alias")
+			target := root
+			switch which {
+			case "parent":
+				input.CWD = link
+				input.ToolInput["view"] = map[string]any{"kind": "worktree", "path": root}
+				proof["checkout_id"], proof["checkout_root"], proof["checkout_incarnation"] = "id", link, "current"
+				f["path"] = filepath.Join(link, "file.txt")
+			case "leaf":
+				link, target = filepath.Join(root, "alias.txt"), real
+				f["path"] = link
+			case "escape":
+				input.CWD = t.TempDir()
+				link = filepath.Join(input.CWD, "escape")
+				f["path"] = filepath.Join(link, "file.txt")
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Skipf("symlink creation unavailable: %v", err)
+			}
+			input.ToolInput["changes"].([]any)[0].(map[string]any)["path"] = f["path"]
+			st := recordFixture(t, input, proof)
+			if which == "parent" {
+				if len(st.VerifiedEdits) != 1 || st.VerifiedEdits[0].Path != real || !slices.Equal(st.WrittenPaths, []string{real}) {
+					t.Fatalf("alias did not resolve to the physical checkout: %+v", st)
+				}
+			} else if len(st.WrittenPaths) != 0 {
+				t.Fatalf("credited unsafe symlink: %+v", st)
+			}
+		})
+	}
+}
+
+func TestBatchEvidenceRetainsOnlyContiguousHistory(t *testing.T) {
+	input, proof, f := batchFixture(t, "a", "b")
+	recordFixture(t, input, proof)
+	advance := func(before, after string) sessionState {
+		if err := os.WriteFile(f["path"].(string), []byte(after), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		proof["transaction_id"] = after
+		f["before_sha256"], f["after_sha256"] = batchDigest([]byte(before)), batchDigest([]byte(after))
+		input.ToolInput["changes"] = []any{map[string]any{"path": "file.txt", "old_string": before, "new_string": after}}
+		return recordFixture(t, input, proof)
+	}
+	if st := advance("b", "c"); len(st.VerifiedEdits) != 2 || st.VerifiedEdits[0].AfterSHA256 != st.VerifiedEdits[1].BeforeSHA256 {
+		t.Fatalf("lost connected hunk history: %+v", st.VerifiedEdits)
+	}
+	if st := advance("outside edit", "d"); len(st.VerifiedEdits) != 1 || st.VerifiedEdits[0].TransactionID != "d" {
+		t.Fatalf("retained disconnected history: %+v", st.VerifiedEdits)
+	}
+}
+
+func TestBatchEvidenceCreditsNewWritesAtCapacity(t *testing.T) {
+	input, proof, f := batchFixture(t, "a", "b")
+	var full sessionState
+	for i := range sessionWrittenPathsCap {
+		path := filepath.Join(input.CWD, strconv.Itoa(i))
+		full.recordWrites([]string{path}, true)
+		full.VerifiedEdits = append(full.VerifiedEdits, verifiedBatchFile{
+			Path: path, TransactionID: strconv.Itoa(i), BeforeSHA256: batchDigest([]byte("x")), AfterSHA256: batchDigest([]byte("y")),
+			Edits: []verifiedSplice{{0, 1, 1}},
+		})
+	}
+	saveSessionState(input.SessionID, full)
+	st := recordFixture(t, input, proof)
+	path := f["path"].(string)
+	if !st.WrittenPathsTruncated || len(st.WrittenPaths) > sessionWrittenPathsCap || !slices.Contains(st.WrittenPaths, path) ||
+		len(st.VerifiedEdits) > sessionWrittenPathsCap || len(st.VerifiedEdits) == 0 || st.VerifiedEdits[len(st.VerifiedEdits)-1].Path != path {
+		t.Fatalf("latest verified write not retained: %v", st.WrittenPaths)
+	}
+	if _, present := st.SubagentPaths[full.WrittenPaths[0]]; present {
+		t.Fatal("evicted path still credited to a subagent")
 	}
 }
 
