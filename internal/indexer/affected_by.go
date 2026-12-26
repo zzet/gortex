@@ -489,6 +489,12 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 	if _, ok := n.Meta["cpp_variadic"]; ok {
 		b.WriteString("|cppv")
 	}
+	if n.Kind == graph.KindInterface {
+		if methods := resolver.InterfaceMethodNames(n.Meta); len(methods) > 0 {
+			b.WriteString("|methods:")
+			b.WriteString(strings.Join(methods, ","))
+		}
+	}
 	// Language-agnostic parameter shape: the function-shape extractors
 	// emit one KindParam node per parameter, linked to the owner by an
 	// inbound EdgeParamOf, carrying position + type Meta. Sort by

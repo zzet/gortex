@@ -869,6 +869,7 @@ func (w *closureWalk) collectIntroduced(
 	for _, graphPath := range w.pythonStemFiles(refs.pythonStems) {
 		out[graphPath] = struct{}{}
 	}
+	w.collectStructuralImplements(refs.ifaces, refs.types, dependents, out)
 	return semantic
 }
 
@@ -1454,6 +1455,7 @@ func (w *closureWalk) extractInto(rel string, refs *closureRefs) {
 	}
 	refs.current = rel
 	refs.collect(result)
+	refs.recordStructuralImplements(result)
 	refs.current = ""
 	refs.semantic.record(rel, result)
 }
@@ -1487,6 +1489,10 @@ type closureRefs struct {
 	// pythonStems holds the stems of relative Python imports. They are graph
 	// paths: extractInto parses under the prefixed path.
 	pythonStems map[string]struct{}
+	// ifaces and types hold structural interfaces and types (with method names)
+	// extracted from target files for commit-layer implements discovery.
+	ifaces []closureInterface
+	types  map[string]*closureType
 }
 
 // addImport records one import specifier against the file currently being
