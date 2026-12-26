@@ -207,7 +207,7 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	}
 	// The importers of an added file join the forced files until the batch ends
 	// (added_importers.go).
-	defer func(prior map[string]struct{}) { idx.forcedReparse, idx.addedFiles = prior, nil }(idx.forcedReparse)
+	defer func(prior map[string]struct{}) { idx.forcedReparse, idx.addedFiles, idx.passMustRead = prior, nil, nil }(idx.forcedReparse)
 	var invalidation DerivedInvalidationPlan
 	// The surviving importers of a deleted file are re-derived from source in
 	// this batch (deletion_importers.go), read before the eviction removes

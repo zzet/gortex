@@ -54,22 +54,23 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 			targets = append(targets, target)
 		}
 	}
-	if len(targets) == 0 {
-		return nil
+	imports := idx.pythonImports(names) // the files with an import, by what it names
+	for target, edges := range idx.graph.GetInEdgesByNodeIDs(targets) {
+		for _, e := range edges {
+			if e != nil && (e.Kind == graph.EdgeImports || e.Kind == graph.EdgeReExports) {
+				imports[externalSpecifier(target)] = append(imports[externalSpecifier(target)], e.FilePath)
+			}
+		}
 	}
 	found := map[string]map[string]struct{}{} // by the name that importMeans returns
-	for target, edges := range idx.graph.GetInEdgesByNodeIDs(targets) {
-		specifier := externalSpecifier(target)
-		for _, e := range edges {
-			if e == nil || e.Kind != graph.EdgeImports && e.Kind != graph.EdgeReExports {
-				continue
-			}
-			rel, own := strings.CutPrefix(e.FilePath, idx.prefixPath(""))
+	for specifier, files := range imports {
+		for _, file := range files {
+			rel, own := strings.CutPrefix(file, idx.prefixPath(""))
 			abs := filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(rel)))
 			if !own {
 				continue
 			}
-			if name, ok := idx.importMeans(names, e.FilePath, specifier); ok {
+			if name, ok := idx.importMeans(names, file, specifier); ok {
 				if found[name] == nil {
 					found[name] = map[string]struct{}{}
 				}
@@ -95,7 +96,49 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 	forced := maps.Clone(importers)
 	maps.Copy(forced, idx.forcedReparse)
 	idx.forcedReparse = forced
+	// Their content is as it was, so after a stop they would count as read.
+	required := maps.Clone(importers)
+	maps.Copy(required, idx.passMustRead)
+	idx.passMustRead = required
 	return slices.Sorted(maps.Keys(importers))
+}
+
+// pythonImports returns the files with an import that leads to a module outside the repository and
+// that can mean an added Python file, by what the import names. Its target has the first name only
+// (`module::pypi:shop` for `import shop.area`), the node of the statement has all of them.
+func (idx *Indexer) pythonImports(names addedFileNames) map[string][]string {
+	means := map[string][]string{} // what the imports of a module can name
+	for file := range names.files {
+		stem, ok := strings.CutSuffix(strings.TrimPrefix(file, idx.prefixPath("")), ".py")
+		if !ok {
+			continue
+		}
+		parts := strings.Split(stem, "/")
+		for i, first := range parts {
+			for end := i + 1; end <= len(parts); end++ {
+				for _, module := range []string{"module::pypi:" + first, "module::python:stdlib::" + first} {
+					means[module] = append(means[module], strings.Join(parts[i:end], "."))
+				}
+			}
+		}
+	}
+	var statements []string
+	for module, edges := range idx.graph.GetInEdgesByNodeIDs(slices.Collect(maps.Keys(means))) {
+		for _, e := range edges {
+			if e == nil || e.Kind != graph.EdgeImports {
+				continue
+			}
+			for _, specifier := range means[module] {
+				statements = append(statements, e.FilePath+"::import::"+specifier)
+			}
+		}
+	}
+	imports := map[string][]string{}
+	for id := range idx.graph.GetNodesByIDs(statements) {
+		file, specifier, _ := strings.Cut(id, "::import::")
+		imports[specifier] = append(imports[specifier], file)
+	}
+	return imports
 }
 
 // importMeans reports whether an import in the file importer can mean an added file. For
@@ -114,7 +157,10 @@ func (idx *Indexer) importMeans(names addedFileNames, importer, specifier string
 	}
 	ext := path.Ext(importer)
 	if ext == ".py" && strings.Contains(specifier, "/") {
-		return "", false // a relative import: its links come back without reading the file
+		// A relative import: the resolver has made it the path of the module in the repository.
+		_, module := names.files[idx.prefixPath(specifier)+".py"]
+		_, folder := names.files[idx.prefixPath(specifier)+"/__init__.py"]
+		return "", module || folder
 	}
 	specifier = strings.ReplaceAll(specifier, `\`, "/")
 	if !strings.Contains(specifier, "/") {
