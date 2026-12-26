@@ -347,9 +347,8 @@ var gortexBinaryPaths = sync.OnceValue(func() []string {
 // in a manifest path to a single canonical (Linux/XDG) form, so the
 // manifest is identical regardless of the OS the render runs on.
 // Without this an adapter that uses OS-specific config dirs makes the
-// golden non-portable (e.g. zed writes ~/Library/Application Support/Zed
-// on macOS, ~/AppData/Roaming/Zed on Windows, and ~/.config/zed on
-// Linux). Only manifest keys are folded; file contents are compared
+// golden non-portable (e.g. zed writes ~/AppData/Roaming/Zed on Windows
+// and ~/.config/zed on Linux/macOS). Only manifest keys are folded; file contents are compared
 // verbatim.
 func canonicalManifestKey(key string) string {
 	key = strings.ReplaceAll(key, "Library/Application Support/", ".config/")
