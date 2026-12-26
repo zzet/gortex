@@ -997,9 +997,9 @@ func (idx *Indexer) commitIncrementalStages(
 	}()
 
 	nuxtCheck := idx.nuxtBindingChecker()
-	addedNames := make(map[string]struct{})
+	added := newAddedDeclarations(idx.graph, idx.repoPrefix)
 	for _, stage := range stages {
-		collectAddedNames(addedNames, stage.priorNodes, extractionNodes(stage.result))
+		added.addFile(stage.graphPath, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result))
 	}
 	for _, stage := range stages {
 		stage.reuse, stage.priorPending = captureIncrementalStateFromView(
@@ -1037,7 +1037,8 @@ func (idx *Indexer) commitIncrementalStages(
 			stripReuseSemanticMeta(stage.reuse)
 		}
 		pruneJSReuseForStage(stage.graphPath, stage.reuse, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result), nuxtCheck)
-		dropReuseOfAddedNames(stage.reuse, addedNames)
+		added.dropReuse(stage.reuse)
+		added.dropReuseOfMoreReferences(stage.reuse, extractionEdges(stage.result))
 	}
 
 	// A metadata-only edge refresh cannot safely race a sibling structural

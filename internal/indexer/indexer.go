@@ -6191,6 +6191,7 @@ func (idx *Indexer) indexFile(
 	var priorUnresolved []*graph.Edge
 	var priorDeclarations resolver.DeclarationSurface
 	var priorVis csharpVisibilityStamp
+	var added *addedDeclarations
 	visCaptured := false
 	if (resolve || deferredResolverCatchup) && !idx.deferGlobalPasses.Load() && !skipped {
 		snapshotStarted := time.Now()
@@ -6201,6 +6202,9 @@ func (idx *Indexer) indexFile(
 		// (priorUnresolved). Together this makes a save re-resolve only the
 		// references it actually changed instead of the whole file.
 		reuseIdx, priorUnresolved, priorVis = captureIncrementalState(idx.graph, graphPath)
+		added = newAddedDeclarations(idx.graph, idx.repoPrefix)
+		added.addFile(graphPath, priorNodes, result.Nodes, result.Edges)
+		added.dropReuse(reuseIdx)
 		// The declaration surface the incoming leg compares against: which
 		// stub keys this save leaves with identical declarations.
 		priorDeclarations = resolver.DeclarationSurfaceOf(idx.graph.GetFileNodes(graphPath))
@@ -6289,9 +6293,7 @@ func (idx *Indexer) indexFile(
 	}
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
 	if len(reuseIdx) > 0 {
-		addedNames := make(map[string]struct{})
-		collectAddedNames(addedNames, priorNodes, result.Nodes)
-		dropReuseOfAddedNames(reuseIdx, addedNames)
+		added.dropReuseOfMoreReferences(reuseIdx, result.Edges)
 	}
 	if reused := applyResolvedOutEdges(idx.graph, result.Edges, reuseIdx, newNodeIDs); reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
