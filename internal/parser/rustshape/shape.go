@@ -26,8 +26,8 @@ type Declaration struct {
 	Variants map[string]Payload
 }
 
-// Stamp keeps an exact no-op witness without storing the entire item (which
-// can include a large amount of documentation). Variants share the enum's.
+// Stamp keeps a short fingerprint for no-op checks without storing the
+// entire declaration. Variants share the enum's fingerprint.
 func Stamp(meta map[string]any, item *sitter.Node, src []byte) {
 	if item.HasError() {
 		return
@@ -46,7 +46,7 @@ func Stamp(meta map[string]any, item *sitter.Node, src []byte) {
 
 func digest(src []byte) string {
 	sum := sha256.Sum256(src)
-	return hex.EncodeToString(sum[:])
+	return hex.EncodeToString(sum[:16])
 }
 
 func payloadForm(body *sitter.Node, src []byte) (string, string) {

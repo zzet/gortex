@@ -11,9 +11,10 @@ import (
 
 // emitRustVariantUses preserves the enum, variant and optional payload field
 // together. A field name alone is not enough to distinguish enum payloads.
-func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte, result *parser.ExtractionResult) {
+func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rustStdModule, result *parser.ExtractionResult) {
+	src := module.src
 	seen := map[string]*graph.Edge{}
-	literals := rustLiteralEdges(result.Edges)
+	var literals map[rustLiteralKey]*graph.Edge
 	scopes := rustVariantScopes{src: src, blocks: map[rustVariantByteRange]map[string]bool{}}
 	owners := make(map[rustVariantFunction]string)
 	for _, n := range result.Nodes {
@@ -54,9 +55,9 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 		if strings.HasPrefix(path, "::") || !isRustCapitalized(rustLastPathSegment(typePath)) || strings.ContainsAny(path, "<>[]()") {
 			return
 		}
-		head, _, _ := strings.Cut(typePath, "::")
-		if head == "Self" || head == "super" {
-			return // these owners are not modelled by the resolver
+		head, _, qualified := strings.Cut(typePath, "::")
+		if head == "Self" || head == "super" || !module.shapeCandidate(head, qualified) {
+			return
 		}
 		// The resolver's import index is file-wide. A local use can shadow
 		// a name here, but it does not apply to a sibling function.
@@ -68,6 +69,9 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 		if prefix == "rust_struct::" && !self {
 			switch n.Parent().Type() {
 			case "struct_expression", "call_expression":
+				if literals == nil {
+					literals = rustLiteralEdges(result.Edges)
+				}
 				if e := literals[rustLiteralKey{owner, line, rustLastPathSegment(path)}]; e != nil {
 					markRustShapeSite(e, n, src)
 					return

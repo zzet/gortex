@@ -113,6 +113,28 @@ fn shadow() { use other::Index; let _ = Index(0); }`, "Index")
 	require.ElementsMatch(t, []string{"make:2 rust_construction", "exact:3 rust_pattern"}, rustShapeViolations(t, r), "%+v", r)
 }
 
+func TestVerifyChanges_RustShapeImportedEnumAlias(t *testing.T) {
+	verify := rustShapeFixture(t, `fn choose(order: Ordering) -> Ordering {
+    match order {
+        Ordering::Less => Ordering::Equal,
+        Ordering::Equal => Ordering::Less,
+    }
+}
+use crate::Rank as Ordering;
+enum Rank { Less, Equal }`, "Rank")
+	r := verify("enum Rank { Less, Equal, Greater }")
+	require.Equal(t, []string{"choose:2 rust_match"}, rustShapeViolations(t, r))
+	r = verify("enum Rank { Equal }")
+	require.ElementsMatch(t, []string{"choose:3 rust_pattern", "choose:4 rust_construction"}, rustShapeViolations(t, r))
+}
+
+func TestVerifyChanges_RustShapeSameLineRest(t *testing.T) {
+	verify := rustShapeFixture(t, `struct Pair(u8, u8);
+fn read(pair: Pair) { let Pair(..) = pair; let Pair(x, y) = pair; }`, "Pair")
+	r := verify("struct Pair(u8, u8, u8);")
+	require.Equal(t, []string{"read:2 rust_pattern"}, rustShapeViolations(t, r))
+}
+
 func TestVerifyChanges_RustShapeUnknown(t *testing.T) {
 	const item = "struct Packet { code: u8 }"
 	verify := rustShapeFixture(t, item, "Packet")

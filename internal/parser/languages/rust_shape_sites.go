@@ -8,6 +8,30 @@ import (
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
+// A bare type needs a declaration or explicit import. This excludes prelude
+// constructors without reserving their names. Inspect import origins only
+// to filter standard paths; the resolver needs the original alias spelling.
+func (m rustStdModule) shapeCandidate(head string, qualified bool) bool {
+	if path, imported := m.imports[head]; imported {
+		if path == "" {
+			return false // ambiguous import
+		}
+		head, _, _ = strings.Cut(strings.TrimPrefix(path, "::"), "::")
+		head = strings.TrimSpace(head)
+	} else if !qualified {
+		switch m.decls[head] {
+		case "struct_item", "enum_item", "type_item":
+			return true
+		}
+		return false
+	}
+	switch head {
+	case "std", "core", "alloc":
+		return m.decls[head] == "mod_item"
+	}
+	return true
+}
+
 // A literal and Shape::new() both produce EdgeInstantiates. Attach syntax to
 // the existing edge without creating a second reference to the same site.
 type rustLiteralKey struct {
@@ -17,13 +41,10 @@ type rustLiteralKey struct {
 }
 
 func rustLiteralEdges(edges []*graph.Edge) map[rustLiteralKey]*graph.Edge {
-	var sites map[rustLiteralKey]*graph.Edge
+	sites := make(map[rustLiteralKey]*graph.Edge)
 	for _, e := range edges {
 		if e.Kind != graph.EdgeInstantiates {
 			continue
-		}
-		if sites == nil {
-			sites = make(map[rustLiteralKey]*graph.Edge)
 		}
 		sites[rustLiteralKey{e.From, e.Line, rustLastPathSegment(graph.UnresolvedName(e.To))}] = e
 	}
@@ -66,8 +87,10 @@ func markRustShapeSite(e *graph.Edge, name *sitter.Node, src []byte) {
 				field = c.ChildByFieldName("name")
 			}
 			if field != nil {
+				if names.Len() != 0 {
+					names.WriteByte(' ')
+				}
 				names.WriteString(field.Content(src))
-				names.WriteByte(' ')
 			}
 		}
 	}
@@ -76,10 +99,18 @@ func markRustShapeSite(e *graph.Edge, name *sitter.Node, src []byte) {
 	}
 	// The graph coalesces same-owner, same-target uses on one line. An
 	// explicit use still needs updating even if another use has a rest.
-	if e.Meta["rust_site"] == nil || !rest {
+	if prior := e.Meta["rust_site"]; prior == nil || !rest {
+		if prior != nil {
+			delete(e.Meta, "rust_rest")
+			delete(e.Meta, "rust_fields")
+		}
 		e.Meta["rust_site"] = role
-		e.Meta["rust_rest"] = rest
-		e.Meta["rust_fields"] = names.String()
+		if rest {
+			e.Meta["rust_rest"] = true
+		}
+		if names.Len() != 0 {
+			e.Meta["rust_fields"] = names.String()
+		}
 	}
 	if role == "pattern" {
 		if line := rustClosedMatch(site); line != 0 {

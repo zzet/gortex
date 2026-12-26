@@ -21,7 +21,9 @@ type rustStdModule struct {
 	readLimits map[string]bool
 }
 
-func emitRustStdCalls(root *sitter.Node, ranges []funcRange, file string, src []byte, result *parser.ExtractionResult) {
+// Both shape sites and standard-library dispatch need the root bindings
+// before visiting expressions: a use or item can follow its first use.
+func collectRustStdModule(root *sitter.Node, ranges []funcRange, src []byte) rustStdModule {
 	m := rustStdModule{src: src, imports: map[string]string{}, decls: map[string]string{}, funcs: map[string]*sitter.Node{}, impls: map[string]string{}}
 	var implementations []*sitter.Node
 	for n := range root.NamedChildren() {
@@ -74,6 +76,10 @@ func emitRustStdCalls(root *sitter.Node, ranges []funcRange, file string, src []
 			}
 		}
 	}
+	return m
+}
+
+func emitRustStdCalls(root *sitter.Node, ranges []funcRange, file string, m rustStdModule, result *parser.ExtractionResult) {
 	var hasDisplay, hasRead bool
 	for key, id := range m.impls {
 		if id != "" {
@@ -93,7 +99,7 @@ func emitRustStdCalls(root *sitter.Node, ranges []funcRange, file string, src []
 		}
 	}
 	// The capture pass walks every function; it can only match log::warn.
-	if hasDisplay && bytes.Contains(src, []byte("warn")) {
+	if hasDisplay && bytes.Contains(m.src, []byte("warn")) {
 		m.emitCapturedDisplay(root, emit)
 	}
 	if hasRead {
