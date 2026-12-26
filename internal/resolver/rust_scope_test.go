@@ -202,6 +202,16 @@ fn sibling() { super::reserve::fence(); }`,
 	}
 }
 
+func TestRustQualifiedFreeFunctionPathAttribute(t *testing.T) {
+	g := buildRustGraph(t, map[string]string{
+		"src/lib.rs":     `#[path = "backend.rs"] mod util; fn setup() { crate::util::prepare(); }`,
+		"src/backend.rs": `pub fn prepare() {}`,
+		"src/util.rs":    `pub fn prepare() {}`,
+	})
+	ResolveRustScopeCalls(g)
+	require.Equal(t, []string{"src/backend.rs::prepare"}, callTargetsFromRust(g, "src/lib.rs::setup"))
+}
+
 func TestRustQualifiedFreeFunctionInlineScope(t *testing.T) {
 	const file = "src/lib.rs"
 	g := buildRustGraph(t, map[string]string{file: `

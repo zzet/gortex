@@ -71,6 +71,7 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 			meta["rust_default_module_file"] = true
 		}
 	}
+	recordRustModulePath(meta, def, src)
 	if path := rustEnclosingModulePath(def, src); path != "" {
 		meta["scope_mod"] = path
 	}

@@ -205,6 +205,18 @@ func (c *rustModuleCalls) child(repo string, at rustCallModule, name string) rus
 		switch {
 		case decl.Meta["declaration_only"] != true:
 			child.module = rustCallModule{file: at.file, scope: joinRustUsePath(at.scope, name)}
+		case decl.Meta["rust_module_path"] != nil:
+			literal, _ := decl.Meta["rust_module_path"].(string)
+			if literal == "" || path.IsAbs(literal) || strings.ContainsAny(literal, ":\\") || decl.Meta["rust_mount_blocked"] == true {
+				break
+			}
+			dir := path.Dir(at.file)
+			if at.scope != "" {
+				dir = path.Join(at.dir(), strings.ReplaceAll(at.scope, "::", "/"))
+			}
+			if file := c.g.GetNode(path.Join(dir, literal)); file != nil && file.Kind == graph.KindFile && file.Language == "rust" && file.RepoPrefix == repo {
+				child.module.file = file.FilePath
+			}
 		case decl.Meta["rust_default_module_file"] == true:
 			stem := path.Join(at.dir(), name)
 			files := c.g.GetNodesByIDs([]string{stem + ".rs", stem + "/mod.rs"})
@@ -308,7 +320,13 @@ func (idx *rustScopeIndex) rustCallLibrary(repo, caller, name, leaf string) rust
 	own := rustCrateOf(caller)
 	var library rustCallModule
 	for _, n := range idx.freeFuncsByName[rustNameKey{repo: repo, name: leaf}] {
-		lib, place := c.libraries.lookup(c.g.GetNode, graph.NodePlacement{RepoPrefix: repo, FilePath: n.FilePath})
+		filePath := n.FilePath
+		if strings.HasPrefix(filePath, "src/") {
+			// An unprefixed root crate has no directory before src/. A
+			// sibling integration test can still name its indexed library.
+			filePath = "Cargo.toml"
+		}
+		lib, place := c.libraries.lookup(c.g.GetNode, graph.NodePlacement{RepoPrefix: repo, FilePath: filePath})
 		if place.root == "" || place.root == own && !rustNamedTypeInBinary(own, caller) {
 			continue
 		}
