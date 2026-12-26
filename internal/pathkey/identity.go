@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 // CaseInsensitivePaths reports whether path identity comparisons should
@@ -26,6 +29,17 @@ import (
 // t.Parallel — the variable is process-global.
 var CaseInsensitivePaths bool
 
+// fullCaseFolder is the stateless folder returned by cases.Fold. It maps
+// one-to-many Unicode equivalents that strings.ToLower / strings.EqualFold
+// leave alone, including long-s, fi/fl/ff/st ligatures and sharp-s.
+var fullCaseFolder = cases.Fold()
+
+// fullFoldIdentity reports whether two folders whose names differ only by full
+// case folding ("straße", "strasse") are one. APFS folds that way. NTFS and most
+// other case-insensitive filesystems map one character to one character and keep
+// them apart, so there the wide comparison would confuse two repositories.
+var fullFoldIdentity = runtime.GOOS == "darwin"
+
 func init() {
 	CaseInsensitivePaths = defaultCaseInsensitive()
 }
@@ -43,26 +57,38 @@ func defaultCaseInsensitive() bool {
 }
 
 // foldPath reduces p to a canonical identity key: filepath.Clean removes
-// redundant separators and dot segments, Normalize folds Unicode to NFC,
-// the Windows-style volume component (drive letter or UNC root) is
-// upper-cased so "c:" and "C:" agree, and — when ci is true — the
-// remainder is lower-cased so a case-insensitive filesystem treats
-// "Documents" and "documents" as one path.
+// redundant separators and dot segments, the Windows-style volume component
+// (drive letter or UNC root) is upper-cased so "c:" and "C:" agree, and — when
+// ci is true — the remainder is case-folded, so "Documents" and "documents"
+// are one path. Where fullFoldIdentity holds, "huſky" and "husky" are too.
 //
-// It is a pure function of (string, bool): the volume is detected with
-// host-independent semantics (see volumeNameLen) so Windows and macOS
-// folding can be table-tested on a Linux CI runner. It never touches the
-// filesystem and never resolves symlinks — identity is lexical.
+// The volume is detected with host-independent semantics (see volumeNameLen)
+// so Windows and macOS folding can be table-tested on a Linux CI runner. It
+// never touches the filesystem and never resolves symlinks — identity is
+// lexical.
 func foldPath(p string, ci bool) string {
-	p = filepath.Clean(p)
-	p = Normalize(p)
-	vl := volumeNameLen(p)
-	vol := strings.ToUpper(p[:vl])
-	rest := p[vl:]
-	if ci {
-		rest = strings.ToLower(rest)
+	if ci && fullFoldIdentity {
+		return fullFoldPath(p)
 	}
-	return vol + rest
+	return IdentityKeyForCase(p, ci)
+}
+
+// fullFoldPath is foldPath with full case folding on every host.
+func fullFoldPath(p string) string {
+	p = FoldCase(filepath.Clean(p))
+	vl := volumeNameLen(p)
+	return strings.ToUpper(p[:vl]) + p[vl:]
+}
+
+// FoldCase decomposes p to NFD and applies full Unicode case folding. Unlike
+// strings.ToLower and strings.EqualFold, this folds the one-to-many
+// equivalents a case- and ligature-insensitive filesystem treats as equal:
+// long-s, the fi/fl/ff/st ligatures, sharp-s and Kelvin.
+func FoldCase(p string) string {
+	if isASCII(p) {
+		return fullCaseFolder.String(p)
+	}
+	return fullCaseFolder.String(norm.NFD.String(p))
 }
 
 // EqualPaths reports whether two absolute paths identify the same
@@ -83,11 +109,22 @@ func IdentityKey(p string) string {
 	return foldPath(p, CaseInsensitivePaths)
 }
 
-// IdentityKeyForCase is IdentityKey with a fixed case policy. Persisted SQL
-// index collations use it so changing the host comparison policy selects a
+// IdentityKeyForCase is the path key of the persisted SQL index collations,
+// with a fixed case policy, so changing the host comparison policy selects a
 // different index instead of changing the ordering of an existing index.
+//
+// Its result is part of the store format: databases hold indexes sorted by it,
+// and SQLite treats an index whose order no longer matches as corrupt. It
+// therefore keeps NFC plus simple lower-casing and does not follow foldPath to
+// full case folding. Changing it needs a migration that rebuilds the indexes.
 func IdentityKeyForCase(p string, caseInsensitive bool) string {
-	return foldPath(p, caseInsensitive)
+	p = Normalize(filepath.Clean(p))
+	vl := volumeNameLen(p)
+	rest := p[vl:]
+	if caseInsensitive {
+		rest = strings.ToLower(rest)
+	}
+	return strings.ToUpper(p[:vl]) + rest
 }
 
 // HasPathPrefix reports whether path is root itself or lies beneath it,
@@ -96,8 +133,21 @@ func IdentityKeyForCase(p string, caseInsensitive bool) string {
 // ("/" on POSIX, "C:\" on Windows) already ends in a separator after
 // filepath.Clean, which the trailing-separator branch handles.
 func HasPathPrefix(path, root string) bool {
-	fp := foldPath(path, CaseInsensitivePaths)
-	fr := foldPath(root, CaseInsensitivePaths)
+	return hasFoldedPrefix(foldPath(path, CaseInsensitivePaths), foldPath(root, CaseInsensitivePaths))
+}
+
+// HasLookAlikePathPrefix is HasPathPrefix for write protection: on every
+// case-insensitive host it also accepts full case-folding look-alikes. Matching
+// too much only refuses more there; it must not decide which repository a path
+// belongs to.
+func HasLookAlikePathPrefix(path, root string) bool {
+	if !CaseInsensitivePaths {
+		return HasPathPrefix(path, root)
+	}
+	return hasFoldedPrefix(fullFoldPath(path), fullFoldPath(root))
+}
+
+func hasFoldedPrefix(fp, fr string) bool {
 	if fp == fr {
 		return true
 	}

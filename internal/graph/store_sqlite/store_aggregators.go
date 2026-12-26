@@ -678,6 +678,27 @@ func (s *Store) DistinctExternalTargets(kinds []graph.EdgeKind, fileSuffix strin
 	return targets
 }
 
+var _ graph.ExternalTargetReader = (*Store)(nil)
+
+// ExternalTargetTexts implements graph.ExternalTargetReader. It reads the
+// dictionary only, whose texts every generation of the store shares.
+func (s *Store) ExternalTargetTexts() []string {
+	rows, err := s.db.Query(`SELECT text FROM symbol_ids WHERE text >= 'external::' AND text < 'external:;'`)
+	panicOnFatal(err)
+	if rows == nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var text string
+		panicOnFatal(rows.Scan(&text))
+		out = append(out, text)
+	}
+	panicOnFatal(rows.Err())
+	return out
+}
+
 // NodesByKinds returns every node whose kind is in the supplied set, in id
 // order. It is NodesByKindsContext under the handle's bound read context (see
 // WithReadContext); a read cut short by that context returns what it read.
