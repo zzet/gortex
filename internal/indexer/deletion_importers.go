@@ -78,9 +78,6 @@ func (idx *Indexer) deletionImporterFiles(deleted []string) []string {
 				continue
 			}
 			seen[abs] = struct{}{}
-			if _, covered := skipSet[abs]; covered {
-				continue
-			}
 			if idx.importerOnDisk(abs) {
 				out = append(out, abs)
 			}

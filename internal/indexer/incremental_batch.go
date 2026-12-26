@@ -213,6 +213,10 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	// this batch (deletion_importers.go), read before the eviction removes
 	// the in-edges that name them.
 	if importers := idx.deletionImporterFiles(deletedFiles); len(importers) > 0 {
+		ofTheBatch := make(map[string]struct{}, len(staleFiles))
+		for _, path := range staleFiles {
+			ofTheBatch[filepath.Clean(path)] = struct{}{}
+		}
 		staleFiles = appendUniqueSorted(append([]string(nil), staleFiles...), importers...)
 		// A caller may already force files of its own (the per-file delta
 		// forces its change set); the importers join them for this batch.
@@ -224,7 +228,9 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		idx.deletionImporters = make(map[string]struct{}, len(importers))
 		for _, path := range importers {
 			forced[path] = struct{}{}
-			idx.deletionImporters[idx.prefixPath(idx.relKey(path))] = struct{}{}
+			if _, own := ofTheBatch[path]; !own {
+				idx.deletionImporters[idx.prefixPath(idx.relKey(path))] = struct{}{}
+			}
 		}
 		idx.forcedReparse = forced
 		idx.passMustRead = make(map[string]struct{}, len(importers))

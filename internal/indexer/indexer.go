@@ -711,7 +711,8 @@ type Indexer struct {
 	// surviving importers of a deleted file (deletion_importers.go). Set and
 	// cleared by reindexIncrementalFilesBatched, under the repository lane.
 	forcedReparse map[string]struct{}
-	// deletionImporters are those importers, by graph path.
+	// deletionImporters are those of them that the batch reads for no other reason,
+	// by graph path.
 	deletionImporters map[string]struct{}
 	// addedFiles are the graph paths that a batch has read and that had no rows
 	// before, until importersOfAddedFiles takes them (added_importers.go).
