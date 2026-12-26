@@ -220,6 +220,54 @@ func TestAddedDeclarationKeepsConfirmedCallsOnlyInGo(t *testing.T) {
 	}
 }
 
+// A save asks the resolver for the module path and does not read go.mod itself.
+func TestAddedDeclarationUsesModuleLookupOfResolver(t *testing.T) {
+	const (
+		embedded = "package b\n\ntype File struct{}\n"
+		body     = "package p\n\nimport (\n\t\"os\"\n\n\t\"example.com/p/b\"\n)\n\ntype logFile struct{ *os.File }\n\ntype late struct{ b.File }\n\nfunc Use(w any) error {\n\treturn w.(*logFile).Close()\n}\n"
+	)
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	for _, entry := range []string{"batch", "file"} {
+		t.Run(entry, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "p.go")
+			require.NoError(t, os.Mkdir(filepath.Join(root, "b"), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/p\n\ngo 1.22\n"), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "b", "b.go"), []byte(embedded), 0o600))
+			require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+			cm := newTestConfigManager(t)
+			cm.Global().ReplaceRepos([]config.RepoEntry{{Path: root, Name: "repo"}})
+			store := openTestSqlite(t)
+			mi := NewMultiIndexer(store, newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+			mi.SetSemanticManager(goTypesManager(t))
+			_, err := mi.IndexAll()
+			require.NoError(t, err)
+			mi.ResetBatch()
+			linked := func() bool {
+				return slices.ContainsFunc(store.GetOutEdges("repo/p.go::Use"), func(e *graph.Edge) bool {
+					return e.Kind == graph.EdgeCalls && e.To == "ext::go:os::File.Close" && e.Origin == graph.OriginLSPResolved
+				})
+			}
+			require.True(t, linked())
+
+			// Only the lookup knows the module now. Without it, b.File would
+			// count as a type outside the repository, so late could be what the
+			// call means, and the link would be decided again.
+			idx := mi.GetIndexer("repo")
+			idx.resolver.SetGoModuleLookup(func() map[string]string { return map[string]string{"repo": "example.com/p"} })
+			require.NoError(t, os.Remove(filepath.Join(root, "go.mod")))
+			require.NoError(t, os.WriteFile(path, []byte(body+"\nfunc (late) Close() error { return nil }\n"), 0o600))
+			if entry == "batch" {
+				_, err = mi.IncrementalReindexRepo("repo", []string{path})
+			} else {
+				err = idx.IndexFile(path)
+			}
+			require.NoError(t, err)
+			require.True(t, linked())
+		})
+	}
+}
+
 func noGoModules() map[string]string { return nil }
 
 // countingStore counts the reads that goEmbeddings makes. It hides the optional

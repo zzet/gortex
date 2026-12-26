@@ -557,6 +557,9 @@ func (x *goEmbeddings) embeddedType(e goEmbedded) (goTypeKey, bool) {
 	if !qualified {
 		return own, true
 	}
+	// The name of a package can differ from the last element of its path, as in
+	// gopkg.in/yaml.v3. Without an alias such an import is not found here, and
+	// the type counts as one outside the repository on purpose.
 	for _, imported := range e.imports {
 		if imported.alias == pkg || imported.alias == "" && path.Base(imported.path) == pkg {
 			dir, ok := x.ownPackageDir(imported.path)

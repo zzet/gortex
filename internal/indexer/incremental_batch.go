@@ -997,7 +997,7 @@ func (idx *Indexer) commitIncrementalStages(
 	}()
 
 	nuxtCheck := idx.nuxtBindingChecker()
-	added := newAddedDeclarations(idx.graph, idx.repoPrefix, idx.ownGoModules)
+	added := newAddedDeclarations(idx.graph, idx.repoPrefix, idx.resolver.GoModules)
 	for _, stage := range stages {
 		added.addFile(stage.graphPath, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result))
 	}

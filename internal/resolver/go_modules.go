@@ -35,6 +35,16 @@ func (r *Resolver) SetGoModuleLookup(lookup func() map[string]string) {
 	r.goModuleLookup = lookup
 }
 
+// GoModules returns the Go module paths keyed by repository prefix, from the
+// lookup that resolve passes use. It takes the resolver lock, which the
+// lookup's cache relies on. The map is shared, so callers must not change it.
+func (r *Resolver) GoModules() map[string]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.refreshGoModules()
+	return r.goModules
+}
+
 // refreshGoModules runs under the resolver lock before pass workers start.
 // The lookup publishes an immutable map; edges read it without shared locks.
 func (r *Resolver) refreshGoModules() {
