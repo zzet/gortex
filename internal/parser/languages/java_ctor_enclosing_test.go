@@ -77,3 +77,32 @@ func TestJavaExtractor_NestedEnumAndRecordMembers(t *testing.T) {
 		}
 	}
 }
+
+func TestJavaExtractor_TopLevelEnumAndRecordFields(t *testing.T) {
+	nodes, edges := runJavaExtract(t, "A.java", `enum E { A; int n; }
+record R(int x) { static int c; }`)
+	receivers := map[string]string{}
+	for _, n := range nodes {
+		receivers[n.ID], _ = n.Meta["receiver"].(string)
+	}
+	memberOf := map[string]string{}
+	for _, e := range edgesByKind(edges, graph.EdgeMemberOf) {
+		memberOf[e.From] = e.To
+	}
+	for _, tc := range []struct{ id, receiver, memberOf string }{
+		{"A.java::E.n", "E", "A.java::E"},
+		{"A.java::R.c", "R", ""},
+	} {
+		receiver, found := receivers[tc.id]
+		if !found {
+			t.Errorf("no node %s", tc.id)
+			continue
+		}
+		if receiver != tc.receiver {
+			t.Errorf("%s: receiver = %q, want %q", tc.id, receiver, tc.receiver)
+		}
+		if memberOf[tc.id] != tc.memberOf {
+			t.Errorf("%s: member_of = %q, want %q", tc.id, memberOf[tc.id], tc.memberOf)
+		}
+	}
+}
