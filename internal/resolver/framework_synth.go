@@ -844,7 +844,7 @@ var frameworkSynthFamilyConjunctions = map[string][][]string{
 	SynthExpoModules:     {{"web"}, {"apple", "jvm"}},
 	SynthFabric:          {{"web"}, {"apple", "jvm"}},
 	SynthReactNativePair: {{"apple"}, {"jvm"}},
-	SynthSQLCallsite:     {{"sql"}, {"web", "python"}},
+	SynthSQLCallsite:     {{"sql"}, {"web", "python", "rust"}},
 }
 
 // frameworkSynthEdgePreflights names passes whose necessary edge evidence is
@@ -861,6 +861,7 @@ var frameworkSynthFamilyConjunctions = map[string][][]string{
 // hooks and the hook-name branch is inert too. Pinned by
 // TestRTKQueryExtractorMintsHookWithViaPlaceholder.
 var frameworkSynthEdgePreflights = map[string]func(frameworkEdgeCensus) bool{
+	SynthSQLCallsite:     func(c frameworkEdgeCensus) bool { return c.via[sqlCallsiteVia] },
 	SynthObjectRegistry:  func(c frameworkEdgeCensus) bool { return c.objectRegistryValue },
 	SynthNgRxEffect:      func(c frameworkEdgeCensus) bool { return c.via[ngrxEffectVia] },
 	SynthExpressResolve:  func(c frameworkEdgeCensus) bool { return c.expressHandlerRef },
@@ -1040,6 +1041,11 @@ func shouldRunFrameworkSynthesizer(s FrameworkSynthesizer, scope map[string]bool
 	if frameworkSynthUsesScopedCandidates(s, scope) {
 		present = summary.scoped
 		markers = summary.scopedMarkers
+		// A file edit may show only one side of the SQLx bridge. Its
+		// counterpart is admitted by exact name or incoming edge, not census.
+		if s.Name() == SynthSQLCallsite && (present["rust"] > 0 || present["sql"] > 0) {
+			return true
+		}
 	}
 	if !frameworkSynthNodeGatesPass(s.Name(), present, markers) {
 		return false
@@ -1554,6 +1560,11 @@ func runFrameworkSynthesizersScoped(
 				case candidateGated:
 					// The change carries no row this pass selects.
 					rep.CandidateGated = append(rep.CandidateGated, sf.name)
+				case sf.name == SynthSQLCallsite && len(filePaths) > 0:
+					passScope = genericSeed.passStore(sf.name)
+					n = runLegacyFrameworkSynth(passScope, func(store graph.Store) int {
+						return resolveSQLCallsitesForFiles(store, filePaths)
+					})
 				case sf.name == SynthFnValue && selection.fnValuePrior != nil:
 					passScope = genericSeed.passStore(sf.name)
 					prior := selection.fnValuePrior

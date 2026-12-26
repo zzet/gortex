@@ -27,10 +27,6 @@ var (
 	sqlAlchemyFnRe = regexp.MustCompile(`\bfunc\.([A-Za-z_]\w*)\s*\(`)
 )
 
-// sqlCallPlaceholder is the unresolved target a SQL function call is
-// emitted onto for ResolveSQLCallsites to land on the SQL function node.
-func sqlCallPlaceholder(fn string) string { return "unresolved::sqlfn::" + fn }
-
 // emitSQLCallsiteEdges scans src for SQL function call sites and emits a
 // placeholder call edge from each call's enclosing function. The
 // SQLAlchemy `func.<name>` form is Python-only; the `.rpc('name')` form is
@@ -59,7 +55,7 @@ func emitSQLCallsiteEdges(src []byte, language string, callerFor func(line int) 
 			continue
 		}
 		result.Edges = append(result.Edges, &graph.Edge{
-			From: caller, To: sqlCallPlaceholder(s.fn), Kind: graph.EdgeCalls,
+			From: caller, To: graph.SQLFunctionPlaceholder("", s.fn), Kind: graph.EdgeCalls,
 			FilePath: filePath, Line: s.line, Origin: graph.OriginASTInferred,
 			Meta: map[string]any{"via": sqlCallsiteVia, "sql_function": s.fn},
 		})
