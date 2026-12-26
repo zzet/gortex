@@ -41,7 +41,9 @@ type rustTypeAliasIndex struct {
 	opaqueUses map[rustAliasKey]bool
 	rootUses   map[rustAliasKey]rustAliasEntry
 	inlineUses map[rustScopedOwner]rustAliasEntry
+	publicUses map[rustAliasKey]rustAliasEntry // file-root pub use, excluding restricted visibility
 	globs      map[rustImportScope]rustAliasEntry
+	bareGlobs  map[string][]rustImportScope // possible workspace competitors, by path head
 	local      map[rustAliasKey]rustAliasEntry
 	exported   map[rustExportAliasKey]rustAliasEntry
 	foreign    map[rustAliasKey]bool // imported libraries, keyed by file and crate name
@@ -126,22 +128,22 @@ func (idx *rustTypeAliasIndex) addImportPage(g graph.Store, page []*graph.Edge, 
 			idx.opaqueUses[key] = true
 		}
 		if glob {
-			// A block use has no module scope stamp. Keep competing globs
-			// (including external ones) so they cannot silently lose a tie.
+			// A block use has no module scope stamp.
 			inline, _ := edge.Meta["scope_mod"].(string)
 			if inline != "" || edge.Meta["rust_use_non_root"] != true {
-				if idx.globs == nil {
-					idx.globs = make(map[rustImportScope]rustAliasEntry)
-				}
-				prefix, direct := strings.CutSuffix(source, "::*")
-				anchored := prefix == "super" && inline != "" || strings.HasPrefix(prefix, "crate::")
-				addRustAlias(idx.globs, rustImportScope{repo, edge.From, inline}, rustAliasEntry{
-					source: prefix, ambiguous: !direct || !anchored,
-				})
+				idx.addReceiverGlob(rustImportScope{repo, edge.From, inline}, source, edge)
 			}
 		}
 		if source != "" {
 			uses := parseRustUseBindings(source)
+			if edge.Meta["rust_public_use"] == true && len(uses) != 0 {
+				if idx.publicUses == nil {
+					idx.publicUses = make(map[rustAliasKey]rustAliasEntry)
+				}
+				for _, use := range uses {
+					addRustAlias(idx.publicUses, rustAliasKey{repo, edge.From, use.local}, rustAliasEntry{source: use.source})
+				}
+			}
 			if inline, _ := edge.Meta["scope_mod"].(string); inline != "" && len(uses) != 0 {
 				if idx.inlineUses == nil {
 					idx.inlineUses = make(map[rustScopedOwner]rustAliasEntry)

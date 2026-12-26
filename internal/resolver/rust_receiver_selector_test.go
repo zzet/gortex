@@ -147,11 +147,35 @@ mod tests {
     fn inline() { let b = Book::new(); b.check(); }
     fn inline_typed(b: &Book) { b.check(); }
 }
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+    #[test]
+    fn property() { let b = Book::new(); b.check(); }
+}
+mod competing_module {
+    use super::*;
+    use other::*;
+    fn local_conflict() { let b = Book::new(); b.check(); }
+}
+mod competing_alias {
+    use super::*;
+    use books::*;
+    use crate::other as books;
+    fn alias_conflict() { let b = Book::new(); b.check(); }
+}
+mod competing_library {
+    use super::*;
+    use catalog::*;
+    fn library_conflict() { let b = Book::new(); b.check(); }
+}
 mod sibling {
     fn no_import() { let b = Book::new(); b.check(); }
 }`,
 		model: rustDispatchPublicBook,
-		reader: `use crate::model::*;
+		reader: `use rstest::*;
+use crate::model::*;
 fn sibling() { let b = Book::new(); b.check(); }
 fn typed(b: &Book) { b.check(); }`,
 		"demo/src/other.rs": rustDispatchPublicBook,
@@ -162,21 +186,59 @@ fn named() { let b = Book::new(); b.check(); }`,
 struct Book;
 fn shadowed() { let b = Book::new(); b.check(); }`,
 		"demo/src/ambiguous.rs": `use crate::model::*;
-use external::*;
+use crate::other::*;
 fn ambiguous() { let b = Book::new(); b.check(); }`,
+		"storage/src/lib.rs": rustDispatchPublicBook,
 	})
+	addRustDispatchManifest(t, g, "storage/Cargo.toml", "catalog")
 	New(g).ResolveAll()
 	NewCrossRepo(g).ResolveAll()
 	ResolveRustScopeCalls(g)
 	ResolveFactoryChains(g)
-	require.ElementsMatch(t, []string{root + "::Book.new", root + "::Book.check"}, callTargetsFromRust(g, root+"::inline"))
+	for _, caller := range []string{"inline", "property"} {
+		require.ElementsMatch(t, []string{root + "::Book.new", root + "::Book.check"}, callTargetsFromRust(g, root+"::"+caller), caller)
+	}
 	require.Equal(t, []string{root + "::Book.check"}, callTargetsFromRust(g, root+"::inline_typed"))
 	require.ElementsMatch(t, []string{model + "::Book.new", model + "::Book.check"}, callTargetsFromRust(g, reader+"::sibling"))
 	require.Equal(t, []string{model + "::Book.check"}, callTargetsFromRust(g, reader+"::typed"))
 	require.ElementsMatch(t, []string{"demo/src/other.rs::Book.new", "demo/src/other.rs::Book.check"},
 		callTargetsFromRust(g, "demo/src/named.rs::named"))
-	for _, caller := range []string{root + "::no_import", "demo/src/shadow.rs::shadowed", "demo/src/ambiguous.rs::ambiguous"} {
+	for _, caller := range []string{
+		root + "::no_import", root + "::local_conflict", root + "::alias_conflict", root + "::library_conflict",
+		"demo/src/shadow.rs::shadowed", "demo/src/ambiguous.rs::ambiguous",
+	} {
 		require.ElementsMatch(t, []string{"unresolved::new", "unresolved::*.check"}, callTargetsFromRust(g, caller), caller)
+	}
+}
+
+func TestRustDispatchPublicRootReexport(t *testing.T) {
+	const caller = "crates/consumer/src/lib.rs"
+	const model = "crates/catalog/src/model.rs"
+	for _, tc := range []struct {
+		visibility string
+		want       bool
+	}{
+		{"pub", true}, {"pub(crate)", false}, {"", false},
+	} {
+		g := buildRustGraph(t, map[string]string{
+			caller: `mod tests {
+    use catalog_api::Book;
+    fn open() { Book::new().check(); }
+}`,
+			"crates/catalog/src/lib.rs":       "mod model; mod unrelated; " + tc.visibility + " use crate::{model::{Book}};",
+			model:                             rustDispatchPublicBook,
+			"crates/catalog/src/unrelated.rs": rustDispatchPublicBook,
+		})
+		addRustDispatchManifest(t, g, "crates/catalog/Cargo.toml", "catalog-api")
+		New(g).ResolveAll()
+		NewCrossRepo(g).ResolveAll()
+		ResolveRustScopeCalls(g)
+		got := callTargetsFromRust(g, caller+"::open")
+		if tc.want {
+			require.ElementsMatch(t, []string{model + "::Book.new", model + "::Book.check"}, got)
+		} else {
+			require.ElementsMatch(t, []string{"unresolved::new", "unresolved::*.check"}, got)
+		}
 	}
 }
 

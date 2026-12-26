@@ -788,8 +788,22 @@ func (idx *rustScopeIndex) ownerMethod(caller *graph.Node, owner, name string) (
 // Compare the entire module path; a single matching directory is not proof.
 func (idx *rustScopeIndex) matchesLibrary(n *graph.Node, root, module, prefix string) bool {
 	lib, rest, _ := strings.Cut(prefix, "::")
-	if module != rest || n.Meta["visibility"] != "public" || idx.store == nil || rustNamedTypeInBinary(root, n.FilePath) {
+	if n.Meta["visibility"] != "public" || idx.store == nil || rustNamedTypeInBinary(root, n.FilePath) {
 		return false
+	}
+	if module != rest {
+		// A direct public re-export can expose a builder at the library
+		// root while its impl lives in a private module. Match the entire
+		// source path and still require Cargo library identity below.
+		if rest != "" || idx.typeAliases == nil {
+			return false
+		}
+		owner := rustBaseTypeName(nodeReceiverType(n))
+		file := strings.TrimPrefix(root+"/src/lib.rs", "/")
+		exported, ok := idx.typeAliases.publicUses[rustAliasKey{n.RepoPrefix, file, owner}]
+		if !ok || exported.ambiguous || exported.source != "crate::"+module+"::"+owner {
+			return false
+		}
 	}
 	if idx.libraries == nil {
 		idx.libraries = make(rustLibraryNames)
@@ -802,11 +816,38 @@ func (idx *rustScopeIndex) matchesLibrary(n *graph.Node, root, module, prefix st
 	return name != "" && name == lib
 }
 
-// One language-filtered scan, only when there is an eligible glob. Traits,
-// modules and ambiguous declarations shadow a glob but cannot prove a type.
+// Only anchored globs can prove a receiver. A bare glob can still compete,
+// but its head may name an external crate. Defer that decision until all
+// imports and declarations are available, regardless of import order.
+func (idx *rustTypeAliasIndex) addReceiverGlob(scope rustImportScope, source string, edge *graph.Edge) {
+	prefix, direct := strings.CutSuffix(source, "::*")
+	head, _, _ := strings.Cut(strings.TrimPrefix(prefix, "::"), "::")
+	if direct && head != "" && head != "crate" && head != "self" && head != "super" &&
+		!strings.ContainsAny(prefix, "/*{# \t\n\r") && !edge.CrossRepo &&
+		(graph.IsUnresolvedTarget(edge.To) || strings.HasPrefix(edge.To, "external::")) {
+		if idx.bareGlobs == nil {
+			idx.bareGlobs = make(map[string][]rustImportScope)
+		}
+		idx.bareGlobs[head] = append(idx.bareGlobs[head], scope)
+		return
+	}
+	if idx.globs == nil {
+		idx.globs = make(map[rustImportScope]rustAliasEntry)
+	}
+	anchored := prefix == "super" && scope.inline != "" || strings.HasPrefix(prefix, "crate::")
+	addRustAlias(idx.globs, scope, rustAliasEntry{source: prefix, ambiguous: !direct || !anchored})
+}
+
+// Traits, modules and ambiguous declarations shadow a glob but cannot prove
+// a type. A competing module need not have any methods of its own.
 func (idx *rustScopeIndex) indexGlobTypes(g graph.Store) {
+	aliases := idx.typeAliases
+	localHeads := make(map[rustExportAliasKey]bool)
 	idx.globTypes = make(map[rustScopedOwner]string)
 	for _, n := range nodesByKindsInLanguage(g, "rust", graph.KindType, graph.KindInterface, graph.KindPackage) {
+		if len(aliases.bareGlobs[n.Name]) != 0 {
+			localHeads[rustExportAliasKey{n.RepoPrefix, rustAliasCrate(n.FilePath), n.Name}] = true
+		}
 		if len(idx.methodsByOwner[rustOwnerKey{n.RepoPrefix, n.Name}]) == 0 {
 			continue
 		}
@@ -816,6 +857,32 @@ func (idx *rustScopeIndex) indexGlobTypes(g graph.Store) {
 			visibility = ""
 		}
 		idx.globTypes[key] = visibility
+	}
+
+	// Do not treat an unqualified local module, alias or Cargo library as
+	// external just because the generic resolver left its glob unresolved.
+	checkLibraries := false
+	for head, scopes := range aliases.bareGlobs {
+		for _, scope := range scopes {
+			if use, ok := aliases.globs[scope]; !ok || use.ambiguous {
+				continue
+			}
+			_, named := aliases.inlineUses[rustScopedOwner{scope, head}]
+			_, root := aliases.rootUses[rustAliasKey{scope.repo, scope.file, head}]
+			if named || root || localHeads[rustExportAliasKey{scope.repo, rustAliasCrate(scope.file), head}] {
+				delete(aliases.globs, scope)
+			} else {
+				checkLibraries = true
+			}
+		}
+	}
+	if checkLibraries {
+		for _, file := range nodesByKindsInLanguage(g, "toml", graph.KindFile) {
+			name, _ := file.Meta["cargo_library_name"].(string)
+			for _, scope := range aliases.bareGlobs[name] {
+				delete(aliases.globs, scope)
+			}
+		}
 	}
 }
 
