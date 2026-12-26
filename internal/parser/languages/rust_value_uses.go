@@ -13,71 +13,158 @@ import (
 // Cache each scope once, including declarations after the expression.
 type rustValueUses struct {
 	src    []byte
-	scopes map[rustVariantByteRange]rustStdModule
+	scopes map[rustVariantByteRange]*rustValueScope
 	seen   map[string]bool
 	consts map[rustVariantFunction]string
 	result *parser.ExtractionResult
 }
 
-func (v *rustValueUses) scope(n *sitter.Node) rustStdModule {
-	key := rustVariantByteRange{start: n.StartByte(), end: n.EndByte()}
-	if m, ok := v.scopes[key]; ok {
-		return m
-	}
-	m := rustStdModule{src: v.src, imports: make(map[string]string), decls: make(map[string]string)}
-	for item := range n.NamedChildren() {
-		switch item.Type() {
-		case "use_declaration":
-			arg := item.ChildByFieldName("argument")
-			// Keep one unconditional glob's prefix in addUse's wildcard slot.
-			// Another glob (even in a group) clears it as ambiguous.
-			if arg != nil && arg.Type() == "use_wildcard" {
-				if _, seen := m.imports[""]; !seen && len(rustCollectAttributes(item)) == 0 {
-					m.imports[""] = strings.TrimSuffix(m.text(arg), "*")
-					continue
-				}
-			}
-			m.addUse(arg, "")
-		case "mod_item", "struct_item", "enum_item", "type_item", "const_item", "static_item", "function_item":
-			m.decls[m.text(item.ChildByFieldName("name"))] = item.Type()
-		}
-	}
-	if v.scopes == nil {
-		v.scopes = make(map[rustVariantByteRange]rustStdModule)
-	}
-	v.scopes[key] = m
-	return m
+type rustValueScope struct {
+	rustStdModule
+	outer *rustValueScope // blocks only; modules do not inherit imports
+	globs string
 }
 
-func (v *rustValueUses) path(n *sitter.Node, raw string) string {
-	if strings.HasPrefix(raw, "::") {
-		return raw
+// -1 is impossible, +1 is unconditional, 0 depends on the build. In
+// particular, a feature predicate is not proof that an import is absent.
+func rustValueCfg(expr string) int {
+	expr = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(expr), ","))
+	switch expr {
+	case "false":
+		return -1
+	case "true":
+		return 1
 	}
-	head, tail, qualified := strings.Cut(raw, "::")
-	parent := n.Parent()
-	allowGlob := !qualified && parent.Type() == "struct_expression"
-	for p := parent; p != nil; p = p.Parent() {
-		switch p.Type() {
+	op, tail, ok := strings.Cut(expr, "(")
+	if !ok || !strings.HasSuffix(tail, ")") {
+		return 0
+	}
+	args := rustSplitTopLevel(strings.TrimSuffix(tail, ")"), ',')
+	switch strings.TrimSpace(op) {
+	case "not":
+		if len(args) == 1 {
+			return -rustValueCfg(args[0])
+		}
+	case "all", "any":
+		want := 1
+		if strings.TrimSpace(op) == "any" {
+			want = -1
+		}
+		result := want
+		for _, arg := range args {
+			value := rustValueCfg(arg)
+			if value == -want {
+				return value
+			}
+			if value == 0 {
+				result = 0
+			}
+		}
+		return result
+	}
+	return 0
+}
+
+func rustInactiveValueUse(item *sitter.Node, src []byte) bool {
+	for _, attr := range rustCollectAttributes(item) {
+		name, args := rustAttributeNameAndArgs(attr.NamedChild(0), src)
+		if name == "cfg" && rustValueCfg(args) < 0 {
+			return true
+		}
+		if name == "cfg_attr" {
+			parts := rustSplitTopLevel(args, ',')
+			if len(parts) > 1 && rustValueCfg(parts[0]) > 0 {
+				for _, part := range parts[1:] {
+					if op, tail, ok := strings.Cut(part, "("); ok && strings.TrimSpace(op) == "cfg" && rustValueCfg(strings.TrimSuffix(tail, ")")) < 0 {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Follow grouped use trees down to the leaves. Named bindings use the
+// ordinary import rules; a wildcard contributes a module, never a name.
+func (m *rustValueScope) collectUse(n *sitter.Node, prefix string, globs []string) []string {
+	if n == nil {
+		return globs
+	}
+	switch n.Type() {
+	case "scoped_use_list":
+		prefix += m.text(n.ChildByFieldName("path")) + "::"
+		return m.collectUse(n.ChildByFieldName("list"), prefix, globs)
+	case "use_list":
+		for child := range n.NamedChildren() {
+			globs = m.collectUse(child, prefix, globs)
+		}
+	case "use_wildcard":
+		path := strings.TrimSuffix(prefix+m.text(n), "*")
+		if strings.ContainsAny(path, " \t\r\n") {
+			path = strings.Join(strings.Fields(path), "")
+		}
+		globs = append(globs, strings.TrimSuffix(path, "::"))
+	default:
+		m.addUse(n, prefix)
+	}
+	return globs
+}
+
+func (v *rustValueUses) scope(n *sitter.Node) *rustValueScope {
+	for ; n != nil; n = n.Parent() {
+		switch n.Type() {
 		case "source_file", "block":
 		case "declaration_list":
-			if parent := p.Parent(); parent == nil || parent.Type() != "mod_item" {
+			if parent := n.Parent(); parent == nil || parent.Type() != "mod_item" {
 				continue
 			}
 		default:
 			continue
 		}
-		m := v.scope(p)
-		binding, imported := m.imports[head]
-		if allowGlob && !imported && m.decls[head] == "" {
-			if prefix, glob := m.imports[""]; glob {
-				if prefix == "" {
-					return raw // no single source; don't try an outer glob
+		key := rustVariantByteRange{start: n.StartByte(), end: n.EndByte()}
+		if m := v.scopes[key]; m != nil {
+			return m
+		}
+		m := &rustValueScope{rustStdModule: rustStdModule{src: v.src, imports: make(map[string]string), decls: make(map[string]string)}}
+		if n.Type() == "block" {
+			m.outer = v.scope(n.Parent())
+		}
+		var globs []string
+		for item := range n.NamedChildren() {
+			switch item.Type() {
+			case "use_declaration":
+				if !rustInactiveValueUse(item, v.src) {
+					globs = m.collectUse(item.ChildByFieldName("argument"), "", globs)
 				}
-				binding, imported = prefix+head, true
+			case "mod_item", "struct_item", "enum_item", "type_item", "const_item", "static_item", "function_item":
+				m.decls[m.text(item.ChildByFieldName("name"))] = item.Type()
 			}
 		}
-		if imported {
-			allowGlob = false
+		// An alias or local module naming the glob source may follow the use.
+		prefixes := globs[:0]
+		for _, path := range globs {
+			if path = m.expand(path); path != "" {
+				prefixes = append(prefixes, path+"::")
+			}
+		}
+		m.globs = strings.Join(prefixes, " ")
+		if v.scopes == nil {
+			v.scopes = make(map[rustVariantByteRange]*rustValueScope)
+		}
+		v.scopes[key] = m
+		return m
+	}
+	return nil
+}
+
+func (m *rustValueScope) expand(raw string) string {
+	if strings.HasPrefix(raw, "::") {
+		return raw
+	}
+	head, tail, qualified := strings.Cut(raw, "::")
+	for ; m != nil; m = m.outer {
+		if binding, imported := m.imports[head]; imported {
 			if binding == "" || m.decls[head] != "" {
 				return ""
 			}
@@ -91,7 +178,7 @@ func (v *rustValueUses) path(n *sitter.Node, raw string) string {
 			head, tail, qualified = strings.Cut(raw, "::")
 		}
 		if m.decls[head] != "" {
-			if p.Type() == "block" {
+			if m.outer != nil {
 				return "" // a block-local item cannot name a crate export
 			}
 			if m.decls[head] == "mod_item" {
@@ -99,11 +186,42 @@ func (v *rustValueUses) path(n *sitter.Node, raw string) string {
 			}
 			return raw
 		}
-		if p.Type() != "block" {
-			break // a child module does not inherit its parent's imports
-		}
 	}
 	return raw
+}
+
+func (v *rustValueUses) path(n *sitter.Node, raw string) (string, string) {
+	parent := n.Parent()
+	m := v.scope(parent)
+	if parent.Type() != "struct_expression" || strings.Contains(raw, "::") {
+		return m.expand(raw), ""
+	}
+
+	// Normalized paths have no whitespace. A space separates competing
+	// prefixes, a newline separates lexical scopes (innermost first).
+	var globs string
+	for ; m != nil; m = m.outer {
+		if _, named := m.imports[raw]; named || m.decls[raw] != "" {
+			path := m.expand(raw)
+			if globs == "" {
+				return path, ""
+			}
+			if path != "" {
+				globs += "\n" + path // explicit outer fallback, not a prefix
+			}
+			break
+		}
+		if m.globs != "" {
+			if globs != "" {
+				globs += "\n"
+			}
+			globs += m.globs
+		}
+	}
+	if !strings.ContainsAny(globs, " \n") {
+		return globs + raw, ""
+	}
+	return raw, globs
 }
 
 // Only expression operands can read a constant. In particular a declaration,
@@ -144,7 +262,7 @@ func (v *rustValueUses) emit(n *sitter.Node, kind graph.EdgeKind, owner string, 
 	if strings.ContainsAny(raw, " \t\r\n") {
 		raw = strings.Join(strings.Fields(raw), "")
 	}
-	resolved := v.path(n, raw)
+	resolved, globs := v.path(n, raw)
 	if resolved == "" {
 		return true
 	}
@@ -184,7 +302,7 @@ func (v *rustValueUses) emit(n *sitter.Node, kind graph.EdgeKind, owner string, 
 			}
 		}
 	}
-	key := owner + "\x00" + resolved + "\x00" + strconv.Itoa(line) + "\x00" + string(kind)
+	key := owner + "\x00" + resolved + "\x00" + globs + "\x00" + strconv.Itoa(line) + "\x00" + string(kind)
 	if !v.seen[key] {
 		v.seen[key] = true
 		// Keep the spelling used at the site until binding. An imported alias
@@ -193,10 +311,14 @@ func (v *rustValueUses) emit(n *sitter.Node, kind graph.EdgeKind, owner string, 
 		if resolved == raw {
 			resolved = "" // use the path already in the unresolved target
 		}
+		meta := map[string]any{"rust_value_path": resolved}
+		if globs != "" {
+			meta["rust_value_globs"] = globs
+		}
 		v.result.Edges = append(v.result.Edges, &graph.Edge{
 			From: owner, To: graph.UnresolvedMarker + raw, Kind: kind,
 			FilePath: file, Line: line, Origin: graph.OriginASTResolved,
-			Meta: map[string]any{"rust_value_path": resolved},
+			Meta: meta,
 		})
 	}
 	return true

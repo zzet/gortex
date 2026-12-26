@@ -18,6 +18,14 @@ func TestRustStructLiteralGlobImports(t *testing.T) {
 		inlineFile, inlineScope, childFile string
 	}{
 		{"single glob", "", root, "", model},
+		{"external test helper", "use proptest::prelude::*;", root, "", model},
+		{"same declaration twice", "use crate::*;", root, "", ""},
+		{"inactive competitor", "#[cfg(any())] use crate::other::*;", root, "", model},
+		{"inactive named import", "#[cfg(not(all()))] use crate::other::Config;", root, "", model},
+		{"inactive cfg_attr", "#[cfg_attr(all(), cfg(false))] use crate::other::*;", root, "", model},
+		{"conditional competitor", `#[cfg(feature = "x")] use crate::other::*;`, "", "", ""},
+		{"grouped competitors", "use crate::{other::*, model::*};", "", "", ""},
+		{"named over competing globs", "use crate::other::*; use crate::model::Config;", model, "", model},
 		{"named import wins", "use crate::other::Config;", other, "", other},
 		{"local declaration wins", "struct Config { n: u32 }", root, "tests", child},
 		{"unresolved named import", "use external::Config;", "", "", ""},
@@ -48,7 +56,7 @@ fn build() { let _ = Config { n: 2 }; }`,
 			} {
 				e := storedOutEdge(t, g, want.caller+"::build", graph.EdgeInstantiates)
 				if want.file == "" {
-					require.True(t, graph.IsUnresolvedTarget(e.To), "%s credited %s", e.From, e.To)
+					require.Equal(t, "Config", graph.UnresolvedName(e.To), "%s credited %s", e.From, e.To)
 					continue
 				}
 				target := g.GetNode(e.To)
@@ -59,6 +67,50 @@ fn build() { let _ = Config { n: 2 }; }`,
 				require.Equal(t, want.scope, scope, e.From)
 			}
 		})
+	}
+}
+
+func TestRustStructLiteralGlobScopes(t *testing.T) {
+	const root = "demo/src/lib.rs"
+	const model = "demo/src/model.rs"
+	const other = "demo/src/other.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		root: `mod model;
+mod other;
+mod tests {
+    use rstest::*;
+    #[cfg(feature = "x")] use crate::model::*;
+    fn conditional() { let _ = Config { n: 1 }; }
+    fn inner() { use crate::other::*; let _ = Config { n: 2 }; }
+    fn fallthrough() { use proptest::prelude::*; let _ = Config { n: 3 }; }
+    fn ambiguous() { use crate::{model::*, other::*}; let _ = Config { n: 4 }; }
+    fn named() { use crate::other::Config; use rstest::*; let _ = Config { n: 5 }; }
+    mod nested {
+        fn isolated() { let _ = Config { n: 6 }; }
+    }
+}
+mod grouped {
+    use crate::model as defs;
+    use {defs::*, proptest::prelude::*};
+    fn build() { let _ = Config { n: 7 }; }
+}
+mod disabled {
+    #[cfg(false)] use crate::model::*;
+    fn no_source() { let _ = Config { n: 8 }; }
+}`,
+		model: `pub struct Config { pub n: u32 }`,
+		other: `pub struct Config { pub n: u32 }`,
+	})
+	New(g).ResolveAll()
+	for _, name := range []string{"conditional", "fallthrough", "build"} {
+		requireEdge(t, g, root+"::"+name, model+"::Config", graph.EdgeInstantiates, name)
+	}
+	for _, name := range []string{"inner", "named"} {
+		requireEdge(t, g, root+"::"+name, other+"::Config", graph.EdgeInstantiates, name)
+	}
+	for _, name := range []string{"ambiguous", "isolated", "no_source"} {
+		e := storedOutEdge(t, g, root+"::"+name, graph.EdgeInstantiates)
+		require.Equal(t, "Config", graph.UnresolvedName(e.To), "%s credited %s", name, e.To)
 	}
 }
 

@@ -37,9 +37,11 @@ type rustValueLookup struct {
 	out    func(string) []*graph.Edge
 	repo   string
 	kind   graph.EdgeKind
+
+	ambiguous bool
 }
 
-func (l rustValueLookup) member(file, scope, name string) *graph.Node {
+func (l *rustValueLookup) member(file, scope, name string) *graph.Node {
 	var found *graph.Node
 	for _, n := range l.byName(name) {
 		if n.FilePath != file || n.RepoPrefix != l.repo || n.Language != "rust" || n.Meta["receiver"] != nil {
@@ -53,6 +55,7 @@ func (l rustValueLookup) member(file, scope, name string) *graph.Node {
 			continue
 		}
 		if found != nil && found.ID != n.ID {
+			l.ambiguous = true
 			return nil
 		}
 		found = n
@@ -62,7 +65,7 @@ func (l rustValueLookup) member(file, scope, name string) *graph.Node {
 
 // Public re-exports may name an item inside a private implementation module.
 // A private use or pub(crate) use does not grant that access.
-func (l rustValueLookup) exportedPath(file, item string) (string, bool) {
+func (l *rustValueLookup) exportedPath(file, item string) (string, bool) {
 	var source string
 	for _, e := range l.out(file) {
 		if e.Kind != graph.EdgeImports || e.Meta["rust_public_use"] != true {
@@ -77,6 +80,7 @@ func (l rustValueLookup) exportedPath(file, item string) (string, bool) {
 				continue
 			}
 			if source != "" && source != binding.source {
+				l.ambiguous = true
 				return "", false
 			}
 			source = binding.source
@@ -111,7 +115,7 @@ func (l rustValueLookup) moduleFile(n *graph.Node, root bool) string {
 
 // A source module can belong to main.rs, lib.rs, or both. Follow the
 // declarations back to the caller rather than guessing by sibling filename.
-func (l rustValueLookup) crateRoot(caller string) (string, string) {
+func (l *rustValueLookup) crateRoot(caller string) (string, string) {
 	crate, module := rustTraitCrateAndModule(caller)
 	src := path.Join(crate, "src")
 	if module == "" || !strings.HasPrefix(caller, src+"/") || rustNamedTypeInBinary(crate, caller) {
@@ -134,6 +138,7 @@ func (l rustValueLookup) crateRoot(caller string) (string, string) {
 		}
 		if file == caller {
 			if root != "" {
+				l.ambiguous = true
 				return "", ""
 			}
 			root = entry
@@ -145,7 +150,7 @@ func (l rustValueLookup) crateRoot(caller string) (string, string) {
 	return root, module
 }
 
-func (l rustValueLookup) lookup(file, scope, item string, public bool) *graph.Node {
+func (l *rustValueLookup) lookup(file, scope, item string, public bool) *graph.Node {
 	if file == "" {
 		return nil
 	}
@@ -191,6 +196,35 @@ func (l rustValueLookup) lookup(file, scope, item string, public bool) *graph.No
 	return nil
 }
 
+// A missing glob source (e.g. an external test helper) proves nothing.
+// Two paths to the same declaration agree, but a second declaration or
+// ambiguity within a path blocks both this scope and all outer fallbacks.
+func (l *rustValueLookup) choose(e *graph.Edge, caller *graph.Node, raw string, provider func(string, string) *graph.Node) *graph.Node {
+	globs, _ := e.Meta["rust_value_globs"].(string)
+	if globs == "" {
+		return l.rustValuePath(caller, raw, provider)
+	}
+	for scope := range strings.SplitSeq(globs, "\n") {
+		var found *graph.Node
+		for path := range strings.SplitSeq(scope, " ") {
+			if strings.HasSuffix(path, "::") {
+				path += raw
+			}
+			n := l.rustValuePath(caller, path, provider)
+			if l.ambiguous || n != nil && found != nil && n.ID != found.ID {
+				return nil
+			}
+			if n != nil {
+				found = n
+			}
+		}
+		if found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
 func (r *Resolver) rustValueTarget(e *graph.Edge, raw string) *graph.Node {
 	caller := r.cachedGetNode(e.From)
 	if caller == nil || caller.Language != "rust" {
@@ -202,6 +236,28 @@ func (r *Resolver) rustValueTarget(e *graph.Edge, raw string) *graph.Node {
 			return r.cachedFindNodesByNameInRepoForEdge(name, caller.RepoPrefix, e)
 		},
 	}
+	return l.choose(e, caller, raw, func(head, item string) *graph.Node {
+		entry := r.rustValueProvider(caller, head)
+		if entry == "" && e.Meta["rust_value_globs"] != nil && caller.RepoPrefix != "" {
+			// A resolved local edge will not be visited by the cross-repo
+			// pass. Leave mixed choices open until imports are settled.
+			for _, imp := range r.callerOutEdges(caller.FilePath) {
+				if imp.Kind == graph.EdgeImports && (imp.CrossRepo || graph.UnresolvedName(imp.To) == "import::"+head) {
+					l.ambiguous = true
+					return nil
+				}
+			}
+		}
+		target := l.lookup(entry, "", item, true)
+		if target == nil || !r.externWorkspaceEligible(e, target, head) || !rustValueSameProject(caller, target) {
+			return nil
+		}
+		return target
+	})
+}
+
+func (l *rustValueLookup) rustValuePath(caller *graph.Node, raw string, provider func(string, string) *graph.Node) *graph.Node {
+	l.repo = caller.RepoPrefix
 	scope, _ := caller.Meta["scope_mod"].(string)
 	head, item, qualified := strings.Cut(strings.TrimPrefix(raw, "::"), "::")
 	if !qualified || head == "self" {
@@ -222,11 +278,7 @@ func (r *Resolver) rustValueTarget(e *graph.Edge, raw string) *graph.Node {
 		}
 		return l.lookup(file, "", item, false)
 	}
-	target := l.lookup(r.rustValueProvider(caller, head), "", item, true)
-	if target == nil || !r.externWorkspaceEligible(e, target, head) || !rustValueSameProject(caller, target) {
-		return nil
-	}
-	return target
+	return provider(head, item)
 }
 
 // Binding replaces the unresolved spelling with a declaration ID. Keep
@@ -244,28 +296,47 @@ func rustValueSameProject(caller, target *graph.Node) bool {
 
 func (cr *CrossRepoResolver) rustCrossRepoValue(e *graph.Edge, raw string) *graph.Node {
 	file := cr.rustImportsByFile[cr.callerFileID(e)]
-	if file == nil {
-		return nil
-	}
-	head, item, _ := strings.Cut(strings.TrimPrefix(raw, "::"), "::")
-	lib := file.libraries[head]
-	if item == "" || !isCrossRepoHop(cr.callerRepoPrefix(e), lib.repo) || !cr.reachabilityChecker(e)(lib.repo) {
+	mixed := e.Meta["rust_value_globs"] != nil
+	if file == nil && !mixed {
 		return nil
 	}
 	caller := cr.cachedGetNode(e.From)
 	if caller == nil || caller.Language != "rust" {
 		return nil
 	}
-	var entry string
-	if pkg := cr.requireGetNode(path.Join(lib.root, "Cargo.toml::[package]")); pkg == nil {
-		entry = path.Join(lib.root, "src/lib.rs")
-	} else if pkg.RepoPrefix == lib.repo && pkg.Meta["cargo_library_name"] == head {
-		entry = rustValueLibrary(pkg)
-	}
-	l := rustValueLookup{get: cr.requireGetNode, out: cr.cachedOutEdges, byName: cr.cachedFindNodesByName, repo: lib.repo, kind: e.Kind}
-	target := l.lookup(entry, "", item, true)
-	if target == nil || !rustValueSameProject(caller, target) || !cr.crossWorkspaceEligible(cr.callerWorkspaceID(e), candidateWorkspaceID(target), "") {
-		return nil
-	}
-	return target
+	l := rustValueLookup{get: cr.requireGetNode, out: cr.cachedOutEdges, byName: cr.cachedFindNodesByName, kind: e.Kind}
+	return l.choose(e, caller, raw, func(head, item string) *graph.Node {
+		// In a mixed scope a Cargo path dependency can compete with a
+		// reachable foreign library just as a local crate:: module can.
+		if mixed {
+			if pkg, key := rustCargoScope(l.get, caller.RepoPrefix, caller.FilePath, head); pkg != nil {
+				if entry := rustValueProviderFile(l.get, pkg, key); entry != "" {
+					target := l.lookup(entry, "", item, true)
+					if target == nil || !rustValueSameProject(caller, target) || !cr.crossWorkspaceEligible(cr.callerWorkspaceID(e), candidateWorkspaceID(target), head) {
+						return nil
+					}
+					return target
+				}
+			}
+		}
+		if file == nil {
+			return nil
+		}
+		lib := file.libraries[head]
+		if item == "" || !isCrossRepoHop(cr.callerRepoPrefix(e), lib.repo) || !cr.reachabilityChecker(e)(lib.repo) {
+			return nil
+		}
+		var entry string
+		if pkg := cr.requireGetNode(path.Join(lib.root, "Cargo.toml::[package]")); pkg == nil {
+			entry = path.Join(lib.root, "src/lib.rs")
+		} else if pkg.RepoPrefix == lib.repo && pkg.Meta["cargo_library_name"] == head {
+			entry = rustValueLibrary(pkg)
+		}
+		l.repo = lib.repo
+		target := l.lookup(entry, "", item, true)
+		if target == nil || !rustValueSameProject(caller, target) || !cr.crossWorkspaceEligible(cr.callerWorkspaceID(e), candidateWorkspaceID(target), "") {
+			return nil
+		}
+		return target
+	})
 }

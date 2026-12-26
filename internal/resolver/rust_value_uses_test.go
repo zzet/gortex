@@ -62,6 +62,7 @@ const SIZE: u32 = app_api::api::BATCH_SIZE;
 fn build() { let _ = Spec { batch: DEFAULT }; }
 fn direct() { let _ = app_api::api::Request { batch: remote::BATCH_SIZE }; }
 fn reexport() { let _ = app_api::Limit { n: app_api::UPPER }; }
+fn glob() { use app_api::*; use proptest::prelude::*; let _ = Limit { n: 1 }; }
 fn local() { let _ = Request { batch: BATCH_SIZE }; }
 fn block_import() { use app_api::api::BATCH_SIZE as RATE; let _ = RATE; }
 fn not_in_scope() { let _ = RATE; }
@@ -86,6 +87,7 @@ fn shadow() { const DEFAULT: u32 = 2; let _ = DEFAULT; }
 			}
 			requireEdge(t, g, caller+"::local", caller+"::Request", graph.EdgeInstantiates, "local declaration")
 			requireEdge(t, g, caller+"::reexport", "crates/model/src/hidden.rs::Quota", graph.EdgeInstantiates, "public alias")
+			requireEdge(t, g, caller+"::glob", "crates/model/src/hidden.rs::Quota", graph.EdgeInstantiates, "glob through public alias")
 			requireEdge(t, g, caller+"::reexport", "crates/model/src/hidden.rs::MAX", graph.EdgeReferences, "public alias")
 			for seed, want := range map[string][]string{
 				api + "::Request":    {"build", "direct"},
@@ -271,7 +273,18 @@ pub const LIMIT: u32 = 4;`
 			for file, source := range map[string]string{
 				"a/src/lib.rs": `extern crate b;
 use b::{Config, LIMIT};
-fn build() { let _ = Config { n: LIMIT }; }`,
+fn build() { let _ = Config { n: LIMIT }; }
+mod helper {
+    use b::*;
+    use proptest::prelude::*;
+    fn glob() { let _ = Config { n: 0 }; }
+}
+mod local { pub struct Config { pub n: u32 } }
+mod mixed {
+    use crate::local::*;
+    use b::*;
+    fn competing() { let _ = Config { n: 0 }; }
+}`,
 				"b/src/lib.rs":     definitions,
 				"b/custom/root.rs": "mod api;\npub use api::{Config, LIMIT};",
 				"b/custom/api.rs":  definitions,
@@ -304,6 +317,17 @@ fn build() { let _ = Config { n: LIMIT }; }`,
 			}
 			r.ResolveAll()
 			cr.ResolveAll()
+			glob := storedOutEdge(t, g, "a/src/lib.rs::glob", graph.EdgeInstantiates)
+			competing := storedOutEdge(t, g, "a/src/lib.rs::competing", graph.EdgeInstantiates)
+			if tc.want == "" {
+				require.Equal(t, "Config", graph.UnresolvedName(glob.To))
+				require.Equal(t, "a/src/lib.rs::Config", competing.To)
+				require.False(t, competing.CrossRepo)
+			} else {
+				require.Equal(t, tc.want+"::Config", glob.To)
+				require.True(t, glob.CrossRepo)
+				require.Equal(t, "Config", graph.UnresolvedName(competing.To))
+			}
 			for kind, name := range map[graph.EdgeKind]string{graph.EdgeInstantiates: "Config", graph.EdgeReferences: "LIMIT"} {
 				edge := storedOutEdge(t, g, "a/src/lib.rs::build", kind)
 				if tc.want == "" {

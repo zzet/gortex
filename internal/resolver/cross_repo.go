@@ -2135,12 +2135,14 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 		}
 		if pick := cr.rustCrossRepoValue(e, raw); pick != nil {
 			bindRustValue(e, raw, pick)
-			e.CrossRepo = true
+			e.CrossRepo = isCrossRepoHop(cr.callerRepoPrefix(e), pick.RepoPrefix)
 			e.Origin, e.Confidence = graph.OriginASTResolved, 0.9
 			e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
 			stats.Resolved++
-			stats.CrossRepoEdges++
-			stats.ByRepo[pick.RepoPrefix]++
+			if e.CrossRepo {
+				stats.CrossRepoEdges++
+				stats.ByRepo[pick.RepoPrefix]++
+			}
 		} else {
 			stats.Unresolved++
 		}
