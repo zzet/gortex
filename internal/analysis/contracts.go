@@ -42,6 +42,7 @@ type VerifyResult struct {
 	CrossRepoViolations bool                 `json:"cross_repo_violations,omitempty"`
 	ReturnUsage         []ReturnUsageSummary `json:"return_usage,omitempty"`
 	CallersLowerBound   bool                 `json:"callers_lower_bound,omitempty"`
+	Items               []VerifyItemResult   `json:"items,omitempty"`
 }
 
 // ReturnUsageSummary aggregates how the call sites of one changed
@@ -144,18 +145,45 @@ func (s *parsedSignature) sameParam(i int, other *parsedSignature) bool {
 // change. A result that reached it may be missing callers.
 const MaxVerifiedCallers = 500
 
+// A change whose symbol_id names no indexed node is checked as a proposed
+// new Rust function or method when its file context validates against the
+// index (see verifyRustProposal); other missing symbols keep the legacy
+// "symbol not found" error. Every item lands in Items in input order,
+// duplicates included.
+//
 // VerifyChanges checks parameter changes against direct callers and interface
 // implementors, and reports Go receiver changes on the method itself. It
 // summarizes return usage, not return-type compatibility.
 func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChange) *VerifyResult {
-	result := &VerifyResult{}
+	result := &VerifyResult{Items: make([]VerifyItemResult, 0, len(changes))}
 	cache := rustImportCache{}
+	proposalFiles := make(map[string][]*graph.Node)
+	proposalRepos := make(map[string]bool)
+	bases := make([]verifyItemBase, 0, len(changes))
 
 	for _, change := range changes {
+		result.Items = append(result.Items, VerifyItemResult{Index: len(result.Items), SymbolID: change.SymbolID})
+		bases = append(bases, itemBaseOf(result))
 		node := g.GetNode(change.SymbolID)
 		if node == nil {
 			// Report error for missing symbol, continue checking others
-			result.Errors = append(result.Errors, fmt.Sprintf("symbol not found: %s", change.SymbolID))
+			item := result.currentItem()
+			outcome := verifyRustProposal(g, change, proposalFiles)
+			item.Status = outcome.status
+			item.Evidence = outcome.evidence
+			if outcome.legacyNotFound {
+				result.Errors = append(result.Errors, fmt.Sprintf("symbol not found: %s", change.SymbolID))
+				item.Errors = append(item.Errors, outcome.errors...)
+			} else {
+				result.Violations = append(result.Violations, outcome.violations...)
+				for _, message := range outcome.errors {
+					result.addUnknown(message)
+				}
+				result.CallersLowerBound = result.CallersLowerBound || outcome.callersLowerBound
+				if outcome.repoPrefix != "" {
+					proposalRepos[outcome.repoPrefix] = true
+				}
+			}
 			continue
 		}
 		if !HasCallSignature(node) {
@@ -295,6 +323,32 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		}
 	}
 
+	// Attribute the global counters to each item from the snapshots taken
+	// before its lookup, before deduplication shrinks the violation list.
+	// Items whose status was set explicitly (proposals) keep it; the rest
+	// are derived from what their pass actually found.
+	totals := verifyItemBase{violations: len(result.Violations), callers: result.CheckedCallers, impls: result.CheckedImpls, errors: len(result.Errors)}
+	for i := range result.Items {
+		next := totals
+		if i+1 < len(bases) {
+			next = bases[i+1]
+		}
+		item := &result.Items[i]
+		item.CheckedCallers = next.callers - bases[i].callers
+		item.CheckedImpls = next.impls - bases[i].impls
+		item.Violations = next.violations - bases[i].violations
+		if item.Status == "" {
+			switch {
+			case item.Violations > 0:
+				item.Status = VerifyStatusViolation
+			case len(item.Errors) > 0 || next.errors > bases[i].errors:
+				item.Status = VerifyStatusUnverified
+			default:
+				item.Status = VerifyStatusChecked
+			}
+		}
+	}
+
 	// Deduplicate violations by (SymbolID, Kind, Description)
 	result.Violations = deduplicateViolations(result.Violations)
 
@@ -305,6 +359,9 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		if n := g.GetNode(change.SymbolID); n != nil && n.RepoPrefix != "" {
 			changedRepos[n.RepoPrefix] = true
 		}
+	}
+	for prefix := range proposalRepos {
+		changedRepos[prefix] = true
 	}
 	for _, v := range result.Violations {
 		if v.RepoPrefix != "" && !changedRepos[v.RepoPrefix] {
@@ -344,9 +401,22 @@ func (r *VerifyResult) contractSignature(node *graph.Node, sig, side string, imp
 // addUnknown reports a signature once: an implementor is read again for every
 // interface it shares with the changed type.
 func (r *VerifyResult) addUnknown(message string) {
+	if item := r.currentItem(); item != nil {
+		item.Errors = append(item.Errors, message)
+	}
 	if !slices.Contains(r.Errors, message) {
 		r.Errors = append(r.Errors, message)
 	}
+}
+
+// currentItem returns the item being checked, or nil outside the
+// VerifyChanges loop. Items is preallocated at full capacity, so the
+// pointer stays valid while the item is being filled.
+func (r *VerifyResult) currentItem() *VerifyItemResult {
+	if n := len(r.Items); n > 0 {
+		return &r.Items[n-1]
+	}
+	return nil
 }
 
 // Rust implements traits explicitly. For other languages follow the owning

@@ -27,6 +27,21 @@ func compactVerifyConsumer(result *analysis.VerifyResult, label relationFreshnes
 	if result.CallersLowerBound {
 		b.WriteString("callers_lower_bound\ttrue\n")
 	}
+	// Item lines are additive: batches of indexed declarations only keep
+	// the established output byte-for-byte. They appear once a batch
+	// carries a proposed, unverified or missing item.
+	showItems := false
+	for _, item := range result.Items {
+		if item.Evidence != "" || item.Status == analysis.VerifyStatusUnverified || item.Status == analysis.VerifyStatusNotFound {
+			showItems = true
+			break
+		}
+	}
+	if showItems {
+		for _, item := range result.Items {
+			fmt.Fprintf(&b, "item\t%d\t%q\t%q\t%d\t%d\t%d\t%d\t%q\n", item.Index, item.Status, item.SymbolID, item.CheckedCallers, item.CheckedImpls, item.Violations, len(item.Errors), item.Evidence)
+		}
+	}
 	for _, row := range result.Violations {
 		fmt.Fprintf(&b, "violation\t%q\t%q\t%q\t%q\t%d\t%q\n", row.Kind, row.SymbolID, row.Name, row.FilePath, row.Line, row.Description)
 	}

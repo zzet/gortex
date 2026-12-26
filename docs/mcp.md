@@ -1153,11 +1153,11 @@ Identical concurrent `detect_changes` calls on a repository's primary checkout s
 
 ## Proactive safety
 
-`verify_change` covers functions and methods only. A field, type or other symbol is reported in `errors` as unsupported.
+`verify_change` covers functions and methods only, plus proposed new Rust functions and methods that have no indexed node yet. A field, type or other symbol is reported in `errors` as unsupported.
 
 | Tool | Description |
 |------|-------------|
-| `verify_change` | Check proposed signature changes against callers and interface implementors. In every language, `clean` is false if there are violations or verification errors (for example, an unknown symbol ID). Rust counts explicit arguments, excluding `self`; `errors` identifies signatures whose arity is unknown, which in every language includes a missing one, and no violation is derived from them. |
+| `verify_change` | Check proposed signature changes against callers and interface implementors. In every language, `clean` is false if there are violations or verification errors (for example, an unknown symbol ID). Rust counts explicit arguments, excluding `self`; `errors` identifies signatures whose arity is unknown, which in every language includes a missing one, and no violation is derived from them. To verify a brand-new Rust function or method, pass its intended id (`<file>.rs::<name>` or `<file>.rs::<Owner>.<name>`) with the full proposed declaration in `new_signature`: the file must be indexed, a method's owner must be a type declared in that file, and the signature must parse and name the same symbol with no indexed collision. Each input lands in `items` in input order with `status` (`checked`, `violation`, `unverified`, or `not_found`), its own caller/implementor counts, violations and errors, and an `evidence` note; the top-level totals keep their established deduplicated meaning. A proposal whose context cannot be validated is `unverified`, never clean. |
 | `check_guards` | Evaluate project guard rules (`.gortex.yaml`) against changed symbols |
 | `audit_agent_config` | Scan CLAUDE.md / AGENTS.md / `.cursor/rules` / `.github/copilot-instructions.md` / `.windsurf/rules` / `.antigravity/rules` for stale symbol references, dead file paths, and bloat — validated against the live graph. Only files inside the indexed repositories are read; cited paths outside them are listed under `unchecked_paths` instead of being checked for existence |
 

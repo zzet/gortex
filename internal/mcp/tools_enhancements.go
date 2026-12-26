@@ -46,8 +46,8 @@ func (s *Server) registerEnhancementTools() {
 	// verify_change
 	s.addTool(
 		mcp.NewTool("verify_change",
-			mcp.WithDescription("Checks parameters against direct callers and implementors. Flags Go pointer/value receiver changes. Reports return usage, not type compatibility."),
-			mcp.WithString("changes", mcp.Required(), mcp.Description("JSON array of {symbol_id, new_signature} objects")),
+			mcp.WithDescription("Checks parameters against direct callers and implementors. Flags Go pointer/value receiver changes. Reports return usage, not type compatibility. A symbol_id of the form file.rs::name or file.rs::Owner.name with no indexed node is checked as a proposed new Rust function or method against its indexed file context; results carry per-item status in items."),
+			mcp.WithString("changes", mcp.Required(), mcp.Description("JSON array of {symbol_id, new_signature} objects; for a proposed new Rust declaration, symbol_id names the intended file (and owner for a method) and new_signature is the full Rust function declaration")),
 			mcp.WithBoolean("compact", mcp.Description("One-line-per-violation text output")),
 		),
 		s.handleVerifyChange,
