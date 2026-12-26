@@ -496,17 +496,22 @@ without the optional tiers. To request those as well:
 {"operation":"pack","source":{"base":"HEAD^"},"options":{"include_pack":true},"output":{"format":"gcx"}}
 ```
 
-GCX keeps the gate sections first, then appends `review_pack.changed`,
-`review_pack.callers` and `review_pack.outline`. With `output.format:"json"`,
-these are `pack.changed[]` (`id`, `file`, optional `diff`), `pack.callers[]`
-(source) and `pack.outline[]` (signature). Symbol fragments can overlap or
-be missing. Use `patch` for complete lines; deduplicating text loses edits.
+GCX keeps the gate sections first. The existing `review_pack.changed_symbols`
+classifies symbols. The optional tiers follow the gates as
+`review_pack.pack_changed`, `review_pack.pack_callers` and
+`review_pack.pack_outline`. With `output.format:"json"`, these are
+`pack.changed[]` (`id`, `file`, optional `diff`), `pack.callers[]` (source) and
+`pack.outline[]` (signature). Symbol fragments can overlap or be missing.
+Use `patch` for complete lines; deduplicating text loses edits.
 
 `pack.truncated` (GCX summary `pack_truncated`) reports pack construction
 exceeding its token budget. Separately, `_truncated_by_budget` (GCX summary
 `truncated_by_budget`) signals a transport cut. Compare GCX row counts with
 `pack_changed`, `pack_callers` and `pack_outline` in the summary to see which
-requested entries did not fit. Neither flag proves patch coverage.
+requested entries did not fit. If even the gates exceed the cap, findings
+and guards can be incomplete or absent. The verdict and checks take priority;
+retry with a larger budget before treating missing rows as no violations.
+Neither flag proves patch coverage.
 
 ## 10. Canonical operation registry
 

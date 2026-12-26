@@ -33,7 +33,7 @@ func appendReviewPackGCX(buf *bytes.Buffer, pack *review.ReviewPack, budget int)
 		}
 		// A numeric first field keeps paths and IDs starting with # or GCX1
 		// out of the wire grammar. Preserve CRs as in review.patch.
-		enc := newGCX(buf, "review_pack."+tier.name, []string{"line", "id", "file", "tier", "json_quoted", tier.field})
+		enc := newGCX(buf, "review_pack.pack_"+tier.name, []string{"line", "id", "file", "tier", "json_quoted", tier.field})
 		for _, entry := range tier.entries {
 			text := entry.Diff
 			switch entry.Tier {
@@ -82,20 +82,25 @@ func trimReviewPackGCX(data []byte, budget int) []byte {
 		}
 		keep += len(line)
 	}
+	// rows aliases data. Reuse its buffer only if the new header cannot
+	// overwrite the first row before it is moved.
+	if len(marked) > len(header) {
+		data = make([]byte, 0, len(marked)+len(wire.RowSep)+keep)
+	}
 	out := append(data[:0], marked...)
 	out = append(out, wire.RowSep...)
 	return append(out, rows[:keep]...)
 }
 
-// Fit nested tiers before the generic top-level list trimmer can cut gates.
-func reviewPackJSON(ctx context.Context, req mcp.CallToolRequest, payload map[string]any) (*mcp.CallToolResult, error) {
+// The response is already field-filtered. Encode once, sizing the exact body
+// before any top-level budgeter can discard findings ahead of nested source.
+func reviewPackJSON(ctx context.Context, req mcp.CallToolRequest, payload any, budget int) (*mcp.CallToolResult, error) {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	budget := effectiveBudget(req)
-	if budget <= 0 || len(data) <= budget {
-		return mcp.NewToolResultText(string(data)), nil
+	if len(data) <= budget {
+		return mcp.NewToolResultStructured(payload, string(data)), nil
 	}
 	var fields map[string]any
 	if err := json.Unmarshal(data, &fields); err != nil {
@@ -108,9 +113,16 @@ func reviewPackJSON(ctx context.Context, req mcp.CallToolRequest, payload map[st
 // but not pack rows, so it would discard findings before trimming source.
 // Keep pack.truncated as produced by review; transport has its own flag.
 func fitReviewPackJSON(ctx context.Context, req mcp.CallToolRequest, res *mcp.CallToolResult, fields map[string]any, budget int) *mcp.CallToolResult {
+	respond := func(data []byte, payload any) *mcp.CallToolResult {
+		out := rebuildTextResult(res, string(data))
+		out.StructuredContent = payload
+		return out
+	}
 	fields[budgetTruncatedKey] = true
 	decorateTokenBudgetJSONWithContext(ctx, fields, req)
-	pack := fields["pack"].(map[string]any)
+	// A non-object pack has no addressable tiers. Nil map lookups skip the
+	// loop body and leave the ordinary top-level budgeter in charge.
+	pack, _ := fields["pack"].(map[string]any)
 	for _, key := range []string{"outline", "callers", "changed"} {
 		rows, _ := pack[key].([]any)
 		if len(rows) == 0 {
@@ -140,14 +152,14 @@ func fitReviewPackJSON(ctx context.Context, req mcp.CallToolRequest, res *mcp.Ca
 			room -= len(entry) + 1
 		}
 		if kept == 0 {
-			return rebuildTextResult(res, string(base))
+			return respond(base, fields)
 		}
 		pack[key] = rows[:kept]
 		encoded, err := json.Marshal(fields)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error())
 		}
-		return rebuildTextResult(res, string(encoded))
+		return respond(encoded, fields)
 	}
 	fitted, _ := applyBudget(fields, budget)
 	encoded, err := json.Marshal(fitted)
@@ -163,7 +175,8 @@ func fitReviewPackJSON(ctx context.Context, req mcp.CallToolRequest, res *mcp.Ca
 				essential[key] = value
 			}
 		}
-		encoded, err = json.Marshal(essential)
+		fitted = essential
+		encoded, err = json.Marshal(fitted)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error())
 		}
@@ -171,5 +184,5 @@ func fitReviewPackJSON(ctx context.Context, req mcp.CallToolRequest, res *mcp.Ca
 			return responseBudgetError(len(encoded), budget)
 		}
 	}
-	return rebuildTextResult(res, string(encoded))
+	return respond(encoded, fitted)
 }

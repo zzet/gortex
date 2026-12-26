@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/review"
@@ -190,7 +191,7 @@ func TestReviewPackFacadeTiersAndBudgets(t *testing.T) {
 	plain := gcxSections(t, run("gcx", false, 6500, 0))
 	require.NotContains(t, plain[0].Header.Meta, "pack_truncated")
 	for _, section := range plain {
-		require.NotContains(t, []string{"review_pack.changed", "review_pack.callers", "review_pack.outline"}, section.Header.Tool)
+		require.NotContains(t, []string{"review_pack.pack_changed", "review_pack.pack_callers", "review_pack.pack_outline"}, section.Header.Tool)
 	}
 
 	for _, tc := range []struct {
@@ -244,7 +245,7 @@ func TestReviewPackFacadeTiersAndBudgets(t *testing.T) {
 			name    string
 			entries []review.PackEntry
 		}{{"changed", p.Changed}, {"callers", p.Callers}, {"outline", p.Outline}} {
-			got := rows["review_pack."+tier.name]
+			got := rows["review_pack.pack_"+tier.name]
 			require.Len(t, got, len(tier.entries), tier.name)
 			if !tc.wireCut {
 				require.Equal(t, strconv.Itoa(len(got)), meta["pack_"+tier.name])
@@ -260,6 +261,80 @@ func TestReviewPackFacadeTiersAndBudgets(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestReviewPackJSONFieldsAndStructuredContent(t *testing.T) {
+	dir, _ := reviewGitRepo(t)
+	srv := indexedSiblingServer(t, dir)
+	t.Cleanup(srv.indexer.Close)
+	for _, capBytes := range []int{0, 32000} {
+		// Exercise the shared fields filter without advertising a new option.
+		res := callReviewPack(t, srv, map[string]any{
+			"base": "base-ref", "format": "json", "include_pack": true, "fields": "id", "max_bytes": capBytes,
+		})
+		require.False(t, res.IsError, guardResultText(res))
+		var fields map[string]any
+		require.NoError(t, json.Unmarshal([]byte(guardResultText(res)), &fields))
+		changed := fields["changed_symbols"].([]any)
+		require.NotEmpty(t, changed)
+		for _, row := range changed {
+			require.Len(t, row, 1)
+			require.NotEmpty(t, row.(map[string]any)["id"])
+		}
+		require.NotEmpty(t, fields["pack"].(map[string]any)["changed"])
+		require.NotNil(t, res.StructuredContent)
+		structured, err := json.Marshal(res.StructuredContent)
+		require.NoError(t, err)
+		require.JSONEq(t, guardResultText(res), string(structured))
+	}
+}
+
+func TestReviewPackJSONUnknownShapeBudget(t *testing.T) {
+	const budget = 350
+	var req mcp.CallToolRequest
+	req.Params.Name = "review_pack"
+	req.Params.Arguments = map[string]any{"include_pack": true, "max_tokens": 100, "format": "json"}
+	fields := map[string]any{
+		"verdict": "BLOCK", "pack": "unrecognized", "findings": []any{strings.Repeat("x", 500)},
+	}
+	res := fitReviewPackJSON(t.Context(), req, nil, fields, budget)
+	body := guardResultText(res)
+	require.False(t, res.IsError, body)
+	require.LessOrEqual(t, len(body), budget)
+	var out map[string]any
+	require.NoError(t, json.Unmarshal([]byte(body), &out))
+	require.Equal(t, "BLOCK", out["verdict"])
+	require.Equal(t, "unrecognized", out["pack"])
+	require.Equal(t, []any{}, out["findings"])
+	require.Equal(t, true, out[budgetTruncatedKey])
+	require.Equal(t, true, out["_truncated_by_tokens"])
+	require.Equal(t, float64(100), out["_max_tokens"])
+	structured, err := json.Marshal(res.StructuredContent)
+	require.NoError(t, err)
+	require.JSONEq(t, body, string(structured))
+}
+
+func TestReviewPackGCXGrowingHeaderKeepsVerdictAndChecks(t *testing.T) {
+	// Simulate a late cap on a header without a reserved transport flag.
+	data, err := encodeReviewPack(map[string]any{
+		"verdict": "BLOCK",
+		"checks": &review.ReviewChecks{
+			Rulepack: review.CheckStatus{Status: review.CheckPartial, Reason: "incomplete source"},
+			Impact:   review.CheckStatus{Status: review.CheckSkipped, Reason: "no index"},
+		},
+		"findings": []map[string]any{{"message": strings.Repeat("x", 2000)}},
+	}, 0)
+	require.NoError(t, err)
+	trimmed := trimReviewPackGCX(data, 1000)
+	require.LessOrEqual(t, len(trimmed), 1000)
+	sections := gcxSections(t, string(trimmed))
+	require.GreaterOrEqual(t, len(sections), 2)
+	require.Equal(t, "true", sections[0].Header.Meta["truncated_by_budget"])
+	require.Equal(t, "BLOCK", sections[0].Rows[0]["verdict"])
+	require.Equal(t, "review_pack.checks", sections[1].Header.Tool)
+	require.Len(t, sections[1].Rows, 2)
+	require.Equal(t, "incomplete source", sections[1].Rows[0]["reason"])
+	require.Equal(t, "no index", sections[1].Rows[1]["reason"])
 }
 
 func TestReviewPackFacadePreservesPartialChecks(t *testing.T) {

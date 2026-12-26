@@ -1309,9 +1309,6 @@ func (s *Server) handleReviewPack(ctx context.Context, req mcp.CallToolRequest) 
 	if s.isTOON(ctx, req) {
 		return returnTOON(payload)
 	}
-	if includePack {
-		return reviewPackJSON(ctx, req, payload)
-	}
 	return s.respondJSONOrTOON(ctx, req, payload)
 }
 
