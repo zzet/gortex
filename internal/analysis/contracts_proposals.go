@@ -83,6 +83,7 @@ type proposalCache struct {
 	files   map[string][]*graph.Node
 	names   map[string][]*graph.Node
 	imports map[string]proposalImports
+	byID    map[string]*graph.Node
 }
 
 type proposalImports struct {
@@ -96,6 +97,7 @@ func newProposalCache() *proposalCache {
 		files:   make(map[string][]*graph.Node),
 		names:   make(map[string][]*graph.Node),
 		imports: make(map[string]proposalImports),
+		byID:    make(map[string]*graph.Node),
 	}
 }
 
@@ -115,6 +117,31 @@ func (c *proposalCache) nodesNamed(g graph.Reader, name string) []*graph.Node {
 		c.names[name] = nodes
 	}
 	return nodes
+}
+
+// nodesByIDs reads every not-yet-cached id in one batched lookup.
+func (c *proposalCache) nodesByIDs(g graph.Reader, ids []string) map[string]*graph.Node {
+	out := make(map[string]*graph.Node, len(ids))
+	var missing []string
+	for _, id := range ids {
+		if n, ok := c.byID[id]; ok {
+			if n != nil {
+				out[id] = n
+			}
+			continue
+		}
+		missing = append(missing, id)
+	}
+	if len(missing) > 0 {
+		fetched := g.GetNodesByIDs(missing)
+		for _, id := range missing {
+			c.byID[id] = fetched[id]
+			if fetched[id] != nil {
+				out[id] = fetched[id]
+			}
+		}
+	}
+	return out
 }
 
 func (c *proposalCache) fileImports(g graph.Reader, file string) proposalImports {
@@ -289,7 +316,7 @@ func verifyRustProposal(g graph.Reader, change SignatureChange, cache *proposalC
 				fmt.Sprintf("%s: proposed Rust function %s shadows import %s in %s; nothing was checked", id, name, raw, file),
 				"imported name")
 		}
-		if targets, callers, unresolved := localNameCallers(g, nodes, file, name); len(targets) > 0 {
+		if targets, callers, unresolved := localNameCallers(g, cache, nodes, file, name); len(targets) > 0 {
 			return unverifiedProposal(
 				fmt.Sprintf("%s: callers in %s already resolve %s to %s; a local definition would rebind them (callers: %s); nothing was checked", id, file, name, candidateList(targets), candidateList(callers)),
 				"callers rebind")
@@ -302,6 +329,10 @@ func verifyRustProposal(g graph.Reader, change SignatureChange, cache *proposalC
 		return unverifiedProposal(
 			fmt.Sprintf("%s: proposed inherent method %s.%s shadows trait method %s; existing callers may rebind; nothing was checked", id, bareOwner(owner), name, candidateList(shadowed)),
 			"trait method shadow")
+	} else if traits, callers := unenumerableTraitShadow(g, cache, nodes, ownerNode, owner, name); len(callers) > 0 {
+		return unverifiedProposal(
+			fmt.Sprintf("%s: proposed inherent method %s.%s may shadow %s, whose members are not indexed; existing calls on %s in %s (callers: %s); nothing was checked", id, bareOwner(owner), name, candidateList(traits), bareOwner(owner), file, candidateList(callers)),
+			"unenumerable trait shadow")
 	}
 	if elsewhere := elsewhereCandidates(g, cache, file, owner, name, hasOwner); len(elsewhere) > 0 {
 		return unverifiedProposal(
@@ -372,7 +403,12 @@ func candidateList(ids []string) string {
 // localNameCallers finds callers declared in file that already invoke the
 // proposed name: targets resolved outside the file, and unresolved
 // targets (which a glob import in the file may currently supply).
-func localNameCallers(g graph.Reader, fileNodes []*graph.Node, file, name string) (targets, callers, unresolved []string) {
+// Resolved targets are read in one batched lookup, not per call edge.
+func localNameCallers(g graph.Reader, cache *proposalCache, fileNodes []*graph.Node, file, name string) (targets, callers, unresolved []string) {
+	type resolvedCall struct{ caller, to string }
+	var resolved []resolvedCall
+	seenTarget := make(map[string]bool)
+	var targetIDs []string
 	for _, n := range fileNodes {
 		for _, e := range g.GetOutEdges(n.ID) {
 			if e.Kind != graph.EdgeCalls || query.IsSpeculativeUsageEdge(e) || query.IsSuppressibleUsageNameMatch(e) {
@@ -384,13 +420,126 @@ func localNameCallers(g graph.Reader, fileNodes []*graph.Node, file, name string
 				}
 				continue
 			}
-			if target := g.GetNode(e.To); target != nil && target.Name == name && target.Language == "rust" && target.FilePath != file {
-				targets = append(targets, target.ID)
-				callers = append(callers, n.ID)
+			resolved = append(resolved, resolvedCall{caller: n.ID, to: e.To})
+			if !seenTarget[e.To] {
+				seenTarget[e.To] = true
+				targetIDs = append(targetIDs, e.To)
 			}
 		}
 	}
+	nodesByID := cache.nodesByIDs(g, targetIDs)
+	for _, call := range resolved {
+		if target := nodesByID[call.to]; target != nil && target.Name == name && target.Language == "rust" && target.FilePath != file {
+			targets = append(targets, target.ID)
+			callers = append(callers, call.caller)
+		}
+	}
 	return targets, callers, unresolved
+}
+
+// unenumerableTraitShadow covers traits whose members are not in the
+// index (derived traits, traits from other crates): when the owner
+// implements such a trait and existing calls in the file already invoke
+// the proposed name on this type — a typed receiver, or self inside the
+// owner's own impl — an inherent method would shadow them. Calls on
+// other receivers, or with no receiver evidence, do not count.
+func unenumerableTraitShadow(g graph.Reader, cache *proposalCache, fileNodes []*graph.Node, ownerNode *graph.Node, owner, name string) (traits, callers []string) {
+	traitNames := make(map[string]bool)
+	for _, e := range g.GetOutEdges(ownerNode.ID) {
+		if e.Kind != graph.EdgeImplements {
+			continue
+		}
+		trait := g.GetNode(e.To)
+		if trait == nil {
+			if graph.IsUnresolvedTarget(e.To) {
+				if traitName := graph.UnresolvedName(e.To); traitName != "" {
+					traitNames[traitName] = true
+				}
+			}
+			continue
+		}
+		if trait.Language != "rust" {
+			continue
+		}
+		enumerable := false
+		for _, member := range g.GetInEdges(trait.ID) {
+			if member.Kind != graph.EdgeMemberOf {
+				continue
+			}
+			if m := g.GetNode(member.From); m != nil && (m.Kind == graph.KindMethod || m.Kind == graph.KindFunction) {
+				enumerable = true
+				break
+			}
+		}
+		if !enumerable {
+			traitNames[trait.Name] = true
+		}
+	}
+	if len(traitNames) == 0 {
+		return nil, nil
+	}
+	type resolvedCall struct{ caller, to string }
+	var resolved []resolvedCall
+	seenTarget := make(map[string]bool)
+	var targetIDs []string
+	for _, n := range fileNodes {
+		for _, e := range g.GetOutEdges(n.ID) {
+			if e.Kind != graph.EdgeCalls || query.IsSpeculativeUsageEdge(e) || query.IsSuppressibleUsageNameMatch(e) {
+				continue
+			}
+			if !callOnOwner(e, n, owner) {
+				continue
+			}
+			if graph.IsUnresolvedTarget(e.To) {
+				if graph.UnresolvedName(e.To) == name {
+					callers = append(callers, n.ID)
+				}
+				continue
+			}
+			resolved = append(resolved, resolvedCall{caller: n.ID, to: e.To})
+			if !seenTarget[e.To] {
+				seenTarget[e.To] = true
+				targetIDs = append(targetIDs, e.To)
+			}
+		}
+	}
+	nodesByID := cache.nodesByIDs(g, targetIDs)
+	for _, call := range resolved {
+		target := nodesByID[call.to]
+		if target == nil || target.Name != name || target.Language != "rust" {
+			continue
+		}
+		if targetOwner, has := nodeOwnerSegment(target); has && traitNames[targetOwner] {
+			callers = append(callers, call.caller)
+		}
+	}
+	if len(callers) == 0 {
+		return nil, nil
+	}
+	for traitName := range traitNames {
+		traits = append(traits, traitName)
+	}
+	return traits, callers
+}
+
+// callOnOwner reports whether a call edge carries receiver evidence tying
+// it to owner: a typed receiver naming the owner, or self/self.* inside
+// a method of the owner itself.
+func callOnOwner(e *graph.Edge, caller *graph.Node, owner string) bool {
+	if rt, _ := e.Meta["receiver_type"].(string); rt != "" {
+		return bareOwner(rt) == bareOwner(owner)
+	}
+	if r, _ := e.Meta["rust_recv"].(string); r == "self" || r == "Self" {
+		if callerOwner, has := nodeOwnerSegment(caller); has {
+			return bareOwner(callerOwner) == bareOwner(owner)
+		}
+	}
+	if ex, _ := e.Meta["rust_recv_expr"].(string); ex == "self" || ex == "Self" {
+		if callerOwner, has := nodeOwnerSegment(caller); has {
+			return bareOwner(callerOwner) == bareOwner(owner)
+		}
+	}
+	return false
 }
 
 // traitMethodShadow returns the trait methods named name on traits the

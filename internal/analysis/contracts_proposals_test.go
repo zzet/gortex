@@ -291,3 +291,61 @@ func TestVerifyChanges_SingleItemGating(t *testing.T) {
 	require.Len(t, r.Items, 1)
 	require.Equal(t, VerifyStatusChecked, r.Items[0].Status)
 }
+
+// Derived and foreign traits have no indexed members, so an inherent
+// method of the same name can only be cleared when no existing call on
+// this type would be shadowed. Calls on other receivers do not count.
+func TestVerifyChanges_RustProposedUnenumerableTraitShadow(t *testing.T) {
+	for name, tc := range map[string]struct {
+		src      string
+		sig      string
+		status   string
+		contains string
+	}{
+		"derived_clone_typed_receiver": {
+			"#[derive(Clone)]\nstruct Book { title: u8 }\nfn caller(b: Book) -> Book { b.clone() }\n",
+			"fn clone(&self, deep: bool) -> Book", VerifyStatusUnverified, "src/lib.rs::caller"},
+		"derived_clone_self_call": {
+			"#[derive(Clone)]\nstruct Book { title: u8 }\nimpl Book { fn duplicate(&self) -> Book { self.clone() } }\n",
+			"fn clone(&self, deep: bool) -> Book", VerifyStatusUnverified, "Book.duplicate"},
+		"decoy_other_receiver": {
+			"#[derive(Clone)]\nstruct Book { title: u8 }\nstruct Other { title: u8 }\nfn caller(o: Other) -> Other { o.clone() }\n",
+			"fn clone(&self, deep: bool) -> Book", VerifyStatusChecked, "new method Book.clone"},
+		"no_calls_no_shadow": {
+			"#[derive(Clone)]\nstruct Book { title: u8 }\n",
+			"fn describe(&self) -> u8", VerifyStatusChecked, "new method Book.describe"},
+		"enumerable_trait_without_name": {
+			"trait Named { fn name(&self) -> u8 { 1 } }\nstruct Book { title: u8 }\nimpl Named for Book {}\nfn caller(b: Book) -> u8 { b.name() }\n",
+			"fn describe(&self) -> u8", VerifyStatusChecked, "new method Book.describe"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := proposalsMultiFileGraph(t, map[string]string{"src/lib.rs": tc.src})
+			symbol := "src/lib.rs::Book." + proposedMethodName(t, tc.sig)
+			r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{
+				{SymbolID: symbol, NewSignature: tc.sig},
+			})
+			require.Len(t, r.Items, 1, "%+v", r)
+			require.Equal(t, tc.status, r.Items[0].Status, "%+v", r.Items[0])
+			if tc.status == VerifyStatusChecked {
+				require.True(t, r.Clean, "%+v", r)
+				require.Contains(t, r.Items[0].Evidence, tc.contains)
+			} else {
+				require.False(t, r.Clean, "%+v", r)
+				require.Contains(t, r.Items[0].Errors[0], tc.contains)
+				require.Contains(t, r.Items[0].Errors[0], "not indexed")
+			}
+		})
+	}
+}
+
+func proposedMethodName(t *testing.T, sig string) string {
+	t.Helper()
+	start := len("fn ")
+	rest := sig[start:]
+	end := 0
+	for end < len(rest) && rest[end] != '(' {
+		end++
+	}
+	require.Greater(t, end, 0)
+	return rest[:end]
+}
