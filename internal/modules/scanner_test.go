@@ -499,6 +499,97 @@ func TestParsePnpmLock_StripsPeerSuffix(t *testing.T) {
 	}
 }
 
+func TestParsePnpmLock_KeyFormats(t *testing.T) {
+	for _, tc := range []struct{ name, key, path, version string }{
+		{"v6 peer suffix", "/react-dom@18.2.0(react@18.2.0)", "react-dom", "18.2.0"},
+		{"v6 scoped with a scoped peer", "/@a/b@1.0.0(@c/d@2.0.0)", "@a/b", "1.0.0"},
+		{"v6 patch hash", "/lodash@4.17.21(patch_hash=abc123)", "lodash", "4.17.21"},
+		{"v6 scoped with an old-style peer", "/@types/node@20.11.5_typescript@5.3.3", "@types/node", "20.11.5"},
+		{"v6 local directory", "file:../packages/lib", "", ""},
+		{"v6 scoped local directory", "file:../packages/@scope/lib", "", ""},
+		{"v6 scoped local directory with a version-like name", "file:../@scope/lib@1.0.0", "", ""},
+		{"v6 tarball", "registry.example.com/@scope/pkg/-/pkg-1.0.0.tgz", "", ""},
+		{"v5", "/react-dom/17.0.2_react@17.0.2", "", ""},
+		{"v5 scoped", "/@a/b/1.0.0_react@17.0.2", "", ""},
+		{"v9", "react@18.2.0", "react", "18.2.0"},
+		{"v9 scoped", "'@types/node@20.10.5'", "@types/node", "20.10.5"},
+		{"v9 local directory", "lib@file:../lib", "", ""},
+		{"v9 tarball", "lib@https://codeload.github.com/a/lib/tar.gz/1234", "", ""},
+		{"v9 scoped git over ssh", "'@scope/lib@git+ssh://git@host/scope/lib.git#sha'", "", ""},
+		{"empty", "/", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := []byte("packages:\n\n  " + tc.key + ":\n    resolution: {integrity: sha512-...}\n    peerDependencies:\n      react@next: '*'\n")
+			specs := ParsePnpmLock(src)
+			if tc.path == "" {
+				if len(specs) != 0 {
+					t.Errorf("got %+v, want none", specs)
+				}
+				return
+			}
+			if len(specs) != 1 || specs[0].Path != tc.path || specs[0].Version != tc.version {
+				t.Errorf("got %+v, want %s %s", specs, tc.path, tc.version)
+			}
+		})
+	}
+}
+
+func TestParsePnpmLock_v6SamePackageWithDifferentPeers(t *testing.T) {
+	src := []byte(`packages:
+
+  /react-dom@18.2.0(react@17.0.2):
+    resolution: {integrity: sha512-...}
+
+  /react-dom@18.2.0(react@18.2.0):
+    resolution: {integrity: sha512-...}
+`)
+	specs := ParsePnpmLock(src)
+	if len(specs) != 1 || specs[0].Path != "react-dom" || specs[0].Version != "18.2.0" {
+		t.Errorf("got %+v, want one react-dom 18.2.0", specs)
+	}
+}
+
+// v9 lists every package again under `snapshots`, with its peers.
+func TestParsePnpmLock_v9(t *testing.T) {
+	src := []byte(`lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      react-dom:
+        specifier: ^18.2.0
+        version: 18.2.0(react@18.2.0)
+
+packages:
+
+  react-dom@18.2.0:
+    resolution: {integrity: sha512-...}
+    peerDependencies:
+      react: ^18.2.0
+
+  react@18.2.0:
+    resolution: {integrity: sha512-...}
+
+snapshots:
+
+  react-dom@18.2.0(react@18.2.0):
+    dependencies:
+      react: 18.2.0
+
+  react@18.2.0: {}
+`)
+	specs := ParsePnpmLock(src)
+	if len(specs) != 2 || specs[0].Path != "react" || specs[1].Path != "react-dom" {
+		t.Fatalf("got %+v, want react and react-dom", specs)
+	}
+	for _, s := range specs {
+		if s.Version != "18.2.0" {
+			t.Errorf("%s version = %q, want 18.2.0", s.Path, s.Version)
+		}
+	}
+}
+
 func TestParsePnpmLock_Empty(t *testing.T) {
 	if got := ParsePnpmLock(nil); got != nil {
 		t.Errorf("nil input should yield nil")

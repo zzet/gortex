@@ -16,6 +16,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/resolver"
 	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/search"
@@ -363,10 +364,10 @@ type EditDeltaReport struct {
 	// major page faults the process took meanwhile.
 	// PhaseFaults are the major page faults per delta phase (Phases).
 	PhaseFaults map[string]int64
-	// PhaseCPU is the process CPU (every goroutine's, RUSAGE_SELF) and
-	// PhaseReaderWait the store readers' gate and pool wait during each
-	// phase. A phase whose wall is close to PhaseCPU was working; one whose
-	// wall far exceeds both was waiting for the processor or on I/O.
+	// PhaseCPU is the process CPU (every goroutine's; empty when the platform
+	// reports none) and PhaseReaderWait the store readers' gate and pool wait
+	// during each phase. A phase whose wall is close to PhaseCPU was working;
+	// one whose wall far exceeds both was waiting for the processor or on I/O.
 	PhaseCPU        map[string]time.Duration
 	PhaseReaderWait map[string]time.Duration
 	// PhaseStoreWaits is each phase's store waits by kind (the writer pool,
@@ -567,7 +568,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 		}
 		enrichTx, enrichIO, enrichStarted := store_sqlite.WriteTransactionsBegun(), editDeltaProcessIO(), time.Now()
 		enrichWrites := handle.WriteMark()
-		enrichCPU, enrichStore := processCPUTime(), b.storeWaitMark()
+		enrichCPU, enrichStore := platform.MarkProcessCPU(), b.storeWaitMark()
 		b.runEnrichment(ctx, req, handle, &report)
 		enrichStageMs := float64(time.Since(enrichStarted).Microseconds()) / 1000
 		if err := ctx.Err(); err != nil {
@@ -604,7 +605,7 @@ func (b *SparseGenerationBuilder) buildEditDelta(ctx context.Context, req BuildR
 				// the provider's lines); the rest of ms settles and claims
 				// the stage's rows.
 				zap.Float64("stage_ms", enrichStageMs),
-				zap.Float64("cpu_ms", float64((processCPUTime()-enrichCPU).Microseconds())/1000),
+				processCPUField("cpu_ms", enrichCPU, platform.MarkProcessCPU()),
 				zap.Any("store_io", storeWaitMillis(b.storeWaitMark().Split(enrichStore))),
 				zap.Int64("major_faults", editDeltaProcessIO().since(enrichIO).majorFaults),
 				zap.Inline(patchWriteLog{split: handle.WriteMark().Since(enrichWrites)}),
@@ -751,7 +752,7 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		}
 		return b.Store.ReaderWaitMark()
 	}
-	cpuLast, storeLast := processCPUTime(), storeMark()
+	cpuLast, storeLast := platform.MarkProcessCPU(), storeMark()
 	out.PhaseWALBytes = make(map[string]int64)
 	out.PhaseWALReset = make(map[string]bool)
 	out.PhaseMainBytes = make(map[string]int64)
@@ -772,8 +773,10 @@ func (b *SparseGenerationBuilder) runEditDelta(
 		now := editDeltaProcessIO()
 		out.PhaseFaults[name] += now.since(ioLast).majorFaults
 		ioLast = now
-		cpuNow, storeNow := processCPUTime(), storeMark()
-		out.PhaseCPU[name] += cpuNow - cpuLast
+		cpuNow, storeNow := platform.MarkProcessCPU(), storeMark()
+		if used, ok := cpuNow.Since(cpuLast); ok {
+			out.PhaseCPU[name] += used
+		}
 		split := storeNow.Split(storeLast)
 		out.PhaseReaderWait[name] += split.Gate + split.ReadPool
 		acc := out.PhaseStoreWaits[name]
@@ -1377,7 +1380,6 @@ func (b *SparseGenerationBuilder) runEditDelta(
 			zap.Bool("contract_registry_cached", out.ContractRegistryCached),
 			zap.Bool("base_projection_cache", baseCache != nil && baseCache.MaxBytes() > 0),
 			zap.Any("phase_major_faults", out.PhaseFaults),
-			zap.Any("phase_cpu_ms", editDeltaPhaseMillis(out.PhaseCPU)),
 			zap.Any("phase_reader_wait_ms", editDeltaPhaseMillis(out.PhaseReaderWait)),
 			zap.Any("phase_store_waits", editDeltaPhaseStoreWaits(out.PhaseStoreWaits)),
 			zap.Any("phase_sched_wait_ms", editDeltaPhaseMillis(out.PhaseSchedWait)),
@@ -1393,6 +1395,9 @@ func (b *SparseGenerationBuilder) runEditDelta(
 			// file's rows sit beside every generation's copy of them, so the
 			// delta's writes and evictions grow with it until a fold.
 			zap.Int("chain_depth", len(dw.StackShape())-1),
+		}
+		if len(out.PhaseCPU) > 0 {
+			fields = append(fields, zap.Any("phase_cpu_ms", editDeltaPhaseMillis(out.PhaseCPU)))
 		}
 		if idx.contractRegistryLoadPhases != nil {
 			fields = append(fields, zap.Any("contract_registry_phases", idx.contractRegistryLoadPhases))

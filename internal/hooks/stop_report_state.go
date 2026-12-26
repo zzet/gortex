@@ -39,11 +39,12 @@ func IsStopDiagnosticsOff(value string) bool {
 }
 
 // stopReportState is what the repeat gate remembers about the last report a
-// session was given: a key for its body and one for the contract section that
-// was last shown. Keys are order-insensitive digests, so a report whose lines
+// session was given: the body, the last completed hunk check and the last
+// contract section. Keys are order-insensitive digests, so a report whose lines
 // merely come back in another order still counts as the same report.
 type stopReportState struct {
 	BodyKey         string `json:"body_key,omitempty"`
+	HunksKey        string `json:"hunks_key,omitempty"`
 	ContractsKey    string `json:"contracts_key,omitempty"`
 	UpdatedUnixNano int64  `json:"updated_unix_nano,omitempty"`
 }
@@ -80,8 +81,8 @@ func stopReportPath(sessionID string) string {
 
 // gateStopReport returns the briefing to emit for report, given what this
 // session was shown before:
-//   - nothing, when neither the body nor the contract section changed;
-//   - the body without the contract section, when only the body changed, so
+//   - nothing, when no section changed;
+//   - no contract section, when only the body or hunks changed, so
 //     repo-wide contract findings are shown once until they change;
 //   - the whole report otherwise.
 //
@@ -111,8 +112,15 @@ func gateStopReport(sessionID string, report stopReport) string {
 	defer release()
 
 	prev := loadStopReportState(path)
-	next := stopReportState{BodyKey: linesKey(report.Body), ContractsKey: linesKey(report.Contracts)}
-	if next.BodyKey == prev.BodyKey && next.ContractsKey == prev.ContractsKey {
+	next := stopReportState{BodyKey: linesKey(report.Body, report.Checks), ContractsKey: linesKey(report.Contracts)}
+	// A missed hunk deadline isn't a change. Keep the last complete key so
+	// neither the timeout nor recovery repeats an otherwise identical report.
+	if report.Hunks.timedOut {
+		next.HunksKey = prev.HunksKey
+	} else {
+		next.HunksKey = linesKey(report.Hunks.text)
+	}
+	if next.BodyKey == prev.BodyKey && next.HunksKey == prev.HunksKey && next.ContractsKey == prev.ContractsKey {
 		return ""
 	}
 	if !saveStopReportState(path, next) {
@@ -126,11 +134,13 @@ func gateStopReport(sessionID string, report stopReport) string {
 
 // linesKey digests text as a set of lines: blank lines are dropped and the
 // rest sorted, so a reordering is not a change. Empty text has an empty key.
-func linesKey(text string) string {
+func linesKey(parts ...string) string {
 	var lines []string
-	for _, line := range strings.Split(text, "\n") {
-		if line = strings.TrimSpace(line); line != "" {
-			lines = append(lines, line)
+	for _, part := range parts {
+		for line := range strings.SplitSeq(part, "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				lines = append(lines, line)
+			}
 		}
 	}
 	if len(lines) == 0 {

@@ -121,6 +121,22 @@ func (s *Server) registeredCheckoutForPath(ctx context.Context, path string) (st
 	return graphview.RegisteredCheckoutForPath(ctx, s.materializer.Catalog, path)
 }
 
+// checkoutForAbsoluteFilter finds the registered checkout an absolute path
+// filter names. The indexed seeks run first. The alias-aware pass lists every
+// family's checkouts, so it runs only for a path inside the searched view
+// (inView) or a tracked repository, where a checkout registered under a
+// symlinked root can own it: a repository-relative "/pkg/sub" never reaches it.
+func (s *Server) checkoutForAbsoluteFilter(ctx context.Context, path string, inView bool) (store_sqlite.Checkout, bool, error) {
+	if s.materializer == nil {
+		return store_sqlite.Checkout{}, false, nil
+	}
+	checkout, found, err := graphview.LexicalCheckoutForPath(ctx, s.materializer.Catalog, path)
+	if err != nil || found || (!inView && (s.multiIndexer == nil || s.multiIndexer.RepoForFile(path) == "")) {
+		return checkout, found, err
+	}
+	return graphview.AliasedCheckoutForPath(ctx, s.materializer.Catalog, path)
+}
+
 // routedCheckoutForPath reports whether path resolves inside a *routed* linked
 // checkout — a registered worktree whose composed-view route is ready to serve —
 // rather than merely one that happens to be registered. A routed checkout is a

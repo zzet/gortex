@@ -80,11 +80,17 @@ func TestFindLatestBenchTokens_FindsMostRecent(t *testing.T) {
 	// Build a minimal bench/results layout mirroring `bench all`.
 	run1 := filepath.Join(dir, "run-20260101-000000")
 	run2 := filepath.Join(dir, "run-20260518-000000")
+	rowsRaw, err := json.Marshal([]tokensMetric{
+		{Case: "read", Tool: "read_file", JSONTokens: 100, GCXTokens: 80},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, r := range []string{run1, run2} {
 		if err := os.MkdirAll(r, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(r, "tokens.json"), []byte("[]"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(r, "tokens.json"), rowsRaw, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -124,6 +130,100 @@ func TestFindLatestBenchTokens_FindsMostRecent(t *testing.T) {
 	}
 	if !strings.Contains(got, filepath.Base(run2)) {
 		t.Errorf("findLatestBenchTokens = %q, want a path under %s (newer)", got, filepath.Base(run2))
+	}
+}
+
+func TestFindLatestBenchTokens_SkipsUnrelatedTokenFiles(t *testing.T) {
+	tmpRoot := t.TempDir()
+	resultsDir := filepath.Join(tmpRoot, "bench", "results")
+	if err := os.MkdirAll(resultsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const validName = "tokens-20260101-000000.json"
+	validPath := filepath.Join(resultsDir, validName)
+	rows := []tokensMetric{
+		{Case: "read", Tool: "read_file", JSONTokens: 100, GCXTokens: 80},
+	}
+	raw, err := json.Marshal(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(validPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(validPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	decoys := []struct {
+		name string
+		body string
+	}{
+		// Newer token-efficiency output has different fields and must not win.
+		{"tokens-efficiency.json", `[{"query":"q","ripgrep_full":{"tokens":100},"gortex":{"tokens":10}}]`},
+		{"tokens-empty.json", `[]`},
+		{"tokens-malformed.json", `{`},
+		{"tokens-wrong-shape.json", `[{"foo":"bar"}]`},
+	}
+	for i, d := range decoys {
+		p := filepath.Join(resultsDir, d.name)
+		if err := os.WriteFile(p, []byte(d.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ts := time.Now().Add(-time.Duration(i) * time.Minute)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	wd, _ := os.Getwd()
+	defer func() { _ = os.Chdir(wd) }()
+	if err := os.Chdir(tmpRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok := findLatestBenchTokens()
+	if !ok {
+		t.Fatal("expected to find the valid bench tokens artifact")
+	}
+	if filepath.Base(got) != validName {
+		t.Errorf("findLatestBenchTokens = %q, want %s", got, validName)
+	}
+}
+
+func TestLoadHistory_PrintsLegacyImportFailure(t *testing.T) {
+	cacheRoot := t.TempDir()
+	dataRoot := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cacheRoot)
+	t.Setenv("XDG_DATA_HOME", dataRoot)
+
+	// Make the legacy savings.json path a directory so ImportLegacy returns
+	// a read error instead of silently finding nothing.
+	legacyPath := savings.DefaultPath()
+	if legacyPath == "" {
+		t.Skip("no cache dir available")
+	}
+	if err := os.MkdirAll(legacyPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		h   *gainHistory
+		err error
+	)
+	stderr, _ := captureLegacyStderr(t, func() {
+		h, err = loadHistory("", 0)
+	})
+	if err != nil {
+		t.Fatalf("loadHistory: %v", err)
+	}
+	if h == nil {
+		t.Fatal("loadHistory returned nil history")
+	}
+	if !strings.Contains(stderr, "[gortex gain] legacy import failed") {
+		t.Errorf("loadHistory must report legacy import failure, stderr=%q", stderr)
 	}
 }
 

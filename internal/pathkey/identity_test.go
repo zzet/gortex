@@ -157,6 +157,27 @@ func TestHasPathPrefix_WindowsDriveRoot(t *testing.T) {
 	}
 }
 
+func TestRelativeTo(t *testing.T) {
+	withCaseInsensitive(t, true)
+	for _, tc := range []struct {
+		path, root, rel string
+		ok              bool
+	}{
+		{"/w/repo/Sub/a.go", "/w/repo", "Sub/a.go", true},
+		{"/W/REPO/Sub/a.go", "/w/repo/", "Sub/a.go", true},
+		{"/w/cafe\u0301/a.go", "/w/caf\u00e9", "a.go", true},
+		{"/w/REPO/", "/w/repo", "", true},
+		{"/w/a.go", "/", "w/a.go", true},
+		{"/", "/", "", true},
+		{"/w/repository/a.go", "/w/repo", "", false},
+	} {
+		rel, ok := RelativeTo(filepath.FromSlash(tc.path), filepath.FromSlash(tc.root))
+		if rel != filepath.FromSlash(tc.rel) || ok != tc.ok {
+			t.Errorf("RelativeTo(%q, %q) = %q, %v; want %q, %v", tc.path, tc.root, rel, ok, tc.rel, tc.ok)
+		}
+	}
+}
+
 func TestNormalizeVolume(t *testing.T) {
 	cases := []struct {
 		in   string

@@ -97,3 +97,73 @@ func TestPublishedGenerationFTSPagesAreMemoizedAndFollowTheCorpus(t *testing.T) 
 		t.Fatalf("the corpus change did not force a re-rank (queries=%d)", queries[gen])
 	}
 }
+
+func TestPublishedGenerationFTSPageCacheIsolatesRepoScopes(t *testing.T) {
+	store := openCatalogStore(t)
+	ctx := context.Background()
+	gen, handle, err := store.BeginPayloadGeneration(ctx, PayloadGenerationRequest{
+		OwnerKind: "ref_view", GraphID: "graph-scopes", LayerID: "scopes",
+		GenerationKind: "commit", TreeOID: "tree-scopes", CreatedAt: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes := []*graph.Node{
+		{ID: "alpha/a.go::Alpha", Name: "Alpha", Kind: graph.KindFunction, RepoPrefix: "alpha"},
+		{ID: "beta/b.go::Beta", Name: "Beta", Kind: graph.KindFunction, RepoPrefix: "beta"},
+		{ID: "ext::External", Name: "External", Kind: graph.KindFunction, RepoPrefix: ""},
+	}
+	handle.AddBatch(nodes, nil)
+	if err := handle.BatchUpsertSymbolFTS([]graph.SymbolFTSItem{
+		{NodeID: "alpha/a.go::Alpha", Tokens: "config loader alpha"},
+		{NodeID: "beta/b.go::Beta", Tokens: "config loader beta"},
+		{NodeID: "ext::External", Tokens: "config loader external"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PublishPayloadGeneration(ctx, gen, 20); err != nil {
+		t.Fatal(err)
+	}
+
+	queries := map[int64]int{}
+	symbolFTSSpanQueryObserver = func(generation int64) { queries[generation]++ }
+	t.Cleanup(func() { symbolFTSSpanQueryObserver = nil })
+
+	check := func(name string, repos []string) {
+		t.Helper()
+		got, err := store.SearchSymbolsViewGenerationsRepoScopedContext(ctx, "config loader", repos, []int64{gen}, 10)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		want := unboundedSymbolPages(t, store, "config loader", repos, []int64{gen}, 10)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: got=%v, want=%v", name, got, want)
+		}
+	}
+
+	// nil and empty share the unscoped cache key.
+	check("nil", nil)
+	check("empty", []string{})
+	if queries[gen] != 1 {
+		t.Fatalf("nil+empty ran %d span queries, want 1", queries[gen])
+	}
+
+	// A single empty string scopes to unowned rows only and must not collide with nil.
+	check("blank-only", []string{""})
+	if queries[gen] != 2 {
+		t.Fatalf("blank-only collided with unscoped cache (queries=%d)", queries[gen])
+	}
+
+	check("beta", []string{"beta"})
+	check("alpha", []string{"alpha"})
+	beforePair := queries[gen]
+	pair := []string{"beta", "alpha"}
+	check("beta-alpha", pair)
+	if pair[0] != "beta" || pair[1] != "alpha" {
+		t.Fatalf("caller repoAllow slice mutated: %v", pair)
+	}
+	check("alpha-beta", []string{"alpha", "beta"})
+	if queries[gen] != beforePair+1 {
+		t.Fatalf("reordered multi-repo scope ran %d queries, want 1", queries[gen]-beforePair)
+	}
+}

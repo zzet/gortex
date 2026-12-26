@@ -7681,12 +7681,18 @@ func (idx *Indexer) excludeMatcher() *excludes.Matcher {
 	return m
 }
 
-// newExcludeMatcher compiles the effective ignore list and warns about
-// re-includes blocked by a parent exclusion or the hard .git rule.
+// newExcludeMatcher compiles patterns with the configured include list, which
+// excludeMu guards: the caller holds it, or no other goroutine can see idx yet.
 func (idx *Indexer) newExcludeMatcher(patterns []string) *excludes.Matcher {
-	m := excludes.NewWithIncludes(effectiveExcludePatterns(patterns), idx.config.Include)
+	return idx.compileExcludeMatcher(patterns, idx.config.Include)
+}
+
+// compileExcludeMatcher compiles the effective ignore list and warns about
+// re-includes blocked by a parent exclusion or the hard .git rule.
+func (idx *Indexer) compileExcludeMatcher(patterns, includes []string) *excludes.Matcher {
+	m := excludes.NewWithIncludes(effectiveExcludePatterns(patterns), includes)
 	idx.warnExcludedNegations(m)
-	idx.warnIncludes(m)
+	idx.warnIncludes(m, includes)
 	return m
 }
 
