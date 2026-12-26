@@ -510,11 +510,11 @@ func (idx *rustMountIndex) ensureLibraryModules(site rustMountSite) {
 		if idx.libMiss != nil && idx.libMiss[key] {
 			continue
 		}
-		if m := idx.libraryModule(lib, site); m != nil {
+		if ms := idx.libraryModules(lib, site); len(ms) > 0 {
 			if idx.modules == nil {
 				idx.modules = make(map[rustMountSite][]*rustTestModule)
 			}
-			idx.modules[site] = append(idx.modules[site], m)
+			idx.modules[site] = append(idx.modules[site], ms...)
 		} else {
 			if idx.libMiss == nil {
 				idx.libMiss = make(map[string]bool)
@@ -524,7 +524,15 @@ func (idx *rustMountIndex) ensureLibraryModules(site rustMountSite) {
 	}
 }
 
-func (idx *rustMountIndex) libraryModule(lib *rustTestModule, site rustMountSite) *rustTestModule {
+// libraryModules returns every module for site reachable from lib. The
+// same file can be compiled through several module paths (two #[path]
+// declarations pointing at one file): each parent is a proven
+// compilation context with its own super:: resolution, so all of them
+// are kept for the caller to treat as a set — returning whichever the
+// map-ordered walk reached first would silently drop the others.
+// Children are visited in name order so the result is also stable.
+func (idx *rustMountIndex) libraryModules(lib *rustTestModule, site rustMountSite) []*rustTestModule {
+	var found []*rustTestModule
 	stack := []*rustTestModule{lib}
 	visited := make(map[*rustTestModule]bool)
 	for len(stack) > 0 {
@@ -535,16 +543,14 @@ func (idx *rustMountIndex) libraryModule(lib *rustTestModule, site rustMountSite
 		}
 		visited[m] = true
 		if m.rustMountSite == site {
-			return m
+			found = append(found, m)
 		}
 		if m.lazyDir != "" {
 			idx.expand(m, m.lazyDir, true)
 			m.lazyDir = ""
 		}
-		for _, child := range m.children {
-			if child.rustMountSite == site {
-				return child
-			}
+		for _, name := range slices.Sorted(maps.Keys(m.children)) {
+			child := m.children[name]
 			if child.file == m.file || child.file == site.file ||
 				strings.HasPrefix(site.file, child.lazyDir+"/") ||
 				(child.lazyDir != "" && strings.HasPrefix(site.file, strings.TrimSuffix(child.lazyDir, ".rs")+"/")) {
@@ -552,7 +558,7 @@ func (idx *rustMountIndex) libraryModule(lib *rustTestModule, site rustMountSite
 			}
 		}
 	}
-	return nil
+	return found
 }
 
 // hasActivePackageAncestor: the nearest processed package containing

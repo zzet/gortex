@@ -228,7 +228,10 @@ func (delta *rustMountDelta) replace(group []*graph.Edge, expr string, wanted ma
 			spare = append(spare, edge)
 		}
 	}
-	for to, roots := range wanted {
+	// Sorted target order: which spare row (with its own Meta) lands on
+	// which target must not depend on map iteration order.
+	for _, to := range slices.Sorted(maps.Keys(wanted)) {
+		roots := wanted[to]
 		if len(spare) != 0 {
 			// Reuse mount-created spares before autonomous ones, so a
 			// later unmount still has the autonomous row to restore.
