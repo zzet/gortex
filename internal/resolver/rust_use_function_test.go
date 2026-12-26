@@ -54,6 +54,8 @@ func TestRustUseLeadsToTheFunction(t *testing.T) {
 
 		{name: "call with a type", source: "use crate::a::go; fn call() { go::<u8>(); }",
 			files: map[string]string{"crates/app/src/a.rs": "pub fn go<T>() {}", "crates/db/src/a.rs": "pub fn go<T>() {}"}, want: "crates/app/src/a.rs::go"},
+		{name: "call with a type whose result nothing is known about", source: "use crate::a::go; fn call() { unsafe { go::<u8>() }; }",
+			files: one("crates/app/src/a.rs", "pub fn go<T>() {}"), want: "crates/app/src/a.rs::go"},
 		{name: "call in a macro", source: "use crate::a::go; fn call() { shown!(go(1)); }",
 			files: map[string]string{"crates/app/src/a.rs": "pub fn go(n: u8) {}", "crates/db/src/a.rs": "pub fn go(n: u8) {}"}, want: "crates/app/src/a.rs::go"},
 		{name: "call in a macro, hidden by a local", source: "use crate::a::go; fn call() { let go = |n: u8| n; shown!(go(1)); }", files: one("crates/app/src/a.rs", "pub fn go(n: u8) {}")},
