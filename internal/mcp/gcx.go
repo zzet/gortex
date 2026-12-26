@@ -292,47 +292,142 @@ func shouldSkipGraphNode(n *graph.Node) bool {
 // Hand-tuned encoders for the top-10 hot-path tools.
 // --------------------------------------------------------------------
 
+// listCheckoutsFamilyColumns is the family section's column order. The
+// branch trio rides beside the primary corpus because a caller opening this
+// tool usually wants to know which branch the family builds over and whether
+// the primary has drifted off the default one.
+var listCheckoutsFamilyColumns = []string{
+	"family_id", "common_dir", "state", "primary_epoch",
+	"primary_graph_id", "primary_repo_prefix", "primary_in_other_workspace",
+	"default_branch", "primary_branch", "primary_off_default_branch",
+	"checkouts", "graphs",
+}
+
+// listCheckoutsCheckoutColumns is the checkout section's column order. The
+// administrative columns — lock, prunable, the in-flight transition and the
+// last reconcile error — are what a caller asks this tool for when a working
+// copy misbehaves, so they ride with the identity columns instead of being
+// left to the JSON view.
+var listCheckoutsCheckoutColumns = []string{
+	"family_id", "checkout_id", "admin_name", "root_path", "git_dir",
+	"state", "desired_mode", "effective_mode", "head_ref", "head_commit",
+	"graph_id", "coordinator_live", "locked", "prunable", "transition",
+	"last_error",
+}
+
 // encodeListCheckouts emits the checkout overview as a GCX family section
 // followed by one row per registered checkout. Families keep their summary
 // fields in the first section so the payload's tool name matches the tool
 // that produced it.
-func encodeListCheckouts(overview indexer.FamiliesOverview) ([]byte, error) {
+//
+// A sparse `fields` request narrows both sections' columns the way
+// applyFieldsFilter narrows the JSON and TOON rows; a section whose columns
+// are all filtered out is omitted rather than emitted as a header with no
+// rows. An empty `fields` keeps every column.
+func encodeListCheckouts(overview indexer.FamiliesOverview, fields []string) ([]byte, error) {
 	var buf bytes.Buffer
-	famEnc := newGCX(&buf, "list_checkouts",
-		[]string{"family_id", "common_dir", "state", "primary_epoch", "primary_graph_id", "primary_repo_prefix", "primary_in_other_workspace", "checkouts", "graphs"},
-		"count", fmt.Sprintf("%d", len(overview.Families)),
-	)
 	checkoutCount := 0
 	for _, f := range overview.Families {
-		if err := famEnc.WriteRow(
-			f.FamilyID, f.CommonDir, f.State, f.PrimaryEpoch,
-			f.PrimaryGraphID, f.PrimaryRepoPrefix, f.PrimaryInOtherWorkspace,
-			len(f.Checkouts), len(f.Graphs),
-		); err != nil {
-			return nil, err
-		}
 		checkoutCount += len(f.Checkouts)
 	}
-	if err := famEnc.Close(); err != nil {
-		return nil, err
-	}
 
-	chkEnc := newGCX(&buf, "list_checkouts.checkouts",
-		[]string{"family_id", "checkout_id", "admin_name", "root_path", "git_dir", "state", "desired_mode", "effective_mode", "head_ref", "graph_id", "coordinator_live"},
-		"count", fmt.Sprintf("%d", checkoutCount),
-	)
-	for _, f := range overview.Families {
-		for _, c := range f.Checkouts {
-			if err := chkEnc.WriteRow(
-				f.FamilyID, c.CheckoutID, c.AdminName, c.RootPath, c.GitDir,
-				c.State, c.DesiredMode, c.EffectiveMode, c.HeadRef,
-				c.GraphID, c.CoordinatorLive,
-			); err != nil {
+	if familyCols := gcxSelectedColumns(listCheckoutsFamilyColumns, fields); len(familyCols) > 0 {
+		famEnc := newGCX(&buf, "list_checkouts", familyCols,
+			"count", fmt.Sprintf("%d", len(overview.Families)),
+		)
+		for _, f := range overview.Families {
+			values := map[string]any{
+				"family_id":                  f.FamilyID,
+				"common_dir":                 f.CommonDir,
+				"state":                      f.State,
+				"primary_epoch":              f.PrimaryEpoch,
+				"primary_graph_id":           f.PrimaryGraphID,
+				"primary_repo_prefix":        f.PrimaryRepoPrefix,
+				"primary_in_other_workspace": f.PrimaryInOtherWorkspace,
+				"default_branch":             f.DefaultBranch,
+				"primary_branch":             f.PrimaryBranch,
+				"primary_off_default_branch": f.PrimaryOffDefaultBranch,
+				"checkouts":                  len(f.Checkouts),
+				"graphs":                     len(f.Graphs),
+			}
+			if err := famEnc.WriteRow(gcxRowValues(familyCols, values)...); err != nil {
 				return nil, err
 			}
 		}
+		if err := famEnc.Close(); err != nil {
+			return nil, err
+		}
 	}
-	return buf.Bytes(), chkEnc.Close()
+
+	if checkoutCols := gcxSelectedColumns(listCheckoutsCheckoutColumns, fields); len(checkoutCols) > 0 {
+		chkEnc := newGCX(&buf, "list_checkouts.checkouts", checkoutCols,
+			"count", fmt.Sprintf("%d", checkoutCount),
+		)
+		for _, f := range overview.Families {
+			for _, c := range f.Checkouts {
+				values := map[string]any{
+					"family_id":        f.FamilyID,
+					"checkout_id":      c.CheckoutID,
+					"admin_name":       c.AdminName,
+					"root_path":        c.RootPath,
+					"git_dir":          c.GitDir,
+					"state":            c.State,
+					"desired_mode":     c.DesiredMode,
+					"effective_mode":   c.EffectiveMode,
+					"head_ref":         c.HeadRef,
+					"head_commit":      c.HeadCommit,
+					"graph_id":         c.GraphID,
+					"coordinator_live": c.CoordinatorLive,
+					"locked":           c.Locked,
+					"prunable":         c.Prunable,
+					"transition":       c.Transition,
+					"last_error":       c.LastError,
+				}
+				if err := chkEnc.WriteRow(gcxRowValues(checkoutCols, values)...); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if err := chkEnc.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return buf.Bytes(), nil
+}
+
+// gcxSelectedColumns narrows cols to the requested sparse fieldset. An
+// empty `fields` keeps every column, matching applyFieldsFilter's no-op
+// contract on the JSON and TOON paths.
+func gcxSelectedColumns(cols, fields []string) []string {
+	if len(fields) == 0 {
+		return cols
+	}
+	keep := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		if name := strings.TrimSpace(f); name != "" {
+			keep[name] = true
+		}
+	}
+	if len(keep) == 0 {
+		return cols
+	}
+	out := make([]string, 0, len(cols))
+	for _, col := range cols {
+		if keep[col] {
+			out = append(out, col)
+		}
+	}
+	return out
+}
+
+// gcxRowValues orders one row's values by its column list so a filtered
+// section stays aligned with its own header.
+func gcxRowValues(cols []string, values map[string]any) []any {
+	row := make([]any, 0, len(cols))
+	for _, col := range cols {
+		row = append(row, values[col])
+	}
+	return row
 }
 
 // encodeWinnowSymbols emits one row per ranked hit with per-axis score
