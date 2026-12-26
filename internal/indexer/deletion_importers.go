@@ -126,7 +126,7 @@ func (idx *Indexer) importerOnDisk(abs string) bool {
 // forceReparse reports that filePath must be re-derived from source in this
 // batch even when its bytes and stored fingerprints say it is unchanged.
 func (idx *Indexer) forceReparse(filePath string) bool {
-	if idx.forceReparseDropsResolutions(filePath) {
+	if idx.importsDeleted(filePath) {
 		return true
 	}
 	if len(idx.reparseKeepingResolutions) == 0 {
@@ -134,6 +134,13 @@ func (idx *Indexer) forceReparse(filePath string) bool {
 	}
 	_, forced := idx.reparseKeepingResolutions[filepath.Clean(filePath)]
 	return forced
+}
+
+// importsDeleted reports that filePath must be re-derived because a file it uses
+// is deleted in this batch.
+func (idx *Indexer) importsDeleted(filePath string) bool {
+	_, saved := idx.savedImporters[filepath.Clean(filePath)]
+	return saved || idx.forceReparseDropsResolutions(filePath)
 }
 
 // forceReparseDropsResolutions reports a forced re-parse whose prior
