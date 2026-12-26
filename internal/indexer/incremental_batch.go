@@ -3129,17 +3129,13 @@ func priorSymbolShapesFromView(
 }
 
 func snapshotAffectedByFromView(nodes []*graph.Node, view incrementalPriorView) *affectedBySnapshot {
-	refNodes := make([]*graph.Node, 0, len(nodes))
 	ownIDs := make(map[string]struct{}, len(nodes))
 	for _, node := range nodes {
-		if node == nil {
-			continue
-		}
-		ownIDs[node.ID] = struct{}{}
-		if node.Name != "" && graph.IsReferenceableSymbol(node.Kind) {
-			refNodes = append(refNodes, node)
+		if node != nil {
+			ownIDs[node.ID] = struct{}{}
 		}
 	}
+	refNodes := semanticShapeNodes(nodes)
 	if len(refNodes) == 0 {
 		return nil
 	}
@@ -3148,17 +3144,13 @@ func snapshotAffectedByFromView(nodes []*graph.Node, view incrementalPriorView) 
 		nodes: view.nodesByID,
 	}
 	snap := &affectedBySnapshot{
-		symbols:    make(map[string]symbolShape),
+		symbols:    semanticShapeSet(refNodes, adj),
 		refSources: make(map[string]map[string]struct{}),
 		idsByKey:   make(map[string][]string),
 	}
 	keyByID := make(map[string]string, len(refNodes))
 	for _, node := range refNodes {
 		key := stableSymbolKey(node)
-		shape := snap.symbols[key]
-		shape.kind = node.Kind
-		shape.shape += symbolShapeFromAdjacency(node, adj) + "\n"
-		snap.symbols[key] = shape
 		snap.idsByKey[key] = append(snap.idsByKey[key], node.ID)
 		keyByID[node.ID] = key
 	}
