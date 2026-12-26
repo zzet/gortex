@@ -2,10 +2,14 @@ package resolver
 
 import (
 	"maps"
+	"path"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/zzet/gortex/internal/graph"
 	"go.uber.org/zap"
+	gomodule "golang.org/x/mod/module"
 )
 
 const goSelectorMeta = "go_selector"
@@ -165,6 +169,112 @@ func pickGoModuleCandidate(current, candidate *graph.Node) *graph.Node {
 		return candidate
 	}
 	return current
+}
+
+// goRootDir is the directory key of files at the root of a repository.
+func goRootDir(repoPrefix string) string {
+	if repoPrefix == "" {
+		return "."
+	}
+	return repoPrefix
+}
+
+// goRootPackageByClause finds an imported name in the package at the root of a
+// repository without a go.mod. The package clause must match the import, and
+// the repository must show that it lives at that path (goRootPathProven).
+// Anything that speaks for another package wins.
+//
+// Limits: a repository without a go.mod whose files import none of its own
+// folders shows no path, so uses of its root package stay open. When a save
+// adds or removes the import that shows the path, the links of other files
+// change only when those files are resolved again.
+func (r *Resolver) goRootPackageByClause(e *graph.Edge, importPath, repo string, candidates []*graph.Node, gate goImportCandidateGate) *graph.Node {
+	if !strings.HasSuffix(e.FilePath, ".go") || r.goModules[repo] != "" || isStdlibLike(importPath) {
+		return nil
+	}
+	if gate.lookup == nil {
+		return nil // nothing can tell which files are in a module
+	}
+	name, root := importPath[strings.LastIndexByte(importPath, '/')+1:], goRootDir(repo)
+	if name == "main" {
+		return nil
+	}
+	var match *graph.Node
+	for _, c := range candidates {
+		if c.RepoPrefix == repo && c.Language == "go" && goPackageLevelKind(c.Kind) && r.dirFor(c.FilePath) == root && r.goPackageForNode(c) == name {
+			match = pickGoModuleCandidate(match, c)
+		}
+	}
+	if match == nil {
+		return nil
+	}
+	if r.dirFor(e.FilePath) == root && r.goPackageForEdge(e) == name {
+		return nil // a package does not import itself
+	}
+	// Unknown means the importer has no go.mod of its own.
+	if gate.ownership(e.FilePath, repo, e.FilePath, nil) != GoPackageOwnershipUnknown {
+		return nil // the importer is in a module, the root is not
+	}
+	if !r.ensurePendingDirIndex() {
+		return nil // no index, no evidence
+	}
+	for _, files := range [][]graph.FileNodeIdentity{r.dirIndex[name], r.lastDirIndex[name]} {
+		for _, file := range files {
+			if file.RepoPrefix == repo && file.Language == "go" && r.dirFor(file.FilePath) != root {
+				return nil // a folder has the name of the import
+			}
+		}
+	}
+	if !r.goRootPathProven(repo, importPath, gate) {
+		return nil
+	}
+	return match
+}
+
+type goRootPath struct{ repo, path string }
+
+// goRootPathProven reports whether a repository without a go.mod shows that its
+// root has the import path: a file outside any module imports <path>/<sub>, and
+// <sub> is a folder with Go files here. An outside package <path>/<sub> with a
+// folder <sub> here counts too: the two look the same. The caller has built the
+// directory index.
+func (r *Resolver) goRootPathProven(repo, importPath string, gate goImportCandidateGate) bool {
+	key := goRootPath{repo, importPath}
+	proven, ok := r.goRootPathProof.Load(key)
+	if !ok {
+		proven, _ = r.goRootPathProof.LoadOrStore(key, sync.OnceValue(func() bool {
+			for _, n := range graph.ReadRepoNodesByKindsWithMetaKey(r.graph, repo, "", []graph.NodeKind{graph.KindImport}, "path") {
+				imported, _ := n.Meta["path"].(string)
+				sub, below := strings.CutPrefix(imported, importPath+"/")
+				if !below || n.Language != "go" || !r.goFolderInRepo(repo, sub) {
+					continue
+				}
+				// Check the module of the file supplying the evidence, not the original caller.
+				evidence := gate
+				evidence.query.ImporterFilePath = n.FilePath
+				evidence.query.ImportPath = imported
+				if evidence.ownership(n.FilePath, repo, n.FilePath, nil) == GoPackageOwnershipUnknown {
+					return true
+				}
+			}
+			return false
+		}))
+	}
+	return proven.(func() bool)()
+}
+
+// goFolderInRepo reports whether the folder, relative to the repository's root,
+// has Go files.
+func (r *Resolver) goFolderInRepo(repo, folder string) bool {
+	if repo != "" {
+		folder = repo + "/" + folder
+	}
+	for _, file := range r.dirIndex[folder] {
+		if file.RepoPrefix == repo && file.Language == "go" {
+			return true
+		}
+	}
+	return false
 }
 
 func goModulePreciseLocal(modules map[string]string, importPath string, candidates []*graph.Node, callerRepo, replacementDir string) goModuleMatch {
@@ -367,13 +477,14 @@ func (r *Resolver) tryResolvePreservedGoSelector(e *graph.Edge, funcName string,
 }
 
 // Index module paths once per snapshot; import lookups depend only on path depth.
-type goModulePathIndex map[string]struct{}
+// Each path lists the repositories whose root go.mod declares it.
+type goModulePathIndex map[string][]string
 
 func indexGoModulePaths(modules map[string]string) goModulePathIndex {
 	paths := make(goModulePathIndex, len(modules))
-	for _, module := range modules {
+	for repo, module := range modules {
 		if module != "" {
-			paths[module] = struct{}{}
+			paths[module] = append(paths[module], repo)
 		}
 	}
 	return paths
@@ -395,6 +506,81 @@ func (paths goModulePathIndex) longest(importPath string) string {
 
 func trackedGoImport(paths goModulePathIndex, importPath string) bool {
 	return paths.longest(importPath) != ""
+}
+
+// goForeignImport places a Go import in the tracked repositories other than the
+// importing one, by the module path of their go.mod.
+type goForeignImport struct {
+	importPath, callerRepo string
+	modules                map[string]string
+	paths                  goModulePathIndex
+	replaced               bool // the caller's go.mod takes the module from elsewhere
+}
+
+func newGoForeignImport(importPath, callerRepo string, modules map[string]string, paths goModulePathIndex, replacements map[string][]GoModuleReplacement) *goForeignImport {
+	_, replaced := goModuleReplacementFor(replacements, callerRepo, importPath)
+	return &goForeignImport{importPath: importPath, callerRepo: callerRepo, modules: modules, paths: paths, replaced: replaced}
+}
+
+// admits reports whether file, found by the name of its folder, can belong to
+// the imported package. In a repository with a known module path the folder has
+// to lie where the import places it. The major version is left out of that path:
+// next to example.org/lib/v2 in the root, a nested go.mod can declare
+// example.org/lib/api. A folder equal to the import is a link parked while its
+// repository was away, not a guess.
+func (i *goForeignImport) admits(file graph.FileNodeIdentity) bool {
+	if !goImportableFile(file.FilePath) {
+		return false
+	}
+	dir, module := filePathDir(file.FilePath), i.modules[file.RepoPrefix]
+	if module == "" || dir == i.importPath {
+		return true
+	}
+	base, _, _ := gomodule.SplitPathVersion(module)
+	rest, within := strings.CutPrefix(i.importPath, base)
+	return within && !i.replaced && dir == file.RepoPrefix+rest
+}
+
+// file returns the first file of the imported package. The repository is the one
+// a call into the package binds to (goModuleCandidate): the longest module path
+// that has the folder, a primary checkout before a dedicated worktree, and none
+// when two of them are equal.
+func (i *goForeignImport) file(dirs map[string][]graph.FileNodeIdentity, workspace string, lookup CrossWorkspaceDepLookup) (graph.FileNodeIdentity, bool) {
+	var none graph.FileNodeIdentity
+	if i.replaced {
+		return none, false
+	}
+	own := i.modules[i.callerRepo]
+	for module := i.paths.longest(i.importPath); module != "" && module != own; module = i.paths.longest(path.Dir(module)) {
+		var match graph.FileNodeIdentity
+		priority, ambiguous := -1, false
+		for _, repo := range i.paths[module] {
+			files := dirs[repo+strings.TrimPrefix(i.importPath, module)]
+			first := slices.IndexFunc(files, func(file graph.FileNodeIdentity) bool {
+				return file.RepoPrefix == repo && goImportableFile(file.FilePath)
+			})
+			if first < 0 || !crossWorkspaceEligible(lookup, workspace, fileCandidateWorkspaceID(files[first]), i.importPath) {
+				continue
+			}
+			rank := 0
+			if !strings.Contains(repo, "@") {
+				rank = 1
+			}
+			if rank > priority {
+				match, priority, ambiguous = files[first], rank, false
+			} else if rank == priority {
+				ambiguous = true
+			}
+		}
+		if priority >= 0 {
+			return match, !ambiguous
+		}
+	}
+	return none, false
+}
+
+func goImportableFile(filePath string) bool {
+	return strings.HasSuffix(filePath, ".go") && !strings.HasSuffix(filePath, "_test.go")
 }
 
 // TakeDeferredGoModuleEdges drains only imports the cold shadow left pending.

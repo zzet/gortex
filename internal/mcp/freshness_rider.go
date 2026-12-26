@@ -886,11 +886,7 @@ func freshnessTargets(name string, req mcp.CallToolRequest) (scope string, ids, 
 			return "relations", ids, nil
 		}
 	case "get_edit_plan", "explain_change_impact", "check_guards":
-		for _, id := range strings.Split(req.GetString("ids", ""), ",") {
-			if id = strings.TrimSpace(id); id != "" {
-				ids = append(ids, id)
-			}
-		}
+		ids = splitSymbolIDField(req.GetString("ids", ""))
 		if len(ids) > 0 {
 			return "relations", ids, nil
 		}

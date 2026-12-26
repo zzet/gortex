@@ -712,7 +712,7 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 	}
 	seen[lineKey] = true
 
-	enclosing := findEnclosingJavaContainerAny(def.Node, "class_declaration", "interface_declaration", "enum_declaration")
+	enclosing := findEnclosingJavaContainerAny(def.Node, "class_declaration", "interface_declaration", "enum_declaration", "record_declaration")
 
 	// Inside a class — emit as receiver-qualified method (the only
 	// container the legacy extractor's class-method query matched).
@@ -831,9 +831,6 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 		FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
 		Language: "java",
 	}
-	if enclosing == nil {
-		enclosing = findEnclosingJavaContainer(def.Node, "record_declaration")
-	}
 	// Interface, enum and record method nodes keep the flat `<file>::<name>` ID (the
 	// bench arm and existing graphs depend on it) but carry their declaring
 	// type as Meta["receiver"] so the resolver's exact-type method-call passes
@@ -864,9 +861,9 @@ func (e *JavaExtractor) emitConstructor(m parser.QueryResult, filePath, fileID s
 	}
 	seen[lineKey] = true
 
-	enclosing := findEnclosingJavaContainer(def.Node, "class_declaration")
+	enclosing := findEnclosingJavaContainerAny(def.Node, "class_declaration", "enum_declaration", "record_declaration")
 	if enclosing == nil {
-		// Legacy fallback path — constructor outside a class. The
+		// Legacy fallback path — constructor outside a type. The
 		// tree-sitter-java grammar makes this unreachable in valid
 		// source, but keep parity with the old extractor.
 		name := m.Captures["ctor.name"].Text
@@ -913,10 +910,13 @@ func (e *JavaExtractor) emitConstructor(m parser.QueryResult, filePath, fileID s
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: startLine1,
 	})
-	classID := filePath + "::" + className
-	result.Edges = append(result.Edges, &graph.Edge{
-		From: id, To: classID, Kind: graph.EdgeMemberOf, FilePath: filePath, Line: startLine1,
-	})
+	// A record has no type node yet, so there is nothing to be a member of.
+	if enclosing.Type() != "record_declaration" {
+		classID := filePath + "::" + className
+		result.Edges = append(result.Edges, &graph.Edge{
+			From: id, To: classID, Kind: graph.EdgeMemberOf, FilePath: filePath, Line: startLine1,
+		})
+	}
 	// Constructor params land in the same shape as method params:
 	// EdgeParamOf + EdgeTypedAs are how Spring's @Autowired CDI
 	// post-pass figures out which beans flow in.
@@ -925,7 +925,7 @@ func (e *JavaExtractor) emitConstructor(m parser.QueryResult, filePath, fileID s
 
 func (e *JavaExtractor) emitField(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
 	def := m.Captures["fvar.def"]
-	enclosing := findEnclosingJavaContainer(def.Node, "class_declaration")
+	enclosing := findEnclosingJavaContainerAny(def.Node, "class_declaration", "enum_declaration", "record_declaration")
 	if enclosing == nil {
 		return
 	}
@@ -973,10 +973,13 @@ func (e *JavaExtractor) emitField(m parser.QueryResult, filePath, fileID string,
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: fileID, To: id, Kind: graph.EdgeDefines, FilePath: filePath, Line: def.StartLine + 1,
 	})
-	classID := filePath + "::" + className
-	result.Edges = append(result.Edges, &graph.Edge{
-		From: id, To: classID, Kind: graph.EdgeMemberOf, FilePath: filePath, Line: def.StartLine + 1,
-	})
+	// A record has no type node yet, so there is nothing to be a member of.
+	if enclosing.Type() != "record_declaration" {
+		classID := filePath + "::" + className
+		result.Edges = append(result.Edges, &graph.Edge{
+			From: id, To: classID, Kind: graph.EdgeMemberOf, FilePath: filePath, Line: def.StartLine + 1,
+		})
+	}
 }
 
 // javaStaticFinalStringValue returns the literal of a Java

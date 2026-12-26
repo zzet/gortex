@@ -7,6 +7,6 @@ func newHierarchyTestServer(t *testing.T) *Server {
 	s := newMemoryTestServer(t)
 	// Mount an in-memory global store. newMemoryManager with empty
 	// args returns a no-disk manager — sufficient for tests.
-	s.globalMemories = newMemoryManager("", "")
+	s.globalMemories = newMemoryManager("", "", nil)
 	return s
 }

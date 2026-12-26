@@ -114,8 +114,9 @@ var rowCounterTriggers = func() map[string]string {
 	}
 	// The ownership rows are written with INSERT OR REPLACE, and SQLite fires
 	// no delete trigger for a replaced row: count only a row that is new. A
-	// conflict on the unique fts_rowid index replaces another node's row just
-	// as silently; only an exact check (CheckRowCounters) repairs that drift.
+	// conflict on the globally unique fts_rowid index removes another row (of
+	// any generation) just as silently; only an exact recount (CheckRowCounters
+	// with repair, or a new seed) corrects that drift.
 	out[symbolFTSCountsTable+"_insert"] = `CREATE TRIGGER ` + symbolFTSCountsTable + `_insert BEFORE INSERT ON symbol_fts_rowid ` +
 		`WHEN NOT EXISTS (SELECT 1 FROM symbol_fts_rowid WHERE view_gen = NEW.view_gen AND node_id = NEW.node_id) BEGIN ` + docs("NEW.view_gen", "1") + ` END`
 	out[symbolFTSCountsTable+"_delete"] = `CREATE TRIGGER ` + symbolFTSCountsTable + `_delete AFTER DELETE ON symbol_fts_rowid BEGIN ` + docs("OLD.view_gen", "-1") + ` END`
@@ -180,7 +181,7 @@ func nodeEdgeCountersSeeded(ctx context.Context, tx *sql.Tx) (bool, error) {
 		}
 	}
 	var n int
-	err = tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND name IN (`+
+	err = tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name IN ('nodes', 'edges') AND name IN (`+
 		strings.TrimSuffix(strings.Repeat("?,", len(names)), ",")+`)`, names...).Scan(&n)
 	return n == len(names), err
 }
@@ -445,7 +446,7 @@ func (s *Store) beginMaintenanceWriteLockedWithin(ctx context.Context, wait time
 }
 
 // errRowCountersBulkWindow defers the counters' install while a generation
-// bulk window is open; the next poll installs them again from scratch.
+// bulk window is open; the next poll installs and seeds them again.
 var errRowCountersBulkWindow = errors.New("row counters: a bulk window is open")
 
 // errRowCountersEditCycle defers the install while an edit cycle holds the

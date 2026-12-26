@@ -2655,6 +2655,10 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 	if bareJSTS {
 		bareMod, bareSym = splitImportSpecSymbol(importPath)
 	}
+	var goImport *goForeignImport
+	if strings.HasSuffix(e.FilePath, ".go") {
+		goImport = newGoForeignImport(importPath, callerRepo, cr.goModules, cr.goModulePaths, cr.goModuleReplacements)
+	}
 	var sameRepo graph.FileNodeIdentity
 	var sameRepoFound bool
 	var sameRepoAll, crossRepoAll []graph.FileNodeIdentity
@@ -2678,6 +2682,9 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 		// `*/bindings/go` directory sorts first. Collect every match so
 		// the workspace-aware pick below can prefer the importer's own
 		// workspace instead of the first one encountered.
+		if goImport != nil && !goImport.admits(file) {
+			return
+		}
 		if dirMatchesImport(filePathDir(file.FilePath), bareMod) {
 			crossRepoAll = append(crossRepoAll, file)
 		}
@@ -2718,6 +2725,12 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 		e.To = to
 		stats.Resolved++
 		return
+	}
+	if goImport != nil {
+		// See Resolver.resolveImport: the module path decides before the name.
+		if file, ok := goImport.file(cr.dirIndex, callerWS, cr.crossWorkspaceLookup); ok {
+			crossRepoAll = []graph.FileNodeIdentity{file}
+		}
 	}
 	// Cross-repo directory match: prefer a candidate in the caller's own
 	// workspace, then any the cross-workspace policy permits. Never bail
@@ -2929,6 +2942,11 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	ambiguousKindFunction := cr.ambiguousAcrossRepos(candidates, graph.KindFunction, callerWS, reachable)
 	for _, c := range candidates {
 		if ambiguousKindFunction || c.Kind != graph.KindFunction {
+			continue
+		}
+		// A standard library function the other repository calls is a node of
+		// that repository, but b.WriteString() is not its io.WriteString.
+		if graph.IsStdlibStub(c.ID) {
 			continue
 		}
 		if !reachable(c.RepoPrefix) {
