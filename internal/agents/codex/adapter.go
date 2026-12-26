@@ -238,7 +238,10 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	}
 	hooksChanged := false
 	action, err := agents.MergeTOML(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
-		changed := upsertCodexMCPServer(root, opts)
+		changed, err := upsertCodexMCPServer(root, opts)
+		if err != nil {
+			return false, err
+		}
 		if supported, detectedVersion := codexSupportsDirectToolNamespaces(); supported || codexHasDirectToolNamespaces(root) {
 			if upsertCodexDirectToolNamespaces(root) {
 				changed = true
@@ -344,9 +347,13 @@ func codexHasDirectToolNamespaces(root map[string]any) bool {
 // The command is pinned to an absolute path rather than the bare name, because
 // Codex launches this process itself and its PATH is not the PATH `gortex init`
 // ran under — see ResolveGortexLaunchBinary.
-func upsertCodexMCPServer(root map[string]any, opts agents.ApplyOpts) bool {
-	servers, ok := root["mcp_servers"].(map[string]any)
+func upsertCodexMCPServer(root map[string]any, opts agents.ApplyOpts) (bool, error) {
+	raw, existsRoot := root["mcp_servers"]
+	servers, ok := raw.(map[string]any)
 	if !ok {
+		if existsRoot && raw != nil {
+			return false, fmt.Errorf("mcp_servers is %T, not a table; refusing to overwrite", raw)
+		}
 		servers = make(map[string]any)
 	}
 	desired := map[string]any{
@@ -359,14 +366,14 @@ func upsertCodexMCPServer(root map[string]any, opts agents.ApplyOpts) bool {
 	if !exists || opts.Force {
 		servers["gortex"] = desired
 		root["mcp_servers"] = servers
-		return true
+		return true, nil
 	}
 	if !agents.IsGortexAuthoredMCPEntry(existing) {
-		return false
+		return false, nil
 	}
 	entry, ok := existing.(map[string]any)
 	if !ok {
-		return false
+		return false, nil
 	}
 	changed := migrateCodexFacadeToolApprovals(entry)
 	if pruneManagedCodexRequired(entry) {
@@ -389,7 +396,7 @@ func upsertCodexMCPServer(root map[string]any, opts agents.ApplyOpts) bool {
 		servers["gortex"] = entry
 		root["mcp_servers"] = servers
 	}
-	return changed
+	return changed, nil
 }
 
 func ensureCodexRuntimeDirForwarding(entry map[string]any) bool {

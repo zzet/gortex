@@ -34,28 +34,42 @@ func UpsertGeminiHooks(root map[string]any, agentFlag string, opts ApplyOpts) (c
 }
 
 // UpsertGeminiHooksChecked is UpsertGeminiHooks with an error when an existing
-// hooks value is not a JSON object. In that case the root is left unchanged.
+// hooks value is not a JSON object or either event value is not a JSON list.
+// In that case the root is left unchanged.
 func UpsertGeminiHooksChecked(root map[string]any, agentFlag string, opts ApplyOpts) (bool, error) {
 	raw, exists := root["hooks"]
 	if exists && raw != nil {
 		if _, ok := raw.(map[string]any); !ok {
-			return false, fmt.Errorf("hooks is not a JSON object; the file was left unchanged")
+			return false, fmt.Errorf("hooks is %T, not a JSON object; the file was left unchanged", raw)
 		}
 	}
 	hooks, _ := raw.(map[string]any)
 	if hooks == nil {
 		hooks = map[string]any{}
 	}
+	// Validate both event settings before mutating so a wrong type in the
+	// second event cannot leave the first one half-applied in memory.
+	for _, event := range []string{"SessionStart", "AfterTool"} {
+		if rawEv, evExists := hooks[event]; evExists && rawEv != nil {
+			if _, ok := rawEv.([]any); !ok {
+				return false, fmt.Errorf("hooks.%s is %T, not a list; refusing to overwrite", event, rawEv)
+			}
+		}
+	}
 	changed := false
 	cmd := "gortex hook --agent " + agentFlag
 
 	// SessionStart: full session orientation (no tool matcher).
-	if upsertHookEvent(hooks, "SessionStart", "", cmd, "Gortex session orientation", opts) {
+	if changedStart, err := upsertHookEvent(hooks, "SessionStart", "", cmd, "Gortex session orientation", opts); err != nil {
+		return false, err
+	} else if changedStart {
 		changed = true
 	}
 	// AfterTool: a concise stale-index hint after the tools where the
 	// index can drift (shell, search, glob).
-	if upsertHookEvent(hooks, "AfterTool", "run_shell_command|search_file_content|glob", cmd, "Gortex graph context + stale-index hint", opts) {
+	if changedTool, err := upsertHookEvent(hooks, "AfterTool", "run_shell_command|search_file_content|glob", cmd, "Gortex graph context + stale-index hint", opts); err != nil {
+		return false, err
+	} else if changedTool {
 		changed = true
 	}
 
@@ -69,12 +83,16 @@ func UpsertGeminiHooksChecked(root map[string]any, agentFlag string, opts ApplyO
 // preserving existing user entries. When a gortex entry is already
 // present it is a no-op (idempotent) unless opts.Force, which replaces
 // it. Returns true when the array was modified.
-func upsertHookEvent(hooks map[string]any, event, matcher, cmd, desc string, opts ApplyOpts) bool {
-	arr, _ := hooks[event].([]any)
+func upsertHookEvent(hooks map[string]any, event, matcher, cmd, desc string, opts ApplyOpts) (bool, error) {
+	raw, exists := hooks[event]
+	arr, ok := raw.([]any)
+	if exists && raw != nil && !ok {
+		return false, fmt.Errorf("hooks.%s is %T, not a list; refusing to overwrite", event, raw)
+	}
 
 	hasGortex := slices.ContainsFunc(arr, hookGroupIsGortex)
 	if hasGortex && !opts.Force {
-		return false
+		return false, nil
 	}
 	if hasGortex && opts.Force {
 		// Drop existing gortex groups; keep the user's.
@@ -99,7 +117,7 @@ func upsertHookEvent(hooks map[string]any, event, matcher, cmd, desc string, opt
 		group["matcher"] = matcher
 	}
 	hooks[event] = append(arr, group)
-	return true
+	return true, nil
 }
 
 // hookGroupIsGortex reports whether a hook group was installed by

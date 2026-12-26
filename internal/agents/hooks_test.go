@@ -1,6 +1,9 @@
 package agents
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // gortexGroupCount counts the gortex-authored hook groups under one
 // event in a settings root.
@@ -18,8 +21,8 @@ func gortexGroupCount(root map[string]any, event string) int {
 
 func TestUpsertGeminiHooks_InstallsSessionStartAndAfterTool(t *testing.T) {
 	root := map[string]any{}
-	if !UpsertGeminiHooks(root, "gemini", ApplyOpts{}) {
-		t.Fatal("expected the first install to report a change")
+	if changed, err := UpsertGeminiHooksChecked(root, "gemini", ApplyOpts{}); err != nil || !changed {
+		t.Fatalf("expected the first install to report a change: changed=%v err=%v", changed, err)
 	}
 	hooks, ok := root["hooks"].(map[string]any)
 	if !ok {
@@ -50,9 +53,11 @@ func TestUpsertGeminiHooks_InstallsSessionStartAndAfterTool(t *testing.T) {
 
 func TestUpsertGeminiHooks_Idempotent(t *testing.T) {
 	root := map[string]any{}
-	UpsertGeminiHooks(root, "gemini", ApplyOpts{})
-	if UpsertGeminiHooks(root, "gemini", ApplyOpts{}) {
-		t.Error("a second install without Force should be a no-op")
+	if _, err := UpsertGeminiHooksChecked(root, "gemini", ApplyOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := UpsertGeminiHooksChecked(root, "gemini", ApplyOpts{}); err != nil || changed {
+		t.Errorf("a second install without Force should be a no-op: changed=%v err=%v", changed, err)
 	}
 	if got := gortexGroupCount(root, "SessionStart"); got != 1 {
 		t.Errorf("SessionStart gortex groups=%d want 1 (no duplicate)", got)
@@ -67,7 +72,9 @@ func TestUpsertGeminiHooks_PreservesExistingUserHooks(t *testing.T) {
 			},
 		},
 	}
-	UpsertGeminiHooks(root, "gemini", ApplyOpts{})
+	if _, err := UpsertGeminiHooksChecked(root, "gemini", ApplyOpts{}); err != nil {
+		t.Fatal(err)
+	}
 	arr := root["hooks"].(map[string]any)["AfterTool"].([]any)
 	if len(arr) != 2 {
 		t.Fatalf("expected the user's hook to be preserved alongside gortex's, got %d groups", len(arr))
@@ -81,14 +88,16 @@ func TestUpsertGeminiHooks_PreservesExistingUserHooks(t *testing.T) {
 
 func TestUpsertGeminiHooks_ForceReplacesGortexOnly(t *testing.T) {
 	root := map[string]any{}
-	UpsertGeminiHooks(root, "gemini", ApplyOpts{})
+	if _, err := UpsertGeminiHooksChecked(root, "gemini", ApplyOpts{}); err != nil {
+		t.Fatal(err)
+	}
 	// Add a user hook to AfterTool, then force-reinstall.
 	hooks := root["hooks"].(map[string]any)
 	hooks["AfterTool"] = append(hooks["AfterTool"].([]any),
 		map[string]any{"hooks": []any{map[string]any{"type": "command", "command": "user-linter", "name": "user"}}})
 
-	if !UpsertGeminiHooks(root, "gemini", ApplyOpts{Force: true}) {
-		t.Fatal("Force reinstall should report a change")
+	if changed, err := UpsertGeminiHooksChecked(root, "gemini", ApplyOpts{Force: true}); err != nil || !changed {
+		t.Fatalf("Force reinstall should report a change: changed=%v err=%v", changed, err)
 	}
 	if got := gortexGroupCount(root, "AfterTool"); got != 1 {
 		t.Errorf("Force should leave exactly one gortex group, got %d", got)
@@ -118,5 +127,27 @@ func TestUpsertGeminiHooksLeavesUnexpectedContainer(t *testing.T) {
 	}
 	if _, ok := root["hooks"].([]any); !ok {
 		t.Fatalf("hooks was replaced: %#v", root["hooks"])
+	}
+}
+
+func TestUpsertGeminiHooksRejectsWrongType(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		root map[string]any
+		want string
+	}{
+		{name: "hooks not object", root: map[string]any{"hooks": []any{"mine"}}, want: "hooks"},
+		{name: "SessionStart not list", root: map[string]any{"hooks": map[string]any{"SessionStart": "mine"}}, want: "hooks.SessionStart"},
+		{name: "AfterTool not list", root: map[string]any{"hooks": map[string]any{"AfterTool": map[string]any{"bad": true}}}, want: "hooks.AfterTool"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed, err := UpsertGeminiHooksChecked(tc.root, "gemini", ApplyOpts{})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error naming %s, got changed=%v err=%v", tc.want, changed, err)
+			}
+			if changed {
+				t.Fatal("wrong-type setting must report no change")
+			}
+		})
 	}
 }

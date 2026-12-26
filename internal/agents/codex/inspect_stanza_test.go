@@ -52,8 +52,8 @@ func TestInspectCodexMCPStanzaStatus(t *testing.T) {
 	installed := func(t *testing.T) map[string]any {
 		t.Helper()
 		root := map[string]any{}
-		if !upsertCodexMCPServer(root, agents.ApplyOpts{}) {
-			t.Fatal("installer wrote nothing into an empty config")
+		if changed, err := upsertCodexMCPServer(root, agents.ApplyOpts{}); err != nil || !changed {
+			t.Fatalf("installer wrote nothing into an empty config: changed=%v err=%v", changed, err)
 		}
 		return root
 	}

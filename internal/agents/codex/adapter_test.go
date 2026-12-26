@@ -263,8 +263,8 @@ func TestCodexMCPServerPreservesLongerStartupTimeout(t *testing.T) {
 			},
 		},
 	}
-	if upsertCodexMCPServer(root, agents.ApplyOpts{}) {
-		t.Fatal("a longer startup timeout and an explicit runtime directory source should already satisfy the defaults")
+	if changed, err := upsertCodexMCPServer(root, agents.ApplyOpts{}); err != nil || changed {
+		t.Fatalf("a longer startup timeout and an explicit runtime directory source should already satisfy the defaults: changed=%v err=%v", changed, err)
 	}
 	server := root["mcp_servers"].(map[string]any)["gortex"].(map[string]any)
 	if server["startup_timeout_sec"] != int64(180) {
@@ -1521,5 +1521,24 @@ func TestCodexPruneManagedIndexWorkers(t *testing.T) {
 				t.Fatalf("entry = %#v, want %#v", tc.entry, tc.want)
 			}
 		})
+	}
+}
+
+func TestCodexLeavesWrongTypeMCPServersUntouched(t *testing.T) {
+	env := codexGlobalEnv(t)
+	env.InstallHooks = false
+	path := codexConfigPath(env)
+	original := "mcp_servers = [\"mine\"]\nother = \"x\"\n"
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "mcp_servers") {
+		t.Fatalf("want error naming file and mcp_servers, got %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != original {
+		t.Fatalf("file changed after refusal: %q (err=%v)", got, err)
+	}
+	if _, err := os.Stat(path + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("refusal must not create a backup: %v", err)
 	}
 }

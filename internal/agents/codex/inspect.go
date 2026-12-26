@@ -200,7 +200,7 @@ func mcpStanzaStatus(root map[string]any) string {
 		return MCPStanzaStaleCommandMissing
 	}
 	probe := map[string]any{"mcp_servers": map[string]any{"gortex": cloneTOMLValue(entry)}}
-	if upsertCodexMCPServer(probe, agents.ApplyOpts{}) {
+	if changed, err := upsertCodexMCPServer(probe, agents.ApplyOpts{}); err != nil || changed {
 		return MCPStanzaStale
 	}
 	return MCPStanzaCurrent
