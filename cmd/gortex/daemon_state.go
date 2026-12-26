@@ -40,6 +40,8 @@ type daemonState struct {
 	indexer       *indexer.Indexer
 	multiIndexer  *indexer.MultiIndexer
 	configManager *config.ConfigManager
+	orphanPurge   atomic.Pointer[daemon.OrphanPurgeStatus]
+	orphanTask    *daemonWarmup
 	// contractAnalysis is the daemon config's contract_analysis block, read
 	// from the same file as its views block.
 	contractAnalysis config.ContractAnalysisConfig
@@ -783,74 +785,6 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 	// announcement still held.
 	state.multiIndexer.ExpectRepos(configuredRepos)
 	repos := resolveLoadableRepos(ctx, state, configuredRepos, protected)
-
-	// Purge orphaned repo prefixes BEFORE the warmup loop re-registers the
-	// tracked repos, while the store still reflects the prior run's state. A
-	// repo removed from config (or untracked before the sidecar-aware purge
-	// existed) can leave its nodes+edges AND its fifteen repo_prefix-keyed
-	// sidecar tables (file_mtimes, *_enrichment, symbol_fts, content_fts, ...)
-	// behind — a long-lived store then carries thousands of rows for a repo
-	// gone long ago. Key the tracked repos through the same EffectiveRepoPrefix
-	// the warm mtime lookup + LSP-helper registry use (so the comparison
-	// matches what the indexer actually wrote), ask the store for any DISTINCT
-	// prefix outside that set, and PurgeRepo each. '' is never an orphan
-	// (shared global externals / solo data). Capability-probed, so only the
-	// sidecar-bearing on-disk store participates; the in-memory store skips it.
-	finishOrphans := startWarmupStep(logger, "orphan_maintenance")
-	orphanSupported := false
-	orphanCount, purgedCount, purgeFailures := 0, 0, 0
-	if orphaner, ok := state.graph.(interface {
-		OrphanRepoPrefixes(known []string) []string
-	}); ok {
-		if purger, ok := state.graph.(interface{ PurgeRepo(string) error }); ok {
-			orphanSupported = true
-			finishScan := startWarmupStep(logger, "orphan_prefix_scan", zap.Int("repos", len(repos)))
-			// A rejected collision still names a configured prefix, not an orphan.
-			known := warmupKnownPrefixes(state.configManager, state.multiIndexer, state.configManager.Global().ReposSnapshot(), repos)
-			for prefix := range protected {
-				known = append(known, prefix)
-			}
-			for prefix := range pendingCleanup {
-				known = append(known, prefix)
-			}
-			orphans := orphaner.OrphanRepoPrefixes(known)
-			orphanCount = len(orphans)
-			finishScan(zap.Int("orphans", orphanCount))
-			for _, prefix := range orphans {
-				if ctx.Err() != nil {
-					return nil, timings
-				}
-				finishPurge := startWarmupStep(logger, "orphan_prefix_purge", zap.String("repo", prefix))
-				purge := purger.PurgeRepo
-				if scoped, ok := state.graph.(interface {
-					PurgeRepoContext(context.Context, string) error
-				}); ok {
-					purge = func(prefix string) error { return scoped.PurgeRepoContext(ctx, prefix) }
-				}
-				if err := purge(prefix); err != nil {
-					purgeFailures++
-					finishPurge(zap.String("outcome", "error"), zap.Error(err))
-					logger.Warn("daemon: purging orphaned repo prefix failed",
-						zap.String("prefix", prefix), zap.Error(err))
-					continue
-				}
-				purgedCount++
-				finishPurge(zap.String("outcome", "purged"))
-				logger.Info("daemon: purged orphaned repo prefix (no tracked repo in config keys under it)",
-					zap.String("prefix", prefix))
-			}
-		}
-	}
-
-	finishOrphans(zap.Bool("supported", orphanSupported), zap.Int("orphans", orphanCount),
-		zap.Int("purged", purgedCount), zap.Int("failed", purgeFailures))
-	if ctx.Err() != nil {
-		return nil, timings
-	}
-
-	// Re-index and resolver writes can reuse pages freed by the purge. Boot
-	// compaction measures again only after enrichment and the warmup producer
-	// have finished; a VACUUM must never delay this startup path.
 
 	// Register a per-repo resolver-time LSP helper for every
 	// tracked repo BEFORE the parallel warmup loop fires. The
@@ -1768,6 +1702,18 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		"watched_repos":    live,
 		"configured_repos": configured,
 	})
+	// At this point ready was published and watchers are available. The
+	// owned purge task must not extend the normal warmup finalization.
+	if resolveOK && ctx.Err() == nil {
+		run := func(ctx context.Context) {
+			state.purgeStartupOrphans(ctx, logger, repos, protected, pendingCleanup)
+		}
+		if state.orphanTask != nil {
+			state.orphanTask.start(run)
+		} else {
+			run(ctx)
+		}
+	}
 	return mw, timings
 }
 

@@ -149,10 +149,14 @@ func (s *Store) repoWorkDelete(prefix string, kind graph.RepoWorkKind) {
 // repoWorkDeletePrefix drops every mirrored row of one repository, after a
 // purge or rekey committed the matching DELETE.
 func (s *Store) repoWorkDeletePrefix(prefix string) {
+	s.repoWorkDeletePrefixExcept(prefix, "")
+}
+
+func (s *Store) repoWorkDeletePrefixExcept(prefix string, keep graph.RepoWorkKind) {
 	s.repoWorkMu.Lock()
 	defer s.repoWorkMu.Unlock()
 	for key := range s.repoWork {
-		if key.prefix == prefix {
+		if key.prefix == prefix && key.kind != keep {
 			delete(s.repoWork, key)
 		}
 	}

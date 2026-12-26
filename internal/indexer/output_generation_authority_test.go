@@ -112,6 +112,7 @@ type mutationDoor struct {
 	door    string
 	line    int
 	entries []string
+	call    *ast.CallExpr
 }
 
 func (d mutationDoor) String() string {
@@ -196,6 +197,7 @@ func scanMutationDoorsIn(t *testing.T, dir string) []mutationDoor {
 					door:    callee,
 					line:    fset.Position(call.Pos()).Line,
 					entries: entries,
+					call:    call,
 				})
 				return true
 			})
@@ -276,6 +278,36 @@ func TestPlumbingExemptionCatchesAnAddedDoor(t *testing.T) {
 // declare itself — a new watcher trigger, a new lane acquisition, a second arm
 // added beside an existing named one — fails here rather than silently becoming
 // the one mutation path with no named owner.
+// The startup waiter restores the configured catalog before the later
+// TrackRepoCtx enters the ordinary output-authority door. Pin the calls under
+// its exact lane, including recordCheckout's seeding-only mode, so an indexing
+// call added inside the callback cannot inherit the catalog classification.
+func checkStartupOrphanWaiterCatalogDoor(t *testing.T, door mutationDoor) {
+	t.Helper()
+	var names []string
+	for _, arg := range door.call.Args {
+		ast.Inspect(arg, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			name := mutationDoorCallee(call.Fun)
+			if name == "recordCheckout" {
+				if len(call.Args) != 5 || mutationDoorCallee(call.Args[4]) != "true" {
+					t.Errorf("%s must record the checkout in seeding mode", door)
+				}
+			}
+			names = append(names, name)
+			return true
+		})
+	}
+	sort.Strings(names)
+	const expected = "CanonicalPath CanonicalPath CompareAndDelete Err Global Load ReposSnapshot ResolveConfiguredRepos SamePathIdentity observePrefixOwnership recordCheckout repairLegacyConfiguredBinding"
+	if got := strings.Join(names, " "); len(door.entries) != 0 || got != expected {
+		t.Errorf("%s changed its catalog callback; review source authority: got %q, want %q", door, got, expected)
+	}
+}
+
 func TestEveryProductionMutationEntryPointIsRegistered(t *testing.T) {
 	declared := map[string]bool{}
 	for name := range outputMutationEntryKinds {
@@ -291,12 +323,17 @@ func TestEveryProductionMutationEntryPointIsRegistered(t *testing.T) {
 		t.Error(mismatch)
 	}
 
-	checked := 0
+	checked, startupWaiterDoors := 0, 0
 	for _, door := range doors {
 		if door.file == authorityPlumbingFile {
 			if _, exempt := authorityPlumbingDoorCount[door.fn]; exempt {
 				continue
 			}
+		}
+		if door.file == "startup_orphan_waiter.go" && door.fn == "PrepareStartupOrphanWaiter" && door.door == "runExclusive" {
+			startupWaiterDoors++
+			checkStartupOrphanWaiterCatalogDoor(t, door)
+			continue
 		}
 		checked++
 		if len(door.entries) == 0 {
@@ -314,6 +351,9 @@ func TestEveryProductionMutationEntryPointIsRegistered(t *testing.T) {
 			}
 		}
 	}
+	if startupWaiterDoors != 1 {
+		t.Errorf("startup orphan waiter has %d catalog doors, want one", startupWaiterDoors)
+	}
 	if checked < 15 {
 		t.Fatalf("only %d mutation doors were scanned; the door catalogue no longer matches reality", checked)
 	}
@@ -329,6 +369,7 @@ func TestEveryProductionMutationEntryPointIsRegistered(t *testing.T) {
 		{file: "multi.go", fn: "incrementalDiscoverRepo", door: "runExclusiveFor", entries: []string{"OutputEntryIncrementalDiscoverRepo"}},
 		{file: "repository_topology_batch.go", fn: "coordinateRepositoryTopologyMutation", door: "runExclusiveLaneOnlyFor", entries: []string{"OutputEntryRepositoryTopology"}},
 		{file: "repository_topology_batch.go", fn: "coordinateRepositoryTopologyMutation", door: "coordinateRepositoryMutation", entries: []string{"OutputEntryRepositoryTopology"}},
+		{file: "startup_orphan_purge.go", fn: "PurgeUnownedStartupPrefix", door: "runExclusive", entries: []string{"OutputEntryStartupOrphanPurge"}},
 		{file: authorityPlumbingFile, fn: "bindMutationLaneAuthority", door: "withOutputGenerationSource", entries: []string{"OutputEntryRepositoryReconcileLane"}},
 		{file: authorityPlumbingFile, fn: "repositoryMutationCoordinator", door: "withRepositoryOutputGenerationSource", entries: []string{"OutputEntryRepositoryReconcileLane"}},
 		// The stuck-input repair takes its lane with TryRepositoryMutationLanes
@@ -451,6 +492,7 @@ func outputMutationEntryValue(identifier string) (string, bool) {
 		"OutputEntryReresolveFileScoped":     OutputEntryReresolveFileScoped,
 		"OutputEntryDeferredPasses":          OutputEntryDeferredPasses,
 		"OutputEntryRepositoryTopology":      OutputEntryRepositoryTopology,
+		"OutputEntryStartupOrphanPurge":      OutputEntryStartupOrphanPurge,
 		"OutputEntryIndexRepo":               OutputEntryIndexRepo,
 		"OutputEntryIncrementalDiscoverRepo": OutputEntryIncrementalDiscoverRepo,
 		"OutputEntryGitWatcherFinalize":      OutputEntryGitWatcherFinalize,

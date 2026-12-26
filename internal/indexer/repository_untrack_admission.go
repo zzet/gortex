@@ -55,7 +55,7 @@ func (mi *MultiIndexer) fenceLegacyRepositoryUntrack(prefix string) error {
 			continue
 		}
 		c.mu.Lock()
-		if c.bareOwner != nil || c.untrackAdmission != nil {
+		if mi.startupOrphanOwnsPrefixLocked(prefix) || c.bareOwner != nil || c.untrackAdmission != nil {
 			c.mu.Unlock()
 			mi.repositoryMutationMu.Unlock()
 			return errRepositoryUntrackInProgress
@@ -113,7 +113,7 @@ func (mi *MultiIndexer) beginRepositoryUntrackAdmission(expected prefixOwnerWitn
 		mi.repositoryMutations[expected.prefix] != c {
 		return nil, errPrefixOwnerChanged
 	}
-	if c.closed || c.bareOwner != nil || c.cleanupReservation != nil || c.untrackAdmission != nil || mi.pendingRepositoryUntracks[expected.prefix] != nil {
+	if mi.startupOrphanOwnsPrefixLocked(expected.prefix) || c.closed || c.bareOwner != nil || c.cleanupReservation != nil || c.untrackAdmission != nil || mi.pendingRepositoryUntracks[expected.prefix] != nil {
 		return nil, fmt.Errorf("%w for %s", errRepositoryUntrackInProgress, expected.prefix)
 	}
 	a := &repositoryUntrackAdmission{

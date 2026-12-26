@@ -409,6 +409,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		buildGate:     viewBuilds,
 		logger:        logger,
 		health:        newHealthMonitor(cmd.Context(), state.graph, state.multiIndexer, logger),
+		orphanPurge:   state.orphanPurge.Load,
 	}
 	if state.mcpServer != nil {
 		srv := state.mcpServer
@@ -441,6 +442,8 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	defer catchupTask.cancel()
 	unavailableRepoRetryTask := newDaemonWarmup(cmd.Context())
 	defer unavailableRepoRetryTask.cancel()
+	state.orphanTask = newDaemonWarmup(cmd.Context())
+	defer state.orphanTask.cancel()
 	// compactionGate orders the boot compaction before the incremental
 	// reclamation the retirement worker runs after each retirement burst.
 	compactionGate := &daemonCompactionGate{}
@@ -502,6 +505,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		compactionTask.cancel()
 		catchupTask.cancel()
 		unavailableRepoRetryTask.cancel()
+		state.orphanTask.cancel()
 		contractAnalysis.Cancel()
 		state.shared.BeginSemanticClose()
 		state.shared.BeginBackgroundClose()
@@ -522,6 +526,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 		// already canceled, and a warmup still running cannot start it.
 		joinDaemonTask(catchupTask, "warmup_catchup_retry", logger)
 		joinDaemonTask(unavailableRepoRetryTask, "unavailable_repo_retry", logger)
+		joinDaemonTask(state.orphanTask, "startup_orphan_purge", logger)
 		stopDaemonWarmup(warmupTask, controller, logger)
 		joinDaemonCompaction(compactionTask, logger)
 		if stopJanitor != nil {
@@ -967,6 +972,7 @@ func runDaemonStart(cmd *cobra.Command, _ []string) error {
 	defer compactionTask.cancel()
 	defer catchupTask.cancel()
 	defer unavailableRepoRetryTask.cancel()
+	defer state.orphanTask.cancel()
 	<-serveDone
 	// Record a real error before deferred cleanup can complete both receipts.
 	// The watchdog must preserve normal error exit codes if an outer finalizer
@@ -1989,6 +1995,10 @@ func renderDaemonStatusTo(w io.Writer, st daemon.StatusResponse, format string) 
 	renderDaemonHealth(w, st)
 	renderDaemonWorkspaces(w, st)
 	renderDaemonRepos(w, st)
+	if purge := st.OrphanPurge; purge != nil {
+		fmt.Fprintf(w, "Startup orphan purge %s: %s (%d edges, %d nodes removed in chunks)\n",
+			purge.Prefix, purge.Phase, purge.EdgesRemoved, purge.NodesRemoved)
+	}
 	renderDaemonViews(w, st)
 	renderDaemonStorage(w, st)
 	renderDaemonBuildLane(w, st)

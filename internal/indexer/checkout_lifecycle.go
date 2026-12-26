@@ -190,7 +190,8 @@ type CheckoutLifecycle struct {
 	// Non-Git observations have no catalog intent to distinguish them from
 	// removed config entries. Keep their live root until explicit registration
 	// supersedes the observation or teardown removes it.
-	implicitRoots sync.Map // prefix -> registered root (non-catalog observations)
+	implicitRoots        sync.Map // prefix -> registered root (non-catalog observations)
+	startupOrphanWaiters sync.Map // absolute root -> exact configured prefix skipped by Seed
 
 	// Owner registration and closure share this lock; serving acquisition is
 	// registry-only and always precedes the reader's catalog snapshot.
@@ -4886,8 +4887,12 @@ func (l *CheckoutLifecycle) Seed(ctx context.Context) error {
 			if prefix == "" || pending[prefix] {
 				continue
 			}
+			if l.mi.startupOrphanPending(prefix) {
+				l.startupOrphanWaiters.Store(absRepoRoot(abs), prefix)
+				continue
+			}
 			if l.RepositoryAdmissionClosed(prefix) {
-				continue // Durable cleanup owns this stale configuration entry.
+				continue // Durable repository cleanup owns this startup prefix.
 			}
 			if err := l.repairLegacyConfiguredBinding(ctx, entry); err != nil {
 				seedErr := fmt.Errorf("repair configured owner %s: %w", abs, err)
