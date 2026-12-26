@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -398,12 +399,20 @@ func (p *capabilityPrior) hierarchyNow(g graph.Store) []*graph.Edge {
 // the second eviction deleted. What p holds for a node the mutations changed
 // is not reused: every reader compares it with the node as it is now.
 //
-// It is nil when the two do not cover the same files.
+// When the two do not cover the same files, only their function values are
+// kept, and it covers no file. Which of several functions of one name a value
+// is linked to can depend on the order of the stored rows, so a new choice
+// after the save could be another one.
 func (p *capabilityPrior) followedBy(next *capabilityPrior) *capabilityPrior {
-	if p == nil || next == nil || !sameStringSet(p.files, next.files) {
+	if p == nil || next == nil {
 		return nil
 	}
+	fnValue := p.fnValue.FollowedBy(next.fnValue)
+	if !sameStringSet(p.files, next.files) {
+		return &capabilityPrior{fnValue: fnValue}
+	}
 	merged := *p
+	merged.fnValue = fnValue
 	merged.restoration = make(map[string]map[string]struct{}, len(p.restoration)+len(next.restoration))
 	for _, restoration := range []map[string]map[string]struct{}{p.restoration, next.restoration} {
 		for id, targets := range restoration {
@@ -431,6 +440,22 @@ func (p *capabilityPrior) covers(files []string) bool {
 		}
 	}
 	return true
+}
+
+// fnValues is the state of the function values before the mutations of plan, or
+// nil if it isn't known for a file that they re-parsed or deleted. The other
+// files of the plan declare what they did.
+func (p *capabilityPrior) fnValues(g graph.Store, plan DerivedInvalidationPlan) *resolver.FnValuePrior {
+	if p == nil || !p.fnValue.Covers(plan.structuralFiles) {
+		return nil
+	}
+	if others := filesExcept(plan.Files, plan.structuralFiles); len(others) > 0 {
+		nodes := g.GetFileNodesByPaths(others)
+		if slices.ContainsFunc(others, func(f string) bool { return len(nodes[f]) == 0 }) {
+			return nil
+		}
+	}
+	return p.fnValue
 }
 
 func (idx *Indexer) resetCapabilityPrior() {
