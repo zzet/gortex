@@ -4054,6 +4054,11 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	// for the whole duration.
 	pendingStarted := time.Now()
 	frontier := r.collectIncrementalFileFrontier([]string{filePath})
+	r.parkOverriddenCalls(&frontier, stats)
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked([]string{filePath})
+		return stats
+	}
 	r.incomingCarried, r.incomingRepos, r.incomingFiles = frontier.carry, frontier.reposOf(), frontier.paths
 	defer func() { r.incomingCarried, r.incomingRepos, r.incomingFiles = nil, nil, nil }()
 	pending := frontier.pending
@@ -4539,6 +4544,12 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 
 	finish = r.startIncrementalPhase(logger, "pending_collect")
 	frontier = r.collectIncrementalFileFrontier(filePaths)
+	r.parkOverriddenCalls(&frontier, stats)
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked(frontier.paths)
+		outcome = "write_refused"
+		return stats
+	}
 	stats.ownFiles = make(map[string]struct{}, len(frontier.paths))
 	for _, path := range frontier.paths {
 		stats.ownFiles[path] = struct{}{}
