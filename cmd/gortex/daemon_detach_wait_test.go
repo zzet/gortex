@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -137,6 +139,40 @@ func TestDetachedStartFallsBackToTheSocket(t *testing.T) {
 	asked, result := detachWait(t, detachedDaemonWait{pid: pid + 1, exited: make(chan error)})
 	if err := detachResult(t, asked, result); err != nil {
 		t.Fatalf("a child without a record: %v", err)
+	}
+}
+
+func TestDetachedStartFallsBackToTheSocketWithoutAStateFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "daemon.state.json")
+	t.Setenv("GORTEX_DAEMON_STATEFILE", path)
+	asked, result := detachWait(t, detachedDaemonWait{pid: os.Getpid(), exited: make(chan error)})
+	if err := detachResult(t, asked, result); err != nil {
+		t.Fatalf("a child that wrote no state file: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the state file: %v, want none", err)
+	}
+}
+
+// A read can fail for a moment while the child replaces the file. That is no
+// sign of a missing record, but a file that stays unreadable must not turn a
+// running daemon into a failed start.
+func TestDetachedStartReadsAnUnreadableStateFileAgain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "daemon.state.json")
+	t.Setenv("GORTEX_DAEMON_STATEFILE", path)
+	if err := os.Mkdir(path, 0o700); err != nil { // reading a directory fails everywhere
+		t.Fatal(err)
+	}
+	asked, result := detachWait(t, detachedDaemonWait{pid: os.Getpid(), exited: make(chan error)})
+	select {
+	case <-asked:
+	case err := <-result:
+		t.Fatalf("one failed read ended the wait: %v", err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("the wait never read the file again")
+	}
+	if err := detachResult(t, asked, result); err != nil {
+		t.Fatalf("a state file that stays unreadable: %v", err)
 	}
 }
 

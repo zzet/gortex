@@ -418,14 +418,18 @@ func boundedStartupError(err error) string {
 	if err == nil {
 		return ""
 	}
-	// A refused store upgrade is the one failure the user has to act on
-	// before a restart can succeed, so it is recorded with its numbers. It is
-	// rendered from the typed fields only, never from the wrapped chain; the
-	// path is this daemon's own resolved store, the same value BackendPath
-	// records once it serves.
+	// A refused store is the one failure the user has to act on before a
+	// restart can succeed, so it is recorded with its numbers. It is rendered
+	// from the typed fields only, never from the wrapped chain; the path is
+	// this daemon's own resolved store, the same value BackendPath records once
+	// it serves.
 	var short *store_sqlite.InsufficientUpgradeSpaceError
 	if errors.As(err, &short) {
 		return short.Error() + " (--backend-path starts the daemon on another volume)"
+	}
+	var newer *store_sqlite.SchemaTooNewError
+	if errors.As(err, &newer) {
+		return newer.Error()
 	}
 	var conversion *store_sqlite.GraphConversionError
 	if errors.As(err, &conversion) {

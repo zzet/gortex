@@ -1325,19 +1325,29 @@ type detachedDaemonWait struct {
 func waitForDetachedDaemon(w detachedDaemonWait) error {
 	const startupInactivityTimeout = 60 * time.Second
 	const startupProgressFreshness = 10 * time.Second
+	const maxFailedReads = 20 // about a second
 	deadline := time.Now().Add(startupInactivityTimeout)
-	recorded := false
+	recorded, failedReads := false, 0
 	for time.Now().Before(deadline) {
-		if w.running() {
-			st, ok := daemon.ReadRuntimeStateOf(w.pid)
-			recorded = recorded || ok
-			// The child writes its first record before it listens. Without one
-			// it could not write the file, and the socket is all there is.
-			if w.socketOnly || !recorded || daemonStoreAdmitted(st) {
+		// The child writes its first record before it listens, so the file has
+		// to be read after the socket was asked.
+		running := w.running()
+		st, stateOK, readErr := daemon.LoadRuntimeStateOf(w.pid)
+		recorded = recorded || stateOK
+		if readErr != nil {
+			failedReads++
+		} else {
+			failedReads = 0
+		}
+		if running {
+			// Without a record the child could not write the file, and the
+			// socket is all there is. A failed read does not show that yet: on
+			// Windows it can meet the child replacing the file.
+			noRecord := !recorded && (readErr == nil || failedReads >= maxFailedReads)
+			if w.socketOnly || noRecord || daemonStoreAdmitted(st) {
 				return nil
 			}
 		}
-		st, stateOK := daemon.ReadRuntimeState()
 		if phase, active := daemonStartupProgress(st, stateOK, w.pid, time.Now(), startupProgressFreshness); active {
 			deadline = time.Now().Add(startupInactivityTimeout)
 			w.progress(phase)
