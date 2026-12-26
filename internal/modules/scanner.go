@@ -421,7 +421,8 @@ func parseYarnHeaderNames(header string) []string {
 
 // ParsePnpmLock walks a pnpm v6+ lockfile (real YAML, top-level
 // `packages` map keyed by `/<name>@<version>` paths, without the
-// slash since v9). Each entry resolves to one Spec with the canonical name+version.
+// slash since v9). Each registry entry resolves to one Spec with the
+// canonical name+version. Local, git and tarball sources are skipped.
 func ParsePnpmLock(source []byte) []Spec {
 	if len(source) == 0 {
 		return nil
@@ -469,14 +470,12 @@ func ParsePnpmLock(source []byte) []Spec {
 		key := strings.Trim(strings.TrimSuffix(trimmed, ":"), `'"`)
 		key = strings.TrimPrefix(key, "/")
 		key, _, _ = strings.Cut(key, "(") // peer suffix, `(react@18.2.0)`
-		// The version is the last `@` segment, accounting for
-		// scoped packages (which start with `@scope/`).
-		var atIdx int
-		if strings.HasPrefix(key, "@") {
-			atIdx = strings.LastIndex(key, "@")
-		} else {
-			atIdx = strings.Index(key, "@")
+		if key == "" {
+			continue
 		}
+		// The version follows the first `@` that isn't the start of a
+		// scope. A later one belongs to a peer or a source URL.
+		atIdx := strings.Index(key[1:], "@") + 1
 		if atIdx <= 0 {
 			continue
 		}
@@ -488,6 +487,14 @@ func ParsePnpmLock(source []byte) []Spec {
 		}
 		// A colon means a file, git or tarball source (`file:../lib`).
 		if name == "" || version == "" || strings.Contains(version, ":") {
+			continue
+		}
+		// In v6 the key can be the source itself, with an `@` in its path.
+		bare := name
+		if strings.HasPrefix(name, "@") {
+			_, bare, _ = strings.Cut(name, "/")
+		}
+		if strings.ContainsAny(bare, ":/") {
 			continue
 		}
 		dedupKey := name + "@" + version
