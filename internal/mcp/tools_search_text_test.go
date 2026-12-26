@@ -17,6 +17,7 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphpath"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
@@ -385,38 +386,17 @@ func TestGetFileSummary_MultiRepoRelativePath(t *testing.T) {
 	require.Equal(t, "beta/other/b.go", srv.graphRelPath(context.Background(), "beta/other/b.go"))
 }
 
-// TestFilterTextMatchesByPath_RepoPrefixed pins the multi-repo path
-// filter: a repo-relative sub-path (internal/mcp) must match the
-// repo-prefixed paths (gortex/internal/mcp/...) that
-// MultiIndexer.GrepText stamps onto matches. Before the fix the prefixed
-// paths never matched the repo-relative filter, so a path-scoped
-// search_text silently returned 0 even when the literal existed.
-func TestFilterTextMatchesByPath_RepoPrefixed(t *testing.T) {
-	matches := []trigram.Match{
-		{Path: "gortex/internal/mcp/tools_fileops.go"},
-		{Path: "gortex/internal/search/trigram/trigram.go"},
-		{Path: "other/internal/mcp/x.go"},
-	}
-	repoPrefixes := []string{"gortex", "other"}
-
-	// A repo-relative filter matches the prefixed paths across every repo.
-	got := filterTextMatchesByPath(matches, []string{"internal/mcp"}, repoPrefixes)
-	require.Len(t, got, 2)
-
-	// A prefix-qualified filter narrows to the one repo.
-	got = filterTextMatchesByPath(matches, []string{"gortex/internal/mcp"}, repoPrefixes)
-	require.Len(t, got, 1)
-	require.Equal(t, "gortex/internal/mcp/tools_fileops.go", got[0].Path)
-
-	// Anchored, segment-boundary matching is preserved — a partial
-	// segment must not match (no internal/mc → internal/mcp leak).
-	got = filterTextMatchesByPath(matches, []string{"internal/mc"}, repoPrefixes)
-	require.Empty(t, got)
-
-	// Single-repo mode (no repo prefixes): unprefixed paths match directly.
-	single := []trigram.Match{{Path: "internal/mcp/x.go"}}
-	got = filterTextMatchesByPath(single, []string{"internal/mcp"}, nil)
-	require.Len(t, got, 1)
+func TestSearchPaths_RepoPrefixed(t *testing.T) {
+	repos := []string{"gortex", "other"}
+	shared := compileSearchPaths([]string{"internal/mcp"}, repos)
+	require.True(t, shared.match("gortex", "internal/mcp/tools_fileops.go"))
+	require.True(t, shared.match("other", "internal/mcp/x.go"))
+	require.False(t, shared.match("gortex", "internal/search/trigram/trigram.go"))
+	qualified := compileSearchPaths([]string{"gortex/internal/mcp"}, repos)
+	require.True(t, qualified.match("gortex", "internal/mcp/tools_fileops.go"))
+	require.False(t, qualified.match("other", "internal/mcp/x.go"))
+	require.False(t, compileSearchPaths([]string{"internal/mc"}, repos).match("gortex", "internal/mcp/x.go"))
+	require.True(t, compileSearchPaths([]string{"internal/mcp"}, nil).match("", "internal/mcp/x.go"))
 }
 
 // setupMiniRepoNamed mirrors setupMiniRepo but lets the caller supply
@@ -481,6 +461,63 @@ func TestSearchText_Regexp(t *testing.T) {
 	bad := callTool(t, srv, "search_text",
 		map[string]any{"query": "func Handle(", "regexp": true})
 	require.True(t, bad.IsError)
+}
+
+func TestSearchTextSavedGlobHint(t *testing.T) {
+	t.Setenv("GORTEX_SCOPES_PATH", filepath.Join(tempSidecarDir(t), "scopes.json"))
+	repo := setupNestedRepo(t, "alpha", "shared", "package sub\n\nfunc Helper() {}\n")
+	srv, _ := nestedRepoServer(t, []config.RepoEntry{{Path: repo, Name: "alpha", Project: "backend"}})
+	require.NoError(t, srv.scopeStoreOrInit().put(SavedScope{Name: "tests", Repos: []string{"alpha"}, Paths: []string{"*_test.go"}}))
+	res := searchTextResponse(t, srv, map[string]any{"query": "Helper", "scope": "tests"})
+	require.Empty(t, res["matches"])
+	require.Contains(t, res["scope_note"], "**/")
+}
+
+func TestFacadeSearchTextPathGlobs(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	for _, name := range []string{
+		"internal/analysis/a.go", "internal/analysis/deep/nested_test.go",
+		"internal/analysis/unit_test.go", "internal/analysis2/no_test.go",
+	} {
+		file := filepath.Join(dir, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
+		require.NoError(t, os.WriteFile(file, []byte("package sample\n// globNeedle\n"), 0o644))
+	}
+	_, err := srv.indexer.Index(dir)
+	require.NoError(t, err)
+	srv.NoteSessionClient("search-globs", "omp-coding-agent", "1.0")
+	ctx := WithSessionID(t.Context(), "search-globs")
+	search := func(filter string, regex bool, limit int) *mcplib.CallToolResult {
+		t.Helper()
+		return callFacadeThroughMiddleware(t, srv, ctx, "search", map[string]any{
+			"operation": "text", "query": "globNeedle",
+			"options": map[string]any{"path": filter, "regexp": regex, "limit": limit},
+			"output":  map[string]any{"format": "json"},
+		})
+	}
+	const direct = "internal/analysis/unit_test.go"
+	for _, regex := range []bool{false, true} {
+		// Both a.go and deep/nested_test.go would exhaust an unscoped limit.
+		res := search("internal/analysis/*_test.go", regex, 1)
+		require.False(t, res.IsError, toolResultText(res))
+		require.Equal(t, []string{direct}, searchTextMatchPaths(t, res))
+	}
+	res := search("*_test.go", false, 10)
+	require.ElementsMatch(t, []string{direct, "internal/analysis/deep/nested_test.go", "internal/analysis2/no_test.go"}, searchTextMatchPaths(t, res))
+	res = search("internal/analysis/*", false, 10)
+	require.ElementsMatch(t, []string{direct, "internal/analysis/deep/nested_test.go", "internal/analysis/a.go"}, searchTextMatchPaths(t, res))
+	res = search("./internal/analysis/**/*_test.go", false, 10)
+	require.ElementsMatch(t, []string{direct, "internal/analysis/deep/nested_test.go"}, searchTextMatchPaths(t, res))
+	res = search("internal/analysis/a.go,internal\\analysis\\?nit_test.go", false, 10)
+	require.ElementsMatch(t, []string{direct, "internal/analysis/a.go"}, searchTextMatchPaths(t, res))
+	miss := resultJSON(t, search("internal/*_test.go", false, 10))
+	require.Empty(t, miss["matches"])
+	require.Contains(t, miss["scope_note"], "**/")
+	for _, bad := range []string{"internal/*[", strings.Repeat("x/", graphpath.MaxGlobSegments) + "*.go"} {
+		res := search(bad, false, 10)
+		require.True(t, res.IsError, toolResultText(res))
+		require.Contains(t, toolResultText(res), "path glob")
+	}
 }
 
 func TestFacadeSearchTextLiteralAlternation(t *testing.T) {

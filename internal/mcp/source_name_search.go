@@ -49,7 +49,7 @@ func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallTool
 		defer cancel()
 	}
 	fq, paths := pf.fq, pf.paths
-	repos := scopedRepoPrefixes(pf.tracked, resolved.RepoAllow)
+	filters := compileSearchPaths(paths, scopedRepoPrefixes(pf.tracked, resolved.RepoAllow))
 	scan := s.newSourceNameScan(view, query)
 	failed := func(err error) (*mcp.CallToolResult, error) {
 		if parentErr := parentCtx.Err(); parentErr != nil {
@@ -104,7 +104,7 @@ func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallTool
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(parentCtx, until)
 		defer cancel()
-		known, err := s.indexedNameFiles(ctx, view, scan, query, paths, repos, resolved)
+		known, err := s.indexedNameFiles(ctx, view, scan, query, filters, resolved)
 		if err == nil && corpus == nil {
 			corpus, err = s.sourceSearchSnapshotOf(withSourceSearchDeadline(ctx, until), view, known, paths, resolved)
 			if err == nil {
@@ -141,9 +141,7 @@ func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallTool
 		nodes = applyFlavorFilter(nodes, flavor)
 	}
 	nodes = filterNodesByCorpus(nodes, corpusCode)
-	if len(paths) > 0 {
-		nodes = applyPathFilter(nodes, paths, repos...)
-	}
+	nodes = filters.filter(nodes)
 	// Parameters and locals carry the name they bind, so a bare name matches
 	// every one of them: they follow the declarations, as in ranked search,
 	// unless the query spells a binding ID.
@@ -304,7 +302,7 @@ func (n *sourceNameScan) search(ctx context.Context, files []sourceSearchFile, k
 // the files with edits it has not taken in yet. It asks the index that any
 // other read of this session gets: the checkout's own once that is ready, the
 // primary's until then. The index only says where to look.
-func (s *Server) indexedNameFiles(ctx context.Context, view *requestView, scan *sourceNameScan, query string, paths, repos []string, resolved ResolvedScope) (map[string]bool, error) {
+func (s *Server) indexedNameFiles(ctx context.Context, view *requestView, scan *sourceNameScan, query string, filters searchPaths, resolved ResolvedScope) (map[string]bool, error) {
 	// Only a search that takes a partial answer gets here, and it was already
 	// found not to ask for contracts: it may read a withdrawn working tree.
 	selectCtx := context.WithValue(ctx, linkedPendingReadKey{}, "search_symbols")
@@ -314,7 +312,7 @@ func (s *Server) indexedNameFiles(ctx context.Context, view *requestView, scan *
 	}
 	scope := queryOptionsForResolvedScope(resolved)
 	scope.SkipVectorChannel = true
-	applySearchPathFilter(&scope, normalizePathPrefixes(paths), repos)
+	filters.apply(&scope)
 	nodes, err := searchSymbolsScopedContextErr(ctx, s.engineFor(ctx), query, sourceNameIndexLimit, scope)
 	if err != nil {
 		return nil, err

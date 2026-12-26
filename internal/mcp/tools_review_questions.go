@@ -213,13 +213,7 @@ func (s *Server) resolveReviewQuestionTargets(ctx context.Context, req mcp.CallT
 
 	switch {
 	case idsStr != "":
-		out := map[string]struct{}{}
-		for _, id := range strings.Split(idsStr, ",") {
-			if id = strings.TrimSpace(id); id != "" {
-				out[id] = struct{}{}
-			}
-		}
-		return out, nil
+		return splitIDSet(idsStr), nil
 
 	case base != "":
 		repo := strings.TrimSpace(req.GetString("repo", ""))

@@ -119,8 +119,12 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	internalutil.Logf(env.Stderr, "[gortex init] setting up Zed integration...")
 
 	action, err := agents.MergeJSON(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
-		servers, ok := root["context_servers"].(map[string]any)
+		raw, exists := root["context_servers"]
+		servers, ok := raw.(map[string]any)
 		if !ok {
+			if exists && raw != nil {
+				return false, fmt.Errorf("context_servers in %s is not a JSON object; the file was left unchanged", path)
+			}
 			servers = make(map[string]any)
 		}
 		if _, exists := servers["gortex"]; exists && !opts.Force {

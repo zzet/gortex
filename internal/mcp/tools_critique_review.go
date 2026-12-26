@@ -29,7 +29,7 @@ import (
 func (s *Server) registerCritiqueReviewTool() {
 	s.addTool(
 		mcp.NewTool("critique_review",
-			mcp.WithDescription("Run a second, adversarial self-critique pass over a PRIOR review's findings to catch false positives and low-value noise. Takes the findings from an earlier `review` / `review_pack` call as a JSON array (the `findings` argument) — or, when omitted, re-runs the deterministic review rulepack over the changeset (`base`/`scope`/`diff`) to produce them — then asks the configured LLM, grounded in the changeset diff, which findings are genuine versus false positives or too speculative to act on. Returns the kept findings (the filtered set), the dropped findings each with the reason it was removed, the count of uncertain-but-kept findings, and a revised BLOCK/REVIEW/APPROVE verdict recomputed over the kept set. Conservative: a finding is kept unless the model explicitly drops it, so a disabled or failing LLM is a no-op pass-through that keeps everything. Requires a configured LLM provider; without one a structured 'llm not configured' result is returned."),
+			mcp.WithDescription("Run a second, adversarial self-critique pass over a PRIOR review's findings to catch false positives and low-value noise. Takes the findings from an earlier `review` / `review_pack` call as a JSON array (the `findings` argument) — or, when omitted, re-runs the deterministic review rulepack over the changeset (`base`/`scope`/`diff`) to produce them — then asks the configured LLM, grounded in the changeset diff, which findings are genuine versus false positives or too speculative to act on. Returns the kept findings (the filtered set), the dropped findings each with the reason it was removed, the count of uncertain-but-kept findings, and a revised BLOCK/REVIEW/APPROVE verdict recomputed over the kept set. Conservative: a finding is kept unless the model explicitly drops it, so a disabled or failing LLM is a no-op pass-through that keeps everything. Requires a configured LLM provider; without one the findings are returned unfiltered with llm_used=false and an 'llm not configured' summary."),
 			mcp.WithString("findings", mcp.Description("JSON array of prior review findings to critique (from a `review` / `review_pack` call). When omitted, the deterministic review rulepack runs over the changeset to produce findings.")),
 			mcp.WithString("prior_review", mcp.Description("Alias for `findings`: a JSON array of prior findings. Accepted for parity with callers that name the prior review explicitly.")),
 			mcp.WithString("base", mcp.Description("Base git ref (e.g. main) selecting the changeset when deriving findings or grounding the critique. Alias for scope=compare + base_ref=base.")),
@@ -76,19 +76,9 @@ func (s *Server) handleCritiqueReview(ctx context.Context, req mcp.CallToolReque
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
+	// gen is nil without a configured LLM; the pass then keeps every finding
+	// and the verdict is computed over all of them.
 	gen := s.critiqueLLMGen()
-	if gen == nil {
-		// Structured 'llm not configured' result (not a Go error), mirroring the
-		// ask tool's degradation: the caller can branch on llm_used / verdict.
-		return s.respondJSONOrTOON(ctx, req, critiqueReviewResult{
-			Summary:   "llm not configured — critique skipped; no findings dropped",
-			Verdict:   string(review.VerdictApprove),
-			Kept:      []review.Finding{},
-			Dropped:   []review.CritiquedFinding{},
-			KeptCount: 0,
-			LLMUsed:   false,
-		})
-	}
 
 	repoRoot, repoPrefix := s.prReviewRepoRoot(ctx, req)
 
@@ -103,7 +93,7 @@ func (s *Server) handleCritiqueReview(ctx context.Context, req mcp.CallToolReque
 	// before reading live disk via changesetRawDiff (never reading disk on
 	// committed-tree git_ref views or disallowed repos).
 	grounding := diffText
-	if !diffProvided {
+	if gen != nil && !diffProvided {
 		if haveRawDiff {
 			grounding = prepDiff
 		} else if repoRoot != "" {
@@ -113,8 +103,9 @@ func (s *Server) handleCritiqueReview(ctx context.Context, req mcp.CallToolReque
 				if err != nil {
 					return mcp.NewToolResultError(err.Error()), nil
 				}
-				if raw, derr := s.changesetRawDiff(ctx, repoRoot, scope, baseRef); derr == nil {
-					grounding = raw
+				grounding, err = s.changesetRawDiff(ctx, repoRoot, scope, baseRef)
+				if err != nil {
+					return mcp.NewToolResultError(err.Error()), nil
 				}
 			}
 		}
@@ -137,6 +128,9 @@ func (s *Server) handleCritiqueReview(ctx context.Context, req mcp.CallToolReque
 		LLMUsed:   res.LLMUsed,
 		ElapsedMs: elapsed,
 	}
+	if gen == nil {
+		out.Summary = "llm not configured — critique skipped; no findings dropped"
+	}
 	if out.Kept == nil {
 		out.Kept = []review.Finding{}
 	}
@@ -155,8 +149,8 @@ func (s *Server) handleCritiqueReview(ctx context.Context, req mcp.CallToolReque
 
 // critiqueLLMGen returns the critique pass's LLM seam: the test-only override
 // when set, else a closure over the LLM service's Generate when one is enabled,
-// else nil (the handler then returns the structured 'llm not configured'
-// result). Mirrors the review tool's LLM seam.
+// else nil (the handler then returns the findings unfiltered, with an 'llm not
+// configured' summary). Mirrors the review tool's LLM seam.
 func (s *Server) critiqueLLMGen() review.LLMGen {
 	if s.critiqueLLMGenOverride != nil {
 		return s.critiqueLLMGenOverride()
@@ -260,10 +254,9 @@ func (s *Server) changesetRawDiff(ctx context.Context, repoRoot, scope, baseRef 
 	}
 	out, err := gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Interactive), repoRoot, siblingDiffArgs(scope, baseRef)...)
 	if err != nil {
-		if len(out) == 0 {
-			return "", nil
-		}
-		return "", err
+		// Git exits 0 for an empty diff, so an error always means that the
+		// diff was not read, with or without output.
+		return "", fmt.Errorf("git diff failed: %w", err)
 	}
 	return string(out), nil
 }

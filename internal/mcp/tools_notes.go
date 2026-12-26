@@ -84,7 +84,7 @@ func (s *Server) handleSaveNote(ctx context.Context, req mcp.CallToolRequest) (*
 	symbolID := strings.TrimSpace(req.GetString("symbol_id", ""))
 	filePath := strings.TrimSpace(req.GetString("file_path", ""))
 	tags := splitCSV(req.GetString("tags", ""))
-	links := splitCSV(req.GetString("links", ""))
+	links := splitSymbolIDField(req.GetString("links", ""))
 	pinned := req.GetBool("pinned", false)
 	noAutolink := req.GetBool("no_autolink", false)
 
