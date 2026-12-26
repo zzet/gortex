@@ -146,3 +146,10 @@ func TestWindsurfLegacyConfigKeepsUserServers(t *testing.T) {
 		})
 	}
 }
+
+// TestWindsurfRejectsWrongTypedMCPServers keeps a wrongly typed mcpServers
+// value intact and stops setup instead of replacing it (#3286).
+func TestWindsurfRejectsWrongTypedMCPServers(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	agentstest.AssertRejectsWrongTypedMCPServers(t, New(), env, currentConfigPath(env.Home), agents.ApplyOpts{})
+}

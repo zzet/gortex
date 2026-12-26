@@ -115,7 +115,7 @@ var warmupExemptTools = map[string]bool{
 // derived from the readiness broadcaster's last-published phase.
 type warmupState struct {
 	// known is false when no readiness phase has ever been published
-	// — a single-process `gortex server` (no warmup pipeline) or a
+	// — a single-process server (no warmup pipeline) or a
 	// daemon that has not yet reached its first phase. Callers treat
 	// !known as "not warming, proceed normally".
 	known bool

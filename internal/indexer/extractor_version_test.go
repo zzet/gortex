@@ -331,17 +331,18 @@ func TestStaleLangsDetection(t *testing.T) {
 			"model.tsx":    policySalt + "|typescript@21",
 			"model.mts":    policySalt + "|typescript@21",
 			"model.cts":    policySalt + "|typescript@21",
-			"App.vue":      policySalt + "|vue@7",
-			"App.svelte":   policySalt + "|svelte@6",
-			"App.astro":    policySalt + "|astro@6",
+			"App.vue":      policySalt + "|vue@8",
+			"App.svelte":   policySalt + "|svelte@7",
+			"App.astro":    policySalt + "|astro@7",
 			"model.py":     policySalt + "|python@15",
 			"model.pyi":    policySalt + "|python@15",
-			"Model.java":   policySalt + "|java@7",
+			"Model.java":   policySalt + "|java@8",
 			"Client.kt":    policySalt + "|kotlin@4",
 			"app.dart":     policySalt + "|dart@3",
 			"Client.swift": policySalt + "|swift@4",
 			"Client.scala": policySalt + "|scala@5",
 			"index.htm":    policySalt + "|html@3",
+			"_helpers.tpl": policySalt + "|helm@2",
 		} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)

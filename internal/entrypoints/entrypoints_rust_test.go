@@ -56,11 +56,33 @@ fn it_works() {}
 
 #[tokio::test]
 async fn async_works() {}
+
+#[wasm_bindgen_test]
+fn browser_works() {}
+
+#[divan::bench(args = [1, 2])]
+fn measure(n: u32) -> u32 { n + 1 }
 `)
 	assert.Equal(t, "rust:async-main", byID["src/lib.rs::main"].Meta[MetaEntryKind],
 		"#[tokio::main] marks an entry point even outside a binary target")
 	assert.Equal(t, "rust:test", byID["src/lib.rs::it_works"].Meta[MetaEntryKind])
 	assert.Equal(t, "rust:test", byID["src/lib.rs::async_works"].Meta[MetaEntryKind])
+	assert.Equal(t, "rust:test", byID["src/lib.rs::browser_works"].Meta[MetaEntryKind])
+	assert.Equal(t, "rust:bench", byID["src/lib.rs::measure"].Meta[MetaEntryKind])
+}
+
+func TestDetectRust_SQLxHarnessAndHelper(t *testing.T) {
+	byID := detectRustFor(t, "tests/store.rs", `#[sqlx::test(migrations = "./schema")]
+async fn round_trip(pool: sqlx::PgPool) {}
+
+#[cfg(test)]
+fn make_key() {}
+`)
+	root := byID["tests/store.rs::round_trip"]
+	require.NotNil(t, root)
+	assert.Equal(t, true, root.Meta[MetaEntryPoint])
+	assert.Equal(t, "rust:test", root.Meta[MetaEntryKind])
+	assert.NotEqual(t, true, byID["tests/store.rs::make_key"].Meta[MetaEntryPoint])
 }
 
 // An FFI export is called from another language entirely, so nothing in

@@ -714,8 +714,9 @@ type Indexer struct {
 	// deletionImporters are those of them that the batch reads for no other reason,
 	// by graph path.
 	deletionImporters map[string]struct{}
-	// savedImporters are those that are saved in the batch, by graph path. What was
-	// open in them before stays open, as in any other saved file.
+	// savedImporters are the importers (absolute, cleaned) that the batch reads
+	// anyway. They are read even when their bytes are unchanged, and keep their
+	// links and their open references like any other saved file.
 	savedImporters map[string]struct{}
 	// addedFiles are the graph paths that a batch has read and that had no rows
 	// before, until importersOfAddedFiles takes them (added_importers.go).
@@ -6369,7 +6370,7 @@ func (idx *Indexer) indexFile(
 	endReplace()
 	idx.persistFileMeta(relPath, src, result)
 	endFileReplace()
-	idx.persistConstValues(result)
+	idx.persistConstValues(graphPath, result)
 	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges, resolutionStale); !delta.empty() {
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
 	}

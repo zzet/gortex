@@ -135,6 +135,14 @@ rules, skill, or extension surface; the wording names only the 21 public tools
 and the exact `gortex call` fallback. Codebase-derived community routing still
 lives in per-repo instruction files because it is workspace-specific.
 
+### Verifying batch writes
+
+Claude Code, OpenCode and Antigravity can omit MCP result metadata. With
+matching local Gortex hooks and server support, a one-use receipt lets the
+hook verify the original batch without relying on the text the model sees.
+A failed batch, preview or replay cannot claim a file just because it was
+already dirty. The hook does not stage changes or retry the write.
+
 ## Compact MCP surface
 
 Every MCP client connection receives the same 21-tool compact surface
@@ -408,8 +416,8 @@ PostToolUse and Stop, each running `gortex hook --agent=antigravity
 --event=<event>`; `--hook-mode` is honoured), the rule block in
 `~/.gemini/config/plugins/gortex/rules/AGENTS.md`, and the curated
 skills under `~/.gemini/config/skills/`. PreToolUse matches every tool;
-PostToolUse matches MCP calls only, since it just watches Gortex
-localization results. A `"enabled": false` you set on the `gortex` hook
+PostToolUse matches MCP calls only, to check Gortex localization results
+and verify committed batch edits. An `"enabled": false` on the `gortex` hook
 entry is kept across re-installs.
 
 Antigravity's MCP config has no working-directory field, so `gortex
@@ -702,6 +710,13 @@ for direct calls, retaining custom commands, environment variables and
 disabled status when migrating an existing server. An `enabled` override
 without a server `type` stays in place. Global uninstall recognizes both
 layouts.
+
+**OpenCode 2:** use the same executable for the server and hook. Keep just
+one registration; the hook cannot verify which server ran an ambiguous call.
+Load the installed `gortex.js` from OpenCode 2's `plugins/` directory (plural),
+or put it in a local plugin directory as `index.js` and list the directory
+in `plugins`. See [MCP servers](https://opencode.ai/docs/mcp-servers/) and
+[plugin loading](https://opencode.ai/docs/plugins/).
 
 ### openclaw
 

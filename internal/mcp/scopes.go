@@ -104,7 +104,7 @@ func (st *scopeStore) syncLocked() {
 		return
 	}
 	if err := st.sidecar.MigrateLegacyScopes(st.legacyPath); err != nil {
-		st.warn("migrate legacy scopes failed", zap.Error(err))
+		st.warn(legacyImportFailedMsg, zap.Error(err))
 	}
 	rows, err := st.sidecar.LoadScopes()
 	if err != nil {

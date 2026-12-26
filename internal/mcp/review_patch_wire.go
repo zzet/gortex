@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	wire "github.com/gortexhq/gcx-go"
 	toon "github.com/toon-format/toon-go"
 )
 
@@ -47,6 +48,12 @@ func encodePatchGCX(page patchPage) ([]byte, error) {
 		"total_files", strconv.Itoa(p.TotalFiles), "returned_files", strconv.Itoa(p.ReturnedFiles),
 		"total_hunks", strconv.Itoa(p.TotalHunks), "returned_hunks", strconv.Itoa(p.ReturnedHunks),
 	}
+	if page.Graph.Complete != nil {
+		meta = append(meta, "graph_complete", strconv.FormatBool(*page.Graph.Complete))
+		if len(page.Graph.Reasons) > 0 {
+			meta = append(meta, "graph_reasons", strings.Join(page.Graph.Reasons, ","))
+		}
+	}
 	if page.UntrackedExcluded {
 		meta = append(meta, "untracked_excluded", "true")
 	}
@@ -79,6 +86,29 @@ func encodePatchGCX(page patchPage) ([]byte, error) {
 			}
 		}
 	}
+	if page.Graph.Complete == nil {
+		return buf.Bytes(), nil
+	}
+	// IDs can contain spaces and commas. Keep them out of GCX header tokens.
+	var symbols *wire.Encoder
+	for _, file := range p.Files {
+		for _, hunk := range file.Hunks {
+			for _, id := range hunk.Symbols {
+				if symbols == nil {
+					symbols = newGCX(&buf, "review_patch.symbols", []string{"hunk_id", "symbol", "json_quoted"})
+				}
+				quote := strings.Contains(id, "\r")
+				if err := symbols.WriteRow(hunk.ID, patchGCXText(id, quote), quote); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if symbols != nil {
+		if err := symbols.Close(); err != nil {
+			return nil, err
+		}
+	}
 	return buf.Bytes(), nil
 }
 
@@ -87,6 +117,9 @@ func writePatchHunk(buf *bytes.Buffer, fileIndex int, h patchHunk) error {
 		"old_start", strconv.Itoa(h.Old.Start), "old_count", strconv.Itoa(h.Old.Count),
 		"new_start", strconv.Itoa(h.New.Start), "new_count", strconv.Itoa(h.New.Count),
 		"ends_with_lf", strconv.FormatBool(strings.HasSuffix(h.Diff, "\n"))}
+	if h.Symbols != nil {
+		meta = append(meta, "symbol_count", strconv.Itoa(len(h.Symbols)))
+	}
 	offset := 0
 	if h.patchFragment != nil {
 		offset = h.Offset

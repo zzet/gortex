@@ -889,7 +889,7 @@ func JoinDiffSymbolsPartialContext(ctx context.Context, g graph.Reader, repoPref
 	if len(spans) == 0 && len(diff.Hunks) > 0 {
 		spans = spansFromHunks(diff.Hunks)
 	}
-	res, _, unjoined, err := mapDiffSpans(ctx, g, repoPrefix, spans, diff.Hunks, diff.FileChanges)
+	res, _, unjoined, err := mapDiffSpans(ctx, g, repoPrefix, spans, diff.Hunks, diff.FileChanges, nil)
 	res.UntrackedTruncated = diff.UntrackedTruncated
 	res.UntrackedAtLeast = diff.UntrackedAtLeast
 	if err != nil {
@@ -1008,11 +1008,19 @@ func MapDiffSpansContext(
 	reportHunks []DiffHunk,
 	files []FileChange,
 ) (*DiffResult, map[string]bool, error) {
-	res, lookedUpIndexed, _, err := mapDiffSpans(ctx, g, repoPrefix, matchSpans, reportHunks, files)
+	res, lookedUpIndexed, _, err := mapDiffSpans(ctx, g, repoPrefix, matchSpans, reportHunks, files, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	return res, lookedUpIndexed, nil
+}
+
+// VisitDiffSpanSymbols visits each (span index, symbol ID) overlap without
+// collapsing a symbol's occurrences across hunks. It shares the file lookup
+// cache, annotation sites and cancellation rules of MapDiffSpansContext.
+func VisitDiffSpanSymbols(ctx context.Context, g graph.Reader, repoPrefix string, spans []MatchSpan, visit func(int, string)) (map[string]bool, error) {
+	_, indexed, _, err := mapDiffSpans(ctx, g, repoPrefix, spans, nil, nil, visit)
+	return indexed, err
 }
 
 // mapDiffSpans is MapDiffSpansContext's body. When ctx ends mid-join it also
@@ -1026,6 +1034,7 @@ func mapDiffSpans(
 	matchSpans []MatchSpan,
 	reportHunks []DiffHunk,
 	files []FileChange,
+	visit func(int, string),
 ) (*DiffResult, map[string]bool, []string, error) {
 	result := &DiffResult{Hunks: reportHunks, FileChanges: files, matchSpans: matchSpans}
 
@@ -1108,6 +1117,13 @@ func mapDiffSpans(
 		}
 	}
 
+	addMatch := func(index int, n *graph.Node) {
+		if visit != nil {
+			visit(index, n.ID)
+		} else {
+			addSymbol(n, false)
+		}
+	}
 	for spanIndex, span := range matchSpans {
 		if err := ctx.Err(); err != nil {
 			return stop(spanIndex, 0, err)
@@ -1133,7 +1149,7 @@ func mapDiffSpans(
 				continue
 			}
 			if span.Overlaps(n.StartLine, n.EndLine) {
-				addSymbol(n, false)
+				addMatch(spanIndex, n)
 				continue
 			}
 			// An attribute may precede the declaration range. Walk from the
@@ -1170,7 +1186,7 @@ func mapDiffSpans(
 			}
 			for _, site := range byOwner[n.ID] {
 				if span.Overlaps(site.start, site.end) {
-					addSymbol(n, false)
+					addMatch(spanIndex, n)
 					break
 				}
 			}

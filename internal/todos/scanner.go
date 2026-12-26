@@ -13,24 +13,12 @@
 package todos
 
 import (
-	"bufio"
 	"bytes"
 	"regexp"
 	"strings"
-	"sync"
 
 	"github.com/zzet/gortex/internal/graph"
 )
-
-// scanBufPool holds reusable 64 KB scratch buffers for bufio.Scanner.
-// See internal/codegen/scanner.go for the same rationale — TODO
-// scanning runs on every indexed file.
-var scanBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 64*1024)
-		return &b
-	},
-}
 
 // Finding is one matched marker. Line is 1-based.
 type Finding struct {
@@ -97,21 +85,20 @@ func Scan(source []byte, tags []string, maxText int) []Finding {
 	tagPattern := buildTagPattern(rawTags)
 
 	var findings []Finding
-	bufPtr := scanBufPool.Get().(*[]byte)
-	defer scanBufPool.Put(bufPtr)
-	scanner := bufio.NewScanner(bytes.NewReader(source))
-	scanner.Buffer(*bufPtr, 1024*1024)
+	// Split the in-memory source directly: a line of any length (minified
+	// code, embedded data) must not stop the scan of the lines after it.
 	lineNum := 0
-	for scanner.Scan() {
+	for rest := source; len(rest) > 0; {
+		var lineBytes []byte
+		lineBytes, rest, _ = bytes.Cut(rest, []byte{'\n'})
+		lineBytes = bytes.TrimSuffix(lineBytes, []byte{'\r'})
 		lineNum++
-		lineBytes := scanner.Bytes()
 		if !containsAnyTag(lineBytes, tagBytes) {
 			continue
 		}
 
-		// Scanner.Bytes aliases the scanner's reusable buffer. Copy only a
-		// candidate line to owned string storage before any Finding field can
-		// retain a substring across Scanner.Scan calls or pool reuse.
+		// lineBytes aliases source. Copy only a candidate line to owned string
+		// storage so no Finding field keeps the caller's buffer.
 		line := string(lineBytes)
 		match := tagPattern.FindStringSubmatch(line)
 		if match == nil {
@@ -141,7 +128,7 @@ func Scan(source []byte, tags []string, maxText int) []Finding {
 
 // containsAnyTag reports whether text contains any configured tag as a
 // verbatim substring. It accepts byte slices so tagless lines never need
-// the Scanner.Text string copy that dominated TODO-scan allocations.
+// the string copy that dominated TODO-scan allocations.
 func containsAnyTag(text []byte, tags [][]byte) bool {
 	for _, tag := range tags {
 		if bytes.Contains(text, tag) {

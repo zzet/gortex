@@ -1818,10 +1818,13 @@ type CloneCorpusInitialization interface {
 // rows is keyed on the const node id; the value is the literal text.
 // Empty input is a no-op. DeleteConstantValuesByFiles drops the rows
 // for a set of re-indexed / evicted files so the snapshot stays in step
-// with the live graph.
+// with the live graph. ReplaceConstantValuesByFiles does both in one step for
+// re-indexed files: rows becomes all that is stored for files, no rows clears
+// them, and a failure leaves the prior rows in place. No files is a no-op.
 type ConstantValueWriter interface {
 	BulkSetConstantValues(repoPrefix string, rows []ConstantValueRow) error
 	DeleteConstantValuesByFiles(repoPrefix string, files []string) error
+	ReplaceConstantValuesByFiles(repoPrefix string, files []string, rows []ConstantValueRow) error
 }
 
 // ConstantValueRepoReplacer atomically replaces the authoritative compact

@@ -60,7 +60,11 @@ func (s *Server) handleAnalyzeClusters(ctx context.Context, req mcp.CallToolRequ
 		// cached path and stays byte-identical to the pre-resolution
 		// output.
 		if resolution == 1.0 {
-			cr, incrStats = s.incrementalCommunities()
+			var err error
+			cr, incrStats, err = s.incrementalCommunities(ctx)
+			if err != nil {
+				return nil, err
+			}
 			fullGraphBurst = !incrStats.Incremental
 		} else {
 			// Leiden reads the whole corpus through the store's kind-scoped
