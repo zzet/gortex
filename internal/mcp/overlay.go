@@ -112,8 +112,8 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		terminalPending := func(selected context.Context, request mcp.CallToolRequest, failure error) (*mcp.CallToolResult, error) {
 			legacy, _ := s.legacyToolName(&request)
 			// Auditing a complete-response replay does not add a data-free
-			// pending response to symbol metadata or caller traversals.
-			if callerOwnsProjectionFacts || legacy == "get_symbol" || legacy == "get_callers" || legacy == "get_call_chain" {
+			// pending response to symbol metadata, usages or caller traversals.
+			if callerOwnsProjectionFacts || legacy == "get_symbol" || legacy == "get_callers" || legacy == "get_call_chain" || legacy == "find_usages" {
 				return nil, nil
 			}
 			pending, err := s.lateStormTransitionPending(selected, request, failure)

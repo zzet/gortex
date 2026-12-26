@@ -94,3 +94,12 @@ func TestVSCodeLeavesUnexpectedServers(t *testing.T) {
 		t.Fatalf("file changed: %s", after)
 	}
 }
+
+// TestVSCodeKeepsCommentedConfig: VS Code reads mcp.json with comments.
+func TestVSCodeKeepsCommentedConfig(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	agentstest.AssertCommentedConfigKept(t, New(), env, filepath.Join(env.Root, ".vscode", "mcp.json"), "servers")
+
+	env, _ = agentstest.NewEnv(t)
+	agentstest.AssertBrokenConfigBackedUp(t, New(), env, filepath.Join(env.Root, ".vscode", "mcp.json"))
+}

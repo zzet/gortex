@@ -971,6 +971,14 @@ func (ss *sessionState) markCueOnce(key string) bool {
 	return true
 }
 
+// cueEmitted reports whether a cue was already emitted this session, without
+// spending it.
+func (ss *sessionState) cueEmitted(key string) bool {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	return ss.emittedCues[key]
+}
+
 type lastSearchState struct {
 	query string
 	// returned is the result IDs in rank order (0 = top); returnedIDs

@@ -430,9 +430,10 @@ func TestComposeWiresTheLeaseManagerIntoTheRESTSurface(t *testing.T) {
 		mcpserver.NewMCPServer("gortex-test", "0.0.0", mcpserver.WithToolCapabilities(false)),
 		graph.New(), "0.0.0", zap.NewNop())
 
-	composed := composeDaemonHTTPHandler(streamH, v1, func() string { return "" }, "")
+	composed := composeDaemonHTTPHandler(streamH, v1, func() string { return "synthetic" }, "")
 
 	req := newLoopbackRequest(http.MethodGet, "/v1/stats", nil)
+	req.Header.Set("Authorization", "Bearer synthetic")
 	req.Header.Set("X-Gortex-Cwd", "/work/checkout")
 	rec := httptest.NewRecorder()
 	composed.ServeHTTP(rec, req)
@@ -463,9 +464,10 @@ func TestComposeWithoutALeaseManagerStillServes(t *testing.T) {
 	v1 := server.NewHandler(
 		mcpserver.NewMCPServer("gortex-test", "0.0.0", mcpserver.WithToolCapabilities(false)),
 		graph.New(), "0.0.0", zap.NewNop())
-	composed := composeDaemonHTTPHandler(http.NewServeMux(), v1, func() string { return "" }, "")
+	composed := composeDaemonHTTPHandler(http.NewServeMux(), v1, func() string { return "synthetic" }, "")
 
 	req := newLoopbackRequest(http.MethodGet, "/v1/stats", nil)
+	req.Header.Set("Authorization", "Bearer synthetic")
 	req.Header.Set("X-Gortex-Cwd", "/work/checkout")
 	rec := httptest.NewRecorder()
 	composed.ServeHTTP(rec, req)

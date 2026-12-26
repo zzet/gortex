@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -14,14 +15,15 @@ import (
 // structural batch: every staged file's declaration surface as it was before
 // the batch evicted it. A stage whose C# using-stamp changed carries none —
 // its declarations may bind differently for every dependent even when they
-// are textually identical, so its keys keep the exhaustive reverse leg.
+// are textually identical, so its keys keep the exhaustive reverse leg. A new file
+// has an empty surface whatever it imports: none of its declarations was there.
 func stagePriorDeclarations(stages []*incrementalBatchStage) map[string]resolver.DeclarationSurface {
 	prior := make(map[string]resolver.DeclarationSurface, len(stages))
 	for _, stage := range stages {
 		if stage == nil || stage.graphPath == "" || stage.result == nil {
 			continue
 		}
-		if csharpVisibilityStampForNodes(stage.priorNodes) != csharpVisibilityStampForNodes(stage.result.Nodes) {
+		if len(stage.priorNodes) > 0 && csharpVisibilityStampForNodes(stage.priorNodes) != csharpVisibilityStampForNodes(stage.result.Nodes) {
 			continue
 		}
 		prior[stage.graphPath] = resolver.DeclarationSurfaceOf(stage.priorNodes)
@@ -80,6 +82,80 @@ func (b *reparsePendingEnrichmentBatch) recordDeferredResolverEvidence(
 	}
 }
 
+// noteDeletedNames keeps the names that a Rust file declared which the batch deletes.
+// In other languages the name alone can decide: an open call would go to the last method
+// that has it, and would stay there after the file is back.
+func (b *reparsePendingEnrichmentBatch) noteDeletedNames(graphPath string, nodes []*graph.Node) {
+	if b == nil || !strings.HasSuffix(graphPath, ".rs") {
+		return
+	}
+	names := make(resolver.DeclarationSurface)
+	for _, n := range nodes {
+		if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
+			for _, key := range graph.UnresolvedNameCandidateIDs(n) {
+				names[key] = ""
+			}
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	if b.deletedNames == nil {
+		b.deletedNames = make(map[string]resolver.DeclarationSurface)
+	}
+	b.deletedNames[graphPath] = names
+}
+
+// withDeletedNames adds the names of the deleted Rust files to the evidence of the files that
+// are read again. One of those may declare such a name too, for something else and just as
+// before. Then only this evidence tells the incoming leg that the name has lost a
+// declaration, and the name pass leaves the name to that leg (vanishedReceiptNames). A
+// file that has come back has evidence of its own. Without any, no name is skipped.
+func (b *reparsePendingEnrichmentBatch) withDeletedNames(prior map[string]resolver.DeclarationSurface) map[string]resolver.DeclarationSurface {
+	if b == nil || len(prior) == 0 {
+		return prior
+	}
+	for path, names := range b.deletedNames {
+		if _, back := prior[path]; !back {
+			prior[path] = names
+		}
+	}
+	return prior
+}
+
+// reopenAddedNames drops references with these names from the recorded evidence
+// if an earlier body of one of the files recorded any. A body that joins a
+// waiting catch-up keeps the first evidence of its file, but the links it drops
+// are its own (dropReuseOfAddedNames), and nothing may keep those open.
+func (b *reparsePendingEnrichmentBatch) reopenAddedNames(files []string, added map[string]struct{}) {
+	if b == nil || !slices.ContainsFunc(files, func(file string) bool {
+		_, recorded := b.deferredResolverFiles[file]
+		return recorded
+	}) {
+		return
+	}
+	b.deferredPriorPending = pendingWithoutAddedNames(b.deferredPriorPending, added)
+}
+
+// reopenFiles drops what earlier bodies of these files recorded as open. A body
+// whose references all have to be looked up again, for example because its
+// imports changed, may not be kept from it by a body that it joined.
+func (b *reparsePendingEnrichmentBatch) reopenFiles(files []string) {
+	if b == nil {
+		return
+	}
+	files = slices.DeleteFunc(files, func(file string) bool {
+		_, recorded := b.deferredResolverFiles[file]
+		return !recorded
+	})
+	if len(files) == 0 {
+		return
+	}
+	b.deferredPriorPending = slices.DeleteFunc(b.deferredPriorPending, func(e *graph.Edge) bool {
+		return e == nil || slices.Contains(files, e.FilePath)
+	})
+}
+
 // recordDeferredPriorBindings files one structural chunk's carried bindings
 // for the deferred catch-up (edit_delta_prior_bindings.go).
 func (b *reparsePendingEnrichmentBatch) recordDeferredPriorBindings(bindings map[string]resolver.PriorBinding) {
@@ -108,8 +184,8 @@ func (b *reparsePendingEnrichmentBatch) takeDeferredResolverEvidence() (map[stri
 	if b == nil {
 		return nil, nil
 	}
-	prior, pending := b.deferredPriorDeclarations, b.deferredPriorPending
-	b.deferredPriorDeclarations, b.deferredPriorPending = nil, nil
+	prior, pending := b.withDeletedNames(b.deferredPriorDeclarations), b.deferredPriorPending
+	b.deferredPriorDeclarations, b.deferredPriorPending, b.deletedNames = nil, nil, nil
 	b.deferredResolverFiles = nil
 	if len(prior) == 0 {
 		prior = nil

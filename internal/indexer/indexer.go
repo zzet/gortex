@@ -711,6 +711,12 @@ type Indexer struct {
 	// surviving importers of a deleted file (deletion_importers.go). Set and
 	// cleared by reindexIncrementalFilesBatched, under the repository lane.
 	forcedReparse map[string]struct{}
+	// deletionImporters are those of them that the batch reads for no other reason,
+	// by graph path.
+	deletionImporters map[string]struct{}
+	// addedFiles are the graph paths that a batch has read and that had no rows
+	// before, until importersOfAddedFiles takes them (added_importers.go).
+	addedFiles []string
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
@@ -6291,12 +6297,15 @@ func (idx *Indexer) indexFile(
 	if len(legacyIDs) > 0 {
 		reuseIdx, priorUnresolved = nil, nil
 	}
-	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
-	if len(reuseIdx) > 0 {
-		addedNames := make(map[string]struct{})
-		collectAddedNames(addedNames, priorNodes, result.Nodes)
-		dropReuseOfAddedNames(reuseIdx, addedNames)
+	if reuseIdx == nil {
+		markerBatch.reopenFiles([]string{graphPath})
 	}
+	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
+	addedNames := make(map[string]struct{})
+	collectAddedNames(addedNames, priorNodes, result.Nodes)
+	dropReuseOfAddedNames(reuseIdx, addedNames)
+	priorUnresolved = pendingWithoutAddedNames(priorUnresolved, addedNames)
+	markerBatch.reopenAddedNames([]string{graphPath}, addedNames)
 	if reused := applyResolvedOutEdges(idx.graph, result.Edges, reuseIdx, newNodeIDs); reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
@@ -6896,13 +6905,14 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 	if len(nodes) == 0 {
 		return nil, nil, nil, nil
 	}
-	var survivingIDs map[string]struct{}
+	var survivingIDs idKinds
 	if result != nil {
 		freshNodes := extractionNodes(result)
-		survivingIDs = make(map[string]struct{}, len(freshNodes))
+		survivingIDs = make(idKinds, len(freshNodes))
 		for _, fn := range freshNodes {
 			if fn != nil && fn.ID != "" {
-				survivingIDs[idx.prefixPath(fn.ID)] = struct{}{}
+				id := idx.prefixPath(fn.ID)
+				survivingIDs[id] = append(survivingIDs[id], fn.Kind)
 			}
 		}
 	}
@@ -6941,6 +6951,8 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 	}
 	typeOwners := newGoTypeOwners(idx.graph, evicted, idx.prefixedGoTypes(extractionNodes(result)))
 	batch = append(batch, typeOwners.linksToAddedTypes()...)
+	rustMoves := resolver.NewRustMoves(idx.graph, result, resolver.RustRenames(map[string]*parser.ExtractionResult{graphPath: result}))
+	marks := resolver.NewTargetMarks(nodes, extractionNodes(result))
 	for _, n := range nodes {
 		if isSharedAnnotationNode(n) {
 			statedAt := ""
@@ -7057,6 +7069,14 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				// rebinds to the same target (idempotent re-parse); a deleted or
 				// moved target leaves the stub honestly unresolved.
 				graph.StashRestubProvenance(e)
+				if !survivingIDs.keeps(n) {
+					marks.Note(e, n)
+					rustMoves.Park(e, n)
+				} else if marks.Shifted(n) {
+					marks.Note(e, n)
+				} else {
+					graph.MarkRestub(e, "", n.FilePath) // it follows its target of today from now on
+				}
 				e.To = goModuleRestubTarget(e, edgeStub)
 				if e.To != edgeStub {
 					e.CrossRepo, e.ConfidenceLabel = false, ""
