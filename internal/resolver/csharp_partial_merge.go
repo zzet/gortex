@@ -58,7 +58,7 @@ func (r *Resolver) mergeCSharpPartialTypes() {
 			groups[k] = append(groups[k], n)
 		}
 	}
-	r.mergeCSharpPartialGroups(groups, nil, nil)
+	r.mergeCSharpPartialGroups(groups, nil)
 }
 
 // MergeCSharpPartialTypes folds C# `partial` class/struct/record fragments
@@ -84,7 +84,7 @@ func (r *Resolver) MergeCSharpPartialTypes() error {
 				groups[k] = append(groups[k], n)
 			}
 		}
-		r.mergeCSharpPartialGroups(groups, nil, nil)
+		r.mergeCSharpPartialGroups(groups, nil)
 	}
 	restore()
 	if refused {
@@ -92,6 +92,21 @@ func (r *Resolver) MergeCSharpPartialTypes() error {
 		return fmt.Errorf("%w: csharp partial merge", ErrReindexWriteRefused)
 	}
 	return nil
+}
+
+// ClearCSharpMergeMarks removes what an earlier merge noted on the partial
+// types among nodes, which are about to replace those of a file parsed again.
+// The merge takes a marked part for one that is still folded onto its canonical
+// node, and would keep the rows from before the save.
+func ClearCSharpMergeMarks(nodes []*graph.Node) {
+	for _, n := range nodes {
+		if n == nil || n.Kind != graph.KindType || n.Language != "csharp" {
+			continue
+		}
+		for _, mark := range []string{"partial", metaPartialMergedInto, metaPartialOutEdges} {
+			delete(n.Meta, mark)
+		}
+	}
 }
 
 // PriorCSharpPartial records the pre-eviction identity and outgoing edges of a
@@ -179,11 +194,7 @@ func (r *Resolver) ReconcileCSharpPartialTypes(prior []PriorCSharpPartial) (affe
 	restore := r.trackPassWriteRefused(&refused)
 	defer restore()
 	keys := make(map[csharpTypeKey]bool, len(prior))
-	reparsedFiles := make(map[string]struct{}, len(prior))
 	for _, p := range prior {
-		if p.FilePath != "" {
-			reparsedFiles[p.FilePath] = struct{}{}
-		}
 		if p.Identity != "" && p.Name != "" {
 			keys[csharpTypeKey{p.RepoPrefix, p.Identity, p.Name}] = true
 		}
@@ -192,7 +203,7 @@ func (r *Resolver) ReconcileCSharpPartialTypes(prior []PriorCSharpPartial) (affe
 		return nil, nil, nil
 	}
 	groups := r.collectCSharpPartialGroupsByKeys(keys)
-	affectedTypes, rebindNames = r.mergeCSharpPartialGroups(groups, prior, reparsedFiles)
+	affectedTypes, rebindNames = r.mergeCSharpPartialGroups(groups, prior)
 	if refused {
 		r.notePendingTailRetryLocked()
 		return affectedTypes, rebindNames, fmt.Errorf("%w: csharp partial reconcile", ErrReindexWriteRefused)
@@ -225,24 +236,8 @@ func (r *Resolver) mergeCSharpPartialTypesForFiles(nodesByFile map[string][]*gra
 	if len(keys) == 0 {
 		return nil, nil
 	}
-	reparsedFiles := make(map[string]struct{}, len(nodesByFile)+len(r.priorCSharpPartials))
-	for path, nodes := range nodesByFile {
-		if path != "" {
-			reparsedFiles[path] = struct{}{}
-		}
-		for _, n := range nodes {
-			if n != nil && n.FilePath != "" {
-				reparsedFiles[n.FilePath] = struct{}{}
-			}
-		}
-	}
-	for _, p := range r.priorCSharpPartials {
-		if p.FilePath != "" {
-			reparsedFiles[p.FilePath] = struct{}{}
-		}
-	}
 	groups := r.collectCSharpPartialGroupsByKeys(keys)
-	return r.mergeCSharpPartialGroups(groups, r.priorCSharpPartials, reparsedFiles)
+	return r.mergeCSharpPartialGroups(groups, r.priorCSharpPartials)
 }
 
 func (r *Resolver) csharpPartialInScope(n *graph.Node) bool {
@@ -547,7 +542,6 @@ func (s *ResolveStats) recordPartialMerge(affected, rebindNames []string) {
 func (r *Resolver) mergeCSharpPartialGroups(
 	groups map[csharpTypeKey][]*graph.Node,
 	prior []PriorCSharpPartial,
-	reparsedFiles map[string]struct{},
 ) ([]string, []string) {
 	if len(groups) == 0 {
 		return nil, nil
@@ -628,6 +622,16 @@ func (r *Resolver) mergeCSharpPartialGroups(
 		sort.Strings(missingOwnerIDs)
 		existingOwners = r.graph.GetNodesByIDs(missingOwnerIDs)
 	}
+	// A freshly parsed owner has no partial mark and none of the rows of its
+	// other parts. Read before the loop below changes the marks.
+	holdsParts := make(map[string]bool, len(extraOwnerIDSet))
+	for id := range extraOwnerIDSet {
+		owner := fragNodeByID[id]
+		if owner == nil {
+			owner = existingOwners[id]
+		}
+		holdsParts[id] = owner != nil && owner.Meta["partial"] == true
+	}
 	allIDs := sortedIDSet(allIDSet)
 	// Incoming rows are needed to retarget a non-canonical part, and to move
 	// a former canonical node's member links when that node is outside the
@@ -672,9 +676,8 @@ func (r *Resolver) mergeCSharpPartialGroups(
 	}
 
 	ownOutEdgesOf := func(n *graph.Node) []*graph.Edge {
-		_, reparsed := reparsedFiles[n.FilePath]
 		oldOwner, _ := n.Meta[metaPartialMergedInto].(string)
-		if reparsed || oldOwner == "" {
+		if oldOwner == "" {
 			var own []*graph.Edge
 			for _, e := range outByNode[n.ID] {
 				if e == nil || e.From != n.ID || isMethodSetGuess(e) {
@@ -688,12 +691,14 @@ func (r *Resolver) mergeCSharpPartialGroups(
 			return own
 		}
 
-		// Untouched fragment previously folded onto oldOwner: take its live
-		// edge on oldOwner when present (carrying any incoming rebinds since the
-		// fragment was saved) and fall back to its saved edge snapshot when an
-		// earlier fragment had shadowed it or oldOwner was evicted.
+		// The fragment was folded onto oldOwner and not parsed since, even if
+		// this pass resolves its file again: a fresh node has no such mark.
+		// Take its live edge on oldOwner when present (carrying any incoming
+		// rebinds since the fragment was saved) and fall back to its saved edge
+		// snapshot when an earlier fragment had shadowed it or oldOwner was
+		// evicted.
 		var ownerEdges []*graph.Edge
-		if _, ownerReparsed := reparsedFiles[filePathOfNodeID(oldOwner)]; !ownerReparsed && len(outByNode[oldOwner]) > 0 {
+		if holdsParts[oldOwner] && len(outByNode[oldOwner]) > 0 {
 			ownerEdges = outByNode[oldOwner]
 		} else {
 			ownerEdges = priorOutByNode[oldOwner]
@@ -1038,13 +1043,6 @@ func (r *Resolver) mergeCSharpPartialGroups(
 			zap.Duration("took", time.Since(t0)))
 	}
 	return sortedIDSet(affectedTypeSet), sortedIDSet(rebindNameSet)
-}
-
-func filePathOfNodeID(nodeID string) string {
-	if i := strings.LastIndex(nodeID, "::"); i > 0 {
-		return nodeID[:i]
-	}
-	return ""
 }
 
 func makeStringSetFromNodes(m map[string]*graph.Node) map[string]struct{} {
