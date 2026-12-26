@@ -54,6 +54,8 @@ var daemonUninstallServiceCmd = &cobra.Command{
 	Use:   "uninstall-service",
 	Short: "Remove the launchd/systemd unit and stop the daemon",
 	RunE:  runDaemonUninstallService,
+	// A refused uninstall is not a usage mistake.
+	SilenceUsage: true,
 }
 
 var daemonServiceStatusCmd = &cobra.Command{
@@ -225,11 +227,13 @@ func runDaemonUninstallService(cmd *cobra.Command, _ []string) error {
 	w := cmd.ErrOrStderr()
 	switch runtime.GOOS {
 	case "darwin":
-		return uninstallLaunchd(w)
+		ctx, cancel := context.WithTimeout(context.Background(), launchdReloadBudget)
+		defer cancel()
+		return uninstallLaunchd(w, runCmd, newLaunchdReload(ctx, os.Getuid()))
 	case "linux":
-		return uninstallSystemd(w)
+		return uninstallSystemd(w, runCmd, systemdActiveState)
 	case "windows":
-		return uninstallWindowsTask(w)
+		return uninstallWindowsTask(w, runCmd)
 	default:
 		return fmt.Errorf("service uninstall not supported on %s", runtime.GOOS)
 	}
@@ -475,14 +479,33 @@ func (r launchdReload) until(want launchdLookup, step func(launchdServiceState))
 	}
 }
 
-func uninstallLaunchd(w io.Writer) error {
+func uninstallLaunchd(w io.Writer, run serviceRunner, launchd launchdReload) error {
 	path, err := launchdPlistPath()
 	if err != nil {
 		return err
 	}
-	// unload is idempotent — emits a warning if the plist isn't loaded,
-	// but exit 0. Swallow its error path so uninstall is safe to retry.
-	_ = runCmd(w, "launchctl", "unload", "-w", path)
+	// unload can fail and still exit 0, so its result proves nothing. launchd
+	// is asked whether the service is gone, and the plist stays until it is, so
+	// a failed uninstall can be repeated.
+	_ = run(w, "launchctl", "unload", "-w", path)
+	installed := serviceDefinitionMayExist(path, nil)
+	var detail string
+	state, lookup := launchd.until(launchdAbsent, func(loaded launchdServiceState) {
+		if loaded.ServicePath != "" {
+			installed = true
+			out, _ := launchd.run("bootout", loaded.ServicePath)
+			detail = launchctlFailureDetail(out)
+		}
+	})
+	switch {
+	case lookup == launchdFound:
+		if detail != "" {
+			detail = fmt.Sprintf(" (launchctl bootout: %s)", detail)
+		}
+		return fmt.Errorf("launchd still has the service loaded%s; run `launchctl bootout %s`, then `gortex daemon uninstall-service` again", detail, state.ServicePath)
+	case lookup == launchdUnreadable && installed:
+		return errors.New("launchd did not say whether the service is still loaded, so it was not removed; check with `gortex daemon service-status`")
+	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove plist: %w", err)
 	}
@@ -875,21 +898,56 @@ func installSystemd(w io.Writer, exe string) error {
 	return nil
 }
 
-func uninstallSystemd(w io.Writer) error {
-	// `disable --now` = stop + disable autostart. Swallowed so uninstall
-	// is safe to run on a never-installed system.
-	_ = runCmd(w, "systemctl", "--user", "disable", "--now", daemonServiceName)
-
+func uninstallSystemd(w io.Writer, run serviceRunner, activeState func() (string, error)) error {
 	path, err := systemdUnitPath()
 	if err != nil {
 		return err
 	}
+	installed := serviceDefinitionMayExist(path, nil)
+	// `disable --now` = stop + disable autostart. It also fails on a
+	// never-installed system, so its error counts only if there is a unit. The
+	// unit file stays until the service is gone, so a failed uninstall can be
+	// repeated.
+	disableErr := run(w, "systemctl", "--user", "disable", "--now", daemonServiceName)
+	state, err := activeState()
+	switch {
+	case errors.Is(err, errNoSystemd):
+		// Nothing on this host can run the unit.
+	case err != nil || state == "":
+		if installed {
+			return fmt.Errorf("systemd did not say whether the service is still running, so %s was not removed; run this again from a login session of this user", path)
+		}
+	case state != "inactive" && state != "failed":
+		return fmt.Errorf("the service is still %s; run `systemctl --user stop %s`, then `gortex daemon uninstall-service` again", state, daemonServiceName)
+	case installed && disableErr != nil:
+		return fmt.Errorf("systemctl disable: %w; %s was not removed", disableErr, path)
+	}
+
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove unit: %w", err)
 	}
-	_ = runCmd(w, "systemctl", "--user", "daemon-reload")
+	// systemd keeps the old definition in memory until it reloads. That is
+	// harmless for a stopped, disabled service.
+	_ = run(w, "systemctl", "--user", "daemon-reload")
 	fmt.Fprintln(w, "[gortex daemon] service uninstalled")
 	return nil
+}
+
+var errNoSystemd = errors.New("this host does not run systemd")
+
+// systemdActiveState returns the unit's ActiveState. systemd answers
+// "inactive" for a unit it does not know. The error is errNoSystemd when there
+// is no systemd to ask, as in most containers and some WSL hosts.
+func systemdActiveState() (string, error) {
+	out, err := exec.Command("systemctl", "--user", "show", "--property=ActiveState", daemonServiceName).Output()
+	if err != nil {
+		// sd_booted(3) looks for this directory too.
+		_, statErr := os.Stat("/run/systemd/system")
+		if errors.Is(err, exec.ErrNotFound) || errors.Is(statErr, os.ErrNotExist) {
+			return "", errNoSystemd
+		}
+	}
+	return strings.TrimPrefix(strings.TrimSpace(string(out)), "ActiveState="), err
 }
 
 func statusSystemd(w io.Writer) error {
@@ -913,6 +971,10 @@ func statusSystemd(w io.Writer) error {
 	fmt.Fprintln(w)
 	return nil
 }
+
+// serviceRunner runs a service manager command. Uninstall takes it as a
+// parameter so refused commands are testable; production passes runCmd.
+type serviceRunner func(w io.Writer, name string, args ...string) error
 
 // runCmd is a helper that runs an external command with its stdout /
 // stderr piped through the caller's writer so users see launchctl /
@@ -956,7 +1018,7 @@ func windowsTaskCreateArgs(taskName, exe string) []string {
 	}
 }
 
-func installWindowsTask(w io.Writer, exe string, policy config.DaemonConfig, run func(io.Writer, string, ...string) error) error {
+func installWindowsTask(w io.Writer, exe string, policy config.DaemonConfig, run serviceRunner) error {
 	if err := run(w, "schtasks", windowsTaskCreateArgs(windowsTaskName, exe)...); err != nil {
 		return fmt.Errorf("schtasks create: %w", err)
 	}
@@ -974,14 +1036,30 @@ func installWindowsTask(w io.Writer, exe string, policy config.DaemonConfig, run
 	return nil
 }
 
-func uninstallWindowsTask(w io.Writer) error {
-	// End a running instance, then delete the task. Both are swallowed so
-	// uninstall is idempotent on a host where the task was never installed
-	// (schtasks exits non-zero for an unknown task).
-	_ = runCmd(w, "schtasks", "/End", "/TN", windowsTaskName)
-	_ = runCmd(w, "schtasks", "/Delete", "/TN", windowsTaskName, "/F")
+func uninstallWindowsTask(w io.Writer, run serviceRunner) error {
+	// End a running instance, then delete the task. /End also fails when the
+	// task is not running, so only the /Delete result counts.
+	_ = run(w, "schtasks", "/End", "/TN", windowsTaskName)
+	if err := run(w, "schtasks", "/Delete", "/TN", windowsTaskName, "/F", "/HRESULT"); err != nil && !windowsTaskMissing(err) {
+		return fmt.Errorf("schtasks delete: %w", err)
+	}
+	switch err := run(io.Discard, "schtasks", "/Query", "/TN", windowsTaskName, "/HRESULT"); {
+	case err == nil:
+		return fmt.Errorf("the logon task %s is still registered after schtasks /Delete", windowsTaskName)
+	case !windowsTaskMissing(err):
+		return fmt.Errorf("check that the logon task is gone: schtasks query: %w", err)
+	}
 	fmt.Fprintln(w, "[gortex daemon] logon task uninstalled")
 	return nil
+}
+
+// windowsTaskMissing reports whether schtasks failed because there is no such
+// task. Without /HRESULT it exits 1 for every failure, and its message is
+// translated.
+func windowsTaskMissing(err error) bool {
+	const fileNotFound = 0x80070002 // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+	var exit interface{ ExitCode() int }
+	return errors.As(err, &exit) && uint32(exit.ExitCode()) == fileNotFound
 }
 
 func statusWindowsTask(w io.Writer) error {
