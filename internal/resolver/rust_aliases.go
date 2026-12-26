@@ -27,10 +27,20 @@ type rustAliasEntry struct {
 	ambiguous bool
 }
 
+type rustImportScope struct {
+	repo, file, inline string
+}
+
+func rustNodeImportScope(n *graph.Node) rustImportScope {
+	inline, _ := n.Meta["scope_mod"].(string)
+	return rustImportScope{n.RepoPrefix, n.FilePath, inline}
+}
+
 type rustTypeAliasIndex struct {
 	uses       map[rustAliasKey][]rustUseBinding // keyed by repo and file; name is empty
 	opaqueUses map[rustAliasKey]bool
 	rootUses   map[rustAliasKey]rustAliasEntry
+	globs      map[rustImportScope]rustAliasEntry
 	local      map[rustAliasKey]rustAliasEntry
 	exported   map[rustExportAliasKey]rustAliasEntry
 	foreign    map[rustAliasKey]bool // imported libraries, keyed by file and crate name
@@ -110,8 +120,24 @@ func (idx *rustTypeAliasIndex) addImportPage(g graph.Store, page []*graph.Edge, 
 		key := rustAliasKey{repo: repo, file: edge.From}
 		// The textual use-tree parser cannot enumerate globs or reliably
 		// split a tree containing comments. Older edges may lack source text.
-		if source == "" || strings.Contains(source, "*") || strings.Contains(source, "//") {
+		glob := strings.Contains(source, "*")
+		if source == "" || glob || strings.Contains(source, "//") {
 			idx.opaqueUses[key] = true
+		}
+		if glob {
+			// A block use has no module scope stamp. Keep competing globs
+			// (including external ones) so they cannot silently lose a tie.
+			inline, _ := edge.Meta["scope_mod"].(string)
+			if inline != "" || edge.Meta["rust_use_non_root"] != true {
+				if idx.globs == nil {
+					idx.globs = make(map[rustImportScope]rustAliasEntry)
+				}
+				prefix, direct := strings.CutSuffix(source, "::*")
+				anchored := prefix == "super" && inline != "" || strings.HasPrefix(prefix, "crate::")
+				addRustAlias(idx.globs, rustImportScope{repo, edge.From, inline}, rustAliasEntry{
+					source: prefix, ambiguous: !direct || !anchored,
+				})
+			}
 		}
 		if source != "" {
 			uses := parseRustUseBindings(source)

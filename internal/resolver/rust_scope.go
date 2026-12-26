@@ -322,6 +322,8 @@ func rustScopeEdgeCandidate(e *graph.Edge) bool {
 type rustScopeIndex struct {
 	// methodsByOwner: (repo, ownerType) → method nodes of that type.
 	methodsByOwner map[rustOwnerKey][]*graph.Node
+	// A glob needs a declaration, not just an impl with a matching name.
+	globTypes map[rustScopedOwner]string // declaration visibility; empty blocks the name
 	// Manifest lookups are needed only for a named library path.
 	getNode   func(string) *graph.Node
 	libraries rustLibraryNames
@@ -353,6 +355,11 @@ type rustScopeIndex struct {
 type rustOwnerKey struct {
 	repo  string
 	owner string
+}
+
+type rustScopedOwner struct {
+	rustImportScope
+	name string
 }
 
 type rustNameKey struct {
@@ -433,6 +440,14 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 	}
 	if !any {
 		return nil, extendsResolved
+	}
+	if typeAliases != nil && len(idx.methodsByOwner) != 0 {
+		for _, use := range typeAliases.globs {
+			if !use.ambiguous {
+				idx.indexGlobTypes(g)
+				break
+			}
+		}
 	}
 	// Params are read lazily-but-once: index every Rust param by its
 	// enclosing function/method ID for the shadow check.
@@ -776,6 +791,40 @@ func (idx *rustScopeIndex) matchesLibrary(n *graph.Node, root, module, prefix st
 	return name != "" && name == lib
 }
 
+// One language-filtered scan, only when there is an eligible glob. Traits,
+// modules and ambiguous declarations shadow a glob but cannot prove a type.
+func (idx *rustScopeIndex) indexGlobTypes(g graph.Store) {
+	idx.globTypes = make(map[rustScopedOwner]string)
+	for _, n := range nodesByKindsInLanguage(g, "rust", graph.KindType, graph.KindInterface, graph.KindPackage) {
+		if len(idx.methodsByOwner[rustOwnerKey{n.RepoPrefix, n.Name}]) == 0 {
+			continue
+		}
+		key := rustScopedOwner{rustNodeImportScope(n), n.Name}
+		visibility, _ := n.Meta["visibility"].(string)
+		if _, duplicate := idx.globTypes[key]; duplicate || n.Kind != graph.KindType {
+			visibility = ""
+		}
+		idx.globTypes[key] = visibility
+	}
+}
+
+// Apply only a single anchored module glob, below named imports and local
+// declarations. Let the usual qualified-path lookup enforce crate boundaries.
+func (idx *rustScopeIndex) globPrefix(caller *graph.Node, owner string) string {
+	if idx.globTypes == nil {
+		return ""
+	}
+	scope := rustNodeImportScope(caller)
+	use, ok := idx.typeAliases.globs[scope]
+	if !ok || use.ambiguous {
+		return ""
+	}
+	if _, local := idx.globTypes[rustScopedOwner{scope, owner}]; local {
+		return ""
+	}
+	return use.source
+}
+
 // uniqueMethod considers the named owner before choosing a method, even
 // when there is only one method of that name in the whole repository.
 // A UFCS call additionally requires the named trait's implementation.
@@ -787,6 +836,12 @@ func (idx *rustScopeIndex) uniqueMethod(caller *graph.Node, path, name, trait st
 	}
 	crate, scope := rustFactoryModule(caller)
 	prefix, qualified := strings.CutSuffix(path, "::"+owner)
+	var glob string
+	if !qualified && !imported {
+		if glob = idx.globPrefix(caller, owner); glob != "" {
+			prefix, qualified = glob, true
+		}
+	}
 	module := scope
 	library := ""
 	if qualified {
@@ -832,6 +887,16 @@ func (idx *rustScopeIndex) uniqueMethod(caller *graph.Node, path, name, trait st
 		}
 		if !local && (library == "" || !idx.matchesLibrary(n, targetCrate, targetModule, library)) {
 			continue
+		}
+		if glob != "" {
+			visibility := idx.globTypes[rustScopedOwner{rustNodeImportScope(n), owner}]
+			if visibility == "" || glob == "super" && n.FilePath != caller.FilePath {
+				continue
+			}
+			if (visibility == "private" || n.Meta["visibility"] == "private") &&
+				module != "" && module != scope && !strings.HasPrefix(scope, module+"::") {
+				continue
+			}
 		}
 		if trait != "" && !idx.implementsTrait(caller, n, trait) {
 			continue

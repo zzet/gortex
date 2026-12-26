@@ -123,6 +123,82 @@ fn qualified(book: &Book) { <Book as Approve>::check(book); }
 	require.Equal(t, []string{implementation}, callTargetsFromRust(g, file+"::qualified"))
 }
 
+const rustDispatchPublicBook = `pub struct Book;
+impl Book {
+    pub fn new() -> Self { Book }
+    pub fn check(&self) {}
+}`
+
+func TestRustDispatchScopedGlobs(t *testing.T) {
+	const root = "demo/src/lib.rs"
+	const model = "demo/src/model.rs"
+	const reader = "demo/src/reader.rs"
+	g := buildRustGraph(t, map[string]string{
+		root: `mod model; mod reader; mod other; mod shadow; mod ambiguous; mod named;
+struct Book;
+impl Book {
+    fn new() -> Self { Book }
+    fn check(&self) {}
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inline() { let b = Book::new(); b.check(); }
+    fn inline_typed(b: &Book) { b.check(); }
+}
+mod sibling {
+    fn no_import() { let b = Book::new(); b.check(); }
+}`,
+		model: rustDispatchPublicBook,
+		reader: `use crate::model::*;
+fn sibling() { let b = Book::new(); b.check(); }
+fn typed(b: &Book) { b.check(); }`,
+		"demo/src/other.rs": rustDispatchPublicBook,
+		"demo/src/named.rs": `use crate::model::*;
+use crate::other::Book;
+fn named() { let b = Book::new(); b.check(); }`,
+		"demo/src/shadow.rs": `use crate::model::*;
+struct Book;
+fn shadowed() { let b = Book::new(); b.check(); }`,
+		"demo/src/ambiguous.rs": `use crate::model::*;
+use external::*;
+fn ambiguous() { let b = Book::new(); b.check(); }`,
+	})
+	New(g).ResolveAll()
+	NewCrossRepo(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	ResolveFactoryChains(g)
+	require.ElementsMatch(t, []string{root + "::Book.new", root + "::Book.check"}, callTargetsFromRust(g, root+"::inline"))
+	require.Equal(t, []string{root + "::Book.check"}, callTargetsFromRust(g, root+"::inline_typed"))
+	require.ElementsMatch(t, []string{model + "::Book.new", model + "::Book.check"}, callTargetsFromRust(g, reader+"::sibling"))
+	require.Equal(t, []string{model + "::Book.check"}, callTargetsFromRust(g, reader+"::typed"))
+	require.ElementsMatch(t, []string{"demo/src/other.rs::Book.new", "demo/src/other.rs::Book.check"},
+		callTargetsFromRust(g, "demo/src/named.rs::named"))
+	for _, caller := range []string{root + "::no_import", "demo/src/shadow.rs::shadowed", "demo/src/ambiguous.rs::ambiguous"} {
+		require.ElementsMatch(t, []string{"unresolved::new", "unresolved::*.check"}, callTargetsFromRust(g, caller), caller)
+	}
+}
+
+func TestRustDispatchQualifiedWithoutManifest(t *testing.T) {
+	const app = "crates/app/src/lib.rs"
+	g := buildRustGraph(t, map[string]string{
+		app: `mod model;
+fn local() { crate::model::Book::new().check(); }
+fn foreign() { catalog::model::Book::new().check(); }`,
+		"crates/app/src/model.rs":     rustDispatchPublicBook,
+		"crates/catalog/src/model.rs": rustDispatchPublicBook,
+	})
+	New(g).ResolveAll()
+	NewCrossRepo(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	ResolveFactoryChains(g)
+	require.ElementsMatch(t, []string{"crates/app/src/model.rs::Book.new", "crates/app/src/model.rs::Book.check"},
+		callTargetsFromRust(g, app+"::local"))
+	// A directory named catalog is not proof of the Cargo library name.
+	require.ElementsMatch(t, []string{"unresolved::new", "unresolved::*.check"}, callTargetsFromRust(g, app+"::foreign"))
+}
+
 func addRustDispatchManifest(t *testing.T, g graph.Store, file, name string) {
 	t.Helper()
 	manifest, err := languages.NewTOMLExtractor().Extract(file, []byte("[package]\nname = \""+name+"\"\n"))
