@@ -53,6 +53,49 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 // name/version and a dependencies list: we expect the versioned
 // KindPackage chart node and a cross-chart EdgeDependsOn to each
 // dependency.
+func TestHelm_IncludeAfterInnerEnd(t *testing.T) {
+	src := []byte(`{{/*
+Labels. Usage:
+{{- if .Values.metrics }}
+{{ include "mychart.labels" . }}
+*/}}
+{{- define "mychart.labels" -}}
+{{ include "mychart.selectorLabels" . }}
+{{- if .Chart.AppVersion }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- else if .Values.version }}
+{{ include "mychart.version" . }}
+{{- end }}
+{{- range .Values.extra }}
+{{- with .label }}
+{{ include "mychart.extra" . }}
+{{- end }}
+{{- end }}
+app.kubernetes.io/part-of: {{ template "mychart.name" . }}
+{{- end -}}
+
+{{ include "mychart.render" . }}
+`)
+	const file = "mychart/templates/_helpers.tpl"
+	result, err := NewHelmExtractor().Extract(file, src)
+	require.NoError(t, err)
+
+	got := map[string]string{}
+	for _, e := range edgesOfKind(result.Edges, graph.EdgeCalls) {
+		got[e.To] = e.From
+	}
+	const labels = "helm::template::mychart.labels"
+	assert.Equal(t, map[string]string{
+		"helm::template::mychart.selectorLabels": labels,
+		"helm::template::mychart.version":        labels,
+		"helm::template::mychart.extra":          labels,
+		"helm::template::mychart.name":           labels,
+		// Outside every define the file is the caller. The include quoted
+		// in the comment is not a call.
+		"helm::template::mychart.render": file,
+	}, got)
+}
+
 func TestHelm_ChartYamlChartAndDependencies(t *testing.T) {
 	src := []byte(`apiVersion: v2
 name: mychart

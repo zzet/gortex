@@ -342,6 +342,7 @@ func TestStaleLangsDetection(t *testing.T) {
 			"Client.swift": policySalt + "|swift@4",
 			"Client.scala": policySalt + "|scala@4",
 			"index.htm":    policySalt + "|html@2",
+			"_helpers.tpl": policySalt + "|helm@2",
 		} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
