@@ -395,7 +395,8 @@ func (r *VerifyResult) checkRustTraitHeader(trait *graph.Node, header string) {
 	if !ok || indexed == "" {
 		r.traitIncomplete(trait.ID, "indexed trait header cannot be read")
 	} else if indexed != header {
-		r.traitIncomplete(trait.ID, fmt.Sprintf("trait header changed (%q -> %q); compatibility is not verified", indexed, header))
+		display := func(s string) string { return strings.ReplaceAll(s, "\x00", " ") }
+		r.traitIncomplete(trait.ID, fmt.Sprintf("trait header changed (%q -> %q); compatibility is not verified", display(indexed), display(header)))
 	}
 }
 
@@ -575,11 +576,16 @@ func (r *VerifyResult) checkRustDeriveRemoval(g graph.Reader, node *graph.Node, 
 	// Parameter type edges hang off the param node, not the function;
 	// expand those to their enclosing function, which owns the calls.
 	userNodes := g.GetNodesByIDs(slices.Sorted(maps.Keys(userSet)))
+	var paramIDs []string
 	for id, u := range userNodes {
-		if u == nil || u.Kind != graph.KindParam {
-			continue
+		if u != nil && u.Kind == graph.KindParam {
+			paramIDs = append(paramIDs, id)
 		}
-		for _, e := range g.GetOutEdges(id) {
+	}
+	slices.Sort(paramIDs)
+	paramEdges := g.GetOutEdgesByNodeIDs(paramIDs)
+	for _, id := range paramIDs {
+		for _, e := range paramEdges[id] {
 			if e.Kind == graph.EdgeParamOf {
 				userSet[e.To] = true
 			}
@@ -599,12 +605,13 @@ func (r *VerifyResult) checkRustDeriveRemoval(g graph.Reader, node *graph.Node, 
 	}
 	var calls []deriveCall
 	targetSet := map[string]bool{}
+	userEdges := g.GetOutEdgesByNodeIDs(userIDs)
 	for _, userID := range userIDs {
 		user := users[userID]
 		if user == nil {
 			continue
 		}
-		for _, e := range g.GetOutEdges(userID) {
+		for _, e := range userEdges[userID] {
 			if e.Kind != graph.EdgeCalls || query.IsSpeculativeUsageEdge(e) || query.IsSuppressibleUsageNameMatch(e) {
 				continue
 			}
@@ -618,12 +625,13 @@ func (r *VerifyResult) checkRustDeriveRemoval(g graph.Reader, node *graph.Node, 
 	callTargets := g.GetNodesByIDs(callTargetIDs)
 	ownerIDsSet := map[string]bool{}
 	memberOf := map[string][]string{}
+	targetEdges := g.GetOutEdgesByNodeIDs(callTargetIDs)
 	for _, id := range callTargetIDs {
 		target := callTargets[id]
 		if target == nil || target.Meta["trait_decl"] == "true" {
 			continue
 		}
-		for _, out := range g.GetOutEdges(id) {
+		for _, out := range targetEdges[id] {
 			if out.Kind == graph.EdgeMemberOf {
 				ownerIDsSet[out.To] = true
 				memberOf[id] = append(memberOf[id], out.To)

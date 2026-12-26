@@ -392,7 +392,10 @@ pub fn fetch<S: Store>(s: S, id: u64) -> String { s.get(id) }
 		r := verify(traitID, tc.proposal)
 		require.Empty(t, r.Violations, tc.proposal)
 		require.False(t, r.Clean, tc.proposal)
-		require.Contains(t, strings.Join(r.Errors, "\n"), tc.want, tc.proposal)
+		joined := strings.Join(r.Errors, "\n")
+		require.Contains(t, joined, tc.want, tc.proposal)
+		require.NotContains(t, joined, "\x00", tc.proposal)
+		require.Contains(t, joined, "pub trait Store", tc.proposal)
 	}
 
 	verifyGen := verifyRustWholeTrait(t, `pub trait Gen<T> { fn get(&self, id: T); }
