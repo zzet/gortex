@@ -64,10 +64,29 @@ func toOutsideCall(m move) bool { return strings.HasPrefix(m.to, "external-call:
 // when its writer stays busy for longer than a rebind waits.
 type refusingWriteStore struct {
 	*store_sqlite.Store
+	*refusals
+	limited bool
+}
+
+type refusals struct {
 	refuse  atomic.Value // refusal
 	scanned atomic.Bool
 	batches atomic.Int64
 	refused atomic.Int64
+	budgets []time.Duration
+}
+
+func newRefusingWriteStore(store *store_sqlite.Store, refuse refusal) *refusingWriteStore {
+	s := &refusingWriteStore{Store: store, refusals: &refusals{}}
+	s.refuse.Store(refuse)
+	return s
+}
+
+const testRetryBudget = 100 * time.Millisecond
+
+func (s *refusingWriteStore) WithRebindWaitBudget(budget time.Duration) graph.Store {
+	s.budgets = append(s.budgets, budget)
+	return &refusingWriteStore{Store: s.Store.WithRebindWaitBudget(budget).(*store_sqlite.Store), refusals: s.refusals, limited: true}
 }
 
 func (s *refusingWriteStore) BeginUnresolvedEdgeScan(ctx context.Context) (graph.UnresolvedEdgeScan, error) {
@@ -99,7 +118,22 @@ func (s *refusingWriteStore) ReindexEdgesTryApplied(batch []graph.EdgeReindex, m
 			moves = append(moves, m)
 		}
 	}
-	return !s.refuses(len(batch), moves) && s.Store.ReindexEdgesTryApplied(batch, maxWait)
+	if s.refuses(len(batch), moves) {
+		if !slices.ContainsFunc(moves, toOutsideCall) {
+			return false
+		}
+		release, err := s.HoldWriteGate(context.Background())
+		if err != nil {
+			panic(err)
+		}
+		defer release()
+		window := 40 * time.Millisecond
+		if s.limited {
+			window = time.Hour
+		}
+		defer s.SetBusyRetryTimeoutForTest(window)()
+	}
+	return s.Store.ReindexEdgesTryApplied(batch, maxWait)
 }
 
 func (s *refusingWriteStore) ReindexUnresolvedEdgeTargets(batch []graph.UnresolvedEdgeTargetReindex) {
@@ -132,12 +166,16 @@ type coldStart struct {
 
 func runColdStart(t *testing.T, repo string, refuse refusal) *coldStart {
 	t.Helper()
-	dir := t.TempDir()
+	return runStart(t, t.TempDir(), repo, refuse, false)
+}
+
+func runStart(t *testing.T, dir, repo string, refuse refusal, countFromOpen bool) *coldStart {
+	t.Helper()
 	backend, err := store_sqlite.Open(filepath.Join(dir, "store.sqlite"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, backend.Close()) })
-	store := &refusingWriteStore{Store: backend}
-	store.refuse.Store(refuse)
+	store := newRefusingWriteStore(backend, refuse)
+	store.scanned.Store(countFromOpen)
 	cm, err := config.NewConfigManager(filepath.Join(dir, "config.yaml"))
 	require.NoError(t, err)
 	require.NoError(t, cm.Global().AddRepo(config.RepoEntry{Path: repo}))
@@ -148,6 +186,7 @@ func runColdStart(t *testing.T, repo string, refuse refusal) *coldStart {
 	idx := indexer.New(store, reg, config.Default().Index, logger)
 	mi := indexer.NewMultiIndexer(store, reg, idx.Search(), cm, logger)
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+	mi.SetDerivationRetryBudgetForTest(testRetryBudget)
 
 	start := &coldStart{store: store, logger: logger, logs: logs}
 	start.state = &daemonState{graph: store, indexer: idx, multiIndexer: mi, configManager: cm}
@@ -604,4 +643,149 @@ func TestIncompleteStartupWaitsForTheDerivedLinks(t *testing.T) {
 	missing, extra := want.differences(start.graph())
 	assert.Empty(t, missing, "missing after the retry")
 	assert.Empty(t, extra, "added by the retry")
+}
+
+func TestRefusedDerivedWriteLeavesTheSameGraph(t *testing.T) {
+	t.Setenv("GORTEX_PARSER_ISOLATION", "0")
+	repo := writeShelfRepository(t)
+	want := runColdStart(t, repo, refuseNone).graph()
+
+	start := runColdStart(t, repo, refuseFirst(toOutsideCall))
+	require.EqualValues(t, 1, start.store.refused.Load())
+	require.EqualValues(t, 1, start.store.Store.RefusedRebinds(), "the busy writer must make the store drop the write")
+	missing, extra := want.differences(start.graph())
+	assert.Empty(t, missing, "missing after the refused write")
+	assert.Empty(t, extra, "added by the refused write")
+	assert.NoError(t, start.warmup.resolveErr)
+	assert.Equal(t, 2, start.derivedPasses())
+	assert.Len(t, start.reports(), 1)
+	controller := &realController{graph: start.store}
+	publishWarmupCompletion(t.Context(), start.state, controller, start.logger, indexer.NewViewBuildGate(), start.warmup, time.Millisecond, time.Second)
+	assert.True(t, controller.IsEnriched())
+	assert.False(t, controller.WarmupIncomplete())
+}
+
+func TestStartupThatKeepsLosingDerivedLinksStaysIncomplete(t *testing.T) {
+	t.Setenv("GORTEX_PARSER_ISOLATION", "0")
+	repo := writeShelfRepository(t)
+	want := runColdStart(t, repo, refuseNone).graph()
+
+	start := runColdStart(t, repo, func(_ int64, moves []move) bool { return slices.ContainsFunc(moves, toOutsideCall) })
+	require.ErrorIs(t, start.warmup.resolveErr, resolver.ErrReindexWriteRefused)
+	require.Equal(t, 2, start.derivedPasses())
+	require.EqualValues(t, 2, start.store.Store.RefusedRebinds(), "the busy writer must make the store drop both writes")
+	controller := &realController{graph: start.store}
+	publishWarmupCompletion(t.Context(), start.state, controller, start.logger, indexer.NewViewBuildGate(), start.warmup, time.Millisecond, time.Second)
+	_, owed := graph.FindRepoWork(start.store.RepoWork(""), graph.RepoWorkGlobalPasses)
+	require.True(t, owed)
+	require.False(t, controller.IsEnriched())
+	require.True(t, controller.WarmupIncomplete())
+	require.Equal(t, derivedIncompleteRetrying, start.warmup.incompleteReason(true))
+	require.True(t, start.state.multiIndexer.RelationsPending())
+
+	quick, later := warmupCatchupRetryDelays, derivedCatchupRetryDelays
+	warmupCatchupRetryDelays, derivedCatchupRetryDelays = []time.Duration{0}, []time.Duration{0}
+	t.Cleanup(func() { warmupCatchupRetryDelays, derivedCatchupRetryDelays = quick, later })
+	start.store.refuse.Store(refusal(func(_ int64, moves []move) bool {
+		return start.derivedPasses() < 3 && slices.ContainsFunc(moves, toOutsideCall)
+	}))
+	retryWarmupCatchup(t.Context(), start.state, controller, start.logger, start.warmup, time.Now(), catchupRetryDelays(start.warmup))
+	require.Equal(t, 4, start.derivedPasses())
+	require.Equal(t, 2, start.logs.FilterMessage("indexer: startup derivation retry released mutation admission").Len())
+	require.Zero(t, start.logs.FilterMessage("indexer: startup resolve retry released mutation admission").Len(), "the catch-up must not resolve references again")
+	require.Zero(t, start.logs.FilterMessageSnippet("the retry does not correct references").Len())
+	require.EqualValues(t, 3, start.store.Store.RefusedRebinds())
+	require.Len(t, start.store.budgets, 3, "the repeat and both catch-ups must have a budget")
+	for _, budget := range start.store.budgets {
+		require.LessOrEqual(t, budget, testRetryBudget)
+	}
+	require.True(t, controller.IsEnriched())
+	require.False(t, controller.WarmupIncomplete())
+	require.False(t, start.state.multiIndexer.RelationsPending())
+	missing, extra := want.differences(start.graph())
+	assert.Empty(t, missing, "missing after the retry")
+	assert.Empty(t, extra, "added by the retry")
+}
+
+func TestCatchupWithoutLostDerivedLinksKeepsItsWaits(t *testing.T) {
+	t.Setenv("GORTEX_PARSER_ISOLATION", "0")
+	start := runColdStart(t, writeShelfRepository(t), refuseNone)
+	require.NoError(t, start.warmup.resolveErr)
+	start.warmup.resolveErr = resolver.ErrReindexWriteRefused
+	controller := &realController{graph: start.store}
+	require.Equal(t, warmupCatchupRetryDelays, catchupRetryDelays(start.warmup))
+	retryWarmupCatchup(t.Context(), start.state, controller, start.logger, start.warmup, time.Now(), []time.Duration{0})
+	require.True(t, controller.IsEnriched())
+	require.Empty(t, start.store.budgets)
+}
+
+func TestRefusedDerivedWriteOfAChangedFileLeavesTheSameGraph(t *testing.T) {
+	t.Setenv("GORTEX_PARSER_ISOLATION", "0")
+	repo := writeShelfRepository(t)
+	main := filepath.Join(repo, "main.go")
+	before, err := os.ReadFile(main)
+	require.NoError(t, err)
+	after := append(slices.Clone(before), "\nfunc again() { label.Print() }\n"...)
+	written := time.Now().Add(-time.Hour)
+	write := func(body []byte, at time.Time) {
+		require.NoError(t, os.WriteFile(main, body, 0o644))
+		require.NoError(t, os.Chtimes(main, at, at))
+	}
+	restart := func(t *testing.T, refuse refusal) *coldStart {
+		write(before, written)
+		dir := t.TempDir()
+		t.Run("first", func(t *testing.T) { runStart(t, dir, repo, refuseNone, false) })
+		write(after, written.Add(time.Minute))
+		start := runStart(t, dir, repo, refuse, true)
+		require.Equal(t, 1, start.logs.FilterMessage("daemon: exact warm derived passes complete").Len())
+		return start
+	}
+	exactPasses := func(start *coldStart) int {
+		return start.logs.FilterMessage("incremental derived passes complete").Len()
+	}
+	normal := restart(t, refuseNone)
+	require.Empty(t, normal.reports())
+	want := normal.graph()
+
+	start := restart(t, refuseFirst(toOutsideCall))
+	require.EqualValues(t, 1, start.store.refused.Load())
+	missing, extra := want.differences(start.graph())
+	assert.Empty(t, missing, "missing after the refused write")
+	assert.Empty(t, extra, "added by the refused write")
+	assert.NoError(t, start.warmup.resolveErr)
+	assert.Equal(t, exactPasses(normal)+1, exactPasses(start))
+	assert.Len(t, start.reports(), 1)
+}
+
+func TestRefusedDerivedWriteOfALateRepository(t *testing.T) {
+	lateStartEnv(t)
+	first, late := writeCallRepository(t, "first"), writeShelfRepository(t)
+	want := graphOfOneStart(t, first, late)
+	for name, persistent := range map[string]bool{"once": false, "every time": true} {
+		t.Run(name, func(t *testing.T) {
+			refuse := refuseFirst(toOutsideCall)
+			if persistent {
+				refuse = func(_ int64, moves []move) bool { return slices.ContainsFunc(moves, toOutsideCall) }
+			}
+			store := newRefusingWriteStore(openWarmupWorkStore(t), refuse)
+			s := newLateStartOn(t, store.Store, store, lateStartConfig(t, first))
+			s.at("end_batch", func() { s.add(t, late) })
+			s.run(context.Background(), t)
+			require.Equal(t, 1, s.lateRounds())
+			if persistent {
+				require.EqualValues(t, 2, store.refused.Load())
+				require.ErrorIs(t, s.warmup.resolveErr, resolver.ErrReindexWriteRefused)
+				require.True(t, s.mi.RelationsPending())
+				store.refuse.Store(refusal(refuseNone))
+				controller := &realController{graph: store}
+				retryWarmupCatchup(t.Context(), s.state, controller, s.logger, s.warmup, time.Now(), []time.Duration{0})
+				require.True(t, controller.IsEnriched())
+			} else {
+				require.EqualValues(t, 1, store.refused.Load())
+				require.NoError(t, s.warmup.resolveErr)
+			}
+			require.False(t, s.mi.RelationsPending())
+			s.assertGraph(t, want)
+		})
+	}
 }
