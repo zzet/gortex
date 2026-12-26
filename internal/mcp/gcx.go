@@ -15,6 +15,7 @@ import (
 	"github.com/zzet/gortex/internal/analysis"
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/review"
 )
@@ -290,6 +291,49 @@ func shouldSkipGraphNode(n *graph.Node) bool {
 // --------------------------------------------------------------------
 // Hand-tuned encoders for the top-10 hot-path tools.
 // --------------------------------------------------------------------
+
+// encodeListCheckouts emits the checkout overview as a GCX family section
+// followed by one row per registered checkout. Families keep their summary
+// fields in the first section so the payload's tool name matches the tool
+// that produced it.
+func encodeListCheckouts(overview indexer.FamiliesOverview) ([]byte, error) {
+	var buf bytes.Buffer
+	famEnc := newGCX(&buf, "list_checkouts",
+		[]string{"family_id", "common_dir", "state", "primary_epoch", "primary_graph_id", "primary_repo_prefix", "primary_in_other_workspace", "checkouts", "graphs"},
+		"count", fmt.Sprintf("%d", len(overview.Families)),
+	)
+	checkoutCount := 0
+	for _, f := range overview.Families {
+		if err := famEnc.WriteRow(
+			f.FamilyID, f.CommonDir, f.State, f.PrimaryEpoch,
+			f.PrimaryGraphID, f.PrimaryRepoPrefix, f.PrimaryInOtherWorkspace,
+			len(f.Checkouts), len(f.Graphs),
+		); err != nil {
+			return nil, err
+		}
+		checkoutCount += len(f.Checkouts)
+	}
+	if err := famEnc.Close(); err != nil {
+		return nil, err
+	}
+
+	chkEnc := newGCX(&buf, "list_checkouts.checkouts",
+		[]string{"family_id", "checkout_id", "admin_name", "root_path", "git_dir", "state", "desired_mode", "effective_mode", "head_ref", "graph_id", "coordinator_live"},
+		"count", fmt.Sprintf("%d", checkoutCount),
+	)
+	for _, f := range overview.Families {
+		for _, c := range f.Checkouts {
+			if err := chkEnc.WriteRow(
+				f.FamilyID, c.CheckoutID, c.AdminName, c.RootPath, c.GitDir,
+				c.State, c.DesiredMode, c.EffectiveMode, c.HeadRef,
+				c.GraphID, c.CoordinatorLive,
+			); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return buf.Bytes(), chkEnc.Close()
+}
 
 // encodeWinnowSymbols emits one row per ranked hit with per-axis score
 // contributions. The contributions column is a pipe-separated list of
@@ -882,11 +926,11 @@ func encodeAnalyze(kind string, payload any) ([]byte, error) {
 	case "def_use":
 		items, _ := payload.([]defUseItem)
 		enc := newGCX(&buf, "analyze.def_use",
-			[]string{"symbol", "var", "use_line", "use_text", "def_lines"},
+			[]string{"symbol", "var", "use_line", "use_text", "def_lines", "error"},
 			"count", fmt.Sprintf("%d", len(items)),
 		)
 		for _, it := range items {
-			if err := enc.WriteRow(it.Symbol, it.Var, it.UseLine, it.UseText, it.DefLines); err != nil {
+			if err := enc.WriteRow(it.Symbol, it.Var, it.UseLine, it.UseText, it.DefLines, it.Error); err != nil {
 				return nil, err
 			}
 		}

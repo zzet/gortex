@@ -147,16 +147,24 @@ func (s *Server) handleWinnowSymbols(ctx context.Context, req mcp.CallToolReques
 		nextCursor = encodeCursor(end)
 	}
 
-	if s.isGCX(ctx, req) {
-		var weights map[string]float64
-		if pipeline := s.engineFor(ctx).Rerank(); pipeline != nil {
-			weights = pipeline.Weights()
+	var weights map[string]float64
+	if pipeline := s.engineFor(ctx).Rerank(); pipeline != nil {
+		if w := pipeline.Weights(); len(w) > 0 {
+			weights = w
 		}
+	}
+
+	if s.isGCX(ctx, req) {
 		return s.gcxResponseWithBudget(req)(encodeWinnowSymbols(results, total, c.Limit, weights))
 	}
 
 	if isCompact(req) {
-		return mcp.NewToolResultText(compactWinnow(results)), nil
+		return mcp.NewToolResultText(compactWinnow(results, total, nextCursor)), nil
+	}
+
+	reportedWeights := weights
+	if reportedWeights == nil {
+		reportedWeights = winnowAxisWeights
 	}
 
 	rows := make([]map[string]any, 0, len(results))
@@ -176,7 +184,7 @@ func (s *Server) handleWinnowSymbols(ctx context.Context, req mcp.CallToolReques
 		"results":   rows,
 		"total":     total,
 		"truncated": end < total,
-		"weights":   winnowAxisWeights,
+		"weights":   reportedWeights,
 	}
 	if nextCursor != "" {
 		resp["next_cursor"] = nextCursor
@@ -509,7 +517,7 @@ func (s *Server) churnCounts() map[string]int {
 
 // compactWinnow renders one line per result when the legacy `compact: true`
 // arg is set. Keeps the columnar layout aligned with other tools.
-func compactWinnow(rows []winnowResult) string {
+func compactWinnow(rows []winnowResult, total int, nextCursor string) string {
 	var b strings.Builder
 	for _, r := range rows {
 		fmt.Fprintf(&b, "%s\t%s\t%s:%d\tscore=%.3f\tfan_in=%d\tfan_out=%d\tchurn=%d",
@@ -519,6 +527,9 @@ func compactWinnow(rows []winnowResult) string {
 			fmt.Fprintf(&b, "\tcomm=%s", r.Community)
 		}
 		b.WriteByte('\n')
+	}
+	if nextCursor != "" {
+		fmt.Fprintf(&b, "... truncated (%d total, next_cursor=%s)\n", total, nextCursor)
 	}
 	return b.String()
 }
