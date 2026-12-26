@@ -154,6 +154,7 @@ import (
 // to the module's file in the repository, not to an external package.
 // The parts of a C# `partial` type each keep their own outgoing links, so a save
 // or a deletion of one part leaves the links of the others.
+// A call of a Python class also counts as a call of its `__init__` method.
 const ResolutionSemanticsVersion = 37
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
