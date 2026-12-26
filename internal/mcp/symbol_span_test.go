@@ -22,12 +22,17 @@ import (
 )
 
 func TestRustProjectedDeclarationSpans(t *testing.T) {
-	const src = `#[derive(Clone, Debug)]
-struct Pair<T, U> { left: T, right: U }
-#[doc = "before"]
+	selectedProjectionRegistry(t)
+	const declaration = `#[doc = "before"]
 #[inline]
 pub fn
-combine<T, U>(left: T, right: U) -> Pair<T, U> { Pair { left, right } }
+combine<T, U>(left: T, right: U) -> Pair<T, U> { Pair { left, right } }`
+	const src = `#[derive(Clone, Debug)]
+pub struct Pair<T, U> { pub left: T, pub(crate) right: U }
+` + declaration + `
+pub enum
+Choice { #[doc = "First"] First(u8), Second(u16) }
+pub trait Render {}
 `
 	dir := t.TempDir()
 	path := filepath.Join(dir, "pair.rs")
@@ -40,6 +45,20 @@ combine<T, U>(left: T, right: U) -> Pair<T, U> { Pair { left, right } }
 	require.NoError(t, err)
 	srv := NewServer(query.NewEngine(g), g, idx, nil, zap.NewNop(), nil)
 	ctx := t.Context()
+	for id, want := range map[string]string{
+		"Pair":          "pub struct Pair<T, U>",
+		"Pair.left":     "pub left: T",
+		"Pair.right":    "pub(crate) right: U",
+		"Choice":        "pub enum Choice",
+		"Choice.First":  "First(u8)",
+		"Choice.Second": "Second(u16)",
+		"Render":        "pub trait Render",
+	} {
+		stored := g.GetNode("pair.rs::" + id)
+		require.NotNil(t, stored, id)
+		require.Equal(t, want, stored.RetrievalMetadata().Signature, id)
+	}
+	require.Empty(t, g.GetNode("pair.rs::Choice").RetrievalMetadata().Doc, "combine's #[doc] belongs only to combine")
 	node := g.GetNode("pair.rs::combine")
 	require.NotNil(t, node)
 	require.Equal(t, 6, node.StartLine)
@@ -59,6 +78,39 @@ combine<T, U>(left: T, right: U) -> Pair<T, U> { Pair { left, right } }
 	require.Equal(t, "available", delta.State, delta.Reason)
 	require.Len(t, delta.Symbols, 1)
 	require.Equal(t, node.ID, delta.Symbols[0].ID)
+
+	read, err := srv.handleGetSymbolSource(ctx, makeReq("get_symbol_source", map[string]any{
+		"id": node.ID, "context_lines": 0, "format": "json",
+	}))
+	require.NoError(t, err)
+	whole := extractTextResult(t, read)["source"]
+	require.Equal(t, declaration, whole)
+
+	// A replacement of the returned source owns the attributes too.
+	const replacement = "pub fn combine() {}"
+	srv.SetWatcher(mutationTestWatcher{})
+	result, err := srv.handleEditSymbol(ctx, makeReq("edit_symbol", map[string]any{
+		"id": node.ID, "old_source": whole, "new_source": replacement, "format": "json",
+	}))
+	require.NoError(t, err)
+	require.False(t, result.IsError, "%v", result.Content)
+	written, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, strings.Replace(src, declaration, replacement, 1), string(written))
+}
+
+func TestRustProjectedClosureOwnership(t *testing.T) {
+	owner := &graph.Node{ID: "lib.rs::run", Kind: graph.KindFunction, Language: "rust", StartLine: 1, EndLine: 4, EndColumn: 1}
+	closure := &graph.Node{ID: "lib.rs::run.callback", Kind: graph.KindClosure, Language: "rust", StartLine: 2, EndLine: 2, EndColumn: 25}
+	index := &fileSymbolIndex{syms: []*graph.Node{owner, closure}}
+	index.finalise()
+	require.Same(t, closure, index.smallestEnclosing(2))
+	require.Equal(t, []*graph.Node{owner}, exploreSourceRangeDefinitions(index, 2, 2))
+
+	// A closure sharing the declaration line must not make its owner ambiguous.
+	closure.StartLine = 1
+	index.finalise()
+	require.Equal(t, []*graph.Node{owner}, exploreSourceRangeDefinitions(index, 1, 1))
 }
 
 func TestRustProjectedIteratorNameOwnership(t *testing.T) {

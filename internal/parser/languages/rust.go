@@ -1198,6 +1198,10 @@ func emitRustDeclaration(result *parser.ExtractionResult, def *sitter.Node, src 
 	attrs := rustCollectAttributes(def)
 	start := def.StartPoint()
 	if len(attrs) > 0 {
+		// Signatures start at the item, even when an attribute shares its
+		// line. Reads and edits start at the outermost attribute instead.
+		node.Meta["rust_header_line"] = int(start.Row) + 1
+		node.Meta["rust_header_column"] = int(start.Column)
 		start = attrs[len(attrs)-1].StartPoint()
 	}
 	name, end := def.ChildByFieldName("name").StartPoint(), def.EndPoint()

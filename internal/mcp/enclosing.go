@@ -139,7 +139,7 @@ func (s *Server) enrichASTMatchesContext(ctx context.Context, matches []astquery
 			continue
 		}
 		if m.Line == m.EndLine && m.EndCol-m.Column == len(m.Text) {
-			if owner, found := idx.rustDeclarationAt(m.Line, m.Column, m.Text); found {
+			if owner, found := idx.rustDeclarationAt(m.Line, m.Column, m.Text, false); found {
 				if owner == nil {
 					m.AttributionWithheld = true
 				} else {
@@ -217,7 +217,7 @@ func (i *fileSymbolIndex) finalise() {
 // rustDeclarationAt checks the name token, not a spelling in an attribute,
 // signature or body. With only a line citation (-1), several declarations on
 // that line are ambiguous; never let the lexical order of impl IDs decide.
-func (i *fileSymbolIndex) rustDeclarationAt(line, column int, name string) (*graph.Node, bool) {
+func (i *fileSymbolIndex) rustDeclarationAt(line, column int, name string, omitClosures bool) (*graph.Node, bool) {
 	if i == nil || i.saturated || len(i.syms) == 0 || i.syms[0].Language != "rust" {
 		return nil, false
 	}
@@ -226,6 +226,9 @@ func (i *fileSymbolIndex) rustDeclarationAt(line, column int, name string) (*gra
 	for _, n := range i.syms[at:] {
 		if n.StartLine != line {
 			break
+		}
+		if omitClosures && n.Kind == graph.KindClosure {
+			continue
 		}
 		if n.EndColumn == 0 || n.Language != "rust" || column >= 0 && (n.StartColumn != column || n.Name != name) {
 			continue
@@ -243,7 +246,7 @@ func (i *fileSymbolIndex) rustDeclarationAt(line, column int, name string) (*gra
 func (i *fileSymbolIndex) findText(line int, text, literal string) (string, string) {
 	if literal != "" && len(i.syms) != 0 && i.syms[0].Language == "rust" {
 		if col := strings.Index(text, literal); col >= 0 && col == strings.LastIndex(text, literal) {
-			if n, found := i.rustDeclarationAt(line, col, literal); found {
+			if n, found := i.rustDeclarationAt(line, col, literal, false); found {
 				if n == nil {
 					return "", ""
 				}
@@ -270,7 +273,7 @@ func (i *fileSymbolIndex) smallestEnclosing(line int) *graph.Node {
 }
 
 func (i *fileSymbolIndex) enclosingLine(line int, omitClosures bool) *graph.Node {
-	if n, found := i.rustDeclarationAt(line, -1, ""); found {
+	if n, found := i.rustDeclarationAt(line, -1, "", omitClosures); found {
 		return n
 	}
 	var best *graph.Node

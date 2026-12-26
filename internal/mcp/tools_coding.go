@@ -1003,12 +1003,10 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 	// against the daemon process cwd, which is unrelated to any repo
 	// and silently produces wrong results.
 	var (
-		source         string
-		startLine      int
-		totalFileChars int
-		viewURI        string
-		absPath        string
-		utf16Served    bool
+		ns          nodeSource
+		viewURI     string
+		absPath     string
+		utf16Served bool
 	)
 	if files := refViewFilesFor(ctx); files != nil {
 		// The symbol's lines belong to the committed tree the view pins, not
@@ -1019,8 +1017,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 		}
 		decoded, utf16Decoded := decodedSourceForRead(content)
 		viewURI = files.uri(rel)
-		source, startLine, totalFileChars, _ = extractLinesFromContent(
-			string(decoded), node.StartLine, node.EndLine, contextLines)
+		ns = nodeSource{content: string(decoded), startLine: symbolSourceLine(node), endLine: node.EndLine}
 		if utf16Decoded {
 			utf16Served = true
 		}
@@ -1033,7 +1030,8 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 		if guardErr := s.guardSymlinkWithinRepo(ctx, absPath); guardErr != nil {
 			return mcp.NewToolResultError(guardErr.Error()), nil
 		}
-		ns, err := s.readNodeSource(ctx, node, absPath)
+		var err error
+		ns, err = s.readNodeSource(ctx, node, absPath)
 		if err != nil {
 			if linked {
 				return linkedSymbolSourcePending(), nil
@@ -1052,11 +1050,11 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 			}
 			return mcp.NewToolResultError(fmt.Sprintf("could not read source: %v", err)), nil
 		}
-		resolved := *node
-		resolved.StartLine, resolved.EndLine = ns.startLine, ns.endLine
-		node = &resolved
-		source, startLine, totalFileChars, _ = extractLinesFromContent(ns.content, ns.startLine, ns.endLine, contextLines)
 	}
+	resolved := *node
+	resolved.StartLine, resolved.EndLine = ns.startLine, ns.endLine
+	node = &resolved
+	source, startLine, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, contextLines)
 
 	compressBodies := req.GetBool("compress_bodies", false)
 	bodiesElided := false
