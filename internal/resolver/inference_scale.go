@@ -236,6 +236,22 @@ func methodSetGuessPairAllowed(typeNode, ifaceNode *graph.Node) bool {
 		methodSetGuessAllowed(typeNode.Language, ifaceNode.Language)
 }
 
+// MethodSetGuessPairAllowed reports whether method-set inference may pair a
+// type and interface with these node languages/kinds. It is shared with the
+// sparse builder's closure walk so its base-layer candidate search applies
+// exactly the same language gates as InferImplements.
+func MethodSetGuessPairAllowed(typeNode, ifaceNode *graph.Node) bool {
+	return methodSetGuessPairAllowed(typeNode, ifaceNode)
+}
+
+// InterfaceMethodSet is the method set the inference reads from an interface
+// node's Meta["methods"]. A caller that has to compare an interface the change
+// introduces with the copy the layer below holds reads both through this, so
+// the comparison is of the same set the inference compares.
+func InterfaceMethodSet(meta map[string]any) []string {
+	return interfaceMethodNames(meta)
+}
+
 func collectImplementationInterfaces(store graph.Store, repos []string) map[string][]implementationInterface {
 	byRepo := make(map[string][]implementationInterface)
 	for node := range graph.NodesInScopeSeq(store, repos, nil, graph.KindInterface) {
