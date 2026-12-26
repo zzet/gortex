@@ -53,6 +53,15 @@ func TestSavedRustFileLinksLikeANewIndex(t *testing.T) {
 			"app/common/steps.rs":   step,
 		}, map[string]string{"app/common/steps.rs": step + "\npub fn later() {}\n"},
 			[]string{"app/shop/src/lib.rs::Book.decide", "app/bank/src/lib.rs::Book.decide"}},
+		{"module of tests without a #[path], next to one with it", map[string]string{
+			"app/shop/Cargo.toml":                 "[package]\nname = \"shop\"\nedition = \"2021\"\n",
+			"app/shop/src/lib.rs":                 library,
+			"app/shop/tests/far/main.rs":          "#[path = \"../common\"]\nmod common {\n    pub mod setup;\n}\n\n#[test]\nfn run() {\n    common::setup::create();\n}\n",
+			"app/shop/tests/near.rs":              "mod common {\n    pub mod setup;\n    pub mod tables;\n}\n\n#[test]\nfn run() {\n    common::tables::all();\n}\n",
+			"app/shop/tests/common/setup/mod.rs":  "pub fn create() {}\n",
+			"app/shop/tests/common/tables/mod.rs": "use crate::common::setup::create;\n\npub fn all() {\n    create();\n}\n",
+		}, map[string]string{"app/shop/src/lib.rs": library + "\npub fn later() {}\n"},
+			[]string{"app/shop/tests/common/tables/mod.rs::all -> app/shop/tests/common/setup/mod.rs::create"}},
 	} {
 		for _, how := range []string{"together", "while off"} {
 			t.Run(tc.name+"/"+how, func(t *testing.T) {
@@ -66,7 +75,7 @@ func TestSavedRustFileLinksLikeANewIndex(t *testing.T) {
 				got := rustUseRows(w.store)
 				require.Equal(t, rustUseRows(start(now).store), got, "a new index of the same files")
 				for _, want := range tc.want {
-					require.True(t, slices.ContainsFunc(got, func(row string) bool { return strings.HasSuffix(row, "-> "+want) }), "nothing leads to %s in\n%s", want, strings.Join(got, "\n"))
+					require.True(t, slices.ContainsFunc(got, func(row string) bool { return strings.HasSuffix(row, " "+want) }), "nothing leads to %s in\n%s", want, strings.Join(got, "\n"))
 				}
 			})
 		}

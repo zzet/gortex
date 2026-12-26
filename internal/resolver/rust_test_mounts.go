@@ -34,6 +34,7 @@ type rustMountIndex struct {
 	decls   map[rustMountSite]map[string]*graph.Node
 	modules map[rustMountSite][]*rustTestModule
 	sources map[rustMountSite]*rustMountSource
+	read    map[string]bool // what a scoped pass knows of the test roots; nil: all
 }
 
 func rustNodeSite(n *graph.Node) rustMountSite {
@@ -157,6 +158,9 @@ func (idx *rustMountIndex) indexPackage(manifest *graph.Node, auto []string) []s
 	var library *rustTestModule
 	var mounted []string
 	for file := range roots {
+		if idx.read != nil {
+			idx.read[file] = true
+		}
 		if !idx.inRepo(file, manifest.RepoPrefix) {
 			continue
 		}
@@ -199,6 +203,7 @@ func (idx *rustMountIndex) indexPackage(manifest *graph.Node, auto []string) []s
 // fixture has to be reconciled against all its owners, even after an unmount.
 func (idx *rustMountIndex) loadScoped(scope frameworkExecutionScope, sites map[string][]*graph.Edge, files rustMountFiles) {
 	idx.probed = make(map[string]bool)
+	idx.read = make(map[string]bool)
 	idx.nodes = make(map[string][]*graph.Node)
 	auto := make(map[string][]string)
 	addRoot := func(file string) {
@@ -293,6 +298,7 @@ func (idx *rustMountIndex) loadScoped(scope frameworkExecutionScope, sites map[s
 			if previous, _ := n.Meta["rust_test_mount_files"].(string); previous != "" {
 				for old := range strings.SplitSeq(previous, "\x00") {
 					files[old] = true
+					idx.read[old] = true // also if the manifest no longer names it
 					follow(old)
 					if rustAutoTestManifest(old) == id {
 						auto[id] = append(auto[id], old)

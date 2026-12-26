@@ -104,7 +104,7 @@ func (idx *rustMountIndex) reconcile(delta *rustMountDelta, site rustMountSite, 
 	for k, group := range groups {
 		wanted := make(map[string][]string)
 		anchored := group[0].Meta["via"] == rustTestMountVia
-		if file, _, _ := strings.Cut(group[0].To, "::"); file != site.file {
+		if file, _, _ := strings.Cut(group[0].To, "::"); file != site.file && (idx.read == nil || idx.modules[site] != nil) {
 			for _, target := range idx.modules[rustMountSite{file: file}] {
 				anchored = anchored || target.root.mounted
 			}
@@ -118,6 +118,11 @@ func (idx *rustMountIndex) reconcile(delta *rustMountDelta, site rustMountSite, 
 			}
 			wanted[item.ID] = append(wanted[item.ID], m.root.file)
 		}
+		for _, e := range group {
+			if roots := idx.unread(e); len(roots) != 0 {
+				wanted[e.To] = append(wanted[e.To], roots...)
+			}
+		}
 		if len(wanted) == 0 {
 			if !anchored {
 				continue
@@ -128,6 +133,16 @@ func (idx *rustMountIndex) reconcile(delta *rustMountDelta, site rustMountSite, 
 		}
 		delta.replace(group, k.expr, wanted)
 	}
+}
+
+// A scoped pass reads only the test roots that the save or a #[path] leads to.
+// What the others reach stays as it is.
+func (idx *rustMountIndex) unread(e *graph.Edge) []string {
+	roots, _ := e.Meta["rust_test_targets"].(string)
+	if idx.read == nil || roots == "" || graph.IsUnresolvedTarget(e.To) {
+		return nil
+	}
+	return slices.DeleteFunc(strings.Split(roots, "\x00"), func(root string) bool { return idx.read[root] })
 }
 
 func (idx *rustMountIndex) expression(e *graph.Edge) string {
