@@ -501,6 +501,11 @@ func (r *Resolver) pickImportedPythonTypeCallee(callerFile string, candidates []
 		}
 		return false
 	}
+	for _, c := range candidates {
+		if c != nil && c.Kind == graph.KindFunction && matchesImport(c.FilePath) {
+			return nil // the file may have imported this function instead
+		}
+	}
 	var match *graph.Node
 	for _, c := range pyTypes {
 		if !matchesImport(c.FilePath) {
