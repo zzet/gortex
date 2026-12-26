@@ -148,6 +148,13 @@ func openLayeredStore(t testing.TB, name string) *store_sqlite.Store {
 // and returns an engine reading and searching through the composed view.
 func newLayeredViewEngine(t testing.TB, base []layeredSymbol, commits []layeredCommit) *Engine {
 	t.Helper()
+	return newLayeredViewEngineOver(t, base, commits, func(s *store_sqlite.Store) graph.SymbolSearcher { return s })
+}
+
+// newLayeredViewEngineOver is newLayeredViewEngine searching every generation
+// through what searcher makes of its store handle.
+func newLayeredViewEngineOver(t testing.TB, base []layeredSymbol, commits []layeredCommit, searcher func(*store_sqlite.Store) graph.SymbolSearcher) *Engine {
+	t.Helper()
 	store := openLayeredStore(t, "layered.sqlite")
 	layeredIndex(t, store, base)
 
@@ -192,14 +199,14 @@ func newLayeredViewEngine(t testing.TB, base []layeredSymbol, commits []layeredC
 			t.Fatalf("NewGenerationLayer(%d): %v", i, err)
 		}
 		reader = graph.NewOverlaidViewWithLayer(reader, layer)
-		layers = append(layers, ViewLayerSource{Search: search.NewSymbolSearcherBackend(published), Layer: layer})
+		layers = append(layers, ViewLayerSource{Search: search.NewSymbolSearcherBackend(searcher(published)), Layer: layer})
 		below = generationID
 	}
 
 	// The indexed corpus is wrapped as the indexer wraps it, so the view's
 	// score merge has to see through both wrappers to the store.
 	e := NewEngine(store)
-	e.SetSearch(search.NewSwappable(search.NewHybrid(search.NewSymbolSearcherBackend(store), search.NewVector(8), nil)))
+	e.SetSearch(search.NewSwappable(search.NewHybrid(search.NewSymbolSearcherBackend(searcher(store)), search.NewVector(8), nil)))
 	return e.WithViewLayers(reader, layers)
 }
 
@@ -304,11 +311,15 @@ type scopeRecordingBackend struct {
 }
 
 func (b *scopeRecordingBackend) SearchViewBatchContextErr(ctx context.Context, query string, repoAllow []string, peers []search.Backend, limit int) ([][]search.SearchResult, bool, error) {
+	return b.SearchViewBatchExactFirstErr(ctx, query, repoAllow, peers, limit, nil)
+}
+
+func (b *scopeRecordingBackend) SearchViewBatchExactFirstErr(ctx context.Context, query string, repoAllow []string, peers []search.Backend, limit int, settled func([][]search.SearchResult) bool) ([][]search.SearchResult, bool, error) {
 	inner := make([]search.Backend, len(peers))
 	for i, peer := range peers {
 		inner[i] = peer.(*scopeRecordingBackend).SymbolSearcherBackend
 	}
-	out, handled, err := b.SymbolSearcherBackend.SearchViewBatchContextErr(ctx, query, repoAllow, inner, limit)
+	out, handled, err := b.SymbolSearcherBackend.SearchViewBatchExactFirstErr(ctx, query, repoAllow, inner, limit, settled)
 	b.limits = append(b.limits, limit)
 	for _, hits := range out {
 		for _, hit := range hits {
@@ -768,6 +779,85 @@ func TestLayeredViewSearchFallsThroughToFullTextInTheRequestsRepositories(t *tes
 			}
 			if got := candidateLanes(view, "Config", limit, opts); !slices.Equal(got, want) {
 				t.Fatalf("scoped view candidates = %v, want the fresh index's %v", got, want)
+			}
+		})
+	}
+}
+
+// fullTextRead is one batch search: the generations ranked by full text and
+// how many hits each was asked for.
+type fullTextRead struct {
+	generations int
+	limit       int
+}
+
+// countingSearchStore records the batch searches that rank generations by full
+// text. The exact-name tier read on its own is not one of them.
+type countingSearchStore struct {
+	*store_sqlite.Store
+	reads *[]fullTextRead
+}
+
+func (s countingSearchStore) SharesSymbolSearchCore(other any) bool {
+	if peer, ok := other.(countingSearchStore); ok {
+		other = peer.Store
+	}
+	return s.Store.SharesSymbolSearchCore(other)
+}
+
+func (s countingSearchStore) SearchSymbolsViewGenerationsRepoScopedContext(ctx context.Context, query string, repos []string, gens []int64, limit int) (map[int64][]graph.SymbolHit, error) {
+	*s.reads = append(*s.reads, fullTextRead{len(gens), limit})
+	return s.Store.SearchSymbolsViewGenerationsRepoScopedContext(ctx, query, repos, gens, limit)
+}
+
+// newCountedLayeredViewEngine is newLayeredViewEngine with the full-text reads
+// of its layers recorded.
+func newCountedLayeredViewEngine(t testing.TB, base []layeredSymbol, commits []layeredCommit) (*Engine, *[]fullTextRead) {
+	t.Helper()
+	reads := new([]fullTextRead)
+	return newLayeredViewEngineOver(t, base, commits, func(s *store_sqlite.Store) graph.SymbolSearcher {
+		return countingSearchStore{s, reads}
+	}), reads
+}
+
+// A visible symbol of the queried name answers for the whole view, so no layer
+// is ranked by full text, however many there are. Without a visible one every
+// layer is.
+func TestLayeredViewSearchRanksNoLayerForAnExactName(t *testing.T) {
+	widget := layeredSymbol{"repo/w.go", "Widget", "widget", 3}
+	pool := layeredCommit{symbols: []layeredSymbol{{"repo/p.go", "WidgetPool", "widget pool", 3}}}
+	cache := layeredCommit{symbols: []layeredSymbol{{"repo/q.go", "WidgetCache", "widget cache", 3}}}
+	cases := []struct {
+		name    string
+		base    []layeredSymbol
+		commits []layeredCommit
+		reads   []fullTextRead
+	}{
+		{"in the base", []layeredSymbol{widget}, []layeredCommit{pool, cache}, nil},
+		{"in one layer", nil, []layeredCommit{pool, {symbols: []layeredSymbol{widget}}, cache}, nil},
+		{"removed by a layer", []layeredSymbol{widget}, []layeredCommit{pool, {symbols: cache.symbols, deleted: []string{widget.file}}}, []fullTextRead{{2, 20}}},
+		{"nowhere", nil, []layeredCommit{pool, cache}, []fullTextRead{{2, 20}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := append(slices.Clone(tc.base), layeredFiller()...)
+			view, reads := newCountedLayeredViewEngine(t, base, tc.commits)
+			hits := viewBaseTextRefillContext(context.Background(), view.getSearch(), "Widget", nil)(20)
+			got := view.viewTextCandidatesContext(context.Background(), "Widget", 20, hits, nil)
+			if len(got) == 0 {
+				t.Fatal("the view answered nothing")
+			}
+			if exact := got[0].ID == widget.id() && len(got) == 1; exact != (tc.reads == nil) {
+				t.Fatalf("candidates = %v", got)
+			}
+			if !slices.Equal(*reads, tc.reads) {
+				t.Fatalf("full-text reads of the layers = %v, want %v", *reads, tc.reads)
+			}
+
+			fresh := newFreshEngine(t, layeredFinalTree(base, tc.commits))
+			want := candidateLanes(fresh, "Widget", 20, QueryOptions{})
+			if got := candidateLanes(view, "Widget", 20, QueryOptions{}); !slices.Equal(got, want) {
+				t.Fatalf("view candidates = %v, want the fresh index's %v", got, want)
 			}
 		})
 	}

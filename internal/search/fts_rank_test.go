@@ -350,6 +350,47 @@ func TestViewGenerationsRankInMemoryLikeTheStore(t *testing.T) {
 	}
 }
 
+// When the exact-name tier already answers the view, the ranker is not asked
+// and the store ranks nothing; when it does not, every remaining generation is
+// ranked as without the check.
+func TestViewGenerationsStopBeforeTheRankerWhenExactNamesSettle(t *testing.T) {
+	ctx := context.Background()
+	search.ResetFTSRankersForTest()
+	f := newFTSTable(t)
+	f.addGeneration(t, 1, fixtureRows("root", 30, 2))
+	f.addGeneration(t, 2, fixtureRows("commit", 10, 5))
+	exact := []graph.SymbolHit{{NodeID: "commit/exact", Score: 100}}
+	store := &viewStore{ftsTable: f, t: t, exact: map[int64][]graph.SymbolHit{2: exact}}
+	gens := []int64{1, 2}
+	for _, settles := range []bool{true, false} {
+		ranked := search.FTSRankedGenerations()
+		asked := 0
+		got, err := search.SearchViewGenerationsExactFirstForTest(ctx, store, "config", gens, 17, func(hits map[int64][]graph.SymbolHit) bool {
+			asked++
+			if renderHits(hits[2]) != renderHits(exact) || len(hits[1]) != 0 {
+				t.Fatalf("exact-name tier = %v", hits)
+			}
+			return settles
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if asked != 1 || store.sql != 0 {
+			t.Fatalf("settles=%v: asked %d times, store ranked %d generations", settles, asked, store.sql)
+		}
+		wantRanked := int64(1)
+		if settles {
+			wantRanked = 0
+		}
+		if n := search.FTSRankedGenerations() - ranked; n != wantRanked {
+			t.Fatalf("settles=%v: ranked %d generations in memory, want %d", settles, n, wantRanked)
+		}
+		if (len(got[1]) == 0) != settles || renderHits(got[2]) != renderHits(exact) {
+			t.Fatalf("settles=%v: hits = %v", settles, got)
+		}
+	}
+}
+
 // A term in more than half the table's rows has a negative raw IDF, which
 // FTS5 floors at 1e-6; the in-memory ranking floors it the same way.
 func TestFTSRankerFloorsTheIDFLikeFTS5(t *testing.T) {

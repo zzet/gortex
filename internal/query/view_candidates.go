@@ -70,16 +70,20 @@ func requestViewTextBatch(
 	query string,
 	limit int,
 ) ([][]search.SearchResult, bool) {
-	results, handled, _ := requestViewTextBatchErr(ctx, layers, query, nil, limit)
+	results, handled, _ := requestViewTextBatchErr(ctx, layers, query, nil, limit, nil)
 	return results, handled
 }
 
+// requestViewTextBatchErr is requestViewTextBatch narrowed to repoAllow. A
+// non-nil settled is shown the exact-name hits of the store's generations,
+// aligned with layers; when it returns true they are not searched by full text.
 func requestViewTextBatchErr(
 	ctx context.Context,
 	layers []ViewLayerSource,
 	query string,
 	repoAllow []string,
 	limit int,
+	settled func(exact [][]search.SearchResult) bool,
 ) ([][]search.SearchResult, bool, error) {
 	aligned := make([][]search.SearchResult, len(layers))
 	peers := make([]search.Backend, 0, len(layers))
@@ -106,7 +110,19 @@ func requestViewTextBatchErr(
 	}
 	var batched [][]search.SearchResult
 	var handled bool
-	if batcher, ok := peers[0].(search.ContextViewBatchSearchErrorBackend); ok {
+	if batcher, ok := peers[0].(search.ContextViewBatchExactFirstBackend); ok && settled != nil {
+		var err error
+		batched, handled, err = batcher.SearchViewBatchExactFirstErr(ctx, query, repoAllow, peers, limit, func(exact [][]search.SearchResult) bool {
+			byLayer := make([][]search.SearchResult, len(layers))
+			for i, hits := range exact {
+				byLayer[positions[i]] = hits
+			}
+			return settled(byLayer)
+		})
+		if err != nil {
+			return nil, true, err
+		}
+	} else if batcher, ok := peers[0].(search.ContextViewBatchSearchErrorBackend); ok {
 		var err error
 		batched, handled, err = batcher.SearchViewBatchContextErr(ctx, query, repoAllow, peers, limit)
 		if err != nil {
@@ -224,14 +240,7 @@ func (e *Engine) viewTextCandidatesContextErr(
 			exhausted[i+1] = true
 		}
 	}
-	batched, handled, err := requestViewTextBatchErr(ctx, e.viewLayers, query, scope.repoAllow, fetch)
-	if err != nil {
-		return nil, err
-	}
-	scored, coreFound := e.viewScoredCorpora(scope.baseUnscored && len(base) > 0)
-	// Keep handled in the condition so an unhandled layer batch falls back to
-	// rank merging, matching main's existing guard.
-	sharedCores := handled && coreFound
+	scored, sharedCores := e.viewScoredCorpora(scope.baseUnscored && len(base) > 0)
 	// The exact-name rule needs every corpus scored against the same table,
 	// searched under the same scope, and every mask that later hides a hit.
 	// The batch searches the generations under the scope of the indexed
@@ -240,6 +249,25 @@ func (e *Engine) viewTextCandidatesContextErr(
 	// editor buffer over the view) hides a hit only at materialisation, after
 	// the rule has acted on it.
 	exactTier := sharedCores && allViewCorporaScored(scored) && (!scope.baseUnscoped || len(base) == 0) && !e.layersBeyondView()
+	// A visible exact hit anywhere in the stack drops every full-text hit, so
+	// the generations are asked for exact names before any of them is ranked.
+	var exactSettles func([][]search.SearchResult) bool
+	if exactTier {
+		exactSettles = func(exact [][]search.SearchResult) bool {
+			hits := append([][]search.SearchResult{base}, exact...)
+			visible := append([][]search.SearchResult(nil), hits...)
+			e.composeViewSources(visible)
+			return keepExactNameTier(hits, visible)
+		}
+	}
+	batched, handled, err := requestViewTextBatchErr(ctx, e.viewLayers, query, scope.repoAllow, fetch, exactSettles)
+	if err != nil {
+		return nil, err
+	}
+	if !handled {
+		// Layers read one by one are rank-merged.
+		sharedCores, exactTier = false, false
+	}
 	if handled {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -449,7 +477,7 @@ func (e *Engine) viewTextCandidatesContextErr(
 			}
 		}
 		if pending {
-			batched, handled, err := requestViewTextBatchErr(ctx, pendingLayers, query, scope.repoAllow, nextFetch)
+			batched, handled, err := requestViewTextBatchErr(ctx, pendingLayers, query, scope.repoAllow, nextFetch, nil)
 			if err != nil {
 				return nil, err
 			}
