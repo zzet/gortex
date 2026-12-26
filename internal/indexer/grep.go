@@ -367,7 +367,9 @@ func extractRegexLiterals(pattern string) []string {
 	walk = func(re *syntax.Regexp) {
 		switch re.Op {
 		case syntax.OpLiteral:
-			if s := string(re.Rune); len(s) >= 3 {
+			// A case-folded literal stands for every casing of the text, but the
+			// index is case-sensitive.
+			if s := string(re.Rune); len(s) >= 3 && re.Flags&syntax.FoldCase == 0 {
 				out = append(out, s)
 			}
 		case syntax.OpConcat, syntax.OpCapture:

@@ -208,7 +208,7 @@ func upsertMCPServer(env agents.Env, opts agents.ApplyOpts) func(map[string]any,
 				return false, fmt.Errorf("cannot pin Oh My Pi executable %q with an unmanaged sidecar at %s", bin, sidecar)
 			}
 		}
-		return agents.UpsertMCPServer(root, "gortex", entry, agents.ApplyOpts{Force: true}), nil
+		return agents.UpsertMCPServerChecked(root, "gortex", entry, agents.ApplyOpts{Force: true})
 	}
 }
 

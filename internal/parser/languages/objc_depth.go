@@ -38,10 +38,37 @@ func objcEnclosing(spans []objcSpan, line int) string {
 	return best
 }
 
-// objcMethodRanges returns the line span of every Objective-C method (keyed by
-// its file-qualified selector id), used to attribute message-sends.
-func objcMethodRanges(src []byte, lines []string, filePath string) []objcSpan {
-	var spans []objcSpan
+type objcMethodDecl struct {
+	match    []int
+	selector string
+	id       string
+	line     int
+	first    bool
+}
+
+func objcMethodDecls(src []byte, lines []string, filePath string) []objcMethodDecl {
+	var blocks [][2]int
+	for _, m := range objcImplRe.FindAllSubmatchIndex(src, -1) {
+		start := lineAt(src, m[2])
+		blocks = append(blocks, [2]int{start, findKeywordBlockEnd(lines, start, "@end")})
+	}
+	blockOf := func(line int) int {
+		for i, b := range blocks {
+			if line >= b[0] && line <= b[1] {
+				return i
+			}
+		}
+		return -1
+	}
+
+	type key struct {
+		selector string
+		block    int
+	}
+	seen := map[string]bool{}
+	implemented := map[string]bool{}
+	ids := map[key]string{}
+	var decls []objcMethodDecl
 	for _, m := range objcMethodRe.FindAllSubmatchIndex(src, -1) {
 		if m[4] < 0 {
 			continue
@@ -50,8 +77,31 @@ func objcMethodRanges(src []byte, lines []string, filePath string) []objcSpan {
 		if sel == "" {
 			continue
 		}
-		line := lineAt(src, m[0])
-		spans = append(spans, objcSpan{id: filePath + "::" + sel, start: line, end: findBlockEnd(lines, line)})
+		base := filePath + "::" + sel
+		decl := objcMethodDecl{match: m, selector: sel, id: base, line: lineAt(src, m[0])}
+		block := blockOf(lineAt(src, m[2]))
+		if id, ok := ids[key{sel, block}]; ok {
+			decl.id = id
+		} else if !seen[base] {
+			decl.id, decl.first = disambiguateID(seen, base, decl.line)
+		} else if block >= 0 && implemented[sel] {
+			decl.id, decl.first = disambiguateID(seen, base, decl.line)
+		}
+		if block >= 0 {
+			ids[key{sel, block}] = decl.id
+			implemented[sel] = true
+		}
+		decls = append(decls, decl)
+	}
+	return decls
+}
+
+// objcMethodRanges returns the line span of every Objective-C method (keyed by
+// its file-qualified selector id), used to attribute message-sends.
+func objcMethodRanges(lines []string, decls []objcMethodDecl) []objcSpan {
+	var spans []objcSpan
+	for _, decl := range decls {
+		spans = append(spans, objcSpan{id: decl.id, start: decl.line, end: findBlockEnd(lines, decl.line)})
 	}
 	return spans
 }

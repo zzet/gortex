@@ -1001,3 +1001,38 @@ func TestCodexBashPostUsesConfiguredRoots(t *testing.T) {
 		}
 	}
 }
+
+// With -f/--file the patterns come from a file, so the first operand is a
+// path to check, not the pattern.
+func TestBashSearchPatternFileScope(t *testing.T) {
+	repo := fixtureAbs("/home/agent/repo")
+	outside := filepath.ToSlash(fixtureAbs("/etc"))
+
+	cases := []struct {
+		command string
+		want    bool
+	}{
+		{"grep -f pats " + outside, false},
+		{"grep -fpats " + outside, false},
+		{"grep --file=pats " + outside, false},
+		{"grep --file pats " + outside, false},
+		{"grep -rf pats " + outside, false},
+		{"rg -f pats " + outside, false},
+		{"grep -f pats " + outside + " internal", false},
+		{"grep " + outside + " -f pats", false},
+		{"grep -f pats internal", true},
+		{"grep -rf pats internal", true},
+		{"grep -rf " + outside + "/pats internal", true}, // only the operands are searched
+		{"grep -f pats -e foo internal", true},
+		// Not a pattern file: the first operand is still the pattern.
+		{"grep -e -f internal", true},
+		{"grep " + outside + " internal", true},
+		{"rg -g -f " + outside + " internal", true},
+		{"ag -f foo internal", true},
+	}
+	for _, tc := range cases {
+		if got := bashSearchTargetsWorkspace(tc.command, repo, BashActionGrepLike); got != tc.want {
+			t.Errorf("bashSearchTargetsWorkspace(%q) = %v, want %v", tc.command, got, tc.want)
+		}
+	}
+}

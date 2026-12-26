@@ -89,6 +89,15 @@ func TestEditConsumerCompactProofMatchesOperation(t *testing.T) {
 	}
 }
 
+func TestEditConsumerCompactCallerLowerBound(t *testing.T) {
+	const text = "verify_v1\tfalse\t1\t0\t1\t0\ncallers_lower_bound\ttrue\n" +
+		"violation\t\"caller_mismatch\"\t\"a.rs::run\"\t\"run\"\t\"a.rs\"\t1\t\"arity changed\"\n"
+	body, err := decodeEditProbeOutput(outputWire(text, nil), "compact", "change.verify")
+	if err != nil || body["callers_lower_bound"] != true {
+		t.Fatalf("lost incomplete caller coverage: body=%v err=%v", body, err)
+	}
+}
+
 func TestEditConsumerCompactLegacyReturnUsage(t *testing.T) {
 	// This is the established compact line asserted by the actual MCP
 	// TestVerifyChange_ReturnUsageCompactLine compatibility regression.

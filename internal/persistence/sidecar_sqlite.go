@@ -3,6 +3,7 @@ package persistence
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -802,7 +803,16 @@ func (s *SidecarStore) LoadNotebookRows(repoKey string) ([]NotebookRow, error) {
 }
 
 // GetNotebookRow reads a single notebook entry by id, or (zero, false).
+// A read failure is reported as missing; callers that must distinguish a
+// missing row from an unreadable store use GetNotebookRowChecked.
 func (s *SidecarStore) GetNotebookRow(repoKey, id string) (NotebookRow, bool) {
+	r, ok, _ := s.GetNotebookRowChecked(repoKey, id)
+	return r, ok
+}
+
+// GetNotebookRowChecked reads a single notebook entry by id and reports a
+// store failure separately from a missing row.
+func (s *SidecarStore) GetNotebookRowChecked(repoKey, id string) (NotebookRow, bool, error) {
 	row := s.db.QueryRow(`
 		SELECT id, title, body, tags, symbol_ids, used_count, last_used,
 		       created_at, updated_at
@@ -815,7 +825,10 @@ func (s *SidecarStore) GetNotebookRow(repoKey, id string) (NotebookRow, bool) {
 	)
 	if err := row.Scan(&r.ID, &r.Title, &r.Body, &tags, &syms, &usedCount,
 		&lastUsed, &created, &updated); err != nil {
-		return NotebookRow{}, false
+		if errors.Is(err, sql.ErrNoRows) {
+			return NotebookRow{}, false, nil
+		}
+		return NotebookRow{}, false, fmt.Errorf("persistence: get notebook: %w", err)
 	}
 	r.Tags = decodeStrings(tags)
 	r.SymbolIDs = decodeStrings(syms)
@@ -823,7 +836,7 @@ func (s *SidecarStore) GetNotebookRow(repoKey, id string) (NotebookRow, bool) {
 	r.LastUsed = fromUnix(lastUsed)
 	r.Created = fromUnix(created)
 	r.Updated = fromUnix(updated)
-	return r, true
+	return r, true, nil
 }
 
 // UpsertNotebook writes (or replaces) a single notebook row.
