@@ -525,3 +525,19 @@ func pyRelStemMatchesFile(filePath, stem string) bool {
 	}
 	return false
 }
+
+func pyLocalShadowed(e *graph.Edge) bool {
+	if e == nil || e.Meta == nil {
+		return false
+	}
+	shadow, _ := e.Meta["py_local_shadow"].(bool)
+	return shadow
+}
+
+func pyLocalImported(e *graph.Edge) bool {
+	if e == nil || e.Meta == nil {
+		return false
+	}
+	localImport, _ := e.Meta["py_local_import"].(bool)
+	return localImport
+}

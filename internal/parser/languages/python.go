@@ -326,6 +326,8 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	// access, and decorator references to Capitalized type names.
 	emitPythonReferenceForms(root, src, filePath, fileID, funcRanges, result)
 
+	localScopes := newPyLocalScopeIndex(src)
+
 	for _, c := range calls {
 		ownerFunc := findEnclosingFunc(funcRanges, c.line)
 		callerID := ownerFunc
@@ -363,7 +365,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		if c.isAttr {
 			// Module-qualified call (requests.get, np.array, os.path.join):
 			// attach the import path so resolver can classify externally.
-			if importPath, ok := lookupPyImport(c.receiver, imports); ok {
+			if importPath, ok := localScopes.lookupImport(c.expr, c.receiver, imports); ok {
 				edge := &graph.Edge{
 					From: callerID, To: "unresolved::extern::" + importPath + "::" + c.name,
 					Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
@@ -413,27 +415,50 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			continue
 		}
 
-		// Plain call. When the call name itself is bound by a
-		// `from X import Y [as Z]` (or `import X as Y`) statement,
-		// route the edge through the same module-attributed
-		// extern stub the attribute-call branch uses — that's
-		// what makes `from numpy import array; array(...)` and
-		// `import numpy as np; np.array(...)` both attribute to
-		// numpy after the resolver post-pass.
-		if importPath, ok := lookupPyImport(c.name, imports); ok {
-			edge := &graph.Edge{
-				From: callerID, To: "unresolved::extern::" + importPath + "::" + c.name,
-				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
-			}
-			stampReturnUsage(edge, c.returnUsage)
-			result.Edges = append(result.Edges, edge)
-		} else {
+		// Plain call. Check enclosing function scopes first so local
+		// variables, parameters, and function-local imports shadow
+		// module-level classes and imports without leaking across
+		// sibling functions.
+		switch bindKind, localImport := localScopes.bareCallBinding(c.expr, c.name); bindKind {
+		case pyBareLocalVar:
 			edge := &graph.Edge{
 				From: callerID, To: "unresolved::" + c.name,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
+				Meta: map[string]any{"py_local_shadow": true},
 			}
 			stampReturnUsage(edge, c.returnUsage)
 			result.Edges = append(result.Edges, edge)
+		case pyBareLocalAbsImport:
+			edge := &graph.Edge{
+				From: callerID, To: "unresolved::extern::" + localImport + "::" + c.name,
+				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
+			}
+			stampReturnUsage(edge, c.returnUsage)
+			result.Edges = append(result.Edges, edge)
+		case pyBareLocalRelImport:
+			edge := &graph.Edge{
+				From: callerID, To: "unresolved::" + c.name,
+				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
+				Meta: map[string]any{"py_local_import": true},
+			}
+			stampReturnUsage(edge, c.returnUsage)
+			result.Edges = append(result.Edges, edge)
+		default:
+			if importPath, ok := lookupPyImport(c.name, imports); ok {
+				edge := &graph.Edge{
+					From: callerID, To: "unresolved::extern::" + importPath + "::" + c.name,
+					Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
+				}
+				stampReturnUsage(edge, c.returnUsage)
+				result.Edges = append(result.Edges, edge)
+			} else {
+				edge := &graph.Edge{
+					From: callerID, To: "unresolved::" + c.name,
+					Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
+				}
+				stampReturnUsage(edge, c.returnUsage)
+				result.Edges = append(result.Edges, edge)
+			}
 		}
 
 		// FastAPI dependency injection: Depends(target) — emit a direct
@@ -895,6 +920,7 @@ func (e *PythonExtractor) emitImport(m parser.QueryResult, filePath, fileID stri
 		return
 	}
 	stmt := def.Node
+	inFunc := pyInsideFunction(stmt)
 	emit := func(modulePath, alias string, line int) {
 		if modulePath == "" {
 			return
@@ -921,7 +947,9 @@ func (e *PythonExtractor) emitImport(m parser.QueryResult, filePath, fileID stri
 			if j := strings.Index(dotted, "."); j >= 0 {
 				bind = dotted[:j] // `import os.path` binds `os`
 			}
-			imports[bind] = dotted
+			if !inFunc {
+				imports[bind] = dotted
+			}
 			emit(dotted, "", line)
 		case "aliased_import":
 			var modulePath, alias string
@@ -940,7 +968,9 @@ func (e *PythonExtractor) emitImport(m parser.QueryResult, filePath, fileID stri
 			if alias == "" || modulePath == "" {
 				continue
 			}
-			imports[alias] = modulePath
+			if !inFunc {
+				imports[alias] = modulePath
+			}
 			emit(modulePath, alias, line)
 		}
 	}
@@ -965,6 +995,7 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 		return
 	}
 	stmt := def.Node
+	inFunc := pyInsideFunction(stmt)
 	// Walk the statement's named children. The module is the first
 	// `dotted_name` (already captured); subsequent `dotted_name`
 	// children are imported names. `aliased_import` children carry
@@ -1004,7 +1035,9 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 			if name == "" {
 				continue
 			}
-			imports[name] = mod.Text + "." + name
+			if !inFunc {
+				imports[name] = mod.Text + "." + name
+			}
 			emitBinding(name, "", child)
 		case "aliased_import":
 			var importedName, alias string
@@ -1020,7 +1053,9 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 			if importedName == "" || alias == "" {
 				continue
 			}
-			imports[alias] = mod.Text + "." + importedName
+			if !inFunc {
+				imports[alias] = mod.Text + "." + importedName
+			}
 			emitBinding(importedName, alias, child)
 		}
 	}

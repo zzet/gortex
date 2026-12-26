@@ -6547,10 +6547,11 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 	// In Python, instantiating a class (`Foo()`) is syntactically a bare call
-	// with no `new` keyword. When no same-file function/method matches, bind
-	// a same-file class definition so constructor calls resolve and
-	// SynthPythonInit can link them to `__init__`.
-	if e.Kind == graph.EdgeCalls && isPythonSourcePath(e.FilePath) {
+	// with no `new` keyword. When no same-file function/method matches and the
+	// name is not shadowed locally (local variable, parameter, or function-local
+	// import), bind a same-file class definition so constructor calls resolve
+	// and SynthPythonInit can link them to `__init__`.
+	if e.Kind == graph.EdgeCalls && isPythonSourcePath(e.FilePath) && !pyLocalShadowed(e) && !pyLocalImported(e) {
 		var sameFileType *graph.Node
 		sameFileTypeCount := 0
 		for _, c := range candidates {
@@ -6586,7 +6587,7 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		bindImportCall(e, pick, resolutionImportClosure, stats)
 		return
 	}
-	if e.Kind == graph.EdgeCalls && isPythonSourcePath(e.FilePath) {
+	if e.Kind == graph.EdgeCalls && isPythonSourcePath(e.FilePath) && !pyLocalShadowed(e) {
 		if pick := r.pickImportedPythonTypeCallee(e.FilePath, candidates); pick != nil {
 			e.To = pick.ID
 			e.Origin = graph.OriginASTResolved
