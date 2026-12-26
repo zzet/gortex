@@ -585,11 +585,7 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 	// stamp. Look up only the remaining candidates in the selected view.
 	var rustAttrs map[string][]*graph.Edge
 	if len(rustFunctions) != 0 {
-		if reader, ok := g.(graph.EdgesByNodeIDsKindsReader); ok {
-			rustAttrs = reader.GetOutEdgesByNodeIDsKinds(rustFunctions, []graph.EdgeKind{graph.EdgeAnnotated})
-		} else {
-			rustAttrs = g.GetOutEdgesByNodeIDs(rustFunctions)
-		}
+		rustAttrs = graph.OutEdgesByNodeIDsOfKinds(g, rustFunctions, []graph.EdgeKind{graph.EdgeAnnotated})
 	}
 
 	// Resolve unresolved same-name evidence in one batched store query. These

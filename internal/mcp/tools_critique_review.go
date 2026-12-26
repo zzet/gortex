@@ -182,9 +182,15 @@ func parseCritiqueFindingsArg(req mcp.CallToolRequest) (findings []review.Findin
 	if args == nil {
 		return nil, false, nil
 	}
-	for _, name := range []string{"findings", "prior_review"} {
-		val, ok := args[name]
-		if !ok || val == nil {
+	for _, arg := range []struct {
+		name string
+		val  any
+	}{
+		{"findings", args["findings"]},
+		{"prior_review", args["prior_review"]},
+	} {
+		name, val := arg.name, arg.val
+		if val == nil {
 			continue
 		}
 		if s, isStr := val.(string); isStr {

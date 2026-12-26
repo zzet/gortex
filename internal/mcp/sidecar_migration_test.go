@@ -3,12 +3,15 @@
 package mcp
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/persistence"
 )
@@ -127,4 +130,80 @@ func TestNotebookManager_PersistsAcrossRestart(t *testing.T) {
 	require.True(t, ok, "entry survives a manager restart via the sidecar")
 	assert.Equal(t, "t1", got.Title)
 	assert.Equal(t, "b1", got.Body)
+}
+
+// A legacy store that could not be imported is reported in the log and
+// imported once it can be read again.
+func TestInitMemories_LegacyImportFailureIsLoggedAndRepeated(t *testing.T) {
+	cache := tempSidecarDir(t)
+	repo := "/tmp/migrate-memories-broken"
+	legacyDir := persistence.MemoriesDir(cache, repo)
+	require.NoError(t, os.MkdirAll(legacyDir, 0o755))
+	require.NoError(t, persistence.SaveMemories(legacyDir, &persistence.MemoryStore{
+		Entries: []persistence.MemoryEntry{{ID: "mem-legacy", Body: "legacy memory"}},
+	}))
+	files, err := os.ReadDir(legacyDir)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	legacy := filepath.Join(legacyDir, files[0].Name())
+	valid, err := os.ReadFile(legacy)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(legacy, []byte("damaged"), 0o644))
+
+	core, logs := observer.New(zap.WarnLevel)
+	(&Server{logger: zap.New(core)}).InitMemories(cache, repo)
+	var logged []string
+	for _, entry := range logs.All() {
+		logged = append(logged, fmt.Sprint(entry.ContextMap()["error"]))
+	}
+	require.Len(t, logged, 1)
+	assert.Contains(t, logged[0], legacy)
+
+	require.NoError(t, os.WriteFile(legacy, valid, 0o644))
+	core, logs = observer.New(zap.WarnLevel)
+	mm := newMemoryManager(cache, repo, zap.New(core))
+	assert.Empty(t, logs.All())
+	assert.True(t, mm.HasData(), "the repaired store is imported on the next start")
+}
+
+// When the first open fails, the retried open runs the import. A failed
+// import there is logged and repeated like one at the start, and the note
+// saved in the meantime does not stop the repeat.
+func TestNotesManager_LegacyImportFailureAfterARetriedOpenIsRepeated(t *testing.T) {
+	cache := tempSidecarDir(t)
+	repo := "/tmp/migrate-notes-retried-open"
+	legacyDir := persistence.NotesDir(cache, repo)
+	require.NoError(t, os.MkdirAll(legacyDir, 0o755))
+	require.NoError(t, persistence.SaveNotes(legacyDir, &persistence.NoteStore{
+		Entries: []persistence.NoteEntry{{ID: "note-legacy", Body: "legacy note"}},
+	}))
+	files, err := os.ReadDir(legacyDir)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	legacy := filepath.Join(legacyDir, files[0].Name())
+	valid, err := os.ReadFile(legacy)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(legacy, []byte("damaged"), 0o644))
+
+	// A directory in the way of the store file makes the first open fail.
+	blocker := persistence.DefaultSidecarPath(cache)
+	require.NoError(t, os.Mkdir(blocker, 0o755))
+	core, logs := observer.New(zap.WarnLevel)
+	nm := newNotesManager(cache, repo, zap.New(core))
+	require.Error(t, nm.openErr, "the first open must have failed")
+	require.Zero(t, logs.FilterMessage(legacyImportFailedMsg).Len())
+
+	require.NoError(t, os.Remove(blocker))
+	saved, err := nm.Save(persistence.NoteEntry{Body: "new note"})
+	require.NoError(t, err)
+	failed := logs.FilterMessage(legacyImportFailedMsg).All()
+	require.Len(t, failed, 1)
+	assert.Contains(t, fmt.Sprint(failed[0].ContextMap()["error"]), legacy)
+
+	require.NoError(t, os.WriteFile(legacy, valid, 0o644))
+	nm = newNotesManager(cache, repo, nil)
+	_, ok := nm.Get("note-legacy")
+	assert.True(t, ok, "the repaired store is imported on the next start")
+	_, ok = nm.Get(saved)
+	assert.True(t, ok, "the note saved in the meantime is kept")
 }
