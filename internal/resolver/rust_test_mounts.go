@@ -207,6 +207,13 @@ func (idx *rustMountIndex) loadScoped(scope frameworkExecutionScope, sites map[s
 		}
 	}
 	parents := make(map[string][]string)
+	mounts := make(map[string][]string) // folder -> files in it that a #[path] names
+	mount := func(target, file string) {
+		if parents[target] == nil {
+			mounts[path.Dir(target)] = append(mounts[path.Dir(target)], target)
+		}
+		parents[target] = append(parents[target], file)
+	}
 	var nested map[string]bool
 	for _, edges := range sites {
 		for _, e := range edges {
@@ -214,13 +221,11 @@ func (idx *rustMountIndex) loadScoped(scope frameworkExecutionScope, sites map[s
 				continue
 			}
 			if hint, _ := e.Meta["rust_path_hint"].(string); hint != "" {
-				target := path.Join(path.Dir(e.FilePath), hint)
-				parents[target] = append(parents[target], e.FilePath)
+				mount(path.Join(path.Dir(e.FilePath), hint), e.FilePath)
 				// An ordinary flat mod foo; uses foo/ as the base for
 				// inline children, unlike a crate root or a #[path] mount.
 				if e.Meta["rust_path_inline"] == true {
-					flat := path.Join(strings.TrimSuffix(e.FilePath, ".rs"), hint)
-					parents[flat] = append(parents[flat], e.FilePath)
+					mount(path.Join(strings.TrimSuffix(e.FilePath, ".rs"), hint), e.FilePath)
 				}
 			}
 			if id := rustAutoTestManifest(e.FilePath); id != "" {
@@ -275,6 +280,11 @@ func (idx *rustMountIndex) loadScoped(scope frameworkExecutionScope, sites map[s
 		follow(file)
 		for dir := path.Dir(file); !seen[dir]; dir = path.Dir(dir) {
 			seen[dir] = true
+			// The modules of a mounted file are in its folder. They have no
+			// #[path] of their own that leads back to the test.
+			for _, target := range mounts[dir] {
+				follow(target)
+			}
 			id := path.Join(dir, "Cargo.toml")
 			n := idx.g.GetNode(id)
 			if n == nil || n.Kind != graph.KindFile || !scope.repos[n.RepoPrefix] {
