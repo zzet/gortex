@@ -147,6 +147,7 @@ func TestConfiguredCountIgnoresUndetected(t *testing.T) {
 		{Name: "pi", Detected: true, Configured: true},
 		{Name: "codex", Detected: false},
 		{Name: "claude-code", Detected: true, Configured: true},
+		{Name: "failed", Detected: true, Configured: false},
 		{Name: "kiro", Detected: false},
 		nil,
 	}

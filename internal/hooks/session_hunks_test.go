@@ -99,8 +99,8 @@ func TestStopSessionHunksLinkedCheckout(t *testing.T) {
 	}
 
 	changes.GraphStatus = "pending"
-	if got := stopHook(t, hunkServer(t, changes), "edits", primary); !strings.Contains(got, "relations: pending") || !strings.Contains(got, "other/unverified: L8") {
-		t.Errorf("graph lag hid Git evidence: %s", got)
+	if got := stopHook(t, hunkServer(t, changes), "edits", primary); got != "" {
+		t.Errorf("Stop must stay silent while relations lag (#2766): %s", got)
 	}
 	state.VerifiedEdits[1].BeforeSHA256 = hunkDigest("intervening edit")
 	saveSessionState("broken", state)

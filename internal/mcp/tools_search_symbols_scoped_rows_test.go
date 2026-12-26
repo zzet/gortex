@@ -44,6 +44,34 @@ func TestSearchSymbolsScopedNeverScansAndRowsStayFlat(t *testing.T) {
 		require.Regexp(t, `^a/`, id)
 	}
 	require.Len(t, respIDs(payload[1]), 1)
+	for _, args := range []map[string]any{
+		{"query": "Close", "path": "n?t/*.go"},
+		{"query": "Close", "path": "net/*.go"},
+		{"query": "Close path:**/conn.go"},
+	} {
+		args["repo"], args["format"] = "a", "json"
+		out := resultJSON(t, callTool(t, srv, "search_symbols", args))
+		require.Equal(t, []string{"a/net/conn.go::Conn.Close"}, resultIDs(out))
+		require.Nil(t, out["filters_relaxed"])
+	}
+	miss := resultJSON(t, callTool(t, srv, "search_symbols", map[string]any{
+		"query": "Close", "kind": "method", "repo": "a", "path": "net/*_test.go", "format": "json",
+	}))
+	require.Empty(t, resultIDs(miss), "relaxing field clauses must not discard the path filter")
+	for _, tc := range []struct {
+		clause string
+		want   int
+	}{
+		{"path:net/*.go", 1}, // glob survives the language retry
+		{"path:net", 3},      // a sole inline literal can be relaxed
+	} {
+		out := resultJSON(t, callTool(t, srv, "search_symbols", map[string]any{
+			"query": "Close lang:py " + tc.clause, "repo": "a", "format": "json",
+		}))
+		require.Equal(t, true, out["filters_relaxed"], tc.clause)
+		require.Len(t, resultIDs(out), tc.want, tc.clause)
+		require.Contains(t, resultIDs(out), "a/net/conn.go::Conn.Close")
+	}
 	requireScopedReadsStayFlat(t, counter, func() {
 		for i := range 5 {
 			addSearchRowsRepo(t, store, fmt.Sprintf("unrelated%d", i))

@@ -66,6 +66,43 @@ func TestCritiqueReview_DisabledLLMKeepsAll(t *testing.T) {
 	require.False(t, out.LLMUsed)
 	require.Empty(t, out.Dropped)
 	require.Contains(t, strings.ToLower(out.Summary), "llm not configured")
+
+	// Nothing was adjudicated, so the given findings come back with their own
+	// verdict — an error finding must not turn into an APPROVE.
+	require.Equal(t, 3, out.Total)
+	require.Equal(t, 3, out.KeptCount)
+	require.Len(t, out.Kept, 3)
+	require.Equal(t, "nil-deref", out.Kept[0].Rule)
+	require.Equal(t, string(review.VerdictBlock), out.Verdict)
+}
+
+// TestCritiqueReview_DisabledLLMVerdict walks the verdict ladder and the other
+// input forms of the no-LLM path.
+func TestCritiqueReview_DisabledLLMVerdict(t *testing.T) {
+	srv := critiqueTestServer(t)
+	for _, tc := range []struct {
+		name    string
+		args    map[string]any
+		verdict review.Verdict
+		kept    int
+	}{
+		{"warning only", map[string]any{"findings": `[{"rule":"w","severity":"warning"}]`}, review.VerdictReview, 1},
+		{"prior_review alias", map[string]any{"prior_review": `[{"rule":"c","severity":"critical"}]`}, review.VerdictBlock, 1},
+		{"no findings", map[string]any{"findings": `[]`}, review.VerdictApprove, 0},
+		{"findings derived from a diff", map[string]any{
+			"diff": "diff --git a/app.py b/app.py\nnew file mode 100644\n--- /dev/null\n+++ b/app.py\n@@ -0,0 +1,2 @@\n+def f(x=[]):\n+    return x\n",
+		}, review.VerdictReview, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := decodeCritique(t, callToolByName(t, srv, context.Background(), "critique_review", tc.args))
+			require.Equal(t, string(tc.verdict), out.Verdict)
+			require.Equal(t, tc.kept, out.KeptCount)
+			require.False(t, out.LLMUsed)
+		})
+	}
+
+	res := callToolByName(t, srv, context.Background(), "critique_review", map[string]any{"findings": "{ not json"})
+	require.True(t, res.IsError, "malformed findings must not read as approved")
 }
 
 // TestCritiqueReview_GarbageLLMKeepsAll proves an unparseable model response is a
@@ -162,6 +199,36 @@ func TestCritiqueReview_MaxBytesBudget(t *testing.T) {
 	})
 	require.False(t, res.IsError)
 	require.LessOrEqual(t, len(toolText(res)), 4096, "the response respects a tight byte budget")
+}
+
+// Findings are critiqued against the changeset diff. When git cannot produce
+// it, the call fails before the model is asked.
+func TestCritiqueReview_GitFailureIsAnError(t *testing.T) {
+	dir, _, _, _ := siblingDiffGitRepo(t)
+	srv := indexedSiblingServer(t, dir)
+	var prompts []string
+	srv.critiqueLLMGenOverride = func() review.LLMGen {
+		return func(_ context.Context, prompt string, _ int) (string, error) {
+			prompts = append(prompts, prompt)
+			return "[]", nil
+		}
+	}
+	call := func(base string) (bool, string) {
+		res := callToolByName(t, srv, t.Context(), "critique_review", map[string]any{
+			"findings": critiqueFindingsJSON, "base": base,
+		})
+		return res.IsError, toolText(res)
+	}
+
+	isErr, text := call("no-such-ref")
+	require.True(t, isErr, "got: %s", text)
+	require.Contains(t, text, "git diff failed")
+	require.Empty(t, prompts, "the model must not be asked without the diff")
+
+	isErr, text = call("base-ref")
+	require.False(t, isErr, "got: %s", text)
+	require.Len(t, prompts, 1)
+	require.Contains(t, prompts[0], "diff --git")
 }
 
 // TestCritiqueReview_InvalidFindingsJSON returns a structured error for malformed

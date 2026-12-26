@@ -187,7 +187,7 @@ func init() {
 	daemonStartCmd.Flags().StringVar(&daemonToolsMode, "tools-mode", "",
 		"how a --tools preset hides tools: hide (remove from tools/list + block calls) or defer (keep reachable via tools_search). Default hide")
 	daemonLogsCmd.Flags().IntVarP(&daemonTail, "tail", "n", 50,
-		"show only the last N log lines")
+		"show only the last N log lines (<= 0 shows every line)")
 	daemonStatusCmd.Flags().BoolVarP(&daemonStatusWatch, "watch", "w", false,
 		"continuously refresh the status until interrupted (alt-screen buffer)")
 	daemonStatusCmd.Flags().DurationVar(&daemonStatusInterval, "interval", 2*time.Second,
@@ -3040,6 +3040,9 @@ func daemonControlClient() (*daemon.Client, error) {
 // tailLines returns the last n lines of f. Used by `daemon logs`. Small
 // implementation — log files are capped at a few MB so we can afford a
 // full read and slice rather than seeking from the end.
+//
+// n <= 0 means "every line": a negative --tail made the trim slice past the
+// end of the buffer (out[len(out)-n:]) and panic with a slice out of range.
 func tailLines(f io.Reader, n int) ([]string, error) {
 	buf, err := io.ReadAll(f)
 	if err != nil {
@@ -3057,7 +3060,7 @@ func tailLines(f io.Reader, n int) ([]string, error) {
 	if start < len(buf) {
 		out = append(out, string(buf[start:]))
 	}
-	if len(out) > n {
+	if n > 0 && len(out) > n {
 		out = out[len(out)-n:]
 	}
 	return out, nil

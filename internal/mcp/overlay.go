@@ -291,6 +291,16 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			}
 			ctx = withBareOwnerExclusions(ctx, excluded)
 		}
+		if controlOperation == "detect_changes" && detectPublicationRequested(req) {
+			publication, refusal := s.prepareDetectPublication(ctx, req, freshness)
+			if refusal != nil {
+				return refusal, nil
+			}
+			ctx = context.WithValue(ctx, detectPublicationKey{}, publication)
+			// An explicit route wait spends only what remains of the same bound.
+			freshness = publication.freshness
+			viewless = viewless || publication.status != mutationGraphFresh
+		}
 		ctx = s.withMutationPublicationStamps(ctx, req.Params.Name)
 		byteCtx, byteView, releaseByte, byteRefusal := s.prepareByteEditAuthority(ctx, &req, selector, freshness, capabilities)
 		if byteRefusal != nil {

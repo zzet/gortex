@@ -49,6 +49,7 @@ func TestAbsolutePathFilterMapsToTheTrackedRepository(t *testing.T) {
 			"root from outside":      {outside, stack.repoRoot},
 			"file from its own repo": {stack.repoRoot, filepath.Join(stack.repoRoot, "keep.go")},
 			"file from a sibling":    {stack.siblingRoot, filepath.Join(stack.repoRoot, "keep.go")},
+			"glob from a sibling":    {stack.siblingRoot, filepath.Join(stack.repoRoot, "ke?p.go")},
 		} {
 			t.Run(tool.name+"/"+name, func(t *testing.T) {
 				res, err := stack.callHandler(t, tc.cwd, tool.name,
