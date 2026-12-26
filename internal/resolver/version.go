@@ -150,7 +150,14 @@ import (
 // A commit or working-tree layer no longer hides the outgoing links that other
 // files record at a builtin or at an external symbol of the type checker, so
 // stored layers that hide them must rebuild.
-const ResolutionSemanticsVersion = 36
+// The import of a dotted Python module (`import a.b`, `from a.b import f`) binds
+// to the module's file in the repository, not to an external package.
+// The parts of a C# `partial` type each keep their own outgoing links, so a save
+// or a deletion of one part leaves the links of the others.
+// A call of a Python class also counts as a call of its `__init__` method.
+// A qualified C++ call ends only in the namespace or class in front of it, or
+// stays open.
+const ResolutionSemanticsVersion = 37
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
