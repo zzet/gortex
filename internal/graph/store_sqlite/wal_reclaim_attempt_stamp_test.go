@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/platform"
 )
 
 // Every reclaim attempt that ran gets a line with its stamp, whatever its
@@ -27,7 +29,7 @@ func TestWALReclaimLogsEveryAttemptThatRan(t *testing.T) {
 
 	abandoned := walReclaimResult{
 		outcome: walReclaimSkipped, reason: "build_lane_busy", began: true,
-		bytesBefore: 2 << 30, started: started, elapsed: 21 * time.Second, processCPU: 13 * time.Second,
+		bytesBefore: 2 << 30, started: started, elapsed: 21 * time.Second, processCPU: 13 * time.Second, processCPUKnown: true,
 		laneAtStart: false, laneAtEnd: true,
 		framesBefore: walIndexSnapshot{MxFrame: 560000, NBackfill: 120}, framesAfter: walIndexSnapshot{MxFrame: 561000, NBackfill: 120, NBackfillAttempted: 560000},
 		framesKnown: true,
@@ -68,4 +70,26 @@ func TestWALReclaimRefusalReportsTheLogSize(t *testing.T) {
 	require.True(t, res.framesKnown, "every attempt carries the wal-index before and after")
 	require.Positive(t, res.framesBefore.MxFrame)
 	require.Contains(t, res.stampSuffix(), "wal_frames=")
+}
+
+// The stamp's process CPU is measured on every platform that reports it, and
+// left out, not written as 0, where there is no sample.
+func TestWALReclaimStampReportsTheProcessCPU(t *testing.T) {
+	if _, err := platform.ProcessCPUTime(); err != nil {
+		t.Skipf("no process CPU time here: %v", err)
+	}
+	store := openPayloadStore(t)
+	// The lane is asked between the attempt's two samples.
+	store.SetBuildLaneBusy(func() bool {
+		start := platform.MarkProcessCPU()
+		for used := time.Duration(0); used <= 0; used, _ = platform.MarkProcessCPU().Since(start) {
+		}
+		return true
+	})
+	res := store.reclaimWALOnce(walReclaimConfig{thresholdBytes: 1}, store.writerDB, store.dbPath+"-wal")
+	require.Positive(t, res.processCPU)
+	require.Contains(t, res.stampSuffix(), " process_cpu=")
+
+	unmeasured := walReclaimResult{started: time.Now(), elapsed: time.Second}
+	require.Contains(t, unmeasured.stampSuffix(), " elapsed=1s lane_busy_start=false")
 }

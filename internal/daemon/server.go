@@ -623,6 +623,9 @@ func (s *Server) handshake(conn net.Conn, reader *bufio.Reader) (*Session, error
 		DaemonInstance: s.instanceID,
 		DaemonProtocol: &protocol,
 	}
+	if h.Mode == ModeMCP && h.Role == RoleHook && s.currentDispatcher() != nil {
+		ack.HookBatchEvidence = "v2"
+	}
 	// Stamp warmup state so the client can tell a still-warming daemon from a
 	// ready one. The session is established either way — Warming is advisory.
 	if readyFn := s.currentReadiness(); readyFn != nil {

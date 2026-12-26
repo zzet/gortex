@@ -40,7 +40,9 @@ func main() {
 	}
 
 	if *smoke {
-		smokeReport(requested, *format, *out)
+		if err := smokeReport(requested, *format, *out); err != nil {
+			die("write smoke report: %v", err)
+		}
 		return
 	}
 
@@ -149,8 +151,9 @@ func resolveAdapters(spec string) ([]adapter, error) {
 
 // smokeReport prints one row per requested adapter showing
 // available / not-available with the install hint. Output respects
-// --format; default markdown.
-func smokeReport(adapters []adapter, format, out string) {
+// --format; default markdown. Returns any error writing the report so
+// a bad --out path surfaces instead of silently succeeding.
+func smokeReport(adapters []adapter, format, out string) error {
 	if strings.ToLower(format) == "json" {
 		rows := make([]map[string]any, 0, len(adapters))
 		for _, a := range adapters {
@@ -164,9 +167,11 @@ func smokeReport(adapters []adapter, format, out string) {
 			}
 			rows = append(rows, row)
 		}
-		raw, _ := json.MarshalIndent(rows, "", "  ")
-		_ = writeOutput(out, append(raw, '\n'))
-		return
+		raw, err := json.MarshalIndent(rows, "", "  ")
+		if err != nil {
+			return err
+		}
+		return writeOutput(out, append(raw, '\n'))
 	}
 	var b strings.Builder
 	fmt.Fprintln(&b, "# Baseline-adapter smoke check")
@@ -184,7 +189,7 @@ func smokeReport(adapters []adapter, format, out string) {
 		}
 		fmt.Fprintf(&b, "| %s | %s | %s |\n", a.Name(), mark, why)
 	}
-	_ = writeOutput(out, []byte(b.String()))
+	return writeOutput(out, []byte(b.String()))
 }
 
 // ndcgAt10 computes NDCG@10 across the result set. Per query: gain

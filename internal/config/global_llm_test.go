@@ -36,7 +36,7 @@ llm:
 	assert.Equal(t, "/opt/models/qwen.gguf", gc.LLM.Local.Model)
 	assert.Equal(t, "chatml", gc.LLM.Local.Template)
 	assert.Equal(t, 4096, gc.LLM.Local.Ctx)
-	assert.Equal(t, 999, gc.LLM.Local.GPULayers)
+	assert.Equal(t, new(999), gc.LLM.Local.GPULayers)
 	assert.Equal(t, "claude-sonnet-4-6", gc.LLM.Anthropic.Model)
 }
 
@@ -48,7 +48,7 @@ func TestGlobalConfig_MergeLLMInto_FillsZeroFields(t *testing.T) {
 			Model:     "/global/qwen.gguf",
 			Template:  "chatml",
 			Ctx:       4096,
-			GPULayers: 999,
+			GPULayers: new(999),
 		},
 	}}
 
@@ -58,7 +58,7 @@ func TestGlobalConfig_MergeLLMInto_FillsZeroFields(t *testing.T) {
 	assert.Equal(t, "/global/qwen.gguf", got.Local.Model)
 	assert.Equal(t, "chatml", got.Local.Template)
 	assert.Equal(t, 4096, got.Local.Ctx)
-	assert.Equal(t, 999, got.Local.GPULayers)
+	assert.Equal(t, new(999), got.Local.GPULayers)
 }
 
 func TestGlobalConfig_MergeLLMInto_LocalWinsPerField(t *testing.T) {
@@ -140,4 +140,24 @@ func TestExpandHome(t *testing.T) {
 	for _, tc := range cases {
 		assert.Equal(t, tc.want, expandHome(tc.in), "in=%q", tc.in)
 	}
+}
+
+func TestMergeLLMInto_LocalModelSettings(t *testing.T) {
+	dir := t.TempDir()
+	globalPath := filepath.Join(dir, "global.yaml")
+	require.NoError(t, os.WriteFile(globalPath, []byte("llm:\n  local:\n    gpu_layers: 0\n    idle_ttl: 15m\n"), 0o644))
+	global, err := LoadGlobal(globalPath)
+	require.NoError(t, err)
+	inherited := global.MergeLLMInto(llm.Config{}).ApplyDefaults()
+	assert.Equal(t, new(0), inherited.Local.GPULayers)
+	assert.Equal(t, "15m", inherited.Local.IdleTTL)
+
+	repoPath := filepath.Join(dir, "repo.yaml")
+	require.NoError(t, os.WriteFile(repoPath, []byte("llm:\n  local:\n    gpu_layers: 0\n    idle_ttl: off\n"), 0o644))
+	repo, err := Load(repoPath)
+	require.NoError(t, err)
+	global.LLM.Local.GPULayers = new(8)
+	overridden := global.MergeLLMInto(repo.LLM).ApplyDefaults()
+	assert.Equal(t, new(0), overridden.Local.GPULayers)
+	assert.Equal(t, "off", overridden.Local.IdleTTL)
 }
