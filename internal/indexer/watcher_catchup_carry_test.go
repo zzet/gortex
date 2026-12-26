@@ -94,7 +94,7 @@ func (f *catchupCarryFixture) save(t *testing.T, name, content string) *Mutation
 
 // park lands content and leaves its whole catch-up behind, as a hold with a
 // newer edit waiting does.
-func (f *catchupCarryFixture) park(t *testing.T, name, content string) *catchupHold {
+func (f *catchupCarryFixture) park(t *testing.T, name, content string, saved ...string) *catchupHold {
 	t.Helper()
 	path := filepath.Join(f.root, name)
 	require.NoError(t, os.WriteFile(path, []byte(content), 0600))
@@ -102,7 +102,11 @@ func (f *catchupCarryFixture) park(t *testing.T, name, content string) *catchupH
 		landing: &catchupLanding{watcher: f.watcher, path: path}}
 	mode := f.watcher.pointRelationsMode(path, 0, nil)
 	mode.hold = hold
-	result, err := f.mi.incrementalReindexRepoRawMode("repo", []string{path}, mode)
+	paths := []string{path}
+	for _, other := range saved {
+		paths = append(paths, filepath.Join(f.root, other))
+	}
+	result, err := f.mi.incrementalReindexRepoRawMode("repo", paths, mode)
 	require.NoError(t, err)
 	require.True(t, result.catchupParked)
 	return hold
