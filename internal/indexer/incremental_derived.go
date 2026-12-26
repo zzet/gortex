@@ -501,6 +501,12 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		report.CrossRepoMs = time.Since(phase).Milliseconds()
 		notePassFaults("cross_repo")
 	}
+	if prior != nil && len(prior.values) > 0 {
+		phase = time.Now()
+		report.Framework += resolver.ResolveFnValuesAgain(mi.graph, prior.values)
+		report.FrameworkMs += time.Since(phase).Milliseconds()
+		notePassFaults("framework")
+	}
 	if merged.Flags.Has(DerivedInvalidatesContracts) {
 		phase = time.Now()
 		report.Contracts = mi.ReconcileContractEdgesForFrontier(merged)

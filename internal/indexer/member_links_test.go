@@ -224,7 +224,7 @@ func movedFieldForms() map[string]map[string]string {
 		maps.Copy(files, extra)
 		return files
 	}
-	return map[string]map[string]string{
+	forms := map[string]map[string]string{
 		"a field of the package": form(map[string]string{
 			"pkg/shapes/crate.go": "package shapes\n\ntype Crate struct{ Size int }\n\nfunc (c Crate) Holds(b *Box) int { return b.Size }\n\nfunc (c Crate) Room() int { return c.Size }\n",
 			"pkg/shapes/print.go": "package shapes\n\nimport \"fmt\"\n\nfunc Print(b *Box) { fmt.Println(b.Size) }\n",
@@ -237,6 +237,10 @@ func movedFieldForms() map[string]map[string]string {
 			"lib/shapes/box.go": "package shapes\n\ntype Box struct{ Size int }\n\nfunc Width(b *Box) int { return b.Size }\n",
 		}),
 	}
+	method := maps.Clone(forms["a field of the package"])
+	method["pkg/shapes/ring.go"] = "package shapes\n\ntype Ring struct{}\n\nfunc (r Ring) Size() int { return 0 }\n"
+	forms["a field and a method of the package"] = method
+	return forms
 }
 
 const (
@@ -424,11 +428,7 @@ func TestWorktreeFieldUsesFindATypeDeclaredInALaterSave(t *testing.T) {
 		}
 		return out
 	}
-	forms := movedFieldForms()
-	method := maps.Clone(forms["a field of the package"])
-	method["pkg/shapes/ring.go"] = "package shapes\n\ntype Ring struct{}\n\nfunc (r Ring) Size() int { return 0 }\n"
-	forms["a field and a method of the package"] = method
-	for form, files := range forms {
+	for form, files := range movedFieldForms() {
 		for _, name := range []string{"old file first", "users saved in between"} {
 			t.Run(form+"/"+name, func(t *testing.T) {
 				f, _, l := mcpChainFixture(t, files, false)
