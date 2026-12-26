@@ -511,9 +511,13 @@ Current Codex hook coverage:
 | Bash `PreToolUse` | Advises by default; `deny` hard-blocks graph-detectable fallback reads/searches; `rewrite` converts only an unambiguous indexed `cat <source>` into the exact public `gortex call read` mirror. Compound or ambiguous commands remain advisory. A shell command that would *rewrite* indexed source — `sed -i` / `perl -pi`, a `>` / `>>` redirect, `tee`, or an inline interpreter script opening the path for writing (or reading it and writing it back) — gets the same redirect Edit and Write get, escalating to a hard block under `GORTEX_HOOK_BLOCK_EDIT`. Writing a path the daemon does not know is a new file and passes through. Inline Python (`python3 -c`, a `python3 - <<EOF` heredoc, also behind `uv run` / `env` / `timeout` and, for inline scripts and nested shells only, `exec` / `nohup` / `setsid` / `nice` / `command` / `nvm exec` / `direnv exec` — not `chroot` or other roots/hosts) is parsed with the tree-sitter Python grammar: a script that opens an indexed source file — by literal path, or through a variable holding one — gets the verdict Read gets, and a script that reads a file and writes it back is an edit and gets the shell-write answer above; `os.open` with literal read-only `os.O_*` flags is a read, and with write flags gets the shell-write answer unless the rest of the command is denied. A command run as text — the `-c` string of `bash` / `sh` / `dash` / `zsh`, or a literal command line passed to `os.system`, `os.popen` or `subprocess` — gets the whole Bash answer, one level deep, where its working directory is known. A script that walks a literal directory and reads the files it finds gets the deny Grep with that `path:` gets when the daemon reports source under it. Only the loops agents write for this are matched, whole: `for root, dirs, files in os.walk(…)` with one `for f in files`, `for f in os.listdir(…)`, or `for p in glob.glob(…)` / `Path(…).rglob(…)`, with optional `'.git' in root` prunes and an optional `endswith` filter (or one `and` a test on the file's contents), where the file's name and path are only built into the path, read, printed or filtered. As with Grep's `glob`, a walk filtered to docs or data passes; so does any other loop shape, a script that writes a path it builds (a codemod is an edit), and one that only lists names. A standalone syntax check (`ast.parse(open(p).read())` whose result is discarded), data files, paths outside the tracked repos, scripts that do not parse, and other interpreters pass through; so does a relative path after a `cd`, a `chdir`, or a launcher option (`env -C`, `uv run --directory`) the hook cannot follow. |
 | Gortex MCP `read` `PreToolUse` | Advises broad file/editing-context reads by default; `deny` blocks them; `rewrite` preserves the request and adds `options.compress_bodies=true`. Selector-driven reads with no explicit operation are covered. |
 | Bash `PostToolUse` | Adds graph context for grep/search, source reads, and conservative file-list shapes: `find -name`, `fd`, `ls`, `tree -fi`, and `git ls-files`; bounded `sed`/`awk` reads get file graph context. Execution-capable or ambiguous forms are no-ops. |
-| `apply_patch` `PostToolUse` | Runs `detect_changes`, extracts affected symbol IDs, then reports tests, guards, and contracts. The completed mutation is never rolled back by the hook. Codex payloads carry no `session_id`, so this path reports the whole working tree with an explicit label instead of attributing the diff to the session. |
+| Gortex `edit.batch` and `batch_edit` | The default advisory install does not request evidence automatically. Explicit `commit_evidence` requests keep their chosen version. In `rewrite` mode, Gortex can add `v2` for a trusted local server advertising support. When evidence is requested, Gortex checks the file on disk and reconstructs the original in memory before crediting the session. Otherwise it records the intended paths, not verified changes. Previews and status lookups record neither. |
+| `apply_patch` and single-file Gortex edits | Records the targets at `PreToolUse` so they remain in scope alongside verified batches. These path records do not verify individual changes. |
+| `apply_patch` `PostToolUse` | Runs `detect_changes`, extracts affected symbol IDs, then reports tests, guards, and contracts. The completed mutation is never rolled back by the hook. If the host omits `session_id`, the report covers the whole working tree and says so. |
 | `UserPromptSubmit` | Re-surfaces prompt-relevant indexed symbols on every turn so long sessions do not rely on the initial reminder alone. |
 | `gortex init --hooks-only` | Refreshes Codex hooks without rewriting the MCP server config, `AGENTS.md`, or other adapter surfaces. |
+
+**Batch rewrite permissions:** Codex requires an explicit `allow` with rewritten input. Gortex only adds evidence in `acceptEdits`, `auto` or `bypassPermissions` mode. This gives the hook's approval, not just a hint. Codex can still require separate MCP tool approval. To leave approval entirely to Codex, keep the advisory default and request `commit_evidence` explicitly.
 
 Postures:
 
@@ -672,21 +676,40 @@ Lifecycle hooks and read-only graph subagents live in the external
 omp plugin install github:gortexhq/ohmypi
 ```
 
+In OMP's `bash` tool, run `mcp-gortex <command> --help` for arguments,
+for example `mcp-gortex explore --help`. To send the full argument object:
+
+```bash
+mcp-gortex explore -j '{"operation":"task","task":"Trace the configuration loader"}'
+```
+
+In JavaScript `eval`, the equivalent is
+`await gortex.explore({operation:"task",task:"Trace the configuration loader"})`
+(see `help://eval/gortex`). If your version lists individual MCP tools instead,
+use those names directly. MCP tool identifiers are not shell commands.
+
 ### opencode
 
 The MCP config is written to a root `opencode.json` (or merged into an
 existing `opencode.json` / `opencode.jsonc`) — the files OpenCode
 actually reads. It does **not** read `.opencode/config.json`, which
-Gortex wrote historically. OpenCode's schema also differs from the
-canonical form: top-level `mcp.<name>` (not `mcpServers`), `command` is
-an array, env key is `environment`, plus a `$schema` pointer at
-`https://opencode.ai/config.json`.
+Gortex wrote historically. Project files always use `mcp.gortex` so
+teammates on OpenCode 1 and 2 can share them.
+
+In the user config, `gortex install` uses `mcp.gortex` on OpenCode 1.
+On OpenCode 2 it registers `mcp.servers.gortex` with `codemode: false`
+for direct calls, retaining custom commands, environment variables and
+disabled status when migrating an existing server. An `enabled` override
+without a server `type` stays in place. Global uninstall recognizes both
+layouts.
 
 ### openclaw
 
 Config lives at `~/.openclaw/openclaw.json`. OpenClaw advertises
 JSON5 but accepts strict JSON, which is what we emit. Servers go
-under `mcp.servers.<name>`.
+under `mcp.servers.<name>`. A file with JSON5 beyond comments and
+trailing commas, such as unquoted keys, is left as it is; setup then
+names the entry to add by hand.
 
 ### pi
 
@@ -714,8 +737,9 @@ presence, so stdio servers don't need a type field.
 
 **Path changed in 2026.** Current canonical path is
 `~/.codeium/mcp_config.json`. The legacy
-`~/.codeium/windsurf/mcp_config.json` is left in place unless
-`--force` is passed, which removes it as part of the migration.
+`~/.codeium/windsurf/mcp_config.json` is left in place. `--force`
+removes only the `gortex` entry from it and keeps your other servers.
+If nothing else is left, the file is moved to a `.bak-<time>` backup.
 
 ### zed
 
@@ -734,6 +758,9 @@ Each entry takes `source: "custom"` alongside the usual
 - **Config file malformed**: If an adapter finds invalid JSON/TOML
   it writes a `.bak` sibling before replacing the file with the
   merged result. Check alongside the original.
+- **Comments are gone**: Setup writes plain JSON. If it merged into a
+  settings file with comments (Zed, VS Code, OpenClaw, Gemini CLI,
+  `.jsonc`), the original is next to it as `.bak-<time>`.
 - **Hook command points at `/tmp/…`**: `gortex init` heals stale
   ephemeral paths automatically on re-run.
 - **"Already configured" but tools missing**: re-run with

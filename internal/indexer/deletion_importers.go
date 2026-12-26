@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -533,6 +534,16 @@ func recordDeletedReuseKeys(keys map[reuseKey]struct{}, e *graph.Edge, target *g
 	}
 }
 
+// importerOnDisk reports whether an importer can be read again.
+func (idx *Indexer) importerOnDisk(abs string) bool {
+	info, err := os.Stat(abs)
+	present := err == nil && !info.IsDir()
+	// A build that proves its reads records the answer: an importer
+	// skipped as gone is a payload that holds none of its rows.
+	idx.contentProof.probe(abs, present, true)
+	return present
+}
+
 // forceReparse reports that filePath must be re-derived from source in this
 // batch even when its bytes and stored fingerprints say it is unchanged.
 func (idx *Indexer) forceReparse(filePath string) bool {
@@ -601,18 +612,18 @@ func rustGraphCrate(path string) string {
 }
 
 func (idx *Indexer) isDeletionImporter(filePath string) bool {
-	if len(idx.deletionImporters) == 0 {
+	if len(idx.deletionImporterKeys) == 0 {
 		return false
 	}
-	_, ok := idx.deletionImporters[filepath.Clean(filePath)]
+	_, ok := idx.deletionImporterKeys[filepath.Clean(filePath)]
 	return ok
 }
 
 func (idx *Indexer) deletedImporterReuseKeys(filePath string) map[reuseKey]struct{} {
-	if len(idx.deletionImporters) == 0 {
+	if len(idx.deletionImporterKeys) == 0 {
 		return nil
 	}
-	return idx.deletionImporters[filepath.Clean(filePath)]
+	return idx.deletionImporterKeys[filepath.Clean(filePath)]
 }
 
 func (idx *Indexer) deletionLineReuse(stage *incrementalBatchStage) map[lineReuseKey]*reuseVal {
@@ -726,7 +737,7 @@ func phpThisPropertyCalls(line, method string) []string {
 // call the reparse left unresolved would otherwise stay unresolved while a
 // fresh index fans it out.
 func (idx *Indexer) dispatchDeletionImporterPHP(stages []*incrementalBatchStage) {
-	if idx == nil || idx.resolver == nil || len(idx.deletionImporters) == 0 {
+	if idx == nil || idx.resolver == nil || len(idx.deletionImporterKeys) == 0 {
 		return
 	}
 	var files []string
@@ -813,6 +824,35 @@ func (idx *Indexer) forceReparseDropsResolutions(filePath string) bool {
 	}
 	_, forced := idx.forcedReparse[filepath.Clean(filePath)]
 	return forced
+}
+
+// linksOfDeletionImporter returns what the importer of a deleted file keeps of its reuse.
+// For a Rust file whose content is as it was, those are the proven links to Rust files that
+// the batch neither deletes nor changes. While a type moves, two files declare it for a moment.
+// If its callers are read again just then, because yet another file goes, the rules cannot
+// tell the two apart, and the only other type with a method of the name would get the call.
+func (idx *Indexer) linksOfDeletionImporter(stage *incrementalBatchStage) map[reuseKey]*reuseVal {
+	if _, importer := idx.deletionImporters[stage.graphPath]; !importer || !strings.HasSuffix(stage.graphPath, ".rs") ||
+		stage.resolutionStale || !idx.IndexedContentMatches(stage.relPath, stage.src) {
+		return nil
+	}
+	maps.DeleteFunc(stage.reuse, func(_ reuseKey, val *reuseVal) bool {
+		if val == nil {
+			return false
+		}
+		file, _, _ := strings.Cut(val.to, "::")
+		_, importer := idx.deletionImporters[file]
+		_, read := idx.deletionReparsePaths[file]
+		return !strings.HasSuffix(file, ".rs") || read && !importer || graph.OriginRank(val.origin) < graph.OriginRank(graph.OriginASTResolved)
+	})
+	// The content is as it was, so the line tells an open call from a linked one of its name.
+	for _, open := range stage.priorPending {
+		name := reuseIdentifier(graph.UnresolvedName(open.To))
+		if val := stage.reuse[reuseKey{from: open.From, kind: open.Kind, recv: edgeReceiverType(open), qualifier: edgeBindingQualifier(open).reuseKey(), name: name}]; val != nil {
+			val.openAt = append(val.openAt, open.Line)
+		}
+	}
+	return stage.reuse
 }
 
 // withoutEdgesRecordedAt drops, from an in-edge index, the edges recorded at

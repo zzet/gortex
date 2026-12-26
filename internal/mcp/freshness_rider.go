@@ -886,11 +886,7 @@ func freshnessTargets(name string, req mcp.CallToolRequest) (scope string, ids, 
 			return "relations", ids, nil
 		}
 	case "get_edit_plan", "explain_change_impact", "check_guards":
-		for _, id := range strings.Split(req.GetString("ids", ""), ",") {
-			if id = strings.TrimSpace(id); id != "" {
-				ids = append(ids, id)
-			}
-		}
+		ids = splitSymbolIDField(req.GetString("ids", ""))
 		if len(ids) > 0 {
 			return "relations", ids, nil
 		}
@@ -1109,7 +1105,7 @@ type toolFreshnessBudget struct {
 
 func isRoutedPaginatedTool(name string) bool {
 	switch name {
-	case "diff_context", "winnow_symbols", "prefetch_context", "search_symbols":
+	case "diff_context", "review_patch", "winnow_symbols", "prefetch_context", "search_symbols":
 		return true
 	default:
 		return false
@@ -1677,6 +1673,10 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 			encoded, _ := json.Marshal(fields)
 			return responseBudgetError(len(encoded), budget)
 		}
+		if req.Params.Name == "review_patch" {
+			// The cursor commits to the exact bytes delivered, even inside a line.
+			return responseBudgetError(len(body), budget)
+		}
 		if req.Params.Name == "diff_context" {
 			if encoded, ok := fitDiffContextFreshnessJSON(ctx, fields, req, budget); ok {
 				return rebuildTextResult(res, string(encoded))
@@ -1716,6 +1716,9 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 			return rebuildTextResult(res, string(encoded))
 		}
 		return responseBudgetError(len(encoded), budget)
+	}
+	if req.Params.Name == "review_patch" {
+		return responseBudgetError(len(body), budget)
 	}
 	if strings.HasPrefix(body, wire.Tag) {
 		trimmed := trimGCXSections([]byte(body), budget, true)

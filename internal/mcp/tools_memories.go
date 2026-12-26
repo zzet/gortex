@@ -119,7 +119,7 @@ func (s *Server) handleStoreMemory(ctx context.Context, req mcp.CallToolRequest)
 	id := strings.TrimSpace(req.GetString("id", ""))
 	body := req.GetString("body", "")
 	title := strings.TrimSpace(req.GetString("title", ""))
-	symbolIDs := splitCSV(req.GetString("symbol_ids", ""))
+	symbolIDs := splitSymbolIDField(req.GetString("symbol_ids", ""))
 	filePaths := splitCSV(req.GetString("file_paths", ""))
 	tags := splitCSV(req.GetString("tags", ""))
 	kind := strings.TrimSpace(req.GetString("kind", ""))
@@ -378,7 +378,7 @@ func (s *Server) handleSurfaceMemories(ctx context.Context, req mcp.CallToolRequ
 
 	opts := SurfaceOptions{
 		Task:              strings.TrimSpace(req.GetString("task", "")),
-		SymbolIDs:         splitCSV(req.GetString("symbol_ids", "")),
+		SymbolIDs:         splitSymbolIDField(req.GetString("symbol_ids", "")),
 		FilePaths:         splitCSV(req.GetString("file_paths", "")),
 		Limit:             req.GetInt("limit", 10),
 		ExcerptCap:        req.GetInt("excerpt_chars", 320),

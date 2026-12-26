@@ -38,3 +38,20 @@ func TestGeminiGlobalModeWritesUserSettings(t *testing.T) {
 		t.Fatalf("gortex missing: %v", servers)
 	}
 }
+
+// TestGeminiKeepsCommentedSettings: Gemini CLI reads its settings.json with
+// comments, and the user's own hooks are in the same file.
+func TestGeminiKeepsCommentedSettings(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	env.Mode = agents.ModeGlobal
+	path := configPath(env)
+	agentstest.AssertCommentedConfigKept(t, New(), env, path, "mcpServers")
+	hooks, _ := agentstest.ReadJSON(t, path)["hooks"].(map[string]any)
+	if groups, _ := hooks["SessionStart"].([]any); len(groups) != 2 {
+		t.Errorf("want the user's hook and ours, got %v", groups)
+	}
+
+	env, _ = agentstest.NewEnv(t)
+	env.Mode = agents.ModeGlobal
+	agentstest.AssertBrokenConfigBackedUp(t, New(), env, configPath(env))
+}

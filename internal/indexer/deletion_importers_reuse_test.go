@@ -1084,11 +1084,11 @@ func TestDeletionImporterSingleFileFallbackKeepsConfirmedLink(t *testing.T) {
 
 	importers, keys, lines := idx.deletionImporterFiles([]string{"App/Util/Helper.php"})
 	require.NotEmpty(t, importers)
-	idx.deletionImporters = keys
+	idx.deletionImporterKeys = keys
 	idx.deletionImporterLines = lines
 	idx.phpDeletionDispatchOnce = true
 	t.Cleanup(func() {
-		idx.deletionImporters, idx.deletionImporterLines = nil, nil
+		idx.deletionImporterKeys, idx.deletionImporterLines = nil, nil
 		idx.phpDeletionDispatchOnce = false
 		idx.phpDeletionDispatchFiles = nil
 	})

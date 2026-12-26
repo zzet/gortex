@@ -92,6 +92,7 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 		body["scope"] = str(header[1])
 		counts["changed_files"], counts["changed_symbols"] = num(header[2]), num(header[3])
 		body["changed_files"], body["changed_symbols"] = []any{}, []any{}
+		body["impact_seed_ids"] = []any{}
 	default:
 		return nil, errors.New("missing or mismatched compact consumer census header")
 	}
@@ -165,6 +166,9 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 			}
 			seen["dead_id:"+id] = true
 			appendRow(key, map[string]any{"kind": str(fields[1]), "id": id, "name": str(fields[3]), "file_path": str(fields[4]), "start_line": num(fields[5])})
+		case operation == "change.detect" && tag == "publication" && len(fields) == 3 && !seen[tag]:
+			body["publication_status"], body["publication_wait_ms"] = str(fields[1]), num(fields[2])
+			seen[tag] = true
 		case operation == "change.detect" && tag == "changed_file" && len(fields) == 2:
 			file := str(fields[1])
 			if file == "" || seen["changed_file:"+file] {
@@ -179,7 +183,14 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 			}
 			seen["changed_symbol:"+id] = true
 			appendRow("changed_symbols", map[string]any{"kind": str(fields[1]), "id": id, "name": str(fields[3]), "file_path": str(fields[4]), "start_line": num(fields[5])})
-		case operation == "change.detect" && tag == "complete" && len(fields) == 2 && !seen[tag]:
+		case operation == "change.detect" && tag == "impact_seed_id" && len(fields) == 2:
+			id := str(fields[1])
+			if !seen["changed_symbol:"+id] || seen["impact_seed_id:"+id] {
+				return nil, errors.New("unknown or duplicate compact impact seed")
+			}
+			seen["impact_seed_id:"+id] = true
+			appendRow("impact_seed_ids", id)
+		case (operation == "change.detect" && tag == "complete" || operation == "change.verify" && tag == "callers_lower_bound") && len(fields) == 2 && !seen[tag]:
 			body[tag] = boolean(fields[1])
 			seen[tag] = true
 		case (operation == "change.detect" && (tag == "risk" || tag == "summary" || tag == "note" || tag == "graph_status" || tag == "detail" || tag == "repo" || tag == "repo_root") || operation == "analyze.dead_code" && tag == "note") && len(fields) == 2 && !seen[tag]:
@@ -208,6 +219,14 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 		return nil, errors.New("compact rename status contradicts its edit census")
 	}
 	if operation == "change.detect" {
+		if status, exists := body["publication_status"]; exists && status != "fresh" {
+			if status != "pending" && status != "failed" && status != "superseded" {
+				return nil, errors.New("unknown compact detect publication status")
+			}
+			if body["complete"] != false || len(body["changed_symbols"].([]any)) != 0 || len(body["impact_seed_ids"].([]any)) != 0 {
+				return nil, errors.New("unpublished compact detect cannot certify symbols")
+			}
+		}
 		if status, exists := body["graph_status"]; exists {
 			if status != "ready" && status != "pending" && status != "failed" {
 				return nil, errors.New("unknown compact detect graph status")

@@ -150,12 +150,12 @@ choices, and the risk is yours once made.
 | Give several repos the same `workspace:` slug | A session opened *above* your repos binds to the whole slug — including repos that share it from **elsewhere on disk**, outside the directory you opened | A slug is an explicit grouping you declared, so it is honoured over the narrower "what this folder contains" inference |
 | Approve an MCP server entry in a project's MCP host config | That entry runs with whatever command, arguments and environment it specifies | Gortex cannot constrain a process the host launches on the config's say; review such entries as you would a script in the repository |
 | Set `mcp.allow_embedded: true` | Each MCP client may create a private one-shot server and index a tree when the shared daemon is unavailable | Off by default to avoid duplicate processes and indexes. Read only from a user config outside every repository. An explicit `gortex mcp --index <path>` may also create the repo-local notebook there; an inferred root never does |
-| `--http-addr` (even `127.0.0.1`) | **Every local process, and any page your browser loads**, can reach the MCP surface | The unix socket's permissions do not cover a TCP port. Prefer the socket |
-| Omit `--http-auth-token` on a loopback bind | Unauthenticated access to that port | Permitted by design; a non-loopback bind refuses to start without a token. Without a token the listener answers only to local `Host` names (`localhost`, `127.0.0.1`, `[::1]`, `host.docker.internal`, `gateway.docker.internal`, or none), which refuses DNS-rebinding pages. Residual: where the Docker names are not pinned in the hosts file, an attacker controlling DNS on your network could rebind one of them; such a page reaches GET routes only (tool calls and POSTs stay refused). Set a token to close it |
-| `--http-allowed-host <name>` (daemon, `mcp --server`, `eval-server`; daemon alias `--conversation-host`) | A token-less listener also answers to that Host name, on every route | Empty by default |
+| `--http-addr` (even `127.0.0.1`) | Every local process, other accounts included, can reach the port; **whoever holds the token has the full tool surface** with your privileges | The unix socket's permissions do not cover a TCP port. Prefer the socket. See [The HTTP token](#the-http-token) |
+| Omit `--http-auth-token` and `GORTEX_DAEMON_HTTP_TOKEN` on a loopback bind | The daemon creates a token in `~/.gortex/http-token`: any program that can read that file has the tool surface | Protected routes require a token on every bind, and a non-loopback bind refuses to start without a configured one. If the file is refused, `/mcp` and `/v1` answer 401 to everyone and `gortex daemon status` says why |
+| `--http-allowed-host <name>` (daemon, `mcp --server`, `eval-server`; daemon alias `--conversation-host`) | A listener without a token also answers to that Host name. On `eval-server` this reaches every route. The daemon and `mcp --server` never serve a protected route without a token, so there it matters only for the liveness probe | Empty by default |
 | `--http-allowed-origin <origin>` | That website can drive the full daemon tool surface **with your privileges** | Off by default: browser Origins on both `/mcp` and `/v1` are refused, including preflights, as are cross-site and same-site browser requests without an Origin (`Sec-Fetch-Site`) other than a top-level navigation. `*` and `null` entries are ignored with a startup warning |
 | Daemon `--cors-origin <origin>` | CORS response headers for an origin already permitted by `--http-allowed-origin` | Disabled by default; `'*'` never bypasses the Origin guard |
-| Embedded `mcp --server --cors-origin <origin>` | That specific website can drive the REST tool surface **with your privileges** | Off by default; `'*'` does not grant browser access. Set `--auth-token` even on loopback |
+| Embedded `mcp --server --cors-origin <origin>` | That specific website can drive the REST tool surface **with your privileges** | Off by default; `'*'` does not grant browser access. The listener requires `--auth-token` or `GORTEX_SERVER_TOKEN`, loopback included |
 | `gortex eval-server` | An HTTP tool surface for benchmarking | Loopback-only unless you pass a token; browser Origins are refused, and without a token only local `Host` names are answered (`--http-allowed-host` adds more) |
 | `GORTEX_DAEMON_PPROF_ADDR` | Unauthenticated heap and goroutine dumps (**containing indexed source**) to local processes | Loopback-only; opt-in. Served from its own mux that answers only to loopback Host names and refuses every cross-site browser request, links included; `/debug/pprof/cmdline` is not served, and the `view_match` switch on `/debug/gortex/answer-path` requires POST |
 | Configure a hosted or subprocess **LLM provider** | Prompts derived from your source leave the machine | No provider is configured by default |
@@ -226,8 +226,17 @@ presence of one:
   `Makefile`, and are yours to review. Only the repository's own config is
   read: a `core.hooksPath` set in your global or system git config is not
   consulted.
-- **Agent and editor configuration that runs commands or adds tools is not
-  writable from the agent channel:**
+- **Configuration of the tools Gortex integrates with is not writable from the
+  agent channel** where it runs commands or adds tools. The guarantee covers
+  what Gortex itself runs or reads (Git, the language servers it starts, its
+  own configuration) and the project configuration of the tools it has an
+  integration for (the project-level entries in [docs/agents.md](docs/agents.md)).
+  The configuration of any other tool is ordinary project content, like a
+  `Makefile` or a script: agents can write it, you review it like any other
+  agent-authored change, and whether configuration found in a repository can be
+  trusted is for that tool to decide. A few such files are refused as well
+  today, but that is not a guarantee, and a missing entry for a tool Gortex has
+  no integration for is not a vulnerability in Gortex. The refused files are:
   `.claude/settings.json`, `.claude/settings.local.json`, anything under
   `.claude/hooks/`, `.mcp.json`, `.cursor/mcp.json`, `.cursor/hooks.json`,
   `.cursor/environment.json`, `.cursor/cli.json`, `.vscode/tasks.json`,
@@ -239,7 +248,13 @@ presence of one:
   `opencode.jsonc`, anything under `.opencode/`, `.roo/mcp.json`,
   `.amazonq/mcp.json`, `.windsurf/hooks.json`, `.aider.conf.yml`,
   `.github/hooks/*.json`, anything under `.idea/runConfigurations/`,
-  `.codex/config.toml`, `.gemini/settings.json` and
+  `.codex/config.toml`, `.codex/hooks.json`, `.gemini/settings.json`,
+  anything under `.clinerules/hooks/`, `.continue/mcpServers/`,
+  `.continue/agents/`, `.continue/assistants/` or `.continue/configs/`,
+  `.continue/settings.json`, `.continue/settings.local.json`,
+  `.continuerc.json`, anything under `.kilocode/` or `.kilo/`, `kilo.json`,
+  `kilo.jsonc`, `.kimi-code/mcp.json`, `.kimi-code/local.toml`, anything under
+  `.omp/` or `.pi/`, `mcp.json` and
   `.gortex/providers.json`, at a repository or worktree root, the session's
   checkout, or a workspace / package root (a directory with `go.mod`,
   `package.json`, `pyproject.toml`, `Cargo.toml`, …), in any case, after
@@ -258,12 +273,17 @@ presence of one:
   or `.build/`, `rust-analyzer.toml`, `rust-project.json`, `.cargo/config`
   and `.cargo/config.toml`, `rust-toolchain` and `rust-toolchain.toml`,
   `.phpactor.json` and `.phpactor.yml`, `*.pth`, `pyvenv.cfg`, anything under `.venv/`,
-  `venv/` or `site-packages/`, and anything under `node_modules/`,
-  `.ruby-lsp/` or `.terraform/`. Your Gortex config directory
+  `venv/` or `site-packages/`, anything under `node_modules/`,
+  `.yarn/sdks/`, `.pnpm/sdks/` or `.vscode/pnpify/`, `.pnp.cjs`,
+  `.pnp.loader.mjs`, `.ruby-lsp/` or `.terraform/`. The first three SDK
+  locations are where `typescript-language-server` looks for the workspace's
+  `tsserver` before falling back to its own installation. Your Gortex config
+  directory
   (`~/.gortex`, or `$XDG_CONFIG_HOME/gortex`) is refused too, even when a
   tracked root contains it (a dotfiles repository it links into): it is
-  matched as spelled, symlink-resolved, case-insensitively on macOS and
-  Windows, and by file identity (see
+  matched as spelled, symlink-resolved, and case-insensitively on macOS and
+  Windows — including full Unicode case folding, so long-s, ligatures and
+  sharp-s look-alikes are the protected name — and by file identity (see
   [Language servers and repository build code](#language-servers-and-repository-build-code)).
   Gortex's own `.gortex.yaml` — and a bare `.gortex` or
   `.gortex.<ext>` for any extension the config loader has accepted — is
@@ -273,7 +293,7 @@ presence of one:
   working directory. On Windows, a trailing dot or space and an NTFS stream
   suffix (`::$DATA`) on these names are refused like the plain name. Other files that influence what runs remain
   writable and are your responsibility to review like any agent-authored
-  change: `.envrc`, `.pre-commit-config.yaml`,
+  change: configuration of tools Gortex does not integrate with, `.envrc`, `.pre-commit-config.yaml`,
   `.github/workflows/`, `Makefile` and other build files (build-running
   language servers are off unless you turn them on; see
   [Language servers and repository build code](#language-servers-and-repository-build-code)),
@@ -397,11 +417,75 @@ from](#what-gortex-does-not-protect-you-from) for what this boundary is not.
     cross-daemon edge feature (which fetches remote subgraphs) is off by default.
   - **PR / review tooling** (`gortex prs`, `gortex review --post`, and the
     matching MCP tools): call the GitHub API / the `gh` CLI when you invoke them.
-- **Inbound HTTP.** `gortex server` mounts a Streamable-HTTP MCP endpoint at
-  `POST /mcp`; the daemon exposes it only when started with `--http-addr`. The
-  listener binds to **localhost by default**; binding to a non-localhost address
-  requires an authentication token (`--http-auth-token`). The default stdio
-  transport communicates only with the parent process.
+- **Inbound HTTP.** The daemon serves `/mcp` and `/v1` over TCP only when you
+  give it an address (`--http-addr`, `GORTEX_DAEMON_HTTP_ADDR` or
+  `daemon.http_addr`); by default it listens on no TCP port. Every bind requires
+  [a token](#the-http-token). The default stdio transport communicates only with
+  the parent process.
+
+### The HTTP token
+
+`/mcp` and `/v1/*` require `Authorization: Bearer <token>` on every bind,
+loopback included. `GET` and `HEAD /healthz` are public and carry health reason
+codes, no repository names. When `--cors-origin` is set, CORS preflights from an
+allowed origin are answered without a token.
+
+Where the daemon's token comes from, first match wins:
+
+1. `--http-auth-token`
+2. `GORTEX_DAEMON_HTTP_TOKEN`
+3. On a loopback bind only: the file `http-token` in the Gortex config directory
+   (`~/.gortex`, or `$XDG_CONFIG_HOME/gortex`). The daemon creates it on first
+   use with 256 random bits and mode `0600`, and keeps it across restarts.
+
+`gortex daemon status` and the daemon log name the file, never the token. To
+replace the token, delete the file and restart the daemon.
+
+The daemon refuses the file when it is empty or a link, when its mode lets other
+users access it (macOS and Linux), when its location does not keep file modes,
+and when there is no home directory to put it in. A volume that changes modes
+when it is mounted again accepts the file at first and has it refused at a later
+start. `/mcp` and `/v1` then answer 401 to every request, `gortex daemon status`
+and the log say why, and the unix socket keeps working.
+
+Delete a refused file and run `gortex daemon restart`. Where the file cannot
+work, set `GORTEX_DAEMON_HTTP_TOKEN`. The installed service does not see a
+variable set in your shell: there, set `XDG_CONFIG_HOME` to a directory that
+keeps private file modes, move your settings files to `$XDG_CONFIG_HOME/gortex`
+and run `gortex daemon install-service` again, which records that location.
+
+What the token does not do:
+
+- **It does not separate programs running as you.** Any program that can read
+  your config directory can read the token. For most this changes nothing, since
+  they can open the unix socket too. It does matter for a sandboxed program that
+  may read your home directory but not open the socket: with the file it gains
+  the full tool surface. Configure a token yourself, or leave HTTP off, if you
+  run such programs. A configured token creates no file.
+- **It is one shared secret.** Every client uses the same token. There are no
+  per-client tokens, no read-only scope and no expiry, and a client that has it
+  reaches every tracked repository.
+- **Copies are not protected.** Backups, synced folders and dotfiles
+  repositories that include the config directory include the token. If a tracked
+  repository contains the directory, agent sessions can read the file (writes to
+  it are refused), and [redaction](#secrets-in-served-content) does not
+  recognise it.
+- **It does not prove to a client that it talks to your daemon.** Another
+  account that listens on the port while the daemon does not, or on `[::1]` when
+  a client connects to `localhost`, receives the token the client sends. On a
+  shared machine use `127.0.0.1` and prefer the unix socket.
+- **It does not encrypt anything.** The listener speaks plain HTTP. Outside your
+  own machine, put it behind TLS or an SSH tunnel.
+- **Access lists are not checked.** On macOS and Linux only the mode counts. On
+  Windows nothing is checked: your user profile's permissions protect the file,
+  as long as the config directory lies inside the profile.
+- **A web UI exposes it.** A token built into a page, such as the dashboard's
+  `NEXT_PUBLIC_GORTEX_TOKEN`, is readable by everyone who can open that page.
+
+The other HTTP listeners have no token file. `gortex mcp --server` exits
+with an error when it would open its listener without `--auth-token` or
+`GORTEX_SERVER_TOKEN`, and
+`gortex eval-server` still serves a loopback bind without a token.
 
 ### Process execution
 
@@ -733,7 +817,8 @@ choice hands out. This is the short actionable form:
   writable by every agent session on the machine. Prune the list with
   `gortex untrack`; it is a standing grant, not a per-session one.
 - **Prefer the unix socket.** Only pass `--http-addr` if you need HTTP. If you
-  do: set `--http-auth-token` even on loopback, and enable `--cors-origin` and
+  do: keep `~/.gortex/http-token` out of repositories, backups and synced
+  folders, or configure a token yourself, and enable `--cors-origin` and
   `--http-allowed-origin` only for a specific web front end you trust. For the
   embedded `mcp --server` listener, use `--auth-token` and leave `--cors-origin`
   unset unless a trusted web front end needs it.

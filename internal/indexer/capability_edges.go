@@ -130,7 +130,7 @@ func processExecMechanism(callee string) string {
 //   - EdgeReadsEnv: every reads_config edge whose target is a cfg::env::
 //     node, re-pointed at the same typed env-var node.
 //   - EdgeAccessesField: every reads / writes edge that lands on a
-//     KindField node, with Meta["access"] = read|write.
+//     KindField node, with Meta["access"] = read|write|read,write.
 //   - EdgeExecutesProcess: every calls edge whose callee is a known
 //     process-exec API, pointed at a synthetic typed process node
 //     (string::process::<mechanism>).
@@ -293,8 +293,17 @@ func synthesizeCapabilityEdgesScopedContext(ctx context.Context, g graph.Store, 
 
 			key := edgeKey{from: candidate.from, to: candidate.to, kind: candidate.kind}
 			current, exists := baseByKey[key]
-			if !exists || lessSource(candidate.source, current.source) {
+			if !exists {
 				baseByKey[key] = candidate
+			} else {
+				merged := mergeFieldAccess(current.access, candidate.access)
+				if lessSource(candidate.source, current.source) {
+					candidate.access = merged
+					baseByKey[key] = candidate
+				} else {
+					current.access = merged
+					baseByKey[key] = current
+				}
 			}
 		}
 		return true

@@ -785,6 +785,7 @@ func (e *PHPExtractor) extractFunction(
 		ApplyComplexityMeta(meta, cyc, cog, loop)
 		e.extractCallSitesInScope(body, src, filePath, id, result,
 			newPHPReceiverEnv(node, src, "", nil))
+		e.extractNestedAnonymousClasses(body, src, filePath, fileNode, result, seen)
 	}
 }
 
@@ -857,6 +858,7 @@ func (e *PHPExtractor) extractMethod(
 		ApplyComplexityMeta(meta, cyc, cog, loop)
 		e.extractCallSitesInScope(body, src, filePath, id, result,
 			newPHPReceiverEnv(node, src, className, props))
+		e.extractNestedAnonymousClasses(body, src, filePath, fileNode, result, seen)
 	}
 }
 
@@ -1021,7 +1023,31 @@ func (e *PHPExtractor) extractCallSitesInScope(
 	// Recurse into children.
 	for i, _nc := 0, int(node.NamedChildCount()); i < _nc; i++ {
 		child := node.NamedChild(i)
+		if node.Type() == "anonymous_class" && child.Type() == "declaration_list" {
+			e.extractCallSitesOutsideMethodBodies(child, src, filePath, callerID, result, env)
+			continue
+		}
 		e.extractCallSitesInScope(child, src, filePath, callerID, result, env)
+	}
+}
+
+func (e *PHPExtractor) extractCallSitesOutsideMethodBodies(
+	members *sitter.Node, src []byte,
+	filePath string, callerID string,
+	result *parser.ExtractionResult,
+	env phpReceiverEnv,
+) {
+	for i, n := 0, int(members.NamedChildCount()); i < n; i++ {
+		member := members.NamedChild(i)
+		if member.Type() != "method_declaration" {
+			e.extractCallSitesInScope(member, src, filePath, callerID, result, env)
+			continue
+		}
+		for j, m := 0, int(member.NamedChildCount()); j < m; j++ {
+			if part := member.NamedChild(j); part.Type() != "compound_statement" {
+				e.extractCallSitesInScope(part, src, filePath, callerID, result, env)
+			}
+		}
 	}
 }
 

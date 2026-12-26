@@ -8,6 +8,7 @@ import (
 
 	"github.com/zzet/gortex/internal/entrypoints"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/reach"
 	"github.com/zzet/gortex/internal/resolver"
 )
@@ -83,7 +84,7 @@ type IncrementalDerivedReport struct {
 	PassFaults map[string]int64
 	// PassCPUMs is the process CPU per derived pass, keyed like PassFaults:
 	// set beside the pass's wall time, it says whether a slow pass worked or
-	// waited.
+	// waited. Nil when the platform reports no process CPU.
 	PassCPUMs       map[string]int64
 	PassWrites      map[string]store_sqlite.VFSIOSplit
 	FrameworkMs     int64
@@ -261,21 +262,23 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	// Major page faults per pass (the store's pages read from disk), keyed
 	// like the *_ms fields.
 	report.PassFaults = map[string]int64{}
-	faultsAt, cpuAt := editDeltaProcessIO(), processCPUTime()
+	faultsAt, cpuAt := editDeltaProcessIO(), platform.MarkProcessCPU()
 	writesAt := mi.writeCounterMark()
 	report.PassWrites = make(map[string]store_sqlite.VFSIOSplit)
 	notePassFaults := func(pass string) {
-		now, cpu := editDeltaProcessIO(), processCPUTime()
+		now, cpu := editDeltaProcessIO(), platform.MarkProcessCPU()
 		writes := mi.writeCounterMark()
 		report.PassWrites[pass] = addVFSIOSplit(report.PassWrites[pass], writes.Since(writesAt))
 		writesAt = writes
 		if f := now.since(faultsAt).majorFaults; f > 0 {
 			report.PassFaults[pass] += f
 		}
-		if report.PassCPUMs == nil {
-			report.PassCPUMs = make(map[string]int64)
+		if used, ok := cpu.Since(cpuAt); ok {
+			if report.PassCPUMs == nil {
+				report.PassCPUMs = make(map[string]int64)
+			}
+			report.PassCPUMs[pass] += used.Milliseconds()
 		}
-		report.PassCPUMs[pass] += (cpu - cpuAt).Milliseconds()
 		faultsAt, cpuAt = now, cpu
 	}
 
@@ -413,11 +416,11 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 	frameworkRuns := merged.Flags.Has(DerivedInvalidatesDeclarations) ||
 		merged.Flags.Has(DerivedInvalidatesImports) ||
 		merged.Flags.Has(DerivedInvalidatesRuntime)
-	if !frameworkRuns && prior.covers(changed) && prior.fnValue != nil {
+	if fnValues := prior.fnValues(mi.graph, merged); !frameworkRuns && fnValues != nil {
 		// The files were re-parsed, so their fn-value registrations went with
 		// the eviction; no framework pass runs to land them again.
 		phase = time.Now()
-		report.Framework = resolver.ResolveFnValueCallbacksForFiles(mi.graph, changed, prior.fnValue)
+		report.Framework = resolver.ResolveFnValueCallbacksForFiles(mi.graph, changed, fnValues)
 		report.FrameworkMs = time.Since(phase).Milliseconds()
 		notePassFaults("framework")
 	}
@@ -449,10 +452,11 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		merged.Flags.Has(DerivedInvalidatesRuntime) {
 		phase = time.Now()
 		frameworkSelection := mi.frameworkSynthesizerSelection(scopedPrefixes)
-		if prior.covers(merged.Files) && prior.fnValue != nil {
+		fnValues := prior.fnValues(mi.graph, merged)
+		if fnValues != nil {
 			// The fn-value gate republishes what the save cannot have moved
 			// (resolver.FnValuePrior).
-			frameworkSelection = frameworkSelection.WithFnValuePrior(prior.fnValue)
+			frameworkSelection = frameworkSelection.WithFnValuePrior(fnValues)
 		}
 		if prior.covers(merged.Files) && prior.factoryChain != nil {
 			frameworkSelection = frameworkSelection.WithFactoryChainPrior(prior.factoryChain)
@@ -476,7 +480,7 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		report.FrameworkCandidateCheckMs = framework.CandidateCheckMillis
 		fnReused, fnResolved := resolver.FnValueGateCounts()
 		report.FnValueReused, report.FnValueResolved = fnReused-fnReusedAt, fnResolved-fnResolvedAt
-		report.FnValuePriorUsed = prior.covers(merged.Files) && prior.fnValue != nil
+		report.FnValuePriorUsed = fnValues != nil
 		report.FrameworkCensusMs = framework.CensusMillis
 		report.FrameworkScopeMs = framework.ScopeMillis
 		report.FrameworkGateMs = framework.GateMillis
@@ -496,6 +500,12 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		report.CrossRepo = resolver.DetectCrossRepoEdgesForFiles(mi.graph, merged.Files)
 		report.CrossRepoMs = time.Since(phase).Milliseconds()
 		notePassFaults("cross_repo")
+	}
+	if prior != nil && len(prior.values) > 0 {
+		phase = time.Now()
+		report.Framework += resolver.ResolveFnValuesAgain(mi.graph, prior.values)
+		report.FrameworkMs += time.Since(phase).Milliseconds()
+		notePassFaults("framework")
 	}
 	if merged.Flags.Has(DerivedInvalidatesContracts) {
 		phase = time.Now()
@@ -563,9 +573,11 @@ func (mi *MultiIndexer) logIncrementalDerived(report IncrementalDerivedReport, p
 		zap.Int64("cross_repo_ms", report.CrossRepoMs),
 		zap.Int64("contracts_ms", report.ContractsMs),
 		zap.Any("derived_faults", report.PassFaults),
-		zap.Any("derived_cpu_ms", report.PassCPUMs),
 		zap.Int("hierarchy_republished", report.HierarchyRepublished),
 		zap.Int64("duration_ms", report.DurationMs)}
+	if report.PassCPUMs != nil {
+		fields = append(fields, zap.Any("derived_cpu_ms", report.PassCPUMs))
+	}
 	for _, family := range []string{"prelude", "hierarchy", "tests", "capability", "framework", "external_calls", "cross_repo", "contracts"} {
 		fields = append(fields, writeCounterFields(family+"_", report.PassWrites[family])...)
 	}

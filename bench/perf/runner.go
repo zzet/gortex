@@ -8,7 +8,6 @@ package main
 import (
 	"crypto/rand"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -151,15 +150,20 @@ func runRepo(spec repoSpec, queries []string, budget budgets) repoRow {
 
 	// --- 4. Incremental reindex (touch 5 files) -----------------
 	touched := pickIncrementalFiles(g, 5)
-	for _, fp := range touched {
-		_ = touchFile(fp)
-	}
+	touchCount, touchErr := touchIncrementalFiles(spec.Path, touched)
 	t1 := time.Now()
 	_, err = idx.Index(spec.Path)
 	row.IncrementalMs = msSince(t1)
-	if err != nil {
+	if touchErr != nil || touchCount < len(touched) {
 		// Incremental failure isn't fatal — record it but keep the
 		// row's other measurements.
+		if touchErr != nil {
+			row.Error = fmt.Sprintf("incremental: touched %d/%d files: %v", touchCount, len(touched), touchErr)
+		} else {
+			row.Error = fmt.Sprintf("incremental: touched %d/%d files", touchCount, len(touched))
+		}
+	}
+	if err != nil {
 		row.Error = fmt.Sprintf("incremental: %v", err)
 	}
 
@@ -306,17 +310,33 @@ func pickIncrementalFiles(g graph.Store, n int) []string {
 	return pool[:n]
 }
 
+// touchIncrementalFiles bumps the mtime of each repo-relative file
+// path under repoRoot. Paths in the graph are relative to the
+// repository, so joining them here keeps the benchmark independent of
+// the process working directory. Returns how many files were touched
+// and the first error encountered.
+func touchIncrementalFiles(repoRoot string, files []string) (int, error) {
+	touched := 0
+	var firstErr error
+	for _, fp := range files {
+		if err := touchFile(filepath.Join(repoRoot, fp)); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s: %w", fp, err)
+			}
+			continue
+		}
+		touched++
+	}
+	return touched, firstErr
+}
+
 // touchFile bumps a file's mtime to "now" so the indexer treats it
-// as changed on the next pass. Best-effort: missing files are
-// silently skipped (a graph node referencing a deleted file is the
-// indexer's problem, not ours).
+// as changed on the next pass. Missing or unwritable files return an
+// error so the caller can fail instead of claiming an incremental
+// change that never happened.
 func touchFile(path string) error {
 	now := time.Now()
-	err := os.Chtimes(path, now, now)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
+	return os.Chtimes(path, now, now)
 }
 
 // dbSizeBytes returns the real on-disk footprint of the store built

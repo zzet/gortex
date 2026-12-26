@@ -479,7 +479,11 @@ func nudgeDeny(result enrichResult) enrichResult {
 // consultUnlockReason augments a hard deny reason with the one-line
 // instruction for unlocking fallback file reads under ModeConsultUnlock.
 func consultUnlockReason(reason string) string {
-	const unlock = "\n[Gortex] consult-unlock: query the Gortex graph once (any mcp__gortex__ tool) to unlock fallback file reads for the rest of this session."
+	tool := "any mcp__gortex__ tool"
+	if ActiveAgent() == AgentOhMyPi {
+		tool = "any Gortex MCP tool listed by OMP"
+	}
+	unlock := "\n[Gortex] consult-unlock: query the Gortex graph once (" + tool + ") to unlock fallback file reads for the rest of this session."
 	if reason == "" {
 		return strings.TrimPrefix(unlock, "\n")
 	}

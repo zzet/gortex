@@ -611,6 +611,9 @@ func (p *APIProvider) embedOpenAI(ctx context.Context, texts []string) ([][]floa
 
 	vecs := make([][]float32, len(result.Data))
 	for _, d := range result.Data {
+		if d.Index < 0 || d.Index >= len(vecs) {
+			return nil, fmt.Errorf("embedding index %d out of range for %d results", d.Index, len(vecs))
+		}
 		vecs[d.Index] = d.Embedding
 	}
 

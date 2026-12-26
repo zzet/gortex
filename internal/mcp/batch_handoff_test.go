@@ -21,7 +21,7 @@ func TestBatchEvidenceVersionNegotiation(t *testing.T) {
 	s, _ := setupTestServer(t)
 	spec, ok := s.facades.operation("edit", "batch")
 	require.True(t, ok)
-	exact := facadeSchemaMapForTest(t, s.facadeCapability(spec, true)["input_schema"])
+	exact := facadeSchemaMapForTest(t, s.facadeCapability(spec, "schema")["input_schema"])
 	legacy, ok := s.facades.legacy("batch_edit")
 	require.True(t, ok)
 	for _, schema := range []map[string]any{

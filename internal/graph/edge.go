@@ -189,7 +189,7 @@ const (
 	// EdgeAccessesField links a function/method to a struct field / class
 	// property it reads or writes — the union of EdgeReads and EdgeWrites
 	// restricted to KindField targets, as one traversable capability edge.
-	// Meta["access"] ∈ read|write. Synthesised from EdgeReads / EdgeWrites
+	// Meta["access"] ∈ read|write|read,write. Synthesised from EdgeReads / EdgeWrites
 	// edges that target a KindField node.
 	EdgeAccessesField EdgeKind = "accesses_field"
 	// EdgeTogglesFlag links a function to a feature flag it checks or
@@ -302,11 +302,10 @@ const (
 	// that shift the function as a whole — only edits inside the
 	// function above a binding shift that binding's ID. Each ID is
 	// also materialised as a KindLocal node linked to the owner
-	// via EdgeMemberOf; the search index excludes KindLocal so
-	// these per-binding nodes don't pollute name lookups.
-	// These IDs are valid edge endpoints — BFS traverses them — but
-	// no graph node is created, keeping search results free of
-	// every transient binding in every function body.
+	// via EdgeMemberOf, so the IDs are valid edge endpoints that
+	// BFS traverses. The search index excludes KindLocal, which
+	// keeps search results free of every transient binding in
+	// every function body.
 	//
 	// EdgeValueFlow links a value-producing position to a value-
 	// consuming position within the same function/method/closure

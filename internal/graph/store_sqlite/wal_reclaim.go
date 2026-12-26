@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/zzet/gortex/internal/platform"
 )
 
 // Bounded WAL reclaim.
@@ -535,10 +537,11 @@ type walReclaimResult struct {
 	progressed bool
 	// The attempt's stamp (reclaimWALOnce): wall start and length, the
 	// process CPU consumed meanwhile (all goroutines: an upper bound for the
-	// attempt), and whether an edit cycle held the build lane at its start and
-	// at its end.
+	// attempt; processCPUKnown when both samples succeeded), and whether an
+	// edit cycle held the build lane at its start and at its end.
 	started                time.Time
 	elapsed, processCPU    time.Duration
+	processCPUKnown        bool
 	laneAtStart, laneAtEnd bool
 	// began: the attempt got past the refusals and ran at least its first
 	// backfill, so it may have spent real time even when it ends skipped.
@@ -592,9 +595,11 @@ func (r walReclaimResult) stampSuffix() string {
 	if r.started.IsZero() {
 		return ""
 	}
-	s := fmt.Sprintf(" started=%s elapsed=%s process_cpu=%s lane_busy_start=%t lane_busy_end=%t",
-		r.started.UTC().Format("15:04:05.000"), r.elapsed.Round(time.Millisecond), r.processCPU.Round(time.Millisecond),
-		r.laneAtStart, r.laneAtEnd)
+	s := fmt.Sprintf(" started=%s elapsed=%s", r.started.UTC().Format("15:04:05.000"), r.elapsed.Round(time.Millisecond))
+	if r.processCPUKnown {
+		s += fmt.Sprintf(" process_cpu=%s", r.processCPU.Round(time.Millisecond))
+	}
+	s += fmt.Sprintf(" lane_busy_start=%t lane_busy_end=%t", r.laneAtStart, r.laneAtEnd)
 	if r.framesKnown {
 		s += fmt.Sprintf(" wal_frames=%d backfilled_before=%d backfilled_after=%d backfill_attempted_after=%d",
 			r.framesBefore.MxFrame, r.framesBefore.NBackfill, r.framesAfter.NBackfill, r.framesAfter.NBackfillAttempted)
@@ -621,13 +626,15 @@ func (r walReclaimResult) stampSuffix() string {
 // Reader pauses are bounded by cfg.drainDeadline + cfg.truncateBudget.
 func (s *Store) reclaimWALOnce(cfg walReclaimConfig, ckptDB *sql.DB, walPath string) walReclaimResult {
 	before, beforeOK := readWALIndexSnapshot(s.dbPath)
-	started, cpu0, laneAtStart := time.Now(), storeProcessCPUTime(), s.buildLaneBusy()
+	started, cpu0, laneAtStart := time.Now(), platform.MarkProcessCPU(), s.buildLaneBusy()
 	res := s.reclaimWALAttempt(cfg, ckptDB, walPath)
 	if res.pressure && res.outcome == walReclaimReset {
 		s.walCopy.pressureResets.Add(1)
 	}
 	res.started, res.laneAtStart = started, laneAtStart
-	res.elapsed, res.processCPU, res.laneAtEnd = time.Since(started), storeProcessCPUTime()-cpu0, s.buildLaneBusy()
+	res.elapsed = time.Since(started)
+	res.processCPU, res.processCPUKnown = platform.MarkProcessCPU().Since(cpu0)
+	res.laneAtEnd = s.buildLaneBusy()
 	if after, ok := readWALIndexSnapshot(s.dbPath); ok && beforeOK {
 		res.progressed = after.NBackfill > before.NBackfill || after.MxFrame < before.MxFrame
 		res.framesBefore, res.framesAfter, res.framesKnown = before, after, true

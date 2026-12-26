@@ -431,6 +431,7 @@ func TestDetectLoweringComposesUntrackedTruncation(t *testing.T) {
 	payload := lifecycleResultPayload(t, result)
 	require.NotContains(t, payload, "files_pending")
 	require.Equal(t, []string{"Alpha", "New"}, symbolIDsOf(t, payload))
+	require.Equal(t, []any{"Alpha"}, payload["impact_seed_ids"])
 	require.Equal(t, []any{f.a, added, blocked}, payload["changed_files"])
 	require.Equal(t, true, payload["untracked_truncated"])
 	require.Equal(t, float64(3), payload["untracked_at_least"])
@@ -524,8 +525,7 @@ func TestDetectLogSamplesCompletedRender(t *testing.T) {
 	}
 }
 
-// Envelope keys per arm. Each arm carries the keys it carried before plus the
-// keys #1066 and #1069 add, and nothing else.
+// Envelope keys specific to each response shape.
 var (
 	detectEnvelopeFullLegacy = []string{
 		"changed_symbols", "changed_files", "file_changes", "risk", "summary", "by_depth",
@@ -543,7 +543,7 @@ var (
 
 func requireEnvelope(t *testing.T, payload map[string]any, legacy, added, optional []string) {
 	t.Helper()
-	allowed := map[string]bool{}
+	allowed := map[string]bool{"impact_seed_ids": true}
 	for _, keys := range [][]string{legacy, added, optional} {
 		for _, key := range keys {
 			allowed[key] = true
@@ -563,6 +563,9 @@ func requireEnvelope(t *testing.T, payload map[string]any, legacy, added, option
 	for _, key := range []string{"repos", "hunks", "files", "seed_symbols", "affected"} {
 		require.Contains(t, counts, key)
 	}
+	seeds, ok := payload["impact_seed_ids"].([]any)
+	require.True(t, ok, "impact_seed_ids must be an array, even when empty")
+	require.EqualValues(t, len(seeds), counts["seed_symbols"])
 }
 
 func TestDetectEnvelopeGoldenShapes(t *testing.T) {

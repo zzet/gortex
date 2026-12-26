@@ -59,11 +59,11 @@ func (s *Server) typedProjectionReadRefusal(ctx context.Context, req mcplib.Call
 	return metadataTransientResult(ErrCodeProjectionSuperseded, err.Error(), "")
 }
 
-// An ordinary audited caller read: not exact, not require_fresh, no explicit
-// wait deadline or freshness scope, and not a committed-tree read.
-func (s *Server) ordinaryCallerRead(ctx context.Context, req mcplib.CallToolRequest) bool {
+// An ordinary audited caller or usage read: not exact, not require_fresh, no
+// explicit wait deadline or freshness scope, and not a committed-tree read.
+func (s *Server) ordinaryRelationRead(ctx context.Context, req mcplib.CallToolRequest) bool {
 	legacy, known := s.legacyToolName(&req)
-	if !known || (legacy != "get_callers" && legacy != "get_call_chain") || requestReadsCommittedTree(ctx) {
+	if !known || (legacy != "get_callers" && legacy != "get_call_chain" && legacy != "find_usages") || requestReadsCommittedTree(ctx) {
 		return false
 	}
 	freshness := takeRequestFreshness(&req)

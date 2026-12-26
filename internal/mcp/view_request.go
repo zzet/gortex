@@ -393,33 +393,18 @@ var viewSelectorFields = map[string]bool{
 	"kind": true, "graph_id": true, "checkout_id": true, "value": true, "path": true,
 }
 
-// viewSelectorSchema is the single public schema for the request-level view
-// selector. Each branch mirrors ParseSelector's field ownership, so clients
-// can construct a valid selector without guessing which identifiers combine.
-func viewSelectorSchema() map[string]any {
-	return buildViewSelectorSchema(true)
-}
-
-// viewSelectorSchemaFor publishes the selector schema advertised by one
-// operation. change_session refuses the request-level freshness controls
-// because it runs its own bounded wait, so its view schema must not offer
-// them; every other operation accepts them inside the selector.
-func viewSelectorSchemaFor(spec facadeOperationSpec) map[string]any {
-	return buildViewSelectorSchema(publishRequestFreshnessControls(spec))
-}
-
-func buildViewSelectorSchema(withFreshness bool) map[string]any {
-	kind := func(value string) map[string]any {
-		return map[string]any{"type": "string", "const": value}
-	}
-	text := func(description string) map[string]any {
-		return map[string]any{"type": "string", "minLength": 1, "description": description}
+// viewSelectorSchemaFor lists the accepted fields once by default. Only an
+// explicit full_schema request expands ParseSelector's per-kind constraints.
+func viewSelectorSchemaFor(spec facadeOperationSpec, full bool) map[string]any {
+	// Even open subscription schemas have a closed view object. Only
+	// change_session rejects freshness controls inside that object.
+	var freshness map[string]any
+	if spec.Legacy != changeToolName {
+		freshness = requestFreshnessSchemaProperties(false)
 	}
 	object := func(properties map[string]any, required ...string) map[string]any {
-		if withFreshness {
-			for name, property := range requestFreshnessSchemaProperties(false) {
-				properties[name] = property
-			}
+		for name, property := range freshness {
+			properties[name] = property
 		}
 		schema := map[string]any{
 			"type":                 "object",
@@ -431,14 +416,39 @@ func buildViewSelectorSchema(withFreshness bool) map[string]any {
 		}
 		return schema
 	}
+	if !full {
+		properties := make(map[string]any, len(viewSelectorFields)+len(freshness))
+		for name := range viewSelectorFields {
+			properties[name] = map[string]any{"type": "string"}
+		}
+		properties["kind"].(map[string]any)["enum"] = []graphview.SelectorKind{
+			graphview.SelectorAuto, graphview.SelectorBase, graphview.SelectorWorktree, graphview.SelectorGitRef, graphview.SelectorCommit,
+		}
+		schema := object(properties)
+		schema["description"] = `Default auto. Kind rules: capabilities(domain,operation,detail:"full_schema").`
+		return schema
+	}
+
+	kind := func(value string) map[string]any {
+		return map[string]any{"type": "string", "const": value}
+	}
+	text := func(description string) map[string]any {
+		return map[string]any{"type": "string", "minLength": 1, "description": description}
+	}
+	description := "Select the graph view for this request; omit it (or use auto) to resolve from the session workspace."
+	base := "Dedicated graph identifier. Reads its indexed graph."
+	if freshness != nil {
+		description += " Dedicated checkout CWDs read the indexed corpus; require_exact alone does not require working-copy freshness."
+		base += " Omit require_fresh and wait_deadline to accept the indexed graph. Strict working-copy freshness is unavailable for committed bases."
+	}
 	return map[string]any{
 		"type":        "object",
-		"description": "Select the graph view for this request; omit it (or use auto) to resolve from the session workspace. Dedicated checkout CWDs read the indexed corpus; require_exact alone does not require working-copy freshness.",
+		"description": description,
 		"oneOf": []any{
 			object(map[string]any{"kind": kind(string(graphview.SelectorAuto))}),
 			object(map[string]any{
 				"kind":     kind(string(graphview.SelectorBase)),
-				"graph_id": text("Dedicated graph identifier. Reads its indexed graph; omit require_fresh and wait_deadline to accept that graph. Strict working-copy freshness is unavailable for committed bases."),
+				"graph_id": text(base),
 			}, "kind", "graph_id"),
 			object(map[string]any{
 				"kind":        kind(string(graphview.SelectorWorktree)),
@@ -462,8 +472,8 @@ func buildViewSelectorSchema(withFreshness bool) map[string]any {
 	}
 }
 
-// compactViewSelectorSchema keeps tools/list bounded. The exact conditional
-// selector contract is available per operation through capabilities.
+// compactViewSelectorSchema keeps tools/list bounded. capabilities publishes
+// typed view fields with schema and per-kind constraints with full_schema.
 func compactViewSelectorSchema() map[string]any {
 	return map[string]any{"type": "object"}
 }

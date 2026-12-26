@@ -87,7 +87,7 @@ func TestScopedCapabilityProjectionMatchesInMemoryAndPreservesProvenance(t *test
 		file, access string
 		line         int
 	}{
-		graph.EdgeAccessesField:   {file: "a.go", line: 2, access: "read"},
+		graph.EdgeAccessesField:   {file: "a.go", line: 2, access: "read,write"},
 		graph.EdgeReadsEnv:        {file: "a.go", line: 5},
 		graph.EdgeExecutesProcess: {file: "a.go", line: 7},
 	}

@@ -74,7 +74,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 
 	path := filepath.Join(env.Root, ".continue", "mcpServers", "gortex.json")
 	action, err := agents.MergeJSON(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
-		return agents.UpsertMCPServer(root, "gortex", agents.DefaultGortexMCPEntry(), opts), nil
+		return agents.UpsertMCPServerChecked(root, "gortex", agents.DefaultGortexMCPEntry(), opts)
 	}, opts)
 	if err != nil {
 		return res, err

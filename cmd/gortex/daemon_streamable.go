@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,9 +19,10 @@ import (
 
 // composeDaemonHTTPHandler combines the daemon's two HTTP surfaces onto a
 // single listener: the MCP Streamable transport (streamH, serving /mcp
-// and /healthz with its own auth) under the catch-all, and the /v1 REST
-// API (v1, the former `gortex server`) under /v1/ behind a bearer-auth
-// wrapper. CORS, when an origin is set, wraps the whole mux so browser
+// and /healthz) under the catch-all, and the /v1 REST
+// API (v1, the former `gortex server`) under /v1/. A bearer-auth
+// wrapper protects both surfaces except the liveness probe. CORS, when an
+// origin is set, wraps the whole mux so browser
 // clients (the web UI) can reach either surface cross-origin, and the
 // browser Origin guard wraps the whole mux outside CORS, so both surfaces
 // and preflight requests enforce the same explicit allowlist. While no
@@ -46,8 +46,12 @@ func composeDaemonHTTPHandler(streamH, v1 http.Handler, tokenFn func() string, c
 	}
 	top := http.NewServeMux()
 	top.Handle("/", streamH)
-	top.Handle("/v1/", server.WithAuthFunc(v1, tokenFn))
-	var handler http.Handler = top
+	top.Handle("/v1/", v1)
+	// Register only the liveness route outside the protected surface.
+	routes := http.NewServeMux()
+	routes.Handle("GET /healthz", streamH)
+	routes.Handle("/", server.RequireAuthFunc(top, tokenFn))
+	var handler http.Handler = routes
 	if corsOrigin != "" {
 		handler = server.WithCORS(handler, server.CORSOptions{AllowOrigins: []string{corsOrigin}})
 	}
@@ -319,27 +323,10 @@ func buildDaemonStreamableHandler(disp daemon.MCPDispatcher, reg *daemon.Session
 	// whenever it is healthy, it answers 200 with the same body as always.
 	healthz := &healthzState{}
 	mux.HandleFunc("GET /healthz", healthz.serve)
-	// Always wrap: the middleware resolves the token per request, so a
-	// request with no configured token is served unauthenticated and the
-	// token can be rotated (added/changed/removed) without a restart.
-	// The origin and Host guards sit outside it, because the request they
-	// refuse is one a browser makes with the user's own credentials — an
-	// unauthenticated loopback bind is reachable from any page the user
-	// visits, and from a DNS-rebound one.
-	//
-	// proxyIdentityMiddleware sits INSIDE both, on the request path only:
-	// it costs nothing for a refused request and everything downstream —
-	// including the transport's own tryRouteToolCall, which builds its ctx
-	// from r.Context() — then sees the caller's view identity. Being inside
-	// auth is also what makes the session-store probe below safe: an
-	// unauthenticated request never reaches it.
-	//
-	// The session lookup is THIS transport's store (the same one the
-	// transport itself reads a moment later), so the cwd the middleware
-	// forwards to a remote is byte-for-byte the cwd the local bind would
-	// have used for the same request.
+	// The production TCP composition checks the token before invoking
+	// this transport, including before lookup of the caller's session.
 	handler := localHTTPGuard(
-		bearerAuthMiddleware(proxyIdentityMiddleware(mux, sessionCWDLookup(wrapped)), tokenFn),
+		proxyIdentityMiddleware(mux, sessionCWDLookup(wrapped)),
 		daemonHTTPAllowedOrigins, tokenFn, daemonExtraHosts())
 	return &daemonHTTPSurface{
 		Handler:    handler,
@@ -671,36 +658,6 @@ func warnIgnoredBrowserOrigins(flag string, origins []string, warn func(string))
 			warn(fmt.Sprintf("%s %q is ignored: it does not name one site, so it grants no browser access; name the exact trusted web origin (scheme://host[:port])", flag, o))
 		}
 	}
-}
-
-// bearerAuthMiddleware gates every request behind a bearer token resolved
-// per request via tokenFn (so the token can rotate without a restart).
-// When tokenFn returns "", the request is served unauthenticated.
-// /healthz is exempt so liveness probes don't need a token.
-func bearerAuthMiddleware(next http.Handler, tokenFn func() string) http.Handler {
-	if tokenFn == nil {
-		return next
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" {
-			next.ServeHTTP(w, r)
-			return
-		}
-		token := tokenFn()
-		if token == "" {
-			next.ServeHTTP(w, r)
-			return
-		}
-		// Constant-time compare (matching internal/server/auth.go) so the
-		// per-byte comparison does not leak the token to a timing oracle on a
-		// network-bound listener.
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="gortex"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 // Compile-time check: the dispatcher satisfies streamable.Dispatcher.

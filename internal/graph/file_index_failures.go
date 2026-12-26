@@ -2,10 +2,11 @@ package graph
 
 import "sort"
 
-// FileIndexFailure records a file that could not be indexed, including files
-// which have never produced a node or a successful file metadata row.
+// FileIndexFailure records a failed directory walk or a file that could not
+// be indexed, even if it has never produced a node or a file metadata row.
 type FileIndexFailure struct {
 	Path             string `json:"path"`
+	IsDir            bool   `json:"-"`
 	Error            string `json:"error"`
 	PermissionDenied bool   `json:"permission_denied,omitempty"`
 	RepoPrefix       string `json:"repo_prefix"`

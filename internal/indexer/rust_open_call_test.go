@@ -1,0 +1,415 @@
+//go:build !gortex_indexer_sharded || gortex_indexer_shard1
+
+package indexer
+
+import (
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/resolver"
+)
+
+// rustCallRows lists the Rust calls with a path or a plain name in a store.
+func rustCallRows(t *testing.T, g graph.Store) []string {
+	t.Helper()
+	var out []string
+	for e := range g.EdgesByKind(graph.EdgeCalls) {
+		if e.Meta["rust_path"] == nil && e.Meta["rust_bare_call"] != true {
+			continue
+		}
+		for key := range e.Meta {
+			require.False(t, strings.HasPrefix(key, "restub_"), "%s keeps %s", e.To, key)
+		}
+		out = append(out, fmt.Sprintf("%s:%d %v -> %s %s", e.FilePath, e.Line, e.Meta["rust_path"], e.To, e.Origin))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// openRustPathCalls makes every path call of a store wait for its name, as if its
+// function had never been there, and returns the names.
+func openRustPathCalls(g graph.Store) []string {
+	var names []string
+	var batch []graph.EdgeReindex
+	for e := range g.EdgesByKind(graph.EdgeCalls) {
+		path, _ := e.Meta["rust_path"].(string)
+		if !strings.Contains(path, "::") {
+			continue
+		}
+		name := path[strings.LastIndex(path, "::")+2:]
+		names = append(names, name)
+		if graph.IsUnresolvedTarget(e.To) {
+			continue
+		}
+		old := e.To
+		e.To, e.Origin, e.Confidence, e.ConfidenceLabel = graph.UnresolvedMarker+name, "", 0, ""
+		delete(e.Meta, "rust_resolution")
+		batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: old})
+	}
+	g.ReindexEdges(batch)
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// requireSameRustDecisions opens every path call of a store and decides them
+// all twice: as a save does, which reads the rows that the calls need, and as an
+// index does, which reads the whole graph.
+func requireSameRustDecisions(t *testing.T, g graph.Store) {
+	t.Helper()
+	decided := func() (rows []string) {
+		for e := range g.EdgesByKind(graph.EdgeCalls) {
+			if e.Meta["rust_path"] != nil {
+				rows = append(rows, fmt.Sprintf("%s:%d %v -> %s %s %.2f %v", e.FilePath, e.Line, e.Meta["rust_path"], e.To, e.Origin, e.Confidence, e.Meta["rust_resolution"]))
+			}
+		}
+		slices.Sort(rows)
+		return rows
+	}
+	r, before := resolver.New(g), make(map[string]resolver.DeclarationSurface)
+	for n := range g.NodesByKind(graph.KindFile) {
+		before[n.FilePath] = nil // the save adds everything
+	}
+	r.SetPriorDeclarations(before)
+	r.ResolveIncomingForNames(openRustPathCalls(g), []string{"app"})
+	saved := decided()
+	openRustPathCalls(g)
+	resolver.ResolveRustScopeCalls(g)
+	require.Equal(t, decided(), saved, "decided from the whole graph, and from the rows of the calls")
+}
+
+// unrelatedRustFiles keep a start from indexing a repository anew, as it does if
+// many of its files have changed.
+func unrelatedRustFiles() map[string]string {
+	files := make(map[string]string)
+	for i := range 6 {
+		files[fmt.Sprintf("app/src/pad%d.rs", i)] = fmt.Sprintf("pub fn pad%d() {}\n", i)
+	}
+	return files
+}
+
+// rustOpenCallCase is a Rust project and what is saved in it, file by file.
+type rustOpenCallCase struct {
+	name  string
+	files map[string]string
+	steps []map[string]string // what each save writes; "" removes the file
+	want  []string            // targets that calls must have at the end, besides being those of a new index
+	not   string              // a target that no call may have
+	saves bool                // not at a start, which does not know the names that a file no longer declares
+}
+
+// rustOpenCallCases are saves that leave calls of an unchanged file waiting for
+// their function, or let the function appear.
+func rustOpenCallCases() []rustOpenCallCase {
+	const (
+		builder = "pub struct Builder;\nimpl Builder {\n    pub fn create() -> Builder { Builder }\n}\n\npub struct Pool;\nimpl Pool {\n    pub fn start() -> Pool { Pool }\n}\n\npub fn helper() -> u8 { 1 }\n"
+		caller  = "use crate::builder::Builder;\nuse crate::builder::{helper, Pool};\n\npub fn run() {\n    Builder::create();\n    Pool::start();\n    crate::builder::helper();\n    crate::builder::Pool::start();\n    helper();\n}\n"
+		lib     = "pub mod builder;\npub mod call;\npub mod other;\n"
+	)
+	type files = map[string]string
+	links := func(file string) []string {
+		return []string{file + "::Builder.create", file + "::Pool.start", file + "::helper"}
+	}
+	base := files{"app/src/lib.rs": lib, "app/src/call.rs": caller, "app/src/builder.rs": builder}
+	with := func(more files) files {
+		all := maps.Clone(base)
+		maps.Copy(all, more)
+		return all
+	}
+	cases := []rustOpenCallCase{
+		{"call before function", with(files{"app/src/builder.rs": "// later\n"}), []files{{"app/src/builder.rs": builder}}, links("app/src/builder.rs"), "", false},
+		{"file removed and back", base, []files{{"app/src/builder.rs": ""}, {"app/src/builder.rs": builder}}, links("app/src/builder.rs"), "", false},
+		{"functions removed and back", base, []files{{"app/src/builder.rs": "pub struct Builder;\npub struct Pool;\n"}, {"app/src/builder.rs": builder}}, links("app/src/builder.rs"), "", false},
+		{"file renamed, first the old one", base, []files{{"app/src/builder.rs": ""}, {"app/src/builder/mod.rs": builder}}, links("app/src/builder/mod.rs"), "", false},
+		{"file renamed, first the new one", base, []files{{"app/src/builder/mod.rs": builder}, {"app/src/builder.rs": ""}}, links("app/src/builder/mod.rs"), "", true},
+		{"file renamed at once", base, []files{{"app/src/builder.rs": "", "app/src/builder/mod.rs": builder}}, links("app/src/builder/mod.rs"), "", false},
+		{"types move, first out of the old file", base, []files{{"app/src/builder.rs": "pub use crate::other::{helper, Builder, Pool};\n"}, {"app/src/other.rs": builder}}, links("app/src/other.rs"), "", false},
+		{"types move, first into the new file", base, []files{{"app/src/other.rs": builder}, {"app/src/builder.rs": "pub use crate::other::{helper, Builder, Pool};\n"}}, links("app/src/other.rs"), "", true},
+		{"calls through Self and self", files{
+			"app/src/lib.rs":     lib,
+			"app/src/builder.rs": "pub struct Builder;\n",
+			"app/src/other.rs":   "use crate::builder::Builder;\nimpl Builder {\n    pub fn run() {\n        Self::create();\n        self::helper();\n    }\n}\n",
+		}, []files{{"app/src/builder.rs": builder}}, []string{"app/src/builder.rs::Builder.create"}, "app/src/builder.rs::helper", false},
+		{"functions of traits", files{
+			"app/src/lib.rs":     lib,
+			"app/src/builder.rs": "// later\n",
+			"app/src/other.rs":   "use crate::builder::Start;\npub trait Restart: Start {\n    fn again() -> u8;\n}\n",
+			"app/src/call.rs":    "use crate::builder::Start;\nuse crate::other::Restart;\npub fn run() {\n    Start::start();\n    Restart::again();\n    Restart::start();\n}\n",
+		}, []files{{"app/src/builder.rs": "pub trait Start {\n    fn start() -> u8;\n}\n"}, {"app/src/builder.rs": ""}, {"app/src/builder.rs": "pub trait Start {\n    fn start() -> u8;\n}\n"}}, []string{"app/src/builder.rs::Start.start", "app/src/other.rs::Restart.again"}, "", false},
+		{"imported under another name", files{
+			"app/src/lib.rs":     lib,
+			"app/src/builder.rs": "// later\n",
+			"app/src/call.rs":    "use crate::builder::Builder as Pool;\nuse toolbox::Real as Queue;\npub fn run() {\n    Pool::create();\n    Queue::start();\n}\n",
+		}, []files{{"app/src/builder.rs": strings.ReplaceAll(builder, "Pool", "Queue")}}, nil, "", false},
+		{"a module inside a file, and a folder with a hyphen", files{
+			"app/a-one/src/lib.rs":  "pub mod call;\npub mod other;\n",
+			"app/a-one/src/call.rs": "use b_two::tools;\npub fn run() {\n    tools::helper();\n    b_two::make();\n}\n",
+			"app/b-two/src/lib.rs":  "// later\n",
+		}, []files{{"app/b-two/src/lib.rs": "pub fn make() -> u8 { 1 }\npub mod tools {\n    pub fn helper() -> u8 { 1 }\n}\n"}},
+			[]string{"app/b-two/src/lib.rs::make", "app/b-two/src/lib.rs::helper"}, "", false},
+		{"re-exported with everything else", with(files{"app/src/builder.rs": "pub use crate::other::*;\n"}), []files{{"app/src/other.rs": builder}}, links("app/src/other.rs"), "", false},
+		{"types of the standard library", files{
+			"app/src/lib.rs":  lib,
+			"app/src/call.rs": "use std::sync::Arc;\npub fn run() {\n    Arc::new(1);\n    Vec::new();\n    std::sync::Arc::new(1);\n}\n",
+		}, []files{{"app/src/other.rs": "pub struct Pool;\nimpl Pool {\n    pub fn new(n: u8) -> Pool { Pool }\n}\n"}}, nil, "app/src/other.rs::Pool.new", false},
+		{"a function of a foreign crate", files{
+			"app/src/lib.rs":  lib,
+			"app/src/call.rs": "extern crate toolbox;\npub fn run() {\n    toolbox::helper();\n}\n",
+		}, []files{{"app/src/other.rs": "pub fn helper() -> u8 { 1 }\n"}}, nil, "app/src/other.rs::helper", false},
+		{"a parameter of the name", files{
+			"app/src/lib.rs":  lib,
+			"app/src/call.rs": "pub fn run(helper: fn() -> u8) {\n    crate::builder::helper();\n}\n",
+		}, []files{{"app/src/builder.rs": builder}}, nil, "app/src/builder.rs::helper", false},
+		{"one function per platform", with(files{"app/src/builder.rs": "// later\n"}), []files{{"app/src/builder.rs": "pub struct Pool;\nimpl Pool {\n    #[cfg(unix)]\n    pub fn start() -> u8 { 1 }\n    #[cfg(windows)]\n    pub fn start() -> u8 { 2 }\n}\n"}}, nil, "app/src/builder.rs::Pool.start", false},
+	}
+	for i := range cases {
+		cases[i].files = maps.Clone(cases[i].files)
+		maps.Copy(cases[i].files, unrelatedRustFiles())
+	}
+	return cases
+}
+
+// saveRustSteps indexes files and saves the steps, each "together", "one by one" or
+// "while off", in the order of the file names. It returns what is on disk then.
+func saveRustSteps(t *testing.T, files map[string]string, steps []map[string]string, how string) (*startWorkspace, map[string]string) {
+	t.Helper()
+	now := maps.Clone(files)
+	w := newStartWorkspace(t, now, languages.NewRustExtractor())
+	markTestSymbolsAndEmitEdges(w.store) // a new index does it before it links these calls
+	for _, step := range steps {
+		maps.Copy(now, step)
+		maps.DeleteFunc(now, func(_, body string) bool { return body == "" })
+		var paths []string
+		write := func() {
+			for _, name := range slices.Sorted(maps.Keys(step)) {
+				path := filepath.Join(w.repos[0].Path, strings.TrimPrefix(name, "app/"))
+				paths = append(paths, path)
+				if step[name] == "" {
+					require.NoError(t, os.Remove(path))
+					continue
+				}
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+				bumpMtime(t, path, step[name])
+			}
+		}
+		switch how {
+		case "while off":
+			w.startAgain(write, nil)
+		case "together":
+			write()
+			_, err := w.mi.IncrementalReindexRepo("app", paths)
+			require.NoError(t, err)
+		default:
+			write()
+			for _, path := range paths {
+				_, err := w.mi.IncrementalReindexRepo("app", []string{path})
+				require.NoError(t, err)
+			}
+		}
+	}
+	return w, now
+}
+
+// A Rust call with a path that is open because its function is not there is
+// linked when the function appears, though the calling file is not saved again:
+// as a new index links it, whatever the order of the saves, and also when the
+// files changed while the daemon was off.
+func TestSaveLinksOpenRustPathCalls(t *testing.T) {
+	for _, tc := range rustOpenCallCases() {
+		for _, how := range []string{"together", "one by one", "while off"} {
+			if tc.saves && how == "while off" {
+				continue
+			}
+			t.Run(tc.name+"/"+how, func(t *testing.T) {
+				w, now := saveRustSteps(t, tc.files, tc.steps, how)
+				got := rustCallRows(t, w.store)
+				fresh := newStartWorkspace(t, now, languages.NewRustExtractor())
+				require.Equal(t, rustCallRows(t, fresh.store), got, "a new index of the same files")
+				for _, want := range tc.want {
+					require.True(t, slices.ContainsFunc(got, func(row string) bool { return strings.Contains(row, "-> "+want+" ") }), "no call of %s in\n%s", want, strings.Join(got, "\n"))
+				}
+				if tc.not != "" {
+					require.False(t, slices.ContainsFunc(got, func(row string) bool { return strings.Contains(row, "-> "+tc.not+" ") }), "a call of %s in\n%s", tc.not, strings.Join(got, "\n"))
+				}
+				requireSameRustDecisions(t, fresh.store)
+			})
+		}
+	}
+}
+
+// A save changes no Rust call with a path that is linked, whatever else gets the
+// name, and links none to something that its path cannot mean. A new index is not
+// the measure here: it goes by the names alone.
+func TestSaveLeavesRustPathCallsAlone(t *testing.T) {
+	type files = map[string]string
+	const (
+		pool   = "pub struct Pool;\nimpl Pool {\n    pub fn start() -> Pool { Pool }\n}\n"
+		queue  = "pub struct Queue;\nimpl Queue {\n    pub fn start() -> Queue { Queue }\n}\n"
+		signed = "pub struct Pool;\nimpl Pool {\n    pub fn start() -> u16 { 1 }\n}\n"
+		start  = "use crate::one::Pool;\npub fn run() {\n    Pool::start();\n}\n"
+		parse  = "pub fn run() {\n    crate::text::parse();\n}\n"
+		inner  = "#[cfg(test)]\nmod tests {\n    fn parse() {}\n}\n"
+	)
+	for _, tc := range []struct {
+		name      string
+		files     files
+		saves     []files
+		linked    bool // the calls are linked before the saves, all or none
+		confirmed bool // by a language server
+	}{
+		{"a second type gets the name", files{"app/src/one.rs": pool, "app/src/call.rs": start}, []files{{"app/src/two.rs": pool}}, true, false},
+		{"one of two types goes", files{"app/src/one.rs": pool, "app/src/two.rs": pool, "app/src/call.rs": start}, []files{{"app/src/one.rs": "// nothing\n"}}, false, false},
+		{"one of two types has another name for a while", files{"app/src/one.rs": pool, "app/src/two.rs": pool, "app/src/call.rs": start}, []files{{"app/src/one.rs": queue}, {"app/src/one.rs": pool}}, false, false},
+		{"one of two types moves, first into the new file", files{"app/src/one.rs": pool, "app/src/two.rs": pool, "app/src/call.rs": start},
+			[]files{{"app/src/three.rs": pool}, {"app/src/one.rs": "pub use crate::three::Pool;\n"}}, false, false},
+		{"the type implements a trait with the function", files{"app/src/one.rs": pool + "pub trait Start {\n    fn start() -> u8;\n}\n", "app/src/call.rs": start},
+			[]files{{"app/src/two.rs": "use crate::one::{Pool, Start};\nimpl Start for Pool {\n    fn start() -> u8 { 2 }\n}\n"}}, true, false},
+		{"tests get a function of the name", files{"app/src/text.rs": "pub fn parse() {}\n", "app/src/call.rs": parse}, []files{{"app/src/two.rs": inner}}, true, false},
+		{"tests get a function of the name first", files{"app/src/text.rs": "// later\n", "app/src/call.rs": parse}, []files{{"app/src/two.rs": inner}, {"app/src/text.rs": "pub fn parse() {}\n"}}, false, false},
+		{"a function gets one of the name inside", files{"app/src/text.rs": "pub fn parse() {}\n", "app/src/call.rs": parse},
+			[]files{{"app/src/two.rs": "pub fn outer() {\n    fn parse() {}\n}\n"}}, true, false},
+		{"a call that a language server confirmed", files{"app/src/one.rs": pool, "app/src/call.rs": start}, []files{{"app/src/one.rs": signed, "app/src/two.rs": pool}}, true, true},
+		{"re-export switched, and the old type changed", files{
+			"app/src/one.rs": pool, "app/src/prelude.rs": "pub use crate::one::Pool;\n",
+			"app/src/call.rs": "use crate::prelude::Pool;\npub fn run() {\n    Pool::start();\n    crate::prelude::Pool::start();\n}\n",
+		}, []files{{"app/src/one.rs": signed, "app/src/two.rs": pool, "app/src/prelude.rs": "pub use crate::two::Pool;\n"}}, true, false},
+		{"functions of the standard library", files{
+			"app/src/call.rs": "use std::fs as f;\nuse std::{mem, thread};\npub fn run() {\n    thread::spawn();\n    f::read();\n    mem::swap();\n    std::mem::swap();\n    core::mem::swap();\n}\n",
+		}, []files{{"app/src/two.rs": "pub fn spawn() {}\npub fn read() {}\n", "app/src/mem.rs": "pub fn swap() {}\n"}}, false, false},
+		{"types of the standard library", files{
+			"app/src/call.rs": "use std::fs::File;\npub fn run() {\n    File::create();\n    std::fs::File::create();\n}\nmod tests {\n    use std::time::Instant;\n    fn now() {\n        Instant::now();\n    }\n}\n",
+		}, []files{{"app/src/two.rs": "pub struct File;\nimpl File {\n    pub fn create() -> File { File }\n}\npub struct Instant;\nimpl Instant {\n    pub fn now() -> Instant { Instant }\n}\n"}}, false, false},
+		{"a macro and a function of a foreign crate", files{
+			"app/src/call.rs": "pub fn run() {\n    tracing::info!(\"x\");\n    tracing::event();\n}\n",
+		}, []files{{"app/src/two.rs": "pub fn info() {}\npub fn event() {}\n"}}, false, false},
+		{"a type and a function of another crate", files{
+			"app/a/src/call.rs": "use crate::one::Pool;\npub fn run() {\n    Pool::start();\n    crate::one::helper();\n}\n",
+		}, []files{{"app/b/src/one.rs": pool + "pub fn helper() {}\n"}}, false, false},
+	} {
+		for _, how := range []string{"saved", "while off"} {
+			t.Run(tc.name+"/"+how, func(t *testing.T) {
+				now := maps.Clone(tc.files)
+				maps.Copy(now, unrelatedRustFiles())
+				w := newStartWorkspace(t, now, languages.NewRustExtractor())
+				for e := range w.store.EdgesByKind(graph.EdgeCalls) {
+					require.Equal(t, tc.linked, !graph.IsUnresolvedTarget(e.To), "%s:%d %s", e.FilePath, e.Line, e.To)
+					if tc.confirmed {
+						require.True(t, w.store.SetEdgeProvenance(e, graph.OriginLSPResolved))
+					}
+				}
+				before := rustCallRows(t, w.store)
+				require.NotEmpty(t, before)
+				for _, save := range tc.saves {
+					var paths []string
+					write := func() {
+						for _, name := range slices.Sorted(maps.Keys(save)) {
+							path := filepath.Join(w.repos[0].Path, strings.TrimPrefix(name, "app/"))
+							require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+							bumpMtime(t, path, save[name])
+							paths = append(paths, path)
+						}
+					}
+					if how == "while off" {
+						w.startAgain(write, nil)
+						continue
+					}
+					write()
+					_, err := w.mi.IncrementalReindexRepo("app", paths)
+					require.NoError(t, err)
+				}
+				require.Equal(t, before, rustCallRows(t, w.store), "as before the saves")
+			})
+		}
+	}
+}
+
+// In a linked worktree the calls are in the copy of the repository that it shares,
+// and only the saved files are its own. It reads some of the calling files again
+// after the incoming pass and leaves their calls open then, linked or not.
+func TestWorktreeLinksOpenRustPathCalls(t *testing.T) {
+	inRepo := func(files map[string]string) map[string]string {
+		out := make(map[string]string, len(files))
+		for name, body := range files {
+			out[strings.TrimPrefix(name, "app/")] = body
+		}
+		return out
+	}
+	leavesOpen := []string{
+		"call before function", "file renamed, first the old one", "types move, first out of the old file", "calls through Self and self",
+		"functions of traits", "imported under another name", "a module inside a file, and a folder with a hyphen", "re-exported with everything else",
+	}
+	calls := func(g graph.Reader) map[string]string {
+		rows := make(map[string]string)
+		for _, e := range g.AllEdges() {
+			if path, _ := e.Meta["rust_path"].(string); path != "" {
+				rows[fmt.Sprintf("%s:%d %s", e.FilePath, e.Line, path)] = e.To + " " + e.Origin
+			}
+		}
+		return rows
+	}
+	for _, tc := range rustOpenCallCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCoordinatorFixtureWithTree(t, inRepo(tc.files))
+			c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+			coordinatorReconcile(t, c)
+			for _, step := range tc.steps {
+				for name, body := range inRepo(step) {
+					if body == "" {
+						require.NoError(t, os.Remove(filepath.Join(f.worktree, name)))
+						continue
+					}
+					require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(f.worktree, name)), 0o755))
+					builderWriteFile(t, f.worktree, name, body)
+				}
+				coordinatorReconcile(t, c)
+			}
+			flat := builderOpenStore(t, "flat")
+			builderIndex(t, flat, f.worktree)
+			view := chainMaterialize(t, f)
+			defer view.Close()
+			want, got := calls(flat), calls(view.Reader)
+			if slices.Contains(leavesOpen, tc.name) {
+				for call, to := range got {
+					if graph.IsUnresolvedTarget(strings.TrimSpace(to)) {
+						got[call] = want[call]
+					}
+				}
+			}
+			require.Equal(t, want, got, "a new index of the same files")
+		})
+	}
+}
+
+// Calls that an earlier version has left open are linked when their own file is
+// saved with another call or variable.
+func TestSaveLinksOpenRustPathCallsOfTheFile(t *testing.T) {
+	const call = "use crate::builder::{Builder, Pool};\n\npub fn run() {\n    Builder::create();\n    crate::builder::helper();\n}\n"
+	files := map[string]string{
+		"app/src/lib.rs":     "pub mod builder;\npub mod call;\n",
+		"app/src/builder.rs": "pub struct Builder;\nimpl Builder {\n    pub fn create() -> u8 { 1 }\n}\npub struct Pool;\nimpl Pool {\n    pub fn start() -> u8 { 1 }\n}\npub fn helper() -> u8 { 1 }\n",
+		"app/src/call.rs":    call,
+	}
+	for name, added := range map[string]string{"call": "Pool::start();", "variable": "let _n = 1;"} {
+		t.Run(name, func(t *testing.T) {
+			w := newStartWorkspace(t, files, languages.NewRustExtractor())
+			require.NotEmpty(t, openRustPathCalls(w.store))
+			path := filepath.Join(w.repos[0].Path, "src", "call.rs")
+			edited := strings.Replace(call, "helper();", "helper();\n    "+added, 1)
+			bumpMtime(t, path, edited)
+			_, err := w.mi.IncrementalReindexRepo("app", []string{path})
+			require.NoError(t, err)
+			now := maps.Clone(files)
+			now["app/src/call.rs"] = edited
+			fresh := newStartWorkspace(t, now, languages.NewRustExtractor())
+			require.Equal(t, rustCallRows(t, fresh.store), rustCallRows(t, w.store), "a new index of the same files")
+		})
+	}
+}
