@@ -105,6 +105,19 @@ func TestAChangeInOneOfSeveralDeclarationsIsFound(t *testing.T) {
 	}
 }
 
+// An overload has its line in its ID. Two lines above some that are two lines apart give
+// one the ID that its neighbour had, which is news for the callers of both. One line does
+// not, and those callers are not looked up again.
+func TestAnOverloadThatGetsTheIDOfAnotherIsAChange(t *testing.T) {
+	const above, more = "class T {\n", "    void f(int a) {}\n\n    void f(string b) {}\n\n    void f(int a, int b) {}\n}\n"
+	for lines, want := range map[string][]string{"    //\n": {}, "    //\n    //\n": {"f"}} {
+		registry := parser.NewRegistry()
+		languages.RegisterAll(registry)
+		f := newCatchupCarryFixtureFor(t, registry, map[string]string{"T.cs": above + more})
+		require.Equal(t, want, reportedChanges(t, f, "T.cs", above+lines+more))
+	}
+}
+
 // The store keeps the last node of an ID, an extraction can have several.
 func TestTwoDeclarationsWithOneIDAreNoChange(t *testing.T) {
 	method := func(line int, signature string) *graph.Node {
