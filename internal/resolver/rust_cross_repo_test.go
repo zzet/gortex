@@ -67,7 +67,10 @@ struct Book;
 impl Book { fn control(&self) {} }`,
 		"b/src/lib.rs": `pub fn parse() {}
 pub struct Parser;
-impl Parser { pub fn new() -> Self { Self } }
+impl Parser {
+    pub fn new() -> Self { Self }
+    pub fn inspect(&self) {}
+}
 pub struct Ledger;
 impl Ledger { pub fn new() -> Self { Self } }
 fn hidden() {}
@@ -100,6 +103,8 @@ fn alias() { decode(); }
 fn nested() { b::codec::parse(); }
 fn other() { c::parse(); }
 fn factory() { Parser::new(); }
+fn inspect(value: &Parser) { value.inspect(); }
+fn opaque(value: &Opaque) { value.inspect(); }
 fn publish() { Arc::new(1); }
 fn wrong_owner() { b::Unknown::new(); }
 fn private_item() { b::hidden(); }
@@ -132,12 +137,13 @@ fn fixture() { control(); }`
 					"nested":    "b/src/codec.rs::parse",
 					"other":     "c/src/lib.rs::parse",
 					"factory":   "b/src/lib.rs::Parser.new",
+					"inspect":   "b/src/lib.rs::Parser.inspect",
 				} {
 					e := storedOutEdge(t, g, caller+"::"+fn, graph.EdgeCalls)
 					require.Equal(t, want, e.To, fn)
 					require.True(t, e.CrossRepo, fn)
 				}
-				for _, fn := range []string{"publish", "wrong_owner", "private_item", "not_imported", "local_value", "fixture"} {
+				for _, fn := range []string{"publish", "wrong_owner", "private_item", "not_imported", "local_value", "fixture", "opaque"} {
 					e := storedOutEdge(t, g, caller+"::"+fn, graph.EdgeCalls)
 					require.True(t, graph.IsUnresolvedTarget(e.To), "%s incorrectly bound to %s", fn, e.To)
 					require.False(t, e.CrossRepo, fn)

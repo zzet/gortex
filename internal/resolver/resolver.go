@@ -7321,10 +7321,15 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		}
 		return
 	}
-	if _, ok := rustStaticReceiverChain(e); ok {
-		// Rust scope resolution walks the typed chain. A name match here
-		// would preempt that pass and could credit the wrong method to a test.
-		stats.Unresolved++
+	if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.FilePath, ".rs") {
+		// Only a unique local owner is conclusive here. Leave aliases,
+		// trait bounds and chains to Rust scope, never to locality guesses.
+		if target := r.rustLocalReceiverMethod(e, methodName); target != nil {
+			e.To, e.Origin, e.Confidence = target.ID, graph.OriginASTResolved, 0.95
+			stats.Resolved++
+		} else {
+			stats.Unresolved++
+		}
 		return
 	}
 	if phpEdgeMetaString(e, "php_property_path") != "" && phpTypedReceiverCaller(r.cachedGetNode(e.From)) {

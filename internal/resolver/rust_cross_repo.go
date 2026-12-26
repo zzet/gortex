@@ -92,6 +92,13 @@ func (file *rustCallImports) addUse(e *graph.Edge) {
 // and retry by basename, even if only one repository defines that name.
 func (file *rustCallImports) target(e *graph.Edge, name string) (rustLibrary, string) {
 	p, _ := e.Meta["rust_path"].(string)
+	if method, selector := strings.CutPrefix(name, "*."); selector {
+		owner, _ := e.Meta["receiver_type"].(string)
+		if owner == "" || e.Meta["rust_recv"] != nil || e.Meta["rust_recv_expr"] != nil {
+			return rustLibrary{}, ""
+		}
+		p = owner + "::" + method
+	}
 	if p == "" {
 		if strings.Contains(name, "::") { // local callable placeholder
 			return rustLibrary{}, ""
@@ -152,7 +159,7 @@ func (cr *CrossRepoResolver) rustCrossRepoCall(e *graph.Edge, name string) *grap
 		owner := nodeReceiverType(n)
 		switch n.Kind {
 		case graph.KindFunction:
-			if owner != "" || n.Meta["rust_root_function"] != true {
+			if strings.HasPrefix(name, "*.") || owner != "" || n.Meta["rust_root_function"] != true {
 				continue
 			}
 		case graph.KindMethod:

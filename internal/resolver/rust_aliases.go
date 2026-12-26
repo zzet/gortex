@@ -27,10 +27,23 @@ type rustAliasEntry struct {
 	ambiguous bool
 }
 
+type rustImportScope struct {
+	repo, file, inline string
+}
+
+func rustNodeImportScope(n *graph.Node) rustImportScope {
+	inline, _ := n.Meta["scope_mod"].(string)
+	return rustImportScope{n.RepoPrefix, n.FilePath, inline}
+}
+
 type rustTypeAliasIndex struct {
 	uses       map[rustAliasKey][]rustUseBinding // keyed by repo and file; name is empty
 	opaqueUses map[rustAliasKey]bool
 	rootUses   map[rustAliasKey]rustAliasEntry
+	inlineUses map[rustScopedOwner]rustAliasEntry
+	publicUses map[rustAliasKey]rustAliasEntry // file-root pub use, excluding restricted visibility
+	globs      map[rustImportScope]rustAliasEntry
+	bareGlobs  map[string][]rustImportScope // possible workspace competitors, by path head
 	local      map[rustAliasKey]rustAliasEntry
 	exported   map[rustExportAliasKey]rustAliasEntry
 	foreign    map[rustAliasKey]bool // imported libraries, keyed by file and crate name
@@ -110,11 +123,37 @@ func (idx *rustTypeAliasIndex) addImportPage(g graph.Store, page []*graph.Edge, 
 		key := rustAliasKey{repo: repo, file: edge.From}
 		// The textual use-tree parser cannot enumerate globs or reliably
 		// split a tree containing comments. Older edges may lack source text.
-		if source == "" || strings.Contains(source, "*") || strings.Contains(source, "//") {
+		glob := strings.Contains(source, "*")
+		if source == "" || glob || strings.Contains(source, "//") {
 			idx.opaqueUses[key] = true
+		}
+		if glob {
+			// A block use has no module scope stamp.
+			inline, _ := edge.Meta["scope_mod"].(string)
+			if inline != "" || edge.Meta["rust_use_non_root"] != true {
+				idx.addReceiverGlob(rustImportScope{repo, edge.From, inline}, source, edge)
+			}
 		}
 		if source != "" {
 			uses := parseRustUseBindings(source)
+			if edge.Meta["rust_public_use"] == true && len(uses) != 0 {
+				if idx.publicUses == nil {
+					idx.publicUses = make(map[rustAliasKey]rustAliasEntry)
+				}
+				for _, use := range uses {
+					addRustAlias(idx.publicUses, rustAliasKey{repo, edge.From, use.local}, rustAliasEntry{source: use.source})
+				}
+			}
+			if inline, _ := edge.Meta["scope_mod"].(string); inline != "" && len(uses) != 0 {
+				if idx.inlineUses == nil {
+					idx.inlineUses = make(map[rustScopedOwner]rustAliasEntry)
+				}
+				scope := rustImportScope{repo, edge.From, inline}
+				absolute := strings.HasPrefix(source, "::") || rustAbsoluteUseGroupItem.MatchString(source)
+				for _, binding := range uses {
+					addRustAlias(idx.inlineUses, rustScopedOwner{scope, binding.local}, rustAliasEntry{source: binding.source, ambiguous: absolute})
+				}
+			}
 			idx.uses[key] = append(idx.uses[key], uses...)
 			if edge.Meta["rust_use_non_root"] != true {
 				for _, binding := range uses {
@@ -219,7 +258,8 @@ func (idx *rustTypeAliasIndex) resolveAt(repo, file, name string) (string, bool,
 }
 
 func rustUsePathFromEdge(edge *graph.Edge) string {
-	if edge == nil {
+	// Inline and block imports must not enter the file-wide alias table.
+	if edge == nil || edge.Meta["rust_use_non_root"] == true {
 		return ""
 	}
 	if edge.Meta != nil {

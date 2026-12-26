@@ -1,10 +1,62 @@
 package resolver
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
+
+// Rust selectors must not enter the generic caller-owner or name-only
+// fallbacks. Keep the same-file fast path for plain, concrete receivers.
+func (r *Resolver) rustLocalReceiverMethod(e *graph.Edge, name string) *graph.Node {
+	owner := edgeReceiverType(e)
+	if owner == "" || e.Meta["rust_recv_expr"] != nil {
+		return nil
+	}
+	caller := r.cachedGetNode(e.From)
+	if caller == nil || caller.HasTypeParam(owner) {
+		return nil
+	}
+	if scope, _ := caller.Meta["scope_mod"].(string); scope != "" {
+		// A child module can name its file-root owner via an explicit
+		// super import. Imports in a sibling or a nested block do not apply.
+		if strings.Contains(scope, "::") {
+			return nil
+		}
+		found := false
+		for _, use := range r.callerOutEdges(e.FilePath) {
+			if use.Kind != graph.EdgeImports || use.Meta["scope_mod"] != scope {
+				continue
+			}
+			raw, _ := use.Meta["rust_source_use_path"].(string)
+			for _, binding := range parseRustUseBindings(raw) {
+				if binding.local != owner {
+					continue
+				}
+				if binding.source != "super::"+owner {
+					return nil
+				}
+				found = true
+			}
+		}
+		if !found {
+			return nil
+		}
+	}
+	var hit *graph.Node
+	for _, n := range r.cachedFindNodesByNameInRepoForEdge(name, caller.RepoPrefix, e) {
+		// A block-local impl may use the same type name as a module item.
+		if n.Kind != graph.KindMethod || n.FilePath != caller.FilePath || nodeReceiverType(n) != owner || n.Meta["rust_file_root"] != true {
+			continue
+		}
+		if hit != nil || n.Meta["trait_decl"] == "true" {
+			return nil
+		}
+		hit = n
+	}
+	return hit
+}
 
 // ResolveRustScopeCalls is the graph-wide materialisation pass for the
 // Rust-specific scope layer. It lands Rust call edges the generic
@@ -52,10 +104,7 @@ import (
 // Ambiguity is resolved conservatively: when more than one candidate
 // matches, the pass skips the edge (zero false positives over breadth).
 //
-// Out of scope (left for the generic resolver, the cross-repo resolver,
-// or future work): cross-repo Rust calls, fully-qualified
-// `<T as Trait>::method` UFCS, and resolving a module path against a real
-// module-tree node (only the trailing free-function name is used today).
+// Cross-repository calls are handled separately by the cross-repo resolver.
 //
 // Returns the number of Rust module-import, supertrait, override, and call
 // edges this pass landed on concrete nodes.
@@ -139,8 +188,8 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 			continue
 		}
 		var targetID string
-		if expr, ok := rustStaticReceiverChain(e); ok {
-			targetID = idx.resolveStaticReceiverChain(g, e, caller, expr)
+		if expr, ok := rustReceiverChain(e); ok {
+			targetID = idx.resolveReceiverChain(g, e, caller, expr)
 		} else if targetID = idx.borrowedFieldTraitMethod(g, e, caller); targetID != "" {
 			idx.set(graph.OriginASTResolved, 0.88, "borrowed_trait_field")
 		} else {
@@ -205,7 +254,10 @@ func resolveRustTraitOverrides(g graph.Store, idx *rustScopeIndex) int {
 		if from == nil || from.Language != "rust" {
 			continue
 		}
-		target := idx.uniqueTraitMethod(from.RepoPrefix, trait, method)
+		if path, _ := from.Meta["rust_impl_trait"].(string); path != "" {
+			trait = rustBaseTypeName(path)
+		}
+		target := idx.uniqueTraitMethod(from, trait, method)
 		if target == "" || target == e.To {
 			continue
 		}
@@ -260,7 +312,7 @@ func rustScopeEdgeCandidate(e *graph.Edge) bool {
 	if ex, _ := e.Meta["rust_recv_expr"].(string); strings.HasPrefix(ex, "self.") {
 		return true
 	}
-	_, ok := rustStaticReceiverChain(e)
+	_, ok := rustReceiverChain(e)
 	return ok
 }
 
@@ -271,6 +323,12 @@ func rustScopeEdgeCandidate(e *graph.Edge) bool {
 type rustScopeIndex struct {
 	// methodsByOwner: (repo, ownerType) → method nodes of that type.
 	methodsByOwner map[rustOwnerKey][]*graph.Node
+	// A glob needs a declaration, not just an impl with a matching name.
+	globTypes map[rustScopedOwner]string // declaration visibility; empty blocks the name
+	// Lazy lookups for named libraries and crate:: paths outside src/.
+	store         graph.Store
+	libraries     rustLibraryNames
+	moduleParents map[string]*graph.Node
 	// traitTargets resolves a bound path relative to its caller to a concrete
 	// trait node. traitMethodsByID keeps direct and inherited methods attached
 	// to that concrete identity so same-named traits in different modules do
@@ -301,6 +359,11 @@ type rustOwnerKey struct {
 	owner string
 }
 
+type rustScopedOwner struct {
+	rustImportScope
+	name string
+}
+
 type rustNameKey struct {
 	repo string
 	name string
@@ -308,6 +371,7 @@ type rustNameKey struct {
 
 type rustFieldKey struct {
 	repo  string
+	crate string
 	owner string
 	field string
 }
@@ -324,6 +388,7 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 	extendsResolved := resolveRustTraitExtendsWithIndex(g, traitTargets, typeAliases)
 	idx := &rustScopeIndex{
 		methodsByOwner:    map[rustOwnerKey][]*graph.Node{},
+		store:             g,
 		traitTargets:      traitTargets,
 		traitMethodsByID:  map[string][]*graph.Node{},
 		typeAliases:       typeAliases,
@@ -378,6 +443,14 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 	if !any {
 		return nil, extendsResolved
 	}
+	if typeAliases != nil && len(idx.methodsByOwner) != 0 {
+		for _, use := range typeAliases.globs {
+			if !use.ambiguous {
+				idx.indexGlobTypes(g)
+				break
+			}
+		}
+	}
 	// Params are read lazily-but-once: index every Rust param by its
 	// enclosing function/method ID for the shadow check.
 	for _, n := range frameworkKindNodes(g, snap, graph.KindParam) {
@@ -406,124 +479,91 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 		if owner == "" || ft == "" {
 			continue
 		}
-		idx.fieldTypesByOwner[rustFieldKey{
-			repo:  n.RepoPrefix,
-			owner: rustBaseTypeName(owner),
-			field: n.Name,
-		}] = rustBaseTypeName(ft)
+		key := rustFieldKey{repo: n.RepoPrefix, crate: rustCrateOf(n.FilePath), owner: rustBaseTypeName(owner), field: n.Name}
+		if _, duplicate := idx.fieldTypesByOwner[key]; duplicate {
+			idx.fieldTypesByOwner[key] = ""
+		} else {
+			idx.fieldTypesByOwner[key] = rustBaseTypeName(ft)
+		}
 	}
 	inheritRustTraitMethods(g, idx, traitTargets)
 	return idx, extendsResolved
 }
 
-func rustStaticReceiverChain(e *graph.Edge) (string, bool) {
+func rustReceiverChain(e *graph.Edge) (string, bool) {
 	expr, _ := e.Meta["rust_recv_expr"].(string)
-	return expr, strings.Contains(expr, "::")
+	return expr, e.Meta["rust_chain_root"] != nil || strings.Contains(expr, "::") || strings.Contains(expr, "()")
 }
 
-// resolveStaticReceiverChain follows only declared Self-returning methods on
-// the same impl owner. A name match alone cannot prove a receiver, or a test
-// calling Settings could appear to cover an unrelated RawRequest method.
-func (idx *rustScopeIndex) resolveStaticReceiverChain(g graph.Reader, e *graph.Edge, caller *graph.Node, expr string) string {
+// Follow the declared result of every actual call. A return path belongs to
+// the function that declares it, not to the file where the chain is used.
+func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, caller *graph.Node, expr string) string {
 	parts := strings.Split(expr, ".")
-	factory := parts[0]
-	i := strings.LastIndex(factory, "::")
-	if i < 0 || i+2 == len(factory) {
-		return ""
-	}
-	resolvePath := func(name string) *graph.Node {
-		owner := factory[:i]
-		if strings.Contains(owner, "::") {
-			return idx.qualifiedFactoryMethod(caller, owner, name)
-		}
-		id := idx.resolve(&graph.Edge{
-			From: e.From, To: "unresolved::" + name,
-			Meta: map[string]any{"rust_path": factory[:i+2] + name},
-		}, caller)
+	root := parts[0]
+	steps := append(parts[1:], selectorCallName(e.To))
+	lookup := func(id string) *graph.Node {
 		if id == "" {
 			return nil
 		}
 		return g.GetNode(id)
 	}
-	name := factory[i+2:]
-	steps := append(parts[1:], selectorCallName(e.To))
-	method := resolvePath(name)
-	if method == nil && name == "default" && steps[0] != "" {
-		// A built-in Default derive has no method body in the graph. The
-		// first selector still needs a concrete owner with that derive.
-		method = resolvePath(steps[0])
-		if method == nil || !rustMethodOwnerDerivesDefault(g, method) {
-			return ""
-		}
+	var method *graph.Node
+	if owner, _ := e.Meta["rust_chain_root"].(string); owner != "" {
+		method = lookup(idx.receiverMethod(caller, owner, steps[0]))
 		steps = steps[1:]
-	}
-	for _, next := range steps {
-		if method == nil || method.Kind != graph.KindMethod || method.Meta["rust_returns_self"] != true || next == "" {
-			return ""
-		}
-		owner := nodeReceiverType(method)
-		key := rustOwnerKey{repo: caller.RepoPrefix, owner: owner}
-		var chosen *graph.Node
-		for _, candidate := range idx.methodsByOwner[key] {
-			if candidate.Name != next || candidate.FilePath != method.FilePath || nodeReceiverType(candidate) != owner {
+	} else if fn, ok := strings.CutSuffix(root, "()"); ok {
+		for _, candidate := range idx.freeFuncsByName[rustNameKey{repo: caller.RepoPrefix, name: fn}] {
+			if candidate.FilePath != caller.FilePath || candidate.Meta["scope_mod"] != caller.Meta["scope_mod"] {
 				continue
 			}
-			if chosen != nil && chosen.ID != candidate.ID {
+			if method != nil {
 				return ""
 			}
-			chosen = candidate
+			method = candidate
 		}
-		method = chosen
+	} else {
+		i := strings.LastIndex(root, "::")
+		if i <= 0 {
+			return ""
+		}
+		owner, name := root[:i], root[i+2:]
+		if owner == "Self" {
+			owner = nodeReceiverType(caller)
+		}
+		id, _ := idx.ownerMethod(caller, owner, name)
+		if id == "" && name == "default" {
+			// Default derives have no function node. Require the derive
+			// on the owner of the first proven selector instead.
+			id, _ = idx.ownerMethod(caller, owner, steps[0])
+			method = lookup(id)
+			if method == nil || !rustMethodOwnerDerivesDefault(g, method) {
+				return ""
+			}
+			steps = steps[1:]
+		} else {
+			method = lookup(id)
+		}
 	}
-	if method == nil {
+	for _, next := range steps {
+		if method == nil || method.Meta["is_async"] == true || next == "" {
+			return ""
+		}
+		owner, _ := method.Meta["rust_chain_return"].(string)
+		if method.Meta["rust_returns_self"] == true {
+			owner = nodeReceiverType(method)
+		} else if owner == "" {
+			owner, _ = method.Meta["return_type"].(string)
+		}
+		if owner == "" {
+			return ""
+		}
+		method = lookup(idx.receiverMethod(method, owner, next))
+	}
+	if method == nil || method.Kind != graph.KindMethod {
 		return ""
 	}
-	idx.set(graph.OriginASTResolved, 0.88, "self_returning_factory_chain")
+	idx.set(graph.OriginASTResolved, 0.88, "receiver_chain")
 	return method.ID
-}
-
-// The self-returning fallback needs the complete owner path, not a match
-// on its final type name. Only anchored in-crate paths can be proven here.
-func (idx *rustScopeIndex) qualifiedFactoryMethod(caller *graph.Node, ownerPath, method string) *graph.Node {
-	file := caller.FilePath
-	if !strings.HasPrefix(file, "src/") && !strings.Contains(file, "/src/") || rustBinTargetFile(file) {
-		return nil // a separate binary or integration-test crate
-	}
-	crate, scope := rustFactoryModule(caller)
-	prefix, remainder, ok := strings.Cut(ownerPath, "::")
-	if !ok || (prefix != "crate" && prefix != "self") {
-		return nil
-	}
-	segments := strings.Split(remainder, "::")
-	owner := segments[len(segments)-1]
-	module := strings.Join(segments[:len(segments)-1], "::")
-	if prefix == "self" && scope != "" {
-		module = strings.TrimSuffix(scope+"::"+module, "::")
-	}
-	var match *graph.Node
-	for _, n := range idx.methodsByOwner[rustOwnerKey{repo: caller.RepoPrefix, owner: owner}] {
-		if n.Name != method {
-			continue
-		}
-		if rustBinTargetFile(n.FilePath) {
-			continue
-		}
-		targetCrate, targetModule := rustFactoryModule(n)
-		if targetCrate != crate || targetModule != module {
-			continue
-		}
-		if match != nil && match.ID != n.ID {
-			return nil
-		}
-		match = n
-	}
-	return match
-}
-
-// Files under src/bin/ belong to binary crates, not to the library crate
-// that the crate:: path of a src/ file names.
-func rustBinTargetFile(file string) bool {
-	return strings.HasPrefix(file, "src/bin/") || strings.Contains(file, "/src/bin/")
 }
 
 func rustFactoryModule(n *graph.Node) (crate, module string) {
@@ -574,7 +614,7 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		if name == "" {
 			return ""
 		}
-		if id := idx.uniqueMethod(repo, owner, name); id != "" {
+		if id, _ := idx.ownerMethod(caller, owner, name); id != "" {
 			idx.set(graph.OriginASTResolved, 0.92, "self_receiver")
 			return id
 		}
@@ -587,8 +627,8 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 	// the chain lands on.
 	if expr, _ := e.Meta["rust_recv_expr"].(string); strings.HasPrefix(expr, "self.") {
 		if name := selectorCallName(e.To); name != "" {
-			if t := idx.fieldWalk(repo, nodeReceiverType(caller), expr); t != "" {
-				if id := idx.uniqueMethod(repo, t, name); id != "" {
+			if t := idx.fieldWalk(caller, expr); t != "" {
+				if id, _ := idx.ownerMethod(caller, t, name); id != "" {
 					idx.set(graph.OriginASTResolved, 0.82, "field_receiver")
 					return id
 				}
@@ -596,37 +636,8 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		}
 	}
 
-	// Selector call on a typed variable/param (`mat.buffer()` where
-	// `mat: &SinkMatch<'_>`). The generic resolver keys methods by their
-	// verbatim receiver ("SinkMatch<'b>"), so a generics-stripped inferred
-	// receiver_type ("SinkMatch") misses it. The scope index carries a
-	// base-name alias, so bind here when the type owns exactly one such
-	// method.
 	if rt, _ := e.Meta["receiver_type"].(string); rt != "" {
-		if name := selectorCallName(e.To); name != "" {
-			if id, aliased, valid := idx.ownerMethod(caller, rt, name); id != "" {
-				reason := "receiver_type"
-				if aliased {
-					reason = "receiver_type_alias"
-				}
-				idx.set(graph.OriginASTResolved, 0.88, reason)
-				return id
-			} else if !valid || aliased {
-				// An ambiguous alias, or a qualified alias whose destination did
-				// not match a graph owner, must not degrade to basename guessing.
-				return ""
-			}
-			// A parameter whose declared type is a generic (`matcher: M`)
-			// has no concrete method owner. If the enclosing function's
-			// effective type parameters constrain M to a trait that declares
-			// this method, bind to that trait declaration. The helper scans
-			// every bound and returns a target only when the declaration is
-			// unique across the full bound set.
-			if id := idx.uniqueGenericBoundTraitMethod(repo, caller, rustBaseTypeName(rt), name); id != "" {
-				idx.set(graph.OriginASTResolved, 0.86, "generic_trait_bound")
-				return id
-			}
-		}
+		return idx.receiverMethod(caller, rt, selectorCallName(e.To))
 	}
 
 	path, _ := e.Meta["rust_path"].(string)
@@ -646,15 +657,15 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		if !ok || name == "" || strings.Contains(name, "::") {
 			return ""
 		}
-		if id, _, _ := idx.ownerMethod(caller, strings.TrimSpace(typ), name); id != "" {
-			idx.set(graph.OriginASTResolved, 0.9, "impl_owner")
-			return id
+		trait = rustBaseTypeName(trait)
+		owner, imported, valid := idx.ownerPath(caller, rustBaseTypeName(typ))
+		if valid {
+			if impl := idx.uniqueMethod(caller, owner, name, trait, imported); impl != nil {
+				idx.set(graph.OriginASTResolved, 0.9, "impl_owner")
+				return impl.ID
+			}
 		}
-		trait = rustUseBindingName(rustBaseTypeName(strings.TrimSpace(trait)))
-		if trait == "" {
-			return ""
-		}
-		if id := idx.uniqueMethod(repo, trait, name); id != "" {
+		if id := idx.uniqueTraitMethod(caller, trait, name); id != "" {
 			idx.set(graph.OriginASTResolved, 0.88, "qualified_trait_path")
 			return id
 		}
@@ -688,41 +699,20 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		if owner == "" {
 			return ""
 		}
-		if id := idx.uniqueMethod(repo, owner, last); id != "" {
+		if id, _ := idx.ownerMethod(caller, owner, last); id != "" {
 			idx.set(graph.OriginASTResolved, 0.92, "self_path")
 			return id
 		}
 		return ""
 
 	case isRustTypeName(qualifier):
-		// Type::method() — bind to a method whose owner type is the
-		// qualifier. File-local aliases and public re-export chains are
-		// canonicalised before owner lookup.
-		if id, aliased, valid := idx.ownerMethod(caller, qualifier, last); id != "" {
+		owner := strings.TrimSuffix(path, "::"+last)
+		if id, aliased := idx.ownerMethod(caller, owner, last); id != "" {
 			reason := "impl_owner"
 			if aliased {
 				reason = "impl_owner_alias"
 			}
 			idx.set(graph.OriginASTResolved, 0.9, reason)
-			return id
-		} else if !valid || aliased {
-			return ""
-		}
-		// Ambiguous by type name alone — the same type name is defined in
-		// more than one crate/module (e.g. grep::regex::RegexMatcherBuilder
-		// and grep::pcre2::RegexMatcherBuilder). Disambiguate with the
-		// qualified path's crate/module segments: bind to the candidate
-		// whose file lives under a directory named by a path segment.
-		if id := idx.methodByPathSegments(repo, qualifier, last, segments); id != "" {
-			idx.set(graph.OriginASTResolved, 0.9, "impl_owner_path")
-			return id
-		}
-		// Still ambiguous, and the call named no disambiguating path segment
-		// (bare `RegexMatcherBuilder::new()`). Prefer the candidate defined in
-		// the caller's own crate: a same-crate associated-function call almost
-		// always means the same-crate type.
-		if id := idx.methodBySameCrate(repo, qualifier, last, caller.FilePath); id != "" {
-			idx.set(graph.OriginASTResolved, 0.85, "impl_owner_crate")
 			return id
 		}
 		return ""
@@ -751,120 +741,305 @@ func (idx *rustScopeIndex) set(origin string, conf float64, reason string) {
 	idx.lastReason = reason
 }
 
-// ownerMethod resolves a possibly aliased Rust owner and returns its unique
-// method. Qualified alias destinations are matched against file-path segments
-// before any basename lookup, preventing an external or ambiguous alias from
-// silently binding to an unrelated local type.
-func (idx *rustScopeIndex) ownerMethod(caller *graph.Node, owner, name string) (id string, aliased, valid bool) {
-	if caller == nil || owner == "" || name == "" {
+// Preserve an explicit owner path. A file's import of Book must not
+// redirect crate::archive::Book just because the last identifier matches.
+func (idx *rustScopeIndex) ownerPath(caller *graph.Node, owner string) (string, bool, bool) {
+	if owner == "" || caller.HasTypeParam(owner) {
 		return "", false, false
 	}
-	ownerPath := rustBaseTypeName(owner)
-	if idx.typeAliases != nil {
-		var ok bool
-		ownerPath, aliased, ok = idx.typeAliases.resolve(caller, ownerPath)
-		if !ok || ownerPath == "" {
-			return "", aliased, false
+	aliases := idx.typeAliases
+	if aliases == nil {
+		return owner, false, true
+	}
+	head, tail, qualified := strings.Cut(owner, "::")
+	if scope := rustNodeImportScope(caller); scope.inline != "" {
+		if use, found := aliases.inlineUses[rustScopedOwner{scope, head}]; found {
+			return joinRustUsePath(use.source, tail), true, !use.ambiguous
+		}
+		// A file-root import is not inherited by a child module. Only
+		// a direct, unshadowed super glob can bring it into scope.
+		if strings.Contains(scope.inline, "::") || idx.globPrefix(caller, head) != "super" {
+			return owner, false, true
 		}
 	}
-	canonicalOwner := rustUseBindingName(ownerPath)
-	if canonicalOwner == "" {
-		return "", aliased, false
-	}
-	if aliased && strings.Contains(ownerPath, "::") {
-		segments := strings.Split(ownerPath, "::")
-		if id := idx.methodByPathSegments(caller.RepoPrefix, canonicalOwner, name, segments); id != "" {
-			return id, true, true
+	if !qualified {
+		if path, aliased, ok := aliases.resolve(caller, owner); aliased || !ok {
+			return path, aliased, ok
 		}
-		// A qualified alias carries stronger evidence than a basename. If
-		// its path cannot identify a matching owner, fail closed.
-		return "", true, true
 	}
-	return idx.uniqueMethod(caller.RepoPrefix, canonicalOwner, name), aliased, true
+	// The import edge may already point at a concrete file or an external
+	// placeholder. Its source spelling survives either rewrite.
+	if use, found := aliases.rootUses[rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath, name: head}]; found {
+		return joinRustUsePath(use.source, tail), true, !use.ambiguous
+	}
+	return owner, false, true
 }
 
-// uniqueMethod returns the ID of the single method named `name` owned by
-// (repo, owner), or "" when there is no match or the choice is
-// ambiguous (more than one).
-func (idx *rustScopeIndex) uniqueMethod(repo, owner, name string) string {
-	cands := idx.methodsByOwner[rustOwnerKey{repo: repo, owner: owner}]
-	var hit string
-	for _, m := range cands {
-		if m.Name != name {
-			continue
-		}
-		if hit != "" && hit != m.ID {
-			return "" // ambiguous
-		}
-		hit = m.ID
-	}
-	return hit
-}
-
-// methodByPathSegments disambiguates a Type::method call whose type name is
-// defined in more than one crate/module by matching the qualified path's
-// crate/module segments (grep::regex::Foo::bar -> a candidate whose file
-// lives under a `regex` directory) against each candidate's file path.
-// Returns the ID only when exactly one candidate matches a path segment.
-func (idx *rustScopeIndex) methodByPathSegments(repo, owner, name string, segments []string) string {
-	cands := idx.methodsByOwner[rustOwnerKey{repo: repo, owner: owner}]
-	var hit string
-	for _, m := range cands {
-		if m.Name != name {
-			continue
-		}
-		for _, seg := range segments {
-			if seg == "" || seg == owner || seg == name {
-				continue
-			}
-			if rustFileMatchesModuleSegment(m.FilePath, seg) {
-				if hit != "" && hit != m.ID {
-					return "" // more than one crate/module matched
-				}
-				hit = m.ID
-				break
-			}
+func (idx *rustScopeIndex) ownerMethod(caller *graph.Node, owner, name string) (string, bool) {
+	path, aliased, ok := idx.ownerPath(caller, rustBaseTypeName(owner))
+	if ok {
+		if method := idx.uniqueMethod(caller, path, name, "", aliased); method != nil {
+			return method.ID, aliased
 		}
 	}
-	return hit
+	return "", aliased
 }
 
-func rustFileMatchesModuleSegment(filePath, segment string) bool {
-	filePath = strings.TrimSpace(strings.ReplaceAll(filePath, "\\", "/"))
-	segment = strings.Trim(strings.TrimSpace(segment), "/:")
-	if filePath == "" || segment == "" {
+// A named library can live under a directory unrelated to its Cargo name.
+// Compare the entire module path; a single matching directory is not proof.
+func (idx *rustScopeIndex) matchesLibrary(n *graph.Node, root, module, prefix string) bool {
+	lib, rest, _ := strings.Cut(prefix, "::")
+	if n.Meta["visibility"] != "public" || idx.store == nil || rustNamedTypeInBinary(root, n.FilePath) {
 		return false
 	}
-	return strings.Contains(filePath, "/"+segment+"/") ||
-		strings.HasSuffix(filePath, "/"+segment+".rs") ||
-		strings.HasSuffix(filePath, "/"+segment+"/mod.rs") ||
-		filePath == segment+".rs"
+	if module != rest {
+		// A direct public re-export can expose a builder at the library
+		// root while its impl lives in a private module. Match the entire
+		// source path and still require Cargo library identity below.
+		if rest != "" || idx.typeAliases == nil {
+			return false
+		}
+		owner := rustBaseTypeName(nodeReceiverType(n))
+		file := strings.TrimPrefix(root+"/src/lib.rs", "/")
+		exported, ok := idx.typeAliases.publicUses[rustAliasKey{n.RepoPrefix, file, owner}]
+		if !ok || exported.ambiguous || exported.source != "crate::"+module+"::"+owner {
+			return false
+		}
+	}
+	if idx.libraries == nil {
+		idx.libraries = make(rustLibraryNames)
+	}
+	manifest := "Cargo.toml"
+	if root != "" {
+		manifest = root + "/Cargo.toml"
+	}
+	name, _ := idx.libraries.lookup(idx.store.GetNode, graph.NodePlacement{RepoPrefix: n.RepoPrefix, FilePath: manifest})
+	return name != "" && name == lib
 }
 
-// methodBySameCrate disambiguates a `Type::method` call that names no
-// disambiguating path segment by preferring the candidate defined in the
-// caller's own crate. Returns the ID only when exactly one candidate lives
-// in that crate.
-func (idx *rustScopeIndex) methodBySameCrate(repo, owner, name, callerFile string) string {
-	callerCrate := rustCrateOf(callerFile)
-	if callerCrate == "" {
+// Only anchored globs can prove a receiver. A bare glob can still compete,
+// but its head may name an external crate. Defer that decision until all
+// imports and declarations are available, regardless of import order.
+func (idx *rustTypeAliasIndex) addReceiverGlob(scope rustImportScope, source string, edge *graph.Edge) {
+	prefix, direct := strings.CutSuffix(source, "::*")
+	head, _, _ := strings.Cut(strings.TrimPrefix(prefix, "::"), "::")
+	if direct && head != "" && head != "crate" && head != "self" && head != "super" &&
+		!strings.ContainsAny(prefix, "/*{# \t\n\r") && !edge.CrossRepo &&
+		(graph.IsUnresolvedTarget(edge.To) || strings.HasPrefix(edge.To, "external::")) {
+		if idx.bareGlobs == nil {
+			idx.bareGlobs = make(map[string][]rustImportScope)
+		}
+		idx.bareGlobs[head] = append(idx.bareGlobs[head], scope)
+		return
+	}
+	if idx.globs == nil {
+		idx.globs = make(map[rustImportScope]rustAliasEntry)
+	}
+	anchored := prefix == "super" && scope.inline != "" || strings.HasPrefix(prefix, "crate::")
+	addRustAlias(idx.globs, scope, rustAliasEntry{source: prefix, ambiguous: !direct || !anchored})
+}
+
+// Traits, modules and ambiguous declarations shadow a glob but cannot prove
+// a type. A competing module need not have any methods of its own.
+func (idx *rustScopeIndex) indexGlobTypes(g graph.Store) {
+	aliases := idx.typeAliases
+	localHeads := make(map[rustExportAliasKey]bool)
+	idx.globTypes = make(map[rustScopedOwner]string)
+	for _, n := range nodesByKindsInLanguage(g, "rust", graph.KindType, graph.KindInterface, graph.KindPackage) {
+		if len(aliases.bareGlobs[n.Name]) != 0 {
+			localHeads[rustExportAliasKey{n.RepoPrefix, rustAliasCrate(n.FilePath), n.Name}] = true
+		}
+		if len(idx.methodsByOwner[rustOwnerKey{n.RepoPrefix, n.Name}]) == 0 {
+			continue
+		}
+		key := rustScopedOwner{rustNodeImportScope(n), n.Name}
+		visibility, _ := n.Meta["visibility"].(string)
+		if _, duplicate := idx.globTypes[key]; duplicate || n.Kind != graph.KindType {
+			visibility = ""
+		}
+		idx.globTypes[key] = visibility
+	}
+
+	// Do not treat an unqualified local module, alias or Cargo library as
+	// external just because the generic resolver left its glob unresolved.
+	checkLibraries := make(map[string]bool)
+	for head, scopes := range aliases.bareGlobs {
+		for _, scope := range scopes {
+			if use, ok := aliases.globs[scope]; !ok || use.ambiguous {
+				continue
+			}
+			_, named := aliases.inlineUses[rustScopedOwner{scope, head}]
+			_, root := aliases.rootUses[rustAliasKey{scope.repo, scope.file, head}]
+			if named || root || localHeads[rustExportAliasKey{scope.repo, rustAliasCrate(scope.file), head}] {
+				delete(aliases.globs, scope)
+			} else {
+				checkLibraries[scope.repo] = true
+			}
+		}
+	}
+	for repo := range checkLibraries {
+		aliases.rejectLibraryGlobs(g, repo)
+	}
+}
+
+// A changed-file projection omits sibling manifests. Synthetic file nodes
+// are named Cargo.toml, but the TOML extractor names files by path. Its
+// table names give us exact lookups for those files too. Only the manifest
+// metadata can establish the library name, not a directory or a table.
+func (idx *rustTypeAliasIndex) rejectLibraryGlobs(g graph.Store, repo string) {
+	var manifests []string
+	for _, key := range []string{"Cargo.toml", "[package]", "[lib]", "package.name", "lib.name"} {
+		for _, n := range g.FindNodesByNameInRepo(key, repo) {
+			if n.RepoPrefix == repo && n.Language == "toml" &&
+				(n.FilePath == "Cargo.toml" || strings.HasSuffix(n.FilePath, "/Cargo.toml")) {
+				manifests = append(manifests, n.FilePath)
+			}
+		}
+	}
+	for ids := range slices.Chunk(manifests, resolvePendingPageRows) {
+		for _, file := range g.GetNodesByIDs(ids) {
+			if file.RepoPrefix != repo || file.Kind != graph.KindFile {
+				continue
+			}
+			name, _ := file.Meta["cargo_library_name"].(string)
+			for _, scope := range idx.bareGlobs[name] {
+				if scope.repo == repo {
+					delete(idx.globs, scope)
+				}
+			}
+		}
+	}
+}
+
+// Apply only a single anchored module glob, below named imports and local
+// declarations. Let the usual qualified-path lookup enforce crate boundaries.
+func (idx *rustScopeIndex) globPrefix(caller *graph.Node, owner string) string {
+	if idx.globTypes == nil {
 		return ""
 	}
-	cands := idx.methodsByOwner[rustOwnerKey{repo: repo, owner: owner}]
-	var hit string
-	for _, m := range cands {
-		if m.Name != name {
+	scope := rustNodeImportScope(caller)
+	use, ok := idx.typeAliases.globs[scope]
+	if !ok || use.ambiguous {
+		return ""
+	}
+	if _, local := idx.globTypes[rustScopedOwner{scope, owner}]; local {
+		return ""
+	}
+	return use.source
+}
+
+// uniqueMethod considers the named owner before choosing a method, even
+// when there is only one method of that name in the whole repository.
+// A UFCS call additionally requires the named trait's implementation.
+func (idx *rustScopeIndex) uniqueMethod(caller *graph.Node, path, name, trait string, imported bool) *graph.Node {
+	owner := rustUseBindingName(path)
+	methods := idx.methodsByOwner[rustOwnerKey{repo: caller.RepoPrefix, owner: owner}]
+	if owner == "" || len(methods) == 0 {
+		return nil
+	}
+	crate, scope := rustFactoryModule(caller)
+	prefix, qualified := strings.CutSuffix(path, "::"+owner)
+	var glob string
+	if !qualified && !imported {
+		if glob = idx.globPrefix(caller, owner); glob != "" {
+			prefix, qualified = glob, true
+		}
+	}
+	module := scope
+	var library, declaredRoot string
+	if qualified {
+		head, tail, _ := strings.Cut(prefix, "::")
+		switch head {
+		case "crate":
+			if crate == "" && !strings.HasPrefix(caller.FilePath, "src/") && idx.store != nil {
+				declaredRoot, scope = idx.declaredModule(caller)
+				if declaredRoot == "" {
+					return nil
+				}
+			}
+			module = tail
+		case "self":
+			module = joinRustUsePath(scope, tail)
+		case "super":
+			for head == "super" {
+				if module == "" {
+					return nil
+				}
+				module = strings.TrimSuffix(module, rustUseBindingName(module))
+				module = strings.TrimSuffix(module, "::")
+				prefix = tail
+				head, tail, _ = strings.Cut(prefix, "::")
+			}
+			module = joinRustUsePath(module, prefix)
+		default:
+			library = prefix
+			// A re-export's path starts at the exporting crate root;
+			// a path written directly in a call is module relative.
+			module = prefix
+			if !imported {
+				module = joinRustUsePath(scope, prefix)
+			}
+		}
+	}
+	_, integration := rustIntegrationTestRoot(caller.FilePath)
+	var hit *graph.Node
+	for _, n := range methods {
+		if n.Name != name {
 			continue
 		}
-		if rustCrateOf(m.FilePath) != callerCrate {
+		if declaredRoot != "" {
+			root, targetModule := idx.declaredModule(n)
+			if root != declaredRoot || targetModule != module {
+				continue
+			}
+		} else {
+			targetCrate, targetModule := rustFactoryModule(n)
+			_, targetTest := rustIntegrationTestRoot(n.FilePath)
+			local := crate == targetCrate && (n.FilePath == caller.FilePath || !integration && !targetTest &&
+				!rustNamedTypeInBinary(crate, caller.FilePath) && !rustNamedTypeInBinary(targetCrate, n.FilePath))
+			if qualified || crate != "" || strings.HasPrefix(caller.FilePath, "src/") {
+				local = local && module == targetModule
+			}
+			if !local && (library == "" || !idx.matchesLibrary(n, targetCrate, targetModule, library)) {
+				continue
+			}
+		}
+		var visibility string
+		if glob != "" {
+			visibility = idx.globTypes[rustScopedOwner{rustNodeImportScope(n), owner}]
+			if visibility == "" || glob == "super" && n.FilePath != caller.FilePath {
+				continue
+			}
+		}
+		if (glob != "" || declaredRoot != "") && (visibility == "private" || n.Meta["visibility"] == "private") &&
+			module != "" && module != scope && !strings.HasPrefix(scope, module+"::") {
 			continue
 		}
-		if hit != "" && hit != m.ID {
-			return "" // more than one candidate in the caller's crate
+		if trait != "" && !idx.implementsTrait(caller, n, trait) {
+			continue
 		}
-		hit = m.ID
+		if hit != nil && hit.ID != n.ID {
+			return nil
+		}
+		hit = n
 	}
 	return hit
+}
+
+func (idx *rustScopeIndex) implementsTrait(caller, method *graph.Node, trait string) bool {
+	declared, _ := method.Meta["rust_impl_trait"].(string)
+	got, _, ok := idx.ownerPath(method, rustBaseTypeName(declared))
+	if !ok {
+		return false
+	}
+	want, _, ok := idx.ownerPath(caller, trait)
+	if !ok {
+		return false
+	}
+	if id := idx.traitTargets.resolve(caller, want); id != "" {
+		return id == idx.traitTargets.resolve(method, got)
+	}
+	return want == got && (strings.Contains(want, "::") || method.FilePath == caller.FilePath)
 }
 
 // fieldWalk resolves the type a self-rooted field-access receiver lands on.
@@ -872,8 +1047,8 @@ func (idx *rustScopeIndex) methodBySameCrate(repo, owner, name, callerFile strin
 // (`self.config.line_term`), it walks each field via the field-type index —
 // Searcher.config -> Config, Config.line_term -> LineTerminator — and
 // returns the final type, or "" if any hop is unknown or ambiguous.
-func (idx *rustScopeIndex) fieldWalk(repo, implType, expr string) string {
-	t := rustBaseTypeName(implType)
+func (idx *rustScopeIndex) fieldWalk(caller *graph.Node, expr string) string {
+	t := rustBaseTypeName(nodeReceiverType(caller))
 	if t == "" {
 		return ""
 	}
@@ -882,7 +1057,7 @@ func (idx *rustScopeIndex) fieldWalk(repo, implType, expr string) string {
 		if f == "" {
 			return ""
 		}
-		next := idx.fieldTypesByOwner[rustFieldKey{repo: repo, owner: t, field: f}]
+		next := idx.fieldTypesByOwner[rustFieldKey{repo: caller.RepoPrefix, crate: rustCrateOf(caller.FilePath), owner: t, field: f}]
 		if next == "" {
 			return ""
 		}
@@ -905,26 +1080,50 @@ func rustCrateOf(path string) string {
 	return ""
 }
 
-// uniqueTraitMethod returns the ID of the single trait-declaration method
-// named `name` owned by trait `owner` in repo, or "" on no match or
-// ambiguity. Only nodes marked Meta["trait_decl"]="true" qualify, so an
-// inherent method on a same-named type is never mistaken for the trait's.
-func (idx *rustScopeIndex) uniqueTraitMethod(repo, owner, name string) string {
-	cands := idx.methodsByOwner[rustOwnerKey{repo: repo, owner: owner}]
-	var hit string
-	for _, m := range cands {
-		if m.Name != name || m.Meta == nil {
-			continue
-		}
-		if td, _ := m.Meta["trait_decl"].(string); td != "true" {
-			continue
-		}
-		if hit != "" && hit != m.ID {
-			return ""
-		}
-		hit = m.ID
+func (idx *rustScopeIndex) uniqueTraitMethod(caller *graph.Node, owner, name string) string {
+	path, imported, ok := idx.ownerPath(caller, owner)
+	if !ok {
+		return ""
 	}
-	return hit
+	if idx.traitTargets != nil {
+		id := idx.traitTargets.resolve(caller, path)
+		var hit string
+		for _, method := range idx.traitMethodsByID[id] {
+			if method.Name == name {
+				if hit != "" && hit != method.ID {
+					return ""
+				}
+				hit = method.ID
+			}
+		}
+		return hit
+	}
+	if method := idx.uniqueMethod(caller, path, name, "", imported); method != nil && method.Meta["trait_decl"] == "true" {
+		return method.ID
+	}
+	return ""
+}
+
+func (idx *rustScopeIndex) receiverMethod(caller *graph.Node, rt, name string) string {
+	// A generic parameter shadows a concrete type of the same name. A
+	// trait object or impl Trait likewise names no concrete implementer.
+	if strings.HasPrefix(rt, "dyn ") || strings.HasPrefix(rt, "impl ") ||
+		caller.HasTypeParam(rt) {
+		if id := idx.uniqueGenericBoundTraitMethod(caller.RepoPrefix, caller, rt, name); id != "" {
+			idx.set(graph.OriginASTResolved, 0.86, "generic_trait_bound")
+			return id
+		}
+		return ""
+	}
+	id, aliased := idx.ownerMethod(caller, rt, name)
+	if id != "" {
+		reason := "receiver_type"
+		if aliased {
+			reason = "receiver_type_alias"
+		}
+		idx.set(graph.OriginASTResolved, 0.88, reason)
+	}
+	return id
 }
 
 // uniqueGenericBoundTraitMethod returns the single trait declaration method
@@ -933,23 +1132,27 @@ func (idx *rustScopeIndex) uniqueTraitMethod(repo, owner, name string) string {
 // declaration for one bound must keep the call unresolved even if another bound
 // happens to have one unique declaration.
 func (idx *rustScopeIndex) uniqueGenericBoundTraitMethod(repo string, caller *graph.Node, param, name string) string {
-	if caller == nil || caller.Meta == nil || param == "" || name == "" {
+	if caller == nil || param == "" || name == "" {
 		return ""
 	}
-	owners := rustTypeParamTraitNames(caller.Meta["type_params"], param)
+	var owners []string
+	if strings.HasPrefix(param, "dyn ") || strings.HasPrefix(param, "impl ") {
+		_, bounds, _ := strings.Cut(param, " ")
+		owners = parseRustTraitBoundNames(bounds)
+	} else {
+		owners = rustTypeParamTraitNames(caller.Meta["type_params"], param)
+	}
 	if len(owners) == 0 {
 		return ""
 	}
 	var hit string
 	for _, owner := range owners {
 		var methods []*graph.Node
-		if idx.typeAliases != nil {
-			resolvedOwner, _, ok := idx.typeAliases.resolve(caller, owner)
-			if !ok {
-				return ""
-			}
-			owner = resolvedOwner
+		resolvedOwner, _, ok := idx.ownerPath(caller, owner)
+		if !ok {
+			return ""
 		}
+		owner = resolvedOwner
 		if idx.traitTargets != nil {
 			traitID := idx.traitTargets.resolve(caller, owner)
 			if traitID == "" {
