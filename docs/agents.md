@@ -50,7 +50,7 @@ Checkout removal and primary changes are destructive administration. Preview pri
 | `pi`            | `.pi/settings.json` (`packages`) + `.pi/gortex.json` sidecar, or `~/.pi/agent/settings.json` + `~/.pi/agent/extensions/gortex.json`; `AGENTS.md` communities block only when `--skills` | both | https://github.com/gortexhq/pi#readme |
 | `vscode`        | `.vscode/mcp.json` (`servers` key, 1.102+), `.github/copilot-instructions.md` communities block | project    | https://code.visualstudio.com/docs/copilot/chat/mcp-servers         |
 | `windsurf`      | `~/.codeium/mcp_config.json`, `.windsurfrules` communities block                                | both       | https://docs.windsurf.com/plugins/cascade/mcp                       |
-| `zed`           | OS-specific `settings.json` (`context_servers`), `.rules` communities block                     | both       | https://zed.dev/docs/ai/mcp                                         |
+| `zed`           | `~/.config/zed/settings.json` (`context_servers`), `.rules` communities block                   | both       | https://zed.dev/docs/ai/mcp                                         |
 
 Mode legend: **project** writes inside the repo (`gortex init` only);
 **user** writes under `$HOME` (`gortex install` only); **both** means
@@ -746,9 +746,14 @@ If nothing else is left, the file is moved to a `.bak-<time>` backup.
 Zed calls its MCP registry `context_servers`, not `mcpServers`.
 Settings file is platform-specific:
 
-- macOS: `~/Library/Application Support/Zed/settings.json`
-- Linux: `~/.config/zed/settings.json`
+- macOS: `~/.config/zed/settings.json`
+- Linux: `$XDG_CONFIG_HOME/zed/settings.json` (defaulting to `~/.config/zed/settings.json`)
 - Windows: `%APPDATA%\Zed\settings.json`
+
+On macOS, an older Gortex release wrote to
+`~/Library/Application Support/Zed/settings.json`. Setup removes the
+`gortex` entry from that legacy file and deletes the file when nothing
+else is left in it.
 
 Each entry takes `source: "custom"` alongside the usual
 `command/args/env`.
