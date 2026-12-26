@@ -227,12 +227,24 @@ func TestCSharpUpgradeTakesBackWrongMerges(t *testing.T) {
 
 // csharpPartialSnapshot lists the hierarchy, member, and defines links of all
 // C# symbols with their file and line, plus the partial merge markers.
+// Base-list rows also carry confidence, the cross-repo flag, and the
+// string Meta keys namespace narrowing and generic dispatch read.
 func csharpPartialSnapshot(g graph.Store) []string {
 	var out []string
 	for _, e := range g.AllEdges() {
 		switch e.Kind {
 		case graph.EdgeImplements, graph.EdgeExtends, graph.EdgeOverrides, graph.EdgeMemberOf, graph.EdgeDefines:
-			out = append(out, fmt.Sprintf("%s %s %s @%s:%d", e.From, e.Kind, e.To, e.FilePath, e.Line))
+			line := fmt.Sprintf("%s %s %s @%s:%d", e.From, e.Kind, e.To, e.FilePath, e.Line)
+			if e.Kind == graph.EdgeImplements || e.Kind == graph.EdgeExtends {
+				fqn, args := "", ""
+				if e.Meta != nil {
+					fqn, _ = e.Meta["target_fqn"].(string)
+					args, _ = e.Meta["target_type_args"].(string)
+				}
+				line = fmt.Sprintf("%s conf=%.4f/%s xr=%t fqn=%s args=%s",
+					line, e.Confidence, e.ConfidenceLabel, e.CrossRepo, fqn, args)
+			}
+			out = append(out, line)
 		}
 	}
 	for _, n := range g.AllNodes() {
@@ -428,6 +440,42 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 			},
 			remove: []string{"A.cs"},
 			evict:  true,
+		},
+		{
+			name: "qualified base stays on the named namespace after saving one part",
+			initial: map[string]string{
+				"Other.cs": "namespace Other;\npublic interface IHalf { int Half(); }\n",
+				"Rival.cs": "namespace Rival;\npublic interface IHalf { int Half(); }\n",
+				"A.cs":     "namespace App;\n\npublic partial class Box\n{\n    public int Area() { return 1; }\n}\n",
+				"B.cs":     "namespace App;\n\npublic partial class Box : Other.IHalf\n{\n    public int Half() { return 2; }\n}\n",
+			},
+			write: map[string]string{
+				"A.cs": "namespace App;\n\npublic partial class Box\n{\n    public int Area() { return 1; }\n    public int Volume() { return 3; }\n}\n",
+			},
+		},
+		{
+			name: "both parts name qualified base and second drops it",
+			initial: map[string]string{
+				"Other.cs": "namespace Other;\npublic interface IHalf { int Half(); }\n",
+				"Rival.cs": "namespace Rival;\npublic interface IHalf { int Half(); }\n",
+				"A.cs":     "namespace App;\n\npublic partial class Box : Other.IHalf\n{\n    public int Area() { return 1; }\n}\n",
+				"B.cs":     "namespace App;\n\npublic partial class Box : Other.IHalf\n{\n    public int Half() { return 2; }\n}\n",
+			},
+			write: map[string]string{
+				"B.cs": "namespace App;\n\npublic partial class Box\n{\n    public int Half() { return 2; }\n}\n",
+			},
+		},
+		{
+			name: "both parts name generic base and first drops it",
+			initial: map[string]string{
+				"IHandler.cs": "namespace App;\npublic interface IHandler<T> { }\n",
+				"Crate.cs":    "namespace App;\npublic class Crate { }\n",
+				"A.cs":        "namespace App;\n\npublic partial class Box : IHandler<Crate>\n{\n    public int Area() { return 1; }\n}\n",
+				"B.cs":        "namespace App;\n\npublic partial class Box : IHandler<Crate>\n{\n    public int Half() { return 2; }\n}\n",
+			},
+			write: map[string]string{
+				"A.cs": "namespace App;\n\npublic partial class Box\n{\n    public int Area() { return 1; }\n}\n",
+			},
 		},
 		{
 			name: "each part keeps its own file-scoped using resolution after save",
@@ -705,4 +753,70 @@ func TestDeferredCatchupRebindsSubclassAfterDeletingFirstPartial(t *testing.T) {
 	require.Equal(t, "B.cs::Box", extends)
 	require.Nil(t, store.GetNode("A.cs::Box"))
 	require.NotNil(t, store.GetNode("B.cs::Box"))
+}
+
+// Two types share a name in different namespaces. A partial class names one of
+// them as its base. Saving one part must leave the same resolved base, Meta,
+// and confidence a fresh index produces.
+func TestCSharpPartialQualifiedBaseMatchesFreshIndexAfterSave(t *testing.T) {
+	files := map[string]string{
+		"Other.cs": "namespace Other;\npublic interface IHalf { int Half(); }\n",
+		"Rival.cs": "namespace Rival;\npublic interface IHalf { int Half(); }\n",
+		"A.cs":     "namespace App;\npublic partial class Box { public int Area() { return 1; } }\n",
+		"B.cs":     "namespace App;\npublic partial class Box : Other.IHalf { public int Half() { return 2; } }\n",
+	}
+	dir := t.TempDir()
+	for name, content := range files {
+		writeFile(t, filepath.Join(dir, name), content)
+	}
+	idx, store := newSQLiteIndexer(t)
+	idx.SetRootPath(dir)
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	require.Equal(t, freshCSharpPartialSnapshot(t, files), csharpPartialSnapshot(store), "fresh index")
+
+	files["A.cs"] = files["A.cs"] + "// saved\n"
+	writeFile(t, filepath.Join(dir, "A.cs"), files["A.cs"])
+	_, err = idx.IncrementalReindexPaths(dir, []string{filepath.Join(dir, "A.cs")})
+	require.NoError(t, err)
+	require.Equal(t, freshCSharpPartialSnapshot(t, files), csharpPartialSnapshot(store), "after saving A.cs")
+
+	var implements *graph.Edge
+	for _, e := range store.AllEdges() {
+		if e.Kind == graph.EdgeImplements && strings.Contains(e.From, "Box") {
+			implements = e
+		}
+	}
+	require.NotNil(t, implements)
+	require.Equal(t, "Other.cs::IHalf", implements.To)
+	require.Equal(t, "Other.IHalf", implements.Meta["target_fqn"])
+}
+
+// A Go metadata-only stage stays independent when an evicted sibling method
+// points at its type. The C# partial incoming-edge check must not apply here.
+func TestMetadataStageIndependentGoMemberOfFromEvictedSibling(t *testing.T) {
+	stage := &incrementalBatchStage{
+		graphPath: "box.go",
+		priorNodes: []*graph.Node{{
+			ID: "box.go::Box", Kind: graph.KindType, Name: "Box",
+			FilePath: "box.go", Language: "go",
+		}},
+	}
+	incoming := map[string][]*graph.Edge{
+		"box.go::Box": {{
+			From: "box_area.go::Box.Area", To: "box.go::Box",
+			Kind: graph.EdgeMemberOf, FilePath: "box_area.go", Line: 3,
+		}},
+	}
+	evicted := map[string]struct{}{"box_area.go::Box.Area": {}}
+	require.True(t, metadataStageIndependent(stage, nil, evicted, incoming))
+}
+
+func TestCSharpPartialNodeFalseForPlainClass(t *testing.T) {
+	plain := &graph.Node{
+		ID: "A.cs::Box", Kind: graph.KindType, Name: "Box",
+		FilePath: "A.cs", Language: "csharp",
+		Meta: map[string]any{"scope_ns": "App"},
+	}
+	require.False(t, csharpPartialNode(plain))
 }

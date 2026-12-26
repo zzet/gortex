@@ -1298,6 +1298,7 @@ func metadataStageIndependent(
 			}
 		}
 	}
+	hasPartial := stageHasCSharpPartial(stage)
 	for _, node := range stage.priorNodes {
 		if node == nil {
 			continue
@@ -1312,13 +1313,13 @@ func metadataStageIndependent(
 			// A merged C# partial keeps another part's outgoing row on the
 			// canonical node. Other languages do not park a sibling file's
 			// rows on this node, so the file check stays partial-only.
-			if stageHasCSharpPartial(stage) && edge.FilePath != "" && edge.FilePath != stage.graphPath {
+			if hasPartial && edge.FilePath != "" && edge.FilePath != stage.graphPath {
 				if _, dependency := evicted[edge.FilePath]; dependency {
 					return false
 				}
 			}
 		}
-		if !stageHasCSharpPartial(stage) {
+		if !hasPartial {
 			continue
 		}
 		for _, byNode := range incoming {
@@ -1681,6 +1682,9 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 			nameStats := idx.resolver.ResolveIncomingForNames(stats.RebindPartialNames, []string{idx.repoPrefix})
 			markerBatch.recordResolveStats(nameStats)
 			rebound = appendUniqueSorted(rebound, idx.reboundFactFiles(nameStats)...)
+			if nameStats != nil && (nameStats.WriteRefused || len(nameStats.DroppedFiles) > 0) {
+				markerBatch.recordCatchupErr(resolver.ErrReindexWriteRefused)
+			}
 		}
 		if len(sameRepoRenamed) > 0 {
 			idx.observeIncrementalCatchup("resolve", sameRepoRenamed)

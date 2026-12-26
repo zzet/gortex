@@ -325,18 +325,22 @@ func csharpTypeKeyOf(n *graph.Node) (csharpTypeKey, bool) {
 	return csharpTypeKey{n.RepoPrefix, identity, n.Name}, identity != ""
 }
 
-// partialSavedEdge stores only the fields a later save needs to rebuild a
-// fragment's outgoing row. Edge Meta stays out: encoding/json would turn ints
-// into float64 and string slices into []any, and the restored row would never
-// compare equal to the live one.
+// partialSavedEdge stores the fields a later save needs to rebuild a fragment's
+// outgoing row. Numbers and lists inside Meta change type through encoding/json,
+// so only string-valued Meta entries are kept. Strings, bools, and the
+// confidence float come back exactly. partialOutEdgeEqual still ignores Meta.
 type partialSavedEdge struct {
-	To       string         `json:"to"`
-	RawName  string         `json:"raw,omitempty"`
-	Kind     graph.EdgeKind `json:"kind"`
-	FilePath string         `json:"file_path,omitempty"`
-	Line     int            `json:"line,omitempty"`
-	Origin   string         `json:"origin,omitempty"`
-	Tier     string         `json:"tier,omitempty"`
+	To              string            `json:"to"`
+	RawName         string            `json:"raw,omitempty"`
+	Kind            graph.EdgeKind    `json:"kind"`
+	FilePath        string            `json:"file_path,omitempty"`
+	Line            int               `json:"line,omitempty"`
+	Origin          string            `json:"origin,omitempty"`
+	Tier            string            `json:"tier,omitempty"`
+	Confidence      float64           `json:"confidence,omitempty"`
+	ConfidenceLabel string            `json:"confidence_label,omitempty"`
+	CrossRepo       bool              `json:"cross_repo,omitempty"`
+	Meta            map[string]string `json:"meta,omitempty"`
 }
 
 func partialEdgeRawName(e *graph.Edge) string {
@@ -372,15 +376,29 @@ func encodePartialOutEdges(edges []*graph.Edge) string {
 		if e == nil || isMethodSetGuess(e) {
 			continue
 		}
-		saved = append(saved, partialSavedEdge{
-			To:       e.To,
-			RawName:  partialEdgeRawName(e),
-			Kind:     e.Kind,
-			FilePath: e.FilePath,
-			Line:     e.Line,
-			Origin:   e.Origin,
-			Tier:     e.Tier,
-		})
+		se := partialSavedEdge{
+			To:              e.To,
+			RawName:         partialEdgeRawName(e),
+			Kind:            e.Kind,
+			FilePath:        e.FilePath,
+			Line:            e.Line,
+			Origin:          e.Origin,
+			Tier:            e.Tier,
+			Confidence:      e.Confidence,
+			ConfidenceLabel: e.ConfidenceLabel,
+			CrossRepo:       e.CrossRepo,
+		}
+		for k, v := range e.Meta {
+			s, ok := v.(string)
+			if !ok || s == "" {
+				continue
+			}
+			if se.Meta == nil {
+				se.Meta = make(map[string]string)
+			}
+			se.Meta[k] = s
+		}
+		saved = append(saved, se)
 	}
 	if len(saved) == 0 {
 		return ""
@@ -409,15 +427,25 @@ func (se partialSavedEdge) toEdge(from, defaultFile string) *graph.Edge {
 	if fp == "" {
 		fp = defaultFile
 	}
-	return &graph.Edge{
-		From:     from,
-		To:       se.To,
-		Kind:     se.Kind,
-		FilePath: fp,
-		Line:     se.Line,
-		Origin:   se.Origin,
-		Tier:     se.Tier,
+	e := &graph.Edge{
+		From:            from,
+		To:              se.To,
+		Kind:            se.Kind,
+		FilePath:        fp,
+		Line:            se.Line,
+		Origin:          se.Origin,
+		Tier:            se.Tier,
+		Confidence:      se.Confidence,
+		ConfidenceLabel: se.ConfidenceLabel,
+		CrossRepo:       se.CrossRepo,
 	}
+	if len(se.Meta) > 0 {
+		e.Meta = make(map[string]any, len(se.Meta))
+		for k, v := range se.Meta {
+			e.Meta[k] = v
+		}
+	}
+	return e
 }
 
 func partialOutEdgeEqual(a, b *graph.Edge) bool {
@@ -852,7 +880,7 @@ func (r *Resolver) mergeCSharpPartialGroups(
 				break
 			}
 		}
-		if len(prior) == 0 {
+		if len(priorMembersByKey[k]) == 0 {
 			wasCanonical = canonical.Meta["partial"] == true
 		}
 		membershipChanged := !wasCanonical
@@ -986,8 +1014,8 @@ func (r *Resolver) mergeCSharpPartialGroups(
 	if len(toRemove) > 0 {
 		graph.RemoveEdgesExact(r.graph, toRemove)
 	}
-	for _, ne := range toAdd {
-		r.graph.AddEdge(ne)
+	if len(toAdd) > 0 {
+		r.graph.AddBatch(nil, toAdd)
 	}
 	if len(changedNodeMap) > 0 {
 		changedNodes := make([]*graph.Node, 0, len(changedNodeMap))

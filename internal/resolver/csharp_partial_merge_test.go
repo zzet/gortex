@@ -426,3 +426,31 @@ func TestReconcileCSharpPartialTypes_DeletionUnmergesAndPromotes(t *testing.T) {
 		assert.Equal(t, "B.cs::Box", mC.To)
 	})
 }
+
+func TestPartialSavedEdgeKeepsConfidenceAndStringMeta(t *testing.T) {
+	live := &graph.Edge{
+		From: "B.cs::Box", To: "Other.cs::IHalf", Kind: graph.EdgeImplements,
+		FilePath: "B.cs", Line: 2, Origin: graph.OriginASTResolved, Tier: "ast",
+		Confidence: 0.95, ConfidenceLabel: "confirmed", CrossRepo: false,
+		Meta: map[string]any{
+			"target_fqn":       "Other.IHalf",
+			"target_type_args": "Crate",
+			"dropped_int":      3,
+			"dropped_list":     []string{"Crate"},
+		},
+	}
+	encoded := encodePartialOutEdges([]*graph.Edge{live})
+	require.NotEmpty(t, encoded)
+	saved := decodePartialOutEdges(encoded)
+	require.Len(t, saved, 1)
+	restored := saved[0].toEdge("B.cs::Box", "B.cs")
+	assert.Equal(t, live.To, restored.To)
+	assert.Equal(t, live.Confidence, restored.Confidence)
+	assert.Equal(t, live.ConfidenceLabel, restored.ConfidenceLabel)
+	assert.Equal(t, live.CrossRepo, restored.CrossRepo)
+	assert.Equal(t, "Other.IHalf", restored.Meta["target_fqn"])
+	assert.Equal(t, "Crate", restored.Meta["target_type_args"])
+	assert.Nil(t, restored.Meta["dropped_int"])
+	assert.Nil(t, restored.Meta["dropped_list"])
+	assert.True(t, partialOutEdgeEqual(live, restored))
+}
