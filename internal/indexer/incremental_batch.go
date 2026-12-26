@@ -2415,7 +2415,12 @@ func planIncomingRestub(
 		saved[stage.graphPath] = stage.result
 	}
 	typeOwners := newGoTypeOwners(g, evicted, freshNodes)
-	stated := statedSharedAnnotations(stages)
+	stated := statedSharedNodes(stages)
+	sharedSurvives := func(end string, edge *graph.Edge) bool {
+		_, endEvicted := evicted[end]
+		_, siteReparsed := reparsed[edge.FilePath]
+		return !endEvicted && !siteReparsed
+	}
 	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
 	reindexes = append(reindexes, usesOfAddedFields(g, evicted, freshNodes, callerSurvives)...)
 	rustRenames := resolver.RustRenames(saved)
@@ -2443,8 +2448,8 @@ func planIncomingRestub(
 		}
 		var replay unchangedLocalArgumentReplay
 		for _, node := range stage.priorNodes {
-			if isSharedAnnotationNode(node) {
-				if links, owner := carrySharedAnnotation(node, view.inByNode[node.ID], callerSurvives, stated[node.ID]); len(links) > 0 {
+			if isSharedNode(node) {
+				if links, owner := carrySharedNode(node, sharedNodeLinks(node, view.inByNode, view.outByNode), sharedSurvives, stated[node.ID], g.GetNode); len(links) > 0 {
 					carried = append(carried, links...)
 					if owner != nil {
 						stage.sharedNodes = append(stage.sharedNodes, owner)
@@ -3853,7 +3858,7 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 			shared = append(shared, stage.sharedNodes...)
 			deletedPartials = append(deletedPartials, resolver.CollectPriorCSharpPartials(stage.priorNodes, view.outByNode, view.partialParentOutByNode)...)
 		}
-		sharedLinks := edgesInto(carried, shared)
+		sharedLinks := edgesTouching(carried, shared)
 		if len(carried) > len(sharedLinks) {
 			idx.logger.Error("indexer: deletion restub carried in-edges with no re-state path",
 				zap.String("repo", idx.repoPrefix),
@@ -3881,7 +3886,7 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 		nodes, edges := evictFilesBatched(idx.graph, graphPaths)
 		if len(shared) > 0 {
 			idx.graph.AddBatch(shared, sharedLinks)
-			idx.indexSharedAnnotations(stages)
+			idx.indexSharedNodes(stages)
 		}
 		if len(deletedPartials) > 0 && idx.resolver != nil {
 			affected, rebindNames, reconcileErr := idx.resolver.ReconcileCSharpPartialTypes(deletedPartials)

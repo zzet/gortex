@@ -9,8 +9,9 @@ import (
 // Two kinds of row are not settled by the file they are recorded at:
 //
 //   - a shared registry node (a string literal's registry row, a synthetic
-//     annotation node): every file that uses it emits a copy under the same
-//     identity, and a whole index keeps the copy of the smallest file path
+//     annotation node, a license, a CODEOWNERS owner): every file that uses it
+//     emits a copy under the same identity, and a whole index keeps the copy of
+//     the smallest file path
 //     (keepSharedNodeCopy). Its identity names no file, so a file mask never
 //     speaks for it; a generation serves a copy only through an identity
 //     claim, and a copy stays visible below until a claim hides it.
@@ -25,11 +26,21 @@ func sharedCopyNode(n *Node) bool {
 	if n == nil || n.FilePath == "" || deltaPathKey(n.ID) == n.FilePath {
 		return false
 	}
-	if n.Kind == KindString {
+	if n.Kind == KindString || n.Kind == KindLicense || IsCodeownersOwner(n) {
 		return true
 	}
 	synthetic, _ := n.Meta["synthetic"].(bool)
 	return synthetic
+}
+
+// IsCodeownersOwner reports whether n is an owner that CODEOWNERS names. The
+// other team nodes are people only blame knows: no file states those.
+func IsCodeownersOwner(n *Node) bool {
+	if n == nil || n.Kind != KindTeam {
+		return false
+	}
+	_, owner := n.Meta["owner"].(string)
+	return owner
 }
 
 // keepBelowSharedCopies drops, from rows about to be written, every shared

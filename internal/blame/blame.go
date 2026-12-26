@@ -31,6 +31,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -326,6 +327,13 @@ func EnrichGraph(g graph.Store, repoRoot, repoPrefix string) (int, error) {
 						"kind":  "person",
 						"email": latest.Email,
 					},
+				}
+				if owner := g.GetNode(personID); graph.IsCodeownersOwner(owner) {
+					// Keep the row CODEOWNERS made, and only add the person.
+					kept := *owner
+					kept.Meta = maps.Clone(owner.Meta)
+					maps.Copy(kept.Meta, node.Meta)
+					node = &kept
 				}
 				g.AddNode(node)
 				personNodes[personID] = node
