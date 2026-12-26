@@ -264,7 +264,11 @@ func bashSearchTargetsWorkspace(command, cwd string, action BashAction) bool {
 		if !ok {
 			return false
 		}
-		for i := patternAt + 1; i < len(tokens); i++ {
+		first := patternAt + 1
+		if tokens[0] != "ag" && grepPatternFromFile(tokens) {
+			first = 1
+		}
+		for i := first; i < len(tokens); i++ {
 			token := tokens[i]
 			if token == "--" {
 				scopes = append(scopes, tokens[i+1:]...)

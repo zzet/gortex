@@ -368,6 +368,37 @@ func extractGrepPatternAt(tokens []string) (string, int, bool) {
 	return "", -1, false
 }
 
+// grepPatternFromFile reports whether `-f FILE` / `--file=FILE` (also attached
+// or inside a short cluster) supplies the patterns, so that no positional
+// word is the pattern and every one is a searched path.
+func grepPatternFromFile(tokens []string) bool {
+	shortWithArg := grepShortFlagsTakingArg
+	if tokens[0] == "rg" {
+		shortWithArg = rgShortFlagsTakingArg
+	}
+	for i := 1; i < len(tokens); i++ {
+		t := tokens[i]
+		switch {
+		case t == "--":
+			return false
+		case strings.HasPrefix(t, "--"):
+			if name, _, _ := strings.Cut(t, "="); name == "--file" {
+				return true
+			}
+		case strings.HasPrefix(t, "-") && t != "-":
+			for j := 1; j < len(t); j++ {
+				if t[j] == 'f' {
+					return true
+				}
+				if strings.IndexByte(shortWithArg, t[j]) >= 0 {
+					break
+				}
+			}
+		}
+	}
+	return false
+}
+
 // extractFindName walks tokens looking for `-name`/`-iname` and returns the
 // next token with leading/trailing `*`?“ stripped. Non-symbol-looking
 // residues still return ok=true; the caller (enrichBash) gates on

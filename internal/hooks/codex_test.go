@@ -1001,3 +1001,27 @@ func TestCodexBashPostUsesConfiguredRoots(t *testing.T) {
 		}
 	}
 }
+
+func TestBashSearchTargetsWorkspacePatternFile(t *testing.T) {
+	cwd := t.TempDir()
+	cases := []struct {
+		command string
+		want    bool
+	}{
+		{"grep -e panel src", true},
+		{"grep -e panel /etc", false},
+		{"grep -f pats /etc", false},
+		{"grep -fpats /etc", false},
+		{"grep --file=pats /etc", false},
+		{"grep -rf pats /etc", false},
+		{"rg -f pats /etc", false},
+		{"grep -f pats src", true},
+		{"grep -rf pats src", true},
+		{"grep panel src", true},
+	}
+	for _, tc := range cases {
+		if got := bashSearchTargetsWorkspace(tc.command, cwd, BashActionGrepLike); got != tc.want {
+			t.Errorf("%q: got %v, want %v", tc.command, got, tc.want)
+		}
+	}
+}
