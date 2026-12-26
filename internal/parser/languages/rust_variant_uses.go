@@ -1,18 +1,16 @@
 package languages
 
 import (
-	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
 // emitRustVariantUses preserves the enum, variant and optional payload field
 // together. A field name alone is not enough to distinguish enum payloads.
-func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte, result *parser.ExtractionResult) {
-	seen := map[string]bool{}
+func (v *rustValueUses) emitRustVariantUses(root *sitter.Node, fileID, filePath string) {
+	src, result, seen := v.src, v.result, v.seen
 	scopes := rustVariantScopes{src: src, blocks: map[rustVariantByteRange]map[string]bool{}}
 	owners := make(map[rustVariantFunction]string)
 	for _, n := range result.Nodes {
@@ -26,73 +24,43 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 			owners[key] = n.ID
 		}
 	}
-	imports := collectRustTypeEvidence(root, src)
-	// Emissions are queued and flushed after the walk, then checked
-	// against the edges earlier passes actually emitted for the same
-	// owner and line: exactly one parent candidate per spelling, and no
-	// variant claim where the values pass already emitted the link.
-	var pending []rustVariantPending
+	imports := v.scope(root).rustStdModule
 	emit := func(path, field string, n *sitter.Node) {
-		pending = append(pending, rustVariantPending{path: path, field: field, node: n})
-	}
-	flush := func() {
-		byOwnerLine := map[string][]*graph.Edge{}
-		for _, e := range result.Edges {
-			k := e.From + "\x00" + strconv.Itoa(e.Line)
-			byOwnerLine[k] = append(byOwnerLine[k], e)
+		typePath, _, shape := rustVariantPathShape(path)
+		if !shape {
+			return
 		}
-		for _, p := range pending {
-			path := strings.Join(strings.Fields(p.path), "")
-			typePath, variant, ok := rustVariantPathShape(path)
-			if !ok {
-				continue
-			}
-			head, _, _ := strings.Cut(typePath, "::")
-			if !rustVariantLocalEvidence(head, imports) {
-				continue // std/core/alloc heads: no proven link to add
-			}
-			// The resolver's import index is file-wide. A local use can shadow
-			// a name here, but it does not apply to a sibling function.
-			if scopes.mayShadow(p.node, head) {
-				continue
-			}
-			line := int(p.node.StartPoint().Row) + 1
-			owner := rustVariantFunctionOwner(p.node, src, owners, fileID)
-			siblings := byOwnerLine[owner+"\x00"+strconv.Itoa(line)]
-			if p.field == "" && rustValuesVariantLink(siblings, variant) {
-				continue // values pass already emitted this variant (and its parent)
-			}
-			target := "unresolved::rust_variant::" + path
-			if p.field != "" {
-				target += "." + p.field
-			}
-			key := owner + "\x00" + target + "\x00" + strconv.Itoa(line)
-			if !seen[key] {
-				seen[key] = true
-				edge := &graph.Edge{From: owner, To: target, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred}
-				if p.field == "" {
-					// Exact-scope resolution runs first in the variant
-					// pass; the value meta lets Cargo/value lookup bind
-					// the same row when exact scope cannot.
-					edge.Meta = map[string]any{"rust_value_path": path}
-				}
-				result.Edges = append(result.Edges, edge)
-			}
-			if p.field == "" && !rustExistingParentLink(siblings, head, rustLastPathSegment(typePath)) {
-				enumTarget := "unresolved::rust_variant_enum::" + typePath
-				enumKey := owner + "\x00" + enumTarget + "\x00" + strconv.Itoa(line)
-				if !seen[enumKey] {
-					seen[enumKey] = true
-					result.Edges = append(result.Edges, &graph.Edge{
-						From: owner, To: enumTarget, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred,
-						Meta: map[string]any{"rust_value_path": typePath, "rust_type_reference": true},
-					})
-				}
-			}
+		head, _, _ := strings.Cut(typePath, "::")
+		resolved, _ := v.variantPath(n, path)
+		if resolved == "" || scopes.mayShadow(n, head) {
+			return
 		}
+		parent, _, ok := splitRustLastPath(resolved)
+		if !ok {
+			return
+		}
+		line := int(n.StartPoint().Row) + 1
+		owner := rustVariantFunctionOwner(n, src, owners, fileID)
+		// Use the very same key as the value pass. Same-line uses of two
+		// enums with identically named variants must not mask each other.
+		key := rustValueSite(owner, resolved, "", line, graph.EdgeReferences)
+		target := "unresolved::rust_variant::" + path
+		if field != "" {
+			key += "." + field
+			target += "." + field
+		}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		edge := &graph.Edge{From: owner, To: target, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred}
+		result.Edges = append(result.Edges, edge)
+		if field != "" {
+			return
+		}
+		edge.Meta = map[string]any{"rust_value_path": resolved}
+		v.emitParent(owner, typePath, parent, "", line, "rust_variant_enum::")
 	}
-	// One walk: imports and declarations apply to the whole file, so macro
-	// paths are canonicalised after it has seen every use.
 	var macros []*sitter.Node
 	var bare []rustVariantBare
 	walkRustNodes(root, func(n *sitter.Node) bool {
@@ -217,95 +185,31 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 			}
 		}
 	}
-	flush()
 }
 
-type rustVariantPending struct {
-	path  string
-	field string
-	node  *sitter.Node
-}
-
-// collectRustTypeEvidence gathers every import binding and type/module
-// declaration in the file (items are order-free in Rust), shared by the
-// variant pass and the reference-forms pass so both gate on one fact set.
-func collectRustTypeEvidence(root *sitter.Node, src []byte) rustStdModule {
-	m := rustStdModule{src: src, imports: map[string]string{}, decls: map[string]string{}}
-	walkRustNodes(root, func(n *sitter.Node) bool {
-		switch n.Type() {
-		case "use_declaration":
-			m.addUse(n.ChildByFieldName("argument"), "")
-		case "macro_definition":
-			m.decls[m.text(n.ChildByFieldName("name"))] = n.Type()
-			return false
-		case "mod_item", "enum_item", "struct_item", "type_item", "trait_item", "union_item":
-			m.decls[m.text(n.ChildByFieldName("name"))] = n.Type()
-		}
-		return true
-	})
-	return m
-}
-
-// rustValuesVariantLink reports whether an earlier pass already emitted
-// this variant spelling as a values reference on the same line.
-func rustValuesVariantLink(siblings []*graph.Edge, variant string) bool {
-	for _, e := range siblings {
-		if e == nil || e.Kind != graph.EdgeReferences {
-			continue
-		}
-		if _, ok := e.Meta["rust_value_path"]; !ok {
-			continue
-		}
-		name := graph.UnresolvedName(e.To)
-		if name == variant || strings.HasSuffix(name, "::"+variant) {
-			return true
-		}
+// variantPath uses the same lexical imports as ordinary value references.
+// A standard-library path is claimed but emits nothing. A bare type with
+// no declaration or import keeps the ordinary static-access lookup.
+func (v *rustValueUses) variantPath(n *sitter.Node, path string) (string, bool) {
+	if strings.ContainsAny(path, " \t\n\r") {
+		path = strings.Join(strings.Fields(path), "")
 	}
-	return false
-}
-
-// rustExistingParentLink reports whether an earlier pass already emitted
-// a parent-type reference for this spelling on the same line (the values
-// pass's precise parent edge or the classic static-access edge).
-func rustExistingParentLink(siblings []*graph.Edge, head, typeName string) bool {
-	for _, e := range siblings {
-		if e == nil || e.Kind != graph.EdgeReferences {
-			continue
-		}
-		if e.Meta["rust_type_reference"] != true && e.Meta["ref_context"] != "static_access" {
-			continue
-		}
-		name := graph.UnresolvedName(e.To)
-		if name == head || name == typeName {
-			return true
-		}
-	}
-	return false
-}
-
-// rustVariantLocalEvidence reports whether the head of a Type::Variant
-// path is proven local to this crate's graph: a crate/self qualifier, a
-// declaration in this file, or a non-std import binding. Prelude and
-// std/core/alloc types have no such evidence and are left to the values
-// and static-access passes, which carry the proven links.
-func rustVariantLocalEvidence(head string, imports rustStdModule) bool {
+	scope := v.scope(n.Parent())
+	resolved := scope.expand(path)
+	head, tail, _ := strings.Cut(strings.TrimPrefix(resolved, "::"), "::")
 	switch head {
-	case "crate", "self":
-		return true
 	case "std", "core", "alloc", "":
-		return false
+		return "", true
 	}
-	if imports.decls[head] != "" {
-		return true
-	}
-	if source, ok := imports.imports[head]; ok && source != "" {
-		switch first, _, _ := strings.Cut(source, "::"); first {
-		case "std", "core", "alloc":
-			return false
+	if !strings.Contains(tail, "::") && resolved == path {
+		for ; scope != nil; scope = scope.outer {
+			if scope.decls[head] != "" || scope.imports[head] != "" {
+				return resolved, true
+			}
 		}
-		return true
+		return "", false
 	}
-	return false
+	return resolved, true
 }
 
 type rustVariantFunction struct {

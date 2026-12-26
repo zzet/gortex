@@ -323,38 +323,15 @@ func (v *rustValueUses) emit(n *sitter.Node, kind graph.EdgeKind, owner string, 
 			}
 		}
 	}
-	key := owner + "\x00" + resolved + "\x00" + globs + "\x00" + strconv.Itoa(line) + "\x00" + string(kind)
+	key := rustValueSite(owner, resolved, globs, line, kind)
 	if !v.seen[key] {
 		v.seen[key] = true
-		// A Type::Variant/MEMBER spelling also names its parent type. Emit
-		// that as a precise type reference through this same lookup (which
-		// walks imports, re-exports and Cargo providers) so cross-crate,
-		// re-exported and binary-caller spellings keep their type link
-		// even where the variant resolver cannot bind. Named literals get
-		// it here too: the static-access pass deliberately skips literal
-		// names, and a basename reference would bypass this exact path.
-		if typePath, _, shape := rustVariantPathShape(resolved); shape {
-			rawParent, parentResolved := typePath, typePath
-			if i := strings.LastIndex(raw, "::"); i >= 0 {
-				rawParent = raw[:i]
-				parentResolved = resolved[:strings.LastIndex(resolved, "::")]
+		if parent, _, shape := rustVariantPathShape(resolved); shape {
+			spelling, _, qualified := splitRustLastPath(raw)
+			if !qualified {
+				spelling = parent // a directly imported variant
 			}
-			parentKey := owner + "\x00parent\x00" + rawParent + "\x00" + globs + "\x00" + strconv.Itoa(line)
-			if !v.seen[parentKey] {
-				v.seen[parentKey] = true
-				parentPath := parentResolved
-				if parentResolved == rawParent {
-					parentPath = ""
-				}
-				parentMeta := map[string]any{"rust_value_path": parentPath, "rust_type_reference": true}
-				if globs != "" {
-					parentMeta["rust_value_globs"] = globs
-				}
-				v.result.Edges = append(v.result.Edges, &graph.Edge{
-					From: owner, To: graph.UnresolvedMarker + rawParent, Kind: graph.EdgeReferences,
-					FilePath: file, Line: line, Origin: graph.OriginASTResolved, Meta: parentMeta,
-				})
-			}
+			v.emitParent(owner, spelling, parent, globs, line, "")
 		}
 		// Keep the spelling used at the site until binding. An imported alias
 		// and its declaration can have different names; the path in Meta
@@ -452,6 +429,26 @@ func (v *rustValueUses) localConstTarget(n *sitter.Node, name string) (string, b
 	key := rustVariantFunction{name: name, start: int(item.StartPoint().Row) + 1, end: int(item.EndPoint().Row) + 1}
 	id := v.locals[key]
 	return id, id != ""
+}
+
+func rustValueSite(owner, path, globs string, line int, kind graph.EdgeKind) string {
+	return owner + "\x00" + path + "\x00" + globs + "\x00" + strconv.Itoa(line) + "\x00" + string(kind)
+}
+
+func (v *rustValueUses) emitParent(owner, spelling, path, globs string, line int, prefix string) {
+	key := rustValueSite(owner, path, globs, line, graph.EdgeReferences)
+	if v.seen[key] {
+		return
+	}
+	v.seen[key] = true
+	meta := map[string]any{"rust_value_path": path, "rust_type_reference": true, "ref_context": "static_access"}
+	if globs != "" {
+		meta["rust_value_globs"] = globs
+	}
+	v.result.Edges = append(v.result.Edges, &graph.Edge{
+		From: owner, To: graph.UnresolvedMarker + prefix + spelling, Kind: graph.EdgeReferences,
+		FilePath: v.result.Nodes[0].FilePath, Line: line, Origin: graph.OriginASTResolved, Meta: meta,
+	})
 }
 
 type rustUseLeaf struct {

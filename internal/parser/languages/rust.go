@@ -587,7 +587,6 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// funcRanges line map (file-node fallback).
 	emitRustMacroModules(root, filePath, fileID, src, result, seen)
 	emitRustReferenceForms(root, funcRanges, fileID, filePath, src, result)
-	emitRustVariantUses(root, fileID, filePath, src, result)
 	emitRustStdCalls(root, funcRanges, filePath, src, result)
 
 	captureValueRefCandidates(result, root, filePath, src)

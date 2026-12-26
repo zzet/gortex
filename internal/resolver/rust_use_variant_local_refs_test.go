@@ -206,47 +206,66 @@ fn run() -> u32 { STEP }`,
 }
 
 func TestRustCrossCrateVariantAndAssociatedConstKeepParentType(t *testing.T) {
-	g := graph.New()
-	for file, source := range map[string]string{
-		"a/src/lib.rs": `use alpha::{Kind, Meter};
+	for _, separate := range []bool{false, true} {
+		name := "workspace"
+		if separate {
+			name = "separate repositories"
+		}
+		t.Run(name, func(t *testing.T) {
+			g := graph.New()
+			for file, source := range map[string]string{
+				"a/src/lib.rs": `use alpha::{Kind, Meter};
 fn unit() { let _ = Kind::Alpha; }
 fn assoc() { let _ = Meter::MAX; }
 fn tuple() { let _ = Kind::Gamma(1); }
-fn pattern(k: alpha::Kind) -> u32 { match k { alpha::Kind::Beta { size } => size, _ => 0 } }`,
-		"b/src/lib.rs": `pub enum Kind { Alpha, Beta { size: u32 }, Gamma(u32) }
+fn qualified() { let _ = alpha::Meter::MAX; }
+fn pattern(k: alpha::Kind) -> u32 {
+    match k { alpha::Kind::Beta { size } => size, _ => 0 }
+}`,
+				"b/src/lib.rs": `pub enum Kind { Alpha, Beta { size: u32 }, Gamma(u32) }
 pub struct Meter;
 impl Meter { pub const MAX: u32 = 3; }`,
-	} {
-		result, err := languages.NewRustExtractor().Extract(file, []byte(source))
-		require.NoError(t, err)
-		for _, n := range result.Nodes {
-			n.RepoPrefix, n.ProjectID = file[:1], "client"
-		}
-		addRustExtraction(g, result)
-	}
-	for file, source := range map[string]string{
-		"b/Cargo.toml": "[package]\nname = \"alpha\"\n",
-		"a/Cargo.toml": "[package]\nname = \"app\"\n[dependencies]\nalpha = { path = \"../b\" }\n",
-	} {
-		manifest, err := languages.NewTOMLExtractor().Extract(file, []byte(source))
-		require.NoError(t, err)
-		for _, n := range manifest.Nodes {
-			n.RepoPrefix, n.ProjectID = file[:1], "client"
-		}
-		addRustExtraction(g, manifest)
-	}
-	New(g).ResolveAll()
-	NewCrossRepo(g).ResolveAll()
-	ResolveRustScopeCalls(g)
-	unit := requireRustNode(t, g, "unit", "a/src/lib.rs", graph.KindFunction)
-	requireEdge(t, g, unit.ID, "b/src/lib.rs::Kind", graph.EdgeReferences, "a cross-crate variant keeps its parent enum")
-	requireEdge(t, g, unit.ID, "b/src/lib.rs::Kind.Alpha", graph.EdgeReferences, "a cross-crate unit variant binds through the Cargo-aware path")
-	assoc := requireRustNode(t, g, "assoc", "a/src/lib.rs", graph.KindFunction)
-	requireEdge(t, g, assoc.ID, "b/src/lib.rs::Meter", graph.EdgeReferences, "a cross-crate associated const keeps its parent type")
-	requireEdge(t, g, assoc.ID, "b/src/lib.rs::Meter.MAX", graph.EdgeReferences, "a cross-crate associated const binds through the Cargo-aware path")
-	for _, fnName := range []string{"tuple", "pattern"} {
-		fn := requireRustNode(t, g, fnName, "a/src/lib.rs", graph.KindFunction)
-		requireEdge(t, g, fn.ID, "b/src/lib.rs::Kind", graph.EdgeReferences, "a cross-crate tuple/pattern variant keeps its parent enum")
+			} {
+				result, err := languages.NewRustExtractor().Extract(file, []byte(source))
+				require.NoError(t, err)
+				for _, n := range result.Nodes {
+					n.ProjectID = "client"
+					if separate {
+						n.RepoPrefix = file[:1]
+					}
+				}
+				addRustExtraction(g, result)
+			}
+			for file, source := range map[string]string{
+				"b/Cargo.toml": "[package]\nname = \"alpha\"\n",
+				"a/Cargo.toml": "[package]\nname = \"app\"\n[dependencies]\nalpha = { path = \"../b\" }\n",
+			} {
+				manifest, err := languages.NewTOMLExtractor().Extract(file, []byte(source))
+				require.NoError(t, err)
+				for _, n := range manifest.Nodes {
+					n.ProjectID = "client"
+					if separate {
+						n.RepoPrefix = file[:1]
+					}
+				}
+				addRustExtraction(g, manifest)
+			}
+			New(g).ResolveAll()
+			NewCrossRepo(g).ResolveAll()
+			ResolveRustScopeCalls(g)
+			unit := requireRustNode(t, g, "unit", "a/src/lib.rs", graph.KindFunction)
+			requireEdge(t, g, unit.ID, "b/src/lib.rs::Kind", graph.EdgeReferences, "a cross-crate variant keeps its parent enum")
+			requireEdge(t, g, unit.ID, "b/src/lib.rs::Kind.Alpha", graph.EdgeReferences, "a cross-crate unit variant binds through the Cargo-aware path")
+			for _, kind := range []string{"assoc", "qualified"} {
+				assoc := requireRustNode(t, g, kind, "a/src/lib.rs", graph.KindFunction)
+				requireEdge(t, g, assoc.ID, "b/src/lib.rs::Meter", graph.EdgeReferences, "a cross-crate associated const keeps its parent type")
+				requireEdge(t, g, assoc.ID, "b/src/lib.rs::Meter.MAX", graph.EdgeReferences, "a cross-crate associated const binds through the Cargo-aware path")
+			}
+			for _, fnName := range []string{"tuple", "pattern"} {
+				fn := requireRustNode(t, g, fnName, "a/src/lib.rs", graph.KindFunction)
+				requireEdge(t, g, fn.ID, "b/src/lib.rs::Kind", graph.EdgeReferences, "a cross-crate tuple/pattern variant keeps its parent enum")
+			}
+		})
 	}
 }
 

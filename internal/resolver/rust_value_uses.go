@@ -140,8 +140,16 @@ func (l *rustValueLookup) lookup(file, scope, item string, public bool) *graph.N
 	}
 	root := public || path.Base(file) == "lib.rs" || path.Base(file) == "main.rs"
 	reexport := false
-	if scope == "" && !strings.Contains(item, "::") {
-		item, reexport = l.exportedPath(file, item)
+	if scope == "" {
+		// A re-export can name the receiver of a variant or associated
+		// constant as well as a standalone type.
+		head, tail, more := strings.Cut(item, "::")
+		if !more || isRustTypeName(head) {
+			item, reexport = l.exportedPath(file, head)
+			if more {
+				item += "::" + tail
+			}
+		}
 	}
 	for item != "" {
 		name, rest, more := strings.Cut(item, "::")
