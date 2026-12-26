@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"slices"
 	"testing"
 )
 
@@ -219,5 +220,88 @@ func TestBuildCommitLayer_ImplementsAcrossPackages(t *testing.T) {
 		for _, p := range c.report.ClosureDependentPaths {
 			t.Fatalf("body-only edit unexpectedly added dependent file %q: %v", p, c.report.ClosureDependentPaths)
 		}
+	})
+}
+
+// TestBuildCommitLayer_ImplementsSiblingFileEdits covers method-only sibling
+// files: a body-only edit must not move the type, removing one of several
+// methods must, and a new interface must find a type whose methods live in a
+// sibling file.
+func TestBuildCommitLayer_ImplementsSiblingFileEdits(t *testing.T) {
+	const (
+		goMod    = "module example.com/repro\n\ngo 1.22\n"
+		diskGo   = "package store\n\ntype Disk struct{}\n\nfunc (d *Disk) A() {}\n"
+		readGo   = "package api\n\ntype Reader interface {\n\tRead(key string) string\n}\n"
+		readerV2 = "package api\n\ntype Reader interface {\n\tRead(key string) string\n\tClose() error\n}\n"
+	)
+
+	t.Run("body_only_edit_method_only_sibling_adds_no_closure_files", func(t *testing.T) {
+		diskReadV1 := "package store\n\nfunc (d *Disk) Read(key string) string { return key }\n"
+		diskReadV2 := "package store\n\nfunc (d *Disk) Read(key string) string { return \"v2:\" + key }\n"
+		otherGo := "package other\n\ntype Writer interface {\n\tWrite(key string) error\n}\n"
+		treeA := map[string]string{
+			"go.mod":             goMod,
+			"api/reader.go":      readGo,
+			"other/other.go":     otherGo,
+			"store/disk.go":      diskGo,
+			"store/disk_read.go": diskReadV1,
+		}
+		treeB := map[string]string{
+			"go.mod":             goMod,
+			"api/reader.go":      readGo,
+			"other/other.go":     otherGo,
+			"store/disk.go":      diskGo,
+			"store/disk_read.go": diskReadV2,
+		}
+		c := buildClosureCase(t, treeA, treeB)
+		builderAssertReadersAgree(t, c.composed, c.flat)
+		if len(c.report.ClosureDependentPaths) != 0 {
+			t.Fatalf("body-only sibling edit unexpectedly added dependents: %v", c.report.ClosureDependentPaths)
+		}
+		if !slices.Equal(c.report.ClosureDeclaredPaths, []string{"go.mod", "store/disk.go"}) {
+			t.Fatalf("body-only sibling edit declared files = %v, want [go.mod store/disk.go]", c.report.ClosureDeclaredPaths)
+		}
+	})
+
+	t.Run("sibling_remove_one_method_keeps_others", func(t *testing.T) {
+		siblingV1 := "package store\n\nfunc (d *Disk) Read(key string) string { return key }\n\nfunc (d *Disk) Write(key, value string) {}\n"
+		siblingV2 := "package store\n\nfunc (d *Disk) Read(key string) string { return key }\n"
+		writerGo := "package api\n\ntype Writer interface {\n\tWrite(key, value string)\n}\n"
+		treeA := map[string]string{
+			"go.mod":           goMod,
+			"api/reader.go":    readGo,
+			"api/writer.go":    writerGo,
+			"store/disk.go":    diskGo,
+			"store/disk_io.go": siblingV1,
+		}
+		treeB := map[string]string{
+			"go.mod":           goMod,
+			"api/reader.go":    readGo,
+			"api/writer.go":    writerGo,
+			"store/disk.go":    diskGo,
+			"store/disk_io.go": siblingV2,
+		}
+		c := buildClosureCase(t, treeA, treeB)
+		builderAssertReadersAgree(t, c.composed, c.flat)
+		if !slices.Contains(c.report.ClosureDependentPaths, "store/disk.go") {
+			t.Fatalf("removing a sibling method did not add owner file as dependent: %v", c.report.ClosureDependentPaths)
+		}
+	})
+
+	t.Run("new_interface_matches_type_with_sibling_methods", func(t *testing.T) {
+		sibling := "package store\n\nfunc (d *Disk) Read(key string) string { return key }\n\nfunc (d *Disk) Close() error { return nil }\n"
+		treeA := map[string]string{
+			"go.mod":             goMod,
+			"store/disk.go":      diskGo,
+			"store/disk_read.go": sibling,
+		}
+		treeB := map[string]string{
+			"go.mod":             goMod,
+			"api/reader.go":      readerV2,
+			"store/disk.go":      diskGo,
+			"store/disk_read.go": sibling,
+		}
+		c := buildClosureCase(t, treeA, treeB)
+		builderAssertReadersAgree(t, c.composed, c.flat)
 	})
 }
