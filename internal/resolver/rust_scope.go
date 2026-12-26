@@ -123,7 +123,7 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		}
 	}
 	if len(callCands) == 0 {
-		return bound + resolved
+		return bound + resolved + resolveRustTestMounts(g, cands)
 	}
 
 	fromList := make([]string, 0, len(fromIDs))
@@ -165,7 +165,7 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 	if len(reindexBatch) > 0 {
 		g.ReindexEdges(reindexBatch)
 	}
-	return bound + resolved
+	return bound + resolved + resolveRustTestMounts(g, cands)
 }
 
 // resolveRustTraitOverrides binds the unresolved EdgeOverrides the extractor
@@ -245,7 +245,7 @@ func parseRustOverrideTarget(to string) (trait, method string, ok bool) {
 // left unresolved because it keys methods by their verbatim (generic)
 // receiver. Every other selector call is left to the generic resolver.
 func rustScopeEdgeCandidate(e *graph.Edge) bool {
-	if e.Meta == nil {
+	if e.Meta == nil || e.Meta["via"] == rustTestMountVia {
 		return false
 	}
 	if p, _ := e.Meta["rust_path"].(string); strings.Contains(p, "::") {
