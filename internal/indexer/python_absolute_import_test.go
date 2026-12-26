@@ -253,20 +253,25 @@ func TestPythonSaveRetargetsImport(t *testing.T) {
 }
 
 func TestPythonSaveKeepsUnchangedImportProvenance(t *testing.T) {
-	root := t.TempDir()
-	app := filepath.Join(root, "app.py")
 	const src = "from util import helper\n\ndef run(): return helper()\n"
-	writeFileMk(t, filepath.Join(root, "util.py"), "def helper(): return 1\n")
-	writeFileMk(t, app, src)
-	store, idx := indexPythonRepo(t, "memory", root)
 	const caller = "repo/app.py::run"
-	edge := callEdgeFrom(t, store, caller)
-	store.SetEdgeProvenance(edge, graph.OriginLSPResolved)
-	edge.Tier = graph.ResolvedBy(graph.OriginLSPResolved)
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			root := t.TempDir()
+			app := filepath.Join(root, "app.py")
+			writeFileMk(t, filepath.Join(root, "util.py"), "def helper(): return 1\n")
+			writeFileMk(t, app, src)
+			store, idx := indexPythonRepo(t, backend, root)
+			edge := callEdgeFrom(t, store, caller)
+			require.Equal(t, "util.helper", edge.Meta["py_import_path"])
+			require.True(t, store.SetEdgeProvenance(edge, graph.OriginLSPResolved))
 
-	bumpMtime(t, app, "import os\n"+src)
-	require.NoError(t, idx.IndexFile(app))
-	kept := callEdgeFrom(t, store, caller)
-	require.Equal(t, "repo/util.py::helper", kept.To)
-	require.Equal(t, graph.OriginLSPResolved, kept.Origin)
+			bumpMtime(t, app, "import os\n"+src)
+			require.NoError(t, idx.IndexFile(app))
+			kept := callEdgeFrom(t, store, caller)
+			require.Equal(t, "repo/util.py::helper", kept.To)
+			require.Equal(t, graph.OriginLSPResolved, kept.Origin)
+			require.Equal(t, "util.helper", kept.Meta["py_import_path"])
+		})
+	}
 }
