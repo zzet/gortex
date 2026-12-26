@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -40,6 +41,9 @@ type capabilityPrior struct {
 	// fnValue is the files' fn-value state (resolver.FnValuePrior), so the
 	// derived framework pass re-resolves only what the save can have moved.
 	fnValue *resolver.FnValuePrior
+	// values are names of function values, by the function that has them, that lost
+	// their link with a parked read (resolver.ResolveFnValuesAgain).
+	values map[string]map[string]struct{}
 	// factoryChain is the files' factory-chain state
 	// (resolver.FactoryChainPrior): the chains that failed before a save that
 	// kept every declaration are not walked again.
@@ -70,6 +74,7 @@ func newCapabilityPrior() *capabilityPrior {
 		restoration:  make(map[string]map[string]struct{}),
 		inputs:       make(map[string]string),
 		fnValue:      resolver.NewFnValuePrior(),
+		values:       make(map[string]map[string]struct{}),
 		factoryChain: resolver.NewFactoryChainPrior(),
 		fullInputs:   make(map[string]string),
 		rows:         make(map[string][]*graph.Edge),
@@ -314,6 +319,12 @@ func (p *capabilityPrior) restoreSourcesOf(parked []graph.EdgeReindex) {
 		if _, replaced := p.priorIDs[move.OldTo]; !replaced && p.restoration[move.Edge.From] == nil {
 			p.restoration[move.Edge.From] = make(map[string]struct{})
 		}
+		if move.OldKind == graph.EdgeReferences { // a read that led to a method
+			if p.values[move.Edge.From] == nil {
+				p.values[move.Edge.From] = make(map[string]struct{})
+			}
+			p.values[move.Edge.From][strings.TrimPrefix(graph.UnresolvedName(move.Edge.To), "*.")] = struct{}{}
+		}
 	}
 }
 
@@ -359,7 +370,7 @@ func (p *capabilityPrior) merge(other *capabilityPrior) *capabilityPrior {
 	p.hierarchy = append(p.hierarchy, other.hierarchy...)
 	for _, pair := range []struct {
 		dst, src map[string]map[string]struct{}
-	}{{p.writes, other.writes}, {p.restoration, other.restoration}} {
+	}{{p.writes, other.writes}, {p.restoration, other.restoration}, {p.values, other.values}} {
 		for id, targets := range pair.src {
 			merged := pair.dst[id]
 			if merged == nil {
@@ -416,22 +427,26 @@ func (p *capabilityPrior) followedBy(next *capabilityPrior) *capabilityPrior {
 	}
 	fnValue := p.fnValue.FollowedBy(next.fnValue)
 	if !sameStringSet(p.files, next.files) {
-		return &capabilityPrior{fnValue: fnValue}
+		return &capabilityPrior{fnValue: fnValue, values: joinedSets(p.values, next.values)}
 	}
 	merged := *p
 	merged.fnValue = fnValue
-	merged.restoration = make(map[string]map[string]struct{}, len(p.restoration)+len(next.restoration))
-	for _, restoration := range []map[string]map[string]struct{}{p.restoration, next.restoration} {
-		for id, targets := range restoration {
-			if merged.restoration[id] == nil {
-				merged.restoration[id] = make(map[string]struct{}, len(targets))
+	merged.values = joinedSets(p.values, next.values)
+	merged.restoration = joinedSets(p.restoration, next.restoration)
+	return &merged
+}
+
+func joinedSets(a, b map[string]map[string]struct{}) map[string]map[string]struct{} {
+	joined := make(map[string]map[string]struct{}, len(a)+len(b))
+	for _, sets := range []map[string]map[string]struct{}{a, b} {
+		for id, set := range sets {
+			if joined[id] == nil {
+				joined[id] = make(map[string]struct{}, len(set))
 			}
-			for target := range targets {
-				merged.restoration[id][target] = struct{}{}
-			}
+			maps.Copy(joined[id], set)
 		}
 	}
-	return &merged
+	return joined
 }
 
 // covers reports whether the prior was captured for every file of a derived
