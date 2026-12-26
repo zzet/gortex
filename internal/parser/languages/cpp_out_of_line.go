@@ -1,7 +1,9 @@
 package languages
 
 import (
+	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -53,7 +55,7 @@ func (e *CppExtractor) emitOutOfLineMember(fnNode *sitter.Node, startLine, endLi
 	seen[id] = true
 
 	meta := map[string]any{}
-	stampCppNamespace(meta, fnNode, nsParts, src)
+	e.stampCppNamespace(meta, fnNode, nsParts, src)
 	if rt := cppReturnType(fnNode, src); rt != "" {
 		meta["return_type"] = rt
 	}
@@ -121,6 +123,7 @@ func cppQualifiedDeclarator(fnNode *sitter.Node) *sitter.Node {
 // place either is decoded. Callers that only want the name discard the scopes.
 func cppQualifiedParts(node *sitter.Node, src []byte) ([]string, string) {
 	var scopes []string
+	broken := node.HasError()
 	for depth := 0; node != nil && depth < 64; depth++ {
 		switch node.Type() {
 		case "qualified_identifier":
@@ -133,12 +136,47 @@ func cppQualifiedParts(node *sitter.Node, src []byte) ([]string, string) {
 		case "template_function", "template_method":
 			node = node.ChildByFieldName("name")
 		case "identifier", "field_identifier", "destructor_name", "operator_name":
+			if broken {
+				scopes = cppScopesBefore(src, int(node.StartByte()))
+			}
 			return scopes, node.Content(src)
 		default:
 			return scopes, ""
 		}
 	}
 	return scopes, ""
+}
+
+// cppScopesBefore reads the qualifier off the text in front of the name at pos.
+// With a syntax error the tree may take other words for a scope: `throw` in
+// `throw fmt::error()`, or std and string in `EXPORT std::string to_str() {}`.
+func cppScopesBefore(src []byte, pos int) []string {
+	var scopes []string
+	for {
+		rest, ok := bytes.CutSuffix(bytes.TrimRight(src[:pos], " \t\r\n"), []byte("::"))
+		if !ok {
+			break
+		}
+		end := len(bytes.TrimRight(rest, " \t\r\n"))
+		for depth := 0; end > 0 && (depth > 0 || src[end-1] == '>'); end-- { // Holder<T>
+			switch src[end-1] {
+			case '>':
+				depth++
+			case '<':
+				depth--
+			}
+		}
+		pos = end
+		for pos > 0 && isCppIdentByte(src[pos-1]) {
+			pos--
+		}
+		if !isCppIdent(string(src[pos:end])) {
+			break
+		}
+		scopes = append(scopes, string(src[pos:end]))
+	}
+	slices.Reverse(scopes)
+	return scopes
 }
 
 // cppScopeSegment renders one :: segment of a qualifier, dropping the template

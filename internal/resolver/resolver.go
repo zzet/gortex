@@ -401,6 +401,10 @@ type Resolver struct {
 	logger                      *zap.Logger
 	dirIndex                    map[string][]graph.FileNodeIdentity
 	lastDirIndex                map[string][]graph.FileNodeIdentity
+	// cppIncludeMemo and cppFileMemo hold what cppIncludes found out while the
+	// guard checks one batch of calls.
+	cppIncludeMemo map[[2]string]bool
+	cppFileMemo    map[string]bool
 	// pythonInitMemo memoizes Python package __init__ lookups for re-export
 	// following; it is replaced whenever dirIndex is built, grown or cleared.
 	pythonInitMemo       *sync.Map

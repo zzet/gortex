@@ -98,18 +98,25 @@ func (r *Resolver) cppQualifiedCandidates(e *graph.Edge, scope cppScope, candida
 	if fits, proven := scope.namespaceMembers(candidates); len(fits) > 0 {
 		return fits, proven
 	}
-	if fits := selectNodes(candidates, func(c *graph.Node) bool { return callerEnclosingClass(c) == scope.class }); len(fits) > 0 {
+	if fits := selectNodes(candidates, func(c *graph.Node) bool {
+		return callerEnclosingClass(c) == scope.class || scopeMetaString(c.Meta, MetaScopeSpecialization) == scope.class
+	}); len(fits) > 0 {
 		return fits, false
+	}
+	if scope.name == "std" || strings.HasPrefix(scope.name, "std::") {
+		return nil, false
 	}
 	isClass := slices.ContainsFunc(r.cachedFindNodesByNameInRepoForEdge(scope.class, r.callerRepoPrefix(e), e), func(n *graph.Node) bool {
 		return n.Kind == graph.KindType
 	})
-	if isClass || scope.name == "std" || strings.HasPrefix(scope.name, "std::") {
-		return nil, false
-	}
 	// A namespace opened by a macro isn't seen, so it is missing in the function.
 	return selectNodes(candidates, func(c *graph.Node) bool {
-		return cppInNamespace(c, func(ns string) bool { return ns == "" || strings.HasSuffix(scope.name, "::"+ns) })
+		if !isClass && scopeMetaString(c.Meta, MetaScopeNamespace) == "" && !cppNeedsClass(c) {
+			return true
+		}
+		return cppInNamespace(c, func(ns string) bool {
+			return ns == "" && !isClass || ns != "" && strings.HasSuffix(scope.name, "::"+ns)
+		})
 	}), false
 }
 
@@ -152,6 +159,9 @@ func (s cppScope) find(name string, candidates []*graph.Node, in func(n *graph.N
 
 // cppHasNamespace reports whether match accepts the namespace n is in.
 func cppHasNamespace(n *graph.Node, match func(ns string) bool) bool {
+	if read := scopeMetaString(n.Meta, MetaScopeReadNamespace); read != "" {
+		return slices.ContainsFunc(strings.Split(read, ","), match)
+	}
 	visible := scopeMetaString(n.Meta, MetaScopeVisibleNamespace)
 	return match(scopeMetaString(n.Meta, MetaScopeNamespace)) || visible != "" && match(visible)
 }
@@ -159,7 +169,7 @@ func cppHasNamespace(n *graph.Node, match func(ns string) bool) bool {
 // cppInNamespace reports whether the name of n is looked up in a namespace that
 // match accepts. So is a constructor's: `fmt::Buffer(1)` names the class.
 func cppInNamespace(n *graph.Node, match func(ns string) bool) bool {
-	if class := callerEnclosingClass(n); class != "" && class != n.Name {
+	if cppNeedsClass(n) {
 		return false
 	}
 	if cppHasNamespace(n, match) {
@@ -173,7 +183,8 @@ func cppInNamespace(n *graph.Node, match func(ns string) bool) bool {
 // cppQualifierGuardKeep reports whether a part of the qualifier of a C++ call
 // also names the namespace, the class or the path of target, or the path of a
 // project header it includes. So `fmt::format()` may end in include/fmt/format.h or in the
-// src/format.cc that includes it.
+// src/format.cc that includes it. A target that the file of the call includes is
+// kept too.
 func (r *Resolver) cppQualifierGuardKeep(e *graph.Edge, target *graph.Node) bool {
 	qualifier := scopeMetaString(e.Meta, MetaScopeQualifier)
 	if qualifier == "" {
@@ -196,7 +207,90 @@ func (r *Resolver) cppQualifierGuardKeep(e *graph.Edge, target *graph.Node) bool
 			return true
 		}
 	}
+	return r.cppIncludes(r.edgeCallerFile(e), target.FilePath)
+}
+
+// maxCppIncludeFiles caps how many headers cppIncludes looks through.
+const maxCppIncludeFiles = 64
+
+// cppIncludes reports whether file includes target, directly or through other
+// headers. An include that isn't linked to its file is looked up next to the
+// including file, and in the folders above it and above target, as one of them
+// is usually on the include path.
+func (r *Resolver) cppIncludes(file, target string) bool {
+	key := [2]string{file, target}
+	if found, ok := r.cppIncludeMemo[key]; ok {
+		return found
+	}
+	found := r.findCppInclude(file, target)
+	if r.cppIncludeMemo == nil {
+		r.cppIncludeMemo = make(map[[2]string]bool)
+	}
+	r.cppIncludeMemo[key] = found
+	return found
+}
+
+func (r *Resolver) findCppInclude(file, target string) bool {
+	files := []string{file}
+	seen := map[string]bool{file: true}
+	for i := 0; i < len(files) && i < maxCppIncludeFiles; i++ {
+		for _, imp := range r.callerOutEdges(files[i]) {
+			if imp == nil || imp.Kind != graph.EdgeImports {
+				continue
+			}
+			header := imp.To[strings.LastIndex(imp.To, ":")+1:]
+			if IsCppStdlibHeader(header) {
+				continue
+			}
+			var paths []string
+			if header == imp.To {
+				paths = []string{header}
+			} else {
+				for _, near := range []string{files[i], target} {
+					for dir := path.Dir(near); ; dir = path.Dir(dir) {
+						paths = append(paths, path.Join(dir, header))
+						if dir == "." || dir == "/" {
+							break
+						}
+					}
+				}
+			}
+			for _, p := range paths {
+				if p == target {
+					return true
+				}
+				if seen[p] {
+					break
+				}
+				if r.isCppFile(p) {
+					seen[p] = true
+					files = append(files, p)
+					break
+				}
+			}
+		}
+	}
 	return false
+}
+
+// isCppFile reports whether file is a file of the project.
+func (r *Resolver) isCppFile(file string) bool {
+	known, ok := r.cppFileMemo[file]
+	if !ok {
+		n := r.cachedGetNode(file)
+		known = n != nil && n.Kind == graph.KindFile
+		if r.cppFileMemo == nil {
+			r.cppFileMemo = make(map[string]bool)
+		}
+		r.cppFileMemo[file] = known
+	}
+	return known
+}
+
+// cppNeedsClass reports whether n is a method and no constructor.
+func cppNeedsClass(n *graph.Node) bool {
+	class := callerEnclosingClass(n)
+	return class != "" && class != n.Name
 }
 
 func cppJoinScope(outer, inner string) string {

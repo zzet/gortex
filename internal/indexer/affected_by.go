@@ -492,7 +492,7 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 	// A qualified C++ call finds a symbol by its namespace, which its ID
 	// doesn't have.
 	if n.Language == "cpp" {
-		for _, key := range []string{"scope_ns", "scope_ns_visible"} {
+		for _, key := range []string{"scope_ns", "scope_ns_visible", "scope_ns_read", "scope_specialization"} {
 			if ns, _ := n.Meta[key].(string); ns != "" {
 				b.WriteString("|ns:")
 				b.WriteString(ns)

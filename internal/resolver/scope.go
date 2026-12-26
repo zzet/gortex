@@ -28,6 +28,16 @@ const (
 	// namespaces in it (`fmt` for `fmt::v11`), if there are any.
 	MetaScopeVisibleNamespace = "scope_ns_visible"
 
+	// MetaScopeReadNamespace is the namespace of a C++ definition as the braces of
+	// its file say, when code that the parser can't read makes scope_ns differ. A
+	// comma and the visible one follow if that is another. Only qualified calls
+	// use it.
+	MetaScopeReadNamespace = "scope_ns_read"
+
+	// MetaScopeSpecialization is the class template that a C++ function belongs
+	// to when its class is a specialization, which has no node.
+	MetaScopeSpecialization = "scope_specialization"
+
 	// MetaScopeQualifier — what stands in front of the name in a C++ call:
 	// `a::b` for `a::b::c()`, with an alias declared in the file replaced.
 	// `::a::b::c()` keeps the leading `::`.

@@ -23,6 +23,12 @@ const (
 	cppFactoryHeader = "class Factory {\n public:\n  static int create() { return 2; }\n};\n"
 )
 
+// cppEarlyClosed returns a header with a function count in fmt::ns, which the
+// syntax tree puts in fmt.
+func cppEarlyClosed(ns string) string {
+	return "namespace fmt {\nnamespace " + ns + " {\nint first() {\n#ifdef SMALL\n  }\n#else\n  return 1; }\n#endif\nint count(int) { return 1; }\n}\n}\n"
+}
+
 func TestCppQualifiedCallEndsInWhatStandsInFront(t *testing.T) {
 	const nothing = "nothing"
 	for _, tc := range []struct {
@@ -292,6 +298,69 @@ func TestCppQualifiedCallEndsInWhatStandsInFront(t *testing.T) {
 			},
 			want: "buffer.h::Buffer.Buffer",
 		},
+		{
+			name: "after a class the parser reads too far",
+			files: map[string]string{
+				"digits.h": "namespace fmt::detail {\nstruct padding {\n  int size;\n  int fill(int width) {\n#ifdef SMALL\n    if (width > size) {\n#else\n    if (width >= size) {\n#endif\n      size = width;\n    }\n    return size;\n  }\n};\nint count(int) { return 1; }\n}\n",
+				"main.cc":  "#include \"digits.h\"\n\nnamespace fmt {\nint run() { return detail::count(1); }\n}\n",
+			},
+			want: "digits.h::count",
+		},
+		{
+			name: "after a namespace the parser closes too early",
+			files: map[string]string{
+				"digits.h": cppEarlyClosed("detail"),
+				"main.cc":  "#include \"digits.h\"\n\nnamespace fmt {\nint run() { return detail::count(1); }\n}\n",
+			},
+			want: "digits.h::count",
+		},
+		{
+			name: "defined behind an export macro",
+			files: map[string]string{
+				"os.h":    "namespace os {\nEXPORT std::string to_text(int name) { return {}; }\n}\n",
+				"main.cc": "#include \"os.h\"\n\nvoid run() { os::to_text(1); }\n",
+			},
+			want: "os.h::to_text",
+		},
+		{
+			name: "specialization of a class template",
+			files: map[string]string{
+				"format.h": "template <typename T> struct formatter;\nint do_format(int);\n",
+				"time.h":   "template <typename T> struct formatter<tm, T> {\n  template <typename C> int do_format(C) { return 1; }\n};\n",
+				"main.cc":  "#include \"format.h\"\n#include \"time.h\"\n\nint run() { return formatter<tm, char>::do_format(1); }\n",
+			},
+			want: "time.h::do_format",
+			open: true,
+		},
+		{
+			name: "method of a class with a lower-case name",
+			files: map[string]string{
+				"registry.h":  "BEGIN_NAMESPACE\nnamespace details {\nclass registry {\n public:\n  static int instance();\n};\n}\nEND_NAMESPACE\n",
+				"registry.cc": "#include \"registry.h\"\n\nint registry::instance() { return 1; }\n",
+				"main.cc":     "#include \"registry.h\"\n\nint run() { return details::registry::instance(); }\n",
+			},
+			want: "registry.cc::instance",
+			open: true,
+		},
+		{
+			name: "header that an included one includes",
+			files: map[string]string{
+				"lib/mock/all.h":      "#include \"mock/matchers.h\"\n",
+				"lib/mock/matchers.h": "BEGIN_TESTING\nint Contains(int value) { return value; }\nEND_TESTING\n",
+				"test/main.cc":        "#include \"mock/all.h\"\n\nint run() { return testing::Contains(1); }\n",
+			},
+			want: "lib/mock/matchers.h::Contains",
+			open: true,
+		},
+		{
+			name: "header that nothing includes",
+			files: map[string]string{
+				"lib/mock/all.h":      "#include <vector>\n",
+				"lib/mock/matchers.h": "BEGIN_TESTING\nint Contains(int value) { return value; }\nEND_TESTING\n",
+				"test/main.cc":        "#include \"mock/all.h\"\n\nint run() { return testing::Contains(1); }\n",
+			},
+			want: nothing,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g, _, _ := indexCppFiles(t, tc.files)
@@ -365,5 +434,31 @@ func TestCppQualifiedCallFollowsUsingNamespaceAfterASave(t *testing.T) {
 			assert.Equal(t, save.want, call.To, when)
 			assert.Equal(t, save.open, call.Origin == "", when)
 		}
+	}
+}
+
+func TestCppQualifiedCallFollowsANamespaceReadOffTheBraces(t *testing.T) {
+	files := map[string]string{
+		"digits.h": cppEarlyClosed("detail"),
+		"main.cc":  "#include \"digits.h\"\n\nint run() { return fmt::detail::count(1); }\n",
+	}
+	g, idx, dir := indexCppFiles(t, files)
+	target := func(g *graph.Graph) string {
+		calls := cppCallsFrom(g, "main.cc::run")
+		require.Len(t, calls, 1)
+		return calls[3].To
+	}
+	require.Equal(t, "digits.h::count", target(g))
+
+	for _, save := range []struct{ ns, want string }{
+		{"other", "unresolved::count"},
+		{"detail", "digits.h::count"},
+	} {
+		files["digits.h"] = cppEarlyClosed(save.ns)
+		writeCppFiles(t, dir, map[string]string{"digits.h": files["digits.h"]})
+		require.NoError(t, idx.IndexFile(filepath.Join(dir, "digits.h")))
+		fresh, _, _ := indexCppFiles(t, files)
+		assert.Equal(t, save.want, target(fresh), "fresh index")
+		assert.Equal(t, save.want, target(g), "after the save")
 	}
 }

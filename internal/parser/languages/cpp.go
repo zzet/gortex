@@ -112,6 +112,9 @@ type CppExtractor struct {
 	lang          *sitter.Language
 	qAll          *parser.PreparedQuery
 	qExportMacros *parser.PreparedQuery
+	// blocks is set only in the copy that Extract makes for a file with syntax
+	// errors.
+	blocks *cppBlocks
 }
 
 func NewCppExtractor() *CppExtractor {
@@ -159,6 +162,11 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 	defer tree.Close()
 
 	root := tree.RootNode()
+	if root.HasError() {
+		file := *e
+		file.blocks = scanCppBlocks(src)
+		e = &file
+	}
 	result := &parser.ExtractionResult{}
 
 	fileNode := &graph.Node{
@@ -279,7 +287,9 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 		if n.Kind == graph.KindMethod {
 			methods[n.ID] = true
 		}
-		if ns, _ := n.Meta["scope_ns"].(string); ns != "" {
+		if ns, _ := n.Meta["scope_ns_read"].(string); ns != "" {
+			namespaces[n.ID], _, _ = strings.Cut(ns, ",")
+		} else if ns, _ := n.Meta["scope_ns"].(string); ns != "" {
 			namespaces[n.ID] = ns
 		}
 	}
@@ -363,7 +373,7 @@ func (e *CppExtractor) emitClass(m parser.QueryResult, flavor, filePath, fileID 
 	def := m.Captures[flavor+".def"]
 	classID := filePath + "::" + className
 	meta := map[string]any{"type_flavor": flavor}
-	stampCppNamespace(meta, def.Node, nil, src)
+	e.stampCppNamespace(meta, def.Node, nil, src)
 	if parent := extractCppParentClass(def.Node, src); parent != "" {
 		meta["scope_parent"] = parent
 	}
@@ -482,9 +492,14 @@ func (e *CppExtractor) walkClassBody(classNode *sitter.Node, src []byte, filePat
 	if body == nil {
 		return
 	}
+	end := e.blocks.end(body)
 	typeSeen := make(map[string]bool)
 	for i, _nc := 0, int(body.NamedChildCount()); i < _nc; i++ {
 		child := body.NamedChild(i)
+		if child.StartByte() >= end {
+			e.emitAfterClass(child, src, filePath, fileID, result, seen)
+			continue
+		}
 		switch child.Type() {
 		case "access_specifier":
 			continue
@@ -516,6 +531,27 @@ func (e *CppExtractor) walkClassBody(classNode *sitter.Node, src []byte, filePat
 	}
 }
 
+// emitAfterClass emits the functions of a node that the parser put in a class body
+// although the class ends before it.
+func (e *CppExtractor) emitAfterClass(node *sitter.Node, src []byte, filePath, fileID string, result *parser.ExtractionResult, seen map[string]bool) {
+	if node.Type() == "template_declaration" {
+		for child := range node.NamedChildren() {
+			if child.Type() == "function_definition" {
+				e.emitAfterClass(child, src, filePath, fileID, result, seen)
+			}
+		}
+		return
+	}
+	if node.Type() != "function_definition" {
+		return
+	}
+	startLine, endLine := int(node.StartPoint().Row)+1, int(node.EndPoint().Row)+1
+	if !e.emitOutOfLineMember(node, startLine, endLine, filePath, fileID, src, result, seen) {
+		e.emitFreeFunction(extractFuncName(node, src), node, startLine, endLine, filePath, fileID, src, result, seen)
+	}
+	seen[filePath+"::_method_L"+fmt.Sprint(startLine)] = true
+}
+
 func (e *CppExtractor) addMethodFromNode(funcNode *sitter.Node, src []byte, filePath, fileID, className, classID string, seen map[string]bool, result *parser.ExtractionResult) {
 	methodName := extractFuncName(funcNode, src)
 	if methodName == "" {
@@ -536,7 +572,7 @@ func (e *CppExtractor) addMethodFromNode(funcNode *sitter.Node, src []byte, file
 	seen[filePath+"::_method_L"+fmt.Sprint(startLine)] = true
 
 	meta := map[string]any{"receiver": className, "scope_class": className}
-	stampCppNamespace(meta, funcNode, nil, src)
+	e.stampCppNamespace(meta, funcNode, nil, src)
 	if rt := cppReturnType(funcNode, src); rt != "" {
 		meta["return_type"] = rt
 	}
@@ -612,7 +648,14 @@ func (e *CppExtractor) emitFunction(m parser.QueryResult, filePath, fileID strin
 	if e.emitOutOfLineMember(def.Node, startLine, def.EndLine+1, filePath, fileID, src, result, seen) {
 		return
 	}
-	e.emitFreeFunction(m.Captures["func.name"].Text, def.Node, startLine, def.EndLine+1,
+	name := m.Captures["func.name"].Text
+	if strings.Contains(name, " ") {
+		// `EXPORT std::string to_str() {}` reads like a qualified name.
+		if own := extractFuncName(def.Node, src); own != "" {
+			name = own
+		}
+	}
+	e.emitFreeFunction(name, def.Node, startLine, def.EndLine+1,
 		filePath, fileID, src, result, seen)
 }
 
@@ -652,7 +695,10 @@ func (e *CppExtractor) emitFreeFunction(name string, fnNode *sitter.Node, startL
 	}
 	seen[id] = true
 	meta := map[string]any{}
-	stampCppNamespace(meta, fnNode, nil, src)
+	e.stampCppNamespace(meta, fnNode, nil, src)
+	if class := e.enclosingSpecialization(fnNode, src); class != "" {
+		meta["scope_specialization"] = class
+	}
 	// Free-function return type (smart-pointer-unwrapped) seeds chained-factory
 	// receiver inference for a bare factory call (`make_widget()->draw()`), the
 	// same way addMethodFromNode seeds `Foo::make().x()`.
@@ -853,8 +899,15 @@ func enclosingCppNamespace(node *sitter.Node, src []byte) (full, visible string)
 
 // stampCppNamespace records the namespace of a definition, whose name adds
 // qualifier to the namespace around it.
-func stampCppNamespace(meta map[string]any, node *sitter.Node, qualifier []string, src []byte) {
+func (e *CppExtractor) stampCppNamespace(meta map[string]any, node *sitter.Node, qualifier []string, src []byte) {
 	full, visible := enclosingCppNamespace(node, src)
+	if read, readVisible := e.blocks.namespaceAt(node.StartByte()); read != full && read != "" {
+		read, readVisible = cppJoinNamespace(read, qualifier), cppJoinNamespace(readVisible, qualifier)
+		if readVisible != read {
+			read += "," + readVisible
+		}
+		meta["scope_ns_read"] = read
+	}
 	full, visible = cppJoinNamespace(full, qualifier), cppJoinNamespace(visible, qualifier)
 	if full != "" {
 		meta["scope_ns"] = full
@@ -862,6 +915,25 @@ func stampCppNamespace(meta map[string]any, node *sitter.Node, qualifier []strin
 	if visible != "" && visible != full {
 		meta["scope_ns_visible"] = visible
 	}
+}
+
+// enclosingSpecialization returns the name of the class template whose
+// specialization a function is defined in: formatter for one in the body of
+// `struct formatter<tm> {}`, which gets no node of its own.
+func (e *CppExtractor) enclosingSpecialization(node *sitter.Node, src []byte) string {
+	for p := node.Parent(); p != nil; p = p.Parent() {
+		switch p.Type() {
+		case "function_definition", "namespace_definition":
+			return ""
+		case "class_specifier", "struct_specifier":
+			name, body := p.ChildByFieldName("name"), p.ChildByFieldName("body")
+			if name == nil || name.Type() != "template_type" || body == nil || node.StartByte() >= e.blocks.end(body) {
+				return ""
+			}
+			return cppScopeSegment(name, src)
+		}
+	}
+	return ""
 }
 
 // extractCppParentClass returns the name of the direct base class for
