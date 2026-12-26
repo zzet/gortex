@@ -94,6 +94,80 @@ fn read(p: Point) -> u8 { let Point { x } = p; x }`,
 	require.ElementsMatch(t, []string{"make:3 rust_construction", "read:4 rust_pattern"}, rustShapeViolations(t, r))
 }
 
+func TestVerifyChanges_RustShapeMixedGlobs(t *testing.T) {
+	verify := rustShapeFixture(t, `struct Point { x: u8 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    #[test] fn exact() { let p = Point { x: 1 }; let Point { x } = p; }
+    fn update(p: Point) { let Point { x } = Point { ..p }; }
+    fn ignore() { let Point { .. } = Point { x: 2 }; }
+}
+mod more {
+    use rstest::*;
+    use super::*;
+    fn reversed() { let Point { x } = Point { x: 3 }; }
+    fn alias() { use crate::Point as P; let P { x } = Point { x: 4 }; }
+}`, "Point")
+	want := []string{
+		"exact:6 rust_construction", "exact:6 rust_pattern",
+		"update:7 rust_pattern", "ignore:8 rust_construction",
+		"reversed:13 rust_construction", "reversed:13 rust_pattern",
+		"alias:14 rust_construction", "alias:14 rust_pattern",
+	}
+	for _, proposal := range []string{"struct Point { x: u8, y: u8 }", "struct Point {}"} {
+		r := verify(proposal)
+		require.ElementsMatch(t, want, rustShapeViolations(t, r), proposal)
+		require.NotContains(t, r.Errors[0], "unclassified literal")
+	}
+}
+
+func TestVerifyChanges_RustShapeCompetingGlobs(t *testing.T) {
+	verify := rustShapeFiles(t, map[string]string{
+		"src/lib.rs": `mod left;
+mod right;
+use crate::left::*;
+use rstest::*;
+use crate::right::*;
+mod nested { use crate::left::*; use crate::right::*; use rstest::*; fn ambiguous() { let Point { x } = Point { x: 1 }; } }
+fn selected() { use crate::right::Point; let Point { x } = Point { x: 2 }; }
+struct Point { x: u8 }
+fn local() { let Point { x } = Point { x: 3 }; }`,
+		"src/left.rs":  `pub struct Point { pub x: u8 }`,
+		"src/right.rs": `pub struct Point { pub x: u8 }`,
+	})
+	const proposal = "pub struct Point { pub x: u8, pub y: u8 }"
+	require.Empty(t, rustShapeViolations(t, verify("src/left.rs::Point", proposal)))
+	require.ElementsMatch(t, []string{"local:9 rust_construction", "local:9 rust_pattern"},
+		rustShapeViolations(t, verify("src/lib.rs::Point", proposal)))
+	require.ElementsMatch(t, []string{"selected:7 rust_construction", "selected:7 rust_pattern"},
+		rustShapeViolations(t, verify("src/right.rs::Point", proposal)))
+}
+
+func TestVerifyChanges_RustShapeUnclassifiedLiteral(t *testing.T) {
+	const proposal = "struct Point { x: u8, y: u8 }"
+	const item = `struct Point { x: u8 }
+impl Point { fn new() -> Self { todo!() } }
+fn via_method() -> Point { Point::new() }`
+	method := rustShapeFixture(t, item, "Point")(proposal)
+	require.Empty(t, rustShapeViolations(t, method))
+	require.NotContains(t, method.Errors[0], "unclassified literal")
+	require.NotContains(t, method.Errors[0], "possible construction")
+
+	// A generic instantiation can resolve even when two anchored globs
+	// preclude assigning a shape site to either source at extraction time.
+	r := rustShapeFixture(t, item+`
+mod extra {}
+mod tests {
+    use super::*;
+    use crate::extra::*;
+    fn build() { let _ = Point { x: 1 }; }
+}`, "Point")(proposal)
+	require.Empty(t, rustShapeViolations(t, r))
+	require.Contains(t, r.Errors[0], "unclassified literal at src/lib.rs:8")
+}
+
 func TestVerifyChanges_RustShapeScopedBindings(t *testing.T) {
 	verify := rustShapeFiles(t, map[string]string{
 		"src/shapes.rs": `pub struct Point { pub x: u8 }`,

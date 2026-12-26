@@ -141,11 +141,13 @@ func (c *rustShapeCheck) enum(g graph.Reader, n *graph.Node, proposed map[string
 				continue
 			}
 			if !exists {
-				role, _ := e.Meta["rust_site"].(string)
-				if role == "" {
-					role = "reference"
+				roles, _ := e.Meta["rust_site"].(string)
+				if roles == "" {
+					roles = "reference"
 				}
-				c.record(e, e.Line, role, "uses removed variant "+v.ID)
+				for role := range strings.FieldsSeq(roles) {
+					c.record(e, e.Line, role, "uses removed variant "+v.ID)
+				}
 			}
 			if text, ok := e.Meta["rust_match"].(string); ok && addition != "" {
 				line, _ := strconv.Atoi(text)
@@ -196,40 +198,53 @@ func (c *rustShapeCheck) payload(n *graph.Node, proposed rustshape.Payload, memb
 	}
 	slices.Sort(added)
 	slices.Sort(removed)
-	legacy := false
+	unknown := false
 	for _, e := range incoming {
 		if e.Kind != graph.EdgeInstantiates && e.Kind != graph.EdgeReferences {
 			continue
 		}
-		role, _ := e.Meta["rust_site"].(string)
-		if role == "" {
-			// An older EdgeInstantiates could be a literal or Shape::new().
-			// Give a lead, not a definite conflict, when the syntax is absent.
-			if oldForm == "" && !legacy && e.Kind == graph.EdgeInstantiates && !e.IsSpeculative() {
-				legacy = true
-				c.notes = append(c.notes, fmt.Sprintf("reindex to classify possible construction at %s:%d", e.FilePath, e.Line))
+		roles, _ := e.Meta["rust_site"].(string)
+		if roles == "" {
+			// An instantiation alone could be Shape::new(). On current indexes
+			// give a location only for an actual literal without a proven binding.
+			if !unknown && e.Kind == graph.EdgeInstantiates && !e.IsSpeculative() {
+				switch {
+				case oldForm == "":
+					c.notes = append(c.notes, fmt.Sprintf("reindex to classify possible construction at %s:%d", e.FilePath, e.Line))
+				case e.Meta["rust_unclassified_literal"] == true:
+					c.notes = append(c.notes, fmt.Sprintf("check binding of unclassified literal at %s:%d", e.FilePath, e.Line))
+				default:
+					continue
+				}
+				unknown = true
 			}
 			continue
 		}
-		rest := e.Meta["rust_rest"] == true
-		if formChange != "" {
+		for role := range strings.FieldsSeq(roles) {
+			fieldsKey, restKey := "rust_fields", "rust_rest"
+			if role == "pattern" {
+				fieldsKey, restKey = "rust_pattern_fields", "rust_pattern_rest"
+			}
+			rest := e.Meta[restKey] == true
+			if formChange != "" {
+				if !rest {
+					c.record(e, e.Line, role, formChange)
+				}
+				continue
+			}
+			fields, _ := e.Meta[fieldsKey].(string)
+			used := strings.Fields(fields)
 			if !rest {
-				c.record(e, e.Line, role, formChange)
-			}
-			continue
-		}
-		fields, _ := e.Meta["rust_fields"].(string)
-		used := strings.Fields(fields)
-		if !rest {
-			for _, name := range added {
-				if !slices.Contains(used, name) {
-					c.record(e, e.Line, role, "missing required field "+name+" of "+id)
+				for _, name := range added {
+					if !slices.Contains(used, name) {
+						c.record(e, e.Line, role, "missing required field "+name+" of "+id)
+					}
 				}
 			}
-		}
-		for _, name := range removed {
-			if slices.Contains(used, name) {
-				c.record(e, e.Line, role, "names removed field "+name+" of "+id)
+			for _, name := range removed {
+				if slices.Contains(used, name) {
+					c.record(e, e.Line, role, "names removed field "+name+" of "+id)
+				}
 			}
 		}
 	}

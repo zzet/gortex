@@ -40,7 +40,9 @@ func (s rustVariantScopes) shapePath(n *sitter.Node, path string) string {
 			if !module || (!qualified && kind != "struct_item" && kind != "enum_item" && kind != "type_item") {
 				return ""
 			}
-			if scope != s.root {
+			// A local declaration also wins over file-level globs. Keep the
+			// path proof separate from instantiation by an imported leaf name.
+			if scope != s.root || (!qualified && len(scope.globs) != 0) {
 				return "self::" + path
 			}
 			return path
@@ -76,17 +78,23 @@ func (m rustStdModule) globShapePath(name string) string {
 	case "Some", "None", "Ok", "Err", "Option", "Result":
 		return ""
 	}
+	// Keep workspace paths ahead of possible external preludes, in either
+	// order. Different sources at the winning priority still compete.
 	var source string
+	var anchored, ambiguous bool
 	for _, path := range m.globs {
 		if !m.shapeSource(path) {
 			continue
 		}
-		if source != "" && source != path {
-			return "" // competing imports
+		head, _, _ := strings.Cut(path, "::")
+		local := head == "super" || head == "self" || head == "crate" || m.decls[head] == "mod_item"
+		if source == "" || local && !anchored {
+			source, anchored, ambiguous = path, local, false
+		} else if local == anchored && source != path {
+			ambiguous = true
 		}
-		source = path
 	}
-	if source == "" {
+	if source == "" || ambiguous {
 		return ""
 	}
 	return source + "::" + name
@@ -157,19 +165,29 @@ func markRustShapeSite(e *graph.Edge, name *sitter.Node, src []byte) {
 	if e.Meta == nil {
 		e.Meta = make(map[string]any)
 	}
-	// The graph coalesces same-owner, same-target uses on one line. An
-	// explicit use still needs updating even if another use has a rest.
-	if prior := e.Meta["rust_site"]; prior == nil || !rest {
-		if prior != nil {
-			delete(e.Meta, "rust_rest")
-			delete(e.Meta, "rust_fields")
-		}
+	// The graph coalesces same-owner, same-target references on one line.
+	// Keep the two roles independent: a rest in one cannot cover the other.
+	fieldsKey, restKey := "rust_fields", "rust_rest"
+	if role == "pattern" {
+		fieldsKey, restKey = "rust_pattern_fields", "rust_pattern_rest"
+	}
+	prior, _ := e.Meta["rust_site"].(string)
+	if prior == "" {
 		e.Meta["rust_site"] = role
+	} else if prior != role {
+		e.Meta["rust_site"] = "construction pattern"
+	}
+	// Within a role prefer an explicit use over one with a rest.
+	if !strings.Contains(prior, role) || !rest {
 		if rest {
-			e.Meta["rust_rest"] = true
+			e.Meta[restKey] = true
+		} else {
+			delete(e.Meta, restKey)
 		}
 		if names.Len() != 0 {
-			e.Meta["rust_fields"] = names.String()
+			e.Meta[fieldsKey] = names.String()
+		} else {
+			delete(e.Meta, fieldsKey)
 		}
 	}
 	if role == "pattern" {

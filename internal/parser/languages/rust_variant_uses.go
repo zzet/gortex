@@ -15,6 +15,12 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 	src := module.src
 	seen := map[string]*graph.Edge{}
 	var literals map[rustLiteralKey]*graph.Edge
+	literalEdge := func(owner string, line int, path string) *graph.Edge {
+		if literals == nil {
+			literals = rustLiteralEdges(result.Edges)
+		}
+		return literals[rustLiteralKey{owner, line, rustLastPathSegment(path)}]
+	}
 	scopes := rustVariantScopes{root: &module, blocks: map[rustVariantByteRange]*rustStdModule{}}
 	owners := make(map[rustVariantFunction]string)
 	for _, n := range result.Nodes {
@@ -56,11 +62,22 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 			return
 		}
 		bound := scopes.shapePath(n, typePath)
-		if bound == "" {
+		if bound == "" && (prefix != "rust_struct::" || self || n.Parent().Type() != "struct_expression") {
 			return
 		}
 		line := int(n.StartPoint().Row) + 1
 		owner := rustVariantFunctionOwner(n, src, owners, fileID)
+		if bound == "" {
+			// A raw instantiation may still resolve by name. Preserve the
+			// literal syntax as a lead, not proof of this binding.
+			if e := literalEdge(owner, line, path); e != nil {
+				if e.Meta == nil {
+					e.Meta = make(map[string]any)
+				}
+				e.Meta["rust_unclassified_literal"] = true
+			}
+			return
+		}
 		if bound != typePath {
 			// A generic instantiation only knows the leaf name. Keep the
 			// site on a path-checked reference, never on a namesake.
@@ -68,10 +85,7 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 		} else if prefix == "rust_struct::" && !self {
 			switch n.Parent().Type() {
 			case "struct_expression", "call_expression":
-				if literals == nil {
-					literals = rustLiteralEdges(result.Edges)
-				}
-				if e := literals[rustLiteralKey{owner, line, rustLastPathSegment(path)}]; e != nil {
+				if e := literalEdge(owner, line, path); e != nil {
 					markRustShapeSite(e, n, src)
 					return
 				}

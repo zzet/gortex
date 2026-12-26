@@ -99,21 +99,41 @@ func withRustShapeSiteUpdates(g graph.Store, batch []graph.EdgeReindex) []graph.
 		return batch
 	}
 	byID := findFrameworkEdgesByIdentities(g, sites)
-	if len(byID) == 0 {
-		return batch
+	updates := batch
+	for id, old := range byID {
+		merged := *old
+		merged.Meta = maps.Clone(old.Meta)
+		byID[id] = &merged
+		updates = append(updates, graph.EdgeReindex{Edge: &merged, OldTo: old.To})
 	}
 	for _, move := range batch {
 		e := move.Edge
-		old := byID[graph.EdgeIdentityFor(e)]
-		if old == nil || e.Meta["rust_site"] == nil || old.Meta["rust_site"] != nil {
+		if e.Meta["rust_site"] == nil {
 			continue
 		}
-		merged := *old
-		merged.Meta = maps.Clone(e.Meta)
-		maps.Copy(merged.Meta, old.Meta)
-		batch = append(batch, graph.EdgeReindex{Edge: &merged, OldTo: old.To})
+		id := graph.EdgeIdentityFor(e)
+		winner := byID[id]
+		if winner == nil {
+			// With no stationary row, the first mover wins. Two spellings
+			// (e.g. an alias and a glob) can resolve to the same identity.
+			byID[id] = e
+			continue
+		}
+		if winner.Meta == nil {
+			winner.Meta = maps.Clone(e.Meta)
+			continue
+		}
+		prior := winner.Meta["rust_site"]
+		for k, v := range e.Meta {
+			if _, present := winner.Meta[k]; !present {
+				winner.Meta[k] = v
+			}
+		}
+		if prior != nil && prior != e.Meta["rust_site"] {
+			winner.Meta["rust_site"] = "construction pattern"
+		}
 	}
-	return batch
+	return updates
 }
 
 func rustVariantImportEvidence(edge *graph.Edge) string {

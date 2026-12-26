@@ -103,6 +103,49 @@ mod competing {
 	}, sites)
 }
 
+func TestRustVariantUsesMixedGlobBindings(t *testing.T) {
+	result, err := NewRustExtractor().Extract("src/lib.rs", []byte(`mod tests {
+    use proptest::prelude::*;
+    use rstest::*;
+    use super::*;
+    fn read(value: Option<Result<Point, u8>>) -> Option<u8> {
+        match value {
+            Some(Ok(Point { x })) => Some(x),
+            Some(Err(_)) => Option::None,
+            None => None,
+        }
+    }
+}
+mod local {
+    use model::*;
+    use rstest::*;
+    fn make() -> Point { Point { x: 1 } }
+    mod model { pub struct Point { pub x: u8 } }
+}
+mod competing {
+    use rstest::*;
+    use super::*;
+    use self::other::*;
+    mod other { pub struct Point { pub x: u8 } }
+    fn make() { let Point { x } = Point { x: 1 }; }
+}
+struct Point { x: u8 }`))
+	require.NoError(t, err)
+	if result.Tree != nil {
+		defer result.Tree.Close()
+	}
+	var sites []string
+	for _, edge := range result.Edges {
+		if role, ok := edge.Meta["rust_site"].(string); ok {
+			sites = append(sites, role+" "+edge.To)
+		}
+	}
+	require.ElementsMatch(t, []string{
+		"pattern unresolved::rust_struct::super::Point",
+		"construction unresolved::rust_struct::model::Point",
+	}, sites)
+}
+
 func TestRustVariantUsesKeepShadowingBindings(t *testing.T) {
 	result, err := NewRustExtractor().Extract("src/lib.rs", []byte(`fn run(Some(x): Some, Ok(y): Ok) {
     let _ = Some(x);
