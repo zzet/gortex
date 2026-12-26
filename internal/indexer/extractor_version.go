@@ -40,7 +40,7 @@ var extractorVersions = map[string]int{
 	// the same change that alters a language's extraction logic, e.g.
 	//   "go": 2,
 	"c":          4,  // member calls through structs declared in a header or named by a typedef are function-pointer calls (was: generated parser projection covers all strictly detected table sizes); never below generatedParserProjectionPolicyVersion
-	"php":        6,  // `new Foo` records the full name of the class it constructs, so its constructor call no longer ends at a class of the same name in another namespace (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: framework edges and attribute args are emitted in a stable order; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept; class/interface inheritance now emits typed structural edges))
+	"php":        7,  // the methods of an anonymous class declared inside a function or method are indexed, and several anonymous classes on one line stay apart (was: `new Foo` records the full name of the class it constructs, so its constructor call no longer ends at a class of the same name in another namespace (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: framework edges and attribute args are emitted in a stable order; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept; class/interface inheritance now emits typed structural edges)))
 	"csharp":     29, // `partial` types carry their namespace, enclosing types and arity, so only parts of one type merge; nested types carry the name of the type around them (was: member-access receivers that name the enclosing type's own field, property or primary-constructor parameter carry its type; HTTP consumers record host/external metadata and skip unresolved dynamic root calls; body-less interface members carry "bodyless", so the dead-code report tells them from default implementations; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
 	"rust":       14, // re-resolve Rust calls without the workspace name-only fallback
 	"vbnet":      2,  // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
@@ -187,6 +187,14 @@ var extractorSaltExtLang = map[string]string{
 	".properties": "properties",
 	".ini":        "ini",
 	".env":        "dotenv",
+
+	".phtml":   "php",
+	".module":  "php",
+	".install": "php",
+	".inc":     "php",
+	".theme":   "php",
+	".profile": "php",
+	".engine":  "php",
 }
 
 // ExtractorLangForFile returns the primary extractor-staleness language key for a
