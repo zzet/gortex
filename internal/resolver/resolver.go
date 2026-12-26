@@ -6834,8 +6834,7 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		var sameFileType *graph.Node
 		sameFileTypeCount := 0
 		for _, c := range candidates {
-			if c.Kind == graph.KindType && c.Language == "python" &&
-				c.FilePath != "" && c.FilePath == e.FilePath {
+			if isPythonClassNode(c) && c.FilePath == e.FilePath {
 				if sameFileType == nil {
 					sameFileType = c
 				}
