@@ -155,8 +155,9 @@ func registerPHPCURLNoVerify() {
 		Tags:        []string{"tls", "no-verify"},
 		Pat: map[string]string{
 			"php": `((function_call_expression function: (name) @fn
-                        arguments: (arguments (argument) (argument (name) @opt) (argument))) @match
+                        arguments: (arguments (argument) (argument (name) @opt) (argument) @val)) @match
                       (#eq? @fn "curl_setopt") (#match? @opt "^(CURLOPT_SSL_VERIFYPEER|CURLOPT_SSL_VERIFYHOST)$"))`,
 		},
+		PostFilter: phpCurlVerifyNotOn,
 	})
 }

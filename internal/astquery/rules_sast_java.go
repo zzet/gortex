@@ -178,10 +178,8 @@ func registerJavaTrustAllCerts() {
                           name: (identifier) @fn
                           body: (block) @body) @match
                         (#eq? @fn "checkServerTrusted"))`,
-			// Empty-body heuristic via PostFilter.
 		},
-		// Filter out methods with non-trivial bodies; defaults catch
-		// {} / { return; } / { /* ... */ }.
+		PostFilter: javaTrustsAnyCert,
 	})
 }
 
