@@ -106,11 +106,15 @@ func TestClassifyZeroEdge_RustHarness(t *testing.T) {
 	}{
 		{"inline", "annotation::rust::test", "", ZeroEdgeTestEntryPoint},
 		{"database", "app/annotation::rust::sqlx::test", "", ZeroEdgeTestEntryPoint},
+		{"browser", "annotation::rust::wasm_bindgen_test", "", ZeroEdgeTestEntryPoint},
+		{"divan", "app/annotation::rust::divan::bench", "", ZeroEdgeTestEntryPoint},
 		{"stamped", "", "rust:test", ZeroEdgeTestEntryPoint},
 		{"benchmark", "", "rust:bench", ZeroEdgeTestEntryPoint},
 		{"helper", "", "", ZeroEdgeLikelyUnused},
 		{"conditional", "annotation::rust::cfg", "", ZeroEdgeLikelyUnused},
 		{"other", "annotation::rust::sqlx::test_helper", "", ZeroEdgeLikelyUnused},
+		{"group", "annotation::rust::divan::bench_group", "", ZeroEdgeLikelyUnused},
+		{"config", "annotation::rust::wasm_bindgen_test_configure", "", ZeroEdgeLikelyUnused},
 	}
 	var ids []string
 	for _, tt := range tests {

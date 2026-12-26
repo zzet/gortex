@@ -56,11 +56,19 @@ fn it_works() {}
 
 #[tokio::test]
 async fn async_works() {}
+
+#[wasm_bindgen_test]
+fn browser_works() {}
+
+#[divan::bench(args = [1, 2])]
+fn measure(n: u32) -> u32 { n + 1 }
 `)
 	assert.Equal(t, "rust:async-main", byID["src/lib.rs::main"].Meta[MetaEntryKind],
 		"#[tokio::main] marks an entry point even outside a binary target")
 	assert.Equal(t, "rust:test", byID["src/lib.rs::it_works"].Meta[MetaEntryKind])
 	assert.Equal(t, "rust:test", byID["src/lib.rs::async_works"].Meta[MetaEntryKind])
+	assert.Equal(t, "rust:test", byID["src/lib.rs::browser_works"].Meta[MetaEntryKind])
+	assert.Equal(t, "rust:bench", byID["src/lib.rs::measure"].Meta[MetaEntryKind])
 }
 
 func TestDetectRust_SQLxHarnessAndHelper(t *testing.T) {

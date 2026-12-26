@@ -1188,7 +1188,10 @@ func isPythonPropertyAccessor(n *graph.Node, out []*graph.Edge) bool {
 // keyword-visibility languages it trusts the recorded modifier; for
 // everything else it falls back to the name-based isExportedSymbol.
 func isExportedNode(n *graph.Node) bool {
-	if keywordVisibilityLangs[n.Language] || (n.Language == "rust" && n.Kind == graph.KindFunction) {
+	// Only use Rust visibility for helpers in test files. In production,
+	// macro arguments and attribute strings can be the only callers.
+	rustTestFunction := n.Language == "rust" && n.Kind == graph.KindFunction && isTestFile(n.FilePath)
+	if keywordVisibilityLangs[n.Language] || rustTestFunction {
 		if v, ok := n.Meta["visibility"].(string); ok && v != "" {
 			// public / protected are reachable from outside the indexed
 			// graph (other packages, subclasses); private / package-private

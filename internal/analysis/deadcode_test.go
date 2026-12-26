@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"pgregory.net/rapid"
 )
 
@@ -33,6 +34,53 @@ func TestFindDeadCode_RustHarness(t *testing.T) {
 	dead := FindDeadCode(g, nil, nil)
 	require.Len(t, dead, 1)
 	assert.Equal(t, unused, dead[0].ID)
+}
+
+func TestFindDeadCode_RustVisibilityOnlyInTestFiles(t *testing.T) {
+	g := graph.New()
+	extractor := languages.NewRustExtractor()
+	add := func(file, src string, names ...string) {
+		t.Helper()
+		result, err := extractor.Extract(file, []byte(src))
+		require.NoError(t, err)
+		g.AddBatch(result.Nodes, result.Edges)
+		for _, name := range names {
+			require.NotNil(t, g.GetNode(file+"::"+name), name)
+		}
+	}
+
+	add("src/lib.rs", `
+fn default_limit() -> u32 { 10 }
+#[derive(serde::Deserialize)]
+struct Options {
+    #[serde(default = "default_limit")]
+    limit: u32,
+}
+
+#[get("/")]
+pub(crate) fn home() -> &'static str { "ok" }
+pub fn endpoints() -> Vec<rocket::Route> { routes![home] }
+`, "default_limit", "home")
+	add("benches/store.rs", `
+fn lookup(c: &mut Criterion) { c.bench_function("lookup", |b| b.iter(read_key)); }
+criterion_group!(benches, lookup);
+criterion_main!(benches);
+`, "lookup")
+
+	// Attribute edges alone must protect roots in older indexes, but
+	// visibility still distinguishes private helpers from public ones.
+	add("tests/store.rs", `
+#[wasm_bindgen_test]
+fn browser() {}
+#[divan::bench]
+fn measure() {}
+pub fn shared() {}
+pub(crate) fn stale() {}
+`, "browser", "measure", "shared", "stale")
+
+	dead := FindDeadCode(g, nil, nil)
+	require.Len(t, dead, 1)
+	assert.Equal(t, "tests/store.rs::stale", dead[0].ID)
 }
 
 // Feature: gortex-enhancements, Property 5: Dead code has zero incoming edges
