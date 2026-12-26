@@ -471,7 +471,7 @@ func TestZedKeepsCommentedSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	merged := ""
-	for _, opts := range []agents.ApplyOpts{{}, {}} {
+	for _, opts := range []agents.ApplyOpts{{}, {}, {Force: true}} {
 		if _, err := New().Apply(env, opts); err != nil {
 			t.Fatalf("apply: %v", err)
 		}
@@ -485,7 +485,7 @@ func TestZedKeepsCommentedSettings(t *testing.T) {
 				t.Fatalf("want only the gortex entry added, got:\n%s", merged)
 			}
 		} else if string(raw) != merged {
-			t.Errorf("a later run must change nothing, got:\n%s", raw)
+			t.Errorf("a later run (force %v) must change nothing, got:\n%s", opts.Force, raw)
 		}
 	}
 	if backups, _ := filepath.Glob(path + ".bak*"); len(backups) != 0 {
