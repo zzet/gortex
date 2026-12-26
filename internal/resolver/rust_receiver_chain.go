@@ -209,6 +209,9 @@ type rustFieldIdentityEntry struct {
 	rawType       string
 	typeQualified string
 	repo          string
+	// node is the declaring field node, used as the producing context
+	// for the next hop (its file wrote the field's type).
+	node *graph.Node
 }
 
 // rustFieldVariantOf splits a field receiver spelling into its enum part
@@ -265,8 +268,38 @@ func (idx *rustScopeIndex) rustQualifiedType(node *graph.Node, written string) s
 // caller's owner type. It returns the final qualified type only when
 // every hop is unambiguous for that identity chain.
 func (idx *rustScopeIndex) rustFieldWalkIdentity(caller *graph.Node, fields []string) string {
+	if got := idx.rustFieldWalkFrom(caller, fields, idx.rustQualifiedType(caller, nodeReceiverType(caller))); got != "" {
+		return got
+	}
+	// Retry from every qualified identity whose base matches the
+	// caller's owner (the computed start can miss when the impl
+	// block's module spelling differs from the declaration's).
+	base := rustBaseTypeName(nodeReceiverType(caller))
+	if i := strings.LastIndex(base, "::"); i >= 0 {
+		base = base[i+2:]
+	}
+	starts := map[string]bool{}
+	for _, e := range idx.rustFieldIdentityEntries() {
+		if e.repo == caller.RepoPrefix && e.ownerBase == base && e.ownerQualified != "" {
+			starts[e.ownerQualified] = true
+		}
+	}
+	results := map[string]bool{}
+	for start := range starts {
+		if got := idx.rustFieldWalkFrom(caller, fields, start); got != "" {
+			results[got] = true
+		}
+	}
+	if len(results) == 1 {
+		for got := range results {
+			return got
+		}
+	}
+	return ""
+}
+
+func (idx *rustScopeIndex) rustFieldWalkFrom(caller *graph.Node, fields []string, start string) string {
 	entries := idx.rustFieldIdentityEntries()
-	start := idx.rustQualifiedType(caller, nodeReceiverType(caller))
 	if start == "" {
 		return ""
 	}
@@ -315,7 +348,7 @@ func (idx *rustScopeIndex) rustFieldWalkIdentity(caller *graph.Node, fields []st
 // rustFieldRawType returns the verbatim declared field type for a
 // #field chain hop from currentType, when every matching declaration
 // agrees on one raw type.
-func (idx *rustScopeIndex) rustFieldRawType(caller *graph.Node, currentType, field, variant string) string {
+func (idx *rustScopeIndex) rustFieldRawType(caller *graph.Node, currentType, field, variant string) (string, *graph.Node) {
 	entries := idx.rustFieldIdentityEntries()
 	qualified := idx.rustQualifiedType(caller, currentType)
 	base := rustBaseTypeName(currentType)
@@ -326,6 +359,7 @@ func (idx *rustScopeIndex) rustFieldRawType(caller *graph.Node, currentType, fie
 	// for identities that could not be qualified. Variant hops match
 	// only that variant's declarations, plain hops only struct fields.
 	var qualifiedRaws, baseRaws map[string]bool
+	var qualifiedNode, baseNode *graph.Node
 	for _, e := range entries {
 		if e.repo != caller.RepoPrefix || e.field != field || e.variant != variant {
 			continue
@@ -334,26 +368,116 @@ func (idx *rustScopeIndex) rustFieldRawType(caller *graph.Node, currentType, fie
 			if qualifiedRaws == nil {
 				qualifiedRaws = map[string]bool{}
 			}
+			if qualifiedNode == nil {
+				qualifiedNode = e.node
+			}
 			qualifiedRaws[e.rawType] = true
 		} else if e.ownerBase == base {
 			if baseRaws == nil {
 				baseRaws = map[string]bool{}
 			}
+			if baseNode == nil {
+				baseNode = e.node
+			}
 			baseRaws[e.rawType] = true
 		}
 	}
-	for _, raws := range []map[string]bool{qualifiedRaws, baseRaws} {
-		if len(raws) == 1 {
-			for r := range raws {
-				return r
+	for _, pair := range []struct {
+		raws map[string]bool
+		node *graph.Node
+	}{{qualifiedRaws, qualifiedNode}, {baseRaws, baseNode}} {
+		if len(pair.raws) == 1 {
+			for r := range pair.raws {
+				return r, pair.node
 			}
 		}
-		if len(raws) > 1 {
-			return ""
+		if len(pair.raws) > 1 {
+			return "", nil
 		}
 	}
 	if variant == "" && idx.fieldTypesByOwner != nil {
-		return idx.fieldTypesByOwner[rustFieldKey{repo: caller.RepoPrefix, crate: rustCrateOf(caller.FilePath), owner: rustBaseTypeName(currentType), field: field}]
+		return idx.fieldTypesByOwner[rustFieldKey{repo: caller.RepoPrefix, crate: rustCrateOf(caller.FilePath), owner: rustBaseTypeName(currentType), field: field}], nil
 	}
-	return ""
+	return "", nil
+}
+
+// rustFreeRootAccessible reports whether a same-file free function in
+// candidate's inline scope is actually reachable from caller: same
+// scope, or an explicit/glob import in the caller's own scope whose
+// super/crate path lands exactly on the candidate's scope. A unique
+// same-file name alone proves nothing — a sibling inline module can
+// shadow the root factory with its own import.
+func (idx *rustScopeIndex) rustFreeRootAccessible(caller, candidate *graph.Node, fn string) bool {
+	candScope, _ := candidate.Meta["scope_mod"].(string)
+	callerScope, _ := caller.Meta["scope_mod"].(string)
+	if candScope == callerScope {
+		return true
+	}
+	aliases := idx.typeAliases
+	if aliases == nil {
+		return false
+	}
+	scope := rustImportScope{caller.RepoPrefix, caller.FilePath, callerScope}
+	if e, ok := aliases.inlineUses[rustScopedOwner{scope, fn}]; ok && !e.ambiguous {
+		if target, ok := rustUseTargetScope(callerScope, e.source, true); ok && target == candScope {
+			if strings.HasPrefix(normalizeRustUsePath(e.source), "crate") {
+				_, module := rustFactoryModule(candidate)
+				return module == ""
+			}
+			return true
+		}
+	}
+	if e, ok := aliases.globs[scope]; ok && !e.ambiguous {
+		if target, ok := rustUseTargetScope(callerScope, e.source, false); ok && target == candScope {
+			if strings.HasPrefix(normalizeRustUsePath(e.source), "crate") {
+				_, module := rustFactoryModule(candidate)
+				return module == ""
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// rustUseTargetScope resolves a use path written in scope to the inline
+// scope it names. For an explicit import (isFn) the final segment is the
+// imported name; for a glob source it is the module prefix itself.
+func rustUseTargetScope(scope, source string, isFn bool) (string, bool) {
+	segs := strings.Split(strings.Trim(normalizeRustUsePath(source), ":"), "::")
+	if isFn {
+		if len(segs) == 0 {
+			return "", false
+		}
+		segs = segs[:len(segs)-1]
+	}
+	if len(segs) == 0 {
+		return scope, true
+	}
+	switch segs[0] {
+	case "super":
+		n := 0
+		for n < len(segs) && segs[n] == "super" {
+			n++
+		}
+		parts := []string{}
+		if scope != "" {
+			parts = strings.Split(scope, "::")
+		}
+		if n > len(parts) {
+			return "", false
+		}
+		parts = parts[:len(parts)-n]
+		parts = append(parts, segs[n:]...)
+		return strings.Join(parts, "::"), true
+	case "crate":
+		return strings.Join(segs[1:], "::"), true
+	case "self":
+		parts := []string{}
+		if scope != "" {
+			parts = strings.Split(scope, "::")
+		}
+		parts = append(parts, segs[1:]...)
+		return strings.Join(parts, "::"), true
+	}
+	return "", false
 }

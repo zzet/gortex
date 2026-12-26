@@ -31,15 +31,21 @@ func rustStripExpr(node *sitter.Node) *sitter.Node {
 }
 
 func rustMatchScrutinee(arm *sitter.Node) *sitter.Node {
-	if arm == nil {
-		return nil
-	}
-	if m := arm.Parent(); m != nil && m.Type() == "match_expression" {
-		if v := m.ChildByFieldName("value"); v != nil {
-			return v
+	// Arms sit in a match_block under match_expression; climb to it.
+	for n := arm; n != nil; n = n.Parent() {
+		if n.Type() == "match_expression" {
+			if v := n.ChildByFieldName("value"); v != nil {
+				return v
+			}
+			for i := 0; i < int(n.NamedChildCount()); i++ {
+				if c := n.NamedChild(i); c != nil && c.Type() != "match_block" {
+					return c
+				}
+			}
+			return nil
 		}
-		if v := rustInnerExpr(m); v != nil && v.Type() != "match_arm" {
-			return v
+		if n.Type() == "function_item" || n.Type() == "closure_expression" {
+			return nil
 		}
 	}
 	return nil
@@ -97,6 +103,10 @@ func (b rustReceiverBindings) exprChainAt(value *sitter.Node) (string, *sitter.N
 func (b rustReceiverBindings) patternBinding(site, pattern, value *sitter.Node, name string) (typ, chain string, at *sitter.Node, ok bool) {
 	if pattern == nil || value == nil {
 		return "", "", site, false
+	}
+	// Match arms wrap the real pattern in a match_pattern node.
+	if pattern.Type() == "match_pattern" && pattern.NamedChildCount() >= 1 {
+		pattern = pattern.NamedChild(0)
 	}
 	if _, variant, field, found := rustStructPatternField(pattern, name, b.src); found {
 		c, atNode := b.exprChainAt(value)
@@ -216,62 +226,28 @@ func rustStructPatternField(pattern *sitter.Node, name string, src []byte) (enum
 			variant = segs[0]
 		}
 	}
-	content := sp.ChildByFieldName("pattern")
-	if content == nil {
-		for i := 0; i < int(sp.ChildCount()); i++ {
-			if c := sp.Child(i); c != nil && strings.Contains(c.Type(), "pattern_content") {
-				content = c
-				break
-			}
-		}
-	}
-	if content == nil {
-		return "", "", "", false
-	}
+	// Grammar shape: struct_pattern children are field_pattern nodes,
+	// each with a "name" (field_identifier or shorthand) and an optional
+	// "pattern" subpattern that does the binding.
 	fields := map[string]bool{}
-	var walk func(n *sitter.Node, depth int)
-	walk = func(n *sitter.Node, depth int) {
-		if n == nil || depth > 8 {
-			return
+	for child := range sp.NamedChildren() {
+		if child == nil || child.Type() != "field_pattern" {
+			continue
 		}
-		if n.Type() == "identifier" && n.Content(src) == name {
-			f := name
-			for p := n; p != nil && p != content; {
-				parent := p.Parent()
-				if parent == nil {
-					break
-				}
-				for i := 0; i < int(parent.ChildCount()); i++ {
-					if c := parent.Child(i); c != nil && c.Type() == "field_identifier" {
-						f = c.Content(src)
-						break
-					}
-				}
-				if f != name || parent == content {
-					break
-				}
-				p = parent
-			}
-			fields[f] = true
+		nameNode := child.ChildByFieldName("name")
+		if nameNode == nil {
+			continue
 		}
-		if n.Type() == "field_identifier" && n.Content(src) == name && n.Parent() == content {
-			// Shorthand binding: a direct content child not followed by ":".
-			idx := -1
-			for i := 0; i < int(content.ChildCount()); i++ {
-				if content.Child(i) == n {
-					idx = i
-					break
-				}
-			}
-			if idx >= 0 && (idx+1 >= int(content.ChildCount()) || content.Child(idx+1).Type() != ":") {
-				fields[name] = true
-			}
+		binds := false
+		if sub := child.ChildByFieldName("pattern"); sub != nil {
+			binds = rustPatternBinds(sub, name, src)
+		} else if nameNode.Type() == "shorthand_field_identifier" && nameNode.Content(src) == name {
+			binds = true
 		}
-		for i := 0; i < int(n.ChildCount()); i++ {
-			walk(n.Child(i), depth+1)
+		if binds {
+			fields[nameNode.Content(src)] = true
 		}
 	}
-	walk(content, 0)
 	if len(fields) != 1 {
 		return "", "", "", false
 	}
@@ -305,13 +281,15 @@ func rustWrapperPatternBinding(pattern *sitter.Node, name string, src []byte) (s
 		if n == nil || depth > 4 || found != "" {
 			return
 		}
-		if n.Type() == "tuple_pattern" {
+		// Some(x)/Ok(x) parse as tuple_struct_pattern (type + payload
+		// patterns as named children); tuple_pattern is kept for shapes
+		// that carry an explicit type child.
+		if n.Type() == "tuple_struct_pattern" || n.Type() == "tuple_pattern" {
 			if t := n.ChildByFieldName("type"); t != nil {
 				wrap := rustLastPathSegment(strings.Join(strings.Fields(t.Content(src)), ""))
 				if wrap == "Some" || wrap == "Ok" {
-					for i := 0; i < int(n.ChildCount()); i++ {
-						c := n.Child(i)
-						if c != nil && c.Type() == "identifier" && c.Content(src) == name {
+					for child := range n.NamedChildren() {
+						if child != nil && !child.Equal(t) && child.Type() == "identifier" && child.Content(src) == name {
 							found = wrap
 							return
 						}

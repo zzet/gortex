@@ -50,6 +50,72 @@ func rustDeclaredParents(g graph.Store) map[string]*graph.Node {
 	return parents
 }
 
+// declaredParent returns the `mod child;` declaration mounting file,
+// from the census when present, otherwise from one cached exact name
+// read. A save snapshot seeded by called names carries no KindPackage
+// census, so without this the mounting of tests/ roots and outside
+// src/ trees would be invisible exactly when a save needs it. The
+// read is verified against the declaration itself: its file must
+// name this file under exactly one of the two legal spellings, and
+// no second parent file may claim it. Standalone roots never fall
+// back, so a root cannot be mounted under an unrelated declaration
+// that happens to share its stem.
+func (idx *rustScopeIndex) declaredParent(file, repo string) (*graph.Node, bool) {
+	if idx.moduleParents == nil {
+		idx.moduleParents = rustDeclaredParents(idx.store)
+	}
+	if decl, mounted := idx.moduleParents[file]; mounted {
+		return decl, true
+	}
+	if idx.store == nil || rustStandaloneRoot(file) || strings.HasPrefix(file, "src/") || strings.Contains(file, "/src/") {
+		return nil, false
+	}
+	base := path.Base(file)
+	name := strings.TrimSuffix(base, ".rs")
+	if base == "mod.rs" {
+		name = path.Base(path.Dir(file))
+	}
+	if name == "" || name == "." || name == "/" {
+		return nil, false
+	}
+	var found *graph.Node
+	for _, cand := range idx.store.FindNodesByNameInRepo(name, repo) {
+		if cand == nil || cand.Kind != graph.KindPackage || cand.RepoPrefix != repo {
+			continue
+		}
+		if cand.Meta["rust_default_module_file"] != true {
+			continue
+		}
+		dir := strings.TrimSuffix(cand.FilePath, ".rs")
+		if rustStandaloneRoot(cand.FilePath) || path.Base(cand.FilePath) == "mod.rs" {
+			dir = path.Dir(cand.FilePath)
+		}
+		stem := path.Join(dir, cand.Name)
+		var other string
+		switch file {
+		case stem + ".rs":
+			other = stem + "/mod.rs"
+		case stem + "/mod.rs":
+			other = stem + ".rs"
+		default:
+			continue
+		}
+		if idx.store.GetNode(other) != nil {
+			continue // both spellings exist: the declaration is ambiguous
+		}
+		if found != nil && found.FilePath != cand.FilePath {
+			idx.moduleParents[file] = nil
+			return nil, true
+		}
+		found = cand
+	}
+	if found == nil {
+		return nil, false
+	}
+	idx.moduleParents[file] = found
+	return found, true
+}
+
 func (idx *rustScopeIndex) declaredModule(n *graph.Node) (root, module string) {
 	if idx.moduleParents == nil {
 		idx.moduleParents = rustDeclaredParents(idx.store)
@@ -57,7 +123,7 @@ func (idx *rustScopeIndex) declaredModule(n *graph.Node) (root, module string) {
 	module, _ = n.Meta["scope_mod"].(string)
 	file := n.FilePath
 	for {
-		decl, mounted := idx.moduleParents[file]
+		decl, mounted := idx.declaredParent(file, n.RepoPrefix)
 		if !mounted {
 			if rustStandaloneRoot(file) {
 				return file, module

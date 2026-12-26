@@ -145,9 +145,8 @@ func (b rustReceiverBindings) lookup(site *sitter.Node, name string) (typ, chain
 	if name == "self" {
 		return b.params[name], "", site
 	}
-	if len(b.locals) == 0 && b.params[name] == "" {
-		return "", "", site
-	}
+	// No early return on empty locals/params: pattern bindings (match
+	// arms, if-let, for loops) are a third source of receiver evidence.
 	for n := site; n != nil; n = n.Parent() {
 		switch n.Type() {
 		case "block":

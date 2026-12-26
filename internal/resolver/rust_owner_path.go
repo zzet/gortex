@@ -111,8 +111,11 @@ func (idx *rustScopeIndex) computeCrateModule(n *graph.Node) rustCrateModule {
 			return rustCrateModule{crate: "file:" + root, module: module}
 		}
 	}
-	_, module := rustTraitCrateAndModule(n.FilePath)
-	return rustCrateModule{crate: "dir:" + rustCrateRootDir(file), module: module}
+	// No declared root and no src/ tree: the file's own name is not
+	// proof of a module tree (sibling flat files may be unrelated
+	// roots), so only an inline scope_mod is module evidence here.
+	inline, _ := n.Meta["scope_mod"].(string)
+	return rustCrateModule{crate: "dir:" + rustCrateRootDir(file), module: inline}
 }
 
 func (idx *rustScopeIndex) fileCrateModule(repo, file string) rustCrateModule {
@@ -312,7 +315,52 @@ func (idx *rustScopeIndex) buildRustOwnerPathIndexes(g graph.Store) {
 		for key, entry := range aliases.externs {
 			addExport(key.repo, key.file, key.name, entry, entry.public, true)
 		}
+		for key, entry := range aliases.globExports {
+			// Register the glob at the declaring file's module (plus
+			// its inline scope) under the "*" name; the walk below
+			// rewrites through it when no exact export matches.
+			node := &graph.Node{RepoPrefix: key.repo, FilePath: key.file}
+			if key.inline != "" {
+				node.Meta = map[string]any{"scope_mod": key.inline}
+			}
+			cm := idx.crateModuleOf(node)
+			mkey := rustModuleExportKey{repo: key.repo, crate: cm.crate, module: cm.module, name: "*"}
+			current, exists := idx.moduleExports[mkey]
+			if exists && (current.ambiguous || entry.ambiguous || current.extern || current.source != entry.source) {
+				current.ambiguous = true
+				idx.moduleExports[mkey] = current
+				continue
+			}
+			idx.moduleExports[mkey] = rustModuleExport{
+				source: entry.source,
+				public: entry.public || (exists && current.public),
+			}
+		}
 	}
+}
+
+// exportingModule finds the unique module whose re-export of owner
+// has exactly this source spelling. ownerPath collapses alias chains
+// to their final source (e.g. `moved::Arg` from arg.rs's re-export),
+// losing the exporting module; this recovers it so the relative
+// source can be resolved against the right module.
+func (idx *rustScopeIndex) exportingModule(repo, crate, path, owner string) (string, bool) {
+	want := normalizeRustUsePath(path)
+	base := ""
+	found := false
+	for key, exp := range idx.moduleExports {
+		if key.repo != repo || key.crate != crate || key.name != owner || exp.ambiguous || exp.extern {
+			continue
+		}
+		if normalizeRustUsePath(exp.source) != want {
+			continue
+		}
+		if found && base != key.module {
+			return "", false
+		}
+		base, found = key.module, true
+	}
+	return base, found
 }
 
 func rustParentModule(module string) string {
@@ -322,11 +370,45 @@ func rustParentModule(module string) string {
 	return ""
 }
 
-// canonicalOwner resolves a caller-spelled owner path to the type
-// declaration it names, following facade extern aliases and module
-// re-exports. It reports false whenever any hop lacks proof; the
-// caller then keeps the previous selection logic.
-func (idx *rustScopeIndex) canonicalOwner(caller *graph.Node, path, owner string) (rustCanonicalOwner, bool) {
+// resolveExportPrefix resolves a re-export source (or glob prefix)
+// spelled relative to the exporting module at (crateKey, module) to
+// the absolute module path it names in the target crate.
+func (idx *rustScopeIndex) resolveExportPrefix(repo, crateKey, module string, crossed bool, source string) (string, string, bool, bool) {
+	segs := splitRustModulePath(strings.ReplaceAll(source, "/", "::"))
+	if len(segs) == 0 {
+		return "", "", false, false
+	}
+	switch segs[0] {
+	case "crate":
+		return strings.Join(segs[1:], "::"), crateKey, crossed, true
+	case "self":
+		return joinRustUsePath(module, strings.Join(segs[1:], "::")), crateKey, crossed, true
+	case "super":
+		base := module
+		rest := segs
+		for len(rest) > 0 && rest[0] == "super" {
+			if base == "" {
+				return "", "", false, false
+			}
+			base, rest = rustParentModule(base), rest[1:]
+		}
+		return joinRustUsePath(base, strings.Join(rest, "::")), crateKey, crossed, true
+	default:
+		if target, ok := idx.libraryCrate(repo, segs[0]); ok {
+			return strings.Join(segs[1:], "::"), target, true, true
+		}
+		return joinRustUsePath(module, strings.Join(segs, "::")), crateKey, crossed, true
+	}
+}
+
+// canonicalOwner resolves an owner path to the type declaration it
+// names, following facade extern aliases and module re-exports.
+// imported paths come from ownerPath's alias expansion: their head
+// is crate-root-relative or an exporting module's relative source,
+// never caller-module-relative. Spelled paths use the caller's own
+// module namespace. It reports false whenever any hop lacks proof;
+// the caller then keeps the previous selection logic.
+func (idx *rustScopeIndex) canonicalOwner(caller *graph.Node, path, owner string, imported bool) (rustCanonicalOwner, bool) {
 	if idx == nil || caller == nil || owner == "" {
 		return rustCanonicalOwner{}, false
 	}
@@ -358,6 +440,19 @@ func (idx *rustScopeIndex) canonicalOwner(caller *graph.Node, path, owner string
 			module, queue = rustParentModule(module), queue[1:]
 		}
 	default:
+		if imported {
+			if target, ok := idx.libraryCrate(repo, segments[0]); ok {
+				crateKey, module, crossed, queue = target, "", true, segments[1:]
+			} else if base, ok := idx.exportingModule(repo, crateKey, path, owner); ok {
+				// ownerPath collapsed a re-export chain to its final
+				// source, spelled relative to the exporting module.
+				module, queue = joinRustUsePath(base, path), nil
+			} else {
+				// Crate-root-relative source (`stats::Stats`).
+				module, queue = segments[0], segments[1:]
+			}
+			break
+		}
 		// A submodule of the caller's own module shadows the extern
 		// prelude for paths spelled in that module.
 		local := joinRustUsePath(module, segments[0])
@@ -384,6 +479,20 @@ func (idx *rustScopeIndex) canonicalOwner(caller *graph.Node, path, owner string
 		seg := queue[0]
 		exp, found := idx.moduleExports[rustModuleExportKey{repo: repo, crate: crateKey, module: module, name: seg}]
 		if !found {
+			// A re-exported glob at this module (`pub use crate::other::*`
+			// in builder.rs) makes the prefix's names reachable here:
+			// rewrite the module prefix and retry the same segment.
+			if glob, ok := idx.moduleExports[rustModuleExportKey{repo: repo, crate: crateKey, module: module, name: "*"}]; ok {
+				if glob.ambiguous || crossed && !glob.public {
+					return rustCanonicalOwner{}, false
+				}
+				next, nextCrate, nextCrossed, ok := idx.resolveExportPrefix(repo, crateKey, module, crossed, glob.source)
+				if !ok {
+					return rustCanonicalOwner{}, false
+				}
+				crateKey, module, crossed = nextCrate, next, nextCrossed
+				continue
+			}
 			module, queue = joinRustUsePath(module, seg), queue[1:]
 			continue
 		}
@@ -398,37 +507,11 @@ func (idx *rustScopeIndex) canonicalOwner(caller *graph.Node, path, owner string
 			crateKey, module, crossed, queue = target, "", true, queue[1:]
 			continue
 		}
-		source := splitRustModulePath(strings.ReplaceAll(exp.source, "/", "::"))
-		if len(source) == 0 {
+		nextModule, nextCrate, nextCrossed, ok := idx.resolveExportPrefix(repo, crateKey, module, crossed, exp.source)
+		if !ok {
 			return rustCanonicalOwner{}, false
 		}
-		switch source[0] {
-		case "crate":
-			module, queue = strings.Join(source[1:], "::"), queue[1:]
-		case "self":
-			module, queue = joinRustUsePath(module, strings.Join(source[1:], "::")), queue[1:]
-		case "super":
-			base := module
-			rest := source
-			for len(rest) > 0 && rest[0] == "super" {
-				if base == "" {
-					return rustCanonicalOwner{}, false
-				}
-				base, rest = rustParentModule(base), rest[1:]
-			}
-			module, queue = joinRustUsePath(base, strings.Join(rest, "::")), queue[1:]
-		default:
-			if target, ok := idx.libraryCrate(repo, source[0]); ok {
-				crateKey, crossed = target, true
-				module, queue = strings.Join(source[1:], "::"), queue[1:]
-			} else {
-				// A crate-relative source (`pub use stats::Stats` in the
-				// crate root). The declaration confirmation below is
-				// what keeps this from inventing a match: the landed
-				// crate+module must hold a real type declaration.
-				module, queue = strings.Join(source, "::"), queue[1:]
-			}
-		}
+		crateKey, module, crossed, queue = nextCrate, nextModule, nextCrossed, queue[1:]
 	}
 	if module == "" {
 		return rustCanonicalOwner{}, false
@@ -503,7 +586,7 @@ func (idx *rustScopeIndex) canonOwnerMatches(c rustCanonicalOwner, n *graph.Node
 		if !ok {
 			return false
 		}
-		other, confirmed := idx.canonicalOwner(n, path, base)
+		other, confirmed := idx.canonicalOwner(n, path, base, aliased)
 		if !confirmed || other.crate != c.crate || other.module != c.module || other.name != c.name {
 			return false
 		}

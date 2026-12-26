@@ -528,6 +528,7 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 			rawType:        ft,
 			typeQualified:  idx.rustQualifiedType(n, ft),
 			repo:           n.RepoPrefix,
+			node:           n,
 		})
 	}
 	inheritRustTraitMethods(g, idx, traitTargets)
@@ -565,12 +566,22 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 	}
 	var method *graph.Node
 	var currentType string
+	// ctx is the declaration that produced currentType: each hop's
+	// written return/field type is resolved in that declaration's
+	// module, never the call site's (a return type like `First` need
+	// not be imported by the caller at all).
+	ctx := caller
 	defaultOwner := ""
 	if owner, _ := e.Meta["rust_chain_root"].(string); owner != "" {
 		currentType = owner
 	} else if fn, ok := strings.CutSuffix(root, "()"); ok {
+		// A bare factory name reaches a same-file free function only
+		// from its own scope or through a use in the caller's scope
+		// that lands on it (use super::* / super::name). Uniqueness in
+		// the file is not access: a sibling module may import its own
+		// factory under the same name.
 		for _, candidate := range idx.freeFuncsByName[rustNameKey{repo: caller.RepoPrefix, name: fn}] {
-			if candidate.FilePath != caller.FilePath || candidate.Meta["scope_mod"] != caller.Meta["scope_mod"] {
+			if candidate.FilePath != caller.FilePath || !idx.rustFreeRootAccessible(caller, candidate, fn) {
 				continue
 			}
 			if method != nil {
@@ -581,6 +592,7 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 		if method == nil {
 			return ""
 		}
+		ctx = method
 		currentType = rustChainReturnRaw(method)
 	} else {
 		i := strings.LastIndex(root, "::")
@@ -593,6 +605,7 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 		}
 		if id, _ := idx.ownerMethod(caller, owner, name); id != "" {
 			method = lookup(id)
+			ctx = method
 			currentType = rustChainReturnRaw(method)
 		} else if name == "default" {
 			// Default derives have no function node. Require the derive
@@ -603,7 +616,7 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 		}
 	}
 	if rootUnwrap {
-		inner := idx.rustWrapperInnerFor(caller, currentType, false)
+		inner := idx.rustWrapperInnerFor(ctx, currentType, false)
 		if inner == "" {
 			return ""
 		}
@@ -627,17 +640,27 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 		}
 		switch {
 		case isField:
-			next := idx.rustFieldRawType(caller, currentType, token, variant)
+			next, declNode := idx.rustFieldRawType(ctx, currentType, token, variant)
 			if next == "" {
 				return ""
 			}
+			if declNode != nil {
+				ctx = declNode
+			}
 			currentType, method = next, nil
-		case (token == "unwrap" || token == "expect") && idx.rustWrapperInnerFor(caller, currentType, false) != "":
-			currentType, method = idx.rustWrapperInnerFor(caller, currentType, false), nil
-		case token == "unwrap_err" && idx.rustWrapperInnerFor(caller, currentType, true) != "":
-			currentType, method = idx.rustWrapperInnerFor(caller, currentType, true), nil
+		case (token == "unwrap" || token == "expect") && idx.rustWrapperInnerFor(ctx, currentType, false) != "":
+			currentType, method = idx.rustWrapperInnerFor(ctx, currentType, false), nil
+		case token == "unwrap_err" && idx.rustWrapperInnerFor(ctx, currentType, true) != "":
+			currentType, method = idx.rustWrapperInnerFor(ctx, currentType, true), nil
 		default:
-			found := idx.chainMethodOn(caller, currentType, token, lookup)
+			// A type parameter's bounds live on the enclosing impl at
+			// the call site; a concrete type's spelling lives in its
+			// producer's module. Choose context accordingly.
+			hopCtx := ctx
+			if caller.HasTypeParam(rustBaseTypeName(currentType)) {
+				hopCtx = caller
+			}
+			found := idx.chainMethodOn(hopCtx, currentType, token, lookup)
 			if found == nil {
 				return ""
 			}
@@ -648,10 +671,11 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 				defaultOwner = ""
 			}
 			method = found
+			ctx = found
 			currentType = rustChainReturnRaw(method)
 		}
 		if unwrapMark {
-			inner := idx.rustWrapperInnerFor(caller, currentType, false)
+			inner := idx.rustWrapperInnerFor(ctx, currentType, false)
 			if inner == "" {
 				return ""
 			}
@@ -1079,7 +1103,7 @@ func (idx *rustScopeIndex) uniqueMethod(caller *graph.Node, path, name, trait st
 	// When confirmed, it replaces the textual module/library comparison
 	// below (which cannot see through those hops, and wrongly rejects
 	// split impl blocks in sibling modules of the same crate).
-	canon, canonOK := idx.canonicalOwner(caller, path, owner)
+	canon, canonOK := idx.canonicalOwner(caller, path, owner, imported)
 	crate, scope := rustFactoryModule(caller)
 	prefix, qualified := strings.CutSuffix(path, "::"+owner)
 	var glob string

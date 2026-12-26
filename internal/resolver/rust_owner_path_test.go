@@ -173,7 +173,7 @@ pub fn show_b(s: &facade::beta::Stats) -> u64 { s.matched_lines() }
 func TestRustOwnerModuleReexportOutsideSrc(t *testing.T) {
 	g, _, _ := extractRustFixture(t, map[string]string{
 		"app/main.rs":      "mod flags;\nmod other;\nuse crate::flags::Args;\nfn run(a: &Args) { a.stats(); a.sort(); }\n",
-		"app/flags/mod.rs": "pub(crate) use crate::flags::hiargs::Args;\nmod hiargs;\n",
+		"app/flags/mod.rs": "pub(crate) use crate::flags::{hiargs::Args};\nmod hiargs;\n",
 		"app/flags/hiargs.rs": `
 pub struct Args;
 impl Args {
@@ -294,6 +294,46 @@ impl Run for Book {
 
 	requireEdge(t, g, goMethod.ID, inherent.ID, graph.EdgeCalls, "self.run() must bind the local inherent run")
 	requireNoEdgeTo(t, g, goMethod.ID, foreign.ID, "trait impl for a foreign homonym must not satisfy self.run()")
+}
+
+// An integration-test crate (`tests/tests.rs` declaring `mod util;
+// mod feature;`) mounts its helper modules through the declared
+// module tree, with no src/ segment anywhere. A type imported as
+// `crate::util::Dir` inside feature.rs must resolve to util.rs.
+func TestRustOwnerIntegrationTestModule(t *testing.T) {
+	g, _, _ := extractRustFixture(t, map[string]string{
+		"tests/tests.rs":   "mod util;\nmod feature;\n",
+		"tests/util.rs":    "pub struct Dir;\nimpl Dir {\n    pub fn command(&self) -> u8 { 1 }\n}\n",
+		"tests/feature.rs": "use crate::util::Dir;\nfn dir_command(d: &Dir) { d.command(); }\n",
+	})
+	ResolveRustScopeCalls(g)
+
+	caller := requireRustNode(t, g, "dir_command", "tests/feature.rs", graph.KindFunction)
+	command := requireRustNode(t, g, "command", "tests/util.rs", graph.KindMethod)
+	requireEdge(t, g, caller.ID, command.ID, graph.EdgeCalls, "crate::util::Dir receiver must bind Dir::command in util.rs")
+}
+
+// When a save snapshot carries no KindPackage census, module
+// mounting must still be provable from the actual `mod` declarations
+// by exact name read, verified against the declaration's file.
+func TestRustDeclaredModuleExactReadFallback(t *testing.T) {
+	g, _, _ := extractRustFixture(t, map[string]string{
+		"tests/tests.rs":   "mod util;\nmod feature;\n",
+		"tests/util.rs":    "pub struct Dir;\nimpl Dir {\n    pub fn command(&self) -> u8 { 1 }\n}\n",
+		"tests/feature.rs": "use crate::util::Dir;\nfn dir_command(d: &Dir) { d.command(); }\n",
+	})
+	// An empty (but present) census forces the exact-read path.
+	idx := &rustScopeIndex{store: g, moduleParents: map[string]*graph.Node{}}
+
+	dirDecl := requireRustNode(t, g, "Dir", "tests/util.rs", graph.KindType)
+	root, module := idx.declaredModule(dirDecl)
+	require.Equal(t, "tests/tests.rs", root)
+	require.Equal(t, "util", module)
+
+	caller := requireRustNode(t, g, "dir_command", "tests/feature.rs", graph.KindFunction)
+	root, module = idx.declaredModule(caller)
+	require.Equal(t, "tests/tests.rs", root)
+	require.Equal(t, "feature", module)
 }
 
 func requireNoEdgeTo(t *testing.T, g graph.Store, from, to, message string) {

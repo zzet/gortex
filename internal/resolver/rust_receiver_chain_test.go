@@ -128,6 +128,7 @@ impl Core {
 // root in a second macro stays uncredited.
 func TestRustReceiverChain_MacroDirCommand(t *testing.T) {
 	g := rustReceiverChainGraph(t, map[string]string{
+		"tests/tests.rs": `mod util; mod feature;`,
 		"tests/util.rs": `pub struct Dir;
 impl Dir { pub fn command(&self) -> TestCommand { TestCommand } }
 pub struct TestCommand;
@@ -243,4 +244,41 @@ pub fn f(pats: &[Glob]) {
 }`,
 	})
 	assert.NotContains(t, callTargetsFromRust(g, "src/lib.rs::f"), "src/lib.rs::Glob.regex")
+}
+
+// A bare factory in a child inline module reaches the file-root factory
+// only through that module's own use (super::* or super::name). An
+// unimported sibling, or one importing a same-named extern factory,
+// must not be credited to the root factory's return type.
+func TestRustReceiverChain_FreeRootScopeGate(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"src/lib.rs": `pub struct ErrT;
+impl ErrT { pub fn valid_up_to(&self) -> usize { 3 } }
+pub fn pattern_from_bytes(p: &[u8]) -> Result<&str, ErrT> { todo!() }
+mod tests {
+    use super::*;
+    pub fn bytes_star() { let err = pattern_from_bytes(b"x").unwrap_err(); err.valid_up_to(); }
+}
+mod explicit {
+    use super::pattern_from_bytes;
+    pub fn bytes_explicit() { let err = pattern_from_bytes(b"x").unwrap_err(); err.valid_up_to(); }
+}
+mod sneaky {
+    pub fn bytes_sneaky() { let err = pattern_from_bytes(b"x").unwrap_err(); err.valid_up_to(); }
+}
+mod decoy {
+    use crate::decoy_factory::pattern_from_bytes;
+    pub fn bytes_decoy() { let err = pattern_from_bytes(b"x").unwrap_err(); err.valid_up_to(); }
+}`,
+		"src/decoy_factory.rs": `pub struct OtherErr;
+impl OtherErr { pub fn valid_up_to(&self) -> usize { 9 } }
+pub fn pattern_from_bytes(p: &[u8]) -> Result<&str, OtherErr> { todo!() }`,
+	})
+	for _, from := range []string{"src/lib.rs::bytes_star", "src/lib.rs::bytes_explicit"} {
+		require.Contains(t, callTargetsFromRust(g, from), "src/lib.rs::ErrT.valid_up_to", from)
+	}
+	for _, from := range []string{"src/lib.rs::bytes_sneaky", "src/lib.rs::bytes_decoy"} {
+		assert.NotContains(t, callTargetsFromRust(g, from), "src/lib.rs::ErrT.valid_up_to", from)
+		assert.NotContains(t, callTargetsFromRust(g, from), "src/decoy_factory.rs::OtherErr.valid_up_to", from)
+	}
 }
