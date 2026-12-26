@@ -27,12 +27,8 @@ import (
 //
 //  3. module-path. `crate::module::func()`, `super::func()`,
 //     `self::func()` and `module::func()` resolve to a free function
-//     named by the path's trailing segment. Gortex does not model the
-//     Rust module tree as graph nodes, so the binding matches the
-//     trailing segment against free functions in the caller's repo,
-//     refusing ambiguous names rather than guessing by directory.
-//     Resolved at ast_inferred — the module prefix is not verified
-//     against a real module node.
+//     reached through module declarations and explicit use bindings.
+//     A matching name elsewhere in the repository is not a fallback.
 //
 // Local-shadows-import precedence: before binding a module-path call to
 // a free function, the pass checks whether the caller has a parameter
@@ -52,10 +48,7 @@ import (
 // Ambiguity is resolved conservatively: when more than one candidate
 // matches, the pass skips the edge (zero false positives over breadth).
 //
-// Out of scope (left for the generic resolver, the cross-repo resolver,
-// or future work): cross-repo Rust calls, fully-qualified
-// `<T as Trait>::method` UFCS, and resolving a module path against a real
-// module-tree node (only the trailing free-function name is used today).
+// Cross-repository calls are handled separately by the cross-repo resolver.
 //
 // Returns the number of Rust module-import, supertrait, override, and call
 // edges this pass landed on concrete nodes.
@@ -282,6 +275,7 @@ type rustScopeIndex struct {
 	typeAliases *rustTypeAliasIndex
 	// Built lazily only for Arc trait-object calls.
 	arcImplTraits map[rustNameKey]bool
+	moduleCalls   rustModuleCalls
 	// freeFuncsByName: (repo, name) → free function nodes.
 	freeFuncsByName map[rustNameKey][]*graph.Node
 	// paramsByOwner: caller function/method ID → set of param names,
@@ -327,6 +321,7 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 		traitTargets:      traitTargets,
 		traitMethodsByID:  map[string][]*graph.Node{},
 		typeAliases:       typeAliases,
+		moduleCalls:       rustModuleCalls{g: g},
 		freeFuncsByName:   map[rustNameKey][]*graph.Node{},
 		paramsByOwner:     map[string]map[string]struct{}{},
 		fieldTypesByOwner: map[rustFieldKey]string{},
@@ -728,16 +723,10 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		return ""
 
 	default:
-		// Only self:: names the current module; a nearby definition
-		// is not evidence for another module's path.
-		if idx.callerShadows(e.From, last) {
+		if e.Meta["rust_macro"] == true || idx.callerShadows(e.From, last) {
 			return ""
 		}
-		localFile := ""
-		if qualifier == "self" {
-			localFile = caller.FilePath
-		}
-		if id := idx.uniqueFreeFunc(repo, last, localFile); id != "" {
+		if id := idx.uniqueFreeFunc(caller, segments); id != "" {
 			idx.set(graph.OriginASTInferred, 0.75, "module_path")
 			return id
 		}
@@ -983,22 +972,6 @@ func (idx *rustScopeIndex) uniqueGenericBoundTraitMethod(repo string, caller *gr
 		}
 	}
 	return hit
-}
-
-// uniqueFreeFunc requires a single free function, restricted to callerFile
-// when the path explicitly names the caller's own module.
-func (idx *rustScopeIndex) uniqueFreeFunc(repo, name, callerFile string) string {
-	var id string
-	for _, f := range idx.freeFuncsByName[rustNameKey{repo: repo, name: name}] {
-		if callerFile != "" && f.FilePath != callerFile {
-			continue
-		}
-		if id != "" {
-			return ""
-		}
-		id = f.ID
-	}
-	return id
 }
 
 // callerShadows reports whether the calling function/method declares a

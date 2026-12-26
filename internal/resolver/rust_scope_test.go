@@ -107,40 +107,166 @@ impl Other {
 	require.NotContains(t, targets, "lib.rs::Other.new")
 }
 
-// TestRustScope_ModulePath: `crate::util::helper()` resolves to the
-// helper free function. Gortex doesn't node-model the module tree, so
-// the trailing-segment binding rides at ast_inferred.
 func TestRustScope_ModulePath(t *testing.T) {
-	src := `
+	g := buildRustGraph(t, map[string]string{
+		"lib.rs": `
+mod util;
 fn helper() {}
-
 fn run() {
     crate::util::helper();
     super::helper();
     self::helper();
-}
-`
-	g := buildRustGraph(t, map[string]string{"lib.rs": src})
-
+}`,
+		"util.rs": `pub fn helper() {}`,
+	})
 	ResolveRustScopeCalls(g)
-
-	wantHelper := "lib.rs::helper"
-	require.NotNil(t, g.GetNode(wantHelper))
-
-	targets := callTargetsFromRust(g, "lib.rs::run")
-	count := 0
-	for _, tgt := range targets {
-		if tgt == wantHelper {
-			count++
+	require.ElementsMatch(t, []string{"util.rs::helper", "unresolved::helper", "lib.rs::helper"}, callTargetsFromRust(g, "lib.rs::run"))
+	for _, e := range g.GetOutEdges("lib.rs::run") {
+		if e.Kind == graph.EdgeCalls && !graph.IsUnresolvedTarget(e.To) {
+			require.Equal(t, graph.OriginASTInferred, e.Origin)
 		}
 	}
-	require.GreaterOrEqual(t, count, 1, "crate::util::helper() should resolve to helper, got %v", targets)
+}
 
-	// The module-path bindings should ride at ast_inferred.
-	for _, e := range g.GetOutEdges("lib.rs::run") {
-		if e.Kind == graph.EdgeCalls && e.To == wantHelper {
-			require.Equal(t, graph.OriginASTInferred, e.Origin, "module-path binding should be ast_inferred")
+func TestRustQualifiedFreeFunctionPaths(t *testing.T) {
+	const history = "shop/src/history.rs"
+	files := map[string]string{
+		"shop/src/lib.rs": `mod cases; mod history; pub(crate) mod pricing; mod other;`,
+		history: `
+use crate::{cases, pricing as rates};
+fn apply() {}
+fn replay() {
+    cases::purchase::apply();
+    cases::purchase::schedule();
+}
+fn compare() { rates::compare(); crate::other::compare(); }
+fn facade() { cases::settle(); }
+fn exported_module() { cases::catalog::compare(); }
+fn unknown() { missing::state(); }
+fn wrong_module() { rates::state(); }
+fn hidden() { cases::purchase::detail(); }
+fn private_path() { cases::storage::load(); }
+fn hidden_import() { cases::private_alias::compare(); }
+fn cycle() { cases::looped(); }`,
+		"shop/src/cases.rs": `
+pub(crate) mod purchase;
+mod reserve;
+mod storage;
+pub(crate) use self::storage::load as settle;
+pub(crate) use crate::pricing as catalog;
+use crate::pricing as private_alias;
+pub use crate::cases::looped;
+fn book() { reserve::fence(); }
+fn enclosing() { purchase::detail(); }`,
+		"shop/src/cases/purchase.rs": `
+pub(crate) fn apply() {}
+pub fn schedule() {}
+pub(super) fn detail() {}
+fn parent() { super::enclosing(); }
+fn sibling() { super::reserve::fence(); }`,
+		"shop/src/cases/reserve/mod.rs": `pub(in crate::cases) fn fence() {}`,
+		"shop/src/cases/storage.rs":     `pub(crate) fn load() {}`,
+		"shop/src/pricing.rs":           `pub(crate) fn compare() {}`,
+		"shop/src/other.rs":             "pub fn compare() {}\npub fn fence() {}\npub fn state() {}",
+		"other/src/cases/purchase.rs":   "pub fn apply() {}\npub fn schedule() {}",
+	}
+	for _, incremental := range []bool{false, true} {
+		g, _, _ := extractRustFixture(t, files)
+		if incremental {
+			New(g).ResolveFilesAndIncoming([]string{history, "shop/src/cases.rs"})
+		} else {
+			New(g).ResolveAll()
 		}
+		ResolveRustScopeCalls(g)
+		const cases = "shop/src/cases"
+		const purchase = cases + "/purchase.rs"
+		const fence = cases + "/reserve/mod.rs::fence"
+		require.ElementsMatch(t, []string{purchase + "::apply", purchase + "::schedule"}, callTargetsFromRust(g, history+"::replay"))
+		require.ElementsMatch(t, []string{"shop/src/pricing.rs::compare", "shop/src/other.rs::compare"}, callTargetsFromRust(g, history+"::compare"))
+		for caller, target := range map[string]string{
+			history + "::facade":          cases + "/storage.rs::load",
+			history + "::exported_module": "shop/src/pricing.rs::compare",
+			cases + ".rs::book":           fence,
+			cases + ".rs::enclosing":      purchase + "::detail",
+			purchase + "::parent":         cases + ".rs::enclosing",
+			purchase + "::sibling":        fence,
+		} {
+			require.Equal(t, []string{target}, callTargetsFromRust(g, caller), caller)
+		}
+		for _, name := range []string{"unknown", "wrong_module", "hidden", "private_path", "hidden_import", "cycle"} {
+			got := callTargetsFromRust(g, history+"::"+name)
+			require.Len(t, got, 1, name)
+			require.True(t, graph.IsUnresolvedTarget(got[0]), "%s unexpectedly called %s", name, got[0])
+		}
+		require.Zero(t, ResolveRustScopeCalls(g))
+	}
+}
+
+func TestRustQualifiedFreeFunctionInlineScope(t *testing.T) {
+	const file = "src/lib.rs"
+	g := buildRustGraph(t, map[string]string{file: `
+mod left {
+    pub fn state() {}
+}
+mod right {
+    pub fn state() {}
+}
+mod client {
+    use super::right as side;
+    fn inside() { side::state(); }
+}
+use crate::left as side;
+fn outside() { side::state(); }
+fn no_parent() { super::state(); }
+fn no_local() { self::state(); }`})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	for caller, want := range map[string]string{"inside": "right", "outside": "left"} {
+		got := callTargetsFromRust(g, file+"::"+caller)
+		require.Len(t, got, 1, caller)
+		n := g.GetNode(got[0])
+		require.NotNil(t, n, got[0])
+		require.Equal(t, "state", n.Name)
+		require.Equal(t, want, n.Meta["scope_mod"])
+	}
+	for _, caller := range []string{"no_parent", "no_local"} {
+		require.Equal(t, []string{"unresolved::state"}, callTargetsFromRust(g, file+"::"+caller))
+	}
+}
+
+func TestRustQualifiedFreeFunctionBoundaries(t *testing.T) {
+	const file = "crates/app/src/lib.rs"
+	g := buildRustGraph(t, map[string]string{
+		file: `
+mod local;
+mod mirror;
+mod duplicate;
+use crate::local as chosen;
+use crate::mirror as chosen;
+use shared_tools::api as remote;
+fn conflict() { chosen::run(); }
+fn unmounted() { crate::lost::run(); }
+fn duplicate_files() { duplicate::run(); }
+fn local_only() { crate::api::run(); }
+fn external() { remote::run(); }
+fn restricted() { remote::internal(); }
+fn block_function() { local::nested(); }
+fn from_glob() { mirror::start(); }`,
+		"crates/app/src/local.rs":         "pub fn run() {}\npub fn start() {}\nfn outer() { fn nested() {} }",
+		"crates/app/src/lost.rs":          `pub fn run() {}`,
+		"crates/app/src/mirror.rs":        `pub use crate::local::*;`,
+		"crates/app/src/duplicate.rs":     `pub fn run() {}`,
+		"crates/app/src/duplicate/mod.rs": `pub fn run() {}`,
+		"crates/shared-tools/src/lib.rs":  "pub mod api {\n    pub fn run() {}\n    pub(crate) fn internal() {}\n}",
+	})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	require.Equal(t, []string{"crates/shared-tools/src/lib.rs::run"}, callTargetsFromRust(g, file+"::external"))
+	require.Equal(t, []string{"crates/app/src/local.rs::start"}, callTargetsFromRust(g, file+"::from_glob"))
+	for _, caller := range []string{"conflict", "unmounted", "duplicate_files", "local_only", "restricted", "block_function"} {
+		got := callTargetsFromRust(g, file+"::"+caller)
+		require.Len(t, got, 1, caller)
+		require.True(t, graph.IsUnresolvedTarget(got[0]), "%s unexpectedly called %s", caller, got[0])
 	}
 }
 

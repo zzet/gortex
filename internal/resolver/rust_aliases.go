@@ -22,9 +22,10 @@ type rustExportAliasKey struct {
 }
 
 type rustAliasEntry struct {
-	source    string
-	file      string
-	ambiguous bool
+	source     string
+	file       string
+	visibility string
+	ambiguous  bool
 }
 
 type rustTypeAliasIndex struct {
@@ -116,9 +117,20 @@ func (idx *rustTypeAliasIndex) addImportPage(g graph.Store, page []*graph.Edge, 
 		if source != "" {
 			uses := parseRustUseBindings(source)
 			idx.uses[key] = append(idx.uses[key], uses...)
-			if edge.Meta["rust_use_non_root"] != true {
+			scope, _ := edge.Meta["scope_mod"].(string)
+			if edge.Meta["rust_use_non_root"] != true || scope != "" {
+				entry := rustAliasEntry{file: edge.From, visibility: rustModuleVisibility(edge.Meta)}
+				key = (rustCallModule{file: edge.From, scope: scope}).key(repo, "")
+				if strings.HasPrefix(source, "::") || rustAbsoluteUseGroupItem.MatchString(source) {
+					entry.ambiguous = true // an absolute path names the extern prelude
+				}
 				for _, binding := range uses {
-					addRustAlias(idx.rootUses, rustAliasKey{repo: repo, file: edge.From, name: binding.local}, rustAliasEntry{source: binding.source, file: edge.From})
+					key.name, entry.source = binding.local, binding.source
+					addRustAlias(idx.rootUses, key, entry)
+				}
+				if base, all := strings.CutSuffix(source, "::*"); all && edge.Meta["reexport"] == true {
+					key.name, entry.source = "*", base
+					addRustAlias(idx.rootUses, key, entry)
 				}
 			}
 		}
@@ -147,7 +159,7 @@ func addRustAlias[K comparable](aliases map[K]rustAliasEntry, key K, entry rustA
 		aliases[key] = entry
 		return
 	}
-	if current.ambiguous || entry.ambiguous || current.source != entry.source {
+	if current.ambiguous || entry.ambiguous || current.source != entry.source || current.visibility != entry.visibility {
 		current.ambiguous = true
 		aliases[key] = current
 	}
