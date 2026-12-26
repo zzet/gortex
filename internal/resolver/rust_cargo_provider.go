@@ -3,6 +3,7 @@ package resolver
 import (
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -54,37 +55,69 @@ func rustValueLibrary(pkg *graph.Node) string {
 	return path.Join(path.Dir(pkg.FilePath), lib)
 }
 
-// Test targets can see dev-dependencies; tests and binaries can also
-// import the package's own library. Neither applies to the library itself.
-type rustValueProviderKey struct {
-	pkg, name string
-	dev, own  bool
+// Only the nearest package is common to a directory. For example,
+// src/main.rs can import its own library but src/lib.rs cannot.
+type rustCargoProviders struct {
+	packages sync.Map // rustCargoDirectory -> func() *graph.Node
+	files    sync.Map // rustValueProviderKey -> func() string
 }
 
-func rustCargoScope(get func(string) *graph.Node, repo, file, name string) (*graph.Node, rustValueProviderKey) {
-	var pkg *graph.Node
-	for dir := path.Dir(file); ; dir = path.Dir(dir) {
-		pkg = get(path.Join(dir, "Cargo.toml::[package]"))
-		if pkg != nil {
-			break
-		}
-		if dir == repo || dir == path.Dir(dir) {
-			return nil, rustValueProviderKey{}
-		}
+type rustCargoDirectory struct {
+	repo, dir string
+}
+
+type rustValueProviderKey struct {
+	repo, pkg, name string
+	dev, own        bool
+}
+
+// Share the entire walk (including absent packages) between sibling files
+// and parallel workers. Each directory depends only on its strict parent.
+func (c *rustCargoProviders) packageFor(get func(string) *graph.Node, repo, dir string) *graph.Node {
+	key := rustCargoDirectory{repo, dir}
+	load, ok := c.packages.Load(key)
+	if !ok {
+		load, _ = c.packages.LoadOrStore(key, sync.OnceValue(func() *graph.Node {
+			pkg := get(path.Join(dir, "Cargo.toml::[package]"))
+			if pkg != nil {
+				if pkg.RepoPrefix != repo {
+					return nil
+				}
+				return pkg
+			}
+			if parent := path.Dir(dir); dir != repo && dir != parent {
+				return c.packageFor(get, repo, parent)
+			}
+			return nil
+		}))
 	}
-	if pkg.RepoPrefix != repo {
-		return nil, rustValueProviderKey{}
+	return load.(func() *graph.Node)()
+}
+
+// A scoped miss is authoritative: a dependency not listed by Cargo must
+// not be replaced by a guess based on a sibling directory's name.
+func (c *rustCargoProviders) lookup(get func(string) *graph.Node, repo, file, name string) (string, bool) {
+	pkg := c.packageFor(get, repo, path.Dir(file))
+	if pkg == nil {
+		return "", false
 	}
 	root := path.Dir(pkg.FilePath)
 	rel := strings.TrimPrefix(file, root+"/")
 	test := strings.HasPrefix(rel, "tests/") || strings.HasPrefix(rel, "examples/") || strings.HasPrefix(rel, "benches/")
 	if !test && !strings.HasPrefix(rel, "src/") && file != rustValueLibrary(pkg) {
-		return nil, rustValueProviderKey{}
+		return "", false
 	}
-	return pkg, rustValueProviderKey{
-		pkg: pkg.ID, name: name, dev: test,
+	scope := rustValueProviderKey{
+		repo: repo, pkg: pkg.ID, name: name, dev: test,
 		own: (test || rel == "src/main.rs" || strings.HasPrefix(rel, "src/bin/")) && pkg.Meta["cargo_library_name"] == name,
 	}
+	load, ok := c.files.Load(scope)
+	if !ok {
+		load, _ = c.files.LoadOrStore(scope, sync.OnceValue(func() string {
+			return rustValueProviderFile(get, pkg, scope)
+		}))
+	}
+	return load.(func() string)(), true
 }
 
 func rustValueProviderFile(get func(string) *graph.Node, pkg *graph.Node, scope rustValueProviderKey) string {

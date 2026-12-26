@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -32,7 +33,7 @@ type rustModuleCalls struct {
 	g         graph.Reader
 	children  map[rustAliasKey]rustCallChild
 	libraries rustLibraryNames
-	providers map[rustValueProviderKey]string
+	providers rustCargoProviders
 }
 
 func (idx *rustScopeIndex) uniqueFreeFunc(caller *graph.Node, segments []string) string {
@@ -45,7 +46,7 @@ func (idx *rustScopeIndex) uniqueFreeFunc(caller *graph.Node, segments []string)
 // lookup at the exporter, not at the caller or at the crate root.
 func (idx *rustScopeIndex) followRustFunction(repo string, from rustCallModule, parts []string, depth int) string {
 	leaf := parts[len(parts)-1]
-	at, external := idx.followRustModules(repo, from, parts[:len(parts)-1], leaf, depth)
+	at, external := idx.followRustModules(repo, from, parts[:len(parts)-1], leaf, depth, true)
 	if at.file == "" {
 		return ""
 	}
@@ -85,7 +86,7 @@ func (idx *rustScopeIndex) followRustFunction(repo string, from rustCallModule, 
 // A module alias is looked up where it was declared, but the suffix is
 // still accessed by the original caller. The boolean tracks library hops:
 // only public items are visible across a crate boundary.
-func (idx *rustScopeIndex) followRustModules(repo string, from rustCallModule, parts []string, leaf string, depth int) (rustCallModule, bool) {
+func (idx *rustScopeIndex) followRustModules(repo string, from rustCallModule, parts []string, leaf string, depth int, allowGlob bool) (rustCallModule, bool) {
 	if depth >= rustAliasDepthLimit {
 		return rustCallModule{}, false
 	}
@@ -117,9 +118,9 @@ func (idx *rustScopeIndex) followRustModules(repo string, from rustCallModule, p
 					return rustCallModule{}, false
 				}
 				var imported bool
-				at, imported = idx.followRustModules(repo, at, strings.Split(use.source, "::"), leaf, depth+1)
+				at, imported = idx.followRustModules(repo, at, strings.Split(use.source, "::"), leaf, depth+1, allowGlob)
 				external = external || imported
-			} else if child := idx.rustCallChild(repo, at, part, i == 0); child.decl != nil {
+			} else if child := idx.rustCallChild(repo, at, part, leaf, allowGlob && i == 0); child.decl != nil {
 				if !idx.moduleCalls.visible(repo, from, at, rustModuleVisibility(child.decl.Meta), external) {
 					return rustCallModule{}, false
 				}
@@ -138,13 +139,33 @@ func (idx *rustScopeIndex) followRustModules(repo string, from rustCallModule, p
 	return at, external
 }
 
-// A direct child or explicit binding shadows a parent glob. Only the
-// first segment can use the caller's unqualified imports.
-func (idx *rustScopeIndex) rustCallChild(repo string, at rustCallModule, part string, first bool) rustCallChild {
+// Only the first segment can use a parent glob. Explicit imports were
+// handled by the caller, and a declaration here shadows every glob.
+func (idx *rustScopeIndex) rustCallChild(repo string, at rustCallModule, part, leaf string, first bool) rustCallChild {
 	child := idx.moduleCalls.child(repo, at, part)
-	if first && child.decl == nil && at.scope != "" {
-		if glob, ok := idx.rustCallImport(repo, at, "*"); ok && !glob.ambiguous && glob.source == "super" {
-			return idx.moduleCalls.child(repo, idx.moduleCalls.parent(repo, at), part)
+	if !first || child.decl != nil || at.scope == "" || idx.typeAliases == nil {
+		return child
+	}
+	globs := idx.typeAliases.moduleGlobs[at.key(repo, "")]
+	if !slices.Contains(globs, "super") {
+		return child
+	}
+	child = idx.moduleCalls.child(repo, idx.moduleCalls.parent(repo, at), part)
+	if child.decl == nil {
+		return child
+	}
+	for _, prefix := range globs {
+		if prefix == "super" {
+			continue
+		}
+		// Check the imported module, not whether it has the same function.
+		// The glob's own path cannot recursively use this glob fallback.
+		parts := strings.Split(prefix+"::"+part, "::")
+		other, _ := idx.followRustModules(repo, at, parts, leaf, 0, false)
+		if other.file != "" && other != child.module {
+			// Keep the declaration to block a last-ditch library guess.
+			child.module = rustCallModule{}
+			break
 		}
 	}
 	return child
@@ -329,15 +350,7 @@ func (idx *rustScopeIndex) rustCallLibrary(repo, caller, name, leaf string) rust
 	c := &idx.moduleCalls
 	// Cargo renames and inherited paths take precedence over a guessed
 	// directory name. Cache misses as well as proven paths for this pass.
-	if pkg, key := rustCargoScope(c.g.GetNode, repo, caller, name); pkg != nil {
-		if c.providers == nil {
-			c.providers = make(map[rustValueProviderKey]string)
-		}
-		file, seen := c.providers[key]
-		if !seen {
-			file = rustValueProviderFile(c.g.GetNode, pkg, key)
-			c.providers[key] = file
-		}
+	if file, scoped := c.providers.lookup(c.g.GetNode, repo, caller, name); scoped {
 		return rustCallModule{file: file}
 	}
 	if c.libraries == nil {

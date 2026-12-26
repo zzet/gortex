@@ -13,10 +13,14 @@ import (
 type rustImportReadCounter struct {
 	graph.Store
 	pointReads int
+	readsByID  map[string]int
 }
 
 func (s *rustImportReadCounter) GetNode(id string) *graph.Node {
 	s.pointReads++
+	if s.readsByID != nil {
+		s.readsByID[id]++
+	}
 	return s.Store.GetNode(id)
 }
 

@@ -35,6 +35,8 @@ type rustTypeAliasIndex struct {
 	local      map[rustAliasKey]rustAliasEntry
 	exported   map[rustExportAliasKey]rustAliasEntry
 	foreign    map[rustAliasKey]bool // imported libraries, keyed by file and crate name
+
+	moduleGlobs map[rustAliasKey][]string
 }
 
 type rustUseBinding struct {
@@ -128,6 +130,9 @@ func (idx *rustTypeAliasIndex) addImportPage(g graph.Store, page []*graph.Edge, 
 					key.name, entry.source = binding.local, binding.source
 					addRustAlias(idx.rootUses, key, entry)
 				}
+				if scope != "" && strings.Contains(source, "*") {
+					idx.addModuleGlobs(key, source)
+				}
 				if base, all := strings.CutSuffix(source, "::*"); all && (edge.Meta["reexport"] == true || base == "super" && scope != "") {
 					key.name, entry.source = "*", base
 					addRustAlias(idx.rootUses, key, entry)
@@ -150,6 +155,22 @@ func (idx *rustTypeAliasIndex) addImportPage(g graph.Store, page []*graph.Edge, 
 				}
 			}
 		}
+	}
+}
+
+// Keep the sources separate: two globs compete only when both provide
+// the requested module, not merely because they occur in the same scope.
+func (idx *rustTypeAliasIndex) addModuleGlobs(key rustAliasKey, source string) {
+	key.name = ""
+	for _, binding := range expandRustUseTree("", source) {
+		base, all := strings.CutSuffix(binding.source, "::*")
+		if !all {
+			continue
+		}
+		if idx.moduleGlobs == nil {
+			idx.moduleGlobs = make(map[rustAliasKey][]string)
+		}
+		idx.moduleGlobs[key] = append(idx.moduleGlobs[key], base)
 	}
 }
 
@@ -349,7 +370,7 @@ func expandRustUseTree(prefix, tree string) []rustUseBinding {
 	}
 
 	leaf, alias := splitRustUseAlias(tree)
-	if leaf == "" || leaf == "*" {
+	if leaf == "" {
 		return nil
 	}
 	source := joinRustUsePath(prefix, leaf)

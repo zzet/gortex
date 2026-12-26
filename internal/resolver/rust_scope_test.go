@@ -245,6 +245,68 @@ mod other { fn missing() { util::run(); } }`,
 	}
 }
 
+func TestRustQualifiedFreeFunctionCompetingGlobs(t *testing.T) {
+	const root = "src/lib.rs"
+	const both = "use super::*; use crate::other::*;"
+	for _, tc := range []struct{ name, imports, want string }{
+		{"external helper", "use super::*; use proptest::prelude::*;", "src/util.rs::run"},
+		{"unrelated workspace glob", "use super::*; use crate::empty::*;", "src/util.rs::run"},
+		{"same module twice", "use super::*; use crate::*;", "src/util.rs::run"},
+		{"competing modules", both, "unresolved::run"},
+		{"grouped competitors", "use {crate::other::*, super::*};", "unresolved::run"},
+		{"named wins", both + " use crate::other::util;", "src/other.rs::run"},
+		{"local wins", both + " mod util { pub fn run() {} }", root + "::run"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := buildRustGraph(t, map[string]string{
+				root: `mod util;
+mod other;
+mod empty {}
+mod tests {
+    ` + tc.imports + `
+    fn invoke() { util::run(); }
+}`,
+				"src/util.rs":  `pub fn run() {}`,
+				"src/other.rs": `pub mod util { pub fn run() {} }`,
+			})
+			New(g).ResolveAll()
+			ResolveRustScopeCalls(g)
+			require.Equal(t, []string{tc.want}, callTargetsFromRust(g, root+"::invoke"))
+		})
+	}
+}
+
+func TestRustQualifiedFreeFunctionCargoEvidence(t *testing.T) {
+	const calls = `fn invoke() { kit::start(); kit::finish(); }`
+	const a, b = "app/src/deep/inner/a.rs", "app/src/deep/inner/b.rs"
+	const loose = "loose/src/deep/inner/c.rs"
+	g := &rustImportReadCounter{Store: buildRustGraph(t, map[string]string{
+		a: calls, b: calls, loose: calls,
+		"support/src/lib.rs": "pub fn start() {}\npub fn finish() {}",
+	}), readsByID: make(map[string]int)}
+	manifest := func(dir, src string) {
+		t.Helper()
+		r, err := languages.NewTOMLExtractor().Extract(dir+"/Cargo.toml", []byte(src))
+		require.NoError(t, err)
+		g.AddBatch(r.Nodes, r.Edges)
+	}
+	const deps = "\n[dependencies]\nkit={package='support',path='../support'}"
+	manifest("app", "[package]\nname='app'"+deps)
+	manifest("support", "[package]\nname='support'")
+	ResolveRustScopeCalls(g)
+	want := []string{"support/src/lib.rs::start", "support/src/lib.rs::finish"}
+	for _, file := range []string{a, b} {
+		require.ElementsMatch(t, want, callTargetsFromRust(g, file+"::invoke"))
+	}
+	require.ElementsMatch(t, []string{"unresolved::start", "unresolved::finish"}, callTargetsFromRust(g, loose+"::invoke"))
+	for _, dir := range []string{"app/src/deep/inner", "app/src", "app", "support", "loose/src/deep/inner", "loose"} {
+		require.Equal(t, 1, g.readsByID[dir+"/Cargo.toml::[package]"], dir)
+	}
+	manifest("loose", "[package]\nname='loose'"+deps)
+	ResolveRustScopeCalls(g)
+	require.ElementsMatch(t, want, callTargetsFromRust(g, loose+"::invoke"))
+}
+
 func TestRustQualifiedFreeFunctionInlineScope(t *testing.T) {
 	const file = "src/lib.rs"
 	g := buildRustGraph(t, map[string]string{file: `
