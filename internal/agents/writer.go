@@ -327,7 +327,7 @@ func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existe
 			}
 		}
 		if err := AtomicWriteFile(backupPath, backupData, backupPerm); err != nil {
-			return FileAction{}, fmt.Errorf("back up %s: %w", path, err)
+			return FileAction{}, fmt.Errorf("back up %s (original left unchanged): %w", path, err)
 		}
 	}
 	perm := defaultPerm
