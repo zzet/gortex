@@ -162,6 +162,7 @@ func TestDetectUnknownRepoReceiptReturnsCheckoutFileOnly(t *testing.T) {
 	require.Equal(t, "failed", blocked["graph_status"])
 	require.Equal(t, "UNKNOWN", blocked["risk"])
 	require.Contains(t, blocked["detail"], "receipt-unknown-other")
+	require.NotContains(t, blocked["detail"], "require_fresh")
 }
 
 // The zero-symbol arm answers risk NONE even while the only changed file has a

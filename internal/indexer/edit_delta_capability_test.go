@@ -57,6 +57,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"anonymous{ReindexEdgesTryApplied}":              "bounded-wait batch-drop receipt for persistent stores; DeltaWriter applies its reindexes locally and unconditionally through ReindexEdges",
 	"anonymous{ReindexUnresolvedEdgeTargetsApplied}": "batch-drop receipt for persistent stores implementing graph.UnresolvedEdgeTargetBatchReindexer; DeltaWriter omits that optional capability so callers fall back to ReindexEdges locally and unconditionally",
 	"anonymous{RefusedRebinds}":                      "count of rebind batches a persistent store dropped because its writer was contended; DeltaWriter applies its reindexes locally and unconditionally, so it drops none",
+	"anonymous{WithRebindWaitBudget}":                "handle of a persistent store with a limited wait for its contended writer; DeltaWriter applies its reindexes locally and waits for no writer",
 	"anonymous{AddBatchChecked}":                     "checked durable publication: DeltaWriter stages non-failing writes in its local work graph through AddBatch; its owner checks final layer publication, and forwarding this capability would bypass the delta",
 	"anonymous{WriteMark}":                           "process/store write telemetry, not a graph capability: the per-save indexer and resolver receive the underlying store handle's sampler explicitly; a MultiIndexer without this optional sampler falls back to process-wide counters",
 
@@ -143,6 +144,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.EdgesByKindsScanner":                            "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.ExistingNodeIDFinder":                           "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",
 	"graph.ExternalCallCandidates":                         "external-call synthesis candidate projection; absent, the synthesis scopes itself through Store reads",
+	"graph.ExternalTargetReader":                           "asserted by graph.ExternalImportTargets on the store at the bottom of the delta's stack, never on the delta: the layers share that store's texts, and the caller reads the edges of each target through the composed view",
 	"graph.FileIndexFailureLayerReader":                    "composition contract of an overlay layer, a composed view or a reader wrapper; asserted on those objects, never on the store the engine writes",
 	"graph.FileIndexFailureReader":                         "per-repository ledger read (index state, file metadata, mtimes, failures, receipts): absent, the engine treats nothing as recorded and takes its conservative path; a delta forces its explicit paths",
 	"graph.FileLanguageNodeSequencer":                      "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",

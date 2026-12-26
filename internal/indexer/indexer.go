@@ -711,6 +711,15 @@ type Indexer struct {
 	// surviving importers of a deleted file (deletion_importers.go). Set and
 	// cleared by reindexIncrementalFilesBatched, under the repository lane.
 	forcedReparse map[string]struct{}
+	// deletionImporters are those of them that the batch reads for no other reason,
+	// by graph path.
+	deletionImporters map[string]struct{}
+	// savedImporters are those that are saved in the batch, by graph path. What was
+	// open in them before stays open, as in any other saved file.
+	savedImporters map[string]struct{}
+	// addedFiles are the graph paths that a batch has read and that had no rows
+	// before, until importersOfAddedFiles takes them (added_importers.go).
+	addedFiles []string
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
@@ -1446,7 +1455,10 @@ func (idx *Indexer) RunDeferredPasses(ctx context.Context) {
 	if !idx.skipResolveInDeferred {
 		reporter.Report("resolving references", 0, 0)
 		idx.populateCppIncludeDirs(false)
-		idx.resolver.ResolveAll()
+		stats := idx.resolver.ResolveAll()
+		if stats != nil && stats.AttributionSkipped {
+			_ = idx.resolver.MergeCSharpPartialTypes()
+		}
 		idx.materializeDataflowParams()
 	}
 	dResolve = time.Since(tphase)
@@ -3215,16 +3227,19 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	sizeReceiptCtx := ctx
 	var fileFailed atomic.Bool
 	var successfulFiles sync.Map
+	recordFailure := func(path string, err error, isDir bool) {
+		fileFailed.Store(true)
+		successfulFiles.Delete(path)
+		idx.noteIndexFailure(path, err, isDir)
+	}
 	recordFileOutcome := func(path string, err error) {
 		if err != nil {
-			fileFailed.Store(true)
 			if idx.contentSource() == nil && idx.isIncrementalContractManifest(path) {
 				if _, ok := idx.effectiveLanguage(path, nil); !ok {
 					idx.captureColdManifest(&coldManifests, ctx, path, err)
 				}
 			}
-			successfulFiles.Delete(path)
-			idx.noteFileIndexFailure(path, err)
+			recordFailure(path, err, false)
 		} else {
 			successfulFiles.Store(path, struct{}{})
 		}
@@ -3403,7 +3418,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					if filepath.Clean(path) == absRoot {
 						rootWalkFailed = true
 					}
-					recordFileOutcome(path, err)
+					recordFailure(path, err, true)
 					walkFailures = append(walkFailures, IndexError{FilePath: path, Error: err.Error()})
 				}
 				return nil
@@ -3458,7 +3473,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	}
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			recordFileOutcome(absRoot, err)
+			recordFailure(absRoot, err, true)
 		}
 		return nil, err
 	}
@@ -5272,6 +5287,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		}
 		resolveStarted := time.Now()
 		resolveStats, resolveErr := idx.resolver.ResolveAllContext(ctx)
+		if resolveErr == nil && resolveStats != nil && resolveStats.AttributionSkipped {
+			resolveErr = idx.resolver.MergeCSharpPartialTypes()
+		}
 		switch {
 		case resolveErr != nil && ctx.Err() != nil:
 			return nil, resolveErr
@@ -5503,8 +5521,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			// impact seed here. The eager pass was retired because the
 			// breakeven was untenable on monorepo graphs (k8s:
 			// ~2000 s build to save ~10 ms per query, ~200 k-query
-			// breakeven). reach.Lookup now computes the BFS on first
-			// access per seed and caches the result. The
+			// breakeven). reach.Lookup now computes the BFS on demand
+			// for a seed with no stamped tiers and does not store the
+			// result. The
 			// InvalidateIndex call bumps the build counter so any
 			// stale stamps from a prior build (e.g. snapshot reload
 			// before a partial mutation) no longer shadow the live
@@ -6238,6 +6257,30 @@ func (idx *Indexer) indexFile(
 			}
 		}
 	}
+	var priorPartials []resolver.PriorCSharpPartial
+	if (resolve || deferredResolverCatchup) && !skipped && len(priorNodes) > 0 {
+		var partialIDs []string
+		ownerSet := make(map[string]struct{})
+		for _, n := range priorNodes {
+			if !csharpPartialNode(n) {
+				continue
+			}
+			partialIDs = append(partialIDs, n.ID)
+			if owner := resolver.PartialParentOwner(n); owner != "" && owner != n.ID && n.Meta["partial_out_edges"] != nil {
+				ownerSet[owner] = struct{}{}
+			}
+		}
+		if len(partialIDs) > 0 {
+			for owner := range ownerSet {
+				partialIDs = append(partialIDs, owner)
+			}
+			outMap := graph.OutEdgesForNodes(idx.graph, partialIDs)
+			priorPartials = resolver.CollectPriorCSharpPartials(priorNodes, outMap, outMap)
+			if markerBatch != nil && markerBatch.deferResolverCatchup && len(priorPartials) > 0 {
+				markerBatch.priorCSharpPartials = append(markerBatch.priorCSharpPartials, priorPartials...)
+			}
+		}
+	}
 	// Restub from the raw extraction. The later FTS deletion decision
 	// uses the final, prefixed nodes, including any coverage artifacts.
 	if err := prepareEviction(result); err != nil {
@@ -6287,12 +6330,15 @@ func (idx *Indexer) indexFile(
 	if len(legacyIDs) > 0 {
 		reuseIdx, priorUnresolved = nil, nil
 	}
-	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
-	if len(reuseIdx) > 0 {
-		addedNames := make(map[string]struct{})
-		collectAddedNames(addedNames, priorNodes, result.Nodes)
-		dropReuseOfAddedNames(reuseIdx, addedNames)
+	if reuseIdx == nil {
+		markerBatch.reopenFiles([]string{graphPath})
 	}
+	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
+	addedNames := make(map[string]struct{})
+	collectAddedNames(addedNames, priorNodes, result.Nodes)
+	dropReuseOfAddedNames(reuseIdx, addedNames)
+	priorUnresolved = pendingWithoutAddedNames(priorUnresolved, addedNames)
+	markerBatch.reopenAddedNames([]string{graphPath}, addedNames)
 	if reused := applyResolvedOutEdges(idx.graph, result.Edges, reuseIdx, newNodeIDs); reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
@@ -6384,6 +6430,7 @@ func (idx *Indexer) indexFile(
 		// incoming pass, so a small edit to a reference-heavy file no longer
 		// re-runs the candidate cascade on thousands of stdlib/external calls.
 		idx.resolver.SetIncrementalSkip(priorUnresolved)
+		idx.resolver.SetPriorCSharpPartials(priorPartials)
 		if priorDeclarations != nil {
 			idx.resolver.SetPriorDeclarations(map[string]resolver.DeclarationSurface{graphPath: priorDeclarations})
 		}
@@ -6393,6 +6440,10 @@ func (idx *Indexer) indexFile(
 		resolveDuration = time.Since(resolveStarted)
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
+		idx.resolver.SetPriorCSharpPartials(nil)
+		if resolveStats != nil && len(resolveStats.RebindPartialNames) > 0 {
+			markerBatch.recordResolveStats(idx.resolver.ResolveIncomingForNames(resolveStats.RebindPartialNames, []string{idx.repoPrefix}))
+		}
 		// A global-using edit changes every dependent file's visibility
 		// without touching the files themselves — nothing above re-resolves
 		// them.
@@ -6714,7 +6765,10 @@ func (idx *Indexer) ResolveAll() {
 
 func (idx *Indexer) resolveAll() error {
 	idx.populateCppIncludeDirs(true)
-	_, resolveErr := idx.resolver.ResolveAllContext(context.Background())
+	resolveStats, resolveErr := idx.resolver.ResolveAllContext(context.Background())
+	if resolveErr == nil && resolveStats != nil && resolveStats.AttributionSkipped {
+		resolveErr = idx.resolver.MergeCSharpPartialTypes()
+	}
 	if resolveErr != nil && !errors.Is(resolveErr, resolver.ErrReindexWriteRefused) {
 		return resolveErr
 	}
@@ -6892,13 +6946,14 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 	if len(nodes) == 0 {
 		return nil, nil, nil, nil
 	}
-	var survivingIDs map[string]struct{}
+	var survivingIDs idKinds
 	if result != nil {
 		freshNodes := extractionNodes(result)
-		survivingIDs = make(map[string]struct{}, len(freshNodes))
+		survivingIDs = make(idKinds, len(freshNodes))
 		for _, fn := range freshNodes {
 			if fn != nil && fn.ID != "" {
-				survivingIDs[idx.prefixPath(fn.ID)] = struct{}{}
+				id := idx.prefixPath(fn.ID)
+				survivingIDs[id] = append(survivingIDs[id], fn.Kind)
 			}
 		}
 	}
@@ -6937,6 +6992,8 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 	}
 	typeOwners := newGoTypeOwners(idx.graph, evicted, idx.prefixedGoTypes(extractionNodes(result)))
 	batch = append(batch, typeOwners.linksToAddedTypes()...)
+	rustMoves := resolver.NewRustMoves(idx.graph, result, resolver.RustRenames(map[string]*parser.ExtractionResult{graphPath: result}))
+	marks := resolver.NewTargetMarks(nodes, extractionNodes(result))
 	for _, n := range nodes {
 		if isSharedAnnotationNode(n) {
 			statedAt := ""
@@ -7053,6 +7110,14 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				// rebinds to the same target (idempotent re-parse); a deleted or
 				// moved target leaves the stub honestly unresolved.
 				graph.StashRestubProvenance(e)
+				if !survivingIDs.keeps(n) {
+					marks.Note(e, n)
+					rustMoves.Park(e, n)
+				} else if marks.Shifted(n) {
+					marks.Note(e, n)
+				} else {
+					graph.MarkRestub(e, "", n.FilePath) // it follows its target of today from now on
+				}
 				e.To = goModuleRestubTarget(e, edgeStub)
 				if e.To != edgeStub {
 					e.CrossRepo, e.ConfidenceLabel = false, ""
@@ -8403,7 +8468,7 @@ func (idx *Indexer) incrementalReindexPathsMode(
 				walkErr := idx.walkDisk(absRoot, absPath, func(path string, d os.DirEntry, err error) error {
 					if err != nil {
 						if !os.IsNotExist(err) && !idx.shouldExclude(path, absRoot, d != nil && d.IsDir()) {
-							idx.noteFileIndexFailure(path, err)
+							idx.noteIndexFailure(path, err, true)
 							discoveryFailed = append(discoveryFailed, path)
 						}
 						return nil

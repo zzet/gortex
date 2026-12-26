@@ -255,11 +255,17 @@ func (b *reparsePendingEnrichmentBatch) recordResolveStats(stats *resolver.Resol
 // hierarchy frontier. Carry the successfully applied resolver observations to
 // the same mutation's derived pass rather than widening every save.
 func (b *reparsePendingEnrichmentBatch) recordParentRebinds(stats *resolver.ResolveStats) {
-	if b == nil || stats == nil || len(stats.ReboundParentTypes) == 0 {
+	if b == nil || stats == nil {
 		return
 	}
-	b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.ReboundParentTypes...)
-	b.reboundCSharpParent = b.reboundCSharpParent || stats.ReboundCSharpParent
+	if len(stats.ReboundParentTypes) > 0 {
+		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.ReboundParentTypes...)
+		b.reboundCSharpParent = b.reboundCSharpParent || stats.ReboundCSharpParent
+	}
+	if len(stats.PartialTypeIDs) > 0 {
+		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.PartialTypeIDs...)
+		b.reboundCSharpParent = true
+	}
 }
 
 // A refused pass may never reach the outgoing parent-target comparison (even
@@ -355,7 +361,12 @@ type reparsePendingEnrichmentBatch struct {
 	reboundParentTypes  []string
 	reboundCSharpParent bool
 	priorParentBindings map[string]resolver.PriorParentBinding
-	resolution          resolutionCompletion
+	priorCSharpPartials []resolver.PriorCSharpPartial
+	// rebindPartialNames are canonical partial names whose incoming references
+	// must be rebound after a deferred catch-up. The deletion path reconciles
+	// immediately, but the name pass waits until the catch-up resolves.
+	rebindPartialNames []string
+	resolution         resolutionCompletion
 	// resolutionFenced records that this mutation already cleared the stored
 	// alias digest (resolution_inputs.go ensureResolutionFenced), so later
 	// binding writers of the same mutation need not fence again.
@@ -372,6 +383,9 @@ type reparsePendingEnrichmentBatch struct {
 	// to the deferred resolver catch-up (resolver_scope.go).
 	deferredPriorDeclarations map[string]resolver.DeclarationSurface
 	deferredPriorPending      []*graph.Edge
+	// deletedNames are the stub keys of what each deleted file declared
+	// (withDeletedNames).
+	deletedNames map[string]resolver.DeclarationSurface
 	// First structural observation is independent of declaration eligibility:
 	// a C# visibility change or an empty pending set must still mark the file.
 	deferredResolverFiles map[string]struct{}

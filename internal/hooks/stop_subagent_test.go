@@ -133,7 +133,8 @@ func TestStopBriefingNamesTheAgentThatEdited(t *testing.T) {
 	}
 }
 
-// While the graph lags, the briefing lists the changed files one by one.
+// While the graph lags, Stop stays silent (#2766), while the mutation briefing
+// (PostToolUse) lists the changed files one by one with their writer labels.
 func TestStopBriefingNamesTheAgentThatEditedWhileRelationsLag(t *testing.T) {
 	root := t.TempDir()
 	port := stopServer(t, root, `{"changed_files":["a.go","b.go","c.go"],"graph_freshness":"pending"}`)
@@ -143,15 +144,19 @@ func TestStopBriefingNamesTheAgentThatEditedWhileRelationsLag(t *testing.T) {
 		agentWrite{"", "Edit", filepath.Join(root, "c.go")},
 		agentWrite{"sub-1", "Edit", filepath.Join(root, "c.go")})
 
-	briefing := stopHook(t, port, "s", root)
+	if got := stopHook(t, port, "s", root); got != "" {
+		t.Errorf("Stop must stay silent while relations lag (#2766):\n%s", got)
+	}
+	briefing := buildMutationBriefing(port, sessionScope{SessionID: "s", CWD: root})
 	want := "- `a.go`\n- `b.go` (edited by a subagent)\n- `c.go` (edited by you and a subagent)\n"
 	if !strings.Contains(briefing, want) {
 		t.Errorf("briefing missing\n%sgot:\n%s", want, briefing)
 	}
 }
 
-// Answered before git listed the files (files_pending), the briefing lists the
-// session's own writes instead, and labels them the same way.
+// Answered before git listed the files (files_pending), Stop stays silent
+// (#2766), while the mutation briefing (PostToolUse) lists the session's own
+// writes instead and labels them the same way.
 func TestStopBriefingNamesTheAgentThatEditedWhileFilesPending(t *testing.T) {
 	root := t.TempDir()
 	port := stopServer(t, root, `{"changed_files":[],"changed_symbols":[],"complete":false,"graph_status":"pending","files_pending":true}`)
@@ -161,7 +166,10 @@ func TestStopBriefingNamesTheAgentThatEditedWhileFilesPending(t *testing.T) {
 		agentWrite{"", "Edit", filepath.Join(root, "c.go")},
 		agentWrite{"sub-1", "Edit", filepath.Join(root, "c.go")})
 
-	briefing := stopHook(t, port, "s", root)
+	if got := stopHook(t, port, "s", root); got != "" {
+		t.Errorf("Stop must stay silent while files_pending (#2766):\n%s", got)
+	}
+	briefing := buildMutationBriefing(port, sessionScope{SessionID: "s", CWD: root})
 	want := "- `a.go`\n- `b.go` (edited by a subagent)\n- `c.go` (edited by you and a subagent)\n"
 	if !strings.Contains(briefing, "before listing the changed files") || !strings.Contains(briefing, want) {
 		t.Errorf("briefing missing\n%sgot:\n%s", want, briefing)

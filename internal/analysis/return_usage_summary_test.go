@@ -94,6 +94,12 @@ func TestVerifyChanges_ReturnUsageSkipsSpeculative(t *testing.T) {
 			graph.MetaSpeculative: true,
 		},
 	})
+	// Federated Go edges can retain their origin but lose the Meta flag.
+	g.AddNode(&graph.Node{ID: "pkg/c.go::remote", Kind: graph.KindFunction, Language: "go"})
+	g.AddEdge(&graph.Edge{
+		From: "pkg/c.go::remote", To: targetID, Kind: graph.EdgeCalls,
+		FilePath: "pkg/c.go", Line: 31, Origin: graph.OriginSpeculative,
+	})
 	engine := query.NewEngine(g)
 
 	result := VerifyChanges(g, engine, []SignatureChange{

@@ -50,7 +50,7 @@ Checkout removal and primary changes are destructive administration. Preview pri
 | `pi`            | `.pi/settings.json` (`packages`) + `.pi/gortex.json` sidecar, or `~/.pi/agent/settings.json` + `~/.pi/agent/extensions/gortex.json`; `AGENTS.md` communities block only when `--skills` | both | https://github.com/gortexhq/pi#readme |
 | `vscode`        | `.vscode/mcp.json` (`servers` key, 1.102+), `.github/copilot-instructions.md` communities block | project    | https://code.visualstudio.com/docs/copilot/chat/mcp-servers         |
 | `windsurf`      | `~/.codeium/mcp_config.json`, `.windsurfrules` communities block                                | both       | https://docs.windsurf.com/plugins/cascade/mcp                       |
-| `zed`           | OS-specific `settings.json` (`context_servers`), `.rules` communities block                     | both       | https://zed.dev/docs/ai/mcp                                         |
+| `zed`           | `~/.config/zed/settings.json` (`context_servers`), `.rules` communities block                   | both       | https://zed.dev/docs/ai/mcp                                         |
 
 Mode legend: **project** writes inside the repo (`gortex init` only);
 **user** writes under `$HOME` (`gortex install` only); **both** means
@@ -693,16 +693,23 @@ use those names directly. MCP tool identifiers are not shell commands.
 The MCP config is written to a root `opencode.json` (or merged into an
 existing `opencode.json` / `opencode.jsonc`) — the files OpenCode
 actually reads. It does **not** read `.opencode/config.json`, which
-Gortex wrote historically. OpenCode's schema also differs from the
-canonical form: top-level `mcp.<name>` (not `mcpServers`), `command` is
-an array, env key is `environment`, plus a `$schema` pointer at
-`https://opencode.ai/config.json`.
+Gortex wrote historically. Project files always use `mcp.gortex` so
+teammates on OpenCode 1 and 2 can share them.
+
+In the user config, `gortex install` uses `mcp.gortex` on OpenCode 1.
+On OpenCode 2 it registers `mcp.servers.gortex` with `codemode: false`
+for direct calls, retaining custom commands, environment variables and
+disabled status when migrating an existing server. An `enabled` override
+without a server `type` stays in place. Global uninstall recognizes both
+layouts.
 
 ### openclaw
 
 Config lives at `~/.openclaw/openclaw.json`. OpenClaw advertises
 JSON5 but accepts strict JSON, which is what we emit. Servers go
-under `mcp.servers.<name>`.
+under `mcp.servers.<name>`. A file with JSON5 beyond comments and
+trailing commas, such as unquoted keys, is left as it is; setup then
+names the entry to add by hand.
 
 ### pi
 
@@ -739,9 +746,14 @@ If nothing else is left, the file is moved to a `.bak-<time>` backup.
 Zed calls its MCP registry `context_servers`, not `mcpServers`.
 Settings file is platform-specific:
 
-- macOS: `~/Library/Application Support/Zed/settings.json`
-- Linux: `~/.config/zed/settings.json`
+- macOS: `~/.config/zed/settings.json`
+- Linux: `$XDG_CONFIG_HOME/zed/settings.json` (defaulting to `~/.config/zed/settings.json`)
 - Windows: `%APPDATA%\Zed\settings.json`
+
+On macOS, an older Gortex release wrote to
+`~/Library/Application Support/Zed/settings.json`. Setup removes the
+`gortex` entry from that legacy file and deletes the file when nothing
+else is left in it.
 
 Each entry takes `source: "custom"` alongside the usual
 `command/args/env`.
@@ -751,6 +763,9 @@ Each entry takes `source: "custom"` alongside the usual
 - **Config file malformed**: If an adapter finds invalid JSON/TOML
   it writes a `.bak` sibling before replacing the file with the
   merged result. Check alongside the original.
+- **Comments are gone**: Setup writes plain JSON. If it merged into a
+  settings file with comments (Zed, VS Code, OpenClaw, Gemini CLI,
+  `.jsonc`), the original is next to it as `.bak-<time>`.
 - **Hook command points at `/tmp/…`**: `gortex init` heals stale
   ephemeral paths automatically on re-run.
 - **"Already configured" but tools missing**: re-run with

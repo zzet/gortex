@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/persistence"
 )
 
@@ -45,6 +47,9 @@ type notebookManager struct {
 	mu      sync.Mutex
 	sidecar *persistence.SidecarStore
 	repoKey string
+	// sidecarPath is where the store lives; kept so a failed open can be
+	// retried. Empty when the manager was built without a repo path.
+	sidecarPath string
 	// legacyDir is the historical <repoPath>/.gortex/notebook/ markdown
 	// directory, kept so the one-shot migration can find + rename old
 	// <id>.md files. Empty when uninitialised.
@@ -52,10 +57,15 @@ type notebookManager struct {
 	// ttl applies to LastUsed when set: entries unused for longer
 	// than ttl are pruned at save time. 0 disables pruning.
 	ttl time.Duration
-	// legacyImportErr is why the one-time import of the older file failed,
-	// nil when it succeeded or had nothing to do.
-	legacyImportErr error
+
+	openErr error
+	logger  *zap.Logger
 }
+
+// errNotebookUninitialised is the no-disk manager's error: the manager was
+// built without a repo path, so there is no store at all (distinct from a
+// store that exists but could not be opened).
+var errNotebookUninitialised = errors.New("notebook is not initialised")
 
 // newNotebookManager returns a manager whose sidecar DB lives at
 // <repoPath>/.gortex/sidecar.sqlite. Empty repoPath yields a no-disk
@@ -63,25 +73,59 @@ type notebookManager struct {
 // persistence and Save returns an honest "not initialised" error). Any
 // legacy <repoPath>/.gortex/notebook/<id>.md files are imported once,
 // then renamed to <id>.md.bak.
-func newNotebookManager(repoPath string) *notebookManager {
+func newNotebookManager(repoPath string, logger *zap.Logger) *notebookManager {
+	nm := &notebookManager{logger: logger}
 	if repoPath == "" {
-		return &notebookManager{}
+		return nm
 	}
 	gortexDir := filepath.Join(repoPath, ".gortex")
-	sidecar, err := persistence.OpenSidecar(persistence.DefaultSidecarPath(gortexDir))
-	if err != nil || sidecar == nil {
-		return &notebookManager{}
-	}
-	repoKey := persistence.RepoCacheKey(repoPath)
-	legacyDir := filepath.Join(gortexDir, "notebook")
-	importErr := sidecar.MigrateLegacyNotebook(repoKey, legacyDir, importLegacyNotebookMD)
-	return &notebookManager{
-		sidecar:   sidecar,
-		repoKey:   repoKey,
-		legacyDir: legacyDir,
-		ttl:       30 * 24 * time.Hour,
+	nm.sidecarPath = persistence.DefaultSidecarPath(gortexDir)
+	nm.repoKey = persistence.RepoCacheKey(repoPath)
+	nm.legacyDir = filepath.Join(gortexDir, "notebook")
+	nm.ttl = 30 * 24 * time.Hour
+	// The error is kept on nm.openErr so the first caller surfaces it.
+	_ = nm.openLocked()
+	return nm
+}
 
-		legacyImportErr: importErr,
+// openLocked makes sure the store is open, retrying an open that failed at
+// construction. OpenSidecar caches only successful opens, so a transient
+// failure — another process holding the file during the rollback→WAL
+// conversion, which is routine on Windows — otherwise leaves the manager
+// unwritable until the process restarts. Callers hold nm.mu (or are the
+// constructor, before the manager is shared).
+func (nm *notebookManager) openLocked() error {
+	if nm.sidecar != nil {
+		return nil
+	}
+	if nm.sidecarPath == "" {
+		if nm.openErr != nil {
+			return nm.openErr
+		}
+		return errNotebookUninitialised
+	}
+	sidecar, err := persistence.OpenSidecar(nm.sidecarPath)
+	if err != nil || sidecar == nil {
+		if err == nil {
+			err = fmt.Errorf("notebook sidecar unavailable at %s", nm.sidecarPath)
+		}
+		if nm.openErr == nil {
+			nm.warn("open notebook sidecar failed", zap.String("path", nm.sidecarPath), zap.Error(err))
+		}
+		nm.openErr = err
+		return err
+	}
+	nm.sidecar = sidecar
+	nm.openErr = nil
+	if err := sidecar.MigrateLegacyNotebook(nm.repoKey, nm.legacyDir, importLegacyNotebookMD); err != nil {
+		nm.warn(legacyImportFailedMsg, zap.Error(err))
+	}
+	return nil
+}
+
+func (nm *notebookManager) warn(msg string, fields ...zap.Field) {
+	if nm.logger != nil {
+		nm.logger.Warn(msg, fields...)
 	}
 }
 
@@ -145,8 +189,8 @@ func (nm *notebookManager) Save(entry notebookEntry) (notebookEntry, error) {
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
 
-	if nm.sidecar == nil {
-		return notebookEntry{}, errors.New("notebook is not initialised")
+	if err := nm.openLocked(); err != nil {
+		return notebookEntry{}, fmt.Errorf("notebook storage unavailable: %w", err)
 	}
 
 	if entry.ID == "" {
@@ -168,27 +212,42 @@ func (nm *notebookManager) Save(entry notebookEntry) (notebookEntry, error) {
 }
 
 // Get loads a single entry by id. Returns (entry, true) on hit,
-// (zero, false) when the entry is missing.
+// (zero, false) when the entry is missing or the store could not be read.
 func (nm *notebookManager) Get(id string) (notebookEntry, bool) {
+	entry, ok, _ := nm.GetChecked(id)
+	return entry, ok
+}
+
+// GetChecked is Get with a store read error kept separate from a miss.
+func (nm *notebookManager) GetChecked(id string) (notebookEntry, bool, error) {
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
-	if nm.sidecar == nil {
-		return notebookEntry{}, false
+	if err := nm.openLocked(); err != nil {
+		return notebookEntry{}, false, err
 	}
-	row, ok := nm.sidecar.GetNotebookRow(nm.repoKey, id)
+	row, ok, err := nm.sidecar.GetNotebookRowChecked(nm.repoKey, id)
+	if err != nil {
+		nm.warn("read notebook entry failed", zap.String("id", id), zap.Error(err))
+		return notebookEntry{}, false, err
+	}
 	if !ok {
-		return notebookEntry{}, false
+		return notebookEntry{}, false, nil
 	}
-	return rowToEntry(row), true
+	return rowToEntry(row), true, nil
 }
 
 // Delete removes an entry. Missing entries are not errors — callers
-// can use Delete unconditionally.
+// can use Delete unconditionally. A store that failed to open is, like every
+// other method here, reported rather than passed off as a successful delete.
 func (nm *notebookManager) Delete(id string) error {
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
-	if nm.sidecar == nil {
-		return nil
+	if err := nm.openLocked(); err != nil {
+		if errors.Is(err, errNotebookUninitialised) {
+			// No-disk manager: nothing was ever persisted, so nothing to delete.
+			return nil
+		}
+		return err
 	}
 	return nm.sidecar.DeleteNotebook(nm.repoKey, id)
 }
@@ -197,18 +256,26 @@ func (nm *notebookManager) Delete(id string) error {
 // typical notebook sizes (hundreds of entries); the cap at the call
 // site keeps responses bounded.
 func (nm *notebookManager) List() []notebookEntry {
+	out, _ := nm.ListChecked()
+	return out
+}
+
+// ListChecked is List with a store read error surfaced instead of being
+// reported as an empty notebook.
+func (nm *notebookManager) ListChecked() ([]notebookEntry, error) {
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
 	return nm.listLocked()
 }
 
-func (nm *notebookManager) listLocked() []notebookEntry {
-	if nm.sidecar == nil {
-		return nil
+func (nm *notebookManager) listLocked() ([]notebookEntry, error) {
+	if err := nm.openLocked(); err != nil {
+		return nil, err
 	}
 	rows, err := nm.sidecar.LoadNotebookRows(nm.repoKey)
 	if err != nil {
-		return nil
+		nm.warn("load notebook entries failed", zap.Error(err))
+		return nil, err
 	}
 	out := make([]notebookEntry, 0, len(rows))
 	for _, r := range rows {
@@ -217,18 +284,27 @@ func (nm *notebookManager) listLocked() []notebookEntry {
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Updated.After(out[j].Updated)
 	})
-	return out
+	return out, nil
 }
 
 // Find runs a case-insensitive substring scan over Title / Body /
 // Tags. Returns matches sorted by Updated DESC. Empty query returns
 // every entry (same as List).
 func (nm *notebookManager) Find(query string) []notebookEntry {
+	out, _ := nm.FindChecked(query)
+	return out
+}
+
+// FindChecked is Find with a store read error surfaced.
+func (nm *notebookManager) FindChecked(query string) ([]notebookEntry, error) {
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
-	all := nm.listLocked()
+	all, err := nm.listLocked()
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(query) == "" {
-		return all
+		return all, nil
 	}
 	q := strings.ToLower(query)
 	out := make([]notebookEntry, 0, len(all))
@@ -245,7 +321,7 @@ func (nm *notebookManager) Find(query string) []notebookEntry {
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // MarkUsed bumps UsedCount + LastUsed for the named entry and
@@ -255,10 +331,13 @@ func (nm *notebookManager) Find(query string) []notebookEntry {
 func (nm *notebookManager) MarkUsed(id string) (notebookEntry, error) {
 	nm.mu.Lock()
 	defer nm.mu.Unlock()
-	if nm.sidecar == nil {
-		return notebookEntry{}, fmt.Errorf("notebook is not initialised")
+	if err := nm.openLocked(); err != nil {
+		return notebookEntry{}, err
 	}
-	row, ok := nm.sidecar.GetNotebookRow(nm.repoKey, id)
+	row, ok, err := nm.sidecar.GetNotebookRowChecked(nm.repoKey, id)
+	if err != nil {
+		return notebookEntry{}, err
+	}
 	if !ok {
 		return notebookEntry{}, fmt.Errorf("notebook entry %q not found", id)
 	}
@@ -279,7 +358,9 @@ func (nm *notebookManager) pruneLocked() {
 		return
 	}
 	cutoff := time.Now().UTC().Add(-nm.ttl)
-	_ = nm.sidecar.NotebookPrune(nm.repoKey, cutoff)
+	if err := nm.sidecar.NotebookPrune(nm.repoKey, cutoff); err != nil {
+		nm.warn("prune notebook entries failed", zap.Error(err))
+	}
 }
 
 // newNotebookID returns a short random hex string suitable for an

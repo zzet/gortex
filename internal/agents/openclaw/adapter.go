@@ -13,14 +13,16 @@
 //
 // We emit plain JSON — OpenClaw's JSON5 parser accepts vanilla
 // JSON, and writing strict JSON sidesteps dependency on a JSON5
-// encoder. Users can hand-edit the file afterwards and JSON5
-// features (comments, trailing commas) won't be stripped because
-// we never read back; we always overwrite the gortex entry only.
+// encoder. A file with comments is merged and written back without
+// them, with the original as a backup. A file with other JSON5
+// features, such as unquoted keys, is left alone.
 //
 // Docs: https://docs.openclaw.ai/gateway/configuration-reference.md
 package openclaw
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -77,13 +79,29 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	internalutil.Logf(env.Stderr, "[gortex init] setting up OpenClaw integration...")
 
 	path := filepath.Join(env.Home, ".openclaw", "openclaw.json")
-	action, err := agents.MergeJSON(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
-		mcp, ok := root["mcp"].(map[string]any)
+	// MergeJSONC would replace a file it cannot read, and OpenClaw's own
+	// examples have unquoted keys, which are not JSONC.
+	if data, err := os.ReadFile(path); err == nil && len(bytes.TrimSpace(data)) > 0 {
+		var root map[string]any
+		if json.Unmarshal(agents.StripJSONComments(data), &root) != nil {
+			return res, fmt.Errorf(`%s cannot be read as JSON with comments and was left as it is; if gortex is not in it yet, add this under mcp.servers by hand: "gortex": {"command": "gortex", "args": ["mcp"]}`, path)
+		}
+	}
+	action, err := agents.MergeJSONC(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
+		rawMCP, mcpExists := root["mcp"]
+		mcp, ok := rawMCP.(map[string]any)
 		if !ok {
+			if mcpExists && rawMCP != nil {
+				return false, fmt.Errorf("mcp in %s is not a JSON object; the file was left unchanged", path)
+			}
 			mcp = make(map[string]any)
 		}
-		servers, ok := mcp["servers"].(map[string]any)
+		rawServers, serversExists := mcp["servers"]
+		servers, ok := rawServers.(map[string]any)
 		if !ok {
+			if serversExists && rawServers != nil {
+				return false, fmt.Errorf("mcp.servers in %s is not a JSON object; the file was left unchanged", path)
+			}
 			servers = make(map[string]any)
 		}
 		if _, exists := servers["gortex"]; exists && !opts.Force {

@@ -70,6 +70,9 @@ import (
 // Temporal const aliases resolve to convergence; Temporal aliases follow the
 // literal ambiguity rule. A Go field read or write whose only evidence is a
 // same-directory match among two or more same-named fields stays unresolved.
+// A layer build counts same-named Go fields in the same folder in the layer
+// below (excluding paths the layer changed or deleted), so a field read that a
+// new index leaves unresolved stays unresolved in the layer too.
 // Java string constants sharing a name with different values are dropped from
 // the Temporal const deref map, as Go constants are.
 // Working-tree layers withdraw a stdlib stub (and its emptied module) whose last
@@ -138,7 +141,20 @@ import (
 // to the definition, also through a chain of packages and a renamed re-export.
 // A Rust call `<X as Trait>::name()` binds to the method of the repository trait
 // or of X, never to a free function with the same name.
-const ResolutionSemanticsVersion = 34
+// A Go import of a package in another tracked repository binds by the module
+// path of that repository's go.mod, not by the names of its folders.
+// A Go use of a root package without a go.mod binds to the root folder of the
+// repository when its own imports show the module path, not to an external package.
+// A Go or C# call whose method is away for a while is not linked to the only other
+// method of the name, and a Rust call on a value never binds to a function.
+// A commit or working-tree layer no longer hides the outgoing links that other
+// files record at a builtin or at an external symbol of the type checker, so
+// stored layers that hide them must rebuild.
+// The import of a dotted Python module (`import a.b`, `from a.b import f`) binds
+// to the module's file in the repository, not to an external package.
+// The parts of a C# `partial` type each keep their own outgoing links, so a save
+// or a deletion of one part leaves the links of the others.
+const ResolutionSemanticsVersion = 37
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

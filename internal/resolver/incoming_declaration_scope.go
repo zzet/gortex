@@ -3,6 +3,7 @@ package resolver
 import (
 	"encoding/json"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -149,6 +150,11 @@ func DeclarationSurfaceOf(nodes []*graph.Node) DeclarationSurface {
 	return surface
 }
 
+// declares reports whether a declaration with this ID owns key.
+func (s DeclarationSurface) declares(key, id string) bool {
+	return slices.ContainsFunc(strings.Split(s[key], "\x1e"), func(digest string) bool { return strings.HasPrefix(digest, id+"\x1f") })
+}
+
 // declarationDigest renders every field of a declaration that candidate
 // selection can read. It is a comparison key, not a hash: equal strings mean
 // equal declarations, and the rendering is deterministic (encoding/json sorts
@@ -214,10 +220,12 @@ func (r *Resolver) InheritIncrementalEvidence(from *Resolver) {
 	if from == nil {
 		r.priorDeclarations, r.incrementalSkip, r.incrementalTerminals = nil, nil, nil
 		r.priorParentBindings = nil
+		r.priorCSharpPartials = nil
 		return
 	}
 	r.priorDeclarations, r.incrementalSkip, r.incrementalTerminals = from.priorDeclarations, from.incrementalSkip, from.incrementalTerminals
 	r.priorParentBindings = from.priorParentBindings
+	r.priorCSharpPartials = from.priorCSharpPartials
 	r.evidenceScopingOff = from.evidenceScopingOff
 }
 
@@ -251,7 +259,8 @@ func (c *incomingCarry) admits(key string, edge *graph.Edge) bool {
 // only when EVERY frontier file that declares it — before or after the edit —
 // has prior evidence and its declarations for that key are identical; one
 // file without evidence, or with a changed declaration, admits the key's
-// whole bucket.
+// whole bucket. So does a file with evidence outside the frontier: it is
+// deleted, and what it declared has gone.
 func (r *Resolver) incomingCarryFor(paths []string, nodesByFile map[string][]*graph.Node) *incomingCarry {
 	if len(r.priorDeclarations) == 0 || len(paths) == 0 || !r.EvidenceScoping() {
 		return nil
@@ -279,6 +288,19 @@ func (r *Resolver) incomingCarryFor(paths []string, nodesByFile map[string][]*gr
 		for key := range prior {
 			if _, still := current[key]; !still {
 				refused[key] = struct{}{}
+			}
+		}
+	}
+	if carry.evidenceFiles < len(r.priorDeclarations) {
+		read := make(map[string]struct{}, len(paths))
+		for _, path := range paths {
+			read[path] = struct{}{}
+		}
+		for path, prior := range r.priorDeclarations {
+			if _, ok := read[path]; !ok {
+				for key := range prior {
+					refused[key] = struct{}{}
+				}
 			}
 		}
 	}

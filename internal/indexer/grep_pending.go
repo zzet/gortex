@@ -4,34 +4,36 @@ import (
 	"context"
 	"regexp"
 
+	"github.com/zzet/gortex/internal/graphpath"
 	"github.com/zzet/gortex/internal/search/trigram"
 )
 
 // GrepTextPathsExcept leaves pending files to the caller's verified source
-// scan. Exclusion precedes the limit and preserves native-cache search for
-// unaffected files; it neither widens the page nor enumerates the filesystem.
+// scan. Neither those files nor out-of-scope files consume the result limit.
 func (idx *Indexer) GrepTextPathsExcept(ctx context.Context, query string, prefixes []string, excluded map[string]struct{}, limit int) []trigram.Match {
-	if len(excluded) == 0 {
-		return idx.GrepTextPaths(ctx, query, prefixes, limit)
-	}
 	if query == "" || ctx.Err() != nil {
 		return nil
 	}
-	if len(prefixes) == 0 {
-		if searcher := idx.warmTrigramSearcher(); searcher != nil {
-			return searcher.GrepPathsExcept(query, nil, excluded, limit)
-		}
+	filters := graphpath.CompileFilters(prefixes)
+	var searcher *trigram.Searcher
+	if len(filters) == 0 {
+		searcher = idx.warmTrigramSearcher()
+	} else if filters.Broad() {
+		// A basename or leading wildcard can select nearly every file. Use
+		// current postings if available, without promoting a scoped search.
+		searcher = idx.prepareTrigramSearcher(false)
 	}
-	paths := excludeGrepPaths(filterKnownPathsByPrefix(idx.knownFilePaths(), prefixes), excluded)
+	if searcher != nil {
+		return searcher.GrepPathsExcept(ctx, query, filters, excluded, limit)
+	}
+	// Narrow scopes read only selected files and see edits before reindexing.
+	paths := idx.selectedGrepPaths(filters, excluded)
 	matches, _ := trigram.GrepPathsBounded(ctx, idx.rootPath, paths, query, limit, 0)
 	return matches
 }
 
 // GrepRegexpPathsExcept excludes pending files before the regexp page limit.
 func (idx *Indexer) GrepRegexpPathsExcept(ctx context.Context, pattern string, prefixes []string, excluded map[string]struct{}, limit int) ([]trigram.Match, error) {
-	if len(excluded) == 0 {
-		return idx.GrepRegexpPaths(ctx, pattern, prefixes, limit)
-	}
 	if pattern == "" || ctx.Err() != nil {
 		return nil, nil
 	}
@@ -39,19 +41,26 @@ func (idx *Indexer) GrepRegexpPathsExcept(ctx context.Context, pattern string, p
 	if err != nil {
 		return nil, err
 	}
+	filters := graphpath.CompileFilters(prefixes)
 	if searcher := idx.warmTrigramSearcher(); searcher != nil {
-		return searcher.GrepRegexpPathsExcept(expression, extractRegexLiterals(pattern), prefixes, excluded, limit), nil
+		return searcher.GrepRegexpPathsExcept(ctx, expression, extractRegexLiterals(pattern), filters, excluded, limit), nil
 	}
-	paths := excludeGrepPaths(filterKnownPathsByPrefix(idx.knownFilePaths(), prefixes), excluded)
+	paths := idx.selectedGrepPaths(filters, excluded)
 	matches, _ := trigram.GrepRegexpPathsBounded(ctx, idx.rootPath, paths, expression, "", limit, 0)
 	return matches, nil
 }
 
-func excludeGrepPaths(paths []string, excluded map[string]struct{}) []string {
+// selectedGrepPaths filters the private, sorted snapshot in place, keeping
+// the same order and pre-limit exclusions as the trigram candidate scan.
+func (idx *Indexer) selectedGrepPaths(filters graphpath.Filters, excluded map[string]struct{}) []string {
+	paths := idx.knownFilePaths()
+	if len(filters) == 0 && len(excluded) == 0 {
+		return paths
+	}
 	kept := paths[:0]
-	for _, path := range paths {
-		if _, skip := excluded[path]; !skip {
-			kept = append(kept, path)
+	for _, rel := range paths {
+		if _, skip := excluded[rel]; !skip && filters.Match(rel) {
+			kept = append(kept, rel)
 		}
 	}
 	return kept

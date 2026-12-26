@@ -319,7 +319,11 @@ How an entry is read:
 - Gortex runs the command in the repository root with `--output <file>`
   appended to `args`, and sets `SCIP_OUTPUT` to the same path. A tool
   that ignores both and writes `index.scip` or `dump.scip` in the
-  repository root is picked up from there.
+  repository root is picked up from there. A fallback file that already
+  existed before the run is not taken as the run's output, but when the
+  tool rewrites it with a fresh index, that index is copied and the
+  file itself is left in place; one the tool leaves untouched is not
+  used.
 - A tool whose output flag has another name takes the path through the
   `{output}` placeholder: an argument containing `{output}` gets the
   path in its place, and `--output` is then not appended. scip-clang

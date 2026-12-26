@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -15,7 +16,7 @@ func (r *Resolver) inheritedMethod(e *graph.Edge, receiverType string, candidate
 		return nil
 	}
 	seen := map[string]bool{start.ID: true}
-	for level := []*graph.Node{start}; len(level) > 0; {
+	for level := r.partsOf(e, start); len(level) > 0; {
 		var parents []*graph.Node
 		var found *graph.Node
 		for _, child := range level {
@@ -23,9 +24,12 @@ func (r *Resolver) inheritedMethod(e *graph.Edge, receiverType string, candidate
 				if seen[parent.ID] {
 					continue
 				}
-				seen[parent.ID] = true
-				parents = append(parents, parent)
-				method := r.methodDeclaredBy(parent, candidates)
+				parts := r.partsOf(e, parent)
+				for _, part := range parts {
+					seen[part.ID] = true
+				}
+				parents = append(parents, parts...)
+				method := r.methodDeclaredBy(parts, candidates)
 				if method == nil {
 					continue
 				}
@@ -72,10 +76,10 @@ func (r *Resolver) parentTypes(e *graph.Edge, child *graph.Node) []*graph.Node {
 
 // typeNear returns the type called name that file refers to: the one in the same
 // file, else in the same directory, else in the repository. It returns nil when
-// the closest of these holds more than one.
+// the closest of these holds more than one. The parts of a C# partial type are one.
 func (r *Resolver) typeNear(e *graph.Edge, name, file string) *graph.Node {
 	var closest *graph.Node
-	best, count := 0, 0
+	best, unique := 0, false
 	for _, n := range r.cachedFindNodesByNameInRepoForEdge(name, r.callerRepoPrefix(e), e) {
 		if n.Kind != graph.KindType && n.Kind != graph.KindInterface {
 			continue
@@ -87,30 +91,50 @@ func (r *Resolver) typeNear(e *graph.Edge, name, file string) *graph.Node {
 			rank = 2
 		}
 		if rank > best {
-			closest, best, count = n, rank, 0
-		}
-		if rank == best {
-			count++
+			closest, best, unique = n, rank, true
+		} else if rank == best && !partsOfOneType(closest, n) {
+			unique = false
 		}
 	}
-	if count != 1 {
+	if !unique {
 		return nil
 	}
 	return closest
 }
 
-// methodDeclaredBy returns owner's method among candidates. A type's methods can
-// be spread over the files of its directory.
-func (r *Resolver) methodDeclaredBy(owner *graph.Node, candidates []*graph.Node) *graph.Node {
+// partsOf returns n and, for a C# partial type, its other parts. Each can be in a
+// file of its own, and only one of them needs to name the parents.
+func (r *Resolver) partsOf(e *graph.Edge, n *graph.Node) []*graph.Node {
+	parts := []*graph.Node{n}
+	if _, partial := csharpTypeKeyOf(n); partial {
+		for _, other := range r.cachedFindNodesByNameInRepoForEdge(n.Name, r.callerRepoPrefix(e), e) {
+			if other.ID != n.ID && partsOfOneType(n, other) {
+				parts = append(parts, other)
+			}
+		}
+	}
+	return parts
+}
+
+// partsOfOneType reports whether a and b are parts of the same C# partial type.
+func partsOfOneType(a, b *graph.Node) bool {
+	one, partial := csharpTypeKeyOf(a)
+	other, _ := csharpTypeKeyOf(b)
+	return partial && one == other
+}
+
+// methodDeclaredBy returns the method among candidates that a type with these
+// parts declares. A type's methods can be spread over the files of its directory.
+func (r *Resolver) methodDeclaredBy(parts, candidates []*graph.Node) *graph.Node {
 	var method *graph.Node
 	for _, c := range candidates {
-		if c.Kind != graph.KindMethod || nodeReceiverType(c) != owner.Name {
+		if c.Kind != graph.KindMethod || nodeReceiverType(c) != parts[0].Name {
 			continue
 		}
-		if c.FilePath == owner.FilePath {
+		if slices.ContainsFunc(parts, func(part *graph.Node) bool { return part.FilePath == c.FilePath }) {
 			return c
 		}
-		if method == nil && r.dirFor(c.FilePath) == r.dirFor(owner.FilePath) {
+		if method == nil && slices.ContainsFunc(parts, func(part *graph.Node) bool { return r.dirFor(part.FilePath) == r.dirFor(c.FilePath) }) {
 			method = c
 		}
 	}

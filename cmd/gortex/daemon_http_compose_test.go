@@ -25,7 +25,9 @@ func TestComposeDaemonHTTPHandler(t *testing.T) {
 	// /mcp (and any non-/v1 path) routes to the streamable surface.
 	t.Run("mcp routes to streamable", func(t *testing.T) {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp", nil))
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		req.Header.Set("Authorization", "Bearer secret")
+		h.ServeHTTP(rec, req)
 		if rec.Body.String() != "MCP" {
 			t.Fatalf("/mcp body = %q, want MCP", rec.Body.String())
 		}
@@ -77,5 +79,80 @@ func TestComposeDaemonHTTPHandler_NoCORS(t *testing.T) {
 	}
 	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("CORS header present with empty origin: %q", got)
+	}
+}
+
+func TestProtectedTCPRoutesRequireBearer(t *testing.T) {
+	for _, tc := range []struct {
+		name, path string
+		compose    func(http.Handler, func() string) http.Handler
+	}{
+		{"daemon MCP", "/mcp", func(inner http.Handler, token func() string) http.Handler {
+			return composeDaemonHTTPHandler(inner, inner, token, "")
+		}},
+		{"daemon REST", "/v1/health", func(inner http.Handler, token func() string) http.Handler {
+			return composeDaemonHTTPHandler(inner, inner, token, "")
+		}},
+		{"standalone REST", "/v1/health", func(inner http.Handler, token func() string) http.Handler {
+			return composeMCPServerHandler(inner, token(), "", nil)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, policy := range []struct {
+				name, token, authorization string
+				want                       int
+			}{
+				{"unconfigured", "", "", http.StatusUnauthorized},
+				{"unconfigured with header", "", "Bearer synthetic", http.StatusUnauthorized},
+				{"missing", "synthetic", "", http.StatusUnauthorized},
+				{"wrong", "synthetic", "Bearer different", http.StatusUnauthorized},
+				{"authenticated", "synthetic", "Bearer synthetic", http.StatusNoContent},
+			} {
+				t.Run(policy.name, func(t *testing.T) {
+					reached := false
+					inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						reached = true
+						w.WriteHeader(http.StatusNoContent)
+					})
+					h := tc.compose(inner, func() string { return policy.token })
+					req := newLoopbackRequest(http.MethodGet, tc.path, nil)
+					req.Header.Set("Authorization", policy.authorization)
+					rec := httptest.NewRecorder()
+					h.ServeHTTP(rec, req)
+					if rec.Code != policy.want || reached != (policy.want == http.StatusNoContent) {
+						t.Fatalf("status = %d, reached = %t, want status %d", rec.Code, reached, policy.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDaemonTCPAuthRotationPreservesLiveness(t *testing.T) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	token := "synthetic"
+	h := composeDaemonHTTPHandler(inner, inner, func() string { return token }, "")
+	for _, tc := range []struct {
+		method, path, token, authorization string
+		want                               int
+	}{
+		{http.MethodGet, "/healthz", "synthetic", "", http.StatusNoContent},
+		{http.MethodHead, "/healthz", "", "", http.StatusNoContent},
+		{http.MethodPost, "/healthz", "", "", http.StatusUnauthorized},
+		{http.MethodGet, "/healthz/extra", "", "", http.StatusUnauthorized},
+		{http.MethodGet, "/mcp", "", "Bearer synthetic", http.StatusUnauthorized},
+		{http.MethodGet, "/mcp", "rotated", "Bearer rotated", http.StatusNoContent},
+		{http.MethodGet, "/mcp", "rotated", "Bearer synthetic", http.StatusUnauthorized},
+	} {
+		token = tc.token
+		req := newLoopbackRequest(tc.method, tc.path, nil)
+		req.Header.Set("Authorization", tc.authorization)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s %s: status = %d, want %d", tc.method, tc.path, rec.Code, tc.want)
+		}
 	}
 }

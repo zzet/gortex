@@ -532,6 +532,7 @@ func (b *reparsePendingEnrichmentBatch) takeCarriedEvidence(from *reparsePending
 	}
 	b.deferredPriorDeclarations = from.deferredPriorDeclarations
 	b.deferredPriorPending = from.deferredPriorPending
+	b.deletedNames = from.deletedNames
 	b.deferredResolverFiles = from.deferredResolverFiles
 	b.deferredAffectedFiles = from.deferredAffectedFiles
 	b.npmConsumerFiles = from.npmConsumerFiles
@@ -540,6 +541,10 @@ func (b *reparsePendingEnrichmentBatch) takeCarriedEvidence(from *reparsePending
 	b.renamedRequireCallers = from.renamedRequireCallers
 	b.priorJSForwarders = from.priorJSForwarders
 	b.priorParentBindings = from.priorParentBindings
+	b.priorCSharpPartials = append(b.priorCSharpPartials, from.priorCSharpPartials...)
+	if len(from.rebindPartialNames) != 0 {
+		b.rebindPartialNames = appendUniqueSorted(b.rebindPartialNames, from.rebindPartialNames...)
+	}
 	b.reboundCSharpParent = b.reboundCSharpParent || from.reboundCSharpParent
 	if len(from.reboundParentTypes) != 0 {
 		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, from.reboundParentTypes...)
