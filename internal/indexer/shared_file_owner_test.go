@@ -16,11 +16,15 @@ import (
 
 const (
 	sharedOwnersFile = "CODEOWNERS"
-	sharedOwnerRules = "* @core dev@example.com\n"
+	sharedOwnerRules = "* @core dev@example.com\nOnly.py @solo\n"
 )
 
-func licensedJava(class string) string {
-	return "// SPDX-License-Identifier: MIT\npackage app;\n\nclass " + class + " {\n    void run() {\n    }\n}\n"
+func licensedJava(class string, moreMethods ...string) string {
+	out := "// SPDX-License-Identifier: MIT\npackage app;\n\nclass " + class + " {\n"
+	for _, method := range append([]string{"run"}, moreMethods...) {
+		out += "    void " + method + "() {\n    }\n"
+	}
+	return out + "}\n"
 }
 
 func licensedPython(function string) string {
@@ -58,9 +62,11 @@ func TestSharedOwnerAndLicenseSurviveSaves(t *testing.T) {
 					"First.java":     licensedJava("First"),
 					"Second.py":      licensedPython("second"),
 					"Third.java":     licensedJava("Third"),
+					"Only.py":        "def only():\n    pass\n",
 				})
-				// Three nodes (two owners, one license), three links per file.
-				require.GreaterOrEqual(t, len(r.ownersAndLicenses()), 3+3*3)
+				// Four nodes (three owners, one license), three links per
+				// licensed file and the one of Only.py.
+				require.GreaterOrEqual(t, len(r.ownersAndLicenses()), 4+3*3+1)
 				save := func(step, name, content string) {
 					t.Helper()
 					switch {
@@ -75,6 +81,7 @@ func TestSharedOwnerAndLicenseSurviveSaves(t *testing.T) {
 				}
 				save("first", "First.java", r.files["First.java"]+"// note\n")
 				save("first twice", "First.java", r.files["First.java"]+"// note\n")
+				save("function added", "First.java", licensedJava("First", "more"))
 				save("second", "Second.py", r.files["Second.py"]+"# note\n")
 				save("third", "Third.java", r.files["Third.java"]+"// note\n")
 				save("license dropped", "First.java", "package app;\n\nclass First {\n}\n")
@@ -95,6 +102,10 @@ func TestSharedOwnerAndLicenseSurviveSaves(t *testing.T) {
 				for _, n := range r.store.AllNodes() {
 					require.NotEqual(t, graph.KindLicense, n.Kind, n.ID)
 				}
+				require.NotNil(t, r.store.GetNode("repo/team::solo"))
+				save("last file of an owner deleted", "Only.py", "")
+				require.Nil(t, r.store.GetNode("repo/team::solo"))
+				require.NotNil(t, r.store.GetNode("repo/team::core"))
 			})
 		}
 	}
@@ -132,16 +143,19 @@ func TestSharedOwnerKeepsAuthoredLinksOfOtherFiles(t *testing.T) {
 func TestSharedOwnerAndLicenseSurviveWorktreeEdits(t *testing.T) {
 	f, _, l := mcpChainFixture(t, map[string]string{
 		"go.mod":         "module example.com/fixture\n\ngo 1.24\n",
-		sharedOwnersFile: "*.java @core\n",
+		sharedOwnersFile: "*.java @core\nOnly.java @solo\n",
 		"a/First.java":   licensedJava("First"),
 		"b/Second.java":  licensedJava("Second"),
 		"c/Third.java":   licensedJava("Third"),
+		"d/Only.java":    licensedJava("Only"),
 	}, false)
 	steps := []struct{ label, path, source string }{
 		{"first", "a/First.java", licensedJava("First") + "// note\n"},
+		{"function added", "a/First.java", licensedJava("First", "more")},
 		{"license dropped", "a/First.java", "class First {\n}\n"},
 		{"second", "b/Second.java", licensedJava("Second") + "// note\n"},
 		{"first deleted", "a/First.java", ""},
+		{"last file of an owner deleted", "d/Only.java", ""},
 	}
 	for _, step := range steps {
 		out := mcpEdit(t, l, f, func() {
@@ -153,13 +167,15 @@ func TestSharedOwnerAndLicenseSurviveWorktreeEdits(t *testing.T) {
 		})
 		require.NotNil(t, LastEditDeltaReport(), step.label)
 		view := chainMaterialize(t, f)
-		links := 0
+		links, solo := 0, false
 		for _, n := range view.Reader.AllNodes() {
 			if n.Kind == graph.KindTeam {
 				links += len(view.Reader.GetOutEdges(n.ID))
+				solo = solo || n.Name == "@solo"
 			}
 		}
 		require.Positive(t, links, step.label)
+		require.Equal(t, step.path != "d/Only.java", solo, step.label)
 		var changed []string
 		if step.source != "" {
 			changed = []string{step.path}

@@ -26,7 +26,7 @@ func isSharedNode(n *graph.Node) bool {
 	if n == nil {
 		return false
 	}
-	return n.Kind == graph.KindLicense || n.Kind == graph.KindTeam || isSharedAnnotationNode(n)
+	return n.Kind == graph.KindLicense || graph.IsCodeownersOwner(n) || isSharedAnnotationNode(n)
 }
 
 // sharedNodeLinks returns the links that can keep node. An owner points at its

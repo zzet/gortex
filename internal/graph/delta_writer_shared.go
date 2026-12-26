@@ -26,16 +26,21 @@ func sharedCopyNode(n *Node) bool {
 	if n == nil || n.FilePath == "" || deltaPathKey(n.ID) == n.FilePath {
 		return false
 	}
-	switch n.Kind {
-	case KindString, KindLicense:
+	if n.Kind == KindString || n.Kind == KindLicense || IsCodeownersOwner(n) {
 		return true
-	case KindTeam:
-		// A person only blame knows is no file's row.
-		_, owner := n.Meta["owner"].(string)
-		return owner
 	}
 	synthetic, _ := n.Meta["synthetic"].(bool)
 	return synthetic
+}
+
+// IsCodeownersOwner reports whether n is an owner that CODEOWNERS names. The
+// other team nodes are people only blame knows: no file states those.
+func IsCodeownersOwner(n *Node) bool {
+	if n == nil || n.Kind != KindTeam {
+		return false
+	}
+	_, owner := n.Meta["owner"].(string)
+	return owner
 }
 
 // keepBelowSharedCopies drops, from rows about to be written, every shared

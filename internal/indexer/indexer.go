@@ -6910,7 +6910,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 			continue
 		}
 		evicted[n.ID] = struct{}{}
-		if n.Kind == graph.KindTeam {
+		if graph.IsCodeownersOwner(n) {
 			ownerIDs = append(ownerIDs, n.ID)
 		}
 		if n.Kind == graph.KindFile || n.Kind == graph.KindLicense || (n.Name != "" && graph.IsReferenceableSymbol(n.Kind)) {
