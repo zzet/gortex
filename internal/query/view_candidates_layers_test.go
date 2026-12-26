@@ -226,17 +226,16 @@ func TestLayeredViewSearchMatchesAFreshIndex(t *testing.T) {
 	view := newLayeredViewEngine(t, base, layeredCommits)
 	fresh := newFreshEngine(t, layeredFinalTree(base, layeredCommits))
 
-	// The exact-name query stops at limits where the substring fill takes
-	// every match: below that, the composed reader fills from the layers
-	// before the base, which is a separate lane from the full-text merge and
-	// is left to a follow-up. The scores of both stores are bm25 over tables
+	// The exact-name query at small limits is filled by the substring lane,
+	// whose composed reader must take the same smallest IDs across layers as
+	// one index of the tree. The scores of both stores are bm25 over tables
 	// of different sizes, so equality also rests on this fixture's statistics
 	// agreeing on every comparison.
 	cases := []struct {
 		name, query string
 		limits      []int
 	}{
-		{"exact name", "Config", []int{5, 20}},
+		{"exact name", "Config", []int{1, 2, 3, 4, 5, 20}},
 		{"fuzzy name", "config loader", []int{3, 5, 20}},
 	}
 	for _, tc := range cases {

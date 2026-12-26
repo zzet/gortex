@@ -115,7 +115,7 @@ func TestOverlaidViewUsesBoundedNameAndEdgeLayerCapabilities(t *testing.T) {
 	if layer.nameCalls != 1 || layer.namedCalls != 0 {
 		t.Fatalf("name calls visitor=%d NamedNodes=%d", layer.nameCalls, layer.namedCalls)
 	}
-	if !reflect.DeepEqual(base.limits, []int{4, 8}) {
+	if !reflect.DeepEqual(base.limits, []int{6, 12}) {
 		t.Fatalf("limits=%v", base.limits)
 	}
 
