@@ -6202,7 +6202,7 @@ func (idx *Indexer) indexFile(
 		// (priorUnresolved). Together this makes a save re-resolve only the
 		// references it actually changed instead of the whole file.
 		reuseIdx, priorUnresolved, priorVis = captureIncrementalState(idx.graph, graphPath)
-		added = newAddedDeclarations(idx.graph, idx.repoPrefix)
+		added = newAddedDeclarations(idx.graph, idx.repoPrefix, idx.ownGoModules)
 		added.addFile(graphPath, priorNodes, result.Nodes, result.Edges)
 		added.dropReuse(reuseIdx)
 		// The declaration surface the incoming leg compares against: which

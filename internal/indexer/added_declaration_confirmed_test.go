@@ -50,6 +50,10 @@ func TestAddedDeclarationKeepsConfirmedCalls(t *testing.T) {
 		packageB  = "package b\n\ntype File struct{}\n\nfunc (*File) Close() error { return nil }\n"
 		importing = "package p\n\nimport \"example.com/p/b\"\n\ntype File struct{}\n\nfunc Use(w any) error {\n\treturn w.(*b.File).Close()\n}\n"
 		embedding = "package p\n\nimport \"example.com/p/b\"\n\ntype File struct{ b.File }\n\nfunc Use(w any) error {\n\treturn w.(*File).Close()\n}\n"
+		plainB    = "package b\n\ntype File struct{}\n"
+		besideB   = "package p\n\nimport (\n\t\"os\"\n\n\t\"example.com/p/b\"\n)\n\ntype logFile struct{ *os.File }\n\ntype late struct{ b.File }\n\nfunc Use(w any) error {\n\treturn w.(*logFile).Close()\n}\n"
+		usesLog   = "package p\n\nfunc Use(w any) error {\n\treturn w.(*logFile).Close()\n}\n"
+		declares  = "package p\n\nimport \"os\"\n\ntype File struct{}\n\ntype logFile struct{ *os.File }\n"
 		ownFile   = "\nfunc (*File) Close() error { return nil }\n"
 
 		file   = "8 repo/p.go::file.Close lsp_resolved"
@@ -105,6 +109,12 @@ func TestAddedDeclarationKeepsConfirmedCalls(t *testing.T) {
 			"10 repo/p.go::Outer.Close lsp_resolved", []string{"10 repo/p.go::Outer.Close lsp_resolved"}},
 		{"a type's that embeds one outside the repository", outside, outside + "\nfunc (logFile) Close() error { return nil }\n", nil,
 			osFile, []string{"8 repo/p.go::logFile.Close ast_inferred"}},
+		{"the same where the repository has a type of that name too", outside, outside + "\nfunc (logFile) Close() error { return nil }\n",
+			[]string{plainB, plainB}, osFile, []string{"8 repo/p.go::logFile.Close ast_inferred"}},
+		{"the same where another file declares both", usesLog, usesLog + "\nfunc (logFile) Close() error { return nil }\n",
+			[]string{declares, declares}, "4 ext::go:os::File.Close lsp_resolved", []string{"4 repo/p.go::logFile.Close ast_inferred"}},
+		{"a type's that embeds one of another package of the repository", besideB, besideB + "\nfunc (late) Close() error { return nil }\n",
+			[]string{plainB, plainB}, "14 ext::go:os::File.Close lsp_resolved", []string{"14 ext::go:os::File.Close lsp_resolved"}},
 		{"a type's that embeds none outside the repository", outside, outside + late, nil, osFile, []string{osFile}},
 		{"the one a guess stood for", guessed, guessed + "\nfunc (Mine) Close() {}\n", stays,
 			guess, []string{"7 repo/p.go::Mine.Close ast_resolved"}},
@@ -201,11 +211,103 @@ func TestAddedDeclarationKeepsConfirmedCallsOnlyInGo(t *testing.T) {
 		call := &graph.Edge{From: "repo/" + file + "::Child.run", To: target.ID, Kind: graph.EdgeCalls, FilePath: target.FilePath, Origin: graph.OriginLSPResolved}
 		recordReuseEdge(reuse, call, target, false)
 		require.Len(t, reuse, 1)
-		added := newAddedDeclarations(graph.New(), "repo")
+		added := newAddedDeclarations(graph.New(), "repo", noGoModules)
 		added.addFile("repo/other/"+file, nil, []*graph.Node{{ID: "start", Kind: graph.KindFunction, Name: "start"}}, nil)
 		added.dropReuse(reuse)
 		for _, bind := range reuse {
 			require.Equal(t, kept, bind != nil, file)
 		}
 	}
+}
+
+func noGoModules() map[string]string { return nil }
+
+// countingStore counts the reads that goEmbeddings makes. It hides the optional
+// interfaces of the store, so there are no others.
+type countingStore struct {
+	graph.Store
+	reads int
+	names []string
+}
+
+func (s *countingStore) FindNodesByNames(names []string) map[string][]*graph.Node {
+	s.reads++
+	s.names = append(s.names, names...)
+	return s.Store.FindNodesByNames(names)
+}
+
+func (s *countingStore) GetNodesByIDs(ids []string) map[string]*graph.Node {
+	s.reads++
+	return s.Store.GetNodesByIDs(ids)
+}
+
+func (s *countingStore) GetInEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
+	s.reads++
+	return s.Store.GetInEdgesByNodeIDs(ids)
+}
+
+func (s *countingStore) GetOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
+	s.reads++
+	return s.Store.GetOutEdgesByNodeIDs(ids)
+}
+
+// embeddingProject has the types Inner, Outer that embeds it, and Other.
+func embeddingProject() *countingStore {
+	store := graph.New()
+	for _, name := range []string{"Inner", "Outer", "Other"} {
+		store.AddNode(&graph.Node{ID: "repo/p.go::" + name, Kind: graph.KindType, Name: name, FilePath: "repo/p.go", Language: "go", RepoPrefix: "repo"})
+	}
+	store.AddEdge(&graph.Edge{From: "repo/p.go::Outer", To: "repo/p.go::Inner", Kind: graph.EdgeComposes, FilePath: "repo/p.go", Origin: graph.OriginLSPResolved})
+	return &countingStore{Store: store}
+}
+
+// keepsConfirmedClose reports whether a confirmed call to target.Close stays when
+// the save that added describes gives another type a Close.
+func keepsConfirmedClose(added *addedDeclarations, receiver string, target *graph.Node) bool {
+	key := reuseKey{from: "repo/use.go::Use", kind: graph.EdgeCalls, recv: receiver, name: "Close"}
+	reuse := map[reuseKey]*reuseVal{key: {to: target.ID, target: target, origin: graph.OriginLSPResolved, lines: 1}}
+	added.dropReuse(reuse)
+	return reuse[key] != nil
+}
+
+func addedClose(store graph.Store, owner string) *addedDeclarations {
+	added := newAddedDeclarations(store, "repo", noGoModules)
+	added.addFile("repo/new.go", nil, []*graph.Node{{ID: "new.go::" + owner + ".Close", Kind: graph.KindMethod, Name: "Close", Meta: map[string]any{"receiver": owner}}}, nil)
+	return added
+}
+
+// The receiver of a call is a name that the parser may have guessed. It counts
+// only if a type of that name has the member that the type check found.
+func TestAddedDeclarationWithGuessedReceiver(t *testing.T) {
+	inner := &graph.Node{ID: "repo/p.go::Inner.Close", Kind: graph.KindMethod, Name: "Close", FilePath: "repo/p.go", RepoPrefix: "repo", Meta: map[string]any{"receiver": "Inner"}}
+	for receiver, kept := range map[string]bool{
+		"Inner": true,  // Outer's Close is not one of Inner's
+		"Outer": false, // its own Close is closer now
+		"Other": false, // has no Inner.Close, so the call may be on an Outer
+		"":      false,
+	} {
+		require.Equal(t, kept, keepsConfirmedClose(addedClose(embeddingProject(), "Outer"), receiver, inner), "receiver %q", receiver)
+	}
+}
+
+// A save that adds a common name compares it with many confirmed targets. What
+// the store says about a type is read once.
+func TestAddedDeclarationReadsEmbeddingsOnce(t *testing.T) {
+	store := embeddingProject()
+	added := addedClose(store, "Outer")
+	for i, pkg := range []string{"os", "net", "io"} {
+		target := &graph.Node{ID: "ext::go:" + pkg + "::Closer.Close", Kind: graph.KindMethod, Name: "Close"}
+		require.True(t, keepsConfirmedClose(added, "", target))
+		if i == 0 {
+			require.Positive(t, store.reads)
+			store.reads = 0
+		}
+		require.Zero(t, store.reads, pkg)
+	}
+	for _, owner := range []string{"Inner", "Other"} {
+		target := &graph.Node{ID: "repo/p.go::" + owner + ".Close", Kind: graph.KindMethod, Name: "Close", FilePath: "repo/p.go", RepoPrefix: "repo", Meta: map[string]any{"receiver": owner}}
+		require.Equal(t, owner == "Other", keepsConfirmedClose(added, "", target))
+	}
+	slices.Sort(store.names)
+	require.Equal(t, []string{"Inner", "Other", "Outer"}, store.names)
 }
