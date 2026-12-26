@@ -83,6 +83,26 @@ func TestSearchTextRoutedViewSearchesTheCheckoutWorkingCopy(t *testing.T) {
 	}
 }
 
+// Before a dedicated base is published, an unchanged worktree file has no
+// graph node if the main checkout has lost it. An excluded file has none either.
+func TestSearchTextInWorktreeBeforeBasePublication(t *testing.T) {
+	stack := buildWorktreeSearchStack(t, "workspace: main-ws\nindex:\n  exclude: [gone.go]\n")
+	kept := filepath.Join(stack.primary, "keep.go")
+	require.NoError(t, os.Remove(kept))
+	stack.srv.multiIndexer.GetIndexer(refTestPrefix).EvictFile(kept)
+	stack.checkoutID = stack.awaitRoutedCheckout(t)
+
+	require.Nil(t, stack.store.GetNode("repo/keep.go"))
+	require.Nil(t, stack.store.GetNode("repo/gone.go"))
+	require.Empty(t, stack.search(t, stack.primary, "func "))
+	require.Equal(t, []string{"repo/keep.go"}, stack.search(t, stack.worktree, "func "))
+	res := stack.callFrom(t, stack.worktree, "search_text", map[string]any{
+		"repo": refTestPrefix, "query": "func (Keeper|Gone)", "regexp": true,
+	}, stack.srv.handleSearchText)
+	requireOnlyTextMatch(t, res, "repo/keep.go")
+	require.NotContains(t, viewResultText(t, res), `"symbol_id"`)
+}
+
 // TestSourceReadActivatesDormantWorktree: a worktree that only ever receives
 // source-lane reads must still be selected, or every identifier search keeps
 // scanning its files instead of reaching the routed graph.

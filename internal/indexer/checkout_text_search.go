@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/gitcmd"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/search/trigram"
@@ -179,6 +180,27 @@ func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTe
 		Served:    true,
 		LookEpoch: lookEpoch,
 	}, nil
+}
+
+// RecoveredTextOwner supplies scope, not a graph file, for a path recovered
+// from the lower tree before a dedicated base was published. Only the corpus
+// serving the caller's pinned route can vouch for it.
+func (l *CheckoutLifecycle) RecoveredTextOwner(route store_sqlite.CheckoutRoute, repo, rel string) *graph.Node {
+	c, _, _ := l.textCoordinatorState(route.CheckoutID)
+	if c == nil || c.repoPrefix != repo {
+		return nil
+	}
+	c.textMu.Lock()
+	defer c.textMu.Unlock()
+	state := &c.textState
+	if state.servingRoute != route || state.corpus.commit.lineage.BaseGenerationID != 0 || !state.corpus.has(rel) {
+		return nil
+	}
+	// recoverTextPaths retains git ls-tree's path order.
+	if _, found := slices.BinarySearch(state.corpus.commit.recovered, rel); !found {
+		return nil
+	}
+	return &graph.Node{RepoPrefix: repo, WorkspaceID: c.workspaceID, ProjectID: c.projectID}
 }
 
 // checkoutTextResumeWait bounds how long a text search waits for a checkout's
