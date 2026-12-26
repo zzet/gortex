@@ -420,8 +420,8 @@ func parseYarnHeaderNames(header string) []string {
 }
 
 // ParsePnpmLock walks a pnpm v6+ lockfile (real YAML, top-level
-// `packages` map keyed by `/<name>@<version>` paths). Each entry
-// resolves to one Spec with the canonical name+version.
+// `packages` map keyed by `/<name>@<version>` paths, without the
+// slash since v9). Each entry resolves to one Spec with the canonical name+version.
 func ParsePnpmLock(source []byte) []Spec {
 	if len(source) == 0 {
 		return nil
@@ -460,13 +460,15 @@ func ParsePnpmLock(source []byte) []Spec {
 		if !inPackages {
 			continue
 		}
-		// Per-pkg block headers look like `  /<name>@<version>:`
-		// at exactly two-space indent. Sub-keys are deeper.
-		if !strings.HasPrefix(raw, "  /") {
+		// Per-pkg block headers look like `  /<name>@<version>:` (v6) or
+		// `  <name>@<version>:` (v9, which quotes scoped names) at exactly
+		// two-space indent. Sub-keys are deeper.
+		if !strings.HasPrefix(raw, "  ") || strings.HasPrefix(raw, "   ") {
 			continue
 		}
-		key := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(raw), "/"), ":")
-		key = strings.TrimSuffix(key, "(") // strip peer-suffix start when present
+		key := strings.Trim(strings.TrimSuffix(trimmed, ":"), `'"`)
+		key = strings.TrimPrefix(key, "/")
+		key, _, _ = strings.Cut(key, "(") // peer suffix, `(react@18.2.0)`
 		// The version is the last `@` segment, accounting for
 		// scoped packages (which start with `@scope/`).
 		var atIdx int
@@ -484,7 +486,8 @@ func ParsePnpmLock(source []byte) []Spec {
 		if i := strings.Index(version, "_"); i >= 0 {
 			version = version[:i]
 		}
-		if name == "" || version == "" {
+		// A colon means a file, git or tarball source (`file:../lib`).
+		if name == "" || version == "" || strings.Contains(version, ":") {
 			continue
 		}
 		dedupKey := name + "@" + version
