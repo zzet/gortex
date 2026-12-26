@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -184,7 +185,12 @@ func (s *Server) handleWinnowSymbols(ctx context.Context, req mcp.CallToolReques
 		"results":   rows,
 		"total":     total,
 		"truncated": end < total,
-		"weights":   reportedWeights,
+	}
+	// The weights explain the contributions. A projection without those leaves
+	// them out, so that a small max_bytes still has room for rows.
+	if fields := parseFields(req.GetString("fields", "")); len(fields) == 0 ||
+		slices.Contains(fields, "contributions") || slices.Contains(fields, "weights") {
+		resp["weights"] = reportedWeights
 	}
 	if nextCursor != "" {
 		resp["next_cursor"] = nextCursor

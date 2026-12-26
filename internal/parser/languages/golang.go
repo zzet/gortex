@@ -1098,10 +1098,8 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			continue
 		}
 		importPath, isImport := imports[c.receiver]
-		if isImport && (paramNamesByFunc[callerID][c.receiver] || recvNameByID[callerID] == c.receiver) {
-			// A parameter or receiver hides a name that is only assumed for the import.
-			isImport = goNameBeforeMajorVersion(importPath) != c.receiver
-		}
+		// In a body, a parameter or receiver hides an import of the same name.
+		isImport = isImport && !paramNamesByFunc[callerID][c.receiver] && recvNameByID[callerID] != c.receiver
 		if isImport {
 			target = "unresolved::extern::" + importPath + "::" + c.method
 			edge := &graph.Edge{
@@ -2525,20 +2523,17 @@ func (e *GoExtractor) recordShortVarType(m parser.QueryResult, src []byte, tenv 
 	if valueCap == nil || valueCap.Node == nil {
 		return
 	}
-	// The query pairs every name with every value. In `a, b := NewA(), NewB()`
-	// only those at the same position belong together, and in `x, err := NewFoo()`
-	// only the first name gets the constructed value.
-	paired := namedPosition(m.Captures["svar.name"].Node) == namedPosition(valueCap.Node)
-	if !paired && valueCap.Node.Parent().NamedChildCount() > 1 {
+	// The query pairs every name with every value. Only those at the same
+	// position belong together: in `a, b := NewA(), NewB()` b is not an A, and
+	// in `x, err := NewFoo()` only x gets the constructed value.
+	if namedPosition(m.Captures["svar.name"].Node) != namedPosition(valueCap.Node) {
 		return
 	}
 	if inferred := inferTypeFromGoExpr(valueCap.Node, src); inferred != "" {
 		tenv[name] = inferred
 		delete(ctorByVar, name)
-		if paired {
-			if ctor := goConstructorName(valueCap.Node, src, imports); ctor != "" {
-				ctorByVar[name] = ctor
-			}
+		if ctor := goConstructorName(valueCap.Node, src, imports); ctor != "" {
+			ctorByVar[name] = ctor
 		}
 	}
 }

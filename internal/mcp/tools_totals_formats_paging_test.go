@@ -173,6 +173,25 @@ func TestWinnowSymbols_PipelineWeightsAndCompactNextCursor(t *testing.T) {
 	assert.Contains(t, compactText, "next_cursor=")
 }
 
+// TestWinnowSymbols_WeightsFollowContributions: the weights are reported with
+// the contributions they explain, not with a projection that leaves those out.
+func TestWinnowSymbols_WeightsFollowContributions(t *testing.T) {
+	srv := buildWinnowGraph(t)
+	for fields, want := range map[string]bool{"": true, "id,contributions": true, "id,weights": true, "id,name": false} {
+		req := mcplib.CallToolRequest{}
+		req.Params.Name = "winnow_symbols"
+		req.Params.Arguments = map[string]any{"kind": "function", "format": "json", "fields": fields}
+		res, err := srv.handleWinnowSymbols(context.Background(), req)
+		require.NoError(t, err)
+		require.False(t, res.IsError, "%+v", res.Content)
+		var out map[string]any
+		require.NoError(t, json.Unmarshal([]byte(res.Content[0].(mcplib.TextContent).Text), &out))
+		require.NotEmpty(t, out["results"])
+		_, got := out["weights"]
+		assert.Equal(t, want, got, "fields=%q", fields)
+	}
+}
+
 func TestChurnRate_TotalReflectsPreLimitCount(t *testing.T) {
 	s := seedChurnGraph(t)
 	out := callChurnHandler(t, s, map[string]any{"limit": 1})
