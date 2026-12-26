@@ -90,8 +90,7 @@ func (rows *rustCallRows) pathNames(path []string, from string, caller, target *
 	}
 	own, _ := rustFactoryModule(caller)
 	if own != crate {
-		library, _ := rows.libraries.lookup(rows.GetNode, graph.NodePlacement{RepoPrefix: target.RepoPrefix, FilePath: target.FilePath})
-		return rustNamesCrate(path[0], crate, library) && strings.Join(path[1:], "::") == module
+		return rustNamesCrate(path[0], crate, rows.libraries.member(rows.GetNode, target)) && strings.Join(path[1:], "::") == module
 	}
 	in := splitRustModulePath(from)
 	for ; len(path) > 0 && rustCrateKeyword(path[0]); path = path[1:] {
