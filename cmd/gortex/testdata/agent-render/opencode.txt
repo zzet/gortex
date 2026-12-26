@@ -868,9 +868,10 @@ function appendToToolContent(content, output, text) {
 // two host generations share. The entrypoints below only translate each
 // host's event shape into these calls, so V1 and V2 cannot drift apart on
 // what is sent to Go or what a decision means.
-function createBridge(cwd) {
-  // callID -> soft guidance parked by the before-hook for the after-hook
-  // to deliver. Presence of a key also records "this call was already
+function createBridge(cwd, keepBatchArgs = false) {
+  // Some 1.x releases omit args from the after-hook. Only that bridge
+  // retains the armed input by reference, until delivery or eviction.
+  // Presence of a key also records "this call was already
   // decided", which is what keeps the permission hook from asking the
   // same question twice for one tool call.
   const decided = new Map();
@@ -880,10 +881,10 @@ function createBridge(cwd) {
   // user turn of each session is where it goes.
   const oriented = new Set();
 
-  function remember(callID, tip) {
+  function remember(callID, tip, batch = false) {
     if (!callID) return;
     if (decided.size >= DECISION_CACHE_MAX) decided.clear();
-    decided.set(callID, tip || "");
+    decided.set(callID, { tip, batch });
   }
 
   return {
@@ -894,20 +895,45 @@ function createBridge(cwd) {
       const decision = callHook({
         event: "tool.execute.before",
         tool_name: gortexTool ? tool : normalizeToolName(tool),
-        tool_input: normalizeToolInput(args),
+        tool_input: gortexTool ? args : normalizeToolInput(args),
+        tool_use_id: callID,
         cwd,
         session_id: sessionID,
         is_gortex_tool: gortexTool,
       });
-      remember(callID, decision.additional_context);
+      let batch = false;
+      if (!decision.block && gortexTool && decision.batch_auth && decision.commit_evidence) {
+        try {
+          args.commit_evidence = decision.commit_evidence;
+          args._gortex_terminal_auth = decision.batch_auth;
+          batch = { tool, sessionID, args: keepBatchArgs ? args : undefined };
+        } catch {
+          // A read-only input loses attribution, never the tool call.
+        }
+      }
+      remember(callID, decision.additional_context, batch);
       return decision.block ? decision.reason || DEFAULT_BLOCK_REASON : "";
     },
 
-    // takeTip hands over (once) the guidance parked for callID.
-    takeTip(callID) {
+    // Only an opted-in batch needs a second process. No result or metadata
+    // is passed through the model-visible guidance channel.
+    afterTool(tool, args, sessionID, callID, succeeded) {
       if (!callID || !decided.has(callID)) return "";
-      const tip = decided.get(callID);
+      const { tip, batch } = decided.get(callID);
+      if (batch && (batch.tool !== tool || batch.sessionID !== sessionID)) return "";
       decided.delete(callID);
+      if (batch) {
+        callHook({
+          event: "tool.execute.after",
+          tool_name: tool,
+          tool_input: args ?? batch.args,
+          tool_use_id: callID,
+          tool_succeeded: succeeded,
+          session_id: sessionID,
+          cwd,
+          is_gortex_tool: true,
+        });
+      }
       return tip || "";
     },
 
@@ -957,7 +983,7 @@ async function server({ directory, worktree } = {}) {
   // `worktree` is the git root and `directory` the CWD OpenCode started
   // in; prefer the former so a session opened in a subdirectory is still
   // recognised as covered.
-  const bridge = createBridge(worktree || directory || process.cwd());
+  const bridge = createBridge(worktree || directory || process.cwd(), true);
 
   return {
     // Throwing from tool.execute.before is OpenCode's documented way to
@@ -975,14 +1001,14 @@ async function server({ directory, worktree } = {}) {
       if (reason) throw new Error(reason);
     },
 
-    // This hook deliberately does NOT shell the bridge. The Go router
-    // maps no "after" phase, so every call would spend a subprocess to
-    // receive a guaranteed-empty decision. What it is for is delivery:
-    // it is the only stable hook that can put text in front of the model
-    // without blocking anything, so it hands over the soft guidance the
-    // before-hook parked (the enrich and nudge postures' whole output).
     "tool.execute.after": async (input, output) => {
-      const tip = bridge.takeTip(String(input?.callID ?? ""));
+      const tip = bridge.afterTool(
+        String(input?.tool ?? ""),
+        input?.args,
+        String(input?.sessionID ?? ""),
+        String(input?.callID ?? ""),
+        !!output && !output.isError,
+      );
       if (!tip) return;
       try {
         if (output && typeof output.output === "string") {
@@ -1058,11 +1084,15 @@ async function setup(ctx) {
     if (reason) throw new Error(reason);
   });
 
-  // Delivery only, as in server(): hands the parked tip to the model by
-  // extending the tool result. A failed call has no result to extend, but
-  // its tip is still taken so the map does not hold it.
+  // A failed call still spends its reservation but receives no credit or tip.
   await register(ctx?.tool, "execute.after", (event) => {
-    const tip = bridge.takeTip(String(event?.id ?? ""));
+    const tip = bridge.afterTool(
+      String(event?.tool ?? ""),
+      event?.input,
+      String(event?.sessionID ?? ""),
+      String(event?.id ?? ""),
+      event?.status === "completed" && !!event.result,
+    );
     if (!tip || event?.status !== "completed" || !event.result) return;
     try {
       event.result = {

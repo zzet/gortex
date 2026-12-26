@@ -57,6 +57,9 @@ func TestDurableBatchReleasesWholeFrontierBeforePublicationWait(t *testing.T) {
 	select {
 	case admitted := <-watcher.announced:
 		require.ElementsMatch(t, paths, admitted)
+	case <-joined:
+		t.Fatalf("durable batch returned before publication: status=%q disk=%q graph=%q error=%q runErr=%v",
+			receipt.Status, receipt.DiskStatus, receipt.GraphStatus, receipt.Error, runErr)
 	case <-time.After(3 * time.Second):
 		t.Fatal("durable batch did not admit its complete file set")
 	}

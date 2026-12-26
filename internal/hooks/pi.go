@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/zzet/gortex/internal/localizationauth"
 )
 
 // pi.go carries the Gortex-owned *bridge* protocol: a neutral event envelope
@@ -42,6 +44,10 @@ type BridgeEvent struct {
 	// canonical Claude-Code vocabulary by the extension.
 	ToolName  string         `json:"tool_name,omitempty"`
 	ToolInput map[string]any `json:"tool_input,omitempty"`
+
+	// OpenCode echoes the same native ID on execute.before and execute.after.
+	ToolUseID     string `json:"tool_use_id,omitempty"`
+	ToolSucceeded bool   `json:"tool_succeeded,omitempty"`
 
 	// CWD is the host's working directory — drives cwd-coverage messaging
 	// and the file-indexed lookup inside enrich.
@@ -90,6 +96,9 @@ type BridgeDecision struct {
 	AdditionalContext string `json:"additional_context,omitempty"`
 	Orientation       string `json:"orientation,omitempty"`
 	DaemonState       string `json:"daemon_state,omitempty"`
+	// Private argument patch, never additional context or a permission grant.
+	BatchAuth      string `json:"batch_auth,omitempty"`
+	CommitEvidence string `json:"commit_evidence,omitempty"`
 }
 
 // PiEvent and PiDecision are the names the protocol shipped under before a
@@ -203,9 +212,21 @@ func bridgeToolCall(ev BridgeEvent, port int, mode Mode) (decision BridgeDecisio
 	// Credit the session with what the call writes, for the stop briefing.
 	// A refused call is never credited.
 	defer func() {
-		if !decision.Block {
-			recordSessionWriteTargets(bridgeWriteInput(ev))
+		if decision.Block {
+			return
 		}
+		input := bridgeWriteInput(ev)
+		if ev.IsGortexTool && ev.Event == "tool.execute.before" && isBatchTool(input.ToolName, input.ToolInput) {
+			if ev.RecordOnly {
+				// Like an older plugin, a record-only event cannot pair a reply.
+				input.ToolUseID = ""
+			}
+			updated := prepareHookBatch("opencode", input)
+			decision.BatchAuth, _ = updated[localizationauth.ArgumentKey].(string)
+			decision.CommitEvidence, _ = updated["commit_evidence"].(string)
+			return
+		}
+		recordSessionWriteTargets(input)
 	}()
 	if ev.RecordOnly {
 		return BridgeDecision{}
@@ -280,7 +301,7 @@ func bridgeToolCall(ev BridgeEvent, port int, mode Mode) (decision BridgeDecisio
 // reads Claude's: a Gortex tool under its MCP name, and a host path anchored
 // at the host's cwd, since a relative one would be read as repo-relative.
 func bridgeWriteInput(ev BridgeEvent) HookInput {
-	input := HookInput{ToolName: ev.ToolName, ToolInput: ev.ToolInput, CWD: ev.CWD, SessionID: ev.SessionID}
+	input := HookInput{ToolName: ev.ToolName, ToolInput: ev.ToolInput, ToolUseID: ev.ToolUseID, CWD: ev.CWD, SessionID: ev.SessionID}
 	if ev.IsGortexTool {
 		if !isGortexMCPToolName(ev.ToolName) {
 			input.ToolName = gortexMCPToolPrefix + ev.ToolName
