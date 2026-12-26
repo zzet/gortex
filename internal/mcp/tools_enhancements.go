@@ -203,7 +203,7 @@ func (s *Server) registerEnhancementTools() {
 	// diff_context
 	s.addTool(
 		mcp.NewTool("diff_context",
-			mcp.WithDescription("Returns graph-enriched context for symbols affected by a git diff: source, callers, callees, community, processes, and per-file risk. Implementation pages come first; generated_summary counts generated files and symbols, with details on subsequent pages via next_cursor."),
+			mcp.WithDescription("Git diff symbol context; for exact lines use review_patch (compact: review.patch). Source, callers, callees, community, processes and file risk. Implementation first; generated_summary counts generated files and symbols. Follow next_cursor for details."),
 			mcp.WithString("scope", mcp.Description("unstaged, staged, all, or compare. Defaults to compare with base_ref, otherwise unstaged.")),
 			mcp.WithString("base_ref", mcp.Description("Git ref for base_ref...HEAD (default: main). Omit scope or set it to compare.")),
 			mcp.WithString("cursor", mcp.Description("Opaque pagination cursor from a previous `next_cursor` to fetch the next page.")),
@@ -472,12 +472,7 @@ func (s *Server) handlePrefetchContext(ctx context.Context, req mcp.CallToolRequ
 	}
 
 	// Gather recent symbols from parameter or session state.
-	var recentIDs []string
-	if recentStr != "" {
-		for id := range strings.SplitSeq(recentStr, ",") {
-			recentIDs = append(recentIDs, strings.TrimSpace(id))
-		}
-	}
+	recentIDs := splitSymbolIDField(recentStr)
 	if len(recentIDs) == 0 {
 		sess := s.sessionFor(ctx)
 		sess.mu.Lock()
@@ -5965,9 +5960,9 @@ func (s *Server) handleRecordFeedback(ctx context.Context, req mcp.CallToolReque
 		return mcp.NewToolResultError("task is required"), nil
 	}
 
-	useful := splitCSV(req.GetString("useful", ""))
-	notNeeded := splitCSV(req.GetString("not_needed", ""))
-	missing := splitCSV(req.GetString("missing", ""))
+	useful := splitSymbolIDField(req.GetString("useful", ""))
+	notNeeded := splitSymbolIDField(req.GetString("not_needed", ""))
+	missing := splitSymbolIDField(req.GetString("missing", ""))
 
 	if len(useful) == 0 && len(notNeeded) == 0 && len(missing) == 0 {
 		return mcp.NewToolResultError("at least one of useful, not_needed, or missing must be provided"), nil

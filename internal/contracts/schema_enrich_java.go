@@ -214,6 +214,12 @@ var springStatusConstants = map[string]int{
 // because the body may carry it.
 var jaxrsParamAnnRe = regexp.MustCompile(`@[A-Za-z][\w.]*(?:\([^)]*\))?`)
 
+// jaxrsBoundParamRe matches the annotations that fill a parameter from the
+// path, query, headers, form or context, so that it is not the request body.
+var jaxrsBoundParamRe = regexp.MustCompile(
+	`@(?:[a-z]\w*\.)*(?:(?:Path|Query|Header|Cookie|Form|Matrix|Bean|FormData)Param|Rest(?:Path|Query|Header|Cookie|Form|Matrix)|Context|Suspended)\b`,
+)
+
 // methodDeclRe finds a Java/Kotlin method declaration: access
 // modifier (optional), return type, name, and opening `(` of its
 // parameter list. We use the end of this match as the anchor for
@@ -223,7 +229,8 @@ var methodDeclRe = regexp.MustCompile(`(?m)(?:^|\s)(?:public|private|protected|f
 
 // parseJavaParamList splits the argument list of the first method
 // declaration found in src into cleaned-up param strings (annotations
-// stripped, optional `final` dropped). The result is a list of
+// stripped, optional `final` dropped). Parameters bound to the path, query,
+// headers and so on (jaxrsBoundParamRe) are left out. The result is a list of
 // `"Type name"` strings ready to feed into typed-param heuristics.
 func parseJavaParamList(src string) []string {
 	loc := methodDeclRe.FindStringIndex(src)
@@ -281,9 +288,13 @@ func parseJavaParamList(src string) []string {
 		parts = append(parts, last)
 	}
 
-	// Strip annotations and `final`.
+	// Drop the parameters that are not the body, then strip annotations
+	// and `final`.
 	out := make([]string, 0, len(parts))
 	for _, p := range parts {
+		if jaxrsBoundParamRe.MatchString(p) {
+			continue
+		}
 		p = jaxrsParamAnnRe.ReplaceAllString(p, "")
 		p = strings.TrimSpace(p)
 		p = strings.TrimPrefix(p, "final ")

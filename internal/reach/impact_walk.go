@@ -62,23 +62,37 @@ func WalkImpactLive(ctx context.Context, r graph.Reader, seeds []string, candida
 // A cut first frontier cannot be expanded. Keep one direct caller per
 // represented seed before filling the remaining display slots by ID, or
 // the normal tier cap can undo the scan reservation for a quieter seed.
+//
+// A caller reaches every seed it has an edge to, not only the seed of the
+// edge that stands for it: outranks may have promoted a stronger edge to a
+// busier seed over a name-only edge to a quieter one. Strong links
+// represent their seed first; a name-only link still represents a seed no
+// stronger caller was kept for, since depth 1 lists such rows.
 func sampleDirectCallers(tier []Entry, candidates map[string]impactCandidate) []Entry {
 	slices.SortFunc(tier, func(a, b Entry) int { return strings.Compare(a.ID, b.ID) })
 	seen := make(map[string]bool)
 	var representatives [MaxImpactEntriesPerTier]int
 	n := 0
-	for i, entry := range tier {
-		edge := candidates[entry.ID].first
-		if edge == nil || seen[edge.To] {
-			continue
-		}
-		seen[edge.To] = true
-		representatives[n] = i
-		n++
-		if n == MaxImpactEntriesPerTier {
-			break
+outer:
+	for pass := range 2 {
+		for i, entry := range tier {
+			for _, target := range representedTargets(candidates[entry.ID], entry, pass == 0) {
+				if seen[target] {
+					continue
+				}
+				seen[target] = true
+				if slices.Contains(representatives[:n], i) {
+					continue
+				}
+				representatives[n] = i
+				n++
+				if n == MaxImpactEntriesPerTier {
+					break outer
+				}
+			}
 		}
 	}
+	slices.Sort(representatives[:n])
 	// Compact in order. Swapping a late representative into the prefix
 	// would evict a low-ID caller instead of the last available one.
 	out := tier[:0]
@@ -97,11 +111,32 @@ func sampleDirectCallers(tier []Entry, candidates map[string]impactCandidate) []
 	return out
 }
 
-// A source keeps its first eligible edge. Only files can be promoted by a
-// later call; only parameters can supply an indirect signature dependency.
+// A source keeps its first eligible edge, but a mere name match gives way to a
+// later edge that isn't one. Only files can be promoted by a later call; only
+// parameters can supply an indirect signature dependency.
 type impactCandidate struct {
 	first, call *graph.Edge
 	hasType     bool
+	// Frontier targets this source touches at depth 1, split by whether it
+	// has an edge to the target that is more than a name match. Only the
+	// cut-frontier sampling reads them.
+	strongTargets, nameOnlyTargets []string
+}
+
+// representedTargets lists the seeds entry stands for in one sampling pass:
+// strong links first, then name-only ones. Candidates built without target
+// lists fall back to the seed of their standing edge.
+func representedTargets(c impactCandidate, entry Entry, strong bool) []string {
+	if len(c.strongTargets)+len(c.nameOnlyTargets) > 0 {
+		if strong {
+			return c.strongTargets
+		}
+		return c.nameOnlyTargets
+	}
+	if c.first == nil || nameOnlyEdge(c.first) == strong {
+		return nil
+	}
+	return []string{c.first.To}
 }
 
 func impactEntry(id string, edge *graph.Edge) Entry {
@@ -155,6 +190,26 @@ func readSeedEdges(ctx context.Context, r graph.Reader, seeds []string, scan int
 type walkLimits struct {
 	lookup         bool
 	liveCandidates int
+}
+
+// NameOnly reports the confidence and label of an edge that was only matched by
+// name. AnalyzeImpact lists a row with such an edge at depth 1 and drops it
+// below.
+func NameOnly(conf float64, label string) bool {
+	return conf == 0 && label == "INFERRED"
+}
+
+func nameOnlyEdge(edge *graph.Edge) bool {
+	entry := impactEntry("", edge)
+	return NameOnly(entry.Conf, entry.Label)
+}
+
+// outranks reports whether edge should stand for its source instead of chosen.
+func outranks(edge, chosen *graph.Edge) bool {
+	if chosen == nil {
+		return true
+	}
+	return nameOnlyEdge(chosen) && !nameOnlyEdge(edge)
 }
 
 // walkImpact is the admission point for live, lazy, and published impact.
@@ -212,10 +267,21 @@ func walkImpact(ctx context.Context, r graph.Reader, seeds []string, limits walk
 				c := candidates[e.From]
 				if c.first == nil {
 					ids = append(ids, e.From)
+				}
+				if outranks(e, c.first) {
 					c.first = e
 				}
-				if c.call == nil && e.Kind == graph.EdgeCalls {
+				if e.Kind == graph.EdgeCalls && outranks(e, c.call) {
 					c.call = e
+				}
+				if depth == 1 && len(current) > 1 {
+					targets := &c.nameOnlyTargets
+					if !nameOnlyEdge(e) {
+						targets = &c.strongTargets
+					}
+					if !slices.Contains(*targets, e.To) {
+						*targets = append(*targets, e.To)
+					}
 				}
 				// A parameter can have several type targets in this frontier.
 				// Don't let an inconclusive edge hide a later verified one.

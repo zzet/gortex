@@ -153,6 +153,107 @@ func (r *Resolver) pythonModuleInRepo(e *graph.Edge, module string) bool {
 	}
 }
 
+// pythonFirstPartyImportMeta marks the external stub of a Python statement-level
+// import whose module is in the caller's repository but no single file
+// defines (resolvePythonDottedImport), so module attribution leaves it off
+// pypi.
+const pythonFirstPartyImportMeta = "py_first_party_import"
+
+// resolvePythonDottedImport binds the statement-level import edge of a dotted
+// Python module (`import a.b`, `from a.b import f`) to the module's file in
+// the caller's repository: `a/b/__init__.py` or `a/b.py`, preferred in that
+// order, each over its `.pyi` stub. Only the repository root and a `src/`
+// folder that is not itself a package count as import roots, the root first,
+// so every folder the module may live in is known and each lookup is an exact
+// directory key. A folder named like a third-party or stdlib package elsewhere
+// (`examples/flask/`, `tests/fixtures/requests/`, `app/http/` in package
+// `app`) is never taken for it.
+//
+// When no file matches but a folder on the module's path (`a`, `a/b`) is a
+// package under an import root, firstParty reports it: a missing submodule of
+// a local package. The caller then marks the edge's external stub
+// (pythonFirstPartyImportMeta), so module attribution doesn't record a local
+// package as a pypi dependency. A folder without an `__init__.py` doesn't
+// count, as Python takes an installed package before it (`flask/app.py` with
+// examples for flask). A standard-library top-level name, a relative or
+// slash-shaped path, and a call without the directory index return neither.
+func (r *Resolver) resolvePythonDottedImport(module, callerRepo string) (to string, firstParty bool) {
+	if strings.HasPrefix(module, ".") || !isDottedPythonModule(module) || !r.ensurePendingDirIndex() {
+		return "", false
+	}
+	top, _, _ := strings.Cut(module, ".")
+	if top == "" || isPythonStdlibTop(top) {
+		return "", false
+	}
+	stem := strings.ReplaceAll(module, ".", "/")
+	for _, root := range []string{"", "src"} {
+		file, local := r.pythonModuleFileAt(root, stem, callerRepo)
+		if file == "" && !local {
+			continue
+		}
+		if root == "src" && r.pythonDirIsPackage("src", callerRepo) {
+			break // src/ is a package itself, not an import root
+		}
+		if file != "" {
+			return file, true
+		}
+		firstParty = true
+	}
+	return "", firstParty
+}
+
+// pythonModuleFileAt returns the file of module stem `a/b` under the
+// repo-relative import root (`""` or `src`): `a/b/__init__.py`, `a/b.py`,
+// `a/b/__init__.pyi`, `a/b.pyi`, in Python's order. With none, local reports
+// whether a folder on the module's path (`a/b`, `a`) is a package.
+func (r *Resolver) pythonModuleFileAt(root, stem, callerRepo string) (file string, local bool) {
+	bestRank := 0
+	consider := func(dir, name string, rankPy, rankPyi int) {
+		for _, f := range r.dirIndex[pythonDirKey(dir, callerRepo)] {
+			rank := -1
+			switch path.Base(f.FilePath) {
+			case name + ".py":
+				rank = rankPy
+			case name + ".pyi":
+				rank = rankPyi
+			}
+			if rank >= 0 && (file == "" || rank < bestRank) {
+				file, bestRank = f.ID, rank
+			}
+		}
+	}
+	consider(path.Join(root, stem), "__init__", 0, 2)
+	consider(path.Join(root, path.Dir(stem)), path.Base(stem), 1, 3)
+	if file != "" {
+		return file, true
+	}
+	for dir := stem; dir != "."; dir = path.Dir(dir) {
+		if r.pythonDirIsPackage(path.Join(root, dir), callerRepo) {
+			return "", true
+		}
+	}
+	return "", false
+}
+
+// pythonDirIsPackage reports whether the repo-relative folder dir holds an
+// `__init__.py` or `__init__.pyi`.
+func (r *Resolver) pythonDirIsPackage(dir, callerRepo string) bool {
+	for _, f := range r.dirIndex[pythonDirKey(dir, callerRepo)] {
+		if base := path.Base(f.FilePath); base == "__init__.py" || base == "__init__.pyi" {
+			return true
+		}
+	}
+	return false
+}
+
+// pythonDirKey is the directory-index key of the repo-relative folder dir.
+func pythonDirKey(dir, callerRepo string) string {
+	if callerRepo != "" {
+		return callerRepo + "/" + dir
+	}
+	return dir
+}
+
 // matchPythonModuleNode picks the unique module-level function or class from
 // candidates whose FilePath satisfies matchFile, preferring the caller's own
 // repository over another checkout. When multiple candidates live in the same
@@ -232,12 +333,165 @@ func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, 
 		if match == nil {
 			continue
 		}
-		e.To = match.ID
-		if callerRepo != "" && match.RepoPrefix != "" && match.RepoPrefix != callerRepo {
-			e.CrossRepo = true
-		}
-		stats.Resolved++
+		r.bindPythonModuleExtern(e, match, callerRepo, stats)
 		return true
 	}
+	// No reading names a definition in its module: the module may be a
+	// package whose __init__ re-exports the name (#3046). The path doesn't
+	// say whether it came from a from-import (`from a.b import f [as g]`,
+	// path a.b.f) or a qualified call (`a.b.f()`, path a.b), so both
+	// readings are tried. When the name is the path's last segment, the
+	// from-import reading goes first: Python reads attribute f of package
+	// a.b before it tries a submodule a.b.f. The definition readings above
+	// keep their original order on purpose; changing it is out of scope.
+	if len(readings) == 2 && readings[1].name == symbol {
+		readings[0], readings[1] = readings[1], readings[0]
+	}
+	for _, rd := range readings {
+		if match := r.pythonReexportedNode(e, rd.module, rd.name, callerRepo); match != nil {
+			r.bindPythonModuleExtern(e, match, callerRepo, stats)
+			return true
+		}
+	}
 	return false
+}
+
+func (r *Resolver) bindPythonModuleExtern(e *graph.Edge, match *graph.Node, callerRepo string, stats *ResolveStats) {
+	e.To = match.ID
+	if callerRepo != "" && match.RepoPrefix != "" && match.RepoPrefix != callerRepo {
+		e.CrossRepo = true
+	}
+	stats.Resolved++
+}
+
+// pythonReexportMaxDepth bounds how many packages a re-export is followed
+// through (`pkg/__init__.py` → `pkg/sub/__init__.py` → definition is two).
+const pythonReexportMaxDepth = 8
+
+// pythonReexportedNode follows the re-exports a package's __init__ module
+// recorded at extraction (graph.PyReexportsMeta) from `<module>.<name>` to the
+// module-level function or class they bind, through further packages up to
+// pythonReexportMaxDepth. It binds only on one definition: packages that
+// match the module but disagree, or a source module with several candidates,
+// give nil, as does a name no package re-exports.
+func (r *Resolver) pythonReexportedNode(e *graph.Edge, module, name, callerRepo string) *graph.Node {
+	inits := r.pythonPackageInits(module, callerRepo)
+	seen := map[string]bool{}
+	for depth := 0; depth < pythonReexportMaxDepth && len(inits) > 0; depth++ {
+		source, orig := "", ""
+		var from *graph.Node
+		for _, init := range inits {
+			reexports, _ := init.Meta[graph.PyReexportsMeta].(map[string]any)
+			if _, star := reexports[graph.PyReexportStar]; star && len(inits) > 1 {
+				// A star import may bind the name too, so a package that
+				// doesn't record it may still have it: the match isn't unique.
+				return nil
+			}
+			v, _ := reexports[name].(string)
+			src, o, ok := strings.Cut(v, "#")
+			if !ok || src == "" || o == "" {
+				continue
+			}
+			if source != "" && (src != source || o != orig) {
+				return nil // packages matching the module disagree
+			}
+			source, orig, from = src, o, init
+		}
+		if from == nil {
+			return nil
+		}
+		key := from.ID + "#" + name
+		if seen[key] {
+			return nil
+		}
+		seen[key] = true
+
+		candidates, err := r.cachedFindExternNodesByName(orig, e)
+		if err != nil {
+			return nil
+		}
+		if stem, ok := strings.CutPrefix(source, graph.PyRelativeReexportSource); ok {
+			if from.RepoPrefix != "" {
+				stem = from.RepoPrefix + "/" + stem
+			}
+			if match := matchPythonModuleNode(candidates, func(fp string) bool {
+				return fp == stem+".py" || fp == stem+"/__init__.py"
+			}, callerRepo); match != nil {
+				return match
+			}
+			inits = r.pythonInitsAtStem(stem)
+		} else {
+			if match := matchPythonModuleNode(candidates, func(fp string) bool {
+				return pythonModuleFileMatches(fp, source)
+			}, callerRepo); match != nil {
+				return match
+			}
+			inits = r.pythonPackageInits(source, from.RepoPrefix)
+		}
+		name = orig
+	}
+	return nil
+}
+
+// pythonPackageInits returns the __init__.py file nodes of the dotted
+// package module in repo (any repository when repo is ""), from the
+// directory index resolveImport builds. Answers are memoized for as long as
+// that index lives (pythonInitMemo), so a pass reads each package's
+// __init__ node once however many calls miss into it.
+func (r *Resolver) pythonPackageInits(module, repo string) []*graph.Node {
+	if module == "" || !r.ensurePendingDirIndex() {
+		return nil
+	}
+	memo := r.pythonInitMemo
+	key := "pkg\x00" + repo + "\x00" + module
+	if memo != nil {
+		if v, ok := memo.Load(key); ok {
+			return v.([]*graph.Node)
+		}
+	}
+	last := module
+	if i := strings.LastIndex(module, "."); i >= 0 {
+		last = module[i+1:]
+	}
+	var out []*graph.Node
+	for _, files := range [][]graph.FileNodeIdentity{r.dirIndex[last], r.lastDirIndex[last]} {
+		for _, f := range files {
+			if repo != "" && f.RepoPrefix != repo {
+				continue
+			}
+			if path.Base(f.FilePath) != "__init__.py" {
+				continue
+			}
+			if !pythonModuleFileMatches(f.FilePath, module) {
+				continue
+			}
+			if n := r.cachedGetNode(f.ID); n != nil {
+				out = append(out, n)
+			}
+		}
+	}
+	if memo != nil {
+		memo.Store(key, out)
+	}
+	return out
+}
+
+// pythonInitsAtStem returns the __init__.py file node of the package at a
+// file-path stem.
+func (r *Resolver) pythonInitsAtStem(stem string) []*graph.Node {
+	memo := r.pythonInitMemo
+	key := "stem\x00" + stem
+	if memo != nil {
+		if v, ok := memo.Load(key); ok {
+			return v.([]*graph.Node)
+		}
+	}
+	var out []*graph.Node
+	if n := r.cachedGetNode(stem + "/__init__.py"); n != nil && n.Kind == graph.KindFile {
+		out = []*graph.Node{n}
+	}
+	if memo != nil {
+		memo.Store(key, out)
+	}
+	return out
 }

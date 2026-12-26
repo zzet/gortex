@@ -1747,8 +1747,10 @@ func cachedBatch(ctx context.Context, reader graph.Reader, seedIDs []string) ([]
 	return records, nil
 }
 
-// Merge by depth, not seed: a shorter path always wins. Seeds and ordinary
-// dependencies at any depth take precedence over terminal signature evidence.
+// Merge by depth, not seed: a shorter path always wins. Within a depth a
+// name-only entry gives way to a stronger one for the same caller, as in
+// the walk's outranks rule. Seeds and ordinary dependencies at any depth
+// take precedence over terminal signature evidence.
 func mergeRecords(seedIDs []string, records []cachedRecord) ([3][]Entry, Status) {
 	seen := make(map[string]bool, len(seedIDs))
 	for _, id := range seedIDs {
@@ -1761,10 +1763,18 @@ func mergeRecords(seedIDs []string, records []cachedRecord) ([3][]Entry, Status)
 		status.AmbiguousOwner = status.AmbiguousOwner || records[i].status.AmbiguousOwner
 	}
 	for depth := range tiers {
+		at := make(map[string]int)
 		for i := range records {
 			for _, entry := range records[i].tiers[depth] {
+				if idx, listed := at[entry.ID]; listed {
+					if NameOnly(tiers[depth][idx].Conf, tiers[depth][idx].Label) && !NameOnly(entry.Conf, entry.Label) {
+						tiers[depth][idx] = entry
+					}
+					continue
+				}
 				if !seen[entry.ID] {
 					seen[entry.ID] = true
+					at[entry.ID] = len(tiers[depth])
 					tiers[depth] = append(tiers[depth], entry)
 				}
 			}

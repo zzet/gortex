@@ -65,3 +65,30 @@ func TestLookupBatchMatchesMergedSingleLookups(t *testing.T) {
 	BuildIndex(store)
 	batch(true)
 }
+
+// A shared caller reached a seed by name only in one seed's published
+// record and by a proven call in another's. The merged batch must keep the
+// proven edge whichever record comes first, as the walked batch does.
+func TestLookupBatchCachedNameMatchGivesWayToStrongerRecord(t *testing.T) {
+	store := &impactBatchStore{Graph: graph.New()}
+	for _, id := range []string{"left", "right", "shared"} {
+		store.AddNode(&graph.Node{ID: id, Name: id, Kind: graph.KindFunction, FilePath: "app.go"})
+	}
+	store.AddBatch(nil, []*graph.Edge{
+		{From: "shared", To: "left", Kind: graph.EdgeCalls},
+		{From: "shared", To: "right", Kind: graph.EdgeCalls, Confidence: 0.9},
+	})
+	want := []Entry{{ID: "shared", Conf: 0.9, Label: "EXTRACTED"}}
+	check := func(cached bool) {
+		t.Helper()
+		for _, ids := range [][]string{{"left", "right"}, {"right", "left"}} {
+			d1, _, _, hit, status := LookupBatchContext(t.Context(), store, ids)
+			if !hit || status.Incomplete() || !slices.Equal(d1, want) {
+				t.Errorf("%v cached=%t: d1=%v hit=%v status=%+v, want %v", ids, cached, d1, hit, status, want)
+			}
+		}
+	}
+	check(false)
+	BuildIndex(store)
+	check(true)
+}

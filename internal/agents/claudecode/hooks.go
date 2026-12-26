@@ -472,14 +472,15 @@ func rewriteGortexHookMode(hooks map[string]any, newCommand string) int {
 				if !ok {
 					continue
 				}
-				cmd, _ := em["command"].(string)
-				if !commandInvokesGortexHook(cmd) {
+				if !commandInvokesGortexHook(hookHandlerCommand(em)) {
 					continue
 				}
-				if cmd == newCommand {
+				if em["command"] == newCommand {
 					continue
 				}
+				// newCommand is a whole command line, so args would be extra.
 				em["command"] = newCommand
+				delete(em, "args")
 				rewritten++
 			}
 		}

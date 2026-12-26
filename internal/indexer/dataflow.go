@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -337,26 +338,23 @@ func (idx *Indexer) materializeDataflowParamsForFile(graphPath string, fileEdges
 
 // argOfRewriteTarget reports whether an arg_of edge is a rewrite
 // candidate and, if so, the resolved callee id and the argument
-// position. An edge already pointing at a param node, or still
+// positions (several when one call takes the value more than once). An edge already pointing at a param node, or still
 // pointing at an unresolved / external stub, is not a candidate. Shared
 // by the per-edge (rewriteArgOf) and indexed (rewriteArgOfIndexed) paths
 // so the guard lives in one place.
-func argOfRewriteTarget(e *graph.Edge) (calleeID string, pos int, ok bool) {
-	if e == nil || e.Meta == nil {
-		return "", 0, false
-	}
-	pos, ok = argPositionFromMeta(e.Meta)
-	if !ok {
-		return "", 0, false
+func argOfRewriteTarget(e *graph.Edge) (calleeID string, positions []int, ok bool) {
+	positions = graph.ArgPositions(e)
+	if len(positions) == 0 {
+		return "", nil, false
 	}
 	to := e.To
 	if strings.Contains(to, "#param:") {
-		return "", 0, false
+		return "", nil, false
 	}
 	if strings.HasPrefix(to, "unresolved::") || strings.HasPrefix(to, "external::") {
-		return "", 0, false
+		return "", nil, false
 	}
-	return to, pos, true
+	return to, positions, true
 }
 
 type dataflowParamEdgeBatchStore interface {
@@ -376,8 +374,9 @@ type pendingReturnsTo struct {
 
 // rewriteDataflowBatch performs every lookup and mutation at batch
 // granularity. At most one parameter-adjacency query, one parameter-node
-// query, one call-adjacency query, and one ReindexEdges call are made for a
-// batch, regardless of how many arg_of / returns_to edges it contains.
+// query, one call-adjacency query, one AddBatch call (only when a call takes a
+// value more than once) and one ReindexEdges call are made for a batch,
+// regardless of how many arg_of / returns_to edges it contains.
 func rewriteDataflowBatch(g graph.Store, edges []*graph.Edge) int {
 	return rewriteDataflowBatchLegs(g, edges, nil, nil)
 }
@@ -429,22 +428,37 @@ func rewriteDataflowBatchLegs(g graph.Store, edges []*graph.Edge, legs *refFactL
 	// source is shared. Stage each stored identity once so ordered delete/insert
 	// semantics stay deterministic.
 	seen := make(map[*graph.Edge]struct{}, len(edges))
+	// A value passed twice in one call is one edge until here. The first
+	// parameter takes over that edge, the others get edges of their own.
+	var repeated []*graph.Edge
 	for _, edge := range argEdges {
 		if _, duplicate := seen[edge]; duplicate {
 			continue
 		}
 		seen[edge] = struct{}{}
-		calleeID, pos, _ := argOfRewriteTarget(edge)
-		paramID := paramIdx[calleeID][pos]
-		if paramID == "" || paramID == edge.To {
+		calleeID, positions, _ := argOfRewriteTarget(edge)
+		var bound []*graph.Edge
+		for _, pos := range positions {
+			paramID := paramIdx[calleeID][pos]
+			if paramID == "" || paramID == edge.To {
+				continue
+			}
+			updated := *edge
+			updated.To = paramID
+			if len(positions) > 1 {
+				updated.Meta = maps.Clone(edge.Meta)
+				updated.Meta[graph.MetaArgPosition] = pos
+			}
+			bound = append(bound, &updated)
+		}
+		if len(bound) == 0 {
 			continue
 		}
+		repeated = append(repeated, bound[1:]...)
 		oldFrom, oldTo := edge.From, edge.To
 		oldFilePath, oldLine := edge.FilePath, edge.Line
-		updated := *edge
-		updated.To = paramID
 		reindexes = append(reindexes, graph.EdgeReindex{
-			Edge: &updated, OldFrom: oldFrom, OldTo: oldTo,
+			Edge: bound[0], OldFrom: oldFrom, OldTo: oldTo,
 			RefreshIdentity: true, OldFilePath: oldFilePath, OldLine: oldLine,
 		})
 	}
@@ -468,11 +482,16 @@ func rewriteDataflowBatchLegs(g graph.Store, edges []*graph.Edge, legs *refFactL
 		})
 	}
 	legs.lap("rewrite")
+	if len(repeated) > 0 {
+		// Before the rewrite: if the store refuses that one, the edge still
+		// lists every position and the next pass derives these again.
+		g.AddBatch(nil, repeated)
+	}
 	if len(reindexes) > 0 {
 		g.ReindexEdges(reindexes)
 	}
 	legs.lap("reindex")
-	return len(reindexes)
+	return len(reindexes) + len(repeated)
 }
 
 // buildParamPositionIndex maps each callee id to its argument
@@ -677,13 +696,9 @@ func resolvedCallTargetName(to string) string {
 	return to
 }
 
-// argPositionFromMeta extracts the recorded argument position. The
-// metadata roundtrip can yield int or float64 depending on origin
-// (extractor vs JSON deserialisation), so accept both.
-func argPositionFromMeta(m map[string]any) (int, bool) {
-	return intFromMeta(m, "arg_position")
-}
-
+// intFromMeta reads an integer from metadata. The metadata roundtrip can yield
+// int or float64 depending on origin (extractor vs JSON deserialisation), so
+// accept both.
 func intFromMeta(m map[string]any, key string) (int, bool) {
 	if m == nil {
 		return 0, false

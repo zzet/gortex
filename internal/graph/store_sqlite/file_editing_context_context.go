@@ -145,7 +145,7 @@ func (r *editingContextSQLReader) GetNode(id string) *graph.Node {
 // that shows only the first ones must show the same ones whatever index gives
 // them. The order is made here, because an ORDER BY takes part in SQLite's choice
 // of the index and carries whole rows through a sorter.
-func (r *editingContextSQLReader) edges(end edgeEnd, ids []string, order func(a, b editingContextEdge) int) map[string][]*graph.Edge {
+func (r *editingContextSQLReader) edges(end edgeEnd, ids []string, order func(a, b rowEdge) int) map[string][]*graph.Edge {
 	if r.scope.err != nil {
 		return nil
 	}
@@ -169,19 +169,13 @@ func (r *editingContextSQLReader) edges(end edgeEnd, ids []string, order func(a,
 	return out
 }
 
-// editingContextEdge is an edge and its row id, the last part of its order.
-type editingContextEdge struct {
-	*graph.Edge
-	row int64
-}
-
-func (r *editingContextSQLReader) edgesOf(end edgeEnd, ids []string) (map[string][]editingContextEdge, error) {
+func (r *editingContextSQLReader) edgesOf(end edgeEnd, ids []string) (map[string][]rowEdge, error) {
 	rows, err := queryEdgesOf(r.ctx, r.scope.tx, r.scope.read, `id, `+lookupEdgeCols, end, ids, ` LIMIT ?`, r.store.viewGen, r.scope.budget+1)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	found := make(map[string][]editingContextEdge, len(ids))
+	found := make(map[string][]rowEdge, len(ids))
 	scanner := analysisEdgePageScanner{rows: rows}
 	for rows.Next() {
 		edge, err := r.scope.read.scan(&scanner)
@@ -199,7 +193,7 @@ func (r *editingContextSQLReader) edgesOf(end edgeEnd, ids []string) (map[string
 		if end == edgesOfTarget {
 			id = edge.To
 		}
-		found[id] = append(found[id], editingContextEdge{edge, scanner.id})
+		found[id] = append(found[id], rowEdge{edge, scanner.id})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -210,12 +204,10 @@ func (r *editingContextSQLReader) GetOutEdges(id string) []*graph.Edge {
 	return r.GetOutEdgesByNodeIDs([]string{id})[id]
 }
 func (r *editingContextSQLReader) GetOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
-	return r.edges(edgesOfSource, ids, func(a, b editingContextEdge) int {
-		return cmp.Or(cmp.Compare(a.Line, b.Line), cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.row, b.row))
-	})
+	return r.edges(edgesOfSource, ids, bySourceOrder)
 }
 func (r *editingContextSQLReader) GetInEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
-	return r.edges(edgesOfTarget, ids, func(a, b editingContextEdge) int {
+	return r.edges(edgesOfTarget, ids, func(a, b rowEdge) int {
 		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.row, b.row))
 	})
 }

@@ -243,7 +243,7 @@ func (s *Server) changeCheckFor(ctx context.Context, reader graph.Reader, id, pr
 		check.Sites = []analysis.ContractViolation{}
 	}
 	capped := result.CheckedCallers >= analysis.MaxVerifiedCallers-1
-	check.Complete = settled && !capped && ctx.Err() == nil && len(result.Errors) == 0
+	check.Complete = settled && !capped && !result.CallersLowerBound && ctx.Err() == nil && len(result.Errors) == 0
 	switch {
 	case len(result.Violations) > 0:
 		// A known conflict stands whatever else could not be read.

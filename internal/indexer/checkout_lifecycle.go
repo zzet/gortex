@@ -3379,9 +3379,11 @@ func configSectionDigest(value any) string {
 //
 // The one source that is NOT here is a workspace sibling's HEAD or committed
 // tree moving with no lifecycle event at all. That observation belongs to the
-// git watcher, which owns the ref-transition signal, and it is not wired yet;
-// until it is, a certified revision can name a sibling tree OID that has since
-// moved. Two things bound that window: a membership change is self-observed
+// git watcher, which owns the ref-transition signal and reports it through
+// DedicatedBaseAdvanceTrigger.HeadChanged, which marks the affected cohorts
+// where a committed-base publisher is installed. Until a move is observed, a
+// certified revision can name a sibling tree OID that has since moved. Two
+// things bound that window: a membership change is self-observed
 // (the coordinator's poll and the ref-view memo both re-check the cheap
 // workspace topology token), and every BUILD path in a coordinator describes
 // the cohort afresh, so no checkout layer is ever stamped with a token-aged
