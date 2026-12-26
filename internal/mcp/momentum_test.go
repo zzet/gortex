@@ -35,9 +35,33 @@ func TestMomentumNoteFiresOnceAtThreshold(t *testing.T) {
 		t.Fatalf("note did not fire at threshold read %d", momentumReadThreshold)
 	}
 	// One-shot: never again in the same session.
-	res = s.maybeAttachMomentumNote(ctx, "read_file", mcp.NewToolResultText("ok"))
+	res = s.maybeAttachMomentumNote(ctx, "get_symbol_source", mcp.NewToolResultText("ok"))
 	if strings.Contains(momentumTextOf(res), "Session note") {
 		t.Fatal("note fired twice in one session")
+	}
+}
+
+func TestMomentumDeliversBothNotesWhenDue(t *testing.T) {
+	// Leave both reminders pending so delivery doesn't depend on threshold order.
+	for _, tool := range []string{"read_file", "search_symbols"} {
+		s := &Server{session: &sessionState{
+			momentumReads:  momentumReadThreshold - 1,
+			momentumStreak: momentumEscalateStreak - 1,
+		}}
+		res := s.maybeAttachMomentumNote(t.Context(), tool, mcp.NewToolResultText("payload"))
+		nudge := momentumNote(momentumReadThreshold)
+		escalation := momentumEscalationNote(momentumEscalateStreak, false)
+		if tool == "read_file" {
+			if res.Meta == nil || momentumTextOf(res) != "payload" {
+				t.Fatal("file reminders must go to metadata only")
+			}
+			notes, _ := res.Meta.AdditionalFields["diagnostics"].([]string)
+			if len(notes) != 2 || notes[0] != nudge || notes[1] != escalation {
+				t.Fatalf("expected both file reminders in order, got %q", notes)
+			}
+		} else if len(res.Content) != 3 || momentumTextOf(res) != "payload"+nudge+escalation {
+			t.Fatalf("expected both reminders as separate text blocks, got %#v", res.Content)
+		}
 	}
 }
 
@@ -103,7 +127,7 @@ func TestMomentumEscalationFiresOnceOnGranularStreak(t *testing.T) {
 		t.Errorf("escalation must name explore when it was never used: %q", text)
 	}
 	// One-shot: a continuing streak never re-fires it.
-	res = s.maybeAttachMomentumNote(ctx, "read_file", mcp.NewToolResultText("ok"))
+	res = s.maybeAttachMomentumNote(ctx, "get_symbol_source", mcp.NewToolResultText("ok"))
 	if strings.Contains(momentumTextOf(res), escalationMarker) {
 		t.Fatal("escalation fired twice in one session")
 	}

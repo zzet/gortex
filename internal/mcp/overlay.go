@@ -291,6 +291,16 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			}
 			ctx = withBareOwnerExclusions(ctx, excluded)
 		}
+		if controlOperation == "detect_changes" && detectPublicationRequested(req) {
+			publication, refusal := s.prepareDetectPublication(ctx, req, freshness)
+			if refusal != nil {
+				return refusal, nil
+			}
+			ctx = context.WithValue(ctx, detectPublicationKey{}, publication)
+			// An explicit route wait spends only what remains of the same bound.
+			freshness = publication.freshness
+			viewless = viewless || publication.status != mutationGraphFresh
+		}
 		ctx = s.withMutationPublicationStamps(ctx, req.Params.Name)
 		byteCtx, byteView, releaseByte, byteRefusal := s.prepareByteEditAuthority(ctx, &req, selector, freshness, capabilities)
 		if byteRefusal != nil {
@@ -663,7 +673,12 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// remind the agent that what it already holds is citeable
 		// (momentum.go). No-op for non-read tools and error results.
 		if hErr == nil {
-			res = s.maybeAttachMomentumNote(ctx, req.Params.Name, res)
+			// Keep facade counting, but route both file-read entry points alike.
+			momentumTool := req.Params.Name
+			if legacyName == "read_file" {
+				momentumTool = legacyName
+			}
+			res = s.maybeAttachMomentumNote(ctx, momentumTool, res)
 			res = separateExplicitJSONDiagnostics(req, res)
 			fitReq := s.normalizeFacadeFitRequest(req)
 			_, reserved := ctx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget)
@@ -1009,25 +1024,28 @@ func separateExplicitJSONDiagnostics(req mcp.CallToolRequest, res *mcp.CallToolR
 	}
 	out := *res
 	out.Content = kept
-	res = &out
-	if len(extracted) > 0 {
-		var combined []string
-		if res.Meta != nil && res.Meta.AdditionalFields != nil {
-			switch prev := res.Meta.AdditionalFields["diagnostics"].(type) {
-			case []string:
-				combined = append(combined, prev...)
-			case []any:
-				for _, item := range prev {
-					if s, ok := item.(string); ok {
-						combined = append(combined, s)
-					}
+	return appendResultDiagnostics(&out, extracted...)
+}
+
+func appendResultDiagnostics(res *mcp.CallToolResult, diagnostics ...string) *mcp.CallToolResult {
+	if len(diagnostics) == 0 {
+		return res
+	}
+	var combined []string
+	if res.Meta != nil && res.Meta.AdditionalFields != nil {
+		switch prev := res.Meta.AdditionalFields["diagnostics"].(type) {
+		case []string:
+			combined = append(combined, prev...)
+		case []any:
+			for _, v := range prev {
+				if s, ok := v.(string); ok {
+					combined = append(combined, s)
 				}
 			}
 		}
-		combined = append(combined, extracted...)
-		res = mergeResultMeta(res, map[string]any{"diagnostics": combined})
 	}
-	return res
+	combined = append(combined, diagnostics...)
+	return mergeResultMeta(res, map[string]any{"diagnostics": combined})
 }
 
 // refuseWithdrawnExactness is require_exact's post-handler half: it refuses an

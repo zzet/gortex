@@ -88,16 +88,18 @@ func runGain(cmd *cobra.Command, _ []string) error {
 			autoFound = true
 		}
 	}
-	var tmpBench string
 	if benchPath == "" {
-		f, err := os.CreateTemp("", "gortex-gain-*.json")
+		// `bench tokens --out-dir DIR` always writes a file named
+		// tokens.json. Hand it a private directory so that fixed name
+		// cannot collide with — and overwrite — an unrelated tokens.json
+		// another program left in the shared temp dir.
+		tmpDir, err := os.MkdirTemp("", "gortex-gain-*")
 		if err != nil {
 			return err
 		}
-		tmpBench = f.Name()
-		_ = f.Close()
-		defer func() { _ = os.Remove(tmpBench) }()
-		if err := runBenchTokensInto(tmpBench); err != nil {
+		defer func() { _ = os.RemoveAll(tmpDir) }()
+		tmpBench := filepath.Join(tmpDir, "tokens.json")
+		if err := gainBenchTokensRun(tmpBench); err != nil {
 			return fmt.Errorf("running bench tokens: %w", err)
 		}
 		benchPath = tmpBench
@@ -197,9 +199,16 @@ func findLatestBenchTokens() (string, bool) {
 			if !strings.HasSuffix(name, ".json") {
 				return nil
 			}
-			if info.ModTime().After(best.mod) {
-				best = cand{path: path, mod: info.ModTime()}
+			if !info.ModTime().After(best.mod) {
+				return nil
 			}
+			// Match content, not just the filename: `bench tokens-efficiency`
+			// also writes tokens-efficiency.json under bench/results, but its
+			// rows use unrelated fields and would decode as zero savings.
+			if !isTokensMetricsFile(path) {
+				return nil
+			}
+			best = cand{path: path, mod: info.ModTime()}
 			return nil
 		})
 	}
@@ -208,6 +217,33 @@ func findLatestBenchTokens() (string, bool) {
 	}
 	return best.path, true
 }
+
+// isTokensMetricsFile reports whether path holds a non-empty array of
+// rows in the `gortex bench tokens` shape. Filename matching alone is
+// not enough: tokens-efficiency.json lives beside tokens.json and
+// carries different fields, which would otherwise decode to zero
+// token counts.
+func isTokensMetricsFile(path string) bool {
+	rows, err := loadTokensMetrics(path)
+	if err != nil || len(rows) == 0 {
+		return false
+	}
+	for _, r := range rows {
+		if r.Case == "" {
+			return false
+		}
+		if r.JSONTokens != 0 || r.GCXTokens != 0 ||
+			r.JSONTokensOpus47 != 0 || r.GCXTokensOpus47 != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// gainBenchTokensRun is the bench-subprocess seam: indirected through a
+// package var so tests can drive the temp-artifact path without re-execing
+// gortex itself.
+var gainBenchTokensRun = runBenchTokensInto
 
 // runBenchTokensInto invokes `gortex bench tokens --out-dir <tmp>
 // --format markdown` so we get the JSON sidecar (the bench command
@@ -342,7 +378,9 @@ func loadHistory(cacheDir string, since time.Duration) (*gainHistory, error) {
 	// Same rule as `gortex savings`: the legacy import only runs against
 	// the default location — a --cache-dir read must not rename files.
 	if cacheDir == "" {
-		_ = store.ImportLegacy(savings.DefaultPath())
+		if ierr := store.ImportLegacy(savings.DefaultPath()); ierr != nil {
+			fmt.Fprintf(os.Stderr, "[gortex gain] legacy import failed: %v\n", ierr)
+		}
 	}
 	snap, serr := store.Snapshot()
 	if serr != nil {

@@ -11,6 +11,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphpath"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
 )
@@ -26,9 +27,10 @@ func (b *contextScopeBackend) scoped(repos, paths []string, limit int) []search.
 	for _, repo := range repos {
 		allow[repo] = true
 	}
+	filters := graphpath.CompileFilters(paths)
 	out := []search.SymbolBundle{}
 	for _, n := range b.nodes {
-		if !repoNarrowAdmits(allow, n.RepoPrefix) || len(paths) > 0 && !pathMatchesAnyPrefix(repoRelativePath(n), paths) {
+		if !repoNarrowAdmits(allow, n.RepoPrefix) || !filters.Match(repoRelativePath(n)) {
 			continue
 		}
 		out = append(out, search.SymbolBundle{Node: n, Score: 1})
@@ -48,6 +50,36 @@ func (b *contextScopeBackend) SearchSymbolBundlesScopedContext(_ context.Context
 func (b *contextScopeBackend) SearchSymbolBundlesPathScopedContext(_ context.Context, _ string, repos, paths []string, limit int) ([]search.SymbolBundle, bool) {
 	b.pathCalls++
 	return b.scoped(repos, paths, limit), true
+}
+
+// The ranked head is entirely production code in the same directory as the
+// test symbol. Neither prefix pushdown nor a name splice can find it.
+func TestSearchSymbolsGlobRefillsBoundedPage(t *testing.T) {
+	store := openContractCoreCapStore(t)
+	backend := &contextScopeBackend{}
+	for i := range 451 {
+		file := fmt.Sprintf("repo/pkg/%03d.go", i)
+		if i == 450 {
+			file = "repo/pkg/parser_test.go"
+		}
+		name := fmt.Sprintf("Handler%d", i)
+		backend.nodes = append(backend.nodes, &graph.Node{
+			ID: file + "::" + name, Name: name, Kind: graph.KindFunction,
+			FilePath: file, RepoPrefix: "repo", Language: "go", StartLine: 1, EndLine: 2,
+		})
+	}
+	require.NoError(t, store.AddBatchChecked(backend.nodes, nil))
+	eng := query.NewEngine(store)
+	eng.SetSearch(backend)
+	eng.SetRerank(nil)
+	srv := NewServer(eng, store, nil, nil, zap.NewNop(), nil)
+	installContractCoreKindTestRuntime(t, srv)
+	out := searchResp(t, srv, map[string]any{
+		"query": "parse records", "path": "pkg/*_test.go", "repo": "repo", "limit": 1,
+		"assist": "never", "expand": "none", "format": "json",
+	})
+	require.Equal(t, []string{"repo/pkg/parser_test.go::Handler450"}, resultIDs(out))
+	require.Equal(t, true, out["fetch_escalated"])
 }
 
 // A repo-scoped smart_context retrieves, ranks and expands only the scoped

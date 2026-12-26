@@ -6,14 +6,15 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphpath"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/indexer/source"
 )
 
@@ -54,9 +55,8 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 	}
 	admitPath, admitContent := idx.TreeSearchAdmission(cfg)
 	shared, perRepo := splitPathFilterForRepos(normalizePathPrefixesWith(paths, filepath.ToSlash), repos)
-	prefixes := slices.Concat(shared, perRepo[files.repoPrefix])
-	// A different repo's qualified filters select no paths here. An empty remainder selects this entire repo.
-	filtered := (len(prefixes) > 0 || len(perRepo) > 0) && !slices.Contains(prefixes, "")
+	prefixes, selected := indexer.EffectivePathPrefixes(files.repoPrefix, shared, perRepo)
+	filters := graphpath.CompileFilters(prefixes)
 	var partialReason string
 	matches := make([]enrichedTextMatch, 0)
 	incompleteRead := func(rel string, err error) error {
@@ -69,7 +69,7 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 	// The walk is in path order, so a bounded answer repeats.
 	scan := func(entry source.FileMeta) error {
 		rel := entry.Path
-		if filtered && !pathMatchesAnyPrefix(rel, prefixes) {
+		if !selected || !filters.Match(rel) {
 			return nil
 		}
 		admitted, probeBytes := admitPath(rel, entry.Size)
@@ -172,5 +172,5 @@ func (s *Server) searchRefLiteral(ctx context.Context, req mcp.CallToolRequest, 
 	case len(matches) >= limit:
 		stampLimitTruncation(resp, requestedLimit, limit, searchTextTruncationNote)
 	}
-	return s.respondSearchText(context.WithoutCancel(ctx), req, resp, matches, resolved)
+	return s.respondSearchText(context.WithoutCancel(ctx), req, resp, matches, resolved, paths)
 }

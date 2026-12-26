@@ -70,7 +70,7 @@ func TestTextSearchSeesToolWriteBeforeReindex(t *testing.T) {
 		idx.noteToolWrite("added.go")
 
 		requireOneMatch(t, idx.GrepText(t.Context(), "AddedByTool", 10), "added.go", 3)
-		// A path-scoped search always streams the known files.
+		// An exact-file scope streams just the selected file.
 		requireOneMatch(t, idx.GrepTextPaths(t.Context(), "AddedByTool", []string{"added.go"}, 10), "added.go", 3)
 		require.Contains(t, idx.toolWrites.snapshot(), "added.go", "an untracked file keeps its note")
 

@@ -227,7 +227,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	//    Antigravity 2.0 reads ~/.gemini/config/mcp_config.json.
 	for _, mcpPath := range mcpConfigPaths(env.Home) {
 		mcpAction, err := agents.MergeJSONC(env.Stderr, mcpPath, func(root map[string]any, _ bool) (bool, error) {
-			return agents.UpsertMCPServerWithMigration(root, "gortex", agents.DefaultGortexMCPEntry(), opts), nil
+			return agents.UpsertMCPServerWithMigrationChecked(root, "gortex", agents.DefaultGortexMCPEntry(), opts)
 		}, opts)
 		if err != nil {
 			return res, err

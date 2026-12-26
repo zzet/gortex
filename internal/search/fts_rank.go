@@ -987,7 +987,14 @@ func (r *FTSRanker) matches(ctx context.Context, generation int64, immutable boo
 	if err != nil {
 		return nil, err
 	}
-	m = ftsBuildMatches(rows, terms, repoAllow)
+	if len(rows) > ftsCacheMaxRows {
+		// An adapter that leaves repository filtering to the ranker may stop
+		// reading one row past ftsCacheMaxRows; decline before filtering so
+		// out-of-scope rows cannot hide truncation.
+		m = &ftsGenerationMatches{exact: false}
+	} else {
+		m = ftsBuildMatches(rows, terms, repoAllow)
+	}
 	r.keep(generation, immutable, terms, repoAllow, m)
 	return m, nil
 }

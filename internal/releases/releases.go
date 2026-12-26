@@ -142,6 +142,10 @@ func EnrichGraphWithRepoPrefix(g graph.Store, repoRoot, repoPrefix string) (int,
 // reachable from `branch`. Empty branch means "every tag", matching
 // the legacy behaviour. Mutations round-trip through g.AddNode so
 // disk-backed stores persist the result.
+//
+// Only file nodes of repoPrefix are read and written. The callers run this
+// once per repository against the store that holds all of them, and two
+// repositories often share a path such as README.md.
 func EnrichGraphForBranch(g graph.Store, repoRoot, repoPrefix, branch string) (int, error) {
 	if g == nil || repoRoot == "" {
 		return 0, nil
@@ -195,18 +199,24 @@ func EnrichGraphForBranch(g graph.Store, repoRoot, repoPrefix, branch string) (i
 	relWriter, useRelSidecar := g.(graph.ReleaseEnrichmentWriter)
 	var relRows []graph.ReleaseEnrichment
 	for _, n := range g.AllNodes() {
-		if n.Kind != graph.KindFile {
+		if n.Kind != graph.KindFile || n.RepoPrefix != repoPrefix {
 			continue
 		}
 		if n.FilePath == "" {
 			continue
 		}
-		// Multi-repo file paths look like "<repo-name>/<rel>"; the
-		// addedIn index keys on the repo-relative form. Try the
-		// untrimmed path first, then strip the leading segment.
+		// Multi-repo file paths look like "<repo-prefix>/<rel>"; the
+		// addedIn index keys on the repo-relative form. A known prefix
+		// is cut off before the lookup: in a repo "app" that also has an
+		// app/ directory, "app/main.go" is main.go, not app/main.go.
+		// Without a prefix, try the path as it is, then strip the
+		// leading segment.
 		path := n.FilePath
+		if repoPrefix != "" {
+			path = strings.TrimPrefix(path, repoPrefix+"/")
+		}
 		tag, ok := addedIn[path]
-		if !ok {
+		if !ok && repoPrefix == "" {
 			if idx := strings.Index(path, "/"); idx >= 0 {
 				if t, ok2 := addedIn[path[idx+1:]]; ok2 {
 					tag = t

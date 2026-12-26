@@ -4,13 +4,17 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
 )
 
@@ -311,4 +315,150 @@ func TestStoreAdapterForwardsCoherentFTSScoringSnapshot(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, stats)
 	require.Nil(t, hits)
+}
+
+// End-to-end with the production FTS ranker adapter registered: repo-scoped
+// layered view searches through whole-read, per-generation MATCH, and one-MATCH
+// modes must never let out-of-scope layer hits starve in-scope hits and must
+// match the SQLite FTS5 path identically.
+func TestScopedLayeredViewSearchThroughInMemoryFTSRankerEqualsFTS5(t *testing.T) {
+	ctx := context.Background()
+	buildView := func(t *testing.T) *query.Engine {
+		t.Helper()
+		store, err := store_sqlite.Open(t.TempDir() + "/scoped_ranker.sqlite")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+
+		indexSymbols := func(handle *store_sqlite.Store, specs [][4]string) {
+			var nodes []*graph.Node
+			var items []graph.SymbolFTSItem
+			files := map[string]bool{}
+			for _, sp := range specs {
+				repo, file, name, tokens := sp[0], sp[1], sp[2], sp[3]
+				if !files[file] {
+					files[file] = true
+					nodes = append(nodes, &graph.Node{ID: file, Kind: graph.KindFile, Name: file, FilePath: file, RepoPrefix: repo})
+				}
+				id := file + "::" + name
+				nodes = append(nodes, &graph.Node{ID: id, Kind: graph.KindFunction, Name: name, FilePath: file, RepoPrefix: repo, StartLine: 1, EndLine: 3})
+				items = append(items, graph.SymbolFTSItem{NodeID: id, Tokens: tokens})
+			}
+			handle.AddBatch(nodes, nil)
+			require.NoError(t, handle.BatchUpsertSymbolFTS(items))
+		}
+
+		baseSpecs := [][4]string{
+			{"beta", "beta/b1.go", "BetaConfigLoaderA", "config loader beta base padding one two three"},
+			{"beta", "beta/b2.go", "BetaConfigLoaderB", "config loader beta base padding one two four"},
+			{"beta", "beta/w1.go", "BetaWidget", "beta widget"},
+			{"gamma", "gamma/g1.go", "GammaConfigLoader", "config loader gamma base padding"},
+		}
+		for i := range 25 {
+			baseSpecs = append(baseSpecs, [4]string{"beta", fmt.Sprintf("beta/fill%02d.go", i), fmt.Sprintf("Filler%02d", i), fmt.Sprintf("unrelated noise %02d", i)})
+		}
+		indexSymbols(store, baseSpecs)
+
+		publishLayer := func(layerID string, below int64, created int64, specs [][4]string) (int64, *graphview.GenerationLayer) {
+			genID, handle, err := store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{
+				OwnerKind: "dedicated_graph", GraphID: "graph-scoped-ranker", LayerID: layerID,
+				CheckoutID: "wt-scoped-ranker", GenerationKind: "commit", BaseGenerationID: below,
+				TreeOID: "tree-" + layerID, CreatedAt: created,
+			})
+			require.NoError(t, err)
+			indexSymbols(handle, specs)
+			seen := map[string]bool{}
+			var masks []store_sqlite.FileMask
+			for _, sp := range specs {
+				if !seen[sp[1]] {
+					seen[sp[1]] = true
+					masks = append(masks, store_sqlite.FileMask{RepoPrefix: sp[0], FilePath: sp[1], Mode: store_sqlite.OwnershipReplace})
+				}
+			}
+			require.NoError(t, handle.SetFileMasks(masks))
+			require.NoError(t, store.PublishPayloadGeneration(ctx, genID, created+100))
+			layer, err := graphview.NewGenerationLayer(store.AtGeneration(genID))
+			require.NoError(t, err)
+			return genID, layer
+		}
+
+		var layer1Specs [][4]string
+		for i := range 36 {
+			layer1Specs = append(layer1Specs, [4]string{"alpha", fmt.Sprintf("alpha/a%02d.go", i), fmt.Sprintf("AlphaConfigLoader%02d", i), "config loader"})
+		}
+		layer1Specs = append(layer1Specs,
+			[4]string{"alpha", "alpha/w.go", "Widget", "widget"},
+			[4]string{"beta", "beta/c1.go", "BetaCommitLoaderA", "config loader beta commit worker padding one two"},
+		)
+		gen1, layer1 := publishLayer("layer-1", 0, 1000, layer1Specs)
+
+		layer2Specs := [][4]string{
+			{"alpha", "alpha/x.go", "AlphaConfigLoaderTop", "config loader"},
+			{"beta", "beta/c2.go", "BetaCommitLoaderB", "config loader beta commit runner padding one two"},
+			{"gamma", "gamma/g2.go", "GammaCommitLoader", "config loader gamma commit worker"},
+		}
+		gen2, layer2 := publishLayer("layer-2", gen1, 2000, layer2Specs)
+
+		var reader graph.Reader = store.AtGeneration(0)
+		reader = graph.NewOverlaidViewWithLayer(reader, layer1)
+		reader = graph.NewOverlaidViewWithLayer(reader, layer2)
+		eng := query.NewEngine(store)
+		eng.SetSearch(search.NewSwappable(search.NewHybrid(search.NewSymbolSearcherBackend(store), search.NewVector(8), nil)))
+		return eng.WithViewLayers(reader, []query.ViewLayerSource{
+			{Search: search.NewSymbolSearcherBackend(store.AtGeneration(gen1)), Layer: layer1},
+			{Search: search.NewSymbolSearcherBackend(store.AtGeneration(gen2)), Layer: layer2},
+		})
+	}
+
+	modes := []struct {
+		name      string
+		wholeMax  int64
+		matchMode search.FTSViewMatchMode
+	}{
+		{"whole-read", 100_000, search.FTSViewMatchOff},
+		{"per-gen-match", 0, search.FTSViewMatchOff},
+		{"one-match", 0, search.FTSViewMatchOn},
+	}
+	for _, m := range modes {
+		t.Run(m.name, func(t *testing.T) {
+			t.Cleanup(search.SetFTSWholeReadMaxRowsForTest(m.wholeMax))
+			t.Cleanup(search.SetFTSViewMatchModeForTest(m.matchMode))
+			view := buildView(t)
+			candIDs := func(q string, limit int, allow map[string]bool) []string {
+				cands := view.GatherSymbolCandidates(q, limit, query.QueryOptions{RepoAllow: allow}, nil)
+				out := make([]string, len(cands))
+				for i, c := range cands {
+					out[i] = fmt.Sprintf("%s@%d", c.Node.ID, c.TextRank)
+				}
+				return out
+			}
+			beforeRanked := search.FTSRankedGenerations()
+			beforeWhole, _ := search.FTSWholeReadCounts()
+			beforeViewMatch := search.FTSViewMatchReads()
+			for _, tc := range []struct {
+				q     string
+				limit int
+				allow map[string]bool
+			}{
+				{"config loader", 2, map[string]bool{"beta": true}},
+				{"config loader", 4, map[string]bool{"beta": true, "gamma": true}},
+				{"Widget", 5, map[string]bool{"beta": true}},
+				{"config loader", 4, nil},
+			} {
+				inMem := candIDs(tc.q, tc.limit, tc.allow)
+				require.NotEmpty(t, inMem, "q=%q allow=%v returned empty", tc.q, tc.allow)
+				restore := search.DisableFTSRankForTest()
+				viaFTS5 := candIDs(tc.q, tc.limit, tc.allow)
+				restore()
+				require.Equal(t, viaFTS5, inMem, "q=%q allow=%v diverged between ranker and FTS5", tc.q, tc.allow)
+			}
+			require.Positive(t, search.FTSRankedGenerations()-beforeRanked, "in-memory ranker did not serve any generation")
+			if m.wholeMax > 0 {
+				afterWhole, _ := search.FTSWholeReadCounts()
+				require.Positive(t, afterWhole-beforeWhole, "whole-read mode did not read any generation whole")
+			}
+			if m.matchMode == search.FTSViewMatchOn {
+				require.Positive(t, search.FTSViewMatchReads()-beforeViewMatch, "one-match mode did not issue a view MATCH read")
+			}
+		})
+	}
 }
