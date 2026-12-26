@@ -356,11 +356,14 @@ func TestReadFileTextMode_MomentumNotesStayOutOfSource(t *testing.T) {
 	const source = "first\nlast"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "lines.txt"), []byte(source), 0o644))
 
-	srv.NoteSessionClient("read", "antigravity-client", "1.0")
 	legacy := srv.wrapToolHandler(srv.handleReadFile)
 	for _, tool := range []string{"read", "read_file"} {
 		t.Run(tool, func(t *testing.T) {
-			ctx := WithSessionID(t.Context(), tool)
+			sessionID := "file_momentum_" + tool
+			if tool == "read" {
+				srv.NoteSessionClient(sessionID, "antigravity-client", "1.0")
+			}
+			ctx := WithSessionID(t.Context(), sessionID)
 			for i := 1; i <= momentumEscalateStreak+1; i++ {
 				var res *mcplib.CallToolResult
 				if tool == "read" {
