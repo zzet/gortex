@@ -211,6 +211,99 @@ fn sink(_: u8) {}
 	assert.Contains(t, r.Violations[0].Description, "title")
 }
 
+func TestRustReturnProjectionGenericSubstitution(t *testing.T) {
+	const head = `
+struct Old { title: u8 }
+struct New { name: u8 }
+struct Same { title: u8 }
+struct Page<T> { items: Vec<T> }
+fn make() -> Page<Old> { Page { items: Vec::new() } }
+fn caller() { sink(make().items[0].title); }
+fn sink(_: u8) {}
+`
+	t.Run("field type through generic struct", func(t *testing.T) {
+		r := verifyRustProjection(t, head, "fn make() -> Page<New>")
+		require.Len(t, r.Violations, 1, "%+v errors=%v", r.Violations, r.Errors)
+		assert.Contains(t, r.Violations[0].Description, "title")
+	})
+	t.Run("same field through generic struct is compatible", func(t *testing.T) {
+		r := verifyRustProjection(t, head, "fn make() -> Page<Same>")
+		assert.Empty(t, r.Errors)
+		assert.Empty(t, r.Violations)
+		assert.True(t, r.Clean)
+	})
+}
+
+func TestRustReturnProjectionGenericAliasSubstitution(t *testing.T) {
+	src := `
+struct Old { title: u8 }
+struct New { name: u8 }
+type Res<T> = Result<T, ()>;
+fn make() -> Res<Old> { Ok(Old { title: 1 }) }
+fn caller() -> Res<()> { let v = make()?; sink(v.title); Ok(()) }
+fn sink(_: u8) {}
+`
+	r := verifyRustProjection(t, src, "fn make() -> Res<New>")
+	require.Len(t, r.Violations, 1, "%+v errors=%v", r.Violations, r.Errors)
+	assert.Contains(t, r.Violations[0].Description, "title")
+}
+
+func TestRustReturnProjectionResultErrorTypeChange(t *testing.T) {
+	src := `
+struct Old { title: u8 }
+fn make() -> Result<Old, E1> { Ok(Old { title: 1 }) }
+fn caller() -> Result<(), E1> { make()?; Ok(()) }
+`
+	r := verifyRustProjection(t, src, "fn make() -> Result<Old, E2>")
+	assert.Empty(t, r.Violations, "a changed error type needs a From impl the graph cannot see")
+	assert.False(t, r.Clean)
+	require.NotEmpty(t, r.Errors)
+	assert.Contains(t, r.Errors[0], "error type changed")
+}
+
+func TestRustReturnProjectionAsyncRemoval(t *testing.T) {
+	src := `
+struct Old { title: u8 }
+async fn make() -> Old { Old { title: 1 } }
+fn caller() { sink(make().await.title); }
+fn sink(_: u8) {}
+`
+	r := verifyRustProjection(t, src, "fn make() -> Old")
+	require.Len(t, r.Violations, 1, "%+v errors=%v", r.Violations, r.Errors)
+	assert.Contains(t, r.Violations[0].Description, "no longer async")
+}
+
+func TestRustReturnProjectionDerefNewtype(t *testing.T) {
+	src := `
+struct Old { title: u8 }
+struct Wrapper(Old);
+impl Deref for Wrapper {
+    type Target = Old;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+fn make() -> Old { Old { title: 1 } }
+fn caller() { sink(make().title); }
+fn sink(_: u8) {}
+`
+	r := verifyRustProjection(t, src, "fn make() -> Wrapper")
+	assert.Empty(t, r.Violations, "field access auto-derefs through the Deref impl")
+	assert.False(t, r.Clean)
+	require.NotEmpty(t, r.Errors)
+	assert.Contains(t, r.Errors[0], "Deref")
+}
+
+func TestRustReturnProjectionOptionHasNoField(t *testing.T) {
+	src := `
+struct Old { title: u8 }
+fn make() -> Old { Old { title: 1 } }
+fn caller() { sink(make().title); }
+fn sink(_: u8) {}
+`
+	r := verifyRustProjection(t, src, "fn make() -> Option<Old>")
+	require.Len(t, r.Violations, 1, "%+v errors=%v", r.Violations, r.Errors)
+	assert.Contains(t, r.Violations[0].Description, "has no field")
+}
+
 func TestRustReturnProjectionDecoyTypeInUnrelatedFile(t *testing.T) {
 	// Decoy has the needed field, but it lives in an unrelated file
 	// with no import evidence from the callee's file. Borrowing it

@@ -14,8 +14,9 @@ import (
 // derefs *, .await, ? propagation), one chain per line in
 // Meta["rust_projection"], each ending ";d" when the enclosing
 // statement throws the projected value away or ";u" when it is used.
-// Chains reaching a statement through ? propagate the error instead of
-// discarding the whole result. Stored bindings are tracked in a single
+// Chains reaching a statement through ? additionally stamp
+// Meta["rust_projection_propagates"] (the ordinary return-usage label
+// is unchanged). Stored bindings are tracked in a single
 // pass per function: later reads of a bound name extend that call
 // site's chains, and shadowing or reassignment kills the name in its
 // scope. Evidence is capped per call site; overflow is stamped
@@ -31,6 +32,7 @@ type rustCallProjection struct {
 const (
 	rustProjectionMetaKey       = "rust_projection"
 	rustProjectionIncompleteKey = "rust_projection_incomplete"
+	rustProjectionPropagatesKey = "rust_projection_propagates"
 	rustProjectionChainLimit    = 24
 	rustProjectionVisitLimit    = 300000
 )
@@ -619,7 +621,10 @@ func stampRustCallProjection(edge *graph.Edge, projection rustCallProjection) {
 	if projection.Incomplete {
 		edge.Meta[rustProjectionIncompleteKey] = true
 	}
-	if projection.Propagates && graph.ReturnUsageOf(edge) == graph.ReturnUsageDiscarded {
-		edge.Meta[graph.MetaReturnUsage] = graph.ReturnUsageReturned
+	if projection.Propagates {
+		// Propagation is its own evidence key: the ordinary
+		// return-usage label stays as classified (a statement-level
+		// ? discards the Ok value but propagates the error).
+		edge.Meta[rustProjectionPropagatesKey] = true
 	}
 }

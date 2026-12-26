@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -50,13 +51,13 @@ func (r *VerifyResult) checkRustReturnProjections(g graph.Reader, node *graph.No
 	if len(consumers) == 0 {
 		return
 	}
-	oldType, oldOK := rustparams.ParseReturnType(stored, false, imports)
-	newType, newOK := rustparams.ParseReturnType(proposed, false, imports)
+	oldType, oldAsync, oldOK := rustparams.ParseReturnSignature(stored, imports)
+	newType, newAsync, newOK := rustparams.ParseReturnSignature(proposed, imports)
 	if !oldOK || !newOK {
 		r.addUnknown(fmt.Sprintf("%s: Rust return type unknown; projection compatibility unverified", node.ID))
 		return
 	}
-	if oldType.Key == newType.Key {
+	if oldType.Key == newType.Key && oldAsync == newAsync {
 		return
 	}
 	if len(consumers) > MaxVerifiedCallers {
@@ -64,6 +65,7 @@ func (r *VerifyResult) checkRustReturnProjections(g graph.Reader, node *graph.No
 		consumers = consumers[:MaxVerifiedCallers]
 	}
 	checker := newRustProjectionChecker(g, node, imports)
+	checker.oldAsync, checker.newAsync = oldAsync, newAsync
 	for _, consumer := range consumers {
 		e := consumer.edge
 		caller := g.GetNode(e.From)
@@ -92,6 +94,9 @@ type rustProjectionChecker struct {
 	g       graph.Reader
 	callee  *graph.Node
 	imports map[string]string
+
+	oldAsync bool
+	newAsync bool
 
 	typeCache   map[string]*rustparams.ProjectionType
 	resolveMemo map[string]*graph.Node
@@ -156,7 +161,7 @@ func parseRustProjectionStamp(stamp string) []struct {
 				steps = append(steps, rustProjectionStep{kind: raw, index: -1})
 			case strings.HasPrefix(raw, "f:") && len(raw) > 2:
 				steps = append(steps, rustProjectionStep{kind: "f", name: raw[2:], index: -1})
-			case strings.HasPrefix(raw, "t:") && rustAllDigits(raw[2:]):
+			case strings.HasPrefix(raw, "t:") && rustStampTupleIndex(raw[2:]):
 				steps = append(steps, rustProjectionStep{kind: "t", name: raw[2:], index: -1})
 			case raw == "i":
 				steps = append(steps, rustProjectionStep{kind: "i", index: -1})
@@ -184,43 +189,59 @@ func parseRustProjectionStamp(stamp string) []struct {
 	return chains
 }
 
-func rustAllDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
+// rustStampTupleIndex reports whether a stamped tuple index parses as
+// a plain non-negative decimal (the parser only emits digit spellings).
+func rustStampTupleIndex(s string) bool {
+	_, err := strconv.ParseUint(s, 10, 64)
+	return err == nil
 }
 
 // checkStamp returns a definite mismatch message, or the first chain
 // whose compatibility could not be proven.
 func (c *rustProjectionChecker) checkStamp(oldType, newType *rustparams.ProjectionType, stamp string) (mismatch, unknown string) {
-	for _, chain := range parseRustProjectionStamp(stamp) {
-		desc, verdict := c.walk(oldType, newType, chain.steps, chain.ctx)
-		render := func(steps []rustProjectionStep) string {
-			var parts []string
-			for _, s := range steps {
-				switch s.kind {
-				case "f":
-					parts = append(parts, "."+s.name)
-				case "t":
-					parts = append(parts, "."+s.name)
-				case "i":
-					if s.index >= 0 {
-						parts = append(parts, fmt.Sprintf("[%d]", s.index))
-					} else {
-						parts = append(parts, "[]")
-					}
-				default:
-					parts = append(parts, s.kind)
+	render := func(steps []rustProjectionStep) string {
+		var parts []string
+		for _, s := range steps {
+			switch s.kind {
+			case "f":
+				parts = append(parts, "."+s.name)
+			case "t":
+				parts = append(parts, "."+s.name)
+			case "i":
+				if s.index >= 0 {
+					parts = append(parts, fmt.Sprintf("[%d]", s.index))
+				} else {
+					parts = append(parts, "[]")
+				}
+			default:
+				parts = append(parts, s.kind)
+			}
+		}
+		return strings.Join(parts, "")
+	}
+	chains := parseRustProjectionStamp(stamp)
+	// Asyncness is part of the return shape: stored signatures spell
+	// the output type directly, so an async change is invisible to the
+	// type walk unless a chain actually awaits.
+	if c.oldAsync != c.newAsync {
+		for _, chain := range chains {
+			awaited := false
+			for _, s := range chain.steps {
+				if s.kind == "await" {
+					awaited = true
 				}
 			}
-			return strings.Join(parts, "")
+			if !awaited {
+				continue
+			}
+			if c.oldAsync && !c.newAsync && c.knownNonFuture(newType) {
+				return fmt.Sprintf("return changed from %s to %s: projection %s no longer valid (no longer async; %s is not a future)", oldType.Key, newType.Key, render(chain.steps), newType.Key), ""
+			}
+			return "", render(chain.steps) + " (asyncness changed)"
 		}
+	}
+	for _, chain := range chains {
+		desc, verdict := c.walk(oldType, newType, chain.steps, chain.ctx)
 		switch verdict {
 		case rustProjMismatch:
 			if mismatch == "" {
@@ -236,6 +257,64 @@ func (c *rustProjectionChecker) checkStamp(oldType, newType *rustparams.Projecti
 		}
 	}
 	return "", unknown
+}
+
+// hasTraitImpl reports whether the graph shows an `impl <trait> for
+// <candidate>` edge (unresolved::<trait> or a resolved trait node).
+func (c *rustProjectionChecker) hasTraitImpl(candidate *graph.Node, trait string) bool {
+	if candidate == nil {
+		return false
+	}
+	for _, e := range c.g.GetOutEdges(candidate.ID) {
+		if e.Kind != graph.EdgeImplements {
+			continue
+		}
+		if target := c.g.GetNode(e.To); target != nil && target.Name == trait {
+			return true
+		}
+		last := e.To
+		if i := strings.LastIndex(last, "::"); i >= 0 {
+			last = last[i+2:]
+		}
+		if last == trait {
+			return true
+		}
+	}
+	return false
+}
+
+// knownNonFuture reports whether a type provably cannot be awaited:
+// primitives, tuples, collections, Result/Option, and resolved
+// structs/enums with no Future impl in the graph.
+func (c *rustProjectionChecker) knownNonFuture(t *rustparams.ProjectionType) bool {
+	t = rustDerefType(t)
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case "tuple", "array", "slice":
+		return true
+	case "named":
+		switch t.Head {
+		case "Vec", "Option", "Result":
+			return true
+		}
+		if rustPrimitiveHeads[t.Head] {
+			return true
+		}
+		if candidate := c.resolveType(t); candidate != nil {
+			flavor, _ := candidate.Meta["type_flavor"].(string)
+			if flavor == "struct" || flavor == "enum" {
+				return !c.hasTraitImpl(candidate, "Future")
+			}
+			if flavor == "alias" {
+				if expanded := c.expandAlias(t, 0); expanded != nil && expanded != t {
+					return c.knownNonFuture(expanded)
+				}
+			}
+		}
+	}
+	return false
 }
 
 type rustProjVerdict int
@@ -339,10 +418,13 @@ func rustExplicitDeref(t *rustparams.ProjectionType) *rustparams.ProjectionType 
 }
 
 func (c *rustProjectionChecker) walkField(oldT, newT *rustparams.ProjectionType, name string, rest []rustProjectionStep, ctx byte) (string, rustProjVerdict) {
-	o := rustDerefType(oldT)
-	n := rustDerefType(newT)
+	o := c.expandAlias(rustDerefType(oldT), 0)
+	n := c.expandAlias(rustDerefType(newT), 0)
 	if o == nil || n == nil {
-		return "field receiver unresolved", rustProjUnknown
+		return "field receiver alias expansion unproven", rustProjUnknown
+	}
+	if n.Kind == "named" && (n.Head == "Option" || n.Head == "Result") && c.resolveType(n) == nil {
+		return fmt.Sprintf("%s has no field %q", n.Key, name), rustProjMismatch
 	}
 	if n.Kind == "tuple" {
 		return fmt.Sprintf("tuples have no field %q", name), rustProjMismatch
@@ -368,6 +450,9 @@ func (c *rustProjectionChecker) walkField(oldT, newT *rustparams.ProjectionType,
 		if oldResolved && !oldStruct {
 			return fmt.Sprintf("field %q on %s is unproven", name, n.Head), rustProjUnknown
 		}
+		if c.hasTraitImpl(c.resolveType(n), "Deref") {
+			return fmt.Sprintf("field %q on %s may come through Deref", name, n.Head), rustProjUnknown
+		}
 		return fmt.Sprintf("%s has no field %q", n.Head, name), rustProjMismatch
 	}
 	oldType, oldHas := oldFields[name]
@@ -379,14 +464,17 @@ func (c *rustProjectionChecker) walkField(oldT, newT *rustparams.ProjectionType,
 	}
 	newFieldType, newHas := newFields[name]
 	if !newHas {
+		if c.hasTraitImpl(c.resolveType(n), "Deref") {
+			return fmt.Sprintf("field %q on %s may come through Deref", name, n.Head), rustProjUnknown
+		}
 		return fmt.Sprintf("%s has no field %q", n.Head, name), rustProjMismatch
 	}
-	return c.walkFieldTypes(oldType, newFieldType, name, rest, ctx)
+	return c.walkFieldTypes(oldType, newFieldType, name, o, n, rest, ctx)
 }
 
-func (c *rustProjectionChecker) walkFieldTypes(oldType, newType, name string, rest []rustProjectionStep, ctx byte) (string, rustProjVerdict) {
-	oldParsed := c.parseFieldType(oldType)
-	newParsed := c.parseFieldType(newType)
+func (c *rustProjectionChecker) walkFieldTypes(oldType, newType, name string, oldUsage, newUsage *rustparams.ProjectionType, rest []rustProjectionStep, ctx byte) (string, rustProjVerdict) {
+	oldParsed := c.substituteUsage(oldUsage, c.parseFieldType(oldType))
+	newParsed := c.substituteUsage(newUsage, c.parseFieldType(newType))
 	if oldParsed == nil || newParsed == nil {
 		if ctx == 'd' && len(rest) == 0 {
 			return "", rustProjOK // field existence is proven; its payload is discarded
@@ -408,6 +496,9 @@ func rustKnownNonFieldable(t *rustparams.ProjectionType, c *rustProjectionChecke
 		if rustPrimitiveHeads[t.Head] {
 			return true
 		}
+		if (t.Head == "Vec" || t.Head == "Option" || t.Head == "Result") && c.resolveType(t) == nil {
+			return true
+		}
 		if _, resolved, isStruct := c.fieldsOf(t, 0); resolved && !isStruct {
 			return true
 		}
@@ -416,10 +507,10 @@ func rustKnownNonFieldable(t *rustparams.ProjectionType, c *rustProjectionChecke
 }
 
 func (c *rustProjectionChecker) walkTupleIndex(oldT, newT *rustparams.ProjectionType, k int, name string, rest []rustProjectionStep, ctx byte) (string, rustProjVerdict) {
-	o := rustDerefType(oldT)
-	n := rustDerefType(newT)
+	o := c.expandAlias(rustDerefType(oldT), 0)
+	n := c.expandAlias(rustDerefType(newT), 0)
 	if o == nil || n == nil {
-		return "tuple index receiver unresolved", rustProjUnknown
+		return "tuple index receiver alias expansion unproven", rustProjUnknown
 	}
 	if n.Kind == "tuple" {
 		if k >= len(n.Elems) {
@@ -440,7 +531,7 @@ func (c *rustProjectionChecker) walkTupleIndex(oldT, newT *rustparams.Projection
 			newFieldType, newHas := newFields[name]
 			oldFieldType, oldHas := oldFields[name]
 			if !newHas {
-				if !oldResolved || !oldStruct || !oldHas {
+				if !oldResolved || !oldStruct || !oldHas || c.hasTraitImpl(c.resolveType(n), "Deref") {
 					return fmt.Sprintf("tuple index %s on %s is unproven", name, n.Head), rustProjUnknown
 				}
 				return fmt.Sprintf("%s has no field %s", n.Head, name), rustProjMismatch
@@ -448,7 +539,7 @@ func (c *rustProjectionChecker) walkTupleIndex(oldT, newT *rustparams.Projection
 			if !oldResolved || !oldStruct || !oldHas {
 				return fmt.Sprintf("tuple index %s on the old type %s is unproven", name, o.Head), rustProjUnknown
 			}
-			return c.walkFieldTypes(oldFieldType, newFieldType, name, rest, ctx)
+			return c.walkFieldTypes(oldFieldType, newFieldType, name, o, n, rest, ctx)
 		}
 		return fmt.Sprintf("tuple index %s on %s is unproven", name, n.Key), rustProjUnknown
 	}
@@ -498,6 +589,11 @@ func rustIndexElem(t *rustparams.ProjectionType) (*rustparams.ProjectionType, st
 }
 
 func (c *rustProjectionChecker) walkIndex(oldT, newT *rustparams.ProjectionType, index int, rest []rustProjectionStep, ctx byte) (string, rustProjVerdict) {
+	oldT = c.expandAlias(oldT, 0)
+	newT = c.expandAlias(newT, 0)
+	if oldT == nil || newT == nil {
+		return "index receiver alias expansion unproven", rustProjUnknown
+	}
 	n := rustDerefType(newT)
 	if n != nil && n.Kind == "array" && n.Len >= 0 && index >= n.Len {
 		if o := rustDerefType(oldT); o != nil && o.Kind == "array" && o.Len >= 0 && index >= o.Len {
@@ -527,26 +623,32 @@ const (
 	rustTryKnown
 )
 
-func (c *rustProjectionChecker) tryInner(t *rustparams.ProjectionType, depth int) (*rustparams.ProjectionType, rustTryState, string) {
+// tryInner returns the Ok/Some payload type and, for Result, the error
+// type (nil when the spelling carries none, read as ()).
+func (c *rustProjectionChecker) tryInner(t *rustparams.ProjectionType, depth int) (*rustparams.ProjectionType, *rustparams.ProjectionType, rustTryState, string) {
 	t = rustParenUnwrap(t)
 	if t == nil || depth > 4 {
-		return nil, rustTryUnknown, ""
+		return nil, nil, rustTryUnknown, ""
 	}
 	switch t.Kind {
 	case "tuple", "array", "slice":
-		return nil, rustTryNever, ""
+		return nil, nil, rustTryNever, ""
 	case "named":
 		switch t.Head {
 		case "Result", "Option":
 			if len(t.Args) > 0 {
-				return t.Args[0], rustTryKnown, t.Head
+				var errType *rustparams.ProjectionType
+				if t.Head == "Result" && len(t.Args) > 1 {
+					errType = t.Args[1]
+				}
+				return t.Args[0], errType, rustTryKnown, t.Head
 			}
-			return nil, rustTryUnknown, ""
+			return nil, nil, rustTryUnknown, ""
 		case "Vec":
-			return nil, rustTryNever, ""
+			return nil, nil, rustTryNever, ""
 		}
 		if rustPrimitiveHeads[t.Head] {
-			return nil, rustTryNever, ""
+			return nil, nil, rustTryNever, ""
 		}
 		if candidate := c.resolveType(t); candidate != nil {
 			flavor, _ := candidate.Meta["type_flavor"].(string)
@@ -554,20 +656,31 @@ func (c *rustProjectionChecker) tryInner(t *rustparams.ProjectionType, depth int
 			case "alias":
 				if target, _ := candidate.Meta["aliases"].(string); target != "" {
 					if parsed := c.parseFieldType(target); parsed != nil {
-						return c.tryInner(parsed, depth+1)
+						sub := c.substituteFor(candidate, t.Args, parsed)
+						if sub == nil {
+							return nil, nil, rustTryUnknown, ""
+						}
+						return c.tryInner(sub, depth+1)
 					}
 				}
 			case "struct", "enum":
-				return nil, rustTryNever, ""
+				return nil, nil, rustTryNever, ""
 			}
 		}
 	}
-	return nil, rustTryUnknown, ""
+	return nil, nil, rustTryUnknown, ""
+}
+
+func rustErrorKey(t *rustparams.ProjectionType) string {
+	if t == nil {
+		return "()"
+	}
+	return t.Key
 }
 
 func (c *rustProjectionChecker) walkTry(oldT, newT *rustparams.ProjectionType, rest []rustProjectionStep, ctx byte) (string, rustProjVerdict) {
-	oldInner, oldState, oldHead := c.tryInner(oldT, 0)
-	newInner, newState, newHead := c.tryInner(newT, 0)
+	oldInner, oldErr, oldState, oldHead := c.tryInner(oldT, 0)
+	newInner, newErr, newState, newHead := c.tryInner(newT, 0)
 	if newState == rustTryNever {
 		return fmt.Sprintf("? requires a Result or Option, not %s", newT.Key), rustProjMismatch
 	}
@@ -579,6 +692,9 @@ func (c *rustProjectionChecker) walkTry(oldT, newT *rustparams.ProjectionType, r
 	}
 	if oldHead != newHead {
 		return fmt.Sprintf("? propagation changed from %s to %s", oldHead, newHead), rustProjUnknown
+	}
+	if oldHead == "Result" && rustErrorKey(oldErr) != rustErrorKey(newErr) {
+		return fmt.Sprintf("? error type changed from %s to %s; From conversion unproven", rustErrorKey(oldErr), rustErrorKey(newErr)), rustProjUnknown
 	}
 	return c.walk(oldInner, newInner, rest, ctx)
 }
@@ -614,6 +730,257 @@ func (c *rustProjectionChecker) walkAwait(oldT, newT *rustparams.ProjectionType,
 	}
 }
 
+// typeParamsOf returns a declaration's type parameter names in
+// declaration order. indexed is false when the graph does not prove
+// the order (older indexes without rust_tparam_index, duplicates, or
+// gaps); the names are still returned for mention detection.
+func (c *rustProjectionChecker) typeParamsOf(candidate *graph.Node) (names []string, indexed bool) {
+	if candidate == nil {
+		return nil, true
+	}
+	type param struct {
+		name  string
+		index int
+		ok    bool
+	}
+	var params []param
+	seen := map[string]bool{}
+	for _, e := range c.g.GetInEdges(candidate.ID) {
+		if e.Kind != graph.EdgeMemberOf {
+			continue
+		}
+		pn := c.g.GetNode(e.From)
+		if pn == nil || pn.Kind != graph.KindGenericParam || pn.Name == "" || seen[pn.Name] {
+			continue
+		}
+		seen[pn.Name] = true
+		idx, ok := rustTparamIndex(pn)
+		params = append(params, param{pn.Name, idx, ok})
+	}
+	if len(params) == 0 {
+		return nil, true
+	}
+	indexed = true
+	used := map[int]bool{}
+	for _, p := range params {
+		if !p.ok || p.index < 0 || p.index >= len(params) || used[p.index] {
+			indexed = false
+		}
+		used[p.index] = true
+	}
+	if !indexed {
+		for _, p := range params {
+			names = append(names, p.name)
+		}
+		return names, false
+	}
+	names = make([]string, len(params))
+	for _, p := range params {
+		names[p.index] = p.name
+	}
+	return names, true
+}
+
+func rustTparamIndex(node *graph.Node) (int, bool) {
+	switch v := node.Meta["rust_tparam_index"].(type) {
+	case int:
+		return v, true
+	case int64:
+		return int(v), true
+	case float64:
+		return int(v), v == float64(int(v))
+	}
+	return 0, false
+}
+
+func rustMentionsParam(t *rustparams.ProjectionType, names map[string]bool) bool {
+	if t == nil || len(names) == 0 {
+		return false
+	}
+	if t.Kind == "named" && len(t.Args) == 0 && names[t.Head] {
+		return true
+	}
+	for _, arg := range t.Args {
+		if rustMentionsParam(arg, names) {
+			return true
+		}
+	}
+	for _, elem := range t.Elems {
+		if rustMentionsParam(elem, names) {
+			return true
+		}
+	}
+	return rustMentionsParam(t.Elem, names) || rustMentionsParam(t.Inner, names) || rustMentionsParam(t.Item, names)
+}
+
+func rustStructuralKey(t *rustparams.ProjectionType) string {
+	if t == nil {
+		return "?"
+	}
+	var b strings.Builder
+	var write func(*rustparams.ProjectionType)
+	write = func(x *rustparams.ProjectionType) {
+		if x == nil {
+			b.WriteString("?")
+			return
+		}
+		switch x.Kind {
+		case "named":
+			b.WriteString(x.Path)
+			if len(x.Args) > 0 {
+				b.WriteString("<")
+				for i, arg := range x.Args {
+					if i > 0 {
+						b.WriteString(",")
+					}
+					write(arg)
+				}
+				b.WriteString(">")
+			}
+		case "tuple":
+			b.WriteString("(")
+			for i, elem := range x.Elems {
+				if i > 0 {
+					b.WriteString(",")
+				}
+				write(elem)
+			}
+			b.WriteString(")")
+		case "array":
+			b.WriteString("[")
+			write(x.Elem)
+			b.WriteString(";")
+			if x.Len >= 0 {
+				b.WriteString(strconv.Itoa(x.Len))
+			}
+			b.WriteString("]")
+		case "slice":
+			b.WriteString("[")
+			write(x.Elem)
+			b.WriteString("]")
+		case "ref":
+			b.WriteString("&")
+			write(x.Inner)
+		case "ptr":
+			b.WriteString("*const ")
+			write(x.Inner)
+		case "paren":
+			write(x.Inner)
+		default:
+			b.WriteString(x.Key)
+		}
+		if x.Item != nil {
+			b.WriteString("#")
+			write(x.Item)
+		}
+	}
+	write(t)
+	return b.String()
+}
+
+func rustSubstituteType(t *rustparams.ProjectionType, subst map[string]*rustparams.ProjectionType) (*rustparams.ProjectionType, bool) {
+	if t == nil {
+		return nil, false
+	}
+	if t.Kind == "named" && len(t.Args) == 0 && t.Item == nil {
+		if rep, ok := subst[t.Head]; ok {
+			return rep, true
+		}
+	}
+	out := *t
+	if len(out.Args) > 0 {
+		out.Args = slices.Clone(out.Args)
+	}
+	if len(out.Elems) > 0 {
+		out.Elems = slices.Clone(out.Elems)
+	}
+	changed := false
+	mapOne := func(child *rustparams.ProjectionType) *rustparams.ProjectionType {
+		next, did := rustSubstituteType(child, subst)
+		if did {
+			changed = true
+		}
+		return next
+	}
+	for i, arg := range out.Args {
+		out.Args[i] = mapOne(arg)
+	}
+	for i, elem := range out.Elems {
+		out.Elems[i] = mapOne(elem)
+	}
+	out.Elem = mapOne(out.Elem)
+	out.Inner = mapOne(out.Inner)
+	out.Item = mapOne(out.Item)
+	if changed {
+		out.Key = rustStructuralKey(&out)
+	}
+	return &out, changed
+}
+
+// substituteFor replaces a declaration's type parameters in parsed
+// with the usage's actual arguments. It returns nil when parsed
+// mentions a parameter whose argument (or declared order) is unproven.
+func (c *rustProjectionChecker) substituteFor(candidate *graph.Node, args []*rustparams.ProjectionType, parsed *rustparams.ProjectionType) *rustparams.ProjectionType {
+	if parsed == nil {
+		return nil
+	}
+	names, indexed := c.typeParamsOf(candidate)
+	if len(names) == 0 {
+		return parsed
+	}
+	subst := map[string]*rustparams.ProjectionType{}
+	unavailable := map[string]bool{}
+	for i, name := range names {
+		if indexed && i < len(args) {
+			subst[name] = args[i]
+		} else {
+			unavailable[name] = true
+		}
+	}
+	if rustMentionsParam(parsed, unavailable) {
+		return nil
+	}
+	out, _ := rustSubstituteType(parsed, subst)
+	return out
+}
+
+func (c *rustProjectionChecker) substituteUsage(usage, parsed *rustparams.ProjectionType) *rustparams.ProjectionType {
+	if parsed == nil || usage == nil {
+		return parsed
+	}
+	return c.substituteFor(c.resolveType(usage), usage.Args, parsed)
+}
+
+// expandAlias follows alias declarations with substitution applied.
+// It returns nil when an alias target mentions a parameter whose
+// argument is unproven.
+func (c *rustProjectionChecker) expandAlias(t *rustparams.ProjectionType, depth int) *rustparams.ProjectionType {
+	if t == nil || depth > 4 || t.Kind != "named" {
+		return t
+	}
+	candidate := c.resolveType(t)
+	if candidate == nil {
+		return t
+	}
+	flavor, _ := candidate.Meta["type_flavor"].(string)
+	if flavor != "alias" {
+		return t
+	}
+	target, _ := candidate.Meta["aliases"].(string)
+	if target == "" {
+		return t
+	}
+	parsed := c.parseFieldType(target)
+	if parsed == nil {
+		return t
+	}
+	sub := c.substituteFor(candidate, t.Args, parsed)
+	if sub == nil {
+		return nil
+	}
+	return c.expandAlias(sub, depth+1)
+}
+
 // fieldsOf resolves a named type to its declared fields (name -> field
 // type text) when the graph proves the declaration. resolved=false
 // means the graph does not know the type. struct=false with
@@ -645,7 +1012,11 @@ func (c *rustProjectionChecker) fieldsOf(t *rustparams.ProjectionType, depth int
 		if parsed == nil {
 			return nil, false, false
 		}
-		return c.fieldsOf(parsed, depth+1)
+		sub := c.substituteFor(candidate, t.Args, parsed)
+		if sub == nil {
+			return nil, false, false
+		}
+		return c.fieldsOf(sub, depth+1)
 	case "enum":
 		return map[string]string{}, true, false
 	case "struct":

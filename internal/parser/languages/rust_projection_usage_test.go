@@ -146,8 +146,10 @@ async fn caller() -> Result<(), ()> {
 
 	stamp, edge := rustProjectionStampFor(t, result.Edges, "fetch")
 	assert.Contains(t, stamp, "await,?;d")
-	assert.Equal(t, graph.ReturnUsageReturned, graph.ReturnUsageOf(edge),
-		"an await? statement propagates its error; it is not a whole-value discard")
+	assert.Equal(t, graph.ReturnUsageDiscarded, graph.ReturnUsageOf(edge),
+		"return-usage classification is unchanged: the Ok value is discarded")
+	assert.Equal(t, true, edge.Meta["rust_projection_propagates"],
+		"propagation is recorded in its own evidence key")
 
 	_, edge = rustProjectionStampFor(t, result.Edges, "plain")
 	assert.Equal(t, graph.ReturnUsageDiscarded, graph.ReturnUsageOf(edge),

@@ -278,13 +278,15 @@ func emitRustGenericParamNodes(ownerID string, funcNode *sitter.Node, src []byte
 	if len(tparams) == 0 {
 		return
 	}
-	for _, tp := range tparams {
+	for i, tp := range tparams {
 		name := tp["name"]
 		if name == "" {
 			continue
 		}
 		gpID := ownerID + "#tparam:" + name
-		meta := map[string]any{}
+		// Declaration order, so consumers can align a type's
+		// arguments with these parameters without guessing.
+		meta := map[string]any{"rust_tparam_index": i}
 		if b := tp["bound"]; b != "" {
 			meta["bound"] = b
 		}

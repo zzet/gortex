@@ -4,9 +4,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
-	"github.com/zzet/gortex/internal/parser/tsitter/rust"
 )
 
 // ProjectionType is a structural view of one Rust type expression for
@@ -34,16 +32,41 @@ type ProjectionType struct {
 // the stored spelling ("fn f(x: u8) -> Vec<Old>"). A signature with no
 // return type returns the unit tuple. The boolean is false when the
 // signature does not parse as one complete declaration.
-func ParseReturnType(signature string, foreign bool, imports map[string]string) (*ProjectionType, bool) {
-	fn, src, effective, closeTree, ok := parseProjectionFn(signature, imports)
+func ParseReturnType(signature string, imports map[string]string) (*ProjectionType, bool) {
+	ret, _, ok := ParseReturnSignature(signature, imports)
+	return ret, ok
+}
+
+// ParseReturnSignature additionally reports whether the declaration is
+// async: stored async signatures spell the output type directly, so
+// asyncness is evidence a return-type comparison must carry separately.
+func ParseReturnSignature(signature string, imports map[string]string) (*ProjectionType, bool, bool) {
+	fn, src, effective, closeTree, ok := parseRustDeclaration(signature, imports)
 	if !ok {
-		return nil, false
+		return nil, false, false
 	}
 	defer closeTree()
-	if rt := fn.ChildByFieldName("return_type"); rt != nil {
-		return projectionType(rt, src, effective), true
+	async := false
+	mods := fn.ChildByFieldName("function_modifiers")
+	if mods == nil {
+		for i := 0; i < int(fn.ChildCount()); i++ {
+			if c := fn.Child(i); c != nil && c.Type() == "function_modifiers" {
+				mods = c
+				break
+			}
+		}
 	}
-	return &ProjectionType{Key: "()", Kind: "tuple", Len: 0}, true
+	if mods != nil {
+		for _, word := range strings.Fields(mods.Content(src)) {
+			if word == "async" {
+				async = true
+			}
+		}
+	}
+	if rt := fn.ChildByFieldName("return_type"); rt != nil {
+		return projectionType(rt, src, effective), async, true
+	}
+	return &ProjectionType{Key: "()", Kind: "tuple", Len: 0}, async, true
 }
 
 // ParseTypeText parses a standalone type spelling (a struct field's
@@ -53,56 +76,7 @@ func ParseTypeText(text string, imports map[string]string) (*ProjectionType, boo
 	if text == "" {
 		return nil, false
 	}
-	return ParseReturnType("fn __projection_check() -> "+text, false, imports)
-}
-
-// parseProjectionFn mirrors ParseWithImports' declaration finding so the
-// projection view sees the same grammar evidence as parameter checks.
-func parseProjectionFn(signature string, imports map[string]string) (*sitter.Node, []byte, map[string]string, func(), bool) {
-	sig := strings.TrimSpace(signature)
-	if sig == "" {
-		return nil, nil, nil, nil, false
-	}
-	src := append([]byte(sig), '\n', ';')
-	tree, err := parser.ParseFile(src, rust.GetLanguage())
-	if err != nil {
-		return nil, nil, nil, nil, false
-	}
-	fail := func() (*sitter.Node, []byte, map[string]string, func(), bool) {
-		tree.Close()
-		return nil, nil, nil, nil, false
-	}
-	root := tree.RootNode()
-	if root.HasError() {
-		return fail()
-	}
-	var fn *sitter.Node
-	for item := range root.NamedChildren() {
-		switch item.Type() {
-		case "line_comment", "block_comment", "attribute_item":
-			if fn != nil {
-				return fail()
-			}
-		case "empty_statement":
-			if int(item.StartByte()) != len(src)-1 {
-				return fail()
-			}
-		case "function_item", "function_signature_item":
-			if fn != nil {
-				return fail()
-			}
-			fn = item
-		default:
-			return fail()
-		}
-	}
-	if fn == nil {
-		return fail()
-	}
-	if len(imports) != 0 {
-		imports = unshadowedImports(imports, fn.ChildByFieldName("type_parameters"), src)
-	}
-	return fn, src, imports, func() { tree.Close() }, true
+	return ParseReturnType("fn __projection_check() -> "+text, imports)
 }
 
 func projectionKey(n *sitter.Node, src []byte, imports map[string]string) string {
