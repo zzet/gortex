@@ -268,13 +268,22 @@ func (idx *rustMountIndex) typeMethod(owner *graph.Node, step string, ownerModul
 	}
 	if match == nil && !ambiguous {
 		plausible := false
+		var traits map[string]bool
 		for _, n := range idx.g.FindNodesByNameInRepo(step, owner.RepoPrefix) {
 			if n == nil {
 				continue
 			}
 			receiver, _ := n.Meta["receiver"].(string)
 			if n.Meta["trait_decl"] == "true" {
-				plausible = true // default method may apply; unknown, never guess
+				// Default method: bind only on exact implements
+				// evidence for the declaring trait; otherwise this
+				// candidate is not the owner's at all (miss).
+				if traits == nil {
+					traits = idx.ownerTraits(owner, members)
+				}
+				if traits[rustTraitBaseName(receiver)] {
+					consider(n)
+				}
 				continue
 			}
 			if rustCrateOf(n.FilePath) != rustCrateOf(owner.FilePath) {
@@ -306,6 +315,46 @@ func (idx *rustMountIndex) typeMethod(owner *graph.Node, step string, ownerModul
 	}
 	idx.methodCache[key] = result
 	return result.node, result.state
+}
+
+// rustTraitBaseName: bare trait name from an edge target in any form
+// (unresolved::Decide, unresolved::Decide.method, <file>::Decide).
+func rustTraitBaseName(s string) string {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "unresolved::")
+	if i := strings.LastIndex(s, "::"); i >= 0 {
+		s = s[i+2:]
+	}
+	if i := strings.IndexAny(s, ".<"); i >= 0 {
+		s = s[:i]
+	}
+	return s
+}
+
+// ownerTraits: traits the owner implements — EdgeImplements out-edges
+// (parser emits unresolved::Trait; scoped seeds may type the target
+// node id) and traits of its MemberOf methods via Overrides edges.
+func (idx *rustMountIndex) ownerTraits(owner *graph.Node, members []*graph.Node) map[string]bool {
+	traits := make(map[string]bool)
+	for _, e := range idx.g.GetOutEdges(owner.ID) {
+		if e.Kind == graph.EdgeImplements {
+			if name := rustTraitBaseName(e.To); name != "" {
+				traits[name] = true
+			}
+		}
+	}
+	for _, m := range members {
+		if m == nil {
+			continue
+		}
+		for _, e := range idx.g.GetOutEdges(m.ID) {
+			if e.Kind == graph.EdgeOverrides {
+				if name := rustTraitBaseName(strings.TrimPrefix(e.To, "unresolved::")); name != "" {
+					traits[name] = true
+				}
+			}
+		}
+	}
+	return traits
 }
 
 func (idx *rustMountIndex) fileUsesOf(file string) rustFileUses {

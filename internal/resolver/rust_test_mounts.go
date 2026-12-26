@@ -26,6 +26,10 @@ type rustTestModule struct {
 	// test (built without cfg(test)); read via m.root.
 	libraryContext bool
 	lazyDir        string // library subtrees are opened only along a lookup path
+	// pathJump memoises whether this subtree contains a #[path]
+	// declaration (subtreeHasPathJump); checked is its guard.
+	pathJump        bool
+	pathJumpChecked bool
 }
 
 type rustMountIndex struct {
@@ -551,14 +555,48 @@ func (idx *rustMountIndex) libraryModules(lib *rustTestModule, site rustMountSit
 		}
 		for _, name := range slices.Sorted(maps.Keys(m.children)) {
 			child := m.children[name]
+			// Filesystem hierarchy alone must not prune: a #[path]
+			// declaration can jump to a file outside the child's
+			// directory tree (e.g. a sibling), so a subtree holding
+			// any #[path] declaration is always descended into.
 			if child.file == m.file || child.file == site.file ||
 				strings.HasPrefix(site.file, child.lazyDir+"/") ||
-				(child.lazyDir != "" && strings.HasPrefix(site.file, strings.TrimSuffix(child.lazyDir, ".rs")+"/")) {
+				(child.lazyDir != "" && strings.HasPrefix(site.file, strings.TrimSuffix(child.lazyDir, ".rs")+"/")) ||
+				idx.subtreeHasPathJump(child) {
 				stack = append(stack, child)
 			}
 		}
 	}
 	return found
+}
+
+// subtreeHasPathJump reports whether m's subtree contains a #[path]
+// declaration, expanding lazy modules along the way. Memoised on the
+// module (objects persist for one index build), so later walks prune
+// by proven jump reachability rather than by filesystem hierarchy or
+// by whether an earlier walk happened to expand the node.
+func (idx *rustMountIndex) subtreeHasPathJump(m *rustTestModule) bool {
+	if m.pathJumpChecked {
+		return m.pathJump
+	}
+	m.pathJumpChecked = true // pre-set: a cycle would read as no jump
+	if m.lazyDir != "" {
+		idx.expand(m, m.lazyDir, true)
+		m.lazyDir = ""
+	}
+	for _, decl := range idx.decls[m.rustMountSite] {
+		if decl != nil && decl.Meta["rust_module_path"] != nil {
+			m.pathJump = true
+			return true
+		}
+	}
+	for _, child := range m.children {
+		if idx.subtreeHasPathJump(child) {
+			m.pathJump = true
+			return true
+		}
+	}
+	return false
 }
 
 // hasActivePackageAncestor: the nearest processed package containing

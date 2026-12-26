@@ -31,7 +31,7 @@ impl Decide for Book {}`
 		"app/src/lib.rs": lib,
 		"app/tests/common/mod.rs": `use app::{Book, Decide, Plain};
 pub fn scenario() { let b = Book; b.decide(); }
-pub fn plain() { let p = Plain; p.decide(); }`,
+pub fn plain(p: &Plain) { p.decide(); }`,
 		"app/tests/profile.rs": "#[path = \"common/mod.rs\"] mod common;\n#[test] fn run() {}",
 	})
 	g := idx.graph
@@ -80,7 +80,7 @@ func TestRustMountMethodReexportedOwnerProven(t *testing.T) {
 		"app/src/decoy/mod.rs":    "pub mod book; pub use book::Book;",
 		"app/src/decoy/book.rs":   "pub struct Book;",
 		"app/src/decoy_impl2.rs":  "use crate::decoy::book::Book;\nimpl Book { pub fn decide(&self) {} }",
-		"app/tests/common/mod.rs": "use app::Book;\npub fn scenario() { let b = Book; b.decide(); }",
+		"app/tests/common/mod.rs": "use app::Book;\npub fn scenario(b: &Book) { b.decide(); }",
 		"app/tests/profile.rs":    "#[path = \"common/mod.rs\"] mod common;\n#[test] fn run() {}",
 	})
 	g := idx.graph

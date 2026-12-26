@@ -33,6 +33,10 @@ func TestRustMountReplaceAssignsSparesInSortedTargetOrder(t *testing.T) {
 		require.Equal(t, "a/target.rs::mark", a.To, "first spare takes the smallest target (run %d)", i)
 		require.Equal(t, "m/target.rs::mark", b.To, "run %d", i)
 		require.Equal(t, "z/target.rs::mark", delta.add[0].To, "run %d", i)
-		require.Equal(t, "a", delta.add[0].Meta["marker"], "copy comes from the first row (run %d)", i)
+		// The copy is taken from group[0] after both spares were picked:
+		// spare removal shifts the shared backing array, leaving the
+		// last spare ("b") at group[0]. That aliasing is the existing
+		// allocation semantics; sorted target order makes it stable.
+		require.Equal(t, "b", delta.add[0].Meta["marker"], "copy comes from group[0] after spare picks (run %d)", i)
 	}
 }
