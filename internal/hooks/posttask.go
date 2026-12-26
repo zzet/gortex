@@ -247,32 +247,32 @@ func (c *changeSet) relationsLine() string {
 // detect_changes (nil changes) is reported the same way instead of as
 // silence, except to a session that recorded no writes: it has no change set
 // to warn about. lagging is false when the change set is complete.
-func laggingChangesBriefing(heading string, scope sessionScope, changes *changeSet, includeHunks bool) (briefing string, lagging bool) {
+func laggingChangesBriefing(heading string, scope sessionScope, changes *changeSet, includeHunks bool) (stopReport, bool) {
 	line := fmt.Sprintf("relations: pending (detect_changes did not answer within %v)", detectChangesBudget)
 	why := ""
 	var files []string
 	var attr attribution
 	if changes == nil {
 		if scope.SessionID != "" && len(loadSessionState(scope.SessionID).WrittenPaths) == 0 {
-			return "", true
+			return stopReport{}, true
 		}
 	} else if changes.FilesPending {
 		line = fmt.Sprintf("relations: pending (detect_changes answered within %v before listing the changed files)", detectChangesBudget)
 		if written, ok := writesInDiffedRepo(scope, changes); ok {
 			if len(written.OwnedFiles) == 0 {
-				return "", true
+				return stopReport{}, true
 			}
 			files, attr = written.OwnedFiles, written
 		}
 	} else {
 		if line = changes.relationsLine(); line == "" {
-			return "", false
+			return stopReport{}, false
 		}
 		why = " the graph is still publishing edits, so"
 		files = changes.ChangedFiles
 		if attr = attributeChanges(scope, changes); attr.Attributed {
 			if len(attr.OwnedFiles) == 0 {
-				return "", true
+				return stopReport{}, true
 			}
 			files = attr.OwnedFiles
 		}
@@ -298,11 +298,13 @@ func laggingChangesBriefing(heading string, scope sessionScope, changes *changeS
 			fmt.Fprintf(&sb, "- `%s`%s\n", hookLabel(f), by)
 		}
 	}
+	var report stopReport
 	if includeHunks && len(attr.verified) > 0 {
 		sb.WriteString("\n")
-		sb.WriteString(renderSessionHunks(changes.RepoRoot, attr))
+		report.Hunks = renderSessionHunks(changes.RepoRoot, attr)
 	}
-	return sb.String(), true
+	report.Body = sb.String()
+	return report, true
 }
 
 // briefingScope names the working tree detect_changes actually diffed.
@@ -416,19 +418,18 @@ func renderUnattributedFiles(attr attribution) string {
 	return out + "\n"
 }
 
-// stopReport is a Stop briefing split where the repeat gate needs it: the
-// session-scoped body, the contract section (which repeats across unrelated
-// turns, so it is shown once until it changes) and the closing note.
-// All three are empty when there is nothing to report.
+// stopReport keeps the independently gated hunks and contract findings
+// separate from the body. The closing note is not part of the repeat key.
 type stopReport struct {
 	Body      string
+	Hunks     hunkReport
 	Contracts string
 	Footer    string
 }
 
 // text assembles the full briefing.
 func (r stopReport) text() string {
-	return r.Body + r.Contracts + r.Footer
+	return r.Body + r.Hunks.text + r.Contracts + r.Footer
 }
 
 // riskNote qualifies the risk tier: detect_changes and explain_change_impact
@@ -455,7 +456,7 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 		return stopReport{}
 	}
 	if briefing, lagging := laggingChangesBriefing("## Gortex Working-Tree Diagnostics", scope, changes, true); lagging {
-		return stopReport{Body: briefing}
+		return briefing
 	}
 
 	if len(changes.ChangedSymbols) == 0 && len(changes.ChangedFiles) == 0 {
@@ -471,8 +472,11 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 		if len(attr.verified) == 0 {
 			return stopReport{}
 		}
-		return stopReport{Body: "## Gortex Post-Task Diagnostics\n\n" +
-			renderSessionHunks(changes.RepoRoot, attr) + renderFileWriters(attr) + renderUnattributedFiles(attr)}
+		return stopReport{
+			Body:   "## Gortex Post-Task Diagnostics\n\n" + renderFileWriters(attr) + renderUnattributedFiles(attr),
+			Hunks:  renderSessionHunks(changes.RepoRoot, attr),
+			Footer: "_For information only. No reply is needed._\n",
+		}
 	}
 
 	ids := changedSymbolIDs(symbols)
@@ -501,13 +505,14 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 	}
 
 	var sb strings.Builder
+	var report stopReport
 	if attr.Attributed {
 		// Only now is "post-task" a true description of the content.
 		sb.WriteString("## Gortex Post-Task Diagnostics\n\n")
 		fmt.Fprintf(&sb, "**%s:** %d symbol(s) across %d file(s) in %s — risk `%s`%s.\n\n",
 			heading, len(symbols), len(attr.OwnedFiles), briefingScope(changes.Repo, changes.RepoRoot), risk, riskNote)
 		sb.WriteString(renderFileWriters(attr))
-		sb.WriteString(renderSessionHunks(changes.RepoRoot, attr))
+		report.Hunks = renderSessionHunks(changes.RepoRoot, attr)
 		sb.WriteString(renderUnattributedFiles(attr))
 	} else {
 		sb.WriteString("## Gortex Working-Tree Diagnostics\n\n")
@@ -559,7 +564,7 @@ func buildPostTaskReport(port int, scope sessionScope) stopReport {
 		sb.WriteString(flags)
 		sb.WriteString("\n")
 	}
-	report := stopReport{Body: sb.String()}
+	report.Body = sb.String()
 
 	// Contract mismatches, in this session's files when they are known.
 	if contracts := renderContractMismatches(port, attr, changes.Repo); contracts != "" {
@@ -606,7 +611,7 @@ func buildMutationBriefing(port int, scope sessionScope) string {
 		return ""
 	}
 	if briefing, lagging := laggingChangesBriefing("## Gortex mutation follow-up", scope, changes, false); lagging {
-		return briefing
+		return briefing.Body
 	}
 	if len(changes.ChangedSymbols) == 0 {
 		return ""

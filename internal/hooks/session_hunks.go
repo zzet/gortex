@@ -25,19 +25,25 @@ const (
 	hunkDiffBytes   = 512 << 10
 )
 
+type hunkReport struct {
+	text     string
+	timedOut bool
+}
+
 // renderSessionHunks is independent of graph publication. The daemon supplies
 // the tree and file list; only disk, Git and the verified chain decide which
 // hunks belong to the session. No source leaves this invocation.
-func renderSessionHunks(repoRoot string, attr attribution) string {
+func renderSessionHunks(repoRoot string, attr attribution) hunkReport {
 	if len(attr.verified) == 0 {
-		return ""
+		return hunkReport{}
 	}
 	deadline := hookCallDeadline(detectChangesBudget)
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 
 	var root *os.Root
-	if filepath.IsAbs(repoRoot) && time.Until(deadline) >= hookCallMinBudget {
+	timedOut := time.Until(deadline) < hookCallMinBudget
+	if !timedOut && filepath.IsAbs(repoRoot) {
 		root, _ = os.OpenRoot(repoRoot)
 		if root != nil {
 			defer root.Close()
@@ -70,8 +76,11 @@ func renderSessionHunks(repoRoot string, attr attribution) string {
 	}
 
 	var diff []analysis.UnifiedFileDiff
-	if len(paths) > 0 && time.Until(deadline) >= hookCallMinBudget {
-		diff = sessionDiff(ctx, repoRoot, paths)
+	if len(paths) > 0 {
+		timedOut = time.Until(deadline) < hookCallMinBudget
+		if !timedOut {
+			diff = sessionDiff(ctx, repoRoot, paths)
+		}
 	}
 	var out strings.Builder
 	out.WriteString("### Batch hunks vs HEAD\n\n")
@@ -92,7 +101,8 @@ func renderSessionHunks(repoRoot string, attr attribution) string {
 	if more := len(attr.verified) - len(rows); more > 0 {
 		fmt.Fprintf(&out, "- (+%d more files not checked)\n", more)
 	}
-	return out.String() + "\n"
+	out.WriteByte('\n')
+	return hunkReport{text: out.String(), timedOut: timedOut || ctx.Err() != nil}
 }
 
 func readHunkFile(root *os.Root, path string, chain []*verifiedBatchFile) ([]byte, string) {
@@ -101,6 +111,7 @@ func readHunkFile(root *os.Root, path string, chain []*verifiedBatchFile) ([]byt
 			return nil, "unverified (broken evidence chain)"
 		}
 	}
+	path = filepath.FromSlash(path)
 	info, err := root.Lstat(path)
 	if os.IsNotExist(err) {
 		return nil, "unverified (file deleted)"
@@ -114,7 +125,7 @@ func readHunkFile(root *os.Root, path string, chain []*verifiedBatchFile) ([]byt
 	}
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, hunkFileBytes+1))
-	if err != nil || len(data) > hunkFileBytes || fmt.Sprintf("%x", sha256.Sum256(data)) != chain[len(chain)-1].AfterSHA256 {
+	if err != nil || len(data) > hunkFileBytes || batchDigest(data) != chain[len(chain)-1].AfterSHA256 {
 		return nil, "unverified (stale evidence)"
 	}
 	return data, ""

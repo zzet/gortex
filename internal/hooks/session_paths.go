@@ -592,6 +592,8 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 	var otherRepoFiles []string
 	for _, raw := range st.WrittenPaths {
 		rel := repoRelativeForOwnership(raw, repoRoot)
+		// Only the symbol diagnostics use writes in other repos (for
+		// contract checks). A file-only report needs no registry lookup.
 		if len(changes.ChangedSymbols) > 0 && dirty[rel] == "" {
 			if f := otherRepoFile(raw, repoRoot); f != "" {
 				otherRepoFiles = append(otherRepoFiles, f)
@@ -600,15 +602,12 @@ func attributeChanges(scope sessionScope, changes *changeSet) attribution {
 		if rel == "" {
 			continue
 		}
-		// Two candidates, stripping only — never adding a prefix. changed_files
-		// is always the unprefixed spelling, and a captured path may already
-		// carry the prefix. Both candidates are tested against the same repo's
-		// dirty set, so a false hit can only misattribute within the diffed
-		// repo, never across repos.
+		// Relative tool arguments may carry a graph prefix. An absolute
+		// path is already resolved: a matching directory is real, not an alias.
 		if _, ok := dirty[rel]; ok {
 			own(rel, raw)
 		}
-		if !filepath.IsAbs(raw) && repoPrefix != "" && strings.HasPrefix(rel, repoPrefix+"/") {
+		if repoPrefix != "" && strings.HasPrefix(rel, repoPrefix+"/") && !filepath.IsAbs(strings.TrimSpace(raw)) {
 			if stripped := strings.TrimPrefix(rel, repoPrefix+"/"); dirty[stripped] != "" {
 				own(stripped, raw)
 			}

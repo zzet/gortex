@@ -1,17 +1,16 @@
 package hooks
 
 import (
-	"crypto/sha256"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zzet/gortex/internal/gitcmd"
 )
 
-func hunkDigest(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+func hunkDigest(s string) string { return batchDigest([]byte(s)) }
 
 func hunkCheckout(t *testing.T, name, head string) (primary, linked string) {
 	t.Helper()
@@ -22,7 +21,11 @@ func hunkCheckout(t *testing.T, name, head string) (primary, linked string) {
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	primary, linked = t.TempDir(), filepath.Join(t.TempDir(), "linked")
 	sessionGuidanceGit(t, primary, "init", "-q", "-b", "main")
-	writeFixtureFile(t, filepath.Join(primary, name), head)
+	path := filepath.Join(primary, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureFile(t, path, head)
 	sessionGuidanceGit(t, primary, "add", ".")
 	sessionGuidanceGit(t, primary, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
 	sessionGuidanceGit(t, primary, "worktree", "add", "-q", "-b", "feature", linked)
@@ -46,7 +49,7 @@ func hunkServer(t *testing.T, changes changeSet) int {
 
 func TestStopSessionHunksLinkedCheckout(t *testing.T) {
 	const (
-		name   = "notes [1].txt"
+		name   = "docs/notes [1].txt"
 		head   = "a\nb\nc\nd\ne\nf\ng\nh\n"
 		before = "a\nb\nc\nd\ne\nf\ng\nuser-only\n"
 		mid    = "a\nb\nc\nΔΔ\ne\nFF\ng\nuser-only\n"
@@ -69,7 +72,7 @@ func TestStopSessionHunksLinkedCheckout(t *testing.T) {
 	changes := changeSet{RepoRoot: linked, ChangedFiles: []string{name, "elsewhere.md"}}
 	port := hunkServer(t, changes)
 	got := stopHook(t, port, "edits", primary)
-	for _, want := range []string{name, "verified session: L1, deletion (old L2), L4, L6", "other/unverified: L8", "elsewhere.md"} {
+	for _, want := range []string{name, "verified session: L1, deletion (old L2), L4, L6", "other/unverified: L8", "elsewhere.md", "No reply is needed"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("no-symbol Stop missing %q:\n%s", want, got)
 		}
@@ -81,8 +84,18 @@ func TestStopSessionHunksLinkedCheckout(t *testing.T) {
 	if err != nil || string(index) != before {
 		t.Fatalf("index changed: %q, %v", index, err)
 	}
+	// Exhaust the budget after detection, without a wall-clock race.
+	scope := sessionScope{SessionID: "edits", CWD: primary}
+	late := buildPostTaskReport(port, scope)
+	attr := attributeChanges(scope, &changes)
+	end := beginStopDeadline(time.Now().Add(-stopHookBudget))
+	late.Hunks = renderSessionHunks(linked, attr)
+	end()
+	if again := gateStopReport("edits", late); again != "" {
+		t.Errorf("hunk timeout repeated an unchanged report: %s", again)
+	}
 	if again := stopHook(t, port, "edits", primary); again != "" {
-		t.Errorf("identical batch report repeated: %s", again)
+		t.Errorf("recovery repeated an unchanged report: %s", again)
 	}
 
 	changes.GraphStatus = "pending"
