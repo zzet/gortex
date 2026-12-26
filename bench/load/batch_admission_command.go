@@ -69,6 +69,7 @@ type batchCell struct {
 	Agents         int                     `json:"agents"`
 	Topology       string                  `json:"topology"`
 	State          string                  `json:"state"`
+	Stress         bool                    `json:"stress"`
 	Root           string                  `json:"artifact_root"`
 	Family         string                  `json:"family_id"`
 	Prefix         string                  `json:"repo_prefix"`
@@ -81,6 +82,8 @@ type batchCell struct {
 	After          json.RawMessage         `json:"after_status"`
 	RouteWaits     *int64                  `json:"mutation_route_waits"`
 	Misses         int                     `json:"already_active_first_edit_samples"`
+	BurstMetrics   map[string]Metric       `json:"burst_metrics"`
+	BurstRequests  batchRequests           `json:"burst_requests"`
 	Trials         []batchTrial            `json:"trials"`
 	Summary        map[string]batchSummary `json:"summary_by_starting_route"`
 	Neighbour      *batchNeighbour         `json:"neighbour,omitempty"`
@@ -95,7 +98,10 @@ func batchMatrix(o batchOptions) []batchCell {
 				for _, agents := range []int{1, 8, 32} {
 					if (o.State == "both" || state == o.State) && (o.Topology == "both" || topology == o.Topology) &&
 						(o.Files == 0 || o.Files == files) && (o.Agents == 0 || o.Agents == agents) {
-						cells = append(cells, batchCell{Files: files, Agents: agents, Topology: topology, State: state})
+						cells = append(cells, batchCell{
+							Files: files, Agents: agents, Topology: topology, State: state,
+							Stress: topology == "shared" && agents > 1,
+						})
 					}
 				}
 			}
@@ -178,7 +184,7 @@ func batchAdmissionCommand(ctx context.Context, args []string) error {
 		Fixture   string       `json:"fixture_commit"`
 		Cap       int          `json:"max_live_coordinators"`
 		Cells     []batchCell  `json:"cells"`
-	}{1, "batch-admission", o, product, harness, host, corpus.Commit, batchCoordinatorCap, nil}
+	}{2, "batch-admission", o, product, harness, host, corpus.Commit, batchCoordinatorCap, nil}
 	path := filepath.Join(root, "report.json")
 	fmt.Fprintf(os.Stderr, "batch-admission report: %s\n", path)
 	var failures []error
@@ -195,7 +201,7 @@ func batchAdmissionCommand(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	return errors.Join(ctx.Err(), errors.Join(failures...), json.NewEncoder(os.Stdout).Encode(report))
+	return errors.Join(ctx.Err(), errors.Join(failures...))
 }
 
 func (c *batchCell) run(ctx context.Context, o batchOptions, root, binary string, corpus Corpus) (result error) {
@@ -271,6 +277,8 @@ func (c *batchCell) run(ctx context.Context, o batchOptions, root, binary string
 	if o.Neighbour {
 		linked++ // the last one
 	}
+	// Resolve platform counters before opening the first-edit window.
+	sampler := newProcessSampler()
 	c.Created = time.Now()
 	if err := p.addWorktrees(boot, linked); err != nil {
 		return err
@@ -302,14 +310,24 @@ func (c *batchCell) run(ctx context.Context, o batchOptions, root, binary string
 	if o.Neighbour {
 		c.Neighbour = &batchNeighbour{Checkout: rows[count], opts: o, client: clients[c.Agents+1], socket: p.Socket, repo: p.Repos[count+1]}
 		c.Neighbour.repo.Prefix = c.Prefix
-		go func() { neighbour <- c.Neighbour.run(ctx, burst) }()
+		go func() {
+			<-begin
+			neighbour <- c.Neighbour.run(ctx, burst)
+		}()
 	} else {
 		neighbour <- nil
 	}
+	monitor := startMonitor(p, sampler, "")
 	close(begin)
 	wg.Wait()
 	close(burst)
 	neighbourErr := <-neighbour
+	phase := Phase{Metrics: make(map[string]Metric)}
+	monitor.finish(&phase)
+	c.BurstMetrics = make(map[string]Metric)
+	for _, key := range []string{"peak_store_bytes", "peak_wal_bytes", "diskio_written_bytes", "syscall_written_bytes", "logical_written_bytes"} {
+		c.BurstMetrics[key] = phase.Metrics[key]
+	}
 	capture, finish := context.WithTimeout(ctx, o.CallTimeout)
 	c.After, err = control(capture, p.Socket, "status", nil)
 	finish()
@@ -319,6 +337,12 @@ func (c *batchCell) run(ctx context.Context, o batchOptions, root, binary string
 			waits := batchRouteWaits(counters) - batchRouteWaits(c.Send.counters)
 			c.RouteWaits = &waits
 		}
+	}
+	c.BurstRequests = make(batchRequests)
+	if n := c.Neighbour; n != nil {
+		c.BurstRequests.add(n.calls)
+		c.BurstRequests["lane.status"] = batchRequestCount{Attempts: n.Lane.Attempts, Failed: n.Lane.Failed}
+		neighbourErr = n.finish(ctx, neighbourErr)
 	}
 	for i := range agents {
 		a := &agents[i]
@@ -330,6 +354,7 @@ func (c *batchCell) run(ctx context.Context, o batchOptions, root, binary string
 		}
 		path := filepath.Join(c.Root, fmt.Sprintf("agent-%02d.json", i))
 		attempts := append(a.calls, a.sourceCalls...)
+		c.BurstRequests.add(attempts)
 		slices.SortFunc(attempts, func(a, b batchCall) int { return a.Send.Compare(b.Send) })
 		err = errors.Join(err, writeStartupJSON(path, attempts))
 		a.calls, a.sourceCalls = nil, nil
@@ -339,6 +364,36 @@ func (c *batchCell) run(ctx context.Context, o batchOptions, root, binary string
 	}
 	c.summarize()
 	return err
+}
+
+type batchRequests map[string]batchRequestCount
+
+type batchRequestCount struct {
+	Attempts int `json:"attempts"`
+	NotSent  int `json:"not_sent,omitempty"`
+	Refused  int `json:"refused"`
+	Failed   int `json:"failed"`
+	NotExact int `json:"not_exact,omitempty"`
+}
+
+// Aggregate after the burst, without a shared counter on the request path.
+func (r batchRequests) add(calls []batchCall) {
+	for i := range calls {
+		call := &calls[i]
+		count := r[call.Kind]
+		count.Attempts++
+		switch {
+		case call.Send.IsZero():
+			count.NotSent++
+		case call.RPC != nil && (loopRPCFailure(call.RPC) == "not_admitted:server_busy" || editProbeToolError(call.Result)):
+			count.Refused++
+		case call.Error != "":
+			count.Failed++
+		case call.NotExact:
+			count.NotExact++
+		}
+		r[call.Kind] = count
+	}
 }
 
 func batchRouteWaits(counters map[string]int64) int64 {
@@ -368,7 +423,7 @@ type batchSummary struct {
 	Unconfirmed    int            `json:"without_disk_confirmation"`
 	Unpublished    int            `json:"unverified_publications_after_confirmation"`
 	Unread         int            `json:"unresolved_targets_after_confirmation"`
-	ACK            Distribution   `json:"send_to_disk_ack"`
+	ACK            Distribution   `json:"successful_rpc_to_disk_ack"`
 	Success        Distribution   `json:"first_send_to_confirmation"`
 	Publication    Distribution   `json:"ack_to_verified_publication"`
 	Readback       Distribution   `json:"confirmation_to_first_exact_readback_per_file"`

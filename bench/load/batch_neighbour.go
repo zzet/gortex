@@ -19,17 +19,18 @@ const batchNeighbourIdleEdits = 5
 // single-file edit after another while the batches run, each after the last one
 // is in the index, and then a few more on the idle daemon to compare with.
 type batchNeighbour struct {
-	Checkout  batchCheckout                    `json:"checkout"`
-	Edits     []batchNeighbourEdit             `json:"edits"`
-	Lane      batchLane                        `json:"build_lane"`
-	Summary   map[string]batchNeighbourSummary `json:"summary"`
-	edit      batchTarget
-	calls     []batchCall
-	opts      batchOptions
-	client    *socketClient
-	socket    string
-	repo      privateRepo
-	burstFrom time.Time
+	Checkout     batchCheckout                    `json:"checkout"`
+	Edits        []batchNeighbourEdit             `json:"edits"`
+	Lane         batchLane                        `json:"build_lane"`
+	Summary      map[string]batchNeighbourSummary `json:"summary"`
+	IdleRequests batchRequests                    `json:"idle_requests"`
+	edit         batchTarget
+	calls        []batchCall
+	opts         batchOptions
+	client       *socketClient
+	socket       string
+	repo         privateRepo
+	burstFrom    time.Time
 }
 
 type batchNeighbourEdit struct {
@@ -55,6 +56,7 @@ type batchNeighbourSummary struct {
 // how long the current holder has had the lane, so a hold is at least its last
 // sighting and at most the time to the next sample more.
 type batchLane struct {
+	Attempts  int             `json:"attempts"`
 	Samples   int             `json:"samples"`
 	Failed    int             `json:"failed_samples"`
 	MaxGapMS  float64         `json:"longest_time_between_samples_ms"`
@@ -105,6 +107,7 @@ func (l *batchLane) observe(holder *daemon.BuildLaneHolderStatus, sent, returned
 
 func (l *batchLane) watch(ctx context.Context, socket string, poll time.Duration) {
 	for ctx.Err() == nil {
+		l.Attempts++
 		sent := time.Now()
 		raw, err := control(ctx, socket, "status", nil)
 		var status struct {
@@ -142,7 +145,7 @@ func (n *batchNeighbour) run(ctx context.Context, burst <-chan struct{}) error {
 	watched := make(chan struct{})
 	go func() {
 		defer close(watched)
-		n.Lane.watch(watch, n.socket, 25*time.Millisecond)
+		n.Lane.watch(watch, n.socket, n.opts.Poll)
 	}()
 	var err error
 	for err == nil {
@@ -157,12 +160,19 @@ func (n *batchNeighbour) run(ctx context.Context, burst <-chan struct{}) error {
 	stop()
 	<-watched
 	n.Lane.summarize(n.Checkout.ID)
-	<-burst
+	return err
+}
+
+// The idle comparison must not contribute writes or requests to the burst.
+func (n *batchNeighbour) finish(ctx context.Context, err error) error {
+	start := len(n.calls)
 	for range batchNeighbourIdleEdits {
 		if err == nil {
 			err = n.step(ctx, "idle")
 		}
 	}
+	n.IdleRequests = make(batchRequests)
+	n.IdleRequests.add(n.calls[start:])
 	n.summarize()
 	content, readErr := os.ReadFile(filepath.Join(n.repo.Path, n.edit.file))
 	if readErr == nil && string(content) != n.edit.before {
@@ -175,8 +185,8 @@ func (n *batchNeighbour) step(ctx context.Context, phase string) error {
 	ctx, cancel := context.WithTimeout(ctx, n.opts.Deadline)
 	defer cancel()
 	ordinal := len(n.Edits)
-	next := batchTargetFor(ordinal, 0)
-	next.file, next.before = n.edit.file, n.edit.before
+	next := batchTarget{file: n.edit.file, before: n.edit.before}
+	next.setAfter(fmt.Sprintf("Neighbour%04d", ordinal))
 	trial := batchTrial{Agent: ordinal, Checkout: n.Checkout, Readbacks: make(map[string]float64)}
 	a := batchAgent{batchTrial: &trial, opts: n.opts, client: n.client, socket: n.socket, repo: n.repo,
 		targets: []batchTarget{next}, view: map[string]any{"kind": "worktree", "checkout_id": n.Checkout.ID}}

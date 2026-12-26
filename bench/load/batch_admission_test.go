@@ -22,6 +22,9 @@ func TestBatchAdmissionMatrixAndTargets(t *testing.T) {
 		if seen[k] {
 			t.Fatalf("duplicate cell %+v", k)
 		}
+		if want := c.Topology == "shared" && c.Agents > 1; c.Stress != want {
+			t.Errorf("cell %+v: stress=%t, want %t", k, c.Stress, want)
+		}
 		seen[k] = true
 	}
 	for _, state := range []string{"first", "active"} {
@@ -105,6 +108,9 @@ func TestBatchAdmissionRefusalSafety(t *testing.T) {
 		native  bool
 	}{
 		{physical + "indexer: checkout mutation lane is busy; retry", false, "lane_busy", false},
+		{physical + "indexer: checkout mutation lane is busy; retry: checkout coordinator is activating; retry admission", false, "coordinator_activating", false},
+		{physical + "checkout coordinator is activating; retry recovery", false, "coordinator_activating", false},
+		{physical + "new cause\nmore text", false, "", false},
 		{physical + stale + permission, false, "proof_conflict", false},
 		{checkoutNotAdmittedPrefix + stale + permission, false, "stale", true},
 		{checkoutNotAdmittedPrefix + stale + permission, true, "", false},
@@ -125,6 +131,59 @@ func TestBatchAdmissionRefusalSafety(t *testing.T) {
 		if (reason == "server_busy") == unknown {
 			t.Errorf("delivery_unknown=%t: %q", unknown, reason)
 		}
+	}
+}
+
+func TestBatchAdmissionUnclassifiedRefusals(t *testing.T) {
+	const physical = "view_read_only: physical batch admission refused; no files were changed: "
+	cell := batchCell{Trials: []batchTrial{{}}}
+	trial := &cell.Trials[0]
+	for i, prefix := range []string{physical, checkoutNotAdmittedPrefix} {
+		message := prefix + "new admission policy"
+		remote := &rpcError{Code: -32000, Message: message}
+		if reason, resend := trial.recordRefusal(remote); reason != "unclassified" || !resend || trial.NativeAllowed {
+			t.Fatalf("no-write refusal %q: reason=%q resend=%t native=%t", message, reason, resend, trial.NativeAllowed)
+		}
+		if len(trial.Unclassified) != i+1 || trial.Unclassified[i] != message {
+			t.Fatalf("lost original message: %q", trial.Unclassified)
+		}
+		remote.Data = map[string]any{"delivery_unknown": true}
+		if reason, resend := trial.recordRefusal(remote); reason != "" || resend {
+			t.Fatalf("unknown delivery classified as %q, resend=%t", reason, resend)
+		}
+	}
+	conflict := &rpcError{Code: -32000, Message: physical + "indexer: checkout mutation view is stale"}
+	if reason, resend := trial.recordRefusal(conflict); reason != "proof_conflict" || resend {
+		t.Fatalf("failed proof: reason=%q resend=%t", reason, resend)
+	}
+	cell.summarize()
+	if got := cell.Summary["not_ready"].Refusals; got["unclassified"] != 2 || got["proof_conflict"] != 1 || len(got) != 2 {
+		t.Fatalf("wrong refusal counts: %v", got)
+	}
+}
+
+func TestBatchAdmissionRequestCounts(t *testing.T) {
+	sent := time.Unix(100, 0)
+	busy := &rpcError{Code: -32002, Data: map[string]any{"outcome": "server_busy", "delivery_unknown": false}}
+	raw := json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"view_building: not ready"}]}`)
+	refused := checkToolResult(raw).(*rpcError)
+	counts := make(batchRequests)
+	counts.add([]batchCall{
+		{Kind: "status", Send: sent, RPC: busy, Error: busy.Error()},
+		{Kind: "read.source", Send: sent, RPC: refused, Result: raw, Error: refused.Error()},
+		{Kind: "read.source", Send: sent, Error: "deadline exceeded"},
+		{Kind: "read.source", Send: sent, NotExact: true},
+	})
+	counts.add([]batchCall{
+		{Kind: "status", Error: "closed before write"},
+		{Kind: "status", Send: sent},
+		{Kind: "read.source", Send: sent},
+	})
+	if got := counts["status"]; got != (batchRequestCount{Attempts: 3, Refused: 1, NotSent: 1}) {
+		t.Fatalf("status: %+v", got)
+	}
+	if got := counts["read.source"]; got != (batchRequestCount{Attempts: 4, Refused: 1, Failed: 1, NotExact: 1}) {
+		t.Fatalf("read.source: %+v", got)
 	}
 }
 

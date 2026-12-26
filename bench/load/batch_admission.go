@@ -25,6 +25,7 @@ type batchCall struct {
 	Result   json.RawMessage `json:"result,omitempty"`
 	RPC      *rpcError       `json:"rpc_error,omitempty"`
 	Error    string          `json:"error,omitempty"`
+	NotExact bool            `json:"not_exact,omitempty"`
 }
 
 type batchTrial struct {
@@ -34,12 +35,13 @@ type batchTrial struct {
 	SampleAgeMS     *float64           `json:"route_sample_age_ms"`
 	FirstCommit     bool               `json:"first_try_confirmed"`
 	Refusals        []string           `json:"refusals,omitempty"`
+	Unclassified    []string           `json:"unclassified_messages,omitempty"`
 	Resends         int                `json:"resends"`
 	Replays         int                `json:"replays"`
 	NativeAllowed   bool               `json:"native_permission_observed"`
 	Ambiguous       int                `json:"ambiguous_attempts"`
 	Timeouts        int                `json:"ambiguous_timeouts"`
-	ACKMS           *float64           `json:"send_to_disk_ack_ms"`
+	ACKMS           *float64           `json:"successful_rpc_to_disk_ack_ms"`
 	SuccessMS       *float64           `json:"first_send_to_confirmation_ms"`
 	Confirmation    string             `json:"confirmed_by,omitempty"`
 	PublicationMS   *float64           `json:"ack_to_verified_publication_ms"`
@@ -140,7 +142,7 @@ func batchRefusal(remote *rpcError, checkout string) (reason string, native bool
 		return "", false
 	}
 	switch {
-	case strings.Contains(remote.Message, "checkout coordinator is activating; retry recovery"):
+	case strings.Contains(remote.Message, "checkout coordinator is activating"):
 		return "coordinator_activating", false
 	case strings.Contains(remote.Message, "indexer: checkout coordinator stopped before refresh completed"):
 		return "coordinator_stopped", false
@@ -154,8 +156,23 @@ func batchRefusal(remote *rpcError, checkout string) (reason string, native bool
 		}
 		return "stale", strings.HasSuffix(remote.Message, ". Native read/edit is allowed for this checkout until a fresh view is ready. Wait for a fresh view and retry the Gortex edit, or reconnect the MCP session.")
 	default:
-		return "view_read_only", false
+		return "unclassified", false
 	}
+}
+
+func (t *batchTrial) recordRefusal(remote *rpcError) (reason string, resend bool) {
+	reason, native := batchRefusal(remote, t.Checkout.ID)
+	if reason == "" {
+		return "", false
+	}
+	t.Refusals = append(t.Refusals, reason)
+	t.NativeAllowed = t.NativeAllowed || native
+	if reason == "unclassified" {
+		t.Unclassified = append(t.Unclassified, remote.Message)
+	}
+	// The admission envelope proves no write, even if its cause is new.
+	// Back off within the same deadline, but never retry a failed proof.
+	return reason, reason != "proof_conflict"
 }
 
 // Status is read-only. Only the server's durable recovery states can promote
@@ -194,11 +211,9 @@ func (a *batchAgent) observe(ctx context.Context, sampled time.Time) (result err
 			} else {
 				a.Resends++
 			}
-			if reason, allowed := batchRefusal(call.RPC, a.Checkout.ID); reason != "" {
-				a.Refusals = append(a.Refusals, reason)
-				a.NativeAllowed = a.NativeAllowed || allowed
+			if reason, resend := a.recordRefusal(call.RPC); reason != "" {
 				delay := busyBackoff(a.Resends)
-				if reason == "proof_conflict" || reason == "view_read_only" ||
+				if !resend ||
 					!editProbeResendFits(ctx, call.Send, call.Returned, delay) || backoff(ctx, delay) != nil {
 					return fmt.Errorf("not admitted: %s", reason)
 				}
@@ -337,25 +352,30 @@ func (a *batchAgent) readPendingSources(ctx context.Context) {
 			continue
 		}
 		call, body, err := a.call(ctx, "read.source", a.readback[i])
+		if err == nil {
+			var rider editProbeReadbackDisposition
+			rider.withRider(call.Result)
+			fresh, _ := body["freshness"].(map[string]any)
+			decl, ok := editProbeSourceDeclaration(body, t.file, t.symbol)
+			if editProbeRiderExact(&rider, a.Checkout.ID) && fresh["exact"] == true && fresh["checkout_id"] == a.Checkout.ID &&
+				body["name"] == t.symbol && ok && strings.TrimSpace(decl) == t.declaration {
+				a.Readbacks[t.file] = milliseconds(call.Returned.Sub(a.confirmation))
+			} else {
+				call.NotExact = true
+			}
+		}
 		a.sourceCalls = append(a.sourceCalls, call)
-		if err != nil {
-			continue
-		}
-		var rider editProbeReadbackDisposition
-		rider.withRider(call.Result)
-		fresh, _ := body["freshness"].(map[string]any)
-		decl, ok := editProbeSourceDeclaration(body, t.file, t.symbol)
-		if editProbeRiderExact(&rider, a.Checkout.ID) && fresh["exact"] == true && fresh["checkout_id"] == a.Checkout.ID &&
-			body["name"] == t.symbol && ok && strings.TrimSpace(decl) == t.declaration {
-			a.Readbacks[t.file] = milliseconds(call.Returned.Sub(a.confirmation))
-		}
 	}
 }
 
 // A projection may answer read.source before the indexed declarations exist.
 // Verify every member through the public graph probe after terminal status.
 func (a *batchAgent) checkIndex(ctx context.Context) error {
-	params := map[string]any{"path": a.repo.Path, "query": fmt.Sprintf("After%02dUnit", a.Agent), "limit": 20}
+	query := a.targets[0].symbol
+	if len(a.targets) > 1 {
+		query = fmt.Sprintf("After%02dUnit", a.Agent)
+	}
+	params := map[string]any{"path": a.repo.Path, "query": query, "limit": 20}
 	bounded, cancel := context.WithTimeout(ctx, a.opts.CallTimeout)
 	defer cancel()
 	call := batchCall{Kind: "search_symbols", Send: time.Now(), Request: params}

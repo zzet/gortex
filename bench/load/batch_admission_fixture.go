@@ -20,15 +20,18 @@ type batchTarget struct {
 
 func batchTargetFor(agent, member int) batchTarget {
 	key := fmt.Sprintf("%02dUnit%02d", agent, member)
-	name := "After" + key
-	decl := "func " + name + "() int { return 1 }"
-	return batchTarget{
-		file:        "unit" + key + ".go",
-		before:      "package sample\n\nfunc Prior" + key + "() int { return 0 }\n",
-		after:       "package sample\n\n" + decl + "\n",
-		symbol:      name,
-		declaration: decl,
+	t := batchTarget{
+		file:   "unit" + key + ".go",
+		before: "package sample\n\nfunc Prior" + key + "() int { return 0 }\n",
 	}
+	t.setAfter("After" + key)
+	return t
+}
+
+func (t *batchTarget) setAfter(symbol string) {
+	t.symbol = symbol
+	t.declaration = "func " + symbol + "() int { return 1 }"
+	t.after = "package sample\n\n" + t.declaration + "\n"
 }
 
 func newBatchFixture(ctx context.Context, root string) (Corpus, error) {
