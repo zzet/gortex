@@ -43,23 +43,13 @@ func (idx *Indexer) extractPackageWorkspace() {
 	nodes := make([]*graph.Node, 0, len(edges)+1)
 	nodes = append(nodes, root)
 	for _, mem := range members {
-		n := &graph.Node{
+		nodes = append(nodes, &graph.Node{
 			ID:       mem.ManifestPath,
 			Kind:     graph.KindFile,
 			Name:     filepath.Base(mem.ManifestPath),
 			FilePath: mem.ManifestPath,
 			Language: manifestLanguage(mem.ManifestPath),
-		}
-		// The store keeps this node instead of the one with cargo_library_name.
-		// The name is kept under another key, for the rules that ask for it.
-		if n.Name == "Cargo.toml" {
-			if src, err := idx.readFileContent(filepath.Join(idx.rootPath, mem.ManifestPath)); err == nil {
-				if name := modules.CargoLibraryName(src); name != "" {
-					n.Meta = map[string]any{"cargo_member_library": name}
-				}
-			}
-		}
-		nodes = append(nodes, n)
+		})
 	}
 	idx.applyRepoPrefix(nodes, edges)
 	// AddBatch upserts by ID. Do not replace an indexed manifest (and its
