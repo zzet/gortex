@@ -275,26 +275,77 @@ func freshCSharpPartialSnapshot(t *testing.T, files map[string]string) []string 
 	return csharpPartialSnapshot(store)
 }
 
-func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
-	const contracts = "namespace App;\n\n" +
-		"public interface IHalf { int Half(); }\n" +
-		"public interface IOther { int Other(); }\n" +
-		"public class Base { public virtual int Kind() { return 0; } }\n" +
-		"public class AltBase { public virtual int Alt() { return 9; } }\n"
+const csharpPartialContracts = "namespace App;\n\n" +
+	"public interface IHalf { int Half(); }\n" +
+	"public interface IOther { int Other(); }\n" +
+	"public class Base { public virtual int Kind() { return 0; } }\n" +
+	"public class AltBase { public virtual int Alt() { return 9; } }\n"
 
-	type mutation struct {
-		name    string
-		initial map[string]string
-		write   map[string]string
-		remove  []string
-		evict   bool // use EvictFile when deleting a single file
+// csharpPartialMutation saves and deletes files of a project with partial classes.
+type csharpPartialMutation struct {
+	name    string
+	initial map[string]string
+	write   map[string]string
+	remove  []string
+	evict   bool // use EvictFile when deleting a single file
+}
+
+// runCSharpPartialMutations compares the links after each mutation with those of a
+// new index of the same files.
+func runCSharpPartialMutations(t *testing.T, cases []csharpPartialMutation) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			current := make(map[string]string, len(tc.initial))
+			for name, content := range tc.initial {
+				current[name] = content
+				writeFile(t, filepath.Join(dir, name), content)
+			}
+			idx, store := newSQLiteIndexer(t)
+			idx.SetRootPath(dir)
+			_, err := idx.Index(dir)
+			require.NoError(t, err)
+			require.Equal(t, freshCSharpPartialSnapshot(t, current), csharpPartialSnapshot(store), "initial index")
+
+			var paths []string
+			for name, content := range tc.write {
+				current[name] = content
+				p := filepath.Join(dir, name)
+				writeFile(t, p, content)
+				paths = append(paths, p)
+			}
+			for _, name := range tc.remove {
+				delete(current, name)
+				p := filepath.Join(dir, name)
+				require.NoError(t, os.Remove(p))
+				if tc.evict {
+					idx.EvictFile(p)
+				}
+			}
+			sort.Strings(paths)
+
+			if len(tc.remove) > 0 && !tc.evict {
+				res, err := idx.IncrementalReindexPaths(dir, nil)
+				require.NoError(t, err)
+				require.Equal(t, len(tc.write), res.StaleFileCount, "only written files are re-read from disk")
+			} else if len(paths) > 0 {
+				res, err := idx.IncrementalReindexPaths(dir, paths)
+				require.NoError(t, err)
+				require.Equal(t, len(paths), res.StaleFileCount, "only saved files are re-read from disk")
+			}
+
+			require.Equal(t, freshCSharpPartialSnapshot(t, current), csharpPartialSnapshot(store), "after save")
+		})
 	}
+}
 
-	singleCases := []mutation{
+func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
+	runCSharpPartialMutations(t, []csharpPartialMutation{
 		{
 			name: "remove interface in second part",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box\n{\n    public int Area() { return 1; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Half() { return 2; }\n}\n",
 			},
@@ -305,7 +356,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "replace interface in second part",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box\n{\n    public int Other() { return 3; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Half() { return 2; }\n}\n",
 			},
@@ -316,7 +367,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "remove base class in second part",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box\n{\n    public override int Kind() { return 1; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : Base\n{\n    public int Area() { return 2; }\n}\n",
 			},
@@ -327,7 +378,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "replace base class in second part",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box\n{\n    public override int Alt() { return 4; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : Base\n{\n    public override int Kind() { return 1; }\n}\n",
 			},
@@ -348,7 +399,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "both parts name interface and second drops it",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Area() { return 1; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Half() { return 2; }\n}\n",
 			},
@@ -359,7 +410,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "both parts name interface and first drops it",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Area() { return 1; }\n}\n",
 				"B.cs":         "// offset\nnamespace App;\n\npublic partial class Box : IHalf\n{\n    public int Half() { return 2; }\n}\n",
 			},
@@ -370,7 +421,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "remove second part of class",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box\n{\n    public int Half() { return 2; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Area() { return 1; }\n}\n",
 			},
@@ -381,7 +432,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "remove first part of class",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box : IOther\n{\n    public int Area() { return 1; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Half() { return 2; }\n    public int Other() { return 3; }\n}\n",
 			},
@@ -392,7 +443,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "remove partial keyword in first part",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box\n{\n    public int Area() { return 1; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Half() { return 2; }\n}\n",
 			},
@@ -400,10 +451,15 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 				"A.cs": "namespace App;\n\npublic class Box\n{\n    public int Area() { return 1; }\n}\n",
 			},
 		},
+	})
+}
+
+func TestCSharpPartialClassLinksMatchFreshIndexAfterDeletion(t *testing.T) {
+	runCSharpPartialMutations(t, []csharpPartialMutation{
 		{
 			name: "delete second part file via reconcile",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box\n{\n    public int Half() { return 2; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Area() { return 1; }\n}\n",
 			},
@@ -412,7 +468,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "delete first part file promotes remaining part",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box : IOther\n{\n    public int Area() { return 1; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Half() { return 2; }\n    public int Other() { return 3; }\n}\n",
 			},
@@ -422,7 +478,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "delete first of three parts promotes second as canonical",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box : IOther\n{\n    public int Area() { return 1; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box\n{\n    public int Other() { return 3; }\n}\n",
 				"C.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Half() { return 2; }\n}\n",
@@ -433,7 +489,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "delete first part rebinds subclass extends to promoted part",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box\n{\n    public virtual int Area() { return 1; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Half() { return 2; }\n}\n",
 				"Sub.cs":       "namespace App;\n\npublic class Crate : Box\n{\n}\n",
@@ -441,6 +497,11 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 			remove: []string{"A.cs"},
 			evict:  true,
 		},
+	})
+}
+
+func TestCSharpPartialClassBaseNamesMatchFreshIndexAfterSave(t *testing.T) {
+	runCSharpPartialMutations(t, []csharpPartialMutation{
 		{
 			name: "qualified base stays on the named namespace after saving one part",
 			initial: map[string]string{
@@ -489,13 +550,15 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 				"A.cs": "// edited\nusing Lib1;\nnamespace App;\n\npublic partial class Box : ITag\n{\n}\n",
 			},
 		},
-	}
+	})
+}
 
-	multiCases := []mutation{
+func TestCSharpPartialClassLinksMatchFreshIndexAfterSavingSeveralFiles(t *testing.T) {
+	runCSharpPartialMutations(t, []csharpPartialMutation{
 		{
 			name: "remove interface in B and add method in A at once",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box\n{\n    public int Area() { return 1; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Half() { return 2; }\n}\n",
 			},
@@ -507,7 +570,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "replace base and move interface from B to A at once",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box : Base\n{\n    public override int Kind() { return 1; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Half() { return 2; }\n    public override int Alt() { return 4; }\n}\n",
 			},
@@ -519,7 +582,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "both parts name interface and first drops it while third adds method at once",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Area() { return 1; }\n}\n",
 				"B.cs":         "// second\nnamespace App;\n\npublic partial class Box : IHalf\n{\n}\n",
 				"C.cs":         "namespace App;\n\npublic partial class Box\n{\n    public int Volume() { return 3; }\n}\n",
@@ -532,7 +595,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "remove part in B and shift line in A at once",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box : Base\n{\n    public override int Kind() { return 1; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Half() { return 2; }\n}\n",
 			},
@@ -544,7 +607,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "delete B and edit A at once",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box\n{\n    public int Half() { return 2; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Area() { return 1; }\n}\n",
 			},
@@ -556,7 +619,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 		{
 			name: "delete A and edit C at once promotes B",
 			initial: map[string]string{
-				"Contracts.cs": contracts,
+				"Contracts.cs": csharpPartialContracts,
 				"A.cs":         "namespace App;\n\npublic partial class Box : IOther\n{\n    public int Area() { return 1; }\n}\n",
 				"B.cs":         "namespace App;\n\npublic partial class Box : Base\n{\n    public override int Kind() { return 1; }\n}\n",
 				"C.cs":         "namespace App;\n\npublic partial class Box : IHalf\n{\n    public int Other() { return 3; }\n}\n",
@@ -566,57 +629,7 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSave(t *testing.T) {
 			},
 			remove: []string{"A.cs"},
 		},
-	}
-
-	runGroup := func(t *testing.T, cases []mutation) {
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				dir := t.TempDir()
-				current := make(map[string]string, len(tc.initial))
-				for name, content := range tc.initial {
-					current[name] = content
-					writeFile(t, filepath.Join(dir, name), content)
-				}
-				idx, store := newSQLiteIndexer(t)
-				idx.SetRootPath(dir)
-				_, err := idx.Index(dir)
-				require.NoError(t, err)
-				require.Equal(t, freshCSharpPartialSnapshot(t, current), csharpPartialSnapshot(store), "initial index")
-
-				var paths []string
-				for name, content := range tc.write {
-					current[name] = content
-					p := filepath.Join(dir, name)
-					writeFile(t, p, content)
-					paths = append(paths, p)
-				}
-				for _, name := range tc.remove {
-					delete(current, name)
-					p := filepath.Join(dir, name)
-					require.NoError(t, os.Remove(p))
-					if tc.evict {
-						idx.EvictFile(p)
-					}
-				}
-				sort.Strings(paths)
-
-				if len(tc.remove) > 0 && !tc.evict {
-					res, err := idx.IncrementalReindexPaths(dir, nil)
-					require.NoError(t, err)
-					require.Equal(t, len(tc.write), res.StaleFileCount, "only written files are re-read from disk")
-				} else if len(paths) > 0 {
-					res, err := idx.IncrementalReindexPaths(dir, paths)
-					require.NoError(t, err)
-					require.Equal(t, len(paths), res.StaleFileCount, "only saved files are re-read from disk")
-				}
-
-				require.Equal(t, freshCSharpPartialSnapshot(t, current), csharpPartialSnapshot(store), "after save")
-			})
-		}
-	}
-
-	t.Run("single_save", func(t *testing.T) { runGroup(t, singleCases) })
-	t.Run("multiple_files_at_once", func(t *testing.T) { runGroup(t, multiCases) })
+	})
 }
 
 func TestCSharpPartialSaveCostDoesNotReadUntouchedParts(t *testing.T) {
