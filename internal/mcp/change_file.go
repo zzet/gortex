@@ -240,7 +240,7 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (fileSymbols, *mcp.
 			manifest := strings.TrimSuffix(file, ".lock") + ".toml"
 			for _, n := range reader.GetFileNodes(manifest) {
 				if n != nil && exploreLocalizableKind(n.Kind) && s.nodeInSessionScope(ctx, n) {
-					data["suggestion"] = fmt.Sprintf("For manifest-level impact, use change.impact with target.file=%q. Check resolved versions separately in the lockfile.", manifest)
+					data["suggestion"] = fmt.Sprintf("The sibling manifest %q has indexed definitions. Check resolved versions separately in the lockfile.", manifest)
 					break
 				}
 			}
