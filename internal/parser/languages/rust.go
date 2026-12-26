@@ -130,10 +130,11 @@ func (e *RustExtractor) Extensions() []string { return []string{".rs"} }
 
 type rustDeferredCall struct {
 	name          string
-	receiver      string // selector receiver text (empty for plain/path calls)
-	receiverChain string // qualified factory followed by method names, from the AST
-	selfField     string // parsed, whitespace-independent self-rooted field chain
-	path          string // full scoped_identifier text for path calls (e.g. "Foo::new", "crate::util::helper"); "" otherwise
+	receiver      string       // selector receiver text (empty for plain/path calls)
+	receiverChain string       // qualified factory followed by method names, from the AST
+	selfField     string       // parsed, whitespace-independent self-rooted field chain
+	receiverNode  *sitter.Node // selector receiver expression, for async-chain descriptors
+	path          string       // full scoped_identifier text for path calls (e.g. "Foo::new", "crate::util::helper"); "" otherwise
 	line          int
 	isSelector    bool
 	localBinding  bool // bare call on a lexically bound value
@@ -332,6 +333,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				receiver:      m.Captures["callm.receiver"].Text,
 				receiverChain: rustScopedCallChain(m.Captures["callm.receiver"].Node, src),
 				selfField:     rustSelfFieldReceiver(m.Captures["callm.receiver"].Node, src),
+				receiverNode:  m.Captures["callm.receiver"].Node,
 				line:          expr.StartLine + 1,
 				isSelector:    true,
 				returnUsage:   classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
@@ -375,6 +377,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				receiver:      m.Captures["callgm.receiver"].Text,
 				receiverChain: rustScopedCallChain(m.Captures["callgm.receiver"].Node, src),
 				selfField:     rustSelfFieldReceiver(m.Captures["callgm.receiver"].Node, src),
+				receiverNode:  m.Captures["callgm.receiver"].Node,
 				line:          expr.StartLine + 1,
 				isSelector:    true,
 				returnUsage:   classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
@@ -461,6 +464,13 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			paramsByFunc[id] = pm
 		}
 	}
+	// Async-chain let bindings (`let s = Store::connect().await?; s.load()`)
+	// carry a syntactic descriptor the resolver walk proves against the
+	// graph; see rust_async_chain.go.
+	asyncBound := rustAsyncBoundLocals(lets, funcRanges, src, func(callerID, name string) string {
+		t, _ := lookupRustRecvType(paramsByFunc, fallibleLocals, tenv, callerID, name)
+		return t
+	})
 
 	// Emit a cross-file type-usage edge for every `let x: Type = ...`
 	// binding annotation. Without this a type referenced only in a local
@@ -508,11 +518,17 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			} else if arc := assertedArc[rustAssertArcSite{callerID, c.receiver, c.name, c.line}]; arc != "" && c.viaMacro != "" {
 				edge.To = graph.UnresolvedMarker + "rust_assert_arc/" + arc + "/" + c.name
 				edge.Meta = map[string]any{"via": "rust_assert_arc", "rust_arc_owner": arc, "rust_arc_method": c.name}
+			} else if desc := asyncBound[callerID][c.receiver]; desc != "" {
+				edge.Meta = map[string]any{"rust_async_recv_expr": desc}
 			} else if recvType, ok := lookupRustRecvType(paramsByFunc, fallibleLocals, tenv, callerID, c.receiver); ok {
 				edge.Meta = map[string]any{"receiver_type": recvType}
 			} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
-				chainType := resolveChainType(c.receiver, tenv, result)
-				if chainType == "" && c.receiverChain != "" {
+				if desc := rustAsyncChainExpr(c.receiverNode, src, func(name string) string {
+					t, _ := lookupRustRecvType(paramsByFunc, fallibleLocals, tenv, callerID, name)
+					return t
+				}); desc != "" {
+					edge.Meta = map[string]any{"rust_async_recv_expr": desc}
+				} else if chainType := resolveChainType(c.receiver, tenv, result); chainType == "" && c.receiverChain != "" {
 					edge.Meta = map[string]any{"rust_recv_expr": c.receiverChain}
 				} else {
 					stampFactoryChainReceiver(edge, c.receiver, chainType)
@@ -632,6 +648,7 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 			"visibility": rustTraitImplVisibility(def.Node, src),
 		}
 		applyRustFnQualifiers(meta, def.Node, src)
+		rustStampReturnShell(meta, def.Node, src)
 		applyRustScopeMod(meta, def.Node, src)
 		if impl := def.Node.Parent().Parent(); rustAtFileRoot(impl) {
 			meta["rust_file_root"] = true
@@ -704,6 +721,7 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 		"visibility": visibility,
 	}
 	applyRustFnQualifiers(meta, def.Node, src)
+	rustStampReturnShell(meta, def.Node, src)
 	applyRustScopeMod(meta, def.Node, src)
 	if doc != "" {
 		meta["doc"] = doc
@@ -1860,6 +1878,7 @@ func (e *RustExtractor) emitTraitMethodNode(traitName, name string, def *parser.
 		"visibility": rustEnclosingTraitVisibility(def.Node, src),
 	}
 	applyRustFnQualifiers(meta, def.Node, src)
+	rustStampReturnShell(meta, def.Node, src)
 	applyRustScopeMod(meta, def.Node, src)
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc

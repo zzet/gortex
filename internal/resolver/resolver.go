@@ -7374,6 +7374,12 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		stats.Unresolved++
 		return
 	}
+	if _, ok := rustAsyncReceiverExpr(e); ok {
+		// Rust scope resolution proves the awaited chain hop by hop. A
+		// name match here could credit a same-named decoy method.
+		stats.Unresolved++
+		return
+	}
 	if phpEdgeMetaString(e, "php_property_path") != "" && phpTypedReceiverCaller(r.cachedGetNode(e.From)) {
 		target, known := r.phpPropertyCallTarget(e, methodName)
 		if target != nil {

@@ -86,6 +86,15 @@ func (s *rustScopeSeedNames) call(e *graph.Edge) {
 	if raw, _ := e.Meta["rust_path"].(string); raw != "" {
 		addCallPath(raw)
 	}
+	if raw, _ := e.Meta["rust_async_recv_expr"].(string); raw != "" {
+		if desc, ok := parseRustAsyncChainDesc(raw); ok {
+			s.add(desc.baseMethod)
+			s.addPath(desc.owner)
+			for _, hop := range desc.hops {
+				s.add(hop.name)
+			}
+		}
+	}
 	expr, _ := e.Meta["rust_recv_expr"].(string)
 	if expr == "" {
 		return
