@@ -212,7 +212,7 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	// The surviving importers of a deleted file are re-derived from source in
 	// this batch (deletion_importers.go), read before the eviction removes
 	// the in-edges that name them.
-	if importers := idx.deletionImporterFiles(deletedFiles); len(importers) > 0 {
+	if importers := idx.deletionImporterFiles(deletedFiles, staleFiles); len(importers) > 0 {
 		ofTheBatch := make(map[string]struct{}, len(staleFiles))
 		for _, path := range staleFiles {
 			ofTheBatch[filepath.Clean(path)] = struct{}{}
