@@ -635,7 +635,7 @@ func TestSimulationBoundedImplementors(t *testing.T) {
 func TestSimulationUnsupportedFileCoverage(t *testing.T) {
 	s := simulationSignatureServer(t, "n int", "1")
 	s.SetOverlayManager(daemon.NewOverlayManager(time.Minute))
-	s.memories = newMemoryManager("", "")
+	s.memories = newMemoryManager("", "", nil)
 	t.Setenv("GORTEX_RISK_GATE_MIN_CALLERS", "1")
 	ackRiskSymbols(t, s, "target.go::Target")
 	files := map[string]string{"LICENSE": "Example terms\n", "go.sum": "example.com/lib v1.0.0 h1:hash\n"}

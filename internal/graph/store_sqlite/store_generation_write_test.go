@@ -126,7 +126,7 @@ func edgeAttrsAtGeneration(t *testing.T, s *Store, viewGen int64, from, to strin
 	t.Helper()
 	var attrs generationEdgeAttrs
 	rows, err := s.db.Query(
-		`SELECT origin, tier, confidence FROM edges WHERE view_gen = ? AND from_id = ? AND to_id = ?`,
+		`SELECT origin, tier, confidence FROM edges_text WHERE view_gen = ? AND from_id = ? AND to_id = ?`,
 		viewGen, from, to,
 	)
 	if err != nil {
@@ -149,7 +149,7 @@ func memberTargetAtGeneration(t *testing.T, s *Store, viewGen int64, from string
 	t.Helper()
 	var target string
 	rows, err := s.db.Query(
-		`SELECT to_id FROM edges WHERE view_gen = ? AND from_id = ? AND kind = ?`,
+		`SELECT to_id FROM edges_text WHERE view_gen = ? AND from_id = ? AND kind = ?`,
 		viewGen, from, string(graph.EdgeMemberOf),
 	)
 	if err != nil {
@@ -393,8 +393,8 @@ func TestGenerationScopedEvictPlansStayIndexed(t *testing.T) {
 		},
 		{
 			name: "evict_file_edges",
-			query: `DELETE FROM edges WHERE from_id IN (SELECT id FROM nodes WHERE ` +
-				evictFilePredicate + ` AND view_gen = ?) AND view_gen = ?`,
+			query: `DELETE FROM edges WHERE from_key IN (SELECT key FROM symbol_ids WHERE text IN (SELECT id FROM nodes WHERE ` +
+				evictFilePredicate + ` AND view_gen = ?)) AND view_gen = ?`,
 			args:   3,
 			want:   "nodes_by_file (file_path=? AND view_gen=?)",
 			forbid: []string{"SCAN edges"},

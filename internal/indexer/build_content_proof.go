@@ -158,6 +158,8 @@ type buildContentProof struct {
 	// re-asks the one and holds the other to its stamps (unrecordedMoved).
 	answers []recordedAnswer
 	plan    []string
+
+	controlAbsences gitstate.ReadSetAbsences
 }
 
 // probeSeen is what the existence probes of one path found.
@@ -633,6 +635,37 @@ func (p *buildContentProof) readSet(ctx context.Context, indexed, deleted []stri
 		alone = files
 	}
 	return withBuildReadSetDirs(ctx, files, alone, deleted, claimed)
+}
+
+// captureControlAbsences runs after payload writes and before the publication
+// callback. Only known controls are eligible. A conflicting, unknown or
+// present read remains subject to the existing fence.
+func (p *buildContentProof) captureControlAbsences(ctx context.Context, sampler *gitstate.DirtySampler, before gitstate.DirtySnapshot) {
+	set, ok := buildReadSetFrom(ctx)
+	if !ok || p == nil || sampler == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.off || p.unbounded || p.unscoped {
+		p.mu.Unlock()
+		return
+	}
+	var paths []string
+	for _, rel := range set.files {
+		read, readOK := p.parsed[rel]
+		if readOK && (read.conflict || read.sha256 != absentContent) {
+			continue
+		}
+		if probe := p.probed[rel]; probe.found || probe.conflict {
+			continue
+		}
+		ownershipControl := rel == "CODEOWNERS" || rel == ".github/CODEOWNERS" || rel == "docs/CODEOWNERS"
+		if claimedByName(rel) || (readOK && ownershipControl) {
+			paths = append(paths, rel)
+		}
+	}
+	p.mu.Unlock()
+	p.controlAbsences = sampler.CaptureReadSetAbsences(ctx, before, paths)
 }
 
 // proven is the content identity of every read file the proof covers, keyed

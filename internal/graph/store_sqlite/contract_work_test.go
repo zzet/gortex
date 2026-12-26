@@ -37,7 +37,7 @@ func TestContractWorkFoldPreservesDeletionAndExactAcknowledgments(t *testing.T) 
 	if err := store.AtGeneration(upper).SetFileMasks([]FileMask{{RepoPrefix: "repo", FilePath: old.FilePath, Mode: OwnershipDelete}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.FlattenGenerationChain(ctx, []int64{bottom, upper}, folded); err != nil {
+	if _, err := store.FlattenGenerationChain(ctx, []int64{bottom, upper}, folded, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.CopyGenerationPayloadWhole(ctx, folded, copied); err != nil {
@@ -58,7 +58,7 @@ func TestContractWorkFoldPreservesDeletionAndExactAcknowledgments(t *testing.T) 
 	if err := store.AtGeneration(ack).SetContractWork(ctx, []graph.ContractWork{latest}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.FlattenGenerationChain(ctx, []int64{copied, ack}, refold); err != nil {
+	if _, err := store.FlattenGenerationChain(ctx, []int64{copied, ack}, refold, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := store.AtGeneration(refold).ContractWorkContext(ctx)

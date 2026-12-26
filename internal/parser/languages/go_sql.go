@@ -2,7 +2,7 @@ package languages
 
 import (
 	"maps"
-	"strings"
+	"strconv"
 
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 
@@ -90,7 +90,7 @@ func detectGoSQLCall(callExpr *sitter.Node, method string, src []byte) ([]sql.Ta
 		if t != "interpreted_string_literal" && t != "raw_string_literal" {
 			continue
 		}
-		query := strings.Trim(c.Content(src), "\"`")
+		query := goSQLLiteral(c.Content(src))
 		refs := sql.ExtractTables(query)
 		if len(refs) == 0 {
 			return nil, nil, "", false
@@ -101,13 +101,26 @@ func detectGoSQLCall(callExpr *sitter.Node, method string, src []byte) ([]sql.Ta
 	return nil, nil, "", false
 }
 
+// goSQLLiteral returns the query a Go string literal holds. Only the
+// literal's own quotes go: a query may end in a quoted name. Escapes are
+// resolved, so `\"users\"` and a `\n` between clauses read as SQL.
+func goSQLLiteral(lit string) string {
+	if s, err := strconv.Unquote(lit); err == nil {
+		return s
+	}
+	if len(lit) >= 2 {
+		return lit[1 : len(lit)-1]
+	}
+	return ""
+}
+
 // goSQLDriverDialects maps Go SQL driver import paths to the
 // dialect tag stamped on KindTable nodes when the file uses them.
 // The map is intentionally narrow — only widely-used drivers are
 // recognised; everything else falls through to the generic
 // dialect, matching the spec's "best-effort, default-off" stance
 // for SQL extraction. Entries match by exact path or by prefix
-// (the imports map carries the literal import path so a `pgx/v5`
+// (the imports list carries the literal import path so a `pgx/v5`
 // suffix still resolves to postgres via prefix-stripped lookup).
 var goSQLDriverDialects = map[string]string{
 	// Postgres
@@ -130,12 +143,12 @@ var goSQLDriverDialects = map[string]string{
 }
 
 // inferGoSQLDialect picks the most likely SQL dialect for a Go
-// file given its import map. Returns "generic" when no driver
+// file given its import paths. Returns "generic" when no driver
 // import is recognised. Multiple drivers in one file is rare in
 // practice; when it happens we pick the first match in iteration
 // order — agents can disambiguate via the import edges if the
 // dialect tag matters and is wrong.
-func inferGoSQLDialect(imports map[string]string) string {
+func inferGoSQLDialect(imports []string) string {
 	for _, path := range imports {
 		if dialect, ok := goSQLDriverDialects[path]; ok {
 			return dialect

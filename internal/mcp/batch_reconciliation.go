@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
 )
@@ -14,9 +15,10 @@ import (
 // admitBatchReconciliation hands the complete unscheduled frontier to owned
 // background work. Each repository gets one scoped reconcile on its normal
 // mutation lane, even when no watcher is attached to schedule the files.
-func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, outcomes map[string]mutationReindexOutcome) {
+// Files of linked checkouts are returned, by checkout, without an outcome.
+func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, outcomes map[string]mutationReindexOutcome) map[store_sqlite.Checkout][]string {
 	if len(paths) == 0 {
-		return
+		return nil
 	}
 	lap := s.beginAcknowledgementLap(ctx, editAckTicketAdmission)
 	defer lap.finish()
@@ -26,7 +28,7 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 		for _, path := range paths {
 			outcomes[path] = mutationReindexOutcome{Err: err}
 		}
-		return
+		return nil
 	}
 
 	type owner struct {
@@ -42,6 +44,7 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 		members []member
 	}
 	groups := make(map[owner]*frontier)
+	checkouts := make(map[store_sqlite.Checkout][]string)
 	for _, path := range paths {
 		var target owner
 		idx := s.indexer
@@ -56,7 +59,11 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 		}
 		if !idx.AdmitsSourcePath(path) {
 			if s.multiIndexer != nil {
-				s.requestOwningCheckoutRefresh(ctx, path)
+				// An expired ACK deadline must not read as an unowned path.
+				if checkout, found := s.owningCheckout(context.WithoutCancel(ctx), path); found {
+					checkouts[checkout] = append(checkouts[checkout], path)
+					continue
+				}
 			}
 			outcomes[path] = mutationReindexOutcome{Err: fmt.Errorf("batch graph admission refused: %s: %s", committedReconcileNotTracked, path)}
 			continue
@@ -78,7 +85,7 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 	}
 	if len(groups) == 0 {
 		done()
-		return
+		return checkouts
 	}
 	go func() {
 		defer done()
@@ -130,6 +137,18 @@ func (s *Server) admitBatchReconciliation(ctx context.Context, paths []string, o
 			}
 		}
 	}()
+	return checkouts
+}
+
+// admitBatchCheckoutRefreshes asks each linked checkout for one refresh that
+// its files share. A dormant checkout is waited for, so hold no path lock.
+func (s *Server) admitBatchCheckoutRefreshes(ctx context.Context, checkouts map[store_sqlite.Checkout][]string, outcomes map[string]mutationReindexOutcome) {
+	for checkout, paths := range checkouts {
+		outcome := s.admitOwningCheckoutRefresh(ctx, checkout)
+		for _, path := range paths {
+			outcomes[path] = outcome
+		}
+	}
 }
 
 func batchPathRepaired(result *indexer.IndexResult, path string) bool {

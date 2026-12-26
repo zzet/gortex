@@ -73,10 +73,10 @@ func TestScopedOutlineQueryPlans(t *testing.T) {
 							t.Fatalf("table scan: %s", joined)
 						}
 					}
-					if !strings.Contains(joined, "edges_by_from (view_gen=? AND from_id=?)") {
+					if !strings.Contains(joined, "edges_by_from (view_gen=? AND from_key=?)") {
 						t.Fatalf("missing outgoing seek: %s", joined)
 					}
-					if !strings.Contains(joined, "edges_by_to (view_gen=? AND to_id=? AND kind=?)") {
+					if !strings.Contains(joined, "edges_by_to (view_gen=? AND to_key=? AND kind=?)") {
 						t.Fatalf("missing incoming seek: %s", joined)
 					}
 				})
@@ -110,7 +110,7 @@ func TestScopedOutlineGenerationAndMissingIndexes(t *testing.T) {
 		// the edge count or attribute imports to that generation's file.
 		{"from", "derived-only", 0},
 	} {
-		if _, err := db.Exec(`INSERT INTO edges(from_id,to_id,kind,view_gen,meta) VALUES(?,?,'imports',?,?)`, row.from, row.to, row.generation, []byte(`{}`)); err != nil {
+		if _, err := db.Exec(`INSERT INTO edges_text(from_id,to_id,kind,view_gen,meta) VALUES(?,?,'imports',?,?)`, row.from, row.to, row.generation, []byte(`{}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -174,9 +174,10 @@ func TestScopedOutlineMetadataEncodings(t *testing.T) {
 	if err := gob.NewEncoder(&legacy).Encode(map[string]any{"via": "spring.Bean"}); err != nil {
 		t.Fatal(err)
 	}
+	writeTextEdges(t, s.writerDB)
 	for i, blob := range [][]byte{flat, []byte(`{"via":"spring.Bean"}`), []byte(`{"via":"\u0073pring.Bean"}`), legacy.Bytes(), falsePositive, nil} {
 		for _, kind := range []string{"calls", "imports"} {
-			if _, err := s.writerDB.Exec(`INSERT INTO edges(from_id,to_id,kind,line,view_gen,meta) VALUES('a','b',?,?,0,?)`, kind, i, blob); err != nil {
+			if _, err := s.writerDB.Exec(`INSERT INTO edges_text(from_id,to_id,kind,line,view_gen,meta) VALUES('a','b',?,?,0,?)`, kind, i, blob); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -185,7 +186,7 @@ func TestScopedOutlineMetadataEncodings(t *testing.T) {
 		// SQLite TEXT may contain the flat codec's leading NUL; length(TEXT)
 		// would report zero, while the decoder still sees the complete bytes.
 		for _, kind := range []string{"calls", "imports"} {
-			if _, err := s.writerDB.Exec(`INSERT INTO edges(from_id,to_id,kind,line,view_gen,meta) VALUES('a','b',?,?,0,?)`, kind, 100+i, text); err != nil {
+			if _, err := s.writerDB.Exec(`INSERT INTO edges_text(from_id,to_id,kind,line,view_gen,meta) VALUES('a','b',?,?,0,?)`, kind, 100+i, text); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -393,7 +394,8 @@ func TestScopedOutlineMetadataErrorsPropagate(t *testing.T) {
 		{ID: "a", Kind: graph.KindFunction, RepoPrefix: "repo", FilePath: "repo/a.go"},
 		{ID: "b", Kind: graph.KindFunction, RepoPrefix: "repo", FilePath: "repo/b.go"},
 	}, nil)
-	if _, err := s.writerDB.Exec(`INSERT INTO edges(from_id,to_id,kind,view_gen,meta) VALUES('a','b','calls',0,?)`, []byte("invalid-gob")); err != nil {
+	writeTextEdges(t, s.writerDB)
+	if _, err := s.writerDB.Exec(`INSERT INTO edges_text(from_id,to_id,kind,view_gen,meta) VALUES('a','b','calls',0,?)`, []byte("invalid-gob")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.ScopedOutlineCountsFiltered(graph.NodeScope{RepoAllow: map[string]bool{"repo": true}}, graph.OutlineEdgeFilter{ExcludeVia: "spring.Bean"}); err == nil {

@@ -12,15 +12,18 @@ import (
 // not built (building it reads every function of the repository), so the
 // incremental clone step only marks itself pending: a re-derived function
 // comes back without clone_sig, and the eviction before the batch deletes
-// every similar_to row incident to it.
+// every similar_to and semantically_related row incident to it.
 //
 // A function whose body is unchanged keeps what the layer below says: its
-// clone_sig, and every similar_to row incident to it whose partner is
-// unchanged too (not re-derived by the batch, or re-derived with an unchanged
-// body). "Unchanged" is the file for a file the batch re-derives only because
+// clone_sig, and every such row incident to it whose partner is unchanged too
+// (not re-derived by the batch, or re-derived with an unchanged body).
+// "Unchanged" is the file for a file the batch re-derives only because
 // the change can move its rows (forcedReparse: an unchanged dependent, a
 // deleted file's importer), and the function's body identity
 // (cloneBodyMetaKey) for a file whose bytes changed.
+//
+// A semantically_related row also rests on a function that is similar to both
+// ends. It is dropped when the batch changes such a function.
 //
 // A changed body keeps nothing: its signature depends on the repository-wide
 // shingle counts and its pairs on the whole clone index, which a per-file
@@ -30,7 +33,7 @@ import (
 // the delta has not recomputed; the post-publication follow-up recomputes it.
 
 // carryCloneRowsOfUnchangedBodies stamps the prior clone_sig on the fresh
-// function nodes whose body is unchanged and returns the prior similar_to rows
+// function nodes whose body is unchanged and returns the prior clone rows
 // incident to them whose partner is unchanged as well. It runs before the
 // eviction's AddBatch; fresh is that batch's node set.
 func (idx *Indexer) carryCloneRowsOfUnchangedBodies(stages []*incrementalBatchStage, view incrementalPriorView, fresh []*graph.Node) []*graph.Edge {
@@ -116,17 +119,49 @@ func (idx *Indexer) carryCloneRowsOfUnchangedBodies(stages []*incrementalBatchSt
 	if w, ok := idx.graph.(graph.CloneShingleWriter); ok && len(shingles) > 0 {
 		_ = w.BulkSetCloneShingles(idx.repoPrefix, shingles)
 	}
+	// The changed functions that each unchanged function was similar to.
+	changedPeers := make(map[string]map[string]struct{})
+	for _, stage := range stages {
+		if stage == nil {
+			continue
+		}
+		for _, prior := range stage.priorNodes {
+			if prior == nil || (prior.Kind != graph.KindFunction && prior.Kind != graph.KindMethod) || unchanged(prior.ID) {
+				continue
+			}
+			for _, e := range view.outByNode[prior.ID] {
+				if e == nil || e.Kind != graph.EdgeSimilarTo || !unchanged(e.To) {
+					continue
+				}
+				if changedPeers[e.To] == nil {
+					changedPeers[e.To] = make(map[string]struct{})
+				}
+				changedPeers[e.To][prior.ID] = struct{}{}
+			}
+		}
+	}
+	restsOnChanged := func(e *graph.Edge) bool {
+		if e.Kind != graph.EdgeSemanticallyRelated {
+			return false
+		}
+		for id := range changedPeers[e.From] {
+			if _, both := changedPeers[e.To][id]; both {
+				return true
+			}
+		}
+		return false
+	}
 	var carried []*graph.Edge
 	seen := make(map[*graph.Edge]struct{})
 	carry := func(e *graph.Edge) {
-		if e == nil || e.Kind != graph.EdgeSimilarTo || !unchanged(e.From) || !unchanged(e.To) {
+		if e == nil || !closureSimilarityEdge(e.Kind) || !unchanged(e.From) || !unchanged(e.To) || restsOnChanged(e) {
 			return
 		}
 		if _, dup := seen[e]; dup {
 			return
 		}
 		seen[e] = struct{}{}
-		// A similar_to row sits at its source's declaration line, which
+		// A clone row sits at its source's declaration line, which
 		// moves with the source's file even when its body does not.
 		if from := freshByID[e.From]; from != nil && from.StartLine != e.Line {
 			moved := *e

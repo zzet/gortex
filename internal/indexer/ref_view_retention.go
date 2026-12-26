@@ -38,7 +38,7 @@ type RefViewRetention struct {
 	// MaxCachedGenerations caps how many ref-view generations one graph keeps.
 	MaxCachedGenerations int
 	// MaxBytesPerGraph caps the relative SQLite indexed-payload estimate
-	// (store_sqlite.EstimateIndexedPayloadBytes: 2048 B/node + 1024 B/edge).
+	// (store_sqlite.EstimateIndexedPayloadBytes: 3328 B/node + 256 B/edge).
 	// Each physical ref-view generation, including ref-view ancestors, counts
 	// once per graph; shared dedicated bases are excluded. Limits tuned for
 	// raw source bytes may now evict inactive views sooner.

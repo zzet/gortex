@@ -38,6 +38,9 @@ const (
 	deferredRetirementActiveCap  = 30 * time.Second
 	deferredRetirementCursorTurn = 16
 	deferredRetirementFinishTurn = 4
+	// retirementCompanionBytes is the largest generation retired as another
+	// one's companion; a save of one file is well below it.
+	retirementCompanionBytes = 4 << 20
 )
 
 // retirementShapes reads the candidates' shapes for one burst; nil when the
@@ -163,6 +166,23 @@ func withoutGeneration(ids []int64, id int64) []int64 {
 	for _, candidate := range ids {
 		if candidate != id {
 			out = append(out, candidate)
+		}
+	}
+	return out
+}
+
+// retirementCompanions lists the generations a wide quantum may retire in the
+// same transaction as generationID: small ones nothing is built on, in queue
+// order. A large one keeps its own quanta, so fencing it early buys nothing.
+func retirementCompanions(ordered []int64, shapes map[int64]store_sqlite.RetirementCandidateShape, generationID int64) []int64 {
+	var out []int64
+	for _, id := range ordered {
+		if len(out) == store_sqlite.RetirementCompanionLimit {
+			break
+		}
+		shape, ok := shapes[id]
+		if ok && id != generationID && !shape.HasChildren && shape.StorageBytes <= retirementCompanionBytes {
+			out = append(out, id)
 		}
 	}
 	return out

@@ -340,7 +340,14 @@ func (pdfRawEncoding) Decode(raw string) string { return raw }
 // a page switching fonts thousands of times allocated hundreds of MB (#676).
 // Here each font's encoder is built once per document (docEncoders), and
 // interpretation stops as soon as limit bytes of text or pdfPageOpBudget
-// operators are reached. Any other reader panic yields "" for the page.
+// operators are reached.
+//
+// Every content stream is checked first (see pdfStreamEnds). When all of them
+// end, the content is interpreted in one call, as pdf.Interpret is meant to
+// be used. When one would never finish, the page is interpreted one stream at
+// a time and that stream is left out. A reader panic inside the content keeps
+// the text gathered so far (in the second case it goes on with the next
+// stream); any other reader panic yields "" for the page.
 func pdfPageText(p pdf.Page, limit int, docEncoders map[string]pdf.TextEncoding) (text string) {
 	var w pdfTextWriter
 	w.limit = limit
@@ -364,7 +371,7 @@ func pdfPageText(p pdf.Page, limit int, docEncoders map[string]pdf.TextEncoding)
 	var enc pdf.TextEncoding = pdfRawEncoding{}
 	var args []pdf.Value // operands, top of stack (last operand) first
 	ops := 0
-	pdf.Interpret(contents, func(stk *pdf.Stack, op string) {
+	do := func(stk *pdf.Stack, op string) {
 		args = args[:0]
 		for stk.Len() > 0 {
 			args = append(args, stk.Pop())
@@ -403,8 +410,59 @@ func pdfPageText(p pdf.Page, limit int, docEncoders map[string]pdf.TextEncoding)
 				}
 			}
 		}
-	})
+	}
+	streams := 1
+	if contents.Kind() == pdf.Array {
+		streams = contents.Len()
+	}
+	stream := func(k int) pdf.Value {
+		if contents.Kind() == pdf.Array {
+			return contents.Index(k)
+		}
+		return contents
+	}
+	// Check every stream once, before any is interpreted. Each counts
+	// against the operator budget, so a page of countless empty streams is
+	// bounded too.
+	ends := make([]bool, 0, min(streams, pdfPageOpBudget))
+	allEnd := true
+	for k := range streams {
+		if ops++; ops > pdfPageOpBudget {
+			return w.b.String()
+		}
+		ok := pdfStreamEnds(stream(k))
+		ends = append(ends, ok)
+		allEnd = allEnd && ok
+	}
+	if allEnd {
+		// One call, as the reader keeps its operand stack from one stream
+		// to the next: the format allows a split between any two tokens.
+		pdfInterpretStream(contents, do)
+		return w.b.String()
+	}
+	// Only a page with a stream that would not end is interpreted one
+	// stream at a time, leaving that stream out. Each stream then starts
+	// with an empty operand stack, so operands split from their operator
+	// across streams are lost; the font and text state carry over.
+	for k, ok := range ends {
+		if ok {
+			pdfInterpretStream(stream(k), do)
+		}
+	}
 	return w.b.String()
+}
+
+// pdfInterpretStream interprets a content stream, or an array of them. A
+// reader panic ends only this call; pdfStop still ends the page.
+func pdfInterpretStream(strm pdf.Value, do func(*pdf.Stack, string)) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			if _, stop := rec.(pdfStop); stop {
+				panic(rec)
+			}
+		}
+	}()
+	pdf.Interpret(strm, do)
 }
 
 // pdfMaxCachedEncoders bounds the per-document font-encoder cache.
@@ -415,7 +473,9 @@ const pdfMaxCachedEncoders = 256
 // font dictionary's canonical rendering: indirect objects (the ToUnicode
 // CMap stream among them) print as their object references, so equal keys
 // mean the same font and therefore the same encoder. A missing font decodes
-// as raw bytes, as pdf.Page.GetPlainText does.
+// as raw bytes, as pdf.Page.GetPlainText does, and so does a font whose
+// encoder cannot be built: one whose ToUnicode CMap pdf.Interpret would never
+// finish (see pdfStreamEnds), or one the reader panics on.
 func pdfFontEncoder(font pdf.Value, cache map[string]pdf.TextEncoding) pdf.TextEncoding {
 	if font.IsNull() {
 		return pdfRawEncoding{}
@@ -424,11 +484,28 @@ func pdfFontEncoder(font pdf.Value, cache map[string]pdf.TextEncoding) pdf.TextE
 	if e, ok := cache[key]; ok {
 		return e
 	}
-	e := pdf.Font{V: font}.Encoder()
+	e := pdfBuildFontEncoder(font)
 	if len(cache) < pdfMaxCachedEncoders {
 		cache[key] = e
 	}
 	return e
+}
+
+// pdfBuildFontEncoder builds the encoder of a font dictionary. The reader
+// interprets the ToUnicode CMap only when the font has no /Encoding or uses
+// Identity-H, so that is when the CMap is checked first.
+func pdfBuildFontEncoder(font pdf.Value) (e pdf.TextEncoding) {
+	defer func() {
+		if recover() != nil {
+			e = pdfRawEncoding{}
+		}
+	}()
+	enc := font.Key("Encoding")
+	readsCMap := enc.Kind() == pdf.Null || (enc.Kind() == pdf.Name && enc.Name() == "Identity-H")
+	if cmap := font.Key("ToUnicode"); readsCMap && cmap.Kind() == pdf.Stream && !pdfStreamEnds(cmap) {
+		return pdfRawEncoding{}
+	}
+	return pdf.Font{V: font}.Encoder()
 }
 
 // pdfTextWriter accumulates whitespace-collapsed text (the same result as

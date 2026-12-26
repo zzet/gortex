@@ -39,18 +39,27 @@ func TestDetectChangesPendingCheckoutDoesNotReadGraph(t *testing.T) {
 	})
 	reader := &pendingDetectReader{}
 	ctx = withRequestView(ctx, &requestView{reader: reader})
-	var req mcp.CallToolRequest
-	req.Params.Name = "detect_changes"
-	req.Params.Arguments = map[string]any{"scope": "staged", "format": "json"}
-	result, err := stack.srv.handleDetectChanges(ctx, req)
-	require.NoError(t, err)
-	require.False(t, result.IsError)
-	payload := lifecycleResultPayload(t, result)
-	require.Equal(t, false, payload["complete"])
-	require.Equal(t, "UNKNOWN", payload["risk"])
-	require.Equal(t, "pending", payload["graph_status"])
-	require.Equal(t, root, payload["repo_root"])
-	require.Equal(t, []any{"edit.go"}, payload["changed_files"])
-	require.Empty(t, payload["changed_symbols"])
-	require.Zero(t, reader.reads)
+	for _, tc := range []struct{ name, path string }{{"repo", ""}, {"file", "edit.go"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := map[string]any{"scope": "staged", "format": "json"}
+			if tc.path != "" {
+				args["path"] = tc.path
+			}
+			var req mcp.CallToolRequest
+			req.Params.Name, req.Params.Arguments = "detect_changes", args
+			result, err := stack.srv.handleDetectChanges(ctx, req)
+			require.NoError(t, err)
+			require.False(t, result.IsError)
+			payload := lifecycleResultPayload(t, result)
+			require.Equal(t, false, payload["complete"])
+			require.Equal(t, "UNKNOWN", payload["risk"])
+			require.Equal(t, "pending", payload["graph_status"])
+			require.Equal(t, root, payload["repo_root"])
+			require.Equal(t, []any{"edit.go"}, payload["changed_files"])
+			require.Equal(t, []any{}, payload["changed_symbols"])
+			require.Equal(t, []any{}, payload["impact_seed_ids"])
+			require.EqualValues(t, 0, payload["counts"].(map[string]any)["seed_symbols"])
+			require.Zero(t, reader.reads)
+		})
+	}
 }

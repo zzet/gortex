@@ -78,6 +78,11 @@ func TestImportPlacementParityWithResolverCascade(t *testing.T) {
 					flat = append(flat, f)
 				}
 			}
+			// Relative Python imports are placed by their stem, not as a specifier.
+			for _, f := range walk.pythonStemFiles(refs.pythonStems) {
+				placed[f] = struct{}{}
+				flat = append(flat, f)
+			}
 			sort.Strings(flat)
 			t.Logf("resolver binds=%v (dirs %v)", oracleFiles, sortedKeys(oracleDirs))
 			t.Logf("closure places=%v", flat)

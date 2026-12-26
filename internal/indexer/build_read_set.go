@@ -275,7 +275,7 @@ func (b *SparseGenerationBuilder) confirmDirtyBuildInputs(
 	}
 	confirm := func() (gitstate.ReadSetConfirmation, error) {
 		if parsed != nil {
-			return sampler.ConfirmReadSetContent(ctx, before, set.files, set.dirs, parsed)
+			return sampler.ConfirmReadSetContentWithAbsences(ctx, before, set.files, set.dirs, parsed, proof.controlAbsences)
 		}
 		return sampler.ConfirmReadSet(ctx, before, set.files, set.dirs)
 	}
@@ -299,6 +299,7 @@ func (b *SparseGenerationBuilder) confirmDirtyBuildInputs(
 			zap.Int64("generation", generationID),
 			zap.Int("files", verdict.Files), zap.Int("dirs", verdict.Dirs),
 			zap.Int("rehashed", verdict.Rehashed), zap.Int("content_proven", verdict.ContentProven),
+			zap.Int("control_absences_confirmed", verdict.ControlAbsencesConfirmed),
 			zap.Duration("elapsed", time.Since(started)))
 	}
 	triedReadSet := false

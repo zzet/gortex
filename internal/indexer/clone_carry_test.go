@@ -4,9 +4,11 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -186,6 +188,74 @@ func TestCloneCarryIncrementalReadd(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, result.FailedFiles)
 	requireCorpus()
+}
+
+// Two functions that are alike through a third one keep their
+// semantically_related rows when their file is read again, and lose them when
+// one end or the function between them changes.
+func TestCloneCarryKeepsRelatedFunctions(t *testing.T) {
+	t.Setenv("GORTEX_SHADOW_MAX_FILES", "0")
+	const (
+		items   = "main.go::processItems"
+		records = "main.go::processRecords"
+		scan    = "main.go::openAndScan"
+		other   = "other.go::Other"
+	)
+	// A new function on top moves the others without changing them.
+	moved := strings.Replace(cloneRepoSource, "package main\n", "package main\n\nfunc first() {}\n", 1)
+	for _, tc := range []struct {
+		name, source string
+		want         []string
+	}{
+		{"unchanged bodies", moved, []string{
+			"main.go::openAndScan main.go::processItems 35",
+			"main.go::processItems main.go::openAndScan 5",
+			"main.go::processItems other.go::Other 5",
+			"other.go::Other main.go::processItems 2",
+		}},
+		{"changed end", strings.Replace(moved, "return rows.Err()", "println()\n\treturn rows.Err()", 1), []string{
+			"main.go::processItems other.go::Other 5",
+			"other.go::Other main.go::processItems 2",
+		}},
+		{"changed function between them", strings.Replace(moved, "sum = 0", "sum = -1", 1), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "main.go")
+			writeFile(t, path, cloneRepoSource)
+			writeFile(t, filepath.Join(dir, "other.go"), "package main\nfunc Other() {}\n")
+			store := newFTSStore(t)
+			_, err := newTestIndexer(store).Index(dir)
+			require.NoError(t, err)
+			require.Len(t, similarToEdges(store), 2, "processItems and processRecords are alike")
+			var rows []*graph.Edge
+			link := func(kind graph.EdgeKind, a, b string) {
+				from, to := store.GetNode(a), store.GetNode(b)
+				require.NotNil(t, from, a)
+				require.NotNil(t, to, b)
+				rows = append(rows, cloneRelationEdge(kind, from, to, 0.9), cloneRelationEdge(kind, to, from, 0.9))
+			}
+			link(graph.EdgeSimilarTo, records, scan)
+			link(graph.EdgeSimilarTo, records, other)
+			link(graph.EdgeSemanticallyRelated, items, scan)
+			link(graph.EdgeSemanticallyRelated, items, other)
+			store.AddBatch(nil, rows)
+			require.Len(t, semanticallyRelatedEdges(store), 4)
+
+			bumpMtime(t, path, tc.source)
+			result, err := newTestIndexer(store).IncrementalReindexPaths(dir, nil)
+			require.NoError(t, err)
+			require.Empty(t, result.FailedFiles)
+			require.NotNil(t, store.GetNode("main.go::first"), "the file was not read again")
+
+			var got []string
+			for _, e := range semanticallyRelatedEdges(store) {
+				got = append(got, fmt.Sprintf("%s %s %d", e.From, e.To, e.Line))
+			}
+			slices.Sort(got)
+			require.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func cloneCarryCorpus(t *testing.T, store graph.Store) []graph.CloneCorpusRow {

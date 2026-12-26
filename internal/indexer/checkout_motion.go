@@ -35,9 +35,10 @@ import (
 //     cycle, not a failed build that waited for the lane first.
 //  3. Abort on movement. Once admitted, a background build is abandoned the
 //     moment the watcher reports a change to a path the build reads, up to
-//     its commit point (the one reachBuildCommitPoint marks, shared with the
-//     lane yield), and a build the prepublish fence refuses because the tree
-//     moved is rescheduled rather than failed. Nothing it began is published.
+//     its commit point. A delta with a captured content proof pauses the
+//     watcher abort while the prepublish fence checks it. Watcher hints still
+//     wake the next cycle, and a build the fence refuses because the tree
+//     moved is rescheduled with no publication.
 //
 // Starvation is bounded twice: a window re-armed continuously for longer than
 // the coalesce cap fires anyway and is admitted past rule 1 (rule 2 still
@@ -533,6 +534,25 @@ func (c *CheckoutCoordinator) disarmTreeMoveAbort(y *backgroundLaneYield) {
 	}
 	m.mu.Unlock()
 	y.close()
+}
+
+// pauseTreeMoveAbort lets the prepublish fence decide whether the captured
+// payload can be kept. The watcher still signals the next cycle. An earlier
+// abort stays canceled, and a rejected payload's next attempt can be aborted
+// again while it reads.
+func pauseTreeMoveAbort(ctx context.Context) func() {
+	y, _ := ctx.Value(treeMoveCommitKey{}).(*backgroundLaneYield)
+	if y == nil {
+		return func() {}
+	}
+	y.mu.Lock()
+	y.paused = true
+	y.mu.Unlock()
+	return func() {
+		y.mu.Lock()
+		y.paused = false
+		y.mu.Unlock()
+	}
 }
 
 // commitTreeMoveAbort is the movement abort's side of the build commit point

@@ -20,7 +20,7 @@ func TestChainFoldSlowMetadataDoesNotStarveBeginOrForegroundWrites(t *testing.T)
 	s.stopCheckpointLoop()
 	chain := foldChain(t, s, 0)
 	reference := reservedGeneration(t, s, "metadata-reference")
-	_, refErr := s.FlattenGenerationChain(t.Context(), chain, reference)
+	_, refErr := s.FlattenGenerationChain(t.Context(), chain, reference, nil)
 	require.NoError(t, refErr)
 	target := reservedGeneration(t, s, "slow-metadata")
 	var prepared atomic.Int64

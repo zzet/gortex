@@ -33,10 +33,7 @@ func (r *editProbeRuntime) accountingForMoveStatuses(ctx context.Context, status
 			continue
 		}
 		child, _ := row["physical_commit"].(map[string]any)
-		parentACK, parentErr := hashJSON(row["acknowledgement"])
-		childACK, childErr := hashJSON(child["acknowledgement"])
-		if row["physical_commit_state"] != "observed" || row["physical_commit_shared_acknowledgement"] != true || row["physical_commit_additive_with_acknowledgement"] != false || row["requested_background_state"] != "admitted" ||
-			child["new_sha"] != file.Blob || parentErr != nil || childErr != nil || parentACK != childACK || !editProbeHasSharedOwnerFields(child) {
+		if !movePhysicalChildBound(row, child, file.Blob) || !editProbeHasSharedOwnerFields(child) {
 			out.Reasons = append(out.Reasons, "move physical child has no exact original blob/shared ACK/nonadditive link: "+file.Role)
 			continue
 		}
@@ -52,4 +49,12 @@ func (r *editProbeRuntime) accountingForMoveStatuses(ctx context.Context, status
 		out.State = "observed_move_shared_owner_windows_checks_pass"
 	}
 	return out
+}
+
+func movePhysicalChildBound(row, child map[string]any, blob string) bool {
+	parentACK, parentErr := hashJSON(row["acknowledgement"])
+	childACK, childErr := hashJSON(child["acknowledgement"])
+	return row["physical_commit_state"] == "observed" && row["physical_commit_shared_acknowledgement"] == true &&
+		row["physical_commit_additive_with_acknowledgement"] == false && row["requested_background_state"] == "admitted" &&
+		child["new_sha"] == blob && parentErr == nil && childErr == nil && parentACK == childACK
 }

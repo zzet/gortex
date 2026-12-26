@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -183,6 +184,12 @@ type mustacheSpan struct{ start, end int }
 // tracking brace depth and skipping braces inside string / template literals
 // (so a nested template literal and `"{"` do not confuse the depth count). A group that
 // opens on one line and closes many lines later is returned as a single span.
+//
+// Quotes only delimit strings inside a group. Outside one they are text or
+// attribute delimiters, and an apostrophe in prose (`<p>Don't</p>`) has no
+// partner. Markup nested in a group (`{ok && <p>Don't</p>}`) can hold prose
+// too, so there a `'` right after a word character is an apostrophe, and a
+// '…' or "…" string ends with its line, as it does in JavaScript.
 func templateMustacheSpans(b []byte) []mustacheSpan {
 	var spans []mustacheSpan
 	depth, spanStart := 0, -1
@@ -194,14 +201,16 @@ func templateMustacheSpans(b []byte) []mustacheSpan {
 				i++
 				continue
 			}
-			if c == strCh {
+			if c == strCh || (c == '\n' && strCh != '`') {
 				strCh = 0
 			}
 			continue
 		}
 		switch c {
 		case '"', '\'', '`':
-			strCh = c
+			if depth > 0 && (c != '\'' || !isTemplateWordByte(b[i-1])) {
+				strCh = c
+			}
 		case '{':
 			if depth == 0 {
 				spanStart = i + 1
@@ -218,6 +227,12 @@ func templateMustacheSpans(b []byte) []mustacheSpan {
 		}
 	}
 	return spans
+}
+
+// isTemplateWordByte reports whether c can end a word: an ASCII letter or digit,
+// or a byte of a multi-byte character.
+func isTemplateWordByte(c byte) bool {
+	return c >= utf8.RuneSelf || unicode.IsLetter(rune(c)) || unicode.IsDigit(rune(c))
 }
 
 // mineTemplateExpressionCalls scans every `{...}` mustache group in SFC markup

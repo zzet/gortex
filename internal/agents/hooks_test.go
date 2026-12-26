@@ -106,3 +106,17 @@ func TestUpsertGeminiHooks_ForceReplacesGortexOnly(t *testing.T) {
 		t.Error("Force must not remove the user's own hook")
 	}
 }
+
+func TestUpsertGeminiHooksLeavesUnexpectedContainer(t *testing.T) {
+	root := map[string]any{"hooks": []any{"existing"}}
+	changed, err := UpsertGeminiHooksChecked(root, "gemini", ApplyOpts{})
+	if err == nil {
+		t.Fatal("expected an error for non-object hooks")
+	}
+	if changed {
+		t.Fatal("unexpected change on non-object hooks")
+	}
+	if _, ok := root["hooks"].([]any); !ok {
+		t.Fatalf("hooks was replaced: %#v", root["hooks"])
+	}
+}

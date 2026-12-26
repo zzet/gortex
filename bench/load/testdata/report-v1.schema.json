@@ -6004,6 +6004,15 @@
                           "exact_claimed_incorrect": {
                             "type": "integer"
                           },
+                          "graph_terminal_bases": {
+                            "additionalProperties": {
+                              "type": "integer"
+                            },
+                            "type": [
+                              "object",
+                              "null"
+                            ]
+                          },
                           "measures": {
                             "additionalProperties": {
                               "additionalProperties": false,
@@ -6335,6 +6344,15 @@
                                 "bootstrap_resamples"
                               ],
                               "type": "object"
+                            },
+                            "type": [
+                              "object",
+                              "null"
+                            ]
+                          },
+                          "move_accounting_states": {
+                            "additionalProperties": {
+                              "type": "integer"
                             },
                             "type": [
                               "object",
@@ -6765,6 +6783,15 @@
                             "exact_claimed_incorrect": {
                               "type": "integer"
                             },
+                            "graph_terminal_bases": {
+                              "additionalProperties": {
+                                "type": "integer"
+                              },
+                              "type": [
+                                "object",
+                                "null"
+                              ]
+                            },
                             "measures": {
                               "additionalProperties": {
                                 "additionalProperties": false,
@@ -7096,6 +7123,15 @@
                                   "bootstrap_resamples"
                                 ],
                                 "type": "object"
+                              },
+                              "type": [
+                                "object",
+                                "null"
+                              ]
+                            },
+                            "move_accounting_states": {
+                              "additionalProperties": {
+                                "type": "integer"
                               },
                               "type": [
                                 "object",

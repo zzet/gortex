@@ -115,6 +115,7 @@ var defaultToolScopes = map[string]ToolScope{
 	"change_session":        ScopeRepo,
 	"diff_context":          ScopeRepo,
 	"sibling_diff_context":  ScopeRepo,
+	"review_patch":          ScopeRepo,
 	"get_edit_plan":         ScopeRepo,
 	"get_test_targets":      ScopeRepo,
 	"check_guards":          ScopeRepo,

@@ -25,7 +25,8 @@ func openStructuralIntegrityTestStore(t *testing.T, name string) *Store {
 
 func rawInsertStructuralViolation(t *testing.T, store *Store, from, to string, kind graph.EdgeKind, origin, file string, line int) {
 	t.Helper()
-	_, err := store.writerDB.Exec(`INSERT INTO edges
+	writeTextEdges(t, store.writerDB)
+	_, err := store.writerDB.Exec(`INSERT INTO edges_text
   (from_id, to_id, kind, file_path, line, confidence, confidence_label, origin, tier, cross_repo, meta)
   VALUES (?, ?, ?, ?, ?, 1.0, 'EXTRACTED', ?, '', 0, NULL)`, from, to, string(kind), file, line, origin)
 	if err != nil {

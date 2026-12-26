@@ -313,7 +313,7 @@ var repoLanguageNamesSeekSQL = `SELECT ` + qualifiedNodeColumns("n", lookupNodeC
   CROSS JOIN json_each(?) AS w
   CROSS JOIN nodes AS n
  WHERE n.repo_prefix = ? AND n.language = l.value AND n.name = w.value
-   AND n.name <> '' AND +n.view_gen = ?`
+   AND n.name <> '' AND n.view_gen = ?`
 
 // sortResolverScopeNodes orders one repository scope's rows of a name as
 // resolverNameScopeQuery does: by language when the scope names languages,

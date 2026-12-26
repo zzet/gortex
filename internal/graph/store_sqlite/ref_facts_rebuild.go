@@ -12,24 +12,24 @@ var _ graph.RefFactsRebuilder = (*Store)(nil)
 const refFactColumns = `view_gen, repo_prefix, from_id, to_id, kind, ref_name, line, origin, tier, candidates, file_path, lang`
 
 // refFactEligiblePredicate is the SQL spelling of graph.IsResolvableRefEdge,
-// graph.IsUnresolvedTarget, and graph.IsStub. Keep the string predicates
+// graph.IsUnresolvedTarget, and graph.IsStub over an edge e and the symbol_ids
+// row target of its target. Keep the string predicates
 // case-sensitive: graph IDs and the Go helpers are case-sensitive too.
 const refFactEligiblePredicate = `
 e.kind IN ('calls', 'references', 'reads', 'writes', 'typed_as', 'returns', 'instantiates', 'implements', 'extends', 'composes')
-AND e.to_id <> ''
-AND substr(e.to_id, 1, 12) <> 'unresolved::'
-AND instr(e.to_id, '::unresolved::') = 0
-AND substr(e.to_id, 1, 8) <> 'stdlib::'
-AND substr(e.to_id, 1, 15) <> 'external_call::'
-AND substr(e.to_id, 1, 9) <> 'builtin::'
-AND substr(e.to_id, 1, 8) <> 'module::'
+AND e.to_key <> 0
+AND e.is_unresolved = 0
+AND substr(target.text, 1, 8) <> 'stdlib::'
+AND substr(target.text, 1, 15) <> 'external_call::'
+AND substr(target.text, 1, 9) <> 'builtin::'
+AND substr(target.text, 1, 8) <> 'module::'
 AND NOT (
-    instr(e.to_id, '::') > 0
+    instr(target.text, '::') > 0
     AND (
-        substr(e.to_id, instr(e.to_id, '::') + 2, 8) = 'stdlib::'
-        OR substr(e.to_id, instr(e.to_id, '::') + 2, 15) = 'external_call::'
-        OR substr(e.to_id, instr(e.to_id, '::') + 2, 9) = 'builtin::'
-        OR substr(e.to_id, instr(e.to_id, '::') + 2, 8) = 'module::'
+        substr(target.text, instr(target.text, '::') + 2, 8) = 'stdlib::'
+        OR substr(target.text, instr(target.text, '::') + 2, 15) = 'external_call::'
+        OR substr(target.text, instr(target.text, '::') + 2, 9) = 'builtin::'
+        OR substr(target.text, instr(target.text, '::') + 2, 8) = 'module::'
     )
 )`
 
@@ -48,7 +48,7 @@ END`
 
 const refFactInsertPrefix = `INSERT OR REPLACE INTO ref_facts (` + refFactColumns + `)
 WITH selected AS (
-    SELECT n.repo_prefix, e.from_id, e.to_id, e.kind,
+    SELECT n.repo_prefix, n.id AS from_id, target.text AS to_id, e.kind,
            COALESCE(t.name, '') AS ref_name, e.line,
            ` + refFactOriginExpr + ` AS effective_origin,
            n.file_path, n.language
@@ -61,7 +61,8 @@ WITH selected AS (
 // generation the rows are written at; the joins pair the two endpoint sides
 // with the edge so a foreign-generation node cannot name a fact here.
 const refFactInsertSuffix = `
-    LEFT JOIN nodes AS t ON t.id = e.to_id AND t.view_gen = e.view_gen
+    CROSS JOIN symbol_ids AS target ON target.key = e.to_key
+    LEFT JOIN nodes AS t ON t.id = target.text AND t.view_gen = e.view_gen
     WHERE ` + refFactEligiblePredicate + `
       AND n.view_gen = ?
 )
@@ -104,7 +105,7 @@ func (s *Store) rebuildRefFactsForRepos(repoPrefixes []string) (statements int, 
 		}
 		statements++
 		insert = refFactInsertPrefix + `    FROM nodes AS n
-    JOIN edges AS e INDEXED BY edges_by_from ON e.from_id = n.id AND e.view_gen = n.view_gen` + refFactInsertSuffix
+    CROSS JOIN edges AS e INDEXED BY edges_by_from ON e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen` + refFactInsertSuffix
 		if _, err := tx.Exec(insert, s.viewGen, s.viewGen); err != nil {
 			return statements, err
 		}
@@ -125,7 +126,7 @@ WHERE view_gen = ?
 		statements++
 		insert = refFactInsertPrefix + `    FROM json_each(?) AS requested
     JOIN nodes AS n ON n.repo_prefix = CAST(requested.value AS TEXT)
-    JOIN edges AS e INDEXED BY edges_by_from ON e.from_id = n.id AND e.view_gen = n.view_gen` + refFactInsertSuffix
+    CROSS JOIN edges AS e INDEXED BY edges_by_from ON e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen` + refFactInsertSuffix
 		if _, err := tx.Exec(insert, string(reposJSON), s.viewGen, s.viewGen); err != nil {
 			return statements, err
 		}
@@ -141,19 +142,22 @@ WHERE view_gen = ?
 // Fact identity omits edge.file_path: collapse collisions before comparing
 // payloads, with highest edge rowid as a deterministic winner matching the
 // existing adjacency traversal. Otherwise colliding facts can oscillate even
-// when the graph is unchanged. Each statement materializes its own desired
-// set within the same transaction, avoiding a projection per old fact.
+// when the graph is unchanged. The repository is a filter (+), so that the
+// planner cannot read all of its nodes for every file. Each statement
+// materializes its own desired set within the same transaction, avoiding a
+// projection per old fact.
 const refFactFileProjection = `WITH selected AS (
-    SELECT n.repo_prefix, e.from_id, e.to_id, e.kind,
+    SELECT n.repo_prefix, n.id AS from_id, target.text AS to_id, e.kind,
            COALESCE(t.name, '') AS ref_name, e.line,
            ` + refFactOriginExpr + ` AS effective_origin,
            n.file_path, n.language, e.id AS edge_id
     FROM json_each(?) AS requested
     CROSS JOIN nodes AS n
-      ON n.repo_prefix = ? AND n.file_path = CAST(requested.value AS TEXT)
+      ON +n.repo_prefix = ? AND n.file_path = CAST(requested.value AS TEXT)
     CROSS JOIN edges AS e INDEXED BY edges_by_from
-      ON e.from_id = n.id AND e.view_gen = n.view_gen
-    LEFT JOIN nodes AS t ON t.id = e.to_id AND t.view_gen = e.view_gen
+      ON e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id) AND e.view_gen = n.view_gen
+    CROSS JOIN symbol_ids AS target ON target.key = e.to_key
+    LEFT JOIN nodes AS t ON t.id = target.text AND t.view_gen = e.view_gen
     WHERE ` + refFactEligiblePredicate + ` AND n.view_gen = ?
 ), ranked AS (
     SELECT ? AS view_gen, repo_prefix, from_id, to_id, kind, ref_name, line,

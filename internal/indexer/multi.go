@@ -96,8 +96,11 @@ type MultiIndexer struct {
 	repositoryReindex        repositoryReindexGate
 	graph                    graph.Store
 	relationsPending         atomic.Bool                        // restart batch has not published its shared resolver tail
+	startupLinksPending      atomic.Bool                        // restart batch has parsed files whose references no resolve has bound
+	startReboundFiles        map[string]struct{}                // files whose waiting calls the startup bound; only its own task uses it
 	recoveryRelationsPending atomic.Int32                       // recovered failed repos awaiting ResolveRecoveredRepo publication
 	boundRecoveryRelations   map[string]*boundRecoveryRelations // guarded by mu; releases pending debt on untrack or replacement
+	batchTracks              atomic.Int32                       // repositories being added in batch mode, which leaves their references unbound
 	contractCoreRuntime      atomic.Pointer[ContractCoreRuntimeHooks]
 	// contractSources caches the accepted bytes each journal fingerprinted,
 	// by source fingerprint, for contract analysis reads.
@@ -105,6 +108,7 @@ type MultiIndexer struct {
 	contractSourcesOnce  sync.Once
 	contractBaselineMu   sync.Mutex
 	contractBaselines    map[string]int
+	contractRepair       atomic.Pointer[ContractStuckRepair]
 	registry             *parser.Registry
 	search               search.Backend
 	embedder             embedding.Provider
@@ -197,6 +201,7 @@ type MultiIndexer struct {
 	// write side while flags are propagated. globalPassMu independently prevents
 	// explicit/global derived runs from interleaving with one another.
 	batchMutationGate sync.RWMutex
+	derivationBudget  time.Duration
 	globalPassMu      sync.Mutex
 	// topologyBatch is the active RunRepositoryTopologyBatch, which repository
 	// teardown joins instead of waiting for it to release batchMutationGate.
@@ -629,6 +634,7 @@ func (mi *MultiIndexer) BeginBatch() {
 // EndBatch to run the deferred per-repo passes serially.
 func (mi *MultiIndexer) BeginParallelBatch() {
 	mi.relationsPending.Store(true)
+	mi.startupLinksPending.Store(true)
 	mi.batchMutationGate.Lock()
 	defer mi.batchMutationGate.Unlock()
 
@@ -679,6 +685,7 @@ func (mi *MultiIndexer) SeedPendingEnrichAll() int {
 type DeferredPassesResult struct {
 	EnrichScheduled                int
 	EnrichErr                      error
+	DerivedErr                     error
 	ExactCrossRepoComplete         bool
 	CrossRepoComplete              bool
 	CrossRepoMutationRevision      uint64
@@ -2066,6 +2073,7 @@ func (mi *MultiIndexer) newMasterResolver(useLSP bool) *resolver.Resolver {
 		return nil
 	}
 	master := resolver.New(mi.graph)
+	master.SetSinglePass(true)
 	master.SetLogger(mi.logger)
 	// The master resolve is the only pass with whole-graph evidence, so it is
 	// the one allowed to durably flag terminally-unresolved edges (permanently
@@ -2138,10 +2146,15 @@ func (mi *MultiIndexer) runMasterResolveHookedContext(ctx context.Context, scope
 	}
 	mt := time.Now()
 	stats, err := master.ResolveAllContext(ctx)
+	if err == nil && stats != nil && stats.AttributionSkipped && ctx.Err() == nil {
+		err = master.MergeCSharpPartialTypes()
+	}
 	if (err == nil || errors.Is(err, resolver.ErrReindexWriteRefused)) && ctx.Err() == nil {
 		// The dataflow placeholders are lifted after every whole resolve,
 		// as a single-repository whole index and the per-save path do.
-		materializeDataflowParamsInGraph(mi.graph)
+		if complete := materializeDataflowParamsInGraph(mi.graph); !complete && err == nil {
+			err = fmt.Errorf("lift dataflow placeholders: %w", resolver.ErrReindexWriteRefused)
+		}
 	}
 	mi.logger.Info("DEFERRED-TIMING master.ResolveAll",
 		zap.Duration("elapsed", time.Since(mt)),
@@ -2383,6 +2396,7 @@ func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[strin
 	// in scope (all of them for a whole-graph scope). The exact-frontier
 	// form below resolves only changed files and clears nothing.
 	mi.clearDeferredPassFor(owing, graph.DeferredPassResolve)
+	mi.CompleteStartupLinks()
 	return nil
 }
 
@@ -2423,11 +2437,18 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 		}
 		incomingRefused = admission.Refused
 		if !incomingRefused {
-			stats := mi.runMasterResolveFiles(files, true)
-			if stats != nil && (len(stats.DroppedFiles) != 0 || stats.WriteRefused) {
-				return fmt.Errorf("%w: warm binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
+			if stats := mi.runMasterResolveFiles(files, true); stats != nil {
+				incomingRefused = stats.IncomingAdmissionRefused
+				// Kept if a later step fails: the pass that repeats this one
+				// finds these calls bound already.
+				if mi.startReboundFiles == nil {
+					mi.startReboundFiles = make(map[string]struct{}, len(stats.ReboundFiles))
+				}
+				maps.Copy(mi.startReboundFiles, stats.ReboundFiles)
+				if len(stats.DroppedFiles) != 0 || stats.WriteRefused {
+					return fmt.Errorf("%w: warm binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
+				}
 			}
-			incomingRefused = stats != nil && stats.IncomingAdmissionRefused
 		}
 		if incomingRefused {
 			mi.logger.Info("startup resolve: incoming references of the changed files exceed the exact-pass bound; running the whole-graph pass",
@@ -2473,7 +2494,54 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
+	// Answers about calls and references do not wait for the rest.
+	mi.CompleteStartupLinks()
+	if !incomingRefused {
+		// The whole-graph pass does this itself (runMasterResolveHookedContext).
+		if err := mi.materializeStartDataflow(ctx, files); err != nil {
+			return err
+		}
+	}
+	mi.startReboundFiles = nil
 	return finishWarmResolutions(pending)
+}
+
+// materializeStartDataflow links arguments to parameters and results to the
+// called functions after a start resolved only files. Parsing a file again
+// leaves both at the function, in the file itself and in the callers of a
+// function whose parameters changed. So do the files whose waiting calls the
+// resolve bound. After a refused write the step runs once more by itself, as the
+// whole-graph pass does.
+func (mi *MultiIndexer) materializeStartDataflow(ctx context.Context, files []string) error {
+	started := time.Now()
+	recorded := appendUniqueSorted(files, slices.Collect(maps.Keys(mi.startReboundFiles))...)
+	if len(recorded) == 0 {
+		return nil
+	}
+	link := func() (complete bool, err error) {
+		refusedBefore := refusedRebinds(mi.graph)
+		if err := materializeDataflowParamsForFilesInGraph(ctx, mi.graph, recorded); err != nil {
+			return false, err
+		}
+		if err := materializeArgumentsIntoFilesInGraph(ctx, mi.graph, files); err != nil {
+			return false, err
+		}
+		return refusedRebinds(mi.graph) == refusedBefore, nil
+	}
+	complete, err := link()
+	if err == nil && !complete {
+		mi.logger.Warn("startup resolve: the store refused a write; linking the arguments again")
+		complete, err = link()
+	}
+	if err != nil {
+		return err
+	}
+	if !complete {
+		return fmt.Errorf("link arguments to parameters: %w", resolver.ErrReindexWriteRefused)
+	}
+	mi.logger.Info("startup resolve: arguments linked to parameters",
+		zap.Int("files", len(recorded)), zap.Duration("elapsed", time.Since(started)))
+	return nil
 }
 
 // afterDeferredGoModSnapshot and beforeDeferredGoModWrite are test
@@ -2972,12 +3040,12 @@ func (mi *MultiIndexer) scopedGlobalPassesEnabled() bool {
 }
 
 func (mi *MultiIndexer) EndBatch() {
-	mi.EndBatchContext(context.Background())
+	_ = mi.EndBatchContext(context.Background())
 }
 
 // EndBatchContext releases batch mode and gives its derived work the owning
 // producer's cancellation. ResetBatch remains the no-derived-work exit.
-func (mi *MultiIndexer) EndBatchContext(ctx context.Context) {
+func (mi *MultiIndexer) EndBatchContext(ctx context.Context) error {
 	mi.batchMutationGate.Lock()
 	defer mi.batchMutationGate.Unlock()
 
@@ -2993,10 +3061,12 @@ func (mi *MultiIndexer) EndBatchContext(ctx context.Context) {
 
 	// Keep the transition write side through the complete global pass: a
 	// watcher admitted before or during EndBatch runs wholly before or after it.
-	if ctx.Err() != nil {
-		return
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	mi.runGlobalGraphPasses(ctx, state.scope, state.censusEligible)
+	return mi.repeatRefusedDerivation(ctx, func(g graph.Store) {
+		mi.runGlobalGraphPasses(ctx, g, state.scope, state.censusEligible)
+	})
 }
 
 // ResetBatch clears deferred-batch mode WITHOUT running the graph-wide
@@ -3030,12 +3100,13 @@ func (mi *MultiIndexer) ResetBatch() {
 // that already own topology call runGlobalGraphPassesTopologyHeld directly.
 func (mi *MultiIndexer) runGlobalGraphPasses(
 	ctx context.Context,
+	g graph.Store,
 	scope map[string]struct{},
 	censusEligible bool,
 ) {
 	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
 	defer finishTopologyMutation(true)
-	mi.runGlobalGraphPassesTopologyHeld(ctx, scope, censusEligible)
+	mi.runGlobalGraphPassesOn(ctx, g, scope, censusEligible)
 }
 
 // fullCoverageGlobalPass reports whether the pass frontier covers the complete
@@ -3054,14 +3125,23 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	scope map[string]struct{},
 	censusEligible bool,
 ) {
+	mi.runGlobalGraphPassesOn(ctx, mi.graph, scope, censusEligible)
+}
+
+func (mi *MultiIndexer) runGlobalGraphPassesOn(
+	ctx context.Context,
+	g graph.Store,
+	scope map[string]struct{},
+	censusEligible bool,
+) {
 	mi.globalPassMu.Lock()
 	defer mi.globalPassMu.Unlock()
-	if mi.graph == nil {
+	if g == nil {
 		return
 	}
 	fullCoverage := fullCoverageGlobalPass(scope, censusEligible)
 	reporter := progress.FromContext(ctx)
-	r := resolver.New(mi.graph)
+	r := resolver.New(g)
 	// Unconditional per-sub-pass timing. These global passes run serially and
 	// were previously logged only when a pass emitted edges, so a slow but
 	// low-yield pass left no breadcrumb — the source of the multi-minute
@@ -3100,7 +3180,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 		if !fullCoverage {
 			scopedTypeIfaceIDs = make(map[string]bool)
 			for _, id := range graph.ReadRepoNodeIDsByKinds(
-				mi.graph,
+				g,
 				scopedRepoPrefixes,
 				[]graph.NodeKind{graph.KindType, graph.KindInterface},
 			) {
@@ -3135,7 +3215,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	// census that takes ~11s against a checkpointed store was measured at
 	// ~533s in-run. Drain the log once at this boundary so every pass below
 	// reads the main file.
-	if cp, ok := mi.graph.(interface{ CheckpointWAL() error }); ok {
+	if cp, ok := g.(interface{ CheckpointWAL() error }); ok {
 		cpStart := time.Now()
 		err := cp.CheckpointWAL()
 		mi.logger.Info("global passes: WAL checkpoint at read boundary",
@@ -3173,7 +3253,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 		zap.Duration("elapsed", time.Since(overStart)))
 	passStart("test_edges")
 	testStart := time.Now()
-	marked, emitted := markTestSymbolsAndEmitEdgesScoped(mi.graph, scanPrefixes)
+	marked, emitted := markTestSymbolsAndEmitEdgesScoped(g, scanPrefixes)
 	mi.logger.Info("global pass: test edges",
 		zap.Int("test_symbols", marked),
 		zap.Int("edges", emitted),
@@ -3191,14 +3271,14 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	// Seeds from already-stamped entry points, so cost is O(seed
 	// subtree) and language-gated — safe to run unscoped here like the
 	// other global passes; the watcher path uses the Scoped variant.
-	if ctrl := entrypoints.PropagateEntryPointsDownHierarchy(mi.graph); ctrl > 0 {
+	if ctrl := entrypoints.PropagateEntryPointsDownHierarchy(g); ctrl > 0 {
 		mi.logger.Info("global pass: entry-point hierarchy",
 			zap.Int("stamped", ctrl),
 			zap.Duration("elapsed", time.Since(ctrlStart)))
 	}
 	passStart("capability_edges")
 	capStart := time.Now()
-	capRe, capEp, capFa := synthesizeCapabilityEdgesScoped(mi.graph, scanPrefixes)
+	capRe, capEp, capFa := synthesizeCapabilityEdgesScoped(g, scanPrefixes)
 	mi.logger.Info("global pass: capability edges",
 		zap.Int("reads_env", capRe),
 		zap.Int("executes_process", capEp),
@@ -3250,7 +3330,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 		// incremental edge sets diverge for any repo whose configured
 		// threshold differs from the workspace maximum.
 		detectStart := time.Now()
-		cs, cloneBaseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, mi.graph, idx.repoPrefix, idx.cloneThreshold(), nil)
+		cs, cloneBaseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, g, idx.repoPrefix, idx.cloneThreshold(), nil)
 		cloneDetectElapsed += time.Since(detectStart)
 		if cs.Items > 0 {
 			mi.logger.Info("clone edges emitted (global)",
@@ -3269,7 +3349,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 		// baselines take the existing bounded Rebuild fallback.
 		rebuildStart := time.Now()
 		if idx.cloneIndex != nil {
-			idx.cloneIndex.AdoptBaselineOrRebuild(mi.graph, idx.repoPrefix, cloneBaseline)
+			idx.cloneIndex.AdoptBaselineOrRebuild(g, idx.repoPrefix, cloneBaseline)
 			clonesRebuilt++
 		}
 		cloneRebuildElapsed += time.Since(rebuildStart)
@@ -3298,7 +3378,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	// the raw whole store while synthesizer execution keeps the scoped view.
 	fwStart := time.Now()
 	fwRep := resolver.RunFrameworkSynthesizersScopedWithCensusAndSelection(
-		mi.graph,
+		g,
 		changedPrefixes,
 		censusEligible,
 		mi.frameworkSynthesizerSelection(changedPrefixes),
@@ -3322,9 +3402,9 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	extEnabled := mi.externalCallSynthesisEnabled()
 	extCalls := 0
 	if fullCoverage {
-		extCalls = resolver.SynthesizeExternalCalls(mi.graph, extEnabled)
+		extCalls = resolver.SynthesizeExternalCalls(g, extEnabled)
 	} else {
-		extCalls = resolver.SynthesizeExternalCallsForRepos(mi.graph, extEnabled, scanPrefixes)
+		extCalls = resolver.SynthesizeExternalCallsForRepos(g, extEnabled, scanPrefixes)
 	}
 	mi.logger.Info("global pass: external-call synthesis",
 		zap.Int("edges", extCalls),
@@ -3339,9 +3419,9 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	crossRepoEdges := 0
 	skipped := false
 	if fullCoverage {
-		crossRepoEdges, skipped = resolver.DetectCrossRepoEdgesWithSkip(mi.graph)
+		crossRepoEdges, skipped = resolver.DetectCrossRepoEdgesWithSkip(g)
 	} else {
-		crossRepoEdges = resolver.DetectCrossRepoEdgesForRepos(mi.graph, scanRepoPrefixes)
+		crossRepoEdges = resolver.DetectCrossRepoEdgesForRepos(g, scanRepoPrefixes)
 	}
 	fields := []zap.Field{zap.Int("edges", crossRepoEdges)}
 	if skipped {
@@ -3826,6 +3906,10 @@ func (mi *MultiIndexer) IncrementalReindexRepo(repoPrefix string, paths []string
 // IncrementalReindexRepoObserved retains the ordinary reconciliation behavior.
 // Observation belongs to the executed coordinator drain, not the reader RPC.
 func (mi *MultiIndexer) IncrementalReindexRepoObserved(repoPrefix string, paths []string, observer *ReadRepairObserver) (*IndexResult, error) {
+	return mi.reconcileRepo(repoPrefix, paths, observer, nil)
+}
+
+func (mi *MultiIndexer) reconcileRepo(repoPrefix string, paths []string, observer *ReadRepairObserver, stop context.Context) (*IndexResult, error) {
 	var request *repositoryReadRepairRequest
 	if observer != nil && observer.Complete != nil {
 		request = &repositoryReadRepairRequest{
@@ -3852,7 +3936,7 @@ func (mi *MultiIndexer) IncrementalReindexRepoObserved(repoPrefix string, paths 
 		if !current {
 			continue
 		}
-		result, err := coordinator.reconcileObserved(context.Background(), canonical, request)
+		result, err := coordinator.reconcileWaiter(context.Background(), canonical, request, stop)
 		if err == errRepositoryMutationCoordinatorClosed {
 			continue
 		}
@@ -4105,6 +4189,7 @@ func (mi *MultiIndexer) startRepoCatchup(repoPrefix string, idx *Indexer, work *
 		mi.publishIncrementalRepoMetadata(repoPrefix, idx, result)
 		mtimes.end()
 
+		work.batch.includeParentRebinds(&result.DerivedInvalidation)
 		work.publishRelations()
 		idx.observeIncrementalCatchup("derived", result.DerivedInvalidation.Files)
 		result.derivedWAL = mode.runDerivedPatchLap(mi.graph, func() {
@@ -4529,6 +4614,10 @@ func (mi *MultiIndexer) trackPreparedRepoSourceCtx(
 			return recoveryErr
 		}
 		topologyChanged = true
+		if batchMode.deferResolve {
+			mi.batchTracks.Add(1)
+			defer mi.batchTracks.Add(-1)
+		}
 
 		var indexErr error
 		result, indexErr = idx.indexCtxRaw(ctx, absPath)
@@ -4880,6 +4969,18 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			}
 			result.RearmedDeferredPasses = owed
 		case len(marker.rearm) > 0 && !result.FullRetrack:
+			if marker.row.HasPass(graph.DeferredPassModules) {
+				// The reconciled graph already holds the imports. Only the
+				// manifests need reading, with no workspace pass to re-arm.
+				if err := idx.extractExternalModules(); err != nil {
+					// Keep the marker for the next start without blocking registration.
+					mi.logger.Warn("indexer: restoring module links failed",
+						zap.String("repo", prefix), zap.Error(err))
+				} else {
+					idx.clearDeferredPass(graph.DeferredPassModules)
+				}
+				marker.rearm = withoutPass(marker.rearm, graph.DeferredPassModules)
+			}
 			// Deferred passes owed without a re-parse: the batch caller
 			// counts the repository as changed so its passes run again.
 			result.RearmedDeferredPasses = append([]string(nil), marker.rearm...)
@@ -5261,16 +5362,16 @@ func capGrepMatches(matches []trigram.Match, limit int) []trigram.Match {
 // Returns nil when no per-repo indexer can serve the query — the
 // single-Indexer path (Indexer.GrepText) is used by callers without a
 // MultiIndexer.
-func (mi *MultiIndexer) GrepText(query string, limit int) []trigram.Match {
-	return capGrepMatches(mi.GrepTextForReposPaths(query, nil, nil, nil, limit), limit)
+func (mi *MultiIndexer) GrepText(ctx context.Context, query string, limit int) []trigram.Match {
+	return capGrepMatches(mi.GrepTextForReposPaths(ctx, query, nil, nil, nil, limit), limit)
 }
 
 // GrepTextForRepos is the scoped variant of GrepText. When repoAllow is
 // non-nil, only those repo prefixes are searched. perRepoLimit caps each
 // searched repo independently; the returned union is intentionally not
 // globally capped so callers can apply path / graph-scope filters first.
-func (mi *MultiIndexer) GrepTextForRepos(query string, repoAllow map[string]bool, perRepoLimit int) []trigram.Match {
-	return mi.GrepTextForReposPaths(query, repoAllow, nil, nil, perRepoLimit)
+func (mi *MultiIndexer) GrepTextForRepos(ctx context.Context, query string, repoAllow map[string]bool, perRepoLimit int) []trigram.Match {
+	return mi.GrepTextForReposPaths(ctx, query, repoAllow, nil, nil, perRepoLimit)
 }
 
 // GrepTextForReposPaths is GrepTextForRepos with an in-search path
@@ -5285,7 +5386,7 @@ func (mi *MultiIndexer) GrepTextForRepos(query string, repoAllow map[string]bool
 // no longer fans out to every repo and zeroes the result there (#845).
 // A repo's effective set is the union of both; an empty string inside a
 // repo's set means the whole repo (unscoped). nil sets mean unscoped.
-func (mi *MultiIndexer) GrepTextForReposPaths(query string, repoAllow map[string]bool, sharedPathPrefixes []string, perRepoPathPrefixes map[string][]string, perRepoLimit int) []trigram.Match {
+func (mi *MultiIndexer) GrepTextForReposPaths(ctx context.Context, query string, repoAllow map[string]bool, sharedPathPrefixes []string, perRepoPathPrefixes map[string][]string, perRepoLimit int) []trigram.Match {
 	if mi == nil || query == "" {
 		return nil
 	}
@@ -5294,11 +5395,11 @@ func (mi *MultiIndexer) GrepTextForReposPaths(query string, repoAllow map[string
 		if idx == nil {
 			return nil
 		}
-		prefixes, inScope := effectivePathPrefixes(prefix, sharedPathPrefixes, perRepoPathPrefixes)
+		prefixes, inScope := EffectivePathPrefixes(prefix, sharedPathPrefixes, perRepoPathPrefixes)
 		if !inScope {
 			return nil
 		}
-		return stampGrepMatchPaths(prefix, idx.GrepTextPaths(query, prefixes, perRepoLimit))
+		return stampGrepMatchPaths(prefix, idx.GrepTextPaths(ctx, query, prefixes, perRepoLimit))
 	}
 
 	// Per-repo cap mirrors the caller's page size when set. The caller
@@ -5308,11 +5409,11 @@ func (mi *MultiIndexer) GrepTextForReposPaths(query string, repoAllow map[string
 	jobs := mi.grepRepoJobs(repoAllow)
 	out := make([]trigram.Match, 0, len(jobs)*8)
 	for _, j := range jobs {
-		prefixes, inScope := effectivePathPrefixes(j.prefix, sharedPathPrefixes, perRepoPathPrefixes)
+		prefixes, inScope := EffectivePathPrefixes(j.prefix, sharedPathPrefixes, perRepoPathPrefixes)
 		if !inScope {
 			continue
 		}
-		hits := j.idx.GrepTextPaths(query, prefixes, perRepoLimit)
+		hits := j.idx.GrepTextPaths(ctx, query, prefixes, perRepoLimit)
 		if len(hits) == 0 {
 			continue
 		}
@@ -5324,7 +5425,7 @@ func (mi *MultiIndexer) GrepTextForReposPaths(query string, repoAllow map[string
 	return out
 }
 
-// effectivePathPrefixes resolves one repo's in-search path restriction
+// EffectivePathPrefixes resolves one repo's in-search path restriction
 // and whether the repo participates in the search at all. The bool is
 // false — skip the repo — when every filter is repo-qualified (shared
 // is empty) and none of them names this repo: searching it unscoped
@@ -5336,7 +5437,7 @@ func (mi *MultiIndexer) GrepTextForReposPaths(query string, repoAllow map[string
 // with no qualified entry applies just the shared set; a repo WITH a
 // qualified entry applies the union, matching the additive semantics
 // of the expanded post-filter.
-func effectivePathPrefixes(repo string, shared []string, perRepo map[string][]string) ([]string, bool) {
+func EffectivePathPrefixes(repo string, shared []string, perRepo map[string][]string) ([]string, bool) {
 	if len(perRepo) == 0 {
 		return shared, true
 	}
@@ -5366,8 +5467,8 @@ func effectivePathPrefixes(repo string, shared []string, perRepo map[string][]st
 // files under that prefix on each indexer. A pattern that does not
 // compile in any indexer is reported once; per-indexer errors after
 // the first compile are otherwise treated as no-match.
-func (mi *MultiIndexer) GrepRegexp(pattern, pathPrefix string, limit int) ([]trigram.Match, error) {
-	hits, err := mi.GrepRegexpForRepos(pattern, pathPrefix, nil, limit)
+func (mi *MultiIndexer) GrepRegexp(ctx context.Context, pattern, pathPrefix string, limit int) ([]trigram.Match, error) {
+	hits, err := mi.GrepRegexpForRepos(ctx, pattern, pathPrefix, nil, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -5378,13 +5479,13 @@ func (mi *MultiIndexer) GrepRegexp(pattern, pathPrefix string, limit int) ([]tri
 // forward-slash path prefixes, matched on segment boundaries and
 // applied inside each per-repo search BEFORE the limit cut (#845).
 // Empty prefixes mean unscoped.
-func (mi *MultiIndexer) GrepRegexpPaths(pattern string, pathPrefixes []string, limit int) ([]trigram.Match, error) {
-	return mi.GrepRegexpForReposPaths(pattern, nil, pathPrefixes, nil, limit)
+func (mi *MultiIndexer) GrepRegexpPaths(ctx context.Context, pattern string, pathPrefixes []string, limit int) ([]trigram.Match, error) {
+	return mi.GrepRegexpForReposPaths(ctx, pattern, nil, pathPrefixes, nil, limit)
 }
 
 // GrepRegexpForRepos is the scoped variant of GrepRegexp. repoAllow and
 // perRepoLimit have the same semantics as GrepTextForRepos.
-func (mi *MultiIndexer) GrepRegexpForRepos(pattern, pathPrefix string, repoAllow map[string]bool, perRepoLimit int) ([]trigram.Match, error) {
+func (mi *MultiIndexer) GrepRegexpForRepos(ctx context.Context, pattern, pathPrefix string, repoAllow map[string]bool, perRepoLimit int) ([]trigram.Match, error) {
 	if mi == nil || pattern == "" {
 		return nil, nil
 	}
@@ -5393,7 +5494,7 @@ func (mi *MultiIndexer) GrepRegexpForRepos(pattern, pathPrefix string, repoAllow
 		if idx == nil {
 			return nil, nil
 		}
-		hits, err := idx.GrepRegexp(pattern, pathPrefix, perRepoLimit)
+		hits, err := idx.GrepRegexp(ctx, pattern, pathPrefix, perRepoLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -5403,7 +5504,7 @@ func (mi *MultiIndexer) GrepRegexpForRepos(pattern, pathPrefix string, repoAllow
 	jobs := mi.grepRepoJobs(repoAllow)
 	out := make([]trigram.Match, 0, len(jobs)*8)
 	for _, j := range jobs {
-		hits, err := j.idx.GrepRegexp(pattern, pathPrefix, perRepoLimit)
+		hits, err := j.idx.GrepRegexp(ctx, pattern, pathPrefix, perRepoLimit)
 		if err != nil {
 			// First compile error short-circuits — the pattern is the
 			// caller's fault and won't compile in any other indexer
@@ -5425,8 +5526,8 @@ func (mi *MultiIndexer) GrepRegexpForRepos(pattern, pathPrefix string, repoAllow
 // repo's perRepoLimit cut — so "Closes #827" holds for regexp queries
 // too, not just literals (#845). When every filter is repo-qualified,
 // a repo none of them names is skipped outright, not searched
-// unscoped (see effectivePathPrefixes).
-func (mi *MultiIndexer) GrepRegexpForReposPaths(pattern string, repoAllow map[string]bool, sharedPathPrefixes []string, perRepoPathPrefixes map[string][]string, perRepoLimit int) ([]trigram.Match, error) {
+// unscoped (see EffectivePathPrefixes).
+func (mi *MultiIndexer) GrepRegexpForReposPaths(ctx context.Context, pattern string, repoAllow map[string]bool, sharedPathPrefixes []string, perRepoPathPrefixes map[string][]string, perRepoLimit int) ([]trigram.Match, error) {
 	if mi == nil || pattern == "" {
 		return nil, nil
 	}
@@ -5435,11 +5536,11 @@ func (mi *MultiIndexer) GrepRegexpForReposPaths(pattern string, repoAllow map[st
 		if idx == nil {
 			return nil, nil
 		}
-		prefixes, inScope := effectivePathPrefixes(prefix, sharedPathPrefixes, perRepoPathPrefixes)
+		prefixes, inScope := EffectivePathPrefixes(prefix, sharedPathPrefixes, perRepoPathPrefixes)
 		if !inScope {
 			return nil, nil
 		}
-		hits, err := idx.GrepRegexpPaths(pattern, prefixes, perRepoLimit)
+		hits, err := idx.GrepRegexpPaths(ctx, pattern, prefixes, perRepoLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -5449,11 +5550,11 @@ func (mi *MultiIndexer) GrepRegexpForReposPaths(pattern string, repoAllow map[st
 	jobs := mi.grepRepoJobs(repoAllow)
 	out := make([]trigram.Match, 0, len(jobs)*8)
 	for _, j := range jobs {
-		prefixes, inScope := effectivePathPrefixes(j.prefix, sharedPathPrefixes, perRepoPathPrefixes)
+		prefixes, inScope := EffectivePathPrefixes(j.prefix, sharedPathPrefixes, perRepoPathPrefixes)
 		if !inScope {
 			continue
 		}
-		hits, err := j.idx.GrepRegexpPaths(pattern, prefixes, perRepoLimit)
+		hits, err := j.idx.GrepRegexpPaths(ctx, pattern, prefixes, perRepoLimit)
 		if err != nil {
 			// First compile error short-circuits — the pattern is the
 			// caller's fault and won't compile in any other indexer

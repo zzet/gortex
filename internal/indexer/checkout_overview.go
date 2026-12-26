@@ -44,9 +44,12 @@ type FamilyOverview struct {
 	CreatedAt    int64 `json:"created_at,omitempty"`
 	LastSeen     int64 `json:"last_seen,omitempty"`
 	// PrimaryGraphID / PrimaryRepoPrefix name the family's base corpus,
-	// empty when the family has none.
+	// empty when the family has none or PrimaryInOtherWorkspace is set.
 	PrimaryGraphID    string `json:"primary_graph_id,omitempty"`
 	PrimaryRepoPrefix string `json:"primary_repo_prefix,omitempty"`
+	// PrimaryInOtherWorkspace reports that the family has a primary corpus
+	// which the caller's workspace may not see, so it is not named here.
+	PrimaryInOtherWorkspace bool `json:"primary_in_other_workspace,omitempty"`
 	// DefaultBranch is the family's default branch ("main"): the bare
 	// repository's HEAD, else origin/HEAD. PrimaryBranch is the branch the
 	// primary corpus's own checkout has checked out. PrimaryOffDefaultBranch

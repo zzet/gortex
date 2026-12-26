@@ -124,6 +124,11 @@ func privateDedicatedBuilderFixtureWithRegistry(t testing.TB, registry *parser.R
 func privateClaimedDedicatedFixture(t testing.TB) (*SparseGenerationBuilder, dedicatedBuilderFixtureRequest, store_sqlite.DedicatedBaseBuildClaim) {
 	t.Helper()
 	builder, request, _ := privateDedicatedBuilderFixture(t)
+	return builder, request, claimPrivateDedicatedBase(t, builder, request)
+}
+
+func claimPrivateDedicatedBase(t testing.TB, builder *SparseGenerationBuilder, request dedicatedBuilderFixtureRequest) store_sqlite.DedicatedBaseBuildClaim {
+	t.Helper()
 	ctx := context.Background()
 	// Production Open must install the publication schema; do not create it in this fixture.
 	catalog := builder.Store.Catalog()
@@ -150,7 +155,7 @@ func privateClaimedDedicatedFixture(t testing.TB) (*SparseGenerationBuilder, ded
 	if err != nil || claim.GenerationID <= 0 || claim.Status != "allocated" {
 		t.Fatalf("initial claim=%+v err=%v", claim, err)
 	}
-	return builder, request, claim
+	return claim
 }
 
 // installDedicatedWriteAudit instruments only a test-owned database. Keeping

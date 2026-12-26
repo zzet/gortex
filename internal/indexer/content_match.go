@@ -46,6 +46,13 @@ func (idx *Indexer) IndexedContentMatchesContext(ctx context.Context, relPath st
 	return matches, nil
 }
 
+// IndexedSource returns src, a file's bytes on disk, as the index records them:
+// after the transforms that run before parsing, such as dropping a byte order
+// mark. A stored content hash and size describe these bytes.
+func (idx *Indexer) IndexedSource(relPath string, src []byte) []byte {
+	return idx.transforms.run(pathkey.Normalize(filepath.ToSlash(relPath)), src)
+}
+
 // IndexedContentMatches reports whether src, bytes the caller already read
 // for the repo-relative relPath, are the content the index last recorded for
 // that file, so the spans of the file's stored nodes describe src exactly. It

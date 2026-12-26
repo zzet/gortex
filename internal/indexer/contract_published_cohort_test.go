@@ -66,7 +66,7 @@ func TestContractPublishedCohortPersistedAtPublish(t *testing.T) {
 	c := &ContractAnalysisCoordinator{options: ContractAnalysisCoordinatorOptions{Store: f.store, Leases: f.leases, Logger: zap.NewNop()}, actors: map[ContractActor]*contractActor{actor: {id: actor, changed: make(chan struct{})}}, capacityChanged: make(chan struct{})}
 	want := contractActorWant{key: "publish-key", seq: 9}
 	c.actors[actor].want = want
-	c.endJob(c.actors[actor], want, viewmetrics.ContractJobPublished, time.Second, batch.Publication)
+	c.endJob(c.actors[actor], want, viewmetrics.ContractJobPublished, time.Second, &contractAnalysisJob{publication: batch.Publication})
 	require.NoError(t, f.store.FlushContractPublishedCohorts(t.Context()))
 	key := graph.ContractCohortPersistKey("", []string{"repo-a", "repo-b"})
 	stored, err := f.store.LatestContractPublishedCohortContext(t.Context(), key)
@@ -82,12 +82,20 @@ func TestContractPublishedCohortPersistedAtPublish(t *testing.T) {
 	// No-op and failed jobs leave the persisted row alone.
 	want.seq = 10
 	c.actors[actor].want = want
-	c.endJob(c.actors[actor], want, "", time.Second)
+	c.endJob(c.actors[actor], want, "", time.Second, nil)
 	require.NoError(t, f.store.FlushContractPublishedCohorts(t.Context()))
 	again, err := f.store.LatestContractPublishedCohortContext(t.Context(), key)
 	require.NoError(t, err)
 	require.NotNil(t, again)
 	require.Equal(t, stored.PublishedAt, again.PublishedAt)
+
+	want.seq++
+	c.actors[actor].want = want
+	c.endJob(c.actors[actor], want, viewmetrics.ContractJobFailed, time.Second, &contractAnalysisJob{failureReason: "companion failed"})
+	status, err := c.WaitTarget(t.Context(), actor, want.seq, a.Snapshot.Key)
+	require.NoError(t, err)
+	require.Equal(t, ContractActorPublished, status.Result)
+	require.Empty(t, status.FailureReason)
 }
 
 func TestContractPublishedCohortNoopAndMixedJobDoNotInventNewProof(t *testing.T) {
@@ -97,7 +105,7 @@ func TestContractPublishedCohortNoopAndMixedJobDoNotInventNewProof(t *testing.T)
 	c := &ContractAnalysisCoordinator{capacityChanged: make(chan struct{})}
 	want := contractActorWant{key: "new-key", seq: 4}
 	a.want = want
-	c.endJob(a, want, "", time.Second)
+	c.endJob(a, want, "", time.Second, nil)
 	require.Equal(t, uint64(4), a.lastPublished.seq)
 	require.Equal(t, original, a.lastCohort, "no-op has no fresh extraction/census proof")
 	want.seq = 5

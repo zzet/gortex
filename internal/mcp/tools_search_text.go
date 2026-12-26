@@ -637,6 +637,9 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 		return mcp.NewToolResultError("search_text: no indexer available"), nil
 	}
 	pf := s.resolvePathFilter(ctx, req, fieldQuery{})
+	if pf.err != nil {
+		return mcp.NewToolResultError(pf.err.Error()), nil
+	}
 	resolved, errResult := s.resolveScope(ctx, req, IntentLocate, pf.hasForeign)
 	if errResult != nil {
 		return errResult, nil
@@ -672,12 +675,16 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	if applyPinnedRepo(&resolved, pf.pinnedRepo) {
 		resp := map[string]any{"query": query, "matches": []enrichedTextMatch{}, "count": 0}
 		if len(resolved.RepoAllow) > 0 {
-			resp["scope_note"] = scopeZeroNote(resolved, -1)
+			resp["scope_note"] = s.scopeZeroNoteWithRoot(ctx, resolved)
 		}
 		return s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
 	}
 	if view := sourceRequestView(ctx); view != nil {
 		return s.handleSourceSearchText(ctx, req, view, query, useRegexp, limit, requestedLimit, resolved, pathFilter)
+	}
+	if view := requestViewFromContext(ctx); !useRegexp && view != nil && view.files != nil &&
+		view.rider != nil && view.rider.Exact && view.rider.ResolvedRef != "" {
+		return s.searchRefLiteral(ctx, req, view, query, limit, requestedLimit, resolved, pathFilter, sourceTextUsage{})
 	}
 	pendingFiles, pendingErr := s.pendingTextFiles(ctx, resolved, pathFilter)
 	if pendingErr != nil {
@@ -707,6 +714,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 		}
 	}
 
+	normalized := normalizePathPrefixes(pathFilter)
 	scopedMultiGrep := s.multiIndexer != nil && (resolved.RepoAllow != nil || len(pathFilter) > 0)
 	// Normalise and route the raw `path` filters before they ride into
 	// the search (#845): the in-search restriction matches repo-relative
@@ -725,7 +733,7 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 		} else {
 			repoPrefixes = scopedRepoPrefixes(repoPrefixes, resolved.RepoAllow)
 		}
-		sharedPathPrefixes, perRepoPathPrefixes = splitPathFilterForRepos(pathFilter, repoPrefixes)
+		sharedPathPrefixes, perRepoPathPrefixes = splitPathFilterForRepos(normalized, repoPrefixes)
 	}
 	// The checkout searcher owns its repository. Only explicitly named
 	// siblings may also be searched through the canonical searchers.
@@ -759,20 +767,20 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 		if len(pendingFiles) > 0 {
 			if s.multiIndexer != nil {
 				if useRegexp {
-					matches, err = s.multiIndexer.GrepRegexpForReposPathsExcept(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, excluded, n)
+					matches, err = s.multiIndexer.GrepRegexpForReposPathsExcept(ctx, query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, excluded, n)
 				} else {
-					matches = s.multiIndexer.GrepTextForReposPathsExcept(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, excluded, n)
+					matches = s.multiIndexer.GrepTextForReposPathsExcept(ctx, query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, excluded, n)
 				}
 			} else if useRegexp {
-				matches, err = s.indexer.GrepRegexpPathsExcept(query, normalizePathPrefixes(pathFilter), excluded[s.indexer.RepoPrefix()], n)
+				matches, err = s.indexer.GrepRegexpPathsExcept(ctx, query, normalized, excluded[s.indexer.RepoPrefix()], n)
 			} else {
-				matches = s.indexer.GrepTextPathsExcept(query, normalizePathPrefixes(pathFilter), excluded[s.indexer.RepoPrefix()], n)
+				matches = s.indexer.GrepTextPathsExcept(ctx, query, normalized, excluded[s.indexer.RepoPrefix()], n)
 			}
 			if err != nil {
 				return nil, mcp.NewToolResultError("search_text: " + err.Error())
 			}
 		} else if searchView {
-			viewMatches, refusal := s.searchTextInView(ctx, view, query, useRegexp, n)
+			viewMatches, refusal := s.searchTextInView(ctx, view, query, useRegexp, viewTextPaths{filter: normalized, repoPrefixes: repoPrefixes}, n)
 			if refusal != nil {
 				return nil, refusal
 			}
@@ -780,59 +788,57 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 				return viewMatches, nil
 			}
 			if useRegexp {
-				matches, err = s.multiIndexer.GrepRegexpForReposPaths(query, siblings, sharedPathPrefixes, perRepoPathPrefixes, n)
+				matches, err = s.multiIndexer.GrepRegexpForReposPaths(ctx, query, siblings, sharedPathPrefixes, perRepoPathPrefixes, n)
 				if err != nil {
 					return nil, mcp.NewToolResultError("search_text: " + err.Error())
 				}
 			} else {
-				matches = s.multiIndexer.GrepTextForReposPaths(query, siblings, sharedPathPrefixes, perRepoPathPrefixes, n)
+				matches = s.multiIndexer.GrepTextForReposPaths(ctx, query, siblings, sharedPathPrefixes, perRepoPathPrefixes, n)
 			}
 			matches = append(viewMatches, matches...)
 		} else if useRegexp {
 			if scopedMultiGrep {
-				matches, err = s.multiIndexer.GrepRegexpForReposPaths(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, n)
+				matches, err = s.multiIndexer.GrepRegexpForReposPaths(ctx, query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, n)
 			} else if s.multiIndexer != nil {
-				matches, err = s.multiIndexer.GrepRegexpPaths(query, normalizePathPrefixes(pathFilter), n)
+				matches, err = s.multiIndexer.GrepRegexpPaths(ctx, query, normalized, n)
 			} else {
-				matches, err = s.indexer.GrepRegexpPaths(query, normalizePathPrefixes(pathFilter), n)
+				matches, err = s.indexer.GrepRegexpPaths(ctx, query, normalized, n)
 			}
 			if err != nil {
 				return nil, mcp.NewToolResultError("search_text: invalid regexp: " + err.Error())
 			}
 		} else if scopedMultiGrep {
-			matches = s.multiIndexer.GrepTextForReposPaths(query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, n)
+			matches = s.multiIndexer.GrepTextForReposPaths(ctx, query, resolved.RepoAllow, sharedPathPrefixes, perRepoPathPrefixes, n)
 		} else if s.multiIndexer != nil {
-			matches = s.multiIndexer.GrepText(query, n)
+			matches = s.multiIndexer.GrepText(ctx, query, n)
 		} else {
-			matches = s.indexer.GrepTextPaths(query, normalizePathPrefixes(pathFilter), n)
+			matches = s.indexer.GrepTextPaths(ctx, query, normalized, n)
 		}
 		return matches, nil
 	}
-	// filter applies the path and scope filters, then withholds rows whose
+	// filter applies the repository scope, then withholds rows whose
 	// line had secret values redacted and that the redacted text alone does
 	// not support (redactTextMatches), so neither the rows, the counts nor
 	// the limit cut depend on a withheld value.
 	var redactionProofs map[string]textFileProof
 	filter := func(matches []trigram.Match) ([]trigram.Match, int) {
-		// Sub-path scoping: a `path` argument or a `scope:`-named saved
-		// scope's paths narrow the literal hits to a monorepo service
-		// slice. In multi-repo mode MultiIndexer.GrepText stamps a repo
-		// prefix onto every match path, so the repo-relative filter is
-		// expanded with the tracked repo prefixes before the anchored test.
-		if len(pathFilter) > 0 {
-			matches = filterTextMatchesByPath(matches, pathFilter, repoPrefixes)
-		}
 		matches = s.filterTextMatchesByResolvedScope(ctx, matches, resolved)
 		kept, dropped, proofs := s.redactTextMatchesWithProofs(ctx, matches, query, useRegexp, nil, true)
 		redactionProofs = proofs
 		return kept, dropped
 	}
 	matches, searchedRaw, refusal := searchRedactedTextMatches(limit, search, filter)
+	if err := ctx.Err(); err != nil {
+		return nil, err // the scan stopped early, so its matches are not the whole answer
+	}
 	if refusal != nil {
 		return refusal, nil
 	}
+	if result, again, err := s.searchAgainAfterFirstLook(ctx, req, s.handleSearchText); again {
+		return result, err
+	}
 
-	// Counted BEFORE the path and scope filters, and that ordering is the
+	// Counted BEFORE the remaining scope filters, and that ordering is the
 	// whole point. The searcher stops at `limit`; the filters then run over
 	// what survived, so a response holding 952 matches can be a truncated
 	// 1000 rather than a complete 952. Measuring after the filters would miss
@@ -892,10 +898,10 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 	// fields are invisible in CLI output and most clients). No recheck
 	// here — the note still names the scope and the widen escape hatch.
 	if len(enriched) == 0 && len(resolved.RepoAllow) > 0 {
-		resp["scope_note"] = scopeZeroNote(resolved, -1)
+		resp["scope_note"] = s.scopeZeroNoteWithRoot(ctx, resolved)
 	}
 	stampIndexFileFailureWarning(resp, s.indexFileFailureWarning(ctx, resolved, pathFilter))
-	return s.respondSearchText(ctx, req, resp, enriched, resolved)
+	return s.respondSearchText(ctx, req, resp, enriched, resolved, pathFilter)
 }
 
 // searchTextDefaultMaxLimit is the ceiling `limit` is clamped to. It has been
@@ -929,15 +935,15 @@ const searchTextTruncationNote = "the search stopped at `limit`, so `count` is a
 // searchTextBoundByLimit reports whether the search stopped because of the
 // limit rather than because the corpus ran out.
 //
-// rawMatches is the count the searcher returned, before the path and scope
-// filters. Landing on the effective limit is the signal, and it can fire on a
+// rawMatches is the count after path filtering, before repository
+// scope checks. Landing on the effective limit is the signal, and it can fire on a
 // corpus holding exactly that many matches — a spurious "verify this" is the
 // safe direction to be wrong in, against silently losing most of the result.
 func searchTextBoundByLimit(rawMatches, limit int) bool {
 	return boundByLimit(rawMatches, limit)
 }
 
-// splitPathFilterForRepos normalises the raw `path` filters and routes
+// splitPathFilterForRepos takes normalised `path` filters and routes
 // them for the multi-repo in-search restriction (#845). A filter
 // qualified with a tracked repo prefix — "alpha/pkg/sub", the spelling
 // every graph tool returns and an agent copies back — routes to that
@@ -945,13 +951,15 @@ func searchTextBoundByLimit(rawMatches, limit int) bool {
 // the repo itself), so it no longer fans out to every repo and silently
 // zeroes there. Unqualified filters ("pkg/sub", after the raw forms
 // "./pkg/sub", "pkg\sub", "/pkg/sub" are normalised) apply to every
-// searched repo — the additive semantics of the expanded post-filter.
+// searched repo.
 // Returns the shared set plus the per-repo remainders; both nil when
 // nothing survives normalisation.
-func splitPathFilterForRepos(paths []string, repoPrefixes []string) (shared []string, perRepo map[string][]string) {
-	norm := normalizePathPrefixes(paths)
+func splitPathFilterForRepos(norm []string, repoPrefixes []string) (shared []string, perRepo map[string][]string) {
 	if len(norm) == 0 {
 		return nil, nil
+	}
+	if len(repoPrefixes) == 0 {
+		return norm, nil
 	}
 	for _, p := range norm {
 		bestRepo := ""
@@ -976,26 +984,6 @@ func splitPathFilterForRepos(paths []string, repoPrefixes []string) (shared []st
 		perRepo[bestRepo] = append(perRepo[bestRepo], remainder)
 	}
 	return shared, perRepo
-}
-
-// filterTextMatchesByPath keeps only the trigram matches whose file
-// path sits under one of the anchored sub-path prefixes. repoPrefixes
-// carries the tracked repo prefixes (empty in single-repo mode) so a
-// repo-relative filter still matches the repo-prefixed paths that
-// MultiIndexer.GrepText stamps onto matches in multi-repo mode.
-func filterTextMatchesByPath(matches []trigram.Match, paths, repoPrefixes []string) []trigram.Match {
-	norm := normalizePathPrefixes(paths)
-	if len(norm) == 0 {
-		return matches
-	}
-	prefixes := expandPathPrefixesWithRepos(norm, repoPrefixes)
-	out := make([]trigram.Match, 0, len(matches))
-	for _, m := range matches {
-		if pathMatchesAnyPrefix(m.Path, prefixes) {
-			out = append(out, m)
-		}
-	}
-	return out
 }
 
 func limitTextMatches(matches []trigram.Match, limit int) []trigram.Match {

@@ -15,11 +15,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/localizationauth"
 	"github.com/zzet/gortex/internal/platform"
 )
 
@@ -32,6 +34,9 @@ type Server struct {
 	runtimeMu       sync.RWMutex
 	runtimeClosing  bool
 	startupMetadata bool
+	// StartupProgress says how far a store upgrade is while startup metadata is
+	// served, or nothing when none runs. Set it before Listen.
+	StartupProgress func() string
 
 	SocketPath string
 	Version    string
@@ -85,6 +90,8 @@ type Server struct {
 	// It runs once, after owned descriptors/files have physically completed.
 	OnShutdownComplete func(error)
 
+	httpToken atomic.Pointer[httpTokenState] // see SetHTTPToken
+
 	sessions     *SessionRegistry
 	listener     net.Listener
 	httpListener net.Listener
@@ -120,6 +127,22 @@ type Server struct {
 	socketChmod       func(string, os.FileMode) error
 	conns             map[net.Conn]struct{}
 	connsMu           sync.Mutex
+}
+
+// httpTokenState is what status says about the HTTP token file.
+type httpTokenState struct {
+	file, problem string
+}
+
+// SetHTTPToken tells status which file HTTP clients find their token in, or why
+// that file was refused and the protected routes are closed. Not called, or
+// called with neither, the operator configured the token.
+func (s *Server) SetHTTPToken(file string, refused error) {
+	state := &httpTokenState{file: file}
+	if refused != nil {
+		state.problem = refused.Error()
+	}
+	s.httpToken.Store(state)
 }
 
 // MCPDispatcher is implemented by whichever layer runs the MCP tool
@@ -620,6 +643,11 @@ func (s *Server) handshake(conn net.Conn, reader *bufio.Reader) (*Session, error
 		DaemonInstance: s.instanceID,
 		DaemonProtocol: &protocol,
 	}
+	if h.Mode == ModeMCP && h.Role == RoleHook && s.currentDispatcher() != nil {
+		ack.HookBatchEvidence = "v2"
+		ack.HookBatchReceipt = true
+		ack.HookBatchReceiptRootSHA256 = localizationauth.BatchReceiptRootDigest()
+	}
 	// Stamp warmup state so the client can tell a still-warming daemon from a
 	// ready one. The session is established either way — Warming is advisory.
 	if readyFn := s.currentReadiness(); readyFn != nil {
@@ -785,7 +813,13 @@ func (s *Server) handleControl(ctx context.Context, _ *Session, req ControlReque
 		if req.Kind == ControlShutdown {
 			return ControlResponse{OK: true}
 		}
-		return ControlResponse{ErrorCode: ErrRepoLoading, ErrorMsg: "store is opening or migrating; retry", Retryable: true}
+		msg := "store is opening or migrating; retry"
+		if s.StartupProgress != nil {
+			if progress := s.StartupProgress(); progress != "" {
+				msg = "the store is being upgraded and the daemon answers when it is done: " + progress
+			}
+		}
+		return ControlResponse{ErrorCode: ErrRepoLoading, ErrorMsg: msg, Retryable: true}
 	}
 	switch req.Kind {
 	case ControlTrackPreflight:
@@ -900,6 +934,10 @@ func (s *Server) handleControl(ctx context.Context, _ *Session, req ControlReque
 		st.PID = os.Getpid()
 		st.UptimeSeconds = int64(time.Since(s.started).Seconds())
 		st.SocketPath = s.SocketPath
+		st.HTTPAddr = s.HTTPAddr
+		if token := s.httpToken.Load(); token != nil {
+			st.HTTPTokenFile, st.HTTPTokenError = token.file, token.problem
+		}
 		st.Sessions = s.sessions.Count()
 		// Per-session detail (cwd, client name, connect time) for the
 		// status command's "sessions" block. The controller can't see

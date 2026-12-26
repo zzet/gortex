@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/search/trigram"
@@ -34,6 +36,7 @@ func (s *Server) searchTextInView(
 	view *requestView,
 	query string,
 	useRegexp bool,
+	paths viewTextPaths,
 	limit int,
 ) ([]trigram.Match, *mcp.CallToolResult) {
 	if err := view.completeness().Evaluate([]graphview.CapabilityID{graphview.CapSearchText}, nil); err != nil {
@@ -45,7 +48,7 @@ func (s *Server) searchTextInView(
 			"search_text: %s: %s", err.Error(), textSearchRefusalReason(view)))
 	}
 	if view.baseNarrowed {
-		return s.searchTextInNarrowedBase(view, query, useRegexp, limit)
+		return s.searchTextInNarrowedBase(ctx, view, query, useRegexp, paths, limit)
 	}
 	// The same predicate the byte lane classifies a view by (view_paths.go),
 	// so the two lanes cannot disagree about whether this view's content is on
@@ -75,25 +78,101 @@ func (s *Server) searchTextInView(
 		}
 		compiled = re
 	}
+	repoPrefix := viewRepoPrefix(view)
+	shared, perRepo := paths.forRepo(repoPrefix)
+	prefixes, inScope := indexer.EffectivePathPrefixes(repoPrefix, shared, perRepo)
+	if !inScope {
+		return nil, nil
+	}
 
-	matches, served, err := s.lifecycle.GrepCheckout(ctx, indexer.CheckoutTextQuery{
-		CheckoutID: viewCheckoutID(view),
-		Query:      query,
-		Regexp:     compiled,
-		Limit:      limit,
+	// A checkout with no live coordinator (parked, or routed but dormant) is
+	// started by the search and waited for, bounded; when that wait does not
+	// end in a searcher, the answer says why.
+	answer, err := s.lifecycle.SearchCheckoutText(ctx, indexer.CheckoutTextQuery{
+		CheckoutID:   viewCheckoutID(view),
+		Query:        query,
+		Regexp:       compiled,
+		PathPrefixes: prefixes,
+		Limit:        limit,
+		Since:        toolReceivedAt(ctx),
 	})
 	switch {
 	case err != nil:
 		return nil, mcp.NewToolResultError("search_text: " + err.Error())
-	case !served:
-		return nil, viewTextUnavailable(view, "nothing indexes its working copy for text search")
+	case !answer.Served:
+		return nil, viewTextUnavailable(view, checkoutTextUnservedReason(answer.Unserved))
 	}
+	matches := answer.Matches
+	view.noteTextLook(answer.LookEpoch)
 	// The answer came off a live root, which nothing freezes for the length of
 	// a request. If the route this view pinned advanced while the search ran,
 	// the caller is told the answer is thin rather than left to assume it is
 	// the snapshot the rider names.
 	noteWorktreeRouteDrift(ctx, view, graphview.CapSearchText)
-	return stampRepoPrefix(matches, viewRepoPrefix(view)), nil
+	return stampRepoPrefix(matches, repoPrefix), nil
+}
+
+// viewTextPaths is a request's `path` filter and the repository names its
+// entries may start with. A view searches one repository, and the filter has to
+// reach that search: applied to the answer alone, it runs after the limit, and
+// matches in other folders can use the limit up.
+type viewTextPaths struct {
+	filter       []string
+	repoPrefixes []string
+}
+
+// forRepo splits the filter as splitPathFilterForRepos does. The repository of
+// the view is always among the names, so "<repo>/dir" and "dir" mean the same.
+func (p viewTextPaths) forRepo(repoPrefix string) (shared []string, perRepo map[string][]string) {
+	return splitPathFilterForRepos(p.filter, append(slices.Clone(p.repoPrefixes), repoPrefix))
+}
+
+// noteTextLook remembers that a text search answered from files a view of
+// route epoch look knows, when this view is older than that.
+func (v *requestView) noteTextLook(look int64) {
+	if v != nil && v.materialized != nil && v.materialized.CheckoutRouteEpoch < look {
+		v.olderThanTextLook.Store(true)
+	}
+}
+
+// searchAgainAfterFirstLook runs handler once more, through a view selected
+// anew, when a text search of this request found files its view does not know.
+//
+// The first text search after a restart or a park waits until the checkout's
+// coordinator has looked at the files. The request's view was selected before
+// that look: a file committed or saved in the meantime is in the answer and
+// not in the view, and whatever attributes a line through the view would drop
+// it without a word. The second run does not wait, because the look is done.
+//
+// Callers ask before they record anything about the request. The answer is
+// labelled with the view it was read through at last (answerThroughView).
+func (s *Server) searchAgainAfterFirstLook(
+	ctx context.Context,
+	req mcp.CallToolRequest,
+	handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error),
+) (result *mcp.CallToolResult, again bool, err error) {
+	before := requestViewFromContext(ctx)
+	if before == nil || before.selectedAgain || !before.olderThanTextLook.Load() {
+		return nil, false, nil
+	}
+	view, err := s.resolveRequestView(ctx, before.requestedSelector, requestViewPolicy{})
+	if err == nil && (!view.readsOwnCheckout() || viewCheckoutID(view) != viewCheckoutID(before)) {
+		view.close()
+		err = graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf(
+			"checkout %q changed again while the search waited for its files; retry", viewCheckoutID(before)))
+	}
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, true, ctxErr
+		}
+		return mcp.NewToolResultError(err.Error()), true, nil
+	}
+	view.selectedAgain = true
+	view.freshness = before.freshnessOutcome()
+	// Editor buffers were laid over the older view.
+	ctx = context.WithValue(ctx, overlayViewCtxKey{}, (*graph.OverlaidView)(nil))
+	result, err = s.answerThroughView(ctx, req, before, view, handler)
+	return result, true, err
 }
 
 // searchTextInNarrowedBase answers a labelled base selector's text search out
@@ -110,12 +189,14 @@ func (s *Server) searchTextInView(
 // the cross-repository answer the narrowing exists to stop. This is neither.
 //
 // The match paths come back already stamped with the repository prefix
-// (MultiIndexer.GrepTextForRepos does it), which is the spelling every other
+// (MultiIndexer.GrepTextForReposPaths does it), which is the spelling every other
 // search_text lane and every graph node uses, so nothing restamps them.
 func (s *Server) searchTextInNarrowedBase(
+	ctx context.Context,
 	view *requestView,
 	query string,
 	useRegexp bool,
+	paths viewTextPaths,
 	limit int,
 ) ([]trigram.Match, *mcp.CallToolResult) {
 	prefix := baseNarrowedRepoPrefix(view)
@@ -126,14 +207,15 @@ func (s *Server) searchTextInNarrowedBase(
 			"no per-repository searcher is narrowed to the graph it names")
 	}
 	allow := map[string]bool{prefix: true}
+	shared, perRepo := paths.forRepo(prefix)
 	if useRegexp {
-		matches, err := s.multiIndexer.GrepRegexpForRepos(query, "", allow, limit)
+		matches, err := s.multiIndexer.GrepRegexpForReposPaths(ctx, query, allow, shared, perRepo, limit)
 		if err != nil {
 			return nil, mcp.NewToolResultError("search_text: invalid regexp: " + err.Error())
 		}
 		return matches, nil
 	}
-	return s.multiIndexer.GrepTextForRepos(query, allow, limit), nil
+	return s.multiIndexer.GrepTextForReposPaths(ctx, query, allow, shared, perRepo, limit), nil
 }
 
 // scopedRepoPrefix names the repository a base-narrowed reader filters the
@@ -177,6 +259,20 @@ func textSearchRefusalReason(view *requestView) string {
 		return "the top layer of its stack is a committed tree, so the working copy " +
 			"at its root is not the snapshot it reads"
 	}
+}
+
+// checkoutTextNotIndexed is the reason an unserved checkout search is refused
+// with. Clients match on it, so a more specific reason is appended to it
+// rather than replacing it.
+const checkoutTextNotIndexed = "nothing indexes its working copy for text search"
+
+// checkoutTextUnservedReason is checkoutTextNotIndexed with the lifecycle's
+// reason, when it gave one, after it.
+func checkoutTextUnservedReason(unserved string) string {
+	if unserved == "" {
+		return checkoutTextNotIndexed
+	}
+	return checkoutTextNotIndexed + ": " + unserved
 }
 
 // viewTextUnavailable is the typed refusal a view that cannot be text-searched

@@ -173,7 +173,7 @@ func TestChainFoldMaskWriterInterruptionRetainsCommittedPagesAndPrecedence(t *te
 		require.NoError(t, store.Catalog().SetViewGenerationState(ctx, member, ViewGenerationReady, ViewGenerationBuilding))
 	}
 	reference := reservedGeneration(t, store, "mask-reference")
-	_, err := store.FlattenGenerationChain(ctx, []int64{bottom, upper}, reference)
+	_, err := store.FlattenGenerationChain(ctx, []int64{bottom, upper}, reference, nil)
 	require.NoError(t, err)
 	maskQuantumBudget(t)
 	to := reservedGeneration(t, store, "mask-interrupted")

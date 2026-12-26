@@ -68,6 +68,10 @@ type CheckoutEnrichReport struct {
 	// Reason says why the pass did not enrich everything it could have. Empty
 	// when it did.
 	Reason string
+	// GoPass is how the selected Go provider's pass ended. It is only set for
+	// a working copy; a committed tree's pass runs no supplemental provider,
+	// so Ran answers there.
+	GoPass GoPassState
 	// Preempted reports that a committed tree's pass gave way to an edit's
 	// compiler load before it finished. The caller's build goes on without
 	// the pass's facts.
@@ -145,6 +149,14 @@ func (m *Manager) EnrichCheckoutContext(ctx context.Context, g graph.Store, req 
 		defer stageCancel(nil)
 		req.Compiler.Preempt = func() { stageCancel(ErrCommittedPassPreempted) }
 	}
+	var evidence checkoutPassEvidence
+	if !committed {
+		evidence.goProvider = m.checkoutGoProvider(languages)
+	}
+	if evidence.goProvider != nil {
+		// Until the provider's own end replaces it.
+		evidence.goPass = GoPassCanceled
+	}
 
 	admitted := make([]string, 0, len(languages))
 	releases := make([]func(), 0, len(languages))
@@ -165,11 +177,15 @@ func (m *Manager) EnrichCheckoutContext(ctx context.Context, g graph.Store, req 
 		}
 		if !ok {
 			report.Starved = append(report.Starved, language)
+			if language == "go" && evidence.goProvider != nil {
+				evidence.goPass = GoPassRefused
+			}
 			continue
 		}
 		admitted = append(admitted, language)
 		releases = append(releases, release)
 	}
+	report.GoPass = evidence.goPass
 	if len(admitted) == 0 {
 		report.Reason = "every language server workspace this checkout needs is over the global cap"
 		// AcquireCommitted logged each refusal of a committed pass already, with
@@ -185,7 +201,6 @@ func (m *Manager) EnrichCheckoutContext(ctx context.Context, g graph.Store, req 
 	}
 
 	compiler := req.Compiler
-	var terminalErrors []error
 	results, partial, err := m.EnrichAll(g, roots, EnrichOptions{
 		RepoState: map[string]RepoEnrichState{req.RepoPrefix: {
 			SHA:        req.Fingerprint,
@@ -196,9 +211,10 @@ func (m *Manager) EnrichCheckoutContext(ctx context.Context, g graph.Store, req 
 		CheckoutScope:     &compiler,
 		CommittedTreeOnly: committed,
 		Context:           ctx,
-		terminalErrors:    &terminalErrors,
+		evidence:          &evidence,
 	})
-	report.terminalError = errors.Join(terminalErrors...)
+	report.terminalError = errors.Join(evidence.terminalErrors...)
+	report.GoPass = evidence.goPass
 	for _, result := range results {
 		if result == nil || result.Compiler == nil {
 			continue

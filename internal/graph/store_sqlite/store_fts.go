@@ -88,7 +88,9 @@ func (s *Store) UpsertSymbolFTS(nodeID, tokens string) error {
 // carries exactly one row per indexed node, is WITHOUT ROWID so the primary
 // key index is the table, and counting it avoids making the vtable resolve
 // every document. One row per document is the invariant the delete path
-// maintains, so this is the corpus size.
+// maintains, so this is the corpus size. The writer-maintained counter answers
+// when it is ready: a count of 660,000 rows held its read snapshot, and with it
+// the WAL, for up to 16 minutes on a busy store.
 func (s *Store) SymbolFTSCount() (int, error) {
 	return s.symbolFTSCount(context.Background())
 }
@@ -103,6 +105,9 @@ func (s *Store) SymbolFTSCountContext(ctx context.Context) (int, error) {
 }
 
 func (s *Store) symbolFTSCount(ctx context.Context) (int, error) {
+	if n, ok := s.countFromCounterTable(ctx, symbolFTSCountsTable, "docs"); ok {
+		return n, nil
+	}
 	var count int
 	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM symbol_fts_rowid WHERE view_gen = ?", s.viewGen).Scan(&count); err != nil {
 		return 0, err
@@ -735,7 +740,26 @@ func (s *Store) searchSymbolsPathScopedContext(ctx context.Context, query string
 	return hits, nil
 }
 
+// SearchSymbolsFullTextContext runs the full-text tier of SearchSymbols alone,
+// skipping the exact-name short circuit. A caller composing several corpora
+// uses it to ask what a corpus would have answered for a query whose exact
+// symbol another corpus hides. When repoAllow is non-empty, only symbols in
+// those repositories (plus unowned symbols) are returned.
+func (s *Store) SearchSymbolsFullTextContext(ctx context.Context, query string, repoAllow []string, limit int) ([]graph.SymbolHit, error) {
+	hits, err := retrySymbolSchemaRead(ctx, func() ([]graph.SymbolHit, error) {
+		return s.searchSymbolsPathScopedTier(ctx, query, repoAllow, nil, limit, false)
+	})
+	if err != nil {
+		return nil, s.symbolSearchReadError(ctx, err)
+	}
+	return hits, nil
+}
+
 func (s *Store) searchSymbolsPathScoped(ctx context.Context, query string, repoAllow, pathPrefixes []string, limit int) ([]graph.SymbolHit, error) {
+	return s.searchSymbolsPathScopedTier(ctx, query, repoAllow, pathPrefixes, limit, true)
+}
+
+func (s *Store) searchSymbolsPathScopedTier(ctx context.Context, query string, repoAllow, pathPrefixes []string, limit int, exactName bool) ([]graph.SymbolHit, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -764,7 +788,7 @@ func (s *Store) searchSymbolsPathScoped(ctx context.Context, query string, repoA
 	// below, and neither may container/binding kinds: a .NET project
 	// module named "Extensions" would otherwise eclipse every
 	// `*Extensions` class the FTS ranks first.
-	if isIdentifierQuery(query) {
+	if exactName && isIdentifierQuery(query) {
 		ns, err := s.symbolExactNodesContext(ctx, query)
 		if err != nil {
 			return nil, err
@@ -785,7 +809,7 @@ func (s *Store) searchSymbolsPathScoped(ctx context.Context, query string, repoA
 				if !symbolPathAllowed(n.FilePath, n.RepoPrefix, pathPrefixes) {
 					continue
 				}
-				out = append(out, graph.SymbolHit{NodeID: n.ID, Score: 100.0})
+				out = append(out, graph.SymbolHit{NodeID: n.ID, Score: graph.SymbolExactNameScore})
 				if len(out) >= limit {
 					break
 				}
@@ -1120,7 +1144,7 @@ func (s *Store) bundlesForHits(ctx context.Context, hits []graph.SymbolHit, stat
 			stats.NodeRows = len(nodes)
 		}
 		legStart = bundleLegStart(stats)
-		out, err = s.edgesByNodeIDsContext(ctx, missIDs, "from_id", func(e *graph.Edge) string { return e.From })
+		out, err = s.edgesByNodeIDsContext(ctx, missIDs, "from_key", func(e *graph.Edge) string { return e.From })
 		if err != nil {
 			return nil, err
 		}
@@ -1131,7 +1155,7 @@ func (s *Store) bundlesForHits(ctx context.Context, hits []graph.SymbolHit, stat
 			}
 		}
 		legStart = bundleLegStart(stats)
-		in, err = s.edgesByNodeIDsContext(ctx, missIDs, "to_id", func(e *graph.Edge) string { return e.To })
+		in, err = s.edgesByNodeIDsContext(ctx, missIDs, "to_key", func(e *graph.Edge) string { return e.To })
 		if err != nil {
 			return nil, err
 		}

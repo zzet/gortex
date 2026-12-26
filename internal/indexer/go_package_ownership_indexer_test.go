@@ -106,6 +106,7 @@ func TestGoPackageOwnershipUsesFullImmutableManifestAuthority(t *testing.T) {
 		{"huge/graph/h.go", "example.test/root/huge/graph", resolver.GoPackageOwnershipUnknown},
 		{"vendor/example.test/dependency/graph/v.go", "example.test/dependency/graph", resolver.GoPackageOwnershipUnknown},
 		{"internal/graph/not_go.py", "example.test/root/internal/graph", resolver.GoPackageOwnershipUnknown},
+		{"internal/graph/not_go.py", "example.test/outside/graph", resolver.GoPackageOwnershipDifferent},
 	} {
 		t.Run(fmt.Sprintf("%s/%s", tc.file, tc.importPath), func(t *testing.T) {
 			if got := lookup(query(tc.file, tc.importPath)); got != tc.want {

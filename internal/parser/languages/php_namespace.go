@@ -279,9 +279,15 @@ func applyPHPNamespaceIdentity(root *sitter.Node, src []byte, result *parser.Ext
 			// calls before the resolver can choose an unrelated homonym.
 			e.Meta["receiver_type"] = canonicalizePHPTypeRef(rt)
 			if e.Kind == graph.EdgeCalls && strings.HasPrefix(e.To, "unresolved::*.") &&
-				e.Meta["facade"] == nil && e.Meta["via"] != "constructor" {
+				e.Meta["facade"] == nil {
+				constructor := e.Meta["via"] == "constructor"
+				if raw, _ := e.Meta[phpRawTypeRefKey].(string); constructor && raw != "" {
+					rt = raw
+					delete(e.Meta, phpRawTypeRefKey)
+				}
 				fqn := nr.resolve(rt, e.Line)
-				if fqn != rt || strings.Contains(rt, `\`) || nr.namespaceAt(e.Line) != "" || len(nr.imports) > 0 {
+				// `new Foo` names its class exactly, in the global namespace too.
+				if constructor || fqn != rt || strings.Contains(rt, `\`) || nr.namespaceAt(e.Line) != "" || len(nr.imports) > 0 {
 					e.Meta["receiver_fqn"] = fqn
 				}
 			}

@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -32,6 +33,10 @@ const (
 	// Used by PHP's `parent::method` resolution and Java's super-call
 	// disambiguation.
 	MetaScopeParentClass = "scope_parent"
+
+	// MetaScopeBases — comma-separated direct bases of a C++ class or
+	// struct, in the order of its base clause.
+	MetaScopeBases = "scope_bases"
 
 	// MetaScopeStatic — true on KindFunction nodes that have file-
 	// local linkage (C `static void foo()`, PHP namespaced functions
@@ -312,6 +317,121 @@ func (r *Resolver) preferCppScopeCandidate(e *graph.Edge, caller *graph.Node, na
 		}
 	}
 	return nil
+}
+
+// cppOwnClassMethods returns the candidates that a bare call in a method finds
+// through the method's class: the methods of the class itself, or else those of
+// the nearest classes it derives from. C++ stops at the first class that has the
+// name, whatever the arguments are, so nothing else can be meant.
+//
+// Nil when the call isn't bare (`::size()`, `std::size(x)`, `key.size()`), or
+// when none of these classes is known to have the name.
+func (r *Resolver) cppOwnClassMethods(e *graph.Edge, candidates []*graph.Node) []*graph.Node {
+	if scopeMetaString(e.Meta, MetaScopeKind) != ScopeKindUnqualified {
+		return nil
+	}
+	caller := r.cachedGetNode(e.From)
+	if caller == nil || caller.Language != "cpp" ||
+		!slices.ContainsFunc(candidates, func(c *graph.Node) bool { return c.Kind == graph.KindMethod }) {
+		return nil
+	}
+	nearDirs := map[string]bool{r.dirFor(e.FilePath): true}
+	for dir := range r.reachableDirsByFile[e.FilePath] {
+		nearDirs[dir] = true
+	}
+	type classRef struct{ name, ns string }
+	level := []classRef{{callerEnclosingClass(caller), scopeMetaString(caller.Meta, MetaScopeNamespace)}}
+	seen := map[classRef]bool{}
+	for hops := 0; hops < 8 && len(level) > 0; hops++ {
+		var found []*graph.Node
+		var bases []classRef
+		for _, class := range level {
+			if class.name == "" || seen[class] {
+				continue
+			}
+			seen[class] = true
+			classes, methods := r.cppClass(e, class.name, class.ns, candidates, nearDirs)
+			found = append(found, methods...)
+			for _, n := range classes {
+				for _, base := range strings.Split(scopeMetaString(n.Meta, MetaScopeBases), ",") {
+					ns, name := splitQualifiedFunctionName(base)
+					if ns == "" {
+						ns = scopeMetaString(n.Meta, MetaScopeNamespace)
+					}
+					bases = append(bases, classRef{name, ns})
+				}
+			}
+		}
+		if len(found) > 0 {
+			return found
+		}
+		level = bases
+	}
+	return nil
+}
+
+// cppClass returns the definitions of the class that name means in the file of
+// e, and the candidates that are its methods. Unrelated classes often share a
+// name. One in the file itself comes first, and one in another source file is
+// out of reach. If several are left, only those near the file count: in its
+// folder, in a folder it includes from, or next to a class found before.
+func (r *Resolver) cppClass(e *graph.Edge, name, ns string, candidates []*graph.Node, nearDirs map[string]bool) (classes, methods []*graph.Node) {
+	var local, shared []*graph.Node
+	otherFiles := map[string]bool{}
+	for _, n := range r.cachedFindNodesByNameInRepoForEdge(name, r.callerRepoPrefix(e), e) {
+		// A forward declaration says nothing about the class.
+		if n.Kind != graph.KindType || n.Language != "cpp" || !cppMayShareNamespace(n, ns) ||
+			scopeMetaBool(n.Meta, "declaration_only") {
+			continue
+		}
+		otherFiles[n.FilePath] = true
+		if n.FilePath == e.FilePath {
+			local = append(local, n)
+		} else if !isCppSourceFile(n.FilePath) {
+			shared = append(shared, n)
+		}
+	}
+	isNear := func(n *graph.Node) bool { return nearDirs[r.dirFor(n.FilePath)] }
+	unique := len(local)+len(shared) == 1
+	for _, n := range append(local, shared...) {
+		if (len(local) > 0 && n.FilePath != e.FilePath) || (!unique && !isNear(n)) {
+			continue
+		}
+		classes = append(classes, n)
+		delete(otherFiles, n.FilePath)
+	}
+	for _, n := range classes {
+		nearDirs[r.dirFor(n.FilePath)] = true
+	}
+	for _, c := range candidates {
+		if c.Kind == graph.KindMethod && callerEnclosingClass(c) == name && !otherFiles[c.FilePath] &&
+			cppMayShareNamespace(c, ns) && (unique || isNear(c)) {
+			methods = append(methods, c)
+		}
+	}
+	return classes, methods
+}
+
+// isCppSourceFile reports whether no other file is expected to include path.
+func isCppSourceFile(file string) bool {
+	switch path.Ext(file) {
+	case ".cc", ".cpp", ".cxx", ".C", ".metal":
+		return true
+	}
+	return false
+}
+
+// cppMayShareNamespace reports whether n can be in the namespace ns. A file
+// that opens a namespace with `using` or a macro names less of it than another,
+// and so does the user of an inline namespace, so a missing part is no proof of
+// a different one.
+func cppMayShareNamespace(n *graph.Node, ns string) bool {
+	short, long := scopeMetaString(n.Meta, MetaScopeNamespace), ns
+	if len(short) > len(long) {
+		short, long = long, short
+	}
+	return short == "" || short == long ||
+		strings.HasPrefix(long, short+"::") || strings.HasSuffix(long, "::"+short)
 }
 
 // preferJavaScopeCandidate — Java scope rule: an unqualified call

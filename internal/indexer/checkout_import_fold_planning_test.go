@@ -110,10 +110,10 @@ func TestImportFoldPlanningRestoresFallbackAndDeclineOwnership(t *testing.T) {
 				t.Fatalf("resumed=%d active=%v, want %d", resumed, c.gate.Stats().Active, wantResumed)
 			}
 			if mode == "reentry_failure" {
-				// The optional fold reports no further payload write. Its slot
-				// caller's final resume must still propagate refused admission.
+				// The optional fold reports no further payload write. A later step
+				// that needs the lane must still learn of the refused admission.
 				if _, err := resumeImportBuildLane(ctx, false); !errors.Is(err, admissionErr) {
-					t.Fatalf("final slot admission returned %v, want %v", err, admissionErr)
+					t.Fatalf("a later admission returned %v, want %v", err, admissionErr)
 				}
 			}
 			if c.leases.Held() != heldBefore {

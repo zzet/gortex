@@ -138,7 +138,7 @@ SELECT
 	CASE WHEN json_type(row.value, '$[11]') = 'null' THEN NULL
 		ELSE substr(?2, json_extract(row.value, '$[11]') + 1, json_extract(row.value, '$[12]')) END,
 	json_extract(row.value, '$[13]'), json_extract(row.value, '$[14]'),
-	json_extract(row.value, '$[15]')
+	json_extract(row.value, '$[15]'), json_extract(row.value, '$[16]')
 FROM jsonb_each(jsonb(?1)) AS row`
 
 // jsonbNodeMetaIndex is the metadata BLOB argument in appendNodeInsertArgs.
@@ -301,7 +301,7 @@ func nextJSONBNodePayloadContext(ctx context.Context, buffers *jsonbIngestBuffer
 	return buffers.payload.Bytes(), buffers.blobs.Bytes(), pos, rows, nil
 }
 
-func nextJSONBEdgePayloadContext(ctx context.Context, buffers *jsonbIngestBuffers, viewGen int64, edges []*graph.Edge, start int) (jsonPayload, blobPayload []byte, next, rows int, err error) {
+func nextJSONBEdgePayloadContext(ctx context.Context, buffers *jsonbIngestBuffers, viewGen int64, edges []*graph.Edge, keys edgeKeys, start int) (jsonPayload, blobPayload []byte, next, rows int, err error) {
 	buffers.reset(0)
 	pos := start
 	for pos < len(edges) && rows < jsonbIngestEdgeRows {
@@ -313,7 +313,11 @@ func nextJSONBEdgePayloadContext(ctx context.Context, buffers *jsonbIngestBuffer
 			pos++
 			continue
 		}
-		added, appendErr := appendJSONBEdgeRow(buffers, viewGen, edge, rows)
+		edgeKeys, err := keys.of(edge)
+		if err != nil {
+			return nil, nil, start, 0, err
+		}
+		added, appendErr := appendJSONBEdgeRow(buffers, viewGen, edge, edgeKeys, rows)
 		if appendErr != nil {
 			return nil, nil, start, 0, appendErr
 		}
@@ -431,7 +435,7 @@ func insertEdgeChunksJSONBTx(
 	viewGen int64,
 	edges []*graph.Edge,
 	returnInserted bool,
-) (rowsInserted, statements int, insertedKeys map[sqliteEdgeIdentity]int, err error) {
+) (rowsInserted, statements int, insertedRows insertedEdges, err error) {
 	var buffers jsonbIngestBuffers
 	return insertEdgeChunksJSONBTxWithBuffers(tx, viewGen, edges, returnInserted, &buffers)
 }
@@ -442,7 +446,7 @@ func insertEdgeChunksJSONBTxWithBuffers(
 	edges []*graph.Edge,
 	returnInserted bool,
 	buffers *jsonbIngestBuffers,
-) (rowsInserted, statements int, insertedKeys map[sqliteEdgeIdentity]int, err error) {
+) (rowsInserted, statements int, insertedRows insertedEdges, err error) {
 	return insertEdgeChunksJSONBTxWithBuffersContext(context.Background(), tx, viewGen, edges, returnInserted, buffers)
 }
 
@@ -453,21 +457,26 @@ func insertEdgeChunksJSONBTxWithBuffersContext(
 	edges []*graph.Edge,
 	returnInserted bool,
 	buffers *jsonbIngestBuffers,
-) (rowsInserted, statements int, insertedKeys map[sqliteEdgeIdentity]int, err error) {
+) (rowsInserted, statements int, insertedRows insertedEdges, err error) {
 	query := jsonbEdgeIngestSQL
 	if returnInserted {
-		query += " RETURNING from_id, to_id, kind, file_path, line"
-		insertedKeys = make(map[sqliteEdgeIdentity]int)
+		query += edgeInsertReturning
+		insertedRows.rows = make(map[edgeIdentityKeys]struct{})
 	}
+	keys, err := internEdgeTexts(ctx, tx, edges, true)
+	if err != nil {
+		return 0, 0, insertedRows, err
+	}
+	insertedRows.keys = keys
 	stmt, err := tx.PrepareContext(ctx, query)
 	if err != nil {
-		return 0, 0, insertedKeys, err
+		return 0, 0, insertedRows, err
 	}
 	defer func() { err = errors.Join(err, stmt.Close()) }()
 	for pos := 0; pos < len(edges); {
-		payload, blobs, next, rows, encodeErr := nextJSONBEdgePayloadContext(ctx, buffers, viewGen, edges, pos)
+		payload, blobs, next, rows, encodeErr := nextJSONBEdgePayloadContext(ctx, buffers, viewGen, edges, keys, pos)
 		if encodeErr != nil {
-			return rowsInserted, statements, insertedKeys, encodeErr
+			return rowsInserted, statements, insertedRows, encodeErr
 		}
 		pos = next
 		if rows == 0 {
@@ -478,23 +487,21 @@ func insertEdgeChunksJSONBTxWithBuffersContext(
 			returned, queryErr := stmt.QueryContext(ctx, payload, blobs)
 			statements++
 			if queryErr != nil {
-				return rowsInserted, statements, insertedKeys, queryErr
+				return rowsInserted, statements, insertedRows, queryErr
 			}
 			for returned.Next() {
-				var key sqliteEdgeIdentity
-				if scanErr := returned.Scan(&key.from, &key.to, &key.kind, &key.filePath, &key.line); scanErr != nil {
+				if scanErr := insertedRows.add(returned); scanErr != nil {
 					_ = returned.Close()
-					return rowsInserted, statements, insertedKeys, scanErr
+					return rowsInserted, statements, insertedRows, scanErr
 				}
 				rowsInserted++
-				insertedKeys[key]++
 			}
 			if rowsErr := returned.Err(); rowsErr != nil {
 				_ = returned.Close()
-				return rowsInserted, statements, insertedKeys, rowsErr
+				return rowsInserted, statements, insertedRows, rowsErr
 			}
 			if closeErr := returned.Close(); closeErr != nil {
-				return rowsInserted, statements, insertedKeys, closeErr
+				return rowsInserted, statements, insertedRows, closeErr
 			}
 			edgeRowsWritten.Add(int64(rowsInserted - rowsAt))
 			continue
@@ -502,13 +509,13 @@ func insertEdgeChunksJSONBTxWithBuffersContext(
 		result, execErr := countEdgeWrite(stmt.ExecContext(ctx, payload, blobs))
 		statements++
 		if execErr != nil {
-			return rowsInserted, statements, insertedKeys, execErr
+			return rowsInserted, statements, insertedRows, execErr
 		}
 		inserted, rowsErr := result.RowsAffected()
 		if rowsErr != nil {
-			return rowsInserted, statements, insertedKeys, rowsErr
+			return rowsInserted, statements, insertedRows, rowsErr
 		}
 		rowsInserted += int(inserted)
 	}
-	return rowsInserted, statements, insertedKeys, nil
+	return rowsInserted, statements, insertedRows, nil
 }
