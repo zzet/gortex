@@ -17,10 +17,10 @@ func RustHarnessKind(name string) string {
 	switch name {
 	case "bench":
 		return "rust:bench"
-	case "test", "rstest", "test_case", "googletest", "wasm_bindgen_test":
+	case "test", "rstest", "test_case", "googletest", "wasm_bindgen_test", "quickcheck", "proptest":
 		return "rust:test"
 	}
-	if strings.HasSuffix(name, "::test") {
+	if strings.HasSuffix(name, "::test") || strings.HasSuffix(name, "::quickcheck") || strings.HasSuffix(name, "::proptest") {
 		return "rust:test"
 	}
 	if strings.HasSuffix(name, "::bench") {

@@ -136,6 +136,9 @@ func reachableFromTests(g graph.Reader) map[string]bool {
 	// pushes the kind filter into the backend; the test check stays Go.
 	// Rust functions are held apart for harness-root classification.
 	seeds := make([]string, 0)
+	// Languages are recorded only for nodes the walk actually visits
+	// (seeds first, then each layer's discoveries). A single Rust file
+	// in a large Go/TS graph must not turn this into a whole-repo map.
 	languages := make(map[string]string)
 	var rustNodes []*graph.Node
 	hasRust := false
@@ -148,7 +151,6 @@ func reachableFromTests(g graph.Reader) map[string]bool {
 			if lang == "" && rustFilePath(n.FilePath) {
 				lang = "rust"
 			}
-			languages[n.ID] = lang
 			if lang == "rust" {
 				hasRust = true
 				rustNodes = append(rustNodes, n)
@@ -158,11 +160,13 @@ func reachableFromTests(g graph.Reader) map[string]bool {
 				continue
 			}
 			seeds = append(seeds, n.ID)
+			languages[n.ID] = lang
 		}
 	}
 	if hasRust {
 		for id := range rustTestRoots(context.Background(), g, rustNodes) {
 			seeds = append(seeds, id)
+			languages[id] = "rust"
 		}
 	}
 	if len(seeds) == 0 {
@@ -179,11 +183,12 @@ func reachableFromTests(g graph.Reader) map[string]bool {
 		}
 	}
 
-	// Fallback (and the Rust path): layer-by-layer BFS using per-id
-	// GetOutEdges, with endpoint languages for the whole layer resolved
-	// in one batched lookup — never a point lookup per edge. Rust-touching
-	// edges must additionally be qualifying calls; every other edge
-	// keeps the legacy calls/references rule.
+	// Fallback (and the Rust path): layer-by-layer BFS with one batched
+	// GetOutEdgesByNodeIDs per layer (the same IN-list shape as the
+	// pushed-down walk), and endpoint languages for the layer resolved
+	// in one batched lookup — never a point lookup per node or edge.
+	// Rust-touching edges must additionally be qualifying calls; every
+	// other edge keeps the legacy calls/references rule.
 	covered := make(map[string]bool, len(seeds))
 	frontier := make([]string, 0, len(seeds))
 	for _, id := range seeds {
@@ -196,8 +201,8 @@ func reachableFromTests(g graph.Reader) map[string]bool {
 		var layerEdges []*graph.Edge
 		var unknown []string
 		seenUnknown := make(map[string]bool)
-		for _, id := range frontier {
-			for _, e := range g.GetOutEdges(id) {
+		for _, edges := range g.GetOutEdgesByNodeIDs(frontier) {
+			for _, e := range edges {
 				if e.Kind != graph.EdgeCalls && e.Kind != graph.EdgeReferences {
 					continue
 				}

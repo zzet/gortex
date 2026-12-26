@@ -121,8 +121,15 @@ func rustTestRoots(ctx context.Context, reader graph.Reader, nodes []*graph.Node
 // a name-only (zero-confidence text-matched) binding. The provenance rule
 // mirrors the change.tests Rust link rule: ast_resolved-or-better always
 // qualifies; an ast_inferred call qualifies only with the resolver's own
-// path proof (a module path in the same repo, or an imported/barename-resolved
-// cross-repo call).
+// proof — a module path in the same repo, an imported/barename-resolved
+// cross-repo call, or receiver evidence. Receiver calls
+// (`let s = S::new(); s.run()`) bind through the receiver rather than a
+// path, and qualify only on typed/selector provenance the resolver or
+// extractor actually stamped: a receiver_type, a self/Self rust_recv, a
+// typed chain result (receiver_results), or a receiver rust_resolution
+// reason. Confidence alone is not proof: the lone-method lift stamps
+// ast_inferred at 0.7 for any unique reachable name, receiver or not,
+// so an inferred edge carrying none of the above never qualifies.
 func rustCoverageCall(e *graph.Edge) bool {
 	if e == nil || e.Kind != graph.EdgeCalls || e.IsSpeculative() {
 		return false
@@ -137,5 +144,23 @@ func rustCoverageCall(e *graph.Edge) bool {
 		// unique public item, including for bare calls through a use binding.
 		return p != "" || e.Meta["rust_bare_call"] == true
 	}
-	return e.Meta["rust_resolution"] == "module_path" && strings.Contains(p, "::")
+	if e.Meta["rust_resolution"] == "module_path" && strings.Contains(p, "::") {
+		return true
+	}
+	if rt, _ := e.Meta["receiver_type"].(string); rt != "" {
+		return true
+	}
+	if r, _ := e.Meta["rust_recv"].(string); r == "self" || r == "Self" {
+		return true
+	}
+	if _, ok := e.Meta[graph.MetaReceiverResults]; ok {
+		return true
+	}
+	switch reason, _ := e.Meta["rust_resolution"].(string); reason {
+	case "receiver_type", "receiver_type_alias", "self_receiver", "self_path",
+		"field_receiver", "borrowed_trait_field", "generic_trait_bound",
+		"self_returning_factory_chain":
+		return true
+	}
+	return false
 }
