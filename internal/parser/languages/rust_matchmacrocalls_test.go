@@ -192,3 +192,43 @@ fn ready() -> bool { true }
 		"format arguments after the guard are expressions")
 	assert.NotContains(t, calls, "unresolved::Some")
 }
+
+func TestRsExtractor_MatchMacroCastGenericComma(t *testing.T) {
+	// A cast to a generic type in the expression: the comma inside
+	// Wrap<A, B> is not the expression/pattern separator, so the
+	// pattern constructor Wrap(_) must not be scanned as a call.
+	calls := rustCallTargets(t, `fn do_it() -> u32 { 0 }
+fn f(x: u32) {
+    let _ = matches!(do_it() as Wrap<A, B>, Wrap(_));
+}
+`)
+	require.Contains(t, calls, "unresolved::do_it",
+		"the cast expression's call is recorded")
+	assert.NotContains(t, calls, "unresolved::Wrap",
+		"the pattern constructor after a generic cast is not a call")
+
+	// Scoped cast path, with and without generic arguments on the
+	// associated segment.
+	calls = rustCallTargets(t, `fn do_it() -> u32 { 0 }
+fn f(x: u32) {
+    let _ = matches!(do_it() as <Wrap<A, B>>::Out, Wrap(_));
+    let _ = matches!(do_it() as <Wrap>::Out<A, B>, Wrap(_));
+}
+`)
+	require.Contains(t, calls, "unresolved::do_it")
+	assert.NotContains(t, calls, "unresolved::Wrap",
+		"a scoped cast path does not expose the pattern constructor")
+
+	// Distinct from a comparison applied to a cast result: the `<`
+	// here compares, so limit() is in the expression segment and the
+	// separator comma after it still ends the expression.
+	calls = rustCallTargets(t, `fn limit() -> u32 { 0 }
+fn f(x: u32) {
+    let _ = matches!(x as Wrap < limit(), Wrap(_));
+}
+`)
+	require.Contains(t, calls, "unresolved::limit",
+		"a comparison after a cast keeps the following call in the expression")
+	assert.NotContains(t, calls, "unresolved::Wrap",
+		"the pattern constructor after a cast comparison is not a call")
+}

@@ -63,7 +63,7 @@ func rustMacroMatchBodyInfo(tt *sitter.Node, src []byte, macroName string) rustM
 // arguments. Only the pattern segment is reported for skipping.
 func rustMacroBodyRanges(tt *sitter.Node, src []byte) rustMacroMatchInfo {
 	n := int(tt.ChildCount())
-	commas := rustMacroTopLevelCommas(tt)
+	commas := rustMacroTopLevelCommas(tt, src)
 	if len(commas) == 0 {
 		if n < 2 {
 			return rustMacroMatchInfo{}
@@ -134,9 +134,11 @@ func rustMacroPrevSibling(n *sitter.Node) *sitter.Node {
 // rustMacroTopLevelCommas lists separator commas at tt's top level:
 // commas inside nested groups are in child token trees, and commas
 // inside generic arguments are excluded. `<` opens generics only after
-// `::`, at the start, or after an operator/expression keyword, so a
-// comparison `a < b` cannot swallow the separator.
-func rustMacroTopLevelCommas(tt *sitter.Node) []int {
+// `::`, at the start, after an operator/expression keyword, or after
+// the type name of a cast (`x as Wrap<A, B>`), and only when a matching
+// `>` exists, so a comparison `a < b` — including one applied to a
+// cast result, `x as Wrap < y` — cannot swallow the separator.
+func rustMacroTopLevelCommas(tt *sitter.Node, src []byte) []int {
 	var commas []int
 	depth := 0
 	for i := 0; i < int(tt.ChildCount()); i++ {
@@ -154,7 +156,7 @@ func rustMacroTopLevelCommas(tt *sitter.Node) []int {
 		switch {
 		case c.Type() == ",":
 			commas = append(commas, i)
-		case c.Type() == "<" && rustMacroGenericOpen(tt, i):
+		case c.Type() == "<" && rustMacroGenericOpen(tt, i, src) && rustMacroGenericCloses(tt, i):
 			depth = 1
 		}
 	}
@@ -173,7 +175,7 @@ func rustMacroAngleDelta(c *sitter.Node) int {
 	return 0
 }
 
-func rustMacroGenericOpen(tt *sitter.Node, i int) bool {
+func rustMacroGenericOpen(tt *sitter.Node, i int, src []byte) bool {
 	if i == 0 {
 		return true
 	}
@@ -185,7 +187,94 @@ func rustMacroGenericOpen(tt *sitter.Node, i int) bool {
 	case "::", "!", "&", "&&", "*", "-", "+", "=", "=>", "|", "||", "(", ",", ":", ";", "?", "if", "else", "return", "match", "while", "as":
 		return true
 	}
+	return prev.Type() == "identifier" && rustMacroCastGenericOpen(tt, i, src)
+}
+
+// rustMacroGenericCloses reports whether the `<` at tt[i] has a
+// matching `>` at this level before the body ends.
+func rustMacroGenericCloses(tt *sitter.Node, i int) bool {
+	depth := 0
+	for j := i; j < int(tt.ChildCount()); j++ {
+		if c := tt.Child(j); c != nil {
+			depth += rustMacroAngleDelta(c)
+			if depth == 0 {
+				return true
+			}
+			if depth < 0 {
+				return false
+			}
+		}
+	}
 	return false
+}
+
+// rustMacroCastGenericOpen reports whether the `<` at tt[i], which
+// follows a type name, opens that name's generic arguments in a cast:
+// walking back over `::` path segments (including a scoped self type
+// `<T>::Out<…>`) and type prefixes (`&`, `*const`, `dyn`, …) reaches
+// `as`. A plain comparison `a < b` never reaches an `as` this way.
+func rustMacroCastGenericOpen(tt *sitter.Node, i int, src []byte) bool {
+	j := i - 1
+	if j < 0 || tt.Child(j) == nil || tt.Child(j).Type() != "identifier" {
+		return false
+	}
+	for j >= 2 && tt.Child(j-1) != nil && tt.Child(j-1).Type() == "::" {
+		seg := tt.Child(j - 2)
+		if seg == nil {
+			return false
+		}
+		matched := -1
+		switch seg.Type() {
+		case "identifier", "crate", "super", "self", "primitive_type":
+			j -= 2
+		case ">", ">>":
+			depth := 0
+			for k := j - 2; k >= 0; k-- {
+				switch c := tt.Child(k); {
+				case c == nil:
+				case c.Type() == ">":
+					depth++
+				case c.Type() == ">>":
+					depth += 2
+				case c.Type() == "<":
+					depth--
+				}
+				if depth == 0 {
+					matched = k
+					break
+				}
+				if depth < 0 {
+					break
+				}
+			}
+			if matched < 0 {
+				return false
+			}
+			j = matched
+		default:
+			return false
+		}
+		if matched >= 0 {
+			break
+		}
+	}
+	for j >= 1 {
+		p := tt.Child(j - 1)
+		if p == nil {
+			break
+		}
+		if p.Type() == "&" || p.Type() == "*" || p.Type() == "mutable_specifier" || p.Type() == "const" || p.Type() == "dyn" ||
+			(p.Type() == "identifier" && (p.Content(src) == "dyn" || p.Content(src) == "mut")) {
+			j--
+			continue
+		}
+		break
+	}
+	if j < 1 {
+		return false
+	}
+	before := tt.Child(j - 1)
+	return before != nil && (before.Type() == "as" || (before.Type() == "identifier" && before.Content(src) == "as"))
 }
 
 // rustMacroCollectBindings adds lowercase identifiers in binding
