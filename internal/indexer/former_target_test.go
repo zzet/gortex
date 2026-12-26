@@ -183,6 +183,11 @@ func TestCallsDoNotStayWithTheOtherMethodOfTheName(t *testing.T) {
 			"app/two/Two.cs": "namespace Shop.Two;\n\npublic class Two {\n    public int Turn() { return 2; }\n}\n",
 			"app/one/Use.cs": "namespace Shop.One;\n\npublic class Use {\n    int Run(One x) { return x.Turn(); }\n}\n",
 		}, languages.NewCSharpExtractor(), nil},
+		{"csharp, two methods of the name in the type", "app/one/One.cs", files{
+			"app/one/One.cs": "namespace Shop.One;\n\npublic class One {\n    public int Turn(int a) { return a; }\n    public int Turn(int a, int b) { return b; }\n}\n",
+			"app/two/Two.cs": "namespace Shop.Two;\n\npublic class Two {\n    public int Turn(int a, int b) { return 2; }\n}\n",
+			"app/one/Use.cs": "namespace Shop.One;\n\npublic class Use {\n    int Run(One x) { return x.Turn(1, 2); }\n}\n",
+		}, languages.NewCSharpExtractor(), nil},
 		{"php", "app/one/One.php", files{
 			"app/one/One.php": "<?php\nnamespace App\\One;\n\nclass One {\n    public function Turn() { return 1; }\n}\n",
 			"app/two/Two.php": "<?php\nnamespace App\\Two;\n\nclass Two {\n    public function Turn() { return 2; }\n}\n",
@@ -218,6 +223,32 @@ func TestCallsDoNotStayWithTheOtherMethodOfTheName(t *testing.T) {
 			require.Equal(t, before, save(tc.with[tc.one]))
 		})
 	}
+}
+
+// The class of the call loses its method and inherits one of the name from a class in another
+// folder. That one is right, although it is of another type.
+func TestCSharpCallsGoToTheInheritedMethod(t *testing.T) {
+	one := func(turn string) string { return "namespace Shop.One;\n\npublic class One : Mid {\n" + turn + "}\n" }
+	w := newStartWorkspace(t, map[string]string{
+		"app/base/Base.cs": "namespace Shop.One;\n\npublic class Base {\n    public int Turn() { return 2; }\n}\n",
+		"app/base/Mid.cs":  "namespace Shop.One;\n\npublic class Mid : Base {\n}\n",
+		"app/one/One.cs":   one("    public int Turn() { return 1; }\n"),
+		"app/one/Use.cs":   "namespace Shop.One;\n\npublic class Use {\n    int Run(One x) { return x.Turn(); }\n}\n",
+	}, languages.NewCSharpExtractor())
+	turn := func() (to string) {
+		for _, e := range w.store.AllEdges() {
+			if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.FilePath, "Use.cs") {
+				to += e.To
+			}
+		}
+		return to
+	}
+	require.Equal(t, "app/one/One.cs::One.Turn", turn())
+	path := filepath.Join(w.repos[0].Path, "one", "One.cs")
+	bumpMtime(t, path, one(""))
+	_, err := w.mi.IncrementalReindexRepo("app", []string{path})
+	require.NoError(t, err)
+	require.Equal(t, "app/base/Base.cs::Base.Turn", turn())
 }
 
 // The only method of the name is still right for a call whose own is gone if it is in the
