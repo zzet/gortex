@@ -70,3 +70,17 @@ func TestZedLeavesUnexpectedContextServers(t *testing.T) {
 		t.Fatalf("file changed: %s", after)
 	}
 }
+
+// TestZedKeepsCommentedSettings: Zed's own first settings.json starts with
+// comments, so setup has to read them.
+func TestZedKeepsCommentedSettings(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	path := userSettingsPath(env.Home)
+	if path == "" {
+		t.Skip("unsupported OS for zed test")
+	}
+	agentstest.AssertCommentedConfigKept(t, New(), env, path, "context_servers")
+
+	env, _ = agentstest.NewEnv(t)
+	agentstest.AssertBrokenConfigBackedUp(t, New(), env, userSettingsPath(env.Home))
+}

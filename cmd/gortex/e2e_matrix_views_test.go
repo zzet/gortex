@@ -409,8 +409,13 @@ func e2eViewsFreeAddr(t *testing.T) string {
 	return addr
 }
 
+// e2eViewsHTTPToken is the bearer token of the private daemon. The protected
+// HTTP routes require one on loopback too.
+const e2eViewsHTTPToken = "e2e-views-token"
+
 // e2eViewsHTTPWrapper returns a launcher that is the candidate binary for every
-// subcommand except `daemon start`, which additionally gets --http-addr.
+// subcommand except `daemon start`, which additionally gets --http-addr and
+// the token in its environment.
 //
 // The fixture's start() owns the daemon argv, and --http-addr has no
 // environment fallback: cmd/gortex/daemon.go:151 binds it to the flag alone and
@@ -425,6 +430,7 @@ func e2eViewsHTTPWrapper(t *testing.T, dir, binary, addr string) string {
 	script := "#!/bin/sh\n" +
 		"if [ \"$1\" = \"daemon\" ] && [ \"$2\" = \"start\" ]; then\n" +
 		"  shift 2\n" +
+		"  export GORTEX_DAEMON_HTTP_TOKEN=" + e2eViewsShellQuote(e2eViewsHTTPToken) + "\n" +
 		"  exec " + e2eViewsShellQuote(binary) + " daemon start --http-addr " + e2eViewsShellQuote(addr) + " \"$@\"\n" +
 		"fi\n" +
 		"exec " + e2eViewsShellQuote(binary) + " \"$@\"\n"
@@ -471,6 +477,7 @@ func (h *e2eViewsHTTP) post(ctx context.Context, body []byte) (map[string]any, h
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json, text/event-stream")
+	request.Header.Set("Authorization", "Bearer "+e2eViewsHTTPToken)
 	if h.session != "" {
 		request.Header.Set("Mcp-Session-Id", h.session)
 	}
