@@ -248,14 +248,6 @@ type rustProjectionScanner struct {
 	aborted bool
 }
 
-// rustCallSpan is the byte span captured for one deferred call.
-func rustCallSpan(n *sitter.Node) [2]int {
-	if n == nil {
-		return [2]int{}
-	}
-	return [2]int{n.StartByte(), n.EndByte()}
-}
-
 func (s *rustProjectionScanner) pushScope() {
 	s.scopes = append(s.scopes, map[string]rustTrackedBinding{})
 }
@@ -590,7 +582,7 @@ func applyRustProjections(calls []rustDeferredCall, root *sitter.Node, src []byt
 		if c.viaMacro != "" || c.isMacro {
 			continue
 		}
-		if rec := scanner.bySpan[rustSpanKey{c.callSpan[0], c.callSpan[1]}]; rec != nil {
+		if rec := scanner.bySpan[c.callSpan]; rec != nil {
 			c.projection = rec.evidence()
 		} else if scanner.aborted {
 			c.projection.Incomplete = true

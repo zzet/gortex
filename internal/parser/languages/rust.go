@@ -135,18 +135,20 @@ type rustDeferredCall struct {
 	selfField     string // parsed, whitespace-independent self-rooted field chain
 	path          string // full scoped_identifier text for path calls (e.g. "Foo::new", "crate::util::helper"); "" otherwise
 	line          int
-	callSpan      [2]int // byte span of the call expression; joins this deferred call to its AST record
-	isSelector    bool
-	localBinding  bool // bare call on a lexically bound value
-	isBareCall    bool // parsed identifier rather than a selector, path, or macro
-	// returnUsage is how the call site consumes the return value
-	// (graph.ReturnUsage* label), classified at capture time and
-	// stamped as edge Meta on the EdgeCalls emitted for this site.
-	returnUsage string
+	callSpan      rustSpanKey // byte span of the call expression; joins this deferred call to its AST record
+
 	// projection records field/index/?/await projections of the
 	// return value (see rust_projection_usage.go), filled by one
 	// post-capture pass and stamped beside returnUsage at emission.
 	projection rustCallProjection
+
+	isSelector   bool
+	localBinding bool // bare call on a lexically bound value
+	isBareCall   bool // parsed identifier rather than a selector, path, or macro
+	// returnUsage is how the call site consumes the return value
+	// (graph.ReturnUsage* label), classified at capture time and
+	// stamped as edge Meta on the EdgeCalls emitted for this site.
+	returnUsage string
 	// viaMacro names the macro whose body the site was recovered from
 	// ("" for an ordinary call_expression). Recovered sites are token
 	// matches rather than parsed expressions, so consumers that want
@@ -333,7 +335,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["callm.expr"] != nil:
 			expr := m.Captures["callm.expr"]
 			calls = append(calls, rustDeferredCall{
-				callSpan:      rustCallSpan(expr.Node),
+				callSpan:      rustSpanOf(expr.Node),
 				name:          m.Captures["callm.method"].Text,
 				receiver:      m.Captures["callm.receiver"].Text,
 				receiverChain: rustScopedCallChain(m.Captures["callm.receiver"].Node, src),
@@ -346,7 +348,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["callp.expr"] != nil:
 			expr := m.Captures["callp.expr"]
 			c := rustDeferredCall{
-				callSpan:    rustCallSpan(expr.Node),
+				callSpan:    rustSpanOf(expr.Node),
 				name:        m.Captures["callp.name"].Text,
 				line:        expr.StartLine + 1,
 				returnUsage: classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
@@ -368,7 +370,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			expr := m.Captures["call.expr"]
 			name := m.Captures["call.name"].Text
 			calls = append(calls, rustDeferredCall{
-				callSpan:     rustCallSpan(expr.Node),
+				callSpan:     rustSpanOf(expr.Node),
 				name:         name,
 				localBinding: rustCallHasLocalBinding(expr.Node, name, src),
 				isBareCall:   true,
@@ -379,7 +381,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["callgm.expr"] != nil:
 			expr := m.Captures["callgm.expr"]
 			calls = append(calls, rustDeferredCall{
-				callSpan:      rustCallSpan(expr.Node),
+				callSpan:      rustSpanOf(expr.Node),
 				name:          m.Captures["callgm.method"].Text,
 				receiver:      m.Captures["callgm.receiver"].Text,
 				receiverChain: rustScopedCallChain(m.Captures["callgm.receiver"].Node, src),
@@ -392,7 +394,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["callgp.expr"] != nil:
 			expr := m.Captures["callgp.expr"]
 			c := rustDeferredCall{
-				callSpan:    rustCallSpan(expr.Node),
+				callSpan:    rustSpanOf(expr.Node),
 				name:        m.Captures["callgp.name"].Text,
 				line:        expr.StartLine + 1,
 				returnUsage: classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
@@ -407,7 +409,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["callg.expr"] != nil:
 			expr := m.Captures["callg.expr"]
 			calls = append(calls, rustDeferredCall{
-				callSpan:    rustCallSpan(expr.Node),
+				callSpan:    rustSpanOf(expr.Node),
 				name:        m.Captures["callg.name"].Text,
 				line:        expr.StartLine + 1,
 				returnUsage: classifyReturnUsage(expr.Node, src, rustReturnUsageSpec),
@@ -542,8 +544,8 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				edge.Meta["rust_recv"] = c.receiver
 			}
 			stampReturnUsage(edge, c.returnUsage)
-			stampRustCallProjection(edge, c.projection)
 			stampRustMacroOrigin(edge, c)
+			stampRustCallProjection(edge, c.projection)
 			result.Edges = append(result.Edges, edge)
 			continue
 		}
@@ -570,8 +572,8 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			}
 		}
 		stampReturnUsage(edge, c.returnUsage)
-		stampRustCallProjection(edge, c.projection)
 		stampRustMacroOrigin(edge, c)
+		stampRustCallProjection(edge, c.projection)
 		result.Edges = append(result.Edges, edge)
 	}
 
