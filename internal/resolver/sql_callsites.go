@@ -28,8 +28,8 @@ func ResolveSQLCallsites(g graph.Store) int {
 		return 0
 	}
 	sqlFns := map[string][]*graph.Node{}
-	for _, n := range nodesByKindsOrAll(g, graph.KindFunction) {
-		if n != nil && n.Language == "sql" && n.Name != "" {
+	for _, n := range nodesByKindsInLanguage(g, "sql", graph.KindFunction) {
+		if n.Name != "" {
 			sqlFns[n.Name] = append(sqlFns[n.Name], n)
 		}
 	}

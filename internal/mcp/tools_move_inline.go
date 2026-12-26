@@ -68,9 +68,9 @@ type moveTouchedFile struct {
 }
 
 func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	id, err := s.editedSymbolIDArg(ctx, req)
 	if err != nil {
-		return mcp.NewToolResultError("id is required"), nil
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	targetFileArg, err := req.RequireString("target_file")
 	if err != nil {
@@ -92,7 +92,7 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		}
 	}
 	if node == nil {
-		return mcp.NewToolResultError("symbol not found: " + id), nil
+		return mcp.NewToolResultError("symbol not found: " + id + s.ownFolderSymbolNote(ctx, id)), nil
 	}
 	id = node.ID
 	if !isGoSourcePath(node.FilePath) {
@@ -244,6 +244,21 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		totalRewritten int
 	)
 	callerFiles := map[string]struct{}{}
+	linksPending := !samePackage && s.multiIndexer.StartupLinksPending()
+	var quiet reindexSnapshot
+	if !samePackage && !dryRun {
+		snapshot, refusal, err := s.referenceReadGate(ctx, &req)
+		if err != nil {
+			return nil, err
+		}
+		if refusal != nil {
+			return refusal, nil
+		}
+		quiet = snapshot
+		if parked := s.parkedReferences([]*graph.Node{node}); len(parked) > 0 {
+			return pendingRebindRefusal(parked), nil
+		}
+	}
 	usages := s.engineFor(ctx).FindUsages(id)
 	for _, edge := range usages.Edges {
 		fromNode := nodeFromUsages(usages.Nodes, edge.From)
@@ -387,6 +402,9 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		"dry_run":              dryRun,
 	}
 	if dryRun {
+		if linksPending {
+			s.noteUnresolvedReferences(resp)
+		}
 		return s.respondJSONOrTOON(ctx, req, resp)
 	}
 
@@ -399,6 +417,9 @@ func (s *Server) handleMoveSymbol(ctx context.Context, req mcp.CallToolRequest) 
 		return mcp.NewToolResultError(lockErr.Error()), nil
 	}
 	defer release()
+	if !quiet.unchanged() {
+		return reindexInFlightRefusal(), nil
+	}
 	// Preserve the move's existing terminal write sequence after the complete
 	// CAS/cancellation boundary; do not strand its target half on cancellation.
 	ctx = context.WithoutCancel(ctx)
@@ -1139,9 +1160,9 @@ type inlineRefusal struct {
 }
 
 func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	id, err := s.symbolIDArg(ctx, req)
+	id, err := s.editedSymbolIDArg(ctx, req)
 	if err != nil {
-		return mcp.NewToolResultError("id is required"), nil
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	deleteAfter := req.GetBool("delete_after", true)
 	dryRun := req.GetBool("dry_run", false)
@@ -1154,7 +1175,7 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 		}
 	}
 	if node == nil {
-		return mcp.NewToolResultError("symbol not found: " + id), nil
+		return mcp.NewToolResultError("symbol not found: " + id + s.ownFolderSymbolNote(ctx, id)), nil
 	}
 	id = node.ID
 	if !isGoSourcePath(node.FilePath) {
@@ -1194,6 +1215,21 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
+	linksPending := s.multiIndexer.StartupLinksPending()
+	var quiet reindexSnapshot
+	if !dryRun {
+		snapshot, refusal, err := s.referenceReadGate(ctx, &req)
+		if err != nil {
+			return nil, err
+		}
+		if refusal != nil {
+			return refusal, nil
+		}
+		quiet = snapshot
+		if parked := s.parkedReferences([]*graph.Node{node}); len(parked) > 0 {
+			return pendingRebindRefusal(parked), nil
+		}
+	}
 	// Collect callsites via FindUsages, filter to EdgeCalls, group by file.
 	usages := s.engineFor(ctx).FindUsages(id)
 	calleePkg := calleeFile.Name.Name
@@ -1283,21 +1319,33 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 		total += count
 	}
 
+	if !quiet.unchanged() {
+		return reindexInFlightRefusal(), nil
+	}
+
 	if len(refusals) > 0 {
-		return s.respondJSONOrTOON(ctx, req, map[string]any{
+		resp := map[string]any{
 			"status":   "refused",
 			"refusals": refusals,
 			"note":     "inline_symbol refuses partial inlines; resolve every refusal and retry",
-		})
+		}
+		if linksPending && dryRun {
+			s.noteUnresolvedReferences(resp)
+		}
+		return s.respondJSONOrTOON(ctx, req, resp)
 	}
 
 	if total == 0 {
-		return s.respondJSONOrTOON(ctx, req, map[string]any{
+		resp := map[string]any{
 			"status":  "no_callsites",
 			"callee":  id,
 			"note":    "no inlineable callsites were found",
 			"dry_run": dryRun,
-		})
+		}
+		if linksPending && dryRun {
+			s.noteUnresolvedReferences(resp)
+		}
+		return s.respondJSONOrTOON(ctx, req, resp)
 	}
 
 	// A caller in the callee's own file is one physical source plan. Remove
@@ -1379,6 +1427,9 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 	}
 	if dryRun {
 		resp["status"] = "previewed"
+		if linksPending {
+			s.noteUnresolvedReferences(resp)
+		}
 		return s.respondJSONOrTOON(ctx, req, resp)
 	}
 
@@ -1394,6 +1445,9 @@ func (s *Server) handleInlineSymbol(ctx context.Context, req mcp.CallToolRequest
 		return mcp.NewToolResultError(lockErr.Error()), nil
 	}
 	defer release()
+	if !quiet.unchanged() {
+		return reindexInFlightRefusal(), nil
+	}
 	ctx = context.WithoutCancel(ctx)
 	physical := make(map[string]*mutationCommitRecord, len(plans))
 	var targets []sourceMutationTarget

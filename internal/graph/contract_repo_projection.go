@@ -2,6 +2,7 @@ package graph
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 )
 
@@ -101,7 +102,7 @@ func (v *OverlaidView) contractRepoProjectionMode(ctx context.Context, repo stri
 	for _, rows := range [][]RepoEdgeRow{base.OwnerRows, base.OffFileOwnerRows, base.OutgoingOwnerRows} {
 		for _, row := range rows {
 			if row.Edge == nil {
-				return ContractFileProjection{}, ErrContractProjectionIncomplete
+				return ContractFileProjection{}, fmt.Errorf("%w: an ownership row of repository %q has no edge", ErrContractProjectionIncomplete, repo)
 			}
 			for _, id := range []string{row.Edge.From, row.Edge.To} {
 				if v.overlayOwnsIdentity(id) {
@@ -216,7 +217,7 @@ func CompleteContractDISeedProjection(ctx context.Context, r Reader, repo string
 	}
 	for _, row := range local.OwnerRows {
 		if row.Edge == nil {
-			return ContractFileProjection{}, ErrContractProjectionIncomplete
+			return ContractFileProjection{}, fmt.Errorf("%w: an ownership row of repository %q has no edge", ErrContractProjectionIncomplete, repo)
 		}
 	}
 	// Keep the original canonical key set, including cross-kind owner targets.

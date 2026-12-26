@@ -189,5 +189,5 @@ func TestPendingSourceRegistryCheckoutFreshRetiresBeforeAnyRead(t *testing.T) {
 	newer.markCommitted("new", 3)
 	newer.recordGraph(freshOutcome(newer))
 	require.Zero(t, pendingSourceVersionCount(s, "checkout"), "handler-bound publication consumes its evidence immediately")
-	require.Equal(t, mutationGraphFailed, old.snapshot().GraphStatus, "supersession retires registry ownership, not historical failure")
+	require.Equal(t, mutationGraphSuperseded, old.snapshot().GraphStatus, "supersession retires registry ownership, not the historical outcome")
 }

@@ -102,7 +102,7 @@ var legacyEdgeIndexes = []string{
 	`CREATE INDEX edges_by_file ON edges(file_path, kind)`,
 	`CREATE INDEX edges_by_unresolved ON edges(is_unresolved) WHERE is_unresolved = 1`,
 	`CREATE INDEX edges_fnvalue_prefixed ON edges(to_id) WHERE to_id LIKE '%::unresolved::fnvalue::%'`,
-	`CREATE INDEX edges_external ON edges(kind) WHERE ` + externalCallTargetPredicate,
+	`CREATE INDEX edges_external ON edges(kind) WHERE (to_id GLOB 'dep::*' OR to_id GLOB 'external::*' OR to_id GLOB 'stdlib::*' OR to_id GLOB '*::stdlib::*' OR to_id GLOB 'external-call::*')`,
 }
 
 // downgradeGraphCoreToV15 rewrites nodes and edges back to their v15 shapes,
@@ -110,6 +110,7 @@ var legacyEdgeIndexes = []string{
 // The result is a store the shipped v15 build could have written.
 func downgradeGraphCoreToV15(t *testing.T, db *sql.DB) {
 	t.Helper()
+	useTextEdges(t, db)
 	downgradeCoreTable(t, db, "nodes", legacyNodesTableBody, legacyNodeIndexes,
 		func(table string) error {
 			if err := ensureNodeColumns(db, table); err != nil {
@@ -370,14 +371,14 @@ func TestSchemaV15StoreGainsCoreViewGenerationKeys(t *testing.T) {
 		t.Fatalf("unresolved edges after migration = %d, want 1", got)
 	}
 	if got := scalarInt(t, migrated.writerDB,
-		`SELECT COUNT(*) FROM edges WHERE member_receiver = 'Widget'`); got != 1 {
+		`SELECT COUNT(*) FROM edges JOIN symbol_ids AS target ON target.key = to_key WHERE target.receiver = 'Widget'`); got != 1 {
 		t.Fatalf("member_receiver projections after migration = %d, want 1", got)
 	}
 
 	// Promoted edge columns rode across too.
 	var reason, source string
 	if err := migrated.writerDB.QueryRow(
-		`SELECT resolve_terminal_reason, semantic_source FROM edges WHERE to_id = ?`, coreCalleeID,
+		`SELECT resolve_terminal_reason, semantic_source FROM edges_text WHERE to_id = ?`, coreCalleeID,
 	).Scan(&reason, &source); err != nil {
 		t.Fatalf("read promoted edge columns after migration: %v", err)
 	}
@@ -395,7 +396,7 @@ func TestSchemaV15StoreGainsCoreViewGenerationKeys(t *testing.T) {
 	})
 	var newID int64
 	if err := migrated.writerDB.QueryRow(
-		`SELECT id FROM edges WHERE from_id = ? AND to_id = ? AND kind = ?`,
+		`SELECT id FROM edges_text WHERE from_id = ? AND to_id = ? AND kind = ?`,
 		coreCallerID, coreTypeID, string(graph.EdgeReferences),
 	).Scan(&newID); err != nil {
 		t.Fatalf("read post-migration edge id: %v", err)
@@ -422,8 +423,8 @@ func TestSchemaV15StoreGainsCoreViewGenerationKeys(t *testing.T) {
 }
 
 // TestSchemaCoreViewGenerationMigrationIsIdempotent covers the case the probes
-// exist for: schemaSQL runs before the migration steps, so a store built by this
-// build already carries both keys when the v16 step runs. Re-running it must be
+// exist for: a store whose tables already carry both keys when the v16 step runs.
+// Re-running it must be
 // a no-op rather than a duplicated table or a lost row.
 func TestSchemaCoreViewGenerationMigrationIsIdempotent(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "idempotent-core-view-gen.sqlite"))
@@ -434,6 +435,7 @@ func TestSchemaCoreViewGenerationMigrationIsIdempotent(t *testing.T) {
 	seedCoreRows(t, store)
 	wantNodes := store.NodeCount()
 	wantEdges := store.EdgeCount()
+	useTextEdges(t, store.writerDB)
 
 	for i := 0; i < 2; i++ {
 		tx, err := store.writerDB.Begin()
@@ -551,7 +553,7 @@ func TestAtGenerationCoreWriteIsInvisibleToBasePointReads(t *testing.T) {
 	if gen != 1 {
 		t.Fatalf("derived handle wrote a node at view_gen %d, want 1", gen)
 	}
-	if err := base.writerDB.QueryRow(`SELECT view_gen FROM edges WHERE to_id = ?`, coreTypeID).Scan(&gen); err != nil {
+	if err := base.writerDB.QueryRow(`SELECT view_gen FROM edges_text WHERE to_id = ?`, coreTypeID).Scan(&gen); err != nil {
 		t.Fatalf("read derived edge generation: %v", err)
 	}
 	if gen != 1 {

@@ -385,7 +385,9 @@ const (
 	// resolver lifts the unresolved callee target the same way
 	// EdgeCalls is lifted; a follow-up indexer pass rewrites the
 	// edge target from the callee function ID to the param node ID
-	// at the recorded position (Meta["arg_position"]).
+	// at the recorded position (Meta["arg_position"]). A call that
+	// takes one value more than once lists every position in
+	// Meta["arg_positions"] and gets one edge per parameter.
 	EdgeArgOf EdgeKind = "arg_of"
 	// EdgeReturnsTo links a callee function/method to the receiving
 	// binding at a call site (`x := f(...)` produces returns_to(f, x)).
@@ -1195,6 +1197,15 @@ const (
 // of a call site. Single source of truth for the extractors that stamp
 // it and the read paths (find_usages, verify_change) that surface it.
 const MetaReturnUsage = "return_usage"
+
+// MetaReceiverResults is the edge Meta key a type analysis stamps on a call
+// whose receiver it typed through the declared result of in-repo callables
+// (`s.next().start()`, `make().start()`): a map from each such callable's node
+// ID to the return_type it declared at the time. The call's target holds only
+// while every one of them still declares that type, so a build that reuses the
+// edge without running the analysis again checks it (the commit layer's
+// builderSemanticEdgeBelow).
+const MetaReceiverResults = "receiver_results"
 
 // ReturnUsageOf returns the extractor-stamped return-usage label of a
 // call edge, or "" when the edge carries none (non-call edges, call

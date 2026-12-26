@@ -358,12 +358,24 @@ func (s *GitTreeSource) Open(p string) (io.ReadCloser, FileMeta, error) {
 // they are reached, which means a tree containing links spawns the
 // batch child during the walk.
 func (s *GitTreeSource) Walk(ctx context.Context, fn func(FileMeta) error) error {
+	return s.walk(ctx, fn, false)
+}
+
+// WalkRegularFiles skips link blobs before resolving targets, so a search reads only its admitted files.
+func (s *GitTreeSource) WalkRegularFiles(ctx context.Context, fn func(FileMeta) error) error {
+	return s.walk(ctx, fn, true)
+}
+
+func (s *GitTreeSource) walk(ctx context.Context, fn func(FileMeta) error, regularOnly bool) error {
 	if fn == nil {
 		return errors.New("git tree source: nil walk function")
 	}
 	for _, rel := range s.order {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if regularOnly && s.entries[rel].meta.Symlink {
+			continue
 		}
 		s.mu.Lock()
 		meta, err := s.statLocked(rel)

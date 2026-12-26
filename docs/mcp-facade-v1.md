@@ -18,7 +18,7 @@ The core workflow becomes:
 
 ```text
 explore -> search / read / relations -> change(impact; verify a proposed signature)
-        -> edit / refactor -> change(detect -> tests / guards / contract)
+        -> edit / refactor -> change(detect -> tests / contract)
 ```
 
 The facade MUST NOT collapse all behavior into one universal tool. Tool names are authorization boundaries in MCP hosts, so operations with different effects remain separate even when their input shapes are similar.
@@ -144,7 +144,7 @@ The compact surface defines 21 public tools. The effect is a property of the too
 | `workspace` | read | Inspect repositories, projects, scopes, index, and proxy state | `info`, `repos`, `project`, `scopes`, `index`, `graph`, `active_project`, `proxy` |
 | `workspace_admin` | control write | Mutate durable repository, project, scope, index, enrichment, feedback, or persisted analysis state | `track`, `untrack`, `index`, `reindex`, `set_active_project`, `save_scope`, `delete_scope`, `enrich_churn`, `enrich_releases`, `blame`, `coverage`, `sql_rebuild`, `temporal_verify`, `feedback` |
 | `overlay` | session write | Mutate speculative overlay sessions without writing to disk | `register`, `push`, `delete`, `drop`, `keepalive`, `fork`, `switch`, `drop_branch`, `simulate`, `merge` |
-| `session` | session write | Mutate connection-lifetime planning, workflow, proxy, navigation, coordination, or notification state | `planning_mode`, `workflow`, `cursor`, `proxy_enable`, `proxy_disable`, `agents`, `subscribe`, `unsubscribe` |
+| `session` | session write | Mutate connection-lifetime planning, workflow, change-record, proxy, navigation, coordination, or notification state | `planning_mode`, `workflow`, `change`, `cursor`, `proxy_enable`, `proxy_disable`, `agents`, `subscribe`, `unsubscribe` |
 | `response` | read | Re-cut or export buffered tool responses | `stats`, `grep`, `slice`, `peek`, `export_context` |
 | `capabilities` | read | List public domains/operations or return an operation schema | `detail=summary`, `detail=schema` |
 
@@ -176,6 +176,8 @@ The following invariants apply:
 - Effect-split overlay operations are fixed-safe: `change.simulate` forces `keep=false`, `overlay.simulate` forces `keep=true`, `overlay.merge` forces `to_disk=false`, and `edit.apply_overlay` forces `to_disk=true`. Caller arguments cannot override these values.
 - Proxy reads use `workspace`; cursor navigation, agent registry operations, and proxy/planning/workflow changes use `session`. Listing or comparing overlays uses `change`; mutating overlays uses `overlay`.
 - Event subscription lifecycle uses `session(operation="subscribe"|"unsubscribe", channel=<channel>)`, separate from durable workspace mutation.
+- A change record is session state, so `session(operation="change")` is a session write, also for the actions that only read a diff. It writes no source file, stores no risk acknowledgement, and moves no workflow phase; planning mode therefore allows it. Its report combines the checks of `change.detect`, `change.impact`, `change.tests`, `change.guards`, `change.contract`, and `change.verify`, and it MUST be refused when tool policy blocks any of them.
+- The `change` operations stay stateless: none has a `change_id` argument, and their payloads do not depend on a record.
 - Planning-mode and federation policy MUST be generated from the effect class instead of a hand-maintained tool-name list.
 
 ## 7. Eager surface and client defaults
@@ -381,8 +383,10 @@ repository-relative selection, even when no change was observed for that
 file. Empty file lists do not imply a clean checkout.
 
 `unstaged` (default) and `all` include non-ignored untracked files. `staged`
-and `compare` only include tracked changes; use `options.base_ref` for the
-comparison base (default `main`) and `options.repo` to select a repository.
+and `compare` only include tracked changes. `options.base_ref` sets the
+comparison base (default `main`) and selects `compare` when you omit the
+scope; with `unstaged`, `staged` or `all` it is an error. Use `options.repo`
+to select a repository.
 
 Ask for the impact of one known symbol with the same selector shape used by
 `read` and `relations`:
@@ -401,10 +405,16 @@ legacy `options.ids` spelling.
 `impact`, `guards`, and `tests` also accept `target.file` in place of symbol
 IDs. These operations use the file's indexed definitions, not only the
 changed lines. A file without indexed symbols returns `file_not_indexed`;
-it never falls back to the whole diff. For only the changed definitions,
+it never falls back to the whole diff. Its `file_state` says why: `absent`
+(not on disk), `deleted` (not on disk, but in the HEAD commit),
+`not_indexed`, or `no_symbols`. The exception is `impact` on a file that is
+`absent`, because the file may be about to be created. That call succeeds
+with `file_state: "absent"` and `total_affected: 0`, but also with
+`risk: "UNKNOWN"` and `complete: false`: the server cannot tell a new file
+from a mistyped path. For only the changed definitions,
 pass the symbol IDs returned by `detect`.
 
-The `change` facade applies equally to mutations made through `edit`, `refactor`, `apply_patch`, an IDE, or another tool. After mutation, run `detect` and use its symbol IDs with `tests`, `guards`, and `contract`. Run `verify` before a signature mutation with the proposed signature. Use `capabilities` when an exact operation schema is needed.
+The `change` facade applies equally to mutations made through `edit`, `refactor`, `apply_patch`, an IDE, or another tool. After mutation, run `detect` and use its symbol IDs with `tests` and `contract`. Run `verify` before a signature mutation with the proposed signature. Use `capabilities` when an exact operation schema is needed.
 
 ## 9. Capability discovery
 
@@ -428,7 +438,7 @@ Fetch the exact public operation schema for reading a file:
 }
 ```
 
-The result includes `surface_version`, `operation`, `effect`, `available`, and `summary`; schema detail additionally includes the operation-specific public `input_schema`, an actionable `request_shape`, fixed server arguments, and `schema_hash`. Unified analysis schemas are filtered by kind and express conditional requirements such as coverage profiles and cycle endpoints. Availability reflects whether the underlying handler was registered in this server configuration.
+The result includes `surface_version`, `operation`, `effect`, `available`, and `summary`; schema detail additionally includes the operation-specific public `input_schema`, an actionable `request_shape`, fixed server arguments, and `schema_hash`. Operation schemas publish the request-level freshness controls (`require_exact`, `require_fresh`, `wait_deadline`, `freshness_scope`) at the top level, inside `options` or `arguments` when present, and inside `view`; `session` operation `change` refuses them and omits them. Unified analysis schemas are filtered by kind and express conditional requirements such as coverage profiles and cycle endpoints. Availability reflects whether the underlying handler was registered in this server configuration.
 
 ## 10. Canonical operation registry
 
@@ -586,7 +596,7 @@ Success and regression dashboards SHOULD track:
 - Direct MCP source-read success rate.
 - Deferred-promotion attempts in compact sessions; the expected value is zero for ordinary coding.
 - Shell/raw-read fallback rate when a Gortex read facade is available.
-- Mutation followed by `detect`, `tests`, `guards`, and `contract` checks.
+- Mutation followed by `detect`, `tests`, and `contract` checks.
 - Adapter overhead and end-to-end latency buckets.
 
 ## 14. Rollout plan
@@ -723,7 +733,7 @@ This table is grouped by destination operation family. The operation registry is
 | `delete_scope`, `enrich_churn`, `enrich_releases`, `feedback`, `index_repository`, `reindex_repository`, `save_scope`, `set_active_project`, `track_repository`, `untrack_repository` | `workspace_admin` | Durable control-write operations for workspace, graph, configuration, feedback, and enrichment state |
 | `analyze` kinds `blame`, `coverage`, `sql_rebuild`, `temporal_verify` | matching `workspace_admin` operation | The kind is fixed by the server; all four are rejected under read-only `analyze` because they persist graph or cache state |
 | `overlay_delete`, `overlay_drop`, `overlay_drop_branch`, `overlay_fork`, `overlay_keepalive`, `overlay_push`, `overlay_register`, `overlay_switch`, `simulate_chain`, `overlay_merge` | `overlay` | Session-write operations; `simulate` fixes `keep=true` and `merge` fixes `to_disk=false`. Disk application remains `edit(operation="apply_overlay")` |
-| `nav`, `agent_registry`, `set_planning_mode`, `workflow`, `proxy_enable`, `proxy_disable`, `subscribe_daemon_health`, `unsubscribe_daemon_health`, `subscribe_diagnostics`, `unsubscribe_diagnostics`, `subscribe_graph_invalidated`, `unsubscribe_graph_invalidated`, `subscribe_stale_refs`, `unsubscribe_stale_refs`, `subscribe_workspace_readiness`, `unsubscribe_workspace_readiness` | `session` | Session-only state. `nav` becomes `cursor`; notification calls use `subscribe`/`unsubscribe` plus `channel` |
+| `nav`, `agent_registry`, `set_planning_mode`, `workflow`, `change_session`, `proxy_enable`, `proxy_disable`, `subscribe_daemon_health`, `unsubscribe_daemon_health`, `subscribe_diagnostics`, `unsubscribe_diagnostics`, `subscribe_graph_invalidated`, `unsubscribe_graph_invalidated`, `subscribe_stale_refs`, `unsubscribe_stale_refs`, `subscribe_workspace_readiness`, `unsubscribe_workspace_readiness` | `session` | Session-only state. `nav` becomes `cursor`; `change_session` becomes `change`; notification calls use `subscribe`/`unsubscribe` plus `channel` |
 | `export_context`, `ctx_grep`, `ctx_peek`, `ctx_slice`, `ctx_stats` | `response` | Operations: `export_context`, `grep`, `peek`, `slice`, `stats` |
 | `grep_results`, `head_results` | `response` compatibility operations | Exact legacy aliases retained as `grep_compat` and `head_compat` mappings |
 | `tool_profile`, `tools_search` | `capabilities` compatibility mappings | Recorded as `legacy_profile` and `legacy_search`; compact clients use `domain`/`operation`/`detail` without promotion |

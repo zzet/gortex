@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -117,6 +118,7 @@ type CrossRepoResolver struct {
 	nodesByName       map[string][]*graph.Node
 	nodesByNameRepo   map[string]map[string][]*graph.Node
 	nodesByQualName   map[string][]*graph.Node
+	declaredTypes     sync.Map // repository + "\x00" + name -> bool, see declaresType
 	dirIndex          map[string][]graph.FileNodeIdentity
 	lastDirIndex      map[string][]graph.FileNodeIdentity
 	// reachableReposByFile maps a caller file's ID to the set of repo
@@ -1715,9 +1717,9 @@ func (cr *CrossRepoResolver) clearRequireCache() {
 	cr.requireCacheMu.Unlock()
 }
 
-// A package-guard refusal is stronger than the cross-repo pass's same-repo
-// preference. It may choose a different, actually imported Go package, but
-// cannot resurrect an unrelated same-named package the first pass rejected.
+// A package-guard refusal is stronger than a same-repo match. The cross-repo
+// pass may choose a different, actually imported Go package, but cannot
+// resurrect an unrelated same-named package the first pass rejected.
 func (cr *CrossRepoResolver) guardedGoPackageChecker(e *graph.Edge) func(*graph.Node) bool {
 	if refused, _ := e.Meta["guard_reverted"].(bool); !refused {
 		return nil
@@ -1924,6 +1926,7 @@ func (cr *CrossRepoResolver) clearLookupCache() {
 	cr.nodesByName = nil
 	cr.nodesByNameRepo = nil
 	cr.nodesByQualName = nil
+	cr.declaredTypes.Clear()
 	cr.clearRequireCache()
 }
 
@@ -2337,6 +2340,83 @@ func (cr *CrossRepoResolver) csharpVerdictCaller(e *graph.Edge) bool {
 	return strings.HasSuffix(e.FilePath, ".cs")
 }
 
+// onlyOwnDeclaration returns the ID of the one declaration of this name in the
+// caller's own repository, or "" if there are several or the main resolver has
+// decided about the call. Overloads are one declaration (see onlyDeclaration).
+//
+// The package guard takes back a link into a folder that the caller's file
+// imports nothing from. That is a decision where an import, the package or the
+// receiver's type names the declaration, and for member calls in the languages
+// of loneMemberLang, whose methods the guard itself keeps if they are declared
+// once. Elsewhere it says nothing about the call: Razor, Swift and Ruby need no
+// import, C imports a header, and all that a member call in Python has is its
+// name. There the guard's own rule holds here: a name that is declared once
+// keeps its link, and of several declarations none is taken.
+//
+// The guard never sees a method with overloads, because the main resolver
+// already leaves a call open if several methods have its name. So in the
+// languages of loneMemberLang, except Go and Rust, its rule is applied to them
+// here: the call gets its link, unless its receiver has a type from outside the
+// repository.
+//
+// Overloads get no link if a function, a method or a type has their name too.
+// Kotlin writes a call of the function named(x) like one of an extension with
+// that name, and os.read(path) in Scala can be a call of the object read.
+func (cr *CrossRepoResolver) onlyOwnDeclaration(e *graph.Edge, candidates []*graph.Node, memberCall bool, kinds ...graph.NodeKind) string {
+	caller := cr.cachedGetNode(e.From)
+	if caller == nil || !isCallLikeEdge(e.Kind) {
+		return ""
+	}
+	switch caller.Language {
+	case "go", "rust", "typescript", "tsx":
+		return ""
+	case "java":
+		if !memberCall {
+			return "" // the name of a type: all calls are written as member calls
+		}
+	}
+	only, overloaded := onlyDeclaration(candidates, func(c *graph.Node) bool {
+		return c.RepoPrefix != caller.RepoPrefix || !slices.Contains(kinds, c.Kind) ||
+			c.Kind == graph.KindMethod && !memberCall && bareCallSkipsMethods(caller.Language)
+	})
+	if only == nil {
+		return ""
+	}
+	if overloaded && slices.ContainsFunc(candidates, func(c *graph.Node) bool {
+		if c.RepoPrefix != caller.RepoPrefix || c.Kind == only.Kind {
+			return false
+		}
+		switch c.Kind {
+		case graph.KindFunction, graph.KindMethod, graph.KindType, graph.KindInterface:
+			return true
+		}
+		return false
+	}) {
+		return ""
+	}
+	if only.Kind == graph.KindMethod && memberCall && loneMemberLang(caller.Language) {
+		receiver := edgeReceiverType(e)
+		if !overloaded || receiver != "" && !cr.declaresType(caller.RepoPrefix, receiver) {
+			return ""
+		}
+	}
+	return only.ID
+}
+
+// declaresType reports whether the repository declares a type of this name.
+// It remembers the answers until the lookup cache is cleared.
+func (cr *CrossRepoResolver) declaresType(repo, name string) bool {
+	key := repo + "\x00" + name
+	if known, ok := cr.declaredTypes.Load(key); ok {
+		return known.(bool)
+	}
+	declared := slices.ContainsFunc(cr.cachedFindNodesByName(name), func(n *graph.Node) bool {
+		return n != nil && n.RepoPrefix == repo && (n.Kind == graph.KindType || n.Kind == graph.KindInterface)
+	})
+	cr.declaredTypes.Store(key, declared)
+	return declared
+}
+
 func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *CrossRepoStats) {
 	// Lexical shadows (parameters and non-require locals) have no cross-repo
 	// callee; local require() bindings resolve strictly against their own
@@ -2390,8 +2470,8 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	}
 	// A C# simple name the caller's own declaration space binds (local
 	// function, delegate parameter, local) has no in-graph callee; the
-	// per-repo pass left it unresolved on purpose and the same-repo tier
-	// below must not overturn that with a name-only pick.
+	// per-repo pass left it unresolved on purpose and the name-only tier
+	// below must not overturn that.
 	if csharpLocalShadowed(e) {
 		stats.Unresolved++
 		return
@@ -2402,18 +2482,33 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	reachable := cr.reachabilityChecker(e)
 	packageReachable := cr.guardedGoPackageChecker(e)
 
-	// 1. Prefer same-repo match.
+	// 1. A same-repo match ends it: the main resolver saw that candidate and
+	// left the call unresolved (see resolveMethodCall). Bound here are only the
+	// one declaration of the name, where the main resolver gave no verdict, and
+	// a Go call the package guard took back, to a package its file imports or
+	// is in.
+	if only := cr.onlyOwnDeclaration(e, candidates, false, graph.KindFunction, graph.KindMethod); only != "" {
+		e.To = only
+		stats.Resolved++
+		return
+	}
 	for _, c := range candidates {
-		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) &&
-			c.RepoPrefix == callerRepo && (packageReachable == nil || packageReachable(c)) {
+		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod || c.RepoPrefix != callerRepo {
+			continue
+		}
+		if packageReachable == nil {
+			stats.Unresolved++
+			return
+		}
+		if packageReachable(c) && cr.bareGoNameMeans(e, funcName, c) {
 			e.To = c.ID
 			stats.Resolved++
 			return
 		}
 	}
 
-	// 2. Cross-repo fallback: first function/method match that clears
-	// BOTH evidence gates —
+	// 2. Cross-repo fallback: first function/method match (for a bare Go name
+	// only what it can mean) that clears BOTH evidence gates —
 	//   (a) import-reachability: the caller's file must actually import
 	//       the candidate's repo. Without this, a bare name like `len`
 	//       or `String` resolves to whichever repo sorts first.
@@ -2421,7 +2516,7 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	//       cross-workspace requires a declared cross_workspace_deps
 	//       entry covering the workspace pair.
 	for _, c := range candidates {
-		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod {
+		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod || !cr.bareGoNameMeans(e, funcName, c) {
 			continue
 		}
 		if packageReachable != nil && !packageReachable(c) {
@@ -2444,6 +2539,36 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	}
 
 	stats.Unresolved++
+}
+
+func (cr *CrossRepoResolver) goPackageForNode(n *graph.Node) string {
+	if pkg := nodeGoPackage(n); pkg != "" {
+		return pkg
+	}
+	if n != nil && n.FilePath != "" && n.FilePath != n.ID {
+		return nodeGoPackage(cr.cachedGetNode(n.FilePath))
+	}
+	return ""
+}
+
+func (cr *CrossRepoResolver) goPackageForEdge(e *graph.Edge) string {
+	if e == nil {
+		return ""
+	}
+	if pkg := nodeGoPackage(cr.cachedGetNode(e.From)); pkg != "" {
+		return pkg
+	}
+	if e.FilePath != "" && e.FilePath != e.From {
+		return nodeGoPackage(cr.cachedGetNode(e.FilePath))
+	}
+	return ""
+}
+
+func (cr *CrossRepoResolver) bareGoNameMeans(e *graph.Edge, name string, n *graph.Node) bool {
+	if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod || !strings.HasSuffix(e.FilePath, ".go") || !isGoIdentifier(name) {
+		return true
+	}
+	return bareGoNameMeansInPackage(e, name, n, cr.goPackageForEdge(e), cr.goPackageForNode(n), nil)
 }
 
 func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, stats *CrossRepoStats) {
@@ -2664,6 +2789,10 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 }
 
 func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string, stats *CrossRepoStats) {
+	if pythonBuiltinReceiverCall(e) {
+		stats.Unresolved++
+		return
+	}
 	if _, ok := rustStaticReceiverChain(e); ok {
 		stats.Unresolved++
 		return
@@ -2721,7 +2850,17 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 		}
 	}
 
-	// Fallback: name-only matching (methods first, then functions for pkg.Func() calls).
+	// Fallback: name-only matching in another repository (methods first, then
+	// functions for pkg.Func() calls).
+	//
+	// Each step ends at a declaration of its kind in the caller's own
+	// repository. The main resolver owns every match inside a repository and
+	// left this call unresolved as a verdict: several methods share the name,
+	// or the only one is out of the caller's reach. Binding one of them here
+	// would be a guess the main resolver refused, and going on to another
+	// repository would be a worse one. Only where the main resolver has no
+	// verdict to give is the one declaration of a name bound here (see
+	// onlyOwnDeclaration).
 	//
 	// C# member calls never take it: the main resolver owns C# member
 	// semantics (instance-member precedence, receiver shape, using
@@ -2735,12 +2874,21 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 		stats.Unresolved++
 		return
 	}
+	if only := cr.onlyOwnDeclaration(e, candidates, true, graph.KindMethod); only != "" {
+		e.To = only
+		stats.Resolved++
+		return
+	}
 	for _, c := range candidates {
 		if c.Kind == graph.KindMethod && c.RepoPrefix == callerRepo {
-			e.To = c.ID
-			stats.Resolved++
+			stats.Unresolved++
 			return
 		}
+	}
+	ambiguousKindMethod := cr.ambiguousAcrossRepos(candidates, graph.KindMethod, callerWS, reachable)
+	if ambiguousKindMethod {
+		stats.Unresolved++
+		return
 	}
 	for _, c := range candidates {
 		if c.Kind != graph.KindMethod {
@@ -2767,15 +2915,20 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 		stats.Unresolved++
 		return
 	}
+	if only := cr.onlyOwnDeclaration(e, candidates, true, graph.KindFunction); only != "" {
+		e.To = only
+		stats.Resolved++
+		return
+	}
 	for _, c := range candidates {
 		if c.Kind == graph.KindFunction && c.RepoPrefix == callerRepo {
-			e.To = c.ID
-			stats.Resolved++
+			stats.Unresolved++
 			return
 		}
 	}
+	ambiguousKindFunction := cr.ambiguousAcrossRepos(candidates, graph.KindFunction, callerWS, reachable)
 	for _, c := range candidates {
-		if c.Kind != graph.KindFunction {
+		if ambiguousKindFunction || c.Kind != graph.KindFunction {
 			continue
 		}
 		if !reachable(c.RepoPrefix) {
@@ -2795,6 +2948,26 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	}
 
 	stats.Unresolved++
+}
+
+// ambiguousAcrossRepos reports whether name-only candidates of the kind that
+// pass the reachability and workspace gates live in more than one repo, in
+// which case binding to the first would be a guess.
+func (cr *CrossRepoResolver) ambiguousAcrossRepos(candidates []*graph.Node, kind graph.NodeKind, callerWS string, reachable func(string) bool) bool {
+	first := ""
+	seen := false
+	for _, c := range candidates {
+		if c.Kind != kind || !reachable(c.RepoPrefix) ||
+			!cr.crossWorkspaceEligible(callerWS, candidateWorkspaceID(c), "") {
+			continue
+		}
+		if !seen {
+			first, seen = c.RepoPrefix, true
+		} else if c.RepoPrefix != first {
+			return true
+		}
+	}
+	return false
 }
 
 // hotCacheNameSpace keeps cross-repo global name buckets from colliding with

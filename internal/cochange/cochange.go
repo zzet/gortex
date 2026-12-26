@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/zzet/gortex/internal/gitcmd"
 	"github.com/zzet/gortex/internal/graph"
@@ -304,8 +305,11 @@ func AddEdges(g graph.Store, pairs []Pair, repoPrefix string) int {
 // same count as AddEdges on success, including deduplicated repeats). Errors
 // retain already completed batches; pending rows are never counted as written.
 // Legacy store calls themselves remain joined, not physically interruptible.
+//
+// pairs are the whole history's: a completed call marks the repository as mined
+// (Due).
 func AddEdgesContext(ctx context.Context, g graph.Store, pairs []Pair, repoPrefix string) (int, error) {
-	return addEdges(ctx, g, pairs, repoPrefix, func(edges []*graph.Edge) error {
+	added, err := addEdges(ctx, g, pairs, repoPrefix, func(edges []*graph.Edge) error {
 		if checked, ok := g.(interface {
 			AddBatchCheckedContext(context.Context, []*graph.Node, []*graph.Edge) error
 		}); ok {
@@ -319,6 +323,34 @@ func AddEdgesContext(ctx context.Context, g graph.Store, pairs []Pair, repoPrefi
 		g.AddBatch(nil, edges)
 		return nil
 	})
+	// Pairs that match no file of the graph are no result to rely on: the
+	// files may not be indexed yet.
+	if marks, ok := g.(graph.EnrichmentStateStore); ok && err == nil && (added > 0 || len(pairs) == 0) {
+		// Without the mark the history is only read once more.
+		_ = marks.SetEnrichmentState(graph.EnrichmentState{
+			RepoPrefix: repoPrefix, Provider: minedMark, CompletedAt: time.Now().Unix(), Coverage: float64(added),
+		})
+	}
+	return added, err
+}
+
+// minedMark is the name under which the store keeps, beside the marks of the
+// language providers, that a repository's history was mined. Its coverage is
+// the number of links that gave.
+const minedMark = "__cochange__"
+
+// Due reports whether the history of a repository has to be mined: it never was
+// by a version that marks it, or most of the links it gave are gone. That
+// happens when the repository is indexed anew, or by a version that dropped the
+// links of every file it read again. links is how many the graph holds; in a
+// store without marks they are the only sign.
+func Due(g graph.Store, repoPrefix string, links int) bool {
+	if marks, ok := g.(graph.EnrichmentStateStore); ok {
+		if mark, found, err := marks.GetEnrichmentState(repoPrefix, minedMark); err == nil {
+			return !found || float64(links) < mark.Coverage/2
+		}
+	}
+	return links == 0
 }
 
 func addEdges(ctx context.Context, g graph.Store, pairs []Pair, repoPrefix string, write func([]*graph.Edge) error) (int, error) {

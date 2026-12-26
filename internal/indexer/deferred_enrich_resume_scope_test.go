@@ -64,6 +64,37 @@ func TestRunDeferredEnrich_ResumeScopeFollowsReparseKind(t *testing.T) {
 	})
 }
 
+// The whole-repository completion marker is written and trusted on a clean
+// checkout only. The file watcher's probe file must not get in its way: a pass
+// that runs while the file exists is recorded, so the next start does not
+// repeat it, and a start that meets the file still resumes a pass that is owed.
+func TestDeferredEnrichMarkerBesideTheWatcherProbeFile(t *testing.T) {
+	restart := func(store graph.Store, repo string) *Indexer {
+		idx := New(store, newTestRegistry(), config.Default().Index, zap.NewNop())
+		idx.SetRepoPrefix("r")
+		idx.SetRootPath(repo)
+		attachScopeSpy(idx, &scopeSpyProvider{})
+		return idx
+	}
+	t.Run("a finished pass is recorded", func(t *testing.T) {
+		idx, spy, repo := newScopeSpyIndexer(t)
+		_, err := idx.Index(repo)
+		require.NoError(t, err)
+		attachScopeSpy(idx, spy)
+		probe := filepath.Join(repo, nextProbeBase(0))
+		require.NoError(t, os.WriteFile(probe, nil, 0o600))
+		idx.runDeferredEnrich()
+		require.Len(t, spy.recorded(), 1, "the pass has to run")
+		require.NoError(t, os.Remove(probe))
+		assert.False(t, restart(idx.graph, repo).MaybeSeedPendingEnrich(), "the next start repeats the finished pass")
+	})
+	t.Run("an owed pass is resumed", func(t *testing.T) {
+		idx, _, repo := newScopeSpyIndexer(t)
+		require.NoError(t, os.WriteFile(filepath.Join(repo, nextProbeBase(0)), nil, 0o600))
+		assert.True(t, restart(idx.graph, repo).MaybeSeedPendingEnrich(), "the start leaves the owed pass undone")
+	})
+}
+
 // The whole-repo re-parse distrusts only points recorded before it. A first
 // pass that is cut records its own points over the re-parsed graph, so the
 // next pass in the same run resumes them — while still being forced past

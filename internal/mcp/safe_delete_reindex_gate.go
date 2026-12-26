@@ -13,18 +13,23 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 )
 
-// A real safe_delete_symbol takes its decisive reads only where a re-index in
-// flight cannot hide a reference:
+// A real safe_delete_symbol, rename_symbol, inline_symbol, or move_symbol to
+// another package takes its decisive reads only where neither the startup nor
+// a re-index in flight can hide a reference:
 //
+//   - the startup has resolved the references in and between the repositories:
+//     one that was never bound is in no ledger of parked references (refused at
+//     once; semantic enrichment, which follows, is not waited for);
 //   - no whole-repository re-index is running anywhere, since the caller may
 //     live in that repository (refused at once, naming the repositories);
 //   - no indexer has files half replaced, from the restub that parks their
 //     incoming references to the AddBatch that re-adds them (waited for up
 //     to the relation wait, then refused); and no such window opens or closes
 //     during the reads;
-//   - no reference that was bound to the target or a cascade member is still
-//     parked on an unresolved placeholder waiting for the incoming resolution
-//     to bind it again (refused until it is rebound).
+//   - no reference that was bound to the target, a cascade member or, for a
+//     C++ method rename, any C++ method of that name is still parked on an
+//     unresolved placeholder waiting for the incoming resolution to bind it
+//     again (refused until it is rebound).
 //
 // Every refusal is retriable and writes nothing.
 
@@ -135,6 +140,39 @@ func (s *Server) quietReindexSnapshot(ctx context.Context, deadline time.Time) (
 	}
 }
 
+func (s *Server) referenceReadGate(ctx context.Context, req *mcp.CallToolRequest) (reindexSnapshot, *mcp.CallToolResult, error) {
+	if s.multiIndexer.StartupLinksPending() {
+		return reindexSnapshot{}, s.unresolvedReferencesRefusal(), nil
+	}
+	return s.quietReindexSnapshot(ctx, relationWaitDeadline(ctx, takeRequestFreshness(req)))
+}
+
+func (s *Server) noteUnresolvedReferences(payload map[string]any) {
+	payload["complete"] = false
+	payload["reference_count_note"] = s.unresolvedReferencesNote()
+}
+
+func (s *Server) unresolvedReferencesNote() string {
+	return "not final: the references in the index are not resolved yet" + s.warmupSnapshot().progress() + ", so more of them can appear"
+}
+
+func (s *Server) unresolvedReferencesRefusal() *mcp.CallToolResult {
+	w := s.warmupSnapshot()
+	data := map[string]any{"reason": "references_unresolved", "retry_scope": "read_only", "delivery_unknown": false}
+	hint := "retry once they are resolved"
+	if w.warming() {
+		data["phase"], data["percent"] = w.phase, w.percent
+	} else if w.incomplete {
+		hint = "resolving them failed at startup: retry later, or restart the daemon if this stays"
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrCodeFileViewPending,
+		Message:   "the references in the index are not resolved yet" + w.progress() + " and cannot be counted; nothing was changed; " + hint,
+		Retriable: true,
+		Data:      data,
+	})
+}
+
 func reindexInFlightRefusal() *mcp.CallToolResult {
 	return metadataTransientResult(ErrCodeFileViewPending,
 		"a file is being re-indexed; references cannot be counted until it is re-added", "reindex_in_flight")
@@ -173,13 +211,15 @@ func (s *Server) parkedReferences(nodes []*graph.Node) []indexer.ParkedReference
 			continue
 		}
 		seen[store] = true
+		var missed []*graph.Node
 		for _, n := range nodes {
 			parked := indexer.ParkedReferences(store, n.ID)
 			if len(parked) == 0 {
-				parked = indexer.PersistedParkedReferences(store, n, s.multiIndexer.GoModulePath(n.RepoPrefix))
+				missed = append(missed, n)
 			}
 			out = append(out, parked...)
 		}
+		out = append(out, indexer.PersistedParkedReferencesOf(store, missed, s.multiIndexer.GoModulePath)...)
 	}
 	return out
 }

@@ -244,7 +244,9 @@ type InitialBasePublisher struct {
 	// no later than attempted does. JoinFirstCopyAttempts reads it.
 	firstSettled int
 	outcomes     []InitialBasePublication
-	closed       bool
+	// waiters counts the callers that wait for a publication (waiting).
+	waiters int
+	closed  bool
 	// changed is closed and replaced on every queued/attempted movement, so
 	// Wait parks on a channel instead of polling.
 	changed chan struct{}
@@ -416,6 +418,7 @@ func (p *InitialBasePublisher) publishBareOwner(ctx context.Context, req basePub
 	p.mu.Unlock()
 	p.worker.Do(func() { go p.run() })
 	p.nudge()
+	defer p.waiting()()
 	select {
 	case out := <-outcome:
 		return out
@@ -692,6 +695,44 @@ func (p *InitialBasePublisher) Outcomes() []InitialBasePublication {
 	return out
 }
 
+// waiting counts a caller that waits for a publication, until done is called.
+// No base is held back while there is one (mayWait): what the caller does next
+// may be the very thing the base would be waiting for.
+func (p *InitialBasePublisher) waiting() (done func()) {
+	p.mu.Lock()
+	p.waiters++
+	p.mu.Unlock()
+	return func() {
+		p.mu.Lock()
+		p.waiters--
+		p.mu.Unlock()
+	}
+}
+
+// mayWait reports whether the base for req may be put off. It may not while a
+// caller waits for a publication, nor once the repository's HEAD has moved on:
+// then nothing is left to copy for this request, and a newer one is queued
+// behind it.
+func (p *InitialBasePublisher) mayWait(req basePublishRequest) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.waiters == 0 && p.observed[req.prefix] == req.observed
+}
+
+// heldBy names the checkouts of a family whose commit layer the base for req
+// waits for (ClaimedDedicatedBaseRequest.HeldBy).
+func (p *InitialBasePublisher) heldBy(familyID string, req basePublishRequest) []string {
+	if !p.mayWait(req) {
+		return nil
+	}
+	return p.lifecycle.buildGate().CommitLayers(familyID)
+}
+
+// inputsRenewed is ClaimedDedicatedBaseRequest.InputsRenewed for req.
+func (p *InitialBasePublisher) inputsRenewed(req basePublishRequest) bool {
+	return p.mayWait(req) && p.lifecycle.mi.contractInputsRenewed(req.prefix)
+}
+
 // JoinScheduled waits for the queue boundary captured on entry, returning only
 // those outcomes. Unlike Wait, later live demand cannot extend this startup
 // join. BeginDraining must have released the startup queue: thereafter the
@@ -704,6 +745,7 @@ func (p *InitialBasePublisher) JoinScheduled(ctx context.Context) ([]InitialBase
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	defer p.waiting()()
 	p.mu.Lock()
 	target := p.queued
 	if !p.drainReleased && target > p.attempted {
@@ -790,6 +832,7 @@ func (p *InitialBasePublisher) Wait(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	defer p.waiting()()
 	for {
 		p.mu.Lock()
 		settled := p.attempted >= p.queued
@@ -849,6 +892,7 @@ func (p *InitialBasePublisher) PublishRepo(ctx context.Context, repoPrefix strin
 	if ctx == nil {
 		ctx = p.ctx
 	}
+	defer p.waiting()()
 	return p.publish(ctx, basePublishRequest{prefix: repoPrefix})
 }
 
@@ -1005,13 +1049,10 @@ func (p *InitialBasePublisher) publish(ctx context.Context, req basePublishReque
 	}
 
 	observe := func(ctx context.Context) (dedicatedBaseObservation, error) {
-		observed, err := p.observe(ctx, graphID, repoPrefix, target)
-		if err == nil && out.Advanced && observed.ExpectedActiveGenerationID == 0 {
-			// Release won before admission to the advance. Don't turn it into
-			// a cold rebuild, even if ensureInitial discovered the warm head.
-			return dedicatedBaseObservation{}, errDedicatedBaseReleased
-		}
-		return observed, err
+		observation, err := p.observe(ctx, graphID, repoPrefix, target)
+		observation.HeldBy = func() []string { return p.heldBy(graph.FamilyID, req) }
+		observation.InputsRenewed = func() bool { return p.inputsRenewed(req) }
+		return observation, err
 	}
 	var result dedicatedBaseResult
 	if graph.ActiveGenerationID == 0 {

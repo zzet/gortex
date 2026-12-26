@@ -242,12 +242,75 @@ func (b *reparsePendingEnrichmentBatch) recordResolveStats(stats *resolver.Resol
 	if stats == nil || b == nil {
 		return
 	}
+	b.recordParentRebinds(stats)
 	if len(stats.DroppedFiles) != 0 || stats.WriteRefused {
 		b.resolution.retryResolveFiles = append(b.resolution.retryResolveFiles, stats.DroppedFiles...)
 		if b.resolution.catchupErr == nil {
 			b.resolution.catchupErr = fmt.Errorf("%w: binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
 		}
 	}
+}
+
+// Parent bindings can change in unchanged files, after extraction built its
+// hierarchy frontier. Carry the successfully applied resolver observations to
+// the same mutation's derived pass rather than widening every save.
+func (b *reparsePendingEnrichmentBatch) recordParentRebinds(stats *resolver.ResolveStats) {
+	if b == nil || stats == nil || len(stats.ReboundParentTypes) == 0 {
+		return
+	}
+	b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.ReboundParentTypes...)
+	b.reboundCSharpParent = b.reboundCSharpParent || stats.ReboundCSharpParent
+}
+
+// A refused pass may never reach the outgoing parent-target comparison (even
+// its first write can be refused). The next resolver sees the replacement
+// rows, not the original bindings. Keep the indeterminate children in the
+// same hierarchy frontier so the saved retry plan re-infers their rows.
+// Only snapshots belonging to the refused pass are affected.
+func (b *reparsePendingEnrichmentBatch) retainUncertainParentBindings(files []string, stats *resolver.ResolveStats) {
+	if stats == nil || (!stats.WriteRefused && len(stats.DroppedFiles) == 0) {
+		return
+	}
+	b.retainParentBindingsForInference(files, false)
+}
+
+// Whole-repository fallback does not use the scoped parent comparator. In
+// that exceptional case every recorded child in this batch is indeterminate;
+// a refused scoped pass retains only the attempted files.
+func (b *reparsePendingEnrichmentBatch) retainParentBindingsForInference(files []string, wholeRepo bool) {
+	if b == nil || len(b.priorParentBindings) == 0 {
+		return
+	}
+	paths := make(map[string]bool, len(files))
+	for _, file := range files {
+		paths[file] = true
+	}
+	var children []string
+	for id, prior := range b.priorParentBindings {
+		if wholeRepo || paths[prior.File] {
+			children = append(children, id)
+			if prior.CanonicalID != "" && prior.CanonicalID != id {
+				children = append(children, prior.CanonicalID)
+			}
+			b.reboundCSharpParent = b.reboundCSharpParent || prior.CSharp
+		}
+	}
+	if len(children) > 0 {
+		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, children...)
+	}
+}
+
+func (b *reparsePendingEnrichmentBatch) includeParentRebinds(plan *DerivedInvalidationPlan) {
+	if b == nil || plan == nil || len(b.reboundParentTypes) == 0 {
+		return
+	}
+	plan.TypeIDs = appendUniqueSorted(plan.TypeIDs, b.reboundParentTypes...)
+	plan.Flags |= DerivedInvalidatesDeclarations
+	plan.CSharpHierarchyChanged = plan.CSharpHierarchyChanged || b.reboundCSharpParent
+	// Prior hierarchy rows are republished for the whole plan or not at all.
+	// Rebound children and indeterminate parents after a refusal or fallback need
+	// inference, so do not reuse those rows.
+	plan.HierarchyUnchanged = nil
 }
 
 func (b *reparsePendingEnrichmentBatch) resolutionWriteRefused() bool {
@@ -283,7 +346,16 @@ type reparsePendingEnrichmentBatch struct {
 	// npmConsumerFiles are unchanged importers parked by this mutation.
 	npmConsumerFiles []string
 	bindingCallers   []string
-	resolution       resolutionCompletion
+	// exportsChanged records that a module of this mutation exports something
+	// else than before, so its callers' names can bind elsewhere now.
+	exportsChanged bool
+	// methodOwners are the types of other files this mutation gave a method to
+	// or took one from: what they implement is to be inferred again.
+	methodOwners        []string
+	reboundParentTypes  []string
+	reboundCSharpParent bool
+	priorParentBindings map[string]resolver.PriorParentBinding
+	resolution          resolutionCompletion
 	// resolutionFenced records that this mutation already cleared the stored
 	// alias digest (resolution_inputs.go ensureResolutionFenced), so later
 	// binding writers of the same mutation need not fence again.

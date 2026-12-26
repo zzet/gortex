@@ -20,8 +20,13 @@ import (
 // lazily on first use and reused across calls; it is rebuilt only when
 // a full or incremental index has advanced the repo generation, so a
 // burst of searches between reindexes all hit a warm index.
-func (idx *Indexer) GrepText(query string, limit int) []trigram.Match {
-	if query == "" {
+//
+// A streaming search stops when ctx is done and returns the matches found so
+// far, and a search that starts after that reads nothing. A caller that must
+// tell such a result from a complete one checks ctx.Err() afterwards. The
+// other Grep functions follow the same rule.
+func (idx *Indexer) GrepText(ctx context.Context, query string, limit int) []trigram.Match {
+	if query == "" || ctx.Err() != nil {
 		return nil
 	}
 	if s := idx.warmTrigramSearcher(); s != nil {
@@ -31,7 +36,7 @@ func (idx *Indexer) GrepText(query string, limit int) []trigram.Match {
 	// file list instead: same recall, no index state. This is what keeps
 	// one unscoped fan-out from building an index for every tracked repo
 	// only for the budget to evict all but a few.
-	matches, _ := idx.GrepTextBounded(context.Background(), query, limit, 0)
+	matches, _ := idx.GrepTextBounded(ctx, query, limit, 0)
 	return matches
 }
 
@@ -40,18 +45,18 @@ func (idx *Indexer) GrepText(query string, limit int) []trigram.Match {
 // the limit cut — a scoped sweep must surface scoped matches even when
 // out-of-scope files own the head of the global ordering (issue #827).
 // Empty prefixes mean unscoped (identical to GrepText).
-func (idx *Indexer) GrepTextPaths(query string, prefixes []string, limit int) []trigram.Match {
+func (idx *Indexer) GrepTextPaths(ctx context.Context, query string, prefixes []string, limit int) []trigram.Match {
 	if query == "" {
 		return nil
 	}
 	if len(prefixes) == 0 {
-		return idx.GrepText(query, limit)
+		return idx.GrepText(ctx, query, limit)
 	}
 	// Apply the scope before doing any search work. Warming a repository's
 	// trigram cache reads every known file and can synchronously evict another
 	// repository's cache; neither belongs on a path-scoped request. Streaming
 	// the selected known paths also sees edits without refreshing that cache.
-	matches, _ := trigram.GrepPathsBounded(context.Background(), idx.rootPath,
+	matches, _ := trigram.GrepPathsBounded(ctx, idx.rootPath,
 		filterKnownPathsByPrefix(idx.knownFilePaths(), prefixes), query, limit, 0)
 	return matches
 }
@@ -326,8 +331,8 @@ func (idx *Indexer) releaseTrigramSearcherLease(lease uint64) {
 //
 // A pattern that does not compile returns an error so the caller can
 // surface it; an empty pattern returns no matches and no error.
-func (idx *Indexer) GrepRegexp(pattern, pathPrefix string, limit int) ([]trigram.Match, error) {
-	if pattern == "" {
+func (idx *Indexer) GrepRegexp(ctx context.Context, pattern, pathPrefix string, limit int) ([]trigram.Match, error) {
+	if pattern == "" || ctx.Err() != nil {
 		return nil, nil
 	}
 	re, err := regexp.Compile(pattern)
@@ -342,7 +347,7 @@ func (idx *Indexer) GrepRegexp(pattern, pathPrefix string, limit int) ([]trigram
 	// earned. Without a trigram pre-filter every known file is scanned,
 	// which is what the literal-free branch of the warm path does anyway.
 	matches, _ := trigram.GrepRegexpPathsBounded(
-		context.Background(), idx.rootPath, idx.knownFilePaths(), re, pathPrefix, limit, 0,
+		ctx, idx.rootPath, idx.knownFilePaths(), re, pathPrefix, limit, 0,
 	)
 	return matches, nil
 }
@@ -353,8 +358,8 @@ func (idx *Indexer) GrepRegexp(pattern, pathPrefix string, limit int) ([]trigram
 // with `path` surfaces scoped matches even when out-of-scope files own
 // the head of the global ordering (issue #827 for regexp queries,
 // #845). Empty prefixes mean unscoped.
-func (idx *Indexer) GrepRegexpPaths(pattern string, prefixes []string, limit int) ([]trigram.Match, error) {
-	if pattern == "" {
+func (idx *Indexer) GrepRegexpPaths(ctx context.Context, pattern string, prefixes []string, limit int) ([]trigram.Match, error) {
+	if pattern == "" || ctx.Err() != nil {
 		return nil, nil
 	}
 	re, err := regexp.Compile(pattern)
@@ -370,7 +375,7 @@ func (idx *Indexer) GrepRegexpPaths(pattern string, prefixes []string, limit int
 	// pre-truncation semantics as the warm one.
 	filtered := filterKnownPathsByPrefix(idx.knownFilePaths(), prefixes)
 	matches, _ := trigram.GrepRegexpPathsBounded(
-		context.Background(), idx.rootPath, filtered, re, "", limit, 0,
+		ctx, idx.rootPath, filtered, re, "", limit, 0,
 	)
 	return matches, nil
 }

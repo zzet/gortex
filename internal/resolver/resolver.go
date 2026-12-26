@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/pprof"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -196,6 +197,21 @@ type ResolveStats struct {
 	// bound to a declaration other than the one they held before the edit.
 	// Their files are not in the edit's own frontier.
 	ReboundFiles map[string]struct{} `json:"-"`
+	// ReboundParentTypes names child types whose declared parent targets
+	// changed: incoming rebinds excluding restub round trips, and changes
+	// compared with a re-parsed file's pre-eviction parent surface.
+	ReboundParentTypes  []string `json:"-"`
+	ReboundCSharpParent bool     `json:"-"`
+	boundParentTargets  map[string]map[ParentTarget]struct{}
+	// boundFiles names the files of every waiting reference that a pass over
+	// files or over names bound, except to something in the files the pass
+	// resolves (ownFiles). Beside ReboundFiles these are the references that came
+	// back to the target they held before the edit, and those bound to a file or
+	// to a name outside the graph: their edges were written too. boundKnown says
+	// that no file is missing. BoundFiles reports both.
+	boundFiles map[string]struct{}
+	ownFiles   map[string]struct{}
+	boundKnown bool
 	// LSP* exposes the deferred whole-pass circuit-breaker outcome. These are
 	// diagnostic counters: skipped edges keep the heuristic result produced by
 	// the normal resolve cascade and remain eligible for a later full pass.
@@ -385,8 +401,11 @@ type Resolver struct {
 	logger                      *zap.Logger
 	dirIndex                    map[string][]graph.FileNodeIdentity
 	lastDirIndex                map[string][]graph.FileNodeIdentity
-	neluaByBase                 map[string][]graph.FileNodeIdentity
-	buildPendingDirIndex        func()
+	// pythonInitMemo memoizes Python package __init__ lookups for re-export
+	// following; it is replaced whenever dirIndex is built, grown or cleared.
+	pythonInitMemo       *sync.Map
+	neluaByBase          map[string][]graph.FileNodeIdentity
+	buildPendingDirIndex func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
 	// the parallel compute loop has committed — BEFORE the deferred LSP
 	// batch and the serial refinement tail (guard, attribution, dispatch
@@ -599,13 +618,17 @@ type Resolver struct {
 	nodesByExternLanguageName map[string]map[string][]*graph.Node
 	// namesMiss keeps, for the rest of a page, the answers namesInScopeMiss
 	// read for names the warm-up did not: written by the parallel resolve
-	// workers, so namesMissMu guards it. Cleared with the page caches.
+	// workers, so namesMissMu guards it. Cleared with the page caches, and
+	// before an edit can interleave.
 	namesMiss   map[resolverNameLookupScope]map[string][]*graph.Node
 	namesMissMu sync.RWMutex
 	// namesMissFailLogged is set once namesInScopeMiss has logged a failed
 	// lookup at Warn in this pass; the pass's later failures log at Debug, so
 	// a failing store does not log one Warn line per edge.
 	namesMissFailLogged atomic.Bool
+
+	// Shared by parallel resolution workers and the subsequent guard jobs.
+	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
 
 	// Page-local JS/TS binding and file evidence. Adjacency is prefetched
 	// for callers and loaded on demand for barrels outside that frontier.
@@ -679,8 +702,9 @@ type Resolver struct {
 	// and incomingCarried the stub keys whose declarations that mutation left
 	// unchanged (see incoming_declaration_scope.go). Both are set and cleared
 	// around one incremental file resolve; nil on every other pass.
-	priorDeclarations map[string]DeclarationSurface
-	incomingCarried   *incomingCarry
+	priorDeclarations   map[string]DeclarationSurface
+	priorParentBindings map[string]PriorParentBinding
+	incomingCarried     *incomingCarry
 	// evidenceScopingOff is the configuration turning evidence scoping off
 	// (SetEvidenceScoping(false)); the zero value is on. EvidenceScopeEnv
 	// overrides it.
@@ -692,6 +716,7 @@ type Resolver struct {
 	// never falls back to GetFileNodes/file adjacency once per pass per file.
 	incrementalNodesByFile        map[string][]*graph.Node
 	incrementalOutByNode          map[string][]*graph.Edge
+	incrementalDetached           map[string][]*graph.Edge // by recording file
 	incrementalAttributionReindex []graph.EdgeReindex
 	// incrementalSiblingPaths are the frontier's same-package files whose
 	// nodes are not loaded yet: the first attribution read of any of them
@@ -746,6 +771,8 @@ type Resolver struct {
 	// mu; retries run synchronously in the next compatible ResolveAll.
 	lspDeferredRetry     map[deferredLSPWorkKey]deferredLSPEdge
 	lspDeferredSpool     *deferredLSPSpool
+	lspSpoolOpen         atomic.Bool // whether there is a spool, for Close without mu
+	singlePass           bool        // see SetSinglePass
 	lspDeferredCursor    deferredLSPWorkKey
 	lspDeferredCursorSet bool
 
@@ -897,10 +924,7 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	// Deferred entries hold edge pointers from the previous store. Carrying
 	// them across a graph swap could reindex an unrelated/stale row.
 	r.lspDeferredRetry = nil
-	if r.lspDeferredSpool != nil {
-		r.lspDeferredSpool.close()
-		r.lspDeferredSpool = nil
-	}
+	r.closeLSPSpoolLocked()
 	r.lspDeferredCursor = deferredLSPWorkKey{}
 	r.lspDeferredCursorSet = false
 	r.placeholderSrcIdx = placeholderSourceIndex{}
@@ -908,6 +932,7 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	r.pendingTailRetryAll = false
 	r.pendingTailRetryScopes = nil
 	r.pendingAttribFiles = nil
+	r.goImportsByFile.Clear()
 	r.clearImportEvidence()
 	if oldMu != nil {
 		oldMu.Unlock()
@@ -1872,6 +1897,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	defer r.finishLSPSpoolLocked()
 	retryOpts := RetryTakeOpts{
 		Repos:       r.scope,
 		AllRepos:    len(r.scope) == 0,
@@ -1885,6 +1911,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	})
 	defer bridge.finish()
 	r.refreshGoModules()
+	defer r.refreshDeferredGoSources()
 	if err := ctx.Err(); err != nil {
 		return &ResolveStats{}, err
 	}
@@ -1927,7 +1954,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	// Push the scoped pass's row filters into the store: ScopeFilter drops
 	// rows edgeInResolveScope provably never reconsiders, and SkipTerminal
 	// additionally drops durably-stamped edges the pass would skip. Both are
-	// tested on the generated from_repo / to_repo_unresolved columns (SQL
+	// tested on the generated repo / unresolved_repo columns (SQL
 	// mirrors of the Go prefix helpers, parity-asserted), with NULL shapes
 	// failing open. The Go-side filters below still run and stay the
 	// semantic authority — they cover legacy pagers, the shapes only Go can
@@ -2114,6 +2141,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			r.logger.Error("resolver: create deferred LSP spool", zap.Error(err))
 			return &ResolveStats{PendingBefore: pendingBefore, PendingAfter: pendingAfter}, err
 		}
+		r.lspSpoolOpen.Store(true)
 		if len(r.lspDeferredRetry) > 0 {
 			carried := make([]deferredLSPEdge, 0, len(r.lspDeferredRetry))
 			for _, deferred := range r.lspDeferredRetry {
@@ -2390,6 +2418,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 				perWorkerJobs[i] = kept
 			}
 			if len(reindexBatch) > 0 {
+				namedCallsFirst(reindexBatch)
 				storeStart := time.Now()
 				applied := total.applyReindexesWithWindow(r.graph, reindexBatch, r.passReindexMaxWait)
 				applyStoreElapsed += time.Since(storeStart)
@@ -2484,6 +2513,11 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			if r.validateLiveness && (hi < len(pending) || !streamDone) {
 				r.bulkMode = false
 				r.passLSPHelper = nil
+				// An edit that runs now must not see the names this pass has
+				// kept from before it, nor the pass use them afterwards.
+				hotCache := r.hotCache
+				r.hotCache = nil
+				r.clearNamesMiss()
 				bridge.releaseForYield()
 				yielded = true
 				yieldHook := r.chunkYieldHook
@@ -2493,6 +2527,9 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 				}
 				runtime.Gosched()
 				r.mu.Lock()
+				// Back for a pass that ends here too; refreshAfterInterleave
+				// empties it if anything has changed.
+				r.hotCache = hotCache
 				if err := ctx.Err(); err != nil {
 					return resolveError(err)
 				}
@@ -2888,8 +2925,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			}
 		}
 		if r.lspDeferredSpool.count() == 0 {
-			r.lspDeferredSpool.close()
-			r.lspDeferredSpool = nil
+			r.closeLSPSpoolLocked()
 		}
 	}
 	lspElapsed := time.Since(lspStart)
@@ -3069,7 +3105,8 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 		// That bounds what this pass pays while holding ResolveMutex; it does
 		// not make it zero. A stale store costs this boundary the refresh's
 		// pass budget, plus the one index already in flight, plus one bounded
-		// sqlite_schema reload at the end of a completed pass, and the
+		// sqlite_schema reload at the end of a completed pass, for each family
+		// of indexes that is due, and the
 		// remaining indexes ride a resume cursor to the next boundary rather
 		// than being re-started from the head there. Outside that bound, and
 		// still under ResolveMutex: two health probes, the present-index list
@@ -3416,6 +3453,7 @@ func (r *Resolver) buildDirIndexes() {
 	r.neluaByBase = nil
 	r.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
+	r.pythonInitMemo = &sync.Map{}
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 		dir := filePathDir(file.FilePath)
 		r.indexNeluaModule(file)
@@ -3437,6 +3475,7 @@ func (r *Resolver) buildDirIndexes() {
 func (r *Resolver) clearDirIndexes() {
 	r.dirIndex = nil
 	r.lastDirIndex = nil
+	r.pythonInitMemo = nil
 	r.neluaByBase = nil
 	r.buildPendingDirIndex = nil
 	r.receiverTypeIdxByDir = nil
@@ -3491,6 +3530,7 @@ func (r *Resolver) warmLookupCacheWithSources(ctx context.Context, pending []*gr
 				qualNameSet[qn] = struct{}{}
 			}
 		}
+		addPythonStemFiles(idSet, e)
 	}
 	ids := make([]string, 0, len(idSet))
 	for id := range idSet {
@@ -3712,13 +3752,17 @@ func (r *Resolver) clearLookupCache() {
 	r.nodesByRepoLanguageName = nil
 	r.nodesByRepoName = nil
 	r.nodesByExternLanguageName = nil
-	r.namesMissMu.Lock()
-	r.namesMiss = nil
-	r.namesMissMu.Unlock()
+	r.clearNamesMiss()
 	r.clearImportEvidence()
 	r.csharpNSMu.Lock()
 	r.csharpNSByFile = nil
 	r.csharpNSMu.Unlock()
+}
+
+func (r *Resolver) clearNamesMiss() {
+	r.namesMissMu.Lock()
+	r.namesMiss = nil
+	r.namesMissMu.Unlock()
 }
 
 // clearCSharpVisibilityCaches drops the pass-lifetime C# caches — the
@@ -3894,6 +3938,7 @@ func (r *Resolver) buildPassIndexes() (clear func()) {
 }
 
 func (r *Resolver) clearPassIndexes() {
+	r.goImportsByFile.Clear()
 	r.passLSPHelper = nil
 	r.clearGoPackageOwnership()
 	r.clearImportEvidence()
@@ -4019,8 +4064,13 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 			r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
 			return stats
 		}
-		r.attributeFrontierGoBuiltins(frontier)
-		r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+		r.rebindFrontierGoReceivers(frontier)
+		if !stats.WriteRefused {
+			r.attributeFrontierGoBuiltins(frontier)
+		}
+		if !stats.WriteRefused {
+			r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+		}
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked([]string{filePath})
 			return stats
@@ -4055,14 +4105,16 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	defer r.clearLookupCache()
 
 	forwardStarted := time.Now()
-	r.resolveFileEdgesLocked(filePath, stats)
+	r.resolveFileEdgesLocked(filePath, stats, frontier.detached...)
 	forwardDuration := time.Since(forwardStarted)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked([]string{filePath})
 		return stats
 	}
 	attributionStarted := time.Now()
+	r.incrementalDetached = map[string][]*graph.Edge{filePath: frontier.detached}
 	r.runFileAttributionPassesForFileLocked(filePath)
+	r.incrementalDetached = nil
 	attributionDuration := time.Since(attributionStarted)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked([]string{filePath})
@@ -4112,9 +4164,10 @@ type incrementalFileFrontier struct {
 	nodesByFile map[string][]*graph.Node
 	outByNode   map[string][]*graph.Edge
 	// detached are the unresolved edges recorded in the frontier files whose
-	// source is not a node: dataflow edges keyed from a call's placeholder or
-	// from the stub it was moved to. They are the files' own outgoing
-	// references like any node's out-edge, but no by-node read reaches them.
+	// source is not a node of theirs: dataflow edges keyed from a call's
+	// placeholder, from the stub it was moved to, or from a symbol of another
+	// file. They are the files' own outgoing references like any node's
+	// out-edge, but no by-node read reaches them.
 	detached []*graph.Edge
 	stubKeys []string
 	pending  []*graph.Edge
@@ -4439,6 +4492,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 	bridge := r.beginRetryBridgeLocked(retryOpts, func() bool { return stats.WriteRefused || drainRefused })
 	defer bridge.finish()
 	defer r.trackPassWriteRefused(&stats.WriteRefused)()
+	stats.boundKnown = r.nothingLeftBehindLocked()
 	if observe != nil {
 		observe(mutexStarted, mutexAcquired)
 	}
@@ -4461,6 +4515,20 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 
 	finish = r.startIncrementalPhase(logger, "pending_collect")
 	frontier = r.collectIncrementalFileFrontier(filePaths)
+	stats.ownFiles = make(map[string]struct{}, len(frontier.paths))
+	for _, path := range frontier.paths {
+		stats.ownFiles[path] = struct{}{}
+	}
+	// Compare after both legs: the incoming one may bind a still-pending
+	// outgoing parent. A refused outgoing write has no complete new surface.
+	outgoingComplete := false
+	if len(r.priorParentBindings) > 0 {
+		defer func() {
+			if outgoingComplete {
+				r.recordOutgoingParentBindings(frontier, stats)
+			}
+		}()
+	}
 	r.incomingCarried = frontier.carry
 	defer func() { r.incomingCarried = nil }()
 	pendingDuration = finish(
@@ -4497,6 +4565,7 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		}()
 	}
 	if len(frontier.pending) == 0 && len(carried) == 0 {
+		outgoingComplete = true
 		if r.hasPendingAttributionFilesLocked(frontier.paths) {
 			r.buildDirIndexes()
 			defer r.clearDirIndexes()
@@ -4519,8 +4588,13 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 			return stats
 		}
 		outcome = "no_pending"
-		r.attributeFrontierGoBuiltins(frontier)
-		r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+		r.rebindFrontierGoReceivers(frontier)
+		if !stats.WriteRefused {
+			r.attributeFrontierGoBuiltins(frontier)
+		}
+		if !stats.WriteRefused {
+			r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+		}
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked(frontier.paths)
 			outcome = "write_refused"
@@ -4571,9 +4645,10 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 		outcome = "write_refused"
 		return stats
 	}
+	outgoingComplete = true
 	beforeIncoming := *stats
 	finish = r.startIncrementalPhase(logger, "resolve_incoming")
-	r.resolveIncomingStubKeysLocked(frontier.incomingKeys(), stats)
+	r.resolveIncomingStubKeysLocked(frontier.incomingKeys(), stats, frontier.detached...)
 	incomingDuration = finish(
 		zap.Int("resolved", stats.Resolved-beforeIncoming.Resolved),
 		zap.Int("unresolved", stats.Unresolved-beforeIncoming.Unresolved),
@@ -4773,7 +4848,7 @@ func (r *Resolver) fileOutEdges(filePath string) []*graph.Edge {
 // binds them, without the attribution tail — batch callers run the
 // attribution passes once after the whole batch instead of once per
 // file. Caller holds r.mu and has built the per-pass indexes.
-func (r *Resolver) resolveFileEdgesLocked(filePath string, stats *ResolveStats) {
+func (r *Resolver) resolveFileEdgesLocked(filePath string, stats *ResolveStats, detached ...*graph.Edge) {
 	nodesByFile := r.graph.GetFileNodesByPaths([]string{filePath})
 	ids := make([]string, 0, len(nodesByFile[filePath]))
 	for _, node := range nodesByFile[filePath] {
@@ -4782,7 +4857,7 @@ func (r *Resolver) resolveFileEdgesLocked(filePath string, stats *ResolveStats) 
 		}
 	}
 	byNode := r.graph.GetOutEdgesByNodeIDs(ids)
-	r.resolvePreparedFileEdgesLocked([]string{filePath}, nodesByFile, byNode, stats)
+	r.resolvePreparedFileEdgesLocked([]string{filePath}, nodesByFile, byNode, stats, detached...)
 }
 
 // resolvePreparedFileEdgesLocked resolves a preloaded multi-file frontier and
@@ -4858,6 +4933,12 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 	}
 	legs.lap("resolve_edges")
 	r.applyIncrementalReindexesLocked(reindexBatch, jobs, stats)
+	// Binding a reference moved the stored dataflow edges that started at its
+	// placeholder. Move these copies too, or the attribution passes look for
+	// rows that are gone.
+	if !stats.WriteRefused {
+		RepointPlaceholderSourcesInBatch(detached, reindexBatch)
+	}
 }
 
 func (stats *ResolveStats) applyReindexesWithWindow(g graph.Store, batch []graph.EdgeReindex, maxWait time.Duration) bool {
@@ -4896,6 +4977,8 @@ func (r *Resolver) applyIncrementalReindexesLocked(
 ) {
 	legs := r.applyLegs
 	if len(reindexBatch) > 0 {
+		jobs = withoutSharedRows(r.graph, jobs)
+		namedCallsFirst(reindexBatch)
 		applied := stats.applyReindexesWithWindow(r.graph, reindexBatch, r.passReindexMaxWait)
 		legs.lap("reindex")
 		recordRefusedRebindFiles := func() {
@@ -4916,6 +4999,32 @@ func (r *Resolver) applyIncrementalReindexesLocked(
 			recordRefusedRebindFiles()
 			r.notePassWriteRefused()
 			return
+		}
+		for _, job := range jobs {
+			if len(r.priorParentBindings) == 0 {
+				if job.parentRebind {
+					stats.ReboundParentTypes = append(stats.ReboundParentTypes, job.edge.From)
+				}
+				continue
+			}
+			if job.edge == nil {
+				continue
+			}
+			prior, observed := r.priorParentBindings[job.edge.From]
+			_, own := stats.ownFiles[prior.File]
+			if observed && own && job.edge.FilePath == prior.File {
+				if target, ok := concreteParentTarget(job.edge); ok {
+					if stats.boundParentTargets == nil {
+						stats.boundParentTargets = make(map[string]map[ParentTarget]struct{})
+					}
+					if stats.boundParentTargets[job.edge.From] == nil {
+						stats.boundParentTargets[job.edge.From] = make(map[ParentTarget]struct{})
+					}
+					stats.boundParentTargets[job.edge.From][target] = struct{}{}
+				}
+			} else if job.parentRebind {
+				stats.ReboundParentTypes = append(stats.ReboundParentTypes, job.edge.From)
+			}
 		}
 		r.noteImportEdgeReindexes(reindexBatch)
 		// nil index: incremental batches are file-sized, direct probes
@@ -5095,7 +5204,12 @@ func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string) {
 	if r.writeRefused() {
 		return
 	}
-	r.mergeCSharpPartialTypesForFiles(map[string][]*graph.Node{filePath: r.incrementalFileNodes(filePath)})
+	nodesByFile := map[string][]*graph.Node{filePath: r.incrementalFileNodes(filePath)}
+	r.mergeCSharpPartialTypesForFiles(nodesByFile)
+	if r.writeRefused() {
+		return
+	}
+	r.attributeNonGoModuleImportsForFiles(nodesByFile)
 }
 
 // ResolveIncomingForFile is the reverse of ResolveFile: instead of
@@ -5162,6 +5276,7 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	bridge := r.beginRetryBridgeLocked(retryOpts, func() bool { return stats.WriteRefused || drainRefused })
 	defer bridge.finish()
 	defer r.trackPassWriteRefused(&stats.WriteRefused)()
+	stats.boundKnown = r.nothingLeftBehindLocked()
 	r.refreshGoModules()
 	var matchStub func(string) bool
 	if r.placeholderSrcIdx.hasDeferred() || r.hasPendingGuardReverts() {
@@ -5252,6 +5367,43 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	return stats
 }
 
+// nothingLeftBehindLocked reports that no earlier pass left a write behind. A
+// pass finishes those of its repository, whatever file they belong to.
+func (r *Resolver) nothingLeftBehindLocked() bool {
+	return !r.placeholderSrcIdx.hasDeferred() && !r.hasPendingGuardReverts()
+}
+
+// noteBound records the file of a waiting reference that the pass bound. One
+// bound to something in the pass's own files is found from there.
+func (stats *ResolveStats) noteBound(edge *graph.Edge) {
+	target, _, _ := strings.Cut(edge.To, "::")
+	if _, own := stats.ownFiles[target]; own || graph.IsUnresolvedTarget(edge.To) {
+		return
+	}
+	if edge.FilePath == "" {
+		stats.boundKnown = false
+		return
+	}
+	if stats.boundFiles == nil {
+		stats.boundFiles = make(map[string]struct{})
+	}
+	stats.boundFiles[edge.FilePath] = struct{}{}
+}
+
+// BoundFiles lists, sorted, the files of the waiting references that
+// ResolveFilesAndIncoming or ResolveIncomingForNames bound, except to something
+// in the files that the pass resolved. Every edge the pass gave another end, the
+// reference itself and the dataflow edges that hung at its placeholder, is then
+// sited in a listed file or in a resolved one, or ends at a node of a resolved
+// one. complete is false when that may not hold: a write was refused, the pass
+// finished the writes of an earlier one, or a reference has no file.
+func (stats *ResolveStats) BoundFiles() (files []string, complete bool) {
+	if stats == nil || !stats.boundKnown || stats.WriteRefused || len(stats.DroppedFiles) > 0 {
+		return nil, false
+	}
+	return slices.Sorted(maps.Keys(stats.boundFiles)), true
+}
+
 // resolveIncomingLocked is the core of the reverse pass. Caller holds
 // r.mu and has built the per-pass indexes. For each distinct
 // referenceable symbol name defined in filePath it looks up the pending
@@ -5285,8 +5437,9 @@ func (r *Resolver) resolveIncomingLocked(filePath string, stats *ResolveStats) {
 }
 
 // resolveIncomingStubKeysLocked binds a deduped unresolved-target frontier in
-// one incoming-edge read and one batched mutation. Caller holds r.mu.
-func (r *Resolver) resolveIncomingStubKeysLocked(stubKeys []string, stats *ResolveStats) {
+// one incoming-edge read and one batched mutation. detached are the copies of
+// dataflow edges the pass still reads after this leg. Caller holds r.mu.
+func (r *Resolver) resolveIncomingStubKeysLocked(stubKeys []string, stats *ResolveStats, detached ...*graph.Edge) {
 	if len(stubKeys) == 0 {
 		return
 	}
@@ -5302,13 +5455,13 @@ func (r *Resolver) resolveIncomingStubKeysLocked(stubKeys []string, stats *Resol
 		logIncomingAdmissionRefusal(r.logger, "resolve", len(stubKeys), fact, err)
 		return
 	}
-	r.resolveIncomingStubEdgesLocked(stubKeys, inByStub, stats)
+	r.resolveIncomingStubEdgesLocked(stubKeys, inByStub, stats, detached...)
 }
 
 // resolveIncomingStubEdgesLocked is resolveIncomingStubKeysLocked over a
 // caller-supplied incoming-edge batch, for callers that already materialized
 // the frontier (the names-pass probe). Caller holds r.mu.
-func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub map[string][]*graph.Edge, stats *ResolveStats) {
+func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub map[string][]*graph.Edge, stats *ResolveStats, detached ...*graph.Edge) {
 	if len(stubKeys) == 0 {
 		return
 	}
@@ -5352,6 +5505,7 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 			restored := graph.RestoreRestubProvenance(edge)
 			switch {
 			case changed:
+				stats.noteBound(edge)
 				roundTrip := stashed && prevTo != "" && prevTo == edge.To
 				// A binding to the module's file, or to a name outside the
 				// graph, says nothing about the declaration it waits for.
@@ -5379,6 +5533,7 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 					// never sees that placeholder (it resolves the
 					// extractor's own, often import-pinned, target).
 					restubRoundTrip: roundTrip,
+					parentRebind:    !roundTrip && concreteParentBinding(edge),
 				})
 			case restored:
 				// Persist an in-place provenance restore even when To is unchanged.
@@ -5395,6 +5550,11 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 	}
 	legs.lap("resolve_edges")
 	r.applyIncrementalReindexesLocked(reindexBatch, jobs, stats)
+	// The outgoing leg leaves a reference that was unresolved before the save
+	// to this one. Move the copies that start at its placeholder here too.
+	if !stats.WriteRefused {
+		RepointPlaceholderSourcesInBatch(detached, reindexBatch)
+	}
 }
 
 // reindexJob captures the resolved state for an edge whose target
@@ -5432,6 +5592,7 @@ type reindexJob struct {
 	// bound back to the target it held before the re-parse; the
 	// cross-package guard leaves it alone (guardCrossPackageCallEdges).
 	restubRoundTrip bool
+	parentRebind    bool
 }
 
 // restubPrevToKey is the edge Meta key graph.StashRestubProvenance records
@@ -5610,12 +5771,9 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		return oldTo, false
 	case strings.HasPrefix(target, "pyrel::"):
 		// Python relative-import placeholder
-		// (`unresolved::pyrel::<projectRootedStem>`). The graph-wide
-		// resolveRelativeImports pass lands these on the matching
-		// KindFile node once the whole index is built; the per-edge
-		// resolver can't see project-layout context. Leave untouched
-		// so the post-pass owns rewriting.
-		return oldTo, false
+		// (`unresolved::pyrel::<stem>`). It is settled here, hit or miss, so
+		// a save and a whole index agree.
+		r.resolvePythonRelativeImport(e, strings.TrimPrefix(target, "pyrel::"), stats)
 	case strings.HasPrefix(target, "import::"):
 		r.resolveImport(e, strings.TrimPrefix(target, "import::"), stats)
 	case strings.HasPrefix(target, "extern::"):
@@ -5751,7 +5909,8 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 //
 // Resolution order:
 //  1. For Go, match a tracked go.mod module and its package-relative directory.
-//  2. Fall back to <symbol> in a file whose dir matches the import path.
+//  2. Fall back to <symbol> in a file whose dir matches the import path; for
+//     Go, goImportFolder decides which folder that is.
 //  3. Otherwise, keep the package-qualified target so the UI can render
 //     "crosses web → encoding/json" instead of a bare em-dash. The
 //     prefix chosen encodes whether the path looks stdlib-like (no dot
@@ -5825,7 +5984,12 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 	if strings.HasSuffix(e.FilePath, ".go") {
 		modules = r.goModules
 	}
-	trackedImport := strings.HasSuffix(e.FilePath, ".go") && trackedGoImport(r.goModulePaths, importPath)
+	goCaller := strings.HasSuffix(e.FilePath, ".go")
+	trackedImport := goCaller && trackedGoImport(r.goModulePaths, importPath)
+	goFolder := ""
+	if goCaller {
+		goFolder = r.goImportFolder(candidates, callerRepo, importPath, goOwnership)
+	}
 	// A Go selector into a caller-local package must agree with resolveImport,
 	// which prefers the caller's own instance of a duplicated module. Keep the
 	// first eligible foreign candidate as a fallback instead of letting global
@@ -5841,6 +6005,9 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod && c.Kind != graph.KindType && c.Kind != graph.KindInterface {
 			continue
 		}
+		if strings.HasSuffix(e.FilePath, ".go") && goExternalTestPackage(c.FilePath, r.goPackageForNode(c)) {
+			continue // a Go import cannot target an external *_test package
+		}
 		if !goOwnership.retainNode(c) {
 			continue
 		}
@@ -5855,6 +6022,8 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 			// (`*/go`) resolved every tree-sitter binding's
 			// `Language` to whichever repo sorted first.
 			matches = dirMatchesImport(dir, importPath)
+		} else if goCaller {
+			matches = goFolder != "" && dir == goFolder && goPackageLevelKind(c.Kind)
 		} else {
 			matches = strings.HasSuffix(dir, "/"+lastPathComponent(importPath)) || dir == importPath || strings.HasSuffix(dir, importPath)
 		}
@@ -6317,17 +6486,19 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 }
 
 // stampLocalFunctionPick assigns provenance for a bare-name local pick. A
-// unique direct call is structurally grounded; an ambiguous pick is a known
-// name match; a unique non-call (for example a function value read) stays
-// unstamped so indeterminate evidence is not promoted by name uniqueness.
+// unique direct call is structurally grounded; a unique non-call (for example
+// a function value read) stays unstamped so indeterminate evidence is not
+// promoted by name uniqueness.
+//
+// A pick among several functions stays unstamped too. A C declaration and its
+// definition, overloads, files for different builds, and a package and its
+// external tests all repeat a name, so the link is open about which one is
+// meant, but it is no chance match that an answer may hide.
 func stampLocalFunctionPick(e *graph.Edge, count int) {
 	if e == nil || e.Origin != "" {
 		return
 	}
-	switch {
-	case count > 1:
-		e.Origin = graph.OriginTextMatched
-	case count == 1 && e.Kind == graph.EdgeCalls:
+	if count == 1 && e.Kind == graph.EdgeCalls {
 		e.Origin = graph.OriginASTResolved
 		e.Confidence = 0.9
 	}
@@ -6371,6 +6542,15 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 	callerRepo := r.callerRepoPrefix(e)
 	candidates := withoutReExportForwarders(r.cachedFindNodesByNameInRepoForEdge(funcName, callerRepo, e))
+	isGoCaller := strings.HasSuffix(e.FilePath, ".go")
+	var callerGoPkg string
+	if isGoCaller {
+		callerGoPkg = r.goPackageForEdge(e)
+	}
+	foreign := func(n *graph.Node) bool { return !r.bareGoNameMeans(e, funcName, callerGoPkg, n) }
+	if slices.ContainsFunc(candidates, foreign) {
+		candidates = slices.DeleteFunc(slices.Clone(candidates), foreign)
+	}
 	rustBare := e.Kind == graph.EdgeCalls && e.Meta["rust_bare_call"] == true
 	if rustBare {
 		// Rust associated items need a receiver or a qualified path.
@@ -6418,13 +6598,24 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 
+	own := r.cppOwnClassMethods(e, candidates)
+	if len(own) > 0 {
+		candidates = own
+	}
+
 	// Per-language scope-based static resolver. Consulted before the
 	// generic locality cascade so C file-static / C++ namespace +
 	// ADL / Java enclosing-class / PHP namespace + parent::/self::
 	// rules can land a precise binding when their evidence is strong.
 	// Returns nil when no language-specific rule applies; the cascade
 	// below then runs unchanged.
-	if pick := r.preferScopeCandidate(e, funcName, candidates); pick != nil {
+	pick := r.preferScopeCandidate(e, funcName, candidates)
+	if pick == nil && len(own) == 1 {
+		// The arguments need not match: a definition outside the class doesn't
+		// repeat the default ones.
+		pick = own[0]
+	}
+	if pick != nil {
 		e.To = pick.ID
 		e.Origin = graph.OriginASTResolved
 		e.Confidence = 0.92
@@ -6500,8 +6691,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		}
 	}
 	// Sibling Rust files are distinct modules. A named import also
-	// outranks a single unrelated function in a neighbouring file.
-	if rustBare && sameFileCount != 1 && (len(candidates) > 1 || r.rustImportedName(e.FilePath, funcName)) {
+	// outranks a single unrelated function in a neighbouring file. Several
+	// functions in the caller's own file, for example one per #[cfg], are an
+	// open pick like in any other language.
+	if rustBare && sameFileCount == 0 && (len(candidates) > 1 || r.rustImportedName(e.FilePath, funcName)) {
 		stats.Unresolved++
 		return
 	}
@@ -6510,10 +6703,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		// A unique direct call to the sole same-file definition is
 		// grammar-grounded and structurally unambiguous, so stamp
 		// ast_resolved to keep a fresh local call visible. Ambiguous picks
-		// become known suppressible name matches. A unique bare function
-		// value stays unstamped: the extractor saw a value read, not a
-		// direct call, so uniqueness alone must not promote it to confirmed
-		// or inferred provenance.
+		// stay unstamped, which keeps them visible as open. A unique bare
+		// function value stays unstamped: the extractor saw a value read,
+		// not a direct call, so uniqueness alone must not promote it to
+		// confirmed or inferred provenance.
 		stampLocalFunctionPick(e, sameFileCount)
 		stats.Resolved++
 		return
@@ -6538,12 +6731,11 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 
 	// Prefer same-package (same directory) match. A unique direct call to the
 	// sole same-package definition is structurally unambiguous and gets
-	// ast_resolved (same rationale as the same-file pick above). Multiple
-	// same-name same-package candidates become known suppressible
-	// text_matched picks. A unique bare function value stays unstamped, like
-	// the same-file value read. Method-name fan-out (x.Get()) never reaches
-	// here — it resolves in resolveMethodCall and stays text_matched,
-	// preserving that precision guard.
+	// ast_resolved (same rationale as the same-file pick above). A pick
+	// among several same-package candidates and a unique bare function value
+	// stay unstamped, as in the same file. Method-name fan-out (x.Get())
+	// never reaches here — it resolves in resolveMethodCall and stays
+	// text_matched, preserving that precision guard.
 	callerDir := r.dirFor(e.FilePath)
 	var samePkg *graph.Node
 	samePkgCount := 0
@@ -6552,7 +6744,8 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 			continue
 		}
 		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) &&
-			r.dirFor(c.FilePath) == callerDir {
+			r.dirFor(c.FilePath) == callerDir &&
+			(!isGoCaller || !goPackagesConflict(callerGoPkg, r.goPackageForNode(c))) {
 			if samePkg == nil {
 				samePkg = c
 			}
@@ -6572,8 +6765,8 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	// language server later confirms the real target, and the cross-package
 	// guard can revert it when unreachable. Same-file / same-directory picks
 	// above use stampLocalFunctionPick: unique calls are ast_resolved,
-	// ambiguous picks are text_matched, and unique bare function values
-	// remain unstamped indeterminate evidence.
+	// ambiguous picks and unique bare function values remain unstamped
+	// indeterminate evidence.
 	for _, c := range candidates {
 		if csharpMember && isCSharpExtension(c) {
 			continue
@@ -6638,6 +6831,190 @@ func withoutReExportForwarders(candidates []*graph.Node) []*graph.Node {
 		}
 	}
 	return out
+}
+
+// nodeGoPackage returns the declaring Go package clause recorded on n, or "".
+func nodeGoPackage(n *graph.Node) string {
+	if n == nil || n.Meta == nil {
+		return ""
+	}
+	pkg, _ := n.Meta[graph.MetaGoPackage].(string)
+	return pkg
+}
+
+func goExternalTestPackage(filePath, pkg string) bool {
+	return strings.HasSuffix(filePath, "_test.go") && strings.HasSuffix(pkg, "_test")
+}
+
+// goPackagesConflict reports whether two Go package clauses are both known and
+// belong to different packages (such as foo and foo_test in the same folder).
+func goPackagesConflict(callerPkg, targetPkg string) bool {
+	return callerPkg != "" && targetPkg != "" && callerPkg != targetPkg
+}
+
+func (r *Resolver) goPackageForNode(n *graph.Node) string {
+	if pkg := nodeGoPackage(n); pkg != "" {
+		return pkg
+	}
+	if n != nil && n.FilePath != "" && n.FilePath != n.ID {
+		return nodeGoPackage(r.cachedGetNode(n.FilePath))
+	}
+	return ""
+}
+
+func (r *Resolver) goPackageForEdge(e *graph.Edge) string {
+	if e == nil {
+		return ""
+	}
+	if pkg := nodeGoPackage(r.cachedGetNode(e.From)); pkg != "" {
+		return pkg
+	}
+	if e.FilePath != "" && e.FilePath != e.From {
+		return nodeGoPackage(r.cachedGetNode(e.FilePath))
+	}
+	return ""
+}
+
+// goImportPathMatchesDir reports whether a Go importPath declared in a file
+// belonging to callerRepo targets targetDir.
+func (r *Resolver) goImportPathMatchesDir(callerRepo, importPath, targetDir string) bool {
+	if importPath == "" || targetDir == "" {
+		return false
+	}
+	ownModule := r.goModules[callerRepo]
+	if ownModule != "" {
+		if importPath == ownModule || strings.HasPrefix(importPath, ownModule+"/") {
+			rel := strings.TrimPrefix(importPath, ownModule)
+			ownDir := callerRepo + rel
+			if callerRepo == "" {
+				ownDir = strings.TrimPrefix(rel, "/")
+			}
+			return ownDir == targetDir
+		}
+		return false
+	}
+	return dirMatchesImport(targetDir, importPath)
+}
+
+type goFileImports struct {
+	repo        string
+	paths, dirs map[string]bool // value is true for a dot import
+}
+
+// Read the file and its import nodes in one batch, never the functions,
+// types or variables the same file contains. Keep negative answers too.
+func (r *Resolver) readGoFileImports(file string) goFileImports {
+	edges := r.callerOutEdges(file)
+	ids := []string{file}
+	for _, e := range edges {
+		if e != nil && e.Kind == graph.EdgeContains && strings.HasPrefix(e.To, file+"::import::") {
+			ids = append(ids, e.To)
+		}
+	}
+	nodes := r.graph.GetNodesByIDs(ids)
+	imports := goFileImports{paths: map[string]bool{}, dirs: map[string]bool{}}
+	if n := nodes[file]; n != nil {
+		imports.repo = n.RepoPrefix
+	}
+	dotLines := map[int]bool{}
+	for _, e := range edges {
+		if e == nil || e.Kind != graph.EdgeContains {
+			continue
+		}
+		n := nodes[e.To]
+		if n == nil || n.Kind != graph.KindImport {
+			continue
+		}
+		dot := n.Meta["alias"] == "."
+		if dot {
+			dotLines[e.Line] = true
+		}
+		if path, _ := n.Meta["path"].(string); path != "" {
+			imports.paths[path] = imports.paths[path] || dot
+		}
+	}
+	for _, e := range edges {
+		if e != nil && e.Kind == graph.EdgeImports && !graph.IsUnresolvedTarget(e.To) {
+			dir := filePathDir(e.To)
+			imports.dirs[dir] = imports.dirs[dir] || dotLines[e.Line]
+		}
+	}
+	return imports
+}
+
+func (r *Resolver) goFileImportsDir(file, targetDir string, dotOnly bool) bool {
+	if file == "" || targetDir == "" {
+		return false
+	}
+	get, ok := r.goImportsByFile.Load(file)
+	if !ok {
+		get, _ = r.goImportsByFile.LoadOrStore(file, sync.OnceValue(func() goFileImports { return r.readGoFileImports(file) }))
+	}
+	imports := get.(func() goFileImports)()
+	if dot, ok := imports.dirs[targetDir]; ok && (!dotOnly || dot) {
+		return true
+	}
+	for path, dot := range imports.paths {
+		if (!dotOnly || dot) && r.goImportPathMatchesDir(imports.repo, path, targetDir) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Resolver) goFileDotImportsDir(filePath, targetDir string) bool {
+	return r.goFileImportsDir(filePath, targetDir, true)
+}
+
+func (r *Resolver) goFileExplicitlyImportsDir(filePath, targetDir string) bool {
+	return r.goFileImportsDir(filePath, targetDir, false)
+}
+
+// bareGoNameMeansInPackage reports whether e's target, if it is a bare name in a Go
+// file, can mean the function or method n. A method needs a receiver:
+// `append(ids, id)` is the builtin, whatever methods named append there are,
+// and `wait` passed to a call is the caller's own variable. A function of
+// another package (including a different Go package clause in the same folder,
+// such as foo vs foo_test) needs that package's name or a dot import, which
+// reaches exported ones. An external test package is never importable.
+// Cross-folder exported candidates stay for links a save parks (`pkg.Load()`
+// waits as `Load` while the file of Load is replaced), and the cross-package
+// guard checks them. It does not see data flow, whose links never wait:
+// bindDataflowCalleeEdge gives an argument the function its call reached.
+func bareGoNameMeansInPackage(
+	e *graph.Edge, name string, n *graph.Node,
+	callerPkg, targetPkg string,
+	dotImportsSameDir func(filePath, targetDir string) bool,
+) bool {
+	if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod || !strings.HasSuffix(e.FilePath, ".go") || !isGoIdentifier(name) {
+		return true
+	}
+	if n.Kind != graph.KindFunction {
+		return false
+	}
+	sameDir := filePathDir(n.FilePath) == filePathDir(e.FilePath)
+	conflict := goPackagesConflict(callerPkg, targetPkg)
+	if sameDir && !conflict {
+		return true
+	}
+	// An external *_test package cannot be imported by any other Go package.
+	if conflict && goExternalTestPackage(n.FilePath, targetPkg) {
+		return false
+	}
+	if !isExportedGoName(name) || !graph.IsResolvableRefEdge(e.Kind) {
+		return false
+	}
+	if sameDir {
+		return graph.HasRestubProvenance(e) || (dotImportsSameDir != nil && dotImportsSameDir(e.FilePath, filePathDir(n.FilePath)))
+	}
+	return true
+}
+
+func (r *Resolver) bareGoNameMeans(e *graph.Edge, name, callerGoPkg string, n *graph.Node) bool {
+	if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod || !strings.HasSuffix(e.FilePath, ".go") || !isGoIdentifier(name) {
+		return true
+	}
+	return bareGoNameMeansInPackage(e, name, n, callerGoPkg, r.goPackageForNode(n), r.goFileDotImportsDir)
 }
 
 // pickTopLevelValueCallee returns the variable/constant candidate a JS/TS
@@ -6730,9 +7107,14 @@ func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveS
 	}
 
 	// If no type found, try as function (e.g., bare function name passed as value).
+	isGoCaller := strings.HasSuffix(e.FilePath, ".go")
+	var callerGoPkg string
+	if isGoCaller {
+		callerGoPkg = r.goPackageForEdge(e)
+	}
 	for _, c := range candidates {
-		if c.Kind == graph.KindFunction || c.Kind == graph.KindMethod {
-			if r.dirFor(c.FilePath) == callerDir {
+		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) && r.bareGoNameMeans(e, name, callerGoPkg, c) {
+			if r.dirFor(c.FilePath) == callerDir && (!isGoCaller || !goPackagesConflict(callerGoPkg, r.goPackageForNode(c))) {
 				e.To = c.ID
 				stats.Resolved++
 				return
@@ -6740,7 +7122,7 @@ func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveS
 		}
 	}
 	for _, c := range candidates {
-		if c.Kind == graph.KindFunction || c.Kind == graph.KindMethod {
+		if (c.Kind == graph.KindFunction || c.Kind == graph.KindMethod) && r.bareGoNameMeans(e, name, callerGoPkg, c) {
 			e.To = c.ID
 			stats.Resolved++
 			return
@@ -6907,6 +7289,12 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 }
 
 func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *ResolveStats) {
+	if pythonBuiltinReceiverCall(e) {
+		if !r.applyBuiltinIfKnown(e, methodName, stats) {
+			stats.Unresolved++
+		}
+		return
+	}
 	if _, ok := rustStaticReceiverChain(e); ok {
 		// Rust scope resolution walks the typed chain. A name match here
 		// would preempt that pass and could credit the wrong method to a test.
@@ -6994,6 +7382,10 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 
 	callerDir := r.dirFor(e.FilePath)
 	receiverType := edgeReceiverType(e)
+	typeHasMethod := false
+	if constructed := r.goConstructedType(e); constructed != "" {
+		receiverType = constructed
+	}
 
 	// If we have a type hint, try exact type match first. These passes scan
 	// the UNFILTERED candidate set: a receiver typed as T binds to T's method
@@ -7011,16 +7403,50 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		// corroboration, which Rust re-exports and unsplit `use a::{b, c}`
 		// import groups routinely leave unresolved.
 		// Pass 1: same-directory + exact type match (highest confidence).
+		// When the extractor marked the receiver as the caller's own class
+		// (receiver_self: Python `self.helper()` / `cls.helper()`), the
+		// method in the caller's own file wins. Otherwise, for a Python
+		// caller, same-named classes in sibling modules are different
+		// classes: when two or more modules of the directory declare the
+		// method on that type name, the match is ambiguous and the call
+		// stays unresolved rather than binding to whichever came first. A
+		// stub and its implementation (state.pyi, state.py) are one module.
+		// The caller's own module
+		// counts as one of them here, because the type name may have been
+		// written qualified (`beta.State`) and stamped bare. Other languages
+		// keep the first match: Go and C-family types legitimately spread
+		// one type's methods across the files of a directory (build-tag
+		// variants, header and source), and Rust impl blocks may sit in
+		// sibling files.
+		ownClass, _ := e.Meta["receiver_self"].(bool)
+		var dirMatch *graph.Node
+		dirModules := map[string]bool{}
 		for _, c := range rawCandidates {
-			if c.Kind == graph.KindMethod &&
-				r.dirFor(c.FilePath) == callerDir &&
-				nodeReceiverType(c) == receiverType {
-				e.To = c.ID
-				e.Confidence = 0.95
-				e.Origin = graph.OriginASTResolved
-				stats.Resolved++
+			if c.Kind != graph.KindMethod ||
+				r.dirFor(c.FilePath) != callerDir ||
+				nodeReceiverType(c) != receiverType {
+				continue
+			}
+			if ownClass && c.FilePath == e.FilePath {
+				dirMatch = c
+				dirModules = map[string]bool{c.FilePath: true}
+				break
+			}
+			if dirMatch == nil {
+				dirMatch = c
+			}
+			dirModules[pythonModuleKey(c.FilePath)] = true
+		}
+		if dirMatch != nil {
+			if len(dirModules) > 1 && isPythonSourcePath(e.FilePath) {
+				stats.Unresolved++
 				return
 			}
+			e.To = dirMatch.ID
+			e.Confidence = 0.95
+			e.Origin = graph.OriginASTResolved
+			stats.Resolved++
+			return
 		}
 		// Pass 2: exact type match, any directory, over the UNFILTERED
 		// candidate set with a uniqueness guard (so a same-named type in
@@ -7028,6 +7454,7 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		var exact *graph.Node
 		for _, c := range rawCandidates {
 			if c.Kind == graph.KindMethod && nodeReceiverType(c) == receiverType {
+				typeHasMethod = true
 				if exact != nil && exact.ID != c.ID {
 					exact = nil
 					break
@@ -7094,6 +7521,19 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		r.hasInRepoType(phpBaseTypeName(receiverType), r.callerRepoPrefix(e)) {
 		if caller := r.cachedGetNode(e.From); phpTypedReceiverCaller(caller) {
 			stats.Unresolved++
+			return
+		}
+	}
+
+	// The receiver type is known but doesn't declare the method, so look for the
+	// nearest parent that does. Like the exact-type passes, this needs no import
+	// evidence: the caller's file rarely imports the parent.
+	if receiverType != "" && !typeHasMethod {
+		if inherited := r.inheritedMethod(e, receiverType, rawCandidates); inherited != nil {
+			e.To = inherited.ID
+			e.Confidence = 0.85
+			e.Origin = graph.OriginASTResolved
+			stats.Resolved++
 			return
 		}
 	}
@@ -7206,10 +7646,14 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		}
 	}
 
+	receiverIsInterface := methodCount > 1 && r.receiverIsInterface(e, receiverType)
+
 	// Without receiver evidence, more than one reachable method is ambiguous.
 	// Preserve the unresolved placeholder instead of inventing a caller for an
-	// arbitrary same-named method.
-	if receiverType == "" && methodCount > 1 {
+	// arbitrary same-named method. A receiver type is only evidence when it
+	// declares a method of this name or is an interface the candidates may
+	// implement. A library type is neither.
+	if methodCount > 1 && !typeHasMethod && !receiverIsInterface {
 		stats.Unresolved++
 		return
 	}
@@ -7220,7 +7664,7 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	// so downstream consumers don't treat the picked target as
 	// definitive. Done before the locality picks so it applies whether
 	// the chosen target lands in the same-dir or any-dir bucket.
-	if methodCount > 1 && r.receiverIsInterface(e, receiverType) {
+	if receiverIsInterface {
 		if e.Meta == nil {
 			e.Meta = map[string]any{}
 		}
@@ -8226,6 +8670,20 @@ func edgesByKinds(g graph.Store, kinds []graph.EdgeKind) iter.Seq[*graph.Edge] {
 	}
 }
 
+// nodesByKindsInLanguage reads one language's nodes without decoding the others when the backend can select by language.
+func nodesByKindsInLanguage(g graph.Store, language string, kinds ...graph.NodeKind) []*graph.Node {
+	if reader, ok := g.(graph.LanguageKindNodesReader); ok {
+		return reader.NodesByKindsInLanguage(language, kinds)
+	}
+	var out []*graph.Node
+	for _, n := range nodesByKindsOrAll(g, kinds...) {
+		if n != nil && n.Language == language {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 // nodesByKindsOrAll returns every node whose Kind is in the given
 // set, using the NodesByKindsScanner capability when the backend
 // implements it (a single kind-IN scan). Adapter stores fall back to the
@@ -8444,18 +8902,19 @@ func withoutSynthesizedExternalCalls(nodes []*graph.Node) []*graph.Node {
 }
 
 // detachedPendingAt reads the unresolved edges recorded at paths whose source
-// is not a node — a placeholder (`…unresolved::…`) or a stub — and that no
-// by-node read in outByNode already returned. A whole index resolves them in
-// the same pass as the call edges; a store that cannot serve rows by
-// recording file returns none (the in-memory graph).
+// is not a node — a placeholder (`…unresolved::…`) or a stub — and the dataflow
+// edges that start at a symbol of another file, when no by-node read in
+// outByNode already returned them. A whole index resolves them in the same
+// pass as the call edges; a store that cannot serve rows by recording file
+// returns none.
 func detachedPendingAt(g graph.Store, paths []string, outByNode map[string][]*graph.Edge) []*graph.Edge {
-	reader, ok := graph.RecordedEdgesOf(g)
-	if !ok || len(paths) == 0 {
+	if len(paths) == 0 {
 		return nil
 	}
+	recorded, _ := graph.EdgesRecordedAt(g, paths)
 	var out []*graph.Edge
-	for _, edge := range reader.RecordedEdgesAt(paths) {
-		if edge == nil || !graph.IsUnresolvedTarget(edge.To) || !graph.DetachedEdgeSource(edge.From) {
+	for _, edge := range recorded {
+		if edge == nil || !graph.IsUnresolvedTarget(edge.To) || (!graph.DetachedEdgeSource(edge.From) && !graph.IsDataflowKind(edge.Kind)) {
 			continue
 		}
 		if _, byNode := outByNode[edge.From]; byNode {
@@ -8474,15 +8933,18 @@ func detachedPendingAt(g graph.Store, paths []string, outByNode map[string][]*gr
 // `stdlib::…` stub while the call at the same site minted `repo::stdlib::…`,
 // so one symbol had two stub spellings, and which one a dataflow edge showed
 // depended on the order the whole index and the per-save path resolved the
-// site's edges in.
+// site's edges in. A save can move the source to a function of another module
+// first (`dep::…`, `ext::go:…`), which names no repository: the file does.
 func (r *Resolver) stubRepoPrefix(e *graph.Edge) string {
-	if repo := r.callerRepoPrefix(e); repo != "" {
+	if repo := r.callerRepoPrefix(e); repo != "" || e == nil {
 		return repo
 	}
-	if e == nil || r.cachedGetNode(e.From) != nil {
-		return ""
+	if r.cachedGetNode(e.From) == nil {
+		if repo := sourceSpellingRepoPrefix(e.From); repo != "" {
+			return repo
+		}
 	}
-	return sourceSpellingRepoPrefix(e.From)
+	return r.recordingRepo(e)
 }
 
 // sourceSpellingRepoPrefix is the repository prefix a non-node source id

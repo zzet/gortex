@@ -35,6 +35,10 @@ const (
 	// metaFnValueName carries the captured bare identifier on both the
 	// placeholder and the bound edge.
 	metaFnValueName = "fn_value_name"
+
+	// fnRefFormBare is the form of a bare name in a Go file: only a function
+	// can bind it, never a method.
+	fnRefFormBare = "bare"
 )
 
 // ResolveFnValueCallbacks binds each captured function-as-value placeholder to a
@@ -113,12 +117,12 @@ func resolveFnValueCallbacksWithPrior(g graph.Store, scope map[string]bool, prio
 			}
 		}
 	}
-	return resolveFnValueCandidates(g, candidates, prior)
+	return resolveFnValueCandidates(g, candidates, prior, newFnValueGoPackages(g, candidates))
 }
 
 // resolveFnValueCandidates gates the collected candidates and lands their
 // registrations, republishing from prior what the save cannot have moved.
-func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *FnValuePrior) int {
+func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *FnValuePrior, goPackages *fnValueGoPackages) int {
 	if len(candidates) == 0 {
 		return 0
 	}
@@ -126,7 +130,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 	var landed []*graph.Edge
 	if prior != nil {
 		changed := prior.changedNames(g)
-		reusable := prior.reusableRegistrations(g, candidates, changed)
+		reusable := prior.reusableRegistrations(g, candidates, changed, goPackages)
 		resolve := candidates[:0:0]
 		for i, edge := range candidates {
 			regs, ok := reusable[i]
@@ -166,6 +170,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 		recvHint, _ := edge.Meta["fn_ref_recv_hint"].(string)
 		ungated, _ := edge.Meta["fn_value_ungated"].(bool)
 		skipGate, _ := edge.Meta["skip_gate"].(bool)
+		form, _ := edge.Meta["fn_ref_form"].(string)
 		var targets []string
 		conf := 0.6
 		origin := graph.OriginASTInferred
@@ -183,7 +188,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 			if targets = resolveFnValueSelfMembersMemo(g, edge.From, name, nameMemo); len(targets) > 0 {
 				conf, origin = 0.85, graph.OriginASTResolved
 			} else {
-				targets = appendTarget(nil, sameFileTarget(edge.FilePath, name))
+				targets = appendTarget(nil, sameFileTarget(edge.FilePath, name, false))
 			}
 		case recvHint != "":
 			if targets = resolveMembersByTypeMemo(g, recvHint, name, nameMemo); len(targets) > 0 {
@@ -193,9 +198,13 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 				conf = 0.45
 			}
 		default:
-			targets = appendTarget(nil, sameFileTarget(edge.FilePath, name))
+			targets = appendTarget(nil, sameFileTarget(edge.FilePath, name, form == fnRefFormBare))
 			if len(targets) == 0 && ungated {
-				targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, name, nameMemo))
+				if isGoFnValue(edge) {
+					targets = appendTarget(nil, goPackages.resolve(edge, name, nameMemo))
+				} else {
+					targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, name, nameMemo))
+				}
 				conf = 0.45
 			}
 		}
@@ -216,7 +225,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 				MetaSynthesizedBy: SynthFnValueCallback,
 				MetaProvenance:    ProvenanceHeuristic,
 			}
-			if form, _ := edge.Meta["fn_ref_form"].(string); form != "" {
+			if form != "" {
 				meta["fn_ref_form"] = form
 			}
 			if len(targets) > 1 {
@@ -236,37 +245,73 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 		}
 	}
 
-	// One bounded AddBatch per chunk instead of an AddEdge per edge: on a
-	// disk-backed store the per-edge form is one ACID round-trip each.
+	// Bound the lookups and writes even on a whole-repository pass.
 	const fnValueAddBatchChunk = 4096
 	for start := 0; start < len(landed); start += fnValueAddBatchChunk {
 		end := start + fnValueAddBatchChunk
 		if end > len(landed) {
 			end = len(landed)
 		}
-		g.AddBatch(nil, landed[start:end])
+		landFnValueRegistrations(g, landed[start:end])
 	}
 	return len(landed)
 }
 
+// A promoted read may already occupy the registration's exact site. AddBatch
+// keeps the first payload on SQLite and the last in memory. Upgrade a name-only
+// match explicitly, leaving compiler-confirmed references alone in both stores.
+func landFnValueRegistrations(g graph.Store, batch []*graph.Edge) {
+	keys := make([]graph.EdgeIdentity, len(batch))
+	for i, edge := range batch {
+		keys[i] = graph.EdgeIdentityFor(edge)
+	}
+	existing := findFrameworkEdgesByIdentities(g, keys)
+	var updates []graph.EdgeReindex
+	fresh := batch[:0]
+	for i, edge := range batch {
+		old := existing[keys[i]]
+		if old == nil {
+			fresh = append(fresh, edge)
+			continue
+		}
+		if old.EffectiveOrigin() != graph.OriginTextMatched || old.Confidence >= edge.Confidence {
+			continue
+		}
+		for k, v := range old.Meta {
+			if _, set := edge.Meta[k]; !set {
+				edge.Meta[k] = v
+			}
+		}
+		edge.CrossRepo = old.CrossRepo
+		updates = append(updates, graph.EdgeReindex{Edge: edge, OldTo: old.To})
+	}
+	if len(updates) > 0 {
+		g.ReindexEdges(updates)
+	}
+	if len(fresh) > 0 {
+		g.AddBatch(nil, fresh)
+	}
+}
+
 type fnValueFileName struct {
-	file string
-	name string
+	file         string
+	name         string
+	functionOnly bool
 }
 
 // newFnValueSameFileTargetLookup indexes only the (file,name) pairs requested
 // by this pass through the existing metadata-free callable projection. A pair
 // with more than one callable falls back to the legacy GetFileNodes order, so
 // overloads and malformed duplicate declarations remain byte-identical.
-func newFnValueSameFileTargetLookup(g graph.Store, candidates []*graph.Edge) func(string, string) string {
+func newFnValueSameFileTargetLookup(g graph.Store, candidates []*graph.Edge) func(string, string, bool) string {
 	fileNodes := map[string][]*graph.Node{}
-	legacy := func(filePath, name string) string {
+	legacy := func(filePath, name string, functionOnly bool) string {
 		nodes, ok := fileNodes[filePath]
 		if !ok {
 			nodes = g.GetFileNodes(filePath)
 			fileNodes[filePath] = nodes
 		}
-		return resolveFnValueName(nodes, name)
+		return resolveFnValueName(nodes, name, functionOnly)
 	}
 
 	sequencer, ok := g.(graph.CallableBindingNodeSequencer)
@@ -284,37 +329,41 @@ func newFnValueSameFileTargetLookup(g graph.Store, candidates []*graph.Edge) fun
 			continue
 		}
 		name, _ := edge.Meta[metaFnValueName].(string)
-		wanted[fnValueFileName{file: edge.FilePath, name: name}] = struct{}{}
+		form, _ := edge.Meta["fn_ref_form"].(string)
+		wanted[fnValueFileName{edge.FilePath, name, form == fnRefFormBare}] = struct{}{}
 	}
 
 	targets := make(map[fnValueFileName]string, len(wanted))
 	ambiguous := make(map[fnValueFileName]struct{})
 	for node := range sequencer.CallableBindingNodesSeq(graph.KindFunction, graph.KindMethod) {
-		key := fnValueFileName{file: node.FilePath, name: node.Name}
-		if _, requested := wanted[key]; !requested {
-			continue
-		}
-		if prior, found := targets[key]; found && prior != node.ID {
-			ambiguous[key] = struct{}{}
-		} else if !found {
-			targets[key] = node.ID
+		for _, functionOnly := range [...]bool{false, true} {
+			key := fnValueFileName{node.FilePath, node.Name, functionOnly}
+			if _, requested := wanted[key]; !requested || functionOnly && node.Kind != graph.KindFunction {
+				continue
+			}
+			if prior, found := targets[key]; found && prior != node.ID {
+				ambiguous[key] = struct{}{}
+			} else if !found {
+				targets[key] = node.ID
+			}
 		}
 	}
-	return func(filePath, name string) string {
-		key := fnValueFileName{file: filePath, name: name}
+	return func(filePath, name string, functionOnly bool) string {
+		key := fnValueFileName{filePath, name, functionOnly}
 		if _, needsLegacyOrder := ambiguous[key]; needsLegacyOrder {
-			return legacy(filePath, name)
+			return legacy(filePath, name, functionOnly)
 		}
 		return targets[key]
 	}
 }
 
-// resolveFnValueName returns the ID of a function or method named name among
+// resolveFnValueName returns the ID of a function or method named name (with
+// functionOnly, of a function) among
 // fileNodes (the caller's already-fetched same-file node list), or "" when
 // none exists. Same-file scope is the conservative default; per-language
 // capture extends the gate with imported-symbol and C-family file-scope
 // rules on top of this skeleton.
-func resolveFnValueName(fileNodes []*graph.Node, name string) string {
+func resolveFnValueName(fileNodes []*graph.Node, name string, functionOnly bool) string {
 	if name == "" {
 		return ""
 	}
@@ -325,7 +374,7 @@ func resolveFnValueName(fileNodes []*graph.Node, name string) string {
 		if n.Name != name {
 			continue
 		}
-		if n.Kind == graph.KindFunction || n.Kind == graph.KindMethod {
+		if n.Kind == graph.KindFunction || n.Kind == graph.KindMethod && !functionOnly {
 			return n.ID
 		}
 	}
@@ -392,8 +441,20 @@ func findNodesByNameMemo(g graph.Store, name string, memo map[string][]*graph.No
 // definition's translation unit isn't indexed), and then under the same
 // unique-or-drop rule.
 func uniqueFnValueMatchMemo(g graph.Store, name string, exclude func(*graph.Node) bool, memo map[string][]*graph.Node) string {
-	def, proto := "", ""
-	for _, n := range findNodesByNameMemo(g, name, memo) {
+	only, overloaded := onlyDeclaration(findNodesByNameMemo(g, name, memo), exclude)
+	if only == nil || overloaded {
+		return ""
+	}
+	return only.ID
+}
+
+// onlyDeclaration returns the function or method that nodes declare, or nil if
+// they declare several. A definition wins over a prototype. Overloads are one
+// declaration: then the result is the first of them in the file, and overloaded
+// is true.
+func onlyDeclaration(nodes []*graph.Node, exclude func(*graph.Node) bool) (only *graph.Node, overloaded bool) {
+	severalPrototypes := false
+	for _, n := range nodes {
 		if n == nil {
 			continue
 		}
@@ -403,32 +464,38 @@ func uniqueFnValueMatchMemo(g graph.Store, name string, exclude func(*graph.Node
 		if exclude != nil && exclude(n) {
 			continue
 		}
-		if isPrototypeDecl(n) {
-			if proto != "" && proto != n.ID {
-				proto = ambiguousFnValue
-			} else {
-				proto = n.ID
+		prototype := isPrototypeDecl(n)
+		switch {
+		case only == nil || !prototype && isPrototypeDecl(only):
+			only, overloaded, severalPrototypes = n, false, false
+		case n.ID == only.ID || prototype && !isPrototypeDecl(only):
+			// Nothing new.
+		case overloadsOfOne(only, n):
+			overloaded = true
+			if n.StartLine < only.StartLine || n.StartLine == only.StartLine && n.ID < only.ID {
+				only = n
 			}
-			continue
+		case prototype:
+			severalPrototypes = true
+		default:
+			return nil, false // two real definitions — genuinely ambiguous
 		}
-		if def != "" && def != n.ID {
-			return "" // two real definitions — genuinely ambiguous
-		}
-		def = n.ID
 	}
-	if def != "" {
-		return def
+	if severalPrototypes {
+		return nil, false
 	}
-	if proto == ambiguousFnValue {
-		return ""
-	}
-	return proto
+	return only, overloaded
 }
 
-// ambiguousFnValue is a sentinel marking a name matched by more than one
-// prototype declaration; it can never collide with a real node ID because the
-// ID convention is "<file>::<name>".
-const ambiguousFnValue = "\x00ambiguous"
+// overloadsOfOne reports whether two declarations of one name are overloads:
+// two functions of one file, or two methods of one type in one file.
+func overloadsOfOne(a, b *graph.Node) bool {
+	if a.Kind != b.Kind || a.FilePath != b.FilePath {
+		return false
+	}
+	owner := nodeReceiverType(a)
+	return owner == nodeReceiverType(b) && (owner != "" || a.Kind == graph.KindFunction)
+}
 
 // isPrototypeDecl reports whether a node is a C-family forward declaration
 // (stamped Meta["prototype"] by the extractor) rather than a definition.

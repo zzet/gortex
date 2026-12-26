@@ -107,6 +107,19 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// Flatkey (https://docs.flatkey.ai/api-reference/overview) serves
+	// DeepSeek, GLM, Qwen, Kimi and Gemini models over the OpenAI Chat
+	// Completions API; model ids are bare (list: GET /v1/models, needs the
+	// key). The default model reasons by default, which can spend the whole
+	// 192-token expand budget before any JSON; "none" turns that off.
+	"flatkey": {
+		BaseURL:         "https://router.flatkey.ai/v1",
+		Model:           "deepseek-v4-1-flash-1214",
+		APIKeyEnv:       "FLATKEY_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
+	},
 	// Fluence Inference (https://inference.fluence.cloud) is an
 	// OpenAI-compatible API; model ids are "vendor/model" (list: GET
 	// /v1/models, no key needed). The default model does not reason, so the

@@ -7,7 +7,9 @@ import (
 )
 
 // Keep the native scenario's eventual selector tied to the existing real
-// migration matrix. Labels are roles; three roles may name fewer actual steps.
+// migration matrix. Labels are roles; three roles may name fewer actual steps. The
+// graph conversion to edgeTextsOnceSchemaVersion also does the work of the one
+// before it.
 func TestUpgradePhaseSelectionUsesActualPendingSteps(t *testing.T) {
 	const v = currentSchemaVersion
 	for _, tc := range []struct {
@@ -15,11 +17,15 @@ func TestUpgradePhaseSelectionUsesActualPendingSteps(t *testing.T) {
 		stored int
 		steps  []int
 	}{
-		{"five_pending", v - 5, []int{v - 4, v - 2, v}},
-		{"three_pending", v - 3, []int{v - 2, v - 1, v}},
-		{"two_pending", v - 2, []int{v - 1, v}},
-		{"one_pending", v - 1, []int{v}},
-		{"current", v, nil},
+		{"eight_pending", 45, []int{46, 50, edgeTextsOnceSchemaVersion}},
+		{"six_pending", 47, []int{48, 51, edgeTextsOnceSchemaVersion}},
+		{"five_pending", 48, []int{49, 51, edgeTextsOnceSchemaVersion}},
+		{"four_pending", 49, []int{50, 52, edgeTextsOnceSchemaVersion}},
+		{"three_pending", 50, []int{51, 52, edgeTextsOnceSchemaVersion}},
+		{"two_pending", 51, []int{52, edgeTextsOnceSchemaVersion}},
+		{"one_pending", 52, []int{edgeTextsOnceSchemaVersion}},
+		{"conversion_pending", generationRowsTogetherSchemaVersion, []int{edgeTextsOnceSchemaVersion}},
+		{"current", currentSchemaVersion, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			points := upgradeKillPoints(tc.stored)

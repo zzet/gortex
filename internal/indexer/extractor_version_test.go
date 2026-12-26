@@ -292,6 +292,18 @@ func TestStaleLangsDetection(t *testing.T) {
 			snapshotJSON(t, map[string]int{"julia": 2})); !reflect.DeepEqual(got, []string{"julia"}) {
 			t.Errorf("snapshot stored at the previous julia version = %v, want [julia]", got)
 		}
+		// The OCaml calls-edge fix (#2764) shipped `.ml`/`.mli` into the
+		// salt map in the same change, so a previous release's snapshot
+		// has no ocaml key at all — a store whose OCaml functions never
+		// got calls edges must restage without a content change.
+		if got := ExtractorVersionStaleLangs(
+			snapshotJSON(t, nil, "ocaml")); !reflect.DeepEqual(got, []string{"ocaml"}) {
+			t.Errorf("previous-release snapshot without ocaml = %v, want [ocaml]", got)
+		}
+		if got := ExtractorVersionStaleLangs(
+			snapshotJSON(t, map[string]int{"ocaml": 1})); !reflect.DeepEqual(got, []string{"ocaml"}) {
+			t.Errorf("snapshot stored at the unversioned ocaml baseline = %v, want [ocaml]", got)
+		}
 		if got := extractorVersionsSnapshot()[postExtractionPolicySnapshotKey]; got != postExtractionPolicyVersion {
 			t.Errorf("persisted policy epoch = %d, want %d", got, postExtractionPolicyVersion)
 		}
@@ -314,18 +326,18 @@ func TestStaleLangsDetection(t *testing.T) {
 			t.Errorf("snapshot stored before named export evidence = %v, want [javascript typescript]", got)
 		}
 		for path, want := range map[string]string{
-			"model.js":     policySalt + "|javascript@8",
-			"model.ts":     policySalt + "|typescript@15",
-			"model.tsx":    policySalt + "|typescript@15",
-			"model.mts":    policySalt + "|typescript@15",
-			"model.cts":    policySalt + "|typescript@15",
-			"App.vue":      policySalt + "|vue@4",
-			"App.svelte":   policySalt + "|svelte@3",
-			"App.astro":    policySalt + "|astro@3",
-			"model.py":     policySalt + "|python@7",
-			"model.pyi":    policySalt + "|python@7",
-			"Model.java":   policySalt + "|java@3",
-			"Client.kt":    policySalt + "|kotlin@3",
+			"model.js":     policySalt + "|javascript@11",
+			"model.ts":     policySalt + "|typescript@20",
+			"model.tsx":    policySalt + "|typescript@20",
+			"model.mts":    policySalt + "|typescript@20",
+			"model.cts":    policySalt + "|typescript@20",
+			"App.vue":      policySalt + "|vue@6",
+			"App.svelte":   policySalt + "|svelte@5",
+			"App.astro":    policySalt + "|astro@5",
+			"model.py":     policySalt + "|python@13",
+			"model.pyi":    policySalt + "|python@13",
+			"Model.java":   policySalt + "|java@5",
+			"Client.kt":    policySalt + "|kotlin@4",
 			"app.dart":     policySalt + "|dart@3",
 			"Client.swift": policySalt + "|swift@4",
 			"Client.scala": policySalt + "|scala@4",
@@ -343,12 +355,12 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 
 		for _, path := range []string{"src/Handler.cs", "Views/Page.razor", "Views/Page.cshtml"} {
-			want := policySalt + "|csharp@28"
+			want := policySalt + "|csharp@29"
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("C# extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@5"; got != want {
+		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@6"; got != want {
 			t.Errorf("PHP extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@"+strconv.Itoa(extractorVersions["rust"]); got != want {
@@ -357,11 +369,11 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
 			t.Errorf("VB.NET extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@5"; got != want {
+		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@8"; got != want {
 			t.Errorf("C++ extractor salt for .hxx = %q, want %q", got, want)
 		}
 		for _, path := range []string{"include/widget.H", "src/widget.C"} {
-			if got, want := merkleSaltFor(path), policySalt+"|cpp@5"; got != want {
+			if got, want := merkleSaltFor(path), policySalt+"|cpp@8"; got != want {
 				t.Errorf("uppercase C++ extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
@@ -371,7 +383,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		// A lowercase .h file's extractor is chosen from its content, so its
 		// salt carries every header language's bumped version: a C++ or
 		// Objective-C extractor bump must reach an unchanged header too.
-		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@5|objc@2"; got != want {
+		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@8|objc@2"; got != want {
 			t.Errorf("ambiguous lowercase header extractor salt = %q, want %q", got, want)
 		}
 		if got := merkleSaltFor("README.zzz"); got != "" {
@@ -383,6 +395,14 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("src/model.jl"), policySalt+"|julia@3"; got != want {
 			t.Errorf("Julia extractor salt = %q, want %q", got, want)
 		}
+		// The Merkle half of the OCaml bump: without `.ml`/`.mli` → ocaml
+		// the leaf salt stays empty and Merkle mode misses the calls-edge
+		// fix the same way the mtime path would.
+		for _, path := range []string{"src/lib.ml", "src/lib.mli"} {
+			if got, want := merkleSaltFor(path), policySalt+"|ocaml@2"; got != want {
+				t.Errorf("OCaml extractor salt for %s = %q, want %q", path, got, want)
+			}
+		}
 	})
 
 	t.Run("lang_for_file", func(t *testing.T) {
@@ -393,6 +413,11 @@ func TestStaleLangsDetection(t *testing.T) {
 			t.Errorf("ExtractorLangForFile(.hxx) = %q, want cpp", got)
 		}
 		for path, want := range map[string]string{"src/widget.C": "cpp", "include/widget.H": "cpp", "src/widget.c": "c", "include/widget.h": "c"} {
+			if got := ExtractorLangForFile(path); got != want {
+				t.Errorf("ExtractorLangForFile(%s) = %q, want %q", path, got, want)
+			}
+		}
+		for path, want := range map[string]string{"src/lib.ml": "ocaml", "src/lib.mli": "ocaml"} {
 			if got := ExtractorLangForFile(path); got != want {
 				t.Errorf("ExtractorLangForFile(%s) = %q, want %q", path, got, want)
 			}

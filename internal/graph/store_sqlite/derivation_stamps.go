@@ -480,7 +480,7 @@ func (c *DerivedCorrection) checkNodesExistTx(ctx context.Context, tx *sql.Tx, n
 }
 
 // deleteSourceEdgesTx removes the pass's edges of the sources through the
-// (view_gen, from_id, kind) index, in statements of at most 400 sources.
+// (view_gen, from_key, kind) index, in statements of at most 400 sources.
 func (c *DerivedCorrection) deleteSourceEdgesTx(ctx context.Context, tx *sql.Tx, sources map[string]struct{}) (int64, error) {
 	ids := make([]string, 0, len(sources))
 	for id := range sources {
@@ -498,8 +498,8 @@ func (c *DerivedCorrection) deleteSourceEdgesTx(ctx context.Context, tx *sql.Tx,
 			args = append(args, id)
 		}
 		args = append(args, c.kindList...)
-		res, err := countEdgeWrite(tx.ExecContext(ctx, `DELETE FROM edges WHERE view_gen = ? AND from_id IN (`+
-			strings.TrimSuffix(strings.Repeat("?,", end-start), ",")+`) AND kind IN (`+kindMarks+`)`, args...))
+		res, err := countEdgeWrite(tx.ExecContext(ctx, `DELETE FROM edges WHERE view_gen = ? AND from_key IN `+
+			symbolKeysSQL(end-start)+` AND kind IN (`+kindMarks+`)`, args...))
 		if err != nil {
 			return deleted, err
 		}
@@ -615,10 +615,10 @@ func (c *DerivedCorrection) sourceEdgeRowsTx(ctx context.Context, tx *sql.Tx, so
 			args = append(args, id)
 		}
 		args = append(args, c.kindList...)
-		rows, err := tx.QueryContext(ctx, `SELECT quote(from_id)||','||quote(to_id)||','||quote(kind)||','||quote(file_path)||','||quote(line)||','||
+		rows, err := tx.QueryContext(ctx, `SELECT quote(from_key)||','||quote(to_key)||','||quote(kind)||','||quote(file_key)||','||quote(line)||','||
   quote(confidence)||','||quote(confidence_label)||','||quote(origin)||','||quote(tier)||','||quote(cross_repo)||','||quote(meta)||','||
   quote(resolve_terminal)||','||quote(resolve_terminal_reason)||','||quote(semantic_source)
-  FROM edges WHERE view_gen = ? AND from_id IN (`+strings.TrimSuffix(strings.Repeat("?,", end-start), ",")+`) AND kind IN (`+kindMarks+`)`, args...)
+  FROM edges WHERE view_gen = ? AND from_key IN `+symbolKeysSQL(end-start)+` AND kind IN (`+kindMarks+`)`, args...)
 		if err != nil {
 			return nil, err
 		}

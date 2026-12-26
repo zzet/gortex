@@ -62,6 +62,7 @@ type batchFileBuffer struct {
 	existsBefore bool
 	existsAfter  bool
 	existenceSet bool
+	origin       *batchFileBuffer // first existing file a moved buffer's content came from
 }
 
 type batchTransactionFile struct {
@@ -75,6 +76,18 @@ type batchTransactionFile struct {
 	Backup            string      `json:"backup,omitempty"`
 	ReindexReceipt    string      `json:"reindex_receipt,omitempty"`
 	ReindexGeneration uint64      `json:"reindex_generation,omitempty"`
+}
+
+// batchParseGateFile is one file's overridden parse-gate verdict, in the
+// shape parseGateInfo gives edit_file.
+type batchParseGateFile struct {
+	Path         string `json:"path"`
+	Language     string `json:"language"`
+	OldErrors    int    `json:"old_errors"`
+	NewErrors    int    `json:"new_errors"`
+	Blocked      bool   `json:"blocked"`
+	BecameBinary bool   `json:"became_binary,omitempty"`
+	Overridden   bool   `json:"overridden"`
 }
 
 type batchTransactionReceipt struct {
@@ -100,6 +113,9 @@ type batchTransactionReceipt struct {
 	StartedAt          time.Time              `json:"started_at"`
 	CompletedAt        *time.Time             `json:"completed_at,omitempty"`
 	Recovered          bool                   `json:"recovered,omitempty"`
+	// ParseGate lists the files allow_parse_errors let through with new
+	// parse errors, as edit_file reports its override.
+	ParseGate []batchParseGateFile `json:"parse_gate,omitempty"`
 }
 
 type batchTransactionState struct {
@@ -133,6 +149,7 @@ func cloneBatchReceipt(receipt batchTransactionReceipt) batchTransactionReceipt 
 	clone := receipt
 	clone.Results = append([]batchEditResult(nil), receipt.Results...)
 	clone.Files = append([]batchTransactionFile(nil), receipt.Files...)
+	clone.ParseGate = append([]batchParseGateFile(nil), receipt.ParseGate...)
 	if receipt.Summary != nil {
 		clone.Summary = make(map[string]int, len(receipt.Summary))
 		for key, value := range receipt.Summary {
@@ -349,7 +366,11 @@ func (s *Server) planBatchTransaction(ctx context.Context, edits []batchEditItem
 					}
 				}
 				if plan.node == nil {
-					plan.err = "symbol not found: " + plan.edit.SymbolID + requestedIDNote(edit.SymbolID, plan.edit.SymbolID)
+					plan.err = "symbol not found: " + plan.edit.SymbolID + requestedIDNote(edit.SymbolID, plan.edit.SymbolID) + s.ownFolderSymbolNote(ctx, edit.SymbolID)
+					break
+				}
+				if err := s.folderSymbolRefusal(ctx, edit.SymbolID, plan.node.ID); err != nil {
+					plan.err = err.Error()
 					break
 				}
 				plan.edit.SymbolID = plan.node.ID
@@ -1076,6 +1097,10 @@ func applyBatchPlans(plans []plannedBatchEdit, buffers map[string]*batchFileBuff
 					destination.fileMode = buffer.fileMode
 					destination.content = append([]byte(nil), buffer.content...)
 					destination.existsAfter = true
+					destination.origin = buffer.origin
+					if destination.origin == nil && buffer.existsBefore {
+						destination.origin = buffer
+					}
 				}
 			}
 			if err == nil {
@@ -1226,7 +1251,18 @@ func (s *Server) runBatchTransaction(ctx context.Context, edits []batchEditItem,
 	if applyErr != nil {
 		return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", applyErr.Error()), nil
 	}
-	preparedProjections := s.prepareBatchProjections(ctx, buffers, orderedPaths)
+	allowParseErrors, _ := ctx.Value(batchAllowParseErrorsKey{}).(bool)
+	gateBatch := parseGateEnabled()
+	preparedProjections, verdicts := s.prepareBatchProjections(ctx, buffers, orderedPaths, gateBatch)
+	if gateBatch && allowParseErrors {
+		receipt.ParseGate = batchParseGateOverrides(buffers, orderedPaths, verdicts)
+	} else if gateBatch {
+		if refusedPath, refused := batchParseGateRefusal(buffers, orderedPaths, verdicts); refused != "" {
+			receipt.Results = markBatchCommitFailure(receipt.Results, refusedPath, refused)
+			receipt.Summary = batchSummary(receipt.Results)
+			return s.finishBatchTransaction(state, receipt, "aborted", "unchanged", "not_started", refused), nil
+		}
+	}
 	if physical != nil {
 		if err := s.preparePhysicalBatch(ctx, state, &receipt, buffers, orderedPaths); err != nil {
 			return s.refusePhysicalBatch(ctx, state, receipt, err), nil
@@ -1680,6 +1716,8 @@ func (s *Server) refreshBatchGraph(ctx context.Context, state *batchTransactionS
 }
 
 // The committed frontier stays locked until the publication owner admits it.
+// Files of a linked worktree are released before that: their owner can first
+// have to start the worktree, which takes longer than an edit may wait.
 // The owner, not the ACK, settles the journal even if admission is slow.
 func (s *Server) refreshBatchGraphReleasing(ctx context.Context, state *batchTransactionState, releasePaths func()) {
 	initial := state.snapshot()
@@ -1846,15 +1884,15 @@ func (s *Server) publishCanonicalBatchGraph(ctx context.Context, state *batchTra
 			outcomes[path] = outcome
 		}
 	}
-	s.admitBatchReconciliation(ctx, reconcilePaths, outcomes)
+	checkouts := s.admitBatchReconciliation(ctx, reconcilePaths, outcomes)
+	releasePaths()
+	s.admitBatchCheckoutRefreshes(ctx, checkouts, outcomes)
 	for i := range receipt.Files {
 		file := &receipt.Files[i]
 		outcome := outcomes[file.Path]
 		file.ReindexReceipt = outcome.Receipt
 		file.ReindexGeneration = outcome.Generation
 	}
-
-	releasePaths()
 
 	// Admit the entire file set before waiting. The bounded wait is shared by
 	// the batch, rather than multiplied by the number of files.
@@ -2066,6 +2104,9 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 	}
 
 	ctx, handoff := requestBatchHandoff(ctx, req)
+	if allow, _ := args["allow_parse_errors"].(bool); allow {
+		ctx = context.WithValue(ctx, batchAllowParseErrorsKey{}, true)
+	}
 	receipt, err := s.runBatchTransaction(ctx, edits, batchExecutionID(ctx, args))
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -2090,4 +2131,66 @@ func (s *Server) handleAtomicBatchEdit(ctx context.Context, req mcp.CallToolRequ
 	}
 	result, err := s.respondJSONOrTOON(ctx, req, response)
 	return handoff.attach(result), err
+}
+
+// batchAllowParseErrorsKey carries batch_edit's allow_parse_errors to the
+// transaction, which has no request of its own.
+type batchAllowParseErrorsKey struct{}
+
+// batchGateBefore is the content a batch's parse gate compares a file with:
+// its own bytes when it existed, else those of the file it was moved from.
+func batchGateBefore(buffer *batchFileBuffer) []byte {
+	switch {
+	case buffer.existsBefore:
+		return buffer.original
+	case buffer.origin != nil:
+		return buffer.origin.original
+	}
+	return nil
+}
+
+// batchParseGateVerdict is the gate verdict for one file the batch leaves in
+// place: the projection worker's, or a fresh check when there is none.
+func batchParseGateVerdict(path string, buffer *batchFileBuffer, verdicts map[string]parseGateResult) parseGateResult {
+	if gate, checked := verdicts[path]; checked {
+		return gate
+	}
+	return checkParseGate(buffer.relPath, batchGateBefore(buffer), buffer.content)
+}
+
+// batchParseGateOverrides lists the files the gate would have refused, for a
+// batch that set allow_parse_errors.
+func batchParseGateOverrides(buffers map[string]*batchFileBuffer, paths []string, verdicts map[string]parseGateResult) []batchParseGateFile {
+	var overridden []batchParseGateFile
+	for _, path := range paths {
+		buffer := buffers[path]
+		if buffer == nil || !buffer.existsAfter {
+			continue
+		}
+		if gate := batchParseGateVerdict(path, buffer, verdicts); gate.Blocked {
+			overridden = append(overridden, batchParseGateFile{
+				Path: buffer.relPath, Language: gate.Language, OldErrors: gate.OldErrors, NewErrors: gate.NewErrors,
+				BecameBinary: gate.BecameBinary, Overridden: true,
+			})
+		}
+	}
+	return overridden
+}
+
+// batchParseGateRefusal applies the pre-write parse gate edit_file uses to
+// every file the batch leaves in place, before anything is journaled or
+// written, and returns the first refused file (relative path) with the
+// refusal. Verdicts come from the projection workers; a file without one (no
+// usable projection, or a cohort over its caps) is checked here.
+func batchParseGateRefusal(buffers map[string]*batchFileBuffer, paths []string, verdicts map[string]parseGateResult) (string, string) {
+	for _, path := range paths {
+		buffer := buffers[path]
+		if buffer == nil || !buffer.existsAfter {
+			continue
+		}
+		if gate := batchParseGateVerdict(path, buffer, verdicts); gate.Blocked {
+			return buffer.relPath, parseGateError(buffer.relPath, gate) + " A retry under the same transaction_id replays this refusal: send it again with a new transaction_id."
+		}
+	}
+	return "", ""
 }

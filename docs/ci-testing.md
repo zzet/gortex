@@ -346,7 +346,8 @@ their policy check. A full test selection does not change cache behavior.
 ## Test partitions
 
 Every target runs `indexer:1/2`, `indexer:2/2`, `mcp`, `store` and `rest`.
-The default is a 35-minute internal test budget inside a 45-minute job limit.
+The default is a 45-minute internal test budget inside a 55-minute job limit. On
+GitHub's slower Linux machines an indexer shard alone takes up to 35 minutes.
 The two native macOS indexer shards, `indexer-race`, and `mcp` get 55 minutes
 internally and 65 minutes overall. Cold compilation can exhaust the default
 budget before watcher test discovery or leave too little time for MCP retries.
@@ -474,6 +475,17 @@ The job log line `runs N tests (Xs by the duration table; M tests not in it)`
 says how many tests the table does not know yet; regenerate the table when M
 grows.
 
+## Outdated runs
+
+A new push to a pull request cancels the unfinished runs for its older commits,
+in every workflow. When a pull request is merged or closed, `cancel-closed.yml`
+cancels what is left of its runs. On `main` a run that has started always
+finishes; a newer push replaces only a run that is still waiting.
+
+A workflow with a `pull_request` trigger needs one concurrency group per pull
+request, and `cancel-closed.yml` has to list that group. A test in
+`scripts/ci-result` checks both.
+
 ## What stays enabled
 
 The dynamic matrix omits test partitions with no selected packages. Selected
@@ -497,6 +509,10 @@ whole-repository coverage. The stable **CI result** job checks the planner,
 scope and expected job outcomes. It rejects missing or contradictory decisions,
 failed, cancelled, or unexpectedly skipped work. It does not replace separate security
 checks or change administrative rulesets.
+
+The job doesn't run in a cancelled run. The next run of a pull request starts only
+when the cancelled one has ended, so a last job that waits for a machine would hold
+it back.
 
 One exception: when a `test` or `build-native` macOS row never ran because
 GitHub could not give it a runner, the gate does not count it as a failure.

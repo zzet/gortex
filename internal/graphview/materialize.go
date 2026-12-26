@@ -1314,7 +1314,7 @@ func (m *Materializer) completeness(generations []*store_sqlite.Store) (Complete
 				}
 				continue
 			}
-			if id != CapContracts && row.State == store_sqlite.ProducerStateIncomplete && row.Reason == ReasonDeferredToFollowup {
+			if RepairableByLayersAbove(row) {
 				satisfied, err := followupSatisfied(generations, stack, index, id)
 				if err != nil {
 					return nil, WrapViewError(CodeCheckoutInaccessible,
@@ -1396,6 +1396,21 @@ func (l *producerLayer) coveredPaths(handle *store_sqlite.Store) (map[string]str
 	return l.covered, nil
 }
 
+// RepairableByLayersAbove reports whether complete layers above row's
+// generation can make up for what it left out: the generation recorded the
+// producer incomplete with ReasonDeferredToFollowup, or with
+// ReasonGoTypecheckFailed, because a later edit of the same files type-checks
+// them again. Contract rows never
+// qualify: only the acknowledgment of their exact work clears them. A view
+// applies this to its stack (followupSatisfied), and a chain fold to its
+// members (store_sqlite's repairedProducers), so that folding a chain does not
+// change what its view reads.
+func RepairableByLayersAbove(row store_sqlite.ProducerCompleteness) bool {
+	return CapabilityID(row.Producer) != CapContracts &&
+		row.State == store_sqlite.ProducerStateIncomplete &&
+		(row.Reason == ReasonDeferredToFollowup || row.Reason == ReasonGoTypecheckFailed)
+}
+
 // followupSatisfied is the landing rule for data left behind to the
 // post-publication follow-up. A generation that recorded a producer
 // incomplete with ReasonDeferredToFollowup is satisfied, for this view, when
@@ -1404,6 +1419,10 @@ func (l *producerLayer) coveredPaths(handle *store_sqlite.Store) (map[string]str
 // above owes nothing either). Nothing sealed is rewritten: a view whose stack
 // lacks the follow-up's layer still reads incomplete, and an older binary,
 // which does not apply this rule, reads incomplete too (the cautious side).
+//
+// A generation whose Go pass failed (ReasonGoTypecheckFailed) owes no
+// follow-up, but a later edit of the same files type-checks them again, so the
+// same layers above satisfy it.
 func followupSatisfied(generations []*store_sqlite.Store, stack []producerLayer, index int, id CapabilityID) (bool, error) {
 	owed, err := stack[index].coveredPaths(generations[index])
 	if err != nil {

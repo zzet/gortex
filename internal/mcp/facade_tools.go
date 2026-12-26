@@ -616,6 +616,10 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		s.recordFacadeTelemetry(facade, "unknown", facadeOutcomeInvalidArgument, time.Since(started))
 		return refused, nil
 	}
+	if refused := liftSearchTargetQuery(facade, input); refused != nil {
+		s.recordFacadeTelemetry(facade, facadeRequestOperation(facade, req), facadeOutcomeInvalidArgument, time.Since(started))
+		return refused, nil
+	}
 	operation := facadeRequestOperation(facade, req)
 	terminal := s.localizationFor(ctx)
 	freshLocalizeFlow := facade == "explore" && operation == "localize"
@@ -1150,6 +1154,28 @@ func refuseFacadeOpField(facade string, input map[string]any) *mcpgo.CallToolRes
 	})
 }
 
+// liftSearchTargetQuery rewrites search(target:{query}) as search(query). Other
+// facades take a query as target.query, and search has one subject, so the two
+// spellings ask the same question. The rewrite runs before anything reads the
+// request, because several readers look only at the top-level query.
+func liftSearchTargetQuery(facade string, input map[string]any) *mcpgo.CallToolResult {
+	target, _ := input["target"].(map[string]any)
+	nested, ok := target["query"].(string)
+	if facade != "search" || !ok || len(target) != 1 || strings.TrimSpace(nested) == "" {
+		return nil
+	}
+	if query, sent := input["query"]; sent && query != nil && query != "" && query != any(nested) {
+		return NewStructuredErrorResult(StructuredError{
+			ErrorCode: ErrCodeInvalidArgument,
+			Message:   "query and target.query name different searches; send query alone",
+			Data:      map[string]any{"field": "target.query", "suggested_field": "query"},
+		})
+	}
+	input["query"] = nested
+	delete(input, "target")
+	return nil
+}
+
 func (s *Server) unknownFacadeOperationMessage(ctx context.Context, facade, operation string) string {
 	message := fmt.Sprintf("unknown %s operation %q", facade, operation)
 	if facade == "workspace" && (operation == "list_files" || operation == "files") {
@@ -1282,12 +1308,12 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 		field := "id"
 		if spec.Operation == "symbols" {
 			if target, _ := req.GetArguments()["target"].(map[string]any); facadeSelectorPresent(target["file"]) {
-				_, fileIDs, refusal := s.fileSymbolIDs(ctx, target["file"])
+				selected, refusal := s.fileSymbolIDs(ctx, target["file"])
 				if refusal != nil {
 					outcome = facadeOutcomeInvalidArgument
 					return refusal, nil
 				}
-				encoded, _ := json.Marshal(fileIDs)
+				encoded, _ := json.Marshal(selected.IDs)
 				normalized["ids"] = string(encoded)
 				delete(normalized, "path")
 			}
@@ -1384,15 +1410,23 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 			return mcpgo.NewToolResultError(viewErr.Error()), nil
 		}
 	}
+	handler := legacy.handler
 	if spec.Facade == "change" && changeResolvesFileSymbols(spec.Operation) {
 		if raw, supplied := normalized["path"]; supplied {
-			file, refusal := s.changeFileSymbols(ctx, raw, normalized)
+			selected, refusal := s.changeFileSymbols(ctx, raw, normalized)
+			if refusal != nil && spec.Operation == "impact" && selected.State == fileStateAbsent {
+				// The file is about to be created. That has an answer, so the
+				// pre-edit check does not fail on it.
+				refusal = nil
+				delete(normalized, "path")
+				handler = s.newFileImpactHandler(selected.File)
+			}
 			if refusal != nil {
 				outcome = facadeOutcomeInvalidArgument
 				return refusal, nil
 			}
 			if spec.Operation == "impact" {
-				ctx = withImpactTargetFile(ctx, file)
+				ctx = withImpactTargetFile(ctx, selected.File)
 			}
 		}
 	}
@@ -1411,7 +1445,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	forwarded = s.withClientDefaultBudget(ctx, forwarded)
 	ctx, forwarded = s.reserveToolFreshnessBudget(ctx, spec.Legacy, forwarded)
 	walkCtx, refuseParked := withFreshImpactWalks(ctx, spec.Legacy, forwarded, freshness)
-	result, err = legacy.handler(walkCtx, forwarded)
+	result, err = handler(walkCtx, forwarded)
 	result = refuseParked(result, err)
 	if err == nil {
 		// Book the retrieval half of the savings ledger under the LEGACY tool
@@ -1583,14 +1617,22 @@ func (s *Server) sessionNameCandidates(ctx context.Context, reader graph.Reader,
 // public dispatcher before choosing an operation. This closes nested bypasses
 // such as options.kind=coverage while keeping the wire shape compact.
 func requestedAnalyzeKind(input map[string]any) string {
-	normalized := normalizeFacadeArguments(facadeOperationSpec{
-		Facade: "analyze", Legacy: "analyze", Effect: facadeEffectRead,
-	}, input)
-	raw, ok := normalized["kind"]
-	if !ok || raw == nil {
-		return ""
+	raw, present := input["kind"]
+	if !present {
+		containers := facadeArgumentContainers(input)
+		for i := len(containers) - 1; !present && i >= 0; i-- {
+			object, _ := containers[i].(map[string]any)
+			raw, present = object["kind"]
+		}
 	}
-	return normalizeFacadeOperation(fmt.Sprint(raw))
+	switch kind := raw.(type) {
+	case nil:
+		return ""
+	case string:
+		return normalizeFacadeOperation(kind)
+	default:
+		return normalizeFacadeOperation(fmt.Sprint(kind))
+	}
 }
 
 // facadeBespokeSelectorOperations are the operations whose selectors are
@@ -1906,7 +1948,13 @@ func (s *Server) facadeAcceptedTopLevelFields(spec facadeOperationSpec) []string
 	capability := s.facadeCapability(spec, true)
 	schema, _ := capability["input_schema"].(map[string]any)
 	properties, _ := schema["properties"].(map[string]any)
-	fields := sortedFacadeMapKeys(properties)
+	fields := make([]string, 0, len(properties))
+	for field := range properties {
+		if _, freshness := requestFreshnessArgKeys[field]; freshness {
+			continue
+		}
+		fields = append(fields, field)
+	}
 	fieldRank := func(field string) int {
 		switch field {
 		case "operation":
@@ -2162,6 +2210,10 @@ func facadeUnknownFieldResult(
 		data["container"] = containerName
 	}
 	message := fmt.Sprintf("unknown field %q", path)
+	if spec.Legacy == "list_checkouts" {
+		// This operation publishes its repository selector as family, not repo.
+		canonicalPath = "arguments.family"
+	}
 	switch {
 	case canonicalPath != "":
 		data["suggested_field"] = canonicalPath
@@ -2511,14 +2563,16 @@ func (s *Server) recordFacadeTelemetry(facade, operation, outcome string, elapse
 	}
 }
 
+// facadeArgumentContainers are merged in increasing order of precedence.
+func facadeArgumentContainers(input map[string]any) [6]any {
+	return [6]any{input["arguments"], input["options"], input["source"], input["context"], input["guard"], input["output"]}
+}
+
 func normalizeFacadeArguments(spec facadeOperationSpec, input map[string]any) map[string]any {
 	out := make(map[string]any)
-	mergeFacadeObject(out, input["arguments"])
-	mergeFacadeObject(out, input["options"])
-	mergeFacadeObject(out, input["source"])
-	mergeFacadeObject(out, input["context"])
-	mergeFacadeObject(out, input["guard"])
-	mergeFacadeObject(out, input["output"])
+	for _, container := range facadeArgumentContainers(input) {
+		mergeFacadeObject(out, container)
+	}
 	for key, value := range input {
 		if isFacadeEnvelopeKey(key) {
 			continue
@@ -3318,7 +3372,7 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) 
 			for name, property := range schemaProperties {
 				publishedProperties[name] = property
 			}
-			publishedProperties[viewArgName] = viewSelectorSchema()
+			publishedProperties[viewArgName] = viewSelectorSchemaFor(spec)
 			schema["properties"] = publishedProperties
 			if spec.Facade == "read" && spec.Operation == "symbols" {
 				if schema, ok := inputSchema.(map[string]any); ok {
@@ -3338,8 +3392,12 @@ func (s *Server) facadeCapability(spec facadeOperationSpec, includeSchema bool) 
 					includeSource["description"] = "Include source code for each symbol (default: true; pass false for metadata only)."
 				}
 			}
+			publishCapabilityRequestFreshnessSchema(schema, spec)
 			out["input_schema"] = inputSchema
 			out["request_shape"] = requestShape
+			if spec.Legacy == changeToolName {
+				out["examples"] = changeExamples()
+			}
 			out["request_shape_note"] = fmt.Sprintf("Pass each request_shape field directly in the %s tool call; do not nest the object under arguments or params.", spec.Facade)
 			if raw, err := json.Marshal(inputSchema); err == nil {
 				sum := sha256.Sum256(raw)
@@ -3688,6 +3746,9 @@ func facadeRequestShape(spec facadeOperationSpec, properties map[string]any, req
 		args["arguments"] = map[string]any{}
 		if spec.Operation == "subscribe" || spec.Operation == "unsubscribe" {
 			args["channel"] = "<channel>"
+		}
+		if spec.Operation == "change" {
+			args["arguments"] = map[string]any{"action": "validate", "scope": "all"}
 		}
 	case "capabilities":
 		delete(args, "operation")

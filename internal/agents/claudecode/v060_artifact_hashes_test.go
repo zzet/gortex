@@ -286,3 +286,46 @@ func TestSyncGlobalSkillsReconcilesCommandsWhenSkillWriteFails(t *testing.T) {
 		t.Error("command actions were not returned")
 	}
 }
+
+func TestInstallMigratesPriorRoutingPolicyAndPreservesUserEdits(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, ".claude")
+	t.Setenv("CLAUDE_CONFIG_DIR", root)
+	current := map[string]string{
+		"skills/gortex-guide/SKILL.md": GlobalSkills["gortex-guide"],
+		"commands/gortex-explore.md":   SlashCommands["gortex-explore.md"],
+		"agents/gortex-search.md":      SubAgents["gortex-search.md"],
+	}
+	for _, suffix := range []string{"", "custom edit"} {
+		want := map[string]string{}
+		for name, body := range current {
+			prior := strings.Replace(body, "Inactive ref/commit views have no working-copy LSP or edits. Exact `git_ref`: bounded literal `search.text`.", "Inactive ref/commit views are immutable source/structure: no working-copy LSP, `search.text`, or edits.", 1)
+			if prior == body {
+				t.Fatalf("%s has no current routing policy", name)
+			}
+			path := filepath.Join(root, name)
+			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(prior+suffix), 0644); err != nil {
+				t.Fatal(err)
+			}
+			want[path] = body
+			if suffix != "" {
+				want[path] = prior + suffix
+			}
+		}
+		if _, err := SyncGlobalSkills(nil, home, nil, agents.ApplyOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installGlobalSubAgents(nil, home, agents.ApplyOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		for path, expected := range want {
+			got, err := os.ReadFile(path)
+			if err != nil || string(got) != expected {
+				t.Fatalf("%s custom=%v: unexpected installed body (%v)", path, suffix != "", err)
+			}
+		}
+	}
+}

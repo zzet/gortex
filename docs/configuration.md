@@ -618,8 +618,8 @@ sweep. Ref-view budgets don’t get this allowance.
 Both byte limits count shared ancestors once per budget and exclude dedicated
 bases. They estimate indexed payload, not immediately recoverable disk space.
 **Review custom byte limits on upgrade.** The same number can evict eligible
-layers sooner: in one sample of 12 ref views, indexed size was about 58 times
-the source size. This ratio varies by repository. See the [upgrade guide](upgrade-v0.64.15.md#retained-cache-byte-limits).
+layers sooner: the indexed size is often tens of times the source size. This
+ratio varies by repository. See the [upgrade guide](upgrade-v0.64.15.md#retained-cache-byte-limits).
 
 **When row counts are unavailable, neither byte limit is enforced.** Unlike
 previous versions, the daemon does not fall back to source file sizes. Only

@@ -87,10 +87,11 @@ func TestMultiIndexer_SecondRepoDrainRefreshesPlannerStats(t *testing.T) {
 	require.True(t, afterB.Nodes.Believed*2 >= afterB.Nodes.Actual,
 		"planner believes %d nodes over a store holding %d", afterB.Nodes.Believed, afterB.Nodes.Actual)
 
-	// A store that outgrew BOTH relations owes one boundary per relation: each
+	// A store that outgrew BOTH relations owes one pass per relation: each
 	// growth anchor moves only on its own family's completed pass, because a
 	// nodes pass rebuilds no row describing an index on edges and may not claim
-	// otherwise (store_sqlite.plannerStatsBaseline). So a residual edges verdict
+	// otherwise (store_sqlite.plannerStatsBaseline). One boundary makes both,
+	// but either can be deferred. So a residual edges verdict
 	// here is the mechanism working; a store that never settles is the defect,
 	// and that is what this loop bounds.
 	for pass := 1; afterB.Stale; pass++ {

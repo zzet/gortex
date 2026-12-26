@@ -252,6 +252,38 @@ func (idx *Indexer) clearDeferredPass(pass string) {
 	}
 }
 
+// oweFullEnrich records that this repository owes the whole-repository
+// semantic pass, beside whatever the record already names, and reports whether
+// it added that. The pass clears the record when it completes, so a start that
+// is stopped before then leaves it for the next one.
+func (idx *Indexer) oweFullEnrich() (added bool, err error) {
+	ws := idx.repoWorkStoreFor(idx.graph)
+	if ws == nil {
+		return false, nil
+	}
+	idx.catchup.recordMu.Lock()
+	defer idx.catchup.recordMu.Unlock()
+	row, _ := graph.FindRepoWork(ws.RepoWork(idx.repoPrefix), graph.RepoWorkDeferredPasses)
+	if row.HasPass(graph.DeferredPassEnrich) {
+		return false, nil
+	}
+	if err := ws.BeginRepoWork(graph.RepoWork{
+		RepoPrefix: idx.repoPrefix,
+		Kind:       graph.RepoWorkDeferredPasses,
+		Passes:     append(append([]string(nil), row.Passes...), graph.DeferredPassEnrich),
+	}); err != nil {
+		return false, fmt.Errorf("indexer: record owed enrichment for %s: %w", idx.repoPrefix, err)
+	}
+	return true, nil
+}
+
+// owesFullEnrich reports whether this repository's durable record owes the
+// whole-repository semantic pass.
+func (idx *Indexer) owesFullEnrich() bool {
+	row, ok := idx.outstandingDeferredPasses()
+	return ok && row.HasPass(graph.DeferredPassEnrich)
+}
+
 // deferredPassOwners lists the repositories in scope (every repository when
 // scope is empty, a whole-graph pass) whose deferred-passes record owes pass.
 // A pass snapshots it before it starts, so a record published while it runs
@@ -309,16 +341,10 @@ func (mi *MultiIndexer) clearDeferredPassFor(owners []string, pass string) {
 // tracked repository whose contract attachment the asynchronous contract core
 // builds, and returns how many it dropped.
 //
-// A graceful stop must not force a re-parse on the next start, and for these
-// repositories it does not need one: the attachment resumes from the core's
-// own durable journal, and the module census the bit also stands for is
-// redone through the root manifests, whose read receipts the index's
-// post-publication step withdrew until the census certifies them
-// (finishColdManifests before contractsReady). On a graceful stop that step
-// always ran, so the next start sees those manifests as changed and refreshes
-// them on the manifest-only route. A kill can skip it, which is why the bit
-// exists. Legacy repositories (contract core off) keep the bit: their contract
-// registry lived only in memory.
+// The core resumes attachment from its journal, but only Go manifests have
+// read receipts that force a refresh. Keep the module census pending without
+// forcing a re-parse. Legacy repositories still need the contracts bit because
+// their registry lived only in memory.
 func (mi *MultiIndexer) SettleContractBitsOnGracefulStop() int {
 	if mi == nil || mi.graph == nil || derivedGenerationTarget(mi.graph) || mi.contractCoreRuntime.Load() == nil {
 		return 0
@@ -341,7 +367,8 @@ func (mi *MultiIndexer) SettleContractBitsOnGracefulStop() int {
 		if _, in := tracked[row.RepoPrefix]; !in {
 			continue
 		}
-		if err := ws.ClearRepoWorkPasses(row.RepoPrefix, graph.RepoWorkDeferredPasses, graph.DeferredPassContracts); err != nil {
+		row.Passes = append(withoutPass(row.Passes, graph.DeferredPassContracts), graph.DeferredPassModules)
+		if err := ws.BeginRepoWork(row); err != nil {
 			mi.logger.Warn("indexer: settle contract pass on graceful stop failed",
 				zap.String("repo", row.RepoPrefix), zap.Error(err))
 			continue
