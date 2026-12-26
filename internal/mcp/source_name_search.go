@@ -166,6 +166,9 @@ func (s *Server) handleSourceSearchSymbols(ctx context.Context, req mcp.CallTool
 		if a.StartLine != b.StartLine {
 			return a.StartLine < b.StartLine
 		}
+		if a.StartColumn != b.StartColumn {
+			return a.StartColumn < b.StartColumn
+		}
 		return a.ID < b.ID
 	})
 	nodes, _ = diversifyByFile(nodes, nil, req.GetInt("max_per_file", defaultMaxPerFile))
@@ -240,7 +243,7 @@ func (s *Server) newSourceNameScan(view *requestView, name string) *sourceNameSc
 }
 
 func (n *sourceNameScan) matches(node *graph.Node) bool {
-	return node != nil && (strings.Contains(strings.ToLower(node.Name), n.needle) ||
+	return node != nil && !graph.IsRustAttribute(node) && (strings.Contains(strings.ToLower(node.Name), n.needle) ||
 		strings.Contains(strings.ToLower(node.QualName), n.needle) ||
 		strings.Contains(strings.ToLower(node.RetrievalMetadata().QualName), n.needle))
 }

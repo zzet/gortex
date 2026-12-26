@@ -866,8 +866,12 @@ func (s *Server) handleSearchText(ctx context.Context, req mcp.CallToolRequest) 
 			}
 		}
 	}
+	literal := query
+	if useRegexp {
+		literal = ""
+	}
 	enriched, enrichedPending, fileIndexes := s.enrichTextMatchesWithPendingProofs(
-		ctx, matches, pendingMatches, queryOptionsForResolvedScope(resolved), allProofs,
+		ctx, matches, pendingMatches, queryOptionsForResolvedScope(resolved), allProofs, literal,
 	)
 	grantMatches, grantErr := s.grantTextMatches(ctx, req, resolved, pathFilter, query, useRegexp, limit, &usage)
 	if grantErr != nil {
@@ -1098,7 +1102,7 @@ func (s *Server) enrichTextMatchesContext(
 	matches []trigram.Match,
 	opts query.QueryOptions,
 ) ([]enrichedTextMatch, map[string]*fileSymbolIndex) {
-	out, _, indexes := s.enrichTextMatchesWithPendingProofs(ctx, matches, nil, opts, nil)
+	out, _, indexes := s.enrichTextMatchesWithPendingProofs(ctx, matches, nil, opts, nil, "")
 	return out, indexes
 }
 
@@ -1108,6 +1112,7 @@ func (s *Server) enrichTextMatchesWithPendingProofs(
 	pendingMatches []enrichedTextMatch,
 	opts query.QueryOptions,
 	preProofs map[string]textFileProof,
+	literal string,
 ) ([]enrichedTextMatch, []enrichedTextMatch, map[string]*fileSymbolIndex) {
 	out := make([]enrichedTextMatch, 0, len(matches))
 	if len(matches) == 0 && len(pendingMatches) == 0 {
@@ -1190,7 +1195,7 @@ func (s *Server) enrichTextMatchesWithPendingProofs(
 		enriched := enrichedTextMatch{Path: match.Path, Line: match.Line, Text: s.redactForRead("", match.Path, match.Text)}
 		index := fileSymbolIndexForPath(indexes, match.Path)
 		if index != nil {
-			enriched.SymbolID, enriched.SymbolName = index.find(match.Line)
+			enriched.SymbolID, enriched.SymbolName = index.findText(match.Line, enriched.Text, literal)
 		}
 		out = append(out, enriched)
 	}
@@ -1201,7 +1206,7 @@ func (s *Server) enrichTextMatchesWithPendingProofs(
 		for i := range enrichedPending {
 			index := fileSymbolIndexForPath(indexes, enrichedPending[i].Path)
 			if index != nil {
-				enrichedPending[i].SymbolID, enrichedPending[i].SymbolName = index.find(enrichedPending[i].Line)
+				enrichedPending[i].SymbolID, enrichedPending[i].SymbolName = index.findText(enrichedPending[i].Line, enrichedPending[i].Text, literal)
 			}
 		}
 	}
