@@ -162,12 +162,20 @@ func extractCSSImportPath(text string) string {
 	text = strings.TrimSpace(text)
 
 	// Handle url("...") or url('...')
-	if strings.HasPrefix(text, "url(") {
-		text = strings.TrimPrefix(text, "url(")
-		text = strings.TrimSuffix(text, ")")
-		text = strings.TrimSpace(text)
+	rest, isURL := strings.CutPrefix(text, "url(")
+	if isURL {
+		text = strings.TrimSpace(rest)
 	}
 
-	text = strings.Trim(text, `"'`)
+	// The path ends at its closing quote or parenthesis; a media query,
+	// layer() or supports() may follow it.
+	switch {
+	case strings.HasPrefix(text, `"`), strings.HasPrefix(text, "'"):
+		path, _, _ := strings.Cut(text[1:], text[:1])
+		return path
+	case isURL:
+		path, _, _ := strings.Cut(text, ")")
+		return strings.TrimSpace(path)
+	}
 	return text
 }
