@@ -189,13 +189,13 @@ func (c *CheckoutCoordinator) wakeAfterPhysicalDemand(refreshQueued bool) {
 }
 
 // holdByteMutation keeps a mutation from canceling the build while hold is
-// true. A working-tree delta does not look at its context inside the pass, so
-// the mutation waits for the pass either way: canceled, the finished build
-// would be thrown away, and a stream of saves would leave none to publish. The
-// end of the hold lets a mutation that waits go first.
+// true. Only some of the larger stages of a working-tree pass look at their
+// context. Canceled, the pass can run on to the next of them while the mutation
+// waits, all of its work is thrown away, and a stream of saves would leave none
+// to publish. The end of the hold lets a mutation that waits go first.
 //
 // A turn is not held. Its writers were promised a limit, and on a large repository
-// a pass can take a minute; some of its larger stages do look at the context.
+// a whole pass can take a minute: ending at the next of those stages is sooner.
 func holdByteMutation(ctx context.Context, hold bool) error {
 	if a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt); a != nil {
 		a.mu.Lock()
