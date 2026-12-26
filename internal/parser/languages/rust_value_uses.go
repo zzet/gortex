@@ -195,7 +195,7 @@ func (m *rustValueScope) expand(raw string) string {
 func (v *rustValueUses) path(n *sitter.Node, raw string) (string, string) {
 	parent := n.Parent()
 	m := v.scope(parent)
-	if parent.Type() != "struct_expression" || strings.Contains(raw, "::") {
+	if strings.Contains(raw, "::") {
 		return m.expand(raw), ""
 	}
 
@@ -300,8 +300,10 @@ func (v *rustValueUses) emit(n *sitter.Node, kind graph.EdgeKind, owner string, 
 		}
 		// Bare reads need an explicit import. Same-file reads have their
 		// own value-ref pass. A Type::MEMBER still names its receiver type.
+		// A glob import is an explicit import too: competing glob prefixes
+		// travel in Meta and the resolver chooses between them.
 		head, _, qualified := strings.Cut(resolved, "::")
-		if !qualified || isRustCapitalized(head) || head == "std" || head == "core" || head == "alloc" {
+		if globs == "" && (!qualified || isRustCapitalized(head) || head == "std" || head == "core" || head == "alloc") {
 			return false
 		}
 		if head != "" && isRustPrimitive(head) {
@@ -441,7 +443,7 @@ func (v *rustValueUses) emitUseReferences(decl *sitter.Node, owner string) {
 		v.result.Edges = append(v.result.Edges, &graph.Edge{
 			From: owner, To: graph.UnresolvedMarker + path, Kind: graph.EdgeReferences,
 			FilePath: file, Line: line, Origin: graph.OriginASTResolved,
-			Meta: map[string]any{"rust_value_path": path, "ref_context": "use"},
+			Meta: map[string]any{"rust_value_path": path, "ref_context": "use", "rust_type_reference": true},
 		})
 	}
 }

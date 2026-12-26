@@ -15,11 +15,12 @@ func (c *rustCargoProviders) clear() {
 // rustValueLookup walks declarations starting from a proven file. Candidate
 // lookup by name alone loses module identity, even within a single crate.
 type rustValueLookup struct {
-	get    func(string) *graph.Node
-	byName func(string) []*graph.Node
-	out    func(string) []*graph.Edge
-	repo   string
-	kind   graph.EdgeKind
+	get     func(string) *graph.Node
+	byName  func(string) []*graph.Node
+	out     func(string) []*graph.Edge
+	repo    string
+	kind    graph.EdgeKind
+	typeRef bool
 
 	ambiguous bool
 }
@@ -149,6 +150,9 @@ func (l *rustValueLookup) lookup(file, scope, item string, public bool) *graph.N
 			return nil
 		}
 		if !more {
+			if l.typeRef && n.Kind == graph.KindType {
+				return n // a use leaf names the type itself, whatever its flavor
+			}
 			if l.kind == graph.EdgeInstantiates && n.Kind == graph.KindType && n.Meta["type_flavor"] == "struct" ||
 				l.kind == graph.EdgeReferences && (n.Kind == graph.KindConstant || n.Kind == graph.KindType && n.Meta["rust_unit_struct"] == true) {
 				return n
@@ -220,7 +224,7 @@ func (r *Resolver) rustValueTarget(e *graph.Edge, raw string) *graph.Node {
 		return nil
 	}
 	l := rustValueLookup{
-		get: r.requireGetNode, out: r.callerOutEdges, repo: caller.RepoPrefix, kind: e.Kind,
+		get: r.requireGetNode, out: r.callerOutEdges, repo: caller.RepoPrefix, kind: e.Kind, typeRef: e.Meta["rust_type_reference"] == true,
 		byName: func(name string) []*graph.Node {
 			return r.cachedFindNodesByNameInRepoForEdge(name, caller.RepoPrefix, e)
 		},
@@ -293,7 +297,7 @@ func (cr *CrossRepoResolver) rustCrossRepoValue(e *graph.Edge, raw string) *grap
 	if caller == nil || caller.Language != "rust" {
 		return nil
 	}
-	l := rustValueLookup{get: cr.requireGetNode, out: cr.cachedOutEdges, byName: cr.cachedFindNodesByName, kind: e.Kind}
+	l := rustValueLookup{get: cr.requireGetNode, out: cr.cachedOutEdges, byName: cr.cachedFindNodesByName, kind: e.Kind, typeRef: e.Meta["rust_type_reference"] == true}
 	return l.choose(e, caller, raw, func(head, item string) *graph.Node {
 		// In a mixed scope a Cargo path dependency can compete with a
 		// reachable foreign library just as a local crate:: module can.

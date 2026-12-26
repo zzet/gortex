@@ -11,7 +11,9 @@ import (
 
 func TestRustMacroDeclaredModuleEmitsModuleNode(t *testing.T) {
 	result, err := NewRustExtractor().Extract("src/lib.rs", []byte(`macro_rules! feature { ($($item:item)*) => { $($item)* } }
-feature! { mod task; pub mod extra; }
+feature! { mod task; pub mod extra; stringify!(mod nested;); }
+stringify!(mod quoted;);
+quote!(mod q;);
 fn uses_macro() { let _ = stringify!(mod hidden;); }
 `))
 	require.NoError(t, err)
@@ -27,6 +29,10 @@ fn uses_macro() { let _ = stringify!(mod hidden;); }
 	require.Equal(t, VisibilityPublic, byName["extra"].Meta["visibility"])
 	_, hidden := byName["hidden"]
 	require.False(t, hidden, "a macro in expression position declares no module")
+	for _, data := range []string{"nested", "quoted", "q"} {
+		_, found := byName[data]
+		require.Falsef(t, found, "a data macro's tokens declare no module (%s)", data)
+	}
 }
 
 func TestRustVariantEnumParentEdgesForAllForms(t *testing.T) {
@@ -67,7 +73,7 @@ fn qualified() { let _ = crate::kinds::Kind::Alpha; }
 	require.True(t, has("src/lib.rs::qualified", "unresolved::rust_variant_enum::crate::kinds::Kind"), "qualified unit form keeps its enum")
 }
 
-func TestRustUseReferencesGroupedAliasedAndGlob(t *testing.T) {
+func TestRustUseTreeLeavesReferenceImportedTypes(t *testing.T) {
 	result, err := NewRustExtractor().Extract("src/lib.rs", []byte(`use crate::kinds::{Kind, Other as Renamed, MAX};
 use crate::kinds::*;
 use std::collections::HashMap;
@@ -96,7 +102,7 @@ fn f() { use crate::kinds::Kind as LocalKind; let _ = LocalKind; }
 	require.True(t, fnUse, "a function-local use references its type from the function")
 }
 
-func TestRustFunctionLocalConstRead(t *testing.T) {
+func TestRustFunctionLocalConstIsReadInsideItsFunction(t *testing.T) {
 	result, err := NewRustExtractor().Extract("src/lib.rs", []byte(`pub const STEP: u32 = 100;
 pub fn count() -> u32 { const STEP: u32 = 3; STEP + 1 }
 pub fn sibling() -> u32 { STEP + 1 }
@@ -127,6 +133,10 @@ pub fn sibling() -> u32 { STEP + 1 }
 	}
 	require.Contains(t, reads("src/lib.rs::count"), localStep, "the local const owns the read inside its function")
 	require.NotContains(t, reads("src/lib.rs::count"), crateStep, "the crate const with the same name must not steal the local read")
-	require.Contains(t, reads("src/lib.rs::sibling"), crateStep)
+	require.NotContains(t, reads("src/lib.rs::count"), "unresolved::valueref::STEP", "no file-scope candidate is generated for a shadowed read")
+	// The sibling read stays a value-ref candidate at extraction time; the
+	// resolver binds it to the crate const (covered in the resolver tests).
+	require.Contains(t, reads("src/lib.rs::sibling"), "unresolved::valueref::STEP")
+	require.NotContains(t, reads("src/lib.rs::sibling"), localStep)
 	require.False(t, strings.Contains(localStep, "unresolved"))
 }

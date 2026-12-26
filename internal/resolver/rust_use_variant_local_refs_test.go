@@ -9,7 +9,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-func TestRustMacroModuleStructLiteralRevisit(t *testing.T) {
+func TestRustMacroDeclaredModuleStructLiteralInstantiates(t *testing.T) {
 	g, _, _ := extractRustFixture(t, map[string]string{
 		"demo/src/lib.rs": `macro_rules! feature { ($($item:item)*) => { $($item)* } }
 feature! { mod task; }
@@ -34,7 +34,7 @@ fn make_decoy() { let _ = DecoyMeta { id: 7 }; }`,
 	requireEdge(t, g, decoy.ID, "demo/src/decoy.rs::TaskMeta", graph.EdgeInstantiates, "the decoy path itself still resolves to the decoy")
 }
 
-func TestRustVariantFormsReferenceParentEnumRevisit(t *testing.T) {
+func TestRustVariantFormsReferenceParentEnum(t *testing.T) {
 	const enumID = "demo/src/kinds.rs::Kind"
 	g, _, _ := extractRustFixture(t, map[string]string{
 		"demo/src/lib.rs": `pub mod kinds;
@@ -84,7 +84,7 @@ fn assoc() { let _ = Meter::MAX; }`,
 	requireEdge(t, g, assoc.ID, "demo/src/kinds.rs::Meter", graph.EdgeReferences, "associated const access retains its type")
 }
 
-func TestRustUseReferencesGroupedAliasedRevisit(t *testing.T) {
+func TestRustUseTreeLeavesReferenceImportedTypes(t *testing.T) {
 	g, _, _ := extractRustFixture(t, map[string]string{
 		"demo/src/lib.rs": `pub mod kinds;
 pub mod user;
@@ -125,7 +125,7 @@ pub fn nothing() {}`,
 	}
 }
 
-func TestRustFunctionLocalConstReadsRevisit(t *testing.T) {
+func TestRustFunctionLocalConstShadowsCrateConst(t *testing.T) {
 	const lib = "demo/src/lib.rs"
 	g, _, _ := extractRustFixture(t, map[string]string{
 		lib: `pub const STEP: u32 = 100;
@@ -171,6 +171,36 @@ pub fn let_shadow() -> u32 { let STEP = 9; STEP + 1 }`,
 	for _, e := range g.GetOutEdges(letShadow.ID) {
 		for line, id := range locals {
 			require.NotEqualf(t, id, e.To, "a let binding shadows the local consts (line %d)", line)
+		}
+	}
+}
+
+func TestRustGlobImportedConstantReadResolves(t *testing.T) {
+	g, _, _ := extractRustFixture(t, map[string]string{
+		"demo/src/lib.rs": `pub mod a;
+pub mod b;
+pub mod user;
+pub mod competing;`,
+		"demo/src/a.rs": `pub const STEP: u32 = 1;
+pub struct Widget { pub size: u8 }`,
+		"demo/src/b.rs": `pub const STEP: u32 = 2;
+pub struct Widget { pub size: u8 }`,
+		"demo/src/user.rs": `use crate::a::*;
+fn run() -> u32 { let _w = Widget { size: 1 }; STEP }`,
+		"demo/src/competing.rs": `use crate::a::*;
+use crate::b::*;
+fn run() -> u32 { STEP }`,
+	})
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	run := requireRustNode(t, g, "run", "demo/src/user.rs", graph.KindFunction)
+	requireEdge(t, g, run.ID, "demo/src/a.rs::STEP", graph.EdgeReferences, "a bare constant read through a glob import references the constant")
+	requireEdge(t, g, run.ID, "demo/src/a.rs::Widget", graph.EdgeInstantiates, "a struct literal through the same glob still instantiates")
+	competing := requireRustNode(t, g, "run", "demo/src/competing.rs", graph.KindFunction)
+	for _, e := range g.GetOutEdges(competing.ID) {
+		if e.Kind == graph.EdgeReferences || e.Kind == graph.EdgeReads {
+			require.NotEqual(t, "demo/src/a.rs::STEP", e.To, "competing globs must not pick a provider")
+			require.NotEqual(t, "demo/src/b.rs::STEP", e.To, "competing globs must not pick a provider")
 		}
 	}
 }
