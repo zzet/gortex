@@ -3,10 +3,10 @@ package persistence
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"sync"
 	"time"
 
@@ -431,10 +431,73 @@ func (s *SidecarStore) migrationDone(repoKey, kind string) bool {
 	return n > 0
 }
 
-func (s *SidecarStore) markMigrated(repoKey, kind string) {
-	_, _ = s.db.Exec(`INSERT OR REPLACE INTO migration_marks (repo_key, kind, done_at) VALUES (?,?,?)`,
-		repoKey, kind, time.Now().UTC().UnixNano())
+// importFailedKind is the migration mark of a legacy import that failed.
+// It lets the next open repeat the import although the table has rows by
+// then: entries saved in the meantime land in the same table.
+func importFailedKind(kind string) string { return kind + ":failed" }
+
+// legacyImportDue reports whether the legacy import for (repoKey, kind)
+// has to run. A table that already has rows needs no import, unless an
+// earlier attempt failed.
+func (s *SidecarStore) legacyImportDue(repoKey, kind string, rows int) bool {
+	if s.migrationDone(repoKey, kind) {
+		return false
+	}
+	return rows == 0 || s.migrationDone(repoKey, importFailedKind(kind))
 }
+
+// importLegacy runs insert in one transaction, so that a failed import
+// leaves no rows behind. With complete it also records the import as
+// done. Without it the import stays due.
+func (s *SidecarStore) importLegacy(repoKey, kind string, complete bool, insert func(x sqlExecer) error) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op once Commit succeeds
+	if err := insert(tx); err != nil {
+		return err
+	}
+	if complete {
+		if err := setMigrationMark(tx, repoKey, kind); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM migration_marks WHERE repo_key = ? AND kind = ?`,
+			repoKey, importFailedKind(kind)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// legacyImportFailed records that an import has to be repeated on the
+// next open and returns err with the legacy path.
+func (s *SidecarStore) legacyImportFailed(repoKey, kind, path string, err error) error {
+	err = fmt.Errorf("persistence: import legacy %s from %s: %w", kind, path, err)
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return errors.Join(err, setMigrationMark(s.db, repoKey, importFailedKind(kind)))
+}
+
+func setMigrationMark(x sqlExecer, repoKey, kind string) error {
+	_, err := x.Exec(`INSERT OR REPLACE INTO migration_marks (repo_key, kind, done_at) VALUES (?,?,?)`,
+		repoKey, kind, time.Now().UTC().UnixNano())
+	return err
+}
+
+// sqlExecer is the write side that *sql.DB and *sql.Tx share.
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+// How a row writer treats a row that is already there. A save replaces
+// it. A repeated legacy import keeps it, because it is the newer one.
+const (
+	replaceRow = "INSERT OR REPLACE"
+	keepRow    = "INSERT OR IGNORE"
+)
 
 // countRows returns the number of rows for a repo_key in the given
 // table — used to guard "sqlite already has rows" before importing.
@@ -492,12 +555,15 @@ func (s *SidecarStore) LoadNotesRows(repoKey string) ([]NoteEntry, error) {
 func (s *SidecarStore) UpsertNote(repoKey string, e NoteEntry) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	return writeNote(s.db, replaceRow, repoKey, e)
+}
+
+func writeNote(x sqlExecer, verb string, repoKey string, e NoteEntry) error {
 	pinned := 0
 	if e.Pinned {
 		pinned = 1
 	}
-	_, err := s.db.Exec(`
-		INSERT OR REPLACE INTO notes
+	_, err := x.Exec(verb+` INTO notes
 		(id, repo_key, session_id, client_name, body, symbol_id, file_path,
 		 repo_prefix, workspace_id, project_id, tags, auto_links, pinned,
 		 created_at, updated_at)
@@ -600,12 +666,15 @@ func (s *SidecarStore) LoadMemoriesRows(repoKey string) ([]MemoryEntry, error) {
 func (s *SidecarStore) UpsertMemory(repoKey string, e MemoryEntry) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	return writeMemory(s.db, replaceRow, repoKey, e)
+}
+
+func writeMemory(x sqlExecer, verb string, repoKey string, e MemoryEntry) error {
 	pinned := 0
 	if e.Pinned {
 		pinned = 1
 	}
-	_, err := s.db.Exec(`
-		INSERT OR REPLACE INTO memories
+	_, err := x.Exec(verb+` INTO memories
 		(id, repo_key, kind, source, body, title, confidence, importance,
 		 author_agent, symbol_ids, file_paths, auto_links, tags, workspace_id,
 		 project_id, repo_prefix, pinned, superseded_by, access_count,
@@ -718,8 +787,11 @@ func (s *SidecarStore) LoadScopes() ([]ScopeRow, error) {
 func (s *SidecarStore) UpsertScope(r ScopeRow) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.db.Exec(`
-		INSERT OR REPLACE INTO scopes (name, description, repos, paths)
+	return writeScope(s.db, replaceRow, r)
+}
+
+func writeScope(x sqlExecer, verb string, r ScopeRow) error {
+	_, err := x.Exec(verb+` INTO scopes (name, description, repos, paths)
 		VALUES (?,?,?,?)`,
 		r.Name, r.Description, encodeStrings(r.Repos), encodeStrings(r.Paths))
 	if err != nil {
@@ -830,8 +902,11 @@ func (s *SidecarStore) GetNotebookRow(repoKey, id string) (NotebookRow, bool) {
 func (s *SidecarStore) UpsertNotebook(repoKey string, r NotebookRow) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.db.Exec(`
-		INSERT OR REPLACE INTO notebooks
+	return writeNotebook(s.db, replaceRow, repoKey, r)
+}
+
+func writeNotebook(x sqlExecer, verb string, repoKey string, r NotebookRow) error {
+	_, err := x.Exec(verb+` INTO notebooks
 		(id, repo_key, title, body, tags, symbol_ids, used_count, last_used,
 		 created_at, updated_at)
 		VALUES (?,?,?,?,?,?,?,?,?,?)`,
@@ -993,66 +1068,78 @@ func (s *SidecarStore) BumpSuppressionHit(repoKey, identityKey string, at time.T
 // sqlite table is empty for that scope, then renames the legacy file to
 // *.bak. Idempotent: guarded by a migration mark and an empty-table
 // check. legacyDir is the gob.gz directory (NotesDir result).
+//
+// A file that cannot be read or stored is left in place, the error names
+// it, and the next open tries again. This goes for all four importers.
 func (s *SidecarStore) MigrateLegacyNotes(repoKey, legacyDir string) error {
-	if legacyDir == "" || s.migrationDone(repoKey, "notes") || s.countRows("notes", repoKey) > 0 {
+	if legacyDir == "" || !s.legacyImportDue(repoKey, "notes", s.countRows("notes", repoKey)) {
 		return nil
 	}
+	path := filepath.Join(legacyDir, notesFile)
 	loaded, err := LoadNotes(legacyDir)
-	if err != nil || loaded == nil || len(loaded.Entries) == 0 {
-		s.markMigrated(repoKey, "notes")
+	if err != nil {
+		return s.legacyImportFailed(repoKey, "notes", path, err)
+	}
+	err = s.importLegacy(repoKey, "notes", true, func(x sqlExecer) error {
+		for _, e := range loaded.Entries {
+			if e.Timestamp.IsZero() {
+				e.Timestamp = time.Now().UTC()
+			}
+			if e.UpdatedAt.IsZero() {
+				e.UpdatedAt = e.Timestamp
+			}
+			if err := writeNote(x, keepRow, repoKey, e); err != nil {
+				return err
+			}
+		}
 		return nil
+	})
+	if err != nil {
+		return s.legacyImportFailed(repoKey, "notes", path, err)
 	}
-	for _, e := range loaded.Entries {
-		if e.Timestamp.IsZero() {
-			e.Timestamp = time.Now().UTC()
-		}
-		if e.UpdatedAt.IsZero() {
-			e.UpdatedAt = e.Timestamp
-		}
-		if err := s.UpsertNote(repoKey, e); err != nil {
-			return err
-		}
+	if len(loaded.Entries) > 0 {
+		renameLegacy(path)
 	}
-	s.markMigrated(repoKey, "notes")
-	renameLegacy(filepath.Join(legacyDir, notesFile))
 	return nil
 }
 
 // MigrateLegacyMemories imports a legacy memories.gob.gz for repoKey.
 func (s *SidecarStore) MigrateLegacyMemories(repoKey, legacyDir string) error {
-	if legacyDir == "" || s.migrationDone(repoKey, "memories") || s.countRows("memories", repoKey) > 0 {
+	if legacyDir == "" || !s.legacyImportDue(repoKey, "memories", s.countRows("memories", repoKey)) {
 		return nil
 	}
+	path := filepath.Join(legacyDir, memoriesFile)
 	loaded, err := LoadMemories(legacyDir)
-	if err != nil || loaded == nil || len(loaded.Entries) == 0 {
-		s.markMigrated(repoKey, "memories")
+	if err != nil {
+		return s.legacyImportFailed(repoKey, "memories", path, err)
+	}
+	err = s.importLegacy(repoKey, "memories", true, func(x sqlExecer) error {
+		for _, e := range loaded.Entries {
+			if e.Timestamp.IsZero() {
+				e.Timestamp = time.Now().UTC()
+			}
+			if e.UpdatedAt.IsZero() {
+				e.UpdatedAt = e.Timestamp
+			}
+			if err := writeMemory(x, keepRow, repoKey, e); err != nil {
+				return err
+			}
+		}
 		return nil
+	})
+	if err != nil {
+		return s.legacyImportFailed(repoKey, "memories", path, err)
 	}
-	for _, e := range loaded.Entries {
-		if e.Timestamp.IsZero() {
-			e.Timestamp = time.Now().UTC()
-		}
-		if e.UpdatedAt.IsZero() {
-			e.UpdatedAt = e.Timestamp
-		}
-		if err := s.UpsertMemory(repoKey, e); err != nil {
-			return err
-		}
+	if len(loaded.Entries) > 0 {
+		renameLegacy(path)
 	}
-	s.markMigrated(repoKey, "memories")
-	renameLegacy(filepath.Join(legacyDir, memoriesFile))
 	return nil
 }
 
 // MigrateLegacyScopes imports a legacy scopes.json when the scopes
 // table is empty, then renames the file to *.bak. Idempotent.
 func (s *SidecarStore) MigrateLegacyScopes(legacyPath string) error {
-	if legacyPath == "" || s.migrationDone("global", "scopes") || s.ScopeCount() > 0 {
-		return nil
-	}
-	data, err := os.ReadFile(legacyPath)
-	if err != nil {
-		s.markMigrated("global", "scopes")
+	if legacyPath == "" || !s.legacyImportDue("global", "scopes", s.ScopeCount()) {
 		return nil
 	}
 	type legacyScope struct {
@@ -1062,37 +1149,54 @@ func (s *SidecarStore) MigrateLegacyScopes(legacyPath string) error {
 		Paths       []string `json:"paths"`
 	}
 	var legacy []legacyScope
-	if json.Unmarshal(data, &legacy) != nil {
-		s.markMigrated("global", "scopes")
+	data, err := os.ReadFile(legacyPath)
+	found := err == nil
+	if found {
+		err = json.Unmarshal(data, &legacy)
+	} else if os.IsNotExist(err) {
+		err = nil
+	}
+	if err != nil {
+		return s.legacyImportFailed("global", "scopes", legacyPath, err)
+	}
+	err = s.importLegacy("global", "scopes", true, func(x sqlExecer) error {
+		for _, sc := range legacy {
+			if sc.Name == "" {
+				continue
+			}
+			if err := writeScope(x, keepRow, ScopeRow(sc)); err != nil {
+				return err
+			}
+		}
 		return nil
+	})
+	if err != nil {
+		return s.legacyImportFailed("global", "scopes", legacyPath, err)
 	}
-	for _, sc := range legacy {
-		if sc.Name == "" {
-			continue
-		}
-		if err := s.UpsertScope(ScopeRow(sc)); err != nil {
-			return err
-		}
+	if found {
+		renameLegacy(legacyPath)
 	}
-	s.markMigrated("global", "scopes")
-	renameLegacy(legacyPath)
 	return nil
 }
 
 // MigrateLegacyNotebook imports markdown notebook files under
 // legacyDir/<id>.md into the sqlite notebooks table for repoKey, then
 // renames each imported file to <id>.md.bak. importMD parses one file's
-// contents into a NotebookRow. Idempotent.
+// contents into a NotebookRow. Idempotent. One bad file does not hold
+// back the others: they are imported, and only the bad one stays due.
 func (s *SidecarStore) MigrateLegacyNotebook(repoKey, legacyDir string, importMD func(id, contents string) (NotebookRow, bool)) error {
-	if legacyDir == "" || importMD == nil || s.migrationDone(repoKey, "notebook") || s.countRows("notebooks", repoKey) > 0 {
+	if legacyDir == "" || importMD == nil || !s.legacyImportDue(repoKey, "notebook", s.countRows("notebooks", repoKey)) {
 		return nil
 	}
 	entries, err := os.ReadDir(legacyDir)
-	if err != nil {
-		s.markMigrated(repoKey, "notebook")
-		return nil
+	if err != nil && !os.IsNotExist(err) {
+		return s.legacyImportFailed(repoKey, "notebook", legacyDir, err)
 	}
-	imported := make([]string, 0, len(entries))
+	var (
+		rows     []NotebookRow
+		imported []string
+		badFiles error
+	)
 	for _, de := range entries {
 		name := de.Name()
 		if de.IsDir() || filepath.Ext(name) != ".md" {
@@ -1101,23 +1205,35 @@ func (s *SidecarStore) MigrateLegacyNotebook(repoKey, legacyDir string, importMD
 		full := filepath.Join(legacyDir, name)
 		contents, rerr := os.ReadFile(full)
 		if rerr != nil {
+			badFiles = errors.Join(badFiles, rerr)
 			continue
 		}
 		id := name[:len(name)-len(".md")]
 		row, ok := importMD(id, string(contents))
 		if !ok {
+			badFiles = errors.Join(badFiles, fmt.Errorf("%s is not a notebook entry", name))
 			continue
 		}
 		row.ID = id
-		if err := s.UpsertNotebook(repoKey, row); err != nil {
-			return err
-		}
+		rows = append(rows, row)
 		imported = append(imported, full)
 	}
-	s.markMigrated(repoKey, "notebook")
-	sort.Strings(imported)
+	err = s.importLegacy(repoKey, "notebook", badFiles == nil, func(x sqlExecer) error {
+		for _, row := range rows {
+			if err := writeNotebook(x, keepRow, repoKey, row); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return s.legacyImportFailed(repoKey, "notebook", legacyDir, err)
+	}
 	for _, full := range imported {
 		renameLegacy(full)
+	}
+	if badFiles != nil {
+		return s.legacyImportFailed(repoKey, "notebook", legacyDir, badFiles)
 	}
 	return nil
 }

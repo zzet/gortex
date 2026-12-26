@@ -35,6 +35,9 @@ type memoryManager struct {
 	store   persistence.MemoryStore
 	sidecar *persistence.SidecarStore
 	repoKey string
+	// legacyImportErr is why the one-time import of the older file failed,
+	// nil when it succeeded or had nothing to do.
+	legacyImportErr error
 }
 
 // newMemoryManager constructs a manager, lazily loading any existing
@@ -60,7 +63,7 @@ func newMemoryManager(cacheDir, repoPath string) *memoryManager {
 func newMemoryManagerFromSidecar(sidecar *persistence.SidecarStore, repoKey, legacyDir string) *memoryManager {
 	mm := &memoryManager{sidecar: sidecar, repoKey: repoKey}
 	if sidecar != nil {
-		_ = sidecar.MigrateLegacyMemories(repoKey, legacyDir)
+		mm.legacyImportErr = sidecar.MigrateLegacyMemories(repoKey, legacyDir)
 		if rows, err := sidecar.LoadMemoriesRows(repoKey); err == nil {
 			mm.store.Entries = rows
 		}

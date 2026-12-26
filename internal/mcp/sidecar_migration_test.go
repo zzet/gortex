@@ -3,12 +3,15 @@
 package mcp
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/persistence"
 )
@@ -127,4 +130,37 @@ func TestNotebookManager_PersistsAcrossRestart(t *testing.T) {
 	require.True(t, ok, "entry survives a manager restart via the sidecar")
 	assert.Equal(t, "t1", got.Title)
 	assert.Equal(t, "b1", got.Body)
+}
+
+// A legacy store that could not be imported is reported in the log and
+// imported once it can be read again.
+func TestInitMemories_LegacyImportFailureIsLoggedAndRepeated(t *testing.T) {
+	cache := tempSidecarDir(t)
+	repo := "/tmp/migrate-memories-broken"
+	legacyDir := persistence.MemoriesDir(cache, repo)
+	require.NoError(t, os.MkdirAll(legacyDir, 0o755))
+	require.NoError(t, persistence.SaveMemories(legacyDir, &persistence.MemoryStore{
+		Entries: []persistence.MemoryEntry{{ID: "mem-legacy", Body: "legacy memory"}},
+	}))
+	files, err := os.ReadDir(legacyDir)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	legacy := filepath.Join(legacyDir, files[0].Name())
+	valid, err := os.ReadFile(legacy)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(legacy, []byte("damaged"), 0o644))
+
+	core, logs := observer.New(zap.WarnLevel)
+	(&Server{logger: zap.New(core)}).InitMemories(cache, repo)
+	var logged []string
+	for _, entry := range logs.All() {
+		logged = append(logged, fmt.Sprint(entry.ContextMap()["error"]))
+	}
+	require.Len(t, logged, 1)
+	assert.Contains(t, logged[0], legacy)
+
+	require.NoError(t, os.WriteFile(legacy, valid, 0o644))
+	mm := newMemoryManager(cache, repo)
+	assert.NoError(t, mm.legacyImportErr)
+	assert.True(t, mm.HasData(), "the repaired store is imported on the next start")
 }

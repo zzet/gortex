@@ -52,6 +52,9 @@ type notebookManager struct {
 	// ttl applies to LastUsed when set: entries unused for longer
 	// than ttl are pruned at save time. 0 disables pruning.
 	ttl time.Duration
+	// legacyImportErr is why the one-time import of the older file failed,
+	// nil when it succeeded or had nothing to do.
+	legacyImportErr error
 }
 
 // newNotebookManager returns a manager whose sidecar DB lives at
@@ -71,12 +74,14 @@ func newNotebookManager(repoPath string) *notebookManager {
 	}
 	repoKey := persistence.RepoCacheKey(repoPath)
 	legacyDir := filepath.Join(gortexDir, "notebook")
-	_ = sidecar.MigrateLegacyNotebook(repoKey, legacyDir, importLegacyNotebookMD)
+	importErr := sidecar.MigrateLegacyNotebook(repoKey, legacyDir, importLegacyNotebookMD)
 	return &notebookManager{
 		sidecar:   sidecar,
 		repoKey:   repoKey,
 		legacyDir: legacyDir,
 		ttl:       30 * 24 * time.Hour,
+
+		legacyImportErr: importErr,
 	}
 }
 

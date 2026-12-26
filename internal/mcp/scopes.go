@@ -36,6 +36,9 @@ type scopeStore struct {
 	mu      sync.Mutex
 	sidecar *persistence.SidecarStore
 	byName  map[string]SavedScope
+	// legacyImportErr is why the one-time import of the older file failed,
+	// nil when it succeeded or had nothing to do.
+	legacyImportErr error
 }
 
 // scopesFilePath returns the legacy on-disk location of the saved-scope
@@ -66,7 +69,7 @@ func newScopeStore(legacyPath string) *scopeStore {
 func newScopeStoreFromSidecar(sidecar *persistence.SidecarStore, legacyPath string) *scopeStore {
 	st := &scopeStore{sidecar: sidecar, byName: map[string]SavedScope{}}
 	if sidecar != nil {
-		_ = sidecar.MigrateLegacyScopes(legacyPath)
+		st.legacyImportErr = sidecar.MigrateLegacyScopes(legacyPath)
 		if rows, err := sidecar.LoadScopes(); err == nil {
 			for _, r := range rows {
 				if r.Name != "" {
@@ -125,6 +128,7 @@ func (st *scopeStore) remove(name string) (bool, error) {
 func (s *Server) scopeStoreOrInit() *scopeStore {
 	s.scopesOnce.Do(func() {
 		s.scopes = newScopeStore(scopesFilePath())
+		s.warnLegacyImport(s.scopes.legacyImportErr)
 	})
 	return s.scopes
 }

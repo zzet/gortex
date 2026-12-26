@@ -35,6 +35,9 @@ type notesManager struct {
 	store   persistence.NoteStore
 	sidecar *persistence.SidecarStore
 	repoKey string
+	// legacyImportErr is why the one-time import of the older file failed,
+	// nil when it succeeded or had nothing to do.
+	legacyImportErr error
 }
 
 // newNotesManager constructs a manager, lazily loading any existing
@@ -60,7 +63,7 @@ func newNotesManager(cacheDir, repoPath string) *notesManager {
 func newNotesManagerFromSidecar(sidecar *persistence.SidecarStore, repoKey, legacyDir string) *notesManager {
 	nm := &notesManager{sidecar: sidecar, repoKey: repoKey}
 	if sidecar != nil {
-		_ = sidecar.MigrateLegacyNotes(repoKey, legacyDir)
+		nm.legacyImportErr = sidecar.MigrateLegacyNotes(repoKey, legacyDir)
 		if rows, err := sidecar.LoadNotesRows(repoKey); err == nil {
 			nm.store.Entries = rows
 		}
