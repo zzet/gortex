@@ -120,6 +120,12 @@ func overrideInferenceRepos(store graph.Store, scope map[string]bool) []string {
 	return sortedInferenceRepos(repos)
 }
 
+// InterfaceMethodNames returns the sorted unique method names recorded on an
+// interface node's Meta["methods"].
+func InterfaceMethodNames(meta map[string]any) []string {
+	return interfaceMethodNames(meta)
+}
+
 func interfaceMethodNames(meta map[string]any) []string {
 	if meta == nil {
 		return nil
@@ -179,10 +185,16 @@ var declaredImplementationLanguages = map[string]bool{
 	"vbnet":  true,
 }
 
+// ImplementsByMethodSetLanguage reports whether a type or interface in
+// language participates in structural method-set implementation inference.
+func ImplementsByMethodSetLanguage(language string) bool {
+	return !declaredImplementationLanguages[language]
+}
+
 // implementsByMethodSet reports whether a type or interface of this language
 // takes part in the method-set guess.
 func implementsByMethodSet(node *graph.Node) bool {
-	return node != nil && !declaredImplementationLanguages[node.Language]
+	return node != nil && ImplementsByMethodSetLanguage(node.Language)
 }
 
 // runtimeFamilies groups the languages whose types can implement one another's
@@ -224,6 +236,12 @@ func runtimeFamily(language string) string {
 // or the interface comes from an interface definition language. Without this,
 // a type would be linked to any interface in the repository whose method names
 // it happens to have, such as a Python class to a TypeScript interface.
+// MethodSetGuessAllowed reports whether structural method-set inference may
+// link a type of typeLanguage to an interface of ifaceLanguage.
+func MethodSetGuessAllowed(typeLanguage, ifaceLanguage string) bool {
+	return methodSetGuessAllowed(typeLanguage, ifaceLanguage)
+}
+
 func methodSetGuessAllowed(typeLanguage, ifaceLanguage string) bool {
 	return interfaceDefinitionLanguages[ifaceLanguage] ||
 		runtimeFamily(typeLanguage) == runtimeFamily(ifaceLanguage)
