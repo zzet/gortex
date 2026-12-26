@@ -1689,8 +1689,18 @@ type restubFrontier struct {
 	// computed from falls back to the full fanout rather than dropping a
 	// restub that might be needed.
 	conservative bool
-	survivingIDs map[string]struct{}
+	survivingIDs idKinds
 	changedNames map[string]struct{}
+}
+
+// idKinds holds the IDs that a file has after a save, each with the kinds of its
+// declarations: a method and a field of one name share theirs.
+type idKinds map[string][]graph.NodeKind
+
+// keeps reports whether n is still there for its referrers. It isn't if its ID only stands
+// for another kind now: a method that is half written leaves it to the field of its name.
+func (k idKinds) keeps(n *graph.Node) bool {
+	return slices.Contains(k[n.ID], n.Kind)
 }
 
 // requiresRestub reports whether node's surviving in-edges must be parked
@@ -1747,10 +1757,10 @@ func restubFrontierForStage(
 	if stage == nil || stage.result == nil {
 		return restubFrontier{conservative: true}
 	}
-	survivingIDs := make(map[string]struct{}, len(stage.result.Nodes))
+	survivingIDs := make(idKinds, len(stage.result.Nodes))
 	for _, node := range stage.result.Nodes {
 		if node != nil && node.ID != "" {
-			survivingIDs[node.ID] = struct{}{}
+			survivingIDs[node.ID] = append(survivingIDs[node.ID], node.Kind)
 		}
 	}
 	// reresolveAffectedByStages already built this snapshot for the same
@@ -2257,8 +2267,8 @@ func planIncomingRestub(
 		// Separator repair changes identity, not the declaration contract.
 		// The normal shape/visibility/parameter gates still decide every carry.
 		if frontier.survivingIDs != nil {
-			for legacyID := range legacyReplacements(stage) {
-				frontier.survivingIDs[legacyID] = struct{}{}
+			for legacyID, id := range legacyReplacements(stage) {
+				frontier.survivingIDs[legacyID] = frontier.survivingIDs[id]
 			}
 		}
 		_, fileSurvives := frontier.survivingIDs[stage.graphPath]
@@ -2526,7 +2536,7 @@ func planIncomingRestub(
 					}
 				} else {
 					graph.StashRestubProvenance(edge)
-					if _, survives := frontier.survivingIDs[node.ID]; !survives {
+					if !frontier.survivingIDs.keeps(node) {
 						marks.Note(edge, node)
 						rustMoves.Park(edge, node)
 					} else {

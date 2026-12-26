@@ -17,8 +17,9 @@ import (
 // an open reference goes back to it, whatever the rules for a name would choose.
 
 // TargetMarks notes on the references that a save parks what their targets in one
-// file were like, if the save removes their IDs. It is the one place that decides
-// which references remember their target: those of all languages.
+// file were like, if the save removes their IDs or gives them to another kind of
+// declaration. It is the one place that decides which references remember their target:
+// those of all languages.
 type TargetMarks struct {
 	nodes  []*graph.Node
 	byName map[string]string
