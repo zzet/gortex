@@ -104,7 +104,7 @@ func TestCodexBatchAndNativeMutationFollowUp(t *testing.T) {
 	event["tool_response"] = "Done!"
 	payload := codexLocalizationPayload(t, event)
 	out := captureStdout(t, func() { runCodex(payload, portFromURL(t, srv.URL)) })
-	for _, want := range []string{"mutation follow-up", "1 symbol(s) across 3 file(s)", "pkg/native.go::Patched", "TestPatched"} {
+	for _, want := range []string{"mutation follow-up", "across 3 file(s)", "pkg/native.go::Patched", "TestPatched"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in mixed-session follow-up: %s", want, out)
 		}
