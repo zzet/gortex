@@ -371,3 +371,13 @@ func rustSameCrate(a, b string) bool {
 	crate := rustCrateOf(a)
 	return crate != "" && crate == rustCrateOf(b)
 }
+
+// rustCallOnValue reports whether a save has parked a Rust call x.turn(). Its stub has no
+// dot, but the call led to a method, and it can't mean a function of a module.
+func rustCallOnValue(e *graph.Edge) bool {
+	if e.Kind != graph.EdgeCalls || !strings.HasSuffix(e.FilePath, ".rs") || e.Meta["rust_path"] != nil {
+		return false
+	}
+	_, former, _ := strings.Cut(graph.LastLink(e).ID, "::")
+	return strings.Contains(former, ".")
+}

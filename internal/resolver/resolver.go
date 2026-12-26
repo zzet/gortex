@@ -6506,7 +6506,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 	callerRepo := r.callerRepoPrefix(e)
 	candidates := withoutReExportForwarders(r.cachedFindNodesByNameInRepoForEdge(funcName, callerRepo, e))
-	if foreign := func(n *graph.Node) bool { return !bareGoNameMeans(e, funcName, n) }; slices.ContainsFunc(candidates, foreign) {
+	onValue := rustCallOnValue(e)
+	if foreign := func(n *graph.Node) bool {
+		return !bareGoNameMeans(e, funcName, n) || onValue && n.Kind == graph.KindFunction
+	}; slices.ContainsFunc(candidates, foreign) {
 		candidates = slices.DeleteFunc(slices.Clone(candidates), foreign)
 	}
 	rustBare := e.Kind == graph.EdgeCalls && e.Meta["rust_bare_call"] == true

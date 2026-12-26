@@ -62,6 +62,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 	}
 	cargo := func(name string) string { return strings.Replace(toml, "one", name, 1) }
 	cell := only("Cell", "    pub fn turn(&self) {}\n")
+	const testTurn = "mod tests {\n    fn turn() {}\n}\n"
 	two := files{"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\n", "src/a.rs": conf, "src/b.rs": twin, "src/user.rs": use("crate::a")}
 	for _, tc := range []struct {
 		name  string
@@ -187,6 +188,9 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		{"two functions of one name, another use line", files{"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\n", "src/a.rs": rs, "src/b.rs": rs, "src/user.rs": "use crate::a::area;\npub fn go() {\n    area(1);\n}\n"},
 			[]files{{"src/user.rs": "use crate::b::area;\npub fn go() {\n    area(1);\n}\n"}, {"src/b.rs": strings.ReplaceAll(rs, "area(", "area(more: u8, ")}, {"src/user.rs": "use crate::a::area;\npub fn go() {\n    area(1);\n}\n"}},
 			[]string{"3 src/b.rs::area", "", "3 src/a.rs::area"}},
+		{"a method goes and comes back, a function has its name", files{"src/lib.rs": "pub mod cell;\npub mod user;\n", "src/cell.rs": cell + testTurn, "src/user.rs": "pub fn go() {\n    cells()[0].turn();\n}\n"},
+			[]files{{"src/cell.rs": only("Cell", "") + testTurn}, {"src/cell.rs": cell + testTurn}, {"src/cell.rs": only("Cell", "") + testTurn}, {"src/user.rs": "pub fn go() {\n    cells()[0].turn();\n}\n// more\n"}},
+			[]string{"2 open, 2 open", "2 open, 2 src/cell.rs::Cell.turn", "2 open, 2 open", ""}},
 		{"csharp: two lines above overloads that are two lines apart", files{"src/T.cs": sharp(""), "src/user.cs": "class User {\n    void Go(T t) {\n        t.F(1);\n        t.F(1, 2);\n        t.F(1, 2, 3);\n    }\n}\n"},
 			[]files{{"src/pad0.rs": "// more\n"}, {"src/T.cs": sharp("    //\n    //\n")}, {"src/T.cs": sharp("    //\n    //\n    //\n")}, {"src/T.cs": sharp("")}},
 			[]string{"3 src/T.cs::T.F, 4 src/T.cs::T.F_L4, 5 src/T.cs::T.F_L6", "3 src/T.cs::T.F, 4 src/T.cs::T.F_L6, 5 src/T.cs::T.F_L8", "3 src/T.cs::T.F, 4 src/T.cs::T.F_L7, 5 src/T.cs::T.F_L9", "3 src/T.cs::T.F, 4 src/T.cs::T.F_L4, 5 src/T.cs::T.F_L6"}},
