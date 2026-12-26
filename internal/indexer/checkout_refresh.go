@@ -505,6 +505,20 @@ func (c *CheckoutCoordinator) checkoutRefreshHighWater() uint64 {
 	return c.refreshHighWater
 }
 
+// oldestCheckoutRefresh is when the longest-waiting refresh ticket was
+// admitted; zero when none waits.
+func (c *CheckoutCoordinator) oldestCheckoutRefresh() time.Time {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	var oldest time.Time
+	for _, request := range c.refreshWaiters {
+		if oldest.IsZero() || request.admittedAt.Before(oldest) {
+			oldest = request.admittedAt
+		}
+	}
+	return oldest
+}
+
 func (c *CheckoutCoordinator) reportCheckoutCycle(ctx context.Context, through uint64, out CheckoutCycle) {
 	if a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt); a != nil {
 		out = a.outcome(out)

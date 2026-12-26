@@ -502,7 +502,7 @@ func TestByteMutationAttemptCommitWinsAndErrorsStayIndependent(t *testing.T) {
 			idle, done := c.acquirePhysicalDemand()
 			require.False(t, idle)
 			defer func() {
-				if c.decrementByteDemand() == 0 {
+				if c.decrementByteDemand() {
 					c.wakeAfterPhysicalDemand(false)
 				}
 			}()
@@ -875,7 +875,7 @@ func TestByteMutationFirstCommitPublicationProtectsLaterDirtyWork(t *testing.T) 
 	idle, attemptDone := c.acquirePhysicalDemand()
 	require.False(t, idle)
 	defer func() {
-		if c.decrementByteDemand() == 0 {
+		if c.decrementByteDemand() {
 			c.wakeAfterPhysicalDemand(false)
 		}
 	}()

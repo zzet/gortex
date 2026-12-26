@@ -27,6 +27,9 @@ const maxCommittedParentDiffs = 8
 // consume its WAL adoption permission before reaching that fallback again.
 // This only steers selection; the normal resume and publication guards apply.
 func (c *CheckoutCoordinator) pendingPrimaryCommit(primary primaryBase, targetTree string) bool {
+	if c.declinedParentTree == targetTree {
+		return true
+	}
 	if c.suspendedDeadline.Load() == 0 && c.walRetryCommitGen == 0 {
 		return false
 	}
