@@ -709,8 +709,8 @@ Each entry takes `source: "custom"` alongside the usual
   it writes a `.bak` sibling before replacing the file with the
   merged result. Check alongside the original.
 - **Comments are gone**: Setup writes plain JSON. If it merged into a
-  settings file with comments (Zed, VS Code, OpenClaw, `.jsonc`), the
-  original is next to it as `.bak-<time>`.
+  settings file with comments (Zed, VS Code, OpenClaw, Gemini CLI,
+  `.jsonc`), the original is next to it as `.bak-<time>`.
 - **Hook command points at `/tmp/…`**: `gortex init` heals stale
   ephemeral paths automatically on re-run.
 - **"Already configured" but tools missing**: re-run with
