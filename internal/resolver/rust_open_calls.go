@@ -152,7 +152,7 @@ func (rows *rustCallRows) reexported(fn, caller *graph.Node, module, name string
 		if rustAliasCrate(e.From) != rustAliasCrate(caller.FilePath) {
 			continue
 		}
-		if rustReexports(e, fn, name) {
+		if rustReexports(e, fn, name, rows.libraries.member(rows.GetNode, fn)) {
 			return true
 		}
 	}
@@ -160,23 +160,29 @@ func (rows *rustCallRows) reexported(fn, caller *graph.Node, module, name string
 }
 
 // rustReexports reports whether the import e re-exports n from where it is.
-func rustReexports(e *graph.Edge, n *graph.Node, name string) bool {
-	return e.Meta["reexport"] == true && rustUseBrings(e, n, name)
+func rustReexports(e *graph.Edge, n *graph.Node, name, library string) bool {
+	return e.Meta["reexport"] == true && rustUseBrings(e, n, name, library)
 }
 
-// rustUseBrings reports whether the import e gives n its name in the root of a file.
-func rustUseBrings(e *graph.Edge, n *graph.Node, name string) bool {
+// rustUseBrings reports whether the import e gives n its name in the root of a file. In
+// the crate of n, its path has to begin there: a library can have a module of the same name.
+// A binary calls its own library by the name in the manifest.
+func rustUseBrings(e *graph.Edge, n *graph.Node, name, library string) bool {
 	if e.Meta["rust_use_non_root"] == true {
 		return false
 	}
+	begins := func(path string) bool {
+		first, _, _ := strings.Cut(path, "::")
+		return rustCrateKeyword(first) || rustDeclaredIn(n, first) || first != "" && first == library || !rustSameCrate(e.From, n.FilePath)
+	}
 	source, _ := e.Meta["rust_source_use_path"].(string)
-	if from, all := strings.CutSuffix(source, "::*"); all && rustDeclaredIn(n, rustUseBindingName(from)) {
+	if from, all := strings.CutSuffix(source, "::*"); all && rustDeclaredIn(n, rustUseBindingName(from)) && begins(from) {
 		return true
 	}
 	return slices.ContainsFunc(parseRustUseBindings(source), func(use rustUseBinding) bool {
 		from, same := strings.CutSuffix(use.source, "::"+name)
 		in := rustUseBindingName(from)
-		return same && use.local == name && (rustCrateKeyword(in) || rustDeclaredIn(n, in))
+		return same && use.local == name && (rustCrateKeyword(in) || rustDeclaredIn(n, in)) && begins(from)
 	})
 }
 
