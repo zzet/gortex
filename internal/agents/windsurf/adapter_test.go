@@ -3,6 +3,7 @@ package windsurf
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/agents"
@@ -54,5 +55,94 @@ func TestWindsurfForceRemovesLegacyFile(t *testing.T) {
 	}
 	if _, err := os.Stat(legacy); err == nil {
 		t.Fatal("--force should have removed legacy file")
+	}
+}
+
+// TestWindsurfLegacyConfigKeepsUserServers covers #3104: --force deleted the
+// legacy file together with every server the user had added to it.
+func TestWindsurfLegacyConfigKeepsUserServers(t *testing.T) {
+	const (
+		mine   = `"mine": {"command": "my-server"}`
+		gortex = `"gortex": {"command": "gortex", "args": ["mcp"]}`
+	)
+	for _, tc := range []struct {
+		name, legacy string
+		opts         agents.ApplyOpts
+		want         string // legacy content afterwards; "" = moved to a backup
+		wantLog      string
+	}{
+		{
+			name:    "force removes only the gortex entry",
+			legacy:  `{"mcpServers": {` + mine + `, ` + gortex + `}, "other": 1}`,
+			opts:    agents.ApplyOpts{Force: true},
+			want:    "{\n  \"mcpServers\": {\n    \"mine\": {\n      \"command\": \"my-server\"\n    }\n  },\n  \"other\": 1\n}",
+			wantLog: "left everything else",
+		},
+		{
+			name:    "force without a gortex entry",
+			legacy:  `{"mcpServers": {` + mine + `}}`,
+			opts:    agents.ApplyOpts{Force: true},
+			want:    `{"mcpServers": {` + mine + `}}`,
+			wantLog: "left everything else",
+		},
+		{
+			name:    "force moves a file with only the gortex entry",
+			legacy:  `{"mcpServers": {` + gortex + `}}`,
+			opts:    agents.ApplyOpts{Force: true},
+			wantLog: "moved legacy Windsurf config",
+		},
+		{
+			name:    "force leaves a malformed file alone",
+			legacy:  `{"mcpServers": {` + mine + `},}`,
+			opts:    agents.ApplyOpts{Force: true},
+			want:    `{"mcpServers": {` + mine + `},}`,
+			wantLog: "warning: windsurf: legacy config",
+		},
+		{
+			name:   "dry run",
+			legacy: `{"mcpServers": {` + mine + `, ` + gortex + `}}`,
+			opts:   agents.ApplyOpts{Force: true, DryRun: true},
+			want:   `{"mcpServers": {` + mine + `, ` + gortex + `}}`,
+		},
+		{
+			name:    "without force",
+			legacy:  `{"mcpServers": {` + mine + `, ` + gortex + `}}`,
+			want:    `{"mcpServers": {` + mine + `, ` + gortex + `}}`,
+			wantLog: "left in place",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, logs := agentstest.NewEnv(t)
+			legacy := legacyConfigPath(env.Home)
+			if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(legacy, []byte(tc.legacy), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := New().Apply(env, tc.opts); err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+
+			kept := legacy
+			want := tc.want
+			if want == "" {
+				if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+					t.Errorf("legacy file should be gone (err=%v)", err)
+				}
+				backups, _ := filepath.Glob(legacy + ".bak-*")
+				if len(backups) != 1 {
+					t.Fatalf("want one backup, got %v", backups)
+				}
+				kept, want = backups[0], tc.legacy
+			}
+			if got, err := os.ReadFile(kept); err != nil || string(got) != want {
+				t.Errorf("%s = %s (err=%v), want %s", kept, got, err, want)
+			}
+			if !strings.Contains(logs.String(), tc.wantLog) {
+				t.Errorf("log lacks %q:\n%s", tc.wantLog, logs.String())
+			}
+		})
 	}
 }

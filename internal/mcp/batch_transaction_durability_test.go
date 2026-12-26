@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -39,7 +40,15 @@ func TestAtomicBatchDurabilityOrderAndDirectoryDeduplication(t *testing.T) {
 	transactionID := "durability-order"
 	transactionDir := batchTransactionDir(transactionID)
 	transactionRoot := filepath.Dir(transactionDir)
+	var eventsMu sync.Mutex
 	var events []string
+	recordEvent := func(event string) {
+		eventsMu.Lock()
+		events = append(events, event)
+		eventsMu.Unlock()
+	}
+	// The committed batch can still be settling and cleaning up its journal in
+	// the background after runBatchTransaction returns.
 	s.batchDurabilityOverride = &batchDurabilityOps{
 		writeFile: func(path string, content []byte, mode os.FileMode) error {
 			base := filepath.Base(path)
@@ -49,29 +58,29 @@ func TestAtomicBatchDurabilityOrderAndDirectoryDeduplication(t *testing.T) {
 				if err := json.Unmarshal(content, &receipt); err != nil {
 					t.Fatalf("decode manifest event: %v", err)
 				}
-				events = append(events, fmt.Sprintf("manifest:%s:%s", receipt.Status, receipt.GraphStatus))
+				recordEvent(fmt.Sprintf("manifest:%s:%s", receipt.Status, receipt.GraphStatus))
 			case strings.HasPrefix(base, "before-"):
-				events = append(events, "backup:"+base)
+				recordEvent("backup:" + base)
 			default:
-				events = append(events, "target:"+base)
+				recordEvent("target:" + base)
 			}
 			return durableAtomicWriteFile(path, content, mode)
 		},
 		syncDirectory: func(path string) error {
 			switch filepath.Clean(path) {
 			case filepath.Clean(targetDir):
-				events = append(events, "sync:target")
+				recordEvent("sync:target")
 			case filepath.Clean(transactionDir):
-				events = append(events, "sync:journal")
+				recordEvent("sync:journal")
 			case filepath.Clean(transactionRoot):
-				events = append(events, "sync:journal-root")
+				recordEvent("sync:journal-root")
 			default:
-				events = append(events, "sync:"+filepath.Clean(path))
+				recordEvent("sync:" + filepath.Clean(path))
 			}
 			return syncBatchDirectory(path)
 		},
 		removeFile: func(path string) error {
-			events = append(events, "remove:"+filepath.Base(path))
+			recordEvent("remove:" + filepath.Base(path))
 			return os.Remove(path)
 		},
 	}
@@ -87,28 +96,32 @@ func TestAtomicBatchDurabilityOrderAndDirectoryDeduplication(t *testing.T) {
 		t.Fatalf("receipt = %+v", receipt)
 	}
 
-	backupA := durabilityEventIndex(events, "backup:before-0000.bin", -1)
-	backupB := durabilityEventIndex(events, "backup:before-0001.bin", backupA)
-	prepared := durabilityEventIndex(events, "manifest:prepared:", backupB)
-	preparedSync := durabilityEventIndex(events, "sync:journal", prepared)
-	firstTarget := durabilityEventIndex(events, "target:", preparedSync)
-	secondTarget := durabilityEventIndex(events, "target:", firstTarget)
-	targetSync := durabilityEventIndex(events, "sync:target", secondTarget)
-	committed := durabilityEventIndex(events, "manifest:committed:pending", targetSync)
-	finalManifest := durabilityEventIndex(events, "manifest:committed:fresh", committed)
-	finalManifestSync := durabilityEventIndex(events, "sync:journal", finalManifest)
-	firstRemove := durabilityEventIndex(events, "remove:", finalManifestSync)
+	s.DrainBackground()
+	eventsMu.Lock()
+	snapshot := append([]string(nil), events...)
+	eventsMu.Unlock()
+	backupA := durabilityEventIndex(snapshot, "backup:before-0000.bin", -1)
+	backupB := durabilityEventIndex(snapshot, "backup:before-0001.bin", backupA)
+	prepared := durabilityEventIndex(snapshot, "manifest:prepared:", backupB)
+	preparedSync := durabilityEventIndex(snapshot, "sync:journal", prepared)
+	firstTarget := durabilityEventIndex(snapshot, "target:", preparedSync)
+	secondTarget := durabilityEventIndex(snapshot, "target:", firstTarget)
+	targetSync := durabilityEventIndex(snapshot, "sync:target", secondTarget)
+	committed := durabilityEventIndex(snapshot, "manifest:committed:pending", targetSync)
+	finalManifest := durabilityEventIndex(snapshot, "manifest:committed:fresh", committed)
+	finalManifestSync := durabilityEventIndex(snapshot, "sync:journal", finalManifest)
+	firstRemove := durabilityEventIndex(snapshot, "remove:", finalManifestSync)
 	if backupA < 0 || backupB < 0 || prepared < 0 || preparedSync < 0 || firstTarget < 0 || secondTarget < 0 || targetSync < 0 || committed < 0 || finalManifest < 0 || finalManifestSync < 0 || firstRemove < 0 {
-		t.Fatalf("durability events are out of order: %v", events)
+		t.Fatalf("durability events are out of order: %v", snapshot)
 	}
 	var targetSyncs int
-	for _, event := range events {
+	for _, event := range snapshot {
 		if event == "sync:target" {
 			targetSyncs++
 		}
 	}
 	if targetSyncs != 1 {
-		t.Fatalf("target directory synced %d times for two same-directory edits; events=%v", targetSyncs, events)
+		t.Fatalf("target directory synced %d times for two same-directory edits; events=%v", targetSyncs, snapshot)
 	}
 }
 

@@ -518,6 +518,7 @@ type viewBatchFixtureBackend struct {
 	handled     bool
 	cancel      context.CancelFunc
 	batchCalls  []int
+	repoCalls   [][]string
 	searchCalls int
 }
 
@@ -529,8 +530,9 @@ func (b *viewBatchFixtureBackend) Search(string, int) []search.SearchResult {
 }
 func (b *viewBatchFixtureBackend) Count() int { return 0 }
 func (b *viewBatchFixtureBackend) Close()     {}
-func (b *viewBatchFixtureBackend) SearchViewBatchContext(_ context.Context, _ string, peers []search.Backend, limit int) ([][]search.SearchResult, bool) {
+func (b *viewBatchFixtureBackend) SearchViewBatchContext(_ context.Context, _ string, repoAllow []string, peers []search.Backend, limit int) ([][]search.SearchResult, bool) {
 	b.batchCalls = append(b.batchCalls, limit)
+	b.repoCalls = append(b.repoCalls, append([]string(nil), repoAllow...))
 	if b.cancel != nil {
 		b.cancel()
 	}
@@ -707,7 +709,7 @@ func TestSymbolSearcherViewBatchPreservesDuplicateGenerations(t *testing.T) {
 		t.Fatal("SymbolSearcherBackend does not expose the view batch capability")
 	}
 	peers := []search.Backend{stack.layers[0].Search, stack.layers[1].Search, stack.layers[1].Search}
-	got, handled := batcher.SearchViewBatchContext(context.Background(), viewProseQuery, peers, 20)
+	got, handled := batcher.SearchViewBatchContext(context.Background(), viewProseQuery, nil, peers, 20)
 	if !handled || len(got) != len(peers) || len(got[1]) == 0 || len(got[2]) == 0 {
 		t.Fatalf("batch result = %#v, handled=%v", got, handled)
 	}
@@ -724,7 +726,7 @@ func TestSymbolSearcherViewBatchPreservesDuplicateGenerations(t *testing.T) {
 func TestSymbolSearcherViewBatchRejectsMixedFamily(t *testing.T) {
 	stack := newViewStack(t)
 	batcher := stack.layers[0].Search.(search.ContextViewBatchSearcherBackend)
-	got, handled := batcher.SearchViewBatchContext(context.Background(), viewProseQuery,
+	got, handled := batcher.SearchViewBatchContext(context.Background(), viewProseQuery, nil,
 		[]search.Backend{stack.layers[0].Search, &viewBatchFixtureBackend{}}, 20)
 	if handled || got != nil {
 		t.Fatalf("mixed family result = %#v, handled=%v; want unsupported", got, handled)
@@ -736,7 +738,7 @@ func TestSymbolSearcherViewBatchCancellationIsAuthoritative(t *testing.T) {
 	batcher := stack.layers[0].Search.(search.ContextViewBatchSearcherBackend)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	got, handled := batcher.SearchViewBatchContext(ctx, viewProseQuery,
+	got, handled := batcher.SearchViewBatchContext(ctx, viewProseQuery, nil,
 		[]search.Backend{stack.layers[0].Search, stack.layers[1].Search}, 20)
 	if !handled || len(got) != 2 || got[0] != nil || got[1] != nil {
 		t.Fatalf("canceled batch result = %#v, handled=%v", got, handled)
@@ -761,5 +763,52 @@ func TestViewBaseTextLaneIgnoresVectorHits(t *testing.T) {
 	const query = "qqqunmatched"
 	if got := gatherIDs(e, query, 20); containsID(got, viewStayerID) {
 		t.Fatalf("the view's base text lane surfaced a vector-only hit; got %v", got)
+	}
+}
+
+func TestViewTextCandidatesForwardsRepoAllowToBatchAndRefill(t *testing.T) {
+	batch := &viewBatchFixtureBackend{handled: true, responses: map[int][][]search.SearchResult{
+		2: {
+			{{ID: "shared"}, {ID: "shared"}},
+			{{ID: "shared"}, {ID: "shared"}},
+		},
+		4: {
+			{{ID: "shared"}, {ID: "beta/a.go::One"}},
+			{{ID: "shared"}, {ID: "beta/b.go::Two"}},
+		},
+	}}
+	peer := &viewBatchFixtureBackend{}
+	e := &Engine{viewLayers: []ViewLayerSource{{Search: batch}, {Search: peer}}}
+
+	wantRepos := []string{"beta", "gamma"}
+	got, err := e.viewTextCandidatesContextErr(context.Background(), "query", 2, nil, nil, viewTextScope{repoAllow: wantRepos})
+	if err != nil {
+		t.Fatalf("viewTextCandidatesContextErr: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d hits, want 2: %#v", len(got), got)
+	}
+	if len(batch.repoCalls) != 2 {
+		t.Fatalf("batch repoCalls = %#v, want 2 calls (initial + refill)", batch.repoCalls)
+	}
+	for i, repos := range batch.repoCalls {
+		if len(repos) != len(wantRepos) || repos[0] != wantRepos[0] || repos[1] != wantRepos[1] {
+			t.Fatalf("call %d repoAllow = %v, want %v", i, repos, wantRepos)
+		}
+	}
+}
+
+func TestSymbolSearcherViewBatchContextAppliesRepoAllow(t *testing.T) {
+	stack := newViewStack(t)
+	batcher := stack.layers[0].Search.(search.ContextViewBatchSearcherBackend)
+	peers := []search.Backend{stack.layers[0].Search, stack.layers[1].Search}
+
+	got, handled := batcher.SearchViewBatchContext(context.Background(), viewProseQuery, []string{"other"}, peers, 20)
+	if !handled || len(got) != 2 || len(got[0]) != 0 || len(got[1]) != 0 {
+		t.Fatalf("other repo scope = %#v, handled=%v; want empty", got, handled)
+	}
+	got, handled = batcher.SearchViewBatchContext(context.Background(), viewProseQuery, []string{viewRepo}, peers, 20)
+	if !handled || len(got) != 2 || len(got[0]) == 0 || len(got[1]) == 0 {
+		t.Fatalf("%s repo scope = %#v, handled=%v; want hits", viewRepo, got, handled)
 	}
 }

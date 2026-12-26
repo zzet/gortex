@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/platform"
 )
 
 type closurePerfSample struct {
@@ -32,11 +33,11 @@ func measureClosurePerfAdvance(t *testing.T, label string, fixture deltaWriteSet
 	t.Helper()
 	waitBefore := fixture.builder.storeWaitMark()
 	walBefore := fixture.builder.Store.WALWriteMark()
-	cpuBefore := processCPUTime()
+	cpuBefore := platform.MarkProcessCPU()
 
 	generationID, report := fixture.advance(t, tree)
 
-	cpuAfter := processCPUTime()
+	cpuUsed, _ := platform.MarkProcessCPU().Since(cpuBefore)
 	split := fixture.builder.storeWaitMark().Split(waitBefore)
 	storeCounters, measured := fixture.builder.Store.TakeGenerationWriteCounters(generationID)
 	walDelta := store_sqlite.WALWrittenBetween(walBefore, fixture.builder.Store.WALWriteMark())
@@ -46,7 +47,7 @@ func measureClosurePerfAdvance(t *testing.T, label string, fixture deltaWriteSet
 	}
 	sqliteWriteMs := float64((split.VFS.WriterWALWriteTime + split.VFS.WriterMainWriteTime).Microseconds()) / 1000
 	sqliteReadMs := float64(split.ReadTxn.Microseconds()) / 1000
-	cpuMs := float64((cpuAfter - cpuBefore).Microseconds()) / 1000
+	cpuMs := float64(cpuUsed.Microseconds()) / 1000
 	passDuration := report.Duration - report.PlanningDuration
 	if passDuration < 0 {
 		passDuration = report.Duration

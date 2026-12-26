@@ -97,7 +97,8 @@ func TestUpgradeBackupCreatedWhenSpaceAllows(t *testing.T) {
 	created := events.only(t, MigrationBackupCreated)
 	require.Equal(t, backup, created.Detail)
 	require.Equal(t, 40, created.Version)
-	require.Equal(t, MigrationBackupCreated, events.phases()[0], "the backup precedes the first step")
+	require.Equal(t, []MigrationPhase{MigrationBackupStarted, MigrationBackupCreated}, events.phases()[:2],
+		"the backup is announced before the copy and precedes the first step")
 	require.Contains(t, events.phases(), MigrationStarted)
 
 	snap := readBackupSnapshot(t, backup)

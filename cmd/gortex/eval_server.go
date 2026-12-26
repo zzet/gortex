@@ -31,7 +31,7 @@ var (
 var evalServerCmd = &cobra.Command{
 	Use:   "eval-server",
 	Short: "Start the eval HTTP server for benchmarking",
-	Long:  "Starts an HTTP daemon wrapping Gortex MCP tools for evaluation. Exposes /health, /tool/{name}, /augment, and /stats endpoints.",
+	Long:  "Starts an HTTP daemon wrapping Gortex MCP tools for evaluation. Exposes /v1/health, /v1/tools/{name}, /v1/augment, and /v1/stats endpoints.",
 	RunE:  runEvalServer,
 }
 

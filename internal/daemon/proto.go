@@ -93,6 +93,10 @@ type HandshakeAck struct {
 	DefaultRepo   string `json:"default_repo,omitempty"`
 	ActiveProject string `json:"active_project,omitempty"`
 
+	// HookBatchEvidence advertises the batch proof format to installed hooks.
+	// Older daemons omit it; a hook must not infer support from a build string.
+	HookBatchEvidence string `json:"hook_batch_evidence,omitempty"`
+
 	// For clients that want to compare before trusting the connection.
 	DaemonVersion  string `json:"daemon_version,omitempty"`
 	DaemonInstance string `json:"daemon_instance,omitempty"` // changes on every daemon process start

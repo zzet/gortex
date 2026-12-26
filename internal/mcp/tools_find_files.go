@@ -106,6 +106,9 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 		phase = time.Now()
 	}
 	pf := s.resolvePathFilter(ctx, req, fieldQuery{})
+	if pf.err != nil {
+		return mcp.NewToolResultError(pf.err.Error()), nil
+	}
 	resolved, errResult := s.resolveScope(ctx, req, IntentLocate, pf.hasForeign)
 	if debug {
 		scopeMS = float64(time.Since(phase)) / float64(time.Millisecond)
