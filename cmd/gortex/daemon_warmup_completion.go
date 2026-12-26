@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"go.uber.org/zap"
@@ -15,6 +16,15 @@ import (
 // resolve pass that failed. A transient failure (a refused write, a busy
 // store) clears on the first retry; a persistent one stops after the last.
 var warmupCatchupRetryDelays = []time.Duration{10 * time.Second, time.Minute}
+
+var derivedCatchupRetryDelays = []time.Duration{10 * time.Minute, time.Hour}
+
+func catchupRetryDelays(warmup *warmupTimings) []time.Duration {
+	if warmup.derivedErr == nil || warmup.masterFailed {
+		return warmupCatchupRetryDelays
+	}
+	return slices.Concat(warmupCatchupRetryDelays, derivedCatchupRetryDelays)
+}
 
 // Client-facing reasons. Storage details stay in the daemon log.
 const (

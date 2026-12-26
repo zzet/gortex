@@ -528,6 +528,9 @@ func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) er
 	}
 	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
 	defer finishTopologyMutation(true)
+	if !master {
+		defer mi.limitRebindWaits(mi.retryBudget())()
+	}
 	refusedBefore := refusedRebinds(mi.graph)
 	if master {
 		// The gate's write side is held here, so the go.mod drain inside takes
@@ -564,12 +567,37 @@ func refusedRebinds(g graph.Store) int64 {
 	return 0
 }
 
-const derivationTries = 2
+const (
+	derivationTries       = 2
+	derivationRetryBudget = 5 * time.Second
+)
+
+func (mi *MultiIndexer) SetDerivationRetryBudgetForTest(budget time.Duration) {
+	mi.derivationBudget = budget
+}
+
+func (mi *MultiIndexer) retryBudget() time.Duration {
+	if mi.derivationBudget > 0 {
+		return mi.derivationBudget
+	}
+	return derivationRetryBudget
+}
+
+func (mi *MultiIndexer) limitRebindWaits(budget time.Duration) (restore func()) {
+	if limiter, ok := mi.graph.(interface {
+		LimitRebindWaits(time.Duration) func()
+	}); ok {
+		return limiter.LimitRebindWaits(budget)
+	}
+	return func() {}
+}
 
 func (mi *MultiIndexer) repeatRefusedDerivation(ctx context.Context, derive func()) error {
 	for try := 1; ; try++ {
 		before := refusedRebinds(mi.graph)
+		started := time.Now()
 		derive()
+		took := time.Since(started)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -580,6 +608,7 @@ func (mi *MultiIndexer) repeatRefusedDerivation(ctx context.Context, derive func
 			return fmt.Errorf("derive links: %w", resolver.ErrReindexWriteRefused)
 		}
 		mi.logger.Warn("indexer: the store refused a write of the derived links; deriving them again")
+		defer mi.limitRebindWaits(min(mi.retryBudget(), took))()
 	}
 }
 

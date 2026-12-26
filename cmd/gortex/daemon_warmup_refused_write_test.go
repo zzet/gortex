@@ -68,6 +68,20 @@ type refusingWriteStore struct {
 	scanned atomic.Bool
 	batches atomic.Int64
 	refused atomic.Int64
+	limited atomic.Bool
+	budgets []time.Duration
+}
+
+const testRetryBudget = 100 * time.Millisecond
+
+func (s *refusingWriteStore) LimitRebindWaits(budget time.Duration) (restore func()) {
+	s.budgets = append(s.budgets, budget)
+	s.limited.Store(true)
+	end := s.Store.LimitRebindWaits(budget)
+	return func() {
+		end()
+		s.limited.Store(false)
+	}
 }
 
 func (s *refusingWriteStore) BeginUnresolvedEdgeScan(ctx context.Context) (graph.UnresolvedEdgeScan, error) {
@@ -108,7 +122,11 @@ func (s *refusingWriteStore) ReindexEdgesTryApplied(batch []graph.EdgeReindex, m
 			panic(err)
 		}
 		defer release()
-		defer s.SetBusyRetryTimeoutForTest(40 * time.Millisecond)()
+		window := 40 * time.Millisecond
+		if s.limited.Load() {
+			window = time.Hour
+		}
+		defer s.SetBusyRetryTimeoutForTest(window)()
 	}
 	return s.Store.ReindexEdgesTryApplied(batch, maxWait)
 }
@@ -164,6 +182,7 @@ func runStart(t *testing.T, dir, repo string, refuse refusal, countFromOpen bool
 	idx := indexer.New(store, reg, config.Default().Index, logger)
 	mi := indexer.NewMultiIndexer(store, reg, idx.Search(), cm, logger)
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+	mi.SetDerivationRetryBudgetForTest(testRetryBudget)
 
 	start := &coldStart{store: store, logger: logger, logs: logs}
 	start.state = &daemonState{graph: store, indexer: idx, multiIndexer: mi, configManager: cm}
@@ -636,6 +655,10 @@ func TestRefusedDerivedWriteLeavesTheSameGraph(t *testing.T) {
 	assert.NoError(t, start.warmup.resolveErr)
 	assert.Equal(t, 2, start.derivedPasses())
 	assert.Len(t, start.reports(), 1)
+	controller := &realController{graph: start.store}
+	publishWarmupCompletion(t.Context(), start.state, controller, start.logger, indexer.NewViewBuildGate(), start.warmup, time.Millisecond, time.Second)
+	assert.True(t, controller.IsEnriched())
+	assert.False(t, controller.WarmupIncomplete())
 }
 
 func TestStartupThatKeepsLosingDerivedLinksStaysIncomplete(t *testing.T) {
@@ -655,9 +678,21 @@ func TestStartupThatKeepsLosingDerivedLinksStaysIncomplete(t *testing.T) {
 	require.True(t, controller.WarmupIncomplete())
 	require.True(t, start.state.multiIndexer.RelationsPending())
 
-	start.store.refuse.Store(refusal(refuseNone))
-	retryWarmupCatchup(t.Context(), start.state, controller, start.logger, start.warmup, time.Now(), []time.Duration{0})
+	quick, later := warmupCatchupRetryDelays, derivedCatchupRetryDelays
+	warmupCatchupRetryDelays, derivedCatchupRetryDelays = []time.Duration{0}, []time.Duration{0}
+	t.Cleanup(func() { warmupCatchupRetryDelays, derivedCatchupRetryDelays = quick, later })
+	start.store.refuse.Store(refusal(func(_ int64, moves []move) bool {
+		return start.derivedPasses() < 3 && slices.ContainsFunc(moves, toOutsideCall)
+	}))
+	retryWarmupCatchup(t.Context(), start.state, controller, start.logger, start.warmup, time.Now(), catchupRetryDelays(start.warmup))
+	require.Equal(t, 4, start.derivedPasses())
+	require.EqualValues(t, 3, start.store.Store.RefusedRebinds())
+	require.Len(t, start.store.budgets, 3, "the repeat and both catch-ups must have a budget")
+	for _, budget := range start.store.budgets {
+		require.LessOrEqual(t, budget, testRetryBudget)
+	}
 	require.True(t, controller.IsEnriched())
+	require.False(t, controller.WarmupIncomplete())
 	require.False(t, start.state.multiIndexer.RelationsPending())
 	missing, extra := want.differences(start.graph())
 	assert.Empty(t, missing, "missing after the retry")

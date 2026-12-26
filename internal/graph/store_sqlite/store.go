@@ -274,6 +274,7 @@ type storeCore struct {
 	// refusedRebinds counts the rebind batches dropped because writeMu stayed
 	// contended (RefusedRebinds).
 	refusedRebinds atomic.Int64
+	rebindWaits    atomic.Pointer[rebindWaitLimit]
 
 	// mutationReceipts is guarded only by writeMu, making Begin/End atomic
 	// with every durable graph write without another lock-ordering edge.

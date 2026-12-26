@@ -201,6 +201,7 @@ type MultiIndexer struct {
 	// write side while flags are propagated. globalPassMu independently prevents
 	// explicit/global derived runs from interleaving with one another.
 	batchMutationGate sync.RWMutex
+	derivationBudget  time.Duration
 	globalPassMu      sync.Mutex
 	// topologyBatch is the active RunRepositoryTopologyBatch, which repository
 	// teardown joins instead of waiting for it to release batchMutationGate.
