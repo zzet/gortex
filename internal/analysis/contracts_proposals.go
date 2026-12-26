@@ -543,12 +543,28 @@ func unresolvedCallNamed(to, name string) bool {
 	return suffix == name || suffix == "*."+name
 }
 
+// receiverBaseName reduces a stamped receiver type to its base type
+// spelling: references (&Book, &mut Book, &'a Book) and generics around
+// it do not change which type a call is on, but a module path prefix
+// (other::Book) is preserved — it names a different type than bare Book.
+func receiverBaseName(rt string) string {
+	for tok := range strings.FieldsFuncSeq(rt, func(r rune) bool {
+		return r == '&' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+	}) {
+		if tok == "mut" || strings.HasPrefix(tok, "'") {
+			continue
+		}
+		return bareOwner(tok)
+	}
+	return ""
+}
+
 // callOnOwner reports whether a call edge carries receiver evidence tying
 // it to owner: a typed receiver naming the owner, or self/self.* inside
 // a method of the owner itself.
 func callOnOwner(e *graph.Edge, caller *graph.Node, owner string) bool {
 	if rt, _ := e.Meta["receiver_type"].(string); rt != "" {
-		return bareOwner(rt) == bareOwner(owner)
+		return receiverBaseName(rt) == bareOwner(owner)
 	}
 	if r, _ := e.Meta["rust_recv"].(string); r == "self" || r == "Self" {
 		if callerOwner, has := nodeOwnerSegment(caller); has {

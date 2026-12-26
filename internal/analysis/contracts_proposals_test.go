@@ -308,6 +308,18 @@ func TestVerifyChanges_RustProposedUnenumerableTraitShadow(t *testing.T) {
 		"derived_clone_self_call": {
 			"#[derive(Clone)]\nstruct Book { title: u8 }\nimpl Book { fn duplicate(&self) -> Book { self.clone() } }\n",
 			"fn clone(&self, deep: bool) -> Book", VerifyStatusUnverified, "Book.duplicate"},
+		"borrowed_receiver": {
+			"#[derive(Clone)]\nstruct Book { title: u8 }\nfn caller(b: &Book) -> Book { b.clone() }\n",
+			"fn clone(&self, deep: bool) -> Book", VerifyStatusUnverified, "src/lib.rs::caller"},
+		"mut_borrowed_receiver": {
+			"#[derive(Clone)]\nstruct Book { title: u8 }\nfn caller(b: &mut Book) -> Book { b.clone() }\n",
+			"fn clone(&self, deep: bool) -> Book", VerifyStatusUnverified, "src/lib.rs::caller"},
+		"lifetime_borrowed_receiver": {
+			"#[derive(Clone)]\nstruct Book { title: u8 }\nfn caller<'a>(b: &'a Book) -> Book { b.clone() }\n",
+			"fn clone(&self, deep: bool) -> Book", VerifyStatusUnverified, "src/lib.rs::caller"},
+		"decoy_borrowed_other_receiver": {
+			"#[derive(Clone)]\nstruct Book { title: u8 }\nstruct Other { title: u8 }\nfn caller(o: &Other) -> Other { o.clone() }\n",
+			"fn clone(&self, deep: bool) -> Book", VerifyStatusChecked, "new method Book.clone"},
 		"decoy_other_receiver": {
 			"#[derive(Clone)]\nstruct Book { title: u8 }\nstruct Other { title: u8 }\nfn caller(o: Other) -> Other { o.clone() }\n",
 			"fn clone(&self, deep: bool) -> Book", VerifyStatusChecked, "new method Book.clone"},
