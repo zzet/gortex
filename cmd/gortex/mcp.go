@@ -758,13 +758,13 @@ func serveEmbeddedMCP(cmd *cobra.Command, logger *zap.Logger, start embeddedMCPS
 // The coalescing that makes an idle agent session cheap was built for the
 // daemon: a long-lived process where losing the last minute of accounting on
 // a crash is nothing against the ~37 KB sidecar transaction every read-only
-// tool call used to pay. A `gortex mcp` process is the
-// other shape — MCP hosts SIGKILL their stdio servers, and a whole session
-// can be shorter than the default window, which is the flat-file era's
-// "permanently empty under SIGKILLing MCP clients" bug all over again. So the
-// window here is savings.OneshotFlushInterval / savings.OneshotFlushMax, and
-// every graceful exit commits explicitly rather than relying on the stack's
-// teardown chain reaching its savings step.
+// tool call used to pay. A `gortex mcp` process is the other shape — MCP
+// hosts SIGKILL their stdio servers, and a whole session can be shorter than
+// the default window, which is the flat-file era's "permanently empty under
+// SIGKILLing MCP clients" bug all over again. So the window here is
+// savings.OneshotFlushInterval / savings.OneshotFlushMax, and every graceful
+// exit commits explicitly rather than relying on the stack's teardown chain
+// reaching its savings step.
 //
 // Returns a no-op closure when the server has no ledger wired (embedded
 // fixtures, persistence disabled), so the call site can defer it blind.

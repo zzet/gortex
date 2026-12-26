@@ -191,8 +191,8 @@ type Server struct {
 	// dropped by guardRepoRootSet, so each is logged once.
 	droppedGuardRoots sync.Map
 	// scopeWorkspace / scopeProject default-scope every query at this
-	// server instance to a single (workspace, project) tuple. Set by
-	// `gortex server --workspace <slug> [--scope-project <slug>]`.
+	// server instance to a single (workspace, project) tuple. Set from
+	// MultiRepoOptions.ScopeWorkspace and ScopeProject.
 	// Tool handlers consult these via the QueryScope() helper rather
 	// than reading the fields directly.
 	scopeWorkspace string
@@ -1598,8 +1598,7 @@ type MultiRepoOptions struct {
 	CheckoutLifecycle *indexer.CheckoutLifecycle
 	ActiveProject     string
 	// ScopeWorkspace is the workspace slug filter applied as the
-	// default scope on every query. Set by `gortex server --workspace
-	// <slug>`. Empty disables the filter.
+	// default scope on every query. Empty disables the filter.
 	ScopeWorkspace string
 	// ScopeProject narrows further inside ScopeWorkspace (no effect
 	// without it).
@@ -2556,7 +2555,7 @@ func (s *Server) resolveMemoryStores(scope string) []*memoryManager {
 }
 
 // WorkspaceScope returns the default workspace slug filter applied
-// to every query (set by `gortex server --workspace`). Empty
+// to every query (set from MultiRepoOptions.ScopeWorkspace). Empty
 // means no scope; tools that consult it should fall back to the
 // global multi-workspace view.
 func (s *Server) WorkspaceScope() string { return s.scopeWorkspace }

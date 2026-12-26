@@ -684,8 +684,8 @@ func requestDiffScope(req mcp.CallToolRequest) (scope, baseRef string, err error
 	return scope, baseRef, err
 }
 
-// For an unbound session (embedded stdio / `gortex server
-// --workspace` / legacy) it falls back to resolveRepoFilterArgs with
+// For an unbound session (embedded stdio / a workspace-scoped server /
+// legacy) it falls back to resolveRepoFilterArgs with
 // the active-project default applied. A nil result there still means
 // "no filter — all repos".
 func (s *Server) resolveRepoFilter(ctx context.Context, req mcp.CallToolRequest) (map[string]bool, bool, error) {

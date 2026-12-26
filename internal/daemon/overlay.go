@@ -38,9 +38,8 @@ const MainBranchName = "main"
 // log lines, or future on-disk representations.
 var branchNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_\-]{0,63}$`)
 
-// OverlayIdleTTLFromEnv resolves the idle-TTL setting that
-// `gortex server` / `gortex daemon` should construct their
-// OverlayManager with. Precedence:
+// OverlayIdleTTLFromEnv resolves the idle-TTL setting that the shared
+// server stack constructs its OverlayManager with. Precedence:
 //
 //  1. Caller-supplied override (non-zero).
 //  2. `GORTEX_OVERLAY_IDLE_TTL` env var, parsed by time.ParseDuration

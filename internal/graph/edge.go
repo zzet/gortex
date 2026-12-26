@@ -289,9 +289,8 @@ const (
 	// can answer "where does this value flow?" with a single graph
 	// walk instead of hand-tracing source.
 	//
-	// Local-binding ID convention. For language extractors that emit
-	// dataflow without materialising a graph node per local variable,
-	// edges target a synthetic ID of the form:
+	// Local-binding ID convention. Dataflow edges for a local variable
+	// target a synthetic ID of the form:
 	//
 	//   <ownerID>#local:<name>@+<offsetFromOwnerStartLine>
 	//
