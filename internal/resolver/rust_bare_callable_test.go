@@ -27,11 +27,13 @@ pub fn procedure() {}
 pub fn control() {}
 pub fn prepare() {}
 `,
-				"policy/tests/other.rs": `fn prepare() {}`,
+				"policy/tests/other.rs": `pub fn prepare() {}`,
 				file: `
 use std::sync::Arc;
 mod common;
+mod other;
 use common::*;
+use other::*;
 struct Registry;
 impl Registry {
     fn publish(&self) { Arc::new(1); }
@@ -61,10 +63,9 @@ fn call_local() { self::local(); }
 			require.Equal(t, []string{"policy/tests/common/mod.rs::procedure"}, callTargetsFromRust(g, file+"::qualified"))
 			require.Equal(t, []string{"policy/tests/common/mod.rs::control"}, callTargetsFromRust(g, file+"::fixture"))
 			require.Equal(t, []string{file + "::local"}, callTargetsFromRust(g, file+"::call_local"))
-			// The bare call follows the glob import of common; the
-			// qualified path has no such proof and stays unresolved.
-			require.Equal(t, []string{"policy/tests/common/mod.rs::prepare"}, callTargetsFromRust(g, file+"::ambiguous"))
-			require.Equal(t, []string{"unresolved::prepare"}, callTargetsFromRust(g, file+"::ambiguous_path"))
+			for _, name := range []string{"ambiguous", "ambiguous_path"} {
+				require.Equal(t, []string{"unresolved::prepare"}, callTargetsFromRust(g, file+"::"+name))
+			}
 			bare := callTargetsFromRust(g, file+"::bare")
 			require.Len(t, bare, 1)
 			require.Contains(t, []string{"policy/tests/common/mod.rs::procedure", "unresolved::procedure"}, bare[0])

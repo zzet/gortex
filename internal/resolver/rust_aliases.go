@@ -337,12 +337,6 @@ func expandRustUseTree(prefix, tree string) []rustUseBinding {
 	}
 
 	leaf, alias := splitRustUseAlias(tree)
-	if leaf == "*" {
-		if alias == "" && prefix != "" {
-			return []rustUseBinding{{source: prefix, local: "*"}}
-		}
-		return nil
-	}
 	if leaf == "" {
 		return nil
 	}

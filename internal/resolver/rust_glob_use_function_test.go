@@ -160,6 +160,49 @@ func TestRustGlobUseSwitchesWhenImportChangesOnSave(t *testing.T) {
 	require.Equal(t, "crates/app/src/b.rs::go", rustGlobCallTarget(t, g, caller))
 }
 
+func addRustGlobManifest(t *testing.T, g graph.Store, file, source string) {
+	t.Helper()
+	manifest, err := languages.NewTOMLExtractor().Extract(file, []byte(source))
+	require.NoError(t, err)
+	addRustExtraction(g, manifest)
+}
+
+// TestRustGlobUseFollowsCargoManifest: with the caller's manifest indexed,
+// its dependency tables decide which crate a glob head names. A renamed
+// dependency resolves to the checkout its path names, a same-named sibling
+// package does not, and an undeclared head resolves to nothing.
+func TestRustGlobUseFollowsCargoManifest(t *testing.T) {
+	const caller = "crates/app/src/ui/page.rs"
+	const real = "crates/db/src/connection.rs::get_conn"
+	for _, tc := range []struct {
+		name, source, deps string
+		want               string
+	}{
+		{name: "renamed dependency", source: "use db::connection::*; fn call() { get_conn(); }",
+			deps: "db = { package = \"lemon_db\", path = \"../db\" }", want: real},
+		{name: "bogus sibling package", source: "use lemon_db::connection::*; fn call() { get_conn(); }",
+			deps: "lemon_db = { path = \"../db\" }", want: real},
+		{name: "undeclared head", source: "use notdeclared::connection::*; fn call() { get_conn(); }",
+			deps: "", want: "unresolved::get_conn"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, _, _ := extractRustFixture(t, map[string]string{
+				caller:                                 tc.source,
+				"crates/db/src/lib.rs":                 "pub mod connection;",
+				"crates/db/src/connection.rs":          "pub fn get_conn() {}",
+				"crates/otherdb/src/connection.rs":     "pub fn get_conn() {}",
+				"crates/notdeclared/src/connection.rs": "pub fn get_conn() {}",
+			})
+			addRustGlobManifest(t, g, "crates/app/Cargo.toml", "[package]\nname = \"lemon_app\"\n[dependencies]\n"+tc.deps+"\n")
+			addRustGlobManifest(t, g, "crates/db/Cargo.toml", "[package]\nname = \"lemon_db\"\n")
+			addRustGlobManifest(t, g, "crates/otherdb/Cargo.toml", "[package]\nname = \"lemon_db\"\n")
+			addRustGlobManifest(t, g, "crates/notdeclared/Cargo.toml", "[package]\nname = \"notdeclared\"\n")
+			New(g).ResolveAll()
+			require.Equal(t, tc.want, rustGlobCallTarget(t, g, caller))
+		})
+	}
+}
+
 func rustGlobCallTarget(t *testing.T, g graph.Store, callerFile string) string {
 	t.Helper()
 	var e *graph.Edge

@@ -47,6 +47,9 @@ func (e *TOMLExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	seen := make(map[string]bool)
 	e.walk(root, src, filePath, fileNode.ID, result, seen)
+	if filepath.Base(filePath) == "Cargo.toml" {
+		stampRustCargoTables(src, result.Nodes)
+	}
 
 	return result, nil
 }

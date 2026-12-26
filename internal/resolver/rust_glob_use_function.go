@@ -52,6 +52,7 @@ func (r *Resolver) rustGlobUsedFunction(e *graph.Edge, name string, candidates [
 		return nil
 	}
 	globs := r.rustRewriteGlobAliases(e, caller, lookup.globs, lookup.seesFile)
+	var providers rustCargoProviders
 	_, in := rustFactoryModule(caller)
 	from := r.rustUsePlace(e.FilePath)
 	if !from.src && !strings.Contains(strings.TrimPrefix(e.FilePath, from.crate+"/"), "/") {
@@ -84,7 +85,19 @@ func (r *Resolver) rustGlobUsedFunction(e *graph.Edge, name string, candidates [
 			declared := r.rustUsePlace(n.FilePath).in(n)
 			matched, viaSuper := false, true
 			for _, glob := range globs {
-				if glob.inline != inline || !r.rustPathReaches(glob.path, place, n, 4) {
+				if glob.inline != inline {
+					continue
+				}
+				if !rustCrateKeyword(glob.path[0]) {
+					// A manifest in the graph decides which crate the
+					// head names: an undeclared dep, or one whose
+					// library lives elsewhere, matches nothing here.
+					providerFile, scoped := providers.lookup(r.cachedGetNode, caller.RepoPrefix, e.FilePath, glob.path[0])
+					if scoped && (providerFile == "" || declared.crate != r.rustUsePlace(providerFile).crate) {
+						continue
+					}
+				}
+				if !r.rustPathReaches(glob.path, place, n, 4) {
 					continue
 				}
 				if module, ok := r.rustModuleInCrate(glob.path, place, declared, n); ok && module == declared.module &&
@@ -125,7 +138,7 @@ func (r *Resolver) rustGlobUsedFunction(e *graph.Edge, name string, candidates [
 func (r *Resolver) rustRewriteGlobAliases(e *graph.Edge, caller *graph.Node, globs []rustGlobUse, seesFile bool) []rustGlobUse {
 	rewritten, copied := globs, false
 	for i := range rewritten {
-		for hop := range 3 {
+		for range 3 {
 			path := rewritten[i].path
 			if len(path) == 0 || rustCrateKeyword(path[0]) {
 				break
