@@ -81,9 +81,10 @@ func TestCallsFollowAnAddedOverride(t *testing.T) {
 				switch {
 				case parent != "":
 					head += tc.extends + parent
-					if tc.ext == "kt" {
+					switch tc.ext {
+					case "kt":
 						head += "()"
-					} else if tc.ext == "py" {
+					case "py":
 						head += ")"
 					}
 				case tc.ext == "go":
