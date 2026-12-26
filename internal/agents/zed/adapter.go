@@ -43,9 +43,10 @@ func (a *Adapter) Name() string    { return Name }
 func (a *Adapter) DocsURL() string { return DocsURL }
 
 // userSettingsPath returns the platform-specific Zed settings file.
-// Zed reads ~/.config/zed/settings.json on macOS as well as Linux,
-// honoring $XDG_CONFIG_HOME on both. Returns "" when Home is unset or
-// the OS is unsupported.
+// Zed reads ~/.config/zed/settings.json on macOS, and honors
+// $XDG_CONFIG_HOME on Linux only — see config_dir in Zed's
+// crates/paths/src/paths.rs. Returns "" when Home is unset or the OS
+// is unsupported.
 func userSettingsPath(home string) string {
 	return settingsPathForOS(runtime.GOOS, home, os.Getenv("XDG_CONFIG_HOME"))
 }
@@ -55,7 +56,11 @@ func settingsPathForOS(goos, home, xdgConfigHome string) string {
 		return ""
 	}
 	switch goos {
-	case "darwin", "linux":
+	case "darwin":
+		// Zed ignores XDG_CONFIG_HOME on macOS and always uses
+		// ~/.config/zed/settings.json.
+		return filepath.Join(home, ".config", "zed", "settings.json")
+	case "linux":
 		if xdg := strings.TrimSpace(xdgConfigHome); xdg != "" {
 			return filepath.Join(xdg, "zed", "settings.json")
 		}

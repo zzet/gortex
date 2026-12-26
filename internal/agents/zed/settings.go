@@ -33,9 +33,17 @@ func gortexServerEntry() map[string]any {
 	}
 }
 
+// utf8BOM is the byte-order mark some editors write at the head of a
+// settings file. It is not JSON, so it is skipped rather than being
+// mistaken for a broken file.
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
 // skipJSONSpace returns the first index at or after i that is not
 // whitespace or a JSONC comment.
 func skipJSONSpace(data []byte, i int) int {
+	if i == 0 && bytes.HasPrefix(data, utf8BOM) {
+		i = len(utf8BOM)
+	}
 	for i < len(data) {
 		switch data[i] {
 		case ' ', '\t', '\n', '\r':
@@ -268,6 +276,10 @@ func insertMember(data []byte, entries []jsonEntry, close int, key string, val a
 		sep = ",\n"
 	}
 	insert := sep + member + "\n" + lineIndent(data, close)
+	if bytes.Contains(data, []byte("\r\n")) {
+		// Keep a CRLF file's line endings rather than mixing in LFs.
+		insert = strings.ReplaceAll(insert, "\n", "\r\n")
+	}
 	out := make([]byte, 0, len(data)+len(insert))
 	out = append(out, data[:close]...)
 	out = append(out, insert...)
@@ -410,7 +422,7 @@ func removeGortexText(data []byte) ([]byte, bool, error) {
 
 func parseJSONCMap(data []byte) (map[string]any, bool) {
 	var root map[string]any
-	if err := json.Unmarshal(agents.StripJSONComments(data), &root); err != nil {
+	if err := json.Unmarshal(agents.StripJSONComments(bytes.TrimPrefix(data, utf8BOM)), &root); err != nil {
 		return nil, false
 	}
 	if root == nil {
@@ -431,7 +443,10 @@ func sortedKeys(m map[string]any) []string {
 func mergeZedSettings(w io.Writer, path string, opts agents.ApplyOpts) (agents.FileAction, error) {
 	entry := gortexServerEntry()
 	var data []byte
-	var backupData []byte
+	// original holds the bytes as they were on disk, kept for a .bak
+	// whenever zed's write would drop content we could not preserve.
+	var original []byte
+	backupReason := ""
 	existed := false
 	existingPerm := os.FileMode(0)
 
@@ -443,10 +458,11 @@ func mergeZedSettings(w io.Writer, path string, opts agents.ApplyOpts) (agents.F
 	switch {
 	case err == nil:
 		existed = true
+		original = read
 		if len(bytes.TrimSpace(read)) == 0 {
 			data = []byte("{}")
 		} else if root, ok := parseJSONCMap(read); !ok {
-			backupData = read
+			backupReason = "was malformed"
 			data = []byte("{}")
 		} else {
 			data = read
@@ -465,7 +481,11 @@ func mergeZedSettings(w io.Writer, path string, opts agents.ApplyOpts) (agents.F
 	out, changed, err := upsertGortexText(data, entry, opts.Force)
 	if err != nil {
 		// A file that parsed as JSONC but confused the span scanner is
-		// rewritten as plain JSON rather than left half-merged.
+		// rewritten as plain JSON rather than left half-merged. That
+		// rewrite drops the file's comments, so keep the original.
+		if backupReason == "" && original != nil {
+			backupReason = "could not be merged in place"
+		}
 		root, _ := parseJSONCMap(data)
 		if root == nil {
 			root = make(map[string]any)
@@ -503,8 +523,12 @@ func mergeZedSettings(w io.Writer, path string, opts agents.ApplyOpts) (agents.F
 		}
 		return agents.FileAction{Path: path, Action: action, Keys: keys}, nil
 	}
-	if backupData != nil {
-		_ = agents.AtomicWriteFile(path+".bak", backupData, 0o600)
+	if backupReason != "" && original != nil {
+		// Never overwrite the user's file when we could not first keep
+		// a copy of what we are about to drop.
+		if err := agents.AtomicWriteFile(path+".bak", original, 0o600); err != nil {
+			return agents.FileAction{}, fmt.Errorf("backup %s: %w", path+".bak", err)
+		}
 	}
 	perm := os.FileMode(0o644)
 	if existed && existingPerm != 0 {
@@ -518,8 +542,8 @@ func mergeZedSettings(w io.Writer, path string, opts agents.ApplyOpts) (agents.F
 		action = agents.ActionMerge
 	}
 	internalutil.Logf(w, "[gortex init] %s Zed settings %s", actionVerb(action), path)
-	if backupData != nil {
-		internalutil.Logf(w, "[gortex init] %s was malformed; backup saved to %s", path, path+".bak")
+	if backupReason != "" && original != nil {
+		internalutil.Logf(w, "[gortex init] %s %s; backup saved to %s", path, backupReason, path+".bak")
 	}
 	return agents.FileAction{Path: path, Action: action, Keys: keys}, nil
 }
@@ -531,10 +555,35 @@ func actionVerb(action agents.ActionKind) string {
 	return "created"
 }
 
+// isEmptyJSONObject reports whether data holds nothing but an empty JSON
+// object and whitespace. Comments deliberately count as content: a file
+// whose only other bytes are comments is kept, so they are not lost.
+func isEmptyJSONObject(data []byte) bool {
+	i := 0
+	skipSpace := func() {
+		for i < len(data) && (data[i] == ' ' || data[i] == '\t' || data[i] == '\n' || data[i] == '\r') {
+			i++
+		}
+	}
+	skipSpace()
+	if i >= len(data) || data[i] != '{' {
+		return false
+	}
+	i++
+	skipSpace()
+	if i >= len(data) || data[i] != '}' {
+		return false
+	}
+	i++
+	skipSpace()
+	return i == len(data)
+}
+
 // cleanupLegacySettings removes the gortex context_servers entry from
-// the pre-fix macOS settings file. When nothing else is left in the
-// file it is deleted; otherwise the file is rewritten with the entry
-// removed and the rest of its contents (including comments) preserved.
+// the pre-fix macOS settings file. When nothing but an empty object and
+// whitespace would be left the file is deleted; otherwise it is rewritten
+// with the entry removed and the rest of its contents (including comments)
+// preserved.
 func cleanupLegacySettings(w io.Writer, legacy string, opts agents.ApplyOpts) (*agents.FileAction, error) {
 	data, err := os.ReadFile(legacy)
 	if errors.Is(err, os.ErrNotExist) {
@@ -560,7 +609,19 @@ func cleanupLegacySettings(w io.Writer, legacy string, opts agents.ApplyOpts) (*
 	} else {
 		root["context_servers"] = servers
 	}
-	if len(root) == 0 {
+
+	out, changed, err := removeGortexText(data)
+	backup := false
+	if err != nil || !changed {
+		// Falling back to a plain JSON rewrite drops the file's
+		// comments, so it keeps a copy of the original.
+		out, err = json.MarshalIndent(root, "", "  ")
+		if err != nil {
+			return nil, fmt.Errorf("marshal %s: %w", legacy, err)
+		}
+		backup = true
+	}
+	if isEmptyJSONObject(out) {
 		if opts.DryRun {
 			return &agents.FileAction{Path: legacy, Action: agents.ActionWouldDelete}, nil
 		}
@@ -570,16 +631,14 @@ func cleanupLegacySettings(w io.Writer, legacy string, opts agents.ApplyOpts) (*
 		internalutil.Logf(w, "[gortex init] removed legacy Zed settings %s", legacy)
 		return &agents.FileAction{Path: legacy, Action: agents.ActionDelete}, nil
 	}
-
-	out, changed, err := removeGortexText(data)
-	if err != nil || !changed {
-		out, err = json.MarshalIndent(root, "", "  ")
-		if err != nil {
-			return nil, fmt.Errorf("marshal %s: %w", legacy, err)
-		}
-	}
 	if opts.DryRun {
 		return &agents.FileAction{Path: legacy, Action: agents.ActionWouldMerge, Keys: []string{"context_servers"}}, nil
+	}
+	if backup {
+		if err := agents.AtomicWriteFile(legacy+".bak", data, 0o600); err != nil {
+			return nil, fmt.Errorf("backup %s: %w", legacy+".bak", err)
+		}
+		internalutil.Logf(w, "[gortex init] %s could not be merged in place; backup saved to %s", legacy, legacy+".bak")
 	}
 	perm := os.FileMode(0o644)
 	if info, statErr := os.Stat(legacy); statErr == nil && info.Mode().Perm() != 0 {

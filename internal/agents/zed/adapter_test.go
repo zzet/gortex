@@ -1,6 +1,7 @@
 package zed
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 // top-level key is "context_servers" (not mcpServers or servers).
 // A regression here would silently break the integration.
 func TestZedUsesContextServersKey(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
 	env, _ := agentstest.NewEnv(t)
 	// Detection: create the per-OS settings dir so Detect() succeeds.
 	p := userSettingsPath(env.Home)
@@ -66,10 +68,10 @@ func TestZedSettingsPaths(t *testing.T) {
 			want: filepath.Join(home, ".config", "zed", "settings.json"),
 		},
 		{
-			name: "macOS honors XDG_CONFIG_HOME",
+			name: "macOS ignores XDG_CONFIG_HOME",
 			goos: "darwin",
 			xdg:  "/xdg",
-			want: filepath.Join("/xdg", "zed", "settings.json"),
+			want: filepath.Join(home, ".config", "zed", "settings.json"),
 		},
 		{
 			name: "Linux honors XDG_CONFIG_HOME",
@@ -181,7 +183,145 @@ func TestZedApplyPreservesExistingSettingsAndComments(t *testing.T) {
 	}
 }
 
+// TestZedApplyKeepsBOMAndCRLF: a leading UTF-8 BOM must not make the
+// file look broken, and a CRLF file keeps its line endings.
+func TestZedApplyKeepsBOMAndCRLF(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+	env, _ := agentstest.NewEnv(t)
+	p := userSettingsPath(env.Home)
+	if p == "" {
+		t.Skip("unsupported OS for zed test")
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bom := []byte{0xEF, 0xBB, 0xBF}
+	original := append(append([]byte{}, bom...), []byte("{\r\n  \"theme\": \"One Dark\"\r\n}\r\n")...)
+	if err := os.WriteFile(p, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(raw, bom) {
+		t.Fatalf("leading BOM was dropped:\n%q", raw)
+	}
+	if lfs, crlfs := bytes.Count(raw, []byte("\n")), bytes.Count(raw, []byte("\r\n")); lfs != crlfs {
+		t.Fatalf("lone LFs were mixed into a CRLF file (%d LF, %d CRLF):\n%q", lfs, crlfs, raw)
+	}
+	if _, err := os.Stat(p + ".bak"); err == nil {
+		t.Fatal("a BOM'd CRLF file should have merged in place, not been backed up and rewritten")
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(agents.StripJSONComments(bytes.TrimPrefix(raw, bom)), &cfg); err != nil {
+		t.Fatalf("merged settings are not valid JSONC: %v\n%s", err, raw)
+	}
+	servers, ok := cfg["context_servers"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing context_servers: %v", cfg)
+	}
+	if _, ok := servers["gortex"].(map[string]any); !ok {
+		t.Fatalf("gortex entry missing: %v", servers)
+	}
+}
+
+// TestZedBackupBeforeCommentDroppingRewrite covers the two paths that
+// cannot keep the user's bytes: a file that is not valid JSONC at all,
+// and a file that parses but whose root cannot be spliced into. Both
+// are rewritten as plain JSON, so both must leave settings.json.bak.
+func TestZedBackupBeforeCommentDroppingRewrite(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+	cases := []struct {
+		name     string
+		original string
+	}{
+		{
+			name:     "file is not valid JSONC",
+			original: "{\n  // my theme\n  \"theme\": \"One Dark\",\n",
+		},
+		{
+			// Valid JSON, but there is no object to splice into, so the
+			// in-place editor gives up and rewrites it.
+			name:     "root is not an object",
+			original: "null",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _ := agentstest.NewEnv(t)
+			p := userSettingsPath(env.Home)
+			if p == "" {
+				t.Skip("unsupported OS for zed test")
+			}
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(tc.original), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			bak, err := os.ReadFile(p + ".bak")
+			if err != nil {
+				t.Fatalf("missing backup: %v", err)
+			}
+			if string(bak) != tc.original {
+				t.Fatalf("backup = %q, want the original %q", bak, tc.original)
+			}
+			cfg := agentstest.ReadJSON(t, p)
+			servers, ok := cfg["context_servers"].(map[string]any)
+			if !ok {
+				t.Fatalf("missing context_servers after the rewrite: %v", cfg)
+			}
+			if _, ok := servers["gortex"].(map[string]any); !ok {
+				t.Fatalf("gortex entry missing: %v", servers)
+			}
+		})
+	}
+}
+
+// TestZedFailedBackupLeavesFileUntouched: a backup that cannot be
+// written must abort the merge rather than drop the original.
+func TestZedFailedBackupLeavesFileUntouched(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+	env, _ := agentstest.NewEnv(t)
+	p := userSettingsPath(env.Home)
+	if p == "" {
+		t.Skip("unsupported OS for zed test")
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	original := "{\n  // my theme\n  \"theme\": \"One Dark\",\n"
+	if err := os.WriteFile(p, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A directory where the backup should go makes that write fail.
+	if err := os.Mkdir(p+".bak", 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err == nil {
+		t.Fatal("apply succeeded even though the backup could not be written")
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != original {
+		t.Fatalf("settings file was modified despite the failed backup:\n%s", raw)
+	}
+}
+
 func TestZedLegacySettingsCleanup(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Run("deletes file when only gortex remains", func(t *testing.T) {
 		dir := t.TempDir()
 		legacy := filepath.Join(dir, "settings.json")
@@ -199,6 +339,43 @@ func TestZedLegacySettingsCleanup(t *testing.T) {
 		}
 		if _, err := os.Stat(legacy); !os.IsNotExist(err) {
 			t.Fatalf("legacy file still exists: %v", err)
+		}
+	})
+
+	t.Run("keeps a file whose only other content is a comment", func(t *testing.T) {
+		dir := t.TempDir()
+		legacy := filepath.Join(dir, "settings.json")
+		original := `// my notes about this file
+{
+  "context_servers": {
+    "gortex": {
+      "source": "custom",
+      "command": "gortex",
+      "args": ["mcp"]
+    }
+  }
+}
+`
+		if err := os.WriteFile(legacy, []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		action, err := cleanupLegacySettings(nil, legacy, agents.ApplyOpts{})
+		if err != nil {
+			t.Fatalf("cleanup: %v", err)
+		}
+		if action == nil || action.Action != agents.ActionMerge {
+			t.Fatalf("action = %+v, want merge (the comment keeps the file alive)", action)
+		}
+		raw, err := os.ReadFile(legacy)
+		if err != nil {
+			t.Fatalf("legacy file was deleted along with its comment: %v", err)
+		}
+		got := string(raw)
+		if !strings.Contains(got, "my notes about this file") {
+			t.Fatalf("the comment was lost:\n%s", got)
+		}
+		if strings.Contains(got, "gortex") {
+			t.Fatalf("gortex entry still present in legacy file:\n%s", got)
 		}
 	})
 
