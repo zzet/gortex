@@ -9,41 +9,51 @@ import (
 )
 
 // A pass that has too many waiting references looks only at those that outlive that. A
-// file with a much used type often has so many: most wait for the names of its methods,
-// which other types have too. The name of a type mostly belongs to one type, so its uses
-// can be told apart. Without a look at them, all of them would stay open when the file
-// comes back or the type moves to a new one.
+// file with a much used type often has so many: most wait for a few names of its methods,
+// which other types have too. When the file comes back or the type moves to a new one, the
+// references to what it declares newly are looked at nevertheless, except for those names.
+// A call that remembers its target stays parked until that is back: a function of the same
+// name in another file is no evidence that it has moved there.
 
-// newType is a type that a save has newly declared, with the keys under which the
-// references wait that name it. A call on a value waits under another key.
-type newType struct {
+// newDeclaration is a type that a save has newly declared, or the name of functions and
+// methods that a file did not have, with the keys under which the references wait that
+// name it. A call on a value waits under another key than the use of a type.
+type newDeclaration struct {
 	name, repo string
 	keys       []string
+	callable   bool
 }
 
-// newTypesOf returns the types that the files of a pass declare now and, as before says,
-// did not declare until the save. If before has nothing about a file, it returns none.
-func newTypesOf(paths []string, nodesByFile map[string][]*graph.Node, before map[string]DeclarationSurface) []newType {
-	var types []newType
-	for _, path := range paths {
-		surface, known := before[path]
-		if !known {
-			continue
-		}
-		for _, n := range nodesByFile[path] {
-			if !declaresType(n) {
+// newDeclarationsOf returns what the files of a pass declare now and, as before says, did
+// not declare until the save. If before has nothing about a file, it returns none.
+func newDeclarationsOf(paths []string, nodesByFile map[string][]*graph.Node, before map[string]DeclarationSurface) []newDeclaration {
+	var found []newDeclaration
+	seen := make(map[string]bool) // a type's name covers its constructors, a method's name all of that name
+	add := func(callable bool) {
+		for _, path := range paths {
+			surface, known := before[path]
+			if !known {
 				continue
 			}
-			keys := slices.DeleteFunc(graph.UnresolvedNameCandidateIDs(n), func(key string) bool {
-				_, declared := surface[key]
-				return declared || strings.Contains(key, graph.UnresolvedMarker+"*.")
-			})
-			if len(keys) > 0 {
-				types = append(types, newType{name: n.Name, repo: n.RepoPrefix, keys: keys})
+			for _, n := range nodesByFile[path] {
+				if n == nil || n.Name == "" || callable != (n.Kind == graph.KindFunction || n.Kind == graph.KindMethod) || !callable && !declaresType(n) {
+					continue
+				}
+				keys := slices.DeleteFunc(graph.UnresolvedNameCandidateIDs(n), func(key string) bool {
+					_, declared := surface[key]
+					return declared || !callable && strings.Contains(key, graph.UnresolvedMarker+"*.")
+				})
+				name := n.RepoPrefix + "\x00" + n.Name
+				if len(keys) > 0 && (!callable || !seen[name]) {
+					found = append(found, newDeclaration{name: n.Name, repo: n.RepoPrefix, keys: keys, callable: callable})
+					seen[name] = true
+				}
 			}
 		}
 	}
-	return types
+	add(false)
+	add(true)
+	return found
 }
 
 // declaresType reports whether n is a type that a file declares. The node that stands for
@@ -52,41 +62,68 @@ func declaresType(n *graph.Node) bool {
 	return n != nil && n.Name != "" && isTypeNodeKind(n.Kind) && n.Meta["synthetic"] != true
 }
 
-// addUsesOfNewTypes adds to admitted the references of rows that name one of types, the
-// rarest name first. The limit of a pass holds for them alone; over are the types beyond
-// it. If the repository has another type of the name, the references stay open, because
-// they do not say which one they mean.
-func addUsesOfNewTypes(g graph.Store, admitted, rows map[string][]*graph.Edge, types []newType) (over []string) {
-	uses := func(t newType) (n int) {
-		for _, key := range t.keys {
-			n += len(rows[key])
-		}
-		return n
+// addUsesOfNew adds to admitted the references of rows that name one of declared: first
+// those to types, then those to functions and methods, each the rarest name first. The
+// limit of a pass holds for them alone; over are the names beyond it. If the repository has
+// another type of a type's name, its uses stay open, because they do not say which one they
+// mean.
+func addUsesOfNew(g graph.Store, admitted, rows map[string][]*graph.Edge, declared []newDeclaration) (over []string) {
+	type waiting struct {
+		newDeclaration
+		uses int
+		rows map[string][]*graph.Edge
 	}
-	types = slices.DeleteFunc(slices.Clone(types), func(t newType) bool { return uses(t) == 0 })
-	slices.SortFunc(types, func(a, b newType) int {
-		return cmp.Or(uses(a)-uses(b), strings.Compare(a.name, b.name), strings.Compare(a.repo, b.repo))
+	var names []waiting
+	for _, d := range declared {
+		w := waiting{newDeclaration: d, rows: make(map[string][]*graph.Edge)}
+		for _, key := range d.keys {
+			for _, e := range rows[key] {
+				if !d.callable || graph.LastLink(e).ID == "" {
+					w.rows[key] = append(w.rows[key], e)
+					w.uses++
+				}
+			}
+		}
+		if w.uses > 0 {
+			names = append(names, w)
+		}
+	}
+	slices.SortFunc(names, func(a, b waiting) int {
+		if a.callable != b.callable {
+			if b.callable {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(a.uses-b.uses, strings.Compare(a.name, b.name), strings.Compare(a.repo, b.repo))
 	})
 	left := graph.MaxIncomingSourceCandidateRows
-	for _, t := range types {
-		same := 0
-		for _, n := range g.FindNodesByNameInRepo(t.name, t.repo) {
-			if declaresType(n) {
-				same++
-			}
-		}
-		if same != 1 {
+	for _, w := range names {
+		if !w.callable && !onlyTypeOfName(g, w.newDeclaration) {
 			continue
 		}
-		if left -= uses(t); left < 0 {
-			over = append(over, t.name)
+		if w.uses > left {
+			over = append(over, w.name)
 			continue
 		}
-		for _, key := range t.keys {
-			if len(rows[key]) > 0 {
-				admitted[key] = rows[key]
+		left -= w.uses
+		for key, uses := range w.rows {
+			if w.callable {
+				uses = append(slices.Clone(admitted[key]), uses...) // the others remember a target that is back
 			}
+			admitted[key] = uses
 		}
 	}
 	return over
+}
+
+// onlyTypeOfName reports whether the repository of d has no other type of its name.
+func onlyTypeOfName(g graph.Store, d newDeclaration) bool {
+	same := 0
+	for _, n := range g.FindNodesByNameInRepo(d.name, d.repo) {
+		if declaresType(n) {
+			same++
+		}
+	}
+	return same == 1
 }
