@@ -129,22 +129,19 @@ func (e *RustExtractor) Extensions() []string { return []string{".rs"} }
 // --- Deferred match buffers ----------------------------------------
 
 type rustDeferredCall struct {
+	// Join stored uses to this expression, even for calls sharing a line.
+	callSpan   rustSpanKey
+	projection rustCallProjection
+
 	name          string
 	receiver      string // selector receiver text (empty for plain/path calls)
 	receiverChain string // qualified factory followed by method names, from the AST
 	selfField     string // parsed, whitespace-independent self-rooted field chain
 	path          string // full scoped_identifier text for path calls (e.g. "Foo::new", "crate::util::helper"); "" otherwise
 	line          int
-	callSpan      rustSpanKey // byte span of the call expression; joins this deferred call to its AST record
-
-	// projection records field/index/?/await projections of the
-	// return value (see rust_projection_usage.go), filled by one
-	// post-capture pass and stamped beside returnUsage at emission.
-	projection rustCallProjection
-
-	isSelector   bool
-	localBinding bool // bare call on a lexically bound value
-	isBareCall   bool // parsed identifier rather than a selector, path, or macro
+	isSelector    bool
+	localBinding  bool // bare call on a lexically bound value
+	isBareCall    bool // parsed identifier rather than a selector, path, or macro
 	// returnUsage is how the call site consumes the return value
 	// (graph.ReturnUsage* label), classified at capture time and
 	// stamped as edge Meta on the EdgeCalls emitted for this site.
