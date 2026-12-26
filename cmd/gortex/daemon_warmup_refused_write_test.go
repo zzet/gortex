@@ -64,24 +64,29 @@ func toOutsideCall(m move) bool { return strings.HasPrefix(m.to, "external-call:
 // when its writer stays busy for longer than a rebind waits.
 type refusingWriteStore struct {
 	*store_sqlite.Store
+	*refusals
+	limited bool
+}
+
+type refusals struct {
 	refuse  atomic.Value // refusal
 	scanned atomic.Bool
 	batches atomic.Int64
 	refused atomic.Int64
-	limited atomic.Bool
 	budgets []time.Duration
+}
+
+func newRefusingWriteStore(store *store_sqlite.Store, refuse refusal) *refusingWriteStore {
+	s := &refusingWriteStore{Store: store, refusals: &refusals{}}
+	s.refuse.Store(refuse)
+	return s
 }
 
 const testRetryBudget = 100 * time.Millisecond
 
-func (s *refusingWriteStore) LimitRebindWaits(budget time.Duration) (restore func()) {
+func (s *refusingWriteStore) WithRebindWaitBudget(budget time.Duration) graph.Store {
 	s.budgets = append(s.budgets, budget)
-	s.limited.Store(true)
-	end := s.Store.LimitRebindWaits(budget)
-	return func() {
-		end()
-		s.limited.Store(false)
-	}
+	return &refusingWriteStore{Store: s.Store.WithRebindWaitBudget(budget).(*store_sqlite.Store), refusals: s.refusals, limited: true}
 }
 
 func (s *refusingWriteStore) BeginUnresolvedEdgeScan(ctx context.Context) (graph.UnresolvedEdgeScan, error) {
@@ -123,7 +128,7 @@ func (s *refusingWriteStore) ReindexEdgesTryApplied(batch []graph.EdgeReindex, m
 		}
 		defer release()
 		window := 40 * time.Millisecond
-		if s.limited.Load() {
+		if s.limited {
 			window = time.Hour
 		}
 		defer s.SetBusyRetryTimeoutForTest(window)()
@@ -169,8 +174,7 @@ func runStart(t *testing.T, dir, repo string, refuse refusal, countFromOpen bool
 	backend, err := store_sqlite.Open(filepath.Join(dir, "store.sqlite"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, backend.Close()) })
-	store := &refusingWriteStore{Store: backend}
-	store.refuse.Store(refuse)
+	store := newRefusingWriteStore(backend, refuse)
 	store.scanned.Store(countFromOpen)
 	cm, err := config.NewConfigManager(filepath.Join(dir, "config.yaml"))
 	require.NoError(t, err)
@@ -676,6 +680,7 @@ func TestStartupThatKeepsLosingDerivedLinksStaysIncomplete(t *testing.T) {
 	require.True(t, owed)
 	require.False(t, controller.IsEnriched())
 	require.True(t, controller.WarmupIncomplete())
+	require.Equal(t, derivedIncompleteRetrying, start.warmup.incompleteReason(true))
 	require.True(t, start.state.multiIndexer.RelationsPending())
 
 	quick, later := warmupCatchupRetryDelays, derivedCatchupRetryDelays
@@ -686,6 +691,8 @@ func TestStartupThatKeepsLosingDerivedLinksStaysIncomplete(t *testing.T) {
 	}))
 	retryWarmupCatchup(t.Context(), start.state, controller, start.logger, start.warmup, time.Now(), catchupRetryDelays(start.warmup))
 	require.Equal(t, 4, start.derivedPasses())
+	require.Equal(t, 2, start.logs.FilterMessage("indexer: startup derivation retry released mutation admission").Len())
+	require.Zero(t, start.logs.FilterMessage("indexer: startup resolve retry released mutation admission").Len(), "the catch-up must not resolve references again")
 	require.EqualValues(t, 3, start.store.Store.RefusedRebinds())
 	require.Len(t, start.store.budgets, 3, "the repeat and both catch-ups must have a budget")
 	for _, budget := range start.store.budgets {
@@ -759,8 +766,7 @@ func TestRefusedDerivedWriteOfALateRepository(t *testing.T) {
 			if persistent {
 				refuse = func(_ int64, moves []move) bool { return slices.ContainsFunc(moves, toOutsideCall) }
 			}
-			store := &refusingWriteStore{Store: openWarmupWorkStore(t)}
-			store.refuse.Store(refuse)
+			store := newRefusingWriteStore(openWarmupWorkStore(t), refuse)
 			s := newLateStartOn(t, store.Store, store, lateStartConfig(t, first))
 			s.at("end_batch", func() { s.add(t, late) })
 			s.run(context.Background(), t)

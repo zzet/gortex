@@ -516,15 +516,6 @@ func (mi *MultiIndexer) RunGlobalResolveContext(ctx context.Context) error {
 //
 // Edits and watcher batches wait for the whole pass; the hold is logged.
 func (mi *MultiIndexer) RetryStartupResolve(ctx context.Context, master bool) error {
-	return mi.retryStartupResolve(ctx, master)
-}
-
-func (mi *MultiIndexer) RetryStartupDerivation(ctx context.Context) error {
-	defer mi.limitRebindWaits(mi.retryBudget())()
-	return mi.retryStartupResolve(ctx, false)
-}
-
-func (mi *MultiIndexer) retryStartupResolve(ctx context.Context, master bool) error {
 	mi.batchMutationGate.Lock()
 	held := time.Now()
 	defer func() {
@@ -589,20 +580,44 @@ func (mi *MultiIndexer) retryBudget() time.Duration {
 	return derivationRetryBudget
 }
 
-func (mi *MultiIndexer) limitRebindWaits(budget time.Duration) (restore func()) {
+func (mi *MultiIndexer) graphWithRebindBudget(budget time.Duration) graph.Store {
 	if limiter, ok := mi.graph.(interface {
-		LimitRebindWaits(time.Duration) func()
+		WithRebindWaitBudget(time.Duration) graph.Store
 	}); ok {
-		return limiter.LimitRebindWaits(budget)
+		return limiter.WithRebindWaitBudget(budget)
 	}
-	return func() {}
+	return mi.graph
 }
 
-func (mi *MultiIndexer) repeatRefusedDerivation(ctx context.Context, derive func()) error {
+func (mi *MultiIndexer) RetryStartupDerivation(ctx context.Context) error {
+	mi.batchMutationGate.Lock()
+	held := time.Now()
+	defer func() {
+		mi.batchMutationGate.Unlock()
+		mi.logger.Info("indexer: startup derivation retry released mutation admission", zap.Duration("held", time.Since(held)))
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
+	defer finishTopologyMutation(true)
+	refusedBefore := refusedRebinds(mi.graph)
+	mi.runGlobalGraphPassesOn(ctx, mi.graphWithRebindBudget(mi.retryBudget()), nil, false)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if refusedRebinds(mi.graph) != refusedBefore {
+		return fmt.Errorf("derive links: %w", resolver.ErrReindexWriteRefused)
+	}
+	return nil
+}
+
+func (mi *MultiIndexer) repeatRefusedDerivation(ctx context.Context, derive func(graph.Store)) error {
+	g := mi.graph
 	for try := 1; ; try++ {
 		before := refusedRebinds(mi.graph)
 		started := time.Now()
-		derive()
+		derive(g)
 		took := time.Since(started)
 		if err := ctx.Err(); err != nil {
 			return err
@@ -614,7 +629,7 @@ func (mi *MultiIndexer) repeatRefusedDerivation(ctx context.Context, derive func
 			return fmt.Errorf("derive links: %w", resolver.ErrReindexWriteRefused)
 		}
 		mi.logger.Warn("indexer: the store refused a write of the derived links; deriving them again")
-		defer mi.limitRebindWaits(min(mi.retryBudget(), took))()
+		g = mi.graphWithRebindBudget(min(mi.retryBudget(), took))
 	}
 }
 

@@ -274,7 +274,6 @@ type storeCore struct {
 	// refusedRebinds counts the rebind batches dropped because writeMu stayed
 	// contended (RefusedRebinds).
 	refusedRebinds atomic.Int64
-	rebindWaits    atomic.Pointer[rebindWaitLimit]
 
 	// mutationReceipts is guarded only by writeMu, making Begin/End atomic
 	// with every durable graph write without another lock-ordering edge.
@@ -719,6 +718,10 @@ type Store struct {
 	// with WithReadContext stops such a read within one page of the context
 	// ending, and so releases its WAL snapshot. Nil reads with no deadline.
 	readCtx context.Context
+
+	// rebindWaits, when set, limits how long this handle's rebinds wait for the
+	// writer in total. Other handles keep their full wait.
+	rebindWaits *rebindWaitLimit
 
 	// Pool selection belongs to this read binding, never to the shared core.
 	backgroundRead bool

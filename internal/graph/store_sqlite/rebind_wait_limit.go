@@ -4,24 +4,24 @@ import (
 	"context"
 	"sync/atomic"
 	"time"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 const spentRebindWait = 50 * time.Millisecond
 
 type rebindWaitLimit struct{ left atomic.Int64 }
 
-func (s *Store) LimitRebindWaits(budget time.Duration) (restore func()) {
-	if s.coreless() {
-		return func() {}
-	}
-	limit := &rebindWaitLimit{}
-	limit.left.Store(int64(budget))
-	prev := s.rebindWaits.Swap(limit)
-	return func() { s.rebindWaits.CompareAndSwap(limit, prev) }
+func (s *Store) WithRebindWaitBudget(budget time.Duration) graph.Store {
+	limited := *s
+	limited.ownsCore = false
+	limited.rebindWaits = &rebindWaitLimit{}
+	limited.rebindWaits.left.Store(int64(budget))
+	return &limited
 }
 
 func (s *Store) lockForRebind(window time.Duration, outlastIndexBuild bool) error {
-	limit := s.rebindWaits.Load()
+	limit := s.rebindWaits
 	if limit == nil {
 		return s.writeMu.lockWithin(window, outlastIndexBuild)
 	}

@@ -139,8 +139,8 @@ func TestMultiIndexer_GlobalGraphPassPipeline_Idempotent(t *testing.T) {
 	require.Greater(t, testsBefore, 0)
 
 	// Re-run the global passes. None of the three should add duplicates.
-	mi.runGlobalGraphPasses(context.Background(), nil, false)
-	mi.runGlobalGraphPasses(context.Background(), nil, false)
+	mi.runGlobalGraphPasses(context.Background(), mi.graph, nil, false)
+	mi.runGlobalGraphPasses(context.Background(), mi.graph, nil, false)
 
 	assert.Equal(t, implsBefore, countEdges(g, graph.EdgeImplements),
 		"InferImplements re-emission should be idempotent")
@@ -286,7 +286,7 @@ func setupForeignRepoRetargetFrontier(t *testing.T) (*MultiIndexer, graph.Store)
 // never gone.
 func TestScopedGlobalPassKeepsForeignRepoRetargetFrontier(t *testing.T) {
 	mi, g := setupForeignRepoRetargetFrontier(t)
-	mi.runGlobalGraphPasses(context.Background(), map[string]struct{}{"repo-a": {}}, false)
+	mi.runGlobalGraphPasses(context.Background(), mi.graph, map[string]struct{}{"repo-a": {}}, false)
 	if findEdge(g, graph.EdgeTests, "repo-b/main_test.go::TestBeta", "repo-b/main.go::Beta") != nil {
 		return // projected outright — even better than deferred
 	}
@@ -306,7 +306,7 @@ func TestScopedGlobalPassKeepsForeignRepoRetargetFrontier(t *testing.T) {
 // perf win of the cold-path discard, without the unsafe scoped case.
 func TestFullCoverageGlobalPassDiscardsAllRetargetFrontiers(t *testing.T) {
 	mi, g := setupForeignRepoRetargetFrontier(t)
-	mi.runGlobalGraphPasses(context.Background(), nil, false)
+	mi.runGlobalGraphPasses(context.Background(), mi.graph, nil, false)
 	if findEdge(g, graph.EdgeTests, "repo-b/main_test.go::TestBeta", "repo-b/main.go::Beta") == nil {
 		t.Fatalf("full-coverage batch must project the rebound test call")
 	}

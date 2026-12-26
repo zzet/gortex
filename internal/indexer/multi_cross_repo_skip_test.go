@@ -96,7 +96,7 @@ func TestMultiIndexerSingleRepoGlobalPassSkipsCrossRepoCandidates(t *testing.T) 
 					assert.Empty(t, logs.FilterMessage("global pass: cross-repo edges").All())
 					return
 				}
-				mi.runGlobalGraphPasses(context.Background(), nil, false)
+				mi.runGlobalGraphPasses(context.Background(), mi.graph, nil, false)
 				assert.Zero(t, store.candidateCalls)
 				assertSingleRepoCrossRepoSkip(t, logs)
 			})
@@ -114,7 +114,7 @@ func TestMultiIndexerMultiRepoGlobalPassKeepsCrossRepoCandidateCount(t *testing.
 			}, []*graph.Edge{{From: "a/a.go::A", To: "b/b.go::B", Kind: graph.EdgeCalls, FilePath: "a/a.go", Line: 1}})
 			core, logs := observer.New(zap.InfoLevel)
 			mi := NewMultiIndexer(store, newTestRegistry(), search.NewNull(), newTestConfigManager(t), zap.New(core))
-			mi.runGlobalGraphPasses(context.Background(), nil, false)
+			mi.runGlobalGraphPasses(context.Background(), mi.graph, nil, false)
 			assert.Equal(t, 1, store.candidateCalls)
 			require.Len(t, logs.FilterMessage("global pass: cross-repo edges").All(), 1)
 			assert.NotContains(t, logs.FilterMessage("global pass: cross-repo edges").All()[0].ContextMap(), "skipped")
@@ -149,7 +149,7 @@ func TestMultiIndexerCrossRepoTrackThenUntrackSkipsLaterFullPass(t *testing.T) {
 			// enrichment must be materialised by that repository's scoped pass.
 			store.AddEdge(&graph.Edge{From: from, To: to, Kind: graph.EdgeCalls, FilePath: "repo-a/main.go", Line: 20})
 			store.candidateCalls, store.scopedCalls = 0, 0
-			mi.runGlobalGraphPasses(ctx, map[string]struct{}{"repo-b": {}}, false)
+			mi.runGlobalGraphPasses(ctx, mi.graph, map[string]struct{}{"repo-b": {}}, false)
 			assert.Zero(t, store.candidateCalls)
 			assert.Equal(t, 1, store.scopedCalls)
 			edge := findEdge(store, graph.EdgeCrossRepoCalls, from, to)
@@ -167,7 +167,7 @@ func TestMultiIndexerCrossRepoTrackThenUntrackSkipsLaterFullPass(t *testing.T) {
 			require.Equal(t, []string{"repo-a"}, store.RepoPrefixes())
 			store.candidateCalls = 0
 			logs.TakeAll()
-			mi.runGlobalGraphPasses(ctx, nil, false)
+			mi.runGlobalGraphPasses(ctx, mi.graph, nil, false)
 			assert.Zero(t, store.candidateCalls)
 			assertSingleRepoCrossRepoSkip(t, logs)
 		})

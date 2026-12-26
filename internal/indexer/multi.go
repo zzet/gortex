@@ -3061,8 +3061,8 @@ func (mi *MultiIndexer) EndBatchContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return mi.repeatRefusedDerivation(ctx, func() {
-		mi.runGlobalGraphPasses(ctx, state.scope, state.censusEligible)
+	return mi.repeatRefusedDerivation(ctx, func(g graph.Store) {
+		mi.runGlobalGraphPasses(ctx, g, state.scope, state.censusEligible)
 	})
 }
 
@@ -3097,12 +3097,13 @@ func (mi *MultiIndexer) ResetBatch() {
 // that already own topology call runGlobalGraphPassesTopologyHeld directly.
 func (mi *MultiIndexer) runGlobalGraphPasses(
 	ctx context.Context,
+	g graph.Store,
 	scope map[string]struct{},
 	censusEligible bool,
 ) {
 	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
 	defer finishTopologyMutation(true)
-	mi.runGlobalGraphPassesTopologyHeld(ctx, scope, censusEligible)
+	mi.runGlobalGraphPassesOn(ctx, g, scope, censusEligible)
 }
 
 // fullCoverageGlobalPass reports whether the pass frontier covers the complete
@@ -3121,14 +3122,23 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	scope map[string]struct{},
 	censusEligible bool,
 ) {
+	mi.runGlobalGraphPassesOn(ctx, mi.graph, scope, censusEligible)
+}
+
+func (mi *MultiIndexer) runGlobalGraphPassesOn(
+	ctx context.Context,
+	g graph.Store,
+	scope map[string]struct{},
+	censusEligible bool,
+) {
 	mi.globalPassMu.Lock()
 	defer mi.globalPassMu.Unlock()
-	if mi.graph == nil {
+	if g == nil {
 		return
 	}
 	fullCoverage := fullCoverageGlobalPass(scope, censusEligible)
 	reporter := progress.FromContext(ctx)
-	r := resolver.New(mi.graph)
+	r := resolver.New(g)
 	// Unconditional per-sub-pass timing. These global passes run serially and
 	// were previously logged only when a pass emitted edges, so a slow but
 	// low-yield pass left no breadcrumb — the source of the multi-minute
@@ -3167,7 +3177,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 		if !fullCoverage {
 			scopedTypeIfaceIDs = make(map[string]bool)
 			for _, id := range graph.ReadRepoNodeIDsByKinds(
-				mi.graph,
+				g,
 				scopedRepoPrefixes,
 				[]graph.NodeKind{graph.KindType, graph.KindInterface},
 			) {
@@ -3202,7 +3212,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	// census that takes ~11s against a checkpointed store was measured at
 	// ~533s in-run. Drain the log once at this boundary so every pass below
 	// reads the main file.
-	if cp, ok := mi.graph.(interface{ CheckpointWAL() error }); ok {
+	if cp, ok := g.(interface{ CheckpointWAL() error }); ok {
 		cpStart := time.Now()
 		err := cp.CheckpointWAL()
 		mi.logger.Info("global passes: WAL checkpoint at read boundary",
@@ -3240,7 +3250,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 		zap.Duration("elapsed", time.Since(overStart)))
 	passStart("test_edges")
 	testStart := time.Now()
-	marked, emitted := markTestSymbolsAndEmitEdgesScoped(mi.graph, scanPrefixes)
+	marked, emitted := markTestSymbolsAndEmitEdgesScoped(g, scanPrefixes)
 	mi.logger.Info("global pass: test edges",
 		zap.Int("test_symbols", marked),
 		zap.Int("edges", emitted),
@@ -3258,14 +3268,14 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	// Seeds from already-stamped entry points, so cost is O(seed
 	// subtree) and language-gated — safe to run unscoped here like the
 	// other global passes; the watcher path uses the Scoped variant.
-	if ctrl := entrypoints.PropagateEntryPointsDownHierarchy(mi.graph); ctrl > 0 {
+	if ctrl := entrypoints.PropagateEntryPointsDownHierarchy(g); ctrl > 0 {
 		mi.logger.Info("global pass: entry-point hierarchy",
 			zap.Int("stamped", ctrl),
 			zap.Duration("elapsed", time.Since(ctrlStart)))
 	}
 	passStart("capability_edges")
 	capStart := time.Now()
-	capRe, capEp, capFa := synthesizeCapabilityEdgesScoped(mi.graph, scanPrefixes)
+	capRe, capEp, capFa := synthesizeCapabilityEdgesScoped(g, scanPrefixes)
 	mi.logger.Info("global pass: capability edges",
 		zap.Int("reads_env", capRe),
 		zap.Int("executes_process", capEp),
@@ -3317,7 +3327,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 		// incremental edge sets diverge for any repo whose configured
 		// threshold differs from the workspace maximum.
 		detectStart := time.Now()
-		cs, cloneBaseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, mi.graph, idx.repoPrefix, idx.cloneThreshold(), nil)
+		cs, cloneBaseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, g, idx.repoPrefix, idx.cloneThreshold(), nil)
 		cloneDetectElapsed += time.Since(detectStart)
 		if cs.Items > 0 {
 			mi.logger.Info("clone edges emitted (global)",
@@ -3336,7 +3346,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 		// baselines take the existing bounded Rebuild fallback.
 		rebuildStart := time.Now()
 		if idx.cloneIndex != nil {
-			idx.cloneIndex.AdoptBaselineOrRebuild(mi.graph, idx.repoPrefix, cloneBaseline)
+			idx.cloneIndex.AdoptBaselineOrRebuild(g, idx.repoPrefix, cloneBaseline)
 			clonesRebuilt++
 		}
 		cloneRebuildElapsed += time.Since(rebuildStart)
@@ -3365,7 +3375,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	// the raw whole store while synthesizer execution keeps the scoped view.
 	fwStart := time.Now()
 	fwRep := resolver.RunFrameworkSynthesizersScopedWithCensusAndSelection(
-		mi.graph,
+		g,
 		changedPrefixes,
 		censusEligible,
 		mi.frameworkSynthesizerSelection(changedPrefixes),
@@ -3389,9 +3399,9 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	extEnabled := mi.externalCallSynthesisEnabled()
 	extCalls := 0
 	if fullCoverage {
-		extCalls = resolver.SynthesizeExternalCalls(mi.graph, extEnabled)
+		extCalls = resolver.SynthesizeExternalCalls(g, extEnabled)
 	} else {
-		extCalls = resolver.SynthesizeExternalCallsForRepos(mi.graph, extEnabled, scanPrefixes)
+		extCalls = resolver.SynthesizeExternalCallsForRepos(g, extEnabled, scanPrefixes)
 	}
 	mi.logger.Info("global pass: external-call synthesis",
 		zap.Int("edges", extCalls),
@@ -3406,9 +3416,9 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	crossRepoEdges := 0
 	skipped := false
 	if fullCoverage {
-		crossRepoEdges, skipped = resolver.DetectCrossRepoEdgesWithSkip(mi.graph)
+		crossRepoEdges, skipped = resolver.DetectCrossRepoEdgesWithSkip(g)
 	} else {
-		crossRepoEdges = resolver.DetectCrossRepoEdgesForRepos(mi.graph, scanRepoPrefixes)
+		crossRepoEdges = resolver.DetectCrossRepoEdgesForRepos(g, scanRepoPrefixes)
 	}
 	fields := []zap.Field{zap.Int("edges", crossRepoEdges)}
 	if skipped {

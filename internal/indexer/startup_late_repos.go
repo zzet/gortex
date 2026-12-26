@@ -190,8 +190,8 @@ func (mi *MultiIndexer) deriveLateStartupLinks(ctx context.Context, idx *Indexer
 	return mi.coordinateRepositoryTopologyMutation(ctx, idx, func() error {
 		finishTopologyMutation := mi.beginRepositoryTopologyMutation(ctx)
 		defer finishTopologyMutation(true)
-		return mi.repeatRefusedDerivation(ctx, func() {
-			mi.runGlobalGraphPassesTopologyHeld(ctx, map[string]struct{}{idx.repoPrefix: {}}, false)
+		return mi.repeatRefusedDerivation(ctx, func(g graph.Store) {
+			mi.runGlobalGraphPassesOn(ctx, g, map[string]struct{}{idx.repoPrefix: {}}, false)
 		})
 	})
 }

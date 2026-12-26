@@ -37,17 +37,16 @@ func TestLimitedRebindWaits(t *testing.T) {
 	t.Run("the waits share one budget", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s := &Store{storeCore: &storeCore{}}
-			restore := s.LimitRebindWaits(budget)
-			spend(t, s)
-			took, err := waited(s, true)
+			limited := s.WithRebindWaitBudget(budget).(*Store)
+			spend(t, limited)
+			took, err := waited(limited, true)
 			require.NoError(t, err, "a free writer costs no budget")
 			require.Zero(t, took)
-			restore()
 			release := hold(t, s)
 			defer release()
 			took, err = waited(s, false)
 			require.ErrorIs(t, err, context.DeadlineExceeded)
-			require.Equal(t, window, took, "the limit must end")
+			require.Equal(t, window, took, "the limit must not reach another handle")
 		})
 	})
 
@@ -63,17 +62,17 @@ func TestLimitedRebindWaits(t *testing.T) {
 				return ctx.Err()
 			}
 			s.writeMu.admit.Store(&admit)
-			defer s.LimitRebindWaits(budget)()
-			_, err := waited(s, true)
+			limited := s.WithRebindWaitBudget(budget).(*Store)
+			_, err := waited(limited, true)
 			require.NoError(t, err)
 			require.Equal(t, 1, admitted)
-			spend(t, s)
+			spend(t, limited)
 			admitted = 0
-			_, err = waited(s, true)
+			_, err = waited(limited, true)
 			require.NoError(t, err)
 			require.Equal(t, 1, admitted, "a spent budget must not skip admission")
 			park = true
-			took, err := waited(s, true)
+			took, err := waited(limited, true)
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.Equal(t, spentRebindWait, took)
 		})
@@ -85,14 +84,9 @@ func TestLimitedRebindWaits(t *testing.T) {
 			release := hold(t, s)
 			defer release()
 			defer s.writeMu.beginIndexBuild()()
-			defer s.LimitRebindWaits(window)()
-			took, err := waited(s, true)
+			took, err := waited(s.WithRebindWaitBudget(window).(*Store), true)
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.Equal(t, window, took)
 		})
-	})
-
-	t.Run("a store without a core", func(t *testing.T) {
-		(&Store{}).LimitRebindWaits(budget)()
 	})
 }

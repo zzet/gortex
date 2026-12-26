@@ -439,7 +439,8 @@ type warmupTimings struct {
 	resolveErr        error // failed startup resolve: still queryable, but warmup_incomplete until a catch-up succeeds
 	masterFailed      bool  // the pre-enrichment (master) resolve failed: only a master + cross-repo rerun clears it
 	enrichErr         error // failed or partial semantic enrichment: reported as detail on enrichment_complete
-	derivedErr        error
+	derivedErr        error // links derived at startup were lost to a refused write: a later catch-up derives them again
+	derivedOnly       bool  // nothing but derivedErr failed: the catch-up need not resolve references again
 	prelude           time.Duration
 	prepareResolve    time.Duration
 	contractRehydrate time.Duration
@@ -1615,6 +1616,7 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		logger.Info("daemon: post-batch workspace eligibility change forced full cross-repo catch-up")
 	}
 	if timings.derivedErr != nil && ctx.Err() == nil {
+		timings.derivedOnly = timings.resolveErr == nil
 		timings.resolveErr = errors.Join(timings.resolveErr, timings.derivedErr)
 		resolveOK = false
 		logger.Warn("daemon: derived links of the startup are incomplete", zap.Error(timings.derivedErr))
