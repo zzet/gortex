@@ -123,7 +123,7 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 
 	// Synchronize any edits made outside this provider.
 	repoRoot := p.trustRoot(opts.AbsPath)
-	if err := p.openDocument(repoRoot, relForOpen(repoRoot, opts.AbsPath)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := p.EnsureFileOpen(repoRoot, relForOpen(repoRoot, opts.AbsPath)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("open document: %w", err)
 	}
 

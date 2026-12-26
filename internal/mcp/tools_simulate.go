@@ -1476,18 +1476,9 @@ func (s *Server) simulateFileDiagnostics(ctx context.Context, overlayPath, absPa
 		return nil
 	}
 	defer release()
-	// Open the file on the LSP server (idempotent — keeps base
-	// content visible to other sessions until the change pass).
+	// Synchronize the view's on-disk bytes before replacing the buffer.
 	if err := provider.EnsureFileOpen(filepath.Dir(absPath), filepath.Base(absPath)); err != nil {
 		return nil
-	}
-	// Read the on-disk authoritative content so we can restore.
-	original, readErr := s.readSimFile(ctx, absPath)
-	if readErr != nil {
-		// File may not exist on disk yet (new file via overlay).
-		// Treat the LSP server as having "" as the prior state;
-		// restore via didChange("") at the end.
-		original = ""
 	}
 	// Push the simulated content via didChange (full-text
 	// replace) so the server re-analyses.
@@ -1496,18 +1487,15 @@ func (s *Server) simulateFileDiagnostics(ctx context.Context, overlayPath, absPa
 	if hadSim && !ov.Deleted {
 		simContent = ov.Content
 	}
-	if err := provider.PushSimulatedContent(absPath, simContent); err != nil {
+	restore, err := provider.PushSimulatedContent(absPath, simContent)
+	if err != nil {
 		return nil
 	}
+	defer restore()
 	if s.simulateDiagnosticsHook != nil {
 		s.simulateDiagnosticsHook(absPath)
 	}
 	diags := provider.WaitForDiagnostics(ctx, absPath, timeout)
-	// Restore the on-disk state so other sessions don't see the
-	// simulation. We use the same didChange path, which bumps
-	// the version monotonically (the simulated push already
-	// did) — no leaks.
-	_ = provider.PushSimulatedContent(absPath, original)
 	return map[string]any{
 		"path":        overlayPath,
 		"server":      provider.Name(),

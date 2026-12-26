@@ -108,9 +108,10 @@ type Provider struct {
 	// cannot send the same didOpen, reorder versions, or race an idle close.
 	// Never hold docMu across I/O: the client's read loop needs it to
 	// deliver diagnostics while the server may still be reading our write.
-	docSyncMu sync.Mutex
-	openDocs  map[string]time.Time // absPath → last use, guarded by docSyncMu
-	docTimer  *time.Timer          // one idle sweep per provider, under docSyncMu
+	docSyncMu   sync.Mutex
+	openDocs    map[string]time.Time     // absPath → last use, guarded by docSyncMu
+	simulations map[string]chan struct{} // closed on restore or reconnect, under docSyncMu
+	docTimer    *time.Timer              // one idle sweep per provider, under docSyncMu
 
 	// docMu also lets the message pump and source readers see the document
 	// state without taking docSyncMu. sourceCache holds the last text
@@ -2253,6 +2254,10 @@ func (p *Provider) clearDocuments() {
 		p.docTimer = nil
 	}
 	clear(p.openDocs)
+	for _, done := range p.simulations {
+		close(done)
+	}
+	p.simulations = nil
 	p.docMu.Lock()
 	clear(p.docVersions)
 	clear(p.lastDiag)
@@ -3003,11 +3008,18 @@ func csharpProbeQuery(repoRoot string) (string, bool) {
 // full).
 func (p *Provider) fanoutDiagnostics(absPath string, version *int, diags []Diagnostic) {
 	p.docMu.Lock()
-	if v, open := p.docVersions[absPath]; open && version != nil && *version != v {
+	v, open := p.docVersions[absPath]
+	if open && version != nil && *version != v {
 		p.docMu.Unlock()
 		return
 	}
-	p.lastDiag[absPath] = diags
+	// Servers also publish workspace diagnostics for unopened files.
+	// Replay those to subscribers, but don't retain a path after a clear.
+	if !open && len(diags) == 0 {
+		delete(p.lastDiag, absPath)
+	} else {
+		p.lastDiag[absPath] = diags
+	}
 	waiters := p.diagWaiters[absPath]
 	delete(p.diagWaiters, absPath)
 	p.docMu.Unlock()
@@ -3061,20 +3073,46 @@ func uriToAbsPath(uri string) string {
 	return lspuri.URIToAbsPath(uri)
 }
 
-// openDocument synchronizes an interactive document with disk. Compare
-// bytes, not timestamps: an editor can preserve both the size and mtime.
+// lockDocument waits out a preview of this file without blocking other
+// files or the notification reader. Returns with docSyncMu held.
+func (p *Provider) lockDocument(absPath string) {
+	p.docSyncMu.Lock()
+	for p.simulations[absPath] != nil {
+		done := p.simulations[absPath]
+		p.docSyncMu.Unlock()
+		<-done
+		p.docSyncMu.Lock()
+	}
+}
+
+// openDocument reuses the server's buffer for per-symbol lookups. The
+// resolver can query the same source once per edge. Diagnostics and code
+// actions use EnsureFileOpen instead to refresh from disk.
 func (p *Provider) openDocument(repoRoot, relPath string) error {
-	absPath := filepath.Join(repoRoot, relPath)
+	return p.syncFile(repoRoot, relPath, false)
+}
+
+func (p *Provider) syncFile(repoRoot, relPath string, refresh bool) error {
+	absPath, err := filepath.Abs(filepath.Join(repoRoot, relPath))
+	if err != nil {
+		return err
+	}
 	if err := p.documentBuildServerRefusal(p.trustRoot(absPath), absPath, nil); err != nil {
 		return err
 	}
-	p.docSyncMu.Lock()
+	p.lockDocument(absPath)
 	defer p.docSyncMu.Unlock()
+	_, open := p.openDocs[absPath]
+	if open && !refresh {
+		p.openDocs[absPath] = time.Now()
+		return nil
+	}
 	content, err := os.ReadFile(absPath)
 	if err != nil {
 		return err
 	}
-	if _, open := p.openDocs[absPath]; open && bytes.Equal(content, p.sourceCache[absPath]) {
+	// An editor can preserve both size and mtime.
+	if open && bytes.Equal(content, p.sourceCache[absPath]) {
 		p.openDocs[absPath] = time.Now()
 		return nil
 	}
@@ -3148,7 +3186,7 @@ func (p *Provider) languageIDFor(absPath string) string {
 // changeDocument sends textDocument/didChange with a full-text replace
 // and bumps the document's version monotonically.
 func (p *Provider) changeDocument(absPath, newText string) error {
-	p.docSyncMu.Lock()
+	p.lockDocument(absPath)
 	defer p.docSyncMu.Unlock()
 	if _, open := p.openDocs[absPath]; !open {
 		return fmt.Errorf("document not open: %s", absPath)
@@ -3188,7 +3226,7 @@ func (p *Provider) closeDocument(absPath string) error {
 		return nil
 	}
 	p.docMu.Lock()
-	if len(p.diagWaiters[absPath]) != 0 {
+	if p.simulations[absPath] != nil || len(p.diagWaiters[absPath]) != 0 {
 		p.docMu.Unlock()
 		p.openDocs[absPath] = time.Now()
 		return nil
@@ -3203,19 +3241,36 @@ func (p *Provider) closeDocument(absPath string) error {
 	})
 }
 
-// PushSimulatedContent sends a textDocument/didChange carrying
-// `newText` as a full-text replacement, so the LSP server re-analyses
-// the file as if it contained that buffer without anything ever
-// touching disk. Used by the simulation engine (preview_edit /
-// simulate_chain) to round-trip diagnostics for hypothetical edits.
-// The caller is responsible for restoring the original on-disk
-// content with a second PushSimulatedContent at simulation
-// completion — otherwise other sessions that share this Provider
-// will read diagnostics that reflect the simulated state instead of
-// the saved file. EnsureFileOpen must be called first so the server
-// has the document in its open-documents set.
-func (p *Provider) PushSimulatedContent(absPath, newText string) error {
-	return p.changeDocument(absPath, newText)
+// PushSimulatedContent replaces an open buffer until the caller runs the
+// returned restore function. A disk refresh must not undo the hypothetical
+// edit while preview_edit or simulate_chain is waiting for its diagnostics.
+func (p *Provider) PushSimulatedContent(absPath, newText string) (restore func(), err error) {
+	p.lockDocument(absPath)
+	defer p.docSyncMu.Unlock()
+	original, open := p.sourceCache[absPath]
+	if !open {
+		return nil, fmt.Errorf("document not open: %s", absPath)
+	}
+	if err := p.sendDocumentLocked(absPath, []byte(newText)); err != nil {
+		return nil, err
+	}
+	if p.simulations == nil {
+		p.simulations = make(map[string]chan struct{})
+	}
+	done := make(chan struct{})
+	p.simulations[absPath] = done
+	return func() {
+		p.docSyncMu.Lock()
+		defer p.docSyncMu.Unlock()
+		if p.simulations[absPath] != done {
+			return // already restored or this connection was replaced
+		}
+		delete(p.simulations, absPath)
+		defer close(done)
+		if err := p.sendDocumentLocked(absPath, original); err != nil {
+			_ = p.closeDocument(absPath)
+		}
+	}, nil
 }
 
 // LastDiagnostics returns the most recent diagnostics published for a
@@ -3304,11 +3359,7 @@ func (p *Provider) EnsureClient(workspaceRoot string) error {
 // EnsureFileOpen opens the file or sends didChange if its bytes on disk
 // differ from the last text sent to the language server.
 func (p *Provider) EnsureFileOpen(repoRoot, relPath string) error {
-	abs, err := filepath.Abs(repoRoot)
-	if err != nil {
-		return err
-	}
-	return p.openDocument(abs, relPath)
+	return p.syncFile(repoRoot, relPath, true)
 }
 
 // EnrichNode lazily enriches a single symbol node with an LSP-grade
@@ -3354,7 +3405,7 @@ func (p *Provider) ConfirmSymbolRefs(g graph.Store, repoRoot string, n *graph.No
 		return 0, nil
 	}
 	rel := nodeRelPath(n)
-	if err := p.EnsureFileOpen(repoRoot, rel); err != nil {
+	if err := p.openDocument(repoRoot, rel); err != nil {
 		return 0, err
 	}
 	absRoot, err := filepath.Abs(repoRoot)
@@ -3455,7 +3506,7 @@ func (p *Provider) EnrichNode(g graph.Store, repoRoot string, n *graph.Node) (bo
 		return false, nil
 	}
 	rel := nodeRelPath(n)
-	if err := p.EnsureFileOpen(repoRoot, rel); err != nil {
+	if err := p.openDocument(repoRoot, rel); err != nil {
 		return false, err
 	}
 	col := 0

@@ -112,7 +112,7 @@ func TestOpenDocument_KeepsDiagnosticWaiterUntilPublish(t *testing.T) {
 		p, cleanup := providerWithFakeServer(t, newFakeLSPServer(), []string{"go"})
 		defer cleanup()
 		require.NoError(t, p.EnsureFileOpen(root, "main.go"))
-		require.NoError(t, p.PushSimulatedContent(path, "package changed\n"))
+		require.NoError(t, p.changeDocument(path, "package changed\n"))
 		result := make(chan []Diagnostic, 1)
 		go func() { result <- p.WaitForDiagnostics(t.Context(), path, 2*documentIdleTimeout) }()
 		synctest.Wait()
@@ -128,6 +128,38 @@ func TestOpenDocument_KeepsDiagnosticWaiterUntilPublish(t *testing.T) {
 		require.Nil(t, p.Source(root, "main.go"))
 		_, ok := p.LastDiagnostics(path)
 		require.False(t, ok)
+
+		// Workspace diagnostics still reach new subscribers after a
+		// close, but a subsequent clear must not resurrect a cache key.
+		p.fanoutDiagnostics(path, nil, []Diagnostic{{Message: "workspace"}})
+		require.Equal(t, []Diagnostic{{Message: "workspace"}}, p.DiagnosticsSnapshot()[path])
+		p.fanoutDiagnostics(path, nil, nil)
+		require.NotContains(t, p.DiagnosticsSnapshot(), path)
+	})
+}
+
+func TestEnsureFileOpen_WaitsForSimulationBeforeSyncingDisk(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		path := filepath.Join(root, "main.go")
+		require.NoError(t, os.WriteFile(path, []byte("package original\n"), 0o600))
+		p, cleanup := providerWithFakeServer(t, newFakeLSPServer(), []string{"go"})
+		defer cleanup()
+		require.NoError(t, p.EnsureFileOpen(root, "main.go"))
+		restore, err := p.PushSimulatedContent(path, "package preview\n")
+		require.NoError(t, err)
+		defer restore()
+
+		opened := make(chan error, 1)
+		go func() { opened <- p.EnsureFileOpen(root, "main.go") }()
+		synctest.Wait()
+		require.Equal(t, "package preview\n", string(p.Source(root, "main.go")))
+		require.Empty(t, opened, "a disk request must not use the preview buffer")
+
+		require.NoError(t, os.WriteFile(path, []byte("package saved\n"), 0o600))
+		restore()
+		require.NoError(t, <-opened)
+		require.Equal(t, "package saved\n", string(p.Source(root, "main.go")))
 	})
 }
 
