@@ -179,7 +179,7 @@ func (s *Server) detectDeadlinePending(ctx context.Context, req mcp.CallToolRequ
 		"scope":   target.scope, "repo": target.prefix, "repo_root": target.root,
 	}
 	publication, _ := ctx.Value(detectPublicationKey{}).(*detectPublication)
-	publication.apply(pending)
+	publication.apply(pending, false)
 	if target.file != "" {
 		pending["target_file"] = target.file
 	}

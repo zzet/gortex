@@ -528,6 +528,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			return detectDiffError(err, repoRoot), nil
 		}
 	}
+	graphStatus, graphDetail := checkoutGraphStatus(ctx, pending, freshnessErr)
 	var unjoined, symbolIDs []string
 	respond := func(result map[string]any) (*mcp.CallToolResult, error) {
 		result["impact_seed_ids"] = symbolIDs
@@ -550,7 +551,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			budget.add(detectPhaseFreshness, label.waited)
 		}
 		result["timings_ms"] = budget.timingsMS()
-		publication.apply(result)
+		publication.apply(result, graphStatus == "pending" || label.state == "pending")
 		var res *mcp.CallToolResult
 		var err error
 		if isCompact(req) {
@@ -565,10 +566,6 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		return res, err
 	}
 	reader := s.readerFor(ctx)
-	graphStatus, graphDetail := checkoutGraphStatus(ctx, pending, freshnessErr)
-	if publication != nil && publication.status == mutationGraphPending {
-		graphDetail = "requested publication is still pending at the wait deadline"
-	}
 	if graphStatus != "ready" {
 		// Git can still report file changes, but stale/base symbols must not
 		// impersonate the selected checkout's changed symbols or impact.

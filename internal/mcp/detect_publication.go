@@ -25,7 +25,7 @@ type detectPublication struct {
 	answerBy  time.Time
 }
 
-func (p *detectPublication) apply(result map[string]any) {
+func (p *detectPublication) apply(result map[string]any, graphPending bool) {
 	if p == nil {
 		return
 	}
@@ -37,31 +37,15 @@ func (p *detectPublication) apply(result map[string]any) {
 			result["detail"] = p.failure
 		}
 	}
-	if p.status == mutationGraphPending || result["graph_freshness"] == "pending" ||
-		(result["graph_status"] == "pending" && result["files_pending"] != true) {
-		result["detail"] = "Publication is pending. Repeat with the same " + p.selector + " and a later wait_deadline."
+	if p.status == mutationGraphPending || graphPending {
+		result["detail"] = "Graph data is pending. Repeat with the same " + p.selector + " and a later wait_deadline."
 	}
-}
-
-func wantsDetectPublication(args map[string]any) bool {
-	_, receipt := args["after_receipt"]
-	_, transaction := args["after_transaction"]
-	return receipt || transaction
 }
 
 func detectPublicationRequested(req mcp.CallToolRequest) bool {
-	args := req.GetArguments()
-	if wantsDetectPublication(args) {
-		return true
-	}
-	if req.Params.Name == "change" {
-		for _, raw := range facadeArgumentContainers(args) {
-			if fields, ok := raw.(map[string]any); ok && wantsDetectPublication(fields) {
-				return true
-			}
-		}
-	}
-	return false
+	_, receipt := requestRawArg(&req, "after_receipt")
+	_, transaction := requestRawArg(&req, "after_transaction")
+	return receipt || transaction
 }
 
 func invalidDetectPublication(message string) *mcp.CallToolResult {
@@ -73,10 +57,7 @@ func invalidDetectPublication(message string) *mcp.CallToolResult {
 func (s *Server) prepareDetectPublication(ctx context.Context, req mcp.CallToolRequest, freshness requestFreshness) (*detectPublication, *mcp.CallToolResult) {
 	if req.Params.Name == "change" {
 		spec, _ := s.viewFacadeOperation(&req)
-		if s.facadeOperationBlocked(ctx, spec) {
-			return nil, facadeBlockedByPolicy(spec)
-		}
-		if invalid := s.validateFacadeInput(spec, req.GetArguments()); invalid != nil {
+		if invalid, _ := s.checkFacadeRequest(ctx, spec, &req); invalid != nil {
 			return nil, invalid
 		}
 		req = s.normalizeFacadeFitRequest(req)
