@@ -110,6 +110,15 @@ func purgeWizardItems(p purgePlan, daemonRunning bool) []string {
 	return items
 }
 
+// executePurge seams so unit tests never touch a real running daemon or OS
+// service manager.
+var (
+	purgeDaemonIsRunning       = daemon.IsRunning
+	purgeServiceActive         = serviceActive
+	purgeRunDaemonStop         = runDaemonStop
+	purgeRunDaemonUninstallSvc = runDaemonUninstallService
+)
+
 // executePurge performs the machine-scope teardown after confirmation: stop
 // the daemon, remove its service unit, delete the data/cache/config tree, and
 // (installer-script method) delete the binary. Failures are collected as
@@ -120,8 +129,8 @@ func executePurge(cmd *cobra.Command, p purgePlan) (removed int, failures []stri
 
 	// Stop a manually started daemon; a supervised one is stopped when its
 	// unit is removed just below.
-	if daemon.IsRunning() && !serviceActive() {
-		if err := runDaemonStop(cmd, nil); err != nil {
+	if purgeDaemonIsRunning() && !purgeServiceActive() {
+		if err := purgeRunDaemonStop(cmd, nil); err != nil {
 			failures = append(failures, fmt.Sprintf("stop daemon: %v", err))
 		} else {
 			removed++
@@ -130,7 +139,7 @@ func executePurge(cmd *cobra.Command, p purgePlan) (removed int, failures []stri
 
 	// Remove the OS service unit (idempotent; also stops a supervised daemon).
 	if p.servicePresent {
-		if err := runDaemonUninstallService(cmd, nil); err != nil {
+		if err := purgeRunDaemonUninstallSvc(cmd, nil); err != nil {
 			serviceRemovalFailed = true
 			failures = append(failures, fmt.Sprintf("remove service: %v", err))
 		} else {
@@ -151,7 +160,7 @@ func executePurge(cmd *cobra.Command, p purgePlan) (removed int, failures []stri
 	// running executable is safe on Unix — the inode survives until this
 	// process exits.
 	if p.binaryRemovable() && serviceRemovalFailed {
-		failures = append(failures, fmt.Sprintf("preserve binary %s: service removal failed", p.binary))
+		failures = append(failures, fmt.Sprintf("kept binary %s because the daemon service could not be removed; fix the service and run 'gortex uninstall --purge' again", p.binary))
 	}
 	if shouldRemovePurgeBinary(p.binaryRemovable(), serviceRemovalFailed) {
 		if err := os.Remove(p.binary); err != nil {
