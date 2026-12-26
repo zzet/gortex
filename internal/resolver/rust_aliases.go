@@ -25,6 +25,9 @@ type rustAliasEntry struct {
 	source    string
 	file      string
 	ambiguous bool
+	// public is set only where the source edge proves package-wide
+	// visibility (a file-root `pub use`, or a re-exported extern crate).
+	public bool
 }
 
 type rustImportScope struct {
@@ -47,6 +50,11 @@ type rustTypeAliasIndex struct {
 	local      map[rustAliasKey]rustAliasEntry
 	exported   map[rustExportAliasKey]rustAliasEntry
 	foreign    map[rustAliasKey]bool // imported libraries, keyed by file and crate name
+	// externs records `extern crate <source> as <alias>` bindings by the
+	// file declaring them, so a qualified path can cross a facade crate
+	// (`grep::printer::Stats` -> the grep_printer crate) instead of
+	// treating the alias segment as a module of the facade.
+	externs map[rustAliasKey]rustAliasEntry
 }
 
 type rustUseBinding struct {
@@ -68,6 +76,7 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 		rootUses:   make(map[rustAliasKey]rustAliasEntry),
 		local:      make(map[rustAliasKey]rustAliasEntry),
 		exported:   make(map[rustExportAliasKey]rustAliasEntry),
+		externs:    make(map[rustAliasKey]rustAliasEntry),
 	}
 	names := make(rustLibraryNames)
 	var page []*graph.Edge
@@ -84,7 +93,7 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 	if len(page) != 0 {
 		idx.addImportPage(g, page, names, usePath)
 	}
-	if len(idx.local) == 0 && len(idx.exported) == 0 && len(idx.uses) == 0 && len(idx.opaqueUses) == 0 && len(idx.foreign) == 0 {
+	if len(idx.local) == 0 && len(idx.exported) == 0 && len(idx.uses) == 0 && len(idx.opaqueUses) == 0 && len(idx.foreign) == 0 && len(idx.externs) == 0 {
 		return nil
 	}
 	return idx
@@ -121,6 +130,24 @@ func (idx *rustTypeAliasIndex) addImportPage(g graph.Store, page []*graph.Edge, 
 		}
 		repo := placements[edge.From].RepoPrefix
 		key := rustAliasKey{repo: repo, file: edge.From}
+		if edge.Meta["extern_crate"] == true {
+			// The alias segment of a facade path (`grep::printer`) is an
+			// extern crate rename, not a module. Record the target crate
+			// name under the alias so owner paths can cross it; a
+			// non-re-exported extern crate stays crate-local.
+			alias, _ := edge.Meta["alias"].(string)
+			crateName := normalizeRustUsePath(strings.TrimPrefix(strings.TrimPrefix(edge.To, "unresolved::import::"), "external::"))
+			if alias == "" {
+				alias = rustUseBindingName(crateName)
+			}
+			if alias != "" && crateName != "" && !strings.Contains(crateName, "::") {
+				entry := rustAliasEntry{source: crateName, file: edge.From}
+				if reexport, _ := edge.Meta["reexport"].(bool); reexport {
+					entry.public = true
+				}
+				addRustAlias(idx.externs, rustAliasKey{repo: repo, file: edge.From, name: alias}, entry)
+			}
+		}
 		// The textual use-tree parser cannot enumerate globs or reliably
 		// split a tree containing comments. Older edges may lack source text.
 		glob := strings.Contains(source, "*")

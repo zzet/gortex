@@ -91,10 +91,19 @@ func (s *rustScopeSeedNames) call(e *graph.Edge) {
 		return
 	}
 	steps := strings.Split(expr, ".")
-	if strings.Contains(steps[0], "::") {
-		addCallPath(steps[0])
+	first := strings.TrimSuffix(steps[0], "?")
+	if root, _ := e.Meta["rust_chain_root"].(string); root != "" {
+		s.addPath(root)
+	} else if fn, ok := strings.CutSuffix(first, "()"); ok {
+		s.add(fn)
+	} else if strings.Contains(first, "::") {
+		addCallPath(first)
 	}
-	s.add(steps[1:]...)
+	// The wrapper and variant markers aren't part of the declaration name.
+	for _, step := range steps[1:] {
+		name, _, _ := strings.Cut(step, "#field")
+		s.add(strings.TrimSuffix(name, "?"))
+	}
 }
 
 // use adds the names an import leads to, and the files its path can name.

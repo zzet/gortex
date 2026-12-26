@@ -1,0 +1,246 @@
+package resolver
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
+)
+
+func rustReceiverChainGraph(t *testing.T, files map[string]string) graph.Store {
+	t.Helper()
+	g, _, _ := extractRustFixture(t, files)
+	New(g).ResolveAll()
+	ResolveRustScopeCalls(g)
+	return g
+}
+
+func rustAnyCallTarget(g graph.Store, suffix string) []string {
+	var out []string
+	for e := range g.EdgesByKind(graph.EdgeCalls) {
+		if e != nil && strings.HasSuffix(e.To, suffix) {
+			out = append(out, e.To)
+		}
+	}
+	return out
+}
+
+// A `ref err` Box field binding auto-derefs to the inherent method, but
+// the same binding's clone() is Box::clone, never the inner trait impl.
+func TestRustReceiverChain_BoxFieldDerefNotClone(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"src/lib.rs": `pub enum Error { WithPath { err: Box<Error> } }
+impl Clone for Error {
+    fn clone(&self) -> Error { todo!() }
+}
+impl Error {
+    pub fn is_partial(&self) -> bool {
+        match *self {
+            Error::WithPath { ref err, .. } => err.is_partial() && err.clone().is_partial(),
+        }
+    }
+}`,
+	})
+	from := "src/lib.rs::Error.is_partial"
+	targets := callTargetsFromRust(g, from)
+	require.Contains(t, targets, "src/lib.rs::Error.is_partial")
+	// err.clone() must not be credited to Error's trait clone impl.
+	assert.NotContains(t, targets, "src/lib.rs::Error.clone")
+}
+
+// Some(x) over a trait-bound call unwraps the declared Option<&ByteSet>.
+func TestRustReceiverChain_IfLetTraitOption(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"src/lib.rs": `pub struct ByteSet;
+impl ByteSet { pub fn contains(&self, b: u8) -> bool { true } }
+pub trait Matcher { fn non_matching_bytes(&self) -> Option<&ByteSet>; }
+pub struct Core<M> { matcher: M }
+impl<M: Matcher> Core<M> {
+    fn f(&self) -> bool {
+        if let Some(x) = self.matcher.non_matching_bytes() { x.contains(1) } else { false }
+    }
+}`,
+	})
+	require.Contains(t, callTargetsFromRust(g, "src/lib.rs::Core<M>.f"), "src/lib.rs::ByteSet.contains")
+}
+
+// `?` unwraps the declared Result<T, E> to T for the next hop, and
+// unwrap_err reads E from the producer's verbatim Result return.
+func TestRustReceiverChain_TryAndUnwrapErr(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"src/lib.rs": `pub struct WalkBuilder;
+impl WalkBuilder { pub fn build_parallel(&self) -> bool { true } }
+pub struct Args;
+impl Args { pub fn walk_builder(&self) -> Result<WalkBuilder, String> { todo!() } }
+pub struct InvalidPatternError;
+impl InvalidPatternError { pub fn valid_up_to(&self) -> usize { 3 } }
+pub fn pattern_from_bytes(p: &[u8]) -> Result<&str, InvalidPatternError> { todo!() }
+pub fn f(args: &Args) -> Result<bool, String> {
+    let err = pattern_from_bytes(b"x").unwrap_err();
+    let _ = err.valid_up_to();
+    args.walk_builder()?.build_parallel()
+}`,
+	})
+	targets := callTargetsFromRust(g, "src/lib.rs::f")
+	require.Contains(t, targets, "src/lib.rs::WalkBuilder.build_parallel")
+	require.Contains(t, targets, "src/lib.rs::InvalidPatternError.valid_up_to")
+}
+
+// A for binding over &[Glob] via iter().enumerate() types the element;
+// a same-named typed parameter shadowed by a byte-slice loop does not.
+func TestRustReceiverChain_ForSliceElementAndShadow(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"src/lib.rs": `pub struct Glob;
+impl Glob { pub fn regex(&self) -> String { String::new() } }
+pub fn f(pats: &[Glob]) { for (i, p) in pats.iter().enumerate() { p.regex(); } }
+pub fn g(p: Glob, xs: &[u8]) { for p in xs { p.regex(); } }`,
+	})
+	require.Contains(t, callTargetsFromRust(g, "src/lib.rs::f"), "src/lib.rs::Glob.regex")
+	assert.NotContains(t, callTargetsFromRust(g, "src/lib.rs::g"), "src/lib.rs::Glob.regex")
+}
+
+// self.config.binary walks qualified field identities, so the searcher
+// Config (not the same-named line_buffer Config) supplies BinaryDetection.
+func TestRustReceiverChain_FieldIdentityDuplicateConfig(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"src/lib.rs": `pub mod line_buffer; pub mod searcher;`,
+		"src/line_buffer.rs": `pub struct BinaryDetection;
+impl BinaryDetection { pub fn other(&self) -> bool { false } }
+pub struct Config { pub binary: BinaryDetection }`,
+		"src/searcher/mod.rs": `pub mod core;
+pub struct BinaryDetection;
+impl BinaryDetection { pub fn quit_byte(&self) -> Option<u8> { None } }
+pub struct Config { pub binary: BinaryDetection }`,
+		"src/searcher/core.rs": `use crate::searcher::Config;
+pub struct Core { config: Config }
+impl Core {
+    pub fn f(&self) -> bool { self.config.binary.quit_byte().is_some() }
+}`,
+	})
+	require.Contains(t, callTargetsFromRust(g, "src/searcher/core.rs::Core.f"), "src/searcher/mod.rs::BinaryDetection.quit_byte")
+}
+
+// A macro-local let produced by dir.command() carries TestCommand to
+// later uses, including inside a nested eqnice!-style macro; an untyped
+// root in a second macro stays uncredited.
+func TestRustReceiverChain_MacroDirCommand(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"tests/util.rs": `pub struct Dir;
+impl Dir { pub fn command(&self) -> TestCommand { TestCommand } }
+pub struct TestCommand;
+impl TestCommand {
+    pub fn args(&mut self, a: &[&str]) {}
+    pub fn stdout(&self) -> String { String::new() }
+}`,
+		"tests/feature.rs": `use crate::util::{Dir, TestCommand};
+macro_rules! check { ($e:expr) => { $e }; }
+pub fn positive() {
+    rgtest!(t1, |dir: Dir, mut cmd: TestCommand| {
+        let mut cmd = dir.command();
+        cmd.args(&["-e", "foo"]);
+        check!(cmd.stdout());
+    });
+}
+pub fn negative() {
+    rgtest!(t2, |dir, mut cmd: TestCommand| {
+        let mut cmd = dir.command();
+        cmd.args(&["-e", "foo"]);
+    });
+}`,
+	})
+	args := rustAnyCallTarget(g, "TestCommand.args")
+	stdout := rustAnyCallTarget(g, "TestCommand.stdout")
+	assert.Len(t, args, 1, "only the typed-root macro let may credit TestCommand.args")
+	assert.Len(t, stdout, 1)
+}
+
+// Auto-deref is credited only through std Box/Arc to inherent methods:
+// a custom wrapper with the same shape, and a same-named variant field
+// of a different declared type, must not reach the inner method.
+func TestRustReceiverChain_WrapperAndVariantNegatives(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"src/lib.rs": `pub struct Glob;
+impl Glob { pub fn regex(&self) -> String { String::new() } }
+pub struct Wrap<T>(pub T);
+pub enum Kind {
+    Boxed { item: Box<Glob> },
+    Arcced { item: std::sync::Arc<Glob> },
+    Wrapped { item: Wrap<Glob> },
+    Globbed { err: String },
+}
+impl Kind {
+    pub fn boxed(&self) -> String {
+        match self { Kind::Boxed { ref item } => item.regex(), _ => String::new() }
+    }
+    pub fn arced(&self) -> String {
+        match self { Kind::Arcced { ref item } => item.regex(), _ => String::new() }
+    }
+    pub fn wrapped(&self) -> String {
+        match self { Kind::Wrapped { ref item } => item.regex(), _ => String::new() }
+    }
+    pub fn globbed(&self) -> bool {
+        match self { Kind::Globbed { ref err } => err.is_empty(), _ => false }
+    }
+}`,
+	})
+	require.Contains(t, callTargetsFromRust(g, "src/lib.rs::Kind.boxed"), "src/lib.rs::Glob.regex")
+	require.Contains(t, callTargetsFromRust(g, "src/lib.rs::Kind.arced"), "src/lib.rs::Glob.regex")
+	assert.NotContains(t, callTargetsFromRust(g, "src/lib.rs::Kind.wrapped"), "src/lib.rs::Glob.regex")
+}
+
+// The same enum reuses a field name with different declared types per
+// variant: only the Box<Error> variant may auto-deref to Error methods,
+// and a shadowed binding inside the arm loses the pattern evidence.
+func TestRustReceiverChain_UnrelatedVariantField(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"src/lib.rs": `pub enum Error {
+    WithPath { err: Box<Error> },
+    Glob { err: String },
+}
+impl Error {
+    pub fn is_partial(&self) -> bool {
+        match *self {
+            Error::WithPath { ref err, .. } => err.is_partial(),
+            Error::Glob { ref err, .. } => err.is_partial(),
+        }
+    }
+    pub fn shadowed(&self, mystery: u8) -> bool {
+        match *self {
+            Error::WithPath { ref err, .. } => { let err = mystery; err.is_partial() }
+            _ => false,
+        }
+    }
+}`,
+	})
+	count := 0
+	for _, to := range callTargetsFromRust(g, "src/lib.rs::Error.is_partial") {
+		if to == "src/lib.rs::Error.is_partial" {
+			count++
+		}
+	}
+	assert.Equal(t, 1, count, "only the Box variant may credit Error.is_partial")
+	assert.NotContains(t, callTargetsFromRust(g, "src/lib.rs::Error.shadowed"), "src/lib.rs::Error.is_partial")
+}
+
+// Custom Option/Result-shaped enums and unknown iterator adapters do
+// not unwrap or type elements by name similarity.
+func TestRustReceiverChain_CustomWrapperAndUnknownAdapter(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"src/lib.rs": `pub struct Glob;
+impl Glob { pub fn regex(&self) -> String { String::new() } }
+pub enum MyOption<T> { Some(T), None }
+pub enum MyResult<T, E> { Ok(T), Err(E) }
+pub fn pattern_from_bytes(p: &[u8]) -> MyResult<&str, Glob> { todo!() }
+pub fn make() -> MyOption<Glob> { todo!() }
+pub fn f(pats: &[Glob]) {
+    if let MyOption::Some(x) = make() { x.regex(); }
+    let err = pattern_from_bytes(b"x").unwrap_err();
+    err.regex();
+    for p in pats.iter().map(|q| q) { p.regex(); }
+}`,
+	})
+	assert.NotContains(t, callTargetsFromRust(g, "src/lib.rs::f"), "src/lib.rs::Glob.regex")
+}

@@ -553,7 +553,7 @@ func (idx *Indexer) reindexIncrementalChunk(
 		// structural stage whatever its fingerprints say
 		// (deletion_importers.go).
 		forced := idx.forceReparse(filePath) || len(legacyIDs) > 0
-		resolutionStale := idx.inputsStaleForFile(idx.relKey(filePath)) || closureJSTSPath(graphPath) && probeOK && importSurfaceChanged(storedDerived, probe.derived)
+		resolutionStale := idx.inputsStaleForFile(idx.relKey(filePath)) || importsAffectBinding(graphPath) && probeOK && importSurfaceChanged(storedDerived, probe.derived)
 		inert := !resolutionStale && probeOK && storedGraph.semantic != "" &&
 			probe.fingerprints.semantic == storedGraph.semantic &&
 			probe.fingerprints.metadata == storedGraph.metadata &&

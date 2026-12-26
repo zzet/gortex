@@ -348,6 +348,29 @@ type rustScopeIndex struct {
 	// fieldTypesByOwner: (repo, ownerType, fieldName) → declared field type
 	// (base name), for walking self.<field>.<field> receiver chains.
 	fieldTypesByOwner map[rustFieldKey]string
+	// fieldIdentity carries the same declarations with qualified owner
+	// identities and verbatim types, built in the same scan for this
+	// pass only (never cached across resolves/saves).
+	fieldIdentity []rustFieldIdentityEntry
+	// ownerTypes indexes Rust type declarations by (repo, base name) so
+	// canonicalOwner can confirm a resolved path against a real decl.
+	ownerTypes map[rustOwnerKey][]*graph.Node
+	// crateModules caches crateModuleOf by (repo, file, inline scope).
+	crateModules map[string]rustCrateModule
+	// moduleExports is built by buildRustOwnerPathIndexes
+	// (rust_owner_path.go); crateByLibrary is its lazy per-pass
+	// library-name cache, filled on first demand only.
+	moduleExports  map[rustModuleExportKey]rustModuleExport
+	crateByLibrary map[rustOwnerLibraryKey]string
+	// localModules holds every (crate, module) prefix a declaration
+	// or method file lives under, for extern-prelude shadowing.
+	localModules map[rustCrateModule]struct{}
+	// declTried records owner names already census- or exact-read
+	// for declarations (see ownerDecls).
+	declTried map[rustOwnerKey]bool
+	// manifestPaths caches each repository's Cargo manifest paths
+	// for lazy library resolution (see repoManifests).
+	manifestPaths map[string][]string
 
 	lastOrigin     string
 	lastConfidence float64
@@ -395,6 +418,8 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 		freeFuncsByName:   map[rustNameKey][]*graph.Node{},
 		paramsByOwner:     map[string]map[string]struct{}{},
 		fieldTypesByOwner: map[rustFieldKey]string{},
+		ownerTypes:        map[rustOwnerKey][]*graph.Node{},
+		crateModules:      map[string]rustCrateModule{},
 	}
 	any := false
 	for _, n := range frameworkKindNodes(g, snap, graph.KindMethod) {
@@ -431,6 +456,15 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 			idx.methodsByOwner[k] = append(idx.methodsByOwner[k], n)
 		}
 		any = true
+	}
+	for _, n := range frameworkKindNodes(g, snap, graph.KindType) {
+		if n == nil || n.Language != "rust" {
+			continue
+		}
+		if name := rustBaseTypeName(n.Name); name != "" {
+			key := rustOwnerKey{repo: n.RepoPrefix, owner: name}
+			idx.ownerTypes[key] = append(idx.ownerTypes[key], n)
+		}
 	}
 	for _, n := range frameworkKindNodes(g, snap, graph.KindFunction) {
 		if n == nil || n.Language != "rust" {
@@ -485,22 +519,44 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 		} else {
 			idx.fieldTypesByOwner[key] = rustBaseTypeName(ft)
 		}
+		enumPart, variant := rustFieldVariantOf(owner)
+		idx.fieldIdentity = append(idx.fieldIdentity, rustFieldIdentityEntry{
+			ownerQualified: idx.rustQualifiedType(n, enumPart),
+			ownerBase:      rustBaseTypeName(enumPart),
+			variant:        variant,
+			field:          n.Name,
+			rawType:        ft,
+			typeQualified:  idx.rustQualifiedType(n, ft),
+			repo:           n.RepoPrefix,
+		})
 	}
 	inheritRustTraitMethods(g, idx, traitTargets)
+	idx.buildRustOwnerPathIndexes(g)
 	return idx, extendsResolved
 }
 
 func rustReceiverChain(e *graph.Edge) (string, bool) {
 	expr, _ := e.Meta["rust_recv_expr"].(string)
-	return expr, e.Meta["rust_chain_root"] != nil || strings.Contains(expr, "::") || strings.Contains(expr, "()")
+	return expr, e.Meta["rust_chain_root"] != nil || strings.Contains(expr, "::") || strings.Contains(expr, "()") ||
+		strings.Contains(expr, "?") || strings.Contains(expr, "#field")
 }
 
 // Follow the declared result of every actual call. A return path belongs to
 // the function that declares it, not to the file where the chain is used.
+// Chain tokens are method hops, `field#field` field hops, and a trailing
+// `?` try/pattern unwrap (Result<T,E>/Option<T> -> T) applied after the
+// hop it marks. `unwrap`/`expect`/`unwrap_err` hops are read from the
+// previous declaration's verbatim return wrapper, never from the name
+// alone. A Box/Rc/Arc receiver may auto-deref to an inherent method of
+// the inner type; trait methods are not credited through the deref, so
+// `Box<Error>::clone` stays a Box clone.
 func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, caller *graph.Node, expr string) string {
 	parts := strings.Split(expr, ".")
 	root := parts[0]
-	steps := append(parts[1:], selectorCallName(e.To))
+	rootUnwrap := strings.HasSuffix(root, "?")
+	root = strings.TrimSuffix(root, "?")
+	tokens := append([]string{}, parts[1:]...)
+	tokens = append(tokens, selectorCallName(e.To))
 	lookup := func(id string) *graph.Node {
 		if id == "" {
 			return nil
@@ -508,9 +564,10 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 		return g.GetNode(id)
 	}
 	var method *graph.Node
+	var currentType string
+	defaultOwner := ""
 	if owner, _ := e.Meta["rust_chain_root"].(string); owner != "" {
-		method = lookup(idx.receiverMethod(caller, owner, steps[0]))
-		steps = steps[1:]
+		currentType = owner
 	} else if fn, ok := strings.CutSuffix(root, "()"); ok {
 		for _, candidate := range idx.freeFuncsByName[rustNameKey{repo: caller.RepoPrefix, name: fn}] {
 			if candidate.FilePath != caller.FilePath || candidate.Meta["scope_mod"] != caller.Meta["scope_mod"] {
@@ -521,6 +578,10 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 			}
 			method = candidate
 		}
+		if method == nil {
+			return ""
+		}
+		currentType = rustChainReturnRaw(method)
 	} else {
 		i := strings.LastIndex(root, "::")
 		if i <= 0 {
@@ -530,40 +591,116 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 		if owner == "Self" {
 			owner = nodeReceiverType(caller)
 		}
-		id, _ := idx.ownerMethod(caller, owner, name)
-		if id == "" && name == "default" {
+		if id, _ := idx.ownerMethod(caller, owner, name); id != "" {
+			method = lookup(id)
+			currentType = rustChainReturnRaw(method)
+		} else if name == "default" {
 			// Default derives have no function node. Require the derive
 			// on the owner of the first proven selector instead.
-			id, _ = idx.ownerMethod(caller, owner, steps[0])
-			method = lookup(id)
-			if method == nil || !rustMethodOwnerDerivesDefault(g, method) {
-				return ""
-			}
-			steps = steps[1:]
+			defaultOwner = owner
 		} else {
-			method = lookup(id)
+			return ""
 		}
 	}
-	for _, next := range steps {
-		if method == nil || method.Meta["is_async"] == true || next == "" {
+	if rootUnwrap {
+		inner := idx.rustWrapperInnerFor(caller, currentType, false)
+		if inner == "" {
 			return ""
 		}
-		owner, _ := method.Meta["rust_chain_return"].(string)
-		if method.Meta["rust_returns_self"] == true {
-			owner = nodeReceiverType(method)
-		} else if owner == "" {
-			owner, _ = method.Meta["return_type"].(string)
-		}
-		if owner == "" {
+		currentType, method = inner, nil
+	}
+	for ti, token := range tokens {
+		if token == "" {
 			return ""
 		}
-		method = lookup(idx.receiverMethod(method, owner, next))
+		unwrapMark := strings.HasSuffix(token, "?")
+		token = strings.TrimSuffix(token, "?")
+		isField := strings.Contains(token, "#field")
+		variant := ""
+		if before, after, ok := strings.Cut(token, "#field:"); ok {
+			token, variant = before, after
+		} else {
+			token = strings.TrimSuffix(token, "#field")
+		}
+		if token == "" || idx.lastMethodIsAsync(method) {
+			return ""
+		}
+		switch {
+		case isField:
+			next := idx.rustFieldRawType(caller, currentType, token, variant)
+			if next == "" {
+				return ""
+			}
+			currentType, method = next, nil
+		case (token == "unwrap" || token == "expect") && idx.rustWrapperInnerFor(caller, currentType, false) != "":
+			currentType, method = idx.rustWrapperInnerFor(caller, currentType, false), nil
+		case token == "unwrap_err" && idx.rustWrapperInnerFor(caller, currentType, true) != "":
+			currentType, method = idx.rustWrapperInnerFor(caller, currentType, true), nil
+		default:
+			found := idx.chainMethodOn(caller, currentType, token, lookup)
+			if found == nil {
+				return ""
+			}
+			if defaultOwner != "" && ti == 0 {
+				if !rustMethodOwnerDerivesDefault(g, found) {
+					return ""
+				}
+				defaultOwner = ""
+			}
+			method = found
+			currentType = rustChainReturnRaw(method)
+		}
+		if unwrapMark {
+			inner := idx.rustWrapperInnerFor(caller, currentType, false)
+			if inner == "" {
+				return ""
+			}
+			currentType, method = inner, nil
+		}
 	}
 	if method == nil || method.Kind != graph.KindMethod {
 		return ""
 	}
 	idx.set(graph.OriginASTResolved, 0.88, "receiver_chain")
 	return method.ID
+}
+
+func (idx *rustScopeIndex) lastMethodIsAsync(m *graph.Node) bool {
+	return m != nil && m.Meta["is_async"] == true
+}
+
+// chainMethodOn resolves one method hop on a declared receiver type,
+// including trait-bound generic receivers and a single inherent-only
+// auto-deref through Box/Rc/Arc.
+func (idx *rustScopeIndex) chainMethodOn(caller *graph.Node, currentType, name string, lookup func(string) *graph.Node) *graph.Node {
+	if id, _ := idx.ownerMethod(caller, currentType, name); id != "" {
+		return lookup(id)
+	}
+	if id := idx.receiverMethod(caller, currentType, name); id != "" {
+		if m := lookup(id); m != nil {
+			return m
+		}
+	}
+	for depth := 0; depth < 4; depth++ {
+		inner := idx.rustDerefInnerFor(caller, currentType)
+		if inner == "" {
+			return nil
+		}
+		if id, _ := idx.ownerMethod(caller, inner, name); id != "" {
+			if m := lookup(id); m != nil && m.Meta["rust_impl_trait"] == nil {
+				return m
+			}
+			return nil
+		}
+		if id := idx.receiverMethod(caller, inner, name); id != "" {
+			if m := lookup(id); m != nil && m.Meta["rust_impl_trait"] == nil {
+				return m
+			}
+			return nil
+		}
+		currentType = inner
+	}
+	return nil
 }
 
 func rustFactoryModule(n *graph.Node) (crate, module string) {
@@ -937,6 +1074,12 @@ func (idx *rustScopeIndex) uniqueMethod(caller *graph.Node, path, name, trait st
 	if owner == "" || len(methods) == 0 {
 		return nil
 	}
+	// Canonical owner: resolve the spelled path through facade extern
+	// aliases and module re-exports to a confirmed type declaration.
+	// When confirmed, it replaces the textual module/library comparison
+	// below (which cannot see through those hops, and wrongly rejects
+	// split impl blocks in sibling modules of the same crate).
+	canon, canonOK := idx.canonicalOwner(caller, path, owner)
 	crate, scope := rustFactoryModule(caller)
 	prefix, qualified := strings.CutSuffix(path, "::"+owner)
 	var glob string
@@ -953,7 +1096,7 @@ func (idx *rustScopeIndex) uniqueMethod(caller *graph.Node, path, name, trait st
 		case "crate":
 			if crate == "" && !strings.HasPrefix(caller.FilePath, "src/") && idx.store != nil {
 				declaredRoot, scope = idx.declaredModule(caller)
-				if declaredRoot == "" {
+				if declaredRoot == "" && !canonOK {
 					return nil
 				}
 			}
@@ -963,7 +1106,10 @@ func (idx *rustScopeIndex) uniqueMethod(caller *graph.Node, path, name, trait st
 		case "super":
 			for head == "super" {
 				if module == "" {
-					return nil
+					if !canonOK {
+						return nil
+					}
+					break
 				}
 				module = strings.TrimSuffix(module, rustUseBindingName(module))
 				module = strings.TrimSuffix(module, "::")
@@ -987,7 +1133,11 @@ func (idx *rustScopeIndex) uniqueMethod(caller *graph.Node, path, name, trait st
 		if n.Name != name {
 			continue
 		}
-		if declaredRoot != "" {
+		if canonOK {
+			if !idx.canonOwnerMatches(canon, n) {
+				continue
+			}
+		} else if declaredRoot != "" {
 			root, targetModule := idx.declaredModule(n)
 			if root != declaredRoot || targetModule != module {
 				continue
@@ -1004,16 +1154,18 @@ func (idx *rustScopeIndex) uniqueMethod(caller *graph.Node, path, name, trait st
 				continue
 			}
 		}
-		var visibility string
-		if glob != "" {
-			visibility = idx.globTypes[rustScopedOwner{rustNodeImportScope(n), owner}]
-			if visibility == "" || glob == "super" && n.FilePath != caller.FilePath {
+		if !canonOK {
+			var visibility string
+			if glob != "" {
+				visibility = idx.globTypes[rustScopedOwner{rustNodeImportScope(n), owner}]
+				if visibility == "" || glob == "super" && n.FilePath != caller.FilePath {
+					continue
+				}
+			}
+			if (glob != "" || declaredRoot != "") && (visibility == "private" || n.Meta["visibility"] == "private") &&
+				module != "" && module != scope && !strings.HasPrefix(scope, module+"::") {
 				continue
 			}
-		}
-		if (glob != "" || declaredRoot != "") && (visibility == "private" || n.Meta["visibility"] == "private") &&
-			module != "" && module != scope && !strings.HasPrefix(scope, module+"::") {
-			continue
 		}
 		if trait != "" && !idx.implementsTrait(caller, n, trait) {
 			continue

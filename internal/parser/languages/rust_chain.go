@@ -13,13 +13,38 @@ import (
 // step. Keep free functions distinct from bindings of the same name.
 func rustScopedCallChain(node *sitter.Node, src []byte) string {
 	var hops []string
+	tryNext := false
 	for node != nil && len(hops) < 16 {
 		switch node.Type() {
 		case "identifier", "self":
 			if len(hops) == 0 {
 				return ""
 			}
-			hops = append(hops, node.Content(src))
+			term := node.Content(src)
+			if tryNext {
+				term += "?"
+			}
+			hops = append(hops, term)
+		case "try_expression":
+			tryNext = true
+			node = rustInnerExpr(node)
+			continue
+		case "pointer_expression", "reference_expression", "parenthesized_expression":
+			node = rustInnerExpr(node)
+			continue
+		case "field_expression":
+			field := node.ChildByFieldName("field")
+			if field == nil || field.Type() != "field_identifier" {
+				return ""
+			}
+			term := field.Content(src) + "#field"
+			if tryNext {
+				term += "?"
+				tryNext = false
+			}
+			hops = append(hops, term)
+			node = node.ChildByFieldName("value")
+			continue
 		case "call_expression":
 			fn := node.ChildByFieldName("function")
 			if fn != nil && fn.Type() == "generic_function" {
@@ -34,7 +59,12 @@ func rustScopedCallChain(node *sitter.Node, src []byte) string {
 				if field == nil || field.Type() != "field_identifier" {
 					return ""
 				}
-				hops = append(hops, field.Content(src))
+				term := field.Content(src)
+				if tryNext {
+					term += "?"
+					tryNext = false
+				}
+				hops = append(hops, term)
 				node = fn.ChildByFieldName("value")
 				continue
 			case "scoped_identifier":
@@ -46,12 +76,21 @@ func rustScopedCallChain(node *sitter.Node, src []byte) string {
 				if !plainRustTypeName(rustLastPathSegment(owner)) {
 					return ""
 				}
-				hops = append(hops, owner+"::"+name.Content(src))
+				term := owner + "::" + name.Content(src)
+				if tryNext {
+					term += "?"
+				}
+				hops = append(hops, term)
 			case "identifier":
 				if rustCallHasLocalBinding(node, fn.Content(src), src) {
 					return ""
 				}
-				hops = append(hops, fn.Content(src)+"()")
+				term := fn.Content(src) + "()"
+				if tryNext {
+					term += "?"
+					tryNext = false
+				}
+				hops = append(hops, term)
 			default:
 				return ""
 			}
@@ -130,12 +169,25 @@ func (b rustReceiverBindings) lookup(site *sitter.Node, name string) (typ, chain
 			if params := n.ChildByFieldName("parameters"); params != nil && containsRustIdentifier(params.Content(b.src), name) {
 				return "", "", site
 			}
-		case "for_expression", "match_arm":
+		case "for_expression":
 			if p := n.ChildByFieldName("pattern"); p != nil && containsRustIdentifier(p.Content(b.src), name) {
+				if typ := b.forElementReceiverType(site, n, name); typ != "" {
+					return typ, "", site
+				}
+				return "", "", site
+			}
+		case "match_arm":
+			if p := n.ChildByFieldName("pattern"); p != nil && containsRustIdentifier(p.Content(b.src), name) {
+				if typ, chain, at, ok := b.patternBinding(site, p, rustMatchScrutinee(n), name); ok {
+					return typ, chain, at
+				}
 				return "", "", site
 			}
 		case "if_expression", "while_expression":
 			if cond := n.ChildByFieldName("condition"); cond != nil && cond.Type() == "let_condition" && rustPatternBinds(cond.ChildByFieldName("pattern"), name, b.src) {
+				if typ, chain, at, ok := b.patternBinding(site, cond.ChildByFieldName("pattern"), rustLetValue(cond, b.src), name); ok {
+					return typ, chain, at
+				}
 				return "", "", site
 			}
 		case "function_item":
@@ -146,6 +198,9 @@ func (b rustReceiverBindings) lookup(site *sitter.Node, name string) (typ, chain
 }
 
 func (b rustReceiverBindings) selector(c rustDeferredCall) map[string]any {
+	if c.macroReceiverChain != "" {
+		return map[string]any{"rust_recv_expr": c.macroReceiverChain, "rust_chain_root": c.macroChainRoot}
+	}
 	if c.macroReceiverType != "" {
 		return map[string]any{"receiver_type": c.macroReceiverType}
 	}

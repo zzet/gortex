@@ -147,8 +147,10 @@ type rustDeferredCall struct {
 	// ("" for an ordinary call_expression). Recovered sites are token
 	// matches rather than parsed expressions, so consumers that want
 	// only grammar-certain edges can filter on it.
-	viaMacro          string
-	macroReceiverType string // explicit parameter type of a closure inside a token tree
+	viaMacro           string
+	macroReceiverType  string // explicit parameter type of a closure inside a token tree
+	macroReceiverChain string // call chain producing a macro-local binding (e.g. dir.command)
+	macroChainRoot     string // declared type of the chain's root variable
 	// isMacro marks the site as a macro invocation rather than a
 	// function call, so it can bind to a `macro_rules!` node.
 	isMacro bool
@@ -290,17 +292,13 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				}
 				calls = append(calls, c)
 			}
-			for _, mc := range scanRustMacroCalls(inv.Node, src) {
-				calls = append(calls, rustDeferredCall{
-					name:         mc.name,
-					receiver:     mc.receiver,
-					path:         mc.path,
-					line:         mc.line,
-					isSelector:   mc.isSelector,
-					viaMacro:     mc.macroName,
-					isMacro:      mc.isMacro,
-					localBinding: !mc.isSelector && mc.path == "" && !mc.isMacro && rustCallHasLocalBinding(inv.Node, mc.name, src),
-				})
+			start := len(calls)
+			scanRustMacroCalls(inv.Node, src, &calls)
+			for i := start; i < len(calls); i++ {
+				c := &calls[i]
+				if !c.isSelector && c.path == "" && !c.isMacro {
+					c.localBinding = rustCallHasLocalBinding(inv.Node, c.name, src)
+				}
 			}
 
 		case m.Captures["lvar.def"] != nil:
@@ -1894,6 +1892,12 @@ func rustDeclName(decl *sitter.Node, src []byte) string {
 func stampRustReturnType(meta map[string]any, raw string) {
 	if rt := normalizeRustTypeName(raw); rt != "" {
 		meta["return_type"] = rt
+	}
+	if strings.Contains(raw, "<") {
+		// Verbatim generic return (Result<T, E>, Option<T>, Box<T>) so a
+		// receiver chain can unwrap the wrapper from declarations instead
+		// of guessing from the stripped base name.
+		meta["rust_return_raw"] = strings.TrimSpace(raw)
 	}
 	if rt := rustReceiverType(raw); rt != "" && rt != meta["return_type"] {
 		meta["rust_chain_return"] = rt

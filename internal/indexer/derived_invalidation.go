@@ -275,6 +275,12 @@ type derivedFingerprints struct {
 	hierarchy string
 }
 
+// A Rust use tree, like a JS/TS import, can redirect an otherwise identical
+// call or value reference. Neither the old target nor a prior miss survives it.
+func importsAffectBinding(file string) bool {
+	return strings.HasSuffix(file, ".rs") || closureJSTSPath(file)
+}
+
 func importSurfaceChanged(prior, fresh derivedFingerprints) bool {
 	return prior.imports == "" || prior.imports != fresh.imports
 }
