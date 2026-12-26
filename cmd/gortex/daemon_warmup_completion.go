@@ -92,10 +92,14 @@ func repeatRefusedWrite(ctx context.Context, logger *zap.Logger, pass func(conte
 }
 
 // retryWarmupCatchup reruns the startup resolve that failed, waiting
-// delays[i] before attempt i: the whole-graph master resolve plus the
-// cross-repo pass when the master resolve failed, otherwise the cross-repo
-// catch-up, and in both cases the derived links. RetryStartupResolve takes the
-// mutation admission the watchers take, so it is safe after they start. Only
+// delays[i] before attempt i: the master resolve plus the cross-repo pass when
+// the master resolve failed, otherwise the cross-repo catch-up, and in both
+// cases the derived links. RetryStartupResolveScoped takes the mutation
+// admission the watchers take, so it is safe after they start, and repeats the
+// passes over the repositories the startup itself resolved (warmup.catchupScope)
+// so an edit made while the catch-up runs does not wait for a pass over the
+// rest of the workspace. A startup that could not name its repositories leaves
+// that scope nil and the retry runs over the complete graph. Only
 // when all of it is written are the startup relations certified and does the
 // warmup complete as enrichment_complete. After the last failed attempt the
 // reason says the retries are exhausted. A canceled ctx stops without
@@ -119,12 +123,12 @@ func retryWarmupCatchup(ctx context.Context, state *daemonState, controller *rea
 			return
 		case <-timer.C:
 		}
-		err := state.multiIndexer.RetryStartupResolve(ctx, warmup.masterFailed)
+		err := state.multiIndexer.RetryStartupResolveScoped(ctx, warmup.masterFailed, warmup.catchupScope)
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
-			logger.Warn("daemon: warmup catch-up retry failed", zap.Int("attempt", attempt+1), zap.Int("attempts", len(delays)), zap.Bool("master", warmup.masterFailed), zap.Error(err))
+			logger.Warn("daemon: warmup catch-up retry failed", zap.Int("attempt", attempt+1), zap.Int("attempts", len(delays)), zap.Bool("master", warmup.masterFailed), zap.Bool("scoped", warmup.catchupScope != nil), zap.Int("scoped_repos", len(warmup.catchupScope)), zap.Error(err))
 			continue
 		}
 		warmup.globalWork.end()
@@ -132,7 +136,7 @@ func retryWarmupCatchup(ctx context.Context, state *daemonState, controller *rea
 		elapsed := time.Since(start)
 		logger.Warn("daemon: the retry does not correct references the startup had bound by name only, nor worktree bases it had published; these stay until their files or commits change")
 		markWarmupEnriched(controller, logger, warmup, elapsed)
-		logger.Info("daemon: warmup catch-up retry succeeded; enrichment complete", zap.Int("attempt", attempt+1), zap.Bool("master", warmup.masterFailed), zap.Duration("warmup", elapsed))
+		logger.Info("daemon: warmup catch-up retry succeeded; enrichment complete", zap.Int("attempt", attempt+1), zap.Bool("master", warmup.masterFailed), zap.Bool("scoped", warmup.catchupScope != nil), zap.Int("scoped_repos", len(warmup.catchupScope)), zap.Duration("warmup", elapsed))
 		publishEnrichmentComplete(state, controller, elapsed)
 		return
 	}
