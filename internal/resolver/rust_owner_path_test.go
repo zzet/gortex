@@ -154,6 +154,29 @@ func TestRustOwnerFacadeReexportChain(t *testing.T) {
 
 // The chained form from the sample: a builder constructed through the
 // facade, then a setter chained off the constructor result.
+func TestRustOwnerUnitStructDefaultMethod(t *testing.T) {
+	const file = "app/tests/common/mod.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		"app/src/lib.rs": `pub trait Decide { fn decide(&self) -> bool { true } }
+pub struct Book;
+pub struct Plain;
+pub struct Record { value: u8 }
+impl Decide for Book {}
+impl Decide for Record {}`,
+		file: `use app::{Book, Decide, Plain, Record};
+fn positive() { let b = Book; b.decide(); }
+fn unrelated() { let b = Plain; b.decide(); }
+fn not_a_unit() { let b = Record; b.decide(); }
+fn shadow(Book: Plain) { let b = Book; b.decide(); }`,
+	})
+	addRustDispatchManifest(t, g, "app/Cargo.toml", "app")
+	rustResolveExternalThenScope(t, g)
+	requireEdge(t, g, file+"::positive", "app/src/lib.rs::Decide.decide", graph.EdgeCalls, "an implemented default on a unit struct")
+	for _, fn := range []string{"unrelated", "not_a_unit", "shadow"} {
+		requireEdge(t, g, file+"::"+fn, "unresolved::*.decide", graph.EdgeCalls, "a same-named method alone does not establish a trait implementation")
+	}
+}
+
 func TestRustOwnerWorkspaceMemberFacade(t *testing.T) {
 	g, _, _ := extractRustFixture(t, rustFacadeFixture("pub"))
 	for file, name := range map[string]string{"crates/model/Cargo.toml": "model_api", "crates/facade/Cargo.toml": "facade"} {

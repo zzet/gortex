@@ -215,6 +215,13 @@ func (b rustReceiverBindings) selector(c rustDeferredCall) map[string]any {
 		typ, chain, site = b.lookup(site, c.receiver)
 		if chain == "" {
 			if typ == "" {
+				// A bare initializer may be a constant or variant. Only the
+				// declaration can prove that it constructs a unit struct.
+				if site != nil && site != c.site && site.Type() == "identifier" {
+					if name := site.Content(b.src); plainRustTypeName(name) && !rustCallHasLocalBinding(site, name, b.src) {
+						return map[string]any{"rust_recv_expr": name + "#unit"}
+					}
+				}
 				return nil
 			}
 			return map[string]any{"receiver_type": typ}

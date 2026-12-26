@@ -309,7 +309,7 @@ func rustScopeEdgeCandidate(e *graph.Edge) bool {
 	if rt, _ := e.Meta["receiver_type"].(string); rt != "" {
 		return true
 	}
-	if ex, _ := e.Meta["rust_recv_expr"].(string); strings.HasPrefix(ex, "self.") {
+	if ex, _ := e.Meta["rust_recv_expr"].(string); strings.HasPrefix(ex, "self.") || strings.HasSuffix(ex, "#unit") {
 		return true
 	}
 	_, ok := rustReceiverChain(e)
@@ -809,6 +809,9 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		}
 	}
 
+	if expr, _ := e.Meta["rust_recv_expr"].(string); strings.HasSuffix(expr, "#unit") {
+		return idx.unitReceiverMethod(caller, strings.TrimSuffix(expr, "#unit"), selectorCallName(e.To))
+	}
 	if rt, _ := e.Meta["receiver_type"].(string); rt != "" {
 		return idx.receiverMethod(caller, rt, selectorCallName(e.To))
 	}
@@ -1302,6 +1305,51 @@ func (idx *rustScopeIndex) uniqueTraitMethod(caller *graph.Node, owner, name str
 		return method.ID
 	}
 	return ""
+}
+
+// A unit struct has a constructor in the value namespace with the same
+// name as its type. Do not interpret a constant as a type by spelling.
+func (idx *rustScopeIndex) unitReceiverMethod(caller *graph.Node, spelling, name string) string {
+	path, imported, ok := idx.ownerPath(caller, spelling)
+	if !ok || idx.store == nil {
+		return ""
+	}
+	owner, ok := idx.canonicalOwner(caller, path, rustUseBindingName(path), imported)
+	if !ok {
+		return ""
+	}
+	decl := idx.store.GetNode(owner.declID)
+	if decl == nil || decl.Meta["rust_unit_struct"] != true || decl.Meta["rust_block_local"] == true {
+		return ""
+	}
+	if id := idx.receiverMethod(caller, spelling, name); id != "" {
+		return id
+	}
+	// A default has no concrete impl method node. Require an implemented
+	// trait and the same method in the caller's trait scope.
+	var hit string
+	for _, e := range idx.store.GetOutEdges(decl.ID) {
+		if e.Kind != graph.EdgeImplements {
+			continue
+		}
+		id := e.To
+		if unresolved := graph.UnresolvedName(id); unresolved != "" && idx.traitTargets != nil {
+			id = idx.traitTargets.resolve(decl, unresolved)
+		}
+		for _, m := range idx.traitMethodsByID[id] {
+			if m.Name != name || m.Meta["rust_default_method"] != true || idx.uniqueTraitMethod(caller, nodeReceiverType(m), name) != m.ID {
+				continue
+			}
+			if hit != "" && hit != m.ID {
+				return ""
+			}
+			hit = m.ID
+		}
+	}
+	if hit != "" {
+		idx.set(graph.OriginASTResolved, 0.88, "trait_default")
+	}
+	return hit
 }
 
 func (idx *rustScopeIndex) receiverMethod(caller *graph.Node, rt, name string) string {

@@ -1419,6 +1419,12 @@ func (e *RustExtractor) emitStruct(m parser.QueryResult, filePath, fileID string
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
 	}
+	if findEnclosingRustContainer(def.Node, "block") != nil {
+		meta["rust_block_local"] = true
+	}
+	if def.Node.ChildByFieldName("body") == nil {
+		meta["rust_unit_struct"] = true
+	}
 	meta["type_flavor"] = "struct"
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
@@ -1860,6 +1866,9 @@ func (e *RustExtractor) emitTraitMethodNode(traitName, name string, def *parser.
 		// public trait look private, which understates the public API
 		// surface and invites the dead-code pass to over-reach.
 		"visibility": rustEnclosingTraitVisibility(def.Node, src),
+	}
+	if def.Node.ChildByFieldName("body") != nil {
+		meta["rust_default_method"] = true
 	}
 	applyRustFnQualifiers(meta, def.Node, src)
 	applyRustScopeMod(meta, def.Node, src)
