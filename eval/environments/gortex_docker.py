@@ -8,7 +8,7 @@ Manages the full container lifecycle for a single eval instance:
   5. Record setup failures gracefully — never raise, return failure result
 
 Architecture:
-  Agent bash cmd → /usr/local/bin/gortex-search → curl localhost:4747/tool/search_symbols
+  Agent bash cmd → /usr/local/bin/gortex-search → curl localhost:4747/v1/tools/search_symbols
     → eval-server → graph store
   Fallback: → gortex CLI (cold path)
 """
@@ -270,7 +270,7 @@ class GortexDockerEnvironment:
         within ``self.gortex_timeout`` seconds.
         """
         deadline = time.time() + self.gortex_timeout
-        health_url = f"http://127.0.0.1:{self.eval_server_port}/health"
+        health_url = f"http://127.0.0.1:{self.eval_server_port}/v1/health"
         attempt = 0
 
         while time.time() < deadline:
