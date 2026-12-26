@@ -60,6 +60,7 @@ import (
 // JS/TS `.static` builtins use named-import / unshadowed-global receiver
 // evidence (and refuse shadowed or lowercase `buffer` bindings), and known
 // constructor receivers are encoded in unresolved To so same-line sites survive.
+// Rust links use declaration and scope evidence from the current extraction.
 // Rust factory chains bind only to a qualified, in-crate owner.
 // Rust Arc trait-object calls require evidence that wrapper methods cannot win.
 // Scoped Rust enum variant and payload references bind only with local owner evidence.
@@ -138,7 +139,10 @@ import (
 // to the definition, also through a chain of packages and a renamed re-export.
 // A Rust call `<X as Trait>::name()` binds to the method of the repository trait
 // or of X, never to a free function with the same name.
-// Rust links use declaration and scope evidence from the current extraction.
+// A Go import of a package in another tracked repository binds by the module
+// path of that repository's go.mod, not by the names of its folders.
+// A Go use of a root package without a go.mod binds to the root folder of the
+// repository when its own imports show the module path, not to an external package.
 const ResolutionSemanticsVersion = 35
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
