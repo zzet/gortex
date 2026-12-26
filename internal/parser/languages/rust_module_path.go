@@ -1,11 +1,9 @@
 package languages
 
 import (
-	"path"
 	"strconv"
 	"strings"
 
-	"github.com/zzet/gortex/internal/graph"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
@@ -56,37 +54,5 @@ func recordRustModulePath(meta map[string]any, def *sitter.Node, src []byte) {
 	}
 	if file != "" {
 		meta["rust_module_path"] = file
-	}
-}
-
-// A fixture save needs to find its declaring modules without opening every
-// annotated file. Give the reverse annotation index a relative lookup hint;
-// only walking from a Cargo root can prove the actual module directory.
-func recordRustPathHint(edges []*graph.Edge, meta map[string]any, def *sitter.Node, src []byte) {
-	target, _ := meta["rust_module_path"].(string)
-	if target == "" || meta["declaration_only"] != true {
-		return
-	}
-	inline := false
-	for p := findEnclosingRustContainer(def, "mod_item"); p != nil; p = findEnclosingRustContainer(p, "mod_item") {
-		parent := make(map[string]any)
-		recordRustModulePath(parent, p, src)
-		dir, _ := parent["rust_module_path"].(string)
-		inline = dir == ""
-		if inline {
-			dir = rustDeclName(p, src)
-		}
-		target = path.Join(dir, target)
-	}
-	for _, e := range edges {
-		if e.Kind == graph.EdgeAnnotated && e.To == AnnotationNodeID("rust", "path") {
-			if e.Meta == nil {
-				e.Meta = make(map[string]any)
-			}
-			e.Meta["rust_path_hint"] = target
-			if inline {
-				e.Meta["rust_path_inline"] = true
-			}
-		}
 	}
 }
