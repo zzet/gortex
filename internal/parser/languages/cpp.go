@@ -102,7 +102,8 @@ const qCppAll = `
   (call_expression
     function: (qualified_identifier) @callq.name) @callq.expr
 
-  [(namespace_alias_definition) (alias_declaration) (type_definition)] @alias.def
+  [(namespace_alias_definition) (alias_declaration) (type_definition)
+   (using_declaration) (template_declaration)] @alias.def
 ]
 `
 
@@ -142,7 +143,8 @@ type cppDeferredCall struct {
 	// bare marks a call written as the name alone: size(), not ::size(),
 	// std::size() or key.size().
 	bare bool
-	// scopes holds what stands in front of the name: a::b::c() has a and b.
+	// scopes holds what stands in front of the name: a::b::c() has a and b,
+	// and ::b::c() has an empty scope and b.
 	scopes    []string
 	startByte uint32
 	receiver  string
@@ -216,9 +218,13 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 
 			case m.Captures["callq.expr"] != nil:
 				expr := m.Captures["callq.expr"]
-				scopes, name := cppQualifiedParts(m.Captures["callq.name"].Node, src)
+				callee := m.Captures["callq.name"].Node
+				scopes, name := cppQualifiedParts(callee, src)
 				if name == "" {
 					return
+				}
+				if len(scopes) > 0 && callee.ChildByFieldName("scope") == nil {
+					scopes = append([]string{""}, scopes...)
 				}
 				calls = append(calls, cppDeferredCall{
 					name:      name,
@@ -268,9 +274,13 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 	})
 
 	methods := make(map[string]bool)
+	namespaces := make(map[string]string)
 	for _, n := range result.Nodes {
 		if n.Kind == graph.KindMethod {
 			methods[n.ID] = true
+		}
+		if ns, _ := n.Meta["scope_ns"].(string); ns != "" {
+			namespaces[n.ID] = ns
 		}
 	}
 	for _, c := range calls {
@@ -303,7 +313,14 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 			if edge.Meta == nil {
 				edge.Meta = map[string]any{}
 			}
-			edge.Meta["scope_qualifier"] = strings.Join(aliases.expand(c.scopes, c.startByte), "::")
+			scopes := aliases.expand(c.scopes, c.startByte)
+			edge.Meta["scope_qualifier"] = strings.Join(scopes, "::")
+			if scopes[0] != "" && scopes[0] != "std" {
+				lookup := append([]string{namespaces[callerID]}, aliases.opened(c.startByte)...)
+				if around := strings.Join(lookup, ","); around != "" {
+					edge.Meta["scope_lookup"] = around
+				}
+			}
 		}
 		if c.isMember && c.receiver != "" {
 			stampFactoryChainReceiver(edge, c.receiver, resolveChainType(c.receiver, nil, result))

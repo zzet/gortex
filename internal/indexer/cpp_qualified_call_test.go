@@ -65,6 +65,31 @@ func TestCppQualifiedCallEndsInWhatStandsInFront(t *testing.T) {
 			want: "a.h::c_L5",
 		},
 		{
+			name: "global namespace",
+			files: map[string]string{
+				"a.h":     "namespace b {\nint c() { return 0; }\n}\nnamespace a::b {\nint c() { return 1; }\n}\n",
+				"main.cc": "#include \"a.h\"\n\nnamespace a {\nint run() { return ::b::c(); }\n}\n",
+			},
+			want: "a.h::c",
+		},
+		{
+			name: "namespace opened by using",
+			files: map[string]string{
+				"a.h":     "namespace x::b {\nint c() { return 0; }\n}\nnamespace a::b {\nint c() { return 1; }\n}\n",
+				"main.cc": "#include \"a.h\"\n\nusing namespace a;\nint run() { return b::c(); }\n",
+			},
+			want: "a.h::c_L5",
+		},
+		{
+			name: "namespace opened by using in another function",
+			files: map[string]string{
+				"a.h":     "namespace a::b {\nint c() { return 1; }\n}\n",
+				"main.cc": "#include \"a.h\"\n\nvoid other() { using namespace a; }\nint run() { return b::c(); }\n",
+			},
+			want: "a.h::c",
+			open: true,
+		},
+		{
 			name: "inline namespace",
 			files: map[string]string{
 				"format.h":   "namespace fmt {\ninline namespace v11 {\nint format(int) { return 1; }\n}\n}\n",
@@ -93,6 +118,24 @@ func TestCppQualifiedCallEndsInWhatStandsInFront(t *testing.T) {
 			},
 			want: "include/fmt/format.h::format",
 			open: true,
+		},
+		{
+			name: "namespace opened by a macro, in a source file in another folder",
+			files: map[string]string{
+				"include/fmt/os.h": "#define FMT_BEGIN_NAMESPACE namespace fmt {\n#define FMT_END_NAMESPACE }\nFMT_BEGIN_NAMESPACE\nint pagesize();\nFMT_END_NAMESPACE\n",
+				"src/os.cc":        "#include \"../include/fmt/os.h\"\nFMT_BEGIN_NAMESPACE\nint pagesize() { return 4096; }\nFMT_END_NAMESPACE\n",
+				"test/main.cc":     "#include \"../include/fmt/os.h\"\n\nint run() { return fmt::pagesize(); }\n",
+			},
+			want: "src/os.cc::pagesize",
+			open: true,
+		},
+		{
+			name: "function in an unrelated folder",
+			files: map[string]string{
+				"text/split.h": "#pragma once\nint split(const char* text) { return text != nullptr; }\n",
+				"app/main.cc":  "#include <boost/algorithm/string.hpp>\n\nint run() { return boost::split(\"a b\"); }\n",
+			},
+			want: nothing,
 		},
 		{
 			name: "constructor defined outside its class",
@@ -129,6 +172,45 @@ func TestCppQualifiedCallEndsInWhatStandsInFront(t *testing.T) {
 			want: nothing,
 		},
 		{
+			name: "alias that starts at the global namespace",
+			files: map[string]string{
+				"size.h":  "#pragma once\nint size(const char* path) { return path != nullptr; }\n",
+				"main.cc": "#include <filesystem>\n#include \"size.h\"\n\nnamespace fs = ::std::filesystem;\nint run() { return fs::size(\"a\"); }\n",
+			},
+			want: nothing,
+		},
+		{
+			name: "alias in another function",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader, "widget.h": cppWidgetHeader,
+				"main.cc": "#include \"factory.h\"\n#include \"widget.h\"\n\nvoid other() { using Factory = Widget; }\nint run() { return Factory::create(); }\n",
+			},
+			want: "factory.h::Factory.create",
+		},
+		{
+			name: "alias in the class of a method defined outside",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader, "widget.h": cppWidgetHeader,
+				"main.cc": "#include \"widget.h\"\n\nclass Panel {\n  using Base = Widget;\n  int run();\n};\nint Panel::run() { return Base::create(); }\n",
+			},
+			want: "widget.h::Widget.create",
+		},
+		{
+			name: "template parameter",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader,
+				"main.cc":   "#include \"factory.h\"\n\nint create() { return 0; }\ntemplate <typename T>\nint run() { return T::create(); }\n",
+			},
+			want: nothing,
+		},
+		{
+			name: "decltype",
+			files: map[string]string{
+				"main.cc": "int create() { return 0; }\ntemplate <typename T>\nint run(T value) { return decltype(value)::create(); }\n",
+			},
+			want: nothing,
+		},
+		{
 			name: "class",
 			files: map[string]string{
 				"factory.h": cppFactoryHeader, "widget.h": cppWidgetHeader,
@@ -141,6 +223,31 @@ func TestCppQualifiedCallEndsInWhatStandsInFront(t *testing.T) {
 			files: map[string]string{
 				"factory.h": cppFactoryHeader, "widget.h": "namespace ui {\n" + cppWidgetHeader + "}\n",
 				"main.cc": "#include \"widget.h\"\n\nint run() { return ui::Widget::create(); }\n",
+			},
+			want: "widget.h::Widget.create",
+		},
+		{
+			name: "global class",
+			files: map[string]string{
+				"widget.h": cppWidgetHeader + "namespace ui {\n" + cppWidgetHeader + "}\n",
+				"main.cc":  "#include \"widget.h\"\n\nnamespace ui {\nint run() { return ::Widget::create(); }\n}\n",
+			},
+			want: "widget.h::Widget.create",
+		},
+		{
+			name: "nested class",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader,
+				"outer.h":   "class Outer {\n public:\n  class Inner {\n   public:\n    static int create() { return 1; }\n  };\n};\n",
+				"main.cc":   "#include \"outer.h\"\n\nint run() { return Outer::Inner::create(); }\n",
+			},
+			want: "outer.h::Inner.create",
+		},
+		{
+			name: "class template",
+			files: map[string]string{
+				"factory.h": cppFactoryHeader, "widget.h": "template <typename T>\n" + cppWidgetHeader,
+				"main.cc": "#include \"widget.h\"\n\nint run() { return Widget<int>::create(); }\n",
 			},
 			want: "widget.h::Widget.create",
 		},
@@ -227,5 +334,36 @@ func TestCppQualifiedCallAfterSavesMatchesAFreshIndex(t *testing.T) {
 		fresh, _, _ := indexCppFiles(t, files)
 		assert.Equal(t, save.want, cppCallsFrom(fresh, "main.cc::run")[4].To, "fresh index")
 		assert.Equal(t, save.want, cppCallsFrom(g, "main.cc::run")[4].To, "after the save")
+	}
+}
+
+func TestCppQualifiedCallFollowsUsingNamespaceAfterASave(t *testing.T) {
+	source := func(using string) string {
+		return "#include \"sizes.h\"\n\n" + using + "\nint run() { return detail::size(); }\n"
+	}
+	files := map[string]string{
+		"sizes.h": "namespace a::detail {\nint size() { return 1; }\n}\nnamespace b::detail {\nint size() { return 2; }\n}\n",
+		"main.cc": source("using namespace a;"),
+	}
+	g, idx, dir := indexCppFiles(t, files)
+	require.Equal(t, "sizes.h::size", cppCallsFrom(g, "main.cc::run")[4].To)
+
+	for _, save := range []struct {
+		using, want string
+		open        bool
+	}{
+		{"using namespace b;", "sizes.h::size_L5", false},
+		{"using namespace a;", "sizes.h::size", false},
+		{"", "sizes.h::size", true},
+	} {
+		files["main.cc"] = source(save.using)
+		writeCppFiles(t, dir, map[string]string{"main.cc": files["main.cc"]})
+		require.NoError(t, idx.IndexFile(filepath.Join(dir, "main.cc")))
+		fresh, _, _ := indexCppFiles(t, files)
+		for when, store := range map[string]*graph.Graph{"fresh index": fresh, "after the save": g} {
+			call := cppCallsFrom(store, "main.cc::run")[4]
+			assert.Equal(t, save.want, call.To, when)
+			assert.Equal(t, save.open, call.Origin == "", when)
+		}
 	}
 }

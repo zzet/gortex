@@ -30,7 +30,13 @@ const (
 
 	// MetaScopeQualifier — what stands in front of the name in a C++ call:
 	// `a::b` for `a::b::c()`, with an alias declared in the file replaced.
+	// `::a::b::c()` keeps the leading `::`.
 	MetaScopeQualifier = "scope_qualifier"
+
+	// MetaScopeLookup — where the first name of MetaScopeQualifier is looked
+	// up: the caller's namespace, which may be empty, and then the ones that
+	// `using namespace` opens there, separated by commas.
+	MetaScopeLookup = "scope_lookup"
 
 	// MetaScopeClass — name of the enclosing class for class-bound
 	// callers / definitions (`User`, `App\Repository\UserRepo`).

@@ -6599,7 +6599,7 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	}
 
 	if qualifier := scopeMetaString(e.Meta, MetaScopeQualifier); qualifier != "" {
-		r.resolveCppQualifiedCall(e, qualifier, candidates, stats)
+		r.resolveCppQualifiedCall(e, candidates, stats)
 		return
 	}
 

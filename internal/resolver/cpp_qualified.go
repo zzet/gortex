@@ -1,20 +1,59 @@
 package resolver
 
 import (
+	"path"
 	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
 
+// cppScope is what stands in front of the name in a qualified C++ call.
+type cppScope struct {
+	name         string
+	outer, class string // name, split before its last part
+	// lookup holds the namespaces that name is looked up in, nearest first.
+	// Those of one element are looked up together.
+	lookup [][]string
+	global bool // ::a::b::c()
+	// dependent marks a template parameter or a decltype, which can be any class.
+	dependent bool
+}
+
+func cppScopeOfCall(e *graph.Edge) cppScope {
+	name, global := strings.CutPrefix(scopeMetaString(e.Meta, MetaScopeQualifier), "::")
+	s := cppScope{
+		name: name, global: global,
+		dependent: strings.HasPrefix(name, "typename::") || strings.HasPrefix(name, "decltype("),
+	}
+	s.outer, s.class = splitQualifiedFunctionName(name)
+
+	around, usings, _ := strings.Cut(scopeMetaString(e.Meta, MetaScopeLookup), ",")
+	var opened []string
+	for {
+		s.lookup = append(s.lookup, []string{around})
+		for using := range strings.SplitSeq(usings, ",") {
+			if using = strings.TrimPrefix(using, "::"); using != "" {
+				opened = append(opened, cppJoinScope(around, using))
+			}
+		}
+		if around == "" {
+			break
+		}
+		around = around[:max(strings.LastIndex(around, "::"), 0)]
+	}
+	s.lookup = append(s.lookup, opened)
+	return s
+}
+
 // resolveCppQualifiedCall links a C++ call like `a::b::c()` to a function of the
 // namespace or a method of the class that stands in front of the name. If no
 // candidate fits, the call stays open: it goes outside the project.
-func (r *Resolver) resolveCppQualifiedCall(e *graph.Edge, qualifier string, candidates []*graph.Node, stats *ResolveStats) {
+func (r *Resolver) resolveCppQualifiedCall(e *graph.Edge, candidates []*graph.Node, stats *ResolveStats) {
 	candidates = slices.DeleteFunc(slices.Clone(candidates), func(c *graph.Node) bool {
 		return c.Kind != graph.KindFunction && c.Kind != graph.KindMethod
 	})
-	fits, proven := r.cppQualifiedCandidates(e, qualifier, candidates)
+	fits, proven := r.cppQualifiedCandidates(e, cppScopeOfCall(e), candidates)
 	if len(fits) == 0 {
 		stats.Unresolved++
 		return
@@ -40,59 +79,81 @@ func (r *Resolver) resolveCppQualifiedCall(e *graph.Edge, qualifier string, cand
 	stats.Resolved++
 }
 
-// cppQualifiedCandidates returns the candidates that qualifier can mean in the
-// caller of e. It reports false when the candidates don't say which namespace
-// or class they are in, so that they may as well be in another one.
-func (r *Resolver) cppQualifiedCandidates(e *graph.Edge, qualifier string, candidates []*graph.Node) ([]*graph.Node, bool) {
-	var callerNs string
-	if caller := r.cachedGetNode(e.From); caller != nil {
-		callerNs = scopeMetaString(caller.Meta, MetaScopeNamespace)
+// cppQualifiedCandidates returns the candidates that scope can mean. It reports
+// false when they may as well be in another namespace or class.
+func (r *Resolver) cppQualifiedCandidates(e *graph.Edge, scope cppScope, candidates []*graph.Node) ([]*graph.Node, bool) {
+	if scope.dependent {
+		return nil, false
 	}
-	outer, class := splitQualifiedFunctionName(qualifier)
-	for _, ns := range []string{cppJoinScope(callerNs, outer), outer} {
-		if methods := r.cppClassMethods(e, class, ns, candidates); len(methods) > 0 {
-			return methods, true
+	for _, ns := range []string{cppJoinScope(scope.lookup[0][0], scope.outer), scope.outer} {
+		methods := r.cppClassMethods(e, scope.class, ns, candidates)
+		if len(methods) == 0 {
+			continue
 		}
+		if exact, one := scope.find(scope.outer, methods, cppHasNamespace); len(exact) > 0 {
+			return exact, one
+		}
+		return methods, !scope.global
 	}
-	if fits := cppNamespaceMembers(callerNs, qualifier, candidates); len(fits) > 0 {
-		return fits, true
+	if fits, proven := scope.namespaceMembers(candidates); len(fits) > 0 {
+		return fits, proven
 	}
-	if fits := selectNodes(candidates, func(c *graph.Node) bool { return callerEnclosingClass(c) == class }); len(fits) > 0 {
+	if fits := selectNodes(candidates, func(c *graph.Node) bool { return callerEnclosingClass(c) == scope.class }); len(fits) > 0 {
 		return fits, false
 	}
-	isClass := slices.ContainsFunc(r.cachedFindNodesByNameInRepoForEdge(class, r.callerRepoPrefix(e), e), func(n *graph.Node) bool {
+	isClass := slices.ContainsFunc(r.cachedFindNodesByNameInRepoForEdge(scope.class, r.callerRepoPrefix(e), e), func(n *graph.Node) bool {
 		return n.Kind == graph.KindType
 	})
-	if isClass || qualifier == "std" || strings.HasPrefix(qualifier, "std::") {
+	if isClass || scope.name == "std" || strings.HasPrefix(scope.name, "std::") {
 		return nil, false
 	}
 	// A namespace opened by a macro isn't seen, so it is missing in the function.
 	return selectNodes(candidates, func(c *graph.Node) bool {
-		return cppInNamespace(c, func(ns string) bool { return ns == "" || strings.HasSuffix(qualifier, "::"+ns) })
+		return cppInNamespace(c, func(ns string) bool { return ns == "" || strings.HasSuffix(scope.name, "::"+ns) })
 	}), false
 }
 
-// cppNamespaceMembers returns the candidates in the namespace that qualifier
-// means in callerNs: looked up from the caller's namespace outwards, and then
-// in any namespace, which a `using` can open.
-func cppNamespaceMembers(callerNs, qualifier string, candidates []*graph.Node) []*graph.Node {
-	in := func(match func(ns string) bool) []*graph.Node {
-		return selectNodes(candidates, func(c *graph.Node) bool {
-			return cppInNamespace(c, match)
-		})
+// namespaceMembers returns the candidates in the namespace that the scope means.
+// It reports false for one of a namespace that only ends like the scope: the
+// `using` that would open it isn't in the file.
+func (s cppScope) namespaceMembers(candidates []*graph.Node) ([]*graph.Node, bool) {
+	if fits, one := s.find(s.name, candidates, cppInNamespace); len(fits) > 0 || s.global {
+		return fits, one
 	}
-	for around := callerNs; ; {
-		want := cppJoinScope(around, qualifier)
-		if fits := in(func(ns string) bool { return ns == want }); len(fits) > 0 {
-			return fits
+	return selectNodes(candidates, func(c *graph.Node) bool {
+		return cppInNamespace(c, func(ns string) bool { return strings.HasSuffix(ns, "::"+s.name) })
+	}), false
+}
+
+// find returns the candidates in the nearest namespace called name, and reports
+// whether it is the only one that near.
+func (s cppScope) find(name string, candidates []*graph.Node, in func(n *graph.Node, match func(ns string) bool) bool) ([]*graph.Node, bool) {
+	for _, together := range s.lookup {
+		var fits []*graph.Node
+		found := map[string]bool{}
+		for _, around := range together {
+			want := cppJoinScope(around, name)
+			if found[want] {
+				continue
+			}
+			if members := selectNodes(candidates, func(c *graph.Node) bool {
+				return in(c, func(ns string) bool { return ns == want })
+			}); len(members) > 0 {
+				found[want] = true
+				fits = append(fits, members...)
+			}
 		}
-		if around == "" {
-			break
+		if len(fits) > 0 {
+			return fits, len(found) == 1
 		}
-		cut := max(strings.LastIndex(around, "::"), 0)
-		around = around[:cut]
 	}
-	return in(func(ns string) bool { return strings.HasSuffix(ns, "::"+qualifier) })
+	return nil, false
+}
+
+// cppHasNamespace reports whether match accepts the namespace n is in.
+func cppHasNamespace(n *graph.Node, match func(ns string) bool) bool {
+	visible := scopeMetaString(n.Meta, MetaScopeVisibleNamespace)
+	return match(scopeMetaString(n.Meta, MetaScopeNamespace)) || visible != "" && match(visible)
 }
 
 // cppInNamespace reports whether the name of n is looked up in a namespace that
@@ -101,13 +162,41 @@ func cppInNamespace(n *graph.Node, match func(ns string) bool) bool {
 	if class := callerEnclosingClass(n); class != "" && class != n.Name {
 		return false
 	}
-	ns := scopeMetaString(n.Meta, MetaScopeNamespace)
-	if visible := scopeMetaString(n.Meta, MetaScopeVisibleNamespace); match(ns) || visible != "" && match(visible) {
+	if cppHasNamespace(n, match) {
 		return true
 	}
 	// `buffer::buffer() {}` reads like a function of a namespace `buffer`.
-	outer, last := splitQualifiedFunctionName(ns)
+	outer, last := splitQualifiedFunctionName(scopeMetaString(n.Meta, MetaScopeNamespace))
 	return last == n.Name && match(outer)
+}
+
+// cppQualifierGuardKeep reports whether a part of the qualifier of a C++ call
+// also names the namespace, the class or the path of target, or the path of a
+// project header it includes. So `fmt::format()` may end in include/fmt/format.h or in the
+// src/format.cc that includes it.
+func (r *Resolver) cppQualifierGuardKeep(e *graph.Edge, target *graph.Node) bool {
+	qualifier := scopeMetaString(e.Meta, MetaScopeQualifier)
+	if qualifier == "" {
+		return false
+	}
+	parts := strings.Split(scopeMetaString(target.Meta, MetaScopeNamespace), "::")
+	parts = append(parts, callerEnclosingClass(target))
+	files := []string{target.FilePath}
+	for _, imp := range r.callerOutEdges(target.FilePath) {
+		// The include may not be linked to its file yet, but it has the path.
+		if imp != nil && imp.Kind == graph.EdgeImports && scopeMetaString(imp.Meta, "include_kind") == "quoted" {
+			files = append(files, imp.To[strings.LastIndex(imp.To, ":")+1:])
+		}
+	}
+	for _, file := range files {
+		parts = append(parts, strings.Split(strings.TrimSuffix(file, path.Ext(file)), "/")...)
+	}
+	for name := range strings.SplitSeq(qualifier, "::") {
+		if name != "" && slices.Contains(parts, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func cppJoinScope(outer, inner string) string {

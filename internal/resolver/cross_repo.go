@@ -2480,12 +2480,12 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	callerRepo := cr.callerRepoPrefix(e)
 	if qualifier := scopeMetaString(e.Meta, MetaScopeQualifier); qualifier != "" {
 		// The per-repo pass compared the candidates of the caller's repo already.
-		candidates = selectNodes(candidates, func(c *graph.Node) bool { return c.RepoPrefix != callerRepo })
-		_, class := splitQualifiedFunctionName(qualifier)
-		if fits := cppNamespaceMembers("", qualifier, candidates); len(fits) > 0 {
+		scope := cppScopeOfCall(e)
+		candidates = selectNodes(candidates, func(c *graph.Node) bool { return c.RepoPrefix != callerRepo && !scope.dependent })
+		if fits, _ := scope.namespaceMembers(candidates); len(fits) > 0 {
 			candidates = fits
 		} else {
-			candidates = selectNodes(candidates, func(c *graph.Node) bool { return callerEnclosingClass(c) == class })
+			candidates = selectNodes(candidates, func(c *graph.Node) bool { return callerEnclosingClass(c) == scope.class })
 		}
 	}
 	callerWS := cr.callerWorkspaceID(e)
