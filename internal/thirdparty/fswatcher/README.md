@@ -32,6 +32,9 @@ serialization and join semantics.
   the FSEvents CGo callback onto a bounded async dispatcher that degrades
   queue overflow to coalesced directory rescans. Removals and renames, which
   a rescan cannot recover, wait for queue space instead.
+- Reissue `ReadDirectoryChangesW` on Windows before the completed read is
+  filtered. Completed reads wait in a bounded queue for a separate goroutine;
+  when it is full, one overflow event per watch follows once it has drained.
 - Remove one unused logging helper and annotate cross-platform helpers so the
   vendored package satisfies Gortex's host-platform lint configuration.
 

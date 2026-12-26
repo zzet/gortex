@@ -76,6 +76,8 @@ func (w *watcher) startPlatform(ctx context.Context) (<-chan struct{}, error) {
 	w.streams["iocp"] = iocp
 	w.streams["pathMap"] = make(map[uintptr]*watchedPath)
 	w.streams["pathCounter"] = uintptr(1) // Start counter at 1
+	queue := newReadQueue(maxQueuedReadBytes)
+	w.streams["queue"] = queue
 	done := make(chan struct{})
 
 	// Waits for the context to be canceled
@@ -84,13 +86,41 @@ func (w *watcher) startPlatform(ctx context.Context) (<-chan struct{}, error) {
 		windows.PostQueuedCompletionStatus(iocp, 0, 0, nil)
 	}()
 
-	go w.runWindowsLoop(iocp, done)
+	filterDone := make(chan struct{})
+	go func() {
+		defer close(filterDone)
+		w.filterReads(ctx, queue)
+	}()
+	go w.runWindowsLoop(iocp, queue, filterDone, done)
 
 	return done, nil
 }
 
-// runWindowsLoop is the main event processing loop for Windows
-func (w *watcher) runWindowsLoop(iocp windows.Handle, done chan struct{}) {
+// filterReads handles completed reads one after the other until the queue is
+// closed. It runs apart from the completion loop, so that slow path filters do
+// not delay the next read.
+func (w *watcher) filterReads(ctx context.Context, queue *readQueue) {
+	for {
+		read, ok := queue.next()
+		if !ok {
+			return
+		}
+		if len(read.data) > 0 {
+			w.handleWindowsEvents(ctx, read.wp.path, read.data)
+			continue
+		}
+		w.logWarn("Windows watcher lost changes", "path", read.wp.path)
+		w.handlePlatformEvent(WatchEvent{
+			Path:  read.wp.path,
+			Types: []EventType{EventOverflow},
+			Time:  time.Now(),
+		})
+	}
+}
+
+// runWindowsLoop takes completed reads from the completion port, reissues them
+// and leaves the events to filterReads
+func (w *watcher) runWindowsLoop(iocp windows.Handle, queue *readQueue, filterDone <-chan struct{}, done chan struct{}) {
 	defer func() {
 		w.logDebug("Windows platform shutting down")
 		w.streamMu.Lock()
@@ -104,6 +134,8 @@ func (w *watcher) runWindowsLoop(iocp windows.Handle, done chan struct{}) {
 		}
 		w.streamMu.Unlock()
 		_ = windows.Close(iocp)
+		queue.close()
+		<-filterDone
 		close(done)
 	}()
 
@@ -135,53 +167,50 @@ func (w *watcher) runWindowsLoop(iocp windows.Handle, done chan struct{}) {
 		// Success, reset backoff
 		w.resetBackoff(backoff)
 
-		w.streamMu.Lock()
-		pathMap := w.streams["pathMap"].(map[uintptr]*watchedPath)
-		wp, ok := pathMap[key]
-		w.streamMu.Unlock()
-
-		if !ok {
-			w.logWarn("Received completion for unknown key", "key", key)
-			continue
-		}
-
-		if bytesRead > 0 {
-			w.handleWindowsEvents(wp, bytesRead)
-		} else {
-			// bytesRead == 0 with no error indicates a buffer overflow
-			w.logWarn("Windows buffer overflow detected", "path", wp.path)
-			w.handlePlatformEvent(WatchEvent{
-				Path:  wp.path,
-				Types: []EventType{EventOverflow},
-				Time:  time.Now(),
-			})
-		}
-
-		// Reissue the read request to continue watching.
-		if err := w.readChanges(wp); err != nil {
-			// Happen if the directory is deleted
-			if err != windows.ERROR_INVALID_HANDLE {
-				w.logError("Failed to reissue read", "path", wp.path, "error", err)
-			}
-		}
+		w.completeRead(queue, key, bytesRead)
 	}
 }
 
+// completeRead queues a completed read for filtering and reissues it. Windows
+// keeps changes for only one buffer between two reads and drops the rest, so
+// nothing here may wait for a filter. The lock keeps removeWatch from closing
+// the handle in between.
+func (w *watcher) completeRead(queue *readQueue, key uintptr, bytesRead uint32) {
+	w.streamMu.Lock()
+	defer w.streamMu.Unlock()
+
+	pathMap := w.streams["pathMap"].(map[uintptr]*watchedPath)
+	wp, ok := pathMap[key]
+	if !ok {
+		w.logWarn("Received completion for unknown key", "key", key)
+		return
+	}
+
+	// The next read overwrites the buffer. No data and no error means that the
+	// changes did not fit into it.
+	data := copyAligned(wp.buffer[:bytesRead])
+
+	// Reissue the read request to continue watching.
+	if err := w.readChanges(wp); err != nil {
+		// Happen if the directory is deleted
+		if err != windows.ERROR_INVALID_HANDLE {
+			w.logError("Failed to reissue read", "path", wp.path, "error", err)
+		}
+	}
+	queue.push(completedRead{wp: wp, data: data})
+}
+
 // handleWindowsEvents parses the buffer from ReadDirectoryChangesW
-func (w *watcher) handleWindowsEvents(wp *watchedPath, bytesRead uint32) {
+func (w *watcher) handleWindowsEvents(ctx context.Context, root string, data []byte) {
 	now := time.Now()
 	offset := uint32(0)
 
-	for {
-		if offset >= bytesRead {
-			break
-		}
-
-		raw := (*fileNotifyInformation)(unsafe.Pointer(&wp.buffer[offset]))
+	for offset < uint32(len(data)) && ctx.Err() == nil {
+		raw := (*fileNotifyInformation)(unsafe.Pointer(&data[offset]))
 
 		utf16path := unsafe.Slice((*uint16)(unsafe.Pointer(&raw.FileName)), raw.FileNameLength/2)
 		path := windows.UTF16ToString(utf16path)
-		fullPath := filepath.Join(wp.path, path)
+		fullPath := filepath.Join(root, path)
 
 		types := mapWindowsEvents(raw.Action)
 		if len(types) > 0 {
@@ -286,6 +315,7 @@ func (w *watcher) removeWatch(path string) error {
 	// Clean up internal state
 	delete(pathMap, wp.key)
 	delete(w.streams, path)
+	w.streams["queue"].(*readQueue).forget(wp)
 	w.logInfo("Removed watch", "path", path)
 
 	return closeErr
