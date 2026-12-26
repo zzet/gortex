@@ -587,6 +587,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// funcRanges line map (file-node fallback).
 	emitRustReferenceForms(root, funcRanges, fileID, filePath, src, result)
 	emitRustVariantUses(root, fileID, filePath, src, result)
+	emitRustVariantImportedUses(root, fileID, filePath, src, result)
 	emitRustStdCalls(root, funcRanges, filePath, src, result)
 
 	captureValueRefCandidates(result, root, filePath, src)
@@ -1670,6 +1671,7 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 	// carries no tag and never forwards a name to a downstream consumer.
 	if def := m.Captures["use.def"]; def != nil {
 		if !rustAtFileRoot(def.Node) {
+			stampRustUseScope(edge.Meta, def.Node, src)
 			edge.Meta["rust_use_non_root"] = true
 		}
 		if v := rustVisibility(def.Node, src); v == VisibilityPublic || v == VisibilityInternal {
@@ -1677,6 +1679,27 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 		}
 	}
 	result.Edges = append(result.Edges, edge)
+}
+
+// Two functions or modules on the same line can have different imports.
+func stampRustUseScope(meta map[string]any, def *sitter.Node, src []byte) {
+	for p := def.Parent(); p != nil; p = p.Parent() {
+		switch p.Type() {
+		case "function_item":
+			if name := p.ChildByFieldName("name"); name != nil {
+				meta["rust_use_scope_kind"] = "fn"
+				meta["rust_use_scope_name"] = name.Content(src)
+				meta["rust_use_scope_start"] = int(p.StartPoint().Row) + 1
+			}
+			return
+		case "mod_item":
+			if path := rustEnclosingModulePath(def, src); path != "" {
+				meta["rust_use_scope_kind"] = "mod"
+				meta["rust_use_scope_name"] = path
+			}
+			return
+		}
+	}
 }
 
 // --- Helpers --------------------------------------------------------

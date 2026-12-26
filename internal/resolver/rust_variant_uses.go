@@ -23,7 +23,16 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 	}
 	var batch []graph.EdgeReindex
 	var aliases *rustTypeAliasIndex
-	aliasesBuilt := false
+	var imported *rustVariantImported
+	built := false
+	bind := func(e *graph.Edge, target *graph.Node) {
+		oldTo := e.To
+		e.To = target.ID
+		e.Origin = graph.OriginASTResolved
+		e.Confidence = 0.9
+		e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
+		batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
+	}
 	for e := range stream {
 		if e == nil {
 			continue
@@ -32,24 +41,33 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 		if !ok {
 			continue
 		}
-		i := strings.LastIndex(path, "::")
-		if i < 0 {
-			continue
-		}
 		caller := g.GetNode(e.From)
 		if caller == nil || caller.Language != "rust" {
 			continue
 		}
-		if !aliasesBuilt {
+		if !built {
+			built = true
 			// These references need the original import spelling even when
 			// the generic import resolver has already rewritten the edge.
 			// Keep the evidence local to this pass: it does not change how
 			// existing Rust call edges choose their receivers.
 			aliases = newRustTypeAliasIndexWithPath(g, rustVariantImportEvidence)
-			aliasesBuilt = true
+			imported = newRustVariantImported(g, aliases)
+		}
+		i := strings.LastIndex(path, "::")
+		if i < 0 {
+			// A bare imported variant: the spelling alone names no
+			// owner, so the import evidence has to supply it.
+			if target := imported.targetFor(caller, path); target != nil {
+				bind(e, target)
+			}
+			continue
 		}
 		owner := rustNamedTypeInScope(g, aliases, caller, path[:i])
 		if owner == nil {
+			if target := imported.targetFor(caller, path); target != nil {
+				bind(e, target)
+			}
 			continue
 		}
 		variant, field, _ := strings.Cut(path[i+2:], ".")
@@ -64,12 +82,7 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 				continue
 			}
 		}
-		oldTo := e.To
-		e.To = target.ID
-		e.Origin = graph.OriginASTResolved
-		e.Confidence = 0.9
-		e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
-		batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
+		bind(e, target)
 	}
 	if len(batch) > 0 {
 		g.ReindexEdges(batch)
