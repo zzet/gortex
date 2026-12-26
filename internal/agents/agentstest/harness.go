@@ -17,6 +17,7 @@ package agentstest
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,7 +113,8 @@ func AssertIdempotent(t *testing.T, a agents.Adapter, env agents.Env) {
 // later runs change nothing and make no further backup.
 func AssertCommentedConfigKept(t *testing.T, a agents.Adapter, env agents.Env, path string, keys ...string) {
 	t.Helper()
-	original := "// my settings\n{\n  \"theme\": \"dark\", /* at night */\n  \"page\": \"https://example.com/a//b,}\",\n  \"" +
+	original := "// my settings\n{\n  \"theme\": \"dark\", /* at night */\n  \"page\": \"https://example.com/a//b,}\",\n" +
+		"  \"hooks\": {\"SessionStart\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"my-hook\"}]}]}, // my hook\n  \"" +
 		strings.Join(keys, `": {"`) + `": {"mine": {"command": "my-server"},}` + strings.Repeat("}", len(keys)-1) + ",\n}\n"
 	writeFile(t, path, original)
 	if _, err := a.Apply(env, agents.ApplyOpts{}); err != nil {
@@ -126,6 +128,10 @@ func AssertCommentedConfigKept(t *testing.T, a agents.Adapter, env agents.Env, p
 	mine, _ := servers["mine"].(map[string]any)
 	if root["theme"] != "dark" || root["page"] != "https://example.com/a//b,}" || mine["command"] != "my-server" {
 		t.Errorf("the user's settings are not all there: %v", root)
+	}
+	hooks, _ := root["hooks"].(map[string]any)
+	if groups, _ := hooks["SessionStart"].([]any); len(groups) == 0 || fmt.Sprint(groups[0]) != "map[hooks:[map[command:my-hook type:command]]]" {
+		t.Errorf("the user's hook is not there: %v", root)
 	}
 	if servers["gortex"] == nil {
 		t.Errorf("no gortex entry: %v", root)
