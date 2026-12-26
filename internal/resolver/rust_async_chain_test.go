@@ -269,3 +269,75 @@ fn match_case(m: Maker) -> usize { m.lookup_right().unwrap().load() }
 	requireEdge(t, g, "src/use.rs::match_case", "src/book.rs::Book.load", graph.EdgeCalls,
 		"crate::book::Book binds in its named module")
 }
+
+// TestRustAsyncChainSelfAndBareModuleAnchor: a Self or bare produced
+// type keeps its declaring module. When the real type's method comes
+// from a derive (no graph node), a same-named type's inherent method
+// in another module must not receive the terminal hop; inherent
+// methods in the declaring module still bind.
+func TestRustAsyncChainSelfAndBareModuleAnchor(t *testing.T) {
+	g := rustAsyncResolvedGraph(t, map[string]string{
+		"src/a.rs": `
+#[derive(Clone)] pub struct Store;
+#[derive(Clone)] pub struct Conn;
+impl Store {
+    pub async fn connect() -> Result<Self, ()> { Ok(Self) }
+    pub fn conn(&self) -> Result<Conn, ()> { Ok(Conn) }
+    pub fn describe(&self) -> usize { 1 }
+}
+impl Conn {
+    pub fn describe(&self) -> usize { 2 }
+}
+pub async fn decoy_self() -> Store { Store::connect().await.unwrap().clone() }
+pub fn decoy_inner(s: Store) -> Conn { s.conn().unwrap().clone() }
+pub async fn positive_self() -> usize { Store::connect().await.unwrap().describe() }
+pub fn positive_inner(s: Store) -> usize { s.conn().unwrap().describe() }
+`,
+		"src/b.rs": `
+pub struct Store;
+impl Store { pub fn clone(&self) -> Self { Store } }
+pub struct Conn;
+impl Conn { pub fn clone(&self) -> Self { Conn } }
+`,
+	})
+	require.False(t, rustAsyncHasCall(g, "src/a.rs::decoy_self", "src/b.rs::Store.clone"),
+		"Self must not borrow another module's Store.clone")
+	require.False(t, rustAsyncHasCall(g, "src/a.rs::decoy_inner", "src/b.rs::Conn.clone"),
+		"a bare produced Conn must not borrow another module's Conn.clone")
+	requireEdge(t, g, "src/a.rs::positive_self", "src/a.rs::Store.describe", graph.EdgeCalls,
+		"an inherent method in the declaring module still binds")
+	requireEdge(t, g, "src/a.rs::positive_inner", "src/a.rs::Conn.describe", graph.EdgeCalls,
+		"an inherent method on the bare produced type still binds")
+}
+
+// TestRustAsyncChainFreeImportIdentity: a bare free-function base is
+// proven by the caller's import evidence — an explicit crate:: import
+// binds the local function it names, a foreign import of the same
+// name does not borrow it, and a same-file call needs no import.
+func TestRustAsyncChainFreeImportIdentity(t *testing.T) {
+	g := rustAsyncResolvedGraph(t, map[string]string{
+		"src/local.rs": `
+pub struct Store;
+impl Store {
+    pub async fn connect() -> Result<Self, ()> { Ok(Self) }
+    pub fn load(&self) -> usize { 42 }
+}
+pub async fn make_store() -> Result<Store, ()> { Store::connect().await }
+async fn local_case() -> Result<usize, ()> { Ok(make_store().await?.load()) }
+`,
+		"src/foreign_use.rs": `
+use other::make_store;
+async fn imported_case() -> Result<usize, ()> { Ok(make_store().await?.load()) }
+`,
+		"src/crate_use.rs": `
+use crate::local::make_store;
+async fn crate_case() -> Result<usize, ()> { Ok(make_store().await?.load()) }
+`,
+	})
+	requireEdge(t, g, "src/local.rs::local_case", "src/local.rs::Store.load", graph.EdgeCalls,
+		"a same-file free call binds without an import")
+	requireEdge(t, g, "src/crate_use.rs::crate_case", "src/local.rs::Store.load", graph.EdgeCalls,
+		"an explicit crate:: import binds the function it names")
+	require.False(t, rustAsyncHasCall(g, "src/foreign_use.rs::imported_case", "src/local.rs::Store.load"),
+		"a foreign import of the same name must not borrow the local function")
+}

@@ -148,18 +148,37 @@ func (idx *rustScopeIndex) rustAsyncOwnerMethod(g graph.Reader, caller *graph.No
 
 // rustAsyncTypeRef is a type produced by one hop: its stamped path
 // ("Self" already resolved to the declaring method's owner), with the
-// declaring node as anchor for module-relative (crate::/self::/super::)
-// paths.
+// declaring node as anchor. Bare and Self-produced types carry the
+// declaring method's crate/module and member-of type identity so the
+// next hop must land on that same type — never on a same-named type
+// in another module whose method merely shares the base name.
 type rustAsyncTypeRef struct {
-	path   string
-	anchor *graph.Node
+	path        string
+	selfRef     bool
+	anchor      *graph.Node
+	moduleCrate string
+	modulePath  string
+	typeID      string
+}
+
+func rustAsyncAnchorInfo(g graph.Reader, method *graph.Node) (crate, module, typeID string) {
+	crate, module = rustFactoryModule(method)
+	if g != nil {
+		for _, e := range g.GetOutEdges(method.ID) {
+			if e.Kind == graph.EdgeMemberOf {
+				typeID = e.To
+				break
+			}
+		}
+	}
+	return crate, module, typeID
 }
 
 // rustAsyncProducedType validates a hop method's stamped return shell
 // against the transition the syntax applies after it and returns the
 // type produced. Unstamped declarations (lookalike Result/Option,
 // unknown shapes) never produce a type.
-func rustAsyncProducedType(method *graph.Node, trans string) (rustAsyncTypeRef, bool) {
+func rustAsyncProducedType(g graph.Reader, method *graph.Node, trans string) (rustAsyncTypeRef, bool) {
 	if method == nil || method.Meta == nil {
 		return rustAsyncTypeRef{}, false
 	}
@@ -174,14 +193,52 @@ func rustAsyncProducedType(method *graph.Node, trans string) (rustAsyncTypeRef, 
 	if shell != "bare" && trans == "" {
 		return rustAsyncTypeRef{}, false
 	}
+	crate, module, typeID := rustAsyncAnchorInfo(g, method)
+	ref := rustAsyncTypeRef{anchor: method, moduleCrate: crate, modulePath: module, typeID: typeID}
 	if inner == "Self" {
 		owner := rustBaseTypeName(nodeReceiverType(method))
 		if owner == "" {
 			return rustAsyncTypeRef{}, false
 		}
-		return rustAsyncTypeRef{path: owner, anchor: method}, true
+		ref.path, ref.selfRef = owner, true
+		return ref, true
 	}
-	return rustAsyncTypeRef{path: inner, anchor: method}, true
+	ref.path = inner
+	return ref, true
+}
+
+// rustAsyncAnchoredMethod finds the unique inherent method name on a
+// bare or Self-produced type, accepting only candidates that are
+// members of the declaring method's type or live in its crate and
+// module. A derive/external-trait method on the real type has no
+// candidate here, and a same-named type elsewhere never qualifies.
+func (idx *rustScopeIndex) rustAsyncAnchoredMethod(g graph.Reader, caller *graph.Node, typ rustAsyncTypeRef, name string) *graph.Node {
+	var accepted *graph.Node
+	for _, cand := range idx.methodsByOwner[rustOwnerKey{repo: caller.RepoPrefix, owner: typ.path}] {
+		if cand.Name != name || !rustAsyncInherentMethod(cand) {
+			continue
+		}
+		if !rustAsyncSameType(g, typ, cand) {
+			continue
+		}
+		if accepted != nil && accepted.ID != cand.ID {
+			return nil
+		}
+		accepted = cand
+	}
+	return accepted
+}
+
+func rustAsyncSameType(g graph.Reader, typ rustAsyncTypeRef, cand *graph.Node) bool {
+	if typ.typeID != "" && g != nil {
+		for _, e := range g.GetOutEdges(cand.ID) {
+			if e.Kind == graph.EdgeMemberOf && e.To == typ.typeID {
+				return true
+			}
+		}
+	}
+	crate, module := rustFactoryModule(cand)
+	return crate == typ.moduleCrate && module == typ.modulePath
 }
 
 // rustAsyncNextMethod finds the unique inherent method name on a
@@ -190,8 +247,8 @@ func rustAsyncProducedType(method *graph.Node, trans string) (rustAsyncTypeRef, 
 // or foreign paths) fails closed instead of falling back to the last
 // segment.
 func (idx *rustScopeIndex) rustAsyncNextMethod(g graph.Reader, caller *graph.Node, typ rustAsyncTypeRef, name string) *graph.Node {
-	if !strings.Contains(typ.path, "::") {
-		return idx.rustAsyncOwnerMethod(g, caller, typ.path, name)
+	if typ.selfRef || !strings.Contains(typ.path, "::") {
+		return idx.rustAsyncAnchoredMethod(g, caller, typ, name)
 	}
 	head, _, _ := strings.Cut(typ.path, "::")
 	switch head {
@@ -204,13 +261,93 @@ func (idx *rustScopeIndex) rustAsyncNextMethod(g graph.Reader, caller *graph.Nod
 	case "super":
 		return idx.rustAsyncSuperMethod(typ.anchor, typ.path, name)
 	}
-	// A Self produced by an impl written with a qualified type
-	// (`impl io::Error`) keeps its full owner path, which the owner
-	// index keys verbatim; anything else qualified is unproven.
-	if typ.anchor != nil && typ.path == rustBaseTypeName(nodeReceiverType(typ.anchor)) {
-		return idx.rustAsyncOwnerMethod(g, caller, typ.path, name)
+	return nil // relative or foreign qualified heads stay unproven
+}
+
+// rustAsyncPathModule resolves a module-relative path naming a free
+// function (its last segment is the function) anchored at node:
+// crate::/self::/super:: module identity, or false for any other head.
+func rustAsyncPathModule(anchor *graph.Node, path string) (string, string, bool) {
+	path = strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(path), ";"), "::")
+	segments := strings.Split(path, "::")
+	if len(segments) < 2 {
+		return "", "", false
 	}
-	return nil
+	for _, seg := range segments {
+		if seg == "" {
+			return "", "", false
+		}
+	}
+	modSegs := segments[1 : len(segments)-1]
+	crate, module := rustFactoryModule(anchor)
+	join := func(parts ...string) string {
+		var kept []string
+		for _, part := range parts {
+			if part != "" {
+				kept = append(kept, part)
+			}
+		}
+		return strings.Join(kept, "::")
+	}
+	switch segments[0] {
+	case "crate":
+		return crate, strings.Join(modSegs, "::"), true
+	case "self":
+		return crate, join(module, strings.Join(modSegs, "::")), true
+	case "super":
+		parent := module
+		if i := strings.LastIndex(module, "::"); i >= 0 {
+			parent = module[:i]
+		} else {
+			parent = ""
+		}
+		return crate, join(parent, strings.Join(modSegs, "::")), true
+	}
+	return "", "", false
+}
+
+// rustAsyncFreeBase finds the free function a bare async-chain base
+// call names, proving identity from the caller's import evidence: an
+// explicit use binding must name the candidate's crate and module, a
+// glob import proves nothing outside the caller's file, and with no
+// import the candidate must live in the caller's file or module.
+func (idx *rustScopeIndex) rustAsyncFreeBase(g graph.Reader, caller *graph.Node, name string) *graph.Node {
+	id := idx.uniqueFreeFunc(caller.RepoPrefix, name, "")
+	if id == "" {
+		return nil
+	}
+	cand := g.GetNode(id)
+	if cand == nil || cand.Kind != graph.KindFunction {
+		return nil
+	}
+	if idx.typeAliases != nil {
+		if entry, ok := idx.typeAliases.rootUses[rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath, name: name}]; ok {
+			if entry.ambiguous {
+				return nil
+			}
+			crate, module, ok := rustAsyncPathModule(caller, entry.source)
+			if !ok {
+				return nil
+			}
+			candCrate, candModule := rustFactoryModule(cand)
+			if candCrate != crate || candModule != module {
+				return nil
+			}
+			return cand
+		}
+		if idx.rustAsyncGlobOpaque(caller) && cand.FilePath != caller.FilePath {
+			return nil
+		}
+	}
+	if cand.FilePath == caller.FilePath {
+		return cand
+	}
+	candCrate, candModule := rustFactoryModule(cand)
+	callerCrate, callerModule := rustFactoryModule(caller)
+	if candCrate != callerCrate || candModule != callerModule {
+		return nil
+	}
+	return cand
 }
 
 // rustAsyncSuperMethod finds name on the owner named by a super:: path
@@ -299,19 +436,15 @@ func (idx *rustScopeIndex) resolveRustAsyncChain(g graph.Reader, e *graph.Edge, 
 			return ""
 		}
 	case "free":
-		id := idx.uniqueFreeFunc(caller.RepoPrefix, desc.baseMethod, "")
-		if id == "" {
-			return ""
-		}
-		base = g.GetNode(id)
-		if base == nil || base.Kind != graph.KindFunction {
+		base = idx.rustAsyncFreeBase(g, caller, desc.baseMethod)
+		if base == nil {
 			return ""
 		}
 	}
 	if base == nil || rustAsyncIsAsync(base) != awaitBase {
 		return "" // await syntax and declaration disagree
 	}
-	current, ok := rustAsyncProducedType(base, transBase)
+	current, ok := rustAsyncProducedType(g, base, transBase)
 	if !ok {
 		return ""
 	}
@@ -324,7 +457,7 @@ func (idx *rustScopeIndex) resolveRustAsyncChain(g graph.Reader, e *graph.Edge, 
 		if rustAsyncIsAsync(method) != awaitHop {
 			return ""
 		}
-		next, ok := rustAsyncProducedType(method, transHop)
+		next, ok := rustAsyncProducedType(g, method, transHop)
 		if !ok {
 			return ""
 		}

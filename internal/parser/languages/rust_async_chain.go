@@ -1,7 +1,6 @@
 package languages
 
 import (
-	"bytes"
 	"strings"
 	"unicode"
 
@@ -317,13 +316,16 @@ func rustAsyncBoundLocals(lets []rustDeferredLet, ranges []funcRange, src []byte
 			continue
 		}
 		key := caller + "\x00" + binding.name
-		if ambiguous[key] || rustFallibleBindingMayBeShadowed(binding.value, binding.name, src) {
+		if ambiguous[key] {
 			continue
 		}
+		// Descriptor first: the shadow check walks the whole enclosing
+		// function, so it runs only for bindings that actually are
+		// async/fallible chains.
 		desc := rustAsyncChainExpr(binding.value, src, func(name string) string {
 			return lookupVar(caller, name)
 		})
-		if desc == "" {
+		if desc == "" || rustFallibleBindingMayBeShadowed(binding.value, binding.name, src) {
 			continue
 		}
 		if out == nil {
@@ -386,7 +388,7 @@ func rustStampReturnShell(meta map[string]any, fn *sitter.Node, src []byte) {
 func rustStandardReturnShell(head string, module *sitter.Node, src []byte) string {
 	switch head {
 	case "Result":
-		if module != nil && !bytes.Contains(src, []byte("no_implicit_prelude")) && !rustScopeMayBind(module, "Result", src) {
+		if module != nil && !rustNoImplicitPrelude(module, src) && !rustScopeMayBind(module, "Result", src) {
 			return "result"
 		}
 	case "::std::result::Result", "::core::result::Result":
@@ -400,7 +402,7 @@ func rustStandardReturnShell(head string, module *sitter.Node, src []byte) strin
 			return "result"
 		}
 	case "Option":
-		if module != nil && !bytes.Contains(src, []byte("no_implicit_prelude")) && !rustScopeMayBind(module, "Option", src) {
+		if module != nil && !rustNoImplicitPrelude(module, src) && !rustScopeMayBind(module, "Option", src) {
 			return "option"
 		}
 	case "::std::option::Option", "::core::option::Option":
@@ -415,6 +417,27 @@ func rustStandardReturnShell(head string, module *sitter.Node, src []byte) strin
 		}
 	}
 	return ""
+}
+
+// rustNoImplicitPrelude reports whether module or an enclosing module
+// carries a leading #![no_implicit_prelude] inner attribute. Only
+// leading attribute items of each enclosing module scope are scanned,
+// so the check stays bounded instead of scanning the whole file per
+// declaration.
+func rustNoImplicitPrelude(module *sitter.Node, src []byte) bool {
+	for scope := module; scope != nil; {
+		for i := 0; i < int(scope.NamedChildCount()); i++ {
+			child := scope.NamedChild(i)
+			if child == nil || child.Type() != "attribute_item" {
+				break
+			}
+			if strings.Contains(child.Content(src), "no_implicit_prelude") {
+				return true
+			}
+		}
+		scope = rustModuleBody(scope)
+	}
+	return false
 }
 
 // rustReturnInnerIdentity reduces a return/inner type node to the type
