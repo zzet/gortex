@@ -7061,6 +7061,17 @@ func pickTopLevelValueCallee(candidates []*graph.Node, funcName, callerDir strin
 // match here would be a name-only guess; CrossRepoResolver handles the
 // genuine cross-repo case with import-reachability evidence.
 func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveStats) {
+	if raw, ok := e.Meta["rust_value_path"].(string); ok {
+		if target := r.rustValueTarget(e, raw); target != nil {
+			e.To = target.ID
+			e.Origin, e.Confidence = graph.OriginASTResolved, 0.9
+			e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
+			stats.Resolved++
+		} else {
+			stats.Unresolved++
+		}
+		return // no basename or function fallback for a value path
+	}
 	callerRepo := r.callerRepoPrefix(e)
 	if e.Kind == graph.EdgeInstantiates {
 		if target := r.imbaImportedType(e.FilePath, name); target != nil && target.RepoPrefix == callerRepo {
