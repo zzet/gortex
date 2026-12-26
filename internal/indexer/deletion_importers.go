@@ -33,7 +33,11 @@ import (
 // deleted files and paths no longer on disk. The files the batch re-reads are
 // named too: the deletion has dropped their links to the gone nodes, and an
 // inert file would otherwise keep its stored rows without those links.
-func (idx *Indexer) deletionImporterFiles(deleted []string) []string {
+//
+// A file outside the batch that uses an annotation is not an importer of the file
+// that happens to own the shared annotation node: carrySharedAnnotation keeps its
+// links, and git often deletes that file before it writes the rest of a checkout.
+func (idx *Indexer) deletionImporterFiles(deleted, batch []string) []string {
 	if idx == nil || len(deleted) == 0 {
 		return nil
 	}
@@ -45,15 +49,23 @@ func (idx *Indexer) deletionImporterFiles(deleted []string) []string {
 		deletedGraph[gp] = struct{}{}
 	}
 	var ids []string
+	shared := map[string]struct{}{}
 	for _, nodes := range idx.graph.GetFileNodesByPaths(graphPaths) {
 		for _, node := range nodes {
 			if node != nil && node.ID != "" {
 				ids = append(ids, node.ID)
+				if isSharedAnnotationNode(node) {
+					shared[node.ID] = struct{}{}
+				}
 			}
 		}
 	}
 	if len(ids) == 0 {
 		return nil
+	}
+	ofTheBatch := make(map[string]struct{}, len(batch))
+	for _, path := range batch {
+		ofTheBatch[idx.prefixPath(idx.relKey(path))] = struct{}{}
 	}
 	seen := map[string]struct{}{}
 	var out []string
@@ -61,9 +73,23 @@ func (idx *Indexer) deletionImporterFiles(deleted []string) []string {
 	if idx.repoPrefix != "" {
 		prefix = idx.repoPrefix + "/"
 	}
-	for _, edges := range idx.graph.GetInEdgesByNodeIDs(ids) {
+	for id, edges := range idx.graph.GetInEdgesByNodeIDs(ids) {
+		keepsLinks := map[string]struct{}{}
+		if _, ok := shared[id]; ok {
+			for _, edge := range edges {
+				if edge == nil || edge.Kind != graph.EdgeAnnotated {
+					continue
+				}
+				if _, own := ofTheBatch[edge.FilePath]; !own {
+					keepsLinks[edge.FilePath] = struct{}{}
+				}
+			}
+		}
 		for _, edge := range edges {
 			if edge == nil || edge.FilePath == "" {
+				continue
+			}
+			if _, kept := keepsLinks[edge.FilePath]; kept {
 				continue
 			}
 			if _, gone := deletedGraph[edge.FilePath]; gone {
@@ -100,7 +126,7 @@ func (idx *Indexer) importerOnDisk(abs string) bool {
 // forceReparse reports that filePath must be re-derived from source in this
 // batch even when its bytes and stored fingerprints say it is unchanged.
 func (idx *Indexer) forceReparse(filePath string) bool {
-	if idx.forceReparseDropsResolutions(filePath) {
+	if idx.importsDeleted(filePath) {
 		return true
 	}
 	if len(idx.reparseKeepingResolutions) == 0 {
@@ -108,6 +134,13 @@ func (idx *Indexer) forceReparse(filePath string) bool {
 	}
 	_, forced := idx.reparseKeepingResolutions[filepath.Clean(filePath)]
 	return forced
+}
+
+// importsDeleted reports that filePath must be re-derived because a file it uses
+// is deleted in this batch.
+func (idx *Indexer) importsDeleted(filePath string) bool {
+	_, saved := idx.savedImporters[filepath.Clean(filePath)]
+	return saved || idx.forceReparseDropsResolutions(filePath)
 }
 
 // forceReparseDropsResolutions reports a forced re-parse whose prior
