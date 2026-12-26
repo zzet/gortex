@@ -404,6 +404,11 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
 				Meta: map[string]any{"py_import_path": spec},
 			}
+			if c.isAttr {
+				// Only Config.load(), not a direct import of load from
+				// .Config, can name a method on the package's Config.
+				edge.Meta["py_import_attr"] = true
+			}
 			stampReturnUsage(edge, c.returnUsage)
 			result.Edges = append(result.Edges, edge)
 		} else if c.isAttr {

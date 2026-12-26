@@ -851,6 +851,7 @@ type bindingQualifier struct {
 	// Resolution replaces the extern target with a node ID. Keep the Python
 	// import path so a different module's same-named symbol gets a fresh lookup.
 	pythonImport string
+	pythonAttr   bool
 	// receiverSelf separates a Python self./cls. call from a call typed
 	// by an annotation of the same name in the same caller: the resolver
 	// binds the first to the caller's own file and may leave the second
@@ -868,6 +869,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		refContext:       stringMeta(e.Meta, "ref_context"),
 		csharpReceiver:   csharpReceiver(e),
 		pythonImport:     stringMeta(e.Meta, "py_import_path"),
+		pythonAttr:       e.Meta["py_import_attr"] == true,
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
 	}
@@ -899,6 +901,9 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	if q.receiverSelf {
 		key = append(key, 's')
+	}
+	if q.pythonAttr {
+		key = append(key, 'a')
 	}
 	return string(key)
 }

@@ -114,6 +114,35 @@ func TestPythonRelativeImportKeepsMemberCalls(t *testing.T) {
 	require.Equal(t, []string{"repo/pkg/base.py::Base.__init__"}, pythonCallTargets(store, "repo/pkg/app.py::init"))
 }
 
+func TestPythonRelativeImportPackageClass(t *testing.T) {
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			root := t.TempDir()
+			const config = "class Config:\n    @classmethod\n    def load(cls): return cls()\n"
+			for name, src := range map[string]string{
+				"pkg/__init__.py":       config,
+				"other/pkg/__init__.py": config,
+				"pkg/app.py":            "from . import Config\n\ndef read(): return Config.load()\n",
+				"pkg/sub/__init__.py":   "",
+				"pkg/sub/app.py":        "from .. import Config as C\n\ndef read(): return C.load()\n",
+			} {
+				writeFileMk(t, filepath.Join(root, name), src)
+			}
+			store, idx := indexPythonRepo(t, backend, root)
+			const method = "repo/pkg/__init__.py::Config.load"
+			const caller = "repo/pkg/app.py::read"
+			require.Equal(t, []string{method}, pythonCallTargets(store, caller))
+			require.Equal(t, []string{method}, pythonCallTargets(store, "repo/pkg/sub/app.py::read"))
+
+			// Same stem and symbol, but a direct import cannot reuse the method.
+			app := filepath.Join(root, "pkg", "app.py")
+			bumpMtime(t, app, "from .Config import load\n\ndef read(): return load()\n")
+			require.NoError(t, idx.IndexFile(app))
+			require.Equal(t, []string{"unresolved::extern::./pkg/Config::load"}, pythonCallTargets(store, caller))
+		})
+	}
+}
+
 func TestPythonRelativeImportKeepsLocalFallback(t *testing.T) {
 	root := t.TempDir()
 	writeFileMk(t, filepath.Join(root, "pkg", "__init__.py"), "")

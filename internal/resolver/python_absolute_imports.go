@@ -332,7 +332,16 @@ func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, 
 			return fp == stem+".py" || fp == stem+"/__init__.py"
 		}, callerRepo)
 		if match == nil {
-			match = r.pythonReexportedNode(e, r.pythonInitsAtStem(stem), symbol, callerRepo)
+			if inits := r.pythonInitsAtStem(stem); len(inits) != 0 {
+				match = r.pythonReexportedNode(e, inits, symbol, callerRepo)
+			} else if e.Meta["py_import_attr"] == true && r.cachedGetNode(stem+".py") == nil {
+				// With no submodule or package, `from . import Config`
+				// can name a class declared in the parent __init__.py.
+				dir, name := path.Split(stem)
+				if m := r.cachedGetNode(dir + "__init__.py::" + name + "." + symbol); m != nil && m.Kind == graph.KindMethod {
+					match = m
+				}
+			}
 		}
 		if match == nil {
 			stats.Unresolved++
