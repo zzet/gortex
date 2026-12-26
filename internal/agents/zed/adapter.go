@@ -2,8 +2,8 @@
 // editor. Zed calls its MCP registry `context_servers` (not
 // `mcpServers`) and stores it in a platform-specific settings.json:
 //
-//	macOS:   ~/Library/Application Support/Zed/settings.json
-//	Linux:   ~/.config/zed/settings.json
+//	macOS:   ~/.config/zed/settings.json
+//	Linux:   $XDG_CONFIG_HOME/zed/settings.json (or ~/.config/zed/settings.json)
 //	Windows: %APPDATA%\Zed\settings.json
 //
 // The server entry shape:
@@ -27,6 +27,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/internalutil"
@@ -42,15 +43,27 @@ func (a *Adapter) Name() string    { return Name }
 func (a *Adapter) DocsURL() string { return DocsURL }
 
 // userSettingsPath returns the platform-specific Zed settings file.
-// Returns "" when Home is unset or the OS is unsupported.
+// Zed reads ~/.config/zed/settings.json on macOS, and honors
+// $XDG_CONFIG_HOME on Linux only — see config_dir in Zed's
+// crates/paths/src/paths.rs. Returns "" when Home is unset or the OS
+// is unsupported.
 func userSettingsPath(home string) string {
+	return settingsPathForOS(runtime.GOOS, home, os.Getenv("XDG_CONFIG_HOME"))
+}
+
+func settingsPathForOS(goos, home, xdgConfigHome string) string {
 	if home == "" {
 		return ""
 	}
-	switch runtime.GOOS {
+	switch goos {
 	case "darwin":
-		return filepath.Join(home, "Library", "Application Support", "Zed", "settings.json")
+		// Zed ignores XDG_CONFIG_HOME on macOS and always uses
+		// ~/.config/zed/settings.json.
+		return filepath.Join(home, ".config", "zed", "settings.json")
 	case "linux":
+		if xdg := strings.TrimSpace(xdgConfigHome); xdg != "" {
+			return filepath.Join(xdg, "zed", "settings.json")
+		}
 		return filepath.Join(home, ".config", "zed", "settings.json")
 	case "windows":
 		// %APPDATA% is usually ~\AppData\Roaming on Windows.
@@ -58,6 +71,15 @@ func userSettingsPath(home string) string {
 	default:
 		return ""
 	}
+}
+
+// legacySettingsPathForOS returns the pre-fix macOS location Gortex
+// used to write. It is only meaningful on darwin.
+func legacySettingsPathForOS(goos, home string) string {
+	if goos != "darwin" || home == "" {
+		return ""
+	}
+	return filepath.Join(home, "Library", "Application Support", "Zed", "settings.json")
 }
 
 // WritesCommunitiesRouting reports that this adapter merges the
@@ -82,6 +104,11 @@ func (a *Adapter) Detect(env agents.Env) (bool, error) {
 	}
 	if _, err := os.Stat(filepath.Dir(path)); err == nil {
 		return true, nil
+	}
+	if legacy := legacySettingsPathForOS(runtime.GOOS, env.Home); legacy != "" {
+		if _, err := os.Stat(filepath.Dir(legacy)); err == nil {
+			return true, nil
+		}
 	}
 	return false, nil
 }
@@ -118,30 +145,23 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	}
 	internalutil.Logf(env.Stderr, "[gortex init] setting up Zed integration...")
 
-	action, err := agents.MergeJSONC(env.Stderr, path, func(root map[string]any, _ bool) (bool, error) {
-		raw, exists := root["context_servers"]
-		servers, ok := raw.(map[string]any)
-		if !ok {
-			if exists && raw != nil {
-				return false, fmt.Errorf("context_servers in %s is not a JSON object; the file was left unchanged", path)
-			}
-			servers = make(map[string]any)
-		}
-		if _, exists := servers["gortex"]; exists && !opts.Force {
-			return false, nil
-		}
-		servers["gortex"] = map[string]any{
-			"source":  "custom",
-			"command": "gortex",
-			"args":    []string{"mcp"},
-		}
-		root["context_servers"] = servers
-		return true, nil
-	}, opts)
+	action, err := mergeZedSettings(env.Stderr, path, opts)
 	if err != nil {
 		return res, err
 	}
 	res.Files = append(res.Files, action)
+
+	// Older versions wrote the settings file under
+	// ~/Library/Application Support on macOS. Remove our entry there
+	// and delete the file only when nothing else remains.
+	if legacy := legacySettingsPathForOS(runtime.GOOS, env.Home); legacy != "" && legacy != path {
+		legacyAction, err := cleanupLegacySettings(env.Stderr, legacy, opts)
+		if err != nil {
+			internalutil.Warnf(env.Stderr, "zed: legacy settings cleanup failed: %v", err)
+		} else if legacyAction != nil {
+			res.Files = append(res.Files, *legacyAction)
+		}
+	}
 
 	// Zed's Agent panel reads `.rules` at the project root on every
 	// turn. Write a marker-guarded community-routing block there

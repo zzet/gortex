@@ -16,6 +16,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/testenv"
 )
 
 // rustLinkRows lists the edges of kind from the files that call Arg.
@@ -80,34 +81,86 @@ func TestSaveMovesRustCallsWithTheirType(t *testing.T) {
 		{"another file in between", []files{moved, between, old}, saved, false},
 		{"first the old file", []files{old, moved}, saved, false},
 		{"first the old file, another one in between", []files{old, between, moved}, saved, false},
-		{"first the old file, and more calls wait than a save looks at", []files{old, moved}, saved, false},
 		{"a caller of the new type in between", []files{moved, early, old}, saved, false},
 		{"there and back", []files{at, back}, all, true},
 		{"another signature", []files{{"app/src/arg.rs": strings.ReplaceAll(rustArg, "l: &str", "l: &str, short: bool")}}, all, false},
-		{"more calls wait than a save looks at", []files{{"app/src/many.rs": rustManyCalls()}, at}, all, false},
+	} {
+		for _, how := range tc.how {
+			t.Run(tc.name+"/"+how, func(t *testing.T) {
+				w, now := saveRustSteps(t, rustArgFiles(), tc.steps, how)
+				requireRustCallsFollowed(t, w, now, !tc.reread)
+			})
+		}
+	}
+}
+
+// The same while more calls wait than a save looks at.
+func TestSaveMovesRustCallsWhileTooManyWait(t *testing.T) {
+	type files = map[string]string
+	const reexport = "mod moved;\npub use moved::Arg;\n"
+	how := []string{"together"}
+	if testenv.Deep(t) {
+		how = append(how, "while off")
+	}
+	for _, tc := range []struct {
+		name, many string
+		linked     bool
+		steps      []files
+		how        []string
+	}{
+		// In the folder of Arg, a guess links the many calls: they wait as soon as Arg goes.
+		{"linked until the type goes", "app/src/many.rs", true, []files{{"app/src/arg.rs": reexport, "app/src/arg/moved.rs": rustArg}}, how},
+		{"open all the time", "app/src/deep/many.rs", false, []files{{"app/src/arg.rs": reexport}, {"app/src/arg/moved.rs": rustArg}}, how[:1]},
 	} {
 		for _, how := range tc.how {
 			t.Run(tc.name+"/"+how, func(t *testing.T) {
 				files := rustArgFiles()
-				if len(tc.steps) == 2 && strings.HasSuffix(tc.name, "than a save looks at") {
-					files["app/src/deep/many.rs"] = rustManyCalls() // in the folder of Arg, a guess would link them
-				}
-				w, now := saveRustSteps(t, files, tc.steps, how)
-				fresh := newStartWorkspace(t, now, languages.NewRustExtractor())
-				calls := rustLinkRows(t, fresh.store, graph.EdgeCalls)
-				require.Equal(t, 6, strings.Count(strings.Join(calls, "\n"), "::Arg.long "), "calls in a new index: %v", calls)
-				require.Equal(t, calls, rustLinkRows(t, w.store, graph.EdgeCalls), "a new index of the same files")
-				if tc.reread {
-					return
-				}
-				links := strings.Join(rustLinkRows(t, w.store, graph.EdgeTests), "\n")
-				for _, test := range []string{"app/tests/arg.rs::chained", "app/src/calls.rs::inline"} {
-					require.Regexp(t, regexp.QuoteMeta(test)+" -> [^ ]*::Arg.long ", links)
-				}
-				require.NotContains(t, links, "open")
+				files[tc.many] = "pub fn many(q: &Queue) {\n    q.help();\n}\n"
+				w := newStartWorkspace(t, files, languages.NewRustExtractor())
+				markTestSymbolsAndEmitEdges(w.store)
+				require.Equal(t, tc.linked, !graph.IsUnresolvedTarget(repeatRustCall(t, w.store, tc.many)))
+				now := w.saveRustSteps(t, files, tc.steps, how)
+				requireRustCallsFollowed(t, w, now, true)
 			})
 		}
 	}
+}
+
+// repeatRustCall repeats the one call of file until there are more of them than a pass
+// over the waiting references looks at, and returns their target. They go straight into
+// the store: to index that many takes most of a minute under the race detector.
+func repeatRustCall(t *testing.T, g graph.Store, file string) string {
+	t.Helper()
+	calls := slices.DeleteFunc(slices.Collect(g.EdgesByKind(graph.EdgeCalls)), func(e *graph.Edge) bool { return e.FilePath != file })
+	require.Len(t, calls, 1)
+	more := make([]*graph.Edge, graph.MaxIncomingSourceCandidateRows)
+	for i := range more {
+		e := *calls[0]
+		e.Line += i + 1
+		more[i] = &e
+	}
+	g.AddBatch(nil, more)
+	to := calls[0].To
+	require.Greater(t, len(g.GetInEdgesByNodeIDs([]string{to})[to]), len(more))
+	return to
+}
+
+// requireRustCallsFollowed compares the calls of Arg with those of a new index of
+// the files, and checks the links of its tests.
+func requireRustCallsFollowed(t *testing.T, w *startWorkspace, files map[string]string, tests bool) {
+	t.Helper()
+	fresh := newStartWorkspace(t, files, languages.NewRustExtractor())
+	calls := rustLinkRows(t, fresh.store, graph.EdgeCalls)
+	require.Equal(t, 6, strings.Count(strings.Join(calls, "\n"), "::Arg.long "), "calls in a new index: %v", calls)
+	require.Equal(t, calls, rustLinkRows(t, w.store, graph.EdgeCalls), "a new index of the same files")
+	if !tests {
+		return
+	}
+	links := strings.Join(rustLinkRows(t, w.store, graph.EdgeTests), "\n")
+	for _, test := range []string{"app/tests/arg.rs::chained", "app/src/calls.rs::inline"} {
+		require.Regexp(t, regexp.QuoteMeta(test)+" -> [^ ]*::Arg.long ", links)
+	}
+	require.NotContains(t, links, "open")
 }
 
 // While a type is in no file, a call by name alone goes to a function of the name of its
@@ -242,18 +295,4 @@ func TestRemovalMovesRustCallsWithTheirModule(t *testing.T) {
 			}
 		})
 	}
-}
-
-// rustManyCalls is a file with more open calls of one name than a pass over the
-// waiting references may look at.
-func rustManyCalls() string {
-	var b strings.Builder
-	for i := range graph.MaxIncomingSourceCandidateRows/100 + 1 {
-		fmt.Fprintf(&b, "pub fn many%d(q: &Queue) {\n", i)
-		for range 100 {
-			b.WriteString("    q.help();\n")
-		}
-		b.WriteString("}\n")
-	}
-	return b.String()
 }
