@@ -55,10 +55,24 @@ type Target struct {
 	GOARCH string `json:"goarch"`
 }
 type Policy struct {
-	Targets    []Target          `json:"targets"`
-	Partitions []string          `json:"partitions"`
-	Groups     map[string]string `json:"groups"`
+	Targets    []Target `json:"targets"`
+	Partitions []string `json:"partitions"`
+	// TargetPartitions replaces Partitions for a runner. macOS keeps fewer,
+	// longer jobs: an account runs at most five macOS jobs at a time, so more
+	// of them would only wait for each other.
+	TargetPartitions map[string][]string `json:"target_partitions"`
+	Groups           map[string]string   `json:"groups"`
 }
+
+// partitionsFor lists the partitions of one runner, without the CLI and race
+// jobs that the matrix adds.
+func (p Policy) partitionsFor(runner string) []string {
+	if own, ok := p.TargetPartitions[runner]; ok {
+		return own
+	}
+	return p.Partitions
+}
+
 type MatrixRow struct {
 	OS        string `json:"os"`
 	Partition string `json:"partition"`
@@ -72,7 +86,7 @@ func LoadPolicy() (Policy, error) {
 	if err := json.Unmarshal(policyJSON, &p); err != nil {
 		return p, err
 	}
-	if len(p.Targets) != 3 || !slices.Equal(p.Partitions, []string{"indexer:1/2", "indexer:2/2", "mcp", "store", "rest"}) || len(p.Groups) != 3 {
+	if len(p.Targets) != 3 || len(p.Partitions) == 0 || len(p.Groups) != 3 {
 		return p, fmt.Errorf("invalid CI policy")
 	}
 	seen := set{}
@@ -81,6 +95,11 @@ func LoadPolicy() (Policy, error) {
 			return p, fmt.Errorf("invalid CI target policy")
 		}
 		seen.add(t.Runner)
+	}
+	for runner, parts := range p.TargetPartitions {
+		if !seen.has(runner) || len(parts) == 0 {
+			return p, fmt.Errorf("invalid CI partitions for target %q", runner)
+		}
 	}
 	for _, g := range []string{"indexer", "mcp", "store"} {
 		if p.Groups[g] == "" {
@@ -103,7 +122,7 @@ func (p Policy) targetGOOS(runner string) string {
 func (p Policy) FullMatrix() Matrix {
 	m := Matrix{Include: []MatrixRow{}}
 	for _, t := range p.Targets {
-		for _, part := range p.Partitions {
+		for _, part := range p.partitionsFor(t.Runner) {
 			m.Include = append(m.Include, MatrixRow{t.Runner, part})
 		}
 		m.Include = append(m.Include, MatrixRow{t.Runner, restCLIBenchPartition})
@@ -149,7 +168,7 @@ func (p Policy) SelectedMatrix(module string, byTarget map[string][]string) Matr
 				groups.add("rest")
 			}
 		}
-		for _, part := range p.Partitions {
+		for _, part := range p.partitionsFor(t.Runner) {
 			items, _ := ParsePartition(part, p)
 			for _, item := range items {
 				if groups.has(item.Group) {

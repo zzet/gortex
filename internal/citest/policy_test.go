@@ -32,7 +32,7 @@ func TestPolicyMCPAndStoreIndependentBudgets(t *testing.T) {
 				if part.Group != "mcp" && part.Group != "store" {
 					continue
 				}
-				if len(parts) != 1 || row.Partition != part.Group {
+				if len(parts) != 1 {
 					t.Errorf("%s: %s shares its job budget in %q", row.OS, part.Group, row.Partition)
 				}
 				batches, err := planBatches(census, part.Shard, part.Count, 24, testWeights{fallback: 1000})
@@ -62,24 +62,27 @@ func TestPolicyMCPAndStoreIndependentBudgets(t *testing.T) {
 			}
 		}
 		rows := p.SelectedMatrix("example.org/gortex", selected).Include
-		if len(rows) != len(p.Targets)*len(groups) {
-			t.Errorf("selected %v: want one job per package and target, got %v", groups, rows)
-		}
 		for _, row := range rows {
-			if !slices.Contains(groups, row.Partition) {
+			parts, err := ParsePartition(row.Partition, p)
+			if err != nil || len(parts) != 1 || !slices.Contains(groups, parts[0].Group) {
 				t.Errorf("selected %v includes unselected or shared job %q", groups, row.Partition)
 			}
 		}
 		for _, target := range p.Targets {
 			for _, group := range groups {
+				shards := map[int]int{}
 				count := 0
 				for _, row := range rows {
-					if row.OS == target.Runner && row.Partition == group {
-						count++
+					parts, _ := ParsePartition(row.Partition, p)
+					if row.OS == target.Runner && parts[0].Group == group {
+						shards[parts[0].Shard]++
+						count = parts[0].Count
 					}
 				}
-				if count != 1 {
-					t.Errorf("selected %v: %s/%s covered %d times", groups, target.Runner, group, count)
+				for shard := range max(count, 1) {
+					if shards[shard] != 1 {
+						t.Errorf("selected %v: %s/%s shard %d of %d covered %d times", groups, target.Runner, group, shard+1, count, shards[shard])
+					}
 				}
 			}
 		}
@@ -197,7 +200,8 @@ func TestPolicyFullLayoutAndInvalidShards(t *testing.T) {
 		t.Fatal(err)
 	}
 	full := p.FullMatrix().Include
-	if len(full) != 19 {
+	// Linux and Windows run nine test jobs each, macOS seven.
+	if len(full) != 25 {
 		t.Fatal(full)
 	}
 	if err := CheckLayout(full, p); err != nil {
@@ -211,9 +215,9 @@ func TestPolicyFullLayoutAndInvalidShards(t *testing.T) {
 	for name, edit := range map[string]func([]MatrixRow) []MatrixRow{
 		"missing shard":   func(rows []MatrixRow) []MatrixRow { return rows[1:] },
 		"duplicate shard": func(rows []MatrixRow) []MatrixRow { return append(rows, rows[0]) },
-		"mixed counts":    func(rows []MatrixRow) []MatrixRow { rows[1].Partition = "indexer:2/3"; return rows },
-		"missing group":   func(rows []MatrixRow) []MatrixRow { return append(rows[:3], rows[4:]...) },
-		"group twice":     func(rows []MatrixRow) []MatrixRow { rows[2].Partition = "mcp+store+mcp"; return rows },
+		"mixed counts":    func(rows []MatrixRow) []MatrixRow { rows[1].Partition = "indexer:2/5"; return rows },
+		"missing group":   func(rows []MatrixRow) []MatrixRow { return append(rows[:6], rows[7:]...) },
+		"group twice":     func(rows []MatrixRow) []MatrixRow { rows[4].Partition = "mcp+store+mcp"; return rows },
 	} {
 		t.Run(name, func(t *testing.T) {
 			rows := append([]MatrixRow{}, full...)

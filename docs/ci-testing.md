@@ -345,7 +345,10 @@ their policy check. A full test selection does not change cache behavior.
 
 ## Test partitions
 
-Every target runs `indexer:1/2`, `indexer:2/2`, `mcp`, `store` and `rest`.
+Linux and Windows run `indexer:1/4` to `indexer:4/4`, `mcp:1/2`, `mcp:2/2`,
+`store` and `rest`. macOS runs `indexer:1/2`, `indexer:2/2`, `mcp`, `store` and
+`rest`: an account runs at most five macOS jobs at a time, so more of them would
+only wait for each other. `internal/citest/policy.json` holds both lists.
 The default is a 45-minute internal test budget inside a 55-minute job limit. On
 GitHub's slower Linux machines an indexer shard alone takes up to 35 minutes.
 The two native macOS indexer shards, `indexer-race`, and `mcp` get 55 minutes
@@ -356,8 +359,8 @@ On every target, `rest-cli-bench` gives `cmd/gortex` and every package under
 about seven minutes and the rest of `rest` about 26, so sharing one budget left
 almost no room for a rerun.
 macOS `indexer-race` has its own budget for watcher race tests. The deep
-layout is 19 test jobs; a plain push to `main` runs 18 (no `indexer-race`),
-and a pull request without `ci:macos` or `ci:full` runs at most 12.
+layout is 25 test jobs; a plain push to `main` runs 24 (no `indexer-race`),
+and a pull request without `ci:macos` or `ci:full` runs at most 18.
 `go run ./scripts/ci-test --check-workflow .github/workflows/ci.yml` checks that
 each target covers every group exactly once.
 
@@ -381,15 +384,19 @@ defined in untagged files, which shard 1 runs. A build without the tags, such
 as a plain `go test ./internal/mcp` or the macOS `indexer-race` job, still
 compiles and runs every test.
 
-- The indexer has one partition per file shard: `indexer:<k>/2` builds and runs
-  shard k.
-- `mcp` stays one job. It builds and runs shard 1, then shard 2, each with its
-  own binary and its own `mcp:<k>/2` log label. The job's budget and reruns
-  cover both.
+- A package can have more jobs than file shards. Job k of n builds file shard k
+  modulo their count, and the jobs that build the same file shard divide its
+  tests by measured time. `indexer:1/4` and `indexer:3/4` both build shard 1.
+- With as many jobs as file shards (`mcp:<k>/2`, and `indexer:<k>/2` on macOS),
+  each job builds and runs its own shard.
+- `mcp` on macOS stays one job. It builds and runs shard 1, then shard 2, each
+  with its own binary and its own `mcp:<k>/2` log label. The job's budget and
+  reruns cover both.
 
-Each shard's log line ends with `file shard, N untagged test files in every
+Each shard's log line ends with `file shard K, N untagged test files in every
 shard`. Shards that are not numbered from 1 without gaps, or a partition count
-other than the number of file shards, fail the job before it builds.
+that is not a multiple of the number of file shards, fail the job before it
+builds.
 
 - A new test file works untagged: it compiles into every shard and its tests
   run in shard 1. Tag it for one shard to keep the shards lean.
@@ -403,24 +410,26 @@ other than the number of file shards, fail the job before it builds.
   `performance` and so on) or a GOOS/GOARCH file name suffix stay untagged.
 
 Files were assigned to shards greedily by test duration: the indexer's by the
-duration table below, MCP's by the times of a local run, as the table has no
-`mcp` group. Packages without file shards split their tests by name instead.
+duration table below, MCP's by the times of a local run made before the table
+had its `mcp` group. Packages without file shards split their tests by name
+instead.
 
 ## Shard balance
 
-Shards split by name plan the same split by measured time, not by test count.
-`internal/citest/durations.json` holds each indexer test's measured seconds
+Jobs that divide tests by name plan the same split by measured time, not by test count.
+`internal/citest/durations.json` holds each indexer and mcp test's measured seconds
 (the median of the CI observations the table was made from). The runner deals
 the tests longest first, each to the shard with the least time so far, then
 splits each shard into batches the same way and hands the longest batch out
 first. The split uses whole milliseconds and the same checked-in table on
-every OS, so on each target the two shards run every compiled test exactly
-once. File shards use the table only for their batches. A test the table does not know, such as one added since the table was
+every OS, so on each target the shards run every compiled test exactly once.
+Jobs that build the same file shard divide its tests this way; the file shards
+themselves do not depend on the table. A test the table does not know, such as one added since the table was
 made, weighs the table's mean for its package. Packages the table does not
-cover (`mcp`, `store`) keep batches of equal test count. Each job log prints
+cover (`store`) keep batches of equal test count. Each job log prints
 the shard's planned time: `runs N tests (Ss by the duration table)`.
 
-Regenerate the table when the two shards' `done in` times drift apart by more
+Regenerate the table when the shards' `done in` times drift apart by more
 than a few minutes, or after large test changes. A failed or cancelled test job
 uploads its per-batch `-test.v` logs as the `test-logs-<os>-<n>` artifact,
 kept for 7 days:
@@ -437,8 +446,8 @@ skips reruns, the `indexer-race` job, and the runner's own small test fixtures
 that the artifacts also carry. Any other file is read as a job log
 (`gh run view <id> --log`), whose "Slowest tests" table adds each job's slowest
 tests. It writes each test's median and prints the planned two-shard split of
-the measured tests by count and by time. `-groups indexer,mcp,store` also
-measures the unsharded packages, which then get batches of equal time too.
+the measured tests by count and by time. `-groups store` also
+measures the unsharded package, which then get batches of equal time too.
 
 ## Reruns
 
