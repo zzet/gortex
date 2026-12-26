@@ -144,6 +144,12 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 			appendRow("errors", str(fields[1]))
 		case operation == "change.verify" && tag == "item" && len(fields) == 9:
 			index, status, symbolID := num(fields[1]), str(fields[2]), str(fields[3])
+			callers, impls := num(fields[4]), num(fields[5])
+			violations, itemErrors := num(fields[6]), num(fields[7])
+			evidence := str(fields[8])
+			if bad != nil {
+				return nil, bad
+			}
 			if symbolID == "" {
 				return nil, errors.New("compact verify item has an empty symbol_id")
 			}
@@ -155,7 +161,7 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 			if want := strconv.Itoa(len(body["items"].([]any))); index.String() != want {
 				return nil, errors.New("compact verify item index is duplicate or out of sequence")
 			}
-			appendRow("items", map[string]any{"index": index, "status": status, "symbol_id": symbolID, "checked_callers": num(fields[4]), "checked_impls": num(fields[5]), "violations": num(fields[6]), "errors": num(fields[7]), "evidence": str(fields[8])})
+			appendRow("items", map[string]any{"index": index, "status": status, "symbol_id": symbolID, "checked_callers": callers, "checked_impls": impls, "violations": violations, "errors": itemErrors, "evidence": evidence})
 		case operation == "change.verify" && strings.HasPrefix(line, "return_usage "):
 			row, err := editCompactLegacyReturnUsage(line)
 			if err != nil {
@@ -251,7 +257,7 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 			}
 		}
 	}
-	if operation == "change.verify" {
+	if operation == "change.verify" && len(body["items"].([]any)) > 0 {
 		// Per-item counts are pre-dedup; the header census is post-dedup,
 		// so violation and error sums may exceed it but never fall below.
 		var callers, impls, violations, itemErrors uint64
