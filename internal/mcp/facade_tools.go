@@ -27,7 +27,7 @@ const capabilityFullSchema = "full_schema"
 // Catalogs that show only the first line still need the operation and argument names.
 var facadeDescriptions = map[string]string{
 	"explore":         "Investigate or locate code.",
-	"search":          "Search code/artifacts. text: literal by default; options.regexp:true for regex. files: filenames.",
+	"search":          "Search code/artifacts. text: literal by default; options.regexp:true. files: filenames.",
 	"read":            "Read files/symbols/context.",
 	"relations":       "Symbol relationships.",
 	"trace":           "Trace graph/data flow.",
@@ -164,7 +164,7 @@ func facadeToolDefinitionWithOperations(name string, operations []string) mcpgo.
 			operation,
 			mcpgo.WithString("query"),
 			mcpgo.WithObject("options",
-				mcpgo.Description("path,limit,repo,project,scope,regexp"),
+				mcpgo.Description("path(glob),limit,repo,project,scope,regexp"),
 				mcpgo.AdditionalProperties(true),
 			),
 			output,
@@ -697,17 +697,15 @@ func (s *Server) handleFacade(ctx context.Context, facade string, req mcpgo.Call
 		s.recordFacadeTelemetry(facade, "unknown", facadeOutcomeInvalidOperation, time.Since(started))
 		return result, nil
 	}
-	if s.facadeOperationBlocked(ctx, spec) {
-		s.recordFacadeTelemetry(facade, operation, facadeOutcomeBlocked, time.Since(started))
-		return facadeBlockedByPolicy(spec), nil
-	}
-	if invalid := s.validateFacadeInput(spec, input); invalid != nil {
-		if completion, consumed := terminal.consumeInvalidRecovery(facade, operation, recoveryGeneration); consumed {
-			invalid, _ = decorateExhaustedLocalizationReadFailure(invalid, nil, completion, spec)
+	if refusal, outcome := s.checkFacadeRequest(ctx, spec, &req); refusal != nil {
+		if outcome == facadeOutcomeInvalidArgument {
+			if completion, consumed := terminal.consumeInvalidRecovery(facade, operation, recoveryGeneration); consumed {
+				refusal, _ = decorateExhaustedLocalizationReadFailure(refusal, nil, completion, spec)
+			}
+			publishLocalizationAuthReceipt(localizationAuthToken, refusal)
 		}
-		s.recordFacadeTelemetry(facade, operation, facadeOutcomeInvalidArgument, time.Since(started))
-		publishLocalizationAuthReceipt(localizationAuthToken, invalid)
-		return invalid, nil
+		s.recordFacadeTelemetry(facade, operation, outcome, time.Since(started))
+		return refusal, nil
 	}
 	// Every localize call and explicit new-user task boundary starts a
 	// transactional reservation. Task text and directed-read arguments never
@@ -1243,6 +1241,18 @@ func (s *Server) facadeOperationBlocked(ctx context.Context, spec facadeOperatio
 		return true
 	}
 	return !IsOperatorRole(ctx) && s.toolPolicyOperatorDeny[spec.Legacy]
+}
+
+// Check policy before inspecting arguments, including for operations that
+// need to wait before the request middleware binds a graph reader.
+func (s *Server) checkFacadeRequest(ctx context.Context, spec facadeOperationSpec, req *mcpgo.CallToolRequest) (*mcpgo.CallToolResult, string) {
+	if s.facadeOperationBlocked(ctx, spec) {
+		return facadeBlockedByPolicy(spec), facadeOutcomeBlocked
+	}
+	if invalid := s.validateFacadeInput(spec, req.GetArguments()); invalid != nil {
+		return invalid, facadeOutcomeInvalidArgument
+	}
+	return nil, ""
 }
 
 // facadeBlockedByPolicy is the refusal for a compact-surface operation whose

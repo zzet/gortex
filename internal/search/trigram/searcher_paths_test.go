@@ -1,32 +1,39 @@
 package trigram
 
-import "testing"
+import (
+	"regexp"
+	"slices"
+	"testing"
+)
 
-// TestPathUnderAnyPrefix_SegmentBoundary pins the segment-boundary
-// semantics the in-search path restriction must share with the
-// post-filter (#845 round-2): a prefix matches the exact path or
-// anything under prefix/, never a raw string extension — `pkg/su`
-// must not consume a limit slot on `pkg/sub/x.go` that the post-filter
-// would drop.
-func TestPathUnderAnyPrefix_SegmentBoundary(t *testing.T) {
-	cases := []struct {
-		path string
-		pre  string
-		want bool
+func TestSearcher_PathFiltersBeforeLimit(t *testing.T) {
+	root := t.TempDir()
+	const nested = "pkg/sub/x_test.go"
+	mk(t, root, "a.go", "Needle first\n")
+	mk(t, root, nested, "Needle nested\n")
+	s := Build(root, []string{"a.go", nested})
+	re := regexp.MustCompile("Needle.*")
+	first := []Match{{Path: "a.go", Line: 1, Text: "Needle first"}}
+	test := []Match{{Path: nested, Line: 1, Text: "Needle nested"}}
+	for _, tc := range []struct {
+		filter string
+		want   []Match
 	}{
-		{"pkg/sub/x.go", "pkg/sub", true},
-		{"pkg/sub/x.go", "pkg/su", false},
-		{"pkg/sub", "pkg/sub", true},
-		{"pkg/sub/x.go", "", true},
-		{"pkg/sub/x.go", "other", false},
-	}
-	for _, tc := range cases {
-		if got := PathUnderAnyPrefix(tc.path, []string{tc.pre}); got != tc.want {
-			t.Errorf("PathUnderAnyPrefix(%q, %q) = %v, want %v", tc.path, tc.pre, got, tc.want)
+		{"pkg/su", nil},
+		{"pkg/sub", test},
+		{nested, test},
+		{"*_test.go", test},
+		{"pkg/*", test},
+		{"", first},
+		{"**/*", first},
+	} {
+		paths := []string{tc.filter}
+		if got := s.GrepPaths("Needle", paths, 1); !slices.Equal(got, tc.want) {
+			t.Errorf("GrepPaths(%q) = %+v, want %+v", tc.filter, got, tc.want)
 		}
-	}
-	if !PathUnderAnyPrefix("anything", nil) {
-		t.Error("an empty prefix set is the unscoped default")
+		if got := s.GrepRegexpPaths(re, []string{"Needle"}, paths, 1); !slices.Equal(got, tc.want) {
+			t.Errorf("GrepRegexpPaths(%q) = %+v, want %+v", tc.filter, got, tc.want)
+		}
 	}
 }
 
