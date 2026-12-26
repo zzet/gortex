@@ -112,3 +112,34 @@ import dual.mod
 		}
 	}
 }
+
+// A folder with the name of an installed package that isn't a package itself (the
+// examples of a framework in `flask/app.py`) doesn't stand in for the installed
+// one: Python takes the package with an `__init__.py` before such a folder.
+func TestPythonImportNextToAFolderOfThePackagesNameStaysExternal(t *testing.T) {
+	dir := t.TempDir()
+	const example = "from flask.views import MethodView\nimport flask.globals\n\n\nclass V(MethodView):\n    pass\n"
+	writeFileMk(t, filepath.Join(dir, "flask/app.py"), example)
+	writeFileMk(t, filepath.Join(dir, "own/__init__.py"), "")
+	writeFileMk(t, filepath.Join(dir, "own/main.py"), "from own.missing import x\n")
+	store, idx := indexPythonRepo(t, "sqlite", dir)
+	check := func(stage string) {
+		t.Helper()
+		for _, kind := range []graph.EdgeKind{graph.EdgeImports, graph.EdgeDependsOnModule} {
+			got := map[string]bool{}
+			for _, file := range []string{"repo/flask/app.py", "repo/own/main.py"} {
+				for _, e := range store.GetOutEdges(file) {
+					if e.Kind == kind {
+						got[e.To] = true
+					}
+				}
+			}
+			assert.True(t, got["module::pypi:flask"], "%s: %s edges %v", stage, kind, got)
+			assert.False(t, got["module::pypi:own"], "%s: %s edges %v", stage, kind, got)
+		}
+	}
+	check("fresh index")
+	writeFileMk(t, filepath.Join(dir, "flask/app.py"), "# edited\n"+example)
+	require.NoError(t, idx.IndexFile(filepath.Join(dir, "flask/app.py")))
+	check("save")
+}
