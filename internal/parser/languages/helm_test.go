@@ -49,10 +49,9 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 		"enclosing define should call the included template")
 }
 
-// TestHelm_ChartYamlChartAndDependencies covers a Chart.yaml with a
-// name/version and a dependencies list: we expect the versioned
-// KindPackage chart node and a cross-chart EdgeDependsOn to each
-// dependency.
+// TestHelm_IncludeAfterInnerEnd covers includes inside and after nested
+// if/range/with blocks: they are called by the define around them, and
+// an include quoted in a comment is not a call.
 func TestHelm_IncludeAfterInnerEnd(t *testing.T) {
 	src := []byte(`{{/*
 Labels. Usage:
@@ -96,6 +95,10 @@ app.kubernetes.io/part-of: {{ template "mychart.name" . }}
 	}, got)
 }
 
+// TestHelm_ChartYamlChartAndDependencies covers a Chart.yaml with a
+// name/version and a dependencies list: we expect the versioned
+// KindPackage chart node and a cross-chart EdgeDependsOn to each
+// dependency.
 func TestHelm_ChartYamlChartAndDependencies(t *testing.T) {
 	src := []byte(`apiVersion: v2
 name: mychart
