@@ -61,9 +61,8 @@ fn call_local() { self::local(); }
 			require.Equal(t, []string{"policy/tests/common/mod.rs::procedure"}, callTargetsFromRust(g, file+"::qualified"))
 			require.Equal(t, []string{"policy/tests/common/mod.rs::control"}, callTargetsFromRust(g, file+"::fixture"))
 			require.Equal(t, []string{file + "::local"}, callTargetsFromRust(g, file+"::call_local"))
-			for _, name := range []string{"ambiguous", "ambiguous_path"} {
-				require.Equal(t, []string{"unresolved::prepare"}, callTargetsFromRust(g, file+"::"+name))
-			}
+			require.Equal(t, []string{"unresolved::prepare"}, callTargetsFromRust(g, file+"::ambiguous"))
+			require.Equal(t, []string{"policy/tests/common/mod.rs::prepare"}, callTargetsFromRust(g, file+"::ambiguous_path"))
 			bare := callTargetsFromRust(g, file+"::bare")
 			require.Len(t, bare, 1)
 			require.Contains(t, []string{"policy/tests/common/mod.rs::procedure", "unresolved::procedure"}, bare[0])

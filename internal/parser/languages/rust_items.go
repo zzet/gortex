@@ -62,6 +62,7 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 		"visibility":  rustVisibility(def, src),
 		"type_flavor": "module",
 	}
+	stampRustModuleRestriction(meta, def, src)
 	// `mod foo;` (no body) points at another file — worth distinguishing
 	// from an inline module because the resolver has to go find it.
 	if def.ChildByFieldName("body") == nil {
@@ -70,6 +71,7 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 			meta["rust_default_module_file"] = true
 		}
 	}
+	recordRustModulePath(meta, def, src)
 	if path := rustEnclosingModulePath(def, src); path != "" {
 		meta["scope_mod"] = path
 	}
