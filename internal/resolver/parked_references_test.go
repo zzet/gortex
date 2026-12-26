@@ -106,7 +106,7 @@ func TestRefusedPassLinksReferencesWhoseTargetIsBack(t *testing.T) {
 				Line: len(edges) + 1, Origin: graph.OriginTextMatched, Confidence: 0.4}
 			graph.StashRestubProvenance(e)
 			was := method(name, "def "+name)
-			NewTargetMarks([]*graph.Node{was}).Note(e, was)
+			NewTargetMarks([]*graph.Node{was}, nil).Note(e, was)
 			e.To = graph.UnresolvedMarker + name
 			if between {
 				graph.RestoreRestubProvenance(e) // as after a pass that has not found it

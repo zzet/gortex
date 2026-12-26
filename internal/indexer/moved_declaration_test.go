@@ -290,6 +290,54 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 	}
 }
 
+// The type checker for Java knows what page.all().get(0) is. The rules for names do not,
+// so only its memory leads the call back to a method that has another line in its ID now.
+func TestCheckedCallsAfterALineAboveTheirOverload(t *testing.T) {
+	const caller, element = "app/src/User.java::User.go", "class Element {\n    private String text;\n    public String text() { return text; }\n    public Element text(String t) { return this; }\n}\n"
+	w := newStartWorkspace(t, map[string]string{
+		"app/src/Leaf.java":    "class Leaf {\n    public String text() { return null; }\n    public Leaf text(String t) { return this; }\n}\n",
+		"app/src/Element.java": element,
+		"app/src/User.java":    "class User {\n    void go(Page page) {\n        page.all().get(0).text();\n        page.all().get(0).text(\"x\");\n    }\n}\n",
+	}, languages.NewJavaExtractor())
+	links := func() string {
+		var out []string
+		for _, e := range w.store.GetOutEdges(caller) {
+			if e.Kind == graph.EdgeCalls && strings.Contains(e.To, "text") {
+				out = append(out, fmt.Sprintf("%d %s", e.Line, strings.TrimPrefix(e.To, "app/src/Element.java::")))
+			}
+		}
+		slices.Sort(out)
+		return strings.Join(out, ", ")
+	}
+	var calls []*graph.Edge
+	var open string
+	for _, e := range w.store.GetOutEdges(caller) {
+		if e.Kind == graph.EdgeCalls && strings.Contains(e.To, "text") {
+			require.True(t, graph.IsUnresolvedTarget(e.To), e.To)
+			open = e.To
+			e.To, e.Origin, e.Confidence = fmt.Sprintf("app/src/Element.java::Element.text_L%d", e.Line), graph.OriginLSPResolved, 1
+			calls = append(calls, e)
+		}
+	}
+	require.Len(t, calls, 2)
+	require.True(t, w.store.RemoveEdge(caller, open, graph.EdgeCalls))
+	w.store.AddBatch(nil, calls)
+	require.Equal(t, "3 Element.text_L3, 4 Element.text_L4", links())
+
+	path := filepath.Join(w.repos[0].Path, "src/Element.java")
+	for i, body := range []string{"\n" + element, "\n\n\n" + element, element, "\n\n" + element, "\n" + element, element} {
+		bumpMtime(t, path, body)
+		if i < 3 {
+			_, err := w.mi.IncrementalReindexRepo("app", []string{path})
+			require.NoError(t, err)
+		} else {
+			require.NoError(t, w.mi.GetIndexer("app").IndexFile(path))
+		}
+		above := strings.Index(body, "class")
+		require.Equal(t, fmt.Sprintf("3 Element.text_L%d, 4 Element.text_L%d", 3+above, 4+above), links(), "after save %d", i+1)
+	}
+}
+
 // The type checker for Rust knows the type of Change { by: 1 }, but not that of a field.
 func TestOpenRustCallsBesideACheckedOneAfterADeletion(t *testing.T) {
 	w := newStartWorkspace(t, map[string]string{
