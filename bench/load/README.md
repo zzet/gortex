@@ -1039,8 +1039,10 @@ refusal counts as `unclassified`. The trial keeps the original text in
 A physical proof conflict is terminal. Native permission is counted separately;
 the harness never uses a native writer. Unknown delivery goes to status, not a
 resend. Missing admission permits no write. Only prepared/unknown or
-committed/untracked status for the original
-checkout permits an identical same-ID replay. There is no restore edit.
+committed/untracked status for the original checkout permits an identical
+same-ID replay. There is no restore edit. An explicit `graph_status: superseded`
+ends polling. The disk confirmation still counts, but the publication counts
+as `superseded_publications`, not a verified completion, timeout or failure.
 
 Use `first_send_to_confirmation` for edit latency: it includes refused attempts,
 backoff and status reconciliation. `successful_rpc_to_disk_ack` measures only
@@ -1055,13 +1057,16 @@ shared ticket IDs before attributing a regression. The command exits nonzero
 on setup errors, incomplete work or failed evidence checks.
 
 Each cell's `burst_metrics` brackets the agents and any concurrent neighbour
-edit, excluding setup, idle edits and shutdown. Store and WAL sizes are sampled
-at the endpoints and every 500 ms (`peak_store_bytes`, `peak_wal_bytes`).
+edit, excluding setup, idle edits and shutdown. Store and WAL sizes are reported
+at both endpoints (`start_store_bytes`, `end_store_bytes`, `start_wal_bytes`,
+`end_wal_bytes`) and as peaks over those samples and 500 ms polls. In first-edit
+cells, indexing the new worktrees can still contribute writes during the burst.
 Daemon write deltas are process-wide, not just database writes: Linux reports
 `diskio_written_bytes` and `syscall_written_bytes`, macOS reports
-`diskio_written_bytes` and `logical_written_bytes`. Unavailable metrics have a null value and a reason.
+`diskio_written_bytes` and `logical_written_bytes`. Unavailable metrics have a
+null value and a reason.
 
-`burst_requests` counts attempts by kind, including transaction `status`,
+The cell’s `burst_requests` counts agent attempts by kind, including `status`,
 `read.source`, `search_symbols` and the optional `lane.status` watcher. It
 separates unsent MCP attempts, dispatcher busy or tool refusals, other call
 failures and successful source answers that didn't match yet (`not_exact`).
@@ -1071,11 +1076,12 @@ These are request counts, not evidence that an edit is safe to repeat.
 single-file edits (`edit.file`) while the batches run, each after the last one
 is in the index, and five more on the idle daemon afterwards. The cell's
 `neighbour` block has the disk ACK, exact read-back and publication times of
-both phases and separate `idle_requests`. Its markers start with `Neighbour`.
+both phases. Its own `burst_requests` and `idle_requests` keep neighbour traffic
+separate from the batch agents. Its markers start with `Neighbour`.
 The lane watcher uses `--poll` (default 25 ms), like status and read-back
 polling. For each observed build-lane hold, `held_ms` is the last value seen
-and `at_most_ms` adds the time
-to the next sample. The extra checkout needs a coordinator slot, so 32
+and `at_most_ms` adds the time to the next sample. The extra checkout needs a
+coordinator slot, so 32
 independent agents can't have a neighbour. The sampling and the extra edits are
 load of their own; don't pool these cells with runs without the option.
 

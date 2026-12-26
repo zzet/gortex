@@ -324,7 +324,12 @@ func (c *batchCell) run(ctx context.Context, o batchOptions, root, binary string
 	neighbourErr := <-neighbour
 	phase := Phase{Metrics: make(map[string]Metric)}
 	monitor.finish(&phase)
-	c.BurstMetrics = make(map[string]Metric)
+	c.BurstMetrics = map[string]Metric{
+		"start_store_bytes": monitor.firstSizes.store,
+		"end_store_bytes":   monitor.lastSizes.store,
+		"start_wal_bytes":   monitor.firstSizes.wal,
+		"end_wal_bytes":     monitor.lastSizes.wal,
+	}
 	for _, key := range []string{"peak_store_bytes", "peak_wal_bytes", "diskio_written_bytes", "syscall_written_bytes", "logical_written_bytes"} {
 		c.BurstMetrics[key] = phase.Metrics[key]
 	}
@@ -340,7 +345,8 @@ func (c *batchCell) run(ctx context.Context, o batchOptions, root, binary string
 	}
 	c.BurstRequests = make(batchRequests)
 	if n := c.Neighbour; n != nil {
-		c.BurstRequests.add(n.calls)
+		n.BurstRequests = make(batchRequests)
+		n.BurstRequests.add(n.calls)
 		c.BurstRequests["lane.status"] = batchRequestCount{Attempts: n.Lane.Attempts, Failed: n.Lane.Failed}
 		neighbourErr = n.finish(ctx, neighbourErr)
 	}
@@ -419,6 +425,7 @@ type batchSummary struct {
 	Ambiguous      int            `json:"ambiguous_attempts"`
 	Timeouts       int            `json:"ambiguous_timeouts"`
 	Verified       int            `json:"verified_completions"`
+	Superseded     int            `json:"superseded_publications"`
 	Failed         int            `json:"final_failures"`
 	Unconfirmed    int            `json:"without_disk_confirmation"`
 	Unpublished    int            `json:"unverified_publications_after_confirmation"`
@@ -456,10 +463,13 @@ func (c *batchCell) summarize() {
 			}
 			s.Ambiguous += t.Ambiguous
 			s.Timeouts += t.Timeouts
-			if t.Error == "" {
-				s.Verified++
-			} else {
+			switch {
+			case t.Error != "":
 				s.Failed++
+			case t.Graph == "superseded":
+				s.Superseded++
+			default:
+				s.Verified++
 			}
 			if t.ACKMS != nil {
 				ack = append(ack, *t.ACKMS)
@@ -469,13 +479,15 @@ func (c *batchCell) summarize() {
 				continue
 			}
 			success = append(success, *t.SuccessMS)
-			if t.VerifiedGraphMS == nil {
-				s.Unpublished++
+			if t.Graph != "superseded" {
+				if t.VerifiedGraphMS == nil {
+					s.Unpublished++
+				}
+				s.Unread += c.Files - len(t.Readbacks)
 			}
 			if t.PublicationMS != nil {
 				pub = append(pub, *t.PublicationMS)
 			}
-			s.Unread += c.Files - len(t.Readbacks)
 			for _, ms := range t.Readbacks {
 				read = append(read, ms)
 			}

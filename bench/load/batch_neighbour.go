@@ -19,18 +19,19 @@ const batchNeighbourIdleEdits = 5
 // single-file edit after another while the batches run, each after the last one
 // is in the index, and then a few more on the idle daemon to compare with.
 type batchNeighbour struct {
-	Checkout     batchCheckout                    `json:"checkout"`
-	Edits        []batchNeighbourEdit             `json:"edits"`
-	Lane         batchLane                        `json:"build_lane"`
-	Summary      map[string]batchNeighbourSummary `json:"summary"`
-	IdleRequests batchRequests                    `json:"idle_requests"`
-	edit         batchTarget
-	calls        []batchCall
-	opts         batchOptions
-	client       *socketClient
-	socket       string
-	repo         privateRepo
-	burstFrom    time.Time
+	Checkout      batchCheckout                    `json:"checkout"`
+	Edits         []batchNeighbourEdit             `json:"edits"`
+	Lane          batchLane                        `json:"build_lane"`
+	Summary       map[string]batchNeighbourSummary `json:"summary"`
+	BurstRequests batchRequests                    `json:"burst_requests"`
+	IdleRequests  batchRequests                    `json:"idle_requests"`
+	edit          batchTarget
+	calls         []batchCall
+	opts          batchOptions
+	client        *socketClient
+	socket        string
+	repo          privateRepo
+	burstFrom     time.Time
 }
 
 type batchNeighbourEdit struct {

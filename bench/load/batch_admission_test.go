@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -152,12 +153,16 @@ func TestBatchAdmissionUnclassifiedRefusals(t *testing.T) {
 			t.Fatalf("unknown delivery classified as %q, resend=%t", reason, resend)
 		}
 	}
-	conflict := &rpcError{Code: -32000, Message: physical + "indexer: checkout mutation view is stale"}
-	if reason, resend := trial.recordRefusal(conflict); reason != "proof_conflict" || resend {
-		t.Fatalf("failed proof: reason=%q resend=%t", reason, resend)
+	const mismatch = "indexer: physical batch checkout proof does not match"
+	conflicts := []string{"indexer: checkout mutation view is stale", mismatch, mismatch + ": HEAD moved during capture"}
+	for _, cause := range conflicts {
+		conflict := &rpcError{Code: -32000, Message: physical + cause}
+		if reason, resend := trial.recordRefusal(conflict); reason != "proof_conflict" || resend {
+			t.Fatalf("%q: reason=%q resend=%t", cause, reason, resend)
+		}
 	}
 	cell.summarize()
-	if got := cell.Summary["not_ready"].Refusals; got["unclassified"] != 2 || got["proof_conflict"] != 1 || len(got) != 2 {
+	if got := cell.Summary["not_ready"].Refusals; got["unclassified"] != 2 || got["proof_conflict"] != len(conflicts) || len(got) != 2 {
 		t.Fatalf("wrong refusal counts: %v", got)
 	}
 }
@@ -240,6 +245,46 @@ func TestBatchAdmissionRecoveryAndClocks(t *testing.T) {
 	files[1].(map[string]any)["after_sha256"] = files[0].(map[string]any)["after_sha256"]
 	if err := a.verifyCommit(body, call); err == nil {
 		t.Fatal("accepted wrong after-image on last member")
+	}
+}
+
+func TestBatchAdmissionSuperseded(t *testing.T) {
+	root := t.TempDir()
+	cell := batchCell{Files: 1, Trials: []batchTrial{{Checkout: batchCheckout{ID: "own", Incarnation: "inc", Root: root}}}}
+	a := batchAgent{batchTrial: &cell.Trials[0], opts: batchOptions{EditACK: "local", CallTimeout: time.Second, Poll: time.Millisecond},
+		repo: privateRepo{Path: root, Prefix: "sample", Corpus: Corpus{Commit: "head"}}}
+	a.prepare(1)
+	target := a.targets[0]
+	rel := "sample/" + target.file
+	body := map[string]any{"transaction_id": a.Transaction, "checkout_id": "own", "checkout_incarnation": "inc", "checkout_root": root,
+		"checkout_head_commit": "head", "ack_mode": "local", "fingerprint": "identity", "status": "committed", "disk_status": "committed",
+		"files": []any{map[string]any{"path": filepath.Join(root, target.file), "relative_path": rel,
+			"after_sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(target.after)))}},
+		"results": []any{map[string]any{"op": "edit_file", "status": "applied", "path": rel}}, "graph_status": "pending"}
+	pending := stubContent(body)
+	body["graph_status"] = "superseded"
+	superseded := stubContent(body)
+	a.client = searchSequenceClient(t, func(frame stubFrame) any {
+		if frame.Params["name"] != "edit" {
+			// Pending reads and their cancellation notifications carry no commit.
+			return stubContent(map[string]any{})
+		}
+		args := frame.Params["arguments"].(map[string]any)
+		if args["options"].(map[string]any)["status_only"] == true {
+			return superseded
+		}
+		return pending
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := a.observe(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	cell.summarize()
+	s := cell.Summary["not_ready"]
+	if len(a.calls) != 2 || s.Superseded != 1 || s.Failed != 0 || s.Verified != 0 || s.Unpublished != 0 || s.Unread != 0 ||
+		s.ACK.Count != 1 || s.Success.Count != 1 || s.Publication.Count != 0 || s.Readback.Count != 0 {
+		t.Fatalf("superseded after ACK: %d calls, summary %+v", len(a.calls), s)
 	}
 }
 

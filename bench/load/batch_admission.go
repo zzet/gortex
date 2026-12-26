@@ -142,6 +142,8 @@ func batchRefusal(remote *rpcError, checkout string) (reason string, native bool
 		return "", false
 	}
 	switch {
+	case strings.HasPrefix(remote.Message, physical+"indexer: physical batch checkout proof does not match"):
+		return "proof_conflict", false
 	case strings.Contains(remote.Message, "checkout coordinator is activating"):
 		return "coordinator_activating", false
 	case strings.Contains(remote.Message, "indexer: checkout coordinator stopped before refresh completed"):
@@ -183,11 +185,12 @@ func (a *batchAgent) observe(ctx context.Context, sampled time.Time) (result err
 	defer cancel()
 	var reads sync.WaitGroup
 	defer func() {
-		if result != nil {
+		requireReadback := result == nil && a.Graph != "superseded"
+		if !requireReadback {
 			cancel()
 		}
 		reads.Wait()
-		if result == nil && len(a.Readbacks) != len(a.targets) {
+		if requireReadback && len(a.Readbacks) != len(a.targets) {
 			result = errors.New("exact source readback unresolved")
 		}
 	}()
@@ -241,6 +244,9 @@ func (a *batchAgent) observe(ctx context.Context, sampled time.Time) (result err
 				first := a.SuccessMS == nil
 				if err := a.verifyCommit(body, call); err != nil {
 					return err
+				}
+				if a.Graph == "superseded" {
+					return nil // Disk was confirmed, but this version will never publish.
 				}
 				if first {
 					// Publication polling must not queue behind ten source RPCs.
