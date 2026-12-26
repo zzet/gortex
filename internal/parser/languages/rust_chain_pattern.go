@@ -190,34 +190,11 @@ func rustTypeGenericArgs(raw string) []string {
 		case '>':
 			depth--
 			if depth == 0 {
-				return rustSplitTopLevel(raw[start+1 : i])
+				return rustSplitTopLevel(raw[start+1:i], ',')
 			}
 		}
 	}
 	return nil
-}
-
-func rustSplitTopLevel(s string) []string {
-	var out []string
-	depth := 0
-	last := 0
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '<', '(', '[', '{':
-			depth++
-		case '>', ')', ']', '}':
-			depth--
-		case ',':
-			if depth == 0 {
-				out = append(out, strings.TrimSpace(s[last:i]))
-				last = i + 1
-			}
-		}
-	}
-	if rest := strings.TrimSpace(s[last:]); rest != "" {
-		out = append(out, rest)
-	}
-	return out
 }
 
 // rustStructPatternField finds a struct-pattern binding for name, its
@@ -433,7 +410,7 @@ func rustTupleElems(raw string) []string {
 	if !strings.HasPrefix(s, "(") || !strings.HasSuffix(s, ")") {
 		return nil
 	}
-	return rustSplitTopLevel(s[1 : len(s)-1])
+	return rustSplitTopLevel(s[1:len(s)-1], ',')
 }
 
 // iterItemRawType returns the raw type of one item yielded by expr. Depth

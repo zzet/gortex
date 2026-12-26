@@ -497,7 +497,7 @@ func (idx *rustScopeIndex) canonOwnerMatches(c rustCanonicalOwner, n *graph.Node
 	if vis == "internal" && c.crossed && cm.crate != c.callerCrate {
 		return false
 	}
-	_, traitImpl := n.Meta["rust_impl_trait"].(string)
+	traitImpl, _ := n.Meta["rust_impl_trait"].(string)
 	hasTrait := traitImpl != ""
 	if path, aliased, ok := idx.ownerPath(n, base); hasTrait || aliased {
 		if !ok {
