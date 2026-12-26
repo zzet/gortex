@@ -693,10 +693,15 @@ use those names directly. MCP tool identifiers are not shell commands.
 The MCP config is written to a root `opencode.json` (or merged into an
 existing `opencode.json` / `opencode.jsonc`) — the files OpenCode
 actually reads. It does **not** read `.opencode/config.json`, which
-Gortex wrote historically. OpenCode's schema also differs from the
-canonical form: top-level `mcp.<name>` (not `mcpServers`), `command` is
-an array, env key is `environment`, plus a `$schema` pointer at
-`https://opencode.ai/config.json`.
+Gortex wrote historically. Project files always use `mcp.gortex` so
+teammates on OpenCode 1 and 2 can share them.
+
+In the user config, `gortex install` uses `mcp.gortex` on OpenCode 1.
+On OpenCode 2 it registers `mcp.servers.gortex` with `codemode: false`
+for direct calls, retaining custom commands, environment variables and
+disabled status when migrating an existing server. An `enabled` override
+without a server `type` stays in place. Global uninstall recognizes both
+layouts.
 
 ### openclaw
 

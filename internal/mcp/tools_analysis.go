@@ -33,6 +33,9 @@ func detectDiffError(err error, repoRoot string) *mcp.CallToolResult {
 	return mcp.NewToolResultError(err.Error())
 }
 
+const detectWaitOptions = `require_fresh:true, freshness_scope:"relations" and a future RFC3339 wait_deadline`
+const detectWaitHint = "For current symbols, repeat this call with " + detectWaitOptions + "."
+
 func (s *Server) registerAnalysisTools() {
 	s.addTool(
 		mcp.NewTool("get_communities",
@@ -549,6 +552,9 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			result["barrier_wait_ms"] = label.waited.Milliseconds()
 			label.apply(result)
 			budget.add(detectPhaseFreshness, label.waited)
+			if label.state == "pending" {
+				result["detail"] = detectWaitHint
+			}
 		}
 		result["timings_ms"] = budget.timingsMS()
 		publication.apply(result, graphStatus == "pending" || label.state == "pending")
@@ -628,6 +634,9 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		}
 	}
 	if graphStatus != "ready" {
+		if graphStatus == "pending" && !requestBoolArg(&req, requireFreshArgName) {
+			graphDetail += ". " + detectWaitHint
+		}
 		return respond(map[string]any{
 			"changed_symbols": []any{}, "changed_files": changedFiles, "file_changes": fileChanges,
 			"risk": "UNKNOWN", "complete": false, "graph_status": graphStatus,

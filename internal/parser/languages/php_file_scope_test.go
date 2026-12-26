@@ -1,12 +1,14 @@
 package languages
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser"
 )
 
 // phpEdgesFrom returns every edge of the given kind grouped by source node id.
@@ -139,4 +141,83 @@ $b = new class { public function run(): void {} };
 		}
 	}
 	assert.Len(t, names, 2, "each anonymous class needs its own identity, got %v", names)
+}
+
+func phpTargetsFrom(res *parser.ExtractionResult) map[string][]string {
+	out := map[string][]string{}
+	for _, e := range res.Edges {
+		if e.Kind != graph.EdgeDefines && e.Kind != graph.EdgeMemberOf {
+			out[e.From] = append(out[e.From], e.To)
+		}
+	}
+	return out
+}
+
+func TestPHPAnonymousClass_InsideFunctionAndMethod(t *testing.T) {
+	res, err := NewPHPExtractor().Extract("scope.php", []byte(`<?php
+function make() {
+    return new class(seed()) {
+        const C = D::E;
+        public $p = F::G;
+        public function run($a = H::I) { inner(); }
+    };
+}
+
+class Factory {
+    public function build() {
+        return new class {
+            public function stop() {
+                halt();
+                return new class { public function deep() { bottom(); } };
+            }
+        };
+    }
+}
+`))
+	require.NoError(t, err)
+	targets := phpTargetsFrom(res)
+
+	assert.Contains(t, targets["scope.php::class@anonymous:3.run"], "unresolved::*.inner")
+	assert.Contains(t, targets["scope.php::class@anonymous:12.stop"], "unresolved::*.halt")
+	assert.Contains(t, targets["scope.php::class@anonymous:15.deep"], "unresolved::*.bottom")
+
+	assert.Contains(t, targets["scope.php::make"], "unresolved::*.seed")
+	assert.NotContains(t, targets["scope.php::make"], "unresolved::*.inner")
+	assert.NotContains(t, targets["scope.php::Factory.build"], "unresolved::*.halt")
+	assert.NotContains(t, targets["scope.php::class@anonymous:12.stop"], "unresolved::*.bottom")
+
+	for _, name := range []string{"E", "G", "I"} {
+		assert.Contains(t, targets["scope.php::make"], "unresolved::*."+name)
+	}
+}
+
+func TestPHPAnonymousClass_SeveralOnOneLine(t *testing.T) {
+	res, err := NewPHPExtractor().Extract("scope.php", []byte(`<?php
+function pick($x) {
+    return $x ? new class { public function run() { left(); } } : new class { public function run() { right(); } };
+}
+$a = [new class { public function go() { one(); } }, new class { public function go() { two(); } }, new class { public function go() { three(); } }];
+`))
+	require.NoError(t, err)
+	targets := phpTargetsFrom(res)
+
+	var types []string
+	for _, n := range res.Nodes {
+		if n.Kind == graph.KindType {
+			types = append(types, n.Name)
+		}
+	}
+	require.Len(t, types, 5, "%v", types)
+	assert.Contains(t, types, "class@anonymous:3")
+	assert.Contains(t, types, "class@anonymous:3_L3")
+	assert.Contains(t, targets["scope.php::class@anonymous:3.run"], "unresolved::*.left")
+	assert.Contains(t, targets["scope.php::class@anonymous:3_L3.run"], "unresolved::*.right")
+
+	var calls []string
+	for from, to := range targets {
+		if strings.HasSuffix(from, ".go") {
+			calls = append(calls, to...)
+		}
+	}
+	assert.ElementsMatch(t, []string{"unresolved::*.one", "unresolved::*.two", "unresolved::*.three"}, calls)
 }
