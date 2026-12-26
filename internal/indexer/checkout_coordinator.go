@@ -99,7 +99,8 @@ const (
 	// unbounded read.
 	maxStoredCommitLayerCandidates = 16
 	// maxSharedCommitLayerCandidates bounds the scan of a graph's layer
-	// generations for another checkout's commit layer (sharedCommit).
+	// generations for a parent (searchCommitBase) and the one of a tree's commit
+	// layers (commitLayersOfTree).
 	maxSharedCommitLayerCandidates = 256
 
 	// checkoutLayerOwnerKind names who owns the generations a coordinator
@@ -905,8 +906,8 @@ type CheckoutCoordinator struct {
 	// retireCalled is a test seam: it observes every generation offerRetire
 	// retires inline. nil in production.
 	retireCalled func(int64)
-	// committedLayerProducers is a test seam for completeCommittedLayer's
-	// producer-state lookup; nil reads from c.store.
+	// committedLayerProducers is a test seam for producerStates; nil reads
+	// from c.store.
 	committedLayerProducers func(int64) ([]store_sqlite.ProducerCompleteness, error)
 
 	// compaction is the background working-tree chain compaction's state
@@ -2392,36 +2393,19 @@ func (c *CheckoutCoordinator) reconcile(ctx context.Context) CheckoutCycle {
 	// so the cheap arms take themselves: reconcileCommitSlot's "already routed
 	// to exactly this state" returns the routed generation without a build, and
 	// reconcileDirtySlot keeps the working-tree layer sitting on it. A
-	// dependent whose OWN tree moved rebuilds its delta against the base it is
-	// pinned to rather than the family's current one, which is what keeps its
-	// ancestry and its reuse cache stable across its own commits.
+	// dependent whose OWN tree moved builds its delta against the base it is
+	// pinned to, or a committed layer on it, rather than the family's current
+	// base (chooseCommitBase). That keeps its reuse cache across its own commits.
 	//
 	// pinRoutedBase refuses in the legacy regime and whenever anything but the
 	// base moved, so both fall through to the paths they always took.
 	primary := base
-	canonicalChanges := -1
-	var releaseParent func()
-	base, pinned := c.pinRoutedBase(ctx, base, route)
-	if pinned {
-		preferPrimary, directChanges := c.preferPrimaryAfterCommitMove(ctx, primary, base, route, head.HeadTree)
-		if preferPrimary {
-			base, pinned = primary, false
-			c.notePinnedBase(0)
-		} else if base.pinAnchor > 0 && base.pinAnchorTreeOID == primary.treeOID && directChanges >= 0 {
-			canonicalChanges = directChanges
-		}
-	}
-	out.BasePinned = pinned
-	if !pinned && route.CommitGenerationID == 0 {
-		if parent, release, primaryChanges, ok := c.chooseCommittedParentWithBudget(ctx, base, head.HeadTree); ok {
-			defer release()
-			releaseParent = release
-			base = parent
-			canonicalChanges = primaryChanges
-			c.notePinnedBase(base.retirementAnchor())
-			out.BasePinned = true
-		}
-	}
+	routed, _ := c.pinRoutedBase(ctx, base, route)
+	choice := c.chooseCommitBase(ctx, primary, routed, route, head.HeadTree)
+	defer choice.close()
+	base = choice.base
+	c.adoptCommitBase(base, &out)
+	lap("commit_base")
 
 	// A committed base that advanced under a checkout whose own tree did not
 	// move is recomposed, not torn down: both layers are rebuilt off-route and
@@ -2444,30 +2428,25 @@ func (c *CheckoutCoordinator) reconcile(ctx context.Context) CheckoutCycle {
 	}
 
 	lap("base_recompose")
-	commitGeneration, err := c.reconcileCommitSlotWithBudget(ctx, base, head.HeadTree, canonicalChanges, &route, &out)
+	commitGeneration, err := c.reconcileCommitSlotWithBudget(ctx, base, head.HeadTree, choice.anchorChanges, &route, &out)
 	if errors.Is(err, errClosureTruncated) && base.pinAnchor > 0 {
-		if releaseParent != nil {
-			releaseParent()
-		}
-		c.logger.Debug("checkout coordinator: declined committed parent due to truncated closure; falling back to primary",
+		choice.close()
+		attemptFrom(ctx).parentRefused(base.generationID, parentRefusedClosure)
+		c.logger.Info("checkout coordinator: declined committed parent due to truncated closure; falling back to its base",
 			zap.String("checkout", c.checkoutID),
 			zap.Int64("parent_generation", base.generationID),
-			zap.Int64("primary_generation", primary.generationID))
-		if !pinned {
-			c.notePinnedBase(0)
-			out.BasePinned = false
-		}
+			zap.Int64("base_generation", choice.fallback.generationID))
+		c.adoptCommitBase(routed, &out)
 		// Recheck HEAD before fallback: speculative planning ran before Build's
 		// checkNeeded hooks, and primary fallback may reuse an existing generation
 		// (where reconcileDirtySlot reuses the cycle sample without re-sampling).
 		if checkErr := c.commitTargetCheck(head.HeadTree)(ctx); checkErr != nil {
 			err = checkErr
 		} else {
-			base = primary
+			base = choice.fallback
 			commitGeneration, err = c.reconcileCommitSlotWithBudget(ctx, base, head.HeadTree, -1, &route, &out)
 			if err == nil {
-				c.notePinnedBase(0)
-				out.BasePinned = false
+				c.adoptCommitBase(base, &out)
 			}
 		}
 	}
@@ -3252,8 +3231,8 @@ func graphBase(
 //     a resolver bump all fail it and fall through to a rebuild against the
 //     base that is current. Substituting the row's tree rather than the
 //     sample's is deliberate: a checkout whose own tree moved still pins, and
-//     rebuilds its delta against the base it is pinned to, which is what keeps
-//     its ancestry — and its reuse cache — stable across its own commits.
+//     chooseCommitBase then builds its delta against that base or a committed
+//     layer on it, which keeps its reuse cache across its own commits.
 //
 //   - a base a sweep has asked this coordinator to release is never pinned
 //     again. That is the bound: the pin holds until the superseded-chain
@@ -3297,19 +3276,21 @@ func (c *CheckoutCoordinator) pinnedBaseFor(
 	return c.validatedPinnedCommitBaseFor(ctx, base, route.CommitGenerationID)
 }
 
-// reconcilePinnedBaseFor also recognizes the exact route shape Prepare leaves
-// while a source mutation is pending: COMMIT is retained, DIRTY is withdrawn,
-// and no incomplete route is active or servable. The shared validation below
-// still proves that the retained COMMIT was built against a live pinned base.
+// reconcilePinnedBaseFor also recognizes a route that names a COMMIT and no
+// DIRTY. Prepare leaves one, pending, while a source mutation runs. A cycle that
+// is interrupted between its two layers leaves one, active if there was no DIRTY
+// to replace: its finished COMMIT must not be built again over another base.
+// Neither is servable, and the shared validation below still proves that the
+// COMMIT was built against a live pinned base.
 func (c *CheckoutCoordinator) reconcilePinnedBaseFor(
 	ctx context.Context, base primaryBase, route store_sqlite.CheckoutRoute,
 ) (primaryBase, bool, error) {
-	if route.State == store_sqlite.RouteActive {
+	if route.DirtyGenerationID != 0 {
 		return c.pinnedBaseFor(ctx, base, route)
 	}
 	var out primaryBase
-	if route.State != store_sqlite.RoutePending || route.GraphID != base.graphID ||
-		route.CommitGenerationID <= 0 || route.DirtyGenerationID != 0 {
+	if route.State != store_sqlite.RoutePending && route.State != store_sqlite.RouteActive ||
+		route.GraphID != base.graphID || route.CommitGenerationID <= 0 {
 		return out, false, nil
 	}
 	return c.validatedPinnedCommitBaseFor(ctx, base, route.CommitGenerationID)
@@ -3386,6 +3367,17 @@ func (c *CheckoutCoordinator) validatedPinnedCommitBaseFor(
 	base.generationID, base.treeOID = baseRow.GenerationID, baseRow.TreeOID
 	base.pinned = true
 	return base, true, nil
+}
+
+// adoptCommitBase records the base a cycle works over in the cycle's outcome and
+// for the retirement sweep.
+func (c *CheckoutCoordinator) adoptCommitBase(base primaryBase, out *CheckoutCycle) {
+	out.BasePinned = base.pinned
+	anchor := int64(0)
+	if base.pinned {
+		anchor = base.retirementAnchor()
+	}
+	c.notePinnedBase(anchor)
 }
 
 // notePinnedBase records what this checkout's route is composed over, for the
@@ -3702,22 +3694,37 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		}
 	}()
 	if c.commitStopped {
-		defer holdCommitBuild(ctx)()
+		release := holdCommitBuild(ctx)
+		defer func() {
+			// A build declined over a parent goes on over the base in the same
+			// cycle (reconcile). A mutation that waits must not stop it between
+			// the two, or a stream of saves would never let one finish.
+			if !errors.Is(err, errClosureTruncated) {
+				release()
+			}
+		}()
 		if err := ctx.Err(); err != nil {
 			return 0, false, err
 		}
 	}
 	identity := c.commitIdentity(base, targetTree)
 	requireComplete := base.pinAnchor > 0
-	if cached, ok := c.cachedCommit(ctx, generationIdentityKey(identity)); ok {
-		if !requireComplete || c.completeCommittedLayer(ctx, cached) {
-			c.abandonSuspendedCommit(ctx, "commit layer already reusable")
-			return cached, true, nil
+	// A dedicated base takes an incomplete layer too, but only when there is no
+	// whole one: this checkout's own must not hide a better one beside it.
+	for _, whole := range []bool{true, false} {
+		if requireComplete && !whole {
+			break
 		}
-	}
-	if stored, ok := c.storedCommitWithPolicy(ctx, identity, requireComplete); ok {
-		c.abandonSuspendedCommit(ctx, "commit layer already reusable")
-		return stored, true, nil
+		if cached, ok := c.cachedCommit(ctx, generationIdentityKey(identity)); ok {
+			if !whole || c.completeCommittedLayer(ctx, cached) {
+				c.abandonSuspendedCommit(ctx, "commit layer already reusable")
+				return cached, true, nil
+			}
+		}
+		if stored, ok := c.storedCommitWithPolicy(ctx, identity, whole); ok {
+			c.abandonSuspendedCommit(ctx, "commit layer already reusable")
+			return stored, true, nil
+		}
 	}
 	// A pass started without withdrawal headroom can be abandoned after
 	// indexing and repeated on every poll. Defer before taking a parked
@@ -5146,12 +5153,7 @@ func (c *CheckoutCoordinator) storedCommitWithPolicy(ctx context.Context, identi
 // retired (the catalog's reference guard), whichever checkout offers it.
 func (c *CheckoutCoordinator) sharedCommitWithPolicy(ctx context.Context, identity GenerationIdentity, requireComplete bool) (int64, bool) {
 	sharedCommitLookups.Add(1)
-	rows, err := c.catalog.ListViewGenerations(ctx, store_sqlite.ViewGenerationFilter{
-		GraphID:   identity.GraphID,
-		OwnerKind: identity.OwnerKind,
-		States:    []store_sqlite.ViewGenerationState{store_sqlite.ViewGenerationReady, store_sqlite.ViewGenerationSuperseded},
-		Limit:     maxSharedCommitLayerCandidates,
-	})
+	rows, err := c.commitLayersOfTree(ctx, identity.GraphID, identity.TreeOID)
 	if err != nil {
 		c.logger.Debug("checkout coordinator: shared commit layer lookup failed",
 			zap.String("checkout", c.checkoutID), zap.Error(err))
@@ -5162,7 +5164,7 @@ func (c *CheckoutCoordinator) sharedCommitWithPolicy(ctx context.Context, identi
 		if ctx.Err() != nil {
 			return 0, false
 		}
-		if row.GenerationKind != identity.GenerationKind || row.CheckoutID == identity.CheckoutID {
+		if row.CheckoutID == identity.CheckoutID {
 			continue
 		}
 		if !servableGeneration(row.State) || !sameCommitLayerInputs(row, identity) {

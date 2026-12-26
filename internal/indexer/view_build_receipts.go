@@ -40,15 +40,23 @@ type BuildPayloadStatus struct {
 // adoption, not on publication of a private payload or an unchanged view hit.
 type BuildAttemptStatus struct {
 	BuildLaneRequest
-	GrantedAtUnixMS        int64               `json:"granted_at_unix_ms"`
-	YieldRequestedAtUnixMS int64               `json:"yield_requested_at_unix_ms,omitempty"`
-	YieldRequestedBy       *BuildLaneRequest   `json:"yield_requested_by,omitempty"`
-	Outcome                string              `json:"outcome"`
-	Cause                  string              `json:"cause,omitempty"`
-	Commit                 *BuildPayloadStatus `json:"commit,omitempty"`
-	Dirty                  *BuildPayloadStatus `json:"dirty,omitempty"`
-	RouteCommit            int64               `json:"route_commit,omitempty"`
-	RouteDirty             int64               `json:"route_dirty,omitempty"`
+	GrantedAtUnixMS        int64                `json:"granted_at_unix_ms"`
+	YieldRequestedAtUnixMS int64                `json:"yield_requested_at_unix_ms,omitempty"`
+	YieldRequestedBy       *BuildLaneRequest    `json:"yield_requested_by,omitempty"`
+	Outcome                string               `json:"outcome"`
+	Cause                  string               `json:"cause,omitempty"`
+	Commit                 *BuildPayloadStatus  `json:"commit,omitempty"`
+	ParentRefused          *CommitParentRefusal `json:"parent_refused,omitempty"`
+	Dirty                  *BuildPayloadStatus  `json:"dirty,omitempty"`
+	RouteCommit            int64                `json:"route_commit,omitempty"`
+	RouteDirty             int64                `json:"route_dirty,omitempty"`
+}
+
+// CommitParentRefusal names a committed layer that was closer to the target than
+// the base the attempt built over, and why the attempt could not use it.
+type CommitParentRefusal struct {
+	GenerationID int64  `json:"generation_id"`
+	Reason       string `json:"reason"`
 }
 
 const recentBuildLimit = 8
@@ -73,6 +81,7 @@ type buildAttempt struct {
 	dirty       *payloadProgress
 	routeCommit int64
 	routeDirty  int64
+	refused     *CommitParentRefusal
 }
 
 type payloadProgress struct {
@@ -239,6 +248,17 @@ func (a *buildAttempt) failed(generation int64, cause error) {
 	a.mu.Unlock()
 }
 
+// parentRefused records the last committed layer the attempt could not build
+// over.
+func (a *buildAttempt) parentRefused(generation int64, reason string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.refused = &CommitParentRefusal{GenerationID: generation, Reason: reason}
+	a.mu.Unlock()
+}
+
 func (a *buildAttempt) routed(commit, dirty int64) {
 	if a == nil {
 		return
@@ -341,7 +361,7 @@ func (g *ViewBuildGate) RecentBuilds() []BuildAttemptStatus {
 		a.mu.Lock()
 		s := BuildAttemptStatus{BuildLaneRequest: a.request, GrantedAtUnixMS: a.granted,
 			YieldRequestedBy: a.requestedBy, YieldRequestedAtUnixMS: a.requestedAt,
-			Outcome: a.outcome, Cause: a.cause, RouteCommit: a.routeCommit, RouteDirty: a.routeDirty}
+			Outcome: a.outcome, Cause: a.cause, ParentRefused: a.refused, RouteCommit: a.routeCommit, RouteDirty: a.routeDirty}
 		var commit, dirty payloadProgress
 		if a.commit != nil {
 			commit = *a.commit

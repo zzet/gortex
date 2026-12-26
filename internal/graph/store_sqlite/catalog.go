@@ -1987,6 +1987,14 @@ func (c *Catalog) ListViewGenerations(ctx context.Context, filter ViewGeneration
 		clauses = append(clauses, `checkout_id = ?`)
 		args = append(args, filter.CheckoutID)
 	}
+	if filter.GenerationKind != "" {
+		clauses = append(clauses, `generation_kind = ?`)
+		args = append(args, filter.GenerationKind)
+	}
+	if filter.TreeOID != "" {
+		clauses = append(clauses, `tree_oid = ?`)
+		args = append(args, filter.TreeOID)
+	}
 
 	query := `SELECT generation_id, ` + viewGenerationColumns + ` FROM view_generations`
 	if len(clauses) > 0 {
