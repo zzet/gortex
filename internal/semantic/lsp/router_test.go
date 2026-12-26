@@ -301,7 +301,7 @@ func TestRouter_SetDiagnosticsHook_PropagatesToExistingProvider(t *testing.T) {
 
 	// Trigger the existing provider's fanout — should reach our hook
 	// because Router.SetDiagnosticsHook re-attached.
-	p.fanoutDiagnostics("/abs/path/main.go", []Diagnostic{{Message: "x"}, {Message: "y"}})
+	p.fanoutDiagnostics("/abs/path/main.go", nil, []Diagnostic{{Message: "x"}, {Message: "y"}})
 
 	if gotSpec != "fake-spec" || gotPath != "/abs/path/main.go" || gotN != 2 {
 		t.Fatalf("hook did not propagate — got specName=%q path=%q n=%d", gotSpec, gotPath, gotN)
@@ -325,12 +325,12 @@ func TestRouter_SetDiagnosticsHook_Nil(t *testing.T) {
 
 	calls := 0
 	r.SetDiagnosticsHook(func(_, _ string, _ []Diagnostic) { calls++ })
-	p.fanoutDiagnostics("/abs/main.go", []Diagnostic{{}})
+	p.fanoutDiagnostics("/abs/main.go", nil, []Diagnostic{{}})
 	if calls != 1 {
 		t.Fatalf("expected 1 call after attach, got %d", calls)
 	}
 	r.SetDiagnosticsHook(nil)
-	p.fanoutDiagnostics("/abs/main.go", []Diagnostic{{Message: "after-nil"}})
+	p.fanoutDiagnostics("/abs/main.go", nil, []Diagnostic{{Message: "after-nil"}})
 	if calls != 1 {
 		t.Fatalf("expected hook to be cleared, got %d total calls", calls)
 	}
@@ -342,9 +342,7 @@ func TestProvider_CloseDocument_Idempotent(t *testing.T) {
 	p := NewProvider("noop", nil, []string{"go"}, false, 1, zap.NewNop())
 	// Mark the file as open via the internal state — bypasses the
 	// LSP-spawn requirement of openDocument.
-	p.docMu.Lock()
-	p.openDocs["/abs/main.go"] = true
-	p.docMu.Unlock()
+	p.openDocs["/abs/main.go"] = time.Now()
 
 	// First close attempts the LSP notification. A closed client
 	// refuses it with an error; a nil client would fault, and a
@@ -355,9 +353,7 @@ func TestProvider_CloseDocument_Idempotent(t *testing.T) {
 		t.Fatal("expected the closed client to refuse didClose")
 	}
 
-	p.docMu.RLock()
-	stillOpen := p.openDocs["/abs/main.go"]
-	p.docMu.RUnlock()
+	_, stillOpen := p.openDocs["/abs/main.go"]
 	if stillOpen {
 		t.Fatal("closeDocument should have removed the file from openDocs")
 	}
@@ -374,9 +370,9 @@ func TestProvider_SetDiagnosticsHook_DirectPath(t *testing.T) {
 	p := NewProvider("noop", nil, []string{"go"}, false, 1, zap.NewNop())
 	calls := 0
 	p.SetDiagnosticsHook(func(_ string, _ []Diagnostic) { calls++ })
-	p.fanoutDiagnostics("/abs/x.go", []Diagnostic{{}})
+	p.fanoutDiagnostics("/abs/x.go", nil, []Diagnostic{{}})
 	p.SetDiagnosticsHook(nil)
-	p.fanoutDiagnostics("/abs/y.go", []Diagnostic{{}})
+	p.fanoutDiagnostics("/abs/y.go", nil, []Diagnostic{{}})
 	if calls != 1 {
 		t.Fatalf("expected exactly one call, got %d", calls)
 	}

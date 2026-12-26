@@ -66,7 +66,7 @@ import (
 //     its lspIndex.
 //
 // Memory note: each pooled provider opens files independently via
-// EnsureFileOpen. For workspaces with thousands of hot source files
+// openDocument. For workspaces with thousands of hot source files
 // the per-provider state can add up; the pool size knob trades
 // throughput for tsserver memory.
 type ResolverHelper struct {
@@ -440,7 +440,7 @@ func (h *ResolverHelper) SupportsPath(relPath string) bool {
 // Implementation notes:
 //   - The provider for the call comes from acquire: a per-call router
 //     lookup in router-backed mode, a pool borrow in owned-pool mode.
-//   - The file is opened with didOpen on first call (EnsureFileOpen)
+//   - The file is opened with didOpen on first call (openDocument)
 //     so tsserver has the buffer in its workspace state.
 //   - The identifier column on `oneBasedLine` is resolved from the
 //     cached source so the LSP cursor sits on the identifier.
@@ -468,7 +468,7 @@ func (h *ResolverHelper) Definition(relPath string, oneBasedLine int, name strin
 			zap.String("path", relPath), zap.Error(err))
 		return "", 0, false
 	}
-	if err := provider.EnsureFileOpen(h.workspaceRoot, relPath); err != nil {
+	if err := provider.openDocument(h.workspaceRoot, relPath); err != nil {
 		h.logger.Debug("resolve-time LSP: open document failed",
 			zap.String("path", relPath), zap.Error(err))
 		return "", 0, false

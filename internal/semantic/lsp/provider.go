@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -103,37 +104,23 @@ type Provider struct {
 	closeErr       error
 	closeErrors    map[*Client]error
 
-	// sourceCache holds file contents read by openDocument so the
-	// per-symbol column-resolution lookups don't reread the file for
-	// every hover / references / implementation query. Keyed by
-	// absolute path. closeDocument drops a file's entry and
-	// resetForReconnect clears the whole map, so a long-lived
-	// interactive session — where hover / definition traffic keeps the
-	// provider's lastUsed fresh and the router never reaps it — does
-	// not retain every navigated file's bytes for the daemon's
-	// lifetime. Written under docMu: the interactive
-	// open→lookup→close sequence was serialized per file when this
-	// cache was introduced, but on-demand confirmation
-	// (ConfirmSymbolRefs) and the MCP tool path now reach openDocument
-	// from concurrent request goroutines, and an unsynchronised map
-	// write there is a fatal (uncatchable) concurrent map writes
-	// crash, so every access shares the docMu the open/close
-	// bookkeeping already holds.
-	sourceCache map[string][]byte
+	// Serialize the disk read and lifecycle notifications so two requests
+	// cannot send the same didOpen, reorder versions, or race an idle close.
+	// Never hold docMu across I/O: the client's read loop needs it to
+	// deliver diagnostics while the server may still be reading our write.
+	docSyncMu   sync.Mutex
+	openDocs    map[string]time.Time     // absPath → last use, guarded by docSyncMu
+	simulations map[string]chan struct{} // closed on restore or reconnect, under docSyncMu
+	docTimer    *time.Timer              // one idle sweep per provider, under docSyncMu
 
-	// docMu guards docVersions / openDocs / lastDiag / sourceCache so
-	// concurrent callers (LSP push notifications + MCP request goroutines) can
-	// share one client safely.
+	// docMu also lets the message pump and source readers see the document
+	// state without taking docSyncMu. sourceCache holds the last text
+	// successfully sent, shared by position lookups and disk comparisons.
+	sourceCache map[string][]byte
 	docMu       sync.RWMutex
 	docVersions map[string]int          // absPath → most-recent didOpen / didChange version
-	openDocs    map[string]bool         // absPath → already opened
 	lastDiag    map[string][]Diagnostic // absPath → most recent diagnostics from publishDiagnostics
-
-	// diagWaitersMu guards diagWaiters which lets sync code wait for
-	// the next publishDiagnostics for a given file (e.g. fix-all
-	// loops re-collecting diagnostics after each apply).
-	diagWaitersMu sync.Mutex
-	diagWaiters   map[string][]chan []Diagnostic
+	diagWaiters map[string][]chan []Diagnostic
 
 	// diagHookMu guards diagHook — a single persistent subscriber the
 	// router (or any caller) can install to be notified on every
@@ -293,7 +280,7 @@ func NewProvider(command string, args []string, languages []string, daemon bool,
 		noHeavyRequests:  resolveNoHeavyRequests(nil),
 		logger:           logger,
 		docVersions:      map[string]int{},
-		openDocs:         map[string]bool{},
+		openDocs:         map[string]time.Time{},
 		lastDiag:         map[string][]Diagnostic{},
 		diagWaiters:      map[string][]chan []Diagnostic{},
 		dynamicCaps:      map[string]Registration{},
@@ -361,7 +348,7 @@ func NewProviderFromSpec(spec *ServerSpec, logger *zap.Logger) *Provider {
 		logger:             logger,
 		spec:               spec,
 		docVersions:        map[string]int{},
-		openDocs:           map[string]bool{},
+		openDocs:           map[string]time.Time{},
 		lastDiag:           map[string][]Diagnostic{},
 		diagWaiters:        map[string][]chan []Diagnostic{},
 		dynamicCaps:        map[string]Registration{},
@@ -2256,15 +2243,24 @@ func (p *Provider) resetForReconnect() {
 	if client != nil {
 		_ = p.closeClient(client)
 	}
+	p.clearDocuments()
+}
+
+func (p *Provider) clearDocuments() {
+	p.docSyncMu.Lock()
+	defer p.docSyncMu.Unlock()
+	if p.docTimer != nil {
+		p.docTimer.Stop()
+		p.docTimer = nil
+	}
+	clear(p.openDocs)
+	for _, done := range p.simulations {
+		close(done)
+	}
+	p.simulations = nil
 	p.docMu.Lock()
-	p.docVersions = map[string]int{}
-	p.openDocs = map[string]bool{}
-	p.lastDiag = map[string][]Diagnostic{}
-	// sourceCache rides the same reset under docMu (every access is
-	// docMu-guarded); drop it on reconnect so a long-lived provider
-	// doesn't carry the dead session's file bytes. nil is the freed
-	// state — openDocument lazily re-creates it and getSource
-	// nil-checks under the same lock before reading.
+	clear(p.docVersions)
+	clear(p.lastDiag)
 	p.sourceCache = nil
 	p.docMu.Unlock()
 }
@@ -2694,10 +2690,7 @@ func (p *Provider) initializeClient(workspaceRoot string, start *providerClientS
 			if p.servesCSharp() && csharpDiagFilterEnabled() {
 				diags = filterCSharpAdvisoryDiags(diags)
 			}
-			p.docMu.Lock()
-			p.lastDiag[abs] = diags
-			p.docMu.Unlock()
-			p.fanoutDiagnostics(abs, diags)
+			p.fanoutDiagnostics(abs, pd.Version, diags)
 		})
 	// Some servers (rust-analyzer, jdtls) emit progress / log messages
 	// — silently swallow them; they're not actionable for the indexer.
@@ -3004,20 +2997,32 @@ func csharpProbeQuery(repoRoot string) (string, bool) {
 	return found, found != ""
 }
 
-// fanoutDiagnostics wakes everyone who called WaitForDiagnostics for
-// this absPath AND invokes the persistent hook installed via
-// SetDiagnosticsHook (if any). Runs with no provider lock held.
+// fanoutDiagnostics records a publish and detaches its waiters under the
+// same lock. A concurrent didChange must not let an old publish take a
+// new version's waiters. Deliveries and the persistent hook run unlocked.
 //
 // The hook MUST NOT block — this method runs on the LSP client's
 // message-pump goroutine. The MCP-level wiring uses
 // `SendNotificationToAllClients` which is non-blocking by design (the
 // SDK drops to an error hook when a session's notification channel is
 // full).
-func (p *Provider) fanoutDiagnostics(absPath string, diags []Diagnostic) {
-	p.diagWaitersMu.Lock()
+func (p *Provider) fanoutDiagnostics(absPath string, version *int, diags []Diagnostic) {
+	p.docMu.Lock()
+	v, open := p.docVersions[absPath]
+	if open && version != nil && *version != v {
+		p.docMu.Unlock()
+		return
+	}
+	// Servers also publish workspace diagnostics for unopened files.
+	// Replay those to subscribers, but don't retain a path after a clear.
+	if !open && len(diags) == 0 {
+		delete(p.lastDiag, absPath)
+	} else {
+		p.lastDiag[absPath] = diags
+	}
 	waiters := p.diagWaiters[absPath]
 	delete(p.diagWaiters, absPath)
-	p.diagWaitersMu.Unlock()
+	p.docMu.Unlock()
 	for _, ch := range waiters {
 		select {
 		case ch <- diags:
@@ -3068,69 +3073,94 @@ func uriToAbsPath(uri string) string {
 	return lspuri.URIToAbsPath(uri)
 }
 
-// openDocument sends textDocument/didOpen for a file. Tracks version
-// 1 in docVersions so a later didChange can monotonically bump it.
-// Idempotent — a second call to openDocument with the same path is a
-// no-op. Concurrent calls on the same path are funnelled into one
-// didOpen: the first claimant marks the path open before its disk
-// read, so every later caller (including one that raced the initial
-// check-then-act) sees the open in progress and returns immediately.
-// The claim is released if the read or the didOpen fails, so a retry
-// starts clean.
+// lockDocument waits out a preview of this file without blocking other
+// files or the notification reader. Returns with docSyncMu held.
+func (p *Provider) lockDocument(absPath string) {
+	p.docSyncMu.Lock()
+	for p.simulations[absPath] != nil {
+		done := p.simulations[absPath]
+		p.docSyncMu.Unlock()
+		<-done
+		p.docSyncMu.Lock()
+	}
+}
+
+// openDocument reuses the server's buffer for per-symbol lookups. The
+// resolver can query the same source once per edge. Diagnostics and code
+// actions use EnsureFileOpen instead to refresh from disk.
 func (p *Provider) openDocument(repoRoot, relPath string) error {
-	absPath := filepath.Join(repoRoot, relPath)
+	return p.syncFile(repoRoot, relPath, false)
+}
+
+func (p *Provider) syncFile(repoRoot, relPath string, refresh bool) error {
+	absPath, err := filepath.Abs(filepath.Join(repoRoot, relPath))
+	if err != nil {
+		return err
+	}
 	if err := p.documentBuildServerRefusal(p.trustRoot(absPath), absPath, nil); err != nil {
 		return err
 	}
-	p.docMu.Lock()
-	if p.openDocs[absPath] {
-		p.docMu.Unlock()
+	p.lockDocument(absPath)
+	defer p.docSyncMu.Unlock()
+	_, open := p.openDocs[absPath]
+	if open && !refresh {
+		p.openDocs[absPath] = time.Now()
 		return nil
 	}
-	p.openDocs[absPath] = true
-	p.docMu.Unlock()
-
 	content, err := os.ReadFile(absPath)
 	if err != nil {
-		p.releaseOpenClaim(absPath)
+		return err
+	}
+	// An editor can preserve both size and mtime.
+	if open && bytes.Equal(content, p.sourceCache[absPath]) {
+		p.openDocs[absPath] = time.Now()
+		return nil
+	}
+	return p.sendDocumentLocked(absPath, content)
+}
+
+// sendDocumentLocked sends one full-text update under docSyncMu. Install
+// the expected version before notifying: a fast publish can race the write.
+func (p *Provider) sendDocumentLocked(absPath string, content []byte) error {
+	client, err := p.requestClient()
+	if err != nil {
 		return err
 	}
 	p.docMu.Lock()
+	version := p.docVersions[absPath] + 1
+	p.docVersions[absPath] = version
+	delete(p.lastDiag, absPath)
+	p.docMu.Unlock()
+
+	if version == 1 {
+		err = p.enrichOpenDoc(client, absPath, content)
+	} else {
+		err = client.Notify("textDocument/didChange", DidChangeTextDocumentParams{
+			TextDocument:   VersionedTextDocumentIdentifier{URI: pathToURI(absPath), Version: version},
+			ContentChanges: []TextDocumentContentChangeEvent{{Text: string(content)}},
+		})
+	}
+	p.docMu.Lock()
+	defer p.docMu.Unlock()
+	if err != nil {
+		// Keep the last successful text so the next open retries the edit.
+		if version == 1 {
+			delete(p.docVersions, absPath)
+		} else {
+			p.docVersions[absPath] = version - 1
+		}
+		delete(p.lastDiag, absPath)
+		return err
+	}
 	if p.sourceCache == nil {
 		p.sourceCache = map[string][]byte{}
 	}
 	p.sourceCache[absPath] = content
-	p.docMu.Unlock()
-
-	langID := p.languageIDFor(absPath)
-
-	if err := p.notifyCurrentClient("textDocument/didOpen", DidOpenTextDocumentParams{
-		TextDocument: TextDocumentItem{
-			URI:        pathToURI(absPath),
-			LanguageID: langID,
-			Version:    1,
-			Text:       string(content),
-		},
-	}); err != nil {
-		p.releaseOpenClaim(absPath)
-		return err
+	p.openDocs[absPath] = time.Now()
+	if p.docTimer == nil {
+		p.docTimer = time.AfterFunc(documentIdleTimeout, p.closeIdleDocuments)
 	}
-	p.docMu.Lock()
-	p.docVersions[absPath] = 1
-	p.docMu.Unlock()
 	return nil
-}
-
-// releaseOpenClaim reverts openDocument's optimistic openDocs claim
-// after a failed read or didOpen: the file is not open on the server
-// and must not stay marked, or a retry would silently skip its
-// didOpen. The sourceCache entry written between claim and failure is
-// dropped too — the bytes may never have reached the server.
-func (p *Provider) releaseOpenClaim(absPath string) {
-	p.docMu.Lock()
-	delete(p.openDocs, absPath)
-	delete(p.sourceCache, absPath)
-	p.docMu.Unlock()
 }
 
 // languageIDFor picks the LSP `languageId` to send in didOpen. When
@@ -3156,36 +3186,54 @@ func (p *Provider) languageIDFor(absPath string) string {
 // changeDocument sends textDocument/didChange with a full-text replace
 // and bumps the document's version monotonically.
 func (p *Provider) changeDocument(absPath, newText string) error {
-	p.docMu.Lock()
-	v := p.docVersions[absPath] + 1
-	p.docVersions[absPath] = v
-	if p.sourceCache == nil {
-		p.sourceCache = map[string][]byte{}
+	p.lockDocument(absPath)
+	defer p.docSyncMu.Unlock()
+	if _, open := p.openDocs[absPath]; !open {
+		return fmt.Errorf("document not open: %s", absPath)
 	}
-	p.sourceCache[absPath] = []byte(newText)
-	p.docMu.Unlock()
-	return p.notifyCurrentClient("textDocument/didChange", DidChangeTextDocumentParams{
-		TextDocument: VersionedTextDocumentIdentifier{
-			URI:     pathToURI(absPath),
-			Version: v,
-		},
-		ContentChanges: []TextDocumentContentChangeEvent{{Text: newText}},
-	})
+	return p.sendDocumentLocked(absPath, []byte(newText))
 }
 
-// closeDocument sends textDocument/didClose. Idempotent.
+const documentIdleTimeout = 5 * time.Minute
+
+// The server may stay hot indefinitely even when individual files go
+// cold. Stop sweeping when the last file closes; the next open restarts it.
+func (p *Provider) closeIdleDocuments() {
+	p.docSyncMu.Lock()
+	defer p.docSyncMu.Unlock()
+	if p.docTimer == nil {
+		return // closed or reconnected while the callback was queued
+	}
+	now := time.Now()
+	next := documentIdleTimeout
+	for path, used := range p.openDocs {
+		if remaining := documentIdleTimeout - now.Sub(used); remaining > 0 {
+			next = min(next, remaining)
+			continue
+		}
+		_ = p.closeDocument(path)
+	}
+	if len(p.openDocs) == 0 {
+		p.docTimer = nil
+	} else {
+		p.docTimer.Reset(next)
+	}
+}
+
+// closeDocument sends textDocument/didClose under docSyncMu. Idempotent.
 func (p *Provider) closeDocument(absPath string) error {
+	if _, open := p.openDocs[absPath]; !open {
+		return nil
+	}
 	p.docMu.Lock()
-	if !p.openDocs[absPath] {
+	if p.simulations[absPath] != nil || len(p.diagWaiters[absPath]) != 0 {
 		p.docMu.Unlock()
+		p.openDocs[absPath] = time.Now()
 		return nil
 	}
 	delete(p.openDocs, absPath)
 	delete(p.docVersions, absPath)
-	// Drop this file's cached bytes too. getSource tolerates a miss
-	// (falls back to col=0) and the next openDocument repopulates, so
-	// without this an interactive session that navigates thousands of
-	// files would pin every one's contents until the daemon exits.
+	delete(p.lastDiag, absPath)
 	delete(p.sourceCache, absPath)
 	p.docMu.Unlock()
 	return p.notifyCurrentClient("textDocument/didClose", DidCloseTextDocumentParams{
@@ -3193,20 +3241,36 @@ func (p *Provider) closeDocument(absPath string) error {
 	})
 }
 
-// PushSimulatedContent sends a textDocument/didChange carrying
-// `newText` as a full-text replacement, so the LSP server re-analyses
-// the file as if it contained that buffer without anything ever
-// touching disk. Used by the simulation engine (preview_edit /
-// simulate_chain) to round-trip diagnostics for hypothetical edits.
-// The caller is responsible for restoring the original on-disk
-// content with a second PushSimulatedContent at simulation
-// completion — otherwise other sessions that share this Provider
-// will read diagnostics that reflect the simulated state instead of
-// the saved file. EnsureFileOpen must be called first so the server
-// has the document in its open-documents set; calling on an unopened
-// path returns the underlying transport error.
-func (p *Provider) PushSimulatedContent(absPath, newText string) error {
-	return p.changeDocument(absPath, newText)
+// PushSimulatedContent replaces an open buffer until the caller runs the
+// returned restore function. A disk refresh must not undo the hypothetical
+// edit while preview_edit or simulate_chain is waiting for its diagnostics.
+func (p *Provider) PushSimulatedContent(absPath, newText string) (restore func(), err error) {
+	p.lockDocument(absPath)
+	defer p.docSyncMu.Unlock()
+	original, open := p.sourceCache[absPath]
+	if !open {
+		return nil, fmt.Errorf("document not open: %s", absPath)
+	}
+	if err := p.sendDocumentLocked(absPath, []byte(newText)); err != nil {
+		return nil, err
+	}
+	if p.simulations == nil {
+		p.simulations = make(map[string]chan struct{})
+	}
+	done := make(chan struct{})
+	p.simulations[absPath] = done
+	return func() {
+		p.docSyncMu.Lock()
+		defer p.docSyncMu.Unlock()
+		if p.simulations[absPath] != done {
+			return // already restored or this connection was replaced
+		}
+		delete(p.simulations, absPath)
+		defer close(done)
+		if err := p.sendDocumentLocked(absPath, original); err != nil {
+			_ = p.closeDocument(absPath)
+		}
+	}, nil
 }
 
 // LastDiagnostics returns the most recent diagnostics published for a
@@ -3234,9 +3298,9 @@ func (p *Provider) LastDiagnostics(absPath string) ([]Diagnostic, bool) {
 // miss the event.
 func (p *Provider) WaitForDiagnostics(ctx context.Context, absPath string, timeout time.Duration) []Diagnostic {
 	ch := make(chan []Diagnostic, 1)
-	p.diagWaitersMu.Lock()
+	p.docMu.Lock()
 	p.diagWaiters[absPath] = append(p.diagWaiters[absPath], ch)
-	p.diagWaitersMu.Unlock()
+	p.docMu.Unlock()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
@@ -3247,15 +3311,19 @@ func (p *Provider) WaitForDiagnostics(ctx context.Context, absPath string, timeo
 	case <-p.providerContext().Done():
 	}
 	// Drain & remove our waiter so we don't leak.
-	p.diagWaitersMu.Lock()
+	p.docMu.Lock()
 	var kept []chan []Diagnostic
 	for _, w := range p.diagWaiters[absPath] {
 		if w != ch {
 			kept = append(kept, w)
 		}
 	}
-	p.diagWaiters[absPath] = kept
-	p.diagWaitersMu.Unlock()
+	if len(kept) == 0 {
+		delete(p.diagWaiters, absPath)
+	} else {
+		p.diagWaiters[absPath] = kept
+	}
+	p.docMu.Unlock()
 	if d, ok := p.LastDiagnostics(absPath); ok {
 		return d
 	}
@@ -3288,14 +3356,10 @@ func (p *Provider) EnsureClient(workspaceRoot string) error {
 	return p.ensureClient(abs)
 }
 
-// EnsureFileOpen makes sure the document is opened on the server (with
-// version 1) so request methods that take a position can proceed.
+// EnsureFileOpen opens the file or sends didChange if its bytes on disk
+// differ from the last text sent to the language server.
 func (p *Provider) EnsureFileOpen(repoRoot, relPath string) error {
-	abs, err := filepath.Abs(repoRoot)
-	if err != nil {
-		return err
-	}
-	return p.openDocument(abs, relPath)
+	return p.syncFile(repoRoot, relPath, true)
 }
 
 // EnrichNode lazily enriches a single symbol node with an LSP-grade
@@ -3341,7 +3405,7 @@ func (p *Provider) ConfirmSymbolRefs(g graph.Store, repoRoot string, n *graph.No
 		return 0, nil
 	}
 	rel := nodeRelPath(n)
-	if err := p.EnsureFileOpen(repoRoot, rel); err != nil {
+	if err := p.openDocument(repoRoot, rel); err != nil {
 		return 0, err
 	}
 	absRoot, err := filepath.Abs(repoRoot)
@@ -3442,7 +3506,7 @@ func (p *Provider) EnrichNode(g graph.Store, repoRoot string, n *graph.Node) (bo
 		return false, nil
 	}
 	rel := nodeRelPath(n)
-	if err := p.EnsureFileOpen(repoRoot, rel); err != nil {
+	if err := p.openDocument(repoRoot, rel); err != nil {
 		return false, err
 	}
 	col := 0

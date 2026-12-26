@@ -168,6 +168,7 @@ func (p *Provider) BeginClose() <-chan struct{} {
 			// the snapshot; captureStartingClient joins it before starts.Done.
 			p.starts.Wait()
 			closing.Wait()
+			p.clearDocuments()
 			p.lifetimeMu.Lock()
 			var errs []error
 			for _, err := range p.closeErrors {
