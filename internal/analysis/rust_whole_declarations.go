@@ -509,8 +509,8 @@ func (r *VerifyResult) checkRustDeriveRemoval(g graph.Reader, node *graph.Node, 
 			indexed[base] = true
 		}
 	}
-	if flavor != "struct" && flavor != "enum" && len(indexed) == 0 {
-		return false
+	if len(indexed) == 0 {
+		return false // no derive evidence: keep the original diagnostic
 	}
 	if flavor != "" && flavor != "struct" && flavor != "enum" {
 		return false
