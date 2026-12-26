@@ -211,6 +211,42 @@ fn ambiguous() { let b = Book::new(); b.check(); }`,
 	}
 }
 
+func TestRustDispatchScopedSaveLibraryGlob(t *testing.T) {
+	const file = "crates/app/src/lib.rs"
+	selection, err := NewFrameworkSynthesizerSelection([]string{SynthRustScope})
+	require.NoError(t, err)
+	for _, mode := range []string{"full", "save"} {
+		t.Run(mode, func(t *testing.T) {
+			g := buildRustGraph(t, map[string]string{file: rustDispatchPublicBook + `
+mod competing {
+    use super::*;
+    use catalog::*;
+    fn conflict(b: &Book) { b.check(); }
+}
+mod external {
+    use proptest::prelude::*;
+    use super::*;
+    fn property(b: &Book) { b.check(); }
+}`})
+			// Only the sibling's manifest names catalog; it is not part of the save.
+			addRustDispatchManifest(t, g, "crates/storage/Cargo.toml", "catalog")
+			g.AddNode(frameworkTestNode("other", "other/Cargo.toml", "other/Cargo.toml", graph.KindFile,
+				"Cargo.toml", "toml", map[string]any{"cargo_library_name": "proptest"}))
+			New(g).ResolveAll()
+			NewCrossRepo(g).ResolveAll()
+			if mode == "save" {
+				store := &frameworkScopeTrapStore{Store: g}
+				RunFrameworkSynthesizersScopedForFilesWithSelection(store, nil, []string{file}, false, selection)
+				requireNoFrameworkGlobalScans(t, store)
+			} else {
+				RunFrameworkSynthesizersWithSelection(g, selection)
+			}
+			require.Equal(t, []string{"unresolved::*.check"}, callTargetsFromRust(g, file+"::conflict"))
+			require.Equal(t, []string{file + "::Book.check"}, callTargetsFromRust(g, file+"::property"))
+		})
+	}
+}
+
 func TestRustDispatchPublicRootReexport(t *testing.T) {
 	const caller = "crates/consumer/src/lib.rs"
 	const model = "crates/catalog/src/model.rs"

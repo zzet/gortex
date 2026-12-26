@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -861,7 +862,7 @@ func (idx *rustScopeIndex) indexGlobTypes(g graph.Store) {
 
 	// Do not treat an unqualified local module, alias or Cargo library as
 	// external just because the generic resolver left its glob unresolved.
-	checkLibraries := false
+	checkLibraries := make(map[string]bool)
 	for head, scopes := range aliases.bareGlobs {
 		for _, scope := range scopes {
 			if use, ok := aliases.globs[scope]; !ok || use.ambiguous {
@@ -872,15 +873,39 @@ func (idx *rustScopeIndex) indexGlobTypes(g graph.Store) {
 			if named || root || localHeads[rustExportAliasKey{scope.repo, rustAliasCrate(scope.file), head}] {
 				delete(aliases.globs, scope)
 			} else {
-				checkLibraries = true
+				checkLibraries[scope.repo] = true
 			}
 		}
 	}
-	if checkLibraries {
-		for _, file := range nodesByKindsInLanguage(g, "toml", graph.KindFile) {
+	for repo := range checkLibraries {
+		aliases.rejectLibraryGlobs(g, repo)
+	}
+}
+
+// A changed-file projection omits sibling manifests. Synthetic file nodes
+// are named Cargo.toml, but the TOML extractor names files by path. Its
+// table names give us exact lookups for those files too. Only the manifest
+// metadata can establish the library name, not a directory or a table.
+func (idx *rustTypeAliasIndex) rejectLibraryGlobs(g graph.Store, repo string) {
+	var manifests []string
+	for _, key := range []string{"Cargo.toml", "[package]", "[lib]", "package.name", "lib.name"} {
+		for _, n := range g.FindNodesByNameInRepo(key, repo) {
+			if n.RepoPrefix == repo && n.Language == "toml" &&
+				(n.FilePath == "Cargo.toml" || strings.HasSuffix(n.FilePath, "/Cargo.toml")) {
+				manifests = append(manifests, n.FilePath)
+			}
+		}
+	}
+	for ids := range slices.Chunk(manifests, resolvePendingPageRows) {
+		for _, file := range g.GetNodesByIDs(ids) {
+			if file.RepoPrefix != repo || file.Kind != graph.KindFile {
+				continue
+			}
 			name, _ := file.Meta["cargo_library_name"].(string)
-			for _, scope := range aliases.bareGlobs[name] {
-				delete(aliases.globs, scope)
+			for _, scope := range idx.bareGlobs[name] {
+				if scope.repo == repo {
+					delete(idx.globs, scope)
+				}
 			}
 		}
 	}
