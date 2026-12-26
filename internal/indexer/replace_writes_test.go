@@ -196,8 +196,8 @@ func TestReplaceFileRowsMatchesWholeIndex(t *testing.T) {
 	}
 }
 
-// The argument of `add(One())` is recorded in the caller's file but leaves the
-// hub's function. While it names a local value it stays unresolved, and saving
+// The argument of `box.add(One())` is recorded in the caller's file but leaves
+// the hub's function. While it names a field it stays unresolved, and saving
 // the hub must not resolve the caller again for it. References the save does
 // take the target from follow it. Rows under no node, which the hub's own
 // nested library call leaves, change neither.

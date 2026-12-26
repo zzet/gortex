@@ -157,7 +157,7 @@ type goFlowWalker struct {
 	// shape the call extractor uses — instead of collapsing the
 	// qualifier to `*.` and losing the resolution evidence.
 	imports map[string]string
-	// locals tells a call through a local variable from one of the package
+	// locals tells a call through a local variable from a call to the package
 	// function with the same name.
 	locals *goLocalNames
 }
@@ -715,7 +715,10 @@ func (w *goFlowWalker) exprSources(n *sitter.Node) []string {
 		// Recurse into arguments so nested calls emit their own
 		// arg_of edges; the call's value source is the callee.
 		w.handleCall(n, nil)
-		return []string{w.localCallee(n, ref)}
+		if ref = w.localCallee(n, ref); ref == "" {
+			return nil
+		}
+		return []string{ref}
 	case "parenthesized_expression":
 		for i, _nc := 0, int(n.NamedChildCount()); i < _nc; i++ {
 			if r := w.exprSources(n.NamedChild(i)); len(r) > 0 {

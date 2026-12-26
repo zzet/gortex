@@ -14,8 +14,8 @@ import (
 )
 
 // A call through a parameter or a local variable doesn't reach the package
-// function of the same name, and neither does the data that flows through it.
-// Where the local name is out of scope, both do.
+// function of the same name, and neither does the data that flows through it:
+// that goes to the parameter. Where the local name is out of scope, both reach it.
 func TestGoCallThroughLocalNameIsNoCallToThePackageFunction(t *testing.T) {
 	const (
 		callee = "package p\n\nfunc inScope(id string) bool { return id != \"\" }\n"
@@ -24,6 +24,12 @@ func TestGoCallThroughLocalNameIsNoCallToThePackageFunction(t *testing.T) {
 func param(inScope func(string) bool, id string) bool {
 	ok := inScope(id)
 	return ok
+}
+
+type T struct{}
+
+func (t T) method(inScope func(string) bool, id string) bool {
+	return inScope(id)
 }
 
 func variable(id string) {
@@ -93,7 +99,7 @@ func spawned(id string) {
 				continue
 			}
 			from, to := strings.TrimPrefix(e.From, "use.go::"), strings.TrimPrefix(e.To, "def.go::")
-			if e.FilePath == "use.go" && (strings.HasPrefix(to, "inScope") || strings.HasPrefix(e.From, "def.go::")) {
+			if e.FilePath == "use.go" && (strings.HasPrefix(to, "inScope") || strings.HasSuffix(to, "#param:inScope") || strings.HasPrefix(e.From, "def.go::")) {
 				from, _, _ = strings.Cut(from, "@")
 				out = append(out, string(e.Kind)+" "+from+" -> "+to)
 			}
@@ -102,10 +108,12 @@ func spawned(id string) {
 		return out
 	}
 	want := []string{
+		"arg_of T.method#param:id -> use.go::T.method#param:inScope",
 		"arg_of after#param:id -> inScope#param:id",
 		"arg_of before#param:id -> inScope#param:id",
 		"arg_of direct#param:id -> inScope#param:id",
 		"arg_of initializer#param:id -> inScope#param:id",
+		"arg_of param#param:id -> use.go::param#param:inScope",
 		"arg_of spawned#param:id -> inScope#param:id",
 		"calls after -> inScope",
 		"calls before -> inScope",

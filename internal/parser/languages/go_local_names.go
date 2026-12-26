@@ -8,11 +8,13 @@ import (
 
 // goLocalNames knows where the names one Go function declares are in scope:
 // its receiver, parameters and named results, and the variables and types of
-// its body and of the closures in it. The body is read at the first lookup.
+// its body and of the closures in it. The body is read at the first lookup of a
+// name that the text of the function may declare.
 type goLocalNames struct {
-	decl   *sitter.Node
-	src    []byte
-	scopes map[string][]goNameScope
+	decl       *sitter.Node
+	src        []byte
+	mayDeclare map[string]bool
+	scopes     map[string][]goNameScope
 }
 
 // goNameScope is the byte range in which one declaration of a name applies.
@@ -21,7 +23,7 @@ type goNameScope struct{ from, end uint32 }
 // declared reports whether name, used at byte pos, means something the function
 // declares and not the package-level declaration of that name.
 func (l *goLocalNames) declared(name string, pos uint32) bool {
-	if l == nil {
+	if l == nil || name == "" || !l.mayBeDeclared(name) {
 		return false
 	}
 	if l.scopes == nil {
@@ -34,6 +36,33 @@ func (l *goLocalNames) declared(name string, pos uint32) bool {
 		}
 	}
 	return false
+}
+
+// mayBeDeclared reports whether the text of the function has name without a
+// parenthesis after it. Most builtins and package functions are only called, and
+// gofmt puts a space after a declared name.
+func (l *goLocalNames) mayBeDeclared(name string) bool {
+	if may, known := l.mayDeclare[name]; known {
+		return may
+	}
+	if l.mayDeclare == nil {
+		l.mayDeclare = map[string]bool{}
+	}
+	may := false
+	text := l.src[l.decl.StartByte():l.decl.EndByte()]
+	for at := 0; !may; {
+		i := bytes.Index(text[at:], []byte(name))
+		if i < 0 {
+			break
+		}
+		start := at + i
+		at = start + len(name)
+		partOfName := start > 0 && (text[start-1] == '.' || isGoIdentByte(text[start-1])) ||
+			at < len(text) && isGoIdentByte(text[at])
+		may = !partOfName && at < len(text) && text[at] != '('
+	}
+	l.mayDeclare[name] = may
+	return may
 }
 
 func (l *goLocalNames) declare(name *sitter.Node, from, end uint32) {

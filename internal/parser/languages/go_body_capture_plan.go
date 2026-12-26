@@ -17,7 +17,9 @@ type goBodyCapturePlan struct {
 	closures []goPlannedClosure
 	channels []*sitter.Node
 	flow     []*sitter.Node
-	locals   *goLocalNames
+	// locals reads the body only when asked, after the scratch scope of the
+	// function has ended. Its decl is the capture's node, which stays valid.
+	locals *goLocalNames
 }
 type goPlannedClosure struct {
 	node   *sitter.Node
