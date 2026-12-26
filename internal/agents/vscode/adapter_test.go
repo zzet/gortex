@@ -76,3 +76,34 @@ func TestVSCodeMergePreservesUserServers(t *testing.T) {
 		t.Fatalf("gortex missing: %v", servers)
 	}
 }
+
+func TestVSCodeMergeKeepsCommentedMCPSettings(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	if err := os.MkdirAll(filepath.Join(env.Root, ".vscode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(env.Root, ".vscode", "mcp.json")
+	original := `{
+  // user's commented servers
+  "servers": {
+    "playwright": { "command": "npx", "args": ["playwright"], },
+  },
+}`
+	if err := os.WriteFile(path, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	cfg := agentstest.ReadJSON(t, path)
+	servers := cfg["servers"].(map[string]any)
+	if _, ok := servers["playwright"]; !ok {
+		t.Fatalf("existing server was lost: %v", servers)
+	}
+	if _, ok := servers["gortex"]; !ok {
+		t.Fatalf("gortex missing: %v", servers)
+	}
+	if b, err := os.ReadFile(path + ".bak"); err != nil || string(b) != original {
+		t.Fatalf("original comments should be saved next to the file: %q (err %v)", b, err)
+	}
+}

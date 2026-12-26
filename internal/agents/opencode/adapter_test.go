@@ -129,9 +129,10 @@ func TestOpenCodeMergesIntoExistingJSONC(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(env.Root, "opencode.json")); err == nil {
 		t.Fatalf("must not create opencode.json when opencode.jsonc already exists")
 	}
-	// A commented config is valid JSONC, not malformed — no backup.
-	if _, err := os.Stat(jsoncPath + ".bak"); err == nil {
-		t.Fatalf("a valid commented .jsonc must not be backed up as malformed")
+	// The original comments cannot survive the plain-JSON rewrite, so
+	// they are kept beside the file as a backup.
+	if _, err := os.Stat(jsoncPath + ".bak"); err != nil {
+		t.Fatalf("a commented .jsonc should keep its original as a .bak: %v", err)
 	}
 
 	cfg := agentstest.ReadJSON(t, jsoncPath)

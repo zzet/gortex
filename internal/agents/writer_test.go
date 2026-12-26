@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -249,8 +250,12 @@ func TestMergeJSON_JSONCMergesInsteadOfClobbering(t *testing.T) {
 	if a.Action != ActionMerge {
 		t.Fatalf("expected merge, got %q", a.Action)
 	}
-	if _, err := os.Stat(path + ".bak"); err == nil {
-		t.Fatalf("a valid commented .jsonc must not be backed up as malformed")
+	backup, err := os.ReadFile(path + ".bak")
+	if err != nil {
+		t.Fatalf("a commented .jsonc should keep its original as a .bak: %v", err)
+	}
+	if !bytes.Contains(backup, []byte("// user config")) {
+		t.Fatalf("backup does not hold the original comments: %q", backup)
 	}
 	var out map[string]any
 	data, _ := os.ReadFile(path)
@@ -262,6 +267,52 @@ func TestMergeJSON_JSONCMergesInsteadOfClobbering(t *testing.T) {
 	}
 	if out["added"] != true {
 		t.Fatalf("merge didn't apply the mutation: %v", out)
+	}
+}
+
+// TestMergeJSONC_CommentsPreservedOriginalAndNotBackedUpTwice checks
+// that a commented JSONC file rewritten as plain JSON keeps the original
+// next to it, logs that fact, and a later setup does not add more backups.
+func TestMergeJSONC_CommentsPreservedOriginalAndNotBackedUpTwice(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	original := `{
+  // user comment
+  "theme": "dark",
+}`
+	if err := os.WriteFile(path, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	add := func(root map[string]any, _ bool) (bool, error) {
+		root["added"] = true
+		return true, nil
+	}
+	if _, err := MergeJSONC(&logs, path, add, ApplyOpts{}); err != nil {
+		t.Fatalf("first merge: %v", err)
+	}
+	if got, err := os.ReadFile(path + ".bak"); err != nil || string(got) != original {
+		t.Fatalf("first merge backup = %q, err %v; want original", got, err)
+	}
+	if !strings.Contains(logs.String(), path+".bak") {
+		t.Fatalf("log should mention the saved original, got %q", logs.String())
+	}
+
+	// The rewritten file is plain JSON: a second setup must not write
+	// another backup (and certainly not a second numbered one).
+	addSecond := func(root map[string]any, _ bool) (bool, error) {
+		root["added2"] = true
+		return true, nil
+	}
+	logs.Reset()
+	if _, err := MergeJSONC(&logs, path, addSecond, ApplyOpts{}); err != nil {
+		t.Fatalf("second merge: %v", err)
+	}
+	if entries, _ := filepath.Glob(path + ".bak*"); len(entries) != 1 {
+		t.Fatalf("second setup wrote another backup: %v", entries)
+	}
+	if got, err := os.ReadFile(path + ".bak"); err != nil || string(got) != original {
+		t.Fatalf("second merge altered the backup: %q, err %v", got, err)
 	}
 }
 

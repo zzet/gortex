@@ -49,3 +49,41 @@ func TestZedUsesContextServersKey(t *testing.T) {
 		t.Fatalf("expected source=custom, got %v", gortex["source"])
 	}
 }
+
+func TestZedMergeKeepsCommentedSettings(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	p := userSettingsPath(env.Home)
+	if p == "" {
+		t.Skip("unsupported OS for zed test")
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	original := `{
+  // Zed's commented settings
+  "theme": "One Dark",
+  "context_servers": {
+    "other": { "source": "custom", "command": "other" },
+  },
+}`
+	if err := os.WriteFile(p, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	cfg := agentstest.ReadJSON(t, p)
+	if cfg["theme"] != "One Dark" {
+		t.Fatalf("commented settings were lost: %v", cfg)
+	}
+	servers := cfg["context_servers"].(map[string]any)
+	if _, ok := servers["other"]; !ok {
+		t.Fatalf("existing server was clobbered: %v", servers)
+	}
+	if _, ok := servers["gortex"]; !ok {
+		t.Fatalf("gortex entry missing: %v", servers)
+	}
+	if b, err := os.ReadFile(p + ".bak"); err != nil || string(b) != original {
+		t.Fatalf("original comments should be saved next to the file: %q (err %v)", b, err)
+	}
+}

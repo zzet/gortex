@@ -1,6 +1,7 @@
 package agents
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -245,7 +246,7 @@ func MergePrivateJSONC(w io.Writer, path string, mutate func(root map[string]any
 func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existed bool) (changed bool, err error), opts ApplyOpts, jsonc bool, defaultPerm os.FileMode) (FileAction, error) {
 	existed := false
 	root := make(map[string]any)
-	var backupPath string
+	var backupPath, backupReason string
 	var existingPerm os.FileMode
 
 	var backupData []byte
@@ -267,20 +268,31 @@ func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existe
 			// round-tripped through the re-marshal — same policy as
 			// MergeTOML.
 			parse := data
+			sanitized := false
 			if jsonc {
 				parse = stripJSONComments(data)
+				sanitized = !bytes.Equal(parse, data)
 			}
 			if err := json.Unmarshal(parse, &root); err != nil {
 				// Don't silently overwrite the user's file even if it's
 				// malformed — keep a backup for recovery. The backup is
 				// written only on the real write path below, so a DryRun
 				// never touches disk.
-				backupPath, backupData = path+".bak", data
+				backupPath, backupReason, backupData = path+".bak", "malformed", data
 				root = make(map[string]any)
-			} else if root == nil {
-				// A file holding only `null` decodes to a nil map, which
-				// mutate cannot write into: it is an empty object too.
-				root = make(map[string]any)
+			} else {
+				if root == nil {
+					// A file holding only `null` decodes to a nil map,
+					// which mutate cannot write into: it is an empty
+					// object too.
+					root = make(map[string]any)
+				}
+				if sanitized {
+					// The host's JSONC comments and trailing commas
+					// cannot be round-tripped through encoding/json, so
+					// keep the original beside the rewritten plain JSON.
+					backupPath, backupReason, backupData = path+".bak", "comments", data
+				}
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -335,7 +347,11 @@ func mergeJSON(w io.Writer, path string, mutate func(root map[string]any, existe
 		action = ActionMerge
 	}
 	if backupPath != "" {
-		logf(w, "[gortex init] %s was malformed; backup saved to %s", path, backupPath)
+		if backupReason == "comments" {
+			logf(w, "[gortex init] %s had comments or trailing commas that could not be preserved; original saved to %s", path, backupPath)
+		} else {
+			logf(w, "[gortex init] %s was malformed; backup saved to %s", path, backupPath)
+		}
 	}
 	logf(w, "[gortex init] %s %s", actionVerb(action), path)
 	return FileAction{Path: path, Action: action, Keys: keys}, nil
