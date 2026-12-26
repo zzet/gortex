@@ -101,6 +101,11 @@ func lateStartConfig(t *testing.T, repos ...string) *config.ConfigManager {
 
 func newLateStart(t *testing.T, store *store_sqlite.Store, cm *config.ConfigManager) *lateStart {
 	t.Helper()
+	return newLateStartOn(t, store, store, cm)
+}
+
+func newLateStartOn(t *testing.T, store *store_sqlite.Store, backend graph.Store, cm *config.ConfigManager) *lateStart {
+	t.Helper()
 	s := &lateStart{store: store, provider: &rootsEnrichProvider{}, actions: map[string]func(){}}
 	core, logs := observer.New(zap.InfoLevel)
 	s.logs = logs
@@ -126,12 +131,12 @@ func newLateStart(t *testing.T, store *store_sqlite.Store, cm *config.ConfigMana
 	}))
 	reg := parser.NewRegistry()
 	reg.Register(languages.NewGoExtractor())
-	idx := indexer.New(store, reg, config.Default().Index, s.logger)
-	s.mi = indexer.NewMultiIndexer(store, reg, idx.Search(), cm, s.logger)
+	idx := indexer.New(backend, reg, config.Default().Index, s.logger)
+	s.mi = indexer.NewMultiIndexer(backend, reg, idx.Search(), cm, s.logger)
 	manager := semantic.NewManager(semantic.Config{Enabled: true}, s.logger)
 	manager.RegisterProvider(s.provider)
 	s.mi.SetSemanticManager(manager)
-	s.state = &daemonState{graph: store, indexer: idx, multiIndexer: s.mi, configManager: cm}
+	s.state = &daemonState{graph: backend, indexer: idx, multiIndexer: s.mi, configManager: cm}
 	s.close = sync.OnceFunc(func() {
 		assert.NoError(t, s.mi.Close(context.Background()))
 		idx.Close()
