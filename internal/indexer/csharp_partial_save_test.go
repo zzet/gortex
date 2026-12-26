@@ -2,8 +2,10 @@ package indexer
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
+	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/resolver"
 )
 
@@ -630,6 +633,149 @@ func TestCSharpPartialClassLinksMatchFreshIndexAfterSavingSeveralFiles(t *testin
 			remove: []string{"A.cs"},
 		},
 	})
+}
+
+// A save that renames a method resolves its callers again although their files
+// were not saved. If a caller is part of a partial class, the class keeps its
+// base list and overrides, in that save and in later ones.
+func TestCSharpPartialClassKeepsBasesWhenMethodItCallsIsRenamed(t *testing.T) {
+	check := func(method string) string {
+		return "namespace App;\npublic static class Check { public static void " + method + "(object value) { } }\n"
+	}
+	part := func(bases, method, member string) string {
+		return "namespace App;\npublic partial class Box" + bases + " {\n    public void " + method +
+			"(object value) { Check.NotNull(value); }\n" + member + "}\n"
+	}
+	const kind = "    public override int Kind() { return 1; }\n"
+	const alt = "    public override int Alt() { return 1; }\n"
+	const half = "    public int Half() { return 2; }\n"
+	type files = map[string]string
+	renames := []files{{"Check.cs": check("NotNullOther")}, {"Check.cs": check("NotNullThird")}, {"Check.cs": check("NotNull")}}
+	rename := renames[0]
+
+	for _, tc := range []struct {
+		name  string
+		files files
+		saves []files
+	}{
+		{"base in the first part", files{"A.cs": part(" : Base", "One", kind), "B.cs": part("", "Two", "")}, renames},
+		{"base in the second part", files{"A.cs": part("", "One", ""), "B.cs": part(" : Base", "Two", kind)}, renames},
+		{"interface and base in different parts", files{"A.cs": part(" : IHalf", "One", half), "B.cs": part(" : Base", "Two", kind)}, renames},
+		{
+			"base is partial as well",
+			files{
+				"A.cs":  part("", "One", ""),
+				"B.cs":  part(" : Lid", "Two", kind),
+				"L1.cs": "namespace App;\npublic partial class Lid { public void Three(object value) { Check.NotNull(value); } }\n",
+				"L2.cs": "namespace App;\npublic partial class Lid : Base { public void Four(object value) { Check.NotNull(value); } }\n",
+			},
+			renames,
+		},
+		{
+			"base in both parts, then in one",
+			files{"A.cs": part(" : Base", "One", ""), "B.cs": part(" : Base", "Two", kind)},
+			append(slices.Clone(renames), files{"A.cs": part("", "One", "")}, files{"A.cs": part(" : Base", "One", "")}, files{"B.cs": part("", "Two", kind)}),
+		},
+		{
+			"second part saved in the same pass",
+			files{"A.cs": part("", "One", ""), "B.cs": part(" : Base", "Two", kind)},
+			[]files{{"Check.cs": check("NotNullOther"), "B.cs": part(" : AltBase", "Two", alt)}, {"Check.cs": check("NotNull")}},
+		},
+		{
+			"first part saved in the same pass",
+			files{"A.cs": part("", "One", ""), "B.cs": part(" : Base", "Two", kind)},
+			[]files{{"Check.cs": check("NotNullOther"), "A.cs": part(" : IHalf", "One", half)}, {"Check.cs": check("NotNull")}},
+		},
+		{
+			"lines of the second part move, then its base changes",
+			files{"A.cs": part("", "One", ""), "B.cs": part(" : Base", "Two", kind)},
+			[]files{{"B.cs": "// moved\n" + part(" : Base", "Two", kind)}, rename, {"B.cs": "// moved\n" + part(" : AltBase", "Two", alt)}},
+		},
+		{
+			"lines of the first part move, then it gets a base",
+			files{"A.cs": part("", "One", ""), "B.cs": part(" : Base", "Two", kind)},
+			[]files{{"A.cs": "// moved\n" + part("", "One", "")}, rename, {"A.cs": "// moved\n" + part(" : IHalf", "One", half)}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			current := files{"Contracts.cs": csharpPartialContracts, "Check.cs": check("NotNull")}
+			maps.Copy(current, tc.files)
+			for name, content := range current {
+				writeFile(t, filepath.Join(dir, name), content)
+			}
+			idx, store := newSQLiteIndexer(t)
+			idx.SetRootPath(dir)
+			_, err := idx.Index(dir)
+			require.NoError(t, err)
+
+			for i, saved := range tc.saves {
+				maps.Copy(current, saved)
+				var paths []string
+				for name, content := range saved {
+					paths = append(paths, filepath.Join(dir, name))
+					writeFile(t, filepath.Join(dir, name), content)
+				}
+				sort.Strings(paths)
+				_, err = idx.IncrementalReindexPaths(dir, paths)
+				require.NoError(t, err)
+				require.Equal(t, freshCSharpPartialSnapshot(t, current), csharpPartialSnapshot(store), "after save %d", i+1)
+			}
+		})
+	}
+}
+
+// Every part of a partial class gives the parents and children of the class,
+// each once, also when a part has a copy of its base rows, as after an index
+// with semantic enrichment.
+func TestCSharpClassHierarchyIsTheSameForEveryPart(t *testing.T) {
+	dir := t.TempDir()
+	class := func(namespace, declaration string) string {
+		return "namespace " + namespace + ";\npublic " + declaration + " { }\n"
+	}
+	for name, content := range map[string]string{
+		"Base.cs":  class("One", "class Base"),
+		"IOne.cs":  class("One", "interface IOne"),
+		"A.cs":     class("One", "partial class Box"),
+		"B.cs":     class("One", "partial class Box : Base, IOne"),
+		"Child.cs": class("One", "class Child : Box"),
+		"Other.cs": class("Two", "class Other"),
+		"C.cs":     class("Two", "partial class Box"),
+		"D.cs":     class("Two", "partial class Box : Other"),
+	} {
+		writeFile(t, filepath.Join(dir, name), content)
+	}
+	idx, store := newSQLiteIndexer(t)
+	idx.SetRootPath(dir)
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+
+	check := func() {
+		t.Helper()
+		for part, want := range map[string][][]string{
+			"A.cs::Box": {{"A.cs::Box", "Base.cs::Base", "IOne.cs::IOne"}, {"A.cs::Box", "Child.cs::Child"}},
+			"B.cs::Box": {{"A.cs::Box", "Base.cs::Base", "IOne.cs::IOne"}, {"A.cs::Box", "Child.cs::Child"}},
+			"C.cs::Box": {{"C.cs::Box", "Other.cs::Other"}, {"C.cs::Box"}},
+			"D.cs::Box": {{"C.cs::Box", "Other.cs::Other"}, {"C.cs::Box"}},
+		} {
+			for i, direction := range []query.HierarchyDirection{query.HierarchyUp, query.HierarchyDown} {
+				sg := query.NewEngine(store).ClassHierarchy(part, direction, 1, false, query.QueryOptions{})
+				var got []string
+				for _, n := range sg.Nodes {
+					got = append(got, n.ID)
+				}
+				require.ElementsMatch(t, want[i], got, "%s %s", part, direction)
+				require.Len(t, sg.Edges, len(want[i])-1, "%s %s", part, direction)
+			}
+		}
+	}
+	check()
+	store.AddEdge(&graph.Edge{From: "B.cs::Box", To: "Base.cs::Base", Kind: graph.EdgeExtends, FilePath: "B.cs", Line: 2})
+	check()
+	writeFile(t, filepath.Join(dir, "B.cs"), "// moved\n"+class("One", "partial class Box : Base, IOne"))
+	_, err = idx.IncrementalReindexPaths(dir, []string{filepath.Join(dir, "B.cs")})
+	require.NoError(t, err)
+	check()
 }
 
 func TestCSharpPartialSaveCostDoesNotReadUntouchedParts(t *testing.T) {
