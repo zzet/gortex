@@ -86,6 +86,10 @@ func TestRustGlobUseLeadsToTheFunction(t *testing.T) {
 			files: one("crates/app/src/b.rs", "pub fn go() {}")},
 		{name: "glob inside another module", source: "fn call() { go(); } mod tests { use crate::b::*; }",
 			files: one("crates/app/src/b.rs", "pub fn go() {}")},
+		{name: "glob inside another function, multiline", source: "fn call() { go(); }\nfn other() {\n use crate::b::*;\n}",
+			files: one("crates/app/src/b.rs", "pub fn go() {}")},
+		{name: "glob inside another module, multiline", source: "fn call() { go(); }\nmod tests {\n use crate::b::*;\n}",
+			files: one("crates/app/src/b.rs", "pub fn go() {}")},
 		{name: "named imports that disagree", source: "use crate::a::open; use crate::b::open; use crate::c::*; fn call() { open(); }",
 			files: map[string]string{"crates/app/src/a.rs": "pub fn open() {}", "crates/app/src/b.rs": "pub fn open() {}", "crates/app/src/c.rs": "pub fn open() {}"}},
 		{name: "private module of another crate", source: "use lemon_db::connection::*; fn call() { get_conn(); }",
@@ -147,8 +151,23 @@ func TestRustGlobUseSwitchesWhenImportChangesOnSave(t *testing.T) {
 
 	result, err := languages.NewRustExtractor().Extract(caller, []byte("use crate::b::*; fn call() { go(); }"))
 	require.NoError(t, err)
-	require.True(t, g.RemoveEdge(caller, "unresolved::import::crate/a/*", graph.EdgeImports), "old glob import removed")
-	require.True(t, g.RemoveEdge(caller+"::call", "crates/app/src/a.rs::go", graph.EdgeCalls), "old call removed")
+	// The resolved graph retains the import and call edges under the
+	// identities the resolver settled on, not the extractor's spellings:
+	// remove exactly the edges now present, by their actual endpoints.
+	removedImports := 0
+	for _, out := range g.GetOutEdges(caller) {
+		if out.Kind == graph.EdgeImports && g.RemoveEdge(out.From, out.To, out.Kind) {
+			removedImports++
+		}
+	}
+	require.Equal(t, 1, removedImports, "old glob import removed")
+	removedCalls := 0
+	for _, out := range g.GetOutEdges(caller + "::call") {
+		if out.Kind == graph.EdgeCalls && g.RemoveEdge(out.From, out.To, out.Kind) {
+			removedCalls++
+		}
+	}
+	require.Equal(t, 1, removedCalls, "old call removed")
 	for _, node := range result.Nodes {
 		g.AddNode(node)
 	}

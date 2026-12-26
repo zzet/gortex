@@ -40,18 +40,28 @@ type rustGlobUse struct {
 // across crates must be declared public. A bare super::* glob is never bound
 // here: rustParentGlobFunction, which runs first, owns that shape and has
 // already declined it, so its matches only count towards ambiguity.
-func (r *Resolver) rustGlobUsedFunction(e *graph.Edge, name string, candidates []*graph.Node, lookup rustUseLookup) *graph.Node {
+func (r *Resolver) rustGlobUsedFunction(e *graph.Edge, name string, candidates []*graph.Node, lookup rustUseLookup) (*graph.Node, bool) {
 	if e.Kind != graph.EdgeCalls || e.Meta["rust_bare_call"] != true || e.Meta["rust_macro"] != nil || graph.UnresolvedName(e.To) != name {
-		return nil
+		return nil, false
 	}
-	if lookup.explicit || len(lookup.globs) == 0 {
-		return nil
+	if lookup.explicit {
+		return nil, true // an explicit import in scope binds the name
+	}
+	if len(lookup.globs) == 0 {
+		return nil, false
 	}
 	caller := r.cachedGetNode(e.From)
 	if caller == nil {
-		return nil
+		return nil, false
 	}
 	globs := r.rustRewriteGlobAliases(e, caller, lookup.globs, lookup.seesFile)
+	applicable := false
+	for _, glob := range globs {
+		if glob.inline || lookup.seesFile {
+			applicable = true
+			break
+		}
+	}
 	var providers rustCargoProviders
 	_, in := rustFactoryModule(caller)
 	from := r.rustUsePlace(e.FilePath)
@@ -74,7 +84,7 @@ func (r *Resolver) rustGlobUsedFunction(e *graph.Edge, name string, candidates [
 				continue
 			}
 			if _, module := rustFactoryModule(n); n.FilePath == e.FilePath && module == in {
-				return nil // what the module of the caller declares comes first
+				return nil, false // what the module of the caller declares comes first
 			}
 			if n.Meta["rust_root_function"] != true && n.Meta["scope_mod"] == nil {
 				continue // a function inside another one can't be imported
@@ -88,24 +98,32 @@ func (r *Resolver) rustGlobUsedFunction(e *graph.Edge, name string, candidates [
 				if glob.inline != inline {
 					continue
 				}
+				path := glob.path
 				if !rustCrateKeyword(glob.path[0]) {
 					// A manifest in the graph decides which crate the
 					// head names: an undeclared dep, or one whose
-					// library lives elsewhere, matches nothing here.
+					// library lives elsewhere, matches nothing here. A
+					// renamed dependency is named by its library here,
+					// not by the alias the manifest gives it.
 					providerFile, scoped := providers.lookup(r.cachedGetNode, caller.RepoPrefix, e.FilePath, glob.path[0])
-					if scoped && (providerFile == "" || declared.crate != r.rustUsePlace(providerFile).crate) {
-						continue
+					if scoped {
+						if providerFile == "" || declared.crate != r.rustUsePlace(providerFile).crate {
+							continue
+						}
+						if lib := r.rustLibraryOf(n); lib != "" && lib != path[0] {
+							path = append([]string{lib}, path[1:]...)
+						}
 					}
 				}
-				if !r.rustPathReaches(glob.path, place, n, 4) {
+				if !r.rustPathReaches(path, place, n, 4) {
 					continue
 				}
-				if module, ok := r.rustModuleInCrate(glob.path, place, declared, n); ok && module == declared.module &&
+				if module, ok := r.rustModuleInCrate(path, place, declared, n); ok && module == declared.module &&
 					!r.rustGlobModuleChainVisible(declared, place) {
 					continue // the glob names the module directly, across a private declaration
 				}
 				matched = true
-				if !rustPureSuperGlob(glob.path) {
+				if !rustPureSuperGlob(path) {
 					viaSuper = false
 				}
 			}
@@ -113,18 +131,18 @@ func (r *Resolver) rustGlobUsedFunction(e *graph.Edge, name string, candidates [
 				continue
 			}
 			if target != nil && target.ID != n.ID {
-				return nil // brought in by globs naming different functions
+				return nil, true // brought in by globs naming different functions
 			}
 			target, superOnly = n, viaSuper
 		}
 		if target != nil {
 			if superOnly {
-				return nil
+				return nil, false
 			}
-			return target
+			return target, false
 		}
 	}
-	return nil
+	return nil, applicable
 }
 
 // rustRewriteGlobAliases expands a glob whose first segment is a name a use
@@ -175,7 +193,7 @@ func (r *Resolver) rustGlobAliasSource(e *graph.Edge, caller *graph.Node, head s
 			continue
 		}
 		nonRoot := use.Meta["rust_use_non_root"] == true
-		if nonRoot && (!inlineGlob || !r.rustLineInScope(caller, use.Line)) {
+		if nonRoot && (!inlineGlob || !r.rustUseInScope(caller, use)) {
 			continue
 		}
 		bind := func(slot *string, bad *bool, source string) {
