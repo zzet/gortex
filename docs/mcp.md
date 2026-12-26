@@ -1153,7 +1153,7 @@ Identical concurrent `detect_changes` calls on a repository's primary checkout s
 
 ## Proactive safety
 
-`verify_change` covers functions and methods only. A field, type or other symbol is reported in `errors` as unsupported.
+`verify_change` checks functions and methods. For a Rust struct or enum, pass the proposed declaration in `new_signature` to check the shape against indexed uses. Other unsupported symbols are reported in `errors`.
 
 | Tool | Description |
 |------|-------------|

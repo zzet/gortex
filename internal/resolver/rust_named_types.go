@@ -10,7 +10,7 @@ import (
 // rustNamedTypeInScope uses the declared module and explicit import or library
 // re-export paths. It never falls back to a repository-wide basename.
 func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *graph.Node, raw string) *graph.Node {
-	crate, module := rustTraitCrateAndModule(caller.FilePath)
+	crate, module := rustFactoryModule(caller)
 	if rustNamedTypeInBinary(crate, caller.FilePath) {
 		return nil
 	}
@@ -18,7 +18,8 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 	if integration {
 		crate, module = testRoot, ""
 	}
-	if aliases != nil {
+	// File-level aliases are not inherited by an inline module.
+	if aliases != nil && caller.Meta["scope_mod"] == nil {
 		head, tail, qualified := strings.Cut(raw, "::")
 		if binding, ok := aliases.local[rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath, name: head}]; ok {
 			if binding.ambiguous {
@@ -31,7 +32,7 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 			// Only explicit local qualifiers prove an import in a child module.
 			// A bare head can instead name an external crate. Keep the child
 			// module for self::; crate:: is normalised below.
-			if module != "" && !strings.HasPrefix(raw, "self::") && !strings.HasPrefix(raw, "crate::") {
+			if module != "" && !strings.HasPrefix(raw, "self::") && !strings.HasPrefix(raw, "crate::") && !strings.HasPrefix(raw, "super::") {
 				return nil
 			}
 		}
@@ -64,6 +65,17 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 		module = ""
 	}
 	raw = strings.TrimPrefix(raw, "self::")
+	for strings.HasPrefix(raw, "super::") {
+		if module == "" {
+			return nil
+		}
+		raw = strings.TrimPrefix(raw, "super::")
+		if i := strings.LastIndex(module, "::"); i >= 0 {
+			module = module[:i]
+		} else {
+			module = ""
+		}
+	}
 	if module != "" {
 		raw = module + "::" + raw
 	}
@@ -73,7 +85,7 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 		if n == nil || n.Kind != graph.KindType || n.Language != "rust" {
 			continue
 		}
-		nodeCrate, nodeModule := rustTraitCrateAndModule(n.FilePath)
+		nodeCrate, nodeModule := rustFactoryModule(n)
 		if nodeCrate != crate || rustNamedTypeInBinary(nodeCrate, n.FilePath) {
 			continue
 		}
