@@ -166,6 +166,9 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 			}
 			seen["dead_id:"+id] = true
 			appendRow(key, map[string]any{"kind": str(fields[1]), "id": id, "name": str(fields[3]), "file_path": str(fields[4]), "start_line": num(fields[5])})
+		case operation == "change.detect" && tag == "publication" && len(fields) == 3 && !seen[tag]:
+			body["publication_status"], body["publication_wait_ms"] = str(fields[1]), num(fields[2])
+			seen[tag] = true
 		case operation == "change.detect" && tag == "changed_file" && len(fields) == 2:
 			file := str(fields[1])
 			if file == "" || seen["changed_file:"+file] {
@@ -216,6 +219,14 @@ func decodeEditCompactConsumer(raw json.RawMessage, operation string) (map[strin
 		return nil, errors.New("compact rename status contradicts its edit census")
 	}
 	if operation == "change.detect" {
+		if status, exists := body["publication_status"]; exists && status != "fresh" {
+			if status != "pending" && status != "failed" && status != "superseded" {
+				return nil, errors.New("unknown compact detect publication status")
+			}
+			if body["complete"] != false || len(body["changed_symbols"].([]any)) != 0 || len(body["impact_seed_ids"].([]any)) != 0 {
+				return nil, errors.New("unpublished compact detect cannot certify symbols")
+			}
+		}
 		if status, exists := body["graph_status"]; exists {
 			if status != "ready" && status != "pending" && status != "failed" {
 				return nil, errors.New("unknown compact detect graph status")
