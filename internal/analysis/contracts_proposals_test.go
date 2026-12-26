@@ -163,3 +163,131 @@ impl<M> Replacer<M> {
 	require.Contains(t, r.Violations[0].Description, "lib.rs::Replacer<M>.replace")
 	require.Contains(t, r.Items[0].Evidence, "collides with lib.rs::Replacer<M>.replace")
 }
+
+func proposalsMultiFileGraph(t *testing.T, files map[string]string) *graph.Graph {
+	t.Helper()
+	g := graph.New()
+	for path, src := range files {
+		extracted, err := languages.NewRustExtractor().Extract(path, []byte(src))
+		require.NoError(t, err)
+		g.AddBatch(extracted.Nodes, extracted.Edges)
+	}
+	resolver.ResolveRustScopeCalls(g)
+	return g
+}
+
+// A stale or wrong-file id must not hide the real declaration: a same-named
+// function in another file makes the proposal unverified, naming it.
+func TestVerifyChanges_RustProposedWrongFileElsewhere(t *testing.T) {
+	g := proposalsMultiFileGraph(t, map[string]string{
+		"src/lib.rs": "struct Book { title: u8 }\n",
+		"src/net.rs": "pub fn fetch(id: u8) -> bool { true }\nfn caller() -> bool { fetch(1) }\n",
+	})
+	require.NotNil(t, g.GetNode("src/net.rs::fetch"))
+
+	r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{
+		{SymbolID: "src/lib.rs::fetch", NewSignature: "pub fn fetch(x: u8) -> bool"},
+	})
+	require.False(t, r.Clean, "%+v", r)
+	require.Len(t, r.Items, 1)
+	require.Equal(t, VerifyStatusUnverified, r.Items[0].Status)
+	require.Contains(t, r.Items[0].Errors[0], "src/net.rs::fetch")
+}
+
+// An inherent method already defined for the same type in another file is
+// a duplicate definition, not a clean new method.
+func TestVerifyChanges_RustProposedMethodElsewhere(t *testing.T) {
+	g := proposalsMultiFileGraph(t, map[string]string{
+		"src/lib.rs": "struct Book { title: u8 }\n",
+		"src/net.rs": "pub struct Book { x: u8 }\nimpl Book { fn describe(&self) -> u8 { 1 } }\n",
+	})
+	require.NotNil(t, g.GetNode("src/net.rs::Book.describe"))
+
+	r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{
+		{SymbolID: "src/lib.rs::Book.describe", NewSignature: "fn describe(&self) -> u8"},
+	})
+	require.False(t, r.Clean, "%+v", r)
+	require.Len(t, r.Items, 1)
+	require.Equal(t, VerifyStatusUnverified, r.Items[0].Status)
+	require.Contains(t, r.Items[0].Errors[0], "src/net.rs::Book.describe")
+}
+
+// A name the file already imports, or callers in the file already resolve
+// elsewhere (including through a glob import), would be shadowed or
+// silently rebound by a local definition.
+func TestVerifyChanges_RustProposedImportAndGlobShadow(t *testing.T) {
+	for name, lib := range map[string]string{
+		"explicit import": "use crate::net::fetch;\nfn caller() -> bool { fetch(1) }\n",
+		"glob import":     "use crate::net::*;\nfn caller() -> bool { fetch(1) }\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := proposalsMultiFileGraph(t, map[string]string{
+				"src/lib.rs": lib,
+				"src/net.rs": "pub fn fetch(id: u8) -> bool { true }\n",
+			})
+			r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{
+				{SymbolID: "src/lib.rs::fetch", NewSignature: "pub fn fetch(x: u8) -> bool"},
+			})
+			require.False(t, r.Clean, "%+v", r)
+			require.Len(t, r.Items, 1)
+			require.Equal(t, VerifyStatusUnverified, r.Items[0].Status)
+			require.Contains(t, r.Items[0].Errors[0], "fetch")
+		})
+	}
+}
+
+// An inherent method shadowing a trait method the owner already offers
+// would silently rebind existing callers, so it is unverified, naming the
+// trait method.
+func TestVerifyChanges_RustProposedTraitMethodShadow(t *testing.T) {
+	g := proposalsMultiFileGraph(t, map[string]string{
+		"src/lib.rs": `
+trait Named { fn name(&self) -> u8 { 1 } }
+struct Book { title: u8 }
+impl Named for Book {}
+fn caller(b: Book) -> u8 { b.name() }
+`,
+	})
+	require.NotNil(t, g.GetNode("src/lib.rs::Book"))
+	require.NotNil(t, g.GetNode("src/lib.rs::Named"))
+
+	r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{
+		{SymbolID: "src/lib.rs::Book.name", NewSignature: "fn name(&self, loud: bool) -> u8"},
+	})
+	require.False(t, r.Clean, "%+v", r)
+	require.Len(t, r.Items, 1)
+	require.Equal(t, VerifyStatusUnverified, r.Items[0].Status)
+	require.Contains(t, r.Items[0].Errors[0], "Named.name")
+}
+
+// Two different signatures for the same new declaration in one batch
+// contradict each other; the later one is unverified.
+func TestVerifyChanges_RustProposedContradictoryBatch(t *testing.T) {
+	g := proposalsGraph(t)
+	r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{
+		{SymbolID: "lib.rs::fetch", NewSignature: "pub fn fetch(id: u8) -> bool"},
+		{SymbolID: "lib.rs::fetch", NewSignature: "pub fn fetch(id: u8, extra: u8) -> bool"},
+	})
+	require.False(t, r.Clean, "%+v", r)
+	require.Len(t, r.Items, 2)
+	require.Equal(t, VerifyStatusChecked, r.Items[0].Status)
+	require.Equal(t, VerifyStatusUnverified, r.Items[1].Status)
+	require.Contains(t, r.Items[1].Errors[0], "also proposes a different signature")
+}
+
+// JSON follows the compact rule: a single indexed change carries no
+// items, while a single proposal still does.
+func TestVerifyChanges_SingleItemGating(t *testing.T) {
+	g := proposalsGraph(t)
+	r := VerifyChanges(g, query.NewEngine(g), []SignatureChange{
+		{SymbolID: "lib.rs::Book.decide", NewSignature: "fn decide(&self, n: u8, extra: u8) -> bool"},
+	})
+	require.Empty(t, r.Items)
+	require.Len(t, r.Violations, 1)
+
+	r = VerifyChanges(g, query.NewEngine(g), []SignatureChange{
+		{SymbolID: "lib.rs::fetch", NewSignature: "pub fn fetch(id: u8) -> bool"},
+	})
+	require.Len(t, r.Items, 1)
+	require.Equal(t, VerifyStatusChecked, r.Items[0].Status)
+}

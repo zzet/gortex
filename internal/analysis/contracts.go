@@ -151,8 +151,9 @@ const MaxVerifiedCallers = 500
 func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChange) *VerifyResult {
 	result := &VerifyResult{Items: make([]VerifyItemResult, 0, len(changes))}
 	cache := rustImportCache{}
-	proposalFiles := make(map[string][]*graph.Node)
+	proposalCacheShared := newProposalCache()
 	proposalRepos := make(map[string]bool)
+	proposedSigs := make(map[string]string)
 	bases := make([]verifyItemBase, 0, len(changes))
 
 	for _, change := range changes {
@@ -162,7 +163,17 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		if node == nil {
 			// Report error for missing symbol, continue checking others
 			item := result.currentItem()
-			outcome := verifyRustProposal(g, change, proposalFiles)
+			outcome := verifyRustProposal(g, change, proposalCacheShared)
+			if !outcome.legacyNotFound {
+				normalized := strings.Join(strings.Fields(change.NewSignature), " ")
+				if prev, seen := proposedSigs[change.SymbolID]; seen && prev != normalized {
+					outcome = unverifiedProposal(
+						fmt.Sprintf("%s: this batch also proposes a different signature for the same new declaration; nothing was checked", change.SymbolID),
+						"contradictory proposals")
+				} else if !seen {
+					proposedSigs[change.SymbolID] = normalized
+				}
+			}
 			item.Status = outcome.status
 			item.Evidence = outcome.evidence
 			if outcome.legacyNotFound {
@@ -341,6 +352,11 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 				item.Status = VerifyStatusChecked
 			}
 		}
+	}
+
+	// JSON carries per-item rows under the same rule as compact output.
+	if !verifyItemsVisible(result.Items) {
+		result.Items = nil
 	}
 
 	// Deduplicate violations by (SymbolID, Kind, Description)

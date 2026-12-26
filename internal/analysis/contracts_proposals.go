@@ -2,12 +2,15 @@ package analysis
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/rustparams"
 	"github.com/zzet/gortex/internal/parser/tsitter/rust"
+	"github.com/zzet/gortex/internal/query"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // Per-item verification statuses recorded in VerifyResult.Items. Checked
@@ -73,15 +76,76 @@ func unverifiedProposal(message, evidence string) proposalOutcome {
 	return proposalOutcome{status: VerifyStatusUnverified, errors: []string{message}, evidence: evidence}
 }
 
-// fileNodesCache returns the indexed nodes of file, reading the graph once
-// per distinct file in a batch.
-func fileNodesCache(g graph.Reader, cache map[string][]*graph.Node, file string) []*graph.Node {
-	nodes, ok := cache[file]
+// proposalCache shares the graph reads a batch of proposals needs: each
+// file's nodes, each proposed name's exact-name index hits, and each
+// file's root imports are read once.
+type proposalCache struct {
+	files   map[string][]*graph.Node
+	names   map[string][]*graph.Node
+	imports map[string]proposalImports
+}
+
+type proposalImports struct {
+	paths map[string]string
+	glob  bool
+}
+
+func newProposalCache() *proposalCache {
+	return &proposalCache{
+		files:   make(map[string][]*graph.Node),
+		names:   make(map[string][]*graph.Node),
+		imports: make(map[string]proposalImports),
+	}
+}
+
+func (c *proposalCache) fileNodes(g graph.Reader, file string) []*graph.Node {
+	nodes, ok := c.files[file]
 	if !ok {
 		nodes = g.GetFileNodes(file)
-		cache[file] = nodes
+		c.files[file] = nodes
 	}
 	return nodes
+}
+
+func (c *proposalCache) nodesNamed(g graph.Reader, name string) []*graph.Node {
+	nodes, ok := c.names[name]
+	if !ok {
+		nodes = g.FindNodesByName(name)
+		c.names[name] = nodes
+	}
+	return nodes
+}
+
+func (c *proposalCache) fileImports(g graph.Reader, file string) proposalImports {
+	imp, ok := c.imports[file]
+	if !ok {
+		imp.paths = resolver.RustRootUsePaths(g, file)
+		for _, e := range g.GetOutEdges(file) {
+			if e.Kind != graph.EdgeImports {
+				continue
+			}
+			if raw, _ := e.Meta["rust_source_use_path"].(string); strings.Contains(raw, "*") {
+				imp.glob = true
+				break
+			}
+		}
+		c.imports[file] = imp
+	}
+	return imp
+}
+
+// verifyItemsVisible mirrors the compact producer's rule: per-item rows
+// ride along in JSON exactly when they ride along in compact output.
+func verifyItemsVisible(items []VerifyItemResult) bool {
+	if len(items) > 1 {
+		return true
+	}
+	for _, item := range items {
+		if item.Evidence != "" || item.Status == VerifyStatusUnverified || item.Status == VerifyStatusNotFound {
+			return true
+		}
+	}
+	return false
 }
 
 // verifyRustProposal checks a change whose symbol_id names no indexed node
@@ -94,7 +158,7 @@ func fileNodesCache(g graph.Reader, cache map[string][]*graph.Node, file string)
 // as unchecked rather than guessed from a similar name elsewhere. A
 // change that does not validate as a Rust proposal at all keeps the
 // legacy not-found outcome.
-func verifyRustProposal(g graph.Reader, change SignatureChange, fileCache map[string][]*graph.Node) proposalOutcome {
+func verifyRustProposal(g graph.Reader, change SignatureChange, cache *proposalCache) proposalOutcome {
 	id := change.SymbolID
 	notFound := proposalOutcome{
 		status:         VerifyStatusNotFound,
@@ -125,7 +189,7 @@ func verifyRustProposal(g graph.Reader, change SignatureChange, fileCache map[st
 			"malformed id")
 	}
 
-	nodes := fileNodesCache(g, fileCache, file)
+	nodes := cache.fileNodes(g, file)
 	rustFile := false
 	repoPrefix := ""
 	for _, n := range nodes {
@@ -201,6 +265,40 @@ func verifyRustProposal(g graph.Reader, change SignatureChange, fileCache map[st
 		}
 	}
 
+	// Evidence beyond the file's own declarations: an imported or
+	// glob-imported name would be shadowed or silently rebound, an
+	// inherent method would shadow a trait method the owner already
+	// offers, and a same-named declaration elsewhere may mean the
+	// caller named the wrong file. None of these can be certified
+	// clean from the signature alone, so they stay unverified and
+	// name the indexed candidates found.
+	if !hasOwner {
+		imp := cache.fileImports(g, file)
+		if path, imported := imp.paths[name]; imported {
+			return unverifiedProposal(
+				fmt.Sprintf("%s: proposed Rust function %s shadows import %s in %s; nothing was checked", id, name, path, file),
+				"imported name")
+		}
+		if targets, callers, unresolved := localNameCallers(g, nodes, file, name); len(targets) > 0 {
+			return unverifiedProposal(
+				fmt.Sprintf("%s: callers in %s already resolve %s to %s; a local definition would rebind them (callers: %s); nothing was checked", id, file, name, candidateList(targets), candidateList(callers)),
+				"callers rebind")
+		} else if imp.glob && len(unresolved) > 0 {
+			return unverifiedProposal(
+				fmt.Sprintf("%s: %s is called in %s and may be glob-imported there; a local definition could rebind those callers (callers: %s); nothing was checked", id, name, file, candidateList(unresolved)),
+				"glob callers may rebind")
+		}
+	} else if shadowed := traitMethodShadow(g, cache, ownerNode, name); len(shadowed) > 0 {
+		return unverifiedProposal(
+			fmt.Sprintf("%s: proposed inherent method %s.%s shadows trait method %s; existing callers may rebind; nothing was checked", id, bareOwner(owner), name, candidateList(shadowed)),
+			"trait method shadow")
+	}
+	if elsewhere := elsewhereCandidates(g, cache, file, owner, name, hasOwner); len(elsewhere) > 0 {
+		return unverifiedProposal(
+			fmt.Sprintf("%s: same-named %s outside %s: %s; the file may be wrong; nothing was checked", id, proposalKindWord(hasOwner), file, candidateList(elsewhere)),
+			"same-name declaration elsewhere")
+	}
+
 	kind := "function " + name
 	if hasOwner {
 		kind = "method " + owner + "." + name
@@ -214,6 +312,116 @@ func verifyRustProposal(g graph.Reader, change SignatureChange, fileCache map[st
 		repoPrefix:        repoPrefix,
 		callersLowerBound: true,
 	}
+}
+
+func proposalKindWord(hasOwner bool) string {
+	if hasOwner {
+		return "method"
+	}
+	return "function"
+}
+
+// candidateList renders a bounded, sorted, deduplicated candidate list
+// for diagnostics.
+func candidateList(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	if len(sorted) > 3 {
+		sorted = append(sorted[:3], fmt.Sprintf("+%d more", len(sorted)-3))
+	}
+	return strings.Join(sorted, ", ")
+}
+
+// localNameCallers finds callers declared in file that already invoke the
+// proposed name: targets resolved outside the file, and unresolved
+// targets (which a glob import in the file may currently supply).
+func localNameCallers(g graph.Reader, fileNodes []*graph.Node, file, name string) (targets, callers, unresolved []string) {
+	for _, n := range fileNodes {
+		for _, e := range g.GetOutEdges(n.ID) {
+			if e.Kind != graph.EdgeCalls || query.IsSpeculativeUsageEdge(e) || query.IsSuppressibleUsageNameMatch(e) {
+				continue
+			}
+			if graph.IsUnresolvedTarget(e.To) {
+				if graph.UnresolvedName(e.To) == name {
+					unresolved = append(unresolved, n.ID)
+				}
+				continue
+			}
+			if target := g.GetNode(e.To); target != nil && target.Name == name && target.Language == "rust" && target.FilePath != file {
+				targets = append(targets, target.ID)
+				callers = append(callers, n.ID)
+			}
+		}
+	}
+	return targets, callers, unresolved
+}
+
+// traitMethodShadow returns the trait methods named name on traits the
+// owner type implements. An inherent method of the same name takes
+// precedence over them, silently rebinding existing callers.
+func traitMethodShadow(g graph.Reader, cache *proposalCache, ownerNode *graph.Node, name string) []string {
+	var ids []string
+	for _, e := range g.GetOutEdges(ownerNode.ID) {
+		if e.Kind != graph.EdgeImplements {
+			continue
+		}
+		trait := g.GetNode(e.To)
+		if trait == nil || trait.Language != "rust" {
+			continue
+		}
+		before := len(ids)
+		for _, member := range g.GetInEdges(trait.ID) {
+			if member.Kind != graph.EdgeMemberOf {
+				continue
+			}
+			if m := g.GetNode(member.From); m != nil && m.Name == name && (m.Kind == graph.KindMethod || m.Kind == graph.KindFunction) {
+				ids = append(ids, m.ID)
+			}
+		}
+		if len(ids) == before {
+			// Some indexes carry trait methods without a member edge;
+			// the exact-name index under the trait's own id is the
+			// same scoped lookup.
+			for _, cand := range cache.nodesNamed(g, name) {
+				if cand.Language != "rust" {
+					continue
+				}
+				if candOwner, has := nodeOwnerSegment(cand); has && candOwner == trait.Name {
+					ids = append(ids, cand.ID)
+				}
+			}
+		}
+	}
+	return ids
+}
+
+// elsewhereCandidates returns same-named indexed callables outside the
+// proposed file: free functions for a function proposal, and methods
+// under the same owner base for a method proposal.
+func elsewhereCandidates(g graph.Reader, cache *proposalCache, file, owner, name string, hasOwner bool) []string {
+	var ids []string
+	for _, cand := range cache.nodesNamed(g, name) {
+		if cand.FilePath == file || cand.Language != "rust" {
+			continue
+		}
+		if !hasOwner {
+			if cand.Kind == graph.KindFunction {
+				ids = append(ids, cand.ID)
+			}
+			continue
+		}
+		if cand.Kind != graph.KindMethod {
+			continue
+		}
+		if candOwner, has := nodeOwnerSegment(cand); has && bareOwner(candOwner) == bareOwner(owner) {
+			ids = append(ids, cand.ID)
+		}
+	}
+	return ids
 }
 
 // validateProposalOwner resolves a proposed method's owner segment to an

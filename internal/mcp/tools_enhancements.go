@@ -48,7 +48,7 @@ func (s *Server) registerEnhancementTools() {
 		mcp.NewTool("verify_change",
 			mcp.WithDescription("Checks parameters against direct callers and implementors. Flags Go pointer/value receiver changes. Reports return usage, not type compatibility."),
 			mcp.WithString("changes", mcp.Required(), mcp.Description("JSON array of {symbol_id, new_signature} objects")),
-			mcp.WithBoolean("compact", mcp.Description("One-line-per-violation text output; batches with several changes, or a proposed new Rust declaration, add one item record per change with its status and counts")),
+			mcp.WithBoolean("compact", mcp.Description("One-line-per-violation text output; batches and new Rust declarations add per-item lines")),
 		),
 		s.handleVerifyChange,
 	)
