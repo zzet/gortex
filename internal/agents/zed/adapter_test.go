@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -440,58 +441,103 @@ func TestZedLeavesUnexpectedContextServers(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	before := `{"context_servers":["existing"]}`
-	if err := os.WriteFile(p, []byte(before), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := New().Apply(env, agents.ApplyOpts{}); err == nil {
-		t.Fatal("expected error for non-object context_servers")
-	}
-	if after, _ := os.ReadFile(p); string(after) != before {
-		t.Fatalf("file changed: %s", after)
+	for _, before := range []string{
+		`{"context_servers":["existing"]}`,
+		"{\n  // mine\n  \"context_servers\": \"existing\",\n}\n",
+	} {
+		for _, force := range []bool{false, true} {
+			if err := os.WriteFile(p, []byte(before), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := New().Apply(env, agents.ApplyOpts{Force: force}); err == nil {
+				t.Errorf("expected error for non-object context_servers in %s", before)
+			}
+			if after, _ := os.ReadFile(p); string(after) != before {
+				t.Errorf("file changed: %s", after)
+			}
+		}
 	}
 }
 
 // TestZedKeepsCommentedSettings: Zed's own first settings.json starts with
-// comments. Setup keeps them, so it needs no backup, and a later run changes
-// nothing.
+// comments. Setup only inserts its entry and keeps every other byte, so it
+// needs no backup, and a later run changes nothing.
 func TestZedKeepsCommentedSettings(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", "")
-	env, _ := agentstest.NewEnv(t)
-	path := userSettingsPath(env.Home)
-	if path == "" {
-		t.Skip("unsupported OS for zed test")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	head := "// my settings\n{\n  \"theme\": \"dark\", /* at night */\n  \"context_servers\": {\n    // mine\n    \"mine\": {\"command\": \"my-server\"},"
-	tail := "\n  }, // servers\n}\n"
-	if err := os.WriteFile(path, []byte(head+tail), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	merged := ""
-	for _, opts := range []agents.ApplyOpts{{}, {}, {Force: true}} {
-		if _, err := New().Apply(env, opts); err != nil {
-			t.Fatalf("apply: %v", err)
-		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if merged == "" {
-			merged = string(raw)
-			if !strings.HasPrefix(merged, head) || !strings.HasSuffix(merged, tail) || !strings.Contains(merged, `"gortex"`) {
-				t.Fatalf("want only the gortex entry added, got:\n%s", merged)
+	const mine = "\"mine\": {\"command\": \"my-server\", \"args\": [\"a, // b\"]}"
+	for name, original := range map[string]string{
+		"around the servers":            "// my settings\n{\n  \"theme\": \"dark\", /* at night */\n  \"context_servers\": {\n    " + mine + ",\n  }, // servers\n}\n",
+		"in front of a server":          "{\n  \"context_servers\": {\n    // mine\n    " + mine + "\n  }\n}\n",
+		"behind the last server":        "{\n  \"context_servers\": {\n    " + mine + " // mine\n    // end\n  }\n}\n",
+		"behind the last server, comma": "{\n  \"context_servers\": {\n    " + mine + ", // mine\n    /* end */\n  },\n}\n",
+		"in front of the comma":         "{\n  \"context_servers\": {\n    " + mine + " /* mine */,\n  }\n}\n",
+		"no server yet":                 "{\n  \"theme\": \"dark\",\n  \"context_servers\": {\n    // none yet\n  }\n}\n",
+		"no servers":                    "{\n  \"theme\": \"dark\" // at night\n  // end\n}\n",
+		"no servers, comma":             "{\n  \"theme\": \"dark\", // at night\n  // end\n}\n// after\n",
+		"on one line":                   "{\"theme\": \"dark\", \"context_servers\": {" + mine + " /* end */}}",
+		"only comments":                 "// my settings\n{\n  // none yet\n}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			env, _ := agentstest.NewEnv(t)
+			path := userSettingsPath(env.Home)
+			if path == "" {
+				t.Skip("unsupported OS for zed test")
 			}
-		} else if string(raw) != merged {
-			t.Errorf("a later run (force %v) must change nothing, got:\n%s", opts.Force, raw)
-		}
-	}
-	if backups, _ := filepath.Glob(path + ".bak*"); len(backups) != 0 {
-		t.Errorf("nothing is lost, so no backup is needed: %v", backups)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(original), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			settings := func(raw string) map[string]any {
+				t.Helper()
+				var root map[string]any
+				if err := json.Unmarshal(agents.StripJSONComments([]byte(raw)), &root); err != nil {
+					t.Fatalf("not valid: %v\n%s", err, raw)
+				}
+				if root["context_servers"] == nil {
+					root["context_servers"] = map[string]any{}
+				}
+				return root
+			}
+			want := settings(original)
+			want["context_servers"].(map[string]any)["gortex"] = map[string]any{
+				"source": "custom", "command": "gortex", "args": []any{"mcp"},
+			}
+			merged := ""
+			for _, opts := range []agents.ApplyOpts{{}, {}, {Force: true}} {
+				if _, err := New().Apply(env, opts); err != nil {
+					t.Fatalf("apply: %v", err)
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if merged == "" {
+					merged = string(raw)
+				} else if string(raw) != merged {
+					t.Errorf("a later run (force %v) must change nothing, got:\n%s", opts.Force, raw)
+				}
+			}
+			if got := settings(merged); !reflect.DeepEqual(got, want) {
+				t.Errorf("settings are %v, want %v", got, want)
+			}
+			// Without one inserted piece, the file is the original.
+			same := 0
+			for same < len(original) && merged[same] == original[same] {
+				same++
+			}
+			if !strings.HasSuffix(merged, original[same:]) || len(merged) <= len(original) {
+				t.Errorf("a byte of the original is gone:\n%s", merged)
+			}
+			if backups, _ := filepath.Glob(path + ".bak*"); len(backups) != 0 {
+				t.Errorf("nothing is lost, so no backup is needed: %v", backups)
+			}
+		})
 	}
 
-	env, _ = agentstest.NewEnv(t)
-	agentstest.AssertBrokenConfigBackedUp(t, New(), env, userSettingsPath(env.Home))
+	env, _ := agentstest.NewEnv(t)
+	if path := userSettingsPath(env.Home); path != "" {
+		agentstest.AssertBrokenConfigBackedUp(t, New(), env, path)
+	}
 }
