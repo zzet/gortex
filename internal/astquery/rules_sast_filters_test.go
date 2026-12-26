@@ -39,6 +39,7 @@ func TestSASTRulesSkipSafeForms(t *testing.T) {
 			`yaml.load(d, Loader=yaml.UnsafeLoader)`,
 			`yaml.load(d, yaml.FullLoader)`,
 			`yaml.load(d, Loader=loader)`,
+			`yaml.load(d, Loader=mine.SafeLoader)`,
 			`yaml.load(SafeLoader)`,
 		}},
 		{"js-target-blank-no-noopener", "javascript", "a.jsx", []string{
@@ -62,22 +63,33 @@ func TestSASTRulesSkipSafeForms(t *testing.T) {
 			`Open3.capture3({ 'A' => '1' }, 'ls', dir, chdir: '/')`,
 			`Open3.popen3(*cmd) { |i, o, e, t| o.read }`,
 			`Open3.popen3(['ls', 'ls'])`,
+			`Open3.popen3(environment, ['ls', 'ls'])`,
+			`Open3.capture3(environment, 'ls', dir)`,
+			`Open3.capture3("#{bin}/ls", dir)`,
 		}, []string{
 			`Open3.capture3("ls #{dir}")`,
 			`Open3.capture3("ls #{dir}", stdin_data: "x")`,
 			`Open3.capture3({ 'A' => '1' }, "ls #{dir}")`,
 			`Open3.capture3(env, "ls #{dir}")`,
+			`Open3.capture3(environment, "ls #{dir}")`,
+			`Open3.capture3(opts[:env], "ls #{dir}")`,
+			`Open3.capture3(cmd, dir)`,
 			`Open3.popen3(cmd) { |i, o, e, t| o.read }`,
 		}},
 		{"java-trust-all-certs", "java", "T.java", []string{
 			java(` if (chain.length == 0) { throw new CertificateException("empty"); } `),
 			java(` delegate.checkServerTrusted(chain, a); `),
 			java(` chain[0].checkValidity(); `),
+			java(` chain[0].verify(caKey); `),
+			java(` validateCertChain(chain); `),
 		}, []string{
 			java(``),
 			java(` return; `),
 			java(` /* throw */ `),
 			java(` log.info("trusted"); `),
+			java(` Preconditions.checkNotNull(chain); `),
+			java(` checkArgument(chain.length > 0); `),
+			java(` trustAllCerts(chain); `),
 		}},
 	}
 	for _, tt := range tests {

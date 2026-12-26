@@ -27,8 +27,8 @@ func phpCurlVerifyNotOn(qr parser.QueryResult, _ []byte) bool {
 	return v != "true" && v != "1"
 }
 
-// pySafeYAMLLoader matches the loaders that build only plain values.
-var pySafeYAMLLoader = regexp.MustCompile(`^(?:\w+\.)*C?(?:Safe|Base)Loader$`)
+// pySafeYAMLLoader matches PyYAML's loaders that build only plain values.
+var pySafeYAMLLoader = regexp.MustCompile(`^(?:yaml\.)?C?(?:Safe|Base)Loader$`)
 
 // pyYAMLLoaderNotSafe keeps a yaml.load match unless its loader, passed as
 // Loader= or as the second argument, is a safe one.
@@ -77,37 +77,42 @@ func jsElementAllowsOpener(qr parser.QueryResult, src []byte) bool {
 	return true
 }
 
-var rubyEnvName = regexp.MustCompile(`(?i)(?:^|_)env$`)
-
 // rubyOpen3UsesShell keeps an Open3 match unless the program and its arguments
 // are passed separately, which starts the program without a shell. A leading
-// environment and trailing options are not arguments of the program.
-func rubyOpen3UsesShell(qr parser.QueryResult, src []byte) bool {
+// environment and trailing options are not arguments of the program. The first
+// of two words can be an environment unless it is a string.
+func rubyOpen3UsesShell(qr parser.QueryResult, _ []byte) bool {
 	args := matchField(qr, "arguments")
 	if args == nil {
 		return true
 	}
-	words := 0
+	words, isFirstString := 0, false
 	for arg := range args.NamedChildren() {
 		switch arg.Type() {
-		case "splat_argument", "array": // *argv, or [program, argv0]
+		case "splat_argument": // *argv
 			return false
+		case "array": // [program, argv0], in the place of the program
+			if words == 0 || words == 1 && !isFirstString {
+				return false
+			}
 		case "comment", "hash", "pair", "hash_splat_argument", "block_argument":
 			continue
-		case "identifier", "constant":
-			if words == 0 && rubyEnvName.MatchString(arg.Content(src)) {
-				continue
+		case "string":
+			if words == 0 {
+				isFirstString = true
 			}
 		}
 		words++
 	}
-	return words < 2
+	return words < 2 || words == 2 && !isFirstString
 }
 
-var javaCheckCall = regexp.MustCompile(`(?i)^(?:check|verify|validate)`)
+// javaCertCheck matches the calls that check a certificate, by name. A call
+// that checks something else, such as checkNotNull(chain), does not count.
+var javaCertCheck = regexp.MustCompile(`^(?:checkValidity|verify|(?:check|verify|validate)\w*(?:Trust|Cert|Chain)\w*)$`)
 
 // javaTrustsAnyCert keeps a checkServerTrusted match unless its body can
-// reject the chain: it throws, or calls something that checks.
+// reject the chain: it throws, or calls something that checks a certificate.
 func javaTrustsAnyCert(qr parser.QueryResult, src []byte) bool {
 	body := qr.Captures["body"]
 	return body == nil || body.Node == nil || !javaCanReject(body.Node, src)
@@ -118,7 +123,7 @@ func javaCanReject(n *sitter.Node, src []byte) bool {
 	case "throw_statement":
 		return true
 	case "method_invocation":
-		if name := n.ChildByFieldName("name"); name != nil && javaCheckCall.MatchString(name.Content(src)) {
+		if name := n.ChildByFieldName("name"); name != nil && javaCertCheck.MatchString(name.Content(src)) {
 			return true
 		}
 	}
