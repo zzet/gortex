@@ -941,7 +941,10 @@ usages, impact, or rename plans. Before a rename, deletion, or signature change,
 send `require_fresh:true`, `freshness_scope:"relations"`, and an absolute
 RFC3339 `wait_deadline`, and confirm that `graph_freshness` is `"fresh"` and
 `complete` is not `false`. An answer with `complete:false` never reports
-`fresh:true`; `fresh_reason` names the cause (for example `graph_pending`).
+`fresh:true`; `fresh_reason` names the cause (`graph_<state>` such as
+`graph_pending` or `graph_failed` when a non-fresh `graph_freshness` state is
+present, or `incomplete_answer` when `complete:false` has no more specific
+graph state).
 `freshness_scope` accepts `file`, `relations`, and `derived` as request metadata;
 it is intentionally absent from tool schemas. Text and declaration capability
 scopes do not select a publication tier.

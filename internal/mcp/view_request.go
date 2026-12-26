@@ -2784,6 +2784,18 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 	s.markBaseCorpusChange(view)
 	fields := viewRiderFields(view)
 	res = mergeFreshnessResultMeta(res, fields)
+	if res != nil && res.Meta != nil {
+		if combined, ok := res.Meta.AdditionalFields["freshness"].(map[string]any); ok {
+			if fresh, ok := combined["fresh"].(bool); ok && !fresh {
+				if cur, ok := fields["fresh"].(bool); ok && cur {
+					fields["fresh"] = false
+					if reason, _ := combined["fresh_reason"].(string); reason != "" {
+						fields["fresh_reason"] = reason
+					}
+				}
+			}
+		}
+	}
 	text, ok := singleTextContent(res)
 	if !ok || text == "" {
 		return res
@@ -2807,6 +2819,14 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 		}
 		for name, value := range fields {
 			rider[name] = value
+		}
+		reconcileFreshnessConsistency(rider)
+		if fresh, ok := rider["fresh"].(bool); ok && !fresh {
+			sync := map[string]any{"fresh": false}
+			if reason, _ := rider["fresh_reason"].(string); reason != "" {
+				sync["fresh_reason"] = reason
+			}
+			res = mergeFreshnessResultMeta(res, sync)
 		}
 		asObj["freshness"] = rider
 		body, err := json.Marshal(asObj)

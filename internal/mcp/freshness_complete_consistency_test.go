@@ -2,13 +2,17 @@ package mcp
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/indexer"
 )
 
-func TestReconcileFreshnessConsistency_NeverClaimsFreshWhenIncomplete(t *testing.T) {
+func TestAnIncompleteAnswerIsNeverFresh(t *testing.T) {
 	t.Run("pending relations applied before route fresh rider", func(t *testing.T) {
 		res := mcp.NewToolResultText(`{"total_edges":2,"edges":[{"from":"repo/app/a0/ts/caller.ts::directCall","to":"repo/app/a0/ts/target.ts::run"}]}`)
 
@@ -96,5 +100,58 @@ func TestReconcileFreshnessConsistency_NeverClaimsFreshWhenIncomplete(t *testing
 		require.Equal(t, false, freshness["complete"])
 		require.Equal(t, false, freshness["fresh"])
 		require.Equal(t, "graph_pending", freshness["fresh_reason"])
+	})
+
+	t.Run("real get_callers handler with pending import-alias edit never reports fresh true", func(t *testing.T) {
+		s, root := newRelationFixture(t)
+		callerPath := writeUnindexed(t, root, "caller.go", "package p\n\nimport alias \"example.com/p\"\n\nfunc Caller() {\n\tTarget()\n}\n\nfunc AliasCaller() {\n\talias.Target()\n}\n")
+		s.SetWatcher(&watchedTierFixture{paths: map[string]indexer.MutationTierState{
+			filepath.Clean(callerPath): {Generation: 1, AckAt: time.Now(), FileGraphAt: time.Now()},
+		}})
+
+		t.Run("scope_file returns incomplete answer with fresh false", func(t *testing.T) {
+			req := mcp.CallToolRequest{}
+			req.Params.Name = "get_callers"
+			req.Params.Arguments = map[string]any{
+				"id":              targetID(t, s),
+				"require_fresh":   true,
+				"freshness_scope": "file",
+				"wait_deadline":   time.Now().Add(40 * time.Millisecond).Format(time.RFC3339Nano),
+				"format":          "json",
+			}
+			res, err := s.wrapToolHandler(s.handleGetCallers)(t.Context(), req)
+			require.NoError(t, err)
+			require.False(t, res.IsError, resultText(res))
+
+			payload := resultJSON(t, res)
+			freshness, ok := payload["freshness"].(map[string]any)
+			require.True(t, ok, resultText(res))
+			require.Equal(t, false, freshness["complete"])
+			require.Equal(t, false, freshness["fresh"])
+			require.Equal(t, "graph_pending", freshness["fresh_reason"])
+			require.Equal(t, "pending", freshness["graph_freshness"])
+			require.NotContains(t, resultText(res), "AliasCaller")
+		})
+
+		t.Run("scope_relations refuses rather than claiming fresh true", func(t *testing.T) {
+			req := mcp.CallToolRequest{}
+			req.Params.Name = "get_callers"
+			req.Params.Arguments = map[string]any{
+				"id":              targetID(t, s),
+				"require_fresh":   true,
+				"freshness_scope": "relations",
+				"wait_deadline":   time.Now().Add(40 * time.Millisecond).Format(time.RFC3339Nano),
+				"format":          "json",
+			}
+			res, err := s.wrapToolHandler(s.handleGetCallers)(t.Context(), req)
+			require.NoError(t, err)
+			require.True(t, res.IsError, resultText(res))
+			require.Contains(t, resultText(res), "pending")
+			if res.Meta != nil {
+				if freshness, ok := res.Meta.AdditionalFields["freshness"].(map[string]any); ok {
+					require.NotEqual(t, true, freshness["fresh"])
+				}
+			}
+		})
 	})
 }

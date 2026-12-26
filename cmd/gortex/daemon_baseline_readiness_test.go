@@ -80,7 +80,7 @@ func daemonBaselineRelatedPartial(body, tier map[string]any) bool {
 }
 
 func daemonBaselineReply(state string) map[string]any {
-	tier := map[string]any{"graph_freshness": state, "freshness_scope": "relations", "fresh": true}
+	tier := map[string]any{"graph_freshness": state, "freshness_scope": "relations", "fresh": state == "fresh"}
 	if state == "pending" {
 		tier["complete"] = false
 		tier["pending_file_count"] = float64(1)
