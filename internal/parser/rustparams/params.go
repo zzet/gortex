@@ -61,7 +61,7 @@ func (l *inputLifetimes) bind(fn *sitter.Node, src []byte) {
 		return
 	}
 	for p := range params.NamedChildren() {
-		if p.Type() == "lifetime" || p.Type() == "lifetime_parameter" && p.ChildByFieldName("bounds") == nil {
+		if p.Type() == "lifetime" || (p.Type() == "lifetime_parameter" && p.ChildByFieldName("bounds") == nil) {
 			if l.first == nil {
 				l.first = make(map[string]int)
 			}
@@ -379,10 +379,10 @@ func (lifetimes *inputLifetimes) writeTokens(b *strings.Builder, n *sitter.Node,
 			case "reference_type":
 				lifetimes.record(name)
 				return
-			case "type_arguments":
+			case "type_arguments", "bounded_type", "trait_bounds":
 				lifetimes.slot++
 				lifetimes.record(name)
-				b.WriteString("\x00'_") // preserve the generic argument slot
+				b.WriteString("\x00'_") // preserve the argument or bound slot
 				return
 			}
 		}

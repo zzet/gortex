@@ -919,6 +919,10 @@ func TestVerifyChanges_RustBorrowLifetimes(t *testing.T) {
 		{"placeholder", "fn f(x: &mut Files)", "fn f(x: &'_ mut Files)", ""},
 		{"nested import", "fn f(x: Option<&mut Files>)", "fn f<'a>(x: Option<&'a /*borrow*/ mut model::Files>)", ""},
 		{"renamed shared", "fn f<'a>(x: &'a Files, y: View<'a, u8>)", "fn f<'b>(x: &'b Files, y: View<'b, u8>)", ""},
+		{"trait object bound", "fn f<'a>(x: Box<dyn Read + 'a>)", "fn f<'b>(x: Box<dyn Read + 'b>)", ""},
+		{"impl trait bound", "fn f<'a>(x: &'a Files, y: impl Read + Send + 'a)", "fn f<'b>(x: &'b Files, y: impl Read + Send + 'b)", ""},
+		{"associated type bound", "fn f<'a>(x: impl Iterator<Item: 'a>)", "fn f<'b>(x: impl Iterator<Item: 'b>)", ""},
+		{"static object bound", "fn f<'a>(x: Box<dyn Read + 'a>)", "fn f(x: Box<dyn Read + 'static>)", "parameter 1 type changed"},
 		{"static", "fn f(x: &Files)", "fn f(x: &'static Files)", "parameter 1 type changed from &Files to &'static Files"},
 		{"mutable", "fn f(x: &Files)", "fn f<'a>(x: &'a mut Files)", "parameter 1 type changed from &Files to &'a mut Files"},
 		{"type argument", "fn f(x: &Vec<u8>)", "fn f<'a>(x: &'a Vec<u16>)", "parameter 1 type changed"},
@@ -945,6 +949,9 @@ func TestVerifyChanges_RustBorrowLifetimes(t *testing.T) {
 func TestVerifyChanges_RustBorrowConstraints(t *testing.T) {
 	for _, tc := range []struct{ name, stored, proposed string }{
 		{"shared", "fn f(x: &Files, y: &Files)", "fn f<'a>(x: &'a Files, y: &'a Files)"},
+		{"object bound shifted", "fn f<'a, 'b>(x: &'a Files, y: &'b Files, z: Box<dyn Read + 'a>)", "fn f<'a, 'b>(x: &'a Files, y: &'b Files, z: Box<dyn Read + 'b>)"},
+		{"receiver bound", "fn f<'a>(&'a self, x: impl Read + 'a)", "fn f<'a, 'b>(&'a self, x: impl Read + 'b)"},
+		{"higher ranked bound", "fn f<'a>(x: &'a Files, y: impl for<'b> Fn(&'b Files, Box<dyn Read + 'b>))", "fn f<'a>(x: &'a Files, y: impl for<'b> Fn(&'b Files, Box<dyn Read + 'a>))"},
 		{"receiver", "fn f(&self, x: &Files)", "fn f<'a>(&'a self, x: &'a Files)"},
 		{"where bound", "fn f<T>(x: &T)", "fn f<'a, T>(x: &'a T) where T: 'a"},
 		{"shifted", "fn f<'a>(x: &'a Files, y: &Files, z: &'a Files)", "fn f<'a>(x: &Files, y: &'a Files, z: &'a Files)"},
