@@ -18,6 +18,7 @@ import (
 	"github.com/zeebo/blake3"
 
 	"github.com/zzet/gortex/internal/astquery"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
@@ -1005,6 +1006,8 @@ func (s *Server) filterTextMatchesWithCheckout(ctx context.Context, matches []tr
 	// Every match in the batch is attributed through the same reader,
 	// so the request-reader lookup is hoisted out of the loop.
 	reader := s.readerFor(ctx)
+	var recoveredOwner func(string) *graph.Node
+	var checkedRecovery bool
 	out := make([]trigram.Match, 0, len(matches))
 	for _, m := range matches {
 		repo, rel, ok := strings.Cut(m.Path, "/")
@@ -1035,8 +1038,14 @@ func (s *Server) filterTextMatchesWithCheckout(ctx context.Context, matches []tr
 		// An unchanged file the primary lost has no node in generation
 		// zero. Only the checkout that recovered it can supply its scope.
 		if n == nil && knownRepo && view != nil && view.readsBaseCorpus && repo == viewRepoPrefix(view) {
-			if route, pinned := view.materialized.CheckoutMutationRoute(); pinned {
-				n = s.lifecycle.RecoveredTextOwner(route, repo, rel)
+			if !checkedRecovery {
+				checkedRecovery = true
+				if route, pinned := view.materialized.CheckoutMutationRoute(); pinned {
+					recoveredOwner = s.lifecycle.RecoveredTextOwner(route, repo)
+				}
+			}
+			if recoveredOwner != nil {
+				n = recoveredOwner(rel)
 			}
 		}
 		if n == nil || !opts.ScopeAllows(n) {
