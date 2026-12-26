@@ -2701,27 +2701,6 @@ func normalizeFacadeAliases(spec facadeOperationSpec, input, out map[string]any)
 			out[key] = string(raw)
 		}
 	}
-	commaString := func(from, to string) {
-		value, ok := out[from]
-		if !ok {
-			return
-		}
-		switch values := value.(type) {
-		case []any:
-			parts := make([]string, 0, len(values))
-			for _, item := range values {
-				parts = append(parts, fmt.Sprint(item))
-			}
-			out[to] = strings.Join(parts, ",")
-		case []string:
-			out[to] = strings.Join(values, ",")
-		default:
-			out[to] = value
-		}
-		if from != to {
-			delete(out, from)
-		}
-	}
 	flattenRange := func() {
 		raw, ok := out["range"]
 		if !ok {
@@ -2776,17 +2755,21 @@ func normalizeFacadeAliases(spec facadeOperationSpec, input, out map[string]any)
 		// Compatibility source fields are lowered first. An explicit target
 		// is the canonical selector and therefore wins deterministically when
 		// a caller supplies both forms during migration.
-		commaString("symbols", "ids")
-		if symbol := facadeSelector(input["target"], "symbol"); symbol != nil {
-			out["ids"] = symbol
+		alias("symbols", "ids")
+		if target := facadeSelector(input["target"], "symbols", "symbol"); target != nil {
+			out["ids"] = target
 		}
-		if symbols := facadeSelector(input["target"], "symbols"); symbols != nil {
-			out["symbols"] = symbols
-			commaString("symbols", "ids")
+		switch values := out["ids"].(type) {
+		case []any:
+			parts := make([]string, len(values))
+			for i, item := range values {
+				parts[i] = fmt.Sprint(item)
+			}
+			out["ids"] = encodeSymbolIDField(parts)
+		case []string:
+			out["ids"] = encodeSymbolIDField(values)
 		}
 		delete(out, "id")
-	case "change.edit_plan", "change.guards", "change.tests":
-		commaString("symbols", "ids")
 	case "change.pattern":
 		// suggest_pattern accepts one anchor. Preserve an explicit id; when the
 		// public source carries a one-element symbols list, lower its first item.
@@ -2819,7 +2802,6 @@ func normalizeFacadeAliases(spec facadeOperationSpec, input, out map[string]any)
 	case "change.simulate":
 		jsonString("steps")
 	case "change.contract":
-		commaString("symbols", "symbols")
 		jsonString("ranges")
 		jsonString("workspace_edit")
 	case "trace.flow", "trace.path":
@@ -2925,7 +2907,7 @@ func normalizeFacadeChangeTargets(spec facadeOperationSpec, input, out map[strin
 				return fmt.Errorf("change.contract symbol targets conflict with source=%s", source)
 			}
 			out["source"] = "symbols"
-			out["symbols"] = strings.Join(ids, ",")
+			out["symbols"] = encodeSymbolIDField(ids)
 			delete(out, "id")
 			delete(out, "ids")
 			return nil
@@ -2945,7 +2927,7 @@ func normalizeFacadeChangeTargets(spec facadeOperationSpec, input, out map[strin
 		}
 		return fmt.Errorf("change.%s requires target.symbol, target.symbols, or ids", spec.Operation)
 	}
-	out["ids"] = strings.Join(ids, ",")
+	out["ids"] = encodeSymbolIDField(ids)
 	delete(out, "id")
 	delete(out, "symbols")
 	return nil
@@ -2955,10 +2937,10 @@ func facadeChangeTargetIDs(raw any, singular bool) ([]string, error) {
 	var values []string
 	switch value := raw.(type) {
 	case string:
-		if singular && strings.Contains(value, ",") {
+		values = splitSymbolIDList(value)
+		if singular && len(values) > 1 {
 			return nil, fmt.Errorf("singular selector contains multiple IDs")
 		}
-		values = strings.Split(value, ",")
 	case []string:
 		values = append(values, value...)
 	case []any:
