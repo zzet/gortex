@@ -132,6 +132,19 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 	})
 
+	t.Run("godot_scene_header_upgrade", func(t *testing.T) {
+		for _, path := range []string{"scenes/Level.tscn", "themes/Main.tres"} {
+			if got := ExtractorLangForFile(path); got != "godot_resource" {
+				t.Errorf("ExtractorLangForFile(%s) = %q, want godot_resource", path, got)
+			}
+		}
+		// Scenes indexed before the extractor was versioned carry no key.
+		old := snapshotJSON(t, nil, "godot_resource")
+		if got, want := ExtractorVersionStaleLangs(old), []string{"godot_resource"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("an index without a Godot version must restage Godot resources only: got %v, want %v", got, want)
+		}
+	})
+
 	t.Run("newly_tracked_language_is_stale", func(t *testing.T) {
 		// A language whose extension mapping ships in the SAME change that
 		// raises its version cannot appear in the previous release's
