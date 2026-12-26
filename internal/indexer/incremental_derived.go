@@ -451,7 +451,7 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesWithPriorTopologyHeld(
 		merged.Flags.Has(DerivedInvalidatesImports) ||
 		merged.Flags.Has(DerivedInvalidatesRuntime) {
 		phase = time.Now()
-		frameworkSelection := mi.frameworkSynthesizerSelection(scopedPrefixes)
+		frameworkSelection := mi.frameworkSynthesizerSelection(scopedPrefixes).WithSQLCallsitePrior(merged.sqlPriorNames)
 		if prior.covers(merged.Files) && prior.fnValue != nil {
 			// The fn-value gate republishes what the save cannot have moved
 			// (resolver.FnValuePrior).

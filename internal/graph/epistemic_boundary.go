@@ -190,7 +190,11 @@ func ImpactCallerBoundariesContext(ctx context.Context, g Reader, ids []string, 
 	batch, err := ReadImpactEdges(ctx, g, ids, ImpactEdgeQuery{
 		Outgoing: true, Accept: isDispatchEdge, Limit: maxBoundaries, ScanLimit: maxImpactDiagnosticRows,
 	})
-	return namedCallerBoundaries(ctx, ids, seeds, batch.Rows, maxBoundaries, batch.Truncated || err != nil)
+	out, truncated := namedCallerBoundaries(ctx, ids, seeds, batch.Rows, maxBoundaries, batch.Truncated || err != nil)
+	if truncated {
+		return out, true
+	}
+	return sqlCallerBoundaries(ctx, g, ids, seeds, out, maxImpactDiagnosticRows-batch.Scanned)
 }
 
 func namedCallerBoundaries(ctx context.Context, nodeIDs []string, nodesByID map[string]*Node, edgesByID map[string][]*Edge, limit int, truncated bool) ([]EpistemicBoundary, bool) {

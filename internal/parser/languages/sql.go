@@ -173,7 +173,22 @@ func (e *SQLExtractor) extractCreateView(node *sitter.Node, src []byte, filePath
 
 func (e *SQLExtractor) extractCreateFunction(node *sitter.Node, src []byte, filePath, fileID string, seen map[string]bool, result *parser.ExtractionResult) {
 	obj := findObject(node, src)
-	if obj.Name == "" || seen[obj.key("function")] {
+	if obj.Name == "" {
+		return
+	}
+	if seen[obj.key("function")] {
+		// Functions in this file share one symbol per qualified name.
+		// Do not treat a collapsed overload set as a unique call target.
+		id := filePath + "::" + obj.qualified()
+		for _, prior := range result.Nodes {
+			if prior.Kind == graph.KindFunction && prior.ID == id {
+				if prior.Meta == nil {
+					prior.Meta = make(map[string]any)
+				}
+				prior.Meta["sql_overloaded"] = true
+				break
+			}
+		}
 		return
 	}
 	seen[obj.key("function")] = true

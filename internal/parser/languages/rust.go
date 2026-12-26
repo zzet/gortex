@@ -203,7 +203,12 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	var funcDefs []rustFuncDef
 	var implBlockEdges []*graph.Edge // edges sourced at an impl block's target type
 
+	var sqlxQueries rustSQLxQueries
+	hasSQLx := rustHasSQLx(src)
 	parser.EachMatch(e.qAll, root, src, func(m parser.QueryResult) {
+		if hasSQLx {
+			sqlxQueries.capture(m)
+		}
 		switch {
 
 		case m.Captures["func.def"] != nil:
@@ -444,6 +449,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// All function/method nodes have been emitted; map call sites to
 	// their enclosing definition.
 	funcRanges := buildFuncRanges(result)
+	sqlxQueries.emit(funcRanges, filePath, src, result)
 	fallibleLocals := rustFallibleLocals(lets, funcDefs, funcRanges, src)
 
 	// Per-function receiver scope: map each function/method's parameters and
