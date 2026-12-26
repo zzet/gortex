@@ -326,7 +326,10 @@ func looksLikeType(s string) bool {
 	}
 	// Drop trailing literal `{}` so `Foo{}` still counts as a type.
 	if i := strings.Index(s, "{"); i >= 0 {
-		s = s[:i]
+		s = strings.TrimSpace(s[:i])
+	}
+	if s == "" {
+		return false // `{}` names no type
 	}
 	first := rune(s[0])
 	if first < 'A' || first > 'Z' {
