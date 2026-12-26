@@ -259,56 +259,153 @@ func TestResolveAll_ImportsFirstDeterminism(t *testing.T) {
 	}
 }
 
-func TestResolveAll_DepContractImportDoesNotNarrowToRootDir(t *testing.T) {
+func TestResolveAll_ImportTargetReachability(t *testing.T) {
 	t.Setenv("GORTEX_BACKEND_RESOLVER", "0")
 
-	run := func(t *testing.T, store graph.Store) {
-		t.Helper()
-		const (
-			callerFile = "app/main.go"
-			callerFn   = "app/main.go::Main"
-			depID      = "dep::example.com/extmod"
-			rootRun    = "root.go::Root.Run"
-			otherRun   = "other/other.go::Other.Run"
-		)
-		store.AddBatch([]*graph.Node{
-			{ID: callerFile, Kind: graph.KindFile, Name: "main.go", FilePath: callerFile, Language: "go"},
-			{ID: callerFn, Kind: graph.KindFunction, Name: "Main", FilePath: callerFile, Language: "go"},
-			{ID: depID, Kind: graph.KindContract, Name: "example.com/extmod", FilePath: "go.mod", Language: "go"},
-			{ID: "root.go", Kind: graph.KindFile, Name: "root.go", FilePath: "root.go", Language: "go"},
-			{ID: rootRun, Kind: graph.KindMethod, Name: "Run", FilePath: "root.go", Language: "go", Meta: map[string]any{"receiver": "Root"}},
-			{ID: "other/other.go", Kind: graph.KindFile, Name: "other.go", FilePath: "other/other.go", Language: "go"},
-			{ID: otherRun, Kind: graph.KindMethod, Name: "Run", FilePath: "other/other.go", Language: "go", Meta: map[string]any{"receiver": "Other"}},
-		}, []*graph.Edge{
-			{From: callerFn, To: graph.UnresolvedMarker + "*.Run", Kind: graph.EdgeCalls, FilePath: callerFile, Line: 10},
-			{From: callerFile, To: graph.UnresolvedMarker + "import::example.com/extmod", Kind: graph.EdgeImports, FilePath: callerFile, Line: 2},
-		})
-
-		r := New(store)
-		r.pendingPageRows = 1
-		r.ResolveAll()
-
-		impEdge := findOutEdgeByLine(store, callerFile, 2)
-		if impEdge == nil || impEdge.To != depID {
-			t.Fatalf("import edge resolved to %+v, want %q", impEdge, depID)
-		}
-		callEdge := findOutEdgeByLine(store, callerFn, 10)
-		if callEdge == nil || !graph.IsUnresolvedTarget(callEdge.To) {
-			t.Fatalf("ambiguous call resolved to %+v (spurious dep:: go.mod root-dir narrowing?)", callEdge)
-		}
+	type scenario struct {
+		name         string
+		callerFile   string
+		callerFn     string
+		wantImportTo string
+		wantCallTo   string // empty means call edge must remain unresolved
+		seed         func(store graph.Store, callsFirst bool)
 	}
 
-	t.Run("memory", func(t *testing.T) {
-		run(t, graph.New())
-	})
-	t.Run("sqlite", func(t *testing.T) {
-		s, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
-		if err != nil {
-			t.Fatalf("open sqlite store: %v", err)
+	addEdgesInOrder := func(store graph.Store, callEdge, importEdge *graph.Edge, callsFirst bool) {
+		if callsFirst {
+			store.AddBatch(nil, []*graph.Edge{callEdge})
+			store.AddBatch(nil, []*graph.Edge{importEdge})
+			return
 		}
-		t.Cleanup(func() { _ = s.Close() })
-		run(t, s)
-	})
+		store.AddBatch(nil, []*graph.Edge{importEdge})
+		store.AddBatch(nil, []*graph.Edge{callEdge})
+	}
+
+	scenarios := []scenario{
+		{
+			name:         "dep_contract_no_root_narrowing",
+			callerFile:   "app/main.go",
+			callerFn:     "app/main.go::Main",
+			wantImportTo: "dep::example.com/extmod",
+			wantCallTo:   "",
+			seed: func(store graph.Store, callsFirst bool) {
+				const (
+					callerFile = "app/main.go"
+					callerFn   = "app/main.go::Main"
+					depID      = "dep::example.com/extmod"
+					rootRun    = "root.go::Root.Run"
+					otherRun   = "other/other.go::Other.Run"
+				)
+				store.AddBatch([]*graph.Node{
+					{ID: callerFile, Kind: graph.KindFile, Name: "main.go", FilePath: callerFile, Language: "go"},
+					{ID: callerFn, Kind: graph.KindFunction, Name: "Main", FilePath: callerFile, Language: "go"},
+					{ID: depID, Kind: graph.KindContract, Name: "example.com/extmod", FilePath: "go.mod", Language: "go"},
+					{ID: "root.go", Kind: graph.KindFile, Name: "root.go", FilePath: "root.go", Language: "go"},
+					{ID: rootRun, Kind: graph.KindMethod, Name: "Run", FilePath: "root.go", Language: "go", Meta: map[string]any{"receiver": "Root"}},
+					{ID: "other/other.go", Kind: graph.KindFile, Name: "other.go", FilePath: "other/other.go", Language: "go"},
+					{ID: otherRun, Kind: graph.KindMethod, Name: "Run", FilePath: "other/other.go", Language: "go", Meta: map[string]any{"receiver": "Other"}},
+				}, nil)
+				addEdgesInOrder(
+					store,
+					&graph.Edge{From: callerFn, To: graph.UnresolvedMarker + "*.Run", Kind: graph.EdgeCalls, FilePath: callerFile, Line: 10},
+					&graph.Edge{From: callerFile, To: graph.UnresolvedMarker + "import::example.com/extmod", Kind: graph.EdgeImports, FilePath: callerFile, Line: 2},
+					callsFirst,
+				)
+			},
+		},
+		{
+			name:         "non_file_symbol_populates_reachability",
+			callerFile:   "app/caller.php",
+			callerFn:     "app/caller.php::run",
+			wantImportTo: "pkg/Handler.php::Handler",
+			wantCallTo:   "pkg/Handler.php::Handler.handle",
+			seed: func(store graph.Store, callsFirst bool) {
+				const (
+					callerFile  = "app/caller.php"
+					callerFn    = "app/caller.php::run"
+					handlerFile = "pkg/Handler.php"
+					handlerType = "pkg/Handler.php::Handler"
+					handlerCall = "pkg/Handler.php::Handler.handle"
+					decoyFile   = "other/Decoy.php"
+					decoyCall   = "other/Decoy.php::Decoy.handle"
+				)
+				store.AddBatch([]*graph.Node{
+					{ID: callerFile, Kind: graph.KindFile, Name: "caller.php", FilePath: callerFile, Language: "php"},
+					{ID: callerFn, Kind: graph.KindFunction, Name: "run", FilePath: callerFile, Language: "php"},
+					{ID: handlerFile, Kind: graph.KindFile, Name: "Handler.php", FilePath: handlerFile, Language: "php"},
+					{ID: handlerType, Kind: graph.KindType, Name: "Handler", FilePath: handlerFile, Language: "php", Meta: map[string]any{MetaScopeNamespace: `App\Log`}},
+					{ID: handlerCall, Kind: graph.KindMethod, Name: "handle", FilePath: handlerFile, Language: "php", Meta: map[string]any{"receiver": "Handler"}},
+					{ID: decoyFile, Kind: graph.KindFile, Name: "Decoy.php", FilePath: decoyFile, Language: "php"},
+					{ID: decoyCall, Kind: graph.KindMethod, Name: "handle", FilePath: decoyFile, Language: "php", Meta: map[string]any{"receiver": "Decoy"}},
+				}, nil)
+				addEdgesInOrder(
+					store,
+					&graph.Edge{From: callerFn, To: graph.UnresolvedMarker + "*.handle", Kind: graph.EdgeCalls, FilePath: callerFile, Line: 10},
+					&graph.Edge{From: callerFile, To: graph.UnresolvedMarker + "import::App/Log/Handler", Kind: graph.EdgeImports, FilePath: callerFile, Line: 2, Meta: map[string]any{"fqn": `App\Log\Handler`}},
+					callsFirst,
+				)
+			},
+		},
+	}
+
+	stores := []string{"memory", "sqlite"}
+	pageSizes := []int{1, resolvePendingPageRows}
+	edgeOrders := []string{"calls_before_imports", "imports_before_calls"}
+
+	for _, sc := range scenarios {
+		for _, storeKind := range stores {
+			for _, pageSize := range pageSizes {
+				for _, edgeOrder := range edgeOrders {
+					name := fmt.Sprintf("%s/%s/page_%d/%s", sc.name, storeKind, pageSize, edgeOrder)
+					t.Run(name, func(t *testing.T) {
+						var store graph.Store
+						switch storeKind {
+						case "memory":
+							store = graph.New()
+						case "sqlite":
+							s, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+							if err != nil {
+								t.Fatalf("open sqlite store: %v", err)
+							}
+							t.Cleanup(func() { _ = s.Close() })
+							store = s
+						default:
+							t.Fatalf("unknown storeKind %q", storeKind)
+						}
+
+						callsFirst := edgeOrder == "calls_before_imports"
+						sc.seed(store, callsFirst)
+						if storeKind == "memory" && callsFirst {
+							store = &callBeforeImportPagedStore{
+								Store:      store,
+								callerFn:   sc.callerFn,
+								callerFile: sc.callerFile,
+							}
+						}
+
+						r := New(store)
+						r.pendingPageRows = pageSize
+						r.ResolveAll()
+
+						impEdge := findOutEdgeByLine(store, sc.callerFile, 2)
+						if impEdge == nil || impEdge.To != sc.wantImportTo {
+							t.Fatalf("import edge resolved to %+v, want %q", impEdge, sc.wantImportTo)
+						}
+						callEdge := findOutEdgeByLine(store, sc.callerFn, 10)
+						if sc.wantCallTo == "" {
+							if callEdge == nil || !graph.IsUnresolvedTarget(callEdge.To) {
+								t.Fatalf("ambiguous call resolved to %+v (spurious dep:: go.mod root-dir narrowing?)", callEdge)
+							}
+						} else {
+							if callEdge == nil || callEdge.To != sc.wantCallTo {
+								t.Fatalf("call edge resolved to %+v, want %q", callEdge, sc.wantCallTo)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
 }
 
 func TestUnresolvedLegacySpool_StrictImportsPhaseBoundary(t *testing.T) {

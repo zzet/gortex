@@ -8271,7 +8271,14 @@ func (r *Resolver) buildReachabilityIndexForPendingCached(
 				stable = false
 			case strings.HasPrefix(targetID, "external::") || graph.IsStdlibStub(targetID) || strings.HasPrefix(targetID, "dep::"):
 			default:
-				if target, ok := targets[targetID]; ok && target.FilePath != "" && target.Kind == graph.KindFile {
+				// Accept non-file symbol/module targets (e.g. PHP `use` class
+				// bindings, JS/TS symbol imports, package/module qualname hits)
+				// so their declaring file's directory enters reachableDirsByFile
+				// and the pass-scoped stableByFile cache, while skipping
+				// KindContract nodes (dep:: is already skipped above; this also
+				// guards non-dep contract/manifest nodes whose FilePath sits at
+				// a manifest or route file).
+				if target, ok := targets[targetID]; ok && target.FilePath != "" && target.Kind != graph.KindContract {
 					importedDir = filePathDir(target.FilePath)
 					dirs[target.FilePath] = importedDir
 				}
