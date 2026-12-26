@@ -65,17 +65,13 @@ type rustOwnerLibraryKey struct {
 	name string
 }
 
-type rustLibraryDirKey struct {
-	repo string
-	dir  string
-}
-
 type rustCanonicalOwner struct {
 	crate        string
 	callerCrate  string
 	module       string // declaration module within crate
 	name         string
 	declFile     string
+	declID       string
 	declsInCrate int
 	crossed      bool // the spelled path left the caller's crate
 }
@@ -127,40 +123,6 @@ func (idx *rustScopeIndex) fileCrateModule(repo, file string) rustCrateModule {
 	return idx.crateModuleOf(&graph.Node{RepoPrefix: repo, FilePath: file})
 }
 
-// manifestDirForFile returns the directory holding the Cargo.toml
-// that defines the crate owning file, by path shape and declared
-// root only (no manifest read).
-func (idx *rustScopeIndex) manifestDirForFile(repo, file string) string {
-	norm := strings.ReplaceAll(file, "\\", "/")
-	if i := strings.LastIndex(norm, "/src/"); i >= 0 {
-		return norm[:i]
-	}
-	if strings.HasPrefix(norm, "src/") {
-		return ""
-	}
-	if idx.store != nil {
-		if root, _ := idx.declaredModule(&graph.Node{RepoPrefix: repo, FilePath: file}); root != "" {
-			return path.Dir(strings.ReplaceAll(root, "\\", "/"))
-		}
-	}
-	return path.Dir(norm)
-}
-
-func (idx *rustScopeIndex) recordLibraryDir(repo, file string, cm rustCrateModule) {
-	if file == "" || cm.crate == "" {
-		return
-	}
-	if idx.libraryDirs == nil {
-		idx.libraryDirs = make(map[rustLibraryDirKey]string)
-	}
-	key := rustLibraryDirKey{repo: repo, dir: idx.manifestDirForFile(repo, file)}
-	if current, exists := idx.libraryDirs[key]; exists && current != cm.crate {
-		idx.libraryDirs[key] = "" // conflicting identities: skip this root
-		return
-	}
-	idx.libraryDirs[key] = cm.crate
-}
-
 func rustOwnerLibraryName(name string) string {
 	return strings.ReplaceAll(strings.TrimSpace(name), "-", "_")
 }
@@ -183,40 +145,6 @@ func (idx *rustScopeIndex) libraryCrate(repo, name string) (string, bool) {
 		return crate, crate != ""
 	}
 	crate := ""
-	ambiguous := false
-	// Point reads first: a seeded snapshot's name index need not
-	// carry TOML nodes, but GetNode forwards to the backing store.
-	// Candidate roots come from the alias/decl census already paid
-	// for this pass, so no manifest enumeration happens here.
-	if idx.libraries == nil {
-		idx.libraries = make(rustLibraryNames)
-	}
-	for dirKey, found := range idx.libraryDirs {
-		if dirKey.repo != repo || found == "" {
-			continue
-		}
-		manifest := "Cargo.toml"
-		if dirKey.dir != "" {
-			manifest = dirKey.dir + "/Cargo.toml"
-		}
-		lib, _ := idx.libraries.lookup(idx.store.GetNode, graph.NodePlacement{RepoPrefix: repo, FilePath: manifest})
-		if rustOwnerLibraryName(lib) != name {
-			continue
-		}
-		if crate != "" && crate != found {
-			ambiguous = true
-			break
-		}
-		crate = found
-	}
-	if ambiguous {
-		idx.crateByLibrary[key] = ""
-		return "", false
-	}
-	if crate != "" {
-		idx.crateByLibrary[key] = crate
-		return crate, true
-	}
 	manifests := idx.repoManifests(repo)
 	manifestNodes := idx.store.GetNodesByIDs(manifests)
 	for _, file := range manifests {
@@ -320,7 +248,7 @@ func (idx *rustScopeIndex) ownerDecls(repo, name string) []*graph.Node {
 		return nil
 	}
 	for _, n := range idx.store.FindNodesByNameInRepo(name, repo) {
-		if n == nil || n.Kind != graph.KindType || n.Language != "rust" || n.RepoPrefix != repo {
+		if n == nil || (n.Kind != graph.KindType && n.Kind != graph.KindInterface) || n.Language != "rust" || n.RepoPrefix != repo {
 			continue
 		}
 		if rustBaseTypeName(n.Name) == name {
@@ -349,16 +277,12 @@ func (idx *rustScopeIndex) buildRustOwnerPathIndexes(g graph.Store) {
 	}
 	for _, decls := range idx.ownerTypes {
 		for _, n := range decls {
-			cm := idx.crateModuleOf(n)
-			registerModule(cm)
-			idx.recordLibraryDir(n.RepoPrefix, n.FilePath, cm)
+			registerModule(idx.crateModuleOf(n))
 		}
 	}
 	for _, methods := range idx.methodsByOwner {
 		for _, n := range methods {
-			cm := idx.crateModuleOf(n)
-			registerModule(cm)
-			idx.recordLibraryDir(n.RepoPrefix, n.FilePath, cm)
+			registerModule(idx.crateModuleOf(n))
 		}
 	}
 
@@ -367,7 +291,6 @@ func (idx *rustScopeIndex) buildRustOwnerPathIndexes(g graph.Store) {
 			return
 		}
 		cm := idx.fileCrateModule(repo, file)
-		idx.recordLibraryDir(repo, file, cm)
 		key := rustModuleExportKey{repo: repo, crate: cm.crate, module: cm.module, name: name}
 		current, exists := idx.moduleExports[key]
 		if exists && (current.ambiguous || entry.ambiguous || current.extern != extern || current.source != entry.source) {
@@ -402,7 +325,6 @@ func (idx *rustScopeIndex) buildRustOwnerPathIndexes(g graph.Store) {
 				node.Meta = map[string]any{"scope_mod": key.inline}
 			}
 			cm := idx.crateModuleOf(node)
-			idx.recordLibraryDir(key.repo, key.file, cm)
 			mkey := rustModuleExportKey{repo: key.repo, crate: cm.crate, module: cm.module, name: "*"}
 			current, exists := idx.moduleExports[mkey]
 			if exists && (current.ambiguous || entry.ambiguous || current.extern || current.source != entry.source) {
@@ -572,6 +494,8 @@ func (idx *rustScopeIndex) canonicalOwner(caller *graph.Node, path, owner string
 				crateKey, module, crossed = nextCrate, next, nextCrossed
 				continue
 			}
+		}
+		if !found {
 			module, queue = joinRustUsePath(module, seg), queue[1:]
 			continue
 		}
@@ -628,7 +552,7 @@ func (idx *rustScopeIndex) canonicalOwner(caller *graph.Node, path, owner string
 	}
 	return rustCanonicalOwner{
 		crate: crateKey, callerCrate: callerCM.crate, module: declModule,
-		name: name, declFile: match.FilePath, declsInCrate: declsInCrate,
+		name: name, declFile: match.FilePath, declID: match.ID, declsInCrate: declsInCrate,
 		crossed: crossed,
 	}, true
 }

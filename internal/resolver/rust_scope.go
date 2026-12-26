@@ -348,10 +348,9 @@ type rustScopeIndex struct {
 	// fieldTypesByOwner: (repo, ownerType, fieldName) → declared field type
 	// (base name), for walking self.<field>.<field> receiver chains.
 	fieldTypesByOwner map[rustFieldKey]string
-	// fieldIdentity carries the same declarations with qualified owner
-	// identities and verbatim types, built in the same scan for this
-	// pass only (never cached across resolves/saves).
-	fieldIdentity []rustFieldIdentityEntry
+	// fieldByIdentity indexes field declarations by qualified owner
+	// identity for this pass only; a nil value marks a duplicate key.
+	fieldByIdentity map[rustFieldIdentityKey]*rustFieldIdentityEntry
 	// ownerTypes indexes Rust type declarations by (repo, base name) so
 	// canonicalOwner can confirm a resolved path against a real decl.
 	ownerTypes map[rustOwnerKey][]*graph.Node
@@ -371,10 +370,6 @@ type rustScopeIndex struct {
 	// manifestPaths caches each repository's Cargo manifest paths
 	// for lazy library resolution (see repoManifests).
 	manifestPaths map[string][]string
-	// libraryDirs maps a manifest directory to the crate identity
-	// census files under it produced; libraryCrate point-reads only
-	// these manifests (see libraryCrate).
-	libraryDirs map[rustLibraryDirKey]string
 
 	lastOrigin     string
 	lastConfidence float64
@@ -422,6 +417,7 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 		freeFuncsByName:   map[rustNameKey][]*graph.Node{},
 		paramsByOwner:     map[string]map[string]struct{}{},
 		fieldTypesByOwner: map[rustFieldKey]string{},
+		fieldByIdentity:   map[rustFieldIdentityKey]*rustFieldIdentityEntry{},
 		ownerTypes:        map[rustOwnerKey][]*graph.Node{},
 		crateModules:      map[string]rustCrateModule{},
 	}
@@ -462,6 +458,18 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 		any = true
 	}
 	for _, n := range frameworkKindNodes(g, snap, graph.KindType) {
+		if n == nil || n.Language != "rust" {
+			continue
+		}
+		if name := rustBaseTypeName(n.Name); name != "" {
+			key := rustOwnerKey{repo: n.RepoPrefix, owner: name}
+			idx.ownerTypes[key] = append(idx.ownerTypes[key], n)
+		}
+	}
+	// Trait declarations confirm external trait paths (e.g. a bound
+	// `grep_matcher::Matcher`) that traitTargets.resolve cannot map
+	// across crates; see uniqueGenericBoundTraitMethod.
+	for _, n := range frameworkKindNodes(g, snap, graph.KindInterface) {
 		if n == nil || n.Language != "rust" {
 			continue
 		}
@@ -524,16 +532,23 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 			idx.fieldTypesByOwner[key] = rustBaseTypeName(ft)
 		}
 		enumPart, variant := rustFieldVariantOf(owner)
-		idx.fieldIdentity = append(idx.fieldIdentity, rustFieldIdentityEntry{
-			ownerQualified: idx.rustQualifiedType(n, enumPart),
-			ownerBase:      rustBaseTypeName(enumPart),
-			variant:        variant,
-			field:          n.Name,
-			rawType:        ft,
-			typeQualified:  idx.rustQualifiedType(n, ft),
-			repo:           n.RepoPrefix,
-			node:           n,
-		})
+		ownerQ := idx.rustQualifiedType(n, enumPart)
+		if ownerQ == "" {
+			continue
+		}
+		entry := &rustFieldIdentityEntry{
+			rawType:       ft,
+			typeQualified: idx.rustQualifiedType(n, ft),
+			node:          n,
+		}
+		ikey := rustFieldIdentityKey{repo: n.RepoPrefix, crate: rustCrateOf(n.FilePath), owner: ownerQ, variant: variant, field: n.Name}
+		if prev, dup := idx.fieldByIdentity[ikey]; dup {
+			if prev == nil || prev.rawType != ft || prev.typeQualified != entry.typeQualified {
+				idx.fieldByIdentity[ikey] = nil
+			}
+		} else {
+			idx.fieldByIdentity[ikey] = entry
+		}
 	}
 	inheritRustTraitMethods(g, idx, traitTargets)
 	idx.buildRustOwnerPathIndexes(g)
@@ -1237,6 +1252,13 @@ func (idx *rustScopeIndex) fieldWalk(caller *graph.Node, expr string) string {
 		if f == "" {
 			return ""
 		}
+	}
+	// Exact qualified identities first; the base index (which blanks
+	// duplicates within a crate) remains the fallback.
+	if got := idx.rustFieldWalkIdentity(caller, fields); got != "" {
+		return got
+	}
+	for _, f := range fields {
 		next := idx.fieldTypesByOwner[rustFieldKey{repo: caller.RepoPrefix, crate: rustCrateOf(caller.FilePath), owner: t, field: f}]
 		if next == "" {
 			return ""
@@ -1267,6 +1289,11 @@ func (idx *rustScopeIndex) uniqueTraitMethod(caller *graph.Node, owner, name str
 	}
 	if idx.traitTargets != nil {
 		id := idx.traitTargets.resolve(caller, path)
+		if id == "" {
+			if canon, ok := idx.canonicalOwner(caller, path, rustUseBindingName(path), true); ok {
+				id = canon.declID
+			}
+		}
 		var hit string
 		for _, method := range idx.traitMethodsByID[id] {
 			if method.Name == name {
@@ -1336,8 +1363,16 @@ func (idx *rustScopeIndex) uniqueGenericBoundTraitMethod(repo string, caller *gr
 		if idx.traitTargets != nil {
 			traitID := idx.traitTargets.resolve(caller, owner)
 			if traitID == "" {
-				// A qualified path may name an external trait. Never degrade it
-				// to a same-named local basename merely because one exists.
+				// An external trait path (`grep_matcher::Matcher`)
+				// names no decl in the caller's crateRoot table, but
+				// canonical resolution confirms the real declaration
+				// through manifest and re-export proof. Never degrade
+				// to a same-named local basename without that proof.
+				if canon, ok := idx.canonicalOwner(caller, owner, rustUseBindingName(owner), true); ok {
+					traitID = canon.declID
+				}
+			}
+			if traitID == "" {
 				continue
 			}
 			methods = idx.traitMethodsByID[traitID]

@@ -24,12 +24,12 @@ import (
 // take a single candidate for proof, so what they read has to be complete:
 //
 //   - methods, functions and parameters: all of the calling repository that have
-//     the name of one of the calls. No rule looks up another name.
+//     the name of one of the calls or intermediate receiver steps.
 //   - traits: all of the repository, with what they extend, if one of those
 //     methods is declared in a trait. Otherwise no trait has a method to offer.
 //   - imports: all of the repository's Rust files. They name the foreign crates,
 //     and an alias can lead through any file that re-exports the name.
-//   - fields: none. They serve calls through a value, which are not decided here.
+//   - fields: names used in a receiver chain, as in the scoped Rust pass.
 //
 // A failed read decides nothing.
 
@@ -193,8 +193,12 @@ func (r *Resolver) linkOpenRustPathCalls(waiting []*graph.Edge, batch []graph.Ed
 	names := make(map[string]map[string]struct{}) // by repository
 	calls := make(map[string][]*graph.Edge)
 	for _, e := range waiting {
+		if e == nil || e.Kind != graph.EdgeCalls || !graph.IsUnresolvedTarget(e.To) ||
+			!strings.HasSuffix(e.FilePath, ".rs") || e.Meta["rust_macro"] != nil || graph.RestubConfined(e) {
+			continue
+		}
 		_, name := openRustPathCall(e)
-		if name == "" || graph.RestubConfined(e) {
+		if name == "" && !rustScopeEdgeCandidate(e) {
 			continue
 		}
 		caller := r.cachedGetNode(e.From)
@@ -208,7 +212,12 @@ func (r *Resolver) linkOpenRustPathCalls(waiting []*graph.Edge, batch []graph.Ed
 		if names[repo] == nil {
 			names[repo] = make(map[string]struct{})
 		}
-		names[repo][name] = struct{}{}
+		if name != "" {
+			names[repo][name] = struct{}{}
+		} else {
+			seed := rustScopeSeedNames{names: names[repo]}
+			seed.call(e)
+		}
 		calls[repo] = append(calls[repo], e)
 	}
 	if len(calls) == 0 {
@@ -230,16 +239,27 @@ func (r *Resolver) linkOpenRustPathCalls(waiting []*graph.Edge, batch []graph.Ed
 		}
 		for _, e := range calls[repo] {
 			caller := r.cachedGetNode(e.From)
-			to := idx.resolve(e, caller)
+			var to string
+			if expr, chain := rustReceiverChain(e); chain {
+				to = idx.resolveReceiverChain(rows, e, caller, expr)
+			} else {
+				to = idx.resolve(e, caller)
+			}
 			target := r.cachedGetNode(to)
 			if target == nil {
 				continue
 			}
-			var modules []string
-			if graph.LastLink(e).ID == "" && !r.addedBySave(target) {
-				modules = r.rustNamesFrom(caller)
-			}
-			if path, name := openRustPathCall(e); !rows.leadsTo(target, idx, caller, path, name, modules) {
+			if path, name := openRustPathCall(e); name != "" {
+				var modules []string
+				if graph.LastLink(e).ID == "" && !r.addedBySave(target) {
+					modules = r.rustNamesFrom(caller)
+				}
+				if !rows.leadsTo(target, idx, caller, path, name, modules) {
+					continue
+				}
+			} else if target.Kind != graph.KindMethod || !r.addedBySave(target) {
+				// A missing method can reappear after its former caller was
+				// re-parsed. Losing a homonym is not evidence for a new link.
 				continue
 			}
 			move := graph.EdgeReindex{Edge: e, OldTo: e.To}

@@ -8,6 +8,33 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
+// rustResolveExternalThenScope mirrors the real pipeline order: the
+// generic resolver runs first and rewrites extern crate targets to
+// their `external::<crate>` form, then the scope pass records alias
+// evidence from those rewritten edges.
+func rustResolveExternalThenScope(t *testing.T, g graph.Store) {
+	t.Helper()
+	New(g).ResolveAll()
+	NewCrossRepo(g).ResolveAll()
+	var batch []graph.EdgeReindex
+	for e := range g.EdgesByKind(graph.EdgeImports) {
+		if e.Meta["extern_crate"] != true {
+			continue
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(e.To, "unresolved::import::"), "external::")
+		if name == "" || strings.ContainsAny(name, "/:") {
+			continue
+		}
+		old := e.To
+		e.To = "external::" + name
+		batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: old})
+	}
+	if len(batch) > 0 {
+		g.ReindexEdges(batch)
+	}
+	ResolveRustScopeCalls(g)
+}
+
 // A type whose impl blocks sit in two files of one crate keeps its
 // `self.run()` / `Self::run()` bindings when `run` lives in the other
 // file's block, including for a generic impl.
@@ -103,7 +130,7 @@ func TestRustOwnerFacadeReexportChain(t *testing.T) {
 		t.Run(tc.visibility, func(t *testing.T) {
 			g, _, _ := extractRustFixture(t, rustFacadeFixture(tc.visibility))
 			rustFacadeManifests(t, g)
-			ResolveRustScopeCalls(g)
+			rustResolveExternalThenScope(t, g)
 
 			show := requireRustNode(t, g, "show", "crates/app/main.rs", graph.KindFunction)
 			makeFn := requireRustNode(t, g, "make", "crates/app/main.rs", graph.KindFunction)
@@ -134,7 +161,7 @@ pub fn trim() { facade::model::Builder::new().trim_ascii(true); }
 `
 	g, _, _ := extractRustFixture(t, files)
 	rustFacadeManifests(t, g)
-	ResolveRustScopeCalls(g)
+	rustResolveExternalThenScope(t, g)
 
 	trim := requireRustNode(t, g, "trim", "crates/app/main.rs", graph.KindFunction)
 	trimASCII := requireRustNode(t, g, "trim_ascii", "crates/model/src/builder.rs", graph.KindMethod)
@@ -164,7 +191,7 @@ pub fn show_b(s: &facade::beta::Stats) -> u64 { s.matched_lines() }
 	addRustDispatchManifest(t, g, "crates/alpha/Cargo.toml", "alpha-api")
 	addRustDispatchManifest(t, g, "crates/beta/Cargo.toml", "beta-api")
 	addRustDispatchManifest(t, g, "crates/facade/Cargo.toml", "facade")
-	ResolveRustScopeCalls(g)
+	rustResolveExternalThenScope(t, g)
 
 	showA := requireRustNode(t, g, "show_a", "crates/app/src/lib.rs", graph.KindFunction)
 	showB := requireRustNode(t, g, "show_b", "crates/app/src/lib.rs", graph.KindFunction)
@@ -324,27 +351,34 @@ func TestRustOwnerIntegrationTestModule(t *testing.T) {
 	requireEdge(t, g, caller.ID, command.ID, graph.EdgeCalls, "crate::util::Dir receiver must bind Dir::command in util.rs")
 }
 
-// When a save snapshot carries no KindPackage census, module
-// mounting must still be provable from the actual `mod` declarations
-// by exact name read, verified against the declaration's file.
-func TestRustDeclaredModuleExactReadFallback(t *testing.T) {
-	g, _, _ := extractRustFixture(t, map[string]string{
-		"tests/tests.rs":   "mod util;\nmod feature;\n",
-		"tests/util.rs":    "pub struct Dir;\nimpl Dir {\n    pub fn command(&self) -> u8 { 1 }\n}\n",
-		"tests/feature.rs": "use crate::util::Dir;\nfn dir_command(d: &Dir) { d.command(); }\n",
+// A generic bound on an externally imported trait
+// (`M: Matcher` with `use matcher_api::Matcher`) must dispatch to
+// the trait declaration in the other crate, not to a concrete impl
+// of the same trait in that crate.
+func TestRustOwnerGenericBoundExternalTrait(t *testing.T) {
+	g := buildRustGraph(t, map[string]string{
+		"crates/matcher/src/lib.rs": `
+pub trait Matcher {
+    fn non_matching_bytes(&self) -> u8;
+}
+pub struct Wrap;
+impl Matcher for Wrap {
+    fn non_matching_bytes(&self) -> u8 { 0 }
+}
+`,
+		"crates/app/src/lib.rs": `
+use matcher_api::Matcher;
+pub fn probe<M: Matcher>(m: &M) -> u8 { m.non_matching_bytes() }
+`,
 	})
-	// An empty (but present) census forces the exact-read path.
-	idx := &rustScopeIndex{store: g, moduleParents: map[string]*graph.Node{}}
+	addRustDispatchManifest(t, g, "crates/matcher/Cargo.toml", "matcher-api")
+	New(g).ResolveAll()
+	NewCrossRepo(g).ResolveAll()
+	ResolveRustScopeCalls(g)
 
-	dirDecl := requireRustNode(t, g, "Dir", "tests/util.rs", graph.KindType)
-	root, module := idx.declaredModule(dirDecl)
-	require.Equal(t, "tests/tests.rs", root)
-	require.Equal(t, "util", module)
-
-	caller := requireRustNode(t, g, "dir_command", "tests/feature.rs", graph.KindFunction)
-	root, module = idx.declaredModule(caller)
-	require.Equal(t, "tests/tests.rs", root)
-	require.Equal(t, "feature", module)
+	targets := callTargetsFromRust(g, "crates/app/src/lib.rs::probe")
+	require.Contains(t, targets, "crates/matcher/src/lib.rs::Matcher.non_matching_bytes")
+	require.NotContains(t, targets, "crates/matcher/src/lib.rs::Wrap.non_matching_bytes")
 }
 
 func requireNoEdgeTo(t *testing.T, g graph.Store, from, to, message string) {

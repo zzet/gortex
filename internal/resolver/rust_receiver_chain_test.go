@@ -283,9 +283,8 @@ pub fn pattern_from_bytes(p: &[u8]) -> Result<&str, OtherErr> { todo!() }`,
 	}
 }
 
-// Identical grammar to the real searcher row: lifetimes and generics on
-// Core, Matcher bound on the impl, and the contains() call nested in a
-// further if inside the Some arm's consequence.
+// Lifetimes and generics on the owner, Matcher bound on the impl, and
+// the contains() call nested in a further if in the Some consequence.
 func TestRustReceiverChain_IfLetTraitOptionLifetimes(t *testing.T) {
 	g := rustReceiverChainGraph(t, map[string]string{
 		"src/lib.rs": `pub struct ByteSet;
@@ -307,7 +306,7 @@ impl<'s, M: Matcher, S> Core<'s, M, S> {
 	require.Contains(t, callTargetsFromRust(g, "src/lib.rs::Core<'s, M, S>.f"), "src/lib.rs::ByteSet.contains")
 }
 
-// Identical return spelling to the real row: anyhow::Result<T> alias.
+// anyhow::Result<T> alias return spelling.
 func TestRustReceiverChain_TryAnyhowAlias(t *testing.T) {
 	g := rustReceiverChainGraph(t, map[string]string{
 		"src/lib.rs": `pub mod anyhow { pub type Result<T> = std::result::Result<T, String>; }
@@ -320,9 +319,8 @@ pub fn f(args: &Args) -> anyhow::Result<bool> { args.walk_builder()?.build_paral
 	require.Contains(t, callTargetsFromRust(g, "src/lib.rs::f"), "src/lib.rs::WalkBuilder.build_parallel")
 }
 
-// Identical grammar to the real pattern.rs row: #[cfg(test)] mod tests
-// with use super::*, unwrap_err binding, assert_eq! macro around the
-// terminal call.
+// #[cfg(test)] mod tests with use super::*, unwrap_err binding, and an
+// assert_eq! macro around the terminal call.
 func TestRustReceiverChain_UnwrapErrInTestModuleMacro(t *testing.T) {
 	g := rustReceiverChainGraph(t, map[string]string{
 		"src/lib.rs": `pub struct InvalidPatternError;
@@ -342,8 +340,8 @@ mod tests {
 	require.Contains(t, callTargetsFromRust(g, "src/lib.rs::bytes"), "src/lib.rs::InvalidPatternError.valid_up_to")
 }
 
-// Identical field shapes to the real searcher rows: lifetime-carrying
-// &'s Config fields and generic owners, duplicate Config identities.
+// Lifetime-carrying &'s Config fields and generic owners, with
+// duplicate Config identities in one crate.
 func TestRustReceiverChain_FieldIdentityLifetimes(t *testing.T) {
 	g := rustReceiverChainGraph(t, map[string]string{
 		"src/lib.rs": `pub mod line_buffer; pub mod searcher;`,
@@ -370,8 +368,8 @@ impl<'s, M, R, S> ReadByLine<'s, M, R, S> {
 	require.Contains(t, callTargetsFromRust(g, "src/searcher/glue.rs::ReadByLine<'s, M, R, S>.should_binary_quit"), "src/searcher/mod.rs::BinaryDetection.quit_byte")
 }
 
-// Identical placement to the real tests: rgtest! at file top level
-// (caller is the file node), eqnice! nested inside the closure body.
+// rgtest! at file top level (caller is the file node), eqnice! nested
+// inside the closure body.
 func TestRustReceiverChain_MacroDirCommandTopLevel(t *testing.T) {
 	g := rustReceiverChainGraph(t, map[string]string{
 		"tests/tests.rs": `mod util; mod feature;`,
@@ -391,4 +389,35 @@ rgtest!(t1, |dir: Dir, mut cmd: TestCommand| {
 	})
 	assert.Len(t, rustAnyCallTarget(g, "TestCommand.args"), 1)
 	assert.Len(t, rustAnyCallTarget(g, "TestCommand.stdout"), 1)
+}
+
+// Identical Config/BinaryDetection names in two crates: the alpha
+// caller's binary field has no quit_byte, and the beta type's method
+// must not be reached across the crate boundary. The beta caller's
+// own chain (same-crate identity) still resolves.
+func TestRustReceiverChain_FieldIdentityCrossCrateNegative(t *testing.T) {
+	g := rustReceiverChainGraph(t, map[string]string{
+		"crates/alpha/src/lib.rs": `pub mod model;
+pub struct Core { config: model::Config }
+impl Core {
+    pub fn detect(&self) -> bool { self.config.binary.quit_byte().is_some() }
+}`,
+		"crates/alpha/src/model.rs": `pub struct BinaryDetection;
+impl BinaryDetection { pub fn other(&self) -> bool { false } }
+pub struct Config { pub binary: BinaryDetection }`,
+		"crates/beta/src/lib.rs": `pub mod model;
+pub struct Core { config: model::Config }
+impl Core {
+    pub fn detect(&self) -> bool { self.config.binary.quit_byte().is_some() }
+}`,
+		"crates/beta/src/model.rs": `pub struct BinaryDetection;
+impl BinaryDetection { pub fn quit_byte(&self) -> Option<u8> { None } }
+pub struct Config { pub binary: BinaryDetection }`,
+	})
+	alpha := callTargetsFromRust(g, "crates/alpha/src/lib.rs::Core.detect")
+	assert.NotContains(t, alpha, "crates/beta/src/model.rs::BinaryDetection.quit_byte")
+	for _, to := range alpha {
+		assert.False(t, strings.HasSuffix(to, "BinaryDetection.quit_byte"), "cross-crate credit: %s", to)
+	}
+	require.Contains(t, callTargetsFromRust(g, "crates/beta/src/lib.rs::Core.detect"), "crates/beta/src/model.rs::BinaryDetection.quit_byte")
 }

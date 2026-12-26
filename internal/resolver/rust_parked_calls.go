@@ -94,6 +94,20 @@ func (r *Resolver) rustHome(owner, file, repo string, last graph.FormerTarget, e
 	}
 	named := r.cachedFindNodesByNameInRepoForEdge(owner, repo, e)
 	types := rustTypesInCrate(named, file)
+	// A structural copy in a sibling module is not a move when the caller
+	// explicitly imported the original owner. Its old module must still
+	// declare the type or forward the name to the new declaration.
+	if last.Waits && len(types) != 0 && (e.Meta["rust_resolution"] == "impl_owner_alias" || e.Meta["rust_resolution"] == "receiver_type_alias") {
+		if from := r.rustUsePlace(file); from.ok && r.cachedGetNode(file) != nil {
+			types = slices.DeleteFunc(types, func(t *graph.Node) bool {
+				return !r.rustPathReaches([]string{"self"}, from, t, 4)
+			})
+			if len(types) == 1 {
+				return types[0].FilePath, false
+			}
+			return "", false
+		}
+	}
 	if len(types) == 0 {
 		types = r.rustTypesFrom(file, owner, rustTypes(named))
 	}

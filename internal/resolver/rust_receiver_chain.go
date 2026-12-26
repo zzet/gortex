@@ -192,30 +192,24 @@ func (idx *rustScopeIndex) rustDerefInnerFor(caller *graph.Node, raw string) str
 }
 
 // --- Declared field identity ---------------------------------------------
-// fieldTypesByOwner keys fields by base owner name within a crate, so two
-// same-named types in different modules of one crate (searcher::Config
-// and line_buffer::Config, both with a `binary` field) blank each other.
-// The identity walk below keeps each field's qualified owner identity
-// (resolved through the declaring file's imports) and its verbatim type.
+// fieldByIdentity keys each declaration by its qualified owner as
+// resolved at the declaring file. Lookups are exact: no base-name or
+// cross-crate guessing.
 
-type rustFieldIdentityEntry struct {
-	ownerQualified string
-	ownerBase      string
-	// variant is the enum variant for variant fields (receiver meta
-	// "Error.WithPath"); "" for struct fields. Same-named fields on
-	// different variants carry different declared types.
-	variant       string
-	field         string
-	rawType       string
-	typeQualified string
-	repo          string
-	// node is the declaring field node, used as the producing context
-	// for the next hop (its file wrote the field's type).
-	node *graph.Node
+type rustFieldIdentityKey struct {
+	repo    string
+	crate   string
+	owner   string
+	variant string
+	field   string
 }
 
-// rustFieldVariantOf splits a field receiver spelling into its enum part
-// and variant suffix ("Error.WithPath" -> "Error", "WithPath").
+type rustFieldIdentityEntry struct {
+	rawType       string
+	typeQualified string
+	node          *graph.Node
+}
+
 func rustFieldVariantOf(receiver string) (enumPart, variant string) {
 	if i := strings.LastIndex(receiver, "."); i >= 0 {
 		return receiver[:i], receiver[i+1:]
@@ -223,18 +217,11 @@ func rustFieldVariantOf(receiver string) (enumPart, variant string) {
 	return receiver, ""
 }
 
-// rustFieldIdentityEntries returns this pass's field declarations,
-// built alongside fieldTypesByOwner in buildRustScopeIndex's existing
-// field scan. Per-index storage means a save or a different worktree
-// can never inherit another pass's field identities.
-func (idx *rustScopeIndex) rustFieldIdentityEntries() []rustFieldIdentityEntry {
-	return idx.fieldIdentity
+func (idx *rustScopeIndex) rustFieldEntry(repo, crate, owner, variant, field string) *rustFieldIdentityEntry {
+	return idx.fieldByIdentity[rustFieldIdentityKey{repo: repo, crate: crate, owner: owner, variant: variant, field: field}]
 }
 
-// rustQualifiedType resolves a written type against node's file scope:
-// import-aliased paths keep their resolved source, unqualified local
-// declarations gain their declaring module, and module-relative paths
-// gain the crate root.
+// rustQualifiedType resolves a written type against node's file scope.
 func (idx *rustScopeIndex) rustQualifiedType(node *graph.Node, written string) string {
 	base := rustBaseTypeName(written)
 	if base == "" || node == nil {
@@ -245,11 +232,6 @@ func (idx *rustScopeIndex) rustQualifiedType(node *graph.Node, written string) s
 		return ""
 	}
 	if aliased {
-		// Alias sources are spelled relative to their exporting
-		// module (e.g. `searcher::Config` from lib.rs) while import
-		// sites spell them crate-rooted (`crate::searcher::Config`).
-		// Canonicalize same-crate relatives so identities compare
-		// equal; foreign library heads keep their spelling.
 		head, _, hasSeg := strings.Cut(path, "::")
 		switch head {
 		case "crate", "std", "alloc", "core", "self", "super":
@@ -266,9 +248,7 @@ func (idx *rustScopeIndex) rustQualifiedType(node *graph.Node, written string) s
 	if strings.Contains(path, "::") {
 		head, _, _ := strings.Cut(path, "::")
 		switch head {
-		case "crate":
-			return path
-		case "self", "super":
+		case "crate", "self", "super":
 			return path
 		}
 		return "crate::" + path
@@ -280,168 +260,39 @@ func (idx *rustScopeIndex) rustQualifiedType(node *graph.Node, written string) s
 	return path
 }
 
-// rustQualifiedSuffix reports whether one qualified spelling is a
-// segment suffix of the other (crate::searcher::Config vs
-// searcher::Config), for identities spelled from different files.
-func rustQualifiedSuffix(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	return strings.HasSuffix(a, "::"+b) || strings.HasSuffix(b, "::"+a)
-}
-
-// rustFieldWalkIdentity walks qualified field identities from the
-// caller's owner type. It returns the final qualified type only when
-// every hop is unambiguous for that identity chain.
+// rustFieldWalkIdentity walks exact qualified identities from the
+// caller's owner type; any missing or ambiguous hop fails closed.
 func (idx *rustScopeIndex) rustFieldWalkIdentity(caller *graph.Node, fields []string) string {
-	if got := idx.rustFieldWalkFrom(caller, fields, idx.rustQualifiedType(caller, nodeReceiverType(caller))); got != "" {
-		return got
-	}
-	// Retry from every qualified identity whose base matches the
-	// caller's owner (the computed start can miss when the impl
-	// block's module spelling differs from the declaration's).
-	base := rustBaseTypeName(nodeReceiverType(caller))
-	if i := strings.LastIndex(base, "::"); i >= 0 {
-		base = base[i+2:]
-	}
-	starts := map[string]bool{}
-	for _, e := range idx.rustFieldIdentityEntries() {
-		if e.repo == caller.RepoPrefix && e.ownerBase == base && e.ownerQualified != "" {
-			starts[e.ownerQualified] = true
-		}
-	}
-	results := map[string]bool{}
-	for start := range starts {
-		if got := idx.rustFieldWalkFrom(caller, fields, start); got != "" {
-			results[got] = true
-		}
-	}
-	if len(results) == 1 {
-		for got := range results {
-			return got
-		}
-	}
-	return ""
-}
-
-func (idx *rustScopeIndex) rustFieldWalkFrom(caller *graph.Node, fields []string, start string) string {
-	entries := idx.rustFieldIdentityEntries()
-	if start == "" {
+	cur := idx.rustQualifiedType(caller, nodeReceiverType(caller))
+	if cur == "" {
 		return ""
 	}
-	current := map[string]bool{start: true}
+	crate := rustCrateOf(caller.FilePath)
 	for _, f := range fields {
-		next := map[string]bool{}
-		for _, e := range entries {
-			// Plain self.a.b hops walk struct fields only; variant
-			// fields are reached through #field:<Variant> hops.
-			if e.variant != "" {
-				continue
-			}
-			if e.repo != caller.RepoPrefix || e.field != f {
-				continue
-			}
-			matched := false
-			for q := range current {
-				if q == e.ownerQualified || rustQualifiedSuffix(q, e.ownerQualified) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-			if e.typeQualified != "" {
-				next[e.typeQualified] = true
-			}
-		}
-		if len(next) == 0 {
-			// Fall back to base-name matching for types whose qualified
-			// identity could not be established (synthetic/foreign).
-			for q := range current {
-				base := rustBaseTypeName(q)
-				for _, e := range entries {
-					if e.variant == "" && e.repo == caller.RepoPrefix && e.field == f && e.ownerBase == base && e.typeQualified != "" {
-						next[e.typeQualified] = true
-					}
-				}
-			}
-		}
-		if len(next) == 0 {
+		e := idx.rustFieldEntry(caller.RepoPrefix, crate, cur, "", f)
+		if e == nil || e.typeQualified == "" {
 			return ""
 		}
-		current = next
+		cur = e.typeQualified
 	}
-	if len(current) != 1 {
-		return ""
-	}
-	for q := range current {
-		return q
-	}
-	return ""
+	return cur
 }
 
-// rustFieldRawType returns the verbatim declared field type for a
-// #field chain hop from currentType, when every matching declaration
-// agrees on one raw type.
-func (idx *rustScopeIndex) rustFieldRawType(caller *graph.Node, currentType, field, variant string) (string, *graph.Node) {
-	entries := idx.rustFieldIdentityEntries()
-	qualified := idx.rustQualifiedType(caller, currentType)
-	base := rustBaseTypeName(currentType)
-	if i := strings.LastIndex(base, "::"); i >= 0 {
-		base = base[i+2:]
-	}
-	// Qualified owner matches win; base-name matches are the fallback
-	// for identities that could not be qualified. Variant hops match
-	// only that variant's declarations, plain hops only struct fields.
-	var qualifiedRaws, suffixRaws, baseRaws map[string]bool
-	var qualifiedNode, suffixNode, baseNode *graph.Node
-	for _, e := range entries {
-		if e.repo != caller.RepoPrefix || e.field != field || e.variant != variant {
-			continue
-		}
-		switch {
-		case qualified != "" && e.ownerQualified == qualified:
-			if qualifiedRaws == nil {
-				qualifiedRaws = map[string]bool{}
+// rustFieldRawType returns the verbatim declared type for a #field hop
+// from currentType (resolved in ctx, the producing declaration), plus
+// the declaring field node. Falls back to the unambiguous base index.
+func (idx *rustScopeIndex) rustFieldRawType(ctx *graph.Node, currentType, field, variant string) (string, *graph.Node) {
+	if qualified := idx.rustQualifiedType(ctx, currentType); qualified != "" {
+		key := rustFieldIdentityKey{repo: ctx.RepoPrefix, crate: rustCrateOf(ctx.FilePath), owner: qualified, variant: variant, field: field}
+		if e, ok := idx.fieldByIdentity[key]; ok {
+			if e == nil {
+				return "", nil
 			}
-			if qualifiedNode == nil {
-				qualifiedNode = e.node
-			}
-			qualifiedRaws[e.rawType] = true
-		case qualified != "" && rustQualifiedSuffix(qualified, e.ownerQualified):
-			if suffixRaws == nil {
-				suffixRaws = map[string]bool{}
-			}
-			if suffixNode == nil {
-				suffixNode = e.node
-			}
-			suffixRaws[e.rawType] = true
-		case e.ownerBase == base:
-			if baseRaws == nil {
-				baseRaws = map[string]bool{}
-			}
-			if baseNode == nil {
-				baseNode = e.node
-			}
-			baseRaws[e.rawType] = true
-		}
-	}
-	for _, pair := range []struct {
-		raws map[string]bool
-		node *graph.Node
-	}{{qualifiedRaws, qualifiedNode}, {suffixRaws, suffixNode}, {baseRaws, baseNode}} {
-		if len(pair.raws) == 1 {
-			for r := range pair.raws {
-				return r, pair.node
-			}
-		}
-		if len(pair.raws) > 1 {
-			return "", nil
+			return e.rawType, e.node
 		}
 	}
 	if variant == "" && idx.fieldTypesByOwner != nil {
-		return idx.fieldTypesByOwner[rustFieldKey{repo: caller.RepoPrefix, crate: rustCrateOf(caller.FilePath), owner: rustBaseTypeName(currentType), field: field}], nil
+		return idx.fieldTypesByOwner[rustFieldKey{repo: ctx.RepoPrefix, crate: rustCrateOf(ctx.FilePath), owner: rustBaseTypeName(currentType), field: field}], nil
 	}
 	return "", nil
 }
