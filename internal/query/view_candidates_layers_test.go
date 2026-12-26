@@ -273,9 +273,8 @@ func candidateLanes(e *Engine, query string, limit int, opts QueryOptions) []str
 }
 
 // A request narrowed to one repository must not lose that repository's
-// full-text hits to an exact-name hit of another repository's layer: the
-// layers are searched unscoped, and the store's own exact-name step never lets
-// an out-of-scope exact hit stand in for the scoped answer.
+// full-text hits to an exact-name hit of another repository's layer: an
+// out-of-scope exact hit never stands in for the scoped answer.
 func TestLayeredViewSearchKeepsScopedHitsBesideAnotherRepositorysExactName(t *testing.T) {
 	base := []layeredSymbol{
 		{"beta/b1.go", "BetaWidget", "beta widget", 3},
@@ -291,6 +290,77 @@ func TestLayeredViewSearchKeepsScopedHitsBesideAnotherRepositorysExactName(t *te
 	if len(want) == 0 || !strings.HasSuffix(want[0], "@text") {
 		t.Fatalf("the fresh index gave no scoped full-text hit: %v", want)
 	}
+	if got := candidateLanes(view, "Widget", 10, opts); !slices.Equal(got, want) {
+		t.Fatalf("scoped view candidates = %v, want the fresh index's %v", got, want)
+	}
+}
+
+// scopeRecordingBackend counts the hits a layer's batch search returns that
+// belong to another repository than the one asked for.
+type scopeRecordingBackend struct {
+	*search.SymbolSearcherBackend
+	repo    string
+	limits  []int
+	foreign int
+}
+
+func (b *scopeRecordingBackend) SearchViewBatchContextErr(ctx context.Context, query string, repoAllow []string, peers []search.Backend, limit int) ([][]search.SearchResult, bool, error) {
+	inner := make([]search.Backend, len(peers))
+	for i, peer := range peers {
+		inner[i] = peer.(*scopeRecordingBackend).SymbolSearcherBackend
+	}
+	out, handled, err := b.SymbolSearcherBackend.SearchViewBatchContextErr(ctx, query, repoAllow, inner, limit)
+	b.limits = append(b.limits, limit)
+	for _, hits := range out {
+		for _, hit := range hits {
+			if !strings.HasPrefix(hit.ID, b.repo+"/") {
+				b.foreign++
+			}
+		}
+	}
+	return out, handled, err
+}
+
+// The layers are searched under the request's repositories. A layer full of
+// another repository's stronger hits must not fill the page, or the search
+// stops or reads deeper for hits it then throws away.
+func TestLayeredViewSearchesTheLayersInTheRequestsRepositories(t *testing.T) {
+	base := []layeredSymbol{{"beta/b1.go", "BetaWidget", "beta widget", 3}}
+	commit := layeredCommit{symbols: []layeredSymbol{
+		{"beta/b2.go", "WidgetPool", "widget pool of the beta repository", 3},
+	}}
+	for i := range 60 {
+		commit.symbols = append(commit.symbols, layeredSymbol{fmt.Sprintf("alpha/a%02d.go", i), fmt.Sprintf("WidgetAlpha%02d", i), "widget widget", 3})
+	}
+	view := newLayeredViewEngine(t, base, []layeredCommit{commit})
+	layer := view.viewLayers[0]
+	recorder := &scopeRecordingBackend{SymbolSearcherBackend: layer.Search.(*search.SymbolSearcherBackend), repo: "beta"}
+	view.viewLayers = []ViewLayerSource{{Search: recorder, Layer: layer.Layer}}
+	fresh := newFreshEngine(t, layeredFinalTree(base, []layeredCommit{commit}))
+	opts := QueryOptions{RepoAllow: map[string]bool{"beta": true}}
+
+	want := candidateLanes(fresh, "widget", 5, opts)
+	if got := candidateLanes(view, "widget", 5, opts); !slices.Equal(got, want) {
+		t.Fatalf("scoped view candidates = %v, want the fresh index's %v", got, want)
+	}
+	if recorder.foreign != 0 || len(recorder.limits) != 1 {
+		t.Fatalf("the layer returned %d hits of another repository in %d reads, want none in one", recorder.foreign, len(recorder.limits))
+	}
+}
+
+// An exact name in one of the request's repositories answers alone, as it does
+// in a fresh index of the same tree.
+func TestLayeredViewSearchAppliesTheExactRuleInTheRequestsRepositories(t *testing.T) {
+	base := []layeredSymbol{
+		{"beta/b1.go", "BetaWidget", "beta widget", 3},
+		{"alpha/a0.go", "WidgetOther", "widget other", 3},
+	}
+	commits := []layeredCommit{{symbols: []layeredSymbol{{"beta/b2.go", "Widget", "widget", 3}}}}
+	view := newLayeredViewEngine(t, base, commits)
+	fresh := newFreshEngine(t, layeredFinalTree(base, commits))
+	opts := QueryOptions{RepoAllow: map[string]bool{"beta": true}}
+
+	want := candidateLanes(fresh, "Widget", 10, opts)
 	if got := candidateLanes(view, "Widget", 10, opts); !slices.Equal(got, want) {
 		t.Fatalf("scoped view candidates = %v, want the fresh index's %v", got, want)
 	}

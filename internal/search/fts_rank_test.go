@@ -334,7 +334,7 @@ func TestViewGenerationsRankInMemoryLikeTheStore(t *testing.T) {
 	gens := []int64{1, 2, 3, 4}
 	for _, q := range []string{"config", "checkout route", "load config"} {
 		store.sql = 0
-		got, err := search.SearchViewGenerationsForTest(ctx, store, q, gens, 17)
+		got, err := search.SearchViewGenerationsForTest(ctx, store, q, nil, gens, 17)
 		if err != nil {
 			t.Fatal(err)
 		}

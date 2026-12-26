@@ -1134,7 +1134,7 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 			fetchLimit*2,
 			textResults,
 			refillBase,
-			viewTextScope{repoScoped: len(repoAllowList(opts.RepoAllow)) > 0, baseUnscored: baseUnscored},
+			viewTextScope{repoAllow: repoAllowList(opts.RepoAllow), baseUnscored: baseUnscored},
 		)
 		if err != nil {
 			return nil, err
