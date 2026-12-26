@@ -12,7 +12,8 @@ import (
 // emitRustVariantUses preserves the enum, variant and optional payload field
 // together. A field name alone is not enough to distinguish enum payloads.
 func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte, result *parser.ExtractionResult) {
-	seen := map[string]bool{}
+	seen := map[string]*graph.Edge{}
+	literals := rustLiteralEdges(result.Edges)
 	scopes := rustVariantScopes{src: src, blocks: map[rustVariantByteRange]map[string]bool{}}
 	owners := make(map[rustVariantFunction]string)
 	for _, n := range result.Nodes {
@@ -30,7 +31,27 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 	emit := func(path, field string, n *sitter.Node) {
 		path = strings.Join(strings.Fields(path), "")
 		typePath, variant, ok := splitRustLastPath(path)
-		if !ok || strings.HasPrefix(typePath, "::") || !isRustCapitalized(rustLastPathSegment(typePath)) || !isRustCapitalized(variant) || strings.ContainsAny(path, "<>[]()") {
+		prefix := "rust_variant::"
+		// Struct patterns don't have a variant segment. Keep their complete
+		// spelling for the same scope proof as Enum::Variant patterns.
+		self := path == "Self"
+		if !ok || !isRustCapitalized(rustLastPathSegment(typePath)) {
+			if field != "" {
+				return
+			}
+			switch n.Parent().Type() {
+			case "struct_pattern", "tuple_struct_pattern", "struct_expression", "call_expression":
+			default:
+				return
+			}
+			if self {
+				path = rustShapeSelf(n, src)
+			}
+			prefix, typePath = "rust_struct::", path
+		} else if !isRustCapitalized(variant) {
+			return
+		}
+		if strings.HasPrefix(path, "::") || !isRustCapitalized(rustLastPathSegment(typePath)) || strings.ContainsAny(path, "<>[]()") {
 			return
 		}
 		head, _, _ := strings.Cut(typePath, "::")
@@ -44,14 +65,28 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 		}
 		line := int(n.StartPoint().Row) + 1
 		owner := rustVariantFunctionOwner(n, src, owners, fileID)
-		target := "unresolved::rust_variant::" + path
+		if prefix == "rust_struct::" && !self {
+			switch n.Parent().Type() {
+			case "struct_expression", "call_expression":
+				if e := literals[rustLiteralKey{owner, line, rustLastPathSegment(path)}]; e != nil {
+					markRustShapeSite(e, n, src)
+					return
+				}
+			}
+		}
+		target := "unresolved::" + prefix + path
 		if field != "" {
 			target += "." + field
 		}
 		key := owner + "\x00" + target + "\x00" + strconv.Itoa(line)
-		if !seen[key] {
-			seen[key] = true
-			result.Edges = append(result.Edges, &graph.Edge{From: owner, To: target, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred})
+		e := seen[key]
+		if e == nil {
+			e = &graph.Edge{From: owner, To: target, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred}
+			seen[key] = e
+			result.Edges = append(result.Edges, e)
+		}
+		if field == "" {
+			markRustShapeSite(e, n, src)
 		}
 	}
 	// One walk: imports and declarations apply to the whole file, so macro
@@ -66,11 +101,28 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, src []byte,
 			return false
 		case "mod_item":
 			imports.decls[imports.text(n.ChildByFieldName("name"))] = n.Type()
+		case "call_expression":
+			if fn := n.ChildByFieldName("function"); fn != nil && fn.Type() == "identifier" {
+				if path := fn.Content(src); isRustCapitalized(path) {
+					emit(path, "", fn)
+				}
+			}
+		case "scoped_identifier":
+			// Tuple constructors and unit variants don't have a struct body.
+			if leaf := n.ChildByFieldName("name"); leaf != nil && isRustCapitalized(leaf.Content(src)) {
+				switch n.Parent().Type() {
+				case "call_expression", "match_pattern", "let_condition", "arguments", "return_expression", "let_declaration", "block", "match_arm", "field_initializer":
+					emit(n.Content(src), "", n)
+				}
+			}
 		case "struct_expression":
 			name, body := n.ChildByFieldName("name"), n.ChildByFieldName("body")
-			if name != nil && body != nil && name.Type() == "scoped_type_identifier" {
+			if name != nil && body != nil {
 				path := name.Content(src)
 				emit(path, "", name)
+				if name.Type() != "scoped_type_identifier" {
+					break
+				}
 				for child := range body.NamedChildren() {
 					var field *sitter.Node
 					switch child.Type() {
@@ -172,8 +224,12 @@ func (s rustVariantScopes) blockNames(block *sitter.Node) map[string]bool {
 		if item.Type() == "use_declaration" {
 			uses.addUse(item.ChildByFieldName("argument"), "")
 		}
-		if name := item.ChildByFieldName("name"); name != nil {
-			names[name.Content(s.src)] = true
+		// A block's tail expression can also have a name (e.g. Packet { ... }).
+		// Only declarations can shadow a type for the rest of the block.
+		if strings.HasSuffix(item.Type(), "_item") || item.Type() == "extern_crate_declaration" {
+			if name := item.ChildByFieldName("name"); name != nil {
+				names[name.Content(s.src)] = true
+			}
 		}
 	}
 	for name := range uses.imports {

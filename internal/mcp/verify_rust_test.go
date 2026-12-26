@@ -61,6 +61,44 @@ impl serde::Serialize for X {
 	require.Contains(t, modified.Detail, "unresolved Rust trait override Display.fmt")
 }
 
+func TestChangeSessionRustShape(t *testing.T) {
+	const id = "src/lib.rs::Event"
+	const old = "enum Event { Stop, Wait }"
+	const proposed = "enum Event { Wait }"
+	index := func(decl string) *graph.Graph {
+		t.Helper()
+		file, err := languages.NewRustExtractor().Extract("src/lib.rs", []byte(decl+"\nfn stop() -> Event { Event::Stop }"))
+		require.NoError(t, err)
+		if file.Tree != nil {
+			defer file.Tree.Close()
+		}
+		g := graph.New()
+		g.AddBatch(file.Nodes, file.Edges)
+		resolver.ResolveRustScopeCalls(g)
+		return g
+	}
+	g := index(old)
+	run := changeRun{s: gateServer(t, g), st: &changeState{}, reader: g, tree: &changeObservation{}}
+	proposal := changeProposal{Target: changeTarget{ID: id, File: "src/lib.rs"}, Signature: proposed}
+	proposal.ShapeHash, _ = g.GetNode(id).Meta["rust_decl_hash"].(string)
+	run.checkProposal(t.Context(), &proposal, true, nil)
+	require.Equal(t, changeIncompatible, proposal.Check.State)
+	require.Contains(t, proposal.Check.Detail, "relations.references")
+	require.False(t, proposal.Check.Complete)
+	require.Len(t, proposal.Check.Sites, 1)
+	require.Equal(t, "src/lib.rs::stop", proposal.Check.Sites[0].SymbolID)
+
+	// The removed variant is no longer resolvable. That must not erase the
+	// predicted conflict or convert the now-identical proposal to a pass.
+	run.files = []changeFile{}
+	run.reader = index(proposed)
+	_, _, ok := run.checkProposal(t.Context(), &proposal, true, map[string]bool{"src/lib.rs": true})
+	require.False(t, ok)
+	require.Equal(t, "matches", proposal.Outcome)
+	require.Equal(t, changeIncompatible, proposal.Check.State)
+	require.Len(t, proposal.Unconfirmed, 1)
+}
+
 func TestFacadeVerifyRustUnknown(t *testing.T) {
 	const id = "lib.rs::first"
 	const other = "lib.rs::second"

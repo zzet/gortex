@@ -5,6 +5,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/rustshape"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 	"github.com/zzet/gortex/internal/parser/tsitter/rust"
 )
@@ -1418,6 +1419,7 @@ func (e *RustExtractor) emitStruct(m parser.QueryResult, filePath, fileID string
 	}
 	containers.register(def.Node, id)
 	meta := map[string]any{"visibility": rustVisibility(def.Node, src)}
+	rustshape.Stamp(meta, def.Node, src)
 	applyRustScopeMod(meta, def.Node, src)
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
@@ -1449,6 +1451,7 @@ func (e *RustExtractor) emitEnum(m parser.QueryResult, filePath, fileID string, 
 		"type_flavor": "enum",
 		"visibility":  rustVisibility(def.Node, src),
 	}
+	rustshape.Stamp(meta, def.Node, src)
 	applyRustScopeMod(meta, def.Node, src)
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
@@ -1537,6 +1540,7 @@ func (e *RustExtractor) emitVariant(m parser.QueryResult, filePath string, src [
 		Language:  "rust",
 		Meta:      map[string]any{"receiver": enumName, "kind": "enum_variant"},
 	})
+	rustshape.Stamp(result.Nodes[len(result.Nodes)-1].Meta, def.Node, src)
 	result.Edges = append(result.Edges, &graph.Edge{
 		From: variantID, To: enumID, Kind: graph.EdgeMemberOf,
 		FilePath: filePath, Line: def.StartLine + 1,

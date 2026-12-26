@@ -8,12 +8,14 @@ import (
 )
 
 const rustVariantPrefix = "rust_variant::"
+const rustStructPrefix = "rust_struct::"
 const rustAbsoluteImport = "!absolute"
 
 var rustAbsoluteUseGroupItem = regexp.MustCompile(`([,{]\s*)::`)
 
 func rustVariantReferenceCandidate(e graph.FrameworkCensusEdge) bool {
-	return strings.HasPrefix(graph.UnresolvedName(e.To), rustVariantPrefix)
+	name := graph.UnresolvedName(e.To)
+	return strings.HasPrefix(name, rustVariantPrefix) || strings.HasPrefix(name, rustStructPrefix)
 }
 
 func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates) int {
@@ -28,13 +30,16 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 		if e == nil {
 			continue
 		}
-		path, ok := strings.CutPrefix(graph.UnresolvedName(e.To), rustVariantPrefix)
-		if !ok {
-			continue
-		}
-		i := strings.LastIndex(path, "::")
-		if i < 0 {
-			continue
+		name := graph.UnresolvedName(e.To)
+		path, isStruct := strings.CutPrefix(name, rustStructPrefix)
+		var member string
+		if !isStruct {
+			qualified, ok := strings.CutPrefix(name, rustVariantPrefix)
+			i := strings.LastIndex(qualified, "::")
+			if !ok || i < 0 {
+				continue
+			}
+			path, member = qualified[:i], qualified[i+2:]
 		}
 		caller := g.GetNode(e.From)
 		if caller == nil || caller.Language != "rust" {
@@ -48,20 +53,21 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 			aliases = newRustTypeAliasIndexWithPath(g, rustVariantImportEvidence)
 			aliasesBuilt = true
 		}
-		owner := rustNamedTypeInScope(g, aliases, caller, path[:i])
-		if owner == nil {
+		target := rustNamedTypeInScope(g, aliases, caller, path)
+		if target == nil || (isStruct && target.Meta["type_flavor"] != "struct") {
 			continue
 		}
-		variant, field, _ := strings.Cut(path[i+2:], ".")
-		variantNode := g.GetNode(owner.ID + "." + variant)
-		if variantNode == nil || variantNode.Kind != graph.KindVariable || variantNode.Meta["kind"] != "enum_variant" {
-			continue
-		}
-		target := variantNode
-		if field != "" {
-			target = g.GetNode(variantNode.ID + "." + field)
-			if target == nil || target.Kind != graph.KindField {
+		if !isStruct {
+			variant, field, _ := strings.Cut(member, ".")
+			target = g.GetNode(target.ID + "." + variant)
+			if target == nil || target.Kind != graph.KindVariable || target.Meta["kind"] != "enum_variant" {
 				continue
+			}
+			if field != "" {
+				target = g.GetNode(target.ID + "." + field)
+				if target == nil || target.Kind != graph.KindField {
+					continue
+				}
 			}
 		}
 		oldTo := e.To

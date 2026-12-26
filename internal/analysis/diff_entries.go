@@ -250,6 +250,9 @@ const (
 // CompareSignature compares a proposal with the indexed declaration, using the
 // parameter rules of VerifyChanges. It reads no callers.
 func CompareSignature(g graph.Reader, node *graph.Node, proposed string) SignatureMatch {
+	if HasRustTypeShape(node) {
+		return compareRustShape(node, proposed)
+	}
 	stored, _ := node.Meta["signature"].(string)
 	stored, proposed = strings.Join(strings.Fields(stored), " "), strings.Join(strings.Fields(proposed), " ")
 	if stored == "" || proposed == "" {
