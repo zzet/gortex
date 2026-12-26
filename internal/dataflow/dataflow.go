@@ -32,12 +32,11 @@
 package dataflow
 
 import (
-	"slices"
+	"context"
 	"sort"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
-	"github.com/zzet/gortex/internal/query"
 )
 
 // DefaultMaxDepth bounds how far BFS will look — each hop on a
@@ -115,7 +114,8 @@ func (e *Engine) WithRefiner(r *Refiner) *Engine {
 //
 // maxDepth and maxPaths are clamped to safe defaults when zero.
 func (e *Engine) FlowBetween(sourceID, sinkID string, maxDepth, maxPaths int) []Path {
-	return e.FlowBetweenWithTier(sourceID, sinkID, maxDepth, maxPaths, "")
+	paths, _ := e.FlowBetweenWithTier(context.Background(), sourceID, sinkID, maxDepth, maxPaths, "")
+	return paths
 }
 
 // FlowBetweenWithTier is FlowBetween with an additional provenance
@@ -124,12 +124,20 @@ func (e *Engine) FlowBetween(sourceID, sinkID string, maxDepth, maxPaths int) []
 // produce a fully-resolved path. Empty minTier disables the filter
 // (identical to FlowBetween). The per-step Tier label is stamped on
 // every retained EdgeStep so callers do not need to recompute it.
-func (e *Engine) FlowBetweenWithTier(sourceID, sinkID string, maxDepth, maxPaths int, minTier string) []Path {
+func (e *Engine) FlowBetweenWithTier(ctx context.Context, sourceID, sinkID string, maxDepth, maxPaths int, minTier string) ([]Path, error) {
 	if e == nil || e.g == nil || sourceID == "" || sinkID == "" {
-		return nil
+		return nil, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return e.newFlowSearch(ctx, minTier).paths(sourceID, newSinkWalk(sinkID), maxDepth, maxPaths)
+}
+
+func (s *flowSearch) paths(sourceID string, walk *sinkWalk, maxDepth, maxPaths int) ([]Path, error) {
+	sinkID := walk.sinkID
 	if sourceID == sinkID {
-		return []Path{{IDs: []string{sourceID}, Confidence: 1}}
+		return []Path{{IDs: []string{sourceID}, Confidence: 1}}, nil
 	}
 	if maxDepth <= 0 {
 		maxDepth = DefaultMaxDepth
@@ -139,11 +147,11 @@ func (e *Engine) FlowBetweenWithTier(sourceID, sinkID string, maxDepth, maxPaths
 	}
 
 	// DFS with depth bound. We track the current path's node set
-	// to prevent cycles. Memoisation by (node, depth) would help
-	// pathological graphs but the maxDepth cap is already
-	// effective on real codebases — the typical taint walk hits
-	// 4-6 hops before either landing on the sink or running out
-	// of frontier.
+	// to prevent cycles.
+	near, err := s.reach(sourceID, walk, maxDepth)
+	if err != nil {
+		return nil, err
+	}
 	var paths []Path
 	visited := make(map[string]bool, 32)
 	stack := []string{sourceID}
@@ -152,26 +160,24 @@ func (e *Engine) FlowBetweenWithTier(sourceID, sinkID string, maxDepth, maxPaths
 
 	var dfs func(nodeID string, depth int)
 	dfs = func(nodeID string, depth int) {
-		if len(paths) >= maxPaths {
+		if err != nil || len(paths) >= maxPaths {
 			return
 		}
 		if depth >= maxDepth {
 			return
 		}
-		out := slices.DeleteFunc(e.g.GetOutEdges(nodeID), func(ed *graph.Edge) bool {
-			return !graph.IsDataflowKind(ed.Kind)
-		})
-		// maxPaths stops the walk, so the order edges are followed in
-		// decides which paths come back.
-		query.SortEdgesForPage(out)
+		var out []*graph.Edge
+		if out, err = s.outEdges(nodeID); err != nil {
+			return
+		}
 		for _, ed := range out {
 			if visited[ed.To] {
 				continue
 			}
-			origin := edgeOrigin(ed)
-			if minTier != "" && !graph.MeetsMinTier(origin, minTier) {
+			if ed.To != sinkID && !walk.within(near, ed.To, maxDepth-depth-1) {
 				continue
 			}
+			origin := edgeOrigin(ed)
 			step := EdgeStep{
 				From:   ed.From,
 				To:     ed.To,
@@ -204,19 +210,22 @@ func (e *Engine) FlowBetweenWithTier(sourceID, sinkID string, maxDepth, maxPaths
 		}
 	}
 	dfs(sourceID, 0)
+	if err != nil {
+		return nil, err
+	}
 
 	// CFG-backed refinement: judge same-function value_flow hops
 	// with reaching-definition chains before ranking, so pruned
 	// paths sink below confirmed ones.
-	if e.refiner != nil {
-		e.refiner.refinePaths(paths)
+	if s.refiner != nil {
+		s.refiner.refinePaths(paths)
 	}
 
 	rankPaths(paths)
 	if len(paths) > maxPaths {
 		paths = paths[:maxPaths]
 	}
-	return paths
+	return paths, nil
 }
 
 // edgeOrigin returns the stamped Origin on an edge, falling back to
@@ -469,15 +478,19 @@ type TaintFinding struct {
 // that lands in any argument of DBQuery", not the function
 // itself (which has no incoming dataflow).
 func (e *Engine) TaintPaths(sourcePattern, sinkPattern TaintPattern, maxDepth, limit int) []TaintFinding {
-	return e.TaintPathsWithTier(sourcePattern, sinkPattern, maxDepth, limit, "")
+	findings, _ := e.TaintPathsWithTier(context.Background(), sourcePattern, sinkPattern, maxDepth, limit, "")
+	return findings
 }
 
 // TaintPathsWithTier is TaintPaths with the same per-edge provenance
 // filter as FlowBetweenWithTier; empty minTier preserves the legacy
 // behavior.
-func (e *Engine) TaintPathsWithTier(sourcePattern, sinkPattern TaintPattern, maxDepth, limit int, minTier string) []TaintFinding {
+func (e *Engine) TaintPathsWithTier(ctx context.Context, sourcePattern, sinkPattern TaintPattern, maxDepth, limit int, minTier string) ([]TaintFinding, error) {
 	if e == nil || e.g == nil {
-		return nil
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if maxDepth <= 0 {
 		maxDepth = DefaultMaxDepth
@@ -488,8 +501,16 @@ func (e *Engine) TaintPathsWithTier(sourcePattern, sinkPattern TaintPattern, max
 	sources := e.ResolveCandidates(sourcePattern, 0)
 	rawSinks := e.ResolveCandidates(sinkPattern, 0)
 	sinks := e.expandSinkCandidates(rawSinks)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(sources) == 0 || len(sinks) == 0 {
-		return nil
+		return nil, nil
+	}
+	search := e.newFlowSearch(ctx, minTier)
+	walks := make(map[string]*sinkWalk, len(sinks))
+	for _, sink := range sinks {
+		walks[sink.ID] = newSinkWalk(sink.ID)
 	}
 	var findings []TaintFinding
 	for _, src := range sources {
@@ -497,7 +518,10 @@ func (e *Engine) TaintPathsWithTier(sourcePattern, sinkPattern TaintPattern, max
 			if src.ID == sink.ID {
 				continue
 			}
-			paths := e.FlowBetweenWithTier(src.ID, sink.ID, maxDepth, DefaultMaxPaths, minTier)
+			paths, err := search.paths(src.ID, walks[sink.ID], maxDepth, DefaultMaxPaths)
+			if err != nil {
+				return nil, err
+			}
 			if len(paths) == 0 {
 				continue
 			}
@@ -518,7 +542,7 @@ func (e *Engine) TaintPathsWithTier(sourcePattern, sinkPattern TaintPattern, max
 	if len(findings) > limit {
 		findings = findings[:limit]
 	}
-	return findings
+	return findings, nil
 }
 
 // expandSinkCandidates appends every parameter node of every
