@@ -21,8 +21,8 @@ import (
 // declaration. It is the one place that decides which references remember their target:
 // those of all languages.
 type TargetMarks struct {
-	nodes  []*graph.Node
-	byName map[string]string
+	nodes []*graph.Node
+	marks map[string]string
 }
 
 // NewTargetMarks returns the TargetMarks for a file that had these nodes.
@@ -32,41 +32,61 @@ func NewTargetMarks(nodes []*graph.Node) *TargetMarks {
 
 // Note marks e, which the save has just parked and which had this target.
 func (m *TargetMarks) Note(e *graph.Edge, target *graph.Node) {
-	if m.byName == nil {
-		m.byName = declarationMarks(m.nodes)
+	if m.marks == nil {
+		m.marks = declarationMarks(m.nodes)
 	}
-	graph.MarkRestub(e, m.byName[target.Name], target.FilePath)
+	graph.MarkRestub(e, m.marks[target.ID], target.FilePath)
 }
 
-// declarationMarks returns a checksum for each name that the nodes of a file
-// declare: of the IDs, kinds, modules, signatures and visibilities of its declarations
-// and of the types of their parameters. An ID does not say enough, because the first of
-// some overloads has the plain ID, whichever it is, and the others have their lines.
+// declarationMarks returns a checksum for each declaration among the nodes of a file, by
+// its ID: of the ID, kind, module, signature, visibility and parameters of it and of all
+// the others with its name. An ID does not say enough, because the first of some overloads
+// has the plain ID, whichever it is, and the others have their lines. The line is left out,
+// since it changes with every line inserted above, unless nothing else tells two apart.
 func declarationMarks(nodes []*graph.Node) map[string]string {
-	lines, names := make(map[string][]string), make(map[string]string, len(nodes))
+	params := make(map[string][]string)
+	for _, n := range nodes {
+		if n != nil && n.Kind == graph.KindParam {
+			owner, name, _ := strings.Cut(n.ID, "#param:")
+			params[owner] = append(params[owner], fmt.Sprint(name, "\t", n.Meta["type"]))
+		}
+	}
+	declared := make(map[string][]*graph.Node)
 	for _, n := range nodes {
 		if n != nil && n.Name != "" && n.Kind != graph.KindParam && graph.IsReferenceableSymbol(n.Kind) {
-			names[n.ID] = n.Name
-			lines[n.Name] = append(lines[n.Name], fmt.Sprint(n.ID, "\t", n.Kind, "\t", n.Meta["scope_mod"], "\t", n.Meta["signature"], "\t", n.Meta["visibility"]))
+			declared[n.Name] = append(declared[n.Name], n)
 		}
 	}
-	for _, n := range nodes {
-		if n == nil || n.Kind != graph.KindParam {
-			continue
+	marks := make(map[string]string, len(nodes))
+	for _, same := range declared {
+		texts := make([]string, len(same))
+		for _, id := range []func(string) string{idWithoutLine, func(id string) string { return id }} {
+			for i, n := range same {
+				slices.Sort(params[n.ID])
+				texts[i] = fmt.Sprint(id(n.ID), "\t", n.Kind, "\t", n.Meta["scope_mod"], "\t", n.Meta["signature"], "\t", n.Meta["visibility"], "\t", params[n.ID])
+			}
+			all := slices.Sorted(slices.Values(texts))
+			for i, n := range same {
+				sum := fnv.New64a()
+				sum.Write([]byte(texts[i] + "\n" + strings.Join(all, "\n")))
+				marks[n.ID] = strconv.FormatUint(sum.Sum64(), 36)
+			}
+			if len(slices.Compact(all)) == len(same) {
+				break
+			}
 		}
-		owner, _, _ := strings.Cut(n.ID, "#param:")
-		if name := names[owner]; name != "" {
-			lines[name] = append(lines[name], fmt.Sprint(n.ID, "\t", n.Meta["type"]))
-		}
-	}
-	marks := make(map[string]string, len(lines))
-	for name, of := range lines {
-		slices.Sort(of)
-		sum := fnv.New64a()
-		sum.Write([]byte(strings.Join(of, "\n")))
-		marks[name] = strconv.FormatUint(sum.Sum64(), 36)
 	}
 	return marks
+}
+
+// idWithoutLine returns the ID of a declaration without the line that tells it from
+// another one of its name.
+func idWithoutLine(id string) string {
+	i := strings.LastIndex(id, "_L")
+	if i < 0 || strings.Trim(id[i+2:], "0123456789") != "" {
+		return id
+	}
+	return id[:i]
 }
 
 // linkFormerTarget links e to a target that went away with an earlier save, if that is
@@ -83,9 +103,12 @@ func (r *Resolver) linkFormerTarget(e *graph.Edge, stats *ResolveStats) bool {
 	}
 	named := r.cachedFindNodesByNameInRepoForEdge(selectorCallName(e.To), caller.RepoPrefix, e)
 	for _, link := range former {
-		if slices.ContainsFunc(named, func(n *graph.Node) bool {
-			return n != nil && n.ID == link.ID && r.declarationMark(n) == link.Mark
-		}) {
+		id := idWithoutLine(link.ID)
+		i := slices.IndexFunc(named, func(n *graph.Node) bool {
+			return n != nil && (n.ID == link.ID || link.Mark != "" && idWithoutLine(n.ID) == id) && r.declarationMark(n) == link.Mark
+		})
+		if i >= 0 {
+			link.ID = named[i].ID // with another line in it, maybe
 			graph.RegainTarget(e, link)
 			stats.Resolved++
 			return true
@@ -94,7 +117,7 @@ func (r *Resolver) linkFormerTarget(e *graph.Edge, stats *ResolveStats) bool {
 	return false
 }
 
-// declarationMark returns the mark of the name of n in its file, as it is now.
+// declarationMark returns the mark of n, as its file is now.
 func (r *Resolver) declarationMark(n *graph.Node) string {
 	r.targetMarksMu.Lock()
 	defer r.targetMarksMu.Unlock()
@@ -106,7 +129,7 @@ func (r *Resolver) declarationMark(n *graph.Node) string {
 		marks = declarationMarks(r.graph.GetFileNodes(n.FilePath))
 		r.targetMarks[n.FilePath] = marks
 	}
-	return marks[n.Name]
+	return marks[n.ID]
 }
 
 func (r *Resolver) clearTargetMarks() {

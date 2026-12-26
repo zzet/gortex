@@ -69,6 +69,43 @@ func TestReferenceGoesBackToItsTarget(t *testing.T) {
 	}
 }
 
+// The ID of all overloads but the first contains their line.
+func TestReferenceGoesBackToAnOverloadOnAnotherLine(t *testing.T) {
+	const area, calls = "app/lib/Area.java", "app/lib/Calls.java"
+	overloads := func(signatures ...string) []*graph.Node { // by ID, signature
+		var all []*graph.Node
+		for i := 0; i < len(signatures); i += 2 {
+			all = append(all, &graph.Node{ID: area + "::Area." + signatures[i], Kind: graph.KindMethod, Name: "width", FilePath: area, Language: "java", RepoPrefix: "app",
+				Meta: map[string]any{"signature": signatures[i+1]}})
+		}
+		return all
+	}
+	for _, tc := range []struct {
+		name        string
+		before, now []*graph.Node
+		want        []string // for each one before
+	}{
+		{"below a new line", overloads("width", "width(a)", "width_L9", "width(a, b)"), overloads("width", "width(a)", "width_L10", "width(a, b)"), []string{"width", "width_L10"}},
+		{"in another order", overloads("width", "width(a)", "width_L9", "width(a, b)"), overloads("width", "width(a, b)", "width_L12", "width(a)"), []string{"width_L12", "width"}},
+		{"one of them changed", overloads("width", "width(a)", "width_L9", "width(a, b)"), overloads("width", "width(a)", "width_L10", "width(a, c)"), []string{"", ""}},
+		{"nothing tells them apart, below a new line", overloads("width", "width(a)", "width_L9", "width(a)"), overloads("width", "width(a)", "width_L10", "width(a)"), []string{"", ""}},
+		{"nothing tells them apart, on the same lines", overloads("width", "width(a)", "width_L9", "width(a)"), overloads("width", "width(a)", "width_L9", "width(a)"), []string{"width", "width_L9"}},
+	} {
+		for i, target := range tc.before {
+			g := graph.New()
+			g.AddBatch(append(tc.now, &graph.Node{ID: calls + "::Calls.run", Kind: graph.KindMethod, Name: "run", FilePath: calls, Language: "java", RepoPrefix: "app"}), nil)
+			call := &graph.Edge{From: calls + "::Calls.run", To: target.ID, Kind: graph.EdgeCalls, FilePath: calls, Line: 3}
+			graph.StashRestubProvenance(call)
+			NewTargetMarks(tc.before).Note(call, target)
+			call.To = graph.UnresolvedMarker + "width"
+			require.Equal(t, tc.want[i] != "", New(g).linkFormerTarget(call, &ResolveStats{}), "%s, %s", tc.name, target.ID)
+			if tc.want[i] != "" {
+				require.Equal(t, area+"::Area."+tc.want[i], call.To, tc.name)
+			}
+		}
+	}
+}
+
 // A reference that a rule has linked elsewhere while its target was away goes back when
 // that target goes away in turn, as with a type that has another name for a while.
 func TestReferenceRemembersTheTargetBefore(t *testing.T) {
