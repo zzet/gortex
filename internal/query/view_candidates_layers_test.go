@@ -366,6 +366,39 @@ func TestLayeredViewSearchAppliesTheExactRuleInTheRequestsRepositories(t *testin
 	}
 }
 
+// If a base corpus was searched unscoped while generations were narrowed to
+// repoAllow, an out-of-scope exact hit from the base must not wipe out in-scope
+// full-text hits from the layers.
+func TestLayeredViewSearchBaseUnscopedProtectsLayerHitsFromOutOfScopeExactHit(t *testing.T) {
+	base := []layeredSymbol{
+		{"alpha/a1.go", "Widget", "widget", 3},
+	}
+	commits := []layeredCommit{{symbols: []layeredSymbol{
+		{"beta/b1.go", "BetaWidget", "beta widget", 3},
+	}}}
+	view := newLayeredViewEngine(t, base, commits)
+
+	unscopedBase := []search.SearchResult{{ID: "alpha/a1.go::Widget", Score: graph.SymbolExactNameScore}}
+	got, err := view.viewTextCandidatesContextErr(
+		context.Background(),
+		"Widget",
+		10,
+		unscopedBase,
+		nil,
+		viewTextScope{repoAllow: []string{"beta"}, baseUnscoped: true},
+	)
+	if err != nil {
+		t.Fatalf("viewTextCandidatesContextErr: %v", err)
+	}
+	var ids []string
+	for _, h := range got {
+		ids = append(ids, h.ID)
+	}
+	if !slices.Contains(ids, "beta/b1.go::BetaWidget") {
+		t.Fatalf("layer hit dropped when base was unscoped: %v", ids)
+	}
+}
+
 // A mask the stack does not carry, such as an editor buffer over the view,
 // hides a hit only when candidates are materialised. The exact-name rule must
 // not treat an exact hit that mask hides as the view's answer and throw the

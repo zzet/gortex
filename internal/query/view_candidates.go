@@ -113,7 +113,7 @@ func requestViewTextBatchErr(
 			return nil, true, err
 		}
 	} else if batcher, ok := peers[0].(search.ContextViewBatchSearcherBackend); ok {
-		batched, handled = batcher.SearchViewBatchContext(ctx, query, peers, limit)
+		batched, handled = batcher.SearchViewBatchContext(ctx, query, repoAllow, peers, limit)
 	}
 	if !handled {
 		return nil, false, nil
@@ -186,6 +186,9 @@ type viewTextScope struct {
 	// repoAllow holds the request's repositories, empty for all of them. The
 	// indexed corpus was searched narrowed to it, and so are the generations.
 	repoAllow []string
+	// baseUnscoped: repoAllow is non-empty, yet the indexed corpus was
+	// searched without it (a base backend lacking scoped bundles).
+	baseUnscoped bool
 	// baseUnscored: the indexed corpus's hits came from a lane whose scores
 	// are not the table's own, such as a fused text and vector answer.
 	baseUnscored bool
@@ -224,10 +227,11 @@ func (e *Engine) viewTextCandidatesContextErr(
 	scored := handled && (!scope.baseUnscored || len(base) == 0) && e.viewScoresComparable()
 	// The exact-name rule needs every corpus searched under the same scope and
 	// every mask that later hides a hit. The batch searches the generations
-	// under the scope of the indexed corpus, so no exact hit is out of scope. A
-	// mask the stack does not carry (an editor buffer over the view) hides a
-	// hit only at materialisation, after the rule has acted on it.
-	exactTier := scored && !e.layersBeyondView()
+	// under the scope of the indexed corpus, so no exact hit is out of scope
+	// unless the base corpus itself fell back to an unscoped search. A mask
+	// the stack does not carry (an editor buffer over the view) hides a hit
+	// only at materialisation, after the rule has acted on it.
+	exactTier := scored && (!scope.baseUnscoped || len(base) == 0) && !e.layersBeyondView()
 	if handled {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
