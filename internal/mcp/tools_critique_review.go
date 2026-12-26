@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -178,16 +179,55 @@ func (s *Server) critiqueFindingsFor(ctx context.Context, req mcp.CallToolReques
 	return findings, err
 }
 
-func (s *Server) critiqueFindingsWithDiff(ctx context.Context, req mcp.CallToolRequest, repoRoot, repoPrefix string) (findings []review.Finding, rawDiff string, haveRawDiff bool, err error) {
-	raw := strings.TrimSpace(req.GetString("findings", ""))
-	if raw == "" {
-		raw = strings.TrimSpace(req.GetString("prior_review", ""))
+// parseCritiqueFindingsArg reads the optional `findings` argument (or its
+// `prior_review` alias) as either a JSON-encoded array string or a JSON array
+// value directly. Any other non-nil, non-string value returns an error naming
+// the argument instead of silently falling back to the review rulepack.
+func parseCritiqueFindingsArg(req mcp.CallToolRequest) (findings []review.Finding, provided bool, err error) {
+	args := req.GetArguments()
+	if args == nil {
+		return nil, false, nil
 	}
-	if raw != "" {
-		var parsed []review.Finding
-		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-			return nil, "", false, fmt.Errorf("invalid findings JSON: %v", err)
+	for _, name := range []string{"findings", "prior_review"} {
+		val, ok := args[name]
+		if !ok || val == nil {
+			continue
 		}
+		if s, isStr := val.(string); isStr {
+			trimmed := strings.TrimSpace(s)
+			if trimmed == "" {
+				continue
+			}
+			var parsed []review.Finding
+			if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+				return nil, true, fmt.Errorf("invalid %s JSON: %v", name, err)
+			}
+			return parsed, true, nil
+		}
+		if _, isBytes := val.([]byte); !isBytes {
+			if rv := reflect.ValueOf(val); rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
+				encoded, err := json.Marshal(val)
+				if err != nil {
+					return nil, true, fmt.Errorf("invalid %s JSON: %v", name, err)
+				}
+				var parsed []review.Finding
+				if err := json.Unmarshal(encoded, &parsed); err != nil {
+					return nil, true, fmt.Errorf("invalid %s JSON: %v", name, err)
+				}
+				return parsed, true, nil
+			}
+		}
+		return nil, true, fmt.Errorf("%s must be a JSON array or JSON array string", name)
+	}
+	return nil, false, nil
+}
+
+func (s *Server) critiqueFindingsWithDiff(ctx context.Context, req mcp.CallToolRequest, repoRoot, repoPrefix string) (findings []review.Finding, rawDiff string, haveRawDiff bool, err error) {
+	parsed, provided, err := parseCritiqueFindingsArg(req)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if provided {
 		return parsed, "", false, nil
 	}
 

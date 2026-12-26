@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -177,4 +178,101 @@ func TestCritiqueReview_InvalidFindingsJSON(t *testing.T) {
 	})
 	require.True(t, res.IsError)
 	require.Contains(t, strings.ToLower(toolText(res)), "invalid findings json")
+}
+
+// TestCritiqueReview_FindingsArrayMatchesString proves passing findings or
+// prior_review as a JSON array produces the same kept and dropped sets as
+// passing the same array serialized as a string.
+func TestCritiqueReview_FindingsArrayMatchesString(t *testing.T) {
+	var findingsArr []any
+	require.NoError(t, json.Unmarshal([]byte(critiqueFindingsJSON), &findingsArr))
+
+	srv := critiqueTestServer(t)
+	srv.critiqueLLMGenOverride = func() review.LLMGen {
+		return func(_ context.Context, _ string, _ int) (string, error) {
+			return `[{"index":1,"verdict":"drop","reason":"nitpick"}]`, nil
+		}
+	}
+
+	for _, arg := range []string{"findings", "prior_review"} {
+		t.Run(arg, func(t *testing.T) {
+			strRes := callToolByName(t, srv, context.Background(), "critique_review", map[string]any{
+				arg: critiqueFindingsJSON,
+			})
+			require.False(t, strRes.IsError, "string arg errored: %s", toolText(strRes))
+			strOut := decodeCritique(t, strRes)
+
+			arrRes := callToolByName(t, srv, context.Background(), "critique_review", map[string]any{
+				arg: findingsArr,
+			})
+			require.False(t, arrRes.IsError, "array arg errored: %s", toolText(arrRes))
+			arrOut := decodeCritique(t, arrRes)
+
+			require.Equal(t, strOut.Verdict, arrOut.Verdict)
+			require.Equal(t, strOut.Total, arrOut.Total)
+			require.Equal(t, strOut.KeptCount, arrOut.KeptCount)
+			require.Equal(t, strOut.Kept, arrOut.Kept)
+			require.Equal(t, strOut.Dropped, arrOut.Dropped)
+		})
+	}
+}
+
+// TestCritiqueReview_InvalidFindingsType proves non-string, non-array values
+// for findings or prior_review return an error naming the argument instead of
+// falling back silently to the review rules.
+func TestCritiqueReview_InvalidFindingsType(t *testing.T) {
+	srv := critiqueTestServer(t)
+	srv.critiqueLLMGenOverride = func() review.LLMGen {
+		return func(_ context.Context, _ string, _ int) (string, error) { return `[]`, nil }
+	}
+
+	for _, arg := range []string{"findings", "prior_review"} {
+		for _, tc := range []struct {
+			name string
+			val  any
+		}{
+			{name: "object", val: map[string]any{"rule": "nil-deref"}},
+			{name: "number", val: float64(42)},
+		} {
+			t.Run(arg+"_"+tc.name, func(t *testing.T) {
+				res := callToolByName(t, srv, context.Background(), "critique_review", map[string]any{
+					arg: tc.val,
+				})
+				require.True(t, res.IsError, "expected error for %s=%v, got: %s", arg, tc.val, toolText(res))
+				require.Contains(t, toolText(res), arg)
+				require.NotContains(t, toolText(res), "no findings supplied")
+			})
+		}
+	}
+}
+
+// TestCritiqueReview_EmptyArrayDoesNotFallBack proves an explicit empty JSON
+// array is honored as zero findings instead of falling back to review rules.
+func TestCritiqueReview_EmptyArrayDoesNotFallBack(t *testing.T) {
+	srv := critiqueTestServer(t)
+	srv.critiqueLLMGenOverride = func() review.LLMGen {
+		return func(_ context.Context, _ string, _ int) (string, error) { return `[]`, nil }
+	}
+
+	res := callToolByName(t, srv, context.Background(), "critique_review", map[string]any{
+		"findings": []any{},
+	})
+	require.False(t, res.IsError, "empty array errored: %s", toolText(res))
+	out := decodeCritique(t, res)
+	require.Equal(t, 0, out.Total)
+	require.Equal(t, 0, out.KeptCount)
+	require.Empty(t, out.Dropped)
+}
+
+// TestCritiqueReview_FallbackWhenOmitted proves the fallback to the review
+// rulepack still happens only when neither findings nor prior_review is given.
+func TestCritiqueReview_FallbackWhenOmitted(t *testing.T) {
+	srv := critiqueTestServer(t)
+	srv.critiqueLLMGenOverride = func() review.LLMGen {
+		return func(_ context.Context, _ string, _ int) (string, error) { return `[]`, nil }
+	}
+
+	res := callToolByName(t, srv, context.Background(), "critique_review", map[string]any{})
+	require.True(t, res.IsError)
+	require.Contains(t, toolText(res), "no findings supplied")
 }
