@@ -169,6 +169,9 @@ type MultiIndexer struct {
 	backlogGrowthEvents       atomic.Uint64
 	backlogDrainEvents        atomic.Uint64
 	beforeMasterResolveLock   func()
+	// incomingBacklog has the parked references that the short-lived resolvers
+	// left to a later pass.
+	incomingBacklog resolver.IncomingBacklog
 
 	// pendingRepositoryUntracks is guarded by mu. Entries are installed before
 	// a live repo is hidden and removed only after payload, vector, config, and
@@ -480,6 +483,7 @@ func (mi *MultiIndexer) newPerRepoIndexerGuardedWithMode(
 		if mi.logger != nil && mi.logger.Core().Enabled(zap.DebugLevel) {
 			idx.SetResolverLogger(mi.logger)
 		}
+		idx.resolver.SetIncomingBacklog(&mi.incomingBacklog)
 		idx.resolver.SetRetryStateBridge(
 			mi.takePendingMasterRetry,
 			mi.savePendingMasterRetry,
@@ -1264,6 +1268,7 @@ func (mi *MultiIndexer) clearPendingRetryForRepo(repoPrefix string) {
 	mi.refreshHasPendingCrossRepoLocked()
 	mi.retryClearEpoch.Store(newEpoch)
 	mi.pendingResolveRetryMu.Unlock()
+	mi.incomingBacklog.Drop(repoPrefix)
 }
 
 // PendingRetryBacklogStats snapshots the retained refused-write retry backlog
@@ -2071,6 +2076,7 @@ func (mi *MultiIndexer) newMasterResolver(useLSP bool) *resolver.Resolver {
 		return nil
 	}
 	master := resolver.New(mi.graph)
+	master.SetIncomingBacklog(&mi.incomingBacklog)
 	master.SetSinglePass(true)
 	master.SetLogger(mi.logger)
 	// The master resolve is the only pass with whole-graph evidence, so it is

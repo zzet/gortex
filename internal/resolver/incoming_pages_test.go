@@ -1,9 +1,11 @@
 package resolver
 
 import (
+	"errors"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -98,14 +100,217 @@ func TestIncomingPagesAttemptOnlyUnlinkedCallersOfAnUnchangedDeclaration(t *test
 
 func TestIncomingPagesStayWithinTheCeiling(t *testing.T) {
 	const limit = graph.MaxIncomingSourceCandidateRows
-	pages := &incomingPages{graph: graph.New(), parked: []parkedKey{{"a", limit - 1}, {"b", 1}, {"c", 1}, {"d", limit + 1}, {"e", limit}}}
-	var got [][]string
-	for !pages.done() {
-		keys, _ := pages.next()
-		got = append(got, keys)
+	g := graph.New()
+	pages := &incomingPages{graph: g}
+	var edges []*graph.Edge
+	for i, key := range []parkedKey{{"a", limit - 1}, {"b", 1}, {"c", 1}, {"d", limit + 1}, {"e", limit}} {
+		for line := range key.rows {
+			edges = append(edges, &graph.Edge{From: "f", To: key.key, Kind: graph.EdgeCalls, FilePath: "f.go", Line: i*2*limit + line})
+		}
+		pages.owed = owe(pages.owed, key)
 	}
-	// A store without InEdgePageReader reads a key like d whole.
-	require.Equal(t, [][]string{{"a", "b"}, {"c"}, {"d"}, {"e"}}, got)
+	g.AddBatch(nil, edges)
+	type page map[string]int
+	var got []page
+	for !pages.done() {
+		keys, byKey, err := pages.next()
+		require.NoError(t, err)
+		for ; len(keys) > 0; keys, byKey = pages.rest() {
+			rows := page{}
+			for _, key := range keys {
+				rows[key] = len(byKey[key])
+			}
+			got = append(got, rows)
+		}
+	}
+	// This store reads d whole, and its page is cut.
+	require.Equal(t, []page{{"a": limit - 1, "b": 1}, {"c": 1}, {"d": limit}, {"d": 1}, {"e": limit}}, got)
+}
+
+// countingDelta notes the size of each edge write.
+type countingDelta struct {
+	*graph.DeltaWriter
+	writes []int
+}
+
+func (d *countingDelta) ReindexEdges(batch []graph.EdgeReindex) {
+	d.writes = append(d.writes, len(batch))
+	d.DeltaWriter.ReindexEdges(batch)
+}
+
+// A delta cannot read a key in pages, and no later pass goes on with it. It
+// binds every caller, and still no write is larger than one admission.
+func TestIncomingPagesOfADeltaAreCut(t *testing.T) {
+	base, changed := sqliteFanOut(t, graph.MaxIncomingSourceCandidateRows+1)
+	delta := &countingDelta{DeltaWriter: graph.NewDeltaWriter(base, nil)}
+	r := New(delta)
+	r.incomingBacklog.pages = 1
+	stats := r.ResolveFilesAndIncoming([]string{changed})
+	require.Empty(t, parkedOn(delta, closeStub))
+	require.False(t, stats.IncomingAdmissionRefused)
+	require.False(t, r.OwesIncoming())
+	total := 0
+	for _, size := range delta.writes {
+		require.LessOrEqual(t, size, graph.MaxIncomingSourceCandidateRows)
+		total += size
+	}
+	require.GreaterOrEqual(t, total, graph.MaxIncomingSourceCandidateRows+1)
+}
+
+// One pass resolves a bounded number of pages. Passes over other files of the
+// repository go on where it stopped.
+func TestIncomingPagesPastTheLimitWaitForTheNextPass(t *testing.T) {
+	const page = graph.MaxIncomingSourceCandidateRows
+	store, changed := sqliteFanOut(t, 2*page+1)
+	r := New(store)
+	r.incomingBacklog.pages = 1
+	acquired := 0
+	stats := r.ResolveFilesAndIncomingObserved([]string{changed}, func(_, _ time.Time) { acquired++ })
+	require.Equal(t, 1, stats.IncomingPages)
+	require.Equal(t, 2, acquired, "the lock wait of the page was not observed")
+	require.True(t, stats.IncomingAdmissionRefused)
+	require.Equal(t, page+1, stats.IncomingAdmissionDropped)
+	require.Len(t, parkedOn(store, closeStub), page+1)
+	require.True(t, r.OwesIncoming())
+
+	// A pass that must stay short leaves the backlog alone.
+	r.ResolveFilesAndIncomingObservedWithTimeout([]string{"pkg/helper.go"}, nil, time.Second)
+	require.Len(t, parkedOn(store, closeStub), page+1)
+
+	r.ResolveFilesAndIncoming([]string{"pkg/helper.go"})
+	require.Len(t, parkedOn(store, closeStub), 1)
+	stats = r.ResolveIncomingForNames([]string{"Other"}, nil)
+	require.Empty(t, parkedOn(store, closeStub))
+	require.False(t, stats.IncomingAdmissionRefused)
+	require.False(t, r.OwesIncoming())
+}
+
+func TestShortPassesLeaveARefusedLegToTheNextPass(t *testing.T) {
+	const fanIn = graph.MaxIncomingSourceCandidateRows + 1
+	store, changed := sqliteFanOut(t, fanIn)
+	r := New(store)
+	stats := r.ResolveFilesAndIncomingObservedWithTimeout([]string{changed}, nil, time.Second)
+	require.Zero(t, stats.IncomingPages)
+	require.True(t, stats.IncomingAdmissionRefused)
+	require.Len(t, parkedOn(store, closeStub), fanIn)
+	r.ResolveFilesAndIncoming([]string{"pkg/helper.go"})
+	require.Empty(t, parkedOn(store, closeStub))
+}
+
+func TestWholeGraphPassSettlesTheIncomingBacklog(t *testing.T) {
+	store, changed := sqliteFanOut(t, graph.MaxIncomingSourceCandidateRows+1)
+	r := New(store)
+	r.ResolveFilesAndIncomingObservedWithTimeout([]string{changed}, nil, time.Second)
+	require.True(t, r.OwesIncoming())
+	r.ResolveAll()
+	require.False(t, r.OwesIncoming())
+	require.Empty(t, parkedOn(store, closeStub))
+}
+
+// An owed key that is owed again goes one whole round from where it stands.
+func TestOwedKeyRounds(t *testing.T) {
+	at := func(row int64) graph.InEdgeCursor { return graph.InEdgeCursor{Kind: graph.EdgeCalls, Row: row} }
+	owed := owe(nil, parkedKey{"a", 30})
+	require.True(t, owed[0].passed(at(10), 10, true))
+	owed = owe(owed, parkedKey{"a", 31})
+	require.Len(t, owed, 1)
+	key := &owed[0]
+	require.Equal(t, at(10), key.at)
+	require.True(t, key.passed(at(20), 10, true))
+	require.True(t, key.passed(at(31), 11, false), "the round ended before the part it had skipped")
+	require.Equal(t, graph.InEdgeCursor{}, key.at)
+	require.True(t, key.passed(at(9), 9, true))
+	require.False(t, key.passed(at(10), 1, true))
+}
+
+// A save that changed no declaration reads none of the waiting references of a
+// common name, only the callers it unlinked.
+func TestIncomingPagesOfAnUnchangedDeclarationAreNotRead(t *testing.T) {
+	const fanIn, unlinked = graph.MaxIncomingSourceCandidateRows + 1, 7
+	base, changed := sqliteFanOut(t, fanIn)
+	target := changed + "::Close"
+	var batch []graph.EdgeReindex
+	for _, edge := range parkedOn(base, closeStub)[:unlinked] {
+		edge.To = target
+		graph.StashRestubProvenance(edge)
+		edge.To = closeStub
+		batch = append(batch, graph.EdgeReindex{Edge: edge, OldTo: closeStub})
+	}
+	base.ReindexEdges(batch)
+	store := &pageHookStore{Store: base, hook: func(int) {}}
+	r := scopedResolver(t, store)
+	prior := map[string]DeclarationSurface{changed: DeclarationSurfaceOf(base.GetFileNodes(changed))}
+	for _, bound := range []int{unlinked, 0} { // the second save unlinks nothing
+		r.SetPriorDeclarations(prior)
+		stats := r.ResolveFilesAndIncoming([]string{changed})
+		require.False(t, stats.IncomingAdmissionRefused)
+		require.Zero(t, store.pages, "the whole list was read")
+		require.Equal(t, min(bound, 1), stats.IncomingPages)
+		require.Len(t, parkedOn(base, closeStub), fanIn-unlinked)
+		require.NotNil(t, stats.IncomingEvidence())
+		require.False(t, stats.IncomingEvidence().covers(closeStub), "nothing changed for this name")
+	}
+}
+
+// A read that fails must not count as the end of the list.
+func TestIncomingPagesReportAFailedRead(t *testing.T) {
+	const page = graph.MaxIncomingSourceCandidateRows
+	base, changed := sqliteFanOut(t, page+1)
+	store := &pageHookStore{Store: base}
+	store.hook = func(n int) { store.fail = n == 2 }
+	r := New(store)
+	stats := r.ResolveFilesAndIncoming([]string{changed})
+	require.True(t, stats.IncomingAdmissionRefused, "an unfinished leg was reported as complete")
+	require.Len(t, parkedOn(base, closeStub), 1)
+	require.True(t, r.OwesIncoming())
+	r.ResolveFilesAndIncoming([]string{"pkg/helper.go"})
+	require.Empty(t, parkedOn(base, closeStub))
+	require.False(t, r.OwesIncoming())
+}
+
+// The same for the read of what a save unlinked on an unchanged declaration.
+func TestIncomingPagesOweUnlinkedCallersOfAFailedRead(t *testing.T) {
+	base, changed := sqliteFanOut(t, graph.MaxIncomingSourceCandidateRows+1)
+	edge := parkedOn(base, closeStub)[0]
+	edge.To = changed + "::Close"
+	graph.StashRestubProvenance(edge)
+	edge.To = closeStub
+	base.ReindexEdges([]graph.EdgeReindex{{Edge: edge, OldTo: closeStub}})
+	store := &pageHookStore{Store: base, hook: func(int) {}, failRestubbed: true}
+	r := scopedResolver(t, store)
+	r.SetPriorDeclarations(map[string]DeclarationSurface{changed: DeclarationSurfaceOf(base.GetFileNodes(changed))})
+	stats := r.ResolveFilesAndIncoming([]string{changed})
+	require.True(t, stats.IncomingAdmissionRefused)
+	require.True(t, r.OwesIncoming())
+	require.True(t, stats.IncomingEvidence().covers(closeStub), "the cross-repo pass would skip the callers")
+	r.ResolveFilesAndIncoming([]string{"pkg/helper.go"})
+	require.Empty(t, parkedOn(base, closeStub))
+	require.False(t, r.OwesIncoming())
+}
+
+// The cross-repository pass takes over what the pass of the repository learned.
+func TestCrossRepoPagesFollowTheEvidence(t *testing.T) {
+	const page = graph.MaxIncomingSourceCandidateRows
+	store, changed := sqliteFanOut(t, 2*page+1)
+	backlog := NewIncomingBacklog()
+	backlog.pages = 2
+	run := func(files []string, evidence *IncomingEvidence) {
+		cr := NewCrossRepo(store)
+		cr.SetIncomingBacklog(backlog)
+		cr.SetMutation("target", evidence)
+		require.False(t, cr.ResolveMutationFrontiers(files, files, files).WriteRefused)
+	}
+	run([]string{changed}, &IncomingEvidence{changed: map[string]struct{}{"unresolved::Other": {}}})
+	require.Len(t, parkedOn(store, closeStub), 2*page+1, "references that nothing changed for were attempted")
+	require.False(t, backlog.Owes("target"))
+
+	run([]string{changed}, &IncomingEvidence{changed: map[string]struct{}{closeStub: {}}})
+	require.Len(t, parkedOn(store, closeStub), 1)
+	require.True(t, backlog.Owes("target"))
+	require.False(t, backlog.Owes("other"))
+	run([]string{"pkg/helper.go"}, nil)
+	require.Empty(t, parkedOn(store, closeStub))
+	require.False(t, backlog.Owes("target"))
 }
 
 // pageHookStore calls hook before each page of a key.
@@ -113,13 +318,16 @@ type pageHookStore struct {
 	*store_sqlite.Store
 	hook  func(page int)
 	pages int
-	// refuse makes the store refuse every resolver write.
-	refuse bool
+	// refuse makes the store refuse every resolver write, fail every page read.
+	refuse, fail, failRestubbed bool
 }
 
-func (s *pageHookStore) InEdgesPage(id string, after graph.InEdgeCursor, limit int) ([]*graph.Edge, graph.InEdgeCursor, bool) {
+func (s *pageHookStore) InEdgesPage(id string, after graph.InEdgeCursor, limit int) ([]*graph.Edge, graph.InEdgeCursor, bool, error) {
 	s.pages++
 	s.hook(s.pages)
+	if s.fail {
+		return nil, after, true, errors.New("store closed")
+	}
 	return s.Store.InEdgesPage(id, after, limit)
 }
 
@@ -172,4 +380,11 @@ func TestIncomingPagesReportARefusedWrite(t *testing.T) {
 	require.False(t, stats.WriteRefused)
 	require.False(t, stats.IncomingAdmissionRefused)
 	require.Empty(t, parkedOn(base, closeStub))
+}
+
+func (s *pageHookStore) RestubbedInEdges(nodeIDs []string, limit int) ([]*graph.Edge, error) {
+	if s.failRestubbed {
+		return nil, errors.New("store closed")
+	}
+	return s.Store.RestubbedInEdges(nodeIDs, limit)
 }

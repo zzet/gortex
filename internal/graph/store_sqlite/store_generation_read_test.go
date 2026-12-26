@@ -175,7 +175,8 @@ func genReadEdges(mark string) []*graph.Edge {
 		{From: genReadShared, To: genReadType, Kind: graph.EdgeReferences, FilePath: genReadFileA, Line: 12, Origin: "origin-" + mark, Confidence: 1},
 		{From: genReadType, To: genReadIface, Kind: graph.EdgeImplements, FilePath: genReadFileA, Line: 13, Confidence: 1},
 		{From: genReadMethod, To: genReadType, Kind: graph.EdgeMemberOf, FilePath: genReadFileA, Line: 14, Confidence: 1},
-		{From: genReadShared, To: genUnresolved(mark), Kind: graph.EdgeCalls, FilePath: genReadFileA, Line: 15, Confidence: 0.4},
+		{From: genReadShared, To: genUnresolved(mark), Kind: graph.EdgeCalls, FilePath: genReadFileA, Line: 15, Confidence: 0.4,
+			Meta: map[string]any{graph.RestubStashMetaKey: genOnlyID(mark)}},
 		{From: genReadShared, To: genFnValue(mark), Kind: graph.EdgeReferences, FilePath: genReadFileA, Line: 16, Confidence: 0.4},
 		{From: genReadShared, To: genValueRef(mark), Kind: graph.EdgeReads, FilePath: genReadFileA, Line: 17, Confidence: 0.4},
 		{From: genReadShared, To: genExternal(mark), Kind: graph.EdgeCalls, FilePath: genReadFileA, Line: 18, Confidence: 0.9},
@@ -865,6 +866,13 @@ func generationReadProbes() []genProbe {
 				out = append(out, readInEdgePages(t, s, id, 1, nil)...)
 			}
 			return edgeTokens(out)
+		}},
+		{name: "RestubbedInEdges", run: func(t *testing.T, s *Store) []string {
+			edges, err := s.RestubbedInEdges(genReadProbeIDs(), 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return edgeTokens(edges)
 		}},
 		{name: "GetInEdgesByNodeIDsFromRepos", run: func(t *testing.T, s *Store) []string {
 			m, handled, err := s.GetInEdgesByNodeIDsFromRepos(genReadProbeIDs(), []string{"", genReadRepo, genReadOtherRepo, "extra"})

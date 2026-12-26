@@ -32,7 +32,9 @@ func readInEdgePages(t *testing.T, s *Store, target string, limit int, between f
 	for page, more := 0, true; more; page++ {
 		require.Less(t, page, 100, "the pages do not end")
 		var edges []*graph.Edge
-		edges, cursor, more = s.InEdgesPage(target, cursor, limit)
+		var err error
+		edges, cursor, more, err = s.InEdgesPage(target, cursor, limit)
+		require.NoError(t, err)
 		require.LessOrEqual(t, len(edges), limit)
 		all = append(all, edges...)
 		if between != nil {
@@ -49,7 +51,8 @@ func TestInEdgesPagesCoverTheWholeList(t *testing.T) {
 	for _, limit := range []int{1, 4, 8, 23, 100} {
 		require.ElementsMatch(t, want, readInEdgePages(t, s, target, limit, nil), "limit %d", limit)
 	}
-	edges, _, more := s.InEdgesPage("pkg/none.go::None", graph.InEdgeCursor{}, 4)
+	edges, _, more, err := s.InEdgesPage("pkg/none.go::None", graph.InEdgeCursor{}, 4)
+	require.NoError(t, err)
 	require.Empty(t, edges)
 	require.False(t, more)
 }
@@ -79,11 +82,48 @@ func TestInEdgesPagesWithoutTheIndex(t *testing.T) {
 	require.ElementsMatch(t, want, readInEdgePages(t, s, target, 4, nil))
 }
 
+func TestInEdgePagesOfAClosedStoreFail(t *testing.T) {
+	s, target := inEdgePagesFixture(t)
+	require.NoError(t, s.Close())
+	_, _, more, err := s.InEdgesPage(target, graph.InEdgeCursor{}, 4)
+	require.Error(t, err)
+	require.True(t, more, "a failed read looks like the last page")
+	_, err = s.RestubbedInEdges([]string{target}, 4)
+	require.Error(t, err)
+}
+
+func TestRestubbedInEdges(t *testing.T) {
+	s, target := inEdgePagesFixture(t)
+	var batch []graph.EdgeReindex
+	for _, edge := range s.GetInEdges(target)[3:8] {
+		edge.To = "pkg/close.go::Close"
+		graph.StashRestubProvenance(edge)
+		edge.To = target
+		batch = append(batch, graph.EdgeReindex{Edge: edge, OldTo: target})
+	}
+	s.ReindexEdges(batch)
+	keys := []string{target + "d", target, target, ""}
+	edges, err := s.RestubbedInEdges(keys, 100)
+	require.NoError(t, err)
+	require.Len(t, edges, 5)
+	for _, edge := range edges {
+		require.Equal(t, target, edge.To)
+		require.True(t, graph.HasRestubProvenance(edge))
+	}
+	edges, err = s.RestubbedInEdges(keys, 2)
+	require.NoError(t, err)
+	require.Len(t, edges, 2)
+	edges, err = s.RestubbedInEdges([]string{target + "d"}, 100)
+	require.NoError(t, err)
+	require.Empty(t, edges)
+}
+
 func TestInEdgesPagePlans(t *testing.T) {
 	s, _ := inEdgePagesFixture(t)
 	for query, seek := range map[string]string{
 		inEdgesPageSQL:     "edges_by_to (view_gen=? AND to_key=? AND kind=? AND rowid>?)",
 		inEdgesNextKindSQL: "edges_by_to (view_gen=? AND to_key=? AND kind>?)",
+		edgesOfSQL(lookupEdgeCols, edgesOfTarget, 3) + restubbedSQL: "edges_by_to (view_gen=? AND to_key=?)",
 	} {
 		plan := strings.Join(explainQueryPlan(t, s, s.newEdgeReader().sql(query), strings.Count(query, "?")), "\n")
 		require.Contains(t, plan, seek)

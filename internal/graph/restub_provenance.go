@@ -122,6 +122,10 @@ func RestoreRestubProvenance(e *Edge) bool {
 	return restored
 }
 
+// RestubStashMetaKey is the Meta key that every edge with a restub stash has, for
+// a store that finds those edges without decoding the others.
+const RestubStashMetaKey = metaRestubPrevTo
+
 // HasRestubProvenance reports whether e still carries the restub stash — the
 // mark that this unresolved write is a surviving edge parked by the re-parse
 // flow, not a genuinely new unresolved reference. Receipt recorders use it to

@@ -1,7 +1,9 @@
 package store_sqlite
 
 import (
+	"context"
 	"database/sql"
+	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -20,16 +22,16 @@ const inEdgesNextKindSQL = `SELECT MIN(kind) FROM edges` + edgesByToHint +
 	` WHERE to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND view_gen = ? AND kind > ?`
 
 // InEdgesPage implements graph.InEdgePageReader.
-func (s *Store) InEdgesPage(nodeID string, after graph.InEdgeCursor, limit int) ([]*graph.Edge, graph.InEdgeCursor, bool) {
+func (s *Store) InEdgesPage(nodeID string, after graph.InEdgeCursor, limit int) ([]*graph.Edge, graph.InEdgeCursor, bool, error) {
 	if nodeID == "" || limit <= 0 {
-		return nil, after, false
+		return nil, after, false, nil
 	}
 	var out []*graph.Edge
 	for read := 0; read < limit; {
 		count, err := s.inEdgesOfKind(nodeID, &after, limit-read, &out)
 		if err != nil {
 			panicOnFatal(err)
-			return out, after, false
+			return out, after, true, err
 		}
 		read += count
 		if read >= limit {
@@ -41,14 +43,45 @@ func (s *Store) InEdgesPage(nodeID string, after graph.InEdgeCursor, limit int) 
 		})
 		if err != nil {
 			panicOnFatal(err)
-			return out, after, false
+			return out, after, true, err
 		}
 		if !next.Valid {
-			return out, after, false
+			return out, after, false, nil
 		}
 		after = graph.InEdgeCursor{Kind: graph.EdgeKind(next.String)}
 	}
-	return out, after, true
+	return out, after, true, nil
+}
+
+// restubbedSQL keeps the edges whose metadata names the restub stash. It tests
+// the stored bytes, so the metadata of the other edges is not decoded.
+const restubbedSQL = ` AND meta IS NOT NULL AND instr(CAST(meta AS BLOB), ?) > 0 LIMIT ?`
+
+// RestubbedInEdges implements graph.InEdgePageReader.
+func (s *Store) RestubbedInEdges(nodeIDs []string, limit int) ([]*graph.Edge, error) {
+	var out []*graph.Edge
+	for ids := range slices.Chunk(dedupeNonEmpty(nodeIDs), lookupChunkSize) {
+		if len(out) >= limit {
+			break
+		}
+		read := s.newEdgeReader()
+		rows, err := queryEdgesOf(context.Background(), s.db, read, lookupEdgeCols, edgesOfTarget, ids, restubbedSQL,
+			s.viewGen, []byte(graph.RestubStashMetaKey), limit-len(out))
+		var edges []*graph.Edge
+		if err == nil {
+			edges, err = read.all(rows)
+		}
+		if err != nil {
+			panicOnFatal(err)
+			return out, err
+		}
+		for _, edge := range edges {
+			if graph.HasRestubProvenance(edge) {
+				out = append(out, edge)
+			}
+		}
+	}
+	return out, nil
 }
 
 // inEdgesOfKind appends the edges of the cursor's kind behind the cursor to out,

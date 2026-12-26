@@ -142,7 +142,9 @@ import (
 // path of that repository's go.mod, not by the names of its folders.
 // A Go use of a root package without a go.mod binds to the root folder of the
 // repository when its own imports show the module path, not to an external package.
-const ResolutionSemanticsVersion = 35
+// A save binds the callers waiting on a name that more references wait on than one
+// admission takes; a layer built before that has them unresolved.
+const ResolutionSemanticsVersion = 36
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

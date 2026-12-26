@@ -257,13 +257,15 @@ type ResolveStats struct {
 	IncomingAdmissionDropped int `json:"incoming_admission_dropped,omitempty"`
 	// IncomingPages is how many pages resolved an incoming leg that the ceiling
 	// had refused (finishIncomingLeg). Refused and Dropped then report only what
-	// the pages left undone.
+	// the pages left for a later pass (IncomingBacklog).
 	IncomingPages int `json:"incoming_pages,omitempty"`
 
 	// pageIncoming is set for a pass that resolves a refused incoming leg in
 	// pages, and incomingOverflow is what is left for them.
 	pageIncoming     bool
 	incomingOverflow *incomingOverflow
+	// changedKeys is what IncomingEvidence reports, nil without evidence.
+	changedKeys map[string]struct{}
 
 	// incomingAdmissionCharged is the set of refused key sets already charged
 	// to IncomingAdmissionDropped: each admission's key-set digest
@@ -380,6 +382,7 @@ func logIncomingAdmissionRefusal(logger *zap.Logger, leg string, stubKeys int, f
 // incoming leg's completeness fact before it looks at frontier.pending, which
 // a refusal has already emptied of every incoming entry.
 func recordFrontierIncomingAdmission(logger *zap.Logger, stats *ResolveStats, frontier incrementalFileFrontier, leg string) {
+	stats.noteChangedKeys(frontier)
 	recordIncomingAdmission(stats, frontier.stubKeys, frontier.incomingAdmission, frontier.incomingRefusal)
 	if frontier.incomingAdmission.Refused && stats.pageIncoming {
 		stats.incomingOverflow = &incomingOverflow{parked: frontier.parkedRows, carry: frontier.carry}
@@ -775,6 +778,8 @@ type Resolver struct {
 	// placeholder's complete adjacency again (see placeholder_sources.go).
 	// Reset at pass start; touched only from the pass's serial apply phases.
 	placeholderSrcIdx placeholderSourceIndex
+	// incomingBacklog has the parked references that passes left to a later one.
+	incomingBacklog *IncomingBacklog
 	// lspDeferredRetry preserves only budget-skipped LSP work across
 	// ResolveAll calls. This is required for heuristic-resolved edges: after
 	// the heuristic rewrites To they no longer appear in
@@ -878,6 +883,7 @@ func New(g graph.Store) *Resolver {
 		mu:                   g.ResolveMutex(),
 		logger:               zap.NewNop(),
 		lspResolvePassBudget: lspResolvePassBudgetFromEnv(),
+		incomingBacklog:      NewIncomingBacklog(),
 	}
 	r.setDefaultWriteCounterSource(g)
 	return r
@@ -1913,6 +1919,14 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	defer r.finishLSPSpoolLocked()
+	if _, durable := r.graph.(graph.InEdgePageReader); durable {
+		restore := r.incomingBacklog.settle(false, r.scope)
+		defer func() {
+			if retErr != nil || retStats == nil || retStats.WriteRefused {
+				restore()
+			}
+		}()
+	}
 	retryOpts := RetryTakeOpts{
 		Repos:       r.scope,
 		AllRepos:    len(r.scope) == 0,
@@ -4023,7 +4037,7 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	stats := &ResolveStats{pageIncoming: true}
 	r.resolveFileAndIncoming(filePath, stats)
 	files := []string{filePath}
-	r.finishIncomingLeg(stats, files, func() RetryTakeOpts { return r.retryOptsForFilesLocked(files) }, 0)
+	r.finishIncomingLeg(stats, files, func() RetryTakeOpts { return r.retryOptsForFilesLocked(files) }, nil, 0)
 	return stats
 }
 
@@ -4448,7 +4462,7 @@ func collectIncrementalFileFrontierKeys(
 func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(started, acquired time.Time), maxWait time.Duration) *ResolveStats {
 	stats := &ResolveStats{pageIncoming: true}
 	r.resolveFilesAndIncomingPass(filePaths, stats, observe, maxWait)
-	r.finishIncomingLeg(stats, filePaths, func() RetryTakeOpts { return r.retryOptsForFilesLocked(filePaths) }, maxWait)
+	r.finishIncomingLeg(stats, filePaths, func() RetryTakeOpts { return r.retryOptsForFilesLocked(filePaths) }, observe, maxWait)
 	return stats
 }
 
@@ -5265,7 +5279,7 @@ func (r *Resolver) ResolveIncomingForFile(filePath string) *ResolveStats {
 	stats := &ResolveStats{pageIncoming: true}
 	r.resolveIncomingForFile(filePath, stats)
 	files := []string{filePath}
-	r.finishIncomingLeg(stats, files, func() RetryTakeOpts { return r.retryOptsForFilesLocked(files) }, 0)
+	r.finishIncomingLeg(stats, files, func() RetryTakeOpts { return r.retryOptsForFilesLocked(files) }, nil, 0)
 	return stats
 }
 
@@ -5311,7 +5325,7 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 		return stats
 	}
 	r.resolveIncomingForNames(names, repoPrefixes, stats)
-	r.finishIncomingLeg(stats, nil, func() RetryTakeOpts { return r.retryOptsForNamesLocked(repoPrefixes) }, 0)
+	r.finishIncomingLeg(stats, nil, func() RetryTakeOpts { return r.retryOptsForNamesLocked(repoPrefixes) }, nil, 0)
 	return stats
 }
 
@@ -5562,6 +5576,9 @@ func (r *Resolver) resolveIncomingStubEdgesLocked(stubKeys []string, inByStub ma
 			// Restore the provenance the restub stashed when the stub rebound
 			// to the same target it had before the re-parse.
 			restored := graph.RestoreRestubProvenance(edge)
+			if stashed && edge.To != prevTo && stats.changedKeys != nil {
+				stats.changedKeys[key] = struct{}{}
+			}
 			switch {
 			case changed:
 				stats.noteBound(edge)
