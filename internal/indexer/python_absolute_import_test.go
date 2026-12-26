@@ -200,3 +200,78 @@ func TestIndex_PythonLocalPackageImportsStayOffPyPI(t *testing.T) {
 		require.NotContains(t, edgesTo("app/main.py", kind), "module::pypi:pkg", "%s edge of main.py", kind)
 	}
 }
+
+// Saving a changed import must move both the binding and its calls, even
+// when the old module still defines a function with the same name (#3309).
+func TestPythonSaveRetargetsImport(t *testing.T) {
+	const before = "pkg.area"
+	const after = "other.decoy"
+	const caller = "repo/app.py"
+	source := func(module string) string {
+		return "from " + module + " import helper\n" +
+			"from " + module + " import helper as renamed\n" +
+			"import " + module + " as lib\n\n" +
+			"def direct(): return helper()\n" +
+			"def alias(): return renamed()\n" +
+			"def qualified(): return lib.helper()\n"
+	}
+	for _, backend := range []string{"memory", "sqlite"} {
+		for _, mode := range []string{"single", "batch"} {
+			t.Run(backend+"/"+mode, func(t *testing.T) {
+				root := t.TempDir()
+				app := filepath.Join(root, "app.py")
+				dest := filepath.Join(root, "other/decoy.py")
+				writeFileMk(t, filepath.Join(root, "pkg/__init__.py"), "")
+				writeFileMk(t, filepath.Join(root, "other/__init__.py"), "")
+				writeFileMk(t, filepath.Join(root, "pkg/area.py"), "def helper(): return 1\n")
+				writeFileMk(t, dest, "def helper(): return 2\n")
+				writeFileMk(t, app, source(before))
+				store, idx := indexPythonRepo(t, backend, root)
+				check := func(want, stale string) {
+					t.Helper()
+					imports := revisionCallTargets(store, caller, graph.EdgeImports)
+					require.Contains(t, imports, want)
+					require.NotContains(t, imports, stale)
+					for _, fn := range []string{"direct", "alias", "qualified"} {
+						require.Equal(t, []string{want}, pythonCallTargets(store, caller+"::"+fn), fn)
+					}
+				}
+				const oldID, newID = "repo/pkg/area.py::helper", "repo/other/decoy.py::helper"
+				check(oldID, newID)
+				bumpMtime(t, app, source(after))
+				if mode == "single" {
+					require.NoError(t, idx.IndexFile(app))
+				} else {
+					bumpMtime(t, dest, "def helper(): return 3\n")
+					_, err := idx.IncrementalReindexPaths(root, []string{app, dest})
+					require.NoError(t, err)
+				}
+				check(newID, oldID)
+			})
+		}
+	}
+}
+
+func TestPythonSaveKeepsUnchangedImportProvenance(t *testing.T) {
+	const src = "from util import helper\n\ndef run(): return helper()\n"
+	const caller = "repo/app.py::run"
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			root := t.TempDir()
+			app := filepath.Join(root, "app.py")
+			writeFileMk(t, filepath.Join(root, "util.py"), "def helper(): return 1\n")
+			writeFileMk(t, app, src)
+			store, idx := indexPythonRepo(t, backend, root)
+			edge := callEdgeFrom(t, store, caller)
+			require.Equal(t, "util.helper", edge.Meta["py_import_path"])
+			require.True(t, store.SetEdgeProvenance(edge, graph.OriginLSPResolved))
+
+			bumpMtime(t, app, "import os\n"+src)
+			require.NoError(t, idx.IndexFile(app))
+			kept := callEdgeFrom(t, store, caller)
+			require.Equal(t, "repo/util.py::helper", kept.To)
+			require.Equal(t, graph.OriginLSPResolved, kept.Origin)
+			require.Equal(t, "util.helper", kept.Meta["py_import_path"])
+		})
+	}
+}

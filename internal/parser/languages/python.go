@@ -402,6 +402,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				edge := &graph.Edge{
 					From: callerID, To: "unresolved::extern::" + importPath + "::" + c.name,
 					Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
+					Meta: map[string]any{"py_import_path": importPath},
 				}
 				stampReturnUsage(edge, c.returnUsage)
 				result.Edges = append(result.Edges, edge)
@@ -479,6 +480,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			edge := &graph.Edge{
 				From: callerID, To: "unresolved::extern::" + importPath + "::" + c.name,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
+				Meta: map[string]any{"py_import_path": importPath},
 			}
 			stampReturnUsage(edge, c.returnUsage)
 			result.Edges = append(result.Edges, edge)
@@ -1055,13 +1057,15 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 	// falls back to the module, like the statement-level edge above; a
 	// first-party one stays unresolved (resolveExtern).
 	emitBinding := func(name, alias string, nameNode *sitter.Node) {
+		importPath := mod.Text + "." + name
 		edge := &graph.Edge{
-			From: fileID, To: "unresolved::extern::" + mod.Text + "." + name + "::" + name,
+			From: fileID, To: "unresolved::extern::" + importPath + "::" + name,
 			Kind: graph.EdgeImports, FilePath: filePath, Line: int(nameNode.StartPoint().Row) + 1,
+			Meta: map[string]any{"py_import_path": importPath},
 		}
 		if alias != "" && alias != name {
 			edge.Alias = alias
-			edge.Meta = map[string]any{"import_alias": alias}
+			edge.Meta["import_alias"] = alias
 		}
 		result.Edges = append(result.Edges, edge)
 	}
