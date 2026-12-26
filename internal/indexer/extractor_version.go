@@ -77,8 +77,8 @@ var extractorVersions = map[string]int{
 	// Config files: node metadata (signatures, search signatures) now has
 	// credential values redacted at extraction, so stores re-extract them
 	// once on upgrade instead of keeping the old, unredacted signatures.
-	"yaml":       3,  // contract shapes: only a Compose service's environment block gives environment variables, not every later KEY=value
-	"graphql":    2,  // contract shapes: arguments of a field are not query fields
+	"yaml":       3, // contract shapes: only a Compose service's environment block gives environment variables, not every later KEY=value
+	"graphql":    2, // contract shapes: arguments of a field are not query fields
 	"toml":       3, // Cargo library names for integration-test ownership
 	"json":       2,
 	"hcl":        2,
