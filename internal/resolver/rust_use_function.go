@@ -16,15 +16,22 @@ import (
 // candidates are the functions of this name in the repository. The path has to name the
 // module of the function, or a module that re-exports it from there: in lemon_db::get_conn,
 // the crate can have the function itself, pass on its own from another module, or pass on
-// that of a library.
-func (r *Resolver) rustUsedFunction(e *graph.Edge, name string, candidates []*graph.Node) *graph.Node {
+// that of a library. Without such a line a glob use may bring the name in
+// instead; rustGlobUsedFunction follows it.
+// The second result reports that an import in scope binds the name but
+// reaches no candidate, so no other rule may bind a same-named function in
+// its place. It is set only for bare calls; qualified paths keep their
+// existing resolution.
+func (r *Resolver) rustUsedFunction(e *graph.Edge, name string, candidates []*graph.Node) (*graph.Node, bool) {
 	if e.Kind != graph.EdgeCalls || !strings.HasSuffix(e.FilePath, ".rs") || e.Meta["rust_macro"] != nil || graph.UnresolvedName(e.To) != name {
-		return nil
+		return nil, false
 	}
-	path, inline := r.rustUsePath(e, name)
-	if len(path) == 0 {
-		return nil
+	bare := e.Meta["rust_bare_call"] == true
+	lookup := r.rustUsePath(e, name)
+	if len(lookup.path) == 0 {
+		return r.rustGlobUsedFunction(e, name, candidates, lookup)
 	}
+	path, inline := lookup.path, lookup.inline
 	caller := r.cachedGetNode(e.From)
 	_, in := rustFactoryModule(caller)
 	from := r.rustUsePlace(e.FilePath)
@@ -40,18 +47,18 @@ func (r *Resolver) rustUsedFunction(e *graph.Edge, name string, candidates []*gr
 			continue
 		}
 		if _, module := rustFactoryModule(n); n.FilePath == e.FilePath && module == in {
-			return nil // what the module of the caller declares comes first
+			return nil, false // what the module of the caller declares comes first
 		}
 		// A function inside another one can't be imported.
 		if n.Meta["rust_root_function"] != true && n.Meta["scope_mod"] == nil || !r.rustPathReaches(path, from, n, 4) {
 			continue
 		}
 		if target != nil {
-			return nil // for example one per #[cfg]
+			return nil, bare // for example one per #[cfg]
 		}
 		target = n
 	}
-	return target
+	return target, target == nil && bare
 }
 
 // rustPlace is a module of a crate, as seen from one file.
@@ -95,56 +102,78 @@ func (r *Resolver) rustUsePlace(file string) rustPlace {
 	return place
 }
 
-// rustUsePath returns the module that the use line for name is about, and whether that line
-// is in the caller's function or inline module. Such a line comes before those at the root
-// of the file. Lines that disagree name none.
-func (r *Resolver) rustUsePath(e *graph.Edge, name string) (path []string, inline bool) {
+// rustUsePath returns what the use lines of the caller's file give name: the
+// module an explicit use for it is about, whether that line is in the
+// caller's function or inline module, and the glob modules in scope. Such a
+// line comes before those at the root of the file. Lines that disagree name
+// none but still count as an explicit use in scope.
+func (r *Resolver) rustUsePath(e *graph.Edge, name string) rustUseLookup {
+	var lookup rustUseLookup
 	caller := r.cachedGetNode(e.From)
 	if caller == nil {
-		return nil, false
+		return lookup
 	}
 	// An inline module has the names of the file only with use super::*.
 	scope, _ := caller.Meta["scope_mod"].(string)
 	depth := len(splitRustModulePath(scope))
 	seesFile := depth == 0
 	var source, root string
+	var innerExplicit, rootExplicit, innerBad, rootBad bool
 	for _, use := range r.callerOutEdges(e.FilePath) {
 		if use.Kind != graph.EdgeImports {
 			continue
 		}
 		raw, _ := use.Meta["rust_source_use_path"].(string)
-		if !seesFile && rustSuperGlob(raw) == depth && r.rustLineInScope(caller, use.Line) {
+		if !seesFile && rustSuperGlob(raw) == depth && r.rustUseInScope(caller, use) {
 			seesFile = true
 		}
-		if !strings.Contains(raw, name) {
+		nonRoot := use.Meta["rust_use_non_root"] == true
+		if nonRoot && !r.rustUseInScope(caller, use) {
 			continue
 		}
-		for _, binding := range parseRustUseBindings(raw) {
-			if binding.local != name {
+		if !strings.Contains(raw, name) && !strings.Contains(raw, "*") {
+			continue
+		}
+		for _, binding := range expandRustUseTree("", normalizeRustUsePath(raw)) {
+			if binding.local == "*" {
+				if module := strings.TrimSuffix(binding.source, "::*"); module != "" {
+					lookup.globs = append(lookup.globs, rustGlobUse{path: strings.Split(module, "::"), inline: nonRoot})
+				}
 				continue
 			}
-			of := &root
-			if use.Meta["rust_use_non_root"] == true {
-				if !r.rustLineInScope(caller, use.Line) {
-					continue
+			if binding.local != name || binding.source == "" {
+				continue
+			}
+			binding.source = normalizeRustUsePath(binding.source)
+			if nonRoot {
+				innerExplicit = true
+				if !innerBad && source != "" && source != binding.source {
+					innerBad, source = true, ""
+				} else if !innerBad {
+					source = binding.source
 				}
-				of = &source
+			} else {
+				rootExplicit = true
+				if !rootBad && root != "" && root != binding.source {
+					rootBad, root = true, ""
+				} else if !rootBad {
+					root = binding.source
+				}
 			}
-			if *of != "" && *of != binding.source {
-				return nil, false
-			}
-			*of = binding.source
 		}
 	}
-	inline = source != ""
-	if !inline && seesFile {
-		source = root
+	lookup.seesFile = seesFile
+	lookup.explicit = innerExplicit || seesFile && rootExplicit
+	chosen := root
+	if innerExplicit {
+		lookup.inline, chosen = true, source
+	} else if !seesFile {
+		chosen = ""
 	}
-	module, ok := strings.CutSuffix(source, "::"+name)
-	if !ok || module == "" {
-		return nil, false
+	if module, ok := strings.CutSuffix(chosen, "::"+name); ok && module != "" {
+		lookup.path = strings.Split(module, "::")
 	}
-	return strings.Split(module, "::"), inline
+	return lookup
 }
 
 // rustSuperGlob returns how many modules further out a use line takes all names from: 1 for
@@ -182,6 +211,25 @@ func (r *Resolver) rustNamesFrom(caller *graph.Node) []string {
 		}
 	}
 	return modules
+}
+
+// rustUseInScope reports whether the use edge use is scoped to the caller:
+// by the identity the extractor stamped on it (enclosing function name and
+// start line, or enclosing module path) when present, else by line range.
+// The stamp is what tells same-line siblings apart, which line ranges
+// cannot.
+func (r *Resolver) rustUseInScope(caller *graph.Node, use *graph.Edge) bool {
+	kind, _ := use.Meta["rust_use_scope_kind"].(string)
+	name, _ := use.Meta["rust_use_scope_name"].(string)
+	switch kind {
+	case "fn":
+		start, _ := use.Meta["rust_use_scope_start"].(int)
+		return caller.Name == name && caller.StartLine == start
+	case "mod":
+		scope, _ := caller.Meta["scope_mod"].(string)
+		return scope == name
+	}
+	return r.rustLineInScope(caller, use.Line)
 }
 
 // rustLineInScope reports whether a line is in the function n or in its inline module.
@@ -231,8 +279,8 @@ func (r *Resolver) rustPathReaches(path []string, from rustPlace, n *graph.Node,
 		var globs []string
 		for _, source := range r.rustReexportsOf(base + name) {
 			for _, use := range expandRustUseTree("", normalizeRustUsePath(source)) {
-				if from, all := strings.CutSuffix(use.source, "::*"); all {
-					globs = append(globs, from)
+				if use.local == "*" {
+					globs = append(globs, strings.TrimSuffix(use.source, "::*"))
 				} else if use.local == n.Name {
 					if named != "" && named != use.source {
 						return false // one per feature
