@@ -396,11 +396,13 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		}
 		scope := scopes.of(c.expr)
 		if stem, name := scope.relativeCall(filePath, &c); stem != "" {
-			importPath := graph.PyRelativeReexportSource + stem
+			// Keep the full spec after resolution. A re-export can bind
+			// to a definition whose name differs from the imported name.
+			spec := graph.PyRelativeReexportSource + stem + "::" + name
 			edge := &graph.Edge{
-				From: callerID, To: "unresolved::extern::" + importPath + "::" + name,
+				From: callerID, To: "unresolved::extern::" + spec,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
-				Meta: map[string]any{"py_import_path": importPath},
+				Meta: map[string]any{"py_import_path": spec},
 			}
 			stampReturnUsage(edge, c.returnUsage)
 			result.Edges = append(result.Edges, edge)

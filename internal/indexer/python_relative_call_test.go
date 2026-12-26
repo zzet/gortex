@@ -18,8 +18,9 @@ func TestPythonRelativeImportCalls(t *testing.T) {
 				root := t.TempDir()
 				app := filepath.Join(root, "pkg", "app.py")
 				writeFileMk(t, filepath.Join(root, "pkg", "__init__.py"), "")
+				const helper = "def helper(): return 1\n"
 				for _, name := range []string{"area", "decoy"} {
-					writeFileMk(t, filepath.Join(root, "pkg", name+".py"), "def helper(): return 1\n")
+					writeFileMk(t, filepath.Join(root, "pkg", name+".py"), helper)
 				}
 				source := func(module string) string {
 					return "from ." + module + " import helper, helper as alias\n" +
@@ -30,24 +31,35 @@ func TestPythonRelativeImportCalls(t *testing.T) {
 				}
 				writeFileMk(t, app, source("decoy"))
 				store, idx := indexPythonRepo(t, backend, root)
-				check := func(module string) {
+				check := func(want string) {
 					t.Helper()
 					for _, caller := range []string{"direct", "renamed", "qualified"} {
-						require.Equal(t, []string{"repo/pkg/" + module + ".py::helper"},
-							pythonCallTargets(store, "repo/pkg/app.py::"+caller), caller)
+						require.Equal(t, []string{want}, pythonCallTargets(store, "repo/pkg/app.py::"+caller), caller)
 					}
 				}
-				check("decoy")
-				for _, module := range []string{"area", "decoy"} {
-					bumpMtime(t, app, source(module))
+				save := func(path, src string) {
+					t.Helper()
+					bumpMtime(t, path, src)
 					if mode == "single" {
-						require.NoError(t, idx.IndexFile(app))
+						require.NoError(t, idx.IndexFile(path))
 					} else {
-						_, err := idx.IncrementalReindexPaths(root, []string{app})
+						_, err := idx.IncrementalReindexPaths(root, []string{path})
 						require.NoError(t, err)
 					}
-					check(module)
 				}
+				check("repo/pkg/decoy.py::helper")
+				save(app, source("area"))
+				check("repo/pkg/area.py::helper")
+				save(app, source("decoy"))
+				check("repo/pkg/decoy.py::helper")
+
+				// Only the target changes. The sibling still has a helper
+				// while the imported one is missing.
+				decoy := filepath.Join(root, "pkg", "decoy.py")
+				save(decoy, "def other(): pass\n")
+				check("unresolved::helper")
+				save(decoy, helper)
+				check("repo/pkg/decoy.py::helper")
 			})
 		}
 	}
@@ -82,4 +94,36 @@ func TestPythonRelativeCallUsesExactPackage(t *testing.T) {
 		require.NotContains(t, calls(caller), "pkg/area.py::helper", caller)
 		require.NotContains(t, calls(caller), "other/pkg/area.py::helper", caller)
 	}
+}
+
+// A name imported from a relative module can be a class, not a submodule.
+func TestPythonRelativeImportKeepsMemberCalls(t *testing.T) {
+	root := t.TempDir()
+	for name, src := range map[string]string{
+		"__init__.py": "",
+		"models.py":   "class User:\n    @classmethod\n    def create(cls): return cls()\n",
+		"base.py":     "class Base:\n    def __init__(self): pass\n",
+		"app.py": "from .models import User\nfrom .base import Base\n\n" +
+			"def make(): return User.create()\n" +
+			"def init(self): Base.__init__(self)\n",
+	} {
+		writeFileMk(t, filepath.Join(root, "pkg", name), src)
+	}
+	store, _ := indexPythonRepo(t, "memory", root)
+	require.Equal(t, []string{"repo/pkg/models.py::User.create"}, pythonCallTargets(store, "repo/pkg/app.py::make"))
+	require.Equal(t, []string{"repo/pkg/base.py::Base.__init__"}, pythonCallTargets(store, "repo/pkg/app.py::init"))
+}
+
+func TestPythonRelativeImportKeepsLocalFallback(t *testing.T) {
+	root := t.TempDir()
+	writeFileMk(t, filepath.Join(root, "pkg", "__init__.py"), "")
+	writeFileMk(t, filepath.Join(root, "pkg", "app.py"), `try:
+    from ._speedups import compute
+except ImportError:
+    def compute(): return 1
+
+def run(): return compute()
+`)
+	store, _ := indexPythonRepo(t, "memory", root)
+	require.Equal(t, []string{"repo/pkg/app.py::compute"}, pythonCallTargets(store, "repo/pkg/app.py::run"))
 }

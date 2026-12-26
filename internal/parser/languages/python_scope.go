@@ -50,11 +50,12 @@ type pyRelativeBinding struct {
 // pyValue is one binding that isn't an import. With neither a type nor a
 // value that says more, the name can hold any object.
 type pyValue struct {
-	scope   *pyScope
-	typ     *sitter.Node // written annotation
-	value   *sitter.Node // assigned expression
-	builtin string       // type the syntax fixes: *args, **kwargs
-	class   bool         // a class definition
+	scope    *pyScope
+	typ      *sitter.Node // written annotation
+	value    *sitter.Node // assigned expression
+	builtin  string       // type the syntax fixes: *args, **kwargs
+	class    bool         // a class definition
+	function bool         // a function definition
 }
 
 // pyScopes tells the scope each call and decorator of a file runs in.
@@ -156,6 +157,19 @@ func (s *pyScope) relativeCall(filePath string, c *pyDeferredCall) (stem, name s
 	}
 	b := n.relative
 	module := strings.TrimLeft(b.module, ".")
+	// Only `from . import m` names a module here. A name imported
+	// from a module may be a class or object (`User.create()`), so
+	// keep those calls on the ordinary member path.
+	if c.isAttr && module != "" {
+		return "", ""
+	}
+	// An optional extension can have a local Python fallback under
+	// except ImportError. Leave the call available to that definition.
+	for _, v := range n.values {
+		if v.function {
+			return "", ""
+		}
+	}
 	stem = pyResolveRelativeStem(filePath, len(b.module)-len(module), module)
 	if c.isAttr && stem != "" {
 		return stem + "/" + b.name, c.name
@@ -204,7 +218,7 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 	case "call", "decorator":
 		w.calls[n.Id()] = s
 	case "function_definition":
-		w.targets(n.ChildByFieldName("name"), s, pyValue{})
+		w.targets(n.ChildByFieldName("name"), s, pyValue{function: true})
 		s = w.typeParams(n, s)
 		inner := newPyScope(s, pyFunctionScope)
 		w.params(n.ChildByFieldName("parameters"), s, inner)
