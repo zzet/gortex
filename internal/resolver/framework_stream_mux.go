@@ -200,6 +200,8 @@ func newFrameworkStreamCandidates(g graph.Store, present, markers map[string]int
 	if armed(SynthRustScope) {
 		addCalls(SynthRustScope, rustCandidateEdge)
 		addRefs(SynthRustScope, rustVariantReferenceCandidate)
+		addCalls(SynthRustScope, rustTestMountCandidate)
+		addRefs(SynthRustScope, rustTestMountCandidate)
 	}
 
 	for _, c := range sc.callsCollectors {

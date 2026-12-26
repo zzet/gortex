@@ -1478,6 +1478,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		if stage.legacyPath != "" {
 			legacyPaths = append(legacyPaths, stage.legacyPath)
 		}
+		carryRustTestMountFiles(stage.graphPath, stage.priorNodes, stage.result.Nodes)
 		nodes = append(nodes, stage.result.Nodes...)
 		edges = append(edges, stage.result.Edges...)
 		priorPending = append(priorPending, stage.priorPending...)
