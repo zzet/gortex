@@ -32,7 +32,7 @@ type EdgesByNodeIDsKindsReader interface {
 // OutEdgesByNodeIDsOfKinds returns each node's outgoing edges of the given
 // kinds through the store's EdgesByNodeIDsKindsReader capability, or through
 // GetOutEdgesByNodeIDs filtered in order when the store does not offer it.
-func OutEdgesByNodeIDsOfKinds(s Store, ids []string, kinds []EdgeKind) map[string][]*Edge {
+func OutEdgesByNodeIDsOfKinds(s Reader, ids []string, kinds []EdgeKind) map[string][]*Edge {
 	if len(kinds) == 0 {
 		return s.GetOutEdgesByNodeIDs(ids)
 	}
