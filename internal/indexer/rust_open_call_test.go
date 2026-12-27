@@ -60,6 +60,40 @@ func openRustPathCalls(g graph.Store) []string {
 	return slices.Compact(names)
 }
 
+func TestRustStandaloneTestEdges(t *testing.T) {
+	root := t.TempDir()
+	api := filepath.Join(root, "src", "api.rs")
+	testFile := filepath.Join(root, "tests", "it.rs")
+	writeFileMk(t, filepath.Join(root, "Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+	writeFileMk(t, filepath.Join(root, "src", "lib.rs"), "pub mod api;\npub fn shared() {}\n")
+	writeFileMk(t, api, "// added later\n")
+	writeFileMk(t, testFile, "#[test]\nfn t() { app::shared(); app::api::later(); }\n")
+
+	g := graph.New()
+	idx := newTestIndexer(g)
+	t.Cleanup(idx.Close)
+	idx.Registry().Register(languages.NewRustExtractor())
+	idx.Registry().Register(languages.NewTOMLExtractor())
+	_, err := idx.IndexCtx(t.Context(), root)
+	require.NoError(t, err)
+	const caller = "tests/it.rs::t"
+	const shared = "src/lib.rs::shared"
+	const later = "src/api.rs::later"
+	require.NotNil(t, findEdge(g, graph.EdgeCalls, caller, shared))
+	require.NotNil(t, findEdge(g, graph.EdgeTests, caller, shared))
+	require.Nil(t, findEdge(g, graph.EdgeTests, caller, later))
+
+	// Only the definition changes. The incoming resolver must revisit
+	// coverage of the caller without needing to parse the test again.
+	bumpMtime(t, api, "pub fn later() {}\n")
+	result, err := idx.IncrementalReindexPaths(root, []string{api})
+	require.NoError(t, err)
+	require.NotContains(t, result.ReparsedFiles, testFile)
+	require.NotNil(t, findEdge(g, graph.EdgeCalls, caller, later))
+	require.NotNil(t, findEdge(g, graph.EdgeTests, caller, later))
+	require.NotNil(t, findEdge(g, graph.EdgeTests, caller, shared))
+}
+
 func TestRustExampleManifestOnlySave(t *testing.T) {
 	const pkg = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
 	const declared = "\n[[example]]\nname = \"tool\"\npath = \"tools/demo.rs\"\n"
