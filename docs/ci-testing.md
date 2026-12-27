@@ -219,7 +219,7 @@ empty comparisons, mixed changes, incomplete PR metadata, Dependabot updates,
 For `docs-only`, the plan still runs the selector, runner and result-gate
 fixtures and publishes the manifest. **CI result** requires that plan to
 succeed and the product jobs to be explicitly skipped: package tests, runtime
-smoke, native, static and tagged builds, lint (including edit-loop seeds), and
+smoke, native, static and tagged builds, lint, edit-loop seeds, and
 microbenchmarks. Independent security and performance workflows keep their
 own triggers. For standard changes the product jobs wait for the plan, then run
 under the usual event and test-selection rules.
@@ -330,8 +330,8 @@ own policies.
   linter's own cache uses its action's refresh interval and the same trusted
   runs; the PR formatting pass does not manage a second cache.
 
-The race smoke and manual parser stress jobs read the Linux `go-test-`
-cache without refreshing it.
+The race smoke, edit-loop seed and manual parser stress jobs read the Linux
+`go-test-` cache without refreshing it.
 
 Test jobs restore one Go build and module cache per OS. Only `main` saves it:
 the `mcp` job, which compiles the most test code on every OS, saves a new entry

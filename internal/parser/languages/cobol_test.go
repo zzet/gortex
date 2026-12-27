@@ -139,3 +139,35 @@ func TestCobolExtractor_EmptyInput(t *testing.T) {
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
 }
+
+func TestCobolExtractor_CommentsAreNoStatements(t *testing.T) {
+	src := []byte(`       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ORDERS.
+      * COPY CUSTREC
+      / COPY PAGEREC
+000100* COPY SEQREC
+* COPY FREEREC
+       DATA DIVISION.
+       COPY ORDREC. *> COPY OLDREC
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+      *    CALL 'OLDPROG'.
+           *> PERFORM OLD-PARA
+           CALL 'A*>B'.
+           CALL "NEWPROG". *> CALL 'LASTPROG'
+`)
+	res, err := NewCobolExtractor().Extract("ORDERS.cob", src)
+	require.NoError(t, err)
+
+	lines := map[string]int{}
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeImports || e.Kind == graph.EdgeCalls {
+			lines[e.To] = e.Line
+		}
+	}
+	assert.Equal(t, map[string]int{
+		"unresolved::import::ORDREC": 8,
+		"unresolved::A*>B":           13,
+		"unresolved::NEWPROG":        14,
+	}, lines)
+}

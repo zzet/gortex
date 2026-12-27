@@ -2475,7 +2475,14 @@ func (l *CheckoutLifecycle) applyCoordinators(ctx context.Context, report reconc
 			continue
 		}
 		checkout, found, err := l.catalog.GetCheckout(ctx, entry.CheckoutID)
-		if err != nil || !found {
+		if err != nil {
+			// A read that failed says nothing about the checkout, so a running
+			// coordinator stays. The next report decides again.
+			l.logger.Warn("read checkout failed; leaving its coordinator as it is",
+				zap.String("checkout", entry.CheckoutID), zap.Error(err))
+			continue
+		}
+		if !found {
 			l.stopCoordinator(entry.CheckoutID, "", false)
 			continue
 		}

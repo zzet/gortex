@@ -91,7 +91,12 @@ func (idx *Indexer) CurrentSourceSearchFileEntries(ctx context.Context, root str
 			}
 			return nil
 		}
-		if (pathExclusionRules{flat: matcher, perFolder: ignores, parentsOpen: true}).match(path, root, false) || (allow != nil && !allow(filepath.ToSlash(rel))) {
+		// The scope is far cheaper than the exclusion rules, so a search of
+		// one file does not run the rules on the rest of its folder.
+		if allow != nil && !allow(filepath.ToSlash(rel)) {
+			return nil
+		}
+		if (pathExclusionRules{flat: matcher, perFolder: ignores, parentsOpen: true}).match(path, root, false) {
 			return nil
 		}
 		if pathguard.SymlinkEscapes(path, root) {
