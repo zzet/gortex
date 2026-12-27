@@ -21,6 +21,13 @@ func (r *VerifyResult) checkRustReturns(g graph.Reader, node *graph.Node, old, p
 			continue
 		}
 		use, _ := e.Meta["rust_return_consumer"].(string)
+		// Edges carrying field/index/?/await projection evidence are
+		// checked against the full type trees by
+		// checkRustReturnProjections; without a consumer constraint of
+		// its own this checker could only report them unresolved.
+		if use == "" && rustProjectionEvidence(e) {
+			continue
+		}
 		// A tuple pattern or for loop is evidence even when both return
 		// types are opaque aliases. A method named map alone is not.
 		if !knownShape && use != "tuple" && use != "for" {
@@ -54,6 +61,14 @@ func (r *VerifyResult) checkRustReturns(g graph.Reader, node *graph.Node, old, p
 			Kind: "caller_mismatch", Description: mismatch + " in " + node.ID, RepoPrefix: caller.RepoPrefix,
 		})
 	}
+}
+
+func rustProjectionEvidence(e *graph.Edge) bool {
+	if stamp, _ := e.Meta["rust_projection"].(string); stamp != "" {
+		return true
+	}
+	incomplete, _ := e.Meta["rust_projection_incomplete"].(bool)
+	return incomplete
 }
 
 func rustReturnMismatch(e *graph.Edge, use string, old, proposed rustparams.ReturnShape) (string, bool) {
