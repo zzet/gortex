@@ -483,7 +483,7 @@ What is **not** covered:
 | Mathematica | `.wl`, `.wls`, `.nb` | `name[args_] := body`, `SetDelayed`, `Get[…]` / `Needs[…]` |
 | SAS | `.sas` | `proc` / `%macro` as function, `data` as variable, `%include` / `libname` |
 | Stata | `.do`, `.ado` | `program define`, `local` / `global`, `use` / `do` / `include` |
-| Fortran | `.f`, `.f90`, `.f95`, `.f03`, `.f08` | `subroutine` / `function` / `module`, `use X` |
+| Fortran | `.f`, `.f90`, `.f95`, `.f03`, `.f08` | `program` / `module` / `submodule` / `subroutine` / `function` / derived types, `use X`, `call X` |
 | COBOL | `.cob`, `.cbl`, `.cpy` | Programs, paragraphs, sections, `COPY` |
 | Ada | `.ada`, `.adb`, `.ads` | Packages, procedures, functions, `with` |
 | Pascal / Delphi | `.pas`, `.pp`, `.dpr` | Units, procedures, functions, classes |
