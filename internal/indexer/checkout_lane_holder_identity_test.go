@@ -82,7 +82,7 @@ func TestTheDirtySlotPlanRecordCarriesEveryPlanStep(t *testing.T) {
 		t.Fatalf("plan records = %d, want 1", len(entries))
 	}
 	fields := entries[0].ContextMap()
-	for _, step := range []string{"cohort", "primary_base", "head_sample", "ensure_route", "base_recompose", "commit_slot",
+	for _, step := range []string{"cohort", "primary_base", "head_sample", "ensure_route", "commit_base", "base_recompose", "commit_slot",
 		"sample", "routed", "reuse_lookup", "parent_selection"} {
 		if _, ok := fields[step]; !ok {
 			t.Fatalf("the plan record lacks %q: %v", step, fields)

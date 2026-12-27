@@ -89,7 +89,10 @@ func TestZeroProgressNamesOldestReader(t *testing.T) {
 	require.True(t, ordinary.hasBlocker)
 	require.Equal(t, olderSQL, ordinary.blocker.Label)
 	require.Less(t, ordinary.blocker.Age, 10*time.Second)
-	require.NotContains(t, logs.String()[ordinaryLogStart:], fmt.Sprintf("statement=%q", olderSQL), "reclaim should stay quiet below the warning age")
+	ordinaryLog := logs.String()[ordinaryLogStart:]
+	require.NotContains(t, ordinaryLog, "WARN", "reclaim should not warn below the warning age")
+	require.Contains(t, ordinaryLog, fmt.Sprintf("statement=%q", olderSQL), "the deferral line names the reader at any age")
+	require.NotContains(t, ordinaryLog, fmt.Sprintf("statement=%q", youngerSQL))
 
 	// Only age the exact admitted connection for the reporting boundary.
 	// No fake checkpoint result, reader cohort, or WAL contents are involved.
@@ -113,6 +116,7 @@ func TestZeroProgressNamesOldestReader(t *testing.T) {
 			return strings.Contains(line, "mode=PASSIVE") && strings.Contains(line, fmt.Sprintf("statement=%q", olderSQL))
 		}), "zero-progress PASSIVE did not name the exact oldest statement: %s", passiveLog)
 		assert.NotContains(t, passiveLog, fmt.Sprintf("statement=%q", youngerSQL))
+		assert.Regexp(t, `outcome=zero_progress wal_frames=[1-9]\d* backfilled=\d+ oldest_gated_reader_age=`, passiveLog)
 
 		reclaimLogStart := len(logs.String())
 		blocked := s.reclaimWALOnce(cfg, ckpt, wal)

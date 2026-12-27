@@ -102,3 +102,39 @@ func TestSolidityExtractor_EmptyInput(t *testing.T) {
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
 }
+
+func TestSolidityExtractor_NamesStartingLikeASizedType(t *testing.T) {
+	src := []byte(`contract Vault {
+    uint256 public interestRate;
+    bytes32 public bytesRoot;
+
+    function internalTransfer(uint256 amount) internal {}
+
+    function pay(uint256 amount) public {
+        internalTransfer(uint256(amount));
+        uintToString(int8(1));
+        bytesToHex(bytes32(bytesRoot));
+    }
+}
+`)
+	res, err := NewSolidityExtractor().Extract("Vault.sol", src)
+	require.NoError(t, err)
+
+	var variables, calls []string
+	for _, n := range res.Nodes {
+		if n.Kind == graph.KindVariable {
+			variables = append(variables, n.Name)
+		}
+	}
+	for _, e := range res.Edges {
+		if e.Kind == graph.EdgeCalls {
+			calls = append(calls, e.To)
+		}
+	}
+	assert.ElementsMatch(t, []string{"interestRate", "bytesRoot"}, variables)
+	assert.ElementsMatch(t, []string{
+		"unresolved::internalTransfer",
+		"unresolved::uintToString",
+		"unresolved::bytesToHex",
+	}, calls)
+}

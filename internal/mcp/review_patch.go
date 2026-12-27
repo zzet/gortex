@@ -42,6 +42,12 @@ func (s *Server) handleReviewPatch(ctx context.Context, req mcp.CallToolRequest)
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	stream.includeSymbols = includeSymbols
+	root := capture.root
+	if capture.scope == "pasted" {
+		root = ""
+	}
+	stream.redact = func(files []*analysis.UnifiedFileDiff) { s.redactPatch(ctx, root, files) }
+	stream.redacted = make(map[*analysis.UnifiedFileDiff]bool)
 	if mapSymbols {
 		if err := s.mapPatchSymbols(ctx, capture, &stream, symbols); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
@@ -196,7 +202,26 @@ type patchItem struct {
 	symbols []string
 }
 
-func (item patchItem) text() string {
+// text returns the diff text of item i with secret values withheld. Symbols
+// are matched on the original lines before. Files are redacted when a page
+// comes to them, with those that follow, so a page does not pay for the
+// whole patch.
+func (s patchStream) text(i int) string {
+	item := s.items[i]
+	if s.redact != nil && item.hunk != nil && !s.redacted[item.file] {
+		var files []*analysis.UnifiedFileDiff
+		for _, next := range s.items[i:] {
+			if next.hunk == nil || s.redacted[next.file] {
+				continue
+			}
+			if len(files) == max(32, len(s.redacted)) {
+				break
+			}
+			s.redacted[next.file] = true
+			files = append(files, next.file)
+		}
+		s.redact(files)
+	}
 	if item.hunk != nil {
 		return item.hunk.RawDiff
 	}
@@ -211,6 +236,8 @@ type patchStream struct {
 	graph                     patchGraph
 	includeSymbols            bool
 	omitSymbols               bool
+	redact                    func([]*analysis.UnifiedFileDiff)
+	redacted                  map[*analysis.UnifiedFileDiff]bool
 }
 
 func (filters patchFilters) selectPatch(capture patchCapture, symbols patchSymbolScope) (patchStream, error) {
@@ -300,7 +327,7 @@ func (s patchStream) resume(req mcp.CallToolRequest) (patchPosition, error) {
 	pos := patchPosition{i, n}
 	// Canonical round trip also rejects the shared decoder's malformed-token
 	// fallback, extra fields, and changes to either coordinate.
-	if err != nil || i >= len(s.items) || n < 0 || (n > 0 && (n >= len(s.items[i].text()) || !utf8.RuneStart(s.items[i].text()[n]))) || s.cursor(pos) != token {
+	if err != nil || i >= len(s.items) || n < 0 || (n > 0 && (n >= len(s.text(i)) || !utf8.RuneStart(s.text(i)[n]))) || s.cursor(pos) != token {
 		return patchPosition{}, errors.New("invalid or stale patch cursor; restart without cursor")
 	}
 	return pos, nil

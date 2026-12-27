@@ -238,6 +238,7 @@ func newFixture(t *testing.T, cfg Config, opts ...Option) *fixture {
 	base := []Option{
 		WithInventory(f.git.inventory),
 		WithPathSampler(f.git.sample),
+		WithLinkVerifier(func(string, string) error { return nil }),
 		WithHEADSampler(f.git.head),
 	}
 	rec, err := New(f.catalog, f.hooks, cfg, append(base, opts...)...)
