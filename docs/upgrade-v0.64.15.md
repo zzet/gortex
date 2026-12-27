@@ -8,9 +8,9 @@ This guide covers the step from v0.64.14. The most important points:
   backup. Without one, 60% of the size plus 1 GB is enough. Until the store is
   rewritten and the files of a project have been read again, the daemon answers no
   questions about its code.
-- **The first start takes longer.** Files in thirteen languages are read again.
-  Some Go links come back only after a full compiler check, which Gortex runs by
-  itself.
+- **The first start takes longer.** Most code files are read again: those of 30
+  languages. Some Go links come back only after a full compiler check, which
+  Gortex runs by itself.
 - **Missing Go links come back.** The upgrade to v0.64.14 dropped most of the
   links that only the compiler check finds. The first start restores them.
 - **One-way.** v0.64.14 cannot open the upgraded store. Keep the backup if you
@@ -32,7 +32,9 @@ This guide covers the step from v0.64.14. The most important points:
   [ranking model](#the-ranking-model-is-downloaded-only-if-you-ask-for-it), a
   supervisor that reads [`/healthz`](#health-checks-and-low-disk-space), a
   [service that starts another Gortex binary](#a-background-service-that-starts-another-gortex-binary),
-  and [programs that read tool answers](#tool-responses-that-clients-may-parse-differently).
+  the [Claude Code plugin](#claude-code-plugin-and-stop-hook),
+  [OpenCode 2](#opencode-2-needs-gortex-install-again),
+  [Zed on macOS](#zed-on-macos-needs-gortex-install-again), and [programs that read tool answers](#tool-responses-that-clients-may-parse-differently).
   Otherwise, nothing else needs to be done.
 
 ## HTTP requests need a token
@@ -46,8 +48,9 @@ too.** Requests without it get a 401. Until now, a token was needed there only i
 you had set one.
 
 - **If you set no token,** the daemon creates one in `~/.gortex/http-token`, also
-  when it runs as an installed service. Send its content from your client, for
-  example like this:
+  when it runs as an installed service. If `XDG_CONFIG_HOME` is set, the file and
+  Gortex's settings are in `$XDG_CONFIG_HOME/gortex` instead. Send its content
+  from your client, for example like this:
 
   ```sh
   curl -H "Authorization: Bearer $(cat ~/.gortex/http-token)" \
@@ -73,7 +76,9 @@ you had set one.
   daemon.
 - **A remote** that you registered without a token needs `--auth-token-env`, also
   if you reach it through a tunnel.
-- **`gortex mcp --server`** needs `--auth-token` or `GORTEX_SERVER_TOKEN`.
+- **`gortex mcp --server`** needs `--auth-token` or `GORTEX_SERVER_TOKEN` if it
+  runs without a daemon (`mcp.allow_embedded: true`). With a daemon, it still
+  ignores `--server`.
 - **Health checks:** `GET /healthz` stays open. `/v1/health` needs the token.
 
 See [The HTTP token](../SECURITY.md#the-http-token) for its limits.
@@ -100,10 +105,11 @@ analysis is kept, so nothing is indexed again because of the schema.
 **Until this is done, the daemon answers no questions about your code.** An
 agent's calls do not wait for it. They are refused with the advice to try again.
 After the rewrite, the files of each project are read again, see
-[below](#files-in-thirteen-languages-are-read-again-once). When that is done for a
+[below](#most-languages-are-read-again-once). When that is done for a
 project, the same session gets its answers about it.
 
-`gortex daemon start --detach` comes back at once, while the upgrade still runs.
+`gortex daemon start --detach` comes back as soon as the upgrade has begun, while
+it still runs.
 `gortex daemon stop` stops it, and the next start continues it. How long it takes
 depends on the size of the store and on the disk. If the store is very large and
 you do not work with linked worktrees, a
@@ -148,10 +154,11 @@ version: no agent starts a daemon that you stopped. The upgrade then begins with
 `gortex daemon start --detach`.
 
 If the daemon is still reading many changed files, for example after a large
-branch switch, the stop can take up to two and a half minutes and then ends the
-daemon by force (#2969). The store stays intact. The next start reads the files
+branch switch, stopping v0.64.14 can take up to two and a half minutes and then
+ends it by force (#2969). The store stays intact. The next start reads the files
 again that were not finished, or the whole project if there are many. So it is
 faster to wait a few minutes after such a change before you stop the daemon.
+v0.64.15 stops after the file that it is reading.
 
 The upgrade affects everyone. Make sure there is enough free disk space, and
 keep the backup if you might go back.
@@ -170,11 +177,6 @@ not enough free disk space to upgrade the sqlite store schema: upgrading
 or move the store to a larger one, then start again
 ```
 
-`gortex daemon start --detach` does not always show this text. It can report
-`detached` although the daemon stops a moment later. `gortex daemon status` then
-says `daemon not reachable`. To see the reason, run `gortex daemon start` without
-`--detach`, or look into the log file that the start command names.
-
 Free space on that volume and start the daemon again, or begin with a
 [fresh index](#a-fresh-index-instead-of-an-upgrade).
 
@@ -190,8 +192,9 @@ the backup. A small store needs more in proportion: up to 0.3 GB for a store of
 ### The backup
 
 If the volume also has room for a copy of the store, the daemon first writes
-one next to it: `store.sqlite.v50.backup`, by default in `~/.gortex/store/`. It
-takes about as much disk space as the store itself.
+one next to it: `store.sqlite.v50.backup`, by default in `~/.gortex/store/`, or
+in `$XDG_DATA_HOME/gortex/store/` if that variable is set. It takes about as much
+disk space as the store itself.
 
 - Without enough room, the upgrade still runs, but without a backup. To see
   whether you have one, look for this file, or read the daemon log. It says
@@ -249,8 +252,8 @@ store is intact and the upgrade continues from where it stopped — free disk
 space on that volume, then start again
 ```
 
-You find it in the daemon log. If you start the daemon with `--detach` while the
-disk is full, it may not show the reason; see [Free disk space](#free-disk-space).
+You find it in the daemon log. `gortex daemon start --detach` has already come
+back by then, so it does not show it.
 
 The log is often on the same disk. If a start only says that the `daemon exited
 during startup` and the log names no reason, check the free space first. After
@@ -264,14 +267,17 @@ the same way, begin with a [fresh index](#a-fresh-index-instead-of-an-upgrade).
 
 The file does not get smaller right away. It keeps the freed pages and uses them
 for new data. A store created by v0.64.13 or later gives them back to the disk
-bit by bit, from the next start on at the latest. An older store does so only
-when a later start compacts it, see
+bit by bit, once the first start has finished its work. An older store does so
+only when a later start compacts it, see
 [A fresh index instead of an upgrade](#a-fresh-index-instead-of-an-upgrade).
 
-In the store of 6.7 GB, 3.8 GB were unused after the upgrade. The next start gave
-them back within four minutes, and the file then had 2.9 GB. In the store of 8.0
-GB, the first start already did this, and the file then had 3.9 GB. The backup
-stays next to it until it is removed.
+In a store of 8.0 GB, the file had 3.9 GB after that. The backup stays
+next to it until it is removed.
+
+This works only while the daemon is running, and the file does not shrink at
+once. After an upgrade that was stopped during this work, the 8.0 GB store kept
+its size for about 9 minutes and was done after 17. If you stop the daemon
+earlier, the next start goes on with it.
 
 The daemon now keeps symbol names and file paths of links in memory, up to 64
 MiB. By estimate, that is enough for about 10 million links. With more of them,
@@ -294,13 +300,52 @@ and run `lsof -a -p <pid> -d cwd`. The last column shows it.
 If the daemon ran as an installed service before the upgrade and still does, this
 does not affect you.
 
-## Files in thirteen languages are read again once
+Old versions kept notes, memories, saved scopes and notebooks in separate files,
+which Gortex imports once. If that import fails, for example because a file cannot
+be read, v0.64.15 names the file in the daemon log and tries again at each start
+(#3279). Repair the file, or move it away to stop the warning. This does not bring
+back what an earlier version missed: v0.64.14 marked an import as done even if the
+file could not be read.
 
-Extraction changed for these languages, so the first start reads all their files
+### If a symbol has a new ID
+
+Methods of a Java record that is declared inside another class have a new ID, and
+so do the methods of a class without a name in JavaScript and TypeScript. For
+example, `A.java::A.twice` is now `A.java::twice`. Notes and memories keep the old
+ID. They are still there, but a question with the new ID does not find them, and
+`surface_memories` does not bring them up for that symbol. Search for them by
+text:
+
+```sh
+gortex memory notes --session all --text overflow
+gortex memory recall --text overflow
+```
+
+To attach a memory to the new ID, run
+`gortex memory store --id <id> --symbols <new id>`. A note keeps its symbol, so
+save it again.
+
+Two more kinds of IDs change in Java:
+
+- Constructors and fields of an enum or a record inside a class carry the name of
+  that type and no longer that of the class, for example `A.java::Color.<init>`.
+- A record can have a compact constructor, `record P(int x) { P { … } }`. It is
+  indexed for the first time (#3211). If it stands before another constructor, it
+  gets the ID `P.java::P.<init>`, and the ID of the other one ends with its line,
+  for example `P.java::P.<init>_L12`.
+
+## Most languages are read again once
+
+Extraction changed for 30 languages, so the first start reads all their files
 again:
 
-- Go, Rust, Java, Scala, C#, Swift, Python, OCaml
-- TypeScript, JavaScript, Vue, Svelte, Astro
+- Go, Rust, Java, Scala, Kotlin, C#, C, C++, Objective-C, Objective-C++, Swift,
+  Python, PHP, OCaml, Haskell, Elixir, Noir
+- TypeScript, JavaScript, Vue, Svelte, Astro, HTML
+- SQL, YAML, TOML, Helm templates (`.tpl`), GraphQL, Protocol Buffers, Makefiles
+
+Files in other languages, for example Ruby, Dart, Lua, shell scripts, CSS,
+Markdown and JSON, are not read again.
 
 Files that changed while the daemon was stopped are read in the same step. Only
 a repository in which more than 40% of the files changed is indexed again
@@ -308,18 +353,28 @@ completely.
 
 What this changes in the store:
 
-- **Go and Rust:** all stored links are written anew. In Go modules with a
+- **Go, Rust and C#:** all stored links are written anew. In Go modules with a
   `replace` line or a `go.work`, imports now lead to the right module, so
   callers and usages can change (#2741). They can also change for Go packages
   whose import path ends in a major version, such as
   `github.com/caddyserver/caddy/v2`.
 
-  In Rust, a call of a function that the file imports, as with `use a::b::f`,
-  now leads to the function in the module that the path names, or that this
-  module re-exports, also in another crate of the workspace. Some other calls
-  that v0.64.14 linked by the name alone are left open, so `find_usages` and
-  `get_callers` don't list them. Many of the old links were wrong, but not all
-  (#2629). Left open are:
+  If a `replace` line points to a folder that you do not track, imports of that
+  module lead to no file any more. v0.64.14 could link them to a folder of the
+  same name in another tracked repository of the workspace (#3043).
+
+  In Go, only `x` counts as a `Store` after `x, err := NewStore()`. v0.64.14 took
+  `err` for one too, so that `err.Error()` could lead to a method of `Store`. And
+  a parameter or receiver now hides an import of the same name: with a parameter
+  `url`, `url.String()` no longer counts as a call into the package `net/url`
+  (#3314).
+
+  In Rust, a call of a function that the file imports, as with `use a::b::f` or
+  `use a::b::*`, now leads to the function in the module that the path names, or
+  that this module re-exports, also in another crate of the workspace. Some other
+  calls that v0.64.14 linked by the name alone are left open, so `find_usages`
+  and `get_callers` don't list them. Many of the old links were wrong, but not
+  all (#2629). Left open are:
 
   - a call of an imported function that the module passes on from a library;
   - a call of a function that is imported under another name, as with
@@ -332,10 +387,12 @@ What this changes in the store:
 - **The other languages in the list:** stored rows are replaced only in files
   where the new reading gives a different result. For OCaml, calls between
   functions are found for the first time (#2784).
-- **Java, Scala, Python and TypeScript:** v0.64.14 linked some calls to a method
-  only because it has the same name. Unlike in Go and Rust, the upgrade keeps
-  these links, and `find_usages` lists them. To remove them, index the
-  repository again. That also removes those that happened to be right.
+- **Links by name alone:** in languages such as Java, Scala, Python and
+  TypeScript, v0.64.14 linked some calls to a method only because it has the
+  same name. Go, Rust and C# files lose these old links. In all other languages,
+  the upgrade keeps them in every file in which the new reading finds nothing
+  new, and `find_usages` lists them. To remove them, index the repository again.
+  That also removes those that happened to be right.
 
   ```sh
   gortex call index_repository --index /path/to/the/repository \
@@ -343,8 +400,17 @@ What this changes in the store:
   ```
 
   In Java, some calls can stay without a link after this command, as in v0.64.14.
+- **Java:** records, their components and their compact constructors are indexed
+  for the first time (#3211), so searches and file outlines can list more. For a
+  call on a component inside its own record, such as `owner.save()` in
+  `record Order(Customer owner)`, the type of the component is not used yet. As in
+  v0.64.14, such a call is linked by the name alone or stays open.
 - **Python:** classes whose name starts with an underscore, such as `_Entry`,
   now have usages. `find_usages` can list more rows for them (#2849).
+  `import a.b` leads to your own file `a/b.py` if there is one at the top level of
+  the repository or in `src/`, and no longer to a PyPI package of that name
+  (#3097). Because of that, some calls that are linked by the name alone can lead
+  to another method or stay open.
 - **All other languages** keep their stored rows. Files in two new languages,
   Imba (`.imba`, `.imba2`) and Nelua (`.nelua`), are indexed for the first time.
 
@@ -367,7 +433,7 @@ when another file is saved (#3002). In v0.64.14, `analyze` with
 Two kinds of wrong links from earlier saves go away: old data-flow links under
 line numbers that no longer fit (#2715), and calls that were linked to the first
 function of that name in the same repository although several have it (#2785).
-In Go and Rust files they disappear with the first start. In other languages,
+In Go, Rust and C# files they disappear with the first start. In other languages,
 the data-flow links disappear when the file changes the next time; the calls can
 stay until the repository is indexed again. After that, `find_usages` and
 `get_callers` can list fewer rows.
@@ -400,10 +466,9 @@ Scala and Swift, for example. In Kotlin and Scala, calls that contain only the
 name of a function that several files declare often have no link, so
 `get_callers` and `find_usages` leave them out (#2855). To find them, search the
 text with `search_text`, as exactly as you can, for example for `single {`. If
-the name is common, limit the search to a folder with `path`. In a linked
-worktree, also set `limit` to 1000, because the folder is applied after the
-limit there (#2897); the fix comes with v0.64.16. If the answer is marked as cut
-(`_truncated_by_limit` or `_truncated_by_budget`), narrow the search further.
+the name is common, limit the search to a folder with `path`. If the answer is
+marked as cut (`_truncated_by_limit` or `_truncated_by_budget`), narrow the
+search further.
 In Koin, v0.64.14 linked such calls if a start of the daemon had built the index,
 but often to the wrong declaration; the upgrade keeps these links, and a new
 index leaves the calls open.
@@ -412,8 +477,7 @@ is unknown.
 
 This affects every repository with such files. Nothing needs to be done, but
 answers can change until all files have been read. `gortex daemon status` shows
-the progress of the start. Some tests can disappear from lists of callers, see
-[Known limits](#known-limits).
+the progress of the start.
 
 The free-space check above covers the schema steps only. Reading files again
 needs more room for the write-ahead log and for new rows.
@@ -421,25 +485,57 @@ needs more room for the write-ahead log and for new rows.
 The first start also writes a lot to the disk, once. This is the sum of all
 writes, not space that has to be free.
 
-Measured in one run each, the first three on machines with 4 processors and 16 GB
-of memory:
+The first three were measured on machines with 4 processors and 16 GB of memory.
+The last row comes from two runs, and so does the memory for the source of
+Gortex. Everything else was measured in one run each:
 
 | Tracked repositories | First answers | All work done | Memory, up to | Write-ahead log, up to |
 | --- | ---: | ---: | ---: | ---: |
 | One small Go project, 164 files | 7 seconds | 19 seconds | 0.5 GB | 0.2 GB |
 | Three small projects, 3,028 files | 17 to 29 seconds | 65 seconds | 1.4 GB | 0.3 GB |
 | Source of VS Code, 7,075 files | 8 minutes | 25 minutes | 3.4 GB | 0.5 GB |
-| Source of Gortex, 6,676 files (Mac, 18 processor cores) | 6 to 7 minutes | 12 minutes | 4.2 GB | 1.6 GB |
-| A large Go and a Python project, 4,499 files, with a linked worktree each (same Mac) | 7 minutes | 26 minutes | 4.9 GB | 1.9 GB |
+| Source of Gortex, 6,676 files (Mac, 18 processor cores) | 6 to 7 minutes | 12 minutes | 4.2 to 7.3 GB | 1.6 GB |
+| A large Go and a Python project, 4,499 files, with a linked worktree each (same Mac) | 7 to 8 minutes | 29 to 30 minutes | 8.2 to 11.6 GB | 1.8 GB |
 
-In the last two rows, the status was `ready` after 8 and 17 minutes. In the last
-one, the rest of the time went into removing old copies and making the file
-smaller. For the source of Gortex, the time of the first answers is taken from the
-daemon log: at that point, the files had been read again.
+For the source of Gortex, the status was `ready` after 8 minutes, and in the last
+row after 18 to 19 minutes. There, the rest of the time went into removing old
+copies and making the file smaller. For the source of Gortex, the time of the
+first answers is taken from the daemon log: at that point, the files had been read
+again.
 
 This is needed only once. For comparison: v0.64.14, started again with the same
 store of the VS Code source, answered after 2 to 3 seconds and had finished all
 work after 8 minutes.
+
+**Gortex uses more memory when the computer has more.** Its limit is a quarter of
+the computer's memory, at least 1 GiB and at most 8 GiB. While it works through
+new or changed projects, it can go up to half of the memory. The limit is not a
+hard one. v0.64.14 has the same rule.
+
+The 8.2 and 11.6 GB (7.6 and 10.8 GiB) in the last row were measured on a Mac
+with 64 GB of memory. Much of that was data that Gortex no longer needed but had
+not cleared yet. With a limit of 4 GiB, the upgrade of the same store needed 4.9
+and 5.6 GB, in two runs with versions shortly before the release. On a computer
+with 16 GB, the upgrade of the store with the source of VS Code needed 3.3 and
+3.4 GB in two runs. There, the first index of that project with v0.64.14 had
+needed 6.4 and 6.8 GB.
+
+If that is too much for your computer, set the limit yourself before the first
+start:
+
+```sh
+gortex daemon stop
+GORTEX_DAEMON_MEMLIMIT=4GiB gortex daemon start --detach
+```
+
+If a service or your agent starts the daemon, add the limit to
+`~/.gortex/config.yaml` instead (`$XDG_CONFIG_HOME/gortex/config.yaml` if that
+variable is set):
+
+```yaml
+daemon:
+  memory_limit: 4GiB
+```
 
 The times count from the start of the daemon. Questions about the code of a
 project are answered as soon as its files have been read again. Until then they
@@ -455,9 +551,10 @@ that something is unused before the status is `ready`. While references are
 still being linked, an empty list of usages or callers carries the note
 `coverage_incomplete`. `safe_delete_symbol` without `force` refuses to delete
 until the links of all repositories are resolved, because it cannot count every
-use before that. Send the request again later. `rename_symbol` does not refuse in
-this version, but it changes only the uses that are linked already (#2931). So
-wait with it until the status is `ready`. The fix comes with v0.64.16.
+use before that. `rename_symbol`, `inline_symbol` and `move_symbol` into another
+package refuse too; v0.64.14 changed only the uses that were linked already
+(#2931). Send the request again later. A preview (`dry_run`) still answers, with
+`complete: false`.
 In one test with a new index of VS Code, the first answers came after 4 to 5
 minutes, and all links were resolved after 8 minutes.
 
@@ -696,17 +793,20 @@ refuses an index that is not expected to fit, see
 of `gortex enrich`.
 
 **For a large project, a fresh index takes about as long as the upgrade, or
-less.** It answers sooner, but it can need twice the memory. In a test with the source of VS
+less.** It answers sooner, but on a computer with 16 GB of memory it needed twice
+as much of it. In a test with the source of VS
 Code (7,075 files), the first questions about its code were answered after 4 to 5
 minutes with a fresh index and after 8 minutes with the upgrade. All work was
 done after 24 and 25 minutes. The fresh index needed up to 6.5 GB of memory, the
 upgrade 3.4. On the disk, the fresh index needed up to 2.6 GB and the upgrade 8.4
 GB with its backup. Afterwards, the store took 2.1 GB with the fresh index and 4.0
-GB with the upgrade, as before; new data then uses the freed space in it. (One run
-each, on the same machine with 4 processors and 16 GB of memory.) In another test
-on a Mac, with a store of 8.0 GB, all work was done after 11 minutes with a fresh
-index, which used only 4 of the 18 processor cores, and after 26 minutes with the
-upgrade.
+GB with the upgrade, before it gave its unused space back. (One run
+each, on the same machine with 4 processors and 16 GB of memory.)
+
+In another test on a Mac with 64 GB of memory and a store of 8.0 GB, all work was
+done after 7 minutes with a fresh index and after 29 to 30 minutes with the
+upgrade. There, the fresh index needed less memory: 4.3 to 5.5 GB in four runs,
+against 8.2 and 11.6 for the upgrade in two.
 
 ## A background service that starts another Gortex binary
 
@@ -836,7 +936,8 @@ still downloaded on first use.
 
 Nothing needs to be done. To allow the download, set this in
 `~/.gortex/.gortex.yaml` and restart the daemon. That is the daemon's own
-configuration file; `~/.gortex/config.yaml` does not take this setting.
+configuration file; `~/.gortex/config.yaml` does not take this setting. If
+`XDG_CONFIG_HOME` is set, both files are in `$XDG_CONFIG_HOME/gortex`.
 
 ```yaml
 search:
@@ -845,6 +946,9 @@ search:
 
 `false` turns this part of the ranking off. See
 [`search`](configuration.md#search).
+
+If you set `GORTEX_EMBEDDING_OFFLINE` to `yes` or `on` to prevent downloads,
+v0.64.14 ignored that. Now these values work, too (#3288).
 
 ## Health checks and low disk space
 
@@ -1022,10 +1126,26 @@ calculations. So check with a text search before you remove a property or field.
   could be reported as a mismatch, or the result was clean by accident. In
   `pr_review_context`, such a case is a `WARN` and no longer a `BLOCK`.
   Fields, types, constants and variables are reported the same way, as not
-  supported (#2796).
+  supported (#2796). A `struct` or `enum` in Rust is checked: send the whole new
+  declaration as `new_signature`. `violations` then lists the places that lack a
+  new field or do not cover a new variant (#3265). `clean` stays `false` even if
+  the list is empty, because uses inside macros, for example, are not seen.
+- **`verify_change` checks how callers use a tuple or an iterator in Rust**
+  (#3256). If a function returns three values instead of two, a caller with
+  `let (a, b) = f();` is reported. Before, the answer was `clean:true`.
+- **Reading a Rust symbol includes its attributes** (#3260). The source of a
+  function or type starts at the first attribute, such as `#[derive(Debug)]`, and
+  `start_line` is that line. `edit_symbol` can now change these lines. If you
+  replace the whole text of a symbol, send the attributes too; otherwise they
+  are removed.
 - **Reviews block less often on risk alone** (#2780). If Gortex cannot see all
   uses of a changed symbol, a verdict that rests only on risk is `REVIEW`
   instead of `BLOCK`.
+- **An answer with `complete:false` no longer says `fresh:true`** (#3051). An
+  answer to a call with `require_fresh:true` could say both, although callers were
+  missing. Now `fresh` is `false`, and `fresh_reason` gives the reason, for
+  example `graph_pending` or `incomplete_answer`. If your program treats
+  `fresh:false` as an error, it can see it more often. Ask again a little later.
 - **`change.impact` answers during a save** (#2688). It waits for about a
   quarter of a second and then answers from what is stored. Such an answer has
   `complete:false`, `graph_freshness:"pending"` and
@@ -1091,6 +1211,12 @@ calculations. So check with a text search before you remove a property or field.
   dependencies that your code calls. It no longer does, and they do not count in
   `total_candidates`, `total_uncovered` and `coverage_ratio` either. If you
   compare the ratio with a limit of your own, check that limit.
+- **`analyze` with `kind:"dead_code"` can list more in Rust** (#3258): functions
+  in test files that are not `pub` and that nothing uses. v0.64.14 left them out.
+  Functions that a test framework calls, for example with `#[sqlx::test]` or
+  `#[rstest]`, are not listed. Two kinds can still be listed although they are
+  used: helpers that are only used inside a macro, and tests marked only through
+  `#[cfg_attr(…)]`.
 - **Views without a generated `tsconfig` say that links can be missing**
   (#2476). If a `tsconfig.json` extends a file that Git ignores, such as the one
   that SvelteKit generates, imports through its aliases stay open in the view of
@@ -1117,12 +1243,43 @@ calculations. So check with a text search before you remove a property or field.
   tracks the target any more, the command says so and changes nothing. Before,
   it ended with exit code 1 and `repository not found`. A mistyped path ends
   with 0 too, so a script that has to notice one must read the message. It goes
-  to stderr; with `--format json`, stdout stays empty. If the target is not
-  tracked itself but lies inside another tracked folder, the command removes that
-  outer one, as in v0.64.14 (#2935), unless the target has its own `.git`. So do
-  not repeat it for an inner folder. The fix comes with v0.64.16.
+  to stderr; with `--format json`, stdout stays empty. The same holds for a
+  folder inside a tracked repository: v0.64.14 removed that repository, now the
+  command removes nothing. It prints the path of the repository and the command
+  that removes it (#2935). A script that used `gortex untrack` in a subfolder has
+  to name the root folder.
 - **`gortex repos forget` needs the checkout itself** (#2470). It no longer
   accepts a folder inside it. Name the root folder or the prefix.
+- **`gortex daemon uninstall-service` can fail** (#3249). If the service is still
+  running or the system does not say so, the command ends with an error and keeps
+  the service file, so that you can repeat it. On Linux, run it in a login
+  session of the user, not in a shell without one.
+- **Totals, weights and formats are corrected** (#3174). `total` in
+  `get_churn_rate` counts all matches and not only the rows in the answer.
+  `list_checkouts` with `format:"gcx"` answers in that format; before, it was
+  TOON. `weights` in `winnow_symbols` shows the weights that the ranking really
+  used, so it has other names than before. If `fields` asks for neither
+  `contributions` nor `weights`, it is left out. With `compact:true`, a last line
+  with `next_cursor` follows if there are more results.
+- **`critique_review` without a language model returns the findings** (#3246).
+  Until now, it dropped them all and answered `APPROVE`. Now they are in `kept`,
+  and the verdict follows from them, so it can be `BLOCK`. `findings` can now be
+  a JSON array, too, and not only a string that contains one (#3282). v0.64.14
+  ignored an array without a word and looked for findings of its own. Any other
+  type, and a string that is not valid JSON, is an error.
+- **Review tools report a Git diff that fails** (#3268), for example because
+  `base_ref` does not exist. They used to treat it as "nothing changed" or to
+  leave the file out.
+- **`inline_symbol` refuses more, and then writes nothing** (#3267): if a call
+  cannot be replaced without a change in behavior, or if a file would no longer
+  be valid Go. It then answers `status: "refused"` with the reasons in
+  `refusals`. Before, it could write wrong code.
+- **`run_inspections` lists guard rules as `info`** (#3238), because it does not
+  evaluate them. A filter for `error` no longer returns them. Use `check_guards`
+  to find violations.
+- **`capabilities` with `detail:"full_schema"` needs `domain` and `operation`**
+  (#3093). Without them, it is an error. `detail:"schema"` lists the schemas of a
+  domain.
 
 ## Sessions stay in the project they were started for
 
@@ -1137,6 +1294,13 @@ for projects outside the folder it runs in. Nothing needs to be done.
 
 ## Claude Code: plugin and Stop hook
 
+- **Update the plugin and Gortex together.** The hooks of the new plugin start
+  `gortex` directly, without a shell, so on Windows they no longer need Git Bash
+  (#3040). They need Claude Code 2.1.139 or newer. With an older version, the
+  hooks do nothing, and the help text of `gortex` ends up in the session. If
+  `gortex` is not on the `PATH`, Claude Code shows an error for each hook and
+  carries on. An older Gortex ignores `GORTEX_HOOK_MODE` when the new plugin
+  starts it.
 - **The plugin and `gortex install` together.** While the Gortex plugin is
   enabled, `gortex install` and `gortex init` leave the MCP server, hooks,
   skills and sub-agents to it (#2479). A setup from before the plugin stays in
@@ -1149,6 +1313,46 @@ for projects outside the folder it runs in. Nothing needs to be done.
   `gortex doctor` now warn about it (#2221). Remove the Gortex Stop entry from
   one of the two files. Running `gortex init` or `gortex install` again writes
   it back into its own file.
+
+## OpenCode 2 needs `gortex install` again
+
+OpenCode 2 keeps its MCP servers under `mcp.servers`. If you use it, run
+`gortex install` again (#3200). It moves the Gortex entry in your user settings
+there and keeps your own command, environment and disabled state. If the file has
+comments, they are lost; the old file stays next to it as
+`opencode.json.bak-<number>`. OpenCode 1 needs nothing.
+
+The first start also renews Gortex's plugin file for OpenCode,
+`~/.config/opencode/plugin/gortex.js`. With the new file, Gortex can check which
+files a batch edit really wrote (#3152). If you changed the file, or if
+`agents.auto_refresh` is `false` in `~/.gortex/config.yaml`, it stays as it is, and
+`gortex doctor` lists it. A copy in another folder is not renewed.
+
+## `mcpServers` with a wrong type
+
+This affects you only if `mcpServers` in the settings of a client is not an
+object, for example a list. In the settings of most clients, v0.64.14 replaced
+such a value with its own entry. `gortex install` and `gortex init` now leave the
+file unchanged and show a warning that names it (#3290), except for Copilot CLI
+and Muse: their file already stayed unchanged, and there is still no warning. The
+other clients are set up as usual. Only for Claude Code, `gortex install` stops
+with an error. Correct the value and run the command again.
+
+## Zed on macOS needs `gortex install` again
+
+On macOS, Zed reads its settings from `~/.config/zed/settings.json`. v0.64.14
+wrote the Gortex entry to `~/Library/Application Support/Zed/settings.json`
+instead, so Zed did not find it. If you use Zed on a Mac, run `gortex install`
+again (#3192). It writes the entry to the right file and keeps the comments
+there. It also removes the old entry, so you do not have to delete anything. On
+Linux, run it again only if you set `XDG_CONFIG_HOME`: the entry now goes to
+`zed/settings.json` in that folder.
+
+## Patterns in `semantic.exclude_globs`
+
+`**` now matches whole folders only (#3194). `src/**.ts` no longer reaches files
+in subfolders; write `src/**/*.ts`. In return, `test/**` no longer excludes
+folders such as `latest`. This affects you only if you set such patterns.
 
 ## Known limits
 
@@ -1201,13 +1405,12 @@ for projects outside the folder it runs in. Nothing needs to be done.
   change, it gave right answers after 7 and 10 minutes, and the base was ready
   after 18 and 36.
   A text search in a worktree can also miss a file that you deleted or renamed in
-  the main checkout, until you commit that (#2934), as in v0.64.14.
-- **Text search in a new worktree** (#2951). The first text searches in a new
-  worktree of a large project can be incomplete, or even have no matches. They
-  say so, with `coverage is partial` in JSON or `partial coverage` in the default
-  form. Ask again after about 20 seconds, until the note is gone. In v0.64.14, the
-  same first search ended with the error `context deadline exceeded` after 5
-  seconds. The fix comes with v0.64.16.
+  the main checkout, as long as the index of the worktree is not ready (#2934).
+- **Text search in a new worktree.** The first text searches in a new
+  worktree of a large project can be incomplete. They say so, with
+  `coverage is partial` in JSON or `partial coverage` in the default form. Ask
+  again after about 20 seconds, until the note is gone. In v0.64.14, the same
+  first search ended with the error `context deadline exceeded` after 5 seconds.
 - **Callers after a large branch switch.** After a switch between two releases
   that are far apart, for example, calls whose target is not certain now stay
   open. v0.64.14 linked them by the name alone. Some links that were certain can
@@ -1230,6 +1433,33 @@ for projects outside the folder it runs in. Nothing needs to be done.
   at that start. Package lists that change with the switch, such as
   `package.json` or `yarn.lock`, are read only when the repository is indexed in
   full again, as in v0.64.14.
+
+  The same rule concerns the upgrade itself. TOML and YAML files are read again
+  once, and then the external packages that `Cargo.toml`, `pyproject.toml` and
+  `pnpm-lock.yaml` in the root of the repository name are missing.
+  `search_symbols` no longer finds these packages with their versions,
+  `analyze` with `kind=external_calls` does not list them, and in a Cargo
+  workspace the links from the workspace to its members are missing. In v0.64.14,
+  that happens whenever you save one of these files. In our tests, calls, imports
+  and the other links between your own files were not affected. To get the
+  packages back, index the repository again:
+  `gortex call index_repository --index <folder> --arg path=<folder>`.
+
+  While Gortex is still taking in a large branch switch, more callers can be
+  missing. During that time, the answer says `freshness.complete: false`; ask
+  again a little later. `gortex daemon status` already says `ready`, so go by
+  the answer.
+
+  If many much-used files disappear and come back, for example by a branch
+  switch and back, some certain calls stay open or lead to another method. In a
+  test with 40 such files, about 3 to 4% of the certain calls were missing
+  afterwards in a C# project, and 11 to 15% in a Java project; with v0.64.14 it
+  was 4 to 5% and 13 to 14%. They do not come back by themselves, and a restart
+  does not always help. To get them back, index the repository again:
+  `gortex call index_repository --index <folder> --arg path=<folder>`. In
+  projects with 7,000 to 11,000 files, that took about 10 to 30 minutes. If the
+  command ends after 15 minutes with a message about its deadline, the work goes
+  on in the background.
 - **Go links after a save or a branch switch** (#2709). After a Go file has
   changed, some links from that file are missing until the Go check has run
   again: uses of variables, types and fields, and some calls. Calls, arguments
@@ -1251,6 +1481,12 @@ for projects outside the folder it runs in. Nothing needs to be done.
   command for your system under
   [A background service](#a-background-service-that-starts-another-gortex-binary).
   v0.64.14 has the same limit.
+- **Common Go method names after a branch switch.** After a branch switch in a
+  Go project, a small share of the calls of common method names such as `Error`,
+  `Set` or `Close` can still point to the method that was the only one of that
+  name on the other branch.
+  `gortex call index_repository --index <folder> --arg path=<folder>` builds the
+  index again.
 - **Data-flow links after a function changes** (#2776). The upgrade itself does
   not cause this. It shows later, when your code changes, for example after a
   `git pull`. It is about files that call a changed function and did not change
@@ -1316,17 +1552,6 @@ for projects outside the folder it runs in. Nothing needs to be done.
   the new calls whose class the type check can tell. This is tried in Java only.
   In Kotlin and Scala, such calls can stay open even in a new index, as in
   v0.64.14.
-- **Field uses after saves of several files in quick succession** (#3031). The
-  use of a field from another module, such as `res.StatusCode` in Go, can then
-  be linked to a method of your project with the same name, and `find_usages`
-  can list it for that method. In a test with 18 saves in one Go project, this
-  happened to 10 uses. This is new. A restart does not correct it. Until #3031
-  is solved, index the repository again:
-
-  ```sh
-  gortex call index_repository --index /path/to/the/repository \
-    --arg path=/path/to/the/repository
-  ```
 - **Another declaration with an existing name** (#3029). When an edit adds
   another function, method or field with a name that already exists, Gortex looks
   up the links to that name in the changed files again. That includes links that
@@ -1374,6 +1599,10 @@ for projects outside the folder it runs in. Nothing needs to be done.
   use the new name from a `pub use … as …`, such as `Config::new()`, stay open
   even then, as in v0.64.14.
 - **Other open calls in Rust:**
+  - A function of another crate that is passed as a value with its path, as in
+    `.map(window::close)`, has no link (#3264). v0.64.14 linked it if no other
+    function in the project had that name. Calls such as `window::close()` are
+    not affected.
   - Calls on a value inside `Box`, `Arc` or a wrapper type stay open. v0.64.14
     linked some of them by the name alone, after a restart with changed files.
   - If the calling crate gives a dependency another name, as with
@@ -1386,6 +1615,79 @@ for projects outside the folder it runs in. Nothing needs to be done.
     calls through that name can stay open.
   - If a struct has a field and a method of the same name, calls through the field
     can be open after a save, as in v0.64.14.
+- **Go calls into another repository of the workspace.** v0.64.14 often left calls
+  open if they lead to a package in the root folder of another tracked repository,
+  or to a repository that is tracked under another name. Now they are linked
+  (#2857). If the type of the value is not known at the call, Gortex takes the
+  first method of that name in the imported repository. So `find_usages` and
+  `get_callers` can list a call for the wrong method if several methods there have
+  the same name. Such links have the origin `text_matched`; check the line in the
+  source before you rely on them. For packages in subfolders, v0.64.14 does this
+  too.
+- **Go test files: callers can be missing.** If several types have a method of the
+  same name, a call in a `_test.go` file stays open when Gortex does not know the
+  type of the value. Examples are a parameter of a function literal, as in
+  `func(log *Logger) { log.Info("") }`, and a value that a function returned.
+  v0.64.14 linked such calls to the first method of that name, right or wrong.
+  You can see it in `find_usages`: it counts open calls of the same name in
+  `name_only_candidates`.
+
+  The reason is that the Go type check leaves out test files. To have them checked
+  too, start the daemon with a variable, and then index the repository again:
+
+  ```sh
+  gortex daemon stop
+  GORTEX_GO_TYPES_TESTS=1 gortex daemon start --detach
+  gortex call index_repository --index /path/to/the/repository \
+    --arg path=/path/to/the/repository
+  ```
+
+  Indexing takes longer with it. The start alone changes nothing in an index that
+  is ready. Set the variable at every start: when the repository is indexed again
+  without it, these calls are open again. If your AI client starts the daemon
+  through `gortex mcp`, set it in the environment of that client.
+
+  `gortex daemon install-service` does not take this variable over. On macOS, add
+  it to the service yourself, and again each time after `install-service`:
+
+  ```sh
+  plutil -insert EnvironmentVariables.GORTEX_GO_TYPES_TESTS -string 1 \
+    ~/Library/LaunchAgents/com.zzet.gortex.plist
+  launchctl bootout gui/$(id -u)/com.zzet.gortex
+  launchctl load -w ~/Library/LaunchAgents/com.zzet.gortex.plist
+  ```
+
+  On Linux, run `systemctl --user edit com.zzet.gortex.service` and add these
+  lines. Then run `systemctl --user restart com.zzet.gortex.service`:
+
+  ```ini
+  [Service]
+  Environment=GORTEX_GO_TYPES_TESTS=1
+  ```
+
+  After that, index the repository again with the command above.
+- **Python calls on a value whose type is not known**, such as
+  `session.query(User).all()`, can stay open if several classes have a method of
+  that name. v0.64.14 linked some of these calls by the name alone, right or
+  wrong. `find_usages` and `get_callers` count them in `name_only_candidates`, and
+  `min_tier:"text_matched"` lists up to 200 of them. For a common name such as
+  `all`, that is only a part: search for `.all(` as text to see every place.
+- **Python: a changed import.** If you change an import from one of your modules to
+  another that has the same name in it, for example `from pkg.area import helper`
+  to `from other.decoy import helper`, the import and its calls stay on the old
+  module, also after further saves. v0.64.14 behaves in the same way. Index the
+  repository again:
+
+  ```sh
+  gortex call index_repository --index /path/to/the/repository \
+    --arg path=/path/to/the/repository
+  ```
+- **A class gets another parent.** If you change only the parent of a class and
+  save, calls in other files stay on the method of the old parent, also after you
+  save those files or restart the daemon. We saw this in Java, C# and Python;
+  v0.64.14 is wrong there too. The command from the previous point puts it right.
+  Until then, `get_class_hierarchy` shows a Java class without a parent; for that,
+  a restart is enough.
 - **Classes that disappear from their file and come back** (#3036). This happens
   for example when you undo an edit, or switch to a branch where the file does not
   have the class, and back. While the class is gone, calls and uses can move to
@@ -1398,8 +1700,14 @@ for projects outside the folder it runs in. Nothing needs to be done.
   can stay lost, above all for a class that shares its name, or the names of its
   methods, with others.
 
-  Saving the calling files is not a reliable way to repair it. Until #3036 is
-  solved, index the repository again:
+  A branch switch that moves a class to another file can have the same effect if
+  Gortex handles the deletion before it reads the new file. Calls on objects of
+  the class, such as `sb.toString()`, can then lead to another method with that
+  name and stay there. This is an old fault too.
+
+  Saving the calling files is not a reliable way to repair it, and a restart
+  repairs only some of the calls. Until #3036 is solved, index the repository
+  again:
 
   ```sh
   gortex call index_repository --index /path/to/the/repository \
@@ -1425,17 +1733,21 @@ for projects outside the folder it runs in. Nothing needs to be done.
   command from the previous point brings these links back; in Java, some calls can
   stay without a link after it, as in v0.64.14. A restart, a commit or another
   save of those files is not a reliable way.
+- **Adding or removing an overriding method in C#.** Most calls of the method are
+  right after about half a second; in v0.64.14, many of them never moved to the
+  new method. Other links of the saved file can take longer than before: in a
+  project with 6,700 files, up to 7 seconds instead of 3.
 - **Many files changed at once.** In a linked worktree, more than 32 files that
   change at once are read one after the other. In a project with 100,000 symbols,
   40 files take about 35 seconds and 100 files about a minute, against 2 seconds
   for 30 files. In Hugo, 30 files took 6 to 45 seconds; in the slow cases most of
   that was the Go type check (32 and 39 seconds). v0.64.14 behaves in the same way.
 - **Deleting a folder that much of a Rust project uses** can keep the daemon busy
-  for minutes. In clap, 20 such files took about three and a half minutes on a
-  Linux machine with 4 processors, about 4% longer than in v0.64.14. After they
-  were restored, it took another 17 seconds.
+  for more than a minute. In clap, 20 such files took about 87 seconds on a Linux
+  machine with 4 processors, against 132 to 139 in v0.64.14. After they were
+  restored, it took another 12 to 13 seconds.
 - **Calls through a macro in C and C++.** After you change a C or C++ file and save
-  it, the calls that it makes through a macro from another file are missing from
+  it, the calls that it makes through a macro from another file can be missing from
   `find_usages` and `get_callers`, without a hint. A commit does not bring them
   back. Index the repository again:
 
@@ -1444,29 +1756,15 @@ for projects outside the folder it runs in. Nothing needs to be done.
     --arg path=/path/to/the/repository
   ```
 
-  That helps until the next save of that file. v0.64.14 behaves in the same way.
+  When the command ends, the links are back; if it ends with a message about its
+  deadline, the work still goes on in the background. For redis, that took about
+  half a minute on a Mac; the command
+  [has up to 15 minutes](#long-tool-calls-get-15-minutes).
+  It helps until the next save of that file. v0.64.14 behaves in the same way.
 - **Views of a change to `go.mod`** (#2696). In the view of a worktree or
   branch that changes `go.mod`, some data-flow links that start at built-in or
   library functions can be missing.
-- **Functions inside a C++ `struct`** (#2904). Member functions written inside
-  a `struct` are not in the index, as in v0.64.14. Symbol search, `find_usages`
-  and `get_callers` find neither them nor the calls in them; `search_text` does.
-  The fix comes with v0.64.16.
-- **Tests that use a function as a value** (#2817). A test can use a function
-  without calling it, for example `EncodeTime: zapcore.ISO8601TimeEncoder`.
-  Whether `get_callers` and `find_usages` list such a test depends on how the
-  repository was first indexed: a start of the daemon finds fewer of them than
-  `gortex track` while the daemon is running. The upgrade reads all files again
-  and works like a start, and so does a fresh index. Repositories that you added
-  with `gortex track` can therefore lose such callers. In zap, 5 instead of 7
-  callers are listed for this function. Ordinary calls are not affected, and
-  v0.64.14 has the same rule. The fix comes with v0.64.16.
 - **Smaller gaps in links:**
-  - If a file imports two indexed repositories that both have a function or
-    method of the called name, and Gortex does not know the type, the call is
-    linked to the first one (#2788). The fix comes with v0.64.16.
-  - In Go, a variable, a parameter or the key of a struct can count as a
-    reference to a method of the same name in the same file (#2862).
   - In Go, a call through a value whose type comes from another module can be open
     after a save, until the file with the call is saved.
   - If a Python repository is indexed for the first time while an imported file is
