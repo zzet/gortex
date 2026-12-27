@@ -22,22 +22,23 @@ WHERE n.view_gen = ?2`
 
 // graphExportEdgesSQL reads every edge whose both endpoints are requested-repo
 // nodes, the same rule the in-memory filter applies. Edges are driven from the
-// scoped node ids through the from_id index; the unary + keeps the to_id
+// scoped node ids through edges_by_from; the unary + keeps the target
 // membership a filter, because as an index term it turns into one (from, to)
 // pair probe per scoped node pair.
 const graphExportEdgesSQL = `
 WITH requested(prefix) AS (
     SELECT CAST(value AS TEXT) FROM json_each(?1)
-), scoped(id) AS MATERIALIZED (
-    SELECT n.id FROM requested AS r
+), scoped(id, key) AS MATERIALIZED (
+    SELECT n.id, known.key FROM requested AS r
     CROSS JOIN nodes AS n ON n.repo_prefix = r.prefix
+    CROSS JOIN symbol_ids AS known ON known.text = n.id
     WHERE n.view_gen = ?2
 )
-SELECT e.from_id, e.to_id, e.kind, e.file_path, e.line,
+SELECT s.id, ` + qualifiedToText + `, e.kind, ` + qualifiedFileText + `, e.line,
        e.confidence, e.confidence_label, e.origin, e.tier, (e.cross_repo != 0)
 FROM scoped AS s
-CROSS JOIN edges AS e ON e.view_gen = ?2 AND e.from_id = s.id
-WHERE +e.to_id IN (SELECT id FROM scoped)`
+CROSS JOIN edges AS e ON e.view_gen = ?2 AND e.from_key = s.key
+WHERE +e.to_key IN (SELECT key FROM scoped)`
 
 // ReadScopedGraphExport streams the summary nodes of the given repositories
 // and the edges between them from one read transaction, so the node and edge

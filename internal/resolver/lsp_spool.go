@@ -4,10 +4,23 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/graph"
 	_ "modernc.org/sqlite"
+)
+
+const (
+	// lspSpoolPattern names the temporary database (os.CreateTemp pattern).
+	lspSpoolPattern = "gortex-resolve-lsp-*.sqlite"
+	// lspSpoolMinAge is how long a file must have gone unwritten before the
+	// cleanup looks at it: SQLite has no lock yet on a file that another
+	// process has just created.
+	lspSpoolMinAge = time.Minute
 )
 
 type lspSpoolRecord struct {
@@ -27,7 +40,7 @@ type deferredLSPSpool struct {
 }
 
 func newDeferredLSPSpool() (*deferredLSPSpool, error) {
-	file, err := os.CreateTemp("", "gortex-resolve-lsp-*.sqlite")
+	file, err := os.CreateTemp("", lspSpoolPattern)
 	if err != nil {
 		return nil, err
 	}
@@ -74,9 +87,98 @@ func (s *deferredLSPSpool) close() {
 	if s.db != nil {
 		_ = s.db.Close()
 	}
-	_ = os.Remove(s.path)
-	_ = os.Remove(s.path + "-wal")
-	_ = os.Remove(s.path + "-shm")
+	removeLSPSpoolFiles(s.path)
+}
+
+func removeLSPSpoolFiles(path string) {
+	_ = os.Remove(path)
+	_ = os.Remove(path + "-wal")
+	_ = os.Remove(path + "-shm")
+}
+
+// SetSinglePass tells the resolver that its owner drops it after one
+// ResolveAll. Questions for the language servers that are left then have no
+// next pass to wait for, so their temporary database goes with the pass,
+// however it ends.
+func (r *Resolver) SetSinglePass(on bool) {
+	r.singlePass = on
+}
+
+// Close deletes the temporary database that keeps the unanswered questions of
+// one pass for the next. It doesn't wait for a running pass, which can take as
+// long as the budget for these questions: the database then goes when that pass
+// ends or, if the process ends first, with the cleanup of a later start. The
+// resolver stays usable: a later pass makes a new database.
+func (r *Resolver) Close() {
+	if !r.lspSpoolOpen.Load() {
+		return
+	}
+	if r.mu.TryLock() {
+		defer r.mu.Unlock()
+		r.closeLSPSpoolLocked()
+		return
+	}
+	go func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.closeLSPSpoolLocked()
+	}()
+}
+
+// closeLSPSpoolLocked keeps the resume cursor: links that are still unresolved
+// come back from the graph, and the next pass starts with the first skipped one.
+func (r *Resolver) closeLSPSpoolLocked() {
+	r.lspDeferredSpool.close()
+	r.lspDeferredSpool = nil
+	r.lspSpoolOpen.Store(false)
+}
+
+// finishLSPSpoolLocked runs at the end of every ResolveAll, also a stopped or
+// failed one: a database that no later pass will read must not stay behind.
+func (r *Resolver) finishLSPSpoolLocked() {
+	if r.lspDeferredSpool != nil && (r.singlePass || r.lspDeferredSpool.count() == 0) {
+		r.closeLSPSpoolLocked()
+	}
+}
+
+// RemoveStaleLSPSpools deletes the temporary databases that a crash, a kill or
+// an earlier version left in dir. It leaves alone every file that a running
+// process still uses. Best effort: what it cannot lock or delete stays.
+func RemoveStaleLSPSpools(dir string, logger *zap.Logger) {
+	paths, err := filepath.Glob(filepath.Join(dir, lspSpoolPattern))
+	if err != nil {
+		return
+	}
+	removed := 0
+	for _, path := range paths {
+		if staleLSPSpool(path, time.Now()) {
+			removeLSPSpoolFiles(path)
+			removed++
+		}
+	}
+	if removed > 0 && logger != nil {
+		logger.Info("resolver: removed temporary databases left by earlier runs", zap.Int("files", removed))
+	}
+}
+
+// staleLSPSpool reports whether no process uses the database at path. An open
+// connection in WAL mode holds a shared lock on the file until it is closed,
+// also between transactions (https://www.sqlite.org/walformat.html, 2.3.1), and
+// the system drops the lock when the process ends. So the file is unused if an
+// exclusive lock is possible. Every version of Gortex uses WAL mode here.
+func staleLSPSpool(path string, now time.Time) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) < lspSpoolMinAge {
+		return false
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return false
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(`PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; ROLLBACK;`)
+	return err == nil
 }
 
 func (s *deferredLSPSpool) append(edges []deferredLSPEdge) error {

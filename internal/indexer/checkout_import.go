@@ -205,6 +205,7 @@ func (c *CheckoutCoordinator) importInProgress(ctx context.Context, parent int64
 // ownership remain. Every later fold mutation or route flip explicitly reenters.
 func (c *CheckoutCoordinator) releaseImportPublicationLane(ctx context.Context) {
 	if lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane); lane != nil {
+		c.gate.letLaneGo(attemptFrom(ctx))
 		lane.leave()
 		if c.importPublicationTailBarrier != nil {
 			c.importPublicationTailBarrier(ctx)

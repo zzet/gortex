@@ -2,13 +2,17 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 // resolveNameToIDs returns the path-qualified node ids of every definition
@@ -167,7 +171,9 @@ func (s *Server) resolveSymbolID(ctx context.Context, id string) string {
 
 // A projection may contain a new declaration missing from the reader. Keep
 // its canonical candidate on a miss, but never reinterpret an exact graph
-// identity (including synthetic nodes with no backing file) as a path.
+// identity (including synthetic nodes with no backing file) as a path. After
+// the projection, look up the id as the caller wrote it again: a canonical one
+// that is still missing would be read as a path in relativeSymbolID.
 func (s *Server) projectionTarget(ctx context.Context, id string) (string, string) {
 	resolved, node := s.lookupSymbolID(ctx, id)
 	if node != nil {
@@ -192,22 +198,87 @@ func (s *Server) lookupSymbolID(ctx context.Context, id string) (string, *graph.
 	if node := reader.GetNode(id); node != nil {
 		return id, node
 	}
-	// Only an unrouted bare ID needs CWD disambiguation. In a checkout
-	// the path resolver owns prefix precedence, including collisions.
-	if s.multiIndexer != nil && requestViewPathRoot(ctx).root == "" {
-		if cwd := SessionCWDFromContext(ctx); cwd != "" && matchedRepoPrefix(s.multiIndexer, id) == "" {
-			if prefix := s.cwdRepoPrefix(ctx, cwd); prefix != "" {
-				candidate := prefix + "/" + id
-				if node := reader.GetNode(candidate); node != nil {
-					return candidate, node
-				}
-			}
+	if candidate := s.relativeSymbolID(ctx, id); candidate != "" {
+		if node := reader.GetNode(candidate); node != nil {
+			return candidate, node
 		}
 	}
 	if rel := s.graphRelID(ctx, id); rel != id {
 		return rel, reader.GetNode(rel)
 	}
 	return id, nil
+}
+
+// relativeSymbolID reads an id that names no symbol as relative to the
+// repository the session works in, and returns the full id it then stands for,
+// or "" when it cannot be read that way.
+//
+// A repository can have a top folder with its own name. Its paths then look
+// like full ones: in the repository app, app/stop.go is the root file stop.go
+// and also the file stop.go of the folder app. Both lie in the same repository,
+// so the second reading is allowed after the first one found nothing, unless
+// the root file has the symbol and the graph is behind it. An id that starts
+// with the name of another tracked repository is never read as a path of this
+// one. Seen from a folder above the repository, app/stop.go is the root file
+// and nothing else.
+//
+// In a checkout the path resolver places every id without a repository name,
+// so only one that starts with the checkout's own repository is read here.
+func (s *Server) relativeSymbolID(ctx context.Context, id string) string {
+	cwd := SessionCWDFromContext(ctx)
+	if s.multiIndexer == nil || cwd == "" {
+		return ""
+	}
+	named := matchedRepoPrefix(s.multiIndexer, id)
+	view := requestViewPathRoot(ctx)
+	if named == "" && view.root != "" {
+		return ""
+	}
+	prefix := s.cwdRepoPrefix(ctx, cwd)
+	if prefix == "" || (named != "" && named != prefix) || (view.root != "" && view.repoPrefix != prefix) {
+		return ""
+	}
+	candidate := prefix + "/" + id
+	if named != "" {
+		root, _ := s.multiIndexer.RepoRoot(prefix)
+		above := pathkey.CanonicalHasPathPrefix(root, cwd) && !pathkey.CanonicalHasPathPrefix(cwd, root)
+		// A repository can be tracked under a name like app/app.
+		if above || matchedRepoPrefix(s.multiIndexer, candidate) != prefix {
+			return ""
+		}
+		// Parse the root file only when the folder has such a symbol.
+		if s.readerFor(ctx).GetNode(candidate) != nil && s.declaredOnDisk(ctx, id) {
+			return ""
+		}
+	}
+	return candidate
+}
+
+// declaredOnDisk reports whether the file that an id names has the declaration
+// now. The graph can be behind the file: a tool or another program has just
+// written it, or a linked worktree still shows what the main checkout has. A
+// file that exists and cannot be read or parsed counts as having it.
+func (s *Server) declaredOnDisk(ctx context.Context, id string) bool {
+	_, graphPath, virtualScope, localPart, ok := parsePhysicalSymbolID(id)
+	if !ok || graphPath == "ext" {
+		return false
+	}
+	absPath, err := s.resolveGraphPath(ctx, graphPath)
+	if err != nil {
+		return false
+	}
+	content, err := s.readFileWithinRepo(ctx, absPath)
+	if err != nil {
+		return mayExist(absPath)
+	}
+	owner, rel := s.indexerForRel(graphPath)
+	extracted, err := owner.ExtractSource(ctx, rel, content)
+	if err != nil {
+		return true
+	}
+	defer extracted.ReleaseTree()
+	declared := rel + virtualScope + "::" + localPart
+	return slices.ContainsFunc(extracted.Nodes, func(n *graph.Node) bool { return n.ID == declared })
 }
 
 // graphRelID normalises the file-path part of a symbol id (path[#scope]::Name)
@@ -222,6 +293,97 @@ func (s *Server) graphRelID(ctx context.Context, id string) string {
 		return graphFile + virtualScope + "::" + localPart
 	}
 	return id
+}
+
+// editedSymbolIDArg is symbolIDArg for a tool that changes the symbol.
+func (s *Server) editedSymbolIDArg(ctx context.Context, req mcp.CallToolRequest) (string, error) {
+	rawID, err := req.RequireString("id")
+	if err != nil {
+		return "", errors.New("id is required")
+	}
+	id, node := s.lookupSymbolID(ctx, rawID)
+	if node == nil {
+		return rawID, nil
+	}
+	return id, s.folderSymbolRefusal(ctx, rawID, id)
+}
+
+// folderSymbolRefusal keeps a change away from a symbol that only the second
+// reading of its id found (relativeSymbolID) while the file of the first one
+// exists. The caller can have meant a symbol that this file no longer has, as
+// when a delete is repeated. A read may answer with the other symbol, a change
+// must not touch it.
+func (s *Server) folderSymbolRefusal(ctx context.Context, rawID, id string) error {
+	if s.multiIndexer == nil || id == rawID {
+		return nil
+	}
+	named := matchedRepoPrefix(s.multiIndexer, rawID)
+	if named == "" || id != named+"/"+rawID {
+		return nil
+	}
+	_, graphPath, _, _, ok := parsePhysicalSymbolID(rawID)
+	if !ok {
+		return nil
+	}
+	absPath, err := s.resolveGraphPath(ctx, graphPath)
+	if err != nil || !mayExist(absPath) {
+		return nil
+	}
+	return errors.New("symbol not found: " + rawID + folderSymbolHint(id))
+}
+
+// folderSymbolHint ends the message about a symbol that was not found where its
+// id names it, while the folder with the repository's name has one.
+func folderSymbolHint(id string) string {
+	return ". The top folder with the repository's name has a symbol of this name. To change that one, use its full id: " + id
+}
+
+// ownFolderSymbolID returns the full id of the symbol that id names inside the
+// caller's repository, when id starts with a folder there that is named like
+// another tracked repository. Lookup reads such an id as that other
+// repository's, so only the answer about the miss names this one. It returns ""
+// when there is no such symbol, or the session may not see it.
+func (s *Server) ownFolderSymbolID(ctx context.Context, id string) string {
+	cwd := SessionCWDFromContext(ctx)
+	if s.multiIndexer == nil || cwd == "" {
+		return ""
+	}
+	prefix := s.cwdRepoPrefix(ctx, cwd)
+	if view := requestViewPathRoot(ctx); view.root != "" {
+		prefix = view.repoPrefix
+	}
+	named := matchedRepoPrefix(s.multiIndexer, id)
+	if named == "" || prefix == "" || named == prefix {
+		return ""
+	}
+	candidate := prefix + "/" + id
+	// A repository can be tracked under a name like app/web.
+	if matchedRepoPrefix(s.multiIndexer, candidate) != prefix {
+		return ""
+	}
+	if n := s.readerFor(ctx).GetNode(candidate); n == nil || !s.nodeInSessionScope(ctx, n) {
+		return ""
+	}
+	return candidate
+}
+
+// ownFolderSymbolNote ends a plain "symbol not found" message with the full id
+// that ownFolderSymbolID finds.
+func (s *Server) ownFolderSymbolNote(ctx context.Context, id string) string {
+	if full := s.ownFolderSymbolID(ctx, id); full != "" {
+		return ". " + useFullID(full)
+	}
+	return ""
+}
+
+func useFullID(full string) string {
+	return "Your repository has this symbol. Use its full id: " + full
+}
+
+// mayExist reports whether path exists, or could and cannot be looked at.
+func mayExist(path string) bool {
+	_, err := os.Lstat(path)
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 // symbolIDArg extracts the required "id" argument and normalizes it via

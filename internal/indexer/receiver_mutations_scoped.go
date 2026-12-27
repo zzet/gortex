@@ -22,7 +22,8 @@ func indirectMutationEdgesForMethods(
 // when expandFrom is nil). Every root is evaluated and emitted; only callers
 // reachable backwards from an expanding root join them. A root whose mutated
 // field set is unchanged cannot change any caller's summary — callers read a
-// callee only through that set — so it need not expand.
+// callee only through that set — so it need not expand. When an expanding root
+// reaches it, its set can change through that call, and its callers join too.
 func indirectMutationEdgesForRoots(
 	g graph.Store,
 	seedMethods []*graph.Node,
@@ -48,6 +49,7 @@ func indirectMutationEdgesForRoots(
 	}
 
 	impacted := make(map[string]*graph.Node)
+	walked := make(map[string]struct{}, len(seedMethods)) // methods whose callers are read
 	frontier := make([]string, 0, len(seedMethods))
 	for _, method := range seedMethods {
 		if method == nil || method.Kind != graph.KindMethod || receiverOf(method) == "" {
@@ -62,6 +64,7 @@ func indirectMutationEdgesForRoots(
 				continue
 			}
 		}
+		walked[method.ID] = struct{}{}
 		frontier = append(frontier, method.ID)
 	}
 	// Receiver-call dependants are the only unchanged sources whose mutation
@@ -76,7 +79,7 @@ func indirectMutationEdgesForRoots(
 				if field == "" && !self {
 					continue
 				}
-				if _, seen := impacted[edge.From]; seen {
+				if _, seen := walked[edge.From]; seen {
 					continue
 				}
 				if _, seen := seenCandidates[edge.From]; seen {
@@ -94,6 +97,7 @@ func indirectMutationEdgesForRoots(
 				continue
 			}
 			impacted[id] = method
+			walked[id] = struct{}{}
 			next = append(next, id)
 		}
 		frontier = next

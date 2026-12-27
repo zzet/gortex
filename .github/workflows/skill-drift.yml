@@ -31,6 +31,11 @@ on:
       - 'tools/claude-cli/**'
   workflow_dispatch:
 
+# A new push to a pull request cancels the run for its older commit.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

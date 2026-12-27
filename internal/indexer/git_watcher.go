@@ -130,6 +130,7 @@ type GitWatcher struct {
 	// with the number of files patched. nil in production.
 	drained      func(int)
 	batchReindex watcherBatchReindex // MultiWatcher installs shared resolver + derived catch-up
+	stop         context.Context
 }
 
 // NewGitWatcher creates a watcher for repoPath/.git/HEAD. idx is the already
@@ -1387,7 +1388,7 @@ func (gw *GitWatcher) reconcile(trigger string) {
 	// up — so we always converge on the latest state without ever
 	// running two whole-graph passes concurrently.
 	gw.mu.Lock()
-	if gw.stopCalled {
+	if gw.stopCalled || (gw.stop != nil && gw.stop.Err() != nil) {
 		gw.mu.Unlock()
 		return
 	}
@@ -1479,6 +1480,9 @@ func (gw *GitWatcher) reconcile(trigger string) {
 	patched, failed := 0, 0
 	if len(changedPaths) > 0 {
 		res, rerr := gw.reindexChangedPaths(changedPaths)
+		if errors.Is(rerr, errReindexStopped) {
+			return
+		}
 		if rerr != nil {
 			// The bounded pipeline isolates individual unreadable/parse-failed
 			// files in FailedFiles. A returned error is batch-level: keep the old

@@ -110,7 +110,7 @@ func TestUncatalogedRepositoryPurgeCancelAfterRestubRollsBack(t *testing.T) {
 		BEFORE DELETE ON nodes WHEN OLD.id = 'provider/lib.go::Serve'
 		BEGIN
 			SELECT gortex_test_stop_repository_delete(EXISTS(
-				SELECT 1 FROM edges WHERE from_id = 'consumer/app.go::Caller'
+				SELECT 1 FROM edges_text WHERE from_id = 'consumer/app.go::Caller'
 				AND to_id = 'unresolved::extern::example.org/provider'
 			));
 		END`

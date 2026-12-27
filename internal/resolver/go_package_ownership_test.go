@@ -128,7 +128,7 @@ func TestGoOwnershipOptionalProviderImportEveryPhysicalCandidatePath(t *testing.
 	}
 }
 
-func TestGoOwnershipOptionalProviderNilAndUnknownPreserveExternOrder(t *testing.T) {
+func TestGoOwnershipOptionalProviderNilAndUnknownCompareFolderNames(t *testing.T) {
 	for _, mode := range []string{"nil", "unknown", "unknown_before_exact"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newOwnershipResolverFixture(t, "go")
@@ -146,8 +146,10 @@ func TestGoOwnershipOptionalProviderNilAndUnknownPreserveExternOrder(t *testing.
 			}
 			var stats ResolveStats
 			f.r.resolveExtern(e, importPath+"::Use", &stats)
-			if e.To != f.definitions[0].ID {
-				t.Fatalf("changed compatible ordering: %s", e.To)
+			// Both folders are named graph, but only misc/graph shares two names
+			// with the import.
+			if e.To != f.definitions[1].ID {
+				t.Fatalf("not the closest folder: %s", e.To)
 			}
 		})
 	}
@@ -262,7 +264,7 @@ func TestGoOwnershipRebindAndClearBeforeResolution(t *testing.T) {
 	call := &graph.Edge{From: f.caller.ID, FilePath: f.mainFile.FilePath, Kind: graph.EdgeCalls}
 	var stats ResolveStats
 	f.r.resolveExtern(call, "example.test/fixture/misc/graph::Use", &stats)
-	if call.To != f.definitions[0].ID {
-		t.Fatalf("nil provider did not restore legacy compatibility: %s", call.To)
+	if call.To != f.definitions[1].ID {
+		t.Fatalf("nil provider did not restore the comparison of folder names: %s", call.To)
 	}
 }

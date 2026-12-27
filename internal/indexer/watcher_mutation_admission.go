@@ -139,6 +139,8 @@ type watcherMutationAdmission struct {
 	mutationSlotsOnce       sync.Once
 	mutationSlotsCh         chan struct{}
 	mutationAdmissionWaitFn func() time.Duration
+	// mutationLaneWaitFn replaces mutationLaneTimeout in tests.
+	mutationLaneWaitFn func() time.Duration
 
 	// shed* throttle the admission-timeout warning. Guarded by shedMu
 	// because every debounce callback that gives up races here.
@@ -148,19 +150,43 @@ type watcherMutationAdmission struct {
 	shedSample      string
 }
 
+// watcherStopKey carries the watcher's stop channel in a lane context, so the
+// work behind the lane can outlive the wait's limit but not the watcher.
+type watcherStopKey struct{}
+
 // mutationLaneContext returns the context a watcher-driven patch uses to
 // wait for the repository mutation lane. It carries a deadline so a stuck
 // lane sheds work rather than accumulating blocked goroutines, and it is
 // cancelled when the watcher stops.
 func (w *Watcher) mutationLaneContext() (context.Context, context.CancelFunc) {
+	limit := mutationLaneTimeout
+	if w != nil && w.mutationLaneWaitFn != nil {
+		limit = w.mutationLaneWaitFn()
+	}
 	base := context.Background()
 	if w != nil && w.done != nil {
 		var stop context.CancelFunc
 		base, stop = contextWithDoneChannel(base, w.done)
-		ctx, cancel := context.WithTimeout(base, mutationLaneTimeout)
+		base = context.WithValue(base, watcherStopKey{}, (<-chan struct{})(w.done))
+		ctx, cancel := context.WithTimeout(base, limit)
 		return ctx, func() { cancel(); stop() }
 	}
-	return context.WithTimeout(base, mutationLaneTimeout)
+	return context.WithTimeout(base, limit)
+}
+
+// laneWorkContext is the context of the work behind a lane that ctx waited
+// for: ctx without the limit of the wait. A batch that waited for most of that
+// limit still finishes. Were it cut off, its files would be written and their
+// contract inputs left pending, and until a repair accepts those, a new base
+// cannot copy this index and reads the whole repository again. A stop of the
+// watcher cancels the work, before the limit and after it. Any other context
+// is returned as it is. The caller must call the returned function.
+func laneWorkContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	stopped, ok := ctx.Value(watcherStopKey{}).(<-chan struct{})
+	if !ok {
+		return ctx, func() {}
+	}
+	return contextWithDoneChannel(context.WithoutCancel(ctx), stopped)
 }
 
 // contextWithDoneChannel bridges a plain done channel into a context so a

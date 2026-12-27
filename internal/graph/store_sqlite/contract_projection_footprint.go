@@ -77,7 +77,7 @@ func (s *Store) contractProjectionFootprintContext(ctx context.Context, budgetBy
 	defer func() { _ = tx.Rollback() }()
 	queries := []contractFootprintQuery{
 		{"nodes", "id,name,kind,file_path,repo_prefix", "id", int64(unsafe.Sizeof(ContractProjectionDeclaration{})), 0, 0},
-		{"edges", "from_id,to_id,kind,file_path,line", "from_id,to_id,kind,file_path,line", int64(unsafe.Sizeof(ContractProjectionEdge{})), 0, 0},
+		{"edges_text", "from_id,to_id,kind,file_path,line", "from_id,to_id,kind,file_path,line", int64(unsafe.Sizeof(ContractProjectionEdge{})), 0, 0},
 		{"constant_values", "node_id,repo_prefix,file_path", "node_id", int64(unsafe.Sizeof(ContractProjectionConstant{})), 0, 0},
 		{"semantic_binding_types", "repo_prefix,file_path,line,name", "repo_prefix,file_path,line,name", int64(unsafe.Sizeof(graph.SemanticBindingSite{})), 0, 0},
 		{"generation_file_masks", "repo_prefix,file_path,ownership_mode", "repo_prefix,file_path", int64(unsafe.Sizeof(FileMask{})), 0, 0},

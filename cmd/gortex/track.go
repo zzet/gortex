@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/progress"
+	"github.com/zzet/gortex/internal/textsafe"
 	"github.com/zzet/gortex/internal/tui"
 )
 
@@ -74,6 +76,7 @@ var untrackCmd = &cobra.Command{
 	Use:   "untrack <path>",
 	Short: "Remove a repository from the tracked workspace",
 	Long: `Resolves the path and removes the matching entry from the global config.
+When nothing tracks the target any more, the command says so and succeeds.
 
 Against a running daemon what happens depends on what the checkout's family can
 still serve it from. A checkout another corpus can serve is demoted into the
@@ -242,7 +245,7 @@ func runTrack(cmd *cobra.Command, args []string) error {
 	daemonName := trackName
 	if already {
 		if entry := gc.FindRepoByPath(absPath); entry != nil && trackName != "" && trackName != config.ResolvePrefix(*entry) {
-			return fmt.Errorf("%s is already configured; set name: %s in the global config and run `gortex daemon reload`", absPath, trackName)
+			return indexer.ConfiguredNameError(absPath, config.ResolvePrefix(*entry), trackName)
 		}
 		if entry := gc.FindRepoByPath(absPath); entry != nil && daemonName == "" {
 			daemonName = entry.Name
@@ -576,10 +579,8 @@ func removeAddedRepoEntry(path string) error {
 	return nil
 }
 
-// emitTrackBanner prints the gortex mesh banner + subtitle indicating which
-// path will be tracked and whether a daemon will pick it up immediately. Only
-// emitted when stderr is a TTY — non-TTY runs (CI scripts) stay quiet so
-// existing piped output still parses.
+// notifyTrackWaitingForLoad repeats notify while the daemon is still loading,
+// for at most wait and never past the deadline.
 func notifyTrackWaitingForLoad(notify func() error, absPath string, wait time.Duration, deadline time.Time, diagnostics io.Writer) error {
 	err := notify()
 	var loading *repoLoadingError
@@ -686,6 +687,10 @@ func emitPrimaryBranchWarning(w io.Writer, absPath string) {
 	}
 }
 
+// emitTrackBanner prints the gortex mesh banner + subtitle indicating which
+// path will be tracked and whether a daemon will pick it up immediately. Only
+// emitted when stderr is a TTY — non-TTY runs (CI scripts) stay quiet so
+// existing piped output still parses.
 func emitTrackBanner(w io.Writer, absPath string, daemonUp bool) {
 	if !progress.IsTTY(w) {
 		return
@@ -798,14 +803,15 @@ func runUntrack(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	emitUntrackBanner(w, target, daemon.IsRunning())
-
-	index, reachable, err := untrackDaemonIndex(target)
+	route, err := untrackDaemonRoute(target)
 	if err != nil {
 		return err
 	}
-	if reachable {
-		return untrackViaDaemon(cmd, w, index, target)
+	if route.index != "" {
+		if route.loaded {
+			emitUntrackBanner(w, target, true)
+		}
+		return untrackViaDaemon(cmd, w, route.index, target)
 	}
 
 	// Standalone fallback.
@@ -813,12 +819,14 @@ func runUntrack(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("loading global config: %w", err)
 	}
-	if err := gc.RemoveRepo(target); err != nil {
-		return err
-	}
-	if err := gc.Save(); err != nil {
+	removed, err := gc.RemoveRepoAndSaveIfPresent(target)
+	if err != nil {
 		return fmt.Errorf("saving global config: %w", err)
 	}
+	if !removed {
+		return reportNotTracked(w, target)
+	}
+	emitUntrackBanner(w, target, false)
 	logger := newLogger().WithOptions(zap.WithCaller(false))
 	logger.Info("config: removed tracked repo", zap.String("root", target), zap.String("cause", "untrack"), zap.String("caller", "runUntrack"))
 	_ = logger.Sync()
@@ -827,59 +835,152 @@ func runUntrack(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// untrackDaemonIndex picks the repository the untrack tool call is routed
-// through, and reports false when no running daemon owns it.
+// untrackRoute is where an untrack runs. An empty index means that no running
+// daemon serves the target.
+type untrackRoute struct {
+	index  string // folder the untrack tool call goes through
+	loaded bool   // the daemon has an index of the target itself to drop
+}
+
+// untrackDaemonRoute picks the repository the untrack tool call is routed
+// through, or none when no running daemon owns the target.
 //
-// False is what keeps `gortex untrack` offline-safe: a repo the daemon never
+// None is what keeps `gortex untrack` offline-safe: a repo the daemon never
 // loaded is still a line in the user's config, and removing that line is
 // exactly what the standalone fallback is for.
-func untrackDaemonIndex(target string) (string, bool, error) {
+func untrackDaemonRoute(target string) (untrackRoute, error) {
 	if !daemon.IsRunning() {
-		return "", false, nil
+		return untrackRoute{}, nil
 	}
+	loadedRoot, probeErr := loadedUntrackRoot(target)
 	// Prefixes and automatic checkouts keep the query routing path. An exact
-	// configured root instead needs proof that its own corpus was loaded:
-	// query containment may otherwise route a skipped child to its owner.
-	index := target
-	if !filepath.IsAbs(target) {
-		index = "."
+	// root instead needs proof that its own corpus was loaded: query
+	// containment may otherwise route a skipped child to its owner.
+	index := "."
+	if filepath.IsAbs(target) {
+		index = target
+		if loadedRoot != "" {
+			return untrackRoute{index: index, loaded: true}, nil
+		}
+		gc, err := config.LoadGlobal()
+		if err != nil {
+			return untrackRoute{}, err
+		}
+		if gc.FindRepoByPath(target) != nil {
+			return untrackRoute{}, probeErr
+		}
 	}
 	abs, err := filepath.Abs(index)
 	if err != nil {
-		return "", false, err
+		return untrackRoute{}, err
 	}
-	if filepath.IsAbs(target) {
-		gc, err := config.LoadGlobal()
-		if err != nil {
-			return "", false, err
+	if daemonOwnsRepo(abs) {
+		return untrackRoute{index: index, loaded: loadedRoot != ""}, nil
+	}
+	if loadedRoot != "" {
+		// A prefix names its repository from any folder.
+		return untrackRoute{index: loadedRoot, loaded: true}, nil
+	}
+	// A daemon that could not answer may still have the target loaded, so
+	// "not tracked" needs a successful probe.
+	return untrackRoute{}, probeErr
+}
+
+// loadedUntrackRoot returns the root the daemon has loaded for a path or a
+// prefix, or "" when it has none. An error means that the daemon could not say.
+func loadedUntrackRoot(target string) (string, error) {
+	c, err := daemon.Dial(daemon.Handshake{Mode: daemon.ModeControl, ClientName: "cli-untrack"})
+	if err != nil {
+		return "", fmt.Errorf("verify loaded root before untrack: %w", err)
+	}
+	defer c.Close()
+	resp, err := c.ControlWithTimeout(daemon.ControlProbe, nil, daemonRoutingProbeTimeout)
+	if err != nil {
+		return "", fmt.Errorf("verify loaded root before untrack: %w", err)
+	}
+	if resp.ErrorCode == daemon.ErrRepoLoading {
+		return "", fmt.Errorf("verify loaded root before untrack: %s", resp.ErrorMsg)
+	}
+	var probe daemon.ProbeResponse
+	if !resp.OK || json.Unmarshal(resp.Result, &probe) != nil || probe.LoadedRoots == nil {
+		return "", fmt.Errorf("daemon cannot verify loaded roots; restart the matching daemon before untracking %s", target)
+	}
+	roots := []string{target}
+	if !filepath.IsAbs(target) {
+		roots = nil
+		for _, repo := range probe.TrackedRepos {
+			if repo.Prefix == target {
+				roots = append(roots, repo.Path)
+			}
 		}
-		if gc.FindRepoByPath(abs) != nil {
-			c, err := daemon.Dial(daemon.Handshake{Mode: daemon.ModeControl, ClientName: "cli-untrack"})
-			if err != nil {
-				return "", false, fmt.Errorf("verify loaded root before untrack: %w", err)
+	}
+	for _, root := range roots {
+		canonical := pathkey.CanonicalPath(root)
+		for _, loaded := range *probe.LoadedRoots {
+			if pathkey.SamePathIdentity(pathkey.CanonicalPath(loaded), canonical) {
+				return root, nil
 			}
-			defer c.Close()
-			resp, err := c.ControlWithTimeout(daemon.ControlProbe, nil, daemonRoutingProbeTimeout)
-			if err != nil {
-				return "", false, fmt.Errorf("verify loaded root before untrack: %w", err)
-			}
-			var probe daemon.ProbeResponse
-			if !resp.OK || json.Unmarshal(resp.Result, &probe) != nil || probe.LoadedRoots == nil {
-				return "", false, fmt.Errorf("daemon cannot verify loaded roots; restart the matching daemon before untracking %s", target)
-			}
-			root := pathkey.CanonicalPath(abs)
-			for _, loaded := range *probe.LoadedRoots {
-				if pathkey.SamePathIdentity(pathkey.CanonicalPath(loaded), root) {
-					return index, true, nil
-				}
-			}
-			return "", false, nil
 		}
 	}
-	if !daemonOwnsRepo(abs) {
-		return "", false, nil
+	return "", nil
+}
+
+// reportNotTracked ends an untrack that found nothing to remove. That is no
+// failure, so a repeated untrack succeeds. The line names the target, which
+// keeps a mistyped path from reading as a removal.
+//
+// A configured repository that no daemon has loaded is still tracked. Only the
+// daemon resolves a prefix, so that target is refused with the path to use.
+func reportNotTracked(w io.Writer, target string) error {
+	gc, err := config.LoadGlobal()
+	if err != nil {
+		return fmt.Errorf("loading global config: %w", err)
 	}
-	return index, true, nil
+	var paths []string
+	if entry := gc.FindRepoByPath(target); entry != nil {
+		paths = append(paths, entry.Path)
+	}
+	for _, entry := range gc.AllRepoEntries() {
+		if config.ResolvePrefix(entry) == target && !slices.Contains(paths, entry.Path) {
+			paths = append(paths, entry.Path)
+		}
+	}
+	if len(paths) > 0 {
+		return fmt.Errorf("%s is configured, but no running daemon has it loaded; untrack it by its path: %s",
+			target, strings.Join(paths, ", "))
+	}
+	fmt.Fprintf(w, "[gortex] %s is not tracked; nothing was removed\n", target)
+	if parent := enclosingRepoPath(gc, target); parent != "" {
+		fmt.Fprintf(w, "         It is inside %s. To remove that repository: gortex untrack %s\n",
+			parent, textsafe.ShellArg(parent, "<path>"))
+	}
+	return nil
+}
+
+// enclosingRepoPath returns the closest configured repository that target is a
+// folder of, or "". A folder with a `.git` of its own, or below one, belongs to
+// another repository, so none is named for it.
+func enclosingRepoPath(gc *config.GlobalConfig, target string) string {
+	if !filepath.IsAbs(target) {
+		return ""
+	}
+	canonical := pathkey.CanonicalPath(target)
+	parent := ""
+	for _, entry := range gc.AllRepoEntries() {
+		if len(entry.Path) > len(parent) && pathkey.HasPathPrefix(canonical, pathkey.CanonicalPath(entry.Path)) {
+			parent = entry.Path
+		}
+	}
+	if parent == "" {
+		return ""
+	}
+	root := pathkey.CanonicalPath(parent)
+	for dir := canonical; !pathkey.EqualPaths(dir, root) && dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			return ""
+		}
+	}
+	return parent
 }
 
 // untrackViaDaemon runs the untrack tool and renders what it decided: a
@@ -891,6 +992,11 @@ func untrackViaDaemon(cmd *cobra.Command, w io.Writer, index, target string) err
 	}
 	raw, err := untrackDaemonTool(index, "untrack_repository", toolArgs)
 	if err != nil {
+		// A path inside a tracked repository can still belong to none, for
+		// example a repository with its own .git. The daemon refuses it.
+		if strings.Contains(err.Error(), indexer.ErrCheckoutTargetNotRoot.Error()) {
+			return reportNotTracked(w, target)
+		}
 		return err
 	}
 	if untrackFormat == "json" {
@@ -898,9 +1004,14 @@ func untrackViaDaemon(cmd *cobra.Command, w io.Writer, index, target string) err
 	}
 	var payload checkoutOutcome
 	if err := json.Unmarshal(raw, &payload); err != nil || payload.Status == "" {
-		// Anything that is not one of this tool's own answers — the
-		// not-tracked guidance, a shape a newer daemon added — is printed as
-		// it came rather than squeezed into a summary card.
+		var guidance struct {
+			Condition string `json:"condition"`
+		}
+		if json.Unmarshal(raw, &guidance) == nil && guidance.Condition == daemon.ErrRepoNotTracked {
+			return reportNotTracked(w, target)
+		}
+		// A shape a newer daemon added is printed as it came rather than
+		// squeezed into a summary card.
 		return emitDaemonJSON(cmd, raw)
 	}
 	switch payload.Status {
@@ -932,13 +1043,14 @@ type untrackResult struct {
 }
 
 // emitUntrackBanner prints the gortex mesh banner + subtitle indicating which
-// path is being untracked and where the change will land (daemon vs config).
-func emitUntrackBanner(w io.Writer, target string, daemonUp bool) {
+// path is being untracked and where the change will land: the daemon's index
+// when it has the target loaded, otherwise the config.
+func emitUntrackBanner(w io.Writer, target string, loaded bool) {
 	if !progress.IsTTY(w) {
 		return
 	}
 	sub := "Removing repository from the workspace."
-	if daemonUp {
+	if loaded {
 		sub = "Removing repository — daemon will drop the index immediately."
 	}
 	banner := tui.Banner{
@@ -957,7 +1069,7 @@ func emitUntrackSummary(w io.Writer, target string, r untrackResult) {
 	if !progress.IsTTY(w) {
 		switch {
 		case r.pending:
-			fmt.Fprintf(w, "[gortex] untrack of %s accepted (via daemon); cleanup still running — it leaves the config when it finishes\n", target)
+			fmt.Fprintf(w, "[gortex] untrack of %s accepted (via daemon); cleanup still running — `gortex daemon status` shows it as removing until it is gone\n", target)
 		case r.demoted:
 			fmt.Fprintf(w, "[gortex] demoted %s to its family's automatic lane (via daemon)\n", target)
 		case r.viaDaemon:
@@ -973,6 +1085,7 @@ func emitUntrackSummary(w io.Writer, target string, r untrackResult) {
 	case r.pending:
 		stats = append(stats, progress.Stat("via daemon", "", progress.StatGood))
 		stats = append(stats, progress.Stat("cleanup", "still running", progress.StatWarn))
+		stats = append(stats, progress.Stat("gortex daemon status", "shows it as removing until it is gone", progress.StatNeutral))
 	case r.demoted:
 		stats = append(stats, progress.Stat("via daemon", "", progress.StatGood))
 		stats = append(stats, progress.Stat("served from", "the family primary", progress.StatGood))

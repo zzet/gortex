@@ -140,6 +140,38 @@ func TestCheckoutSelectionPromotesExistingQueuedCoordinator(t *testing.T) {
 	}
 }
 
+// A build that only computes gives the gate no occasion to look for demand. The
+// queued build that is asked for gets the lane all the same. Asking for it again
+// while it runs, or once it is done, interrupts nobody: a long build is
+// interrupted at most once for each build that queues behind it.
+func TestCheckoutSelectionInterruptsAComputingBuildOnce(t *testing.T) {
+	gate := NewViewBuildGate()
+	gate.Open()
+	entered := make(chan string, 3)
+	long, _ := startCheckoutSelectionCycle(t, gate, entered, "long", false)
+	awaitCheckoutSelectionName(t, entered, "long")
+	asked, finishAsked := startCheckoutSelectionCycle(t, gate, entered, "asked", false)
+	awaitCheckoutSelectionQueues(t, gate, 0, 1)
+
+	asked.PrioritizeSelection()
+	awaitCheckoutSelectionName(t, entered, "asked")
+	awaitCheckoutSelectionStopped(t, long)
+
+	startCheckoutSelectionCycle(t, gate, entered, "long again", false)
+	awaitCheckoutSelectionQueues(t, gate, 0, 1)
+	for range 100 {
+		asked.PrioritizeSelection()
+	}
+	finishAsked()
+	awaitCheckoutSelectionName(t, entered, "long again")
+	for range 100 {
+		asked.PrioritizeSelection()
+	}
+	if got := gate.Stats().YieldRequests; got != 1 {
+		t.Fatalf("201 requests for one build interrupted the long one %d times, want once", got)
+	}
+}
+
 func TestCheckoutSelectionBeforeFirstCycleUsesInteractiveAdmission(t *testing.T) {
 	gate := newViewBuildGateWithLimits(2, 2)
 	gate.Open()

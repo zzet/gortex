@@ -233,7 +233,7 @@ func TestLongWALReaderDoesNotBlockReindexWriter(t *testing.T) {
 		require.NoError(t, err)
 		readTx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		require.NoError(t, err)
-		rows, err := readTx.QueryContext(ctx, `SELECT from_id FROM edges`)
+		rows, err := readTx.QueryContext(ctx, `SELECT from_id FROM edges_text`)
 		require.NoError(t, err)
 		require.True(t, rows.Next())
 		require.NoError(t, rows.Err())

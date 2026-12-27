@@ -44,9 +44,12 @@ type FamilyOverview struct {
 	CreatedAt    int64 `json:"created_at,omitempty"`
 	LastSeen     int64 `json:"last_seen,omitempty"`
 	// PrimaryGraphID / PrimaryRepoPrefix name the family's base corpus,
-	// empty when the family has none.
+	// empty when the family has none or PrimaryInOtherWorkspace is set.
 	PrimaryGraphID    string `json:"primary_graph_id,omitempty"`
 	PrimaryRepoPrefix string `json:"primary_repo_prefix,omitempty"`
+	// PrimaryInOtherWorkspace reports that the family has a primary corpus
+	// which the caller's workspace may not see, so it is not named here.
+	PrimaryInOtherWorkspace bool `json:"primary_in_other_workspace,omitempty"`
 	// DefaultBranch is the family's default branch ("main"): the bare
 	// repository's HEAD, else origin/HEAD. PrimaryBranch is the branch the
 	// primary corpus's own checkout has checked out. PrimaryOffDefaultBranch
@@ -733,6 +736,11 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		out.PrimaryGraphID = primary.GraphID
 	}
 
+	refusal := VerifyCheckoutFolder(l.cfgMgr, checkout)
+	if refusal != nil {
+		checkout.State = store_sqlite.CheckoutStateUnavailable
+		out.CheckoutState = string(checkout.State)
+	}
 	if checkout.State != store_sqlite.CheckoutStateReady {
 		// Grace is read-only and never exact. Prefer the family's primary even
 		// when this checkout used to be dedicated; if the missing checkout owns
@@ -747,6 +755,10 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		}
 		out.Reason = "the checkout is " + string(checkout.State) + ", so its graph is available only as a read-only fallback"
 		out.Chain = append(out.Chain, "state is "+string(checkout.State)+": no checkout-specific layers are composed")
+		if refusal != nil {
+			out.Reason += ": " + refusal.Error()
+			out.Chain = append(out.Chain, refusal.Error())
+		}
 		return applyUnavailable(out), nil
 	}
 

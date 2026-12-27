@@ -350,6 +350,7 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 
 	var result []DeadCodeEntry
 	var resultNodes []*graph.Node
+	var rustFunctions []string
 	for _, n := range candidates {
 		// Keep indexed and legacy readers on the same positive eligibility
 		// contract. A negative list silently admitted new local/structural
@@ -370,6 +371,14 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 		// them buried the real first-party signal under thousands of
 		// stdlib/dep entries. Drop them unconditionally.
 		if graph.IsExternalOrStub(n) {
+			continue
+		}
+		// Synthetic nodes stand for a use, not a definition: an extractor
+		// mints one `annotation::<lang>::<name>` node per decorator or
+		// attribute name it sees, linked only by inbound annotated edges.
+		// A decorator whose name the exported-symbol rule doesn't cover
+		// (`@_retry`) therefore always looked dead.
+		if synthetic, _ := n.Meta["synthetic"].(bool); synthetic {
 			continue
 		}
 		// Code-generated symbols (RTK Query hooks, protobuf accessors, …) have
@@ -475,6 +484,9 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 		// and check if any implemented interface requires this method name.
 		if n.Kind == graph.KindMethod {
 			outEdges := methodOutEdges[n.ID]
+			if n.Language == "rust" && graph.HasRustHarnessAttribute(outEdges) {
+				continue
+			}
 			for _, e := range outEdges {
 				if e.Kind == graph.EdgeMemberOf {
 					if required, ok := ifaceRequiredMethods[e.To]; ok {
@@ -497,7 +509,7 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 			if n.Language == "java" {
 				overridden := false
 				for _, e := range outEdges {
-					if e.Kind == graph.EdgeAnnotated && e.To == javaOverrideAnnoID {
+					if e.Kind == graph.EdgeAnnotated && isJavaOverrideAnno(e.To) {
 						overridden = true
 						break
 					}
@@ -505,6 +517,15 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 				if overridden {
 					continue
 				}
+			}
+
+			// Python: a @property getter, setter or deleter (and a
+			// cached_property) runs on attribute access — `obj.size`,
+			// `obj.size = 3`, `del obj.size` — which the graph does not
+			// record as a use. Like a field, it is reported only with
+			// IncludeFields.
+			if n.Language == "python" && !opt.IncludeFields && isPythonPropertyAccessor(n, outEdges) {
+				continue
 			}
 
 			// Fallback: well-known standard-library interface methods.
@@ -538,7 +559,9 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 		if entryPoints[n.ID] {
 			continue
 		}
-		if isTestFilePath(n.FilePath) {
+		// Rust marks individual functions, not every helper in a test file.
+		rustFunction := n.Language == "rust" && n.Kind == graph.KindFunction
+		if !rustFunction && isTestFilePath(n.FilePath) {
 			continue
 		}
 		if isExportedNode(n) && !isPackagePrivateByConvention(n.FilePath, n.Language) {
@@ -553,6 +576,16 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 			RepoPrefix: n.RepoPrefix, WorkspaceID: n.WorkspaceID, ProjectID: n.ProjectID,
 		})
 		resultNodes = append(resultNodes, n)
+		if rustFunction {
+			rustFunctions = append(rustFunctions, n.ID)
+		}
+	}
+
+	// Older snapshots can have the attribute edge without an entry-point
+	// stamp. Look up only the remaining candidates in the selected view.
+	var rustAttrs map[string][]*graph.Edge
+	if len(rustFunctions) != 0 {
+		rustAttrs = graph.OutEdgesByNodeIDsOfKinds(g, rustFunctions, []graph.EdgeKind{graph.EdgeAnnotated})
 	}
 
 	// Resolve unresolved same-name evidence in one batched store query. These
@@ -599,7 +632,7 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 				}
 			}
 		}
-		if !incomplete {
+		if !incomplete && !rustFunctionRoot(n.FilePath, rustAttrs[n.ID]) {
 			filtered = append(filtered, entry)
 		}
 	}
@@ -614,6 +647,24 @@ func FindDeadCode(g graph.Reader, processes *ProcessResult, excludePatterns []st
 	})
 
 	return result
+}
+
+// rstest injects fixture functions by parameter name. In test files they
+// are live like harness roots, but are not runnable tests themselves.
+func rustFunctionRoot(file string, out []*graph.Edge) bool {
+	for _, e := range out {
+		if e.Kind != graph.EdgeAnnotated {
+			continue
+		}
+		name := graph.RustAnnotationName(e.To)
+		if graph.RustHarnessKind(name) != "" {
+			return true
+		}
+		if (name == "fixture" || name == "rstest::fixture" || name == "::rstest::fixture") && isTestFile(file) {
+			return true
+		}
+	}
+	return false
 }
 
 // collectDeadCodeCandidates is the candidate-set splitter for
@@ -1096,12 +1147,65 @@ var keywordVisibilityLangs = map[string]bool{
 // duplicated here to avoid an analysis→parser import).
 const javaOverrideAnnoID = "annotation::java::Override"
 
+// isJavaOverrideAnno matches that ID as the indexer stores it: bare, or
+// behind the repository prefix ("<repo>/annotation::java::Override").
+func isJavaOverrideAnno(id string) bool {
+	return id == javaOverrideAnnoID || strings.HasSuffix(id, "/"+javaOverrideAnnoID)
+}
+
+// pythonAnnoPrefix starts the synthetic decorator node IDs the Python
+// extractor emits (mirrors languages.AnnotationNodeID("python", …)).
+const pythonAnnoPrefix = "annotation::python::"
+
+// pythonDecoratorName returns the decorator name of a synthetic Python
+// annotation node ID as the indexer stores it: bare, or behind the
+// repository prefix ("<repo>/annotation::python::property").
+func pythonDecoratorName(id string) (string, bool) {
+	if name, ok := strings.CutPrefix(id, pythonAnnoPrefix); ok {
+		return name, true
+	}
+	if i := strings.Index(id, "/"+pythonAnnoPrefix); i >= 0 {
+		return id[i+1+len(pythonAnnoPrefix):], true
+	}
+	return "", false
+}
+
+// isPythonPropertyAccessor reports whether a Python method is decorated as a
+// property accessor: `@property`, `@functools.cached_property`,
+// `@cached_property`, or `@<name>.getter` / `.setter` / `.deleter` for its own
+// name.
+func isPythonPropertyAccessor(n *graph.Node, out []*graph.Edge) bool {
+	for _, e := range out {
+		if e.Kind != graph.EdgeAnnotated {
+			continue
+		}
+		deco, ok := pythonDecoratorName(e.To)
+		if !ok {
+			continue
+		}
+		switch deco {
+		case "property", "cached_property", "functools.cached_property":
+			return true
+		}
+		if accessor, ok := strings.CutPrefix(deco, n.Name+"."); ok {
+			switch accessor {
+			case "getter", "setter", "deleter":
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // isExportedNode reports whether n is part of the public API surface and
 // therefore not a dead-code candidate even with zero callers. For
 // keyword-visibility languages it trusts the recorded modifier; for
 // everything else it falls back to the name-based isExportedSymbol.
 func isExportedNode(n *graph.Node) bool {
-	if keywordVisibilityLangs[n.Language] {
+	// Only use Rust visibility for helpers in test files. In production,
+	// macro arguments and attribute strings can be the only callers.
+	rustTestFunction := n.Language == "rust" && n.Kind == graph.KindFunction && isTestFile(n.FilePath)
+	if keywordVisibilityLangs[n.Language] || rustTestFunction {
 		if v, ok := n.Meta["visibility"].(string); ok && v != "" {
 			// public / protected are reachable from outside the indexed
 			// graph (other packages, subclasses); private / package-private

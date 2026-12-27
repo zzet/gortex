@@ -318,8 +318,9 @@ func TestAcceptedEmptyRecoveryKeepsOneAllowanceThenTerminatesUnconfirmed(t *test
 }
 
 // One MCP session can carry several agents, so an in-flight localize must not
-// refuse another agent's directed read. Undirected navigation stays refused.
-func TestInFlightLocalizeAllowsDirectedReadOnly(t *testing.T) {
+// refuse another agent's directed read or text search. Other undirected
+// navigation stays refused.
+func TestInFlightLocalizeAllowsDirectedReadsAndTextSearch(t *testing.T) {
 	state := newLocalizationTerminalState()
 	token, refused := state.beginLocalize("find the storage loader", true)
 	if token == 0 || refused != nil {
@@ -333,12 +334,19 @@ func TestInFlightLocalizeAllowsDirectedReadOnly(t *testing.T) {
 	if blocked, readToken := state.authorizeWithToken("read", "file", directed); blocked != nil || readToken != 0 {
 		t.Fatalf("authorize directed read = (%#v, %d), want allowed without a token", blocked, readToken)
 	}
+	text := map[string]any{"query": "storage"}
+	if blocked, _ := state.interceptAnswerReady("search", "text", text); blocked != nil {
+		t.Fatalf("intercept refused search.text during localize: %#v", blocked)
+	}
+	if blocked, readToken := state.authorizeWithToken("search", "text", text); blocked != nil || readToken != 0 {
+		t.Fatalf("authorize search.text = (%#v, %d), want allowed without a token", blocked, readToken)
+	}
 
 	for _, call := range []struct {
 		facade, operation string
 		arguments         map[string]any
 	}{
-		{"search", "text", map[string]any{"query": "storage"}},
+		{"search", "symbols", map[string]any{"query": "storage"}},
 		{"read", "source", map[string]any{"target": map[string]any{"symbol": "x.go::Load"}}},
 		{"explore", "localize", map[string]any{"task": "other"}},
 	} {
@@ -354,6 +362,6 @@ func TestInFlightLocalizeAllowsDirectedReadOnly(t *testing.T) {
 	held := state.reservation != nil && state.reservation.token == token
 	state.mu.Unlock()
 	if !held {
-		t.Fatal("directed reads disturbed the localize reservation")
+		t.Fatal("concurrent calls disturbed the localize reservation")
 	}
 }

@@ -54,6 +54,9 @@ func helper() {}
 
 	eng := query.NewEngine(g)
 	srv := NewServer(eng, g, idx, nil, zap.NewNop(), nil)
+	// A batch can still settle its journal after its answer. Join it here, or it
+	// lands in the journal directory of whatever test runs then.
+	t.Cleanup(srv.DrainBackground)
 	srv.RunAnalysis()
 	return srv, dir
 }

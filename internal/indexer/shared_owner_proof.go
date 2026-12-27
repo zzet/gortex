@@ -96,10 +96,11 @@ func (w *Watcher) prepareSharedOwnerAttempt(a *mutationSetPublicationAttempt) {
 		return
 	}
 	call := a.members[0].invocation
-	if call == nil || call.invalid.Load() || call.count != len(a.members) {
+	if call == nil || call.count != len(a.members) {
 		return
 	}
 	var recorder *PublicationPhaseRecorder
+	var preexistingWork bool
 	for _, m := range a.members {
 		if m.invocation != call {
 			return
@@ -116,6 +117,16 @@ func (w *Watcher) prepareSharedOwnerAttempt(a *mutationSetPublicationAttempt) {
 		if !valid {
 			return
 		}
+		preexistingWork = preexistingWork || !m.backgroundEligible
+	}
+	// A set can take over queued work and still retain every physical member.
+	// Check membership first so a missing owner takes precedence on any path.
+	if call.invalid.Load() {
+		a.proofFailure = "unsupported_invocation"
+		if preexistingWork {
+			a.proofFailure = "preexisting_work"
+		}
+		return
 	}
 	a.proofFailure = ""
 	a.sharedInvocation = call

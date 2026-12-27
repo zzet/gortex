@@ -10,6 +10,7 @@ import (
 
 	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/agents/claudecode"
+	"github.com/zzet/gortex/internal/agents/opencode"
 )
 
 // updateAgentRender regenerates the committed agent-render goldens.
@@ -25,6 +26,7 @@ const agentRenderDir = "testdata/agent-render"
 // a regenerated golden, so cross-platform drift is reviewable in the
 // diff — not just for the Claude bundle.
 func TestAgentsRenderGolden(t *testing.T) {
+	t.Cleanup(opencode.SetVersionProbe(func() int { return 0 })) // as if no OpenCode is installed
 	manifests, err := agents.RenderManifest(buildRegistry().All())
 	if err != nil {
 		t.Fatalf("render adapters: %v", err)
@@ -236,6 +238,7 @@ func homeRelativeManifestKey(key string) (string, bool) {
 // developer happened to export, and CI would then fail on a diff
 // nobody can explain.
 func TestAgentsRenderIsDeterministic(t *testing.T) {
+	t.Cleanup(opencode.SetVersionProbe(func() int { return 0 }))
 	neutraliseClaudeConfigDirOverride(t)
 
 	t.Setenv("GORTEX_CODEX_HOOK_MODE", "suppress")

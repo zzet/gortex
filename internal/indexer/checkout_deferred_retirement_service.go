@@ -214,13 +214,15 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 		if wide {
 			quantumCtx = store_sqlite.WithWideRetirementQuantum(burstCtx)
 		}
-		inUse := func(id int64) bool { return l.deferredRetirementInUseContext(quantumCtx, id) }
-		if owner := owners[generationID]; owner != nil {
-			// Preserve both lifecycle leases/flight checks and the exact
-			// coordinator's retained ancestry, even if it was unregistered.
-			inUse = func(id int64) bool {
-				return l.deferredRetirementInUseContext(quantumCtx, id) || owner.retirementInUseContext(quantumCtx, id)
-			}
+		// Preserve both lifecycle leases/flight checks and the exact
+		// coordinator's retained ancestry, even if it was unregistered.
+		useCtx := quantumCtx
+		inUse := func(id int64) bool {
+			owner := owners[id]
+			return l.deferredRetirementInUseContext(useCtx, id) || owner != nil && owner.retirementInUseContext(useCtx, id)
+		}
+		if wide {
+			quantumCtx = store_sqlite.WithRetirementCompanions(quantumCtx, retirementCompanions(ordered, shapes, generationID), inUse)
 		}
 		runQuantum := l.retireQuantum
 		if runQuantum == nil {
@@ -251,6 +253,19 @@ func (l *CheckoutLifecycle) serveDeferredRetirementBurst(
 		committed.ChunksCommitted += progress.ChunksCommitted
 		committed.StepsAdvanced += progress.StepsAdvanced
 		servedChunks += progress.ChunksCommitted
+		for _, companion := range progress.Companions {
+			id := companion.GenerationID
+			touched = append(touched, id)
+			committed.CatalogRemoved = true
+			retired++
+			l.deferredRetirementLastRemoved.Store(time.Now().Unix())
+			l.forgetDeferredRetirement(id, owners[id], true)
+			l.unparkRetirement(id)
+			if companion.ReleasedSupersededBase > 0 {
+				l.oweRetirement(companion.ReleasedSupersededBase)
+			}
+			ordered = withoutGeneration(ordered, id)
+		}
 		if progress.ChunksCommitted > 0 {
 			fenced[generationID] = true
 		}

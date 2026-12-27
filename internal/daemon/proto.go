@@ -93,6 +93,14 @@ type HandshakeAck struct {
 	DefaultRepo   string `json:"default_repo,omitempty"`
 	ActiveProject string `json:"active_project,omitempty"`
 
+	// HookBatchEvidence advertises the batch proof format to installed hooks.
+	// Older daemons omit it; a hook must not infer support from a build string.
+	HookBatchEvidence string `json:"hook_batch_evidence,omitempty"`
+	// Separate from the proof format: older servers return _meta only.
+	HookBatchReceipt bool `json:"hook_batch_receipt,omitempty"`
+	// Both processes must see the same private directory to pair the call.
+	HookBatchReceiptRootSHA256 string `json:"hook_batch_receipt_root_sha256,omitempty"`
+
 	// For clients that want to compare before trusting the connection.
 	DaemonVersion  string `json:"daemon_version,omitempty"`
 	DaemonInstance string `json:"daemon_instance,omitempty"` // changes on every daemon process start
@@ -408,6 +416,13 @@ type StatusResponse struct {
 	UptimeSeconds int64               `json:"uptime_seconds"`
 	SocketPath    string              `json:"socket_path"`
 	TrackedRepos  []TrackedRepoStatus `json:"tracked_repos"`
+	// HTTPAddr is the TCP listen address of /mcp and /v1, empty when HTTP is
+	// off. HTTPTokenFile is where a client finds the bearer token, empty when
+	// the operator set one by flag or environment. HTTPTokenError says why the
+	// token file was refused; both routes then answer 401 to every request.
+	HTTPAddr       string `json:"http_addr,omitempty"`
+	HTTPTokenFile  string `json:"http_token_file,omitempty"`
+	HTTPTokenError string `json:"http_token_error,omitempty"`
 	// File indexing health is independent of query readiness. A health read
 	// error means completeness is unknown, not that indexing succeeded.
 	IndexHealthError string `json:"index_health_error,omitempty"`
@@ -862,8 +877,9 @@ type BuildLaneStatus struct {
 
 	Open   bool `json:"open"`
 	Active bool `json:"active"`
-	// Holder is what holds the lane, nil when it is idle. An active lane
-	// whose builder declared nothing reports Kind "undeclared".
+	// Holder is what holds the lane; an active lane whose builder declared
+	// nothing reports Kind "undeclared". While Active is false it is the build
+	// that the lane is kept for, or nil when the lane is idle.
 	Holder               *BuildLaneHolderStatus `json:"holder,omitempty"`
 	InteractiveQueued    int                    `json:"interactive_queued"`
 	BackgroundQueued     int                    `json:"background_queued"`
@@ -1565,6 +1581,9 @@ type TrackedRepoStatus struct {
 	// stayed in `~/.gortex/config.yaml`. Such a repo can never be
 	// re-indexed, so it is reported rather than silently carried.
 	Missing bool `json:"missing,omitempty"`
+	// Removing is true from the accepted untrack until the last row of the
+	// index is gone.
+	Removing bool `json:"removing,omitempty"`
 	// Unloaded is true for a repo that is registered in the tracked-repo
 	// config but that the daemon holds no index for — typically because
 	// startup could not index it (its path had already been deleted).
