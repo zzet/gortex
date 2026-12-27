@@ -176,7 +176,7 @@ func openCodeMajor() int {
 	return 0
 }
 
-func upsertMCPServer(opts agents.ApplyOpts, major int) func(map[string]any, bool) (bool, error) {
+func upsertMCPServer(opts agents.ApplyOpts, major int, mode agents.Mode) func(map[string]any, bool) (bool, error) {
 	return func(root map[string]any, _ bool) (bool, error) {
 		mcp, ok := root["mcp"].(map[string]any)
 		if !ok {
@@ -197,6 +197,15 @@ func upsertMCPServer(opts agents.ApplyOpts, major int) func(map[string]any, bool
 		// In v1 "servers" can itself be a user-defined server. Nesting
 		// gortex inside that entry would leave it invisible to OpenCode.
 		_, namedServer := servers["type"].(string)
+		// Project installs write the legacy layout. Leave a hand-written
+		// nested registration alone instead of adding a second server.
+		if mode == agents.ModeProject && !namedServer {
+			_, hasFlat := mcp["gortex"]
+			_, hasNested := servers["gortex"]
+			if hasNested && !hasFlat {
+				return false, nil
+			}
+		}
 		v2 := major >= 2 || (major == 0 && nested && !namedServer)
 		if v2 && namedServer {
 			return false, fmt.Errorf("mcp.servers is a legacy server, rename it before installing OpenCode 2 support")
@@ -302,7 +311,7 @@ func (a *Adapter) Apply(env agents.Env, opts agents.ApplyOpts) (*agents.Result, 
 	}
 	// A committed project config must work for teammates on OpenCode 1.
 	// OpenCode 2 also reads the legacy layout, so never probe the host here.
-	action, err := agents.MergeJSONC(env.Stderr, path, upsertMCPServer(opts, 1), opts)
+	action, err := agents.MergeJSONC(env.Stderr, path, upsertMCPServer(opts, 1, env.Mode), opts)
 	if err != nil {
 		return res, err
 	}
@@ -357,7 +366,7 @@ func (a *Adapter) applyGlobal(env agents.Env, opts agents.ApplyOpts, res *agents
 	if probe == nil {
 		probe = versionProbe
 	}
-	mcpAction, err := agents.MergeJSONC(env.Stderr, GlobalConfigPath(env.Home), upsertMCPServer(opts, probe()), opts)
+	mcpAction, err := agents.MergeJSONC(env.Stderr, GlobalConfigPath(env.Home), upsertMCPServer(opts, probe(), env.Mode), opts)
 	if err != nil {
 		return fmt.Errorf("opencode global config: %w", err)
 	}
