@@ -571,6 +571,21 @@ func TestSolidityExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 }
 
+func TestPerlExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"dir/file.pl", "dir/file.pm", "dir/file.t", "dir/file.pod"} {
+		if got := ExtractorLangForFile(path); got != "perl" {
+			t.Fatalf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|perl@2") {
+			t.Fatalf("salt of %s: got %q", path, got)
+		}
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "perl"))
+	if !reflect.DeepEqual(got, []string{"perl"}) {
+		t.Fatalf("an index without a perl version must restage perl only: got %v", got)
+	}
+}
+
 func TestClojureExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	for _, path := range []string{"src/core.clj", "src/core.cljs", "src/core.cljc", "deps.edn"} {
 		if got := ExtractorLangForFile(path); got != "clojure" {
