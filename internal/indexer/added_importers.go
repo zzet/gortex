@@ -39,12 +39,13 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 	added := idx.addedFiles
 	idx.addedFiles = nil
 	names := addedFileNames{map[string]struct{}{}, map[string]string{}}
-	hasRust := false
+	rustModules := make(map[string]struct{})
 	for _, file := range added {
 		if strings.HasSuffix(file, ".rs") {
 			// Revisit explicit module imports only, never a guess by file name.
-			hasRust = true
 			names.files[file] = struct{}{}
+			module := strings.TrimPrefix(file, rustCrateRoot(file)+"/")
+			rustModules[strings.TrimSuffix(strings.TrimSuffix(module, ".rs"), "/mod")] = struct{}{}
 			continue
 		}
 		names.add(file, strings.TrimPrefix(file, idx.prefixPath("")))
@@ -55,7 +56,7 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 	var targets []string
 	for _, target := range graph.ExternalImportTargets(idx.graph) {
 		specifier := externalSpecifier(target)
-		if names.canMean(specifier) || hasRust && strings.HasPrefix(specifier, "crate/") {
+		if len(names.names) != 0 && names.canMean(specifier) || len(rustModules) != 0 && rustSpecifierMeansModule(rustModules, specifier) {
 			targets = append(targets, target)
 		}
 	}
@@ -106,6 +107,25 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 	maps.Copy(required, idx.passMustRead)
 	idx.passMustRead = required
 	return slices.Sorted(maps.Keys(importers))
+}
+
+// Filter before reading importer edges. Only an added module or an
+// item below it can match; crate/net must not select crate/network.
+func rustSpecifierMeansModule(modules map[string]struct{}, specifier string) bool {
+	name, ok := strings.CutPrefix(specifier, "crate/")
+	if !ok {
+		return false
+	}
+	for {
+		if _, added := modules[name]; added {
+			return true
+		}
+		i := strings.LastIndexByte(name, '/')
+		if i < 0 {
+			return false
+		}
+		name = name[:i]
+	}
 }
 
 // pythonImports returns the files with an import that leads to a module outside the repository and
