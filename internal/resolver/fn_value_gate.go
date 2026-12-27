@@ -427,7 +427,9 @@ func resolveFnValueCrossModuleMemo(g graph.Store, edge *graph.Edge, name string,
 			return true
 		}
 		_, test := rustIntegrationTestRoot(n.FilePath)
-		return test || rustNamedTypeInBinary(rustCrateOf(n.FilePath), n.FilePath)
+		example := rustConventionalExampleRoot(n.FilePath)
+		return test || rustNamedTypeInBinary(rustCrateOf(n.FilePath), n.FilePath) ||
+			example != "" && example != rustConventionalExampleRoot(edge.FilePath)
 	}, memo)
 }
 

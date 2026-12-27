@@ -198,6 +198,14 @@ func (idx *rustTypeAliasIndex) resolveAt(repo, file, name string) (string, bool,
 		}
 		if !exists {
 			entry, exists = idx.exported[rustExportAliasKey{repo: repo, crate: crate, name: lookup}]
+			// A re-export in an example target is private to that target:
+			// a pub use there exports nothing to the library, another
+			// example, or a test.
+			if exists {
+				if root := rustConventionalExampleRoot(entry.file); root != "" && root != rustConventionalExampleRoot(file) {
+					exists = false
+				}
+			}
 			if exists && entry.ambiguous {
 				return "", changed, false
 			}

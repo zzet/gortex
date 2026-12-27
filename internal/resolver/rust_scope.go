@@ -146,7 +146,7 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		} else {
 			targetID = idx.resolve(e, caller)
 		}
-		if targetID == "" || targetID == e.To {
+		if targetID == "" || targetID == e.To || idx.exampleBlocked(caller, targetID) {
 			continue
 		}
 		oldTo := e.To
@@ -205,8 +205,8 @@ func resolveRustTraitOverrides(g graph.Store, idx *rustScopeIndex) int {
 		if from == nil || from.Language != "rust" {
 			continue
 		}
-		target := idx.uniqueTraitMethod(from.RepoPrefix, trait, method)
-		if target == "" || target == e.To {
+		target := idx.uniqueTraitMethod(from, from.RepoPrefix, trait, method)
+		if target == "" || target == e.To || idx.exampleBlocked(from, target) {
 			continue
 		}
 		oldTo := e.To
@@ -290,6 +290,14 @@ type rustScopeIndex struct {
 	// fieldTypesByOwner: (repo, ownerType, fieldName) → declared field type
 	// (base name), for walking self.<field>.<field> receiver chains.
 	fieldTypesByOwner map[rustFieldKey]string
+	// examples, getNode and modules carry the Cargo example target guard:
+	// candidates in another example target are filtered before any
+	// uniqueness decision, and a target file is recovered from the ID
+	// shape instead of an all-functions map. All may be nil in small
+	// hand-built indexes, where the guard falls back to path shape.
+	examples *rustExampleCache
+	getNode  func(string) *graph.Node
+	modules  func(file string) []string
 
 	lastOrigin     string
 	lastConfidence float64
@@ -330,6 +338,21 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 		freeFuncsByName:   map[rustNameKey][]*graph.Node{},
 		paramsByOwner:     map[string]map[string]struct{}{},
 		fieldTypesByOwner: map[rustFieldKey]string{},
+		examples:          &rustExampleCache{},
+		getNode:           g.GetNode,
+		modules: func(file string) []string {
+			var names []string
+			for _, e := range g.GetOutEdges(file) {
+				if e.Kind != graph.EdgeDefines {
+					continue
+				}
+				if n := g.GetNode(e.To); n != nil && n.Kind == graph.KindPackage &&
+					n.Meta != nil && n.Meta["declaration_only"] == true {
+					names = append(names, n.Name)
+				}
+			}
+			return names
+		},
 	}
 	any := false
 	for _, n := range frameworkKindNodes(g, snap, graph.KindMethod) {
@@ -505,7 +528,7 @@ func (idx *rustScopeIndex) qualifiedFactoryMethod(caller *graph.Node, ownerPath,
 		if n.Name != method {
 			continue
 		}
-		if rustBinTargetFile(n.FilePath) {
+		if rustBinTargetFile(n.FilePath) || idx.blockedFor(caller, n.FilePath) {
 			continue
 		}
 		targetCrate, targetModule := rustFactoryModule(n)
@@ -558,8 +581,53 @@ func rustMethodOwnerDerivesDefault(g graph.Reader, method *graph.Node) bool {
 	return false
 }
 
-// resolve records provenance for a successful, unambiguous Rust call binding.
+// resolve is resolveCall with the Cargo example guard: a call binds only
+// into the caller's own example target, never into another target by name.
 func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
+	id := idx.resolveCall(e, caller)
+	if id != "" && idx.exampleBlocked(caller, id) {
+		return ""
+	}
+	return id
+}
+
+// exampleEvidence is the mount-proof reader for this index.
+func (idx *rustScopeIndex) exampleEvidence() rustExampleEvidence {
+	if idx == nil {
+		return rustExampleEvidence{}
+	}
+	return rustExampleEvidence{get: idx.getNode, modules: idx.modules}
+}
+
+// blockedFor reports whether a candidate declared in targetFile is in an
+// example target the caller cannot reach. Helpers call it per candidate
+// before any uniqueness decision, so an unrelated example homonym neither
+// binds nor suppresses a valid binding elsewhere.
+func (idx *rustScopeIndex) blockedFor(caller *graph.Node, targetFile string) bool {
+	if idx == nil || caller == nil {
+		return false
+	}
+	return rustExampleMismatch(idx.examples, idx.exampleEvidence(), caller.RepoPrefix, caller.FilePath, targetFile)
+}
+
+// exampleBlocked reports whether targetID lives in an example target other
+// than the caller's. The ID shape (`<file>::<name>`) carries the file, so
+// no per-function map is kept for this.
+func (idx *rustScopeIndex) exampleBlocked(caller *graph.Node, targetID string) bool {
+	if idx == nil || caller == nil || targetID == "" {
+		return false
+	}
+	file, _, _ := strings.Cut(targetID, "::")
+	if !strings.HasSuffix(file, ".rs") && idx.getNode != nil {
+		if n := idx.getNode(targetID); n != nil {
+			file = n.FilePath
+		}
+	}
+	return idx.blockedFor(caller, file)
+}
+
+// resolveCall records provenance for a successful, unambiguous Rust call binding.
+func (idx *rustScopeIndex) resolveCall(e *graph.Edge, caller *graph.Node) string {
 	repo := caller.RepoPrefix
 
 	// Selector self/Self call: bind to a method of the caller's owner
@@ -574,7 +642,7 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		if name == "" {
 			return ""
 		}
-		if id := idx.uniqueMethod(repo, owner, name); id != "" {
+		if id := idx.uniqueMethod(caller, repo, owner, name); id != "" {
 			idx.set(graph.OriginASTResolved, 0.92, "self_receiver")
 			return id
 		}
@@ -588,7 +656,7 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 	if expr, _ := e.Meta["rust_recv_expr"].(string); strings.HasPrefix(expr, "self.") {
 		if name := selectorCallName(e.To); name != "" {
 			if t := idx.fieldWalk(repo, nodeReceiverType(caller), expr); t != "" {
-				if id := idx.uniqueMethod(repo, t, name); id != "" {
+				if id := idx.uniqueMethod(caller, repo, t, name); id != "" {
 					idx.set(graph.OriginASTResolved, 0.82, "field_receiver")
 					return id
 				}
@@ -654,7 +722,7 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		if trait == "" {
 			return ""
 		}
-		if id := idx.uniqueMethod(repo, trait, name); id != "" {
+		if id := idx.uniqueMethod(caller, repo, trait, name); id != "" {
 			idx.set(graph.OriginASTResolved, 0.88, "qualified_trait_path")
 			return id
 		}
@@ -688,7 +756,7 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		if owner == "" {
 			return ""
 		}
-		if id := idx.uniqueMethod(repo, owner, last); id != "" {
+		if id := idx.uniqueMethod(caller, repo, owner, last); id != "" {
 			idx.set(graph.OriginASTResolved, 0.92, "self_path")
 			return id
 		}
@@ -713,7 +781,7 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		// and grep::pcre2::RegexMatcherBuilder). Disambiguate with the
 		// qualified path's crate/module segments: bind to the candidate
 		// whose file lives under a directory named by a path segment.
-		if id := idx.methodByPathSegments(repo, qualifier, last, segments); id != "" {
+		if id := idx.methodByPathSegments(caller, repo, qualifier, last, segments); id != "" {
 			idx.set(graph.OriginASTResolved, 0.9, "impl_owner_path")
 			return id
 		}
@@ -721,7 +789,7 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		// (bare `RegexMatcherBuilder::new()`). Prefer the candidate defined in
 		// the caller's own crate: a same-crate associated-function call almost
 		// always means the same-crate type.
-		if id := idx.methodBySameCrate(repo, qualifier, last, caller.FilePath); id != "" {
+		if id := idx.methodBySameCrate(caller, repo, qualifier, last); id != "" {
 			idx.set(graph.OriginASTResolved, 0.85, "impl_owner_crate")
 			return id
 		}
@@ -737,7 +805,7 @@ func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
 		if qualifier == "self" {
 			localFile = caller.FilePath
 		}
-		if id := idx.uniqueFreeFunc(repo, last, localFile); id != "" {
+		if id := idx.uniqueFreeFunc(caller, repo, last, localFile); id != "" {
 			idx.set(graph.OriginASTInferred, 0.75, "module_path")
 			return id
 		}
@@ -773,24 +841,26 @@ func (idx *rustScopeIndex) ownerMethod(caller *graph.Node, owner, name string) (
 	}
 	if aliased && strings.Contains(ownerPath, "::") {
 		segments := strings.Split(ownerPath, "::")
-		if id := idx.methodByPathSegments(caller.RepoPrefix, canonicalOwner, name, segments); id != "" {
+		if id := idx.methodByPathSegments(caller, caller.RepoPrefix, canonicalOwner, name, segments); id != "" {
 			return id, true, true
 		}
 		// A qualified alias carries stronger evidence than a basename. If
 		// its path cannot identify a matching owner, fail closed.
 		return "", true, true
 	}
-	return idx.uniqueMethod(caller.RepoPrefix, canonicalOwner, name), aliased, true
+	return idx.uniqueMethod(caller, caller.RepoPrefix, canonicalOwner, name), aliased, true
 }
 
 // uniqueMethod returns the ID of the single method named `name` owned by
-// (repo, owner), or "" when there is no match or the choice is
-// ambiguous (more than one).
-func (idx *rustScopeIndex) uniqueMethod(repo, owner, name string) string {
+// (repo, owner) that the caller can reach, or "" when there is no match or
+// the choice is ambiguous (more than one). Candidates in another Cargo
+// example target are dropped first, so they neither bind nor suppress a
+// reachable unique method.
+func (idx *rustScopeIndex) uniqueMethod(caller *graph.Node, repo, owner, name string) string {
 	cands := idx.methodsByOwner[rustOwnerKey{repo: repo, owner: owner}]
 	var hit string
 	for _, m := range cands {
-		if m.Name != name {
+		if m.Name != name || idx.blockedFor(caller, m.FilePath) {
 			continue
 		}
 		if hit != "" && hit != m.ID {
@@ -806,11 +876,11 @@ func (idx *rustScopeIndex) uniqueMethod(repo, owner, name string) string {
 // crate/module segments (grep::regex::Foo::bar -> a candidate whose file
 // lives under a `regex` directory) against each candidate's file path.
 // Returns the ID only when exactly one candidate matches a path segment.
-func (idx *rustScopeIndex) methodByPathSegments(repo, owner, name string, segments []string) string {
+func (idx *rustScopeIndex) methodByPathSegments(caller *graph.Node, repo, owner, name string, segments []string) string {
 	cands := idx.methodsByOwner[rustOwnerKey{repo: repo, owner: owner}]
 	var hit string
 	for _, m := range cands {
-		if m.Name != name {
+		if m.Name != name || idx.blockedFor(caller, m.FilePath) {
 			continue
 		}
 		for _, seg := range segments {
@@ -845,15 +915,15 @@ func rustFileMatchesModuleSegment(filePath, segment string) bool {
 // disambiguating path segment by preferring the candidate defined in the
 // caller's own crate. Returns the ID only when exactly one candidate lives
 // in that crate.
-func (idx *rustScopeIndex) methodBySameCrate(repo, owner, name, callerFile string) string {
-	callerCrate := rustCrateOf(callerFile)
+func (idx *rustScopeIndex) methodBySameCrate(caller *graph.Node, repo, owner, name string) string {
+	callerCrate := rustCrateOf(caller.FilePath)
 	if callerCrate == "" {
 		return ""
 	}
 	cands := idx.methodsByOwner[rustOwnerKey{repo: repo, owner: owner}]
 	var hit string
 	for _, m := range cands {
-		if m.Name != name {
+		if m.Name != name || idx.blockedFor(caller, m.FilePath) {
 			continue
 		}
 		if rustCrateOf(m.FilePath) != callerCrate {
@@ -909,11 +979,11 @@ func rustCrateOf(path string) string {
 // named `name` owned by trait `owner` in repo, or "" on no match or
 // ambiguity. Only nodes marked Meta["trait_decl"]="true" qualify, so an
 // inherent method on a same-named type is never mistaken for the trait's.
-func (idx *rustScopeIndex) uniqueTraitMethod(repo, owner, name string) string {
+func (idx *rustScopeIndex) uniqueTraitMethod(caller *graph.Node, repo, owner, name string) string {
 	cands := idx.methodsByOwner[rustOwnerKey{repo: repo, owner: owner}]
 	var hit string
 	for _, m := range cands {
-		if m.Name != name || m.Meta == nil {
+		if m.Name != name || m.Meta == nil || idx.blockedFor(caller, m.FilePath) {
 			continue
 		}
 		if td, _ := m.Meta["trait_decl"].(string); td != "true" {
@@ -970,7 +1040,7 @@ func (idx *rustScopeIndex) uniqueGenericBoundTraitMethod(repo string, caller *gr
 			}
 		}
 		for _, method := range methods {
-			if method == nil || method.Name != name || method.Meta == nil {
+			if method == nil || method.Name != name || method.Meta == nil || idx.blockedFor(caller, method.FilePath) {
 				continue
 			}
 			if traitDecl, _ := method.Meta["trait_decl"].(string); traitDecl != "true" {
@@ -985,12 +1055,15 @@ func (idx *rustScopeIndex) uniqueGenericBoundTraitMethod(repo string, caller *gr
 	return hit
 }
 
-// uniqueFreeFunc requires a single free function, restricted to callerFile
-// when the path explicitly names the caller's own module.
-func (idx *rustScopeIndex) uniqueFreeFunc(repo, name, callerFile string) string {
+// uniqueFreeFunc requires a single reachable free function, restricted to
+// callerFile when the path explicitly names the caller's own module.
+func (idx *rustScopeIndex) uniqueFreeFunc(caller *graph.Node, repo, name, callerFile string) string {
 	var id string
 	for _, f := range idx.freeFuncsByName[rustNameKey{repo: repo, name: name}] {
 		if callerFile != "" && f.FilePath != callerFile {
+			continue
+		}
+		if idx.blockedFor(caller, f.FilePath) {
 			continue
 		}
 		if id != "" {
