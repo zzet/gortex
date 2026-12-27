@@ -601,6 +601,21 @@ func TestJupyterExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 }
 
+func TestEmacsLispExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"dir/file.el", "dir/file.elc"} {
+		if got := ExtractorLangForFile(path); got != "elisp" {
+			t.Fatalf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|elisp@2") {
+			t.Fatalf("salt of %s: got %q", path, got)
+		}
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "elisp"))
+	if !reflect.DeepEqual(got, []string{"elisp"}) {
+		t.Fatalf("an index without a elisp version must restage elisp only: got %v", got)
+	}
+}
+
 func TestTwigExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	if got := ExtractorLangForFile("templates/base.html.twig"); got != "twig" {
 		t.Fatalf("language of a .twig file: got %q", got)
