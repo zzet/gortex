@@ -24,7 +24,7 @@ import (
 // take a single candidate for proof, so what they read has to be complete:
 //
 //   - methods, functions and parameters: all of the calling repository that have
-//     the name of one of the calls or intermediate receiver steps.
+//     names seeded by these calls. Additional lookups use the backing store.
 //   - traits: all of the repository, with what they extend, if one of those
 //     methods is declared in a trait. Otherwise no trait has a method to offer.
 //   - imports: all of the repository's Rust files. They name the foreign crates,
