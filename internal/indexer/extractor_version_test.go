@@ -511,6 +511,19 @@ func TestQuartoExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 }
 
+func TestCoffeeScriptExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	if got := ExtractorLangForFile("src/app.coffee"); got != "coffeescript" {
+		t.Fatalf("language of a .coffee file: got %q", got)
+	}
+	if got := merkleSaltFor("src/app.coffee"); !strings.Contains(got, "|coffeescript@2") {
+		t.Fatalf("salt of a .coffee file: got %q", got)
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "coffeescript"))
+	if !reflect.DeepEqual(got, []string{"coffeescript"}) {
+		t.Fatalf("an index without a CoffeeScript version must restage CoffeeScript only: got %v", got)
+	}
+}
+
 func TestSolidityExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	if got := ExtractorLangForFile("src/Vault.sol"); got != "solidity" {
 		t.Fatalf("language of a .sol file: got %q", got)
