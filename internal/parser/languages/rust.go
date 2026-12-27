@@ -5,6 +5,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/rustparams"
 	"github.com/zzet/gortex/internal/parser/rustshape"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 	"github.com/zzet/gortex/internal/parser/tsitter/rust"
@@ -1895,18 +1896,13 @@ func (e *RustExtractor) emitTraitMethodNode(traitName, name string, def *parser.
 		return
 	}
 	complexity, cognitive, loopDepth := 0, 0, 0
-	hasDefault := def.Node.ChildByFieldName("body") != nil
 	if body := def.Node.ChildByFieldName("body"); body != nil {
 		complexity, cognitive, loopDepth = BodyComplexityMetrics(body, "rust")
 	}
 	meta := map[string]any{
 		"receiver":   traitName,
 		"trait_decl": "true",
-		// A signature-only member is required of every implementor; a
-		// member with a body supplies the default. change.verify needs
-		// the distinction to tell a breaking addition from a safe one.
-		"rust_trait_has_default": hasDefault,
-		"signature":              buildRustSignature(def.Node, name, src),
+		"signature":  buildRustSignature(def.Node, name, src),
 		// A trait member carries no visibility modifier of its own — it
 		// is exactly as reachable as the trait that declares it. Reading
 		// the absent modifier as "private" made every method of every
@@ -1914,6 +1910,7 @@ func (e *RustExtractor) emitTraitMethodNode(traitName, name string, def *parser.
 		// surface and invites the dead-code pass to over-reach.
 		"visibility": rustEnclosingTraitVisibility(def.Node, src),
 	}
+	meta["rust_trait_has_default"] = def.Node.ChildByFieldName("body") != nil
 	applyRustFnQualifiers(meta, def.Node, src)
 	applyRustScopeMod(meta, def.Node, src)
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
