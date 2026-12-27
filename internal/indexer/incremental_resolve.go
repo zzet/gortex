@@ -174,6 +174,20 @@ func poisonUnresolvedJSReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge) {
 	}
 }
 
+// pythonImportSeenKey marks that a caller had a call through the import path of
+// qualifier q. No reference has an empty name, so no lookup takes the mark for
+// a binding.
+func pythonImportSeenKey(e *graph.Edge, q bindingQualifier) reuseKey {
+	return reuseKey{from: e.From, kind: e.Kind, qualifier: q.reuseKey()}
+}
+
+// notePythonImport records the import path of a prior call, bound or not.
+func notePythonImport(reuse map[reuseKey]*reuseVal, e *graph.Edge) {
+	if e.Kind == graph.EdgeCalls && stringMeta(e.Meta, "py_import_path") != "" {
+		poisonReuse(reuse, pythonImportSeenKey(e, edgeBindingQualifier(e)))
+	}
+}
+
 // recordReuseEdge records one resolved out-edge under its reuse keys.
 // includeSemanticMeta keeps the bind's confirmation provenance; only a
 // caller that later strips or prunes it per stage passes true.
@@ -378,7 +392,19 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 	if name == "" {
 		return nil
 	}
-	v := reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
+	q := edgeBindingQualifier(e)
+	key := reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: q.reuseKey(), name: name}
+	v, known := reuse[key]
+	if !known && q.pythonImport != "" {
+		// The type check adds the method that `Class.method()` calls as a link
+		// of its own, without the import path. It still holds if the caller
+		// used the same import before.
+		if _, same := reuse[pythonImportSeenKey(e, q)]; same {
+			q.pythonImport, q.pythonAttr = "", false
+			key.qualifier = q.reuseKey()
+			v = reuse[key]
+		}
+	}
 	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v.semanticMeta) || slices.Contains(v.openAt, e.Line)) {
 		return nil
 	}
@@ -513,6 +539,7 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 			if e == nil || e.To == "" || canonicalPartialForeignEdge(n, e) {
 				continue
 			}
+			notePythonImport(reuse, e)
 			if graph.IsUnresolvedTarget(e.To) {
 				prior := *e
 				priorUnresolved = append(priorUnresolved, &prior)
