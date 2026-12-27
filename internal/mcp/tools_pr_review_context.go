@@ -237,6 +237,7 @@ func assemblePRReviewVerify(pre *precomputedPRReviewVerify, kept []analysis.Chan
 			changedRepos[rp] = true
 		}
 		merged.CheckedCallers += res.CheckedCallers
+		merged.CallersLowerBound = merged.CallersLowerBound || res.CallersLowerBound
 		merged.CheckedImpls += res.CheckedImpls
 		merged.ReturnUsage = append(merged.ReturnUsage, res.ReturnUsage...)
 		for _, e := range res.Errors {
@@ -657,9 +658,8 @@ func (s *Server) prReviewDiffFromIDs(ctx context.Context, idsArg string) (*analy
 	reader := s.readerFor(ctx)
 	fileSet := map[string]bool{}
 	seen := map[string]bool{}
-	for _, raw := range strings.Split(idsArg, ",") {
-		id := strings.TrimSpace(raw)
-		if id == "" || seen[id] {
+	for _, id := range splitSymbolIDField(idsArg) {
+		if seen[id] {
 			continue
 		}
 		seen[id] = true

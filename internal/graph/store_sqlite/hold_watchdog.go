@@ -130,8 +130,7 @@ func sweepHolds(now time.Time) {
 			g.mu.Unlock()
 			for _, c := range conns {
 				if h := c.hold.Load(); h != nil {
-					label, _ := c.label.Load().(string)
-					reportHold(now, h, "read transaction", label)
+					reportHold(now, h, "read transaction", c.statement())
 				}
 			}
 		}

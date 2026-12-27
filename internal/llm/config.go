@@ -178,6 +178,9 @@ type RoutingConfig struct {
 	ComplexModel string `mapstructure:"complex_model" yaml:"complex_model,omitempty"`
 }
 
+// DefaultGPULayers offloads all layers when the user omitted gpu_layers.
+const DefaultGPULayers = 999
+
 // LocalConfig is the `llm.local:` sub-block — settings for the
 // in-process llama.cpp provider.
 type LocalConfig struct {
@@ -188,7 +191,7 @@ type LocalConfig struct {
 	Ctx int `mapstructure:"ctx" yaml:"ctx,omitempty"`
 	// GPULayers is the number of layers to offload to GPU (Metal /
 	// CUDA). 999 = all, 0 = CPU-only. Defaults to 999.
-	GPULayers int `mapstructure:"gpu_layers" yaml:"gpu_layers,omitempty"`
+	GPULayers *int `mapstructure:"gpu_layers" yaml:"gpu_layers,omitempty"`
 	// Template is the chat-template family: "chatml" (Qwen2.5,
 	// Hermes-3) or "llama3" (Llama-3.x native). Defaults to "chatml".
 	Template string `mapstructure:"template" yaml:"template,omitempty"`
@@ -706,7 +709,7 @@ func (c Config) MergeEnv() Config {
 	}
 	if v := os.Getenv("GORTEX_LLM_GPU_LAYERS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
-			c.Local.GPULayers = n
+			c.Local.GPULayers = &n
 		}
 	}
 	if v := os.Getenv("GORTEX_LLM_TEMPLATE"); v != "" {
@@ -729,13 +732,8 @@ func (c Config) ApplyDefaults() Config {
 	if c.Local.Ctx == 0 {
 		c.Local.Ctx = 4096
 	}
-	if c.Local.GPULayers == 0 {
-		// 0 is indistinguishable from "unset" at the struct level; the
-		// default offloads all layers. A user wanting CPU-only sets a
-		// negative value? No — convention: explicit 0 in YAML still
-		// reads as 0 here, so we can't honour CPU-only via this field
-		// cleanly. 999 is the safe, fast default.
-		c.Local.GPULayers = 999
+	if c.Local.GPULayers == nil {
+		c.Local.GPULayers = new(DefaultGPULayers)
 	}
 	if c.Local.Template == "" {
 		c.Local.Template = "chatml"
@@ -895,11 +893,14 @@ func (l LocalConfig) mergedWith(fb LocalConfig) LocalConfig {
 	if l.Ctx == 0 {
 		l.Ctx = fb.Ctx
 	}
-	if l.GPULayers == 0 {
+	if l.GPULayers == nil {
 		l.GPULayers = fb.GPULayers
 	}
 	if l.Template == "" {
 		l.Template = fb.Template
+	}
+	if l.IdleTTL == "" {
+		l.IdleTTL = fb.IdleTTL
 	}
 	return l
 }

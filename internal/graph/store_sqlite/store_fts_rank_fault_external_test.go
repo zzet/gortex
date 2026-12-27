@@ -24,7 +24,7 @@ func TestSymbolSearchOptimizedGenerationFaultClassification(t *testing.T) {
 			t.Run("busy", func(t *testing.T) {
 				store, statements := store_sqlite.NewSymbolSearchFaultStoreForTest(t, sqlite3.SQLITE_BUSY)
 				backend := search.NewSymbolSearcherBackend(store)
-				hits, handled, err := backend.SearchViewBatchContextErr(t.Context(), tc.query, []search.Backend{backend}, 5)
+				hits, handled, err := backend.SearchViewBatchContextErr(t.Context(), tc.query, nil, []search.Backend{backend}, 5)
 				require.True(t, handled)
 				require.Empty(t, hits)
 				require.Len(t, statements(), 1)
@@ -36,7 +36,7 @@ func TestSymbolSearchOptimizedGenerationFaultClassification(t *testing.T) {
 				store, statements := store_sqlite.NewSymbolSearchFaultStoreForTest(t, sqlite3.SQLITE_CORRUPT)
 				backend := search.NewSymbolSearcherBackend(store)
 				require.Panics(t, func() {
-					_, _, _ = backend.SearchViewBatchContextErr(t.Context(), tc.query, []search.Backend{backend}, 5)
+					_, _, _ = backend.SearchViewBatchContextErr(t.Context(), tc.query, nil, []search.Backend{backend}, 5)
 				})
 				require.Len(t, statements(), 1)
 				require.Contains(t, statements()[0], tc.statement)

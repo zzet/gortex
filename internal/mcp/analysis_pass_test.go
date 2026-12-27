@@ -3,12 +3,14 @@
 package mcp
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -258,4 +260,171 @@ func TestToolTriggeredAnalysisRunsInTheBackground(t *testing.T) {
 		"the request made during the pass got no pass of its own")
 	_, _, ok := server.activeAnalysisQuery()
 	require.True(t, ok, "the last pass did not publish the written graph's analysis")
+}
+
+func TestClustersCallWaitingForTheBackgroundPassDoesNotSlowIt(t *testing.T) {
+	store := seedAnalysisWiringStore(t)
+	server, _ := newAnalysisWiringServer(t, store)
+	server.RunAnalysis()
+	writeOverlayNode(t, server, "BehindThePass")
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	setAnalysisStageHook(t, func(stage string) {
+		if stage == "load" {
+			once.Do(func() { close(entered); <-release })
+		}
+	})
+	runtimeactivity.Begin("mcp")
+	endCall := sync.OnceFunc(func() { runtimeactivity.End("mcp") })
+	releasePass := sync.OnceFunc(func() { close(release) })
+
+	pass, call := make(chan struct{}), make(chan struct{})
+	var result *mcpgo.CallToolResult
+	var callErr error
+	t.Cleanup(func() {
+		releasePass()
+		endCall()
+		<-pass
+		<-call
+	})
+	go func() { defer close(pass); server.RunAnalysis() }()
+	<-entered
+	go func() {
+		defer close(call)
+		result, callErr = server.handleAnalyzeClusters(context.Background(), mcpgo.CallToolRequest{})
+	}()
+	require.Eventually(t, func() bool { return server.analysisRunWaiters.Load() == 1 }, 10*time.Second, time.Millisecond)
+	releasePass()
+
+	select {
+	case <-call:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the clusters call and the pass it waits for are holding each other up")
+	}
+	require.NoError(t, callErr)
+	require.False(t, result.IsError)
+}
+
+func TestCallsWaitingForThePassStopItsToolCallYield(t *testing.T) {
+	server, _ := newAnalysisWiringServer(t, seedAnalysisWiringStore(t))
+	runtimeactivity.Begin("mcp")
+	t.Cleanup(func() { runtimeactivity.End("mcp") })
+
+	polled := make(chan struct{}, 1)
+	var polls atomic.Int32
+	server.analysisYield = func() bool {
+		if polls.Add(1) == 3 {
+			polled <- struct{}{}
+		}
+		return false
+	}
+
+	server.analysisRunMu.Lock()
+	unlock := sync.OnceFunc(server.analysisRunMu.Unlock)
+	t.Cleanup(unlock)
+
+	yielded := make(chan struct{})
+	var metrics analysisRunMetrics
+	go func() {
+		defer close(yielded)
+		server.yieldAnalysisPassContext(context.Background(), &metrics)
+	}()
+	<-polled
+
+	wait := func() (context.CancelFunc, <-chan error) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		done := make(chan error, 1)
+		go func() {
+			_, err := server.handleAnalyzeClusters(ctx, mcpgo.CallToolRequest{})
+			done <- err
+		}()
+		return cancel, done
+	}
+	waiting := func(n int64) {
+		require.Eventually(t, func() bool { return server.analysisRunWaiters.Load() == n }, 10*time.Second, time.Millisecond)
+	}
+	giveUp := func(cancel context.CancelFunc, done <-chan error) {
+		cancel()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the call kept waiting for the pass after its context ended")
+		}
+	}
+
+	cancelFirst, first := wait()
+	waiting(1)
+	select {
+	case <-yielded:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a parked pass did not wake for a call waiting for it")
+	}
+	cancelSecond, second := wait()
+	waiting(2)
+
+	giveUp(cancelFirst, first)
+	waiting(1)
+	require.False(t, server.analysisShouldYield(), "the pass yields although a call still waits for it")
+	server.analysisYield = func() bool { return true }
+	require.True(t, server.analysisShouldYield(), "a waiting call stopped the pass yielding to an edit cycle")
+	server.analysisYield = nil
+
+	giveUp(cancelSecond, second)
+	waiting(0)
+	require.True(t, server.analysisShouldYield(), "the pass no longer yields to a tool call")
+
+	unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, server.analysisRunMu.LockContext(ctx), "a call that gave up kept the lock")
+	server.analysisRunMu.Unlock()
+
+	cancel()
+	require.ErrorIs(t, server.analysisRunMu.LockContext(ctx), context.Canceled)
+	require.NoError(t, server.analysisRunMu.LockContext(context.Background()), "a refused call left the lock held")
+	server.analysisRunMu.Unlock()
+}
+
+func TestPassStillYieldsToACallThatDoesNotWaitForIt(t *testing.T) {
+	server, _ := newAnalysisWiringServer(t, seedAnalysisWiringStore(t))
+	runtimeactivity.Begin("mcp")
+	t.Cleanup(func() { runtimeactivity.End("mcp") })
+
+	server.analysisRunMu.Lock()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var callErr error
+	go func() {
+		defer close(done)
+		_, callErr = server.handleAnalyzeClusters(ctx, mcpgo.CallToolRequest{})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		server.analysisRunMu.Unlock()
+	})
+	require.Eventually(t, func() bool { return server.analysisRunWaiters.Load() == 1 }, 10*time.Second, time.Millisecond)
+	require.False(t, server.analysisShouldYield(), "the pass yields to the call that waits for it")
+
+	runtimeactivity.Begin("mcp")
+	endOther := sync.OnceFunc(func() { runtimeactivity.End("mcp") })
+	t.Cleanup(endOther)
+	require.True(t, server.analysisShouldYield(), "a waiting call stopped the pass yielding to another call")
+
+	endOther()
+	require.False(t, server.analysisShouldYield(), "the pass yields to the call that waits for it")
+	cancel()
+	<-done
+	require.ErrorIs(t, callErr, context.Canceled)
+}
+
+func TestAnalysisRunLockPanicsOnUnlockOfAnUnheldLock(t *testing.T) {
+	var lock analysisRunLock
+	require.Panics(t, lock.Unlock)
+	lock.Lock()
+	require.NotPanics(t, lock.Unlock)
+	require.Panics(t, lock.Unlock)
 }

@@ -26,7 +26,9 @@ func (s *Server) handleMutationStatus(ctx context.Context, req mcp.CallToolReque
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		return s.respondJSONOrTOON(ctx, req, s.batchProjectionResponse(receipt))
+		response := s.batchProjectionResponse(receipt)
+		response.PublicationStatus, _ = s.batchPublicationStatus(&receipt, nil)
+		return s.respondJSONOrTOON(ctx, req, response)
 	}
 	receipt := strings.TrimSpace(req.GetString("receipt", ""))
 	mutationID := strings.TrimSpace(req.GetString("mutation_id", ""))
@@ -140,6 +142,7 @@ func (s *Server) graphRefreshReceiptPayload(ctx context.Context, id string) (map
 		"found":                 true,
 		"receipt":               receipt.id,
 		"receipt_kind":          "graph_refresh",
+		"publication_status":    receipt.publicationStatus(),
 		"path":                  receipt.path,
 		"disk_status":           "unrecorded",
 		"graph_status_terminal": !outcome.Pending,
@@ -223,6 +226,9 @@ func (s *Server) mutationStatusPayload(record *mutationCommitRecord) map[string]
 		"path":         snap.Path,
 		"disk_status":  snap.DiskStatus,
 		"graph_status": snap.GraphStatus,
+	}
+	if snap.DiskStatus == mutationDiskCommitted {
+		payload["publication_status"], _ = s.commitPublication(snap, record.absPath)
 	}
 	attachMutationRefreshSnapshot(payload, snap)
 	if snap.readRepair != nil {

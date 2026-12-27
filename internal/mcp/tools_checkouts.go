@@ -208,7 +208,13 @@ func (s *Server) handleListCheckouts(ctx context.Context, req mcp.CallToolReques
 	if filter.CheckoutID != "" || filter.Path != "" {
 		overview = dropFamiliesWithoutCheckouts(overview)
 	}
-	if s.isTOON(ctx, req) || s.isGCX(ctx, req) {
+	if s.isGCX(ctx, req) {
+		// `fields` narrows the GCX columns the way it narrows the JSON and
+		// TOON rows, so the sparse fieldset means the same thing in every
+		// wire format.
+		return s.gcxResponseWithBudget(req)(encodeListCheckouts(overview, parseFields(req.GetString("fields", ""))))
+	}
+	if s.isTOON(ctx, req) {
 		_, payload := prepareCheckoutOverviewResponseWithSizer(req, overview, checkoutOverviewTOONSize)
 		return returnTOON(payload)
 	}

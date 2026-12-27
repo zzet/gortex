@@ -84,10 +84,8 @@ func TestGuardedToolsAcceptTheFreshnessKnobsWithoutDeclaringThem(t *testing.T) {
 	require.Greater(t, guarded, 50, "the guarded population must be what this test covered")
 }
 
-// Nothing publishes the knobs into a schema, so the shipped views guide is the
-// discovery path a client actually has. It has to name all three, say where
-// they go, and state the limitation the rider reports — an instruction surface
-// that over-promises is how a caller ends up trusting a stale committed base.
+// The views guide must describe where controls go, how to discover selector
+// constraints and which operations cannot promise working-copy freshness.
 func TestViewsGuideStatesTheRequestLevelFreshnessContract(t *testing.T) {
 	for _, required := range []string{
 		requireExactArgName,
@@ -96,7 +94,8 @@ func TestViewsGuideStatesTheRequestLevelFreshnessContract(t *testing.T) {
 		"request-level arguments",  // where they are sent
 		"`options` or `arguments`", // the facade envelopes that carry them
 		"tools/list",               // why the compact surface does not show them
-		"publishes them on each operation's input schema",
+		`detail:"full_schema"`,
+		`session(operation:"change")`,
 		freshReasonCommittedBaseAdvance, // the limitation the rider reports
 		freshReasonDeadlineExceeded,
 		freshReasonInterrupted,
@@ -115,20 +114,16 @@ func TestViewsGuideStatesTheRequestLevelFreshnessContract(t *testing.T) {
 		// what the coordinator did. A caller cannot check that itself — it
 		// sees one rider — so the condition has to be written down.
 		"the same checkout, served exactly, at the same route epoch",
-		// require_exact + require_fresh refuses on EVERY unfresh outcome, not
-		// only on an expired deadline. A caller that reads require_exact as
-		// "never hand me something I did not ask for" must find that written
-		// down, because the alternative reading — a stale route with
-		// fresh:false and no refusal — is the one that silently loses data.
-		"every " + "`fresh:false`" + " outcome refuses",
+		// require_exact + require_fresh refuses on every failure to reach a
+		// fresh route, not only on an expired deadline. An answer that turns
+		// out incomplete after the read is served, marked as such. A caller
+		// must find both written down, so that it checks the rider.
+		"pre-read route-wait failures refuse instead",
+		"comes back as a served answer with `complete:false` and `fresh:false`",
 	} {
 		require.Contains(t, guideViews, required,
-			"the views guide is the only place these knobs are documented, and it omits %q", required)
+			"the views guide omits %q", required)
 	}
-	// The guide must not claim a declaration that does not exist: the whole
-	// point of the allowlist is that the schemas stay as they were.
-	require.NotContains(t, guideViews, "declare them in their input schema",
-		"the guide claims a schema declaration no tool carries")
 }
 
 // knobValue is a well-formed value for one request-level knob.
