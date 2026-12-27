@@ -6,12 +6,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// drift, confidence and replay read files nothing writes, or only print
-// instructions, so they stay out until something feeds them.
-func TestEvalQualityCmd_OffersOnlyTune(t *testing.T) {
-	var names []string
-	for _, c := range evalQualityCmd.Commands() {
-		names = append(names, c.Name())
+// No command under `eval quality` ever had data to show, so the group
+// stays out until something feeds it.
+func TestEvalCmd_HasNoQualityGroup(t *testing.T) {
+	for _, c := range evalCmd.Commands() {
+		require.NotEqual(t, "quality", c.Name())
 	}
-	require.Equal(t, []string{"tune"}, names)
 }

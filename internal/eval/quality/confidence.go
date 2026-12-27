@@ -1,7 +1,5 @@
-// Package quality provides measurement helpers for the retrieval
-// pipeline: the confidence of one search call, and weight-tuning
-// analysis. Both work only on what the caller passes in; neither
-// reads or writes files.
+// Package quality measures how confident the ranker was in one search
+// call, from the scores the caller passes in.
 package quality
 
 import (
