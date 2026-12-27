@@ -1439,6 +1439,7 @@ func captureIncrementalStateFromView(
 			if edge == nil || edge.To == "" || canonicalPartialForeignEdge(node, edge) {
 				continue
 			}
+			notePythonImport(reuse, edge)
 			if graph.IsUnresolvedTarget(edge.To) {
 				prior := *edge
 				priorPending = append(priorPending, &prior)

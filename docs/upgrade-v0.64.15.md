@@ -8,7 +8,7 @@ This guide covers the step from v0.64.14. The most important points:
   backup. Without one, 60% of the size plus 1 GB is enough. Until the store is
   rewritten and the files of a project have been read again, the daemon answers no
   questions about its code.
-- **The first start takes longer.** Most code files are read again: those of 30
+- **The first start takes longer.** Most code files are read again: those of 31
   languages. Some Go links come back only after a full compiler check, which
   Gortex runs by itself.
 - **Missing Go links come back.** The upgrade to v0.64.14 dropped most of the
@@ -325,6 +325,11 @@ To attach a memory to the new ID, run
 `gortex memory store --id <id> --symbols <new id>`. A note keeps its symbol, so
 save it again.
 
+The actions of a [Zustand](https://github.com/pmndrs/zustand) store that is created
+in the typed form, `create<State>()(...)`, now belong to the store: `save` in
+`useStore` has the ID `store.ts::useStore.save` and no longer `store.ts::save`
+(#3324).
+
 Two more kinds of IDs change in Java:
 
 - Constructors and fields of an enum or a record inside a class carry the name of
@@ -336,11 +341,11 @@ Two more kinds of IDs change in Java:
 
 ## Most languages are read again once
 
-Extraction changed for 30 languages, so the first start reads all their files
+Extraction changed for 31 languages, so the first start reads all their files
 again:
 
 - Go, Rust, Java, Scala, Kotlin, C#, C, C++, Objective-C, Objective-C++, Swift,
-  Python, PHP, OCaml, Haskell, Elixir, Noir
+  Python, PHP, OCaml, Haskell, Elixir, Noir, Solidity
 - TypeScript, JavaScript, Vue, Svelte, Astro, HTML
 - SQL, YAML, TOML, Helm templates (`.tpl`), GraphQL, Protocol Buffers, Makefiles
 
@@ -410,7 +415,10 @@ What this changes in the store:
   `import a.b` leads to your own file `a/b.py` if there is one at the top level of
   the repository or in `src/`, and no longer to a PyPI package of that name
   (#3097). Because of that, some calls that are linked by the name alone can lead
-  to another method or stay open.
+  to another method or stay open. After `from .decoy import helper`, a call of
+  `helper()` leads to the module `decoy` beside the file, also if another module
+  has a function of that name (#3322). If `decoy` itself only imports `helper`
+  and is no `__init__.py`, the call stays open.
 - **All other languages** keep their stored rows. Files in two new languages,
   Imba (`.imba`, `.imba2`) and Nelua (`.nelua`), are indexed for the first time.
 
@@ -654,6 +662,22 @@ The rebuilt views also know who calls functions of other modules. From a linked
 worktree, `get_callers` with the ID of such a function lists the same callers as
 from the main checkout. Before, the answer could be that the function is not in
 the graph.
+
+## The folder of a worktree must point back to its repository
+
+Gortex now uses a linked worktree only while the `.git` file in its folder names
+the entry in the repository's worktree list. `git worktree add`, `git worktree
+move` and `git worktree repair` keep both in step, so usually there is nothing to
+do. If you moved such a folder by hand, run this once in the main checkout:
+
+```bash
+git worktree repair <path of the worktree>
+```
+
+Until then, a request from that folder fails. The error says that the worktree is
+not bound to a view yet, or that the folder is not tracked. Your home folder, a
+folder above it and the root of a drive are not used as a worktree either, unless
+you track the folder yourself with `allow_broad_root: true`.
 
 ## The default branch becomes the primary checkout
 
@@ -924,6 +948,12 @@ UberLLM is now MartLLM. Existing keys work with the new address.
 A config that still says `llm.provider: uberllm` without that custom
 provider gets an error that names `martllm` and this guide.
 
+## The `gortex eval quality` commands are removed
+
+`gortex eval quality drift`, `confidence`, `replay` and `tune` are gone (#3333).
+They never had data to show. If a script calls one of them, remove the call. The
+other `gortex eval` commands stay.
+
 ## The ranking model is downloaded only if you ask for it
 
 v0.64.14 downloaded a small code model (about 32 MB, from Hugging Face) that
@@ -1146,6 +1176,19 @@ calculations. So check with a text search before you remove a property or field.
   missing. Now `fresh` is `false`, and `fresh_reason` gives the reason, for
   example `graph_pending` or `incomplete_answer`. If your program treats
   `fresh:false` as an error, it can see it more often. Ask again a little later.
+- **Diffs and previews hide the same values as `read_file`.** This applies to
+  `sibling_diff_context`, `review_patch`, `review_pack` with `include_pack`, and
+  the `dry_run` previews of the edit tools. The edits themselves write the same
+  text as before. If something was left out of a preview, its `omissions` say so.
+- **A read right after an edit is no longer called stale** (#3338). If `read_file`
+  returns the text of the file as it is on the disk while the index is still
+  behind, the answer has `content_freshness:"exact"` and
+  `graph_freshness:"pending"`. Before, it said `stale:true`, although the text was
+  right. Only the graph is behind then.
+- **`analyze` with `kind: impact` counts direct callers** (#3332). It did so before,
+  too, but did not say it. Each row of the ranking now has
+  `reach_direct_only:true`. If you ask for a single symbol, its own row counts the
+  indirect callers as well, so its score can be higher than before.
 - **`change.impact` answers during a save** (#2688). It waits for about a
   quarter of a second and then answers from what is stored. Such an answer has
   `complete:false`, `graph_freshness:"pending"` and
@@ -1672,22 +1715,17 @@ folders such as `latest`. This affects you only if you set such patterns.
   wrong. `find_usages` and `get_callers` count them in `name_only_candidates`, and
   `min_tier:"text_matched"` lists up to 200 of them. For a common name such as
   `all`, that is only a part: search for `.all(` as text to see every place.
-- **Python: a changed import.** If you change an import from one of your modules to
-  another that has the same name in it, for example `from pkg.area import helper`
-  to `from other.decoy import helper`, the import and its calls stay on the old
-  module, also after further saves. v0.64.14 behaves in the same way. Index the
-  repository again:
+- **A class gets another parent.** If you change only the parent of a class and
+  save, calls in other files stay on the method of the old parent, also after you
+  save those files or restart the daemon. We saw this in Java, C# and Python;
+  v0.64.14 is wrong there too. Until you index the repository again,
+  `get_class_hierarchy` shows a Java class without a parent; for that, a restart
+  is enough. This command puts everything right:
 
   ```sh
   gortex call index_repository --index /path/to/the/repository \
     --arg path=/path/to/the/repository
   ```
-- **A class gets another parent.** If you change only the parent of a class and
-  save, calls in other files stay on the method of the old parent, also after you
-  save those files or restart the daemon. We saw this in Java, C# and Python;
-  v0.64.14 is wrong there too. The command from the previous point puts it right.
-  Until then, `get_class_hierarchy` shows a Java class without a parent; for that,
-  a restart is enough.
 - **Classes that disappear from their file and come back** (#3036). This happens
   for example when you undo an edit, or switch to a branch where the file does not
   have the class, and back. While the class is gone, calls and uses can move to

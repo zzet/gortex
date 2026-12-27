@@ -1325,12 +1325,12 @@ func encodeAnalyze(kind string, payload any) ([]byte, error) {
 		}
 		enc := newGCX(&buf, "analyze.impact.target",
 			[]string{"depth", "risk", "score", "id", "name", "kind", "file", "line", "fan_in", "reach_count", "reach_lower_bound",
-				"confidence_label", "inferred_parameter_type", "inferred_count", "unverified_parameter_type"},
+				"confidence_label", "inferred_parameter_type", "inferred_count", "unverified_parameter_type", "reach_direct_only"},
 			meta...,
 		)
 		for _, r := range p.Rows {
 			if err := enc.WriteRow(r.Depth, r.Risk, r.Score, r.ID, r.Name, r.Kind, r.File, r.Line, r.FanIn, r.ReachCount, r.ReachLowerBound,
-				r.ConfidenceLabel, r.InferredParameterType, r.InferredCount, r.UnverifiedParameterType); err != nil {
+				r.ConfidenceLabel, r.InferredParameterType, r.InferredCount, r.UnverifiedParameterType, r.ReachDirectOnly); err != nil {
 				return nil, err
 			}
 		}

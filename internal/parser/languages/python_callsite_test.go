@@ -119,7 +119,20 @@ class K:
 		}
 	}
 	assert.True(t, calls["unresolved::_local"], "decorator defined in the file")
-	assert.True(t, calls["unresolved::tag"], "decorator imported relatively")
+	assert.True(t, calls["unresolved::extern::./pkg/deco::tag"], "decorator imported relatively")
 	assert.True(t, calls["unresolved::extern::functools.cache::cache"], "decorator imported from a module")
 	assert.False(t, calls["unresolved::property"], "a builtin decorator adds no edge")
+}
+
+func TestPyCalls_RelativeDependsKeepsArgument(t *testing.T) {
+	src := []byte("from .deps import Depends\n\ndef handler(x=Depends(settings)): pass\n")
+	result, err := NewPythonExtractor().Extract("pkg/app.py", src)
+	require.NoError(t, err)
+	var targets []string
+	for _, e := range result.Edges {
+		if e.Kind == graph.EdgeCalls && e.From == "pkg/app.py::handler" {
+			targets = append(targets, e.To)
+		}
+	}
+	require.ElementsMatch(t, []string{"unresolved::extern::./pkg/deps::Depends", "unresolved::settings"}, targets)
 }
