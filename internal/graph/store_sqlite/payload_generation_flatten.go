@@ -248,7 +248,10 @@ func manifestTableNames() []string {
 // not know is an error, and so is a row a composition rule would have to
 // overwrite. The caller verifies the result against the chain's composed view
 // before it publishes anything.
-func (s *Store) FlattenGenerationChain(ctx context.Context, chain []int64, to int64) (counts GenerationCopyCounts, err error) {
+//
+// repairable names the incomplete producer rows that complete members above can
+// make up for (repairedProducers); nil keeps every such row.
+func (s *Store) FlattenGenerationChain(ctx context.Context, chain []int64, to int64, repairable func(ProducerCompleteness) bool) (counts GenerationCopyCounts, err error) {
 	if !s.coreless() {
 		mark, started := readWALWriteMark(s.dbPath), time.Now()
 		defer func() { s.logGenerationCopy("fold", chain, to, &counts, mark, started, err) }()
@@ -284,6 +287,7 @@ func (s *Store) FlattenGenerationChain(ctx context.Context, chain []int64, to in
 		if err != nil {
 			return counts, err
 		}
+		masks.repaired = repairedProducers(masks, speakers, repairable)
 		endpoints, err := flattenHiddenEndpointsTx(ctx, tx, member, speakers)
 		if err != nil {
 			return counts, err
@@ -334,7 +338,7 @@ func (s *Store) FlattenGenerationChain(ctx context.Context, chain []int64, to in
 		for id := range memberIDs {
 			hiddenIDs[id] = struct{}{}
 		}
-		speakers = append(speakers, flattenSpeaker{covered: masks.covered, identity: masks.identity, carried: memberIDs})
+		speakers = append(speakers, flattenSpeaker{generationMaskSet: masks, carried: memberIDs})
 		for id := range masks.sources {
 			if !idInPaths(id, masks.covered) {
 				hiddenSources[id] = struct{}{}
@@ -390,9 +394,8 @@ func (e *flattenExclusion) scratchName() string {
 // flattenSpeaker is what one member already carried speaks for: the paths it
 // claims, the identities it masks and the node identities it carries.
 type flattenSpeaker struct {
-	covered  map[string]string
-	identity map[string]string
-	carried  map[string]struct{}
+	generationMaskSet
+	carried map[string]struct{}
 }
 
 // flattenHiddenEndpointsTx lists the edge endpoints of one member that a
@@ -436,6 +439,10 @@ type generationMaskSet struct {
 	context  map[string]struct{}
 	identity map[string]string // node id -> claim kind
 	sources  map[string]struct{}
+	// producers is the generation's completeness rows; repaired names those
+	// the members above it in a fold made up for (repairedProducers).
+	producers []ProducerCompleteness
+	repaired  []string
 }
 
 func readGenerationMasksTx(ctx context.Context, tx *sql.Tx, generation int64) (generationMaskSet, error) {
@@ -479,6 +486,14 @@ func readGenerationMasksTx(ctx context.Context, tx *sql.Tx, generation int64) (g
 			set.sources[id] = struct{}{}
 			return nil
 		})
+	if err != nil {
+		return set, err
+	}
+	rows, err := tx.QueryContext(ctx, producerStatesSQL, generation)
+	if err != nil {
+		return set, err
+	}
+	set.producers, err = scanProducerStates(rows)
 	return set, err
 }
 
@@ -713,9 +728,13 @@ SELECT `+strings.Join(projection, ", ")+` FROM `+table+` WHERE `+viewGenColumnNa
 // flattenMasksTx carries one member's masks into the flattened generation,
 // the member above (already carried) winning every key both hold. Context
 // marks are not carried: they claim nothing.
-func flattenMasksTx(ctx context.Context, tx *sql.Tx, member, to int64, _ generationMaskSet) error {
+func flattenMasksTx(ctx context.Context, tx *sql.Tx, member, to int64, masks generationMaskSet) error {
 	for _, op := range foldMaskOperations {
-		if _, err := tx.ExecContext(ctx, op.query, op.args(member, to)...); err != nil {
+		args, err := op.bind(member, to, masks.repaired)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, op.query, args...); err != nil {
 			return fmt.Errorf("store_sqlite: flatten %s of generation %d: %w", op.table, member, err)
 		}
 	}

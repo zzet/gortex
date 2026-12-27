@@ -1,6 +1,8 @@
 package languages
 
 import (
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -144,6 +146,9 @@ type goFlowWalker struct {
 	scope          *goFlowScope
 	result         *parser.ExtractionResult
 	emittedLocals  map[string]struct{}
+	// arguments holds the arg_of edges emitted so far, by the identity the
+	// graph stores them under. See emitArgOf.
+	arguments map[goArgumentKey][]*graph.Edge
 	// imports maps the file's package aliases to their import paths
 	// (`fmt → "fmt"`, `assert → "github.com/stretchr/testify/assert"`).
 	// Threaded through so the selector-expression cases in calleeRef /
@@ -152,6 +157,47 @@ type goFlowWalker struct {
 	// shape the call extractor uses — instead of collapsing the
 	// qualifier to `*.` and losing the resolution evidence.
 	imports map[string]string
+}
+
+// goArgumentKey is what tells one arg_of edge of a file from another.
+type goArgumentKey struct {
+	source, callee string
+	line           int
+}
+
+// emitArgOf records that source is passed to callee at position. The graph
+// keeps one edge per source, callee and line, so a value passed twice in one
+// call (`union(pair[0], pair[1])`) is one edge that lists every position in
+// graph.MetaArgPositions. The dataflow pass leads it on to each parameter.
+//
+// A nested call is walked more than once and repeats its edges. The repeats
+// stay, and all carry the same list, so it does not matter which one is stored.
+func (w *goFlowWalker) emitArgOf(source, callee string, position, line int) {
+	key := goArgumentKey{source: source, callee: callee, line: line}
+	emitted := w.arguments[key]
+	if len(emitted) > 0 && !slices.Contains(graph.ArgPositions(emitted[0]), position) {
+		for _, edge := range emitted {
+			graph.AddArgPosition(edge, position)
+		}
+		return
+	}
+	edge := &graph.Edge{
+		From:     source,
+		To:       callee,
+		Kind:     graph.EdgeArgOf,
+		FilePath: w.filePath,
+		Line:     line,
+		Origin:   graph.OriginASTInferred,
+		Meta:     map[string]any{graph.MetaArgPosition: position},
+	}
+	if len(emitted) > 0 {
+		edge.Meta = maps.Clone(emitted[0].Meta)
+	}
+	if w.arguments == nil {
+		w.arguments = make(map[goArgumentKey][]*graph.Edge)
+	}
+	w.arguments[key] = append(emitted, edge)
+	w.result.Edges = append(w.result.Edges, edge)
 }
 
 func (w *goFlowWalker) walk(n *sitter.Node) {
@@ -459,18 +505,7 @@ func (w *goFlowWalker) handleCall(n *sitter.Node, lhsLocals []string) {
 				if src == "" {
 					continue
 				}
-				edge := &graph.Edge{
-					From:     src,
-					To:       calleeText,
-					Kind:     graph.EdgeArgOf,
-					FilePath: w.filePath,
-					Line:     line,
-					Origin:   graph.OriginASTInferred,
-					Meta: map[string]any{
-						"arg_position": i,
-					},
-				}
-				w.result.Edges = append(w.result.Edges, edge)
+				w.emitArgOf(src, calleeText, i, line)
 			}
 		}
 		// returns_to: emitted with placeholder From=ownerID. The

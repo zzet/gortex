@@ -72,6 +72,21 @@ func handleOpenCode(data []byte, port int, mode Mode) BridgeDecision {
 	if err := json.Unmarshal(data, &ev); err != nil {
 		return BridgeDecision{}
 	}
+	if ev.IsGortexTool {
+		// OpenCode uses server_tool. Accept the bridge's dotted alias too,
+		// without treating a native edit as a Gortex batch.
+		if !isGortexMCPToolName(ev.ToolName) {
+			if name, ok := strings.CutPrefix(ev.ToolName, "gortex_"); ok {
+				ev.ToolName = gortexMCPToolPrefix + name
+			} else if name, ok := strings.CutPrefix(ev.ToolName, "gortex."); ok {
+				ev.ToolName = gortexMCPToolPrefix + name
+			}
+		}
+		if ev.Event == "tool.execute.after" && isCommitBatch(ev.ToolName, ev.ToolInput) {
+			observeHookBatch("opencode", bridgeWriteInput(ev), ev.ToolSucceeded)
+			return BridgeDecision{}
+		}
+	}
 	ev.ToolName = openCodeToolName(ev.ToolName)
 	return handleBridgeEvent(ev, port, mode)
 }

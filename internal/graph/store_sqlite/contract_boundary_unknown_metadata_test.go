@@ -78,19 +78,54 @@ func TestContractBoundaryUnknownMetadataPreserves4096KeyPendingUnion(t *testing.
 	require.False(t, query(true, ordinary.LookupKeys[0], 1, true)[0].Scope.Unknown)
 	query(false, ordinary.ProducedKeys[0], 1, true)
 
-	// Neither an arbitrary 4097th key nor the reserved spelling in the wrong
-	// key kind is metadata. A refusal retains every previously accepted key.
-	for _, key := range []string{"ordinary-extra", graph.ContractBoundaryUnknownMembershipKey} {
-		rejected := restored
-		rejected.Fingerprint = "must-not-commit"
-		rejected.LookupKeys = nil
-		rejected.ProducedKeys = []string{key}
-		require.ErrorIs(t, s.SetContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{rejected}), ErrContractBoundaryReceiptLimit)
-		count(contractBoundaryKeyLimit)
-		require.Equal(t, restored.Fingerprint, query(true, ordinary.LookupKeys[0], 1, true)[0].Fingerprint)
-	}
+	// The reserved spelling is metadata only as a lookup key.
+	misplaced := restored
+	misplaced.Fingerprint = "misplaced"
+	misplaced.LookupKeys = nil
+	misplaced.ProducedKeys = []string{graph.ContractBoundaryUnknownMembershipKey}
+	require.NoError(t, s.SetContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{misplaced}))
+	count(contractBoundaryKeyLimit + 1)
+	query(true, graph.ContractBoundaryUnknownMembershipKey, 0, false)
+
 	tooMany := ordinary
 	tooMany.LookupKeys = append(append([]string(nil), ordinary.LookupKeys...), "arbitrary-extra")
 	require.ErrorIs(t, s.SetContractBoundaryReceiptsContext(ctx, []graph.ContractBoundaryReceipt{tooMany}), ErrContractBoundaryReceiptLimit)
-	count(contractBoundaryKeyLimit)
+	count(contractBoundaryKeyLimit + 1)
+}
+
+// A save can change every key of a file that has as many as one receipt may name.
+// The old ones stay until the new receipt is accepted, also through saves that are
+// overtaken before that, but not without bound.
+func TestContractBoundaryReceiptReplacesEveryKeyOfALargeFile(t *testing.T) {
+	s := openCatalogStore(t)
+	ctx := t.Context()
+	version := func(n int) []graph.ContractBoundaryReceipt {
+		row := boundaryStorageReceipt("large.ts", fmt.Sprintf("version-%d", n))
+		row.LookupKeys, row.ProducedKeys = nil, nil
+		for i := range contractBoundaryKeyLimit {
+			row.ProducedKeys = append(row.ProducedKeys, fmt.Sprintf("name-%04d@%d", i, n))
+		}
+		return []graph.ContractBoundaryReceipt{row}
+	}
+	owners := func(n int) int {
+		t.Helper()
+		rows, err := s.ContractBoundaryReceiptsForProducedKeysContext(ctx, []string{fmt.Sprintf("name-0000@%d", n)}, 10)
+		require.NoError(t, err)
+		return len(rows)
+	}
+	require.NoError(t, s.SetContractBoundaryReceiptsContext(ctx, version(0)))
+	require.NoError(t, s.AcceptContractBoundaryReceiptsContext(ctx, version(0)))
+	staged := contractBoundaryStagedKeyLimit/contractBoundaryKeyLimit - 1
+	for n := 1; n <= staged; n++ {
+		require.NoError(t, s.SetContractBoundaryReceiptsContext(ctx, version(n)))
+		require.Equal(t, 1, owners(0), "the accepted keys stay while version %d is staged", n)
+		require.Equal(t, 1, owners(n))
+	}
+	require.ErrorIs(t, s.SetContractBoundaryReceiptsContext(ctx, version(staged+1)), ErrContractBoundaryReceiptLimit)
+	require.Zero(t, owners(staged+1), "a refused receipt leaves nothing")
+	require.NoError(t, s.AcceptContractBoundaryReceiptsContext(ctx, version(staged)))
+	for n := range staged {
+		require.Zero(t, owners(n))
+	}
+	require.Equal(t, 1, owners(staged))
 }

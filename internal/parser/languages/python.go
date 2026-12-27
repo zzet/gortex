@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"path"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -95,7 +96,8 @@ func (e *PythonExtractor) Extensions() []string { return []string{".py"} }
 
 type pyDeferredCall struct {
 	name     string
-	receiver string // attribute receiver text
+	receiver string       // attribute receiver text
+	recvNode *sitter.Node // attribute receiver node
 	line     int
 	isAttr   bool
 	expr     *sitter.Node // for FastAPI Depends() arg lookup
@@ -171,10 +173,6 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	annotationSeen := make(map[string]bool)
 	imports := map[string]string{} // alias → module path
 	types := make(paramTypeDecls)
-	// relBound holds the names a relative import binds (`from . import a`,
-	// `from .pkg import b as c`). A call through one (`a.f()`) is
-	// module-qualified; any other unbound attribute call is on an object.
-	relBound := map[string]bool{}
 	// Name→type bindings are collected flat here and bucketed into
 	// per-function scopes once the function ranges exist — the query walk
 	// runs in document order, before any function node is available to
@@ -203,13 +201,14 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			e.emitImportFrom(m, filePath, fileID, src, result, imports)
 
 		case m.Captures["importfrom_rel.def"] != nil:
-			e.emitImportFromRelative(m, filePath, fileID, src, result, relBound)
+			e.emitImportFromRelative(m, filePath, fileID, src, result)
 
 		case m.Captures["callattr.expr"] != nil:
 			expr := m.Captures["callattr.expr"]
 			calls = append(calls, pyDeferredCall{
 				name:        m.Captures["callattr.method"].Text,
 				receiver:    m.Captures["callattr.receiver"].Text,
+				recvNode:    m.Captures["callattr.receiver"].Node,
 				line:        expr.StartLine + 1,
 				isAttr:      true,
 				expr:        expr.Node,
@@ -341,17 +340,22 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	// access, and decorator references to Capitalized type names.
 	emitPythonReferenceForms(root, src, filePath, fileID, funcRanges, result)
 
-	// A call that names a class of this file (`Pos.from_dict(x)`) states
-	// its receiver type exactly, so it can bind like a `self` call instead
-	// of competing with every same-named method in the repo.
-	classMethods := pyClassNamedCallTargets(root, src, filePath, result.Nodes)
+	scopes := buildPyScopes(root, src)
+
+	methods := map[string]bool{}
+	for _, n := range result.Nodes {
+		if n.Kind == graph.KindMethod {
+			methods[n.ID] = true
+		}
+	}
 
 	// A bare decorator counts as a call only when this file defines the
 	// name at module level or imports it. Builtins such as `@property`,
 	// `@staticmethod` and `@classmethod` are neither, so they add no edge.
 	for _, d := range bareDecorators {
-		if _, imported := lookupPyImport(d.name, imports); imported || relBound[d.name] ||
-			pyDefinesModuleCallable(result.Nodes, filePath, d.name) {
+		n := scopes.of(d.expr).lookup(d.name)
+		if n != nil && (n.importPath != "" || n.relative ||
+			n == scopes.module.names[d.name] && pyDefinesModuleCallable(result.Nodes, filePath, d.name)) {
 			calls = append(calls, d)
 		}
 	}
@@ -390,10 +394,11 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			result.Edges = append(result.Edges, edge)
 			continue
 		}
+		scope := scopes.of(c.expr)
 		if c.isAttr {
 			// Module-qualified call (requests.get, np.array, os.path.join):
 			// attach the import path so resolver can classify externally.
-			if importPath, ok := lookupPyImport(c.receiver, imports); ok {
+			if importPath, ok := scope.lookupImport(c.receiver); ok {
 				edge := &graph.Edge{
 					From: callerID, To: "unresolved::extern::" + importPath + "::" + c.name,
 					Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
@@ -415,13 +420,23 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				// idiomatic Python. It is also the shape an inherited
 				// method needs: the declaring class may be an ancestor,
 				// which a name-only match cannot find.
+				// receiver_self tells the resolver the type is the
+				// caller's own class, as opposed to a type name read
+				// from an annotation that may have been qualified
+				// (`other: beta.State` is stamped as bare `State`).
 				if cls := pyEnclosingClassName(c.expr, src); cls != "" {
-					edge.Meta = map[string]any{"receiver_type": cls}
+					edge.Meta = map[string]any{"receiver_type": cls, "receiver_self": true}
 				}
 			default:
-				if recvType, ok := scoped.lookup(ownerFunc, c.receiver); ok {
+				if builtin := scope.receiverBuiltin(c.recvNode, src); builtin != "" {
+					// The resolver keeps the call off the project's methods.
+					edge.Meta = map[string]any{"receiver_builtin": builtin}
+				} else if recvType, ok := scoped.lookup(ownerFunc, c.receiver); ok {
 					edge.Meta = map[string]any{"receiver_type": recvType}
-				} else if target := filePath + "::" + c.receiver + "." + c.name; classMethods[target] {
+				} else if target := filePath + "::" + c.receiver + "." + c.name; methods[target] && scopes.isModuleClass(scope, c.receiver) {
+					// A call that names a class of this file states its receiver
+					// type exactly, so it binds like a `self` call instead of
+					// competing with every same-named method in the repo.
 					// `Pos.from_dict(x)` on a class of this file that declares
 					// from_dict itself: the target is that method (its first
 					// definition, when overloads or a redefinition add more).
@@ -442,7 +457,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			// object, whose attribute is never a free function of some
 			// module; mark it so the resolver's name-only fallbacks keep
 			// `d.get()` off a module-level `get`.
-			if head, _, _ := strings.Cut(c.receiver, "."); !relBound[head] {
+			if !scope.isRelativeImport(c.receiver) {
 				if edge.Meta == nil {
 					edge.Meta = map[string]any{}
 				}
@@ -460,7 +475,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		// what makes `from numpy import array; array(...)` and
 		// `import numpy as np; np.array(...)` both attribute to
 		// numpy after the resolver post-pass.
-		if importPath, ok := lookupPyImport(c.name, imports); ok {
+		if importPath, ok := scope.lookupImport(c.name); ok {
 			edge := &graph.Edge{
 				From: callerID, To: "unresolved::extern::" + importPath + "::" + c.name,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
@@ -536,6 +551,7 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	doc := pyDocstringFromDef(def.Node, src)
 	visibility := VisibilityByUnderscore(name)
 	decorators := pyDecoratorNodes(def.Node)
+	isOverload := pyHasOverloadDecorator(decorators, src)
 	complexity, cognitive, loopDepth := 0, 0, 0
 	if def.Node != nil {
 		if body := def.Node.ChildByFieldName("body"); body != nil {
@@ -560,6 +576,9 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 		}
 		if doc != "" {
 			node.Meta["doc"] = doc
+		}
+		if isOverload {
+			node.Meta["py_overload"] = true
 		}
 		ApplyComplexityMeta(node.Meta, complexity, cognitive, loopDepth)
 		if def.Node != nil {
@@ -592,6 +611,9 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	}
 	if doc != "" {
 		meta["doc"] = doc
+	}
+	if isOverload {
+		meta["py_overload"] = true
 	}
 	ApplyComplexityMeta(meta, complexity, cognitive, loopDepth)
 	result.Nodes = append(result.Nodes, &graph.Node{
@@ -835,6 +857,18 @@ func pyDecoratorNodes(defNode *sitter.Node) []*sitter.Node {
 	return out
 }
 
+// pyHasOverloadDecorator reports whether any decorator on a function or method
+// is typing.overload (`@overload`, `@t.overload`, `@typing.overload`).
+func pyHasOverloadDecorator(decorators []*sitter.Node, src []byte) bool {
+	for _, dec := range decorators {
+		name, _ := pyDecoratorNameAndArgs(dec, src)
+		if name == "overload" || strings.HasSuffix(name, ".overload") {
+			return true
+		}
+	}
+	return false
+}
+
 // emitPyAnnotationEdges emits an EdgeAnnotated edge per decorator node
 // applied to the function/class identified by `fromID`. The decorator
 // expression after the `@` is taken as-is; identifier-only decorators
@@ -989,7 +1023,7 @@ func (e *PythonExtractor) emitImport(m parser.QueryResult, filePath, fileID stri
 // emitImportFrom handles `from X import Y`, `from X import Y as Z`, and
 // `from X import Y, Z`. Each imported name is registered in the per-
 // file alias map so attribute-style calls (`Y(...)`) — and any later
-// `Z(...)` aliases — resolve through `lookupPyImport` to the right
+// `Z(...)` aliases — resolve through `pyScope.lookupImport` to the right
 // dotted module path. Without this, every `from`-imported name fell
 // through to the bare-call branch and never attributed to its module.
 func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, imports map[string]string) {
@@ -1046,6 +1080,7 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 			}
 			imports[name] = mod.Text + "." + name
 			emitBinding(name, "", child)
+			pyRecordReexport(result, filePath, name, mod.Text, name)
 		case "aliased_import":
 			var importedName, alias string
 			for j, _nc := 0, int(child.NamedChildCount()); j < _nc; j++ {
@@ -1062,6 +1097,9 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 			}
 			imports[alias] = mod.Text + "." + importedName
 			emitBinding(importedName, alias, child)
+			pyRecordReexport(result, filePath, alias, mod.Text, importedName)
+		case "wildcard_import":
+			pyRecordReexport(result, filePath, graph.PyReexportStar, mod.Text, graph.PyReexportStar)
 		}
 	}
 }
@@ -1074,11 +1112,8 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 //
 // The handler maps the relative reference to a project-rooted file-path
 // stem so the resolver post-pass `resolveRelativeImports` can land the
-// edge on the actual `KindFile` node. The names the statement binds are
-// recorded in relBound, so the call-resolution loop in Extract can tell an
-// attribute call through one (`util.f()`) from a call on an object, which it
-// marks `py_object_receiver` for the resolver.
-func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, relBound map[string]bool) {
+// edge on the actual `KindFile` node.
+func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult) {
 	relCap := m.Captures["importfrom.rel"]
 	if relCap.Node == nil {
 		return
@@ -1167,10 +1202,10 @@ func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath,
 				continue
 			}
 			name := child.Content(src)
-			if name != "" {
-				relBound[name] = true
-			}
 			emitSubmodule(name, "")
+			if modPath != "" {
+				pyRecordReexport(result, filePath, name, graph.PyRelativeReexportSource+stem, name)
+			}
 		case "aliased_import":
 			var importedName, alias string
 			for j, _nc := 0, int(child.NamedChildCount()); j < _nc; j++ {
@@ -1182,14 +1217,41 @@ func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath,
 					alias = cc.Content(src)
 				}
 			}
-			if alias != "" {
-				relBound[alias] = true
-			} else if importedName != "" {
-				relBound[importedName] = true
-			}
 			emitSubmodule(importedName, alias)
+			if modPath != "" && importedName != "" && alias != "" {
+				pyRecordReexport(result, filePath, alias, graph.PyRelativeReexportSource+stem, importedName)
+			}
+		case "wildcard_import":
+			pyRecordReexport(result, filePath, graph.PyReexportStar, graph.PyRelativeReexportSource+stem, graph.PyReexportStar)
 		}
 	}
+}
+
+// pyRecordReexport records `from <source> import <orig> as <local>` on the
+// file node of a package's __init__ module (graph.PyReexportsMeta), so the
+// resolver can follow `from <package> import <local>` to the definition
+// (#3046). Other modules are skipped. A later binding of the same name wins,
+// as at run time.
+func pyRecordReexport(result *parser.ExtractionResult, filePath, local, source, orig string) {
+	if local == "" || source == "" || orig == "" || len(result.Nodes) == 0 {
+		return
+	}
+	if path.Base(filePath) != "__init__.py" {
+		return
+	}
+	file := result.Nodes[0] // Extract appends the file node first
+	if file == nil || file.Kind != graph.KindFile || file.ID != filePath {
+		return
+	}
+	if file.Meta == nil {
+		file.Meta = map[string]any{}
+	}
+	reexports, _ := file.Meta[graph.PyReexportsMeta].(map[string]any)
+	if reexports == nil {
+		reexports = map[string]any{}
+		file.Meta[graph.PyReexportsMeta] = reexports
+	}
+	reexports[local] = source + "#" + orig
 }
 
 // pyResolveRelativeStem maps a (filePath, dotCount, modPath) triple to
@@ -1435,28 +1497,6 @@ func normalizePyTypeName(t string) string {
 		return ""
 	}
 	return t
-}
-
-// lookupPyImport resolves a dotted Python receiver to an import path.
-// Tries the full receiver first, then progressively shorter prefixes
-// (os.path → os), so `os.path.join(x)` with `import os.path` finds the
-// right module.
-func lookupPyImport(receiver string, imports map[string]string) (string, bool) {
-	if p, ok := imports[receiver]; ok {
-		return p, true
-	}
-	for i := strings.LastIndex(receiver, "."); i > 0; i = strings.LastIndex(receiver[:i], ".") {
-		prefix := receiver[:i]
-		if p, ok := imports[prefix]; ok {
-			return p, true
-		}
-	}
-	if i := strings.Index(receiver, "."); i > 0 {
-		if p, ok := imports[receiver[:i]]; ok {
-			return p, true
-		}
-	}
-	return "", false
 }
 
 // pyDefinesModuleCallable reports whether the file defines name as a

@@ -243,7 +243,7 @@ func TestSourceSearchTimeoutFreshnessSemantics(t *testing.T) {
 		require.Equal(t, "deadline_exceeded", rider["fresh_reason"])
 	})
 
-	t.Run("verified limited page retains fresh true", func(t *testing.T) {
+	t.Run("verified limited page does not report deadline_exceeded and obeys completeness invariant", func(t *testing.T) {
 		stack := newStack(t)
 		args := freshArgs(map[string]any{"query": "bench/load/README.md", "limit": 1, "format": "json"}, 5*time.Second)
 		res, err := callStackSearchTextWithHook(t, stack, args, func(sourceSearchStage, string) error { return nil })
@@ -255,7 +255,9 @@ func TestSourceSearchTimeoutFreshnessSemantics(t *testing.T) {
 		require.Equal(t, true, got["_truncated_by_limit"])
 		require.Equal(t, false, got["count_is_exact"])
 		rider := resultFreshness(t, res)
-		require.Equal(t, true, rider["fresh"], "rider = %v", rider)
+		require.Equal(t, false, rider["complete"], "rider = %v", rider)
+		require.Equal(t, false, rider["fresh"], "rider = %v", rider)
+		require.Equal(t, "graph_pending", rider["fresh_reason"], "rider = %v", rider)
 	})
 
 	t.Run("strict stale refusal uses typed deadline refusal", func(t *testing.T) {

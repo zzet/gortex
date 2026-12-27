@@ -4707,6 +4707,9 @@ func (c *CheckoutCoordinator) buildDirtyLayerAttempts(
 			if report.outpacedSample || report.Enrichment.leftToFollowup {
 				c.noteBuildMotion()
 			}
+			if !req.deferEnrichment && report.owesSemantic() {
+				c.noteOwedEnrichment()
+			}
 			return dirtyLayerBuild{
 				GenerationID: generationID, Key: generationIdentityKey(stamped), Work: work,
 				Remaining: report.BatchRemaining, Outpaced: report.outpacedSample, Sample: report.dirtySample,

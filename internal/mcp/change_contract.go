@@ -443,7 +443,7 @@ func (s *Server) lowerRangeSource(ctx context.Context, req mcp.CallToolRequest) 
 }
 
 func (s *Server) lowerSymbolSource(ctx context.Context, req mcp.CallToolRequest) (*prediction, error) {
-	ids := splitCSV(req.GetString("symbols", ""))
+	ids := splitSymbolIDField(req.GetString("symbols", ""))
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("source=symbols requires a comma-separated `symbols` list")
 	}

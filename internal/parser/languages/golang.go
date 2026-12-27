@@ -45,7 +45,7 @@ const qGoAll = `
       type: (_) @alias.type)) @alias.def
 
   (import_spec
-    name: (package_identifier)? @import.alias
+    name: [(package_identifier) (dot) (blank_identifier)]? @import.alias
     path: (interpreted_string_literal) @import.path) @import.spec
 
   (call_expression
@@ -354,6 +354,15 @@ type goDeferredTypeRef struct {
 	kind     graph.EdgeKind
 }
 
+// target names the type by its import path when it is qualified, so that a use
+// links to that package's type and never to another type of the same name.
+func (r goDeferredTypeRef) target(imports map[string]string) string {
+	if importPath := imports[r.pkg]; r.pkg != "" && importPath != "" {
+		return "unresolved::extern::" + importPath + "::" + r.typeName
+	}
+	return "unresolved::" + r.typeName
+}
+
 type goDeferredValueSel struct {
 	field    string
 	receiver string
@@ -409,6 +418,9 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	result.Nodes = append(result.Nodes, fileNode)
 
 	imports := map[string]string{} // alias → importPath
+	// Blank and dot imports supply package evidence (e.g. SQL drivers)
+	// without introducing a package identifier for call resolution.
+	var importPaths []string
 	// Local alias the Temporal workflow package is imported under in this
 	// file (default "workflow"; "" when not imported). The receiver-gated
 	// temporal detectors canonicalise a matching receiver to "workflow" so
@@ -483,7 +495,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			e.emitTypeAlias(m, filePath, fileID, src, result, seenTypeName)
 
 		case m.Captures["import.spec"] != nil:
-			e.emitImport(m, filePath, fileID, result, imports, fileNode)
+			importPaths = append(importPaths, e.emitImport(m, filePath, fileID, result, imports, fileNode))
 
 		case m.Captures["call.expr"] != nil:
 			expr := m.Captures["call.expr"]
@@ -686,7 +698,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 				// set so a `req.GetString("query")` against an mcp
 				// request type doesn't get mistaken for a viper read in
 				// a file that never imports viper.
-				if goConfigSourceImported(source, imports) {
+				if goConfigSourceImported(source, importPaths) {
 					configEvents = append(configEvents, goConfigEvent{
 						source: source,
 						op:     op,
@@ -920,9 +932,12 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	recvNameByID := map[string]string{}
 	recvTypeByID := map[string]string{}
 	for _, n := range result.Nodes {
-		// Only the two endpoints of a qualified typed_as need package evidence.
-		if packageName != "" && (n.Kind == graph.KindType || n.Kind == graph.KindInterface ||
+		if packageName != "" && (n.Kind == graph.KindFile || n.Kind == graph.KindFunction ||
+			n.Kind == graph.KindMethod || n.Kind == graph.KindType || n.Kind == graph.KindInterface ||
 			n.Kind == graph.KindParam && n.Meta[graph.MetaParamTypeImport] != nil) {
+			if n.Meta == nil {
+				n.Meta = map[string]any{}
+			}
 			n.Meta[graph.MetaGoPackage] = packageName
 		}
 		if n.Kind == graph.KindMethod && n.Meta != nil {
@@ -1083,10 +1098,8 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			continue
 		}
 		importPath, isImport := imports[c.receiver]
-		if isImport && (paramNamesByFunc[callerID][c.receiver] || recvNameByID[callerID] == c.receiver) {
-			// A parameter or receiver hides a name that is only assumed for the import.
-			isImport = goNameBeforeMajorVersion(importPath) != c.receiver
-		}
+		// In a body, a parameter or receiver hides an import of the same name.
+		isImport = isImport && !paramNamesByFunc[callerID][c.receiver] && recvNameByID[callerID] != c.receiver
 		if isImport {
 			target = "unresolved::extern::" + importPath + "::" + c.method
 			edge := &graph.Edge{
@@ -1182,7 +1195,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 	// already builds. When the file imports a recognised SQL
 	// driver, KindTable nodes get db::<dialect>::... IDs; otherwise
 	// they fall back to db::generic::...
-	emitGoSQLEvents(sqlEvents, inferGoSQLDialect(imports),
+	emitGoSQLEvents(sqlEvents, inferGoSQLDialect(importPaths),
 		func(line int) string { return findEnclosingFunc(funcRanges, line) },
 		filePath, result)
 
@@ -1193,7 +1206,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			callerID = filePath
 		}
 		result.Edges = append(result.Edges, &graph.Edge{
-			From: callerID, To: "unresolved::" + r.typeName,
+			From: callerID, To: r.target(imports),
 			Kind: r.kind, FilePath: filePath, Line: r.line,
 		})
 	}
@@ -1205,7 +1218,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			callerID = filePath
 		}
 		result.Edges = append(result.Edges, &graph.Edge{
-			From: callerID, To: "unresolved::" + r.typeName,
+			From: callerID, To: r.target(imports),
 			Kind: r.kind, FilePath: filePath, Line: r.line,
 		})
 	}
@@ -1340,7 +1353,48 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		captureGoFrameRoutes(result, root, work, filePath, src)
 	})
 
+	dedupeGoFieldEdges(result)
+
 	return result, nil
+}
+
+// dedupeGoFieldEdges collapses `unresolved::*.field` edges that share
+// (from, to, kind, line) so the graph and the store, which apply opposite
+// keep-first / keep-last rules to such duplicates, agree. The edge carrying
+// receiver_type wins; otherwise the first one stays.
+func dedupeGoFieldEdges(result *parser.ExtractionResult) {
+	type key struct {
+		from, to string
+		kind     graph.EdgeKind
+		line     int
+	}
+	var idx map[key]int // created on the first unresolved::*. edge
+	out := result.Edges[:0]
+	for _, ed := range result.Edges {
+		if !strings.HasPrefix(ed.To, "unresolved::*.") {
+			out = append(out, ed)
+			continue
+		}
+		if idx == nil {
+			idx = map[key]int{}
+		}
+		k := key{ed.From, ed.To, ed.Kind, ed.Line}
+		i, ok := idx[k]
+		if !ok {
+			idx[k] = len(out)
+			out = append(out, ed)
+			continue
+		}
+		if _, has := out[i].Meta["receiver_type"]; !has {
+			if _, typed := ed.Meta["receiver_type"]; typed {
+				out[i] = ed
+			}
+		}
+	}
+	for i := len(out); i < len(result.Edges); i++ {
+		result.Edges[i] = nil
+	}
+	result.Edges = out
 }
 
 // --- Per-match emit helpers -----------------------------------------
@@ -2022,7 +2076,7 @@ func (e *GoExtractor) emitTypeAlias(m parser.QueryResult, filePath, fileID strin
 // node (KindImport) with Meta carrying the import path, alias (if
 // renamed), and is_external flag. Lets agents query "what does this
 // file import from <pkg>" with one graph hop.
-func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult, imports map[string]string, fileNode *graph.Node) {
+func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult, imports map[string]string, fileNode *graph.Node) string {
 	pathCap := m.Captures["import.path"]
 	importPath := strings.Trim(pathCap.Text, `"`)
 	line := pathCap.StartLine + 1
@@ -2106,7 +2160,7 @@ func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, 
 	})
 
 	if rawAlias == "_" || rawAlias == "." {
-		return
+		return importPath
 	}
 	imports[mapAlias] = importPath
 	// Without an alias, `…/caddy/v2` is package caddy, but
@@ -2115,6 +2169,7 @@ func (e *GoExtractor) emitImport(m parser.QueryResult, filePath, fileID string, 
 	if name := goNameBeforeMajorVersion(importPath); rawAlias == "" && name != "" && imports[name] == "" {
 		imports[name] = importPath
 	}
+	return importPath
 }
 
 // goNameBeforeMajorVersion returns the package name that goimports assumes for
@@ -2468,20 +2523,17 @@ func (e *GoExtractor) recordShortVarType(m parser.QueryResult, src []byte, tenv 
 	if valueCap == nil || valueCap.Node == nil {
 		return
 	}
-	// The query pairs every name with every value. In `a, b := NewA(), NewB()`
-	// only those at the same position belong together, and in `x, err := NewFoo()`
-	// only the first name gets the constructed value.
-	paired := namedPosition(m.Captures["svar.name"].Node) == namedPosition(valueCap.Node)
-	if !paired && valueCap.Node.Parent().NamedChildCount() > 1 {
+	// The query pairs every name with every value. Only those at the same
+	// position belong together: in `a, b := NewA(), NewB()` b is not an A, and
+	// in `x, err := NewFoo()` only x gets the constructed value.
+	if namedPosition(m.Captures["svar.name"].Node) != namedPosition(valueCap.Node) {
 		return
 	}
 	if inferred := inferTypeFromGoExpr(valueCap.Node, src); inferred != "" {
 		tenv[name] = inferred
 		delete(ctorByVar, name)
-		if paired {
-			if ctor := goConstructorName(valueCap.Node, src, imports); ctor != "" {
-				ctorByVar[name] = ctor
-			}
+		if ctor := goConstructorName(valueCap.Node, src, imports); ctor != "" {
+			ctorByVar[name] = ctor
 		}
 	}
 }

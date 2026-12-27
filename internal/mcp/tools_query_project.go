@@ -60,10 +60,11 @@ func (s *Server) handleQueryProject(ctx context.Context, req mcp.CallToolRequest
 		allowed[p] = true
 	}
 
-	// Search the base graph unscoped, then confine to the target's
-	// repos. Using s.engine (not engineFor) keeps this off the session
-	// overlay and clamp — query_project is an explicit cross-project read.
-	nodes := s.engine.SearchSymbolsScoped(q, limit*5, query.QueryOptions{})
+	// Scope the search to the target's repos so the limit applies after
+	// the repo filter. Using s.engine (not engineFor) keeps this off the
+	// session overlay and clamp — query_project is an explicit
+	// cross-project read.
+	nodes := s.engine.SearchSymbolsScoped(q, limit, query.QueryOptions{RepoAllow: allowed})
 	nodes = filterNodes(nodes, allowed)
 	if len(nodes) > limit {
 		nodes = nodes[:limit]

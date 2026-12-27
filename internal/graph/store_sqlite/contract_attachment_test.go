@@ -156,7 +156,7 @@ func TestContractInputFoldAndPreviousSnapshot(t *testing.T) {
 	if err := s.AtGeneration(upper).SetContractInputStateWithWorkContext(ctx, &old, next, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.FlattenGenerationChain(ctx, []int64{bottom, upper}, folded); err != nil {
+	if _, err := s.FlattenGenerationChain(ctx, []int64{bottom, upper}, folded, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, found, err := s.AtGeneration(folded).ContractInputStateContext(ctx, "repo", "wt")
@@ -460,7 +460,7 @@ func TestContractAttachmentCumulativePositiveFoldPreservesInheritedIdentity(t *t
 	if err := s.AtGeneration(upper).PublishContractAttachmentWithInputsContext(ctx, key, before, attachmentFor(key, payload), nil, 1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.FlattenGenerationChain(ctx, []int64{lower, upper}, folded); err != nil {
+	if _, err := s.FlattenGenerationChain(ctx, []int64{lower, upper}, folded, nil); err != nil {
 		t.Fatal(err)
 	}
 	current, found, err := s.AtGeneration(folded).ContractInputStateContext(ctx, "repo", "wt")

@@ -5,7 +5,9 @@ package indexer
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
 	"sync"
@@ -90,6 +92,71 @@ func TestSharedOwnerC1IncludesLegacyFinalizationExcludesProjection(t *testing.T)
 		require.NoError(t, awaitMutationSetTicket(t, ticket).Err)
 	}
 	require.Nil(t, first.SharedOwnerProof(owner), "unit records have no physical MCP ownership")
+}
+
+func TestSharedOwnerProofDistinguishesPreexistingWork(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		preexisting, missing bool
+		state, reason        string
+	}{
+		{"idle", false, false, "frozen", ""},
+		{"pending point", true, false, "unavailable", "preexisting_work"},
+		{"missing member", false, true, "unavailable", "missing_physical_member"},
+		{"pending point and missing member", true, true, "unavailable", "missing_physical_member"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, _, w := inertMutationSetWatcher(t, "a.go", "package set\nfunc Original(){}\n")
+			t.Cleanup(func() { require.NoError(t, w.Stop()) })
+			w.config.DebounceMs = int(time.Hour / time.Millisecond)
+			paths := []string{filepath.Join(root, "a.go"), filepath.Join(root, "b.go")}
+			owner := NewPublicationPhaseRecorder(8, 2)
+			records := make(map[string]*PublicationPhaseRecord)
+			for i, path := range paths {
+				content := fmt.Sprintf("package set\nfunc F%d(){}\n", i)
+				writeTestFile(t, path, content)
+				key := fmt.Sprintf("commit-%d", i+1)
+				records[path] = owner.Begin("", key, PublicationSourceMCPEdit, time.Now())
+				if !tc.missing || i == 0 {
+					records[path].BindSharedPhysicalOwner(SharedPhysicalOwner{
+						Server: "server", PID: 1, Birth: "birth", Receipt: key,
+						Sequence: uint64(i + 1), Hash: fmt.Sprintf("%x", sha256.Sum256([]byte(content))), Path: path,
+					})
+				}
+			}
+			var prior *MutationTicket
+			if tc.preexisting {
+				// The set takes over the debounced point before its timer fires.
+				var err error
+				prior, err = w.EnqueueFileMutation(t.Context(), paths[0])
+				require.NoError(t, err)
+				require.NotNil(t, prior)
+			}
+			tickets, err := w.EnqueueFileMutations(WithFilePublicationRecords(t.Context(), records), paths)
+			require.NoError(t, err)
+			require.Len(t, tickets, len(paths))
+			for path, ticket := range tickets {
+				result := awaitMutationSetTicket(t, ticket)
+				require.NoError(t, result.Err)
+				require.True(t, result.Reindexed)
+				require.Equal(t, ticket.Generation, result.AppliedGeneration)
+				// MCP closes the record on successful delivery of the ticket.
+				records[path].Mark(PublicationTicketCompleted)
+			}
+			if prior != nil {
+				result := awaitMutationSetTicket(t, prior)
+				require.NoError(t, result.Err)
+				require.Equal(t, tickets[paths[0]].Generation, result.AppliedGeneration)
+			}
+			w.stormWork.Wait() // Proof projection follows ticket delivery.
+			for _, record := range records {
+				state, reason := record.SharedOwnerProofAvailability()
+				require.Equal(t, tc.state, state)
+				require.Equal(t, tc.reason, reason)
+				require.Equal(t, tc.state == "frozen", record.SharedOwnerProof(owner) != nil)
+			}
+		})
+	}
 }
 
 // Scalar controls are not runtime timing receipts: repeated real collector

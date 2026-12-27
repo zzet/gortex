@@ -314,7 +314,7 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("global policy salt for %s = %q, want %q", path, got, policySalt)
 			}
 		}
-		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@2"; got != want {
+		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@3"; got != want {
 			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@3"; got != want {
@@ -326,22 +326,23 @@ func TestStaleLangsDetection(t *testing.T) {
 			t.Errorf("snapshot stored before named export evidence = %v, want [javascript typescript]", got)
 		}
 		for path, want := range map[string]string{
-			"model.js":     policySalt + "|javascript@10",
-			"model.ts":     policySalt + "|typescript@19",
-			"model.tsx":    policySalt + "|typescript@19",
-			"model.mts":    policySalt + "|typescript@19",
-			"model.cts":    policySalt + "|typescript@19",
-			"App.vue":      policySalt + "|vue@5",
-			"App.svelte":   policySalt + "|svelte@4",
-			"App.astro":    policySalt + "|astro@4",
-			"model.py":     policySalt + "|python@10",
-			"model.pyi":    policySalt + "|python@10",
-			"Model.java":   policySalt + "|java@5",
+			"model.js":     policySalt + "|javascript@13",
+			"model.ts":     policySalt + "|typescript@21",
+			"model.tsx":    policySalt + "|typescript@21",
+			"model.mts":    policySalt + "|typescript@21",
+			"model.cts":    policySalt + "|typescript@21",
+			"App.vue":      policySalt + "|vue@8",
+			"App.svelte":   policySalt + "|svelte@7",
+			"App.astro":    policySalt + "|astro@7",
+			"model.py":     policySalt + "|python@14",
+			"model.pyi":    policySalt + "|python@14",
+			"Model.java":   policySalt + "|java@8",
 			"Client.kt":    policySalt + "|kotlin@4",
 			"app.dart":     policySalt + "|dart@3",
 			"Client.swift": policySalt + "|swift@4",
-			"Client.scala": policySalt + "|scala@4",
-			"index.htm":    policySalt + "|html@2",
+			"Client.scala": policySalt + "|scala@5",
+			"index.htm":    policySalt + "|html@3",
+			"_helpers.tpl": policySalt + "|helm@2",
 		} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
@@ -355,12 +356,12 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 
 		for _, path := range []string{"src/Handler.cs", "Views/Page.razor", "Views/Page.cshtml"} {
-			want := policySalt + "|csharp@29"
+			want := policySalt + "|csharp@30"
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("C# extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@5"; got != want {
+		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@7"; got != want {
 			t.Errorf("PHP extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@"+strconv.Itoa(extractorVersions["rust"]); got != want {
@@ -369,21 +370,21 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
 			t.Errorf("VB.NET extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@7"; got != want {
+		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@9"; got != want {
 			t.Errorf("C++ extractor salt for .hxx = %q, want %q", got, want)
 		}
 		for _, path := range []string{"include/widget.H", "src/widget.C"} {
-			if got, want := merkleSaltFor(path), policySalt+"|cpp@7"; got != want {
+			if got, want := merkleSaltFor(path), policySalt+"|cpp@9"; got != want {
 				t.Errorf("uppercase C++ extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("Cargo.toml"), policySalt+"|toml@3"; got != want {
+		if got, want := merkleSaltFor("Cargo.toml"), policySalt+"|toml@"+strconv.Itoa(extractorVersions["toml"]); got != want {
 			t.Errorf("TOML extractor salt = %q, want %q", got, want)
 		}
 		// A lowercase .h file's extractor is chosen from its content, so its
 		// salt carries every header language's bumped version: a C++ or
 		// Objective-C extractor bump must reach an unchanged header too.
-		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@7|objc@2"; got != want {
+		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@9|objc@3"; got != want {
 			t.Errorf("ambiguous lowercase header extractor salt = %q, want %q", got, want)
 		}
 		if got := merkleSaltFor("README.zzz"); got != "" {

@@ -270,10 +270,26 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 		resolve := batch.publicationStamps().beginPatchLap(patchResolve)
 		idx.resolveWithDeferredEvidence(batch, func() {
 			stats := resolveFiles(files)
+			batch.retainUncertainParentBindings(files, stats)
 			out.rebound = idx.reboundFactFiles(stats)
 			batch.recordResolveStats(stats)
 			if stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) {
 				out.refused = true
+			}
+			var partialNames []string
+			if batch != nil {
+				partialNames, batch.rebindPartialNames = batch.rebindPartialNames, nil
+			}
+			if stats != nil && len(stats.RebindPartialNames) > 0 {
+				partialNames = appendUniqueSorted(partialNames, stats.RebindPartialNames...)
+			}
+			if len(partialNames) > 0 && idx.resolver != nil {
+				nameStats := idx.resolver.ResolveIncomingForNames(partialNames, []string{idx.repoPrefix})
+				batch.recordResolveStats(nameStats)
+				out.rebound = appendUniqueSorted(out.rebound, idx.reboundFactFiles(nameStats)...)
+				if nameStats != nil && (nameStats.WriteRefused || len(nameStats.DroppedFiles) > 0) {
+					out.refused = true
+				}
 			}
 		})
 		resolve.end()
@@ -526,7 +542,7 @@ func (idx *Indexer) incrementalEvictWatcherPath(path string) (nodesRemoved, edge
 		var affectedWriteRefused bool
 		factFiles, affectedWriteRefused = idx.runIncrementalResolutionCatchup(files, eviction.batch, false, func(frontier []string) *resolver.ResolveStats {
 			if idx.incrementalResolveFilesHook != nil {
-				return &resolver.ResolveStats{DroppedFiles: idx.incrementalResolveFilesHook(frontier)}
+				return idx.incrementalResolveFilesHook(frontier)
 			}
 			return idx.resolver.ResolveFilesAndIncomingObserved(frontier, eviction.batch.publicationStamps().mutationResolveMutexObserver())
 		})
@@ -559,6 +575,9 @@ func (idx *Indexer) incrementalEvictWatcherPath(path string) (nodesRemoved, edge
 				idx.persistRefFactsForFiles(known)
 			}
 		}
+	}
+	if result != nil {
+		eviction.batch.includeParentRebinds(&result.DerivedInvalidation)
 	}
 	if resolutionRefused {
 		retrySaveFiles := appendUniqueSorted(files, factFiles...)
@@ -882,6 +901,15 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 		}
 	}
 	fallbackWholeRepo = fallbackWholeRepo || carriedRetryFull
+	if fallbackWholeRepo {
+		// The full resolver bypasses the scoped old-target comparison. Keep
+		// only this batch's recorded parent surfaces, including if the fence
+		// fails and the widened resolution has to be retried later.
+		batch.retainParentBindingsForInference(nil, true)
+		if result != nil {
+			batch.includeParentRebinds(&result.DerivedInvalidation)
+		}
+	}
 	if !fallbackWholeRepo {
 		if batch != nil && len(batch.bindingCallers) > 0 {
 			files = appendUniqueSorted(files, batch.bindingCallers...)
@@ -949,7 +977,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 		var steps []func()
 		steps, caught = idx.incrementalResolutionCatchupSteps(files, batch, canCertify, len(work.bodies) > 0, func(frontier []string) *resolver.ResolveStats {
 			if idx.incrementalResolveFilesHook != nil {
-				return &resolver.ResolveStats{DroppedFiles: idx.incrementalResolveFilesHook(frontier)}
+				return idx.incrementalResolveFilesHook(frontier)
 			}
 			stats := idx.resolver.ResolveFilesAndIncomingObserved(frontier, batch.publicationStamps().mutationResolveMutexObserver())
 			idx.observePointRebind(batch, stats)
@@ -1017,6 +1045,9 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 				repairedFiles = appendUniqueSorted(repairedFiles, idx.excludeFailedGraphPaths(ownRetryFiles, failedAbs)...)
 			}
 		}
+		if result != nil {
+			batch.includeParentRebinds(&result.DerivedInvalidation)
+		}
 		if result != nil && errors.Is(result.resolutionErr, resolver.ErrReindexWriteRefused) {
 			result.ResolutionWriteRefused = true
 			retrySaveFiles := appendUniqueSorted(appendUniqueSorted(files, caught.factFiles...), carriedRetryFiles...)
@@ -1039,11 +1070,13 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 			otherRefused := false
 			idx.observeIncrementalCatchup("resolve", selectedOther)
 			if idx.incrementalResolveFilesHook != nil {
-				if dropped := idx.incrementalResolveFilesHook(selectedOther); len(dropped) > 0 {
-					otherRefused = true
+				if stats := idx.incrementalResolveFilesHook(selectedOther); stats != nil {
+					batch.recordParentRebinds(stats)
+					otherRefused = stats.WriteRefused || len(stats.DroppedFiles) > 0
 				}
-			} else if stats := idx.resolver.ResolveFilesAndIncomingObservedWithTimeout(selectedOther, nil, opportunisticRetryResolveTimeout); stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0) {
-				otherRefused = true
+			} else if stats := idx.resolver.ResolveFilesAndIncomingObservedWithTimeout(selectedOther, nil, opportunisticRetryResolveTimeout); stats != nil {
+				batch.recordParentRebinds(stats)
+				otherRefused = stats.WriteRefused || len(stats.DroppedFiles) > 0
 			}
 			if otherRefused {
 				pruned := pruneDerivedFiles(retryDerivedCopy, ownRetryFiles)
@@ -1091,6 +1124,7 @@ func (idx *Indexer) startStandaloneCatchup(work *catchupWork) *catchupRun {
 					idx.runIncrementalWatcherSemantic(result.DerivedInvalidation.Files)
 				}
 			}
+			batch.includeParentRebinds(&result.DerivedInvalidation)
 			work.publishRelations()
 			idx.observeIncrementalCatchup("derived", result.DerivedInvalidation.Files)
 			result.derivedWAL = mode.runDerivedPatchLap(idx.graph, func() {
@@ -1493,6 +1527,15 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 		}
 	}
 	fallbackWholeRepo = fallbackWholeRepo || carriedRetryFull
+	if fallbackWholeRepo {
+		// The full resolver bypasses the scoped old-target comparison. Keep
+		// only this batch's recorded parent surfaces, including if the fence
+		// fails and the widened resolution has to be retried later.
+		batch.retainParentBindingsForInference(nil, true)
+		if result != nil {
+			batch.includeParentRebinds(&result.DerivedInvalidation)
+		}
+	}
 	if !fallbackWholeRepo {
 		if batch != nil && len(batch.bindingCallers) > 0 {
 			files = appendUniqueSorted(files, batch.bindingCallers...)
@@ -1587,7 +1630,7 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 			(result == nil || (result.resolutionErr == nil && len(result.FailedFiles) == 0)) && !idx.semanticRunsOnWatch()
 		steps, caught := idx.incrementalResolutionCatchupSteps(files, batch, canCertify, splitAffected, func(frontier []string) *resolver.ResolveStats {
 			if idx.incrementalResolveFilesHook != nil {
-				return &resolver.ResolveStats{DroppedFiles: idx.incrementalResolveFilesHook(frontier)}
+				return idx.incrementalResolveFilesHook(frontier)
 			}
 			stats := mi.runMasterResolveFilesForRepoObserved(repoPrefix, frontier, false, idx.resolver, batch.publicationStamps().mutationResolveMutexObserver())
 			noteBound(stats)
@@ -1767,6 +1810,9 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 				tail.repairedFiles = appendUniqueSorted(tail.repairedFiles, idx.excludeFailedGraphPaths(ownRetryFiles, failedAbs)...)
 			}
 		}
+		if result != nil {
+			batch.includeParentRebinds(&result.DerivedInvalidation)
+		}
 		if result != nil && errors.Is(result.resolutionErr, resolver.ErrReindexWriteRefused) {
 			result.ResolutionWriteRefused = true
 			if idx != nil {
@@ -1792,12 +1838,14 @@ func (mi *MultiIndexer) planIncrementalRepoResolution(
 			otherRefused := false
 			idx.observeIncrementalCatchup("resolve", selectedOther)
 			if idx.incrementalResolveFilesHook != nil {
-				if dropped := idx.incrementalResolveFilesHook(selectedOther); len(dropped) > 0 {
-					otherRefused = true
+				if stats := idx.incrementalResolveFilesHook(selectedOther); stats != nil {
+					batch.recordParentRebinds(stats)
+					otherRefused = stats.WriteRefused || len(stats.DroppedFiles) > 0
 				}
 			} else {
 				stats := mi.runMasterResolveFilesForRepoObservedWithTimeout(repoPrefix, selectedOther, false, nil, nil, opportunisticRetryResolveTimeout)
 				noteBound(stats)
+				batch.recordParentRebinds(stats)
 				otherRefused = stats != nil && (stats.WriteRefused || len(stats.DroppedFiles) > 0)
 			}
 			var otherSemanticFiles []string

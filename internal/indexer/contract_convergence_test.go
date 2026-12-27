@@ -1289,7 +1289,7 @@ func TestContractStampScanFoldLeavesEveryStampEqual(t *testing.T) {
 	seqs := f.store.ContractReceiptWriteSeqs("fixture", "linked", []string{"fixture/consts.go", "fixture/routes.go"})
 	folded, _, err := f.store.BeginPayloadGeneration(ctx, store_sqlite.PayloadGenerationRequest{OwnerKind: "dedicated_graph", GraphID: "linked-worktree", CheckoutID: "linked", LayerID: "linked-folded", GenerationKind: "commit", BaseGenerationID: 0, TreeOID: "tree-linked-folded", CreatedAt: 2})
 	require.NoError(t, err)
-	_, err = f.store.FlattenGenerationChain(ctx, []int64{generation}, folded)
+	_, err = f.store.FlattenGenerationChain(ctx, []int64{generation}, folded, nil)
 	require.NoError(t, err)
 	afterBegun, afterDone := f.store.ContractReceiptWriteSample("fixture")
 	require.Equal(t, [2]uint64{begun, done}, [2]uint64{afterBegun, afterDone}, "a fold writes no receipt through the sequenced path")

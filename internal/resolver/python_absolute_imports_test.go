@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser/languages"
 )
 
 func TestPythonModuleFileMatches(t *testing.T) {
@@ -299,4 +300,131 @@ func TestPythonFromImportModule(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = pythonFromImportModule(goImp, "a.b.f", "f")
 	assert.False(t, ok)
+}
+
+// A module with PEP 484 `@t.overload` declarations followed by the real
+// implementation resolves to the implementation with the body (issue #2970).
+func TestResolveExtern_PythonOverloadPicksImplementationBody(t *testing.T) {
+	g := graph.New()
+	ext := languages.NewPythonExtractor()
+	files := map[string]string{
+		"src/flask/cli.py": `import typing as t
+
+@t.overload
+def locate_app(module_name: str, app_name: str | None, raise_if_not_found: bool = True) -> object: ...
+
+@t.overload
+def locate_app(module_name: str, app_name: str | None, raise_if_not_found: bool = False) -> object | None: ...
+
+def locate_app(module_name: str, app_name: str | None, raise_if_not_found: bool = True) -> object | None:
+    return (module_name, app_name, raise_if_not_found)
+`,
+		"tests/test_cli.py": `from flask.cli import locate_app
+
+def test_locate():
+    return locate_app("notanapp.py", None)
+`,
+	}
+	for fp, code := range files {
+		res, err := ext.Extract(fp, []byte(code))
+		require.NoError(t, err)
+		for _, n := range res.Nodes {
+			g.AddNode(n)
+		}
+		for _, e := range res.Edges {
+			g.AddEdge(e)
+		}
+	}
+
+	r := New(g)
+	r.ResolveAll()
+
+	var callTargets []string
+	for _, e := range g.GetOutEdges("tests/test_cli.py::test_locate") {
+		if e.Kind == graph.EdgeCalls {
+			callTargets = append(callTargets, e.To)
+		}
+	}
+	require.Len(t, callTargets, 1)
+	target := g.GetNode(callTargets[0])
+	require.NotNil(t, target, "locate_app must resolve to an indexed node, got %q", callTargets[0])
+	assert.Equal(t, "src/flask/cli.py", target.FilePath)
+	assert.Equal(t, "locate_app", target.Name)
+	assert.Equal(t, 9, target.StartLine, "must bind to the real implementation body, not an @t.overload stub")
+}
+
+// An overload-only file (such as a `.pyi` stub with no implementation body)
+// must stay ambiguous rather than picking one of the overload stubs.
+func TestResolveExtern_PythonOverloadOnlyStubStaysAmbiguous(t *testing.T) {
+	t.Run("multiple overload stubs", func(t *testing.T) {
+		stub1 := &graph.Node{ID: "src/pkg/mod.pyi::parse", Kind: graph.KindFunction, Name: "parse", FilePath: "src/pkg/mod.pyi", Meta: map[string]any{"py_overload": true}}
+		stub2 := &graph.Node{ID: "src/pkg/mod.pyi::parse@L5", Kind: graph.KindFunction, Name: "parse", FilePath: "src/pkg/mod.pyi", Meta: map[string]any{"py_overload": true}}
+		e := pyCall("extern::pkg.mod.parse::parse")
+		r := seedPythonExternGraph(t, []*graph.Node{stub1, stub2}, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "dep::pkg.mod.parse::parse", e.To)
+		assert.Zero(t, stats.Resolved)
+	})
+
+	t.Run("single overload stub", func(t *testing.T) {
+		stub := &graph.Node{ID: "src/pkg/mod.pyi::parse", Kind: graph.KindFunction, Name: "parse", FilePath: "src/pkg/mod.pyi", Meta: map[string]any{"py_overload": true}}
+		e := pyCall("extern::pkg.mod.parse::parse")
+		r := seedPythonExternGraph(t, []*graph.Node{stub}, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "dep::pkg.mod.parse::parse", e.To)
+		assert.Zero(t, stats.Resolved)
+	})
+}
+
+// Multiple non-overload definitions in the same file, or definitions spread
+// across distinct files matching the same module, stay ambiguous.
+func TestResolveExtern_PythonOverloadAmbiguousCasesStayUnresolved(t *testing.T) {
+	t.Run("multiple non-overload implementations in same file", func(t *testing.T) {
+		stub := &graph.Node{ID: "src/pkg/mod.py::pick", Kind: graph.KindFunction, Name: "pick", FilePath: "src/pkg/mod.py", Meta: map[string]any{"py_overload": true}}
+		impl1 := &graph.Node{ID: "src/pkg/mod.py::pick@L5", Kind: graph.KindFunction, Name: "pick", FilePath: "src/pkg/mod.py"}
+		impl2 := &graph.Node{ID: "src/pkg/mod.py::pick@L9", Kind: graph.KindFunction, Name: "pick", FilePath: "src/pkg/mod.py"}
+		e := pyCall("extern::pkg.mod.pick::pick")
+		r := seedPythonExternGraph(t, []*graph.Node{stub, impl1, impl2}, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "dep::pkg.mod.pick::pick", e.To)
+		assert.Zero(t, stats.Resolved)
+	})
+
+	t.Run("distinct files in same repo stay ambiguous even with overload stub", func(t *testing.T) {
+		stub := &graph.Node{ID: "src/shop/pricing.py::apply_discount", Kind: graph.KindFunction, Name: "apply_discount", FilePath: "src/shop/pricing.py", Meta: map[string]any{"py_overload": true}}
+		impl := &graph.Node{ID: "src/shop/pricing.py::apply_discount@L6", Kind: graph.KindFunction, Name: "apply_discount", FilePath: "src/shop/pricing.py"}
+		copyFn := &graph.Node{ID: "build/lib/shop/pricing.py::apply_discount", Kind: graph.KindFunction, Name: "apply_discount", FilePath: "build/lib/shop/pricing.py"}
+		e := pyCall("extern::shop.pricing.apply_discount::apply_discount")
+		r := seedPythonExternGraph(t, []*graph.Node{stub, impl, copyFn}, e)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "dep::shop.pricing.apply_discount::apply_discount", e.To)
+		assert.Zero(t, stats.Resolved)
+	})
+}
+
+// When both the caller's repo and another tracked repo define an overloaded
+// function, the caller's own implementation body wins without CrossRepo.
+func TestResolveExtern_PythonOverloadPrefersCallerRepo(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "app/tests/test_cli.py::test_it", Kind: graph.KindFunction, Name: "test_it",
+		FilePath: "app/tests/test_cli.py", RepoPrefix: "app", Language: "python"})
+	g.AddNode(&graph.Node{ID: "app/src/flask/cli.py::locate_app", Kind: graph.KindFunction, Name: "locate_app",
+		FilePath: "app/src/flask/cli.py", RepoPrefix: "app", Language: "python", Meta: map[string]any{"py_overload": true}})
+	g.AddNode(&graph.Node{ID: "app/src/flask/cli.py::locate_app@L10", Kind: graph.KindFunction, Name: "locate_app",
+		FilePath: "app/src/flask/cli.py", RepoPrefix: "app", Language: "python"})
+	g.AddNode(&graph.Node{ID: "fork/src/flask/cli.py::locate_app", Kind: graph.KindFunction, Name: "locate_app",
+		FilePath: "fork/src/flask/cli.py", RepoPrefix: "fork", Language: "python"})
+	e := &graph.Edge{From: "app/tests/test_cli.py::test_it", To: "unresolved::extern::flask.cli.locate_app::locate_app",
+		Kind: graph.EdgeCalls, FilePath: "app/tests/test_cli.py", Line: 5}
+	r := New(g)
+	require.NoError(t, r.warmLookupCache([]*graph.Edge{e}))
+
+	stats := resolvePyExtern(r, e)
+	assert.Equal(t, "app/src/flask/cli.py::locate_app@L10", e.To)
+	assert.Equal(t, 1, stats.Resolved)
+	assert.False(t, e.CrossRepo)
 }

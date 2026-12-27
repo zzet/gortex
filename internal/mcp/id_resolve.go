@@ -338,6 +338,48 @@ func folderSymbolHint(id string) string {
 	return ". The top folder with the repository's name has a symbol of this name. To change that one, use its full id: " + id
 }
 
+// ownFolderSymbolID returns the full id of the symbol that id names inside the
+// caller's repository, when id starts with a folder there that is named like
+// another tracked repository. Lookup reads such an id as that other
+// repository's, so only the answer about the miss names this one. It returns ""
+// when there is no such symbol, or the session may not see it.
+func (s *Server) ownFolderSymbolID(ctx context.Context, id string) string {
+	cwd := SessionCWDFromContext(ctx)
+	if s.multiIndexer == nil || cwd == "" {
+		return ""
+	}
+	prefix := s.cwdRepoPrefix(ctx, cwd)
+	if view := requestViewPathRoot(ctx); view.root != "" {
+		prefix = view.repoPrefix
+	}
+	named := matchedRepoPrefix(s.multiIndexer, id)
+	if named == "" || prefix == "" || named == prefix {
+		return ""
+	}
+	candidate := prefix + "/" + id
+	// A repository can be tracked under a name like app/web.
+	if matchedRepoPrefix(s.multiIndexer, candidate) != prefix {
+		return ""
+	}
+	if n := s.readerFor(ctx).GetNode(candidate); n == nil || !s.nodeInSessionScope(ctx, n) {
+		return ""
+	}
+	return candidate
+}
+
+// ownFolderSymbolNote ends a plain "symbol not found" message with the full id
+// that ownFolderSymbolID finds.
+func (s *Server) ownFolderSymbolNote(ctx context.Context, id string) string {
+	if full := s.ownFolderSymbolID(ctx, id); full != "" {
+		return ". " + useFullID(full)
+	}
+	return ""
+}
+
+func useFullID(full string) string {
+	return "Your repository has this symbol. Use its full id: " + full
+}
+
 // mayExist reports whether path exists, or could and cannot be looked at.
 func mayExist(path string) bool {
 	_, err := os.Lstat(path)

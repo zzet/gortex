@@ -2083,8 +2083,9 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 		e.To = byName
 	}
 	// Shared with the master resolver: a derived tests clone is never
-	// bound independently on any path (see resolutionExempt).
-	if resolutionExempt(e) {
+	// bound independently on any path (see resolutionExempt). A Rust call whose type is
+	// away waits for it, as in the master resolver.
+	if resolutionExempt(e) || graph.RestubWaits(e) {
 		stats.Unresolved++
 		return ""
 	}
@@ -2456,6 +2457,9 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 		return
 	}
 	candidates := cr.scopedCandidates(e, funcName)
+	if rustCallOnValue(e) {
+		candidates = slices.DeleteFunc(slices.Clone(candidates), func(n *graph.Node) bool { return n.Kind == graph.KindFunction })
+	}
 	if len(candidates) == 0 {
 		stats.Unresolved++
 		return
@@ -2500,7 +2504,7 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 			stats.Unresolved++
 			return
 		}
-		if packageReachable(c) && bareGoNameMeans(e, funcName, c) {
+		if packageReachable(c) && cr.bareGoNameMeans(e, funcName, c) {
 			e.To = c.ID
 			stats.Resolved++
 			return
@@ -2516,7 +2520,7 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	//       cross-workspace requires a declared cross_workspace_deps
 	//       entry covering the workspace pair.
 	for _, c := range candidates {
-		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod || !bareGoNameMeans(e, funcName, c) {
+		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod || !cr.bareGoNameMeans(e, funcName, c) {
 			continue
 		}
 		if packageReachable != nil && !packageReachable(c) {
@@ -2539,6 +2543,36 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 	}
 
 	stats.Unresolved++
+}
+
+func (cr *CrossRepoResolver) goPackageForNode(n *graph.Node) string {
+	if pkg := nodeGoPackage(n); pkg != "" {
+		return pkg
+	}
+	if n != nil && n.FilePath != "" && n.FilePath != n.ID {
+		return nodeGoPackage(cr.cachedGetNode(n.FilePath))
+	}
+	return ""
+}
+
+func (cr *CrossRepoResolver) goPackageForEdge(e *graph.Edge) string {
+	if e == nil {
+		return ""
+	}
+	if pkg := nodeGoPackage(cr.cachedGetNode(e.From)); pkg != "" {
+		return pkg
+	}
+	if e.FilePath != "" && e.FilePath != e.From {
+		return nodeGoPackage(cr.cachedGetNode(e.FilePath))
+	}
+	return ""
+}
+
+func (cr *CrossRepoResolver) bareGoNameMeans(e *graph.Edge, name string, n *graph.Node) bool {
+	if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod || !strings.HasSuffix(e.FilePath, ".go") || !isGoIdentifier(name) {
+		return true
+	}
+	return bareGoNameMeansInPackage(e, name, n, cr.goPackageForEdge(e), cr.goPackageForNode(n), nil)
 }
 
 func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, stats *CrossRepoStats) {
@@ -2625,6 +2659,10 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 	if bareJSTS {
 		bareMod, bareSym = splitImportSpecSymbol(importPath)
 	}
+	var goImport *goForeignImport
+	if strings.HasSuffix(e.FilePath, ".go") {
+		goImport = newGoForeignImport(importPath, callerRepo, cr.goModules, cr.goModulePaths, cr.goModuleReplacements)
+	}
 	var sameRepo graph.FileNodeIdentity
 	var sameRepoFound bool
 	var sameRepoAll, crossRepoAll []graph.FileNodeIdentity
@@ -2648,6 +2686,9 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 		// `*/bindings/go` directory sorts first. Collect every match so
 		// the workspace-aware pick below can prefer the importer's own
 		// workspace instead of the first one encountered.
+		if goImport != nil && !goImport.admits(file) {
+			return
+		}
 		if dirMatchesImport(filePathDir(file.FilePath), bareMod) {
 			crossRepoAll = append(crossRepoAll, file)
 		}
@@ -2688,6 +2729,12 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 		e.To = to
 		stats.Resolved++
 		return
+	}
+	if goImport != nil {
+		// See Resolver.resolveImport: the module path decides before the name.
+		if file, ok := goImport.file(cr.dirIndex, callerWS, cr.crossWorkspaceLookup); ok {
+			crossRepoAll = []graph.FileNodeIdentity{file}
+		}
 	}
 	// Cross-repo directory match: prefer a candidate in the caller's own
 	// workspace, then any the cross-workspace policy permits. Never bail
@@ -2759,6 +2806,10 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 }
 
 func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string, stats *CrossRepoStats) {
+	if pythonBuiltinReceiverCall(e) {
+		stats.Unresolved++
+		return
+	}
 	if _, ok := rustStaticReceiverChain(e); ok {
 		stats.Unresolved++
 		return
@@ -2779,6 +2830,14 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	// unstamped, their receiver-typed evidence would be indistinguishable
 	// from the name-tier binds semantic enrichment is allowed to reclaim.
 	if receiverType != "" {
+		// If a Go call remembers a method, the guard may have refused that of another
+		// type of the name (remembersAnotherMethod). It is not one for this step then.
+		candidates := candidates
+		if len(graph.FormerTargets(e)) > 0 {
+			if allowed := cr.guardedGoPackageChecker(e); allowed != nil {
+				candidates = slices.DeleteFunc(slices.Clone(candidates), func(c *graph.Node) bool { return !allowed(c) })
+			}
+		}
 		// Same-repo + exact type.
 		for _, c := range candidates {
 			if c.Kind == graph.KindMethod &&
@@ -2876,8 +2935,9 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 		return
 	}
 	// A Python attribute call on an object never lands on a free function
-	// (see pythonObjectReceiverCall); only a module-qualified call may.
-	if pythonObjectReceiverCall(e) {
+	// (see pythonObjectReceiverCall); only a module-qualified call may. Nor does a
+	// Rust call that a save has parked and that led to a method (rustCallOnValue).
+	if pythonObjectReceiverCall(e) || rustCallOnValue(e) {
 		stats.Unresolved++
 		return
 	}
@@ -2895,6 +2955,11 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	ambiguousKindFunction := cr.ambiguousAcrossRepos(candidates, graph.KindFunction, callerWS, reachable)
 	for _, c := range candidates {
 		if ambiguousKindFunction || c.Kind != graph.KindFunction {
+			continue
+		}
+		// A standard library function the other repository calls is a node of
+		// that repository, but b.WriteString() is not its io.WriteString.
+		if graph.IsStdlibStub(c.ID) {
 			continue
 		}
 		if !reachable(c.RepoPrefix) {

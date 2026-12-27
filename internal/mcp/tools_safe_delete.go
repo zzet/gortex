@@ -112,7 +112,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		}
 	}
 	if node == nil {
-		return mcp.NewToolResultError("symbol not found: " + id), nil
+		return mcp.NewToolResultError("symbol not found: " + id + s.ownFolderSymbolNote(ctx, id)), nil
 	}
 	id = node.ID
 	if node.StartLine == 0 || node.EndLine == 0 {
@@ -154,8 +154,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		label := s.labelRelations(ctx, gaps, []string{id}, nil)
 		label.apply(result)
 		if linksPending {
-			result["complete"] = false
-			result["reference_count_note"] = "not final: the references in the index are not resolved yet" + s.warmupSnapshot().progress() + ", so more of them can appear"
+			s.noteUnresolvedReferences(result)
 		}
 		res, err := s.respondJSONOrTOON(ctx, req, result)
 		return label.decorate(res), err
@@ -426,6 +425,18 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 	if currentNode == nil || currentNode.FilePath != node.FilePath {
 		return respond(map[string]any{"status": "source_authority_changed", "symbol": id, "written": false, "hint": "the selected declaration changed while acquiring the complete source frontier; request a new plan"})
 	}
+	// A reference a re-index parked off the target or a cascade member is
+	// not an incoming edge of it until resolution binds it again. force
+	// overrides it like any other reference.
+	if !force {
+		deleting := []*graph.Node{currentNode}
+		for _, item := range pending[1:] {
+			deleting = append(deleting, item.node)
+		}
+		if parked := s.parkedReferences(deleting); len(parked) > 0 {
+			return pendingRebindRefusal(parked), nil
+		}
+	}
 	currentGaps := s.laggingMutationReceipts(ctx)
 	currentProvisional := s.provisionalSites(ctx, g, currentGaps, currentNode)
 	currentRefs := collectReferencingEdges(g, currentNode)
@@ -444,18 +455,6 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 			if len(s.provisionalSites(ctx, g, currentGaps, member.node)) > 0 {
 				return respond(map[string]any{"status": "rejected_has_references", "symbol": id, "written": false, "hint": "a cascade member gained an unpublished reference; publish it and request a new plan"})
 			}
-		}
-	}
-	// A reference a re-index parked off the target or a cascade member is
-	// not an incoming edge of it until resolution binds it again. force
-	// overrides it like any other reference.
-	if !force {
-		deleting := []*graph.Node{currentNode}
-		for _, item := range pending[1:] {
-			deleting = append(deleting, item.node)
-		}
-		if parked := s.parkedReferences(deleting); len(parked) > 0 {
-			return pendingRebindRefusal(parked), nil
 		}
 	}
 	if !quiet.unchanged() {

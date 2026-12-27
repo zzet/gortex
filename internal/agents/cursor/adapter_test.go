@@ -216,3 +216,21 @@ func TestCursorMergeIntoExistingPreservesUserKeys(t *testing.T) {
 		t.Fatalf("gortex missing after merge: %v", servers)
 	}
 }
+
+// TestCursorRejectsWrongTypedMCPServers keeps a wrongly typed mcpServers
+// value intact and stops setup instead of replacing it (#3286).
+func TestCursorRejectsWrongTypedMCPServers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode agents.Mode
+	}{
+		{"project", agents.ModeProject},
+		{"global", agents.ModeGlobal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _ := agentstest.NewEnv(t)
+			env.Mode = tc.mode
+			agentstest.AssertRejectsWrongTypedMCPServers(t, New(), env, mcpConfigPath(env), agents.ApplyOpts{})
+		})
+	}
+}

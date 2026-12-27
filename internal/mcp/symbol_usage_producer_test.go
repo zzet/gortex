@@ -251,8 +251,8 @@ func registerClean() {
 }
 
 // A file or folder often has several functions with one name: a C declaration
-// and its definition, overloads, versions for different builds, a package and
-// its external tests, or a function and a method. A caller whose link leaves
+// and its definition, overloads, versions for different builds, or a function
+// and a method. A caller whose link leaves
 // open which one is meant must stay in the default answers beside a confirmed
 // one, whichever of the functions it was linked to.
 func TestFindUsages_RepeatedNameStaysVisible(t *testing.T) {
@@ -286,22 +286,6 @@ inline bool fast() { return false; }
 int width() { return fast() ? 1 : 2; }
 `,
 		}, "fast", "lib/format.cc::width"},
-		{"Go, in a package and its external tests", languages.NewGoExtractor(), map[string]string{
-			"p/common_test.go": `package p
-
-func withLogger(f func()) { f() }
-`,
-			"p/stacktrace_ext_test.go": `package p_test
-
-func withLogger(f func()) { f() }
-`,
-			"p/clock_test.go": `package p
-
-func TestClock() {
-	withLogger(func() {})
-}
-`,
-		}, "withLogger", "p/clock_test.go::TestClock"},
 		{"Python, a function and a method in the caller's file", languages.NewPythonExtractor(), map[string]string{
 			"app/text.py": `class Text:
     def clean(self):
@@ -377,6 +361,58 @@ fn run(text: &str) -> usize { find(text) }
 				}
 			}
 		})
+	}
+}
+
+// A Go package and its external tests can each declare a function of one
+// name in one folder. The package clause tells them apart, so a call in
+// package p binds to p's function, not to the one in p_test, and is confirmed.
+// Both callers stay in the default answers.
+func TestFindUsages_GoCallBindsItsOwnPackageBesideExternalTests(t *testing.T) {
+	g := producerGraph(t, languages.NewGoExtractor(), map[string]string{
+		"p/common_test.go": `package p
+
+func withLogger(f func()) { f() }
+`,
+		"p/stacktrace_ext_test.go": `package p_test
+
+func withLogger(f func()) { f() }
+`,
+		"p/clock_test.go": `package p
+
+func TestClock() {
+	withLogger(func() {})
+}
+`,
+	})
+	const caller, want = "p/clock_test.go::TestClock", "p/common_test.go::withLogger"
+	var calls []*graph.Edge
+	for _, e := range g.GetOutEdges(caller) {
+		if n := g.GetNode(e.To); n != nil && n.Name == "withLogger" && e.Kind == graph.EdgeCalls {
+			calls = append(calls, e)
+		}
+	}
+	require.Len(t, calls, 1, "one call, one link")
+	require.Equal(t, want, calls[0].To, "the call binds to the function of its own package")
+
+	confirmed := addCallerNode(g, "other/main::main", "other/main", 3)
+	g.AddBatch(nil, []*graph.Edge{{
+		From: confirmed.ID, To: want, Kind: graph.EdgeCalls, FilePath: confirmed.FilePath, Line: 4,
+		Origin: graph.OriginASTResolved, Confidence: 0.9,
+	}})
+	srv := adaptiveServer(t, g)
+	for _, tool := range []string{"find_usages", "get_callers"} {
+		resp := decodeJSONResult(t, callTool(t, srv, tool, map[string]any{
+			"id": want, "limit": 0, "max_bytes": 0,
+		}))
+		rows := edgeRowsOf(t, resp)
+		assert.ElementsMatch(t, []string{confirmed.ID, caller}, edgeFromOrder(rows), tool)
+		for _, row := range rows {
+			assert.Nil(t, row["origin_unstamped"], "%s: %v is confirmed, not open", tool, row["from"])
+		}
+		for _, key := range []string{"heuristic_suppressed", "text_matched_suppressed"} {
+			assert.Zero(t, resp[key], "%s: %s", tool, key)
+		}
 	}
 }
 
