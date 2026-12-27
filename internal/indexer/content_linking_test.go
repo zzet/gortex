@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"iter"
 	"sort"
 	"testing"
 
@@ -110,4 +111,60 @@ func TestLinkContentToCode(t *testing.T) {
 	require.Equal(t, "pkg/order.go::ProcessOrder", motivates[0].To)
 	require.Equal(t, graph.OriginTextMatched, motivates[0].Origin)
 	require.Equal(t, "lexical", motivates[0].Meta["signal"])
+}
+
+// symbolIndexCountingGraph counts the two expensive inputs of the
+// content linker: symbol-name index builds (NodeIDNamesByKindsSeq drives
+// SymbolNameIndex) and EdgeCount reads (which size the edge budget).
+type symbolIndexCountingGraph struct {
+	*graph.Graph
+	seqCalls   int
+	edgeCounts int
+}
+
+func (g *symbolIndexCountingGraph) NodeIDNamesByKindsSeq(repoPrefix string, kinds ...graph.NodeKind) iter.Seq[graph.NodeIDName] {
+	g.seqCalls++
+	return g.Graph.NodeIDNamesByKindsSeq(repoPrefix, kinds...)
+}
+
+func (g *symbolIndexCountingGraph) EdgeCount() int {
+	g.edgeCounts++
+	return g.Graph.EdgeCount()
+}
+
+// A repository with no content chunks must not pay for the symbol-name
+// index or the edge budget at all: both are built lazily on the first
+// non-empty content body (PR #3337 review).
+func TestLinkContentToCodeSkipsNameIndexWithoutContent(t *testing.T) {
+	g := &symbolIndexCountingGraph{Graph: graph.New()}
+	g.AddBatch([]*graph.Node{
+		{ID: "pkg/order.go::ProcessOrder", Kind: graph.KindFunction, Name: "ProcessOrder", FilePath: "pkg/order.go"},
+	}, nil)
+
+	idx := New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop())
+	idx.linkContentToCode()
+
+	require.Zero(t, g.seqCalls, "no content chunks: the symbol-name index must not be built")
+	require.Zero(t, g.edgeCounts, "no content chunks: the edge budget must not be computed")
+	require.Zero(t, countEdges(g, graph.EdgeMotivates))
+}
+
+// With content present the index is built lazily exactly once and reused
+// across chunks, and the links are still minted.
+func TestLinkContentToCodeBuildsNameIndexOnceForContent(t *testing.T) {
+	g := &symbolIndexCountingGraph{Graph: graph.New()}
+	g.AddBatch([]*graph.Node{
+		{ID: "pkg/order.go::ProcessOrder", Kind: graph.KindFunction, Name: "ProcessOrder", FilePath: "pkg/order.go"},
+		{ID: "pkg/stock.go::ValidateStock", Kind: graph.KindFunction, Name: "ValidateStock", FilePath: "pkg/stock.go"},
+		{ID: "spec.txt::doc:0", Kind: graph.KindDoc, FilePath: "spec.txt",
+			Meta: map[string]any{"data_class": "content", "section_text": "ProcessOrder validates inventory."}},
+		{ID: "notes.txt::doc:0", Kind: graph.KindDoc, FilePath: "notes.txt",
+			Meta: map[string]any{"data_class": "content", "section_text": "ValidateStock checks the shelves."}},
+	}, nil)
+
+	idx := New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop())
+	idx.linkContentToCode()
+
+	require.Equal(t, 1, g.seqCalls, "the symbol-name index must be built lazily once, not per chunk")
+	require.Equal(t, 2, countEdges(g, graph.EdgeMotivates), "both content chunks must link to the symbols they name")
 }

@@ -34,31 +34,67 @@ func (idx *Indexer) linkContentToCode() {
 	idx.linkContentToCodeOn(idx.graph)
 }
 
+// lazySymbolNameIndex builds the symbol-name index on first use and caches
+// it, so a repository with no content chunks never pays for the full
+// symbol scan. The MultiIndexer global pass shares one holder across
+// repositories, building the (repo-union) index at most once per pass.
+type lazySymbolNameIndex struct {
+	built bool
+	names map[string][]string
+}
+
+func (l *lazySymbolNameIndex) get(g graph.Store) map[string][]string {
+	if !l.built {
+		l.names = artifacts.SymbolNameIndex(g, "") // union across all repos
+		l.built = true
+	}
+	return l.names
+}
+
 // linkContentToCodeOn is linkContentToCode minting into an explicit store:
 // the MultiIndexer global passes write through their caller-owned store
 // (rebind-budget / refused-derivation wrappers), so the edges must land
 // there rather than directly on idx.graph. Content bodies still resolve
 // through this indexer's content searcher.
 func (idx *Indexer) linkContentToCodeOn(g graph.Store) {
+	idx.linkContentToCodeIndexed(g, &lazySymbolNameIndex{})
+}
+
+// linkContentToCodeIndexed is linkContentToCodeOn with a caller-supplied
+// lazy name index. The index and the edge budget are built only when emit
+// first sees a non-empty content body and are reused for every subsequent
+// chunk, so a repository without content chunks costs exactly one empty
+// content scan.
+func (idx *Indexer) linkContentToCodeIndexed(g graph.Store, names *lazySymbolNameIndex) {
 	if g == nil {
 		return
 	}
-	nameIndex := artifacts.SymbolNameIndex(g, "") // union across all repos
-	if len(nameIndex) == 0 {
-		return
+	if names == nil {
+		names = &lazySymbolNameIndex{}
 	}
-	budget := contentLinkEdgeBudget(g.EdgeCount())
 
 	var edges []*graph.Edge
 	added := 0
 	truncated := false
+	var nameIndex map[string][]string
+	budget := 0
+	initialized := false
 
 	// emit scans one chunk's FULL body for symbol references and mints the
 	// EdgeMotivates edges, honouring the single edge budget. Returns false
-	// when the budget is exhausted so the caller stops the scan.
+	// when the budget is exhausted (or no symbols exist) so the caller
+	// stops the scan.
 	emit := func(chunkID, filePath, text string) bool {
 		if text == "" {
 			return true
+		}
+		if !initialized {
+			nameIndex = names.get(g)
+			if len(nameIndex) == 0 {
+				return false
+			}
+			budget = contentLinkEdgeBudget(g.EdgeCount())
+			initialized = true
 		}
 		signal := mineDocSignal(text)
 		for _, sym := range artifacts.ScanSymbolRefs([]byte(text), nameIndex) {

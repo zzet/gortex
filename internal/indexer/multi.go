@@ -3421,11 +3421,14 @@ func (mi *MultiIndexer) runGlobalGraphPassesOn(
 	reporter.Report("content-code linking (global)", 0, 0)
 	passStart("content_code_linking")
 	contentStart := time.Now()
+	// One lazy name-index holder shared across repositories: the index is
+	// built at most once, and only if some repository actually has content.
+	sharedNames := &lazySymbolNameIndex{}
 	for _, idx := range cloneIdx {
 		if !fullCoverage && !inCloneScope(idx.repoPrefix) {
 			continue
 		}
-		idx.linkContentToCodeOn(g)
+		idx.linkContentToCodeIndexed(g, sharedNames)
 	}
 	mi.logger.Info("global pass: content->code linking",
 		zap.Bool("scoped", scope != nil),
