@@ -319,27 +319,8 @@ func (p *Provider) lineDirectiveDirs(loadDir, digest string, handleAbs map[strin
 
 func (p *Provider) scanLineDirectives(loadDir string) map[string]map[string]struct{} {
 	found := map[string]map[string]struct{}{}
-	_ = filepath.WalkDir(loadDir, func(abs string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if d != nil && d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if abs == loadDir {
-			return nil
-		}
-		name := d.Name()
-		if d.IsDir() {
-			if goToolIgnoredSegment(name) || fileExists(filepath.Join(abs, "go.mod")) {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(name, ".go") || goToolIgnoredSegment(name) {
-			return nil
-		}
-		if !p.includeTest && strings.HasSuffix(name, "_test.go") {
+	walkModuleGoFiles(loadDir, func(abs string, d fs.DirEntry) error {
+		if !p.includeTest && strings.HasSuffix(d.Name(), "_test.go") {
 			return nil
 		}
 		data, readErr := os.ReadFile(abs)

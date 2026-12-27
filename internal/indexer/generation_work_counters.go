@@ -137,8 +137,10 @@ type CompilerContextCounters struct {
 	// adjustment code, empty when none applied.
 	Scope       string
 	ScopeReason string
-	// LoadMs is the type-checking loads' wall time and IndexMs the dependency
-	// metadata index's; IndexCached reports that the index needed no `go list`.
+	// LoadMs is the type-checking loads' wall time and IndexMs that of a
+	// handle-rooted load's dependency metadata index (zero for a whole-module
+	// load, which needs none); IndexCached reports that the index needed no
+	// `go list`.
 	LoadMs      int64
 	IndexMs     int64
 	IndexCached bool

@@ -65,8 +65,9 @@ type CompilerLoadStats struct {
 	ScopeReason string `json:"scope_reason,omitempty"`
 	// LoadMs is the wall time of the type-checking loads.
 	LoadMs int64 `json:"load_ms"`
-	// IndexMs is the wall time spent obtaining the dependency metadata index,
-	// and IndexCached reports that no `go list` ran for it.
+	// IndexMs is the wall time a handle-rooted load spent obtaining its
+	// dependency metadata index, and IndexCached reports that no `go list` ran
+	// for it. A whole-module load needs no index and leaves both zero.
 	IndexMs     int64 `json:"index_ms"`
 	IndexCached bool  `json:"index_cached,omitempty"`
 	// Cache is the per-checkout closure and type-check state's work for this

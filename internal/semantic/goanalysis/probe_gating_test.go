@@ -32,9 +32,7 @@ func TestEnrichProbeGatedToNonRootManifests(t *testing.T) {
 	}
 
 	// Mode shapes: the probe is NeedName|NeedFiles (neither NeedTypes nor
-	// NeedDeps); the dependency metadata index carries NeedDeps without
-	// NeedTypes; the main export-data load carries NeedTypes without
-	// NeedDeps.
+	// NeedDeps); the main export-data load carries NeedTypes without NeedDeps.
 	isProbe := func(m packages.LoadMode) bool {
 		return m&packages.NeedTypes == 0 && m&packages.NeedDeps == 0
 	}
@@ -47,15 +45,8 @@ func TestEnrichProbeGatedToNonRootManifests(t *testing.T) {
 		modes = nil
 		_, err := provider.EnrichRepo(store, "", root)
 		require.NoError(t, err)
-		typed := 0
-		for _, m := range modes {
-			require.False(t, isProbe(m),
-				"no probe load may run for a root-manifest repo")
-			if m&packages.NeedTypes != 0 {
-				typed++
-			}
-		}
-		require.Equal(t, 1, typed, "exactly one typed main load must run")
+		require.Len(t, modes, 1, "one load must serve the whole pass: no probe and no dependency walk")
+		require.NotZero(t, modes[0]&packages.NeedTypes, "the one load is the typed main load")
 	})
 
 	t.Run("subdir manifest probes and fails closed", func(t *testing.T) {

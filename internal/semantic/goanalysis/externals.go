@@ -115,11 +115,11 @@ type externalsAttribution struct {
 // newExternalsAttribution prepares externalsAttribution from the loaded
 // roots. Walking pkg.Imports collects every dep — stdlib and module-cache
 // alike — so resolveSymbol can find the owning *packages.Package for an
-// arbitrary types.Object. depIndex (may be nil) seeds the map with the
-// metadata-only closure (loadDepModuleIndex): under the export-data load the
-// roots' Imports maps hold ID-only stubs with an empty PkgPath, so the walk
-// alone would leave every dependency unclassifiable. Roots overlay the index
-// entries — they carry the fuller (typed) package for their own path.
+// arbitrary types.Object. The export-data load links the whole import closure
+// as the source load does, so for either the walk alone is complete. depIndex
+// (nil for them) is the index of a handle-rooted load (scopedDepIndex), whose
+// roots may come from the checkout's retained state: those link only the
+// imports that state could answer.
 // repoRoot is the indexed repository's directory ("" in projection tests):
 // a module replaced by a directory below it is the repository's own
 // (inRepoModule).
@@ -141,8 +141,8 @@ func newExternalsAttribution(g graph.Store, roots []*packages.Package, provider,
 	for _, r := range roots {
 		visit(r)
 	}
-	// Walked packages win (roots carry types; a NeedDeps closure carries the
-	// full dep set); the metadata index only fills paths the walk never saw.
+	// Walked packages win (they come from the load being projected); the index
+	// only fills paths the walk never saw.
 	for path, pkg := range depIndex {
 		if _, seen := pkgByPath[path]; !seen {
 			pkgByPath[path] = pkg
