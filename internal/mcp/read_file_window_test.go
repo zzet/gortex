@@ -246,7 +246,7 @@ func TestReadFileWindow_MultilineSecretRedactionBoundsAndPerWindowBinary(t *test
 		assert.True(t, hasOmissionKind(m, "secrets_withheld"))
 	})
 
-	t.Run("size_bound_falls_back_to_per_window_redaction", func(t *testing.T) {
+	t.Run("size_bound_refuses_partial_reads_with_multiline_secrets", func(t *testing.T) {
 		srv, dir := setupTestServer(t)
 		origLimit := maxReadFileWholeFileRedactionBytes
 		maxReadFileWholeFileRedactionBytes = 512
@@ -263,18 +263,16 @@ func TestReadFileWindow_MultilineSecretRedactionBoundsAndPerWindowBinary(t *test
 		require.Greater(t, yamlBuf.Len(), 1024)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "large_secret.yaml"), []byte(yamlBuf.String()), 0o644))
 
-		// Above the whole-file cap: skips whole-file scan (so `kind: Secret`
-		// context on line 2 is not scanned), while per-window redaction still
-		// redacts credential-named keys inside the requested window.
+		// Above the whole-file cap, the `kind: Secret` header above the window
+		// can't be taken into account, so the read is refused.
 		rCapped := callTool(t, srv, "read_file", map[string]any{
 			"path":   "large_secret.yaml",
 			"offset": 35,
 			"limit":  5,
 		})
-		mCapped := extractTextResult(t, rCapped)
-		cappedBody, _ := mCapped["content"].(string)
-		assert.NotContains(t, cappedBody, apiSecret, "per-window fallback must still redact credential-named keys in window")
-		assert.Contains(t, cappedBody, dataVal, "whole-file scan must be skipped above maxReadFileWholeFileRedactionBytes")
+		require.True(t, rCapped.IsError)
+		assert.NotContains(t, fmt.Sprint(rCapped.Content), dataVal)
+		assert.NotContains(t, fmt.Sprint(rCapped.Content), apiSecret)
 
 		// Raising the cap back above file size re-enables whole-file context redaction.
 		maxReadFileWholeFileRedactionBytes = int64(yamlBuf.Len() + 64)
@@ -1992,6 +1990,51 @@ func TestReadFileDotenvAmbiguousQuotesEveryWindow(t *testing.T) {
 					require.NotContains(t, fmt.Sprint(result.Content), marker, "offset %d limit %d", offset, limit)
 				}
 			}
+		})
+	}
+}
+
+// A partial read must withhold what a read of the whole file withholds, however
+// the file is cut: by a window, a line budget, elided bodies, or all of them.
+func TestReadFilePartialReadsWithholdMultilineSecrets(t *testing.T) {
+	const key = "inertFixtureKeyLineinertFixtureKeyLineinert"
+	pem := "-----BEGIN RSA PRIVATE KEY-----\n" + key + "01\n" + key + "02\n" + key + "03\n-----END RSA PRIVATE KEY-----\n"
+	for _, tc := range []struct{ path, body string }{
+		{"block.yaml", "service:\n  db_password: |\n    inertFixture-01\n    inertFixture-02\n    inertFixture-03\n  port: 8080\n"},
+		{"next.yaml", "service:\n  api_token:\n    inertFixture-01\n  port: 8080\n"},
+		{"list.yaml", "api_keys:\n  - inertFixture-01\n  - inertFixture-02\nname: demo\nport: 8080\n"},
+		{"manifest.yaml", "apiVersion: v1\nkind: Secret\nmetadata:\n  name: demo\ndata:\n  entry: inertFixture-01\nstringData:\n  other: inertFixture-02\nport: 8080\n"},
+		{"appsettings.json", "{\n  \"Issuer\": {\n    \"client_secret\":\n      \"inertFixture-01\"\n  },\n  \"port\": 8080\n}\n"},
+		{"terraform.tfstate", "{\n  \"outputs\": {\n    \"db_password\": {\n      \"value\":\n        \"inertFixture-01\"\n    }\n  },\n  \"port\": 8080\n}\n"},
+		{".netrc", "machine a.example.com\n  login demo\n  password\n  inertFixture-01\nmachine b.example.com\n  port 8080\n"},
+		{"demo.ppk", "PuTTY-User-Key-File-2: ssh-rsa\nEncryption: none\nComment: port 8080\nPublic-Lines: 1\nAAAA\nPrivate-Lines: 2\n" + key + "01\n" + key + "02\nPrivate-MAC: 00\n"},
+		{"id_ed25519", strings.Repeat(key+"0123456789012345678901\n", 5)},
+		{"demo.pem", "# port 8080\n" + pem},
+		{"notes.md", "# Notes\n\n" + pem + "\nport 8080\n"},
+		{"fixture.go", "package fixture\n\nfunc fixtureKey() string {\n\treturn `" + pem + "`\n}\n\nfunc port() int {\n\treturn 8080\n}\n"},
+		{"demo.toml", "api_token = '''\ninertFixture-01\ninertFixture-02\n'''\nport = 8080\n"},
+		{".env", "API_TOKEN=\"\ninertFixture-01\ninertFixture-02\n\"\nPORT=8080\n"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			srv, dir := setupTestServer(t)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, tc.path), []byte(tc.body), 0o600))
+			portSeen := !strings.Contains(tc.body, "8080")
+			lines := strings.Count(tc.body, "\n")
+			for offset := 0; offset <= lines; offset++ {
+				for _, limit := range []int{0, 1, 3, lines} {
+					for _, maxLines := range []int{0, 1, 2, 5} {
+						for _, elideBodies := range []bool{false, true} {
+							args := map[string]any{"path": tc.path, "offset": offset, "limit": limit, "max_lines": maxLines, "compress_bodies": elideBodies}
+							result := callTool(t, srv, "read_file", args)
+							require.False(t, result.IsError, "%v: %v", args, result.Content)
+							served := fmt.Sprint(result.Content)
+							require.NotContains(t, served, "inertFixture", "%v", args)
+							portSeen = portSeen || strings.Contains(served, "8080")
+						}
+					}
+				}
+			}
+			require.True(t, portSeen, "the harmless rest of the file must stay readable")
 		})
 	}
 }
