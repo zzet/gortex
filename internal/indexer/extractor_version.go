@@ -110,6 +110,7 @@ var extractorVersions = map[string]int{
 	// 2: a comparison such as `g[x] == 2` is no function definition (was:
 	// unversioned, the implicit baseline 1).
 	"mathematica": 2,
+	"godot_resource": 2, // a section header that holds an array, as in groups=["a"], is read as a header, so its node is kept (was: unversioned, the implicit baseline 1)
 }
 
 // extractorRestateVersions marks the bumps whose restage must re-derive every
@@ -255,6 +256,8 @@ var extractorSaltExtLang = map[string]string{
 	".proto":      "protobuf",
 	".graphql":    "graphql",
 	".gql":        "graphql",
+	".tscn":       "godot_resource",
+	".tres":       "godot_resource",
 	".xsjs":       "javascript",
 	".xsjslib":    "javascript",
 }
