@@ -46,6 +46,7 @@ func newFixture(t *testing.T) *fixture {
 	f.pkg("internal/graph", "func Value() int { return 42 }", "TestGraphAudit")
 	f.pkg("internal/daemon", "func Value() int { return 42 }", "TestLogAudit")
 	f.pkg("internal/graph/store_sqlite", "func Value()int{return 42}", "TestStore")
+	f.pkg("internal/semantic/tstypes", "func Value()int{return 42}", "TestTSTypes")
 	f.git("init", "-q", "-b", "main")
 	f.base = f.commit()
 	return f

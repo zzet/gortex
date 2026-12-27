@@ -200,8 +200,8 @@ func TestPolicyFullLayoutAndInvalidShards(t *testing.T) {
 		t.Fatal(err)
 	}
 	full := p.FullMatrix().Include
-	// Linux and Windows run nine test jobs each, macOS seven.
-	if len(full) != 25 {
+	// Linux and Windows run ten test jobs each, macOS seven.
+	if len(full) != 27 {
 		t.Fatal(full)
 	}
 	if err := CheckLayout(full, p); err != nil {
@@ -217,7 +217,10 @@ func TestPolicyFullLayoutAndInvalidShards(t *testing.T) {
 		"duplicate shard": func(rows []MatrixRow) []MatrixRow { return append(rows, rows[0]) },
 		"mixed counts":    func(rows []MatrixRow) []MatrixRow { rows[1].Partition = "indexer:2/5"; return rows },
 		"missing group":   func(rows []MatrixRow) []MatrixRow { return append(rows[:6], rows[7:]...) },
-		"group twice":     func(rows []MatrixRow) []MatrixRow { rows[4].Partition = "mcp+store+mcp"; return rows },
+		"group that belongs to rest": func(rows []MatrixRow) []MatrixRow {
+			return append(rows, MatrixRow{"macos-latest", "tstypes"})
+		},
+		"group twice": func(rows []MatrixRow) []MatrixRow { rows[4].Partition = "mcp+store+mcp"; return rows },
 	} {
 		t.Run(name, func(t *testing.T) {
 			rows := append([]MatrixRow{}, full...)
@@ -225,6 +228,35 @@ func TestPolicyFullLayoutAndInvalidShards(t *testing.T) {
 				t.Fatal("invalid layout accepted")
 			}
 		})
+	}
+}
+
+// A group without a job on a runner stays in that runner's rest job, in the
+// plan and in the job itself, so its tests run exactly once on every target.
+func TestPolicyGroupWithoutAJobRunsInRest(t *testing.T) {
+	p, err := LoadPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const module = "example.org/gortex"
+	tstypes := module + p.Groups["tstypes"]
+	for runner, want := range map[string]string{"ubuntu-24.04": "tstypes", "windows-latest": "tstypes", "macos-latest": "rest"} {
+		rows := p.SelectedMatrix(module, map[string][]string{runner: {tstypes}}).Include
+		if !slices.Equal(rows, []MatrixRow{{runner, want}}) {
+			t.Errorf("%s: a tstypes change selects %v, want only %s", runner, rows, want)
+		}
+		large := map[string]string{}
+		for group, suffix := range p.groupsFor(runner) {
+			large[group] = module + suffix
+		}
+		rest := (restFilter{module: module}).restPackages([]string{tstypes}, large, nil, true)
+		if (len(rest) == 1) != (want == "rest") {
+			t.Errorf("%s: rest job runs %v", runner, rest)
+		}
+	}
+	// A run without a target, such as a local one, has no job for it either.
+	if own := p.groupsFor(""); own["tstypes"] != "" || len(own) != 3 {
+		t.Errorf("groups without a target: %v", own)
 	}
 }
 
