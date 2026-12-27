@@ -415,9 +415,18 @@ window, the state is sampled after the window closes (not when the signal
 arrived), and each slot is reconciled against the identity of what it is routed
 to. Because a commit layer's identity is the tree it targets over the base it
 sits on, switching branch A → B → A re-routes A's existing generation instead of
-re-indexing A's tree. Every route flip is a compare-and-set on the route's
-epoch, so a coordinator that loses the race supersedes what it built and
-reschedules. `gortex repos set-primary` moves the primary; every automatic
+re-indexing A's tree. A commit on a long branch is built over the layer of an
+earlier commit of that branch, this checkout's or another's, when that layer
+leaves less than half of the changed files to index and the branch is at least
+16 files from the primary. Such a layer always stands directly on the primary's
+corpus, so a view never gets more than one commit layer deeper. A layer that is
+incomplete, or built under another configuration, is not used. When that rules
+out a layer that was close enough, the daemon log and `recent_attempts` in the
+JSON status say so, except for another checkout's layer from a different
+configuration, which is passed over without a record. Every route flip is a
+compare-and-set on the route's epoch, so a coordinator that loses the race
+supersedes what it built and reschedules.
+`gortex repos set-primary` moves the primary; every automatic
 checkout then rebuilds its layers over the new base, and one that cannot finish
 in time keeps its old route — a stale view of a real state rather than a
 failure.
