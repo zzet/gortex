@@ -33,20 +33,57 @@ type rustModuleCalls struct {
 	children  map[rustAliasKey]rustCallChild
 	libraries rustLibraryNames
 	providers rustCargoProviders
-	uses      map[string]map[rustModuleUseKey]rustModuleUse // by source file
+	uses      map[string]rustModuleFileUses
 }
 
 func (idx *rustScopeIndex) uniqueFreeFunc(caller *graph.Node, segments []string) string {
 	scope, _ := caller.Meta["scope_mod"].(string)
 	from := rustCallModule{file: caller.FilePath, scope: scope}
-	// Function-local imports shadow the module only at the call's head.
-	if use, ok := idx.moduleCalls.fileUses(from.file)[rustModuleUseKey{scope: caller.Name, start: caller.StartLine, name: segments[0]}]; ok {
-		if use.ambiguous {
-			return ""
+	if !rustCrateKeyword(segments[0]) {
+		head := segments[0]
+		uses := idx.moduleCalls.fileUses(from.file)
+		local := rustModuleUseKey{scope: caller.Name, start: caller.StartLine, name: head}
+		if use, ok := uses.named[local]; ok {
+			if use.ambiguous {
+				return ""
+			}
+			segments = append(strings.Split(use.source, "::"), segments[1:]...)
+		} else if len(uses.prefixes) != 0 {
+			local.name = ""
+			if qualified, found := idx.importedRustModule(caller.RepoPrefix, from, segments, uses.prefixes[local]); found {
+				segments = qualified
+			} else if _, named := idx.moduleCalls.use(from, head); !named && idx.moduleCalls.child(caller.RepoPrefix, from, head).decl == nil {
+				segments, _ = idx.importedRustModule(caller.RepoPrefix, from, segments, uses.prefixes[rustModuleUseKey{scope: scope}])
+			}
+			if segments == nil {
+				return ""
+			}
 		}
-		segments = append(strings.Split(use.source, "::"), segments[1:]...)
 	}
 	return idx.followRustFunction(caller.RepoPrefix, from, segments, 0)
+}
+
+// A glob can put the first module in scope. Compare module identities, not
+// the functions they contain: a competing module need not define the leaf.
+// A nil path with found=true is a conflict, not an invitation to try a crate.
+func (idx *rustScopeIndex) importedRustModule(repo string, from rustCallModule, segments []string, prefixes [][]string) ([]string, bool) {
+	var chosen rustCallModule
+	var path []string
+	for _, prefix := range prefixes {
+		probe := append(prefix, segments[0])
+		module, _ := idx.followRustModules(repo, from, probe, segments[len(segments)-1], 1)
+		if module.file == "" {
+			continue
+		}
+		if chosen.file != "" && module != chosen {
+			return nil, true
+		}
+		chosen, path = module, probe
+	}
+	if chosen.file == "" {
+		return segments, false
+	}
+	return append(path, segments[1:]...), true
 }
 
 // Follow the prefix in its own namespace. A function re-export starts a new
@@ -108,6 +145,9 @@ func (idx *rustScopeIndex) followRustModules(repo string, from rustCallModule, p
 			for at.file != "" && !at.root() {
 				at = idx.moduleCalls.parent(repo, at)
 			}
+			if at.file == "" && depth == 0 {
+				return idx.partialRustModule(repo, from.file, parts[1:], leaf), false
+			}
 		case "self":
 			if i != 0 {
 				return rustCallModule{}, false
@@ -146,6 +186,38 @@ func (idx *rustScopeIndex) followRustModules(repo string, from rustCallModule, p
 	return at, external
 }
 
+// A partial index can have src/text.rs and src/caller.rs but no crate root.
+// Without the root's declarations require both an exact crate-relative path
+// and an unambiguous in-crate function. Never bypass an indexed module tree.
+func (idx *rustScopeIndex) partialRustModule(repo, caller string, parts []string, leaf string) rustCallModule {
+	dir := rustCrateRootDir(caller)
+	if len(parts) == 0 || path.Base(dir) != "src" || rustNamedTypeInBinary(rustCrateOf(caller), caller) {
+		return rustCallModule{}
+	}
+	var match *graph.Node
+	for _, n := range idx.freeFuncsByName[rustNameKey{repo: repo, name: leaf}] {
+		if rustCrateRootDir(n.FilePath) != dir || rustNamedTypeInBinary(rustCrateOf(n.FilePath), n.FilePath) {
+			continue
+		}
+		if match != nil {
+			return rustCallModule{}
+		}
+		match = n
+	}
+	if match == nil || match.Meta["rust_root_function"] != true {
+		return rustCallModule{}
+	}
+	_, module := rustTraitCrateAndModule(match.FilePath)
+	if module != strings.Join(parts, "::") {
+		return rustCallModule{}
+	}
+	roots := idx.moduleCalls.g.GetNodesByIDs([]string{path.Join(dir, "lib.rs"), path.Join(dir, "main.rs")})
+	if len(roots) != 0 {
+		return rustCallModule{}
+	}
+	return rustCallModule{file: match.FilePath}
+}
+
 // Incremental indexes are seeded by the spelling at the call site. A renamed
 // re-export can lead to a different name. Fetch only its declaring file when
 // that name isn't in the seed, and retain every declaration for ambiguity.
@@ -175,18 +247,23 @@ type rustModuleUse struct {
 	ambiguous          bool
 }
 
+type rustModuleFileUses struct {
+	named    map[rustModuleUseKey]rustModuleUse
+	prefixes map[rustModuleUseKey][][]string // grouped by enclosing module or function
+}
+
 func (c *rustModuleCalls) use(at rustCallModule, name string) (rustModuleUse, bool) {
-	u, ok := c.fileUses(at.file)[rustModuleUseKey{scope: at.scope, name: name}]
+	u, ok := c.fileUses(at.file).named[rustModuleUseKey{scope: at.scope, name: name}]
 	return u, ok
 }
 
 // The caller's scoped seed need not include imports in intermediate modules.
 // Read them once per visited file, preserving visibility at each re-export.
-func (c *rustModuleCalls) fileUses(file string) map[rustModuleUseKey]rustModuleUse {
+func (c *rustModuleCalls) fileUses(file string) rustModuleFileUses {
 	if uses, ok := c.uses[file]; ok {
 		return uses
 	}
-	var uses map[rustModuleUseKey]rustModuleUse
+	var uses rustModuleFileUses
 	for _, edge := range c.g.GetOutEdges(file) {
 		if edge.Kind != graph.EdgeImports {
 			continue
@@ -212,24 +289,31 @@ func (c *rustModuleCalls) fileUses(file string) map[rustModuleUseKey]rustModuleU
 		absolute := strings.HasPrefix(raw, "::") || rustAbsoluteUseGroupItem.MatchString(raw)
 		for _, binding := range expandRustUseTree("", normalizeRustUsePath(raw)) {
 			if binding.local == "*" {
+				binding.source = strings.TrimSuffix(binding.source, "::*")
+				if !absolute {
+					if uses.prefixes == nil {
+						uses.prefixes = make(map[rustModuleUseKey][][]string)
+					}
+					key.name = ""
+					uses.prefixes[key] = append(uses.prefixes[key], strings.Split(binding.source, "::"))
+				}
 				if edge.Meta["reexport"] != true {
 					continue
 				}
-				binding.source = strings.TrimSuffix(binding.source, "::*")
 			}
 			key.name = binding.local
 			use := rustModuleUse{source: binding.source, visibility: rustModuleVisibility(edge.Meta), ambiguous: absolute}
-			if prior, ok := uses[key]; ok && prior != use {
+			if prior, ok := uses.named[key]; ok && prior != use {
 				use.ambiguous = true
 			}
-			if uses == nil {
-				uses = make(map[rustModuleUseKey]rustModuleUse)
+			if uses.named == nil {
+				uses.named = make(map[rustModuleUseKey]rustModuleUse)
 			}
-			uses[key] = use
+			uses.named[key] = use
 		}
 	}
 	if c.uses == nil {
-		c.uses = make(map[string]map[rustModuleUseKey]rustModuleUse)
+		c.uses = make(map[string]rustModuleFileUses)
 	}
 	c.uses[file] = uses
 	return uses

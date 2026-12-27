@@ -212,6 +212,62 @@ func TestRustQualifiedFreeFunctionPathAttribute(t *testing.T) {
 	require.Equal(t, []string{"src/backend.rs::prepare"}, callTargetsFromRust(g, "src/lib.rs::setup"))
 }
 
+func TestRustQualifiedFreeFunctionModulePrefix(t *testing.T) {
+	const lib = "src/lib.rs"
+	g := buildRustGraph(t, map[string]string{
+		lib: `mod util;
+mod api { pub use crate::util::run as execute; }
+mod hidden { pub mod util {} }
+mod client {
+    use super::{*, util::{self as tools}};
+    use std::io::*;
+    fn original() { util::run(); }
+    fn renamed() { tools::run(); }
+    fn facade() { api::execute(); }
+}
+mod ambiguous {
+    use {super::*, crate::hidden::*};
+    fn conflict() { util::run(); }
+}
+mod shadow {
+    use super::*;
+    use std::io as util;
+    fn external() { util::run(); }
+}
+mod own {
+    use super::*;
+    mod util {}
+    fn local() { util::run(); }
+}`,
+		"src/util.rs":  `pub fn run() {}`,
+		"src/other.rs": `pub fn run() {}`,
+	})
+	ResolveRustScopeCalls(g)
+	for _, name := range []string{"original", "renamed", "facade"} {
+		require.Equal(t, []string{"src/util.rs::run"}, callTargetsFromRust(g, lib+"::"+name), name)
+	}
+	for _, name := range []string{"conflict", "external", "local"} {
+		require.Equal(t, []string{"unresolved::run"}, callTargetsFromRust(g, lib+"::"+name), name)
+	}
+}
+
+func TestRustQualifiedFreeFunctionPartialCrate(t *testing.T) {
+	const caller = "app/src/call.rs"
+	files := map[string]string{
+		caller:              "fn direct() { crate::text::parse(); }\nfn wrong() { crate::other::parse(); }",
+		"app/src/text.rs":   `pub fn parse() {}`,
+		"other/src/text.rs": `pub fn parse() {}`,
+	}
+	g := buildRustGraph(t, files)
+	ResolveRustScopeCalls(g)
+	require.Equal(t, []string{"app/src/text.rs::parse"}, callTargetsFromRust(g, caller+"::direct"))
+	require.Equal(t, []string{"unresolved::parse"}, callTargetsFromRust(g, caller+"::wrong"))
+	files["app/src/lib.rs"] = `mod call;`
+	g = buildRustGraph(t, files)
+	ResolveRustScopeCalls(g)
+	require.Equal(t, []string{"unresolved::parse"}, callTargetsFromRust(g, caller+"::direct"))
+}
+
 func TestRustQualifiedFreeFunctionTestImports(t *testing.T) {
 	g := buildRustGraph(t, map[string]string{
 		"src/lib.rs": `mod util;
