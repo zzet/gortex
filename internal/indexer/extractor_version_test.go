@@ -443,6 +443,20 @@ func TestExtractorVersionStaleLangsWhenSwitchingFromNewerExtractor(t *testing.T)
 	}
 }
 
+// TestPowerShellExtractorVersionReachesUnchangedFiles pins that scripts, modules
+// and manifests carry the version, so an existing index reads them again once.
+func TestPowerShellExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"build.ps1", "src/Tools.psm1", "src/Tools.psd1"} {
+		if got := merkleSaltFor(path); !strings.Contains(got, "|powershell@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "powershell"))
+	if !reflect.DeepEqual(got, []string{"powershell"}) {
+		t.Fatalf("an index without a PowerShell version must restage PowerShell only: got %v", got)
+	}
+}
+
 func TestSolidityExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	if got := ExtractorLangForFile("src/Vault.sol"); got != "solidity" {
 		t.Fatalf("language of a .sol file: got %q", got)
