@@ -55,6 +55,8 @@ var extractorVersions = map[string]int{
 	"haskell":    2,  // two instances of one class in a file each keep their own node (was: unversioned, the implicit baseline 1)
 	"imba":       1,  // initial Tree-sitter extractor
 	"ruby":       3,  // HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order)
+	"tcl":        2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"tact":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"swift":      4,  // dotted generic calls with value arguments emit call edges (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls)
 	"java":       8,  // records have a type node, component fields and compact constructors, and their members and implements clause belong to them (was: contract shapes: a JAX-RS parameter bound to the path, query, headers or context is not the request body (was: constructors, fields and methods of enums and records belong to their own type rather than an outer class (was: methods of a top-level record carry their record as the receiver (was: a type name with a leading underscore (`@_Internal`) passes the case test; parameter scope evidence and class ownership of extends/implements references; HTTP client consumers record host/external metadata and skip unresolved dynamic root calls))))
 	"kotlin":     5,  // a function type (`(Int) -> Unit`) is no type name, so it emits no type link (was: receivers that name a parameter or a constructor property carry its declared type, and bare calls in an extension function carry the extended type (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls; a class's or object's bare supertypes and `by` delegations emit declared implements edges))
@@ -153,6 +155,10 @@ var extractorSaltExtLang = map[string]string{
 	".tpl":    "helm",
 	".java":   "java",
 	".rb":     "ruby",
+	".tcl":    "tcl",
+	".tk":     "tcl",
+	".itcl":   "tcl",
+	".tact":   "tact",
 	".thrift": "thrift",
 	".rs":     "rust",
 	".c":      "c",
