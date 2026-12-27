@@ -23,78 +23,113 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 )
 
+// introducedNameMethod is a method node of the unit tests: its receiver is read
+// from the ID.
+func introducedNameMethod(id, file, name, language string) *graph.Node {
+	receiver := strings.TrimSuffix(id[strings.Index(id, "::")+2:], "."+name)
+	return &graph.Node{ID: id, Kind: graph.KindMethod, Name: name, FilePath: file, Language: language, RepoPrefix: graph.RepoPrefixOfID(id), Meta: map[string]any{"receiver": receiver}}
+}
+
+// introducedNameCallEdge is `x.name()` in from's file, bound to to. The parser
+// records such a call as `*.name` before it is bound.
+func introducedNameCallEdge(g *graph.Graph, from, name, to string) *graph.Edge {
+	file := from[:strings.Index(from, "::")]
+	if g.GetNode(from) == nil {
+		g.AddNode(&graph.Node{ID: from, Kind: graph.KindFunction, Name: "c", FilePath: file, RepoPrefix: graph.RepoPrefixOfID(from)})
+	}
+	e := &graph.Edge{From: from, To: graph.UnresolvedMarker + "*." + name, Kind: graph.EdgeCalls, FilePath: file, Line: 1}
+	graph.RecordObjectCallForm([]*graph.Edge{e})
+	e.To = to
+	return e
+}
+
 // A method a save adds may take over the calls on an object other files bound
 // to a same-named method elsewhere (#2948). The lookup finds exactly those:
-// calls to a method of that name, outside the saved files, in this repository,
-// bound and not confirmed by a language server.
+// calls to a method of that name and language, outside the saved files, from
+// this repository's files, bound and not confirmed by a language server, and
+// not typed as the class they are bound to.
 func TestIntroducedNameReferrersFindsOtherFilesBoundToTheName(t *testing.T) {
 	g := graph.New()
-	method := func(id, file, name string) *graph.Node {
-		receiver := strings.TrimSuffix(id[strings.Index(id, "::")+2:], "."+name)
-		return &graph.Node{ID: id, Kind: graph.KindMethod, Name: name, FilePath: file, RepoPrefix: graph.RepoPrefixOfID(id), Meta: map[string]any{"receiver": receiver}}
-	}
-	g.AddNode(method("repo/svc/alpha.py::State.helper", "repo/svc/alpha.py", "helper"))
-	g.AddNode(method("repo/svc/aaa.py::Other.helper", "repo/svc/aaa.py", "helper")) // the added one
-	g.AddNode(&graph.Node{ID: "repo/svc/beta.py::helper", Kind: graph.KindFunction, Name: "helper", FilePath: "repo/svc/beta.py", RepoPrefix: "repo"})
-	g.AddNode(method("other/svc/alpha.py::State.helper", "other/svc/alpha.py", "helper"))
-	for _, caller := range []string{"repo/svc/gamma.py::f", "repo/svc/delta.py::g", "repo/svc/lsp.py::h", "repo/svc/aaa.py::k", "repo/svc/fn.py::m", "other/svc/x.py::n"} {
-		g.AddNode(&graph.Node{ID: caller, Kind: graph.KindFunction, Name: "c", FilePath: caller[:len(caller)-3], RepoPrefix: graph.RepoPrefixOfID(caller)})
-	}
-	call := func(from, to string) *graph.Edge {
-		// The parser records `x.helper()` as `*.helper` before it is bound.
-		e := &graph.Edge{From: from, To: graph.UnresolvedMarker + "*.helper", Kind: graph.EdgeCalls, FilePath: from[:len(from)-3], Line: 1}
-		graph.RecordObjectCallForm([]*graph.Edge{e})
-		e.To = to
-		return e
-	}
-	g.AddEdge(call("repo/svc/gamma.py::f", "repo/svc/alpha.py::State.helper"))
-	g.AddEdge(call("repo/svc/delta.py::g", "repo/svc/alpha.py::State.helper"))
-	confirmed := call("repo/svc/lsp.py::h", "repo/svc/alpha.py::State.helper")
+	const state = "repo/svc/alpha.py::State.helper"
+	g.AddNode(introducedNameMethod(state, "repo/svc/alpha.py", "helper", "python"))
+	g.AddNode(introducedNameMethod("repo/svc/aaa.py::Other.helper", "repo/svc/aaa.py", "helper", "python")) // the added one
+	g.AddNode(introducedNameMethod("repo/svc/alpha.go::State.helper", "repo/svc/alpha.go", "helper", "go"))
+	g.AddNode(&graph.Node{ID: "repo/svc/beta.py::helper", Kind: graph.KindFunction, Name: "helper", FilePath: "repo/svc/beta.py", Language: "python", RepoPrefix: "repo"})
+	g.AddNode(introducedNameMethod("other/svc/alpha.py::State.helper", "other/svc/alpha.py", "helper", "python"))
+	call := func(from, to string) *graph.Edge { return introducedNameCallEdge(g, from, "helper", to) }
+	g.AddEdge(call("repo/svc/gamma.py::f", state))
+	g.AddEdge(call("repo/svc/delta.py::g", state))
+	confirmed := call("repo/svc/lsp.py::h", state)
 	confirmed.Origin = graph.OriginLSPResolved
 	g.AddEdge(confirmed)
-	g.AddEdge(call("repo/svc/aaa.py::k", "repo/svc/alpha.py::State.helper"))   // the saved file re-resolves itself
-	g.AddEdge(call("repo/svc/fn.py::m", "repo/svc/beta.py::helper"))           // another kind
-	g.AddEdge(call("other/svc/x.py::n", "other/svc/alpha.py::State.helper"))   // another repository
-	g.AddEdge(call("repo/svc/delta.py::g", graph.UnresolvedMarker+"*.helper")) // still open
+	g.AddEdge(call("repo/svc/aaa.py::k", state)) // the saved file re-resolves itself
+	typed := call("repo/svc/typed.py::p", state)
+	typed.Meta["receiver_type"] = "State" // Other.helper can't take it
+	g.AddEdge(typed)
+	crossRepo := call("other/svc/x.py::q", state) // another repository's call, and its cross-repo pass
+	crossRepo.CrossRepo = true
+	g.AddEdge(crossRepo)
+	g.AddEdge(call("other/svc/y.py::r", state))                                                               // another repository's file
+	g.AddEdge(call("repo/svc/go.go::s", "repo/svc/alpha.go::State.helper"))                                   // another language
+	g.AddEdge(call("repo/svc/fn.py::m", "repo/svc/beta.py::helper"))                                          // another kind
+	g.AddEdge(call("other/svc/x.py::n", "other/svc/alpha.py::State.helper"))                                  // another repository's method
+	g.AddEdge(introducedNameCallEdge(g, "repo/svc/delta.py::g", "helper", graph.UnresolvedMarker+"*.helper")) // still open
 
 	idx := New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop())
 	idx.SetRepoPrefix("repo")
-	added := []declarationKey{{kind: graph.KindMethod, receiver: "Other", name: "helper"}}
-	got := idx.introducedNameReferrers(added, map[string]struct{}{"repo/svc/aaa.py": {}})
+	added := []declarationKey{{kind: graph.KindMethod, receiver: "Other", name: "helper", language: "python"}}
+	batch := map[string]struct{}{"repo/svc/aaa.py": {}}
+	got, cut := idx.introducedNameReferrers(added, batch, nil, 0)
+	assert.Empty(t, cut)
 	require.Len(t, got, 1)
 	assert.Equal(t, "helper", got[0].name)
 	assert.Equal(t, []string{"repo/svc/delta.py", "repo/svc/gamma.py"}, got[0].files)
 	require.Len(t, got[0].edges, 2)
 	for _, e := range got[0].edges {
-		assert.Equal(t, "repo/svc/alpha.py::State.helper", e.To)
+		assert.Equal(t, state, e.To)
 	}
 
-	assert.Empty(t, idx.introducedNameReferrers(nil, nil), "a save that adds nothing reads nothing")
-	moved := []declarationKey{{kind: graph.KindMethod, receiver: "State", name: "helper"}}
-	assert.Empty(t, idx.introducedNameReferrers(moved, map[string]struct{}{"repo/svc/aaa.py": {}}),
-		"a method added with the target's receiver is that method moved: its calls follow it")
+	got, cut = idx.introducedNameReferrers(nil, nil, nil, 0)
+	assert.Empty(t, got, "a save that adds nothing reads nothing")
+	assert.Empty(t, cut)
+	moved := []declarationKey{{kind: graph.KindMethod, receiver: "State", name: "helper", language: "python"}}
+	got, _ = idx.introducedNameReferrers(moved, batch, nil, 0)
+	assert.Empty(t, got, "a method added with the target's receiver may be that method moved: its calls follow it")
 }
 
 // The step's own cap keeps or leaves whole names: a name whose referrers don't
-// all fit is left alone, and files the affected-by set already holds cost
-// nothing.
-func TestBoundIntroducedNamesKeepsWholeNames(t *testing.T) {
-	groups := []introducedName{
-		{name: "get", files: []string{"a", "b", "c"}},
-		{name: "size", files: []string{"a", "d"}},
-		{name: "util", files: []string{"e"}},
+// all fit is left alone, files the affected-by set already holds cost nothing,
+// and the lookup stops reading a name once its files pass the cap.
+func TestIntroducedNameReferrersCapKeepsWholeNames(t *testing.T) {
+	g := graph.New()
+	callers := map[string][]string{"get": {"a", "b", "c"}, "size": {"a", "d"}, "util": {"e"}}
+	var added []declarationKey
+	for name, files := range callers {
+		target := "repo/svc/alpha.py::State." + name
+		g.AddNode(introducedNameMethod(target, "repo/svc/alpha.py", name, "python"))
+		for _, f := range files {
+			g.AddEdge(introducedNameCallEdge(g, "repo/"+f+".py::f", name, target))
+		}
+		added = append(added, declarationKey{kind: graph.KindMethod, receiver: "Other", name: name, language: "python"})
 	}
 	// get needs b and c, more than the one free place, so none of its
 	// callers move; size needs only d (a is already in the affected set).
-	kept, cut := boundIntroducedNames(groups, map[string]struct{}{"a": {}}, 1)
-	var names []string
-	for _, g := range kept {
-		names = append(names, g.name)
+	idx := New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop())
+	idx.SetRepoPrefix("repo")
+	names := func(groups []introducedName) (out []string) {
+		for _, g := range groups {
+			out = append(out, g.name)
+		}
+		return out
 	}
-	assert.Equal(t, []string{"size"}, names)
-	assert.Equal(t, []string{"get", "util"}, cut)
+	kept, cut := idx.introducedNameReferrers(added, nil, map[string]struct{}{"repo/a.py": {}}, 1)
+	assert.Equal(t, []string{"size"}, names(kept))
+	assert.Equal(t, []string{"get", "util"}, names(cut))
+	for _, group := range cut {
+		assert.Empty(t, group.edges, "a name left alone is never parked")
+	}
 
-	kept, cut = boundIntroducedNames(groups, nil, 0)
+	kept, cut = idx.introducedNameReferrers(added, nil, nil, 0)
 	assert.Len(t, kept, 3)
 	assert.Empty(t, cut)
 }
@@ -259,6 +294,40 @@ func TestIncrementalReindex_RefusedCatchupKeepsOldTarget(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, failed.ResolutionWriteRefused)
 	assert.Equal(t, before, introducedNameStoreCalls(r.store))
+}
+
+// A refusal of the step's own resolver write leaves the calls parked, with no
+// provenance to restore, and hands their files to the retry, which decides
+// them as a fresh index does.
+func TestIncrementalReindex_RefusedIntroducedNameWriteIsRetried(t *testing.T) {
+	r := newLinkRepo(t, introducedNameGoRepo())
+	idx := r.mi.GetIndexer("repo")
+	var refused []string
+	idx.incrementalResolveFilesHook = func(frontier []string) *resolver.ResolveStats {
+		if slices.Contains(frontier, "repo/svc/gamma.go") {
+			refused = frontier
+			return &resolver.ResolveStats{WriteRefused: true}
+		}
+		return idx.resolver.ResolveFilesAndIncoming(frontier)
+	}
+	r.files["svc/aaa.go"] = introducedNameGoOther
+	r.write("svc/aaa.go")
+	path := filepath.Join(r.root, "svc/aaa.go")
+	failed, err := r.mi.IncrementalReindexRepo("repo", []string{path})
+	idx.incrementalResolveFilesHook = nil
+	require.NoError(t, err)
+	require.Equal(t, []string{"repo/svc/gamma.go"}, refused, "only the step's write is refused")
+	require.True(t, failed.ResolutionWriteRefused)
+	require.True(t, idx.hasPendingResolutionRetry())
+	calls := introducedNameStoreCalls(r.store)
+	require.Len(t, calls, 1)
+	assert.True(t, graph.IsUnresolvedTarget(strings.TrimPrefix(calls[0], "repo/svc/gamma.go::G -> ")), "parked until the retry: %v", calls)
+
+	repaired, err := r.mi.IncrementalReindexRepo("repo", []string{path})
+	require.NoError(t, err)
+	require.False(t, repaired.ResolutionWriteRefused)
+	require.False(t, idx.hasPendingResolutionRetry())
+	assert.Equal(t, introducedNameStoreCalls(newLinkRepo(t, r.files).store), introducedNameStoreCalls(r.store))
 }
 
 const introducedNameGoOther = "package svc\n\nvar X = 1\n\ntype Other struct{}\n\nfunc (Other) Helper() int { return 2 }\n"

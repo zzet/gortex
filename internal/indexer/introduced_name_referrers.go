@@ -1,21 +1,21 @@
 package indexer
 
 import (
-	"slices"
 	"sort"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/resolver"
 )
 
-// declarationKey is a declaration's kind, receiver and name: what
+// declarationKey is a declaration's kind, receiver, name and language: what
 // addedDeclarations counts per file.
 type declarationKey struct {
-	kind           graph.NodeKind
-	receiver, name string
+	kind                     graph.NodeKind
+	receiver, name, language string
 }
 
-// addedDeclarations returns every (kind, receiver, name) fresh declares more
+// addedDeclarations returns every (kind, receiver, name, language) fresh declares more
 // often than prior does. It does not compare IDs, because some contain a line
 // and change when the declaration only moves. Of several declarations with one
 // ID, such as a field and a method of the same name in Rust, the store has
@@ -26,7 +26,7 @@ func addedDeclarations(prior, fresh []*graph.Node) []declarationKey {
 	count := func(nodes []*graph.Node, step int) {
 		for _, n := range nodes {
 			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
-				counts[declarationKey{n.Kind, stringMeta(n.Meta, "receiver"), n.Name}] += step
+				counts[declarationKey{n.Kind, stringMeta(n.Meta, "receiver"), n.Name, n.Language}] += step
 			}
 		}
 	}
@@ -52,106 +52,190 @@ type introducedName struct {
 }
 
 // introducedNameReferrers looks up, for every added method name, the other
-// methods of that name outside the batch's files and in this repository, and
-// the calls on an object bound to them from files outside the batch. A save
-// that adds a method changes the candidates of every `x.name()` whose receiver
-// type is not known, but a call another file already bound keeps its target:
-// the save re-resolves only open references.
+// methods of that name in this repository, in the added method's language and
+// outside the batch's files, and the calls on an object bound to them from
+// this repository's files outside the batch. A save that adds a method changes
+// the candidates of every `x.name()` whose receiver type is not known, but a
+// call another file already bound keeps its target: the save re-resolves only
+// open references.
 //
 // Only such calls are looked up. A type, a field or a function is reached by
 // an import, a path or a type, which a declaration elsewhere doesn't change;
 // deciding those again in the catch-up, without the passes that bound them,
 // would move them where a fresh index doesn't.
 //
-// It runs as the first step of the catch-up, not in the save: the other
-// declarations and their references are untouched by the save, so the save
-// only records the added declarations. A link a language server confirmed is
-// never returned: a new declaration elsewhere doesn't make it doubtful, and
-// once parked it could come back only as a guess (#3029).
+// It runs in the catch-up, not in the save: the other declarations and their
+// references are untouched by the save, so the save only records the added
+// declarations. A link a language server confirmed is never returned: a new
+// declaration elsewhere doesn't make it doubtful, and once parked it could
+// come back only as a guess (#3029).
 //
-// The lookup is one batched name read and one batched in-edge read. The
-// result is sorted by name.
-func (idx *Indexer) introducedNameReferrers(added []declarationKey, batchFiles map[string]struct{}) []introducedName {
-	// The receivers of the added methods, by name.
-	receivers := make(map[string]map[string]struct{})
+// The lookup applies the step's own cap while it reads. It keeps whole names
+// while the files they add, beyond those already in the catch-up (taken), fit
+// in maxFiles; a name whose files don't fit is left alone entirely, never cut
+// part way, since moving the first callers of a common name and not the rest
+// would leave them split between two targets. A name's calls are read a chunk
+// of declarations at a time, and the reading stops once its files pass what
+// is left of the cap, so a common name costs at most about the cap to drop.
+// It returns the kept names and the names left alone, both sorted by name;
+// a name left alone holds only the files read before it stopped. maxFiles
+// <= 0 keeps everything.
+func (idx *Indexer) introducedNameReferrers(added []declarationKey, batchFiles, taken map[string]struct{}, maxFiles int) (kept, cut []introducedName) {
+	// The receivers and languages of the added methods, by name.
+	type addedMethods struct{ receivers, languages map[string]struct{} }
+	byName := make(map[string]*addedMethods)
+	languages := make(map[string]struct{})
 	for _, d := range added {
 		if d.name == "" || d.kind != graph.KindMethod {
 			continue
 		}
-		if receivers[d.name] == nil {
-			receivers[d.name] = make(map[string]struct{})
+		a := byName[d.name]
+		if a == nil {
+			a = &addedMethods{receivers: make(map[string]struct{}), languages: make(map[string]struct{})}
+			byName[d.name] = a
 		}
-		receivers[d.name][d.receiver] = struct{}{}
+		a.receivers[d.receiver] = struct{}{}
+		a.languages[d.language] = struct{}{}
+		languages[d.language] = struct{}{}
 	}
-	if len(receivers) == 0 || idx.graph == nil {
-		return nil
+	if len(byName) == 0 || idx.graph == nil {
+		return nil, nil
 	}
-	names := make([]string, 0, len(receivers))
-	for name := range receivers {
+	names := make([]string, 0, len(byName))
+	for name := range byName {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	nameOf := make(map[string]string)
-	targetNode := make(map[string]*graph.Node)
-	var targetIDs []string
-	for name, nodes := range idx.graph.FindNodesByNames(names) {
-		for _, n := range nodes {
-			if n == nil || n.ID == "" || n.FilePath == "" || n.RepoPrefix != idx.repoPrefix {
+	var langs []string // none: any language, for a declaration without one
+	if _, unknown := languages[""]; !unknown {
+		langs = sortedStringKeys(languages)
+	}
+	nodes := graph.FindNodesByNamesInRepoLanguages(idx.graph, names, idx.repoPrefix, langs)
+	used := make(map[string]struct{})
+	for _, name := range names {
+		a := byName[name]
+		_, anyLanguage := a.languages[""]
+		targets := make(map[string]*graph.Node)
+		var ids []string
+		for _, n := range nodes[name] {
+			if n == nil || n.ID == "" || n.FilePath == "" || n.RepoPrefix != idx.repoPrefix || n.Kind != graph.KindMethod {
 				continue
 			}
-			if n.Kind != graph.KindMethod || !otherReceiverAdded(receivers[name], stringMeta(n.Meta, "receiver")) {
+			if _, ok := a.languages[n.Language]; !ok && !anyLanguage {
+				continue
+			}
+			if !otherReceiverAdded(a.receivers, stringMeta(n.Meta, "receiver")) {
 				continue
 			}
 			if _, inBatch := batchFiles[n.FilePath]; inBatch {
 				continue
 			}
-			nameOf[n.ID] = name
-			targetNode[n.ID] = n
-			targetIDs = append(targetIDs, n.ID)
-		}
-	}
-	if len(targetIDs) == 0 {
-		return nil
-	}
-	sort.Strings(targetIDs)
-	byName := make(map[string]*introducedName)
-	files := make(map[string]map[string]struct{})
-	for targetID, edges := range idx.graph.GetInEdgesByNodeIDs(targetIDs) {
-		name := nameOf[targetID]
-		for _, e := range edges {
-			if e == nil || e.To != targetID || e.FilePath == "" || e.Kind != graph.EdgeCalls || confirmedLink(e) || !callOnObject(e, targetNode[targetID]) {
-				continue
+			if _, seen := targets[n.ID]; !seen {
+				targets[n.ID] = n
+				ids = append(ids, n.ID)
 			}
-			if _, inBatch := batchFiles[e.FilePath]; inBatch {
-				continue
-			}
-			group := byName[name]
-			if group == nil {
-				group = &introducedName{name: name, targets: make(map[string]*graph.Node)}
-				byName[name] = group
-				files[name] = make(map[string]struct{})
-			}
-			group.edges = append(group.edges, e)
-			group.targets[targetID] = targetNode[targetID]
-			files[name][e.FilePath] = struct{}{}
 		}
-	}
-	out := make([]introducedName, 0, len(byName))
-	for _, name := range names {
-		if group := byName[name]; group != nil {
-			group.files = sortedStringKeys(files[name])
-			sort.Slice(group.edges, func(i, j int) bool { return edgeOrderKey(group.edges[i]) < edgeOrderKey(group.edges[j]) })
-			out = append(out, *group)
+		sort.Strings(ids)
+		group := introducedName{name: name, targets: make(map[string]*graph.Node)}
+		files := make(map[string]struct{})
+		fresh := 0 // files beyond taken and the names kept so far
+		over := false
+		for start := 0; start < len(ids) && !over; start += introducedNameReadChunk {
+			chunk := ids[start:min(start+introducedNameReadChunk, len(ids))]
+			calls := graph.InEdgesByNodeIDsOfKinds(idx.graph, chunk, []graph.EdgeKind{graph.EdgeCalls})
+			for _, id := range chunk {
+				for _, e := range calls[id] {
+					if !idx.introducedNameCall(e, targets[id], batchFiles) {
+						continue
+					}
+					group.edges = append(group.edges, e)
+					group.targets[id] = targets[id]
+					if _, seen := files[e.FilePath]; seen {
+						continue
+					}
+					files[e.FilePath] = struct{}{}
+					_, already := taken[e.FilePath]
+					_, kept := used[e.FilePath]
+					if !already && !kept {
+						fresh++
+					}
+				}
+			}
+			over = maxFiles > 0 && len(used)+fresh > maxFiles
 		}
+		if len(group.edges) == 0 {
+			continue
+		}
+		group.files = sortedStringKeys(files)
+		if over {
+			group.edges = nil
+			cut = append(cut, group)
+			continue
+		}
+		for _, f := range group.files {
+			if _, already := taken[f]; !already {
+				used[f] = struct{}{}
+			}
+		}
+		sort.Slice(group.edges, func(i, j int) bool { return edgeOrderKey(group.edges[i]) < edgeOrderKey(group.edges[j]) })
+		kept = append(kept, group)
 	}
-	return out
+	return kept, cut
+}
+
+// introducedNameReadChunk is how many declarations of a name one in-edge read
+// covers, between the checks against the cap.
+const introducedNameReadChunk = 64
+
+// introducedNameCall reports whether e is a call the step decides again: a
+// call on an object bound to target, from a file of this repository outside
+// the batch, not marked cross-repo, not confirmed by a language server, and
+// not typed as target's own class. A call from another repository is that
+// repository's to decide, with the cross-repo pass after it.
+func (idx *Indexer) introducedNameCall(e *graph.Edge, target *graph.Node, batchFiles map[string]struct{}) bool {
+	if e == nil || target == nil || e.To != target.ID || e.FilePath == "" || e.Kind != graph.EdgeCalls || e.CrossRepo || confirmedLink(e) {
+		return false
+	}
+	if _, own := builderRelPath(idx.repoPrefix, e.FilePath); !own {
+		return false
+	}
+	if _, inBatch := batchFiles[e.FilePath]; inBatch {
+		return false
+	}
+	if !callOnObject(e, target) {
+		return false
+	}
+	// The parser recorded the receiver's type, and it is the class the call is
+	// bound to: a method of another class can't take the call over.
+	return !sameTypeName(stringMeta(e.Meta, "receiver_type"), stringMeta(target.Meta, "receiver"))
+}
+
+// sameTypeName reports whether two type spellings name the same bare type,
+// ignoring a pointer or reference mark, type arguments and any qualifier: a
+// recorded receiver type and a method's receiver are spelled differently by
+// different parsers (`*State`, `pkg.State`, `\App\State`, `State<T>`).
+func sameTypeName(a, b string) bool {
+	a, b = bareReceiverType(a), bareReceiverType(b)
+	return a != "" && a == b
+}
+
+func bareReceiverType(t string) string {
+	t = strings.TrimLeft(strings.TrimSpace(t), "*&")
+	if i := strings.IndexAny(t, "<[("); i >= 0 {
+		t = t[:i]
+	}
+	if i := strings.LastIndexAny(t, "\\/"); i >= 0 {
+		t = t[i+1:]
+	}
+	return bareTypeName(t)
 }
 
 // otherReceiverAdded reports whether a method of another receiver than the
-// target's was added. A method added with the target's own receiver is the same
-// method moved or copied to another file: the calls follow it as they follow
-// any moved declaration (FormerTargets), and deciding them here first would
-// cut across that.
+// target's was added. A method added with the target's own receiver name may
+// be the first half of a move, whose calls follow it as they follow any moved
+// declaration (FormerTargets); deciding them here first would cut across that.
+// At the save that adds it, a move can't be told from an unrelated class of
+// the same name in another module, so both are left alone (#2948).
 func otherReceiverAdded(added map[string]struct{}, receiver string) bool {
 	for r := range added {
 		if r != receiver {
@@ -176,40 +260,6 @@ func confirmedLink(e *graph.Edge) bool {
 
 func edgeOrderKey(e *graph.Edge) string {
 	return e.FilePath + "\x00" + e.From + "\x00" + string(e.Kind) + "\x00" + e.To
-}
-
-// boundIntroducedNames keeps whole names while the files they add to the
-// catch-up, beyond those already in it (taken), fit in maxFiles. A name whose
-// files don't fit is left alone entirely, never cut part way: moving the
-// first callers of a common name and not the rest would leave the name's
-// callers split between two targets. It returns the kept names, in the order
-// given, and the names left alone. maxFiles <= 0 keeps everything.
-func boundIntroducedNames(groups []introducedName, taken map[string]struct{}, maxFiles int) (kept []introducedName, cut []string) {
-	if maxFiles <= 0 {
-		return groups, nil
-	}
-	used := make(map[string]struct{})
-	for _, group := range groups {
-		var fresh []string
-		for _, f := range group.files {
-			if _, already := taken[f]; already {
-				continue
-			}
-			if _, already := used[f]; already {
-				continue
-			}
-			fresh = append(fresh, f)
-		}
-		if len(used)+len(fresh) > maxFiles {
-			cut = append(cut, group.name)
-			continue
-		}
-		for _, f := range fresh {
-			used[f] = struct{}{}
-		}
-		kept = append(kept, group)
-	}
-	return kept, cut
 }
 
 // rebindIntroducedNames is the catch-up step for the declarations a mutation
@@ -238,14 +288,10 @@ func (idx *Indexer) rebindIntroducedNames(
 	for _, f := range batchFiles {
 		saved[f] = struct{}{}
 	}
-	groups := idx.introducedNameReferrers(added, saved)
-	if len(groups) == 0 {
-		return nil, nil
-	}
 	maxFiles := idx.affectedByMaxFiles()
-	kept, cut := boundIntroducedNames(groups, taken, maxFiles)
+	kept, cut := idx.introducedNameReferrers(added, saved, taken, maxFiles)
 	if len(cut) > 0 {
-		idx.reportIntroducedNamesCut(groups, kept, taken, maxFiles)
+		idx.reportIntroducedNamesCut(kept, cut, taken, maxFiles)
 	}
 	if len(kept) == 0 {
 		return nil, nil
@@ -265,7 +311,12 @@ func (idx *Indexer) rebindIntroducedNames(
 	}
 	idx.observeIncrementalCatchup("introduced_names", files)
 	applyRestubMoves(idx.graph, moves, markerBatch)
-	stats := idx.resolver.ResolveFilesOutgoing(files)
+	var stats *resolver.ResolveStats
+	if idx.incrementalResolveFilesHook != nil {
+		stats = idx.incrementalResolveFilesHook(files)
+	} else {
+		stats = idx.resolver.ResolveFilesOutgoing(files)
+	}
 	idx.materializeDataflowParamsForFiles(files)
 	idx.synthesizeAffectedExternalCalls(files)
 	return files, stats
@@ -311,30 +362,33 @@ func parkIntroducedReference(e *graph.Edge, target *graph.Node) (graph.EdgeReind
 }
 
 // reportIntroducedNamesCut reports the files of the names left alone the way
-// the affected-by bound reports its cut.
-func (idx *Indexer) reportIntroducedNamesCut(groups, kept []introducedName, taken map[string]struct{}, maxFiles int) {
+// the affected-by bound reports its cut. A name left alone holds only the files
+// read before the lookup stopped, so Considered is a lower bound.
+func (idx *Indexer) reportIntroducedNamesCut(kept, cut []introducedName, taken map[string]struct{}, maxFiles int) {
 	considered := make(map[string]struct{})
 	keptFiles := make(map[string]struct{})
 	for _, group := range kept {
 		for _, f := range group.files {
-			keptFiles[f] = struct{}{}
+			if _, already := taken[f]; !already {
+				keptFiles[f] = struct{}{}
+				considered[f] = struct{}{}
+			}
 		}
 	}
-	var dropped []string
-	for _, group := range groups {
+	dropped := make(map[string]struct{})
+	for _, group := range cut {
 		for _, f := range group.files {
 			if _, already := taken[f]; already {
 				continue
 			}
 			considered[f] = struct{}{}
-			if _, ok := keptFiles[f]; !ok && !slices.Contains(dropped, f) {
-				dropped = append(dropped, f)
+			if _, ok := keptFiles[f]; !ok {
+				dropped[f] = struct{}{}
 			}
 		}
 	}
-	sort.Strings(dropped)
 	idx.reportAffectedByTruncation("introduced_names", affectedByTruncation{
-		Truncated: true, Cap: maxFiles, Considered: len(considered), Dropped: dropped,
+		Truncated: true, Cap: maxFiles, Considered: len(considered), Dropped: sortedStringKeys(dropped),
 	})
 }
 
@@ -385,7 +439,10 @@ func (b *reparsePendingEnrichmentBatch) takeAddedDeclarations() []declarationKey
 		if added[i].kind != added[j].kind {
 			return added[i].kind < added[j].kind
 		}
-		return added[i].receiver < added[j].receiver
+		if added[i].receiver != added[j].receiver {
+			return added[i].receiver < added[j].receiver
+		}
+		return added[i].language < added[j].language
 	})
 	return added
 }
