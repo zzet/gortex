@@ -484,9 +484,10 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		emitRustTypeUseEdges(ownerID, l.typeRaw, filePath, l.typeLine, result)
 	}
 
+	sharedCallNames := rustSharedCallNames(calls)
 	assertedArc := emitRustAssertedFields(root, funcRanges, filePath, src, result)
 	parentGlobNames, parentGlob := rustParentGlobImports(root, src)
-	for i, c := range calls {
+	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
 		if callerID == "" {
 			// A call outside any function body — e.g. inside a const/static
@@ -555,7 +556,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		// extractor's call target normally keeps only the trailing segment.
 		if c.path != "" && strings.Contains(c.path, "::") {
 			edge.Meta = map[string]any{"rust_path": c.path}
-			if rustPathSharesCallName(calls, i) {
+			if sharedCallNames[rustCallSite{c.line, c.name}] {
 				edge.To = graph.UnresolvedMarker + c.path
 			}
 		} else if c.isBareCall {
@@ -1701,9 +1702,6 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 		if !rustAtFileRoot(def.Node) {
 			stampRustUseScope(edge.Meta, def.Node, src)
 			edge.Meta["rust_use_non_root"] = true
-			if p := def.Node.Parent(); p != nil && p.Type() == "declaration_list" {
-				applyRustScopeMod(edge.Meta, def.Node, src)
-			}
 		}
 		if v := rustVisibility(def.Node, src); v == VisibilityPublic || v == VisibilityInternal {
 			edge.Meta["reexport"] = true

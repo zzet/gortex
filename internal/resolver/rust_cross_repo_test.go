@@ -134,8 +134,9 @@ fn fixture() { control(); }`
 					r.ResolveFilesAndIncoming([]string{caller})
 					cr.ResolveFilesAndIncoming([]string{caller})
 				}
-				// Same-line calls carry full-path stubs. Only the foreign paths
-				// should bind before Rust scope resolution.
+				ResolveRustScopeCalls(g)
+				// The same-line calls must remain distinct and only the imported
+				// paths may leave the caller's repository.
 				type call struct {
 					path, target string
 					crossRepo    bool
@@ -148,13 +149,11 @@ fn fixture() { control(); }`
 					}
 				}
 				require.ElementsMatch(t, []call{
-					{"crate::right::tests::new", "unresolved::crate::right::tests::new", false},
+					{"crate::right::tests::new", caller + "::new", false},
 					{"b::Parser::new", "b/src/lib.rs::Parser.new", true},
 					{"b::Ledger::new", "b/src/lib.rs::Ledger.new", true},
 				}, mixed)
 
-				ResolveRustScopeCalls(g)
-				require.Contains(t, rustCallTargets(g, caller+"::mixed"), caller+"::new")
 				for fn, want := range map[string]string{
 					"bare":      "b/src/lib.rs::parse",
 					"qualified": "b/src/lib.rs::parse",

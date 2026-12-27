@@ -2,7 +2,6 @@ package resolver
 
 import (
 	"path"
-	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -34,11 +33,19 @@ type rustModuleCalls struct {
 	children  map[rustAliasKey]rustCallChild
 	libraries rustLibraryNames
 	providers rustCargoProviders
+	uses      map[string]map[rustModuleUseKey]rustModuleUse // by source file
 }
 
 func (idx *rustScopeIndex) uniqueFreeFunc(caller *graph.Node, segments []string) string {
 	scope, _ := caller.Meta["scope_mod"].(string)
 	from := rustCallModule{file: caller.FilePath, scope: scope}
+	// Function-local imports shadow the module only at the call's head.
+	if use, ok := idx.moduleCalls.fileUses(from.file)[rustModuleUseKey{scope: caller.Name, start: caller.StartLine, name: segments[0]}]; ok {
+		if use.ambiguous {
+			return ""
+		}
+		segments = append(strings.Split(use.source, "::"), segments[1:]...)
+	}
 	return idx.followRustFunction(caller.RepoPrefix, from, segments, 0)
 }
 
@@ -46,12 +53,12 @@ func (idx *rustScopeIndex) uniqueFreeFunc(caller *graph.Node, segments []string)
 // lookup at the exporter, not at the caller or at the crate root.
 func (idx *rustScopeIndex) followRustFunction(repo string, from rustCallModule, parts []string, depth int) string {
 	leaf := parts[len(parts)-1]
-	at, external := idx.followRustModules(repo, from, parts[:len(parts)-1], leaf, depth, true)
+	at, external := idx.followRustModules(repo, from, parts[:len(parts)-1], leaf, depth)
 	if at.file == "" {
 		return ""
 	}
 	var hit *graph.Node
-	for _, n := range idx.freeFuncsByName[rustNameKey{repo: repo, name: leaf}] {
+	for _, n := range idx.rustModuleFunctions(repo, at.file, leaf, depth) {
 		scope, _ := n.Meta["scope_mod"].(string)
 		if n.FilePath != at.file || scope != at.scope || n.Meta["rust_block_function"] == true ||
 			(scope == "" && n.Meta["rust_root_function"] != true) {
@@ -62,7 +69,7 @@ func (idx *rustScopeIndex) followRustFunction(repo string, from rustCallModule, 
 		}
 		hit = n
 	}
-	use, named := idx.rustCallImport(repo, at, leaf)
+	use, named := idx.moduleCalls.use(at, leaf)
 	if hit != nil {
 		if named {
 			return ""
@@ -71,7 +78,7 @@ func (idx *rustScopeIndex) followRustFunction(repo string, from rustCallModule, 
 	}
 	if !named {
 		var all bool
-		use, all = idx.rustCallImport(repo, at, "*")
+		use, all = idx.moduleCalls.use(at, "*")
 		if !all {
 			return ""
 		}
@@ -86,7 +93,7 @@ func (idx *rustScopeIndex) followRustFunction(repo string, from rustCallModule, 
 // A module alias is looked up where it was declared, but the suffix is
 // still accessed by the original caller. The boolean tracks library hops:
 // only public items are visible across a crate boundary.
-func (idx *rustScopeIndex) followRustModules(repo string, from rustCallModule, parts []string, leaf string, depth int, allowGlob bool) (rustCallModule, bool) {
+func (idx *rustScopeIndex) followRustModules(repo string, from rustCallModule, parts []string, leaf string, depth int) (rustCallModule, bool) {
 	if depth >= rustAliasDepthLimit {
 		return rustCallModule{}, false
 	}
@@ -113,14 +120,14 @@ func (idx *rustScopeIndex) followRustModules(repo string, from rustCallModule, p
 		case "", rustAbsoluteImport:
 			return rustCallModule{}, false
 		default:
-			if use, ok := idx.rustCallImport(repo, at, part); ok {
+			if use, ok := idx.moduleCalls.use(at, part); ok {
 				if use.ambiguous || !idx.moduleCalls.visible(repo, from, at, use.visibility, external) {
 					return rustCallModule{}, false
 				}
 				var imported bool
-				at, imported = idx.followRustModules(repo, at, strings.Split(use.source, "::"), leaf, depth+1, allowGlob)
+				at, imported = idx.followRustModules(repo, at, strings.Split(use.source, "::"), leaf, depth+1)
 				external = external || imported
-			} else if child := idx.rustCallChild(repo, at, part, leaf, allowGlob && i == 0); child.decl != nil {
+			} else if child := idx.moduleCalls.child(repo, at, part); child.decl != nil {
 				if !idx.moduleCalls.visible(repo, from, at, rustModuleVisibility(child.decl.Meta), external) {
 					return rustCallModule{}, false
 				}
@@ -139,44 +146,93 @@ func (idx *rustScopeIndex) followRustModules(repo string, from rustCallModule, p
 	return at, external
 }
 
-// Only the first segment can use a parent glob. Explicit imports were
-// handled by the caller, and a declaration here shadows every glob.
-func (idx *rustScopeIndex) rustCallChild(repo string, at rustCallModule, part, leaf string, first bool) rustCallChild {
-	child := idx.moduleCalls.child(repo, at, part)
-	if !first || child.decl != nil || at.scope == "" || idx.typeAliases == nil {
-		return child
+// Incremental indexes are seeded by the spelling at the call site. A renamed
+// re-export can lead to a different name. Fetch only its declaring file when
+// that name isn't in the seed, and retain every declaration for ambiguity.
+func (idx *rustScopeIndex) rustModuleFunctions(repo, file, name string, depth int) []*graph.Node {
+	key := rustNameKey{repo: repo, name: name}
+	funcs := idx.freeFuncsByName[key]
+	if depth == 0 || len(funcs) != 0 {
+		return funcs
 	}
-	globs := idx.typeAliases.moduleGlobs[at.key(repo, "")]
-	if !slices.Contains(globs, "super") {
-		return child
-	}
-	child = idx.moduleCalls.child(repo, idx.moduleCalls.parent(repo, at), part)
-	if child.decl == nil {
-		return child
-	}
-	for _, prefix := range globs {
-		if prefix == "super" {
-			continue
-		}
-		// Check the imported module, not whether it has the same function.
-		// The glob's own path cannot recursively use this glob fallback.
-		parts := strings.Split(prefix+"::"+part, "::")
-		other, _ := idx.followRustModules(repo, at, parts, leaf, 0, false)
-		if other.file != "" && other != child.module {
-			// Keep the declaration to block a last-ditch library guess.
-			child.module = rustCallModule{}
-			break
+	for _, n := range idx.moduleCalls.g.GetFileNodes(file) {
+		if n.Name == name && n.Kind == graph.KindFunction && n.Language == "rust" && n.RepoPrefix == repo {
+			funcs = append(funcs, n)
 		}
 	}
-	return child
+	return funcs
 }
 
-func (idx *rustScopeIndex) rustCallImport(repo string, at rustCallModule, name string) (rustAliasEntry, bool) {
-	if idx.typeAliases == nil {
-		return rustAliasEntry{}, false
+// A module name belongs to one inline scope, or one function when start is
+// set. Use the same identity as rustUseInScope, not an overlapping line range.
+type rustModuleUseKey struct {
+	scope, name string
+	start       int
+}
+
+type rustModuleUse struct {
+	source, visibility string
+	ambiguous          bool
+}
+
+func (c *rustModuleCalls) use(at rustCallModule, name string) (rustModuleUse, bool) {
+	u, ok := c.fileUses(at.file)[rustModuleUseKey{scope: at.scope, name: name}]
+	return u, ok
+}
+
+// The caller's scoped seed need not include imports in intermediate modules.
+// Read them once per visited file, preserving visibility at each re-export.
+func (c *rustModuleCalls) fileUses(file string) map[rustModuleUseKey]rustModuleUse {
+	if uses, ok := c.uses[file]; ok {
+		return uses
 	}
-	use, ok := idx.typeAliases.rootUses[at.key(repo, name)]
-	return use, ok
+	var uses map[rustModuleUseKey]rustModuleUse
+	for _, edge := range c.g.GetOutEdges(file) {
+		if edge.Kind != graph.EdgeImports {
+			continue
+		}
+		raw, _ := edge.Meta["rust_source_use_path"].(string)
+		if raw == "" {
+			continue
+		}
+		var key rustModuleUseKey
+		if edge.Meta["rust_use_non_root"] == true {
+			key.scope, _ = edge.Meta["rust_use_scope_name"].(string)
+			switch edge.Meta["rust_use_scope_kind"] {
+			case "fn":
+				key.start, _ = metaIntValue(edge.Meta["rust_use_scope_start"])
+				if key.start == 0 {
+					continue
+				}
+			case "mod":
+			default:
+				continue
+			}
+		}
+		absolute := strings.HasPrefix(raw, "::") || rustAbsoluteUseGroupItem.MatchString(raw)
+		for _, binding := range expandRustUseTree("", normalizeRustUsePath(raw)) {
+			if binding.local == "*" {
+				if edge.Meta["reexport"] != true {
+					continue
+				}
+				binding.source = strings.TrimSuffix(binding.source, "::*")
+			}
+			key.name = binding.local
+			use := rustModuleUse{source: binding.source, visibility: rustModuleVisibility(edge.Meta), ambiguous: absolute}
+			if prior, ok := uses[key]; ok && prior != use {
+				use.ambiguous = true
+			}
+			if uses == nil {
+				uses = make(map[rustModuleUseKey]rustModuleUse)
+			}
+			uses[key] = use
+		}
+	}
+	if c.uses == nil {
+		c.uses = make(map[string]map[rustModuleUseKey]rustModuleUse)
+	}
+	c.uses[file] = uses
+	return uses
 }
 
 // Cargo test, example and binary targets at the top level of their directory
@@ -237,11 +293,13 @@ func (c *rustModuleCalls) child(repo string, at rustCallModule, name string) rus
 	if decl != nil && decl.Kind == graph.KindPackage && decl.Language == "rust" && decl.RepoPrefix == repo {
 		child.decl = decl
 		switch {
+		case decl.Meta["rust_mount_blocked"] == true:
+			// No known file for a conditional path or non-module declaration.
 		case decl.Meta["declaration_only"] != true:
 			child.module = rustCallModule{file: at.file, scope: joinRustUsePath(at.scope, name)}
 		case decl.Meta["rust_module_path"] != nil:
 			literal, _ := decl.Meta["rust_module_path"].(string)
-			if literal == "" || path.IsAbs(literal) || strings.ContainsAny(literal, ":\\") || decl.Meta["rust_mount_blocked"] == true {
+			if literal == "" || path.IsAbs(literal) || strings.ContainsAny(literal, ":\\") {
 				break
 			}
 			dir := path.Dir(at.file)
@@ -344,7 +402,7 @@ func (c *rustModuleCalls) visible(repo string, from, owner rustCallModule, visib
 // manifest is indexed, accept only the exact Cargo spelling of a sibling
 // crate directory. Never use a matching function as the library identity.
 func (idx *rustScopeIndex) rustCallLibrary(repo, caller, name, leaf string) rustCallModule {
-	if name == "std" || name == "core" || name == "alloc" {
+	if rustStandardCrate(name) {
 		return rustCallModule{}
 	}
 	c := &idx.moduleCalls

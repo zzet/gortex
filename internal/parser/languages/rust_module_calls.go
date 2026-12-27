@@ -23,17 +23,26 @@ func stampRustModuleRestriction(meta map[string]any, item *sitter.Node, src []by
 	}
 }
 
-// The graph's edge identity includes the target and line but not rust_path.
-// Keep distinct paths on one line apart without changing ordinary stubs.
-func rustPathSharesCallName(calls []rustDeferredCall, i int) bool {
-	c := &calls[i]
-	for _, step := range []int{-1, 1} {
-		for j := i + step; j >= 0 && j < len(calls) && calls[j].line == c.line; j += step {
-			other := &calls[j]
-			if !other.isSelector && other.name == c.name && other.path != c.path {
-				return true
-			}
+type rustCallSite struct {
+	line int
+	name string
+}
+
+// The graph keys edges by target and line, not rust_path. Give qualified
+// calls their full target when a second call shares the same line and name.
+func rustSharedCallNames(calls []rustDeferredCall) map[rustCallSite]bool {
+	var shared map[rustCallSite]bool
+	for i := range calls {
+		c := &calls[i]
+		if c.isSelector || (i == 0 || calls[i-1].line != c.line) && (i+1 == len(calls) || calls[i+1].line != c.line) {
+			continue
 		}
+		if shared == nil {
+			shared = make(map[rustCallSite]bool)
+		}
+		key := rustCallSite{c.line, c.name}
+		_, seen := shared[key]
+		shared[key] = seen
 	}
-	return false
+	return shared
 }

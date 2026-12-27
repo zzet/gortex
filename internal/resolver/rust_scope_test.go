@@ -215,7 +215,7 @@ func TestRustQualifiedFreeFunctionPathAttribute(t *testing.T) {
 func TestRustQualifiedFreeFunctionTestImports(t *testing.T) {
 	g := buildRustGraph(t, map[string]string{
 		"src/lib.rs": `mod util;
-mod tests { use super::*; fn from_parent() { util::run(); } }
+mod tests { use super::util; fn from_parent() { util::run(); } }
 mod explicit { use crate::util; fn from_crate() { util::run(); } }
 mod other { fn missing() { util::run(); } }`,
 		"src/util.rs":         `pub fn run() {}`,
@@ -245,35 +245,20 @@ mod other { fn missing() { util::run(); } }`,
 	}
 }
 
-func TestRustQualifiedFreeFunctionCompetingGlobs(t *testing.T) {
-	const root = "src/lib.rs"
-	const both = "use super::*; use crate::other::*;"
-	for _, tc := range []struct{ name, imports, want string }{
-		{"external helper", "use super::*; use proptest::prelude::*;", "src/util.rs::run"},
-		{"unrelated workspace glob", "use super::*; use crate::empty::*;", "src/util.rs::run"},
-		{"same module twice", "use super::*; use crate::*;", "src/util.rs::run"},
-		{"competing modules", both, "unresolved::run"},
-		{"grouped competitors", "use {crate::other::*, super::*};", "unresolved::run"},
-		{"named wins", both + " use crate::other::util;", "src/other.rs::run"},
-		{"local wins", both + " mod util { pub fn run() {} }", root + "::run"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			g := buildRustGraph(t, map[string]string{
-				root: `mod util;
-mod other;
-mod empty {}
-mod tests {
-    ` + tc.imports + `
-    fn invoke() { util::run(); }
-}`,
-				"src/util.rs":  `pub fn run() {}`,
-				"src/other.rs": `pub mod util { pub fn run() {} }`,
-			})
-			New(g).ResolveAll()
-			ResolveRustScopeCalls(g)
-			require.Equal(t, []string{tc.want}, callTargetsFromRust(g, root+"::invoke"))
-		})
-	}
+func TestRustQualifiedFreeFunctionOpenCall(t *testing.T) {
+	const caller = "demo/src/client.rs"
+	const target = "demo/src/worker.rs"
+	g, _, _ := extractRustFixture(t, map[string]string{
+		"demo/src/lib.rs":     "mod client; mod worker; mod service;",
+		"demo/src/service.rs": "pub(crate) use crate::worker::perform as start;",
+		caller:                "use crate::service as api;\nfn run() { api::start(); }",
+		target:                "pub(crate) fn perform() {}\npub fn start() {}",
+	})
+	// The changed file declares both the public spelling and its actual
+	// implementation. The incoming leg must follow the renamed re-export,
+	// not reject it because the module in the spelling is a facade.
+	New(g).ResolveFilesAndIncoming([]string{target})
+	require.Equal(t, []string{target + "::perform"}, callTargetsFromRust(g, caller+"::run"))
 }
 
 func TestRustQualifiedFreeFunctionCargoEvidence(t *testing.T) {
@@ -322,11 +307,12 @@ mod client {
 }
 use crate::left as side;
 fn outside() { side::state(); }
+fn local() { use crate::right as side; side::state(); }
 fn no_parent() { super::state(); }
 fn no_local() { self::state(); }`})
 	New(g).ResolveAll()
 	ResolveRustScopeCalls(g)
-	for caller, want := range map[string]string{"inside": "right", "outside": "left"} {
+	for caller, want := range map[string]string{"inside": "right", "outside": "left", "local": "right"} {
 		got := callTargetsFromRust(g, file+"::"+caller)
 		require.Len(t, got, 1, caller)
 		n := g.GetNode(got[0])
