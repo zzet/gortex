@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/zzet/gortex/internal/parser/languages"
 )
 
 // TestStaleLangsDetection proves both extractor-version precision and the
@@ -632,5 +634,19 @@ func TestTclAndTactExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, lang)); !reflect.DeepEqual(got, []string{lang}) {
 			t.Fatalf("an index without a %s version must restage %s only: got %v", lang, lang, got)
 		}
+	}
+}
+
+// TestFortranExtractorVersionReachesUnchangedFiles pins that every Fortran file
+// name carries the version, so an existing index reads them again once.
+func TestFortranExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, ext := range languages.NewFortranExtractor().Extensions() {
+		if got := merkleSaltFor("src/solver" + ext); !strings.Contains(got, "|fortran@2") {
+			t.Errorf("salt of a %s file: got %q", ext, got)
+		}
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "fortran"))
+	if !reflect.DeepEqual(got, []string{"fortran"}) {
+		t.Fatalf("an index without a Fortran version must restage Fortran only: got %v", got)
 	}
 }
