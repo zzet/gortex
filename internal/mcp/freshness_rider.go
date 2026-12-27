@@ -15,6 +15,7 @@ import (
 	wire "github.com/gortexhq/gcx-go"
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
@@ -1950,13 +1951,30 @@ func dropLargestFields(fields map[string]any, budget int) ([]byte, bool) {
 	return nil, false
 }
 
+// waitsForLabelledVerdict names the relation consumers that still answer, with
+// a pending label, when their require_fresh wait expires.
+func waitsForLabelledVerdict(name string) bool {
+	return name == "verify_change" || name == "get_edit_plan"
+}
+
+// withConsumerWaitDeadline fixes one deadline for the wait before such a
+// consumer's handler and the one inside it, so that a request without a
+// wait_deadline does not wait its default budget twice.
+func withConsumerWaitDeadline(ctx context.Context, name string, freshness requestFreshness) context.Context {
+	if !freshness.requireFresh || !waitsForLabelledVerdict(name) {
+		return ctx
+	}
+	return context.WithValue(ctx, freshSymbolDeadlineKey{}, freshness.effectiveDeadline(time.Now(), ctx))
+}
+
 func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp.CallToolRequest, freshness requestFreshness) *mcp.CallToolResult {
 	// These relation consumers own their scoped wait after lowering targets.
-	// An expired request yields their labelled verdict, not a pre-handler refusal.
-	switch name {
-	case "verify_change", "get_edit_plan", "change_contract", "preview_edit":
+	if name == "change_contract" || name == "preview_edit" {
 		return nil
 	}
+	// An expired request yields these consumers' labelled verdict, not a
+	// pre-handler refusal.
+	labelled := waitsForLabelledVerdict(name)
 	view := requestViewFromContext(ctx)
 	if !freshness.requireFresh || view != nil && view.readsOwnCheckout() {
 		return nil
@@ -1972,6 +1990,12 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 	}
 	if freshness.scope != "" {
 		scope = freshness.scope
+	}
+	if labelled {
+		for i := range ids {
+			ids[i] = s.resolveSymbolID(ctx, ids[i])
+		}
+		daemon.ReleaseMCPDispatchSlot(ctx)
 	}
 	started := time.Now()
 	deadline := freshness.effectiveDeadline(started, ctx)
@@ -1990,11 +2014,26 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 		}
 		if label.state == "failed" || !time.Now().Before(deadline) {
 			label.waited = recordProjectedWatchedWait(ctx, time.Since(started))
+			if labelled {
+				reason := freshReasonDeadlineExceeded
+				if label.state == "failed" {
+					reason = "graph_failed"
+				}
+				if view != nil {
+					view.mu.Lock()
+					view.freshness = &requestFreshnessOutcome{reason: reason, deadline: deadline, waited: label.waited}
+					view.mu.Unlock()
+				}
+				return nil
+			}
 			return label.requireFreshError()
 		}
 		select {
 		case <-ticker.C:
 		case <-ctx.Done():
+			if labelled {
+				return nil // the handler reports the cancellation
+			}
 			label.waited = recordProjectedWatchedWait(ctx, time.Since(started))
 			return label.requireFreshError()
 		}

@@ -1446,8 +1446,15 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	forwarded.Params.Arguments = normalized
 	forwarded.Params.RawArguments = nil
 	freshness := takeRequestFreshness(&forwarded)
+	ctx = withConsumerWaitDeadline(ctx, spec.Legacy, freshness)
 	if refusal := s.awaitWatchedFreshness(ctx, spec.Legacy, forwarded, freshness); refusal != nil {
 		return refusal, nil
+	}
+	// The middleware took its witnesses before this wait. The edit just waited
+	// for voids them, so the answer needs ones taken after it.
+	ctx, releaseExplicitFreshness := s.captureExplicitFreshness(ctx, forwarded)
+	if releaseExplicitFreshness != nil {
+		defer releaseExplicitFreshness()
 	}
 	ctx = withFacadeCall(ctx, spec)
 	ctx = withProjectedReadToolFacts(ctx, spec.Legacy)
