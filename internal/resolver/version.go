@@ -60,6 +60,7 @@ import (
 // JS/TS `.static` builtins use named-import / unshadowed-global receiver
 // evidence (and refuse shadowed or lowercase `buffer` bindings), and known
 // constructor receivers are encoded in unresolved To so same-line sites survive.
+// Rust links use declaration and scope evidence from the current extraction.
 // Rust factory chains bind only to a qualified, in-crate owner.
 // Rust Arc trait-object calls require evidence that wrapper methods cannot win.
 // Scoped Rust enum variant and payload references bind only with local owner evidence.
@@ -70,6 +71,9 @@ import (
 // Temporal const aliases resolve to convergence; Temporal aliases follow the
 // literal ambiguity rule. A Go field read or write whose only evidence is a
 // same-directory match among two or more same-named fields stays unresolved.
+// A layer build counts same-named Go fields in the same folder in the layer
+// below (excluding paths the layer changed or deleted), so a field read that a
+// new index leaves unresolved stays unresolved in the layer too.
 // Java string constants sharing a name with different values are dropped from
 // the Temporal const deref map, as Go constants are.
 // Working-tree layers withdraw a stdlib stub (and its emptied module) whose last
@@ -144,9 +148,18 @@ import (
 // repository when its own imports show the module path, not to an external package.
 // A Go or C# call whose method is away for a while is not linked to the only other
 // method of the name, and a Rust call on a value never binds to a function.
+// A commit or working-tree layer no longer hides the outgoing links that other
+// files record at a builtin or at an external symbol of the type checker, so
+// stored layers that hide them must rebuild.
+// The import of a dotted Python module (`import a.b`, `from a.b import f`) binds
+// to the module's file in the repository, not to an external package.
+// The parts of a C# `partial` type each keep their own outgoing links, so a save
+// or a deletion of one part leaves the links of the others.
+// Python calls through a relative import bind to the imported module even
+// when a sibling defines a function with the same name.
 // A save binds the callers waiting on a name that more references wait on than one
 // admission takes; a layer built before that has them unresolved.
-const ResolutionSemanticsVersion = 37
+const ResolutionSemanticsVersion = 39
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

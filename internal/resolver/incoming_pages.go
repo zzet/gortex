@@ -47,6 +47,15 @@ func parkedRows[T any](keys []string, rows map[string][]T) (parked []parkedKey) 
 	return parked
 }
 
+// countParked adds a reference that the pass has parked on key itself.
+func (f *incrementalFileFrontier) countParked(key string) {
+	if i := slices.IndexFunc(f.parkedRows, func(p parkedKey) bool { return p.key == key }); i >= 0 {
+		f.parkedRows[i].rows++
+		return
+	}
+	f.parkedRows = append(f.parkedRows, parkedKey{key: key, rows: 1})
+}
+
 // notingParked makes read note how many rows it returned for each key.
 func notingParked[T any](read func([]string) map[string][]T, parked *[]parkedKey) func([]string) map[string][]T {
 	return func(keys []string) map[string][]T {
@@ -303,7 +312,7 @@ func (r *Resolver) closeIncomingLeg(stats *ResolveStats, files, ownBound []strin
 	slices.Sort(ownBound)
 	for _, path := range slices.Compact(ownBound) {
 		if !stats.WriteRefused {
-			r.runFileAttributionPassesForFileLocked(path)
+			r.runFileAttributionPassesForFileLocked(path, stats)
 		}
 	}
 	if stats.WriteRefused {

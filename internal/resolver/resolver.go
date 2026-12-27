@@ -202,6 +202,8 @@ type ResolveStats struct {
 	// compared with a re-parsed file's pre-eviction parent surface.
 	ReboundParentTypes  []string `json:"-"`
 	ReboundCSharpParent bool     `json:"-"`
+	PartialTypeIDs      []string `json:"-"`
+	RebindPartialNames  []string `json:"-"`
 	boundParentTargets  map[string]map[ParentTarget]struct{}
 	// boundFiles names the files of every waiting reference that a pass over
 	// files or over names bound, except to something in the files the pass
@@ -226,6 +228,11 @@ type ResolveStats struct {
 	// reduction is visible. Zero (omitted) on the unscoped whole-graph path.
 	PendingBefore int `json:"pending_before,omitempty"`
 	PendingAfter  int `json:"pending_after,omitempty"`
+	// AttributionSkipped is set when ResolveAllContext returned before the
+	// attribution tail, including the C# partial merge. A full pass can also
+	// run with zero pending edges and still attribute, so callers must not
+	// treat PendingBefore == 0 as "the merge was skipped".
+	AttributionSkipped bool `json:"-"`
 	// IncomingAdmission* carry the bounded incoming-stub admission's
 	// completeness fact for this pass (graph.IncomingSourceAdmission). A file
 	// defining a common name parks unbound references from the whole corpus on
@@ -648,6 +655,10 @@ type Resolver struct {
 	// lookup at Warn in this pass; the pass's later failures log at Debug, so
 	// a failing store does not log one Warn line per edge.
 	namesMissFailLogged atomic.Bool
+	// lowerLayerFields, when set, answers the same-directory Go field
+	// ambiguity check against the layer beneath a sparse layer build. It is
+	// installed for that pass only (SetLowerLayerFieldLookup).
+	lowerLayerFields *lowerLayerFieldState
 
 	// Shared by parallel resolution workers and the subsequent guard jobs.
 	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
@@ -727,7 +738,11 @@ type Resolver struct {
 	// around one incremental file resolve; nil on every other pass.
 	priorDeclarations   map[string]DeclarationSurface
 	priorParentBindings map[string]PriorParentBinding
+	priorCSharpPartials []PriorCSharpPartial
 	incomingCarried     *incomingCarry
+	// parentsOfType keeps the answers of parentTypes; nil unless one step asks for
+	// the same types many times and changes no link meanwhile.
+	parentsOfType map[typeQuestion][]*graph.Node
 	// incomingRepos are the repositories whose files the running incoming pass is
 	// about; nil for any. incomingFiles are the files, if it knows them.
 	incomingRepos map[string]struct{}
@@ -2062,7 +2077,14 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 		return &ResolveStats{PendingBefore: pendingBefore, PendingAfter: pendingAfter}, pendingErr
 	}
 	if len(pending) == 0 && streamDone && !r.hasDeferredLSPRetryForScope() && !r.hasPendingTailWorkForScopeLocked() {
-		return &ResolveStats{PendingBefore: pendingBefore, PendingAfter: pendingAfter}, nil
+		return &ResolveStats{PendingBefore: pendingBefore, PendingAfter: pendingAfter, AttributionSkipped: true}, nil
+	}
+	// A sparse layer installs the field fallback lookup; collect every field
+	// name the pass can ask for and read the layer below once before workers
+	// start. If that cannot cover the pass, Pass 4 keeps the read unresolved.
+	r.prefetchLowerLayerFields(ctx)
+	if err := ctx.Err(); err != nil {
+		return &ResolveStats{PendingBefore: pendingBefore, PendingAfter: pendingAfter}, err
 	}
 
 	passIndexes := newResolveAllPassIndexes(r)
@@ -3163,7 +3185,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			if err := ctx.Err(); err != nil {
 				return resolveError(err)
 			}
-			r.runFileAttributionPassesForFileLocked(fp)
+			r.runFileAttributionPassesForFileLocked(fp, nil)
 			if tailWriteRefused {
 				break
 			}
@@ -4088,6 +4110,11 @@ func (r *Resolver) resolveFileAndIncoming(filePath string, stats *ResolveStats) 
 	// for the whole duration.
 	pendingStarted := time.Now()
 	frontier := r.collectIncrementalFileFrontier([]string{filePath})
+	r.parkOverriddenCalls(&frontier, stats)
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked([]string{filePath})
+		return
+	}
 	r.incomingCarried, r.incomingRepos, r.incomingFiles = frontier.carry, frontier.reposOf(), frontier.paths
 	defer func() { r.incomingCarried, r.incomingRepos, r.incomingFiles = nil, nil, nil }()
 	pending := frontier.pending
@@ -4106,7 +4133,7 @@ func (r *Resolver) resolveFileAndIncoming(filePath string, stats *ResolveStats) 
 		if r.hasPendingAttributionFilesLocked([]string{filePath}) {
 			r.buildDirIndexes()
 			defer r.clearDirIndexes()
-			r.runFileAttributionPassesForFileLocked(filePath)
+			r.runFileAttributionPassesForFileLocked(filePath, stats)
 			if stats.WriteRefused {
 				r.notePendingAttributionFilesLocked([]string{filePath})
 				return
@@ -4123,7 +4150,7 @@ func (r *Resolver) resolveFileAndIncoming(filePath string, stats *ResolveStats) 
 			r.attributeFrontierGoBuiltins(frontier)
 		}
 		if !stats.WriteRefused {
-			r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+			stats.recordPartialMerge(r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile))
 		}
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked([]string{filePath})
@@ -4167,7 +4194,7 @@ func (r *Resolver) resolveFileAndIncoming(filePath string, stats *ResolveStats) 
 	}
 	attributionStarted := time.Now()
 	r.incrementalDetached = map[string][]*graph.Edge{filePath: frontier.detached}
-	r.runFileAttributionPassesForFileLocked(filePath)
+	r.runFileAttributionPassesForFileLocked(filePath, stats)
 	r.incrementalDetached = nil
 	attributionDuration := time.Since(attributionStarted)
 	if stats.WriteRefused {
@@ -4583,6 +4610,12 @@ func (r *Resolver) resolveFilesAndIncomingPass(filePaths []string, stats *Resolv
 
 	finish = r.startIncrementalPhase(logger, "pending_collect")
 	frontier = r.collectIncrementalFileFrontier(filePaths)
+	r.parkOverriddenCalls(&frontier, stats)
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked(frontier.paths)
+		outcome = "write_refused"
+		return
+	}
 	stats.ownFiles = make(map[string]struct{}, len(frontier.paths))
 	for _, path := range frontier.paths {
 		stats.ownFiles[path] = struct{}{}
@@ -4644,7 +4677,7 @@ func (r *Resolver) resolveFilesAndIncomingPass(filePaths []string, stats *Resolv
 			defer r.clearDirIndexes()
 			finish = r.startIncrementalPhase(logger, "attribution")
 			r.prepareIncrementalAttributionCache(frontier)
-			r.runFileAttributionPassesForFilesLocked(frontier)
+			r.runFileAttributionPassesForFilesLocked(frontier, stats)
 			r.clearIncrementalAttributionCache()
 			attributionDuration = finish()
 			if stats.WriteRefused {
@@ -4666,7 +4699,7 @@ func (r *Resolver) resolveFilesAndIncomingPass(filePaths []string, stats *Resolv
 			r.attributeFrontierGoBuiltins(frontier)
 		}
 		if !stats.WriteRefused {
-			r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile)
+			stats.recordPartialMerge(r.mergeCSharpPartialTypesForFiles(frontier.nodesByFile))
 		}
 		if stats.WriteRefused {
 			r.notePendingAttributionFilesLocked(frontier.paths)
@@ -4733,7 +4766,7 @@ func (r *Resolver) resolveFilesAndIncomingPass(filePaths []string, stats *Resolv
 	}
 	finish = r.startIncrementalPhase(logger, "attribution")
 	r.prepareIncrementalAttributionCache(frontier)
-	r.runFileAttributionPassesForFilesLocked(frontier)
+	r.runFileAttributionPassesForFilesLocked(frontier, stats)
 	r.clearIncrementalAttributionCache()
 	attributionDuration = finish()
 	if stats.WriteRefused {
@@ -4877,7 +4910,7 @@ func (r *Resolver) resolveFileLocked(filePath string, stats *ResolveStats) {
 		r.notePendingAttributionFilesLocked([]string{filePath})
 		return
 	}
-	r.runFileAttributionPassesForFileLocked(filePath)
+	r.runFileAttributionPassesForFileLocked(filePath, stats)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked([]string{filePath})
 		return
@@ -5254,7 +5287,7 @@ func (r *Resolver) runFileAttributionPassesLocked() {
 // stay whole-graph; both are already batched and cheap. The pass ORDER
 // matches runFileAttributionPassesLocked: bare-name binding runs before
 // builtin attribution so a local named `len` shadows the builtin.
-func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string) {
+func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string, stats *ResolveStats) {
 	r.rebindGoMethodReceiversForFile(filePath)
 	if r.writeRefused() {
 		return
@@ -5280,7 +5313,7 @@ func (r *Resolver) runFileAttributionPassesForFileLocked(filePath string) {
 		return
 	}
 	nodesByFile := map[string][]*graph.Node{filePath: r.incrementalFileNodes(filePath)}
-	r.mergeCSharpPartialTypesForFiles(nodesByFile)
+	stats.recordPartialMerge(r.mergeCSharpPartialTypesForFiles(nodesByFile))
 	if r.writeRefused() {
 		return
 	}
@@ -5965,6 +5998,11 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// for calls edges, resolve as a function (original behavior).
 		if e.Kind == graph.EdgeInstantiates || e.Kind == graph.EdgeReferences {
 			r.resolveTypeOrFunc(e, target, stats)
+		} else if spec, _ := e.Meta["py_import_path"].(string); strings.HasPrefix(spec, graph.PyRelativeReexportSource) {
+			// A save that removes the target parks the call under its
+			// bare name. Keep that key for a later save, but only bind
+			// within the module the caller actually imported.
+			r.resolveExtern(e, spec, stats)
 		} else if rp, _ := e.Meta["rust_path"].(string); strings.Contains(rp, "::") {
 			// A Rust qualified path call (`MatchStrategy::new`,
 			// `crate::mod::baz`) keeps its full path in Meta["rust_path"].
@@ -6404,6 +6442,27 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	if strings.HasSuffix(e.FilePath, ".go") {
 		goImport = newGoForeignImport(importPath, callerRepo, r.goModules, r.goModulePaths, r.goModuleReplacements)
 	}
+	// A dotted Python module (`from pkg.consts import X`): the cascade below
+	// looks the dotted string up as a folder key and never finds it, so
+	// attribution would record its top-level package as a pypi module.
+	if callerLanguage == "python" && strings.Contains(importPath, ".") {
+		if to, firstParty := r.resolvePythonDottedImport(importPath, callerRepo); to != "" {
+			e.To = to
+			stats.Resolved++
+			return
+		} else if firstParty {
+			// External, not unresolved: a save skips every statement-level
+			// import of a file once one of them was unresolved before it
+			// (edgeShape gives them all one shape).
+			e.To = "external::" + importPath
+			if e.Meta == nil {
+				e.Meta = make(map[string]any)
+			}
+			e.Meta[pythonFirstPartyImportMeta] = true
+			stats.External++
+			return
+		}
+	}
 	const (
 		fallback = iota
 		folderMatch
@@ -6724,12 +6783,20 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 
-	if pick := r.rustUsedFunction(e, funcName, candidates); pick != nil {
+	if pick, blocked := r.rustUsedFunction(e, funcName, candidates); pick != nil {
 		e.To = pick.ID
 		e.Origin = graph.OriginASTResolved
 		e.Confidence = 0.9
+		if e.Meta == nil {
+			e.Meta = map[string]any{}
+		}
 		e.Meta["resolution"] = "rust_use"
 		stats.Resolved++
+		return
+	} else if blocked {
+		// An import in scope takes the name from another crate but reaches no
+		// candidate: a same-named function elsewhere must not take its place.
+		stats.Unresolved++
 		return
 	}
 
@@ -7394,6 +7461,7 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 	// receiver type is known.
 	var local *graph.Node
 	goFields := 0
+	localGoFieldID := ""
 	for _, c := range candidates {
 		if c.Kind != graph.KindField || r.dirFor(c.FilePath) != callerDir {
 			continue
@@ -7403,6 +7471,33 @@ func (r *Resolver) resolveFieldRef(e *graph.Edge, fieldName string, stats *Resol
 		}
 		if c.Language == "go" {
 			goFields++
+			localGoFieldID = c.ID
+		}
+	}
+	// A sparse layer carries only its change set and context, so a second
+	// same-folder field may live only in the layer below. Count it before
+	// accepting the one candidate this pass read; the same declaration seen
+	// in both layers counts once. Only Go fields use this fallback: when the
+	// pass has no Go field candidate (goFields == 0), the folder's only field
+	// belongs to another language and binds as before. When the batched lookup
+	// did not cover this pass (name cap, read failure, or no prefetch), treat
+	// the Go candidate as ambiguous so an unknown-receiver read stays
+	// unresolved instead of binding the one candidate the pass happened to
+	// carry.
+	if local != nil && goFields == 1 && r.lowerLayerFields != nil {
+		below, available := r.lowerLayerGoFields(r.callerRepoPrefix(e), fieldName)
+		if !available {
+			goFields = 2
+		} else {
+			for _, c := range below {
+				if r.dirFor(c.FilePath) != callerDir || c.ID == localGoFieldID {
+					continue
+				}
+				goFields++
+				if goFields > 1 {
+					break
+				}
+			}
 		}
 	}
 	if goFields > 1 {

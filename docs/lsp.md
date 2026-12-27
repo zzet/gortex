@@ -396,8 +396,8 @@ Tools the import has been run against:
 
 ## Lifecycle
 
-The router applies these defaults in `cmd/gortex/server.go` and
-`cmd/gortex/mcp.go`:
+The router applies these defaults in
+`internal/serverstack/shared_server.go`:
 
 | Knob              | Default      | What it does                                                                                          |
 | ----------------- | ------------ | ----------------------------------------------------------------------------------------------------- |

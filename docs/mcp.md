@@ -949,9 +949,15 @@ measurements separately; changing the mode does not establish a latency target.
 
 `readback_exact:true` means the written bytes can be used immediately; continue
 without polling. Graph relations and derived analyses can publish later. Check
-`graph_freshness` before acting on callers, usages, impact, or rename plans.
-Before a rename, deletion, or signature change, send `require_fresh:true`,
-`freshness_scope:"relations"`, and an absolute RFC3339 `wait_deadline`.
+`graph_freshness` and `complete` (not `fresh` alone) before acting on callers,
+usages, impact, or rename plans. Before a rename, deletion, or signature change,
+send `require_fresh:true`, `freshness_scope:"relations"`, and an absolute
+RFC3339 `wait_deadline`, and confirm that `graph_freshness` is `"fresh"` and
+`complete` is not `false`. An answer with `complete:false` never reports
+`fresh:true`; `fresh_reason` names the cause (`graph_<state>` such as
+`graph_pending` or `graph_failed` when a non-fresh `graph_freshness` state is
+present, or `incomplete_answer` when `complete:false` has no more specific
+graph state).
 `freshness_scope` accepts `file`, `relations`, and `derived` as request metadata;
 it is intentionally absent from tool schemas. Text and declaration capability
 scopes do not select a publication tier.
@@ -960,6 +966,13 @@ Pending or failed answers carry a visible tier line in text/TOON/compact output;
 GCX preserves its `GCX1` header and places the line immediately after it. JSON
 carries the same fields in its freshness block. An idle fresh answer gains no
 fields. Never classify a symbol as dead while its file is pending.
+
+When the graph lags, `read_file` and `read.file` report `content_freshness:"exact"`
+in JSON `freshness` and text `_meta.freshness` for unmodified disk text, including
+complete line windows. This excludes compressed or redacted text, editor buffers
+and committed views. A changed mtime no longer marks that text `stale:true`. It sets
+`graph_freshness:"pending"` if no publication tier already reports the lag.
+Check `graph_freshness` and `complete` before relying on graph results.
 
 `mutation_status` reads live `ack_at`, `file_graph_at`, `relations_at`, and
 `derived_at` stamps when a watcher ticket or a linked checkout's publication
@@ -1153,7 +1166,7 @@ Identical concurrent `detect_changes` calls on a repository's primary checkout s
 
 ## Proactive safety
 
-`verify_change` covers functions and methods only. A field, type or other symbol is reported in `errors` as unsupported.
+`verify_change` checks functions and methods. For a Rust struct or enum, pass the proposed declaration in `new_signature` to check the shape against indexed uses. Other unsupported symbols are reported in `errors`.
 
 | Tool | Description |
 |------|-------------|
@@ -1234,6 +1247,47 @@ Follow `next_cursor` until absent. `patch.returned_files` counts files on
 non-UTF-8 diff is listed without hunks and with an `unavailable_reason`.
 If `patch.unavailable_files` is nonzero, `patch.complete` stays false even
 on the last page. Resolve or exclude those files to read a complete selection.
+
+Git patch headers include full blob IDs. To navigate from a hunk to the
+symbols its edits touch, add `options.include_symbols:true`:
+
+```json
+{"operation":"patch","source":{"base":"main"},"options":{"paths":["src/**"],"include_symbols":true}}
+```
+
+Each hunk's `symbols` is a sorted list of exact IDs, not names. GCX shows
+`symbol_count` and links `review_patch.symbols` rows by `hunk_id`. Context
+lines do not count. One edit can touch several symbols, and a symbol can
+occur in several hunks. For the reverse direction, copy IDs from a hunk,
+`pack.changed[].id` or `diff_context` into `source.symbols`:
+
+```json
+{"operation":"patch","source":{"base":"main","symbols":["src/cart.go::Total","src/cart.go::Discount"]},"options":{"paths":["src/**"]}}
+```
+
+Supply up to 64 IDs. This selects the union of matching hunks, intersected
+with `paths`, `exclude_paths` and `hunk_ids`. Only file sides that can match
+those IDs need graph evidence. An unrelated unindexed or deleted file does
+not block the selection. Resume with the same selectors. A change to
+which requested IDs match which hunks requires restarting without a cursor;
+annotations alone do not change hunk IDs or invalidate a cursor. Classic
+clients pass `symbols` and `include_symbols` at the top level.
+
+Check `graph.complete` and `graph.reasons` (`graph_complete` and
+`graph_reasons` in GCX) separately from `patch.complete`. Git additions
+and replacements require an indexed post-image matching the selected
+checkout and Git blob. A deletion-only edit needs the old file's indexed
+content, never the nearby current lines. Old sides and pasted diffs can be
+verified only when the patch supplies the entire relevant image. Missing,
+pending or stale graph data can leave out IDs. Pages prefer whole hunks
+with their IDs. If even one won't fit, `annotations_omitted` means the page
+prioritized text over the IDs. An uncertain symbol filter
+returns an error with `data.path_only_request`; retry it in the same view.
+
+To investigate a declaration, use its ID as `target.symbol` with
+`relations(operation:"callers")`, `change(operation:"tests")` or
+`change(operation:"impact")` for risk. These are separate requests;
+reading a patch does not run them.
 
 When graph impact sets a HIGH or CRITICAL file tier, `risk_driver` in
 `file_risk` identifies the changed symbol that accounts for the tier and shows
@@ -1443,7 +1497,7 @@ Editor extensions push in-flight (unsaved) buffers as **overlays**. Gortex compo
 | `overlay_drop_branch` | Delete a named branch — refuses to drop the active branch or the implicit `main` |
 | `compare_branches` | Run `find_usages` / `get_callers` / `get_call_chain` / `get_dependencies` / `get_dependents` against two branches and report each side plus the delta |
 
-HTTP transport mirrors the surface at `/v1/overlay/sessions/*`. The `/v1/tools/<name>` entry point resolves the caller's real session identity from `Mcp-Session-Id` (preferred) or `?session_id=` — this identity drives every per-session subsystem: tool-policy gating, token-stats accounting, notes/memory scoping, and so on. `X-Gortex-Overlay-Session`, when present, names an overlay cohort *within* the caller's own session (e.g. a CI harness orchestrating several overlay scopes from one connection) and scopes *only* overlay state — it never substitutes for the real session identity anywhere else. The session id is the capability and the cohort is a name under it: cohort state is stored under `<session-id>/<cohort>`, so naming the same cohort from another session reaches a different, empty overlay, never the first session's. The header is refused unless the request also carries a session id the daemon minted and still holds: with no session id the response is HTTP 400 `overlay_cohort_requires_session`, and with an unknown, expired, or ended one it is HTTP 404 `overlay_cohort_session_unknown`; a refused request creates no session and no overlay state. A cohort name is 1–64 letters, digits, `.`, `_` or `-`, starting with a letter or digit; any other name, in particular one containing `/`, gets HTTP 400 `overlay_cohort_invalid`. (The `gortex mcp --server-api` surface mints no MCP sessions, so it refuses every cohort.) Without the header, overlay state binds to the bare session id exactly as before. When the MCP session ends, `ReleaseSession` drops its own overlay and every `<session-id>/*` cohort it owns. One caveat: a request that passed the session check just before the session ended can still recreate its overlay or cohort after the drop; that state then lives until the idle TTL. A session's `/v1` calls do not refresh the MCP session's own idle timeout, so a harness that drives only `/v1` sees its session (and with it its cohorts) expire after the MCP idle window and then gets HTTP 404 `overlay_cohort_session_unknown`; keep the `/mcp` session alive or open a new one. The `/v1/overlay/sessions/*` routes stay bound to a session id and take no cohort: an id containing `/` (including an escaped `%2F`) is refused with HTTP 400, as is `POST /v1/overlay/sessions` with such a `session_id`. The same holds for `pr_review_context`'s explicit `session_id`; to simulate on a cohort, name it with the header instead. Idle TTL is a fail-safe (default 30 m, configurable via `GORTEX_OVERLAY_IDLE_TTL`); every tool call against a live overlay refreshes it.
+HTTP transport mirrors the surface at `/v1/overlay/sessions/*`. The `/v1/tools/<name>` entry point resolves the caller's real session identity from `Mcp-Session-Id` (preferred) or `?session_id=` — this identity drives every per-session subsystem: tool-policy gating, token-stats accounting, notes/memory scoping, and so on. `X-Gortex-Overlay-Session`, when present, names an overlay cohort *within* the caller's own session (e.g. a CI harness orchestrating several overlay scopes from one connection) and scopes *only* overlay state — it never substitutes for the real session identity anywhere else. The session id is the capability and the cohort is a name under it: cohort state is stored under `<session-id>/<cohort>`, so naming the same cohort from another session reaches a different, empty overlay, never the first session's. The header is refused unless the request also carries a session id the daemon minted and still holds: with no session id the response is HTTP 400 `overlay_cohort_requires_session`, and with an unknown, expired, or ended one it is HTTP 404 `overlay_cohort_session_unknown`; a refused request creates no session and no overlay state. A cohort name is 1–64 letters, digits, `.`, `_` or `-`, starting with a letter or digit; any other name, in particular one containing `/`, gets HTTP 400 `overlay_cohort_invalid`. (The `gortex mcp --server` surface mints no MCP sessions, so it refuses every cohort.) Without the header, overlay state binds to the bare session id exactly as before. When the MCP session ends, `ReleaseSession` drops its own overlay and every `<session-id>/*` cohort it owns. One caveat: a request that passed the session check just before the session ended can still recreate its overlay or cohort after the drop; that state then lives until the idle TTL. A session's `/v1` calls do not refresh the MCP session's own idle timeout, so a harness that drives only `/v1` sees its session (and with it its cohorts) expire after the MCP idle window and then gets HTTP 404 `overlay_cohort_session_unknown`; keep the `/mcp` session alive or open a new one. The `/v1/overlay/sessions/*` routes stay bound to a session id and take no cohort: an id containing `/` (including an escaped `%2F`) is refused with HTTP 400, as is `POST /v1/overlay/sessions` with such a `session_id`. The same holds for `pr_review_context`'s explicit `session_id`; to simulate on a cohort, name it with the header instead. Idle TTL is a fail-safe (default 30 m, configurable via `GORTEX_OVERLAY_IDLE_TTL`); every tool call against a live overlay refreshes it.
 
 ## Speculative execution
 

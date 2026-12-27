@@ -920,7 +920,7 @@ func uninstallSystemd(w io.Writer, run serviceRunner, activeState func() (string
 	case state != "inactive" && state != "failed":
 		return fmt.Errorf("the service is still %s; run `systemctl --user stop %s`, then `gortex daemon uninstall-service` again", state, daemonServiceName)
 	case installed && disableErr != nil:
-		return fmt.Errorf("systemctl disable: %w; %s was not removed", disableErr, path)
+		return fmt.Errorf("systemctl disable: %w; %s was not removed; run this again as the user who installed the service, or remove the file by hand", disableErr, path)
 	}
 
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {

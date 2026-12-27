@@ -172,13 +172,13 @@ func (idx *Indexer) pointResolutionInputsUnchanged(filePath string) bool {
 //
 // relPath / src are the pre-repo-prefix path and the (transformed) content;
 // the persisted file_path is repo-prefixed so it matches the graph node ids.
-// The file's prior row is deleted first so a reindex replaces it cleanly.
+// The write is one upsert, so it replaces the file's prior row.
 func (idx *Indexer) persistFileMeta(relPath string, src []byte, result *parser.ExtractionResult) {
 	row, ok := idx.prepareFileMeta(relPath, src, result)
 	if !ok {
 		return
 	}
-	persistFileMetaRows(idx.graph, idx.repoPrefix, []graph.FileMetaRow{row})
+	idx.persistFileMetaRows(idx.graph, []graph.FileMetaRow{row})
 }
 
 func (idx *Indexer) prepareFileMeta(relPath string, src []byte, result *parser.ExtractionResult) (graph.FileMetaRow, bool) {
@@ -208,19 +208,18 @@ func (idx *Indexer) prepareFileMeta(relPath string, src []byte, result *parser.E
 	}, true
 }
 
-func persistFileMetaRows(target graph.Store, repoPrefix string, rows []graph.FileMetaRow) {
+// persistFileMetaRows replaces the metadata rows of the files in rows. There is
+// one row per file, so the upsert is the whole replacement. A failure leaves
+// the prior rows in place and is logged.
+func (idx *Indexer) persistFileMetaRows(target graph.Store, rows []graph.FileMetaRow) {
 	fw, ok := target.(graph.FileMetaWriter)
 	if !ok || len(rows) == 0 {
 		return
 	}
-	files := make([]string, 0, len(rows))
-	for _, row := range rows {
-		if row.FilePath != "" {
-			files = append(files, row.FilePath)
-		}
+	if err := fw.SetFileMetas(idx.repoPrefix, rows); err != nil {
+		idx.logger.Warn("indexer: persist file metadata failed; keeping the prior rows",
+			zap.String("repo", idx.repoPrefix), zap.Int("files", len(rows)), zap.Error(err))
 	}
-	_ = fw.DeleteFileMetasByFiles(repoPrefix, files)
-	_ = fw.SetFileMetas(repoPrefix, rows)
 }
 
 // setReparsePendingEnrichment sets or clears
@@ -255,11 +254,17 @@ func (b *reparsePendingEnrichmentBatch) recordResolveStats(stats *resolver.Resol
 // hierarchy frontier. Carry the successfully applied resolver observations to
 // the same mutation's derived pass rather than widening every save.
 func (b *reparsePendingEnrichmentBatch) recordParentRebinds(stats *resolver.ResolveStats) {
-	if b == nil || stats == nil || len(stats.ReboundParentTypes) == 0 {
+	if b == nil || stats == nil {
 		return
 	}
-	b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.ReboundParentTypes...)
-	b.reboundCSharpParent = b.reboundCSharpParent || stats.ReboundCSharpParent
+	if len(stats.ReboundParentTypes) > 0 {
+		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.ReboundParentTypes...)
+		b.reboundCSharpParent = b.reboundCSharpParent || stats.ReboundCSharpParent
+	}
+	if len(stats.PartialTypeIDs) > 0 {
+		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.PartialTypeIDs...)
+		b.reboundCSharpParent = true
+	}
 }
 
 // A refused pass may never reach the outgoing parent-target comparison (even
@@ -358,7 +363,12 @@ type reparsePendingEnrichmentBatch struct {
 	reboundParentTypes  []string
 	reboundCSharpParent bool
 	priorParentBindings map[string]resolver.PriorParentBinding
-	resolution          resolutionCompletion
+	priorCSharpPartials []resolver.PriorCSharpPartial
+	// rebindPartialNames are canonical partial names whose incoming references
+	// must be rebound after a deferred catch-up. The deletion path reconciles
+	// immediately, but the name pass waits until the catch-up resolves.
+	rebindPartialNames []string
+	resolution         resolutionCompletion
 	// resolutionFenced records that this mutation already cleared the stored
 	// alias digest (resolution_inputs.go ensureResolutionFenced), so later
 	// binding writers of the same mutation need not fence again.

@@ -344,7 +344,7 @@ gortex daemon server remove work
 
 Stored in `~/.gortex/servers.toml`. Local-socket and remote-HTTPS targets both work. The auth token is read from the named env var on demand — never written to disk.
 
-For the full configuration reference (slug precedence chain, `projects:` block, exclude layering, daemon tuning knobs), see [README → Multi-Repo Workspaces](../README.md#multi-repo-workspaces).
+For the full configuration reference (slug precedence chain, `projects:` block, exclude layering, daemon tuning knobs), see [Multi-repo workspaces](multi-repo.md).
 
 ## Getting Help
 
