@@ -28,15 +28,15 @@ type rustAliasEntry struct {
 }
 
 type rustTypeAliasIndex struct {
+	examples *rustExampleCache
+	evidence rustExampleEvidence
+
 	uses       map[rustAliasKey][]rustUseBinding // keyed by repo and file; name is empty
 	opaqueUses map[rustAliasKey]bool
 	rootUses   map[rustAliasKey]rustAliasEntry
 	local      map[rustAliasKey]rustAliasEntry
 	exported   map[rustExportAliasKey]rustAliasEntry
 	foreign    map[rustAliasKey]bool // imported libraries, keyed by file and crate name
-
-	examples *rustExampleCache
-	evidence rustExampleEvidence
 }
 
 type rustUseBinding struct {
@@ -58,9 +58,9 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 		rootUses:   make(map[rustAliasKey]rustAliasEntry),
 		local:      make(map[rustAliasKey]rustAliasEntry),
 		exported:   make(map[rustExportAliasKey]rustAliasEntry),
-		examples:   &rustExampleCache{},
-		evidence:   rustExampleEvidence{get: g.GetNode, out: g.GetOutEdges},
 	}
+	idx.examples = &rustExampleCache{}
+	idx.evidence = rustExampleEvidence{get: g.GetNode, out: g.GetOutEdges}
 	names := make(rustLibraryNames)
 	var page []*graph.Edge
 	for edge := range g.EdgesByKind(graph.EdgeImports) {
