@@ -967,6 +967,13 @@ GCX preserves its `GCX1` header and places the line immediately after it. JSON
 carries the same fields in its freshness block. An idle fresh answer gains no
 fields. Never classify a symbol as dead while its file is pending.
 
+When the graph lags, `read_file` and `read.file` report `content_freshness:"exact"`
+in JSON `freshness` and text `_meta.freshness` for unmodified disk text, including
+complete line windows. This excludes compressed or redacted text, editor buffers
+and committed views. A changed mtime no longer marks that text `stale:true`. It sets
+`graph_freshness:"pending"` if no publication tier already reports the lag.
+Check `graph_freshness` and `complete` before relying on graph results.
+
 `mutation_status` reads live `ack_at`, `file_graph_at`, `relations_at`, and
 `derived_at` stamps when a watcher ticket or a linked checkout's publication
 observed them. Missing stamps mean unobserved work. A linked checkout publishes
