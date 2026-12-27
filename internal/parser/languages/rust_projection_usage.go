@@ -69,6 +69,10 @@ func rustChildInField(parent *sitter.Node, field string, child *sitter.Node) boo
 
 func rustIsMethodFunction(fieldExpr *sitter.Node) bool {
 	p := fieldExpr.Parent()
+	// In v.method::<T>() the turbofish wraps the selector, not v.
+	if p != nil && p.Type() == "generic_function" {
+		fieldExpr, p = p, p.Parent()
+	}
 	return p != nil && p.Type() == "call_expression" && rustChildInField(p, "function", fieldExpr)
 }
 
@@ -371,6 +375,15 @@ func (s *rustProjectionScanner) recordTokenTree(tree *sitter.Node) {
 				if j+1 >= n {
 					j = n
 					break
+				}
+				// A method (with or without a turbofish) consumes the
+				// receiver. Keep any fields leading up to it, not its name.
+				if j+2 < n {
+					next := tree.Child(j + 2)
+					if next.Type() == "::" || next.Type() == "token_tree" && next.Child(0).Type() == "(" {
+						j = n
+						break
+					}
 				}
 				field := text(tree.Child(j + 1))
 				switch {

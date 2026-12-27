@@ -93,6 +93,22 @@ fn sink(_: u8) {}
 	assert.Contains(t, stamp, "i:1,f:title")
 }
 
+func TestRustProjectionStopsAtMethodSelectors(t *testing.T) {
+	result, err := NewRustExtractor().Extract("main.rs", []byte(`
+fn caller() {
+    let _ = make_iter().collect::<Vec<_>>();
+    let stored = make_payload();
+    assert!(stored.items.is_empty());
+    assert_eq!(stored.rows.collect::<Vec<_>>(), expected);
+}
+`))
+	require.NoError(t, err)
+	stamp, _ := rustProjectionStampFor(t, result.Edges, "make_iter")
+	require.Empty(t, stamp)
+	stamp, _ = rustProjectionStampFor(t, result.Edges, "make_payload")
+	require.Equal(t, "f:items;u\nf:rows;u", stamp)
+}
+
 func TestRustProjectionStoredBindingThroughProjection(t *testing.T) {
 	src := []byte(`
 fn caller() {
