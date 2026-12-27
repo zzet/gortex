@@ -311,12 +311,22 @@ func TestRustCallsWithoutTheirMethodStayOpenAmongRepositories(t *testing.T) {
 		t.Run(function, func(t *testing.T) {
 			files := map[string]string{
 				"app/src/lib.rs": "pub mod cell;\npub mod side;\npub mod user;\n", "app/src/cell.rs": with, "app/src/side.rs": "// nothing\n",
-				"app/src/user.rs": "extern crate lib;\npub fn go() {\n    cells()[0].turn();\n}\n",
+				"app/src/user.rs": "extern crate lib;\nuse crate::cell::Cell;\npub fn go(cell: &Cell) { cell.turn(); }\npub fn unknown() { cells()[0].turn(); }\n",
 				"lib/Cargo.toml":  "[package]\nname = \"lib\"\n", "lib/src/lib.rs": "// nothing\n",
 			}
 			files[function] = "pub fn turn() {}\n"
 			w := newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
 			turn := func() (to string) {
+				// There is no declaration of cells() or its element type.
+				// A unique method name cannot prove this second receiver.
+				var unknown []string
+				for _, e := range w.store.GetOutEdges("app/src/user.rs::unknown") {
+					if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.To, "turn") {
+						unknown = append(unknown, e.To)
+					}
+				}
+				require.Len(t, unknown, 1)
+				require.True(t, graph.IsUnresolvedTarget(unknown[0]), unknown[0])
 				for _, e := range w.store.GetOutEdges("app/src/user.rs::go") {
 					if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.To, "turn") {
 						to += e.To
@@ -388,41 +398,54 @@ func TestCheckedCallsAfterALineAboveTheirOverload(t *testing.T) {
 	}
 }
 
-// The type checker for Rust knows the type of Change { by: 1 }, but not that of a field.
+// Proven receiver links (a field of known type, a struct literal)
+// bind at index and follow their evidence through deletion and
+// restore; a genuinely untyped call beside them never drifts to a
+// same-named decoy.
 func TestOpenRustCallsBesideACheckedOneAfterADeletion(t *testing.T) {
+	const cellBody = "pub struct Cell { pub fg: crate::color::Color }\n"
 	w := newStartWorkspace(t, map[string]string{
 		"app/src/lib.rs":   "pub mod cell;\npub mod color;\npub mod user;\n",
-		"app/src/cell.rs":  "pub struct Cell { pub fg: crate::color::Color }\n",
+		"app/src/cell.rs":  cellBody,
 		"app/src/color.rs": "pub struct Color(pub u8);\nimpl Color {\n    pub fn turn(self) {}\n}\n",
-		"app/src/user.rs": "use crate::cell::Cell;\npub fn go(cell: Cell) {\n    cell.fg.turn();\n    Change { by: 1 }.turn();\n    cell.fg.turn();\n}\n" +
+		"app/src/user.rs": "use crate::cell::Cell;\npub fn go(cell: Cell) {\n    cell.fg.turn();\n    Change { by: 1 }.turn();\n    cell.fg.turn();\n    unknown().turn();\n}\n" +
 			"pub struct Change { pub by: u8 }\nimpl Change {\n    pub fn turn(self) {}\n}\n",
 	}, languages.NewRustExtractor())
-	const caller, checked = "app/src/user.rs::go", "app/src/user.rs::Change.turn"
-	var open string
-	var calls []*graph.Edge
-	for _, e := range w.store.GetOutEdges(caller) {
-		if e.Kind == graph.EdgeCalls {
-			require.True(t, graph.IsUnresolvedTarget(e.To))
-			open = e.To
-			if e.Line == 4 {
-				e.To, e.Origin, e.Confidence = checked, graph.OriginASTResolved, 0.95
+	const caller = "app/src/user.rs::go"
+	const colorTurn = "app/src/color.rs::Color.turn"
+	const changeTurn = "app/src/user.rs::Change.turn"
+	got := func() map[int]string {
+		byLine := make(map[int]string)
+		for _, e := range w.store.GetOutEdges(caller) {
+			if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.To, "turn") {
+				byLine[e.Line] = e.To
 			}
-			calls = append(calls, e)
 		}
+		return byLine
 	}
-	require.Len(t, calls, 3)
-	require.True(t, w.store.RemoveEdge(caller, open, graph.EdgeCalls))
-	w.store.AddBatch(nil, calls)
+	initial := got()
+	require.Equal(t, colorTurn, initial[3], "field-proven link must bind")
+	require.Equal(t, changeTurn, initial[4], "literal-proven link must bind")
+	require.Equal(t, colorTurn, initial[5], "field-proven link must bind")
+	require.True(t, graph.IsUnresolvedTarget(initial[6]), initial[6])
+	open := initial[6]
 
 	gone := filepath.Join(w.repos[0].Path, "src/cell.rs")
 	require.NoError(t, os.Remove(gone))
 	_, err := w.mi.IncrementalReindexRepo("app", []string{gone})
 	require.NoError(t, err)
-	got := map[int]string{}
-	for _, e := range w.store.GetOutEdges(caller) {
-		if e.Kind == graph.EdgeCalls {
-			got[e.Line] = e.To
-		}
-	}
-	require.Equal(t, map[int]string{3: open, 4: checked, 5: open}, got)
+	after := got()
+	require.True(t, graph.IsUnresolvedTarget(after[3]) && after[3] != changeTurn, after[3])
+	require.True(t, graph.IsUnresolvedTarget(after[5]) && after[5] != changeTurn, after[5])
+	require.Equal(t, changeTurn, after[4])
+	require.Equal(t, open, after[6])
+
+	bumpMtime(t, gone, cellBody)
+	_, err = w.mi.IncrementalReindexRepo("app", []string{gone})
+	require.NoError(t, err)
+	restored := got()
+	require.Equal(t, colorTurn, restored[3], "restored field evidence must rebind")
+	require.Equal(t, changeTurn, restored[4])
+	require.Equal(t, colorTurn, restored[5], "restored field evidence must rebind")
+	require.Equal(t, open, restored[6])
 }

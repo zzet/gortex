@@ -103,6 +103,37 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 	if len(page) != 0 {
 		idx.addImportPage(g, page, names, usePath)
 	}
+	// A scoped store enumerates outgoing imports only for changed files.
+	// Field types belong to their declaring modules, which can be outside
+	// that set. Read their imports in a batch, using the same alias rules.
+	store := g
+	if batch, ok := store.(*frameworkEdgeBatchStore); ok {
+		store = batch.Store
+	}
+	if scoped, ok := store.(*frameworkScopedStore); ok && len(scoped.scope.filePaths) != 0 {
+		files := make(map[string]struct{})
+		for n := range g.NodesByKind(graph.KindField) {
+			if _, local := scoped.scope.fileSet[n.FilePath]; !local && n.Language == "rust" {
+				files[n.FilePath] = struct{}{}
+			}
+		}
+		if len(files) > 0 {
+			rows := graph.OutEdgesByNodeIDsOfKinds(g, sortedKeys(files), []graph.EdgeKind{graph.EdgeImports})
+			page = page[:0]
+			for _, edges := range rows {
+				for _, edge := range edges {
+					target, _, _ := strings.Cut(edge.To, "::")
+					if _, included := scoped.scope.fileSet[target]; included {
+						continue // already in the incoming scope
+					}
+					page = append(page, edge)
+				}
+			}
+			if len(page) > 0 {
+				idx.addImportPage(g, page, names, usePath)
+			}
+		}
+	}
 	if len(idx.local) == 0 && len(idx.exported) == 0 && len(idx.uses) == 0 && len(idx.opaqueUses) == 0 && len(idx.foreign) == 0 && len(idx.externs) == 0 && len(idx.globExports) == 0 {
 		return nil
 	}
