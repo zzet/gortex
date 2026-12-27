@@ -23,8 +23,7 @@ func (r *VerifyResult) checkRustReturns(g graph.Reader, node *graph.Node, old, p
 		use, _ := e.Meta["rust_return_consumer"].(string)
 		// A tuple pattern or for loop is evidence even when both return
 		// types are opaque aliases. A method named map alone is not.
-		if !knownShape && use != "tuple" && use != "for" && use != "condition" && use != "await_condition" &&
-			use != "negated_condition" && use != "negated_await_condition" {
+		if !knownShape && use != "tuple" && use != "for" && !rustIsConditionConsumer(use) {
 			continue
 		}
 		if checked == MaxVerifiedCallers {
@@ -58,7 +57,7 @@ func (r *VerifyResult) checkRustReturns(g graph.Reader, node *graph.Node, old, p
 }
 
 func rustReturnMismatch(e *graph.Edge, use string, old, proposed rustparams.ReturnShape) (string, bool) {
-	if use == "condition" || use == "await_condition" || use == "negated_condition" || use == "negated_await_condition" {
+	if rustIsConditionConsumer(use) {
 		return rustConditionMismatch(use, proposed)
 	}
 	before, after := old.Value, proposed.Value

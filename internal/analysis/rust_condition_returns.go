@@ -2,6 +2,14 @@ package analysis
 
 import "github.com/zzet/gortex/internal/parser/rustparams"
 
+func rustIsConditionConsumer(use string) bool {
+	switch use {
+	case "condition", "await_condition", "negated_condition", "negated_await_condition":
+		return true
+	}
+	return false
+}
+
 // A direct bool-condition site (stamped "condition"/"await_condition"
 // by the Rust extractor) requires the call's value — after .await for
 // the latter — to be bool. The verdict comes only from the proposed
@@ -15,6 +23,8 @@ import "github.com/zzet/gortex/internal/parser/rustparams"
 // concrete std type is not Not-output-bool either, while an unknown
 // type may implement Not itself and therefore stays unresolved.
 func rustConditionMismatch(use string, proposed rustparams.ReturnShape) (string, bool) {
+	// Awaited kinds judge by the awaited evidence; direct and negated
+	// kinds fall through to the Bool evidence below.
 	if use == "await_condition" || use == "negated_await_condition" {
 		evidence := proposed.AwaitedBool
 		if proposed.Async {

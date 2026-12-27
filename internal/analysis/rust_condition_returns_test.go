@@ -17,7 +17,7 @@ func TestVerifyChanges_RustConditionReturns(t *testing.T) {
 		after       string // proposed values() signature
 		caller      string // caller declaration prefix; empty means a sync fn run
 		body        string
-		want        string // "violation", "clean" or "unknown"
+		want        string // "violation", "clean", "unknown" or "nocondition"
 		violations  int
 		errContains string
 	}{
@@ -54,7 +54,7 @@ func TestVerifyChanges_RustConditionReturns(t *testing.T) {
 		{"match scrutinee is not a condition", "", "fn values() -> " + result, "", "match crate::values() { _ => {} }", "clean", 0, ""},
 		{"discarded is not a condition", "", "fn values() -> " + result, "", "crate::values();", "clean", 0, ""},
 		{"assigned is not a condition", "", "fn values() -> " + result, "", "let _v = crate::values();", "clean", 0, ""},
-		{"awaited comparison is not a condition", asyncValues, "async fn values() -> " + result, "async fn run()", "if crate::values().await == true {}", "clean", 0, ""},
+		{"awaited comparison is not a condition", asyncValues, "async fn values() -> " + result, "async fn run()", "if crate::values().await == true {}", "nocondition", 0, ""},
 		{"opaque alias proposed", "", "fn values() -> Flag", "", "if crate::values() {}", "unknown", 0, "condition consumer type unresolved"},
 		{"negated opaque alias proposed", "", "fn values() -> Flag", "", "if !crate::values() {}", "unknown", 0, "negated_condition consumer type unresolved"},
 		{"qualified lookalike proposed", "", "fn values() -> other::Result<bool, String>", "", "if crate::values() {}", "unknown", 0, "condition consumer type unresolved"},
@@ -89,6 +89,13 @@ func TestVerifyChanges_RustConditionReturns(t *testing.T) {
 				require.True(t, r.Clean, "%+v", r)
 				require.Empty(t, r.Violations, "%+v", r)
 				require.Empty(t, r.Errors, "%+v", r)
+			case "nocondition":
+				// A comparison can leave the projection's compatibility
+				// unknown, but it does not require the operand to be bool.
+				require.Empty(t, r.Violations, "%+v", r)
+				for _, err := range r.Errors {
+					require.Contains(t, err, "Rust return projection await")
+				}
 			case "unknown":
 				require.False(t, r.Clean, "%+v", r)
 				require.Empty(t, r.Violations, "%+v", r)
