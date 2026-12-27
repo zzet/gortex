@@ -150,3 +150,28 @@ func TestBuildGraphArtifacts_PreservesCallerPathSpelling(t *testing.T) {
 		t.Errorf("edge file path = %q, want %q", edges[0].FilePath, rel)
 	}
 }
+
+func TestMatchFile_GitHubPathPatterns(t *testing.T) {
+	cases := []struct {
+		pattern, path string
+		owned         bool
+	}{
+		{"docs/*", "docs/getting-started.md", true},
+		{"docs/*", "docs/build-app/troubleshooting.md", false},
+		{"docs/*", "src/docs/readme.md", false},
+		{"/docs/*", "docs/build-app/troubleshooting.md", false},
+		{"/*", "README.md", true},
+		{"/*", "src/main.go", false},
+		{"**/*", "src/main.go", true},
+		{"internal/auth/", "internal/auth/jwt.go", true},
+		{"internal/auth/", "vendor/x/internal/auth/jwt.go", false},
+		{"apps/", "src/apps/main.go", true},
+		{"**/logs", "build/logs/a.log", true},
+	}
+	for _, tc := range cases {
+		rules := Parse([]byte(tc.pattern + " @owner\n"))
+		if got := MatchFile(tc.path, rules) != nil; got != tc.owned {
+			t.Errorf("pattern %q, path %q: owned = %v, want %v", tc.pattern, tc.path, got, tc.owned)
+		}
+	}
+}
