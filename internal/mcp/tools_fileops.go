@@ -795,8 +795,9 @@ func (s *Server) guardRepoRoots(ctx context.Context) []string {
 //
 // A dropped root still counts as known, so a boundary whose only root was
 // swapped stays enforced instead of falling back to "nothing to enforce".
-// The single-repo indexer root and a routed view's checkout root are not
-// tracked entries and are not re-checked.
+// The single-repo indexer root is not a tracked entry and is not re-checked. A
+// routed view's checkout root was checked when this request selected the
+// checkout (verifyCheckoutFolder).
 func (s *Server) guardRepoRootSet(ctx context.Context) (roots []string, known bool) {
 	add := func(root string, tracked bool) {
 		if root == "" {

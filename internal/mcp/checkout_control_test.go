@@ -514,7 +514,7 @@ func TestDetectChangesUsesSelectedCheckoutAndLabelsPendingGraph(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stack := newViewStack(t)
 			for _, dir := range []string{stack.repoRoot, stack.worktreeRoot} {
-				checkoutMutationGit(t, dir, "init", "--initial-branch=main")
+				stack.initWorktreeGit(t)
 				if dir == stack.worktreeRoot {
 					require.NoError(t, os.WriteFile(filepath.Join(dir, "edit.go"), []byte(primitiveWorktreeSource), 0o644))
 				}
