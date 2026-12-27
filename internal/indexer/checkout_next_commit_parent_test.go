@@ -501,6 +501,73 @@ func TestAnUnusableOwnLayerFallsBackToTheBaseAndSaysWhy(t *testing.T) {
 	})
 }
 
+// A commit that changes the Go modules starts over from the base, wherever the
+// file is and whichever layer is close. The one after it has a parent again.
+func TestACommitThatChangesGoModulesIsBuiltOverTheBase(t *testing.T) {
+	const reason = "go_modules_changed"
+	watch := func(b *nextCommitCheckout) *observer.ObservedLogs {
+		core, logs := observer.New(zapcore.InfoLevel)
+		b.c.logger = zap.New(core)
+		return logs
+	}
+	for _, tc := range []struct{ path, content string }{
+		{"go.mod", "module example.invalid/changed\n\ngo 1.24\n"},
+		{"tools/go.sum", "example.invalid/dep v1.0.0 h1:AAAA\n"},
+		{"go.work", "go 1.24\n"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			f := newCommittedBaseFixture(t)
+			b := newNextCommitCheckout(t, f, "alpha")
+			b.write(t, "Branch", 0, 20, "Helper()")
+			b.commit(t, "a branch")
+			first := b.build(t)
+			b.write(t, "Next", 0, 1, "Branch000()")
+			before := b.commit(t, "an ordinary commit")
+			second := b.build(t)
+			if second.BaseGenerationID != first.GenerationID {
+				t.Fatalf("an ordinary commit was built over %d, want the layer %d", second.BaseGenerationID, first.GenerationID)
+			}
+
+			logs := watch(b)
+			parityWriteFile(t, b.root, tc.path, tc.content)
+			b.commit(t, "other modules")
+			third := b.build(t)
+			if third.BaseGenerationID != first.BaseGenerationID || b.c.PinnedBaseGeneration() != 0 {
+				t.Fatalf("built over %d, want the base %d", third.BaseGenerationID, first.BaseGenerationID)
+			}
+			requireParentRefusal(t, logs, first.GenerationID, reason) // the held parent
+			assertViewIsItsOwnTree(t, f, b.c.checkoutID, b.root)
+
+			b.write(t, "Next", 1, 1, "Branch001()")
+			b.commit(t, "an ordinary commit again")
+			if row := b.build(t); row.BaseGenerationID != third.GenerationID {
+				t.Fatalf("the commit after it was built over %d, want its layer %d", row.BaseGenerationID, third.GenerationID)
+			}
+			assertViewIsItsOwnTree(t, f, b.c.checkoutID, b.root)
+
+			// Back at a commit from before the change its layer is used as it is.
+			b.moveTo(t, before)
+			if out, row := b.settle(t); out.CommitBuilt || row.GenerationID != second.GenerationID {
+				t.Fatalf("served by %d (built %t), want the layer %d", row.GenerationID, out.CommitBuilt, second.GenerationID)
+			}
+		})
+	}
+
+	t.Run("a sibling's layer", func(t *testing.T) {
+		f, siblingRoot, sibling := committedParentReuseFixture(t)
+		b := newNextCommitCheckout(t, f, "child")
+		logs := watch(b)
+		b.moveTo(t, builderGit(t, siblingRoot, "rev-parse", "HEAD"))
+		builderWriteFile(t, b.root, "go.mod", "module example.invalid/changed\n\ngo 1.24\n")
+		b.commit(t, "other modules")
+		if row := b.build(t); row.BaseGenerationID != sibling.BaseGenerationID {
+			t.Fatalf("built over %d, want the base %d", row.BaseGenerationID, sibling.BaseGenerationID)
+		}
+		requireParentRefusal(t, logs, sibling.GenerationID, reason)
+		assertViewIsItsOwnTree(t, f, b.c.checkoutID, b.root)
+	})
+}
+
 func requireParentRefusal(t *testing.T, logs *observer.ObservedLogs, layer int64, reason string) {
 	t.Helper()
 	for _, entry := range logs.FilterMessage("checkout coordinator: committed layer not used as a build base").All() {
