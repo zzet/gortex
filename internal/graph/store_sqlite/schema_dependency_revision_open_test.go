@@ -36,6 +36,7 @@ func dependencyRevisionV22File(t *testing.T) string {
 	if _, err := db.Exec(legacy); err != nil {
 		t.Fatal(err)
 	}
+	useTextEdges(t, db)
 	statements := []struct {
 		query string
 		args  []any

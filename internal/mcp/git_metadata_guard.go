@@ -291,7 +291,7 @@ func gitMetadataTarget(path writeGuardPath, anchors ...string) (string, bool) {
 			return c, true
 		}
 		for _, dir := range pointed {
-			if pathkey.HasPathPrefix(c, dir) {
+			if pathkey.HasLookAlikePathPrefix(c, dir) {
 				return c, true
 			}
 		}

@@ -875,19 +875,35 @@ func TestIncrementalTopologyChanged_TrueOnChainedRetriedResolutionRefusal(t *tes
 	}), "chained Attempt 2 refusal on an inert reparse must still invalidate reachability topology")
 }
 
-// Vanished receipt names widen the master resolve (the frontier returned is
-// nil) but, with no carried full retry, the cross-repo pass stays scoped to the
-// mutation frontier. Only a carried full retry escalates it to the whole graph.
+// Vanished receipt names widen the master resolve: it binds references that
+// waited for them in files the save did not touch, and the frontier returned
+// names those files too. When it is known what the file declared before, the pass
+// over the file binds them, before the one over the names. With no carried full
+// retry, the cross-repo pass stays scoped to the mutation frontier. The frontier
+// is nil, for edges that may have changed anywhere, when that resolve could not
+// write what it bound, and after a carried full retry, which escalates the
+// cross-repo pass to the whole graph.
 func TestMultiIndexer_VanishedNamesKeepCrossRepoPassScoped(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		retryFull bool
+		name       string
+		knownPrior bool
+		refuse     bool
+		retryFull  bool
+		retryOther bool
+		want       []string
 	}{
-		{name: "vanished names only"},
+		{name: "vanished names only", want: []string{"repoA/b.ts", "repoA/d.ts"}},
+		{name: "bound by the pass over the file", knownPrior: true, want: []string{"repoA/b.ts", "repoA/d.ts"}},
+		{name: "refused write", refuse: true},
+		{name: "refused write of the pass over the file", knownPrior: true, refuse: true},
 		{name: "carried full retry", retryFull: true},
+		{name: "refused write across repositories in the retry of another file", retryOther: true, want: []string{"repoA/b.ts", "repoA/c.ts", "repoA/d.ts"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mi, store := newTestMultiIndexerWithRefusingStore(t, nil)
+			if tc.refuse {
+				store.setRefuseFunc(refuseOnceMatching(batchHasCallTo("repoA/e.ts::gone")))
+			}
 			idxA := mi.newPerRepoIndexerGuardedWithMode(config.IndexConfig{}, multiIndexerBatchMode{})
 			idxA.SetRepoPrefix("repoA")
 			mi.mu.Lock()
@@ -900,12 +916,22 @@ func TestMultiIndexer_VanishedNamesKeepCrossRepoPassScoped(t *testing.T) {
 				{ID: "repoA/c.ts::run", Kind: graph.KindFunction, Name: "run", FilePath: "repoA/c.ts", RepoPrefix: "repoA", WorkspaceID: "ws", Language: "typescript"},
 				{ID: "repoB/target.ts", Kind: graph.KindFile, Name: "target.ts", FilePath: "repoB/target.ts", RepoPrefix: "repoB", WorkspaceID: "ws", Language: "typescript"},
 				{ID: "repoB/target.ts::helper", Kind: graph.KindFunction, Name: "helper", FilePath: "repoB/target.ts", RepoPrefix: "repoB", WorkspaceID: "ws", Language: "typescript"},
+				{ID: "repoA/d.ts", Kind: graph.KindFile, Name: "d.ts", FilePath: "repoA/d.ts", RepoPrefix: "repoA", WorkspaceID: "ws", Language: "typescript"},
+				{ID: "repoA/d.ts::other", Kind: graph.KindFunction, Name: "other", FilePath: "repoA/d.ts", RepoPrefix: "repoA", WorkspaceID: "ws", Language: "typescript"},
+				{ID: "repoA/e.ts", Kind: graph.KindFile, Name: "e.ts", FilePath: "repoA/e.ts", RepoPrefix: "repoA", WorkspaceID: "ws", Language: "typescript"},
+				{ID: "repoA/e.ts::gone", Kind: graph.KindFunction, Name: "gone", FilePath: "repoA/e.ts", RepoPrefix: "repoA", WorkspaceID: "ws", Language: "typescript"},
 			}, []*graph.Edge{
 				{From: "repoA/c.ts", To: "repoB/target.ts", Kind: graph.EdgeImports, FilePath: "repoA/c.ts", Line: 1, CrossRepo: true},
 				{From: "repoA/c.ts::run", To: "unresolved::helper", Kind: graph.EdgeCalls, FilePath: "repoA/c.ts", Line: 2},
+				{From: "repoA/d.ts", To: "repoA/e.ts", Kind: graph.EdgeImports, FilePath: "repoA/d.ts", Line: 1},
+				{From: "repoA/d.ts::other", To: "unresolved::gone", Kind: graph.EdgeCalls, FilePath: "repoA/d.ts", Line: 2},
 			})
 			if tc.retryFull {
 				idxA.recordPendingResolutionRetry([]string{"repoA/b.ts"}, true, DerivedInvalidationPlan{Files: []string{"repoA/b.ts"}})
+			}
+			if tc.retryOther {
+				store.setRefuseFunc(refuseOnceMatching(batchHasCallTo("repoB/target.ts::helper")))
+				idxA.recordPendingResolutionRetry([]string{"repoA/c.ts"}, false, DerivedInvalidationPlan{Files: []string{"repoA/c.ts"}})
 			}
 
 			var crossRepo [][]string
@@ -926,8 +952,17 @@ func TestMultiIndexer_VanishedNamesKeepCrossRepoPassScoped(t *testing.T) {
 				EvictedNames:       []string{"gone"},
 			}
 			batch := &reparsePendingEnrichmentBatch{deferResolverCatchup: true}
+			if tc.knownPrior {
+				batch.deferredPriorDeclarations = map[string]resolver.DeclarationSurface{"repoA/b.ts": resolver.DeclarationSurfaceOf([]*graph.Node{
+					{ID: "repoA/b.ts::gone", Kind: graph.KindFunction, Name: "gone", FilePath: "repoA/b.ts", RepoPrefix: "repoA", WorkspaceID: "ws", Language: "typescript"},
+				})}
+			}
 			returned, _, _ := mi.resolveIncrementalRepoMutationMode("repoA", res, receipt, batch, false)
-			assert.Nil(t, returned, "a pass that reached past its frontier returns a nil frontier")
+			assert.Equal(t, tc.want, returned, "the files of the save and of what its passes bound, or nil when they could not name them all")
+			if tc.refuse || tc.retryOther {
+				assert.Equal(t, 1, store.refusedCount())
+				return
+			}
 			require.NotEmpty(t, crossRepo)
 
 			var callTarget string
@@ -943,6 +978,7 @@ func TestMultiIndexer_VanishedNamesKeepCrossRepoPassScoped(t *testing.T) {
 			}
 			assert.Zero(t, graphPasses, "vanished names alone must not run the whole-graph cross-repo pass")
 			assert.Contains(t, crossRepo[0], "repoA/b.ts")
+			assert.NotContains(t, crossRepo[0], "repoA/d.ts", "the files where waiting references were bound must not widen the cross-repo pass")
 			assert.Equal(t, "unresolved::helper", callTarget, "a scoped pass must not touch c.ts, which is outside the frontier")
 		})
 	}

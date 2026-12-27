@@ -181,7 +181,7 @@ func TestNuxtWatcherDigestUsesResolvedSnapshot(t *testing.T) {
 	other.SetRootPath(root)
 	set("new")
 	caughtUp := false
-	idx.incrementalResolveFilesHook = func(files []string) []string {
+	idx.incrementalResolveFilesHook = func(files []string) *resolver.ResolveStats {
 		digest, err := store.TSAliasDigest("")
 		require.NoError(t, err)
 		require.Empty(t, digest, "a restart here must not trust the parsed but unresolved graph")
@@ -189,7 +189,7 @@ func TestNuxtWatcherDigestUsesResolvedSnapshot(t *testing.T) {
 		_, err = other.refreshResolutionInputs(root, "")
 		require.NoError(t, err)
 		caughtUp = true
-		return idx.resolver.ResolveFilesAndIncoming(files).DroppedFiles
+		return idx.resolver.ResolveFilesAndIncoming(files)
 	}
 	_, err = idx.incrementalPointWatcherPath(root, page)
 	require.NoError(t, err)
@@ -201,10 +201,10 @@ func TestNuxtWatcherDigestUsesResolvedSnapshot(t *testing.T) {
 
 	// A source-only edit also replaces call rows before resolver catch-up.
 	caughtUp = false
-	idx.incrementalResolveFilesHook = func(files []string) []string {
+	idx.incrementalResolveFilesHook = func(files []string) *resolver.ResolveStats {
 		require.False(t, idx.censusResolutionCurrent(root), "unchanged inputs cannot certify unfinished rows")
 		caughtUp = true
-		return idx.resolver.ResolveFilesAndIncoming(files).DroppedFiles
+		return idx.resolver.ResolveFilesAndIncoming(files)
 	}
 	bumpMtime(t, page, "export function secondCaller() { return useAuth() }")
 	_, err = idx.incrementalPointWatcherPath(root, page)
@@ -411,10 +411,10 @@ func TestConfiglessBindingFence(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, idx.censusResolutionCurrent(root))
 	var sawFencedCatchup bool
-	idx.incrementalResolveFilesHook = func(files []string) []string {
+	idx.incrementalResolveFilesHook = func(files []string) *resolver.ResolveStats {
 		require.False(t, idx.censusResolutionCurrent(root), "restart must not certify incomplete bindings")
 		sawFencedCatchup = true
-		return idx.resolver.ResolveFilesAndIncoming(files).DroppedFiles
+		return idx.resolver.ResolveFilesAndIncoming(files)
 	}
 	bumpMtime(t, page, "import {impl} from './lib'; export function changed(){impl()}")
 	_, err = idx.incrementalPointWatcherPath(root, page)

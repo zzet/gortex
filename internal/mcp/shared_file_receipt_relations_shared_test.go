@@ -45,6 +45,7 @@ type sharedReceiptOffer struct {
 	diagnostic     map[string]any
 	err            error
 	callerExact    bool
+	impactExact    bool
 	followup       *sharedReceiptFollowup
 }
 
@@ -295,6 +296,10 @@ func sharedReceiptCallersArguments() map[string]any {
 	return map[string]any{"id": "main.go::Target", "format": "json", "max_bytes": 0, "require_fresh": true, "freshness_scope": "relations"}
 }
 
+func sharedReceiptImpactArguments() map[string]any {
+	return map[string]any{"ids": "main.go::Target", "format": "json", "max_bytes": 0, "limit": 100, "require_fresh": true, "freshness_scope": "relations"}
+}
+
 func (f *sharedReceiptFixture) observe(offer *sharedReceiptOffer) {
 	if offer.err != nil {
 		f.captureFailure(f.contexts[offer.agent], offer)
@@ -397,21 +402,16 @@ func (f *sharedReceiptFixture) observe(offer *sharedReceiptOffer) {
 		// already-planned impact query below is not a caller success retry.
 		f.captureFailure(ctx, offer)
 	}
-	impact, err := sharedReceiptJSON(f.server, ctx, 400+offer.ordinal, "explain_change_impact", map[string]any{
-		"ids":             "main.go::Target",
-		"format":          "json",
-		"max_bytes":       0,
-		"limit":           100,
-		"require_fresh":   true,
-		"freshness_scope": "relations",
-	})
+	impact, err := sharedReceiptJSON(f.server, ctx, 400+offer.ordinal, "explain_change_impact", sharedReceiptImpactArguments())
+	if err == nil {
+		err = sharedReceiptOwnImpact(impact, want)
+	}
+	offer.impactExact = err == nil
 	if err != nil {
 		offer.err = errors.Join(offer.err, err)
-		return
-	}
-	if err := sharedReceiptOwnImpact(impact, want); err != nil {
-		offer.err = errors.Join(offer.err, err)
-		return
+		if sharedReceiptRefusal(offer.content["explain_change_impact"]) == "" {
+			return
+		}
 	}
 	offer.finished = time.Now()
 }
@@ -476,7 +476,8 @@ func (f *sharedReceiptFixture) captureFailure(ctx context.Context, offer *shared
 	offer.diagnostic = d
 }
 
-func runSharedReceiptPopulation(tb testing.TB, loaded bool, perAgent int) []*sharedReceiptOffer {
+// The error is that of the one question asked with the loaded file at rest.
+func runSharedReceiptPopulation(tb testing.TB, loaded bool, perAgent int) ([]*sharedReceiptOffer, error) {
 	tb.Helper()
 	f := newSharedReceiptFixture(tb)
 	defer f.Close() // end every population before the next one starts
@@ -495,7 +496,7 @@ func runSharedReceiptPopulation(tb testing.TB, loaded bool, perAgent int) []*sha
 			f.edit(offer)
 			f.observe(offer)
 		}
-		return rows
+		return rows, nil
 	}
 	start := time.Now()
 	var streams, observers sync.WaitGroup
@@ -518,8 +519,9 @@ func runSharedReceiptPopulation(tb testing.TB, loaded bool, perAgent int) []*sha
 	}
 	streams.Wait()
 	observers.Wait()
+	atRest := f.callersAtRest(rows)
 	f.verifyRefusedCallers(rows)
-	return rows
+	return rows, atRest
 }
 
 func sharedReceiptComparison(tb testing.TB, perAgent int, enforceLatency bool) float64 {
@@ -533,8 +535,8 @@ func sharedReceiptComparison(tb testing.TB, perAgent int, enforceLatency bool) f
 	}
 	tb.Setenv("GORTEX_QUERY_LOG", filepath.Join(tb.TempDir(), "query-log.jsonl"))
 	tb.Setenv(batchTransactionDirEnv, filepath.Join(tb.TempDir(), "transactions"))
-	idle := runSharedReceiptPopulation(tb, false, perAgent)
-	loaded := runSharedReceiptPopulation(tb, true, perAgent)
+	idle, _ := runSharedReceiptPopulation(tb, false, perAgent)
+	loaded, atRest := runSharedReceiptPopulation(tb, true, perAgent)
 	if retainReferenceRaw {
 		for _, population := range [][]*sharedReceiptOffer{idle, loaded} {
 			for _, row := range population {
@@ -583,6 +585,7 @@ func sharedReceiptComparison(tb testing.TB, perAgent int, enforceLatency bool) f
 	}
 	tb.Logf("shared caller observations: offered=%d first_exact=%d first_refused=%d other_first_outcome=%d followup_exact=%d followup_failed=%d followup_missing=%d",
 		len(loaded), firstExact, firstRefused, otherFirstOutcome, followupExact, followupFailed, followupMissing)
+	require.NoError(tb, atRest, "one single question after the last save, with the file at rest")
 	for i, row := range loaded {
 		require.NoError(tb, idle[i].err, "idle stream=%d edit=%d", row.agent, row.ordinal)
 		if row.err != nil {

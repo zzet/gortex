@@ -160,9 +160,14 @@ func (s CapabilityState) denialRank() int {
 	}
 }
 
+// WorseThan reports whether s is a harder denial than other.
+func (s CapabilityState) WorseThan(other CapabilityState) bool {
+	return s.denialRank() > other.denialRank()
+}
+
 // worst returns whichever of s and other is the harder denial.
 func (s CapabilityState) worst(other CapabilityState) CapabilityState {
-	if other.denialRank() > s.denialRank() {
+	if other.WorseThan(s) {
 		return other
 	}
 	return s

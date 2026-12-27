@@ -89,7 +89,7 @@ type UnresolvedEdgeScan struct {
 	// ScopeAnchors carries the scoped pass's repo prefixes. Consumed by
 	// SkipTerminal (a stamped edge anchored to a scope repo in either
 	// endpoint is still returned) and by ScopeFilter below. Membership is
-	// tested against the from_repo / to_repo_unresolved generated columns —
+	// tested against the repo / unresolved_repo generated columns —
 	// SQLite-side mirrors of graph.RepoPrefixOfID / UnresolvedRepoPrefix —
 	// with NULL always passing through (fail-open), so the consumer's exact
 	// in-memory filters remain the semantic authority.
@@ -136,40 +136,6 @@ type UnresolvedEdgePager interface {
 	ReadUnresolvedEdgePage(ctx context.Context, scan UnresolvedEdgeScan, afterID int64, maxRows, maxBytes int) (UnresolvedEdgePage, error)
 }
 
-// Store is the persistence-and-query backend the rest of gortex sees
-// behind the *Graph type. The only implementation today is the
-// in-memory *Graph; future implementations will include an on-disk
-// embedded-DB backend (local single-binary) and a remote network
-// client. The interface is the seam that lets the rest of the
-// codebase be backend-agnostic.
-//
-// The method set deliberately mirrors *Graph's current public API so
-// the codebase compiles unchanged the day this interface lands. A few
-// notes on shape:
-//
-//   - Slice-shaped reads (AllNodes / AllEdges / FindNodesByName / …)
-//     materialise their result in memory — fine for the in-memory
-//     store, but disk / remote backends will want iterator-shaped
-//     variants added alongside as those implementations come online.
-//
-//   - Memory-estimate methods (RepoMemoryEstimate /
-//     AllRepoMemoryEstimates) are inherently in-memory specific; disk
-//     and remote backends return whatever they can compute and callers
-//     treat the result as advisory.
-//
-//   - ResolveMutex() returns a backend-owned mutex that resolver
-//     instances (cross-repo, temporal, external) share to serialise
-//     their edge-mutation passes against each other and against the
-//     indexer's incremental rewrites. A resolve rewrites To / Kind /
-//     Origin on the store's live *Edge values before handing them to
-//     ReindexEdges, so a whole-graph pass that only SCANS edges has to
-//     hold this lock too — the pointers it walks are the same memory.
-//     Every backend needs equivalent
-//     coordination; the in-memory store uses its existing
-//     graph-wide resolveMu, disk backends keep a dedicated mutex
-//     alongside their own write serialisation. The returned pointer
-//     is owned by the store and must not be Unlocked when not held.
-//
 // CurrentGenerationRepoEvicter makes replacement scope explicit for stores
 // that multiplex multiple immutable graph generations in one backend.
 type CurrentGenerationRepoEvicter interface {
@@ -197,6 +163,36 @@ type CheckedEdgeCandidateLookup interface {
 	GetEdgeCandidatesErr(ctx context.Context, endpoints []EdgeEndpoint, sites []EdgeSite) (EdgeCandidateSet, error)
 }
 
+// Store is the persistence-and-query backend the rest of gortex sees
+// behind the *Graph type. It is implemented by the in-memory *Graph and
+// by the SQLite store in store_sqlite. The interface is the seam that
+// lets the rest of the codebase be backend-agnostic.
+//
+// The method set deliberately mirrors *Graph's public API. A few notes
+// on shape:
+//
+//   - Slice-shaped reads (AllNodes / AllEdges / FindNodesByName / …)
+//     materialise their result in memory — fine for the in-memory
+//     store, but disk / remote backends will want iterator-shaped
+//     variants added alongside as those implementations come online.
+//
+//   - Memory-estimate methods (RepoMemoryEstimate /
+//     AllRepoMemoryEstimates) are inherently in-memory specific; disk
+//     and remote backends return whatever they can compute and callers
+//     treat the result as advisory.
+//
+//   - ResolveMutex() returns a backend-owned mutex that resolver
+//     instances (cross-repo, temporal, external) share to serialise
+//     their edge-mutation passes against each other and against the
+//     indexer's incremental rewrites. A resolve rewrites To / Kind /
+//     Origin on the store's live *Edge values before handing them to
+//     ReindexEdges, so a whole-graph pass that only SCANS edges has to
+//     hold this lock too — the pointers it walks are the same memory.
+//     Every backend needs equivalent
+//     coordination; the in-memory store uses its existing
+//     graph-wide resolveMu, disk backends keep a dedicated mutex
+//     alongside their own write serialisation. The returned pointer
+//     is owned by the store and must not be Unlocked when not held.
 type Store interface {
 	// --- Writes -----------------------------------------------------
 
@@ -215,8 +211,11 @@ type Store interface {
 	// move it again, or reuse an identity an earlier row already moved, whether
 	// that identity was stored or created earlier in the batch.
 	// Losing candidates create no resolver receipt work. Disk backends may commit
-	// bounded chunks independently; the two-phase guarantee is per chunk, not
-	// across chunk boundaries. A loop of per-edge calls is not equivalent.
+	// bounded chunks independently. A chunk ends where no entry before the cut
+	// shares an identity with one after it, so the two-phase guarantee holds
+	// across chunks; only a group of shared identities too long for the backend's
+	// maximum chunk is split and keeps it per chunk. A loop of per-edge calls is
+	// not equivalent.
 	// Callers MUST first mutate the *Edge fields they want persisted
 	// (To / Kind / Origin / …) before handing the entry over — these
 	// methods read the post-mutation Edge state and update the
@@ -555,11 +554,10 @@ type BackendResolver interface {
 //     programmer error; backends are free to panic.
 //
 // The in-memory *Graph deliberately does NOT implement BulkLoader —
-// it's already optimal at the per-call path. bbolt and SQLite likewise
-// skip it: their per-call overhead is already amortised by their own
-// internal batching (chunked transactions, prepared statements). The
-// interface is intentionally opt-in so the indexer can probe with a
-// type assertion and fall through to today's per-batch path uniformly.
+// it's already optimal at the per-call path. The SQLite store does
+// implement it (see store_sqlite/bulk_load.go). The interface is
+// intentionally opt-in so the indexer can probe with a type assertion
+// and fall through to the per-batch path uniformly.
 type BulkLoader interface {
 	BeginBulkLoad()
 	FlushBulk() error
@@ -599,6 +597,12 @@ type SymbolHit struct {
 	NodeID string
 	Score  float64
 }
+
+// SymbolExactNameScore is the fixed score of an exact-name hit. A symbol
+// search over a corpus that holds an admissible symbol of the queried name
+// answers with those hits alone, each scored this, and skips full-text
+// ranking.
+const SymbolExactNameScore = 100.0
 
 // SymbolFTSItem is the payload BulkUpsertSymbolFTS takes per node:
 // the node's ID and its pre-tokenised text. Reused so the indexer
@@ -1814,10 +1818,13 @@ type CloneCorpusInitialization interface {
 // rows is keyed on the const node id; the value is the literal text.
 // Empty input is a no-op. DeleteConstantValuesByFiles drops the rows
 // for a set of re-indexed / evicted files so the snapshot stays in step
-// with the live graph.
+// with the live graph. ReplaceConstantValuesByFiles does both in one step for
+// re-indexed files: rows becomes all that is stored for files, no rows clears
+// them, and a failure leaves the prior rows in place. No files is a no-op.
 type ConstantValueWriter interface {
 	BulkSetConstantValues(repoPrefix string, rows []ConstantValueRow) error
 	DeleteConstantValuesByFiles(repoPrefix string, files []string) error
+	ReplaceConstantValuesByFiles(repoPrefix string, files []string, rows []ConstantValueRow) error
 }
 
 // ConstantValueRepoReplacer atomically replaces the authoritative compact

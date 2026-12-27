@@ -26,6 +26,7 @@ const (
 	sourceSearchStageBeforeProvisionalRead sourceSearchStage = "provisional_read"
 	sourceSearchStageAfterProvisionalRead  sourceSearchStage = "provisional_read_done"
 	sourceSearchStageBeforeVerifyRead      sourceSearchStage = "verify_read"
+	sourceSearchStageBeforeFileAdmission   sourceSearchStage = "file_admission"
 	sourceSearchStageBeforeScanFile        sourceSearchStage = "scan_file"
 	sourceSearchStageBeforeGrantRead       sourceSearchStage = "grant_read"
 	sourceSearchStageBeforePublish         sourceSearchStage = "publish"

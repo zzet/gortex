@@ -199,7 +199,9 @@ func TestRenderMarkdown_HasHeaderAndRows(t *testing.T) {
 func TestSmokeReport_Markdown(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "smoke.md")
-	smokeReport([]adapter{&ripgrepAdapter{}, &colgrepAdapter{}}, "markdown", out)
+	if err := smokeReport([]adapter{&ripgrepAdapter{}, &colgrepAdapter{}}, "markdown", out); err != nil {
+		t.Fatal(err)
+	}
 	raw, err := os.ReadFile(out)
 	if err != nil {
 		t.Fatal(err)
@@ -219,7 +221,9 @@ func TestSmokeReport_Markdown(t *testing.T) {
 func TestSmokeReport_JSON(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "smoke.json")
-	smokeReport([]adapter{&ripgrepAdapter{}}, "json", out)
+	if err := smokeReport([]adapter{&ripgrepAdapter{}}, "json", out); err != nil {
+		t.Fatal(err)
+	}
 	raw, err := os.ReadFile(out)
 	if err != nil {
 		t.Fatal(err)
@@ -233,6 +237,17 @@ func TestSmokeReport_JSON(t *testing.T) {
 	}
 	if _, ok := got[0]["available"]; !ok {
 		t.Errorf("smoke JSON missing 'available' field: %v", got)
+	}
+}
+
+func TestSmokeReport_WriteErrorsPropagate(t *testing.T) {
+	// An existing directory cannot be overwritten as a file, so both
+	// renderers must return the write error.
+	out := t.TempDir()
+	for _, format := range []string{"markdown", "json"} {
+		if err := smokeReport([]adapter{&ripgrepAdapter{}}, format, out); err == nil {
+			t.Errorf("smokeReport(%s) with unwritable --out returned nil error", format)
+		}
 	}
 }
 

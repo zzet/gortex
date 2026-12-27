@@ -28,28 +28,29 @@ SELECT e.id, MIN(c.id)
 FROM temp.go_receiver_rebind_files AS f
 CROSS JOIN nodes AS m INDEXED BY nodes_by_file
 CROSS JOIN edges AS e INDEXED BY edges_by_from
-LEFT JOIN nodes AS t ON t.id = e.to_id AND t.view_gen = ?
+CROSS JOIN symbol_ids AS target ON target.key = e.to_key
+LEFT JOIN nodes AS t ON t.id = target.text AND t.view_gen = ?
 CROSS JOIN nodes AS c INDEXED BY nodes_go_receiver_type
   ON c.repo_prefix = m.repo_prefix
- AND c.file_dir = e.member_receiver_dir
- AND c.name = e.member_receiver
+ AND c.file_dir = target.receiver_dir
+ AND c.name = target.receiver
  AND c.view_gen = ?
 WHERE m.file_path = f.file_path
   AND m.view_gen = ?
-  AND e.from_id = m.id
+  AND e.from_key = (SELECT key FROM symbol_ids WHERE text = m.id)
   AND e.kind = 'member_of'
   AND e.view_gen = ?
   AND m.language = 'go'
   AND m.kind = 'method'
-  AND e.member_receiver IS NOT NULL
-  AND e.member_receiver_dir IS NOT NULL
+  AND target.receiver IS NOT NULL
+  AND target.receiver_dir IS NOT NULL
   AND (t.id IS NULL OR t.kind NOT IN ('type', 'interface'))
   AND c.language = 'go'
   AND c.kind IN ('type', 'interface')
   AND c.name <> ''
   AND c.file_path <> ''
 GROUP BY e.id
-HAVING COUNT(*) = 1 AND MIN(c.id) <> e.to_id`
+HAVING COUNT(*) = 1 AND MIN(c.id) <> target.text`
 
 // RebindGoMethodReceiversForFiles repairs a deduped changed-file frontier with
 // one indexed candidate query and one mutation transaction. File paths live in
@@ -143,20 +144,16 @@ func (s *Store) RebindGoMethodReceiversForFiles(filePaths []string) (changed int
 			return 0, fmt.Errorf("sqlite receiver batch invalidate analysis: %w", err)
 		}
 	}
+	if _, err = tx.ExecContext(ctx, goMethodReceiverInternSQL); err != nil {
+		return 0, fmt.Errorf("sqlite receiver batch add targets: %w", err)
+	}
 	if _, err = countEdgeWrite(tx.ExecContext(ctx, goMethodReceiverBatchConflictDeleteSQL)); err != nil {
 		return 0, fmt.Errorf("sqlite receiver batch remove existing-key conflicts: %w", err)
 	}
 	if _, err = countEdgeWrite(tx.ExecContext(ctx, goMethodReceiverBatchDuplicateDeleteSQL)); err != nil {
 		return 0, fmt.Errorf("sqlite receiver batch deduplicate canonical keys: %w", err)
 	}
-	if _, err = countEdgeWrite(tx.ExecContext(ctx, `
-UPDATE edges
-SET to_id = (
-    SELECT r.new_to
-    FROM temp.go_receiver_rebind_candidates AS r
-    WHERE r.edge_id = edges.id
-)
-WHERE id IN (SELECT edge_id FROM temp.go_receiver_rebind_candidates)`)); err != nil {
+	if _, err = countEdgeWrite(tx.ExecContext(ctx, goMethodReceiverRetargetSQL)); err != nil {
 		return 0, fmt.Errorf("sqlite receiver batch update targets: %w", err)
 	}
 	if err = tx.Commit(); err != nil {
@@ -175,7 +172,8 @@ WHERE id IN (SELECT edge_id FROM temp.go_receiver_rebind_candidates)`)); err != 
 // table: each candidate row probes its edge by rowid. With edges as the outer
 // loop, SQLite scanned every edge of the store (the covering autoindex) and
 // probed the candidate table per edge — twice per save on a large store.
-// CROSS JOIN pins that loop order.
+// CROSS JOIN pins that loop order. NOT INDEXED leaves only the rowid: with the
+// statistics of a few edges, SQLite read all edges of an index per candidate.
 
 // goMethodReceiverBatchConflictDeleteSQL removes candidates whose rebound key
 // already exists as another edge.
@@ -184,15 +182,15 @@ DELETE FROM edges
 WHERE id IN (
     SELECT old.id
     FROM temp.go_receiver_rebind_candidates AS r
-    CROSS JOIN edges AS old ON old.id = r.edge_id
+    CROSS JOIN edges AS old NOT INDEXED ON old.id = r.edge_id
     WHERE EXISTS (
         SELECT 1
         FROM edges AS existing
         WHERE existing.id <> old.id
-          AND existing.from_id = old.from_id
-          AND existing.to_id = r.new_to
+          AND existing.from_key = old.from_key
+          AND existing.to_key = (SELECT key FROM symbol_ids WHERE text = r.new_to)
           AND existing.kind = old.kind
-          AND existing.file_path = old.file_path
+          AND existing.file_key = old.file_key
           AND existing.line = old.line
           AND existing.view_gen = old.view_gen
     )
@@ -206,11 +204,11 @@ WHERE id IN (
     FROM (
         SELECT old.id AS edge_id,
                ROW_NUMBER() OVER (
-                   PARTITION BY old.from_id, r.new_to, old.kind, old.file_path, old.line
+                   PARTITION BY old.from_key, r.new_to, old.kind, old.file_key, old.line
                    ORDER BY old.id
                ) AS duplicate_rank
         FROM temp.go_receiver_rebind_candidates AS r
-        CROSS JOIN edges AS old ON old.id = r.edge_id
+        CROSS JOIN edges AS old NOT INDEXED ON old.id = r.edge_id
     )
     WHERE duplicate_rank > 1
 )`

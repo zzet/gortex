@@ -207,6 +207,41 @@ func TestPyRefForm_NegativeCases(t *testing.T) {
 	}
 }
 
+// TestPyRefForm_PrivateClassNames: a module-private class (`_Entry`) is a
+// class like `Entry`, so its instantiation, static access and generic-arg
+// uses all emit type edges. A lowercase private function (`_helper()`)
+// still emits none.
+func TestPyRefForm_PrivateClassNames(t *testing.T) {
+	src := `class _Entry:
+    KIND = "e"
+
+
+def build(cache: Dict[str, _Entry]) -> str:
+    cache["k"] = _Entry()
+    _helper()
+    return _Entry.KIND
+`
+	_, edges := runPyExtract(t, "app/p.py", src)
+
+	for _, want := range []struct {
+		kind    graph.EdgeKind
+		context string
+	}{
+		{graph.EdgeInstantiates, "instantiate"},
+		{graph.EdgeReferences, "static_access"},
+		{graph.EdgeReferences, "generic_arg"},
+	} {
+		if findRefEdge(edges, want.kind, "unresolved::_Entry", want.context) == nil {
+			t.Errorf("expected %s -> unresolved::_Entry (ref_context=%s); edges=%v", want.kind, want.context, edgeDump(edges))
+		}
+	}
+	for _, e := range edges {
+		if e.To == "unresolved::_helper" && (e.Kind == graph.EdgeInstantiates || e.Meta["ref_context"] != nil) {
+			t.Errorf("lowercase private function _helper must not emit a type edge (got kind=%s)", e.Kind)
+		}
+	}
+}
+
 // TestPyRefForm_GenericArgs: element types inside a type-annotation
 // subscript (`List[Foo]`, `Dict[str, Bar]`, nested `Dict[str, List[Foo]]`,
 // and a parameter annotation) emit a "generic_arg" reference to each named

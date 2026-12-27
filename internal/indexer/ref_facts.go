@@ -138,6 +138,15 @@ func (idx *Indexer) reboundFactFiles(stats *resolver.ResolveStats) []string {
 	return filterSameRepoPaths(idx.repoPrefix, slices.Collect(maps.Keys(stats.ReboundFiles)))
 }
 
+// catchUpReboundFiles finishes the references a pass over names bound in files
+// no other step of the save reads: their arguments and results move to the
+// callee's parameters, and their facts are written.
+func (idx *Indexer) catchUpReboundFiles(stats *resolver.ResolveStats) {
+	files := idx.reboundFactFiles(stats)
+	idx.materializeDataflowParamsForFiles(files)
+	idx.persistRefFactsForFiles(files)
+}
+
 // persistRefFactsForFiles re-derives and persists the resolved-reference facts
 // for the given graph file paths (delete-then-set per file so stale facts from
 // removed references don't linger). Every requested file is deleted even when

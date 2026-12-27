@@ -45,19 +45,17 @@ func (s *Store) outgoingMetadataContext(ctx context.Context, ids []string, limit
 		chunk := uniq[i:end]
 		remaining := limit - total
 		queryLimit := remaining + 1
-		kindFilter := ""
+		source, kindFilter := edgesOfSource, ""
 		if extraction {
-			kindFilter = " AND kind IN ('calls','provides','consumes')"
+			source, kindFilter = edgesOfSourceByKind, " AND kind IN ('calls','provides','consumes')"
 		}
-		q := `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_id IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ?` + kindFilter + ` LIMIT ?`
-		args := toAnyArgs(chunk)
-		args = append(args, s.viewGen, queryLimit)
-		rows, err := s.db.QueryContext(ctx, q, args...)
+		read := s.newEdgeReader()
+		rows, err := queryEdgesOf(ctx, s.db, read, lookupEdgeCols, source, chunk, kindFilter+` LIMIT ?`, s.viewGen, queryLimit)
 		if err != nil {
 			return nil, true, err
 		}
 		for rows.Next() {
-			e, scanErr := s.scanEdgeCursor(rows)
+			e, scanErr := read.scan(rows)
 			if scanErr != nil {
 				_ = rows.Close()
 				return nil, true, scanErr

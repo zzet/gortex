@@ -35,7 +35,7 @@ const (
 	semanticNodeStampClearSQL    = `DELETE FROM temp.semantic_node_stamp_matches`
 	semanticNodeStampEnrichedSQL = `SELECT COUNT(*) FROM temp.semantic_node_stamp_matches WHERE enriched`
 	// semanticNodeStampUpdateSQL binds the generation. It reaches nodes only
-	// through the (id, view_gen) primary key, for the ids the chunk changes.
+	// through the (view_gen, id) primary key, for the ids the chunk changes.
 	semanticNodeStampUpdateSQL = `UPDATE ` + nodesByIDSource + `
 SET (semantic_type, return_type, semantic_source) = (
 	SELECT m.semantic_type, m.return_type, m.semantic_source
@@ -156,7 +156,7 @@ func applySemanticNodeStampChunk(tx *sql.Tx, viewGen int64, matchQuery string, a
 // whether it changes the row. Empty type fields preserve their columns;
 // semantic_source changes only when at least one type is set.
 //
-// The VALUES rows drive (CROSS JOIN) and each probes the (id, view_gen)
+// The VALUES rows drive (CROSS JOIN) and each probes the (view_gen, id)
 // primary key once. A plain join or UPDATE ... FROM was reordered under empty
 // or stale sqlite_stat1 to scan nodes_by_generation (view_gen=?), every node of
 // the generation, once per chunk. Coverage and the update both read the rows

@@ -177,7 +177,7 @@ func TestTrackRepositoryPrefixCollisionNamesMCPParameter(t *testing.T) {
 	require.Contains(t, text, "untrack_repository")
 }
 
-func TestTrackRepositoryConfiguredNameChangeRequiresConfigEdit(t *testing.T) {
+func TestTrackRepositoryConfiguredNameChangeIsRefused(t *testing.T) {
 	srv, mi := newWorktreeMCPServer(t)
 	root := t.TempDir()
 	require.NoError(t, srv.configManager.Global().AddRepo(config.RepoEntry{Path: root, Name: "src"}))
@@ -187,7 +187,7 @@ func TestTrackRepositoryConfiguredNameChangeRequiresConfigEdit(t *testing.T) {
 	res, err := srv.handleTrackRepository(t.Context(), req)
 	require.NoError(t, err)
 	require.True(t, res.IsError, "%+v", res.Content)
-	require.Contains(t, extractTextFromContent(t, res.Content), "already configured; set name: other-src")
+	require.Contains(t, extractTextFromContent(t, res.Content), "gortex track --name other-src")
 	require.Empty(t, mi.AllMetadata(), "refusal must precede indexing")
 	require.Equal(t, "src", srv.configManager.Global().FindRepoByPath(root).Name)
 }

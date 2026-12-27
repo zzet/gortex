@@ -218,7 +218,7 @@ func exactEdgeIdentityUniqueIndex(t *testing.T, store *Store) string {
 		}
 		require.NoError(t, indexRows.Err())
 		require.NoError(t, indexRows.Close())
-		if strings.Join(columns, ",") == "from_id,to_id,kind,file_path,line,view_gen" {
+		if strings.Join(columns, ",") == "view_gen,from_key,line,kind,to_key,file_key" {
 			return name
 		}
 	}

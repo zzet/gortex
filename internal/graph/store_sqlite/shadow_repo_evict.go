@@ -132,7 +132,9 @@ func (s *Store) EvictRepoForShadowReplacement(ctx context.Context, repo string) 
 				sweepIndexed = true
 				return 0, newSQLiteMutationReceiptAccumulator(), nil
 			}
-			rows, err := tx.QueryContext(ctx, `SELECT id, view_gen, from_id, to_id FROM edges WHERE id > ? ORDER BY id LIMIT ?`, cursor, shadowEvictBatchRows)
+			rows, err := tx.QueryContext(ctx, `SELECT id, view_gen,
+CASE view_gen WHEN ?1 THEN `+edgeFromText+` ELSE '' END, CASE view_gen WHEN ?1 THEN `+edgeToText+` ELSE '' END
+FROM edges WHERE id > ?2 ORDER BY id LIMIT ?3`, s.viewGen, cursor, shadowEvictBatchRows)
 			if err != nil {
 				return 0, nil, err
 			}
@@ -267,9 +269,11 @@ func (s *Store) evictShadowEdgesByEndpoint(ctx context.Context, repo string, ids
 			}
 			var edgeKeys []int64
 			var identityKeys []string
-			for _, endpoint := range []struct{ column, index string }{{"from_id", "edges_by_from"}, {"to_id", "edges_by_to"}} {
-				rows, err := tx.QueryContext(ctx, `SELECT e.id, e.from_id, e.to_id FROM json_each(?) j CROSS JOIN edges e INDEXED BY `+endpoint.index+
-					` ON e.view_gen = ? AND e.`+endpoint.column+` = CAST(j.value AS TEXT) LIMIT ?`, string(keys), s.viewGen, shadowEvictBatchRows-pageRows)
+			for _, endpoint := range []struct{ column, index string }{{"from_key", "edges_by_from"}, {"to_key", "edges_by_to"}} {
+				rows, err := tx.QueryContext(ctx, `SELECT e.id, `+qualifiedFromText+`, `+qualifiedToText+`
+FROM json_each(?) AS doomed CROSS JOIN symbol_ids AS known ON known.text = doomed.value
+CROSS JOIN edges AS e INDEXED BY `+endpoint.index+` ON e.view_gen = ? AND e.`+endpoint.column+` = known.key LIMIT ?`,
+					string(keys), s.viewGen, shadowEvictBatchRows-pageRows)
 				if err != nil {
 					return 0, nil, err
 				}

@@ -589,7 +589,7 @@ func TestCommittedParentReuseReleasesDisplacedCandidate(t *testing.T) {
 }
 
 func TestCommittedParentReuseKeepsOldOwnExactAfterInterruptedPublication(t *testing.T) {
-	f, parentRoot, parentRow := committedParentReuseFixture(t)
+	f, parentRoot, _ := committedParentReuseFixture(t)
 	c, root := committedParentChild(t, f, parentRoot, "child")
 	ctx := context.Background()
 	base, err := c.primaryBase(ctx)
@@ -629,7 +629,10 @@ func TestCommittedParentReuseKeepsOldOwnExactAfterInterruptedPublication(t *test
 	// the exact own row is now outside it. Neither row changes its identity.
 	recent, recentRoot := f.pinDependent(t, "recent")
 	builderGit(t, recentRoot, "reset", "--hard", builderGit(t, parentRoot, "rev-parse", "HEAD"))
-	near, _, err := recent.resolveCommitLayer(ctx, base, parentRow.TreeOID)
+	builderWriteFile(t, recentRoot, "recent.go", "package fixture\nfunc Recent() { Branch0() }\n")
+	builderGit(t, recentRoot, "add", "-A")
+	builderGit(t, recentRoot, "commit", "-m", "recent")
+	near, _, err := recent.resolveCommitLayer(ctx, base, builderGit(t, recentRoot, "rev-parse", "HEAD^{tree}"))
 	if err != nil || near <= exact {
 		t.Fatalf("establish recent near parent: %d err %v", near, err)
 	}
@@ -1098,6 +1101,12 @@ func TestCommittedParentParityAcrossCandidateOrderAndDirectOracle(t *testing.T) 
 		}
 		assertMatchesOracle(t, f, childP2, p2ID)
 
+		// A finished layer of the same tree is adopted whatever it was built over.
+		// This one is made incomplete, so that the next checkout has to build.
+		if err := f.catalog.WithdrawProducer(ctx, f.routeOf(t, childP2.checkoutID).CommitGenerationID,
+			string(graphview.CapIncomingEdges), "test"); err != nil {
+			t.Fatal(err)
+		}
 		// Now add closer P1 directly over anchor; a fresh checkout must select P1
 		// over older P2 and remain in exact parity with the direct oracle.
 		_, p1ID := buildParent(t, f, f.anchor, "p1", 14)
@@ -1341,12 +1350,13 @@ func TestCommittedParentDeclinesTruncationAndFallbackGuards(t *testing.T) {
 			}
 		}
 
-		// Advance primary by 81 files so preferPrimaryAfterCommitMove keeps both children pinned to P1.
-		for i := range 81 {
+		// Advance primary by 90 files, so P1 stays less than half as far from both
+		// children's next commit as the primary is, and they keep it.
+		for i := range 90 {
 			builderWriteFile(t, f.primary, fmt.Sprintf("adv%02d.go", i), fmt.Sprintf("package dedicated\n\nfunc Adv%02d() int { return %d }\n", i, i))
 		}
 		builderGit(t, f.primary, "add", "-A")
-		builderGit(t, f.primary, "commit", "-m", "advance-81")
+		builderGit(t, f.primary, "commit", "-m", "advance-90")
 		advanced := f.publishBase(t)
 
 		for _, ch := range children {
@@ -1562,28 +1572,32 @@ func TestCommittedParentDeclinesTruncationAndFallbackGuards(t *testing.T) {
 		}
 		t0CommitGen := f.routeOf(t, child.checkoutID).CommitGenerationID
 
-		// Pre-build an exact primary generation for T1 via a sibling checkout.
+		// A sibling publishes an exact primary generation for T1 while the child
+		// plans: one published before is found without any planning.
 		sib, sibRoot := f.addCheckout(t, "sib")
 		writeBranch(t, sibRoot, 16)
 		builderWriteFile(t, sibRoot, "hub2.go", "package sym\n\nfunc Hub2(x, y int) int { return x + y }\n")
 		builderGit(t, sibRoot, "add", "-A")
 		builderGit(t, sibRoot, "commit", "-m", "t1")
 		t1Commit := builderGit(t, sibRoot, "rev-parse", "HEAD")
-		sib.RequestBaseRelease(anchor, "build exact direct T1")
-		if out := sib.reconcile(ctx); out.Err != nil || !out.CommitBuilt {
-			t.Fatalf("sib t1 reconcile: %+v", out)
-		}
 		builderWriteFile(t, sibRoot, "t2.go", "package sym\n\nfunc T2() int { return 2 }\n")
 		builderGit(t, sibRoot, "add", "-A")
 		builderGit(t, sibRoot, "commit", "-m", "t2")
 		t2Commit := builderGit(t, sibRoot, "rev-parse", "HEAD")
+		builderGit(t, sibRoot, "reset", "--hard", t1Commit)
+		sib.RequestBaseRelease(anchor, "build exact direct T1")
 
 		builderGit(t, childRoot, "reset", "--hard", t1Commit)
 		core, _ := observer.New(zapcore.DebugLevel)
 		var once sync.Once
 		child.builder.Logger = zap.New(core, zap.Hooks(func(entry zapcore.Entry) error {
 			if entry.Message == "indexer: sparse generation closure truncated (declined before write)" {
-				once.Do(func() { builderGit(t, childRoot, "reset", "--hard", t2Commit) })
+				once.Do(func() {
+					if out := sib.reconcile(ctx); out.Err != nil || !out.CommitBuilt {
+						t.Errorf("sib t1 reconcile: %+v", out)
+					}
+					builderGit(t, childRoot, "reset", "--hard", t2Commit)
+				})
 			}
 			return nil
 		}))

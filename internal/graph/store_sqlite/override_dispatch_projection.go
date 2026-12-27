@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"sort"
-	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -57,32 +56,26 @@ func (s *Store) overrideDispatchCallPage(
 	after, highWater int64,
 	limit int,
 ) ([]graph.OverrideDispatchCall, int64, bool) {
-	index := edgesByKindIndexName
-	if s.kindGenerationIndexPresent() {
-		index = edgesByKindGenerationIndexName
-	}
-	query := `SELECT e.id, e.from_id, e.to_id, e.file_path, e.line, e.meta, caller.language
-FROM edges AS e INDEXED BY ` + index + `
-JOIN nodes AS caller ON caller.id = e.from_id AND caller.view_gen = e.view_gen
+	query := `SELECT e.id, ` + qualifiedFromText + `, ` + qualifiedToText + `, ` + qualifiedFileText + `, e.line, e.meta, caller.language
+FROM edges AS e` + edgesByKindHint + `
+CROSS JOIN nodes AS caller ON caller.id = (SELECT text FROM symbol_ids WHERE key = e.from_key) AND caller.view_gen = e.view_gen
 WHERE e.kind = ? AND e.id > ? AND e.id <= ? AND e.view_gen = ?
-  AND (substr(e.to_id, 1, 12) = 'unresolved::'
-       OR instr(e.to_id, '::unresolved::') > 0)
+  AND e.is_unresolved = 1
   AND caller.language IN ('java', 'php')`
 	args := make([]any, 0, len(repoPrefixes)+5)
 	args = append(args, string(graph.EdgeCalls), after, highWater, s.viewGen)
 	if repoPrefixes != nil {
-		query += ` AND e.from_repo IN (` + inPlaceholders(len(repoPrefixes)) + `)`
+		query += ` AND (SELECT repo FROM symbol_ids WHERE key = e.from_key) IN (` + inPlaceholders(len(repoPrefixes)) + `)`
 		args = append(args, toAnyArgs(repoPrefixes)...)
 	}
 	query += ` ORDER BY e.id LIMIT ?`
 	args = append(args, limit)
 
-	rows, release, err := s.queryReadOrActiveBulk(context.Background(), query, args...)
-	if index == edgesByKindGenerationIndexName && isNoSuchIndexErr(err) {
-		s.forgetKindGenerationIndex()
-		query = strings.Replace(query, index, edgesByKindIndexName, 1)
+	release := func() {}
+	rows, err := readIndexed(query, func(query string) (rows *sql.Rows, err error) {
 		rows, release, err = s.queryReadOrActiveBulk(context.Background(), query, args...)
-	}
+		return rows, err
+	})
 	if err != nil {
 		panicOnFatal(err)
 		return nil, after, false

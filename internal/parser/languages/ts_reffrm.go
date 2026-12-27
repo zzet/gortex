@@ -35,7 +35,7 @@ import (
 // arguments is delegated to tsTypeRefs (same gate as every other TS
 // type-use form), so primitives, builtins, and lowercase non-components
 // never become bogus targets. De-duplicated per (owner, kind, name, line).
-func emitTSReferenceForms(root *sitter.Node, src []byte, filePath, fileID string, funcRanges []funcRange, result *parser.ExtractionResult) {
+func emitTSReferenceForms(root *sitter.Node, src []byte, filePath, fileID string, classIDs map[uint32]string, funcRanges []funcRange, result *parser.ExtractionResult) {
 	if root == nil {
 		return
 	}
@@ -82,8 +82,10 @@ func emitTSReferenceForms(root *sitter.Node, src []byte, filePath, fileID string
 			emitTSTypeOnlyImportRefs(n, src, fileID, graph.EdgeReferences, "import_type", emit)
 		case "export_statement":
 			emitTSTypeOnlyExportRefs(n, src, fileID, graph.EdgeReferences, "export_type", emit)
-		case "class_declaration", "abstract_class_declaration", "class":
-			emitTSClassHeritageRefs(n, src, filePath, emit)
+		case "class_declaration", "abstract_class_declaration":
+			emitTSClassHeritageRefs(n, tsTypeDeclID(n, src, filePath), src, emit)
+		case "class":
+			emitTSClassHeritageRefs(n, classIDs[n.StartByte()], src, emit)
 		case "interface_declaration":
 			emitTSInterfaceHeritageRefs(n, src, filePath, emit)
 		}
@@ -228,8 +230,7 @@ func tsSpecifierTypeOnly(spec *sitter.Node, src []byte) bool {
 // (`extends React.Component`), or carry type arguments
 // (`extends Component<Props, State>`) — each surfaces the named base type
 // plus any user-defined type arguments via tsTypeRefs.
-func emitTSClassHeritageRefs(classNode *sitter.Node, src []byte, filePath string, emit func(ownerID, name string, kind graph.EdgeKind, refContext string, line int)) {
-	classID := tsTypeDeclID(classNode, src, filePath)
+func emitTSClassHeritageRefs(classNode *sitter.Node, classID string, src []byte, emit func(ownerID, name string, kind graph.EdgeKind, refContext string, line int)) {
 	if classID == "" {
 		return
 	}

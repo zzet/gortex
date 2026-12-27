@@ -11,15 +11,15 @@ import (
 // Group only a bounded raw page, never the remaining adjacency. Source and
 // edge-file provenance jointly determine ownership. First-occurrence ordering
 // preserves the order of distinct ownership checks in the raw page.
-const scopedIncomingSourceGroupedPageSQL = `SELECT MAX(id), from_id, file_path, COUNT(*)
+const scopedIncomingSourceGroupedPageSQL = `SELECT MAX(id), ` + edgeFromText + `, ` + edgeFileText + `, COUNT(*)
 FROM (
-    SELECT id, from_id, file_path
+    SELECT id, from_key, file_key
     FROM edges INDEXED BY edges_by_to
-    WHERE to_id = ? AND kind = ? AND id > ? AND from_id <> '' AND view_gen = ?
+    WHERE to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND kind = ? AND id > ? AND from_key <> 0 AND view_gen = ?
     ORDER BY id
     LIMIT ?
 ) AS selected_page
-GROUP BY from_id, file_path
+GROUP BY from_key, file_key
 ORDER BY MIN(id)`
 
 // The count and cursor describe the bounded RAW page, not the grouped result.

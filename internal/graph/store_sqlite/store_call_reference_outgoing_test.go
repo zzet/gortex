@@ -84,7 +84,7 @@ func TestCallReferenceOutgoingCancellationAndFailureHaveNoPartialRows(t *testing
 	require.Error(t, err)
 	require.Nil(t, got)
 	// The second selected row fails after a valid row has been decoded.
-	_, err = s.writerDB.Exec(`UPDATE edges SET meta=? WHERE from_id='a' AND line=2`, []byte{0xff, 0xfe})
+	_, err = s.writerDB.Exec(`UPDATE edges SET meta=? WHERE from_key = (SELECT key FROM symbol_ids WHERE text = 'a') AND line=2`, []byte{0xff, 0xfe})
 	require.NoError(t, err)
 	got, err = s.GetCallReferenceOutEdgesContext(t.Context(), []string{"a"})
 	require.Error(t, err)

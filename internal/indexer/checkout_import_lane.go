@@ -40,6 +40,8 @@ type importBuildLane struct {
 }
 
 func (l *importBuildLane) begin(ctx context.Context) (func(), error) {
+	// The import that has the preparation slot can be waiting for the lane.
+	l.gate.letLaneGo(attemptFrom(ctx))
 	if !l.detached {
 		if !l.detach() {
 			return nil, ctx.Err()
@@ -73,8 +75,9 @@ func (l *importBuildLane) reenterForFlip(ctx context.Context) (context.Context, 
 
 // yieldAfterFlip makes the rest of a commit flip's grant preemptible. The flip
 // was granted ahead of queued builds, so what follows it may not hold them up:
-// not the build, and not the Git sample before it. The exception is a checkout
-// an edit waits for (ViewBuildGate.endFlip).
+// not the build, and not the Git sample before it. It ends here if the lane is
+// kept for another build (keepLaneFor). The exception is a checkout an edit waits
+// for (ViewBuildGate.endFlip).
 func (l *importBuildLane) yieldAfterFlip(ctx context.Context) error {
 	if l == nil || l.detached || l.flipped == nil {
 		return nil

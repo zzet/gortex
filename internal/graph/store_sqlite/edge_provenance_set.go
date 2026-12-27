@@ -80,11 +80,11 @@ func selectEdgeOriginsTx(tx *sql.Tx, viewGen int64, updates []graph.EdgeProvenan
 // CROSS JOIN keeps the identity list outer under stale planner statistics.
 func edgeOriginsByIdentitySQL(values string) string {
 	return `WITH wanted(from_id,to_id,kind,file_path,line) AS (VALUES ` + values + `)
-SELECT e.from_id, e.to_id, e.kind, e.file_path, e.line, e.origin
+SELECT w.from_id, w.to_id, w.kind, w.file_path, w.line, e.origin
 FROM wanted AS w
-CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1
-  ON e.from_id = w.from_id AND e.to_id = w.to_id AND e.kind = w.kind
- AND e.file_path = w.file_path AND e.line = w.line AND e.view_gen = ?`
+CROSS JOIN edges AS e INDEXED BY edges_by_from_line_kind
+  ON e.from_key = (SELECT key FROM symbol_ids WHERE text = w.from_id) AND e.to_key = (SELECT key FROM symbol_ids WHERE text = w.to_id) AND e.kind = w.kind
+ AND e.file_key = (SELECT key FROM edge_paths WHERE text = w.file_path) AND e.line = w.line AND e.view_gen = ?`
 }
 
 // edgeProvenanceMatchSQL stages promoted provenance by exact identity
@@ -94,9 +94,9 @@ func edgeProvenanceMatchSQL(values string) string {
 INSERT INTO temp.edge_update_matches(edge_id, origin, tier)
 SELECT e.id, u.origin, u.tier
 FROM updates AS u
-CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1
-  ON e.from_id = u.from_id AND e.to_id = u.to_id AND e.kind = u.kind
- AND e.file_path = u.file_path AND e.line = u.line AND e.view_gen = ?
+CROSS JOIN edges AS e INDEXED BY edges_by_from_line_kind
+  ON e.from_key = (SELECT key FROM symbol_ids WHERE text = u.from_id) AND e.to_key = (SELECT key FROM symbol_ids WHERE text = u.to_id) AND e.kind = u.kind
+ AND e.file_key = (SELECT key FROM edge_paths WHERE text = u.file_path) AND e.line = u.line AND e.view_gen = ?
 WHERE e.origin IS NOT u.origin OR e.tier IS NOT u.tier`
 }
 

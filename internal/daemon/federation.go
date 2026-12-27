@@ -2,9 +2,11 @@ package daemon
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -696,19 +698,18 @@ func usageGroupItemStronger(candidate, current query.UsageGroupItem) bool {
 }
 
 type groupedUsageSource struct {
-	slug                  string
-	raw                   []byte
-	wire                  groupedUsagesWire
-	truncated             bool
-	totalEdges            int
-	totalUses             int
-	summary               *query.UsageSummary
-	caveat                *graph.ZeroEdgeCaveat
-	suppressionCaveatSeen bool
-	tierFiltered          *graph.TierFilteredCaveat
-	heuristic             int
-	text                  int
-	nameOnly              int
+	slug         string
+	raw          []byte
+	wire         groupedUsagesWire
+	truncated    bool
+	totalEdges   int
+	totalUses    int
+	summary      *query.UsageSummary
+	caveat       *graph.ZeroEdgeCaveat
+	tierFiltered *graph.TierFilteredCaveat
+	heuristic    int
+	text         int
+	nameOnly     int
 }
 
 type groupedUsageRow struct {
@@ -747,7 +748,7 @@ func mergeGroupedUsages(body, local []byte, remotes []remoteResult) ([]byte, map
 	includeSpec := args.IncludeSpeculative
 	peerHeuristicFloor, peerTextFloor, peerNameOnlyFloor := 0, 0, 0
 	anySourceTruncated := false
-	suppressionCaveatSeen := false
+	var suppressionCaveats []string
 	var sourceTierFiltered *graph.TierFilteredCaveat
 	var sourceCaveats []*graph.ZeroEdgeCaveat
 	var sourceSummaries []*query.UsageSummary
@@ -769,12 +770,11 @@ func mergeGroupedUsages(body, local []byte, remotes []remoteResult) ([]byte, map
 		src.heuristic = max(src.wire.HeuristicSuppressed, src.wire.TextMatchedSuppressed)
 		src.text = src.wire.TextMatchedSuppressed
 		src.nameOnly = src.wire.NameOnlyCandidates
-		src.suppressionCaveatSeen = src.wire.SuppressionCaveat != ""
 		peerHeuristicFloor = max(peerHeuristicFloor, src.heuristic)
 		peerTextFloor = max(peerTextFloor, src.text)
 		peerNameOnlyFloor = max(peerNameOnlyFloor, src.nameOnly)
 		anySourceTruncated = anySourceTruncated || src.truncated
-		suppressionCaveatSeen = suppressionCaveatSeen || src.suppressionCaveatSeen
+		suppressionCaveats = append(suppressionCaveats, src.wire.SuppressionCaveat)
 		sourceTierFiltered = mergeTierFiltered(sourceTierFiltered, src.tierFiltered)
 		if src.caveat != nil {
 			sourceCaveats = append(sourceCaveats, src.caveat)
@@ -1034,24 +1034,13 @@ func mergeGroupedUsages(body, local []byte, remotes []remoteResult) ([]byte, map
 		TextMatchedSuppressed: textFloor,
 		NameOnlyCandidates:    nameOnlyFloor,
 		CountsLowerBound:      countsLowerBound,
+		SuppressionCaveat:     mergedSuppressionCaveat(heuristicFloor, suppressionCaveats),
 		Caveat:                caveat,
 		TierFiltered:          tierFiltered,
 		UsageSummary:          summary,
 	}
 	if anyTruncated {
 		out.TotalEdges = totalEdgesFloor
-	}
-	if suppressionCaveatSeen {
-		if heuristicFloor > 0 {
-			out.SuppressionCaveat = query.SuppressionCaveatMessage(heuristicFloor)
-		} else {
-			for _, src := range sources {
-				if src.wire.SuppressionCaveat != "" {
-					out.SuppressionCaveat = src.wire.SuppressionCaveat
-					break
-				}
-			}
-		}
 	}
 	b, err := json.Marshal(out)
 	if err != nil {
@@ -1189,20 +1178,19 @@ func mergeUsageSubGraph(tool string, body, local []byte, remotes []remoteResult)
 		return local, origins
 	}
 	type usagePage struct {
-		slug                  string
-		raw                   []byte
-		sg                    query.SubGraph
-		truncated             bool
-		totalEdges            int
-		totalNodes            int
-		summary               *query.UsageSummary
-		caveat                *graph.ZeroEdgeCaveat
-		resolved              bool
-		heuristic             int
-		text                  int
-		nameOnly              int
-		suppressionCaveatSeen bool
-		tierFiltered          *graph.TierFilteredCaveat
+		slug         string
+		raw          []byte
+		sg           query.SubGraph
+		truncated    bool
+		totalEdges   int
+		totalNodes   int
+		summary      *query.UsageSummary
+		caveat       *graph.ZeroEdgeCaveat
+		resolved     bool
+		heuristic    int
+		text         int
+		nameOnly     int
+		tierFiltered *graph.TierFilteredCaveat
 	}
 	type usageCaveatSource struct {
 		caveat   *graph.ZeroEdgeCaveat
@@ -1287,7 +1275,7 @@ func mergeUsageSubGraph(tool string, body, local []byte, remotes []remoteResult)
 	anySourceTruncated := false
 	depthUnknown := false
 	peerHeuristicFloor, peerTextFloor, peerNameOnlyFloor := 0, 0, 0
-	suppressionCaveatSeen := false
+	var suppressionCaveats []string
 	var sourceTierFiltered *graph.TierFilteredCaveat
 	hadAnySourceEdges := false
 	for pi := range pages {
@@ -1304,13 +1292,12 @@ func mergeUsageSubGraph(tool string, body, local []byte, remotes []remoteResult)
 		p.heuristic = max(p.sg.HeuristicSuppressed, p.sg.TextMatchedSuppressed)
 		p.text = p.sg.TextMatchedSuppressed
 		p.nameOnly = p.sg.NameOnlyCandidates
-		p.suppressionCaveatSeen = p.sg.SuppressionCaveat != ""
 		p.tierFiltered = p.sg.TierFiltered
 		anySourceTruncated = anySourceTruncated || p.truncated
 		peerHeuristicFloor = max(peerHeuristicFloor, p.heuristic)
 		peerTextFloor = max(peerTextFloor, p.text)
 		peerNameOnlyFloor = max(peerNameOnlyFloor, p.nameOnly)
-		suppressionCaveatSeen = suppressionCaveatSeen || p.suppressionCaveatSeen
+		suppressionCaveats = append(suppressionCaveats, p.sg.SuppressionCaveat)
 		sourceTierFiltered = mergeTierFiltered(sourceTierFiltered, p.tierFiltered)
 		if p.caveat != nil {
 			caveats = append(caveats, usageCaveatSource{p.caveat, p.resolved})
@@ -1514,18 +1501,7 @@ func mergeUsageSubGraph(tool string, body, local []byte, remotes []remoteResult)
 	merged.HeuristicSuppressed = heuristicFloor
 	merged.TextMatchedSuppressed = textFloor
 	merged.NameOnlyCandidates = max(peerNameOnlyFloor, projectedRows)
-	if suppressionCaveatSeen {
-		if heuristicFloor > 0 {
-			merged.SuppressionCaveat = query.SuppressionCaveatMessage(heuristicFloor)
-		} else {
-			for i := range pages {
-				if pages[i].sg.SuppressionCaveat != "" {
-					merged.SuppressionCaveat = pages[i].sg.SuppressionCaveat
-					break
-				}
-			}
-		}
-	}
+	merged.SuppressionCaveat = mergedSuppressionCaveat(heuristicFloor, suppressionCaveats)
 
 	// Summary is a rollup over the surviving selected set, floored only by
 	// compatible whole-set summaries. A weak-only peer's n_refs is not a
@@ -1881,6 +1857,15 @@ func mergeSubGraph(tool string, body, local []byte, remotes []remoteResult) ([]b
 		return local, origins
 	}
 	return out, origins
+}
+
+// mergedSuppressionCaveat returns the sentence about the rows left out of a
+// merged answer. It is the warning if one of the sources gave the warning.
+func mergedSuppressionCaveat(hidden int, sources []string) string {
+	if hidden == 0 {
+		return cmp.Or(sources...)
+	}
+	return query.SuppressionCaveatMessage(hidden, slices.ContainsFunc(sources, query.SuppressionPending))
 }
 
 // mergeTierFiltered floors the tier_filtered marker across sources:

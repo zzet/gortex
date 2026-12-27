@@ -1,9 +1,11 @@
 package store_sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -43,7 +45,7 @@ const lookupNodeColsLight = lookupNodeColsLightPrefix
 // Meta map (or retain docs/signatures) for every node.
 var lookupNodeSummaryCols = strings.SplitN(lookupNodeCols, ", signature", 2)[0]
 
-// nodesPrimaryKeyIndexName is the name SQLite gives the (id, view_gen) primary
+// nodesPrimaryKeyIndexName is the name SQLite gives the (view_gen, id) primary
 // key of the WITHOUT ROWID nodes table; pragma index_list reports it with
 // origin 'pk'. The key has no sqlite_schema row of its own: SQLite derives the
 // name from the table's declaration on every schema load, so it holds as well
@@ -60,8 +62,13 @@ const nodesPrimaryKeyIndexName = "sqlite_autoindex_nodes_1"
 // id keep nodes_by_generation, which covers them.
 const nodesByIDSource = `nodes INDEXED BY ` + nodesPrimaryKeyIndexName
 
-const lookupEdgeCols = `from_id, to_id, kind, file_path, line, confidence, confidence_label, origin, tier, cross_repo, meta, resolve_terminal, resolve_terminal_reason, semantic_source`
-const lookupQualifiedEdgeCols = `e.from_id, e.to_id, e.kind, e.file_path, e.line, e.confidence, e.confidence_label, e.origin, e.tier, e.cross_repo, e.meta, e.resolve_terminal, e.resolve_terminal_reason, e.semantic_source`
+// The edge projections turn keys back into texts (edge_dictionary.go).
+const (
+	lookupEdgeCols = edgeColsLight + `, meta, resolve_terminal, resolve_terminal_reason, semantic_source`
+
+	qualifiedEdgeColsLight  = `(SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), e.kind, (SELECT text FROM edge_paths WHERE key = e.file_key), e.line, e.confidence, e.confidence_label, e.origin, e.tier, e.cross_repo`
+	lookupQualifiedEdgeCols = qualifiedEdgeColsLight + `, e.meta, e.resolve_terminal, e.resolve_terminal_reason, e.semantic_source`
+)
 
 // The guard excludes ordinary flat/gob metadata; legacy JSON is also readable.
 const jsModuleExpr = `CASE WHEN substr(meta,1,1)=x'7b' AND json_valid(CAST(meta AS TEXT)) THEN json_extract(CAST(meta AS TEXT), '$.` + graph.JSBindingModuleMeta + `') END`
@@ -250,7 +257,7 @@ func (s *Store) GetNodesByQualNames(qualNames []string) map[string][]*graph.Node
 // GetOutEdgesByNodeIDs batches per-node out-edge fan-out into one query per
 // chunk. Missing IDs are simply absent from the returned map.
 func (s *Store) GetOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
-	return s.edgesByNodeIDs(ids, "from_id", func(e *graph.Edge) string { return e.From })
+	return s.edgesByNodeIDs(ids, "from_key", func(e *graph.Edge) string { return e.From })
 }
 
 // GetInEdgesByNodeIDs is the incoming-edge twin of GetOutEdgesByNodeIDs.
@@ -319,7 +326,7 @@ func (s *Store) getNodesByIDsContext(ctx context.Context, ids []string) (map[str
 }
 
 func (s *Store) GetInEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
-	return s.edgesByNodeIDs(ids, "to_id", func(e *graph.Edge) string { return e.To })
+	return s.edgesByNodeIDs(ids, "to_key", func(e *graph.Edge) string { return e.To })
 }
 
 // GetInEdgesByNodeIDsContext is the bounded, cancellable incoming-edge read
@@ -351,15 +358,13 @@ func (s *Store) GetOutEdgesByNodeIDsContext(ctx context.Context, ids []string, l
 		chunk := uniq[i:end]
 		remaining := limit - total
 		queryLimit := remaining + 1
-		q := `SELECT ` + edgeColsLight + ` FROM edges WHERE from_id IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ? LIMIT ?`
-		args := toAnyArgs(chunk)
-		args = append(args, s.viewGen, queryLimit)
-		rows, err := s.db.QueryContext(ctx, q, args...)
+		read := s.newEdgeReader()
+		rows, err := queryEdgesOf(ctx, s.db, read, edgeColsLight, edgesOfSource, chunk, ` LIMIT ?`, s.viewGen, queryLimit)
 		if err != nil {
 			return out, true, err
 		}
 		for rows.Next() {
-			e, scanErr := s.scanEdgeLight(rows)
+			e, scanErr := read.scanLight(rows)
 			if scanErr != nil {
 				_ = rows.Close()
 				return out, true, scanErr
@@ -396,10 +401,10 @@ func (s *Store) GetInEdgesByNodeIDsWithMetaContext(ctx context.Context, ids []st
 }
 
 func (s *Store) boundedInEdgesByNodeIDs(ctx context.Context, ids []string, limit int, withMeta bool) (map[string][]*graph.Edge, bool, error) {
-	cols, scan := edgeColsLight, s.scanEdgeLight
+	read := s.newEdgeReader()
+	cols, scan := edgeColsLight, read.scanLight
 	if withMeta {
-		cols = lookupEdgeCols
-		scan = func(rows interface{ Scan(...any) error }) (*graph.Edge, error) { return s.scanEdgeCursor(rows) }
+		cols, scan = lookupEdgeCols, read.scan
 	}
 	uniq := dedupeNonEmpty(ids)
 	if len(uniq) == 0 {
@@ -421,10 +426,7 @@ func (s *Store) boundedInEdgesByNodeIDs(ctx context.Context, ids []string, limit
 		// remaining may be zero: fetch one proof row from later chunks so
 		// exactly-limit and greater-than-limit are distinguishable.
 		queryLimit := remaining + 1
-		q := `SELECT ` + cols + ` FROM edges WHERE to_id IN (` + inPlaceholders(len(chunk)) + `) AND view_gen = ? LIMIT ?`
-		args := toAnyArgs(chunk)
-		args = append(args, s.viewGen, queryLimit)
-		rows, err := s.db.QueryContext(ctx, q, args...)
+		rows, err := queryEdgesOf(ctx, s.db, read, cols, edgesOfTarget, chunk, ` LIMIT ?`, s.viewGen, queryLimit)
 		if err != nil {
 			return out, true, err
 		}
@@ -626,11 +628,11 @@ func (s *Store) getEdgeCandidates(ctx context.Context, endpoints []graph.EdgeEnd
 // The three candidate-query builders are pure string assembly (no I/O) so
 // the plan-lock test can EXPLAIN the exact SQL GetEdgeCandidates executes
 // (store_bfs.go precedent). The wanted CTE is the scanned side by construction.
-// Endpoint batches CROSS JOIN to the logical endpoint unique index
-// (from_id,to_id): +view_gen remains a residual filter, so generation-first
-// edges_by_from cannot turn a hot source into the probe's fan-out. Exact and
-// any-site batches use their ordinary view_gen predicates and therefore seek
-// the generation-first (view_gen,from_id,line[,kind]) site prefixes.
+// Endpoint batches CROSS JOIN to the pair index (view_gen,from,to), named
+// outright so generation-first edges_by_from cannot turn a hot source into the
+// probe's fan-out. Exact and any-site batches use their ordinary view_gen
+// predicates and therefore seek the generation-first (view_gen,from,line[,kind])
+// site prefixes.
 
 func edgeCandidatesValues(rows int, row string) string {
 	return strings.TrimSuffix(strings.Repeat(row+",", rows), ",")
@@ -642,33 +644,35 @@ func edgeCandidatesValues(rows int, row string) string {
 // are still the ones the planner sees first.
 
 func edgeCandidatesEndpointQuery(pairs int) string {
-	// Unary + keeps the generation predicate while preventing SQLite from
-	// preferring a target-only index over the logical endpoint-key index.
-	// view_gen is stored as INTEGER and this path binds Store.viewGen as int64.
 	// The former target index yielded each endpoint bucket by kind then row ID;
 	// preserve that order because EdgeCandidateSet's first-match accessors use it.
 	return `WITH wanted(from_id, to_id) AS (VALUES ` + edgeCandidatesValues(pairs, "(?, ?)") + `)
 	      SELECT ` + lookupQualifiedEdgeCols + `
 	        FROM wanted AS w
-	        CROSS JOIN edges AS e INDEXED BY sqlite_autoindex_edges_1 ON e.from_id = w.from_id AND e.to_id = w.to_id
-	       WHERE +e.view_gen = ?
+	        CROSS JOIN edges AS e INDEXED BY edges_by_from_to ON e.from_key = (SELECT key FROM symbol_ids WHERE text = w.from_id) AND e.to_key = (SELECT key FROM symbol_ids WHERE text = w.to_id)
+	       WHERE e.view_gen = ?
 	       ORDER BY e.kind, e.id`
 }
 
+// A site's bucket lists its edges in row id order. The index that serves the
+// site probes has the target's key before the row id, and that key depends on
+// which generation named the target first.
 func edgeCandidatesExactSiteQuery(triples int) string {
 	return `WITH wanted(from_id, line, kind) AS (VALUES ` + edgeCandidatesValues(triples, "(?, ?, ?)") + `)
 	      SELECT DISTINCT ` + lookupQualifiedEdgeCols + `
 	        FROM wanted AS w
-	        CROSS JOIN edges AS e ON e.from_id = w.from_id AND e.kind = w.kind AND e.line = w.line
-	       WHERE e.view_gen = ?`
+	        CROSS JOIN edges AS e ON e.from_key = (SELECT key FROM symbol_ids WHERE text = w.from_id) AND e.kind = w.kind AND e.line = w.line
+	       WHERE e.view_gen = ?
+	       ORDER BY e.id`
 }
 
 func edgeCandidatesAnySiteQuery(pairs int) string {
 	return `WITH wanted(from_id, line) AS (VALUES ` + edgeCandidatesValues(pairs, "(?, ?)") + `)
 	      SELECT DISTINCT ` + lookupQualifiedEdgeCols + `
 	        FROM wanted AS w
-	        CROSS JOIN edges AS e ON e.from_id = w.from_id AND e.line = w.line
-	       WHERE e.view_gen = ?`
+	        CROSS JOIN edges AS e ON e.from_key = (SELECT key FROM symbol_ids WHERE text = w.from_id) AND e.line = w.line
+	       WHERE e.view_gen = ?
+	       ORDER BY e.id`
 }
 
 // edgeCandidateIdentity mirrors the edges table's logical UNIQUE key. A row
@@ -695,13 +699,14 @@ func (s *Store) queryEdgeCandidatesSQL(query string, args ...any) ([]*graph.Edge
 }
 
 func (s *Store) queryEdgeCandidatesSQLContext(ctx context.Context, query string, args ...any) ([]*graph.Edge, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	read := s.newEdgeReader()
+	rows, err := s.db.QueryContext(ctx, read.sql(query), args...)
 	if err != nil {
 		return nil, err
 	}
 	var out []*graph.Edge
 	for rows.Next() {
-		edge, scanErr := s.scanEdgeCursor(rows)
+		edge, scanErr := read.scan(rows)
 		if scanErr != nil {
 			_ = rows.Close()
 			return nil, scanErr
@@ -721,7 +726,9 @@ func (s *Store) queryEdgeCandidatesSQLContext(ctx context.Context, query string,
 }
 
 // edgesByNodeIDs runs the chunked IN-list edge fetch keyed on the given
-// column (from_id or to_id), grouping results by the supplied key extractor.
+// column (from_key or to_key), grouping results by the supplied key extractor.
+// The edges of a source come by line, kind and row id (edgeReader.sources), those
+// of a target by kind and row id, as its index has them.
 func (s *Store) edgesByNodeIDs(ids []string, col string, key func(*graph.Edge) string) map[string][]*graph.Edge {
 	out, err := s.edgesByNodeIDsContext(context.Background(), ids, col, key)
 	panicOnFatal(err)
@@ -736,17 +743,20 @@ func (s *Store) edgesByNodeIDsContext(ctx context.Context, ids []string, col str
 	out := make(map[string][]*graph.Edge, len(uniq))
 	for i := 0; i < len(uniq); i += lookupChunkSize {
 		end := minInt(i+lookupChunkSize, len(uniq))
-		rows, err := s.queryEdgeLookupChunk(ctx, col, uniq[i:end])
+		read := s.newEdgeReader()
+		rows, err := s.queryEdgeLookupChunk(ctx, read, col, uniq[i:end])
 		if err != nil {
 			return out, err
 		}
-		edges, err := s.scanEdgeRowsContext(rows)
-		for _, e := range edges {
-			if e == nil {
-				continue
+		if col == "from_key" {
+			err = read.sources(rows, out)
+		} else {
+			var edges []*graph.Edge
+			edges, err = read.all(rows)
+			for _, e := range edges {
+				k := key(e)
+				out[k] = append(out[k], e)
 			}
-			k := key(e)
-			out[k] = append(out[k], e)
 		}
 		if err != nil {
 			return out, err
@@ -755,29 +765,157 @@ func (s *Store) edgesByNodeIDsContext(ctx context.Context, ids []string, col str
 	return out, nil
 }
 
-// Small changed-file frontiers recur on the publication lane. Two fixed SQL
-// shapes cover them without an unbounded cache. NULL padding cannot match an
-// edge endpoint, and the calling handle still provides its own generation.
-const smallEdgeLookupSize = 4
+// Small changed-file frontiers recur on the publication lane, and most files
+// have fewer than 64 nodes. A few fixed SQL shapes for each end cover them
+// without an unbounded cache. NULL padding cannot match a text, and the calling
+// handle still provides its own generation.
+var edgeLookupSizes = [...]int{4, 64, 256}
 
-func edgeLookupBatchSQL(col string, size int) string {
-	return `SELECT ` + lookupEdgeCols + ` FROM edges WHERE ` + col + ` IN (` + inPlaceholders(size) + `) AND view_gen = ?`
+// edgeLookupSQL binds the reader's bounds, size ids and the generation.
+func edgeLookupSQL(end edgeEnd, size int) string {
+	return boundEdgeSQL(edgesOfSQL(end.lookupCols(), end, size), end.column, `wanted.text`)
 }
 
-func (s *Store) queryEdgeLookupChunk(ctx context.Context, col string, ids []string) (*sql.Rows, error) {
-	if len(ids) <= smallEdgeLookupSize {
-		var args [smallEdgeLookupSize + 1]any
-		for i, id := range ids {
-			args[i] = id
-		}
-		args[smallEdgeLookupSize] = s.viewGen
-		stmt := s.stmtSmallOutEdges
-		if col == "to_id" {
-			stmt = s.stmtSmallInEdges
-		}
-		return stmt.QueryContext(ctx, args[:]...)
+// lookupCols has the row id in front where edgeReader.sources reads the rows.
+func (end edgeEnd) lookupCols() string {
+	if end == edgesOfSource {
+		return `id, ` + lookupEdgeCols
 	}
-	return s.db.QueryContext(ctx, edgeLookupBatchSQL(col, len(ids)), append(toAnyArgs(ids), s.viewGen)...)
+	return lookupEdgeCols
+}
+
+// rowEdge is an edge and its row id, the last part of its order.
+type rowEdge struct {
+	*graph.Edge
+	row int64
+}
+
+func bySourceOrder(a, b rowEdge) int {
+	return cmp.Or(cmp.Compare(a.Line, b.Line), cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.row, b.row))
+}
+
+// sortSource sorts the edges of one source. Its index gives them by line and kind
+// already, so that only those of one place can be out of order.
+func sortSource(held []rowEdge) {
+	start, mixed := 0, false
+	for i := 1; i <= len(held); i++ {
+		if i < len(held) {
+			before, e := held[i-1], held[i]
+			place := cmp.Or(cmp.Compare(before.Line, e.Line), cmp.Compare(before.Kind, e.Kind))
+			if place > 0 {
+				slices.SortFunc(held, bySourceOrder)
+				return
+			}
+			if place == 0 {
+				mixed = mixed || before.row > e.row
+				continue
+			}
+		}
+		if mixed {
+			slices.SortFunc(held[start:i], bySourceOrder)
+		}
+		start, mixed = i, false
+	}
+}
+
+// sources reads rows of the row id and lookupEdgeCols into out, the edges of each
+// source by line, kind and row id. Rows of one place must come as the file states
+// them: when the statement and a name of one import both move to the module's file,
+// the first keeps the row, and only the statement's says what was imported. The
+// index that serves these reads has the key of the target before the row id, and
+// that key depends on which file named the target first.
+func (r *edgeReader) sources(rows *sql.Rows, out map[string][]*graph.Edge) error {
+	defer func() { _ = rows.Close() }()
+	scanner := analysisEdgePageScanner{rows: rows}
+	var held []rowEdge
+	var err error
+	for rows.Next() {
+		var e *graph.Edge
+		if e, err = r.scan(&scanner); err != nil {
+			break
+		}
+		if e != nil {
+			held = append(held, rowEdge{e, scanner.id})
+		}
+	}
+	gathered := false
+	for start, end := 0, 0; start < len(held); start = end {
+		source := held[start].From
+		if _, again := out[source]; again && !gathered {
+			// The index gives the rows of a source in one piece, but it can be missing.
+			slices.SortFunc(held, func(a, b rowEdge) int { return cmp.Or(cmp.Compare(a.From, b.From), bySourceOrder(a, b)) })
+			gathered, end = true, 0
+			continue
+		}
+		for end = start + 1; end < len(held) && held[end].From == source; end++ {
+		}
+		sortSource(held[start:end])
+		edges := make([]*graph.Edge, end-start)
+		for i, e := range held[start:end] {
+			edges[i] = e.Edge
+		}
+		out[source] = edges
+	}
+	if err != nil {
+		return err
+	}
+	return rows.Err()
+}
+
+// edgeEnd is the column by which a read finds the edges of its node ids, and the
+// index that seeks it.
+type edgeEnd struct{ column, index string }
+
+var (
+	edgesOfSource       = edgeEnd{"from_key", "edges_by_from_line_kind"}
+	edgesOfSourceByKind = edgeEnd{"from_key", "edges_by_from"}
+	edgesOfTarget       = edgeEnd{"to_key", "edges_by_to"} // of one kind too
+)
+
+// edgesOfSQL reads cols of the edges of count bound node ids, and binds the
+// generation after them. The ids drive it, so each row has the text of its own id
+// at hand as wanted.text, and the edges come in the order of the ids' texts.
+func edgesOfSQL(cols string, end edgeEnd, count int) string {
+	return `SELECT ` + cols + ` FROM symbol_ids AS wanted CROSS JOIN edges INDEXED BY ` + end.index +
+		` WHERE wanted.text IN (` + inPlaceholders(count) + `) AND ` + end.column + ` = wanted.key AND view_gen = ?`
+}
+
+// queryEdgesOf runs edgesOfSQL with more conditions or an order behind it. args
+// are the generation and what more binds.
+func queryEdgesOf(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, read *edgeReader, cols string, end edgeEnd, ids []string, more string, args ...any) (*sql.Rows, error) {
+	args = append(toAnyArgs(ids), args...)
+	rows, err := db.QueryContext(ctx, read.sql(edgesOfSQL(cols, end, len(ids))+more, end.column, `wanted.text`), args...)
+	if isNoSuchIndexErr(err) {
+		// A cold bulk window dropped the index. Test every edge once, not once per id.
+		more = strings.Replace(more, `wanted.text`, end.column, 1)
+		rows, err = db.QueryContext(ctx, read.sql(`SELECT `+cols+` FROM edges WHERE `+end.column+` IN `+symbolKeysSQL(len(ids))+` AND view_gen = ?`+more), args...)
+	}
+	return rows, err
+}
+
+func (s *Store) queryEdgeLookupChunk(ctx context.Context, read *edgeReader, col string, ids []string) (*sql.Rows, error) {
+	end, stmts := edgesOfSource, &s.stmtOutEdgesOf
+	if col == "to_key" {
+		end, stmts = edgesOfTarget, &s.stmtInEdgesOf
+	}
+	for i, size := range edgeLookupSizes {
+		if len(ids) > size {
+			continue
+		}
+		args := make([]any, 2+size+1)
+		args[0], args[1] = read.bounds()
+		for i, id := range ids {
+			args[2+i] = id
+		}
+		args[2+size] = s.viewGen
+		if rows, err := stmts[i].QueryContext(ctx, args...); !isNoSuchIndexErr(err) {
+			return rows, err
+		}
+		break
+	}
+	return queryEdgesOf(ctx, s.db, read, end.lookupCols(), end, ids, ``, s.viewGen)
 }
 
 // dedupeNonEmpty drops empties and duplicates, preserving first-seen order.
