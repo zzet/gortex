@@ -31,6 +31,7 @@ import (
 	"github.com/zzet/gortex/internal/llm/registry"
 	"github.com/zzet/gortex/internal/llm/svc"
 	"github.com/zzet/gortex/internal/modelhint"
+	"github.com/zzet/gortex/internal/persistence"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/profiles"
 	"github.com/zzet/gortex/internal/query"
@@ -2516,7 +2517,10 @@ func (s *Server) InitMemories(cacheDir, repoPath string) {
 	// home) leave globalMemories nil; tools detect that and surface a
 	// clear error rather than silently dropping global writes.
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		s.globalMemories = newMemoryManager(platform.MemoriesDir(), "global", s.logger)
+		if err := persistence.JoinGlobalMemories(platform.MemoriesDir()); err != nil && s.logger != nil {
+			s.logger.Warn("could not take over the global memories of an earlier version", zap.Error(err))
+		}
+		s.globalMemories = newMemoryManager(platform.MemoriesDir(), persistence.GlobalMemoryScope, s.logger)
 	}
 }
 

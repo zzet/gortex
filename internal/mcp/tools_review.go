@@ -304,6 +304,7 @@ func (s *Server) handleSiblingDiffContext(ctx context.Context, req mcp.CallToolR
 	// Build a deduplicated, focus-excluded sibling set out of the changed files.
 	seen := map[string]bool{}
 	var siblings []siblingDiffRow
+	var raws []string
 	for _, f := range diff.ChangedFiles {
 		f = cleanRepoRelPath(f)
 		if f == "" || f == "." || focus[f] || seen[f] {
@@ -323,8 +324,11 @@ func (s *Server) handleSiblingDiffContext(ctx context.Context, req mcp.CallToolR
 			File:     f,
 			Relation: relation,
 			Score:    score,
-			Diff:     raw,
 		})
+		raws = append(raws, raw)
+	}
+	for i, diff := range s.redactDiffs(ctx, repoRoot, raws...) {
+		siblings[i].Diff = diff
 	}
 
 	// Rank: highest relatedness first, ties broken by path for determinism.

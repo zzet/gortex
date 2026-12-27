@@ -112,6 +112,14 @@ func (s *Server) handleCritiqueReview(ctx context.Context, req mcp.CallToolReque
 		}
 	}
 
+	if gen != nil {
+		diffRoot := repoRoot
+		if diffProvided {
+			diffRoot = ""
+		}
+		grounding = s.redactDiff(ctx, diffRoot, grounding)
+	}
+
 	maxTokens := req.GetInt("max_tokens", 1500)
 
 	t0 := time.Now()

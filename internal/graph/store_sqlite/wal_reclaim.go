@@ -520,6 +520,10 @@ type walReclaimResult struct {
 	// one did.
 	blocker    activeReader
 	hasBlocker bool
+	// refusedBy names a reader for the deferral line (nameRefusingReader).
+	// Unlike blocker it decides nothing: a blocker also releases the writers
+	// parked on the background bound.
+	refusedBy refusingReader
 	// openGateReport describes the open-gate stage's give-up, "" when it
 	// reset or did not run.
 	openGateReport string
@@ -588,6 +592,36 @@ func (r *walReclaimResult) lastResortPromotionMark(cfg walReclaimConfig) int64 {
 		return 0
 	}
 	return walReclaimLastResortBytes(cfg)
+}
+
+// refusingReader is the oldest read that was open when the attempt gave up with
+// reason. It is the likely cause of the refusal, not a proven one.
+type refusingReader struct {
+	activeReader
+	reason string
+}
+
+// nameRefusingReader names the reader behind the refusal res.reason holds now.
+// A stage that refuses for another reason later leaves it unlogged.
+func (r *walReclaimResult) nameRefusingReader(reader activeReader, found bool) {
+	if found {
+		r.refusedBy = refusingReader{activeReader: reader, reason: r.reason}
+	}
+}
+
+// nameOldestReader is nameRefusingReader for a stage without a reader cohort
+// of its own.
+func (s *Store) nameOldestReader(res *walReclaimResult) {
+	res.nameRefusingReader(s.readGate.oldestOlderThan(math.MaxUint64, time.Now()))
+}
+
+// readerSuffix renders the reader behind the logged refusal, "" when there is
+// none.
+func (r walReclaimResult) readerSuffix() string {
+	if r.refusedBy.reason == "" || r.refusedBy.reason != r.reason {
+		return ""
+	}
+	return r.refusedBy.logSuffix()
 }
 
 // stampSuffix renders the attempt's stamp for the log line.
@@ -1438,6 +1472,7 @@ func (s *Store) reclaimWALWithOpenReadGate(yctx, operationCtx context.Context, c
 	defer func() {
 		if canDrain {
 			res.blocker, res.hasBlocker = gate.oldestOlderThan(epoch, time.Now())
+			res.nameRefusingReader(res.blocker, res.hasBlocker)
 		}
 	}()
 	const holdCapReason = "writer_hold_cap older_readers_in_flight"
@@ -1558,6 +1593,7 @@ func (s *Store) reclaimWALLastResortAfterReaderDrain(ctx context.Context, cfg wa
 			return yieldErr
 		}
 		res.reason = fmt.Sprintf("last_resort_reader_drain readers=%d error=%v", inFlight, err)
+		res.nameRefusingReader(res.blocker, res.hasBlocker)
 		if errors.Is(err, errReadGateBusy) {
 			return fmt.Errorf("%w: %w", ErrMaintenanceBusy, err)
 		}
@@ -2135,7 +2171,7 @@ func logWALReclaimOutcome(res walReclaimResult, next time.Duration, skips *walRe
 			log.Printf("store_sqlite: wal reclaim open_gate gave up %s writer_hold=%s", res.openGateReport, res.writerHold.Round(time.Millisecond))
 		}
 		log.Printf("store_sqlite: wal reclaim %s reason=%q wal_bytes=%d reader_pause=%s writer_hold=%s progressed=%t next_attempt_in=%s%s",
-			res.outcome, res.reason, res.bytesBefore, res.pause, res.writerHold.Round(time.Millisecond), res.progressed, next, res.convergenceSuffix()+res.stampSuffix())
+			res.outcome, res.reason, res.bytesBefore, res.pause, res.writerHold.Round(time.Millisecond), res.progressed, next, res.convergenceSuffix()+res.stampSuffix()+res.readerSuffix())
 	case walReclaimSkipped:
 		if res.began {
 			// It ran and was stopped (an edit cycle took the lane, a writer
@@ -2228,6 +2264,7 @@ func (s *Store) reclaimWALInLaneOpenGate(ctx context.Context, cfg walReclaimConf
 		}
 		if !time.Now().Before(deadline) {
 			res.reason = fmt.Sprintf("older_readers_in_flight rounds=%d writer_holds=%d", round, res.writerHolds)
+			s.nameOldestReader(res)
 			return fmt.Errorf("%w: %s", errWALReclaimReadersInFlight, res.reason)
 		}
 		// A yielding hold may have declined on a newly busy lane before the
@@ -2247,6 +2284,7 @@ func (s *Store) reclaimWALInLaneOpenGate(ctx context.Context, cfg walReclaimConf
 			if werr != nil {
 				res.blocker, res.hasBlocker = s.readGate.oldestOlderThan(epoch, time.Now())
 				res.reason = fmt.Sprintf("older_readers_in_flight older_readers=%d rounds=%d writer_holds=%d", older, round, res.writerHolds)
+				res.nameRefusingReader(res.blocker, res.hasBlocker)
 				return fmt.Errorf("%w: %s", errWALReclaimReadersInFlight, res.reason)
 			}
 			continue
@@ -2275,6 +2313,7 @@ func (s *Store) reclaimWALInLaneOpenGate(ctx context.Context, cfg walReclaimConf
 			res.blocker, res.hasBlocker = s.readGate.oldestOlderThan(epoch, time.Now())
 			res.reason = fmt.Sprintf("older_readers_in_flight older_readers=%d rounds=%d writer_holds=%d backfilled=%d/%d",
 				older, round, res.writerHolds, result.CheckpointedFrames, result.WALFrames)
+			res.nameRefusingReader(res.blocker, res.hasBlocker)
 			return fmt.Errorf("%w: %s", errWALReclaimReadersInFlight, res.reason)
 		}
 	}

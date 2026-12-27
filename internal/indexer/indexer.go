@@ -6482,7 +6482,10 @@ func (idx *Indexer) indexFile(
 			// rebuild before its incremental update.
 			if len(oldFuncIDs) > 0 || len(newCloneFuncs) > 0 {
 				if idx.cloneIndex != nil && idx.cloneIndex.Ready() {
-					idx.cloneIndex.EvictFuncs(idx.graph, oldFuncIDs)
+					if err := idx.cloneIndex.EvictFuncs(idx.graph, oldFuncIDs); err != nil {
+						idx.logger.Warn("delete of evicted clone rows failed; old rows stay",
+							zap.String("repo", idx.repoPrefix), zap.Error(err))
+					}
 					idx.cloneIndex.UpdateFuncs(idx.graph, idx.repoPrefix, newCloneFuncs, idx.cloneThreshold())
 				} else if idx.cloneIndex != nil {
 					// Never turn the first edit after a warm restart into a hidden

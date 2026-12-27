@@ -96,7 +96,7 @@ func (s patchStream) page(start, end patchPosition, omitHeader bool) patchPage {
 				}
 			}
 		}
-		text := item.text()
+		text := s.text(i)
 		from, to := 0, len(text)
 		if i == start.item {
 			from = start.offset
@@ -168,7 +168,7 @@ func (s patchStream) render(start patchPosition, budget int, encode func(patchPa
 	var ends []int
 	var symbolBytes, annotatedEnds int
 	for i := start.item; i < len(s.items); i++ {
-		remaining -= len(s.items[i].text())
+		remaining -= len(s.text(i))
 		if s.items[i].hunk == nil {
 			remaining -= len(s.items[i].file.MalformedReason)
 		}
@@ -216,7 +216,7 @@ func (s patchStream) render(start patchPosition, budget int, encode func(patchPa
 	}
 	// No whole item fit. Keep the header with the first hunk if possible.
 	// Otherwise page the header by itself before continuing into the hunk.
-	if first.hunk == nil && start.item+1 < len(s.items) && s.items[start.item+1].hunk != nil && len(first.text())-start.offset <= budget {
+	if first.hunk == nil && start.item+1 < len(s.items) && s.items[start.item+1].hunk != nil && len(s.text(start.item))-start.offset <= budget {
 		body, err := s.fragment(start, start.item+1, false, budget, encode)
 		if err != nil || body != nil {
 			return body, err
@@ -240,7 +240,7 @@ func (s patchStream) render(start patchPosition, budget int, encode func(patchPa
 var errPatchBudget = errors.New("patch page does not fit the output budget; increase max_bytes or max_tokens and retry the same cursor")
 
 func (s patchStream) fragment(start patchPosition, index int, omitHeader bool, budget int, encode func(patchPage) ([]byte, error)) ([]byte, error) {
-	text := s.items[index].text()
+	text := s.text(index)
 	offset := 0
 	if index == start.item {
 		offset = start.offset
