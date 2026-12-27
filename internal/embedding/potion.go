@@ -147,7 +147,8 @@ func loadSafetensorsF16(path string) ([]uint16, int, error) {
 		return nil, 0, fmt.Errorf("weights file too short")
 	}
 	hlen := binary.LittleEndian.Uint64(raw[:8])
-	if hlen == 0 || 8+hlen > uint64(len(raw)) {
+	// Subtract from the file length: 8+hlen wraps around for a huge hlen.
+	if hlen == 0 || hlen > uint64(len(raw)-8) {
 		return nil, 0, fmt.Errorf("weights header out of range")
 	}
 	var header map[string]json.RawMessage

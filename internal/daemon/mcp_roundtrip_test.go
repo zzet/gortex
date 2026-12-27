@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/localizationauth"
 	"github.com/zzet/gortex/internal/testenv"
 )
 
@@ -73,10 +74,15 @@ func TestDaemon_MCPRoundTrip(t *testing.T) {
 
 	require.NotEmpty(t, client.Ack.SessionID)
 	require.Empty(t, client.Ack.HookBatchEvidence)
+	require.False(t, client.Ack.HookBatchReceipt)
+	require.Empty(t, client.Ack.HookBatchReceiptRootSHA256)
 	hook, err := DialTo(socket, Handshake{Mode: ModeMCP, Role: RoleHook})
 	require.NoError(t, err)
 	defer hook.Close()
 	require.Equal(t, "v2", hook.Ack.HookBatchEvidence)
+	require.True(t, hook.Ack.HookBatchReceipt)
+	require.NotEmpty(t, hook.Ack.HookBatchReceiptRootSHA256)
+	require.Equal(t, localizationauth.BatchReceiptRootDigest(), hook.Ack.HookBatchReceiptRootSHA256)
 
 	// Send a frame; proxy expects to read the paired response.
 	rpc := `{"jsonrpc":"2.0","id":1,"method":"graph_stats","params":{}}`

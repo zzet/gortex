@@ -238,6 +238,7 @@ func encodeGetCFG(sc *symbolCFG, wantMermaid bool) ([]byte, error) {
 // block table.
 type defUseItem struct {
 	Symbol   string
+	Error    string
 	Var      string
 	UseLine  int
 	UseText  string
@@ -294,6 +295,7 @@ func (s *Server) handleAnalyzeDefUse(ctx context.Context, req mcp.CallToolReques
 		sc, err := s.buildSymbolCFG(ctx, id)
 		if err != nil {
 			rows = append(rows, symbolRow{ID: id, Error: err.Error()})
+			gcxItems = append(gcxItems, defUseItem{Symbol: id, Error: err.Error()})
 			continue
 		}
 		row := symbolRow{

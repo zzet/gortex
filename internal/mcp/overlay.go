@@ -686,7 +686,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			if activeView == nil {
 				activeView = view
 			}
-			if reserved || (activeView != nil && activeView.rider != nil && (isRoutedPaginatedTool(fitReq.Params.Name) || activeView.textReadResponse)) || (warming && isTextReadResp) {
+			if reserved || reviewPackWithTiers(fitReq) || (activeView != nil && activeView.rider != nil && (isRoutedPaginatedTool(fitReq.Params.Name) || activeView.textReadResponse)) || (warming && isTextReadResp) {
 				res = s.fitToolFreshnessBudgetForServer(ctx, fitReq, res)
 			}
 			res = fitExplicitWrappedTextBudget(ctx, req, res)

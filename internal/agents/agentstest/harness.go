@@ -259,3 +259,41 @@ func WriteYAML(t *testing.T, path string, obj map[string]any) {
 		t.Fatalf("write: %v", err)
 	}
 }
+
+// AssertRejectsWrongTypedMCPServers drives a real adapter through Apply with
+// list, string and number values for mcpServers. Each must fail with an error
+// naming the file and the setting, and leave the file byte-for-byte unchanged.
+func AssertRejectsWrongTypedMCPServers(t *testing.T, a agents.Adapter, env agents.Env, path string, opts agents.ApplyOpts) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	for _, raw := range []string{`["mine"]`, `"mine"`, `42`} {
+		t.Run("mcpServers="+raw, func(t *testing.T) {
+			before := `{"mcpServers":` + raw + `,"other":"x"}`
+			if err := os.WriteFile(path, []byte(before), 0o644); err != nil {
+				t.Fatalf("seed %s: %v", path, err)
+			}
+			_, err := a.Apply(env, opts)
+			if err == nil {
+				t.Fatalf("Apply accepted mcpServers=%s", raw)
+			}
+			if !strings.Contains(err.Error(), path) {
+				t.Errorf("error does not name the file %s: %v", path, err)
+			}
+			if !strings.Contains(err.Error(), "mcpServers") {
+				t.Errorf("error does not name mcpServers: %v", err)
+			}
+			after, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatalf("read %s: %v", path, readErr)
+			}
+			if string(after) != before {
+				t.Errorf("%s was rewritten to %s", path, after)
+			}
+			if _, statErr := os.Stat(path + ".bak"); !os.IsNotExist(statErr) {
+				t.Errorf("refusal wrote a backup at %s.bak", path)
+			}
+		})
+	}
+}

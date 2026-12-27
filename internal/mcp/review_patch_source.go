@@ -128,17 +128,23 @@ func requireNonblankArg(req mcp.CallToolRequest, key string) error {
 	return nil
 }
 
-func (s *Server) reviewPatchSource(ctx context.Context, req mcp.CallToolRequest) (text, changesetID, scope string, err error) {
+type patchCapture struct {
+	text, id, scope string
+	root, prefix    string
+	extraRoot       string
+}
+
+func (s *Server) reviewPatchSource(ctx context.Context, req mcp.CallToolRequest) (patchCapture, error) {
 	if err := ctx.Err(); err != nil {
-		return "", "", "", err
+		return patchCapture{}, err
 	}
 	sel, text, err := parseReviewPatchSource(req)
 	if err != nil {
-		return "", "", "", err
+		return patchCapture{}, err
 	}
 	repo := strings.TrimSpace(req.GetString("repo", ""))
 	if _, present := req.GetArguments()["repo"]; present && repo == "" {
-		return "", "", "", errors.New("repo must be a nonblank string")
+		return patchCapture{}, errors.New("repo must be a nonblank string")
 	}
 	view := requestViewFromContext(ctx)
 	bound := viewRepoPrefix(view)
@@ -156,43 +162,43 @@ func (s *Server) reviewPatchSource(ctx context.Context, req mcp.CallToolRequest)
 	} else {
 		root, prefix, extraRoot, err = s.resolveDiffRepoRoot(ctx, req, false)
 		if err != nil {
-			return "", "", "", err
+			return patchCapture{}, err
 		}
 	}
 	_, allowed, disk, err := s.reviewAccessPolicy(ctx, req, root, prefix)
 	if err != nil {
-		return "", "", "", err
+		return patchCapture{}, err
 	}
 	if !allowed || (bound != "" && prefix != bound) {
-		return "", "", "", errors.New("repository is not accessible in the selected scope or view; select an authorized repo")
+		return patchCapture{}, errors.New("repository is not accessible in the selected scope or view; select an authorized repo")
 	}
 	// pickRepoRoot can return a standalone indexer's sole entry even for
 	// an unknown selector. Never silently substitute it for another repo.
 	if s.multiIndexer == nil && repo != "" && repo != "." && repo != prefix && filepath.Clean(repo) != root {
-		return "", "", "", errors.New("repo does not name the selected repository")
+		return patchCapture{}, errors.New("repo does not name the selected repository")
 	}
 	var baseOID, headOID string
 	if sel.scope != "pasted" {
 		if requestReadsCommittedTree(ctx) {
-			return "", "", "", errViewHasNoWorkingCopy
+			return patchCapture{}, errViewHasNoWorkingCopy
 		}
 		if !disk {
-			return "", "", "", errors.New("could not resolve a repository root for the patch; specify repo")
+			return patchCapture{}, errors.New("could not resolve a repository root for the patch; specify repo")
 		}
 		// A pending route is usable only when resolveDiffRepoRoot found
 		// and authorized the requested checkout itself, not its primary.
 		if view != nil && (view.routeless || (view.rider != nil && !view.rider.Exact && extraRoot == "")) {
-			return "", "", "", errors.New("requested checkout is unavailable; refusing to diff a fallback view")
+			return patchCapture{}, errors.New("requested checkout is unavailable; refusing to diff a fallback view")
 		}
 		confine, err := s.openDiffDiskConfine(ctx, root, extraRoot)
 		if err != nil {
-			return "", "", "", fmt.Errorf("cannot open patch repository: %w", err)
+			return patchCapture{}, fmt.Errorf("cannot open patch repository: %w", err)
 		}
 		defer confine.Close()
 		root = confine.root.Name()
 		text, baseOID, headOID, err = sel.captureGit(ctx, root)
 		if err != nil {
-			return "", "", "", err
+			return patchCapture{}, err
 		}
 	}
 
@@ -208,7 +214,7 @@ func (s *Server) reviewPatchSource(ctx context.Context, req mcp.CallToolRequest)
 		fmt.Fprintf(h, "%q\x00", view.answerIdentity.incarnation)
 	}
 	_, _ = io.WriteString(h, text)
-	return text, "cs_" + hex.EncodeToString(h.Sum(nil)[:16]), sel.scope, nil
+	return patchCapture{text, "cs_" + hex.EncodeToString(h.Sum(nil)[:16]), sel.scope, root, prefix, extraRoot}, nil
 }
 
 func resolvePatchCommit(ctx context.Context, root, ref string) (string, error) {
@@ -245,7 +251,8 @@ func (sel reviewPatchSelection) captureGit(ctx context.Context, root string) (te
 	} else {
 		args = analysis.GitDiffArgs(sel.scope, "", sel.contextLines)
 	}
-	args = append(args, "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--")
+	// Always capture full blob IDs: symbol proofs must not change the patch.
+	args = append(args, "--full-index", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--")
 	var out reviewPatchBuffer
 	var stderr strings.Builder
 	err = gitcmd.RunCommand(ctx, root, args, func(cmd *exec.Cmd) {

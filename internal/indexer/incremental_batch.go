@@ -212,7 +212,7 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	// The surviving importers of a deleted file are re-derived from source in
 	// this batch (deletion_importers.go), read before the eviction removes
 	// the in-edges that name them.
-	if importers := idx.deletionImporterFiles(deletedFiles); len(importers) > 0 {
+	if importers := idx.deletionImporterFiles(deletedFiles, staleFiles); len(importers) > 0 {
 		ofTheBatch := make(map[string]struct{}, len(staleFiles))
 		for _, path := range staleFiles {
 			ofTheBatch[filepath.Clean(path)] = struct{}{}
@@ -228,12 +228,12 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		idx.deletionImporters = make(map[string]struct{}, len(importers))
 		idx.savedImporters = make(map[string]struct{})
 		for _, path := range importers {
-			forced[path] = struct{}{}
-			if _, own := ofTheBatch[path]; !own {
-				idx.deletionImporters[idx.prefixPath(idx.relKey(path))] = struct{}{}
-			} else if !idx.forceReparseDropsResolutions(path) {
-				idx.savedImporters[idx.prefixPath(idx.relKey(path))] = struct{}{}
+			if _, own := ofTheBatch[path]; own {
+				idx.savedImporters[path] = struct{}{}
+				continue
 			}
+			forced[path] = struct{}{}
+			idx.deletionImporters[idx.prefixPath(idx.relKey(path))] = struct{}{}
 		}
 		idx.forcedReparse = forced
 		idx.passMustRead = make(map[string]struct{}, len(importers))
@@ -558,7 +558,7 @@ func (idx *Indexer) reindexIncrementalChunk(
 			probe.fingerprints.semantic == storedGraph.semantic &&
 			probe.fingerprints.metadata == storedGraph.metadata &&
 			unchangedProbeContractInputs(priorNodes, probe)
-		if idx.contractCoreInputs == nil && forced && inert && idx.inertReparsed != nil && !idx.forceReparseDropsResolutions(filePath) {
+		if idx.contractCoreInputs == nil && forced && inert && idx.inertReparsed != nil && !idx.importsDeleted(filePath) {
 			// The delta's change set is re-derived whatever its
 			// fingerprints say; an inert one has its prior rows restated
 			// after the passes (edit_delta.go).
@@ -1061,14 +1061,12 @@ func (idx *Indexer) commitIncrementalStages(
 		}
 		if idx.forceReparse(stage.absPath) {
 			if idx.forceReparseDropsResolutions(stage.absPath) {
-				open := stage.priorPending
 				stage.reuse, stage.priorPending = idx.linksOfDeletionImporter(stage), nil
-				if _, saved := idx.savedImporters[stage.graphPath]; saved {
-					stage.priorPending = open
-				}
-			} else {
+			} else if _, delta := idx.reparseKeepingResolutions[filepath.Clean(stage.absPath)]; delta {
 				// A per-file delta's change set (reparseKeepingResolutions).
 				pruneBuiltinReuse(stage.reuse)
+			} else {
+				stripReuseSemanticMeta(stage.reuse)
 			}
 			stage.metadataOnly = false
 		} else {
@@ -1571,6 +1569,8 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		if stage.legacyPath != "" {
 			legacyPaths = append(legacyPaths, stage.legacyPath)
 		}
+		// A stage that was tried as a metadata refresh has the old metadata.
+		resolver.ClearCSharpMergeMarks(stage.result.Nodes)
 		nodes = append(nodes, stage.result.Nodes...)
 		edges = append(edges, stage.result.Edges...)
 		priorPending = append(priorPending, stage.priorPending...)
@@ -1978,6 +1978,20 @@ func parkMarkdownPathLinks(edges []*graph.Edge, fileID string, evicted map[strin
 		e.To = "external::" + target
 	}
 	return moves
+}
+
+// A SQL call is not a host-language reference. Preserve the extractor's
+// namespace when its target disappears, even when no SQL function remains.
+func parkSQLCallsite(e *graph.Edge) bool {
+	if e.Kind != graph.EdgeCalls || e.Meta["via"] != "sql.callsite" {
+		return false
+	}
+	schema, _ := e.Meta["sql_schema"].(string)
+	name, _ := e.Meta["sql_function"].(string)
+	e.To = graph.SQLFunctionPlaceholder(schema, name)
+	e.CrossRepo, e.Origin, e.Tier, e.Confidence, e.ConfidenceLabel = false, graph.OriginASTInferred, "", 0, ""
+	resolver.UnstampSynthesized(e)
+	return true
 }
 
 // restubStubForEdge returns the stub an edge into node is parked on, and
@@ -2694,6 +2708,10 @@ func planIncomingRestub(
 					carried = append(carried, edge)
 					continue
 				}
+				if parkSQLCallsite(edge) {
+					reindexes = append(reindexes, graph.EdgeReindex{Edge: edge, OldTo: oldTo})
+					continue
+				}
 				edgeStub, isRenamed := restubStubForEdge(edge, node, defaultStub)
 				if isRenamed {
 					edge.To = edgeStub
@@ -3002,13 +3020,8 @@ func (idx *Indexer) persistIncrementalSidecars(stages []*incrementalBatchStage) 
 		constRows = append(constRows, rows...)
 		constFiles = append(constFiles, stage.graphPath)
 	}
-	persistFileMetaRows(idx.graph, idx.repoPrefix, fileRows)
-	if writer, ok := idx.graph.(graph.ConstantValueWriter); ok {
-		_ = writer.DeleteConstantValuesByFiles(idx.repoPrefix, constFiles)
-		if len(constRows) > 0 {
-			_ = writer.BulkSetConstantValues(idx.repoPrefix, constRows)
-		}
-	}
+	idx.persistFileMetaRows(idx.graph, fileRows)
+	idx.persistConstantValueRows(idx.graph, constFiles, constRows)
 }
 
 // persistInertFileMeta writes the metadata rows of inert files whose stored

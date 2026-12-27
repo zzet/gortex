@@ -724,6 +724,9 @@ type Resolver struct {
 	priorParentBindings map[string]PriorParentBinding
 	priorCSharpPartials []PriorCSharpPartial
 	incomingCarried     *incomingCarry
+	// parentsOfType keeps the answers of parentTypes; nil unless one step asks for
+	// the same types many times and changes no link meanwhile.
+	parentsOfType map[typeQuestion][]*graph.Node
 	// incomingRepos are the repositories whose files the running incoming pass is
 	// about; nil for any. incomingFiles are the files, if it knows them.
 	incomingRepos map[string]struct{}
@@ -4073,6 +4076,11 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	// for the whole duration.
 	pendingStarted := time.Now()
 	frontier := r.collectIncrementalFileFrontier([]string{filePath})
+	r.parkOverriddenCalls(&frontier, stats)
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked([]string{filePath})
+		return stats
+	}
 	r.incomingCarried, r.incomingRepos, r.incomingFiles = frontier.carry, frontier.reposOf(), frontier.paths
 	defer func() { r.incomingCarried, r.incomingRepos, r.incomingFiles = nil, nil, nil }()
 	pending := frontier.pending
@@ -4558,6 +4566,12 @@ func (r *Resolver) resolveFilesAndIncoming(filePaths []string, observe func(star
 
 	finish = r.startIncrementalPhase(logger, "pending_collect")
 	frontier = r.collectIncrementalFileFrontier(filePaths)
+	r.parkOverriddenCalls(&frontier, stats)
+	if stats.WriteRefused {
+		r.notePendingAttributionFilesLocked(frontier.paths)
+		outcome = "write_refused"
+		return stats
+	}
 	stats.ownFiles = make(map[string]struct{}, len(frontier.paths))
 	for _, path := range frontier.paths {
 		stats.ownFiles[path] = struct{}{}
@@ -5922,6 +5936,11 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// for calls edges, resolve as a function (original behavior).
 		if e.Kind == graph.EdgeInstantiates || e.Kind == graph.EdgeReferences {
 			r.resolveTypeOrFunc(e, target, stats)
+		} else if spec, _ := e.Meta["py_import_path"].(string); strings.HasPrefix(spec, graph.PyRelativeReexportSource) {
+			// A save that removes the target parks the call under its
+			// bare name. Keep that key for a later save, but only bind
+			// within the module the caller actually imported.
+			r.resolveExtern(e, spec, stats)
 		} else if rp, _ := e.Meta["rust_path"].(string); strings.Contains(rp, "::") {
 			// A Rust qualified path call (`MatchStrategy::new`,
 			// `crate::mod::baz`) keeps its full path in Meta["rust_path"].
@@ -6702,12 +6721,20 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 
-	if pick := r.rustUsedFunction(e, funcName, candidates); pick != nil {
+	if pick, blocked := r.rustUsedFunction(e, funcName, candidates); pick != nil {
 		e.To = pick.ID
 		e.Origin = graph.OriginASTResolved
 		e.Confidence = 0.9
+		if e.Meta == nil {
+			e.Meta = map[string]any{}
+		}
 		e.Meta["resolution"] = "rust_use"
 		stats.Resolved++
+		return
+	} else if blocked {
+		// An import in scope takes the name from another crate but reaches no
+		// candidate: a same-named function elsewhere must not take its place.
+		stats.Unresolved++
 		return
 	}
 
