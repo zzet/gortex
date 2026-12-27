@@ -796,7 +796,7 @@ func rustImportedCall(e *graph.Edge) bool {
 }
 
 func reusableResolvedEdge(e *graph.Edge) bool {
-	if e == nil || e.To == "" || rustImportedCall(e) {
+	if e == nil || e.To == "" || rustImportedCall(e) || e.Meta["kotlin_import"] != nil {
 		return false
 	}
 	if _, exact := e.Meta[graph.JSBindingNameMeta]; exact {

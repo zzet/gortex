@@ -75,6 +75,10 @@ func (r *Resolver) SetIncrementalSkip(priorUnresolved []*graph.Edge) {
 // binds it to the caller's own file while an annotation-typed call with the
 // same bare receiver type may stay unresolved, so an unresolved annotated
 // call must not make a self call of the same name look like a carry-over.
+//
+// A Kotlin call of an imported name keeps the import in its shape, and whether it
+// stands in a lambda: the import may decide a call outside one and leave the call
+// of the same name inside it open.
 func (r *Resolver) edgeShape(e *graph.Edge) string {
 	name := graph.UnresolvedName(e.To)
 	if !strings.HasSuffix(e.FilePath, ".go") {
@@ -83,6 +87,12 @@ func (r *Resolver) edgeShape(e *graph.Edge) string {
 	recv := edgeReceiverType(e)
 	if self, _ := e.Meta["receiver_self"].(bool); self {
 		recv += "\x1fself"
+	}
+	if path, _ := e.Meta["kotlin_import"].(string); path != "" {
+		recv += "\x1f" + path
+		if e.Meta["kotlin_lambda"] == true {
+			recv += "\x1flambda"
+		}
 	}
 	return e.From + "\x1f" + string(e.Kind) + "\x1f" + recv + "\x1f" + name
 }

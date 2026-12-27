@@ -2821,6 +2821,14 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 	}
 
 	callerRepo := cr.callerRepoPrefix(e)
+	if named, ok := kotlinImportedCandidates(e, candidates); ok {
+		// The main resolver has decided about the caller's own repository.
+		if len(named) == 0 || slices.ContainsFunc(named, func(c *graph.Node) bool { return c.RepoPrefix == callerRepo }) {
+			stats.Unresolved++
+			return
+		}
+		candidates = named
+	}
 	callerWS := cr.callerWorkspaceID(e)
 	receiverType := edgeReceiverType(e)
 	reachable := cr.reachabilityChecker(e)

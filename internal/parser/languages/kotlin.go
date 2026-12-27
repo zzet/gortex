@@ -140,6 +140,7 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	var calls []kotlinDeferredCall
 	var props []kotlinDeferredProperty
 	var typeUses []kotlinTypeUse
+	imports := map[string]string{}
 
 	parser.EachMatch(e.qAll, root, src, func(m parser.QueryResult) {
 		switch {
@@ -191,6 +192,9 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 
 		case m.Captures["import.def"] != nil:
 			e.emitImport(m, filePath, fileID, result)
+			if name, path := kotlinImportedName(m.Captures["import.def"].Node, src); name != "" {
+				imports[name] = path
+			}
 
 		case m.Captures["callm.expr"] != nil:
 			expr := m.Captures["callm.expr"]
@@ -356,6 +360,19 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			if recv := scope.implicitReceiver(c.name, at, funcOwners); recv != "" {
 				edge.Meta = map[string]any{"receiver_type": recv}
 			}
+			// A function of the file or a variable can hide the import.
+			_, declared := funcOwners[c.name]
+			_, variable := scope.lookup(c.name, at)
+			if path := imports[c.name]; path != "" && !declared && !variable {
+				edge.To = "unresolved::*." + path[strings.LastIndexByte(path, '.')+1:]
+				if edge.Meta == nil {
+					edge.Meta = map[string]any{}
+				}
+				edge.Meta["kotlin_import"] = path
+				if scope != nil && scope.inLambda {
+					edge.Meta["kotlin_lambda"] = true
+				}
+			}
 		}
 		result.Edges = append(result.Edges, edge)
 	}
@@ -378,7 +395,13 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		return findEnclosingFunc(funcRanges, line)
 	}, filePath, "kotlin", result)
 
-	stampScopePkg(result, kotlinPackageName(root, src))
+	pkg := kotlinPackageName(root, src)
+	stampScopePkg(result, pkg)
+	for _, n := range result.Nodes {
+		if n.Kind == graph.KindFunction && pkg != "" {
+			n.Meta["scope_pkg"] = pkg
+		}
+	}
 	captureValueRefCandidates(result, root, filePath, src)
 	captureFnValueCandidates(result, root, filePath, src)
 	return result, nil
@@ -1027,6 +1050,22 @@ func (e *KotlinExtractor) emitImport(m parser.QueryResult, filePath, fileID stri
 		From: fileID, To: "unresolved::import::" + importPath,
 		Kind: graph.EdgeImports, FilePath: filePath, Line: path.StartLine + 1,
 	})
+}
+
+// kotlinImportedName returns the name that an import puts in scope, which is its
+// alias if it has one, and the full path it stands for. Both are "" for a star
+// import.
+func kotlinImportedName(header *sitter.Node, src []byte) (name, path string) {
+	id := firstChildOfType(header, "identifier")
+	if id == nil || firstChildOfType(header, "wildcard_import") != nil {
+		return "", ""
+	}
+	path = id.Content(src)
+	name = path[strings.LastIndexByte(path, '.')+1:]
+	if alias := firstChildOfType(header, "import_alias"); alias != nil {
+		name = kotlinTypeIdentifierChild(alias, src)
+	}
+	return name, path
 }
 
 // --- Helpers --------------------------------------------------------
