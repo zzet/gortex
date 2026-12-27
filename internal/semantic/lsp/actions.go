@@ -77,7 +77,8 @@ type FixAllOptions struct {
 type FixAllResult struct {
 	// Iterations is the number of apply/re-diagnose cycles run.
 	Iterations int
-	// AppliedActions is the total number of actions written to disk.
+	// AppliedActions is the total number of actions written to disk. An
+	// iteration that stopped after writing some of its files adds none.
 	AppliedActions int
 	// FilesTouched lists the absolute paths whose contents changed.
 	FilesTouched []string
@@ -96,6 +97,9 @@ type FixAllResult struct {
 // check, the batch is skipped. A later save may stop a batch after earlier
 // files were written. The next iteration retries from disk. A save detected
 // on the last iteration is reported as an error.
+//
+// An error can come after files were changed, by an earlier iteration or
+// earlier in the same one. The result returned with it lists them.
 //
 // The provider must have been initialised (EnsureClient + the file
 // opened — FixAllInFile will open the file itself if necessary).
@@ -142,6 +146,12 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 
 	result := &FixAllResult{}
 	touched := make(map[string]bool)
+	defer func() { // also when an error ends the run
+		result.FilesTouched = slices.Sorted(maps.Keys(touched))
+		if d, ok := p.LastDiagnostics(opts.AbsPath); ok {
+			result.FinalDiagnostics = d
+		}
+	}()
 	var changed error // set when the last iteration ran into a concurrent save
 
 	for iter := 0; iter < opts.MaxIterations; iter++ {
@@ -231,13 +241,6 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 		// fires we move on with the cached snapshot.
 		_ = p.WaitForDiagnostics(opts.Context, opts.AbsPath, opts.DiagnosticTimeout)
 	}
-	if d, ok := p.LastDiagnostics(opts.AbsPath); ok {
-		result.FinalDiagnostics = d
-	}
-	for f := range touched {
-		result.FilesTouched = append(result.FilesTouched, f)
-	}
-	sort.Strings(result.FilesTouched)
 	return result, changed
 }
 
@@ -505,8 +508,9 @@ func WriteWorkspaceEdit(edit WorkspaceEdit) ([]string, error) {
 	return writeWorkspaceEdit(edit, nil, nil)
 }
 
-// errTextChanged says that a file no longer holds the text its edits refer to.
-var errTextChanged = errors.New("the file changed while its edits were being collected, they were not written")
+// errTextChanged says that a file no longer holds the text the edits were
+// computed for. Files written before that was noticed stay changed.
+var errTextChanged = errors.New("the file changed while edits were being collected, so the rest of them were not written")
 
 // writeWorkspaceEdit is WriteWorkspaceEdit with guard, when non-nil, run
 // again on each file immediately before it is written — on the file's

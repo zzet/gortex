@@ -678,3 +678,63 @@ func TestFixAllInFile_RequestChangedBeforeEditingAnotherFile(t *testing.T) {
 	require.Equal(t, "abc", string(got))
 	require.Zero(t, res.AppliedActions)
 }
+
+// TestFixAllInFile_ErrorKeepsTouchedFiles checks that a run which ends with an
+// error after it changed files still says which ones.
+func TestFixAllInFile_ErrorKeepsTouchedFiles(t *testing.T) {
+	setup := func(t *testing.T, answer func(src, other string) ([]CodeActionOrCommand, *jsonRPCError)) (p *Provider, src, other string) {
+		dir := t.TempDir()
+		src, other = filepath.Join(dir, "main.go"), filepath.Join(dir, "other.go")
+		for _, path := range []string{src, other} {
+			require.NoError(t, os.WriteFile(path, []byte("old\n"), 0o644))
+		}
+		server := newFakeLSPServer()
+		server.handle("textDocument/codeAction", func(json.RawMessage) (any, *jsonRPCError) {
+			actions, err := answer(src, other)
+			if err != nil {
+				return nil, err
+			}
+			return actions, nil
+		})
+		p, cleanup := providerWithFakeServer(t, server, []string{"go"})
+		t.Cleanup(cleanup)
+		return p, src, other
+	}
+	t.Run("server fails in the second round", func(t *testing.T) {
+		rounds := 0
+		p, src, _ := setup(t, func(src, _ string) ([]CodeActionOrCommand, *jsonRPCError) {
+			if rounds++; rounds > 1 {
+				return nil, &jsonRPCError{Message: "server gave up"}
+			}
+			return []CodeActionOrCommand{quickFix(pathToURI(src), "A", 0, 0, 3, "new")}, nil
+		})
+		res, err := p.FixAllInFile(FixAllOptions{AbsPath: src, DiagnosticTimeout: time.Millisecond})
+		require.ErrorContains(t, err, "server gave up")
+		require.Equal(t, []string{src}, res.FilesTouched)
+		require.Equal(t, 1, res.AppliedActions)
+	})
+	t.Run("save after the first file of a round", func(t *testing.T) {
+		p, src, other := setup(t, func(src, other string) ([]CodeActionOrCommand, *jsonRPCError) {
+			return []CodeActionOrCommand{
+				quickFix(pathToURI(src), "A", 0, 0, 3, "new"),
+				quickFix(pathToURI(other), "B", 0, 0, 3, "new"),
+			}, nil
+		})
+		res, err := p.FixAllInFile(FixAllOptions{
+			AbsPath: src, MaxIterations: 1, DiagnosticTimeout: time.Millisecond,
+			PathGuard: func(path string) error {
+				// The guard runs once more right before each file is written.
+				if text, _ := os.ReadFile(src); filepath.Base(path) == "other.go" && string(text) == "new\n" {
+					return os.WriteFile(other, []byte("saved\n"), 0o644)
+				}
+				return nil
+			},
+		})
+		require.ErrorIs(t, err, errTextChanged)
+		require.Equal(t, []string{src}, res.FilesTouched)
+		require.Zero(t, res.AppliedActions)
+		got, readErr := os.ReadFile(other)
+		require.NoError(t, readErr)
+		require.Equal(t, "saved\n", string(got))
+	})
+}
