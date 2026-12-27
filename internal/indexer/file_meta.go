@@ -377,6 +377,10 @@ type reparsePendingEnrichmentBatch struct {
 	byFile                map[string]bool
 	deferResolverCatchup  bool
 	deferredAffectedFiles map[string]struct{}
+	// deferredAddedDeclarations are what this mutation's saves declared anew,
+	// for the catch-up to look up the references they may take over
+	// (rebindIntroducedNames).
+	deferredAddedDeclarations map[declarationKey]struct{}
 	// deferredPriorDeclarations / deferredPriorPending carry the evicted
 	// files' pre-mutation declaration surfaces and prior-unresolved out-edges
 	// to the deferred resolver catch-up (resolver_scope.go).

@@ -63,6 +63,9 @@ type incrementalBatchStage struct {
 	// for the batch hazard guard and the structural commit.
 	jsExportDelta         jsModuleDelta
 	jsExportDeltaComputed bool
+	// addedDeclarations are what the reparse declares more often than the
+	// prior body did (rebindIntroducedNames).
+	addedDeclarations []declarationKey
 }
 
 // jsModuleExportDelta is the stage's exact export delta, computed once.
@@ -1029,7 +1032,10 @@ func (idx *Indexer) commitIncrementalStages(
 	addedNames := make(map[string]struct{})
 	stagedFiles := make([]string, 0, len(stages))
 	for _, stage := range stages {
-		collectAddedNames(addedNames, stage.priorNodes, extractionNodes(stage.result))
+		stage.addedDeclarations = addedDeclarations(stage.priorNodes, extractionNodes(stage.result))
+		for _, d := range stage.addedDeclarations {
+			addedNames[d.name] = struct{}{}
+		}
 		stagedFiles = append(stagedFiles, stage.graphPath)
 	}
 	markerBatch.reopenAddedNames(stagedFiles, addedNames)
@@ -1787,10 +1793,14 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		idx.persistRefFactsForFiles(factFiles)
 		if !idx.deferGlobalPasses.Load() {
 			markerBatch.recordResolveStats(idx.reresolveAffectedByStages(stages))
+			added, saved := stageAddedDeclarations(stages)
+			markerBatch.recordResolveStats(idx.rebindIntroducedNamesNow(added, saved, markerBatch))
 		}
 	} else if !idx.deferGlobalPasses.Load() {
 		idx.applyLap("structural_tail")
 		markerBatch.mergeDeferredAffected(idx.planAffectedByStages(stages))
+		added, _ := stageAddedDeclarations(stages)
+		markerBatch.recordAddedDeclarations(added)
 		idx.applyLap("affected_plan")
 	}
 	idx.enrichAndMarkIncrementalStages(stages, markerBatch)

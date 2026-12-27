@@ -263,6 +263,7 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 	}
 	// The apply completed the affected set before its catch-up was planned.
 	affected := batch.deferredAffectedPlan()
+	added := batch.takeAddedDeclarations()
 	resolveRefused := false
 	resolveStep := func() {
 		inStructuralReplaceWindow("resolverCatchup", files)
@@ -336,6 +337,23 @@ func (idx *Indexer) incrementalResolutionCatchupSteps(
 		affectedStep(func() {
 			changedDataflow()
 			record(idx.executeAffectedByPlan(affected))
+		})
+	}
+	if len(added) > 0 {
+		// After the affected set, in a step of its own: the references are
+		// parked and decided again in it, so no reader sees them open.
+		affectedStep(func() {
+			if out.refused {
+				return // the old targets stay
+			}
+			taken := make(map[string]struct{}, len(affected.files))
+			for _, f := range affected.files {
+				taken[f] = struct{}{}
+			}
+			rebound, stats := idx.rebindIntroducedNames(added, files, taken, batch)
+			// The retry, if any, resolves these files' open references.
+			out.factFiles = appendUniqueSorted(out.factFiles, rebound...)
+			record(stats)
 		})
 	}
 	factsStep := func() {

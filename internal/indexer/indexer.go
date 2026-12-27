@@ -6335,8 +6335,11 @@ func (idx *Indexer) indexFile(
 		markerBatch.reopenFiles([]string{graphPath})
 	}
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
-	addedNames := make(map[string]struct{})
-	collectAddedNames(addedNames, priorNodes, result.Nodes)
+	added := addedDeclarations(priorNodes, result.Nodes)
+	addedNames := make(map[string]struct{}, len(added))
+	for _, d := range added {
+		addedNames[d.name] = struct{}{}
+	}
 	dropReuseOfAddedNames(reuseIdx, addedNames)
 	priorUnresolved = pendingWithoutAddedNames(priorUnresolved, addedNames)
 	markerBatch.reopenAddedNames([]string{graphPath}, addedNames)
@@ -6506,6 +6509,7 @@ func (idx *Indexer) indexFile(
 			// signature delta so a body-only edit fans out to nothing.
 			affectedStarted := time.Now()
 			markerBatch.recordDropped(idx.reresolveAffectedBy(graphPath, abSnap, result.Nodes))
+			markerBatch.recordResolveStats(idx.rebindIntroducedNamesNow(added, []string{graphPath}, markerBatch))
 			affectedDuration = time.Since(affectedStarted)
 
 			// Incremental semantic enrichment for this single file. Mirrors the
@@ -6556,6 +6560,7 @@ func (idx *Indexer) indexFile(
 			result:    result,
 			abSnap:    abSnap,
 		}}))
+		markerBatch.recordAddedDeclarations(added)
 		// Nothing has tried the references of this body yet. A body that joins
 		// this catch-up must not take them for ones that had stayed unresolved.
 		markerBatch.recordDeferredResolverEvidence(idx.resolver.EvidenceScoping(), []string{graphPath}, nil, nil)

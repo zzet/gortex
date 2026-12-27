@@ -316,34 +316,6 @@ func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) 
 	})
 }
 
-// collectAddedNames adds to names every name that fresh declares more often
-// than prior does for one kind and receiver. It does not compare IDs, because
-// some contain a line and change when the declaration only moves. Of several
-// declarations with one ID, such as a field and a method of the same name in
-// Rust, the store has only the last one, so only that one counts in fresh.
-func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
-	fresh, _ = storedExtractionIdentities(fresh, nil)
-	type declaration struct {
-		kind           graph.NodeKind
-		receiver, name string
-	}
-	counts := make(map[declaration]int)
-	count := func(nodes []*graph.Node, step int) {
-		for _, n := range nodes {
-			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
-				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name}] += step
-			}
-		}
-	}
-	count(prior, -1)
-	count(fresh, 1)
-	for d, n := range counts {
-		if n > 0 {
-			names[d.name] = struct{}{}
-		}
-	}
-}
-
 // lookupReuseVal finds the captured resolution a freshly extracted pending
 // edge may take, or nil. A bare JS/TS call consults its scoped key first; a
 // poisoned scoped key ends the lookup rather than falling through to the
