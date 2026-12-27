@@ -485,8 +485,9 @@ needs more room for the write-ahead log and for new rows.
 The first start also writes a lot to the disk, once. This is the sum of all
 writes, not space that has to be free.
 
-Measured in one run each, the first three on machines with 4 processors and 16 GB
-of memory. For the source of Gortex, the memory comes from two runs:
+The first three were measured on machines with 4 processors and 16 GB of memory.
+The last row comes from two runs, and so does the memory for the source of
+Gortex. Everything else was measured in one run each:
 
 | Tracked repositories | First answers | All work done | Memory, up to | Write-ahead log, up to |
 | --- | ---: | ---: | ---: | ---: |
@@ -494,12 +495,13 @@ of memory. For the source of Gortex, the memory comes from two runs:
 | Three small projects, 3,028 files | 17 to 29 seconds | 65 seconds | 1.4 GB | 0.3 GB |
 | Source of VS Code, 7,075 files | 8 minutes | 25 minutes | 3.4 GB | 0.5 GB |
 | Source of Gortex, 6,676 files (Mac, 18 processor cores) | 6 to 7 minutes | 12 minutes | 4.2 to 7.3 GB | 1.6 GB |
-| A large Go and a Python project, 4,499 files, with a linked worktree each (same Mac) | 7 minutes | 30 minutes | 11.6 GB | 1.8 GB |
+| A large Go and a Python project, 4,499 files, with a linked worktree each (same Mac) | 7 to 8 minutes | 29 to 30 minutes | 8.2 to 11.6 GB | 1.8 GB |
 
-In the last two rows, the status was `ready` after 8 and 19 minutes. In the last
-one, the rest of the time went into removing old copies and making the file
-smaller. For the source of Gortex, the time of the first answers is taken from the
-daemon log: at that point, the files had been read again.
+For the source of Gortex, the status was `ready` after 8 minutes, and in the last
+row after 18 to 19 minutes. There, the rest of the time went into removing old
+copies and making the file smaller. For the source of Gortex, the time of the
+first answers is taken from the daemon log: at that point, the files had been read
+again.
 
 This is needed only once. For comparison: v0.64.14, started again with the same
 store of the VS Code source, answered after 2 to 3 seconds and had finished all
@@ -510,13 +512,13 @@ the computer's memory, at least 1 GiB and at most 8 GiB. While it works through
 new or changed projects, it can go up to half of the memory. The limit is not a
 hard one. v0.64.14 has the same rule.
 
-The 11.6 GB (10.8 GiB) in the last row were measured on a Mac with 64 GB of
-memory. Most of that was data that Gortex no longer needed but had not cleared
-yet. With a limit of 4 GiB, the upgrade of the same store needed 4.9 and 5.6 GB,
-in two runs with versions shortly before the release. On a computer with 16 GB,
-the upgrade of the store with the source of VS Code needed 3.3 and 3.4 GB in two
-runs. There, the first index of that project with v0.64.14 had needed 6.4 and 6.8
-GB.
+The 8.2 and 11.6 GB (7.6 and 10.8 GiB) in the last row were measured on a Mac
+with 64 GB of memory. Much of that was data that Gortex no longer needed but had
+not cleared yet. With a limit of 4 GiB, the upgrade of the same store needed 4.9
+and 5.6 GB, in two runs with versions shortly before the release. On a computer
+with 16 GB, the upgrade of the store with the source of VS Code needed 3.3 and
+3.4 GB in two runs. There, the first index of that project with v0.64.14 had
+needed 6.4 and 6.8 GB.
 
 If that is too much for your computer, set the limit yourself before the first
 start:
@@ -802,9 +804,9 @@ GB with the upgrade, before it gave its unused space back. (One run
 each, on the same machine with 4 processors and 16 GB of memory.)
 
 In another test on a Mac with 64 GB of memory and a store of 8.0 GB, all work was
-done after 7 minutes with a fresh index and after 30 minutes with the upgrade.
-There, the fresh index needed less memory: 4.3 to 5.5 GB in two runs, against 11.6
-for the upgrade.
+done after 7 minutes with a fresh index and after 29 to 30 minutes with the
+upgrade. There, the fresh index needed less memory: 4.3 to 5.5 GB in four runs,
+against 8.2 and 11.6 for the upgrade in two.
 
 ## A background service that starts another Gortex binary
 
@@ -1431,6 +1433,17 @@ folders such as `latest`. This affects you only if you set such patterns.
   at that start. Package lists that change with the switch, such as
   `package.json` or `yarn.lock`, are read only when the repository is indexed in
   full again, as in v0.64.14.
+
+  The same rule concerns the upgrade itself. TOML and YAML files are read again
+  once, and then the external packages that `Cargo.toml`, `pyproject.toml` and
+  `pnpm-lock.yaml` in the root of the repository name are missing.
+  `search_symbols` no longer finds these packages with their versions,
+  `analyze` with `kind=external_calls` does not list them, and in a Cargo
+  workspace the links from the workspace to its members are missing. In v0.64.14,
+  that happens whenever you save one of these files. In our tests, calls, imports
+  and the other links between your own files were not affected. To get the
+  packages back, index the repository again:
+  `gortex call index_repository --index <folder> --arg path=<folder>`.
 
   While Gortex is still taking in a large branch switch, more callers can be
   missing. During that time, the answer says `freshness.complete: false`; ask
