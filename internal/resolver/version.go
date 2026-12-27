@@ -159,7 +159,9 @@ import (
 // when a sibling defines a function with the same name.
 // While a layer is built, a method counts as the only one of its name only if the
 // layer below has no other one in a file that the build leaves to it.
-const ResolutionSemanticsVersion = 40
+// A member of a Rust impl block or a Swift extension belongs to the type in
+// another file that the block names, if only one type fits.
+const ResolutionSemanticsVersion = 41
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

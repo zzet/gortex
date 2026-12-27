@@ -59,6 +59,8 @@ func (r *linkRepo) open() {
 	registry.Register(languages.NewGoExtractor())
 	registry.Register(languages.NewTypeScriptExtractor())
 	registry.Register(languages.NewCSharpExtractor())
+	registry.Register(languages.NewRustExtractor())
+	registry.Register(languages.NewSwiftExtractor())
 	r.mi = NewMultiIndexer(r.store, registry, search.NewNull(), r.cm, zap.NewNop())
 }
 

@@ -6991,8 +6991,9 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 		// The fresh parse is not yet repository-prefixed; node IDs are.
 		fresh = newJSFreshImportIndex(extractionNodes(result), idx.prefixPath)
 	}
-	typeOwners := newGoTypeOwners(idx.graph, evicted, idx.prefixedGoTypes(extractionNodes(result)))
+	typeOwners := newGoTypeOwners(idx.graph, evicted, nodes, idx.prefixedTypes(extractionNodes(result)))
 	batch = append(batch, typeOwners.linksToAddedTypes()...)
+	batch = append(batch, typeOwners.membersOfNamesakes()...)
 	rustMoves := resolver.NewRustMoves(idx.graph, result, resolver.RustRenames(map[string]*parser.ExtractionResult{graphPath: result}))
 	marks := resolver.NewTargetMarks(nodes, extractionNodes(result))
 	for _, n := range nodes {
@@ -7065,7 +7066,7 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				continue // already a pending stub
 			}
 			if graph.EdgeKeptByOtherFile(e.Kind) {
-				if _, survives := survivingIDs[n.ID]; survives {
+				if _, survives := survivingIDs[n.ID]; survives && !typeOwners.movedInFile(e, n) {
 					if _, dup := carriedSeen[e]; !dup {
 						carriedSeen[e] = struct{}{}
 						carried = append(carried, e)

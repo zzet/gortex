@@ -84,6 +84,12 @@ func (r *Resolver) edgeShape(e *graph.Edge) string {
 	if self, _ := e.Meta["receiver_self"].(bool); self {
 		recv += "\x1fself"
 	}
+	if e.Kind == graph.EdgeMemberOf {
+		// The file may take the name from another place now.
+		path, _ := e.Meta["rust_path"].(string)
+		imports, _ := e.Meta["swift_imports"].(string)
+		recv += "\x1f" + path + "\x1f" + imports
+	}
 	return e.From + "\x1f" + string(e.Kind) + "\x1f" + recv + "\x1f" + name
 }
 

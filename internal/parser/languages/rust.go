@@ -200,6 +200,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	var calls []rustDeferredCall
 	var lets []rustDeferredLet
 	var funcDefs []rustFuncDef
+	var impls []*sitter.Node
 	var implBlockEdges []*graph.Edge // edges sourced at an impl block's target type
 
 	var sqlxQueries rustSQLxQueries
@@ -268,6 +269,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			emitRustExternCrate(m.Captures["xcrate.def"].Node, filePath, fileID, src, result)
 
 		case m.Captures["impl.def"] != nil:
+			impls = append(impls, m.Captures["impl.def"].Node)
 			rustRecordTraitImplReceiver(fileNode, m.Captures["impl.def"].Node, src)
 			before := len(result.Edges)
 			emitRustImplBlock(m.Captures["impl.def"].Node, filePath, src, result, annotationSeen)
@@ -408,6 +410,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		}
 	})
 	rebindRustLocalGenericMemberOwners(filePath, result)
+	linkRustOuterOwners(impls, filePath, src, result)
 
 	// Stamp trait method names onto trait nodes' Meta["methods"]. Some
 	// trait nodes were emitted before their function_signature_item
@@ -757,7 +760,7 @@ func rebindRustLocalGenericMemberOwners(filePath string, result *parser.Extracti
 		if node.Kind == graph.KindMethod {
 			methods[node.ID] = struct{}{}
 		}
-		if node.FilePath == filePath && (node.Kind == graph.KindType || node.Kind == graph.KindInterface) {
+		if node.FilePath == filePath && (node.Kind == graph.KindType || node.Kind == graph.KindInterface) && node.Meta["rust_in_impl"] != true {
 			localTypes[node.ID] = struct{}{}
 		}
 	}
