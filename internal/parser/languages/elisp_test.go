@@ -126,3 +126,28 @@ The second line starts at the margin, see (my-other)."
 		"unresolved::my-point-x": "greet.el::my-area",
 	}, callers)
 }
+
+func TestEmacsLispExtractor_NilParametersAndMethods(t *testing.T) {
+	src := []byte(`(defun my-init nil
+  (let ((x 1)) (my-setup x)))
+(cl-defmethod my-area ((s my-square)) (my-side s))
+(cl-defmethod my-area :around ((s my-circle)) (my-radius s))
+(define-globalized-minor-mode my-global-mode my-mode my-turn-on)
+(define-generic-mode my-conf-mode nil nil nil nil nil)
+`)
+	res, err := NewEmacsLispExtractor().Extract("shapes.el", src)
+	require.NoError(t, err)
+
+	calls := map[string]string{}
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeCalls {
+			calls[ed.To] = ed.From
+		}
+	}
+	delete(calls, "unresolved::x") // a binding of let
+	assert.Equal(t, map[string]string{
+		"unresolved::my-setup":  "shapes.el::my-init",
+		"unresolved::my-side":   "shapes.el::my-area",
+		"unresolved::my-radius": "shapes.el::my-area_L4",
+	}, calls)
+}

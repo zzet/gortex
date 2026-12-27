@@ -52,7 +52,13 @@ func (e *EmacsLispExtractor) Extract(filePath string, src []byte) (*parser.Extra
 			return
 		}
 		id := filePath + "::" + name
-		if seen[id] {
+		if kind == graph.KindFunction {
+			// The methods of a generic function share its name.
+			var ok bool
+			if id, ok = disambiguateID(seen, id, start); !ok {
+				return
+			}
+		} else if seen[id] {
 			return
 		}
 		seen[id] = true
@@ -71,8 +77,8 @@ func (e *EmacsLispExtractor) Extract(filePath string, src []byte) (*parser.Extra
 	for _, m := range elispDefRe.FindAllSubmatchIndex(code, -1) {
 		name := string(src[m[2]:m[3]])
 		line := lineAt(src, m[0])
-		if open := bytes.IndexAny(code[m[1]:], "()"); open >= 0 && code[m[1]+open] == '(' {
-			for i, end := m[1]+open, elispFormEnd(code, m[1]+open); i < end; i++ {
+		if open := elispParameters(code, m[1]); open >= 0 {
+			for i, end := open, elispFormEnd(code, open); i < end; i++ {
 				if calls[i] != '\n' {
 					calls[i] = ' '
 				}
@@ -117,6 +123,10 @@ func (e *EmacsLispExtractor) Extract(filePath string, src []byte) (*parser.Extra
 	}
 
 	funcRanges := buildFuncRanges(result)
+	callerNames := make(map[string]string, len(result.Nodes))
+	for _, n := range result.Nodes {
+		callerNames[n.ID] = n.Name
+	}
 	for _, m := range elispCallRe.FindAllSubmatchIndex(calls, -1) {
 		name := string(src[m[2]:m[3]])
 		if isElispKeyword(name) {
@@ -124,7 +134,7 @@ func (e *EmacsLispExtractor) Extract(filePath string, src []byte) (*parser.Extra
 		}
 		line := lineAt(src, m[0])
 		callerID := findEnclosingFunc(funcRanges, line)
-		if callerID == "" || strings.HasSuffix(callerID, "::"+name) {
+		if callerID == "" || callerNames[callerID] == name {
 			continue
 		}
 		result.Edges = append(result.Edges, &graph.Edge{
@@ -184,6 +194,27 @@ func blankElispText(src []byte) []byte {
 	return out
 }
 
+// elispParameters returns the offset of the parameter list behind the name of a
+// definition, or -1 when it is written `nil`. The qualifiers of a method, such as
+// `:around`, come before it.
+func elispParameters(code []byte, pos int) int {
+	for pos < len(code) {
+		switch c := code[pos]; {
+		case c == '(':
+			return pos
+		case strings.IndexByte(" \t\r\n", c) >= 0:
+			pos++
+		case c == ':':
+			for pos < len(code) && strings.IndexByte(" \t\r\n()", code[pos]) < 0 {
+				pos++
+			}
+		default:
+			return -1
+		}
+	}
+	return -1
+}
+
 // elispFormEnd returns the offset of the parenthesis that closes the form that
 // opens at start, or start when nothing closes it.
 func elispFormEnd(code []byte, start int) int {
@@ -212,7 +243,8 @@ func isElispKeyword(s string) bool {
 		"dotimes", "defun", "defmacro", "defvar", "defconst", "defcustom",
 		"defface", "defgroup", "defvar-local", "defsubst", "defadvice", "defclass",
 		"cl-defun", "cl-defmacro", "cl-defsubst", "cl-defgeneric", "cl-defmethod",
-		"cl-defstruct", "define-minor-mode", "define-derived-mode", "require", "provide", "load", "t", "nil":
+		"cl-defstruct", "defun*", "defmacro*", "defsubst*", "defgeneric", "defmethod", "defstruct",
+		"define-minor-mode", "define-globalized-minor-mode", "define-derived-mode", "define-generic-mode", "require", "provide", "load", "t", "nil":
 		return true
 	}
 	return false

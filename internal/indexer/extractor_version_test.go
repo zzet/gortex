@@ -612,7 +612,7 @@ func TestEmacsLispExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "elisp"))
 	if !reflect.DeepEqual(got, []string{"elisp"}) {
-		t.Fatalf("an index without a elisp version must restage elisp only: got %v", got)
+		t.Fatalf("an index without an elisp version must restage elisp only: got %v", got)
 	}
 }
 
