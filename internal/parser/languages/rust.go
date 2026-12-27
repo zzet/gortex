@@ -531,10 +531,10 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 					stampFactoryChainReceiver(edge, c.receiver, chainType)
 				}
 			}
-			// Async-chain proof overrides the ordinary receiver
-			// annotations above for awaited/fallible chains; the
-			// proven synchronous fallible-constructor stamp is kept.
-			if _, isFallible := fallibleLocals[callerID][c.receiver]; !isFallible && c.selfField == "" && edge.Meta["via"] != "rust_assert_arc" {
+			// A typed synchronous chain already has its lexical anchor;
+			// keep it, including for aliases of Result and Option.
+			if _, isFallible := fallibleLocals[callerID][c.receiver]; !isFallible && c.selfField == "" &&
+				edge.Meta["via"] != "rust_assert_arc" && edge.Meta["rust_chain_root"] == nil {
 				if desc := rustAsyncReceiverDescriptor(c, callerID, asyncBound, src, func(site *sitter.Node, name string) string {
 					return asyncLookup(callerID, site, name)
 				}); desc != "" {
@@ -545,7 +545,6 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 					delete(edge.Meta, "receiver_type")
 					delete(edge.Meta, "receiver_expr")
 					delete(edge.Meta, "rust_recv_expr")
-					delete(edge.Meta, "rust_chain_root")
 				}
 			}
 			// Record a self/Self receiver so the Rust scope resolver can

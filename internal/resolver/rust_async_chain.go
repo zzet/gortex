@@ -111,11 +111,6 @@ func parseRustAsyncChainDesc(expr string) (rustAsyncChainDesc, bool) {
 	return desc, true
 }
 
-func (idx *rustScopeIndex) rustAsyncGlobOpaque(caller *graph.Node) bool {
-	return idx.typeAliases != nil &&
-		idx.typeAliases.opaqueUses[rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath}]
-}
-
 func rustAsyncInherentMethod(n *graph.Node) bool {
 	if n == nil || n.Kind != graph.KindMethod {
 		return false
@@ -136,11 +131,14 @@ func rustAsyncIsAsync(n *graph.Node) bool {
 // live. A missing import is not proof of a repository-wide namesake.
 func (idx *rustScopeIndex) rustAsyncOwnerMethod(caller *graph.Node, owner, name string) *graph.Node {
 	if !strings.Contains(owner, "::") && idx.typeAliases != nil {
-		path, _, ok := idx.typeAliases.resolve(caller, owner)
-		if !ok {
-			return nil
+		// A resolved import has lost its placeholder spelling. Use the
+		// source binding, not a basename search across all crate files.
+		if use, found := idx.typeAliases.rootUses[rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath, name: owner}]; found {
+			if use.ambiguous {
+				return nil
+			}
+			owner = use.source
 		}
-		owner = path
 	}
 	crate, module := rustFactoryModule(caller)
 	if strings.Contains(owner, "::") {
@@ -331,9 +329,6 @@ func (idx *rustScopeIndex) resolveRustAsyncChain(e *graph.Edge, caller *graph.No
 	switch desc.kind {
 	case "scoped", "self", "var":
 		base = idx.rustAsyncOwnerMethod(caller, desc.owner, desc.baseMethod)
-		if base != nil && desc.kind != "self" && !strings.Contains(desc.owner, "::") && idx.rustAsyncGlobOpaque(caller) && base.FilePath != caller.FilePath {
-			return "" // a glob alone does not establish a cross-file owner
-		}
 	case "free":
 		base = idx.rustAsyncFreeBase(caller, desc.baseMethod)
 		if base == nil {

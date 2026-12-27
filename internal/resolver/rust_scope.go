@@ -144,9 +144,6 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		} else if targetID = idx.borrowedFieldTraitMethod(g, e, caller); targetID != "" {
 			idx.set(graph.OriginASTResolved, 0.88, "borrowed_trait_field")
 		} else if expr, ok := rustAsyncReceiverExpr(e); ok {
-			// The extractor deletes ordinary chain annotations when an
-			// async descriptor is stamped, so this runs before the
-			// generic resolve below with no unproved fallback.
 			targetID = idx.resolveRustAsyncChain(e, caller, expr)
 		} else {
 			targetID = idx.resolve(e, caller)
