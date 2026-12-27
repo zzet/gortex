@@ -155,7 +155,9 @@ import (
 // to the module's file in the repository, not to an external package.
 // The parts of a C# `partial` type each keep their own outgoing links, so a save
 // or a deletion of one part leaves the links of the others.
-const ResolutionSemanticsVersion = 38
+// While a layer is built, a method counts as the only one of its name only if the
+// layer below has no other one in a file that the build leaves to it.
+const ResolutionSemanticsVersion = 39
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
