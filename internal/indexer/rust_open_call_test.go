@@ -66,26 +66,23 @@ func TestRustExampleManifestOnlySave(t *testing.T) {
 	const manual = "autoexamples = false\n"
 	files := map[string]string{
 		"app/Cargo.toml":              pkg,
-		"app/tools/demo.rs":           "pub struct Tool;\nimpl Tool { pub fn run() {} }\nfn main() { Tool::run(); }\n",
+		"app/tools/demo.rs":           "pub struct Tool;\nimpl Tool { pub fn run() {} }\nfn main() { Tool::run(); }\n#[test]\nfn tool() { app::shared(); Tool::run(); }\n",
 		"app/src/lib.rs":              "pub fn shared() {}\npub fn caller() { Tool::run(); }\n",
 		"app/tests/it.rs":             "#[test]\nfn t() { app::shared(); }\n",
-		"app/tests/tool.rs":           "#[test]\nfn tool() { app::shared(); Tool::run(); }\n",
 		"app/examples/tour/main.rs":   "fn main() { Worker::check(); }\n",
 		"app/examples/tour/worker.rs": "pub struct Worker;\nimpl Worker { pub fn check() {} }\n",
 		"app/src/unrelated.rs":        "pub fn unrelated() {}\n",
 	}
 	w := newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
 	manifest := filepath.Join(w.repos[0].Path, "Cargo.toml")
-	// The manifest can make the indexer read the library and tool.rs
-	// again. The test in it.rs is an unchanged caller of that library.
+	// Changing target membership rereads demo.rs, including its inline
+	// test. The integration test in it.rs is an unchanged library caller.
 	checkTests := func(g graph.Store, body string) {
 		t.Helper()
 		want := []string{
 			"app/tests/it.rs::t -> app/src/lib.rs::shared",
-			"app/tests/tool.rs::tool -> app/src/lib.rs::shared",
-		}
-		if !strings.Contains(body, declared) {
-			want = append(want, "app/tests/tool.rs::tool -> app/tools/demo.rs::Tool.run")
+			"app/tools/demo.rs::tool -> app/src/lib.rs::shared",
+			"app/tools/demo.rs::tool -> app/tools/demo.rs::Tool.run",
 		}
 		var got []string
 		for edge := range g.EdgesByKind(graph.EdgeTests) {

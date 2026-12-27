@@ -424,9 +424,6 @@ func derivedPlanForDelta(prior, fresh derivedFingerprints, semanticChanged bool,
 	if semanticChanged && looksLikeTestPath(graphPath) {
 		plan.Flags |= DerivedInvalidatesTests
 	}
-	if semanticChanged && plan.Flags == 0 {
-		plan.BodyOnlyFiles = 1
-	}
 	for side, nodes := range [][]*graph.Node{priorNodes, freshNodes} {
 		for _, node := range nodes {
 			if side == 0 && node != nil && node.Language == "sql" && node.Kind == graph.KindFunction && plan.Flags.Has(DerivedInvalidatesDeclarations) {
@@ -437,8 +434,17 @@ func derivedPlanForDelta(prior, fresh derivedFingerprints, semanticChanged bool,
 				if owner := resolver.PartialParentOwner(node); owner != "" && owner != node.ID {
 					plan.TypeIDs = append(plan.TypeIDs, owner)
 				}
+				// A structural reparse evicts inline test metadata and edges
+				// even when only the manifest changed. The file name need
+				// not identify a test; use the same roles as the projection.
+				if node.Kind == graph.KindType && node.Meta["kind"] == "annotation" && AnnotationTestRole(node.Language, node.Name) != "" {
+					plan.Flags |= DerivedInvalidatesTests
+				}
 			}
 		}
+	}
+	if semanticChanged && plan.Flags == 0 {
+		plan.BodyOnlyFiles = 1
 	}
 	plan.TypeIDs = appendUniqueSorted(nil, plan.TypeIDs...)
 	if prior.complete() && fresh.complete() && prior.hierarchy != "" && prior.hierarchy == fresh.hierarchy {
