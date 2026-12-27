@@ -37,6 +37,11 @@ func TestPythonRelativeImportCalls(t *testing.T) {
 					t.Helper()
 					for _, caller := range []string{"direct", "renamed", "qualified"} {
 						require.Equal(t, []string{want}, pythonCallTargets(store, "repo/pkg/app.py::"+caller), caller)
+						for _, e := range store.GetOutEdges("repo/pkg/app.py::" + caller) {
+							if e.Kind == graph.EdgeCalls && !graph.IsUnresolvedTarget(e.To) {
+								require.Equal(t, graph.OriginASTResolved, e.Origin, "%s: the import names the module", caller)
+							}
+						}
 					}
 				}
 				save := func(path, src string) {
@@ -193,4 +198,15 @@ def run(): return compute()
 `)
 	store, _ := indexPythonRepo(t, "memory", root)
 	require.Equal(t, []string{"repo/pkg/app.py::compute"}, pythonCallTargets(store, "repo/pkg/app.py::run"))
+}
+
+// The inner function of a decorator often has the decorator's own name. The
+// import can only mean the outer one.
+func TestPythonRelativeImportOfADecoratorWithANamesakeInside(t *testing.T) {
+	root := t.TempDir()
+	writeFileMk(t, filepath.Join(root, "pkg", "__init__.py"), "")
+	writeFileMk(t, filepath.Join(root, "pkg", "base.py"), "def once(fn):\n    def once(self):\n        return fn(self)\n    return once\n")
+	writeFileMk(t, filepath.Join(root, "pkg", "app.py"), "from .base import once\n\ndef run(): return once(print)\n")
+	store, _ := indexPythonRepo(t, "memory", root)
+	require.Equal(t, []string{"repo/pkg/base.py::once"}, pythonCallTargets(store, "repo/pkg/app.py::run"))
 }
