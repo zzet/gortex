@@ -48,9 +48,10 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 	if len(names.files) == 0 {
 		return nil
 	}
+	root := idx.addedGoRootPackage(added)
 	var targets []string
 	for _, target := range graph.ExternalImportTargets(idx.graph) {
-		if names.canMean(externalSpecifier(target)) {
+		if names.canMean(externalSpecifier(target)) || root.canMean(externalSpecifier(target)) {
 			targets = append(targets, target)
 		}
 	}
@@ -64,13 +65,18 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 	}
 	found := map[string]map[string]struct{}{} // by the name that importMeans returns
 	for specifier, files := range imports {
+		meansRoot := root.canMean(specifier) && idx.showsGoRootPath(specifier)
 		for _, file := range files {
 			rel, own := strings.CutPrefix(file, idx.prefixPath(""))
 			abs := filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(rel)))
 			if !own {
 				continue
 			}
-			if name, ok := idx.importMeans(names, file, specifier); ok {
+			name, ok := "", meansRoot && strings.HasSuffix(file, ".go")
+			if !ok {
+				name, ok = idx.importMeans(names, file, specifier)
+			}
+			if ok {
 				if found[name] == nil {
 					found[name] = map[string]struct{}{}
 				}
@@ -178,6 +184,54 @@ func (idx *Indexer) importMeans(names addedFileNames, importer, specifier string
 		name = ext + ":/" + last
 	}
 	return name, names.names[name] != ""
+}
+
+// goRootPackage is the name in the package clause of a package at the root of the repository.
+// No file or folder there has that name.
+type goRootPackage string
+
+// addedGoRootPackage returns the package at the root of a repository without a go.mod if the
+// batch has added a file of it. A repository with a go.mod links its root by the module path.
+func (idx *Indexer) addedGoRootPackage(added []string) goRootPackage {
+	for _, file := range added {
+		rel := strings.TrimPrefix(file, idx.prefixPath(""))
+		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") || strings.Contains(rel, "/") {
+			continue
+		}
+		if len(idx.ownGoModules()) > 0 {
+			return ""
+		}
+		if node := idx.graph.GetNode(file); node != nil {
+			if name, _ := node.Meta[graph.MetaGoPackage].(string); name != "" && name != "main" {
+				return goRootPackage(name)
+			}
+		}
+	}
+	return ""
+}
+
+func (p goRootPackage) canMean(specifier string) bool {
+	return p != "" && strings.HasSuffix(specifier, "/"+string(p))
+}
+
+// showsGoRootPath reports whether the repository imports a folder of its own below the import
+// path, which is what the resolver asks for before it links the path to the root. Every import
+// that means the root is read again then, as when a file of it is deleted: this is no guess.
+func (idx *Indexer) showsGoRootPath(importPath string) bool {
+	folders := map[string]struct{}{}
+	for _, n := range graph.ReadRepoNodesByKindsWithMetaKey(idx.graph, idx.repoPrefix, "", []graph.NodeKind{graph.KindImport}, "path") {
+		imported, _ := n.Meta["path"].(string)
+		if folder, below := strings.CutPrefix(imported, importPath+"/"); below && n.Language == "go" {
+			folders[idx.prefixPath(folder)] = struct{}{}
+		}
+	}
+	if len(folders) == 0 {
+		return false
+	}
+	return slices.ContainsFunc(graph.ReadRepoFilePaths(idx.graph, idx.repoPrefix, "", []string{"go"}, nil), func(file string) bool {
+		_, ok := folders[path.Dir(file)]
+		return ok
+	})
 }
 
 // add takes the file with the given graph path, which is rel in its repository. The names are

@@ -1032,6 +1032,11 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		if r.csharpUsingStaticGuardKeep(j.edge, callerFile, target) {
 			continue
 		}
+		// The import of a root package in a repository without a go.mod
+		// stays external, so it proves nothing here. Ask the rule again.
+		if r.goRootPackageGuardKeep(j.edge, target) {
+			continue
+		}
 		// Not reachable — revert to the unresolved placeholder and
 		// re-index against the resolved target we are abandoning.
 		// SetEdgeProvenance("") drops the resolution provenance so
