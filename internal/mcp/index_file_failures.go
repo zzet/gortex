@@ -342,9 +342,12 @@ func (s *Server) refreshIndexHealthFileFailures(ctx context.Context, baseline ma
 
 // pendingProjectionHealth reports the pending projections: live entries and
 // their estimated size, what publishing refused and why, and how many
-// retired entries disagreed with the store. It is nil until the registry has
-// done anything, and it reads only in-memory state.
+// retired entries disagreed with the store. It reads only in-memory state
+// and reports counters from startup when projections are enabled.
 func pendingProjectionHealth(p *pendingProjections) map[string]any {
+	if !p.enabled {
+		return nil
+	}
 	snap := p.snap.Load()
 	p.mu.Lock()
 	refused := make(map[string]int64, len(p.refused))
@@ -353,9 +356,6 @@ func pendingProjectionHealth(p *pendingProjections) map[string]any {
 	}
 	p.mu.Unlock()
 	published := p.published.Load()
-	if len(snap.entries) == 0 && published == 0 && len(refused) == 0 {
-		return nil
-	}
 	tombstones := 0
 	for _, e := range snap.entries {
 		if e.tombstone {
