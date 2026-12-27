@@ -9,11 +9,13 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/gitcmd"
+	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/search/trigram"
@@ -179,6 +181,46 @@ func (l *CheckoutLifecycle) SearchCheckoutText(ctx context.Context, q CheckoutTe
 		Served:    true,
 		LookEpoch: lookEpoch,
 	}, nil
+}
+
+// RecoveredTextOwner looks up the scope of paths recovered from the lower
+// tree before a dedicated base was published. A batch shares one immutable
+// corpus, but loses its evidence as soon as the searcher moves or is dropped.
+func (l *CheckoutLifecycle) RecoveredTextOwner(route store_sqlite.CheckoutRoute, repo string) func(rel string) *graph.Node {
+	if l == nil {
+		return nil
+	}
+	c, _, _ := l.textCoordinatorState(route.CheckoutID)
+	if c == nil || c.repoPrefix != repo {
+		return nil
+	}
+	c.textMu.Lock()
+	defer c.textMu.Unlock()
+	state := &c.textState
+	corpus := state.corpus
+	if state.servingRoute != route || corpus.commit.lineage.BaseGenerationID != 0 || len(corpus.commit.recovered) == 0 {
+		return nil
+	}
+	if state.recoveryRevoked == nil {
+		state.recoveryRevoked = new(atomic.Bool)
+	}
+	revoked, lifetime := state.recoveryRevoked, c.lifetimeContext()
+	owner := &graph.Node{RepoPrefix: repo, WorkspaceID: c.workspaceID, ProjectID: c.projectID}
+	return func(rel string) *graph.Node {
+		// recoverTextPaths retains git ls-tree's path order.
+		if _, found := slices.BinarySearch(corpus.commit.recovered, rel); !found || !corpus.has(rel) || revoked.Load() || lifetime.Err() != nil {
+			return nil
+		}
+		return owner
+	}
+}
+
+// Callers hold textMu when replacing or dropping the serving corpus.
+func (s *checkoutTextState) revokeRecovery() {
+	if s.recoveryRevoked != nil {
+		s.recoveryRevoked.Store(true)
+		s.recoveryRevoked = nil
+	}
 }
 
 // checkoutTextResumeWait bounds how long a text search waits for a checkout's
@@ -471,6 +513,7 @@ var (
 // checkoutTextState is what the checkout's searcher was last built or patched
 // to describe. It lives under textMu with the searcher itself.
 type checkoutTextState struct {
+	recoveryRevoked *atomic.Bool
 	// routed records that the searcher was composed over a route; commit
 	// and dirty are that route's generations.
 	routed bool
@@ -690,6 +733,7 @@ func (c *CheckoutCoordinator) textSearcherAttempt(ctx context.Context, retry boo
 			return nil, err
 		}
 	}
+	state.revokeRecovery()
 	if c.textIndex != nil {
 		viewmetrics.Count(viewmetrics.CheckoutSearcherInvalidatedTotal)
 	}
@@ -1056,6 +1100,7 @@ func (c *CheckoutCoordinator) releaseTextSearcher() {
 // keeping the counters. The next search rebuilds from first use. Callers hold
 // textMu.
 func (c *CheckoutCoordinator) dropTextIndexLocked() {
+	c.textState.revokeRecovery()
 	c.textIndex = nil
 	c.textKey = ""
 	stats, skip := c.textState.stats, c.textState.skipPatch

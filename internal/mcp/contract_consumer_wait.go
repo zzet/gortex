@@ -339,7 +339,11 @@ func (s *Server) awaitContractCohort(ctx, waitCtx context.Context, status *contr
 		}
 		switch result.Result {
 		case indexer.ContractActorFailed, indexer.ContractActorStalled, indexer.ContractActorPanic:
-			return fallback(fmt.Errorf("contract analysis of these inputs %s", result.Result), result.RetryAfter)
+			message := fmt.Sprintf("contract analysis of these inputs %s", result.Result)
+			if result.FailureReason != "" {
+				message += ": " + result.FailureReason
+			}
+			return fallback(errors.New(message), result.RetryAfter)
 		case indexer.ContractActorInputsStale:
 			// The request's capture can no longer be taken: capture the
 			// inputs again once they moved, and ask for them again.

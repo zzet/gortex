@@ -8,11 +8,18 @@ const worktreeV1Policy = "- The session/CWD selects the view. An implicit or ses
 	"- An inactive ref/commit view is an immutable committed structural/source snapshot: it has no working-copy LSP, `search.text`, or edits.\n" +
 	"- Explicitly untracking a non-primary dedicated worktree demotes it to automatic only when another ready primary survives. Before primary closure, family forget, or `set-primary`, preview the effects and obtain user confirmation.\n"
 
-const worktreeV2Policy = "- CWD/session selects the view. Discovered checkouts (including linked worktrees) use an automatic overlay; don't `track` them. An explicit user request to track creates a dedicated graph.\n" +
+const worktreeV2V3Prefix = "- CWD/session selects the view. Discovered checkouts (including linked worktrees) use an automatic overlay; don't `track` them. An explicit user request to track creates a dedicated graph.\n" +
 	"- **Overall**: selected overlay plus exactly one designated primary in its Git family; never incompatible branches. Unique overlay/base matches keep normal relevance order; duplicate identity: overlay wins; deletion/tombstone masks hide the base copy.\n" +
-	"- Every fallback is read-only (`exact:false`); `require_exact:true` refuses it. `readback_exact:true`: continue, no polling. Check `graph_freshness`; pending files are not dead. Rename/delete/signature edits: `require_fresh:true`, `freshness_scope:\"relations\"`, RFC3339 `wait_deadline`. Waits cover watched primaries and routed automatic checkouts; ref/commit: `fresh:false`.\n" +
+	"- Every fallback is read-only (`exact:false`); `require_exact:true` refuses it. `readback_exact:true`: continue, no polling. Check `graph_freshness`; pending files are not dead. Rename/delete/signature edits: `require_fresh:true`, `freshness_scope:\"relations\"`, RFC3339 `wait_deadline`. Waits cover watched primaries and routed automatic checkouts; ref/commit: `fresh:false`.\n"
+const worktreeV2V3Suffix = "- Untracking a non-primary dedicated worktree demotes it to automatic only if a ready primary survives. Before primary closure, family forget, or `set-primary`, preview the effects and obtain user confirmation.\n"
+
+const worktreeV2Policy = worktreeV2V3Prefix +
 	"- Target another CWD: `view:{kind:\"worktree\",checkout_id:\"…\"}` or `view:{kind:\"git_ref\",value:\"refs/heads/release\",graph_id:\"…\"}`. Inactive ref/commit views are immutable source/structure: no working-copy LSP, `search.text`, or edits. Approved coordinator-backed exact worktree edits are supported; fallback/ref edits are not.\n" +
-	"- Untracking a non-primary dedicated worktree demotes it to automatic only if a ready primary survives. Before primary closure, family forget, or `set-primary`, preview the effects and obtain user confirmation.\n"
+	worktreeV2V3Suffix
+
+const worktreeV3Policy = worktreeV2V3Prefix +
+	"- Target another CWD: `view:{kind:\"worktree\",checkout_id:\"…\"}` or `view:{kind:\"git_ref\",value:\"refs/heads/release\",graph_id:\"…\"}`. Inactive ref/commit views have no working-copy LSP or edits. Exact `git_ref`: bounded literal `search.text`. Approved coordinator-backed exact worktree edits are supported; fallback/ref edits are not.\n" +
+	worktreeV2V3Suffix
 
 // PreWorktreeAgentSkillHashes are the last Agent Skills bodies shipped
 // before worktree/branch routing guidance was added. Codex and OpenCode
@@ -103,7 +110,7 @@ func AddWorktreeV1Hashes(rendered map[string]string, currentPolicy string, known
 // WorktreeBodyHashes returns hashes for shipped policies without accepting user edits.
 func WorktreeBodyHashes(body, currentPolicy string) []string {
 	var hashes []string
-	for _, policy := range []string{worktreeV1Policy, worktreeV2Policy} {
+	for _, policy := range []string{worktreeV1Policy, worktreeV2Policy, worktreeV3Policy} {
 		if old := strings.Replace(body, currentPolicy, policy, 1); old != body {
 			hashes = append(hashes, bodyHash([]byte(old)))
 		}

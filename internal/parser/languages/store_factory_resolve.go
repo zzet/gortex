@@ -51,10 +51,8 @@ func jsStoreFactoryBinding(member *sitter.Node, src []byte) (binding, factory st
 	for cur := member.Parent(); cur != nil; cur = cur.Parent() {
 		switch cur.Type() {
 		case "call_expression":
-			if fn := cur.ChildByFieldName("function"); fn != nil {
-				if name := jsCalleeLastName(fn, src); jsStoreFactoryCallNames[name] {
-					saw = name
-				}
+			if name := jsStoreFactoryCallee(cur, src); jsStoreFactoryCallNames[name] {
+				saw = name
 			}
 		case "variable_declarator":
 			if saw == "" {
@@ -69,6 +67,19 @@ func jsStoreFactoryBinding(member *sitter.Node, src []byte) (binding, factory st
 		}
 	}
 	return "", "", false
+}
+
+// jsStoreFactoryCallee returns the name of the factory a call invokes. Zustand's
+// typed form is curried: `create<State>()((set) => ({...}))` calls the result of
+// an empty `create()`, so there the name is that of the inner callee.
+func jsStoreFactoryCallee(call *sitter.Node, src []byte) string {
+	fn := call.ChildByFieldName("function")
+	if fn != nil && fn.Type() == "call_expression" {
+		if args := fn.ChildByFieldName("arguments"); args != nil && args.NamedChildCount() == 0 {
+			fn = fn.ChildByFieldName("function")
+		}
+	}
+	return jsCalleeLastName(fn, src)
 }
 
 // jsCalleeLastName returns the trailing identifier of a call's function

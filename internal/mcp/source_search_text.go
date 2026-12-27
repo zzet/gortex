@@ -242,7 +242,7 @@ func (s *Server) handleSourceSearchText(ctx context.Context, req mcp.CallToolReq
 	if limitCut || outcome.coverage == "limit_reached" || outcome.coverage == "partial" || grantOutcome.interrupted {
 		resp["count_is_exact"] = false
 	}
-	return s.respondSearchText(ctx, req, resp, matches, resolved)
+	return s.respondSearchText(ctx, req, resp, matches, resolved, pathFilter)
 }
 
 func (s *Server) validateSourceTextPublication(ctx context.Context, view *requestView, outcome *sourceTextOutcome) error {

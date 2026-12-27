@@ -1203,6 +1203,11 @@ func (g *Graph) BulkSetConstantValues(repoPrefix string, rows []ConstantValueRow
 	}
 	g.constValuesMu.Lock()
 	defer g.constValuesMu.Unlock()
+	g.setConstantValuesLocked(repoPrefix, rows)
+	return nil
+}
+
+func (g *Graph) setConstantValuesLocked(repoPrefix string, rows []ConstantValueRow) {
 	if g.constValues == nil {
 		g.constValues = make(map[string]constValueEntry, len(rows))
 	}
@@ -1212,7 +1217,6 @@ func (g *Graph) BulkSetConstantValues(repoPrefix string, rows []ConstantValueRow
 		}
 		g.constValues[r.NodeID] = constValueEntry{repoPrefix: repoPrefix, filePath: r.FilePath, value: r.Value}
 	}
-	return nil
 }
 
 // ReplaceConstantValues atomically swaps the in-memory repository projection.
@@ -1248,12 +1252,29 @@ func (g *Graph) DeleteConstantValuesByFiles(repoPrefix string, files []string) e
 	if len(files) == 0 {
 		return nil
 	}
+	g.constValuesMu.Lock()
+	defer g.constValuesMu.Unlock()
+	g.deleteConstantValuesLocked(repoPrefix, files)
+	return nil
+}
+
+// ReplaceConstantValuesByFiles swaps the rows of the supplied files for rows.
+func (g *Graph) ReplaceConstantValuesByFiles(repoPrefix string, files []string, rows []ConstantValueRow) error {
+	if len(files) == 0 {
+		return nil
+	}
+	g.constValuesMu.Lock()
+	defer g.constValuesMu.Unlock()
+	g.deleteConstantValuesLocked(repoPrefix, files)
+	g.setConstantValuesLocked(repoPrefix, rows)
+	return nil
+}
+
+func (g *Graph) deleteConstantValuesLocked(repoPrefix string, files []string) {
 	fileSet := make(map[string]struct{}, len(files))
 	for _, f := range files {
 		fileSet[f] = struct{}{}
 	}
-	g.constValuesMu.Lock()
-	defer g.constValuesMu.Unlock()
 	for id, entry := range g.constValues {
 		if entry.repoPrefix != repoPrefix {
 			continue
@@ -1262,7 +1283,6 @@ func (g *Graph) DeleteConstantValuesByFiles(repoPrefix string, files []string) e
 			delete(g.constValues, id)
 		}
 	}
-	return nil
 }
 
 // ConstantValuesByNodeIDs is the in-memory ConstantValueReader. It returns

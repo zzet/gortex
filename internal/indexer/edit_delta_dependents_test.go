@@ -68,43 +68,49 @@ func TestEditDeltaDependentsPlanParsesNothingWithoutAnIntroducedName(t *testing.
 	compared.requireCompared(t)
 }
 
-// A new export has the files that import it read again, in a round of its own.
-// The round also names the callers whose calls it binds again. Nothing is
-// derived anew for them, and the layer still equals a clean index.
-func TestEditDeltaDependentsRoundDerivesNothingForReboundCallers(t *testing.T) {
+// A new export has the files that import it read again, in a round of its own. They
+// have not changed, so the round binds no call of another file again. A save that puts
+// two declarations of one name in another order does. Neither derives anything anew,
+// and the layer still equals a clean index.
+func TestEditDeltaDerivesNothingForFilesReadOrBoundAgain(t *testing.T) {
 	// The name area stands for several shapes in web/sheet.ts, which are not in
-	// the order the store returns them, so reading the file again binds the call
-	// in web/draw.ts again.
+	// the order the store returns them.
+	const (
+		square = "export class Square {\n  side = 1\n  area(size: number): number { return size * this.side }\n}\n"
+		dot    = "export class Dot extends Square {\n  area(): number { return 0 }\n}\n"
+		size   = "import { width } from './size'\n"
+		rest   = "export function area(): number { return width() }\nexport function watch(f: () => number) { return f }\nexport function ping(): number { return 1 }\nexport function start() { watch(ping) }\n"
+	)
 	tree := map[string]string{
-		"web/size.ts": "export function width(): number { return 1 }\n",
-		"web/sheet.ts": `import { width } from './size'
-export class Square {
-  side = 1
-  area(size: number): number { return size * this.side }
-}
-export class Dot extends Square {
-  area(): number { return 0 }
-}
-export function area(): number { return width() }
-export function watch(f: () => number) { return f }
-export function ping(): number { return 1 }
-export function start() { watch(ping) }
-`,
-		"web/draw.ts": "import { area } from './sheet'\nexport function draw(): number { return area() }\n",
+		"web/size.ts":  "export function width(): number { return 1 }\n",
+		"web/sheet.ts": size + square + dot + rest,
+		"web/draw.ts":  "import { area } from './sheet'\nexport function draw(): number { return area() }\n",
 	}
 	w := newTypeScriptWorktree(t, tree)
-	w.logs.TakeAll()
-	delta, _ := w.save(t, "web/size.ts", tree["web/size.ts"]+"export function height(): number { return 2 }\n")
-	require.Equal(t, []string{"web/sheet.ts"}, delta.Dependents)
+	rounds := func(name, content string) ([]string, []observer.LoggedEntry) {
+		w.logs.TakeAll()
+		delta, _ := w.save(t, name, content)
+		return delta.Dependents, w.logs.FilterMessage("incremental derived passes complete").All()
+	}
+	derivesNothing := func(round observer.LoggedEntry, files int, label string) {
+		t.Helper()
+		require.EqualValues(t, files, round.ContextMap()["files"], label)
+		flags, logged := round.ContextMap()["flags"].(uint32)
+		require.True(t, logged)
+		require.Zero(t, DerivedInvalidationFlags(flags)&(DerivedInvalidatesDeclarations|DerivedInvalidatesImports|DerivedInvalidatesRuntime), "families were derived again")
+	}
 
-	rounds := w.logs.FilterMessage("incremental derived passes complete").All()
-	require.Len(t, rounds, 2, "the saved file, then the file importing it")
-	round := rounds[1].ContextMap()
-	require.EqualValues(t, 2, round["files"], "fixture: the round must bind the call in web/draw.ts again")
-	flags, logged := round["flags"].(uint32)
-	require.True(t, logged)
-	require.Zero(t, DerivedInvalidationFlags(flags)&(DerivedInvalidatesDeclarations|DerivedInvalidatesImports|DerivedInvalidatesRuntime), "families were derived again")
+	dependents, passes := rounds("web/size.ts", tree["web/size.ts"]+"export function height(): number { return 2 }\n")
+	require.Equal(t, []string{"web/sheet.ts"}, dependents)
+	require.Len(t, passes, 2, "the saved file, then the file importing it")
+	derivesNothing(passes[1], 1, "the call in web/draw.ts was bound again")
 	w.requireOneOverride(t, "a new export")
+
+	dependents, passes = rounds("web/sheet.ts", size+dot+square+rest)
+	require.Empty(t, dependents)
+	require.Len(t, passes, 1)
+	derivesNothing(passes[0], 2, "fixture: the save must bind the call in web/draw.ts again")
+	w.requireOneOverride(t, "another order")
 }
 
 // A method of the saved file is overridden in another one, which records the

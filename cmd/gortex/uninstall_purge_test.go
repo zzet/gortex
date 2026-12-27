@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -66,6 +68,81 @@ func TestPurgeBinaryNoteByMethod(t *testing.T) {
 	assert.Contains(t, purgeBinaryNote(ps), filepath.Join("x", "gortex"))
 	assert.Contains(t, purgeBinaryNote(ps), "user PATH")
 	assert.Equal(t, "", purgeBinaryNote(purgePlan{binary: "", binMethod: InstallBrew}))
+}
+
+// TestPurgePreservesBinaryWhenServiceRemovalFails drives executePurge with
+// stubbed daemon and service-removal seams to prove the binary is preserved
+// (with actionable guidance) when service removal fails, and deleted when it
+// succeeds.
+func TestPurgePreservesBinaryWhenServiceRemovalFails(t *testing.T) {
+	stubSeams := func(t *testing.T, uninstallFn func(*cobra.Command, []string) error) {
+		t.Helper()
+		origRunning := purgeDaemonIsRunning
+		origActive := purgeServiceActive
+		origStop := purgeRunDaemonStop
+		origUninstall := purgeRunDaemonUninstallSvc
+		t.Cleanup(func() {
+			purgeDaemonIsRunning = origRunning
+			purgeServiceActive = origActive
+			purgeRunDaemonStop = origStop
+			purgeRunDaemonUninstallSvc = origUninstall
+		})
+		purgeDaemonIsRunning = func() bool { return false }
+		purgeServiceActive = func() bool { return false }
+		purgeRunDaemonStop = func(*cobra.Command, []string) error {
+			t.Fatal("unexpected call to runDaemonStop")
+			return nil
+		}
+		purgeRunDaemonUninstallSvc = uninstallFn
+	}
+
+	t.Run("preserves binary when service removal fails", func(t *testing.T) {
+		stubSeams(t, func(*cobra.Command, []string) error {
+			return errors.New("service manager refused")
+		})
+		tmp := t.TempDir()
+		dataDir := filepath.Join(tmp, "gortex-data")
+		require.NoError(t, os.MkdirAll(dataDir, 0o755))
+		binary := filepath.Join(tmp, "gortex")
+		require.NoError(t, os.WriteFile(binary, []byte("bin"), 0o755))
+
+		plan := purgePlan{
+			dirs:           []string{dataDir},
+			binary:         binary,
+			binMethod:      InstallScript,
+			servicePresent: true,
+		}
+		removed, failures := executePurge(&cobra.Command{}, plan)
+		assert.Equal(t, 1, removed)
+		_, statErr := os.Stat(binary)
+		assert.NoError(t, statErr, "binary must remain when service removal fails")
+		joined := strings.Join(failures, "\n")
+		assert.Contains(t, joined, "remove service: service manager refused")
+		assert.Contains(t, joined, "kept binary "+binary+" because the daemon service could not be removed; fix the service and run 'gortex uninstall --purge' again")
+	})
+
+	t.Run("removes binary when service removal succeeds", func(t *testing.T) {
+		stubSeams(t, func(*cobra.Command, []string) error {
+			return nil
+		})
+		tmp := t.TempDir()
+		dataDir := filepath.Join(tmp, "gortex-data")
+		require.NoError(t, os.MkdirAll(dataDir, 0o755))
+		binary := filepath.Join(tmp, "gortex")
+		require.NoError(t, os.WriteFile(binary, []byte("bin"), 0o755))
+
+		plan := purgePlan{
+			dirs:           []string{dataDir},
+			binary:         binary,
+			binMethod:      InstallScript,
+			servicePresent: true,
+		}
+		removed, failures := executePurge(&cobra.Command{}, plan)
+		assert.Equal(t, 3, removed)
+		assert.Empty(t, failures)
+		_, statErr := os.Stat(binary)
+		assert.True(t, os.IsNotExist(statErr), "binary should be deleted when service removal succeeds")
+	})
 }
 
 // TestPurgeWizardItems proves the preview lists the daemon stop, the service

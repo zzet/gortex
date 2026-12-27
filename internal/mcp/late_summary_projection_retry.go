@@ -23,6 +23,14 @@ func (s *Server) retryAfterLateFileReadProjectionChange(ctx context.Context, req
 		return false
 	}
 	legacy, known := s.legacyToolName(&req)
+	if known && legacy == "find_usages" {
+		// A usage read binds every pending file of its checkout. While its query
+		// runs, any of them can be saved again, or the graph can take one over.
+		// The finished answer is then refused and nothing was served. The
+		// remaining attempt selects every owner afresh, whatever replaced the old
+		// one, in a projection window of its own (retryProjectedSymbolSource).
+		return s.ordinaryRelationRead(ctx, req)
+	}
 	if !known || !s.metadataReadRetryScope(req) {
 		return false
 	}
