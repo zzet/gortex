@@ -112,6 +112,28 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 	}
 	if scoped, ok := store.(*frameworkScopedStore); ok && len(scoped.scope.filePaths) != 0 {
 		files := make(map[string]struct{})
+		// A grouped use like crate::{Cell, Config} names the crate root,
+		// not the file that currently declares either type. Its re-exports
+		// are still needed when only the importer is being re-read.
+		for key, bindings := range idx.uses {
+			if _, local := scoped.scope.fileSet[key.file]; !local {
+				continue
+			}
+			for _, use := range bindings {
+				name, root := strings.CutPrefix(use.source, "crate::")
+				if !root || strings.Contains(name, "::") {
+					continue
+				}
+				crate, _ := rustTraitCrateAndModule(key.file)
+				if !rustNamedTypeInBinary(crate, key.file) && (strings.HasPrefix(key.file, "src/") || strings.Contains(key.file, "/src/")) {
+					lib := path.Join(crate, "src/lib.rs")
+					if _, local := scoped.scope.fileSet[lib]; !local {
+						files[lib] = struct{}{}
+					}
+				}
+				break
+			}
+		}
 		for n := range g.NodesByKind(graph.KindField) {
 			if _, local := scoped.scope.fileSet[n.FilePath]; !local && n.Language == "rust" {
 				files[n.FilePath] = struct{}{}

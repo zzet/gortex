@@ -15,7 +15,8 @@ import (
 //     file's crate::, self:: and super:: imports can name, read by ID;
 //   - use aliases and re-exports (rustTypeAliasIndex): the changed files'
 //     imports, the imports elsewhere that lead into them and the
-//     imports in the files declaring the selected receiver fields;
+//     imports in the files declaring the selected receiver fields or
+//     re-exporting directly imported crate-root names;
 //   - traits (rustTraitTargetIndex): every trait with a name that a supertrait,
 //     an override, a bound, an import, a receiver or a path in the changed
 //     files uses, and every trait that declares a called method;

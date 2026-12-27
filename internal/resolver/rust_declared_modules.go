@@ -11,7 +11,8 @@ import (
 // A binary, a library, and each integration test can have separate mod trees.
 func rustStandaloneRoot(file string) bool {
 	base := path.Base(file)
-	return base == "main.rs" || base == "lib.rs" || base != "mod.rs" && path.Base(path.Dir(file)) == "tests"
+	dir := path.Base(path.Dir(file))
+	return base == "main.rs" || base == "lib.rs" || base != "mod.rs" && (dir == "tests" || dir == "examples")
 }
 
 // Follow only ordinary, unambiguous `mod child;` declarations. Check both
