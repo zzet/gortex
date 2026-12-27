@@ -1706,9 +1706,10 @@ func (s *Server) attachFileDependents(ctx context.Context, result map[string]any
 }
 
 // maxReadFileWholeFileRedactionBytes bounds whole-file secret redaction on
-// windowed read_file calls so multi-MB lockfiles or state files fall back to
-// per-window redaction instead of rescanning the entire file on every page.
-var maxReadFileWholeFileRedactionBytes int64 = 1 << 20
+// read_file calls that serve only a part of the file. Such a read costs about
+// 150 ms per MiB, and only for files whose secrets can span lines. Above the
+// bound these reads are refused; every other file is redacted per part.
+var maxReadFileWholeFileRedactionBytes int64 = 8 << 20
 
 func readFileWholeFileRedactionLimit() int64 {
 	limit := maxReadFileWholeFileRedactionBytes
@@ -2143,6 +2144,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		language = s.detectLanguageForPath(ctx, absPath, relPath)
 	}
 	compressBodies := req.GetBool("compress_bodies", false)
+	compress := func(src []byte) ([]byte, bool) { return src, false }
 	keepSpec := req.GetString("keep", "")
 	fidelityGlobsSpec := req.GetString("fidelity_globs", "")
 	textMode := s.useTextReadFormat(ctx, req)
@@ -2192,9 +2194,14 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		}
 		keepPred, resolved := resolveKeepPredicate(keepSpec, symbols)
 		decide := fidelityDecideForPath(fidelityRules, relPath)
-		if out, eerr := elide.CompressWith(content, language, elide.Options{Keep: keepPred, Decide: decide}); eerr == nil && len(out) != len(content) {
-			content = out
-			bodiesElided = true
+		compress = func(src []byte) ([]byte, bool) {
+			out, eerr := elide.CompressWith(src, language, elide.Options{Keep: keepPred, Decide: decide})
+			if eerr != nil || len(out) == len(src) {
+				return src, false
+			}
+			return out, true
+		}
+		if content, bodiesElided = compress(content); bodiesElided {
 			keptSymbols = resolved
 		}
 	}
@@ -2229,32 +2236,36 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// caller explicitly opts out. Keys stay readable; only secret-shaped values
 	// are replaced.
 	//
-	// For windowed reads within the whole-file redaction size bound (and whose
-	// full buffer is non-binary and may carry multi-line secret context), redact
-	// on the full buffer first so context above the window (e.g. a Kubernetes
-	// `kind: Secret` header, a PEM BEGIN marker, or a multi-line YAML/JSON
-	// credential key) still applies, then slice the exact same line window.
-	// Ordinary source and config files without multi-line markers stay on the
-	// per-window path with zero full-file string copy or regex scan. Binary
-	// detection (isBinary) stays per-window, so a text window after an early NUL
-	// byte still falls back to per-window redaction instead of being skipped,
-	// and multi-MB files stay O(window) instead of rescanning every page.
+	// A window, elided bodies and a line budget can all cut away the line that
+	// marks the ones below it as secret: a Kubernetes `kind: Secret` header, a PEM
+	// BEGIN marker, or a YAML/JSON credential key above its value. When the file
+	// may hold such a secret, redact the whole file first and make the same cuts
+	// in the result. Redaction keeps the line count, so the window stays the same.
+	// Every other file is redacted after the cuts, without a full-file scan.
+	// Binary detection (isBinary) looks at the served part only, so a text window
+	// after an early NUL byte is redacted too.
 	//
 	// !allowSecrets and redactConfigSecretsEnabled are intentional short-circuits
 	// before scanning or copying rawFull (maybeRedactConfigLeaf enforces both too).
 	if !granted && !isBinary && !allowSecrets && s.redactConfigSecretsEnabled(relPath) {
 		configLeaf := isConfigLeafContent(language, relPath, "")
-		wholeFileWindow := windowed && !bodiesElided && !salienceTruncated &&
-			int64(len(rawFull)) <= readFileWholeFileRedactionLimit() && !looksBinary(rawFull)
-		if configLeaf && (windowed || bodiesElided || salienceTruncated) && !wholeFileWindow &&
-			secretredact.MayContainMultilineConfig(relPath, rawFull) {
-			return mcp.NewToolResultError("cannot safely redact multiline credentials in this partial file read"), nil
-		}
-		if wholeFileWindow && secretredact.NeedsWholeFileRedaction(relPath, rawFull, configLeaf) {
+		if (windowed || bodiesElided || salienceTruncated) && secretredact.NeedsWholeFileRedaction(relPath, rawFull, configLeaf) {
+			if int64(len(rawFull)) > readFileWholeFileRedactionLimit() {
+				return mcp.NewToolResultError("cannot safely redact multiline credentials in a partial read of a file this large"), nil
+			}
 			if redFull, did := s.maybeRedactConfigLeaf(language, relPath, allowSecrets, string(rawFull)); did {
-				redWin, _, _, _, _ := windowFileLines([]byte(redFull), requestedOffset, requestedLimit)
-				if !bytes.Equal(redWin, content) {
-					content = redWin
+				red := []byte(redFull)
+				if windowed {
+					red, _, _, _, _ = windowFileLines(red, requestedOffset, requestedLimit)
+				}
+				if bodiesElided {
+					red, _ = compress(red)
+				}
+				if salienceTruncated {
+					red, _, _ = elide.SalienceTruncate(red, language, maxLines)
+				}
+				if !bytes.Equal(red, content) {
+					content = red
 					secretsRedacted = true
 				}
 			}
