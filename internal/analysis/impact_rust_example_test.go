@@ -18,27 +18,26 @@ func TestAnalyzeImpactRustExampleTargetIsolation(t *testing.T) {
 	reg.Register(languages.NewTOMLExtractor())
 	g := indexImpactFiles(t, reg, map[string]string{
 		"Cargo.toml":       "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-		"src/lib.rs":       "pub fn start() {}\npub fn caller() { helper(); }",
-		"examples/demo.rs": "use app::start;\nfn helper() {}\nfn main() { helper(); start(); }",
-		"tests/check.rs":   "fn check() { helper(); }",
+		"src/lib.rs":       "pub fn start() {}\npub fn caller() { helper(); Demo::run(); }",
+		"examples/demo.rs": "use app::start;\nfn helper() {}\nstruct Demo;\nimpl Demo { fn run() {} }\nfn main() { helper(); Demo::run(); start(); }",
+		"tests/check.rs":   "fn check() { helper(); Demo::run(); }",
 	})
 
-	seed := "examples/demo.rs::helper"
-	require.NotNil(t, g.GetNode(seed), "example helper must be indexed")
-
-	result := AnalyzeImpact(g, []string{seed}, nil, nil)
-	var direct []string
-	for _, e := range result.ByDepth[1] {
-		direct = append(direct, e.ID)
-	}
-	require.Contains(t, direct, "examples/demo.rs::main")
-	require.NotContains(t, direct, "src/lib.rs::caller")
-	require.NotContains(t, direct, "tests/check.rs::check")
-
-	for depth, entries := range result.ByDepth {
-		for _, e := range entries {
-			require.NotEqual(t, "src/lib.rs", e.FilePath, "depth %d", depth)
-			require.NotEqual(t, "tests/check.rs", e.FilePath, "depth %d", depth)
+	// A bare helper may already be unresolved. The qualified call used
+	// to select the only Demo::run in the repository across targets.
+	for _, seed := range []string{"examples/demo.rs::helper", "examples/demo.rs::Demo.run"} {
+		require.NotNil(t, g.GetNode(seed), seed)
+		result := AnalyzeImpact(g, []string{seed}, nil, nil)
+		var direct []string
+		for _, e := range result.ByDepth[1] {
+			direct = append(direct, e.ID)
+		}
+		require.ElementsMatch(t, []string{"examples/demo.rs::main"}, direct, seed)
+		for depth, entries := range result.ByDepth {
+			for _, e := range entries {
+				require.NotEqual(t, "src/lib.rs", e.FilePath, "%s, depth %d", seed, depth)
+				require.NotEqual(t, "tests/check.rs", e.FilePath, "%s, depth %d", seed, depth)
+			}
 		}
 	}
 }

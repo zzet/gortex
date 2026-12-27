@@ -275,12 +275,12 @@ func rustScopeEdgeCandidate(e *graph.Edge) bool {
 // provenance of the most recent resolve() call so the edge-rewrite loop
 // can stamp it without resolve() returning a struct.
 type rustScopeIndex struct {
-	// examples, getNode and modules carry the Cargo example target guard
+	// examples, getNode and outEdges carry the Cargo example target guard
 	// (see rust_cargo_targets.go). All may be nil in small hand-built
 	// indexes, where the guard falls back to path shape.
 	examples *rustExampleCache
 	getNode  func(string) *graph.Node
-	modules  func(file string) []string
+	outEdges func(string) []*graph.Edge
 
 	// methodsByOwner: (repo, ownerType) → method nodes of that type.
 	methodsByOwner map[rustOwnerKey][]*graph.Node
@@ -339,21 +339,9 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 	getNode := g.GetNode
 	g = &rustScopeStore{Store: g, cache: examples}
 	idx := &rustScopeIndex{
-		examples: examples,
-		getNode:  getNode,
-		modules: func(file string) []string {
-			var names []string
-			for _, e := range g.GetOutEdges(file) {
-				if e.Kind != graph.EdgeDefines {
-					continue
-				}
-				if n := g.GetNode(e.To); n != nil && n.Kind == graph.KindPackage &&
-					n.Meta != nil && n.Meta["declaration_only"] == true {
-					names = append(names, n.Name)
-				}
-			}
-			return names
-		},
+		examples:          examples,
+		getNode:           getNode,
+		outEdges:          g.GetOutEdges,
 		methodsByOwner:    map[rustOwnerKey][]*graph.Node{},
 		traitTargets:      traitTargets,
 		traitMethodsByID:  map[string][]*graph.Node{},

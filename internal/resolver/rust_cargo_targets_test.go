@@ -311,6 +311,60 @@ fn caller() { shared::helper(); }`,
 	require.True(t, graph.IsUnresolvedTarget(to), "conditional module bound to %s", to)
 }
 
+// A function passed as a value binds cross-module through a proven mount:
+// demo.rs mounts common.rs (`mod common;`), so `common::helper_cb` as a
+// value reaches common's declaration. The same value from another example
+// that does not mount common, or from the library, does not bind.
+func TestRustExampleFnValueMountedModule(t *testing.T) {
+	g := buildRustGraph(t, map[string]string{
+		"crates/app/examples/demo.rs":   "mod common;\nfn register(f: fn()) {}\nfn main() { register(common::helper_cb); }",
+		"crates/app/examples/common.rs": "pub fn helper_cb() {}",
+		"crates/app/examples/other.rs":  "fn register(f: fn()) {}\nfn main() { register(common::helper_cb); }",
+		"crates/app/src/lib.rs":         "fn register(f: fn()) {}\nfn caller() { register(common::helper_cb); }",
+	})
+	rustExamplePackage(g, "crates/app", "app", nil)
+	ResolveFnValueCallbacks(g)
+
+	const target = "crates/app/examples/common.rs::helper_cb"
+	require.NotNil(t, boundCallbackEdge(g, "crates/app/examples/demo.rs::main", target),
+		"mounted fn-value must bind")
+	require.Nil(t, boundCallbackEdge(g, "crates/app/examples/other.rs::main", target),
+		"unmounted other example must not bind")
+	require.Nil(t, boundCallbackEdge(g, "crates/app/src/lib.rs::caller", target),
+		"library must not bind")
+}
+
+// A pub use in an example-mounted module is reachable re-export evidence
+// under the mounting example: demo.rs mounts common.rs, whose pub use
+// makes Alias name helper's Gadget, so demo's imported `Alias::make()`
+// binds. The same spelling from another example, the library, or a test
+// (none of which mount common) stays unresolved.
+func TestRustExampleMountedReexport(t *testing.T) {
+	g := buildRustGraph(t, map[string]string{
+		"crates/app/examples/demo.rs":   "mod common;\nmod helper;\nuse common::Alias;\nfn main() { Alias::make(); }",
+		"crates/app/examples/common.rs": "pub use crate::helper::Gadget as Alias;",
+		"crates/app/examples/helper.rs": "pub struct Gadget;\nimpl Gadget { pub fn make() -> Gadget { Gadget } }",
+		"crates/app/examples/other.rs":  "fn main() { common::Alias::make(); }",
+		"crates/app/src/lib.rs":         "fn caller() { common::Alias::make(); }",
+		"crates/app/tests/check.rs":     "fn check() { common::Alias::make(); }",
+	})
+	rustExamplePackage(g, "crates/app", "app", nil)
+	ResolveRustScopeCalls(g)
+
+	demo := callTargetsFromRust(g, "crates/app/examples/demo.rs::main")
+	require.Contains(t, demo, "crates/app/examples/helper.rs::Gadget.make")
+
+	for _, from := range []string{
+		"crates/app/examples/other.rs::main",
+		"crates/app/src/lib.rs::caller",
+		"crates/app/tests/check.rs::check",
+	} {
+		for _, to := range callTargetsFromRust(g, from) {
+			require.True(t, graph.IsUnresolvedTarget(to), "%s bound to %s", from, to)
+		}
+	}
+}
+
 // src/examples/ is a library module tree, not an example target: a call
 // reached through the library's own declared module tree still binds. (A
 // bare name with no module or use evidence does not bind across files in

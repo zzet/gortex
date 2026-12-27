@@ -34,6 +34,9 @@ type rustTypeAliasIndex struct {
 	local      map[rustAliasKey]rustAliasEntry
 	exported   map[rustExportAliasKey]rustAliasEntry
 	foreign    map[rustAliasKey]bool // imported libraries, keyed by file and crate name
+
+	examples *rustExampleCache
+	evidence rustExampleEvidence
 }
 
 type rustUseBinding struct {
@@ -55,6 +58,8 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 		rootUses:   make(map[rustAliasKey]rustAliasEntry),
 		local:      make(map[rustAliasKey]rustAliasEntry),
 		exported:   make(map[rustExportAliasKey]rustAliasEntry),
+		examples:   &rustExampleCache{},
+		evidence:   rustExampleEvidence{get: g.GetNode, out: g.GetOutEdges},
 	}
 	names := make(rustLibraryNames)
 	var page []*graph.Edge
@@ -200,11 +205,11 @@ func (idx *rustTypeAliasIndex) resolveAt(repo, file, name string) (string, bool,
 			entry, exists = idx.exported[rustExportAliasKey{repo: repo, crate: crate, name: lookup}]
 			// A re-export in an example target is private to that target:
 			// a pub use there exports nothing to the library, another
-			// example, or a test.
-			if exists {
-				if root := rustConventionalExampleRoot(entry.file); root != "" && root != rustConventionalExampleRoot(file) {
-					exists = false
-				}
+			// example, or a test — but a file that mounts the re-export's
+			// module (demo.rs `mod common;`, common.rs `pub use ...`)
+			// reaches it under its own example.
+			if exists && rustExampleMismatch(idx.examples, idx.evidence, repo, file, entry.file) {
+				exists = false
 			}
 			if exists && entry.ambiguous {
 				return "", changed, false

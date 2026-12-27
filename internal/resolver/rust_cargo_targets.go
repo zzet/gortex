@@ -39,7 +39,7 @@ import (
 // src/examples/ is a library module tree, never the example area.
 type rustExampleCache struct {
 	pkgs   sync.Map // exact manifest ID -> *graph.Node, including typed nil for misses
-	roots  sync.Map // rustRootKey -> target key ("" when the file is no example target)
+	roots  sync.Map // rustRootKey -> rustExampleClass
 	mounts sync.Map // rustRootKey (caller file) -> map[string]struct{} of files it mounts, transitively
 }
 
@@ -76,43 +76,39 @@ func (c *rustExampleCache) Clear() {
 	c.mounts.Clear()
 }
 
-// root returns the file's example target key, or "" when it is in no
-// example target (library/bin/test/module files, and orphan files under
-// examples/ with auto-discovery off and no declaration).
-func (c *rustExampleCache) root(repo, file string, get func(string) *graph.Node) string {
-	file = strings.ReplaceAll(strings.TrimSpace(file), "\\", "/")
-	if file == "" {
-		return ""
-	}
-	key := rustRootKey{repo: repo, file: file}
-	if v, ok := c.roots.Load(key); ok {
-		return v.(string)
-	}
-	root := rustConventionalExampleRoot(file)
-	if get != nil {
-		if pkg, pkgRoot := c.packageAt(repo, file, get); pkg != nil {
-			root = rustExampleRootInPackage(pkg, pkgRoot, file)
-		}
-	}
-	actual, _ := c.roots.LoadOrStore(key, root)
-	return actual.(string)
+// Even an orphan under examples/ is outside the library. Cache this
+// distinction alongside the root so negative matches need no second
+// walk up the package tree for each candidate.
+type rustExampleClass struct {
+	root   string
+	inArea bool
 }
 
-// inArea reports whether file is below its package's examples/ directory,
-// whether or not it is a compilable target there. Pure path shape when no
-// package is known.
-func (c *rustExampleCache) inArea(repo, file string, get func(string) *graph.Node) bool {
+func (c *rustExampleCache) classify(repo, file string, get func(string) *graph.Node) rustExampleClass {
 	file = strings.ReplaceAll(strings.TrimSpace(file), "\\", "/")
-	if get != nil {
-		if pkg, pkgRoot := c.packageAt(repo, file, get); pkg != nil {
-			rel := file
-			if pkgRoot != "." && pkgRoot != "/" {
-				rel = strings.TrimPrefix(file, pkgRoot+"/")
-			}
-			return rel == "examples" || strings.HasPrefix(rel, "examples/")
-		}
+	key := rustRootKey{repo: repo, file: file}
+	if v, ok := c.roots.Load(key); ok {
+		return v.(rustExampleClass)
 	}
-	return rustConventionalExampleRoot(file) != ""
+	var pkg *graph.Node
+	var dir string
+	if get != nil {
+		pkg, dir = c.packageAt(repo, file, get)
+	}
+	var class rustExampleClass
+	if pkg == nil {
+		class.root = rustConventionalExampleRoot(file)
+		class.inArea = class.root != ""
+	} else {
+		rel := file
+		if dir != "." && dir != "/" {
+			rel = strings.TrimPrefix(file, dir+"/")
+		}
+		class.root = rustExampleRootInPackage(pkg, dir, rel)
+		class.inArea = class.root != "" || strings.HasPrefix(rel, "examples/")
+	}
+	actual, _ := c.roots.LoadOrStore(key, class)
+	return actual.(rustExampleClass)
 }
 
 // packageAt returns the nearest [package] manifest node at or above file's
@@ -132,11 +128,7 @@ func (c *rustExampleCache) packageAt(repo, file string, get func(string) *graph.
 	}
 }
 
-func rustExampleRootInPackage(pkg *graph.Node, pkgRoot, file string) string {
-	rel := file
-	if pkgRoot != "." && pkgRoot != "/" {
-		rel = strings.TrimPrefix(file, pkgRoot+"/")
-	}
+func rustExampleRootInPackage(pkg *graph.Node, pkgRoot, rel string) string {
 	if root := rustDeclaredExampleRoot(pkg, pkgRoot, rel); root != "" {
 		return root
 	}
@@ -223,12 +215,10 @@ func rustConventionalExampleRoot(file string) string {
 	return ""
 }
 
-// rustExampleEvidence carries the graph reads a mount proof needs.
-// modules(file) lists the names of declaration-only modules declared in
-// file. Either may be nil, in which case no mount is proven.
+// Mount proofs read declaration edges and follow their exact node IDs.
 type rustExampleEvidence struct {
-	get     func(string) *graph.Node
-	modules func(file string) []string
+	get func(string) *graph.Node
+	out func(string) []*graph.Edge
 }
 
 // mountedBy reports whether callerFile mounts targetFile through a chain
@@ -244,7 +234,7 @@ type rustExampleEvidence struct {
 // left unexplained proves nothing — in particular a same-stem file the
 // literal does not name is an impostor, never a mount.
 func (c *rustExampleCache) mountedBy(repo, callerFile, targetFile string, ev rustExampleEvidence) bool {
-	if ev.get == nil || ev.modules == nil {
+	if ev.get == nil || ev.out == nil {
 		return false
 	}
 	_, ok := c.mountedFiles(repo, callerFile, ev)[targetFile]
@@ -271,8 +261,11 @@ func (c *rustExampleCache) mountedFiles(repo, callerFile string, ev rustExampleE
 
 func (c *rustExampleCache) mountedFrom(file string, ev rustExampleEvidence, reached map[string]struct{}) []string {
 	var next []string
-	for _, name := range ev.modules(file) {
-		node := ev.get(file + "::" + name)
+	for _, edge := range ev.out(file) {
+		if edge.Kind != graph.EdgeDefines {
+			continue
+		}
+		node := ev.get(edge.To)
 		if node == nil || node.Kind != graph.KindPackage || node.Meta == nil || node.Meta["declaration_only"] != true {
 			continue
 		}
@@ -283,7 +276,7 @@ func (c *rustExampleCache) mountedFrom(file string, ev rustExampleEvidence, reac
 		if lit, ok := node.Meta["rust_module_path"].(string); ok && lit != "" {
 			cand = rustResolveModulePath(file, lit)
 		} else if node.Meta["rust_default_module_file"] == true {
-			cand = resolveRustUseFile(file, []string{"self", name}, func(id string) bool {
+			cand = resolveRustUseFile(file, []string{"self", node.Name}, func(id string) bool {
 				return ev.get(id) != nil
 			})
 		} else {
@@ -334,33 +327,18 @@ func rustExampleMismatch(cache *rustExampleCache, ev rustExampleEvidence, repo, 
 		root := rustConventionalExampleRoot(targetFile)
 		return root != "" && root != rustConventionalExampleRoot(callerFile)
 	}
-	root := cache.root(repo, targetFile, ev.get)
-	if root == "" && !cache.inArea(repo, targetFile, ev.get) {
+	target := cache.classify(repo, targetFile, ev.get)
+	if !target.inArea {
 		return false
 	}
-	if root != "" && cache.root(repo, callerFile, ev.get) == root {
+	if target.root != "" && cache.classify(repo, callerFile, ev.get).root == target.root {
 		return false
 	}
 	return !cache.mountedBy(repo, callerFile, targetFile, ev)
 }
 
 func (r *Resolver) rustExampleEvidence() rustExampleEvidence {
-	return rustExampleEvidence{
-		get: r.cachedGetNode,
-		modules: func(file string) []string {
-			var names []string
-			for _, e := range r.callerOutEdges(file) {
-				if e.Kind != graph.EdgeDefines {
-					continue
-				}
-				if n := r.cachedGetNode(e.To); n != nil && n.Kind == graph.KindPackage &&
-					n.Meta != nil && n.Meta["declaration_only"] == true {
-					names = append(names, n.Name)
-				}
-			}
-			return names
-		},
-	}
+	return rustExampleEvidence{get: r.cachedGetNode, out: r.callerOutEdges}
 }
 
 // exampleEvidence is the mount-proof reader for this index.
@@ -368,7 +346,7 @@ func (idx *rustScopeIndex) exampleEvidence() rustExampleEvidence {
 	if idx == nil {
 		return rustExampleEvidence{}
 	}
-	return rustExampleEvidence{get: idx.getNode, modules: idx.modules}
+	return rustExampleEvidence{get: idx.getNode, out: idx.outEdges}
 }
 
 // blockedFor reports whether a candidate declared in targetFile is in an
@@ -495,9 +473,10 @@ func (r *Resolver) dropRustExampleCandidates(repo, callerFile string, candidates
 	if !strings.HasSuffix(callerFile, ".rs") {
 		return candidates
 	}
+	ev := r.rustExampleEvidence()
 	dropped := false
 	for _, n := range candidates {
-		if n != nil && n.Language == "rust" && r.rustExampleMismatch(repo, callerFile, n.FilePath) {
+		if n != nil && n.Language == "rust" && rustExampleMismatch(&r.rustExamples, ev, repo, callerFile, n.FilePath) {
 			dropped = true
 			break
 		}
@@ -510,7 +489,7 @@ func (r *Resolver) dropRustExampleCandidates(repo, callerFile string, candidates
 		if n == nil {
 			continue
 		}
-		if n.Language == "rust" && r.rustExampleMismatch(repo, callerFile, n.FilePath) {
+		if n.Language == "rust" && rustExampleMismatch(&r.rustExamples, ev, repo, callerFile, n.FilePath) {
 			continue
 		}
 		out = append(out, n)
