@@ -2844,6 +2844,10 @@ func (r scaffoldReader) ScaffoldNodeSource(node *graph.Node) (string, int, int, 
 	return strings.Join(lines[start-1:end], "\n"), start, end, nil
 }
 
+func (r scaffoldReader) ServedNodeSource(node *graph.Node, source string) string {
+	return r.s.redactNodeForRead(node, source)
+}
+
 func (s *Server) handleScaffold(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	exampleID, err := req.RequireString("id")
 	if err != nil {
@@ -2868,7 +2872,7 @@ func (s *Server) handleScaffold(ctx context.Context, req mcp.CallToolRequest) (*
 	shown := func(edits []analysis.ScaffoldEdit) []analysis.ScaffoldEdit {
 		edits = slices.Clone(edits)
 		for i := range edits {
-			edits[i].Code = s.redactForRead("", edits[i].FilePath, edits[i].Code)
+			edits[i].Code = s.redactForRead("", edits[i].FilePath, edits[i].Shown)
 		}
 		return edits
 	}

@@ -140,6 +140,13 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 	var primaryAbs string
 	var primaryCommit *mutationCommitRecord
 	var primaryOutcome mutationReindexOutcome
+	// The lines of callers as an answer shows them, read before any of them is
+	// removed. The plan keeps the lines themselves: applying compares them.
+	type callerLine struct {
+		file string
+		line int
+	}
+	servedLines := map[callerLine]string{}
 	respond := func(result map[string]any) (*mcp.CallToolResult, error) {
 		if finishWrites != nil {
 			finishWrites()
@@ -150,6 +157,15 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 			}
 			s.attachMutationFreshness(result, node.FilePath, primaryAbs, primaryOutcome)
 			attachMutationCommit(result, primaryCommit)
+		}
+		for _, key := range []string{"caller_patches", "patches_applied", "patches_failed"} {
+			if patches, ok := result[key].([]callerPatch); ok {
+				patches = slices.Clone(patches)
+				for i := range patches {
+					patches[i].CurrentText = servedLines[callerLine{patches[i].File, patches[i].Line}]
+				}
+				result[key] = patches
+			}
 		}
 		label := s.labelRelations(ctx, gaps, []string{id}, nil)
 		label.apply(result)
@@ -184,6 +200,12 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 		for _, ref := range refs {
 			if ref.Kind == possibleUse {
 				plan = append(plan, callerPatch{File: ref.FilePath, Line: ref.Line, Action: "manual", Reason: "possible use: a call of this name that is linked to nothing — check by hand"})
+			}
+		}
+		redactions := s.fileRedactionLookup(ctx, nil)
+		for _, patch := range plan {
+			if patch.CurrentText != "" {
+				servedLines[callerLine{patch.File, patch.Line}] = s.servedLine(redactions, patch.File, patch.Line, patch.CurrentText)
 			}
 		}
 		manual := countManual(plan)

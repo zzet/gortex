@@ -23,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search/rerank"
+	"github.com/zzet/gortex/internal/secretredact"
 	"github.com/zzet/gortex/internal/textsafe"
 	"github.com/zzet/gortex/internal/tokens"
 )
@@ -3252,10 +3253,20 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	// Only verified edits ever reach planRenameWrites and the commit loop.
 	edits = verified
 	reported := append(append([]renameEdit(nil), verified...), provisional...)
+	redactions := s.fileRedactionLookup(ctx, nil)
 	for i := range reported {
-		// The answer only: the edits themselves keep the lines as they are.
+		// The answer only: the edits themselves keep the lines as they are. A
+		// withheld line is renamed again: under its new name a key may no
+		// longer say that its value is a credential.
 		e := &reported[i]
-		e.OldText, e.NewText = s.redactForRead("", e.File, e.OldText), s.redactForRead("", e.File, e.NewText)
+		if served := s.servedLine(redactions, e.File, e.Line, e.OldText); served != e.OldText {
+			renamed, ok := rewrite(served)
+			if !ok {
+				renamed = secretredact.Placeholder
+			}
+			e.OldText, e.NewText = served, renamed
+		}
+		e.NewText = s.redactForRead(s.detectLanguageForContent(e.File, nil), e.File, e.NewText)
 	}
 	label := s.labelRelations(ctx, gaps, []string{id}, nil)
 	respond := func(payload map[string]any) (*mcp.CallToolResult, error) {

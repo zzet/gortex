@@ -154,6 +154,7 @@ type diffFile struct {
 	old              []oldVersion
 	missing          int // old versions not read yet
 	merge, submodule bool
+	loose            bool // a hunk header cannot be read: its lines are not header lines
 	hunks            []diffHunk
 }
 
@@ -185,6 +186,12 @@ func (s *Server) splitDiff(lines []string) []*diffFile {
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
 			begin()
+			// Usually the --- and +++ lines name the file, a pasted diff can lack
+			// them.
+			if at := strings.LastIndex(line, " b/"); at > 0 {
+				f.newPath = diffHeaderPath("+++" + line[at:])
+				f.oldPath = f.newPath
+			}
 			continue
 		case strings.HasPrefix(line, "diff --cc "), strings.HasPrefix(line, "diff --combined "):
 			begin()
@@ -193,7 +200,7 @@ func (s *Server) splitDiff(lines []string) []*diffFile {
 		case strings.HasPrefix(line, "Submodule "), strings.HasPrefix(line, "* Unmerged path "):
 			f = nil
 		case strings.HasPrefix(line, "--- ") && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "+++ "):
-			if f == nil || len(f.hunks) > 0 {
+			if f == nil || len(f.hunks) > 0 || f.loose {
 				begin()
 			}
 			f.oldPath, f.newPath = diffHeaderPath(line), diffHeaderPath(strings.TrimRight(lines[i+1], "\r\n"))
@@ -209,7 +216,8 @@ func (s *Server) splitDiff(lines []string) []*diffFile {
 				i = h.end - 1
 				continue
 			}
-		case f != nil && len(f.hunks) == 0:
+			f.loose = true
+		case f != nil && len(f.hunks) == 0 && !f.loose && (line == "" || !strings.ContainsRune("+- ", rune(line[0]))):
 			// Header lines: modes, object IDs, names.
 			if ids, ok := strings.CutPrefix(line, "index "); ok {
 				old, rest, _ := strings.Cut(ids, "..")
@@ -459,8 +467,11 @@ func (s *Server) redactDiffFile(f *diffFile, partial bool) {
 			}
 			if mark != '-' {
 				newLine++
-				if !hit {
-					red, hit = now.fr.withheld(newLine)
+				if after, also := now.fr.withheld(newLine); also {
+					if hit && after != red {
+						after = secretredact.Placeholder // each version withholds another part
+					}
+					red, hit = after, true
 				}
 			}
 			if hit {

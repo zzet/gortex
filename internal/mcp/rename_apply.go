@@ -85,7 +85,11 @@ func (s *Server) unindexedRenameRecovery(ctx context.Context, id, newName string
 	oldLine, newLine, ok := s.verifiedDeclarationRename(
 		ctx, owner, relPath, content, declarationLine, requestedSymbol, declarationName, newName,
 	)
-	if !ok || s.redactForRead("", relPath, oldLine) != oldLine {
+	if !ok {
+		return nil
+	}
+	redaction := s.computeFileRedaction(s.detectLanguageForContent(relPath, nil), relPath, content)
+	if _, withheld := redaction.withheld(declarationLine); withheld {
 		return nil
 	}
 

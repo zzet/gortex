@@ -749,7 +749,9 @@ individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
   `sibling_diff_context`, `review_patch`, the pack of `review_pack`, the
   previews of the edit tools (`dry_run`), and the diff that `review` and
   `critique_review` send to a configured LLM. If the old version of a file
-  cannot be read whole, the lines of that file are withheld.
+  cannot be read whole, the lines of that file are withheld. Of a pasted diff
+  only the lines it shows are known, so they are redacted without the rest of
+  the file.
 - **What is not.** Redaction is pattern-based: a secret with no recognisable
   key name or shape in a file that is not a config file is served as-is. Pass
   `allow_secrets: true` on `read_file` / `get_symbol_source` when you need the

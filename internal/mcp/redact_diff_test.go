@@ -111,19 +111,31 @@ func TestRedactDiffKeepsOtherText(t *testing.T) {
 	require.Equal(t, raw, srv.redactDiff(t.Context(), dir, raw))
 }
 
-// TestRedactDiffMergeConflict: the merge diff of a config file is withheld.
+// TestRedactDiffMergeConflict: the merge diff of a config file is withheld, that
+// of a source file has its values withheld line by line, in the hunk header too.
 func TestRedactDiffMergeConflict(t *testing.T) {
-	dir := initReviewDiffGitRepo(t, map[string]string{".env": "DB_PASSWORD=made-up-1\n"})
+	files := func(n string) map[string]string {
+		return map[string]string{".env": "DB_PASSWORD=made-up-" + n + "\n",
+			"a.go": "var k = \"" + diffTestToken + "\"\n\t// 1\n\t// 2\n\t// 3\n\t// 4\n\tf(" + n + ", \"" + diffTestToken + "\")\n"}
+	}
+	dir := initReviewDiffGitRepo(t, files("1"))
+	change := func(n string) {
+		for name, text := range files(n) {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644))
+		}
+		runGitT(t, dir, "commit", "-am", n)
+	}
 	runGitT(t, dir, "switch", "-c", "other")
-	require.NoError(t, os.WriteFile(filepath.Join(dir, ".env"), []byte("DB_PASSWORD=made-up-2\n"), 0o644))
-	runGitT(t, dir, "commit", "-am", "other")
+	change("2")
 	runGitT(t, dir, "switch", "main")
-	require.NoError(t, os.WriteFile(filepath.Join(dir, ".env"), []byte("DB_PASSWORD=made-up-3\n"), 0o644))
-	runGitT(t, dir, "commit", "-am", "main")
+	change("3")
 	require.Error(t, exec.Command("git", "-C", dir, "merge", "other").Run())
 	raw := gitDiffText(t, dir)
 	require.Contains(t, raw, "made-up-2")
-	require.NotContains(t, (&Server{}).redactDiff(t.Context(), dir, raw), "made-up")
+	require.Contains(t, raw, "@@@ var k = \"ghp_")
+	red := (&Server{}).redactDiff(t.Context(), dir, raw)
+	require.NotRegexp(t, "made-up|ghp_", red)
+	require.Contains(t, red, "  \t// 4\n++<<<<<<< HEAD\n +\tf(3, \"«redacted»\")\n++=======\n+ \tf(2, \"«redacted»\")\n")
 }
 
 // TestRedactDiffPrivateKeyOutsideHunk: the lines of a private key are withheld
@@ -430,7 +442,7 @@ func TestEditPreviewsWithholdConfigSecrets(t *testing.T) {
 // without a diff.
 func TestOtherEditPreviewsWithholdSecrets(t *testing.T) {
 	source := "package a\n\nfunc Sign() string { return \"" + diffTestToken + "\" }\n\nfunc A() string { return Sign() + \"" + diffTestToken + "\" }\n"
-	dir := initReviewDiffGitRepo(t, map[string]string{"a.go": source})
+	dir := initReviewDiffGitRepo(t, map[string]string{"a.go": source, "d.py": "import a\n\n@a.b\ndef f():\n    return \"" + diffTestToken + "\"\n"})
 	srv := indexedSiblingServer(t, dir)
 	for name, tc := range map[string]struct {
 		handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error)
@@ -439,6 +451,7 @@ func TestOtherEditPreviewsWithholdSecrets(t *testing.T) {
 	}{
 		"rename_symbol": {srv.handleRenameSymbol, map[string]any{"id": "a.go::Sign", "new_name": "Seal"}, `func A() string { return Seal() + "«redacted»" }`},
 		"safe_delete":   {srv.handleSafeDeleteSymbol, map[string]any{"id": "a.go::A"}, `func A() string { return Sign() + "«redacted»" }`},
+		"decorated":     {srv.handleSafeDeleteSymbol, map[string]any{"id": "d.py::f"}, `return "«redacted»"`}, // refused later, with a preview
 		"scaffold":      {srv.handleScaffold, map[string]any{"id": "a.go::A", "new_name": "B"}, `func B() string { return Sign() + "«redacted»" }`},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -452,6 +465,82 @@ func TestOtherEditPreviewsWithholdSecrets(t *testing.T) {
 	written, err := os.ReadFile(filepath.Join(dir, "a.go"))
 	require.NoError(t, err)
 	require.Equal(t, strings.ReplaceAll(source, "Sign()", "Seal()"), string(written))
+}
+
+// TestRenamedKeyKeepsValueWithheld: a value stays withheld when its key gets a
+// name that does not call it a credential, in the preview and after the edit.
+func TestRenamedKeyKeepsValueWithheld(t *testing.T) {
+	files := map[string]string{
+		"c.yaml": "name: demo\npassword: made-up-1\n", "c.jsonc": "{\n  // note\n  \"password\": \"made-up-2\"\n}\n",
+		"secret.yaml": "apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\nstringData:\n  one: made-up-3\n",
+	}
+	for _, dryRun := range []bool{true, false} {
+		for file, line := range map[string]int{"c.yaml": 2, "c.jsonc": 3, "secret.yaml": 6} {
+			for _, tool := range []string{"rename_symbol", "scaffold"} {
+				t.Run(fmt.Sprint(tool, " ", file, " ", dryRun), func(t *testing.T) {
+					dir := initReviewDiffGitRepo(t, files)
+					srv := indexedSiblingServer(t, dir)
+					id := ""
+					for _, n := range srv.graph.GetFileNodes(file) {
+						if n.StartLine == line {
+							id = n.ID
+						}
+					}
+					require.NotEmpty(t, id)
+					handler := srv.handleRenameSymbol
+					if tool == "scaffold" {
+						handler = srv.handleScaffold
+					}
+					text := fmt.Sprint(callEditHandlerJSON(t, handler, map[string]any{"id": id, "new_name": "other", "dry_run": dryRun}))
+					require.Contains(t, text, "«redacted»")
+					require.Contains(t, text, "other")
+					require.NotContains(t, text, "made-up")
+					if !dryRun {
+						written, err := os.ReadFile(filepath.Join(dir, file))
+						require.NoError(t, err)
+						require.Contains(t, string(written), "other")
+						require.Contains(t, string(written), "made-up")
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestSafeDeleteWithholdsInCallerPatches: the lines of callers are shown with
+// their values withheld, and the delete still finds and removes them.
+func TestSafeDeleteWithholdsInCallerPatches(t *testing.T) {
+	source := "package a\n\nfunc Log(s string) {}\n\nfunc Use() {\n\tLog(\"" + diffTestToken + "\")\n}\n"
+	dir := initReviewDiffGitRepo(t, map[string]string{"a.go": source,
+		"c.ts": "function note(s: string) {}\n\nfunction use(x: boolean) {\n  if (x)\n    note(\"" + diffTestToken + "\");\n  else use(true);\n}\n"})
+	srv := indexedSiblingServer(t, dir)
+	for _, tc := range []struct {
+		id, key, want string
+		dryRun        bool
+	}{
+		{"a.go::Log", "caller_patches", `Log("«redacted»")`, true},
+		{"a.go::Log", "patches_applied", `Log("«redacted»")`, false},
+		{"c.ts::note", "patches_failed", `note("«redacted»")`, false}, // the else would stand alone
+	} {
+		resp := callEditHandlerJSON(t, srv.handleSafeDeleteSymbol, map[string]any{"id": tc.id, "propagate": true, "dry_run": tc.dryRun})
+		require.Contains(t, fmt.Sprint(resp[tc.key]), tc.want, "%v", resp)
+		require.NotContains(t, fmt.Sprint(resp), diffTestToken)
+	}
+	written, err := os.ReadFile(filepath.Join(dir, "a.go"))
+	require.NoError(t, err)
+	require.NotContains(t, string(written), "Log(")
+}
+
+// TestPreviewDiffWithholdsWhatEitherVersionWithholds: a line that stays is
+// withheld as in both versions, also when each withholds another part of it.
+func TestPreviewDiffWithholdsWhatEitherVersionWithholds(t *testing.T) {
+	line := "  - " + diffTestToken + " made-up\n"
+	for _, keys := range [][2]string{{"names", "passwords"}, {"passwords", "names"}} {
+		preview := map[string]any{}
+		(&Server{}).previewDiff(preview, "c.yaml", keys[0]+":\n"+line, keys[1]+":\n"+line)
+		require.Contains(t, preview["diff"], "+"+keys[1]+":\n")
+		require.NotRegexp(t, "made-up|"+diffTestToken, preview["diff"])
+	}
 }
 
 // TestEditPreviewKeepsOrdinaryDiff: a preview without such values is the plain
@@ -481,14 +570,23 @@ func TestCritiqueReviewPromptWithholdsSecrets(t *testing.T) {
 			return "[]", nil
 		}
 	}
-	for name, args := range map[string]map[string]any{
-		"changeset": {"scope": "unstaged"},
-		"pasted":    {"diff": gitDiffText(t, dir)},
+	raw := gitDiffText(t, dir)
+	runGitT(t, dir, "config", "color.diff", "always")
+	const whole, lines = "+PORT=2\n+DB_PASSWORD=«redacted»", "+«redacted»\n+«redacted»"
+	for name, tc := range map[string]struct{ diff, want string }{
+		"changeset, colored":  {"", whole},
+		"pasted":              {raw, whole},
+		"pasted, bad range":   {strings.Replace(raw, "@@ -1,2", "@@ -1,x", 1), lines},
+		"pasted, no range":    {strings.Replace(raw, "@@ -1,2 +1,2 @@\n", "", 1), lines},
+		"pasted, only in git": {regexp.MustCompile(`(?m)^(---|\+\+\+) .*\n`).ReplaceAllString(raw, ""), whole},
 	} {
 		prompt = ""
-		args["findings"] = critiqueFindingsJSON
+		args := map[string]any{"findings": critiqueFindingsJSON, "scope": "unstaged"}
+		if tc.diff != "" {
+			args["diff"] = tc.diff
+		}
 		callToolByName(t, srv, t.Context(), "critique_review", args)
-		require.Contains(t, prompt, "+PORT=2\n+DB_PASSWORD=«redacted»", name)
+		require.Contains(t, prompt, tc.want, name)
 		require.NotContains(t, prompt, "made-up", name)
 	}
 }
