@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -763,6 +764,40 @@ func TestViewBaseTextLaneIgnoresVectorHits(t *testing.T) {
 	const query = "qqqunmatched"
 	if got := gatherIDs(e, query, 20); containsID(got, viewStayerID) {
 		t.Fatalf("the view's base text lane surfaced a vector-only hit; got %v", got)
+	}
+}
+
+type decliningBundleStore struct{ *store_sqlite.Store }
+
+func (decliningBundleStore) SearchSymbolBundlesContext(context.Context, string, int) ([]graph.SymbolBundle, error) {
+	return nil, nil
+}
+
+func TestViewFallbackScoreMerge(t *testing.T) {
+	stack := newViewStack(t)
+	e := stack.viewEngine()
+	want := gatherIDs(e, viewProseQuery, 20)
+	text := search.NewSymbolSearcherBackend(decliningBundleStore{stack.store})
+	e.SetSearch(search.NewSwappable(search.NewHybrid(text, search.NewVector(3), nil)))
+	got := gatherIDs(e, viewProseQuery, 20)
+	if len(want) == 0 || !slices.Equal(got, want) {
+		t.Errorf("text-only fallback = %v, want bundle order %v", got, want)
+	}
+}
+
+// The outer hybrid is unwrapped, but its text backend is itself a hybrid.
+// The vector hit boosts Stayer above every raw text score. Rank merging
+// instead puts it second, after the first hit from the generations.
+func TestViewFallbackRanksFusedBase(t *testing.T) {
+	stack := newViewStack(t)
+	text := search.NewSymbolSearcherBackend(decliningBundleStore{stack.store})
+	vec := search.NewVector(3)
+	vec.Add(viewStayerID, []float32{1, 0, 0})
+	fused := search.NewHybrid(text, vec, &fakeEmbedder{queryVec: []float32{1, 0, 0}})
+	e := stack.viewEngine()
+	e.SetSearch(search.NewHybrid(fused, search.NewVector(3), nil))
+	if got := gatherIDs(e, viewProseQuery, 20); len(got) < 2 || got[1] != viewStayerID {
+		t.Fatalf("fused fallback = %v, want Stayer second by rank", got)
 	}
 }
 
