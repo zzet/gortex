@@ -38,6 +38,36 @@ func TestOpenCode2MCP(t *testing.T) {
 	}
 }
 
+func TestOpenCodeKeepsNestedProjectServer(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	path := projectConfigPath(env.Root)
+	const data = `{"mcp":{"servers":{"gortex":{"type":"local","command":["custom"],"disabled":true}}}}`
+	writeOpenCodeFile(t, path, data)
+	if _, err := adapterForVersion(2).Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != data {
+		t.Fatalf("nested registration changed: %s, %v", got, err)
+	}
+}
+
+func TestOpenCodeForceReplacesOnlyFlatProjectServer(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	path := projectConfigPath(env.Root)
+	writeOpenCodeFile(t, path, `{"mcp":{
+        "gortex":{"type":"local","command":["old"]},
+        "servers":{"gortex":{"type":"local","command":["custom"],"disabled":true}}}}`)
+	if _, err := adapterForVersion(2).Apply(env, agents.ApplyOpts{ForceDetect: true, Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	mcp := readOpenCodeConfig(t, path)["mcp"].(map[string]any)
+	flat := mcp["gortex"].(map[string]any)
+	nested := mcp["servers"].(map[string]any)["gortex"].(map[string]any)
+	if flat["command"].([]any)[0] != "gortex" || nested["command"].([]any)[0] != "custom" || nested["disabled"] != true {
+		t.Fatalf("unexpected forced project registration: %v", mcp)
+	}
+}
+
 func TestOpenCode2MigratesGlobalServer(t *testing.T) {
 	env, _ := globalEnv(t)
 	path := GlobalConfigPath(env.Home)
