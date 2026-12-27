@@ -157,7 +157,9 @@ import (
 // or a deletion of one part leaves the links of the others.
 // Python calls through a relative import bind to the imported module even
 // when a sibling defines a function with the same name.
-const ResolutionSemanticsVersion = 39
+// While a layer is built, a method counts as the only one of its name only if the
+// layer below has no other one in a file that the build leaves to it.
+const ResolutionSemanticsVersion = 40
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be
