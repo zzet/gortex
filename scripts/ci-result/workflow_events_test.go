@@ -292,7 +292,7 @@ func TestCICacheWriters(t *testing.T) {
 				writers[name] = family
 				want := "success() && env.CI_CACHE_WRITE == 'true' && steps.restore-go-cache.outputs.cache-hit != 'true'"
 				if name == "test" {
-					want = "!cancelled() && steps.test.outcome != 'skipped' && steps.restore-test-cache.outputs.cache-hit != 'true' && env.CI_CACHE_WRITE == 'true' && matrix.partition == 'mcp'"
+					want = "!cancelled() && steps.test.outcome != 'skipped' && steps.restore-test-cache.outputs.cache-hit != 'true' && env.CI_CACHE_WRITE == 'true' && (matrix.partition == 'mcp' || matrix.partition == 'mcp:1/2')"
 				}
 				if step.If != want {
 					t.Errorf("%s: unsafe cache save condition %q", name, step.If)

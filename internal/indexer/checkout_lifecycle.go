@@ -624,7 +624,8 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 		rcfg = reconcile.Default()
 	}
 	rec, err := reconcile.New(l.catalog, cleanupHooks{l: l}, rcfg,
-		reconcile.WithClock(now), reconcile.WithLogger(l.logger))
+		reconcile.WithClock(now), reconcile.WithLogger(l.logger),
+		reconcile.WithRootRefusal(func(root string) string { return WorktreeFolderRefusal(l.cfgMgr, root) }))
 	if err != nil {
 		return nil, fmt.Errorf("indexer: build checkout reconciler: %w", err)
 	}
@@ -2997,6 +2998,11 @@ func (l *CheckoutLifecycle) buildCoordinator(
 	if l.store == nil || l.catalog == nil {
 		return nil, nil
 	}
+	// A stored row does not prove its folder: nothing is indexed or watched
+	// before the folder itself names the worktree entry.
+	if err := VerifyCheckoutFolder(l.cfgMgr, checkout); err != nil {
+		return nil, err
+	}
 	// The construction-time admission. It is handed to the coordinator below
 	// and released here only as the acquirer's own hold, so the repository the
 	// loop reads and writes stays un-finalizable and un-purgeable for as long
@@ -3386,9 +3392,11 @@ func configSectionDigest(value any) string {
 //
 // The one source that is NOT here is a workspace sibling's HEAD or committed
 // tree moving with no lifecycle event at all. That observation belongs to the
-// git watcher, which owns the ref-transition signal, and it is not wired yet;
-// until it is, a certified revision can name a sibling tree OID that has since
-// moved. Two things bound that window: a membership change is self-observed
+// git watcher, which owns the ref-transition signal and reports it through
+// DedicatedBaseAdvanceTrigger.HeadChanged, which marks the affected cohorts
+// where a committed-base publisher is installed. Until a move is observed, a
+// certified revision can name a sibling tree OID that has since moved. Two
+// things bound that window: a membership change is self-observed
 // (the coordinator's poll and the ref-view memo both re-check the cheap
 // workspace topology token), and every BUILD path in a coordinator describes
 // the cohort afresh, so no checkout layer is ever stamped with a token-aged

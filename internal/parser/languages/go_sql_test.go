@@ -181,6 +181,48 @@ func Run(db *DB) {
 	}
 }
 
+// The literal's own quotes go, the quotes of the query stay.
+func TestGoSQL_QuotedTableNames(t *testing.T) {
+	cases := []struct{ name, literal, query, schema string }{
+		{"raw", "`SELECT id FROM \"users\"`", `SELECT id FROM "users"`, ""},
+		{"interpreted", `"SELECT id FROM \"users\""`, `SELECT id FROM "users"`, ""},
+		{"backticks", "\"SELECT id FROM `users`\"", "SELECT id FROM `users`", ""},
+		{"schema", "`SELECT id FROM \"app\".\"users\"`", `SELECT id FROM "app"."users"`, "app"},
+		{"line breaks", `"SELECT id\nFROM users\nWHERE id = 1"`, "SELECT id\nFROM users\nWHERE id = 1", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fix := runGoExtract(t, `package foo
+
+type DB struct{}
+
+func (d *DB) Query(q string) (any, error) { return nil, nil }
+
+func Run(db *DB) {
+	_, _ = db.Query(`+c.literal+`)
+}
+`)
+			tables := fix.nodesByKind[graph.KindTable]
+			if len(tables) != 1 {
+				t.Fatalf("got %d tables, want 1", len(tables))
+			}
+			schema, _ := tables[0].Meta["schema"].(string)
+			if table, _ := tables[0].Meta["table"].(string); table != "users" || schema != c.schema {
+				t.Errorf("table = %q in schema %q, want users in %q", table, schema, c.schema)
+			}
+			var queries []string
+			for _, n := range fix.nodesByKind[graph.KindString] {
+				if ctx, _ := n.Meta["context"].(string); ctx == "sql" {
+					queries = append(queries, n.Name)
+				}
+			}
+			if len(queries) != 1 || queries[0] != c.query {
+				t.Errorf("stored queries = %q, want %q", queries, c.query)
+			}
+		})
+	}
+}
+
 func TestGoSQL_DialectInferredFromPostgresImport(t *testing.T) {
 	src := `package foo
 

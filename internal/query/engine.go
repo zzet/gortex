@@ -419,11 +419,25 @@ func (e *Engine) FindOverridesMinTier(methodID, minTier string) []*graph.Node {
 // FindOverridden returns the parent-class / interface methods that
 // the given method overrides (i.e. methodID -EdgeOverrides-> targets).
 func (e *Engine) FindOverridden(methodID string) []*graph.Node {
+	return e.FindOverriddenMinTier(methodID, "")
+}
+
+// FindOverriddenMinTier filters parent override edges by minimum origin tier.
+func (e *Engine) FindOverriddenMinTier(methodID, minTier string) []*graph.Node {
 	edges := e.g.GetOutEdges(methodID)
 	out := make([]*graph.Node, 0, len(edges))
 	for _, edge := range edges {
 		if edge.Kind != graph.EdgeOverrides {
 			continue
+		}
+		if minTier != "" {
+			origin := edge.Origin
+			if origin == "" {
+				origin = graph.DefaultOriginFor(edge.Kind, edge.Confidence, "")
+			}
+			if !graph.MeetsMinTier(origin, minTier) {
+				continue
+			}
 		}
 		if n := e.g.GetNode(edge.To); n != nil {
 			out = append(out, n)
@@ -986,6 +1000,7 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 		bundleCapable = false
 		bundleHandled = true
 	}
+	baseRepoScoped := false
 	if bundleCapable {
 		bundleStart := time.Now()
 		bundleCtx := ctx
@@ -1000,6 +1015,7 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 			answer = requestScopedSymbolBundles(bundleCtx, backend, query, allow, scopedLimit*2)
 			if answer.authoritative {
 				laneLimit = scopedLimit
+				baseRepoScoped = true
 			}
 		}
 		if !answer.authoritative {
@@ -1078,12 +1094,19 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 		}
 	}
 
+	var storeTextFallback bool
 	if !bundleHandled {
 		switch {
 		case skipVectorChannel:
 			textStart := time.Now()
 			var err error
-			textResults, err = requestTextSearchErr(ctx, backend, query, fetchLimit*2)
+			if viewLayered {
+				// The plain search fuses the vector channel in, which a
+				// composed view must not rank from.
+				textResults, storeTextFallback, err = requestRawTextSearchErr(ctx, backend, query, fetchLimit*2)
+			} else {
+				textResults, err = requestTextSearchErr(ctx, backend, query, fetchLimit*2)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1114,7 +1137,8 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 	// where every surviving candidate is resolved through the composed
 	// reader and anything the view hides falls out.
 	if viewLayered {
-		refillBase := viewBaseTextRefillContextErr(ctx, backend, query, repoAllowList(opts.RepoAllow))
+		repoAllow := repoAllowList(opts.RepoAllow)
+		refillBase := viewBaseTextRefillContextErr(ctx, backend, query, repoAllow)
 		if skipBase {
 			refillBase = nil
 		}
@@ -1125,6 +1149,13 @@ func (e *Engine) gatherBackendCandidatesErr(ctx context.Context, query string, l
 			fetchLimit*2,
 			textResults,
 			refillBase,
+			viewTextScope{
+				repoAllow:    repoAllow,
+				baseUnscoped: len(repoAllow) > 0 && !skipBase && !baseRepoScoped,
+				// A raw text fallback can share scores only when the
+				// base did not drop the request's repository scope.
+				baseUnscored: !bundleHandled && (!storeTextFallback || len(repoAllow) > 0),
+			},
 		)
 		if err != nil {
 			return nil, err

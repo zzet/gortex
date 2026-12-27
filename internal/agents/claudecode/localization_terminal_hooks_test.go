@@ -66,6 +66,26 @@ func TestInstallHookWithModeHealsTerminalMatchersAndPreservesUserHooks(t *testin
 	assert.Equal(t, "/usr/bin/user-post-hook", extractCmd(t, hooks, "PostToolUse", 2))
 }
 
+// A hook copied from the plugin into settings.json is in exec form. It has to
+// follow the installed posture instead of blocking the entry that carries it.
+func TestInstallHookWithModeRewritesExecForm(t *testing.T) {
+	settingsPath := filepath.Join(t.TempDir(), "settings.local.json")
+	t.Setenv("PATH", t.TempDir())
+	entry := managedTestHookEntry(localizationPreToolUseMatcher, "gortex", preToolUseStatusDeny)
+	entry["hooks"].([]any)[0].(map[string]any)["args"] = []any{"hook", PluginHookMarker}
+	data, err := json.Marshal(map[string]any{"hooks": map[string]any{"PreToolUse": []any{entry}}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(settingsPath, data, 0o644))
+
+	_, err = InstallHookWithMode(io.Discard, settingsPath, HookModeEnrich, agentsApplyOptsZero())
+	require.NoError(t, err)
+	hooks := readSettingsHooks(t, settingsPath)
+	require.Len(t, hooks["PreToolUse"], 1)
+	assert.Contains(t, extractCmd(t, hooks, "PreToolUse", 0), "hook --mode=enrich")
+	hook := hooks["PreToolUse"].([]any)[0].(map[string]any)["hooks"].([]any)[0].(map[string]any)
+	assert.NotContains(t, hook, "args")
+}
+
 func managedTestHookEntry(matcher, command, status string) map[string]any {
 	entry := makeHookEntry(matcher, command)
 	hook := entry["hooks"].([]any)[0].(map[string]any)
@@ -116,6 +136,16 @@ func TestManagedGortexHookGroupRequiresHandlerLocalPureOwnership(t *testing.T) {
 	hooks := map[string]any{"PreToolUse": []any{crossPaired, mixed}}
 	if got := rewriteGortexEventMatcher(hooks, "PreToolUse", localizationPreToolUseMatcher); got != 0 {
 		t.Fatalf("rewrote %d mixed/cross-paired groups", got)
+	}
+
+	execForm := map[string]any{
+		"matcher": "Read|Grep",
+		"hooks": []any{
+			map[string]any{"type": "command", "command": "gortex", "args": []any{"hook"}, "statusMessage": preToolUseStatusDeny},
+		},
+	}
+	if !managedGortexHookGroup(execForm, "PreToolUse") {
+		t.Fatal("a handler in exec form must be recognised by its args")
 	}
 }
 

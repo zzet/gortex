@@ -38,11 +38,14 @@ func TestGenerationCopySeeksTheLinksOfOutsideSymbols(t *testing.T) {
 		sql   string
 		seeks int
 	}{
-		{"SELECT e.kind" + generationCopyUnresolvedEdgesSQL, 1},
+		{"SELECT e.kind" + generationCopySourcelessEdgesSQL, 1},
 		{"SELECT n.kind" + generationCopySharedNodesSQL, 2},
 		{"SELECT e.kind" + generationCopySharedEdgesSQL, 1},
 	} {
 		plan := sqliteExplainPlan(t, s.db, statement.sql, 1, 0, copyFixtureRepo)
+		if statement.sql == "SELECT e.kind"+generationCopySourcelessEdgesSQL && !strings.Contains(plan, "(text>? AND text<?)") {
+			t.Errorf("the names without a symbol must be read as one range of the repository:\n%s", plan)
+		}
 		if got := strings.Count(plan, "edges_by_from (view_gen=? AND from_key"); got != statement.seeks {
 			t.Errorf("%d of %d steps find the links by their source:\n%s\n%s", got, statement.seeks, statement.sql, plan)
 		}

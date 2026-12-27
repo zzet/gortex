@@ -110,7 +110,9 @@ func fileViewSymbols(nodes []*graph.Node) []*graph.Node {
 		case graph.KindFile, graph.KindPackage, graph.KindImport:
 			continue
 		}
-		symbols = append(symbols, node)
+		if !graph.IsRustAttribute(node) {
+			symbols = append(symbols, node)
+		}
 	}
 	return symbols
 }

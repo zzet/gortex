@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"path"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -353,7 +354,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	// `@staticmethod` and `@classmethod` are neither, so they add no edge.
 	for _, d := range bareDecorators {
 		n := scopes.of(d.expr).lookup(d.name)
-		if n != nil && (n.importPath != "" || n.relative ||
+		if n != nil && (n.importPath != "" || n.relative != nil ||
 			n == scopes.module.names[d.name] && pyDefinesModuleCallable(result.Nodes, filePath, d.name)) {
 			calls = append(calls, d)
 		}
@@ -394,13 +395,30 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			continue
 		}
 		scope := scopes.of(c.expr)
-		if c.isAttr {
+		if stem, name := scope.relativeCall(filePath, &c); stem != "" {
+			// Keep the full spec after resolution. A re-export can bind
+			// to a definition whose name differs from the imported name.
+			spec := graph.PyRelativeReexportSource + stem + "::" + name
+			edge := &graph.Edge{
+				From: callerID, To: "unresolved::extern::" + spec,
+				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
+				Meta: map[string]any{"py_import_path": spec},
+			}
+			if c.isAttr {
+				// Only Config.load(), not a direct import of load from
+				// .Config, can name a method on the package's Config.
+				edge.Meta["py_import_attr"] = true
+			}
+			stampReturnUsage(edge, c.returnUsage)
+			result.Edges = append(result.Edges, edge)
+		} else if c.isAttr {
 			// Module-qualified call (requests.get, np.array, os.path.join):
 			// attach the import path so resolver can classify externally.
 			if importPath, ok := scope.lookupImport(c.receiver); ok {
 				edge := &graph.Edge{
 					From: callerID, To: "unresolved::extern::" + importPath + "::" + c.name,
 					Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
+					Meta: map[string]any{"py_import_path": importPath},
 				}
 				stampReturnUsage(edge, c.returnUsage)
 				result.Edges = append(result.Edges, edge)
@@ -465,19 +483,13 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			stampReturnUsage(edge, c.returnUsage)
 			result.Edges = append(result.Edges, edge)
 			continue
-		}
-
-		// Plain call. When the call name itself is bound by a
-		// `from X import Y [as Z]` (or `import X as Y`) statement,
-		// route the edge through the same module-attributed
-		// extern stub the attribute-call branch uses — that's
-		// what makes `from numpy import array; array(...)` and
-		// `import numpy as np; np.array(...)` both attribute to
-		// numpy after the resolver post-pass.
-		if importPath, ok := scope.lookupImport(c.name); ok {
+		} else if importPath, ok := scope.lookupImport(c.name); ok {
+			// A plain call through an absolute import uses the same extern
+			// stub as a qualified call (array() and np.array()).
 			edge := &graph.Edge{
 				From: callerID, To: "unresolved::extern::" + importPath + "::" + c.name,
 				Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
+				Meta: map[string]any{"py_import_path": importPath},
 			}
 			stampReturnUsage(edge, c.returnUsage)
 			result.Edges = append(result.Edges, edge)
@@ -494,7 +506,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		// edge from the enclosing function to the first identifier
 		// argument of Depends so the target shows up as a caller
 		// relationship.
-		if c.name == "Depends" && c.expr != nil {
+		if !c.isAttr && c.name == "Depends" && c.expr != nil {
 			if dep := firstIdentifierArg(c.expr, src); dep != "" {
 				result.Edges = append(result.Edges, &graph.Edge{
 					From: callerID, To: "unresolved::" + dep,
@@ -1054,13 +1066,15 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 	// falls back to the module, like the statement-level edge above; a
 	// first-party one stays unresolved (resolveExtern).
 	emitBinding := func(name, alias string, nameNode *sitter.Node) {
+		importPath := mod.Text + "." + name
 		edge := &graph.Edge{
-			From: fileID, To: "unresolved::extern::" + mod.Text + "." + name + "::" + name,
+			From: fileID, To: "unresolved::extern::" + importPath + "::" + name,
 			Kind: graph.EdgeImports, FilePath: filePath, Line: int(nameNode.StartPoint().Row) + 1,
+			Meta: map[string]any{"py_import_path": importPath},
 		}
 		if alias != "" && alias != name {
 			edge.Alias = alias
-			edge.Meta = map[string]any{"import_alias": alias}
+			edge.Meta["import_alias"] = alias
 		}
 		result.Edges = append(result.Edges, edge)
 	}
@@ -1079,6 +1093,7 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 			}
 			imports[name] = mod.Text + "." + name
 			emitBinding(name, "", child)
+			pyRecordReexport(result, filePath, name, mod.Text, name)
 		case "aliased_import":
 			var importedName, alias string
 			for j, _nc := 0, int(child.NamedChildCount()); j < _nc; j++ {
@@ -1095,6 +1110,9 @@ func (e *PythonExtractor) emitImportFrom(m parser.QueryResult, filePath, fileID 
 			}
 			imports[alias] = mod.Text + "." + importedName
 			emitBinding(importedName, alias, child)
+			pyRecordReexport(result, filePath, alias, mod.Text, importedName)
+		case "wildcard_import":
+			pyRecordReexport(result, filePath, graph.PyReexportStar, mod.Text, graph.PyReexportStar)
 		}
 	}
 }
@@ -1198,6 +1216,9 @@ func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath,
 			}
 			name := child.Content(src)
 			emitSubmodule(name, "")
+			if modPath != "" {
+				pyRecordReexport(result, filePath, name, graph.PyRelativeReexportSource+stem, name)
+			}
 		case "aliased_import":
 			var importedName, alias string
 			for j, _nc := 0, int(child.NamedChildCount()); j < _nc; j++ {
@@ -1210,8 +1231,40 @@ func (e *PythonExtractor) emitImportFromRelative(m parser.QueryResult, filePath,
 				}
 			}
 			emitSubmodule(importedName, alias)
+			if modPath != "" && importedName != "" && alias != "" {
+				pyRecordReexport(result, filePath, alias, graph.PyRelativeReexportSource+stem, importedName)
+			}
+		case "wildcard_import":
+			pyRecordReexport(result, filePath, graph.PyReexportStar, graph.PyRelativeReexportSource+stem, graph.PyReexportStar)
 		}
 	}
+}
+
+// pyRecordReexport records `from <source> import <orig> as <local>` on the
+// file node of a package's __init__ module (graph.PyReexportsMeta), so the
+// resolver can follow `from <package> import <local>` to the definition
+// (#3046). Other modules are skipped. A later binding of the same name wins,
+// as at run time.
+func pyRecordReexport(result *parser.ExtractionResult, filePath, local, source, orig string) {
+	if local == "" || source == "" || orig == "" || len(result.Nodes) == 0 {
+		return
+	}
+	if path.Base(filePath) != "__init__.py" {
+		return
+	}
+	file := result.Nodes[0] // Extract appends the file node first
+	if file == nil || file.Kind != graph.KindFile || file.ID != filePath {
+		return
+	}
+	if file.Meta == nil {
+		file.Meta = map[string]any{}
+	}
+	reexports, _ := file.Meta[graph.PyReexportsMeta].(map[string]any)
+	if reexports == nil {
+		reexports = map[string]any{}
+		file.Meta[graph.PyReexportsMeta] = reexports
+	}
+	reexports[local] = source + "#" + orig
 }
 
 // pyResolveRelativeStem maps a (filePath, dotCount, modPath) triple to

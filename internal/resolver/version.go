@@ -60,6 +60,7 @@ import (
 // JS/TS `.static` builtins use named-import / unshadowed-global receiver
 // evidence (and refuse shadowed or lowercase `buffer` bindings), and known
 // constructor receivers are encoded in unresolved To so same-line sites survive.
+// Rust links use declaration and scope evidence from the current extraction.
 // Rust factory chains bind only to a qualified, in-crate owner.
 // Rust Arc trait-object calls require evidence that wrapper methods cannot win.
 // Scoped Rust enum variant and payload references bind only with local owner evidence.
@@ -70,6 +71,9 @@ import (
 // Temporal const aliases resolve to convergence; Temporal aliases follow the
 // literal ambiguity rule. A Go field read or write whose only evidence is a
 // same-directory match among two or more same-named fields stays unresolved.
+// A layer build counts same-named Go fields in the same folder in the layer
+// below (excluding paths the layer changed or deleted), so a field read that a
+// new index leaves unresolved stays unresolved in the layer too.
 // Java string constants sharing a name with different values are dropped from
 // the Temporal const deref map, as Go constants are.
 // Working-tree layers withdraw a stdlib stub (and its emptied module) whose last
@@ -127,7 +131,35 @@ import (
 // with a prefix.
 // A Python call to a module function declared with `@overload` stubs binds to
 // the one implementation in that file.
-const ResolutionSemanticsVersion = 31
+// In a graph indexed without a repository prefix, a save resolves an import
+// of an in-repository package like a fresh index instead of making it external.
+// A save gives a Python or Dart import of a standard-library or third-party
+// module the same module target and depends_on_module edge as a fresh index.
+// A Go call into another package binds inside its repository only to the folder
+// of that package: whole folder names are compared, a standard-library import
+// never ends at an ordinary folder, and equal matches leave the call open.
+// A Python call through a package that re-exports a name in its __init__.py binds
+// to the definition, also through a chain of packages and a renamed re-export.
+// A Rust call `<X as Trait>::name()` binds to the method of the repository trait
+// or of X, never to a free function with the same name.
+// A Go import of a package in another tracked repository binds by the module
+// path of that repository's go.mod, not by the names of its folders.
+// A Go use of a root package without a go.mod binds to the root folder of the
+// repository when its own imports show the module path, not to an external package.
+// A Go or C# call whose method is away for a while is not linked to the only other
+// method of the name, and a Rust call on a value never binds to a function.
+// A commit or working-tree layer no longer hides the outgoing links that other
+// files record at a builtin or at an external symbol of the type checker, so
+// stored layers that hide them must rebuild.
+// The import of a dotted Python module (`import a.b`, `from a.b import f`) binds
+// to the module's file in the repository, not to an external package.
+// The parts of a C# `partial` type each keep their own outgoing links, so a save
+// or a deletion of one part leaves the links of the others.
+// Python calls through a relative import bind to the imported module even
+// when a sibling defines a function with the same name.
+// While a layer is built, a method counts as the only one of its name only if the
+// layer below has no other one in a file that the build leaves to it.
+const ResolutionSemanticsVersion = 40
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

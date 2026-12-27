@@ -129,3 +129,65 @@ func TestHTMLExtractor_FileNode(t *testing.T) {
 	assert.Equal(t, "page.html", files[0].Name)
 	assert.Equal(t, "html", files[0].Language)
 }
+
+func TestHTMLExtractor_UnquotedAttributes(t *testing.T) {
+	src := []byte(`<html>
+<head>
+  <link rel=stylesheet href=style.css>
+  <script async src=app.js></script>
+</head>
+<body>
+  <div class=box id=main-content>Hello world</div>
+  <input disabled id=username type=text>
+  <link rel="icon" href="favicon.ico">
+  <p id="quoted">Quoted</p>
+  <p id=>Empty</p>
+</body>
+</html>
+`)
+	result, err := NewHTMLExtractor().Extract("index.html", src)
+	require.NoError(t, err)
+
+	imports := map[string]bool{}
+	for _, ed := range edgesOfKind(result.Edges, graph.EdgeImports) {
+		imports[ed.To] = true
+	}
+	assert.Equal(t, map[string]bool{
+		"unresolved::import::style.css":   true,
+		"unresolved::import::app.js":      true,
+		"unresolved::import::favicon.ico": true,
+	}, imports)
+
+	anchors := map[string]*graph.Node{}
+	for _, n := range nodesOfKind(result.Nodes, graph.KindDoc) {
+		anchors[n.Name] = n
+	}
+	require.Contains(t, anchors, "#main-content")
+	assert.Equal(t, "index.html::doc:#main-content", anchors["#main-content"].ID)
+	assert.Equal(t, "Hello world", anchors["#main-content"].Meta["section_text"])
+	assert.Contains(t, anchors, "#username")
+	assert.Contains(t, anchors, "#quoted")
+	assert.Len(t, anchors, 3, "an empty id is not an anchor")
+}
+
+func TestHTMLExtractor_UnquotedScriptType(t *testing.T) {
+	src := []byte(`<html>
+<body>
+<script type=text/template>
+function tpl() {}
+</script>
+<script type=module>
+function boot() {}
+</script>
+</body>
+</html>
+`)
+	result, err := NewHTMLExtractor().Extract("page.html", src)
+	require.NoError(t, err)
+
+	funcs := map[string]bool{}
+	for _, n := range nodesOfKind(result.Nodes, graph.KindFunction) {
+		funcs[n.Name] = true
+	}
+	assert.Equal(t, map[string]bool{"boot": true}, funcs, "type=text/template is a data block, type=module is JavaScript")
+}

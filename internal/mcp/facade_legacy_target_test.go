@@ -169,7 +169,7 @@ func TestAnalyzeAdvertisedTargetMatchesAcceptedTarget(t *testing.T) {
 		if spec.Legacy != "analyze" {
 			aliased++
 		}
-		capability := srv.facadeCapability(spec, true)
+		capability := srv.facadeCapability(spec, "schema")
 		requestShape, _ := capability["request_shape"].(map[string]any)
 		_, publishesTarget := requestShape["target"]
 

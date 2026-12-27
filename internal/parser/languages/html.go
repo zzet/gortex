@@ -227,7 +227,7 @@ func findChildByType(node *sitter.Node, typeName string) *sitter.Node {
 }
 
 // findAttribute looks for an attribute with the given name in a start_tag node
-// and returns its unquoted value.
+// and returns its value without quotes, whether the source quoted it or not.
 func findAttribute(startTag *sitter.Node, attrName string, src []byte) string {
 	for i, _nc := 0, int(startTag.ChildCount()); i < _nc; i++ {
 		child := startTag.Child(i)
@@ -239,6 +239,9 @@ func findAttribute(startTag *sitter.Node, attrName string, src []byte) string {
 			continue
 		}
 		valNode := findChildByType(child, "quoted_attribute_value")
+		if valNode == nil {
+			valNode = findChildByType(child, "attribute_value")
+		}
 		if valNode == nil {
 			continue
 		}

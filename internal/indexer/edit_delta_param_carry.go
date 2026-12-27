@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"maps"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -58,16 +59,17 @@ func argOfIntoSurvivingOwner(frontier restubFrontier, param *graph.Node, edge *g
 	if _, survives := frontier.survivingIDs[ownerID]; !survives {
 		return nil
 	}
-	if _, ok := argPositionFromMeta(edge.Meta); !ok {
+	positions := graph.ArgPositions(edge)
+	if len(positions) == 0 {
 		return nil
 	}
 	moved := *edge
 	moved.To = ownerID
-	if edge.Meta != nil {
-		moved.Meta = make(map[string]any, len(edge.Meta))
-		for k, v := range edge.Meta {
-			moved.Meta[k] = v
-		}
+	moved.Meta = maps.Clone(edge.Meta)
+	if len(positions) > 1 {
+		// The links to the other parameters go back to the same edge, which
+		// stands for all of them.
+		moved.Meta[graph.MetaArgPosition] = positions[0]
 	}
 	return &moved
 }
@@ -182,14 +184,14 @@ func (r *unchangedLocalArgumentReplay) bind(stage *incrementalBatchStage, param 
 			if edge == nil || edge.Kind != graph.EdgeArgOf || edge.FilePath != stage.graphPath {
 				continue
 			}
-			if pos, ok := argPositionFromMeta(edge.Meta); ok {
+			for _, pos := range graph.ArgPositions(edge) {
 				r.raw[localArgumentSite{edge.From, edge.To, edge.Line, pos}] = edge
 			}
 		}
 	}
 	owner, _, _ := strings.Cut(param.ID, "#param:")
 	name := r.local[owner]
-	position, ok := argPositionFromMeta(prior.Meta)
+	position, ok := intFromMeta(prior.Meta, graph.MetaArgPosition)
 	if name == "" || !ok {
 		return nil
 	}

@@ -41,10 +41,11 @@ type SubGraph struct {
 	// of distinct globally hidden sites. Independent of Truncated /
 	// LowerBound traversal-completeness indicators.
 	CountsLowerBound bool `json:"counts_lower_bound,omitempty"`
-	// NameOnlyCandidates counts call sites that name this symbol but never
-	// bound to it — the calls parked on a bare-name `unresolved::`
-	// placeholder because no receiver-type evidence tied them here (or
-	// because the cross-package guard reverted a weak guess). They are
+	// NameOnlyCandidates counts places that name this symbol but never
+	// bound to it — the calls, and for find_usages the reads and writes too,
+	// parked on a bare-name `unresolved::` placeholder because no
+	// receiver-type evidence tied them here (or because the cross-package
+	// guard reverted a weak guess). They are
 	// NOT usages: each may belong to a different same-named symbol. But a
 	// zero-or-thin edge list beside a non-zero count is an honestly
 	// uncertain answer ("1 verified, 22 unverified") where the count's

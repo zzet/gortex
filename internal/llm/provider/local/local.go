@@ -156,10 +156,14 @@ func (p *Provider) loadResources() error {
 	// once) so a SetLogger call that arrives after construction but
 	// before the first Complete still takes effect.
 	llm.SetLogger(p.log())
+	gpuLayers := llm.DefaultGPULayers
+	if p.cfg.GPULayers != nil {
+		gpuLayers = *p.cfg.GPULayers
+	}
 	p.log().Info("loading local model",
 		zap.String("model", p.cfg.Model),
-		zap.Int("gpu_layers", p.cfg.GPULayers))
-	m, err := llm.LoadModel(p.cfg.Model, p.cfg.GPULayers)
+		zap.Int("gpu_layers", gpuLayers))
+	m, err := llm.LoadModel(p.cfg.Model, gpuLayers)
 	if err != nil {
 		return fmt.Errorf("local: load model: %w", err)
 	}

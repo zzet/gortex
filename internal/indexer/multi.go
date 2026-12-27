@@ -201,6 +201,7 @@ type MultiIndexer struct {
 	// write side while flags are propagated. globalPassMu independently prevents
 	// explicit/global derived runs from interleaving with one another.
 	batchMutationGate sync.RWMutex
+	derivationBudget  time.Duration
 	globalPassMu      sync.Mutex
 	// topologyBatch is the active RunRepositoryTopologyBatch, which repository
 	// teardown joins instead of waiting for it to release batchMutationGate.
@@ -684,6 +685,7 @@ func (mi *MultiIndexer) SeedPendingEnrichAll() int {
 type DeferredPassesResult struct {
 	EnrichScheduled                int
 	EnrichErr                      error
+	DerivedErr                     error
 	ExactCrossRepoComplete         bool
 	CrossRepoComplete              bool
 	CrossRepoMutationRevision      uint64
@@ -2144,6 +2146,9 @@ func (mi *MultiIndexer) runMasterResolveHookedContext(ctx context.Context, scope
 	}
 	mt := time.Now()
 	stats, err := master.ResolveAllContext(ctx)
+	if err == nil && stats != nil && stats.AttributionSkipped && ctx.Err() == nil {
+		err = master.MergeCSharpPartialTypes()
+	}
 	if (err == nil || errors.Is(err, resolver.ErrReindexWriteRefused)) && ctx.Err() == nil {
 		// The dataflow placeholders are lifted after every whole resolve,
 		// as a single-repository whole index and the per-save path do.
@@ -3035,12 +3040,12 @@ func (mi *MultiIndexer) scopedGlobalPassesEnabled() bool {
 }
 
 func (mi *MultiIndexer) EndBatch() {
-	mi.EndBatchContext(context.Background())
+	_ = mi.EndBatchContext(context.Background())
 }
 
 // EndBatchContext releases batch mode and gives its derived work the owning
 // producer's cancellation. ResetBatch remains the no-derived-work exit.
-func (mi *MultiIndexer) EndBatchContext(ctx context.Context) {
+func (mi *MultiIndexer) EndBatchContext(ctx context.Context) error {
 	mi.batchMutationGate.Lock()
 	defer mi.batchMutationGate.Unlock()
 
@@ -3056,10 +3061,12 @@ func (mi *MultiIndexer) EndBatchContext(ctx context.Context) {
 
 	// Keep the transition write side through the complete global pass: a
 	// watcher admitted before or during EndBatch runs wholly before or after it.
-	if ctx.Err() != nil {
-		return
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	mi.runGlobalGraphPasses(ctx, state.scope, state.censusEligible)
+	return mi.repeatRefusedDerivation(ctx, func(g graph.Store) {
+		mi.runGlobalGraphPasses(ctx, g, state.scope, state.censusEligible)
+	})
 }
 
 // ResetBatch clears deferred-batch mode WITHOUT running the graph-wide
@@ -3093,12 +3100,13 @@ func (mi *MultiIndexer) ResetBatch() {
 // that already own topology call runGlobalGraphPassesTopologyHeld directly.
 func (mi *MultiIndexer) runGlobalGraphPasses(
 	ctx context.Context,
+	g graph.Store,
 	scope map[string]struct{},
 	censusEligible bool,
 ) {
 	finishTopologyMutation := reach.BeginTopologyMutation(mi.graph)
 	defer finishTopologyMutation(true)
-	mi.runGlobalGraphPassesTopologyHeld(ctx, scope, censusEligible)
+	mi.runGlobalGraphPassesOn(ctx, g, scope, censusEligible)
 }
 
 // fullCoverageGlobalPass reports whether the pass frontier covers the complete
@@ -3117,14 +3125,23 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	scope map[string]struct{},
 	censusEligible bool,
 ) {
+	mi.runGlobalGraphPassesOn(ctx, mi.graph, scope, censusEligible)
+}
+
+func (mi *MultiIndexer) runGlobalGraphPassesOn(
+	ctx context.Context,
+	g graph.Store,
+	scope map[string]struct{},
+	censusEligible bool,
+) {
 	mi.globalPassMu.Lock()
 	defer mi.globalPassMu.Unlock()
-	if mi.graph == nil {
+	if g == nil {
 		return
 	}
 	fullCoverage := fullCoverageGlobalPass(scope, censusEligible)
 	reporter := progress.FromContext(ctx)
-	r := resolver.New(mi.graph)
+	r := resolver.New(g)
 	// Unconditional per-sub-pass timing. These global passes run serially and
 	// were previously logged only when a pass emitted edges, so a slow but
 	// low-yield pass left no breadcrumb — the source of the multi-minute
@@ -3163,7 +3180,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 		if !fullCoverage {
 			scopedTypeIfaceIDs = make(map[string]bool)
 			for _, id := range graph.ReadRepoNodeIDsByKinds(
-				mi.graph,
+				g,
 				scopedRepoPrefixes,
 				[]graph.NodeKind{graph.KindType, graph.KindInterface},
 			) {
@@ -3198,7 +3215,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	// census that takes ~11s against a checkpointed store was measured at
 	// ~533s in-run. Drain the log once at this boundary so every pass below
 	// reads the main file.
-	if cp, ok := mi.graph.(interface{ CheckpointWAL() error }); ok {
+	if cp, ok := g.(interface{ CheckpointWAL() error }); ok {
 		cpStart := time.Now()
 		err := cp.CheckpointWAL()
 		mi.logger.Info("global passes: WAL checkpoint at read boundary",
@@ -3236,7 +3253,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 		zap.Duration("elapsed", time.Since(overStart)))
 	passStart("test_edges")
 	testStart := time.Now()
-	marked, emitted := markTestSymbolsAndEmitEdgesScoped(mi.graph, scanPrefixes)
+	marked, emitted := markTestSymbolsAndEmitEdgesScoped(g, scanPrefixes)
 	mi.logger.Info("global pass: test edges",
 		zap.Int("test_symbols", marked),
 		zap.Int("edges", emitted),
@@ -3254,14 +3271,14 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	// Seeds from already-stamped entry points, so cost is O(seed
 	// subtree) and language-gated — safe to run unscoped here like the
 	// other global passes; the watcher path uses the Scoped variant.
-	if ctrl := entrypoints.PropagateEntryPointsDownHierarchy(mi.graph); ctrl > 0 {
+	if ctrl := entrypoints.PropagateEntryPointsDownHierarchy(g); ctrl > 0 {
 		mi.logger.Info("global pass: entry-point hierarchy",
 			zap.Int("stamped", ctrl),
 			zap.Duration("elapsed", time.Since(ctrlStart)))
 	}
 	passStart("capability_edges")
 	capStart := time.Now()
-	capRe, capEp, capFa := synthesizeCapabilityEdgesScoped(mi.graph, scanPrefixes)
+	capRe, capEp, capFa := synthesizeCapabilityEdgesScoped(g, scanPrefixes)
 	mi.logger.Info("global pass: capability edges",
 		zap.Int("reads_env", capRe),
 		zap.Int("executes_process", capEp),
@@ -3313,7 +3330,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 		// incremental edge sets diverge for any repo whose configured
 		// threshold differs from the workspace maximum.
 		detectStart := time.Now()
-		cs, cloneBaseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, mi.graph, idx.repoPrefix, idx.cloneThreshold(), nil)
+		cs, cloneBaseline := detectClonesAndEmitEdgesWithBaselineCtx(ctx, g, idx.repoPrefix, idx.cloneThreshold(), nil)
 		cloneDetectElapsed += time.Since(detectStart)
 		if cs.Items > 0 {
 			mi.logger.Info("clone edges emitted (global)",
@@ -3332,7 +3349,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 		// baselines take the existing bounded Rebuild fallback.
 		rebuildStart := time.Now()
 		if idx.cloneIndex != nil {
-			idx.cloneIndex.AdoptBaselineOrRebuild(mi.graph, idx.repoPrefix, cloneBaseline)
+			idx.cloneIndex.AdoptBaselineOrRebuild(g, idx.repoPrefix, cloneBaseline)
 			clonesRebuilt++
 		}
 		cloneRebuildElapsed += time.Since(rebuildStart)
@@ -3361,7 +3378,7 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	// the raw whole store while synthesizer execution keeps the scoped view.
 	fwStart := time.Now()
 	fwRep := resolver.RunFrameworkSynthesizersScopedWithCensusAndSelection(
-		mi.graph,
+		g,
 		changedPrefixes,
 		censusEligible,
 		mi.frameworkSynthesizerSelection(changedPrefixes),
@@ -3385,9 +3402,9 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	extEnabled := mi.externalCallSynthesisEnabled()
 	extCalls := 0
 	if fullCoverage {
-		extCalls = resolver.SynthesizeExternalCalls(mi.graph, extEnabled)
+		extCalls = resolver.SynthesizeExternalCalls(g, extEnabled)
 	} else {
-		extCalls = resolver.SynthesizeExternalCallsForRepos(mi.graph, extEnabled, scanPrefixes)
+		extCalls = resolver.SynthesizeExternalCallsForRepos(g, extEnabled, scanPrefixes)
 	}
 	mi.logger.Info("global pass: external-call synthesis",
 		zap.Int("edges", extCalls),
@@ -3402,9 +3419,9 @@ func (mi *MultiIndexer) runGlobalGraphPassesTopologyHeld(
 	crossRepoEdges := 0
 	skipped := false
 	if fullCoverage {
-		crossRepoEdges, skipped = resolver.DetectCrossRepoEdgesWithSkip(mi.graph)
+		crossRepoEdges, skipped = resolver.DetectCrossRepoEdgesWithSkip(g)
 	} else {
-		crossRepoEdges = resolver.DetectCrossRepoEdgesForRepos(mi.graph, scanRepoPrefixes)
+		crossRepoEdges = resolver.DetectCrossRepoEdgesForRepos(g, scanRepoPrefixes)
 	}
 	fields := []zap.Field{zap.Int("edges", crossRepoEdges)}
 	if skipped {
@@ -3889,6 +3906,10 @@ func (mi *MultiIndexer) IncrementalReindexRepo(repoPrefix string, paths []string
 // IncrementalReindexRepoObserved retains the ordinary reconciliation behavior.
 // Observation belongs to the executed coordinator drain, not the reader RPC.
 func (mi *MultiIndexer) IncrementalReindexRepoObserved(repoPrefix string, paths []string, observer *ReadRepairObserver) (*IndexResult, error) {
+	return mi.reconcileRepo(repoPrefix, paths, observer, nil)
+}
+
+func (mi *MultiIndexer) reconcileRepo(repoPrefix string, paths []string, observer *ReadRepairObserver, stop context.Context) (*IndexResult, error) {
 	var request *repositoryReadRepairRequest
 	if observer != nil && observer.Complete != nil {
 		request = &repositoryReadRepairRequest{
@@ -3915,7 +3936,7 @@ func (mi *MultiIndexer) IncrementalReindexRepoObserved(repoPrefix string, paths 
 		if !current {
 			continue
 		}
-		result, err := coordinator.reconcileObserved(context.Background(), canonical, request)
+		result, err := coordinator.reconcileWaiter(context.Background(), canonical, request, stop)
 		if err == errRepositoryMutationCoordinatorClosed {
 			continue
 		}
@@ -4948,6 +4969,18 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 			}
 			result.RearmedDeferredPasses = owed
 		case len(marker.rearm) > 0 && !result.FullRetrack:
+			if marker.row.HasPass(graph.DeferredPassModules) {
+				// The reconciled graph already holds the imports. Only the
+				// manifests need reading, with no workspace pass to re-arm.
+				if err := idx.extractExternalModules(); err != nil {
+					// Keep the marker for the next start without blocking registration.
+					mi.logger.Warn("indexer: restoring module links failed",
+						zap.String("repo", prefix), zap.Error(err))
+				} else {
+					idx.clearDeferredPass(graph.DeferredPassModules)
+				}
+				marker.rearm = withoutPass(marker.rearm, graph.DeferredPassModules)
+			}
 			// Deferred passes owed without a re-parse: the batch caller
 			// counts the repository as changed so its passes run again.
 			result.RearmedDeferredPasses = append([]string(nil), marker.rearm...)

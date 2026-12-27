@@ -166,7 +166,7 @@ func compactionBootEnv(t *testing.T) {
 	cfgFile, daemonBackendPath = configPath, filepath.Join(root, "store.sqlite")
 }
 
-func TestDaemonMigrationDefersCompactionForOneBoot(t *testing.T) {
+func TestDaemonMigrationDefersFullVacuumForOneBoot(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		version int

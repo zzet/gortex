@@ -47,6 +47,7 @@ const GlobalPassesPhaseWorkspace = "workspace"
 const (
 	DeferredPassResolve   = "resolve"
 	DeferredPassContracts = "contracts"
+	DeferredPassModules   = "modules"
 	DeferredPassEnrich    = "enrich"
 )
 

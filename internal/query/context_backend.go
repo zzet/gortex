@@ -33,6 +33,23 @@ func requestTextSearchErr(ctx context.Context, backend search.Backend, query str
 	return results, nil
 }
 
+// requestRawTextSearchErr unwraps a hybrid to its text backend and reports
+// whether a symbol searcher answered directly. An opaque or nested hybrid
+// backend may still return fused scores.
+func requestRawTextSearchErr(ctx context.Context, backend search.Backend, query string, limit int) ([]search.SearchResult, bool, error) {
+	if swap, ok := backend.(*search.Swappable); ok {
+		inner, release := swap.AcquireBackend()
+		defer release()
+		backend = inner
+	}
+	if hybrid, ok := backend.(*search.HybridBackend); ok {
+		backend = hybrid.TextBackend()
+	}
+	_, storeText := backend.(*search.SymbolSearcherBackend)
+	results, err := requestTextSearchErr(ctx, backend, query, limit)
+	return results, storeText, err
+}
+
 type requestBundleAnswer struct {
 	bundles       []search.SymbolBundle
 	supported     bool

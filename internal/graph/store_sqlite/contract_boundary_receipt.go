@@ -19,6 +19,13 @@ const contractBoundaryReceiptColumns = `repo_prefix,checkout_id,file_path,versio
 const contractBoundaryPayloadLimit = 8 << 20
 const contractBoundaryKeyLimit = 4096
 
+// contractBoundaryStagedKeyLimit bounds the keys of one file while a receipt is
+// staged. The keys of the accepted receipt stay until the next one is accepted,
+// and so do those of saves that were overtaken before that. One new line can
+// change half of the keys of a file, because names inside an object have their
+// line in the ID.
+const contractBoundaryStagedKeyLimit = 4 * contractBoundaryKeyLimit
+
 func normalizeContractBoundaryReceipt(row graph.ContractBoundaryReceipt) (graph.ContractBoundaryReceipt, error) {
 	if row.FilePath == "" || row.Version == "" || row.Fingerprint == "" || row.SourceFingerprint == "" {
 		return row, fmt.Errorf("%w: incomplete contract boundary receipt", ErrCatalogInvalidValue)
@@ -425,10 +432,9 @@ func (s *Store) setContractBoundaryReceiptsTx(ctx context.Context, tx *sql.Tx, r
 		if err := tx.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(length(lookup_key)+length(repo_prefix)+length(checkout_id)+length(file_path)),0),coalesce(sum(CASE WHEN key_kind='lookup' AND lookup_key=? THEN 1 ELSE 0 END),0) FROM generation_contract_boundary_keys WHERE view_gen=? AND repo_prefix=? AND checkout_id=? AND file_path=?`, graph.ContractBoundaryUnknownMembershipKey, s.viewGen, row.RepoPrefix, row.CheckoutID, row.FilePath).Scan(&keyCount, &keyBytes, &unknownMetadata); err != nil {
 			return err
 		}
-		// Keep all prior memberships while a normal 4096-key row crosses an
-		// opaque source witness. One reserved lookup metadata row can make the
-		// physical pending union 4097; ordinary keys and byte caps do not grow.
-		if unknownMetadata > 1 || keyCount-unknownMetadata > contractBoundaryKeyLimit || keyCount > contractBoundaryKeyLimit+1 || keyBytes > 4*contractBoundaryPayloadLimit {
+		// The one reserved lookup metadata row of an opaque source witness takes no
+		// place of an ordinary key.
+		if unknownMetadata > 1 || keyCount-unknownMetadata > contractBoundaryStagedKeyLimit || keyBytes > 4*contractBoundaryPayloadLimit {
 			return ErrContractBoundaryReceiptLimit
 		}
 	}
