@@ -131,11 +131,10 @@ func (e *RustExtractor) Extensions() []string { return []string{".rs"} }
 
 type rustDeferredCall struct {
 	name          string
-	receiver      string       // selector receiver text (empty for plain/path calls)
-	receiverChain string       // qualified factory followed by method names, from the AST
-	selfField     string       // parsed, whitespace-independent self-rooted field chain
-	receiverNode  *sitter.Node // selector receiver expression, for async-chain descriptors
-	path          string       // full scoped_identifier text for path calls (e.g. "Foo::new", "crate::util::helper"); "" otherwise
+	receiver      string // selector receiver text (empty for plain/path calls)
+	receiverChain string // qualified factory followed by method names, from the AST
+	selfField     string // parsed, whitespace-independent self-rooted field chain
+	path          string // full scoped_identifier text for path calls (e.g. "Foo::new", "crate::util::helper"); "" otherwise
 	line          int
 	isSelector    bool
 	localBinding  bool // bare call on a lexically bound value
@@ -337,7 +336,6 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				receiver:      m.Captures["callm.receiver"].Text,
 				receiverChain: rustScopedCallChain(m.Captures["callm.receiver"].Node, src),
 				selfField:     rustSelfFieldReceiver(m.Captures["callm.receiver"].Node, src),
-				receiverNode:  m.Captures["callm.receiver"].Node,
 				line:          expr.StartLine + 1,
 				isSelector:    true,
 				callContext:   expr.Node,
@@ -381,7 +379,6 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				receiver:      m.Captures["callgm.receiver"].Text,
 				receiverChain: rustScopedCallChain(m.Captures["callgm.receiver"].Node, src),
 				selfField:     rustSelfFieldReceiver(m.Captures["callgm.receiver"].Node, src),
-				receiverNode:  m.Captures["callgm.receiver"].Node,
 				line:          expr.StartLine + 1,
 				isSelector:    true,
 				callContext:   expr.Node,
@@ -472,10 +469,11 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// Async-chain let bindings (`let s = Store::connect().await?; s.load()`)
 	// carry a syntactic descriptor the resolver walk proves against the
 	// graph; see rust_async_chain.go.
-	asyncBound := rustAsyncBoundLocals(lets, funcRanges, src, func(callerID, name string) string {
-		t, _ := lookupRustRecvType(paramsByFunc, fallibleLocals, tenv, callerID, name)
-		return t
-	})
+	asyncLets := newRustAsyncLetIndex(lets)
+	asyncLookup := func(callerID string, site *sitter.Node, name string) string {
+		return rustAsyncLexicalVarType(asyncLets, paramsByFunc[callerID], fallibleLocals[callerID], site, name, src)
+	}
+	asyncBound := rustAsyncBoundLocals(lets, funcRanges, src, asyncLookup)
 
 	// Emit a cross-file type-usage edge for every `let x: Type = ...`
 	// binding annotation. Without this a type referenced only in a local
@@ -523,26 +521,31 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			} else if arc := assertedArc[rustAssertArcSite{callerID, c.receiver, c.name, c.line}]; arc != "" && c.viaMacro != "" {
 				edge.To = graph.UnresolvedMarker + "rust_assert_arc/" + arc + "/" + c.name
 				edge.Meta = map[string]any{"via": "rust_assert_arc", "rust_arc_owner": arc, "rust_arc_method": c.name}
-			} else if recvType, ok := fallibleLocals[callerID][c.receiver]; ok {
-				// The proven synchronous fallible-constructor path keeps
-				// its receiver_type stamp; async descriptors only fill
-				// bindings it did not prove (awaited chains, fallible
-				// method hops).
-				edge.Meta = map[string]any{"receiver_type": recvType}
-			} else if desc := asyncBound[callerID][c.receiver]; desc != "" {
-				edge.Meta = map[string]any{"rust_async_recv_expr": desc}
 			} else if recvType, ok := lookupRustRecvType(paramsByFunc, fallibleLocals, tenv, callerID, c.receiver); ok {
 				edge.Meta = map[string]any{"receiver_type": recvType}
 			} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
-				if desc := rustAsyncChainExpr(c.receiverNode, src, func(name string) string {
-					t, _ := lookupRustRecvType(paramsByFunc, fallibleLocals, tenv, callerID, name)
-					return t
-				}); desc != "" {
-					edge.Meta = map[string]any{"rust_async_recv_expr": desc}
-				} else if chainType := resolveChainType(c.receiver, tenv, result); chainType == "" && c.receiverChain != "" {
+				chainType := resolveChainType(c.receiver, tenv, result)
+				if chainType == "" && c.receiverChain != "" {
 					edge.Meta = map[string]any{"rust_recv_expr": c.receiverChain}
 				} else {
 					stampFactoryChainReceiver(edge, c.receiver, chainType)
+				}
+			}
+			// Async-chain proof overrides the ordinary receiver
+			// annotations above for awaited/fallible chains; the
+			// proven synchronous fallible-constructor stamp is kept.
+			if _, isFallible := fallibleLocals[callerID][c.receiver]; !isFallible && c.selfField == "" && edge.Meta["via"] != "rust_assert_arc" {
+				if desc := rustAsyncReceiverDescriptor(c, callerID, asyncBound, src, func(site *sitter.Node, name string) string {
+					return asyncLookup(callerID, site, name)
+				}); desc != "" {
+					if edge.Meta == nil {
+						edge.Meta = map[string]any{}
+					}
+					edge.Meta["rust_async_recv_expr"] = desc
+					delete(edge.Meta, "receiver_type")
+					delete(edge.Meta, "receiver_expr")
+					delete(edge.Meta, "rust_recv_expr")
+					delete(edge.Meta, "rust_chain_root")
 				}
 			}
 			// Record a self/Self receiver so the Rust scope resolver can

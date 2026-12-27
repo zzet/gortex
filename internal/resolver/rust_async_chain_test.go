@@ -92,7 +92,7 @@ async fn sync_bound(s: Store) -> usize { let b = s.lookup().unwrap(); b.load() }
 async fn sync_fallible_then_async(s: Store) -> usize { s.lookup().unwrap().start_async().await.load() }
 async fn sync_factory_async() -> Result<usize, ()> { Ok(Store::new_store().start_async().await?.load()) }
 async fn trait_impl_case(s: Store) -> usize { s.spawn().await.load() }
-fn negative_pure_sync() -> usize { Store::new_store().prepare().load() }
+fn negative_pure_sync() -> usize { Store::new_store().session().load() }
 async fn negative_wrong_order() -> usize { Store::connect().unwrap().await.load() }
 async fn negative_missing_unwrap() -> usize { Store::connect().await.load() }
 async fn negative_try_on_bare() -> Result<usize, ()> { Ok(Store::create().await?.load()) }
@@ -386,4 +386,35 @@ mod b {
 	require.Len(t, matches, 1, "exactly one describe binds")
 	_, module := rustFactoryModule(matches[0])
 	require.Equal(t, "a", module, "describe binds in the declaring inline module")
+}
+
+// TestRustAsyncChainLexicalVarBase: a plain variable base is typed by
+// the lexically nearest preceding let, not a file-wide name guess. An
+// explicitly typed let binds; an inner shadow with no proven type
+// stops the lookup instead of falling back to the outer binding.
+func TestRustAsyncChainLexicalVarBase(t *testing.T) {
+	const file = "src/lib.rs"
+	g := rustAsyncResolvedGraph(t, map[string]string{file: `
+pub struct Store;
+pub struct Maker;
+pub struct Other;
+impl Other { pub fn load(&self) -> usize { 9 } }
+impl Store { pub fn load(&self) -> usize { 42 } }
+impl Maker {
+    pub async fn make(&self) -> Result<Store, ()> { Ok(Store) }
+}
+async fn explicit_let() -> Result<usize, ()> {
+    let maker: Maker = Maker;
+    Ok(maker.make().await?.load())
+}
+async fn shadowed_let() -> Result<usize, ()> {
+    let maker: Maker = Maker;
+    let maker = 42;
+    Ok(maker.make().await?.load())
+}
+`})
+	requireEdge(t, g, file+"::explicit_let", file+"::Store.load", graph.EdgeCalls,
+		"an explicitly typed let bases the chain lexically")
+	require.False(t, rustAsyncHasCall(g, file+"::shadowed_let", file+"::Store.load"),
+		"an unproven inner shadow must not fall back to the outer let")
 }

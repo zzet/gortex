@@ -65,11 +65,13 @@ func rustAsyncIdent(s string) bool {
 }
 
 // rustAsyncChainExpr builds the descriptor for a receiver (or let RHS)
-// expression. lookupVar resolves a plain variable receiver name to its
-// proven type name, or "" when unknown; it is supplied by the caller so
-// parameter, fallible-local and let-environment precedence stays with
-// the extractor.
-func rustAsyncChainExpr(expr *sitter.Node, src []byte, lookupVar func(name string) string) string {
+// expression. lookupVar resolves a plain variable receiver name at a
+// specific site to its proven type, or "" when unknown; it is supplied
+// by the caller (see rustAsyncLexicalVarType) so precedence stays
+// lexical instead of falling back to a file-wide name map.
+type rustAsyncVarLookup func(site *sitter.Node, name string) string
+
+func rustAsyncChainExpr(expr *sitter.Node, src []byte, lookupVar rustAsyncVarLookup) string {
 	if expr == nil {
 		return ""
 	}
@@ -159,7 +161,7 @@ func rustAsyncChainExpr(expr *sitter.Node, src []byte, lookupVar func(name strin
 				}
 				// A bare call on a bound value is a callable
 				// variable, not evidence of a free function.
-				if lookupVar != nil && lookupVar(name) != "" {
+				if lookupVar != nil && lookupVar(fn, name) != "" {
 					return ""
 				}
 				if rustCallHasLocalBinding(node, name, src) {
@@ -271,7 +273,7 @@ func rustAsyncStripGenerics(t string) string {
 	return t
 }
 
-func rustAsyncTypedBase(node, expr *sitter.Node, src []byte, lookupVar func(name string) string) (owner, kind string, ok bool) {
+func rustAsyncTypedBase(node, expr *sitter.Node, src []byte, lookupVar rustAsyncVarLookup) (owner, kind string, ok bool) {
 	text := strings.TrimSpace(node.Content(src))
 	if node.Type() == "self" || text == "self" {
 		owner = rustAsyncSelfOwner(expr, src, true)
@@ -283,7 +285,7 @@ func rustAsyncTypedBase(node, expr *sitter.Node, src []byte, lookupVar func(name
 	if node.Type() != "identifier" || !rustAsyncIdent(text) || lookupVar == nil {
 		return "", "", false
 	}
-	t := lookupVar(text)
+	t := lookupVar(node, text)
 	if t == "" {
 		return "", "", false
 	}
@@ -304,7 +306,7 @@ func rustAsyncTypedBase(node, expr *sitter.Node, src []byte, lookupVar func(name
 // name in the function discards the hint, and two different descriptors
 // for one name are ambiguous. Explicitly typed bindings are left to the
 // type environment.
-func rustAsyncBoundLocals(lets []rustDeferredLet, ranges []funcRange, src []byte, lookupVar func(callerID, name string) string) map[string]map[string]string {
+func rustAsyncBoundLocals(lets []rustDeferredLet, ranges []funcRange, src []byte, lookupVar func(callerID string, site *sitter.Node, name string) string) map[string]map[string]string {
 	var out map[string]map[string]string
 	ambiguous := make(map[string]bool)
 	for _, binding := range lets {
@@ -322,8 +324,8 @@ func rustAsyncBoundLocals(lets []rustDeferredLet, ranges []funcRange, src []byte
 		// Descriptor first: the shadow check walks the whole enclosing
 		// function, so it runs only for bindings that actually are
 		// async/fallible chains.
-		desc := rustAsyncChainExpr(binding.value, src, func(name string) string {
-			return lookupVar(caller, name)
+		desc := rustAsyncChainExpr(binding.value, src, func(site *sitter.Node, name string) string {
+			return lookupVar(caller, site, name)
 		})
 		if desc == "" || rustFallibleBindingMayBeShadowed(binding.value, binding.name, src) {
 			continue
@@ -570,4 +572,162 @@ func rustExpandUseText(text string) []string {
 		}
 	}
 	return out
+}
+
+// rustAsyncLexicalVarType resolves a variable receiver name at site
+// (the identifier occurrence) lexically: the nearest preceding let
+// binding in an enclosing block wins, pattern bindings (match, for,
+// if-let, closure parameters) shadow instead of falling through, and
+// the enclosing function's typed parameters are the outermost source.
+// An untyped or otherwise unproven nearest binding yields "" rather
+// than guessing from an outer scope or a file-wide name environment.
+// fallible holds the caller's proven synchronous fallible-constructor
+// types.
+type rustAsyncLetKey struct {
+	block uint32
+	name  string
+}
+
+// rustAsyncLetIndex groups let bindings by their enclosing block so a
+// lexical lookup touches only the block's bindings for the name, not
+// every let in the file. Nil-initializer lets cannot be anchored to a
+// block by value and are kept apart for a line-containment check.
+type rustAsyncLetIndex struct {
+	byBlock  map[rustAsyncLetKey][]*rustDeferredLet
+	deferred []*rustDeferredLet
+}
+
+func newRustAsyncLetIndex(lets []rustDeferredLet) rustAsyncLetIndex {
+	idx := rustAsyncLetIndex{byBlock: make(map[rustAsyncLetKey][]*rustDeferredLet)}
+	for i := range lets {
+		l := &lets[i]
+		if l.value == nil {
+			idx.deferred = append(idx.deferred, l)
+			continue
+		}
+		for p := l.value.Parent(); p != nil; p = p.Parent() {
+			if p.Type() == "block" {
+				key := rustAsyncLetKey{block: p.StartByte(), name: l.name}
+				idx.byBlock[key] = append(idx.byBlock[key], l)
+				break
+			}
+		}
+	}
+	return idx
+}
+
+func rustAsyncLexicalVarType(idx rustAsyncLetIndex, params, fallible map[string]string, site *sitter.Node, name string, src []byte) string {
+	if site == nil {
+		return ""
+	}
+	for n := site; n != nil; n = n.Parent() {
+		switch n.Type() {
+		case "block":
+			var best *rustDeferredLet
+			for _, l := range idx.byBlock[rustAsyncLetKey{block: n.StartByte(), name: name}] {
+				if rustAsyncLetVisibleAt(l, site) {
+					best = l // source order; the last visible wins
+				}
+			}
+			if best == nil {
+				for _, l := range idx.deferred {
+					if l.name == name && rustAsyncLetLineIn(l, n, site) {
+						best = l
+					}
+				}
+			}
+			if best != nil {
+				if best.typeRaw != "" {
+					return best.explicit
+				}
+				if t := fallible[name]; t != "" {
+					return t
+				}
+				if best.value != nil {
+					return inferTypeFromRustExpr(best.value, src)
+				}
+				return ""
+			}
+		case "closure_expression":
+			if p := n.ChildByFieldName("parameters"); p != nil && containsRustIdentifier(p.Content(src), name) {
+				return rustAsyncClosureParamType(p, name, src)
+			}
+		case "for_expression", "match_arm":
+			if p := n.ChildByFieldName("pattern"); p != nil && rustPatternBinds(p, name, src) {
+				return ""
+			}
+		case "if_expression", "while_expression":
+			if cond := n.ChildByFieldName("condition"); cond != nil && cond.Type() == "let_condition" {
+				if p := cond.ChildByFieldName("pattern"); p != nil && rustPatternBinds(p, name, src) {
+					return ""
+				}
+			}
+		case "function_item", "function_signature_item":
+			return params[name]
+		}
+	}
+	return ""
+}
+
+// rustAsyncLetVisibleAt reports whether an indexed let is declared
+// before site. A let whose own RHS contains site refers outward, so
+// it does not count for occurrences inside its initializer.
+func rustAsyncLetVisibleAt(l *rustDeferredLet, site *sitter.Node) bool {
+	if site.StartByte() >= l.value.StartByte() && site.EndByte() <= l.value.EndByte() {
+		return false
+	}
+	return l.value.StartByte() < site.StartByte()
+}
+
+// rustAsyncLetLineIn checks a no-initializer let by line containment
+// in block before site (only typed lets reach here without a value).
+func rustAsyncLetLineIn(l *rustDeferredLet, block, site *sitter.Node) bool {
+	line := site.StartPoint().Row + 1
+	return l.line >= int(block.StartPoint().Row)+1 && l.line <= int(block.EndPoint().Row)+1 && l.line <= line
+}
+
+func rustAsyncClosureParamType(params *sitter.Node, name string, src []byte) string {
+	for _, child := range params.NamedChildren() {
+		if child == nil || child.Type() != "parameter" {
+			continue
+		}
+		if pat := child.ChildByFieldName("pattern"); pat != nil && pat.Content(src) == name {
+			if ty := child.ChildByFieldName("type"); ty != nil {
+				return normalizeRustTypeName(ty.Content(src))
+			}
+		}
+	}
+	return ""
+}
+
+// rustAsyncReceiverDescriptor returns the async-chain descriptor for a
+// deferred selector call: the bound-let descriptor for a plain
+// receiver name, or the direct-chain descriptor derived from the
+// call's context node. It returns "" when neither proves a chain.
+func rustAsyncReceiverDescriptor(c rustDeferredCall, callerID string, asyncBound map[string]map[string]string, src []byte, lookupVar rustAsyncVarLookup) string {
+	if desc := asyncBound[callerID][c.receiver]; desc != "" {
+		return desc
+	}
+	if !strings.Contains(c.receiver, ".") && !strings.Contains(c.receiver, "(") {
+		return ""
+	}
+	return rustAsyncChainExpr(rustAsyncCallReceiver(c.callContext), src, lookupVar)
+}
+
+// rustAsyncCallReceiver extracts the receiver expression from a
+// selector call node (its field-expression value), unwrapping a
+// generic-function callee. It returns nil for non-call contexts
+// (macro-recovered sites carry no parsed call node).
+func rustAsyncCallReceiver(call *sitter.Node) *sitter.Node {
+	if call == nil || call.Type() != "call_expression" {
+		return nil
+	}
+	fn := call.ChildByFieldName("function")
+	if fn != nil && fn.Type() == "generic_function" {
+		fn = fn.ChildByFieldName("function")
+	}
+	if fn == nil || fn.Type() != "field_expression" {
+		return nil
+	}
+	return fn.ChildByFieldName("value")
 }

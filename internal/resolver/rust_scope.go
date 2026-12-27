@@ -139,12 +139,15 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 			continue
 		}
 		var targetID string
-		if expr, ok := rustAsyncReceiverExpr(e); ok {
-			targetID = idx.resolveRustAsyncChain(g, e, caller, expr)
-		} else if expr, ok := rustStaticReceiverChain(e); ok {
+		if expr, ok := rustStaticReceiverChain(e); ok {
 			targetID = idx.resolveStaticReceiverChain(g, e, caller, expr)
 		} else if targetID = idx.borrowedFieldTraitMethod(g, e, caller); targetID != "" {
 			idx.set(graph.OriginASTResolved, 0.88, "borrowed_trait_field")
+		} else if expr, ok := rustAsyncReceiverExpr(e); ok {
+			// The extractor deletes ordinary chain annotations when an
+			// async descriptor is stamped, so this runs before the
+			// generic resolve below with no unproved fallback.
+			targetID = idx.resolveRustAsyncChain(g, e, caller, expr)
 		} else {
 			targetID = idx.resolve(e, caller)
 		}
@@ -250,6 +253,9 @@ func rustScopeEdgeCandidate(e *graph.Edge) bool {
 	if e.Meta == nil {
 		return false
 	}
+	if _, ok := rustAsyncReceiverExpr(e); ok {
+		return true
+	}
 	if p, _ := e.Meta["rust_path"].(string); strings.Contains(p, "::") {
 		return true
 	}
@@ -260,9 +266,6 @@ func rustScopeEdgeCandidate(e *graph.Edge) bool {
 		return true
 	}
 	if ex, _ := e.Meta["rust_recv_expr"].(string); strings.HasPrefix(ex, "self.") {
-		return true
-	}
-	if _, ok := rustAsyncReceiverExpr(e); ok {
 		return true
 	}
 	_, ok := rustStaticReceiverChain(e)

@@ -157,7 +157,8 @@ import (
 // or a deletion of one part leaves the links of the others.
 // Python calls through a relative import bind to the imported module even
 // when a sibling defines a function with the same name.
-const ResolutionSemanticsVersion = 39
+// Rust links retain their qualified owner and import scope.
+const ResolutionSemanticsVersion = 40
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

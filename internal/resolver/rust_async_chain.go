@@ -132,18 +132,26 @@ func rustAsyncIsAsync(n *graph.Node) bool {
 	return n != nil && n.Meta != nil && n.Meta["is_async"] == true
 }
 
-// rustAsyncOwnerMethod finds the unique inherent method name on owner,
-// refusing an ambiguous or aliased-but-unproven owner.
-func (idx *rustScopeIndex) rustAsyncOwnerMethod(g graph.Reader, caller *graph.Node, owner, name string) *graph.Node {
-	id, _, valid := idx.ownerMethod(caller, owner, name)
-	if !valid || id == "" {
-		return nil
+// A named import changes the module in which the first method must
+// live. A missing import is not proof of a repository-wide namesake.
+func (idx *rustScopeIndex) rustAsyncOwnerMethod(caller *graph.Node, owner, name string) *graph.Node {
+	if !strings.Contains(owner, "::") && idx.typeAliases != nil {
+		path, _, ok := idx.typeAliases.resolve(caller, owner)
+		if !ok {
+			return nil
+		}
+		owner = path
 	}
-	node := g.GetNode(id)
-	if !rustAsyncInherentMethod(node) {
-		return nil
+	crate, module := rustFactoryModule(caller)
+	if strings.Contains(owner, "::") {
+		var ok bool
+		crate, module, ok = rustAsyncPathModule(caller, owner)
+		if !ok || rustNamedTypeInBinary(crate, caller.FilePath) {
+			return nil
+		}
+		owner = rustUseBindingName(owner)
 	}
-	return node
+	return idx.rustAsyncAnchoredMethod(caller, rustAsyncTypeRef{path: owner, moduleCrate: crate, modulePath: module}, name)
 }
 
 // rustAsyncTypeRef is a type produced by one hop: its stamped path
@@ -207,7 +215,7 @@ func (idx *rustScopeIndex) rustAsyncAnchoredMethod(caller *graph.Node, typ rustA
 			continue
 		}
 		crate, module := rustFactoryModule(cand)
-		if crate != typ.moduleCrate || module != typ.modulePath {
+		if crate != typ.moduleCrate || module != typ.modulePath || cand.FilePath != caller.FilePath && rustNamedTypeInBinary(crate, cand.FilePath) {
 			continue
 		}
 		if accepted != nil && accepted.ID != cand.ID {
@@ -223,22 +231,11 @@ func (idx *rustScopeIndex) rustAsyncAnchoredMethod(caller *graph.Node, typ rustA
 // anchored at its declaring node; any other qualified head (relative
 // or foreign paths) fails closed instead of falling back to the last
 // segment.
-func (idx *rustScopeIndex) rustAsyncNextMethod(g graph.Reader, caller *graph.Node, typ rustAsyncTypeRef, name string) *graph.Node {
+func (idx *rustScopeIndex) rustAsyncNextMethod(caller *graph.Node, typ rustAsyncTypeRef, name string) *graph.Node {
 	if typ.selfRef || !strings.Contains(typ.path, "::") {
 		return idx.rustAsyncAnchoredMethod(caller, typ, name)
 	}
-	head, _, _ := strings.Cut(typ.path, "::")
-	switch head {
-	case "crate", "self":
-		node := idx.qualifiedFactoryMethod(typ.anchor, typ.path, name)
-		if !rustAsyncInherentMethod(node) {
-			return nil
-		}
-		return node
-	case "super":
-		return idx.rustAsyncSuperMethod(typ.anchor, typ.path, name)
-	}
-	return nil // relative or foreign qualified heads stay unproven
+	return idx.rustAsyncOwnerMethod(typ.anchor, typ.path, name)
 }
 
 // rustAsyncPathModule resolves a module-relative path naming a free
@@ -327,48 +324,6 @@ func (idx *rustScopeIndex) rustAsyncFreeBase(g graph.Reader, caller *graph.Node,
 	return cand
 }
 
-// rustAsyncSuperMethod finds name on the owner named by a super:: path
-// produced in anchor's module, proving the candidate lives in exactly
-// that parent-relative module.
-func (idx *rustScopeIndex) rustAsyncSuperMethod(anchor *graph.Node, path, name string) *graph.Node {
-	if anchor == nil {
-		return nil
-	}
-	segments := strings.Split(path, "::")
-	if len(segments) < 2 {
-		return nil
-	}
-	owner := segments[len(segments)-1]
-	crate, module := rustFactoryModule(anchor)
-	parent := module
-	if i := strings.LastIndex(module, "::"); i >= 0 {
-		parent = module[:i]
-	} else {
-		parent = ""
-	}
-	parts := make([]string, 0, len(segments))
-	if parent != "" {
-		parts = append(parts, parent)
-	}
-	parts = append(parts, segments[1:len(segments)-1]...)
-	desired := strings.Join(parts, "::")
-	var match *graph.Node
-	for _, n := range idx.methodsByOwner[rustOwnerKey{repo: anchor.RepoPrefix, owner: owner}] {
-		if n.Name != name || !rustAsyncInherentMethod(n) || rustBinTargetFile(n.FilePath) {
-			continue
-		}
-		targetCrate, targetModule := rustFactoryModule(n)
-		if targetCrate != crate || targetModule != desired {
-			continue
-		}
-		if match != nil && match.ID != n.ID {
-			return nil
-		}
-		match = n
-	}
-	return match
-}
-
 func (idx *rustScopeIndex) resolveRustAsyncChain(g graph.Reader, e *graph.Edge, caller *graph.Node, expr string) string {
 	desc, ok := parseRustAsyncChainDesc(expr)
 	if !ok {
@@ -382,35 +337,10 @@ func (idx *rustScopeIndex) resolveRustAsyncChain(g graph.Reader, e *graph.Edge, 
 
 	var base *graph.Node
 	switch desc.kind {
-	case "scoped":
-		if strings.Contains(desc.owner, "::") {
-			head, _, _ := strings.Cut(desc.owner, "::")
-			if head == "super" {
-				base = idx.rustAsyncSuperMethod(caller, desc.owner, desc.baseMethod)
-			} else if head == "crate" || head == "self" {
-				base = idx.qualifiedFactoryMethod(caller, desc.owner, desc.baseMethod)
-				if !rustAsyncInherentMethod(base) {
-					return ""
-				}
-			} else {
-				return "" // foreign-crate qualifiers stay unproven
-			}
-		} else {
-			base = idx.rustAsyncOwnerMethod(g, caller, desc.owner, desc.baseMethod)
-			if base == nil {
-				return ""
-			}
-			if idx.rustAsyncGlobOpaque(caller) && base.FilePath != caller.FilePath {
-				return "" // a glob import does not prove this owner
-			}
-		}
-	case "self", "var":
-		base = idx.rustAsyncOwnerMethod(g, caller, desc.owner, desc.baseMethod)
-		if base == nil {
-			return ""
-		}
-		if desc.kind == "var" && idx.rustAsyncGlobOpaque(caller) && base.FilePath != caller.FilePath {
-			return ""
+	case "scoped", "self", "var":
+		base = idx.rustAsyncOwnerMethod(caller, desc.owner, desc.baseMethod)
+		if base != nil && desc.kind != "self" && !strings.Contains(desc.owner, "::") && idx.rustAsyncGlobOpaque(caller) && base.FilePath != caller.FilePath {
+			return "" // a glob alone does not establish a cross-file owner
 		}
 	case "free":
 		base = idx.rustAsyncFreeBase(g, caller, desc.baseMethod)
@@ -427,7 +357,7 @@ func (idx *rustScopeIndex) resolveRustAsyncChain(g graph.Reader, e *graph.Edge, 
 	}
 	for _, hop := range desc.hops {
 		awaitHop, transHop, _ := parseRustAsyncFlags(hop.flags)
-		method := idx.rustAsyncNextMethod(g, caller, current, hop.name)
+		method := idx.rustAsyncNextMethod(caller, current, hop.name)
 		if method == nil {
 			return ""
 		}
@@ -440,7 +370,7 @@ func (idx *rustScopeIndex) resolveRustAsyncChain(g graph.Reader, e *graph.Edge, 
 		}
 		current = next
 	}
-	target := idx.rustAsyncNextMethod(g, caller, current, terminal)
+	target := idx.rustAsyncNextMethod(caller, current, terminal)
 	if target == nil {
 		return ""
 	}
