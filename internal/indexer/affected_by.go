@@ -514,6 +514,9 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 	if _, ok := n.Meta["cpp_variadic"]; ok {
 		b.WriteString("|cppv")
 	}
+	if _, ok := n.Meta["cpp_template"]; ok {
+		b.WriteString("|cpptmpl")
+	}
 	// A qualified C++ call finds a symbol by its namespace, which its ID
 	// doesn't have.
 	if n.Language == "cpp" {

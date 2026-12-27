@@ -8,8 +8,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
 )
 
 const (
@@ -123,7 +127,6 @@ func TestCppQualifiedCallEndsInWhatStandsInFront(t *testing.T) {
 				"test/main.cc":         "#include <fmt/format.h>\n\nint run() { return fmt::format(\"{}\"); }\n",
 			},
 			want: "include/fmt/format.h::format",
-			open: true,
 		},
 		{
 			name: "namespace opened by a macro, in a source file in another folder",
@@ -133,7 +136,6 @@ func TestCppQualifiedCallEndsInWhatStandsInFront(t *testing.T) {
 				"test/main.cc":     "#include \"../include/fmt/os.h\"\n\nint run() { return fmt::pagesize(); }\n",
 			},
 			want: "src/os.cc::pagesize",
-			open: true,
 		},
 		{
 			name: "function in an unrelated folder",
@@ -353,6 +355,49 @@ func TestCppQualifiedCallEndsInWhatStandsInFront(t *testing.T) {
 			open: true,
 		},
 		{
+			name: "member of a specialization in the file of the call",
+			files: map[string]string{
+				"scan.h":  "namespace fmt {\ntemplate <typename T> struct scanner;\ntemplate <typename T> int scan(const char* input, const char* format) { return 1; }\n}\n",
+				"main.cc": "#include \"scan.h\"\n\nnamespace fmt {\ntemplate <> struct scanner<num> {\n  template <typename C> int scan(num& n, C& context) const { return 2; }\n};\n}\n\nint run() { return fmt::scan<num>(\"1\", \"{}\"); }\n",
+			},
+			want: "scan.h::scan",
+		},
+		{
+			name: "overload with a default argument in its declaration",
+			files: map[string]string{
+				"base.h":  "namespace detail {\nvoid write_to(buffer& out, int value, locale where = {});\n}\n",
+				"wide.h":  "namespace detail {\ntemplate <typename C> void write_to(wide<C>& out, int value, locale where = {}) {}\n}\n",
+				"main.cc": "#include \"base.h\"\n#include \"wide.h\"\n\nvoid run(buffer& out) { detail::write_to(out, 1); }\n\nnamespace detail {\nvoid write_to(buffer& out, int value, locale where) {}\n}\n",
+			},
+			want: "main.cc::write_to",
+			open: true,
+		},
+		{
+			name: "wrapper with the name of the function it calls",
+			files: map[string]string{
+				"include/fmt/core.h": "BEGIN_NAMESPACE\nnamespace detail {\nint run(int value) { return value; }\n}\nEND_NAMESPACE\n",
+				"test/main.cc":       "#include \"fmt/core.h\"\n\nint run(int value) { return fmt::detail::run(value); }\n",
+			},
+			want: "include/fmt/core.h::run",
+		},
+		{
+			name: "wrapper of a function outside the project",
+			files: map[string]string{
+				"main.cc": "#include \"fmt/core.h\"\n\nint print(int value) { return fmt::print(value); }\nint run() { return fmt::print(1); }\n",
+			},
+			want: "main.cc::print",
+			open: true,
+		},
+		{
+			name: "specialization in the file of the call and one defined outside its class",
+			files: map[string]string{
+				"time.h":  "template <typename T> struct formatter<tm, T> {\n  template <typename C> int format(C) { return 1; }\n  template <typename C> int run(C) { return formatter<tm, T>::format(1); }\n};\n",
+				"test.cc": "#include \"time.h\"\n\ntemplate <> int fmt::formatter<point>::format(int) { return 2; }\n",
+			},
+			want: "time.h::format",
+			open: true,
+		},
+		{
 			name: "function in another namespace read off the braces",
 			files: map[string]string{
 				"digits.h": "namespace detail {\nint first() {\n#ifdef SMALL\n  }\n#else\n  return 1; }\n#endif\nint count(int) { return 1; }\n}\n",
@@ -486,4 +531,24 @@ func TestCppQualifiedCallFollowsANamespaceReadOffTheBraces(t *testing.T) {
 		assert.Equal(t, save.want, target(fresh), "fresh index")
 		assert.Equal(t, save.want, target(g), "after the save")
 	}
+}
+
+func TestCppQualifiedCallInARepositoryNamedLikeTheNamespace(t *testing.T) {
+	dir := t.TempDir()
+	writeCppFiles(t, dir, map[string]string{
+		"include/fmt/core.h": "BEGIN_NAMESPACE\nint count(int value) { return value; }\nEND_NAMESPACE\n",
+		"test/main.cc":       "#include \"fmt/core.h\"\n\nint count(int value) { return 0; }\nint run() { return fmt::count(1); }\nint page() { return fmt::pagesize(); }\n",
+		"src/os.cc":          "#include \"fmt/core.h\"\nBEGIN_NAMESPACE\nint pagesize() { return 4096; }\nEND_NAMESPACE\n",
+	})
+	reg := parser.NewRegistry()
+	languages.RegisterAll(reg)
+	g := graph.New()
+	idx := New(g, reg, config.Default().Index, zap.NewNop())
+	idx.SetRepoPrefix("fmt")
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	assert.Equal(t, "fmt/include/fmt/core.h::count", cppCallsFrom(g, "fmt/test/main.cc::run")[4].To)
+	page := cppCallsFrom(g, "fmt/test/main.cc::page")[5]
+	assert.Equal(t, "fmt/src/os.cc::pagesize", page.To)
+	assert.Equal(t, graph.OriginASTResolved, page.Origin)
 }

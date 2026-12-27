@@ -63,6 +63,11 @@ func (r *Resolver) resolveCppQualifiedCall(e *graph.Edge, candidates []*graph.No
 	if proven {
 		pick = ResolveCppOverload(args, fits)
 	}
+	if pick != nil {
+		if longer := cppMayTakeDefaults(args, fits); len(longer) > 0 {
+			pick, proven, fits = nil, false, append(longer, pick)
+		}
+	}
 	if pick == nil {
 		proven = proven && len(fits) == 1
 		near := r.nearestCppCandidates(e, fits)
@@ -95,12 +100,14 @@ func (r *Resolver) cppQualifiedCandidates(e *graph.Edge, scope cppScope, candida
 		}
 		return methods, !scope.global
 	}
-	if fits, proven := scope.namespaceMembers(candidates); len(fits) > 0 {
-		return fits, proven
+	fits, proven := scope.namespaceMembers(candidates)
+	if proven {
+		return fits, true
 	}
-	if fits := selectNodes(candidates, func(c *graph.Node) bool {
-		return callerEnclosingClass(c) == scope.class || scopeMetaString(c.Meta, MetaScopeSpecialization) == scope.class
-	}); len(fits) > 0 {
+	// `auto a::Holder<int>::get()` reads like a function of a namespace too.
+	if fits = append(fits, selectNodes(candidates, func(c *graph.Node) bool {
+		return cppClassOf(c) == scope.class && !slices.Contains(fits, c)
+	})...); len(fits) > 0 {
 		return fits, false
 	}
 	if scope.name == "std" || strings.HasPrefix(scope.name, "std::") {
@@ -110,14 +117,78 @@ func (r *Resolver) cppQualifiedCandidates(e *graph.Edge, scope cppScope, candida
 		return n.Kind == graph.KindType
 	})
 	// A namespace opened by a macro isn't seen, so it is missing in the function.
-	return selectNodes(candidates, func(c *graph.Node) bool {
+	return r.cppLikeliest(e, scope.name, selectNodes(candidates, func(c *graph.Node) bool {
 		if !isClass && !cppNeedsClass(c) && !cppHasNamespace(c, func(ns string) bool { return ns != "" }) {
 			return true
 		}
 		return cppInNamespace(c, func(ns string) bool {
 			return ns == "" && !isClass || ns != "" && strings.HasSuffix(scope.name, "::"+ns)
 		})
-	}), false
+	}))
+}
+
+// cppLikeliest returns those of fits, whose namespace isn't fully known, that
+// have the most in common with qualifier, and reports whether that is enough to
+// be sure. It is if the target's own path has the parts of qualifier that its
+// namespace lacks, like include/fmt/core.h for `fmt::detail::f()`. If only the
+// path of a project header that the target's file includes has them, as in
+// src/os.cc, that goes for a test as well, so it has to be the only one that fits.
+func (r *Resolver) cppLikeliest(e *graph.Edge, qualifier string, fits []*graph.Node) ([]*graph.Node, bool) {
+	// A function with the name of the one it calls is rather a wrapper of it.
+	if others := selectNodes(fits, func(c *graph.Node) bool { return c.ID != e.From }); len(others) > 0 {
+		fits = others
+	} else {
+		return fits, false
+	}
+	missing := func(c *graph.Node, files ...string) bool {
+		var known []string
+		for _, key := range []string{MetaScopeNamespace, MetaScopeReadNamespace} {
+			known = append(known, strings.FieldsFunc(scopeMetaString(c.Meta, key), func(r rune) bool { return r == ':' || r == ',' })...)
+		}
+		for _, file := range files {
+			known = append(known, cppPathParts(file)...)
+		}
+		for part := range strings.SplitSeq(qualifier, "::") {
+			if !slices.Contains(known, part) {
+				return true
+			}
+		}
+		return false
+	}
+	if named := selectNodes(fits, func(c *graph.Node) bool { return !missing(c, cppPathInRepo(c, c.FilePath)) }); len(named) > 0 {
+		return named, true
+	}
+	return fits, len(fits) == 1 && !missing(fits[0], r.cppProjectHeaders(fits[0])...)
+}
+
+// cppPathInRepo returns file without the name of the repository of n, which says
+// nothing about a namespace: the tests in it have that name too.
+func cppPathInRepo(n *graph.Node, file string) string {
+	return strings.TrimPrefix(file, n.RepoPrefix+"/")
+}
+
+// cppProjectHeaders returns the quoted includes of n's file that are files of
+// the project, next to it or in an include folder.
+func (r *Resolver) cppProjectHeaders(n *graph.Node) []string {
+	var headers []string
+	for _, header := range r.cppQuotedIncludes(n.FilePath) {
+		if r.isCppFile(header) {
+			headers = append(headers, cppPathInRepo(n, header))
+		} else if r.cppHeaderNear(header, n.FilePath) != "" || r.cppHeaderNear("include/"+header, n.FilePath) != "" {
+			headers = append(headers, header)
+		}
+	}
+	return headers
+}
+
+// cppMayTakeDefaults returns the functions that need more arguments than args
+// has. A declaration elsewhere may have defaults for them, and isn't in the
+// graph. Templates have theirs in the definition, as that is in a header.
+func cppMayTakeDefaults(args []string, candidates []*graph.Node) []*graph.Node {
+	return selectNodes(candidates, func(c *graph.Node) bool {
+		sig, ok := parseCppCandidate(c)
+		return ok && len(args) < sig.reqParams && cppClassOf(c) == "" && scopeMetaString(c.Meta, "cpp_template") == ""
+	})
 }
 
 // namespaceMembers returns the candidates in the namespace that the scope means.
@@ -192,15 +263,8 @@ func (r *Resolver) cppQualifierGuardKeep(e *graph.Edge, target *graph.Node) bool
 	}
 	parts := strings.Split(scopeMetaString(target.Meta, MetaScopeNamespace), "::")
 	parts = append(parts, callerEnclosingClass(target))
-	files := []string{target.FilePath}
-	for _, imp := range r.callerOutEdges(target.FilePath) {
-		// The include may not be linked to its file yet, but it has the path.
-		if imp != nil && imp.Kind == graph.EdgeImports && scopeMetaString(imp.Meta, "include_kind") == "quoted" {
-			files = append(files, imp.To[strings.LastIndex(imp.To, ":")+1:])
-		}
-	}
-	for _, file := range files {
-		parts = append(parts, strings.Split(strings.TrimSuffix(file, path.Ext(file)), "/")...)
+	for _, file := range append(r.cppQuotedIncludes(target.FilePath), target.FilePath) {
+		parts = append(parts, cppPathParts(file)...)
 	}
 	for name := range strings.SplitSeq(qualifier, "::") {
 		if name != "" && slices.Contains(parts, name) {
@@ -208,6 +272,22 @@ func (r *Resolver) cppQualifierGuardKeep(e *graph.Edge, target *graph.Node) bool
 		}
 	}
 	return r.cppIncludes(r.edgeCallerFile(e), target.FilePath)
+}
+
+// cppQuotedIncludes returns the paths of the quoted includes of file.
+func (r *Resolver) cppQuotedIncludes(file string) []string {
+	var paths []string
+	for _, imp := range r.callerOutEdges(file) {
+		// The include may not be linked to its file yet, but it has the path.
+		if imp != nil && imp.Kind == graph.EdgeImports && scopeMetaString(imp.Meta, "include_kind") == "quoted" {
+			paths = append(paths, imp.To[strings.LastIndex(imp.To, ":")+1:])
+		}
+	}
+	return paths
+}
+
+func cppPathParts(file string) []string {
+	return strings.Split(strings.TrimSuffix(file, path.Ext(file)), "/")
 }
 
 // maxCppIncludeFiles caps how many files cppIncludes looks through.
@@ -309,8 +389,17 @@ func (r *Resolver) isCppFile(file string) bool {
 
 // cppNeedsClass reports whether n is a method and no constructor.
 func cppNeedsClass(n *graph.Node) bool {
-	class := callerEnclosingClass(n)
+	class := cppClassOf(n)
 	return class != "" && class != n.Name
+}
+
+// cppClassOf returns the class that n is a member of, or the class template if
+// that is a specialization.
+func cppClassOf(n *graph.Node) string {
+	if class := callerEnclosingClass(n); class != "" {
+		return class
+	}
+	return scopeMetaString(n.Meta, MetaScopeSpecialization)
 }
 
 func cppJoinScope(outer, inner string) string {

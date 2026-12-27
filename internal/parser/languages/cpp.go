@@ -746,6 +746,9 @@ func (e *CppExtractor) emitFreeFunction(name string, fnNode *sitter.Node, startL
 		meta["return_type"] = rt
 	}
 	stampCppSignature(meta, fnNode, src)
+	if cppTemplateOwnsDefinition(fnNode) {
+		meta["cpp_template"] = "1"
+	}
 	result.Nodes = append(result.Nodes, &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: startLine, EndLine: endLine,

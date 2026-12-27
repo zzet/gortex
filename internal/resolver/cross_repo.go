@@ -2489,7 +2489,7 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 		if fits, _ := scope.namespaceMembers(candidates); len(fits) > 0 {
 			candidates = fits
 		} else {
-			candidates = selectNodes(candidates, func(c *graph.Node) bool { return callerEnclosingClass(c) == scope.class })
+			candidates = selectNodes(candidates, func(c *graph.Node) bool { return cppClassOf(c) == scope.class })
 		}
 	}
 	callerWS := cr.callerWorkspaceID(e)
