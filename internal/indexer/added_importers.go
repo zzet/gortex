@@ -39,18 +39,23 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 	added := idx.addedFiles
 	idx.addedFiles = nil
 	names := addedFileNames{map[string]struct{}{}, map[string]string{}}
+	hasRust := false
 	for _, file := range added {
-		// Rust has rules of its own for calls whose target is away.
-		if !strings.HasSuffix(file, ".rs") {
-			names.add(file, strings.TrimPrefix(file, idx.prefixPath("")))
+		if strings.HasSuffix(file, ".rs") {
+			// Revisit explicit module imports only, never a guess by file name.
+			hasRust = true
+			names.files[file] = struct{}{}
+			continue
 		}
+		names.add(file, strings.TrimPrefix(file, idx.prefixPath("")))
 	}
 	if len(names.files) == 0 {
 		return nil
 	}
 	var targets []string
 	for _, target := range graph.ExternalImportTargets(idx.graph) {
-		if names.canMean(externalSpecifier(target)) {
+		specifier := externalSpecifier(target)
+		if names.canMean(specifier) || hasRust && strings.HasPrefix(specifier, "crate/") {
 			targets = append(targets, target)
 		}
 	}
@@ -156,6 +161,24 @@ func (idx *Indexer) importMeans(names addedFileNames, importer, specifier string
 		return "", means
 	}
 	ext := path.Ext(importer)
+	if ext == ".rs" {
+		// The method can predate the save that restores its receiver's field.
+		// Match the longest module prefix of crate::module::item, in this crate.
+		module, ok := strings.CutPrefix(specifier, "crate/")
+		if !ok {
+			return "", false
+		}
+		root := rustCrateRoot(importer)
+		for ; module != "." && module != "/" && module != ""; module = path.Dir(module) {
+			stem := path.Join(root, module)
+			_, file := names.files[stem+".rs"]
+			_, dir := names.files[stem+"/mod.rs"]
+			if file || dir {
+				return "", file != dir
+			}
+		}
+		return "", false
+	}
 	if ext == ".py" && strings.Contains(specifier, "/") {
 		// A relative import: the resolver has made it the path of the module in the repository.
 		_, module := names.files[idx.prefixPath(specifier)+".py"]

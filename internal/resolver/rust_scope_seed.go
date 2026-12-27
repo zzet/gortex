@@ -96,7 +96,7 @@ func (s *rustScopeSeedNames) call(e *graph.Edge) {
 	if root, _ := e.Meta["rust_chain_root"].(string); root != "" {
 		s.addPath(root)
 	} else if fn, ok := strings.CutSuffix(first, "()"); ok {
-		s.add(fn)
+		s.add(rustUseBindingName(fn))
 	} else if strings.Contains(first, "::") {
 		addCallPath(first)
 	}

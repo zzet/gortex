@@ -79,10 +79,16 @@ func rustScopedCallChain(node *sitter.Node, src []byte) string {
 					return ""
 				}
 				owner := strings.Join(strings.Fields(path.Content(src)), "")
-				if !plainRustTypeName(rustLastPathSegment(owner)) {
-					return ""
-				}
 				term := owner + "::" + name.Content(src)
+				if !plainRustTypeName(rustLastPathSegment(owner)) {
+					// An anchored module path names a free factory, not an impl.
+					switch head, _, _ := strings.Cut(owner, "::"); head {
+					case "crate", "self", "super":
+						term += "()"
+					default:
+						return ""
+					}
+				}
 				if tryNext {
 					term += "?"
 				}

@@ -595,13 +595,10 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 	if owner, _ := e.Meta["rust_chain_root"].(string); owner != "" {
 		currentType = owner
 	} else if fn, ok := strings.CutSuffix(root, "()"); ok {
-		// A bare factory name reaches a same-file free function only
-		// from its own scope or through a use in the caller's scope
-		// that lands on it (use super::* / super::name). Uniqueness in
-		// the file is not access: a sibling module may import its own
-		// factory under the same name.
-		for _, candidate := range idx.freeFuncsByName[rustNameKey{repo: caller.RepoPrefix, name: fn}] {
-			if candidate.FilePath != caller.FilePath || !idx.rustFreeRootAccessible(caller, candidate, fn) {
+		// A unique name alone cannot prove a factory in a sibling module.
+		name := rustUseBindingName(fn)
+		for _, candidate := range idx.freeFuncsByName[rustNameKey{repo: caller.RepoPrefix, name: name}] {
+			if !idx.rustFactoryAccessible(caller, candidate, fn, name) {
 				continue
 			}
 			if method != nil {
@@ -1137,7 +1134,8 @@ func (idx *rustScopeIndex) uniqueMethod(caller *graph.Node, path, name, trait st
 		}
 	}
 	_, integration := rustIntegrationTestRoot(caller.FilePath)
-	var hit *graph.Node
+	var hit, traitHit *graph.Node
+	var competingTraits bool
 	for _, n := range methods {
 		if n.Name != name {
 			continue
@@ -1179,10 +1177,20 @@ func (idx *rustScopeIndex) uniqueMethod(caller *graph.Node, path, name, trait st
 		if trait != "" && !idx.implementsTrait(caller, n, trait) {
 			continue
 		}
+		// Prefer an inherent method regardless of iteration order. Multiple
+		// trait candidates remain ambiguous unless UFCS selected one.
+		if impl, _ := n.Meta["rust_impl_trait"].(string); trait == "" && impl != "" {
+			competingTraits = competingTraits || traitHit != nil && traitHit.ID != n.ID
+			traitHit = n
+			continue
+		}
 		if hit != nil && hit.ID != n.ID {
 			return nil
 		}
 		hit = n
+	}
+	if hit == nil && !competingTraits {
+		return traitHit
 	}
 	return hit
 }

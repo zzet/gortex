@@ -396,3 +396,45 @@ func rustUseTargetScope(scope, source string, isFn bool) (string, bool) {
 	}
 	return "", false
 }
+
+// rustFactoryAccessible requires a complete module path for cross-file
+// factories. A named import shadows globs even when it is ambiguous.
+func (idx *rustScopeIndex) rustFactoryAccessible(caller, candidate *graph.Node, fn, name string) bool {
+	prefix, qualified := strings.CutSuffix(fn, "::"+name)
+	if !qualified {
+		if caller.FilePath == candidate.FilePath {
+			return idx.rustFreeRootAccessible(caller, candidate, name)
+		}
+		if idx.typeAliases == nil {
+			return false
+		}
+		scope := rustNodeImportScope(caller)
+		use, named := idx.typeAliases.inlineUses[rustScopedOwner{scope, name}]
+		if !named && scope.inline == "" {
+			use, named = idx.typeAliases.rootUses[rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath, name: name}]
+		}
+		if named {
+			var ok bool
+			prefix, ok = strings.CutSuffix(use.source, "::"+name)
+			if use.ambiguous || !ok {
+				return false
+			}
+		} else {
+			glob, ok := idx.typeAliases.globs[scope]
+			if !ok || glob.ambiguous {
+				return false
+			}
+			prefix = glob.source
+		}
+	}
+	from, to := idx.crateModuleOf(caller), idx.crateModuleOf(candidate)
+	module, crate, crossed, ok := idx.resolveExportPrefix(caller.RepoPrefix, from.crate, from.module, false, prefix)
+	head, _, _ := strings.Cut(prefix, "::")
+	if !ok || !crossed && !rustCrateKeyword(head) || crate != to.crate || module != to.module {
+		return false
+	}
+	if crossed {
+		return candidate.Meta["visibility"] == "public"
+	}
+	return candidate.Meta["visibility"] != "private" || module == "" || module == from.module || strings.HasPrefix(from.module, module+"::")
+}

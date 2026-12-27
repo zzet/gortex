@@ -589,10 +589,11 @@ func (idx *rustScopeIndex) canonicalOwner(caller *graph.Node, path, owner string
 // import alias there, or a trait impl block for a foreign homonym,
 // rejects the candidate even when the names and crates line up.
 // Trait-impl candidates must positively resolve to this declaration
-// from their own file. Inherent candidates in the declaration's
-// crate qualify when the declaration is the crate's only one of that
-// name (orphan rule); with several, the impl must sit in the
-// declaration's module or file.
+// from their own file. Candidates whose own file positively resolves
+// the owner name to this declaration qualify directly (split impls);
+// otherwise inherent candidates qualify when the declaration is the
+// crate's only one of that name (orphan rule), or the impl sits in
+// the declaration's module or file.
 func (idx *rustScopeIndex) canonOwnerMatches(c rustCanonicalOwner, n *graph.Node) bool {
 	base := rustBaseTypeName(nodeReceiverType(n))
 	if base != c.name {
@@ -611,6 +612,10 @@ func (idx *rustScopeIndex) canonOwnerMatches(c rustCanonicalOwner, n *graph.Node
 	}
 	traitImpl, _ := n.Meta["rust_impl_trait"].(string)
 	hasTrait := traitImpl != ""
+	// A candidate whose own file positively resolves the owner name
+	// to this declaration (split inherent/trait impls elsewhere in
+	// the crate) is proven; the orphan module rule below only gates
+	// candidates without that confirmation.
 	if path, aliased, ok := idx.ownerPath(n, base); hasTrait || aliased {
 		if !ok {
 			return false
@@ -619,6 +624,7 @@ func (idx *rustScopeIndex) canonOwnerMatches(c rustCanonicalOwner, n *graph.Node
 		if !confirmed || other.crate != c.crate || other.module != c.module || other.name != c.name {
 			return false
 		}
+		return true
 	}
 	if c.declsInCrate <= 1 {
 		return true
