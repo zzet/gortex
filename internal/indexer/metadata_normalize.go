@@ -66,9 +66,10 @@ func normalizeExtractionMetadata(result *parser.ExtractionResult, src []byte) {
 			graph.SetRetrievalMetadata(n, graph.RetrievalMetadata{})
 			continue
 		}
+		startLine, startColumn := metadataDeclarationStart(n)
 		sig := compactSignature(normalizedMetaString(n.Meta, "signature"), n.Language)
 		if sig == "" || syntheticSignature(sig, n.Name) {
-			if derived := declarationSignatureFromSource(&sourceLines, n); derived != "" {
+			if derived := declarationSignatureFromSource(&sourceLines, n, startLine, startColumn); derived != "" {
 				sig = derived
 			}
 		}
@@ -83,7 +84,7 @@ func normalizeExtractionMetadata(result *parser.ExtractionResult, src []byte) {
 			metaString(n.Meta, "comment"),
 		))
 		if doc == "" {
-			doc = docAboveSource(&sourceLines, n.StartLine)
+			doc = docAboveSource(&sourceLines, startLine)
 		}
 
 		qual := retrievalQualName(n, ownerNodes, ownerNames, qualNames, make(map[*graph.Node]bool))
@@ -471,27 +472,42 @@ func (s *metadataSourceLines) materialize(start, end int) []string {
 	return lines
 }
 
-func declarationSignatureFromSource(lines *metadataSourceLines, n *graph.Node) string {
-	if lines == nil || n == nil || n.StartLine < 1 || lines.len() == 0 {
-		return ""
+// Rust anchors point at identifiers. The header starts at the item's first
+// token, which is also the source start unless there are outer attributes.
+func metadataDeclarationStart(n *graph.Node) (int, int) {
+	line, column := n.StartLine, n.StartColumn
+	if n.Language == "rust" {
+		if header := metaInt(n.Meta, "rust_header_line"); header > 0 {
+			return header, metaInt(n.Meta, "rust_header_column")
+		}
+		if source := metaInt(n.Meta, "rust_source_line"); source > 0 {
+			line = source
+		}
+		if n.Meta["rust_source_column"] != nil {
+			column = metaInt(n.Meta, "rust_source_column")
+		}
 	}
-	if n.EndColumn > 0 && n.EndLine >= n.StartLine && n.EndLine-n.StartLine < 12 {
-		if signature := declarationHeader(declarationCandidateFromSource(lines, n, true), n.Name, n.Language); signature != "" {
+	return line, column
+}
+
+func declarationSignatureFromSource(lines *metadataSourceLines, n *graph.Node, startLine, startColumn int) string {
+	if n.EndColumn > 0 && n.EndLine >= startLine && n.EndLine-startLine < 12 {
+		if signature := declarationHeader(declarationCandidateFromSource(lines, n, startLine, startColumn, true), n.Name, n.Language); signature != "" {
 			return signature
 		}
 	}
-	return declarationHeader(declarationCandidateFromSource(lines, n, false), n.Name, n.Language)
+	return declarationHeader(declarationCandidateFromSource(lines, n, startLine, startColumn, false), n.Name, n.Language)
 }
 
-func declarationCandidateFromSource(lines *metadataSourceLines, n *graph.Node, exactSpan bool) string {
-	start := n.StartLine - 1
+func declarationCandidateFromSource(lines *metadataSourceLines, n *graph.Node, startLine, startColumn int, exactSpan bool) string {
+	start := startLine - 1
 	if start < 0 || start >= lines.len() {
 		return ""
 	}
 	end := start + 12
 	if exactSpan {
 		end = n.EndLine
-	} else if n.EndLine > n.StartLine && n.EndLine < end {
+	} else if n.EndLine > startLine && n.EndLine < end {
 		end = n.EndLine
 	}
 	if end <= start {
@@ -506,14 +522,15 @@ func declarationCandidateFromSource(lines *metadataSourceLines, n *graph.Node, e
 	started := false
 	for lineIndex := start; lineIndex < end && len(candidate) < candidateBufferBytes; lineIndex++ {
 		line := lines.line(lineIndex)
-		if lineIndex == start && n.StartColumn > 0 {
-			if n.StartColumn >= len(line) {
-				return ""
-			}
-			line = line[n.StartColumn:]
-		}
+		// Both columns are absolute byte offsets on the original line.
 		if exactSpan && lineIndex == end-1 && n.EndColumn > 0 && n.EndColumn < len(line) {
 			line = line[:n.EndColumn]
+		}
+		if lineIndex == start && startColumn > 0 {
+			if startColumn >= len(line) {
+				return ""
+			}
+			line = line[startColumn:]
 		}
 		if !started {
 			line = bytes.TrimLeftFunc(line, unicode.IsSpace)
@@ -549,61 +566,6 @@ func docAboveSource(lines *metadataSourceLines, startLine int) string {
 	}
 	window := lines.materialize(start, end)
 	return docAbove(window, len(window)+1)
-}
-
-// declarationSignature extracts only a declaration header from the node's
-// source range. It is deliberately retrieval-only and bounded, so an
-// imperfect language heuristic can never change symbol identity or resolution.
-func declarationSignature(lines []string, n *graph.Node) string {
-	if len(lines) == 0 || n == nil || n.StartLine < 1 {
-		return ""
-	}
-	// Columns plus a bounded end range are the closest thing to a parser-owned
-	// header span shared by every extractor. Prefer them when present, then fall
-	// back to a small source window beginning at the declaration.
-	if n.EndColumn > 0 && n.EndLine >= n.StartLine && n.EndLine-n.StartLine < 12 {
-		if signature := declarationHeader(declarationCandidate(lines, n, true), n.Name, n.Language); signature != "" {
-			return signature
-		}
-	}
-	return declarationHeader(declarationCandidate(lines, n, false), n.Name, n.Language)
-}
-
-func declarationCandidate(lines []string, n *graph.Node, exactSpan bool) string {
-	start := n.StartLine - 1
-	if start < 0 || start >= len(lines) {
-		return ""
-	}
-	end := start + 12
-	if exactSpan {
-		end = n.EndLine
-	} else if n.EndLine > n.StartLine && n.EndLine < end {
-		end = n.EndLine
-	}
-	if end <= start {
-		end = start + 1
-	}
-	if end > len(lines) {
-		end = len(lines)
-	}
-	selected := append([]string(nil), lines[start:end]...)
-	if len(selected) == 0 {
-		return ""
-	}
-	if exactSpan && n.EndColumn > 0 {
-		last := len(selected) - 1
-		if n.EndColumn < len(selected[last]) {
-			selected[last] = selected[last][:n.EndColumn]
-		}
-	}
-	if n.StartColumn > 0 {
-		if n.StartColumn >= len(selected[0]) {
-			return ""
-		}
-		selected[0] = selected[0][n.StartColumn:]
-	}
-	candidate := strings.TrimSpace(strings.Join(selected, "\n"))
-	return boundedMetadata(candidate, 2048)
 }
 
 func declarationHeader(candidate, name, language string) string {
@@ -818,8 +780,13 @@ func rustAttributeAbove(lines []string, end, limit int) (int, string, bool) {
 				depth++
 			}
 		}
-		if strings.HasPrefix(line, "#[") && depth <= 0 {
-			return i, strings.Join(lines[i:end+1], "\n"), true
+		if depth <= 0 {
+			if strings.HasPrefix(line, "#[") {
+				return i, strings.Join(lines[i:end+1], "\n"), true
+			}
+			// A complete non-attribute line separates this declaration
+			// from any attributes on the preceding item.
+			break
 		}
 	}
 	return 0, "", false

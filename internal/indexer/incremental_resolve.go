@@ -379,22 +379,32 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 		return nil
 	}
 	v := reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
-	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v) || slices.Contains(v.openAt, e.Line)) {
+	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v.semanticMeta) || slices.Contains(v.openAt, e.Line)) {
 		return nil
 	}
 	return v
 }
 
-// goReuseFormMismatch keeps a bare Go call from stealing a same-caller
-// package-qualified binding (which carries go_selector or go_import).
-func goReuseFormMismatch(e *graph.Edge, v *reuseVal) bool {
-	if !strings.HasSuffix(e.FilePath, ".go") || len(v.semanticMeta) == 0 {
+// goReuseFormMismatch keeps a Go call from stealing a same-caller binding that
+// was written with another package. priorMeta is the Meta of that binding, with
+// the package in go_selector or go_import. Bindings are looked up by name, so
+// `log.Error` and `web.Error` look alike, and so does a bare `Error`. A binding
+// without such a note may still be taken.
+func goReuseFormMismatch(e *graph.Edge, priorMeta map[string]any) bool {
+	if !strings.HasSuffix(e.FilePath, ".go") || len(priorMeta) == 0 {
 		return false
 	}
-	if strings.ContainsAny(graph.UnresolvedName(e.To), ".:") {
+	name := graph.UnresolvedName(e.To)
+	written, qualified := strings.CutPrefix(name, "extern::")
+	if !qualified && strings.ContainsAny(name, ".:") {
 		return false
 	}
-	return v.semanticMeta["go_selector"] != nil || v.semanticMeta["go_import"] != nil
+	for _, key := range reuseCarriedMetaKeys {
+		if noted := priorMeta[key]; noted != nil && (!qualified || noted != written) {
+			return true
+		}
+	}
+	return false
 }
 
 // otherGoForm reports a pending Go reference that is written in a form which
@@ -849,6 +859,10 @@ type bindingQualifier struct {
 	rustChainRoot                                     string
 	storeBinding, refContext, csharpReceiver          string
 	rustParentGlob                                    bool
+	// Resolution replaces the extern target with a node ID. Keep the Python
+	// import path so a different module's same-named symbol gets a fresh lookup.
+	pythonImport string
+	pythonAttr   bool
 	// receiverSelf separates a Python self./cls. call from a call typed
 	// by an annotation of the same name in the same caller: the resolver
 	// binds the first to the caller's own file and may leave the second
@@ -866,6 +880,8 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
 		csharpReceiver:   csharpReceiver(e),
+		pythonImport:     stringMeta(e.Meta, "py_import_path"),
+		pythonAttr:       e.Meta["py_import_attr"] == true,
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
 	}
@@ -891,7 +907,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.csharpReceiver} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.csharpReceiver, q.pythonImport} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}
@@ -900,6 +916,9 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	if q.receiverSelf {
 		key = append(key, 's')
+	}
+	if q.pythonAttr {
+		key = append(key, 'a')
 	}
 	return string(key)
 }

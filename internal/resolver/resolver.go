@@ -5936,6 +5936,11 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// for calls edges, resolve as a function (original behavior).
 		if e.Kind == graph.EdgeInstantiates || e.Kind == graph.EdgeReferences {
 			r.resolveTypeOrFunc(e, target, stats)
+		} else if spec, _ := e.Meta["py_import_path"].(string); strings.HasPrefix(spec, graph.PyRelativeReexportSource) {
+			// A save that removes the target parks the call under its
+			// bare name. Keep that key for a later save, but only bind
+			// within the module the caller actually imported.
+			r.resolveExtern(e, spec, stats)
 		} else if rp, _ := e.Meta["rust_path"].(string); strings.Contains(rp, "::") {
 			// A Rust qualified path call (`MatchStrategy::new`,
 			// `crate::mod::baz`) keeps its full path in Meta["rust_path"].
@@ -6716,12 +6721,20 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 
-	if pick := r.rustUsedFunction(e, funcName, candidates); pick != nil {
+	if pick, blocked := r.rustUsedFunction(e, funcName, candidates); pick != nil {
 		e.To = pick.ID
 		e.Origin = graph.OriginASTResolved
 		e.Confidence = 0.9
+		if e.Meta == nil {
+			e.Meta = map[string]any{}
+		}
 		e.Meta["resolution"] = "rust_use"
 		stats.Resolved++
+		return
+	} else if blocked {
+		// An import in scope takes the name from another crate but reaches no
+		// candidate: a same-named function elsewhere must not take its place.
+		stats.Unresolved++
 		return
 	}
 

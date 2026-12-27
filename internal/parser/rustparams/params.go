@@ -29,6 +29,7 @@ func Binding(decl *sitter.Node) (pattern, typ *sitter.Node) {
 type Shape struct {
 	Types    []string
 	Keys     []string
+	Return   ReturnShape
 	Variadic bool               // Types contains only the fixed prefix
 	sources  map[int]typeSource // only parameters with an expanded import
 
@@ -311,6 +312,7 @@ func ParseWithImports(signature string, foreign bool, imports map[string]string)
 		shape.Types = append(shape.Types, text)
 		shape.Keys = append(shape.Keys, key)
 	}
+	shape.Return = returnShape(fn.ChildByFieldName("return_type"), src, imports)
 	// Older indexes used this exact spelling as a placeholder, regardless
 	// of the real arity. A foreign declaration supplies independent evidence.
 	if shape.Variadic && len(shape.Types) == 0 && !foreign && sig == "fn "+fn.ChildByFieldName("name").Content(src)+"(...)" {

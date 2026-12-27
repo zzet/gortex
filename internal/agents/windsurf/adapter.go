@@ -158,6 +158,7 @@ func cleanLegacyWindsurfConfig(env agents.Env, opts agents.ApplyOpts) error {
 	}
 	if len(root) == 0 {
 		if opts.DryRun {
+			internalutil.Logf(env.Stderr, "[gortex init] --force: would move legacy Windsurf config %s to a backup", legacy)
 			return nil
 		}
 		backup := fmt.Sprintf("%s.bak-%d", legacy, time.Now().Unix())
@@ -168,13 +169,20 @@ func cleanLegacyWindsurfConfig(env agents.Env, opts agents.ApplyOpts) error {
 		return nil
 	}
 
+	removed := false
 	if _, err := agents.MergePrivateJSON(env.Stderr, legacy, func(root map[string]any, _ bool) (bool, error) {
-		return agents.RemoveMCPServer(root, "gortex"), nil
+		removed = agents.RemoveMCPServer(root, "gortex")
+		return removed, nil
 	}, opts); err != nil {
 		return err
 	}
-	if !opts.DryRun {
+	if opts.DryRun {
+		return nil
+	}
+	if removed {
 		internalutil.Logf(env.Stderr, "[gortex init] --force: left everything else in legacy Windsurf config %s", legacy)
+	} else {
+		internalutil.Logf(env.Stderr, "[gortex init] --force: legacy Windsurf config %s has no gortex entry, left unchanged", legacy)
 	}
 	return nil
 }
