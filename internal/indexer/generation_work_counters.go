@@ -140,10 +140,12 @@ type CompilerContextCounters struct {
 	// LoadMs is the type-checking loads' wall time and IndexMs that of a
 	// handle-rooted load's dependency metadata index (zero for a whole-module
 	// load, which needs none); IndexCached reports that the index needed no
-	// `go list`.
+	// `go list`. ReadAheadMs is the time reading a whole-module load's sources
+	// ahead of it took.
 	LoadMs      int64
 	IndexMs     int64
 	IndexCached bool
+	ReadAheadMs int64
 	// Cache is the per-checkout closure and type-check state's work (closure
 	// hits and misses, `go list` time spent and saved, retained state size);
 	// nil when the build did not use it.
@@ -262,6 +264,7 @@ func (w *GenerationWorkCounters) finish(store *store_sqlite.Store, generationID 
 		w.CompilerContext.Scope, w.CompilerContext.ScopeReason = compiler.Scope, compiler.ScopeReason
 		w.CompilerContext.LoadMs, w.CompilerContext.IndexMs = compiler.LoadMs, compiler.IndexMs
 		w.CompilerContext.IndexCached = compiler.IndexCached
+		w.CompilerContext.ReadAheadMs = compiler.ReadAheadMs
 		if compiler.Cache != nil {
 			cache := *compiler.Cache
 			w.CompilerContext.Cache = &cache

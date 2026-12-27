@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/semantic"
 )
 
 // readAheadFixture is a module with files a whole-module load reads (test
@@ -44,11 +45,36 @@ func TestReadAheadCoversTheFilesAWholeModuleLoadLists(t *testing.T) {
 		})
 	}
 	require.ElementsMatch(t, want, got)
-	require.EqualValues(t, len(want), readAheadSources(context.Background(), roots))
+	require.EqualValues(t, len(want), readAheadSources(context.Background(), roots, make(chan struct{}, 2)))
 
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	require.Zero(t, readAheadSources(canceled, roots), "a canceled pass must read nothing more")
+	require.Zero(t, readAheadSources(canceled, roots, make(chan struct{}, 2)), "a canceled pass must read nothing more")
+}
+
+// Checkouts building at once share the slots, so a pass that finds them all
+// taken reads nothing until one is free, and cancellation still ends it.
+func TestReadAheadWaitsForASharedSlot(t *testing.T) {
+	root, want := readAheadFixture(t)
+	roots := moduleSourceRoots(context.Background(), root)
+	slots := make(chan struct{}, 1)
+	slots <- struct{}{}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	require.Zero(t, readAheadSources(ctx, roots, slots))
+
+	<-slots
+	require.EqualValues(t, len(want), readAheadSources(context.Background(), roots, slots))
+	require.Empty(t, slots, "every slot must be given back")
+}
+
+func TestCommittedPassesReadAheadInTheBackgroundSlots(t *testing.T) {
+	committed := semantic.WithCheckoutCompilerScope(context.Background(), semantic.CheckoutCompilerScope{Committed: true})
+	background, interactive := sourceReadSlots(committed), sourceReadSlots(context.Background())
+	require.NotEqual(t, background, interactive)
+	require.Equal(t, min(maxSourceReaders, backgroundBuildParallelism()), cap(background))
+	require.Equal(t, background, sourceReadSlots(committed), "the slots are shared, not made per pass")
 }
 
 // The read-ahead exists to keep the slow first opens out of the heavy

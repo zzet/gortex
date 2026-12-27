@@ -750,7 +750,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	var depIndex map[string]*packages.Package
 
 	if !useHandleRoots {
-		p.readAheadModuleSources(ctx, repoPrefix, loadDir)
+		compiler.ReadAheadMs = p.readAheadModuleSources(ctx, repoPrefix, loadDir).Milliseconds()
 	}
 
 	gateWaitStart := time.Now()
@@ -940,7 +940,10 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			useHandleRoots = false
 			compiler.Scope = semantic.CompilerScopeFull
 			compiler.ScopeReason = semantic.CompilerScopeReasonScopedThenFull
-			p.readAheadModuleSources(ctx, repoPrefix, loadDir)
+			// The admission is already held here. On a cold tree reading ahead
+			// still shortens the hold: the load would open the same files
+			// nearly one at a time.
+			compiler.ReadAheadMs = p.readAheadModuleSources(ctx, repoPrefix, loadDir).Milliseconds()
 			program, err = p.loadCompilerProgram(ctx, loadDir, nil, wholeModulePatterns(ctx, loadDir)...)
 			compiler.Loads++
 		}
@@ -981,6 +984,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 			zap.String("scope_reason", compiler.ScopeReason),
 			zap.Bool("index_cached", compiler.IndexCached),
 			zap.Int64("index_ms", compiler.IndexMs),
+			zap.Int64("read_ahead_ms", compiler.ReadAheadMs),
 			zap.Int("soft_type_errors", loadErrs.soft),
 			zap.Duration("elapsed", time.Since(loadStart)),
 		}
@@ -2212,7 +2216,11 @@ func (p *Provider) loadCompilerProgram(ctx context.Context, dir string, parseFil
 		// Together with NeedImports it covers every package of the
 		// import closure, not only the roots, under the default
 		// export-data mode too: that mode lists the closure anyway, and
-		// go/packages links each import to its listed package.
+		// go/packages links each import to its listed package. This is what
+		// the x/tools version in go.mod does, not what it promises: the
+		// NeedImports documentation speaks of placeholder packages with only
+		// an ID when NeedDeps is not set. An upgrade that made that true
+		// fails TestCompilerLoadCarriesTheModuleOfEveryDependency.
 		packages.NeedModule
 	if goTypesNeedDepsClosure() {
 		mode |= packages.NeedDeps
