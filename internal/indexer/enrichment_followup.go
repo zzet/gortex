@@ -619,13 +619,18 @@ func (c *CheckoutCoordinator) runEnrichmentFollowupBuild(ctx context.Context, st
 		return c.noteFollowup(followupCanceled, 0, 0, time.Time{}, nil)
 	}
 	c.followup.yieldBuild = func() { cancelCause(errFollowupYieldedToCycle) }
+	// This follow-up reads what is owed from here on, so it serves every
+	// request made until now, the one of the cycle it waited for included.
+	woken := c.followup.again
+	c.followup.again = false
 	c.followup.mu.Unlock()
 	defer func() {
 		c.followup.mu.Lock()
 		c.followup.yieldBuild = nil
-		if outcome == followupCanceled && errors.Is(context.Cause(ctx), errFollowupYieldedToCycle) {
-			// The cycle need not publish anything, so the worker itself
-			// comes back for the debt once the cycle has ended.
+		if outcome == followupCanceled && (woken || errors.Is(context.Cause(ctx), errFollowupYieldedToCycle)) {
+			// A canceled follow-up served no request. And the cycle it gave
+			// way to need not publish anything, so the worker itself comes
+			// back for the debt once the cycle has ended.
 			c.followup.again = true
 		}
 		c.followup.mu.Unlock()

@@ -133,7 +133,8 @@ func TestEnrichmentFollowupYieldsToItsCheckoutsQueuedCycle(t *testing.T) {
 	stats := c.EnrichmentFollowupStats()
 	require.Equal(t, 1, stats.Canceled, "the follow-up did not give way: %+v", stats)
 	require.Zero(t, stats.HeadMoved+stats.TreeMoved+stats.Failed, "a build was finished for nothing: %+v", stats)
-	require.Positive(t, stats.Landed, "nobody paid the debt after the save: %+v", stats)
+	require.Equal(t, 1, stats.Landed, "the debt after the save was not paid once: %+v", stats)
+	require.Equal(t, 2, stats.Started, "the cycle's wakeup ran a follow-up more than the one that served it: %+v", stats)
 	x.requireSettled(t, "after the save and its follow-up", x.first, second)
 }
 
@@ -213,7 +214,8 @@ func TestEnrichmentFollowupStaysOutOfADetachedImport(t *testing.T) {
 	c.waitEnrichmentFollowups()
 	stats := c.EnrichmentFollowupStats()
 	require.Zero(t, stats.HeadMoved+stats.TreeMoved+stats.Failed, "a build was finished for nothing: %+v", stats)
-	require.Positive(t, stats.Landed, "nobody paid the debt after the save: %+v", stats)
+	require.Equal(t, 1, stats.Landed, "the debt after the save was not paid once: %+v", stats)
+	require.Equal(t, 2, stats.Started, "the cycle's wakeup ran a follow-up more than the one that served it: %+v", stats)
 	x.requireSettled(t, "after the import and the follow-up", x.first, second)
 }
 
@@ -250,6 +252,38 @@ func TestEnrichmentFollowupThatYieldsWhileReadingItsDebtComesBack(t *testing.T) 
 	c.followup.admitted = nil
 	require.Equal(t, followupLanded, c.runEnrichmentFollowup(t.Context()))
 	x.requireSettled(t, "after the save and its follow-up", x.first, second)
+}
+
+// A follow-up serves the wakeups that arrived before it was admitted, unless it
+// is canceled: then the wakeup still stands.
+func TestEnrichmentFollowupKeepsTheWakeupItDidNotServe(t *testing.T) {
+	x := newFollowupYieldFixture(t)
+	c := x.c
+	pending := func() bool {
+		c.followup.mu.Lock()
+		defer c.followup.mu.Unlock()
+		return c.followup.again
+	}
+	c.followup.mu.Lock()
+	c.followup.again = true
+	c.followup.mu.Unlock()
+	// Foreground work of another checkout, which brings this one no cycle.
+	var foreground sync.WaitGroup
+	c.followup.admitted = func() {
+		foreground.Go(func() {
+			if release, err := c.gate.Acquire(context.Background(), ViewBuildInteractive); err == nil {
+				release()
+			}
+		})
+		require.Eventually(t, func() bool { return c.gate.Stats().InteractiveQueued > 0 }, 30*time.Second, time.Millisecond)
+	}
+	require.Equal(t, followupCanceled, c.runEnrichmentFollowup(t.Context()))
+	foreground.Wait()
+	require.True(t, pending(), "the canceled follow-up lost the wakeup")
+	c.followup.admitted = nil
+	require.Equal(t, followupLanded, c.runEnrichmentFollowup(t.Context()))
+	require.False(t, pending(), "the follow-up left the wakeup it served")
+	x.requireSettled(t, "after the second follow-up", x.first)
 }
 
 // A save under a follow-up's build refuses the build, and the follow-up ends
