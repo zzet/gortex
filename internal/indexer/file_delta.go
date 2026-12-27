@@ -421,6 +421,17 @@ func semanticFingerprintCoversDerived(meta map[string]any, keepPresentation bool
 	return true
 }
 
+// isRustLineMeta reports whether key holds the number of a line, which moves with
+// every line above it, like StartLine.
+func isRustLineMeta(key string) bool {
+	switch key {
+	case "rust_source_line", "rust_header_line", "rust_use_scope_start", "rust_match":
+		return true
+	default:
+		return false
+	}
+}
+
 type fingerprintDigest [sha256.Size]byte
 
 // A SHA-256 writer accepts byte slices through an interface. Reuse scratch
@@ -481,6 +492,13 @@ func writeFingerprintMeta(h *fingerprintHasher, meta map[string]any, mode finger
 	keys := fingerprintMetaKeys(meta, mode, keepPresentation)
 	writeFingerprintUint(h, uint64(len(keys)))
 	for _, key := range keys {
+		if mode != fingerprintMetadata && isRustLineMeta(key) {
+			// That a row has the key says something about the source, for example
+			// that a match has no wildcard. Which line it is doesn't.
+			writeFingerprintString(h, key)
+			writeFingerprintBytes(h, nil)
+			continue
+		}
 		encoded, err := json.Marshal(meta[key])
 		if err != nil {
 			return false
