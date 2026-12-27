@@ -10,9 +10,10 @@ import (
 // kotlinImportMatches reports whether path, the import that puts a called name in
 // scope, names n. A top-level function or an extension is imported from its
 // package (`a.b.go`), a member of an object from its owner (`a.b.Util.go`). A
-// private declaration can't be imported.
+// private or local declaration can't be imported. A name that the file imports
+// from several places has several paths and names nothing.
 func kotlinImportMatches(path string, n *graph.Node) bool {
-	if n == nil || n.Kind != graph.KindFunction && n.Kind != graph.KindMethod || n.Meta["visibility"] == "private" {
+	if n == nil || n.Kind != graph.KindFunction && n.Kind != graph.KindMethod || n.Meta["visibility"] == "private" || n.Meta["local"] == true || strings.Contains(path, "\n") {
 		return false
 	}
 	scope, ok := strings.CutSuffix(path, "."+n.Name)
@@ -74,12 +75,9 @@ func (r *Resolver) resolveKotlinImport(e *graph.Edge, candidates []*graph.Node, 
 	if !ok {
 		return false
 	}
-	if caller := r.cachedGetNode(e.From); caller != nil && nodeReceiverType(caller) != "" {
-		own := nodeReceiverType(caller)
-		if slices.ContainsFunc(candidates, func(c *graph.Node) bool { return kotlinMember(c) && nodeReceiverType(c) == own }) ||
-			r.inheritedMethod(e, own, candidates) != nil {
-			return false
-		}
+	near := func(name string, from *graph.Node) *graph.Node { return r.typeNear(e, name, from.FilePath) }
+	if kotlinCallerHasMember(r.graph, r.cachedGetNode(e.From), candidates, near) {
+		return false
 	}
 	only, _ := onlyDeclaration(named, nil)
 	if only == nil {
@@ -92,4 +90,65 @@ func (r *Resolver) resolveKotlinImport(e *graph.Edge, candidates []*graph.Node, 
 	e.Meta["resolution"] = "kotlin_import"
 	stats.Resolved++
 	return true
+}
+
+// kotlinCallerHasMember reports whether the type of the caller has one of the
+// candidates as a member, its own or one from a superclass or an interface. Such
+// a member goes before an imported function. near returns the type that a name
+// means in the file of a node.
+func kotlinCallerHasMember(g graph.Store, caller *graph.Node, candidates []*graph.Node, near func(name string, from *graph.Node) *graph.Node) bool {
+	if caller == nil || nodeReceiverType(caller) == "" || !slices.ContainsFunc(candidates, kotlinMember) {
+		return false
+	}
+	own := nodeReceiverType(caller)
+	if slices.ContainsFunc(candidates, func(c *graph.Node) bool {
+		return kotlinMember(c) && c.RepoPrefix == caller.RepoPrefix && nodeReceiverType(c) == own
+	}) {
+		return true
+	}
+	start := near(own, caller)
+	if start == nil {
+		return false
+	}
+	seen := map[string]bool{start.ID: true}
+	for types := []*graph.Node{start}; len(types) > 0; types = types[1:] {
+		child := types[0]
+		var parents []*graph.Node
+		if name := scopeMetaString(child.Meta, MetaScopeParentClass); name != "" {
+			parents = append(parents, near(javaBaseTypeName(name), child)) // a Java class
+		}
+		for _, edge := range g.GetOutEdges(child.ID) {
+			if edge == nil {
+				continue
+			}
+			switch edge.Kind {
+			case graph.EdgeExtends, graph.EdgeImplements, graph.EdgeComposes:
+			case graph.EdgeReferences:
+				if edge.Meta["ref_context"] != "inherit" { // an interface that extends another
+					continue
+				}
+			default:
+				continue
+			}
+			// The edge may not be resolved yet in this pass.
+			if name := graph.UnresolvedName(edge.To); name != "" {
+				parents = append(parents, near(name[strings.LastIndexAny(name, ".:")+1:], child))
+			} else {
+				parents = append(parents, g.GetNode(edge.To))
+			}
+		}
+		for _, parent := range parents {
+			if parent == nil || seen[parent.ID] {
+				continue
+			}
+			seen[parent.ID] = true
+			if slices.ContainsFunc(candidates, func(c *graph.Node) bool {
+				return kotlinMember(c) && c.FilePath == parent.FilePath && nodeReceiverType(c) == parent.Name && c.Meta["visibility"] != "private"
+			}) {
+				return true
+			}
+			types = append(types, parent)
+		}
+	}
+	return false
 }

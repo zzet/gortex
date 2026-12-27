@@ -2805,6 +2805,17 @@ func (cr *CrossRepoResolver) resolveImport(e *graph.Edge, importPath string, sta
 	stats.Unresolved++
 }
 
+// typeNear is Resolver.typeNear over all repositories. The one of from goes before
+// the others.
+func (cr *CrossRepoResolver) typeNear(name string, from *graph.Node) *graph.Node {
+	named := cr.cachedFindNodesByName(name)
+	own := slices.DeleteFunc(slices.Clone(named), func(n *graph.Node) bool { return n.RepoPrefix != from.RepoPrefix })
+	if n := nearestType(own, from.FilePath, filePathDir); n != nil {
+		return n
+	}
+	return nearestType(named, from.FilePath, filePathDir)
+}
+
 func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string, stats *CrossRepoStats) {
 	if pythonBuiltinReceiverCall(e) {
 		stats.Unresolved++
@@ -2822,8 +2833,10 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 
 	callerRepo := cr.callerRepoPrefix(e)
 	if named, ok := kotlinImportedCandidates(e, candidates); ok {
-		// The main resolver has decided about the caller's own repository.
-		if len(named) == 0 || slices.ContainsFunc(named, func(c *graph.Node) bool { return c.RepoPrefix == callerRepo }) {
+		// The main resolver has decided about the caller's own repository. It
+		// leaves a call open that may mean a member of the caller's class.
+		if len(named) == 0 || slices.ContainsFunc(named, func(c *graph.Node) bool { return c.RepoPrefix == callerRepo }) ||
+			kotlinCallerHasMember(cr.graph, cr.cachedGetNode(e.From), candidates, cr.typeNear) {
 			stats.Unresolved++
 			return
 		}

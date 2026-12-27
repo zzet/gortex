@@ -2,6 +2,7 @@ package languages
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -140,7 +141,7 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	var calls []kotlinDeferredCall
 	var props []kotlinDeferredProperty
 	var typeUses []kotlinTypeUse
-	imports := map[string]string{}
+	imports := map[string][]string{} // the paths that each imported name stands for
 
 	parser.EachMatch(e.qAll, root, src, func(m parser.QueryResult) {
 		switch {
@@ -192,8 +193,8 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 
 		case m.Captures["import.def"] != nil:
 			e.emitImport(m, filePath, fileID, result)
-			if name, path := kotlinImportedName(m.Captures["import.def"].Node, src); name != "" {
-				imports[name] = path
+			if name, path := kotlinImportedName(m.Captures["import.def"].Node, src); name != "" && !slices.Contains(imports[name], path) {
+				imports[name] = append(imports[name], path)
 			}
 
 		case m.Captures["callm.expr"] != nil:
@@ -363,12 +364,16 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			// A function of the file or a variable can hide the import.
 			_, declared := funcOwners[c.name]
 			_, variable := scope.lookup(c.name, at)
-			if path := imports[c.name]; path != "" && !declared && !variable {
-				edge.To = "unresolved::*." + path[strings.LastIndexByte(path, '.')+1:]
+			if paths := imports[c.name]; len(paths) > 0 && !declared && !variable {
+				if len(paths) == 1 {
+					edge.To = "unresolved::*." + paths[0][strings.LastIndexByte(paths[0], '.')+1:]
+				}
 				if edge.Meta == nil {
 					edge.Meta = map[string]any{}
 				}
-				edge.Meta["kotlin_import"] = path
+				// Several paths, one per line, leave the call open: only the
+				// arguments would tell which of them it means.
+				edge.Meta["kotlin_import"] = strings.Join(paths, "\n")
 				if scope != nil && scope.inLambda {
 					edge.Meta["kotlin_lambda"] = true
 				}
@@ -398,7 +403,7 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	pkg := kotlinPackageName(root, src)
 	stampScopePkg(result, pkg)
 	for _, n := range result.Nodes {
-		if n.Kind == graph.KindFunction && pkg != "" {
+		if n.Kind == graph.KindFunction && pkg != "" && n.Meta["local"] == nil {
 			n.Meta["scope_pkg"] = pkg
 		}
 	}
@@ -739,6 +744,7 @@ func (e *KotlinExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 		// name, as a fallback after a real member lookup misses.
 		if ownerKind == "extension" {
 			meta["extension_receiver"] = owner
+			kotlinStampLocal(meta, def.Node)
 		}
 		// Companion-object members dispatch on the TYPE (`Foo.create()`),
 		// so the method is attributed to the enclosing class and flagged
@@ -825,6 +831,7 @@ func (e *KotlinExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	seen[id] = true
 	meta := map[string]any{"visibility": visibility}
 	kotlinStampModMeta(meta, isAsync, kmpRole)
+	kotlinStampLocal(meta, def.Node)
 	if doc != "" {
 		meta["doc"] = doc
 	}
@@ -842,6 +849,14 @@ func (e *KotlinExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	emitKotlinFunctionShape(id, def.Node, src, filePath, startLine1, result)
 	if body := kotlinFunctionBody(def.Node); body != nil {
 		emitKotlinAsyncSpawns(id, body, src, filePath, result)
+	}
+}
+
+// kotlinStampLocal marks a function that is declared inside another declaration,
+// such as a function body or an object expression, so that no import can name it.
+func kotlinStampLocal(meta map[string]any, def *sitter.Node) {
+	if parent := def.Parent(); parent != nil && parent.Type() != "source_file" && parent.Type() != "ERROR" {
+		meta["local"] = true
 	}
 }
 

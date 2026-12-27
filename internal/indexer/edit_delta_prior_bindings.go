@@ -124,7 +124,7 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 				if _, ok := priorBindingKinds[edge.Kind]; !ok {
 					continue
 				}
-				if edge.To == "" || graph.IsUnresolvedTarget(edge.To) || graph.IsStub(edge.To) || rustImportedCall(edge) {
+				if edge.To == "" || graph.IsUnresolvedTarget(edge.To) || graph.IsStub(edge.To) || rustImportedCall(edge) || kotlinImportedCall(edge) {
 					continue
 				}
 				// Prior lexical shadows, module shadows, and local require() bindings
@@ -184,6 +184,9 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 			seen[key] = struct{}{}
 			if edge.Meta[graph.JSLexicalBindingMeta] != nil || edge.Meta[graph.JSAmbientShadowMeta] != nil {
 				continue
+			}
+			if kotlinImportedCall(edge) {
+				continue // Kotlin has no import nodes for sameImports to compare
 			}
 			from := fresh[edge.From]
 			if from == nil {
