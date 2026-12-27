@@ -11,13 +11,14 @@ import (
 // Perl: `sub Name { ... }` for functions, `package Name;` for modules,
 // `use Name` / `require Name` for imports. Calls come in many shapes
 // (`&name`, `name()`, `Name->method`); we only chase the `name(`
-// variety to keep noise down. POD, comment lines and the text after
-// `__END__` or `__DATA__` hold no code, so they are blanked out first.
+// variety to keep noise down. POD, comment lines, here-documents and the text
+// after `__END__` or `__DATA__` hold no code, so they are blanked out first.
 var (
 	perlSubRe     = regexp.MustCompile(`(?m)^[ \t]*sub\s+(\w+)(\s*(?:\([^)]*\))?\s*;)?`)
 	perlPackageRe = regexp.MustCompile(`(?m)^[ \t]*package\s+([\w:]+)[^;{]*([;{])`)
 	perlUseRe     = regexp.MustCompile(`(?m)^[ \t]*(?:use|require)\s+([A-Za-z_][\w:]*)`)
 	perlVersionRe = regexp.MustCompile(`^v[0-9]+$`)
+	perlHeredocRe = regexp.MustCompile(`<<(?:(~?)([A-Za-z_]\w*)|(~?)[ \t]*(?:"([^"\n]+)"|'([^'\n]+)'))`)
 	perlCallRe    = regexp.MustCompile(`\b([A-Za-z_]\w*)\s*\(`)
 )
 
@@ -103,6 +104,10 @@ func (e *PerlExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	}
 
 	funcRanges := buildFuncRanges(result)
+	callerNames := make(map[string]string, len(result.Nodes))
+	for _, n := range result.Nodes {
+		callerNames[n.ID] = n.Name
+	}
 	for _, m := range perlCallRe.FindAllSubmatchIndex(src, -1) {
 		name := string(src[m[2]:m[3]])
 		if isPerlKeyword(name) {
@@ -110,7 +115,7 @@ func (e *PerlExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		}
 		line := lineAt(src, m[0])
 		callerID := findEnclosingFunc(funcRanges, line)
-		if callerID == "" || strings.HasSuffix(callerID, "::"+name) {
+		if callerID == "" || callerNames[callerID] == name {
 			continue
 		}
 		result.Edges = append(result.Edges, &graph.Edge{
@@ -150,9 +155,47 @@ func blankPerlText(src []byte) []byte {
 		if isPod && strings.HasPrefix(line, "=cut") {
 			inPod = false
 		}
-		start = end + 1
+		code := out[start:end]
+		start = min(end+1, len(out))
+		// The text of a here-document starts on the next line.
+		if stop := perlHeredocEnd(out, code, start); stop > start {
+			for i := start; i < stop; i++ {
+				if out[i] != '\n' && out[i] != '\r' {
+					out[i] = ' '
+				}
+			}
+			start = stop
+		}
 	}
 	return out
+}
+
+// perlHeredocEnd returns the offset behind the here-documents that line opens
+// and whose text starts at from. It returns from when there are none, or when
+// their closing lines are missing, as after the shift in `1 <<WIDTH`.
+func perlHeredocEnd(src, line []byte, from int) int {
+	pos := from
+	for _, m := range perlHeredocRe.FindAllSubmatch(line, -1) {
+		indented := len(m[1]) > 0 || len(m[3]) > 0
+		tag := string(m[2]) + string(m[4]) + string(m[5])
+		found := false
+		for pos < len(src) && !found {
+			end := pos
+			for end < len(src) && src[end] != '\n' {
+				end++
+			}
+			text := strings.TrimSuffix(string(src[pos:end]), "\r")
+			if indented {
+				text = strings.TrimLeft(text, " \t")
+			}
+			found = text == tag
+			pos = min(end+1, len(src))
+		}
+		if !found {
+			return from
+		}
+	}
+	return pos
 }
 
 func isPerlKeyword(s string) bool {

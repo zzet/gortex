@@ -155,3 +155,52 @@ sub after { 1 }
 		"unresolved::build": "Shape.pm::new_L13",
 	}, callers)
 }
+
+func TestPerlExtractor_Heredocs(t *testing.T) {
+	src := []byte(`package Gen;
+sub write_one {
+    print $fh <<'EOF', <<~"END";
+sub ghost { helper() }
+=head1 NAME
+__END__
+EOF
+        package Ghost;
+        END
+    done(1 <<WIDTH);
+}
+sub write_two { finish() }
+
+package Child;
+sub new { }
+package Other;
+sub new { my $self = SUPER::new(@_); init() }
+`)
+	res, err := NewPerlExtractor().Extract("Gen.pm", src)
+	require.NoError(t, err)
+
+	got := map[string][2]int{}
+	for _, n := range res.Nodes[1:] {
+		got[n.ID] = [2]int{n.StartLine, n.EndLine}
+	}
+	assert.Equal(t, map[string][2]int{
+		"Gen.pm::Gen":       {1, 13},
+		"Gen.pm::write_one": {2, 11},
+		"Gen.pm::write_two": {12, 12},
+		"Gen.pm::Child":     {14, 15},
+		"Gen.pm::new":       {15, 15},
+		"Gen.pm::Other":     {16, 18},
+		"Gen.pm::new_L17":   {17, 17},
+	}, got)
+
+	var calls [][2]string
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeCalls {
+			calls = append(calls, [2]string{ed.From, ed.To})
+		}
+	}
+	assert.Equal(t, [][2]string{
+		{"Gen.pm::write_one", "unresolved::done"},
+		{"Gen.pm::write_two", "unresolved::finish"},
+		{"Gen.pm::new_L17", "unresolved::init"},
+	}, calls)
+}
