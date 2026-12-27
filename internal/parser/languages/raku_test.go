@@ -181,3 +181,43 @@ class Shop {
 		{"shop.raku::open", "unresolved::get-page"},
 	}, calls)
 }
+
+func TestRakuExtractor_NamedToAndNegatedCalls(t *testing.T) {
+	src := []byte(`sub copy-all($x, Int() $n, Str(Cool) $s) {
+    move(:to(10), :to<archive>); # q:to/END/
+    say "q:to/END/";
+    store(qq:to:c/TXT/, Q:to<RAW>) if !is-valid($x) && ?has-any($x);
+        ghost();
+        TXT
+    sub phantom() { }
+    RAW
+    $x.?close();
+    $!callback();
+    Files::remove(nqp::unbox_s($x));
+}
+sub declared(Int $x);
+sub finish() { done-all() }
+`)
+	res, err := NewRakuExtractor().Extract("copy.raku", src)
+	require.NoError(t, err)
+
+	got := map[string][2]int{}
+	for _, n := range res.Nodes[1:] {
+		got[n.Name] = [2]int{n.StartLine, n.EndLine}
+	}
+	assert.Equal(t, map[string][2]int{"copy-all": {1, 12}, "declared": {13, 13}, "finish": {14, 14}}, got)
+
+	calls := map[string][]string{}
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeCalls {
+			calls[ed.From] = append(calls[ed.From], ed.To)
+		}
+	}
+	assert.Equal(t, map[string][]string{
+		"copy.raku::copy-all": {
+			"unresolved::move", "unresolved::store", "unresolved::is-valid", "unresolved::has-any",
+			"unresolved::*.close", "unresolved::remove",
+		},
+		"copy.raku::finish": {"unresolved::done-all"},
+	}, calls)
+}

@@ -22,7 +22,8 @@ var (
 	rakuUseRe      = regexp.MustCompile(`(?m)^[ \t]*(?:use|need|import)\s+([A-Za-z_]\w*(?:(?:::|[-'])\w+)*)`)
 	rakuVersionRe  = regexp.MustCompile(`^v[0-9]+$`)
 	rakuCallRe     = regexp.MustCompile(`([A-Za-z_]\w*(?:[-']\w+)*)\(`)
-	rakuHeredocRe  = regexp.MustCompile(`:(?:to|heredoc)\s*[/<\[('"]\s*([\w-]+)`)
+	rakuHeredocRe  = regexp.MustCompile(`(?:^|[^\w$@%&:.-])(Q|qq?)(?::!?\w+)*?:(?:to|heredoc)(?::!?\w+)*\s*[/<\[({'"]\s*([\w-]+)`)
+	rakuCoerceRe   = regexp.MustCompile(`^[A-Z][\w:'-]*\((?:[A-Z][\w:'-]*)?\)`)
 )
 
 // RakuExtractor extracts Raku source using regex.
@@ -71,7 +72,7 @@ func (e *RakuExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	types := rakuTypeRe.FindAllSubmatchIndex(src, -1)
 	for i, m := range types {
 		name := string(src[m[4]:m[5]])
-		end := rakuDeclEnd(src, m[5])
+		end := rakuDeclEnd(src, m[0], m[5])
 		kind := graph.KindType
 		switch string(src[m[2]:m[3]]) {
 		case "role":
@@ -89,7 +90,7 @@ func (e *RakuExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	names := make(map[int]bool) // where a callable is declared, not called
 	var patterns [][2]int       // the bodies of tokens, rules and regexes
 	for _, m := range rakuCallableRe.FindAllSubmatchIndex(src, -1) {
-		end := rakuDeclEnd(src, m[5])
+		end := rakuDeclEnd(src, m[0], m[5])
 		kind := graph.KindMethod
 		switch string(src[m[2]:m[3]]) {
 		case "sub":
@@ -102,7 +103,7 @@ func (e *RakuExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	}
 	for _, m := range rakuMultiRe.FindAllSubmatchIndex(src, -1) {
 		names[m[2]] = true
-		add(string(src[m[2]:m[3]]), graph.KindFunction, lineAt(src, m[0]), lineAt(src, rakuDeclEnd(src, m[3])))
+		add(string(src[m[2]:m[3]]), graph.KindFunction, lineAt(src, m[0]), lineAt(src, rakuDeclEnd(src, m[0], m[3])))
 	}
 
 	for _, m := range rakuUseRe.FindAllSubmatchIndex(src, -1) {
@@ -121,15 +122,25 @@ func (e *RakuExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	lineStarts := lineStartOffsets(src)
 	for _, m := range rakuCallRe.FindAllSubmatchIndex(src, -1) {
 		name := string(src[m[2]:m[3]])
-		if names[m[2]] || isRakuKeyword(name) ||
+		if names[m[2]] || isRakuKeyword(name) || rakuCoerceRe.Match(src[m[2]:]) ||
 			slices.ContainsFunc(patterns, func(p [2]int) bool { return m[2] >= p[0] && m[2] < p[1] }) {
 			continue
 		}
 		target := "unresolved::" + name
 		if m[2] > 0 {
+			var first byte // the one before a prefix of the name
+			if m[2] > 1 {
+				first = src[m[2]-2]
+			}
 			switch before := src[m[2]-1]; {
-			case before == '.' || before == '!' && m[2] > 1 && src[m[2]-2] == 'f':
-				target = "unresolved::*." + name // `$x.name()` or `self!name()`
+			case before == '.' || before == '?' && first == '.' || before == '!' && (isIdentByteRaku(first) || first == ')'):
+				target = "unresolved::*." + name // `$x.name()`, `$x.?name()` or `self!name()`
+			case (before == '!' || before == '?') && strings.IndexByte("$@%&:", first) < 0:
+				// `!name()` and `?name()` are calls, `$!name()` and `$?name()` are not.
+			case before == ':' && first == ':': // `Module::name()`
+				if bytes.HasSuffix(src[:m[2]], []byte("nqp::")) {
+					continue // an operation of the virtual machine
+				}
 			case strings.IndexByte("$@%&:<!?^*-'\\", before) >= 0 || before >= '0' && before <= '9':
 				continue // a variable, a named argument or a part of a longer name
 			}
@@ -148,10 +159,10 @@ func (e *RakuExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	return result, nil
 }
 
-// rakuDeclEnd returns the offset where the declaration ends whose name ends at
-// pos: its closing brace, or the end of the file when a `;` stands in place of
-// the block, as in `unit class Name;`.
-func rakuDeclEnd(src []byte, pos int) int {
+// rakuDeclEnd returns the offset where the declaration ends that starts at start
+// and whose name ends at pos: its closing brace, or a `;` in place of the block.
+// `unit class Name;` declares the rest of the file.
+func rakuDeclEnd(src []byte, start, pos int) int {
 	parens, braces := 0, 0
 	for i := pos; i < len(src); i++ {
 		switch src[i] {
@@ -167,7 +178,10 @@ func rakuDeclEnd(src []byte, pos int) int {
 			}
 		case ';':
 			if parens <= 0 && braces == 0 {
-				return len(src)
+				if slices.Contains(strings.Fields(string(src[start:pos])), "unit") {
+					return len(src)
+				}
+				return i
 			}
 		case '{':
 			if parens <= 0 {
@@ -195,7 +209,7 @@ func blankRakuText(src []byte) []byte {
 			}
 		}
 	}
-	podEnd, heredoc := "", ""
+	podEnd := ""
 	for start := 0; start < len(src); {
 		end := start
 		for end < len(src) && src[end] != '\n' {
@@ -205,11 +219,6 @@ func blankRakuText(src []byte) []byte {
 		fields := strings.Fields(text)
 		next := end + 1
 		switch {
-		case heredoc != "":
-			if text == heredoc {
-				heredoc = ""
-			}
-			blank(start, end)
 		case podEnd != "":
 			// `=begin name` ends at `=end name`, other blocks at an empty line.
 			if text == podEnd || podEnd == "\n" && text == "" {
@@ -226,16 +235,39 @@ func blankRakuText(src []byte) []byte {
 			}
 			blank(start, end)
 		default:
-			if m := rakuHeredocRe.FindSubmatch(src[start:end]); m != nil {
-				heredoc = string(m[1])
-			}
 			if stop := blankRakuLine(src, start, end, blank); stop > end {
 				next = stop
+			}
+			// The text of `q:to/END/` starts on the next line.
+			for _, m := range rakuHeredocRe.FindAllSubmatchIndex(src[start:end], -1) {
+				if out[start+m[2]] == ' ' {
+					continue // in a comment or a string
+				}
+				if stop := rakuHeredocEnd(src, next, string(src[start+m[4]:start+m[5]])); stop > next {
+					blank(next, stop)
+					next = stop
+				}
 			}
 		}
 		start = next
 	}
 	return out
+}
+
+// rakuHeredocEnd returns the offset behind the line that holds only tag, or from
+// when there is no such line.
+func rakuHeredocEnd(src []byte, from int, tag string) int {
+	for pos := from; pos < len(src); {
+		end := pos
+		for end < len(src) && src[end] != '\n' {
+			end++
+		}
+		if string(bytes.TrimSpace(src[pos:end])) == tag {
+			return min(end+1, len(src))
+		}
+		pos = end + 1
+	}
+	return from
 }
 
 // blankRakuLine blanks the comments and strings between start and end, which
