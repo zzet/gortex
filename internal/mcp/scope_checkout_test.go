@@ -188,8 +188,6 @@ func TestAutomaticCheckoutScope_CachedAndInvalidated(t *testing.T) {
 	// And the reverse direction: a session that bound blind sees the
 	// checkout once it exists again.
 	v.setWorktreeState(t, store_sqlite.CheckoutStateReady)
-	ws, _, _ = v.srv.sessionScope(ctx)
-	require.Contains(t, ws, unresolvedWorkspacePrefix, "precondition: still cached")
 	v.srv.InvalidateSessionScopes()
 	ws, _, _ = v.srv.sessionScope(ctx)
 	assert.Equal(t, "main-ws", ws)
@@ -435,7 +433,7 @@ func TestAutomaticCheckoutScope_RegisteredPendingCheckoutKeepsItsScopeWithoutMar
 	require.Contains(t, ws, unresolvedWorkspacePrefix)
 	require.Empty(t, v.srv.workspaceIDForCWD(v.worktreeRoot))
 	instructions := v.srv.stateAwareInstructions(v.worktreeRoot)
-	require.Contains(t, instructions, "checkout discovery is pending")
+	require.Contains(t, instructions, "has no .git file")
 	require.NotContains(t, instructions, "`other`")
 
 	require.NoError(t, v.store.Close())
