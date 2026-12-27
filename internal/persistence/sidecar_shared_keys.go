@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -31,14 +32,21 @@ const joinedKeysMark = "join-earlier-keys"
 // joinedTable is a table whose rows move to a shared key. Of the rows with
 // the same id, the one with the highest value in newest stays, and the others
 // go. But if text names a column, a row with another text in it stays too,
-// with a new id.
-type joinedTable struct{ name, id, newest, text string }
+// with a new id. uses is the new value of the column that counts how often the
+// row was used.
+type joinedTable struct{ name, id, newest, text, counter, uses string }
 
 var (
-	notesTable         = joinedTable{"notes", "id", "updated_at", "body"}
-	memoriesTable      = joinedTable{"memories", "id", "updated_at", "body"}
-	suppressionsTable  = joinedTable{"suppressions", "identity_key", "created_at", ""}
-	promotedToolsTable = joinedTable{"promoted_tools", "tool", "updated_at", ""}
+	notesTable = joinedTable{name: "notes", id: "id", newest: "updated_at", text: "body"}
+	// Two rows of one memory are copies: a process of an earlier version that
+	// still runs saves the memories it has loaded again, with their count. So
+	// the sum would count the same uses twice.
+	memoriesTable = joinedTable{name: "memories", id: "id", newest: "updated_at", text: "body",
+		counter: "access_count", uses: "MAX(access_count)"}
+	suppressionsTable = joinedTable{name: "suppressions", id: "identity_key", newest: "created_at",
+		counter: "hit_count", uses: "SUM(hit_count)"}
+	promotedToolsTable = joinedTable{name: "promoted_tools", id: "tool", newest: "updated_at",
+		counter: "use_count", uses: "SUM(use_count)"}
 )
 
 // JoinDaemonRows moves the rows that daemons of earlier versions saved in the
@@ -49,20 +57,20 @@ var (
 // the hashes are left. A sidecar can also hold the rows of "gortex mcp", when
 // its --cache-dir is dir. These have the key of the project's own path and
 // must stay. If there are any, only the keys of daemons that ran in one of
-// folders are known for certain, and JoinDaemonRows returns the others.
-func JoinDaemonRows(dir string, folders []string) (left []string, err error) {
+// folders are known for certain, and the others are left.
+func JoinDaemonRows(dir string, folders []string) (moved, left []string, err error) {
 	s, err := OpenSidecar(DefaultSidecarPath(dir))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	key := RepoCacheKey(DaemonScope)
 	if s.migrationDone(key, joinedKeysMark) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	tables := []joinedTable{notesTable, memoriesTable, suppressionsTable, promotedToolsTable}
-	keys, err := s.keysExcept(dir, key, tables)
+	keys, err := s.earlierKeys(dir, key, tables)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	keys, left = daemonKeys(dir, keys, folders)
 	importErr := errors.Join(s.importLegacyNotesOf(dir, keys), s.importLegacyMemoriesOf(dir, keys))
@@ -70,7 +78,8 @@ func JoinDaemonRows(dir string, folders []string) (left []string, err error) {
 	if importErr != nil {
 		mark = "" // the next start tries the file again
 	}
-	return left, errors.Join(importErr, s.joinKeys(keys, key, mark, tables))
+	moved, err = s.joinKeys(keys, key, mark, tables)
+	return moved, left, errors.Join(importErr, err)
 }
 
 // JoinGlobalMemories moves the memories in the sidecar of dir to the key of
@@ -83,51 +92,57 @@ func JoinGlobalMemories(dir string) error {
 	}
 	key := RepoCacheKey(GlobalMemoryScope)
 	tables := []joinedTable{memoriesTable}
-	keys, err := s.keysExcept(dir, key, tables)
+	keys, err := s.earlierKeys(dir, key, tables)
 	if err != nil || len(keys) == 0 {
 		return err
 	}
-	return errors.Join(s.importLegacyMemoriesOf(dir, keys), s.joinKeys(keys, key, "", tables))
+	importErr := s.importLegacyMemoriesOf(dir, keys)
+	_, err = s.joinKeys(keys, key, "", tables)
+	return errors.Join(importErr, err)
 }
 
-// keysExcept returns the keys other than key that have rows in tables, or
+// earlierKeys returns the keys other than key that have rows in tables, or
 // notes or memories in the files of a version before the sidecar.
-func (s *SidecarStore) keysExcept(dir, key string, tables []joinedTable) ([]string, error) {
-	seen := map[string]bool{key: true}
-	var keys []string
-	add := func(k string) {
-		if !seen[k] {
-			seen[k] = true
-			keys = append(keys, k)
-		}
-	}
-	for _, t := range tables {
-		rows, err := s.db.Query(`SELECT DISTINCT repo_key FROM ` + t.name + ` ORDER BY repo_key`)
-		if err != nil {
-			return nil, fmt.Errorf("persistence: keys of %s: %w", t.name, err)
-		}
-		for rows.Next() {
-			var k string
-			if err := rows.Scan(&k); err != nil {
-				_ = rows.Close()
-				return nil, fmt.Errorf("persistence: keys of %s: %w", t.name, err)
-			}
-			add(k)
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return nil, fmt.Errorf("persistence: keys of %s: %w", t.name, err)
-		}
+func (s *SidecarStore) earlierKeys(dir, key string, tables []joinedTable) ([]string, error) {
+	keys, err := keysOfRows(s.db, tables)
+	if err != nil {
+		return nil, fmt.Errorf("persistence: earlier keys: %w", err)
 	}
 	folders, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("persistence: earlier keys: %w", err)
 	}
 	for _, folder := range folders {
-		if k := folder.Name(); strings.HasSuffix(k, "_latest") && hasFile(filepath.Join(dir, k), notesFile, memoriesFile) {
-			add(k)
+		if k := folder.Name(); strings.HasSuffix(k, "_latest") && !slices.Contains(keys, k) &&
+			hasFile(filepath.Join(dir, k), notesFile, memoriesFile) {
+			keys = append(keys, k)
 		}
 	}
-	return keys, nil
+	return slices.DeleteFunc(keys, func(k string) bool { return k == key }), nil
+}
+
+// keysOfRows returns the keys that have rows in tables.
+func keysOfRows(db interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+}, tables []joinedTable) ([]string, error) {
+	var parts []string
+	for _, t := range tables {
+		parts = append(parts, `SELECT repo_key FROM `+t.name)
+	}
+	rows, err := db.Query(strings.Join(parts, ` UNION `) + ` ORDER BY repo_key`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
 }
 
 // daemonKeys returns which of keys belong to daemons, and the ones that may
@@ -184,30 +199,42 @@ func (s *SidecarStore) importLegacyMemoriesOf(dir string, keys []string) error {
 }
 
 // joinKeys moves the rows of tables from the keys in from to the key to, in
-// one transaction, and records mark for to unless it is empty.
-func (s *SidecarStore) joinKeys(from []string, to, mark string, tables []joinedTable) error {
+// one transaction, and records mark for to unless it is empty. It returns
+// the keys that had rows, and writes nothing if there are none and no mark.
+func (s *SidecarStore) joinKeys(from []string, to, mark string, tables []joinedTable) (moved []string, err error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	defer func() {
+		if err != nil {
+			moved, err = nil, fmt.Errorf("persistence: join earlier keys: %w", err)
+		}
+	}()
 	tx, err := s.db.Begin()
 	if err != nil {
-		return fmt.Errorf("persistence: join earlier keys: %w", err)
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }() // no-op once Commit succeeds
 
-	if len(from) > 0 {
-		if err := joinRows(tx, from, to, tables); err != nil {
-			return fmt.Errorf("persistence: join earlier keys: %w", err)
+	keys, err := keysOfRows(tx, tables)
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range keys {
+		if slices.Contains(from, key) {
+			moved = append(moved, key)
+		}
+	}
+	if len(moved) > 0 {
+		if err := joinRows(tx, moved, to, tables); err != nil {
+			return nil, err
 		}
 	}
 	if mark != "" {
 		if err := setMigrationMark(tx, to, mark); err != nil {
-			return fmt.Errorf("persistence: join earlier keys: %w", err)
+			return nil, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("persistence: join earlier keys: %w", err)
-	}
-	return nil
+	return moved, tx.Commit()
 }
 
 func joinRows(tx *sql.Tx, from []string, to string, tables []joinedTable) error {
@@ -215,6 +242,7 @@ func joinRows(tx *sql.Tx, from []string, to string, tables []joinedTable) error 
 	for _, key := range from {
 		args = append(args, key)
 	}
+	earlier := `(?` + strings.Repeat(`,?`, len(from)-1) + `)`
 	all := `(?` + strings.Repeat(`,?`, len(from)) + `)`
 
 	for _, t := range tables {
@@ -236,6 +264,19 @@ func joinRows(tx *sql.Tx, from []string, to string, tables []joinedTable) error 
 				return fmt.Errorf("%s: %w", t.name, err)
 			}
 		}
+		if t.counter != "" {
+			if _, err := tx.Exec(`
+				UPDATE `+t.name+` SET `+t.counter+` = joined.uses
+				FROM (
+					SELECT repo_key AS key, `+t.id+` AS id, ROW_NUMBER()`+order+` AS place,
+						`+t.uses+` OVER (PARTITION BY `+t.id+`) AS uses
+					FROM `+t.name+` WHERE repo_key IN `+all+`
+				) AS joined
+				WHERE place = 1 AND `+t.name+`.repo_key = joined.key AND `+t.name+`.`+t.id+` = joined.id
+					AND `+t.counter+` <> joined.uses`, args...); err != nil {
+				return fmt.Errorf("%s: %w", t.name, err)
+			}
+		}
 		if _, err := tx.Exec(`
 			DELETE FROM `+t.name+` WHERE (repo_key, `+t.id+`) IN (
 				SELECT repo_key, `+t.id+` FROM (
@@ -245,8 +286,7 @@ func joinRows(tx *sql.Tx, from []string, to string, tables []joinedTable) error 
 			)`, args...); err != nil {
 			return fmt.Errorf("%s: %w", t.name, err)
 		}
-		if _, err := tx.Exec(`UPDATE `+t.name+` SET repo_key = ? WHERE repo_key IN `+all,
-			append([]any{to}, args...)...); err != nil {
+		if _, err := tx.Exec(`UPDATE `+t.name+` SET repo_key = ? WHERE repo_key IN `+earlier, args...); err != nil {
 			return fmt.Errorf("%s: %w", t.name, err)
 		}
 	}
@@ -263,6 +303,9 @@ func joinSessionEpochs(tx *sql.Tx, args []any, all string) error {
 	if err := tx.QueryRow(`SELECT COALESCE(MAX(session_epoch), 0) FROM tool_surface_meta WHERE repo_key IN `+all,
 		args...).Scan(&epoch); err != nil {
 		return fmt.Errorf("tool_surface_meta: %w", err)
+	}
+	if epoch == 0 {
+		return nil
 	}
 	const own = `COALESCE((SELECT session_epoch FROM tool_surface_meta AS m
 		WHERE m.repo_key = promoted_tools.repo_key), last_used_epoch)`

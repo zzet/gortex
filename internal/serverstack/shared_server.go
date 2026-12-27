@@ -282,10 +282,14 @@ func joinDaemonRows(dir string, global *config.GlobalConfig, logger *zap.Logger)
 	if home, err := os.UserHomeDir(); err == nil {
 		folders = append(folders, home)
 	}
-	left, err := persistence.JoinDaemonRows(dir, folders)
+	moved, left, err := persistence.JoinDaemonRows(dir, folders)
 	if err != nil {
 		logger.Warn("could not take over all notes and memories of an earlier version; the next start tries again",
 			zap.String("dir", dir), zap.Error(err))
+	}
+	if len(moved) > 0 {
+		logger.Info("took over the notes and memories of an earlier version",
+			zap.String("dir", dir), zap.Strings("keys", moved))
 	}
 	if len(left) > 0 {
 		logger.Info("left notes and memories where they are that may belong to a single project",
