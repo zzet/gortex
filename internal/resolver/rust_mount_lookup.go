@@ -38,7 +38,7 @@ func (idx *rustMountIndex) source(site rustMountSite) *rustMountSource {
 			if site.scope == "" && n.Meta["rust_root_function"] != true {
 				continue
 			}
-		case graph.KindType:
+		case graph.KindType, graph.KindInterface:
 		default:
 			continue
 		}
@@ -102,6 +102,13 @@ func (idx *rustMountIndex) lookup(caller, m *rustTestModule, p string, depth int
 		return nil, true
 	}
 	head, tail, qualified := strings.Cut(p, "::")
+	if unit, ok := strings.CutSuffix(head, "#unit"); ok {
+		decl, known := idx.lookup(caller, m, unit, depth+1)
+		if decl == nil || decl.Meta["rust_unit_struct"] != true {
+			return nil, known
+		}
+		head = unit
+	}
 	switch head {
 	case "crate":
 		return idx.lookup(caller, m.root, tail, depth+1)
@@ -267,27 +274,15 @@ func (idx *rustMountIndex) typeMethod(owner *graph.Node, step string, ownerModul
 	}
 	if match == nil && !ambiguous {
 		plausible := false
-		var traits map[string]bool
+		var defaults []*graph.Node
 		for _, n := range idx.g.FindNodesByNameInRepo(step, owner.RepoPrefix) {
 			if n == nil || n.Kind != graph.KindMethod || n.Language != "rust" {
 				continue
 			}
 			receiver, _ := n.Meta["receiver"].(string)
 			if n.Meta["trait_decl"] == "true" {
-				if traits == nil {
-					traits = make(map[string]bool)
-					for _, e := range idx.g.GetOutEdges(owner.ID) {
-						if e.Kind == graph.EdgeImplements {
-							traits[e.To] = true
-						}
-					}
-				}
-				// Only the trait's identity can establish a default. A
-				// name-only implements edge cannot disprove one either.
-				if traits[n.FilePath+"::"+receiver] {
-					consider(n)
-				} else if traits[graph.UnresolvedMarker+receiver] {
-					plausible = true
+				if n.Meta["rust_default_method"] == true {
+					defaults = append(defaults, n)
 				}
 				continue
 			}
@@ -326,6 +321,31 @@ func (idx *rustMountIndex) typeMethod(owner *graph.Node, step string, ownerModul
 				consider(n)
 			}
 		}
+		// A concrete impl takes precedence over every trait default.
+		if match == nil && !ambiguous && len(defaults) != 0 {
+			traits := idx.g.GetOutEdges(owner.ID)
+			for _, candidate := range defaults {
+				name := nodeReceiverType(candidate)
+				id := candidate.FilePath + "::" + name
+				direct := false
+				for _, edge := range traits {
+					if edge.Kind == graph.EdgeImplements {
+						direct = direct || edge.To == id
+						plausible = plausible || graph.UnresolvedName(edge.To) == name
+					}
+				}
+				if direct {
+					consider(candidate)
+					continue
+				}
+				owners := idx.traitImplsFor(ownerModule.root, id)
+				if owners[owner.ID] {
+					consider(candidate)
+				} else if owners[owner.Name] {
+					plausible = true
+				}
+			}
+		}
 		ambiguous = ambiguous || match == nil && plausible
 	}
 	result := rustMethodResult{state: rustMethodMiss}
@@ -337,6 +357,48 @@ func (idx *rustMountIndex) typeMethod(owner *graph.Node, step string, ownerModul
 	}
 	idx.methodCache[key] = result
 	return result.node, result.state
+}
+
+// Empty split impls have no owner node in their source file. Resolve
+// their file-owned inheritance references once per trait and crate root.
+// A bare name in the result marks inconclusive evidence, never a match.
+func (idx *rustMountIndex) traitImplsFor(root *rustTestModule, id string) map[string]bool {
+	key := root.file + "\x00" + id
+	if known, ok := idx.traitImpls[key]; ok {
+		return known
+	}
+	owners := make(map[string]bool)
+	idx.traitImpls[key] = owners
+	trait := idx.g.GetNode(id)
+	if trait == nil || trait.Kind != graph.KindInterface {
+		return owners
+	}
+	ids := append(graph.UnresolvedNameCandidateIDs(trait), id)
+	for _, edges := range graph.InEdgesByNodeIDsOfKinds(idx.g, ids, []graph.EdgeKind{graph.EdgeReferences}) {
+		for _, e := range edges {
+			paths, _ := e.Meta["rust_impl_owner"].(string)
+			if paths == "" || rustCrateOf(e.FilePath) != rustCrateOf(root.file) {
+				continue
+			}
+			traitPath, _ := e.Meta["rust_impl_trait"].(string)
+			modules := idx.libraryModules(root, rustMountSite{file: e.FilePath})
+			for _, m := range modules {
+				decl, known := idx.lookup(m, m, traitPath, 0)
+				if known && (decl == nil || decl.ID != id) {
+					continue
+				}
+				for path := range strings.SplitSeq(paths, "\n") {
+					owner, resolved := idx.lookup(m, m, path, 0)
+					if !known || !resolved || len(modules) != 1 {
+						owners[rustUseBindingName(path)] = true
+					} else if owner != nil && owner.Kind == graph.KindType {
+						owners[owner.ID] = true
+					}
+				}
+			}
+		}
+	}
+	return owners
 }
 
 func (m *rustTestModule) visible(caller *rustTestModule, item *graph.Node) bool {

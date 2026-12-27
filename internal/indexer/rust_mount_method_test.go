@@ -15,11 +15,10 @@ func mountMethodSave(t *testing.T, idx *Indexer, dir, file, body string) {
 	require.NoError(t, idx.IndexFile(filepath.Join(dir, file)))
 }
 
-// A default trait method has no concrete impl method to find: the
-// mount lookup must answer unknown (owner implements the trait), not
-// proven-absent, so the generic link to the trait declaration
-// survives — fresh and after a library save. A type that does not
-// implement the trait gets no such preservation.
+// A default trait method has no concrete impl method to find: mount
+// binds the trait declaration only on exact implements evidence for
+// the owner — fresh and after a library save. A type that does not
+// implement the trait is proven absent, so its guessed link drops.
 func TestRustMountMethodDefaultTraitMethodKept(t *testing.T) {
 	const lib = `pub trait Decide { fn decide(&self) -> bool { true } }
 pub struct Book;
@@ -42,6 +41,56 @@ pub fn plain(p: &Plain) { p.decide(); }`,
 	mountMethodSave(t, idx, dir, "app/src/lib.rs", "// library\n"+lib)
 	require.Contains(t, mountEvidenceCalls(t, g, "app/tests/common/mod.rs::scenario"), traitMethod)
 	require.NotContains(t, mountEvidenceCalls(t, g, "app/tests/common/mod.rs::plain"), traitMethod)
+}
+
+// The impl file has no Book node and its empty body emits no concrete
+// method. The imported owner, not a homonym, receives the default.
+func TestRustMountSplitTraitDefault(t *testing.T) {
+	const impl = "app/src/decisions.rs"
+	const fixture = "app/tests/common/mod.rs"
+	const target = "app/src/lib.rs::Decide.decide"
+	const imports = "use crate::{Book, Decide, Other};\n"
+	dir := t.TempDir()
+	idx := newRustMountIndexer(t, dir, map[string]string{
+		"app/Cargo.toml": rustMountParityManifest,
+		"app/src/lib.rs": `pub trait Decide { fn decide(&self) -> bool { true } }
+pub struct Book;
+pub struct Other;
+pub mod decoy;
+mod decisions;`,
+		"app/src/decoy.rs": "pub struct Book;",
+		impl:               imports + "impl Decide for Book {}",
+		fixture: `use app::{Book, Decide, Other};
+use app::decoy::Book as Decoy;
+pub fn typed(b: &Book) { b.decide(); }
+pub fn unit() { let b = Book; b.decide(); }
+pub fn other(b: &Other) { b.decide(); }
+pub fn wrong(b: &Decoy) { b.decide(); }`,
+		"app/tests/profile.rs":  "#[path = \"common/mod.rs\"] mod common;\n#[test] fn run() {}",
+		"app/tests/ordinary.rs": "use app::{Book, Decide};\nfn probe(b: &Book) { b.decide(); }",
+	})
+	check := func(book, other bool) {
+		t.Helper()
+		for caller, want := range map[string]bool{
+			fixture + "::typed": book, fixture + "::other": other, fixture + "::wrong": false,
+			"app/tests/ordinary.rs::probe": book,
+		} {
+			calls := mountEvidenceCalls(t, idx.graph, caller)
+			if want {
+				require.Contains(t, calls, target, caller)
+			} else {
+				require.NotContains(t, calls, target, caller)
+			}
+		}
+	}
+	check(true, false)
+	require.Contains(t, mountEvidenceCalls(t, idx.graph, fixture+"::unit"), target)
+	mountMethodSave(t, idx, dir, impl, imports+"impl Decide for Other {} impl Decide for Book {}")
+	check(true, true)
+	mountMethodSave(t, idx, dir, impl, "impl crate::Decide for crate::Other {}")
+	check(false, true)
+	mountMethodSave(t, idx, dir, impl, imports+"impl Decide for Book {}")
+	check(true, false)
 }
 
 // Adjacent supertrait shape: the default method is declared on the
@@ -94,4 +143,18 @@ func TestRustMountMethodReexportedOwnerProven(t *testing.T) {
 	require.Contains(t, mountEvidenceCalls(t, g, scenario), impl)
 	require.NotContains(t, mountEvidenceCalls(t, g, scenario), "app/src/decoy_impl.rs::Book.decide")
 	require.NotContains(t, mountEvidenceCalls(t, g, scenario), "app/src/decoy_impl2.rs::Book.decide")
+}
+
+// A concrete method must win even if an empty impl provides a default
+// under the same name elsewhere in the crate.
+func TestRustMountSplitTraitPrefersInherent(t *testing.T) {
+	g := indexRustMounts(t, map[string]string{
+		"app/Cargo.toml":          rustMountParityManifest,
+		"app/src/lib.rs":          "pub trait Decide { fn decide(&self) {} }\npub struct Book;\nmod traits; mod specific;",
+		"app/src/traits.rs":       "use crate::{Book, Decide};\nimpl Decide for Book {}",
+		"app/src/specific.rs":     "use crate::Book;\nimpl Book { pub fn decide(&self) {} }",
+		"app/tests/profile.rs":    "#[path = \"common/mod.rs\"] mod common;",
+		"app/tests/common/mod.rs": "use app::{Book, Decide};\npub fn probe(b: &Book) { b.decide(); }",
+	})
+	require.Equal(t, []string{"app/src/specific.rs::Book.decide"}, mountEvidenceCalls(t, g, "app/tests/common/mod.rs::probe"))
 }

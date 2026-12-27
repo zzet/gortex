@@ -49,6 +49,7 @@ type rustMountIndex struct {
 	packageDirs  map[string]bool              // package dirs whose root set was fully computed
 	packageRoots map[string]int               // processed package dir -> live root count
 	methodCache  map[string]rustMethodResult  // owner ID + step -> impl method verdict
+	traitImpls   map[string]map[string]bool   // root + trait ID -> implementing owner IDs
 	pathSources  map[string]bool              // files containing #[path] and their ancestor directories
 }
 
@@ -150,6 +151,7 @@ func indexRustTestMounts(g graph.Store, files rustMountFiles) *rustMountIndex {
 	idx.rootFiles = make(map[string]bool)
 	idx.packageDirs = make(map[string]bool)
 	idx.packageRoots = make(map[string]int)
+	idx.traitImpls = make(map[string]map[string]bool)
 	if exact {
 		idx.loadScoped(scoped.scope, g.GetInEdgesByNodeIDs(annotations), files)
 		return idx

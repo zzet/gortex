@@ -123,7 +123,7 @@ func (idx *rustMountIndex) reconcile(delta *rustMountDelta, site rustMountSite, 
 		mods := idx.modules[site]
 		for _, m := range mods {
 			item, known := idx.lookup(m, m, k.expr, 0)
-			if item != nil && !((k.kind == graph.EdgeReferences && item.Kind != graph.KindType) ||
+			if item != nil && !((k.kind == graph.EdgeReferences && item.Kind != graph.KindType && item.Kind != graph.KindInterface) ||
 				(k.kind == graph.EdgeCalls && item.Kind != graph.KindFunction && item.Kind != graph.KindMethod)) {
 				wanted[item.ID] = append(wanted[item.ID], m.root.file)
 				continue
@@ -197,6 +197,9 @@ func (idx *rustMountIndex) expression(e *graph.Edge) string {
 	}
 	receiver, _ := e.Meta["receiver_type"].(string)
 	chain, _ := e.Meta["rust_recv_expr"].(string)
+	if strings.HasSuffix(chain, "#unit") {
+		receiver = chain
+	}
 	factory := strings.Contains(chain, "::")
 	if receiver == "" && !factory && e.Meta["rust_bare_call"] != true && e.Meta["ref_context"] != "static_access" {
 		return ""
