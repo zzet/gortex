@@ -1770,7 +1770,10 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		freshFuncs := cloneFuncNodes(nodes)
 		if len(oldFuncIDs) > 0 || len(freshFuncs) > 0 {
 			if idx.cloneIndex != nil && idx.cloneIndex.Ready() {
-				idx.cloneIndex.EvictFuncs(idx.graph, oldFuncIDs)
+				if err := idx.cloneIndex.EvictFuncs(idx.graph, oldFuncIDs); err != nil {
+					idx.logger.Warn("delete of evicted clone rows failed; old rows stay",
+						zap.String("repo", idx.repoPrefix), zap.Error(err))
+				}
 				idx.cloneIndex.UpdateFuncs(idx.graph, idx.repoPrefix, freshFuncs, idx.cloneThreshold())
 			} else if idx.cloneIndex != nil {
 				idx.cloneIndex.MarkPending()
