@@ -938,13 +938,26 @@ func (idx *rustScopeIndex) ownerPath(caller *graph.Node, owner string) (string, 
 			return owner, false, true
 		}
 	}
-	// Keep the module named by an explicit import. Two modules can
-	// both re-export inner::Config relative to different parents.
-	if use, found := aliases.rootUses[rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath, name: head}]; found {
-		return joinRustUsePath(use.source, tail), true, !use.ambiguous
+	use, imported := aliases.rootUses[rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath, name: head}]
+	if imported && use.ambiguous {
+		return "", true, false
 	}
 	if !qualified {
-		return aliases.resolve(caller, owner)
+		// A Self result belongs to this impl. A re-export elsewhere in
+		// the crate must not move its next hop to a sibling module.
+		if !imported && rustBaseTypeName(nodeReceiverType(caller)) == owner {
+			return owner, false, true
+		}
+		path, aliased, ok := aliases.resolve(caller, owner)
+		// Follow actual renames (Pattern -> RegexLiteral -> Literal),
+		// but keep an explicit module qualifier for same-name exports:
+		// a and b may each re-export their own inner::Config.
+		if !imported || ok && aliased && rustUseBindingName(path) != rustUseBindingName(use.source) {
+			return path, aliased, ok
+		}
+	}
+	if imported {
+		return joinRustUsePath(use.source, tail), true, true
 	}
 	return owner, false, true
 }
