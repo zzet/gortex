@@ -58,6 +58,7 @@ var extractorVersions = map[string]int{
 	"kotlin":     4,  // receivers that name a parameter or a constructor property carry its declared type, and bare calls in an extension function carry the extended type (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls; a class's or object's bare supertypes and `by` delegations emit declared implements edges)
 	"dart":       3,  // HTTP consumers record host/external metadata and skip unresolved dynamic root calls (was: a type's `implements` clause emits declared implements edges)
 	"solidity":   2,  // names that only start like a sized type, such as interestRate or internalTransfer, keep their variable and calls (was: unversioned, the implicit baseline 1)
+	"clojure":    2,  // definitions and namespaces with metadata before the name, such as `(defn ^:private f [x] x)`, are indexed (was: unversioned, the implicit baseline 1)
 	"objc":       3,  // the same method in a second @implementation gets its own node and keeps its calls
 	"objcpp":     3,  // .mm files run the Objective-C extractor: a repeated method in a second @implementation gets its own node
 	"makefile":   2,  // the same recipe call eight lines apart keeps both call edges
@@ -169,6 +170,10 @@ var extractorSaltExtLang = map[string]string{
 	".kts":    "kotlin",
 	".scala":  "scala",
 	".sol":    "solidity",
+	".clj":    "clojure",
+	".cljs":   "clojure",
+	".cljc":   "clojure",
+	".edn":    "clojure",
 	".m":      "objc",
 	".mm":     "objcpp",
 	".lua":    "lua",
