@@ -6374,6 +6374,9 @@ func (idx *Indexer) indexFile(
 	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges, resolutionStale); !delta.empty() {
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
 	}
+	if change, ok := pythonReexportChange(graphPath, priorNodes, result.Nodes); ok {
+		bindingCallers = append(bindingCallers, idx.parkPythonReexportDependents([]resolver.PythonReexportChange{change}, markerBatch)...)
+	}
 	bindingCallers = append(bindingCallers, idx.parkReturnedImports(graphPath, priorNodes, result.Nodes, markerBatch)...)
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
 	// No subsequent stage reads source bytes or the parse tree. Release both

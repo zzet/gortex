@@ -384,6 +384,14 @@ const (
 	PyReexportsMeta          = "py_reexports"
 	PyRelativeReexportSource = "./"
 	PyReexportStar           = "*"
+	// PyReexportViaMeta names the edge metadata a Python call or import
+	// binding carries when it was bound through re-exports: the IDs of the
+	// __init__ file nodes the lookup read, sorted and joined by "\n". A save
+	// that changes one of their re-exports finds the edges by it (#3062).
+	// PyReexportStubMeta keeps the edge's unresolved target, so the save can
+	// park it as it was extracted.
+	PyReexportViaMeta  = "py_reexport_via"
+	PyReexportStubMeta = "py_reexport_stub"
 )
 
 // AppendJSBinding encodes one identifier pair. Unrenamed bindings need only

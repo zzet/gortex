@@ -3,7 +3,12 @@
 package indexer
 
 import (
+	"fmt"
+	"maps"
+	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -207,39 +212,137 @@ def cycle_qual():
 	}
 }
 
-// Known gap, closed by #3062: a save that removes a re-export doesn't
-// re-resolve the calls bound through it, so they keep their old target,
-// while a fresh index of the same files leaves the call on
-// `external-call::dep::pkg.fetch`. #3062 flips the first assertion after the
-// save to match the fresh index.
-func TestPythonReexportRemovedBySaveKeepsOldTarget(t *testing.T) {
-	files := map[string]string{
+// A save that changes what a package's __init__.py re-exports leaves the
+// calls and import bindings bound through it as a fresh index of the same tree
+// does (#3062): a re-export removed or retargeted at either level of a chain,
+// an __init__.py deleted, a caller saved first so its binding was reused, and
+// a re-export source written as an absolute module. A save that leaves the
+// re-exports as they were keeps the calls where they are.
+func TestPythonReexportChangedBySaveMatchesFreshIndex(t *testing.T) {
+	base := map[string]string{
 		"pkg/__init__.py":     "from .sub import fetch\n",
 		"pkg/sub/__init__.py": "from .impl import load as fetch\n",
 		"pkg/sub/impl.py":     "def load(url):\n    return url\n",
-		"tests/test_use.py":   "from pkg import fetch\n\n\ndef use():\n    return fetch(\"u\")\n",
+		"pkg/sub/api.py":      "def get(url):\n    return url\n",
+		"tests/test_use.py": "from pkg import fetch\nimport pkg\n\n\n" +
+			"def use():\n    return fetch(\"u\")\n\n\ndef qual():\n    return pkg.fetch(\"u\")\n",
 	}
-	const caller = "repo/tests/test_use.py::use"
-	for _, storeKind := range []string{"memory", "sqlite"} {
-		t.Run(storeKind, func(t *testing.T) {
-			dir := t.TempDir()
-			for rel, body := range files {
-				writeFileMk(t, filepath.Join(dir, rel), body)
+	const gone = "" // a step that deletes the file
+	type step map[string]string
+	cases := []struct {
+		name  string
+		base  map[string]string
+		steps []step
+		moves bool // the save changes where the calls go
+	}{
+		{name: "removed below", steps: []step{{"pkg/sub/__init__.py": "# fetch is gone\n"}}, moves: true},
+		{name: "retargeted below", steps: []step{{"pkg/sub/__init__.py": "from .api import get as fetch\n"}}, moves: true},
+		{name: "removed above", steps: []step{{"pkg/__init__.py": "# fetch is gone\n"}}, moves: true},
+		{name: "deleted below", steps: []step{{"pkg/sub/__init__.py": gone}}, moves: true},
+		{name: "caller saved first", steps: []step{
+			{"tests/test_use.py": base["tests/test_use.py"] + "# saved\n"},
+			{"pkg/sub/__init__.py": "# fetch is gone\n"},
+		}, moves: true},
+		{name: "absolute source", base: map[string]string{"pkg/__init__.py": "from pkg.sub import fetch\n"},
+			steps: []step{{"pkg/sub/__init__.py": "from .api import get as fetch\n"}}, moves: true},
+		{name: "re-exports unchanged", steps: []step{{"pkg/sub/__init__.py": "# a comment\nfrom .impl import load as fetch\n"}}},
+	}
+	refs := func(store graph.Store) []string {
+		out := []string{}
+		for _, from := range []string{"repo/tests/test_use.py::use", "repo/tests/test_use.py::qual"} {
+			for _, to := range pythonCallTargets(store, from) {
+				out = append(out, from+" -> "+to)
 			}
-			store, idx := indexPythonRepo(t, storeKind, dir)
-			require.Equal(t, []string{"repo/pkg/sub/impl.py::load"}, pythonCallTargets(store, caller))
-
-			sub := filepath.Join(dir, "pkg/sub/__init__.py")
-			writeFileMk(t, sub, "# fetch is gone\n")
-			require.NoError(t, idx.IndexFile(sub))
-			assert.Equal(t, []string{"repo/pkg/sub/impl.py::load"}, pythonCallTargets(store, caller),
-				"known gap (#3062): the save keeps the old target")
-
-			fresh, _ := indexPythonRepo(t, storeKind, dir)
-			assert.Equal(t, []string{"external-call::dep::pkg.fetch"}, pythonCallTargets(fresh, caller),
-				"the target #3062 has to reach")
-		})
+		}
+		for _, e := range store.GetOutEdges("repo/tests/test_use.py") {
+			if e.Kind == graph.EdgeImports {
+				out = append(out, "import -> "+e.To)
+			}
+		}
+		sort.Strings(out)
+		return out
 	}
+	for _, tc := range cases {
+		for _, storeKind := range []string{"memory", "sqlite"} {
+			for _, batch := range []bool{false, true} {
+				name := fmt.Sprintf("%s/%s/batch=%v", tc.name, storeKind, batch)
+				t.Run(name, func(t *testing.T) {
+					dir := t.TempDir()
+					files := maps.Clone(base)
+					maps.Copy(files, tc.base)
+					for rel, body := range files {
+						writeFileMk(t, filepath.Join(dir, rel), body)
+					}
+					store, idx := indexPythonRepo(t, storeKind, dir)
+					before := refs(store)
+					require.Contains(t, before, "repo/tests/test_use.py::use -> repo/pkg/sub/impl.py::load")
+					require.Contains(t, before, "repo/tests/test_use.py::qual -> repo/pkg/sub/impl.py::load")
+					for _, st := range tc.steps {
+						rels := slices.Sorted(maps.Keys(st))
+						for _, rel := range rels {
+							abs := filepath.Join(dir, rel)
+							if st[rel] == gone {
+								require.NoError(t, os.Remove(abs))
+							} else {
+								writeFileMk(t, abs, st[rel])
+							}
+						}
+						if batch || slices.Contains(slices.Collect(maps.Values(st)), gone) {
+							_, err := idx.IncrementalReindexPaths(dir, rels)
+							require.NoError(t, err)
+						} else {
+							for _, rel := range rels {
+								require.NoError(t, idx.IndexFile(filepath.Join(dir, rel)))
+							}
+						}
+					}
+					fresh, _ := indexPythonRepo(t, storeKind, dir)
+					want := refs(fresh)
+					assert.Equal(t, want, refs(store), "the save matches a fresh index")
+					if tc.moves {
+						assert.NotEqual(t, before, want, "the case changes where the calls go")
+					} else {
+						assert.Equal(t, before, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// Only a change to what an __init__.py re-exports counts: other files, and
+// saves that keep the re-exports, read nothing.
+func TestPythonReexportChangeNeedsAChangedReexport(t *testing.T) {
+	file := func(id string, reexports map[string]any) []*graph.Node {
+		n := &graph.Node{ID: id, Kind: graph.KindFile, FilePath: id, Meta: map[string]any{}}
+		if reexports != nil {
+			n.Meta[graph.PyReexportsMeta] = reexports
+		}
+		return []*graph.Node{n}
+	}
+	const init = "repo/pkg/__init__.py"
+	was := map[string]any{"get": "./pkg/api#get", "load": "./pkg/impl#load"}
+	_, ok := pythonReexportChange(init, file(init, was), file(init, maps.Clone(was)))
+	assert.False(t, ok, "unchanged")
+	_, ok = pythonReexportChange("repo/pkg/api.py", file("repo/pkg/api.py", was), file("repo/pkg/api.py", nil))
+	assert.False(t, ok, "not an __init__.py")
+	_, ok = pythonReexportChange(init, file(init, nil), file(init, was))
+	assert.False(t, ok, "nothing was bound through it before")
+
+	now := map[string]any{"get": "./pkg/other#get"}
+	change, ok := pythonReexportChange(init, file(init, was), file(init, now))
+	require.True(t, ok)
+	assert.Equal(t, []string{"get", "load"}, change.Names, "retargeted and removed")
+
+	now = maps.Clone(was)
+	now[graph.PyReexportStar] = "./pkg/more#*"
+	change, ok = pythonReexportChange(init, file(init, was), file(init, now))
+	require.True(t, ok)
+	assert.Equal(t, []string{"get", "load"}, change.Names, "a star import may shadow any of them")
+
+	change, ok = pythonReexportChange(init, file(init, was), nil)
+	require.True(t, ok, "deleted")
+	assert.Equal(t, init, change.Init.ID)
 }
 
 func indexPythonRepo(t *testing.T, storeKind, dir string) (graph.Store, *Indexer) {
@@ -275,4 +378,16 @@ func pythonCallTargets(store graph.Store, from string) []string {
 		}
 	}
 	return out
+}
+
+// The save parks only this repository's references: another repository's,
+// and one marked cross-repo, are left to that repository and the cross-repo
+// pass.
+func TestPythonReexportParkingKeepsOtherRepositories(t *testing.T) {
+	idx := New(graph.New(), newTestRegistry(), config.Default().Index, zap.NewNop())
+	idx.SetRepoPrefix("repo")
+	assert.True(t, idx.ownReference(&graph.Edge{FilePath: "repo/tests/test_use.py"}))
+	assert.False(t, idx.ownReference(&graph.Edge{FilePath: "other/tests/test_use.py"}))
+	assert.False(t, idx.ownReference(&graph.Edge{FilePath: "repository/tests/test_use.py"}))
+	assert.False(t, idx.ownReference(&graph.Edge{FilePath: "repo/tests/test_use.py", CrossRepo: true}))
 }

@@ -1,0 +1,70 @@
+package resolver
+
+import (
+	"github.com/zzet/gortex/internal/graph"
+)
+
+// PythonReexportChange is a save's change to the re-exports of one package
+// __init__ module: its file node (as saved, or as it was for a deleted file),
+// its re-exports before the save (graph.PyReexportsMeta) and the names whose
+// re-export changed.
+type PythonReexportChange struct {
+	Init  *graph.Node
+	Prior map[string]any
+	Names []string
+}
+
+// PythonReexportPriorTargets returns the definitions the changed names led to
+// before the save: each __init__'s prior re-exports, followed through the
+// other packages as they are now. A call or import bound through one of those
+// re-exports is bound to one of them and carries the __init__ in its
+// graph.PyReexportViaMeta (#3062).
+//
+// A package that another __init__ of the same module shadows or completes
+// (the same package at the root and under src/) is followed through the
+// changed __init__ alone.
+func (r *Resolver) PythonReexportPriorTargets(changes []PythonReexportChange) []*graph.Node {
+	if r == nil || len(changes) == 0 {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	repos := make(map[string]struct{})
+	for _, ch := range changes {
+		if ch.Init != nil {
+			repos[ch.Init.RepoPrefix] = struct{}{}
+		}
+	}
+	prefixes := make([]string, 0, len(repos))
+	for prefix := range repos {
+		prefixes = append(prefixes, prefix)
+	}
+	indexes := newPendingFrontierPassIndexes(r)
+	r.buildPendingDirIndex = func() { indexes.ensureDir(prefixes) }
+	defer r.clearDirIndexes()
+
+	seen := make(map[string]struct{})
+	var out []*graph.Node
+	for _, ch := range changes {
+		if ch.Init == nil || len(ch.Prior) == 0 {
+			continue
+		}
+		prior := *ch.Init
+		prior.Meta = map[string]any{graph.PyReexportsMeta: ch.Prior}
+		// The lookup reads the language of the edge's source for its name
+		// scope: the __init__ file stands in for the callers.
+		probe := &graph.Edge{From: ch.Init.ID, FilePath: ch.Init.FilePath, Kind: graph.EdgeCalls}
+		for _, name := range ch.Names {
+			match, _ := r.pythonReexportedNode(probe, []*graph.Node{&prior}, name, ch.Init.RepoPrefix)
+			if match == nil {
+				continue
+			}
+			if _, dup := seen[match.ID]; dup {
+				continue
+			}
+			seen[match.ID] = struct{}{}
+			out = append(out, match)
+		}
+	}
+	return out
+}

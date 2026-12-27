@@ -1684,10 +1684,14 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 
 	var bindingCallers []string
 	var changedDeltas []jsModuleDelta
+	var reexportChanges []resolver.PythonReexportChange
 	for _, stage := range stages {
 		bindingCallers = append(bindingCallers, stage.bindingCallers...)
 		if delta := stage.jsModuleExportDelta(); !delta.empty() {
 			changedDeltas = append(changedDeltas, delta)
+		}
+		if change, ok := pythonReexportChange(stage.graphPath, stage.priorNodes, stage.result.Nodes); ok {
+			reexportChanges = append(reexportChanges, change)
 		}
 		bindingCallers = append(bindingCallers, idx.parkReturnedImports(stage.graphPath, stage.priorNodes, stage.result.Nodes, markerBatch)...)
 	}
@@ -1703,6 +1707,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		priorForwarders = collectPriorJSForwardersFromView(nil, stages, view)
 	}
 	bindingCallers = append(bindingCallers, idx.parkModuleDependents(changedDeltas, priorForwarders, markerBatch)...)
+	bindingCallers = append(bindingCallers, idx.parkPythonReexportDependents(reexportChanges, markerBatch)...)
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
 	sameRepoRenamed := filterSameRepoPaths(idx.repoPrefix, renamedCallers)
 	var rebound []string
@@ -3893,6 +3898,7 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 		idx.deleteRefFactsForFiles(idx.repoPrefix, graphPaths)
 		idx.clearIncrementalContent(graphPaths)
 		idx.noteStdlibStubCandidates(&view, graphPaths...)
+		deletedReexports := idx.pythonDeletedReexportChanges(graphPaths)
 		nodes, edges := evictFilesBatched(idx.graph, graphPaths)
 		if len(shared) > 0 {
 			idx.graph.AddBatch(shared, sharedLinks)
@@ -3920,6 +3926,7 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 			}
 		}
 		parked = append(parked, idx.parkModuleDependents(deletionJSModuleDeltas(graphPaths), markerBatch.priorJSForwardersOf(), markerBatch)...)
+		parked = append(parked, idx.parkPythonReexportDependents(deletedReexports, markerBatch)...)
 		for _, stage := range stages {
 			parked = append(parked, stage.bindingCallers...)
 		}
