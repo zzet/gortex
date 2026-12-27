@@ -599,9 +599,10 @@ func TestATypecheckRepairNeverQueues(t *testing.T) {
 	refusedLate("while the daemon rests")
 
 	f.gate.repairsRest = time.Time{}
+	var lane func()
 	late.betweenPlanAndLane(func() {
-		lane, err := f.gate.Acquire(t.Context(), ViewBuildBackground)
-		if err != nil {
+		var err error
+		if lane, err = f.gate.Acquire(t.Context(), ViewBuildBackground); err != nil {
 			t.Fatal(err)
 		}
 		// A repair that queues gets its turn, and fails the test instead of
@@ -609,6 +610,92 @@ func TestATypecheckRepairNeverQueues(t *testing.T) {
 		time.AfterFunc(3*time.Second, lane)
 	})
 	refusedLate("behind another build")
+	lane()
+
+	kept := &buildAttempt{}
+	late.betweenPlanAndLane(func() {
+		f.gate.keepLaneFor(kept)
+		time.AfterFunc(3*time.Second, func() { f.gate.letLaneGo(kept) })
+	})
+	refusedLate("while the lane is kept for another build")
+}
+
+// A save that stopped one commit build waits for the next one. A repair is not
+// that next one: the checkout is served without it.
+func TestEverySaveStopsATypecheckRepair(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	release := f.holdSlots(t)
+	refused := b.buildRefused(t)
+	release()
+	for _, stopped := range []bool{true, false} {
+		b.c.commitStopped = stopped
+		b.interruptRepair(t, func() {
+			if idle, _ := b.c.acquirePhysicalDemand(); idle {
+				t.Error("no repair was running")
+				b.c.cycleMu.Unlock()
+				return
+			}
+			b.c.decrementByteDemand()
+		})
+		if out := b.poll(t); out.Err != nil || !out.Rescheduled || out.YieldedTo != "byte_mutation" {
+			t.Fatalf("commitStopped=%t: the save did not stop the repair: %+v", stopped, out)
+		}
+		if b.c.commitStopped != stopped {
+			t.Fatalf("the repair changed commitStopped from %t", stopped)
+		}
+		if id, _, _ := b.commitLayer(t); id != refused {
+			t.Fatalf("the stopped repair moved the route to %d", id)
+		}
+		f.skipRest(b)
+	}
+	if out := b.poll(t); !out.Recomposed || !out.CommitBuilt {
+		t.Fatalf("the repair did not run after the saves: %+v", out)
+	}
+}
+
+// Without room in the write-ahead log a repair waits. The checkout is up to
+// date meanwhile: it is not stalled, and its polls go on as before.
+func TestATypecheckRepairWaitsForLogSpaceUnnoticed(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	release := f.holdSlots(t)
+	refused := b.buildRefused(t)
+	release()
+	room := false
+	b.c.refreshWALReadyCheck = func() bool { return room }
+	poll := func(when string, check func(CheckoutCycle) bool) {
+		t.Helper()
+		var out CheckoutCycle
+		b.c.cycleDone = func(done CheckoutCycle) { out = done }
+		walPaused, notStarted := b.c.cycle(t.Context())
+		b.c.cycleDone = nil
+		if !check(out) {
+			t.Fatalf("%s: %+v", when, out)
+		}
+		if walPaused || notStarted || b.c.failedCycles.Load() != 0 {
+			t.Fatalf("%s: the polls slow down: paused=%t not started=%t failed=%d", when, walPaused, notStarted, b.c.failedCycles.Load())
+		}
+		if stall, stalled := b.c.publicationStall(time.Now()); stalled {
+			t.Fatalf("%s: the checkout is reported as stalled: %+v", when, stall)
+		}
+		if id, _, _ := b.commitLayer(t); id != refused {
+			t.Fatalf("%s: the route moved to %d", when, id)
+		}
+	}
+	poll("a full log", idle)
+
+	room = true
+	b.betweenPlanAndLane(func() { room = false })
+	poll("a log that fills up after the decision", func(out CheckoutCycle) bool {
+		return out.Err == nil && out.Rescheduled && !out.CommitBuilt
+	})
+
+	room = true
+	f.skipRest(b)
+	if out := b.poll(t); !out.Recomposed || !out.CommitBuilt {
+		t.Fatalf("the repair did not run with room in the log: %+v", out)
+	}
 }
 
 // Only the time on the lane is charged, not a wait before it.
