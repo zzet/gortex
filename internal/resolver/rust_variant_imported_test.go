@@ -33,12 +33,11 @@ func requireOneReferenceTo(t *testing.T, g graph.Store, from, target string) {
 	t.Helper()
 	count := 0
 	for _, e := range g.GetOutEdges(from) {
-		if e.To == target {
+		if e.To == target && e.Kind == graph.EdgeReferences {
 			count++
-			require.Equal(t, graph.EdgeReferences, e.Kind, "the variant is referenced, not called or instantiated")
 		}
 	}
-	require.Equal(t, 1, count, "exactly one edge to %s", target)
+	require.Equal(t, 1, count, "exactly one references edge to %s", target)
 }
 
 func TestRustImportedVariantReferencesSameCrate(t *testing.T) {
@@ -75,7 +74,8 @@ fn qualified_tuple() { let _ = crate::error::Failure::Sold(1); }
 fn bare_struct_pattern(x: crate::error::Failure) -> &'static str {
     match x { TooOld { required } => required, _ => "" }
 }
-fn sibling_first() { use crate::other::Other::Sold as LocalSold; let _ = LocalSold(1); } fn sibling_second() { let _ = LocalSold(1); }`,
+fn sibling_first() { use crate::other::Other::Sold as LocalSold; let _ = LocalSold(1); } fn sibling_second() { let _ = LocalSold(1); }
+fn same_line_two() { let _ = crate::error::Failure::Sold(1); let _ = crate::other::Other::Sold(2); }`,
 		"demo/src/glob_use.rs": `use crate::error::Failure::*;
 fn glob_tuple() { let _ = Sold(1); }
 fn glob_struct() { let _ = TooOld { required: "x" }; }
@@ -154,6 +154,11 @@ fn absolute_qualified_tuple() { let _ = ::other::Payload::Ping(1); }`,
 	// the stamp scopes the binding to sibling_first alone.
 	siblingSecond := requireRustNode(t, g, "sibling_second", "demo/src/use_local.rs", graph.KindFunction)
 	requireNoReferenceTo(t, g, siblingSecond.ID, otherFile+"::Other.Sold")
+	// Two distinct enums' same-named variants on one line each keep
+	// exactly one real reference; construction edges are separate.
+	sameLine := requireRustNode(t, g, "same_line_two", "demo/src/use_local.rs", graph.KindFunction)
+	requireOneReferenceTo(t, g, sameLine.ID, errorFile+"::Failure.Sold")
+	requireOneReferenceTo(t, g, sameLine.ID, otherFile+"::Other.Sold")
 }
 
 // A scoped save re-runs the pass with a census that holds only the
@@ -225,7 +230,7 @@ fn genuine_unit() { let _ = Gone; }`,
 	unrelated := requireRustNode(t, g, "unrelated", "src/lib.rs", graph.KindFunction)
 	requireNoReferenceTo(t, g, unrelated.ID, "src/foreign.rs::Thing.Shipped")
 	for _, e := range g.GetOutEdges(unrelated.ID) {
-		if e.Kind == graph.EdgeReferences && !strings.Contains(e.To, "rust_variant::") {
+		if e.Kind == graph.EdgeReferences && !graph.IsUnresolvedTarget(e.To) {
 			require.FailNow(t, "no resolved variant reference from an unrelated bare name", "%s", e.To)
 		}
 	}

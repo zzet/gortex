@@ -24,9 +24,23 @@ func emitRustVariantImportedUses(root *sitter.Node, fileID, filePath string, mod
 	// this pass only adds the leads it cannot see (bare imported
 	// variants, tuple/unit forms, cross-crate and absolute paths).
 	existing := map[string]bool{}
+	existingSite := map[string]map[string]bool{}
 	for _, e := range result.Edges {
 		if e.Kind == graph.EdgeReferences && strings.HasPrefix(graph.UnresolvedName(e.To), "rust_variant::") {
 			existing[e.From+"\x00"+e.To+"\x00"+strconv.Itoa(e.Line)] = true
+			// Track the distinct bound targets the shape pass emitted
+			// per leaf at this site: a bare spelled lead may be
+			// suppressed only when exactly one canonical target
+			// exists (A::Open and B::Open on one line are two).
+			bound := graph.UnresolvedName(e.To)
+			if i := strings.Index(bound, "."); i >= 0 {
+				bound = bound[:i]
+			}
+			site := e.From + "\x00" + rustLastPathSegment(bound) + "\x00" + strconv.Itoa(e.Line)
+			if existingSite[site] == nil {
+				existingSite[site] = map[string]bool{}
+			}
+			existingSite[site][bound] = true
 		}
 	}
 	owners := make(map[rustVariantFunction]string)
@@ -47,7 +61,17 @@ func emitRustVariantImportedUses(root *sitter.Node, fileID, filePath string, mod
 		owner := rustVariantFunctionOwner(n, src, owners, fileID)
 		full := "unresolved::rust_variant::" + target
 		key := owner + "\x00" + full + "\x00" + strconv.Itoa(line)
-		if !seen[key] && !existing[key] {
+		// Exact-target dedup against the shape pass. A bare lead is
+		// additionally suppressed when the shape pass canonicalised
+		// this same site to exactly one bound target; with two
+		// distinct targets on the line (A::Open, B::Open) the leaf
+		// alone proves nothing and the lead must survive.
+		bareCanonical := false
+		if !strings.Contains(target, "::") {
+			site := owner + "\x00" + rustVariantLeaf(target) + "\x00" + strconv.Itoa(line)
+			bareCanonical = len(existingSite[site]) == 1
+		}
+		if !seen[key] && !existing[key] && !bareCanonical {
 			seen[key] = true
 			e := &graph.Edge{From: owner, To: full, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred}
 			result.Edges = append(result.Edges, e)
@@ -59,7 +83,7 @@ func emitRustVariantImportedUses(root *sitter.Node, fileID, filePath string, mod
 	emitQualified := func(path, field string, n *sitter.Node) {
 		path = strings.Join(strings.Fields(path), "")
 		typePath, variant, ok := splitRustLastPath(path)
-		if !ok || !isRustCapitalized(variant) || !isRustCapitalized(rustLastPathSegment(typePath)) ||
+		if !ok || !isRustCapitalized(variant) || rustVariantScreaming(variant) || !isRustCapitalized(rustLastPathSegment(typePath)) ||
 			strings.ContainsAny(path, "<>[]()") || typePath == "Self" {
 			return
 		}
@@ -70,7 +94,7 @@ func emitRustVariantImportedUses(root *sitter.Node, fileID, filePath string, mod
 		// A block-local declaration, import or glob can shadow the
 		// qualifier for this site only.
 		head, _, _ := strings.Cut(trimmed, "::")
-		if evidence.shadowedQualifier(n, head) {
+		if evidence.shadowedQualifier(n, head) || !evidence.qualifierProof(n, head, path) {
 			return
 		}
 		target := path
@@ -80,10 +104,10 @@ func emitRustVariantImportedUses(root *sitter.Node, fileID, filePath string, mod
 		emit(target, field, n)
 	}
 	emitBare := func(name, field string, n *sitter.Node) {
-		if !isRustCapitalized(name) || strings.Contains(name, "::") {
+		if !isRustCapitalized(name) || strings.Contains(name, "::") || evidence.shadowed(n, name) {
 			return
 		}
-		if !evidence.imports(n, name) || evidence.shadowed(n, name) {
+		if !evidence.bareProven(n, name) {
 			return
 		}
 		target := name
@@ -252,6 +276,7 @@ type rustVariantImportEvidence struct {
 
 type rustVariantScopeInfo struct {
 	imports map[string]string
+	globs   []string
 	decls   map[string]bool
 }
 
@@ -273,8 +298,156 @@ func (e *rustVariantImportEvidence) scopeInfo(scope *sitter.Node) rustVariantSco
 		}
 	}
 	info.imports = uses.imports
+	info.globs = uses.globs
 	e.scopes[key] = info
 	return info
+}
+
+func rustVariantLeaf(target string) string {
+	if i := strings.Index(target, "."); i >= 0 {
+		target = target[:i]
+	}
+	return rustLastPathSegment(target)
+}
+
+// rustVariantScreaming reports whether a name is an underscore const
+// spelling (BATCH_SIZE), which a variant construction never uses.
+// Plain all-caps words (HTTP, MAX) are not consts by spelling alone:
+// a qualified HTTP variant of a proved enum is a real variant.
+func rustVariantScreaming(name string) bool {
+	return len(name) > 1 && strings.Contains(name, "_") && name == strings.ToUpper(name)
+}
+
+func (e *rustVariantImportEvidence) scopesOf(n *sitter.Node, includeFile bool) []rustVariantScopeInfo {
+	var out []rustVariantScopeInfo
+	for p := n.Parent(); p != nil; p = p.Parent() {
+		isScope := p.Type() == "block" ||
+			p.Type() == "declaration_list" && p.Parent() != nil && p.Parent().Type() == "mod_item" ||
+			includeFile && p.Type() == "source_file"
+		if isScope {
+			out = append(out, e.scopeInfo(p))
+		}
+		if p.Type() == "source_file" {
+			break
+		}
+	}
+	return out
+}
+
+func (e *rustVariantImportEvidence) declared(n *sitter.Node, name string) bool {
+	for _, info := range e.scopesOf(n, true) {
+		if info.decls[name] {
+			return true
+		}
+	}
+	return false
+}
+
+// namedSource returns the canonical source of a named import of name
+// in an enclosing scope, if any. A declaration of the name shadows it.
+func (e *rustVariantImportEvidence) namedSource(n *sitter.Node, name string) (string, bool) {
+	for _, info := range e.scopesOf(n, true) {
+		if info.decls[name] {
+			return "", false
+		}
+		if source, ok := info.imports[name]; ok {
+			return source, true
+		}
+	}
+	return "", false
+}
+
+// bareProven mirrors the shape pass's proof rules: a named import
+// whose source names a variant (capitalised second-last segment, or
+// the spelled leaf itself), or a glob of an enum. Module globs and
+// prelude leaves (Some/Ok/…) bring types, not variants, and a glob of
+// a module never imports its enums' variants.
+func (e *rustVariantImportEvidence) bareProven(n *sitter.Node, name string) bool {
+	if rustVariantScreaming(name) || e.declared(n, name) {
+		return false
+	}
+	if source, ok := e.namedSource(n, name); ok {
+		segs := rustVariantPathSegmentsOf(source)
+		return len(segs) >= 2 && (isRustCapitalized(segs[len(segs)-2]) || segs[len(segs)-1] == name)
+	}
+	switch name {
+	case "Some", "None", "Ok", "Err":
+		return false
+	}
+	for _, info := range e.scopesOf(n, true) {
+		for _, glob := range info.globs {
+			segs := rustVariantPathSegmentsOf(glob)
+			if len(segs) > 0 && isRustCapitalized(segs[len(segs)-1]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// qualifierProof reports whether the head of a qualified path is
+// bound in scope the way the shape pass requires: a declaration, a
+// non-std named import, a non-std glob, a crate/self/super keyword,
+// or a direct extern/module path of at least three segments.
+func (e *rustVariantImportEvidence) qualifierProof(n *sitter.Node, head, path string) bool {
+	switch head {
+	case "crate", "self", "super":
+		return true
+	case "std", "core", "alloc", "Option", "Result":
+		// Prelude/stdlib heads are covered by the shape pass's own
+		// filters; a local declaration or non-std import of the same
+		// name still counts below.
+		if !e.declared(n, head) {
+			if _, ok := e.namedSource(n, head); !ok {
+				return false
+			}
+			if source, _ := e.namedSource(n, head); source != "" {
+				if sh := rustVariantFirstSegment(source); sh == "std" || sh == "core" || sh == "alloc" {
+					return false
+				}
+				return true
+			}
+			return false
+		}
+		return true
+	}
+	if e.declared(n, head) {
+		return true
+	}
+	if source, ok := e.namedSource(n, head); ok && source != "" {
+		if sh := rustVariantFirstSegment(source); sh != "std" && sh != "core" && sh != "alloc" {
+			return true
+		}
+		return false
+	}
+	for _, info := range e.scopesOf(n, true) {
+		for _, glob := range info.globs {
+			if sh := rustVariantFirstSegment(glob); sh != "std" && sh != "core" && sh != "alloc" {
+				return true
+			}
+		}
+	}
+	segs := rustVariantPathSegmentsOf(path)
+	return !isRustCapitalized(head) && len(segs) >= 3
+}
+
+func rustVariantPathSegmentsOf(p string) []string {
+	var out []string
+	for _, seg := range strings.Split(p, "::") {
+		seg = strings.TrimSpace(seg)
+		if seg != "" {
+			out = append(out, seg)
+		}
+	}
+	return out
+}
+
+func rustVariantFirstSegment(p string) string {
+	segs := rustVariantPathSegmentsOf(p)
+	if len(segs) == 0 {
+		return ""
+	}
+	return segs[0]
 }
 
 func (e *rustVariantImportEvidence) imports(n *sitter.Node, name string) bool {

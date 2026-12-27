@@ -30,7 +30,9 @@ fn shadowed(Sold: u8) { let _ = Sold; let _ = TooOld { required: "y" }; }
 			refs[edge.From] = append(refs[edge.From], edge.To)
 		}
 	}
-	require.ElementsMatch(t, []string{"unresolved::rust_variant::Sold"}, refs["src/lib.rs::bare_tuple"])
+	// The shape pass proves this site itself (bound to self::Failure)
+	// and owns the edge; the imported pass must not duplicate it.
+	require.ElementsMatch(t, []string{"unresolved::rust_variant::self::Failure::Sold"}, refs["src/lib.rs::bare_tuple"])
 	require.ElementsMatch(t, []string{
 		"unresolved::rust_variant::TooOld",
 		"unresolved::rust_variant::TooOld.required",
@@ -51,6 +53,26 @@ fn shadowed(Sold: u8) { let _ = Sold; let _ = TooOld { required: "y" }; }
 		"unresolved::rust_variant::TooOld",
 		"unresolved::rust_variant::TooOld.required",
 	}, refs["src/lib.rs::shadowed"])
+}
+
+// Two distinct enums with the same variant name on one line are two
+// sites: neither dedup nor suppression may collapse them by leaf.
+func TestRustImportedVariantUsesSameLineTwoEnums(t *testing.T) {
+	result, err := NewRustExtractor().Extract("src/lib.rs", []byte(`pub enum Alpha { Open(u8), Shut }
+pub enum Beta { Open(u8), Shut }
+fn both() { let _ = Alpha::Open(1); let _ = Beta::Open(2); let _ = Alpha::Shut; }`))
+	require.NoError(t, err)
+	var refs []string
+	for _, edge := range result.Edges {
+		if edge.Kind == graph.EdgeReferences && edge.From == "src/lib.rs::both" && strings.Contains(edge.To, "rust_variant::") {
+			refs = append(refs, edge.To)
+		}
+	}
+	require.ElementsMatch(t, []string{
+		"unresolved::rust_variant::Alpha::Open",
+		"unresolved::rust_variant::Beta::Open",
+		"unresolved::rust_variant::Alpha::Shut",
+	}, refs)
 }
 
 func TestRustImportedVariantUsesInMacroPatterns(t *testing.T) {
