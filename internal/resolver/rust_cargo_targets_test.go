@@ -303,11 +303,15 @@ fn caller() { shared::helper(); }`,
 	require.True(t, graph.IsUnresolvedTarget(to), "conditional module bound to %s", to)
 }
 
-// src/examples/ is a library module tree, not an example target: calls
-// between the library and it keep resolving by name.
+// src/examples/ is a library module tree, not an example target: a call
+// reached through the library's own declared module tree still binds. (A
+// bare name with no module or use evidence does not bind across files in
+// Rust, so the fixture goes through the declared module, as real code
+// must.)
 func TestRustSrcExamplesIsNotAnExampleTarget(t *testing.T) {
 	g := buildRustGraph(t, map[string]string{
-		"crates/app/src/lib.rs":             "fn caller() { widget_helper(); }",
+		"crates/app/src/lib.rs":             "mod examples;\nuse examples::widget::widget_helper;\nfn caller() { widget_helper(); }",
+		"crates/app/src/examples/mod.rs":    "pub mod widget;",
 		"crates/app/src/examples/widget.rs": "pub fn widget_helper() {}",
 	})
 	rustExamplePackage(g, "crates/app", "app", nil)
