@@ -172,6 +172,8 @@ func TestRowCountersIgnoreASeedByABinaryWithoutDocumentCounts(t *testing.T) {
 	t.Cleanup(func() { rowCountersAfterPinHook = nil })
 	require.ErrorIs(t, s.EnsureRowCounters(ctx), context.Canceled)
 	rowCountersAfterPinHook = nil
+	_, err = s.writerDB.ExecContext(t.Context(), `INSERT OR REPLACE INTO `+rowCountsTable+`(view_gen, nodes, edges) VALUES (0, ?, ?)`, len(nodes), len(edges))
+	require.NoError(t, err)
 	_, err = s.writerDB.ExecContext(t.Context(), `UPDATE `+rowCountsState+` SET seeded = 1`)
 	require.NoError(t, err)
 
@@ -214,6 +216,102 @@ func TestRowCountersSeedStorageFailureLeavesCountersUnreadyUntilRetry(t *testing
 	require.NoError(t, err)
 	require.NoError(t, s.EnsureRowCounters(t.Context()))
 	requireCountersExact(t, s, 0)
+}
+
+// A store seeded by a binary without the document counts seeds only those, also
+// after an interrupted attempt; the node and edge counters are not written.
+func TestRowCountersSeedOnlyMissingDocumentCounts(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "0")
+	path := filepath.Join(t.TempDir(), "older.sqlite")
+	s, err := openPristine(t, path)
+	require.NoError(t, err)
+	nodes, edges := rowCounterFixture("repo/a.go", 20)
+	var items []graph.SymbolFTSItem
+	for _, n := range nodes {
+		items = append(items, graph.SymbolFTSItem{NodeID: n.ID, Tokens: "tokens"})
+	}
+	s.AddBatch(nodes, edges)
+	require.NoError(t, s.BatchUpsertSymbolFTS(items[:12]))
+	require.NoError(t, s.EnsureRowCounters(t.Context()))
+	exec := func(statements ...string) {
+		t.Helper()
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+		for _, statement := range statements {
+			_, err := s.writerDB.ExecContext(t.Context(), statement)
+			require.NoError(t, err, statement)
+		}
+	}
+	// What the older binary leaves: no document counts, triggers or ready mark.
+	exec(`DROP TRIGGER `+symbolFTSCountsTable+`_insert`, `DROP TRIGGER `+symbolFTSCountsTable+`_delete`,
+		`DROP TRIGGER `+symbolFTSCountsTable+`_move`, `DROP TABLE `+symbolFTSCountsTable, `DROP TABLE `+symbolFTSCountsReady)
+	require.NoError(t, s.Close())
+	s, err = Open(path)
+	require.NoError(t, err)
+	defer func() { _ = s.Close() }()
+
+	var drop []string
+	for _, table := range []string{rowCountsTable, rowCountsState} {
+		for _, event := range []string{"INSERT", "UPDATE", "DELETE"} {
+			name := "test_refuse_" + table + "_" + event
+			exec(`CREATE TRIGGER ` + name + ` BEFORE ` + event + ` ON ` + table + ` BEGIN SELECT RAISE(ABORT, 'node and edge counters written'); END`)
+			drop = append(drop, `DROP TRIGGER `+name)
+		}
+	}
+	t.Cleanup(func() { rowCountersAfterPinHook = nil })
+
+	interrupted, interrupt := context.WithCancel(t.Context())
+	defer interrupt()
+	rowCountersAfterPinHook = interrupt
+	require.ErrorIs(t, s.EnsureRowCounters(interrupted), context.Canceled)
+	require.False(t, s.RowCountersReady())
+
+	// Documents written while the seed counts: 2 replaced, 3 new.
+	rowCountersAfterPinHook = func() { require.NoError(t, s.BatchUpsertSymbolFTS(items[10:15])) }
+	require.NoError(t, s.EnsureRowCounters(t.Context()))
+	require.True(t, s.RowCountersReady())
+	exec(drop...)
+	requireCountersExact(t, s, 0)
+	require.Equal(t, 20, s.NodeCount())
+	docs, err := s.SymbolFTSCount()
+	require.NoError(t, err)
+	require.Equal(t, 15, docs)
+}
+
+// A converted edges table has lost its triggers, so the kept node and edge
+// counts can be stale although they are marked as seeded: count everything.
+func TestRowCountersCountAgainWithoutAnEdgeTrigger(t *testing.T) {
+	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "0")
+	path := filepath.Join(t.TempDir(), "converted.sqlite")
+	s, err := openPristine(t, path)
+	require.NoError(t, err)
+	nodes, edges := rowCounterFixture("repo/a.go", 20)
+	s.AddBatch(nodes, edges)
+	require.NoError(t, s.EnsureRowCounters(t.Context()))
+	requireCountersExact(t, s, 0)
+
+	s.writeMu.Lock()
+	_, err = s.writerDB.ExecContext(t.Context(), `DROP TRIGGER `+rowCountsTable+`_edges_insert`)
+	s.writeMu.Unlock()
+	require.NoError(t, err)
+	// These edges are not counted.
+	moreNodes, moreEdges := rowCounterFixture("repo/b.go", 5)
+	s.AddBatch(moreNodes, moreEdges)
+	var seeded, kept, actual int
+	require.NoError(t, s.db.QueryRowContext(t.Context(), `SELECT seeded FROM `+rowCountsState+` WHERE id = 1`).Scan(&seeded))
+	require.Equal(t, 1, seeded)
+	require.NoError(t, s.db.QueryRowContext(t.Context(), `SELECT edges FROM `+rowCountsTable+` WHERE view_gen = 0`).Scan(&kept))
+	require.NoError(t, s.db.QueryRowContext(t.Context(), `SELECT count(*) FROM edges WHERE view_gen = 0`).Scan(&actual))
+	require.Less(t, kept, actual)
+	require.NoError(t, s.Close())
+
+	s, err = Open(path)
+	require.NoError(t, err)
+	defer func() { _ = s.Close() }()
+	require.NoError(t, s.EnsureRowCounters(t.Context()))
+	require.True(t, s.RowCountersReady())
+	requireCountersExact(t, s, 0)
+	require.Equal(t, actual, s.EdgeCount())
 }
 
 // A drifted counter is reported, repaired by the snapshot's difference, and

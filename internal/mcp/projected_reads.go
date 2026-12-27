@@ -680,9 +680,15 @@ func requestProjectionStageRefusal(ctx context.Context, stage projectionReadStag
 	return projectionOwnerLive, nil
 }
 
+// Disk content belongs to this read only. Projection facts can be shared by
+// multiple tools, including repeated reads of the same path in one request.
+type diskReadFileKey struct{}
+
 func withProjectedReadToolFacts(ctx context.Context, name string) context.Context {
 	switch name {
-	case "get_symbol", "get_symbol_source", "batch_symbols", "get_file_summary", "get_editing_context", "get_cfg", "search_symbols", "read_file", "get_callers", "get_call_chain":
+	case "read_file":
+		return context.WithValue(withRequestProjectionFacts(ctx), diskReadFileKey{}, new(string))
+	case "get_symbol", "get_symbol_source", "batch_symbols", "get_file_summary", "get_editing_context", "get_cfg", "search_symbols", "get_callers", "get_call_chain":
 		return withRequestProjectionFacts(ctx)
 	default:
 		return ctx

@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -15,6 +15,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graphpath"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/query"
 )
@@ -28,29 +29,26 @@ const indexHealthLowScoreRecommendation = "Health score below 80%. Run index_rep
 
 // Registrations include repositories with no successful file nodes. Read their
 // failures through the request reader so another checkout cannot supply them.
-func (s *Server) readIndexFileFailures(ctx context.Context, resolved ResolvedScope) ([]indexer.FileIndexFailure, error) {
+func (s *Server) readIndexFileFailures(ctx context.Context, resolved ResolvedScope, paths []string) ([]indexer.FileIndexFailure, error) {
 	// The failure ledger belongs to the selected view and is independent of
 	// the contract-core adjacency filter that can wrap its reader.
 	reader := contractCoreSelectedReader(s.readerFor(ctx))
 	if reader == nil {
 		return nil, nil
 	}
-	prefixes := map[string]bool{}
+	var prefixes []string
 	if s.multiIndexer != nil {
-		for _, prefix := range s.multiIndexer.RepoPrefixes() {
-			prefixes[prefix] = true
-		}
+		prefixes = s.multiIndexer.RepoPrefixes()
 	}
-	if s.indexer != nil {
-		prefixes[s.indexer.RepoPrefix()] = true
+	if s.indexer != nil && !slices.Contains(prefixes, s.indexer.RepoPrefix()) {
+		prefixes = append(prefixes, s.indexer.RepoPrefix())
 	}
+	shared, perRepo := splitPathFilterForRepos(normalizePathPrefixes(paths), prefixes)
+	sharedFilters := graphpath.CompileFilters(shared)
 	var failures []indexer.FileIndexFailure
 	var readErr error
 	scope := query.QueryOptions{WorkspaceID: resolved.WorkspaceID, ProjectID: resolved.ProjectID, RepoAllow: resolved.RepoAllow}
-	for prefix := range prefixes {
-		if len(resolved.RepoAllow) > 0 && !resolved.RepoAllow[prefix] {
-			continue
-		}
+	for _, prefix := range prefixes {
 		owner := s.indexer
 		if s.multiIndexer != nil {
 			owner = s.multiIndexer.GetIndexer(prefix)
@@ -59,11 +57,11 @@ func (s *Server) readIndexFileFailures(ctx context.Context, resolved ResolvedSco
 		if owner != nil {
 			node.WorkspaceID, node.ProjectID = owner.WorkspaceID(), owner.ProjectID()
 		}
-		project := node.ProjectID
-		if project == "" {
-			project = prefix
+		if !indexFailureScopeAllows(scope, node) {
+			continue
 		}
-		if !scope.ScopeAllows(node) || (resolved.ProjectID != "" && project != resolved.ProjectID) {
+		ownerPaths, ok := indexer.EffectivePathPrefixes(prefix, shared, perRepo)
+		if !ok {
 			continue
 		}
 		rows, err := indexer.LoadFileIndexFailuresWithError(reader, prefix)
@@ -71,53 +69,51 @@ func (s *Server) readIndexFileFailures(ctx context.Context, resolved ResolvedSco
 			readErr = errors.Join(readErr, fmt.Errorf("read index failure state for repository %q: %w", prefix, err))
 			continue
 		}
-		failures = append(failures, rows...)
+		filters := sharedFilters
+		if len(rows) != 0 && len(perRepo[prefix]) != 0 {
+			filters = graphpath.CompileFilters(ownerPaths)
+		}
+		for _, failure := range rows {
+			// Initial read failures have no node. Use their persisted ownership.
+			n := &graph.Node{FilePath: failure.Path, RepoPrefix: failure.RepoPrefix, WorkspaceID: failure.WorkspaceID, ProjectID: failure.ProjectID}
+			if indexFailureScopeAllows(scope, n) && indexFailureOverlapsPaths(failure, filters, ownerPaths) {
+				failures = append(failures, failure)
+			}
+		}
 	}
 	sort.Slice(failures, func(i, j int) bool { return failures[i].Path < failures[j].Path })
 	return failures, readErr
 }
 
-// Initial read failures have no graph node. Persisted ownership attributes them
-// without requiring a successful prior index, or treating them as global nodes.
-func scopedIndexFileFailures(failures []indexer.FileIndexFailure, resolved ResolvedScope, paths []string) []indexer.FileIndexFailure {
-	opts := query.QueryOptions{WorkspaceID: resolved.WorkspaceID, ProjectID: resolved.ProjectID, RepoAllow: resolved.RepoAllow}
-	paths = normalizePathPrefixes(paths)
-	var scoped []indexer.FileIndexFailure
-	for _, failure := range failures {
-		if len(resolved.RepoAllow) > 0 && !resolved.RepoAllow[failure.RepoPrefix] {
-			continue
-		}
-		project := failure.ProjectID
-		if project == "" {
-			project = failure.RepoPrefix
-		}
-		if resolved.ProjectID != "" && project != resolved.ProjectID {
-			continue
-		}
-		node := &graph.Node{FilePath: failure.Path, RepoPrefix: failure.RepoPrefix, WorkspaceID: failure.WorkspaceID, ProjectID: failure.ProjectID}
-		if !opts.ScopeAllows(node) {
-			continue
-		}
-		if len(paths) > 0 && !indexFailureOverlapsPaths(failure.Path, expandPathPrefixesWithRepos(paths, []string{failure.RepoPrefix})) {
-			continue
-		}
-		scoped = append(scoped, failure)
+func indexFailureScopeAllows(scope query.QueryOptions, node *graph.Node) bool {
+	if len(scope.RepoAllow) > 0 && !scope.RepoAllow[node.RepoPrefix] {
+		return false
 	}
-	return scoped
+	project := node.ProjectID
+	if project == "" {
+		project = node.RepoPrefix
+	}
+	return (scope.ProjectID == "" || project == scope.ProjectID) && scope.ScopeAllows(node)
 }
 
-func indexFailureOverlapsPaths(failurePath string, paths []string) bool {
-	failurePath = path.Clean(failurePath)
-	if failurePath == "." {
-		return true // A failed standalone repository-root walk hides every subpath.
-	}
-	if pathMatchesAnyPrefix(failurePath, paths) {
+func indexFailureOverlapsPaths(failure indexer.FileIndexFailure, filters graphpath.Filters, paths []string) bool {
+	if len(filters) == 0 {
 		return true
 	}
-	// A failed directory walk can hide any descendant. Its warning applies
-	// when a request narrows further into that directory, too.
-	for _, path := range paths {
-		if pathMatchesAnyPrefix(path, []string{failurePath}) {
+	name := strings.TrimPrefix(failure.Path, failure.RepoPrefix+"/")
+	if name == "." {
+		return true // A failed repository-root walk hides every subpath.
+	}
+	if failure.IsDir {
+		return filters.MayContain(name)
+	}
+	if filters.Match(name) {
+		return true
+	}
+	// Older ledgers did not mark directories. Preserve their literal
+	// descendant warnings without treating every failed file as a glob root.
+	for _, filter := range paths {
+		if rest, ok := strings.CutPrefix(filter, name); ok && strings.HasPrefix(rest, "/") && !graphpath.IsGlob(filter) {
 			return true
 		}
 	}
@@ -150,8 +146,7 @@ func indexFileFailureSummary(failures []indexer.FileIndexFailure) map[string]any
 }
 
 func (s *Server) indexFileFailureWarning(ctx context.Context, resolved ResolvedScope, paths []string) map[string]any {
-	allFailures, readErr := s.readIndexFileFailures(ctx, resolved)
-	failures := scopedIndexFileFailures(allFailures, resolved, paths)
+	failures, readErr := s.readIndexFileFailures(ctx, resolved, paths)
 	if len(failures) == 0 && readErr == nil {
 		return nil
 	}
@@ -287,7 +282,7 @@ func (s *Server) refreshIndexHealthFileFailures(ctx context.Context, baseline ma
 	} else {
 		delete(result, "work_outstanding")
 	}
-	failures, readErr := s.readIndexFileFailures(ctx, ResolvedScope{})
+	failures, readErr := s.readIndexFileFailures(ctx, ResolvedScope{}, nil)
 	totalDetected, _ := baseline["total_detected"].(int)
 	fileNodes, _ := baseline["file_node_count"].(int)
 	parseErrors, _ := baseline["parse_failures"].([]indexer.IndexError)

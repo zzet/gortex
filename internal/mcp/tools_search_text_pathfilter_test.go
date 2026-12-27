@@ -92,6 +92,9 @@ func TestSearchText_MultiRepoPathFormsSurviveTheInSearchFilter(t *testing.T) {
 	}{
 		{"pkg/sub", 2},
 		{"alpha/pkg/sub", 1},
+		{"alpha/pkg/*/ma?n.go", 1},
+		{"pkg/**/*.go", 2},
+		{"pkg/*.go", 0},
 		{"./pkg/sub", 2},
 		{"pkg\\sub", 2},
 		{"/pkg/sub", 2},

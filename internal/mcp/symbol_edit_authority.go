@@ -651,7 +651,7 @@ func finishPhysicalSymbol(target physicalSymbolTarget, src *graph.Node, lineCoun
 	}
 	return physicalSymbolResolution{
 		node:      &resolved,
-		startLine: resolved.StartLine,
+		startLine: symbolSourceLine(&resolved),
 		endLine:   resolved.EndLine,
 	}, nil
 }
