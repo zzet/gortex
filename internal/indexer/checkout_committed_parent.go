@@ -127,14 +127,15 @@ func (c *CheckoutCoordinator) chooseCommitBase(
 	switch {
 	case routed.pinAnchor > 0:
 		search.held = routed
-		// The held parent may itself stand on a replaced base. A checkout that
-		// gives the parent up then goes on to primary, or stays on that base.
+		// The held parent may itself stand on a replaced base. The checkout is on
+		// that base too then, and leaves it by the same rule.
 		replaced, ok, err := c.validatedPinnedCommitBaseFor(ctx, primary, routed.generationID)
 		if err != nil {
 			return stay
 		}
-		if ok && !c.answersNoLess(ctx, primary, replaced, targetTree) {
+		if ok {
 			search.anchor = replaced
+			search.mayLeave = c.answersNoLess(ctx, primary, replaced, targetTree)
 		}
 	case routed.pinned:
 		// A replaced dedicated base keeps its retention policy: the choice is
@@ -359,8 +360,9 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 // so staying makes every later commit pay for changes that are not its own, and
 // keeps the checkout's own pin on the old base.
 //
-// The checkout's own last layer still wins while it is much closer, and a current
-// base that answers less never replaces the old one (mayLeave).
+// The parent the checkout holds, or else its own last layer, still wins while it
+// is much closer and the commit can be built over it. A current base that answers
+// less never replaces the old one (mayLeave).
 func (c *CheckoutCoordinator) currentBaseIsCloser(ctx context.Context, search committedParentSearch, anchorChanges int) bool {
 	if !search.mayLeave || !validGitOID(search.primary.treeOID) {
 		return false
@@ -369,9 +371,17 @@ func (c *CheckoutCoordinator) currentBaseIsCloser(ctx context.Context, search co
 	if err != nil || len(current) > anchorChanges {
 		return false
 	}
-	if search.leaving.BaseGenerationID == search.anchor.generationID && validGitOID(search.leaving.TreeOID) {
-		own, err := diffTreeChanges(ctx, c.root, search.leaving.TreeOID, search.targetTree)
-		if err != nil || closeCommittedParent(len(own), len(current)) {
+	parent := search.held.treeOID
+	if search.leaving.BaseGenerationID == search.anchor.generationID {
+		parent = search.leaving.TreeOID
+	}
+	if validGitOID(parent) {
+		changes, err := diffTreeChanges(ctx, c.root, parent, search.targetTree)
+		if ctx.Err() != nil {
+			return false
+		}
+		// Git may no longer have the parent's tree: nothing is built over it then.
+		if err == nil && closeCommittedParent(len(changes), len(current)) && !changesGoModules(changes) {
 			return false
 		}
 	}
@@ -401,14 +411,6 @@ func (c *CheckoutCoordinator) answersNoLess(ctx context.Context, current, replac
 		return treeLacksExtendedConfig(ctx, c.root, targetTree)
 	})
 	return err == nil && !marked
-}
-
-// typeChecked reports whether a generation carries the type checker's rows for
-// every Go file in it.
-func typeChecked(states []store_sqlite.ProducerCompleteness) bool {
-	return slices.ContainsFunc(states, func(state store_sqlite.ProducerCompleteness) bool {
-		return state.Producer == string(graphview.CapSemantic) && state.State == store_sqlite.ProducerStateComplete
-	})
 }
 
 // exactCommitLayer finds a whole layer that already describes targetTree and
