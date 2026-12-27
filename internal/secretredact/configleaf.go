@@ -243,11 +243,7 @@ func lineColumns(line string) (indent, key int, blank bool) {
 	if strings.HasPrefix(rest, "- ") {
 		key = len(line) - len(strings.TrimLeft(rest[1:], " \t"))
 	}
-	return indent, key, skippedLine(strings.TrimSpace(rest))
-}
-
-func skippedLine(trimmed string) bool {
-	return trimmed == "" || trimmed[0] == '#' || strings.HasPrefix(trimmed, "{{")
+	return indent, key, strings.TrimSpace(rest) == "" || rest[0] == '#' || strings.HasPrefix(rest, "{{")
 }
 
 // NeedsWholeFileRedaction reports whether a full non-binary file buffer may
@@ -489,12 +485,15 @@ func redactFollowingLines(s string) (string, int) {
 				cr = "\r"
 			}
 			trimmed := strings.TrimSpace(line)
-			if skippedLine(trimmed) {
+			if trimmed == "" || trimmed[0] == '#' || (data && j == i+1 && trimmed == "{") {
 				continue
 			}
 			lineIndent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
 			item := strings.HasPrefix(trimmed, "- ")
 			if len(lineIndent) < len(indent) || (len(lineIndent) == len(indent) && !item) {
+				if strings.HasPrefix(trimmed, "{{") {
+					continue // a template action does not end the value
+				}
 				break
 			}
 			e := yamlEntryPattern.FindStringSubmatch(line)
