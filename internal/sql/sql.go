@@ -20,11 +20,6 @@
 //     regex strips quoting and keeps the trailing identifier, with
 //     schema preserved in the meta when present.
 //
-//   - SQL keywords used as identifiers (`FROM "from"`) misclassify
-//     as the keyword. A future enhancement could feed the regex
-//     output through a SQL keyword list to filter them; v1 accepts
-//     the noise.
-//
 //   - Default-off via the `sql` coverage gate per the spec — string-
 //     literal SQL is noisy enough that opt-in is the right shape.
 package sql
@@ -86,6 +81,33 @@ func canonicalOp(clauseHead string) string {
 	return ""
 }
 
+// Hide keywords inside quotes from the clause matchers. Preserve byte
+// offsets so captures can be read from the original query. Leave delimiters,
+// doubled quotes and placeholder characters for tableName to validate.
+// Comments are matched only so that an apostrophe in one opens no span.
+var quotedSpan = regexp.MustCompile(`--[^\n]*|/\*(?s:.*?)\*/|'(?:[^']|'')*'|"(?:[^"]|"")*"|\x60(?:[^\x60]|\x60\x60)*\x60|\[(?:[^\]]|\]\])*\]`)
+
+func maskQuotedKeywords(query string) string {
+	var masked []byte
+	for _, span := range quotedSpan.FindAllStringIndex(query, -1) {
+		if c := query[span[0]]; c == '-' || c == '/' {
+			continue // comments are read as before
+		}
+		if masked == nil {
+			masked = []byte(query)
+		}
+		for i := span[0] + 1; i < span[1]-1; i++ {
+			if c := query[i]; 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' {
+				masked[i] = '_'
+			}
+		}
+	}
+	if masked == nil {
+		return query
+	}
+	return string(masked)
+}
+
 // ExtractTables walks query and returns the de-duplicated set of
 // table references found. Order follows source-text occurrence so
 // the result is diff-able across runs of the same query string.
@@ -101,26 +123,24 @@ func ExtractTables(query string) []TableRef {
 	// table as both a select and a delete). Process compound
 	// keywords first, mask out their match ranges so the FROM
 	// regex doesn't see them, then process the remaining ones.
-	working := maskDeleteFromForFromPattern(query)
+	masked := maskQuotedKeywords(query)
+	working := maskDeleteFromForFromPattern(masked)
 
 	for i, re := range tableRefPatterns {
 		// The FROM pattern (index 0) sees the masked text; the
 		// DELETE FROM pattern (index 4) sees the original to find
 		// its own matches first.
-		text := query
+		text := masked
 		if i == 0 {
 			text = working
 		}
-		matches := re.FindAllStringSubmatch(text, -1)
+		matches := re.FindAllStringSubmatchIndex(text, -1)
 		for _, m := range matches {
-			if len(m) < 2 {
-				continue
-			}
-			schema, table := splitSchemaTable(stripQuoting(m[1]))
+			schema, table := splitSchemaTable(stripQuoting(query[m[2]:m[3]]))
 			if table == "" {
 				continue
 			}
-			op := canonicalOp(m[0])
+			op := canonicalOp(query[m[0]:m[1]])
 			key := op + "::" + schema + "::" + table
 			if _, ok := seen[key]; ok {
 				continue
@@ -145,17 +165,11 @@ func ExtractTables(query string) []TableRef {
 	return refs
 }
 
-// maskDeleteFromForFromPattern substitutes the FROM keyword in
-// "DELETE FROM" with a non-keyword sentinel so the bare FROM
-// regex doesn't double-match the same table reference. The
-// sentinel `__GFOX_FROM__` won't appear in real SQL and is
-// valid in the regex's character class so it gets ignored
-// silently. The DELETE FROM pattern still operates on the
-// original query string and finds its own match.
-var deleteFromMaskRe = regexp.MustCompile(`(?i)\b(DELETE)\s+FROM\b`)
+// Mask only the four bytes of FROM to keep capture offsets unchanged.
+var deleteFromMaskRe = regexp.MustCompile(`(?i)\b(DELETE\s+)FROM\b`)
 
 func maskDeleteFromForFromPattern(query string) string {
-	return deleteFromMaskRe.ReplaceAllString(query, "$1 __GFOX_FROM__")
+	return deleteFromMaskRe.ReplaceAllString(query, "${1}____")
 }
 
 // stripQuoting removes the four shapes of SQL identifier quoting:
@@ -516,33 +530,34 @@ func ExtractColumns(query string) []ColumnRef {
 		out = append(out, c)
 	}
 
+	masked := maskQuotedKeywords(query)
 	// INSERT INTO tbl (col1, col2, …) → writes.
-	for _, m := range insertColsRe.FindAllStringSubmatch(query, -1) {
-		schema, table := splitSchemaTable(stripQuoting(m[1]))
+	for _, m := range insertColsRe.FindAllStringSubmatchIndex(masked, -1) {
+		schema, table := splitSchemaTable(stripQuoting(query[m[2]:m[3]]))
 		if table == "" {
 			continue
 		}
-		for _, c := range splitColumnList(m[2]) {
+		for _, c := range splitColumnList(query[m[4]:m[5]]) {
 			add(ColumnRef{Schema: schema, Table: table, Column: c, Op: "write"})
 		}
 	}
 
 	// UPDATE tbl SET col = …, col2 = … → writes.
-	for _, m := range updateSetRe.FindAllStringSubmatch(query, -1) {
-		schema, table := splitSchemaTable(stripQuoting(m[1]))
+	for _, m := range updateSetRe.FindAllStringSubmatchIndex(masked, -1) {
+		schema, table := splitSchemaTable(stripQuoting(query[m[2]:m[3]]))
 		if table == "" {
 			continue
 		}
-		for _, c := range splitSetAssignments(m[2]) {
+		for _, c := range splitSetAssignments(query[m[4]:m[5]]) {
 			add(ColumnRef{Schema: schema, Table: table, Column: c, Op: "write"})
 		}
 	}
 
 	// SELECT col1, col2 FROM tbl (single-table) → reads.
-	if !joinDetectRe.MatchString(query) {
-		for _, m := range selectFromRe.FindAllStringSubmatch(query, -1) {
-			projection := strings.TrimSpace(m[1])
-			schema, table := splitSchemaTable(stripQuoting(m[2]))
+	if !joinDetectRe.MatchString(masked) {
+		for _, m := range selectFromRe.FindAllStringSubmatchIndex(masked, -1) {
+			projection := strings.TrimSpace(query[m[2]:m[3]])
+			schema, table := splitSchemaTable(stripQuoting(query[m[4]:m[5]]))
 			if table == "" {
 				continue
 			}

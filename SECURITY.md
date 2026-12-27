@@ -356,7 +356,11 @@ presence of one:
   each call), not a value a tool argument can set. Tracked roots are resolved
   again on every request, and one that now resolves to `/`, a drive root or
   your home directory is dropped from the boundary unless its config entry
-  carries the `allow_broad_root` opt-in. Agent sessions must not be
+  carries the `allow_broad_root` opt-in. A linked worktree found in a tracked
+  repository's worktree list is served only while its own `.git` file points
+  back to that repository's entry for it, checked when a request selects it and
+  at every pass over the worktrees; your home directory, a folder above it and a
+  filesystem root need the same opt-in here too. Agent sessions must not be
   able to write Git metadata either (including `.git/worktrees`, which the
   linked-worktree allowance trusts); see the "Git metadata is not writable
   from the agent channel" entry earlier under File system access.
@@ -745,6 +749,13 @@ individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
   `physical_evidence`; config-file redaction does. The
   values stored as search signatures for config-file symbols are redacted when
   indexed, so file summaries, usages and exports do not carry them either.
+  Diffs follow the same rules, for the old and the new version of each file:
+  `sibling_diff_context`, `review_patch`, the pack of `review_pack`, the
+  previews of the edit tools (`dry_run`), and the diff that `review` and
+  `critique_review` send to a configured LLM. If the old version of a file
+  cannot be read whole, the lines of that file are withheld. Of a pasted diff
+  only the lines it shows are known, so they are redacted without the rest of
+  the file.
 - **What is not.** Redaction is pattern-based: a secret with no recognisable
   key name or shape in a file that is not a config file is served as-is. Pass
   `allow_secrets: true` on `read_file` / `get_symbol_source` when you need the

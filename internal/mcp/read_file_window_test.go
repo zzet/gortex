@@ -751,7 +751,11 @@ func TestReadFileTextMode_ConcurrentEditAndRoutedViewProvenance(t *testing.T) {
 			require.NotNil(t, wRes.Meta)
 			freshMeta, ok := wRes.Meta.AdditionalFields["freshness"].(map[string]any)
 			require.True(t, ok, "stale text read must populate _meta.freshness")
-			require.Equal(t, true, freshMeta["stale"])
+			require.Equal(t, "exact", freshMeta["content_freshness"])
+			require.NotContains(t, freshMeta, "stale")
+			require.Equal(t, "pending", freshMeta["graph_freshness"])
+			require.Equal(t, "file", freshMeta["freshness_scope"])
+			require.Equal(t, false, freshMeta["complete"])
 
 			staleAssembled.WriteString(wBody)
 			nextCall := readHeaderField(wHdr, "next")
