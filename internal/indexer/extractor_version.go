@@ -40,7 +40,7 @@ var extractorVersions = map[string]int{
 	// the same change that alters a language's extraction logic, e.g.
 	//   "go": 2,
 	"c":          4,  // member calls through structs declared in a header or named by a typedef are function-pointer calls (was: generated parser projection covers all strictly detected table sizes); never below generatedParserProjectionPolicyVersion
-	"php":        7,  // the methods of an anonymous class declared inside a function or method are indexed, and several anonymous classes on one line stay apart (was: `new Foo` records the full name of the class it constructs, so its constructor call no longer ends at a class of the same name in another namespace (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: framework edges and attribute args are emitted in a stable order; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept; class/interface inheritance now emits typed structural edges)))
+	"php":        8,  // keep parent:: and self:: calls apart when reusing a target (was: the methods of an anonymous class declared inside a function or method are indexed, and several anonymous classes on one line stay apart (was: `new Foo` records the full name of the class it constructs, so its constructor call no longer ends at a class of the same name in another namespace (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: framework edges and attribute args are emitted in a stable order; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept; class/interface inheritance now emits typed structural edges))))
 	"csharp":     30, // partial fragments store their own outgoing rows, because an older index dropped a duplicate parent row and cannot rebuild it from the merged node (was: `partial` types carry their namespace, enclosing types and arity, so only parts of one type merge; nested types carry the name of the type around them)
 	"rust":       14, // re-resolve Rust calls without the workspace name-only fallback
 	"vbnet":      2,  // re-resolve so implements edges guessed from method names are dropped; only declared ones are kept
@@ -52,7 +52,7 @@ var extractorVersions = map[string]int{
 	"elixir":     3,  // every clause of a function records its calls, including `, do:` clauses, and same-named functions of separate top-level `defimpl` or `defprotocol` blocks keep their own node (was: Phoenix plug and HEEx component edges are emitted in a stable order)
 	"haskell":    2,  // two instances of one class in a file each keep their own node (was: unversioned, the implicit baseline 1)
 	"imba":       1,  // initial Tree-sitter extractor
-	"ruby":       3,  // HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order)
+	"ruby":       4,  // keep calls on different constants apart when reusing a target (was: HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order))
 	"swift":      4,  // dotted generic calls with value arguments emit call edges (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls)
 	"java":       9,  // untyped class calls keep the receiver name for incremental resolution (was: records have a type node, component fields and compact constructors, and their members and implements clause belong to them (was: contract shapes: a JAX-RS parameter bound to the path, query, headers or context is not the request body (was: constructors, fields and methods of enums and records belong to their own type rather than an outer class (was: methods of a top-level record carry their record as the receiver (was: a type name with a leading underscore (`@_Internal`) passes the case test; parameter scope evidence and class ownership of extends/implements references; HTTP client consumers record host/external metadata and skip unresolved dynamic root calls)))))
 	"kotlin":     5,  // untyped class calls keep the receiver name for incremental resolution (was: receivers that name a parameter or a constructor property carry its declared type, and bare calls in an extension function carry the extended type (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls; a class's or object's bare supertypes and `by` delegations emit declared implements edges))
@@ -109,6 +109,8 @@ var extractorVersions = map[string]int{
 var extractorRestateVersions = map[string]int{
 	"csharp": 30, // re-read partial fragments so each part records the outgoing rows an older merge collapsed
 	"go":     18, // re-derive Go calls with package-clause evidence so foo and foo_test stay separate (was: drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again)
+	"php":    8,  // drop calls on parent that an earlier save bound to self
+	"ruby":   4,  // drop calls an earlier save bound to a method on a different constant
 	"rust":   14, // drop previously stored calls to unrelated same-named methods
 }
 

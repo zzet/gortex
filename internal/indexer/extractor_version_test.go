@@ -317,7 +317,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@3"; got != want {
 			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@3"; got != want {
+		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@4"; got != want {
 			t.Errorf("Ruby extractor salt = %q, want %q", got, want)
 		}
 		// Previous JS/TS rows lack evidence of directly named exports.
@@ -361,7 +361,7 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("C# extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@7"; got != want {
+		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@8"; got != want {
 			t.Errorf("PHP extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@"+strconv.Itoa(extractorVersions["rust"]); got != want {
