@@ -378,7 +378,7 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("uppercase C++ extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("Cargo.toml"), policySalt+"|toml@3"; got != want {
+		if got, want := merkleSaltFor("Cargo.toml"), policySalt+"|toml@"+strconv.Itoa(extractorVersions["toml"]); got != want {
 			t.Errorf("TOML extractor salt = %q, want %q", got, want)
 		}
 		// A lowercase .h file's extractor is chosen from its content, so its

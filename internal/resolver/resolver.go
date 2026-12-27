@@ -6716,7 +6716,7 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		return
 	}
 
-	if pick := r.rustUsedFunction(e, funcName, candidates); pick != nil {
+	if pick, blocked := r.rustUsedFunction(e, funcName, candidates); pick != nil {
 		e.To = pick.ID
 		e.Origin = graph.OriginASTResolved
 		e.Confidence = 0.9
@@ -6725,6 +6725,11 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		}
 		e.Meta["resolution"] = "rust_use"
 		stats.Resolved++
+		return
+	} else if blocked {
+		// An import in scope takes the name from another crate but reaches no
+		// candidate: a same-named function elsewhere must not take its place.
+		stats.Unresolved++
 		return
 	}
 
