@@ -66,6 +66,7 @@ var extractorVersions = map[string]int{
 	"twig":       2,  // a tag that opens with a whitespace control modifier, as in `{%- block content -%}`, keeps its block, macro and imports (was: unversioned, the implicit baseline 1)
 	"solidity":   2,  // names that only start like a sized type, such as interestRate or internalTransfer, keep their variable and calls (was: unversioned, the implicit baseline 1)
 	"clojure":    2,  // definitions and namespaces with metadata before the name, such as `(defn ^:private f [x] x)`, are indexed (was: unversioned, the implicit baseline 1)
+	"racket":     2,  // a definition ends at its closing parenthesis, `struct` gives a type, and every module of a `require` is imported (was: unversioned, the implicit baseline 1)
 	"objc":       3,  // the same method in a second @implementation gets its own node and keeps its calls
 	"objcpp":     3,  // .mm files run the Objective-C extractor: a repeated method in a second @implementation gets its own node
 	"makefile":   2,  // the same recipe call eight lines apart keeps both call edges
@@ -167,6 +168,10 @@ var extractorSaltExtLang = map[string]string{
 	".itcl":   "tcl",
 	".tact":   "tact",
 	".thrift": "thrift",
+	".rkt":    "racket",
+	".rktl":   "racket",
+	".rktd":   "racket",
+	".scrbl":  "racket",
 	".rs":     "rust",
 	".c":      "c",
 	".cob":    "cobol",
