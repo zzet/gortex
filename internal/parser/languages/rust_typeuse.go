@@ -217,6 +217,11 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 			if isRustCalleePath(n) {
 				break
 			}
+			// The impl arm already emitted the inheritance reference.
+			// A second reference at this site would overwrite its owner.
+			if p := n.Parent(); p != nil && p.Type() == "impl_item" {
+				break
+			}
 			if name := rustPathAccessType(n, src); name != "" {
 				emitRef(owner(line), name, "static_access", line)
 			}

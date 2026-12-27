@@ -707,7 +707,9 @@ func extractionFingerprints(result *parser.ExtractionResult) (fileDeltaFingerpri
 		}
 		metadataRows = append(metadataRows, metadata)
 		semanticRows = append(semanticRows, semantic)
-		if isDeclarationEdgeKind(edge.Kind) {
+		// An empty split Rust impl has only file-owned references. Moving
+		// it changes dispatch even when no method or import changed.
+		if isDeclarationEdgeKind(edge.Kind) || edge.Kind == graph.EdgeReferences && edge.Meta["rust_impl_owner"] != nil {
 			declarations = append(declarations, derived)
 			hierarchy = append(hierarchy, derived)
 		}
