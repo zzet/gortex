@@ -259,6 +259,38 @@ func TestSaveResolvesOnlyFilesWithNewReferences(t *testing.T) {
 	}
 }
 
+// The same in a linked worktree, whose saves write a layer over the index:
+// fill.go stores One's result in a field, a row that leaves One and stays
+// unresolved. A save of the hub that adds a method of that name still binds it.
+func TestWorktreeSaveResolvesOnlyFilesWithNewReferences(t *testing.T) {
+	const hub = "package lib\n\ntype Box struct{}\n\nfunc One() int { return 1 }\n"
+	f, _, l := mcpChainFixture(t, map[string]string{
+		"go.mod":      "module example.com/fixture\n\ngo 1.22\n",
+		"lib/hub.go":  hub,
+		"lib/fill.go": "package lib\n\ntype Stats struct{ Rate int }\n\nfunc Fill(s *Stats) {\n\ts.Rate = One()\n}\n",
+	}, false)
+	for _, step := range []struct{ name, added, target string }{
+		{"another function", "\nfunc Added() int { return 1 }\n", "unresolved::*.Rate"},
+		{"the method", "\nfunc (b *Box) Rate() int { return 1 }\n", "lib/hub.go::Box.Rate"},
+	} {
+		out := mcpEdit(t, l, f, func() { builderWriteFile(t, f.worktree, "lib/hub.go", hub+step.added) })
+		if step.name == "another function" {
+			require.Equal(t, 1, LastEditDeltaReport().ResolveFrontier, "the save resolves the hub alone")
+		}
+		view := chainMaterialize(t, f)
+		var targets []string
+		for _, e := range view.Reader.GetOutEdges(builderRepoPrefix + "/lib/hub.go::One") {
+			if e.Kind == graph.EdgeReturnsTo && e.FilePath == builderRepoPrefix+"/lib/fill.go" {
+				targets = append(targets, strings.TrimPrefix(e.To, builderRepoPrefix+"/"))
+			}
+		}
+		require.Equal(t, []string{step.target}, targets, step.name)
+		kindParityCheck(t, "restated/"+step.name, f.worktree, view.Reader,
+			generationCovered(t, f.store, out.DirtyGenerationID), []string{"lib/hub.go"})
+		view.Close()
+	}
+}
+
 // A replacement whose write fails, or that a crash cuts off, leaves the file's
 // prior rows whole and the file stale. The next save, or the next start's
 // census, then rebuilds it.

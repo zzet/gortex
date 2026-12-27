@@ -144,20 +144,13 @@ func (e *ObjCExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	// Methods: build a selector name and capture the +/- class-vs-instance
 	// marker and the return type.
-	for _, m := range objcMethodRe.FindAllSubmatchIndex(src, -1) {
-		if m[4] < 0 {
+	methodDecls := objcMethodDecls(src, lines, filePath)
+	for _, decl := range methodDecls {
+		if !decl.first || seen[decl.id] {
 			continue
 		}
-		sel := objcBuildSelector(string(src[m[4]:m[5]]))
-		if sel == "" {
-			continue
-		}
-		id := filePath + "::" + sel
-		if seen[id] {
-			continue
-		}
+		m, sel, id, line := decl.match, decl.selector, decl.id, decl.line
 		seen[id] = true
-		line := lineAt(src, m[0])
 		meta := map[string]any{}
 		if string(src[m[2]:m[3]]) == "+" {
 			meta["is_static"] = true // class method
@@ -260,7 +253,7 @@ func (e *ObjCExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	// Message-send call edges: attribute each [recv selector:...] to the method
 	// whose body it appears in. This is the no-LSP call graph for Objective-C.
-	methodRanges := objcMethodRanges(src, lines, filePath)
+	methodRanges := objcMethodRanges(lines, methodDecls)
 	for _, ms := range objcMessageSends(src) {
 		from := objcEnclosing(methodRanges, ms.line)
 		if from == "" {

@@ -3,6 +3,7 @@ package resolver
 import (
 	"fmt"
 	"iter"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -263,50 +264,88 @@ func TestCrossRepoResolveAll_SameRepoMethodNameStaysUnresolved(t *testing.T) {
 	}
 }
 
-// A call by name into a folder the caller's file imports nothing from. The main
-// resolver leaves it open. Where an import, the package or the receiver's type
-// names the declaration, it stays open here too. In the other languages the
-// only declaration of the name gets the link, and of two neither does.
+// A call by name into a folder the caller's file imports nothing from. Which
+// pass links it, if the name is declared once and if it is declared with
+// overloads? Two types with a method of that name, or two files, are several
+// declarations: then the call stays open.
 func TestCrossRepoResolveAll_OnlyDeclarationGetsItsLink(t *testing.T) {
+	const (
+		open   = "stays open"
+		main   = "linked by the main resolver"
+		second = "linked by the cross-repository pass"
+	)
 	for _, tc := range []struct {
 		name, lang, ext, call string
 		kind                  graph.NodeKind
 		receiver              string
-		linked                bool
+		once, overloads       string
 	}{
-		{"razor member call", "razor", ".razor", "*.Refresh", graph.KindMethod, "", true},
-		{"razor inherited method", "razor", ".razor", "Refresh", graph.KindMethod, "", true},
-		{"swift member call", "swift", ".swift", "*.Refresh", graph.KindMethod, "", true},
-		{"c function", "c", ".c", "Refresh", graph.KindFunction, "", true},
-		{"python member call", "python", ".py", "*.Refresh", graph.KindMethod, "", true},
+		{"razor member call", "razor", ".razor", "*.Refresh", graph.KindMethod, "", second, second},
+		{"razor inherited method", "razor", ".razor", "Refresh", graph.KindMethod, "", second, second},
+		{"swift member call", "swift", ".swift", "*.Refresh", graph.KindMethod, "", second, second},
+		{"c function", "c", ".c", "Refresh", graph.KindFunction, "", second, second},
+		{"python member call", "python", ".py", "*.Refresh", graph.KindMethod, "", second, second},
 		// Kotlin and PHP write a call without a receiver like a member call.
-		{"kotlin function", "kotlin", ".kt", "*.Refresh", graph.KindFunction, "", true},
-		{"php function", "php", ".php", "*.Refresh", graph.KindFunction, "", true},
-		{"kotlin member call on an outside type", "kotlin", ".kt", "*.Refresh", graph.KindMethod, "Logger", false},
-		{"python function named like a method", "python", ".py", "Refresh", graph.KindMethod, "", false},
-		{"typescript member call", "typescript", ".ts", "*.Refresh", graph.KindMethod, "", false},
-		{"go function", "go", ".go", "Refresh", graph.KindFunction, "", false},
+		{"kotlin function", "kotlin", ".kt", "*.Refresh", graph.KindFunction, "", second, second},
+		{"php function", "php", ".php", "*.Refresh", graph.KindFunction, "", second, second},
+		{"kotlin member call", "kotlin", ".kt", "*.Refresh", graph.KindMethod, "", main, second},
+		{"kotlin member call on an own type", "kotlin", ".kt", "*.Refresh", graph.KindMethod, "Page", main, second},
+		{"kotlin member call on an outside type", "kotlin", ".kt", "*.Refresh", graph.KindMethod, "Logger", open, open},
+		{"scala member call", "scala", ".scala", "*.Refresh", graph.KindMethod, "", main, second},
+		{"csharp member call", "csharp", ".cs", "*.Refresh", graph.KindMethod, "", main, open},
+		{"java call", "java", ".java", "*.Refresh", graph.KindMethod, "", main, second},
+		{"java call on an own type", "java", ".java", "*.Refresh", graph.KindMethod, "Page", main, second},
+		{"java call on an outside type", "java", ".java", "*.Refresh", graph.KindMethod, "Logger", open, open},
+		{"python function named like a method", "python", ".py", "Refresh", graph.KindMethod, "", open, open},
+		{"typescript member call", "typescript", ".ts", "*.Refresh", graph.KindMethod, "", open, open},
+		{"go function", "go", ".go", "Refresh", graph.KindFunction, "", open, open},
 	} {
-		for _, folders := range [][]string{{"store"}, {"store", "more"}} {
-			t.Run(fmt.Sprintf("%s/%d", tc.name, len(folders)), func(t *testing.T) {
+		for _, declared := range []struct {
+			name, linked string
+			places       []string       // folder and type
+			beside       graph.NodeKind // what else has the name
+		}{
+			{"once", tc.once, []string{"store.Item"}, ""},
+			{"overloads", tc.overloads, []string{"store.Item", "store.Item"}, ""},
+			{"overloads and a function", open, []string{"store.Item", "store.Item"}, graph.KindFunction},
+			{"overloads and a type", open, []string{"store.Item", "store.Item"}, graph.KindType},
+			{"two types", open, []string{"store.Item", "store.Order"}, ""},
+			{"two files", open, []string{"store.Item", "more.Item"}, ""},
+		} {
+			if tc.kind == graph.KindFunction && declared.name == "two types" ||
+				declared.beside != "" && (declared.beside == tc.kind || !strings.HasPrefix(tc.call, "*.")) {
+				continue
+			}
+			t.Run(tc.name+"/"+declared.name, func(t *testing.T) {
 				g := graph.New()
-				add := func(folder, name string, kind graph.NodeKind, meta map[string]any) string {
+				add := func(folder, id, name string, kind graph.NodeKind, line int, meta map[string]any) string {
 					file := "repo/" + folder + "/" + folder + tc.ext
 					g.AddNode(&graph.Node{ID: file, Kind: graph.KindFile, Name: folder + tc.ext, FilePath: file, Language: tc.lang, RepoPrefix: "repo"})
-					id := file + "::" + name
-					g.AddNode(&graph.Node{ID: id, Kind: kind, Name: name, FilePath: file, Language: tc.lang, RepoPrefix: "repo", Meta: meta})
+					id = file + "::" + id
+					g.AddNode(&graph.Node{ID: id, Kind: kind, Name: name, FilePath: file, StartLine: line, Language: tc.lang, RepoPrefix: "repo", Meta: meta})
 					return id
 				}
-				caller := add("ui", "Use", graph.KindFunction, nil)
+				caller := add("ui", "Use", "Use", graph.KindFunction, 1, nil)
+				add("ui", "Page", "Page", graph.KindType, 9, nil)
 				if tc.lang == "c" {
 					// Another name for the definition, not a second one.
-					add("include", "Refresh", tc.kind, map[string]any{"prototype": true})
+					add("include", "Refresh", "Refresh", tc.kind, 1, map[string]any{"prototype": true})
 				}
-				for _, folder := range folders {
-					add(folder, "Refresh", tc.kind, nil)
+				if declared.beside != "" {
+					add("more", "Refresh", "Refresh", declared.beside, 1, nil)
 				}
-				open := "unresolved::" + tc.call
-				call := &graph.Edge{From: caller, To: open, Kind: graph.EdgeCalls, FilePath: "repo/ui/ui" + tc.ext, Line: 3}
+				// The last one is the first in its file, but not by its ID.
+				var want string
+				for i, place := range declared.places {
+					folder, owner, _ := strings.Cut(place, ".")
+					meta := map[string]any{"receiver": owner}
+					if tc.kind == graph.KindFunction {
+						meta = nil
+					}
+					want = add(folder, fmt.Sprintf("%s.Refresh_%d", owner, i), "Refresh", tc.kind, 30-10*i, meta)
+				}
+				unlinked := "unresolved::" + tc.call
+				call := &graph.Edge{From: caller, To: unlinked, Kind: graph.EdgeCalls, FilePath: "repo/ui/ui" + tc.ext, Line: 3}
 				if tc.receiver != "" {
 					call.Meta = map[string]any{"receiver_type": tc.receiver}
 				}
@@ -323,11 +362,14 @@ func TestCrossRepoResolveAll_OnlyDeclarationGetsItsLink(t *testing.T) {
 				}
 
 				New(g).ResolveAll()
-				require.Equal(t, open, target(), "the main resolver leaves the call open")
+				if declared.linked == main {
+					require.Equal(t, want, target())
+				} else {
+					require.Equal(t, unlinked, target(), "the main resolver leaves the call open")
+				}
 				NewCrossRepo(g).ResolveAll()
-				want := open
-				if tc.linked && len(folders) == 1 {
-					want = "repo/store/store" + tc.ext + "::Refresh"
+				if declared.linked == open {
+					want = unlinked
 				}
 				assert.Equal(t, want, target())
 			})

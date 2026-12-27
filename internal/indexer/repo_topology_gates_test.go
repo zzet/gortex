@@ -16,6 +16,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/reach"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // awaitRepoCoupling waits until the store's repository coupling is read, so a
@@ -101,13 +102,13 @@ func holdRepoPatch(t *testing.T, mi *MultiIndexer, door repoPatchDoor, tail, pre
 	}
 	switch tail {
 	case "resolve":
-		idx.incrementalResolveFilesHook = func(frontier []string) []string {
+		idx.incrementalResolveFilesHook = func(frontier []string) *resolver.ResolveStats {
 			park()
 			stats := mi.runMasterResolveFilesWithEvidence(frontier, false, idx.resolver)
 			if stats == nil {
 				return nil
 			}
-			return stats.DroppedFiles
+			return stats
 		}
 	case "derived":
 		idx.incrementalCatchupHook = func(kind string, _ []string) {
@@ -322,7 +323,7 @@ func TestRepoPatchBindingAReferenceRetiresTheOtherRepo(t *testing.T) {
 
 	app := mi.GetIndexer("app")
 	resolved := false
-	app.incrementalResolveFilesHook = func(frontier []string) []string {
+	app.incrementalResolveFilesHook = func(frontier []string) *resolver.ResolveStats {
 		stats := mi.runMasterResolveFilesObserved(frontier, false, app.resolver, nil)
 		g.AddBatch(nil, []*graph.Edge{{
 			From: "app/main.go::Extra", To: "lib/lib.go::Hello", Kind: graph.EdgeReferences,
@@ -332,7 +333,7 @@ func TestRepoPatchBindingAReferenceRetiresTheOtherRepo(t *testing.T) {
 		if stats == nil {
 			return nil
 		}
-		return stats.DroppedFiles
+		return stats
 	}
 	main := filepath.Join(roots["app"], "main.go")
 	writeFile(t, main, "package app\nfunc Run() {}\nfunc Start() { Run() }\nfunc Extra() { Run() }\n")

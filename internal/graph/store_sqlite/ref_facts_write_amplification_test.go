@@ -70,7 +70,7 @@ func TestRefFactRefreshOnlyWritesChangedFacts(t *testing.T) {
 	require.Len(t, facts, 20)
 	require.Equal(t, "Renamed", factsByKey(facts)["repo::Caller0->repo::Target0:calls"].RefName)
 
-	_, err = store.writerDB.Exec(`UPDATE edges SET origin = 'lsp_resolved' WHERE from_id = 'repo::Caller0' AND view_gen = 0`)
+	_, err = store.writerDB.Exec(`UPDATE edges SET origin = 'lsp_resolved' WHERE from_key = (SELECT key FROM symbol_ids WHERE text = 'repo::Caller0') AND view_gen = 0`)
 	require.NoError(t, err)
 	before = refFactTotalChanges(t, store)
 	require.NoError(t, store.ReplaceRefFactsForFiles("repo", []string{"repo/changed.go"}))
@@ -81,7 +81,7 @@ func TestRefFactRefreshOnlyWritesChangedFacts(t *testing.T) {
 	require.Equal(t, "lsp_resolved", fact.Origin)
 	require.Equal(t, "lsp", fact.Tier)
 
-	_, err = store.writerDB.Exec(`DELETE FROM edges WHERE from_id = 'repo::Caller0' AND view_gen = 0`)
+	_, err = store.writerDB.Exec(`DELETE FROM edges WHERE from_key = (SELECT key FROM symbol_ids WHERE text = 'repo::Caller0') AND view_gen = 0`)
 	require.NoError(t, err)
 	before = refFactTotalChanges(t, store)
 	require.NoError(t, store.ReplaceRefFactsForFiles("repo", []string{"repo/changed.go"}))
@@ -232,7 +232,9 @@ func TestRefFactRefreshRemovesNewlyIneligibleFacts(t *testing.T) {
 		t.Run(fixture.name, func(t *testing.T) {
 			store := openRefFactRebuildStore(t)
 			seedRefFactWriteFixture(t, store, 1, 0)
-			_, err := store.writerDB.Exec(`UPDATE edges SET to_id = ?, kind = ? WHERE view_gen = 0 AND from_id = 'repo::Caller0'`, fixture.target, fixture.kind)
+			_, err := store.writerDB.Exec(`INSERT INTO symbol_ids(text) SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM symbol_ids WHERE text = ?1)`, fixture.target)
+			require.NoError(t, err)
+			_, err = store.writerDB.Exec(`UPDATE edges SET to_key = (SELECT key FROM symbol_ids WHERE text = ?), is_unresolved = ?, kind = ? WHERE view_gen = 0 AND from_key = (SELECT key FROM symbol_ids WHERE text = 'repo::Caller0')`, fixture.target, graph.IsUnresolvedTarget(fixture.target), fixture.kind)
 			require.NoError(t, err)
 			require.NoError(t, store.ReplaceRefFactsForFiles("repo", []string{"repo/changed.go"}))
 			var count int
@@ -295,7 +297,7 @@ func TestRefFactRefreshEmbeddedQueryPlanUsesIndexedFrontier(t *testing.T) {
 			plan := fmt.Sprint(details)
 			t.Logf("embedded SQLite %s plan: %s", fixture.name, plan)
 			require.Contains(t, plan, "nodes_by_file", "file-frontier refresh must not scan all repository source nodes")
-			require.Contains(t, plan, "edges_by_from (view_gen=? AND from_id=?", "edge lookup must bind generation and each selected source ID")
+			require.Contains(t, plan, "edges_by_from (view_gen=? AND from_key=?", "edge lookup must bind generation and each selected source ID")
 			if fixture.name == "obsolete" {
 				require.Regexp(t, `\bSEARCH d\b`, plan, "each old fact must probe the indexed desired-key set")
 				require.NotRegexp(t, `\bSCAN d\b`, plan, "a correlated full desired-set scan makes no-op refresh quadratic")
@@ -344,7 +346,7 @@ func TestRefFactRefreshWithoutFileIndex(t *testing.T) {
 	}))
 	_, err := store.writerDB.Exec(`DROP INDEX ref_facts_by_file`)
 	require.NoError(t, err)
-	_, err = store.writerDB.Exec(`DELETE FROM edges WHERE view_gen = 0 AND from_id = 'repo::Caller0'`)
+	_, err = store.writerDB.Exec(`DELETE FROM edges WHERE view_gen = 0 AND from_key = (SELECT key FROM symbol_ids WHERE text = 'repo::Caller0')`)
 	require.NoError(t, err)
 	require.NoError(t, store.ReplaceRefFactsForFiles("repo", []string{"repo/changed.go"}))
 	facts, err := store.LoadRefFactsByFiles("repo", nil)

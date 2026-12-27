@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/parser"
@@ -654,6 +653,7 @@ func (h *HTTPExtractor) extract(
 
 	var out []Contract
 	fileConsts := &sameFileURLConsts{text: text}
+	syntax := newJSSyntax(filePath, lang, text, tree)
 
 	// C# ASP.NET attribute routing needs class context: a controller's
 	// class-level [Route("api/[controller]")] prefix and its verb-less
@@ -669,7 +669,7 @@ func (h *HTTPExtractor) extract(
 	// FrameworkRoutePass registry (framework_registry.go) below. React Router
 	// routes are JSX/object-config derived.
 	if (lang == "typescript" || lang == "javascript") && hasReactRouterMarkers(src) {
-		out = append(out, h.extractReactRouterRoutes(filePath, text, lines, fileNodes, lang, tree)...)
+		out = append(out, h.extractReactRouterRoutes(filePath, text, lines, fileNodes, lang, tree, syntax)...)
 	}
 
 	// Go AST-based route detection (Phase 2 of spec-contract-extraction.md).
@@ -701,6 +701,9 @@ func (h *HTTPExtractor) extract(
 			continue
 		}
 		for _, m := range pat.re.FindAllStringSubmatchIndex(text, -1) {
+			if syntax.inComment(m[0]) {
+				continue
+			}
 			lineNum := lineAtOffset(lines, m[0])
 			method := pat.method
 			path := ""
@@ -791,7 +794,12 @@ func (h *HTTPExtractor) extract(
 					// words as names both imports unrelated nodes and can bind a
 					// same-named function when the actual handler is unresolved.
 					handlerTrail = callTrailSliceFrom(text, m[0], gStart)
-					if hID := resolveHandlerIdent(fileNodes, handlerName); hID != "" {
+					if syntax.hasInlineHandler(m[0], handlerTrail) {
+						// The names in its body are what the handler uses,
+						// not the handler, here and in the module-wide pass.
+						// findEnclosingSymbol has found its own node.
+						handlerIdent, handlerTrail = "", ""
+					} else if hID := resolveHandlerIdent(fileNodes, handlerName); hID != "" {
 						symbolID = hID
 					} else if hID := findInnermostResolvableHandler(fileNodes, handlerTrail); hID != "" {
 						symbolID = hID
@@ -799,17 +807,14 @@ func (h *HTTPExtractor) extract(
 				}
 			}
 
-			// Inline arrow/function route handlers (Express/Fastify/Koa) have
-			// no named symbol to bind. The JS/TS extractor materialises a
-			// synthetic handler node anchored to the route call line and
-			// attributes the handler body's application calls to it; anchor the
-			// route Contract's SymbolID to that node so the route connects
-			// through the anonymous handler to the services it invokes.
-			if symbolID == "" && pat.role == RoleProvider &&
-				(lang == "typescript" || lang == "javascript") &&
-				strings.Contains(lines[lineNum-1], "=>") {
-				symbolID = filePath + "::express-handler@" + strconv.Itoa(lineNum)
-			}
+			// An inline route handler (Express/Fastify/Koa) has no name to
+			// bind. The JS/TS extractor gives it a handler node on the line of
+			// the route call, which findEnclosingSymbol above has found when
+			// there is one. Do not build its ID here: these patterns match
+			// text, so they also match a route in a string, which has no such
+			// node, and one record whose owner does not exist fails the
+			// contract analysis of the whole workspace. Without a handler node
+			// the route belongs to its file.
 
 			// Backend frameworks (Laravel / Rails / Spring / JAX-RS / ASP.NET)
 			// bind the controller action the route dispatches to: same-file for
@@ -898,7 +903,7 @@ func (h *HTTPExtractor) extract(
 	// with no edits here.
 	out = append(out, runFrameworkRoutePasses(&RouteExtractCtx{
 		FilePath: filePath, Src: src, Text: text, Lines: lines,
-		FileNodes: fileNodes, Lang: lang, Tree: tree, H: h,
+		FileNodes: fileNodes, Lang: lang, Tree: tree, H: h, syntax: syntax,
 	})...)
 
 	// Configurable HTTP-client wrapper aliases. Calls to a
@@ -908,7 +913,7 @@ func (h *HTTPExtractor) extract(
 	// fetch/axios consumer heuristics, which are TS/JS only. Stays
 	// hard-wired: its gate reads h.ClientAliases (instance state), not src.
 	if len(h.ClientAliases) > 0 && (lang == "typescript" || lang == "javascript") {
-		out = append(out, h.detectClientAliasConsumers(filePath, text, lines, fileNodes, lang, tree, fileConsts)...)
+		out = append(out, h.detectClientAliasConsumers(filePath, text, lines, fileNodes, lang, tree, fileConsts, syntax)...)
 	}
 
 	// Import-gated HTTP client-library consumers for the languages whose client

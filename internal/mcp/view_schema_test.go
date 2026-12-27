@@ -3,15 +3,26 @@
 package mcp
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"sort"
 	"testing"
+	"time"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 )
 
 func TestViewSelectorSchemaMatchesRuntimeShapes(t *testing.T) {
-	schema := viewSelectorSchema()
+	srv, _ := setupTestServer(t)
+	req := mcpgo.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"domain": "read", "operation": "file", "detail": "full_schema"}
+	result, err := srv.handleCapabilities(context.Background(), req)
+	require.NoError(t, err)
+	input := unmarshalResult(t, result)["input_schema"].(map[string]any)
+	schema := requirePublishedViewSelector(t, input["properties"].(map[string]any))
 	worktreePath := t.TempDir()
 	valid := map[string]map[string]any{
 		"implicit_auto": {},
@@ -29,6 +40,27 @@ func TestViewSelectorSchemaMatchesRuntimeShapes(t *testing.T) {
 			req.Params.Arguments = map[string]any{"view": value}
 			_, err := takeViewSelector(&req)
 			require.NoError(t, err)
+		})
+		t.Run("accepts_freshness_"+name, func(t *testing.T) {
+			withFreshness := facadeSchemaMapForTest(t, value)
+			withFreshness["require_exact"] = true
+			withFreshness["require_fresh"] = true
+			withFreshness["freshness_scope"] = "relations"
+			withFreshness["wait_deadline"] = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+			require.NoError(t, validateFacadeSchema(schema, withFreshness, "$.view"))
+			req := mcpgo.CallToolRequest{}
+			req.Params.Arguments = map[string]any{"view": withFreshness}
+			_, err := takeViewSelector(&req)
+			require.NoError(t, err)
+		})
+	}
+	for name, value := range map[string]map[string]any{
+		"freshness_scope_unknown": {"kind": "auto", "freshness_scope": "whole"},
+		"require_fresh_string":    {"kind": "auto", "require_fresh": "yes"},
+		"wait_deadline_number":    {"kind": "auto", "wait_deadline": 123},
+	} {
+		t.Run("rejects_freshness_"+name, func(t *testing.T) {
+			require.Error(t, validateFacadeSchema(schema, value, "$.view"))
 		})
 	}
 
@@ -94,13 +126,83 @@ func TestViewSelectorPublishedOnEveryToolSchema(t *testing.T) {
 		for _, spec := range srv.facades.availableOperations(name) {
 			spec := spec
 			t.Run("capability/"+name+"."+spec.Operation, func(t *testing.T) {
-				capability := srv.facadeCapability(spec, true)
+				capability := srv.facadeCapability(spec, "schema")
 				schema := facadeSchemaMapForTest(t, capability["input_schema"])
 				published := requirePublishedViewSelector(t, schema["properties"].(map[string]any))
-				require.Len(t, published["oneOf"], 6, "capability must publish every selector shape, including worktree ID and path alternatives")
-				require.Equal(t, facadeSchemaMapForTest(t, viewSelectorSchema()), facadeSchemaMapForTest(t, published))
+				require.NotContains(t, published, "oneOf")
+				require.Contains(t, published["description"], `detail:"full_schema"`)
+				require.NoError(t, validateFacadeSchema(published, map[string]any{"kind": "worktree", "checkout_id": "checkout-1"}, "$.view"))
+				require.Error(t, validateFacadeSchema(published, map[string]any{"kind": "snapshot"}, "$.view"))
 			})
 		}
+	}
+}
+
+func TestCapabilityViewSchemaDetail(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	call := func(domain, operation, detail string) map[string]any {
+		t.Helper()
+		req := mcpgo.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"domain": domain, "operation": operation, "detail": detail}
+		result, err := srv.handleCapabilities(context.Background(), req)
+		require.NoError(t, err)
+		require.False(t, result.IsError)
+		return unmarshalResult(t, result)
+	}
+	compact := call("read", "file", "schema")
+	full := call("read", "file", "full_schema")
+	require.Equal(t, compact["request_shape"], full["request_shape"])
+	require.NotEqual(t, compact["schema_hash"], full["schema_hash"])
+	for _, capability := range []map[string]any{compact, full} {
+		schema := capability["input_schema"].(map[string]any)
+		raw, err := json.Marshal(schema)
+		require.NoError(t, err)
+		require.Equal(t, fmt.Sprintf("%x", sha256.Sum256(raw)), capability["schema_hash"])
+		require.NoError(t, validateFacadeSchema(schema, capability["request_shape"], "$"))
+	}
+	operations := call("read", "", "schema")["operations"].([]any)
+	foundFile := false
+	for _, raw := range operations {
+		op := raw.(map[string]any)
+		schema := op["input_schema"].(map[string]any)
+		selector := requirePublishedViewSelector(t, schema["properties"].(map[string]any))
+		require.NotContains(t, selector, "oneOf")
+		require.Error(t, validateFacadeSchema(selector, map[string]any{"path": 123}, "$.view"))
+		require.Error(t, validateFacadeSchema(selector, map[string]any{"branch": "main"}, "$.view"))
+		if op["operation"] == "file" {
+			foundFile = true
+			require.Equal(t, compact["input_schema"], schema)
+			require.Equal(t, compact["schema_hash"], op["schema_hash"])
+		}
+	}
+	require.True(t, foundFile)
+
+	for _, detail := range []string{"schema", "full_schema"} {
+		for _, operation := range []string{"subscribe", "unsubscribe", "change"} {
+			schema := call("session", operation, detail)["input_schema"].(map[string]any)
+			selector := requirePublishedViewSelector(t, schema["properties"].(map[string]any))
+			err := validateFacadeSchema(selector, map[string]any{"kind": "auto", "require_fresh": true}, "$.view")
+			if operation == "change" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		}
+	}
+}
+
+func TestCapabilityFullSchemaRequiresOneOperation(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	for _, args := range []map[string]any{
+		{"detail": "full_schema", "domain": "read"},
+		{"detail": "full_schema", "operation": "file"},
+	} {
+		req := mcpgo.CallToolRequest{}
+		req.Params.Arguments = args
+		result, err := srv.handleCapabilities(context.Background(), req)
+		require.NoError(t, err)
+		require.True(t, result.IsError)
+		require.Contains(t, viewResultText(t, result), "domain and operation")
 	}
 }
 
@@ -111,6 +213,138 @@ func requirePublishedViewSelector(t testing.TB, properties map[string]any) map[s
 	schema, ok := raw.(map[string]any)
 	require.True(t, ok, "schema published %q as %T", viewArgName, raw)
 	return schema
+}
+
+// Every public capability schema must accept the documented request-level
+// freshness controls wherever dispatch reads them: top level, options or
+// arguments envelopes, and inside view. change_session is the one operation
+// that refuses them, so its schema must keep rejecting them.
+func TestFacadeCapabilitySchemasPublishRequestFreshnessControls(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	deadline := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	knobs := map[string]any{
+		requireExactArgName:   true,
+		requireFreshArgName:   true,
+		freshnessScopeArgName: "relations",
+		waitDeadlineArgName:   deadline,
+	}
+	checked := 0
+	for _, domain := range facadeToolNames() {
+		if domain == "capabilities" {
+			continue
+		}
+		for _, spec := range srv.capabilityOperations(domain) {
+			if spec.Hidden || domain == "session" && (spec.Operation == "subscribe" || spec.Operation == "unsubscribe") {
+				continue
+			}
+			// Analyze has legacy per-kind tools with their own request shapes;
+			// cover two unified analyze kinds to pin the analyze schema path
+			// without asserting unrelated legacy request shapes.
+			if domain == "analyze" && spec.Operation != "impact" && spec.Operation != "dead_code" {
+				continue
+			}
+			if _, available := srv.facades.legacy(spec.Legacy); !available {
+				continue
+			}
+			t.Run(domain+"."+spec.Operation, func(t *testing.T) {
+				capability := srv.facadeCapability(spec, "schema")
+				schema := facadeSchemaMapForTest(t, capability["input_schema"])
+				request := facadeSchemaMapForTest(t, capability["request_shape"])
+				properties, _ := schema["properties"].(map[string]any)
+				if !publishRequestFreshnessControls(spec) {
+					withFreshness := facadeSchemaMapForTest(t, request)
+					for field, value := range knobs {
+						withFreshness[field] = value
+					}
+					require.Error(t, validateFacadeSchema(schema, withFreshness, "$"), "a rejecting operation must not advertise freshness controls")
+					withFreshness = facadeSchemaMapForTest(t, request)
+					view := map[string]any{"kind": "auto"}
+					for field, value := range knobs {
+						view[field] = value
+					}
+					withFreshness[viewArgName] = view
+					require.Error(t, validateFacadeSchema(schema, withFreshness, "$"))
+					return
+				}
+				checked++
+				for name := range requestFreshnessArgKeys {
+					top, ok := properties[name].(map[string]any)
+					require.True(t, ok, "top-level freshness %q missing", name)
+					require.Contains(t, top, "description", "top-level freshness %q must carry the description", name)
+				}
+				t.Run("top", func(t *testing.T) {
+					args := facadeSchemaMapForTest(t, request)
+					for field, value := range knobs {
+						args[field] = value
+					}
+					require.NoError(t, validateFacadeSchema(schema, args, "$"))
+				})
+				t.Run("view", func(t *testing.T) {
+					args := facadeSchemaMapForTest(t, request)
+					view := map[string]any{"kind": "auto"}
+					for field, value := range knobs {
+						view[field] = value
+					}
+					args[viewArgName] = view
+					require.NoError(t, validateFacadeSchema(schema, args, "$"))
+					viewSchema := requirePublishedViewSelector(t, properties)
+					viewProperties := viewSchema["properties"].(map[string]any)
+					for name := range requestFreshnessArgKeys {
+						property, ok := viewProperties[name].(map[string]any)
+						require.True(t, ok, "view missing freshness %q", name)
+						require.NotContains(t, property, "description", "view.%s must stay bare", name)
+					}
+				})
+				for _, containerName := range []string{"options", "arguments"} {
+					containerSchema, _ := properties[containerName].(map[string]any)
+					if containerSchema == nil {
+						continue
+					}
+					containerProperties, _ := containerSchema["properties"].(map[string]any)
+					if containerProperties == nil {
+						continue
+					}
+					for name := range requestFreshnessArgKeys {
+						property, ok := containerProperties[name].(map[string]any)
+						require.True(t, ok, "%s missing freshness %q", containerName, name)
+						require.NotContains(t, property, "description", "%s.%s must stay bare", containerName, name)
+					}
+					t.Run(containerName, func(t *testing.T) {
+						args := facadeSchemaMapForTest(t, request)
+						container, _ := args[containerName].(map[string]any)
+						if container == nil {
+							container = map[string]any{}
+						}
+						for field, value := range knobs {
+							container[field] = value
+						}
+						args[containerName] = container
+						require.NoError(t, validateFacadeSchema(schema, args, "$"))
+					})
+				}
+			})
+		}
+	}
+	require.Greater(t, checked, 100, "the exhaustive freshness schema contract must cover the public catalog")
+}
+
+func TestRequestFreshnessSchemaPropertiesMatchDispatchAllowlist(t *testing.T) {
+	for _, withDescriptions := range []bool{true, false} {
+		properties := requestFreshnessSchemaProperties(withDescriptions)
+		require.Len(t, properties, len(requestFreshnessArgKeys))
+		for name := range requestFreshnessArgKeys {
+			property, ok := properties[name].(map[string]any)
+			require.True(t, ok, "missing schema for %q", name)
+			_, hasDescription := property["description"]
+			require.Equal(t, withDescriptions, hasDescription, "%s description presence", name)
+		}
+		for name := range properties {
+			_, ok := requestFreshnessArgKeys[name]
+			require.True(t, ok, "schema publishes %q outside the dispatch allowlist", name)
+		}
+	}
+	scope := requestFreshnessSchemaProperties(true)[freshnessScopeArgName].(map[string]any)
+	require.Equal(t, freshnessScopeValues, scope["enum"])
 }
 
 func BenchmarkViewSelectorSchemaBuildAndValidate(b *testing.B) {

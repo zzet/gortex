@@ -1,6 +1,7 @@
 package agents
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -28,10 +29,24 @@ const geminiHookTimeoutMS = 10000
 // agentFlag is the value passed to `gortex hook --agent <agentFlag>`.
 // Returns true when the root was modified.
 func UpsertGeminiHooks(root map[string]any, agentFlag string, opts ApplyOpts) (changed bool) {
-	hooks, ok := root["hooks"].(map[string]any)
-	if !ok {
+	changed, _ = UpsertGeminiHooksChecked(root, agentFlag, opts)
+	return changed
+}
+
+// UpsertGeminiHooksChecked is UpsertGeminiHooks with an error when an existing
+// hooks value is not a JSON object. In that case the root is left unchanged.
+func UpsertGeminiHooksChecked(root map[string]any, agentFlag string, opts ApplyOpts) (bool, error) {
+	raw, exists := root["hooks"]
+	if exists && raw != nil {
+		if _, ok := raw.(map[string]any); !ok {
+			return false, fmt.Errorf("hooks is not a JSON object; the file was left unchanged")
+		}
+	}
+	hooks, _ := raw.(map[string]any)
+	if hooks == nil {
 		hooks = map[string]any{}
 	}
+	changed := false
 	cmd := "gortex hook --agent " + agentFlag
 
 	// SessionStart: full session orientation (no tool matcher).
@@ -47,7 +62,7 @@ func UpsertGeminiHooks(root map[string]any, agentFlag string, opts ApplyOpts) (c
 	if changed {
 		root["hooks"] = hooks
 	}
-	return changed
+	return changed, nil
 }
 
 // upsertHookEvent appends a gortex hook group to one event's array,

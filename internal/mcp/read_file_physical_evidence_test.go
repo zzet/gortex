@@ -269,7 +269,7 @@ func TestReadFilePhysicalEvidenceIsPublishedByFacadeSchema(t *testing.T) {
 	srv, _ := setupTestServer(t)
 	spec, ok := srv.facades.operation("read", "file")
 	require.True(t, ok)
-	capability := srv.facadeCapability(spec, true)
+	capability := srv.facadeCapability(spec, "schema")
 	schema := capability["input_schema"].(map[string]any)
 	properties := schema["properties"].(map[string]any)
 	options := properties["options"].(map[string]any)

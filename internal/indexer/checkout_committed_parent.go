@@ -57,6 +57,16 @@ func closeCommittedParent(parent, direct int) bool {
 	return direct >= minCommittedParentChanges && parent < (direct+1)/2
 }
 
+// changesGoModules reports whether a commit changes which Go modules its files
+// see. Its build reads every file that imports a moved module again, which is
+// most of what a layer in between would have saved, and calls can then be
+// linked differently than over the dedicated base.
+func changesGoModules(changes []LayerPathChange) bool {
+	return slices.ContainsFunc(changes, func(change LayerPathChange) bool {
+		return goModuleManifestPath(change.Path)
+	})
+}
+
 // Why a committed layer was not built over. They reach the log and the build
 // attempt records, so they are fixed tokens.
 const (
@@ -69,6 +79,7 @@ const (
 	parentRefusedIncomplete = "incomplete"
 	parentRefusedSemantic   = "semantic_incomplete"
 	parentRefusedClosure    = "closure_truncated"
+	parentRefusedGoModules  = "go_modules_changed"
 	parentRefusedConfig     = graphview.ReasonExtendedConfigMissing
 )
 
@@ -168,7 +179,8 @@ func (c *CheckoutCoordinator) chooseCommittedParent(
 // the target, whatever it was built over; the parent a parked build of the
 // target stands on; the family's current base, once a checkout on a replaced one
 // has caught up with it; the parent the checkout already holds, while it is close
-// enough; the closest other layer; the dedicated base. Over that base an
+// enough; the closest other layer; the dedicated base. Neither parent may
+// differ from the target in its Go modules (changesGoModules). Over that base an
 // incomplete layer of the target is adopted too, so nothing builds it twice,
 // but only after everything that could give a whole one.
 func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search committedParentSearch) commitBaseChoice {
@@ -280,7 +292,11 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 			// cycle, and the one from the base has just worked.
 			c.noteParentRefused(ctx, held.generationID, parentRefusedUnreadable,
 				zap.Int("base_changed_paths", len(directChanges)), zap.Error(err))
-		case closeCommittedParent(len(heldChanges), len(directChanges)):
+		case !closeCommittedParent(len(heldChanges), len(directChanges)):
+		case changesGoModules(heldChanges):
+			c.noteParentRefused(ctx, held.generationID, parentRefusedGoModules,
+				zap.Int("changed_paths", len(heldChanges)), zap.Int("base_changed_paths", len(directChanges)))
+		default:
 			if marked, err := outlived(held.generationID); err != nil || !marked {
 				return keep(len(directChanges))
 			}
@@ -299,6 +315,11 @@ func (c *CheckoutCoordinator) searchCommitBase(ctx context.Context, search commi
 		}
 		changes, err := diffTreeChanges(ctx, c.root, row.TreeOID, targetTree)
 		if err != nil || len(changes) >= bestChanges || !closeCommittedParent(len(changes), len(directChanges)) {
+			continue
+		}
+		if changesGoModules(changes) {
+			c.noteParentRefused(ctx, row.GenerationID, parentRefusedGoModules,
+				zap.Int("changed_paths", len(changes)), zap.Int("base_changed_paths", len(directChanges)))
 			continue
 		}
 		parent, view, refused := c.admitCommittedParent(ctx, anchor.graphID, row)

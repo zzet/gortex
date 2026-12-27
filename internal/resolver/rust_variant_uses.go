@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"maps"
 	"regexp"
 	"strings"
 
@@ -8,12 +9,14 @@ import (
 )
 
 const rustVariantPrefix = "rust_variant::"
+const rustStructPrefix = "rust_struct::"
 const rustAbsoluteImport = "!absolute"
 
 var rustAbsoluteUseGroupItem = regexp.MustCompile(`([,{]\s*)::`)
 
 func rustVariantReferenceCandidate(e graph.FrameworkCensusEdge) bool {
-	return strings.HasPrefix(graph.UnresolvedName(e.To), rustVariantPrefix)
+	name := graph.UnresolvedName(e.To)
+	return strings.HasPrefix(name, rustVariantPrefix) || strings.HasPrefix(name, rustStructPrefix)
 }
 
 func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates) int {
@@ -28,13 +31,16 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 		if e == nil {
 			continue
 		}
-		path, ok := strings.CutPrefix(graph.UnresolvedName(e.To), rustVariantPrefix)
-		if !ok {
-			continue
-		}
-		i := strings.LastIndex(path, "::")
-		if i < 0 {
-			continue
+		name := graph.UnresolvedName(e.To)
+		path, isStruct := strings.CutPrefix(name, rustStructPrefix)
+		var member string
+		if !isStruct {
+			qualified, ok := strings.CutPrefix(name, rustVariantPrefix)
+			i := strings.LastIndex(qualified, "::")
+			if !ok || i < 0 {
+				continue
+			}
+			path, member = qualified[:i], qualified[i+2:]
 		}
 		caller := g.GetNode(e.From)
 		if caller == nil || caller.Language != "rust" {
@@ -48,20 +54,21 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 			aliases = newRustTypeAliasIndexWithPath(g, rustVariantImportEvidence)
 			aliasesBuilt = true
 		}
-		owner := rustNamedTypeInScope(g, aliases, caller, path[:i])
-		if owner == nil {
+		target := rustNamedTypeInScope(g, aliases, caller, path)
+		if target == nil || (isStruct && target.Meta["type_flavor"] != "struct") {
 			continue
 		}
-		variant, field, _ := strings.Cut(path[i+2:], ".")
-		variantNode := g.GetNode(owner.ID + "." + variant)
-		if variantNode == nil || variantNode.Kind != graph.KindVariable || variantNode.Meta["kind"] != "enum_variant" {
-			continue
-		}
-		target := variantNode
-		if field != "" {
-			target = g.GetNode(variantNode.ID + "." + field)
-			if target == nil || target.Kind != graph.KindField {
+		if !isStruct {
+			variant, field, _ := strings.Cut(member, ".")
+			target = g.GetNode(target.ID + "." + variant)
+			if target == nil || target.Kind != graph.KindVariable || target.Meta["kind"] != "enum_variant" {
 				continue
+			}
+			if field != "" {
+				target = g.GetNode(target.ID + "." + field)
+				if target == nil || target.Kind != graph.KindField {
+					continue
+				}
 			}
 		}
 		oldTo := e.To
@@ -71,10 +78,62 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 		e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
 		batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 	}
-	if len(batch) > 0 {
-		g.ReindexEdges(batch)
+	resolved := len(batch)
+	if resolved > 0 {
+		g.ReindexEdges(withRustShapeSiteUpdates(g, batch))
 	}
-	return len(batch)
+	return resolved
+}
+
+// A type annotation and pattern can point to the same declaration on one
+// line. Reindexing folds the moving reference into the stationary one, so
+// copy the verified syntax to that row as well. Keep its original context.
+func withRustShapeSiteUpdates(g graph.Store, batch []graph.EdgeReindex) []graph.EdgeReindex {
+	var sites []graph.EdgeIdentity
+	for _, move := range batch {
+		if move.Edge.Meta["rust_site"] != nil {
+			sites = append(sites, graph.EdgeIdentityFor(move.Edge))
+		}
+	}
+	if len(sites) == 0 {
+		return batch
+	}
+	byID := findFrameworkEdgesByIdentities(g, sites)
+	updates := batch
+	for id, old := range byID {
+		merged := *old
+		merged.Meta = maps.Clone(old.Meta)
+		byID[id] = &merged
+		updates = append(updates, graph.EdgeReindex{Edge: &merged, OldTo: old.To})
+	}
+	for _, move := range batch {
+		e := move.Edge
+		if e.Meta["rust_site"] == nil {
+			continue
+		}
+		id := graph.EdgeIdentityFor(e)
+		winner := byID[id]
+		if winner == nil {
+			// With no stationary row, the first mover wins. Two spellings
+			// (e.g. an alias and a glob) can resolve to the same identity.
+			byID[id] = e
+			continue
+		}
+		if winner.Meta == nil {
+			winner.Meta = maps.Clone(e.Meta)
+			continue
+		}
+		prior := winner.Meta["rust_site"]
+		for k, v := range e.Meta {
+			if _, present := winner.Meta[k]; !present {
+				winner.Meta[k] = v
+			}
+		}
+		if prior != nil && prior != e.Meta["rust_site"] {
+			winner.Meta["rust_site"] = "construction pattern"
+		}
+	}
+	return updates
 }
 
 func rustVariantImportEvidence(edge *graph.Edge) string {

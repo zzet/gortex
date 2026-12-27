@@ -103,7 +103,7 @@ func TestRepoNodeIDsByKindsKeepsRepositorySeekAcrossHistogramStates(t *testing.T
 		for _, view := range []*Store{s, selected} {
 			plan := strings.Join(explainQueryPlanArgs(t, s, repoNodeIDsByKindsQuery(),
 				`["repo",""]`, `["function"]`, view.viewGen), "\n")
-			if !strings.Contains(plan, "nodes_by_repo_kind (repo_prefix=? AND kind=?)") ||
+			if !strings.Contains(plan, "nodes_by_repo_kind (repo_prefix=? AND kind=? AND view_gen=?)") ||
 				strings.Contains(plan, "SCAN n") || strings.Contains(plan, "TEMP B-TREE") {
 				t.Fatalf("repository projection lost its repository/kind seek:\n%s", plan)
 			}

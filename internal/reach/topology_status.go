@@ -89,7 +89,8 @@ func (w *topologyWriter) admit() {
 
 // FrontierReads is the background reading of finished mutations' frontiers:
 // the files queued, the files the read in flight covers, and the repositories
-// whose mutations queued them.
+// whose mutations queued them. It names no repository for files that are read
+// again after a failed read.
 type FrontierReads struct {
 	QueuedFiles   int      `json:"queued_files"`
 	InFlightFiles int      `json:"in_flight_files"`
@@ -181,11 +182,11 @@ func Topology(g graph.Store, repos ...string) TopologyStatus {
 		status.Coupling = "unsupported"
 	case c.store != g:
 		status.Coupling = "unknown"
-	case c.ready:
+	case c.known(g):
 		status.Coupling = "ready"
 	case c.seeding:
 		status.Coupling = "reading"
-	case c.missed:
+	case c.missed || len(c.unread) > 0:
 		status.Coupling = "missed"
 	default:
 		status.Coupling = "unknown"

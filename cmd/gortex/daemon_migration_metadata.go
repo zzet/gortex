@@ -57,6 +57,13 @@ func (d *migrationMetadataDispatcher) DispatchClass(name string, args map[string
 	return d.catalog.DispatchClass(name, args)
 }
 
+func (d *migrationMetadataDispatcher) ToolBudget(name string, args map[string]any) daemon.MCPToolBudget {
+	if d.target != nil {
+		return d.target.ToolBudget(name, args)
+	}
+	return d.catalog.ToolBudget(name, args)
+}
+
 func (d *migrationMetadataDispatcher) SessionStarted(session *daemon.Session, write func([]byte) error) {
 	rec := &migrationMetadataSession{session: session, write: write}
 	rec.mu.Lock()
@@ -101,9 +108,16 @@ func (d *migrationMetadataDispatcher) indexHealth(frame []byte, cwd string) []by
 	// Use only a containing configured root. Neither linked worktree discovery
 	// nor symlink resolution should touch a repository mount in this phase.
 	phase := d.phase()
+	progress, percent, upgrading := d.reporter.progress()
+	message := func(text string) string {
+		if !upgrading {
+			return text
+		}
+		return text + " Store upgrade: " + progress + "."
+	}
 	for dir := filepath.Clean(cwd); filepath.IsAbs(dir); {
 		if repo, ok := d.declaredRepos.RepoLoadFor(dir); ok {
-			return loadingIndexHealthFrame(frame, repo, phase, 0, gortexmcp.RepoLoadingSuggestion(repo.Label()), "")
+			return loadingIndexHealthFrame(frame, repo, phase, percent, message(gortexmcp.RepoLoadingSuggestion(repo.Label())), "")
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -111,8 +125,8 @@ func (d *migrationMetadataDispatcher) indexHealth(frame []byte, cwd string) []by
 		}
 		dir = parent
 	}
-	return loadingIndexHealthFrame(frame, indexer.RepoLoad{}, phase, 0,
-		"The store is opening or migrating. Repository identity is pending; retry shortly.", "identity_pending")
+	return loadingIndexHealthFrame(frame, indexer.RepoLoad{}, phase, percent,
+		message("The store is opening or migrating. Repository identity is pending; retry shortly."), "identity_pending")
 }
 
 func (d *migrationMetadataDispatcher) Dispatch(ctx context.Context, session *daemon.Session, frame []byte) ([]byte, error) {
@@ -164,8 +178,9 @@ func (d *migrationMetadataDispatcher) Dispatch(ctx context.Context, session *dae
 		// handler grants access to a graph or writes repo configuration.
 		allowed = name == "capabilities" || name == "tools_search"
 	}
+	_, percent, _ := d.reporter.progress()
 	if !allowed {
-		return jsonRPCErrorFrame(frame, "store schema is opening or migrating", map[string]any{"error_code": string(gortexmcp.ErrCodeRepoLoading), "retryable": true, "path": cwd, "phase": d.phase(), "percent": 0}), nil
+		return jsonRPCErrorFrame(frame, "store schema is opening or migrating", map[string]any{"error_code": string(gortexmcp.ErrCodeRepoLoading), "retryable": true, "path": cwd, "phase": d.phase(), "percent": percent}), nil
 	}
 	ctx = gortexmcp.WithClientConnection(gortexmcp.WithSessionCWD(gortexmcp.WithSessionID(ctx, session.ID), cwd))
 	switch session.Role {
@@ -183,7 +198,7 @@ func (d *migrationMetadataDispatcher) Dispatch(ctx context.Context, session *dae
 	}
 	out, err := json.Marshal(reply)
 	if err == nil {
-		out = rewriteMCPAdmissionInstructions(method, out, gortexmcp.ServerInstructionsLoading("configured repositories", d.phase(), 0))
+		out = rewriteMCPAdmissionInstructions(method, out, gortexmcp.ServerInstructionsLoading("configured repositories", d.phase(), percent))
 	}
 	return out, err
 }

@@ -3,10 +3,12 @@ package main
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/zzet/gortex/internal/agents/claudecode"
 	"github.com/zzet/gortex/internal/hooks"
 )
 
@@ -21,8 +23,8 @@ var hookCmd = &cobra.Command{
 	Use:    "hook",
 	Short:  "Agent hook handler (Claude Code by default; --agent for Codex / Copilot CLI / Kimi / Hermes / Pi / Oh My Pi / OpenCode / Gemini / Antigravity)",
 	Hidden: true, // Not for direct user invocation.
-	Run: func(cmd *cobra.Command, _ []string) {
-		mode, warning := resolveHookMode(hookMode, cmd.Flags().Changed("mode"), os.Getenv(hookPluginEnv) != "", os.Getenv(hookModeEnv), hookAgent)
+	Run: func(cmd *cobra.Command, args []string) {
+		mode, warning := resolveHookMode(hookMode, cmd.Flags().Changed("mode"), hookFromPlugin(args), os.Getenv(hookModeEnv), hookAgent)
 		if warning != "" {
 			fmt.Fprintln(os.Stderr, warning)
 		}
@@ -97,16 +99,24 @@ var hookCmd = &cobra.Command{
 }
 
 // hookModeEnv selects the hook posture for the Claude Code marketplace
-// plugin, which runs `gortex hook` without arguments and so has no other way
-// to pick one.
+// plugin, whose hooks are the same for everyone and so have no other way to
+// pick one.
 const hookModeEnv = "GORTEX_HOOK_MODE"
 
-// hookPluginEnv is set by the plugin's hook wrapper script. GORTEX_HOOK_MODE
-// is only read when it is present, so hook commands written by
-// `gortex install` keep the posture they were installed with: the default
-// deny posture is written as a bare `gortex hook`, which must not pick up a
-// GORTEX_HOOK_MODE left in the host environment.
+// hookPluginEnv is set by the wrapper script that older versions of the plugin
+// run their hooks through. An installed plugin can be older than the binary, so
+// keep it for a release or two.
 const hookPluginEnv = "GORTEX_HOOK_PLUGIN"
+
+// hookFromPlugin reports whether the marketplace plugin started this hook. Only
+// then is GORTEX_HOOK_MODE read, so hook commands written by `gortex install`
+// keep the posture they were installed with: the default deny posture is
+// written as a bare `gortex hook`, which must not pick up a GORTEX_HOOK_MODE
+// left in the host environment. CLAUDE_PLUGIN_ROOT is no substitute for the
+// marker, because processes started by a plugin inherit it.
+func hookFromPlugin(args []string) bool {
+	return slices.Contains(args, claudecode.PluginHookMarker) || os.Getenv(hookPluginEnv) != ""
+}
 
 // resolveHookMode returns the posture `gortex hook` runs with. An explicit
 // `--mode` always wins, and GORTEX_HOOK_MODE is only consulted for the plugin

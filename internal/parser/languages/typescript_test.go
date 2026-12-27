@@ -1269,3 +1269,26 @@ module.exports = function () {
 	require.NoError(t, err)
 	assert.Empty(t, nodesOfKind(result.Nodes, graph.KindFunction))
 }
+
+func TestTSExtractor_BareDecoratorIsACall(t *testing.T) {
+	// `@name` calls the decorator with its target, the same call that
+	// `@name(...)` already records.
+	src := []byte(`function _sealed(c: any) { return c }
+
+@_sealed
+export class Box {
+  @_sealed
+  m() {}
+}
+`)
+	result, err := NewTypeScriptExtractor().Extract("box.ts", src)
+	require.NoError(t, err)
+
+	n := 0
+	for _, ed := range result.Edges {
+		if ed.Kind == graph.EdgeCalls && ed.From == "box.ts" && ed.To == "unresolved::_sealed" {
+			n++
+		}
+	}
+	assert.Equal(t, 2, n, "class and method decorators are both call sites")
+}

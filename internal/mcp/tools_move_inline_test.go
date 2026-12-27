@@ -452,3 +452,169 @@ func TestInlineSymbol_UnsupportedLanguage(t *testing.T) {
 	body := mustErrText(t, result)
 	assert.Contains(t, body, "unsupported language")
 }
+
+func TestInlineSymbol_SubstitutesOnlyParameterReferences(t *testing.T) {
+	cases := []struct {
+		name, decls, caller, want string
+	}{
+		{
+			name:   "selector field in statement",
+			decls:  "type box struct{ val int }\n\nvar p box\n\nfunc target(val int) { p.val = val }",
+			caller: "func use() { target(3) }",
+			want:   "func use() { p.val = 3 }",
+		},
+		{
+			name:   "selector field in returned expression",
+			decls:  "type box struct{ val int }\n\nvar p box\n\nfunc target(val int) int { return p.val + val }",
+			caller: "func use() int { return target(3) }",
+			want:   "func use() int { return (p.val + 3) }",
+		},
+		{
+			name:   "struct literal key",
+			decls:  "type box struct{ val int }\n\nvar p box\n\nfunc target(val int) { p = box{val: val} }",
+			caller: "func use() { target(3) }",
+			want:   "func use() { p = box{val: 3} }",
+		},
+		{
+			name:   "map literal key and index",
+			decls:  "type table map[int]int\n\nvar m table\n\nfunc target(k int) { m = table{k: m[k]} }",
+			caller: "func use() { target(3) }",
+			want:   "func use() { m = table{3: m[3]} }",
+		},
+		{
+			name:   "shadowed name",
+			decls:  "var n int\n\nfunc target(i int) {\n\tfor i := 0; i < 2; i++ {\n\t\tn += i\n\t}\n}",
+			caller: "func use() { target(3) }",
+			want:   "for i := 0; i < 2; i++ {",
+		},
+		{
+			name:   "argument precedence in statement",
+			decls:  "var n int\n\nfunc target(x int) { n = x * 2 }",
+			caller: "func use(a, b int) { target(a + b) }",
+			want:   "n = (a + b) * 2",
+		},
+		{
+			name:   "argument precedence in returned parameter",
+			decls:  "func target(x int) int { return x }",
+			caller: "func use(a, b int) int { return target(a+b) * 2 }",
+			want:   "return (a + b) * 2",
+		},
+		{
+			name:   "blank parameter",
+			decls:  "func target(_ int, x int) { _ = x }",
+			caller: "func use() { target(3, 4) }",
+			want:   "func use() { _ = 4 }",
+		},
+		{
+			name:   "fresh allocation used once",
+			decls:  "type node struct{ next *node }\n\nvar head *node\n\nfunc target(n *node) { head = n }",
+			caller: "func use() { target(&node{}) }",
+			want:   "func use() { head = (&node{}) }",
+		},
+		{
+			name:   "file without comments",
+			decls:  "var n int\n\nfunc target(x int) { n = x }",
+			caller: "func use() { target(3) }",
+			want:   "package pkg\n\nfunc use() { n = 3 }",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, dir := setupMoveInlineRepo(t, map[string]string{
+				"pkg/target.go": "package pkg\n\n" + tc.decls + "\n",
+				"pkg/use.go":    "package pkg\n\n" + tc.caller + "\n",
+			})
+
+			result := callTool(t, srv, "inline_symbol", map[string]any{"id": "pkg/target.go::target"})
+			require.False(t, result.IsError, "result error: %v", result.Content)
+			assert.Equal(t, "applied", decodeFileOpsResult(t, result)["status"])
+
+			body, err := os.ReadFile(filepath.Join(dir, "pkg/use.go"))
+			require.NoError(t, err)
+			assert.Contains(t, string(body), tc.want)
+			assert.NotContains(t, string(body), "gortex-inline-marker")
+		})
+	}
+}
+
+func TestInlineSymbol_RefusalLeavesEveryFileUnchanged(t *testing.T) {
+	cases := []struct {
+		name, decls, caller string
+	}{
+		{
+			name:   "channel receive argument",
+			decls:  "func target(x int) int { return x + x }",
+			caller: "func use(ch chan int) int { return target(<-ch) }",
+		},
+		{
+			name:   "repeated fresh allocation argument",
+			decls:  "type node struct{ next *node }\n\nfunc target(n *node) { n.next = n }",
+			caller: "func use() { target(&node{}) }",
+		},
+		{
+			name:   "repeated named map literal",
+			decls:  "type table map[int]int\n\nvar a, b table\n\nfunc target(t table) { a, b = t, t }",
+			caller: "func use() { target(table{}) }",
+		},
+		{
+			name:   "allocation used in a loop",
+			decls:  "type node struct{}\n\nvar all [2]*node\n\nfunc target(n *node) {\n\tfor i := range all {\n\t\tall[i] = n\n\t}\n}",
+			caller: "func use() { target(&node{}) }",
+		},
+		{
+			name:   "deferred call with a result",
+			decls:  "func other(x int) int { return x }\n\nfunc target(x int) int { return other(x) }",
+			caller: "func use() { defer target(3) }",
+		},
+		{
+			name:   "go call without a result",
+			decls:  "var n int\n\nfunc target(x int) { n = x }",
+			caller: "func use() { go target(3) }",
+		},
+		{
+			name:   "body assigns to its parameter",
+			decls:  "var n int\n\nfunc target(x int) {\n\tfor x > 0 {\n\t\tx--\n\t}\n}",
+			caller: "func use(a int) int { target(a); return a }",
+		},
+		{
+			name:   "argument named like a local of the body",
+			decls:  "var n int\n\nfunc target(x int) {\n\tfor i := 0; i < 2; i++ {\n\t\tn += x\n\t}\n}",
+			caller: "func use(i int) { target(i) }",
+		},
+		{
+			name:   "body returns early",
+			decls:  "var n int\n\nfunc target(x int) {\n\tif x > 0 {\n\t\treturn\n\t}\n}",
+			caller: "func use(a int) { target(a); n++ }",
+		},
+		{
+			name:   "rewritten file does not parse",
+			decls:  "type box struct{ val int }\n\nvar p box\n\nvar n int\n\nfunc target(b box) {\n\tif b == p {\n\t\tn++\n\t}\n}",
+			caller: "func use() { target(box{}) }",
+		},
+		{
+			name:   "key of an unresolved literal type",
+			decls:  "import \"net/url\"\n\nvar u url.URL\n\nfunc target(Path string) { u = url.URL{Path: Path} }",
+			caller: "func use() { target(\"a\") }",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{
+				"pkg/target.go": "package pkg\n\n" + tc.decls + "\n",
+				"pkg/use.go":    "package pkg\n\n" + tc.caller + "\n",
+			}
+			srv, dir := setupMoveInlineRepo(t, files)
+
+			result := callTool(t, srv, "inline_symbol", map[string]any{"id": "pkg/target.go::target"})
+			if !result.IsError {
+				assert.Equal(t, "refused", decodeFileOpsResult(t, result)["status"])
+			}
+
+			for name, want := range files {
+				body, err := os.ReadFile(filepath.Join(dir, name))
+				require.NoError(t, err)
+				assert.Equal(t, want, string(body), name)
+			}
+		})
+	}
+}

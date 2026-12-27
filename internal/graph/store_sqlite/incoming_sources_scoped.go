@@ -9,12 +9,11 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// edges_by_to(to_id,kind) has the integer rowid suffix. Equality on both
-// leading columns and id keyset ordering need no OFFSET or temporary sort.
+// edges_by_to has the integer rowid suffix. Equality on all its columns and id keyset ordering need no OFFSET or temporary sort.
 // view_gen stays explicit; a read transaction preserves mutable-gen0 coherence.
-const scopedIncomingSourcePageSQL = `SELECT id, from_id, file_path
+const scopedIncomingSourcePageSQL = `SELECT id, ` + edgeFromText + `, ` + edgeFileText + `
 FROM edges INDEXED BY edges_by_to
-WHERE to_id = ? AND kind = ? AND id > ? AND from_id <> '' AND view_gen = ?
+WHERE to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND kind = ? AND id > ? AND from_key <> 0 AND view_gen = ?
 ORDER BY id
 LIMIT ?`
 

@@ -15,8 +15,12 @@ The daemon exposes all MCP tools as an HTTP/JSON API under versioned `/v1/*` rou
 gortex track /path/to/repo
 gortex daemon start --http-addr 127.0.0.1:7411
 
-# Non-localhost bind requires an auth token
-gortex daemon start --http-addr 0.0.0.0:7411 --http-auth-token "$(openssl rand -hex 32)"
+# On a loopback address the daemon creates its token in ~/.gortex/http-token
+curl -H "Authorization: Bearer $(cat ~/.gortex/http-token)" http://127.0.0.1:7411/v1/health
+
+# A non-loopback bind needs a token you configure
+export GORTEX_DAEMON_HTTP_TOKEN="$(openssl rand -hex 32)"
+gortex daemon start --http-addr 0.0.0.0:7411
 
 # Or keep the address in config, e.g. for the install-service daemon:
 #   ~/.gortex/config.yaml (or $XDG_CONFIG_HOME/gortex/config.yaml)
@@ -25,6 +29,7 @@ gortex daemon start --http-addr 0.0.0.0:7411 --http-auth-token "$(openssl rand -
 
 # Optional one-shot HTTP API alongside MCP stdio; first enable
 # mcp.allow_embedded in the user-level config.
+export GORTEX_SERVER_TOKEN="$(openssl rand -hex 32)"
 gortex mcp --index /path/to/repo --server --port 8765
 ```
 
@@ -42,7 +47,7 @@ gortex mcp --index /path/to/repo --server --port 8765
 | `/v1/repos` | GET | Per-repository node, edge and kind counts. Served from a shared snapshot reused for 5 s; `snapshot_age_ms` reports its age (0 when collected for this request). Returns 503 when the collection cannot complete for this request |
 | `/v1/dashboard` | GET | Dashboard bundle: totals, kinds, languages, repositories, recent activity, caveats and processes. The whole-corpus stats (reused for 30 s) and the repository table (5 s) come from shared snapshots, so concurrent and polled requests trigger one collection; `stats.snapshot_age_ms` is the age of the older of the two. Returns 503 when either snapshot cannot be collected for this request |
 
-**Auth & binding.** A localhost `--http-addr` (e.g. `127.0.0.1:7411`) permits local clients without a token. Pass `--http-auth-token <token>` or set `$GORTEX_DAEMON_HTTP_TOKEN` to require `Authorization: Bearer <token>` on every `/mcp` and `/v1/*` request (constant-time compare; CORS preflights bypass auth). A token is recommended even on loopback; non-localhost binds without one are rejected at startup. `/healthz` is exempt from auth so liveness probes work.
+**Auth & binding.** Protected `/mcp` and `/v1/*` requests require `Authorization: Bearer <token>` on every bind, including loopback. Set `GORTEX_DAEMON_HTTP_TOKEN` or pass `--http-auth-token <token>`; the flag wins. With neither, a loopback daemon uses the token in `~/.gortex/http-token` (`$XDG_CONFIG_HOME/gortex/http-token` when that is set), which it creates on first use, readable only by you. This also covers a daemon run by `gortex daemon install-service`. `gortex daemon status` shows the path; delete the file and restart the daemon for a new token. If the file is refused, protected routes answer 401, and `gortex daemon status` and the daemon log say why. `GET` and `HEAD /healthz` need no token. A non-loopback bind without a configured token is rejected at startup. See [The HTTP token](../SECURITY.md#the-http-token) for its limits. Configured CORS preflight responses remain available to allowed origins.
 
 **Health.** `/v1/health` and `/healthz` report the same health, and `gortex daemon status` shows it on a `health:` line.
 
@@ -58,7 +63,7 @@ gortex mcp --index /path/to/repo --server --port 8765
 
 **Supervisors and liveness probes.** A supervisor that restarts the daemon on a failing `/healthz` (a container `HEALTHCHECK` with a restart policy, a Kubernetes liveness probe, a platform health check) restarts it while the disk stays low or a repository keeps failing to load. A restart does not free disk, and it re-runs the index that filled it. Prefer `/healthz` as a readiness or alerting signal, or give the volume the headroom below before relying on it for restarts.
 
-**Disk headroom for a first index.** A cold first index into an empty store needs much more free space than the store it leaves: the write-ahead log grows during the bulk load and is checkpointed away afterwards. In a representative cold first index of one Go repository with an empty store and production checkpoint and reclaim settings, the database plus WAL reached a sampled peak of 4.390 GB, **1.275×** the 3.444 GB database measured after graceful shutdown. The run covered 3,338 admitted files (38.2 MB of source), reached query readiness and full enrichment, and left zero residual WAL. Peaks vary by repository and workload. In one reported cold index (#1820), a 2.5 GB store peaked at about 19 GB of store plus WAL.
+**Disk headroom for a first index.** A cold first index into an empty store needs more free space than the store it leaves: the write-ahead log grows during the bulk load and is checkpointed away afterwards. In a representative cold first index of one Go repository with an empty store and production checkpoint and reclaim settings, the database plus WAL reached a sampled peak of 4.390 GB, **1.275×** the 3.444 GB database measured after graceful shutdown. The run covered 3,338 admitted files (38.2 MB of source), reached query readiness and full enrichment, and left zero residual WAL. Peaks vary by repository and workload. v0.64.12 could need far more: in one reported cold index (#1820), a 2.5 GB store peaked at about 19 GB of store plus WAL. The log is now moved into the database while a repository loads. In two cold indexes of 3,181 files, it peaked at 0.6 and 0.8 GiB, compared with 6.9 and 10.8 GiB before that change. Loading several repositories at once, or a long-running reader, can still make it grow further.
 
 A new repository index is refused before it starts with `track_store_space` when the forecast exceeds the available space. The forecast uses 64 bytes of final store per admitted source byte and a 1 GiB reserve. A volume that passes this check can still run short at the peak, so leave room beyond it. The forecast is a preflight only: a disk-full error during the index is still reported as itself, and low disk shows on the health surfaces.
 
@@ -68,11 +73,11 @@ A new repository index is refused before it starts with `track_store_space` when
 
 **Browser access.** Loopback is reachable by web pages. Both `/mcp` and `/v1`, including preflights, reject every browser Origin by default. To permit a trusted web UI, set both `--http-allowed-origin https://ui.example` (authorization to call the API) and `--cors-origin https://ui.example` (CORS response headers). Origin checks still apply when a valid token is supplied. CORS defaults to disabled; an explicit `--cors-origin '*'` does not bypass the Origin allowlist. Requests without an Origin header, such as ordinary CLI clients, retain their existing access and token checks. A request with no Origin but `Sec-Fetch-Site: cross-site` or `same-site` (a browser loading the URL as an `<img>`, `<script>` or iframe from another site) is refused; the one exception is a top-level navigation (`GET` with `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`), e.g. following a link or a script-driven redirect, whose response the page that started it cannot read. A `?cwd=` query on such a cross-site request is ignored; the `X-Gortex-Cwd` header is not. Every response carries `X-Content-Type-Options: nosniff` and `Cross-Origin-Resource-Policy: same-origin`. A `*` or `null` entry in `--http-allowed-origin` names no single site, so it is ignored with a startup warning.
 
-**Host check (DNS rebinding).** A tokenless listener accepts loopback Host names and addresses, including `localhost.`, and requests with no Host (used by HTTP/1.0 health checks). Other Host names return 403 unless explicitly allowed. This Host check applies to `/mcp` and every `/v1` route. Configure a bearer token when connecting by a Docker Desktop, devcontainer, or VM hostname. For a trusted name pinned by your local configuration, you can explicitly allow it with the repeatable `--http-allowed-host <name>` flag. The daemon also supports its older spelling, `--conversation-host`. The same Host check and flag apply to `gortex mcp --server` and `gortex eval-server`. A token-authenticated client can use the listener's own hostname.
+**Host check (DNS rebinding).** With no daemon token configured, the listener accepts loopback Host names and addresses, including `localhost.`, and requests with no Host (used by HTTP/1.0 health checks). Other Host names return 403. Use the repeatable `--http-allowed-host <name>` to allow a liveness probe through another Host name. The older spelling is `--conversation-host`. The Host allowlist does not grant access to protected routes. With a token configured, clients may reach the listener by its own name, such as a Docker Desktop, devcontainer, or VM hostname, and must authenticate to use protected routes. The same Host check and `--http-allowed-host` flag apply to `gortex eval-server`.
 
-A loopback bind is reachable from a container only where the runtime forwards host loopback. Otherwise bind the appropriate interface and configure a token.
+A loopback bind is reachable from a container only where the runtime forwards host loopback. Otherwise bind the appropriate interface. Configure a token in both cases: protected routes always require it.
 
-The embedded `gortex mcp --server` REST listener follows the same deny-by-default browser policy. Its `--cors-origin https://ui.example` flag both permits that specific origin and enables its CORS response headers; `'*'` does not grant browser access. Use `--auth-token` or `$GORTEX_SERVER_TOKEN` to require a token there; without one it, like `gortex eval-server`, answers only to local `Host` names (extend them with `--http-allowed-host`), and a `--cors-origin null` is ignored with a warning. Prefer the environment variables to the token flags: a flag value is visible to other local users in the process list. Authorizing a web origin grants that site's scripts access to the tool API with the server's filesystem privileges; name only a site you trust.
+The embedded `gortex mcp --server` REST listener follows the same deny-by-default browser policy. Its `--cors-origin https://ui.example` flag both permits that specific origin and enables its CORS response headers; `'*'` does not grant browser access. Set `GORTEX_SERVER_TOKEN` or pass `--auth-token` to start the listener. All API requests, including `/v1/health`, require the configured bearer token. A `--cors-origin null` is ignored with a warning. Prefer the environment variables to the token flags: a flag value is visible to other local users in the process list. Authorizing a web origin grants that site's scripts access to the tool API with the server's filesystem privileges; name only a site you trust.
 
 **Scoping the graph.** The daemon serves every tracked repo from one shared index, so the HTTP surface spans all of them. Add or remove repos from the served set with `gortex track <path>` / `gortex untrack <path>`; query-time `?project=` / `?repo=` parameters (see the `/v1/graph` row above) narrow a request to a single workspace or repo without restarting the daemon.
 
@@ -101,23 +106,26 @@ Both endpoints share a bounded cache keyed by preview type, scope and graph revi
 
 **Session lifecycle and request handling.** POST requests may carry `Mcp-Session-Id`; the transport replays matching state out of a `streamable.SessionStore` (the default in-memory `MemoryStore` is TTL-evicted; swap for a Redis-backed adapter to share state across replicas behind a load balancer). A standalone, non-batched `initialize` begins without an id, mints a fresh one, and returns it on the response header. An unknown or expired id on POST requests, including `initialize`, is rejected before dispatch with HTTP 404 and no `Mcp-Session-Id` response header. JSON-RPC requests receive a correlated `-32001 session not found` body; responses and notifications do not receive JSON-RPC replies. Clients may then reinitialize without an id and retry the rejected request once. Idle sessions are evicted after a TTL (default 30 m, `GORTEX_MCP_SESSION_IDLE_TTL` to tune, a negative value disables expiry); any request on the session resets the clock, so a client issuing calls at least that frequently never expires. The horizon is advertised in whole seconds on every POST response as `Mcp-Session-Idle-Ttl` and inside the initialize result's `_meta` under `gortex/session_idle_ttl_seconds`, so clients can schedule keep-alives (for example a `tools/list` at half the TTL) instead of discovering expiry through the 404. The `Mcp-Protocol-Version` header is echoed when provided; absent, the transport advertises its default. `tools/call` frames flow through the same multi-server router that serves `/v1/tools/<name>`, so workspace scoping carries over unchanged.
 
-**Daemon enablement.** `gortex daemon start --http-addr 127.0.0.1:7411 [--http-auth-token <token>]` brings the transport up alongside the unix-socket dispatcher. Non-localhost binds require an auth token (or `$GORTEX_DAEMON_HTTP_TOKEN`). `/healthz` is exempt so liveness probes work. Once `--http-addr` is set, the daemon mounts `/mcp` alongside the `/v1/*` surface on the same address — no extra flag needed.
+**Daemon enablement.** `gortex daemon start --http-addr 127.0.0.1:7411` brings up authenticated HTTP alongside the Unix-socket dispatcher. Once `--http-addr` is set, the daemon mounts `/mcp` alongside the `/v1/*` surface on the same address — no extra flag needed.
 
 ## Web UI
 
 The web UI lives in its own repo at [`gortexhq/web`](https://github.com/gortexhq/web) so it can be deployed independently of the backend (Vercel / a static host / your own Next.js deployment). It's a standalone Next.js 15 app that talks to the daemon's HTTP surface over `/v1/*`:
 
 ```bash
-# 1) Track the repo and start the HTTP backend (bearer-auth required for non-localhost binds)
+# 1) Track the repo and start the authenticated HTTP backend
 gortex track /path/to/repo
+export GORTEX_DAEMON_HTTP_TOKEN="$(openssl rand -hex 32)"
 gortex daemon start --http-addr 127.0.0.1:7411 \
   --http-allowed-origin http://localhost:3000 --cors-origin http://localhost:3000
 
 # 2) Clone and run the UI in another terminal
 git clone https://github.com/gortexhq/web.git gortex-web && cd gortex-web
-echo 'NEXT_PUBLIC_GORTEX_URL=http://localhost:7411' > .env.local
+echo 'NEXT_PUBLIC_GORTEX_URL=http://127.0.0.1:7411' > .env.local
+echo 'NEXT_PUBLIC_GORTEX_TOKEN=<the daemon token>' >> .env.local
 npm install && npm run dev
-# Open http://localhost:3000
+# Open http://localhost:3000. The token is readable in the page's code, so
+# serve the UI only to people who may use the daemon.
 ```
 
 | Page | Features |

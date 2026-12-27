@@ -108,11 +108,11 @@ func TestCallConfirmationKeepsRequestedCallsiteProvenance(t *testing.T) {
 								confidence = inferredConfidence
 							}
 							res := &semantic.EnrichResult{}
-							ap.upgradeOrCreateCall(caller, target, callFact{line: 30, method: "run"}, file, res, strategy, confidence)
+							ap.upgradeOrCreateCall(caller, target, callFact{line: 30, method: "run"}, nil, file, res, strategy, confidence)
 							// Repeating the same fact in this applier must see the
 							// confirmed/adopted/minted edge in its live calls list.
 							repeated := &semantic.EnrichResult{}
-							ap.upgradeOrCreateCall(caller, target, callFact{line: 30, method: "run"}, file, repeated, strategy, confidence)
+							ap.upgradeOrCreateCall(caller, target, callFact{line: 30, method: "run"}, nil, file, repeated, strategy, confidence)
 							if repeated.EdgesAdded != 0 || repeated.EdgesConfirmed != 0 {
 								t.Errorf("same-site reapplication added=%d confirmed=%d, want no changes",
 									repeated.EdgesAdded, repeated.EdgesConfirmed)

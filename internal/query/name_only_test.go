@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"testing"
 
@@ -419,6 +420,92 @@ func TestFindNameOnlyCandidates_MatchedCapBoundaries(t *testing.T) {
 				assert.False(t, got.Truncated)
 			}
 			assert.Len(t, got.matchedFilePaths, count)
+		})
+	}
+}
+
+// TestFindNameOnlyCandidatesWithOptions_ValueUses: a question for usages also
+// counts the places that read or write the name, each place once and under the
+// same scope and test filters as the calls. Without the option only calls count.
+func TestFindNameOnlyCandidatesWithOptions_ValueUses(t *testing.T) {
+	g := graph.New()
+	target := &graph.Node{ID: "a/box.go::Box.Size", Kind: graph.KindField, Name: "Size", FilePath: "a/box.go", RepoPrefix: "a"}
+	method := &graph.Node{ID: "a/crate.go::Crate.Size", Kind: graph.KindMethod, Name: "Size", FilePath: "a/crate.go", RepoPrefix: "a"}
+	function := &graph.Node{ID: "a/size.go::Size", Kind: graph.KindFunction, Name: "Size", FilePath: "a/size.go", RepoPrefix: "a"}
+	g.AddNode(target)
+	g.AddNode(method)
+	g.AddNode(function)
+	for i, place := range []struct {
+		file  string
+		kinds []graph.EdgeKind
+	}{
+		{"a/call.go", []graph.EdgeKind{graph.EdgeCalls}},
+		{"a/read.go", []graph.EdgeKind{graph.EdgeReads}},
+		{"a/write.go", []graph.EdgeKind{graph.EdgeWrites}},
+		{"a/increment.go", []graph.EdgeKind{graph.EdgeReads, graph.EdgeWrites}},
+		{"a/read_and_call.go", []graph.EdgeKind{graph.EdgeReads, graph.EdgeCalls}},
+		{"a/bound.go", []graph.EdgeKind{graph.EdgeReads}},
+		{"a/type.go", []graph.EdgeKind{graph.EdgeTypedAs}},
+		{"a/read_test.go", []graph.EdgeKind{graph.EdgeReads}},
+		{"b/read.go", []graph.EdgeKind{graph.EdgeReads}},
+		{"b/local.go", []graph.EdgeKind{graph.EdgeReads}}, // f(Size)
+	} {
+		to := "unresolved::*.Size"
+		if place.file == "b/local.go" {
+			to = "unresolved::Size"
+		}
+		from := &graph.Node{ID: place.file + "::run", Kind: graph.KindFunction, Name: "run", FilePath: place.file, RepoPrefix: place.file[:1]}
+		g.AddNode(from)
+		for _, kind := range place.kinds {
+			g.AddEdge(&graph.Edge{From: from.ID, To: to, Kind: kind, FilePath: place.file, Line: i + 1})
+		}
+	}
+	bound := []*graph.Edge{{From: "a/bound.go::run", To: target.ID, Kind: graph.EdgeReads, FilePath: "a/bound.go", Line: 6}}
+
+	calls := map[string]graph.EdgeKind{"a/call.go": graph.EdgeCalls, "a/read_and_call.go": graph.EdgeCalls}
+	inScope := map[string]graph.EdgeKind{
+		"a/call.go": graph.EdgeCalls, "a/read_and_call.go": graph.EdgeCalls, "a/read.go": graph.EdgeReads,
+		"a/write.go": graph.EdgeWrites, "a/increment.go": graph.EdgeWrites,
+	}
+	withTests := maps.Clone(inScope)
+	withTests["a/read_test.go"] = graph.EdgeReads
+	everywhere := maps.Clone(withTests)
+	everywhere["b/read.go"] = graph.EdgeReads
+	ofFunction := maps.Clone(everywhere)
+	ofFunction["b/local.go"] = graph.EdgeReads
+
+	onlyA := map[string]bool{"a": true}
+	eng := NewEngine(g)
+	for _, tt := range []struct {
+		name      string
+		target    *graph.Node
+		opts      QueryOptions
+		valueUses bool
+		want      map[string]graph.EdgeKind
+	}{
+		{"calls only", target, QueryOptions{}, false, calls},
+		{"every repository", target, QueryOptions{}, true, everywhere},
+		{"a method, never the bare name", method, QueryOptions{}, true, everywhere},
+		{"a function, the bare name too", function, QueryOptions{}, true, ofFunction},
+		{"one repository", target, QueryOptions{RepoAllow: onlyA}, true, withTests},
+		{"one repository without tests", target, QueryOptions{RepoAllow: onlyA, ExcludeTests: true}, true, inScope},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rows := eng.FindNameOnlyCandidatesWithOptions(tt.target, bound, tt.opts, NameOnlyOptions{IncludeRows: true, ValueUses: tt.valueUses})
+			got := map[string]graph.EdgeKind{}
+			for _, e := range rows.Edges {
+				got[e.FilePath] = e.Kind
+				assert.True(t, e.NameOnly)
+				assert.Equal(t, graph.OriginTextMatched, e.Origin)
+				assert.Equal(t, tt.target.ID, e.To)
+			}
+			assert.Equal(t, tt.want, got)
+			assert.Len(t, rows.Edges, len(tt.want), "a place counts once")
+			assert.Equal(t, len(tt.want), rows.Total)
+
+			counted := eng.FindNameOnlyCandidatesWithOptions(tt.target, bound, tt.opts, NameOnlyOptions{ValueUses: tt.valueUses})
+			assert.Equal(t, len(tt.want), counted.Total, "the count alone agrees with the rows")
+			assert.Empty(t, counted.Edges)
 		})
 	}
 }

@@ -436,14 +436,15 @@ func buildTags(expr constraint.Expr) []string {
 // runPackage builds and runs one partition of a large package. A package
 // split into file shards builds each shard from its own files and runs every
 // test the binary has, except that shards after the first skip the tests of
-// the untagged files, which the first shard runs. A partition with as many
-// shards as the files runs its own file shard; a single-shard partition
-// builds and runs every file shard in turn. Packages without file shards
+// the untagged files, which the first shard runs. A partition whose count is a
+// multiple of the file shards builds one file shard and runs its share of that
+// shard's tests; a single-shard partition builds and runs every file shard in
+// turn. Packages without file shards
 // build every test and split the tests by name.
 func (j *job) runPackage(group, pkg string, part Partition, dir string, race bool, selectNames *regexp.Regexp) error {
 	layout, err := readFileShards(dir, group)
-	if err == nil && layout.count > 0 && part.Count > 1 && layout.count != part.Count {
-		err = fmt.Errorf("%s: test files are split into %d shards, not for the %d-way partition", dir, layout.count, part.Count)
+	if err == nil && layout.count > 0 && part.Count > 1 && part.Count%layout.count != 0 {
+		err = fmt.Errorf("%s: test files are split into %d shards, which a %d-way partition cannot share evenly", dir, layout.count, part.Count)
 	}
 	if err != nil {
 		j.fail("file shards "+pkg, err.Error())
@@ -460,8 +461,10 @@ func (j *job) runPackage(group, pkg string, part Partition, dir string, race boo
 	return nil
 }
 
-// runShard builds and runs part's shard: its file shard when layout has
-// them, otherwise its share of the tests by name.
+// runShard builds and runs part's shard: its share of the tests by name, taken
+// from its file shard when layout has them. With more jobs than file shards,
+// job k builds file shard k modulo their count, and the jobs that build the
+// same file shard divide its tests by measured time.
 func (j *job) runShard(group, pkg string, part Partition, dir string, race bool, selectNames *regexp.Regexp, layout fileShards) error {
 	started := time.Now()
 	suffix := ""
@@ -474,14 +477,16 @@ func (j *job) runShard(group, pkg string, part Partition, dir string, race bool,
 	}
 	sharded := layout.count > 0
 	name := group + suffix
+	file := 0
 	if sharded {
-		name += fmt.Sprintf("-shard%d", part.Shard+1)
+		file = part.Shard % layout.count
+		name += fmt.Sprintf("-shard%d", file+1)
 	}
 	binary := filepath.Join(j.scratch, name+ext)
 	args := []string{"go", "test", "-c", "-o", binary}
 	if sharded {
 		shardedTag, shardTagPrefix := shardTags(group)
-		args = append(args, fmt.Sprintf("-tags=%s,%s%d", shardedTag, shardTagPrefix, part.Shard+1))
+		args = append(args, fmt.Sprintf("-tags=%s,%s%d", shardedTag, shardTagPrefix, file+1))
 	}
 	if race {
 		args = append(args, raceFlags...)
@@ -526,11 +531,11 @@ func (j *job) runShard(group, pkg string, part Partition, dir string, race bool,
 	}
 	shard, count, files := part.Shard, part.Count, ""
 	if sharded {
-		if part.Shard > 0 {
+		if file > 0 {
 			names = slices.DeleteFunc(names, func(test string) bool { return layout.names[test] })
 		}
-		shard, count = 0, 1
-		files = fmt.Sprintf("; file shard, %d untagged test files in every shard", layout.untagged)
+		shard, count = part.Shard/layout.count, part.Count/layout.count
+		files = fmt.Sprintf("; file shard %d, %d untagged test files in every shard", file+1, layout.untagged)
 	}
 	batches, err := planBatches(names, shard, count, 8*j.workers, weights)
 	if err != nil {

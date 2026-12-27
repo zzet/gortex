@@ -18,7 +18,7 @@ The core workflow becomes:
 
 ```text
 explore -> search / read / relations -> change(impact; verify a proposed signature)
-        -> edit / refactor -> change(detect -> tests / guards / contract)
+        -> edit / refactor -> change(detect -> tests / contract)
 ```
 
 The facade MUST NOT collapse all behavior into one universal tool. Tool names are authorization boundaries in MCP hosts, so operations with different effects remain separate even when their input shapes are similar.
@@ -136,7 +136,7 @@ The compact surface defines 21 public tools. The effect is a property of the too
 | `change` | read | Change detection, diagnostics, impact, planning, preview, and verification | `contract`, `detect`, `diagnostics`, `impact`, `preview`, `simulate`, `verify`, `guards`, `tests`, `code_actions`, overlay comparisons |
 | `edit` | local write | Textual/file mutation and application of generated or overlay content | `file`, `symbol`, `write`, `batch`, `scaffold`, `docs`, `skill`, `wiki`, `export_graph`, `apply_overlay` |
 | `refactor` | local write | Semantic or LSP-backed mutation | `rename`, `move`, `inline`, `delete`, `apply_code_action`, `fix_all` |
-| `review` | read, open-world | Review and review context | `run`, `pack`, `critique`, `diff_context`, `sibling_context`, `pr_context`, `questions` |
+| `review` | read, open-world | Read exact patches, run reviews, or inspect review context | `patch`, `run`, `pack`, `critique`, `diff_context`, `sibling_context`, `pr_context`, `questions` |
 | `publish_review` | external write | Publish review results to a forge | `post` |
 | `pr` | read, open-world | Read and analyze forge pull requests | `list`, `impact`, `risk`, `triage`, `conflicts`, `reviewers` |
 | `recall` | read | Read notes, memories, and notebooks | `memories`, `surface`, `notes`, `notebook_find`, `notebook_list`, `notebook_show`, `onboarding`, `distill` |
@@ -146,7 +146,7 @@ The compact surface defines 21 public tools. The effect is a property of the too
 | `overlay` | session write | Mutate speculative overlay sessions without writing to disk | `register`, `push`, `delete`, `drop`, `keepalive`, `fork`, `switch`, `drop_branch`, `simulate`, `merge` |
 | `session` | session write | Mutate connection-lifetime planning, workflow, change-record, proxy, navigation, coordination, or notification state | `planning_mode`, `workflow`, `change`, `cursor`, `proxy_enable`, `proxy_disable`, `agents`, `subscribe`, `unsubscribe` |
 | `response` | read | Re-cut or export buffered tool responses | `stats`, `grep`, `slice`, `peek`, `export_context` |
-| `capabilities` | read | List public domains/operations or return an operation schema | `detail=summary`, `detail=schema` |
+| `capabilities` | read | List public domains/operations or return an operation schema | `detail=summary`, `detail=schema`, `detail=full_schema` |
 
 ### 6.1 Effect rules
 
@@ -207,7 +207,7 @@ Every field above is published by `read.file`. Containers are closed per operati
 
 The dispatcher flattens the advertised `arguments`, `options`, `source`, `context`, `guard`, and `output` objects into the selected legacy handler's arguments. Common top-level fields win where the adapter defines a friendly alias. Operation-specific fields that are not worth mounting in every model turn remain discoverable through `capabilities`.
 
-`operation` is a normalized string rather than an ever-growing schema enum. It MAY be omitted when a selector uniquely determines the common read/edit default. The public description lists common operations, while `capabilities(domain=<tool>, operation=<operation>, detail="schema")` returns both the exact operation-specific public input schema and a `request_shape`. The `request_shape` object is the caller-level argument object: pass its fields directly to the named facade tool, without nesting it under an `arguments` or `params` key. The dispatcher MUST reject unknown values and return the valid operation names. A top-level `op` is refused on every facade with `invalid_argument`, with `data.field = "op"` and `data.suggested_field` naming the field the facade reads (`operation`, or `kind` for `analyze`); there is no alias. `op` inside an `edit` batch item (`changes[].op`) is that item's own field and is unaffected. Capability lists use the public keys `domains` and `domain`; compatibility terminology is not exposed to callers.
+`operation` is a normalized string rather than an ever-growing schema enum. It MAY be omitted when a selector uniquely determines the common read/edit default. The public description lists common operations, while `capabilities(domain=<tool>, operation=<operation>, detail="schema")` returns the operation-specific public input schema with compact `view` fields and a `request_shape`. The `request_shape` object is the caller-level argument object: pass its fields directly to the named facade tool, without nesting it under an `arguments` or `params` key. The dispatcher MUST reject unknown values and return the valid operation names. A top-level `op` is refused on every facade with `invalid_argument`, with `data.field = "op"` and `data.suggested_field` naming the field the facade reads (`operation`, or `kind` for `analyze`); there is no alias. `op` inside an `edit` batch item (`changes[].op`) is that item's own field and is unaffected. Capability lists use the public keys `domains` and `domain`; compatibility terminology is not exposed to callers.
 
 ### 8.2 Target references
 
@@ -382,9 +382,34 @@ Either name of a Git rename selects the pair. `target_file` echoes the
 repository-relative selection, even when no change was observed for that
 file. Empty file lists do not imply a clean checkout.
 
+For a specific edit, set `options.after_receipt` to its `mutation_receipt`
+or `reindex_receipt`. For a batch, set `options.after_transaction` to its
+`transaction_id` instead (not the timing-only `acknowledgement_receipt`).
+Use the same repository and view. For example:
+
+```js
+const options = {
+  after_transaction: batch.transaction_id,
+  wait_deadline: new Date(Date.now() + 30000).toISOString()
+};
+```
+
+The wait covers the entire batch even with `target.file`. It neither replays
+an edit nor limits the diff to that edit. For the current tree rather than
+a specific publication, use `options.require_fresh`. See [publication outcomes](mcp.md#waiting-for-an-edit).
+
 `unstaged` (default) and `all` include non-ignored untracked files. `staged`
-and `compare` only include tracked changes; use `options.base_ref` for the
-comparison base (default `main`) and `options.repo` to select a repository.
+and `compare` only include tracked changes. `options.base_ref` sets the
+comparison base (default `main`) and selects `compare` when you omit the
+scope; with `unstaged`, `staged` or `all` it is an error. Use `options.repo`
+to select a repository.
+
+When post-edit checks need symbol IDs, set `options.require_fresh:true`,
+`options.freshness_scope:"relations"` and `options.wait_deadline` to a future
+RFC3339 timestamp on the first `detect` call. Keep `options.answer_deadline`
+later if supplied. For a file list alone, omit the wait. An incomplete result
+with `graph_status:pending` on an automatic worktree or `graph_freshness:pending`
+on the primary does not mean no symbols changed.
 
 Ask for the impact of one known symbol with the same selector shape used by
 `read` and `relations`:
@@ -410,9 +435,17 @@ it never falls back to the whole diff. Its `file_state` says why: `absent`
 with `file_state: "absent"` and `total_affected: 0`, but also with
 `risk: "UNKNOWN"` and `complete: false`: the server cannot tell a new file
 from a mistyped path. For only the changed definitions,
-pass the symbol IDs returned by `detect`.
+pass `detect`'s nonempty `impact_seed_ids` as `target.symbols`.
+For a `Cargo.lock` without symbols, the error suggests a sibling `Cargo.toml`
+when it has indexed definitions. Manifest impact does not cover locked versions.
 
-The `change` facade applies equally to mutations made through `edit`, `refactor`, `apply_patch`, an IDE, or another tool. After mutation, run `detect` and use its symbol IDs with `tests`, `guards`, and `contract`. Run `verify` before a signature mutation with the proposed signature. Use `capabilities` when an exact operation schema is needed.
+`detect` returns the distinct IDs used for impact analysis, in inventory
+order. `changed_symbols` keeps the full inventory, including locals,
+parameters and untracked symbols that do not seed impact. An empty
+`impact_seed_ids` array does not mean the tree is clean: check
+`changed_files` and `complete` before drawing that conclusion.
+
+The `change` facade applies equally to mutations made through `edit`, `refactor`, `apply_patch`, an IDE, or another tool. After mutation, run `detect` and use `impact_seed_ids` for declaration-level `tests` and `contract` checks. Run `verify` before a signature mutation with the proposed signature. Use `capabilities` when an exact operation schema is needed.
 
 ## 9. Capability discovery
 
@@ -424,9 +457,9 @@ Its stable arguments are:
 
 - `domain`: facade name; omit it to list all facade domains.
 - `operation`: operation name; omit it to list the domain's operations.
-- `detail`: `summary` (default) or `schema`.
+- `detail`: `summary` (default), `schema`, or `full_schema` (requires both `domain` and `operation`).
 
-Fetch the exact public operation schema for reading a file:
+Fetch the public operation schema for reading a file:
 
 ```json
 {
@@ -436,7 +469,74 @@ Fetch the exact public operation schema for reading a file:
 }
 ```
 
-The result includes `surface_version`, `operation`, `effect`, `available`, and `summary`; schema detail additionally includes the operation-specific public `input_schema`, an actionable `request_shape`, fixed server arguments, and `schema_hash`. Unified analysis schemas are filtered by kind and express conditional requirements such as coverage profiles and cycle endpoints. Availability reflects whether the underlying handler was registered in this server configuration.
+The result includes `surface_version`, `operation`, `effect`, `available`, and `summary`; both schema modes additionally include the operation-specific public `input_schema`, an actionable `request_shape`, fixed server arguments, and `schema_hash`. Unified analysis schemas are filtered by kind and express conditional requirements such as coverage profiles and cycle endpoints. Availability reflects whether the underlying handler was registered in this server configuration.
+
+`schema` lists the optional `view` object's fields, types and allowed kinds without checking which fields combine. This applies both to a single operation and to every entry in a domain listing. For validation of kind-specific requirements, request `{"domain":"read","operation":"file","detail":"full_schema"}`. The returned `input_schema` includes the conditional selector inline, for example requiring exactly one of `checkout_id` and `path` for `worktree`. Neither mode requires resolving external references.
+
+The request-level freshness controls (`require_exact`, `require_fresh`, `wait_deadline`, `freshness_scope`) can be sent at the top level, inside `options` or `arguments` when present, or inside `view`. `session` operation `change` refuses them and omits them. Subscription schemas leave the top level and `arguments` open and list the controls inside `view`.
+
+### Choosing review output
+
+Ask `capabilities` for `{"domain":"review","operation":"patch","detail":"schema"}`
+(or use `diff_context` or `pack`). Both schema modes add `response_schema` field
+notes and `examples` for these three operations only. The examples are direct
+`review` inputs. The default listing and input `schema_hash` do not depend on
+these output notes.
+
+**Read exact changes with `patch`.** This compares the last commit and selects
+Go files under `internal/`, whether indexed or not:
+
+```json
+{"operation":"patch","source":{"scope":"compare"},"options":{"base_ref":"HEAD^","paths":["internal/**/*.go"]},"output":{"format":"json","max_bytes":2048}}
+```
+
+`patch.files[]` carries each file header, including file-only changes with no
+hunks. Each `hunks[]` item has a `hunk_id`, `old` and `new` ranges (`start` and
+`count`), and unified `diff` text with `@@`, removals and additions. For a
+`partial` header or hunk, join the pieces by byte `offset` and `total_bytes`
+for that file index or hunk ID. While `next_cursor` is present, replace
+`<next_cursor>` below with its value, keeping source and filters unchanged:
+
+```json
+{"operation":"patch","source":{"scope":"compare"},"options":{"base_ref":"HEAD^","paths":["internal/**/*.go"],"cursor":"<next_cursor>"},"output":{"format":"json","max_bytes":2048}}
+```
+
+`patch.complete` refers to the whole traversal, not one page. Even without a
+cursor, a nonzero `patch.unavailable_files` keeps it false; check each affected
+file's `unavailable_reason`.
+
+**Investigate affected code with `diff_context`.** This pages graph context
+(`files[].file_path`, risk, changed symbols and their neighbors), not changed
+lines. To read those lines, carry the same scope and base into the first
+`patch` example and select the paths of interest. Cursors are not shared.
+
+```json
+{"operation":"diff_context","source":{"scope":"compare"},"options":{"base_ref":"HEAD^"},"output":{"format":"json"}}
+```
+
+**Run gates with `pack`.** The default includes a verdict and check results
+without the optional tiers. To request those as well:
+
+```json
+{"operation":"pack","source":{"base":"HEAD^"},"options":{"include_pack":true},"output":{"format":"gcx"}}
+```
+
+GCX keeps the gate sections first. The existing `review_pack.changed_symbols`
+classifies symbols. The optional tiers follow the gates as
+`review_pack.pack_changed`, `review_pack.pack_callers` and
+`review_pack.pack_outline`. With `output.format:"json"`, these are
+`pack.changed[]` (`id`, `file`, optional `diff`), `pack.callers[]` (source) and
+`pack.outline[]` (signature). Symbol fragments can overlap or be missing.
+Use `patch` for complete lines; deduplicating text loses edits.
+
+`pack.truncated` (GCX summary `pack_truncated`) reports pack construction
+exceeding its token budget. Separately, `_truncated_by_budget` (GCX summary
+`truncated_by_budget`) signals a transport cut. Compare GCX row counts with
+`pack_changed`, `pack_callers` and `pack_outline` in the summary to see which
+requested entries did not fit. If even the gates exceed the cap, findings
+and guards can be incomplete or absent. The verdict and checks take priority;
+retry with a larger budget before treating missing rows as no violations.
+Neither flag proves patch coverage.
 
 ## 10. Canonical operation registry
 
@@ -507,7 +607,7 @@ Legacy clients that require an old colliding schema select a legacy preset. The 
 - Adding an operation or optional field is backward compatible.
 - Removing or changing the meaning of an operation requires a new surface version.
 - The facade tool names remain unversioned; `capabilities` and `_meta.gortex_facade.surface_version` carry the version.
-- `capabilities(detail="schema")` returns a per-operation `schema_hash` derived from the captured legacy input schema.
+- `schema_hash` is the SHA-256 digest of the returned `input_schema` serialized by the server. Compact and full operation schemas have distinct hashes.
 - Clients MAY cache schemas by `(surface_version, domain, operation, schema_hash)` and invalidate them when the hash changes.
 
 ## 12. Named-client and harness discovery contract
@@ -530,7 +630,7 @@ Requirements:
 1. Raw protocol tests MUST initialize with representative canonical client IDs, supported host aliases, and a deliberately unknown non-empty client name, then assert the exact tool roster.
 2. Each named-client test MUST assert exactly 21 compact names, `read` included, and zero legacy-name leakage. A separate empty/pre-initialize test MUST assert that the server default is retained.
 3. `read(target={file:"..."})` MUST infer the file operation and return source without daemon CLI fallback.
-4. `capabilities(domain="read", operation="file", detail="schema")` MUST return the captured schema without promoting `read_file`.
+4. `capabilities(domain="read", operation="file", detail="schema")` MUST return the public operation schema without promoting `read_file`.
 5. A direct hidden legacy call MUST remain blocked while facade dispatch to the same captured handler succeeds.
 6. The stdio proxy MUST apply the same per-connection hide policy from the first `tools/list`.
 7. The ordinary coding loop MUST work when the client ignores `notifications/tools/list_changed`.
@@ -594,7 +694,7 @@ Success and regression dashboards SHOULD track:
 - Direct MCP source-read success rate.
 - Deferred-promotion attempts in compact sessions; the expected value is zero for ordinary coding.
 - Shell/raw-read fallback rate when a Gortex read facade is available.
-- Mutation followed by `detect`, `tests`, `guards`, and `contract` checks.
+- Mutation followed by `detect`, `tests`, and `contract` checks.
 - Adapter overhead and end-to-end latency buckets.
 
 ## 14. Rollout plan
@@ -722,7 +822,7 @@ This table is grouped by destination operation family. The operation registry is
 | `api_impact`, `get_code_actions`, `compare_branches`, `compare_with_overlay`, `change_contract`, `detect_changes`, `get_diagnostics`, `get_edit_plan`, `check_guards`, `explain_change_impact`, `overlay_branches`, `overlay_list`, `suggest_pattern`, `preview_edit`, `symbols_for_ranges`, `get_test_targets`, `verify_change`, `simulate_chain` | `change` | Read operations; `simulate` fixes `keep=false`, and `contract` fixes `ack=false` |
 | `overlay_merge`, `batch_edit`, `generate_docs`, `export_graph`, `edit_file`, `scaffold`, `generate_skill`, `edit_symbol`, `generate_wiki`, `write_file` | `edit` | Operations: `apply_overlay`, `batch`, `docs`, `export_graph`, `file`, `scaffold`, `skill`, `symbol`, `wiki`, `write`; `apply_overlay` fixes `to_disk=true` |
 | `apply_code_action`, `safe_delete_symbol`, `fix_all_in_file`, `inline_symbol`, `move_symbol`, `rename_symbol` | `refactor` | Operations: `apply_code_action`, `delete`, `fix_all`, `inline`, `move`, `rename` |
-| `critique_review`, `diff_context`, `review_pack`, `pr_review_context`, `suggested_review_questions`, `review`, `sibling_diff_context` | `review` | Operations: `critique`, `diff_context`, `pack`, `pr_context`, `questions`, `run`, `sibling_context` |
+| `critique_review`, `diff_context`, `review_pack`, `review_patch`, `pr_review_context`, `suggested_review_questions`, `review`, `sibling_diff_context` | `review` | Operations: `critique`, `diff_context`, `pack`, `patch`, `pr_context`, `questions`, `run`, `sibling_context` |
 | `post_review` | `publish_review(operation="post")` | Separate external-write authorization boundary |
 | `conflicts_prs`, `get_pr_impact`, `list_prs`, `suggest_reviewers`, `pr_risk`, `triage_prs` | `pr` | Operations: `conflicts`, `impact`, `list`, `reviewers`, `risk`, `triage` |
 | `distill_session`, `query_memories`, `notebook_find`, `notebook_list`, `notebook_show`, `query_notes`, `check_onboarding_performed`, `surface_memories` | `recall` | Operations: `distill`, `memories`, notebook reads, `notes`, `onboarding`, `surface` |

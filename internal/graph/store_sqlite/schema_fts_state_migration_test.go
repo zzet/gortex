@@ -49,6 +49,7 @@ func TestOpenV10AddsSymbolFTSStateWithoutRebuildingCorpus(t *testing.T) {
 	// Recreate the exact v10 shape: the graph and native FTS corpus exist, but
 	// the per-repository normalization marker introduced by v11 does not.
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		if _, err := db.Exec(`DROP TABLE symbol_fts_state`); err != nil {
 			t.Fatalf("drop post-v10 marker table: %v", err)
 		}

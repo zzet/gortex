@@ -92,6 +92,7 @@ func TestFindUsages_AdaptivePolicyExampleAndFormats(t *testing.T) {
 	assert.EqualValues(t, 1, def["heuristic_suppressed"])
 	assert.EqualValues(t, 1, def["text_matched_suppressed"])
 	assert.EqualValues(t, 1, def["name_only_candidates"])
+	assert.Equal(t, `1 weaker match left out; min_tier:"text_matched" shows it`, def["suppression_caveat"])
 	for _, hidden := range []string{"pkg/text.go::Text", "pkg/candidate.go::Candidate"} {
 		assert.NotContains(t, fmt.Sprint(def["nodes"]), hidden, "hidden row leaked: %s", hidden)
 	}
@@ -108,7 +109,7 @@ func TestFindUsages_AdaptivePolicyExampleAndFormats(t *testing.T) {
 	assert.Contains(t, compact, "Raw pkg/raw.go")
 
 	gcx := findUsagesText(t, srv, map[string]any{"id": targetID, "format": "gcx"})
-	for _, want := range []string{"heuristic_suppressed=1", "text_matched_suppressed=1", "name_only_candidates=1", "origin_unstamped"} {
+	for _, want := range []string{"heuristic_suppressed=1", "text_matched_suppressed=1", "name_only_candidates=1", "origin_unstamped", "1 weaker match left out"} {
 		assert.Contains(t, gcx, want)
 	}
 	assert.Contains(t, gcx, "pkg/inferred.go::Inferred")
@@ -116,7 +117,7 @@ func TestFindUsages_AdaptivePolicyExampleAndFormats(t *testing.T) {
 	assert.NotContains(t, gcx, "pkg/text.go::Text")
 
 	toon := findUsagesText(t, srv, map[string]any{"id": targetID, "format": "toon"})
-	for _, want := range []string{"heuristic_suppressed: 1", "text_matched_suppressed: 1", "name_only_candidates: 1", "origin_unstamped: true"} {
+	for _, want := range []string{"heuristic_suppressed: 1", "text_matched_suppressed: 1", "name_only_candidates: 1", "origin_unstamped: true", "1 weaker match left out"} {
 		assert.Contains(t, toon, want)
 	}
 
@@ -144,8 +145,12 @@ func TestFindUsages_AdaptivePolicyExampleAndFormats(t *testing.T) {
 	assert.Equal(t, 1, rawMarked)
 	assert.Nil(t, expanded["heuristic_suppressed"])
 	assert.Nil(t, expanded["text_matched_suppressed"])
+	assert.Nil(t, expanded["suppression_caveat"], "nothing is left out")
 	assert.EqualValues(t, 1, expanded["name_only_candidates"])
 	assert.EqualValues(t, 5, expanded["total_edges"])
+
+	byFile := decodeJSONResult(t, callTool(t, srv, "find_usages", map[string]any{"id": targetID, "group_by": "file"}))
+	assert.Equal(t, def["suppression_caveat"], byFile["suppression_caveat"])
 
 	// Grouped output carries the row marker and the unstamped distinction.
 	grouped := decodeJSONResult(t, callTool(t, srv, "find_usages", map[string]any{
@@ -226,7 +231,7 @@ func TestGetCallers_AdaptivePolicyExample(t *testing.T) {
 	assert.EqualValues(t, 5, expanded["total_edges"])
 
 	gcx := findUsagesTextForTool(t, srv, "get_callers", map[string]any{"id": targetID, "format": "gcx"})
-	for _, want := range []string{"heuristic_suppressed=1", "text_matched_suppressed=1", "name_only_candidates=1", "origin_unstamped"} {
+	for _, want := range []string{"heuristic_suppressed=1", "text_matched_suppressed=1", "name_only_candidates=1", "origin_unstamped", "1 weaker match left out"} {
 		assert.Contains(t, gcx, want)
 	}
 	assert.Contains(t, gcx, "pkg/inferred.go::Inferred")
@@ -489,6 +494,7 @@ func TestGetCallers_PerCalleeEvidenceAndDisconnectedTotals(t *testing.T) {
 	displaced := decodeJSONResult(t, callTool(t, srv, "get_callers", map[string]any{"id": target}))
 	require.Len(t, edgeRowsOf(t, displaced), 1)
 	assert.EqualValues(t, 2, displaced["heuristic_suppressed"], "suppressed direct edge (1) plus disconnected descendant (1)")
+	assert.Equal(t, `2 weaker matches left out; min_tier:"text_matched" shows them`, displaced["suppression_caveat"])
 	assert.EqualValues(t, 1, displaced["text_matched_suppressed"])
 	assert.Contains(t, fmt.Sprint(displaced["nodes"]), "pkg/c.go::C")
 	assert.NotContains(t, fmt.Sprint(displaced["nodes"]), "pkg/a.go::A")

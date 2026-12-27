@@ -23,7 +23,7 @@ func previousEdgeKindScan(s *Store, kinds []string, batchSize int, yield func([]
 	query := `SELECT id, from_id, to_id, kind, file_path, line,
 	       confidence, confidence_label, origin, tier, cross_repo,
 	       meta, resolve_terminal, resolve_terminal_reason, semantic_source
-	FROM edges NOT INDEXED
+	FROM edges_text NOT INDEXED
 	WHERE id > ? AND id <= ? AND kind IN (` + inPlaceholders(len(kinds)) + `) AND view_gen = ?
 	ORDER BY id
 	LIMIT ?`

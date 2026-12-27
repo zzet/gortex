@@ -129,6 +129,26 @@ func TestRunInspections_AllRunsEverything(t *testing.T) {
 	assert.GreaterOrEqual(t, len(results), 5, "every registry entry runs under inspections=all")
 }
 
+func TestRunInspections_UnknownNameErrors(t *testing.T) {
+	s := newInspectionsTestServer(t)
+	req := mcp.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"inspections": "dead_code,not_a_real_inspection"}
+	res, err := s.handleRunInspections(context.Background(), req)
+	require.NoError(t, err)
+	require.True(t, res.IsError, "an unknown inspection id must be rejected")
+	body := toolText(res)
+	require.Contains(t, body, "not_a_real_inspection")
+	require.Contains(t, body, "dead_code")
+	require.Contains(t, body, "coverage_gaps")
+
+	manyReq := mcp.CallToolRequest{}
+	manyReq.Params.Arguments = map[string]any{"inspections": "u1,u2,u3,u4,u5,u6,u7"}
+	manyRes, err := s.handleRunInspections(context.Background(), manyReq)
+	require.NoError(t, err)
+	require.True(t, manyRes.IsError)
+	require.Contains(t, toolText(manyRes), "(+2 more)")
+}
+
 func TestRunInspections_SeverityFilter(t *testing.T) {
 	s := newInspectionsTestServer(t)
 	// info-only filter: dead_code (warning) drops out, todos (info) stays.
@@ -234,7 +254,7 @@ func TestRunInspections_UnknownInspectionsAreNoOps(t *testing.T) {
 
 func TestRunInspections_GuardsWhenRulesPresent(t *testing.T) {
 	s := newInspectionsTestServer(t)
-	s.guardRules = []config.GuardRule{{Name: "no-cross-package-state"}}
+	s.guardRules = []config.GuardRule{{Name: "no-cross-package-state", Kind: "boundary"}}
 
 	out := callRunInspections(t, s, map[string]any{"inspections": "guards"})
 	results, _ := out["results"].([]any)
@@ -243,6 +263,47 @@ func TestRunInspections_GuardsWhenRulesPresent(t *testing.T) {
 	// At least one violation surfaces per scoped node.
 	require.NotEmpty(t, violations)
 	v := violations[0].(map[string]any)
-	assert.Equal(t, "error", v["severity"])
+	assert.Equal(t, "info", v["severity"])
 	assert.Contains(t, v["message"].(string), "no-cross-package-state")
+}
+
+// Only symbols a rule covers get a row, and the row names that rule.
+func TestRunInspections_GuardsOnlyCoveredSymbols(t *testing.T) {
+	live := []string{"p/live.go::caller", "p/live.go::live"}
+	for _, c := range []struct {
+		name  string
+		rules []config.GuardRule
+		rule  string
+		want  []string
+	}{
+		{"source elsewhere", []config.GuardRule{{Name: "auth", Kind: "boundary", Source: "internal/auth/"}}, "", nil},
+		{"source covers one file", []config.GuardRule{{Name: "live", Kind: "boundary", Source: "p/live"}}, "live", live},
+		{"excepted file", []config.GuardRule{{Name: "live", Kind: "boundary", Source: "p/live", Except: []string{"p/live.go"}}}, "", nil},
+		{"second rule covers", []config.GuardRule{
+			{Name: "auth", Kind: "boundary", Source: "internal/auth/"},
+			{Name: "live", Kind: "co-change", Source: "p/live", Target: "docs/"},
+		}, "live", live},
+		{"no kind", []config.GuardRule{{Name: "live", Source: "p/live"}}, "", nil},
+		{"unknown kind before a rule that covers", []config.GuardRule{
+			{Name: "typo", Kind: "boundry", Source: "p/live"},
+			{Name: "live", Kind: "boundary", Source: "p/live"},
+		}, "live", live},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := newInspectionsTestServer(t)
+			s.guardRules = c.rules
+			out := callRunInspections(t, s, map[string]any{"inspections": "guards"})
+			results, _ := out["results"].([]any)
+			require.Len(t, results, 1)
+			violations, _ := results[0].(map[string]any)["violations"].([]any)
+			var got []string
+			for _, row := range violations {
+				v := row.(map[string]any)
+				got = append(got, v["symbol_id"].(string))
+				assert.Equal(t, "info", v["severity"])
+				assert.Contains(t, v["message"].(string), "guard rule "+c.rule+" applies")
+			}
+			assert.ElementsMatch(t, c.want, got)
+		})
+	}
 }

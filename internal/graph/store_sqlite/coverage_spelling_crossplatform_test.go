@@ -62,6 +62,7 @@ func TestOpenKeepsLiveRowsWhenAStorePlatformChanges(t *testing.T) {
 	require.NoError(t, s.Close())
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		_, err := db.Exec(`PRAGMA user_version = 12`)
 		require.NoError(t, err, "reset to the pre-purge version")
 	})
@@ -109,6 +110,7 @@ func TestOpenKeepsLiveRowsWhenAPosixFilenameContainsABackslash(t *testing.T) {
 	require.NoError(t, s.Close())
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		_, err := db.Exec(`PRAGMA user_version = 12`)
 		require.NoError(t, err, "reset to the pre-purge version")
 	})

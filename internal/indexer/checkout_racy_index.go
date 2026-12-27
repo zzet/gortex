@@ -12,7 +12,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
-// healRacyIndex runs once when a coordinator starts — on registration, on
+// healRacyIndex runs when a coordinator starts — on registration, on
 // activation, and at every daemon start for a checkout already registered —
 // and heals a racily clean index (gitstate.RefreshRacyIndex): every sample
 // this coordinator takes runs `git --no-optional-locks status`, which never
@@ -20,9 +20,13 @@ import (
 // worktree add`, a checkout of many files in one second) would otherwise pay
 // a content hash of every tracked file on every sample for as long as it
 // lives. It detects the state from the index file first and does nothing when
-// the index is healthy; it holds the sampler's lease while it runs (so no
-// sample overlaps it) and does not start while an edit's sample waits; a
-// locked index is left to the next activation.
+// the index is healthy, and does not start while an edit's sample waits.
+//
+// The daemon often finds a new worktree while `git worktree add` still writes
+// its files. The index comes last, so there is nothing to heal yet, and this
+// tries again until there is. It does the same when another process holds the
+// index locked or an edit is in the way. The checkout is not parked meanwhile
+// (capBusy), and after racyIndexGiveUp the index is left to the next activation.
 func (c *CheckoutCoordinator) healRacyIndex(ctx context.Context) {
 	if c == nil {
 		return
@@ -31,23 +35,59 @@ func (c *CheckoutCoordinator) healRacyIndex(ctx context.Context) {
 	if c.sampler == nil {
 		return
 	}
+	started := time.Now()
+	for again := false; ; again = true {
+		obstacle := c.tryHealRacyIndex(ctx, again)
+		if obstacle == "" {
+			return
+		}
+		if waited := time.Since(started); waited >= racyIndexGiveUp {
+			if c.logger != nil {
+				c.logger.Info("checkout coordinator: racily clean index left for the next activation",
+					zap.String("checkout", c.checkoutID), zap.String("reason", obstacle), zap.Duration("waited", waited))
+			}
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(racyIndexRetryEvery):
+		}
+	}
+}
+
+// tryHealRacyIndex is one attempt of healRacyIndex; again marks every attempt
+// but the first. It returns what stood in its way, "" when no other attempt is
+// needed.
+func (c *CheckoutCoordinator) tryHealRacyIndex(ctx context.Context, again bool) (obstacle string) {
 	// A coordinator activated by an edit starts while that edit is being
 	// admitted: let the edit's own samples go first.
 	if !c.awaitNoEdit(ctx, racyIndexEditWait) {
-		return
+		return "an edit of the checkout"
 	}
 	// Never while the lifecycle's own git work runs: the refresh takes the
 	// index lock, and a git command of the lifecycle's (or one it waits on)
 	// would fail on it.
 	release, ok := c.racyHeal.gitWork.refresh(ctx, racyIndexEditWait)
 	if !ok {
-		return
+		return "git work of the daemon"
 	}
 	defer release()
+	// Not right after `git worktree add` finished: the refresh holds the index
+	// lock while it hashes every file, and whoever created the worktree is
+	// likely to run its next git command there now, which would fail on it.
+	if again && time.Since(c.sampler.RacyIndex().Written) < racyIndexQuiet {
+		return "git wrote the index a moment ago"
+	}
 	started := time.Now()
 	before, after, ran, err := racyIndexRefresh(ctx, c.sampler)
-	if c.logger == nil || (!ran && err == nil) {
-		return
+	switch {
+	case before.Missing:
+		return "git has not written the index yet"
+	case errors.Is(err, gitstate.ErrIndexLocked), errors.Is(err, gitstate.ErrRefreshYielded):
+		return err.Error()
+	case c.logger == nil, !ran && err == nil:
+		return ""
 	}
 	fields := []zap.Field{
 		zap.String("checkout", c.checkoutID),
@@ -56,19 +96,28 @@ func (c *CheckoutCoordinator) healRacyIndex(ctx context.Context) {
 		zap.Int("racy_after", after.Racy), zap.Int("smudged_after", after.Smudged),
 		zap.Duration("elapsed", time.Since(started)),
 	}
-	switch {
-	case errors.Is(err, gitstate.ErrIndexLocked), errors.Is(err, gitstate.ErrRefreshYielded):
-		c.logger.Info("checkout coordinator: racily clean index left for the next activation", append(fields, zap.Error(err))...)
-	case err != nil:
+	if err != nil {
 		c.logger.Warn("checkout coordinator: racily clean index refresh failed", append(fields, zap.Error(err))...)
-	default:
+	} else {
 		c.logger.Info("checkout coordinator: racily clean index refreshed", fields...)
 	}
+	return ""
 }
 
-// racyIndexEditWait bounds how long the start-time refresh waits for the
-// checkout's edits to finish before giving up until the next activation.
+// racyIndexEditWait bounds how long one attempt waits for the checkout's
+// edits to finish.
 const racyIndexEditWait = 30 * time.Second
+
+// racyIndexQuiet is how long git must have left the index alone before
+// another attempt than the first refreshes it.
+const racyIndexQuiet = 10 * time.Second
+
+// racyIndexRetryEvery is the pause between two attempts, racyIndexGiveUp how
+// long healRacyIndex keeps trying. Variables for tests.
+var (
+	racyIndexRetryEvery = 5 * time.Second
+	racyIndexGiveUp     = 10 * time.Minute
+)
 
 // awaitNoEdit waits (bounded) until no source mutation is admitted on this
 // checkout and no urgent sample is waiting for or holding the sampler.

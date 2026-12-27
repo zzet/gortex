@@ -242,9 +242,9 @@ func TestSQLiteBoundedAdjacencyPlansUsePredicateIndexes(t *testing.T) {
 		index       string
 		constraints string
 	}{
-		{name: "outgoing", query: boundedOutgoingAdjacencySQL(1), args: []any{"source", string(graph.EdgeCalls), baseViewGeneration, 2}, index: "EDGES_BY_FROM", constraints: "(VIEW_GEN=? AND FROM_ID=? AND KIND=?)"},
-		{name: "incoming", query: boundedIncomingAdjacencySQL(1), args: []any{"target", string(graph.EdgeCalls), baseViewGeneration, 2}, index: "EDGES_BY_TO", constraints: "(VIEW_GEN=? AND TO_ID=? AND KIND=?)"},
-		{name: "site", query: boundedOutgoingSiteAdjacencySQL(1), args: []any{"source", 10, string(graph.EdgeCalls), baseViewGeneration, 2}, index: "EDGES_BY_FROM_LINE_KIND", constraints: "(VIEW_GEN=? AND FROM_ID=? AND LINE=? AND KIND=?)"},
+		{name: "outgoing", query: boundedOutgoingAdjacencySQL(1), args: []any{"source", string(graph.EdgeCalls), baseViewGeneration, 2}, index: "EDGES_BY_FROM", constraints: "(VIEW_GEN=? AND FROM_KEY=? AND KIND=?)"},
+		{name: "incoming", query: boundedIncomingAdjacencySQL(1), args: []any{"target", string(graph.EdgeCalls), baseViewGeneration, 2}, index: "EDGES_BY_TO", constraints: "(VIEW_GEN=? AND TO_KEY=? AND KIND=?)"},
+		{name: "site", query: boundedOutgoingSiteAdjacencySQL(1), args: []any{"source", 10, string(graph.EdgeCalls), baseViewGeneration, 2}, index: "EDGES_BY_FROM_LINE_KIND", constraints: "(VIEW_GEN=? AND FROM_KEY=? AND LINE=? AND KIND=?)"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			rows, err := store.db.Query("EXPLAIN QUERY PLAN "+test.query, test.args...)
@@ -268,14 +268,14 @@ func TestSQLiteBoundedAdjacencyPlansUsePredicateIndexes(t *testing.T) {
 			if strings.Contains(plan, "SCAN EDGES") || strings.Contains(plan, "ORDER BY") || strings.Contains(plan, "TEMP B-TREE") {
 				t.Fatalf("bounded adjacency plan scans/sorts:\n%s", plan)
 			}
-			if !strings.Contains(plan, "USING INDEX "+test.index) || !strings.Contains(plan, test.constraints) {
+			if !strings.Contains(strings.ReplaceAll(plan, "COVERING INDEX", "INDEX"), "USING INDEX "+test.index+" ") || !strings.Contains(plan, test.constraints) {
 				t.Fatalf("bounded adjacency plan missed %s %s:\n%s", test.index, test.constraints, plan)
 			}
 		})
 	}
 }
 
-func TestSQLiteEdgesByFromLineIndexesCoexistAndOpenIdempotently(t *testing.T) {
+func TestSQLiteEdgesByFromLineKindIndexOpensIdempotently(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "graph.sqlite")
 	store, err := Open(path)
 	if err != nil {
@@ -283,11 +283,6 @@ func TestSQLiteEdgesByFromLineIndexesCoexistAndOpenIdempotently(t *testing.T) {
 	}
 	if _, err := store.writerDB.Exec(`DROP INDEX edges_by_from_line_kind`); err != nil {
 		t.Fatalf("drop bounded-site index: %v", err)
-	}
-	// The ordered-outgoing sibling keeps its registry shape; only the
-	// bounded-site index is missing when the store is reopened.
-	if _, err := store.writerDB.Exec(edgesByFromLineIndexDDL); err != nil {
-		t.Fatalf("ensure ordered-outgoing sibling index: %v", err)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatalf("close store without bounded-site index: %v", err)
@@ -298,31 +293,11 @@ func TestSQLiteEdgesByFromLineIndexesCoexistAndOpenIdempotently(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reopen %d: %v", reopen, err)
 		}
-		rows, err := store.db.Query(`PRAGMA index_info('edges_by_from_line')`)
-		if err != nil {
-			t.Fatalf("index info: %v", err)
-		}
-		var columns []string
-		for rows.Next() {
-			var sequence, columnID int
-			var name string
-			if err := rows.Scan(&sequence, &columnID, &name); err != nil {
-				t.Fatalf("scan index info: %v", err)
-			}
-			columns = append(columns, name)
-		}
-		if err := rows.Err(); err != nil {
-			t.Fatalf("index info rows: %v", err)
-		}
-		_ = rows.Close()
-		if !reflect.DeepEqual(columns, []string{"view_gen", "from_id", "line"}) {
-			t.Fatalf("reopen %d ordered-outgoing sibling columns = %#v", reopen, columns)
-		}
-		rows, err = store.db.Query(`PRAGMA index_info('edges_by_from_line_kind')`)
+		rows, err := store.db.Query(`PRAGMA index_info('edges_by_from_line_kind')`)
 		if err != nil {
 			t.Fatalf("bounded-site index info: %v", err)
 		}
-		columns = columns[:0]
+		var columns []string
 		for rows.Next() {
 			var sequence, columnID int
 			var name string
@@ -335,7 +310,7 @@ func TestSQLiteEdgesByFromLineIndexesCoexistAndOpenIdempotently(t *testing.T) {
 			t.Fatalf("bounded-site index rows: %v", err)
 		}
 		_ = rows.Close()
-		if !reflect.DeepEqual(columns, []string{"view_gen", "from_id", "line", "kind"}) {
+		if !reflect.DeepEqual(columns, []string{"view_gen", "from_key", "line", "kind", "to_key", "file_key"}) {
 			t.Fatalf("reopen %d bounded-site columns = %#v", reopen, columns)
 		}
 		var schemaBefore, schemaAfter int
@@ -355,8 +330,8 @@ func TestSQLiteEdgesByFromLineIndexesCoexistAndOpenIdempotently(t *testing.T) {
 		if err := store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'edges_by_from_line%'`).Scan(&siblingCount); err != nil {
 			t.Fatalf("count site indexes: %v", err)
 		}
-		if siblingCount != 2 {
-			t.Fatalf("reopen %d site index count = %d, want 2", reopen, siblingCount)
+		if siblingCount != 1 {
+			t.Fatalf("reopen %d site index count = %d, want 1", reopen, siblingCount)
 		}
 		if err := store.Close(); err != nil {
 			t.Fatalf("close reopen %d: %v", reopen, err)

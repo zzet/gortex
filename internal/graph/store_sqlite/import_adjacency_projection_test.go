@@ -103,8 +103,8 @@ func TestImportAdjacencyProjectionHotBranchDrivenByRequestedFiles(t *testing.T) 
 	if requested >= edgeProbe || edgeProbe >= sourceLookup {
 		t.Fatalf("hot branch join order is not requested -> edges -> source:\n%s", joined)
 	}
-	if edge := hot[edgeProbe]; !strings.Contains(edge, "edges_by_file") || !strings.Contains(edge, "file_path=?") {
-		t.Fatalf("edges are not probed through edges_by_file on file_path:\n%s", joined)
+	if edge := hot[edgeProbe]; !strings.Contains(edge, "edges_by_file") || !strings.Contains(edge, "file_key=?") {
+		t.Fatalf("edges are not probed through edges_by_file on file_key:\n%s", joined)
 	}
 	// Any index that seeks on id is a point lookup (the primary key, or a
 	// covering nodes_by_file / nodes_by_generation probe that carries id);
@@ -128,7 +128,7 @@ func TestImportAdjacencyProjectionSentinelProbesOnlyTheFileNode(t *testing.T) {
 	for _, line := range plan {
 		if strings.Contains(line, "edges_by_from") {
 			probes++
-			if !strings.Contains(line, "from_id=? AND kind=?") {
+			if !strings.Contains(line, "from_key=? AND kind=?") {
 				t.Fatalf("edges_by_from is not probed for one source and kind:\n%s", strings.Join(plan, "\n"))
 			}
 		}
