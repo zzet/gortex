@@ -69,6 +69,7 @@ var extractorVersions = map[string]int{
 	"objc":       3,  // the same method in a second @implementation gets its own node and keeps its calls
 	"objcpp":     3,  // .mm files run the Objective-C extractor: a repeated method in a second @implementation gets its own node
 	"makefile":   2,  // the same recipe call eight lines apart keeps both call edges
+	"batch":      2,  // a jump behind `if`, `else`, `do`, `&` or `|` is linked, and labels match without regard to case (was: unversioned, the implicit baseline 1)
 	"protobuf":   2,  // messages and enums declared inside a message are indexed, under the name of the message around them
 	"sql":        4,  // retain schema-qualified routine identity and overloads for SQL call sites (was: split qualified quoted table names)
 	"nelua":      1,  // initial Tree-sitter extractor
@@ -204,6 +205,8 @@ var extractorSaltExtLang = map[string]string{
 	".wls":    "mathematica",
 	".nb":     "mathematica",
 	".sol":    "solidity",
+	".bat":    "batch",
+	".cmd":    "batch",
 	".clj":    "clojure",
 	".cljs":   "clojure",
 	".cljc":   "clojure",
