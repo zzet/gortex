@@ -15,6 +15,7 @@ terms (Apache 2.0, Section 5).
 | Tien Dung Dao | [@tiendungdev](https://github.com/tiendungdev) | 2024-07-19 |
 | Peter Bednarčík | [@pbednarcik](https://github.com/pbednarcik) | 2024-07-27 |
 | Peter Chanthamynavong | [@peterkc](https://github.com/peterkc) | 2024-07-30 |
+| Devansh Shah | [@shahdevansh](https://github.com/shahdevansh) | 2026-12-27 |
 
 ## Past Contributors
 
