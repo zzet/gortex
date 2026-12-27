@@ -128,3 +128,55 @@ func TestRacketExtractor_RequireForms(t *testing.T) {
 		"unresolved::import::syntax/parse":  4,
 	}, got)
 }
+
+func TestRacketExtractor_ExportsAndText(t *testing.T) {
+	src := []byte(`#lang racket/base
+(provide (contract-out (struct point ([x real?] [y real?]))) area)
+(module shapes racket/base
+  #;(define (old)
+      body)
+  (define usage #<<END
+He said "hi (define (ghost) 1)
+END
+    )
+  (define (area p) p))
+(struct point (x y)
+  #:transparent)
+(require 'shapes (only-in 'shapes area) racket/list)
+`)
+	res, err := NewRacketExtractor().Extract("shapes.rkt", src)
+	require.NoError(t, err)
+
+	got := map[string][2]int{}
+	for _, n := range res.Nodes[1:] {
+		got[n.Name] = [2]int{n.StartLine, n.EndLine}
+	}
+	assert.Equal(t, map[string][2]int{
+		"shapes": {3, 10},
+		"usage":  {6, 9},
+		"area":   {10, 10},
+		"point":  {11, 12},
+	}, got)
+
+	var imports []string
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeImports {
+			imports = append(imports, ed.To)
+		}
+	}
+	assert.Equal(t, []string{"unresolved::import::racket/list"}, imports)
+}
+
+func TestRacketExtractor_ScribbleProse(t *testing.T) {
+	src := []byte(`#lang scribble/manual
+A 5" disk.
+@(define (twice x)
+   (* 2 x))
+A 3" disk.
+`)
+	res, err := NewRacketExtractor().Extract("disks.scrbl", src)
+	require.NoError(t, err)
+	require.Len(t, res.Nodes, 2)
+	assert.Equal(t, "twice", res.Nodes[1].Name)
+	assert.Equal(t, 4, res.Nodes[1].EndLine)
+}

@@ -1,7 +1,9 @@
 package languages
 
 import (
+	"bytes"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -19,6 +21,7 @@ var (
 	racketDefineStructRe = regexp.MustCompile(`\((?:define-)?struct\s+\(?([\w:*/+<>?!=.-]+)`)
 	racketDefineSyntaxRe = regexp.MustCompile(`\(define-syntax(?:-rule)?\s+\(?([\w:*/+<>?!=.-]+)`)
 	racketModuleRe       = regexp.MustCompile(`\(module\s+([\w:*/+<>?!=.-]+)`)
+	racketProvideRe      = regexp.MustCompile(`\(provide(?:/contract)?\s`)
 	racketRequireRe      = regexp.MustCompile(`\(require\s`)
 )
 
@@ -34,7 +37,7 @@ func (e *RacketExtractor) Extensions() []string {
 
 func (e *RacketExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
 	lines := strings.Split(string(src), "\n")
-	code := blankRacketText(src)
+	code := blankRacketText(src, strings.HasSuffix(filePath, ".scrbl"))
 	result := &parser.ExtractionResult{}
 
 	fileNode := &graph.Node{
@@ -70,7 +73,14 @@ func (e *RacketExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		line := lineAt(src, m[0])
 		add(name, graph.KindType, line, lineAt(src, racketFormEnd(code, m[0])))
 	}
+	provides := racketProvideRe.FindAllIndex(code, -1)
+	for _, p := range provides {
+		p[1] = racketFormEnd(code, p[0])
+	}
 	for _, m := range racketDefineStructRe.FindAllSubmatchIndex(code, -1) {
+		if slices.ContainsFunc(provides, func(p []int) bool { return m[0] > p[0] && m[0] < p[1] }) {
+			continue // (contract-out (struct point ...)) exports a struct
+		}
 		name := string(src[m[2]:m[3]])
 		line := lineAt(src, m[0])
 		add(name, graph.KindType, line, lineAt(src, racketFormEnd(code, m[0])))
@@ -93,6 +103,9 @@ func (e *RacketExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 
 	for _, m := range racketRequireRe.FindAllIndex(code, -1) {
 		for _, req := range racketRequires(src, code, m[1], racketFormEnd(code, m[0])) {
+			if req.module == "" {
+				continue
+			}
 			result.Edges = append(result.Edges, &graph.Edge{
 				From: fileNode.ID, To: "unresolved::import::" + req.module,
 				Kind: graph.EdgeImports, FilePath: filePath, Line: lineAt(src, req.offset),
@@ -105,7 +118,9 @@ func (e *RacketExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 
 // blankRacketText replaces the text of comments and strings with spaces, so
 // that offsets and line numbers stay as they are. The quotes of a string stay.
-func blankRacketText(src []byte) []byte {
+// In the prose of a Scribble document a quote may have no partner, so there a
+// string has to end on its line.
+func blankRacketText(src []byte, prose bool) []byte {
 	out := []byte(string(src))
 	blank := func(from, to int) {
 		for i := from; i < to && i < len(out); i++ {
@@ -114,8 +129,27 @@ func blankRacketText(src []byte) []byte {
 			}
 		}
 	}
+	var datums []int // behind each `#;`, which comments out the next datum
 	for i := 0; i < len(src); i++ {
 		switch {
+		case bytes.HasPrefix(src[i:], []byte("#;")):
+			blank(i, i+2)
+			i++
+			datums = append(datums, i+1)
+		case bytes.HasPrefix(src[i:], []byte("#<<")):
+			// A here string ends at a line that holds only the name behind `#<<`.
+			nameEnd := lineEndAt(src, i)
+			name := bytes.TrimRight(src[i+3:nameEnd], "\r")
+			end := nameEnd
+			for end < len(src) {
+				start := end + 1
+				end = lineEndAt(src, start)
+				if start <= len(src) && bytes.Equal(bytes.TrimRight(src[start:end], "\r"), name) {
+					break
+				}
+			}
+			blank(i, end)
+			i = end
 		case src[i] == ';':
 			end := i
 			for end < len(src) && src[end] != '\n' {
@@ -130,6 +164,9 @@ func blankRacketText(src []byte) []byte {
 					end++
 				}
 				end++
+			}
+			if prose && end > lineEndAt(src, i) {
+				continue
 			}
 			blank(i+1, end)
 			i = end
@@ -154,7 +191,29 @@ func blankRacketText(src []byte) []byte {
 			i = end - 1
 		}
 	}
+	for _, start := range datums {
+		for start < len(out) && strings.IndexByte(" \t\r\n'`,", out[start]) >= 0 {
+			start++
+		}
+		if start < len(out) && strings.IndexByte("([{", out[start]) >= 0 {
+			if end := racketFormEnd(out, start); end > start {
+				blank(start, end+1)
+			}
+		}
+	}
 	return out
+}
+
+// lineEndAt returns the offset of the line break that ends the line at pos, or
+// the length of src.
+func lineEndAt(src []byte, pos int) int {
+	if pos >= len(src) {
+		return len(src)
+	}
+	if n := bytes.IndexByte(src[pos:], '\n'); n >= 0 {
+		return pos + n
+	}
+	return len(src)
 }
 
 // racketFormEnd returns the offset of the parenthesis that closes the form
@@ -181,7 +240,8 @@ type racketRequire struct {
 }
 
 // racketRequires returns the modules named between start and end, the arguments
-// of a require. Forms such as (only-in racket/list first) name a module too.
+// of a require. Forms such as (only-in racket/list first) name a module too. A
+// submodule of the file itself gets an empty name.
 func racketRequires(src, code []byte, start, end int) []racketRequire {
 	var out []racketRequire
 	for i := start; i < end; {
@@ -202,7 +262,11 @@ func racketRequires(src, code []byte, start, end int) []racketRequire {
 			}
 			out = append(out, racketRequireForm(src, code, i+1, to)...)
 			i = to + 1
-		case strings.IndexByte(" \t\r\n'`,)]", c) >= 0:
+		case c == '\'':
+			// 'name is a submodule of this file.
+			out = append(out, racketRequire{"", i})
+			i = racketWordEnd(code, i+1, end)
+		case strings.IndexByte(" \t\r\n`,)]", c) >= 0:
 			i++
 		default:
 			to := racketWordEnd(code, i, end)
