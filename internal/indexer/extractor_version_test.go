@@ -422,7 +422,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		// the leaf salt stays empty and Merkle mode misses the calls-edge
 		// fix the same way the mtime path would.
 		for _, path := range []string{"src/lib.ml", "src/lib.mli"} {
-			if got, want := merkleSaltFor(path), policySalt+"|ocaml@2"; got != want {
+			if got, want := merkleSaltFor(path), policySalt+"|ocaml@3"; got != want {
 				t.Errorf("OCaml extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
