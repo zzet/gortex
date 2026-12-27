@@ -2038,3 +2038,62 @@ func TestReadFilePartialReadsWithholdMultilineSecrets(t *testing.T) {
 		})
 	}
 }
+
+// A NUL byte outside the part a full read is judged by must not switch redaction
+// off for the lines around it.
+func TestReadFileWindowWithLateNULWithholdsSecrets(t *testing.T) {
+	srv, dir := setupTestServer(t)
+	body := strings.Repeat("# padding ........................\n", 400) + "API_TOKEN=inertFixture-01\nOTHER=1\nX=\x00\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "late.env"), []byte(body), 0o600))
+	for _, maxLines := range []int{0, 2} {
+		result := callTool(t, srv, "read_file", map[string]any{"path": "late.env", "offset": 401, "limit": 3, "max_lines": maxLines})
+		require.False(t, result.IsError, "%v", result.Content)
+		require.NotContains(t, fmt.Sprint(result.Content), "inertFixture")
+	}
+}
+
+// A window shows exactly the lines a full read shows at that place.
+func TestReadFileWindowMatchesFullRead(t *testing.T) {
+	content := func(t *testing.T, srv *Server, args map[string]any) (string, map[string]any) {
+		result := callTool(t, srv, "read_file", args)
+		require.False(t, result.IsError, "%v: %v", args, result.Content)
+		out := extractTextResult(t, result)
+		text, _ := out["content"].(string)
+		return text, out
+	}
+	pem := "-----BEGIN RSA PRIVATE KEY-----\ninertFixtureKeyLine01\ninertFixtureKeyLine02\n-----END RSA PRIVATE KEY-----\n"
+	for _, tc := range []struct{ path, body string }{
+		{"crlf.yaml", "service:\r\n  db_password: |\r\n    inertFixture-01\r\n    inertFixture-02\r\n  port: 8080\r\n"},
+		{"heredoc.tf", "resource \"demo\" \"d\" {\n  db_password = <<EOT\ninertFixture-01\ninertFixture-02\nEOT\n  port = 8080\n}\n"},
+		{"large.yaml", "api_keys:\n  - inertFixture-01\n  - inertFixture-02\nnotes:\n" + strings.Repeat("  - padding padding padding padding\n", 36000)},
+		{"guide.md", "# Guide\n\n" + pem + "\nport 8080\n"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			srv, dir := setupTestServer(t)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, tc.path), []byte(tc.body), 0o600))
+			full, _ := content(t, srv, map[string]any{"path": tc.path})
+			require.NotContains(t, full, "inertFixture")
+			lines := strings.SplitAfter(full, "\n")
+			for offset := 1; offset <= 8 && offset+1 < len(lines); offset++ {
+				text, out := content(t, srv, map[string]any{"path": tc.path, "offset": offset, "limit": 2})
+				require.Equal(t, strings.TrimSuffix(strings.Join(lines[offset-1:offset+1], ""), "\n"), text, "offset %d", offset)
+				window, _ := out["window"].(map[string]any)
+				require.EqualValues(t, strings.Count(tc.body, "\n"), window["total_lines"])
+			}
+		})
+	}
+}
+
+// Certificates are public: a bundle above the size limit for whole-file
+// redaction is still served in parts.
+func TestReadFileServesPartsOfLargeCertificateBundle(t *testing.T) {
+	previous := maxReadFileWholeFileRedactionBytes
+	maxReadFileWholeFileRedactionBytes = 512
+	t.Cleanup(func() { maxReadFileWholeFileRedactionBytes = previous })
+	srv, dir := setupTestServer(t)
+	cert := "-----BEGIN CERTIFICATE-----\nMIIDpublicCertificateBody\n-----END CERTIFICATE-----\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "bundle.txt"), []byte(strings.Repeat(cert, 40)), 0o600))
+	result := callTool(t, srv, "read_file", map[string]any{"path": "bundle.txt", "offset": 2, "limit": 1})
+	require.False(t, result.IsError, "%v", result.Content)
+	require.Contains(t, fmt.Sprint(result.Content), "publicCertificateBody")
+}

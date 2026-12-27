@@ -286,3 +286,24 @@ func TestLocalizationBuilderOmitsWindowBeforeChangingEvidence(t *testing.T) {
 	require.Equal(t, baselineCompletion, withCompletion)
 	require.NotContains(t, withText, "source_window")
 }
+
+// The line that marks a value as secret can be above the window.
+func TestLocalizationSourceWindowWithholdsSecretMarkedAboveIt(t *testing.T) {
+	filler := strings.Repeat("inertFixtureLine\n", localizationSourceWindowRadius+20)
+	for _, tc := range []struct{ rel, content string }{
+		{"keys.go", "package keys\n\nconst key = `-----BEGIN RSA PRIVATE KEY-----\n" + filler + "-----END RSA PRIVATE KEY-----`\n\nvar x = register(NEEDLE)\n"},
+		{"app.yaml", "api_keys:\n" + strings.ReplaceAll(filler, "inert", "  - inert") + "mode: NEEDLE\n"},
+	} {
+		t.Run(tc.rel, func(t *testing.T) {
+			server, _ := newLocalizationSourceWindowServer(t, tc.rel, tc.content)
+			line := 1 + strings.Count(tc.content[:strings.Index(tc.content, "NEEDLE")], "\n")
+			window := server.localizationSourceWindowForHit(context.Background(), exploreSourceLiteralHit{
+				nodeID: tc.rel, matchPath: tc.rel, matchLine: line, literal: "NEEDLE",
+			}, tc.rel)
+			require.NotNil(t, window)
+			require.Contains(t, window.Content, "NEEDLE")
+			require.NotContains(t, window.Content, "inertFixture")
+			require.True(t, window.SecretsRedacted)
+		})
+	}
+}

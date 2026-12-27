@@ -132,13 +132,20 @@ func (s *Server) handleGetArtifact(ctx context.Context, req mcp.CallToolRequest)
 	// required here too before the bytes go into the response.
 	if abs, _, err := s.resolveFilePath(ctx, art.Path); err == nil && s.guardSymlinkWithinRepo(ctx, abs) == nil {
 		if data, err := readRegularFile(abs); err == nil { //nolint:gosec // path resolved from the indexed manifest
-			content := data
-			truncated := false
-			if len(content) > maxArtifactContentBytes {
-				content = content[:maxArtifactContentBytes]
-				truncated = true
+			content := string(data)
+			truncated := len(content) > maxArtifactContentBytes
+			if truncated {
+				// Redact before the cut, which can split a secret, and cut at the
+				// end of a line. Very large files are only cut.
+				if int64(len(content)) <= readFileWholeFileRedactionLimit() {
+					content = s.redactForRead("", art.Path, content)
+				}
+				content = content[:min(len(content), maxArtifactContentBytes)]
+				if end := strings.LastIndexByte(content, '\n'); end >= 0 {
+					content = content[:end+1]
+				}
 			}
-			result["content"] = s.redactForRead("", art.Path, string(content))
+			result["content"] = s.redactForRead("", art.Path, content)
 			result["content_truncated"] = truncated
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestConfigLeafRedactsCredentialForms covers the credential formats a config
@@ -883,6 +884,19 @@ func TestConfigLeafPreservesLineCountAcrossMultilineRedactions(t *testing.T) {
 	}
 }
 
+// A long list of credential keys without a value must not take quadratic time.
+func TestConfigLeafLongCredentialList(t *testing.T) {
+	in := "api_keys:\n" + strings.Repeat("  - token:\n", 20000) + "  - token:\n      listedValue1\nname: demo\n"
+	start := time.Now()
+	out, hits := ConfigLeaf("list.yaml", in)
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("%d KB took %v", len(in)/1024, took)
+	}
+	if hits != 1 || strings.Contains(out, "listedValue1") || !strings.HasSuffix(out, "name: demo\n") {
+		t.Fatalf("hits = %d, end = %q", hits, out[len(out)-60:])
+	}
+}
+
 func TestNeedsWholeFileRedaction(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -896,6 +910,13 @@ func TestNeedsWholeFileRedaction(t *testing.T) {
 			path:       "pkg/auth.go",
 			configLeaf: false,
 			body:       "package auth\nconst tok = \"ghp_0123456789abcdef0123456789abcdef0123\"\nconst dsn = \"postgres://u:pass@host/db\"\n",
+			want:       false,
+		},
+		{
+			name:       "certificate in an ordinary file",
+			path:       "docs/ca.txt",
+			body:       "-----BEGIN CERTIFICATE-----\nMIID\n-----END CERTIFICATE-----\n",
+			configLeaf: false,
 			want:       false,
 		},
 		{

@@ -184,13 +184,13 @@ func ConfigLeaf(path, body string) (string, int) {
 //
 // When configLeaf is false (ordinary source/doc files), only PEM/PGP armor can
 // cross line boundaries in Values + URLPasswordsStrict, so files without a
-// "-----BEGIN" marker return false after a single bytes.Contains scan with zero
-// string copies or allocations.
+// private-key marker return false after a bytes.Contains scan with zero string
+// copies or allocations. Certificates and public keys are not secret.
 func NeedsWholeFileRedaction(path string, raw []byte, configLeaf bool) bool {
 	if len(raw) == 0 {
 		return false
 	}
-	if bytes.Contains(raw, []byte("-----BEGIN")) {
+	if bytes.Contains(raw, []byte("-----BEGIN")) && bytes.Contains(raw, []byte("PRIVATE KEY")) {
 		return true
 	}
 	if !configLeaf {
@@ -372,6 +372,10 @@ func redactFields(s, sep string, f int, count func(int)) string {
 func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 	lines := strings.Split(s, "\n")
 	hits := 0
+	// The end of the last value handled for a credential key and for data:. A key
+	// inside such a value needs no pass of its own, and one for every item of a
+	// long list would take quadratic time.
+	keyEnd, dataEnd := 0, 0
 	for i := 0; i < len(lines); i++ {
 		// data: / stringData: values are withheld only inside a Secret
 		// manifest; a ConfigMap's data is ordinary configuration. (A
@@ -380,13 +384,20 @@ func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 		line, _ := strings.CutSuffix(lines[i], "\r")
 		indent, data := "", false
 		if m := yamlKeyOnlyPattern.FindStringSubmatch(line); m != nil && KeyIsCredential(m[2]) {
+			if i < keyEnd {
+				continue
+			}
 			indent = m[1]
 		} else if m := yamlDataPattern.FindStringSubmatch(line); kubeSecret && m != nil {
+			if i < dataEnd {
+				continue
+			}
 			indent, data = m[1], true
 		} else {
 			continue
 		}
-		for j := i + 1; j < len(lines); j++ {
+		j := i + 1
+		for ; j < len(lines); j++ {
 			line, hadCR := strings.CutSuffix(lines[j], "\r")
 			cr := ""
 			if hadCR {
@@ -435,6 +446,11 @@ func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 			}
 			lines[j] = e[1] + e[2] + Placeholder + cr
 			hits++
+		}
+		if data {
+			dataEnd = j
+		} else {
+			keyEnd = j
 		}
 	}
 	return strings.Join(lines, "\n"), hits

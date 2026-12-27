@@ -284,7 +284,7 @@ func (s *Server) manifestSymbolSourceWithStats(ctx context.Context, n *graph.Nod
 	if err != nil {
 		return "", "", 0
 	}
-	src, _, totalFileChars, err := s.readLinesForCtx(ctx, absPath, n.StartLine, n.EndLine, 0)
+	src, _, totalFileChars, err := s.readServedLinesForCtx(ctx, absPath, n.StartLine, n.EndLine, 0)
 	if err != nil {
 		return "", "", 0
 	}

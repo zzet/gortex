@@ -727,9 +727,9 @@ individual servers, e.g. `GORTEX_LSP_DISABLE=rust-analyzer`),
 ### Secrets in served content
 
 - **What is withheld.** The tools that serve file content to an agent —
-  `read_file`, `get_symbol_source`, `batch_symbols`, `smart_context`,
-  `suggest_pattern`, `diff_context`, `prefetch_context`, `search_text` and
-  `search_symbols` content matches, `get_artifact`, and the source the
+  `read_file`, `get_symbol_source`, `get_editing_context`, `batch_symbols`,
+  `nav`, `explore`, `smart_context`, `suggest_pattern`, `diff_context`,
+  `prefetch_context`, `search_text` and `search_symbols` content matches, `get_artifact`, and the source the
   search-assist verifier sends to an LLM — withhold credential values from
   config files: `.env` variants, YAML / TOML / INI / properties / HCL
   (Terraform `.tf` included, recognised by extension in every lane), and
