@@ -515,6 +515,21 @@ func TestRExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 }
 
+func TestCMakeExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"dir/file.cmake", "dir/CMakeLists.txt"} {
+		if got := ExtractorLangForFile(path); got != "cmake" {
+			t.Fatalf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|cmake@2") {
+			t.Fatalf("salt of %s: got %q", path, got)
+		}
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "cmake"))
+	if !reflect.DeepEqual(got, []string{"cmake"}) {
+		t.Fatalf("an index without a cmake version must restage cmake only: got %v", got)
+	}
+}
+
 func TestQuartoExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	for path, lang := range map[string]string{
 		"dir/file.qmd": "quarto",
