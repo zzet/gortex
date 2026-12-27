@@ -494,8 +494,8 @@ The first start also writes a lot to the disk, once. This is the sum of all
 writes, not space that has to be free.
 
 The first three were measured on machines with 4 processors and 16 GB of memory.
-The last row comes from two runs, and so does the memory for the source of
-Gortex. Everything else was measured in one run each:
+The last row comes from three runs, and the memory for the source of Gortex from
+two. Everything else was measured in one run each:
 
 | Tracked repositories | First answers | All work done | Memory, up to | Write-ahead log, up to |
 | --- | ---: | ---: | ---: | ---: |
@@ -503,10 +503,10 @@ Gortex. Everything else was measured in one run each:
 | Three small projects, 3,028 files | 17 to 29 seconds | 65 seconds | 1.4 GB | 0.3 GB |
 | Source of VS Code, 7,075 files | 8 minutes | 25 minutes | 3.4 GB | 0.5 GB |
 | Source of Gortex, 6,676 files (Mac, 18 processor cores) | 6 to 7 minutes | 12 minutes | 4.2 to 7.3 GB | 1.6 GB |
-| A large Go and a Python project, 4,499 files, with a linked worktree each (same Mac) | 7 to 8 minutes | 29 to 30 minutes | 8.2 to 11.6 GB | 1.8 GB |
+| A large Go and a Python project, 4,499 files, with a linked worktree each (same Mac) | 7 to 10 minutes | 29 to 33 minutes | 8.2 to 12.8 GB | 1.8 GB |
 
 For the source of Gortex, the status was `ready` after 8 minutes, and in the last
-row after 18 to 19 minutes. There, the rest of the time went into removing old
+row after 18 to 21 minutes. There, the rest of the time went into removing old
 copies and making the file smaller. For the source of Gortex, the time of the
 first answers is taken from the daemon log: at that point, the files had been read
 again.
@@ -520,7 +520,7 @@ the computer's memory, at least 1 GiB and at most 8 GiB. While it works through
 new or changed projects, it can go up to half of the memory. The limit is not a
 hard one. v0.64.14 has the same rule.
 
-The 8.2 and 11.6 GB (7.6 and 10.8 GiB) in the last row were measured on a Mac
+The 8.2 to 12.8 GB (7.6 to 11.9 GiB) in the last row were measured on a Mac
 with 64 GB of memory. Much of that was data that Gortex no longer needed but had
 not cleared yet. With a limit of 4 GiB, the upgrade of the same store needed 4.9
 and 5.6 GB, in two runs with versions shortly before the release. On a computer
@@ -828,9 +828,9 @@ GB with the upgrade, before it gave its unused space back. (One run
 each, on the same machine with 4 processors and 16 GB of memory.)
 
 In another test on a Mac with 64 GB of memory and a store of 8.0 GB, all work was
-done after 7 minutes with a fresh index and after 29 to 30 minutes with the
-upgrade. There, the fresh index needed less memory: 4.3 to 5.5 GB in four runs,
-against 8.2 and 11.6 for the upgrade in two.
+done after 7 to 8 minutes with a fresh index and after 29 to 33 minutes with the
+upgrade. There, the fresh index needed less memory: 4.3 to 5.5 GB in five runs,
+against 8.2 to 12.8 for the upgrade in three.
 
 ## A background service that starts another Gortex binary
 
