@@ -129,8 +129,7 @@ func (e *ScalaExtractor) extractTrait(
 						mID := filePath + "::" + name + "." + mName
 						mStartLine := int(member.StartPoint().Row) + 1
 						mEndLine := int(member.EndPoint().Row) + 1
-						if !seen[mID] {
-							seen[mID] = true
+						if mID, ok := disambiguateID(seen, mID, mStartLine); ok {
 							seen[filePath+"::_method_L"+fmt.Sprint(mStartLine)] = true
 							result.Nodes = append(result.Nodes, &graph.Node{
 								ID: mID, Kind: graph.KindMethod, Name: mName,

@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -32,7 +33,11 @@ import (
 // deleted files and paths no longer on disk. The files the batch re-reads are
 // named too: the deletion has dropped their links to the gone nodes, and an
 // inert file would otherwise keep its stored rows without those links.
-func (idx *Indexer) deletionImporterFiles(deleted []string) []string {
+//
+// A file outside the batch that uses an annotation is not an importer of the file
+// that happens to own the shared annotation node: carrySharedAnnotation keeps its
+// links, and git often deletes that file before it writes the rest of a checkout.
+func (idx *Indexer) deletionImporterFiles(deleted, batch []string) []string {
 	if idx == nil || len(deleted) == 0 {
 		return nil
 	}
@@ -44,15 +49,23 @@ func (idx *Indexer) deletionImporterFiles(deleted []string) []string {
 		deletedGraph[gp] = struct{}{}
 	}
 	var ids []string
+	shared := map[string]struct{}{}
 	for _, nodes := range idx.graph.GetFileNodesByPaths(graphPaths) {
 		for _, node := range nodes {
 			if node != nil && node.ID != "" {
 				ids = append(ids, node.ID)
+				if isSharedAnnotationNode(node) {
+					shared[node.ID] = struct{}{}
+				}
 			}
 		}
 	}
 	if len(ids) == 0 {
 		return nil
+	}
+	ofTheBatch := make(map[string]struct{}, len(batch))
+	for _, path := range batch {
+		ofTheBatch[idx.prefixPath(idx.relKey(path))] = struct{}{}
 	}
 	seen := map[string]struct{}{}
 	var out []string
@@ -60,9 +73,23 @@ func (idx *Indexer) deletionImporterFiles(deleted []string) []string {
 	if idx.repoPrefix != "" {
 		prefix = idx.repoPrefix + "/"
 	}
-	for _, edges := range idx.graph.GetInEdgesByNodeIDs(ids) {
+	for id, edges := range idx.graph.GetInEdgesByNodeIDs(ids) {
+		keepsLinks := map[string]struct{}{}
+		if _, ok := shared[id]; ok {
+			for _, edge := range edges {
+				if edge == nil || edge.Kind != graph.EdgeAnnotated {
+					continue
+				}
+				if _, own := ofTheBatch[edge.FilePath]; !own {
+					keepsLinks[edge.FilePath] = struct{}{}
+				}
+			}
+		}
 		for _, edge := range edges {
 			if edge == nil || edge.FilePath == "" {
+				continue
+			}
+			if _, kept := keepsLinks[edge.FilePath]; kept {
 				continue
 			}
 			if _, gone := deletedGraph[edge.FilePath]; gone {
@@ -77,25 +104,29 @@ func (idx *Indexer) deletionImporterFiles(deleted []string) []string {
 				continue
 			}
 			seen[abs] = struct{}{}
-			info, err := os.Stat(abs)
-			present := err == nil && !info.IsDir()
-			// A build that proves its reads records the answer: an importer
-			// skipped as gone is a payload that holds none of its rows.
-			idx.contentProof.probe(abs, present, true)
-			if !present {
-				continue
+			if idx.importerOnDisk(abs) {
+				out = append(out, abs)
 			}
-			out = append(out, abs)
 		}
 	}
 	sort.Strings(out)
 	return out
 }
 
+// importerOnDisk reports whether an importer can be read again.
+func (idx *Indexer) importerOnDisk(abs string) bool {
+	info, err := os.Stat(abs)
+	present := err == nil && !info.IsDir()
+	// A build that proves its reads records the answer: an importer
+	// skipped as gone is a payload that holds none of its rows.
+	idx.contentProof.probe(abs, present, true)
+	return present
+}
+
 // forceReparse reports that filePath must be re-derived from source in this
 // batch even when its bytes and stored fingerprints say it is unchanged.
 func (idx *Indexer) forceReparse(filePath string) bool {
-	if idx.forceReparseDropsResolutions(filePath) {
+	if idx.importsDeleted(filePath) {
 		return true
 	}
 	if len(idx.reparseKeepingResolutions) == 0 {
@@ -103,6 +134,13 @@ func (idx *Indexer) forceReparse(filePath string) bool {
 	}
 	_, forced := idx.reparseKeepingResolutions[filepath.Clean(filePath)]
 	return forced
+}
+
+// importsDeleted reports that filePath must be re-derived because a file it uses
+// is deleted in this batch.
+func (idx *Indexer) importsDeleted(filePath string) bool {
+	_, saved := idx.savedImporters[filepath.Clean(filePath)]
+	return saved || idx.forceReparseDropsResolutions(filePath)
 }
 
 // forceReparseDropsResolutions reports a forced re-parse whose prior
@@ -123,6 +161,35 @@ func (idx *Indexer) forceReparseDropsResolutions(filePath string) bool {
 	}
 	_, forced := idx.forcedReparse[filepath.Clean(filePath)]
 	return forced
+}
+
+// linksOfDeletionImporter returns what the importer of a deleted file keeps of its reuse.
+// For a Rust file whose content is as it was, those are the proven links to Rust files that
+// the batch neither deletes nor changes. While a type moves, two files declare it for a moment.
+// If its callers are read again just then, because yet another file goes, the rules cannot
+// tell the two apart, and the only other type with a method of the name would get the call.
+func (idx *Indexer) linksOfDeletionImporter(stage *incrementalBatchStage) map[reuseKey]*reuseVal {
+	if _, importer := idx.deletionImporters[stage.graphPath]; !importer || !strings.HasSuffix(stage.graphPath, ".rs") ||
+		stage.resolutionStale || !idx.IndexedContentMatches(stage.relPath, stage.src) {
+		return nil
+	}
+	maps.DeleteFunc(stage.reuse, func(_ reuseKey, val *reuseVal) bool {
+		if val == nil {
+			return false
+		}
+		file, _, _ := strings.Cut(val.to, "::")
+		_, importer := idx.deletionImporters[file]
+		_, read := idx.deletionReparsePaths[file]
+		return !strings.HasSuffix(file, ".rs") || read && !importer || graph.OriginRank(val.origin) < graph.OriginRank(graph.OriginASTResolved)
+	})
+	// The content is as it was, so the line tells an open call from a linked one of its name.
+	for _, open := range stage.priorPending {
+		name := reuseIdentifier(graph.UnresolvedName(open.To))
+		if val := stage.reuse[reuseKey{from: open.From, kind: open.Kind, recv: edgeReceiverType(open), qualifier: edgeBindingQualifier(open).reuseKey(), name: name}]; val != nil {
+			val.openAt = append(val.openAt, open.Line)
+		}
+	}
+	return stage.reuse
 }
 
 // withoutEdgesRecordedAt drops, from an in-edge index, the edges recorded at

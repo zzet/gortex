@@ -14,6 +14,7 @@ import (
 	"github.com/zzet/gortex/internal/excludes"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/parser/languages"
 )
 
 // TestIncrementalReindex_EvictsExcludedFiles is the regression for #321:
@@ -48,6 +49,46 @@ func Dropped() {}
 
 	assert.NotEmpty(t, g.FindNodesByName("Kept"), "kept.go was not excluded; nodes must survive")
 	assert.Empty(t, g.FindNodesByName("Dropped"), "drop.go is excluded; nodes must be evicted")
+}
+
+func TestRustSQLxMigrationDeletion(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "store.rs"), `fn read() { sqlx::query("SELECT billing.amount()"); }`)
+	writeFile(t, filepath.Join(dir, "one.sql"), `CREATE FUNCTION billing.amount() RETURNS bigint LANGUAGE sql AS $$ SELECT 1 $$;`)
+	writeFile(t, filepath.Join(dir, "two.sql"), `CREATE FUNCTION billing.amount(id text) RETURNS text LANGUAGE sql AS $$ SELECT id $$;`)
+
+	g := graph.New()
+	idx := newTestIndexer(g)
+	idx.registry.Register(languages.NewRustExtractor())
+	idx.registry.Register(languages.NewSQLExtractor())
+	_, err := idx.Index(dir)
+	require.NoError(t, err)
+	check := func(target string) {
+		t.Helper()
+		var calls []string
+		for _, e := range g.GetOutEdges("store.rs::read") {
+			if e.Meta["via"] == "sql.callsite" {
+				calls = append(calls, e.To)
+				if graph.IsUnresolvedTarget(e.To) {
+					require.Zero(t, e.Confidence)
+					require.NotContains(t, e.Meta, "synthesized_by")
+				}
+			}
+		}
+		require.Equal(t, []string{target}, calls)
+	}
+	remove := func(file string) {
+		t.Helper()
+		require.NoError(t, os.Remove(filepath.Join(dir, file)))
+		result, err := idx.IncrementalReindexPaths(dir, nil)
+		require.NoError(t, err)
+		idx.runStandaloneIncrementalDerivedPasses(result.DerivedInvalidation)
+	}
+	check("unresolved::sqlfn::billing.amount")
+	remove("two.sql")
+	check("one.sql::billing.amount")
+	remove("one.sql")
+	check("unresolved::sqlfn::billing.amount")
 }
 
 // TestIncrementalReindex_EvictsTrulyDeletedFiles is the control case: a

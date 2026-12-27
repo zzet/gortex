@@ -146,7 +146,7 @@ func guardCandidateJob(job *reindexJob) bool {
 	if origin == "" {
 		origin = graph.DefaultOriginFor(job.kind, job.confidence, "")
 	}
-	return origin == graph.OriginTextMatched || origin == graph.OriginASTInferred
+	return origin == graph.OriginTextMatched || origin == graph.OriginASTInferred || len(graph.FormerTargets(job.edge)) > 0
 }
 
 // Two calls of one name on one line share a row when the guess for the inner one

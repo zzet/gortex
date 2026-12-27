@@ -85,6 +85,7 @@ type trigramBudget struct {
 	promoteWindow time.Duration
 	entries       map[*Indexer]*trigramEntry
 	demand        map[*Indexer]*trigramDemand
+	oversized     map[*Indexer]bool // repos whose index alone exceeds maxBytes and met another index; they stream while another index is live
 	bytes         int64
 	evictions     int64
 	now           func() time.Time // swappable in tests
@@ -132,6 +133,7 @@ func newTrigramBudget(ttl time.Duration, maxLive int, maxBytes int64) *trigramBu
 		promoteWindow: defaultTrigramPromoteWindow,
 		entries:       make(map[*Indexer]*trigramEntry),
 		demand:        make(map[*Indexer]*trigramDemand),
+		oversized:     make(map[*Indexer]bool),
 		now:           time.Now,
 		afterFunc:     time.AfterFunc,
 	}
@@ -150,7 +152,7 @@ func (b *trigramBudget) earnsBuild(owner *Indexer) bool {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.maxLive <= 0 {
+	if b.maxLive <= 0 || (b.oversized[owner] && b.otherLiveLocked(owner, b.now())) {
 		return false
 	}
 	if b.promoteAfter <= 1 {
@@ -164,6 +166,19 @@ func (b *trigramBudget) earnsBuild(owner *Indexer) bool {
 	}
 	d.count++
 	return d.count >= b.promoteAfter
+}
+
+// otherLiveLocked reports whether an index other than owner's is live and not
+// yet past its idle TTL. An oversized repo builds again once it would be alone:
+// the next index another repo builds evicts it and keeps the mark, so it
+// rebuilds at most once per idle cycle of the others, never once per search.
+func (b *trigramBudget) otherLiveLocked(owner *Indexer, now time.Time) bool {
+	for other, entry := range b.entries {
+		if other != owner && now.Before(entry.lastUsed.Add(b.ttl)) {
+			return true
+		}
+	}
+	return false
 }
 
 // allowsBuild reports whether a repo may build a searcher at all. False
@@ -238,6 +253,13 @@ func (b *trigramBudget) touch(owner *Indexer, release func(), bytes int64) {
 		}
 	}
 
+	if _, live := b.entries[owner]; live && len(b.entries) > 1 && b.maxBytes > 0 && bytes > b.maxBytes {
+		// Kept next to another index, it would evict that one at each use,
+		// and be evicted at each of its uses. Alone, it parks over the budget.
+		b.oversized[owner] = true
+		evictions = append(evictions, b.dropLocked(owner))
+	}
+
 	for len(b.entries) > b.maxLive {
 		release := b.evictLRULocked(owner)
 		if release == nil {
@@ -247,8 +269,8 @@ func (b *trigramBudget) touch(owner *Indexer, release func(), bytes int64) {
 	}
 
 	// Byte eviction runs last so it sees the count rule's effect first.
-	// owner is never evicted: it is the build being paid for right now, so
-	// a single repo larger than the whole budget parks over it rather than
+	// owner is never evicted here: it is the build being paid for right now,
+	// so a single repo larger than the whole budget parks over it rather than
 	// thrashing. The idle TTL still reclaims it once the repo goes quiet.
 	for b.maxBytes > 0 && b.bytes > b.maxBytes {
 		release := b.evictLRULocked(owner)
@@ -284,7 +306,9 @@ func (b *trigramBudget) dropLocked(owner *Indexer) func() {
 }
 
 // evictLRULocked drops the least recently used entry other than keep.
-// Returns nil when nothing is eligible.
+// Returns nil when nothing is eligible. An entry larger than the whole byte
+// budget is marked oversized here: it was evicted to make room for another
+// repo, and rebuilt it would evict that repo in turn.
 func (b *trigramBudget) evictLRULocked(keep *Indexer) func() {
 	var oldest *Indexer
 	var oldestAt time.Time
@@ -298,6 +322,9 @@ func (b *trigramBudget) evictLRULocked(keep *Indexer) func() {
 	}
 	if oldest == nil {
 		return nil
+	}
+	if b.maxBytes > 0 && b.entries[oldest].bytes > b.maxBytes {
+		b.oversized[oldest] = true
 	}
 	return b.dropLocked(oldest)
 }
@@ -370,6 +397,7 @@ func (b *trigramBudget) forget(owner *Indexer) {
 		}
 		delete(b.entries, owner)
 	}
+	delete(b.oversized, owner)
 	delete(b.demand, owner)
 	b.scheduleExpiryLocked(b.now())
 	b.mu.Unlock()

@@ -1283,7 +1283,9 @@ const (
 	// uses facade selection and normalization, then only kind, assist or
 	// use_llm can change the canonical budget. The facade budget controls
 	// exercise nested options, override precedence and irrelevant fields.
-	argReadMaxOnward = 48
+	// runAcknowledgedEdit passes the map to localizationauth.TakeBatch to
+	// remove the private hook key before validating the public arguments.
+	argReadMaxOnward = 49
 	// argReadBaselineRows is len(argReadBaseline), pinned.
 	argReadBaselineRows = 19
 	// argReadMinScanned is the fewest closed tools the walk may cover.

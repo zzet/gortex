@@ -166,13 +166,14 @@ type goRootOutput struct {
 }
 
 func (w *goRootOutput) Write(p []byte) (int, error) {
+	origLen := len(p)
 	if room := goRootOutputLimit - w.buf.Len(); room > 0 {
 		if len(p) > room {
 			p = p[:room]
 		}
 		w.buf.Write(p)
 	}
-	return len(p), nil
+	return origLen, nil
 }
 
 // externalSourceRoots returns the only trees an external symbol's

@@ -23,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/tsalias"
+	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/runtimeactivity"
 	"github.com/zzet/gortex/internal/semantic"
 )
@@ -472,6 +473,12 @@ type BuildReport struct {
 	// ClosureDeclaredCapSource, not this field.
 	ClosureCapSource string
 
+	// LayerFieldLookupCapHit reports that the sparse pass needed more distinct
+	// Go field read/write names than its layer-below lookup cap allowed. The
+	// lookup was skipped, so single-candidate same-directory field fallbacks
+	// stayed unresolved where a clean index would bind them.
+	LayerFieldLookupCapHit bool
+
 	// MissingExtendedConfigs are the configs the build's tree lacks although
 	// the tsconfig or jsconfig its JS/TS files use extends them. Aliases they
 	// declare did not resolve, so local resolution and incoming edges are
@@ -531,16 +538,18 @@ type BuildReport struct {
 	ContextHeldInMemory bool
 
 	// ReplaceMasks and DeleteMasks are the file-level claims written;
-	// NodeTombstones and EdgeSourceMarkers the identity- and adjacency-level
-	// ones. The latter two cover exactly the payload that lives in no file.
-	ReplaceMasks      int
-	DeleteMasks       int
-	NodeTombstones    int
-	EdgeSourceMarkers int
+	// NodeTombstones, NodeIdentityClaims and EdgeSourceMarkers the identity-
+	// and adjacency-level ones. These cover exactly the payload that lives in
+	// no file; NodeIdentityClaims are the builtins, claimed without their edges.
+	ReplaceMasks       int
+	DeleteMasks        int
+	NodeTombstones     int
+	NodeIdentityClaims int
+	EdgeSourceMarkers  int
 
 	// UnmaskedPayloadNodes counts the nodes the generation carries at no path —
-	// the resolver's repo-scoped stubs. Each one is tombstoned, so the count is
-	// how much of the payload the file masks could not reach on their own.
+	// the resolver's repo-scoped stubs. Each one is claimed by identity, so the
+	// count is how much of the payload the file masks could not reach on their own.
 	UnmaskedPayloadNodes int
 	// OrphanStubTombstones counts the pathless stubs the generation withdraws
 	// because the files it replaces or deletes held their last references
@@ -1299,6 +1308,13 @@ func (b *SparseGenerationBuilder) runPass(
 	idx.SetRepoPrefix(req.RepoPrefix)
 	idx.SetWorkspaceID(req.WorkspaceID)
 	idx.SetProjectID(req.ProjectID)
+	if lookup, superseded := layerFieldLookupBelow(req, plan); lookup != nil {
+		idx.resolver.SetLowerLayerFieldLookup(req.RepoPrefix, lookup, superseded)
+	}
+	methodsBelow := layerMethodLookupBelow(ctx, req, plan)
+	if methodsBelow != nil {
+		idx.resolver.SetLowerLayerMethodLookup(methodsBelow.find)
+	}
 	if b.Embedder != nil {
 		idx.SetEmbedder(b.Embedder)
 	}
@@ -1313,6 +1329,12 @@ func (b *SparseGenerationBuilder) runPass(
 	result, err := idx.IndexCtx(ctx, req.RootPath)
 	if err != nil {
 		return contextSeparation{}, fmt.Errorf("indexer: index generation payload: %w", err)
+	}
+	if err := methodsBelow.err(); err != nil {
+		return contextSeparation{}, fmt.Errorf("indexer: read the methods below the layer: %w", err)
+	}
+	if idx.resolver != nil {
+		report.LayerFieldLookupCapHit = idx.resolver.LayerFieldLookupCapHit()
 	}
 	report.MissingExtendedConfigs = idx.missingParentsOf(plan)
 	if missing := report.MissingExtendedConfigs; len(missing) > 0 && b.Logger != nil {
@@ -2180,9 +2202,10 @@ type builderPathPayload struct {
 	contentBody map[string]struct{}
 	edges       []*graph.Edge
 	// survivors are the identities the generation still holds in a changed
-	// path. A provider edge below that reaches one of them is still about a
-	// symbol this tree has; see builderSemanticEdgeBelow.
-	survivors map[string]struct{}
+	// path, with the generation's row for each. A provider edge below that
+	// reaches one of them is still about a symbol this tree has; see
+	// builderSemanticEdgeBelow.
+	survivors map[string]*graph.Node
 	// rederived are the languages a semantic provider of this build already
 	// ran over before the separation (providerRederivedLanguages). See
 	// providerBelowApplies.
@@ -3109,23 +3132,60 @@ func builderEdgeEquivalent(carried, base *graph.Edge) bool {
 // tree. A changed signature that makes the compiler bind the call elsewhere —
 // a new overload, a new return type — is detected only where a provider of
 // this build re-checked the file (providerBelowApplies); in any other language
-// that edge stays the base's until the change is indexed as a base.
-func builderSemanticEdgeBelow(base *graph.Edge, changed, survivors map[string]struct{}) bool {
+// that edge stays the base's until the change is indexed as a base. The one
+// exception is a call whose receiver the provider typed through the result of
+// a callable it named (builderReceiverResultsHold).
+func builderSemanticEdgeBelow(base *graph.Edge, changed map[string]struct{}, survivors map[string]*graph.Node) bool {
 	if base == nil || base.Meta == nil {
 		return false
 	}
 	if source, _ := base.Meta["semantic_source"].(string); source == "" {
 		return false
 	}
-	return !builderIDGoneFromChange(base.From, changed, survivors) && !builderIDGoneFromChange(base.To, changed, survivors)
+	return !builderIDGoneFromChange(base.From, changed, survivors) && !builderIDGoneFromChange(base.To, changed, survivors) &&
+		builderReceiverResultsHold(base, changed, survivors)
+}
+
+// builderReceiverResultsHold reports whether every callable whose declared
+// result typed a provider call's receiver (graph.MetaReceiverResults) still
+// declares that result in this generation.
+//
+// `s.next().start()` binds start on whatever next returns. Neither end of the
+// edge moves when the change gives next another result type, so the endpoint
+// check alone carried the old target into a file that calls next and did not
+// change. A callable outside the change, or one the change kept with the same
+// result (an edited body or parameter), leaves the call where it was; one the
+// change removed or re-typed leaves it to a provider that runs again.
+//
+// A surviving callable with no return_type says nothing about its result: the
+// layer re-reads a changed file without the type analysis, and a result only
+// that analysis stamps (a PHP `@return Engine` doc comment) is absent there
+// although it did not change. Only a different declared result counts.
+func builderReceiverResultsHold(base *graph.Edge, changed map[string]struct{}, survivors map[string]*graph.Node) bool {
+	through, _ := base.Meta[graph.MetaReceiverResults].(map[string]any)
+	for id, declared := range through {
+		if builderIDGoneFromChange(id, changed, survivors) {
+			return false
+		}
+		node := survivors[id]
+		if node == nil {
+			continue
+		}
+		current, _ := node.Meta["return_type"].(string)
+		if was, _ := declared.(string); current != "" && current != was {
+			return false
+		}
+	}
+	return true
 }
 
 // builderEdgeEquivalentBelow reports whether a carried edge is the AST-tier
 // spelling of an edge a semantic provider confirmed in the layer below: the
 // same relation at the same place, differing only in what confirmation
 // rewrites — origin, confidence, its label, the tier, and the provenance keys
-// confirmation adds to the metadata (semantic_source, confirmed_from_origin).
-func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed, survivors map[string]struct{}) bool {
+// confirmation adds to the metadata (semantic_source, confirmed_from_origin,
+// receiver_results).
+func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed map[string]struct{}, survivors map[string]*graph.Node) bool {
 	if carried == nil || !builderSemanticEdgeBelow(base, changed, survivors) {
 		return false
 	}
@@ -3142,7 +3202,7 @@ func builderEdgeEquivalentBelow(carried, base *graph.Edge, changed, survivors ma
 // remaining entries without copying either map or treating a missing key as nil.
 func builderSameNonSemanticMeta(left, right map[string]any) bool {
 	provenance := func(key string) bool {
-		return key == "semantic_source" || key == "confirmed_from_origin"
+		return key == "semantic_source" || key == "confirmed_from_origin" || key == graph.MetaReceiverResults
 	}
 	for key, value := range left {
 		if provenance(key) {
@@ -3163,7 +3223,7 @@ func builderSameNonSemanticMeta(left, right map[string]any) bool {
 // builderIDGoneFromChange reports whether a node identity lives in a path of
 // the change set and the generation no longer holds it. An identity is spelled
 // "<graph path>::<symbol>".
-func builderIDGoneFromChange(id string, changed, survivors map[string]struct{}) bool {
+func builderIDGoneFromChange(id string, changed map[string]struct{}, survivors map[string]*graph.Node) bool {
 	if len(changed) == 0 {
 		return false
 	}
@@ -3179,15 +3239,15 @@ func builderIDGoneFromChange(id string, changed, survivors map[string]struct{}) 
 }
 
 // builderChangeSurvivors collects the identities a corpus holds in the
-// changed paths.
-func builderChangeSurvivors(nodes []*graph.Node, changed map[string]struct{}) map[string]struct{} {
-	survivors := make(map[string]struct{})
+// changed paths, each with the corpus's row for it.
+func builderChangeSurvivors(nodes []*graph.Node, changed map[string]struct{}) map[string]*graph.Node {
+	survivors := make(map[string]*graph.Node)
 	for _, node := range nodes {
 		if node == nil || node.ID == "" {
 			continue
 		}
 		if _, touched := changed[node.FilePath]; touched {
-			survivors[node.ID] = struct{}{}
+			survivors[node.ID] = node
 		}
 	}
 	return survivors
@@ -3212,7 +3272,9 @@ func builderChangeSurvivors(nodes []*graph.Node, changed map[string]struct{}) ma
 //     copy still showing through from the layer below rather than replacing
 //     it. The tombstone is what makes the layer speak for the identity; the
 //     generation carries a node under it, so the composition answers with the
-//     generation's copy instead of hiding it.
+//     generation's copy instead of hiding it. A builtin gets an identity
+//     replacement instead: a tombstone also takes over the node's outgoing
+//     edges, and every file that uses append or len records its own.
 //   - Edge-source markers for the same class of identity on the adjacency
 //     side: an edge whose source has no path is invisible to the bounded
 //     out-edge readers unless the layer claims that source's edge set, even
@@ -3225,6 +3287,10 @@ func builderChangeSurvivors(nodes []*graph.Node, changed map[string]struct{}) ma
 // made about a file outside the generation's set: such a file's payload is
 // unchanged by construction, unless the closure was truncated, which is
 // reported as a completeness fact rather than guessed at here.
+//
+// Nor is a file mask written for the synthetic path of an external symbol
+// (`external::go:strings`): it is no file, and a mask would hide the module
+// edges of every other symbol of that package.
 //
 // The fourth claim is the one that says nothing. plan.withdrawn names the
 // closure paths separateContextPayload emptied, and each gets a context mask:
@@ -3253,7 +3319,7 @@ func (b *SparseGenerationBuilder) writeMasks(
 	// Mask derivation and the orphan keep set need only node IDs and file paths.
 	nodes := handle.AllNodesLight()
 	for _, node := range nodes {
-		if node != nil && node.FilePath != "" {
+		if node != nil && graph.IsAuditableRepoSourcePath(node.FilePath) {
 			covered[node.FilePath] = struct{}{}
 		}
 	}
@@ -3295,7 +3361,7 @@ func (b *SparseGenerationBuilder) writeMasks(
 		return fmt.Errorf("indexer: write generation file masks: %w", err)
 	}
 
-	var tombstones []string
+	var tombstones, identityClaims []string
 	for _, node := range nodes {
 		if node == nil || node.ID == "" {
 			continue
@@ -3303,7 +3369,11 @@ func (b *SparseGenerationBuilder) writeMasks(
 		if _, claimed := covered[builderMaskKey(node.ID)]; claimed {
 			continue
 		}
-		tombstones = append(tombstones, node.ID)
+		if node.Kind == graph.KindBuiltin {
+			identityClaims = append(identityClaims, node.ID)
+		} else {
+			tombstones = append(tombstones, node.ID)
+		}
 		report.UnmaskedPayloadNodes++
 	}
 	// Count the final payload from the same rows the masks describe. On
@@ -3332,6 +3402,11 @@ func (b *SparseGenerationBuilder) writeMasks(
 		return fmt.Errorf("indexer: write generation node tombstones: %w", err)
 	}
 	report.NodeTombstones = len(tombstones)
+	sort.Strings(identityClaims)
+	if err := handle.SetNodeIdentityReplacements(identityClaims); err != nil {
+		return fmt.Errorf("indexer: write generation node identity claims: %w", err)
+	}
+	report.NodeIdentityClaims = len(identityClaims)
 
 	markers, contested := b.unclaimedEdgeSources(req, edges, covered)
 	markers = withoutSettledContextSources(handle, markers, withdrawn, covered)
@@ -3351,7 +3426,11 @@ func (b *SparseGenerationBuilder) writeMasks(
 		return fmt.Errorf("indexer: write generation edge-source masks: %w", err)
 	}
 	report.EdgeSourceMarkers = len(markers)
-	report.ContestedEdgeSources = contested
+	for _, marker := range markers {
+		if _, ok := contested[marker.SourceID]; ok {
+			report.ContestedEdgeSources++
+		}
+	}
 
 	for _, rel := range plan.indexed {
 		graphPath := builderGraphPath(req.RepoPrefix, rel)
@@ -3371,14 +3450,16 @@ func (b *SparseGenerationBuilder) writeMasks(
 
 // unclaimedEdgeSources returns the replacement markers for every edge source
 // the generation carries that lives at no path its file masks claim, and the
-// number of those the layer below also carries edges from in files the
+// set of those the layer below also carries edges from in files the
 // generation does not claim.
 //
-// That second number is a completeness fact and not a warning about nothing.
+// That second set is a completeness fact and not a warning about nothing.
 // A pathless source's adjacency is aggregated across every file that
 // contributed to it, and the marker replaces the whole set — so a base edge
 // from such a source that originated in an untouched file is hidden by the
-// generation's claim. Marking anyway is the lesser wrong: without the marker,
+// generation's claim. withoutSettledContextSources therefore drops the marker
+// wherever the file masks settle the source's edges one by one. For the rest,
+// marking anyway is the lesser wrong: without the marker,
 // the bounded out-edge readers and the whole-graph readers give different
 // answers for the same node, and an inconsistent view is worse to reason about
 // than one that names what it dropped.
@@ -3386,7 +3467,7 @@ func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 	req BuildRequest,
 	edges []*graph.Edge,
 	covered map[string]struct{},
-) ([]store_sqlite.EdgeSourceMask, int) {
+) ([]store_sqlite.EdgeSourceMask, map[string]struct{}) {
 	unclaimed := make(map[string]struct{})
 	for _, edge := range edges {
 		if edge == nil || edge.From == "" {
@@ -3398,7 +3479,7 @@ func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 		unclaimed[edge.From] = struct{}{}
 	}
 	if len(unclaimed) == 0 {
-		return nil, 0
+		return nil, nil
 	}
 	sources := make([]string, 0, len(unclaimed))
 	for id := range unclaimed {
@@ -3406,7 +3487,7 @@ func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 	}
 	sort.Strings(sources)
 
-	contested := 0
+	contested := make(map[string]struct{})
 	// Only the files each source's base out-edges are recorded in matter
 	// here; the endpoint projection answers that without the full rows.
 	var basePaths map[string][]string
@@ -3421,7 +3502,7 @@ func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 		if basePaths != nil {
 			for _, p := range basePaths[id] {
 				if _, claimed := covered[p]; !claimed {
-					contested++
+					contested[id] = struct{}{}
 					break
 				}
 			}
@@ -3431,7 +3512,7 @@ func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 					continue
 				}
 				if _, claimed := covered[edge.FilePath]; !claimed {
-					contested++
+					contested[id] = struct{}{}
 					break
 				}
 			}
@@ -3455,8 +3536,9 @@ func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 // recorded in its own unclaimed file, keep showing through from below. A
 // replace marker would instead hide ALL of the symbol's base adjacency, which
 // the generation does not carry. So a marker is dropped exactly when its source
-// lives at a withheld context path or is not a node the generation carries (a
-// dataflow placeholder, a pathless identity the layer below serves), and every
+// lives at a withheld context path, is not a node the generation carries (a
+// dataflow placeholder, a pathless identity the layer below serves) or is a
+// builtin, which the generation claims by identity only, and every
 // edge the generation carries out of it is recorded at a claimed, non-empty path;
 // anything else keeps the marker and meets the build-failure guard below.
 func withoutSettledContextSources(
@@ -3475,8 +3557,9 @@ func withoutSettledContextSources(
 	// it), or a pathless identity the layer below already serves
 	// (pruneRedundantPathless). Its adjacency is settled edge by edge, and a
 	// replace marker would hide every other file's edge from it — a whole
-	// index keeps them. A source the generation does carry keeps its
-	// marker: its tombstone speaks for its adjacency anyway.
+	// index keeps them. The same goes for a builtin, whose identity claim
+	// leaves its adjacency alone. Any other source the generation carries
+	// keeps its marker: its tombstone speaks for its adjacency anyway.
 	ids := make([]string, 0, len(markers))
 	for _, marker := range markers {
 		ids = append(ids, marker.SourceID)
@@ -3488,7 +3571,7 @@ func withoutSettledContextSources(
 			candidates = append(candidates, marker.SourceID)
 			continue
 		}
-		if carriedSources[marker.SourceID] == nil {
+		if carried := carriedSources[marker.SourceID]; carried == nil || carried.Kind == graph.KindBuiltin {
 			candidates = append(candidates, marker.SourceID)
 		}
 	}
@@ -4177,10 +4260,12 @@ func (r *BuildReport) owesSemantic() bool {
 // major faults and store I/O on the report (the build-phases line's
 // prepublish_store_io), for the sparse builder and the edit delta alike.
 func (b *SparseGenerationBuilder) measurePrepublish(report *BuildReport, check func() error) error {
-	cpu, io, store := processCPUTime(), editDeltaProcessIO(), b.storeWaitMark()
+	cpu, io, store := platform.MarkProcessCPU(), editDeltaProcessIO(), b.storeWaitMark()
 	err := check()
 	report.PrepublishIO = storeWaitMillis(b.storeWaitMark().Split(store))
-	report.PrepublishIO["cpu_ms"] = float64((processCPUTime() - cpu).Microseconds()) / 1000
+	if used, ok := platform.MarkProcessCPU().Since(cpu); ok {
+		report.PrepublishIO["cpu_ms"] = float64(used.Microseconds()) / 1000
+	}
 	report.PrepublishIO["major_faults"] = float64(editDeltaProcessIO().since(io).majorFaults)
 	return err
 }

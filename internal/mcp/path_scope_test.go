@@ -29,7 +29,7 @@ func TestApplyPathFilter_AnchoredPrefix(t *testing.T) {
 		mk("libs/auth/token.go"),            // under libs/auth
 	}
 
-	got := applyPathFilter(nodes, []string{"services/billing"})
+	got := compileSearchPaths([]string{"services/billing"}, nil).filter(nodes)
 	gotPaths := map[string]bool{}
 	for _, n := range got {
 		gotPaths[n.FilePath] = true
@@ -41,15 +41,15 @@ func TestApplyPathFilter_AnchoredPrefix(t *testing.T) {
 	require.False(t, gotPaths["libs/auth/token.go"])
 
 	// Multi-path: union of two prefixes.
-	multi := applyPathFilter(nodes, []string{"services/billing", "libs/auth"})
+	multi := compileSearchPaths([]string{"services/billing", "libs/auth"}, nil).filter(nodes)
 	require.Len(t, multi, 3)
 
 	// Slash normalisation: leading "./", trailing slash, back-slashes.
-	norm := applyPathFilter(nodes, []string{"./services/billing/"})
+	norm := compileSearchPaths([]string{"./services/billing/"}, nil).filter(nodes)
 	require.Len(t, norm, 2)
 
 	// Empty filter is a no-op.
-	require.Len(t, applyPathFilter(nodes, nil), len(nodes))
+	require.Len(t, compileSearchPaths(nil, nil).filter(nodes), len(nodes))
 }
 
 func TestApplyPathFilter_StripsRepoPrefix(t *testing.T) {
@@ -60,26 +60,26 @@ func TestApplyPathFilter_StripsRepoPrefix(t *testing.T) {
 		FilePath:   "billing-repo/services/billing/invoice.go",
 		RepoPrefix: "billing-repo",
 	}
-	got := applyPathFilter([]*graph.Node{n}, []string{"services/billing"})
+	got := compileSearchPaths([]string{"services/billing"}, nil).filter([]*graph.Node{n})
 	require.Len(t, got, 1, "repo prefix should be stripped before the anchored match")
 }
 
 func TestSavedScope_PathsJSONRoundTrip(t *testing.T) {
 	path := filepath.Join(tempSidecarDir(t), "scopes.json")
-	st := newScopeStore(path)
+	st := newScopeStore(path, nil)
 	require.NoError(t, st.put(SavedScope{
 		Name:  "billing",
 		Repos: []string{"monorepo"},
 		Paths: []string{"services/billing", "libs/money"},
 	}))
-	got, ok := newScopeStore(path).get("billing")
+	got, ok := newScopeStore(path, nil).get("billing")
 	require.True(t, ok)
 	require.Equal(t, []string{"services/billing", "libs/money"}, got.Paths)
 
 	// A scope with no Paths round-trips with the field omitted (the
 	// back-compat shape) -- decoding an old scopes.json still works.
 	require.NoError(t, st.put(SavedScope{Name: "repo-only", Repos: []string{"r"}}))
-	plain, ok := newScopeStore(path).get("repo-only")
+	plain, ok := newScopeStore(path, nil).get("repo-only")
 	require.True(t, ok)
 	require.Nil(t, plain.Paths)
 }

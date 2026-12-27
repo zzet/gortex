@@ -220,6 +220,22 @@ func TestAttributeChanges_PrefixCollision(t *testing.T) {
 	}
 }
 
+func TestAttributeChanges_AbsolutePathRetainsPrefixDirectory(t *testing.T) {
+	withSessionDir(t)
+	path := filepath.Join(repoFixtureRoot, "gortex", "internal", "x.go")
+	saveSessionState("abs", sessionState{WrittenPaths: []string{path}})
+	got := attributeChanges(sessionScope{SessionID: "abs"}, &changeSet{
+		RepoRoot: repoFixtureRoot, Repo: "gortex",
+		ChangedFiles:   []string{"gortex/internal/x.go", "internal/x.go"},
+		ChangedSymbols: []changedSymbol{{ID: "gortex/gortex/internal/x.go::Mine"}, {ID: "gortex/internal/x.go::Other"}},
+	})
+	if !reflect.DeepEqual(got.OwnedFiles, []string{"gortex/internal/x.go"}) ||
+		!reflect.DeepEqual(got.Unattributed, []string{"internal/x.go"}) ||
+		len(got.OwnedSymbols) != 1 || got.OwnedSymbols[0].ID != "gortex/gortex/internal/x.go::Mine" {
+		t.Errorf("absolute capture claimed the prefix-stripped file: %+v", got)
+	}
+}
+
 // TestAttributeChanges_NoCrossRepoMatch pins that a same-tail file in another
 // repo is never claimed — the failure mode suffix matching would reintroduce.
 func TestAttributeChanges_NoCrossRepoMatch(t *testing.T) {
@@ -241,6 +257,15 @@ func TestAttributeChanges_NoCrossRepoMatch(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got.Unattributed, []string{"internal/x.go"}) {
 		t.Errorf("Unattributed = %v", got.Unattributed)
+	}
+	if !reflect.DeepEqual(got.OtherRepoFiles, []string{"other/internal/x.go"}) {
+		t.Errorf("missing contract scope for the other repo: %+v", got)
+	}
+	filesOnly := attributeChanges(sessionScope{SessionID: "sess-a"}, &changeSet{
+		RepoRoot: repoFixtureRoot, ChangedFiles: []string{"internal/x.go"},
+	})
+	if len(filesOnly.OtherRepoFiles) != 0 || !reflect.DeepEqual(filesOnly.Unattributed, got.Unattributed) {
+		t.Errorf("file-only report included another repo: %+v", filesOnly)
 	}
 }
 
