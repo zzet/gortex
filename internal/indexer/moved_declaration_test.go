@@ -398,10 +398,8 @@ func TestCheckedCallsAfterALineAboveTheirOverload(t *testing.T) {
 	}
 }
 
-// Proven receiver links (a field of known type, a struct literal)
-// bind at index and follow their evidence through deletion and
-// restore; a genuinely untyped call beside them never drifts to a
-// same-named decoy.
+// When a Rust importer is re-read, its proven links into unchanged
+// files survive the move. An adjacent untyped call stays open.
 func TestOpenRustCallsBesideACheckedOneAfterADeletion(t *testing.T) {
 	const cellBody = "pub struct Cell { pub fg: crate::color::Color }\n"
 	w := newStartWorkspace(t, map[string]string{
@@ -435,10 +433,7 @@ func TestOpenRustCallsBesideACheckedOneAfterADeletion(t *testing.T) {
 	_, err := w.mi.IncrementalReindexRepo("app", []string{gone})
 	require.NoError(t, err)
 	after := got()
-	require.True(t, graph.IsUnresolvedTarget(after[3]) && after[3] != changeTurn, after[3])
-	require.True(t, graph.IsUnresolvedTarget(after[5]) && after[5] != changeTurn, after[5])
-	require.Equal(t, changeTurn, after[4])
-	require.Equal(t, open, after[6])
+	require.Equal(t, initial, after, "neither method file changed; preserve both proven links and the open site")
 
 	bumpMtime(t, gone, cellBody)
 	_, err = w.mi.IncrementalReindexRepo("app", []string{gone})
