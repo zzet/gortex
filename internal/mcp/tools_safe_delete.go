@@ -312,7 +312,7 @@ func (s *Server) handleSafeDeleteSymbol(ctx context.Context, req mcp.CallToolReq
 	deletedChunk := ""
 	if node.StartLine >= 1 && node.EndLine >= node.StartLine && node.EndLine <= len(lines) {
 		deleteStart, deleteEnd = expandDeleteRange(node, lines)
-		deletedChunk = strings.Join(lines[deleteStart-1:deleteEnd], "\n")
+		deletedChunk = s.redactNodeForRead(node, strings.Join(lines[deleteStart-1:deleteEnd], "\n"))
 		linesDeleted = deleteEnd - deleteStart + 1
 	}
 
@@ -651,7 +651,7 @@ func (s *Server) planPendingDeletes(ctx context.Context, pending []*pendingDelet
 			}
 		}
 		for _, p := range bucket {
-			p.preview = strings.Join(lines[p.start-1:p.end], "\n")
+			p.preview = s.redactNodeForRead(p.node, strings.Join(lines[p.start-1:p.end], "\n"))
 			tail := lines[p.end:]
 			if p.placeholder != "" {
 				tail = append([]string{p.placeholder}, tail...)

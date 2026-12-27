@@ -3252,6 +3252,11 @@ func (s *Server) handleRenameSymbol(ctx context.Context, req mcp.CallToolRequest
 	// Only verified edits ever reach planRenameWrites and the commit loop.
 	edits = verified
 	reported := append(append([]renameEdit(nil), verified...), provisional...)
+	for i := range reported {
+		// The answer only: the edits themselves keep the lines as they are.
+		e := &reported[i]
+		e.OldText, e.NewText = s.redactForRead("", e.File, e.OldText), s.redactForRead("", e.File, e.NewText)
+	}
 	label := s.labelRelations(ctx, gaps, []string{id}, nil)
 	respond := func(payload map[string]any) (*mcp.CallToolResult, error) {
 		if linksPending && dryRun {
@@ -3591,9 +3596,9 @@ func (s *Server) handleEditSymbol(ctx context.Context, req mcp.CallToolRequest) 
 			"start_line":   node.StartLine,
 			"status":       "would_apply",
 			"dry_run":      true,
-			"diff":         unifiedDiff(node.FilePath, fileStr, newContent),
 			"new_sha":      gitBlobSHA(newContentBytes),
 		}
+		s.previewDiff(preview, node.FilePath, fileStr, newContent)
 		if edit.normalized {
 			preview["eol_normalized"] = true
 		}

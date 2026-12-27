@@ -327,7 +327,7 @@ func (s *Server) handleSiblingDiffContext(ctx context.Context, req mcp.CallToolR
 		})
 		raws = append(raws, raw)
 	}
-	for i, diff := range s.redactDiffs(ctx, repoRoot, false, raws...) {
+	for i, diff := range s.redactDiffs(ctx, repoRoot, raws...) {
 		siblings[i].Diff = diff
 	}
 

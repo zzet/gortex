@@ -776,10 +776,18 @@ func (s *Server) prepareReviewChangeset(ctx context.Context, req mcp.CallToolReq
 	} else {
 		prep, err = s.prepareOnDiskChangeset(ctx, opts, repoAllowed, diskReadAllowed)
 	}
-	if err == nil && prep.changeView != nil {
+	if err != nil {
+		return nil, err
+	}
+	if prep.changeView != nil {
 		prep.changeView.PackView = s.packViewFor(ctx, diffRoot, prep.rawDiff, prep.changeView)
 	}
-	return prep, err
+	for i := range prep.rulepack {
+		// The matched source becomes the message of a finding.
+		m := &prep.rulepack[i]
+		m.Text = s.redactForRead(m.Language, m.File, m.Text)
+	}
+	return prep, nil
 }
 
 func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangesetOpts, repoAllowed, diskReadAllowed bool) (*preparedChangeset, error) {

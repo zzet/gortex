@@ -3,6 +3,8 @@
 package mcp
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,6 +16,8 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/review"
 )
 
 func gitDiffText(t *testing.T, dir string, args ...string) string {
@@ -66,7 +70,7 @@ func TestDiffToolsWithholdConfigSecrets(t *testing.T) {
 	}
 
 	ranges := regexp.MustCompile(`(?m)^@@ [^@]* @@`)
-	red := srv.redactDiff(t.Context(), dir, raw, false)
+	red := srv.redactDiff(t.Context(), dir, raw)
 	require.Equal(t, ranges.FindAllString(raw, -1), ranges.FindAllString(red, -1))
 	require.Equal(t, strings.Count(raw, "\n"), strings.Count(red, "\n"))
 	require.Contains(t, red, "+NAME=other\n+DB_PASSWORD=«redacted»\n\\ No newline at end of file\n")
@@ -90,11 +94,11 @@ func TestRedactDiffKeepsOtherText(t *testing.T) {
 	runGitT(t, dir, "add", "-A")
 	srv := &Server{}
 	plain := gitDiffText(t, dir, "--cached", "-M", "--", "crlf.txt", "latin.txt", "end.go", "gone.md", "new.go")
-	require.Equal(t, plain, srv.redactDiff(t.Context(), dir, plain, false))
+	require.Equal(t, plain, srv.redactDiff(t.Context(), dir, plain))
 
 	raw := gitDiffText(t, dir, "--cached", "-M")
 	require.Contains(t, raw, "@@ DB_PASSWORD=made-up-2")
-	red := srv.redactDiff(t.Context(), dir, raw, false)
+	red := srv.redactDiff(t.Context(), dir, raw)
 	for _, secret := range []string{"made-up-1", "made-up-2", "bWFkZS11cA"} {
 		require.NotContains(t, red, secret)
 	}
@@ -104,10 +108,10 @@ func TestRedactDiffKeepsOtherText(t *testing.T) {
 
 	off := false
 	srv.operatorRedactConfigSecrets = &off
-	require.Equal(t, raw, srv.redactDiff(t.Context(), dir, raw, false))
+	require.Equal(t, raw, srv.redactDiff(t.Context(), dir, raw))
 }
 
-// TestRedactDiffMergeConflict: a combined diff has no hunks to redact.
+// TestRedactDiffMergeConflict: the merge diff of a config file is withheld.
 func TestRedactDiffMergeConflict(t *testing.T) {
 	dir := initReviewDiffGitRepo(t, map[string]string{".env": "DB_PASSWORD=made-up-1\n"})
 	runGitT(t, dir, "switch", "-c", "other")
@@ -119,7 +123,7 @@ func TestRedactDiffMergeConflict(t *testing.T) {
 	require.Error(t, exec.Command("git", "-C", dir, "merge", "other").Run())
 	raw := gitDiffText(t, dir)
 	require.Contains(t, raw, "made-up-2")
-	require.NotContains(t, (&Server{}).redactDiff(t.Context(), dir, raw, false), "made-up")
+	require.NotContains(t, (&Server{}).redactDiff(t.Context(), dir, raw), "made-up")
 }
 
 // TestRedactDiffPrivateKeyOutsideHunk: the lines of a private key are withheld
@@ -143,13 +147,16 @@ func TestRedactDiffPrivateKeyOutsideHunk(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(dir, tc.file), []byte(tc.after), 0o644))
 			raw := gitDiffText(t, dir)
 			require.Contains(t, strings.ToLower(raw), "bwfkzs11cc1rzxktbgluzs0")
-			red := (&Server{}).redactDiff(t.Context(), dir, raw, false)
+			red := (&Server{}).redactDiff(t.Context(), dir, raw)
 			if name == "end is removed" {
 				// The new version has no markers, so read_file serves it too.
 				red = regexp.MustCompile(`(?m)^[+ ].*$`).ReplaceAllString(red, "")
 			}
 			require.NotContains(t, strings.ToLower(red), "bwfkzs11cc1rzxktbgluzs0")
 			require.Equal(t, strings.Count(raw, "\n"), strings.Count(red, "\n"))
+			if name == "middle" {
+				require.Contains(t, red, "\n-«redacted»\n+«redacted»\n")
+			}
 		})
 	}
 }
@@ -173,7 +180,7 @@ func TestRedactDiffConfigByLanguage(t *testing.T) {
 	}
 	dir := initReviewDiffGitRepo(t, write("", "one"))
 	write(dir, "two")
-	red := indexedSiblingServer(t, dir).redactDiff(t.Context(), dir, gitDiffText(t, dir), false)
+	red := indexedSiblingServer(t, dir).redactDiff(t.Context(), dir, gitDiffText(t, dir))
 	require.Equal(t, len(names), strings.Count(red, "diff --git "))
 	require.NotContains(t, red, "made-up")
 }
@@ -184,7 +191,7 @@ func TestRedactDiffUnreadableOldVersion(t *testing.T) {
 	dir := initReviewDiffGitRepo(t, map[string]string{"a.go": "package a\n"})
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.go"), []byte("package b\n"), 0o644))
 	raw := gitDiffText(t, dir)
-	red := (&Server{}).redactDiff(t.Context(), t.TempDir(), raw, false)
+	red := (&Server{}).redactDiff(t.Context(), t.TempDir(), raw)
 	require.NotContains(t, red, "package")
 	require.Equal(t, strings.Count(raw, "\n"), strings.Count(red, "\n"))
 }
@@ -198,7 +205,290 @@ func TestRedactDiffManyFiles(t *testing.T) {
 	}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	require.Equal(t, diff.String(), (&Server{}).redactDiff(t.Context(), "", diff.String(), false))
+	require.Equal(t, diff.String(), (&Server{}).redactDiff(t.Context(), "", diff.String()))
 	runtime.ReadMemStats(&after)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(200*diff.Len()))
+}
+
+const diffTestToken = "ghp_0123456789abcdefghijklmnopqrstuvwxyz"
+
+// TestDiffToolsKeepDiffNextToOddNames: a file whose name a strict reader
+// refuses changes nothing for the diff, neither for its own part nor for that
+// of the other files.
+func TestDiffToolsKeepDiffNextToOddNames(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("these names are not allowed there")
+	}
+	old := map[string]string{
+		"z.go": "package a\n\nfunc N() int {\n\treturn 1\n}\n", "a:b.txt": "x\n", "p q\".txt": "x\n", "c:d.env": "DB_PASSWORD=made-up-1\nPORT=1\n",
+	}
+	dir := initReviewDiffGitRepo(t, old)
+	for name, text := range map[string]string{
+		"z.go": strings.Replace(old["z.go"], "return 1", "return 2", 1), "a:b.txt": "y\n", "p q\".txt": "y\n", "c:d.env": "DB_PASSWORD=made-up-2\nPORT=2\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644))
+	}
+	srv := indexedSiblingServer(t, dir)
+	want := strings.NewReplacer("made-up-1", "«redacted»", "made-up-2", "«redacted»").Replace(gitDiffText(t, dir))
+	require.Equal(t, want, srv.redactDiff(t.Context(), dir, gitDiffText(t, dir)))
+	pack := callReviewPack(t, srv, map[string]any{"scope": "unstaged", "include_pack": true, "format": "json"})
+	require.Contains(t, pack.Content[0].(mcp.TextContent).Text, `+\treturn 2\n-\treturn 1\n`)
+
+	// A name that is not text cannot be written on every file system.
+	raw := func(value string) string {
+		cmd := exec.Command("git", "-C", dir, "hash-object", "-w", "--stdin")
+		cmd.Stdin = strings.NewReader(value)
+		id, err := cmd.Output()
+		require.NoError(t, err)
+		return strings.TrimSpace(string(id))
+	}
+	runGitT(t, dir, "update-index", "--add", "--cacheinfo", "100644,"+raw("x\n")+",caf\xe9.txt")
+	runGitT(t, dir, "commit", "-qm", "name")
+	runGitT(t, dir, "update-index", "--cacheinfo", "100644,"+raw("y\n")+",caf\xe9.txt")
+	runGitT(t, dir, "add", "z.go")
+	for _, quote := range []string{"true", "false"} {
+		runGitT(t, dir, "config", "core.quotePath", quote)
+		staged := gitDiffText(t, dir, "--cached")
+		require.Contains(t, staged, "caf")
+		require.Equal(t, staged, srv.redactDiff(t.Context(), dir, staged))
+		pack = callReviewPack(t, srv, map[string]any{"scope": "staged", "include_pack": true, "format": "json"})
+		require.Contains(t, pack.Content[0].(mcp.TextContent).Text, `+\treturn 2\n-\treturn 1\n`)
+	}
+}
+
+// TestRedactDiffCutSection: git cuts the text in a hunk header, and a cut
+// token no longer looks like one.
+func TestRedactDiffCutSection(t *testing.T) {
+	long := "var aVeryLongVariableNameForTheProductionDeployment = "
+	body := "\t// 1\n\t// 2\n\t// 3\n\t// 4\n\t// 5\n\t// 6\n\t// 7\n\t// 8\n\t// 9\n"
+	before := "package a\n\n" + long + `"` + diffTestToken + "\"\n" + body + "func ordinary() {}\n" + body + "\t// last\n"
+	dir := initReviewDiffGitRepo(t, map[string]string{"t.go": before})
+	after := strings.Replace(strings.Replace(before, "// 5", "// five", 1), "// last", "// end", 1)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "t.go"), []byte(after), 0o644))
+	for _, context := range []string{"-U3", "-U0"} {
+		raw := gitDiffText(t, dir, context)
+		require.Contains(t, raw, "@@ "+long+`"ghp_0123`)
+		require.Contains(t, raw, "@@ func ordinary() {}\n")
+		cut := regexp.MustCompile(`"ghp_[0-9a-z]*\n`)
+		require.Equal(t, cut.ReplaceAllString(raw, "\"«redacted»\n"), (&Server{}).redactDiff(t.Context(), dir, raw), context)
+	}
+}
+
+// TestRedactDiffPartialOldVersion: git can succeed and still return less than
+// the file.
+func TestRedactDiffPartialOldVersion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in for git is a shell script")
+	}
+	git, err := exec.LookPath("git")
+	require.NoError(t, err)
+	key := "// k\n-----BEGIN PRIVATE KEY-----\n" + strings.Repeat("bWFkZS11cC1rZXktbGluZQ\n", 9) + "-----END PRIVATE KEY-----\n"
+	dir := initReviewDiffGitRepo(t, map[string]string{"k.go": key, "b.go": "package b\n"})
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "k.go"), []byte(strings.Replace(key, "// k", "// j", 1)), 0o644))
+	raw := gitDiffText(t, dir)
+	require.Contains(t, raw, "bWFkZS11cC1rZXktbGluZQ")
+	for _, bytes := range []string{"0", "120"} {
+		bin := t.TempDir()
+		script := `#!/bin/sh
+case "$*" in *cat-file*) ;; *) exec "` + git + `" "$@";; esac
+while read -r id; do
+	echo "$id blob ` + bytes + `"
+	case "$*" in *--batch-check*) ;; *) "` + git + `" -C "` + dir + `" cat-file blob "$id" | head -c ` + bytes + `; echo;; esac
+done
+`
+		require.NoError(t, os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755))
+		t.Run(bytes, func(t *testing.T) {
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			red := (&Server{}).redactDiff(t.Context(), dir, raw)
+			require.NotContains(t, red, "bWFkZS11cC1rZXktbGluZQ")
+			require.Contains(t, red, "+«redacted»\n", "the withheld lines are marked")
+			require.Equal(t, strings.Count(raw, "\n"), strings.Count(red, "\n"))
+		})
+	}
+}
+
+// TestReviewPackWithholdsInCallerSource: the pack also shows the source of
+// callers, which is not in the diff.
+func TestReviewPackWithholdsInCallerSource(t *testing.T) {
+	dir := initReviewDiffGitRepo(t, map[string]string{
+		"a.go": "package a\n\nfunc A() int {\n\treturn 1\n}\n",
+		"b.go": "package a\n\nfunc B() int {\n\t_ = \"" + diffTestToken + "\"\n\treturn A()\n}\n",
+	})
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.go"), []byte("package a\n\nfunc A() int {\n\treturn 2\n}\n"), 0o644))
+	pack := callReviewPack(t, indexedSiblingServer(t, dir), map[string]any{"scope": "unstaged", "include_pack": true, "format": "json"})
+	text := pack.Content[0].(mcp.TextContent).Text
+	require.Contains(t, text, `_ = \"«redacted»\"\n\treturn A()`)
+	require.NotContains(t, text, diffTestToken)
+}
+
+// TestReviewFindingWithholdsMatchedSource: the message of a rule finding is the
+// source it matched.
+func TestReviewFindingWithholdsMatchedSource(t *testing.T) {
+	const code = "package a\n\nfunc F(err error) error {\n\tif err == nil {\n\t\t// %s\n\t\treturn err\n\t}\n\treturn nil\n}\n"
+	dir := initReviewDiffGitRepo(t, map[string]string{"a.go": "package a\n"})
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.go"), fmt.Appendf(nil, code, diffTestToken), 0o644))
+	pack := callReviewPack(t, indexedSiblingServer(t, dir), map[string]any{"scope": "unstaged", "include_pack": true, "format": "json"})
+	text := pack.Content[0].(mcp.TextContent).Text
+	require.Contains(t, text, `"rule":"go-inverted-err-check"`)
+	require.NotContains(t, text, diffTestToken)
+}
+
+// TestReviewPatchMatchesSymbolsOnOriginalLines: withheld lines do not stop a
+// patch from being matched with the indexed file, and pages together hold the
+// same text as one answer.
+func TestReviewPatchMatchesSymbolsOnOriginalLines(t *testing.T) {
+	source := "package a\n\nfunc A() string {\n\treturn \"" + diffTestToken + "\"\n}\n"
+	dir := initReviewDiffGitRepo(t, map[string]string{"a.go": source, ".env": "PORT=1\n"})
+	srv := indexedSiblingServer(t, dir)
+	call := func(args map[string]any) patchPage {
+		var req mcp.CallToolRequest
+		req.Params.Name, req.Params.Arguments = "review_patch", args
+		res, err := srv.handleReviewPatch(t.Context(), req)
+		require.NoError(t, err)
+		require.False(t, res.IsError, "%v", res.Content)
+		var page patchPage
+		require.NoError(t, json.Unmarshal([]byte(res.Content[0].(mcp.TextContent).Text), &page))
+		return page
+	}
+	page := call(map[string]any{"format": "json", "include_symbols": true,
+		"diff": "--- /dev/null\n+++ b/a.go\n@@ -0,0 +1,5 @@\n+" + strings.ReplaceAll(strings.TrimSuffix(source, "\n"), "\n", "\n+") + "\n"})
+	require.Equal(t, "complete", page.Graph.Status, page.Graph.Reasons)
+	require.Contains(t, page.Patch.Files[0].Hunks[0].Symbols, "a.go::A")
+	require.Contains(t, page.Patch.Files[0].Hunks[0].Diff, "+\treturn \"«redacted»\"\n")
+
+	for i := range 70 {
+		name := filepath.Join(dir, fmt.Sprintf("n%02d.env", i))
+		require.NoError(t, os.WriteFile(name, fmt.Appendf(nil, "PORT=%d\nDB_PASSWORD=made-up-%d\n", i, i), 0o644))
+	}
+	runGitT(t, dir, "add", ".")
+	text := func(args map[string]any) (all string) {
+		args["scope"], args["format"] = "staged", "json"
+		for {
+			page := call(args)
+			for _, f := range page.Patch.Files {
+				for _, h := range f.Hunks {
+					all += h.Diff
+				}
+			}
+			if page.NextCursor == "" {
+				return all
+			}
+			args["cursor"] = page.NextCursor
+		}
+	}
+	whole := text(map[string]any{})
+	require.Equal(t, 70, strings.Count(whole, "+DB_PASSWORD=«redacted»\n"))
+	require.NotContains(t, whole, "made-up")
+	require.Equal(t, whole, text(map[string]any{"max_bytes": 1500}))
+}
+
+// TestEditPreviewsWithholdConfigSecrets: a dry run shows the changed lines, and
+// withholds what read_file withholds. The edit itself writes every byte.
+func TestEditPreviewsWithholdConfigSecrets(t *testing.T) {
+	const env = "PORT=1\nDB_PASSWORD=made-up-1\nOTHER=1\n"
+	yaml := "passwords:\n  - made-up-1\n  - made-up-2\n  - made-up-3\n  - made-up-4\nport: 1\n"
+	source := "package a\n\nfunc A() string {\n\t// " + diffTestToken + "\n\treturn \"x\"\n}\n"
+	dir := initReviewDiffGitRepo(t, map[string]string{".env": env, "c.yaml": yaml, "a.go": source})
+	srv := indexedSiblingServer(t, dir)
+	for name, tc := range map[string]struct {
+		handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error)
+		file    string
+		args    map[string]any
+		want    []string
+	}{
+		"edit_file": {srv.handleEditFile, ".env", map[string]any{"path": ".env", "old_string": "OTHER=1", "new_string": "OTHER=2"},
+			[]string{" PORT=1\n DB_PASSWORD=«redacted»\n-OTHER=1\n+OTHER=2\n"}},
+		"edit_file below a list": {srv.handleEditFile, "c.yaml", map[string]any{"path": "c.yaml", "old_string": "port: 1", "new_string": "port: 2"},
+			[]string{"   - «redacted»\n-port: 1\n+port: 2\n"}},
+		"edit_file a value": {srv.handleEditFile, ".env", map[string]any{"path": ".env", "old_string": "made-up-1", "new_string": "made-up-2"},
+			[]string{"-DB_PASSWORD=«redacted»\n+DB_PASSWORD=«redacted»\n"}},
+		"write_file": {srv.handleWriteFile, ".env", map[string]any{"path": ".env", "content": "PORT=2\nAPI_TOKEN=made-up-9\n"},
+			[]string{"-DB_PASSWORD=«redacted»\n", "+PORT=2\n", "+API_TOKEN=«redacted»\n"}},
+		"write_file new": {srv.handleWriteFile, "new.env", map[string]any{"path": "new.env", "content": "PORT=2\nAPI_TOKEN=made-up-9\n"},
+			[]string{"+PORT=2\n+API_TOKEN=«redacted»\n"}},
+		"edit_symbol": {srv.handleEditSymbol, "a.go", map[string]any{"id": "a.go::A", "old_source": `return "x"`, "new_source": `return "y"`},
+			[]string{" \t// «redacted»\n-\treturn \"x\"\n+\treturn \"y\"\n"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.args["dry_run"] = true
+			resp := callEditHandlerJSON(t, tc.handler, tc.args)
+			diff, _ := resp["diff"].(string)
+			for _, want := range tc.want {
+				require.Contains(t, diff, want)
+			}
+			require.NotRegexp(t, "made-up|"+diffTestToken, fmt.Sprint(resp))
+			require.Contains(t, fmt.Sprint(resp["omissions"]), "secrets_withheld")
+		})
+	}
+	callEditHandlerJSON(t, srv.handleEditFile, map[string]any{"path": ".env", "old_string": "OTHER=1", "new_string": "OTHER=2"})
+	written, err := os.ReadFile(filepath.Join(dir, ".env"))
+	require.NoError(t, err)
+	require.Equal(t, strings.Replace(env, "OTHER=1", "OTHER=2", 1), string(written))
+}
+
+// TestOtherEditPreviewsWithholdSecrets: so do the previews that show lines
+// without a diff.
+func TestOtherEditPreviewsWithholdSecrets(t *testing.T) {
+	source := "package a\n\nfunc Sign() string { return \"" + diffTestToken + "\" }\n\nfunc A() string { return Sign() + \"" + diffTestToken + "\" }\n"
+	dir := initReviewDiffGitRepo(t, map[string]string{"a.go": source})
+	srv := indexedSiblingServer(t, dir)
+	for name, tc := range map[string]struct {
+		handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error)
+		args    map[string]any
+		want    string
+	}{
+		"rename_symbol": {srv.handleRenameSymbol, map[string]any{"id": "a.go::Sign", "new_name": "Seal"}, `func A() string { return Seal() + "«redacted»" }`},
+		"safe_delete":   {srv.handleSafeDeleteSymbol, map[string]any{"id": "a.go::A"}, `func A() string { return Sign() + "«redacted»" }`},
+		"scaffold":      {srv.handleScaffold, map[string]any{"id": "a.go::A", "new_name": "B"}, `func B() string { return Sign() + "«redacted»" }`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.args["dry_run"] = true
+			text := fmt.Sprint(callEditHandlerJSON(t, tc.handler, tc.args))
+			require.Contains(t, text, tc.want)
+			require.NotContains(t, text, diffTestToken)
+		})
+	}
+	callEditHandlerJSON(t, srv.handleRenameSymbol, map[string]any{"id": "a.go::Sign", "new_name": "Seal"})
+	written, err := os.ReadFile(filepath.Join(dir, "a.go"))
+	require.NoError(t, err)
+	require.Equal(t, strings.ReplaceAll(source, "Sign()", "Seal()"), string(written))
+}
+
+// TestEditPreviewKeepsOrdinaryDiff: a preview without such values is the plain
+// diff.
+func TestEditPreviewKeepsOrdinaryDiff(t *testing.T) {
+	for _, tc := range [][2]string{
+		{"", "-- a\n++ b\n"}, {"-- a\n++ b\n@@ -1 +1 @@\n", "++ b\n"}, {"a\r\nb\r\n", "a\r\nc\r\n"}, {"caf\xe9", "caf\xe9\n"}, {"port: 1\n", "port: 2\n\n\n"},
+	} {
+		for _, name := range []string{"a.go", "a.yaml", "a:b.env"} {
+			preview := map[string]any{}
+			(&Server{}).previewDiff(preview, name, tc[0], tc[1])
+			require.Equal(t, map[string]any{"diff": unifiedDiff(name, tc[0], tc[1])}, preview)
+		}
+	}
+}
+
+// TestCritiqueReviewPromptWithholdsSecrets: the model gets the diff as the
+// other tools serve it.
+func TestCritiqueReviewPromptWithholdsSecrets(t *testing.T) {
+	dir := initReviewDiffGitRepo(t, map[string]string{".env": "PORT=1\nDB_PASSWORD=made-up-1\n"})
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".env"), []byte("PORT=2\nDB_PASSWORD=made-up-2\n"), 0o644))
+	srv := indexedSiblingServer(t, dir)
+	prompt := ""
+	srv.critiqueLLMGenOverride = func() review.LLMGen {
+		return func(_ context.Context, text string, _ int) (string, error) {
+			prompt = text
+			return "[]", nil
+		}
+	}
+	for name, args := range map[string]map[string]any{
+		"changeset": {"scope": "unstaged"},
+		"pasted":    {"diff": gitDiffText(t, dir)},
+	} {
+		prompt = ""
+		args["findings"] = critiqueFindingsJSON
+		callToolByName(t, srv, t.Context(), "critique_review", args)
+		require.Contains(t, prompt, "+PORT=2\n+DB_PASSWORD=«redacted»", name)
+		require.NotContains(t, prompt, "made-up", name)
+	}
 }

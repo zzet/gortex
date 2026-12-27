@@ -1358,9 +1358,9 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 			"replacements":  count,
 			"bytes_written": len(newContentBytes),
 			"reindexed":     false,
-			"diff":          unifiedDiff(relPath, fileStr, string(newContentBytes)),
 			"new_sha":       newSHA,
 		}
+		s.previewDiff(preview, relPath, fileStr, string(newContentBytes))
 		if matches.normalized {
 			preview["eol_normalized"] = true
 		}
@@ -1559,9 +1559,9 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 			"dry_run":       true,
 			"bytes_written": len(contentBytes),
 			"reindexed":     false,
-			"diff":          unifiedDiff(relPath, oldContent, content),
 			"new_sha":       newSHA,
 		}
+		s.previewDiff(preview, relPath, oldContent, content)
 		if info := parseGateInfo(gate, allowParseErrors); info != nil {
 			preview["parse_gate"] = info
 		}

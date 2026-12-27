@@ -214,12 +214,7 @@ func (s *Server) reviewPatchSource(ctx context.Context, req mcp.CallToolRequest)
 		fmt.Fprintf(h, "%q\x00", view.answerIdentity.incarnation)
 	}
 	_, _ = io.WriteString(h, text)
-	diffRoot := root
-	if sel.scope == "pasted" {
-		diffRoot = ""
-	}
-	id := "cs_" + hex.EncodeToString(h.Sum(nil)[:16])
-	return patchCapture{s.redactDiff(ctx, diffRoot, text, true), id, sel.scope, root, prefix, extraRoot}, nil
+	return patchCapture{text, "cs_" + hex.EncodeToString(h.Sum(nil)[:16]), sel.scope, root, prefix, extraRoot}, nil
 }
 
 func resolvePatchCommit(ctx context.Context, root, ref string) (string, error) {

@@ -85,7 +85,7 @@ func (s *Server) unindexedRenameRecovery(ctx context.Context, id, newName string
 	oldLine, newLine, ok := s.verifiedDeclarationRename(
 		ctx, owner, relPath, content, declarationLine, requestedSymbol, declarationName, newName,
 	)
-	if !ok {
+	if !ok || s.redactForRead("", relPath, oldLine) != oldLine {
 		return nil
 	}
 
