@@ -1,7 +1,9 @@
 package graph
 
 import (
+	"context"
 	"iter"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -255,13 +257,25 @@ func stringKeySet(values []string) map[string]struct{} {
 
 // NodesInScopeSeq implements ScopedProjectionSequencer through the stack.
 func (dw *DeltaWriter) NodesInScopeSeq(repoPrefixes, filePaths []string, kinds ...NodeKind) iter.Seq[*Node] {
-	return dw.scopedNodes(repoPrefixes, filePaths, false, kinds...)
+	return dw.scopedNodes(context.Background(), repoPrefixes, filePaths, false, kinds...)
+}
+
+// NodesInScopeContext returns the nodes of NodesInScopeSeq to a caller that
+// gives way to other work. The store below the layers serves its rows in
+// pages, and a cancelled ctx ends the read within the current one. A read cut
+// short returns the context's error and no nodes, never a partial listing.
+func (dw *DeltaWriter) NodesInScopeContext(ctx context.Context, repoPrefixes, filePaths []string, kinds ...NodeKind) ([]*Node, error) {
+	nodes := slices.Collect(dw.scopedNodes(ctx, repoPrefixes, filePaths, false, kinds...))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nodes, nil
 }
 
 // NodesLightInScopeSeq implements ScopedProjectionSequencer through the stack.
 // Layer rows are served whole (a superset of the light projection's fields).
 func (dw *DeltaWriter) NodesLightInScopeSeq(repoPrefixes, filePaths []string) iter.Seq[*Node] {
-	return dw.scopedNodes(repoPrefixes, filePaths, true)
+	return dw.scopedNodes(context.Background(), repoPrefixes, filePaths, true)
 }
 
 // NodesLightByKindsInScopeSeq uses compact physical inventories while retaining
@@ -279,10 +293,10 @@ func (dw *DeltaWriter) NodesLightByKindsInScopeSeq(repoPrefixes, filePaths []str
 		}
 		kinds = clean
 	}
-	return dw.scopedNodes(repoPrefixes, filePaths, true, kinds...)
+	return dw.scopedNodes(context.Background(), repoPrefixes, filePaths, true, kinds...)
 }
 
-func (dw *DeltaWriter) scopedNodes(repoPrefixes, filePaths []string, light bool, kinds ...NodeKind) iter.Seq[*Node] {
+func (dw *DeltaWriter) scopedNodes(ctx context.Context, repoPrefixes, filePaths []string, light bool, kinds ...NodeKind) iter.Seq[*Node] {
 	return func(yield func(*Node) bool) {
 		if (len(repoPrefixes) == 0 && len(filePaths) == 0) || (!light && len(kinds) == 0) {
 			return
@@ -315,6 +329,9 @@ func (dw *DeltaWriter) scopedNodes(repoPrefixes, filePaths []string, light bool,
 				base = seq.NodesInScopeSeq(repoPrefixes, filePaths, kinds...)
 			}
 			for n := range base {
+				if ctx.Err() != nil {
+					return
+				}
 				if n != nil && !s.hiddenAbove(n.ID, 0) {
 					out = append(out, n)
 				}

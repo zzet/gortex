@@ -215,6 +215,90 @@ func TestEnrichmentFollowupCloneCrossFilePairs(t *testing.T) {
 	}
 }
 
+// The follow-up holds the lane every worktree build waits for, so it reads the
+// view's functions and methods and never lists the whole repository. The narrow
+// read must still be the composed view's: a body the worktree changed, one it
+// added and none it deleted, whether a published layer or the delta itself
+// carries the edit.
+func TestEnrichmentFollowupReadsOnlyVisibleBodies(t *testing.T) {
+	t.Setenv("GORTEX_ENRICHMENT_FOLLOWUP", "on")
+	f, c, mgr := semanticChainFixtureProduct(t, cloneFollowupTree(cloneFollowupOtherBody))
+	c.followup.quiet = -1
+	coordinatorReconcile(t, c)
+	ctx := t.Context()
+	stable := func(name string) string {
+		return "package extra\n\nfunc " + name + "(xs []int) int {\n" + cloneFollowupOtherBody + "}\n"
+	}
+	builderWriteFile(t, f.worktree, "prod/clone_b.go", cloneFollowupBSource(kindParityCloneBody))
+	builderWriteFile(t, f.worktree, "extra/stable.go", stable("StableA")) // StableB is gone
+	builderWriteFile(t, f.worktree, "extra/added.go", stable("StableC"))
+	coordinatorReconcile(t, c)
+	recordLastEditDelta(nil)
+	if outcome := c.runEnrichmentFollowup(ctx); outcome != followupLanded {
+		t.Fatalf("follow-up: %s", outcome)
+	}
+	if report := LastEditDeltaReport(); report == nil {
+		t.Fatal("the follow-up was not built as an edit delta")
+	} else if len(report.SlowReads) > 0 {
+		t.Errorf("the follow-up scanned the whole view: %v", report.SlowReads)
+	}
+
+	view := chainMaterialize(t, f)
+	defer view.Close()
+	clean := builderOpenStore(t, "clone-followup-visible-bodies")
+	builderIndexSemantic(mgr)(t, clean, f.worktree)
+	if got, want := cloneFollowupAllRelations(view.Reader), cloneFollowupAllRelations(clean); len(want) == 0 || !reflect.DeepEqual(got, want) {
+		t.Errorf("clone relations after a change, a delete and an add: composed=%v clean=%v", got, want)
+	}
+
+	dw := graph.NewDeltaWriter(view.Reader, nil)
+	id := func(path, name string) string { return builderGraphPath(builderRepoPrefix, path) + "::" + name }
+	assertBodies := func(label string, present, absent []string) {
+		t.Helper()
+		nodes, err := dw.NodesInScopeContext(ctx, []string{builderRepoPrefix}, nil, graph.KindFunction, graph.KindMethod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, want := map[string]*graph.Node{}, map[string]*graph.Node{}
+		methods := 0
+		for _, n := range nodes {
+			got[n.ID] = n
+			if n.Kind == graph.KindMethod {
+				methods++
+			}
+		}
+		for _, n := range dw.GetRepoNodes(builderRepoPrefix) {
+			if n.Kind == graph.KindFunction || n.Kind == graph.KindMethod {
+				want[n.ID] = n
+			}
+		}
+		if len(nodes) != len(want) || methods == 0 || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %d bodies (%d methods), the repository listing has %d", label, len(nodes), methods, len(want))
+		}
+		for _, n := range present {
+			if got[n] == nil {
+				t.Errorf("%s: %s is missing", label, n)
+			}
+		}
+		for _, n := range absent {
+			if got[n] != nil {
+				t.Errorf("%s: %s is still listed", label, n)
+			}
+		}
+	}
+	changed, added, deleted := id("prod/clone_b.go", "CloneB"), id("extra/added.go", "StableC"), id("extra/stable.go", "StableB")
+	assertBodies("published layers", []string{changed, added}, []string{deleted})
+
+	// The same three edits held by the delta itself, over those layers.
+	kept := *view.Reader.GetNode(id("extra/stable.go", "StableA"))
+	kept.StartLine += 7
+	fresh := kept
+	fresh.ID, fresh.Name = id("extra/stable.go", "StableD"), "StableD"
+	dw.EvictFiles([]string{builderGraphPath(builderRepoPrefix, "extra/stable.go"), builderGraphPath(builderRepoPrefix, "extra/added.go")})
+	dw.AddBatch([]*graph.Node{&kept, &fresh}, nil)
+	assertBodies("own rows", []string{changed, kept.ID, fresh.ID}, []string{added, deleted})
+}
+
 // Motion defers semantic work on a sparse manifest build. A subsequent
 // ordinary edit can owe a clone pass before the checkout settles.
 func TestEnrichmentFollowupManifestAfterMotion(t *testing.T) {

@@ -266,14 +266,14 @@ func prepareCloneFollowup(
 	wanted := make(map[string]*graph.Node)
 	bodyless := make(map[string]int)
 	owners := make(map[string]int)
-	for _, n := range dw.GetRepoNodes(repo) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if n == nil || n.ID == "" || n.RepoPrefix != repo ||
-			(n.Kind != graph.KindFunction && n.Kind != graph.KindMethod) {
-			continue
-		}
+	// Only functions and methods carry clone bodies, about a tenth of a
+	// repository's nodes. The follow-up holds the lane every worktree build
+	// waits for, so it reads no others and a cancel ends the read.
+	bodies, err := dw.NodesInScopeContext(ctx, []string{repo}, nil, graph.KindFunction, graph.KindMethod)
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range bodies {
 		visible[n.ID] = n
 		body, _ := n.Meta[cloneBodyMetaKey].(string)
 		owner := -1
