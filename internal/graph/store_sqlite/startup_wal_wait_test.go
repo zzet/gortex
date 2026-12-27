@@ -25,6 +25,19 @@ func startupWALOverMark(t *testing.T, limit time.Duration) (*Store, *sql.DB) {
 	return s, db
 }
 
+// finishWALCopy ends the copy that attempt stands for: everything is copied,
+// and the next write starts the log over.
+func finishWALCopy(t *testing.T, s *Store, db *sql.DB, attempt *backgroundCheckpointAttempt) {
+	t.Helper()
+	_, err := checkpointWALOnceOn(t.Context(), db, "RESTART")
+	require.NoError(t, err)
+	s.writeMu.Lock()
+	_, err = s.writerDB.Exec(`UPDATE wal_churn SET payload='after-the-copy' WHERE id=1`)
+	s.writeMu.Unlock()
+	require.NoError(t, err)
+	s.finishBackgroundCheckpointAttempt(attempt)
+}
+
 // A checkpoint that outlasts the limit is progress, not a refusal. Without the
 // startup mark the same wait still ends at the limit.
 func TestStartupWALWaitOutlastsARunningCheckpoint(t *testing.T) {
@@ -45,22 +58,58 @@ func TestStartupWALWaitOutlastsARunningCheckpoint(t *testing.T) {
 		require.Failf(t, "the wait ended while the copy ran", "err=%v", err)
 	case <-time.After(500 * time.Millisecond):
 	}
-	require.Regexp(t, `startup reconcile still waits .*running=reclaim age=\S+ reader="[^"]+ \(age `, logs.String())
+	require.Regexp(t, `background work still waits .*running=reclaim age=\S+ reader="[^"]+ \(age `, logs.String())
 	unpin()
-	// The copy finishes and the next write starts the log over.
-	_, err = checkpointWALOnceOn(t.Context(), db, "RESTART")
-	require.NoError(t, err)
-	s.writeMu.Lock()
-	_, err = s.writerDB.Exec(`UPDATE wal_churn SET payload='after-the-copy' WHERE id=1`)
-	s.writeMu.Unlock()
-	require.NoError(t, err)
-	s.finishBackgroundCheckpointAttempt(attempt)
+	finishWALCopy(t, s, db, attempt)
 	select {
 	case err := <-done:
 		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
 		require.Fail(t, "the wait outlived the copy")
 	}
+}
+
+// The withdrawal at the end of a background build waits the same way. The waits
+// of all its slices share half a second, so a copy that takes longer refused the
+// next slice, and with it the whole build. An interactive build is still refused.
+func TestBackgroundWithdrawalOutlastsARunningCheckpoint(t *testing.T) {
+	s, db := startupWALOverMark(t, 100*time.Millisecond)
+	_, h, err := s.BeginPayloadGeneration(t.Context(), payloadRequest())
+	require.NoError(t, err)
+	w, _ := withdrawalFixture(t, h, 16)
+	attempt, err := s.beginCheckpointAttempt(checkpointIgnoresCycle, true)
+	require.NoError(t, err)
+	defer s.finishBackgroundCheckpointAttempt(attempt)
+	d := h.NewWithdrawalSession("graph.syntax")
+	require.ErrorIs(t, d.withdrawPayloadSlice(WithCheckoutWithdrawalLane(t.Context()), &w, 8), ErrWarmupWALPressure)
+	require.Zero(t, d.remaining)
+
+	d.ResetWaitBudget()
+	ctx := WithStartupWALWait(t.Context(), nil)
+	done := make(chan error, 1)
+	go func() { done <- d.withdrawPayloadSlice(ctx, &w, 8) }()
+	select {
+	case err := <-done:
+		require.Failf(t, "the withdrawal ended while the copy ran", "err=%v", err)
+	case <-time.After(withdrawalWaitBudget + 200*time.Millisecond):
+	}
+	require.Len(t, h.GetOutEdges(payloadRemoved), 16)
+	finishWALCopy(t, s, db, attempt)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the withdrawal outlived the copy")
+	}
+	require.Len(t, h.GetOutEdges(payloadRemoved), 9)
+	require.Equal(t, withdrawalWaitBudget, d.remaining, "the wait came out of the allowance")
+
+	// Nothing copies: the startup reconcile's limit holds here too.
+	s.walReclaim.update(func(st *WALReclaimStats) { st.CeilingBytes = 1 })
+	started := time.Now()
+	require.ErrorIs(t, d.withdrawPayloadSlice(ctx, &w, 8), ErrWarmupWALPressure)
+	require.GreaterOrEqual(t, time.Since(started), 100*time.Millisecond)
+	require.Len(t, h.GetOutEdges(payloadRemoved), 9)
 }
 
 // Nothing runs: the limit stands. A copy that never ends meets the cap.

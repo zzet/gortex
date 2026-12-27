@@ -69,15 +69,14 @@ func (s *Store) scanFrameworkCensusKind(
 	yield func(graph.FrameworkCensusEdge) bool,
 ) bool {
 	withMeta := kind != graph.EdgeAnnotated
-	cols := `from_id, to_id, file_path, line`
+	cols := edgeFromText + `, ` + edgeToText + `, ` + edgeFileText + `, line`
 	if withMeta {
 		cols += `, meta`
 	}
 	if s.analysisPaged {
-		// Kind first whatever the generation, as the census always read; each
-		// page's metadata is decoded while its cursor is open and the rows are
+		// Each page's metadata is decoded while its cursor is open and the rows are
 		// yielded after it closes.
-		return pageEdgesOfKind(s, kind, true, cols, func(row *analysisEdgePageScanner) (graph.FrameworkCensusEdge, bool, error) {
+		return pageEdgesOfKind(s, kind, cols, func(_ *edgeReader, row *analysisEdgePageScanner) (graph.FrameworkCensusEdge, bool, error) {
 			out := graph.FrameworkCensusEdge{EdgeIdentity: graph.EdgeIdentity{Kind: kind}}
 			if !withMeta {
 				return out, true, row.Scan(&out.From, &out.To, &out.FilePath, &out.Line)
@@ -89,29 +88,8 @@ func (s *Store) scanFrameworkCensusKind(
 			return out, true, decodeFrameworkCensusMeta(kind, meta, &out)
 		}, yield)
 	}
-	buildQuery := func(src, genPred string) string {
-		return `SELECT ` + cols + ` FROM ` + src + ` WHERE kind = ? AND ` + genPred + ` = ? ORDER BY id`
-	}
-	var rows *sql.Rows
-	var err error
-	if s.kindGenerationIndexPresent() {
-		rows, err = s.db.Query(buildQuery(`edges INDEXED BY `+edgesByKindGenerationIndexName, `view_gen`), string(kind), s.viewGen)
-		if isNoSuchIndexErr(err) {
-			s.forgetKindGenerationIndex()
-			rows, err = nil, nil
-		}
-	}
-	if rows == nil && err == nil {
-		source := `edges`
-		hinted := s.edgeKindIndexPresent()
-		if hinted {
-			source += ` INDEXED BY ` + edgesByKindIndexName
-		}
-		rows, err = s.db.Query(buildQuery(source, `+view_gen`), string(kind), s.viewGen)
-		if isNoSuchIndexErr(err) && hinted {
-			rows, err = s.db.Query(buildQuery(`edges`, `+view_gen`), string(kind), s.viewGen)
-		}
-	}
+	rows, err := readIndexed(`SELECT `+cols+` FROM edges`+edgesByKindHint+` WHERE kind = ? AND view_gen = ? ORDER BY id`,
+		func(query string) (*sql.Rows, error) { return s.db.Query(query, string(kind), s.viewGen) })
 	if err != nil {
 		panicOnFatal(err)
 		return false

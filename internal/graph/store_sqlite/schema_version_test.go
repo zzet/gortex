@@ -59,6 +59,7 @@ func TestOpenV8DropsUnusedSemanticPendingIndexInPlace(t *testing.T) {
 	}
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		if _, err := db.Exec(`CREATE INDEX nodes_semantic_pending ON nodes(repo_prefix) WHERE semantic_type IS NULL`); err != nil {
 			t.Fatalf("create legacy index: %v", err)
 		}
@@ -100,6 +101,7 @@ func TestOpenPreVersionStoreRequiresRebuild(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		if _, err := db.Exec(`INSERT INTO nodes (id, kind, name, file_path) VALUES ('n1','func','Foo','f.go')`); err != nil {
 			t.Fatalf("seed node: %v", err)
 		}
@@ -280,6 +282,7 @@ func TestOpenV2RequiresTopologyIntegrityRebuild(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		if _, err := db.Exec(`PRAGMA user_version = 2`); err != nil {
 			t.Fatalf("set v2: %v", err)
 		}
@@ -335,7 +338,8 @@ func TestOpenWithoutQualIndexPreservesDuplicateQualNames(t *testing.T) {
 			('b', 'function', 'Run', 'pkg.Run', 'b.go')`); err != nil {
 			t.Fatalf("seed duplicate qualified names: %v", err)
 		}
-		if _, err := db.Exec(`INSERT INTO edges (from_id, to_id, kind, file_path, line) VALUES
+		writeTextEdges(t, db)
+		if _, err := db.Exec(`INSERT INTO edges_text (from_id, to_id, kind, file_path, line) VALUES
 			('a', 'b', 'calls', 'a.go', 1)`); err != nil {
 			t.Fatalf("seed edge between duplicate nodes: %v", err)
 		}
@@ -352,7 +356,7 @@ func TestOpenWithoutQualIndexPreservesDuplicateQualNames(t *testing.T) {
 		t.Fatalf("node count after repair = %d, want 2", n)
 	}
 	var edges int
-	if err := repaired.db.QueryRow(`SELECT COUNT(*) FROM edges WHERE from_id = 'a' AND to_id = 'b'`).Scan(&edges); err != nil || edges != 1 {
+	if err := repaired.db.QueryRow(`SELECT COUNT(*) FROM edges_text WHERE from_id = 'a' AND to_id = 'b'`).Scan(&edges); err != nil || edges != 1 {
 		t.Fatalf("preserved edge count = %d (err %v), want 1", edges, err)
 	}
 	var aQual, bQual string
@@ -400,6 +404,7 @@ func TestOpenV7RelaxesQualNameUniquenessInPlace(t *testing.T) {
 	}
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		if _, err := db.Exec(`DROP INDEX nodes_by_qual`); err != nil {
 			t.Fatalf("drop current qualified-name index: %v", err)
 		}
@@ -606,6 +611,7 @@ func TestOpenWithInPlaceFailureDoesNotStamp(t *testing.T) {
 	// A fresh Open now stamps the current version (>= 2); knock it back to the
 	// v1 baseline so openWith drives the v1->v2 arm and the failing step runs.
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
 			t.Fatalf("reset to v1 baseline: %v", err)
 		}
@@ -644,6 +650,7 @@ func TestOpenMigrationDoesNotStampBeforeAnalysisInvalidation(t *testing.T) {
 	}
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		if _, err := db.Exec(`
 INSERT INTO analysis_generations (
     format_version, build_revision, created_at_unix, state,
@@ -666,10 +673,14 @@ PRAGMA user_version = 18;`); err != nil {
 		t.Fatalf("Open error = %v, want injected analysis invalidation failure", err)
 	}
 	withRawDB(t, path, func(db *sql.DB) {
-		var version, active, ready int
-		if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
-			t.Fatal(err)
+		// The conversion's resume record holds the version the next Open
+		// upgrades from: the steps in front of the conversion are committed.
+		conversion, err := readGraphConversion(db)
+		if err != nil || conversion == nil {
+			t.Fatalf("resume record = %+v err=%v, want one", conversion, err)
 		}
+		version := conversion.fromVersion
+		var active, ready int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM analysis_active_generation`).Scan(&active); err != nil {
 			t.Fatal(err)
 		}
@@ -737,6 +748,7 @@ func TestNeedsRebuildSignalAfterWipe(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		if _, err := db.Exec(`PRAGMA user_version = 2`); err != nil {
 			t.Fatalf("set older v2 version: %v", err)
 		}
@@ -794,7 +806,8 @@ func TestOpenV5CompactsResolverEdgeIndexesInPlace(t *testing.T) {
 		('repo/b.go::target', 'function', 'target', 'repo/b.go', 'repo')`); err != nil {
 		t.Fatalf("seed nodes: %v", err)
 	}
-	if _, err := s.writerDB.Exec(`INSERT INTO edges (from_id, to_id, kind, file_path, line) VALUES
+	writeTextEdges(t, s.writerDB)
+	if _, err := s.writerDB.Exec(`INSERT INTO edges_text (from_id, to_id, kind, file_path, line) VALUES
 		('repo/a.go::source', 'unresolved::target', 'calls', 'repo/a.go', 1),
 		('repo/a.go::source', 'repo/b.go::target', 'calls', 'repo/a.go', 2)`); err != nil {
 		t.Fatalf("seed edges: %v", err)
@@ -807,6 +820,7 @@ func TestOpenV5CompactsResolverEdgeIndexesInPlace(t *testing.T) {
 	// one-shot global Go receiver index. The v6 migration must replace/drop
 	// them without wiping graph rows.
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		if _, err := db.Exec(`DROP INDEX IF EXISTS edges_by_unresolved`); err != nil {
 			t.Fatalf("drop current unresolved index: %v", err)
 		}
@@ -844,7 +858,7 @@ func TestOpenV5CompactsResolverEdgeIndexesInPlace(t *testing.T) {
 		if err := store.db.QueryRow(`SELECT COUNT(*) FROM edges`).Scan(&edges); err != nil || edges != 2 {
 			t.Fatalf("edge count after in-place migration=%d err=%v, want 2,nil", edges, err)
 		}
-		plan := strings.ToLower(queryPlan(t, store, `SELECT id FROM edges WHERE id > ? AND is_unresolved = 1 ORDER BY id`, 0))
+		plan := strings.ToLower(queryPlan(t, store, `SELECT id FROM edges INDEXED BY edges_by_unresolved WHERE view_gen = ? AND id > ? AND is_unresolved = 1 ORDER BY id`, baseViewGeneration, 0))
 		if !strings.Contains(plan, "edges_by_unresolved") || strings.Contains(plan, "scan edges") {
 			t.Fatalf("partial unresolved query plan is not indexed:\n%s", plan)
 		}
@@ -883,6 +897,7 @@ func TestOpenBackfillsSyntheticNodeRepoPrefixes(t *testing.T) {
 	}
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		rows := []string{
 			"repo-a::module::go:net/http",
 			"repo-a::stdlib::net/http::Get",
@@ -956,6 +971,7 @@ func TestOpenV4AddsCloneCorpusProjectionInPlace(t *testing.T) {
 	}
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		if _, err := db.Exec(`DROP INDEX IF EXISTS clone_shingles_by_repo`); err != nil {
 			t.Fatalf("drop clone index: %v", err)
 		}
@@ -999,13 +1015,12 @@ node_id TEXT PRIMARY KEY, repo_prefix TEXT NOT NULL DEFAULT '', shingles BLOB
 	}
 }
 
-// TestOpenDedupesFnValuePlaceholders drives the shipped v2 migration through the
-// real Open composition: a store knocked back to the v1 baseline with duplicate
-// fn-value placeholder edges is deduped in place on reopen — one survivor per
-// (from_id, to_id), the MIN(id) row kept — while a distinct placeholder, a
-// resolved edge, and an ordinary unresolved stub are untouched, and the version
-// stamps to current. Covers both the bare and the multi-repo COPY-rewrite form.
-func TestOpenDedupesFnValuePlaceholders(t *testing.T) {
+// TestV2StepDedupesFnValuePlaceholders runs the shipped v2 migration on a store
+// knocked back to the v1 baseline: duplicate fn-value placeholder edges are
+// deduped in place — one survivor per (from_id, to_id), the MIN(id) row kept —
+// while a distinct placeholder, a resolved edge, and an ordinary unresolved stub
+// are untouched. Covers both the bare and the multi-repo COPY-rewrite form.
+func TestV2StepDedupesFnValuePlaceholders(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.sqlite")
 
 	s, err := Open(path)
@@ -1013,8 +1028,9 @@ func TestOpenDedupesFnValuePlaceholders(t *testing.T) {
 		t.Fatalf("first open: %v", err)
 	}
 	// Seed edges by explicit id so the MIN(id) survivors are predictable. The
-	// is_unresolved column is generated, so it is omitted from the INSERT.
-	ins := `INSERT INTO edges (id, from_id, to_id, kind, file_path, line) VALUES (?,?,?,?,?,?)`
+	// is_unresolved column follows the target, so it is omitted from the INSERT.
+	writeTextEdges(t, s.writerDB)
+	ins := `INSERT INTO edges_text (id, from_id, to_id, kind, file_path, line) VALUES (?,?,?,?,?,?)`
 	seed := []struct {
 		id       int
 		from, to string
@@ -1044,27 +1060,26 @@ func TestOpenDedupesFnValuePlaceholders(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 	// Knock the store back to the v1 baseline so the reopen runs the v2 dedup.
-	withRawDB(t, path, func(db *sql.DB) {
-		if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
-			t.Fatalf("reset to v1 baseline: %v", err)
-		}
-	})
-
-	// Exercise the historical v1->v2 in-place migration in isolation. The
-	// shipped v3 boundary intentionally rebuilds every v2-or-older graph.
-	s2, err := openWith(path, 2, schemaMigrations[:1], false)
+	raw, err := sql.Open("sqlite", path)
 	if err != nil {
-		t.Fatalf("reopen for dedup: %v", err)
+		t.Fatalf("open raw database: %v", err)
 	}
-	defer s2.Close()
+	defer raw.Close()
+	useTextEdges(t, raw)
 
-	if v, _ := readUserVersion(s2.db); v != 2 {
-		t.Fatalf("user_version after dedup = %d, want 2", v)
+	// Exercise the historical v1->v2 in-place migration in isolation: no store
+	// opens at v2, and the shipped v3 boundary intentionally rebuilds every
+	// v2-or-older graph.
+	if schemaMigrations[0].version != 2 {
+		t.Fatalf("first migration is v%d, want v2", schemaMigrations[0].version)
+	}
+	if err := applyInPlaceMigrations(raw, schemaMigrations[:1]); err != nil {
+		t.Fatalf("dedup: %v", err)
 	}
 
 	present := func(id int) bool {
 		var n int
-		if err := s2.db.QueryRow(`SELECT COUNT(*) FROM edges WHERE id = ?`, id).Scan(&n); err != nil {
+		if err := raw.QueryRow(`SELECT COUNT(*) FROM edges WHERE id = ?`, id).Scan(&n); err != nil {
 			t.Fatalf("count id %d: %v", id, err)
 		}
 		return n == 1
@@ -1120,6 +1135,7 @@ func TestOpenV46RenamesBuiltinStubLanguagesInPlace(t *testing.T) {
 	}
 
 	withRawDB(t, path, func(db *sql.DB) {
+		useTextEdges(t, db)
 		for _, row := range [][3]string{
 			{"app::builtin::py::dict::items", "builtin", "py"},
 			{"web::builtin::js::array::push", "builtin", "js"},

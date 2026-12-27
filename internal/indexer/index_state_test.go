@@ -13,9 +13,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/gitcmd"
+	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
 )
 
 func TestRepoHeadAndDirtyDoesNotRefreshLinkedWorktreeIndex(t *testing.T) {
@@ -79,4 +84,115 @@ func requireIndexBytesEqual(t *testing.T, indexPath string, want []byte) {
 
 func sha256String(content []byte) string {
 	return fmt.Sprintf("%x", sha256.Sum256(content))
+}
+
+// probeFileCheckout is a clean checkout with one committed file in its root
+// and one in a subdirectory.
+func probeFileCheckout(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available in PATH")
+	}
+	root := canonicalTempRoot(t)
+	require.NoError(t, os.Mkdir(filepath.Join(root, "sub"), 0o755))
+	for _, name := range []string{"tracked.go", filepath.Join("sub", "tracked.go")} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte("package fixture\n"), 0o644))
+	}
+	runGit(t, root, "init", "-q", "-b", "main")
+	runGit(t, root, "config", "user.email", "test@example.invalid")
+	runGit(t, root, "config", "user.name", "Test")
+	runGit(t, root, "config", "commit.gpgsign", "false")
+	runGit(t, root, "add", ".")
+	runGit(t, root, "commit", "-q", "-m", "initial")
+	return root
+}
+
+// The file watcher's probe file leaves a clean checkout clean for both readers
+// of git status. A real change beside it still counts, and so does everything
+// that only looks like the probe file.
+func TestWatcherProbeFileIsNoUncommittedChange(t *testing.T) {
+	probe := nextProbeBase(0)
+	for _, tc := range []struct {
+		name    string
+		files   map[string]string
+		stage   bool
+		changed bool
+	}{
+		{name: "probe file", files: map[string]string{probe: ""}},
+		{name: "two probe files", files: map[string]string{probe: "", nextProbeBase(1): ""}},
+		{name: "probe file and a changed file", files: map[string]string{probe: "", "tracked.go": "package fixture\n\nfunc Changed() {}\n"}, changed: true},
+		{name: "probe file and a new file", files: map[string]string{probe: "", "new.go": "package fixture\n"}, changed: true},
+		{name: "staged file of that name", files: map[string]string{probe: ""}, stage: true, changed: true},
+		{name: "file of that name in a subdirectory", files: map[string]string{"sub/" + probe: ""}, changed: true},
+		{name: "directory of that name", files: map[string]string{probe + "/new.go": "package fixture\n"}, changed: true},
+		{name: "longer name", files: map[string]string{"notes" + probe: ""}, changed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := probeFileCheckout(t)
+			requireCheckoutChanged(t, root, false)
+			for name, content := range tc.files {
+				path := filepath.Join(root, filepath.FromSlash(name))
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+				require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+			}
+			if tc.stage {
+				runGit(t, root, "add", ".")
+			}
+			requireCheckoutChanged(t, root, tc.changed)
+		})
+	}
+}
+
+// requireCheckoutChanged asks both readers of git status whether root has
+// uncommitted changes.
+func requireCheckoutChanged(t *testing.T, root string, want bool) {
+	t.Helper()
+	head, err := gitcmd.Output(t.Context(), root, "rev-parse", "HEAD")
+	require.NoError(t, err)
+
+	sha, dirty := repoHeadAndDirty(root)
+	assert.Equal(t, head, sha)
+	assert.Equal(t, want, dirty, "the index's freshness stamp")
+
+	sha, clean, proved := claimedBaseWorkingTreeState(t.Context(), root)
+	assert.Equal(t, head, sha)
+	assert.True(t, proved, "the claimed base could not read git status")
+	assert.Equal(t, want, !clean, "the claimed base")
+}
+
+// Both readers are asked at the moment that matters: after a starting watcher
+// has written its probe file and before it removes it.
+func TestCheckoutStaysCleanWhileTheWatcherStarts(t *testing.T) {
+	root := probeFileCheckout(t)
+	idx := newTestIndexer(graph.New())
+	idx.SetRootPath(root)
+	w, err := NewWatcher(idx, config.WatchConfig{Enabled: false, DebounceMs: 10}, zap.NewNop())
+	require.NoError(t, err)
+	w.startupBarrierMode = startupBarrierProbeConfirm
+
+	var backend *controllableBackend
+	w.newBackendWithReady = func(ready chan struct{}, _ ...fswatcher.WatcherOpt) (fswatcher.Watcher, error) {
+		backend = newControllableBackend(func(ctx context.Context) error {
+			close(ready)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		return backend, nil
+	}
+	asked := false
+	w.confirmProbeWritten = func(probe string) {
+		if !asked {
+			asked = true
+			status, err := gitcmd.Output(t.Context(), root, "--no-optional-locks", "status", "--porcelain")
+			assert.NoError(t, err)
+			assert.Equal(t, "?? "+filepath.Base(probe), status, "git has to list the probe file here")
+			requireCheckoutChanged(t, root, false)
+		}
+		backend.events <- fswatcher.WatchEvent{Path: probe, Types: []fswatcher.EventType{fswatcher.EventCreate}}
+	}
+
+	require.NoError(t, w.Start([]string{root}))
+	t.Cleanup(func() { _ = w.Stop() })
+	assert.True(t, asked, "the watcher wrote no probe file")
+	assert.Equal(t, WatchModeLive, w.WatchStatus().Mode)
 }

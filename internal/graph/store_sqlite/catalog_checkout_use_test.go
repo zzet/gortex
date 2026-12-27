@@ -110,3 +110,28 @@ func TestCheckoutUseIsMonotonicAndFencedByIncarnation(t *testing.T) {
 	require.Equal(t, int64(1500), uses["checkout-a"].LastUsedAt, "a new incarnation starts its own record")
 	require.Zero(t, uses["checkout-a"].LastDirtySeenAt)
 }
+
+// While another write holds the store, a record that can wait is refused at
+// once instead of queuing, and the store is free again afterwards.
+func TestRecordCheckoutUseUnlessBusy(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "store.sqlite")
+	s, err := Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	withRawDB(t, path, func(db *sql.DB) { insertRawCheckout(t, db, "checkout-a", "incarnation-a") })
+	c := s.Catalog()
+
+	s.writeMu.Lock()
+	_, err = c.RecordCheckoutUseUnlessBusy(ctx, map[string]int64{"checkout-a": 2000})
+	s.writeMu.Unlock()
+	require.ErrorIs(t, err, ErrWriterBusy)
+
+	written, err := c.RecordCheckoutUseUnlessBusy(ctx, map[string]int64{"checkout-a": 2000})
+	require.NoError(t, err)
+	require.Equal(t, 1, written)
+	require.False(t, s.writeMu.held())
+	uses, err := c.ListCheckoutUse(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(2000), uses["checkout-a"].LastUsedAt)
+}

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -203,7 +204,10 @@ func TestABranchKeepsItsTypedBaseWhileTheNewOneHasAGap(t *testing.T) {
 			current := commitMain(t, f, "documentation")
 			for id, want := range map[int64]bool{replaced: true, untyped: false, current: true} {
 				states, err := f.store.AtGeneration(id).ProducerStates()
-				if err != nil || typeChecked(states) != want {
+				got := slices.ContainsFunc(states, func(state store_sqlite.ProducerCompleteness) bool {
+					return state.Producer == string(graphview.CapSemantic) && state.State == store_sqlite.ProducerStateComplete
+				})
+				if err != nil || got != want {
 					t.Fatalf("base %d is type-checked: %t, want %t (err %v)", id, !want, want, err)
 				}
 			}
@@ -338,6 +342,12 @@ func TestUnknownCompletenessKeepsTheReplacedBase(t *testing.T) {
 			if got := chosen(); got != current {
 				t.Fatalf("with everything readable again the choice stands on %d, want %d", got, current)
 			}
+			if parent { // nor does a parent whose tree Git has pruned keep it on the old base
+				routed.treeOID = strings.Repeat("1", 40)
+				if got := chosen(); got != current {
+					t.Fatalf("over a pruned parent the choice stands on %d, want %d", got, current)
+				}
+			}
 		})
 	}
 }
@@ -464,6 +474,51 @@ func TestAWholeLayerOverTheNewBaseServesACheckoutOnTheOldOne(t *testing.T) {
 			row.GenerationID, out.CommitBuilt, b.c.PinnedBaseGeneration(), built.GenerationID)
 	}
 	assertViewIsItsOwnTree(t, f, b.c.checkoutID, b.root)
+}
+
+// A commit that changes the Go modules is not built over a commit layer, however
+// close one is. Of the two dedicated bases it then takes the closer one, also when
+// the checkout stood on a committed parent over the replaced base.
+func TestAGoModuleChangeIsBuiltOverTheCloserBase(t *testing.T) {
+	for _, merge := range []bool{false, true} {
+		for _, parent := range []bool{false, true} {
+			t.Run(fmt.Sprintf("main brings the change=%t, over a committed parent=%t", merge, parent), func(t *testing.T) {
+				f := newCommittedBaseFixture(t)
+				b := newNextCommitCheckout(t, f, "alpha")
+				b.write(t, "Branch", 0, 90, "Helper()")
+				b.commit(t, "a branch")
+				first := b.build(t)
+				want := first.BaseGenerationID
+				if parent {
+					b.write(t, "Next", 0, 1, "Branch000()")
+					b.commit(t, "the next commit")
+					if row := b.build(t); row.BaseGenerationID != first.GenerationID {
+						t.Fatalf("built over %d, want the first commit's layer %d", row.BaseGenerationID, first.GenerationID)
+					}
+				}
+				const module = "module example.invalid/changed\n\ngo 1.24\n"
+				if merge {
+					builderWriteFile(t, f.primary, "go.mod", module)
+				}
+				current := moveMainOn(t, f)
+				if merge {
+					b.mergeMain(t)
+					want = current
+				} else {
+					builderWriteFile(t, b.root, "go.mod", module)
+					b.commit(t, "other modules")
+				}
+				if row := b.build(t); row.BaseGenerationID != want {
+					t.Errorf("built over %d, want %d (replaced base %d, current base %d, first layer %d)",
+						row.BaseGenerationID, want, first.BaseGenerationID, current, first.GenerationID)
+				}
+				assertViewIsItsOwnTree(t, f, b.c.checkoutID, b.root)
+				if out, _ := b.settle(t); out.CommitBuilt || out.DirtyBuilt || out.Recomposed {
+					t.Fatalf("the checkout did not settle: %+v", out)
+				}
+			})
+		}
+	}
 }
 
 // mergedMainCheckout builds four commits of one branch: two over the family's

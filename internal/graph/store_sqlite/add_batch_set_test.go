@@ -239,3 +239,22 @@ func TestJSONBIngestBuffersTrimClearsScratchReferences(t *testing.T) {
 		require.Nilf(t, value, "scratch slot %d retained its last row value", i)
 	}
 }
+
+// JSON makes one text of two that differ in bytes that are not UTF-8. The receipt
+// names the files of both edges.
+func TestMutationReceiptNamesEdgesWithTextsThatJSONMerges(t *testing.T) {
+	for _, jsonb := range []string{"0", "1"} {
+		t.Setenv("GORTEX_SQLITE_JSONB_INGEST", jsonb)
+		s := openMutationReceiptStore(t)
+		token := s.BeginMutationReceipt()
+		_, err := s.addBatchSetOriented(nil, []*graph.Edge{
+			{From: "one.go::F", To: "unresolved::x\xfe", Kind: graph.EdgeCalls, FilePath: "one.go", Line: 1},
+			{From: "two.go::F", To: "unresolved::x\xff", Kind: graph.EdgeCalls, FilePath: "two.go", Line: 1},
+			{From: "two.go::F", To: "unresolved::x\xff", Kind: graph.EdgeCalls, FilePath: "two.go", Line: 1},
+		})
+		require.NoError(t, err)
+		receipt := s.EndMutationReceipt(token)
+		require.True(t, receipt.Complete)
+		require.ElementsMatch(t, []string{"one.go", "two.go"}, receipt.ChangedFiles, "jsonb %s", jsonb)
+	}
+}

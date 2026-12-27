@@ -45,6 +45,9 @@ func TestEditConsumerCompactCensusAndScope(t *testing.T) {
 		"rename_wrote_during_dry_run":          {"refactor.rename", "rename_v1\t\"a\"\t\"b\"\ttrue\t0\nrename_status\t\"would_apply\"\ttrue\n", false},
 		"rename_quoted_multiline":              {"refactor.rename", "rename_v1\t\"a\"\t\"b\"\ttrue\t1\nedit\t\"main.go\"\t3\t\"a()\\n\\t\\\"x\\\"\"\t\"b()\\n\\t\\\"x\\\"\"\t\"high\"\t\"reference\"\nrename_status\t\"would_apply\"\tfalse\n", true},
 		"checkout_unavailable":                 {"change.detect", "detect_v1\t\"unstaged\"\t1\t0\nchanged_file\t\"main.go\"\ncomplete\tfalse\ngraph_status\t\"pending\"\n", true},
+		"publication_deadline":                 {"change.detect", "detect_v1\t\"unstaged\"\t0\t0\npublication\t\"pending\"\t100\ncomplete\tfalse\n", true},
+		"publication_contradiction":            {"change.detect", "detect_v1\t\"unstaged\"\t0\t0\npublication\t\"superseded\"\t0\ncomplete\ttrue\n", false},
+		"publication_with_seeds":               {"change.detect", "detect_v1\t\"unstaged\"\t1\t1\npublication\t\"pending\"\t1\nchanged_file\t\"main.go\"\nchanged_symbol\t\"function\"\t\"main.go::F\"\t\"F\"\t\"main.go\"\t3\nimpact_seed_id\t\"main.go::F\"\ncomplete\tfalse\n", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			body, err := decodeEditProbeOutput(outputWire(tc.text, nil), "compact", tc.operation)
@@ -83,6 +86,15 @@ func TestEditConsumerCompactProofMatchesOperation(t *testing.T) {
 		if got := r.consumerVerdict("consumer_verify", body, c, step); got != "malformed" {
 			t.Fatalf("foreign/untyped compact proof accepted: %s", got)
 		}
+	}
+}
+
+func TestEditConsumerCompactCallerLowerBound(t *testing.T) {
+	const text = "verify_v1\tfalse\t1\t0\t1\t0\ncallers_lower_bound\ttrue\n" +
+		"violation\t\"caller_mismatch\"\t\"a.rs::run\"\t\"run\"\t\"a.rs\"\t1\t\"arity changed\"\n"
+	body, err := decodeEditProbeOutput(outputWire(text, nil), "compact", "change.verify")
+	if err != nil || body["callers_lower_bound"] != true {
+		t.Fatalf("lost incomplete caller coverage: body=%v err=%v", body, err)
 	}
 }
 

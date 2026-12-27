@@ -490,7 +490,7 @@ func TestAntigravityEditGuidanceAllowsNativeFallbackAndPrefersSingleFile(t *test
 		t.Fatalf("read global rules: %v", err)
 	}
 	assertGuidance(t, "global AGENTS.md", string(rulesBytes))
-	for _, keep := range []string{`change(operation:"impact")`, `change(operation:"detect")`, `change(operation:"tests")`, `change(operation:"guards")`, `change(operation:"contract")`} {
+	for _, keep := range []string{`change(operation:"impact")`, `change(operation:"detect")`, `change(operation:"tests")`, `change(operation:"contract")`} {
 		if !strings.Contains(string(rulesBytes), keep) {
 			t.Errorf("global AGENTS.md lost %q", keep)
 		}
@@ -510,4 +510,12 @@ func TestAntigravityEditGuidanceAllowsNativeFallbackAndPrefersSingleFile(t *test
 		t.Fatalf("read migrated KI: %v", err)
 	}
 	assertGuidance(t, "migrated KI", string(migrated))
+}
+
+// TestAntigravityRejectsWrongTypedMCPServers keeps a wrongly typed mcpServers
+// value intact and stops setup instead of replacing it (#3286).
+func TestAntigravityRejectsWrongTypedMCPServers(t *testing.T) {
+	env := globalEnv(t)
+	path := mcpConfigPaths(env.Home)[0]
+	agentstest.AssertRejectsWrongTypedMCPServers(t, New(), env, path, agents.ApplyOpts{})
 }

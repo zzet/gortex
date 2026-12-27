@@ -16,10 +16,10 @@ import (
 
 // frontierStore parks the first frontier read of a batch that contains
 // gateFile until release, before querying or, with readFirst, after, and
-// answers frontier reads with err when it is set. Its batches records
-// the files of every frontier read. midWalk, when set, runs once inside the
-// first bounded incoming-edge read of a lookup's walk, and walks counts those
-// reads of seed.
+// answers frontier reads with err when it is set. Its batches records the files
+// of every frontier read, and storeReads counts the reads of the whole store.
+// midWalk, when set, runs once inside the first bounded incoming-edge read of a
+// lookup's walk, and walks counts those reads of seed.
 type frontierStore struct {
 	*store_sqlite.Store
 	gateFile         string
@@ -27,6 +27,7 @@ type frontierStore struct {
 	enterOnce        sync.Once
 	readFirst        bool
 	err              error
+	storeReads       atomic.Int32
 
 	mu      sync.Mutex
 	batches [][]string
@@ -44,6 +45,11 @@ func newFrontierStore(t *testing.T, gateFile string) *frontierStore {
 		entered:  make(chan struct{}),
 		release:  make(chan struct{}),
 	}
+}
+
+func (s *frontierStore) RepoCouplingPairs(ctx context.Context) ([][2]string, error) {
+	s.storeReads.Add(1)
+	return s.Store.RepoCouplingPairs(ctx)
 }
 
 func (s *frontierStore) RepoCouplingPairsForFiles(ctx context.Context, files []string) ([][2]string, error) {
@@ -151,9 +157,9 @@ func TestDroppedFrontierReadRetiresEveryRecord(t *testing.T) {
 	}
 }
 
-// A frontier read that fails, for whatever reason, gives up what is known:
-// every record is retired, and mutations hold the whole graph until the
-// coupling is read again.
+// A frontier read that fails, for whatever reason, leaves the joins at its files
+// unknown: every record is retired. The next mutation has the same files read
+// again, and what else is known was kept, so the whole store is read only once.
 func TestFailedFrontierReadRetiresEveryRecord(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -179,9 +185,117 @@ func TestFailedFrontierReadRetiresEveryRecord(t *testing.T) {
 				t.Fatalf("coupling after a frontier read %s = %q, want missed", tc.name, got)
 			}
 			store.err = nil
-			// The next repository mutation reads the coupling again.
 			BeginRepoTopologyMutation(store, "a")(false, nil)
-			awaitCoupling(t, store, func(c *repoCoupling) bool { return c.ready })
+			awaitCoupling(t, store, func(c *repoCoupling) bool { return c.known(store) })
+			BuildIndex(store)
+			BeginRepoTopologyMutation(store, "b")(true, []string{})
+			if _, _, _, hit, _ := LookupCached(store, seedA); hit {
+				t.Fatal("the repeated read did not learn the edge that joins b to a")
+			}
+			if reads := store.storeReads.Load(); reads != 1 {
+				t.Fatalf("the whole store was read %d times, want once", reads)
+			}
+		})
+	}
+}
+
+// Until the files of a failed frontier read have been read, every repository
+// counts as coupled with every other: a mutation holds the whole graph and
+// retires every record. A later frontier that is read says nothing about them.
+// They are not read again before the retry delay has passed.
+func TestUnreadFrontierCouplesEveryRepository(t *testing.T) {
+	setCouplingRetryDelay(t, time.Hour)
+	store := newFrontierStore(t, "")
+	awaitRepoCoupling(t, store)
+	store.err = errors.New("read failed")
+	BeginRepoTopologyMutation(store, "c")(true, []string{"c/c.go"})
+	awaitCouplingLearned(t, store)
+	store.err = nil
+
+	// mutateA runs a mutation of a and reports whether it held the whole graph
+	// and whether it left the records of b, which nothing joins to a.
+	mutateA := func() (whole, kept bool) {
+		BuildIndex(store)
+		finish := BeginRepoTopologyMutation(store, "a")
+		whole = Topology(store).WholeGraph.Writers == 1
+		finish(true, []string{"a/a.go"})
+		awaitCouplingLearned(t, store)
+		_, _, _, kept, _ = LookupCached(store, seedB)
+		return whole, kept
+	}
+	for range 2 {
+		if whole, kept := mutateA(); !whole || kept {
+			t.Fatalf("a mutation of a beside an unread frontier of c held the whole graph: %v, kept the records of b: %v", whole, kept)
+		}
+	}
+	if got := Topology(store).Coupling; got != "missed" {
+		t.Fatalf("coupling with an unread frontier = %q, want missed", got)
+	}
+
+	topology.mu.Lock()
+	topology.coupling.retryAt = time.Now()
+	topology.mu.Unlock()
+	BeginRepoTopologyMutation(store, "a")(false, nil)
+	awaitCoupling(t, store, func(c *repoCoupling) bool { return c.known(store) && !c.learnBusy })
+	if whole, kept := mutateA(); whole || !kept {
+		t.Fatalf("a mutation of a after the repeated read held the whole graph: %v, kept the records of b: %v", whole, kept)
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	want := [][]string{{"c/c.go"}, {"a/a.go"}, {"a/a.go"}, {"c/c.go"}, {"a/a.go"}}
+	if !slices.EqualFunc(store.batches, want, slices.Equal) {
+		t.Fatalf("frontier reads = %v, want %v", store.batches, want)
+	}
+}
+
+// While every repository of the store is coupled with every other, no edge can
+// join more, so the frontier of a mutation is not read. It is read as long as
+// nothing joins one repository, also when that one got its first node later, in a
+// mutation of its own.
+func TestFrontierIsReadOnlyWhileTheCouplingCanGrow(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		later bool
+		want  [][]string
+	}{
+		{name: "a repository that nothing joins", want: [][]string{{"b/b.go"}}},
+		{name: "a repository that came later", later: true, want: [][]string{{"c/c.go"}, {"b/b.go"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFrontierStore(t, "")
+			mutate := func(repo, file string, nodes []*graph.Node, edges ...*graph.Edge) {
+				finish := BeginRepoTopologyMutation(store, repo)
+				store.AddBatch(nodes, edges)
+				finish(true, []string{file})
+				awaitCouplingLearned(t, store)
+			}
+			store.AddBatch(nil, []*graph.Edge{
+				{From: seedB, To: "dep::x::X", Kind: graph.EdgeCalls, Confidence: 1},
+				{From: "dep::x::X", To: seedA, Kind: graph.EdgeValueFlow, Confidence: 1},
+			})
+			c := []*graph.Node{{ID: seedC, Kind: graph.KindFunction, Name: "C", FilePath: "c/c.go", RepoPrefix: "c"}}
+			if !tc.later {
+				store.AddBatch(c, nil)
+			}
+			awaitRepoCoupling(t, store)
+			if tc.later {
+				mutate("b", "b/b.go", nil)
+				mutate("c", "c/c.go", c)
+			}
+			BuildIndex(store)
+			mutate("b", "b/b.go", nil, &graph.Edge{From: seedB, To: seedC, Kind: graph.EdgeCalls, Confidence: 1})
+			for _, seed := range []string{seedA, seedC} {
+				if _, _, _, hit, _ := LookupCached(store, seed); hit {
+					t.Fatalf("a mutation of b that bound an edge into c kept the record of %s", seed)
+				}
+			}
+			mutate("a", "a/a.go", nil)
+
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			if !slices.EqualFunc(store.batches, tc.want, slices.Equal) {
+				t.Fatalf("frontier reads = %v, want %v", store.batches, tc.want)
+			}
 		})
 	}
 }

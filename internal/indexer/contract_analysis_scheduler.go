@@ -230,6 +230,7 @@ const (
 // ContractActorStatus is an actor's state and, for WaitActor, how the seq
 // waited on resolved.
 type ContractActorStatus struct {
+	FailureReason  string
 	FillCheckpoint ContractFillCheckpointStatus
 	Result         ContractActorResult
 	Seq            uint64
@@ -285,6 +286,10 @@ type contractActorWant struct {
 	// priorityRepo is a scheduling hint, separate from repo's source/recapture
 	// anchor. A coalesced request must not rehome the retained source.
 	priorityRepo string
+	// needsSource says that these inputs came with a request's view. Only
+	// such a view can capture them, also for an actor without a checkout: a
+	// view of a commit shares the actor of the main checkout.
+	needsSource bool
 }
 
 type contractActorKeySeq struct {
@@ -320,9 +325,13 @@ type contractActor struct {
 	// resolved is the latest seq a non-publishing end resolved, and how.
 	resolved       uint64
 	resolvedResult ContractActorResult
+	resolvedReason string
 	// failures counts consecutive ends that did not publish; requeues counts
 	// requeues of the wanted key; backoff the timed retries since.
 	failures, requeues, backoff int
+	// staleCaptures counts a linked actor's captures refused as stale one
+	// after another with nothing new to capture (retryStaleLocked).
+	staleCaptures int
 	// failedKey is the key whose job failed: no timer reruns it.
 	failedKey string
 	// panicked is set once a panicking job's one retry is spent.
@@ -433,6 +442,7 @@ func (a *contractActor) notifyLocked() {
 func (a *contractActor) resolveLocked(seq uint64, result ContractActorResult) {
 	if seq >= a.resolved {
 		a.resolved, a.resolvedResult = seq, result
+		a.resolvedReason = ""
 	}
 	a.notifyLocked()
 }
@@ -667,7 +677,7 @@ func (c *ContractAnalysisCoordinator) Schedule(ctx context.Context, req Contract
 			// Renew work whose interest expired, or whose promise resolved
 			// stale, using the inputs and source this request captured.
 			dropped, a.want.source, kept = a.want.source, req.Source, true
-			a.want.inputs = req.Inputs
+			a.want.inputs, a.want.needsSource = req.Inputs, req.Source != nil
 			a.want.repo, a.want.checkout = req.Key.RepoPrefix, req.Key.CheckoutID
 			a.interestExpired = false
 			a.seq++
@@ -676,6 +686,11 @@ func (c *ContractAnalysisCoordinator) Schedule(ctx context.Context, req Contract
 			c.enqueueLocked(a, contractJobTriggerInterest, now)
 			label, result.Result = viewmetrics.ContractRequestAdmitted, ContractScheduled
 			return result, nil
+		}
+		if req.Strict && a.state == contractActorBackoff && a.staleCaptures > 0 {
+			// The pause between stale captures may be one set while no
+			// caller waited (retryStaleLocked). This one does.
+			c.enqueueLocked(a, contractJobTriggerInterest, now)
 		}
 		label, result.Result = viewmetrics.ContractRequestCoalesced, ContractCoalesced
 		switch a.state {
@@ -690,13 +705,13 @@ func (c *ContractAnalysisCoordinator) Schedule(ctx context.Context, req Contract
 	// source.
 	dropped = a.want.source
 	a.seq++
-	a.want = contractActorWant{key: key, seq: a.seq, epoch: req.Epoch, inputs: req.Inputs, source: req.Source, repo: req.Key.RepoPrefix, checkout: req.Key.CheckoutID}
+	a.want = contractActorWant{key: key, seq: a.seq, epoch: req.Epoch, inputs: req.Inputs, source: req.Source, repo: req.Key.RepoPrefix, checkout: req.Key.CheckoutID, needsSource: req.Source != nil}
 	if req.PriorityTarget {
 		a.want.priorityRepo = req.Key.RepoPrefix
 	}
 	a.interestExpired = false
 	kept = true
-	a.requeues, a.backoff, a.retryOnInputs = 0, 0, false
+	a.requeues, a.backoff, a.staleCaptures, a.retryOnInputs = 0, 0, 0, false
 	result.ArrivalSeq = a.seq
 	label, result.Result = viewmetrics.ContractRequestAdmitted, ContractScheduled
 	switch a.state {
@@ -928,7 +943,18 @@ func (c *ContractAnalysisCoordinator) Status(actor ContractActor) ContractActorS
 	if a == nil {
 		return ContractActorStatus{State: contractActorIdle.String()}
 	}
-	return ContractActorStatus{Result: a.resolvedResult, Seq: a.resolved, State: a.state.String(), FillCheckpoint: a.fillCheckpoint, Stalled: a.stalled.cycles > 0, RetryAfter: c.retryAfterLocked()}
+	status := ContractActorStatus{Result: a.resolvedResult, Seq: a.resolved, State: a.state.String(), FillCheckpoint: a.fillCheckpoint, Stalled: a.stalled.cycles > 0, RetryAfter: c.retryAfterLocked()}
+	if a.resolved == a.want.seq && a.resolved > a.lastPublished.seq {
+		status.FailureReason = a.resolvedReason
+	}
+	return status
+}
+
+func (a *contractActor) resolvedStatus(seq uint64) (ContractActorResult, string) {
+	if seq == a.resolved {
+		return a.resolvedResult, a.resolvedReason
+	}
+	return a.resolvedResult, ""
 }
 
 // WaitActor waits until the actor's promise for seq resolves: a job published
@@ -953,7 +979,7 @@ func (c *ContractAnalysisCoordinator) WaitActor(ctx context.Context, actor Contr
 		case a.lastPublished.seq >= seq:
 			status.Result = ContractActorPublished
 		case a.resolved >= seq:
-			status.Result = a.resolvedResult
+			status.Result, status.FailureReason = a.resolvedStatus(seq)
 		case a.want.seq > seq:
 			status.Result = ContractActorKeyMoved
 		}
@@ -996,7 +1022,7 @@ func (c *ContractAnalysisCoordinator) WaitTarget(ctx context.Context, actor Cont
 			case a.lastPublished.seq >= seq:
 				status.Result = ContractActorPublished
 			case a.resolved >= seq:
-				status.Result = a.resolvedResult
+				status.Result, status.FailureReason = a.resolvedStatus(seq)
 			case a.want.seq > seq:
 				status.Result = ContractActorKeyMoved
 			}
@@ -1010,7 +1036,7 @@ func (c *ContractAnalysisCoordinator) WaitTarget(ctx context.Context, actor Cont
 			return status, err
 		}
 		if attachment != nil {
-			status.Result = ContractActorPublished
+			status.Result, status.FailureReason = ContractActorPublished, ""
 			return status, nil
 		}
 		if status.Result != ContractActorPending {
@@ -1101,6 +1127,8 @@ func (c *ContractAnalysisCoordinator) markActorLocked(a *contractActor, now time
 		a.ring.signal()
 		return
 	}
+	// If a capture under way is refused now, the next one follows at once.
+	a.staleCaptures = 0
 	switch {
 	case a.state == contractActorDeferred, a.state == contractActorBackoff, a.state == contractActorIdle && a.retryOnInputs:
 		if !a.primary() && c.options.LinkedInputs != nil {
@@ -1258,7 +1286,8 @@ func (c *ContractAnalysisCoordinator) recapture(a *contractActor, epoch uint64, 
 			// The inputs are as wanted, captured again at this epoch: a
 			// refusal of them waits for the next Published.
 			a.retryOnInputs = false
-			a.want.epoch = max(a.want.epoch, epoch)
+			// These are the main checkout's own inputs: no view is needed.
+			a.want.epoch, a.want.needsSource = max(a.want.epoch, epoch), false
 			c.enqueueLocked(a, contractJobTriggerPublished, now)
 		}
 		return
@@ -1293,14 +1322,15 @@ func (c *ContractAnalysisCoordinator) startActor(a *contractActor, want contract
 			c.options.Logger.Error("contract analysis admission panicked", zap.String("actor", a.id.String()), zap.Any("panic", recovered))
 			// No job slot was acquired: resolve the actor and arrange its
 			// retry here, leaving slot ownership to the job goroutine.
-			c.endJob(a, want, viewmetrics.ContractJobPanic, elapsed)
+			c.endJob(a, want, viewmetrics.ContractJobPanic, elapsed, nil)
 		}
 	}()
 	reacquire := !a.primary() && want.source == nil && c.options.LinkedInputs != nil
 	if !reacquire {
 		switch {
-		case !a.primary() && want.source == nil:
-			// A requeued handoff actor has no source left to capture.
+		case want.source == nil && (!a.primary() || want.needsSource):
+			// A requeued handoff actor has no source left to capture. The
+			// next request brings one.
 			c.endCapture(a, want, ContractActorInputsStale)
 			return
 		case want.inputs == nil:
@@ -1524,7 +1554,7 @@ func (c *ContractAnalysisCoordinator) endCapture(a *contractActor, want contract
 	switch result {
 	case ContractActorInputsStale:
 		a.retryOnInputs = true
-		if !a.primary() || c.options.Inputs == nil {
+		if !a.primary() || want.needsSource || c.options.Inputs == nil {
 			a.resolveLocked(want.seq, ContractActorInputsStale)
 		}
 	case ContractActorFailed:
@@ -1540,8 +1570,9 @@ func (c *ContractAnalysisCoordinator) endCapture(a *contractActor, want contract
 }
 
 // endInputs ends a pick whose wanted inputs no longer validate. Moved inputs
-// are captured again at once (a primary actor recaptures, a handoff actor's
-// promise resolves stale); any other refusal ends as a failed capture.
+// are captured again at once (a primary actor recaptures, a linked actor
+// pauses first when it happens again, a handoff actor's promise resolves
+// stale); any other refusal ends as a failed capture.
 func (c *ContractAnalysisCoordinator) endInputs(a *contractActor, want contractActorWant, err error) {
 	if !errors.Is(err, graph.ErrContractProjectionStale) {
 		if c.ctx.Err() != nil {
@@ -1570,10 +1601,37 @@ func (c *ContractAnalysisCoordinator) endInputs(a *contractActor, want contractA
 		return
 	}
 	if !a.primary() && c.options.LinkedInputs != nil {
-		c.enqueueLocked(a, contractJobTriggerPublished, c.now())
+		c.retryStaleLocked(a, c.now())
 		return
 	}
 	a.resolveLocked(want.seq, ContractActorInputsStale)
+}
+
+// retryStaleLocked captures a linked actor again after a capture refused as
+// stale: at once the first time, since a layer fold refuses one capture and
+// not the next. A stored row can refuse every capture of the same inputs, and
+// trying without a pause would then never end. So further tries wait on the
+// backoff timer, which also lets the actor's interest run out. While a caller
+// waits they are a second apart: a worktree's new layer does not announce
+// itself, and only the next try finds it.
+func (c *ContractAnalysisCoordinator) retryStaleLocked(a *contractActor, now time.Time) {
+	a.staleCaptures++
+	if a.staleCaptures == 1 {
+		c.enqueueLocked(a, contractJobTriggerPublished, now)
+		return
+	}
+	wait := contractBackoffWait(a.staleCaptures - 2)
+	if now.Before(a.strictUntil) {
+		wait = contractBackoffBase
+	}
+	c.setStateLocked(a, contractActorBackoff)
+	a.nextAttempt = now.Add(wait)
+	a.ring.signal()
+	log := c.options.Logger.Debug
+	if a.staleCaptures == 2 {
+		log = c.options.Logger.Info
+	}
+	log("contract analysis capture stale again", zap.String("actor", a.id.String()), zap.Int("refusals", a.staleCaptures), zap.Duration("next_try", wait))
 }
 
 // runActor captures the wanted inputs and runs their job, holding the job
@@ -1598,7 +1656,7 @@ func (c *ContractAnalysisCoordinator) runActor(a *contractActor, want contractAc
 		}
 		countContractJob(viewmetrics.ContractModeCold, viewmetrics.ContractJobPanic, time.Since(started))
 		c.options.Logger.Error("contract analysis job panicked", zap.String("actor", a.id.String()), zap.Any("panic", recovered))
-		c.endJob(a, want, viewmetrics.ContractJobPanic, time.Since(started))
+		c.endJob(a, want, viewmetrics.ContractJobPanic, time.Since(started), nil)
 	}()
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
@@ -1649,7 +1707,7 @@ func (c *ContractAnalysisCoordinator) runActor(a *contractActor, want contractAc
 		if key != want.key {
 			a.seq++
 			want.key, want.seq = key, a.seq
-			a.requeues, a.backoff, a.retryOnInputs = 0, 0, false
+			a.requeues, a.backoff, a.staleCaptures, a.retryOnInputs = 0, 0, 0, false
 		}
 		want.inputs, want.epoch = inputs, captureEpoch
 		want.source = nil
@@ -1771,6 +1829,7 @@ func (c *ContractAnalysisCoordinator) runActor(a *contractActor, want contractAc
 	}
 	job := &contractAnalysisJob{id: id, snapshot: snapshot, targets: targets, trigger: trigger, queuedAt: triggeredAt, capture: captureDuration}
 	c.mu.Lock()
+	a.staleCaptures = 0
 	// An explicit response target must not wait behind an older publication
 	// hint. Without one, retain the most recently announced cohort repository.
 	var latestRepo string
@@ -1946,7 +2005,7 @@ func (c *ContractAnalysisCoordinator) runActor(a *contractActor, want contractAc
 	returnCache(session.cache)
 	release()
 	source.Release()
-	c.endJob(a, want, outcome, time.Since(body), job.publication)
+	c.endJob(a, want, outcome, time.Since(body), job)
 }
 
 // bindCaptureInventory transfers only the actor's detached immutable hint.
@@ -1991,12 +2050,12 @@ func (c *ContractAnalysisCoordinator) otherActorWaitingLocked(current *contractA
 }
 
 // endJob moves an actor out of its job by how the job ended.
-func (c *ContractAnalysisCoordinator) endJob(a *contractActor, want contractActorWant, outcome string, elapsed time.Duration, publication ...*ContractPublishedCohort) {
+func (c *ContractAnalysisCoordinator) endJob(a *contractActor, want contractActorWant, outcome string, elapsed time.Duration, job *contractAnalysisJob) {
 	// Job-owned proof is immutable once installed. Clone corpus-sized values
 	// before taking the scheduler mutex; Schedule/status never wait on that copy.
 	var owned *ContractPublishedCohort
-	if outcome == viewmetrics.ContractJobPublished && len(publication) > 0 && contractPublishedCohortComplete(publication[0]) {
-		owned = cloneContractPublishedCohort(publication[0])
+	if outcome == viewmetrics.ContractJobPublished && job != nil && contractPublishedCohortComplete(job.publication) {
+		owned = cloneContractPublishedCohort(job.publication)
 	}
 	if owned != nil && c.options.Store != nil {
 		// Persist the cohort so a restarted daemon can serve it without this
@@ -2139,6 +2198,9 @@ func (c *ContractAnalysisCoordinator) endJob(a *contractActor, want contractActo
 		}
 	default:
 		c.endFailureLocked(a, want, ContractActorFailed, outcome)
+		if job != nil && a.resolved == want.seq {
+			a.resolvedReason = job.failureReason
+		}
 		c.setStateLocked(a, contractActorIdle)
 	}
 	if rerun && a.state != contractActorQueued {
@@ -2186,9 +2248,14 @@ func (c *ContractAnalysisCoordinator) stallLocked(a *contractActor, seq uint64, 
 func (c *ContractAnalysisCoordinator) backoffLocked(a *contractActor, now time.Time) {
 	a.retryOnInputs = true
 	c.setStateLocked(a, contractActorBackoff)
-	a.nextAttempt = now.Add(min(contractBackoffBase<<a.backoff, contractBackoffMax))
+	a.nextAttempt = now.Add(contractBackoffWait(a.backoff))
 	a.backoff++
 	a.ring.signal()
+}
+
+// contractBackoffWait is the wait after n earlier ones: 1, 2, 4 … 30 s.
+func contractBackoffWait(n int) time.Duration {
+	return min(contractBackoffBase<<min(n, 5), contractBackoffMax)
 }
 
 // attachRepair wires a stuck-input repair to the scheduler: an unsettled

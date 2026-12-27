@@ -20,7 +20,7 @@ func TestCheckoutDemandPermitsFoldWithoutReleasingGlobalDemand(t *testing.T) {
 	chain := foldChain(t, store, 400)
 	to := reservedGeneration(t, store, "checkout-demand-fold")
 	reference := reservedGeneration(t, store, "checkout-demand-reference")
-	_, err := store.FlattenGenerationChain(t.Context(), chain, reference)
+	_, err := store.FlattenGenerationChain(t.Context(), chain, reference, nil)
 	require.NoError(t, err)
 
 	// Announcements share the core even when made through different handles.

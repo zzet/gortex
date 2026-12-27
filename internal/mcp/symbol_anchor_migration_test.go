@@ -28,8 +28,8 @@ func anchorMigrationServer(t *testing.T, g *graph.Graph, repoKey string) (*Serve
 	t.Cleanup(func() { _ = sidecar.Close() })
 
 	srv := &Server{graph: g}
-	srv.memories = newMemoryManagerFromSidecar(sidecar, repoKey, "")
-	srv.notes = newNotesManagerFromSidecar(sidecar, repoKey, "")
+	srv.memories = newMemoryManagerFromSidecar(sidecar, repoKey, "", nil)
+	srv.notes = newNotesManagerFromSidecar(sidecar, repoKey, "", nil)
 	return srv, sidecar
 }
 

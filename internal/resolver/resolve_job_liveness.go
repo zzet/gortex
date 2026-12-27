@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -353,6 +354,17 @@ func (l resolveJobLiveness) containsEdge(edge *graph.Edge) bool {
 		}
 	}
 	return false
+}
+
+// holdsRow reports whether a link is stored in the row that edge resolved to.
+func (l resolveJobLiveness) holdsRow(edge *graph.Edge) bool {
+	row := graph.EdgeIdentityFor(edge)
+	if l.exact != nil {
+		return l.exact[row] != nil
+	}
+	return slices.ContainsFunc(l.candidates.Site(edge.From, edge.Line, edge.Kind), func(stored *graph.Edge) bool {
+		return stored != nil && graph.EdgeIdentityFor(stored) == row
+	})
 }
 
 func (l resolveJobLiveness) contains(job reindexJob) bool {

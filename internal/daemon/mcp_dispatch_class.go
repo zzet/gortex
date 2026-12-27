@@ -204,6 +204,7 @@ var toolDispatchClasses = map[string]MCPDispatchClass{
 	"response":                        MCPDispatchFast,
 	"review":                          MCPDispatchFast,
 	"review_pack":                     MCPDispatchFast,
+	"review_patch":                    MCPDispatchFast,
 	"search":                          MCPDispatchFast,
 	"search_artifacts":                MCPDispatchFast,
 	"search_ast":                      MCPDispatchFast,

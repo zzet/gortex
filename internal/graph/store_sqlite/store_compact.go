@@ -100,17 +100,21 @@ const (
 	// the Windows file truncation that follows a reclamation pass
 	// (store_incremental_vacuum.go).
 	maintenanceIncrementalVacuum maintenanceJob = "incremental_vacuum"
+	// maintenanceEdgeKeySweep deletes dictionary keys no edge names any more
+	// (edge_key_sweep.go).
+	maintenanceEdgeKeySweep maintenanceJob = "edge_key_sweep"
 )
 
 // preemptible reports whether a job in flight may be asked to yield the lane.
-// The statistics pass and an incremental-vacuum slice may: both are resumable
-// by construction (a cancelled cooperative refresh keeps its cursor, and each
-// committed slice is durable on its own, so the next one simply continues from
-// the freelist that is left) and nothing waits on their result. The whole-file
+// The statistics pass, an incremental-vacuum slice and a key sweep may: all are
+// resumable by construction (a cancelled cooperative refresh keeps its cursor,
+// a sweep the keys it has left, and each committed slice is durable on its own,
+// so the next one simply continues from the freelist that is left) and nothing
+// waits on their result. The whole-file
 // rewrites are neither — a half-done VACUUM or TRUNCATE is not a thing the lane
 // can ask for.
 func (j maintenanceJob) preemptible() bool {
-	return j == maintenancePlannerStats || j == maintenanceIncrementalVacuum
+	return j == maintenancePlannerStats || j == maintenanceIncrementalVacuum || j == maintenanceEdgeKeySweep
 }
 
 // priority reports whether a job pre-empts the pre-emptible one. The two

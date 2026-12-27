@@ -40,7 +40,7 @@ func TestAnOwedPlannerStatsRefreshRunsAtTheLoadBoundaryOnly(t *testing.T) {
 	require.True(t, h.Reason == "no_stats" || strings.HasPrefix(h.Reason, "missing:"), "reason=%q", h.Reason)
 	_, ok := statRowFor(t, s, "nodes_by_name")
 	require.True(t, ok, "no statistics row for nodes_by_name after the refresh")
-	require.Contains(t, planOfUnboundReads(t, s, names), "nodes_by_name (name=? AND view_gen=?)")
+	require.Contains(t, planOfUnboundReads(t, s, names), "nodes_by_name (view_gen=? AND name=?)")
 }
 
 // planOfUnboundReads is the plan of the repository name lookup.
@@ -121,14 +121,9 @@ func explicitNodeEdgeIndexes(t *testing.T, s *Store) []schemaIndex {
 // partial one such a read's predicate can imply, is a planner index
 // (plannerStatsIndexProbes, on its own table); the other partial indexes are
 // named with the predicate that keeps them out (plannerStatsIndexesOutside). This fails when the schema
-// gains an index the check does not name. The lazy edges_by_file_generation is
-// built first, so the schema is the one a daemon reaches.
+// gains an index the check does not name.
 func TestPlannerStatsCoversEveryIndexOnNodesAndEdges(t *testing.T) {
 	s := openPayloadStore(t)
-	_, err := s.writerDB.Exec(edgesByFileGenerationIndexDDL)
-	require.NoError(t, err)
-	_, err = s.writerDB.Exec(edgesByKindGenerationIndexDDL)
-	require.NoError(t, err)
 	indexes := explicitNodeEdgeIndexes(t, s)
 	require.GreaterOrEqual(t, len(indexes), 20, "precondition: the schema's indexes")
 	covered := 0

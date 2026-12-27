@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -113,6 +114,14 @@ func typecheckOwed(states []store_sqlite.ProducerCompleteness) bool {
 	return false
 }
 
+// typeChecked reports whether a generation carries the type checker's rows for
+// every Go file in it.
+func typeChecked(states []store_sqlite.ProducerCompleteness) bool {
+	return slices.ContainsFunc(states, func(state store_sqlite.ProducerCompleteness) bool {
+		return state.Producer == string(graphview.CapSemantic) && state.State == store_sqlite.ProducerStateComplete
+	})
+}
+
 // planTypecheckRepair decides whether a poll that found the checkout settled goes
 // on to rebuild its commit layer, and returns the context that lets it. Every
 // check before the slot probe is in memory, except one read of the layer's
@@ -135,7 +144,9 @@ func (c *CheckoutCoordinator) planTypecheckRepair(ctx context.Context, out Check
 		r.layer, r.owed, r.attempts = out.CommitGenerationID, typecheckOwed(states), 0
 		r.notBefore = now.Add(r.quietInterval())
 	}
-	if !r.owed || now.Before(r.notBefore) || c.checkoutForegroundActivity() != "" || !c.gate.repairAllowed(now) {
+	// Without log headroom the build would be refused before it starts.
+	if !r.owed || now.Before(r.notBefore) || c.checkoutForegroundActivity() != "" ||
+		!c.gate.repairAllowed(now) || !c.refreshWALReady() {
 		return ctx, false
 	}
 	repair := context.WithValue(ctx, typecheckRepairKey{}, &typecheckRepairRun{layer: r.layer})

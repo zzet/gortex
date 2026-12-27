@@ -25,7 +25,7 @@ func TestEdgesByKindRaisesOnCorruptEdgeMeta(t *testing.T) {
 		t.Fatalf("healthy scan returned %d edges, want 2", len(got))
 	}
 
-	corruptColumn(t, store, `UPDATE edges SET meta = ? WHERE from_id = 'pkg/a.go::Alpha'`)
+	corruptColumn(t, store, `UPDATE edges SET meta = ? WHERE from_key = (SELECT key FROM symbol_ids WHERE text = 'pkg/a.go::Alpha')`)
 
 	assertStoreReadRaises(t, "EdgesByKind", func() {
 		drainEdges(store.EdgesByKind(graph.EdgeCalls))
@@ -62,7 +62,7 @@ func TestAllEdgesLightRaisesOnCorruptScalar(t *testing.T) {
 	}
 
 	if _, err := store.writerDB.Exec(
-		`UPDATE edges SET line = 'not-an-integer' WHERE from_id = 'pkg/a.go::Alpha'`); err != nil {
+		`UPDATE edges SET line = 'not-an-integer' WHERE from_key = (SELECT key FROM symbol_ids WHERE text = 'pkg/a.go::Alpha')`); err != nil {
 		t.Fatalf("corrupt line column: %v", err)
 	}
 

@@ -119,6 +119,34 @@ func TestRunPreToolUse_EnrichModePreservesSoftContext(t *testing.T) {
 	}
 }
 
+// An unanswered index probe is not evidence that the file is indexed, so no
+// posture has a deny to act on: every one emits the same advice.
+func TestRunPreToolUse_UnansweredProbeAdvisesAlikeInEveryMode(t *testing.T) {
+	withSessionDir(t)
+	stubFileIndexScope(t, fileIndexStatus{Unreached: true})
+	oldReachable := daemonReachableFn
+	daemonReachableFn = func() bool { return true }
+	t.Cleanup(func() { daemonReachableFn = oldReachable })
+
+	var want string
+	for _, mode := range []Mode{ModeDeny, ModeEnrich, ModeConsultUnlock, ModeAdaptiveNudge} {
+		payload := []byte(`{"hook_event_name":"PreToolUse","session_id":"probe-` + mode.String() + `","tool_name":"Read","tool_input":{"file_path":"/repo/handler.go"}}`)
+		// Past nudgeThreshold, so a streak would show.
+		for call := 1; call <= nudgeThreshold+1; call++ {
+			got := decodeHookOutput(t, captureStdout(t, func() { runPreToolUse(payload, 0, mode) })).HookSpecificOutput
+			if got.PermissionDecision != "" {
+				t.Fatalf("%s call %d: permissionDecision = %q, want none", mode, call, got.PermissionDecision)
+			}
+			if want == "" {
+				want = got.AdditionalContext
+			}
+			if got.AdditionalContext == "" || got.AdditionalContext != want {
+				t.Fatalf("%s call %d: additionalContext = %q, want %q", mode, call, got.AdditionalContext, want)
+			}
+		}
+	}
+}
+
 // TestParseMode covers every supported input plus the fallback for
 // unknown / empty values.
 func TestParseMode(t *testing.T) {

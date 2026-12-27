@@ -17,8 +17,8 @@ var _ graph.BFSCapable = (*Store)(nil)
 // suite (storetest), including a cycle fixture.
 //
 // The recursive term joins edges on the direction's indexed column —
-// edges_by_from(from_id, kind) for a forward walk, edges_by_to(to_id,
-// kind) for a backward walk — and the nodes primary key, so it stays
+// edges_by_from for a forward walk, edges_by_to for a backward walk — and
+// the nodes primary key, so it stays
 // index-driven instead of scanning the edges table (confirmed via
 // EXPLAIN QUERY PLAN in store_bfs_test.go). The nodes join also enforces
 // the "node-backed targets only" rule: an edge to an unresolved /
@@ -128,17 +128,16 @@ func (s *Store) BFSContext(ctx context.Context, seeds []string, dir graph.Direct
 // a pure string builder (no I/O) so a test can EXPLAIN QUERY PLAN the exact
 // statement and assert the recursive join stays index-driven.
 //
-// Direction selects the join columns: forward follows from_id -> to_id (the
-// discovered neighbour is the edge target), backward follows to_id ->
-// from_id (the neighbour is the edge source). The recursive term joins
-// edges on the walked node's id, so a forward walk leads with from_id (the
-// edges_by_from(from_id, kind) index) and a backward walk leads with to_id
-// (edges_by_to(to_id, kind)); the nodes join uses the nodes primary key.
+// Direction selects the join columns: forward follows source -> target (the
+// discovered neighbour is the edge target), backward follows target ->
+// source. The recursive term joins edges on the walked node's key, so a
+// forward walk seeks edges_by_from and a backward walk edges_by_to; the
+// nodes join uses the nodes primary key.
 func buildBFSQuery(dir graph.Direction, nSeeds, nKinds int, withLimit bool) string {
-	joinCol, nextCol := "e.from_id", "e.to_id"
+	joinCol, nextCol := "e.from_key", "e.to_key"
 	edgeIdx := "edges_by_from"
 	if dir == graph.DirectionBackward {
-		joinCol, nextCol = "e.to_id", "e.from_id"
+		joinCol, nextCol = "e.to_key", "e.from_key"
 		edgeIdx = "edges_by_to"
 	}
 
@@ -154,9 +153,9 @@ func buildBFSQuery(dir graph.Direction, nSeeds, nKinds int, withLimit bool) stri
 	b.WriteString("bfs(node_id, depth, parent_id, edge_kind) AS (\n")
 	b.WriteString("  SELECT node_id, 0, '', '' FROM seeds\n")
 	b.WriteString("  UNION\n")
-	b.WriteString("  SELECT " + nextCol + ", b.depth + 1, b.node_id, e.kind\n")
+	b.WriteString("  SELECT next.text, b.depth + 1, b.node_id, e.kind\n")
 	b.WriteString("  FROM bfs b\n")
-	// INDEXED BY forces the frontier-node seek (from_id / to_id leading)
+	// INDEXED BY forces the frontier-node seek
 	// instead of the planner's stats-free preference for edges_by_kind,
 	// which on a hot kind would scan every edge of that kind per frontier
 	// node. If the index is ever absent (a bulk-load window drops it) the
@@ -164,10 +163,11 @@ func buildBFSQuery(dir graph.Direction, nSeeds, nKinds int, withLimit bool) stri
 	// CROSS JOIN keeps bfs as the outer loop. With a plain JOIN the planner
 	// may put edges outside, which matches the index on view_gen alone and
 	// reads the whole generation for every BFS call.
-	b.WriteString("  CROSS JOIN edges e INDEXED BY " + edgeIdx + " ON " + joinCol + " = b.node_id\n")
+	b.WriteString("  CROSS JOIN edges e INDEXED BY " + edgeIdx + " ON " + joinCol + " = (SELECT key FROM symbol_ids WHERE text = b.node_id)\n")
+	b.WriteString("  CROSS JOIN symbol_ids next ON next.key = " + nextCol + "\n")
 	// The node-backed gate pairs generations: a target that exists only in
 	// another generation must read as absent, not as a followable hop.
-	b.WriteString("  JOIN nodes n ON n.id = " + nextCol + " AND n.view_gen = e.view_gen\n")
+	b.WriteString("  JOIN nodes n ON n.id = next.text AND n.view_gen = e.view_gen\n")
 	b.WriteString("  WHERE b.depth < ? AND e.kind IN (" + inPlaceholders(nKinds) + ") AND e.view_gen = ?\n")
 	b.WriteString("),\n")
 	b.WriteString("ranked AS (\n")

@@ -173,6 +173,22 @@ type DiffResult struct {
 	matchSpans       []MatchSpan
 }
 
+// WriteIdentity writes everything the symbol join reads from the diff. Two
+// diffs that write the same bytes join to the same symbols of the same graph.
+// The report hunks alone do not tell a deleted line from a changed one.
+func (d *DiffResult) WriteIdentity(w io.Writer) {
+	for _, hunk := range d.Hunks {
+		fmt.Fprintf(w, "%#v\n", hunk)
+	}
+	for _, span := range d.matchSpans {
+		fmt.Fprintf(w, "%#v\n", span)
+	}
+	for _, change := range d.FileChanges {
+		fmt.Fprintf(w, "%#v\n", change)
+	}
+	fmt.Fprintf(w, "%t %d\n", d.UntrackedTruncated, d.UntrackedAtLeast)
+}
+
 // MapGitDiff parses git diff output and maps changed lines to symbols in the graph.
 // scope: "unstaged", "staged", "all", "compare"
 // baseRef: used when scope is "compare" (e.g., "main")
@@ -873,7 +889,7 @@ func JoinDiffSymbolsPartialContext(ctx context.Context, g graph.Reader, repoPref
 	if len(spans) == 0 && len(diff.Hunks) > 0 {
 		spans = spansFromHunks(diff.Hunks)
 	}
-	res, _, unjoined, err := mapDiffSpans(ctx, g, repoPrefix, spans, diff.Hunks, diff.FileChanges)
+	res, _, unjoined, err := mapDiffSpans(ctx, g, repoPrefix, spans, diff.Hunks, diff.FileChanges, nil)
 	res.UntrackedTruncated = diff.UntrackedTruncated
 	res.UntrackedAtLeast = diff.UntrackedAtLeast
 	if err != nil {
@@ -992,11 +1008,19 @@ func MapDiffSpansContext(
 	reportHunks []DiffHunk,
 	files []FileChange,
 ) (*DiffResult, map[string]bool, error) {
-	res, lookedUpIndexed, _, err := mapDiffSpans(ctx, g, repoPrefix, matchSpans, reportHunks, files)
+	res, lookedUpIndexed, _, err := mapDiffSpans(ctx, g, repoPrefix, matchSpans, reportHunks, files, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	return res, lookedUpIndexed, nil
+}
+
+// VisitDiffSpanSymbols visits each (span index, symbol ID) overlap without
+// collapsing a symbol's occurrences across hunks. It shares the file lookup
+// cache, annotation sites and cancellation rules of MapDiffSpansContext.
+func VisitDiffSpanSymbols(ctx context.Context, g graph.Reader, repoPrefix string, spans []MatchSpan, visit func(int, string)) (map[string]bool, error) {
+	_, indexed, _, err := mapDiffSpans(ctx, g, repoPrefix, spans, nil, nil, visit)
+	return indexed, err
 }
 
 // mapDiffSpans is MapDiffSpansContext's body. When ctx ends mid-join it also
@@ -1010,6 +1034,7 @@ func mapDiffSpans(
 	matchSpans []MatchSpan,
 	reportHunks []DiffHunk,
 	files []FileChange,
+	visit func(int, string),
 ) (*DiffResult, map[string]bool, []string, error) {
 	result := &DiffResult{Hunks: reportHunks, FileChanges: files, matchSpans: matchSpans}
 
@@ -1092,6 +1117,13 @@ func mapDiffSpans(
 		}
 	}
 
+	addMatch := func(index int, n *graph.Node) {
+		if visit != nil {
+			visit(index, n.ID)
+		} else {
+			addSymbol(n, false)
+		}
+	}
 	for spanIndex, span := range matchSpans {
 		if err := ctx.Err(); err != nil {
 			return stop(spanIndex, 0, err)
@@ -1117,7 +1149,7 @@ func mapDiffSpans(
 				continue
 			}
 			if span.Overlaps(n.StartLine, n.EndLine) {
-				addSymbol(n, false)
+				addMatch(spanIndex, n)
 				continue
 			}
 			// An attribute may precede the declaration range. Walk from the
@@ -1154,7 +1186,7 @@ func mapDiffSpans(
 			}
 			for _, site := range byOwner[n.ID] {
 				if span.Overlaps(site.start, site.end) {
-					addSymbol(n, false)
+					addMatch(spanIndex, n)
 					break
 				}
 			}
@@ -1252,8 +1284,9 @@ func GitDiffArgs(scope, baseRef string, unified int) []string {
 	// --relative scopes output and paths to the directory git runs in (the
 	// indexed root, via -C), so a root that is a subfolder of a larger
 	// repository sees only its own changes, with root-relative paths. At the
-	// repository top level it changes nothing.
-	return append(gitDiffScopeArgs(scope, baseRef), fmt.Sprintf("--unified=%d", unified), "--relative")
+	// repository top level it changes nothing. A colored diff (color.diff) is
+	// no text the parsers read.
+	return append(gitDiffScopeArgs(scope, baseRef), fmt.Sprintf("--unified=%d", unified), "--relative", "--no-color")
 }
 
 // gitDiffScopeArgs is the part of the argv that chooses what is compared,

@@ -20,7 +20,7 @@ func TestWatcherAdmittedEditVisibleToTextSearch(t *testing.T) {
 			dir, idx, w := inertTestWatcher(t, "main.go", "package main\n\nfunc value() int { return 0 }\n")
 			now := time.Unix(1_700_000_000, 0)
 			idx.trigramBudgetOverride = newTestTrigramBudget(time.Hour, 3, &now)
-			require.NotEmpty(t, idx.GrepText("func value", 10))
+			require.NotEmpty(t, idx.GrepText(t.Context(), "func value", 10))
 			require.NotNil(t, idx.trigramSearcher, "the searcher is warm")
 
 			path := filepath.Join(dir, "main.go")
@@ -49,9 +49,9 @@ func TestWatcherAdmittedEditVisibleToTextSearch(t *testing.T) {
 				for _, ticket := range admitted {
 					tickets = append(tickets, ticket)
 				}
-				require.Len(t, idx.GrepText("sideValue", 10), 1, "a newly written untracked member must be searchable before the set drains")
+				require.Len(t, idx.GrepText(t.Context(), "sideValue", 10), 1, "a newly written untracked member must be searchable before the set drains")
 			}
-			matches := idx.GrepText("admittedValue", 10)
+			matches := idx.GrepText(t.Context(), "admittedValue", 10)
 			unlock()
 			for _, ticket := range tickets {
 				select {

@@ -4,11 +4,9 @@ import (
 	"database/sql"
 	"fmt"
 	"hash/fnv"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 type generationLookupIndexDefinition struct {
@@ -20,14 +18,14 @@ type generationLookupIndexDefinition struct {
 }
 
 var generationLookupIndexDefinitions = []generationLookupIndexDefinition{
-	{"nodes_by_name", `CREATE INDEX nodes_by_name ON nodes(name)`, `CREATE INDEX nodes_by_name ON nodes(name, view_gen)`, `CREATE INDEX nodes_by_name ON nodes(name, view_gen, id, repo_prefix, kind, file_path, workspace_id, project_id)`, []string{"name", "view_gen", "id", "repo_prefix", "kind", "file_path", "workspace_id", "project_id"}},
+	{"nodes_by_name", `CREATE INDEX nodes_by_name ON nodes(name)`, `CREATE INDEX nodes_by_name ON nodes(name, view_gen)`, `CREATE INDEX nodes_by_name ON nodes(view_gen, name, id, repo_prefix, kind, file_path, workspace_id, project_id)`, []string{"view_gen", "name", "id", "repo_prefix", "kind", "file_path", "workspace_id", "project_id"}},
 	{"nodes_by_file", `CREATE INDEX nodes_by_file ON nodes(file_path)`, `CREATE INDEX nodes_by_file ON nodes(file_path, view_gen)`, `CREATE INDEX nodes_by_file ON nodes(file_path, view_gen)`, []string{"file_path", "view_gen"}},
 	{"nodes_by_repo", `CREATE INDEX nodes_by_repo ON nodes(repo_prefix) WHERE repo_prefix <> ''`, `CREATE INDEX nodes_by_repo ON nodes(repo_prefix, view_gen)`, `CREATE INDEX nodes_by_repo ON nodes(repo_prefix, view_gen)`, []string{"repo_prefix", "view_gen"}},
-	{"nodes_by_repo_language_name", `CREATE INDEX nodes_by_repo_language_name ON nodes(repo_prefix, language, name) WHERE name <> ''`, `CREATE INDEX nodes_by_repo_language_name ON nodes(repo_prefix, language, name, view_gen) WHERE name <> ''`, `CREATE INDEX nodes_by_repo_language_name ON nodes(repo_prefix, language, name, view_gen) WHERE name <> ''`, []string{"repo_prefix", "language", "name", "view_gen"}},
-	{"edges_by_from", `CREATE INDEX edges_by_from ON edges(from_id, kind)`, `CREATE INDEX edges_by_from ON edges(from_id, view_gen, kind)`, `CREATE INDEX edges_by_from ON edges(view_gen, from_id, kind)`, []string{"view_gen", "from_id", "kind"}},
-	{"edges_by_to", `CREATE INDEX edges_by_to ON edges(to_id, kind)`, `CREATE INDEX edges_by_to ON edges(to_id, view_gen, kind)`, `CREATE INDEX edges_by_to ON edges(view_gen, to_id, kind)`, []string{"view_gen", "to_id", "kind"}},
+	{"nodes_by_repo_language_name", `CREATE INDEX nodes_by_repo_language_name ON nodes(repo_prefix, language, name) WHERE name <> ''`, `CREATE INDEX nodes_by_repo_language_name ON nodes(repo_prefix, language, name, view_gen) WHERE name <> ''`, `CREATE INDEX nodes_by_repo_language_name ON nodes(repo_prefix, language, view_gen, name) WHERE name <> ''`, []string{"repo_prefix", "language", "view_gen", "name"}},
+	{"edges_by_from", `CREATE INDEX edges_by_from ON edges(from_id, kind)`, `CREATE INDEX edges_by_from ON edges(from_id, view_gen, kind)`, `CREATE INDEX edges_by_from ON edges(view_gen, from_key, kind)`, []string{"view_gen", "from_key", "kind"}},
+	{"edges_by_to", `CREATE INDEX edges_by_to ON edges(to_id, kind)`, `CREATE INDEX edges_by_to ON edges(to_id, view_gen, kind)`, `CREATE INDEX edges_by_to ON edges(view_gen, to_key, kind)`, []string{"view_gen", "to_key", "kind"}},
 	{nodesByGenerationIndexName, `CREATE INDEX nodes_by_generation ON nodes(view_gen, id) WHERE view_gen > 0`, `CREATE INDEX nodes_by_generation ON nodes(view_gen, id)`, `CREATE INDEX nodes_by_generation ON nodes(view_gen, id)`, []string{"view_gen", "id"}},
-	{edgesByGenerationIndexName, `CREATE INDEX edges_by_generation ON edges(view_gen, id) WHERE view_gen > 0`, `CREATE INDEX edges_by_generation ON edges(view_gen, id)`, `CREATE INDEX edges_by_generation ON edges(view_gen, id)`, []string{"view_gen", "id"}},
+	{edgesByGenerationIndexName, `CREATE INDEX edges_by_generation ON edges(view_gen, id) WHERE view_gen > 0`, `CREATE INDEX edges_by_generation ON edges(view_gen, id)`, `CREATE INDEX edges_by_generation ON edges(view_gen)`, []string{"view_gen"}},
 }
 
 const generationLookupNameQuery = `SELECT id, meta FROM nodes WHERE name = ? AND view_gen = ? ORDER BY id`
@@ -50,8 +48,8 @@ var generationLookupRepoLanguageNamePlanQuery = `SELECT ` + lookupNodeCols + ` F
 
 // Explain the actual ordered read, including its generation index fence.
 var generationLookupNodeGenerationPlanQuery = baseAllNodesSQL
-var generationLookupIncomingPlanQuery = `SELECT ` + lookupEdgeCols + ` FROM edges WHERE to_id = ? AND view_gen = ? ORDER BY kind, id`
-var generationLookupOutgoingPlanQuery = `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_id = ? AND view_gen = ?`
+var generationLookupIncomingPlanQuery = `SELECT ` + lookupEdgeCols + ` FROM edges WHERE to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND view_gen = ? ORDER BY kind, id`
+var generationLookupOutgoingPlanQuery = `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_key = (SELECT key FROM symbol_ids WHERE text = ?) AND view_gen = ?`
 
 // Keep this plan contract tied to the derived-generation prepared read. The
 // unhinted result query above also covers generation zero; AllEdges routes
@@ -75,6 +73,7 @@ func openGenerationLookupDB(t testing.TB) (*sql.DB, string) {
 	}
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
+	writeTextEdges(t, db)
 	return db, path
 }
 
@@ -90,7 +89,7 @@ func seedGenerationLookupRows(t testing.TB, db *sql.DB, first, generations, perG
 		t.Fatal(err)
 	}
 	defer nodes.Close()
-	edges, err := tx.Prepare(`INSERT INTO edges(from_id, to_id, kind, file_path, line, view_gen, meta) VALUES (?, ?, 'calls', ?, ?, ?, ?)`)
+	edges, err := tx.Prepare(`INSERT INTO edges_text(from_id, to_id, kind, file_path, line, view_gen, meta) VALUES (?, ?, 'calls', ?, ?, ?, ?)`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,6 +128,7 @@ func seedGenerationLookupRows(t testing.TB, db *sql.DB, first, generations, perG
 
 func replaceGenerationLookupIndexes(t testing.TB, db *sql.DB, scoped bool) {
 	t.Helper()
+	useTextEdges(t, db)
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -160,6 +160,7 @@ type generationLookupResult struct {
 
 func readGenerationLookupResult(t testing.TB, db *sql.DB, query string, args ...any) generationLookupResult {
 	t.Helper()
+	query = strings.Replace(query, " FROM edges ", " FROM "+edgeTextSource(t, db)+" ", 1)
 	rows, err := db.Query(query, args...)
 	if err != nil {
 		t.Fatal(err)
@@ -321,7 +322,7 @@ func requireGenerationLookupPlan(t testing.TB, db *sql.DB, query, index string, 
 }
 
 func generationLookupBatchQuery(ids int, projection string) string {
-	return `SELECT ` + projection + ` FROM edges WHERE from_id IN (` + inPlaceholders(ids) + `) AND view_gen = ?`
+	return `SELECT ` + projection + ` FROM edges WHERE from_key IN ` + symbolKeysSQL(ids) + ` AND view_gen = ?`
 }
 
 func generationLookupBatchArgs(generation, count int) []any {
@@ -347,8 +348,8 @@ func requireAllGenerationLookupPlans(t *testing.T, db *sql.DB) {
 		{"repo", generationLookupRepoPlanQuery, "nodes_by_repo", false, []any{"repo", 3}, []string{"repo_prefix=?", "view_gen=?"}},
 		{"repo_language_name", generationLookupRepoLanguageNamePlanQuery, "nodes_by_repo_language_name", false, []any{"repo", "go", "Name03", 3}, []string{"repo_prefix=?", "language=?", "name=?", "view_gen=?"}},
 		{"node_generation", generationLookupNodeGenerationPlanQuery, nodesByGenerationIndexName, false, []any{3}, []string{"view_gen=?"}},
-		{"incoming", generationLookupIncomingPlanQuery, "edges_by_to", false, []any{"repo/target.go::T03", 3}, []string{"to_id=?", "view_gen=?"}},
-		{"outgoing", generationLookupOutgoingPlanQuery, "edges_by_from", false, []any{"repo/source03.go::F00003", 3}, []string{"from_id=?", "view_gen=?"}},
+		{"incoming", generationLookupIncomingPlanQuery, "edges_by_to", false, []any{"repo/target.go::T03", 3}, []string{"to_key=?", "view_gen=?"}},
+		{"outgoing", generationLookupOutgoingPlanQuery, "edges_by_from", false, []any{"repo/source03.go::F00003", 3}, []string{"from_key=?", "view_gen=?"}},
 		{"edge_generation", generationLookupEdgeGenerationPlanQuery, edgesByGenerationIndexName, false, []any{3}, []string{"view_gen=?"}},
 		{"repo_projection_gen0", generationLookupRepoProjectionQuery, "nodes_by_repo", true, []any{`["","repo"]`, "directory", "file", 0}, []string{"repo_prefix=?", "view_gen=?"}},
 		{"repo_projection_gen3", generationLookupRepoProjectionQuery, "nodes_by_repo", true, []any{`["","repo"]`, "directory", "file", 3}, []string{"repo_prefix=?", "view_gen=?"}},
@@ -359,7 +360,7 @@ func requireAllGenerationLookupPlans(t *testing.T, db *sql.DB) {
 		})
 	}
 	batchArgs := generationLookupBatchArgs(3, 128)
-	requireGenerationLookupPlan(t, db, generationLookupBatchQuery(128, lookupEdgeCols), "edges_by_from", false, batchArgs, "from_id=?", "view_gen=?")
+	requireGenerationLookupPlan(t, db, generationLookupBatchQuery(128, lookupEdgeCols), "edges_by_from", false, batchArgs, "from_key=?", "view_gen=?")
 }
 
 func generationLookupIndexDDL(t testing.TB, db *sql.DB, name string) string {
@@ -486,7 +487,7 @@ func TestGenerationLookupIndexesMigrateWithoutPayloadChanges(t *testing.T) {
 
 func corruptGenerationLookupRegistryDDL(t *testing.T, name string) func() {
 	t.Helper()
-	for _, registry := range [][]bulkDroppableIndex{bulkDroppableIndexes, bulkAlwaysLiveIndexes} {
+	for _, registry := range [][]bulkDroppableIndex{textEdgeIndexes, bulkDroppableIndexes, bulkAlwaysLiveIndexes} {
 		for i := range registry {
 			if registry[i].name != name {
 				continue
@@ -568,84 +569,9 @@ func TestGenerationLookupIndexesRecoverFromTinyStaleStatistics(t *testing.T) {
 	if _, err := db.Exec(`ANALYZE`); err != nil {
 		t.Fatal(err)
 	}
-	requireGenerationLookupPlan(t, db, query, "edges_by_from", false, args, "from_id=?", "view_gen=?")
+	requireGenerationLookupPlan(t, db, query, "edges_by_from", false, args, "from_key=?", "view_gen=?")
 	after := readGenerationLookupResult(t, db, query, args...)
 	if after != before {
 		t.Fatalf("statistics refresh changed results: before=%+v after=%+v", before, after)
-	}
-}
-
-func generationLookupDBBytes(path string) int64 {
-	var total int64
-	for _, candidate := range []string{path, path + "-wal", path + "-shm"} {
-		if info, err := os.Stat(candidate); err == nil {
-			total += info.Size()
-		}
-	}
-	return total
-}
-
-// These benchmarks use real private stores and identical rows for both index
-// layouts. They isolate index read/write cost; they do not predict daemon wall
-// time or startup latency.
-func BenchmarkGenerationLookupIndexReads(b *testing.B) {
-	for _, scoped := range []bool{false, true} {
-		label := "legacy"
-		if scoped {
-			label = "generation_scoped"
-		}
-		b.Run(label, func(b *testing.B) {
-			db, path := openGenerationLookupDB(b)
-			replaceGenerationLookupIndexes(b, db, false)
-			seedGenerationLookupRows(b, db, 0, 16, 2048)
-			started := time.Now()
-			replaceGenerationLookupIndexes(b, db, scoped)
-			buildMillis := float64(time.Since(started).Microseconds()) / 1000
-			if _, err := db.Exec(`ANALYZE`); err != nil {
-				b.Fatal(err)
-			}
-			for _, lookup := range generationLookupCases(3) {
-				lookup := lookup
-				b.Run(lookup.name, func(b *testing.B) {
-					want := readGenerationLookupResult(b, db, lookup.query, lookup.args...)
-					if want.count == 0 {
-						b.Fatal("lookup returned no rows")
-					}
-					b.ReportAllocs()
-					b.ResetTimer()
-					for i := 0; i < b.N; i++ {
-						if got := readGenerationLookupResult(b, db, lookup.query, lookup.args...); got != want {
-							b.Fatalf("lookup = %+v, want %+v", got, want)
-						}
-					}
-					b.StopTimer()
-					b.ReportMetric(float64(want.count), "rows/op")
-					b.ReportMetric(buildMillis, "index-build-ms")
-					b.ReportMetric(float64(generationLookupDBBytes(path)), "db-bytes")
-				})
-			}
-		})
-	}
-}
-
-func BenchmarkGenerationLookupIndexWrites(b *testing.B) {
-	for _, scoped := range []bool{false, true} {
-		label := "legacy"
-		if scoped {
-			label = "generation_scoped"
-		}
-		b.Run(label, func(b *testing.B) {
-			db, path := openGenerationLookupDB(b)
-			replaceGenerationLookupIndexes(b, db, scoped)
-			seedGenerationLookupRows(b, db, 0, 4, 1024)
-			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				seedGenerationLookupRows(b, db, i+4, 1, 256)
-			}
-			b.StopTimer()
-			b.ReportMetric(512, "rows/op")
-			b.ReportMetric(float64(generationLookupDBBytes(path)), "db-bytes")
-		})
 	}
 }

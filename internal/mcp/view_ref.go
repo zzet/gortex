@@ -201,7 +201,7 @@ func (s *Server) refViewGraphID(ctx context.Context, selector graphview.Selector
 			"this session reaches no repository a ref can be resolved against")
 	default:
 		return "", graphview.NewViewError(graphview.CodeInvalidViewSelector, fmt.Sprintf(
-			"this session reaches %d repositories (%v); name one with graph_id",
+			`this session reaches %d repositories (%v); name one with graph_id, listed by workspace(operation:"checkouts", arguments:{family:"<repo>"})`,
 			len(reachable), reachable))
 	}
 }

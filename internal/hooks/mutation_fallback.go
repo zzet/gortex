@@ -235,8 +235,10 @@ func mutationMCPOutcome(response any) (text string, failed, known bool) {
 }
 
 func staleMutationRefusalText(text string) bool {
-	// Both checked entry points preserve these exact admission prefixes.
+	// The checked entry points preserve these exact admission prefixes; the
+	// byte one is what daemons before v0.64.15 say for the physical one.
 	admission := strings.HasPrefix(text, "view_read_only: checkout mutation was not admitted; no files were changed:") ||
+		strings.HasPrefix(text, "view_read_only: physical mutation admission refused; no files were changed:") ||
 		strings.HasPrefix(text, "view_read_only: byte mutation admission refused; no files were changed:")
 	return admission && strings.Contains(text, "indexer: checkout mutation view is stale") &&
 		!strings.Contains(text, "indexer: checkout mutation lane is busy") &&

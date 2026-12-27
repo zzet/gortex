@@ -91,7 +91,7 @@ func goBareNameKindsFixture(t *testing.T, g graph.Store) {
 		{ID: "app/d/a.go::Run", Kind: graph.KindFunction, Name: "Run", FilePath: "app/d/a.go", RepoPrefix: "app", Language: "go"},
 		{ID: "app/e/b.go", Kind: graph.KindFile, Name: "b.go", FilePath: "app/e/b.go", RepoPrefix: "app", Language: "go"},
 		// The bound declarations.
-		{ID: "app/e/b.go::helper", Kind: graph.KindFunction, Name: "helper", FilePath: "app/e/b.go", RepoPrefix: "app", Language: "go"},
+		{ID: "app/d/c.go::helper", Kind: graph.KindFunction, Name: "helper", FilePath: "app/d/c.go", RepoPrefix: "app", Language: "go"},
 		{ID: "app/d/c.go::T.Do", Kind: graph.KindMethod, Name: "Do", FilePath: "app/d/c.go", RepoPrefix: "app", Language: "go", Meta: map[string]any{"receiver": "T"}},
 		{ID: "app/e/b.go::Widget", Kind: graph.KindType, Name: "Widget", FilePath: "app/e/b.go", RepoPrefix: "app", Language: "go"},
 		{ID: "app/e/b.go::Reader", Kind: graph.KindInterface, Name: "Reader", FilePath: "app/e/b.go", RepoPrefix: "app", Language: "go"},
@@ -183,8 +183,7 @@ func TestGoBareNameLookupSkipsIgnoredKindsWithSameEdges(t *testing.T) {
 	}
 	// Each kind a Go bare-name tier accepts is bound through the read.
 	for _, row := range []string{
-		"app/d/a.go::Run -arg_of-> app/e/b.go::helper ",     // function
-		"app/d/a.go::Run -calls-> app/d/c.go::T.Do ",        // method
+		"app/d/a.go::Run -arg_of-> app/d/c.go::helper ",     // function
 		"app/d/a.go::Run -typed_as-> app/e/b.go::Widget ",   // type
 		"app/d/a.go::Run -implements-> app/e/b.go::Reader ", // interface
 	} {
@@ -203,6 +202,10 @@ func TestGoBareNameLookupSkipsIgnoredKindsWithSameEdges(t *testing.T) {
 	// read with them returned each.
 	for _, kind := range countedIgnoredKinds {
 		require.Positive(t, unfiltered.ignoredRows[kind], "the unfiltered read returned no %s rows", kind)
+	}
+	// A bare name means none of the methods it reads.
+	for _, kind := range []graph.EdgeKind{graph.EdgeCalls, graph.EdgeArgOf, graph.EdgeReferences, graph.EdgeInstantiates} {
+		require.True(t, has("app/d/a.go::Run -"+string(kind)+"-> unresolved::Do "), "a bare name took a method as %s", kind)
 	}
 	require.Zero(t, unfiltered.bareScopes)
 	require.Positive(t, filtered.bareScopes)

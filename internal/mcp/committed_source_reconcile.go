@@ -177,15 +177,8 @@ func (s *Server) admitUntrackedSourcePath(ctx context.Context, absPath string) s
 }
 
 func (s *Server) requestOwningCheckoutRefresh(ctx context.Context, absPath string) {
-	if s.lifecycle == nil {
-		return
-	}
-	checkout, found, err := s.registeredCheckoutForPath(ctx, absPath)
-	if err != nil || !found || checkout.State != store_sqlite.CheckoutStateReady || checkout.RootPath == "" {
-		return
-	}
-	if owner, _ := s.multiIndexer.IndexerForFile(absPath); owner != nil && pathkey.EqualPaths(owner.RootPath(), checkout.RootPath) {
-		// The path's own tracked root is not another checkout to route to.
+	checkout, found := s.owningCheckout(ctx, absPath)
+	if !found {
 		return
 	}
 	bg, finish, alive := s.admitBackground()
@@ -196,4 +189,31 @@ func (s *Server) requestOwningCheckoutRefresh(ctx context.Context, absPath strin
 		defer finish()
 		_, _ = s.lifecycle.RequestCheckoutRefresh(bg, checkout.CheckoutID, checkout.RootPath)
 	}()
+}
+
+// owningCheckout is the ready registered checkout, other than the path's own
+// tracked root, whose view reads absPath.
+func (s *Server) owningCheckout(ctx context.Context, absPath string) (store_sqlite.Checkout, bool) {
+	if s.lifecycle == nil {
+		return store_sqlite.Checkout{}, false
+	}
+	checkout, found, err := s.registeredCheckoutForPath(ctx, absPath)
+	if err != nil || !found || checkout.State != store_sqlite.CheckoutStateReady || checkout.RootPath == "" {
+		return store_sqlite.Checkout{}, false
+	}
+	if owner, _ := s.multiIndexer.IndexerForFile(absPath); owner != nil && pathkey.EqualPaths(owner.RootPath(), checkout.RootPath) {
+		// The path's own tracked root is not another checkout to route to.
+		return store_sqlite.Checkout{}, false
+	}
+	return checkout, true
+}
+
+// admitOwningCheckoutRefresh returns the publication receipt of a refresh of
+// checkout. The caller's ACK deadline does not bound a dormant checkout's start.
+func (s *Server) admitOwningCheckoutRefresh(ctx context.Context, checkout store_sqlite.Checkout) mutationReindexOutcome {
+	ticket, err := s.lifecycle.RequestCommittedCheckoutRefresh(context.WithoutCancel(ctx), checkout.CheckoutID, checkout.RootPath)
+	if err != nil {
+		return mutationReindexOutcome{Err: err}
+	}
+	return s.trackSessionCheckoutRefreshTicket(ticket, SessionIDFromContext(ctx)).outcome(true)
 }

@@ -500,6 +500,13 @@ func (e *projectionEntry) onDisk() bool {
 	return err == nil && blake3.Sum256(raw) == e.rawHash
 }
 
+// outdated reports whether e still owns its path although the file on disk is
+// no longer the one e was built from. A failed stat proves nothing.
+func (e *projectionEntry) outdated() bool {
+	stamp, err := statDiskStamp(e.absPath)
+	return err == nil && !e.disk.matches(stamp) && pendingFileProjections.snap.Load().entries[e.key] == e
+}
+
 // markSuspect makes the next lookup of path re-read the file before serving
 // its entry. The watcher calls it for every event, before debouncing.
 func (p *pendingProjections) markSuspect(path string) {

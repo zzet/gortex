@@ -411,18 +411,23 @@ func TestImportPreparationWaitDoesNotHoldTheBuildLane(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer first()
-	release, err := gate.Acquire(t.Context(), ViewBuildBackground)
+	ctx, cancel := context.WithCancel(gate.withAttempt(t.Context(), "poll", "import", nil))
+	defer cancel()
+	release, err := gate.Acquire(ctx, ViewBuildBackground)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	// The lane is kept for its finished layer. That ends here as well: whoever
+	// has the slot may need the lane before it can give the slot back.
+	gate.keepLaneFor(attemptFrom(ctx))
 	detached := make(chan struct{})
 	lane := &importBuildLane{gate: gate, detach: func() bool { release(); close(detached); return true }}
 	done := make(chan error, 1)
 	go func() { _, err := lane.begin(ctx); done <- err }()
 	<-detached
-	foreground, err := gate.Acquire(t.Context(), ViewBuildInteractive)
+	admission, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	foreground, err := gate.Acquire(admission, ViewBuildInteractive)
 	if err != nil {
 		t.Fatal(err)
 	}

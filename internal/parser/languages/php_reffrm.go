@@ -340,7 +340,9 @@ func phpAttributeRefName(n *sitter.Node, src []byte) string {
 // callers at all — instantiating a class is the only way to call __construct,
 // and the instantiates edge points at the class, not at the method that runs.
 // The receiver type is stamped so the resolver binds it to Foo's own
-// __construct, or to the nearest ancestor's when Foo inherits one.
+// __construct, or to the nearest ancestor's when Foo inherits one. The written
+// name travels along, so the namespace pass can tell Foo from a class of the
+// same name in another namespace.
 func emitPHPConstructorCall(
 	typeName string, line int, owner, filePath string,
 	result *parser.ExtractionResult, seen map[string]bool,
@@ -355,9 +357,11 @@ func emitPHPConstructorCall(
 		return
 	}
 	seen[key] = true
-	result.Edges = append(result.Edges, &graph.Edge{
+	edge := &graph.Edge{
 		From: owner, To: "unresolved::*.__construct",
 		Kind: graph.EdgeCalls, FilePath: filePath, Line: line,
 		Meta: map[string]any{"receiver_type": canon, "via": "constructor"},
-	})
+	}
+	phpStampRawTypeRef(edge, typeName, canon)
+	result.Edges = append(result.Edges, edge)
 }

@@ -282,7 +282,7 @@ func TestPluginHasNoPackageDependencies(t *testing.T) {
 
 // TestOwnedPluginRefreshKeepsPosture: a bridge an older release rendered
 // (the v0.64.5 OpenCode 1.x template and the v0.64.11 template before
-// windowsHide) is recognised as Gortex's and re-rendered with the running
+// windowsHide, plus the last pre-receipt bridge) is re-rendered with the running
 // binary and current template, keeping the installed posture instead of
 // the install default.
 func TestOwnedPluginRefreshKeepsPosture(t *testing.T) {
@@ -292,6 +292,7 @@ func TestOwnedPluginRefreshKeepsPosture(t *testing.T) {
 	}{
 		{name: "v0.64.5", fixture: "gortex-v0.64.5.js"},
 		{name: "v0.64.11", fixture: "gortex-v0.64.11.js"},
+		{name: "v0.64.14", fixture: "gortex-v0.64.14.js"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			legacy, err := os.ReadFile(filepath.Join("testdata", tc.fixture))
