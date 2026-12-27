@@ -938,15 +938,13 @@ func (idx *rustScopeIndex) ownerPath(caller *graph.Node, owner string) (string, 
 			return owner, false, true
 		}
 	}
-	if !qualified {
-		if path, aliased, ok := aliases.resolve(caller, owner); aliased || !ok {
-			return path, aliased, ok
-		}
-	}
-	// The import edge may already point at a concrete file or an external
-	// placeholder. Its source spelling survives either rewrite.
+	// Keep the module named by an explicit import. Two modules can
+	// both re-export inner::Config relative to different parents.
 	if use, found := aliases.rootUses[rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath, name: head}]; found {
 		return joinRustUsePath(use.source, tail), true, !use.ambiguous
+	}
+	if !qualified {
+		return aliases.resolve(caller, owner)
 	}
 	return owner, false, true
 }

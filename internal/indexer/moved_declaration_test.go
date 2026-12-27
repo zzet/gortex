@@ -78,7 +78,34 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 	const useBox = "class User {\n    void One(Box b) {\n        b.Go(1);\n    }\n}\nclass Mine {\n    public int Go(int x) { return 9; }\n}\n"
 	const inside = "mod tests {\n    use super::*;\n    fn works(c: &Config) {\n        Config::load(c);\n    }\n}\n"
 	const testTurn = "mod tests {\n    fn turn() {}\n}\n"
+	links := func(store graph.Store) string {
+		var out []string
+		for e := range store.EdgesByKind(graph.EdgeCalls) {
+			if strings.HasPrefix(filepath.Base(e.FilePath), "user.") {
+				to := strings.TrimPrefix(e.To, "app/")
+				if graph.IsUnresolvedTarget(e.To) {
+					to = "open"
+				}
+				out = append(out, fmt.Sprintf("%d %s", e.Line, to))
+			}
+		}
+		slices.Sort(out)
+		return strings.Join(out, ", ")
+	}
 	two := files{"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\n", "src/a.rs": conf, "src/b.rs": twin, "src/user.rs": use("crate::a")}
+	moveBoth := files{"src/a.rs": inner, "src/b.rs": inner, "src/a/inner.rs": conf, "src/b/inner.rs": twin}
+	t.Run("fresh index of both re-exports", func(t *testing.T) {
+		// The two inner::Config paths are relative to different modules.
+		// The explicit import from a selects its constructor and Self result.
+		tree := make(files)
+		for _, set := range []files{two, moveBoth} {
+			for name, body := range set {
+				tree["app/"+name] = body
+			}
+		}
+		w := newStartWorkspace(t, tree, languages.NewRustExtractor())
+		require.Equal(t, configCalls("src/a/inner.rs"), links(w.store))
+	})
 	for _, tc := range []struct {
 		name  string
 		files files
@@ -175,7 +202,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 			[]files{{"src/a.rs": deleted, "src/b.rs": deleted, "src/a/mod.rs": conf, "src/b/mod.rs": twin}, {"src/a.rs": conf, "src/b.rs": twin, "src/a/mod.rs": deleted, "src/b/mod.rs": deleted}},
 			[]string{configCalls("src/a/mod.rs"), staysInA}},
 		{"two of one name behind re-exports in one save", two,
-			[]files{{"src/a.rs": inner, "src/b.rs": inner, "src/a/inner.rs": conf, "src/b/inner.rs": twin}},
+			[]files{moveBoth},
 			[]string{configCalls("src/a/inner.rs")}},
 		{"two of one name to mod.rs, first the old files", two,
 			[]files{{"src/b.rs": "", "src/a.rs": ""}, {"src/a/mod.rs": conf, "src/b/mod.rs": twin}},
@@ -265,21 +292,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 				tree[fmt.Sprintf("app/src/pad%d.rs", i)] = fmt.Sprintf("pub fn pad%d() {}\n", i)
 			}
 			w := newStartWorkspace(t, tree, languages.NewRustExtractor(), languages.NewPythonExtractor(), languages.NewGoExtractor(), languages.NewTOMLExtractor(), languages.NewCSharpExtractor())
-			links := func() string {
-				var out []string
-				for e := range w.store.EdgesByKind(graph.EdgeCalls) {
-					if strings.HasPrefix(filepath.Base(e.FilePath), "user.") {
-						to := strings.TrimPrefix(e.To, "app/")
-						if graph.IsUnresolvedTarget(e.To) {
-							to = "open"
-						}
-						out = append(out, fmt.Sprintf("%d %s", e.Line, to))
-					}
-				}
-				slices.Sort(out)
-				return strings.Join(out, ", ")
-			}
-			last := links()
+			last := links(w.store)
 			for i, step := range tc.steps {
 				var paths []string
 				for _, name := range slices.Sorted(maps.Keys(step)) {
@@ -306,7 +319,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 				if tc.want[i] != "" {
 					last = tc.want[i]
 				}
-				require.Equal(t, last, links(), "after save %d", i+1)
+				require.Equal(t, last, links(w.store), "after save %d", i+1)
 			}
 		})
 	}
