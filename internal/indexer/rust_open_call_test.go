@@ -67,13 +67,33 @@ func TestRustExampleManifestOnlySave(t *testing.T) {
 	files := map[string]string{
 		"app/Cargo.toml":              pkg,
 		"app/tools/demo.rs":           "pub struct Tool;\nimpl Tool { pub fn run() {} }\nfn main() { Tool::run(); }\n",
-		"app/src/lib.rs":              "pub fn caller() { Tool::run(); }\n",
+		"app/src/lib.rs":              "pub fn shared() {}\npub fn caller() { Tool::run(); }\n",
+		"app/tests/it.rs":             "#[test]\nfn t() { app::shared(); }\n",
+		"app/tests/tool.rs":           "#[test]\nfn tool() { app::shared(); Tool::run(); }\n",
 		"app/examples/tour/main.rs":   "fn main() { Worker::check(); }\n",
 		"app/examples/tour/worker.rs": "pub struct Worker;\nimpl Worker { pub fn check() {} }\n",
 		"app/src/unrelated.rs":        "pub fn unrelated() {}\n",
 	}
 	w := newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
 	manifest := filepath.Join(w.repos[0].Path, "Cargo.toml")
+	// The manifest can make the indexer read the library and tool.rs
+	// again. The test in it.rs is an unchanged caller of that library.
+	checkTests := func(g graph.Store, body string) {
+		t.Helper()
+		want := []string{
+			"app/tests/it.rs::t -> app/src/lib.rs::shared",
+			"app/tests/tool.rs::tool -> app/src/lib.rs::shared",
+		}
+		if !strings.Contains(body, declared) {
+			want = append(want, "app/tests/tool.rs::tool -> app/tools/demo.rs::Tool.run")
+		}
+		var got []string
+		for edge := range g.EdgesByKind(graph.EdgeTests) {
+			got = append(got, edge.From+" -> "+edge.To)
+		}
+		require.ElementsMatch(t, want, got, body)
+	}
+	checkTests(w.store, pkg)
 	// Adding a target must revoke an old link. Removing it must reopen
 	// the pending name as well, even though no Rust source was saved.
 	for _, body := range []string{pkg + declared, pkg, pkg + manual, pkg, pkg + manual + declared, pkg} {
@@ -83,6 +103,8 @@ func TestRustExampleManifestOnlySave(t *testing.T) {
 		require.NoError(t, err)
 		fresh := newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
 		require.Equal(t, rustCallRows(t, fresh.store), rustCallRows(t, w.store), body)
+		checkTests(fresh.store, body)
+		checkTests(w.store, body)
 		require.Contains(t, linksOfFile(w.store, "tools/demo.rs"), "3 calls app/tools/demo.rs::Tool.run")
 	}
 }

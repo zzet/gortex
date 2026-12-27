@@ -3251,21 +3251,6 @@ func (mi *MultiIndexer) runGlobalGraphPassesOn(
 		zap.Int("added", overAdded),
 		zap.Bool("scoped", scope != nil),
 		zap.Duration("elapsed", time.Since(overStart)))
-	passStart("test_edges")
-	testStart := time.Now()
-	marked, emitted := markTestSymbolsAndEmitEdgesScoped(g, scanPrefixes)
-	mi.logger.Info("global pass: test edges",
-		zap.Int("test_symbols", marked),
-		zap.Int("edges", emitted),
-		zap.Duration("elapsed", time.Since(testStart)))
-	// This projection covers every test caller in scanPrefixes (nil =
-	// whole graph), so the retarget frontiers the per-repo ResolveAll
-	// calls parked for those repos are already served - discard them, or
-	// the first later incremental save drains the entire test corpus into
-	// a scoped re-projection under ResolveMutex.
-	if scanPrefixes == nil {
-		mi.discardRetargetedTestCallFiles(nil)
-	}
 	passStart("entrypoint_hierarchy")
 	ctrlStart := time.Now()
 	// Seeds from already-stamped entry points, so cost is O(seed
@@ -3393,6 +3378,23 @@ func (mi *MultiIndexer) runGlobalGraphPassesOn(
 		zap.Int64("claim_ms", fwRep.ClaimMillis),
 		zap.Int64("demote_ms", fwRep.DemoteMillis),
 		zap.Duration("elapsed", time.Since(fwStart)))
+	// As on a single-repository index, project test calls after the
+	// framework passes bind them and before external placeholders.
+	passStart("test_edges")
+	testStart := time.Now()
+	marked, emitted := markTestSymbolsAndEmitEdgesScoped(g, scanPrefixes)
+	mi.logger.Info("global pass: test edges",
+		zap.Int("test_symbols", marked),
+		zap.Int("edges", emitted),
+		zap.Duration("elapsed", time.Since(testStart)))
+	// This projection covers every test caller in scanPrefixes (nil =
+	// whole graph), so the retarget frontiers the per-repo ResolveAll
+	// calls parked for those repos are already served - discard them, or
+	// the first later incremental save drains the entire test corpus into
+	// a scoped re-projection under ResolveMutex.
+	if scanPrefixes == nil {
+		mi.discardRetargetedTestCallFiles(nil)
+	}
 	// External-call placeholder synthesis (opt-in). Runs after the
 	// stub passes so only genuinely un-indexed external targets are
 	// left to materialise into call-chain terminals.
