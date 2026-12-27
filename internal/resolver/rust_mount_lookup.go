@@ -281,7 +281,7 @@ func (idx *rustMountIndex) typeMethod(owner *graph.Node, step string, ownerModul
 			}
 			receiver, _ := n.Meta["receiver"].(string)
 			if n.Meta["trait_decl"] == "true" {
-				if n.Meta["rust_default_method"] == true {
+				if n.Meta["rust_trait_has_default"] == true {
 					defaults = append(defaults, n)
 				}
 				continue

@@ -1597,6 +1597,7 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 		}
 		// A stage that was tried as a metadata refresh has the old metadata.
 		resolver.ClearCSharpMergeMarks(stage.result.Nodes)
+		carryRustTestMountFiles(stage.graphPath, stage.priorNodes, stage.result.Nodes)
 		nodes = append(nodes, stage.result.Nodes...)
 		edges = append(edges, stage.result.Edges...)
 		priorPending = append(priorPending, stage.priorPending...)

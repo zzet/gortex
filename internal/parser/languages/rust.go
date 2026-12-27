@@ -1909,9 +1909,7 @@ func (e *RustExtractor) emitTraitMethodNode(traitName, name string, def *parser.
 		// surface and invites the dead-code pass to over-reach.
 		"visibility": rustEnclosingTraitVisibility(def.Node, src),
 	}
-	if def.Node.ChildByFieldName("body") != nil {
-		meta["rust_default_method"] = true
-	}
+	meta["rust_trait_has_default"] = def.Node.ChildByFieldName("body") != nil
 	applyRustFnQualifiers(meta, def.Node, src)
 	applyRustScopeMod(meta, def.Node, src)
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {

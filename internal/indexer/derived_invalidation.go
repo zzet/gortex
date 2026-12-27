@@ -69,6 +69,9 @@ type DerivedInvalidationPlan struct {
 	// callerFiles are the files that joined Files only because references in
 	// them are bound again. They were not re-parsed and kept their own rows.
 	callerFiles []string
+	// A previous or current path mount needs reconciliation even if a
+	// structural save didn't change a derived fingerprint.
+	rustMount bool
 	// A deleted SQL overload has no node in the fresh file frontier.
 	sqlPriorNames []string
 }
@@ -430,10 +433,16 @@ func derivedPlanForDelta(prior, fresh derivedFingerprints, semanticChanged bool,
 	}
 	for side, nodes := range [][]*graph.Node{priorNodes, freshNodes} {
 		for _, node := range nodes {
-			if side == 0 && node != nil && node.Language == "sql" && node.Kind == graph.KindFunction && plan.Flags.Has(DerivedInvalidatesDeclarations) {
+			if node == nil {
+				continue
+			}
+			if side == 0 && node.Language == "sql" && node.Kind == graph.KindFunction && plan.Flags.Has(DerivedInvalidatesDeclarations) {
 				plan.sqlPriorNames = append(plan.sqlPriorNames, node.Name)
 			}
-			if node != nil && isTypeFrontierNodeKind(node.Kind) {
+			if node.Meta["rust_module_path"] != nil || node.Kind == graph.KindFile && node.Meta["rust_test_mount_files"] != nil {
+				plan.rustMount = true
+			}
+			if isTypeFrontierNodeKind(node.Kind) {
 				plan.TypeIDs = append(plan.TypeIDs, node.ID)
 				if owner := resolver.PartialParentOwner(node); owner != "" && owner != node.ID {
 					plan.TypeIDs = append(plan.TypeIDs, owner)
