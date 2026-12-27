@@ -454,3 +454,18 @@ func TestSolidityExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		t.Fatalf("an index without a Solidity version must restage Solidity only: got %v", got)
 	}
 }
+
+func TestClojureExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"src/core.clj", "src/core.cljs", "src/core.cljc", "deps.edn"} {
+		if got := ExtractorLangForFile(path); got != "clojure" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|clojure@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "clojure"))
+	if !reflect.DeepEqual(got, []string{"clojure"}) {
+		t.Fatalf("an index without a Clojure version must restage Clojure only: got %v", got)
+	}
+}
