@@ -768,10 +768,18 @@ func (s *Server) prepareReviewChangeset(ctx context.Context, req mcp.CallToolReq
 	if err != nil {
 		return nil, err
 	}
+	var prep *preparedChangeset
+	diffRoot := opts.repoRoot
 	if opts.diffProvided {
-		return s.preparePastedDiffChangeset(ctx, opts, repoAllowed, diskReadAllowed)
+		diffRoot = ""
+		prep, err = s.preparePastedDiffChangeset(ctx, opts, repoAllowed, diskReadAllowed)
+	} else {
+		prep, err = s.prepareOnDiskChangeset(ctx, opts, repoAllowed, diskReadAllowed)
 	}
-	return s.prepareOnDiskChangeset(ctx, opts, repoAllowed, diskReadAllowed)
+	if err == nil && prep.changeView != nil {
+		prep.changeView.PackView = s.packViewFor(ctx, diffRoot, prep.rawDiff, prep.changeView)
+	}
+	return prep, err
 }
 
 func (s *Server) prepareOnDiskChangeset(ctx context.Context, opts reviewChangesetOpts, repoAllowed, diskReadAllowed bool) (*preparedChangeset, error) {

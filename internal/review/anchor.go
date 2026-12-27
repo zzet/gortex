@@ -68,6 +68,21 @@ type ChangeView struct {
 	// LineMaps holds per-file pre-patch -> post-patch edit-block mappings for
 	// Tier 2a unapplied patches.
 	LineMaps map[string]*LineMap
+	// PackView, when set, returns the view a review pack is rendered from: this
+	// one with secret values withheld. The review itself reads the original.
+	PackView func() *ChangeView
+}
+
+// Redacted returns the view with the lines of diffText, the redacted text of
+// the same diff, and with redact applied to every source file it reads.
+func (v *ChangeView) Redacted(diffText string, redact func(path, content string) string) *ChangeView {
+	out := ChangeViewFromDiff("", diffText)
+	out.RepoPrefix, out.LineMaps = v.RepoPrefix, v.LineMaps
+	out.ReadFile = func(path string) ([]byte, bool) {
+		data, ok := v.readFile(path)
+		return []byte(redact(path, string(data))), ok
+	}
+	return out
 }
 
 // EditBlock describes one contiguous replacement, deletion, or pure insertion
