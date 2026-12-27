@@ -24,8 +24,7 @@ import (
 // take a single candidate for proof, so what they read has to be complete:
 //
 //   - methods, functions and parameters: all of the calling repository that have
-//     the name of one of the calls. A renamed re-export looks up the
-//     original function in its declaring file.
+//     names seeded by these calls. Additional lookups use the backing store.
 //   - traits: all of the repository, with what they extend, if one of those
 //     methods is declared in a trait. Otherwise no trait has a method to offer.
 //   - imports: all of the repository's Rust files. They name the foreign crates,
@@ -51,7 +50,13 @@ func openRustPathCall(e *graph.Edge) (path []string, name string) {
 
 // leadsTo checks owner-based method matches. Module calls have already
 // followed the actual declarations and imports, including renamed exports.
-func (rows *rustCallRows) leadsTo(target *graph.Node, idx *rustScopeIndex, caller *graph.Node, path []string, modules []string) bool {
+func (rows *rustCallRows) leadsTo(target *graph.Node, idx *rustScopeIndex, caller *graph.Node, path []string, name string, modules []string) bool {
+	if idx.lastReason == "module_path" {
+		return true // re-exports may have changed the terminal spelling
+	}
+	if target.Name != name {
+		return false
+	}
 	exactly := len(modules) > 0
 	if path[0] == "Self" {
 		path = strings.Split(rustBaseTypeName(nodeReceiverType(caller)), "::")
@@ -205,14 +210,12 @@ func (r *Resolver) linkOpenRustPathCalls(waiting []*graph.Edge, batch []graph.Ed
 			if target == nil {
 				continue
 			}
-			if idx.lastReason != "module_path" {
-				var modules []string
-				if graph.LastLink(e).ID == "" && !r.addedBySave(target) {
-					modules = r.rustNamesFrom(caller)
-				}
-				if path, _ := openRustPathCall(e); !rows.leadsTo(target, idx, caller, path, modules) {
-					continue
-				}
+			var modules []string
+			if graph.LastLink(e).ID == "" && !r.addedBySave(target) {
+				modules = r.rustNamesFrom(caller)
+			}
+			if path, name := openRustPathCall(e); !rows.leadsTo(target, idx, caller, path, name, modules) {
+				continue
 			}
 			move := graph.EdgeReindex{Edge: e, OldTo: e.To}
 			e.To, e.Origin, e.Confidence = to, idx.lastOrigin, idx.lastConfidence
@@ -274,8 +277,8 @@ func rustDeclarations(store graph.Store, repo string, names []string) ([]*graph.
 // to the store behind it, and nothing is written.
 type rustCallRows struct {
 	graph.Store
-	nodes   map[graph.NodeKind][]*graph.Node
-	edges   map[graph.EdgeKind][]*graph.Edge
+	nodes     map[graph.NodeKind][]*graph.Node
+	edges     map[graph.EdgeKind][]*graph.Edge
 	libraries rustLibraryNames
 }
 
