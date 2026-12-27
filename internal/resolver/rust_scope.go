@@ -147,7 +147,7 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 			// The extractor deletes ordinary chain annotations when an
 			// async descriptor is stamped, so this runs before the
 			// generic resolve below with no unproved fallback.
-			targetID = idx.resolveRustAsyncChain(g, e, caller, expr)
+			targetID = idx.resolveRustAsyncChain(e, caller, expr)
 		} else {
 			targetID = idx.resolve(e, caller)
 		}

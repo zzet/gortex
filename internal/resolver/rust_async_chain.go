@@ -285,46 +285,38 @@ func rustAsyncPathModule(anchor *graph.Node, path string) (string, string, bool)
 // explicit use binding must name the candidate's crate and module, a
 // glob import proves nothing outside the caller's file, and with no
 // import the candidate must live in the caller's file or module.
-func (idx *rustScopeIndex) rustAsyncFreeBase(g graph.Reader, caller *graph.Node, name string) *graph.Node {
-	id := idx.uniqueFreeFunc(caller.RepoPrefix, name, "")
-	if id == "" {
-		return nil
-	}
-	cand := g.GetNode(id)
-	if cand == nil || cand.Kind != graph.KindFunction {
-		return nil
-	}
+func (idx *rustScopeIndex) rustAsyncFreeBase(caller *graph.Node, name string) *graph.Node {
+	crate, module := rustFactoryModule(caller)
+	imported := false
 	if idx.typeAliases != nil {
 		if entry, ok := idx.typeAliases.rootUses[rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath, name: name}]; ok {
 			if entry.ambiguous {
 				return nil
 			}
-			crate, module, ok := rustAsyncPathModule(caller, entry.source)
-			if !ok {
+			crate, module, imported = rustAsyncPathModule(caller, entry.source)
+			if !imported {
 				return nil
 			}
-			candCrate, candModule := rustFactoryModule(cand)
-			if candCrate != crate || candModule != module {
-				return nil
-			}
-			return cand
+			name = rustUseBindingName(entry.source)
 		}
-		if idx.rustAsyncGlobOpaque(caller) && cand.FilePath != caller.FilePath {
+	}
+	var match *graph.Node
+	for _, cand := range idx.freeFuncsByName[rustNameKey{repo: caller.RepoPrefix, name: name}] {
+		if !imported && cand.FilePath != caller.FilePath {
+			continue
+		}
+		if c, m := rustFactoryModule(cand); c != crate || m != module {
+			continue
+		}
+		if match != nil && match.ID != cand.ID {
 			return nil
 		}
+		match = cand
 	}
-	if cand.FilePath == caller.FilePath {
-		return cand
-	}
-	candCrate, candModule := rustFactoryModule(cand)
-	callerCrate, callerModule := rustFactoryModule(caller)
-	if candCrate != callerCrate || candModule != callerModule {
-		return nil
-	}
-	return cand
+	return match
 }
 
-func (idx *rustScopeIndex) resolveRustAsyncChain(g graph.Reader, e *graph.Edge, caller *graph.Node, expr string) string {
+func (idx *rustScopeIndex) resolveRustAsyncChain(e *graph.Edge, caller *graph.Node, expr string) string {
 	desc, ok := parseRustAsyncChainDesc(expr)
 	if !ok {
 		return ""
@@ -343,7 +335,7 @@ func (idx *rustScopeIndex) resolveRustAsyncChain(g graph.Reader, e *graph.Edge, 
 			return "" // a glob alone does not establish a cross-file owner
 		}
 	case "free":
-		base = idx.rustAsyncFreeBase(g, caller, desc.baseMethod)
+		base = idx.rustAsyncFreeBase(caller, desc.baseMethod)
 		if base == nil {
 			return ""
 		}
