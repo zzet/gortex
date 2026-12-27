@@ -156,3 +156,46 @@ fun build(cfg: Config): Builder {
 		t.Errorf("expected EdgeReturns %s → unresolved::Builder; got %v", funcID, edgeTargets(returns))
 	}
 }
+
+// TestKotlinTypeUse_FunctionTypes checks that a function type is no type name:
+// a callback parameter, property or return type links to no type, while a
+// generic type with a function type among its arguments still does.
+func TestKotlinTypeUse_FunctionTypes(t *testing.T) {
+	src := `package x
+
+class Button(val onClick: (Int) -> Unit) {
+    var onLongClick: ((Int) -> Unit)? = null
+    val handlers: Registry<String, (Int) -> Unit> = Registry()
+}
+
+fun screen(
+    cb: (Int) -> Unit,
+    items: (List<Item>) -> Unit,
+    build: Builder.() -> Unit,
+    content: @Composable () -> Unit,
+    footer: (@Composable () -> Unit)?,
+    theme: Theme,
+) {
+    val local: (Int) -> String = { "" }
+}
+
+fun listener(): ((Int) -> Unit)? = null
+`
+	_, edges := runKotlinExtract(t, "x/Button.kt", src)
+
+	got := map[string]bool{}
+	for _, kind := range []graph.EdgeKind{graph.EdgeTypedAs, graph.EdgeReturns} {
+		for _, e := range edgesByKind(edges, kind) {
+			got[strings.TrimPrefix(e.To, "unresolved::")] = true
+		}
+	}
+	for _, want := range []string{"Registry", "Theme"} {
+		if !got[want] {
+			t.Errorf("expected a type link to %s; got %v", want, got)
+		}
+		delete(got, want)
+	}
+	if len(got) > 0 {
+		t.Errorf("function types must not become type links; got %v", got)
+	}
+}
