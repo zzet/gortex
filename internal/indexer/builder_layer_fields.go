@@ -20,6 +20,16 @@ func layerFieldLookupBelow(req BuildRequest, plan buildPlan) (func(context.Conte
 	if req.Base == nil || layerBaseIsEmpty(req.Base) {
 		return nil, nil
 	}
+	base := req.Base
+	repo := req.RepoPrefix
+	return func(ctx context.Context, names []string) (map[string][]*graph.Node, error) {
+		return lowerLayerFieldNodes(ctx, base, repo, names)
+	}, supersededPaths(req, plan)
+}
+
+// supersededPaths returns the graph paths the build changed or deleted. The
+// layer below still carries their old rows, but the composed view hides them.
+func supersededPaths(req BuildRequest, plan buildPlan) map[string]struct{} {
 	contextPaths := make(map[string]struct{}, len(plan.context))
 	for _, rel := range plan.context {
 		contextPaths[rel] = struct{}{}
@@ -34,11 +44,19 @@ func layerFieldLookupBelow(req BuildRequest, plan buildPlan) (func(context.Conte
 	for _, rel := range plan.deleted {
 		superseded[builderGraphPath(req.RepoPrefix, rel)] = struct{}{}
 	}
-	base := req.Base
-	repo := req.RepoPrefix
-	return func(ctx context.Context, names []string) (map[string][]*graph.Node, error) {
-		return lowerLayerFieldNodes(ctx, base, repo, names)
-	}, superseded
+	return superseded
+}
+
+// lowerLayerReader returns the reader behind a build's base, so that its own
+// lookups by name are used.
+func lowerLayerReader(base LayerBase) graph.Reader {
+	reader := graph.Reader(base)
+	if unwrapped, ok := reader.(interface{ Unwrap() graph.Reader }); ok {
+		if inner := unwrapped.Unwrap(); inner != nil {
+			reader = inner
+		}
+	}
+	return reader
 }
 
 // layerBaseIsEmpty answers emptiness only where counting is a store counter
@@ -65,14 +83,8 @@ func layerBaseIsEmpty(base LayerBase) bool {
 // selected by the .go path suffix; the resolver applies the full candidate
 // filter (attributed terminals, superseded paths, folder counting).
 func lowerLayerFieldNodes(ctx context.Context, base LayerBase, repo string, names []string) (map[string][]*graph.Node, error) {
-	reader := graph.Reader(base)
-	if unwrapped, ok := reader.(interface{ Unwrap() graph.Reader }); ok {
-		if inner := unwrapped.Unwrap(); inner != nil {
-			reader = inner
-		}
-	}
 	out := make(map[string][]*graph.Node, len(names))
-	err := graph.VisitNodeDeclarationsByNamesInRepoContext(ctx, reader, names, repo, func(node *graph.Node) bool {
+	err := graph.VisitNodeDeclarationsByNamesInRepoContext(ctx, lowerLayerReader(base), names, repo, func(node *graph.Node) bool {
 		if node == nil || node.Kind != graph.KindField || !strings.HasSuffix(node.FilePath, ".go") ||
 			!graph.IsAuditableRepoSourcePath(node.FilePath) {
 			return true

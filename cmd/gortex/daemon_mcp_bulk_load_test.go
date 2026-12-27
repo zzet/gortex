@@ -334,6 +334,7 @@ func addBulkQueryCheckout(t *testing.T, store *store_sqlite.Store, srv *gortexmc
 	t.Helper()
 	worktree := filepath.Join(filepath.Dir(root), "worktree")
 	require.NoError(t, os.MkdirAll(worktree, 0o755))
+	linkCheckoutFolder(t, worktree, filepath.Join(root, ".git", "worktrees", "linked"))
 	source, err := os.ReadFile(filepath.Join(root, "probe.go"))
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(worktree, "probe.go"), source, 0o644))
