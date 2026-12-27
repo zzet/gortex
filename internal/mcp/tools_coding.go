@@ -508,6 +508,7 @@ func (s *Server) handleGetEditingContext(ctx context.Context, req mcp.CallToolRe
 	// cannot produce the file's bytes is not: it is either the typed
 	// source_object_missing answer or an omission saying so.
 	var sourceCompressed string
+	sourceRedacted := false
 	var keptSymbols []string
 	var viewURI string
 	var viewReadFailure string
@@ -562,7 +563,10 @@ func (s *Server) handleGetEditingContext(ctx context.Context, req mcp.CallToolRe
 				keepPred, resolved := resolveKeepPredicate(req.GetString("keep", ""), keepNodes)
 				keptSymbols = resolved
 				decide := fidelityDecideForPath(fidelityRules, fp)
-				if compressed, cerr := elide.CompressWith(fileBytes, language, elide.Options{Keep: keepPred, Decide: decide}); cerr == nil {
+				// The whole file is redacted before its bodies are elided.
+				readable := s.redactForRead(language, fp, string(fileBytes))
+				sourceRedacted = readable != string(fileBytes)
+				if compressed, cerr := elide.CompressWith([]byte(readable), language, elide.Options{Keep: keepPred, Decide: decide}); cerr == nil {
 					sourceCompressed = string(compressed)
 				}
 			}
@@ -596,6 +600,9 @@ func (s *Server) handleGetEditingContext(ctx context.Context, req mcp.CallToolRe
 	if sourceCompressed != "" {
 		omissions = append(omissions, omission("compressed",
 			"source_compressed replaces function and method bodies with elided stubs; signatures kept"))
+		if sourceRedacted {
+			omissions = append(omissions, omission("secrets_withheld", "secret-shaped values in source_compressed were withheld"))
+		}
 	}
 	if viewReadFailure != "" {
 		// Without this the caller cannot tell a file with nothing to compress
@@ -1056,7 +1063,15 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 	resolved := *node
 	resolved.StartLine, resolved.EndLine = ns.startLine, ns.endLine
 	node = &resolved
-	source, startLine, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, contextLines)
+	allowSecrets := req.GetBool("allow_secrets", false)
+	readable := s.withholdPrivateKeys(allowSecrets, ns.content)
+	source, startLine, totalFileChars, _ := extractLinesFromContent(readable, ns.startLine, ns.endLine, contextLines)
+	secretsRedacted := false
+	if readable != ns.content {
+		// Of a key withheld as a whole only blank lines may be left here.
+		raw, _, _, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, contextLines)
+		secretsRedacted = source != raw
+	}
 
 	compressBodies := req.GetBool("compress_bodies", false)
 	bodiesElided := false
@@ -1080,8 +1095,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 
 	// Withhold secret-shaped values when serving a config / data-leaf symbol
 	// (e.g. a populated .env / yaml key) unless the caller opts out.
-	secretsRedacted := false
-	if red, did := s.maybeRedactNodeSource(node, req.GetBool("allow_secrets", false), source); did {
+	if red, did := s.maybeRedactNodeSource(node, allowSecrets, source); did {
 		source = red
 		secretsRedacted = true
 	}
@@ -1223,13 +1237,33 @@ func linesFromDisk(raw []byte, startLine, endLine, contextLines int) (string, in
 // indexed repository roots (readFileWithinRepo): a file swapped for a link out
 // of the repository after indexing is refused, not followed.
 func (s *Server) readLinesForCtx(ctx context.Context, absPath string, startLine, endLine, contextLines int) (string, int, int, error) {
+	return s.readLinesOf(ctx, absPath, startLine, endLine, contextLines, nil)
+}
+
+// readServedLinesForCtx is readLinesForCtx for lines that are served to a caller:
+// private keys are withheld before the lines are taken out of the file.
+func (s *Server) readServedLinesForCtx(ctx context.Context, absPath string, startLine, endLine, contextLines int) (string, int, int, error) {
+	return s.readLinesOf(ctx, absPath, startLine, endLine, contextLines, func(content string) string {
+		return s.withholdPrivateKeys(false, content)
+	})
+}
+
+// readLinesOf reads a file, passes its whole text through redact (nil for none)
+// and takes the lines out of the result.
+func (s *Server) readLinesOf(ctx context.Context, absPath string, startLine, endLine, contextLines int, redact func(string) string) (string, int, int, error) {
 	content, ok := s.overlayContentFor(ctx, absPath)
 	if !ok {
 		raw, err := s.readFileWithinRepo(ctx, absPath)
 		if err != nil {
 			return "", 0, 0, err
 		}
+		if redact != nil {
+			raw = []byte(redact(string(raw)))
+		}
 		return linesFromDisk(raw, startLine, endLine, contextLines)
+	}
+	if redact != nil {
+		content = redact(content)
 	}
 	return extractLinesFromContent(content, startLine, endLine, contextLines)
 }
@@ -1474,7 +1508,7 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 						entry["source_reason"] = "external_write"
 					}
 				} else {
-					source, fromLine, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, contextLines)
+					source, fromLine, totalFileChars, _ := extractLinesFromContent(s.withholdPrivateKeys(allowSecrets, ns.content), ns.startLine, ns.endLine, contextLines)
 					entry["start_line"], entry["end_line"] = ns.startLine, ns.endLine
 					if red, did := s.maybeRedactNodeSource(node, allowSecrets, source); did {
 						source = red

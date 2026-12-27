@@ -3,11 +3,13 @@
 package mcp
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -141,4 +143,48 @@ func TestMaybeRedactConfigLeaf_URLPasswordsEverywhere(t *testing.T) {
 	if got, did := s.maybeRedactConfigLeaf("markdown", "README.md", false, plain); did || got != plain {
 		t.Errorf("ordinary URLs must be untouched: did=%v out=%q", did, got)
 	}
+}
+
+// Tools that serve a few lines of a file must withhold a private key even when
+// its BEGIN or END line is outside those lines, or is cut away by a line budget
+// or by eliding bodies.
+func TestSourceToolsWithholdCutPrivateKeys(t *testing.T) {
+	repo := t.TempDir()
+	key := "-----BEGIN RSA PRIVATE KEY-----\n" + strings.Repeat("inertFixtureKeyLine\n", 12) + "-----END RSA PRIVATE KEY-----"
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "keys.go"), []byte("package keys\n\nfunc before() int {\n\treturn 1\n}\n\nconst fixtureKey = `"+key+"`\n\nfunc after() int {\n\treturn 2\n}\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "conf.yaml"), []byte("db_password: inertFixture-01\nport: 8080\n"), 0o600))
+	srv := newSymlinkTestServer(t, repo)
+	read := func(args map[string]any, handler func(context.Context, mcplib.CallToolRequest) (*mcplib.CallToolResult, error)) string {
+		t.Helper()
+		result := callHandler(t, handler, args)
+		require.False(t, result.IsError, "%v: %s", args, toolText(result))
+		return toolText(result)
+	}
+	for _, id := range []string{"keys.go::before", "keys.go::after", "keys.go::fixtureKey"} {
+		for _, contextLines := range []int{0, 3, 6} {
+			for _, maxLines := range []int{0, 2, 5} {
+				for _, elideBodies := range []bool{false, true} {
+					args := map[string]any{"id": id, "context_lines": contextLines, "max_lines": maxLines, "compress_bodies": elideBodies}
+					require.NotContains(t, read(args, srv.handleGetSymbolSource), "inertFixture", "%v", args)
+				}
+			}
+			args := map[string]any{"ids": id, "include_source": true, "context_lines": contextLines}
+			require.NotContains(t, read(args, srv.handleBatchSymbols), "inertFixture", "%v", args)
+		}
+		read(map[string]any{"action": "goto", "id": id}, srv.handleNav)
+		require.NotContains(t, read(map[string]any{"action": "read"}, srv.handleNav), "inertFixture", "nav read %s", id)
+	}
+	read(map[string]any{"action": "goto", "id": "conf.yaml::db_password"}, srv.handleNav)
+	require.NotContains(t, read(map[string]any{"action": "read"}, srv.handleNav), "inertFixture")
+
+	editing := read(map[string]any{"path": "keys.go", "compress_bodies": true}, srv.handleGetEditingContext)
+	require.Contains(t, editing, "func after() int")
+	require.Contains(t, editing, "secrets_withheld")
+	require.NotContains(t, editing, "inertFixture")
+
+	// Only blank lines of the key are in reach here; the answer says why.
+	require.Contains(t, read(map[string]any{"id": "keys.go::after", "context_lines": 3}, srv.handleGetSymbolSource), "secrets_withheld")
+
+	allowed := read(map[string]any{"id": "keys.go::after", "context_lines": 6, "allow_secrets": true}, srv.handleGetSymbolSource)
+	require.Contains(t, allowed, "inertFixture", "allow_secrets serves the lines as they are")
 }

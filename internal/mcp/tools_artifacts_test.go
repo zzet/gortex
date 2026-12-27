@@ -5,6 +5,9 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -127,4 +130,24 @@ func TestGetArtifact_MissingArgs(t *testing.T) {
 	s := newArtifactsTestServer(t)
 	_, isErr := callArtifactTool(t, s, "get", map[string]any{})
 	require.True(t, isErr)
+}
+
+// The size limit of get_artifact can cut a private key in two.
+func TestGetArtifact_WithholdsPrivateKeyAtTheCut(t *testing.T) {
+	s, dir := setupTestServer(t)
+	key := "-----BEGIN RSA PRIVATE KEY-----\n" + strings.Repeat("inertFixtureKeyLine\n", 40) + "-----END RSA PRIVATE KEY-----\n"
+	body := strings.Repeat("0123456789abcde\n", (maxArtifactContentBytes-400)/16) + key + strings.Repeat("after the key\n", 400)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "notes.txt"), []byte(body), 0o600))
+	s.artifactsMu.Lock()
+	s.artifactList = []artifacts.Artifact{{ID: "artifact::notes.txt", Path: "notes.txt", Name: "notes.txt"}}
+	s.artifactsMu.Unlock()
+	s.artifactsOnce.Do(func() {})
+
+	m, isErr := callArtifactTool(t, s, "get", map[string]any{"id": "artifact::notes.txt"})
+	require.False(t, isErr)
+	content, _ := m["content"].(string)
+	require.Contains(t, content, "0123456789abcde")
+	require.NotContains(t, content, "inertFixture")
+	require.Equal(t, true, m["content_truncated"])
+	require.LessOrEqual(t, len(content), maxArtifactContentBytes)
 }

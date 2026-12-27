@@ -57,6 +57,18 @@ func (s *Server) configLeafWouldRedact(language, relPath, content string) bool {
 	return hits > 0
 }
 
+// withholdPrivateKeys withholds the private keys in a file's whole text, for the
+// callers that take lines out of it: once the BEGIN or END line is cut away, the
+// lines between can't be recognised any more. It keeps the line count. Text
+// without a private key is returned as it is.
+func (s *Server) withholdPrivateKeys(allowSecrets bool, content string) string {
+	if allowSecrets || !s.redactConfigSecretsEnabled("") || !strings.Contains(content, "PRIVATE KEY") || !strings.Contains(content, "-----BEGIN") {
+		return content
+	}
+	red, _ := secretredact.Values(content)
+	return red
+}
+
 func isConfigLeafContent(language, relPath, content string) bool {
 	if review.IsConfigLeafLanguage(language) || review.IsConfigLeafPath(relPath) {
 		return true

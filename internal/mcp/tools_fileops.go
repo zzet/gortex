@@ -2242,16 +2242,16 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	// may hold such a secret, redact the whole file first and make the same cuts
 	// in the result. Redaction keeps the line count, so the window stays the same.
 	// Every other file is redacted after the cuts, without a full-file scan.
-	// Binary detection (isBinary) looks at the served part only, so a text window
-	// after an early NUL byte is redacted too.
+	// Only a file that is binary as a whole is left alone: a NUL byte far down in a
+	// text file must not switch redaction off for the window around it.
 	//
 	// !allowSecrets and redactConfigSecretsEnabled are intentional short-circuits
 	// before scanning or copying rawFull (maybeRedactConfigLeaf enforces both too).
-	if !granted && !isBinary && !allowSecrets && s.redactConfigSecretsEnabled(relPath) {
+	if !granted && (!isBinary || !looksBinary(rawFull)) && !allowSecrets && s.redactConfigSecretsEnabled(relPath) {
 		configLeaf := isConfigLeafContent(language, relPath, "")
 		if (windowed || bodiesElided || salienceTruncated) && secretredact.NeedsWholeFileRedaction(relPath, rawFull, configLeaf) {
 			if int64(len(rawFull)) > readFileWholeFileRedactionLimit() {
-				return mcp.NewToolResultError("cannot safely redact multiline credentials in a partial read of a file this large"), nil
+				return mcp.NewToolResultError("cannot safely redact multiline credentials in a partial read of a file this large; read the whole file instead"), nil
 			}
 			if redFull, did := s.maybeRedactConfigLeaf(language, relPath, allowSecrets, string(rawFull)); did {
 				red := []byte(redFull)
