@@ -472,6 +472,7 @@ func (p *verusProjector) passOperators() {
 					break
 				}
 			}
+		}
 		pos += width
 	}
 }
