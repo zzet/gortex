@@ -156,7 +156,7 @@ func (v *viewStack) initWorktreeGit(t *testing.T) {
 	admin := filepath.Join(v.repoRoot, ".git", "worktrees", "wt")
 	for name, content := range map[string]string{
 		"HEAD":   "ref: refs/heads/wt\n",
-		"gitdir": filepath.Join(v.worktreeRoot, ".git") + "\n",
+		"gitdir": filepath.ToSlash(filepath.Join(v.worktreeRoot, ".git")) + "\n",
 	} {
 		if err := os.WriteFile(filepath.Join(admin, name), []byte(content), 0o644); err != nil {
 			t.Fatalf("write worktree entry: %v", err)

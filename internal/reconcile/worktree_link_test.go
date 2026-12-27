@@ -68,7 +68,8 @@ func (f *linkFamily) folder(name string) string {
 	return dir
 }
 
-// entry writes a worktree entry by hand that records gitdir as its folder.
+// entry writes a worktree entry by hand that records gitdir as its folder, with
+// forward slashes on Windows too, as Git writes it.
 func (f *linkFamily) entry(name, gitdir string) {
 	f.t.Helper()
 	admin := filepath.Join(f.repo, ".git", "worktrees", name)
@@ -77,7 +78,7 @@ func (f *linkFamily) entry(name, gitdir string) {
 	}
 	// Git calls an unlocked entry without a .git file prunable.
 	for file, content := range map[string]string{
-		"gitdir": gitdir + "\n", "commondir": "../..\n", "HEAD": "ref: refs/heads/main\n", "locked": "\n",
+		"gitdir": filepath.ToSlash(gitdir) + "\n", "commondir": "../..\n", "HEAD": "ref: refs/heads/main\n", "locked": "\n",
 	} {
 		if err := os.WriteFile(filepath.Join(admin, file), []byte(content), 0o644); err != nil {
 			f.t.Fatal(err)

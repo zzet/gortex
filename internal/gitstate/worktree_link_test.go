@@ -34,6 +34,16 @@ func symlinkOrSkip(t *testing.T, target, link string) {
 	}
 }
 
+// skipWhereDotDotIsText skips a case that needs a ".." after a symlink to start
+// at the folder the symlink leads to. Windows takes "link/.." out of the path
+// before it follows any link, so there the path leads to where its text says.
+func skipWhereDotDotIsText(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows resolves .. in the text of a path")
+	}
+}
+
 func TestVerifyWorktreeLinkAcceptsGitWorktrees(t *testing.T) {
 	check := func(t *testing.T, root, admin string) {
 		t.Helper()
@@ -52,6 +62,7 @@ func TestVerifyWorktreeLinkAcceptsGitWorktrees(t *testing.T) {
 		check(t, worktree, admin)
 
 		// Relative to the folder itself, not to a symlink that leads to it.
+		skipWhereDotDotIsText(t)
 		alias := filepath.Join(tempRoot(t), "alias")
 		symlinkOrSkip(t, worktree, alias)
 		check(t, alias, admin)
@@ -156,11 +167,13 @@ func TestVerifyWorktreeLinkRefusesOtherFolders(t *testing.T) {
 			return filepath.Join(root, "link") + "/../" + filepath.Base(worktree), admin
 		},
 		"a gitdir line with .. after a symlink": func(t *testing.T, root, _, worktree, admin string) (string, string) {
+			skipWhereDotDotIsText(t)
 			symlinkOrSkip(t, tempRoot(t), filepath.Join(worktree, "link"))
 			writeLinkFile(t, filepath.Join(worktree, ".git"), "gitdir: link/../../repo/.git/worktrees/wt\n")
 			return worktree, admin
 		},
 		"a commondir line with .. after a symlink": func(t *testing.T, _, _, worktree, admin string) (string, string) {
+			skipWhereDotDotIsText(t)
 			symlinkOrSkip(t, tempRoot(t), filepath.Join(admin, "link"))
 			writeLinkFile(t, filepath.Join(admin, "commondir"), "link/../../..\n")
 			return worktree, admin
