@@ -16,9 +16,19 @@ import (
 // in rust_variant_imported.go proves each lead against the import edges
 // and the enum declaration; a lead that proves nothing stays unresolved
 // rather than guessing by name.
-func emitRustVariantImportedUses(root *sitter.Node, fileID, filePath string, src []byte, result *parser.ExtractionResult) {
+func emitRustVariantImportedUses(root *sitter.Node, fileID, filePath string, module rustStdModule, result *parser.ExtractionResult) {
+	src := module.src
 	seen := map[string]bool{}
-	scopes := rustVariantScopes{src: src, blocks: map[rustVariantByteRange]map[string]bool{}}
+	// The shape pass runs first and owns the sites it can prove in
+	// scope, shape marks included. Never duplicate one of its edges:
+	// this pass only adds the leads it cannot see (bare imported
+	// variants, tuple/unit forms, cross-crate and absolute paths).
+	existing := map[string]bool{}
+	for _, e := range result.Edges {
+		if e.Kind == graph.EdgeReferences && strings.HasPrefix(graph.UnresolvedName(e.To), "rust_variant::") {
+			existing[e.From+"\x00"+e.To+"\x00"+strconv.Itoa(e.Line)] = true
+		}
+	}
 	owners := make(map[rustVariantFunction]string)
 	for _, n := range result.Nodes {
 		if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod {
@@ -32,14 +42,18 @@ func emitRustVariantImportedUses(root *sitter.Node, fileID, filePath string, src
 		}
 	}
 	evidence := rustVariantImportEvidence{src: src, scopes: map[rustVariantByteRange]rustVariantScopeInfo{}}
-	emit := func(target string, n *sitter.Node) {
+	emit := func(target, field string, n *sitter.Node) {
 		line := int(n.StartPoint().Row) + 1
 		owner := rustVariantFunctionOwner(n, src, owners, fileID)
 		full := "unresolved::rust_variant::" + target
 		key := owner + "\x00" + full + "\x00" + strconv.Itoa(line)
-		if !seen[key] {
+		if !seen[key] && !existing[key] {
 			seen[key] = true
-			result.Edges = append(result.Edges, &graph.Edge{From: owner, To: full, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred})
+			e := &graph.Edge{From: owner, To: full, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred}
+			result.Edges = append(result.Edges, e)
+			if field == "" {
+				markRustShapeSite(e, n, src)
+			}
 		}
 	}
 	emitQualified := func(path, field string, n *sitter.Node) {
@@ -53,17 +67,17 @@ func emitRustVariantImportedUses(root *sitter.Node, fileID, filePath string, src
 		if trimmed == "Self" || trimmed == "" {
 			return
 		}
-		// A block-local declaration or glob can shadow the qualifier for
-		// this site only; the resolver index is file-wide.
+		// A block-local declaration, import or glob can shadow the
+		// qualifier for this site only.
 		head, _, _ := strings.Cut(trimmed, "::")
-		if scopes.mayShadow(n, head) {
+		if evidence.shadowedQualifier(n, head) {
 			return
 		}
 		target := path
 		if field != "" {
 			target += "." + field
 		}
-		emit(target, n)
+		emit(target, field, n)
 	}
 	emitBare := func(name, field string, n *sitter.Node) {
 		if !isRustCapitalized(name) || strings.Contains(name, "::") {
@@ -76,7 +90,7 @@ func emitRustVariantImportedUses(root *sitter.Node, fileID, filePath string, src
 		if field != "" {
 			target += "." + field
 		}
-		emit(target, n)
+		emit(target, field, n)
 	}
 	emitFields := func(body *sitter.Node, qualified bool, path string, n *sitter.Node) {
 		for child := range body.NamedChildren() {
@@ -275,6 +289,32 @@ func (e *rustVariantImportEvidence) imports(n *sitter.Node, name string) bool {
 			return false
 		}
 		if _, named := info.imports[name]; named {
+			return true
+		}
+		if _, glob := info.imports[""]; glob {
+			return true
+		}
+	}
+	return false
+}
+
+// shadowedQualifier reports whether an enclosing block or inline module
+// declares, imports or glob-imports the qualifier head, shadowing any
+// outer binding for this site. File-root bindings deliberately do not
+// count: a root import of the qualifier is exactly what this pass and
+// the resolver prove.
+func (e *rustVariantImportEvidence) shadowedQualifier(n *sitter.Node, head string) bool {
+	for p := n.Parent(); p != nil && p.Type() != "source_file"; p = p.Parent() {
+		isScope := p.Type() == "block" ||
+			p.Type() == "declaration_list" && p.Parent() != nil && p.Parent().Type() == "mod_item"
+		if !isScope {
+			continue
+		}
+		info := e.scopeInfo(p)
+		if info.decls[head] {
+			return true
+		}
+		if _, imported := info.imports[head]; imported {
 			return true
 		}
 		if _, glob := info.imports[""]; glob {

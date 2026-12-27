@@ -26,16 +26,7 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 	}
 	var batch []graph.EdgeReindex
 	var aliases *rustTypeAliasIndex
-	var imported *rustVariantImported
-	built := false
-	bind := func(e *graph.Edge, target *graph.Node) {
-		oldTo := e.To
-		e.To = target.ID
-		e.Origin = graph.OriginASTResolved
-		e.Confidence = 0.9
-		e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
-		batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
-	}
+	aliasesBuilt := false
 	for e := range stream {
 		if e == nil {
 			continue
@@ -55,23 +46,13 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 		if caller == nil || caller.Language != "rust" {
 			continue
 		}
-		if !built {
-			built = true
+		if !aliasesBuilt {
 			// These references need the original import spelling even when
 			// the generic import resolver has already rewritten the edge.
 			// Keep the evidence local to this pass: it does not change how
 			// existing Rust call edges choose their receivers.
 			aliases = newRustTypeAliasIndexWithPath(g, rustVariantImportEvidence)
-			imported = newRustVariantImported(g, aliases)
-		}
-		i := strings.LastIndex(path, "::")
-		if i < 0 {
-			// A bare imported variant: the spelling alone names no
-			// owner, so the import evidence has to supply it.
-			if target := imported.targetFor(caller, path); target != nil {
-				bind(e, target)
-			}
-			continue
+			aliasesBuilt = true
 		}
 		target := rustNamedTypeInScope(g, aliases, caller, path)
 		if target == nil || (isStruct && target.Meta["type_flavor"] != "struct") {
@@ -90,12 +71,21 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 				}
 			}
 		}
-		bind(e, target)
+		oldTo := e.To
+		e.To = target.ID
+		e.Origin = graph.OriginASTResolved
+		e.Confidence = 0.9
+		e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
+		batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 	}
 	resolved := len(batch)
 	if resolved > 0 {
 		g.ReindexEdges(withRustShapeSiteUpdates(g, batch))
 	}
+	// Imported variants (bare, aliased, globbed or cross-crate) are a
+	// separate pass over the same candidate stream, after the shape
+	// logic above has had first claim on every lead it can prove.
+	resolved += resolveRustImportedVariantReferences(g, cands)
 	return resolved
 }
 

@@ -37,6 +37,55 @@ func newRustVariantImported(g graph.Store, aliases *rustTypeAliasIndex) *rustVar
 	return &rustVariantImported{g: g, aliases: aliases, files: map[string][]rustVariantBinding{}, reexports: map[string][]rustVariantBinding{}, types: map[rustVariantTypeKey][]*graph.Node{}}
 }
 
+// resolveRustImportedVariantReferences is the dedicated pass for the
+// rust_variant leads the shape pass above cannot prove: bare imported
+// variants and qualified variants whose owner sits behind an alias, a
+// super::/absolute path or another crate. It runs after that pass over
+// the same census stream (or the same edge kind in legacy calls), only
+// ever rewrites edges still carrying the rust_variant:: placeholder,
+// and folds batch updates through the shape-site merge so a resolved
+// imported variant keeps its parser shape metadata. rust_struct::
+// leads and the rust_variant_enum:: family are not its business.
+func resolveRustImportedVariantReferences(g graph.Store, cands *frameworkPassCandidates) int {
+	stream := g.EdgesByKind(graph.EdgeReferences)
+	if cands != nil {
+		stream = frameworkEdgeSeq(cands.refs)
+	}
+	var batch []graph.EdgeReindex
+	var imported *rustVariantImported
+	for e := range stream {
+		if e == nil {
+			continue
+		}
+		name := graph.UnresolvedName(e.To)
+		rest, ok := strings.CutPrefix(name, rustVariantPrefix)
+		if !ok || rest == "" {
+			continue
+		}
+		caller := g.GetNode(e.From)
+		if caller == nil || caller.Language != "rust" {
+			continue
+		}
+		if imported == nil {
+			imported = newRustVariantImported(g, newRustTypeAliasIndexWithPath(g, rustVariantImportEvidence))
+		}
+		target := imported.targetFor(caller, rest)
+		if target == nil {
+			continue
+		}
+		oldTo := e.To
+		e.To = target.ID
+		e.Origin = graph.OriginASTResolved
+		e.Confidence = 0.9
+		e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
+		batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
+	}
+	if len(batch) > 0 {
+		g.ReindexEdges(withRustShapeSiteUpdates(g, batch))
+	}
+	return len(batch)
+}
+
 // targetFor resolves one unresolved rust_variant lead (the part after
 // the prefix) to the variant or payload-field node, or nil.
 func (r *rustVariantImported) targetFor(caller *graph.Node, rest string) *graph.Node {
