@@ -275,3 +275,48 @@ func TestPythonSaveKeepsUnchangedImportProvenance(t *testing.T) {
 		})
 	}
 }
+
+// The type check adds the method that `Shop.open()` calls as a link of its own.
+// A save keeps it while the import stays, also if the imported name is a
+// variable, and drops it once the class comes from another module.
+func TestPythonSaveKeepsMethodOfImportedClass(t *testing.T) {
+	const caller = "repo/app.py::run"
+	const method = "repo/util.py::Shop.open"
+	source := func(module, name string) string {
+		return "from " + module + " import " + name + "\n\ndef run():\n    return " + name + ".open()\n"
+	}
+	const class = "class Shop:\n    @classmethod\n    def open(cls): return cls()\n\nshop = Shop()\n"
+	for _, name := range []string{"Shop", "shop"} {
+		for _, mode := range []string{"single", "batch"} {
+			t.Run(name+"/"+mode, func(t *testing.T) {
+				root := t.TempDir()
+				app, util := filepath.Join(root, "app.py"), filepath.Join(root, "util.py")
+				writeFileMk(t, util, class)
+				writeFileMk(t, filepath.Join(root, "other.py"), class)
+				writeFileMk(t, app, source("util", name))
+				store, idx := indexPythonRepo(t, "sqlite", root)
+				store.AddEdge(&graph.Edge{
+					From: caller, To: method, Kind: graph.EdgeCalls,
+					FilePath: "repo/app.py", Line: 4, Origin: graph.OriginASTResolved,
+				})
+				save := func(content string) {
+					t.Helper()
+					bumpMtime(t, app, content)
+					if mode == "single" {
+						require.NoError(t, idx.IndexFile(app))
+						return
+					}
+					bumpMtime(t, util, class+"\n")
+					_, err := idx.IncrementalReindexPaths(root, []string{app, util})
+					require.NoError(t, err)
+				}
+				save("import os\n" + source("util", name))
+				require.Contains(t, pythonCallTargets(store, caller), method)
+				save(source("util", name))
+				require.Contains(t, pythonCallTargets(store, caller), method)
+				save(source("other", name))
+				require.NotContains(t, pythonCallTargets(store, caller), method)
+			})
+		}
+	}
+}
