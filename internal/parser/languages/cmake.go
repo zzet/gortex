@@ -158,10 +158,12 @@ func (e *CMakeExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 }
 
 // cmakeCommands returns the position of every command name: a word before an
-// opening parenthesis that is not itself in the arguments of a command.
+// opening parenthesis that is not itself in the arguments of a command. What
+// stands behind another character, as in `my-func(`, is no name.
 func cmakeCommands(code []byte) [][2]int {
 	var found [][2]int
 	depth, start, end := 0, -1, -1
+	broken := false
 	for i, c := range code {
 		switch {
 		case c == '(':
@@ -173,14 +175,16 @@ func cmakeCommands(code []byte) [][2]int {
 		case c == ')':
 			depth = max(0, depth-1)
 			start = -1
-		case depth > 0 || c == ' ' || c == '\t':
+		case c == '\n' || c == '\r':
+			start, broken = -1, false
+		case depth > 0 || broken || c == ' ' || c == '\t':
 		case c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9':
 			if start < 0 || end != i {
 				start = i
 			}
 			end = i + 1
-		default:
-			start = -1
+		case c < 0x80: // not a byte order mark
+			start, broken = -1, true
 		}
 	}
 	return found
@@ -217,7 +221,8 @@ func blankCMakeText(src []byte) (text, code []byte) {
 	for i := 0; i < len(src); i++ {
 		switch src[i] {
 		case '\\':
-			i++ // an escaped character
+			blank(code, i, min(i+2, len(src))) // an escaped character, such as \(
+			i++
 		case '#':
 			end := bracketEnd(i + 1)
 			if end < 0 {

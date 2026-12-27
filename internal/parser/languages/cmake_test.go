@@ -132,3 +132,22 @@ FetchContent_Declare(fmt URL [=[ call(x) ]=])
 		{"CMakeLists.txt", "unresolved::FetchContent_Declare", 26},
 	}, links)
 }
+
+func TestCMakeExtractor_EscapedParentheses(t *testing.T) {
+	src := []byte(`function(read_all)
+  string(REGEX REPLACE \(.* "" out ${in})
+  string(REGEX REPLACE a\) word (b) out ${in})
+  my-func(x)
+  read_next(out)
+endfunction()
+`)
+	res, err := NewCMakeExtractor().Extract("read.cmake", src)
+	require.NoError(t, err)
+	var calls []string
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeCalls {
+			calls = append(calls, ed.To)
+		}
+	}
+	assert.Equal(t, []string{"unresolved::read_next"}, calls)
+}
