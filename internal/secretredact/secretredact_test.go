@@ -37,6 +37,8 @@ func TestConfigLeafRedactsCredentialForms(t *testing.T) {
 		{"k8s secret in a list, template lines", "secrets.yaml", "items:\n  - kind: Secret\n{{- if .Values.tls }}\n    data:\n{{- end }}\n      tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
 		{"k8s secret, data on one line", "secret.yaml", "kind: Secret\nstringData: {tls.crt: S3ViZURhdGFWYWx1ZQ==}\n", "S3ViZURhdGFWYWx1ZQ"},
 		{"k8s secret, data with an anchor", "secret.yaml", "kind: Secret\ndata: &d\n  tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret, literal in a template action", "secret.yaml", "kind: Secret\ndata:\n  tls.crt: |\n    {{ \"S3ViZURhdGFWYWx1ZQ==\" }}\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret as JSON, brace on the next line", "secret.json", "{\n  \"kind\": \"Secret\",\n  \"data\":\n  {\n    \"tls.crt\": \"S3ViZURhdGFWYWx1ZQ==\"\n  }\n}\n", "S3ViZURhdGFWYWx1ZQ"},
 		{"k8s secret as JSON, data on one line", "secret.json", "{\n  \"kind\": \"Secret\",\n  \"data\": {\"tls.crt\": \"S3ViZURhdGFWYWx1ZQ==\"}\n}\n", "S3ViZURhdGFWYWx1ZQ"},
 		{"k8s secret as JSON, data begun on the line", "secret.json", "{\n  \"kind\": \"Secret\",\n  \"data\": {\"a\": \"b\",\n    \"tls.crt\": \"S3ViZURhdGFWYWx1ZQ==\"}\n}\n", "S3ViZURhdGFWYWx1ZQ"},
 		{"k8s secret as JSON", "secret.json", "{\n  \"apiVersion\": \"v1\",\n  \"kind\": \"Secret\",\n  \"data\": {\n    \"tls.crt\": \"S3ViZURhdGFWYWx1ZQ==\"\n  }\n}\n", "S3ViZURhdGFWYWx1ZQ"},
