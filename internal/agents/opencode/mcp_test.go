@@ -43,11 +43,13 @@ func TestOpenCodeKeepsNestedProjectServer(t *testing.T) {
 	path := projectConfigPath(env.Root)
 	const data = `{"mcp":{"servers":{"gortex":{"type":"local","command":["custom"],"disabled":true}}}}`
 	writeOpenCodeFile(t, path, data)
-	if _, err := adapterForVersion(2).Apply(env, agents.ApplyOpts{ForceDetect: true}); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := os.ReadFile(path); err != nil || string(got) != data {
-		t.Fatalf("nested registration changed: %s, %v", got, err)
+	for _, force := range []bool{false, true} {
+		if _, err := adapterForVersion(2).Apply(env, agents.ApplyOpts{ForceDetect: true, Force: force}); err != nil {
+			t.Fatalf("force=%t: %v", force, err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != data {
+			t.Fatalf("force=%t: nested registration changed: %s, %v", force, got, err)
+		}
 	}
 }
 
