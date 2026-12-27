@@ -199,3 +199,14 @@ def run(): return compute()
 	store, _ := indexPythonRepo(t, "memory", root)
 	require.Equal(t, []string{"repo/pkg/app.py::compute"}, pythonCallTargets(store, "repo/pkg/app.py::run"))
 }
+
+// The inner function of a decorator often has the decorator's own name. The
+// import can only mean the outer one.
+func TestPythonRelativeImportOfADecoratorWithANamesakeInside(t *testing.T) {
+	root := t.TempDir()
+	writeFileMk(t, filepath.Join(root, "pkg", "__init__.py"), "")
+	writeFileMk(t, filepath.Join(root, "pkg", "base.py"), "def once(fn):\n    def once(self):\n        return fn(self)\n    return once\n")
+	writeFileMk(t, filepath.Join(root, "pkg", "app.py"), "from .base import once\n\ndef run(): return once(print)\n")
+	store, _ := indexPythonRepo(t, "memory", root)
+	require.Equal(t, []string{"repo/pkg/base.py::once"}, pythonCallTargets(store, "repo/pkg/app.py::run"))
+}
