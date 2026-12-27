@@ -178,10 +178,25 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	if err != nil {
 		return nil, err
 	}
+
+	// Project only item-level verus! blocks. All positions must remain
+	// those of the original source for reads, edits and diff matching.
+	projSrc, vRecords, vIncomplete := projectVerusSource(src, tree.RootNode())
+	if projSrc != nil {
+		tree.Close()
+		src = projSrc
+		tree, err = parser.ParseFile(src, e.lang)
+		if err != nil {
+			return nil, err
+		}
+	}
 	defer tree.Close()
 
 	root := tree.RootNode()
 	checked, parseErrors := parser.ParseErrorVerdict(root)
+	if projSrc != nil && (!checked || parseErrors != 0) {
+		vIncomplete = true
+	}
 	result := &parser.ExtractionResult{ParseChecked: checked, ParseErrors: parseErrors}
 
 	fileNode := &graph.Node{
@@ -594,6 +609,24 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	module := collectRustStdModule(root, funcRanges, src)
 	emitRustVariantUses(root, fileID, filePath, module, result)
 	emitRustStdCalls(root, funcRanges, filePath, module, result)
+
+	// Verus metadata: stamp mode/contract clauses (recovered from
+	// the original token trees) onto the nodes the ordinary walk
+	// emitted from the projection, and re-emit calls made inside
+	// contract clauses, which the projection blanked out of the
+	// headers. Unsupported Verus syntax flags the file instead of
+	// looking clean.
+	if len(vRecords) > 0 {
+		stampVerusRecords(result, vRecords, filePath)
+	}
+	if vIncomplete {
+		result.ParseChecked = false
+		if fileNode.Meta == nil {
+			fileNode.Meta = map[string]any{}
+		}
+		fileNode.Meta["rust_verus_incomplete"] = true
+		fileNode.Meta["parse_health"] = "partial"
+	}
 
 	captureValueRefCandidates(result, root, filePath, src)
 	captureFnValueCandidates(result, root, filePath, src)
