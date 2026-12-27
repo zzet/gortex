@@ -511,7 +511,7 @@ What is **not** covered:
 |----------|------------|------------------|
 | [Imba](#imba) | `.imba`, `.imba2` | Functions, classes, tags, fields, methods, imports and calls |
 | Bash / Zsh | `.sh`, `.bash`, `.zsh` | Function defs, `source` / `.` |
-| PowerShell | `.ps1`, `.psm1`, `.psd1` | `function`, `class`, `using` |
+| PowerShell | `.ps1`, `.psm1`, `.psd1` | `function` / `filter`, `class` with its methods, `enum`, `Import-Module` / `using module` / dot-source, commands and `$this.method()` as call edges |
 | Batch | `.bat`, `.cmd` | `:LABEL` as function, `call :LABEL` / `goto` as call edges |
 | Perl | `.pl`, `.pm`, `.t` | `sub`, `package`, `use` / `require` |
 | Raku | `.raku`, `.rakumod`, `.p6` | `sub`, `class`, `use` |

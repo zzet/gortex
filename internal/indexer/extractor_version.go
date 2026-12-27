@@ -40,6 +40,7 @@ var extractorVersions = map[string]int{
 	// the same change that alters a language's extraction logic, e.g.
 	//   "go": 2,
 	"c":          4,  // member calls through structs declared in a header or named by a typedef are function-pointer calls (was: generated parser projection covers all strictly detected table sizes); never below generatedParserProjectionPolicyVersion
+	"powershell": 2,  // calls of commands and of own methods are recorded, methods and enums have a node, and text in strings and comments defines nothing (was: unversioned, the implicit baseline 1)
 	"php":        7,  // the methods of an anonymous class declared inside a function or method are indexed, and several anonymous classes on one line stay apart (was: `new Foo` records the full name of the class it constructs, so its constructor call no longer ends at a class of the same name in another namespace (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: framework edges and attribute args are emitted in a stable order; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept; class/interface inheritance now emits typed structural edges)))
 	"csharp":     31, // a comparison with a constant (`count is 5`) is no type reference, and an enum value no longer takes the attributes of its member (was: partial fragments store their own outgoing rows, because an older index dropped a duplicate parent row and cannot rebuild it from the merged node (was: `partial` types carry their namespace, enclosing types and arity, so only parts of one type merge; nested types carry the name of the type around them))
 	"rust":       15, // refresh Rust declaration, call and reference evidence
@@ -167,6 +168,9 @@ var extractorSaltExtLang = map[string]string{
 	".cshtml": "csharp",
 	".php":    "php",
 	".vb":     "vbnet",
+	".ps1":    "powershell",
+	".psm1":   "powershell",
+	".psd1":   "powershell",
 	".swift":  "swift",
 	".kt":     "kotlin",
 	".kts":    "kotlin",
