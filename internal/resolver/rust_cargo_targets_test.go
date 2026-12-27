@@ -100,7 +100,7 @@ func TestRustExampleBareCallsStayInTarget(t *testing.T) {
 func TestRustExamplePathCallsStayInTarget(t *testing.T) {
 	g := buildRustGraph(t, map[string]string{
 		"crates/app/src/lib.rs":          "fn caller() { helpers::greet(); Widget::build(); }",
-		"crates/app/examples/demo.rs":    "mod helpers;\nfn main() { helpers::greet(); Widget::build(); }",
+		"crates/app/examples/demo.rs":    "mod helpers;\nuse helpers::Widget;\nfn main() { helpers::greet(); Widget::build(); }",
 		"crates/app/examples/helpers.rs": "pub fn greet() {}\npub struct Widget;\nimpl Widget { pub fn build() {} }",
 	})
 	rustExamplePackage(g, "crates/app", "app", nil)
@@ -150,7 +150,7 @@ func TestRustExampleAliasCrossCrateDecoy(t *testing.T) {
 		"crates/app/examples/inner.rs": "pub struct Gadget;\nimpl Gadget { pub fn make() -> Gadget { Gadget } }",
 		"crates/app/examples/other.rs": "fn main() { PrivateAlias::make(); }",
 		"crates/app/src/lib.rs":        "fn caller() { PrivateAlias::make(); Alias::make(); }",
-		"crates/db/src/lib.rs":         "mod gadget;\npub use gadget::Gadget as Alias;\npub fn caller() { Alias::make(); }\npub fn caller2() { Gadget::make(); }",
+		"crates/db/src/lib.rs":         "mod gadget;\npub use gadget::Gadget as Alias;\npub fn caller() { Alias::make(); }\npub fn caller2() { gadget::Gadget::make(); }",
 		"crates/db/src/gadget.rs":      "pub struct Gadget;\nimpl Gadget { pub fn make() -> Gadget { Gadget } }",
 	})
 	rustExamplePackage(g, "crates/app", "app", nil)
