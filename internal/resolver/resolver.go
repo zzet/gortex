@@ -643,6 +643,9 @@ type Resolver struct {
 	// ambiguity check against the layer beneath a sparse layer build. It is
 	// installed for that pass only (SetLowerLayerFieldLookup).
 	lowerLayerFields *lowerLayerFieldState
+	// lowerLayerMethods, when set, answers which other methods of a name the
+	// layer beneath a sparse layer build has (SetLowerLayerMethodLookup).
+	lowerLayerMethods *lowerLayerMethodState
 
 	// Shared by parallel resolution workers and the subsequent guard jobs.
 	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
@@ -7504,6 +7507,8 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		stats.Unresolved++
 		return
 	}
+
+	rawCandidates = r.withMethodsBelow(e, methodName, rawCandidates)
 
 	// Pass 0: import-reachability filter. Drop candidates whose package
 	// the caller's file does not import (or sit in). This collapses
