@@ -612,10 +612,12 @@ func (idx *rustScopeIndex) canonOwnerMatches(c rustCanonicalOwner, n *graph.Node
 	}
 	traitImpl, _ := n.Meta["rust_impl_trait"].(string)
 	hasTrait := traitImpl != ""
-	// A candidate whose own file positively resolves the owner name
-	// to this declaration (split inherent/trait impls elsewhere in
-	// the crate) is proven; the orphan module rule below only gates
-	// candidates without that confirmation.
+	// A crate-wide re-export is not proof that an impl in a sibling
+	// module names this declaration. A split impl can prove it with
+	// a use in its own scope, even beside other types of the name.
+	if !hasTrait && n.FilePath == c.declFile && cm.module == c.module {
+		return true
+	}
 	if path, aliased, ok := idx.ownerPath(n, base); hasTrait || aliased {
 		if !ok {
 			return false
@@ -624,7 +626,16 @@ func (idx *rustScopeIndex) canonOwnerMatches(c rustCanonicalOwner, n *graph.Node
 		if !confirmed || other.crate != c.crate || other.module != c.module || other.name != c.name {
 			return false
 		}
-		return true
+		if aliased && idx.typeAliases != nil {
+			scope := rustNodeImportScope(n)
+			use, found := idx.typeAliases.inlineUses[rustScopedOwner{scope, base}]
+			if scope.inline == "" {
+				use, found = idx.typeAliases.rootUses[rustAliasKey{repo: n.RepoPrefix, file: n.FilePath, name: base}]
+			}
+			if found && !use.ambiguous {
+				return true
+			}
+		}
 	}
 	if c.declsInCrate <= 1 {
 		return true

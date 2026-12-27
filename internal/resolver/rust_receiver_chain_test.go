@@ -277,8 +277,8 @@ pub fn f(pats: &[Glob]) {
 
 // A bare factory in a child inline module reaches the file-root factory
 // only through that module's own use (super::* or super::name). An
-// unimported sibling, or one importing a same-named extern factory,
-// must not be credited to the root factory's return type.
+// unimported sibling stays open. An explicit import from another file
+// must use that factory's return type, never the file-root homonym.
 func TestRustReceiverChain_FreeRootScopeGate(t *testing.T) {
 	g := rustReceiverChainGraph(t, map[string]string{
 		"src/lib.rs": `pub struct ErrT;
@@ -295,6 +295,7 @@ mod explicit {
 mod sneaky {
     pub fn bytes_sneaky() { let err = pattern_from_bytes(b"x").unwrap_err(); err.valid_up_to(); }
 }
+mod decoy_factory;
 mod decoy {
     use crate::decoy_factory::pattern_from_bytes;
     pub fn bytes_decoy() { let err = pattern_from_bytes(b"x").unwrap_err(); err.valid_up_to(); }
@@ -306,10 +307,12 @@ pub fn pattern_from_bytes(p: &[u8]) -> Result<&str, OtherErr> { todo!() }`,
 	for _, from := range []string{"src/lib.rs::bytes_star", "src/lib.rs::bytes_explicit"} {
 		require.Contains(t, callTargetsFromRust(g, from), "src/lib.rs::ErrT.valid_up_to", from)
 	}
-	for _, from := range []string{"src/lib.rs::bytes_sneaky", "src/lib.rs::bytes_decoy"} {
-		assert.NotContains(t, callTargetsFromRust(g, from), "src/lib.rs::ErrT.valid_up_to", from)
-		assert.NotContains(t, callTargetsFromRust(g, from), "src/decoy_factory.rs::OtherErr.valid_up_to", from)
-	}
+	sneaky := callTargetsFromRust(g, "src/lib.rs::bytes_sneaky")
+	assert.NotContains(t, sneaky, "src/lib.rs::ErrT.valid_up_to")
+	assert.NotContains(t, sneaky, "src/decoy_factory.rs::OtherErr.valid_up_to")
+	decoy := callTargetsFromRust(g, "src/lib.rs::bytes_decoy")
+	assert.NotContains(t, decoy, "src/lib.rs::ErrT.valid_up_to")
+	assert.Contains(t, decoy, "src/decoy_factory.rs::OtherErr.valid_up_to")
 }
 
 // Lifetimes and generics on the owner, Matcher bound on the impl, and
