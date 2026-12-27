@@ -208,6 +208,78 @@ func TestVerifyChanges_RustTraitMoveMalformed(t *testing.T) {
 	}
 }
 
+func TestVerifyChanges_RustTraitMoveReceiverEquivalents(t *testing.T) {
+	for _, tc := range []struct {
+		name                                 string
+		traitRecv, inherentRecv, inherentGen string
+		proposalRecv, proposalGen            string
+	}{
+		{"shared elided and explicit", "&self", "&'_ self", "", "self: &Self", ""},
+		{"shared explicit trait", "self: &Self", "&self", "", "&'_ self", ""},
+		{"mutable named lifetime", "&mut self", "&'a mut self", "<'a>", "self: &mut Self", ""},
+		{"mutable explicit trait", "self: &mut Self", "&mut self", "", "&'a mut self", "<'a>"},
+		{"by value mut inherent", "self", "mut self", "", "self", ""},
+		{"by value mut proposal", "self", "self", "", "mut self", ""},
+		{"by value explicit Self", "self: Self", "self", "", "mut self", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "trait Handler { fn handle(" + tc.traitRecv + ", n: u8) -> bool; }\n" +
+				"struct X;\nimpl X { fn handle" + tc.inherentGen + "(" + tc.inherentRecv + ", n: u8) -> bool { true } fn caller(mut self) { self.handle(1); } }"
+			g := rustTraitMoveGraph(t, map[string]string{"lib.rs": src})
+			proposal := "impl Handler for X { fn handle" + tc.proposalGen + "(" + tc.proposalRecv + ", n: u8) -> bool { true } }"
+			r := verifyTraitMoveProposal(g, rustTraitMoveTarget, proposal)
+			require.Empty(t, r.Errors)
+			require.True(t, r.Clean, "%+v", r.Violations)
+		})
+	}
+
+	t.Run("definite receiver mismatch still flags", func(t *testing.T) {
+		src := "trait Handler { fn handle(&self, n: u8) -> bool; }\n" +
+			"struct X;\nimpl X { fn handle(&self, n: u8) -> bool { true } fn caller(&self) { self.handle(1); } }"
+		g := rustTraitMoveGraph(t, map[string]string{"lib.rs": src})
+		r := verifyTraitMoveProposal(g, rustTraitMoveTarget, "impl Handler for X { fn handle(&mut self, n: u8) -> bool { true } }")
+		require.Empty(t, r.Errors)
+		require.Len(t, r.Violations, 1)
+		require.Equal(t, "receiver_change", r.Violations[0].Kind)
+	})
+
+	for _, tc := range []struct{ name, traitRecv, inherentRecv, proposalRecv string }{
+		{"arbitrary receiver everywhere", "self: Box<Self>", "self: Box<Self>", "self: Box<Self>"},
+		{"arbitrary receiver only in proposal", "&self", "&self", "self: Box<Self>"},
+	} {
+		t.Run(tc.name+" is unproven", func(t *testing.T) {
+			src := "trait Handler { fn handle(" + tc.traitRecv + ", n: u8) -> bool; }\n" +
+				"struct X;\nimpl X { fn handle(" + tc.inherentRecv + ", n: u8) -> bool { true } fn caller(&self) { self.handle(1); } }"
+			g := rustTraitMoveGraph(t, map[string]string{"lib.rs": src})
+			r := verifyTraitMoveProposal(g, rustTraitMoveTarget, "impl Handler for X { fn handle("+tc.proposalRecv+", n: u8) -> bool { true } }")
+			require.Empty(t, r.Violations)
+			require.False(t, r.Clean)
+			assert.Contains(t, strings.Join(r.Errors, "; "), "receiver")
+		})
+	}
+}
+
+func TestVerifyChanges_RustTraitMoveAliasTypes(t *testing.T) {
+	for _, tc := range []struct{ name, traitParam, inherentParam, proposalParam, traitRet, inherentRet, proposalRet string }{
+		{"trait returns alias", "u8", "u8", "u8", "Flag", "bool", "bool"},
+		{"proposal returns alias", "u8", "u8", "u8", "bool", "bool", "Flag"},
+		{"trait takes alias", "Flag", "bool", "bool", "bool", "bool", "bool"},
+		{"alias against primitive", "Flag", "u16", "u16", "bool", "bool", "bool"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "type Flag = bool;\n" +
+				"trait Handler { fn handle(&self, n: " + tc.traitParam + ") -> " + tc.traitRet + "; }\n" +
+				"struct X;\nimpl X { fn handle(&self, n: " + tc.inherentParam + ") -> " + tc.inherentRet + " { true } fn caller(&self) { self.handle(1); } }"
+			g := rustTraitMoveGraph(t, map[string]string{"lib.rs": src})
+			proposal := "impl Handler for X { fn handle(&self, n: " + tc.proposalParam + ") -> " + tc.proposalRet + " { true } }"
+			r := verifyTraitMoveProposal(g, rustTraitMoveTarget, proposal)
+			require.Empty(t, traitMoveViolationKinds(r), "%+v", r.Violations)
+			require.False(t, r.Clean)
+			assert.Contains(t, strings.Join(r.Errors, "; "), "unproven")
+		})
+	}
+}
+
 func TestCompareSignature_RustTraitMove(t *testing.T) {
 	g := rustTraitMoveGraph(t, map[string]string{"lib.rs": rustTraitMoveSource})
 	node := g.GetNode(rustTraitMoveTarget)

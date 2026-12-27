@@ -26,9 +26,7 @@ type rustTraitMove struct {
 	ownerGeneric bool
 	Method       string
 	Signature    string // inner fn signature text, body stripped
-	Receiver     string
-	HasReceiver  bool
-	receiverKey  string
+	receiver     rustMoveReceiver
 }
 
 func rustProposalPrefix(s string) string {
@@ -150,7 +148,6 @@ func parseRustTraitMove(sig string) (rustTraitMove, string, bool) {
 	if !ownerOK || len(ownerSegs) == 0 {
 		return rustTraitMove{}, "unsupported implementing type; only a plain type path is supported", true
 	}
-	receiver, hasReceiver := rustReceiverOf(fn, src)
 	signature := fn.Content(src)
 	if fnBody := fn.ChildByFieldName("body"); fnBody != nil {
 		signature = string(src[fn.StartByte():fnBody.StartByte()])
@@ -165,9 +162,7 @@ func parseRustTraitMove(sig string) (rustTraitMove, string, bool) {
 		ownerGeneric: ownerArgs,
 		Method:       nameNode.Content(src),
 		Signature:    strings.TrimSpace(signature),
-		Receiver:     receiver,
-		HasReceiver:  hasReceiver,
-		receiverKey:  rustReceiverKey(receiver, hasReceiver),
+		receiver:     rustReceiverOf(fn, src),
 	}, "", true
 }
 
@@ -249,49 +244,84 @@ func rustPathSegmentsText(s string) []string {
 
 func collapseRustWS(s string) string { return strings.Join(strings.Fields(s), " ") }
 
-func rustReceiverKey(display string, has bool) string {
-	if !has {
-		return ""
-	}
-	return strings.Join(strings.Fields(display), "")
+// An empty key means the receiver is unproven, not absent. Keep
+// the spelling for diagnostics and compare only the passing mode.
+type rustMoveReceiver struct {
+	display string
+	key     string
 }
 
-func rustReceiverDisplay(display string, has bool) string {
-	if !has {
-		return "no receiver"
-	}
-	return display
-}
-
-func rustReceiverOf(fn *sitter.Node, src []byte) (string, bool) {
+func rustReceiverOf(fn *sitter.Node, src []byte) rustMoveReceiver {
 	params := fn.ChildByFieldName("parameters")
 	if params == nil {
-		return "", false
+		return rustMoveReceiver{}
 	}
-	for i := range int(params.ChildCount()) {
-		decl := params.Child(i)
-		if decl.Type() == "self_parameter" {
-			return collapseRustWS(decl.Content(src)), true
-		}
-		if decl.Type() == "parameter" {
-			if p := decl.ChildByFieldName("pattern"); p != nil && p.Type() == "self" {
-				return collapseRustWS(decl.Content(src)), true
+	for decl := range params.NamedChildren() {
+		var typ *sitter.Node
+		switch decl.Type() {
+		case "self_parameter":
+			typ = decl
+		case "parameter":
+			if p := decl.ChildByFieldName("pattern"); p == nil || p.Type() != "self" {
+				continue
 			}
+			typ = decl.ChildByFieldName("type")
+		default:
+			continue
 		}
+		return rustMoveReceiver{display: collapseRustWS(decl.Content(src)), key: rustReceiverMode(typ, src)}
 	}
-	return "", false
+	return rustMoveReceiver{display: "no receiver", key: "none"}
 }
 
-func rustSignatureReceiver(sig string) (string, bool, bool) {
+func rustReceiverMode(typ *sitter.Node, src []byte) string {
+	if typ == nil {
+		return ""
+	}
+	switch typ.Type() {
+	case "type_identifier":
+		if typ.Content(src) == "Self" {
+			return "self"
+		}
+		return ""
+	case "reference_type":
+		if inner := typ.ChildByFieldName("type"); inner == nil || inner.Content(src) != "Self" {
+			return ""
+		}
+	case "self_parameter":
+	default:
+		return ""
+	}
+	// A lifetime does not change the borrow mode. By-value mut is a
+	// binding modifier; only mut on a reference changes its type.
+	borrow, mutable := false, false
+	for i := 0; i < int(typ.ChildCount()); i++ {
+		switch typ.Child(i).Type() {
+		case "&":
+			borrow = true
+		case "mutable_specifier", "mut":
+			mutable = true
+		}
+	}
+	if !borrow {
+		return "self"
+	}
+	if mutable {
+		return "&mut self"
+	}
+	return "&self"
+}
+
+func rustSignatureReceiver(sig string) rustMoveReceiver {
 	src := append([]byte(strings.TrimSpace(sig)), '\n', ';')
 	tree, err := parser.ParseFile(src, rustgrammar.GetLanguage())
 	if err != nil {
-		return "", false, false
+		return rustMoveReceiver{}
 	}
 	defer tree.Close()
 	root := tree.RootNode()
 	if root == nil || root.HasError() {
-		return "", false, false
+		return rustMoveReceiver{}
 	}
 	var fn *sitter.Node
 	for item := range root.NamedChildren() {
@@ -299,22 +329,21 @@ func rustSignatureReceiver(sig string) (string, bool, bool) {
 		case "attribute_item", "line_comment", "block_comment":
 		case "function_item", "function_signature_item":
 			if fn != nil {
-				return "", false, false
+				return rustMoveReceiver{}
 			}
 			fn = item
 		case "empty_statement":
 			if int(item.StartByte()) != len(src)-1 {
-				return "", false, false
+				return rustMoveReceiver{}
 			}
 		default:
-			return "", false, false
+			return rustMoveReceiver{}
 		}
 	}
 	if fn == nil {
-		return "", false, false
+		return rustMoveReceiver{}
 	}
-	display, has := rustReceiverOf(fn, src)
-	return display, has, true
+	return rustReceiverOf(fn, src)
 }
 
 func rustKeyHasSelf(key string) bool {
@@ -328,6 +357,24 @@ func rustKeyHasSelf(key string) bool {
 
 func rustReturnDisplay(key string) string {
 	return strings.TrimSpace(strings.ReplaceAll(key, "\x00", " "))
+}
+
+// A different path may just be another spelling of the same type.
+// Compare the grammar keys directly only for built-ins (and borrows
+// of them); leave aliases and compound substitutions unproven.
+func rustDefiniteType(key string) bool {
+	for strings.HasPrefix(key, "&\x00") {
+		key = strings.TrimPrefix(key, "&\x00")
+		key = strings.TrimPrefix(key, "mut\x00")
+	}
+	switch key {
+	case "bool", "char", "str", "()", "(\x00)", "!",
+		"i8", "i16", "i32", "i64", "i128", "isize",
+		"u8", "u16", "u32", "u64", "u128", "usize",
+		"f16", "f32", "f64", "f128":
+		return true
+	}
+	return false
 }
 
 // checkRustTraitMove verifies a validated inherent-to-trait move. The
@@ -349,14 +396,15 @@ func (r *VerifyResult) checkRustTraitMove(g graph.Reader, node *graph.Node, newS
 	}
 
 	stored, _ := node.Meta["signature"].(string)
-	oldReceiver, oldHasReceiver, oldReceiverOK := rustSignatureReceiver(stored)
-	receiverChanged := false
-	if oldReceiverOK && rustReceiverKey(oldReceiver, oldHasReceiver) != move.receiverKey {
-		receiverChanged = true
+	old := rustSignatureReceiver(stored)
+	receiverKnown := old.key != "" && move.receiver.key != ""
+	if !receiverKnown {
+		r.addUnknown(fmt.Sprintf("%s: Rust receiver comparison for trait move to %s is unproven for receiver %s", node.ID, move.Trait, move.receiver.display))
+	} else if old.key != move.receiver.key {
 		r.Violations = append(r.Violations, ContractViolation{
 			SymbolID: node.ID, Name: node.Name, FilePath: node.FilePath, Line: node.StartLine,
 			Kind:        "receiver_change",
-			Description: fmt.Sprintf("receiver changed from %s to %s moving %s to trait %s; review method sets and method-call dispatch", rustReceiverDisplay(oldReceiver, oldHasReceiver), rustReceiverDisplay(move.Receiver, move.HasReceiver), node.ID, move.Trait),
+			Description: fmt.Sprintf("receiver changed from %s to %s moving %s to trait %s; review method sets and method-call dispatch", old.display, move.receiver.display, node.ID, move.Trait),
 			RepoPrefix:  node.RepoPrefix,
 		})
 	}
@@ -365,7 +413,7 @@ func (r *VerifyResult) checkRustTraitMove(g graph.Reader, node *graph.Node, newS
 	if traitDecl == nil {
 		r.addUnknown(fmt.Sprintf("%s: cannot verify Rust trait move to %s: %s; trait contract is unproven", node.ID, move.Trait, unidentified))
 	} else {
-		r.checkRustTraitMoveContract(g, node, newSig, move, traitDecl, receiverChanged, cache)
+		r.checkRustTraitMoveContract(g, node, newSig, move, traitDecl, receiverKnown && old.key == move.receiver.key, cache)
 	}
 
 	checked, provable := 0, 0
@@ -431,7 +479,7 @@ func rustTraitDeclForMove(g graph.Reader, node *graph.Node, move *rustTraitMove)
 	return nil, "trait declaration is not identified by a same-file root declaration"
 }
 
-func (r *VerifyResult) checkRustTraitMoveContract(g graph.Reader, node *graph.Node, newSig *parsedSignature, move *rustTraitMove, traitDecl *graph.Node, receiverChanged bool, cache rustImportCache) {
+func (r *VerifyResult) checkRustTraitMoveContract(g graph.Reader, node *graph.Node, newSig *parsedSignature, move *rustTraitMove, traitDecl *graph.Node, compareReceiver bool, cache rustImportCache) {
 	declMethod, ambiguous := rustTraitMethodNode(g, traitDecl, node.Name)
 	if ambiguous {
 		r.addUnknown(fmt.Sprintf("%s: cannot verify Rust trait move to %s: trait method %s is ambiguous in %s", node.ID, move.Trait, node.Name, traitDecl.ID))
@@ -468,21 +516,22 @@ func (r *VerifyResult) checkRustTraitMoveContract(g graph.Reader, node *graph.No
 				unproven = true
 				continue
 			}
-			if !declSig.sameParam(i, newSig) {
+			if declSig.sameParam(i, newSig) {
+				continue
+			}
+			if !rustDefiniteType(declSig.typeKeys[i]) || !rustDefiniteType(newSig.typeKeys[i]) {
+				unproven = true
+			} else if description == "" {
 				description = fmt.Sprintf("trait method %s requires %s for param %d but proposed implementation %s has %s", declMethod.ID, declSig.Params[i], i+1, node.ID, newSig.Params[i])
-				break
 			}
 		}
 	}
-	if !receiverChanged {
-		declReceiver, declHas, declOK := rustSignatureReceiver(declStored)
-		switch {
-		case !declOK:
+	if compareReceiver {
+		decl := rustSignatureReceiver(declStored)
+		if decl.key == "" {
 			unproven = true
-		case rustReceiverKey(declReceiver, declHas) != move.receiverKey:
-			if description == "" {
-				description = fmt.Sprintf("trait method %s requires receiver %s but proposed implementation %s has %s", declMethod.ID, rustReceiverDisplay(declReceiver, declHas), node.ID, rustReceiverDisplay(move.Receiver, move.HasReceiver))
-			}
+		} else if decl.key != move.receiver.key && description == "" {
+			description = fmt.Sprintf("trait method %s requires receiver %s but proposed implementation %s has %s", declMethod.ID, decl.display, node.ID, move.receiver.display)
 		}
 	}
 	if declSig.rust != nil && newSig.rust != nil {
@@ -490,8 +539,12 @@ func (r *VerifyResult) checkRustTraitMoveContract(g graph.Reader, node *graph.No
 		switch {
 		case declRet == "" || newRet == "" || rustKeyHasSelf(declRet) || rustKeyHasSelf(newRet):
 			unproven = true
-		case declRet != newRet && description == "":
-			description = fmt.Sprintf("trait method %s requires return %s but proposed implementation %s returns %s", declMethod.ID, rustReturnDisplay(declRet), node.ID, rustReturnDisplay(newRet))
+		case declRet != newRet:
+			if !rustDefiniteType(declRet) || !rustDefiniteType(newRet) {
+				unproven = true
+			} else if description == "" {
+				description = fmt.Sprintf("trait method %s requires return %s but proposed implementation %s returns %s", declMethod.ID, rustReturnDisplay(declRet), node.ID, rustReturnDisplay(newRet))
+			}
 		}
 	} else {
 		unproven = true
