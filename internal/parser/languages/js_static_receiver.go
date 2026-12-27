@@ -28,11 +28,15 @@ var jsStaticConstructorCategory = map[string]string{
 	"BigUint64Array": "biguint64array",
 }
 
-// jsCollectNamedImportLocals records local name → module path for named
+type jsNamedImport struct {
+	path, original string
+}
+
+// jsCollectNamedImportLocals records the module and exported name for named
 // import bindings (`import { Buffer } from "node:buffer"`, including
 // `import { X as Y }`). Default/namespace imports are handled separately
 // by the selector→extern path.
-func jsCollectNamedImportLocals(importNode *sitter.Node, importPath string, src []byte, into map[string]string) {
+func jsCollectNamedImportLocals(importNode *sitter.Node, importPath string, src []byte, into map[string]jsNamedImport) {
 	if importNode == nil || into == nil {
 		return
 	}
@@ -49,7 +53,7 @@ func jsCollectNamedImportLocals(importNode *sitter.Node, importPath string, src 
 		if alias != "" {
 			local = alias
 		}
-		into[local] = importPath
+		into[local] = jsNamedImport{path: importPath, original: orig}
 	}
 }
 
@@ -76,7 +80,7 @@ func stampJSBareStaticReceiver(
 	scopes *jsScopeCache,
 	expr *sitter.Node,
 	src []byte,
-	namedImports map[string]string,
+	namedImports map[string]jsNamedImport,
 ) {
 	if edge == nil || !jsBareStaticReceiver(receiver) || method == "" {
 		return
@@ -111,8 +115,8 @@ func stampJSBareStaticReceiver(
 		return
 	}
 
-	if path, ok := namedImports[receiver]; ok {
-		if modCat := jsStaticCategoryFromModule(receiver, path); modCat != "" {
+	if binding, ok := namedImports[receiver]; ok {
+		if modCat := jsStaticCategoryFromModule(receiver, binding.path); modCat != "" {
 			edge.Meta["receiver_builtin"] = modCat
 		}
 		return
