@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/resolver"
 )
 
 // A Go method's member_of link is recorded in the method's file and names a
@@ -85,6 +86,20 @@ func newGoTypeOwners(g graph.Store, evicted map[string]struct{}, prior, fresh []
 	gained := make(map[repoName]struct{})
 	for d, n := range counts {
 		if n > 0 {
+			gained[d.repoName] = struct{}{}
+		}
+	}
+	// A re-export that changes can lead to another type of the name, or to none.
+	reexports := make(map[declaration]int)
+	for step, nodes := range map[int][]*graph.Node{1: fresh, -1: prior} {
+		for _, n := range nodes {
+			for name, sources := range resolver.RustReexportedNames(n) {
+				reexports[declaration{repoName{n.RepoPrefix, name}, n.FilePath, sources}] += step
+			}
+		}
+	}
+	for d, n := range reexports {
+		if n != 0 {
 			gained[d.repoName] = struct{}{}
 		}
 	}
@@ -284,11 +299,12 @@ func (b *reparsePendingEnrichmentBatch) recordRemovedMethodOwners(stages []*incr
 }
 
 // prefixedTypes copies the types that goTypeOwners knows of an extraction that
-// has not had the repository prefix applied yet, with it applied.
+// has not had the repository prefix applied yet, with it applied, and the files
+// with re-exports.
 func (idx *Indexer) prefixedTypes(nodes []*graph.Node) []*graph.Node {
 	var out []*graph.Node
 	for _, n := range nodes {
-		if n == nil || !namesItsOwner(n) && (n.Language != "go" || (n.Kind != graph.KindType && n.Kind != graph.KindInterface)) {
+		if n == nil || !namesItsOwner(n) && stringMeta(n.Meta, "rust_reexports") == "" && (n.Language != "go" || (n.Kind != graph.KindType && n.Kind != graph.KindInterface)) {
 			continue
 		}
 		c := *n

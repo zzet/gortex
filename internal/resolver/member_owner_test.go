@@ -28,3 +28,22 @@ func TestMembersStayInTheirRepository(t *testing.T) {
 		}
 	}
 }
+
+// The members of other languages keep the rules for names: those link an R
+// method to the function that makes objects of its class.
+func TestMembersOfOtherLanguagesKeepTheRulesForNames(t *testing.T) {
+	for language, ext := range map[string]string{"r": ".R", "scala": ".scala"} {
+		t.Run(language, func(t *testing.T) {
+			g := graph.New()
+			owner := &graph.Node{ID: "a/ops" + ext + "::Queue", Name: "Queue", Kind: graph.KindFunction, Language: language, FilePath: "a/ops" + ext, RepoPrefix: "a"}
+			push := &graph.Node{ID: "a/ops" + ext + "::Queue.push", Name: "push", Kind: graph.KindMethod, Language: language, FilePath: "a/ops" + ext, RepoPrefix: "a"}
+			g.AddNode(owner)
+			g.AddNode(push)
+			g.AddEdge(&graph.Edge{From: push.ID, To: "unresolved::Queue", Kind: graph.EdgeMemberOf, FilePath: push.FilePath, Line: 1})
+
+			New(g).ResolveAll()
+
+			require.Equal(t, owner.ID, g.GetOutEdges(push.ID)[0].To)
+		})
+	}
+}

@@ -2129,7 +2129,7 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 		}
 	case strings.HasPrefix(target, "*."):
 		cr.resolveMethodCall(e, strings.TrimPrefix(target, "*."), stats)
-	case e.Kind == graph.EdgeMemberOf:
+	case ownedInOtherFile(e):
 		// A member belongs to a type of its own repository, or to none.
 		stats.Unresolved++
 	case e.Kind == graph.EdgeExtends || e.Kind == graph.EdgeImplements || e.Kind == graph.EdgeComposes:

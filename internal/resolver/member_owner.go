@@ -7,6 +7,12 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
+// ownedInOtherFile reports a member of a Rust impl block or a Swift extension
+// that names its type. In other languages the rules for names link it.
+func ownedInOtherFile(e *graph.Edge) bool {
+	return e.Kind == graph.EdgeMemberOf && (strings.HasSuffix(e.FilePath, ".rs") || strings.HasSuffix(e.FilePath, ".swift"))
+}
+
 // resolveMemberOwner links a member to its type in another file: a method of a
 // Rust impl block or a member of a Swift extension. The type has to be of the
 // member's repository and language, and the only one that the name can mean.
@@ -101,7 +107,7 @@ func (r *Resolver) isSwiftPackage(manifest string) bool {
 // rustTypeOfPath picks the type that an impl block of member's file takes from
 // path (see linkRustOuterOwners). A type declared right in the module of the
 // path comes first. Failing that, a path without a glob names a type that the
-// module re-exports, usually from a module inside it: the only one there.
+// module re-exports.
 func (r *Resolver) rustTypeOfPath(member *graph.Node, path string, types []*graph.Node) *graph.Node {
 	if path == "" || len(types) == 0 {
 		return nil
@@ -109,7 +115,7 @@ func (r *Resolver) rustTypeOfPath(member *graph.Node, path string, types []*grap
 	crate, module := rustFactoryModule(member)
 	// These are crates of their own, and the graph doesn't know their root.
 	ownRoot := !strings.Contains("/"+member.FilePath, "/src/") || rustBinTargetFile(member.FilePath)
-	var declared, inside []*graph.Node
+	var declared, reexported []*graph.Node
 	for _, path := range strings.Split(path, ",") {
 		in, last := "", path
 		if i := strings.LastIndex(path, "::"); i >= 0 {
@@ -126,13 +132,13 @@ func (r *Resolver) rustTypeOfPath(member *graph.Node, path string, types []*grap
 			case n.Meta["rust_in_impl"] == true:
 			case nodeCrate == crate && ownKnown && nodeModule == own:
 				declared = append(declared, n)
-			case nodeCrate == crate && ownKnown && !ownRoot && last != "*" && rustModuleInside(nodeModule, own):
-				inside = append(inside, n)
+			case nodeCrate == crate && ownKnown && !ownRoot && last != "*" && r.rustReexported(crate, own, nodeModule, n.Name, make(map[string]bool)):
+				reexported = append(reexported, n)
 			case !rustCrateKeyword(parts[0]) && rustNamesCrate(parts[0], nodeCrate, r.rustLibraryOf(n)):
 				if from := strings.Join(parts[1:], "::"); nodeModule == from {
 					declared = append(declared, n)
-				} else if last != "*" && rustModuleInside(nodeModule, from) {
-					inside = append(inside, n)
+				} else if last != "*" && r.rustReexported(nodeCrate, from, nodeModule, n.Name, make(map[string]bool)) {
+					reexported = append(reexported, n)
 				}
 			}
 		}
@@ -140,11 +146,71 @@ func (r *Resolver) rustTypeOfPath(member *graph.Node, path string, types []*grap
 	if len(declared) > 0 {
 		return onlyNode(declared)
 	}
-	return onlyNode(inside)
+	return onlyNode(reexported)
 }
 
-func rustModuleInside(module, outer string) bool {
-	return outer == "" || strings.HasPrefix(module, outer+"::")
+// rustReexported reports whether the re-exports of a module lead, under the
+// same name, to the one that declares it. It follows them through the modules
+// of the crate, each once.
+func (r *Resolver) rustReexported(crate, module, declaredIn, name string, seen map[string]bool) bool {
+	if seen[module] {
+		return false
+	}
+	seen[module] = true
+	root := strings.TrimPrefix(crate+"/src/", "/")
+	files := []string{root + "lib.rs", root + "main.rs"}
+	if module != "" {
+		file := root + strings.ReplaceAll(module, "::", "/")
+		files = []string{file + ".rs", file + "/mod.rs"}
+	}
+	for _, file := range files {
+		for _, source := range r.rustReexportsOf(file) {
+			for _, use := range expandRustUseTree("", normalizeRustUsePath(source)) {
+				from, last := "", use.source
+				if i := strings.LastIndex(last, "::"); i >= 0 {
+					from, last = last[:i], last[i+2:]
+				}
+				if last != "*" && (last != name || use.local != name) {
+					continue
+				}
+				if in, known := rustAbsoluteModule(module, splitRustModulePath(from)); known &&
+					(in == declaredIn || r.rustReexported(crate, in, declaredIn, name, seen)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// RustReexportedNames returns the names that a file re-exports at its root, each
+// with the paths it takes them from. A glob has no names.
+func RustReexportedNames(file *graph.Node) map[string]string {
+	if file == nil || file.Kind != graph.KindFile {
+		return nil
+	}
+	sources, _ := file.Meta["rust_reexports"].(string)
+	var names map[string]string
+	for source := range strings.Lines(sources) {
+		for _, use := range parseRustUseBindings(source) {
+			if names == nil {
+				names = make(map[string]string)
+			}
+			names[use.local] += use.source + "\n"
+		}
+	}
+	return names
+}
+
+// rustReexportStubs returns the stub keys of the names that a file re-exports,
+// with what decides them. What waits on such a name can bind when it changes.
+func rustReexportStubs(file *graph.Node) map[string]string {
+	names := RustReexportedNames(file)
+	stubs := make(map[string]string, len(names))
+	for name, sources := range names {
+		stubs[graph.UnresolvedMarker+name] = file.ID + "\x1f" + sources
+	}
+	return stubs
 }
 
 // rustAbsoluteModule follows a path from a module and returns the module it

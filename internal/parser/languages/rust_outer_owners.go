@@ -23,8 +23,11 @@ const maxOwnerEvidence = 1024
 // prelude or a type parameter. No type of another file has a claim on that one.
 func linkRustOuterOwners(impls []*sitter.Node, filePath string, src []byte, result *parser.ExtractionResult) {
 	declared := make(map[string]struct{}, len(result.Nodes))
+	inImpl := make(map[string]bool)
 	for _, n := range result.Nodes {
-		if n.Meta["rust_in_impl"] != true {
+		if n.Meta["rust_in_impl"] == true {
+			inImpl[n.ID] = true
+		} else {
 			declared[n.ID] = struct{}{}
 		}
 	}
@@ -75,6 +78,10 @@ func linkRustOuterOwners(impls []*sitter.Node, filePath string, src []byte, resu
 			paths[impl] = path
 		}
 		if path == "" {
+			// The ID can still be the one of an associated type of the name.
+			if inImpl[e.To] {
+				e.To = graph.UnresolvedMarker + strings.TrimPrefix(e.To, filePath+"::")
+			}
 			continue
 		}
 		name := rustLastPathSegment(path)
@@ -183,4 +190,24 @@ func rustStandardPath(path string) bool {
 
 func isRustIdentRune(r rune) bool {
 	return r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r > 127
+}
+
+// stampRustReexports notes on the file node what the file re-exports at its
+// root, a path per line. A save that changes only that can then be told from
+// the nodes, without reading edges.
+func stampRustReexports(file *graph.Node, edges []*graph.Edge) {
+	var sources strings.Builder
+	for _, e := range edges {
+		source, _ := e.Meta["rust_source_use_path"].(string)
+		if e.Kind == graph.EdgeImports && e.Meta["reexport"] == true && e.Meta["rust_use_non_root"] != true && source != "" {
+			sources.WriteString(strings.Join(strings.Fields(source), " ") + "\n")
+		}
+	}
+	if sources.Len() == 0 {
+		return
+	}
+	if file.Meta == nil {
+		file.Meta = make(map[string]any, 1)
+	}
+	file.Meta["rust_reexports"] = sources.String()
 }

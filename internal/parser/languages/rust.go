@@ -410,6 +410,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		}
 	})
 	rebindRustLocalGenericMemberOwners(filePath, result)
+	stampRustReexports(fileNode, result.Edges)
 	linkRustOuterOwners(impls, filePath, src, result)
 
 	// Stamp trait method names onto trait nodes' Meta["methods"]. Some

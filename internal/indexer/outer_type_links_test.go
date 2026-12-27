@@ -88,19 +88,21 @@ func TestRustMethodsBelongToTheTypeInAnotherFile(t *testing.T) {
 		// member defaults to app/src/ops.rs::Queue.push
 		member, want string
 	}{
-		"use":                     {files: map[string]string{"app/src/ops.rs": "use crate::types::Queue;\nimpl Queue" + push}, want: "app/src/types.rs::Queue"},
-		"use in a group":          {files: map[string]string{"app/src/ops.rs": "use crate::{other::Other, types::{self, Queue}};\nimpl Queue" + push}, want: "app/src/types.rs::Queue"},
-		"use super":               {files: map[string]string{"app/src/ops.rs": "use super::types::Queue;\nimpl Queue" + push}, want: "app/src/types.rs::Queue"},
-		"glob":                    {files: map[string]string{"app/src/ops.rs": "use crate::types::*;\nimpl Queue" + push}, want: "app/src/types.rs::Queue"},
-		"child module, use super": {files: map[string]string{"app/src/ops.rs": "", "app/src/types/ops.rs": "use super::*;\nimpl Queue" + push}, member: "app/src/types/ops.rs::Queue.push", want: "app/src/types.rs::Queue"},
-		"path":                    {files: map[string]string{"app/src/ops.rs": "impl crate::types::Queue" + push}, member: "app/src/ops.rs::crate::types::Queue.push", want: "app/src/types.rs::Queue"},
-		"path through a module":   {files: map[string]string{"app/src/ops.rs": "use crate::types;\nimpl types::Queue" + push}, member: "app/src/ops.rs::types::Queue.push", want: "app/src/types.rs::Queue"},
-		"another name":            {files: map[string]string{"app/src/ops.rs": "use crate::types::Queue as Line;\nimpl Line" + push}, member: "app/src/ops.rs::Line.push", want: "app/src/types.rs::Queue"},
-		"generic":                 {files: map[string]string{"app/src/types.rs": "pub struct Queue<T> { n: T }\n", "app/src/ops.rs": "use crate::types::Queue;\nimpl<T> Queue<T>" + push}, member: "app/src/ops.rs::Queue<T>.push", want: "app/src/types.rs::Queue"},
-		"enum":                    {files: map[string]string{"app/src/types.rs": "pub enum Queue { A, B }\n"}, want: "app/src/types.rs::Queue"},
-		"constant":                {member: "app/src/ops.rs::Queue.MAX", want: "app/src/types.rs::Queue"},
-		"module in the file":      {files: map[string]string{"app/src/ops.rs": "mod inner {\n    use crate::types::Queue;\n    impl Queue" + push + "}\n"}, want: "app/src/types.rs::Queue"},
-		"re-exported":             {files: map[string]string{"app/src/types.rs": "mod queue;\npub use queue::Queue;\n", "app/src/types/queue.rs": "pub struct Queue;\n"}, want: "app/src/types/queue.rs::Queue"},
+		"use":                       {files: map[string]string{"app/src/ops.rs": "use crate::types::Queue;\nimpl Queue" + push}, want: "app/src/types.rs::Queue"},
+		"use in a group":            {files: map[string]string{"app/src/ops.rs": "use crate::{other::Other, types::{self, Queue}};\nimpl Queue" + push}, want: "app/src/types.rs::Queue"},
+		"use super":                 {files: map[string]string{"app/src/ops.rs": "use super::types::Queue;\nimpl Queue" + push}, want: "app/src/types.rs::Queue"},
+		"glob":                      {files: map[string]string{"app/src/ops.rs": "use crate::types::*;\nimpl Queue" + push}, want: "app/src/types.rs::Queue"},
+		"child module, use super":   {files: map[string]string{"app/src/ops.rs": "", "app/src/types/ops.rs": "use super::*;\nimpl Queue" + push}, member: "app/src/types/ops.rs::Queue.push", want: "app/src/types.rs::Queue"},
+		"path":                      {files: map[string]string{"app/src/ops.rs": "impl crate::types::Queue" + push}, member: "app/src/ops.rs::crate::types::Queue.push", want: "app/src/types.rs::Queue"},
+		"path through a module":     {files: map[string]string{"app/src/ops.rs": "use crate::types;\nimpl types::Queue" + push}, member: "app/src/ops.rs::types::Queue.push", want: "app/src/types.rs::Queue"},
+		"another name":              {files: map[string]string{"app/src/ops.rs": "use crate::types::Queue as Line;\nimpl Line" + push}, member: "app/src/ops.rs::Line.push", want: "app/src/types.rs::Queue"},
+		"generic":                   {files: map[string]string{"app/src/types.rs": "pub struct Queue<T> { n: T }\n", "app/src/ops.rs": "use crate::types::Queue;\nimpl<T> Queue<T>" + push}, member: "app/src/ops.rs::Queue<T>.push", want: "app/src/types.rs::Queue"},
+		"enum":                      {files: map[string]string{"app/src/types.rs": "pub enum Queue { A, B }\n"}, want: "app/src/types.rs::Queue"},
+		"constant":                  {member: "app/src/ops.rs::Queue.MAX", want: "app/src/types.rs::Queue"},
+		"module in the file":        {files: map[string]string{"app/src/ops.rs": "mod inner {\n    use crate::types::Queue;\n    impl Queue" + push + "}\n"}, want: "app/src/types.rs::Queue"},
+		"re-exported":               {files: map[string]string{"app/src/types.rs": "mod queue;\npub use queue::Queue;\n", "app/src/types/queue.rs": "pub struct Queue;\n"}, want: "app/src/types/queue.rs::Queue"},
+		"re-exported twice":         {files: map[string]string{"app/src/ops.rs": "use crate::prelude::Queue;\nimpl Queue" + push, "app/src/prelude.rs": "pub use crate::types::{self, Queue};\n", "app/src/types.rs": "mod queue;\npub use queue::*;\n", "app/src/types/queue.rs": "pub struct Queue;\n"}, want: "app/src/types/queue.rs::Queue"},
+		"re-exported from the root": {files: map[string]string{"app/src/ops.rs": "use crate::Queue;\nimpl Queue" + push, "app/src/lib.rs": "pub mod types;\npub mod ops;\npub use types::Queue;\n"}, want: "app/src/types.rs::Queue"},
 		"the module decides between two": {
 			files: map[string]string{"app/src/other.rs": "pub struct Queue;\n"}, want: "app/src/types.rs::Queue"},
 		"a trait for a type of another crate": {
@@ -112,6 +114,8 @@ func TestRustMethodsBelongToTheTypeInAnotherFile(t *testing.T) {
 
 		"an associated type in the own file": {
 			files: map[string]string{"app/src/ops.rs": "use crate::types::Queue;\npub struct Line;\npub trait Holds { type Queue; }\nimpl Holds for Line { type Queue = Queue; }\nimpl Queue" + push}, want: "app/src/types.rs::Queue"},
+		"a library type with the name of an associated type in the own file": {
+			files: map[string]string{"app/src/ops.rs": "use std::io::Queue;\npub struct Line;\npub trait Holds { type Queue; }\nimpl Holds for Line { type Queue = Queue; }\npub trait P { fn push(&self); }\nimpl P for Queue { fn push(&self) {} }\n"}, want: "open"},
 		"two impl blocks on a line": {
 			files: map[string]string{"app/src/ops.rs": "use crate::{types::Queue, other::Other}; impl Queue { pub fn push(&self) {} } impl Other { pub fn pop(&self) {} }\n"}, want: "app/src/types.rs::Queue"},
 
@@ -119,8 +123,14 @@ func TestRustMethodsBelongToTheTypeInAnotherFile(t *testing.T) {
 			files: map[string]string{"app/src/http.rs": "pub struct Queue;\n", "app/src/ops.rs": "use http::Queue;\npub trait P { fn push(&self); }\nimpl P for Queue { fn push(&self) {} }\n"}, want: "open"},
 		"the module re-exports a type of a library": {
 			files: map[string]string{"app/src/types.rs": "pub use heapless::Queue;\n", "app/src/other.rs": "pub struct Queue;\n"}, want: "open"},
-		"two in the re-exporting crate": {
-			files: map[string]string{"app/src/types.rs": "mod a;\nmod b;\npub use a::Queue;\n", "app/src/types/a.rs": "pub struct Queue;\n", "app/src/types/b.rs": "pub struct Queue;\n"}, want: "open"},
+		"the root re-exports a type of a library, a private module has another": {
+			files: map[string]string{"app/src/ops.rs": "use crate::Queue;\npub trait P { fn push(&self); }\nimpl P for Queue { fn push(&self) {} }\n", "app/src/lib.rs": "pub mod ops;\nmod imp;\npub use heapless::Queue;\n", "app/src/imp.rs": "struct Queue;\n", "app/src/types.rs": ""}, want: "open"},
+		"the module does not re-export it": {
+			files: map[string]string{"app/src/types.rs": "mod queue;\n", "app/src/types/queue.rs": "pub struct Queue;\n"}, want: "open"},
+		"re-exports in a circle": {
+			files: map[string]string{"app/src/types.rs": "pub use crate::other::Queue;\n", "app/src/other.rs": "pub use crate::types::Queue;\n", "app/src/aside.rs": "pub struct Queue;\n"}, want: "open"},
+		"the re-export decides between two": {
+			files: map[string]string{"app/src/types.rs": "mod a;\nmod b;\npub use a::Queue;\n", "app/src/types/a.rs": "pub struct Queue;\n", "app/src/types/b.rs": "pub struct Queue;\n"}, want: "app/src/types/a.rs::Queue"},
 		"two for the same path":           {files: map[string]string{"app/src/types/mod.rs": "pub struct Queue;\n"}, want: "open"},
 		"a type of the standard library":  {files: map[string]string{"app/src/ops.rs": "use std::collections::Queue;\npub trait P { fn push(&self); }\nimpl P for Queue { fn push(&self) {} }\n"}, want: "open"},
 		"a type of a library":             {files: map[string]string{"app/src/ops.rs": "use serde_json::Queue;\npub trait P { fn push(&self); }\nimpl P for Queue { fn push(&self) {} }\n"}, want: "open"},
@@ -235,6 +245,10 @@ func TestSavesKeepMembersWithTheTypeInAnotherFile(t *testing.T) {
 		{"rust/moved behind a re-export at once", rust, []files{{rType: reexport, "app/src/types/queue.rs": rust[rType]}}},
 		{"rust/moved, new file first", rust, []files{{"app/src/types/queue.rs": rust[rType]}, {rType: reexport}}},
 		{"rust/moved, old file first", rust, []files{{rType: reexport}, {"app/src/types/queue.rs": rust[rType]}}},
+		{"rust/only the re-export goes and comes back", rustOwnerFiles(files{rType: reexport, "app/src/types/queue.rs": rust[rType]}), []files{
+			{rType: "mod queue;\n"}, {rAside: "// note\n" + rust[rAside]}, {rType: reexport}}},
+		{"rust/the re-export names another module", rustOwnerFiles(files{rType: "mod a;\nmod b;\npub use a::Queue;\n", "app/src/types/a.rs": rust[rType], "app/src/types/b.rs": rust[rType]}), []files{
+			{rType: "mod a;\nmod b;\npub use b::Queue;\n"}, {rType: "mod a;\nmod b;\npub use heapless::Queue;\n"}}},
 		{"rust/use names a library, then the type", rust, []files{
 			{rOps: strings.Replace(rust[rOps], "crate::types", "serde_json", 1)}, {rOps: rust[rOps]}}},
 		{"rust/use names the standard library", rust, []files{
