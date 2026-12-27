@@ -326,11 +326,11 @@ func TestReviewPackWithholdsInCallerSource(t *testing.T) {
 func TestReviewFindingWithholdsMatchedSource(t *testing.T) {
 	const code = "package a\n\nfunc F(err error) error {\n\tif err == nil {\n\t\t// %s\n\t\treturn err\n\t}\n\treturn nil\n}\n"
 	dir := initReviewDiffGitRepo(t, map[string]string{"a.go": "package a\n"})
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.go"), fmt.Appendf(nil, code, diffTestToken), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.go"), fmt.Appendf(nil, code, strings.Repeat("-", 150)+" "+diffTestToken), 0o644))
 	pack := callReviewPack(t, indexedSiblingServer(t, dir), map[string]any{"scope": "unstaged", "include_pack": true, "format": "json"})
 	text := pack.Content[0].(mcp.TextContent).Text
 	require.Contains(t, text, `"rule":"go-inverted-err-check"`)
-	require.NotContains(t, text, diffTestToken)
+	require.NotContains(t, text, diffTestToken[:8], "the match text is cut within the token")
 }
 
 // TestReviewPatchMatchesSymbolsOnOriginalLines: withheld lines do not stop a
