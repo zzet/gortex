@@ -419,11 +419,25 @@ func (e *Engine) FindOverridesMinTier(methodID, minTier string) []*graph.Node {
 // FindOverridden returns the parent-class / interface methods that
 // the given method overrides (i.e. methodID -EdgeOverrides-> targets).
 func (e *Engine) FindOverridden(methodID string) []*graph.Node {
+	return e.FindOverriddenMinTier(methodID, "")
+}
+
+// FindOverriddenMinTier filters parent override edges by minimum origin tier.
+func (e *Engine) FindOverriddenMinTier(methodID, minTier string) []*graph.Node {
 	edges := e.g.GetOutEdges(methodID)
 	out := make([]*graph.Node, 0, len(edges))
 	for _, edge := range edges {
 		if edge.Kind != graph.EdgeOverrides {
 			continue
+		}
+		if minTier != "" {
+			origin := edge.Origin
+			if origin == "" {
+				origin = graph.DefaultOriginFor(edge.Kind, edge.Confidence, "")
+			}
+			if !graph.MeetsMinTier(origin, minTier) {
+				continue
+			}
 		}
 		if n := e.g.GetNode(edge.To); n != nil {
 			out = append(out, n)
