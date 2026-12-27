@@ -47,11 +47,26 @@ func (r *Resolver) inheritedMethod(e *graph.Edge, receiverType string, candidate
 	return nil
 }
 
+// typeQuestion is what an answer about a type depends on: the names that the asking
+// call sees, the type, and the method if the question is about one.
+type typeQuestion struct {
+	scope          resolverNameLookupScope
+	typeID, method string
+}
+
 // parentTypes returns the types that child inherits methods from. A Go
 // EdgeExtends is a defined type (`type X Y`), which gets no methods from Y.
 // Java keeps the superclass on the type node instead of in an edge.
 func (r *Resolver) parentTypes(e *graph.Edge, child *graph.Node) []*graph.Node {
 	var parents []*graph.Node
+	if r.parentsOfType != nil {
+		scope, _ := r.resolverNameScopeForEdge(e, "")
+		key := typeQuestion{scope: scope, typeID: child.ID}
+		if known, ok := r.parentsOfType[key]; ok {
+			return known
+		}
+		defer func() { r.parentsOfType[key] = parents }()
+	}
 	add := func(n *graph.Node) {
 		if n != nil && (n.Kind == graph.KindType || n.Kind == graph.KindInterface) {
 			parents = append(parents, n)

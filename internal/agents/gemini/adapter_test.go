@@ -55,3 +55,11 @@ func TestGeminiKeepsCommentedSettings(t *testing.T) {
 	env.Mode = agents.ModeGlobal
 	agentstest.AssertBrokenConfigBackedUp(t, New(), env, configPath(env))
 }
+
+// TestGeminiRejectsWrongTypedMCPServers keeps a wrongly typed mcpServers
+// value intact and stops setup instead of replacing it (#3286).
+func TestGeminiRejectsWrongTypedMCPServers(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	env.Mode = agents.ModeGlobal
+	agentstest.AssertRejectsWrongTypedMCPServers(t, New(), env, configPath(env), agents.ApplyOpts{})
+}

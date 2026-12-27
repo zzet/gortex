@@ -137,6 +137,8 @@ func TestMergeJSON_FailedBackupKeepsMalformedFile(t *testing.T) {
 	var logs bytes.Buffer
 	if _, err := MergeJSON(&logs, path, add, ApplyOpts{}); err == nil {
 		t.Error("a failed backup must be returned as an error")
+	} else if !strings.Contains(err.Error(), "original left unchanged") {
+		t.Errorf("the error must say that nothing was lost: %v", err)
 	}
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
 		t.Errorf("the malformed file must be left alone, got %q (err=%v)", got, err)

@@ -512,11 +512,17 @@ func decorateResultWithFreshness(res *mcp.CallToolResult, rider map[string]any) 
 	if asObj == nil {
 		return res
 	}
+	// The initial JSON budget or a field filter may already have removed the text.
+	if asObj["content"] == nil || asObj[budgetTruncatedKey] == true {
+		delete(rider, "content_freshness")
+	}
 	if existing, ok := asObj["freshness"].(map[string]any); ok {
 		for key, value := range rider {
 			existing[key] = value
 		}
+		reconcileFreshnessConsistency(existing)
 	} else {
+		reconcileFreshnessConsistency(rider)
 		asObj["freshness"] = rider
 	}
 	body, err := json.Marshal(asObj)
@@ -524,6 +530,51 @@ func decorateResultWithFreshness(res *mcp.CallToolResult, rider map[string]any) 
 		return res
 	}
 	return rebuildTextResult(res, string(body))
+}
+
+// reconcileFreshnessConsistency guarantees that an incomplete answer
+// (complete: false) never simultaneously claims fresh: true. When the route
+// wait succeeded but the tier answer itself is still pending/failed/incomplete,
+// fresh is downgraded to false and fresh_reason names the cause unless a more
+// specific reason is already set.
+func reconcileFreshnessConsistency(fields map[string]any) {
+	if len(fields) == 0 {
+		return
+	}
+	complete, hasComplete := fields["complete"].(bool)
+	if !hasComplete || complete {
+		return
+	}
+	if fresh, ok := fields["fresh"].(bool); ok && fresh {
+		fields["fresh"] = false
+		if reason, _ := fields["fresh_reason"].(string); reason == "" {
+			if state, _ := fields["graph_freshness"].(string); state != "" && state != "fresh" {
+				fields["fresh_reason"] = "graph_" + state
+			} else {
+				fields["fresh_reason"] = "incomplete_answer"
+			}
+		}
+	}
+}
+
+// syncReconciledFreshnessMeta mirrors a reconciled non-fresh rider (including
+// complete: false and graph_freshness) into the result _meta.freshness block
+// so _meta never disagrees with the body rider.
+func syncReconciledFreshnessMeta(res *mcp.CallToolResult, rider map[string]any) *mcp.CallToolResult {
+	if fresh, ok := rider["fresh"].(bool); !ok || fresh {
+		return res
+	}
+	sync := map[string]any{"fresh": false}
+	if reason, _ := rider["fresh_reason"].(string); reason != "" {
+		sync["fresh_reason"] = reason
+	}
+	if complete, ok := rider["complete"].(bool); ok && !complete {
+		sync["complete"] = false
+	}
+	if state, _ := rider["graph_freshness"].(string); state != "" {
+		sync["graph_freshness"] = state
+	}
+	return mergeFreshnessResultMeta(res, sync)
 }
 
 // Routed requests apply their view identity after the tier rider. Keep both
@@ -536,6 +587,7 @@ func mergeFreshnessResultMeta(res *mcp.CallToolResult, fields map[string]any) *m
 			fields = combined
 		}
 	}
+	reconcileFreshnessConsistency(fields)
 	return mergeResultMeta(res, map[string]any{"freshness": fields})
 }
 
@@ -577,6 +629,7 @@ func freshnessLineText(fields map[string]any) string {
 }
 
 func renderFreshnessLine(res *mcp.CallToolResult, fields map[string]any) *mcp.CallToolResult {
+	reconcileFreshnessConsistency(fields)
 	if looksLikeRenderedTextReadOrSearch(res) {
 		res = mergeFreshnessResultMeta(res, fields)
 	}
@@ -933,6 +986,12 @@ func (s *Server) decorateToolFreshnessChecked(ctx context.Context, name string, 
 		}
 	}
 	scope, ids, files := freshnessTargets(name, req)
+	var diskFile string
+	if name == "read_file" && res != nil && !res.IsError {
+		if file, ok := ctx.Value(diskReadFileKey{}).(*string); ok {
+			diskFile = *file
+		}
+	}
 	projected := false
 	var label relationFreshness
 	if scope != "" {
@@ -948,12 +1007,25 @@ func (s *Server) decorateToolFreshnessChecked(ctx context.Context, name string, 
 			fields := make(map[string]any)
 			label.apply(fields)
 			fields["freshness_scope"] = scope
+			if diskFile != "" {
+				fields["content_freshness"] = "exact"
+			}
 			res = decorateResultWithFreshness(res, fields)
 		}
 	}
 	beforeFileRiders := res
 	if !projected {
 		if rider := s.freshnessRiderFor(name, req); rider != nil {
+			if diskFile != "" && (rider["stale"] == true || label.state != "") {
+				// The mtime describes graph drift, not the source just read.
+				// Keep any stronger watcher verdict, including a failed tier.
+				delete(rider, "stale")
+				if label.state == "" {
+					label = relationFreshness{scope: "file", state: "pending", files: []string{diskFile}}
+				}
+				label.apply(rider)
+				rider["content_freshness"] = "exact"
+			}
 			res = decorateResultWithFreshness(res, rider)
 		}
 	}
@@ -1565,8 +1637,12 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 	var fields map[string]any
 	if json.Unmarshal([]byte(body), &fields) == nil && fields != nil {
 		rider, labelled := fields["freshness"].(map[string]any)
-		if !labelled {
+		if !labelled && !reviewPackWithTiers(req) {
 			return res
+		}
+		// The final budget pass may drop the file body but retain freshness.
+		if req.Params.Name == "read_file" {
+			delete(rider, "content_freshness")
 		}
 		// Step 1a: shed bulky optional pending_files before sacrificing any result rows.
 		if _, hasPending := rider["pending_files"]; hasPending {
@@ -1667,6 +1743,9 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 				}
 			}
 		}
+		if reviewPackWithTiers(req) && fields["pack"] != nil {
+			return fitReviewPackJSON(ctx, req, res, fields, budget)
+		}
 		// Never generically discard committed v:2 search_symbols rows; diff_context trims
 		// trailing symbols cleanly with an adjusted cursor before falling back.
 		if isCommittedSymbolPage(req, fields) {
@@ -1721,7 +1800,12 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 		return responseBudgetError(len(body), budget)
 	}
 	if strings.HasPrefix(body, wire.Tag) {
-		trimmed := trimGCXSections([]byte(body), budget, true)
+		var trimmed []byte
+		if reviewPackWithTiers(req) {
+			trimmed = trimReviewPackGCX([]byte(body), budget)
+		} else {
+			trimmed = trimGCXSections([]byte(body), budget, true)
+		}
 		if len(trimmed) <= budget {
 			return rebuildTextResult(res, string(trimmed))
 		}
