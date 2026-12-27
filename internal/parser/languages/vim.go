@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"bytes"
 	"regexp"
 	"strings"
 
@@ -15,12 +16,17 @@ import (
 // `s:` or `g:` scope, holds a `#`, or starts with a capital letter: the names of
 // built-in functions never do.
 var (
-	vimFunctionRe = regexp.MustCompile(`(?im)^[ \t]*fu(?:n|nc|nction)?!?\s+(?:s:|g:|b:|l:|<[sS][iI][dD]>)?([\w#.]+)`)
+	vimFunctionRe = regexp.MustCompile(`(?im)^[ \t]*fu(?:n(?:c(?:t(?:i(?:on?)?)?)?)?)?!?\s+(?:s:|g:|b:|l:|<[sS][iI][dD]>)?([\w#.]+)`)
 	vimLetRe      = regexp.MustCompile(`(?im)^[ \t]*let\s+(s:|g:|b:|l:|w:|t:)?(\w+)`)
 	vimSourceRe   = regexp.MustCompile(`(?im)^[ \t]*so(?:urce|u)?\s+(\S+)`)
 	vimCommandRe  = regexp.MustCompile(`(?im)^[ \t]*com(?:m|mand)?!?\s+(?:-\S+\s+)*(\w+)`)
 	vimCallRe     = regexp.MustCompile(`([sgSG]:|<[sS][iI][dD]>)?([A-Za-z_][\w#.]*)\(`)
 )
+
+// vimFunctionEnds holds `endfunction` and its abbreviations.
+var vimFunctionEnds = []string{
+	"endfunction", "endfunctio", "endfuncti", "endfunct", "endfunc", "endfun", "endfu", "endf",
+}
 
 // VimExtractor extracts VimScript source using regex.
 type VimExtractor struct{}
@@ -67,7 +73,7 @@ func (e *VimExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 	for _, m := range vimFunctionRe.FindAllSubmatchIndex(src, -1) {
 		name := string(src[m[2]:m[3]])
 		line := lineAt(src, m[0])
-		add(name, graph.KindFunction, line, findKeywordBlockEnd(lines, line, "endfunction", "endfun", "endf"))
+		add(name, graph.KindFunction, line, findKeywordBlockEnd(lines, line, vimFunctionEnds...))
 	}
 	funcRanges := buildFuncRanges(result)
 	for _, m := range vimLetRe.FindAllSubmatchIndex(src, -1) {
@@ -95,16 +101,21 @@ func (e *VimExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 	}
 
 	code := []byte(strings.Join(blankVimText(lines), "\n"))
+	lineStarts := lineStartOffsets(code)
 	for _, m := range vimCallRe.FindAllSubmatchIndex(code, -1) {
 		name := string(code[m[4]:m[5]])
 		scoped := m[2] >= 0
-		if m[0] > 0 && strings.IndexByte(":.&", code[m[0]-1]) >= 0 || m[0] > 0 && isVimWordByte(code[m[0]-1]) {
+		if m[0] > 0 && isVimWordByte(code[m[0]-1]) {
+			continue
+		}
+		if !scoped && m[0] > 0 && strings.IndexByte(":.&", code[m[0]-1]) >= 0 &&
+			!bytes.HasSuffix(code[:m[0]], []byte("..")) && !bytes.HasSuffix(code[:m[0]], []byte("&&")) {
 			continue // a method or a function reference in a variable, as in l:Done()
 		}
 		if !scoped && !strings.Contains(name, "#") && (name[0] < 'A' || name[0] > 'Z') {
 			continue // a built-in function
 		}
-		line := lineAt(code, m[0])
+		line := lineForOffset(lineStarts, m[0])
 		callerID := findEnclosingFunc(funcRanges, line)
 		if callerID == "" || callerID == filePath+"::"+name {
 			continue

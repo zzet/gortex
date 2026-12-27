@@ -108,3 +108,36 @@ let top = 1
 		"unresolved::obj.go":      "plugin.vim::foo#bar#Run",
 	}, callers)
 }
+
+func TestVimExtractor_FunctionEnds(t *testing.T) {
+	for _, end := range []string{"endf", "endfu", "endfun", "endfunc", "endfunct", "endfunction"} {
+		src := []byte("func s:run()\n  let count = 1\n  call s:go()\n" + end + "\nlet top = 1\n")
+		res, err := NewVimExtractor().Extract("run.vim", src)
+		require.NoError(t, err)
+		require.Len(t, res.Nodes, 3, end)
+		assert.Equal(t, 4, res.Nodes[1].EndLine, end)
+		assert.Equal(t, "top", res.Nodes[2].Name, end)
+	}
+}
+
+func TestVimExtractor_CallsWithoutBlanks(t *testing.T) {
+	src := []byte(`function! Join(a)
+  return 'x'.s:name().a:a..s:suffix()..Upper(1).a:a.Method()
+endfunction
+function! Both(x)
+  return a:x&&s:valid()&&Known(2)
+endfunction
+`)
+	res, err := NewVimExtractor().Extract("join.vim", src)
+	require.NoError(t, err)
+	var calls []string
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeCalls {
+			calls = append(calls, ed.To)
+		}
+	}
+	assert.Equal(t, []string{
+		"unresolved::name", "unresolved::suffix", "unresolved::Upper",
+		"unresolved::valid", "unresolved::Known",
+	}, calls)
+}
