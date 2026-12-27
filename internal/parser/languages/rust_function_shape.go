@@ -270,6 +270,7 @@ func emitRustTypeUseEdges(ownerID, typeText, filePath string, line int, result *
 }
 
 func emitRustGenericParamNodes(ownerID string, funcNode *sitter.Node, src []byte, filePath string, result *parser.ExtractionResult) {
+	index := 0
 	visitRustTypeParams(funcNode, src, func(decl *sitter.Node, tp map[string]string) {
 		name := tp["name"]
 		start, end := decl.StartPoint(), decl.EndPoint()
@@ -277,7 +278,8 @@ func emitRustGenericParamNodes(ownerID string, funcNode *sitter.Node, src []byte
 		gpID := ownerID + "#tparam:" + name
 		// Declaration order, so consumers can align a type's
 		// arguments with these parameters without guessing.
-		meta := map[string]any{"rust_tparam_index": i}
+		meta := map[string]any{"rust_tparam_index": index}
+		index++
 		if b := tp["bound"]; b != "" {
 			meta["bound"] = b
 		}

@@ -597,7 +597,7 @@ func applyRustProjections(calls []rustDeferredCall, root *sitter.Node, src []byt
 		if c.viaMacro != "" || c.isMacro {
 			continue
 		}
-		if rec := scanner.bySpan[c.callSpan]; rec != nil {
+		if rec := scanner.bySpan[rustSpanOf(c.callContext)]; rec != nil {
 			c.projection = rec.evidence()
 		} else if scanner.aborted {
 			c.projection.Incomplete = true

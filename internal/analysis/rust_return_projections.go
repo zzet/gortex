@@ -765,6 +765,8 @@ func (c *rustProjectionChecker) typeParamsOf(candidate *graph.Node) (names []str
 		name  string
 		index int
 		ok    bool
+		line  int
+		col   int
 	}
 	var params []param
 	seen := map[string]bool{}
@@ -778,7 +780,7 @@ func (c *rustProjectionChecker) typeParamsOf(candidate *graph.Node) (names []str
 		}
 		seen[pn.Name] = true
 		idx, ok := rustTparamIndex(pn)
-		params = append(params, param{pn.Name, idx, ok})
+		params = append(params, param{name: pn.Name, index: idx, ok: ok, line: pn.StartLine, col: pn.StartColumn})
 	}
 	if len(params) == 0 {
 		return nil, true
@@ -792,10 +794,33 @@ func (c *rustProjectionChecker) typeParamsOf(candidate *graph.Node) (names []str
 		used[p.index] = true
 	}
 	if !indexed {
-		for _, p := range params {
-			names = append(names, p.name)
+		// Fall back to declaration spans: generic-param nodes carry
+		// their declaring positions, which order strictly unless the
+		// index predates column recording (all-zero columns).
+		slices.SortFunc(params, func(a, b param) int {
+			if a.line != b.line {
+				return a.line - b.line
+			}
+			return a.col - b.col
+		})
+		strict := true
+		for i := 1; i < len(params); i++ {
+			if params[i].line < params[i-1].line || params[i].line == params[i-1].line && params[i].col <= params[i-1].col {
+				strict = false
+			}
 		}
-		return names, false
+		if strict && !(params[0].col == 0 && len(params) > 1 && params[0].line == params[1].line) {
+			for i, p := range params {
+				params[i].index = i
+				params[i].ok = true
+			}
+			indexed = true
+		} else {
+			for _, p := range params {
+				names = append(names, p.name)
+			}
+			return names, false
+		}
 	}
 	names = make([]string, len(params))
 	for _, p := range params {
