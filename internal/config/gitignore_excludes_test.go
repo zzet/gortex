@@ -389,6 +389,28 @@ func TestCoreExcludesFileSetting(t *testing.T) {
 	assert.Equal(t, filepath.Join(root, "second"), got)
 }
 
+// Git section names are not case-sensitive, and its documentation writes
+// `includeIf` in camel case.
+func TestCoreExcludesFile_SectionNameCase(t *testing.T) {
+	for name, config := range map[string]string{
+		"core":      "[Core]\n\texcludesFile = case-ignore\n",
+		"include":   "[Include]\n\tpath = extra.cfg\n",
+		"includeIf": "[includeIf \"gitdir:/Some/Path/\"]\n\tpath = extra.cfg\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			mkGitRepo(t, root)
+			require.NoError(t, os.WriteFile(filepath.Join(root, ".git", "config"), []byte(config), 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(root, ".git", "extra.cfg"),
+				[]byte("[core]\n\texcludesFile = case-ignore\n"), 0o644))
+
+			got, ok := coreExcludesFileSetting(root)
+			require.True(t, ok)
+			assert.Equal(t, filepath.Join(root, "case-ignore"), got)
+		})
+	}
+}
+
 // A self-referential include chain must terminate rather than spin.
 func TestCoreExcludesFile_IncludeLoopTerminates(t *testing.T) {
 	root := t.TempDir()

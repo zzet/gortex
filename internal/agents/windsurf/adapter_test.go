@@ -83,7 +83,7 @@ func TestWindsurfLegacyConfigKeepsUserServers(t *testing.T) {
 			legacy:  `{"mcpServers": {` + mine + `}}`,
 			opts:    agents.ApplyOpts{Force: true},
 			want:    `{"mcpServers": {` + mine + `}}`,
-			wantLog: "left everything else",
+			wantLog: "has no gortex entry, left unchanged",
 		},
 		{
 			name:    "force moves a file with only the gortex entry",
@@ -103,6 +103,13 @@ func TestWindsurfLegacyConfigKeepsUserServers(t *testing.T) {
 			legacy: `{"mcpServers": {` + mine + `, ` + gortex + `}}`,
 			opts:   agents.ApplyOpts{Force: true, DryRun: true},
 			want:   `{"mcpServers": {` + mine + `, ` + gortex + `}}`,
+		},
+		{
+			name:    "dry run with only the gortex entry",
+			legacy:  `{"mcpServers": {` + gortex + `}}`,
+			opts:    agents.ApplyOpts{Force: true, DryRun: true},
+			want:    `{"mcpServers": {` + gortex + `}}`,
+			wantLog: "would move legacy Windsurf config",
 		},
 		{
 			name:    "without force",
@@ -145,4 +152,11 @@ func TestWindsurfLegacyConfigKeepsUserServers(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestWindsurfRejectsWrongTypedMCPServers keeps a wrongly typed mcpServers
+// value intact and stops setup instead of replacing it (#3286).
+func TestWindsurfRejectsWrongTypedMCPServers(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	agentstest.AssertRejectsWrongTypedMCPServers(t, New(), env, currentConfigPath(env.Home), agents.ApplyOpts{})
 }

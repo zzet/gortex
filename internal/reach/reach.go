@@ -1484,11 +1484,9 @@ func Lookup(g graph.Store, seedID string) (d1, d2, d3 []Entry, hit bool) {
 	return d1, d2, d3, hit && !status.Incomplete()
 }
 
-// LookupCached reads an already-published record without triggering BFS.
-// Whole-repository ranking calls this form: lazily expanding reach for every
-// candidate is an accidental eager index build and can issue hundreds of
-// thousands of SQLite queries. Missing records fail closed to the caller's
-// direct-fan-in fallback. The status has the same meaning as in LookupContext.
+// LookupCached reads an already-published record without triggering BFS. A miss
+// says nothing about how far the seed reaches. The status has the same meaning
+// as in LookupContext.
 func LookupCached(g graph.Store, seedID string) (d1, d2, d3 []Entry, hit bool, status Status) {
 	if g == nil {
 		return nil, nil, nil, false, Status{}

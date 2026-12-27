@@ -12,8 +12,8 @@ func TestJavaExtractor_EnumAndRecordConstructors(t *testing.T) {
 	}{
 		{"top-level enum", "enum Color { RED; Color(){} }", "A.java::Color.<init>", "Color", "A.java::Color"},
 		{"nested enum", "class Outer {\n  enum Color { RED; Color(){} }\n}", "A.java::Color.<init>", "Color", "A.java::Color"},
-		{"record", "record P(int x) { P(int x, int y){ this(x); } }", "A.java::P.<init>", "P", ""},
-		{"nested record", "class Outer {\n  record P(int x) { P(int x, int y){ this(x); } }\n}", "A.java::P.<init>", "P", ""},
+		{"record", "record P(int x) { P(int x, int y){ this(x); } }", "A.java::P.<init>", "P", "A.java::P"},
+		{"nested record", "class Outer {\n  record P(int x) { P(int x, int y){ this(x); } }\n}", "A.java::P.<init>", "P", "A.java::P"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -61,8 +61,8 @@ func TestJavaExtractor_NestedEnumAndRecordMembers(t *testing.T) {
 	}
 	for _, tc := range []struct{ id, receiver, memberOf string }{
 		{"A.java::Color.code", "Color", "A.java::Color"},
-		{"A.java::Point.count", "Point", ""},
-		{"A.java::twice", "Point", ""},
+		{"A.java::Point.count", "Point", "A.java::Point"},
+		{"A.java::twice", "Point", "A.java::Point"},
 	} {
 		receiver, found := receivers[tc.id]
 		if !found {
@@ -91,7 +91,7 @@ record R(int x) { static int c; }`)
 	}
 	for _, tc := range []struct{ id, receiver, memberOf string }{
 		{"A.java::E.n", "E", "A.java::E"},
-		{"A.java::R.c", "R", ""},
+		{"A.java::R.c", "R", "A.java::R"},
 	} {
 		receiver, found := receivers[tc.id]
 		if !found {

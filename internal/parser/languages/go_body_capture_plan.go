@@ -426,8 +426,8 @@ func emitGoFunctionShapeWithCapturePlan(ownerID string, defNode *sitter.Node, pa
 		params[receiver] = receiverType
 	}
 	visible := imports
-	for name := range params { // as for calls, they hide a name that is only assumed for an import
-		if path := imports[name]; path != "" && goNameBeforeMajorVersion(path) == name {
+	for name := range params { // as for calls, they hide an import of the same name
+		if imports[name] != "" {
 			visible = maps.Clone(visible)
 			delete(visible, name)
 		}

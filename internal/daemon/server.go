@@ -21,6 +21,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/localizationauth"
 	"github.com/zzet/gortex/internal/platform"
 )
 
@@ -644,6 +645,8 @@ func (s *Server) handshake(conn net.Conn, reader *bufio.Reader) (*Session, error
 	}
 	if h.Mode == ModeMCP && h.Role == RoleHook && s.currentDispatcher() != nil {
 		ack.HookBatchEvidence = "v2"
+		ack.HookBatchReceipt = true
+		ack.HookBatchReceiptRootSHA256 = localizationauth.BatchReceiptRootDigest()
 	}
 	// Stamp warmup state so the client can tell a still-warming daemon from a
 	// ready one. The session is established either way — Warming is advisory.
