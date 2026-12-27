@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -750,4 +751,30 @@ func TestReviewDowngradesBlockWhenCoverageIncomplete(t *testing.T) {
 		require.Contains(t, rep.Summary, "coverage incomplete")
 		require.NotContains(t, rep.Summary, "downgraded from BLOCK")
 	})
+}
+
+// TestFlowShowsModelThePackView: every prompt is made from the view a pack is
+// rendered from, also the one that asks for the line of a finding.
+func TestFlowShowsModelThePackView(t *testing.T) {
+	const diff = "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1,2 @@\n package a\n+var made = \"%s\"\n"
+	view := ChangeViewFromDiff("", fmt.Sprintf(diff, "made-up-value"))
+	view.PackView = func() *ChangeView {
+		return view.Redacted(fmt.Sprintf(diff, "withheld"), func(_, content string) string { return content })
+	}
+	var prompts []string
+	gen := func(_ context.Context, prompt string, _ int) (string, error) {
+		prompts = append(prompts, prompt)
+		if len(prompts) > 1 {
+			return "2", nil
+		}
+		return `[{"file":"a.go","snippet":"nothing like it","message":"m","severity":"warning","category":"style"}]`, nil
+	}
+	report, err := Run(context.Background(), nil, gen, Options{
+		DiffResult: diffFromView(view), ChangeView: view, DiffProvided: true, Diff: diff, Rules: testResolver(t), UseLLM: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, prompts, 2)
+	require.Contains(t, prompts[1], `2: var made = "withheld"`)
+	require.NotContains(t, strings.Join(prompts, "\n"), "made-up-value")
+	require.Equal(t, 2, report.Findings[0].Line)
 }

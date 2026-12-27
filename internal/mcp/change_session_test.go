@@ -947,7 +947,7 @@ func TestChangeSessionPendingCheckout(t *testing.T) {
 	require.NoError(t, os.MkdirAll(root, 0o755))
 	path := filepath.Join(root, "edit.go")
 	require.NoError(t, os.WriteFile(path, []byte("package sample\n\nfunc Before() {}\n"), 0o600))
-	mustGit(t, root, "init")
+	stack.initWorktreeGit(t)
 	mustGit(t, root, "add", ".")
 	mustGit(t, root, "commit", "-m", "baseline")
 	require.NoError(t, os.WriteFile(path, []byte("package sample\n\nfunc After() {}\n"), 0o600))

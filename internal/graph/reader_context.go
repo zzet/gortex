@@ -135,7 +135,8 @@ func (v *OverlaidView) FindNodesByNameContainingContext(ctx context.Context, sub
 }
 
 // FindNodesByNameContainingFilteredContext applies scope and upper-layer
-// ownership before either layer consumes the candidate budget.
+// ownership before either layer consumes the candidate budget, then returns
+// the smallest node IDs across the layer and visible base, cut at the limit.
 func (v *OverlaidView) FindNodesByNameContainingFilteredContext(ctx context.Context, substr string, limit int, filter NameSearchFilter) ([]*Node, error) {
 	ctx = normalizeNameLookupContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -145,7 +146,7 @@ func (v *OverlaidView) FindNodesByNameContainingFilteredContext(ctx context.Cont
 		return nil, nil
 	}
 	needle := strings.ToLower(substr)
-	var out []*Node
+	var layerNodes []*Node
 	if v.layer != nil {
 		switch bounded := v.layer.(type) {
 		case layerFoldedNameContextVisitor:
@@ -159,11 +160,11 @@ func (v *OverlaidView) FindNodesByNameContainingFilteredContext(ctx context.Cont
 				if !filter.Allows(node) {
 					return true
 				}
-				out = append(out, node)
-				return limit <= 0 || len(out) < limit
+				layerNodes = append(layerNodes, node)
+				return limit <= 0 || len(layerNodes) < limit
 			})
 			if err != nil {
-				return out, err
+				return layerNodes, err
 			}
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -181,8 +182,8 @@ func (v *OverlaidView) FindNodesByNameContainingFilteredContext(ctx context.Cont
 				if !filter.Allows(node) {
 					return true
 				}
-				out = append(out, node)
-				return limit <= 0 || len(out) < limit
+				layerNodes = append(layerNodes, node)
+				return limit <= 0 || len(layerNodes) < limit
 			})
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -206,53 +207,45 @@ func (v *OverlaidView) FindNodesByNameContainingFilteredContext(ctx context.Cont
 					if !filter.Allows(node) {
 						continue
 					}
-					out = append(out, node)
-					if limit > 0 && len(out) >= limit {
-						return out[:limit], nil
-					}
+					layerNodes = append(layerNodes, node)
 				}
 			}
 		}
-		if limit > 0 && len(out) >= limit {
-			return out[:limit], nil
-		}
 	}
 	if v.base == nil {
-		return out, ctx.Err()
+		return smallestNameMatches(layerNodes, nil, limit), ctx.Err()
 	}
 	baseFilter := filter
 	baseFilter.Accept = func(node *Node) bool { return v.baseNodeVisible(node) && filter.Allows(node) }
 	if _, ok := v.base.(FilteredContainingNameReader); ok {
+		// The base supplies its own smallest `limit` visible IDs; an ID the
+		// layer contributes can rank anywhere among them.
 		remaining := 0
 		if limit > 0 {
-			remaining = limit - len(out)
+			remaining = limit
 		}
 		candidates, err := FindNodesByNameContainingFilteredContext(ctx, v.base, substr, remaining, baseFilter)
-		return append(out, candidates...), err
+		return smallestNameMatches(layerNodes, candidates, limit), err
 	}
 	if limit <= 0 {
 		candidates, err := FindNodesByNameContainingContext(ctx, v.base, substr, 0)
 		if err != nil {
-			return out, err
+			return smallestNameMatches(layerNodes, nil, limit), err
 		}
+		var baseNodes []*Node
 		for _, node := range candidates {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			if baseFilter.Allows(node) {
-				out = append(out, node)
+				baseNodes = append(baseNodes, node)
 			}
 		}
-		return out, ctx.Err()
+		return smallestNameMatches(layerNodes, baseNodes, limit), ctx.Err()
 	}
 
-	overlayLen := len(out)
-	remaining := limit - overlayLen
-	if remaining <= 0 {
-		return out[:limit], nil
-	}
 	maxInt := int(^uint(0) >> 1)
-	fetch := remaining
+	fetch := limit
 	if fetch < maxInt/2 {
 		fetch *= 2
 	} else {
@@ -261,9 +254,9 @@ func (v *OverlaidView) FindNodesByNameContainingFilteredContext(ctx context.Cont
 	for {
 		candidates, err := FindNodesByNameContainingContext(ctx, v.base, substr, fetch)
 		if err != nil {
-			return out, err
+			return smallestNameMatches(layerNodes, nil, limit), err
 		}
-		out = out[:overlayLen]
+		baseNodes := make([]*Node, 0, min(limit, len(candidates)))
 		for _, node := range candidates {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -271,13 +264,13 @@ func (v *OverlaidView) FindNodesByNameContainingFilteredContext(ctx context.Cont
 			if !baseFilter.Allows(node) {
 				continue
 			}
-			out = append(out, node)
-			if len(out) >= limit {
-				return out[:limit], nil
+			baseNodes = append(baseNodes, node)
+			if len(baseNodes) >= limit {
+				break
 			}
 		}
-		if len(candidates) < fetch || fetch == maxInt {
-			return out, ctx.Err()
+		if len(baseNodes) >= limit || len(candidates) < fetch || fetch == maxInt {
+			return smallestNameMatches(layerNodes, baseNodes, limit), ctx.Err()
 		}
 		if fetch > maxInt/2 {
 			fetch = maxInt

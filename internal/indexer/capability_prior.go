@@ -2,6 +2,8 @@ package indexer
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -39,6 +41,9 @@ type capabilityPrior struct {
 	// fnValue is the files' fn-value state (resolver.FnValuePrior), so the
 	// derived framework pass re-resolves only what the save can have moved.
 	fnValue *resolver.FnValuePrior
+	// values are names of function values, by the function that has them, that lost
+	// their link with a parked read (resolver.ResolveFnValuesAgain).
+	values map[string]map[string]struct{}
 	// factoryChain is the files' factory-chain state
 	// (resolver.FactoryChainPrior): the chains that failed before a save that
 	// kept every declaration are not walked again.
@@ -53,8 +58,9 @@ type capabilityPrior struct {
 	// are compared relative to it, so a save that only moves a method (a line
 	// typed above it) leaves its input, and its rows, as they were.
 	starts map[string]int
-	// hierarchy is the implements/overrides rows recorded at the files,
-	// republished when the save left their hierarchy as it was
+	// hierarchy is the implements/overrides rows recorded at the files and the
+	// overrides rows other files record into them, republished when the save
+	// left their hierarchy as it was
 	// (DerivedInvalidationPlan.HierarchyUnchanged).
 	hierarchy []*graph.Edge
 }
@@ -68,6 +74,7 @@ func newCapabilityPrior() *capabilityPrior {
 		restoration:  make(map[string]map[string]struct{}),
 		inputs:       make(map[string]string),
 		fnValue:      resolver.NewFnValuePrior(),
+		values:       make(map[string]map[string]struct{}),
 		factoryChain: resolver.NewFactoryChainPrior(),
 		fullInputs:   make(map[string]string),
 		rows:         make(map[string][]*graph.Edge),
@@ -79,13 +86,7 @@ func newCapabilityPrior() *capabilityPrior {
 // outgoing rows the way the per-save pass computes the new set: every field
 // it writes directly (a writes edge to a target the capability rows record as
 // a field access) and every field an accesses_field row records as written
-// (directly, or indirectly through a receiver call).
-//
-// The accesses_field rows alone are not that set: a source that both reads
-// and writes one field keeps a single direct row for it, and the whole-index
-// derivation keeps the read (capabilityRepresentativeLess), so a set read off
-// the rows misses the field and every save of such a method looked like a
-// change of its mutated set, expanding to every transitive receiver caller.
+// (access "write" or "read,write", directly or through a receiver call).
 func capabilityFieldWrites(out []*graph.Edge) map[string]struct{} {
 	fields := make(map[string]struct{})
 	set := make(map[string]struct{})
@@ -199,7 +200,20 @@ func capabilityAccessIsWrite(edge *graph.Edge) bool {
 		return false
 	}
 	access, _ := edge.Meta["access"].(string)
-	return access == "write"
+	return access == "write" || access == "read,write"
+}
+
+func mergeFieldAccess(a, b string) string {
+	if a == "" {
+		return b
+	}
+	if b == "" || a == b {
+		return a
+	}
+	if (a == "read" && b == "write") || (a == "write" && b == "read") || a == "read,write" || b == "read,write" {
+		return "read,write"
+	}
+	return a
 }
 
 // captureCapabilityPrior reads the capability state of the structural stages
@@ -265,13 +279,20 @@ func captureCapabilityPrior(
 				writes[target] = struct{}{}
 			}
 			for _, edge := range view.inByNode[node.ID] {
-				if edge == nil || edge.Kind != graph.EdgeAccessesField || edge.From == "" {
+				if edge == nil || edge.From == "" || edge.Kind != graph.EdgeAccessesField && edge.Kind != graph.EdgeOverrides {
 					continue
 				}
 				if _, inside := prior.priorIDs[edge.From]; inside {
 					continue
 				}
 				if _, kept := carriedSet[edge]; kept {
+					continue
+				}
+				if edge.Kind == graph.EdgeOverrides {
+					// The eviction takes the row with the method it overrides,
+					// and no pass of this save reads the file that records it.
+					c := *edge
+					prior.hierarchy = append(prior.hierarchy, &c)
 					continue
 				}
 				targets := prior.restoration[edge.From]
@@ -286,6 +307,25 @@ func captureCapabilityPrior(
 		}
 	}
 	return prior
+}
+
+// restoreSourcesOf adds the sources of parked field uses whose former target,
+// and with it their accesses_field row, stays in the graph.
+func (p *capabilityPrior) restoreSourcesOf(parked []graph.EdgeReindex) {
+	for _, move := range parked {
+		if move.Edge.Kind != graph.EdgeReads && move.Edge.Kind != graph.EdgeWrites {
+			continue
+		}
+		if _, replaced := p.priorIDs[move.OldTo]; !replaced && p.restoration[move.Edge.From] == nil {
+			p.restoration[move.Edge.From] = make(map[string]struct{})
+		}
+		if move.OldKind == graph.EdgeReferences { // a read that led to a method
+			if p.values[move.Edge.From] == nil {
+				p.values[move.Edge.From] = make(map[string]struct{})
+			}
+			p.values[move.Edge.From][strings.TrimPrefix(graph.UnresolvedName(move.Edge.To), "*.")] = struct{}{}
+		}
+	}
 }
 
 func (p *capabilityPrior) merge(other *capabilityPrior) *capabilityPrior {
@@ -330,7 +370,7 @@ func (p *capabilityPrior) merge(other *capabilityPrior) *capabilityPrior {
 	p.hierarchy = append(p.hierarchy, other.hierarchy...)
 	for _, pair := range []struct {
 		dst, src map[string]map[string]struct{}
-	}{{p.writes, other.writes}, {p.restoration, other.restoration}} {
+	}{{p.writes, other.writes}, {p.restoration, other.restoration}, {p.values, other.values}} {
 		for id, targets := range pair.src {
 			merged := pair.dst[id]
 			if merged == nil {
@@ -346,15 +386,19 @@ func (p *capabilityPrior) merge(other *capabilityPrior) *capabilityPrior {
 }
 
 // hierarchyNow is the hierarchy rows, each moved by as many lines as the save
-// moved the type or method it belongs to.
+// moved the type or method it belongs to. A row into these files whose method
+// is gone stays away.
 func (p *capabilityPrior) hierarchyNow(g graph.Store) []*graph.Edge {
-	ids := make([]string, 0, len(p.hierarchy))
+	ids := make([]string, 0, 2*len(p.hierarchy))
 	for _, edge := range p.hierarchy {
-		ids = append(ids, edge.From)
+		ids = append(ids, edge.From, edge.To)
 	}
 	nodes := g.GetNodesByIDs(ids)
 	rows := make([]*graph.Edge, 0, len(p.hierarchy))
 	for _, edge := range p.hierarchy {
+		if _, ours := p.priorIDs[edge.To]; ours && (nodes[edge.To] == nil || nodes[edge.From] == nil) {
+			continue
+		}
 		start, known := p.starts[edge.From]
 		if node := nodes[edge.From]; known && node != nil && node.StartLine != start {
 			moved := *edge
@@ -373,24 +417,36 @@ func (p *capabilityPrior) hierarchyNow(g graph.Store) []*graph.Edge {
 // the second eviction deleted. What p holds for a node the mutations changed
 // is not reused: every reader compares it with the node as it is now.
 //
-// It is nil when the two do not cover the same files.
+// When the two do not cover the same files, only their function values are
+// kept, and it covers no file. Which of several functions of one name a value
+// is linked to can depend on the order of the stored rows, so a new choice
+// after the save could be another one.
 func (p *capabilityPrior) followedBy(next *capabilityPrior) *capabilityPrior {
-	if p == nil || next == nil || !sameStringSet(p.files, next.files) {
+	if p == nil || next == nil {
 		return nil
 	}
+	fnValue := p.fnValue.FollowedBy(next.fnValue)
+	if !sameStringSet(p.files, next.files) {
+		return &capabilityPrior{fnValue: fnValue, values: joinedSets(p.values, next.values)}
+	}
 	merged := *p
-	merged.restoration = make(map[string]map[string]struct{}, len(p.restoration)+len(next.restoration))
-	for _, restoration := range []map[string]map[string]struct{}{p.restoration, next.restoration} {
-		for id, targets := range restoration {
-			if merged.restoration[id] == nil {
-				merged.restoration[id] = make(map[string]struct{}, len(targets))
+	merged.fnValue = fnValue
+	merged.values = joinedSets(p.values, next.values)
+	merged.restoration = joinedSets(p.restoration, next.restoration)
+	return &merged
+}
+
+func joinedSets(a, b map[string]map[string]struct{}) map[string]map[string]struct{} {
+	joined := make(map[string]map[string]struct{}, len(a)+len(b))
+	for _, sets := range []map[string]map[string]struct{}{a, b} {
+		for id, set := range sets {
+			if joined[id] == nil {
+				joined[id] = make(map[string]struct{}, len(set))
 			}
-			for target := range targets {
-				merged.restoration[id][target] = struct{}{}
-			}
+			maps.Copy(joined[id], set)
 		}
 	}
-	return &merged
+	return joined
 }
 
 // covers reports whether the prior was captured for every file of a derived
@@ -406,6 +462,22 @@ func (p *capabilityPrior) covers(files []string) bool {
 		}
 	}
 	return true
+}
+
+// fnValues is the state of the function values before the mutations of plan, or
+// nil if it isn't known for a file that they re-parsed or deleted. The other
+// files of the plan declare what they did.
+func (p *capabilityPrior) fnValues(g graph.Store, plan DerivedInvalidationPlan) *resolver.FnValuePrior {
+	if p == nil || !p.fnValue.Covers(plan.structuralFiles) {
+		return nil
+	}
+	if others := filesExcept(plan.Files, plan.structuralFiles); len(others) > 0 {
+		nodes := g.GetFileNodesByPaths(others)
+		if slices.ContainsFunc(others, func(f string) bool { return len(nodes[f]) == 0 }) {
+			return nil
+		}
+	}
+	return p.fnValue
 }
 
 func (idx *Indexer) resetCapabilityPrior() {

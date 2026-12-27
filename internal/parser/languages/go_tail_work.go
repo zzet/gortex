@@ -31,14 +31,16 @@ type goReferenceFact struct {
 	kind, parentKind, name string
 }
 type goReferenceScope struct {
-	lang, fileID      string
-	functions, values map[string]bool
-	ranges            []funcRange
+	lang, fileID string
+	// functions holds the functions and the methods, plainFunctions the
+	// functions alone.
+	functions, plainFunctions, values map[string]bool
+	ranges                            []funcRange
 }
 
 func collectGoTailWork(root *sitter.Node, src []byte, result *parser.ExtractionResult, filePath string, ranges []funcRange) goTailWork {
 	work := goTailWork{typeParams: map[string]bool{}}
-	work.referenceScope = goReferenceScope{functions: map[string]bool{}, values: map[string]bool{}, ranges: ranges}
+	work.referenceScope = goReferenceScope{functions: map[string]bool{}, plainFunctions: map[string]bool{}, values: map[string]bool{}, ranges: ranges}
 	scope := &work.referenceScope
 	for _, n := range result.Nodes {
 		if n == nil || n.FilePath != filePath {
@@ -54,6 +56,9 @@ func collectGoTailWork(root *sitter.Node, src []byte, result *parser.ExtractionR
 			}
 		case graph.KindFunction, graph.KindMethod:
 			scope.functions[n.Name] = true
+			if n.Kind == graph.KindFunction {
+				scope.plainFunctions[n.Name] = true
+			}
 		case graph.KindConstant, graph.KindVariable:
 			if isDistinctiveConstName(n.Name) {
 				scope.values[n.Name] = true

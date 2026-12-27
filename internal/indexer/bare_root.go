@@ -73,7 +73,7 @@ func IsBareRepoRoot(root string) bool {
 // listing the worktrees with the command to run in one of them.
 //
 // Worktrees git lists as prunable or whose directory is gone are not
-// candidates.
+// candidates, and neither is a folder that does not name its worktree entry.
 func ResolveBareRootWorktree(ctx context.Context, root string) (*BareRootWorktree, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
@@ -93,6 +93,10 @@ func ResolveBareRootWorktree(ctx context.Context, root string) (*BareRootWorktre
 	var candidates []gitstate.WorktreeRecord
 	for _, record := range inv.Records {
 		if record.Bare || !record.RootAccessible || record.Prunable {
+			continue
+		}
+		if !record.IsMain && (record.AdminName == "" ||
+			gitstate.VerifyWorktreeLink(record.Path, gitDirFor(inv, &record)) != nil) {
 			continue
 		}
 		candidates = append(candidates, record)

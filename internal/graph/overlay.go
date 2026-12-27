@@ -696,15 +696,17 @@ func (v *OverlaidView) FindNodesByName(name string) []*Node {
 }
 
 // FindNodesByNameContaining merges overlay-touched name hits with the
-// base result, then re-applies the same ownership mask FindNodesByName
-// does. Order is overlay-first, then base; the limit caps the merged
-// total. Empty substr or both layers nil returns nil.
+// base result, re-applies the same ownership mask FindNodesByName does,
+// and returns the smallest node IDs across both, cut at the limit. The
+// ID order matches a single index of the composed tree, so a caller that
+// sorts a bounded page (the substring fill) sees the same names whichever
+// layer a match lives in. Empty substr or both layers nil returns nil.
 func (v *OverlaidView) FindNodesByNameContaining(substr string, limit int) []*Node {
 	if substr == "" {
 		return nil
 	}
 	needle := strings.ToLower(substr)
-	var out []*Node
+	var layerNodes []*Node
 	if v.layer != nil {
 		if bounded, ok := v.layer.(interface {
 			VisitNodesByNameContainingFolded(string, func(*Node) bool)
@@ -713,46 +715,37 @@ func (v *OverlaidView) FindNodesByNameContaining(substr string, limit int) []*No
 				if node == nil || node.Name == "" || !strings.Contains(strings.ToLower(node.Name), needle) {
 					return true
 				}
-				out = append(out, node)
-				return limit <= 0 || len(out) < limit
+				layerNodes = append(layerNodes, node)
+				return limit <= 0 || len(layerNodes) < limit
 			})
-			if limit > 0 && len(out) >= limit {
-				return out[:limit]
-			}
 		} else {
 			// In-memory and third-party layers retain the name-bucket fallback.
 			for name, bucket := range v.layer.NamedNodes() {
 				if strings.Contains(strings.ToLower(name), needle) {
-					out = append(out, bucket...)
-					if limit > 0 && len(out) >= limit {
-						return out[:limit]
-					}
+					layerNodes = append(layerNodes, bucket...)
 				}
 			}
 		}
 	}
 	if v.base == nil {
-		return out
+		return smallestNameMatches(layerNodes, nil, limit)
 	}
 	if limit <= 0 {
+		var baseNodes []*Node
 		for _, node := range v.base.FindNodesByNameContaining(substr, 0) {
 			if v.baseNodeVisible(node) {
-				out = append(out, node)
+				baseNodes = append(baseNodes, node)
 			}
 		}
-		return out
+		return smallestNameMatches(layerNodes, baseNodes, limit)
 	}
 
-	// Re-fetch a larger ordered prefix when overlay ownership masks more rows
-	// than the first page allowed for. Each pass rebuilds only the base suffix,
-	// so no candidate is duplicated. Saturating growth prevents integer wrap.
-	overlayLen := len(out)
-	remaining := limit - overlayLen
-	if remaining <= 0 {
-		return out[:limit]
-	}
+	// The base must supply its own smallest `limit` visible IDs: an ID the
+	// layer contributes can rank anywhere among them, so the base page cannot
+	// be shrunk by the layer count. Re-fetch a larger prefix when overlay
+	// ownership masks rows. Saturating growth prevents integer wrap.
 	maxInt := int(^uint(0) >> 1)
-	fetch := remaining
+	fetch := limit
 	if fetch <= maxInt/2 {
 		fetch *= 2
 	} else {
@@ -760,18 +753,18 @@ func (v *OverlaidView) FindNodesByNameContaining(substr string, limit int) []*No
 	}
 	for {
 		candidates := v.base.FindNodesByNameContaining(substr, fetch)
-		out = out[:overlayLen]
+		baseNodes := make([]*Node, 0, min(limit, len(candidates)))
 		for _, node := range candidates {
 			if !v.baseNodeVisible(node) {
 				continue
 			}
-			out = append(out, node)
-			if len(out) >= limit {
-				return out[:limit]
+			baseNodes = append(baseNodes, node)
+			if len(baseNodes) >= limit {
+				break
 			}
 		}
-		if len(candidates) < fetch || fetch == maxInt {
-			return out
+		if len(baseNodes) >= limit || len(candidates) < fetch || fetch == maxInt {
+			return smallestNameMatches(layerNodes, baseNodes, limit)
 		}
 		if fetch > maxInt/2 {
 			fetch = maxInt
@@ -779,6 +772,25 @@ func (v *OverlaidView) FindNodesByNameContaining(substr string, limit int) []*No
 			fetch *= 2
 		}
 	}
+}
+
+// smallestNameMatches returns the lowest node IDs across the layer and
+// visible base matches, capped at limit (0 means no cap). Both inputs may
+// arrive in any layer's own order; only the merged ID order is stable.
+func smallestNameMatches(layerNodes, baseNodes []*Node, limit int) []*Node {
+	out := make([]*Node, 0, len(layerNodes)+len(baseNodes))
+	out = append(out, layerNodes...)
+	out = append(out, baseNodes...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ID != out[j].ID {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].Name < out[j].Name
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
 
 // GetFileNodes returns a covered path from the layer alone. An uncovered

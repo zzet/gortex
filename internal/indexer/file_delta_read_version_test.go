@@ -156,7 +156,7 @@ func TestIncrementalManifestDoesNotStampWriteDuringCommit(t *testing.T) {
 	}
 	idx := New(store, newTestRegistry(), config.Default().Index, zap.NewNop())
 	idx.SetRootPath(dir)
-	idx.extractOneModuleManifest("go.mod", modules.ParseGoMod, readGoModModulePath)
+	require.NoError(t, idx.extractOneModuleManifest("go.mod", modules.ParseGoMod, readGoModModulePath))
 	idx.recordFileMtime("go.mod", path)
 
 	initial := indexedFileMtime(t, idx, path)

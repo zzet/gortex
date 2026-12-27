@@ -593,7 +593,7 @@ func TestWatcherStart_BackgroundRetryPromotesFromPollerToLive(t *testing.T) {
 		}
 		foundPromoteInfo := false
 		for _, entry := range logs.FilterLevelExact(zapcore.InfoLevel).All() {
-			if entry.Message == "watcher: live watcher promoted — scheduling catch-up reconcile" {
+			if entry.Message == "watcher: scheduling catch-up reconcile" {
 				foundPromoteInfo = true
 				break
 			}

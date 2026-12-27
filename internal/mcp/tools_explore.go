@@ -3528,6 +3528,9 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 	if err != nil || errResult != nil {
 		return errResult, err
 	}
+	if result, again, err := s.searchAgainAfterFirstLook(ctx, req, s.handleExplore); again {
+		return result, err
+	}
 	if len(selection.targets) == 0 {
 		if localize {
 			return s.completeEmptyLocalization(ctx, task, budget), nil

@@ -5,6 +5,7 @@ package mcp
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -85,23 +86,33 @@ func TestAbandonedExpensiveAnalysisReleasesAdmission(t *testing.T) {
 }
 
 func TestAnalysisBusyReplyNamesARetryTime(t *testing.T) {
-
 	s := &Server{}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	release, err := s.acquireAnalyzeAdmission(ctx, "cycles")
-	if err != nil {
-		t.Fatalf("first admission: %v", err)
-	}
-	defer release()
+	for _, tc := range []struct {
+		name  string
+		limit time.Duration
+		want  []string
+	}{
+		{"its own limit when that is near", 30 * time.Second, []string{"retry after 29s", "retry after 30s"}},
+		{"a minute when the limit is far away", 15 * time.Minute, []string{"retry after 60s"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), tc.limit)
+			defer cancel()
+			release, err := s.acquireAnalyzeAdmission(ctx, "cycles")
+			if err != nil {
+				t.Fatalf("first admission: %v", err)
+			}
+			defer release()
 
-	_, err = s.acquireAnalyzeAdmission(context.Background(), "wcc")
-	if !errors.Is(err, errAnalysisBusy) {
-		t.Fatalf("second admission error = %v, want %v", err, errAnalysisBusy)
-	}
-	if !strings.Contains(err.Error(), `"cycles"`) ||
-		(!strings.Contains(err.Error(), "retry after 29s") && !strings.Contains(err.Error(), "retry after 30s")) {
-		t.Fatalf("busy reply = %q; want the running kind and a retry time bounded by its deadline", err)
+			_, err = s.acquireAnalyzeAdmission(t.Context(), "wcc")
+			if !errors.Is(err, errAnalysisBusy) {
+				t.Fatalf("second admission error = %v, want %v", err, errAnalysisBusy)
+			}
+			named := func(want string) bool { return strings.HasSuffix(err.Error(), want) }
+			if !strings.Contains(err.Error(), `"cycles"`) || !slices.ContainsFunc(tc.want, named) {
+				t.Fatalf("busy reply = %q; want the running kind and one of %q", err, tc.want)
+			}
+		})
 	}
 }
 

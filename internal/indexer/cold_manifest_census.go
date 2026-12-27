@@ -77,17 +77,15 @@ func (idx *Indexer) extractExternalModulesForCensus(reg *contracts.Registry) {
 		return
 	}
 	b := idx.coldManifestsForRegistry(reg)
-	if b == nil {
-		idx.extractExternalModules()
-		return
-	}
 	for _, spec := range rootManifests() {
 		var manifest *coldManifestRead
 		if b != nil {
 			manifest = b.manifests[spec.path]
 		}
 		if manifest == nil {
-			idx.extractOneModuleManifest(spec.path, spec.parse, spec.ownPathFromSrc)
+			if err := idx.extractOneModuleManifest(spec.path, spec.parse, spec.ownPathFromSrc); err != nil {
+				idx.logger.Warn("indexer: skipping unreadable module manifest", zap.Error(err))
+			}
 		} else if manifest.err == nil {
 			idx.extractOneModuleManifestSource(spec.path, manifest.source, spec.parse, spec.ownPathFromSrc)
 			manifest.modulesDone = true

@@ -49,9 +49,10 @@ func TestCursorMetadataDecodedBeforeRowsNext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	read := store.newEdgeReader()
 	var edges []*graph.Edge
 	for edgeRows.Next() {
-		edge, scanErr := store.scanEdgeCursor(edgeRows)
+		edge, scanErr := read.scan(edgeRows)
 		if scanErr != nil {
 			_ = edgeRows.Close()
 			t.Fatal(scanErr)
@@ -134,11 +135,8 @@ func BenchmarkMetadataCursorScan(b *testing.B) {
 		b.Run(fmt.Sprintf("node/%d/raw-bytes", metadataBytes), func(b *testing.B) {
 			benchmarkNodeMetadataCursor(b, store, true)
 		})
-		b.Run(fmt.Sprintf("edge/%d/copied-bytes", metadataBytes), func(b *testing.B) {
-			benchmarkEdgeMetadataCursor(b, store, false)
-		})
 		b.Run(fmt.Sprintf("edge/%d/raw-bytes", metadataBytes), func(b *testing.B) {
-			benchmarkEdgeMetadataCursor(b, store, true)
+			benchmarkEdgeMetadataCursor(b, store)
 		})
 	}
 }
@@ -199,23 +197,18 @@ func benchmarkNodeMetadataCursor(b *testing.B, store *Store, raw bool) {
 	}
 }
 
-func benchmarkEdgeMetadataCursor(b *testing.B, store *Store, raw bool) {
+func benchmarkEdgeMetadataCursor(b *testing.B, store *Store) {
 	b.Helper()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		read := store.newEdgeReader()
 		rows, err := store.db.Query(`SELECT ` + lookupEdgeCols + ` FROM edges ORDER BY id`)
 		if err != nil {
 			b.Fatal(err)
 		}
 		for rows.Next() {
-			var edge *graph.Edge
-			if raw {
-				edge, err = store.scanEdgeCursor(rows)
-			} else {
-				var metaBlob []byte
-				edge, err = scanEdgeWithMeta(store, rows, &metaBlob)
-			}
+			edge, err := read.scan(rows)
 			if err != nil {
 				_ = rows.Close()
 				b.Fatal(err)

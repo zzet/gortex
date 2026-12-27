@@ -73,6 +73,9 @@ type frameworkSeedDeclaration struct {
 	// nameNode adds, for one changed node, the Meta values that name
 	// declarations elsewhere.
 	nameNode func(n *graph.Node, add func(value any))
+	// readNodes, when set, reads the declarations elsewhere itself, for a pass
+	// whose lookups the parts above cannot name.
+	readNodes func(d *frameworkDeclaredSeed) []*graph.Node
 	// languages, when set, limits every part to changes that touch a node of
 	// one of these languages: the pass's candidates and targets are that
 	// ecosystem's rows, so a change elsewhere cannot reach them through the
@@ -187,6 +190,17 @@ var frameworkSynthSeedDeclarations = map[string]frameworkSeedDeclaration{
 		candidateKinds: []graph.EdgeKind{graph.EdgeCalls, graph.EdgeReferences},
 		candidateEdge:  factoryChainCandidate,
 	},
+	// Resolves the changed files' open Rust calls, overrides, supertraits and
+	// module imports against declarations it looks up by name
+	// (rust_scope_seed.go).
+	SynthRustScope: rustScopeSeedDeclaration,
+	// SQL declarations select the pass in the node census. Caller-only
+	// changes need a real SQL call, not just a file in a supported language.
+	// The pass looks up its own exact names and reverse keys.
+	SynthSQLCallsite: {
+		candidateKinds: []graph.EdgeKind{graph.EdgeCalls},
+		candidateEdge:  func(e *graph.Edge) bool { return frameworkEdgeVia(e) == sqlCallsiteVia },
+	},
 	// Binds each captured value to a definition in its own file, or looks
 	// it up by name itself.
 	SynthFnValue: frameworkSeedNone,
@@ -220,12 +234,12 @@ var frameworkSeedLegacyPasses = []string{
 	SynthEventChannel, SynthSwiftObjC, SynthReactNative, SynthReactNativePair,
 	SynthObserverChannel, SynthClosureCollection, SynthReactSetState,
 	SynthFlutterSetState, SynthKMPExpectActual, SynthExpoModules, SynthFabric,
-	SynthMyBatis, SynthSQLCallsite, SynthReduxThunk, SynthNgRxEffect,
+	SynthMyBatis, SynthReduxThunk, SynthNgRxEffect,
 	SynthObjectRegistry, SynthRTKQuery, SynthVuexDispatch, SynthCelery,
 	SynthSpringEvent, SynthSidekiq, SynthLaravelEvent, SynthFnPointerDispatch,
 	SynthMacroExpansion, SynthExpressResolve, SynthReactResolve,
 	SynthRailsResolve, SynthSwiftUIResolve, SynthUIKitResolve,
-	SynthVaporResolve, SynthGoFrameRoute, SynthSvelteKitLoad, SynthRustScope,
+	SynthVaporResolve, SynthGoFrameRoute, SynthSvelteKitLoad,
 	SynthPascalFormName,
 }
 
@@ -275,7 +289,7 @@ func (d frameworkSeedDeclaration) declaresIncoming(kind graph.EdgeKind) bool {
 }
 
 func (d frameworkSeedDeclaration) needsNodes() bool {
-	return d.endpoints || d.nameEdge != nil || d.nameNode != nil
+	return d.endpoints || d.nameEdge != nil || d.nameNode != nil || d.readNodes != nil
 }
 
 // frameworkDeclaredSeed is one scoped run's seed: the changed files' nodes,
@@ -698,6 +712,11 @@ func (s *frameworkScopedSeed) ensureNodes() {
 	for _, node := range s.declared.namedNodes(s.declared.declaredNames(s.decl)) {
 		add(node)
 	}
+	if s.decl.readNodes != nil {
+		for _, node := range s.decl.readNodes(s.declared) {
+			add(node)
+		}
+	}
 }
 
 // ensureIncident loads a declared view's incoming rows of one kind, when
@@ -732,6 +751,7 @@ func (s *frameworkScopedSeed) ensureIncident(kind graph.EdgeKind) {
 const temporalExecutorFieldVia = "temporal.executor-field"
 
 var frameworkCandidateGatedPasses = map[string]bool{
+	SynthSQLCallsite:     true,
 	SynthFactoryChain:    true,
 	SynthGRPCStub:        true,
 	SynthTemporalStub:    true,

@@ -3,6 +3,7 @@
 package mcp
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -121,7 +122,8 @@ func TestIncrementalCommunitiesInvalidatesInFlightHotspotBuild(t *testing.T) {
 
 	g.AddNode(&graph.Node{ID: "pkg/b.go::B", Kind: graph.KindFunction, Name: "B", FilePath: "pkg/b.go", Language: "go"})
 	beforeEpoch := s.analysisEpoch
-	communities, _ := s.incrementalCommunities()
+	communities, _, err := s.incrementalCommunities(context.Background())
+	require.NoError(t, err)
 	require.NotSame(t, oldCommunities, communities)
 
 	s.analysisMu.RLock()

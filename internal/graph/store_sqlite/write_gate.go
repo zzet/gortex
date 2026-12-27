@@ -2,6 +2,7 @@ package store_sqlite
 
 import (
 	"context"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,6 +35,12 @@ type sqliteWriteGate struct {
 	// holds counts completed holds (measurement: how often a path takes the
 	// writer).
 	holds atomic.Int64
+	// indexBuildUntil is when the store's last index build gave the gate up (a
+	// gateClock reading, zero before the first), or math.MaxInt64 while one
+	// holds it.
+	indexBuildUntil atomic.Int64
+	// closing is set once the store is about to close (Store.BeginClose).
+	closing atomic.Bool
 	// A WAL reclaim takes the gate through lockReclaim. reclaimSince is when
 	// its hold began and reclaimQueued when another writer first queued
 	// behind it (gateClock readings, zero when unset); Unlock turns them into
@@ -142,6 +149,31 @@ func (g *sqliteWriteGate) lockContext(ctx context.Context, foreground bool) erro
 		g.holder.Store(newHoldRecord())
 		g.attributeHold(owner)
 		return nil
+	}
+}
+
+// beginIndexBuild marks the caller's hold as one of the store's own index
+// builds, for lockWithin. Run end before Unlock.
+func (g *sqliteWriteGate) beginIndexBuild() (end func()) {
+	g.indexBuildUntil.Store(math.MaxInt64)
+	return func() { g.indexBuildUntil.Store(gateClock()) }
+}
+
+// lockWithin takes the gate, or gives up after window. With outlastIndexBuild
+// a window in which one of the store's own index builds held the gate does not
+// count, and another one follows: such a build can hold it for longer than any
+// window, but it ends. Once the store is about to close the window counts again,
+// because the owner waits for its writers before it closes the store, and only
+// the close ends a build early.
+func (g *sqliteWriteGate) lockWithin(window time.Duration, outlastIndexBuild bool) error {
+	for {
+		started := gateClock()
+		ctx, cancel := context.WithTimeout(context.Background(), window)
+		err := g.LockContext(ctx)
+		cancel()
+		if err == nil || !outlastIndexBuild || g.closing.Load() || g.indexBuildUntil.Load() < started {
+			return err
+		}
 	}
 }
 

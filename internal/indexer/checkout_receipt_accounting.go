@@ -23,9 +23,10 @@ import "time"
 //     cycle. Only a ticket the cycle owed at its start gets one: a ticket that
 //     rode a cycle already in flight was not what that cycle ran for, as a
 //     watcher's coalesced receipt does not borrow its winner's P. A ticket
-//     carried across deferred, rescheduled, or retried cycles gets no P
-//     either: the final cycle's window alone is not the ticket's first-try
-//     physical attempt.
+//     carried over from a cycle that captured it at cycle_started gets no
+//     P either, since the serving cycle is no longer its first attempt.
+//     The byte-mutation gate can defer a cycle before cycle_started. Such a
+//     cycle captures no tickets and does not count as an attempt.
 //   - B, the frozen refusal of a requested-background binding: no measured B
 //     window exists for a checkout ticket, and none can arrive later.
 //

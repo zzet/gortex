@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graphpath"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathguard"
@@ -126,36 +127,25 @@ func (s *Server) sourceSearchDomainFor(view *requestView, pathFilters []string, 
 	// A union of prefixes is not evidence that any single exclusion accounts
 	// for the whole scope. Absolute paths can also refer to separate grants.
 	var target string
-	if len(pathFilters) == 1 && len(normalized) == 1 && len(normalized[0]) <= maxGlobBytes && filepath.IsLocal(pathFilters[0]) {
+	if len(pathFilters) == 1 && len(normalized) == 1 && !graphpath.IsGlob(normalized[0]) && len(normalized[0]) <= graphpath.MaxGlobBytes && filepath.IsLocal(pathFilters[0]) {
 		target = strings.TrimPrefix(normalized[0], view.sourceRepoPrefix+"/")
 		if filepath.ToSlash(filepath.Clean(target)) != target {
 			target = ""
 		}
 	}
-	prefixes := expandPathPrefixesWithRepos(normalized, []string{view.sourceRepoPrefix})
-	allow := func(rel string) bool {
-		path := rel
-		if view.sourceRepoPrefix != "" {
-			path = view.sourceRepoPrefix + "/" + rel
-		}
-		return len(prefixes) == 0 || pathMatchesAnyPrefix(path, prefixes)
-	}
-	allowDir := func(rel string) bool {
-		if len(prefixes) == 0 {
-			return true
-		}
-		path := sourceSearchGraphPath(view, rel)
-		if pathMatchesAnyPrefix(path, prefixes) {
-			return true
-		}
-		for _, prefix := range prefixes {
-			if strings.HasPrefix(prefix, path+"/") {
-				return true
+	// Match the checkout-relative name only: a wildcard must not consume
+	// the repository stamp as if it were the first directory of the file.
+	if repo := view.sourceRepoPrefix; repo != "" {
+		for i, filter := range normalized {
+			if filter == repo {
+				normalized = nil
+				break
 			}
+			normalized[i] = strings.TrimPrefix(filter, repo+"/")
 		}
-		return false
 	}
-	return &sourceSearchDomain{idx: idx, allow: allow, allowDir: allowDir, target: target}, nil
+	filters := graphpath.CompileFilters(normalized)
+	return &sourceSearchDomain{idx: idx, allow: filters.Match, allowDir: filters.MayContain, target: target}, nil
 }
 
 type sourceSearchDeadlineKey struct{}
@@ -167,21 +157,23 @@ func withSourceSearchDeadline(ctx context.Context, deadline time.Time) context.C
 	return context.WithValue(ctx, sourceSearchDeadlineKey{}, deadline)
 }
 
-func (s *Server) sourceSearchDeadline(now time.Time, ctx context.Context, view *requestView) time.Time {
+// sourceSearchDeadline returns when reading the files of a source search ends,
+// and whether the caller asked for that bound rather than getting the default.
+func (s *Server) sourceSearchDeadline(now time.Time, ctx context.Context, view *requestView) (time.Time, bool) {
 	if deadline, ok := ctx.Value(sourceSearchDeadlineKey{}).(time.Time); ok && !deadline.IsZero() {
-		return deadline
+		return deadline, false
 	}
 	if view != nil && view.freshness != nil && !view.freshness.deadline.IsZero() {
-		return view.freshness.deadline
+		return view.freshness.deadline, true
 	}
 	if ctx != nil {
 		if deadline, ok := ctx.Value(freshSymbolDeadlineKey{}).(time.Time); ok && !deadline.IsZero() {
-			return deadline
+			return deadline, true
 		}
 	}
-	deadline := now.Add(freshnessDefaultWait)
+	deadline, requested := now.Add(freshnessDefaultWait), false
 	if view != nil && view.sourceRequestFreshness.hasDeadline {
-		deadline = view.sourceRequestFreshness.deadline
+		deadline, requested = view.sourceRequestFreshness.deadline, true
 	}
 	// The freshness wait helper reserves transportDeadlineMargin for the
 	// response. A source scan does not consult that wait; clamping its
@@ -192,7 +184,7 @@ func (s *Server) sourceSearchDeadline(now time.Time, ctx context.Context, view *
 			deadline = bound
 		}
 	}
-	return deadline
+	return deadline, requested
 }
 
 // sourceSearchSnapshot proves the complete admitted path scope, including new
@@ -204,7 +196,34 @@ func (s *Server) sourceSearchSnapshot(ctx context.Context, view *requestView, pa
 	if err != nil {
 		return nil, err
 	}
-	deadline := s.sourceSearchDeadline(time.Now(), ctx, view)
+	return s.sampleSourceSearchDomain(ctx, view, domain)
+}
+
+// sourceSearchSnapshotOf is sourceSearchSnapshot for the named files alone. A
+// file that is gone, excluded or outside the scope is left out.
+func (s *Server) sourceSearchSnapshotOf(ctx context.Context, view *requestView, files map[string]bool, pathFilters []string, resolved ResolvedScope) (*sourceSearchCorpus, error) {
+	if len(files) == 0 {
+		return &sourceSearchCorpus{}, nil
+	}
+	domain, err := s.sourceSearchDomainFor(view, pathFilters, resolved)
+	if err != nil {
+		return nil, err
+	}
+	dirs := make(map[string]bool)
+	for file := range files {
+		for at := strings.LastIndexByte(file, '/'); at > 0 && !dirs[file[:at]]; at = strings.LastIndexByte(file[:at], '/') {
+			dirs[file[:at]] = true
+		}
+	}
+	inScope := domain.allow
+	domain.allow = func(rel string) bool { return files[rel] && inScope(rel) }
+	domain.allowDir = func(rel string) bool { return dirs[rel] }
+	domain.target = "" // no single spelling stands for this scope
+	return s.sampleSourceSearchDomain(ctx, view, domain)
+}
+
+func (s *Server) sampleSourceSearchDomain(ctx context.Context, view *requestView, domain *sourceSearchDomain) (*sourceSearchCorpus, error) {
+	deadline, _ := s.sourceSearchDeadline(time.Now(), ctx, view)
 	scanCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	for {

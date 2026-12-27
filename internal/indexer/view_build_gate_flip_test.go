@@ -124,6 +124,30 @@ func TestViewBuildGateFlipPreemptsOnlyOnDemand(t *testing.T) {
 	semanticMotionReceive(t, background.granted)()
 }
 
+// The lane that is kept for a cycle with a finished layer still takes another
+// checkout's flip, which is no whole build: that checkout's edits wait behind it.
+func TestViewBuildGateKeptLaneTakesAnotherFlip(t *testing.T) {
+	g := openTestViewBuildGate()
+	finished := g.withAttempt(t.Context(), "poll", "finished", nil)
+	release, err := g.Acquire(finished, ViewBuildBackground)
+	require.NoError(t, err)
+	g.keepLaneFor(attemptFrom(finished))
+	other := queueBuild(t, g, ViewBuildBackground)
+	flip := queueFlipFor(t, g, nil, "")
+	release()
+	release = semanticMotionReceive(t, flip.granted)
+	release()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	release, err = g.AcquireFlipForFamily(ctx, nil, nil, "")
+	require.NoError(t, err, "a flip waited for a lane that is only kept")
+	release()
+	other.waits(t)
+	g.letLaneGo(attemptFrom(finished))
+	semanticMotionReceive(t, other.granted)()
+}
+
 // A cycle that builds under its flip's grant has taken a build turn after all,
 // so the next background turn goes to retirement and interactive builds get
 // their full burst back.

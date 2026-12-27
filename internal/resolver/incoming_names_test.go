@@ -3,9 +3,11 @@ package resolver
 import (
 	"fmt"
 	"iter"
+	"slices"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
 
 // ResolveIncomingForNames is the receipt-exact eviction companion: it must
@@ -326,6 +328,119 @@ func TestResolveIncomingForNamesBuildsIndexesForItsReferences(t *testing.T) {
 			if prefix != "repo" {
 				t.Fatalf("the names pass read another repository's directory index: %v", store.scopes)
 			}
+		}
+	}
+}
+
+func waitingFunc(file, name string) *graph.Node {
+	return &graph.Node{ID: file + "::" + name, Kind: graph.KindFunction, Name: name, FilePath: file, RepoPrefix: graph.RepoPrefixOfID(file), Language: "go"}
+}
+
+// boundFilesPasses are the two passes of a save that try references waiting for
+// a name. They run here for a save of repo/a.go that leaves Kept as it was and
+// takes Target, Moved and Gone away.
+var boundFilesPasses = []struct {
+	name string
+	run  func(*Resolver) *ResolveStats
+}{
+	{"over the file", func(r *Resolver) *ResolveStats {
+		r.SetPriorDeclarations(map[string]DeclarationSurface{"repo/a.go": DeclarationSurfaceOf([]*graph.Node{
+			waitingFunc("repo/a.go", "Kept"), waitingFunc("repo/a.go", "Target"), waitingFunc("repo/a.go", "Moved"), waitingFunc("repo/a.go", "Gone"),
+		})})
+		return r.ResolveFilesAndIncoming([]string{"repo/a.go"})
+	}},
+	{"over the names", func(r *Resolver) *ResolveStats {
+		return r.ResolveIncomingForNames([]string{"Target", "Moved", "Gone"}, []string{"repo"})
+	}},
+}
+
+// A save hands on the files its passes wrote at. Both passes list the file of
+// every waiting reference they bound, in any repository, also of one that is
+// back at the target it held before the save, which ReboundFiles leaves out
+// although its edge was written. One bound to something in the saved file is
+// found from there. Listing those would list every file that refers to it.
+func TestBoundFilesListsTheFileOfEveryBoundReference(t *testing.T) {
+	for _, pass := range boundFilesPasses {
+		t.Run(pass.name, func(t *testing.T) {
+			g := graph.New()
+			g.AddBatch([]*graph.Node{
+				waitingFunc("repo/a.go", "Kept"), waitingFunc("repo/b.go", "Target"), waitingFunc("other/b.go", "Moved"),
+				waitingFunc("repo/back.go", "Caller"), waitingFunc("repo/new.go", "Caller"), waitingFunc("repo/open.go", "Caller"),
+				waitingFunc("repo/kept.go", "Caller"), waitingFunc("other/c.go", "Caller"),
+			}, []*graph.Edge{
+				restubbedCall("repo/back.go::Caller", "repo/back.go", 3, "Target", "repo/b.go::Target", "", 0),
+				restubbedCall("repo/kept.go::Caller", "repo/kept.go", 3, "Kept", "repo/a.go::Kept", "", 0),
+				{From: "repo/new.go::Caller", To: graph.UnresolvedMarker + "Target", Kind: graph.EdgeCalls, FilePath: "repo/new.go", Line: 4},
+				{From: "repo/open.go::Caller", To: graph.UnresolvedMarker + "Gone", Kind: graph.EdgeCalls, FilePath: "repo/open.go", Line: 5},
+				{From: "other/c.go::Caller", To: graph.UnresolvedMarker + "Moved", Kind: graph.EdgeCalls, FilePath: "other/c.go", Line: 6},
+			})
+			stats := pass.run(New(g))
+			if _, rebound := stats.ReboundFiles["repo/back.go"]; rebound {
+				t.Fatal("ReboundFiles lists a reference that is back at its old target: this test no longer shows the difference")
+			}
+			kept := storedOutEdge(t, g, "repo/kept.go::Caller", graph.EdgeCalls)
+			if bound := kept.To == "repo/a.go::Kept"; bound != (pass.name == "over the file") {
+				t.Fatalf("the reference to the saved file has the target %q: this test no longer shows that it is left out", kept.To)
+			}
+			files, complete := stats.BoundFiles()
+			if want := []string{"other/c.go", "repo/back.go", "repo/new.go"}; !complete || !slices.Equal(files, want) {
+				t.Fatalf("files of the bound references = %v (complete: %v), want %v", files, complete, want)
+			}
+		})
+	}
+}
+
+// The list is not complete, and says so, when the pass wrote or left to write
+// something at a file it cannot name. A save must then reckon with every file.
+func TestBoundFilesSaysWhenItMissesAFile(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		file     string
+		refuse   bool
+		before   func(*Resolver)
+		complete bool
+	}{
+		{name: "nothing is missed", file: "repo/c.go", complete: true},
+		{name: "a bound reference has no file"},
+		{name: "the write was refused", file: "repo/c.go", refuse: true},
+		{name: "an earlier pass left a target to write", file: "repo/c.go", before: func(r *Resolver) {
+			r.InheritPendingGuardReverts([]PendingGuardRevert{{Reindexes: []graph.EdgeReindex{{
+				Edge:  &graph.Edge{From: "repo/old.go::Caller", To: graph.UnresolvedMarker + "Decoy", Kind: graph.EdgeCalls, FilePath: "repo/old.go", Line: 8},
+				OldTo: "repo/decoy.go::Decoy",
+			}}}})
+		}},
+		{name: "an earlier pass left a source to write", file: "repo/c.go", before: func(r *Resolver) {
+			r.InheritPendingPlaceholderRepoints([]graph.PlaceholderRepoint{
+				{OldFrom: graph.UnresolvedMarker + "Other", FilePath: "repo/old.go", Line: 5, NewFrom: "repo/b.go::Other"},
+			})
+		}},
+	} {
+		for _, pass := range boundFilesPasses {
+			t.Run(tc.name+"/"+pass.name, func(t *testing.T) {
+				store := &refusingReindexStore{Store: openIdentitySQLite(t).(*store_sqlite.Store)}
+				if tc.refuse {
+					store.refuseFunc = func(int, []graph.EdgeReindex) bool { return true }
+				}
+				store.AddBatch([]*graph.Node{waitingFunc("repo/c.go", "Caller"), waitingFunc("repo/b.go", "Target")}, []*graph.Edge{
+					{From: "repo/c.go::Caller", To: graph.UnresolvedMarker + "Target", Kind: graph.EdgeCalls, FilePath: tc.file, Line: 3},
+				})
+				r := New(store)
+				if tc.before != nil {
+					tc.before(r)
+				}
+				if files, complete := pass.run(r).BoundFiles(); complete != tc.complete {
+					t.Fatalf("list %v called complete: %v, want %v", files, complete, tc.complete)
+				}
+			})
+		}
+	}
+	for what, stats := range map[string]*ResolveStats{
+		"dropped a file": {boundKnown: true, DroppedFiles: []string{"repo/c.go"}},
+		"keeps no list":  {},
+		"did not run":    nil,
+	} {
+		if _, complete := stats.BoundFiles(); complete {
+			t.Errorf("the list of a pass that %s is called complete", what)
 		}
 	}
 }

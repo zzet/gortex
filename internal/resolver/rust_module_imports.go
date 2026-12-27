@@ -62,7 +62,10 @@ func resolveRustModuleImports(g graph.Store) int {
 		if _, exists := e.Meta["rust_use_path"]; !exists {
 			e.Meta["rust_use_path"] = normalizeRustUsePath(raw)
 		}
-		target := resolveRustUseFile(e.From, strings.Split(raw, "/"), fileIDs)
+		target := resolveRustUseFile(e.From, strings.Split(raw, "/"), func(id string) bool {
+			_, ok := fileIDs[id]
+			return ok
+		})
 		if target == "" || target == e.From {
 			continue
 		}
@@ -84,7 +87,7 @@ func resolveRustModuleImports(g graph.Store) int {
 
 // resolveRustUseFile resolves a `/`-joined Rust use path (anchored at
 // crate/self/super) to a module file ID, or "" when no unique file matches.
-func resolveRustUseFile(srcFile string, segs []string, fileIDs map[string]struct{}) string {
+func resolveRustUseFile(srcFile string, segs []string, isFile func(id string) bool) string {
 	if len(segs) == 0 {
 		return ""
 	}
@@ -110,7 +113,7 @@ func resolveRustUseFile(srcFile string, segs []string, fileIDs map[string]struct
 		stem := path.Join(append([]string{dir}, rest[:n]...)...)
 		var matches []string
 		for _, cand := range []string{stem + ".rs", stem + "/mod.rs"} {
-			if _, ok := fileIDs[cand]; ok {
+			if isFile(cand) {
 				matches = append(matches, cand)
 			}
 		}
@@ -124,7 +127,7 @@ func resolveRustUseFile(srcFile string, segs []string, fileIDs map[string]struct
 	// `use crate::*` / `use self::*` — the module's own directory file.
 	if len(rest) == 0 {
 		for _, cand := range []string{path.Clean(dir) + ".rs", path.Join(dir, "mod.rs")} {
-			if _, ok := fileIDs[cand]; ok {
+			if isFile(cand) {
 				return cand
 			}
 		}

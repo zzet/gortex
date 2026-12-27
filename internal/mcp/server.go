@@ -191,8 +191,8 @@ type Server struct {
 	// dropped by guardRepoRootSet, so each is logged once.
 	droppedGuardRoots sync.Map
 	// scopeWorkspace / scopeProject default-scope every query at this
-	// server instance to a single (workspace, project) tuple. Set by
-	// `gortex server --workspace <slug> [--scope-project <slug>]`.
+	// server instance to a single (workspace, project) tuple. Set from
+	// MultiRepoOptions.ScopeWorkspace and ScopeProject.
 	// Tool handlers consult these via the QueryScope() helper rather
 	// than reading the fields directly.
 	scopeWorkspace string
@@ -291,7 +291,8 @@ type Server struct {
 	// recompute, which shares the Leiden cache); analysisPassActive reports a
 	// pass in flight now that a pass no longer holds analysisMu. See
 	// analysis_pass.go.
-	analysisRunMu      sync.Mutex
+	analysisRunMu      analysisRunLock
+	analysisRunWaiters atomic.Int64
 	analysisPassActive atomic.Bool
 	analysisPassSkips  atomic.Int64
 	// analysisScopedHandle memoizes the view-scoped analysis handle
@@ -423,6 +424,10 @@ type Server struct {
 	// until InitSuppressions fires; the review flow tolerates a nil store.
 	suppressions *suppressionManager
 
+	// detectFlights single-flights identical concurrent detect_changes
+	// computations (detect_singleflight.go). The zero value is ready.
+	detectFlights detectFlightRegistry
+
 	// mutationReceipts tracks watcher tickets that outlive an edit response.
 	// Safety-critical graph consumers wait on these receipts before reading the
 	// graph, so a slow patch is explicit rather than a silent stale read. Test
@@ -457,6 +462,10 @@ type Server struct {
 	// test and embedded servers need no constructor wiring.
 	mutationCommits    mutationCommitLedger
 	pendingSourceFiles pendingSourceRegistry
+
+	// slowSourceReads holds the checkouts whose files a name search could not
+	// all read in time (source_name_search.go).
+	slowSourceReads slowSourceReads
 
 	// mutationPreCommitHook is a fault-injection seam, nil in production. It
 	// fires between registering a commit and the cancellation gate that guards
@@ -961,6 +970,14 @@ func (ss *sessionState) markCueOnce(key string) bool {
 	}
 	ss.emittedCues[key] = true
 	return true
+}
+
+// cueEmitted reports whether a cue was already emitted this session, without
+// spending it.
+func (ss *sessionState) cueEmitted(key string) bool {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	return ss.emittedCues[key]
 }
 
 type lastSearchState struct {
@@ -1590,8 +1607,7 @@ type MultiRepoOptions struct {
 	CheckoutLifecycle *indexer.CheckoutLifecycle
 	ActiveProject     string
 	// ScopeWorkspace is the workspace slug filter applied as the
-	// default scope on every query. Set by `gortex server --workspace
-	// <slug>`. Empty disables the filter.
+	// default scope on every query. Empty disables the filter.
 	ScopeWorkspace string
 	// ScopeProject narrows further inside ScopeWorkspace (no effect
 	// without it).
@@ -2370,7 +2386,7 @@ func (s *Server) InitFeedback(cacheDir, repoPath string) {
 // Empty arguments yield an in-memory-only manager (still wired
 // to the tools, just doesn't flush to disk).
 func (s *Server) InitNotes(cacheDir, repoPath string) {
-	s.notes = newNotesManager(cacheDir, repoPath)
+	s.notes = newNotesManager(cacheDir, repoPath, s.logger)
 }
 
 // InitLearnedTools wires the per-workspace learned tool surface and hydrates
@@ -2479,7 +2495,7 @@ func (s *Server) workspaceIDForCWD(cwd string) string {
 // session) — notebook entries are committed to git so they travel
 // with the repo and surface in PR reviews.
 func (s *Server) InitNotebook(repoPath string) {
-	s.notebook = newNotebookManager(repoPath)
+	s.notebook = newNotebookManager(repoPath, s.logger)
 }
 
 // InitSuppressions initializes the durable per-repo review-finding
@@ -2493,14 +2509,14 @@ func (s *Server) InitSuppressions(cacheDir, repoPath string) {
 }
 
 func (s *Server) InitMemories(cacheDir, repoPath string) {
-	s.memories = newMemoryManager(cacheDir, repoPath)
+	s.memories = newMemoryManager(cacheDir, repoPath, s.logger)
 	// Mount the user-level global store. Defaults to ~/.gortex/memories;
 	// an absolute $XDG_DATA_HOME relocates it to
 	// <XDG_DATA_HOME>/gortex/memories. Failures (no $HOME, unreadable
 	// home) leave globalMemories nil; tools detect that and surface a
 	// clear error rather than silently dropping global writes.
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		s.globalMemories = newMemoryManager(platform.MemoriesDir(), "global")
+		s.globalMemories = newMemoryManager(platform.MemoriesDir(), "global", s.logger)
 	}
 }
 
@@ -2548,7 +2564,7 @@ func (s *Server) resolveMemoryStores(scope string) []*memoryManager {
 }
 
 // WorkspaceScope returns the default workspace slug filter applied
-// to every query (set by `gortex server --workspace`). Empty
+// to every query (set from MultiRepoOptions.ScopeWorkspace). Empty
 // means no scope; tools that consult it should fall back to the
 // global multi-workspace view.
 func (s *Server) WorkspaceScope() string { return s.scopeWorkspace }
@@ -3463,7 +3479,7 @@ func (s *Server) getCommunities() *analysis.CommunityResult {
 // straight from the cache. The reported stats describe a no-op
 // incremental run (no changed packages, no repartitioned nodes) so
 // callers see the cache hit on the wire.
-func (s *Server) incrementalCommunities() (*analysis.CommunityResult, analysis.IncrementalCommunityStats) {
+func (s *Server) incrementalCommunities(ctx context.Context) (*analysis.CommunityResult, analysis.IncrementalCommunityStats, error) {
 	_ = s.ensureCommunitiesMaterialized()
 	_ = s.ensureLeidenMaterialized()
 	// The fast path reads under the read lock; the recompute runs outside
@@ -3471,12 +3487,14 @@ func (s *Server) incrementalCommunities() (*analysis.CommunityResult, analysis.I
 	// only its install takes the lock — a reader never waits for a Leiden
 	// run (analysis_pass.go).
 	if result, stats, ok := s.cachedIncrementalCommunities(); ok {
-		return result, stats
+		return result, stats, nil
 	}
-	s.analysisRunMu.Lock()
+	if err := s.lockAnalysisRunForCall(ctx); err != nil {
+		return nil, analysis.IncrementalCommunityStats{}, err
+	}
 	defer s.analysisRunMu.Unlock()
 	if result, stats, ok := s.cachedIncrementalCommunities(); ok {
-		return result, stats
+		return result, stats, nil
 	}
 	s.analysisMu.RLock()
 	cur := s.currentCommunityToken()
@@ -3511,7 +3529,7 @@ func (s *Server) incrementalCommunities() (*analysis.CommunityResult, analysis.I
 	s.hotspotsReady = false
 	s.hotspotsOwned = false
 	s.analysisEpoch++
-	return result, stats
+	return result, stats, nil
 }
 
 // cachedIncrementalCommunities is incrementalCommunities' cache hit: the

@@ -62,6 +62,32 @@ func TestCheckoutPhysicalBatchWaitsForItsCoordinatorToRegister(t *testing.T) {
 	}
 }
 
+// A refresh for bytes already on disk starts a dormant checkout and waits for
+// it: refusing would report a publication failure for work that activation does.
+func TestCommittedCheckoutRefreshWaitsForItsCoordinatorToRegister(t *testing.T) {
+	f, c, l := newCheckoutMutationFixture(t)
+	requested := observeMutationActivation(t)
+	l.coordMu.Lock()
+	delete(l.coordinators, f.checkoutID)
+	l.coordMu.Unlock()
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		l.coordMu.Lock()
+		l.coordinators[f.checkoutID] = c
+		l.coordMu.Unlock()
+	}()
+	ticket, err := l.RequestCommittedCheckoutRefresh(t.Context(), f.checkoutID, f.worktree)
+	if err != nil {
+		t.Fatalf("a refresh sent before activation was refused: %v", err)
+	}
+	if ticket.CheckoutID != f.checkoutID {
+		t.Fatalf("ticket checkout = %s, want %s", ticket.CheckoutID, f.checkoutID)
+	}
+	if got := requested(); len(got) != 1 || got[0] != f.checkoutID {
+		t.Fatalf("activation requests = %v, want one for %s", got, f.checkoutID)
+	}
+}
+
 // observeMutationActivation replaces the activation a coordinator-less
 // mutation asks for with a recorder, for the test's duration.
 func observeMutationActivation(t *testing.T) func() []string {

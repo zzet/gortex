@@ -20,85 +20,32 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
-// Classifier controls use fixed envelopes. The live receipt/edge test below
-// separately exercises the registered status and caller reads.
+// Only a refusal that sends its caller to ask again may be followed by a second
+// question. The refusals here are the product's own.
 func TestSharedReceiptCallerRefusalEvidence(t *testing.T) {
+	pending := relationFreshness{state: "pending", files: []string{"main.go"}}
+	failed := relationFreshness{state: "failed", files: []string{"main.go"}}
+	unmarked := StructuredError{ErrorCode: ErrCodeProjectionSuperseded, Message: projectionSuperseded.Error()}
 	for _, tc := range []struct {
 		name, want string
-		edit       func(first, sample, meta map[string]any)
-		selected   uint64
+		reply      *mcplib.CallToolResult
 	}{
-		{"newer_physical", "newer_physical_owner", nil, 20},
-		{"newer_physical_in_expected_empty_slot", "newer_physical_owner", func(first, _, _ map[string]any) {
-			first["site"], first["decision"] = "publish.expected_owner", "owner_changed"
-			first["selected_id"], first["selected_seq"], first["selected_source_seq"] = "nil", 0, 0
-		}, 0},
-		{"publish_expected_unobserved", "", func(first, _, _ map[string]any) {
-			first["site"], first["decision"] = "publish.expected_owner", "owner_changed"
-			first["selected_id"], first["selected_seq"], first["selected_source_seq"] = "UNOBSERVED", 0, 0
-		}, 0},
-		{"expired", "expired_projection_allowance", func(first, _, _ map[string]any) {
-			first["current_id"], first["current_seq"], first["current_source_seq"] = "nil", 0, 0
-		}, 20},
-		{"same_version_read_cow", "", func(first, _, _ map[string]any) {
-			first["current_seq"], first["current_source_seq"] = 0, 20
-		}, 0},
-		{"changed_stamp", "", func(first, _, _ map[string]any) {
-			first["decision"] = "stamp_changed"
-		}, 0},
-		{"suspect_before_with_later_peer", "", func(first, sample, _ map[string]any) {
-			first["site"], first["decision"], first["suspect"] = "projection.validation", "suspect_before", true
-			first["current_id"] = "UNOBSERVED"
-			delete(first, "current_seq")
-			delete(first, "current_source_seq")
-			sample["site"], sample["decision"] = "recovery.checked_change", "refused"
-			sample["selected_source_seq"], sample["current_id"] = 20, "new"
-			sample["current_seq"], sample["current_source_seq"] = 21, 21
-			sample["shared_remaining_ns"], sample["original_remaining_ns"] = 100, 200
-		}, 0},
-		{"unknown_nil", "", func(first, sample, _ map[string]any) {
-			first["current_id"], first["current_seq"], first["current_source_seq"] = "nil", 0, 0
-			sample["shared_remaining_ns"] = "UNOBSERVED"
-		}, 0},
-		{"caller_expired", "", func(first, sample, _ map[string]any) {
-			first["current_id"], first["current_seq"], first["current_source_seq"] = "nil", 0, 0
-			sample["original_remaining_ns"] = -1
-		}, 0},
-		{"false_fresh_tier", "", func(_, _, meta map[string]any) {
-			meta["freshness"] = map[string]any{"fresh": true, "graph_freshness": "fresh"}
-		}, 0},
+		{"superseded", "projection_superseded", metadataTransientResult(ErrCodeProjectionSuperseded, projectionSuperseded.Error(), "")},
+		{"files_being_replaced", "file_view_pending", freshReadReplacePending(time.Second)},
+		{"both_attempts_void", "source_moved", mcplib.NewToolResultError(errProjectedSourceMoved.Error())},
+		{"relations_pending", "relations_pending", pending.requireFreshError()},
+		{"relations_failed", "", failed.requireFreshError()},
+		{"unmarked", "", NewStructuredErrorResult(unmarked)},
+		{"another_text", "", mcplib.NewToolResultError("unknown symbol")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			first := map[string]any{"attempt": 1, "site": "bind.retain", "decision": "owner_before",
-				"selected_id": "old", "selected_source_seq": 20, "current_id": "new", "current_seq": 21, "current_source_seq": 21}
-			sample := map[string]any{"attempt": 1, "site": "recovery.bind_entry_budget", "decision": "expired",
-				"shared_remaining_ns": -10, "original_remaining_ns": 100}
-			meta := map[string]any{"freshness": map[string]any{"fresh": true}}
-			if tc.edit != nil {
-				tc.edit(first, sample, meta)
-			}
-			meta["gortex_projection_predicate"] = map[string]any{"first_refusal": first, "recovery_samples": []any{sample}}
-			refusal := metadataTransientResult(ErrCodeProjectionSuperseded, projectionSuperseded.Error(), "")
-			wire := map[string]any{"isError": true, "_meta": meta,
-				"content": []any{map[string]any{"type": "text", "text": resultText(refusal)}}}
-			raw, err := json.Marshal(wire)
+			raw, err := json.Marshal(tc.reply)
 			require.NoError(t, err)
-			got, selected, next, wait := sharedReceiptRefusal(raw)
-			require.Equal(t, tc.want, got)
-			if got != "" {
-				require.Equal(t, tc.selected, selected)
-				require.JSONEq(t, `{"fresh":true}`, string(wait), "earlier wait outcome remains a separate field")
-				if got == "newer_physical_owner" {
-					require.Equal(t, uint64(21), next)
-				} else {
-					require.Zero(t, next)
-				}
-			}
-			wire["isError"] = false
-			raw, err = json.Marshal(wire)
+			require.Equal(t, tc.want, sharedReceiptRefusal(raw), "%s", raw)
+			tc.reply.IsError = false
+			raw, err = json.Marshal(tc.reply)
 			require.NoError(t, err)
-			got, _, _, _ = sharedReceiptRefusal(raw)
-			require.Empty(t, got, "a success or wrong graph payload cannot qualify as an error")
+			require.Empty(t, sharedReceiptRefusal(raw), "an answer is no refusal")
 		})
 	}
 }
@@ -126,6 +73,7 @@ func TestSharedReceiptFollowupVerifiesOriginalReceipt(t *testing.T) {
 	// receipt's own edge after the later physical write has finished.
 	evidence := &sharedReceiptFollowup{Original: identity}
 	require.NoError(t, f.verifyOwnCaller(original.agent, original.ordinal, time.Now().Add(freshnessDefaultWait), evidence))
+	require.NoError(t, f.verifyOwnImpact(original.agent, original.ordinal, time.Now().Add(freshnessDefaultWait)))
 	require.NotEmpty(t, evidence.PhysicalSHA256)
 	require.Equal(t, peerIdentity.SHA, evidence.PhysicalSHA256)
 	require.NotEqual(t, identity.SHA, evidence.PhysicalSHA256)
@@ -190,7 +138,7 @@ func TestSharedReceiptRereadLimit(t *testing.T) {
 // offer. Scheduling the transition after the leaf result keeps the original
 // freshness wait, deadline, attempt counter, and response checks in production.
 func TestSharedReceiptRegisteredRefusalAndVerifiedFollowup(t *testing.T) {
-	for _, reason := range []string{"newer_physical_owner", "expired_projection_allowance"} {
+	for _, reason := range []string{"newer_physical_owner", "expired_projection_allowance", "withdrawn_projection_owner", "no_attempt_left"} {
 		t.Run(reason, func(t *testing.T) {
 			selectedProjectionRegistry(t)
 			t.Setenv("GORTEX_QUERY_LOG", filepath.Join(t.TempDir(), "query-log.jsonl"))
@@ -207,7 +155,7 @@ func TestSharedReceiptRegisteredRefusalAndVerifiedFollowup(t *testing.T) {
 			require.True(t, ok)
 			// Native invalidation must not race the controlled first-response
 			// transition. For the owner fence this isolates B's real physical
-			// publish; for both reasons it keeps a late notification of the
+			// publish; for every reason it keeps a late notification of the
 			// edit's own write from marking A suspect inside its first read.
 			// The held events are replayed once the first reply is captured.
 			releaseSourceEvents := holdSharedReceiptFixtureSourceEvents(t, watcher, retirement.registry, path)
@@ -242,15 +190,48 @@ func TestSharedReceiptRegisteredRefusalAndVerifiedFollowup(t *testing.T) {
 				}
 				watcher.tierHook.CompareAndSwap(nil, &hook)
 			})
+			// The third reason needs a late notification that does count: the
+			// publication then takes the owner away without a proof for another
+			// attempt, while the first read still checks the file. That happens
+			// inside the read's allowance, so a slow host must not spend it.
+			withdrawOwner := checkedProjectionReadObserver(func(_ context.Context, selected *projectionEntry) {
+				if selected == ackOwner {
+					retirement.registry.markSuspect(path)
+					retirement.run()
+				}
+			})
+			if reason == "withdrawn_projection_owner" || reason == "no_attempt_left" {
+				f.contexts[original.agent] = context.WithValue(f.contexts[original.agent], projectedReadBudgetKey{}, freshCallersFixtureReadBudget)
+			}
 			var peer *sharedReceiptOffer
 			var allowance *projectedSourceAllowance
 			var onOwner func(func()) bool
+			if reason == "no_attempt_left" {
+				// A proved retirement voids the first attempt. The next save is
+				// published once the second one has started, and voids it too.
+				freshReadReplaceProbe = func() {
+					if allowance == nil || peer != nil {
+						return
+					}
+					onOwner(func() {
+						peer = &sharedReceiptOffer{agent: 1, ordinal: 0, population: "loaded", ticket: make(chan *indexer.MutationTicket, 1)}
+						f.edit(peer)
+						require.NoError(t, peer.err)
+						require.NoError(t, sharedReceiptAwaitNoGeneration(f.contexts[peer.agent], watcher.Watcher, path))
+					})
+				}
+				t.Cleanup(func() { freshReadReplaceProbe = nil })
+			}
 			leaf, ok := f.server.facades.legacy("get_callers")
 			require.True(t, ok)
 			f.server.addTool(leaf.tool, func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 				offer, _ := ctx.Value(sharedReceiptOfferKey{}).(*sharedReceiptOffer)
 				if offer != original || allowance != nil {
 					return leaf.handler(ctx, req)
+				}
+				if reason == "withdrawn_projection_owner" {
+					allowance, _ = ctx.Value(projectedSourceAllowanceKey{}).(*projectedSourceAllowance)
+					return leaf.handler(context.WithValue(ctx, checkedProjectionReadObserverKey{}, withdrawOwner), req)
 				}
 				result, err := leaf.handler(context.WithValue(ctx, checkedProjectionReadObserverKey{}, lateSourceEvent), req)
 				watcher.tierHook.Store(nil)
@@ -315,6 +296,9 @@ func TestSharedReceiptRegisteredRefusalAndVerifiedFollowup(t *testing.T) {
 					retirement.run()
 					require.Nil(t, liveEntry(pendingFileProjections, path))
 					require.True(t, selected.checkedRetired.Load())
+					if reason == "no_attempt_left" {
+						return
+					}
 					timer := time.NewTimer(time.Until(allowance.deadline))
 					defer timer.Stop()
 					<-timer.C
@@ -331,14 +315,17 @@ func TestSharedReceiptRegisteredRefusalAndVerifiedFollowup(t *testing.T) {
 			})
 			require.NoError(t, err)
 			require.NotNil(t, allowance)
-			require.Equal(t, int32(1), allowance.attempts.Load())
+			attempts, refusal := int32(1), string(ErrCodeProjectionSuperseded)
+			if reason == "no_attempt_left" {
+				attempts, refusal = 2, "source_moved"
+			}
+			require.Equal(t, attempts, allowance.attempts.Load())
 			first := append(json.RawMessage(nil), original.content["get_callers"]...)
 			releaseSourceEvents()
 			t.Logf("controlled actual first caller response: %s", first)
 			require.Error(t, original.err)
 			require.False(t, original.callerExact)
-			classified, _, _, _ := sharedReceiptRefusal(first)
-			require.Equal(t, reason, classified, "original registered reply: %s", first)
+			require.Equal(t, refusal, sharedReceiptRefusal(first), "original registered reply: %s", first)
 			rows := []*sharedReceiptOffer{original}
 			if peer != nil {
 				// The newer owner remained pending for A's first response.

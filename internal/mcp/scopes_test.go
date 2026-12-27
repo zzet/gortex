@@ -15,18 +15,18 @@ import (
 
 func TestScopeStore_PersistsRoundTrip(t *testing.T) {
 	path := filepath.Join(tempSidecarDir(t), "scopes.json")
-	st := newScopeStore(path)
+	st := newScopeStore(path, nil)
 	require.NoError(t, st.put(SavedScope{Name: "backend", Description: "be", Repos: []string{"api", "core"}}))
 
 	// A fresh store over the same file sees the persisted scope.
-	got, ok := newScopeStore(path).get("backend")
+	got, ok := newScopeStore(path, nil).get("backend")
 	require.True(t, ok, "a saved scope must survive a store reload")
 	require.Equal(t, []string{"api", "core"}, got.Repos)
 
 	removed, err := st.remove("backend")
 	require.NoError(t, err)
 	require.True(t, removed)
-	_, stillThere := newScopeStore(path).get("backend")
+	_, stillThere := newScopeStore(path, nil).get("backend")
 	require.False(t, stillThere, "a removed scope must not survive a reload")
 }
 
@@ -75,4 +75,27 @@ func scopedSearch(t *testing.T, srv *Server, ctx context.Context, query, scope s
 	var resp map[string]any
 	require.NoError(t, json.Unmarshal([]byte(res.Content[0].(mcplib.TextContent).Text), &resp))
 	return resp
+}
+
+func TestSavedScope_RefusesReservedGitDiffNames(t *testing.T) {
+	t.Setenv("GORTEX_SCOPES_PATH", filepath.Join(tempSidecarDir(t), "scopes.json"))
+	srv, _, _ := newIsolationServer(t)
+	ctx := context.Background()
+
+	for _, reserved := range []string{"unstaged", "staged", "all", "compare"} {
+		t.Run(reserved, func(t *testing.T) {
+			req := mcplib.CallToolRequest{}
+			req.Params.Name = "save_scope"
+			req.Params.Arguments = map[string]any{"name": reserved, "repos": "repo-a"}
+			res, err := srv.handleSaveScope(ctx, req)
+			require.NoError(t, err)
+			require.True(t, res.IsError, "save_scope must refuse reserved name %q", reserved)
+			msg := res.Content[0].(mcplib.TextContent).Text
+			for _, name := range []string{"unstaged", "staged", "all", "compare"} {
+				require.Contains(t, msg, name)
+			}
+			_, persisted := srv.scopeStoreOrInit().get(reserved)
+			require.False(t, persisted, "reserved name %q must not be persisted", reserved)
+		})
+	}
 }

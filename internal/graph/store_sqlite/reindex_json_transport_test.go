@@ -72,7 +72,7 @@ func TestResolvedConversionPayloadFidelity(t *testing.T) {
 			typeof(confidence), typeof(meta), typeof(resolve_terminal),
 			COALESCE(resolve_terminal, -1), cross_repo,
 			COALESCE(CAST(meta AS TEXT), '')
-			FROM edges WHERE file_path = ? AND line = ?`, file, line).
+			FROM edges_text WHERE file_path = ? AND line = ?`, file, line).
 			Scan(&f.to, &f.kind, &f.origin, &f.confidence, &f.confTypeof,
 				&f.metaTypeof, &f.termTypeof, &f.termValue, &f.crossRepo,
 				&f.metaText)
@@ -173,7 +173,7 @@ func TestReindexEdgesJSONUnsafePayloadsRideRepairPath(t *testing.T) {
 	readTo := func(line int) string {
 		var to string
 		err := store.db.QueryRow(
-			`SELECT to_id FROM edges WHERE file_path = ? AND line = ?`,
+			`SELECT to_id FROM edges_text WHERE file_path = ? AND line = ?`,
 			file, line).Scan(&to)
 		if err != nil {
 			t.Fatalf("line %d: %v", line, err)
@@ -186,10 +186,21 @@ func TestReindexEdgesJSONUnsafePayloadsRideRepairPath(t *testing.T) {
 	if got := readTo(3); got != "r/pkg/impl.cs::Gamma" {
 		t.Fatalf("clean row to_id = %q", got)
 	}
-	if stats.updatedRows != 1 {
-		t.Fatalf("updatedRows = %d, want 1 (only the clean row rides the json arm)",
+	// Texts are interned with their bytes bound, so only the non-finite confidence
+	// keeps a row off the json arm.
+	if stats.updatedRows != 2 {
+		t.Fatalf("updatedRows = %d, want 2 (all but the non-finite row)",
 			stats.updatedRows)
 	}
+}
+
+// testTargetKeys gives every new target of mutations the same key.
+func testTargetKeys(mutations []sqliteReindexMutation) textKeys {
+	keys := textKeys{}
+	for _, mutation := range mutations {
+		keys[mutation.newRow.key.toID] = 1
+	}
+	return keys
 }
 
 // TestEncodeResolvedConversionRowsBounds pins the transport's two chunking
@@ -216,7 +227,7 @@ func TestEncodeResolvedConversionRowsBounds(t *testing.T) {
 	// Oversized rows: each row's estimate alone exceeds the byte budget, so
 	// chunks degrade to one row each — never zero, so every call progresses.
 	big := mk(sqliteBatchMaxBoundBytes)
-	_, n, err := encodeResolvedConversionRows([]sqliteReindexMutation{big, big}, false)
+	_, n, err := encodeResolvedConversionRows([]sqliteReindexMutation{big, big}, testTargetKeys([]sqliteReindexMutation{big}), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +240,7 @@ func TestEncodeResolvedConversionRowsBounds(t *testing.T) {
 	for i := range small {
 		small[i] = mk(0)
 	}
-	_, n, err = encodeResolvedConversionRows(small, false)
+	_, n, err = encodeResolvedConversionRows(small, testTargetKeys(small), false)
 	if err != nil {
 		t.Fatal(err)
 	}

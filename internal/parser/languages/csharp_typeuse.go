@@ -394,7 +394,7 @@ func csharpAsExpressionTypeName(n *sitter.Node, src []byte) string {
 // csharpIsPatternTypeName extracts the tested type from an
 // is_pattern_expression. `x is Foo` wraps the type in a constant_pattern;
 // `x is Foo f` wraps it in a declaration_pattern (type then binding).
-// Returns "" for non-type patterns (`x is null`, `x is > 0`).
+// Returns "" for non-type patterns (`x is null`, `x is 5`, `x is > 0`).
 func csharpIsPatternTypeName(n *sitter.Node, src []byte) string {
 	pat := n.ChildByFieldName("pattern")
 	if pat == nil {
@@ -419,7 +419,16 @@ func csharpIsPatternTypeName(n *sitter.Node, src []byte) string {
 				return strings.TrimSpace(c.Content(src))
 			}
 		}
-	case "constant_pattern", "type_pattern":
+	case "constant_pattern":
+		// `Foo` / `Ns.Foo` — a name may spell a type; a literal or any other
+		// constant expression (`5`, `"x"`, `-1`) does not.
+		if c := pat.NamedChild(0); c != nil {
+			switch c.Type() {
+			case "identifier", "generic_name", "qualified_name", "alias_qualified_name", "member_access_expression":
+				return strings.TrimSpace(c.Content(src))
+			}
+		}
+	case "type_pattern":
 		// `Foo` — the whole pattern is the type spelling.
 		return strings.TrimSpace(pat.Content(src))
 	case "identifier", "generic_name", "qualified_name":
