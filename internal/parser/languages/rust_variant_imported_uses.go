@@ -23,24 +23,9 @@ func emitRustVariantImportedUses(root *sitter.Node, fileID, filePath string, mod
 	// scope, shape marks included. Never duplicate one of its edges:
 	// this pass only adds the leads it cannot see (bare imported
 	// variants, tuple/unit forms, cross-crate and absolute paths).
-	existing := map[string]bool{}
-	existingSite := map[string]map[string]bool{}
 	for _, e := range result.Edges {
 		if e.Kind == graph.EdgeReferences && strings.HasPrefix(graph.UnresolvedName(e.To), "rust_variant::") {
-			existing[e.From+"\x00"+e.To+"\x00"+strconv.Itoa(e.Line)] = true
-			// Track the distinct bound targets the shape pass emitted
-			// per leaf at this site: a bare spelled lead may be
-			// suppressed only when exactly one canonical target
-			// exists (A::Open and B::Open on one line are two).
-			bound := graph.UnresolvedName(e.To)
-			if i := strings.Index(bound, "."); i >= 0 {
-				bound = bound[:i]
-			}
-			site := e.From + "\x00" + rustLastPathSegment(bound) + "\x00" + strconv.Itoa(e.Line)
-			if existingSite[site] == nil {
-				existingSite[site] = map[string]bool{}
-			}
-			existingSite[site][bound] = true
+			seen[e.From+"\x00"+e.To+"\x00"+strconv.Itoa(e.Line)] = true
 		}
 	}
 	owners := make(map[rustVariantFunction]string)
@@ -61,17 +46,21 @@ func emitRustVariantImportedUses(root *sitter.Node, fileID, filePath string, mod
 		owner := rustVariantFunctionOwner(n, src, owners, fileID)
 		full := "unresolved::rust_variant::" + target
 		key := owner + "\x00" + full + "\x00" + strconv.Itoa(line)
-		// Exact-target dedup against the shape pass. A bare lead is
-		// additionally suppressed when the shape pass canonicalised
-		// this same site to exactly one bound target; with two
-		// distinct targets on the line (A::Open, B::Open) the leaf
-		// alone proves nothing and the lead must survive.
-		bareCanonical := false
 		if !strings.Contains(target, "::") {
-			site := owner + "\x00" + rustVariantLeaf(target) + "\x00" + strconv.Itoa(line)
-			bareCanonical = len(existingSite[site]) == 1
+			// A named import can already have been expanded by the shape
+			// pass. Only that same owner and field can suppress this site.
+			leaf, suffix, _ := strings.Cut(target, ".")
+			if source, ok := evidence.namedSource(n, leaf); ok && source != "" {
+				if suffix != "" {
+					source += "." + suffix
+				}
+				if seen[owner+"\x00unresolved::rust_variant::"+source+"\x00"+strconv.Itoa(line)] ||
+					seen[owner+"\x00unresolved::rust_variant::self::"+source+"\x00"+strconv.Itoa(line)] {
+					return
+				}
+			}
 		}
-		if !seen[key] && !existing[key] && !bareCanonical {
+		if !seen[key] {
 			seen[key] = true
 			e := &graph.Edge{From: owner, To: full, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred}
 			result.Edges = append(result.Edges, e)
@@ -83,7 +72,7 @@ func emitRustVariantImportedUses(root *sitter.Node, fileID, filePath string, mod
 	emitQualified := func(path, field string, n *sitter.Node) {
 		path = strings.Join(strings.Fields(path), "")
 		typePath, variant, ok := splitRustLastPath(path)
-		if !ok || !isRustCapitalized(variant) || rustVariantScreaming(variant) || !isRustCapitalized(rustLastPathSegment(typePath)) ||
+		if !ok || !isRustCapitalized(variant) || !isRustCapitalized(rustLastPathSegment(typePath)) ||
 			strings.ContainsAny(path, "<>[]()") || typePath == "Self" {
 			return
 		}
@@ -303,21 +292,6 @@ func (e *rustVariantImportEvidence) scopeInfo(scope *sitter.Node) rustVariantSco
 	return info
 }
 
-func rustVariantLeaf(target string) string {
-	if i := strings.Index(target, "."); i >= 0 {
-		target = target[:i]
-	}
-	return rustLastPathSegment(target)
-}
-
-// rustVariantScreaming reports whether a name is an underscore const
-// spelling (BATCH_SIZE), which a variant construction never uses.
-// Plain all-caps words (HTTP, MAX) are not consts by spelling alone:
-// a qualified HTTP variant of a proved enum is a real variant.
-func rustVariantScreaming(name string) bool {
-	return len(name) > 1 && strings.Contains(name, "_") && name == strings.ToUpper(name)
-}
-
 func (e *rustVariantImportEvidence) scopesOf(n *sitter.Node, includeFile bool) []rustVariantScopeInfo {
 	var out []rustVariantScopeInfo
 	for p := n.Parent(); p != nil; p = p.Parent() {
@@ -357,28 +331,22 @@ func (e *rustVariantImportEvidence) namedSource(n *sitter.Node, name string) (st
 	return "", false
 }
 
-// bareProven mirrors the shape pass's proof rules: a named import
-// whose source names a variant (capitalised second-last segment, or
-// the spelled leaf itself), or a glob of an enum. Module globs and
-// prelude leaves (Some/Ok/…) bring types, not variants, and a glob of
-// a module never imports its enums' variants.
+// A named variant import or an enum glob names the enum. A module
+// glob or an ordinary type/constant import does not.
 func (e *rustVariantImportEvidence) bareProven(n *sitter.Node, name string) bool {
-	if rustVariantScreaming(name) || e.declared(n, name) {
-		return false
-	}
-	if source, ok := e.namedSource(n, name); ok {
-		segs := rustVariantPathSegmentsOf(source)
-		return len(segs) >= 2 && (isRustCapitalized(segs[len(segs)-2]) || segs[len(segs)-1] == name)
-	}
-	switch name {
-	case "Some", "None", "Ok", "Err":
-		return false
-	}
 	for _, info := range e.scopesOf(n, true) {
-		for _, glob := range info.globs {
-			segs := rustVariantPathSegmentsOf(glob)
-			if len(segs) > 0 && isRustCapitalized(segs[len(segs)-1]) {
-				return true
+		if info.decls[name] {
+			return false
+		}
+		if source, named := info.imports[name]; named {
+			parent, _, ok := splitRustLastPath(source)
+			return ok && isRustCapitalized(rustLastPathSegment(parent))
+		}
+		if name != "Some" && name != "None" && name != "Ok" && name != "Err" {
+			for _, glob := range info.globs {
+				if isRustCapitalized(rustLastPathSegment(glob)) {
+					return true
+				}
 			}
 		}
 	}
@@ -448,27 +416,6 @@ func rustVariantFirstSegment(p string) string {
 		return ""
 	}
 	return segs[0]
-}
-
-func (e *rustVariantImportEvidence) imports(n *sitter.Node, name string) bool {
-	for p := n.Parent(); p != nil; p = p.Parent() {
-		isScope := p.Type() == "source_file" || p.Type() == "block" ||
-			p.Type() == "declaration_list" && p.Parent() != nil && p.Parent().Type() == "mod_item"
-		if !isScope {
-			continue
-		}
-		info := e.scopeInfo(p)
-		if info.decls[name] {
-			return false
-		}
-		if _, named := info.imports[name]; named {
-			return true
-		}
-		if _, glob := info.imports[""]; glob {
-			return true
-		}
-	}
-	return false
 }
 
 // shadowedQualifier reports whether an enclosing block or inline module
