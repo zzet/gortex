@@ -82,7 +82,7 @@ var extractorVersions = map[string]int{
 	"yaml":       4, // Ansible: a task with async, poll or another task keyword beside its module keeps the module call (was: contract shapes: only a Compose service's environment block gives environment variables, not every later KEY=value)
 	"graphql":    2, // contract shapes: arguments of a field are not query fields
 	"toml":       4, // Cargo manifest and target evidence for Rust references
-	"json":       2,
+	"json":       3, // JSON5 keys written without quotes or in single quotes are top-level keys too
 	"hcl":        2,
 	"properties": 2,
 	"ini":        2,
