@@ -37,6 +37,7 @@ import (
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -112,6 +113,10 @@ type PathSamplerFunc func(root string) gitstate.PathEvidence
 // gitstate.SampleHEAD's signature.
 type HEADSamplerFunc func(ctx context.Context, dir string) (gitstate.HEADState, error)
 
+// LinkVerifierFunc checks that a folder is the linked worktree of one
+// administrative directory, with gitstate.VerifyWorktreeLink's signature.
+type LinkVerifierFunc func(root, adminDir string) error
+
 // Option overrides a Reconciler dependency.
 type Option func(*Reconciler)
 
@@ -158,6 +163,27 @@ func WithHEADSampler(fn HEADSamplerFunc) Option {
 	}
 }
 
+// WithLinkVerifier replaces the check that a listed folder belongs to its
+// worktree entry, so a test can drive records without folders on disk.
+func WithLinkVerifier(fn LinkVerifierFunc) Option {
+	return func(r *Reconciler) {
+		if fn != nil {
+			r.verifyLink = fn
+		}
+	}
+}
+
+// WithRootRefusal installs the rule for folders that are too broad to serve as
+// a discovered worktree. It returns the reason, or "" for a folder that may be
+// served.
+func WithRootRefusal(fn func(root string) string) Option {
+	return func(r *Reconciler) {
+		if fn != nil {
+			r.refuseRoot = fn
+		}
+	}
+}
+
 // WithLogger installs the logger the pass records its classifications on. A
 // nil logger — the default — silences them; nothing about a decision depends
 // on it.
@@ -183,6 +209,8 @@ type Reconciler struct {
 	inventory  InventoryFunc
 	samplePath PathSamplerFunc
 	sampleHEAD HEADSamplerFunc
+	verifyLink LinkVerifierFunc
+	refuseRoot func(root string) string
 	// sampleListedHEAD pairs a listed record's commit with its tree.
 	sampleListedHEAD func(ctx context.Context, dir string, record gitstate.WorktreeRecord) (gitstate.HEADState, error)
 	logger           *zap.Logger
@@ -207,6 +235,8 @@ func New(catalog *store_sqlite.Catalog, hooks CleanupHooks, cfg Config, opts ...
 		inventory:  gitstate.Inventory,
 		samplePath: gitstate.SamplePathEvidence,
 		sampleHEAD: gitstate.SampleHEAD,
+		verifyLink: gitstate.VerifyWorktreeLink,
+		refuseRoot: func(string) string { return "" },
 		logger:     zap.NewNop(),
 
 		sampleListedHEAD: gitstate.SampleListedHEAD,
@@ -380,6 +410,20 @@ func (r *Reconciler) reconcileKnown(
 	if pass.inventoryErr != nil && pass.commonFresh.RootMissing && pass.commonFresh.ancestorVolumeUsable() && storedRow.CommonDirVolumeKind == pass.commonFresh.AncestorVolumeKind && storedRow.CommonDirVolumeToken != "" && storedRow.CommonDirVolumeToken == pass.commonFresh.AncestorVolumeToken {
 		class = Classification{Disposition: DispositionRemoved, Evidence: EvidencePrunableConfirmed, Detail: "family common directory absent on its still-mounted volume"}
 	}
+	refusal := ""
+	// The user tracks the folder of a dedicated checkout; only another folder
+	// under the same entry has to prove itself.
+	if class.Disposition == DispositionPresent && (existing.EffectiveMode != store_sqlite.CheckoutModeDedicated ||
+		!pathkey.EqualPaths(root, existing.RootPath)) {
+		gitDir := existing.GitDir
+		if record != nil {
+			gitDir = pass.gitDirFor(record)
+		}
+		if err := r.worktreeRefusal(existing.AdminName, root, gitDir); err != nil {
+			refusal = err.Error()
+			class = refusedClassification(err)
+		}
+	}
 	r.recordClassification(pass, existing, record, fresh, class)
 
 	entry := CheckoutReport{
@@ -391,6 +435,7 @@ func (r *Reconciler) reconcileKnown(
 		Durable:        true,
 		State:          existing.State,
 		Classification: class,
+		Detail:         refusal,
 	}
 
 	// The request starts as a copy of what is stored, so any axis a branch
@@ -458,6 +503,12 @@ func (r *Reconciler) reconcileKnown(
 		entry.RetryAt = req.RemovalDeadline
 	case ActionMarkedUnavailable, ActionPrimaryRetirementRefused:
 		entry.RetryAt = pass.now.Add(r.cfg.AvailabilityGrace).Unix()
+	}
+	if refusal != "" {
+		req.LastError = class.Code + ": " + refusal
+		if entry.RetryAt == 0 {
+			entry.RetryAt = pass.now.Add(r.cfg.AvailabilityGrace).Unix()
+		}
 	}
 
 	if err := r.catalog.UpdateCheckoutObservation(ctx, req); err != nil {
@@ -797,6 +848,11 @@ func (r *Reconciler) observeNew(
 		entry.Classification.Code = graphview.CodeNoPrimary
 		return entry, nil
 	}
+	if err := r.worktreeRefusal(record.AdminName, record.Path, pass.gitDirFor(record)); err != nil {
+		entry.Detail = err.Error()
+		entry.Classification = refusedClassification(err)
+		return entry, nil
+	}
 
 	checkout := store_sqlite.Checkout{
 		CheckoutID:     uuid.NewV7().String(),
@@ -850,6 +906,43 @@ func (r *Reconciler) observeNew(
 	entry.Detail = "first sighting in a family that has a primary dedicated graph"
 	recordTransition("", checkout.State, entry.Classification)
 	return entry, nil
+}
+
+// ErrRootRefused reports a linked worktree whose folder is too broad to serve.
+var ErrRootRefused = errors.New("reconcile: the worktree folder is too broad to serve")
+
+// worktreeRefusal states why a listed folder may not be served as the linked
+// worktree adminName, or nil. Git lists the path an entry records without
+// looking at the folder, so the folder has to name the entry itself. The main
+// checkout has no entry and is not checked.
+func (r *Reconciler) worktreeRefusal(adminName, root, adminDir string) error {
+	if adminName == gitstate.MainAdminName {
+		return nil
+	}
+	if err := r.verifyLink(root, adminDir); err != nil {
+		return err
+	}
+	if reason := r.refuseRoot(root); reason != "" {
+		return fmt.Errorf("%w: %s", ErrRootRefused, reason)
+	}
+	return nil
+}
+
+// refusedClassification is the verdict on a reachable folder that may not be
+// served. A folder that belongs to something else is unavailable as this
+// checkout and runs the availability clock. A check that could not be made
+// proves nothing, so it leaves the checkout and its clocks alone.
+func refusedClassification(err error) Classification {
+	class := Classification{
+		Disposition: DispositionUnknown,
+		Evidence:    EvidenceNone,
+		Code:        graphview.CodeCheckoutInaccessible,
+		Detail:      "worktree folder refused: " + err.Error(),
+	}
+	if errors.Is(err, gitstate.ErrWorktreeNotLinked) || errors.Is(err, ErrRootRefused) {
+		class.Disposition = DispositionInaccessible
+	}
+	return class
 }
 
 // observeDiscoveryLag records how stale the daemon's knowledge of one checkout

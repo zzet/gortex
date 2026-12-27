@@ -1291,8 +1291,12 @@ func kotlinReceiverIsLambdaParam(scopes []kotlinLambdaScope, receiver string, li
 }
 
 // normalizeKotlinTypeName strips generics and nullable markers from a Kotlin type name.
+// A function type names no declaration, so it normalizes to "".
 func normalizeKotlinTypeName(t string) string {
 	t = strings.TrimSpace(t)
+	if isKotlinFunctionType(t) {
+		return ""
+	}
 	// Remove nullable suffix.
 	t = strings.TrimSuffix(t, "?")
 	// Remove generics.
@@ -1309,6 +1313,27 @@ func normalizeKotlinTypeName(t string) string {
 		return ""
 	}
 	return t
+}
+
+// isKotlinFunctionType reports whether t is a function type: `(Int) -> Unit`,
+// `Builder.() -> Unit`, `((Int) -> Unit)?`. An arrow inside type arguments
+// (`Map<String, () -> Unit>`) belongs to the argument, not to t.
+func isKotlinFunctionType(t string) bool {
+	depth := 0
+	for i := 0; i < len(t); i++ {
+		switch {
+		case strings.HasPrefix(t[i:], "->"):
+			if depth == 0 {
+				return true
+			}
+			i++ // the arrow's `>` closes no type arguments
+		case t[i] == '<':
+			depth++
+		case t[i] == '>':
+			depth--
+		}
+	}
+	return false
 }
 
 // extractKotlinReturnType walks a function_declaration node to find the return type annotation.

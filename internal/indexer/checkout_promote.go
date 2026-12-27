@@ -110,6 +110,9 @@ func (l *CheckoutLifecycle) startPromoteCheckout(
 		return out, nil, fmt.Errorf("%w: checkout %s is %s, not ready",
 			ErrCheckoutMoved, checkoutID, checkout.State)
 	}
+	if err := VerifyCheckoutFolder(l.cfgMgr, checkout); err != nil {
+		return out, nil, err
+	}
 
 	var intent *store_sqlite.TrackingIntent
 	if source != TrackSourceImplicit {
@@ -194,6 +197,9 @@ func (l *CheckoutLifecycle) promoteCheckoutTransition(
 		return out, l.promotionFailed(ctx, &out, transition, fmt.Errorf(
 			"%w: checkout %s is %s, not ready", ErrCheckoutMoved,
 			checkout.CheckoutID, checkout.State))
+	}
+	if err := VerifyCheckoutFolder(l.cfgMgr, checkout); err != nil {
+		return out, l.promotionFailed(ctx, &out, transition, err)
 	}
 	defer l.beginBatch()()
 

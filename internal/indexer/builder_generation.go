@@ -1311,6 +1311,10 @@ func (b *SparseGenerationBuilder) runPass(
 	if lookup, superseded := layerFieldLookupBelow(req, plan); lookup != nil {
 		idx.resolver.SetLowerLayerFieldLookup(req.RepoPrefix, lookup, superseded)
 	}
+	methodsBelow := layerMethodLookupBelow(ctx, req, plan)
+	if methodsBelow != nil {
+		idx.resolver.SetLowerLayerMethodLookup(methodsBelow.find)
+	}
 	if b.Embedder != nil {
 		idx.SetEmbedder(b.Embedder)
 	}
@@ -1325,6 +1329,9 @@ func (b *SparseGenerationBuilder) runPass(
 	result, err := idx.IndexCtx(ctx, req.RootPath)
 	if err != nil {
 		return contextSeparation{}, fmt.Errorf("indexer: index generation payload: %w", err)
+	}
+	if err := methodsBelow.err(); err != nil {
+		return contextSeparation{}, fmt.Errorf("indexer: read the methods below the layer: %w", err)
 	}
 	if idx.resolver != nil {
 		report.LayerFieldLookupCapHit = idx.resolver.LayerFieldLookupCapHit()
