@@ -313,6 +313,16 @@ func ParseWithImports(signature string, foreign bool, imports map[string]string)
 		shape.Keys = append(shape.Keys, key)
 	}
 	shape.Return = returnShape(fn.ChildByFieldName("return_type"), src, imports)
+	for i := range fn.ChildCount() {
+		if mods := fn.Child(int(i)); mods != nil && mods.Type() == "function_modifiers" {
+			for _, word := range strings.Fields(mods.Content(src)) {
+				if word == "async" {
+					shape.Return.Async = true
+				}
+			}
+			break
+		}
+	}
 	// Older indexes used this exact spelling as a placeholder, regardless
 	// of the real arity. A foreign declaration supplies independent evidence.
 	if shape.Variadic && len(shape.Types) == 0 && !foreign && sig == "fn "+fn.ChildByFieldName("name").Content(src)+"(...)" {

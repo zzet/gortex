@@ -2,6 +2,7 @@ package languages
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser/rustparams"
@@ -16,6 +17,12 @@ func stampRustReturnUsage(edge *graph.Edge, call *sitter.Node, src []byte) {
 	}
 	stampReturnUsage(edge, classifyReturnUsage(call, src, rustReturnUsageSpec))
 	kind, pattern, annotation := rustReturnConsumer(call, src)
+	if kind == "" {
+		// The coarse condition label also covers comparisons, adapters,
+		// if-let scrutinees and match scrutinees. Only a direct walk to
+		// a bool sink is evidence the result itself must be bool.
+		kind = rustBoolConditionConsumer(call, src)
+	}
 	if kind == "" {
 		return
 	}
@@ -66,6 +73,89 @@ func rustReturnConsumer(call *sitter.Node, src []byte) (kind string, pattern, an
 		kind = "tuple"
 	}
 	return
+}
+
+// rustBoolConditionConsumer reports "condition" when the call's value
+// reaches an if/while condition or a match guard through nothing but
+// parentheses, &&/|| operands and (as "await_condition") .await — the
+// shapes whose operands must be bool itself. A ! on the way stamps
+// "negated_condition"/"negated_await_condition" instead: Not is
+// overloaded, so the analysis judges those by the proposed type's
+// concrete evidence (a std Result is a mismatch; an unknown type
+// stays unknown, never clean). Any other first consumer stops the
+// walk: comparison, method adapter, reference, ?, let pattern
+// (if let/while let), or field/index access.
+func rustBoolConditionConsumer(call *sitter.Node, src []byte) string {
+	child, parent := call, call.Parent()
+	awaited, negated := false, false
+	for hops := 0; parent != nil && hops < returnUsageMaxHops; hops++ {
+		switch parent.Type() {
+		case "parenthesized_expression":
+			child, parent = parent, parent.Parent()
+		case "await_expression":
+			operand := parent.NamedChild(0)
+			if operand == nil || !sameSpan(operand, child) {
+				return ""
+			}
+			awaited = true
+			child, parent = parent, parent.Parent()
+		case "unary_expression":
+			if parent.NamedChildCount() != 1 || !sameSpan(parent.NamedChild(0), child) || !rustNegation(parent, src) {
+				return ""
+			}
+			negated = true
+			child, parent = parent, parent.Parent()
+		case "binary_expression":
+			op := parent.ChildByFieldName("operator")
+			if op == nil || op.Content(src) != "&&" && op.Content(src) != "||" ||
+				!rustOperandField(parent, child, "left") && !rustOperandField(parent, child, "right") {
+				return ""
+			}
+			child, parent = parent, parent.Parent()
+		case "if_expression", "while_expression":
+			if !rustOperandField(parent, child, "condition") {
+				return ""
+			}
+			return rustConditionKind(awaited, negated)
+		case "match_pattern":
+			// A match guard hangs off the match_pattern node as its
+			// condition field.
+			if !rustOperandField(parent, child, "condition") {
+				return ""
+			}
+			return rustConditionKind(awaited, negated)
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+func rustConditionKind(awaited, negated bool) string {
+	kind := "condition"
+	if awaited {
+		kind = "await_condition"
+	}
+	if negated {
+		return "negated_" + kind
+	}
+	return kind
+}
+
+// rustNegation reports whether a unary expression's operator is !,
+// read from its first unnamed child (the grammar's operator token).
+func rustNegation(n *sitter.Node, src []byte) bool {
+	for i := range n.ChildCount() {
+		if c := n.Child(int(i)); c != nil && !c.IsNamed() && strings.TrimSpace(c.Content(src)) == "!" {
+			return true
+		}
+	}
+	return false
+}
+
+func rustOperandField(parent, child *sitter.Node, field string) bool {
+	c := parent.ChildByFieldName(field)
+	return c != nil && sameSpan(c, child)
 }
 
 // Only the first operation on the returned value establishes a constraint
