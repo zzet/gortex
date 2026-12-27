@@ -356,6 +356,127 @@ func (r *Resolver) rustExampleEvidence() rustExampleEvidence {
 	}
 }
 
+// exampleEvidence is the mount-proof reader for this index.
+func (idx *rustScopeIndex) exampleEvidence() rustExampleEvidence {
+	if idx == nil {
+		return rustExampleEvidence{}
+	}
+	return rustExampleEvidence{get: idx.getNode, modules: idx.modules}
+}
+
+// blockedFor reports whether a candidate declared in targetFile is in an
+// example target the caller cannot reach.
+func (idx *rustScopeIndex) blockedFor(caller *graph.Node, targetFile string) bool {
+	if idx == nil || caller == nil {
+		return false
+	}
+	return rustExampleMismatch(idx.examples, idx.exampleEvidence(), caller.RepoPrefix, caller.FilePath, targetFile)
+}
+
+// exampleBlocked reports whether targetID lives in an example target other
+// than the caller's. The ID shape (`<file>::<name>`) carries the file, so
+// no per-function map is kept for this.
+func (idx *rustScopeIndex) exampleBlocked(caller *graph.Node, targetID string) bool {
+	if idx == nil || caller == nil || targetID == "" {
+		return false
+	}
+	file, _, _ := strings.Cut(targetID, "::")
+	if !strings.HasSuffix(file, ".rs") && idx.getNode != nil {
+		if n := idx.getNode(targetID); n != nil {
+			file = n.FilePath
+		}
+	}
+	return idx.blockedFor(caller, file)
+}
+
+// recoverExampleAmbiguity is the narrow positive-selection step behind
+// resolve: it fires only when the plain rules found no method and the
+// failure is solely ambiguity with an unreachable example declaration —
+// exactly one reachable candidate, at least one blocked one. It covers
+// the method branches (self/Self, typed receiver, Type::method); the
+// module-path free-function branch keeps its own module-declaration
+// resolution elsewhere and is not second-guessed by name. No alias
+// fail-closed is bypassed: recovery requires the owner qualifier to
+// resolve to itself without aliasing.
+func (idx *rustScopeIndex) recoverExampleAmbiguity(e *graph.Edge, caller *graph.Node) string {
+	if idx == nil || e == nil || caller == nil {
+		return ""
+	}
+	repo := caller.RepoPrefix
+	hit := func(id string, conf float64, reason string) string {
+		if id != "" {
+			idx.set(graph.OriginASTResolved, conf, reason)
+		}
+		return id
+	}
+	if recv, _ := e.Meta["rust_recv"].(string); recv == "self" || recv == "Self" {
+		owner, name := nodeReceiverType(caller), selectorCallName(e.To)
+		if owner != "" && name != "" {
+			return hit(idx.reachableMethod(caller, repo, owner, name), 0.92, "self_receiver")
+		}
+		return ""
+	}
+	if rt, _ := e.Meta["receiver_type"].(string); rt != "" {
+		if name := selectorCallName(e.To); name != "" && idx.aliasIsIdentity(caller, rustBaseTypeName(rt)) {
+			return hit(idx.reachableMethod(caller, repo, rustBaseTypeName(rt), name), 0.88, "receiver_type")
+		}
+	}
+	pathStr, _ := e.Meta["rust_path"].(string)
+	if !strings.Contains(pathStr, "::") || strings.HasPrefix(pathStr, "<") {
+		return ""
+	}
+	segments := strings.Split(pathStr, "::")
+	last, qualifier := segments[len(segments)-1], segments[len(segments)-2]
+	switch {
+	case qualifier == "Self":
+		owner := nodeReceiverType(caller)
+		if owner == "" {
+			return ""
+		}
+		return hit(idx.reachableMethod(caller, repo, owner, last), 0.92, "self_path")
+	case isRustTypeName(qualifier):
+		if !idx.aliasIsIdentity(caller, rustBaseTypeName(qualifier)) {
+			return ""
+		}
+		return hit(idx.reachableMethod(caller, repo, qualifier, last), 0.9, "impl_owner")
+	}
+	return ""
+}
+
+// reachableMethod returns the single reachable method named `name` owned
+// by owner, but only when at least one same-named candidate was blocked
+// as an unreachable example declaration — proof the plain uniqueness
+// failure was example ambiguity, not a genuine local ambiguity.
+func (idx *rustScopeIndex) reachableMethod(caller *graph.Node, repo, owner, name string) string {
+	var hit string
+	blocked := 0
+	for _, m := range idx.methodsByOwner[rustOwnerKey{repo: repo, owner: owner}] {
+		if m.Name != name {
+			continue
+		}
+		if idx.blockedFor(caller, m.FilePath) {
+			blocked++
+			continue
+		}
+		if hit != "" && hit != m.ID {
+			return ""
+		}
+		hit = m.ID
+	}
+	if blocked == 0 {
+		return ""
+	}
+	return hit
+}
+
+func (idx *rustScopeIndex) aliasIsIdentity(caller *graph.Node, owner string) bool {
+	if idx.typeAliases == nil {
+		return true
+	}
+	resolved, aliased, ok := idx.typeAliases.resolve(caller, owner)
+	return ok && !aliased && resolved == owner
+}
+
 func (r *Resolver) rustExampleMismatch(repo, callerFile, targetFile string) bool {
 	return rustExampleMismatch(&r.rustExamples, r.rustExampleEvidence(), repo, callerFile, targetFile)
 }
