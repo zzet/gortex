@@ -214,12 +214,9 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 			// scoped_identifier in `function` position; descending here
 			// would double-count, so skip a scoped node that is a call's
 			// function child.
-			if isRustCalleePath(n) {
-				break
-			}
-			// The impl arm already emitted the inheritance reference.
-			// A second reference at this site would overwrite its owner.
-			if p := n.Parent(); p != nil && p.Type() == "impl_item" {
+			// The impl arm already emitted the inheritance reference. A
+			// second row at this site would overwrite its owner metadata.
+			if p := n.Parent(); isRustCalleePath(n) || p != nil && p.Type() == "impl_item" {
 				break
 			}
 			if name := rustPathAccessType(n, src); name != "" {
