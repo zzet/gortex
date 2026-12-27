@@ -24,6 +24,10 @@ var (
 	solImportRe   = regexp.MustCompile(`(?m)^\s*import\s+(?:\{[^}]*\}\s+from\s+)?["']([^"']+)["']`)
 	solVarRe      = regexp.MustCompile(`(?m)^\s+(?:public|private|internal|external)?\s*(\w+(?:\[\])?)\s+(?:public\s+|private\s+|internal\s+|constant\s+|immutable\s+)*(\w+)\s*(?:=|;)`)
 	solCallRe     = regexp.MustCompile(`\b([A-Za-z_]\w*)\s*\(`)
+
+	// Sized types: int, uint and bytes, with or without a width. A name that
+	// only starts like one, such as interestRate, is an ordinary identifier.
+	solSizedTypeRe = regexp.MustCompile(`^(u?int|bytes)[0-9]*$`)
 )
 
 // SolidityExtractor extracts Solidity source using regex.
@@ -160,15 +164,11 @@ func isSolidityKeyword(s string) bool {
 }
 
 func isSolidityType(s string) bool {
-	if strings.HasPrefix(s, "uint") || strings.HasPrefix(s, "int") ||
-		strings.HasPrefix(s, "bytes") {
-		return true
-	}
 	switch s {
-	case "address", "bool", "string", "bytes", "byte", "mapping":
+	case "address", "bool", "string", "byte", "mapping":
 		return true
 	}
-	return false
+	return solSizedTypeRe.MatchString(s)
 }
 
 var _ parser.Extractor = (*SolidityExtractor)(nil)
