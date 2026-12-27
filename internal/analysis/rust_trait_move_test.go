@@ -217,5 +217,9 @@ func TestCompareSignature_RustTraitMove(t *testing.T) {
 	assert.Equal(t, SignatureDifferent, CompareSignature(g, node, "impl Handler for X { fn handle(&self, n: u16) -> bool { true } }"))
 	assert.Equal(t, SignatureUnknown, CompareSignature(g, node, "impl Handler for Y { fn handle(&self, n: u8) -> bool { true } }"))
 	assert.Equal(t, SignatureUnknown, CompareSignature(g, node, "impl Handler for X { }"))
-	assert.Equal(t, SignatureParameters, CompareSignature(g, node, "fn handle(&self, n: u8) -> bool"))
+	// The stored signature is exactly this text, so CompareSignature's
+	// text-equality rule reports same; a renamed parameter is the
+	// parameters case.
+	assert.Equal(t, SignatureSame, CompareSignature(g, node, "fn handle(&self, n: u8) -> bool"))
+	assert.Equal(t, SignatureParameters, CompareSignature(g, node, "fn handle(&self, x: u8) -> bool"))
 }
