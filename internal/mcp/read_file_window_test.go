@@ -2004,6 +2004,8 @@ func TestReadFilePartialReadsWithholdMultilineSecrets(t *testing.T) {
 		{"next.yaml", "service:\n  api_token:\n    inertFixture-01\n  port: 8080\n"},
 		{"list.yaml", "api_keys:\n  - inertFixture-01\n  - inertFixture-02\nname: demo\nport: 8080\n"},
 		{"manifest.yaml", "apiVersion: v1\nkind: Secret\nmetadata:\n  name: demo\ndata:\n  entry: inertFixture-01\nstringData:\n  other: inertFixture-02\nport: 8080\n"},
+		{"windows.yaml", "apiVersion: v1\r\nkind: Secret\r\ndata:\r\n  entry: inertFixture-01\r\nport: 8080\r\n"},
+		{"secret.json", "{\n  \"kind\": \"Secret\",\n  \"port\": 8080,\n  \"data\": {\n    \"entry\": \"inertFixture-01\"\n  }\n}\n"},
 		{"appsettings.json", "{\n  \"Issuer\": {\n    \"client_secret\":\n      \"inertFixture-01\"\n  },\n  \"port\": 8080\n}\n"},
 		{"terraform.tfstate", "{\n  \"outputs\": {\n    \"db_password\": {\n      \"value\":\n        \"inertFixture-01\"\n    }\n  },\n  \"port\": 8080\n}\n"},
 		{".netrc", "machine a.example.com\n  login demo\n  password\n  inertFixture-01\nmachine b.example.com\n  port 8080\n"},
