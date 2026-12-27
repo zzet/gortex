@@ -107,8 +107,15 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 		resolvedPath, claimed := "", false
 		if field == "" && prefix == "rust_variant::" {
 			resolvedPath, claimed = vals.variantPath(n, path)
-			if claimed && resolvedPath != "" && rustValuesVariantLink(siblings, resolvedPath, path) {
-				return
+			if claimed && resolvedPath != "" {
+				if value := rustValuesVariantLink(siblings, resolvedPath, path); value != nil {
+					// Reuse the value edge, but retain the syntax that tells
+					// an enum construction from an ordinary type reference.
+					value.To = graph.UnresolvedMarker + prefix + path
+					value.Meta["rust_value_path"] = resolvedPath
+					markRustShapeSite(value, n, src)
+					return
+				}
 			}
 		}
 		target := "unresolved::" + prefix + path
@@ -297,21 +304,17 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 	}
 }
 
-// rustValuesVariantLink reports whether an earlier pass already emitted
-// this exact variant spelling (by lexically expanded path) on this line.
-func rustValuesVariantLink(siblings []*graph.Edge, resolvedPath, writtenPath string) bool {
+// rustValuesVariantLink finds the existing row for this exact path.
+func rustValuesVariantLink(siblings []*graph.Edge, resolvedPath, writtenPath string) *graph.Edge {
 	for _, e := range siblings {
-		if e == nil || e.Kind != graph.EdgeReferences {
+		if e.Kind != graph.EdgeReferences || e.Meta["rust_value_path"] == nil || e.Meta["rust_type_reference"] == true {
 			continue
 		}
-		if _, ok := e.Meta["rust_value_path"]; !ok {
-			continue
-		}
-		if rustEdgePath(e) == resolvedPath || rustEdgePath(e) == writtenPath {
-			return true
+		if p := rustEdgePath(e); p == resolvedPath || p == writtenPath {
+			return e
 		}
 	}
-	return false
+	return nil
 }
 
 // rustExistingParentLink reports whether an earlier pass already emitted

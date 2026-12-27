@@ -31,6 +31,7 @@ feature! {
     mod after;
     mod r#type;
 }
+cfg_if! { if #[cfg(test)] { #[path = "common/mod.rs"] mod common; } }
 `))
 	require.NoError(t, err)
 	byName := map[string]*graph.Node{}
@@ -52,6 +53,7 @@ feature! {
 	require.Equal(t, VisibilityPublic, atDefault("plain").Meta["visibility"])
 	atDefault("after")
 	atDefault("type")
+	require.Equal(t, "common/mod.rs", byName["common"].Meta["rust_module_path"])
 
 	moved, ok := byName["moved"]
 	require.True(t, ok, "path-attributed module exists")

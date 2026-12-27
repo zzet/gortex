@@ -86,7 +86,8 @@ func emitRustMacroModules(root *sitter.Node, filePath, fileID string, src []byte
 // (stringify!, quote!, cfg!, …) rather than spliced items.
 func rustMacroNeverDeclaresModule(name string) bool {
 	last := rustLastPathSegment(name)
-	return rustPatternMacros[last] || last == "quote"
+	// Unlike a cfg! predicate, cfg_if! has item-bearing branches.
+	return last == "quote" || last != "cfg_if" && rustPatternMacros[last]
 }
 
 func isRustMacroTokenLeaf(c *sitter.Node) bool {

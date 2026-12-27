@@ -68,15 +68,14 @@ fn qualified() { let _ = crate::kinds::Kind::Alpha; }
 	}
 	require.True(t, has("src/lib.rs::named", "unresolved::rust_variant::Kind::Beta"), "named variant edge")
 	require.True(t, has("src/lib.rs::tuple", "unresolved::rust_variant::Kind::Gamma"), "tuple variant edge")
-	// Unit spellings the values pass binds carry the plain unresolved path.
-	require.True(t, has("src/lib.rs::unit", "unresolved::Kind::Alpha"), "unit variant edge via the values pass")
+	require.True(t, has("src/lib.rs::unit", "unresolved::rust_variant::Kind::Alpha"), "unit variant preserves its construction site")
 	require.True(t, has("src/lib.rs::pattern", "unresolved::rust_variant::Kind::Beta"), "named pattern variant")
 	require.True(t, has("src/lib.rs::pattern", "unresolved::rust_variant::Kind::Alpha"), "unit pattern variant")
 	require.True(t, has("src/lib.rs::pattern", "unresolved::rust_variant::Kind::Gamma"), "tuple pattern variant")
 	require.True(t, has("src/lib.rs::bare", "unresolved::rust_variant::kinds::Kind::Beta"), "directly imported variant")
 	require.True(t, has("src/lib.rs::bare", "unresolved::self::kinds::Kind"), "directly imported variant keeps its enum via the values parent edge")
 	require.True(t, has("src/lib.rs::qualified", "unresolved::crate::kinds::Kind"), "qualified unit form keeps its enum via the values parent edge")
-	require.True(t, has("src/lib.rs::qualified", "unresolved::crate::kinds::Kind::Alpha"), "qualified unit variant via the values pass")
+	require.True(t, has("src/lib.rs::qualified", "unresolved::rust_variant::crate::kinds::Kind::Alpha"), "qualified unit variant preserves its construction site")
 }
 
 func TestRustUseTreeLeavesReferenceImportedTypes(t *testing.T) {
