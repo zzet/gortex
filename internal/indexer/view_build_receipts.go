@@ -248,6 +248,24 @@ func (a *buildAttempt) routed(commit, dirty int64) {
 	a.mu.Unlock()
 }
 
+// progressPhase names the layer the attempt worked on last and the phase that
+// layer had reached.
+func (a *buildAttempt) progressPhase() string {
+	if a == nil {
+		return "waiting"
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	layer, p := "commit:", a.commit
+	if a.dirty != nil && (p == nil || a.dirty.phaseAt >= p.phaseAt) {
+		layer, p = "working_tree:", a.dirty
+	}
+	if p == nil {
+		return "planning"
+	}
+	return layer + p.phase
+}
+
 func (a *buildAttempt) finish(out *CheckoutCycle, err error) {
 	if a == nil {
 		return
