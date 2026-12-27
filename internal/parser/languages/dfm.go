@@ -11,7 +11,10 @@ import (
 var (
 	dfmObjectRe = regexp.MustCompile(`(?i)^\s*(?:object|inherited|inline)\s+(\w+)\s*:\s*(\w+)`)
 	dfmEventRe  = regexp.MustCompile(`(?i)^\s*(On\w+)\s*=\s*(\w+)\s*$`)
-	dfmEndRe    = regexp.MustCompile(`(?i)^\s*end\b`)
+	// dfmItemRe matches the start of a collection item (`Columns = < item … end>`),
+	// which has no name but is closed by its own `end`.
+	dfmItemRe = regexp.MustCompile(`(?i)^\s*item\s*(?:\[\s*\d+\s*\])?\s*$`)
+	dfmEndRe  = regexp.MustCompile(`(?i)^\s*end\b`)
 	// dfmListOpenRe / dfmBinOpenRe match a property whose value continues onto
 	// later lines: a `( … )` set/collection or a `{ … }` binary-data blob. Those
 	// lines carry arbitrary text (including literal `object`/`end` tokens) that
@@ -93,6 +96,12 @@ func (e *DFMExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 				})
 			}
 			stack = append(stack, id)
+		case dfmItemRe.MatchString(line):
+			// An item stands for the control that holds the collection, so its
+			// `end` closes the item and not that control.
+			if len(stack) > 0 {
+				stack = append(stack, stack[len(stack)-1])
+			}
 		case dfmListOpenRe.MatchString(line):
 			closer = ")"
 		case dfmBinOpenRe.MatchString(line):
