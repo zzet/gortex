@@ -484,3 +484,16 @@ func TestJupyterExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		t.Fatalf("an index without a Jupyter version must restage Jupyter only: got %v", got)
 	}
 }
+
+func TestTwigExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	if got := ExtractorLangForFile("templates/base.html.twig"); got != "twig" {
+		t.Fatalf("language of a .twig file: got %q", got)
+	}
+	if got := merkleSaltFor("templates/base.html.twig"); !strings.Contains(got, "|twig@2") {
+		t.Fatalf("salt of a .twig file: got %q", got)
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "twig"))
+	if !reflect.DeepEqual(got, []string{"twig"}) {
+		t.Fatalf("an index without a Twig version must restage Twig only: got %v", got)
+	}
+}
