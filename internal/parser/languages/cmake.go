@@ -133,6 +133,7 @@ func (e *CMakeExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 	}
 
 	funcRanges := buildFuncRanges(result)
+	lineStarts := lineStartOffsets(code)
 	for _, m := range cmakeCommands(code) {
 		name := string(code[m[0]:m[1]])
 		lower := strings.ToLower(name)
@@ -142,7 +143,7 @@ func (e *CMakeExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 		if known, ok := declared[lower]; ok {
 			name = known
 		}
-		line := lineAt(code, m[0])
+		line := lineForOffset(lineStarts, m[0])
 		callerID := findEnclosingFunc(funcRanges, line)
 		if callerID == "" {
 			callerID = fileNode.ID // most calls stand outside a function
