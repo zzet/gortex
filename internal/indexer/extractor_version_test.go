@@ -328,22 +328,23 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 		for path, want := range map[string]string{
 			"model.js":     policySalt + "|javascript@14",
-			"model.ts":     policySalt + "|typescript@22",
-			"model.tsx":    policySalt + "|typescript@22",
-			"model.mts":    policySalt + "|typescript@22",
-			"model.cts":    policySalt + "|typescript@22",
-			"App.vue":      policySalt + "|vue@9",
-			"App.svelte":   policySalt + "|svelte@8",
-			"App.astro":    policySalt + "|astro@8",
+			"model.ts":     policySalt + "|typescript@23",
+			"model.tsx":    policySalt + "|typescript@23",
+			"model.mts":    policySalt + "|typescript@23",
+			"model.cts":    policySalt + "|typescript@23",
+			"App.vue":      policySalt + "|vue@10",
+			"App.svelte":   policySalt + "|svelte@9",
+			"App.astro":    policySalt + "|astro@9",
 			"model.py":     policySalt + "|python@16",
 			"model.pyi":    policySalt + "|python@16",
 			"Model.java":   policySalt + "|java@8",
-			"Client.kt":    policySalt + "|kotlin@4",
+			"Client.kt":    policySalt + "|kotlin@5",
 			"app.dart":     policySalt + "|dart@3",
 			"Client.swift": policySalt + "|swift@4",
 			"Client.scala": policySalt + "|scala@5",
-			"index.htm":    policySalt + "|html@3",
+			"index.htm":    policySalt + "|html@4",
 			"_helpers.tpl": policySalt + "|helm@2",
+			"app.json5":    policySalt + "|json@3",
 		} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
@@ -357,7 +358,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 
 		for _, path := range []string{"src/Handler.cs", "Views/Page.razor", "Views/Page.cshtml"} {
-			want := policySalt + "|csharp@30"
+			want := policySalt + "|csharp@31"
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("C# extractor salt for %s = %q, want %q", path, got, want)
 			}
@@ -368,7 +369,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@"+strconv.Itoa(extractorVersions["rust"]); got != want {
 			t.Errorf("Rust extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
+		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@3"; got != want {
 			t.Errorf("VB.NET extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@9"; got != want {
@@ -452,6 +453,49 @@ func TestSolidityExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "solidity"))
 	if !reflect.DeepEqual(got, []string{"solidity"}) {
 		t.Fatalf("an index without a Solidity version must restage Solidity only: got %v", got)
+	}
+}
+
+func TestClojureExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"src/core.clj", "src/core.cljs", "src/core.cljc", "deps.edn"} {
+		if got := ExtractorLangForFile(path); got != "clojure" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|clojure@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "clojure"))
+	if !reflect.DeepEqual(got, []string{"clojure"}) {
+		t.Fatalf("an index without a Clojure version must restage Clojure only: got %v", got)
+	}
+}
+
+func TestJupyterExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"nb/analysis.ipynb", "export.dbc"} {
+		if got := ExtractorLangForFile(path); got != "jupyter" {
+			t.Fatalf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|jupyter@2") {
+			t.Fatalf("salt of %s: got %q", path, got)
+		}
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "jupyter"))
+	if !reflect.DeepEqual(got, []string{"jupyter"}) {
+		t.Fatalf("an index without a Jupyter version must restage Jupyter only: got %v", got)
+	}
+}
+
+func TestTwigExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	if got := ExtractorLangForFile("templates/base.html.twig"); got != "twig" {
+		t.Fatalf("language of a .twig file: got %q", got)
+	}
+	if got := merkleSaltFor("templates/base.html.twig"); !strings.Contains(got, "|twig@2") {
+		t.Fatalf("salt of a .twig file: got %q", got)
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "twig"))
+	if !reflect.DeepEqual(got, []string{"twig"}) {
+		t.Fatalf("an index without a Twig version must restage Twig only: got %v", got)
 	}
 }
 

@@ -27,7 +27,7 @@ func TestDetectChangesAnswersByDeadline(t *testing.T) {
 	stack := newViewStack(t)
 	root := stack.worktreeRoot
 	require.NoError(t, os.MkdirAll(root, 0o755))
-	checkoutMutationGit(t, root, "init")
+	stack.initWorktreeGit(t)
 	path := filepath.Join(root, "edit.go")
 	require.NoError(t, os.WriteFile(path, []byte("package sample\n\nfunc Before() {}\n"), 0o644))
 	checkoutMutationGit(t, root, "add", ".")
