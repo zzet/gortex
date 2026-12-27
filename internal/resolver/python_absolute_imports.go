@@ -254,6 +254,17 @@ func pythonDirKey(dir, callerRepo string) string {
 	return dir
 }
 
+// nestedInNamesake reports whether c is defined inside another node of the same
+// name, like the inner function of a decorator. An import never reaches it.
+func nestedInNamesake(c *graph.Node, namesakes []*graph.Node) bool {
+	for _, n := range namesakes {
+		if n.FilePath == c.FilePath && n.StartLine < c.StartLine && c.EndLine <= n.EndLine {
+			return true
+		}
+	}
+	return false
+}
+
 // matchPythonModuleNode picks the unique module-level function or class from
 // candidates whose FilePath satisfies matchFile, preferring the caller's own
 // repository over another checkout. When multiple candidates live in the same
@@ -295,7 +306,7 @@ func matchPythonModuleNode(candidates []*graph.Node, matchFile func(string) bool
 		if c.FilePath != firstFile || c.RepoPrefix != firstRepo {
 			return nil
 		}
-		if isPythonOverloadNode(c) {
+		if isPythonOverloadNode(c) || nestedInNamesake(c, matched) {
 			continue
 		}
 		if impl != nil {
@@ -347,6 +358,8 @@ func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, 
 			stats.Unresolved++
 		} else {
 			r.bindPythonModuleExtern(e, match, callerRepo, stats)
+			// The import names the module, so the link is no guess.
+			stampLocalFunctionPick(e, 1)
 		}
 		return true
 	}

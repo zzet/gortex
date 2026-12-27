@@ -138,7 +138,7 @@ func TestChangeFileDetectWorktreeDeadline(t *testing.T) {
 	stack := newViewStack(t)
 	stack.srv.NoteSessionToolPolicy(viewTestSession, FacadeSurfaceVersion, "hide")
 	root := stack.worktreeRoot
-	checkoutMutationGit(t, root, "init")
+	stack.initWorktreeGit(t)
 	writeUnindexed(t, root, "edit.go", primitiveWorktreeSource)
 	checkoutMutationGit(t, root, "add", ".")
 	checkoutMutationGit(t, root, "commit", "-qm", "base")

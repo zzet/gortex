@@ -158,7 +158,7 @@ func TestDetectTransactionDurableVerdict(t *testing.T) {
 func TestDetectTransactionAdmissionRefused(t *testing.T) {
 	t.Setenv("GORTEX_TOOLS", "facade-v1")
 	f := newViewStack(t)
-	checkoutMutationGit(t, f.worktreeRoot, "init", "--initial-branch=main")
+	f.initWorktreeGit(t)
 	checkoutMutationGit(t, f.worktreeRoot, "commit", "--allow-empty", "-m", "base")
 	checkout, found, err := f.store.Catalog().GetCheckout(t.Context(), viewTestWorktree)
 	require.NoError(t, err)

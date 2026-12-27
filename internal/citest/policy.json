@@ -4,7 +4,10 @@
     {"runner": "macos-latest", "goos": "darwin", "goarch": "arm64"},
     {"runner": "windows-latest", "goos": "windows", "goarch": "amd64"}
   ],
-  "partitions": ["indexer:1/2", "indexer:2/2", "mcp", "store", "rest"],
+  "partitions": ["indexer:1/4", "indexer:2/4", "indexer:3/4", "indexer:4/4", "mcp:1/2", "mcp:2/2", "store", "rest"],
+  "target_partitions": {
+    "macos-latest": ["indexer:1/2", "indexer:2/2", "mcp", "store", "rest"]
+  },
   "groups": {
     "indexer": "/internal/indexer",
     "mcp": "/internal/mcp",

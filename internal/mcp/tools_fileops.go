@@ -795,8 +795,9 @@ func (s *Server) guardRepoRoots(ctx context.Context) []string {
 //
 // A dropped root still counts as known, so a boundary whose only root was
 // swapped stays enforced instead of falling back to "nothing to enforce".
-// The single-repo indexer root and a routed view's checkout root are not
-// tracked entries and are not re-checked.
+// The single-repo indexer root is not a tracked entry and is not re-checked. A
+// routed view's checkout root was checked when this request selected the
+// checkout (verifyCheckoutFolder).
 func (s *Server) guardRepoRootSet(ctx context.Context) (roots []string, known bool) {
 	add := func(root string, tracked bool) {
 		if root == "" {
@@ -1358,9 +1359,9 @@ func (s *Server) handleEditFile(ctx context.Context, req mcp.CallToolRequest) (*
 			"replacements":  count,
 			"bytes_written": len(newContentBytes),
 			"reindexed":     false,
-			"diff":          unifiedDiff(relPath, fileStr, string(newContentBytes)),
 			"new_sha":       newSHA,
 		}
+		s.previewDiff(preview, relPath, fileStr, string(newContentBytes))
 		if matches.normalized {
 			preview["eol_normalized"] = true
 		}
@@ -1559,9 +1560,9 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 			"dry_run":       true,
 			"bytes_written": len(contentBytes),
 			"reindexed":     false,
-			"diff":          unifiedDiff(relPath, oldContent, content),
 			"new_sha":       newSHA,
 		}
+		s.previewDiff(preview, relPath, oldContent, content)
 		if info := parseGateInfo(gate, allowParseErrors); info != nil {
 			preview["parse_gate"] = info
 		}

@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"bytes"
 	"regexp"
 	"strings"
 
@@ -77,8 +78,12 @@ var (
 	// member name becomes the callee, matching how razor.go reduces a dotted
 	// directive type to its last segment for the resolver's bare-name bind.
 	vbQualifiedCallRe = regexp.MustCompile(`[A-Za-z_)\]]\s*\.\s*([A-Za-z_]\w*)\s*\(`)
-	// Explicit `Call Foo(...)` / `Call obj.Foo(...)` statement.
-	vbCallStmtRe = regexp.MustCompile(`(?im)^[ \t]*Call[ \t]+(?:[\w.]*\.)?([A-Za-z_]\w*)[ \t]*\(`)
+	// Explicit `Call Foo(...)` / `Call obj.Foo(...)` statement. Group 1 is the
+	// receiver, present only for the qualified form.
+	vbCallStmtRe = regexp.MustCompile(`(?im)^[ \t]*Call[ \t]+([\w.]*\.)?([A-Za-z_]\w*)[ \t]*\(`)
+	// A receiver that is the caller's own object, matched on the text that
+	// ends just before the dot.
+	vbSelfReceiverRe = regexp.MustCompile(`(?i)(?:^|[^\w.])(?:Me|MyClass)[ \t]*$`)
 	// `New System.Drawing.Size(...)` is a type instantiation, not a call to a
 	// member named Size. Matched first so its span can be excluded from the
 	// call scan and emitted as a type reference instead — otherwise designer
@@ -411,10 +416,17 @@ func (e *VBNetExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 
 	// --- Calls --------------------------------------------------------------
 	funcRanges := buildFuncRanges(result)
-	emitCall := func(name string, line int) {
+	// A call to the caller's own name, bare or through `Me`, is recursion and
+	// stays unrecorded; one through another receiver, such as
+	// `_conn.Dispose()` inside `Dispose`, reaches another member.
+	otherReceiver := func(start, nameStart int) bool {
+		dot := start + bytes.LastIndexByte(code[start:nameStart], '.')
+		return !vbSelfReceiverRe.Match(code[bytes.LastIndexByte(code[:dot], '\n')+1 : dot])
+	}
+	emitCall := func(name string, line int, qualified bool) {
 		callerID := findEnclosingFunc(funcRanges, line)
-		if callerID == "" || strings.HasSuffix(callerID, "."+name) ||
-			strings.HasSuffix(callerID, "::"+name) {
+		if callerID == "" || (!qualified && (strings.HasSuffix(callerID, "."+name) ||
+			strings.HasSuffix(callerID, "::"+name))) {
 			return
 		}
 		result.Edges = append(result.Edges, &graph.Edge{
@@ -426,10 +438,10 @@ func (e *VBNetExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 		if inNewSpan(m[2]) {
 			continue // `New X.Y(` — already emitted as a type reference
 		}
-		emitCall(string(src[m[2]:m[3]]), lineAt(src, m[0]))
+		emitCall(string(src[m[2]:m[3]]), lineAt(src, m[0]), otherReceiver(m[0], m[2]))
 	}
 	for _, m := range vbCallStmtRe.FindAllSubmatchIndex(code, -1) {
-		emitCall(string(src[m[2]:m[3]]), lineAt(src, m[0]))
+		emitCall(string(src[m[4]:m[5]]), lineAt(src, m[0]), m[2] >= 0 && otherReceiver(m[2], m[4]))
 	}
 
 	return result, nil
