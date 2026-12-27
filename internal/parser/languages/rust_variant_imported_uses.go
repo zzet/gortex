@@ -1,7 +1,6 @@
 package languages
 
 import (
-	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -18,14 +17,18 @@ import (
 // rather than guessing by name.
 func emitRustVariantImportedUses(root *sitter.Node, fileID, filePath string, module rustStdModule, result *parser.ExtractionResult) {
 	src := module.src
-	seen := map[string]bool{}
+	type site struct {
+		owner, target string
+		line          int
+	}
+	seen := map[site]bool{}
 	// The shape pass runs first and owns the sites it can prove in
 	// scope, shape marks included. Never duplicate one of its edges:
 	// this pass only adds the leads it cannot see (bare imported
 	// variants, tuple/unit forms, cross-crate and absolute paths).
 	for _, e := range result.Edges {
-		if e.Kind == graph.EdgeReferences && strings.HasPrefix(graph.UnresolvedName(e.To), "rust_variant::") {
-			seen[e.From+"\x00"+e.To+"\x00"+strconv.Itoa(e.Line)] = true
+		if path, ok := strings.CutPrefix(e.To, "unresolved::rust_variant::"); ok && e.Kind == graph.EdgeReferences {
+			seen[site{e.From, path, e.Line}] = true
 		}
 	}
 	owners := make(map[rustVariantFunction]string)
@@ -44,29 +47,34 @@ func emitRustVariantImportedUses(root *sitter.Node, fileID, filePath string, mod
 	emit := func(target, field string, n *sitter.Node) {
 		line := int(n.StartPoint().Row) + 1
 		owner := rustVariantFunctionOwner(n, src, owners, fileID)
-		full := "unresolved::rust_variant::" + target
-		key := owner + "\x00" + full + "\x00" + strconv.Itoa(line)
-		if !strings.Contains(target, "::") {
-			// A named import can already have been expanded by the shape
-			// pass. Only that same owner and field can suppress this site.
-			leaf, suffix, _ := strings.Cut(target, ".")
+		key := site{owner, target, line}
+		if seen[key] {
+			return
+		}
+		// The shape pass can expand a named import or qualify a local
+		// declaration with self:: when globs compete. Compare the whole
+		// path (including any field), not just the leaf on this line.
+		path := target
+		if !strings.Contains(path, "::") {
+			leaf, suffix, _ := strings.Cut(path, ".")
 			if source, ok := evidence.namedSource(n, leaf); ok && source != "" {
+				path = source
 				if suffix != "" {
-					source += "." + suffix
+					path += "." + suffix
 				}
-				if seen[owner+"\x00unresolved::rust_variant::"+source+"\x00"+strconv.Itoa(line)] ||
-					seen[owner+"\x00unresolved::rust_variant::self::"+source+"\x00"+strconv.Itoa(line)] {
+				if seen[site{owner, path, line}] {
 					return
 				}
 			}
 		}
-		if !seen[key] {
-			seen[key] = true
-			e := &graph.Edge{From: owner, To: full, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred}
-			result.Edges = append(result.Edges, e)
-			if field == "" {
-				markRustShapeSite(e, n, src)
-			}
+		if head, _, qualified := strings.Cut(path, "::"); qualified && seen[site{owner, "self::" + path, line}] && evidence.declared(n, head) {
+			return
+		}
+		seen[key] = true
+		e := &graph.Edge{From: owner, To: "unresolved::rust_variant::" + target, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred}
+		result.Edges = append(result.Edges, e)
+		if field == "" {
+			markRustShapeSite(e, n, src)
 		}
 	}
 	emitQualified := func(path, field string, n *sitter.Node) {

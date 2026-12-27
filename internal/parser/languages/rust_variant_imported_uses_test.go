@@ -29,7 +29,10 @@ fn shadowed(Sold: u8) { let _ = Sold; let _ = TooOld { required: "y" }; }
 		if edge.Kind == graph.EdgeReferences && strings.Contains(edge.To, "rust_variant::") {
 			// A spelled import and its expanded path identify the same
 			// variant. Keep the count so duplicate candidates still fail.
-			target := strings.Replace(edge.To, "rust_variant::self::Failure::", "rust_variant::", 1)
+			target := edge.To
+			if strings.HasPrefix(edge.From, "src/lib.rs::bare_") {
+				target = strings.Replace(target, "rust_variant::self::Failure::", "rust_variant::", 1)
+			}
 			refs[edge.From] = append(refs[edge.From], target)
 		}
 	}
@@ -43,8 +46,8 @@ fn shadowed(Sold: u8) { let _ = Sold; let _ = TooOld { required: "y" }; }
 		"unresolved::rust_variant::Gone",
 		"unresolved::rust_variant::Sold",
 	}, refs["src/lib.rs::bare_unit_pattern"])
-	require.ElementsMatch(t, []string{"unresolved::rust_variant::Failure::Sold"}, refs["src/lib.rs::qualified_tuple"])
-	require.ElementsMatch(t, []string{"unresolved::rust_variant::Failure::Gone"}, refs["src/lib.rs::qualified_unit"])
+	require.Equal(t, []string{"unresolved::rust_variant::self::Failure::Sold"}, refs["src/lib.rs::qualified_tuple"])
+	require.Equal(t, []string{"unresolved::rust_variant::self::Failure::Gone"}, refs["src/lib.rs::qualified_unit"])
 	// The glob in this file makes any capitalised bare name a lead; the
 	// resolver drops the leads no glob source can prove.
 	require.ElementsMatch(t, []string{"unresolved::rust_variant::Other"}, refs["src/lib.rs::no_import"])
