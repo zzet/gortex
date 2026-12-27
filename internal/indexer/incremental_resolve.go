@@ -907,7 +907,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.csharpReceiver, q.pythonImport} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.csharpReceiver, q.pythonImport} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}

@@ -1307,7 +1307,7 @@ func (idx *rustScopeIndex) unitReceiverMethod(caller *graph.Node, spelling, name
 			id = idx.traitTargets.resolve(decl, unresolved)
 		}
 		for _, m := range idx.traitMethodsByID[id] {
-			if m.Name != name || m.Meta["rust_default_method"] != true || idx.uniqueTraitMethod(caller, nodeReceiverType(m), name) != m.ID {
+			if m.Name != name || m.Meta["rust_trait_has_default"] != true || idx.uniqueTraitMethod(caller, nodeReceiverType(m), name) != m.ID {
 				continue
 			}
 			if hit != "" && hit != m.ID {
