@@ -92,15 +92,16 @@ func TestRustExampleBareCallsStayInTarget(t *testing.T) {
 	}
 }
 
-// Qualified path calls and associated-function calls resolve by name in the
-// scope pass; an example-only function or method is not a candidate for the
-// library, but the example target (root file plus its child module) keeps
-// its own bindings.
+// Qualified path calls and associated-function calls resolve through the
+// scope pass; an example-only function or method is not a candidate for
+// the library, but the example target (root file plus the sibling module
+// it mounts — a crate-root file's modules live beside it, not below a
+// stem directory) keeps its own bindings.
 func TestRustExamplePathCallsStayInTarget(t *testing.T) {
 	g := buildRustGraph(t, map[string]string{
-		"crates/app/src/lib.rs":               "fn caller() { helpers::greet(); Widget::build(); }",
-		"crates/app/examples/demo.rs":         "mod helpers;\nfn main() { helpers::greet(); Widget::build(); }",
-		"crates/app/examples/demo/helpers.rs": "pub fn greet() {}\npub struct Widget;\nimpl Widget { pub fn build() {} }",
+		"crates/app/src/lib.rs":          "fn caller() { helpers::greet(); Widget::build(); }",
+		"crates/app/examples/demo.rs":    "mod helpers;\nfn main() { helpers::greet(); Widget::build(); }",
+		"crates/app/examples/helpers.rs": "pub fn greet() {}\npub struct Widget;\nimpl Widget { pub fn build() {} }",
 	})
 	rustExamplePackage(g, "crates/app", "app", nil)
 	ResolveRustScopeCalls(g)
@@ -110,24 +111,24 @@ func TestRustExamplePathCallsStayInTarget(t *testing.T) {
 		require.True(t, graph.IsUnresolvedTarget(to), "library path call bound to %s", to)
 	}
 	demo := callTargetsFromRust(g, "crates/app/examples/demo.rs::main")
-	require.Contains(t, demo, "crates/app/examples/demo/helpers.rs::greet")
-	require.Contains(t, demo, "crates/app/examples/demo/helpers.rs::Widget.build")
+	require.Contains(t, demo, "crates/app/examples/helpers.rs::greet")
+	require.Contains(t, demo, "crates/app/examples/helpers.rs::Widget.build")
 }
 
 // A pub use in an example root re-exports nothing outside its target: the
 // alias reaches the example's own call but not another example's.
 func TestRustExampleAliasStaysInTarget(t *testing.T) {
 	g := buildRustGraph(t, map[string]string{
-		"crates/app/examples/demo.rs":       "mod inner;\npub use inner::Gadget as Alias;\nfn main() { Alias::make(); }",
-		"crates/app/examples/demo/inner.rs": "pub struct Gadget;\nimpl Gadget { pub fn make() -> Gadget { Gadget } }",
-		"crates/app/examples/other.rs":      "fn main() { Alias::make(); }",
-		"crates/app/src/lib.rs":             "fn caller() { Alias::make(); }",
+		"crates/app/examples/demo.rs":  "mod inner;\npub use inner::Gadget as Alias;\nfn main() { Alias::make(); }",
+		"crates/app/examples/inner.rs": "pub struct Gadget;\nimpl Gadget { pub fn make() -> Gadget { Gadget } }",
+		"crates/app/examples/other.rs": "fn main() { Alias::make(); }",
+		"crates/app/src/lib.rs":        "fn caller() { Alias::make(); }",
 	})
 	rustExamplePackage(g, "crates/app", "app", nil)
 	ResolveRustScopeCalls(g)
 
 	demo := callTargetsFromRust(g, "crates/app/examples/demo.rs::main")
-	require.Contains(t, demo, "crates/app/examples/demo/inner.rs::Gadget.make")
+	require.Contains(t, demo, "crates/app/examples/inner.rs::Gadget.make")
 
 	other := callTargetsFromRust(g, "crates/app/examples/other.rs::main")
 	for _, to := range other {
@@ -145,19 +146,19 @@ func TestRustExampleAliasStaysInTarget(t *testing.T) {
 // filtered before uniqueness, so it cannot suppress the valid binding.
 func TestRustExampleAliasCrossCrateDecoy(t *testing.T) {
 	g := buildRustGraph(t, map[string]string{
-		"crates/app/examples/demo.rs":       "mod inner;\nuse inner::Gadget as PrivateAlias;\ntype Alias = inner::Gadget;\nfn main() { PrivateAlias::make(); }",
-		"crates/app/examples/demo/inner.rs": "pub struct Gadget;\nimpl Gadget { pub fn make() -> Gadget { Gadget } }",
-		"crates/app/examples/other.rs":      "fn main() { PrivateAlias::make(); }",
-		"crates/app/src/lib.rs":             "fn caller() { PrivateAlias::make(); Alias::make(); }",
-		"crates/db/src/lib.rs":              "mod gadget;\npub use gadget::Gadget as Alias;\npub fn caller() { Alias::make(); }\npub fn caller2() { Gadget::make(); }",
-		"crates/db/src/gadget.rs":           "pub struct Gadget;\nimpl Gadget { pub fn make() -> Gadget { Gadget } }",
+		"crates/app/examples/demo.rs":  "mod inner;\nuse inner::Gadget as PrivateAlias;\ntype Alias = inner::Gadget;\nfn main() { PrivateAlias::make(); }",
+		"crates/app/examples/inner.rs": "pub struct Gadget;\nimpl Gadget { pub fn make() -> Gadget { Gadget } }",
+		"crates/app/examples/other.rs": "fn main() { PrivateAlias::make(); }",
+		"crates/app/src/lib.rs":        "fn caller() { PrivateAlias::make(); Alias::make(); }",
+		"crates/db/src/lib.rs":         "mod gadget;\npub use gadget::Gadget as Alias;\npub fn caller() { Alias::make(); }\npub fn caller2() { Gadget::make(); }",
+		"crates/db/src/gadget.rs":      "pub struct Gadget;\nimpl Gadget { pub fn make() -> Gadget { Gadget } }",
 	})
 	rustExamplePackage(g, "crates/app", "app", nil)
 	rustExamplePackage(g, "crates/db", "db", nil)
 	ResolveRustScopeCalls(g)
 
 	demo := callTargetsFromRust(g, "crates/app/examples/demo.rs::main")
-	require.Contains(t, demo, "crates/app/examples/demo/inner.rs::Gadget.make")
+	require.Contains(t, demo, "crates/app/examples/inner.rs::Gadget.make")
 
 	other := callTargetsFromRust(g, "crates/app/examples/other.rs::main")
 	for _, to := range other {
@@ -222,25 +223,32 @@ func TestRustExampleAutoDiscoveryDisabledAndDeclaredRoot(t *testing.T) {
 		rustCallTarget(t, g, "crates/app/tools/demo.rs::main"))
 }
 
-// A foo.rs example root mounts sibling modules (examples/helpers.rs) and
-// stem-directory modules (examples/foo/extra.rs); both are its own target
-// for binding, while another example reaching for the same sibling is not.
+// A foo.rs example root mounts sibling modules (examples/helpers.rs):
+// that is its own target for binding, while another example reaching for
+// the same sibling is not. Stem-directory children belong below non-root
+// module files (tour/sub.rs -> tour/sub/extra.rs), never below a root.
 func TestRustExampleSiblingModuleMount(t *testing.T) {
 	g := buildRustGraph(t, map[string]string{
-		"crates/app/examples/foo.rs":       "mod helpers;\nmod extra;\nfn main() { helpers::greet(); extra::guide(); }",
-		"crates/app/examples/helpers.rs":   "pub fn greet() {}",
-		"crates/app/examples/foo/extra.rs": "pub fn guide() {}",
-		"crates/app/examples/bar.rs":       "fn main() { helpers::greet(); }",
+		"crates/app/examples/foo.rs":            "mod helpers;\nfn main() { helpers::greet(); }",
+		"crates/app/examples/helpers.rs":        "pub fn greet() {}",
+		"crates/app/examples/bar.rs":            "fn main() { helpers::greet(); }",
+		"crates/app/examples/tour/main.rs":      "mod sub;\nfn main() { sub::run(); }",
+		"crates/app/examples/tour/sub.rs":       "mod extra;\npub fn run() { extra::guide(); }",
+		"crates/app/examples/tour/sub/extra.rs": "pub fn guide() {}",
 	})
 	rustExamplePackage(g, "crates/app", "app", nil)
 	ResolveRustScopeCalls(g)
 
 	main := callTargetsFromRust(g, "crates/app/examples/foo.rs::main")
 	require.Contains(t, main, "crates/app/examples/helpers.rs::greet")
-	require.Contains(t, main, "crates/app/examples/foo/extra.rs::guide")
 
 	bar := rustCallTarget(t, g, "crates/app/examples/bar.rs::main")
 	require.True(t, graph.IsUnresolvedTarget(bar), "other example bound to %s", bar)
+
+	require.Equal(t, "crates/app/examples/tour/sub.rs::run",
+		rustCallTarget(t, g, "crates/app/examples/tour/main.rs::main"))
+	require.Equal(t, "crates/app/examples/tour/sub/extra.rs::guide",
+		rustCallTarget(t, g, "crates/app/examples/tour/sub.rs::run"))
 }
 
 // A #[path]-mounted examples/ file is a proven module of the library even
