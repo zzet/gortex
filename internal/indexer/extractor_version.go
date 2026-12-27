@@ -55,7 +55,7 @@ var extractorVersions = map[string]int{
 	"elixir":     3,  // every clause of a function records its calls, including `, do:` clauses, and same-named functions of separate top-level `defimpl` or `defprotocol` blocks keep their own node (was: Phoenix plug and HEEx component edges are emitted in a stable order)
 	"haskell":    2,  // two instances of one class in a file each keep their own node (was: unversioned, the implicit baseline 1)
 	"imba":       1,  // initial Tree-sitter extractor
-	"ruby":       3,  // HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order)
+	"ruby":       4,  // setter and operator methods such as `value=`, `==` and `[]` have a node, so calls inside them have a caller (was: HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order))
 	"tcl":        2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"tact":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"stata":      2,  // a program is a function also when `capture program drop` comes before it, and calls of the programs in a file are recorded (was: unversioned, the implicit baseline 1)
