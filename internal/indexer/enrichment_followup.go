@@ -45,7 +45,10 @@ import (
 // No edit waits for a follow-up: the follow-up takes the build lane at
 // background priority and yields to the checkout's foreground work
 // (yieldToForeground); an edit that arrives while it builds cancels it, and
-// the edit's own follow-up owes, and later enriches, the same paths.
+// the edit's own follow-up owes, and later enriches, the same paths. A cycle
+// of this checkout without a ticket (a filesystem edit, the poll) cancels it as
+// soon as it queues for the lane (yieldFollowupToCycle), and a build the
+// working tree moved under is not repeated (followupTreeMoved).
 
 // enrichmentFollowupQuiet is how long the checkout must have had no
 // foreground activity before a follow-up starts. Two seconds: an editor's
@@ -99,11 +102,18 @@ const cloneProjectionRetryDelay = time.Minute
 // for the follow-up of the next edit.
 var errFollowupRefused = errors.New("the workspace cap refused the follow-up's Go pass")
 
+// errFollowupYieldedToCycle is the cancellation cause of a follow-up that gave
+// way to a cycle of its own checkout (yieldFollowupToCycle).
+var errFollowupYieldedToCycle = errors.New("the follow-up gave way to a cycle of its checkout")
+
 // enrichmentFollowup is a coordinator's follow-up schedule, not its debt.
 type enrichmentFollowup struct {
 	mu      sync.Mutex
 	running bool
 	cancel  context.CancelFunc
+	// yieldBuild cancels the build of the running follow-up, queued for the
+	// lane or holding it; nil outside of one (yieldFollowupToCycle).
+	yieldBuild context.CancelFunc
 	// again is set when a follow-up was asked for while one ran: the running
 	// one reschedules when it ends.
 	again bool
@@ -134,7 +144,7 @@ type enrichmentFollowup struct {
 
 // EnrichmentFollowupStats counts what the follow-ups of one checkout did.
 type EnrichmentFollowupStats struct {
-	Started, Landed, Canceled, HeadMoved, NotNeeded, Refused, Failed int
+	Started, Landed, Canceled, HeadMoved, TreeMoved, NotNeeded, Refused, Failed int
 	// LastPaths is how many paths the last landed follow-up enriched.
 	LastPaths int
 }
@@ -518,10 +528,15 @@ func (c *CheckoutCoordinator) cancelEnrichmentFollowup() {
 type EnrichmentFollowupOutcome string
 
 const (
-	followupLanded     EnrichmentFollowupOutcome = "landed"
-	followupNotNeeded  EnrichmentFollowupOutcome = "not_needed"
-	followupCanceled   EnrichmentFollowupOutcome = "canceled"
-	followupHeadMoved  EnrichmentFollowupOutcome = "head_moved"
+	followupLanded    EnrichmentFollowupOutcome = "landed"
+	followupNotNeeded EnrichmentFollowupOutcome = "not_needed"
+	followupCanceled  EnrichmentFollowupOutcome = "canceled"
+	followupHeadMoved EnrichmentFollowupOutcome = "head_moved"
+	// followupTreeMoved: the working tree changed under the build, which was
+	// refused. The debt stands. Whatever changed the tree brings a cycle, and
+	// that cycle schedules the next follow-up whether it builds or finds
+	// nothing to do (resumeEnrichmentAfterCycle).
+	followupTreeMoved  EnrichmentFollowupOutcome = "tree_moved"
 	followupRefused    EnrichmentFollowupOutcome = "refused"
 	followupFailed     EnrichmentFollowupOutcome = "failed"
 	followupBackingOff EnrichmentFollowupOutcome = "backing_off"
@@ -582,9 +597,23 @@ func (c *CheckoutCoordinator) runEnrichmentFollowup(ctx context.Context) Enrichm
 
 // runEnrichmentFollowupBuild is runEnrichmentFollowup once the checkout is
 // quiet: it takes the lane, derives the debt and builds the follow-up.
-func (c *CheckoutCoordinator) runEnrichmentFollowupBuild(ctx context.Context, started time.Time) EnrichmentFollowupOutcome {
-	ctx, cancel := context.WithCancel(ctx)
+func (c *CheckoutCoordinator) runEnrichmentFollowupBuild(ctx context.Context, started time.Time) (outcome EnrichmentFollowupOutcome) {
+	ctx, cancelCause := context.WithCancelCause(ctx)
+	cancel := func() { cancelCause(nil) }
 	defer cancel()
+	c.followup.mu.Lock()
+	c.followup.yieldBuild = func() { cancelCause(errFollowupYieldedToCycle) }
+	c.followup.mu.Unlock()
+	defer func() {
+		c.followup.mu.Lock()
+		c.followup.yieldBuild = nil
+		if outcome == followupCanceled && errors.Is(context.Cause(ctx), errFollowupYieldedToCycle) {
+			// The cycle need not publish anything, so the worker itself
+			// comes back for the debt, behind the cycle in the lane's queue.
+			c.followup.again = true
+		}
+		c.followup.mu.Unlock()
+	}()
 	release, err := c.gate.AcquirePromotable(ctx, ViewBuildBackground, nil)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -666,6 +695,9 @@ func (c *CheckoutCoordinator) runEnrichmentFollowupBuild(ctx context.Context, st
 		if ctx.Err() != nil {
 			return c.noteFollowup(followupCanceled, top, len(paths), started, nil)
 		}
+		if built.treeMoved {
+			return c.noteFollowup(followupTreeMoved, top, len(paths), started, nil)
+		}
 		if errors.Is(err, errFollowupRefused) {
 			return c.noteFollowup(followupRefused, top, len(paths), started, nil)
 		}
@@ -673,6 +705,9 @@ func (c *CheckoutCoordinator) runEnrichmentFollowupBuild(ctx context.Context, st
 	}
 	if !c.installEnrichmentFollowup(ctx, top, built) {
 		c.deferRetire(built.GenerationID, "enrichment follow-up over a moved head")
+		if ctx.Err() != nil {
+			return c.noteFollowup(followupCanceled, top, len(paths), started, nil)
+		}
 		return c.noteFollowup(followupHeadMoved, top, len(paths), started, nil)
 	}
 	c.logger.Info("checkout coordinator: enrichment follow-up landed",
@@ -680,6 +715,21 @@ func (c *CheckoutCoordinator) runEnrichmentFollowupBuild(ctx context.Context, st
 		zap.Int64("parent", top), zap.Int("paths", len(paths)),
 		zap.Float64("ms", float64(time.Since(started).Microseconds())/1000))
 	return c.noteFollowup(followupLanded, top, len(paths), started, nil)
+}
+
+// yieldFollowupToCycle cancels the build of a running follow-up for a cycle of
+// the same checkout that is about to queue for the lane. The cycle holds the
+// cycle lock from here until it ends, and installEnrichmentFollowup does not
+// wait for that lock, so whatever the follow-up still finished could not be
+// installed: it would only keep the cycle waiting. The caller holds cycleMu,
+// so no install is under way: one that had begun has finished and stands.
+func (c *CheckoutCoordinator) yieldFollowupToCycle() {
+	c.followup.mu.Lock()
+	yield := c.followup.yieldBuild
+	c.followup.mu.Unlock()
+	if yield != nil {
+		yield()
+	}
 }
 
 func generationsOf(layers []derivedDebtLayer) []int64 {
@@ -706,6 +756,8 @@ func (c *CheckoutCoordinator) noteFollowup(outcome EnrichmentFollowupOutcome, to
 		s.Canceled++
 	case followupHeadMoved:
 		s.HeadMoved++
+	case followupTreeMoved:
+		s.TreeMoved++
 	case followupNotNeeded:
 		s.NotNeeded++
 	case followupRefused:
