@@ -442,6 +442,20 @@ func TestExtractorVersionStaleLangsWhenSwitchingFromNewerExtractor(t *testing.T)
 	}
 }
 
+// TestStataExtractorVersionReachesUnchangedFiles pins that both Stata file names
+// carry the version, so an existing index reads them again once.
+func TestStataExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"clean.do", "ado/estout.ado"} {
+		if got := merkleSaltFor(path); !strings.Contains(got, "|stata@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "stata"))
+	if !reflect.DeepEqual(got, []string{"stata"}) {
+		t.Fatalf("an index without a Stata version must restage Stata only: got %v", got)
+	}
+}
+
 func TestSolidityExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	if got := ExtractorLangForFile("src/Vault.sol"); got != "solidity" {
 		t.Fatalf("language of a .sol file: got %q", got)
