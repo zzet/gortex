@@ -49,7 +49,7 @@ import (
 // of this checkout that needs the lane, with a ticket or without one (a
 // filesystem edit, the poll), cancels it and keeps it out until the cycle ends
 // (holdFollowups), and a build the working tree moved under is not repeated
-// (followupTreeMoved).
+// at once (followupTreeMoved).
 
 // enrichmentFollowupQuiet is how long the checkout must have had no
 // foreground activity before a follow-up starts. Two seconds: an editor's
@@ -118,6 +118,9 @@ type enrichmentFollowup struct {
 	// cycle is open while a cycle of the checkout keeps follow-ups out
 	// (holdFollowups), and closed when it ends; nil without one.
 	cycle chan struct{}
+	// movedOnce is set when the last follow-up ended followupTreeMoved and
+	// asked for the next one itself; that one does not ask again.
+	movedOnce bool
 	// again is set when a follow-up was asked for while one ran: the running
 	// one reschedules when it ends.
 	again bool
@@ -145,8 +148,8 @@ type enrichmentFollowup struct {
 	// test runs runEnrichmentFollowup itself.
 	manual atomic.Bool
 	// admitted is a test seam: it runs once a follow-up holds the lane,
-	// before it reads what is owed.
-	admitted func()
+	// before it reads what is owed, with the follow-up's context.
+	admitted func(context.Context)
 }
 
 // EnrichmentFollowupStats counts what the follow-ups of one checkout did.
@@ -540,9 +543,10 @@ const (
 	followupCanceled  EnrichmentFollowupOutcome = "canceled"
 	followupHeadMoved EnrichmentFollowupOutcome = "head_moved"
 	// followupTreeMoved: the working tree changed under the build, which was
-	// refused. The debt stands. Whatever changed the tree brings a cycle, and
-	// that cycle schedules the next follow-up whether it builds or finds
-	// nothing to do (resumeEnrichmentAfterCycle).
+	// refused. The debt stands, and the worker comes back for it once, after
+	// the quiet waits. A second refusal leaves it to the next cycle or poll,
+	// which schedules a follow-up whether it builds or finds nothing to do
+	// (resumeEnrichmentAfterCycle).
 	followupTreeMoved  EnrichmentFollowupOutcome = "tree_moved"
 	followupRefused    EnrichmentFollowupOutcome = "refused"
 	followupFailed     EnrichmentFollowupOutcome = "failed"
@@ -621,19 +625,34 @@ func (c *CheckoutCoordinator) runEnrichmentFollowupBuild(ctx context.Context, st
 	c.followup.yieldBuild = func() { cancelCause(errFollowupYieldedToCycle) }
 	// This follow-up reads what is owed from here on, so it serves every
 	// request made until now, the one of the cycle it waited for included.
+	// Only a cancellation gives the request back. One that ends failed,
+	// head_moved, backing_off or tree_moved a second time has used it up:
+	// nothing is lost, because the debt stands and the next cycle or poll
+	// asks again.
 	woken := c.followup.again
 	c.followup.again = false
 	c.followup.mu.Unlock()
 	defer func() {
 		c.followup.mu.Lock()
+		defer c.followup.mu.Unlock()
 		c.followup.yieldBuild = nil
-		if outcome == followupCanceled && (woken || errors.Is(context.Cause(ctx), errFollowupYieldedToCycle)) {
+		switch {
+		case outcome == followupCanceled:
 			// A canceled follow-up served no request. And the cycle it gave
 			// way to need not publish anything, so the worker itself comes
 			// back for the debt once the cycle has ended.
-			c.followup.again = true
+			if woken || errors.Is(context.Cause(ctx), errFollowupYieldedToCycle) {
+				c.followup.again = true
+			}
+		case outcome == followupTreeMoved && !c.followup.movedOnce:
+			// No cycle need follow: git sees a change to a file that indexing
+			// excludes, and the watcher does not report it. For the same
+			// reason the tree can look quiet while it keeps changing, so the
+			// worker comes back only once.
+			c.followup.movedOnce, c.followup.again = true, true
+		default:
+			c.followup.movedOnce = false
 		}
-		c.followup.mu.Unlock()
 	}()
 	// A canceled context cuts the reads below short as well as the build: a
 	// chain read in part owes nothing, and a lookup fails. Only a follow-up
@@ -656,7 +675,7 @@ func (c *CheckoutCoordinator) runEnrichmentFollowupBuild(ctx context.Context, st
 		Priority: viewBuildPriorityLabel(ViewBuildBackground),
 	})()
 	if c.followup.admitted != nil {
-		c.followup.admitted()
+		c.followup.admitted(ctx)
 	}
 
 	route, found, err := c.catalog.GetCheckoutRoute(ctx, c.checkoutID)
@@ -753,6 +772,7 @@ func (c *CheckoutCoordinator) holdFollowups() (resume func()) {
 	f, ended := &c.followup, make(chan struct{})
 	f.mu.Lock()
 	f.cycle = ended
+	f.movedOnce = false
 	yield := f.yieldBuild
 	f.mu.Unlock()
 	if yield != nil {

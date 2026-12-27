@@ -4592,7 +4592,8 @@ type dirtyLayerBuild struct {
 	// owned translation. A caller never infers this authority from an error.
 	contractDemandDeferred bool
 	// treeMoved is set when an enrichment follow-up's build was refused
-	// because the working tree moved under it; it is not attempted again.
+	// because the working tree moved under it; the worker decides about the
+	// next attempt (followupTreeMoved).
 	treeMoved    bool
 	GenerationID int64
 	Key          string
@@ -4614,9 +4615,9 @@ type dirtyLayerBuild struct {
 // leased for the whole build, and it is the new row's BaseGenerationID), and a
 // zero selection builds direct over the commit generation. first, when set, is
 // the cycle's own sample and is the first attempt's change set; a second
-// attempt samples afresh. An enrichment follow-up gets no second attempt when
-// the working tree moved: the checkout's next cycle publishes the change, over
-// the same parent, and a follow-up is owed over what that cycle routes.
+// attempt samples afresh. An enrichment follow-up gets no second attempt
+// here when the working tree moved: a change that brings a cycle is published by
+// that cycle, over the same parent, and the follow-up belongs on top of it.
 //
 // A chained attempt the builder refuses returns the reason with no error and
 // no generation, before anything was written; the caller then builds direct.

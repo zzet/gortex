@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -103,6 +104,17 @@ func followupYieldReceive[T any](t *testing.T, ch <-chan T, what string) T {
 	case <-time.After(30 * time.Second):
 		t.Fatalf("timed out waiting for %s", what)
 		panic("unreachable")
+	}
+}
+
+// followupYieldAwaitCancel holds a follow-up that has the lane until it is
+// canceled, so that it cannot finish first on a slow machine.
+func followupYieldAwaitCancel(t *testing.T, ctx context.Context) {
+	t.Helper()
+	select {
+	case <-ctx.Done():
+	case <-time.After(30 * time.Second):
+		t.Error("the follow-up that holds the lane was never canceled")
 	}
 }
 
@@ -226,20 +238,13 @@ func TestEnrichmentFollowupThatYieldsWhileReadingItsDebtComesBack(t *testing.T) 
 	c := x.c
 	cycleCtx, stopCycle := context.WithCancel(context.Background())
 	t.Cleanup(stopCycle)
-	var queued atomic.Bool
-	c.followup.admitted = func() {
+	c.followup.admitted = func(ctx context.Context) {
 		go c.cycle(cycleCtx)
-		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-			if c.gate.Stats().BackgroundQueued > 0 {
-				queued.Store(true)
-				return
-			}
-		}
+		followupYieldAwaitCancel(t, ctx)
 	}
 	second := kindParityEdits()[1]
 	applyKindParityEdit(t, x.f.worktree, second)
 	outcome := c.runEnrichmentFollowup(t.Context())
-	require.True(t, queued.Load(), "the save's cycle never queued for the lane")
 	require.Equal(t, followupCanceled, outcome)
 	stats := c.EnrichmentFollowupStats()
 	require.Zero(t, stats.NotNeeded+stats.Failed, "the interrupted read was counted as an answer: %+v", stats)
@@ -269,13 +274,13 @@ func TestEnrichmentFollowupKeepsTheWakeupItDidNotServe(t *testing.T) {
 	c.followup.mu.Unlock()
 	// Foreground work of another checkout, which brings this one no cycle.
 	var foreground sync.WaitGroup
-	c.followup.admitted = func() {
+	c.followup.admitted = func(ctx context.Context) {
 		foreground.Go(func() {
 			if release, err := c.gate.Acquire(context.Background(), ViewBuildInteractive); err == nil {
 				release()
 			}
 		})
-		require.Eventually(t, func() bool { return c.gate.Stats().InteractiveQueued > 0 }, 30*time.Second, time.Millisecond)
+		followupYieldAwaitCancel(t, ctx)
 	}
 	require.Equal(t, followupCanceled, c.runEnrichmentFollowup(t.Context()))
 	foreground.Wait()
@@ -287,9 +292,9 @@ func TestEnrichmentFollowupKeepsTheWakeupItDidNotServe(t *testing.T) {
 }
 
 // A save under a follow-up's build refuses the build, and the follow-up ends
-// there: a second build would run the same passes only to lose to the save's
-// own cycle. The debt stays recorded, and the next cycle has it paid, also
-// when that cycle finds the save undone and builds nothing.
+// there: a second build at once would run the same passes only to lose to the
+// save's own cycle. The debt stays recorded, and the next cycle has it paid,
+// also when that cycle finds the save undone and builds nothing.
 func TestEnrichmentFollowupIsNotRebuiltOverASave(t *testing.T) {
 	for _, undone := range []bool{false, true} {
 		t.Run(map[bool]string{false: "the save stays", true: "the save is undone"}[undone], func(t *testing.T) {
@@ -327,6 +332,55 @@ func TestEnrichmentFollowupIsNotRebuiltOverASave(t *testing.T) {
 			require.Positive(t, c.EnrichmentFollowupStats().Landed, "nobody paid the debt")
 			require.False(t, c.enrichmentDeferredByMotion(), "the paid debt left the deferral on")
 			x.requireSettled(t, "after the next cycle's follow-up", edits...)
+		})
+	}
+}
+
+// A change to a file that indexing excludes refuses a follow-up's build as
+// well, because git sees it, but the checkout's watcher does not report it and
+// no cycle follows. The worker comes back once by itself. After a second
+// refusal it leaves the debt to the next cycle: the quiet wait does not see
+// these changes either, and would not keep it from building over and over.
+func TestEnrichmentFollowupComesBackOnceAfterAMovedTree(t *testing.T) {
+	save := func(t *testing.T, x *followupYieldFixture, n int32) kindParityEdit {
+		t.Helper()
+		edit := kindParityEdit{name: "save", write: map[string]string{
+			"prod/sib_b.go": fmt.Sprintf("package prod\n\n// Other is a sibling whose body changes.\nfunc Other() int {\n\t_ = %d\n\treturn Limit\n}\n", 10+n)}}
+		applyKindParityEdit(t, x.f.worktree, edit)
+		return edit
+	}
+	for _, tc := range []struct {
+		name                   string
+		saves                  int32
+		moved, landed, started int
+	}{{"one save", 1, 1, 1, 2}, {"a save under every build", 100, 2, 0, 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newFollowupYieldFixture(t)
+			c := x.c
+			var builds atomic.Int32
+			var last kindParityEdit
+			hook := func() {
+				if n := builds.Add(1); n <= tc.saves {
+					last = save(t, x, n)
+				}
+			}
+			x.onFollowupBuild.Store(&hook)
+			c.followup.manual.Store(false)
+			c.scheduleEnrichmentFollowup()
+			c.waitEnrichmentFollowups()
+			stats := c.EnrichmentFollowupStats()
+			require.Equal(t, []int{tc.moved, tc.landed, tc.started}, []int{stats.TreeMoved, stats.Landed, stats.Started},
+				"moved, landed, started: %+v", stats)
+			if tc.landed == 0 {
+				require.NotEmpty(t, semanticOwed(t, c), "the refused follow-ups lost their debt")
+				// The next request has both attempts again.
+				builds.Store(tc.saves - 1)
+				c.scheduleEnrichmentFollowup()
+				c.waitEnrichmentFollowups()
+				stats = c.EnrichmentFollowupStats()
+				require.Equal(t, []int{3, 1}, []int{stats.TreeMoved, stats.Landed}, "moved, landed: %+v", stats)
+			}
+			x.requireSettled(t, "after the last follow-up", x.first, last)
 		})
 	}
 }
