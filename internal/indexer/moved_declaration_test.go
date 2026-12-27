@@ -398,30 +398,31 @@ func TestCheckedCallsAfterALineAboveTheirOverload(t *testing.T) {
 	}
 }
 
-// When a Rust importer is re-read, its proven links into unchanged
-// files survive the move. An adjacent untyped call stays open.
+// The method files survive, but the field providing the receiver type
+// disappears. The saved graph must make the same choices as a fresh one.
 func TestOpenRustCallsBesideACheckedOneAfterADeletion(t *testing.T) {
 	const cellBody = "pub struct Cell { pub fg: crate::color::Color }\n"
-	w := newStartWorkspace(t, map[string]string{
+	files := map[string]string{
 		"app/src/lib.rs":   "pub mod cell;\npub mod color;\npub mod user;\n",
 		"app/src/cell.rs":  cellBody,
 		"app/src/color.rs": "pub struct Color(pub u8);\nimpl Color {\n    pub fn turn(self) {}\n}\n",
 		"app/src/user.rs": "use crate::cell::Cell;\npub fn go(cell: Cell) {\n    cell.fg.turn();\n    Change { by: 1 }.turn();\n    cell.fg.turn();\n    unknown().turn();\n}\n" +
 			"pub struct Change { pub by: u8 }\nimpl Change {\n    pub fn turn(self) {}\n}\n",
-	}, languages.NewRustExtractor())
+	}
+	w := newStartWorkspace(t, files, languages.NewRustExtractor())
 	const caller = "app/src/user.rs::go"
 	const colorTurn = "app/src/color.rs::Color.turn"
 	const changeTurn = "app/src/user.rs::Change.turn"
-	got := func() map[int]string {
+	targets := func(store graph.Store) map[int]string {
 		byLine := make(map[int]string)
-		for _, e := range w.store.GetOutEdges(caller) {
+		for _, e := range store.GetOutEdges(caller) {
 			if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.To, "turn") {
 				byLine[e.Line] = e.To
 			}
 		}
 		return byLine
 	}
-	initial := got()
+	initial := targets(w.store)
 	require.Equal(t, colorTurn, initial[3], "field-proven link must bind")
 	require.Equal(t, changeTurn, initial[4], "literal-proven link must bind")
 	require.Equal(t, colorTurn, initial[5], "field-proven link must bind")
@@ -432,15 +433,28 @@ func TestOpenRustCallsBesideACheckedOneAfterADeletion(t *testing.T) {
 	require.NoError(t, os.Remove(gone))
 	_, err := w.mi.IncrementalReindexRepo("app", []string{gone})
 	require.NoError(t, err)
-	after := got()
-	require.Equal(t, initial, after, "neither method file changed; preserve both proven links and the open site")
+	delete(files, "app/src/cell.rs")
+	fresh := targets(newStartWorkspace(t, files, languages.NewRustExtractor()).store)
+	require.True(t, graph.IsUnresolvedTarget(fresh[3]), "fresh field call: %v", fresh)
+	require.Equal(t, changeTurn, fresh[4])
+	require.True(t, graph.IsUnresolvedTarget(fresh[5]), "fresh field call: %v", fresh)
+	require.Equal(t, open, fresh[6])
+	require.Equal(t, fresh, targets(w.store), "a deleted field cannot prove the method's receiver")
 
 	bumpMtime(t, gone, cellBody)
 	_, err = w.mi.IncrementalReindexRepo("app", []string{gone})
 	require.NoError(t, err)
-	restored := got()
+	restored := targets(w.store)
 	require.Equal(t, colorTurn, restored[3], "restored field evidence must rebind")
 	require.Equal(t, changeTurn, restored[4])
 	require.Equal(t, colorTurn, restored[5], "restored field evidence must rebind")
 	require.Equal(t, open, restored[6])
+
+	// The importer can also be explicitly saved in the deletion batch.
+	user := filepath.Join(w.repos[0].Path, "src/user.rs")
+	bumpMtime(t, user, files["app/src/user.rs"])
+	require.NoError(t, os.Remove(gone))
+	_, err = w.mi.IncrementalReindexRepo("app", []string{user, gone})
+	require.NoError(t, err)
+	require.Equal(t, fresh, targets(w.store))
 }

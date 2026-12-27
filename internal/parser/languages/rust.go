@@ -134,7 +134,7 @@ type rustDeferredCall struct {
 	name          string
 	receiver      string // selector receiver text (empty for plain/path calls)
 	receiverChain string // receiver followed by method names, from the AST
-	site          *sitter.Node
+	site          *sitter.Node // receiver expression of a selector, not the enclosing call
 	selfField     string // parsed, whitespace-independent self-rooted field chain
 	path          string // full scoped_identifier text for path calls (e.g. "Foo::new", "crate::util::helper"); "" otherwise
 	line          int

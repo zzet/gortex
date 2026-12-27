@@ -1072,7 +1072,8 @@ func (idx *Indexer) commitIncrementalStages(
 		} else {
 			stripReuseSemanticMeta(stage.reuse)
 		}
-		if stage.reuse == nil || idx.forceReparseDropsResolutions(stage.absPath) {
+		chainsDropped := idx.dropDeletionImporterChains(stage)
+		if chainsDropped || stage.reuse == nil || idx.forceReparseDropsResolutions(stage.absPath) {
 			reopened = append(reopened, stage.graphPath)
 		}
 		pruneJSReuseForStage(stage.graphPath, stage.reuse, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result), nuxtCheck)
