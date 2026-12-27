@@ -29,8 +29,8 @@ import (
 //
 //   - centrality  — PageRank over the call graph. A symbol central
 //                   nodes depend on carries architectural weight.
-//   - reach       — transitive dependent count (precomputed reach
-//                   index when available, else direct fan-in).
+//   - reach       — dependent count: direct callers for a ranked row, the
+//                   walked closure for the one symbol a target names.
 //   - complexity  — McCabe cyclomatic complexity. Branchy bodies are
 //                   harder to change without regressions.
 //   - co_change   — git-history logical coupling of the symbol's file.
@@ -86,6 +86,7 @@ type impactRow struct {
 	// Raw inputs behind the axes, for explainability.
 	PageRank                float64 `json:"pagerank"`
 	ReachCount              int     `json:"reach_count"`
+	ReachDirectOnly         bool    `json:"reach_direct_only,omitempty"` // ReachCount is direct callers, not the full reach
 	ReachLowerBound         bool    `json:"reach_lower_bound,omitempty"`
 	InferredCount           int     `json:"inferred_count,omitempty"`
 	UnverifiedParameterType bool    `json:"unverified_parameter_type,omitempty"`
@@ -122,8 +123,7 @@ type impactTargetScope struct {
 	Total         int         // dependents only, i.e. depth >= 1
 	InferredCount int         // included in Total, never scored
 
-	// Keep the closure's reasons even when the selected reader cannot
-	// serve a published reach record for the ranking.
+	// Why the closure may be incomplete, for the target row's lower bound.
 	Issues diffImpactIssues
 }
 
@@ -469,19 +469,13 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 			repos = append(repos, n.RepoPrefix)
 		}
 	}
-	// Only the selected, unfiltered base store can consume its published
-	// records. Never bypass a contract mask, projection or routed view.
-	base, _ := reader.(graph.Store)
-	if OverlayViewFromContext(ctx) != nil || requestViewFromContext(ctx).routed() {
-		base = nil
-	}
 	parked := reach.RelationsParked(reader, repos)
 	fanIn, neighborComms, partial, err := impactRankingNeighbors(ctx, reader, candidateIDs, candidateSet, bindings, nodeToComm, target != nil)
 	if err != nil {
 		return mcp.NewToolResultError("reading impact neighbors: " + err.Error()), nil
 	}
 	// The neighbors come from reader itself, so this covers a masked or layered
-	// view too, which has no published records to report it.
+	// view too.
 	relationsPending := target != nil && target.Issues&diffImpactPending != 0 || parked || reach.RelationsParked(reader, repos)
 	rows := make([]impactRow, 0, len(candidateIDs)+len(inferred))
 	for _, n := range scoped {
@@ -498,24 +492,27 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 			centrality = 100 * prVal / maxPR
 		}
 
-		// Reach: consume an already-published transitive set when available,
-		// otherwise direct fan-in is the depth-1 proxy. This must be cache-only:
-		// invoking lazy BFS once per candidate turns a ranking call into an
-		// accidental eager all-symbol reach build.
+		// Reach: direct fan-in is the depth-1 proxy. Walking every candidate
+		// would turn a ranking call into an all-symbol reach build, so only a
+		// single target gets the full count, from the closure already walked.
 		reachCount := fanIn[n.ID]
+		reachDirectOnly := true
 		reachLowerBound := partial
 		var inferredCount int
 		var unverified bool
-		if base != nil {
-			d1, d2, d3, hit, status := reach.LookupCached(base, n.ID)
-			if hit {
-				reachCount = max(reachCount, len(d1)+len(d2)+len(d3))
-				inferredCount = status.InferredCount()
-				unverified = inferredCount > 0 || status.AmbiguousOwner
+		if relationsPending {
+			var repo []string // a node of no repository can be reached from any
+			if n.RepoPrefix != "" {
+				repo = []string{n.RepoPrefix}
 			}
-			// A failed cache read is not evidence of a small reach set.
-			reachLowerBound = reachLowerBound || status.Truncated || status.Pending
-			relationsPending = relationsPending || status.Pending
+			reachLowerBound = reachLowerBound || reach.RelationsParked(reader, repo)
+		}
+		// A multi-seed closure cannot attribute its count to each seed.
+		if target != nil && len(target.Seeds) == 1 && n.ID == target.Seeds[0] {
+			reachCount = max(reachCount, target.Total-target.InferredCount)
+			reachDirectOnly = false
+			inferredCount = target.InferredCount
+			unverified = target.Issues&diffImpactUnverifiedParameterType != 0
 		}
 		reachScore := saturate(float64(reachCount), impactReachK)
 
@@ -556,6 +553,7 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 			Community:               roundTo(communityScore, 2),
 			PageRank:                prVal,
 			ReachCount:              reachCount,
+			ReachDirectOnly:         reachDirectOnly,
 			ReachLowerBound:         reachLowerBound,
 			InferredCount:           inferredCount,
 			UnverifiedParameterType: unverified,
@@ -571,11 +569,6 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 			row.Target = row.Depth == 0
 			if row.Target {
 				row.ReachLowerBound = row.ReachLowerBound || target.Issues.lowerBound()
-				// A multi-seed closure cannot attribute its count to each seed.
-				if len(target.Seeds) == 1 {
-					row.InferredCount = target.InferredCount
-					row.UnverifiedParameterType = target.Issues&diffImpactUnverifiedParameterType != 0
-				}
 			}
 		}
 		if row.ReachLowerBound && row.Risk == "LOW" {
@@ -628,7 +621,7 @@ func (s *Server) handleAnalyzeImpactComposite(ctx context.Context, req mcp.CallT
 	}
 
 	if relationsPending {
-		reach.MarkParkedRead(ctx) // the ranking's cached reads carry no context
+		reach.MarkParkedRead(ctx) // the ranking's parked checks carry no context
 	}
 	total := len(rows)
 	truncated := false

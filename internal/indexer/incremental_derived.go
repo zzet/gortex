@@ -507,7 +507,7 @@ func (mi *MultiIndexer) runIncrementalDerivedPassesOn(
 		merged.Flags.Has(DerivedInvalidatesImports) ||
 		merged.Flags.Has(DerivedInvalidatesRuntime) {
 		phase = time.Now()
-		frameworkSelection := mi.frameworkSynthesizerSelection(scopedPrefixes)
+		frameworkSelection := mi.frameworkSynthesizerSelection(scopedPrefixes).WithSQLCallsitePrior(merged.sqlPriorNames)
 		fnValues := prior.fnValues(g, merged)
 		if fnValues != nil {
 			// The fn-value gate republishes what the save cannot have moved

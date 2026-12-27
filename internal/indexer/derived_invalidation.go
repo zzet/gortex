@@ -69,12 +69,8 @@ type DerivedInvalidationPlan struct {
 	// callerFiles are the files that joined Files only because references in
 	// them are bound again. They were not re-parsed and kept their own rows.
 	callerFiles []string
-	// rustMount records that a changed file carried Rust #[path] mount
-	// evidence in its prior read (a prior mount edge, a #[path] module
-	// declaration, or a manifest mount frontier). It only ever widens
-	// the scoped framework run to the changed files themselves; the
-	// resolver's scoped loader owns following mounts from there.
-	rustMount bool
+	// A deleted SQL overload has no node in the fresh file frontier.
+	sqlPriorNames []string
 }
 
 // changedFiles is Files without callerFiles: the files that can have lost or
@@ -222,6 +218,9 @@ func (p *DerivedInvalidationPlan) Merge(other DerivedInvalidationPlan) {
 	p.Files = files
 	p.structuralFiles = appendUniqueSorted(p.structuralFiles, other.structuralFiles...)
 	p.TypeIDs = appendUniqueSorted(p.TypeIDs, other.TypeIDs...)
+	if len(other.sqlPriorNames) > 0 {
+		p.sqlPriorNames = appendUniqueSorted(p.sqlPriorNames, other.sqlPriorNames...)
+	}
 	p.HierarchyUnchanged = appendUniqueSorted(p.HierarchyUnchanged, other.HierarchyUnchanged...)
 	p.ContractGroups = mergeContractGroups(p.ContractGroups, other.ContractGroups...)
 	p.ContractSymbolIDs = appendUniqueSorted(p.ContractSymbolIDs, other.ContractSymbolIDs...)
@@ -429,19 +428,12 @@ func derivedPlanForDelta(prior, fresh derivedFingerprints, semanticChanged bool,
 	if semanticChanged && plan.Flags == 0 {
 		plan.BodyOnlyFiles = 1
 	}
-	for _, nodes := range [][]*graph.Node{priorNodes, freshNodes} {
+	for side, nodes := range [][]*graph.Node{priorNodes, freshNodes} {
 		for _, node := range nodes {
-			if node == nil {
-				continue
+			if side == 0 && node != nil && node.Language == "sql" && node.Kind == graph.KindFunction && plan.Flags.Has(DerivedInvalidatesDeclarations) {
+				plan.sqlPriorNames = append(plan.sqlPriorNames, node.Name)
 			}
-			// A #[path] declaration on either side, or the manifest's
-			// prior mount frontier, is mount evidence this save must
-			// reconcile even when no derived fingerprint moved.
-			if node.Meta["rust_module_path"] != nil ||
-				node.Kind == graph.KindFile && node.Meta["rust_test_mount_files"] != nil {
-				plan.rustMount = true
-			}
-			if isTypeFrontierNodeKind(node.Kind) {
+			if node != nil && isTypeFrontierNodeKind(node.Kind) {
 				plan.TypeIDs = append(plan.TypeIDs, node.ID)
 				if owner := resolver.PartialParentOwner(node); owner != "" && owner != node.ID {
 					plan.TypeIDs = append(plan.TypeIDs, owner)

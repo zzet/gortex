@@ -512,6 +512,10 @@ func decorateResultWithFreshness(res *mcp.CallToolResult, rider map[string]any) 
 	if asObj == nil {
 		return res
 	}
+	// The initial JSON budget or a field filter may already have removed the text.
+	if asObj["content"] == nil || asObj[budgetTruncatedKey] == true {
+		delete(rider, "content_freshness")
+	}
 	if existing, ok := asObj["freshness"].(map[string]any); ok {
 		for key, value := range rider {
 			existing[key] = value
@@ -982,6 +986,12 @@ func (s *Server) decorateToolFreshnessChecked(ctx context.Context, name string, 
 		}
 	}
 	scope, ids, files := freshnessTargets(name, req)
+	var diskFile string
+	if name == "read_file" && res != nil && !res.IsError {
+		if file, ok := ctx.Value(diskReadFileKey{}).(*string); ok {
+			diskFile = *file
+		}
+	}
 	projected := false
 	var label relationFreshness
 	if scope != "" {
@@ -997,12 +1007,25 @@ func (s *Server) decorateToolFreshnessChecked(ctx context.Context, name string, 
 			fields := make(map[string]any)
 			label.apply(fields)
 			fields["freshness_scope"] = scope
+			if diskFile != "" {
+				fields["content_freshness"] = "exact"
+			}
 			res = decorateResultWithFreshness(res, fields)
 		}
 	}
 	beforeFileRiders := res
 	if !projected {
 		if rider := s.freshnessRiderFor(name, req); rider != nil {
+			if diskFile != "" && (rider["stale"] == true || label.state != "") {
+				// The mtime describes graph drift, not the source just read.
+				// Keep any stronger watcher verdict, including a failed tier.
+				delete(rider, "stale")
+				if label.state == "" {
+					label = relationFreshness{scope: "file", state: "pending", files: []string{diskFile}}
+				}
+				label.apply(rider)
+				rider["content_freshness"] = "exact"
+			}
 			res = decorateResultWithFreshness(res, rider)
 		}
 	}
@@ -1616,6 +1639,10 @@ func fitToolFreshnessBudgetWithMode(s *Server, ctx context.Context, req mcp.Call
 		rider, labelled := fields["freshness"].(map[string]any)
 		if !labelled && !reviewPackWithTiers(req) {
 			return res
+		}
+		// The final budget pass may drop the file body but retain freshness.
+		if req.Params.Name == "read_file" {
+			delete(rider, "content_freshness")
 		}
 		// Step 1a: shed bulky optional pending_files before sacrificing any result rows.
 		if _, hasPending := rider["pending_files"]; hasPending {

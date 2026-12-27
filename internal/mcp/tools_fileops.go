@@ -2358,6 +2358,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		budgetOmission        map[string]any
 		textWindowMeta        readFileTextFitOutput
 	)
+	baseAltered := servedFromOverlay || isBinary || bodiesElided || salienceTruncated || secretsRedacted || maxCharsTruncated || utf16Decoded || !utf8.Valid(content)
 	if textMode {
 		if sourceRequestView(ctx) == nil {
 			precomputedDeps = s.fileDependents(ctx, relPath)
@@ -2385,7 +2386,6 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 				readAt:          readFileReadAtPlaceholder,
 			}
 		}
-		baseAltered := servedFromOverlay || isBinary || bodiesElided || salienceTruncated || secretsRedacted || maxCharsTruncated || utf16Decoded || !utf8.Valid(content)
 		budget := s.effectiveToolBudget(ctx, "read_file", req)
 		textWindowMeta = fitReadFileTextWindow(readFileTextFitInput{
 			relPath:                relPath,
@@ -2486,7 +2486,7 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		}
 	}
 	if physicalEvidenceRequested {
-		contentAltered := servedFromOverlay || isBinary || bodiesElided || salienceTruncated || windowed || secretsRedacted || maxCharsTruncated || budgetWindowed || singleLineTruncated || binaryBudgetTruncated || budgetTruncated || utf16Decoded || !utf8.Valid(content)
+		contentAltered := baseAltered || windowed || budgetWindowed || singleLineTruncated || binaryBudgetTruncated || budgetTruncated
 		contentSource := "disk"
 		if servedFromOverlay {
 			contentSource = "overlay"
@@ -2564,6 +2564,11 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 		}
 	}
 
+	// Record only unmodified disk text (including complete line windows),
+	// after conditional reads have returned and before choosing the format.
+	if file, ok := ctx.Value(diskReadFileKey{}).(*string); ok && viewURI == "" && !baseAltered && !singleLineTruncated && !budgetTruncated {
+		*file = relPath
+	}
 	if textMode {
 		return s.renderReadFileText(ctx, result, textWindowMeta), nil
 	}
