@@ -43,6 +43,14 @@ func (r *VerifyResult) checkRustReturnProjections(g graph.Reader, node *graph.No
 		if stamp == "" && !incomplete {
 			continue
 		}
+		// A direct Boolean consumer checks both awaitability and the
+		// output type. Keep longer chains and incomplete evidence here.
+		if stamp == "await;u" && !incomplete {
+			use, _ := e.Meta["rust_return_consumer"].(string)
+			if use == "await_condition" || use == "negated_await_condition" {
+				continue
+			}
+		}
 		consumers = append(consumers, consumer{e, stamp, incomplete})
 		if len(consumers) > MaxVerifiedCallers {
 			break
