@@ -73,6 +73,7 @@ var extractorVersions = map[string]int{
 	"sql":        4,  // retain schema-qualified routine identity and overloads for SQL call sites (was: split qualified quoted table names)
 	"nelua":      1,  // initial Tree-sitter extractor
 	"julia":      3,  // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
+	"raku":       2,  // calls are recorded, a `unit` declaration reaches to the end of the file, and POD is no code (was: unversioned, the implicit baseline 1)
 	"r":          2,  // an R6Class without a class name takes the name it is assigned to (was: unversioned, the implicit baseline 1)
 	"noir":       2,  // a second `fn` with the same short name in a file, such as `new` in two `impl` blocks, gets its own node (was: unversioned, the implicit baseline 1)
 	"fortran":    2,  // a definition ends at its own `end`, so calls after the first `end if` or `end do` keep their caller, and more header and call forms are read (was: unversioned, the implicit baseline 1)
@@ -271,6 +272,12 @@ var extractorSaltExtLang = map[string]string{
 	".tres":       "godot_resource",
 	".xsjs":       "javascript",
 	".xsjslib":    "javascript",
+
+	".raku":     "raku",
+	".rakumod":  "raku",
+	".rakutest": "raku",
+	".p6":       "raku",
+	".pm6":      "raku",
 }
 
 // ExtractorLangForFile returns the primary extractor-staleness language key for a
