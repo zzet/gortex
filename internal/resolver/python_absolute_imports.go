@@ -347,6 +347,8 @@ func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, 
 			stats.Unresolved++
 		} else {
 			r.bindPythonModuleExtern(e, match, callerRepo, stats)
+			// The import names the module, so the link is no guess.
+			stampLocalFunctionPick(e, 1)
 		}
 		return true
 	}

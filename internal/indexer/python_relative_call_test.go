@@ -37,6 +37,11 @@ func TestPythonRelativeImportCalls(t *testing.T) {
 					t.Helper()
 					for _, caller := range []string{"direct", "renamed", "qualified"} {
 						require.Equal(t, []string{want}, pythonCallTargets(store, "repo/pkg/app.py::"+caller), caller)
+						for _, e := range store.GetOutEdges("repo/pkg/app.py::" + caller) {
+							if e.Kind == graph.EdgeCalls && !graph.IsUnresolvedTarget(e.To) {
+								require.Equal(t, graph.OriginASTResolved, e.Origin, "%s: the import names the module", caller)
+							}
+						}
 					}
 				}
 				save := func(path, src string) {
