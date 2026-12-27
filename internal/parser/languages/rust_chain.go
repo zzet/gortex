@@ -211,19 +211,12 @@ func (b rustReceiverBindings) selector(c rustDeferredCall) map[string]any {
 	}
 	// A direct struct literal is as strong as an annotated binding.
 	// Preserve its module qualifier instead of guessing by the leaf name.
-	if c.callContext != nil && strings.HasSuffix(c.receiver, "}") {
-		fn := c.callContext.ChildByFieldName("function")
-		if fn != nil && fn.Type() == "generic_function" {
-			fn = fn.ChildByFieldName("function")
-		}
-		if fn != nil {
-			if value := fn.ChildByFieldName("value"); value != nil && value.Type() == "struct_expression" {
-				if name := value.ChildByFieldName("name"); name != nil {
-					if typ := rustReceiverType(name.Content(b.src)); typ != "" {
-						return map[string]any{"receiver_type": typ}
-					}
-				}
+	if c.site != nil && c.site.Type() == "struct_expression" {
+		if name := c.site.ChildByFieldName("name"); name != nil {
+			if typ := rustReceiverType(name.Content(b.src)); typ != "" {
+				return map[string]any{"receiver_type": typ}
 			}
+		}
 	}
 	chain, site := c.receiverChain, c.site
 	var typ string

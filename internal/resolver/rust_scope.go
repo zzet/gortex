@@ -365,7 +365,7 @@ type rustScopeIndex struct {
 	localModules map[rustCrateModule]struct{}
 	// declTried records owner names already census- or exact-read
 	// for declarations (see ownerDecls).
-	declTried map[rustOwnerKey]bool
+	declTried    map[rustOwnerKey]bool
 	manifestLibs map[string]map[string]string // repository -> library -> manifest
 	// exportBySource indexes module exports by (repo, crate, name,
 	// normalized source) so exportingModule is one lookup, built
