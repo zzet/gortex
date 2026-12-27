@@ -110,6 +110,27 @@ func (s *Server) fileRedactionLookup(ctx context.Context, abs func(string) (stri
 	}
 }
 
+// servedLine returns text, a line of a file with or without its indentation,
+// as read_file serves it. lookup is a fileRedactionLookup of the file as it was
+// when the line was read.
+func (s *Server) servedLine(lookup func(path, language string) fileRedaction, file string, line int, text string) string {
+	if text == "" || !s.redactConfigSecretsEnabled(file) {
+		return text
+	}
+	language := s.detectLanguageForContent(file, nil)
+	fr := lookup(file, language)
+	if !fr.ok {
+		return secretredact.Placeholder
+	}
+	if red, withheld := fr.withheld(line); withheld {
+		if strings.TrimSpace(text) == text {
+			red = strings.TrimSpace(red)
+		}
+		return red
+	}
+	return s.redactForRead(language, file, text)
+}
+
 // redactTextMatches redacts each match's line and keeps only the rows the
 // redacted text alone supports. The text searchers match raw file bytes, so a
 // row whose line had a value withheld would otherwise confirm that value: a

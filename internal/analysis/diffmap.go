@@ -1284,8 +1284,9 @@ func GitDiffArgs(scope, baseRef string, unified int) []string {
 	// --relative scopes output and paths to the directory git runs in (the
 	// indexed root, via -C), so a root that is a subfolder of a larger
 	// repository sees only its own changes, with root-relative paths. At the
-	// repository top level it changes nothing.
-	return append(gitDiffScopeArgs(scope, baseRef), fmt.Sprintf("--unified=%d", unified), "--relative")
+	// repository top level it changes nothing. A colored diff (color.diff) is
+	// no text the parsers read.
+	return append(gitDiffScopeArgs(scope, baseRef), fmt.Sprintf("--unified=%d", unified), "--relative", "--no-color")
 }
 
 // gitDiffScopeArgs is the part of the argv that chooses what is compared,
