@@ -794,3 +794,22 @@ func TestAPIProvider_ConcurrentLearnsDimsRaceFree(t *testing.T) {
 		})
 	}
 }
+
+// TestAPIProvider_OpenAIIndexOutOfRange asserts that a server returning an
+// index outside the result list yields an error instead of a panic.
+func TestAPIProvider_OpenAIIndexOutOfRange(t *testing.T) {
+	for _, index := range []int{-1, 1, 5} {
+		t.Run(strconv.Itoa(index), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(openAIResponse{
+					Data: []openAIEmbedding{{Embedding: []float32{1}, Index: index}},
+				})
+			}))
+			defer srv.Close()
+
+			p := NewAPIProvider(srv.URL+"/v1", "text-embedding-3-small")
+			_, err := p.embedOpenAI(context.Background(), []string{"text"})
+			require.ErrorContains(t, err, "out of range")
+		})
+	}
+}

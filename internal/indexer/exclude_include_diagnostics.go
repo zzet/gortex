@@ -11,11 +11,11 @@ import (
 // Include diagnostics use the user's line, never the matcher compiler's
 // inserted root anchor. Bare names and wildcards with no fixed parent get an
 // informational semantics notice, not a claim that an existing file is blocked.
-func (idx *Indexer) warnIncludes(m *excludes.Matcher) {
+func (idx *Indexer) warnIncludes(m *excludes.Matcher, includes []string) {
 	if idx.logger == nil {
 		return
 	}
-	for _, raw := range idx.config.Include {
+	for _, raw := range includes {
 		p := strings.TrimPrefix(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(raw)), "!"), "./")
 		body := strings.Trim(p, "/")
 		if body == "" {

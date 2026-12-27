@@ -1,0 +1,124 @@
+package resolver
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/zzet/gortex/internal/graph"
+)
+
+// A Go import of a package in another tracked repository follows the module
+// path of that repository's go.mod. The name a repository is tracked under and
+// the names of its folders say nothing about the module.
+func TestGoImportFollowsModuleOfOtherRepository(t *testing.T) {
+	const lib = "example.org/lib"
+	for _, tc := range []struct {
+		name, spec string
+		modules    map[string]string // repository -> module path of its go.mod
+		files      []string
+		replaced   bool   // app's go.mod replaces example.org/lib by a folder
+		private    string // repository in another workspace
+		want       string // empty when the import stays outside
+	}{
+		{name: "root folder", spec: lib, modules: map[string]string{"lib": lib}, files: []string{"lib/lib.go"}, want: "lib/lib.go"},
+		{name: "root folder under another name", spec: lib, modules: map[string]string{"tools": lib}, files: []string{"tools/lib.go"}, want: "tools/lib.go"},
+		{name: "subfolder", spec: lib + "/names", modules: map[string]string{"lib": lib}, files: []string{"lib/names/a.go"}, want: "lib/names/a.go"},
+		{name: "subfolder under another name", spec: lib + "/names", modules: map[string]string{"tools": lib}, files: []string{"tools/names/a.go"}, want: "tools/names/a.go"},
+		{name: "major version", spec: lib + "/v2/names", modules: map[string]string{"lib": lib + "/v2"}, files: []string{"lib/names/a.go"}, want: "lib/names/a.go"},
+		{name: "not the repository with the same name", spec: lib + "/names", modules: map[string]string{"lib": "github.com/someone/lib", "tools": lib}, files: []string{"lib/names/a.go", "tools/names/a.go"}, want: "tools/names/a.go"},
+		{name: "different module, root folder", spec: "github.com/someone/lib", modules: map[string]string{"lib": lib}, files: []string{"lib/lib.go"}},
+		{name: "different module, subfolder", spec: "github.com/someone/lib/names", modules: map[string]string{"lib": lib}, files: []string{"lib/names/a.go"}},
+		{name: "module path with the same start", spec: "example.org/library", modules: map[string]string{"tools": lib}, files: []string{"tools/lib.go", "tools/rary/a.go"}},
+		{name: "longest module path", spec: lib + "/sub/names", modules: map[string]string{"one": lib, "two": lib + "/sub"}, files: []string{"one/sub/names/a.go", "two/names/a.go"}, want: "two/names/a.go"},
+		{name: "shorter module path with the folder", spec: lib + "/sub/names", modules: map[string]string{"one": lib, "two": lib + "/sub"}, files: []string{"one/sub/names/a.go", "two/a.go"}, want: "one/sub/names/a.go"},
+		{name: "folder without a package", spec: lib + "/names", modules: map[string]string{"lib": lib}, files: []string{"lib/names/README.md", "lib/names/a_test.go"}},
+		{name: "package next to other files", spec: lib, modules: map[string]string{"tools": lib}, files: []string{"tools/README.md", "tools/a_test.go", "tools/lib.go"}, want: "tools/lib.go"},
+		{name: "primary checkout before its worktree", spec: lib, modules: map[string]string{"tools@task": lib, "tools": lib}, files: []string{"tools@task/lib.go", "tools/lib.go"}, want: "tools/lib.go"},
+		{name: "two forks", spec: lib, modules: map[string]string{"one": lib, "two": lib}, files: []string{"one/lib.go", "two/lib.go"}},
+		{name: "two forks, one with the name of the module", spec: lib + "/names", modules: map[string]string{"lib": lib, "two": lib}, files: []string{"lib/names/a.go", "two/names/a.go"}, want: "lib/names/a.go"},
+		{name: "nested module next to a major version", spec: lib + "/api/names", modules: map[string]string{"lib": lib + "/v2"}, files: []string{"lib/api/names/a.go"}, want: "lib/api/names/a.go"},
+		{name: "replaced module", spec: lib + "/names", modules: map[string]string{"lib": lib}, files: []string{"lib/names/a.go"}, replaced: true},
+		{name: "another workspace", spec: lib, modules: map[string]string{"tools": lib}, files: []string{"tools/lib.go"}, private: "tools"},
+		{name: "own package first", spec: "example.org/app/names", modules: map[string]string{"fork": "example.org/app"}, files: []string{"app/names/a.go", "fork/names/a.go"}, want: "app/names/a.go"},
+		{name: "own package that only a fork has", spec: "example.org/app/names", modules: map[string]string{"fork": "example.org/app"}, files: []string{"fork/names/a.go"}},
+		{name: "link parked while its repository was away", spec: "tools/names", modules: map[string]string{"tools": lib}, files: []string{"tools/names/a.go"}, want: "tools/names/a.go"},
+		{name: "no go.mod", spec: lib + "/names", files: []string{"lib/names/a.go"}, want: "lib/names/a.go"},
+	} {
+		for _, route := range []string{"master", "cross-repo"} {
+			t.Run(tc.name+"/"+route, func(t *testing.T) {
+				g := graph.New()
+				file := func(path string) *graph.Node {
+					repo, _, _ := strings.Cut(path, "/")
+					node := &graph.Node{ID: path, Name: path, Kind: graph.KindFile, RepoPrefix: repo, WorkspaceID: "shared", FilePath: path, Language: "go"}
+					if repo == tc.private {
+						node.WorkspaceID = "private"
+					}
+					return node
+				}
+				nodes := []*graph.Node{file("app/main.go")}
+				for _, path := range tc.files {
+					nodes = append(nodes, file(path))
+				}
+				g.AddBatch(nodes, nil)
+				g.AddEdge(&graph.Edge{From: "app/main.go", To: "unresolved::import::" + tc.spec, Kind: graph.EdgeImports, FilePath: "app/main.go", Line: 3})
+				modules := map[string]string{"app": "example.org/app"}
+				for repo, module := range tc.modules {
+					modules[repo] = module
+				}
+				replacements := map[string][]GoModuleReplacement{}
+				if tc.replaced {
+					replacements["app"] = []GoModuleReplacement{{Module: lib}}
+				}
+				closed := func(string) []CrossWorkspaceDepRule { return nil }
+				if route == "master" {
+					r := New(g)
+					r.SetGoModules(modules)
+					r.SetGoModuleReplacementLookup(func() map[string][]GoModuleReplacement { return replacements })
+					r.SetCrossWorkspaceDepLookup(closed)
+					r.ResolveAll()
+				} else {
+					cr := NewCrossRepo(g)
+					cr.SetGoModules(modules)
+					cr.SetGoModuleReplacements(replacements)
+					cr.SetCrossWorkspaceDepLookup(closed)
+					cr.ResolveAll()
+				}
+				var got []string
+				for _, e := range g.GetOutEdges("app/main.go") {
+					if e.Kind == graph.EdgeImports {
+						got = append(got, e.To)
+					}
+				}
+				if len(got) != 1 {
+					t.Fatalf("got %d imports, want one: %v", len(got), got)
+				}
+				if tc.want == "" {
+					if g.GetNode(got[0]) != nil {
+						t.Fatalf("import %q leads to %s, want it outside", tc.spec, got[0])
+					}
+				} else if got[0] != tc.want {
+					t.Fatalf("import %q leads to %s, want %s", tc.spec, got[0], tc.want)
+				}
+			})
+		}
+	}
+}
+
+// A tracked repository has nodes for the standard library functions it calls.
+// Importing one of its packages brings those into reach of a method call whose
+// receiver type is unknown, and none of them is the method.
+func TestMethodCallLeavesOtherRepositoryStdlib(t *testing.T) {
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		{ID: "app/main.go", Name: "main.go", Kind: graph.KindFile, RepoPrefix: "app", FilePath: "app/main.go", Language: "go"},
+		{ID: "app/main.go::Use", Name: "Use", Kind: graph.KindFunction, RepoPrefix: "app", FilePath: "app/main.go", Language: "go"},
+		{ID: "lib/lib.go", Name: "lib.go", Kind: graph.KindFile, RepoPrefix: "lib", FilePath: "lib/lib.go", Language: "go"},
+		{ID: "lib::stdlib::io::WriteString", Name: "WriteString", Kind: graph.KindFunction, RepoPrefix: "lib", Language: "go"},
+	}, nil)
+	g.AddEdge(&graph.Edge{From: "app/main.go", To: "lib/lib.go", Kind: graph.EdgeImports, FilePath: "app/main.go", Line: 3})
+	g.AddEdge(&graph.Edge{From: "app/main.go::Use", To: "unresolved::*.WriteString", Kind: graph.EdgeCalls, FilePath: "app/main.go", Line: 7})
+	NewCrossRepo(g).ResolveAll()
+	if row := goModuleBindingCall(t, g, "app/main.go::Use"); row.To != "unresolved::*.WriteString" {
+		t.Fatalf("the method call leads to %s, want it open", row.To)
+	}
+}

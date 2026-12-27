@@ -98,3 +98,15 @@ func TestKnownHugotVariants_AllLookupable(t *testing.T) {
 		t.Fatalf("DefaultHugotVariant %q is not a known variant", DefaultHugotVariant)
 	}
 }
+
+func TestEmbeddingDownloadsDisabled(t *testing.T) {
+	for value, want := range map[string]bool{
+		"1": true, "true": true, "on": true, "Yes": true,
+		"": false, "0": false, "off": false, "no": false, "maybe": false,
+	} {
+		t.Setenv(embeddingOfflineEnv, value)
+		if got := embeddingDownloadsDisabled(); got != want {
+			t.Errorf("%s=%q: disabled = %v, want %v", embeddingOfflineEnv, value, got, want)
+		}
+	}
+}

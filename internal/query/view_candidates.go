@@ -70,7 +70,7 @@ func requestViewTextBatch(
 	query string,
 	limit int,
 ) ([][]search.SearchResult, bool) {
-	results, handled, _ := requestViewTextBatchErr(ctx, layers, query, limit)
+	results, handled, _ := requestViewTextBatchErr(ctx, layers, query, nil, limit)
 	return results, handled
 }
 
@@ -78,6 +78,7 @@ func requestViewTextBatchErr(
 	ctx context.Context,
 	layers []ViewLayerSource,
 	query string,
+	repoAllow []string,
 	limit int,
 ) ([][]search.SearchResult, bool, error) {
 	aligned := make([][]search.SearchResult, len(layers))
@@ -107,12 +108,12 @@ func requestViewTextBatchErr(
 	var handled bool
 	if batcher, ok := peers[0].(search.ContextViewBatchSearchErrorBackend); ok {
 		var err error
-		batched, handled, err = batcher.SearchViewBatchContextErr(ctx, query, peers, limit)
+		batched, handled, err = batcher.SearchViewBatchContextErr(ctx, query, repoAllow, peers, limit)
 		if err != nil {
 			return nil, true, err
 		}
 	} else if batcher, ok := peers[0].(search.ContextViewBatchSearcherBackend); ok {
-		batched, handled = batcher.SearchViewBatchContext(ctx, query, peers, limit)
+		batched, handled = batcher.SearchViewBatchContext(ctx, query, repoAllow, peers, limit)
 	}
 	if !handled {
 		return nil, false, nil
@@ -162,8 +163,11 @@ func (e *Engine) viewTextCandidates(
 }
 
 // viewTextCandidatesContext enumerates the text channel across a composed
-// view's stack. Cancellation is terminal: once a source or refill observes it,
-// no lower-priority source is queried.
+// view's stack. Store-backed corpora sharing one symbol table are merged by
+// score; any corpus scoring on its own scale (such as a pending projection or
+// an unscored base) is rank-merged against that score-merged list.
+// Cancellation is terminal: once a source or refill observes it, no
+// lower-priority source is queried.
 func (e *Engine) viewTextCandidatesContext(
 	ctx context.Context,
 	query string,
@@ -182,9 +186,12 @@ func (e *Engine) viewTextCandidatesContext(
 // viewTextScope is what the caller knows about a composed-view text query
 // that the corpora's answers do not show.
 type viewTextScope struct {
-	// repoScoped: the indexed corpus was searched narrowed to the request's
-	// repositories, while the generations are searched unscoped.
-	repoScoped bool
+	// repoAllow holds the request's repositories, empty for all of them. The
+	// indexed corpus was searched narrowed to it, and so are the generations.
+	repoAllow []string
+	// baseUnscoped: repoAllow is non-empty, yet the indexed corpus was
+	// searched without it (a base backend lacking scoped bundles).
+	baseUnscoped bool
 	// baseUnscored: the indexed corpus's hits came from a lane whose scores
 	// are not the table's own, such as a fused text and vector answer.
 	baseUnscored bool
@@ -209,6 +216,7 @@ func (e *Engine) viewTextCandidatesContextErr(
 	}
 	raw := make([][]search.SearchResult, len(e.viewLayers)+1)
 	exhausted := make([]bool, len(raw))
+	fullText := make([]bool, len(raw))
 	raw[0] = base
 	exhausted[0] = refillBase == nil || len(base) < fetch
 	for i, layer := range e.viewLayers {
@@ -216,17 +224,22 @@ func (e *Engine) viewTextCandidatesContextErr(
 			exhausted[i+1] = true
 		}
 	}
-	batched, handled, err := requestViewTextBatchErr(ctx, e.viewLayers, query, fetch)
+	batched, handled, err := requestViewTextBatchErr(ctx, e.viewLayers, query, scope.repoAllow, fetch)
 	if err != nil {
 		return nil, err
 	}
-	scored := handled && (!scope.baseUnscored || len(base) == 0) && e.viewScoresComparable()
-	// The exact-name rule needs every corpus searched under the same scope and
-	// every mask that later hides a hit: the store refuses to let an
-	// out-of-scope exact hit mask in-scope full-text hits, and a mask the
-	// stack does not carry (an editor buffer over the view) hides a hit only
-	// at materialisation, after the rule has acted on it.
-	exactTier := scored && !scope.repoScoped && !e.layersBeyondView()
+	scored, coreFound := e.viewScoredCorpora(scope.baseUnscored && len(base) > 0)
+	// Keep handled in the condition so an unhandled layer batch falls back to
+	// rank merging, matching main's existing guard.
+	sharedCores := handled && coreFound
+	// The exact-name rule needs every corpus scored against the same table,
+	// searched under the same scope, and every mask that later hides a hit.
+	// The batch searches the generations under the scope of the indexed
+	// corpus, so no exact hit is out of scope unless the base corpus itself
+	// fell back to an unscoped search. A mask the stack does not carry (an
+	// editor buffer over the view) hides a hit only at materialisation, after
+	// the rule has acted on it.
+	exactTier := sharedCores && allViewCorporaScored(scored) && (!scope.baseUnscoped || len(base) == 0) && !e.layersBeyondView()
 	if handled {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -257,12 +270,72 @@ func (e *Engine) viewTextCandidatesContextErr(
 		}
 	}
 
+	// viewSourceBackend is the backend that answered source i: the indexed
+	// corpus's own backend for source 0, each generation's handle above it.
+	viewSourceBackend := func(source int) search.Backend {
+		if source == 0 {
+			if e.viewExcludesBase {
+				return nil
+			}
+			return e.getSearch()
+		}
+		return e.viewLayers[source-1].Search
+	}
+
+	// fallThrough re-reads a corpus that answered with the exact-name tier but
+	// whose exact hits a generation above it masks. A fresh index of the
+	// composed tree has no symbol of that name, so it falls through to the
+	// full-text tier; the short circuit here never read those fuzzy hits, and
+	// without this the view would lose them. It runs only under exactTier,
+	// which is off during an edit (a pending corpus), when the indexed corpus
+	// fell back to an unscoped search, and when an editor buffer sits above
+	// the view. Every re-read keeps the request's repositories.
+	fallThrough := func(fetch int) error {
+		if !exactTier {
+			return nil
+		}
+		hasExact := false
+		for i := range raw {
+			if !fullText[i] && exactNameAnswer(raw[i]) {
+				hasExact = true
+				break
+			}
+		}
+		if !hasExact {
+			return nil
+		}
+		composed := append([][]search.SearchResult(nil), raw...)
+		e.composeViewSources(composed)
+		for i := range composed {
+			if len(composed[i]) > 0 && exactNameAnswer(raw[i]) {
+				return nil // the exact-name tier still answers for the view
+			}
+		}
+		for i := range raw {
+			if fullText[i] || !exactNameAnswer(raw[i]) {
+				continue
+			}
+			// Mark before the read so an unsupported backend is not retried.
+			fullText[i] = true
+			results, handled, err := requestFullTextTierErr(ctx, viewSourceBackend(i), query, scope.repoAllow, fetch)
+			if err != nil {
+				return err
+			}
+			if !handled {
+				continue
+			}
+			raw[i] = results
+			exhausted[i] = len(raw[i]) < fetch
+		}
+		return nil
+	}
+
 	// complete reports that merged already holds the view's whole answer
 	// within limit, so no source needs a deeper read.
 	compose := func() (sources [][]search.SearchResult, merged []search.SearchResult, complete bool) {
 		sources = append([][]search.SearchResult(nil), raw...)
 		e.composeViewSources(sources)
-		if !scored {
+		if !sharedCores {
 			merged = MergeRankedSources(sources, func(r search.SearchResult) string { return r.ID })
 			return sources, merged, len(merged) >= limit
 		}
@@ -270,10 +343,11 @@ func (e *Engine) viewTextCandidatesContextErr(
 		// fetch exact hits, so a name with more declarations than that whose
 		// first hits are masked can come back short.
 		if exactTier && keepExactNameTier(raw, sources) {
-			return sources, mergeScoredSources(sources), true
+			merged, _, _ = mergeViewSources(sources, scored, limit)
+			return sources, merged, true
 		}
-		merged = mergeScoredSources(sources)
-		return sources, merged, scoredMergeComplete(raw, exhausted, merged, limit)
+		merged, floor, floorKnown := mergeViewSources(sources, scored, limit)
+		return sources, merged, viewMergeComplete(raw, exhausted, scored, merged, limit, floor, floorKnown)
 	}
 	finish := func(sources [][]search.SearchResult, merged []search.SearchResult) []search.SearchResult {
 		RecordViewSearchSources(viewmetrics.CorpusSymbol, sources)
@@ -286,6 +360,9 @@ func (e *Engine) viewTextCandidatesContextErr(
 	for {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if err := fallThrough(fetch); err != nil {
+			return nil, err
 		}
 		sources, merged, complete := compose()
 		if complete {
@@ -304,9 +381,21 @@ func (e *Engine) viewTextCandidatesContextErr(
 			}
 			active = true
 			previous := len(raw[0])
-			raw[0], err = refillBase(nextFetch)
-			if err != nil {
-				return nil, err
+			if fullText[0] {
+				results, handled, err := requestFullTextTierErr(ctx, viewSourceBackend(0), query, scope.repoAllow, nextFetch)
+				if err != nil {
+					return nil, err
+				}
+				if !handled {
+					exhausted[0] = true
+				} else {
+					raw[0] = results
+				}
+			} else {
+				raw[0], err = refillBase(nextFetch)
+				if err != nil {
+					return nil, err
+				}
 			}
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -314,21 +403,53 @@ func (e *Engine) viewTextCandidatesContextErr(
 			if len(raw[0]) > previous {
 				grew = true
 			}
-			exhausted[0] = len(raw[0]) < nextFetch || len(raw[0]) <= previous
+			if !exhausted[0] {
+				exhausted[0] = len(raw[0]) < nextFetch || len(raw[0]) <= previous
+			}
 		}
 
 		pendingLayers := make([]ViewLayerSource, len(e.viewLayers))
 		pending := false
+		pendingFullText := false
 		for i, layer := range e.viewLayers {
 			if exhausted[i+1] || layer.Search == nil {
+				continue
+			}
+			if fullText[i+1] {
+				pendingFullText = true
+				active = true
 				continue
 			}
 			pendingLayers[i] = layer
 			pending = true
 			active = true
 		}
+		if pendingFullText {
+			for i, layer := range e.viewLayers {
+				if exhausted[i+1] || layer.Search == nil || !fullText[i+1] {
+					continue
+				}
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				previous := len(raw[i+1])
+				results, handled, err := requestFullTextTierErr(ctx, layer.Search, query, scope.repoAllow, nextFetch)
+				if err != nil {
+					return nil, err
+				}
+				if !handled {
+					exhausted[i+1] = true
+					continue
+				}
+				raw[i+1] = results
+				if len(raw[i+1]) > previous {
+					grew = true
+				}
+				exhausted[i+1] = len(raw[i+1]) < nextFetch || len(raw[i+1]) <= previous
+			}
+		}
 		if pending {
-			batched, handled, err := requestViewTextBatchErr(ctx, pendingLayers, query, nextFetch)
+			batched, handled, err := requestViewTextBatchErr(ctx, pendingLayers, query, scope.repoAllow, nextFetch)
 			if err != nil {
 				return nil, err
 			}
@@ -383,24 +504,91 @@ func (e *Engine) viewTextCandidatesContextErr(
 	}
 }
 
-// viewScoresComparable reports whether the indexed corpus and every
-// generation corpus in the stack search the symbol table of one store core.
-// bm25 then reads the same table statistics for all of them, so their scores
-// can be compared with each other. They are not the scores a fresh index of
-// the composed tree would give: the shared table also counts masked rows and
-// other checkouts' generations. A pending-name corpus scores on its own scale
-// and keeps the stack on the rank-position merge.
-func (e *Engine) viewScoresComparable() bool {
-	backends := make([]search.Backend, 0, len(e.viewLayers)+1)
-	if !e.viewExcludesBase {
-		backends = append(backends, e.getSearch())
+// viewScoredCorpora reports, for each source of the composed stack (the
+// indexed corpus first, then each layer), whether its scores can be compared
+// with the other store-backed corpora's. They search the symbol table of one
+// store core, so bm25 reads the same table statistics for all of them. They
+// are not the scores a fresh index of the composed tree would give: the shared
+// table also counts masked rows and other checkouts' generations. A
+// pending-name corpus scores on its own scale, so it is left out of the score
+// merge and rank-merged with the store's merged list instead.
+func (e *Engine) viewScoredCorpora(baseUnscored bool) (scored []bool, sharedCore bool) {
+	scored = make([]bool, len(e.viewLayers)+1)
+	var core search.Backend
+	accept := func(backend search.Backend) bool {
+		if backend == nil {
+			return false
+		}
+		if core == nil {
+			if !search.SymbolSearchCoresShared(backend) {
+				return false
+			}
+			core = backend
+			return true
+		}
+		return search.SymbolSearchCoresShared(core, backend)
 	}
-	for _, layer := range e.viewLayers {
-		if layer.Search != nil {
-			backends = append(backends, layer.Search)
+	if e.viewExcludesBase {
+		scored[0] = true
+	} else if !baseUnscored {
+		scored[0] = accept(e.getSearch())
+	}
+	for i, layer := range e.viewLayers {
+		if layer.Search == nil {
+			scored[i+1] = true
+			continue
+		}
+		scored[i+1] = accept(layer.Search)
+	}
+	return scored, core != nil
+}
+
+// allViewCorporaScored reports whether every source in the stack takes part in
+// the score merge.
+func allViewCorporaScored(scored []bool) bool {
+	for _, ok := range scored {
+		if !ok {
+			return false
 		}
 	}
-	return search.SymbolSearchCoresShared(backends...)
+	return true
+}
+
+// mergeViewSources orders composed sources: the store-backed corpora are
+// merged by score into one list, and any corpus that scores on its own scale
+// is rank-merged with that list. A stack of store-backed corpora alone is the
+// plain score merge.
+//
+// floor is the score at the limit-th entry of the score-merged list, when it
+// reaches that far; only score-comparable hits can be compared against it.
+func mergeViewSources(sources [][]search.SearchResult, scored []bool, limit int) (merged []search.SearchResult, floor float64, floorKnown bool) {
+	var shared, ranked [][]search.SearchResult
+	for i, source := range sources {
+		if i < len(scored) && scored[i] {
+			shared = append(shared, source)
+			continue
+		}
+		ranked = append(ranked, source)
+	}
+	id := func(r search.SearchResult) string { return r.ID }
+	if len(ranked) == 0 {
+		merged = mergeScoredSources(sources)
+		if len(merged) >= limit {
+			floor, floorKnown = merged[limit-1].Score, true
+		}
+		return merged, floor, floorKnown
+	}
+	if len(shared) == 0 {
+		return MergeRankedSources(ranked, id), 0, false
+	}
+	sharedMerged := mergeScoredSources(shared)
+	if len(sharedMerged) >= limit {
+		floor, floorKnown = sharedMerged[limit-1].Score, true
+	}
+	if len(sharedMerged) == 0 {
+		return MergeRankedSources(ranked, id), floor, floorKnown
+	}
+	return MergeRankedSources(append([][]search.SearchResult{sharedMerged}, ranked...), id), floor, floorKnown
 }
 
 // layersBeyondView reports whether the engine hides rows through an ownership
@@ -505,28 +693,50 @@ func mergeScoredSources(sources [][]search.SearchResult) []search.SearchResult {
 	return out
 }
 
-// scoredMergeComplete reports whether the first limit entries of a score merge
-// are final: no source that could return more full-text hits has a hit beyond
-// its last one that could still score above the limit-th entry. Masking can
-// drop most of a corpus's page, so a full merged page alone does not prove it.
+// viewMergeComplete reports whether the first limit entries of the merged
+// order are final: no score-merged source that could return more full-text
+// hits has a hit beyond its last one that could still score above the
+// limit-th entry of the score merge. Masking can drop most of a corpus's page,
+// so a full merged page alone does not prove it. A rank-merged corpus's page
+// is already final at its rank positions, so its scores are never compared.
 //
 // The comparison is strict on purpose: an unread hit that ties the limit-th
 // entry and sorts before it by id can be cut. Reading on ties would re-read
 // every untouched query, whose corpus's last hit is the floor itself.
-func scoredMergeComplete(raw [][]search.SearchResult, exhausted []bool, merged []search.SearchResult, limit int) bool {
+func viewMergeComplete(raw [][]search.SearchResult, exhausted []bool, scored []bool, merged []search.SearchResult, limit int, floor float64, floorKnown bool) bool {
 	if len(merged) < limit {
 		return false
 	}
-	floor := merged[limit-1].Score
 	for i, hits := range raw {
 		if exhausted[i] || len(hits) == 0 || exactNameAnswer(hits) {
 			continue
 		}
-		if hits[len(hits)-1].Score > floor {
+		if i >= len(scored) || !scored[i] {
+			continue
+		}
+		if !floorKnown || hits[len(hits)-1].Score > floor {
 			return false
 		}
 	}
 	return true
+}
+
+// requestFullTextTierErr asks backend for its full-text symbol tier alone.
+// handled=false means the backend cannot serve it; the caller leaves the
+// source as it was.
+func requestFullTextTierErr(ctx context.Context, backend search.Backend, query string, repoAllow []string, limit int) ([]search.SearchResult, bool, error) {
+	ctx = liveRequestContext(ctx)
+	if ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	if backend == nil {
+		return nil, false, nil
+	}
+	searcher, ok := backend.(search.ContextFullTextSymbolSearchBackend)
+	if !ok {
+		return nil, false, nil
+	}
+	return searcher.SearchFullTextContextErr(ctx, query, repoAllow, limit)
 }
 
 // viewBaseTextRefillContext repeats only the indexed corpus's text lane at a

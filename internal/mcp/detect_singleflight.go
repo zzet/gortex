@@ -169,6 +169,7 @@ type detectComputeInput struct {
 type detectComputation struct {
 	diff       *analysis.DiffResult
 	unjoined   []string // files the symbol join did not reach
+	impactIDs  []string // tracked structural IDs selected for the shared walk
 	impact     *analysis.ImpactResult
 	enrichment diffEnrichment
 	walkLabel  relationFreshness // canonical lane: the walk's own relation wait
@@ -185,8 +186,8 @@ func (s *Server) detectCompute(ctx context.Context, budget *detectBudget, in det
 	if err != nil {
 		return nil, err
 	}
-	comp := &detectComputation{diff: joined, unjoined: unjoined}
 	change := diffPrediction(in.repoPrefix, joined)
+	comp := &detectComputation{diff: joined, unjoined: unjoined, impactIDs: change.impactIDs}
 	if len(change.impactIDs) == 0 {
 		return comp, nil
 	}

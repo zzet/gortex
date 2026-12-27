@@ -76,3 +76,30 @@ func TestVSCodeMergePreservesUserServers(t *testing.T) {
 		t.Fatalf("gortex missing: %v", servers)
 	}
 }
+
+func TestVSCodeLeavesUnexpectedServers(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	if err := os.MkdirAll(filepath.Join(env.Root, ".vscode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(env.Root, ".vscode", "mcp.json")
+	before := `{"servers":["existing"]}`
+	if err := os.WriteFile(path, []byte(before), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New().Apply(env, agents.ApplyOpts{}); err == nil {
+		t.Fatal("expected error for non-object servers")
+	}
+	if after, _ := os.ReadFile(path); string(after) != before {
+		t.Fatalf("file changed: %s", after)
+	}
+}
+
+// TestVSCodeKeepsCommentedConfig: VS Code reads mcp.json with comments.
+func TestVSCodeKeepsCommentedConfig(t *testing.T) {
+	env, _ := agentstest.NewEnv(t)
+	agentstest.AssertCommentedConfigKept(t, New(), env, filepath.Join(env.Root, ".vscode", "mcp.json"), "servers")
+
+	env, _ = agentstest.NewEnv(t)
+	agentstest.AssertBrokenConfigBackedUp(t, New(), env, filepath.Join(env.Root, ".vscode", "mcp.json"))
+}
