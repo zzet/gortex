@@ -6240,7 +6240,7 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	if raw, ok := e.Meta["rust_source_use_path"].(string); ok && callerRepo != "" {
 		head, _, _ := strings.Cut(strings.TrimPrefix(raw, "::"), "::")
 		if head != "" && !rustCrateKeyword(head) && !rustStandardCrate(head) {
-			if entry, _ := r.rustValueProviders.lookup(r.requireGetNode, callerRepo, e.FilePath, head, true); entry != "" {
+			if entry, _ := r.rustValueProviders.lookupProvider(r.requireGetNode, callerRepo, e.FilePath, head, true); entry != "" {
 				target := r.requireGetNode(entry)
 				if target != nil && r.externWorkspaceEligible(e, target, head) {
 					e.To, e.CrossRepo = target.ID, true

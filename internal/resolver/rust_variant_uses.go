@@ -9,6 +9,7 @@ import (
 )
 
 const rustVariantPrefix = "rust_variant::"
+const rustVariantEnumPrefix = "rust_variant_enum::"
 const rustStructPrefix = "rust_struct::"
 const rustAbsoluteImport = "!absolute"
 
@@ -16,7 +17,7 @@ var rustAbsoluteUseGroupItem = regexp.MustCompile(`([,{]\s*)::`)
 
 func rustVariantReferenceCandidate(e graph.FrameworkCensusEdge) bool {
 	name := graph.UnresolvedName(e.To)
-	return strings.HasPrefix(name, rustVariantPrefix) || strings.HasPrefix(name, rustStructPrefix)
+	return strings.HasPrefix(name, rustVariantPrefix) || strings.HasPrefix(name, rustVariantEnumPrefix) || strings.HasPrefix(name, rustStructPrefix)
 }
 
 func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates) int {
@@ -33,8 +34,12 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 		}
 		name := graph.UnresolvedName(e.To)
 		path, isStruct := strings.CutPrefix(name, rustStructPrefix)
+		isEnum := false
 		var member string
-		if !isStruct {
+		if !isStruct && strings.HasPrefix(name, rustVariantEnumPrefix) {
+			isEnum = true
+			path = strings.TrimPrefix(name, rustVariantEnumPrefix)
+		} else if !isStruct {
 			qualified, ok := strings.CutPrefix(name, rustVariantPrefix)
 			i := strings.LastIndex(qualified, "::")
 			if !ok || i < 0 {
@@ -58,13 +63,27 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 		if target == nil || (isStruct && target.Meta["type_flavor"] != "struct") {
 			continue
 		}
-		if !isStruct {
-			variant, field, _ := strings.Cut(member, ".")
-			target = g.GetNode(target.ID + "." + variant)
-			if target == nil || target.Kind != graph.KindVariable || target.Meta["kind"] != "enum_variant" {
+		if isEnum {
+			if target.Kind != graph.KindType {
 				continue
 			}
-			if field != "" {
+		} else if !isStruct {
+			variant, field, _ := strings.Cut(member, ".")
+			owner := target
+			target = g.GetNode(owner.ID + "." + variant)
+			if target == nil || target.Kind != graph.KindVariable || target.Meta["kind"] != "enum_variant" {
+				// A capitalized Type::MEMBER may be an associated const or
+				// static rather than a variant; bind it there instead.
+				if field != "" {
+					continue
+				}
+				memberNode := g.GetNode(owner.ID + "." + variant)
+				if memberNode == nil || (memberNode.Kind != graph.KindConstant && !(memberNode.Kind == graph.KindVariable && memberNode.Meta["kind"] != "enum_variant")) {
+					continue
+				}
+				target = memberNode
+			}
+			if field != "" && target.Meta["kind"] == "enum_variant" {
 				target = g.GetNode(target.ID + "." + field)
 				if target == nil || target.Kind != graph.KindField {
 					continue

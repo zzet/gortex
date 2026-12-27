@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -32,7 +33,16 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 			owners[key] = n.ID
 		}
 	}
-	imports := v.scope(root).rustStdModule
+	imports := module
+	vals := &rustValueUses{src: src, result: result, seen: map[string]bool{}}
+	// Actual emitted evidence from the passes that ran before this one
+	// (reference forms / values): at most one parent candidate and one
+	// variant link per spelling may survive.
+	byOwnerLine := map[string][]*graph.Edge{}
+	for _, e := range result.Edges {
+		k := e.From + "\x00" + strconv.Itoa(e.Line)
+		byOwnerLine[k] = append(byOwnerLine[k], e)
+	}
 	emit := func(path, field string, n *sitter.Node) {
 		path = strings.Join(strings.Fields(path), "")
 		typePath, variant, ok := splitRustLastPath(path)
@@ -89,9 +99,14 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 				}
 			}
 		}
+		// The values pass already emitted this variant spelling (with its
+		// parent type) on this line; a second claim would duplicate it.
+		siblings := byOwnerLine[owner+"\x00"+strconv.Itoa(line)]
+		if field == "" && prefix == "rust_variant::" && rustValuesVariantLink(siblings, variant) {
+			return
+		}
 		target := "unresolved::" + prefix + path
 		if field != "" {
-			key += "." + field
 			target += "." + field
 		}
 		key := owner + "\x00" + target + "\x00" + strconv.Itoa(line)
@@ -104,14 +119,39 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 		if field == "" {
 			markRustShapeSite(e, n, src)
 		}
-		seen[key] = true
-		edge := &graph.Edge{From: owner, To: target, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred}
-		result.Edges = append(result.Edges, edge)
-		if field != "" {
+		if field != "" || prefix != "rust_variant::" {
 			return
 		}
-		edge.Meta = map[string]any{"rust_value_path": resolved}
-		v.emitParent(owner, typePath, parent, "", line, "rust_variant_enum::")
+		// Carry the lexically expanded path so value/Cargo lookup can bind
+		// this same row when exact-scope resolution cannot, and retain the
+		// parent enum as the single candidate for this spelling unless an
+		// earlier pass already emitted one on this line.
+		resolvedPath, claimed := vals.variantPath(n, path)
+		if !claimed || resolvedPath == "" {
+			return
+		}
+		if e.Meta == nil {
+			e.Meta = map[string]any{}
+		}
+		e.Meta["rust_value_path"] = resolvedPath
+		parentPath, _, parentOK := splitRustLastPath(resolvedPath)
+		if !parentOK {
+			parentPath = typePath
+		}
+		head, _, _ := strings.Cut(typePath, "::")
+		if rustExistingParentLink(siblings, head, rustLastPathSegment(typePath)) {
+			return
+		}
+		enumTarget := "unresolved::rust_variant_enum::" + parentPath
+		enumKey := owner + "\x00" + enumTarget + "\x00" + strconv.Itoa(line)
+		if seen[enumKey] == nil {
+			enumEdge := &graph.Edge{
+				From: owner, To: enumTarget, Kind: graph.EdgeReferences, FilePath: filePath, Line: line, Origin: graph.OriginASTInferred,
+				Meta: map[string]any{"rust_value_path": parentPath, "rust_type_reference": true, "ref_context": "static_access"},
+			}
+			seen[enumKey] = enumEdge
+			result.Edges = append(result.Edges, enumEdge)
+		}
 	}
 	var macros []*sitter.Node
 	var bare []rustVariantBare
@@ -125,13 +165,20 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 			if fn := n.ChildByFieldName("function"); fn != nil && fn.Type() == "identifier" {
 				if path := fn.Content(src); isRustCapitalized(path) {
 					emit(path, "", fn)
+					bare = append(bare, rustVariantBare{node: fn, tupleCall: true})
 				}
 			}
 		case "scoped_identifier":
 			// Tuple constructors and unit variants don't have a struct body.
 			if leaf := n.ChildByFieldName("name"); leaf != nil && isRustCapitalized(leaf.Content(src)) {
-				switch n.Parent().Type() {
-				case "call_expression", "match_pattern", "let_condition", "arguments", "return_expression", "let_declaration", "block", "match_arm", "field_initializer":
+				claim := rustVariantScopedClaim(n, src)
+				if !claim {
+					switch n.Parent().Type() {
+					case "call_expression", "match_pattern", "let_condition", "arguments", "return_expression", "let_declaration", "block", "match_arm", "field_initializer":
+						claim = true
+					}
+				}
+				if claim {
 					emit(n.Content(src), "", n)
 				}
 			}
@@ -140,23 +187,23 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 			if name != nil && body != nil {
 				path := name.Content(src)
 				emit(path, "", name)
-				if name.Type() != "scoped_type_identifier" {
-					break
+				if name.Type() == "type_identifier" {
+					bare = append(bare, rustVariantBare{node: name, structExpr: n})
 				}
-				for child := range body.NamedChildren() {
-					var field *sitter.Node
-					switch child.Type() {
-					case "field_initializer":
-						field = child.ChildByFieldName("field")
-					case "shorthand_field_initializer":
-						field = child.NamedChild(int(child.NamedChildCount()) - 1)
-					}
-					if field != nil {
-						emit(path, field.Content(src), field)
+				if name.Type() == "scoped_type_identifier" {
+					for child := range body.NamedChildren() {
+						var field *sitter.Node
+						switch child.Type() {
+						case "field_initializer":
+							field = child.ChildByFieldName("field")
+						case "shorthand_field_initializer":
+							field = child.NamedChild(int(child.NamedChildCount()) - 1)
+						}
+						if field != nil {
+							emit(path, field.Content(src), field)
+						}
 					}
 				}
-			} else if name != nil && name.Type() == "type_identifier" {
-				bare = append(bare, rustVariantBare{node: name, structExpr: n})
 			}
 		case "struct_pattern", "tuple_struct_pattern":
 			if name := n.ChildByFieldName("type"); name != nil {
@@ -172,19 +219,6 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 						}
 					}
 				}
-			}
-		case "scoped_identifier":
-			// Unit variants (`Kind::Alpha`) and tuple variants
-			// (`Kind::Gamma(..)`) spell the same Type::Variant path in
-			// value position; the resolver only binds the edge when a
-			// variant (or an associated const of that name) really
-			// exists under the resolved type.
-			if rustVariantScopedClaim(n, src) {
-				emit(n.Content(src), "", n)
-			}
-		case "call_expression":
-			if fn := n.ChildByFieldName("function"); fn != nil && fn.Type() == "identifier" && isRustCapitalized(fn.Content(src)) {
-				bare = append(bare, rustVariantBare{node: fn, tupleCall: true})
 			}
 		case "identifier":
 			if isRustCapitalized(n.Content(src)) && rustValueOperand(n) {
@@ -208,7 +242,7 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 		if _, _, ok := rustVariantPathShape(path); !ok {
 			continue
 		}
-		if scopes.mayShadow(b.node, name) {
+		if rustVariantBlockShadowed(scopes, b.node, name, path) {
 			continue
 		}
 		if (b.unit || b.tupleCall) && rustCallHasLocalBinding(b.node, name, src) {
@@ -256,6 +290,61 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 			}
 		}
 	}
+}
+
+// rustValuesVariantLink reports whether an earlier pass already emitted
+// this variant spelling as a values reference on the same line.
+func rustValuesVariantLink(siblings []*graph.Edge, variant string) bool {
+	for _, e := range siblings {
+		if e == nil || e.Kind != graph.EdgeReferences {
+			continue
+		}
+		if _, ok := e.Meta["rust_value_path"]; !ok {
+			continue
+		}
+		name := graph.UnresolvedName(e.To)
+		if name == variant || strings.HasSuffix(name, "::"+variant) {
+			return true
+		}
+	}
+	return false
+}
+
+// rustExistingParentLink reports whether an earlier pass already emitted
+// a parent-type reference for this spelling on the same line (the values
+// pass's precise parent edge or the classic static-access edge).
+func rustExistingParentLink(siblings []*graph.Edge, head, typeName string) bool {
+	for _, e := range siblings {
+		if e == nil || e.Kind != graph.EdgeReferences {
+			continue
+		}
+		if e.Meta["rust_type_reference"] != true && e.Meta["ref_context"] != "static_access" {
+			continue
+		}
+		name := graph.UnresolvedName(e.To)
+		if name == head || name == typeName {
+			return true
+		}
+	}
+	return false
+}
+
+// rustVariantBlockShadowed reports whether an enclosing block binds name
+// to a different declaration or import than the file-wide canonical path.
+func rustVariantBlockShadowed(scopes rustVariantScopes, n *sitter.Node, name, canonical string) bool {
+	for p := n.Parent(); p != nil && p.Type() != "source_file"; p = p.Parent() {
+		if p.Type() != "block" && p.Type() != "declaration_list" {
+			continue
+		}
+		scope := scopes.blockBindings(p)
+		if scope.decls[name] != "" {
+			return true
+		}
+		if source, imported := scope.imports[name]; imported {
+			return strings.Join(strings.Fields(source), "") != canonical
+		}
+	}
+	return false
 }
 
 // variantPath uses the same lexical imports as ordinary value references.

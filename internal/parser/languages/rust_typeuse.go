@@ -297,7 +297,6 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 		}
 		return true
 	})
-	values.emitRustVariantUses(root, fileID, filePath)
 }
 
 // rustDeclaredTypeParams returns the set of type-parameter names declared
