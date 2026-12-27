@@ -356,7 +356,11 @@ presence of one:
   each call), not a value a tool argument can set. Tracked roots are resolved
   again on every request, and one that now resolves to `/`, a drive root or
   your home directory is dropped from the boundary unless its config entry
-  carries the `allow_broad_root` opt-in. Agent sessions must not be
+  carries the `allow_broad_root` opt-in. A linked worktree found in a tracked
+  repository's worktree list is served only while its own `.git` file points
+  back to that repository's entry for it, checked when a request selects it and
+  at every pass over the worktrees; your home directory, a folder above it and a
+  filesystem root need the same opt-in here too. Agent sessions must not be
   able to write Git metadata either (including `.git/worktrees`, which the
   linked-worktree allowance trusts); see the "Git metadata is not writable
   from the agent channel" entry earlier under File system access.
