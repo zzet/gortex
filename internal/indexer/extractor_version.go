@@ -111,7 +111,7 @@ var extractorVersions = map[string]int{
 	"dotenv": 5,
 	// 2: a comparison such as `g[x] == 2` is no function definition (was:
 	// unversioned, the implicit baseline 1).
-	"mathematica": 2,
+	"mathematica":    2,
 	"godot_resource": 2, // a section header that holds an array, as in groups=["a"], is read as a header, so its node is kept (was: unversioned, the implicit baseline 1)
 }
 
