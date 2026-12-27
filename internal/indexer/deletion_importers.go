@@ -200,8 +200,10 @@ func (idx *Indexer) dropDeletionImporterChains(stage *incrementalBatchStage) boo
 	if len(stage.reuse) == 0 || !strings.HasSuffix(stage.graphPath, ".rs") {
 		return false
 	}
-	if _, imported := idx.deletionImporters[stage.graphPath]; !imported && !idx.savedImporters[filepath.Clean(stage.absPath)] {
-		return false
+	if _, imported := idx.deletionImporters[stage.graphPath]; !imported {
+		if _, saved := idx.savedImporters[filepath.Clean(stage.absPath)]; !saved {
+			return false
+		}
 	}
 	before := len(stage.reuse)
 	for _, e := range extractionEdges(stage.result) {
