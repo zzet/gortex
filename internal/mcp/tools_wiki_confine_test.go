@@ -63,6 +63,17 @@ func TestGenerateDocs_ConfinesAgentOutputPath(t *testing.T) {
 	require.FileExists(t, cliEscape)
 }
 
+func TestGenerateDocs_InvalidSinceIsRejected(t *testing.T) {
+	srv, _, repoRoot := newSingleRepoServer(t)
+	ctx := WithSessionCWD(context.Background(), repoRoot)
+	res := wikiTool(t, srv, ctx, "generate_docs", srv.handleGenerateDocs,
+		map[string]any{"since": "2w"})
+	require.True(t, res.IsError, "an invalid since duration must not fall back to the default")
+	body := toolText(res)
+	require.Contains(t, body, "since")
+	require.Contains(t, body, "2w")
+}
+
 // TestGenerateWiki_ConfinesAgentOutputDir is the directory-creating sibling:
 // output_dir becomes the writer root, so it steers where the whole generated
 // tree lands.
