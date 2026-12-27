@@ -31,7 +31,15 @@ func contentLinkEdgeBudget(edgeCount int) int {
 // budget so the why-layer cannot bloat the graph; over budget, it stops and
 // logs rather than silently truncating.
 func (idx *Indexer) linkContentToCode() {
-	g := idx.graph
+	idx.linkContentToCodeOn(idx.graph)
+}
+
+// linkContentToCodeOn is linkContentToCode minting into an explicit store:
+// the MultiIndexer global passes write through their caller-owned store
+// (rebind-budget / refused-derivation wrappers), so the edges must land
+// there rather than directly on idx.graph. Content bodies still resolve
+// through this indexer's content searcher.
+func (idx *Indexer) linkContentToCodeOn(g graph.Store) {
 	if g == nil {
 		return
 	}

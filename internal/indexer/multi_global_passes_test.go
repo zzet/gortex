@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
 )
 
@@ -299,6 +302,82 @@ func TestScopedGlobalPassKeepsForeignRepoRetargetFrontier(t *testing.T) {
 	}
 	t.Fatalf("scoped batch permanently lost repo-b's test projection: " +
 		"not projected, and no retarget frontier carries repo-b/main_test.go")
+}
+
+// TestMultiIndexer_IndexAll_LinksContentDocumentsToCode verifies the
+// content->code why-link pass runs on the real cold-index path: a text
+// document (data_class=content) that names a code symbol gains an
+// EdgeMotivates to it, ordinary Markdown prose does not, and a repeated
+// global-pass run mints no duplicates.
+func TestMultiIndexer_IndexAll_LinksContentDocumentsToCode(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	writeFile(t, filepath.Join(dir, "go.mod"), "module example.com/contentlink\n\ngo 1.22\n")
+	writeFile(t, filepath.Join(dir, "main.go"), `package main
+
+func ProcessOrder() string { return "ok" }
+`)
+	writeFile(t, filepath.Join(dir, "spec.txt"),
+		"ProcessOrder validates inventory before charging. This specification motivates ProcessOrder.\n")
+	writeFile(t, filepath.Join(dir, "README.md"),
+		"# Notes\n\nProcessOrder is mentioned in ordinary markdown prose.\n")
+
+	tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
+	gc := &config.GlobalConfig{
+		Repos: []config.RepoEntry{{Path: dir, Name: "repo"}},
+	}
+	pinRepoYAMLSlugs(gc)
+	gc.SetConfigPath(tmpCfg)
+	require.NoError(t, gc.Save())
+
+	cm, err := config.NewConfigManager(tmpCfg)
+	require.NoError(t, err)
+
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewGoExtractor())
+	reg.Register(languages.NewTextExtractor())
+	reg.Register(languages.NewMarkdownExtractor())
+
+	g := graph.New()
+	mi := NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
+
+	results, err := mi.IndexAll()
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+
+	var targetID string
+	fileByNodeID := make(map[string]string)
+	for _, n := range g.AllNodes() {
+		fileByNodeID[n.ID] = n.FilePath
+		if n.Name == "ProcessOrder" && (n.Kind == graph.KindFunction || n.Kind == graph.KindMethod) {
+			targetID = n.ID
+		}
+	}
+	require.NotEmpty(t, targetID, "the indexed Go function must be in the graph")
+
+	motivatesFrom := func(suffix string) int {
+		count := 0
+		for edge := range g.EdgesByKind(graph.EdgeMotivates) {
+			if edge.To == targetID && strings.HasSuffix(fileByNodeID[edge.From], suffix) {
+				count++
+			}
+		}
+		return count
+	}
+
+	specLinks := motivatesFrom("spec.txt")
+	assert.GreaterOrEqual(t, specLinks, 1,
+		"indexing must link the content document that names ProcessOrder")
+	assert.Zero(t, motivatesFrom("README.md"),
+		"ordinary markdown prose (no data_class=content) must not be linked")
+	assert.Equal(t, specLinks, countEdges(g, graph.EdgeMotivates),
+		"every motivates edge must come from the content document")
+
+	// A repeated global pass must not duplicate the why-links.
+	before := countEdges(g, graph.EdgeMotivates)
+	mi.runGlobalGraphPasses(context.Background(), mi.graph, nil, false)
+	assert.Equal(t, before, countEdges(g, graph.EdgeMotivates),
+		"re-running the global passes must not duplicate EdgeMotivates edges")
 }
 
 // The surviving discard, pinned: a full-coverage batch projection is
