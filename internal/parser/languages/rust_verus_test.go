@@ -114,7 +114,9 @@ fn main() {
 	assert.Equal(t, "spec", isSmall.Meta["verus"])
 	assert.Equal(t, "fn is_small(x: u64) -> bool", isSmall.Meta["signature"],
 		"the stamped signature must be plain Rust so rustparams/VerifyChanges can read it")
-	assert.Equal(t, "bool", isSmall.Meta["return_type"])
+	_, hasReturnType := isSmall.Meta["return_type"]
+	assert.False(t, hasReturnType,
+		"stock Rust extraction does not stamp primitive return types (bool included); Verus fns must match")
 	assert.Equal(t, verusLineOf(src, "spec fn is_small"), isSmall.StartLine)
 	assert.Equal(t, verusLineOf(src, "x <= MAX")+1, isSmall.EndLine)
 
@@ -211,7 +213,10 @@ impl Bounded for Counter {
 	bounded := byID["counter.rs::Bounded"]
 	require.NotNil(t, bounded, "a trait inside verus! must be a node")
 	assert.Equal(t, graph.KindInterface, bounded.Kind)
-	assert.Equal(t, []string{"bound", "size"}, bounded.Meta["methods"])
+	// Stock Rust behavior: Meta["methods"] lists trait signature
+	// declarations (function_signature_item) only; default methods
+	// get their own method nodes but are not listed here.
+	assert.Equal(t, []string{"bound"}, bounded.Meta["methods"])
 
 	boundDecl := byID["counter.rs::Bounded.bound"]
 	require.NotNil(t, boundDecl, "a trait spec fn declaration must be a method node")
@@ -391,7 +396,9 @@ spec const limit: u64 = 10;
 	ensuresLine := verusLineOf(src, "ensures agrees(x)")
 	require.NotNil(t, verusCallEdge(result.Edges, "agree.rs::check", "unresolved::agrees", ensuresLine),
 		"the contract call must be evidence at the ensures line")
-	bodyLine := verusLineOf(src, "{ agrees(x) }")
+	// The body call site is the `agrees(x)` line inside check's
+	// block (the "{" line plus one).
+	bodyLine := verusLineOf(src, "{\n    agrees(x)") + 1
 	require.NotNil(t, verusCallEdge(result.Edges, "agree.rs::check", "unresolved::agrees", bodyLine))
 }
 

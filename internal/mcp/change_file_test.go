@@ -101,7 +101,8 @@ func TestChangeFileRustVerus(t *testing.T) {
 		writeUnindexed(t, root, "lib.rs", strings.Replace(checked, "=~= 1", "=~= 2", 1)),
 		writeUnindexed(t, root, "other.rs", strings.Replace(unsupported, "true", "false", 1)),
 	}
-	require.NoError(t, s.indexer.IncrementalReindexPaths(root, paths))
+	_, err := s.indexer.IncrementalReindexPaths(root, paths)
+	require.NoError(t, err)
 	call := func(op, file string) map[string]any {
 		t.Helper()
 		res := changeFileCall(t, s, op, file, nil)
