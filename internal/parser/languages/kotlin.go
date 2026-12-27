@@ -404,6 +404,9 @@ func (e *KotlinExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 	stampScopePkg(result, pkg)
 	for _, n := range result.Nodes {
 		if n.Kind == graph.KindFunction && pkg != "" && n.Meta["local"] == nil {
+			if n.Meta == nil {
+				n.Meta = map[string]any{}
+			}
 			n.Meta["scope_pkg"] = pkg
 		}
 	}

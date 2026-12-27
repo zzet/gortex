@@ -115,6 +115,6 @@ func TestKotlinCallsFollowTheirImportAcrossRepositories(t *testing.T) {
 		config.RepoEntry{Name: "lib", Path: lib, Workspace: "work"}, config.RepoEntry{Name: "app", Path: app, Workspace: "work"})
 	target := func(class string) string { return callTargets(store, "app/"+class+".kt::"+class+".show")[9] }
 	require.Equal(t, "lib/context/Start.kt::start", target("Plain"))
-	require.NotEqual(t, "lib/context/Start.kt::start", target("Screen"))
-	require.NotEqual(t, "lib/context/Start.kt::start", target("Panel"))
+	require.Equal(t, "app/Base.kt::Base.start", target("Screen"))
+	require.True(t, graph.IsUnresolvedTarget(target("Panel")), target("Panel"))
 }
