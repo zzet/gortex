@@ -101,10 +101,18 @@ const (
 	// The backup phases report the pre-upgrade backup Open takes under
 	// WithUpgradeBackup, once, before the first step starts. Version is the
 	// schema version being backed up and Detail carries the backup path
-	// (created, kept) or the reason none was taken (skipped).
+	// (created, kept) or the reason none was taken (skipped). Started comes
+	// before the copy, which can take long, and is followed by created or
+	// skipped; its Detail is the path the copy will have.
+	MigrationBackupStarted MigrationPhase = "backup_started"
 	MigrationBackupCreated MigrationPhase = "backup_created"
 	MigrationBackupKept    MigrationPhase = "backup_kept"
 	MigrationBackupSkipped MigrationPhase = "backup_skipped"
+
+	// MigrationStoreOpened reports that the store is open, whether or not it
+	// needed a migration. The server stack sends it, not Open, before it
+	// builds anything on top of the store.
+	MigrationStoreOpened MigrationPhase = "store_opened"
 )
 
 // MigrationProgress describes one schema migration step. Elapsed is measured

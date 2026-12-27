@@ -114,6 +114,8 @@ The hooks start `gortex` directly rather than through a shell, so on Windows the
 
 The workflows appear as `/gortex:<name>`, for example `/gortex:explore`. The marketplace at [gortexhq/claude-plugin](https://github.com/gortexhq/claude-plugin) is generated from this repository by `gortex plugin emit` on each release.
 
+To measure whether the plugin's skills and hooks lead Claude to use Gortex, run `make claude-plugin-eval` in a checkout. It calls a model on your account; [bench/plugin-eval](../bench/plugin-eval/README.md) covers the cost and how to read the result.
+
 ### For a team or an organization
 
 To give everyone who works in a repository the plugin, run `gortex init --team` there and commit `.claude/settings.json`. It adds the marketplace and the enabled plugin to that file and keeps every other key:

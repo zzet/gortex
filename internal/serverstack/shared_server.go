@@ -457,6 +457,9 @@ func NewSharedServer(cfg SharedServerConfig) (*SharedServer, error) {
 	}
 	s.addCleanup("backend", backendCleanup)
 	s.Graph = g
+	if cfg.MigrationObserver != nil {
+		cfg.MigrationObserver(store_sqlite.MigrationProgress{Phase: store_sqlite.MigrationStoreOpened})
+	}
 
 	reg := parser.NewRegistry()
 	languages.RegisterAll(reg)

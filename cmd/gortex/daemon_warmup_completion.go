@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"go.uber.org/zap"
@@ -16,12 +17,36 @@ import (
 // store) clears on the first retry; a persistent one stops after the last.
 var warmupCatchupRetryDelays = []time.Duration{10 * time.Second, time.Minute}
 
+var derivedCatchupRetryDelays = []time.Duration{10 * time.Minute, time.Hour}
+
+func catchupRetryDelays(warmup *warmupTimings) []time.Duration {
+	if warmup.derivedErr == nil || warmup.masterFailed {
+		return warmupCatchupRetryDelays
+	}
+	return slices.Concat(warmupCatchupRetryDelays, derivedCatchupRetryDelays)
+}
+
 // Client-facing reasons. Storage details stay in the daemon log.
 const (
-	warmupIncompleteRetrying  = "startup reference resolution failed; references may be incomplete; retrying the catch-up"
-	warmupIncompleteExhausted = "startup reference resolution failed; references may be incomplete; retries exhausted, restart the daemon"
-	enrichmentPartialDetail   = "semantic enrichment did not finish for every repository (failed or hit its time budget); references are complete and the pass reruns later"
+	warmupIncompleteRetrying   = "startup reference resolution failed; references may be incomplete; retrying the catch-up"
+	warmupIncompleteExhausted  = "startup reference resolution failed; references may be incomplete; retries exhausted, restart the daemon"
+	derivedIncompleteRetrying  = "links derived at startup are incomplete; retrying"
+	derivedIncompleteExhausted = "links derived at startup are incomplete; retries exhausted, restart the daemon"
+	enrichmentPartialDetail    = "semantic enrichment did not finish for every repository (failed or hit its time budget); references are complete and the pass reruns later"
 )
+
+func (t *warmupTimings) incompleteReason(retrying bool) string {
+	switch {
+	case t.derivedOnly && retrying:
+		return derivedIncompleteRetrying
+	case t.derivedOnly:
+		return derivedIncompleteExhausted
+	case retrying:
+		return warmupIncompleteRetrying
+	default:
+		return warmupIncompleteExhausted
+	}
+}
 
 // warmupIncompleteText is the reason a client shows for an incomplete warmup.
 // An older daemon reports the bool without a reason.
@@ -48,10 +73,7 @@ func warmupIncompleteText(reason string) string {
 func publishWarmupCompletion(ctx context.Context, state *daemonState, controller *realController, logger *zap.Logger, viewBuilds *indexer.ViewBuildGate, warmup *warmupTimings, queryable, elapsed time.Duration) {
 	if warmup != nil && warmup.resolveErr != nil {
 		retrying := len(warmupCatchupRetryDelays) > 0
-		reason := warmupIncompleteExhausted
-		if retrying {
-			reason = warmupIncompleteRetrying
-		}
+		reason := warmup.incompleteReason(retrying)
 		controller.MarkWarmupIncomplete(reason)
 		if ctx.Err() != nil {
 			return
@@ -94,7 +116,8 @@ func repeatRefusedWrite(ctx context.Context, logger *zap.Logger, pass func(conte
 // retryWarmupCatchup reruns the startup resolve that failed, waiting
 // delays[i] before attempt i: the whole-graph master resolve plus the
 // cross-repo pass when the master resolve failed, otherwise the cross-repo
-// catch-up, and in both cases the derived links. RetryStartupResolve takes the
+// catch-up, and in both cases the derived links. If only
+// derived links were lost, it derives just those again. The retry takes the
 // mutation admission the watchers take, so it is safe after they start. Only
 // when all of it is written are the startup relations certified and does the
 // warmup complete as enrichment_complete. After the last failed attempt the
@@ -111,6 +134,10 @@ func retryWarmupCatchup(ctx context.Context, state *daemonState, controller *rea
 	if warmup == nil || warmup.resolveErr == nil || state == nil || state.multiIndexer == nil {
 		return
 	}
+	retry := func() error { return state.multiIndexer.RetryStartupResolve(ctx, warmup.masterFailed) }
+	if warmup.derivedOnly {
+		retry = func() error { return state.multiIndexer.RetryStartupDerivation(ctx) }
+	}
 	for attempt, delay := range delays {
 		timer := time.NewTimer(delay)
 		select {
@@ -119,7 +146,7 @@ func retryWarmupCatchup(ctx context.Context, state *daemonState, controller *rea
 			return
 		case <-timer.C:
 		}
-		err := state.multiIndexer.RetryStartupResolve(ctx, warmup.masterFailed)
+		err := retry()
 		if ctx.Err() != nil {
 			return
 		}
@@ -130,15 +157,18 @@ func retryWarmupCatchup(ctx context.Context, state *daemonState, controller *rea
 		warmup.globalWork.end()
 		state.multiIndexer.CompleteStartupRelations()
 		elapsed := time.Since(start)
-		logger.Warn("daemon: the retry does not correct references the startup had bound by name only, nor worktree bases it had published; these stay until their files or commits change")
+		if !warmup.derivedOnly {
+			logger.Warn("daemon: the retry does not correct references the startup had bound by name only, nor worktree bases it had published; these stay until their files or commits change")
+		}
 		markWarmupEnriched(controller, logger, warmup, elapsed)
 		logger.Info("daemon: warmup catch-up retry succeeded; enrichment complete", zap.Int("attempt", attempt+1), zap.Bool("master", warmup.masterFailed), zap.Duration("warmup", elapsed))
 		publishEnrichmentComplete(state, controller, elapsed)
 		return
 	}
-	controller.MarkWarmupIncomplete(warmupIncompleteExhausted)
+	reason := warmup.incompleteReason(false)
+	controller.MarkWarmupIncomplete(reason)
 	logger.Warn("daemon: warmup catch-up retries exhausted; references may stay incomplete until restart", zap.Int("attempts", len(delays)))
-	publishWarmupIncomplete(state, warmupIncompleteExhausted, false, time.Since(start))
+	publishWarmupIncomplete(state, reason, false, time.Since(start))
 }
 
 // crossCatchupSucceeded records a successful whole-graph cross-repo

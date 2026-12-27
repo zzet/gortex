@@ -79,3 +79,34 @@ helper x = x + 1
 	require.Len(t, pkgs, 1)
 	assert.Equal(t, "MyLib.Utils", pkgs[0].Name)
 }
+
+func TestHaskellExtractor_InstancesOfOneClass(t *testing.T) {
+	src := []byte(`data A = A
+data B = B
+
+instance Show A where
+  show _ = "A"
+
+instance Show B where
+  show _ = "B"
+`)
+	result, err := NewHaskellExtractor().Extract("a.hs", src)
+	require.NoError(t, err)
+
+	var instances []string
+	for _, n := range result.Nodes {
+		if n.Meta["type_kind"] == "instance" {
+			instances = append(instances, n.ID)
+		}
+	}
+	require.Equal(t, []string{"a.hs::instance:Show", "a.hs::instance:Show_L7"}, instances)
+
+	implements := map[string][]string{}
+	for _, e := range edgesOfKind(result.Edges, graph.EdgeImplements) {
+		implements[e.From] = append(implements[e.From], e.To)
+	}
+	assert.Equal(t, map[string][]string{
+		"a.hs::instance:Show":    {"unresolved::Show"},
+		"a.hs::instance:Show_L7": {"unresolved::Show"},
+	}, implements)
+}

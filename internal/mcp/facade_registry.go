@@ -432,7 +432,7 @@ func facadeOperationSpecs() []facadeOperationSpec {
 		"inline": "inline_symbol", "move": "move_symbol", "rename": "rename_symbol",
 	})
 	addFacadeGroup(&specs, "review", facadeEffectRead, map[string]string{
-		"critique": "critique_review", "diff_context": "diff_context", "pack": "review_pack",
+		"critique": "critique_review", "diff_context": "diff_context", "pack": "review_pack", "patch": "review_patch",
 		"pr_context": "pr_review_context", "questions": "suggested_review_questions", "run": "review",
 		"sibling_context": "sibling_diff_context",
 	})

@@ -111,7 +111,7 @@ func TestDetectUnknownRepoReceiptReturnsCheckoutFileOnly(t *testing.T) {
 	require.NotEmpty(t, stack.otherRoot)
 	edit := filepath.Join(stack.worktreeRoot, "edit.go")
 	require.NoError(t, os.WriteFile(edit, []byte(primitiveWorktreeSource), 0o644))
-	checkoutMutationGit(t, stack.worktreeRoot, "init", "--initial-branch=main")
+	stack.initWorktreeGit(t)
 	checkoutMutationGit(t, stack.worktreeRoot, "add", "-A")
 	checkoutMutationGit(t, stack.worktreeRoot, "commit", "-m", "before")
 	require.NoError(t, os.WriteFile(edit, []byte("package repo\n\nfunc New() { println(\"changed\") }\n"), 0o644))
@@ -162,6 +162,7 @@ func TestDetectUnknownRepoReceiptReturnsCheckoutFileOnly(t *testing.T) {
 	require.Equal(t, "failed", blocked["graph_status"])
 	require.Equal(t, "UNKNOWN", blocked["risk"])
 	require.Contains(t, blocked["detail"], "receipt-unknown-other")
+	require.NotContains(t, blocked["detail"], "require_fresh")
 }
 
 // The zero-symbol arm answers risk NONE even while the only changed file has a

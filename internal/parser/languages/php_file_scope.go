@@ -34,6 +34,23 @@ func phpDeclarationBoundary(t string) bool {
 	return false
 }
 
+func (e *PHPExtractor) extractNestedAnonymousClasses(
+	node *sitter.Node, src []byte,
+	filePath string, fileNode *graph.Node,
+	result *parser.ExtractionResult, seen map[string]bool,
+) {
+	if node.Type() == "anonymous_class" {
+		e.extractAnonymousClass(node, src, filePath, fileNode, result, seen)
+	}
+	for i, n := 0, int(node.NamedChildCount()); i < n; i++ {
+		child := node.NamedChild(i)
+		if node.Type() == "anonymous_class" && child.Type() == "declaration_list" {
+			continue
+		}
+		e.extractNestedAnonymousClasses(child, src, filePath, fileNode, result, seen)
+	}
+}
+
 // walkPHPFileScope attributes calls and member accesses in top-level
 // statements to the file node. A closure written at file scope is walked as
 // part of it — the closure is not a symbol, so its body belongs to the file
@@ -114,12 +131,12 @@ func (e *PHPExtractor) extractAnonymousClass(
 	result *parser.ExtractionResult, seen map[string]bool,
 ) {
 	startLine := int(node.StartPoint().Row) + 1
-	name := fmt.Sprintf("class@anonymous:%d", startLine)
-	id := filePath + "::" + name
-	if seen[id] {
+	id, ok := disambiguateIDAt(seen, fmt.Sprintf("%s::class@anonymous:%d", filePath, startLine),
+		startLine, int(node.StartPoint().Column))
+	if !ok {
 		return
 	}
-	seen[id] = true
+	name := strings.TrimPrefix(id, filePath+"::")
 
 	meta := map[string]any{
 		"visibility":  VisibilityPublic,

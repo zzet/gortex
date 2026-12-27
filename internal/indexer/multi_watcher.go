@@ -313,8 +313,13 @@ func (mw *MultiWatcher) configureGitWatcher(prefix string, gw *GitWatcher) {
 	gw.currentIndexer = func() *Indexer {
 		return mw.multi.GetIndexer(prefix)
 	}
+	var stop context.Context
+	if w := mw.watchers[prefix]; w != nil {
+		stop = w.stopCtx
+	}
+	gw.stop = stop
 	gw.batchReindex = func(paths []string) (*IndexResult, error) {
-		return mw.multi.IncrementalReindexRepo(prefix, paths)
+		return mw.multi.reconcileRepo(prefix, paths, nil, stop)
 	}
 }
 

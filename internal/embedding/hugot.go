@@ -6,12 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/knights-analytics/hugot"
 	"github.com/knights-analytics/hugot/pipelines"
+	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/platform"
 )
@@ -190,7 +191,7 @@ func (p *HugotProvider) Close() error {
 	return nil
 }
 
-// embeddingOfflineEnv, when set to a truthy value (1/true), disables
+// embeddingOfflineEnv, when set to a truthy value (1/true/yes/on), disables
 // network downloads of embedding models. ensureHugotModel then returns
 // an error for any not-yet-cached model so NewLocalProvider falls back
 // to the static provider. Useful for air-gapped hosts, sandboxes, and
@@ -199,10 +200,19 @@ const embeddingOfflineEnv = "GORTEX_EMBEDDING_OFFLINE"
 
 // embeddingDownloadsDisabled reports whether model downloads are turned
 // off via embeddingOfflineEnv. An unset or falsey value keeps the
-// default behaviour (download on first use).
+// default behaviour (download on first use); so does an unrecognised
+// one, with a warning.
 func embeddingDownloadsDisabled() bool {
-	on, _ := strconv.ParseBool(os.Getenv(embeddingOfflineEnv))
-	return on
+	raw := os.Getenv(embeddingOfflineEnv)
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "t", "true", "y", "yes", "on":
+		return true
+	case "", "0", "f", "false", "n", "no", "off":
+		return false
+	}
+	sharedCodeLogger.Load().Warn("embedding: unrecognised offline setting; model downloads stay enabled",
+		zap.String("env", embeddingOfflineEnv), zap.String("value", raw))
+	return false
 }
 
 // ensureHugotModel downloads the variant's HuggingFace repo if needed

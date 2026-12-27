@@ -29,7 +29,6 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search"
-	"github.com/zzet/gortex/internal/search/trigram"
 )
 
 func decodeJSONToolResult(t testing.TB, res *mcplib.CallToolResult) map[string]any {
@@ -586,9 +585,12 @@ func TestWorktreePathNormalization_PathFiltersAndRepoAlias(t *testing.T) {
 
 func TestSearchText_PathFilterDistinguishesRepoFromDirectory(t *testing.T) {
 	repos := []string{"docs", "app"}
-	hits := []trigram.Match{{Path: "docs/index.md"}, {Path: "app/docs/index.md"}}
-	require.Equal(t, hits[:1], filterTextMatchesByPath(hits, []string{"docs"}, repos))
-	require.Equal(t, hits[1:], filterTextMatchesByPath(hits, []string{"app/docs"}, repos))
+	whole := compileSearchPaths([]string{"docs"}, repos)
+	require.True(t, whole.match("docs", "index.md"))
+	require.False(t, whole.match("app", "docs/index.md"))
+	nested := compileSearchPaths([]string{"app/docs"}, repos)
+	require.False(t, nested.match("docs", "index.md"))
+	require.True(t, nested.match("app", "docs/index.md"))
 }
 
 func TestWorktreePathNormalization_MixedTextSearch(t *testing.T) {

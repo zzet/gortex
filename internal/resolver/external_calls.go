@@ -598,6 +598,11 @@ func langFamilyFromExt(p string) string {
 	return ""
 }
 
+// IsStdlibImport is isLanguageStdlib for an import in the given file.
+func IsStdlibImport(file, importPath string) bool {
+	return isLanguageStdlib(langFamilyFromExt(file), importPath)
+}
+
 // isLanguageStdlib reports whether importPath addresses the language's
 // built-in standard library rather than a genuine third-party package.
 // This is the noise filter: a stdlib hop (`fmt`, `os`, `node:path`) is

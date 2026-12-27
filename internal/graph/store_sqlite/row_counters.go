@@ -17,9 +17,10 @@ import (
 // NodeCount and EdgeCount used to count the generation's rows through its
 // generation index on every call — O(rows): on the live store one 6-minute
 // window spent 16 s of CPU in EdgeCount alone. The counts are now kept in
-// generation_row_counts by triggers on nodes and edges, so every write path
-// (AddBatch, evictions, sweeps, copies, flattens, raw SQL alike) updates them in
-// the same transaction as the rows, with no Go path to forget.
+// generation_row_counts by triggers on nodes and edges, and SymbolFTSCount's in
+// symbol_fts_generation_counts by triggers on symbol_fts_rowid, so every write
+// path (AddBatch, evictions, sweeps, copies, flattens, raw SQL alike) updates
+// them in the same transaction as the rows, with no Go path to forget.
 //
 // Version-neutral: the tables, their state row and the triggers are created
 // after Open by a background loop (startRowCounterInstaller), not by the schema DDL, so
@@ -35,6 +36,9 @@ import (
 // taken with no writer held and ADDED to the counters, which by then carry
 // exactly the changes committed after the snapshot. Until the seed lands the
 // readers keep the exact COUNT(*).
+//
+// A store seeded by a binary without the document counts seeds only those: the
+// node and edge counters stay exact while their triggers exist.
 //
 // CheckRowCounters compares the counters with an exact recount in one read
 // snapshot and, when asked, repairs a drift by adding the snapshot's
@@ -109,7 +113,10 @@ var rowCounterTriggers = func() map[string]string {
 			`) ON CONFLICT(view_gen) DO UPDATE SET docs = docs + (` + delta + `);`
 	}
 	// The ownership rows are written with INSERT OR REPLACE, and SQLite fires
-	// no delete trigger for a replaced row: count only a row that is new.
+	// no delete trigger for a replaced row: count only a row that is new. A
+	// conflict on the globally unique fts_rowid index removes another row (of
+	// any generation) just as silently; only an exact recount (CheckRowCounters
+	// with repair, or a new seed) corrects that drift.
 	out[symbolFTSCountsTable+"_insert"] = `CREATE TRIGGER ` + symbolFTSCountsTable + `_insert BEFORE INSERT ON symbol_fts_rowid ` +
 		`WHEN NOT EXISTS (SELECT 1 FROM symbol_fts_rowid WHERE view_gen = NEW.view_gen AND node_id = NEW.node_id) BEGIN ` + docs("NEW.view_gen", "1") + ` END`
 	out[symbolFTSCountsTable+"_delete"] = `CREATE TRIGGER ` + symbolFTSCountsTable + `_delete AFTER DELETE ON symbol_fts_rowid BEGIN ` + docs("OLD.view_gen", "-1") + ` END`
@@ -156,7 +163,31 @@ func isNoSuchTableErr(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "no such table")
 }
 
-// RowCountersReady reports whether NodeCount and EdgeCount read the counters.
+// nodeEdgeCountersSeeded reports whether the node and edge counters are seeded
+// and still have all their triggers, so they are exact without a new seed.
+func nodeEdgeCountersSeeded(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var seeded int
+	err := tx.QueryRowContext(ctx, `SELECT seeded FROM `+rowCountsState+` WHERE id = 1`).Scan(&seeded)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil || seeded != 1 {
+		return false, err
+	}
+	var names []any
+	for name := range rowCounterTriggers {
+		if strings.HasPrefix(name, rowCountsTable+"_") {
+			names = append(names, name)
+		}
+	}
+	var n int
+	err = tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name IN ('nodes', 'edges') AND name IN (`+
+		strings.TrimSuffix(strings.Repeat("?,", len(names)), ",")+`)`, names...).Scan(&n)
+	return n == len(names), err
+}
+
+// RowCountersReady reports whether NodeCount, EdgeCount and SymbolFTSCount read
+// the counters.
 func (s *Store) RowCountersReady() bool {
 	return !s.coreless() && s.rowCountersReady.Load()
 }
@@ -249,6 +280,11 @@ func (s *Store) EnsureRowCounters(ctx context.Context) error {
 			return fmt.Errorf("row counters: %w", err)
 		}
 	}
+	docsOnly, err := nodeEdgeCountersSeeded(ctx, tx)
+	if err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("row counters: %w", err)
+	}
 	for _, name := range sortedTriggerNames() {
 		if _, err := tx.ExecContext(ctx, `DROP TRIGGER IF EXISTS `+name); err != nil {
 			_ = tx.Rollback()
@@ -263,7 +299,11 @@ func (s *Store) EnsureRowCounters(ctx context.Context) error {
 		_ = tx.Rollback()
 		return err
 	}
-	for _, table := range []string{rowCountsTable, symbolFTSCountsTable} {
+	zeroed := []string{symbolFTSCountsTable}
+	if !docsOnly {
+		zeroed = append(zeroed, rowCountsTable)
+	}
+	for _, table := range zeroed {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table); err != nil {
 			_ = tx.Rollback()
 			return err
@@ -282,10 +322,12 @@ SELECT v, 1 FROM g WHERE v IS NOT NULL`); err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("row counters: seed symbol fts revisions: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO `+rowCountsState+`(id, seeded, installed_at, seeded_at) VALUES (1, 0, ?, 0)`,
-		time.Now().UnixNano()); err != nil {
-		_ = tx.Rollback()
-		return err
+	if !docsOnly {
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO `+rowCountsState+`(id, seeded, installed_at, seeded_at) VALUES (1, 0, ?, 0)`,
+			time.Now().UnixNano()); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
@@ -312,7 +354,7 @@ SELECT v, 1 FROM g WHERE v IS NOT NULL`); err != nil {
 	}
 
 	// 2. The seed counts, with no writer held.
-	seed, err := exactGenerationCounts(ctx, snap)
+	seed, err := exactGenerationCounts(ctx, snap, docsOnly)
 	if err != nil {
 		return err
 	}
@@ -327,7 +369,7 @@ SELECT v, 1 FROM g WHERE v IS NOT NULL`); err != nil {
 	if s.bulkConn != nil {
 		// A window opened while the seed was counted: its rows are not in
 		// the snapshot's counts as the triggers saw them only partly. Give
-		// up; the next poll installs from scratch (seeded is still 0).
+		// up; the next poll seeds again (the ready mark is still missing).
 		return errRowCountersBulkWindow
 	}
 	wtx, releaseSeed, err := s.beginMaintenanceWriteLockedWithin(ctx, rowCountersWriteWait)
@@ -342,8 +384,10 @@ SELECT v, 1 FROM g WHERE v IS NOT NULL`); err != nil {
 	if _, err := wtx.ExecContext(ctx, `CREATE TABLE `+symbolFTSCountsReady+` (id INTEGER PRIMARY KEY)`); err != nil {
 		return err
 	}
-	if _, err := wtx.ExecContext(ctx, `UPDATE `+rowCountsState+` SET seeded = 1, seeded_at = ? WHERE id = 1`, time.Now().UnixNano()); err != nil {
-		return err
+	if !docsOnly {
+		if _, err := wtx.ExecContext(ctx, `UPDATE `+rowCountsState+` SET seeded = 1, seeded_at = ? WHERE id = 1`, time.Now().UnixNano()); err != nil {
+			return err
+		}
 	}
 	if err := wtx.Commit(); err != nil {
 		return err
@@ -354,6 +398,11 @@ SELECT v, 1 FROM g WHERE v IS NOT NULL`); err != nil {
 		total.nodes += c.nodes
 		total.edges += c.edges
 		total.docs += c.docs
+	}
+	if docsOnly {
+		log.Printf("store_sqlite: symbol document counters seeded generations=%d symbol_docs=%d count=%s elapsed=%s",
+			len(seed), total.docs, countedAt.Round(time.Millisecond), time.Since(started).Round(time.Millisecond))
+		return nil
 	}
 	log.Printf("store_sqlite: row counters seeded generations=%d nodes=%d edges=%d symbol_docs=%d count=%s elapsed=%s",
 		len(seed), total.nodes, total.edges, total.docs, countedAt.Round(time.Millisecond), time.Since(started).Round(time.Millisecond))
@@ -397,7 +446,7 @@ func (s *Store) beginMaintenanceWriteLockedWithin(ctx context.Context, wait time
 }
 
 // errRowCountersBulkWindow defers the counters' install while a generation
-// bulk window is open; the next poll installs them again from scratch.
+// bulk window is open; the next poll installs and seeds them again.
 var errRowCountersBulkWindow = errors.New("row counters: a bulk window is open")
 
 // errRowCountersEditCycle defers the install while an edit cycle holds the
@@ -414,16 +463,22 @@ var rowCountersAfterPinHook func()
 
 type generationCounts struct{ nodes, edges, docs int64 }
 
-func exactGenerationCounts(ctx context.Context, tx *sql.Tx) (map[int64]generationCounts, error) {
+// exactGenerationCounts counts every generation's rows; with docsOnly, only its
+// symbol documents.
+func exactGenerationCounts(ctx context.Context, tx *sql.Tx, docsOnly bool) (map[int64]generationCounts, error) {
 	out := map[int64]generationCounts{}
-	for _, q := range []struct {
+	queries := []struct {
 		sql    string
 		column func(*generationCounts) *int64
 	}{
 		{`SELECT view_gen, count(*) FROM nodes INDEXED BY nodes_by_generation GROUP BY view_gen`, func(c *generationCounts) *int64 { return &c.nodes }},
 		{`SELECT view_gen, count(*) FROM edges INDEXED BY edges_by_generation GROUP BY view_gen`, func(c *generationCounts) *int64 { return &c.edges }},
 		{`SELECT view_gen, count(*) FROM symbol_fts_rowid GROUP BY view_gen`, func(c *generationCounts) *int64 { return &c.docs }},
-	} {
+	}
+	if docsOnly {
+		queries = queries[2:]
+	}
+	for _, q := range queries {
 		rows, err := tx.QueryContext(ctx, q.sql)
 		if err != nil {
 			return nil, err
@@ -582,7 +637,7 @@ func (s *Store) CheckRowCounters(ctx context.Context, repair bool) (RowCounterCh
 	if err := rows.Close(); err != nil {
 		return out, err
 	}
-	exact, err := exactGenerationCounts(ctx, tx)
+	exact, err := exactGenerationCounts(ctx, tx, false)
 	if err != nil {
 		return out, err
 	}

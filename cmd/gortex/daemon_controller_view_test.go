@@ -212,6 +212,15 @@ func (f *probeFixture) routeWorktreeFile(t *testing.T, key string) {
 	}))
 }
 
+// linkCheckoutFolder writes the files that make root the linked worktree of
+// adminDir: the folder's .git file and the entry's commondir.
+func linkCheckoutFolder(t *testing.T, root, adminDir string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(adminDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".git"), []byte("gitdir: "+adminDir+"\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(adminDir, "commondir"), []byte("../..\n"), 0o644))
+}
+
 // upsertWorktree rewrites the automatic checkout's row with the given root and
 // state, which is how a test moves it into a grace window or re-homes it.
 func (f *probeFixture) upsertWorktree(t *testing.T, root string, state store_sqlite.CheckoutState) {
@@ -593,6 +602,7 @@ func TestProbeMatchesAPathSpelledThroughASymlink(t *testing.T) {
 	// the probe arrives spelled the way the caller's shell handed it over.
 	resolvedRoot, err := filepath.EvalSymlinks(realRoot)
 	require.NoError(t, err)
+	linkCheckoutFolder(t, resolvedRoot, filepath.Join(f.primaryRoot, ".git", "worktrees", "worktree"))
 	f.upsertWorktree(t, resolvedRoot, store_sqlite.CheckoutStateReady)
 	f.routeWorktree(t)
 
