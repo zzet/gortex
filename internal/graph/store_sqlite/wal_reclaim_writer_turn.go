@@ -136,6 +136,9 @@ func (s *Store) reclaimWALWriterTurn(ctx context.Context, ckptDB *sql.DB, res *w
 		}
 		s.walCopy.pressureGiveUps.Add(1)
 		res.reason = fmt.Sprintf("writer_turn_%s error=%v", step, err)
+		if step != "copy" {
+			s.nameOldestReader(res)
+		}
 		return fmt.Errorf("%w: %w", errWALPressureHold, err)
 	}
 	// The copy hands the writer back if its sync outlasts the hold. The reset

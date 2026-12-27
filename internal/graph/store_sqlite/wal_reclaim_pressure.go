@@ -323,6 +323,9 @@ func (s *Store) reclaimWALPressureResetOnce(ctx context.Context, ckptDB *sql.DB,
 	res.pressureResetBusy = result.Busy > 0 && errors.Is(err, errSQLiteCheckpointIncomplete)
 	if err != nil {
 		res.reason = fmt.Sprintf("pressure_reset busy=%d wal_frames=%d checkpointed=%d error=%v", result.Busy, result.WALFrames, result.CheckpointedFrames, err)
+		if res.pressureResetBusy {
+			s.nameOldestReader(res)
+		}
 		s.walCopy.pressureGiveUps.Add(1)
 		return fmt.Errorf("%w: %w", errWALPressureHold, err)
 	}
@@ -363,6 +366,9 @@ func (s *Store) reclaimWALPressureResetAfterReaderDrain(ctx context.Context, ckp
 			err = errWALReclaimWriterWaiting
 		}
 		res.reason = fmt.Sprintf("pressure_reader_drain readers=%d error=%v", inFlight, err)
+		if inFlight > 0 {
+			s.nameOldestReader(res)
+		}
 		return err
 	}
 	// A slow uninterruptible checkpoint must not extend closed admission.

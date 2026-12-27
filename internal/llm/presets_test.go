@@ -99,6 +99,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("fluence preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(flu))
 	}
 
+	ha := Config{Provider: "haryai"}
+	cp, ok = ha.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.haryai.com/v1" || cp.Model != "gpt-6-luna" || cp.APIKeyEnv != "HARYAI_API_KEY" || cp.SchemaMode != "json_schema" || cp.ReasoningEffort != "none" || ProfileFor(ha) != ProfileFrontier {
+		t.Errorf("haryai preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(ha))
+	}
+
 	hop := Config{Provider: "hopscotch"}
 	cp, ok = hop.ActiveCustom()
 	if !ok || cp.BaseURL != "https://api.hopscotchlabs.ai/v1" || cp.Model != "anthropic/claude-haiku-5-5" || cp.APIKeyEnv != "HOPSCOTCH_API_KEY" || cp.SchemaMode != "prompt" || ProfileFor(hop) != ProfileFrontier {

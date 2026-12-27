@@ -46,7 +46,7 @@ func (s *Server) registerEnhancementTools() {
 	// verify_change
 	s.addTool(
 		mcp.NewTool("verify_change",
-			mcp.WithDescription("Checks parameters against direct callers and implementors. Flags Go pointer/value receiver changes. Reports return usage, not type compatibility."),
+			mcp.WithDescription("Checks parameters against direct callers and implementors. Flags Go pointer/value receiver changes. Reports return usage; checks Rust tuple/iterator consumers."),
 			mcp.WithString("changes", mcp.Required(), mcp.Description("JSON array of {symbol_id, new_signature} objects")),
 			mcp.WithBoolean("compact", mcp.Description("One-line-per-violation text output")),
 		),
@@ -203,7 +203,7 @@ func (s *Server) registerEnhancementTools() {
 	// diff_context
 	s.addTool(
 		mcp.NewTool("diff_context",
-			mcp.WithDescription("Returns graph-enriched context for symbols affected by a git diff: source, callers, callees, community, processes, and per-file risk. Implementation pages come first; generated_summary counts generated files and symbols, with details on subsequent pages via next_cursor."),
+			mcp.WithDescription("Git diff symbol context; for exact lines use review_patch (compact: review.patch). Source, callers, callees, community, processes and file risk. Implementation first; generated_summary counts generated files and symbols. Follow next_cursor for details."),
 			mcp.WithString("scope", mcp.Description("unstaged, staged, all, or compare. Defaults to compare with base_ref, otherwise unstaged.")),
 			mcp.WithString("base_ref", mcp.Description("Git ref for base_ref...HEAD (default: main). Omit scope or set it to compare.")),
 			mcp.WithString("cursor", mcp.Description("Opaque pagination cursor from a previous `next_cursor` to fetch the next page.")),
@@ -472,12 +472,7 @@ func (s *Server) handlePrefetchContext(ctx context.Context, req mcp.CallToolRequ
 	}
 
 	// Gather recent symbols from parameter or session state.
-	var recentIDs []string
-	if recentStr != "" {
-		for id := range strings.SplitSeq(recentStr, ",") {
-			recentIDs = append(recentIDs, strings.TrimSpace(id))
-		}
-	}
+	recentIDs := splitSymbolIDField(recentStr)
 	if len(recentIDs) == 0 {
 		sess := s.sessionFor(ctx)
 		sess.mu.Lock()
@@ -1143,6 +1138,26 @@ func stringArg(args map[string]any, key string) string {
 	return ""
 }
 
+// floatArgValue returns args[key] as a float64; ok is false when the key is
+// missing, null or not a numeric type.
+func floatArgValue(args map[string]any, key string) (float64, bool) {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case float32:
+		return float64(x), true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	}
+	return 0, false
+}
+
 // handleAnalyzeCoverage parses a Go cover profile and stamps
 // meta.coverage_pct + meta.coverage on every executable symbol it
 // can map to a profile segment by line range. Requires a `profile`
@@ -1257,7 +1272,7 @@ func (s *Server) handleAnalyzeCoverage(ctx context.Context, req mcp.CallToolRequ
 func (s *Server) handleAnalyzeStaleCode(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
 	olderThanDays := 365.0
-	if v, ok := args["older_than"].(float64); ok && v > 0 {
+	if v, ok := floatArgValue(args, "older_than"); ok && v >= 0 {
 		olderThanDays = v
 	}
 	emailFilter := strings.TrimSpace(stringArg(args, "email"))
@@ -1583,12 +1598,17 @@ func tsFromMeta(raw any) int64 {
 func (s *Server) handleAnalyzeCoverageGaps(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
 	maxPct := 100.0
-	if v, ok := args["max_pct"].(float64); ok && v > 0 {
+	if v, ok := floatArgValue(args, "max_pct"); ok && v >= 0 {
 		maxPct = v
 	}
 	minPct := 0.0
-	if v, ok := args["min_pct"].(float64); ok && v >= 0 {
+	if v, ok := floatArgValue(args, "min_pct"); ok && v >= 0 {
 		minPct = v
+	}
+	if maxPct <= minPct {
+		return mcp.NewToolResultError(fmt.Sprintf(
+			"coverage_gaps: max_pct (%g) must be greater than min_pct (%g); max_pct is an exclusive upper bound",
+			maxPct, minPct)), nil
 	}
 	pathPrefix := strings.TrimSpace(stringArg(args, "path_prefix"))
 
@@ -1710,7 +1730,7 @@ func (s *Server) handleAnalyzeCoverageGaps(ctx context.Context, req mcp.CallTool
 func (s *Server) handleAnalyzeStaleFlags(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
 	olderThanDays := 365.0
-	if v, ok := args["older_than"].(float64); ok && v > 0 {
+	if v, ok := floatArgValue(args, "older_than"); ok && v >= 0 {
 		olderThanDays = v
 	}
 	providerFilter := strings.TrimSpace(stringArg(args, "provider"))
@@ -2849,6 +2869,10 @@ func (r scaffoldReader) ScaffoldNodeSource(node *graph.Node) (string, int, int, 
 	return strings.Join(lines[start-1:end], "\n"), start, end, nil
 }
 
+func (r scaffoldReader) ServedNodeSource(node *graph.Node, source string) string {
+	return r.s.redactNodeForRead(node, source)
+}
+
 func (s *Server) handleScaffold(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	exampleID, err := req.RequireString("id")
 	if err != nil {
@@ -2870,8 +2894,15 @@ func (s *Server) handleScaffold(ctx context.Context, req mcp.CallToolRequest) (*
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
+	shown := func(edits []analysis.ScaffoldEdit) []analysis.ScaffoldEdit {
+		edits = slices.Clone(edits)
+		for i := range edits {
+			edits[i].Code = s.redactForRead("", edits[i].FilePath, edits[i].Shown)
+		}
+		return edits
+	}
 	resp := map[string]any{
-		"edits":   result.Edits,
+		"edits":   shown(result.Edits),
 		"notes":   result.Notes,
 		"dry_run": dryRun,
 	}
@@ -2941,7 +2972,7 @@ func (s *Server) handleScaffold(ctx context.Context, req mcp.CallToolRequest) (*
 			}
 		}
 		finish()
-		resp["edits"], resp["notes"] = current.Edits, current.Notes
+		resp["edits"], resp["notes"] = shown(current.Edits), current.Notes
 		resp["applied"] = true
 	}
 
@@ -5965,9 +5996,9 @@ func (s *Server) handleRecordFeedback(ctx context.Context, req mcp.CallToolReque
 		return mcp.NewToolResultError("task is required"), nil
 	}
 
-	useful := splitCSV(req.GetString("useful", ""))
-	notNeeded := splitCSV(req.GetString("not_needed", ""))
-	missing := splitCSV(req.GetString("missing", ""))
+	useful := splitSymbolIDField(req.GetString("useful", ""))
+	notNeeded := splitSymbolIDField(req.GetString("not_needed", ""))
+	missing := splitSymbolIDField(req.GetString("missing", ""))
 
 	if len(useful) == 0 && len(notNeeded) == 0 && len(missing) == 0 {
 		return mcp.NewToolResultError("at least one of useful, not_needed, or missing must be provided"), nil

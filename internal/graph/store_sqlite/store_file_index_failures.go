@@ -2,10 +2,13 @@ package store_sqlite
 
 import (
 	"database/sql"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 )
 
+// file_path is a canonical graph path with a trailing '/' only for failed
+// directory walks. Path-specific queries must account for that key suffix.
 const fileIndexFailuresTableBody = ` (
     view_gen          INTEGER NOT NULL DEFAULT 0,
     repo_prefix       TEXT NOT NULL,
@@ -35,6 +38,9 @@ FROM file_index_failures WHERE view_gen = ? AND repo_prefix = ? ORDER BY file_pa
 		if err := rows.Scan(&failure.Path, &failure.Error, &failure.PermissionDenied, &failure.WorkspaceID, &failure.ProjectID); err != nil {
 			return nil, err
 		}
+		// Decode the directory marker before exposing the canonical key.
+		// Older rows have no marker, so they cannot prove a directory failure.
+		failure.Path, failure.IsDir = strings.CutSuffix(failure.Path, "/")
 		out = append(out, failure)
 	}
 	return out, rows.Err()
@@ -61,7 +67,14 @@ func (s *Store) ReplaceFileIndexFailures(repoPrefix string, failures []graph.Fil
 				stmt = append(stmt, ',')
 			}
 			stmt = append(stmt, "(?, ?, ?, ?, ?, ?, ?)"...)
-			args = append(args, s.viewGen, repoPrefix, failure.Path, failure.Error, failure.PermissionDenied, failure.WorkspaceID, failure.ProjectID)
+			// Canonical graph paths never end in a slash. Mark failed walks
+			// only on disk so existing ledgers need no migration and callers
+			// keep the same key for retries, overlays and recovery.
+			path := failure.Path
+			if failure.IsDir {
+				path += "/"
+			}
+			args = append(args, s.viewGen, repoPrefix, path, failure.Error, failure.PermissionDenied, failure.WorkspaceID, failure.ProjectID)
 		}
 		if _, err := tx.Exec(string(stmt), args...); err != nil {
 			return err

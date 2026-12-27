@@ -270,10 +270,19 @@ func UpsertMarkedBlock(w io.Writer, path, body, startMarker, endMarker string, o
 		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return FileAction{}, err
+	writePath := path
+	if linfo, lstatErr := os.Lstat(path); lstatErr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		resolved, evalErr := filepath.EvalSymlinks(path)
+		if evalErr != nil {
+			return FileAction{}, fmt.Errorf("resolve symlink %s: %w", path, evalErr)
+		}
+		writePath = resolved
 	}
-	if err := os.WriteFile(path, []byte(next), 0o644); err != nil {
+	perm := os.FileMode(0o644)
+	if info, statErr := os.Stat(writePath); statErr == nil {
+		perm = info.Mode().Perm()
+	}
+	if err := AtomicWriteFile(writePath, []byte(next), perm); err != nil {
 		return FileAction{}, err
 	}
 	if w != nil {

@@ -67,7 +67,7 @@ func TestConfig_ApplyDefaults(t *testing.T) {
 	if c.MaxSteps != 16 {
 		t.Errorf("max_steps=%d want 16", c.MaxSteps)
 	}
-	if c.Local.Ctx != 4096 || c.Local.GPULayers != 999 || c.Local.Template != "chatml" {
+	if c.Local.Ctx != 4096 || c.Local.GPULayers == nil || *c.Local.GPULayers != 999 || c.Local.Template != "chatml" {
 		t.Errorf("local defaults wrong: %+v", c.Local)
 	}
 	if c.Anthropic.Model != defaultAnthropicModel || c.Anthropic.APIKeyEnv != defaultAnthropicKeyEnv || c.Anthropic.BaseURL != defaultAnthropicBaseURL {
@@ -615,5 +615,13 @@ func TestConfig_MergeEnv_CustomProviderModelAndEffort(t *testing.T) {
 		if got := c.WithModel("routed").ActiveModel(); got != "routed" {
 			t.Errorf("%s: WithModel after env override = %q want routed", name, got)
 		}
+	}
+}
+
+func TestConfig_MergeEnv_CPULayers(t *testing.T) {
+	t.Setenv("GORTEX_LLM_GPU_LAYERS", "0")
+	c := Config{Local: LocalConfig{GPULayers: new(8)}}.MergeEnv()
+	if c.Local.GPULayers == nil || *c.Local.GPULayers != 0 {
+		t.Fatal("an explicit zero must disable GPU offloading")
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"bufio"
 	"bytes"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -45,7 +46,32 @@ func (r *Rule) matchPattern() *excludes.Matcher {
 	if r.matcher != nil {
 		return r.matcher
 	}
-	return excludes.New([]string{r.Pattern})
+	return compilePattern(r.Pattern)
+}
+
+// compilePattern builds the matcher for one CODEOWNERS pattern. A "/" in
+// the middle of a pattern anchors it to the repository root, as in
+// gitignore; the shared matcher anchors only on a leading "/".
+func compilePattern(pattern string) *excludes.Matcher {
+	if i := strings.Index(pattern, "/"); i > 0 && i < len(pattern)-1 && !strings.HasPrefix(pattern, "**/") {
+		pattern = "/" + pattern
+	}
+	return excludes.New([]string{pattern})
+}
+
+// matches reports whether the rule owns file, a repo-relative path with
+// forward slashes. A trailing "/*" owns the files directly inside a
+// directory, not those in its subdirectories, so a match that the parent
+// directory already has does not count.
+func (r *Rule) matches(file string) bool {
+	m := r.matchPattern()
+	if !m.MatchRel(file) {
+		return false
+	}
+	if strings.HasSuffix(r.Pattern, "/*") && !strings.HasSuffix(r.Pattern, "**/*") {
+		return !m.MatchRel(path.Dir(file))
+	}
+	return true
 }
 
 // Parse reads a CODEOWNERS file's bytes and returns the rule list in
@@ -82,7 +108,7 @@ func Parse(source []byte) []Rule {
 		rule := Rule{Pattern: fields[0]}
 		// Precompile the matcher in this single-goroutine parse so the
 		// concurrent MatchFile hot path only reads rule.matcher.
-		rule.matcher = excludes.New([]string{rule.Pattern})
+		rule.matcher = compilePattern(rule.Pattern)
 		if len(fields) > 1 {
 			rule.Owners = append(rule.Owners, fields[1:]...)
 		}
@@ -93,13 +119,13 @@ func Parse(source []byte) []Rule {
 
 // MatchFile applies the last-match-wins rule against path and
 // returns the matching owner list. Returns nil if no rule matched
-// or if the matching rule has no owners. path should be relative
+// or if the matching rule has no owners. file should be relative
 // to the repo root with forward-slash separators.
-func MatchFile(path string, rules []Rule) []string {
-	path = filepath.ToSlash(path)
+func MatchFile(file string, rules []Rule) []string {
+	file = filepath.ToSlash(file)
 	for i := len(rules) - 1; i >= 0; i-- {
 		r := &rules[i]
-		if r.matchPattern().MatchRel(path) {
+		if r.matches(file) {
 			if len(r.Owners) == 0 {
 				return nil
 			}

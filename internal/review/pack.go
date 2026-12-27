@@ -62,6 +62,7 @@ type ReviewPack struct {
 // budget of <= 0 means "no budget" (every tier kept). Truncated is set when any
 // entry was dropped.
 func BuildReviewPack(g graph.Reader, view *ChangeView, diff *analysis.DiffResult, impact *analysis.ImpactResult, tokenBudget int) *ReviewPack {
+	view = view.packView()
 	pack := &ReviewPack{Budget: tokenBudget}
 	lineCache := map[string][]string{}
 
