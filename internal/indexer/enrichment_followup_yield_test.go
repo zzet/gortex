@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -56,6 +57,25 @@ func newFollowupYieldFixture(t *testing.T) *followupYieldFixture {
 	return x
 }
 
+// blockFirstBuild makes the next build wait at its prepublish barrier until
+// release is called, and counts the builds that reach it. A test that fails
+// meanwhile releases it too: closing the coordinator waits for the build.
+func (x *followupYieldFixture) blockFirstBuild(t *testing.T) (entered <-chan struct{}, release func(), builds *atomic.Int32) {
+	t.Helper()
+	in, out := make(chan struct{}), make(chan struct{})
+	release = sync.OnceFunc(func() { close(out) })
+	t.Cleanup(release)
+	builds = &atomic.Int32{}
+	hook := func() {
+		if builds.Add(1) == 1 {
+			close(in)
+			<-out
+		}
+	}
+	x.onFollowupBuild.Store(&hook)
+	return in, release, builds
+}
+
 // requireSettled checks that nothing is owed and that the served view equals a
 // clean index of the working tree.
 func (x *followupYieldFixture) requireSettled(t *testing.T, label string, edits ...kindParityEdit) {
@@ -94,15 +114,7 @@ func followupYieldReceive[T any](t *testing.T, ch <-chan T, what string) T {
 func TestEnrichmentFollowupYieldsToItsCheckoutsQueuedCycle(t *testing.T) {
 	x := newFollowupYieldFixture(t)
 	c := x.c
-	entered, release := make(chan struct{}), make(chan struct{})
-	var builds atomic.Int32
-	hook := func() {
-		if builds.Add(1) == 1 {
-			close(entered)
-			<-release
-		}
-	}
-	x.onFollowupBuild.Store(&hook)
+	entered, release, _ := x.blockFirstBuild(t)
 	c.followup.manual.Store(false)
 	c.scheduleEnrichmentFollowup()
 	followupYieldReceive(t, entered, "the follow-up's build")
@@ -112,7 +124,7 @@ func TestEnrichmentFollowupYieldsToItsCheckoutsQueuedCycle(t *testing.T) {
 	go c.cycle(context.Background())
 	require.Eventually(t, func() bool { return c.gate.Stats().BackgroundQueued > 0 }, 30*time.Second, time.Millisecond,
 		"the save's cycle never queued for the lane")
-	close(release)
+	release()
 
 	out := followupYieldReceive(t, x.cycles, "the save's cycle")
 	require.NoError(t, out.Err)
@@ -151,6 +163,91 @@ func TestEnrichmentFollowupQueuedForTheLaneYieldsToItsCheckoutsCycle(t *testing.
 	out := followupYieldReceive(t, x.cycles, "the save's cycle")
 	require.NoError(t, out.Err)
 	require.True(t, out.DirtyBuilt)
+	require.Equal(t, followupLanded, c.runEnrichmentFollowup(t.Context()))
+	x.requireSettled(t, "after the save and its follow-up", x.first, second)
+}
+
+// An import gives the lane up while it prepares its payload, and keeps the
+// cycle lock. The follow-up that gave way must not take that lane: it could not
+// install its result either, and the import would wait for it to publish.
+func TestEnrichmentFollowupStaysOutOfADetachedImport(t *testing.T) {
+	x := newFollowupYieldFixture(t)
+	c := x.c
+	// Another checkout's import has the preparation slot, so this cycle's
+	// import waits for it with the lane given up.
+	otherImport, err := c.gate.acquireImportPreparation(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(otherImport)
+	cycleCtx, stopCycle := context.WithCancel(context.Background())
+	t.Cleanup(stopCycle)
+	var preparing atomic.Bool
+	prepared := make(chan error, 1)
+	c.cycleBarrier = func(ctx context.Context) {
+		lane, _ := ctx.Value(importBuildLaneKey{}).(*importBuildLane)
+		preparing.Store(true)
+		finish, err := lane.begin(ctx)
+		if err == nil {
+			finish()
+			_, err = lane.reenter(ctx, false)
+		}
+		prepared <- err
+	}
+	entered, release, builds := x.blockFirstBuild(t)
+	c.followup.manual.Store(false)
+	c.scheduleEnrichmentFollowup()
+	followupYieldReceive(t, entered, "the follow-up's build")
+
+	second := kindParityEdits()[1]
+	applyKindParityEdit(t, x.f.worktree, second)
+	go c.cycle(cycleCtx)
+	require.Eventually(t, func() bool { return c.gate.Stats().BackgroundQueued > 0 }, 30*time.Second, time.Millisecond)
+	release()
+	require.Eventually(t, preparing.Load, 30*time.Second, time.Millisecond, "the save's cycle never got the lane")
+	require.Never(t, func() bool { return builds.Load() > 1 }, 2*time.Second, 5*time.Millisecond,
+		"the follow-up built in the lane its checkout's import had given up")
+	otherImport()
+	require.NoError(t, followupYieldReceive(t, prepared, "the import's preparation"))
+	out := followupYieldReceive(t, x.cycles, "the save's cycle")
+	require.NoError(t, out.Err)
+	require.True(t, out.DirtyBuilt)
+	c.waitEnrichmentFollowups()
+	stats := c.EnrichmentFollowupStats()
+	require.Zero(t, stats.HeadMoved+stats.TreeMoved+stats.Failed, "a build was finished for nothing: %+v", stats)
+	require.Positive(t, stats.Landed, "nobody paid the debt after the save: %+v", stats)
+	x.requireSettled(t, "after the import and the follow-up", x.first, second)
+}
+
+// A follow-up that gives way while it still reads what is owed reads nothing
+// or half of it. That is not a debt that is paid, or a failure: it comes back.
+func TestEnrichmentFollowupThatYieldsWhileReadingItsDebtComesBack(t *testing.T) {
+	x := newFollowupYieldFixture(t)
+	c := x.c
+	cycleCtx, stopCycle := context.WithCancel(context.Background())
+	t.Cleanup(stopCycle)
+	var queued atomic.Bool
+	c.followup.admitted = func() {
+		go c.cycle(cycleCtx)
+		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			if c.gate.Stats().BackgroundQueued > 0 {
+				queued.Store(true)
+				return
+			}
+		}
+	}
+	second := kindParityEdits()[1]
+	applyKindParityEdit(t, x.f.worktree, second)
+	outcome := c.runEnrichmentFollowup(t.Context())
+	require.True(t, queued.Load(), "the save's cycle never queued for the lane")
+	require.Equal(t, followupCanceled, outcome)
+	stats := c.EnrichmentFollowupStats()
+	require.Zero(t, stats.NotNeeded+stats.Failed, "the interrupted read was counted as an answer: %+v", stats)
+	c.followup.mu.Lock()
+	again := c.followup.again
+	c.followup.mu.Unlock()
+	require.True(t, again, "a follow-up that gave way does not come back for its debt")
+	out := followupYieldReceive(t, x.cycles, "the save's cycle")
+	require.NoError(t, out.Err)
+	c.followup.admitted = nil
 	require.Equal(t, followupLanded, c.runEnrichmentFollowup(t.Context()))
 	x.requireSettled(t, "after the save and its follow-up", x.first, second)
 }

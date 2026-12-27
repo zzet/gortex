@@ -1797,7 +1797,7 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 		return
 	}
 	defer c.cycleMu.Unlock()
-	c.yieldFollowupToCycle()
+	defer c.holdFollowups()()
 	// A hint changes only read-only preparation admission; live reentry still
 	// confirms route, source and immutable ancestry before any payload mutation.
 	earlyImport := priority == ViewBuildBackground && c.importPreparationHint(ctx)
