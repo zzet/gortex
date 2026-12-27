@@ -100,6 +100,9 @@ var extractorVersions = map[string]int{
 	// so stores re-extract their .env files once (.env.* files were not
 	// admitted before and index fresh).
 	"dotenv": 5,
+	// 2: a comparison such as `g[x] == 2` is no function definition (was:
+	// unversioned, the implicit baseline 1).
+	"mathematica": 2,
 }
 
 // extractorRestateVersions marks the bumps whose restage must re-derive every
@@ -179,6 +182,9 @@ var extractorSaltExtLang = map[string]string{
 	".kt":     "kotlin",
 	".kts":    "kotlin",
 	".scala":  "scala",
+	".wl":     "mathematica",
+	".wls":    "mathematica",
+	".nb":     "mathematica",
 	".sol":    "solidity",
 	".clj":    "clojure",
 	".cljs":   "clojure",
