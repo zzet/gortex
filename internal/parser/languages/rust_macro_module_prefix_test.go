@@ -21,8 +21,9 @@ feature! {
     #[path = "elsewhere.rs"]
     mod moved;
     #[cfg(feature = "x")]
-    #[path = "elsewhere2.rs"]
+    #[path = r#"other dir/elsewhere2.rs"#]
     pub mod moved2;
+    #[path = "one.rs"] #[path = "two.rs"] mod ambiguous;
     #[allow(dead_code)]
     /* block note */
     pub(crate) mod inner;
@@ -59,6 +60,9 @@ feature! {
 
 	moved2, ok := byName["moved2"]
 	require.True(t, ok, "stacked-attribute module exists")
+	require.Equal(t, "elsewhere.rs", moved.Meta["rust_module_path"])
+	require.Equal(t, "other dir/elsewhere2.rs", moved2.Meta["rust_module_path"])
+	require.Equal(t, true, byName["ambiguous"].Meta["rust_mount_blocked"])
 	require.Equal(t, VisibilityPublic, moved2.Meta["visibility"])
 	require.Equal(t, true, moved2.Meta["declaration_only"])
 	require.NotEqual(t, true, moved2.Meta["rust_default_module_file"], "a stacked #[path] moves the module file")

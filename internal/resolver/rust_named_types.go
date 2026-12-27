@@ -89,18 +89,14 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 		if nodeCrate != crate || rustNamedTypeInBinary(nodeCrate, n.FilePath) {
 			continue
 		}
-		// The exact qualifier joins the file-derived module and any
-		// inline-module scope: foo.rs's `mod other` is foo::other, never
-		// plain other:: or foo:: on its own.
-		scopeMod, _ := n.Meta["scope_mod"].(string)
-		parts := []string{}
+		// nodeModule already joins the file-derived module and the inline
+		// scope (rustFactoryModule): foo.rs's `mod other` is foo::other,
+		// never plain other:: or foo:: on its own.
 		if nodeModule != "" {
-			parts = append(parts, nodeModule)
-		}
-		if scopeMod != "" {
-			parts = append(parts, scopeMod)
-		}
-		if raw != strings.Join(append(parts, name), "::") {
+			if raw != nodeModule+"::"+name {
+				continue
+			}
+		} else if raw != name {
 			continue
 		}
 		if owner != nil && owner.ID != n.ID {

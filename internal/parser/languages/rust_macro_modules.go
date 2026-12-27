@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -14,6 +15,8 @@ type rustMacroModule struct {
 	declOnly   bool
 	visibility string
 	atRoot     bool
+	path       string
+	blocked    bool
 }
 
 // emitRustMacroModules mints module nodes for `mod` items spliced in by a
@@ -53,7 +56,12 @@ func emitRustMacroModules(root *sitter.Node, filePath, fileID string, src []byte
 			}
 			if mod.declOnly {
 				meta["declaration_only"] = true
-				if mod.atRoot {
+				switch {
+				case mod.blocked:
+					meta["rust_mount_blocked"] = true
+				case mod.path != "":
+					meta["rust_module_path"] = mod.path
+				case mod.atRoot:
 					meta["rust_default_module_file"] = true
 				}
 			}
@@ -158,9 +166,7 @@ func scanRustMacroModuleTree(tt *sitter.Node, src []byte, atRoot bool, out *[]ru
 			case isRustCommentToken(prev):
 				j--
 			case prev.Type() == "token_tree" && strings.HasPrefix(text, "#["):
-				if isRustPathAttribute(text) {
-					mod.atRoot = false
-				}
+				mod.attribute(text[1:])
 				j--
 			case prev.Type() == "token_tree" && strings.HasPrefix(text, "["):
 				// An attribute body: in a token tree the `#` (and the
@@ -181,9 +187,7 @@ func scanRustMacroModuleTree(tt *sitter.Node, src []byte, atRoot bool, out *[]ru
 					j = -1
 					break
 				}
-				if isRustPathAttributeBody(text) {
-					mod.atRoot = false
-				}
+				mod.attribute(text)
 				j = k - 1
 			case prev.Type() == "token_tree" && strings.HasPrefix(text, "("):
 				// pub(crate)/pub(super)/pub(in …) visibility grouping.
@@ -237,20 +241,34 @@ func isRustCommentToken(n *sitter.Node) bool {
 	return false
 }
 
-// isRustPathAttribute reports whether an attribute token tree is
-// #[path = "..."], the only attribute that moves a declaration-only
-// module's file away from the default location.
-func isRustPathAttribute(text string) bool {
-	compact := strings.Join(strings.Fields(text), "")
-	return strings.HasPrefix(compact, "#[path=")
-}
-
-// isRustPathAttributeBody reports whether a bracket attribute body
-// ([path = "..."], the `#` standing outside it in a token tree) is the
-// path attribute.
-func isRustPathAttributeBody(text string) bool {
-	compact := strings.Join(strings.Fields(text), "")
-	return strings.HasPrefix(strings.TrimPrefix(compact, "["), "path=")
+// A macro token tree retains the literal spelling of #[path]. Keep it
+// for module resolution; in particular, spaces inside the path matter.
+func (m *rustMacroModule) attribute(text string) {
+	body := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(text, "["), "]"))
+	if strings.HasPrefix(body, "cfg_attr") {
+		m.blocked = true
+		return
+	}
+	name, value, ok := strings.Cut(body, "=")
+	if !ok || strings.TrimSpace(name) != "path" {
+		return
+	}
+	if m.path != "" {
+		m.blocked = true
+		return
+	}
+	value = strings.TrimSpace(value)
+	if strings.HasPrefix(value, "r") {
+		first, last := strings.IndexByte(value, '"'), strings.LastIndexByte(value, '"')
+		if first >= 1 && last > first && value[1:first] == value[last+1:] {
+			m.path = value[first+1 : last]
+		}
+	} else if strings.HasPrefix(value, "\"") {
+		m.path, _ = strconv.Unquote(value)
+	}
+	if m.path == "" {
+		m.blocked = true
+	}
 }
 
 func isRustModuleName(name string) bool {

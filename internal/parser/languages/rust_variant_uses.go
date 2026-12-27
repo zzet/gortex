@@ -102,9 +102,14 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 		}
 		// The values pass already emitted this variant spelling (with its
 		// parent type) on this line; a second claim would duplicate it.
+		// Proof is the lexically expanded path, not a bare name on the line.
 		siblings := byOwnerLine[owner+"\x00"+strconv.Itoa(line)]
-		if field == "" && prefix == "rust_variant::" && rustValuesVariantLink(siblings, variant) {
-			return
+		resolvedPath, claimed := "", false
+		if field == "" && prefix == "rust_variant::" {
+			resolvedPath, claimed = vals.variantPath(n, path)
+			if claimed && resolvedPath != "" && rustValuesVariantLink(siblings, resolvedPath, path) {
+				return
+			}
 		}
 		target := "unresolved::" + prefix + path
 		if field != "" {
@@ -126,8 +131,7 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 		// Carry the lexically expanded path so value/Cargo lookup can bind
 		// this same row when exact-scope resolution cannot, and retain the
 		// parent enum as the single candidate for this spelling unless an
-		// earlier pass already emitted one on this line.
-		resolvedPath, claimed := vals.variantPath(n, path)
+		// earlier pass already emitted one for this exact parent path.
 		if !claimed || resolvedPath == "" {
 			return
 		}
@@ -139,11 +143,11 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 		if !parentOK {
 			parentPath = typePath
 		}
-		head, _, _ := strings.Cut(typePath, "::")
-		if rustExistingParentLink(siblings, head, rustLastPathSegment(typePath)) {
+		writtenTypePath, _, _ := splitRustLastPath(path)
+		if rustExistingParentLink(siblings, parentPath, writtenTypePath) {
 			return
 		}
-		enumTarget := "unresolved::rust_variant_enum::" + parentPath
+		enumTarget := "unresolved::rust_variant_enum::" + writtenTypePath
 		enumKey := owner + "\x00" + enumTarget + "\x00" + strconv.Itoa(line)
 		if seen[enumKey] == nil {
 			enumEdge := &graph.Edge{
@@ -294,8 +298,8 @@ func emitRustVariantUses(root *sitter.Node, fileID, filePath string, module rust
 }
 
 // rustValuesVariantLink reports whether an earlier pass already emitted
-// this variant spelling as a values reference on the same line.
-func rustValuesVariantLink(siblings []*graph.Edge, variant string) bool {
+// this exact variant spelling (by lexically expanded path) on this line.
+func rustValuesVariantLink(siblings []*graph.Edge, resolvedPath, writtenPath string) bool {
 	for _, e := range siblings {
 		if e == nil || e.Kind != graph.EdgeReferences {
 			continue
@@ -303,8 +307,7 @@ func rustValuesVariantLink(siblings []*graph.Edge, variant string) bool {
 		if _, ok := e.Meta["rust_value_path"]; !ok {
 			continue
 		}
-		name := graph.UnresolvedName(e.To)
-		if name == variant || strings.HasSuffix(name, "::"+variant) {
+		if rustEdgePath(e) == resolvedPath || rustEdgePath(e) == writtenPath {
 			return true
 		}
 	}
@@ -312,9 +315,10 @@ func rustValuesVariantLink(siblings []*graph.Edge, variant string) bool {
 }
 
 // rustExistingParentLink reports whether an earlier pass already emitted
-// a parent-type reference for this spelling on the same line (the values
-// pass's precise parent edge or the classic static-access edge).
-func rustExistingParentLink(siblings []*graph.Edge, head, typeName string) bool {
+// a parent-type reference for this exact parent path on this line (the
+// values pass's precise parent edge, identified by its meta path, or a
+// static-access edge whose spelling is exactly that path).
+func rustExistingParentLink(siblings []*graph.Edge, parentPath, writtenTypePath string) bool {
 	for _, e := range siblings {
 		if e == nil || e.Kind != graph.EdgeReferences {
 			continue
@@ -322,12 +326,20 @@ func rustExistingParentLink(siblings []*graph.Edge, head, typeName string) bool 
 		if e.Meta["rust_type_reference"] != true && e.Meta["ref_context"] != "static_access" {
 			continue
 		}
-		name := graph.UnresolvedName(e.To)
-		if name == head || name == typeName {
+		if rustEdgePath(e) == parentPath || rustEdgePath(e) == writtenTypePath {
 			return true
 		}
 	}
 	return false
+}
+
+// rustEdgePath is an edge's proven path: its meta expansion when present,
+// otherwise the unresolved spelling itself.
+func rustEdgePath(e *graph.Edge) string {
+	if p, _ := e.Meta["rust_value_path"].(string); p != "" {
+		return p
+	}
+	return graph.UnresolvedName(e.To)
 }
 
 // rustVariantBlockShadowed reports whether an enclosing block binds name
