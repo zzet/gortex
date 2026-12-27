@@ -469,3 +469,18 @@ func TestClojureExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		t.Fatalf("an index without a Clojure version must restage Clojure only: got %v", got)
 	}
 }
+
+func TestJupyterExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"nb/analysis.ipynb", "export.dbc"} {
+		if got := ExtractorLangForFile(path); got != "jupyter" {
+			t.Fatalf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|jupyter@2") {
+			t.Fatalf("salt of %s: got %q", path, got)
+		}
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "jupyter"))
+	if !reflect.DeepEqual(got, []string{"jupyter"}) {
+		t.Fatalf("an index without a Jupyter version must restage Jupyter only: got %v", got)
+	}
+}
