@@ -160,3 +160,66 @@ main
 		"main calls report @12",
 	}, edges)
 }
+
+func TestStataExtractor_EndOfAProgram(t *testing.T) {
+	defs, edges := stataOutline(t, `program define main
+    syntax varlist, ///
+        end(string)
+    /* the block below would
+    end the program */
+    /*
+    end
+    */
+    report
+    end_of_file
+end // main
+report
+program report
+end;
+program with_mata
+    mata:
+    x = 1
+    end
+report
+program open
+`)
+	assert.Equal(t, []string{
+		"function main 1-11", "function report 13-14",
+		// Stata itself ends a program at the first line with "end".
+		"function with_mata 15-18", "function open 20-20",
+	}, defs)
+	assert.Equal(t, []string{"main calls report @9"}, edges)
+}
+
+func TestStataExtractor_CallsAfterAConditionOrAPrefix(t *testing.T) {
+	_, edges := stataOutline(t, `program define main
+    if _rc == 0 report
+    if ("`+"`x'"+`" != "") report, all
+    if "`+"`a b'"+`" == "report the" report
+    else if !missing(year, 2) report "x"
+    if inlist(x, 1) cap noi display 1
+    if x == report display 1
+    if x > 1 {
+    svy: report
+    svy, subpop(x): report
+    qui xi: report y
+    simulate b=r(b), reps(100): report
+    mi estimate, dots: report
+    version 14: report
+    gettoken report rest: 0
+}
+end
+program report
+end
+mata:
+do {
+    x++
+} while (x < 3)
+end
+`)
+	want := []string{}
+	for _, line := range []int{2, 3, 4, 5, 9, 10, 11, 12, 13, 14} {
+		want = append(want, fmt.Sprintf("main calls report @%d", line))
+	}
+	assert.Equal(t, want, edges)
+}

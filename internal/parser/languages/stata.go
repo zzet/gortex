@@ -26,7 +26,11 @@ import (
 const (
 	stataPrefix  = `(?m)^[ \t]*(?:(?:cap(?:t|tu|tur|ture)?|qui(?:e|et|etl|etly)?|n(?:o|oi|ois|oisi|oisil|oisily)?)\b[ \t]*:?[ \t]*)*`
 	stataProgram = `pr(?:o|og|ogr|ogra|ogram)?[ \t]+`
-	stataFile    = "(?:`?" + `"([^"\n]+)"|([^"\s,]+))`
+	stataFile    = "(?:`?" + `"([^"\n]+)"|([^"\s,{][^"\s,]*))`
+	// A condition ends where a value is followed by a word instead of an operator.
+	stataIf = `(?:if\b(?:"[^"\n]*"|[^"\n])*?(?:"[^"\n]*"|[\w)'\]])[ \t]+)?`
+	// Commands that run the one after their colon, as in `simulate b=r(b): NAME`.
+	stataPrefixCommand = `(?:(?:by|bys|byso|bysor|bysort|svy|xi|simulate|bootstrap|bs|jackknife|permute|statsby|rolling|mi[ \t]+est\w*|version|frame)\b[^:"\n]*:[ \t]*)*`
 )
 
 var (
@@ -36,7 +40,8 @@ var (
 	stataGlobalRe   = regexp.MustCompile(`(?m)^\s*global\s+(\w+)`)
 	stataUseRe      = regexp.MustCompile(stataPrefix + `use[ \t]+(?:[^"\n]*?\busing[ \t]+)?` + stataFile)
 	stataDoRe       = regexp.MustCompile(stataPrefix + `(?:do|run|include)[ \t]+` + stataFile)
-	stataCommandRe  = regexp.MustCompile(stataPrefix + `(?:else[ \t]+)?(?:by\w*[ \t][^:"\n]*:[ \t]*)?(\w+)`)
+	stataCommandRe  = regexp.MustCompile(stataPrefix + `(?:else[ \t]+)?` + stataIf + stataPrefixCommand + `(\w+)`)
+	stataEndRe      = regexp.MustCompile(`(?m)^[ \t]*end(?:[ \t\r;]|$)`)
 )
 
 // stataWithoutComments returns src with a space for each byte of a comment, so
@@ -133,7 +138,12 @@ func (e *StataExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 			continue
 		}
 		line := lineForOffset(starts, m[4])
-		end := findKeywordBlockEnd(lines, line, "end")
+		end := line
+		// Stata reads the lines of a program up to the first `end`, also if that is
+		// the one of a `mata` or `python` block.
+		if at := stataEndRe.FindIndex(code[m[5]:]); at != nil {
+			end = lineForOffset(starts, m[5]+at[1]-1)
+		}
 		add(name, graph.KindFunction, line, end)
 		programs[name] = true
 	}
