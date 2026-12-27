@@ -27,11 +27,13 @@ pub fn procedure() {}
 pub fn control() {}
 pub fn prepare() {}
 `,
-				"policy/tests/other.rs": `fn prepare() {}`,
+				"policy/tests/other.rs": `pub fn prepare() {}`,
 				file: `
 use std::sync::Arc;
 mod common;
+mod other;
 use common::*;
+use other::*;
 struct Registry;
 impl Registry {
     fn publish(&self) { Arc::new(1); }

@@ -137,6 +137,8 @@ func TestMergeJSON_FailedBackupKeepsMalformedFile(t *testing.T) {
 	var logs bytes.Buffer
 	if _, err := MergeJSON(&logs, path, add, ApplyOpts{}); err == nil {
 		t.Error("a failed backup must be returned as an error")
+	} else if !strings.Contains(err.Error(), "original left unchanged") {
+		t.Errorf("the error must say that nothing was lost: %v", err)
 	}
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
 		t.Errorf("the malformed file must be left alone, got %q (err=%v)", got, err)
@@ -291,6 +293,47 @@ func TestMergeJSON_JSONCMergesInsteadOfClobbering(t *testing.T) {
 	}
 	if out["added"] != true {
 		t.Fatalf("merge didn't apply the mutation: %v", out)
+	}
+}
+
+// TestMergeJSONC_BackupOnlyForComments: the original is kept when comments
+// are lost, not when it only has trailing commas or a "//" in a string, and
+// an older backup stays.
+func TestMergeJSONC_BackupOnlyForComments(t *testing.T) {
+	for name, tc := range map[string]struct {
+		content string
+		backups int
+	}{
+		"plain":           {`{"url": "https://example.com/* a */"}`, 0},
+		"trailing commas": {`{"url": "https://example.com", "list": [1, 2,],}`, 0},
+		"line comment":    {"{\"url\": \"https://example.com\"} // mine\n", 1},
+		"block comment":   {`{/* mine */ "url": "https://example.com",}`, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "settings.json")
+			for file, content := range map[string]string{path: tc.content, path + ".bak": "older"} {
+				if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := MergeJSONC(io.Discard, path, func(root map[string]any, _ bool) (bool, error) {
+				return UpsertMCPServer(root, "gortex", DefaultGortexMCPEntry(), ApplyOpts{}), nil
+			}, ApplyOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			backups, _ := filepath.Glob(path + ".bak-*")
+			if len(backups) != tc.backups {
+				t.Errorf("got backups %v, want %d", backups, tc.backups)
+			}
+			for _, backup := range backups {
+				if got, err := os.ReadFile(backup); err != nil || string(got) != tc.content {
+					t.Errorf("backup = %s (err=%v), want the original", got, err)
+				}
+			}
+			if got, err := os.ReadFile(path + ".bak"); err != nil || string(got) != "older" {
+				t.Errorf("the older backup was changed: %s (err=%v)", got, err)
+			}
+		})
 	}
 }
 

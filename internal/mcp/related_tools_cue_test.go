@@ -45,6 +45,26 @@ func TestAttachRelatedToolsCue_DispatchHeavy(t *testing.T) {
 	require.Empty(t, sg2.RelatedTools, "the cue is emitted at most once per session")
 }
 
+// A read that is overtaken by a save assembles its answer again. The attempt
+// it throws away must not use up the session's one cue.
+func TestAttachRelatedToolsCue_DiscardedAttemptKeepsCue(t *testing.T) {
+	s := &Server{graph: dispatchGraph(t), session: &sessionState{}}
+	attempt := func(accept bool) string {
+		state := &freshSymbolAttempt{}
+		sg := &query.SubGraph{}
+		s.attachRelatedToolsCue(context.WithValue(context.Background(), freshSymbolAttemptKey{}, state), sg, "pkg.go::I")
+		if accept {
+			for _, commit := range state.accepted {
+				commit()
+			}
+		}
+		return sg.RelatedTools
+	}
+	require.Contains(t, attempt(false), "find_implementations")
+	require.Contains(t, attempt(true), "find_implementations", "the discarded attempt spent the cue")
+	require.Empty(t, attempt(true), "the cue is emitted at most once per session")
+}
+
 func TestAttachRelatedToolsCue_NotDispatchHeavy(t *testing.T) {
 	s := &Server{graph: dispatchGraph(t), session: &sessionState{}}
 	// A plain symbol with no implementors gets no cue.
