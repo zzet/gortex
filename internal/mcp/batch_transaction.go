@@ -116,6 +116,8 @@ type batchTransactionReceipt struct {
 	// ParseGate lists the files allow_parse_errors let through with new
 	// parse errors, as edit_file reports its override.
 	ParseGate []batchParseGateFile `json:"parse_gate,omitempty"`
+	// Read-only verdict; not part of the durable journal or the replay decision.
+	admissionRefused bool
 }
 
 type batchTransactionState struct {
@@ -130,6 +132,8 @@ type batchTransactionState struct {
 	recoveryMu    sync.Mutex
 	mu            sync.RWMutex
 	receipt       batchTransactionReceipt
+	// Lazily observed by change.detect when the ACK precedes admission.
+	admission chan struct{}
 	// A scalar reference only: the bounded mutation ledger owns timing data.
 	// This is neither durable journal metadata nor a pointer to an RPC history.
 	acknowledgementReceipt string
@@ -175,6 +179,10 @@ func (state *batchTransactionState) publish(receipt batchTransactionReceipt, ter
 	stored := cloneBatchReceipt(receipt)
 	state.mu.Lock()
 	state.receipt = stored
+	if state.admission != nil {
+		close(state.admission)
+		state.admission = nil
+	}
 	state.mu.Unlock()
 	if terminal {
 		state.doneOnce.Do(func() { close(state.done) })
@@ -1456,9 +1464,16 @@ func (s *Server) joinBatchTransaction(ctx context.Context, state *batchTransacti
 }
 
 func (s *Server) batchTransactionStatus(ctx context.Context, transactionID string) (batchTransactionReceipt, error) {
+	receipt, _, err := s.batchTransactionEvidence(ctx, transactionID)
+	return receipt, err
+}
+
+// A read-only observation. Capture ownership with the receipt, before checkout
+// validation can outlast the owner and make a pending ACK look untracked.
+func (s *Server) batchTransactionEvidence(ctx context.Context, transactionID string) (batchTransactionReceipt, *batchTransactionState, error) {
 	id := strings.TrimSpace(transactionID)
 	if id == "" {
-		return batchTransactionReceipt{}, fmt.Errorf("transaction_id is required for status")
+		return batchTransactionReceipt{}, nil, fmt.Errorf("transaction_id is required for status")
 	}
 	var receipt batchTransactionReceipt
 	var physical *physicalBatchJournal
@@ -1466,29 +1481,38 @@ func (s *Server) batchTransactionStatus(ctx context.Context, transactionID strin
 	if !live {
 		persisted, journal, found, err := readBatchJournal(id)
 		if err != nil {
-			return batchTransactionReceipt{}, err
+			return batchTransactionReceipt{}, nil, err
 		}
 		// An admission may have raced the journal read.
 		value, live = s.batchTransactions.Load(id)
 		if !live {
 			if !found {
-				return batchTransactionReceipt{}, fmt.Errorf("transaction %q not found: no admission recorded; an outstanding request may still reach admission", id)
+				return batchTransactionReceipt{}, nil, fmt.Errorf("transaction %q not found: no admission recorded; an outstanding request may still reach admission", id)
 			}
 			receipt, physical = persisted, journal
 		}
 	}
-	owned := false
+	var state *batchTransactionState
+	var owned bool
 	if live {
-		state := value.(*batchTransactionState)
-		receipt, physical = state.snapshot(), state.physical
-		owned = state.ownsPublication()
+		state = value.(*batchTransactionState)
+		state.mu.RLock()
+		receipt, physical, owned = cloneBatchReceipt(state.receipt), state.physical, state.ownsPublication()
+		state.mu.RUnlock()
 	} else if receipt.Status == "prepared" {
 		receipt.DiskStatus = "unknown"
 	}
 	if err := s.validateBatchCheckout(ctx, receipt, physical); err != nil {
-		return batchTransactionReceipt{}, err
+		return batchTransactionReceipt{}, nil, err
 	}
-	return batchPublicationSnapshot(receipt, owned, s.mutationReceiptState), nil
+	if physical != nil && live && receipt.Status == "committed" && receipt.GraphStatus == "pending" &&
+		receipt.Error != "" && len(receipt.Files) != 0 && receipt.Files[0].ReindexReceipt == "" {
+		// A refused checkout admission has no completion signal. Only change
+		// this read's verdict; identical replay can still recover the journal.
+		receipt.GraphStatus = "failed"
+		receipt.admissionRefused = true
+	}
+	return batchPublicationSnapshot(receipt, owned, s.mutationReceiptState), state, nil
 }
 
 // Observation never acquires recovery authority or admits publication work.

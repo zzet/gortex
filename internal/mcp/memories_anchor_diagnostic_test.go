@@ -22,7 +22,7 @@ import (
 // it a whole workspace's memories can stop surfacing with no error anywhere.
 
 func TestSurfaceAnchorDiagnostic_IDConventionMismatch(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 
 	// Memories anchored under the OLD (unprefixed) id convention.
 	_, err := mm.Save(persistence.MemoryEntry{
@@ -53,7 +53,7 @@ func TestSurfaceAnchorDiagnostic_IDConventionMismatch(t *testing.T) {
 }
 
 func TestSurfaceAnchorDiagnostic_OrdinaryDriftIsNotAlarming(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 
 	// Three live anchors, one deleted symbol: ordinary drift.
 	for _, sym := range []string{"r/a.go::A", "r/b.go::B", "r/c.go::C", "r/gone.go::Gone"} {
@@ -78,7 +78,7 @@ func TestSurfaceAnchorDiagnostic_OrdinaryDriftIsNotAlarming(t *testing.T) {
 }
 
 func TestSurfaceAnchorDiagnostic_QuietWhenMemoriesMatch(t *testing.T) {
-	mm := newMemoryManager("", "")
+	mm := newMemoryManager("", "", nil)
 	_, err := mm.Save(persistence.MemoryEntry{
 		Body:      "Bar must hold the lock",
 		SymbolIDs: []string{"gortex/internal/foo.go::Bar"},

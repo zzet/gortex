@@ -328,6 +328,10 @@ func tsWrapperConsumerDetect(body string, fileNodes []*graph.Node) schemaHints {
 	return h
 }
 
+// tsNullableSuffixRe matches the `| null` / `| undefined` members at the end of
+// a union, in any order.
+var tsNullableSuffixRe = regexp.MustCompile(`(?:\s*\|\s*(?:null|undefined))+\s*$`)
+
 // cleanTSTypeExpr trims whitespace, drops nullable-union suffixes
 // (`| null` / `| undefined`), and strips pointer/optional markers.
 // Keeps generic-parameter and union structure intact so
@@ -335,21 +339,7 @@ func tsWrapperConsumerDetect(body string, fileNodes []*graph.Node) schemaHints {
 func cleanTSTypeExpr(t string) string {
 	t = strings.TrimSpace(t)
 	t = strings.TrimSuffix(t, "?")
-	// Trim trailing `| null` / `| undefined`.
-	lower := strings.ReplaceAll(t, " ", "")
-	for _, suffix := range []string{"|null", "|undefined"} {
-		if strings.HasSuffix(lower, suffix) {
-			cut := len(t) - len(suffix)
-			// Preserve original whitespace form by cutting at the
-			// rightmost `|` instead of trusting the squashed length.
-			if idx := strings.LastIndex(t, "|"); idx >= 0 {
-				t = strings.TrimSpace(t[:idx])
-			} else {
-				t = strings.TrimSpace(t[:cut])
-			}
-		}
-	}
-	return strings.TrimSpace(t)
+	return strings.TrimSpace(tsNullableSuffixRe.ReplaceAllString(t, ""))
 }
 
 // -----------------------------------------------------------------------------

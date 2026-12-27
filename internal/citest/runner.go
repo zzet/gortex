@@ -30,8 +30,8 @@ var coverFlags = []string{"-cover", "-covermode=atomic"}
 var darwinRaceTests = regexp.MustCompile(`Watch|Storm|Realtime|Poller`)
 
 const (
-	testBudget               = 45 * time.Minute
-	darwinExtendedTestBudget = 55 * time.Minute
+	testBudget         = 45 * time.Minute
+	extendedTestBudget = 55 * time.Minute
 )
 
 var ErrTestsFailed = errors.New("CI tests failed")
@@ -754,14 +754,27 @@ func (j *job) runRestGroup(packages []string, slot int, tag string) error {
 	j.printf("%s: done in %.0fs\n", tag, time.Since(started).Seconds())
 	return nil
 }
+
+// partitionBudget gives the indexer shards on every platform, and the race and
+// MCP jobs on macOS, more time than the other jobs. A slow runner needs more
+// than testBudget for them.
 func partitionBudget(opts RunOptions, parts []Partition, goos string) time.Duration {
 	if opts.Budget != 0 {
 		return opts.Budget
 	}
-	if opts.SelectionFile != "" && opts.Target == "macos-latest" && goos == "darwin" && !opts.Race && !opts.Windows &&
-		len(parts) == 1 &&
-		(opts.Partition == "mcp" || parts[0].Group == darwinRacePartition || parts[0].Group == "indexer" && parts[0].Count > 1) {
-		return darwinExtendedTestBudget
+	if opts.SelectionFile == "" || len(parts) != 1 {
+		return testBudget
+	}
+	extended := parts[0].Group == "indexer" && parts[0].Count > 1
+	switch {
+	case goos == "darwin" && opts.Target == "macos-latest" && !opts.Race && !opts.Windows:
+		extended = extended || opts.Partition == "mcp" || parts[0].Group == darwinRacePartition
+	case goos == "linux" && opts.Target == "ubuntu-24.04", goos == "windows" && opts.Target == "windows-latest":
+	default:
+		extended = false
+	}
+	if extended {
+		return extendedTestBudget
 	}
 	return testBudget
 }

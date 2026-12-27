@@ -5,8 +5,10 @@ package indexer
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -15,22 +17,116 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/search"
 )
 
-func TestGoCapturedSelectorCannotSupplyBareCall(t *testing.T) {
+func TestGoCapturedSelectorSuppliesOnlyItsPackage(t *testing.T) {
 	const file = "p/use_test.go"
 	caller := &graph.Node{ID: file + "::use", Name: "use", FilePath: file, Kind: graph.KindFunction}
 	target := &graph.Node{ID: "p/lib.go::F", Name: "F", FilePath: "p/lib.go", Kind: graph.KindFunction}
-	for _, key := range []string{"go_selector", "go_import"} {
+	for _, tc := range []struct {
+		meta  map[string]any
+		call  string
+		taken bool
+	}{
+		{map[string]any{"go_selector": "lib::F"}, "F", false},
+		{map[string]any{"go_import": "lib::F"}, "F", false},
+		{map[string]any{"go_selector": "lib::F"}, "extern::other::F", false},
+		{map[string]any{"go_import": "lib::F"}, "extern::other::F", false},
+		{map[string]any{"go_selector": "lib::F"}, "extern::lib::F", true},
+		{map[string]any{"go_import": "lib::F"}, "extern::lib::F", true},
+		{nil, "extern::lib::F", true},
+	} {
 		g := graph.New()
-		e := &graph.Edge{From: caller.ID, To: target.ID, Kind: graph.EdgeCalls, FilePath: file, Line: 3, Origin: graph.OriginASTResolved, Meta: map[string]any{key: "lib::F"}}
+		e := &graph.Edge{From: caller.ID, To: target.ID, Kind: graph.EdgeCalls, FilePath: file, Line: 3, Origin: graph.OriginASTResolved, Meta: tc.meta}
 		g.AddBatch([]*graph.Node{caller, target}, []*graph.Edge{e})
 		reuse, _, _ := captureIncrementalState(g, file)
-		pending := &graph.Edge{From: caller.ID, To: "unresolved::F", Kind: graph.EdgeCalls, FilePath: file, Line: 3}
+		pending := &graph.Edge{From: caller.ID, To: graph.UnresolvedMarker + tc.call, Kind: graph.EdgeCalls, FilePath: file, Line: 3}
 		require.NotEmpty(t, reuse)
-		require.Nil(t, lookupReuseVal(reuse, pending), key)
+		require.Equal(t, tc.taken, lookupReuseVal(reuse, pending) != nil, "%s, noted %v", tc.call, tc.meta)
+
+		// The daemon also carries a binding over by its line in the function.
+		stage := &incrementalBatchStage{
+			graphPath: file, priorNodes: []*graph.Node{caller}, reuse: reuse,
+			result: &parser.ExtractionResult{Nodes: []*graph.Node{caller}, Edges: []*graph.Edge{pending}},
+		}
+		view := incrementalPriorView{outByNode: map[string][]*graph.Edge{caller.ID: {e}}}
+		carried := stagePriorBindings(g, []*incrementalBatchStage{stage}, view, nil)
+		require.Equal(t, tc.taken, len(carried) == 1, "by line: %s, noted %v", tc.call, tc.meta)
 	}
+}
+
+// Two packages can have a function of one name, and one caller can use both.
+// After a save, a call of a package outside the project must not lead to the
+// function of the project, and the calls of the project keep their links when
+// lines move.
+func TestGoCallsOfTwoPackagesKeepTheirPackage(t *testing.T) {
+	const (
+		webFile = "package web\n\nfunc Error(code int, err error) error { return err }\n"
+		serve   = `package app
+
+import (
+	"example.com/shop/web"
+	"example.org/log"
+)
+
+func Serve(err error) error {
+	log.Print(log.Error(err))
+	if err == nil {
+		return web.Error(400, err)
+	}
+	return web.Error(500, err)
+}
+`
+	)
+	root := t.TempDir()
+	webPath, servePath := filepath.Join(root, "web", "errors.go"), filepath.Join(root, "app", "serve.go")
+	require.NoError(t, os.MkdirAll(filepath.Dir(webPath), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Dir(servePath), 0o755))
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/shop\n\ngo 1.22\n")
+	writeFile(t, webPath, webFile)
+	writeFile(t, servePath, serve)
+
+	cm := newTestConfigManager(t)
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Name: "repo", Path: root}})
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "store.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	mi := NewMultiIndexer(graph.Store(store), newTestRegistry(), search.NewNull(), cm, zap.NewNop())
+	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
+	_, err = mi.IndexAll()
+	require.NoError(t, err)
+
+	verify := func(phase string, moved int) {
+		t.Helper()
+		var own []int
+		for _, e := range store.GetOutEdges("repo/app/serve.go::Serve") {
+			if e.Kind != graph.EdgeCalls || e.To != "repo/web/errors.go::Error" {
+				continue
+			}
+			own = append(own, e.Line)
+			require.Equal(t, graph.OriginASTResolved, e.Origin, "%s: line %d", phase, e.Line)
+		}
+		require.ElementsMatch(t, []int{11 + moved, 13 + moved}, own, "%s: lines with a call of web.Error", phase)
+	}
+	verify("new index", 0)
+
+	writeFile(t, servePath, serve+"\n// saved\n")
+	_, err = mi.IncrementalReindexRepo("repo", []string{servePath})
+	require.NoError(t, err)
+	verify("after a save", 0)
+
+	writeFile(t, servePath, strings.Replace(serve, "func Serve", "// Serve answers.\n//\n// It logs, too.\nfunc Serve", 1))
+	require.NoError(t, mi.GetIndexer("repo").IndexFile(servePath))
+	verify("after a save of one file that moves the lines", 3)
+
+	// A branch switch changes several files at once.
+	writeFile(t, webPath, webFile+"\nfunc NotFound() error { return nil }\n")
+	writeFile(t, servePath, serve)
+	_, err = mi.IncrementalReindexRepo("repo", []string{webPath, servePath})
+	require.NoError(t, err)
+	verify("after a switch", 0)
 }
 
 func TestGoOrdinaryTestSuffixPackage(t *testing.T) {

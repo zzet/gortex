@@ -207,6 +207,8 @@ func TestRefLiteralSearchQualifiedPathSelectsOnlyOneFile(t *testing.T) {
 		paths  []string
 	}{
 		{"repo/keep.go", nil},
+		{"repo/*.go", []string{"repo/repo/keep.go"}},
+		{"repo/**/*.go", []string{"repo/repo/keep.go"}},
 		{"repo/repo/keep.go", []string{"repo/repo/keep.go"}},
 		{"repo", []string{"repo/repo/keep.go"}},
 	} {

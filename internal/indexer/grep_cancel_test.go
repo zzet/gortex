@@ -39,6 +39,8 @@ func TestGrepStopsWhenItsRequestIsCancelled(t *testing.T) {
 		return idx
 	}
 	idx := newRepo(0)
+	warm := newRepo(3)
+	require.NotNil(t, warm.warmTrigramSearcher())
 	multi := &MultiIndexer{indexers: map[string]*Indexer{"a": idx, "b": newRepo(0)}}
 	under := []string{"pkg"}
 	skip := map[string]struct{}{"main.go": {}}
@@ -49,6 +51,15 @@ func TestGrepStopsWhenItsRequestIsCancelled(t *testing.T) {
 		return func(ctx context.Context) ([]trigram.Match, error) { return scan(ctx), nil }
 	}
 	for name, scan := range map[string]grep{
+		"warm broad text": literal(func(ctx context.Context) []trigram.Match {
+			return warm.GrepTextPaths(ctx, "needle", []string{"**/*.go"}, 0)
+		}),
+		"warm all text except": literal(func(ctx context.Context) []trigram.Match {
+			return warm.GrepTextPathsExcept(ctx, "needle", []string{"**"}, skip, 0)
+		}),
+		"warm broad regexp except": func(ctx context.Context) ([]trigram.Match, error) {
+			return warm.GrepRegexpPathsExcept(ctx, "need.e", []string{"*.go"}, skip, 0)
+		},
 		"text": literal(func(ctx context.Context) []trigram.Match {
 			return idx.GrepText(ctx, "needle", 0)
 		}),

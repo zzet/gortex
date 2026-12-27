@@ -350,10 +350,11 @@ Linux and Windows run `indexer:1/4` to `indexer:4/4`, `mcp:1/2`, `mcp:2/2`,
 `rest`: an account runs at most five macOS jobs at a time, so more of them would
 only wait for each other. `internal/citest/policy.json` holds both lists.
 The default is a 45-minute internal test budget inside a 55-minute job limit. On
-GitHub's slower Linux machines an indexer shard alone takes up to 35 minutes.
-The two native macOS indexer shards, `indexer-race`, and `mcp` get 55 minutes
-internally and 65 minutes overall. Cold compilation can exhaust the default
-budget before watcher test discovery or leave too little time for MCP retries.
+GitHub's slower machines an indexer shard alone takes 45 minutes, so the two
+indexer shards get 55 minutes internally and 65 minutes overall on every target.
+So do `indexer-race` and `mcp` on macOS. Cold compilation can exhaust the default
+budget there before watcher test discovery or leave too little time for MCP
+retries.
 On every target, `rest-cli-bench` gives `cmd/gortex` and every package under
 `bench/` a budget separate from `rest`. On Windows, `cmd/gortex` alone takes
 about seven minutes and the rest of `rest` about 26, so sharing one budget left

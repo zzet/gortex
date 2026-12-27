@@ -150,6 +150,56 @@ func TestSiblingDiffContext_EmptyChangeset(t *testing.T) {
 	require.Empty(t, out.Siblings)
 }
 
+// A git diff that fails is an error, an empty one is not.
+func TestReviewRawDiffs_GitFailureIsNotAnEmptyDiff(t *testing.T) {
+	dir, fileA, _, _ := siblingDiffGitRepo(t)
+	srv := indexedSiblingServer(t, dir)
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	for _, c := range []struct {
+		name string
+		ctx  context.Context
+		base string
+		fail bool
+	}{
+		{"unknown ref", t.Context(), "no-such-ref", true},
+		{"cancelled", cancelled, "base-ref", true},
+		{"no changes", t.Context(), "HEAD", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			file, fileErr := srv.rawFileDiff(c.ctx, dir, "compare", c.base, fileA)
+			all, allErr := srv.changesetRawDiff(c.ctx, dir, "compare", c.base)
+			require.Empty(t, file)
+			require.Empty(t, all)
+			if !c.fail {
+				require.NoError(t, fileErr)
+				require.NoError(t, allErr)
+				return
+			}
+			require.ErrorContains(t, fileErr, "git diff for "+fileA+" failed")
+			require.ErrorContains(t, allErr, "git diff failed")
+		})
+	}
+}
+
+// A sibling whose diff cannot be read fails the call instead of going missing.
+func TestSiblingDiffContext_GitFailureIsAnError(t *testing.T) {
+	dir, fileA, _, _ := siblingDiffGitRepo(t)
+	srv := indexedSiblingServer(t, dir)
+	// The changed files are listed outside the request's context, so a
+	// cancelled call only fails at the first per-file diff.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	req := mcplib.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"base": "base-ref", "focus_files": fileA}
+	res, err := srv.handleSiblingDiffContext(ctx, req)
+	require.NoError(t, err)
+	require.True(t, res.IsError, "got: %s", toolText(res))
+	require.Contains(t, toolText(res), "git diff for ")
+}
+
 // TestSiblingDiffContext_GCXAndTOONAndBudget covers the wire-format + budget
 // contract.
 func TestSiblingDiffContext_GCXAndTOONAndBudget(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -474,14 +475,18 @@ func TestAddWorktreeV1HashesAddsOwnershipWithoutMutatingPriorCatalog(t *testing.
 	prior := skillpack.PreWorktreeClaudeSkillHashes()
 	rendered := map[string]string{"gortex-guide": "before\n" + profiles.WorktreeBranchRoutingPolicy + "after\n"}
 	got := skillpack.AddWorktreeV1Hashes(rendered, profiles.WorktreeBranchRoutingPolicy, prior)
-	if len(got["gortex-guide"]) != 3 {
-		t.Fatalf("hashes = %v, want pre-worktree + worktree-v1 + worktree-v2", got["gortex-guide"])
-	}
 	if len(prior["gortex-guide"]) != 1 {
 		t.Fatal("prior catalog was mutated")
 	}
-	if got["gortex-guide"][1] != "cb767464f0d4f8b7dd7ce5ae7c14a54b0eda81b128f333281c92c79040f345d5" || got["gortex-guide"][2] != "5e5d41d61b61bff4c8b3a4fdebcfe4406af6ea94ac3540dfd4fee92f8b1f4737" {
-		t.Fatal("catalog no longer recognises the two shipped routing policies")
+	for _, hash := range []string{
+		prior["gortex-guide"][0],
+		"cb767464f0d4f8b7dd7ce5ae7c14a54b0eda81b128f333281c92c79040f345d5",
+		"5e5d41d61b61bff4c8b3a4fdebcfe4406af6ea94ac3540dfd4fee92f8b1f4737",
+		"caf641f57c35f7bd3211f4bea44441b2f48df3958cd47048b2aa6b7ae4d4039f",
+	} {
+		if !slices.Contains(got["gortex-guide"], hash) {
+			t.Errorf("catalog no longer recognises shipped hash %s", hash)
+		}
 	}
 }
 
