@@ -86,3 +86,15 @@ func TestCSSExtractor_CustomProperties(t *testing.T) {
 	vars := nodesOfKind(result.Nodes, graph.KindVariable)
 	assert.GreaterOrEqual(t, len(vars), 2)
 }
+
+func TestCSSExtractor_ImportPathEndsBeforeConditions(t *testing.T) {
+	for text, want := range map[string]string{
+		`@import "theme.css" screen;`:                   "theme.css",
+		`@import 'theme.css' layer(base);`:              "theme.css",
+		`@import url("theme.css") screen and (x: 1px);`: "theme.css",
+		`@import url(theme.css) print;`:                 "theme.css",
+		`@import url("a(1).css");`:                      "a(1).css",
+	} {
+		assert.Equal(t, want, extractCSSImportPath(text), text)
+	}
+}
