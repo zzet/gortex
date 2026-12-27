@@ -84,6 +84,36 @@ func TestTextSearchKeepsFilesLostByTheMainCheckout(t *testing.T) {
 	check(c)
 }
 
+func TestRecoveredTextOwnerRequiresTheServingRoute(t *testing.T) {
+	f := newUnpublishedCommittedBaseFixture(t)
+	require.NoError(t, os.Remove(filepath.Join(f.primary, "island.go")))
+	builderIndex(t, f.store, f.primary)
+	c := f.coordinator(t, CheckoutCoordinatorConfig{})
+	coordinatorReconcile(t, c)
+	l := &CheckoutLifecycle{coordinators: map[string]*CheckoutCoordinator{f.checkoutID: c}}
+	require.Equal(t, []string{"island.go"}, firstLookFound(t, l, f.checkoutID, "func Island"))
+	route := f.route()
+	older := route
+	older.RouteEpoch--
+	require.Nil(t, (*CheckoutLifecycle)(nil).RecoveredTextOwner(route, builderRepoPrefix))
+	require.Nil(t, l.RecoveredTextOwner(older, builderRepoPrefix))
+	require.Nil(t, l.RecoveredTextOwner(route, "other"))
+	owner := l.RecoveredTextOwner(route, builderRepoPrefix)
+	require.NotNil(t, owner)
+	require.NotNil(t, owner("island.go"))
+	require.Nil(t, owner("core.go"), "an ordinary indexed file is not recovered")
+
+	builderWriteFile(t, f.worktree, "extra.go", "package fixture\n\nfunc Extra() {}\n")
+	coordinatorReconcile(t, c)
+	require.Equal(t, []string{"extra.go"}, firstLookFound(t, l, f.checkoutID, "func Extra"))
+	require.Nil(t, owner("island.go"), "a batch must not keep using an older publication")
+	owner = l.RecoveredTextOwner(f.route(), builderRepoPrefix)
+	require.NotNil(t, owner)
+	require.NotNil(t, owner("island.go"))
+	c.releaseTextSearcher()
+	require.Nil(t, owner("island.go"), "dropping the index revokes the batch's evidence")
+}
+
 // Recovering lost files is a best effort: when their tree can't be read, the
 // search still covers the rest. A cancelled search still ends.
 func TestTextSearchGoesOnWhenLostFilesCannotBeListed(t *testing.T) {
