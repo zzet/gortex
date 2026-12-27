@@ -13,6 +13,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -154,6 +155,15 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 			}
 		}
 	}
+	// A linked worktree of a family that is already tracked or configured is
+	// served automatically over that family. Refuse to build it a separate
+	// graph unless as_worktree asks for one, the same rule `gortex track`
+	// applies, for agent sessions and the operator channel alike (#935).
+	if !entry.AsWorktree {
+		if refusal := s.linkedWorktreeTrackRefusal(ctx, absPath); refusal != "" {
+			return mcp.NewToolResultError(refusal), nil
+		}
+	}
 	key := trackRequestKey(absPath, entry)
 	if result, err, found := s.storedTrackOutcome(ctx, req, path, entry, key); found {
 		return result, err
@@ -244,6 +254,33 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 			"detail": "initial index is still running server-side and is no longer bound to this request; call track again to read the tracked result",
 		})
 	}
+}
+
+// linkedWorktreeTrackRefusal returns why absPath must not be tracked as a
+// separate graph, or "" when it may be: absPath is a linked worktree whose
+// family is represented by a tracked or configured root. The refusal names
+// as_worktree and, when the view can be explained, its current state.
+func (s *Server) linkedWorktreeTrackRefusal(ctx context.Context, absPath string) string {
+	target := pathkey.CanonicalExistingRoot(absPath)
+	if !indexer.ResolveWorktree(target).IsWorktree {
+		return ""
+	}
+	roots := agents.FamilyRepoRoots(s.trackedRepoRoots(), s.multiIndexer.ConfiguredRepoRoots())
+	family := agents.LinkedWorktreeFamily(target, roots)
+	if family == "" {
+		return ""
+	}
+	refusal := agents.LinkedWorktreeTrackRefusal(target, family, "as_worktree: true")
+	if s.lifecycle != nil {
+		if view, err := s.lifecycle.ExplainView(ctx, target); err == nil {
+			route := "none"
+			if view.Route != nil {
+				route = view.Route.State
+			}
+			refusal += "\n" + agents.ExplainViewSummary(view.CheckoutState, view.EffectiveMode, route, view.Reason)
+		}
+	}
+	return refusal
 }
 
 // agentTrackRootRefusal is the extra root policy for an agent session's track
