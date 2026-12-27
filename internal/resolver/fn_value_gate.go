@@ -1,6 +1,10 @@
 package resolver
 
-import "github.com/zzet/gortex/internal/graph"
+import (
+	"strings"
+
+	"github.com/zzet/gortex/internal/graph"
+)
 
 // Function-as-value callback gate.
 //
@@ -193,7 +197,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 			if targets = resolveMembersByTypeMemo(g, recvHint, name, nameMemo); len(targets) > 0 {
 				conf, origin = 0.85, graph.OriginASTResolved
 			} else if ungated {
-				targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, name, nameMemo))
+				targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, edge, name, nameMemo))
 				conf = 0.45
 			}
 		default:
@@ -202,7 +206,7 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 				if isGoFnValue(edge) {
 					targets = appendTarget(nil, goPackages.resolve(edge, name, nameMemo))
 				} else {
-					targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, name, nameMemo))
+					targets = appendTarget(nil, resolveFnValueCrossModuleMemo(g, edge, name, nameMemo))
 				}
 				conf = 0.45
 			}
@@ -403,8 +407,28 @@ func resolveUniqueFnValueMemo(g graph.Store, name string, memo map[string][]*gra
 // the name look ambiguous. The same-file path is preferred by the caller; this
 // is the cross-module fallback. A shared per-pass FindNodesByName memo collapses
 // repeated lookups of the same name (nil disables memoization).
-func resolveFnValueCrossModuleMemo(g graph.Store, name string, memo map[string][]*graph.Node) string {
-	return uniqueFnValueMatchMemo(g, name, isFileLocalLinkage, memo)
+func resolveFnValueCrossModuleMemo(g graph.Store, edge *graph.Edge, name string, memo map[string][]*graph.Node) string {
+	// The callback capture keeps only the last segment of a Rust path.
+	// Uniqueness in the store cannot prove a dependency on another crate
+	// or make a private integration target visible to other test binaries.
+	rust := strings.HasSuffix(edge.FilePath, ".rs")
+	var root string
+	if rust {
+		root = rustCrateRootDir(edge.FilePath)
+	}
+	return uniqueFnValueMatchMemo(g, name, func(n *graph.Node) bool {
+		if isFileLocalLinkage(n) {
+			return true
+		}
+		if !rust {
+			return n.Language == "rust"
+		}
+		if n.Language != "rust" || rustCrateRootDir(n.FilePath) != root {
+			return true
+		}
+		_, test := rustIntegrationTestRoot(n.FilePath)
+		return test || rustNamedTypeInBinary(rustCrateOf(n.FilePath), n.FilePath)
+	}, memo)
 }
 
 // findNodesByNameMemo wraps g.FindNodesByName with an optional per-pass cache.
