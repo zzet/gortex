@@ -24,6 +24,13 @@ type ReturnShape struct {
 	// prove — never guessed from a nested or qualified lookalike.
 	Bool        BoolEvidence
 	AwaitedBool BoolEvidence
+	// NegatedBool classifies !Value and AwaitedNegatedBool the awaited
+	// output under !. They differ from Bool only where std's Not
+	// impls reach: a single immutable reference (&bool, with or
+	// without a lifetime) forwards Not, while &mut, nested references
+	// and custom references stay Unknown.
+	NegatedBool        BoolEvidence
+	AwaitedNegatedBool BoolEvidence
 }
 
 // BoolEvidence is the top-level bool classification of a declared type.
@@ -42,9 +49,11 @@ type ReturnType struct {
 
 func returnShape(t *sitter.Node, src []byte, imports map[string]string) ReturnShape {
 	if t == nil {
-		return ReturnShape{Value: ReturnType{Key: "()", Tuple: -1}, Bool: BoolEvidenceNo, AwaitedBool: BoolEvidenceNo}
+		return ReturnShape{Value: ReturnType{Key: "()", Tuple: -1}, Bool: BoolEvidenceNo, AwaitedBool: BoolEvidenceNo, NegatedBool: BoolEvidenceNo, AwaitedNegatedBool: BoolEvidenceNo}
 	}
-	r := ReturnShape{Value: readReturnType(t, src, imports), Bool: declaredBoolEvidence(t, src), AwaitedBool: futureOutputBoolEvidence(t, src)}
+	r := ReturnShape{Value: readReturnType(t, src, imports)}
+	r.Bool, r.NegatedBool = declaredBoolEvidence(t, src)
+	r.AwaitedBool, r.AwaitedNegatedBool = futureOutputBoolEvidence(t, src)
 	if kind, item := iteratorItem(t, src); kind != "" {
 		r.Iterator = kind
 		r.Value.Tuple = -1
@@ -168,19 +177,35 @@ func iteratorItem(t *sitter.Node, src []byte) (string, *sitter.Node) {
 // lookalike such as other::Result stays Unknown, as do aliases and
 // generic parameters. A reference is never bool (a condition site does
 // not dereference), and a tuple is never bool.
-func declaredBoolEvidence(t *sitter.Node, src []byte) BoolEvidence {
+func declaredBoolEvidence(t *sitter.Node, src []byte) (direct, negated BoolEvidence) {
 	switch t.Type() {
 	case "never_type":
 		// The diverging type coerces to bool (and to any other type),
 		// so a bool -> ! change can never break a condition site.
-		return BoolEvidenceYes
+		return BoolEvidenceYes, BoolEvidenceYes
 	case "primitive_type":
 		if t.Content(src) == "bool" {
-			return BoolEvidenceYes
+			return BoolEvidenceYes, BoolEvidenceYes
 		}
-		return BoolEvidenceNo
-	case "unit_type", "tuple_type", "array_type", "slice_type", "pointer_type", "reference_type":
-		return BoolEvidenceNo
+		return BoolEvidenceNo, BoolEvidenceNo
+	case "unit_type", "tuple_type", "array_type", "slice_type", "pointer_type":
+		return BoolEvidenceNo, BoolEvidenceNo
+	case "reference_type":
+		// A condition does not dereference. The standard Not impl for
+		// &bool does, but that is not evidence for &mut T or &&T.
+		inner := t.ChildByFieldName("type")
+		if inner == nil || inner.Type() != "primitive_type" {
+			return BoolEvidenceNo, BoolEvidenceUnknown
+		}
+		for i := 0; i < int(t.ChildCount()); i++ {
+			if c := t.Child(i); c.Type() == "mutable_specifier" || c.Type() == "mut" {
+				return BoolEvidenceNo, BoolEvidenceUnknown
+			}
+		}
+		if inner.Content(src) == "bool" {
+			return BoolEvidenceNo, BoolEvidenceYes
+		}
+		return BoolEvidenceNo, BoolEvidenceNo
 	case "parenthesized_type":
 		if inner := t.NamedChild(0); inner != nil {
 			return declaredBoolEvidence(inner, src)
@@ -188,34 +213,34 @@ func declaredBoolEvidence(t *sitter.Node, src []byte) BoolEvidence {
 	case "generic_type":
 		head := t.ChildByFieldName("type")
 		if head == nil {
-			return BoolEvidenceUnknown
+			return BoolEvidenceUnknown, BoolEvidenceUnknown
 		}
 		switch strings.TrimPrefix(head.Content(src), "::") {
 		case "Result", "std::result::Result", "core::result::Result",
 			"Option", "std::option::Option", "core::option::Option":
-			return BoolEvidenceNo
+			return BoolEvidenceNo, BoolEvidenceNo
 		}
 	}
-	return BoolEvidenceUnknown
+	return BoolEvidenceUnknown, BoolEvidenceUnknown
 }
 
 // futureOutputBoolEvidence classifies what .await yields for a sync
 // declared type, looking only at proper Future bounds: a direct
 // impl/dyn Future<Output = T> bound, or Pin/Box/Ready wrappers around
 // one. A nested Output binding inside any other type proves nothing.
-func futureOutputBoolEvidence(t *sitter.Node, src []byte) BoolEvidence {
+func futureOutputBoolEvidence(t *sitter.Node, src []byte) (direct, negated BoolEvidence) {
 	switch t.Type() {
 	case "abstract_type", "dynamic_type", "bounded_type", "trait_object_type":
 		for child := range t.NamedChildren() {
-			if ev, found := futureBoundOutput(child, src); found {
-				return ev
+			if output := futureBoundOutput(child, src); output != nil {
+				return declaredBoolEvidence(output, src)
 			}
 		}
-		return BoolEvidenceUnknown
+		return BoolEvidenceUnknown, BoolEvidenceUnknown
 	case "generic_type":
 		head, args := t.ChildByFieldName("type"), t.ChildByFieldName("type_arguments")
 		if head == nil || args == nil {
-			return BoolEvidenceUnknown
+			return BoolEvidenceUnknown, BoolEvidenceUnknown
 		}
 		switch strings.TrimPrefix(head.Content(src), "::") {
 		case "Box", "std::boxed::Box", "Pin", "std::pin::Pin":
@@ -228,7 +253,7 @@ func futureOutputBoolEvidence(t *sitter.Node, src []byte) BoolEvidence {
 			}
 		case "Result", "std::result::Result", "core::result::Result",
 			"Option", "std::option::Option", "core::option::Option":
-			return BoolEvidenceNo
+			return BoolEvidenceNo, BoolEvidenceNo
 		}
 	case "reference_type":
 		if inner := t.ChildByFieldName("type"); inner != nil {
@@ -239,32 +264,30 @@ func futureOutputBoolEvidence(t *sitter.Node, src []byte) BoolEvidence {
 			return futureOutputBoolEvidence(inner, src)
 		}
 	case "never_type":
-		return BoolEvidenceYes
+		return BoolEvidenceYes, BoolEvidenceYes
 	case "primitive_type", "unit_type", "tuple_type", "array_type", "slice_type", "pointer_type":
-		return BoolEvidenceNo
+		return BoolEvidenceNo, BoolEvidenceNo
 	}
-	return BoolEvidenceUnknown
+	return BoolEvidenceUnknown, BoolEvidenceUnknown
 }
 
-// futureBoundOutput reports the Output evidence of one trait bound when
-// the bound is an exact Future path; a bare Future bound without an
-// Output binding reports Unknown with found=true.
-func futureBoundOutput(bound *sitter.Node, src []byte) (BoolEvidence, bool) {
+// Return only the Output binding of an exact Future bound.
+func futureBoundOutput(bound *sitter.Node, src []byte) *sitter.Node {
 	if bound.Type() != "generic_type" {
-		return BoolEvidenceUnknown, false
+		return nil
 	}
 	head := bound.ChildByFieldName("type")
 	if head == nil {
-		return BoolEvidenceUnknown, false
+		return nil
 	}
 	switch strings.TrimPrefix(head.Content(src), "::") {
 	case "Future", "std::future::Future", "core::future::Future":
 	default:
-		return BoolEvidenceUnknown, false
+		return nil
 	}
 	args := bound.ChildByFieldName("type_arguments")
 	if args == nil {
-		return BoolEvidenceUnknown, true
+		return nil
 	}
 	for arg := range args.NamedChildren() {
 		if arg.Type() != "type_binding" {
@@ -272,8 +295,8 @@ func futureBoundOutput(bound *sitter.Node, src []byte) (BoolEvidence, bool) {
 		}
 		name, typ := arg.ChildByFieldName("name"), arg.ChildByFieldName("type")
 		if name != nil && typ != nil && name.Content(src) == "Output" {
-			return declaredBoolEvidence(typ, src), true
+			return typ
 		}
 	}
-	return BoolEvidenceUnknown, true
+	return nil
 }
