@@ -499,6 +499,123 @@ func TestRsVerus_TwoFunctionsOnOneLine(t *testing.T) {
 		"two verus functions sharing a line must both be extracted")
 }
 
+// Both legitimate spellings project: the fully qualified
+// `vstd::prelude::verus!` with an optional leading `::`, including
+// formatting gaps around the path separators.
+func TestRsVerus_QualifiedSpellingsAccepted(t *testing.T) {
+	src := `::vstd::prelude::verus! {
+    spec fn qualified_a(x: u64) -> bool { x > 0 }
+}
+vstd :: prelude :: verus ! {
+    spec fn qualified_b(x: u64) -> bool { x > 0 }
+}
+`
+	result, byID := rustVerusExtract(t, src, "qualified.rs")
+	require.True(t, result.ParseChecked,
+		"both vstd::prelude spellings must project cleanly, file meta: %v", verusFileNode(t, result).Meta)
+	a := byID["qualified.rs::qualified_a"]
+	require.NotNil(t, a, "leading-:: vstd::prelude::verus! must be projected")
+	assert.Equal(t, "spec", a.Meta["verus"])
+	assert.Equal(t, "fn qualified_a(x: u64) -> bool", a.Meta["signature"])
+	b := byID["qualified.rs::qualified_b"]
+	require.NotNil(t, b, "spaced vstd :: prelude :: verus ! must be projected")
+	assert.Equal(t, "spec", b.Meta["verus"])
+	assert.Equal(t, "fn qualified_b(x: u64) -> bool", b.Meta["signature"])
+}
+
+// An unrelated crate's `verus!` is not Verus: its payload stays an
+// opaque macro body whether it looks like valid items or not, no
+// declarations are recovered from it, and the file is not flagged.
+func TestRsVerus_UnrelatedQualifiedVerusRejected(t *testing.T) {
+	src := `other_crate::verus! {
+    spec fn phantom(x: u64) -> bool { x > 0 }
+}
+other_crate::verus! {
+    fn broken(->) { x => }
+}
+fn real_fn() {}
+`
+	result, byID := rustVerusExtract(t, src, "rejected.rs")
+	assert.True(t, result.ParseChecked,
+		"an unrelated ::verus! macro must keep ordinary macro behavior, file meta: %v", verusFileNode(t, result).Meta)
+	_, phantom := byID["rejected.rs::phantom"]
+	assert.False(t, phantom, "valid-looking items inside other_crate::verus! must not become declarations")
+	_, broken := byID["rejected.rs::broken"]
+	assert.False(t, broken, "malformed payload inside other_crate::verus! must not become declarations")
+	assert.NotNil(t, byID["rejected.rs::real_fn"], "ordinary Rust in the same file must be extracted normally")
+	_, incomplete := verusFileNode(t, result).Meta["rust_verus_incomplete"]
+	assert.False(t, incomplete, "rejecting an unrelated macro must not flag the file incomplete")
+}
+
+// A single named return must be indistinguishable from the
+// ordinary unnamed form: same signature, same return_type meta,
+// same return edges, same start line. Tuple named returns keep
+// their parens, so only their type tokens are compared.
+func TestRsVerus_NamedReturnMatchesOrdinary(t *testing.T) {
+	verusSrc := `verus! {
+spec fn named_prim(x: u64) -> (r: bool) { x > 0 }
+spec fn named_type(x: u64) -> (result: Counter) { Counter { n: x } }
+spec fn named_tuple(x: u64) -> (a: u64, b: bool) { (x, true) }
+spec fn named_trailing(x: u64) -> (r: u64,) { x }
+}
+struct Counter { n: u64 }
+`
+	ordinarySrc := `
+fn named_prim(x: u64) -> bool { x > 0 }
+fn named_type(x: u64) -> Counter { Counter { n: x } }
+fn named_tuple(x: u64) -> (u64, bool) { (x, true) }
+fn named_trailing(x: u64) -> u64 { x }
+
+struct Counter { n: u64 }
+`
+	verusResult, verusByID := rustVerusExtract(t, verusSrc, "named.rs")
+	ordinaryResult, ordinaryByID := rustVerusExtract(t, ordinarySrc, "named.rs")
+	require.True(t, verusResult.ParseChecked, "named-return projection must parse cleanly")
+	require.True(t, ordinaryResult.ParseChecked)
+
+	returnTargets := func(result *parser.ExtractionResult, fromID string) []string {
+		var targets []string
+		for _, ed := range result.Edges {
+			if ed.From == fromID && ed.Kind == graph.EdgeReturns {
+				targets = append(targets, ed.To)
+			}
+		}
+		return targets
+	}
+	stripSpace := func(s string) string {
+		return strings.Join(strings.Fields(s), "")
+	}
+
+	for _, name := range []string{"named_prim", "named_type", "named_trailing"} {
+		v := verusByID["named.rs::"+name]
+		o := ordinaryByID["named.rs::"+name]
+		require.NotNil(t, v, "%s must be extracted from the verus block", name)
+		require.NotNil(t, o, "%s must be extracted from ordinary Rust", name)
+		assert.Equal(t, o.Meta["signature"], v.Meta["signature"],
+			"%s: verus signature must match the ordinary form", name)
+		assert.Equal(t, o.Meta["return_type"], v.Meta["return_type"],
+			"%s: return_type metadata must match the ordinary form", name)
+		assert.Equal(t, returnTargets(ordinaryResult, o.ID), returnTargets(verusResult, v.ID),
+			"%s: return edges must match the ordinary form", name)
+		assert.Equal(t, o.StartLine, v.StartLine,
+			"%s: start line must be the true declaration line in both forms", name)
+		assert.Equal(t, o.EndLine, v.EndLine, "%s: end line must match", name)
+	}
+
+	// Explicit expectations for the interesting cases.
+	assert.Equal(t, "fn named_type(x: u64) -> Counter", verusByID["named.rs::named_type"].Meta["signature"])
+	assert.Equal(t, "Counter", verusByID["named.rs::named_type"].Meta["return_type"])
+	assert.Equal(t, []string{"unresolved::Counter"},
+		returnTargets(verusResult, "named.rs::named_type"))
+
+	tuple := verusByID["named.rs::named_tuple"]
+	require.NotNil(t, tuple, "tuple named return must be extracted")
+	tupleSig, _ := tuple.Meta["signature"].(string)
+	assert.Equal(t, stripSpace("fn named_tuple(x: u64) -> (u64, bool)"),
+		stripSpace(tupleSig),
+		"tuple named return keeps parens; only whitespace may differ from the ordinary form")
+}
+
 func TestRsVerus_OrdinaryRustUntouched(t *testing.T) {
 	_, byID := rustVerusExtract(t, "fn greet(name: &str) -> String { String::new() }\n", "plain.rs")
 	greet := byID["plain.rs::greet"]

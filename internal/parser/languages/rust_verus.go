@@ -41,8 +41,10 @@ import (
 // (mode), Meta["requires"]/["ensures"]/…, and contract-clause call
 // edges labelled via_macro=verus.
 //
-// Only a macro literally named `verus` with a `{}` token tree at
-// item level (file or module body) is projected. Anything else
+// Only a bare `verus!` or `vstd::prelude::verus!` (each with a `{}`
+// token tree at item level, file or module body) is projected.
+// Any other qualified `...::verus!` is an unrelated macro and keeps
+// the ordinary opaque-macro behaviour. Anything else
 // named verus, and any parse errors the projection introduces that
 // the original tree did not have, mark the file incomplete
 // (rust_verus_incomplete, parse_health=partial, ParseChecked=false)
@@ -353,6 +355,29 @@ func verusIsStructLitBrace(toks []verusTok, i, lo int) bool {
 	return verusLooksStructLit(toks, i)
 }
 
+// verusMacroPathAccepted reports whether a macro path is one of the
+// two legitimate Verus spellings: bare `verus!`, or
+// `vstd::prelude::verus!` with an optional leading `::`. Whitespace
+// from formatting gaps around the separators is ignored. Every
+// other path — `other_crate::verus!`, `crate::verus!`, a re-export
+// alias — is an unrelated macro and is never projected.
+func verusMacroPathAccepted(path string) bool {
+	var b strings.Builder
+	b.Grow(len(path))
+	for i := 0; i < len(path); i++ {
+		switch path[i] {
+		case ' ', '\t', '\n', '\r':
+		default:
+			b.WriteByte(path[i])
+		}
+	}
+	switch b.String() {
+	case "verus", "vstd::prelude::verus", "::vstd::prelude::verus":
+		return true
+	}
+	return false
+}
+
 // projectVerusSource returns an equal-width projection of src with
 // every item-level `verus! { ... }` block unwrapped and Verus-only
 // syntax masked, plus the mode/contract records recovered from the
@@ -375,7 +400,7 @@ func projectVerusSource(src []byte, root *sitter.Node) ([]byte, []verusRecord, b
 			return
 		}
 		mn := n.ChildByFieldName("macro")
-		if mn == nil || rustLastPathSegment(mn.Content(src)) != "verus" {
+		if mn == nil || !verusMacroPathAccepted(mn.Content(src)) {
 			return
 		}
 		var tt *sitter.Node
@@ -477,7 +502,12 @@ func (p *verusProjector) passOperators() {
 	}
 }
 
-// passReturnNames masks named returns: `-> (r: bool)` → `-> (bool)`.
+// passReturnNames masks named returns. A single named return
+// `-> (r: bool)` collapses to the ordinary unnamed form, parens
+// and bracketing comma included, so the stock signature and
+// return metadata match `-> bool` exactly. Multi-segment named
+// tuples keep their parens (only the names are masked), as do
+// trailing commas in that case.
 func (p *verusProjector) passReturnNames() {
 	toks := p.toks
 	for i := 0; i < len(toks); i++ {
@@ -487,8 +517,27 @@ func (p *verusProjector) passReturnNames() {
 		if i+1 >= len(toks) || !toks[i+1].open || toks[i+1].text != "(" {
 			continue
 		}
-		lo, hi := i+2, toks[i+1].match
-		for _, seg := range verusSplitCommas(toks, lo, hi, toks[i+1].depth+1) {
+		openIdx := i + 1
+		lo, hi := openIdx+1, toks[openIdx].match
+		segs := verusSplitCommas(toks, lo, hi, toks[openIdx].depth+1)
+		if len(segs) == 1 {
+			seg := segs[0]
+			j := seg.lo
+			if j < seg.hi && verusIsNameTok(&toks[j]) &&
+				j+1 < seg.hi && toks[j+1].text == ":" {
+				p.blankTok(openIdx)
+				p.blankTok(toks[openIdx].match)
+				p.blankTok(j)
+				p.blankTok(j + 1)
+				if seg.hi < hi {
+					// Trailing comma after the single segment:
+					// it belonged to the parens being masked.
+					p.blankTok(seg.hi)
+				}
+				continue
+			}
+		}
+		for _, seg := range segs {
 			j := seg.lo
 			if j < seg.hi && verusIsNameTok(&toks[j]) &&
 				j+1 < seg.hi && toks[j+1].text == ":" {
