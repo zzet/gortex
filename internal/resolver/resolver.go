@@ -5936,6 +5936,11 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		// for calls edges, resolve as a function (original behavior).
 		if e.Kind == graph.EdgeInstantiates || e.Kind == graph.EdgeReferences {
 			r.resolveTypeOrFunc(e, target, stats)
+		} else if spec, _ := e.Meta["py_import_path"].(string); strings.HasPrefix(spec, graph.PyRelativeReexportSource) {
+			// A save that removes the target parks the call under its
+			// bare name. Keep that key for a later save, but only bind
+			// within the module the caller actually imported.
+			r.resolveExtern(e, spec, stats)
 		} else if rp, _ := e.Meta["rust_path"].(string); strings.Contains(rp, "::") {
 			// A Rust qualified path call (`MatchStrategy::new`,
 			// `crate::mod::baz`) keeps its full path in Meta["rust_path"].

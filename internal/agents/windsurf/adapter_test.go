@@ -83,7 +83,7 @@ func TestWindsurfLegacyConfigKeepsUserServers(t *testing.T) {
 			legacy:  `{"mcpServers": {` + mine + `}}`,
 			opts:    agents.ApplyOpts{Force: true},
 			want:    `{"mcpServers": {` + mine + `}}`,
-			wantLog: "left everything else",
+			wantLog: "has no gortex entry, left unchanged",
 		},
 		{
 			name:    "force moves a file with only the gortex entry",
@@ -103,6 +103,13 @@ func TestWindsurfLegacyConfigKeepsUserServers(t *testing.T) {
 			legacy: `{"mcpServers": {` + mine + `, ` + gortex + `}}`,
 			opts:   agents.ApplyOpts{Force: true, DryRun: true},
 			want:   `{"mcpServers": {` + mine + `, ` + gortex + `}}`,
+		},
+		{
+			name:    "dry run with only the gortex entry",
+			legacy:  `{"mcpServers": {` + gortex + `}}`,
+			opts:    agents.ApplyOpts{Force: true, DryRun: true},
+			want:    `{"mcpServers": {` + gortex + `}}`,
+			wantLog: "would move legacy Windsurf config",
 		},
 		{
 			name:    "without force",
