@@ -118,6 +118,7 @@ func (e *RakuExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	}
 
 	funcRanges := buildFuncRanges(result)
+	lineStarts := lineStartOffsets(src)
 	for _, m := range rakuCallRe.FindAllSubmatchIndex(src, -1) {
 		name := string(src[m[2]:m[3]])
 		if names[m[2]] || isRakuKeyword(name) ||
@@ -133,7 +134,7 @@ func (e *RakuExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				continue // a variable, a named argument or a part of a longer name
 			}
 		}
-		line := lineAt(src, m[0])
+		line := lineForOffset(lineStarts, m[0])
 		callerID := findEnclosingFunc(funcRanges, line)
 		if callerID == "" {
 			continue
