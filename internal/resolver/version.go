@@ -157,6 +157,8 @@ import (
 // or a deletion of one part leaves the links of the others.
 // Python calls through a relative import bind to the imported module even
 // when a sibling defines a function with the same name.
+// While a layer is built, a method counts as the only one of its name only if the
+// layer below has no other one in a file that the build leaves to it.
 // A bare Kotlin call of a function that the file imports by name binds to that
 // function, and to no other one of the name.
 const ResolutionSemanticsVersion = 40
