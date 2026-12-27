@@ -335,9 +335,12 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 	typeAliases := newRustTypeAliasIndex(g)
 	traitTargets := newRustTraitTargetIndex(g)
 	extendsResolved := resolveRustTraitExtendsWithIndex(g, traitTargets, typeAliases)
+	examples := &rustExampleCache{}
+	getNode := g.GetNode
+	g = &rustScopeStore{Store: g, cache: examples}
 	idx := &rustScopeIndex{
-		examples: &rustExampleCache{},
-		getNode:  g.GetNode,
+		examples: examples,
+		getNode:  getNode,
 		modules: func(file string) []string {
 			var names []string
 			for _, e := range g.GetOutEdges(file) {

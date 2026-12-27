@@ -38,21 +38,36 @@ import (
 //
 // src/examples/ is a library module tree, never the example area.
 type rustExampleCache struct {
-	pkgs   sync.Map // rustPkgKey -> rustPkgEntry (the [package] node, or a nil-node entry)
+	pkgs   sync.Map // exact manifest ID -> *graph.Node, including typed nil for misses
 	roots  sync.Map // rustRootKey -> target key ("" when the file is no example target)
 	mounts sync.Map // rustRootKey (caller file) -> map[string]struct{} of files it mounts, transitively
-}
-
-type rustPkgKey struct {
-	repo, dir string
 }
 
 type rustRootKey struct {
 	repo, file string
 }
 
-type rustPkgEntry struct {
-	pkg *graph.Node
+// rustScopeStore shares exact manifest reads between Cargo dependency,
+// library and example lookup during a single scope pass. Do not cache a
+// nearest ancestor here: a path dependency names one specific directory.
+type rustScopeStore struct {
+	graph.Store
+	cache *rustExampleCache
+}
+
+func (s *rustScopeStore) GetNode(id string) *graph.Node {
+	if strings.HasSuffix(id, "Cargo.toml::[package]") {
+		return s.cache.manifest(id, s.Store.GetNode)
+	}
+	return s.Store.GetNode(id)
+}
+
+func (c *rustExampleCache) manifest(id string, get func(string) *graph.Node) *graph.Node {
+	if value, ok := c.pkgs.Load(id); ok {
+		return value.(*graph.Node)
+	}
+	value, _ := c.pkgs.LoadOrStore(id, get(id))
+	return value.(*graph.Node)
 }
 
 func (c *rustExampleCache) Clear() {
@@ -105,19 +120,11 @@ func (c *rustExampleCache) inArea(repo, file string, get func(string) *graph.Nod
 // authoritative for its tree: the walk stops there and reports no package.
 func (c *rustExampleCache) packageAt(repo, file string, get func(string) *graph.Node) (*graph.Node, string) {
 	for dir := path.Dir(file); ; dir = path.Dir(dir) {
-		key := rustPkgKey{repo: repo, dir: dir}
-		var entry rustPkgEntry
-		if v, ok := c.pkgs.Load(key); ok {
-			entry = v.(rustPkgEntry)
-		} else {
-			entry = rustPkgEntry{pkg: get(path.Join(dir, "Cargo.toml::[package]"))}
-			c.pkgs.Store(key, entry)
-		}
-		if entry.pkg != nil {
-			if repo != "" && entry.pkg.RepoPrefix != repo {
+		if pkg := c.manifest(path.Join(dir, "Cargo.toml::[package]"), get); pkg != nil {
+			if repo != "" && pkg.RepoPrefix != repo {
 				return nil, ""
 			}
-			return entry.pkg, dir
+			return pkg, dir
 		}
 		if dir == "." || dir == "/" || dir == path.Dir(dir) {
 			return nil, ""
