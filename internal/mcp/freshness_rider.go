@@ -1100,6 +1100,47 @@ func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest,
 	return label
 }
 
+// proveConsumerFreshness labels the answer of a tool that waited for its own
+// relation scope, once the graph is proven to have stayed current during its
+// read. Without that proof the answer is returned as it was.
+//
+// The proof rides on the answer and not on the request's view: a run that
+// answer_deadline left behind must not label the partial sent in its place.
+// attachViewRider reads it back.
+func (s *Server) proveConsumerFreshness(ctx context.Context, req mcp.CallToolRequest, freshness requestFreshness, ids, files []string, waited time.Duration, res *mcp.CallToolResult) *mcp.CallToolResult {
+	scope := "relations"
+	if freshness.scope == "derived" {
+		scope = freshness.scope // the weaker tier cannot answer for it
+	}
+	label := s.explicitFreshness(ctx, req, s.freshnessFor(ctx, scope, ids, files))
+	if label.state != "fresh" || res == nil || res.IsError {
+		return res
+	}
+	fields := make(map[string]any)
+	label.apply(fields)
+	res = decorateResultWithFreshness(res, fields)
+	proof := maps.Clone(fields)
+	proof["waited_ms"] = waited.Milliseconds()
+	return mergeFreshnessResultMeta(res, proof)
+}
+
+// applyProvenFreshness replaces the "nothing here can be waited for" outcome
+// of a committed base with the proof the answer itself carries.
+func applyProvenFreshness(res *mcp.CallToolResult, fields map[string]any) {
+	if fields["fresh_reason"] != freshReasonCommittedBaseAdvance || res == nil || res.Meta == nil {
+		return
+	}
+	proof, _ := res.Meta.AdditionalFields["freshness"].(map[string]any)
+	if freshnessGraphState(proof) != "fresh" {
+		return
+	}
+	fields["fresh"] = true
+	delete(fields, "fresh_reason")
+	if waited, ok := proof["waited_ms"]; ok {
+		fields["waited_ms"] = waited
+	}
+}
+
 type explicitFreshnessPinKey struct{}
 
 type explicitFreshnessWitness struct {
