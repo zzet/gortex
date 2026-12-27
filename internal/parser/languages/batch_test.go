@@ -123,3 +123,30 @@ set next=goto usage
 		{"unresolved::import::helpers.cmd", 9},
 	}, imports)
 }
+
+func TestBatchExtractor_JumpsBehindConditions(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want []string
+	}{
+		{`if exist set.txt goto done`, []string{"done"}},
+		{`if not exist echo.log call :done`, []string{"done"}},
+		{`if defined title goto done`, []string{"done"}},
+		{`if errorlevel 1 goto done`, []string{"done"}},
+		{`if exist a.txt set next=goto done`, nil},
+		{`if exist a.txt echo(goto done`, nil},
+		{`if "%1"=="x" (goto one) else(goto done)`, []string{"one", "done"}},
+		{`for %%f in (a b) do(call :done)`, []string{"done"}},
+	} {
+		src := []byte(":start\n" + tc.line + "\n:one\n:done\n")
+		res, err := NewBatchExtractor().Extract("run.bat", src)
+		require.NoError(t, err)
+		var got []string
+		for _, ed := range res.Edges {
+			if ed.Kind == graph.EdgeCalls {
+				got = append(got, ed.To[len("unresolved::"):])
+			}
+		}
+		assert.Equal(t, tc.want, got, tc.line)
+	}
+}

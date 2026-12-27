@@ -122,16 +122,17 @@ func batchJumps(line string) []batchJump {
 	var jumps []batchJump
 	for _, command := range splitBatchLine(line) {
 		words := batchWords(command)
-		inCondition := false
+		inCondition, isOperand := false, false
 		for i := 0; i < len(words); i++ {
 			start := words[i]
 			rest := strings.TrimLeft(command[start:], "@()")
 			if rest == "" {
 				continue
 			}
-			word := strings.ToLower(rest)
-			if end := strings.IndexAny(word, " \t"); end >= 0 {
-				word = word[:end]
+			word := batchWord(rest)
+			if isOperand {
+				isOperand = false // the `set.txt` of `if exist set.txt goto x`
+				continue
 			}
 			if m := batchJumpRe.FindStringSubmatch(rest); m != nil {
 				if jump, ok := parseBatchJump(m[1], m[2]); ok {
@@ -141,6 +142,9 @@ func batchJumps(line string) []batchJump {
 				return jumps
 			} else if word == "if" || word == "for" || word == "else" {
 				inCondition = true
+				continue
+			} else if inCondition && (word == "exist" || word == "defined" || word == "errorlevel") {
+				isOperand = true
 				continue
 			} else if inCondition && !isBatchTextCommand(word) {
 				continue // the condition, or the set a `for` runs over
@@ -154,10 +158,19 @@ func batchJumps(line string) []batchJump {
 	return jumps
 }
 
+// batchWord returns the word at the start of s in lower case. A parenthesis ends
+// it too, as in `else(goto x)`.
+func batchWord(s string) string {
+	if end := strings.IndexAny(s, " \t("); end >= 0 {
+		s = s[:end]
+	}
+	return strings.ToLower(s)
+}
+
 // isBatchTextCommand reports whether the arguments of a command are plain text.
 func isBatchTextCommand(word string) bool {
 	for _, name := range []string{"echo", "set", "title", "prompt"} {
-		if rest, ok := strings.CutPrefix(word, name); ok && (rest == "" || strings.ContainsAny(rest[:1], ".:(/")) {
+		if rest, ok := strings.CutPrefix(word, name); ok && (rest == "" || strings.ContainsAny(rest[:1], ".:/")) {
 			return true
 		}
 	}
@@ -166,13 +179,12 @@ func isBatchTextCommand(word string) bool {
 
 // isBatchElse reports whether rest starts with an `else` that closes a block.
 func isBatchElse(before, rest string) bool {
-	rest = strings.ToLower(rest)
 	if after, ok := strings.CutPrefix(rest, ")"); ok {
 		rest = after
 	} else if !strings.HasSuffix(strings.TrimRight(before, " \t"), ")") {
 		return false
 	}
-	return hasPrefixWord(rest, "else")
+	return batchWord(rest) == "else"
 }
 
 func parseBatchJump(command, args string) (batchJump, bool) {
@@ -225,7 +237,8 @@ func splitBatchLine(line string) []string {
 }
 
 // batchWords returns the offsets at which the words of a command start. Quoted
-// text belongs to the word it is in.
+// text belongs to the word it is in. A block that opens right behind `do` or
+// `else` starts a new word.
 func batchWords(command string) []int {
 	var words []int
 	quoted := false
@@ -242,6 +255,10 @@ func batchWords(command string) []int {
 		}
 		if c == '"' {
 			quoted = !quoted
+		} else if start := words[len(words)-1]; c == '(' && !quoted && i-start <= len(")else") {
+			if word := batchWord(strings.TrimLeft(command[start:i], ")")); word == "do" || word == "else" {
+				words = append(words, i)
+			}
 		}
 	}
 	return words
