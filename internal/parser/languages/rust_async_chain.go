@@ -682,12 +682,12 @@ func rustAsyncLetVisibleAt(l *rustDeferredLet, site *sitter.Node) bool {
 // rustAsyncLetLineIn checks a no-initializer let by line containment
 // in block before site (only typed lets reach here without a value).
 func rustAsyncLetLineIn(l *rustDeferredLet, block, site *sitter.Node) bool {
-	line := site.StartPoint().Row + 1
+	line := int(site.StartPoint().Row) + 1
 	return l.line >= int(block.StartPoint().Row)+1 && l.line <= int(block.EndPoint().Row)+1 && l.line <= line
 }
 
 func rustAsyncClosureParamType(params *sitter.Node, name string, src []byte) string {
-	for _, child := range params.NamedChildren() {
+	for child := range params.NamedChildren() {
 		if child == nil || child.Type() != "parameter" {
 			continue
 		}
