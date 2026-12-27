@@ -368,7 +368,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@"+strconv.Itoa(extractorVersions["rust"]); got != want {
 			t.Errorf("Rust extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@2"; got != want {
+		if got, want := merkleSaltFor("Module1.vb"), policySalt+"|vbnet@3"; got != want {
 			t.Errorf("VB.NET extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("include/widget.hxx"), policySalt+"|cpp@9"; got != want {
