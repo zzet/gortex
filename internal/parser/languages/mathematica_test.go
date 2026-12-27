@@ -50,3 +50,25 @@ func TestMathematicaExtractor_EmptyInput(t *testing.T) {
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
 }
+
+func TestMathematicaExtractor_ComparisonIsNoDefinition(t *testing.T) {
+	src := []byte(`f[x_] := x
+h[x_]=x + 1
+k[x_] :=
+  x^2
+m[x_] :=
+n[x_] := x
+g[x] == 2
+p[x] === q[y]
+last[x_] =`)
+	res, err := NewMathematicaExtractor().Extract("eq.wl", src)
+	require.NoError(t, err)
+
+	var functions []string
+	for _, n := range res.Nodes {
+		if n.Kind == graph.KindFunction {
+			functions = append(functions, n.Name)
+		}
+	}
+	assert.ElementsMatch(t, []string{"f", "h", "k", "m", "n", "last"}, functions)
+}

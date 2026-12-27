@@ -281,6 +281,18 @@ func TestRowCountersSeedOnlyMissingDocumentCounts(t *testing.T) {
 // A converted edges table has lost its triggers, so the kept node and edge
 // counts can be stale although they are marked as seeded: count everything.
 func TestRowCountersCountAgainWithoutAnEdgeTrigger(t *testing.T) {
+	for _, tc := range []struct{ name, setup string }{
+		{"missing", ""},
+		{"renamed-table", "CREATE TABLE old_edges (view_gen INTEGER); CREATE TRIGGER generation_row_counts_edges_insert AFTER INSERT ON old_edges BEGIN SELECT 1; END"},
+		{"nodes", "CREATE TRIGGER generation_row_counts_edges_insert AFTER INSERT ON nodes BEGIN SELECT 1; END"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testEdgeCounterReopen(t, tc.setup)
+		})
+	}
+}
+
+func testEdgeCounterReopen(t *testing.T, setup string) {
 	t.Setenv("GORTEX_SQLITE_LAZY_INDEXES", "0")
 	path := filepath.Join(t.TempDir(), "converted.sqlite")
 	s, err := openPristine(t, path)
@@ -292,6 +304,9 @@ func TestRowCountersCountAgainWithoutAnEdgeTrigger(t *testing.T) {
 
 	s.writeMu.Lock()
 	_, err = s.writerDB.ExecContext(t.Context(), `DROP TRIGGER `+rowCountsTable+`_edges_insert`)
+	if err == nil && setup != "" {
+		_, err = s.writerDB.ExecContext(t.Context(), setup)
+	}
 	s.writeMu.Unlock()
 	require.NoError(t, err)
 	// These edges are not counted.

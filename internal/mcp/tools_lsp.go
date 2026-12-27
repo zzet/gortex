@@ -262,7 +262,7 @@ func (s *Server) registerLSPTools() {
 
 	s.addTool(
 		mcp.NewTool("fix_all_in_file",
-			mcp.WithDescription("Loops codeAction → apply → re-collect-diagnostics until convergence. Defaults to {quickfix, source.organizeImports}; pass `kinds` to override. Returns iteration count, total actions applied, files touched, and final diagnostics."),
+			mcp.WithDescription("Loops codeAction → apply → re-collect-diagnostics until convergence. Defaults to {quickfix, source.organizeImports}; pass `kinds` to override. Returns iteration count, total actions applied, files touched, and final diagnostics. If it stops early after changing files, `warning` says why."),
 			mcp.WithString("path", mcp.Required(), mcp.Description("Repo-relative or absolute file path")),
 			mcp.WithString("kinds", mcp.Description("Comma-separated CodeAction kinds. Default: quickfix,source.organizeImports")),
 			mcp.WithNumber("max_iterations", mcp.Description("Cap on apply/re-diagnose cycles (default: 5)")),
@@ -482,17 +482,22 @@ func (s *Server) handleFixAllInFile(ctx context.Context, req mcp.CallToolRequest
 		Context:           ctx,
 	}
 	res, err := provider.FixAllInFile(opts)
-	if err != nil {
+	if err != nil && (res == nil || len(res.FilesTouched) == 0) {
 		return mcp.NewToolResultError(fmt.Sprintf("fix-all failed: %v", err)), nil
 	}
-	return s.respondJSONOrTOON(ctx, req, map[string]any{
+	out := map[string]any{
 		"path":              path,
 		"provider":          provider.Name(),
 		"iterations":        res.Iterations,
 		"applied_actions":   res.AppliedActions,
 		"files_touched":     res.FilesTouched,
 		"final_diagnostics": diagsToWire(res.FinalDiagnostics),
-	})
+	}
+	if err != nil {
+		// The caller has to know which files are no longer what it last read.
+		out["warning"] = fmt.Sprintf("stopped early, the files in files_touched are already changed: %v", err)
+	}
+	return s.respondJSONOrTOON(ctx, req, out)
 }
 
 // lspProviderForPath resolves the right *lsp.Provider for the given
