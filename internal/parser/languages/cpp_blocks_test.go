@@ -28,12 +28,20 @@ func TestScanCppBlocks(t *testing.T) {
 }
 
 func TestCppScopesBefore(t *testing.T) {
-	for src, want := range map[string][]string{
-		"CHECK(throw fmt::name":                   {"fmt"},
-		"API std::string name":                    nil,
-		"return a::Holder<b::c<int>>\n    ::name": {"a", "Holder"},
-		"x = ::a::name":                           {"a"},
+	for _, tc := range []struct {
+		src    string
+		want   []string
+		global bool
+	}{
+		{"CHECK(throw fmt::name", []string{"fmt"}, false},
+		{"API std::string name", nil, false},
+		{"return a::Holder<b::c<int>>\n    ::name", []string{"a", "Holder"}, false},
+		{"x = ::a::name", []string{"a"}, true},
+		{"CHECK(throw ::fmt::name", []string{"fmt"}, true},
+		{"::a::name", []string{"a"}, true},
 	} {
-		assert.Equal(t, want, cppScopesBefore([]byte(src), strings.Index(src, "name")), src)
+		scopes, global := cppScopesBefore([]byte(tc.src), strings.Index(tc.src, "name"))
+		assert.Equal(t, tc.want, scopes, tc.src)
+		assert.Equal(t, tc.global, global, tc.src)
 	}
 }

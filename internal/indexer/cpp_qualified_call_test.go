@@ -353,6 +353,31 @@ func TestCppQualifiedCallEndsInWhatStandsInFront(t *testing.T) {
 			open: true,
 		},
 		{
+			name: "function in another namespace read off the braces",
+			files: map[string]string{
+				"digits.h": "namespace detail {\nint first() {\n#ifdef SMALL\n  }\n#else\n  return 1; }\n#endif\nint count(int) { return 1; }\n}\n",
+				"main.cc":  "#include \"digits.h\"\n\nint run() { return boost::count(1); }\n",
+			},
+			want: nothing,
+		},
+		{
+			name: "leading :: in code the parser misreads",
+			files: map[string]string{
+				"digits.h": "namespace a {\nint count(int) { return 1; }\n}\nnamespace b::a {\nint count(int) { return 2; }\n}\n",
+				"main.cc":  "#include \"digits.h\"\n\nnamespace b {\nint run() { CHECK(throw ::a::count(1), int); return 0; }\n}\n",
+			},
+			want: "digits.h::count",
+		},
+		{
+			name: "own header with the name of another one",
+			files: map[string]string{
+				"lib/mock/util.h": "BEGIN_TESTING\nint Contains(int value) { return value; }\nEND_TESTING\n",
+				"own/util.h":      "int other();\n",
+				"test/main.cc":    "#include \"util.h\"\n\nint run() { return testing::Contains(1); }\n",
+			},
+			want: nothing,
+		},
+		{
 			name: "header that nothing includes",
 			files: map[string]string{
 				"lib/mock/all.h":      "#include <vector>\n",

@@ -403,7 +403,7 @@ type Resolver struct {
 	lastDirIndex                map[string][]graph.FileNodeIdentity
 	// cppIncludeMemo and cppFileMemo hold what cppIncludes found out while the
 	// guard checks one batch of calls.
-	cppIncludeMemo map[[2]string]bool
+	cppIncludeMemo map[string]cppIncludeSet
 	cppFileMemo    map[string]bool
 	// pythonInitMemo memoizes Python package __init__ lookups for re-export
 	// following; it is replaced whenever dirIndex is built, grown or cleared.

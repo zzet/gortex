@@ -227,11 +227,11 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 			case m.Captures["callq.expr"] != nil:
 				expr := m.Captures["callq.expr"]
 				callee := m.Captures["callq.name"].Node
-				scopes, name := cppQualifiedParts(callee, src)
+				scopes, name, global := cppQualifiedParts(callee, src)
 				if name == "" {
 					return
 				}
-				if len(scopes) > 0 && callee.ChildByFieldName("scope") == nil {
+				if len(scopes) > 0 && global {
 					scopes = append([]string{""}, scopes...)
 				}
 				calls = append(calls, cppDeferredCall{
@@ -809,7 +809,7 @@ func extractFuncName(funcNode *sitter.Node, src []byte) string {
 		case "identifier", "field_identifier", "destructor_name", "operator_name":
 			return gc.Content(src)
 		case "qualified_identifier":
-			_, name := cppQualifiedParts(gc, src)
+			_, name, _ := cppQualifiedParts(gc, src)
 			return name
 		}
 	}

@@ -111,7 +111,7 @@ func (r *Resolver) cppQualifiedCandidates(e *graph.Edge, scope cppScope, candida
 	})
 	// A namespace opened by a macro isn't seen, so it is missing in the function.
 	return selectNodes(candidates, func(c *graph.Node) bool {
-		if !isClass && scopeMetaString(c.Meta, MetaScopeNamespace) == "" && !cppNeedsClass(c) {
+		if !isClass && !cppNeedsClass(c) && !cppHasNamespace(c, func(ns string) bool { return ns != "" }) {
 			return true
 		}
 		return cppInNamespace(c, func(ns string) bool {
@@ -210,29 +210,46 @@ func (r *Resolver) cppQualifierGuardKeep(e *graph.Edge, target *graph.Node) bool
 	return r.cppIncludes(r.edgeCallerFile(e), target.FilePath)
 }
 
-// maxCppIncludeFiles caps how many headers cppIncludes looks through.
+// maxCppIncludeFiles caps how many files cppIncludes looks through.
 const maxCppIncludeFiles = 64
 
-// cppIncludes reports whether file includes target, directly or through other
-// headers. An include that isn't linked to its file is looked up next to the
-// including file, and in the folders above it and above target, as one of them
-// is usually on the include path.
-func (r *Resolver) cppIncludes(file, target string) bool {
-	key := [2]string{file, target}
-	if found, ok := r.cppIncludeMemo[key]; ok {
-		return found
-	}
-	found := r.findCppInclude(file, target)
-	if r.cppIncludeMemo == nil {
-		r.cppIncludeMemo = make(map[[2]string]bool)
-	}
-	r.cppIncludeMemo[key] = found
-	return found
+// cppIncludeSet is what a file includes, directly or through other headers.
+type cppIncludeSet struct {
+	files map[string]bool
+	// open holds the headers with a folder in their name, like fmt/format.h, that
+	// aren't near the file including them. They need an include path.
+	open []string
 }
 
-func (r *Resolver) findCppInclude(file, target string) bool {
+// cppIncludes reports whether file includes target, directly or through other
+// headers. A header that isn't found from the including file is looked up in the
+// folders above target, as one of them is usually on the include path.
+func (r *Resolver) cppIncludes(file, target string) bool {
 	files := []string{file}
-	seen := map[string]bool{file: true}
+	for i := 0; i < len(files) && i < maxCppIncludeFiles; i++ {
+		set := r.cppIncludesOf(files[i])
+		if set.files[target] {
+			return true
+		}
+		for _, header := range set.open {
+			found := r.cppHeaderNear(header, target)
+			if found == target {
+				return true
+			}
+			if found != "" && !slices.Contains(files, found) {
+				files = append(files, found)
+			}
+		}
+	}
+	return false
+}
+
+func (r *Resolver) cppIncludesOf(file string) cppIncludeSet {
+	if set, ok := r.cppIncludeMemo[file]; ok {
+		return set
+	}
+	set := cppIncludeSet{files: map[string]bool{}}
+	files := []string{file}
 	for i := 0; i < len(files) && i < maxCppIncludeFiles; i++ {
 		for _, imp := range r.callerOutEdges(files[i]) {
 			if imp == nil || imp.Kind != graph.EdgeImports {
@@ -242,35 +259,38 @@ func (r *Resolver) findCppInclude(file, target string) bool {
 			if IsCppStdlibHeader(header) {
 				continue
 			}
-			var paths []string
-			if header == imp.To {
-				paths = []string{header}
-			} else {
-				for _, near := range []string{files[i], target} {
-					for dir := path.Dir(near); ; dir = path.Dir(dir) {
-						paths = append(paths, path.Join(dir, header))
-						if dir == "." || dir == "/" {
-							break
-						}
-					}
-				}
+			found := header
+			if header != imp.To {
+				found = r.cppHeaderNear(header, files[i])
 			}
-			for _, p := range paths {
-				if p == target {
-					return true
+			switch {
+			case found == "":
+				if strings.Contains(header, "/") && !slices.Contains(set.open, header) {
+					set.open = append(set.open, header)
 				}
-				if seen[p] {
-					break
-				}
-				if r.isCppFile(p) {
-					seen[p] = true
-					files = append(files, p)
-					break
-				}
+			case !set.files[found]:
+				set.files[found] = true
+				files = append(files, found)
 			}
 		}
 	}
-	return false
+	if r.cppIncludeMemo == nil {
+		r.cppIncludeMemo = make(map[string]cppIncludeSet)
+	}
+	r.cppIncludeMemo[file] = set
+	return set
+}
+
+// cppHeaderNear looks for header next to file and in the folders above it.
+func (r *Resolver) cppHeaderNear(header, file string) string {
+	for dir := path.Dir(file); ; dir = path.Dir(dir) {
+		if found := path.Join(dir, header); r.isCppFile(found) {
+			return found
+		}
+		if dir == "." || dir == "/" {
+			return ""
+		}
+	}
 }
 
 // isCppFile reports whether file is a file of the project.
