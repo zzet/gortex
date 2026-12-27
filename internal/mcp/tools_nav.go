@@ -404,7 +404,7 @@ func (s *Server) navRead(ctx context.Context, req mcp.CallToolRequest, eng engin
 	if resolveErr != nil {
 		return mcp.NewToolResultError(resolveErr.Error()), nil
 	}
-	source, startLine, _, err := s.readServedLinesForCtx(ctx, absPath, node.StartLine, node.EndLine, 0)
+	source, startLine, _, err := s.readServedNodeLines(ctx, node, absPath)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("nav read: could not read source: %v", err)), nil
 	}

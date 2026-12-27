@@ -29,6 +29,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/zzet/gortex/internal/analyzer"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/resolver"
 	"go.uber.org/zap"
 )
@@ -97,8 +98,10 @@ func (p *serverSourceProvider) fileBody(abs string) (string, bool) {
 		p.cache[abs] = ""
 		return "", false
 	}
-	p.cache[abs] = string(raw)
-	return string(raw), true
+	// The text goes into a prompt for the configured LLM: withhold secrets first.
+	body := p.s.redactForRead("", abs, string(indexer.DecodeUTF16Source(raw)))
+	p.cache[abs] = body
+	return body, true
 }
 
 // handleAnalyzeTemporalVerify runs the LLM cleaning pass over the active

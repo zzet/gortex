@@ -74,8 +74,9 @@ func (s *Server) buildSymbolCFG(ctx context.Context, id string) (*symbolCFG, err
 	resolved := *node
 	resolved.StartLine, resolved.EndLine = ns.startLine, ns.endLine
 	node = &resolved
-	source, fromLine, _, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, 0)
-	c, err := cfg.Build([]byte(source), node.Language, cfg.Options{
+	source, fromLine, _, _ := extractLinesFromContent(s.readableFile(node.Language, node.FilePath, false, ns.content), ns.startLine, ns.endLine, 0)
+	// The statements carry source text, shortened: withhold secrets first.
+	c, err := cfg.Build([]byte(s.redactNodeForRead(node, source)), node.Language, cfg.Options{
 		LineOffset: fromLine - 1,
 		FuncName:   node.Name,
 	})
