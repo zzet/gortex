@@ -117,6 +117,7 @@ type parsedSignature struct {
 
 	rust        *rustparams.Shape
 	declaration *graph.Node // Rust import scope; proposals share the indexed node
+	traitMove   *rustTraitMove
 }
 
 func (s *parsedSignature) sameArity(other *parsedSignature) bool {
@@ -175,6 +176,11 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 		imports := rustContractImports(g, node, cache)
 		oldSig, oldOK := result.contractSignature(node, stored, "indexed", imports)
 		newSig, newOK := result.contractSignature(node, change.NewSignature, "proposed", imports)
+		if newSig.traitMove != nil {
+			// Later checks that read change.NewSignature see the inner
+			// method signature, not the impl wrapper.
+			change.NewSignature = newSig.traitMove.Signature
+		}
 
 		// For a function/method, summarise how its call sites consume
 		// the return value — the sites that bind / return / branch on the
@@ -288,6 +294,10 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 			}
 		}
 
+		if newSig.traitMove != nil {
+			result.checkRustTraitMove(g, node, &newSig, newSig.traitMove, cache, callerSG.Edges)
+		}
+
 		if node.Language == "rust" {
 			violations, errors := len(result.Violations), len(result.Errors)
 			if node.Kind == graph.KindMethod {
@@ -344,12 +354,28 @@ func (r *VerifyResult) contractSignature(node *graph.Node, sig, side string, imp
 	if node.Language != "rust" {
 		return parseSignature(sig), true
 	}
+	var traitMove *rustTraitMove
+	if side == "proposed" && node.Kind == graph.KindMethod && node.Meta["trait_decl"] != "true" {
+		if move, reason, candidate := parseRustTraitMove(sig); candidate {
+			if reason != "" {
+				r.addUnknown(fmt.Sprintf("%s: proposed Rust trait move is malformed: %s; expected impl <Trait> for <Owner> { fn %s(...) }", node.ID, reason, node.Name))
+				return parsedSignature{}, false
+			}
+			if why := move.mismatchReason(node); why != "" {
+				r.addUnknown(fmt.Sprintf("%s: proposed Rust trait move %s", node.ID, why))
+				return parsedSignature{}, false
+			}
+			traitMove = &move
+			sig = move.Signature
+		}
+	}
 	foreign, _ := node.Meta["external"].(bool)
 	shape, ok := rustparams.ParseWithImports(sig, foreign, imports)
 	if !ok {
 		r.addUnknown(fmt.Sprintf("%s: %s Rust signature arity unknown", node.ID, side))
 	}
-	return parsedSignature{Params: shape.Types, typeKeys: shape.Keys, rust: &shape, declaration: node, variadic: shape.Variadic}, ok
+	parsed := parsedSignature{Params: shape.Types, typeKeys: shape.Keys, rust: &shape, declaration: node, variadic: shape.Variadic, traitMove: traitMove}
+	return parsed, ok
 }
 
 // addUnknown reports a signature once: an implementor is read again for every

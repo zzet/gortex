@@ -1168,6 +1168,8 @@ Identical concurrent `detect_changes` calls on a repository's primary checkout s
 
 `verify_change` checks functions and methods. For a Rust struct or enum, pass the proposed declaration in `new_signature` to check the shape against indexed uses. Other unsupported symbols are reported in `errors`.
 
+To move a Rust inherent method into a trait implementation, use the existing method’s `symbol_id` and pass a single-method block such as `impl Gate for Book { fn ready(&self) -> bool { true } }` in `new_signature`. A matching parameter list alone does not establish that the method satisfies the trait or that the trait is in scope at each caller.
+
 | Tool | Description |
 |------|-------------|
 | `verify_change` | Check proposed signature changes against callers and interface implementors. In every language, `clean` is false if there are violations or verification errors (for example, an unknown symbol ID). Rust counts explicit arguments, excluding `self`; `errors` identifies signatures whose arity is unknown, which in every language includes a missing one, and no violation is derived from them. |
