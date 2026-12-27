@@ -333,3 +333,83 @@ subroutine tail
 		"send calls pack @9", "open_ended calls one @13", "next calls two @15", "tail calls three @21",
 	}, edges)
 }
+
+func TestFortranExtractor_ColumnsAfter72AreNoCodeInFixedForm(t *testing.T) {
+	src := ""
+	for i, line := range []string{
+		"      PROGRAM P",
+		"      CALL FOO",
+		"      CALL A_LONG_NAME_THAT_ENDS_IN_COLUMN_72_AND_GOES_ON_IN_THE_NEXT_LI",
+		"     1NE(X)",
+		"      CALL",
+		"     1BAR(X)",
+		"      END",
+		"      SUBROUTINE FOO",
+		"\tCALL BAR(1)",
+		"C     A COMMENT",
+		"      END",
+		"      MODULE M",
+		"      END",
+	} {
+		// The sequence number of the punched card.
+		width := 72
+		if line[0] == '\t' {
+			width = 67
+		}
+		src += fmt.Sprintf("%-*s%08d\n", width, line, i*10)
+	}
+	for _, path := range []string{"a.f", "a.FOR"} {
+		defs, edges := fortranOutline(t, path, src)
+		assert.Equal(t, []string{"program P 1-7", "subroutine FOO 8-11", "module M 12-13"}, defs)
+		assert.Equal(t, []string{
+			"P calls FOO @2", "P calls A_LONG_NAME_THAT_ENDS_IN_COLUMN_72_AND_GOES_ON_IN_THE_NEXT_LINE @3",
+			"P calls BAR @5", "FOO calls BAR @9",
+		}, edges)
+	}
+}
+
+func TestFortranExtractor_ContinuedWords(t *testing.T) {
+	defs, edges := fortranOutline(t, "a.f90", `pure&
+subroutine one(a)
+  call&
+    two(a)
+  call th&
+    &ree(a)
+end &
+  & subroutine one
+`)
+	assert.Equal(t, []string{"subroutine one 1-8"}, defs)
+	assert.Equal(t, []string{"one calls two @3", "one calls three @5"}, edges)
+}
+
+func TestFortranExtractor_AMacroBeforeAHeader(t *testing.T) {
+	defs, _ := fortranOutline(t, "a.F90", `PURE_ON_CPU function f(x)
+end function
+DEVICE elemental real(dp) function g(x)
+end function
+DEVICE subroutine s
+end subroutine
+`)
+	assert.Equal(t, []string{"function f 1-2", "function g 3-4", "subroutine s 5-6"}, defs)
+}
+
+// Two procedures can have the same name when they are inside different ones.
+func TestFortranExtractor_InternalProceduresWithTheSameName(t *testing.T) {
+	defs, edges := fortranOutline(t, "a.f90", `subroutine a
+contains
+  subroutine helper
+    call one()
+  end subroutine
+end subroutine
+subroutine b
+contains
+  subroutine helper
+    call two()
+  end subroutine
+end subroutine
+`)
+	assert.Equal(t, []string{
+		"subroutine a 1-6", "subroutine helper 3-5", "subroutine b 7-12", "subroutine helper 9-11",
+	}, defs)
+	assert.Equal(t, []string{"helper calls one @4", "helper_L9 calls two @10"}, edges)
+}

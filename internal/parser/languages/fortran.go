@@ -21,7 +21,7 @@ const (
 	fortranTypeSpec = `(?:integer|real|logical|complex|character|byte|double\s*precision|double\s*complex|type|class)` +
 		`(?:\s*\*\s*\d+|\s*\*?\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))?`
 	fortranPrefix = `(?i)^(?:(?:pure|impure|simple|elemental|recursive|non_recursive|module|attributes\s*\([^()]*\)|` +
-		fortranTypeSpec + `)\s*)*`
+		fortranTypeSpec + `)\s*|\w+\s+)*` // or a macro
 )
 
 var (
@@ -66,6 +66,21 @@ func fortranFixedForm(filePath string) bool {
 	return false
 }
 
+// fortranCard returns the columns of a line that the compiler reads in fixed
+// form. The ones from 73 on often hold a sequence number.
+func fortranCard(line string) string {
+	column := 0
+	for i := 0; i < len(line); i++ {
+		if column++; line[i] == '\t' && column < 6 {
+			column = 6
+		}
+		if column > 72 {
+			return line[:i]
+		}
+	}
+	return line
+}
+
 func fortranStatements(lines []string, fixed bool) []fortranStatement {
 	var out []fortranStatement
 	var text strings.Builder
@@ -81,14 +96,19 @@ func fortranStatements(lines []string, fixed bool) []fortranStatement {
 		text.Reset()
 		quote = 0
 	}
-	continues := false
+	continues, full := false, false // full: the line before has text up to column 72
 	for i, line := range lines {
+		if fixed {
+			line = fortranCard(line)
+		}
 		line = strings.TrimRight(line, " \t\r")
 		body := strings.TrimLeft(line, " \t")
 		if body == "" || body[0] == '#' {
 			continue
 		}
+		splits := false // a continuation line can go on in the middle of a word
 		if fixed {
+			splits = full
 			if line[0] == 'c' || line[0] == 'C' || line[0] == '*' {
 				continue
 			}
@@ -107,13 +127,15 @@ func fortranStatements(lines []string, fixed bool) []fortranStatement {
 			// A comment line can be between the lines of a statement.
 			continue
 		} else if continues && body[0] == '&' {
-			body = body[1:]
+			body, splits = body[1:], true
 		}
 		if !continues {
 			flush()
 			start = i + 1
+		} else if quote == 0 && !splits {
+			text.WriteByte(' ')
 		}
-		last = i + 1
+		last, full = i+1, len(line) >= 72
 		continues = !fixed && strings.HasSuffix(body, "&")
 		for k := 0; k < len(body); k++ {
 			c := body[k]
@@ -164,6 +186,7 @@ func (e *FortranExtractor) Extract(filePath string, src []byte) (*parser.Extract
 	}
 	result.Nodes = append(result.Nodes, fileNode)
 
+	seen := make(map[string]bool)
 	var stack []*fortranScope
 	var defined, declared []*graph.Node
 	top := func() *fortranScope {
@@ -205,7 +228,8 @@ func (e *FortranExtractor) Extract(filePath string, src []byte) (*parser.Extract
 			}
 			if parent := top(); parent != nil && parent.kind == "interface" {
 				declared = append(declared, scope.node)
-			} else {
+			} else if id, ok := disambiguateID(seen, scope.node.ID, line); ok {
+				scope.node.ID = id
 				defined = append(defined, scope.node)
 			}
 		}
@@ -275,12 +299,13 @@ func (e *FortranExtractor) Extract(filePath string, src []byte) (*parser.Extract
 	closeTo(0, len(lines))
 
 	// A definition goes before a declaration in an interface.
-	seen := make(map[string]bool)
-	for _, node := range append(defined, declared...) {
-		if seen[node.ID] {
-			continue
+	for _, node := range declared {
+		if !seen[node.ID] {
+			seen[node.ID] = true
+			defined = append(defined, node)
 		}
-		seen[node.ID] = true
+	}
+	for _, node := range defined {
 		result.Nodes = append(result.Nodes, node)
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: fileNode.ID, To: node.ID, Kind: graph.EdgeDefines,
