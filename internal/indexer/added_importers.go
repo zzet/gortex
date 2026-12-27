@@ -31,6 +31,43 @@ type addedFileNames struct {
 	names map[string]string   // names of paths (see add) and an added file with each
 }
 
+// Keep the old package nodes until all manifest writes in the pass land.
+// A previously absent package is evidence too.
+func (idx *Indexer) cargoPackagesBefore(changed, deleted []string) map[string]*graph.Node {
+	var before map[string]*graph.Node
+	for _, files := range [][]string{changed, deleted} {
+		for _, file := range files {
+			if filepath.Base(file) != "Cargo.toml" {
+				continue
+			}
+			if before == nil {
+				before = make(map[string]*graph.Node)
+			}
+			id := idx.prefixPath(idx.relKey(file)) + "::[package]"
+			before[id] = idx.graph.GetNode(id)
+		}
+	}
+	return before
+}
+
+func (idx *Indexer) cargoExampleImporters(before map[string]*graph.Node) []string {
+	importers := make(map[string]struct{})
+	for file := range resolver.RustExampleDependents(idx.graph, idx.repoPrefix, before) {
+		rel, own := strings.CutPrefix(file, idx.prefixPath(""))
+		if !own {
+			continue
+		}
+		abs := filepath.Join(idx.rootPath, filepath.FromSlash(rel))
+		if idx.importerOnDisk(abs) {
+			importers[abs] = struct{}{}
+		}
+	}
+	if len(importers) == 0 {
+		return nil
+	}
+	return idx.forceImporterReads(importers)
+}
+
 // importersOfAddedFiles returns the absolute paths of the files with an import that led nowhere
 // and that means a file which the batch has added by now, and has them read again whatever their
 // fingerprints say. The files that the batch has read already are left out: their imports are
@@ -93,6 +130,10 @@ func (idx *Indexer) importersOfAddedFiles(read []string) []string {
 			}
 		}
 	}
+	return idx.forceImporterReads(importers)
+}
+
+func (idx *Indexer) forceImporterReads(importers map[string]struct{}) []string {
 	forced := maps.Clone(importers)
 	maps.Copy(forced, idx.forcedReparse)
 	idx.forcedReparse = forced

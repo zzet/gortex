@@ -171,6 +171,7 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 ) (DerivedInvalidationPlan, []string, []string, []string) {
 	idx.loadFileIndexFailures()
 	defer idx.flushFileIndexFailures()
+	cargoBefore := idx.cargoPackagesBefore(staleFiles, deletedFiles)
 	// A deletion's restub and eviction rewrite bindings; a deferred
 	// resolution fence lands before the first of them (and before the
 	// contract journal below opens). Deletions are rare, so this stays a
@@ -295,7 +296,7 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 	}
 
 	passPlan, reparsed, failed, versionChanged := idx.reindexIncrementalStalePass(
-		staleFiles, markerBatch, surfaceFirstVersionChange,
+		staleFiles, markerBatch, surfaceFirstVersionChange, cargoBefore,
 	)
 	invalidation.Merge(passPlan)
 	if refused := idx.batchRefusal(); refused != nil {
@@ -358,7 +359,7 @@ func (idx *Indexer) reindexIncrementalFilesBatched(
 		}
 	}
 	retryPlan, retryReparsed, retryFailed, retryVersionChanged := idx.reindexIncrementalStalePass(
-		retryPaths, markerBatch, false,
+		retryPaths, markerBatch, false, idx.cargoPackagesBefore(retryPaths, nil),
 	)
 	invalidation.Merge(retryPlan)
 	reparsed = appendUniqueSorted(reparsed, retryReparsed...)
@@ -390,6 +391,7 @@ func (idx *Indexer) reindexIncrementalStalePass(
 	files []string,
 	markerBatch *reparsePendingEnrichmentBatch,
 	acceptPreparedSnapshot bool,
+	cargoBefore map[string]*graph.Node,
 ) (DerivedInvalidationPlan, []string, []string, []string) {
 	var plan DerivedInvalidationPlan
 	var reparsed, failed, versionChanged []string
@@ -401,7 +403,11 @@ func (idx *Indexer) reindexIncrementalStalePass(
 		}
 		if start == len(files) && !withImporters {
 			withImporters = true
-			files = append(files[:start:start], idx.importersOfAddedFiles(append(read, files...))...)
+			more := idx.importersOfAddedFiles(append(read, files...))
+			if len(cargoBefore) != 0 {
+				more = appendUniqueSorted(more, idx.cargoExampleImporters(cargoBefore)...)
+			}
+			files = append(files[:start:start], more...)
 		}
 		if start == len(files) {
 			break

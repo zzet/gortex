@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -145,6 +146,72 @@ func rustExampleRootInPackage(pkg *graph.Node, pkgRoot, rel string) string {
 		return ""
 	}
 	return path.Join(pkgRoot, "examples", stem)
+}
+
+// RustExampleDependents selects the files to rebind after Cargo target
+// changes. Ordinary manifest edits need no Rust path or edge reads. Only
+// files whose target changed and callers of their declarations (including
+// already-open calls) need fresh evidence.
+func RustExampleDependents(g graph.Store, repo string, before map[string]*graph.Node) map[string]struct{} {
+	roots := make(map[string]struct{})
+	manual := func(n *graph.Node) bool { return n != nil && n.Meta["cargo_autoexamples"] == false }
+	for id, old := range before {
+		now := g.GetNode(id)
+		if manual(old) != manual(now) || !slices.Equal(cargoExamplePaths(old), cargoExamplePaths(now)) {
+			roots[path.Dir(id)] = struct{}{}
+		}
+	}
+	if len(roots) == 0 {
+		return nil
+	}
+	prior := func(id string) *graph.Node {
+		if pkg, ok := before[id]; ok {
+			return pkg
+		}
+		return g.GetNode(id)
+	}
+	var old, current rustExampleCache
+	files := make(map[string]struct{})
+	for _, file := range graph.ReadRepoFilePaths(g, repo, "", nil, []string{".rs"}) {
+		for dir := path.Dir(file); ; dir = path.Dir(dir) {
+			if _, changed := roots[dir]; changed {
+				if old.classify(repo, file, prior) != current.classify(repo, file, g.GetNode) {
+					files[file] = struct{}{}
+				}
+				break
+			}
+			if dir == "." || dir == "/" {
+				break
+			}
+		}
+	}
+	if len(files) == 0 {
+		return nil
+	}
+	keys := make(map[string]struct{})
+	for _, nodes := range g.GetFileNodesByPaths(slices.Collect(maps.Keys(files))) {
+		for _, n := range nodes {
+			if n.Kind != graph.KindMethod && n.Kind != graph.KindFunction {
+				continue
+			}
+			keys[n.ID] = struct{}{}
+			for _, id := range graph.UnresolvedNameCandidateIDs(n) {
+				keys[id] = struct{}{}
+			}
+			keys[graph.FnValuePlaceholderMarker+n.Name] = struct{}{}
+			if repo != "" {
+				keys[repo+"::"+graph.FnValuePlaceholderMarker+n.Name] = struct{}{}
+			}
+		}
+	}
+	for _, edges := range g.GetInEdgesByNodeIDs(slices.Collect(maps.Keys(keys))) {
+		for _, e := range edges {
+			if (e.Kind == graph.EdgeCalls || e.Kind == graph.EdgeReferences) && strings.HasSuffix(e.FilePath, ".rs") {
+				files[e.FilePath] = struct{}{}
+			}
+		}
+	}
+	return files
 }
 
 // rustDeclaredExampleRoot maps a file declared by [[example]] (or a module
