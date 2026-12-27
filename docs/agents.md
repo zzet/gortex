@@ -713,9 +713,10 @@ layouts.
 
 **OpenCode 2:** use the same executable for the server and hook. Keep just
 one registration; the hook cannot verify which server ran an ambiguous call.
-Load the installed `gortex.js` from OpenCode 2's `plugins/` directory (plural),
-or put it in a local plugin directory as `index.js` and list the directory
-in `plugins`. See [MCP servers](https://opencode.ai/docs/mcp-servers/) and
+OpenCode 2 loads plugins from both `plugin/` and `plugins/`, so the
+installed `~/.config/opencode/plugin/gortex.js` works as it is. For a plugin
+file you add yourself, OpenCode prefers `plugins/`; you can also put it in a
+local plugin directory as `index.js` and list the directory in `plugins`. See [MCP servers](https://opencode.ai/docs/mcp-servers/) and
 [plugin loading](https://opencode.ai/docs/plugins/).
 
 ### openclaw

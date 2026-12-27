@@ -379,22 +379,32 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 		return nil
 	}
 	v := reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
-	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v) || slices.Contains(v.openAt, e.Line)) {
+	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v.semanticMeta) || slices.Contains(v.openAt, e.Line)) {
 		return nil
 	}
 	return v
 }
 
-// goReuseFormMismatch keeps a bare Go call from stealing a same-caller
-// package-qualified binding (which carries go_selector or go_import).
-func goReuseFormMismatch(e *graph.Edge, v *reuseVal) bool {
-	if !strings.HasSuffix(e.FilePath, ".go") || len(v.semanticMeta) == 0 {
+// goReuseFormMismatch keeps a Go call from stealing a same-caller binding that
+// was written with another package. priorMeta is the Meta of that binding, with
+// the package in go_selector or go_import. Bindings are looked up by name, so
+// `log.Error` and `web.Error` look alike, and so does a bare `Error`. A binding
+// without such a note may still be taken.
+func goReuseFormMismatch(e *graph.Edge, priorMeta map[string]any) bool {
+	if !strings.HasSuffix(e.FilePath, ".go") || len(priorMeta) == 0 {
 		return false
 	}
-	if strings.ContainsAny(graph.UnresolvedName(e.To), ".:") {
+	name := graph.UnresolvedName(e.To)
+	written, qualified := strings.CutPrefix(name, "extern::")
+	if !qualified && strings.ContainsAny(name, ".:") {
 		return false
 	}
-	return v.semanticMeta["go_selector"] != nil || v.semanticMeta["go_import"] != nil
+	for _, key := range reuseCarriedMetaKeys {
+		if noted := priorMeta[key]; noted != nil && (!qualified || noted != written) {
+			return true
+		}
+	}
+	return false
 }
 
 // otherGoForm reports a pending Go reference that is written in a form which
