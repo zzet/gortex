@@ -25,9 +25,10 @@ type lowerLayerMethods struct {
 	failed     atomic.Pointer[error] // the first read that failed; it fails the build
 }
 
-// layerMethodLookupBelow returns nil where the pass must not ask: an index of
-// the whole tree has nothing below it, and a save keeps the links of the
-// commit it stands on.
+// layerMethodLookupBelow returns nil where the pass doesn't ask: an index of
+// the whole tree has nothing below it, and a save of source files keeps the
+// links of the commit it stands on. A save that also changes go.mod resolves
+// again without this lookup and can still make such a link.
 func layerMethodLookupBelow(ctx context.Context, req BuildRequest, plan buildPlan) *lowerLayerMethods {
 	if req.Base == nil || req.Identity.GenerationKind == DirtyLayerGenerationKind || layerBaseIsEmpty(req.Base) {
 		return nil
