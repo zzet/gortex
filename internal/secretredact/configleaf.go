@@ -121,15 +121,16 @@ var (
 	tfstateValuePattern = regexp.MustCompile(`("value"[ \t]*:[ \t]*")((?:[^"\\]|\\.)*)(")`)
 	// ppkPrivatePattern matches the private block of a PuTTY key file.
 	ppkPrivatePattern = regexp.MustCompile(`(?s)(Private-Lines:[^\n]*\n)(.*?)(\nPrivate-MAC|\z)`)
-	// kubeSecretPattern recognises a Kubernetes Secret manifest.
-	kubeSecretPattern = regexp.MustCompile(`(?m)^kind:[ \t]*Secret[ \t]*$`)
+	// kubeSecretPattern recognises a Kubernetes Secret manifest, in YAML or JSON,
+	// on its own or as an item of a list; group 1 is what precedes the key.
+	kubeSecretPattern = regexp.MustCompile(`(?m)^([ \t]*(?:- )?)["']?kind["']?[ \t]*:[ \t]*["']?Secret["']?[ \t]*,?[ \t]*(?:#.*)?\r?$`)
 	// yamlKeyOnlyPattern matches a mapping key whose value is on the next
 	// lines (`password:`, `password: |`, `"password":`, `"password": {`);
 	// group 1 is the indent, group 2 the key.
 	yamlKeyOnlyPattern = regexp.MustCompile(`^([ \t]*)(?:- |\{[ \t]*)?["']?([A-Za-z0-9_.-]+)["']?[ \t]*:[ \t]*(?:[|>][-+0-9]*|[{\[])?[ \t]*(?:#.*)?$`)
 	// yamlDataPattern matches a Secret's data: / stringData: key; group 2 is
 	// the key.
-	yamlDataPattern = regexp.MustCompile(`^([ \t]*)(data|stringData)[ \t]*:[ \t]*$`)
+	yamlDataPattern = regexp.MustCompile(`^([ \t]*(?:- )?)["']?(data|stringData)["']?[ \t]*:[ \t]*(?:\{[ \t]*)?(?:#.*)?$`)
 	// yamlEntryPattern splits an indented line into indent, an optional list
 	// marker and / or key, and the value.
 	yamlEntryPattern = regexp.MustCompile(`^([ \t]*)((?:- )?(?:["']?[A-Za-z0-9_.-]+["']?[ \t]*:[ \t]*)?)(.*)$`)
@@ -171,8 +172,67 @@ func ConfigLeaf(path, body string) (string, int) {
 		// while keeping the file's line count so windowed offsets stay aligned.
 		return redactBareKeyMaterialLines(out), 1
 	}
-	out, n = redactFollowingLines(out, kubeSecretPattern.MatchString(out))
+	out, n = redactFollowingLines(out)
 	return out, hits + n
+}
+
+// kubeSecretData returns the lines with the data: and stringData: keys of the
+// Secrets in lines: the keys next to a `kind: Secret`. An API description that
+// only names the kind has none. For a manifest that is not nested, all is true
+// and every such key of the file counts.
+func kubeSecretData(lines []string) (at map[int]bool, all bool) {
+	at = map[int]bool{}
+	for i, line := range lines {
+		if !strings.Contains(line, "Secret") {
+			continue
+		}
+		m := kubeSecretPattern.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		column := len(m[1])
+		if column == 0 {
+			return nil, true
+		}
+		mark := func(j int) {
+			if d := yamlDataPattern.FindStringSubmatch(strings.TrimSuffix(lines[j], "\r")); d != nil && len(d[1]) == column {
+				at[j] = true
+			}
+		}
+		// Up to the first line of the object, which can be a list item.
+		for j := i; j >= 0; j-- {
+			indent, item, blank := lineIndent(lines[j])
+			if blank {
+				continue
+			}
+			if indent < column && (!item || indent+2 < column) {
+				break
+			}
+			mark(j)
+			if item && indent+2 == column {
+				break
+			}
+		}
+		for j := i + 1; j < len(lines); j++ {
+			indent, _, blank := lineIndent(lines[j])
+			if blank {
+				continue
+			}
+			if indent < column {
+				break
+			}
+			mark(j)
+		}
+	}
+	return at, false
+}
+
+// lineIndent returns the width of a line's leading space, whether a list item
+// starts there, and whether the line is empty or a comment.
+func lineIndent(line string) (indent int, item, blank bool) {
+	rest := strings.TrimLeft(line, " \t")
+	indent = len(line) - len(rest)
+	return indent, strings.HasPrefix(rest, "- "), strings.TrimSpace(rest) == "" || rest[0] == '#'
 }
 
 // NeedsWholeFileRedaction reports whether a full non-binary file buffer may
@@ -207,7 +267,7 @@ func NeedsWholeFileRedaction(path string, raw []byte, configLeaf bool) bool {
 	if bytes.IndexByte(raw, ':') < 0 {
 		return false
 	}
-	if bytes.Contains(raw, []byte("kind:")) && kubeSecretPattern.Match(raw) {
+	if bytes.Contains(raw, []byte("Secret")) && kubeSecretPattern.Match(raw) {
 		return true
 	}
 	return hasMultilineCredentialKey(raw)
@@ -369,8 +429,9 @@ func redactFields(s, sep string, f int, count func(int)) string {
 // tokens), and every value under a Secret's data: or stringData:. Lines indented deeper than the key (or list items at its
 // indent) are its value; a nested `key: value` under a credential key is left
 // to the assignment pass.
-func redactFollowingLines(s string, kubeSecret bool) (string, int) {
+func redactFollowingLines(s string) (string, int) {
 	lines := strings.Split(s, "\n")
+	secretData, everyData := kubeSecretData(lines)
 	hits := 0
 	// The end of the last value handled for a credential key and for data:. A key
 	// inside such a value needs no pass of its own, and one for every item of a
@@ -388,7 +449,7 @@ func redactFollowingLines(s string, kubeSecret bool) (string, int) {
 				continue
 			}
 			indent = m[1]
-		} else if m := yamlDataPattern.FindStringSubmatch(line); kubeSecret && m != nil {
+		} else if m := yamlDataPattern.FindStringSubmatch(line); m != nil && (everyData || secretData[i]) {
 			if i < dataEnd {
 				continue
 			}
