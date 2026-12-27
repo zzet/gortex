@@ -250,6 +250,11 @@ func TestStaleLangsDetection(t *testing.T) {
 			snapshotJSON(t, map[string]int{"php": 1})); !reflect.DeepEqual(got, []string{"php"}) {
 			t.Errorf("stored PHP structural-edge version = %v, want [php]", got)
 		}
+		// PHP full names and CSS import paths changed what an index holds.
+		if got := ExtractorVersionStaleLangs(
+			snapshotJSON(t, map[string]int{"php": 7}, "css")); !reflect.DeepEqual(got, []string{"css", "php"}) {
+			t.Errorf("stored pre-nullable PHP and CSS versions = %v, want [css php]", got)
+		}
 		// A store extracted before the generic-call fix must re-extract:
 		// until then, every call spelling explicit type arguments is missing
 		// from its graph entirely, and no content change will trigger it.
@@ -363,7 +368,7 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("C# extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
-		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@7"; got != want {
+		if got, want := merkleSaltFor("src/Handler.php"), policySalt+"|php@8"; got != want {
 			t.Errorf("PHP extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("src/lib.rs"), policySalt+"|rust@"+strconv.Itoa(extractorVersions["rust"]); got != want {
