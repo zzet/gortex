@@ -342,7 +342,7 @@ func TestStaleLangsDetection(t *testing.T) {
 			"app.dart":     policySalt + "|dart@3",
 			"Client.swift": policySalt + "|swift@4",
 			"Client.scala": policySalt + "|scala@5",
-			"index.htm":    policySalt + "|html@3",
+			"index.htm":    policySalt + "|html@4",
 			"_helpers.tpl": policySalt + "|helm@2",
 		} {
 			if got := merkleSaltFor(path); got != want {
