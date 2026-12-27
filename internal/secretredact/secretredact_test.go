@@ -33,6 +33,12 @@ func TestConfigLeafRedactsCredentialForms(t *testing.T) {
 		{"k8s secret, quoted kind", "secret.yaml", "\"kind\": \"Secret\"\ndata:\n  tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
 		{"k8s secret in a list", "secrets.yaml", "kind: List\nitems:\n  - apiVersion: v1\n    kind: Secret\n    data:\n      tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
 		{"k8s secret in a list, data first", "secrets.yaml", "kind: List\nitems:\n- data:\n    tls.crt: S3ViZURhdGFWYWx1ZQ==\n  kind: Secret\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret in a list, wide marker", "secrets.yaml", "kind: List\nitems:\n-   kind: Secret\n    data:\n      tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret in a list, template lines", "secrets.yaml", "items:\n  - kind: Secret\n{{- if .Values.tls }}\n    data:\n{{- end }}\n      tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret, data on one line", "secret.yaml", "kind: Secret\nstringData: {tls.crt: S3ViZURhdGFWYWx1ZQ==}\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret, data with an anchor", "secret.yaml", "kind: Secret\ndata: &d\n  tls.crt: S3ViZURhdGFWYWx1ZQ==\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret as JSON, data on one line", "secret.json", "{\n  \"kind\": \"Secret\",\n  \"data\": {\"tls.crt\": \"S3ViZURhdGFWYWx1ZQ==\"}\n}\n", "S3ViZURhdGFWYWx1ZQ"},
+		{"k8s secret as JSON, data begun on the line", "secret.json", "{\n  \"kind\": \"Secret\",\n  \"data\": {\"a\": \"b\",\n    \"tls.crt\": \"S3ViZURhdGFWYWx1ZQ==\"}\n}\n", "S3ViZURhdGFWYWx1ZQ"},
 		{"k8s secret as JSON", "secret.json", "{\n  \"apiVersion\": \"v1\",\n  \"kind\": \"Secret\",\n  \"data\": {\n    \"tls.crt\": \"S3ViZURhdGFWYWx1ZQ==\"\n  }\n}\n", "S3ViZURhdGFWYWx1ZQ"},
 		{"k8s secret stringData", "secret.yaml", "kind: Secret\nstringData:\n  conn: plain-text-value-123\n", "plain-text-value-123"},
 		{"basic auth header", "c.yaml", "headers:\n  Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==\n", "dXNlcjpwYXNzd29yZDEyMw"},
@@ -118,6 +124,9 @@ func TestConfigLeafKeepsNonSecrets(t *testing.T) {
 		"password:\n  # set via env\n",
 		"secrets:\n  - name: db\n    key: password\n",
 		"kind: ConfigMap\ndata:\n  color: blue-green-teal\n",
+		"kind: Secret\ndata: {}\n",
+		"kind: Secret\ndata: {{ .Values.data }}\n",
+		"kind: List\nitems:\n  - kind: Secret\n    metadata:\n      name: demo\n  - kind: ConfigMap\n    data:\n      color: blue-green-teal\n",
 		"{\n  \"schema\": {\n    \"properties\": {\n      \"data\": {\n        \"description\": \"the entries\"\n      }\n    },\n    \"x-kubernetes-group-version-kind\": [\n      {\n        \"kind\": \"Secret\",\n        \"version\": \"v1\"\n      }\n    ]\n  }\n}\n",
 		// References to a secret held elsewhere.
 		"GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n",
@@ -901,6 +910,11 @@ func TestConfigLeafLongCredentialList(t *testing.T) {
 	}
 	if hits != 1 || strings.Contains(out, "listedValue1") || !strings.HasSuffix(out, "name: demo\n") {
 		t.Fatalf("hits = %d, end = %q", hits, out[len(out)-60:])
+	}
+	start = time.Now()
+	ConfigLeaf("list.yaml", "a:\n"+strings.Repeat("  kind: Secret\n", 40000))
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("repeated kind lines took %v", took)
 	}
 }
 

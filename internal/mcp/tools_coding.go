@@ -564,8 +564,9 @@ func (s *Server) handleGetEditingContext(ctx context.Context, req mcp.CallToolRe
 				keptSymbols = resolved
 				decide := fidelityDecideForPath(fidelityRules, fp)
 				// The whole file is redacted before its bodies are elided.
-				readable := s.redactForRead(language, fp, string(fileBytes))
-				sourceRedacted = readable != string(fileBytes)
+				text := string(indexer.DecodeUTF16Source(fileBytes))
+				readable := s.redactForRead(language, fp, text)
+				sourceRedacted = readable != text
 				if compressed, cerr := elide.CompressWith([]byte(readable), language, elide.Options{Keep: keepPred, Decide: decide}); cerr == nil {
 					sourceCompressed = string(compressed)
 				}
@@ -1064,7 +1065,7 @@ func (s *Server) handleGetSymbolSource(ctx context.Context, req mcp.CallToolRequ
 	resolved.StartLine, resolved.EndLine = ns.startLine, ns.endLine
 	node = &resolved
 	allowSecrets := req.GetBool("allow_secrets", false)
-	readable := s.withholdPrivateKeys(allowSecrets, ns.content)
+	readable := s.readableFile(node.Language, node.FilePath, allowSecrets, ns.content)
 	source, startLine, totalFileChars, _ := extractLinesFromContent(readable, ns.startLine, ns.endLine, contextLines)
 	secretsRedacted := false
 	if readable != ns.content {
@@ -1240,11 +1241,11 @@ func (s *Server) readLinesForCtx(ctx context.Context, absPath string, startLine,
 	return s.readLinesOf(ctx, absPath, startLine, endLine, contextLines, nil)
 }
 
-// readServedLinesForCtx is readLinesForCtx for lines that are served to a caller:
-// private keys are withheld before the lines are taken out of the file.
-func (s *Server) readServedLinesForCtx(ctx context.Context, absPath string, startLine, endLine, contextLines int) (string, int, int, error) {
-	return s.readLinesOf(ctx, absPath, startLine, endLine, contextLines, func(content string) string {
-		return s.withholdPrivateKeys(false, content)
+// readServedNodeLines is readLinesForCtx for the lines of a node that are served
+// to a caller: they are taken from the file's readable text.
+func (s *Server) readServedNodeLines(ctx context.Context, n *graph.Node, absPath string) (string, int, int, error) {
+	return s.readLinesOf(ctx, absPath, n.StartLine, n.EndLine, 0, func(content string) string {
+		return s.readableFile(n.Language, n.FilePath, false, content)
 	})
 }
 
@@ -1258,7 +1259,7 @@ func (s *Server) readLinesOf(ctx context.Context, absPath string, startLine, end
 			return "", 0, 0, err
 		}
 		if redact != nil {
-			raw = []byte(redact(string(raw)))
+			raw = []byte(redact(string(indexer.DecodeUTF16Source(raw))))
 		}
 		return linesFromDisk(raw, startLine, endLine, contextLines)
 	}
@@ -1508,10 +1509,14 @@ func (s *Server) handleBatchSymbols(ctx context.Context, req mcp.CallToolRequest
 						entry["source_reason"] = "external_write"
 					}
 				} else {
-					source, fromLine, totalFileChars, _ := extractLinesFromContent(s.withholdPrivateKeys(allowSecrets, ns.content), ns.startLine, ns.endLine, contextLines)
+					raw, fromLine, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, contextLines)
+					source, _, _, _ := extractLinesFromContent(s.readableFile(node.Language, node.FilePath, allowSecrets, ns.content), ns.startLine, ns.endLine, contextLines)
 					entry["start_line"], entry["end_line"] = ns.startLine, ns.endLine
 					if red, did := s.maybeRedactNodeSource(node, allowSecrets, source); did {
 						source = red
+					}
+					if source != raw {
+						entry["omissions"] = []map[string]any{omission("secrets_withheld", "secret-shaped values in this source were withheld")}
 					}
 					entry["source"] = source
 					entry["from_line"] = fromLine
@@ -1924,7 +1929,7 @@ func (s *Server) handleSuggestPattern(ctx context.Context, req mcp.CallToolReque
 	if node.StartLine > 0 && node.EndLine > 0 {
 		if absPath, err := s.resolveNodePath(ctx, node); err == nil {
 			if ns, err := s.readNodeSource(ctx, node, absPath); err == nil {
-				source, _, _, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, 0)
+				source, _, _, _ := extractLinesFromContent(s.readableFile(node.Language, node.FilePath, false, ns.content), ns.startLine, ns.endLine, 0)
 				result["example_source"] = elideSourceForPattern(s.redactNodeForRead(node, source), maxSourceLines)
 			}
 		}
@@ -1973,7 +1978,7 @@ func (s *Server) handleSuggestPattern(ctx context.Context, req mcp.CallToolReque
 		if cn.StartLine > 0 && cn.EndLine > 0 {
 			if absPath, err := s.resolveNodePath(ctx, cn); err == nil {
 				if ns, err := s.readNodeSource(ctx, cn, absPath); err == nil {
-					source, _, _, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, 0)
+					source, _, _, _ := extractLinesFromContent(s.readableFile(cn.Language, cn.FilePath, false, ns.content), ns.startLine, ns.endLine, 0)
 					entry["start_line"] = ns.startLine
 					entry["source"] = elideSourceForPattern(s.redactNodeForRead(cn, source), maxSourceLines)
 				}
@@ -2005,7 +2010,7 @@ func (s *Server) handleSuggestPattern(ctx context.Context, req mcp.CallToolReque
 			if tn.StartLine > 0 && tn.EndLine > 0 {
 				if absPath, err := s.resolveNodePath(ctx, tn); err == nil {
 					if ns, err := s.readNodeSource(ctx, tn, absPath); err == nil {
-						source, _, _, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, 0)
+						source, _, _, _ := extractLinesFromContent(s.readableFile(tn.Language, tn.FilePath, false, ns.content), ns.startLine, ns.endLine, 0)
 						entry["start_line"] = ns.startLine
 						entry["source"] = elideSourceForPattern(s.redactNodeForRead(tn, source), maxSourceLines)
 					}
@@ -2544,7 +2549,7 @@ func (s *Server) handleSmartContext(ctx context.Context, req mcp.CallToolRequest
 			sym.StartLine > 0 && sym.EndLine > 0 {
 			if absPath, err := s.resolveNodePath(ctx, sym); err == nil {
 				if ns, err := s.readNodeSource(ctx, sym, absPath); err == nil {
-					source, _, totalFileChars, _ := extractLinesFromContent(ns.content, ns.startLine, ns.endLine, 0)
+					source, _, totalFileChars, _ := extractLinesFromContent(s.readableFile(sym.Language, sym.FilePath, false, ns.content), ns.startLine, ns.endLine, 0)
 					entry["start_line"] = ns.startLine
 					if red, did := s.maybeRedactNodeSource(sym, false, source); did {
 						source = red

@@ -149,19 +149,17 @@ func (s *Server) localizationSourceWindowForHit(
 	if err != nil {
 		return nil
 	}
-	configLeaf := review.IsConfigLeafPath(absPath)
+	configLeaf := isConfigLeafContent("", absPath, "")
 	withheld := false
 	content, startLine, _, err := s.readLinesOf(
 		ctx, absPath, hit.matchLine, hit.matchLine, localizationSourceWindowRadius,
 		func(whole string) string {
 			// A key or header above the window can mark lines in it as secret.
-			if !secretredact.NeedsWholeFileRedaction(absPath, []byte(whole), configLeaf) {
-				return whole
-			}
-			if int64(len(whole)) > readFileWholeFileRedactionLimit() {
+			if int64(len(whole)) > readFileWholeFileRedactionLimit() && s.redactConfigSecretsEnabled(absPath) &&
+				secretredact.NeedsWholeFileRedaction(absPath, []byte(whole), configLeaf) {
 				return ""
 			}
-			red := s.redactForRead("", absPath, whole)
+			red := s.readableFile("", absPath, false, whole)
 			before, _, _, _ := extractLinesFromContent(whole, hit.matchLine, hit.matchLine, localizationSourceWindowRadius)
 			after, _, _, _ := extractLinesFromContent(red, hit.matchLine, hit.matchLine, localizationSourceWindowRadius)
 			withheld = before != after

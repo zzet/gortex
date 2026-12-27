@@ -292,6 +292,7 @@ func TestLocalizationSourceWindowWithholdsSecretMarkedAboveIt(t *testing.T) {
 	filler := strings.Repeat("inertFixtureLine\n", localizationSourceWindowRadius+20)
 	for _, tc := range []struct{ rel, content string }{
 		{"keys.go", "package keys\n\nconst key = `-----BEGIN RSA PRIVATE KEY-----\n" + filler + "-----END RSA PRIVATE KEY-----`\n\nvar x = register(NEEDLE)\n"},
+		{"app.json", "{\n  \"api_keys\": [\n" + strings.ReplaceAll(strings.ReplaceAll(filler, "inert", "    \"inert"), "\n", "\",\n") + "    \"last\"\n  ],\n  \"mode\": \"NEEDLE\"\n}\n"},
 		{"app.yaml", "api_keys:\n" + strings.ReplaceAll(filler, "inert", "  - inert") + "mode: NEEDLE\n"},
 	} {
 		t.Run(tc.rel, func(t *testing.T) {

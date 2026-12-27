@@ -57,17 +57,39 @@ func (s *Server) configLeafWouldRedact(language, relPath, content string) bool {
 	return hits > 0
 }
 
-// withholdPrivateKeys withholds the private keys in a file's whole text, for the
-// callers that take lines out of it: once the BEGIN or END line is cut away, the
-// lines between can't be recognised any more. It keeps the line count. Text
-// without a private key is returned as it is.
-func (s *Server) withholdPrivateKeys(allowSecrets bool, content string) string {
-	if allowSecrets || !s.redactConfigSecretsEnabled("") || !strings.Contains(content, "PRIVATE KEY") || !strings.Contains(content, "-----BEGIN") {
+// readableFile returns a file's whole text with its secrets withheld, for the
+// callers that take lines out of it: once the line that marks a value as secret
+// (BEGIN or END of a key, a YAML key, `kind: Secret`) is cut away, the value
+// can't be recognised any more. It keeps the line count. In source code only
+// private keys span lines; the rest is left to the redaction of the lines taken.
+func (s *Server) readableFile(language, path string, allowSecrets bool, content string) string {
+	if allowSecrets || content == "" || !s.redactConfigSecretsEnabled(path) {
 		return content
 	}
-	red, _ := secretredact.Values(content)
-	return red
+	if !isConfigLeafContent(language, path, content) {
+		if strings.Contains(content, "PRIVATE KEY") && strings.Contains(content, "-----BEGIN") {
+			content, _ = secretredact.Values(content)
+		}
+		return content
+	}
+	if last := s.lastReadable.Load(); last != nil && last.language == language && last.path == path && last.content == content {
+		return last.readable
+	}
+	readable := content
+	if secretredact.NeedsWholeFileRedaction(path, []byte(content), true) {
+		readable = s.redactForRead(language, path, content)
+	}
+	if len(content) <= lastReadableMaxBytes {
+		s.lastReadable.Store(&readableText{language: language, path: path, content: content, readable: readable})
+	}
+	return readable
 }
+
+// readableText is the last config file readableFile looked at: a request often
+// asks for many symbols of one file.
+type readableText struct{ language, path, content, readable string }
+
+const lastReadableMaxBytes = 2 << 20
 
 func isConfigLeafContent(language, relPath, content string) bool {
 	if review.IsConfigLeafLanguage(language) || review.IsConfigLeafPath(relPath) {

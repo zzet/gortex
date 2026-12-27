@@ -123,14 +123,14 @@ var (
 	ppkPrivatePattern = regexp.MustCompile(`(?s)(Private-Lines:[^\n]*\n)(.*?)(\nPrivate-MAC|\z)`)
 	// kubeSecretPattern recognises a Kubernetes Secret manifest, in YAML or JSON,
 	// on its own or as an item of a list; group 1 is what precedes the key.
-	kubeSecretPattern = regexp.MustCompile(`(?m)^([ \t]*(?:- )?)["']?kind["']?[ \t]*:[ \t]*["']?Secret["']?[ \t]*,?[ \t]*(?:#.*)?\r?$`)
+	kubeSecretPattern = regexp.MustCompile(`(?m)^([ \t]*(?:-[ \t]+)?)["']?kind["']?[ \t]*:[ \t]*["']?Secret["']?[ \t]*,?[ \t]*(?:#.*)?\r?$`)
 	// yamlKeyOnlyPattern matches a mapping key whose value is on the next
 	// lines (`password:`, `password: |`, `"password":`, `"password": {`);
 	// group 1 is the indent, group 2 the key.
 	yamlKeyOnlyPattern = regexp.MustCompile(`^([ \t]*)(?:- |\{[ \t]*)?["']?([A-Za-z0-9_.-]+)["']?[ \t]*:[ \t]*(?:[|>][-+0-9]*|[{\[])?[ \t]*(?:#.*)?$`)
-	// yamlDataPattern matches a Secret's data: / stringData: key; group 2 is
-	// the key.
-	yamlDataPattern = regexp.MustCompile(`^([ \t]*(?:- )?)["']?(data|stringData)["']?[ \t]*:[ \t]*(?:\{[ \t]*)?(?:#.*)?$`)
+	// yamlDataPattern matches a Secret's data: / stringData: key; group 1 is what
+	// precedes it, group 2 the key, group 3 what follows a brace on the same line.
+	yamlDataPattern = regexp.MustCompile(`^([ \t]*(?:-[ \t]+)?)["']?(data|stringData)["']?[ \t]*:[ \t]*(?:&[^ \t]+[ \t]*)?(?:#.*|\{[ \t]*(?:#.*|([^ \t#].*))?)?$`)
 	// yamlEntryPattern splits an indented line into indent, an optional list
 	// marker and / or key, and the value.
 	yamlEntryPattern = regexp.MustCompile(`^([ \t]*)((?:- )?(?:["']?[A-Za-z0-9_.-]+["']?[ \t]*:[ \t]*)?)(.*)$`)
@@ -182,6 +182,7 @@ func ConfigLeaf(path, body string) (string, int) {
 // and every such key of the file counts.
 func kubeSecretData(lines []string) (at map[int]bool, all bool) {
 	at = map[int]bool{}
+	scanned := map[int]int{} // by column, the end of the last object looked at
 	for i, line := range lines {
 		if !strings.Contains(line, "Secret") {
 			continue
@@ -194,6 +195,9 @@ func kubeSecretData(lines []string) (at map[int]bool, all bool) {
 		if column == 0 {
 			return nil, true
 		}
+		if i < scanned[column] {
+			continue
+		}
 		mark := func(j int) {
 			if d := yamlDataPattern.FindStringSubmatch(strings.TrimSuffix(lines[j], "\r")); d != nil && len(d[1]) == column {
 				at[j] = true
@@ -201,20 +205,21 @@ func kubeSecretData(lines []string) (at map[int]bool, all bool) {
 		}
 		// Up to the first line of the object, which can be a list item.
 		for j := i; j >= 0; j-- {
-			indent, item, blank := lineIndent(lines[j])
+			indent, key, blank := lineColumns(lines[j])
 			if blank {
 				continue
 			}
-			if indent < column && (!item || indent+2 < column) {
+			if key < column {
 				break
 			}
 			mark(j)
-			if item && indent+2 == column {
+			if indent < column {
 				break
 			}
 		}
-		for j := i + 1; j < len(lines); j++ {
-			indent, _, blank := lineIndent(lines[j])
+		j := i + 1
+		for ; j < len(lines); j++ {
+			indent, _, blank := lineColumns(lines[j])
 			if blank {
 				continue
 			}
@@ -223,16 +228,26 @@ func kubeSecretData(lines []string) (at map[int]bool, all bool) {
 			}
 			mark(j)
 		}
+		scanned[column] = j
 	}
 	return at, false
 }
 
-// lineIndent returns the width of a line's leading space, whether a list item
-// starts there, and whether the line is empty or a comment.
-func lineIndent(line string) (indent int, item, blank bool) {
+// lineColumns returns the width of a line's leading space, the column of its key
+// (after the marker, if a list item starts there), and whether the line has no
+// content of its own: empty, a comment or a template action.
+func lineColumns(line string) (indent, key int, blank bool) {
 	rest := strings.TrimLeft(line, " \t")
 	indent = len(line) - len(rest)
-	return indent, strings.HasPrefix(rest, "- "), strings.TrimSpace(rest) == "" || rest[0] == '#'
+	key = indent
+	if strings.HasPrefix(rest, "- ") {
+		key = len(line) - len(strings.TrimLeft(rest[1:], " \t"))
+	}
+	return indent, key, skippedLine(strings.TrimSpace(rest))
+}
+
+func skippedLine(trimmed string) bool {
+	return trimmed == "" || trimmed[0] == '#' || strings.HasPrefix(trimmed, "{{")
 }
 
 // NeedsWholeFileRedaction reports whether a full non-binary file buffer may
@@ -454,6 +469,15 @@ func redactFollowingLines(s string) (string, int) {
 				continue
 			}
 			indent, data = m[1], true
+			// Entries on the line of the key: data: {a: b}.
+			if entries := strings.TrimRight(m[3], " \t},"); entries != "" && entries != Placeholder && entries[0] != '{' {
+				rest := m[3][len(entries):]
+				lines[i] = lines[i][:strings.LastIndex(lines[i], m[3])] + Placeholder + rest + lines[i][len(line):]
+				hits++
+				if strings.Contains(rest, "}") {
+					continue
+				}
+			}
 		} else {
 			continue
 		}
@@ -465,7 +489,7 @@ func redactFollowingLines(s string) (string, int) {
 				cr = "\r"
 			}
 			trimmed := strings.TrimSpace(line)
-			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			if skippedLine(trimmed) {
 				continue
 			}
 			lineIndent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]

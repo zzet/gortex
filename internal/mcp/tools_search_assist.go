@@ -542,7 +542,7 @@ func extractBodyForVerify(ctx context.Context, s *Server, n *graph.Node) string 
 		return ""
 	}
 	disablePendingSymbolCapture(ctx)
-	source, _, _, err := s.readServedLinesForCtx(ctx, abs, n.StartLine, n.EndLine, 0)
+	source, _, _, err := s.readServedNodeLines(ctx, n, abs)
 	if err != nil {
 		return ""
 	}

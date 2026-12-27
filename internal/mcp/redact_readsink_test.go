@@ -188,3 +188,63 @@ func TestSourceToolsWithholdCutPrivateKeys(t *testing.T) {
 	allowed := read(map[string]any{"id": "keys.go::after", "context_lines": 6, "allow_secrets": true}, srv.handleGetSymbolSource)
 	require.Contains(t, allowed, "inertFixture", "allow_secrets serves the lines as they are")
 }
+
+// A tool that serves the lines around a symbol must know what the rest of the
+// file says about them, whatever holds the text: a file on disk in UTF-8 or
+// UTF-16, or an unsaved buffer that differs from it.
+func TestSourceToolsWithholdValuesMarkedOutsideTheLines(t *testing.T) {
+	const saved = "db_password: |\n  inertFixture-01\nport: 8080\n"
+	utf16LE := func(text string) []byte {
+		out := []byte{0xff, 0xfe}
+		for _, r := range text {
+			out = append(out, byte(r), byte(r>>8))
+		}
+		return out
+	}
+	key := "package keys\n\nfunc key() string {\n\treturn `-----BEGIN RSA PRIVATE KEY-----\ninertFixtureKeyLine\n-----END RSA PRIVATE KEY-----`\n}\n"
+	repo := t.TempDir()
+	for name, body := range map[string][]byte{"plain.yaml": []byte(saved), "wide.yaml": utf16LE(saved), "wide.go": utf16LE(key)} {
+		require.NoError(t, os.WriteFile(filepath.Join(repo, name), body, 0o600))
+	}
+	srv := newSymlinkTestServer(t, repo)
+	read := func(ctx context.Context, handler func(context.Context, mcplib.CallToolRequest) (*mcplib.CallToolResult, error), args map[string]any) string {
+		t.Helper()
+		result, err := handler(ctx, mcplib.CallToolRequest{Params: mcplib.CallToolParams{Arguments: args}})
+		require.NoError(t, err)
+		require.False(t, result.IsError, "%v: %s", args, toolText(result))
+		return strings.ReplaceAll(toolText(result), "\\u0000", "")
+	}
+	for _, id := range []string{"plain.yaml::port", "wide.yaml::port"} {
+		for _, args := range []map[string]any{{"id": id, "context_lines": 1}, {"id": id, "context_lines": 1, "max_lines": 1}} {
+			require.NotContains(t, read(context.Background(), srv.handleGetSymbolSource, args), "inertFixture", "%v", args)
+		}
+		batch := read(context.Background(), srv.handleBatchSymbols, map[string]any{"ids": id, "include_source": true, "context_lines": 1})
+		require.NotContains(t, batch, "inertFixture", id)
+		require.Contains(t, batch, "secrets_withheld", id)
+	}
+	require.NotContains(t, read(context.Background(), srv.handleGetEditingContext, map[string]any{"path": "wide.go", "compress_bodies": true, "keep": "key"}), "inertFixture")
+}
+
+// get_cfg shows the text of each statement.
+func TestGetCFGWithholdsSecrets(t *testing.T) {
+	repo := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "login.go"), []byte("package login\n\nfunc login() string {\n\ttoken := \"ghp_inertFixture00000000000000000000000000\"\n\tkey := `-----BEGIN RSA PRIVATE KEY-----\ninertFixtureKeyLine\n-----END RSA PRIVATE KEY-----`\n\treturn token + key\n}\n"), 0o600))
+	srv := newSymlinkTestServer(t, repo)
+	for _, format := range []string{"json", "gcx", "toon"} {
+		result := callHandler(t, srv.handleGetCFG, map[string]any{"id": "login.go::login", "format": format})
+		require.False(t, result.IsError, toolText(result))
+		require.Contains(t, toolText(result), "return token + key", format)
+		require.NotContains(t, toolText(result), "inertFixture", format)
+	}
+}
+
+// The source of a node goes into a prompt for the configured LLM.
+func TestTemporalVerifySourceWithholdsSecrets(t *testing.T) {
+	repo := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "flow.go"), []byte("package flow\n\nfunc start() string {\n\treturn \"ghp_inertFixture00000000000000000000000000\"\n}\n"), 0o600))
+	srv := newSymlinkTestServer(t, repo)
+	source, ok := newServerSourceProvider(context.Background(), srv).NodeSource(srv.graph.GetNode("flow.go::start"))
+	require.True(t, ok)
+	require.Contains(t, source, "func start()")
+	require.NotContains(t, source, "inertFixture")
+}
