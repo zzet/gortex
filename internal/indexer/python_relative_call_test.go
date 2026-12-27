@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // Both siblings define helper. The call must follow the imported name, even
@@ -139,6 +141,42 @@ func TestPythonRelativeImportPackageClass(t *testing.T) {
 			bumpMtime(t, app, "from .Config import load\n\ndef read(): return load()\n")
 			require.NoError(t, idx.IndexFile(app))
 			require.Equal(t, []string{"unresolved::extern::./pkg/Config::load"}, pythonCallTargets(store, caller))
+		})
+	}
+}
+
+// `from . import Config` can name a class that the package's __init__.py
+// declares itself. Both the constructor call and a method call must reach it,
+// before and after the caller is saved.
+func TestPythonRelativeImportPackageClassDefinedInInit(t *testing.T) {
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			root := t.TempDir()
+			const config = "class Config:\n    @classmethod\n    def load(cls): return cls()\n"
+			const source = "from . import Config\n\ndef make(): return Config()\ndef read(): return Config.load()\n"
+			writeFileMk(t, filepath.Join(root, "pkg", "__init__.py"), config)
+			app := filepath.Join(root, "pkg", "app.py")
+			writeFileMk(t, app, source)
+			store, idx := indexPythonRepo(t, backend, root)
+			check := func() {
+				t.Helper()
+				var made []string
+				for _, e := range store.GetOutEdges("repo/pkg/app.py::make") {
+					if e.Kind == graph.EdgeCalls || e.Kind == graph.EdgeInstantiates {
+						made = append(made, e.To)
+					}
+				}
+				require.NotEmpty(t, made)
+				for _, to := range made {
+					require.Equal(t, "repo/pkg/__init__.py::Config", to)
+				}
+				require.Equal(t, []string{"repo/pkg/__init__.py::Config.load"},
+					pythonCallTargets(store, "repo/pkg/app.py::read"))
+			}
+			check()
+			bumpMtime(t, app, "import os\n"+source)
+			require.NoError(t, idx.IndexFile(app))
+			check()
 		})
 	}
 }
