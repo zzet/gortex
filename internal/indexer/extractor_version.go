@@ -54,6 +54,7 @@ var extractorVersions = map[string]int{
 	"thrift":     2,  // fallback namespace selection orders scopes instead of depending on map iteration
 	"elixir":     4,  // signatures are the declared header with its real parameter list; every clause of a function records its calls, including `, do:` clauses, and same-named functions of separate top-level `defimpl` or `defprotocol` blocks keep their own node (was: Phoenix plug and HEEx component edges are emitted in a stable order)
 	"haskell":    2,  // two instances of one class in a file each keep their own node (was: unversioned, the implicit baseline 1)
+	"elisp":      2,  // a definition no longer ends at its docstring, and `cl-defun` and similar forms are indexed (was: unversioned, the implicit baseline 1)
 	"imba":       1,  // initial Tree-sitter extractor
 	"ruby":       4,  // signatures are the declared header with its real parameter list; keep calls on different constants apart when reusing a target (was: HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order))
 	"perl":       2,  // POD, comments and the text after `__END__` are no code, a package ends where the next one starts, and each keeps its own `new` (was: unversioned, the implicit baseline 1)
@@ -146,6 +147,8 @@ var extractorSaltExtLang = map[string]string{
 	".go":     "go",
 	".hs":     "haskell",
 	".lhs":    "haskell",
+	".el":     "elisp",
+	".elc":    "elisp",
 	".py":     "python",
 	".pyi":    "python",
 	".js":     "javascript",
