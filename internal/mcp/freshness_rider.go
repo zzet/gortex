@@ -943,6 +943,17 @@ func freshnessTargets(name string, req mcp.CallToolRequest) (scope string, ids, 
 		if len(ids) > 0 {
 			return "relations", ids, nil
 		}
+	case "get_test_targets":
+		// Tests reach a symbol through other functions, so an edit without a
+		// direct link to it can change the answer. Like the searches above, a
+		// require_fresh answer covers the whole graph.
+		if requestBoolArg(&req, requireFreshArgName) {
+			return "relations", nil, nil
+		}
+		ids = splitSymbolIDField(req.GetString("ids", ""))
+		if len(ids) > 0 {
+			return "relations", ids, nil
+		}
 	case "get_callers", "find_usages", "get_call_chain", "trace_call_chain", "get_dependencies", "get_dependents", "find_implementations", "walk_graph":
 		for _, key := range []string{"id", "symbol_id", "start_id"} {
 			if id := req.GetString(key, ""); id != "" {
@@ -1078,6 +1089,10 @@ func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest,
 			return slices.ContainsFunc(witness.prefixes, func(prefix string) bool { return strings.HasPrefix(file, prefix+"/") })
 		}
 		_, ids, files := freshnessTargets(req.Params.Name, req)
+		if req.Params.Name == "get_test_targets" {
+			// It waits for the whole graph, but answers about these symbols.
+			ids = splitSymbolIDField(req.GetString("ids", ""))
+		}
 		for _, id := range ids {
 			file := graph.IDFile(id)
 			if file == "" || !inScope(file) {
@@ -1953,7 +1968,7 @@ func dropLargestFields(fields map[string]any, budget int) ([]byte, bool) {
 // waitsForLabelledVerdict names the relation consumers that still answer, with
 // a pending label, when their require_fresh wait expires.
 func waitsForLabelledVerdict(name string) bool {
-	return name == "verify_change" || name == "get_edit_plan"
+	return name == "verify_change" || name == "get_edit_plan" || name == "get_test_targets"
 }
 
 // withConsumerWaitDeadline fixes one deadline for the wait before such a
@@ -1997,10 +2012,20 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 	}
 	started := time.Now()
 	deadline := freshness.effectiveDeadline(started, ctx)
+	// A facade call can wait in the middleware and again before its leaf. The
+	// second outcome replaces the first, so it carries the time of both.
+	waitedSoFar := func() time.Duration {
+		waited := time.Since(started)
+		total := recordProjectedWatchedWait(ctx, waited)
+		if prior := view.freshnessOutcome(); prior != nil {
+			total = max(total, prior.waited+waited)
+		}
+		return total
+	}
 	// end closes a wait that did not reach its scope. Labelled consumers record
 	// how it ended and go on to their handler.
 	end := func(label relationFreshness) *mcp.CallToolResult {
-		label.waited = recordProjectedWatchedWait(ctx, time.Since(started))
+		label.waited = waitedSoFar()
 		if !labelled {
 			return label.requireFreshError()
 		}
@@ -2020,7 +2045,7 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 	for {
 		label := s.freshnessFor(ctx, scope, ids, files)
 		if label.state == "" {
-			waited := recordProjectedWatchedWait(ctx, time.Since(started))
+			waited := waitedSoFar()
 			if view != nil {
 				view.mu.Lock()
 				view.freshness = &requestFreshnessOutcome{fresh: true, deadline: deadline, waited: waited}
