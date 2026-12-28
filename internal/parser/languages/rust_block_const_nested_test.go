@@ -71,10 +71,10 @@ pub fn sibling() -> u32 {
 		if e.Kind != graph.EdgeReads {
 			continue
 		}
-		switch {
-		case e.To == "unresolved::valueref::STEP":
+		switch e.To {
+		case "unresolved::valueref::STEP":
 			candidates++
-		case e.To == crateStep:
+		case crateStep:
 			crateReads++
 		default:
 			readsTo[e.To] = append(readsTo[e.To], e.From)
