@@ -275,6 +275,25 @@ jobs:
           file gortex-static
           sh scripts/verify-static-elf.sh gortex-static
 
+      # Executing a text/template, like any method lookup by a name known only at
+      # run time, makes the linker keep every exported method: 10 MB more in the
+      # binary. -dumpdep lists what the linker keeps and what needs it.
+      - name: Keep unused methods out of the binary
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          set -o pipefail
+          go build -tags netgo,osusergo,static_link \
+            -ldflags '-s -w -extldflags "-static" -dumpdep' \
+            -o /dev/null ./cmd/gortex/ > "$RUNNER_TEMP/kept.txt" 2>&1 || { tail -50 "$RUNNER_TEMP/kept.txt"; exit 1; }
+          # An empty or unreadable list must not pass.
+          grep -q -- '-> main\.main' "$RUNNER_TEMP/kept.txt"
+          grep -q '<UsedInIface>' "$RUNNER_TEMP/kept.txt"
+          if grep -E '<ReflectMethod>$|-> text/template\.\(\*Template\)\.execute' "$RUNNER_TEMP/kept.txt"; then
+            echo "::error::These calls make the linker keep every exported method. Use fmt or strings instead of a template, and constant method names."
+            exit 1
+          fi
+
       # The static-only code path (custom grammars declining instead of
       # dlopen'ing) is compiled out of every other job, so it needs its tests
       # run under the tag or they never execute anywhere.
