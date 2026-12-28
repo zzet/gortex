@@ -184,9 +184,10 @@ func (s *Server) changeFileSymbols(ctx context.Context, raw any, args map[string
 // is empty; it is one of the fileState values, or "" when the server could not
 // tell or may not say.
 type fileSymbols struct {
-	File  string
-	IDs   []string
-	State string
+	File    string
+	IDs     []string
+	State   string
+	Partial bool
 }
 
 // fileSymbolIDs resolves a file selector to the localizable definitions indexed
@@ -219,9 +220,13 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (fileSymbols, *mcp.
 		})
 	}
 	var ids []string
+	var partial bool
 	reader := s.readerFor(ctx)
 	if reader != nil {
 		for _, node := range reader.GetFileNodes(file) {
+			if node != nil && node.Kind == graph.KindFile && node.Meta["rust_verus_incomplete"] == true && s.nodeInSessionScope(ctx, node) {
+				partial = true
+			}
 			if node == nil || graph.IsRustAttribute(node) || !exploreLocalizableKind(node.Kind) || !s.nodeInSessionScope(ctx, node) {
 				continue
 			}
@@ -245,12 +250,12 @@ func (s *Server) fileSymbolIDs(ctx context.Context, raw any) (fileSymbols, *mcp.
 				}
 			}
 		}
-		return fileSymbols{File: file, State: state}, NewStructuredErrorResult(StructuredError{
+		return fileSymbols{File: file, State: state, Partial: partial}, NewStructuredErrorResult(StructuredError{
 			ErrorCode: ErrCodeFileNotIndexed, Message: message, Data: data,
 		})
 	}
 	sort.Strings(ids)
-	return fileSymbols{File: file, IDs: ids}, nil
+	return fileSymbols{File: file, IDs: ids, Partial: partial}, nil
 }
 
 // Why a file selector found no definitions.

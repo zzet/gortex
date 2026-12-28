@@ -1425,6 +1425,13 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 	if spec.Facade == "change" && changeResolvesFileSymbols(spec.Operation) {
 		if raw, supplied := normalized["path"]; supplied {
 			selected, refusal := s.changeFileSymbols(ctx, raw, normalized)
+			if refusal != nil && spec.Operation == "impact" && selected.Partial {
+				// A partial parse may leave only the file. Walk its incoming
+				// edges without claiming that every definition was checked.
+				refusal = nil
+				delete(normalized, "path")
+				normalized["ids"] = encodeSymbolIDField([]string{selected.File})
+			}
 			if refusal != nil && spec.Operation == "impact" && selected.State == fileStateAbsent {
 				// The file is about to be created. That has an answer, so the
 				// pre-edit check does not fail on it.
@@ -1437,7 +1444,7 @@ func (s *Server) invokeFacadeSpec(ctx context.Context, req mcpgo.CallToolRequest
 				return refusal, nil
 			}
 			if spec.Operation == "impact" {
-				ctx = withImpactTargetFile(ctx, selected.File)
+				ctx = withImpactTargetFile(ctx, selected)
 			}
 		}
 	}
