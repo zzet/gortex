@@ -761,6 +761,7 @@ type Resolver struct {
 	// Shared by parallel resolution workers and the subsequent guard jobs.
 	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
 	goRootPathProof sync.Map // goRootPath -> func() bool, cleared after each pass
+	declSpansByFile sync.Map // file path -> []declSpan, cleared after each pass
 
 	// Page-local JS/TS and Rust import evidence. Adjacency is prefetched
 	// for callers and loaded on demand for barrels outside that frontier.
@@ -1098,6 +1099,7 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	r.pendingAttribFiles = nil
 	r.goImportsByFile.Clear()
 	r.goRootPathProof.Clear()
+	r.declSpansByFile.Clear()
 	r.clearImportEvidence()
 	if oldMu != nil {
 		oldMu.Unlock()
@@ -4144,6 +4146,7 @@ func (r *Resolver) buildPassIndexes() (clear func()) {
 func (r *Resolver) clearPassIndexes() {
 	r.goImportsByFile.Clear()
 	r.goRootPathProof.Clear()
+	r.declSpansByFile.Clear()
 	r.passLSPHelper = nil
 	r.clearGoPackageOwnership()
 	r.clearImportEvidence()
@@ -7558,6 +7561,12 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 		}
 	}
 
+	if parent := r.sameFileParent(e, name, candidates); parent != nil {
+		e.To = parent.ID
+		stats.Resolved++
+		return
+	}
+
 	// Land the edge on the canonical type/interface definition. The
 	// ranker prefers a real, exported, top-level, non-test definition
 	// over same-named rivals (external stubs, test/mock defs, private or
@@ -7585,6 +7594,19 @@ func (r *Resolver) importedParentTypes(file, repo, spec string, candidates []*gr
 		}
 		matches = func(path string) bool { return path == target }
 	case isPythonSourcePath(file):
+		if spec == graph.ParentInOwnFile {
+			matches = func(path string) bool { return path == file }
+			break
+		}
+		if stem, relative := strings.CutPrefix(spec, graph.PyRelativeReexportSource); relative {
+			if repo != "" {
+				stem = repo + "/" + stem
+			}
+			matches = func(path string) bool {
+				return path == stem+".py" || path == stem+".pyi" || path == stem+"/__init__.py" || path == stem+"/__init__.pyi"
+			}
+			break
+		}
 		matches = func(path string) bool { return pythonModuleFileMatches(path, spec) }
 	case strings.HasSuffix(file, ".go"):
 		matches = func(path string) bool {
