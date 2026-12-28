@@ -184,6 +184,8 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 			targetID = idx.resolveReceiverChain(g, e, caller, expr)
 		} else if targetID = idx.borrowedFieldTraitMethod(g, e, caller); targetID != "" {
 			idx.set(graph.OriginASTResolved, 0.88, "borrowed_trait_field")
+		} else if expr, ok := rustAsyncReceiverExpr(e); ok {
+			targetID = idx.resolveRustAsyncChain(e, caller, expr)
 		} else {
 			targetID = idx.resolve(e, caller)
 		}
@@ -291,6 +293,9 @@ func parseRustOverrideTarget(to string) (trait, method string, ok bool) {
 func rustScopeEdgeCandidate(e *graph.Edge) bool {
 	if e.Meta == nil {
 		return false
+	}
+	if _, ok := rustAsyncReceiverExpr(e); ok {
+		return true
 	}
 	if p, _ := e.Meta["rust_path"].(string); strings.Contains(p, "::") {
 		return true

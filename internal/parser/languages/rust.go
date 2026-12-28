@@ -448,6 +448,14 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			paramsByFunc[id] = pm
 		}
 	}
+	// Async-chain let bindings (`let s = Store::connect().await?; s.load()`)
+	// carry a syntactic descriptor the resolver walk proves against the
+	// graph; see rust_async_chain.go.
+	asyncLets := newRustAsyncLetIndex(lets)
+	asyncLookup := func(callerID string, site *sitter.Node, name string) string {
+		return rustAsyncLexicalVarType(asyncLets, paramsByFunc[callerID], fallibleLocals[callerID], site, name, src)
+	}
+	asyncBound := rustAsyncBoundLocals(lets, funcRanges, src, asyncLookup)
 
 	// Keep lets in source order. A later binding only shadows the earlier
 	// one after its initializer and inside its own block.
@@ -522,6 +530,22 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 						edge.To = graph.UnresolvedMarker + "rust_recvsel/" + strconv.Itoa(ordinal) + "/" + target
 					}
 					selectors[site]++
+				}
+			}
+			// A typed synchronous chain already has its lexical anchor;
+			// keep it, including for aliases of Result and Option.
+			if _, isFallible := fallibleLocals[callerID][c.receiver]; !isFallible && c.selfField == "" &&
+				edge.Meta["via"] != "rust_assert_arc" && edge.Meta["rust_chain_root"] == nil {
+				if desc := rustAsyncReceiverDescriptor(c, callerID, asyncBound, src, func(site *sitter.Node, name string) string {
+					return asyncLookup(callerID, site, name)
+				}); desc != "" {
+					if edge.Meta == nil {
+						edge.Meta = map[string]any{}
+					}
+					edge.Meta["rust_async_recv_expr"] = desc
+					delete(edge.Meta, "receiver_type")
+					delete(edge.Meta, "receiver_expr")
+					delete(edge.Meta, "rust_recv_expr")
 				}
 			}
 			// Record a self/Self receiver so the Rust scope resolver can
@@ -644,6 +668,7 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 			"visibility": rustTraitImplVisibility(def.Node, src),
 		}
 		applyRustFnQualifiers(meta, def.Node, src)
+		rustStampReturnShell(meta, def.Node, src)
 		applyRustScopeMod(meta, def.Node, src)
 		if impl := def.Node.Parent().Parent(); rustAtFileRoot(impl) {
 			meta["rust_file_root"] = true
@@ -715,6 +740,7 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 		"visibility": visibility,
 	}
 	applyRustFnQualifiers(meta, def.Node, src)
+	rustStampReturnShell(meta, def.Node, src)
 	applyRustScopeMod(meta, def.Node, src)
 	if doc != "" {
 		meta["doc"] = doc
@@ -1938,6 +1964,7 @@ func (e *RustExtractor) emitTraitMethodNode(traitName, name string, def *parser.
 	}
 	meta["rust_trait_has_default"] = def.Node.ChildByFieldName("body") != nil
 	applyRustFnQualifiers(meta, def.Node, src)
+	rustStampReturnShell(meta, def.Node, src)
 	applyRustScopeMod(meta, def.Node, src)
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc

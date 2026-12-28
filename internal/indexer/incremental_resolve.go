@@ -907,7 +907,7 @@ type bindingQualifier struct {
 }
 
 func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
-	return bindingQualifier{
+	q := bindingQualifier{
 		factory:          stringMeta(e.Meta, "receiver_expr"),
 		rustPath:         stringMeta(e.Meta, "rust_path"),
 		rustReceiver:     stringMeta(e.Meta, "rust_recv"),
@@ -921,6 +921,12 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
 		receiverSelf:     e.Meta["receiver_self"] == true,
 	}
+	// Async descriptors replace ordinary receiver expressions and use
+	// their own pipe-delimited grammar. Never reuse a previous factory.
+	if expr := stringMeta(e.Meta, "rust_async_recv_expr"); expr != "" {
+		q.rustReceiverExpr = expr
+	}
+	return q
 }
 
 // csharpReceiver returns what stands before the member in a C# call, if the file does not
