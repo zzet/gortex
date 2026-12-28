@@ -39,11 +39,11 @@ func patchSourceRequest(args map[string]any) mcp.CallToolRequest {
 
 func readPatchSource(t *testing.T, ctx context.Context, srv *Server, args map[string]any, wantScope string) (string, string) {
 	t.Helper()
-	text, id, scope, err := srv.reviewPatchSource(ctx, patchSourceRequest(args))
+	capture, err := srv.reviewPatchSource(ctx, patchSourceRequest(args))
 	require.NoError(t, err)
-	require.Equal(t, wantScope, scope)
-	require.NotEmpty(t, id)
-	return text, id
+	require.Equal(t, wantScope, capture.scope)
+	require.NotEmpty(t, capture.id)
+	return capture.text, capture.id
 }
 
 func TestReviewPatchSourceGitScopes(t *testing.T) {
@@ -168,10 +168,10 @@ func TestReviewPatchSourceRoutingAndAccess(t *testing.T) {
 	require.Contains(t, text, "+linked-only\n")
 	require.NotContains(t, text, "primary-only")
 	for _, view := range []*requestView{{files: &refViewFiles{}}, {rider: &graphview.ViewRider{CheckoutID: "missing", FallbackReason: "unavailable"}}} {
-		got, id, _, err := srv.reviewPatchSource(withRequestView(ctx, view), patchSourceRequest(nil))
+		got, err := srv.reviewPatchSource(withRequestView(ctx, view), patchSourceRequest(nil))
 		require.Error(t, err)
-		require.Empty(t, got)
-		require.Empty(t, id)
+		require.Empty(t, got.text)
+		require.Empty(t, got.id)
 	}
 	multi, g := setupContractMultiRepoServer(t, "one", "two")
 	const diff = "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n"
@@ -180,7 +180,7 @@ func TestReviewPatchSourceRoutingAndAccess(t *testing.T) {
 	require.NotEqual(t, first, second)
 	bound := withRequestView(ctx, &requestView{baseNarrowed: true, reader: newBaseGraphReader(g, "one")})
 	for _, repo := range []string{"two", "unknown"} {
-		_, _, _, err := multi.reviewPatchSource(bound, patchSourceRequest(map[string]any{"repo": repo, "diff": diff}))
+		_, err := multi.reviewPatchSource(bound, patchSourceRequest(map[string]any{"repo": repo, "diff": diff}))
 		require.ErrorContains(t, err, "not accessible")
 	}
 }
@@ -210,11 +210,11 @@ func TestReviewPatchSourceSelectorErrors(t *testing.T) {
 		{map[string]any{"context_lines": "0"}, "context_lines"},
 		{map[string]any{"repo": "unknown"}, "repo"},
 	} {
-		_, _, _, err := srv.reviewPatchSource(ctx, patchSourceRequest(tc.args))
+		_, err := srv.reviewPatchSource(ctx, patchSourceRequest(tc.args))
 		require.ErrorContains(t, err, tc.want, "%v", tc.args)
 	}
 	for _, key := range []string{"base", "head", "base_ref", "scope", "context_lines"} {
-		_, _, _, err := srv.reviewPatchSource(ctx, patchSourceRequest(map[string]any{"diff": "raw", key: 0}))
+		_, err := srv.reviewPatchSource(ctx, patchSourceRequest(map[string]any{"diff": "raw", key: 0}))
 		require.ErrorContains(t, err, "cannot be combined")
 	}
 	require.Zero(t, spawns.Load())
@@ -224,16 +224,16 @@ func TestReviewPatchSourceGitErrors(t *testing.T) {
 	dir := initReviewDiffGitRepo(t, map[string]string{"notes.txt": "common\n"})
 	srv := patchSourceServer(dir)
 	for _, field := range []string{"base", "head"} {
-		_, _, _, err := srv.reviewPatchSource(t.Context(), patchSourceRequest(map[string]any{"scope": "compare", field: "does-not-exist"}))
+		_, err := srv.reviewPatchSource(t.Context(), patchSourceRequest(map[string]any{"scope": "compare", field: "does-not-exist"}))
 		require.ErrorContains(t, err, field)
 	}
 	// Both refs exist but have no merge base: the diff itself must fail.
 	runGitT(t, dir, "checkout", "--orphan", "unrelated")
 	runGitT(t, dir, "commit", "-m", "other root")
-	got, id, _, err := srv.reviewPatchSource(t.Context(), patchSourceRequest(map[string]any{"base": "main"}))
+	got, err := srv.reviewPatchSource(t.Context(), patchSourceRequest(map[string]any{"base": "main"}))
 	require.ErrorContains(t, err, "git diff failed")
-	require.Empty(t, got)
-	require.Empty(t, id)
+	require.Empty(t, got.text)
+	require.Empty(t, got.id)
 }
 
 func TestReviewPatchGitUnmergedAndNonUTF8(t *testing.T) {

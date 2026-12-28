@@ -42,7 +42,7 @@ func TestNotesManager_FailedWriteLeavesTheListUnchanged(t *testing.T) {
 	require.Error(t, err, "Save must report the failed write")
 	require.Len(t, nm.Query(NoteQueryFilter{}), 1, "a failed Save must not add to the list")
 
-	_, err = nm.Update(id, strPtr("changed"), nil, nil, nil)
+	_, err = nm.Update(id, strPtr("changed"), nil, nil, nil, nil, nil)
 	require.Error(t, err, "Update must report the failed write")
 	got, ok := nm.Get(id)
 	require.True(t, ok)
@@ -275,7 +275,7 @@ func TestNotesManager_RetriesAFailedOpenAndReloadsExistingRows(t *testing.T) {
 
 	nm := newNotesManager(cache, repo, nil)
 	require.Error(t, nm.openErr)
-	_, err = nm.Update(existingID, strPtr("blocked"), nil, nil, nil)
+	_, err = nm.Update(existingID, strPtr("blocked"), nil, nil, nil, nil, nil)
 	require.Error(t, err, "Update must report the open error instead of not found")
 	require.Error(t, nm.Delete(existingID), "Delete must report the open error instead of succeeding")
 

@@ -197,6 +197,9 @@ type BuildRequest struct {
 	// resumeSlot carries an in-process suspended commitBuildFlight across
 	// cooperative background lane yields. Non-coordinator builds leave it nil.
 	resumeSlot **commitBuildFlight
+	// offLane is set for a build that has left the build lane. It is back in
+	// it before it writes the first row of its graph.
+	offLane *offLanePass
 	// allowAdoptGen names a pre-pass WAL-refused reservation retained by the
 	// same coordinator in this process (#2135), distinguishing it from a
 	// crashed post-pass orphan reservation.
@@ -473,6 +476,12 @@ type BuildReport struct {
 	// ClosureDeclaredCapSource, not this field.
 	ClosureCapSource string
 
+	// LayerFieldLookupCapHit reports that the sparse pass needed more distinct
+	// Go field read/write names than its layer-below lookup cap allowed. The
+	// lookup was skipped, so single-candidate same-directory field fallbacks
+	// stayed unresolved where a clean index would bind them.
+	LayerFieldLookupCapHit bool
+
 	// MissingExtendedConfigs are the configs the build's tree lacks although
 	// the tsconfig or jsconfig its JS/TS files use extends them. Aliases they
 	// declare did not resolve, so local resolution and incoming edges are
@@ -532,16 +541,18 @@ type BuildReport struct {
 	ContextHeldInMemory bool
 
 	// ReplaceMasks and DeleteMasks are the file-level claims written;
-	// NodeTombstones and EdgeSourceMarkers the identity- and adjacency-level
-	// ones. The latter two cover exactly the payload that lives in no file.
-	ReplaceMasks      int
-	DeleteMasks       int
-	NodeTombstones    int
-	EdgeSourceMarkers int
+	// NodeTombstones, NodeIdentityClaims and EdgeSourceMarkers the identity-
+	// and adjacency-level ones. These cover exactly the payload that lives in
+	// no file; NodeIdentityClaims are the builtins, claimed without their edges.
+	ReplaceMasks       int
+	DeleteMasks        int
+	NodeTombstones     int
+	NodeIdentityClaims int
+	EdgeSourceMarkers  int
 
 	// UnmaskedPayloadNodes counts the nodes the generation carries at no path —
-	// the resolver's repo-scoped stubs. Each one is tombstoned, so the count is
-	// how much of the payload the file masks could not reach on their own.
+	// the resolver's repo-scoped stubs. Each one is claimed by identity, so the
+	// count is how much of the payload the file masks could not reach on their own.
 	UnmaskedPayloadNodes int
 	// OrphanStubTombstones counts the pathless stubs the generation withdraws
 	// because the files it replaces or deletes held their last references
@@ -887,10 +898,21 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		// and orphaned pathless-stub tombstones proportional to the deletion,
 		// and a prepared build learns its plan inside prepare, so both keep
 		// the window.
-		if prepare != nil || adopted || len(plan.indexed) > 0 || len(plan.deleted) > 0 {
-			if err := window.openSettling(ctx); err != nil {
-				return err
+		openWindow := func(ctx context.Context) error {
+			if prepare != nil || adopted || len(plan.indexed) > 0 || len(plan.deleted) > 0 {
+				return window.openSettling(ctx)
 			}
+			return nil
+		}
+		// Outside the lane the pass opens the window itself, once it is back.
+		var openErr error
+		if off := req.offLane; off == nil {
+			openErr = openWindow(ctx)
+		} else if off.openWindow = openWindow; adopted || len(plan.indexed) == 0 {
+			openErr = off.enter(ctx)
+		}
+		if openErr != nil {
+			return openErr
 		}
 		passClock.lap("window_open")
 		if prepare != nil {
@@ -938,6 +960,9 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			if separation, err = b.runPass(ctx, req, plan, handle, &report); err != nil {
 				return err
 			}
+			if err := req.offLane.enter(ctx); err != nil {
+				return err
+			}
 		} else if b.contractCoreRuntime != nil && !req.contractFullCensus {
 			var err error
 			emptyInputs, err = b.prepareEmptyContractCoreInputs(ctx, handle, req, plan)
@@ -960,6 +985,12 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			separation:     separation,
 			enrichmentOwed: !report.CommittedTypecheck.Requested || report.CommittedTypecheck.Preempted,
 			goRederived:    report.CommittedTypecheck.Preempted,
+		}
+		if req.resumeSlot != nil && req.Identity.BaseGenerationID > 0 && (adopted || len(plan.indexed) > 0) {
+			// The pass starts over after a stop, what follows does not.
+			if _, state.resumable = captureCommitAncestry(b.Store, req.Base); state.resumable {
+				endLaneHold(ctx)
+			}
 		}
 		isPublished, err := b.runPostPassStages(ctx, req, generationID, handle, window, emptyInputs, &emptyWritten, nil, &state)
 		report = state.report
@@ -1241,6 +1272,7 @@ func (b *SparseGenerationBuilder) runPass(
 	defer idx.Close()
 	idx.headProvenance = req.headProvenance
 	idx.passCheckNeeded = req.checkNeeded
+	idx.offLane = req.offLane
 	// An enrichment provider can inspect even the incoming adjacency of
 	// read-only files. Keep the whole graph whenever such a pass is possible.
 	if len(plan.declared) > 0 && (b.Semantic == nil || !enrichesWorkingCopy(req.Identity) || (req.Enrich == nil && req.committedTypecheck == nil)) {
@@ -1294,12 +1326,19 @@ func (b *SparseGenerationBuilder) runPass(
 				return err
 			}
 		}
-		return nil
+		return req.offLane.enter(ctx)
 	})
 
 	idx.SetRepoPrefix(req.RepoPrefix)
 	idx.SetWorkspaceID(req.WorkspaceID)
 	idx.SetProjectID(req.ProjectID)
+	if lookup, superseded := layerFieldLookupBelow(req, plan); lookup != nil {
+		idx.resolver.SetLowerLayerFieldLookup(req.RepoPrefix, lookup, superseded)
+	}
+	methodsBelow := layerMethodLookupBelow(ctx, req, plan)
+	if methodsBelow != nil {
+		idx.resolver.SetLowerLayerMethodLookup(methodsBelow.find)
+	}
 	if b.Embedder != nil {
 		idx.SetEmbedder(b.Embedder)
 	}
@@ -1314,6 +1353,12 @@ func (b *SparseGenerationBuilder) runPass(
 	result, err := idx.IndexCtx(ctx, req.RootPath)
 	if err != nil {
 		return contextSeparation{}, fmt.Errorf("indexer: index generation payload: %w", err)
+	}
+	if err := methodsBelow.err(); err != nil {
+		return contextSeparation{}, fmt.Errorf("indexer: read the methods below the layer: %w", err)
+	}
+	if idx.resolver != nil {
+		report.LayerFieldLookupCapHit = idx.resolver.LayerFieldLookupCapHit()
 	}
 	report.MissingExtendedConfigs = idx.missingParentsOf(plan)
 	if missing := report.MissingExtendedConfigs; len(missing) > 0 && b.Logger != nil {
@@ -3251,7 +3296,9 @@ func builderChangeSurvivors(nodes []*graph.Node, changed map[string]struct{}) ma
 //     copy still showing through from the layer below rather than replacing
 //     it. The tombstone is what makes the layer speak for the identity; the
 //     generation carries a node under it, so the composition answers with the
-//     generation's copy instead of hiding it.
+//     generation's copy instead of hiding it. A builtin gets an identity
+//     replacement instead: a tombstone also takes over the node's outgoing
+//     edges, and every file that uses append or len records its own.
 //   - Edge-source markers for the same class of identity on the adjacency
 //     side: an edge whose source has no path is invisible to the bounded
 //     out-edge readers unless the layer claims that source's edge set, even
@@ -3264,6 +3311,10 @@ func builderChangeSurvivors(nodes []*graph.Node, changed map[string]struct{}) ma
 // made about a file outside the generation's set: such a file's payload is
 // unchanged by construction, unless the closure was truncated, which is
 // reported as a completeness fact rather than guessed at here.
+//
+// Nor is a file mask written for the synthetic path of an external symbol
+// (`external::go:strings`): it is no file, and a mask would hide the module
+// edges of every other symbol of that package.
 //
 // The fourth claim is the one that says nothing. plan.withdrawn names the
 // closure paths separateContextPayload emptied, and each gets a context mask:
@@ -3292,7 +3343,7 @@ func (b *SparseGenerationBuilder) writeMasks(
 	// Mask derivation and the orphan keep set need only node IDs and file paths.
 	nodes := handle.AllNodesLight()
 	for _, node := range nodes {
-		if node != nil && node.FilePath != "" {
+		if node != nil && graph.IsAuditableRepoSourcePath(node.FilePath) {
 			covered[node.FilePath] = struct{}{}
 		}
 	}
@@ -3334,7 +3385,7 @@ func (b *SparseGenerationBuilder) writeMasks(
 		return fmt.Errorf("indexer: write generation file masks: %w", err)
 	}
 
-	var tombstones []string
+	var tombstones, identityClaims []string
 	for _, node := range nodes {
 		if node == nil || node.ID == "" {
 			continue
@@ -3342,7 +3393,11 @@ func (b *SparseGenerationBuilder) writeMasks(
 		if _, claimed := covered[builderMaskKey(node.ID)]; claimed {
 			continue
 		}
-		tombstones = append(tombstones, node.ID)
+		if node.Kind == graph.KindBuiltin {
+			identityClaims = append(identityClaims, node.ID)
+		} else {
+			tombstones = append(tombstones, node.ID)
+		}
 		report.UnmaskedPayloadNodes++
 	}
 	// Count the final payload from the same rows the masks describe. On
@@ -3371,6 +3426,11 @@ func (b *SparseGenerationBuilder) writeMasks(
 		return fmt.Errorf("indexer: write generation node tombstones: %w", err)
 	}
 	report.NodeTombstones = len(tombstones)
+	sort.Strings(identityClaims)
+	if err := handle.SetNodeIdentityReplacements(identityClaims); err != nil {
+		return fmt.Errorf("indexer: write generation node identity claims: %w", err)
+	}
+	report.NodeIdentityClaims = len(identityClaims)
 
 	markers, contested := b.unclaimedEdgeSources(req, edges, covered)
 	markers = withoutSettledContextSources(handle, markers, withdrawn, covered)
@@ -3390,7 +3450,11 @@ func (b *SparseGenerationBuilder) writeMasks(
 		return fmt.Errorf("indexer: write generation edge-source masks: %w", err)
 	}
 	report.EdgeSourceMarkers = len(markers)
-	report.ContestedEdgeSources = contested
+	for _, marker := range markers {
+		if _, ok := contested[marker.SourceID]; ok {
+			report.ContestedEdgeSources++
+		}
+	}
 
 	for _, rel := range plan.indexed {
 		graphPath := builderGraphPath(req.RepoPrefix, rel)
@@ -3410,14 +3474,16 @@ func (b *SparseGenerationBuilder) writeMasks(
 
 // unclaimedEdgeSources returns the replacement markers for every edge source
 // the generation carries that lives at no path its file masks claim, and the
-// number of those the layer below also carries edges from in files the
+// set of those the layer below also carries edges from in files the
 // generation does not claim.
 //
-// That second number is a completeness fact and not a warning about nothing.
+// That second set is a completeness fact and not a warning about nothing.
 // A pathless source's adjacency is aggregated across every file that
 // contributed to it, and the marker replaces the whole set — so a base edge
 // from such a source that originated in an untouched file is hidden by the
-// generation's claim. Marking anyway is the lesser wrong: without the marker,
+// generation's claim. withoutSettledContextSources therefore drops the marker
+// wherever the file masks settle the source's edges one by one. For the rest,
+// marking anyway is the lesser wrong: without the marker,
 // the bounded out-edge readers and the whole-graph readers give different
 // answers for the same node, and an inconsistent view is worse to reason about
 // than one that names what it dropped.
@@ -3425,7 +3491,7 @@ func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 	req BuildRequest,
 	edges []*graph.Edge,
 	covered map[string]struct{},
-) ([]store_sqlite.EdgeSourceMask, int) {
+) ([]store_sqlite.EdgeSourceMask, map[string]struct{}) {
 	unclaimed := make(map[string]struct{})
 	for _, edge := range edges {
 		if edge == nil || edge.From == "" {
@@ -3437,7 +3503,7 @@ func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 		unclaimed[edge.From] = struct{}{}
 	}
 	if len(unclaimed) == 0 {
-		return nil, 0
+		return nil, nil
 	}
 	sources := make([]string, 0, len(unclaimed))
 	for id := range unclaimed {
@@ -3445,7 +3511,7 @@ func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 	}
 	sort.Strings(sources)
 
-	contested := 0
+	contested := make(map[string]struct{})
 	// Only the files each source's base out-edges are recorded in matter
 	// here; the endpoint projection answers that without the full rows.
 	var basePaths map[string][]string
@@ -3460,7 +3526,7 @@ func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 		if basePaths != nil {
 			for _, p := range basePaths[id] {
 				if _, claimed := covered[p]; !claimed {
-					contested++
+					contested[id] = struct{}{}
 					break
 				}
 			}
@@ -3470,7 +3536,7 @@ func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 					continue
 				}
 				if _, claimed := covered[edge.FilePath]; !claimed {
-					contested++
+					contested[id] = struct{}{}
 					break
 				}
 			}
@@ -3494,8 +3560,9 @@ func (b *SparseGenerationBuilder) unclaimedEdgeSources(
 // recorded in its own unclaimed file, keep showing through from below. A
 // replace marker would instead hide ALL of the symbol's base adjacency, which
 // the generation does not carry. So a marker is dropped exactly when its source
-// lives at a withheld context path or is not a node the generation carries (a
-// dataflow placeholder, a pathless identity the layer below serves), and every
+// lives at a withheld context path, is not a node the generation carries (a
+// dataflow placeholder, a pathless identity the layer below serves) or is a
+// builtin, which the generation claims by identity only, and every
 // edge the generation carries out of it is recorded at a claimed, non-empty path;
 // anything else keeps the marker and meets the build-failure guard below.
 func withoutSettledContextSources(
@@ -3514,8 +3581,9 @@ func withoutSettledContextSources(
 	// it), or a pathless identity the layer below already serves
 	// (pruneRedundantPathless). Its adjacency is settled edge by edge, and a
 	// replace marker would hide every other file's edge from it — a whole
-	// index keeps them. A source the generation does carry keeps its
-	// marker: its tombstone speaks for its adjacency anyway.
+	// index keeps them. The same goes for a builtin, whose identity claim
+	// leaves its adjacency alone. Any other source the generation carries
+	// keeps its marker: its tombstone speaks for its adjacency anyway.
 	ids := make([]string, 0, len(markers))
 	for _, marker := range markers {
 		ids = append(ids, marker.SourceID)
@@ -3527,7 +3595,7 @@ func withoutSettledContextSources(
 			candidates = append(candidates, marker.SourceID)
 			continue
 		}
-		if carriedSources[marker.SourceID] == nil {
+		if carried := carriedSources[marker.SourceID]; carried == nil || carried.Kind == graph.KindBuiltin {
 			candidates = append(candidates, marker.SourceID)
 		}
 	}

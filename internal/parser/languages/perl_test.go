@@ -67,3 +67,140 @@ func TestPerlExtractor_EmptyInput(t *testing.T) {
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
 }
+
+func TestPerlExtractor_TextIsNoCode(t *testing.T) {
+	src := []byte(`package Shape;
+use v5.36;
+use strict;
+# sub hidden { }
+
+=head1 SYNOPSIS
+
+use this module to draw
+
+sub example { draw() }
+
+=cut
+
+sub area {
+    # calls helper()
+    return compute(1);
+}
+__END__
+sub ghost { }
+`)
+	res, err := NewPerlExtractor().Extract("Shape.pm", src)
+	require.NoError(t, err)
+
+	var names, links []string
+	for _, n := range res.Nodes[1:] {
+		names = append(names, n.Name)
+	}
+	for _, ed := range res.Edges {
+		if ed.Kind != graph.EdgeDefines {
+			links = append(links, ed.To)
+		}
+	}
+	assert.Equal(t, []string{"Shape", "area"}, names)
+	assert.Equal(t, []string{"unresolved::import::strict", "unresolved::compute"}, links)
+}
+
+func TestPerlExtractor_SeveralPackages(t *testing.T) {
+	src := []byte(`package Shape;
+
+sub area;
+sub mean($;$);
+
+sub new { init() }
+sub area {
+    return 1;
+}
+sub mean($;$) { 1 }
+
+package Circle;
+sub new { build() }
+
+package Tiny {
+    sub tiny { 1 }
+}
+sub after { 1 }
+`)
+	res, err := NewPerlExtractor().Extract("Shape.pm", src)
+	require.NoError(t, err)
+
+	got := map[string][2]int{}
+	for _, n := range res.Nodes[1:] {
+		got[n.ID] = [2]int{n.StartLine, n.EndLine}
+	}
+	assert.Equal(t, map[string][2]int{
+		"Shape.pm::Shape":   {1, 11},
+		"Shape.pm::new":     {6, 6},
+		"Shape.pm::area":    {7, 9},
+		"Shape.pm::mean":    {10, 10},
+		"Shape.pm::Circle":  {12, 14},
+		"Shape.pm::new_L13": {13, 13},
+		"Shape.pm::Tiny":    {15, 17},
+		"Shape.pm::tiny":    {16, 16},
+		"Shape.pm::after":   {18, 18},
+	}, got)
+
+	callers := map[string]string{}
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeCalls {
+			callers[ed.To] = ed.From
+		}
+	}
+	assert.Equal(t, map[string]string{
+		"unresolved::init":  "Shape.pm::new",
+		"unresolved::build": "Shape.pm::new_L13",
+	}, callers)
+}
+
+func TestPerlExtractor_Heredocs(t *testing.T) {
+	src := []byte(`package Gen;
+sub write_one {
+    print $fh <<'EOF', <<~"END";
+sub ghost { helper() }
+=head1 NAME
+__END__
+EOF
+        package Ghost;
+        END
+    done(1 <<WIDTH);
+}
+sub write_two { finish() }
+
+package Child;
+sub new { }
+package Other;
+sub new { my $self = SUPER::new(@_); init() }
+`)
+	res, err := NewPerlExtractor().Extract("Gen.pm", src)
+	require.NoError(t, err)
+
+	got := map[string][2]int{}
+	for _, n := range res.Nodes[1:] {
+		got[n.ID] = [2]int{n.StartLine, n.EndLine}
+	}
+	assert.Equal(t, map[string][2]int{
+		"Gen.pm::Gen":       {1, 13},
+		"Gen.pm::write_one": {2, 11},
+		"Gen.pm::write_two": {12, 12},
+		"Gen.pm::Child":     {14, 15},
+		"Gen.pm::new":       {15, 15},
+		"Gen.pm::Other":     {16, 18},
+		"Gen.pm::new_L17":   {17, 17},
+	}, got)
+
+	var calls [][2]string
+	for _, ed := range res.Edges {
+		if ed.Kind == graph.EdgeCalls {
+			calls = append(calls, [2]string{ed.From, ed.To})
+		}
+	}
+	assert.Equal(t, [][2]string{
+		{"Gen.pm::write_one", "unresolved::done"},
+		{"Gen.pm::write_two", "unresolved::finish"},
+		{"Gen.pm::new_L17", "unresolved::init"},
+	}, calls)
+}

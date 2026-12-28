@@ -13,10 +13,8 @@ type patchPage struct {
 	Scope             string        `json:"scope"`
 	UntrackedExcluded bool          `json:"untracked_excluded,omitempty"`
 	Patch             patchCoverage `json:"patch"`
-	Graph             struct {
-		Status string `json:"status"`
-	} `json:"graph"`
-	NextCursor string `json:"next_cursor,omitempty"`
+	Graph             patchGraph    `json:"graph"`
+	NextCursor        string        `json:"next_cursor,omitempty"`
 }
 type patchCoverage struct {
 	Complete         bool        `json:"complete"`
@@ -43,10 +41,11 @@ type patchFile struct {
 	Hunks []patchHunk `json:"hunks"`
 }
 type patchHunk struct {
-	ID   string     `json:"hunk_id"`
-	Old  patchRange `json:"old"`
-	New  patchRange `json:"new"`
-	Diff string     `json:"diff"`
+	ID      string     `json:"hunk_id"`
+	Old     patchRange `json:"old"`
+	New     patchRange `json:"new"`
+	Diff    string     `json:"diff"`
+	Symbols []string   `json:"symbols,omitzero"`
 	*patchFragment
 }
 type patchRange struct {
@@ -63,7 +62,10 @@ type patchFragment struct {
 // come from the same window, including when a page ends inside a single line.
 func (s patchStream) page(start, end patchPosition, omitHeader bool) patchPage {
 	page := patchPage{ChangesetID: s.id, Scope: s.scope, UntrackedExcluded: s.scope == "unstaged" || s.scope == "all", NextCursor: s.cursor(end)}
-	page.Graph.Status = "not_requested"
+	page.Graph = s.graph
+	if page.Graph.Status == "" {
+		page.Graph.Status = "not_requested"
+	}
 	p := &page.Patch
 	// End of pagination is not proof that all selected text was readable.
 	p.UnavailableFiles = s.unavailable
@@ -94,7 +96,7 @@ func (s patchStream) page(start, end patchPosition, omitHeader bool) patchPage {
 				}
 			}
 		}
-		text := item.text()
+		text := s.text(i)
 		from, to := 0, len(text)
 		if i == start.item {
 			from = start.offset
@@ -107,7 +109,16 @@ func (s patchStream) page(start, end patchPosition, omitHeader bool) patchPage {
 			frag = &patchFragment{true, from, len(text)}
 		}
 		if h := item.hunk; h != nil {
-			f.Hunks = append(f.Hunks, patchHunk{ID: item.id, Old: patchRange{h.OldStart, h.OldCount}, New: patchRange{h.NewStart, h.NewCount}, Diff: text[from:to], patchFragment: frag})
+			row := patchHunk{ID: item.id, Old: patchRange{h.OldStart, h.OldCount}, New: patchRange{h.NewStart, h.NewCount}, Diff: text[from:to], patchFragment: frag}
+			if s.omitSymbols {
+				page.Graph.incomplete("annotations_omitted")
+			} else if s.includeSymbols {
+				row.Symbols = item.symbols
+				if row.Symbols == nil {
+					row.Symbols = []string{}
+				}
+			}
+			f.Hunks = append(f.Hunks, row)
 			if to == len(text) {
 				p.ReturnedHunks++
 			}
@@ -155,29 +166,57 @@ func (s patchStream) render(start patchPosition, budget int, encode func(patchPa
 	// by the page budget even if the remaining patch is many megabytes.
 	remaining := budget + start.offset
 	var ends []int
+	var symbolBytes, annotatedEnds int
 	for i := start.item; i < len(s.items); i++ {
-		remaining -= len(s.items[i].text())
+		remaining -= len(s.text(i))
 		if s.items[i].hunk == nil {
 			remaining -= len(s.items[i].file.MalformedReason)
 		}
 		if remaining < 0 {
 			break
 		}
+		// Avoid expanding repeated IDs in any encoder once even the raw
+		// text and IDs together would exceed the budget.
+		if s.includeSymbols && symbolBytes <= remaining {
+			for _, id := range s.items[i].symbols {
+				symbolBytes += len(id)
+				if symbolBytes > remaining {
+					break
+				}
+			}
+		}
 		if s.items[i].hunk != nil || i+1 == len(s.items) || s.items[i+1].hunk == nil {
 			ends = append(ends, i+1)
+			if s.includeSymbols && symbolBytes <= remaining {
+				annotatedEnds = len(ends)
+			}
 		}
 	}
 	first := s.items[start.item]
 	repeatTooLarge := first.hunk != nil && len(first.file.RawHeader) > budget
+	// Prefer the largest whole annotated page. Only shed annotations if
+	// the first item itself doesn't fit; keep trying whole text before
+	// fragmenting it. These flags affect this page, not its cursor.
+	whole := func(limit int) ([]byte, error) {
+		body, _, err := fitPatchPrefix(limit, budget, func(n int) ([]byte, error) {
+			return encode(s.page(start, patchPosition{item: ends[n-1]}, false))
+		})
+		return body, err
+	}
+	if !repeatTooLarge && annotatedEnds > 0 {
+		if body, err := whole(annotatedEnds); err != nil || body != nil {
+			return body, err
+		}
+	}
+	s.omitSymbols = s.includeSymbols
 	if !repeatTooLarge {
-		body, _, err := fitPatchPrefix(len(ends), budget, func(n int) ([]byte, error) { return encode(s.page(start, patchPosition{item: ends[n-1]}, false)) })
-		if err != nil || body != nil {
+		if body, err := whole(len(ends)); err != nil || body != nil {
 			return body, err
 		}
 	}
 	// No whole item fit. Keep the header with the first hunk if possible.
 	// Otherwise page the header by itself before continuing into the hunk.
-	if first.hunk == nil && start.item+1 < len(s.items) && s.items[start.item+1].hunk != nil && len(first.text())-start.offset <= budget {
+	if first.hunk == nil && start.item+1 < len(s.items) && s.items[start.item+1].hunk != nil && len(s.text(start.item))-start.offset <= budget {
 		body, err := s.fragment(start, start.item+1, false, budget, encode)
 		if err != nil || body != nil {
 			return body, err
@@ -201,7 +240,7 @@ func (s patchStream) render(start patchPosition, budget int, encode func(patchPa
 var errPatchBudget = errors.New("patch page does not fit the output budget; increase max_bytes or max_tokens and retry the same cursor")
 
 func (s patchStream) fragment(start patchPosition, index int, omitHeader bool, budget int, encode func(patchPage) ([]byte, error)) ([]byte, error) {
-	text := s.items[index].text()
+	text := s.text(index)
 	offset := 0
 	if index == start.item {
 		offset = start.offset

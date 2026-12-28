@@ -390,7 +390,7 @@ For an automated license-aware report, run a tool such as
 - `github.com/tree-sitter/tree-sitter-javascript` @ v0.25.0
 - `github.com/tree-sitter/tree-sitter-json` @ v0.24.8
 - `github.com/tree-sitter/tree-sitter-ocaml` @ v0.25.0
-- `github.com/tree-sitter/tree-sitter-php` @ v0.24.2
+- `github.com/tree-sitter/tree-sitter-php` @ v0.26.0
 - `github.com/tree-sitter/tree-sitter-python` @ v0.25.0
 - `github.com/tree-sitter/tree-sitter-ruby` @ v0.23.1
 - `github.com/tree-sitter/tree-sitter-rust` @ v0.24.2

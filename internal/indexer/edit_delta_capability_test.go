@@ -57,6 +57,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"anonymous{ReindexEdgesTryApplied}":              "bounded-wait batch-drop receipt for persistent stores; DeltaWriter applies its reindexes locally and unconditionally through ReindexEdges",
 	"anonymous{ReindexUnresolvedEdgeTargetsApplied}": "batch-drop receipt for persistent stores implementing graph.UnresolvedEdgeTargetBatchReindexer; DeltaWriter omits that optional capability so callers fall back to ReindexEdges locally and unconditionally",
 	"anonymous{RefusedRebinds}":                      "count of rebind batches a persistent store dropped because its writer was contended; DeltaWriter applies its reindexes locally and unconditionally, so it drops none",
+	"anonymous{WithRebindWaitBudget}":                "handle of a persistent store with a limited wait for its contended writer; DeltaWriter applies its reindexes locally and waits for no writer",
 	"anonymous{AddBatchChecked}":                     "checked durable publication: DeltaWriter stages non-failing writes in its local work graph through AddBatch; its owner checks final layer publication, and forwarding this capability would bypass the delta",
 	"anonymous{WriteMark}":                           "process/store write telemetry, not a graph capability: the per-save indexer and resolver receive the underlying store handle's sampler explicitly; a MultiIndexer without this optional sampler falls back to process-wide counters",
 
@@ -69,6 +70,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"anonymous{Counts}":                                    "asserted by the chain fold on the store's stepped fold (its copy counts), never on a store or a delta",
 	"anonymous{InterruptionCounts}":                        "asserted by the chain fold on its stepped fold operation (interrupted transactions and page-budget reductions), never on a store or a delta",
 	"graph.GenerationLayerIdentity":                        "a capability of the published chain layers a delta composes over (their generation id keys the kept rows), asserted on those layers, never on the delta",
+	"anonymous{GetRepoNodesContext}":                       "cancelable repository read; the clone follow-up reads through DeltaWriter.View, whose composed view has it",
 	"anonymous{NodeByIDContext}":                           "checked point read on the selected stored overlay layer; the mutable delta layer uses its in-memory NodeByID and DeltaWriter resolves through its composed GetNode and GetNodesByIDs",
 	"graph.OverlayDetachedSummaryReader":                   "a capability of the immutable overlay layers a delta composes over, asserted on the layers below, never on the delta",
 	"graph.OverlayOwnedIdentityLister":                     "a capability of the overlay layers a delta composes over and of its own layer (what each speaks for, PathKeysAboveChain), asserted on those layers, never on the delta",

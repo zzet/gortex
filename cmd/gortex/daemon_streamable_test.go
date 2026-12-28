@@ -521,7 +521,7 @@ func TestBaseCorpusLeasesForTakesTheServersOwnManager(t *testing.T) {
 // command manages the servers.toml roster (daemon_servers.go), and
 // server.Handler.SetStreamableTransport, which would mount /mcp on the REST
 // handler, has no production caller. The only production mount is the one
-// buildDaemonStreamableHandler builds for `gortex daemon --http-addr`.
+// buildDaemonStreamableHandler builds for `gortex daemon start --http-addr`.
 func TestGuideDoesNotClaimGortexServerMountsTheStreamableEndpoint(t *testing.T) {
 	text := gortexmcp.GuideText("capabilities")
 	if text == "" {
@@ -530,7 +530,7 @@ func TestGuideDoesNotClaimGortexServerMountsTheStreamableEndpoint(t *testing.T) 
 	if strings.Contains(text, "`gortex server` always mounts") {
 		t.Error("the guide still claims `gortex server` mounts the streamable endpoint")
 	}
-	if !strings.Contains(text, "gortex daemon --http-addr") {
+	if !strings.Contains(text, "gortex daemon start --http-addr") {
 		t.Error("the guide no longer names the one command that mounts /mcp")
 	}
 }

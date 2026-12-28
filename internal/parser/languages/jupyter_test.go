@@ -453,3 +453,41 @@ func TestJupyterExtractor_RegistryWiring(t *testing.T) {
 		assert.Equal(t, "jupyter", e.Language())
 	}
 }
+
+// A cell whose source is neither a string nor a list of strings must not
+// cost the notebook its other cells. The cell itself stays, with an empty body.
+func TestJupyterExtractor_IPYNB_MalformedCellSourceKeepsOtherCells(t *testing.T) {
+	src := []byte(`{
+  "nbformat": 4,
+  "metadata": {"kernelspec": {"name": "python3", "language": "python"}},
+  "cells": [
+    {"cell_type": "code", "source": ["import pandas as pd\n"]},
+    {"cell_type": "code", "source": 42},
+    {"cell_type": "markdown", "source": ["# title\n", 7]},
+    {"cell_type": "raw", "source": {"text": "x"}},
+    {"cell_type": "code", "source": null},
+    {"cell_type": "code", "source": "%%sql\nSELECT 1"}
+  ]
+}`)
+	res, err := NewJupyterExtractor().Extract("nb.ipynb", src)
+	require.NoError(t, err)
+
+	want := []struct {
+		name, kind, lang string
+	}{
+		{"cell_0", "code", "python"},
+		{"cell_1", "code", "python"},
+		{"markdown_cell_2", "markdown", "markdown"},
+		{"raw_cell_3", "raw", "raw"},
+		{"cell_4", "code", "python"},
+		{"cell_5", "code", "sql"},
+	}
+	require.Len(t, res.Nodes, 1+len(want))
+	for i, w := range want {
+		c, ok := findCellByName(res.Nodes, w.name)
+		require.True(t, ok, "missing %s", w.name)
+		assert.Equal(t, i, c.Meta["cell_index"], w.name)
+		assert.Equal(t, w.kind, c.Meta["cell_kind"], w.name)
+		assert.Equal(t, w.lang, c.Meta["cell_language"], w.name)
+	}
+}

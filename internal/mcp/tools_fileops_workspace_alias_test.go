@@ -153,7 +153,7 @@ func TestResolveFilePath_WorkspaceFolderAliasDoesNotSwitchCheckouts(t *testing.T
 	note := filepath.Join(linked, "note.md")
 	require.NoError(t, os.WriteFile(note, []byte("feature"), 0o644))
 	trackRepoPrefix(t, srv, map[string]any{"path": root, "name": "app-docs"})
-	trackRepoPrefix(t, srv, map[string]any{"path": linked, "name": "feature"})
+	trackRepoPrefix(t, srv, map[string]any{"path": linked, "name": "feature", "as_worktree": true})
 	ctx := WithSessionCWD(context.Background(), workspace)
 
 	abs, rel, err := srv.resolveFilePath(ctx, "docs/note.md")

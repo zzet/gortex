@@ -79,6 +79,8 @@ func (s *Server) registerReviewTools() {
 			mcp.WithArray("paths", mcp.Description("Paths or globs as in find_files. Either rename path matches."), mcp.WithStringItems()),
 			mcp.WithArray("exclude_paths", mcp.Description("Path patterns to exclude; exclusions win."), mcp.WithStringItems()),
 			mcp.WithArray("hunk_ids", mcp.Description("Select these hunk IDs from the same changeset, intersected with paths."), mcp.WithStringItems()),
+			mcp.WithArray("symbols", mcp.Description("Up to 64 exact IDs from pack or diff_context (compact: source.symbols). Select matching hunks, intersected with paths and hunk_ids."), mcp.WithStringItems()),
+			mcp.WithBoolean("include_symbols", mcp.Description("Attach verified symbol IDs to hunks when they fit. Check graph.complete separately.")),
 			mcp.WithNumber("context_lines", mcp.Description("Git context lines per side (default 3; 0 for none).")),
 			mcp.WithString("cursor", mcp.Description("Resume from next_cursor with the same source and filters.")),
 			mcp.WithNumber("max_tokens", mcp.Description("Token budget per page.")),
@@ -302,6 +304,7 @@ func (s *Server) handleSiblingDiffContext(ctx context.Context, req mcp.CallToolR
 	// Build a deduplicated, focus-excluded sibling set out of the changed files.
 	seen := map[string]bool{}
 	var siblings []siblingDiffRow
+	var raws []string
 	for _, f := range diff.ChangedFiles {
 		f = cleanRepoRelPath(f)
 		if f == "" || f == "." || focus[f] || seen[f] {
@@ -321,8 +324,11 @@ func (s *Server) handleSiblingDiffContext(ctx context.Context, req mcp.CallToolR
 			File:     f,
 			Relation: relation,
 			Score:    score,
-			Diff:     raw,
 		})
+		raws = append(raws, raw)
+	}
+	for i, diff := range s.redactDiffs(ctx, repoRoot, raws...) {
+		siblings[i].Diff = diff
 	}
 
 	// Rank: highest relatedness first, ties broken by path for determinism.

@@ -217,7 +217,7 @@ func replace() error { return syscall.Exec("/bin/ls", nil, nil) }
 				mi.SeedPendingEnrichAll()
 				require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
 				require.NoError(t, mi.RunDeferredPassesAllResult(t.Context()).EnrichErr)
-				mi.EndBatchContext(t.Context())
+				require.NoError(t, mi.EndBatchContext(t.Context()))
 				return mi
 			}
 			requireLinks := func(when string) {

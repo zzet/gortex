@@ -50,7 +50,7 @@ Checkout removal and primary changes are destructive administration. Preview pri
 | `pi`            | `.pi/settings.json` (`packages`) + `.pi/gortex.json` sidecar, or `~/.pi/agent/settings.json` + `~/.pi/agent/extensions/gortex.json`; `AGENTS.md` communities block only when `--skills` | both | https://github.com/gortexhq/pi#readme |
 | `vscode`        | `.vscode/mcp.json` (`servers` key, 1.102+), `.github/copilot-instructions.md` communities block | project    | https://code.visualstudio.com/docs/copilot/chat/mcp-servers         |
 | `windsurf`      | `~/.codeium/mcp_config.json`, `.windsurfrules` communities block                                | both       | https://docs.windsurf.com/plugins/cascade/mcp                       |
-| `zed`           | OS-specific `settings.json` (`context_servers`), `.rules` communities block                     | both       | https://zed.dev/docs/ai/mcp                                         |
+| `zed`           | `~/.config/zed/settings.json` (`context_servers`), `.rules` communities block                   | both       | https://zed.dev/docs/ai/mcp                                         |
 
 Mode legend: **project** writes inside the repo (`gortex init` only);
 **user** writes under `$HOME` (`gortex install` only); **both** means
@@ -134,6 +134,14 @@ Adapters also install that workflow where their host exposes a persistent
 rules, skill, or extension surface; the wording names only the 21 public tools
 and the exact `gortex call` fallback. Codebase-derived community routing still
 lives in per-repo instruction files because it is workspace-specific.
+
+### Verifying batch writes
+
+Claude Code, OpenCode and Antigravity can omit MCP result metadata. With
+matching local Gortex hooks and server support, a one-use receipt lets the
+hook verify the original batch without relying on the text the model sees.
+A failed batch, preview or replay cannot claim a file just because it was
+already dirty. The hook does not stage changes or retry the write.
 
 ## Compact MCP surface
 
@@ -333,6 +341,18 @@ the one older releases wrote (PreCompact hooks of your own are kept). The
 `gortex hook` handler still accepts the event from an install that has not
 been refreshed; it records telemetry and deliberately emits nothing.
 
+PostToolUse also runs after a native `Edit`, `Write` or `MultiEdit`, in every
+hook mode. When the edit changed how many arguments a Go function or method
+takes, it names the calls in the same repository that no longer match, for
+example `Greet now takes 2 arguments; 2 calls don't match: main.go:5 (passes 1),
+main.go:8 (passes 1)`. It re-reads the calling files, so calls already updated
+are not listed. A method call is named only when the calling file shows the
+receiver's type or a language server resolved it. The hook says nothing about a
+call it cannot judge from syntax, such as `Greet(f())`, or when the answer takes
+longer than 300 ms, so silence does not mean every call still compiles.
+An installation from before this check needs `gortex install` again: the
+matcher that starts the hook after an edit lives in the installed settings.
+
 Stop carries the post-turn diagnostics briefing (test targets, guards, dead
 code, coverage and contract findings for the session's uncommitted edits).
 It is informational: it asks for no reply, and a session gets it only when
@@ -408,8 +428,8 @@ PostToolUse and Stop, each running `gortex hook --agent=antigravity
 --event=<event>`; `--hook-mode` is honoured), the rule block in
 `~/.gemini/config/plugins/gortex/rules/AGENTS.md`, and the curated
 skills under `~/.gemini/config/skills/`. PreToolUse matches every tool;
-PostToolUse matches MCP calls only, since it just watches Gortex
-localization results. A `"enabled": false` you set on the `gortex` hook
+PostToolUse matches MCP calls only, to check Gortex localization results
+and verify committed batch edits. An `"enabled": false` on the `gortex` hook
 entry is kept across re-installs.
 
 Antigravity's MCP config has no working-directory field, so `gortex
@@ -703,6 +723,14 @@ disabled status when migrating an existing server. An `enabled` override
 without a server `type` stays in place. Global uninstall recognizes both
 layouts.
 
+**OpenCode 2:** use the same executable for the server and hook. Keep just
+one registration; the hook cannot verify which server ran an ambiguous call.
+OpenCode 2 loads plugins from both `plugin/` and `plugins/`, so the
+installed `~/.config/opencode/plugin/gortex.js` works as it is. For a plugin
+file you add yourself, OpenCode prefers `plugins/`; you can also put it in a
+local plugin directory as `index.js` and list the directory in `plugins`. See [MCP servers](https://opencode.ai/docs/mcp-servers/) and
+[plugin loading](https://opencode.ai/docs/plugins/).
+
 ### openclaw
 
 Config lives at `~/.openclaw/openclaw.json`. OpenClaw advertises
@@ -746,9 +774,14 @@ If nothing else is left, the file is moved to a `.bak-<time>` backup.
 Zed calls its MCP registry `context_servers`, not `mcpServers`.
 Settings file is platform-specific:
 
-- macOS: `~/Library/Application Support/Zed/settings.json`
-- Linux: `~/.config/zed/settings.json`
+- macOS: `~/.config/zed/settings.json`
+- Linux: `$XDG_CONFIG_HOME/zed/settings.json` (defaulting to `~/.config/zed/settings.json`)
 - Windows: `%APPDATA%\Zed\settings.json`
+
+On macOS, an older Gortex release wrote to
+`~/Library/Application Support/Zed/settings.json`. Setup removes the
+`gortex` entry from that legacy file and deletes the file when nothing
+else is left in it.
 
 Each entry takes `source: "custom"` alongside the usual
 `command/args/env`.

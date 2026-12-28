@@ -26,6 +26,7 @@ import (
 	"github.com/zzet/gortex/internal/killpoint"
 	gortexmcp "github.com/zzet/gortex/internal/mcp"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/persistence"
 	"github.com/zzet/gortex/internal/platform"
 	"github.com/zzet/gortex/internal/progress"
 	"github.com/zzet/gortex/internal/semantic/lsp"
@@ -154,12 +155,12 @@ func buildDaemonStateWithUpgradeCheckpoint(logger *zap.Logger, checkpoint func(s
 			FlagModel:   daemonEmbeddingsModel,
 		},
 		// Workspace-global side-store layout: notes/memories partition
-		// under the "daemon" key in the shared DataDir sidecar; the
+		// under the daemon's own key in the shared DataDir sidecar; the
 		// notebook lives in a cache dir (no single repo git tree to
 		// anchor to); feedback/combo/frecency stay ephemeral.
 		SideStores: serverstack.SideStores{
 			NotesDir:     platform.DataDir(),
-			NotesRepo:    "daemon",
+			NotesRepo:    persistence.DaemonScope,
 			NotebookPath: filepath.Join(platform.DataDir(), "notebook-cache"),
 		},
 	}
@@ -454,6 +455,8 @@ type warmupTimings struct {
 	resolveErr        error // failed startup resolve: still queryable, but warmup_incomplete until a catch-up succeeds
 	masterFailed      bool  // the pre-enrichment (master) resolve failed: only a master + cross-repo rerun clears it
 	enrichErr         error // failed or partial semantic enrichment: reported as detail on enrichment_complete
+	derivedErr        error // links derived at startup were lost to a refused write: a later catch-up derives them again
+	derivedOnly       bool  // nothing but derivedErr failed: the catch-up need not resolve references again
 	prelude           time.Duration
 	prepareResolve    time.Duration
 	contractRehydrate time.Duration
@@ -1585,10 +1588,11 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		// Clear the outer batch flags first, then execute only the exact
 		// invalidation families carried by the reconciled files.
 		state.multiIndexer.ResetBatch()
-		report := state.multiIndexer.RunIncrementalDerivedPasses(ctx, deltaPlans)
+		report, err := state.multiIndexer.RunStartupDerivedPasses(ctx, deltaPlans)
+		timings.derivedErr = err
 		logger.Info("daemon: exact warm derived passes complete", zap.Any("report", report))
 	default:
-		state.multiIndexer.EndBatchContext(ctx)
+		timings.derivedErr = state.multiIndexer.EndBatchContext(ctx)
 	}
 	if ctx.Err() != nil {
 		return nil, timings
@@ -1626,6 +1630,12 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 			resolveOK = timings.crossCatchupSucceeded(logger)
 		}
 		logger.Info("daemon: post-batch workspace eligibility change forced full cross-repo catch-up")
+	}
+	if timings.derivedErr != nil && ctx.Err() == nil {
+		timings.derivedOnly = timings.resolveErr == nil
+		timings.resolveErr = errors.Join(timings.resolveErr, timings.derivedErr)
+		resolveOK = false
+		logger.Warn("daemon: derived links of the startup are incomplete", zap.Error(timings.derivedErr))
 	}
 	timings.endBatch = time.Since(phaseStart)
 	logger.Info("daemon: warmup phase done",

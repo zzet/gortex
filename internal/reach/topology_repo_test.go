@@ -413,7 +413,10 @@ func TestRepoMutationsHoldTheWholeGraphUntilTheCouplingIsKnown(t *testing.T) {
 				store.hold = make(chan struct{})
 				ensureRepoCoupling(store)
 				awaitCoupling(t, store, func(c *repoCoupling) bool { return c.missed })
-				if read := Topology(store).LastRead; read == nil || read.Outcome != "timed_out" || read.TookMS < float64(couplingStoreReadBudget.Milliseconds()) {
+				// The timer that ends the read can fire a little early on
+				// Windows (49.3 ms for a 50 ms budget), so allow 5 ms.
+				minTook := float64((couplingStoreReadBudget - 5*time.Millisecond).Milliseconds())
+				if read := Topology(store).LastRead; read == nil || read.Outcome != "timed_out" || read.TookMS < minTook {
 					t.Fatalf("last coupling read = %+v, want one that timed out after its budget", read)
 				}
 			},

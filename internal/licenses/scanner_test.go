@@ -33,6 +33,31 @@ func TestScan_Variants(t *testing.T) {
 			want: "MIT OR Apache-2.0",
 		},
 		{
+			name: "c-block-comment",
+			src:  "/* SPDX-License-Identifier: GPL-2.0 */\n#ifndef FOO_H\n",
+			want: "GPL-2.0",
+		},
+		{
+			name: "c-block-comment-expression",
+			src:  "/* SPDX-License-Identifier: GPL-2.0-only OR MIT */\n",
+			want: "GPL-2.0-only OR MIT",
+		},
+		{
+			name: "html-comment",
+			src:  "<!-- SPDX-License-Identifier: MIT -->\n<p></p>\n",
+			want: "MIT",
+		},
+		{
+			name: "ocaml-comment",
+			src:  "(* SPDX-License-Identifier: MIT *)\n",
+			want: "MIT",
+		},
+		{
+			name: "haskell-block-comment",
+			src:  "{- SPDX-License-Identifier: BSD-3-Clause -}\n",
+			want: "BSD-3-Clause",
+		},
+		{
 			name: "no-header",
 			src:  "package main\n\nfunc main() {}\n",
 			want: "",

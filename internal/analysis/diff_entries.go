@@ -101,7 +101,7 @@ const gitBlobBatch = 32
 // ReadGitBlobs calls visit with the content of each blob, in order, and with
 // nil for one that is larger than maxBytes or that this repository does not
 // hold. Sizes are asked for first, so at most maxBytes of content is held at a
-// time. It never fetches.
+// time. An object ID may be abbreviated as in a diff header. It never fetches.
 func ReadGitBlobs(ctx context.Context, repoRoot string, oids []string, maxBytes int64, visit func(i int, content []byte)) error {
 	if len(oids) == 0 {
 		return nil
@@ -137,7 +137,7 @@ func ReadGitBlobs(ctx context.Context, repoRoot string, oids []string, maxBytes 
 			}
 			header, rest, ok := bytes.Cut(out, []byte("\n"))
 			size := int(sizes[i])
-			if !ok || string(header) != fmt.Sprintf("%s blob %d", oids[i], size) || len(rest) <= size {
+			if !ok || !bytes.HasPrefix(header, []byte(oids[i])) || !bytes.HasSuffix(header, fmt.Appendf(nil, " blob %d", size)) || len(rest) <= size {
 				return errors.New("unexpected git cat-file response")
 			}
 			visit(i, rest[:size:size])
@@ -250,6 +250,9 @@ const (
 // CompareSignature compares a proposal with the indexed declaration, using the
 // parameter rules of VerifyChanges. It reads no callers.
 func CompareSignature(g graph.Reader, node *graph.Node, proposed string) SignatureMatch {
+	if HasRustTypeShape(node) {
+		return compareRustShape(node, proposed)
+	}
 	stored, _ := node.Meta["signature"].(string)
 	// Rust line comments end at a newline. Collapsing whitespace before
 	// parsing can hide parameters, or equate two different literal values.

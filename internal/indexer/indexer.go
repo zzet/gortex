@@ -515,7 +515,9 @@ type Indexer struct {
 	// handle is disqualified, because nothing would then bound what the drain
 	// writes.
 	passCorpusFilter func(*graph.Graph) error
-	passCloneFilter  *declaredCloneFilter
+	// offLane is set while a sparse build runs its pass outside the build lane.
+	offLane         *offLanePass
+	passCloneFilter *declaredCloneFilter
 
 	// The mutation lane owns retry state. Both local and master resolvers can
 	// read the immutable snapshot without looking it up again by checkout root.
@@ -603,6 +605,7 @@ type Indexer struct {
 	fileMtimePersistenceDirty atomic.Bool
 	lastIndexTime             time.Time
 	totalDetected             int
+	walkedGoModules           atomic.Pointer[goNestedModules] // of the last full walk
 	mtimeMu                   sync.RWMutex
 
 	// contractCache memoizes the contract-extractor output per file.
@@ -714,8 +717,9 @@ type Indexer struct {
 	// deletionImporters are those of them that the batch reads for no other reason,
 	// by graph path.
 	deletionImporters map[string]struct{}
-	// savedImporters are those that are saved in the batch, by graph path. What was
-	// open in them before stays open, as in any other saved file.
+	// savedImporters are the importers (absolute, cleaned) that the batch reads
+	// anyway. They are read even when their bytes are unchanged, and keep their
+	// links and their open references like any other saved file.
 	savedImporters map[string]struct{}
 	// addedFiles are the graph paths that a batch has read and that had no rows
 	// before, until importersOfAddedFiles takes them (added_importers.go).
@@ -1455,7 +1459,10 @@ func (idx *Indexer) RunDeferredPasses(ctx context.Context) {
 	if !idx.skipResolveInDeferred {
 		reporter.Report("resolving references", 0, 0)
 		idx.populateCppIncludeDirs(false)
-		idx.resolver.ResolveAll()
+		stats := idx.resolver.ResolveAll()
+		if stats != nil && stats.AttributionSkipped {
+			_ = idx.resolver.MergeCSharpPartialTypes()
+		}
 		idx.materializeDataflowParams()
 	}
 	dResolve = time.Since(tphase)
@@ -3534,6 +3541,13 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	}
 	idx.warnIfWalkAdmittedNothing(absRoot, len(files))
 	reporter.Report("walking files", len(files), len(files))
+	walked := newGoNestedModules()
+	for _, file := range files {
+		if strings.HasSuffix(file.path, ".go") {
+			walked.add(absRoot, idx.relKey(file.path))
+		}
+	}
+	idx.walkedGoModules.Store(walked)
 	// Capture raw content identities while the parser already owns each source
 	// buffer. A nil collector keeps the disabled path allocation-free.
 	merkleBaseline := newMerkleBaselineCollector(idx.merkleEnabled(), len(files))
@@ -3732,9 +3746,20 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		memoryBudget = processIndexMemoryAdmission
 	}
 	memoryAdmissionStarted := time.Now()
-	memoryLease, err := memoryBudget.acquire(ctx, memoryWeight)
-	if err != nil {
-		return nil, err
+	// Outside the build lane only a pass goes on that is held in memory and gets
+	// that memory at once. Any other one waits for it, and writes, in the lane.
+	var memoryLease *indexMemoryAdmissionLease
+	reserved := false
+	if idx.offLane != nil && shadowTaken {
+		memoryLease, reserved = memoryBudget.reserveOffLane(memoryWeight, idx.offLane.stop)
+	}
+	if !reserved {
+		if err := idx.offLane.enter(ctx); err != nil {
+			return nil, err
+		}
+		if memoryLease, err = memoryBudget.acquire(ctx, memoryWeight); err != nil {
+			return nil, err
+		}
 	}
 	// Logged after both admissions so a request cancelled while it waits
 	// is not reported as a started index.
@@ -5284,6 +5309,9 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		}
 		resolveStarted := time.Now()
 		resolveStats, resolveErr := idx.resolver.ResolveAllContext(ctx)
+		if resolveErr == nil && resolveStats != nil && resolveStats.AttributionSkipped {
+			resolveErr = idx.resolver.MergeCSharpPartialTypes()
+		}
 		switch {
 		case resolveErr != nil && ctx.Err() != nil:
 			return nil, resolveErr
@@ -6254,6 +6282,30 @@ func (idx *Indexer) indexFile(
 			}
 		}
 	}
+	var priorPartials []resolver.PriorCSharpPartial
+	if (resolve || deferredResolverCatchup) && !skipped && len(priorNodes) > 0 {
+		var partialIDs []string
+		ownerSet := make(map[string]struct{})
+		for _, n := range priorNodes {
+			if !csharpPartialNode(n) {
+				continue
+			}
+			partialIDs = append(partialIDs, n.ID)
+			if owner := resolver.PartialParentOwner(n); owner != "" && owner != n.ID && n.Meta["partial_out_edges"] != nil {
+				ownerSet[owner] = struct{}{}
+			}
+		}
+		if len(partialIDs) > 0 {
+			for owner := range ownerSet {
+				partialIDs = append(partialIDs, owner)
+			}
+			outMap := graph.OutEdgesForNodes(idx.graph, partialIDs)
+			priorPartials = resolver.CollectPriorCSharpPartials(priorNodes, outMap, outMap)
+			if markerBatch != nil && markerBatch.deferResolverCatchup && len(priorPartials) > 0 {
+				markerBatch.priorCSharpPartials = append(markerBatch.priorCSharpPartials, priorPartials...)
+			}
+		}
+	}
 	// Restub from the raw extraction. The later FTS deletion decision
 	// uses the final, prefixed nodes, including any coverage artifacts.
 	if err := prepareEviction(result); err != nil {
@@ -6340,7 +6392,7 @@ func (idx *Indexer) indexFile(
 	endReplace()
 	idx.persistFileMeta(relPath, src, result)
 	endFileReplace()
-	idx.persistConstValues(result)
+	idx.persistConstValues(graphPath, result)
 	if delta := jsModuleExportDelta(graphPath, priorNodes, result.Nodes, result.Edges, resolutionStale); !delta.empty() {
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
 	}
@@ -6401,6 +6453,7 @@ func (idx *Indexer) indexFile(
 		// incoming pass, so a small edit to a reference-heavy file no longer
 		// re-runs the candidate cascade on thousands of stdlib/external calls.
 		idx.resolver.SetIncrementalSkip(priorUnresolved)
+		idx.resolver.SetPriorCSharpPartials(priorPartials)
 		if priorDeclarations != nil {
 			idx.resolver.SetPriorDeclarations(map[string]resolver.DeclarationSurface{graphPath: priorDeclarations})
 		}
@@ -6410,6 +6463,10 @@ func (idx *Indexer) indexFile(
 		resolveDuration = time.Since(resolveStarted)
 		idx.resolver.SetIncrementalSkip(nil)
 		idx.resolver.SetPriorDeclarations(nil)
+		idx.resolver.SetPriorCSharpPartials(nil)
+		if resolveStats != nil && len(resolveStats.RebindPartialNames) > 0 {
+			markerBatch.recordResolveStats(idx.resolver.ResolveIncomingForNames(resolveStats.RebindPartialNames, []string{idx.repoPrefix}))
+		}
 		// A global-using edit changes every dependent file's visibility
 		// without touching the files themselves — nothing above re-resolves
 		// them.
@@ -6444,7 +6501,10 @@ func (idx *Indexer) indexFile(
 			// rebuild before its incremental update.
 			if len(oldFuncIDs) > 0 || len(newCloneFuncs) > 0 {
 				if idx.cloneIndex != nil && idx.cloneIndex.Ready() {
-					idx.cloneIndex.EvictFuncs(idx.graph, oldFuncIDs)
+					if err := idx.cloneIndex.EvictFuncs(idx.graph, oldFuncIDs); err != nil {
+						idx.logger.Warn("delete of evicted clone rows failed; old rows stay",
+							zap.String("repo", idx.repoPrefix), zap.Error(err))
+					}
 					idx.cloneIndex.UpdateFuncs(idx.graph, idx.repoPrefix, newCloneFuncs, idx.cloneThreshold())
 				} else if idx.cloneIndex != nil {
 					// Never turn the first edit after a warm restart into a hidden
@@ -6731,7 +6791,10 @@ func (idx *Indexer) ResolveAll() {
 
 func (idx *Indexer) resolveAll() error {
 	idx.populateCppIncludeDirs(true)
-	_, resolveErr := idx.resolver.ResolveAllContext(context.Background())
+	resolveStats, resolveErr := idx.resolver.ResolveAllContext(context.Background())
+	if resolveErr == nil && resolveStats != nil && resolveStats.AttributionSkipped {
+		resolveErr = idx.resolver.MergeCSharpPartialTypes()
+	}
 	if resolveErr != nil && !errors.Is(resolveErr, resolver.ErrReindexWriteRefused) {
 		return resolveErr
 	}
@@ -7049,6 +7112,10 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 				if bindingCallers != nil {
 					*bindingCallers = append(*bindingCallers, e.FilePath)
 				}
+				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
+				continue
+			}
+			if parkSQLCallsite(e) {
 				batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 				continue
 			}
@@ -10843,7 +10910,8 @@ func (idx *Indexer) lookupVarTypeForContract(
 
 func parseFirstNonErrorReturnType(sig string) string {
 	sig = strings.TrimSpace(sig)
-	if !strings.HasPrefix(sig, "func") {
+	// JavaScript and TypeScript headers start with `function`.
+	if !strings.HasPrefix(sig, "func") || strings.HasPrefix(sig, "function") {
 		return ""
 	}
 	sig = strings.TrimSpace(strings.TrimPrefix(sig, "func"))
