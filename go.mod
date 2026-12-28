@@ -48,7 +48,6 @@ require (
 	github.com/alexaandru/go-sitter-forest/elisp v1.9.0
 	github.com/alexaandru/go-sitter-forest/elm v1.9.1
 	github.com/alexaandru/go-sitter-forest/elvish v1.9.0
-	github.com/alexaandru/go-sitter-forest/erlang v1.9.7
 	github.com/alexaandru/go-sitter-forest/fennel v1.9.1
 	github.com/alexaandru/go-sitter-forest/firrtl v1.9.0
 	github.com/alexaandru/go-sitter-forest/fish v1.9.2
@@ -234,6 +233,7 @@ require (
 	github.com/gortexhq/go-tree-sitter v0.25.1
 	github.com/gortexhq/tree-sitter-dart v0.1.0
 	github.com/gortexhq/tree-sitter-dockerfile v0.1.0
+	github.com/gortexhq/tree-sitter-erlang v0.1.0
 	github.com/gortexhq/tree-sitter-imba v0.1.0
 	github.com/gortexhq/tree-sitter-markdown v0.1.0
 	github.com/gortexhq/tree-sitter-nelua v0.1.2

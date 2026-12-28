@@ -102,6 +102,7 @@ var extractorVersions = map[string]int{
 	"helm":       2,  // an include after an inner `{{ end }}` is called by the define around it, and actions quoted in a comment are not calls (was: unversioned, the implicit baseline 1)
 	"markdown":   4,  // link syntax inside a code span is literal and emits no edge; a link around an image keeps its own target, so badge links reach the page they point to (was: relative path links are marked so the resolver binds them to the linked file)
 	"orgmode":    2,  // an explicit relative file: link is marked so the resolver binds it to the linked file (was: unversioned, the implicit baseline 1)
+	"erlang":     2,  // the current grammar reads native records and other OTP 29 syntax, so the functions after them are indexed (was: unversioned, the implicit baseline 1)
 
 	"shader":       2, // calls are recorded with their function, a declaration has its own start and end, HLSL resources and interface blocks are indexed, and comments give nothing (was: unversioned, the implicit baseline 1)
 	"coffeescript": 2, // a function whose default value has parentheses, such as `f = (a, b = (1)) -> a`, is a function, and `f = (g (x) -> x)` is not (was: unversioned, the implicit baseline 1)
@@ -328,6 +329,8 @@ var extractorSaltExtLang = map[string]string{
 	".mk":         "makefile",
 	".make":       "makefile",
 	".proto":      "protobuf",
+	".erl":        "erlang",
+	".hrl":        "erlang",
 	".graphql":    "graphql",
 	".gql":        "graphql",
 	".tscn":       "godot_resource",
