@@ -1100,6 +1100,17 @@ func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest,
 	return label
 }
 
+// renewReadEvidence takes the evidence of a freshness label again, for a read
+// that is repeated after a wait: the witnesses, the pending edits and the gaps.
+func (s *Server) renewReadEvidence(ctx context.Context, req mcp.CallToolRequest) (context.Context, []*mutationReceipt, func()) {
+	ctx, release := s.captureExplicitFreshness(ctx, req)
+	if release == nil {
+		release = func() {}
+	}
+	ctx = s.captureToolFreshness(ctx)
+	return ctx, s.laggingMutationReceipts(ctx), release
+}
+
 // proveConsumerFreshness labels the answer of a tool that waited for its own
 // relation scope, once the graph is proven to have stayed current during its
 // read. Without that proof the answer is returned as it was.
