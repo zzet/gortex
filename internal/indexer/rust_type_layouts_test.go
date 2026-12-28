@@ -73,7 +73,28 @@ func TestRustCallsReachATypeThroughTheLayoutOfItsProject(t *testing.T) {
 		}), "user/src/lib.rs", "facade/src/shapes.rs"},
 		{"modules that re-export each other", one("mod arg;\nmod other;\nmod x;\nmod y;\nmod user;\n", files{
 			"src/x.rs": "pub use crate::y::*;\n", "src/y.rs": "pub use crate::x::*;\n", "src/user.rs": "use crate::x::Arg;\n" + calls,
+		}), "src/user.rs", "src/arg.rs"},
+		{"a module with two globs", one("mod arg;\nmod other;\nmod parts;\nmod user;\n", files{
+			"src/parts.rs": "pub use crate::other::*;\npub use crate::arg::*;\n", "src/user.rs": "use crate::parts::Arg;\n" + calls,
+		}), "src/user.rs", "src/arg.rs"},
+		{"a module with two globs in a group", one("mod arg;\nmod other;\nmod parts;\nmod user;\n", files{
+			"src/parts.rs": "pub use crate::{other::*, arg::*};\n", "src/user.rs": "use crate::parts::Arg;\n" + calls,
+		}), "src/user.rs", "src/arg.rs"},
+		{"a private glob beside one on an unknown library", one("mod arg;\nmod other;\nmod parts;\nmod user;\n", files{
+			"src/parts.rs": "pub use crate::other::*;\npub use crate::arg::*;\n", "src/user.rs": "use outside::*;\nuse crate::parts::*;\n" + calls,
+		}), "src/user.rs", "src/arg.rs"},
+		{"only a glob on an unknown library", one("mod arg;\nmod other;\nmod user;\n", files{
+			"src/user.rs": "use outside::*;\n" + calls,
 		}), "src/user.rs", ""},
+		{"a public glob beside a private one", one("mod arg;\nmod second;\nmod parts;\nmod user;\n", files{
+			"src/second.rs": arg, "src/parts.rs": "use crate::arg::*;\npub use crate::second::*;\n", "src/user.rs": "use crate::parts::Arg;\n" + calls,
+		}), "src/user.rs", "src/second.rs"},
+		{"a macro around the module and its re-export", one("mod other;\nmod parts;\nmod user;\n", files{
+			"src/arg.rs": "", "src/parts/mod.rs": "hide! {\n    mod arg;\n    pub use arg::Arg;\n}\n", "src/parts/arg.rs": arg, "src/user.rs": "use crate::parts::Arg;\n" + calls,
+		}), "src/user.rs", "src/parts/arg.rs"},
+		{"a macro around the declaration", one("mod arg;\nmod other;\nmod user;\n", files{
+			"src/arg.rs": strings.Replace(arg, "pub struct Arg { id: u8 }", "hide! {\n    pub struct Arg { id: u8 }\n}", 1), "src/user.rs": "use crate::arg::Arg;\n" + calls,
+		}), "src/user.rs", "src/arg.rs"},
 		{"tests two modules below the type", one("mod arg;\nmod other;\npub use arg::Arg;\n", files{"src/arg.rs": arg + deep}), "src/arg.rs", "src/arg.rs"},
 		{"tests two modules below an import", one("mod arg;\nmod other;\nmod user;\n", files{"src/user.rs": "use crate::arg::Arg;\n" + deep}), "src/user.rs", "src/arg.rs"},
 		{"the private import of the module above", one("mod arg;\nmod other;\nmod user;\n", files{
@@ -110,6 +131,18 @@ func TestRustCallsReachATypeThroughTheLayoutOfItsProject(t *testing.T) {
 	}
 }
 
+// A type of another library has methods here only from the traits of the project. One
+// that the type may have itself (Vec::new) is not taken for them.
+func TestRustCallsOnAForeignTypeReachTheMethodsOfOwnTraits(t *testing.T) {
+	requireRustLinksAfterEverySave(t, map[string]string{
+		"Cargo.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		"src/lib.rs": "mod paint;\nmod user;\n",
+		"src/paint.rs": "pub trait Paint {\n    fn new() -> Self;\n    fn paint_all(&self);\n}\nimpl Paint for Vec<u8> {\n    fn new() -> Self { vec![] }\n    fn paint_all(&self) {}\n}\n" +
+			"impl Paint for String {\n    fn new() -> Self { String::default() }\n    fn paint_all(&self) {}\n}\n",
+		"src/user.rs": "use crate::paint::Paint;\npub fn check(v: Vec<u8>) {\n    v.paint_all();\n    let w: Vec<u8> = Vec::new();\n}\n",
+	}, "src/user.rs", graph.EdgeCalls, []string{"3 src/paint.rs::Vec<u8>.paint_all"})
+}
+
 // The same for constants, which another file has too, and for the variants of an enum.
 func TestRustValuesReachTheirDeclarationThroughTheLayoutOfTheProject(t *testing.T) {
 	type files = map[string]string
@@ -142,6 +175,14 @@ func TestRustValuesReachTheirDeclarationThroughTheLayoutOfTheProject(t *testing.
 		{"the private import of the module above", one("mod a;\nmod b;\nmod user;\n", files{"src/user.rs": "mod below;\nuse crate::a::LIMIT;\n", "src/user/below.rs": "pub fn check() -> u8 {\n    super::LIMIT\n}\n"}), "src/user/below.rs", []string{"2 src/a.rs::LIMIT"}},
 		{"a module with attributes", one("#[macro_use]\n#[allow(dead_code)]\nmod a;\nmod b;\nmod user;\n", files{"src/user.rs": "pub fn check() -> u8 {\n    crate::a::LIMIT\n}\n"}), "src/user.rs", []string{"2 src/a.rs::LIMIT"}},
 		{"a module that an attribute may redirect", one("#[cfg_attr(unix, path = \"b.rs\")]\nmod a;\nmod user;\n", files{"src/user.rs": "pub fn check() -> u8 {\n    crate::a::LIMIT\n}\n"}), "src/user.rs", nil},
+		{"a module with an attribute that cannot redirect it", one("#[cfg_attr(docsrs, doc(cfg(feature = \"a\")))]\nmod a;\nmod b;\nmod user;\n", files{"src/user.rs": "pub fn check() -> u8 {\n    crate::a::LIMIT\n}\n"}), "src/user.rs", []string{"2 src/a.rs::LIMIT"}},
+		{"a module with a path", one("#[path = \"b.rs\"]\nmod c;\nmod a;\nmod user;\n", files{"src/user.rs": "pub fn check() -> u8 {\n    crate::c::LIMIT\n}\n"}), "src/user.rs", []string{"2 src/b.rs::LIMIT"}},
+		{"a module declared for two platforms", one("#[cfg(unix)]\nmod a;\n#[cfg(not(unix))]\npub mod a;\nmod b;\nmod user;\n", files{"src/user.rs": "pub fn check() -> u8 {\n    crate::a::LIMIT\n}\n"}), "src/user.rs", []string{"2 src/a.rs::LIMIT"}},
+		{"a module with another file on another platform", one("#[cfg(unix)]\nmod a;\n#[cfg(not(unix))]\n#[path = \"b.rs\"]\nmod a;\nmod user;\n", files{"src/user.rs": "pub fn check() -> u8 {\n    crate::a::LIMIT\n}\n"}), "src/user.rs", nil},
+		{"an attribute with the name of the module", one("mod a;\nmod b;\nmod user;\n#[a]\nfn marked() {}\n", files{"src/user.rs": "pub fn check() -> u8 {\n    crate::a::LIMIT\n}\n"}), "src/user.rs", []string{"2 src/a.rs::LIMIT"}},
+		{"a type of the function itself", one("mod a;\nmod user;\n", files{"src/a.rs": "pub enum Shade { Round, Flat }\n", "src/user.rs": "pub fn check() {\n    enum Shade { Round, Flat }\n    let k = Shade::Round;\n}\n"}), "src/user.rs", []string{"3 src/user.rs::Shade", "3 src/user.rs::Shade.Round"}},
+		{"an enum behind a glob beside one on an unknown library", one("mod kinds;\nmod b;\nmod user;\npub use kinds::*;\npub use outside::*;\n", files{"src/kinds.rs": "pub enum Shade { Round, Flat }\n", "src/b.rs": "pub enum Shade { Round, Flat }\n", "src/user.rs": "use crate::Shade;\npub fn check() {\n    let k = Shade::Round;\n}\n"}), "src/user.rs", []string{"1 src/kinds.rs::Shade", "3 src/kinds.rs::Shade", "3 src/kinds.rs::Shade.Round"}},
+		{"a macro around the re-export of an enum", one("mod parts;\nmod b;\nmod user;\n", files{"src/parts/mod.rs": "mod kinds;\nhide! {\n    pub use kinds::Shade;\n}\n", "src/parts/kinds.rs": "pub enum Shade { Round, Flat }\n", "src/b.rs": "pub enum Shade { Round, Flat }\n", "src/user.rs": "use crate::parts::Shade;\npub fn check() {\n    let k = Shade::Round;\n}\n"}), "src/user.rs", []string{"1 src/parts/kinds.rs::Shade", "3 src/parts/kinds.rs::Shade", "3 src/parts/kinds.rs::Shade.Round"}},
 		{"a variant of an enum above", one("mod a;\nmod b;\nmod user;\n", files{"src/user.rs": "pub enum Shade { Round, Flat }\nmod below;\n", "src/user/below.rs": "pub fn check() {\n    let k = super::Shade::Round;\n}\n"}), "src/user/below.rs", []string{"2 src/user.rs::Shade", "2 src/user.rs::Shade.Round"}},
 		{"another library re-exports it", two("mod a;\nmod b;\npub use a::*;\n", "use values::LIMIT;\n"+use), "user/src/lib.rs", []string{"1 values/src/a.rs::LIMIT", "3 values/src/a.rs::LIMIT"}},
 		{"another library keeps it", two("mod a;\nmod b;\npub(crate) use a::*;\n", "use values::LIMIT;\n"+use), "user/src/lib.rs", nil},

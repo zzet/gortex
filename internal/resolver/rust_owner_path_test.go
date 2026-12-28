@@ -500,3 +500,24 @@ mod competing_member {
 		[]string{"unresolved::new", "unresolved::*.check"},
 		callTargetsFromRust(g, root+"::member_conflict"))
 }
+
+// A glob whose path starts with a name that the module doesn't have
+// (`use shim::sync::*` below the module shim) isn't asked for that name
+// itself: each step would only make the path longer.
+func TestRustOwnerWalkDoesNotAskAGlobForItsOwnFirstName(t *testing.T) {
+	g, _, _ := extractRustFixture(t, map[string]string{
+		"src/lib.rs":         "mod shim;\nmod inner;\nmod other;\n",
+		"src/shim.rs":        "pub mod sync;\n",
+		"src/shim/sync.rs":   "pub struct Lock;\n",
+		"src/other.rs":       "pub struct Arg;\nimpl Arg {\n    pub fn new() -> Self { Arg }\n}\n",
+		"src/inner.rs":       "mod below;\nuse shim::sync::*;\nuse more::*;\n",
+		"src/inner/below.rs": "use super::*;\npub fn go() {\n    Arg::new();\n}\n",
+	})
+	idx, _ := buildRustScopeIndex(g, nil)
+	caller := g.GetNode("src/inner/below.rs::go")
+	require.NotNil(t, caller)
+	from := idx.crateModuleOf(caller)
+	walk := rustOwnerWalk{idx: idx, repo: caller.RepoPrefix, from: from, seen: make(map[string]bool)}
+	require.Nil(t, walk.follow(from.crate, from.module, false, []string{"Arg"}))
+	require.Less(t, len(walk.seen), 12)
+}

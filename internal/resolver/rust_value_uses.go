@@ -3,6 +3,7 @@ package resolver
 import (
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -10,14 +11,106 @@ import (
 func (c *rustCargoProviders) clear() {
 	c.packages.Clear()
 	c.files.Clear()
+	c.items.Clear()
+	c.uses.Clear()
+	c.roots.Clear()
+	c.answers.Clear()
+}
+
+type rustItemKey struct {
+	scope, name string
+}
+
+// itemsOf returns what a file declares outside of blocks and impls, by inline
+// module and name. An entry without a node has two declarations.
+func (c *rustCargoProviders) itemsOf(read func(string) []*graph.Node, file string) map[rustItemKey]*graph.Node {
+	load, ok := c.items.Load(file)
+	if !ok {
+		load, _ = c.items.LoadOrStore(file, sync.OnceValue(func() map[rustItemKey]*graph.Node {
+			items := make(map[rustItemKey]*graph.Node)
+			for _, n := range read(file) {
+				if n.FilePath != file || n.Language != "rust" || n.Meta["receiver"] != nil || n.Meta["rust_block_local"] == true || n.Meta["synthetic"] == true {
+					continue
+				}
+				switch n.Kind {
+				case graph.KindPackage, graph.KindType, graph.KindConstant, graph.KindInterface:
+				case graph.KindVariable:
+					if n.Meta["decl"] != "static" {
+						continue
+					}
+				default:
+					continue
+				}
+				scope, _ := n.Meta["scope_mod"].(string)
+				key := rustItemKey{scope, n.Name}
+				if have, seen := items[key]; seen && (have == nil || have.ID != n.ID) {
+					n = rustSameModule(have, n)
+				}
+				items[key] = n
+			}
+			return items
+		}))
+	}
+	return load.(func() map[rustItemKey]*graph.Node)()
+}
+
+// rustSameModule returns the module that two declarations share: `mod sync;`
+// under one cfg and `pub mod sync;` under another read the same file.
+func rustSameModule(a, b *graph.Node) *graph.Node {
+	if a == nil || a.Kind != graph.KindPackage || b.Kind != graph.KindPackage {
+		return nil
+	}
+	for _, key := range []string{"declaration_only", "rust_default_module_file", "rust_module_path", "rust_mount_blocked"} {
+		if a.Meta[key] != b.Meta[key] {
+			return nil
+		}
+	}
+	if b.Meta["visibility"] == "public" {
+		return b
+	}
+	return a
+}
+
+// rustUseItem is one name that a module's `use` brings in, or a glob, which
+// has no name.
+type rustUseItem struct {
+	name, source        string
+	reexport, crateOnly bool
+}
+
+// usesOf returns the `use` declarations of a file's modules.
+func (c *rustCargoProviders) usesOf(out func(string) []*graph.Edge, file string) map[string][]rustUseItem {
+	load, ok := c.uses.Load(file)
+	if !ok {
+		load, _ = c.uses.LoadOrStore(file, sync.OnceValue(func() map[string][]rustUseItem {
+			uses := make(map[string][]rustUseItem)
+			for _, e := range out(file) {
+				raw, _ := e.Meta["rust_source_use_path"].(string)
+				if e.Kind != graph.EdgeImports || e.Meta["rust_use_scope_kind"] == "fn" || strings.Contains(raw, "/") {
+					continue
+				}
+				scope, _ := e.Meta["scope_mod"].(string)
+				for _, use := range expandRustUseTree("", normalizeRustUsePath(raw)) {
+					one := rustUseItem{name: use.local, source: use.source, reexport: e.Meta["reexport"] == true, crateOnly: e.Meta["rust_crate_use"] == true}
+					if source, glob := strings.CutSuffix(use.source, "::*"); glob {
+						one.name, one.source = "", source
+					}
+					uses[scope] = append(uses[scope], one)
+				}
+			}
+			return uses
+		}))
+	}
+	return load.(func() map[string][]rustUseItem)()
 }
 
 // rustValueLookup walks declarations starting from a proven file. Candidate
 // lookup by name alone loses module identity, even within a single crate.
 type rustValueLookup struct {
 	get     func(string) *graph.Node
-	byName  func(string) []*graph.Node
+	nodes   func(file string) []*graph.Node
 	out     func(string) []*graph.Edge
+	shared  *rustCargoProviders
 	repo    string
 	kind    graph.EdgeKind
 	typeRef bool
@@ -31,25 +124,18 @@ type rustValueLookup struct {
 }
 
 func (l *rustValueLookup) member(file, scope, name string) *graph.Node {
-	var found *graph.Node
-	for _, n := range l.byName(name) {
-		if n.FilePath != file || n.RepoPrefix != l.repo || n.Language != "rust" || n.Meta["receiver"] != nil {
-			continue
-		}
-		module, _ := n.Meta["scope_mod"].(string)
-		if module != scope || n.Meta["rust_block_local"] == true {
-			continue
-		}
-		if n.Kind != graph.KindPackage && n.Kind != graph.KindType && n.Kind != graph.KindConstant && n.Kind != graph.KindInterface && (n.Kind != graph.KindVariable || n.Meta["decl"] != "static") {
-			continue
-		}
-		if found != nil && found.ID != n.ID {
-			l.ambiguous = true
-			return nil
-		}
-		found = n
+	if file == "" {
+		return nil
 	}
-	return found
+	n, ok := l.shared.itemsOf(l.nodes, file)[rustItemKey{scope, name}]
+	if n == nil {
+		l.ambiguous = l.ambiguous || ok
+		return nil
+	}
+	if n.RepoPrefix != l.repo {
+		return nil
+	}
+	return n
 }
 
 // Public re-exports may name an item inside a private implementation module.
@@ -84,7 +170,16 @@ func (l *rustValueLookup) exportedPath(file, item string) (string, bool) {
 // A crate root, including a custom [lib] path, owns modules beside it.
 // A non-root foo.rs owns them under foo/ just like foo/mod.rs does.
 func (l rustValueLookup) moduleFile(n *graph.Node, root bool) string {
-	if n == nil || n.Meta["rust_default_module_file"] != true {
+	if n == nil {
+		return ""
+	}
+	if own, _ := n.Meta["rust_module_path"].(string); own != "" && n.Meta["rust_mount_blocked"] != true && n.Meta["scope_mod"] == nil {
+		if file := l.get(path.Join(path.Dir(n.FilePath), own)); file != nil {
+			return file.FilePath
+		}
+		return ""
+	}
+	if n.Meta["rust_default_module_file"] != true {
 		return ""
 	}
 	dir := path.Dir(n.FilePath)
@@ -105,6 +200,26 @@ func (l rustValueLookup) moduleFile(n *graph.Node, root bool) string {
 // A source module can belong to main.rs, lib.rs, or both. Follow the
 // declarations back to the caller rather than guessing by sibling filename.
 func (l *rustValueLookup) crateRoot(caller string) (string, string) {
+	place := rustValuePlace{repo: l.repo, file: caller}
+	if have, ok := l.shared.roots.Load(place); ok {
+		root := have.(rustValueRoot)
+		l.ambiguous = l.ambiguous || root.ambiguous
+		return root.file, root.module
+	}
+	before := l.ambiguous
+	l.ambiguous = false
+	file, module := l.findCrateRoot(caller)
+	l.shared.roots.Store(place, rustValueRoot{file, module, l.ambiguous})
+	l.ambiguous = l.ambiguous || before
+	return file, module
+}
+
+type rustValueRoot struct {
+	file, module string
+	ambiguous    bool
+}
+
+func (l *rustValueLookup) findCrateRoot(caller string) (string, string) {
 	crate, module := rustTraitCrateAndModule(caller)
 	src := path.Join(crate, "src")
 	if module == "" || !strings.HasPrefix(caller, src+"/") || rustNamedTypeInBinary(crate, caller) {
@@ -139,6 +254,36 @@ func (l *rustValueLookup) crateRoot(caller string) (string, string) {
 	return root, module
 }
 
+// rustValuePlace is a question that many files ask in one pass: what a path
+// means from the root of a crate.
+type rustValuePlace struct {
+	repo, file, item         string
+	kind                     graph.EdgeKind
+	typeRef, public, private bool
+}
+
+type rustValueAnswer struct {
+	node      *graph.Node
+	ambiguous bool
+}
+
+// fromRoot looks up a path from the root of a crate and keeps the answer for
+// the rest of the pass.
+func (l *rustValueLookup) fromRoot(file, item string, public bool) *graph.Node {
+	if l.ambiguous || len(l.followed) > 0 {
+		return l.lookup(file, "", item, public)
+	}
+	place := rustValuePlace{l.repo, file, item, l.kind, l.typeRef, public, l.private}
+	if have, ok := l.shared.answers.Load(place); ok {
+		answer := have.(rustValueAnswer)
+		l.ambiguous = answer.ambiguous
+		return answer.node
+	}
+	n := l.lookup(file, "", item, public)
+	l.shared.answers.Store(place, rustValueAnswer{n, l.ambiguous})
+	return n
+}
+
 func (l *rustValueLookup) lookup(file, scope, item string, public bool) *graph.Node {
 	if n := l.declared(file, scope, item, public); n != nil || l.ambiguous {
 		return n
@@ -147,7 +292,7 @@ func (l *rustValueLookup) lookup(file, scope, item string, public bool) *graph.N
 }
 
 // A path of re-exports longer than this proves nothing.
-const rustReexportPlaces = 64
+const rustReexportPlaces = 512
 
 // reexported follows the `pub use` declarations of a module to an item that
 // the module does not declare: by name first, then through its globs. Each
@@ -173,29 +318,21 @@ func (l *rustValueLookup) reexported(file, scope, item string, throughGlobs, pub
 	}
 	var named string
 	var globs []string
-	for _, e := range l.out(file) {
-		if e.Kind != graph.EdgeImports || e.Meta["reexport"] != true && !l.private || e.Meta["rust_use_scope_kind"] == "fn" ||
-			public && e.Meta["rust_crate_use"] == true {
+	for _, use := range l.shared.usesOf(l.out, file)[scope] {
+		if !use.reexport && !l.private || public && use.crateOnly {
 			continue
 		}
-		module, _ := e.Meta["scope_mod"].(string)
-		raw, _ := e.Meta["rust_source_use_path"].(string)
-		if module != scope || strings.Contains(raw, "/") {
-			continue
-		}
-		for _, use := range expandRustUseTree("", normalizeRustUsePath(raw)) {
-			if source, glob := strings.CutSuffix(use.source, "::*"); glob {
-				if throughGlobs {
-					globs = append(globs, joinRustUsePath(source, item))
-				}
-			} else if use.local == name {
-				source = joinRustUsePath(use.source, rest)
-				if named != "" && named != source {
-					l.ambiguous = true
-					return nil
-				}
-				named = source
+		if use.name == "" {
+			if throughGlobs {
+				globs = append(globs, joinRustUsePath(use.source, item))
 			}
+		} else if use.name == name {
+			source := joinRustUsePath(use.source, rest)
+			if named != "" && named != source {
+				l.ambiguous = true
+				return nil
+			}
+			named = source
 		}
 	}
 	if named != "" {
@@ -353,22 +490,22 @@ func (l *rustValueLookup) choose(e *graph.Edge, caller *graph.Node, raw string, 
 	return nil
 }
 
-func (r *Resolver) rustValueTarget(e *graph.Edge, raw string) *graph.Node {
+// rustValueTarget returns what a written path names, and whether the path
+// proves it.
+func (r *Resolver) rustValueTarget(e *graph.Edge, raw string) (*graph.Node, bool) {
 	caller := r.cachedGetNode(e.From)
 	if caller == nil || caller.Language != "rust" {
-		return nil
+		return nil, false
 	}
 	l := rustValueLookup{
-		get: r.requireGetNode, out: r.callerOutEdges, repo: caller.RepoPrefix, kind: e.Kind, typeRef: e.Meta["rust_type_reference"] == true,
-		byName: func(name string) []*graph.Node {
-			return r.cachedFindNodesByNameInRepoForEdge(name, caller.RepoPrefix, e)
-		},
+		get: r.requireGetNode, nodes: r.graph.GetFileNodes, out: r.callerOutEdges, shared: &r.rustValueProviders,
+		repo: caller.RepoPrefix, kind: e.Kind, typeRef: e.Meta["rust_type_reference"] == true,
 	}
 	l.library = func(file, name string) string {
 		entry, _ := r.rustValueProviders.lookup(l.get, caller.RepoPrefix, file, name)
 		return entry
 	}
-	return l.choose(e, caller, raw, func(head, item string) *graph.Node {
+	target := l.choose(e, caller, raw, func(head, item string) *graph.Node {
 		entry, _ := r.rustValueProviders.lookup(l.get, caller.RepoPrefix, caller.FilePath, head)
 		if entry == "" && e.Meta["rust_value_globs"] != nil && caller.RepoPrefix != "" {
 			// A resolved local edge will not be visited by the cross-repo
@@ -380,12 +517,100 @@ func (r *Resolver) rustValueTarget(e *graph.Edge, raw string) *graph.Node {
 				}
 			}
 		}
-		target := l.lookup(entry, "", item, true)
+		target := l.fromRoot(entry, item, true)
 		if target == nil || !r.externWorkspaceEligible(e, target, head) || !rustValueSameProject(caller, target) {
 			return nil
 		}
 		return target
 	})
+	if target != nil || e.Meta["rust_value_globs"] != nil {
+		return target, true
+	}
+	target = l.onlyBelow(caller, raw, func(name string) []*graph.Node {
+		return r.cachedFindNodesByNameInRepoForEdge(name, caller.RepoPrefix, e)
+	})
+	if target != nil && !rustValueSameProject(caller, target) {
+		return nil, false
+	}
+	return target, false
+}
+
+// onlyBelow finds what a path names when its last module neither declares nor
+// re-exports the name: a macro may do that. Then the only declaration of the
+// name in that module's folder is meant, unless a `use` says otherwise.
+func (l *rustValueLookup) onlyBelow(caller *graph.Node, raw string, named func(string) []*graph.Node) *graph.Node {
+	if l.ambiguous || !strings.Contains(raw, "::") || strings.HasPrefix(raw, "::") {
+		return nil
+	}
+	l.repo = caller.RepoPrefix
+	scope, _ := caller.Meta["scope_mod"].(string)
+	file, item := caller.FilePath, strings.TrimPrefix(raw, "self::")
+	switch head, rest, _ := strings.Cut(item, "::"); {
+	case head == "crate" || head == "super":
+		root, module := l.crateRoot(file)
+		parts := splitRustModulePath(joinRustUsePath(module, scope))
+		if head == "crate" {
+			parts, item = nil, rest
+		}
+		for strings.HasPrefix(item, "super::") {
+			if len(parts) == 0 {
+				return nil
+			}
+			parts, item = parts[:len(parts)-1], strings.TrimPrefix(item, "super::")
+		}
+		file, scope, item = root, "", joinRustUsePath(strings.Join(parts, "::"), item)
+	case l.member(file, scope, head) == nil && l.library != nil:
+		if entry := l.library(file, head); entry != "" {
+			file, scope, item = entry, "", rest
+		}
+	}
+	name, rest, more := strings.Cut(item, "::")
+	for ; more && !isRustTypeName(name); name, rest, more = strings.Cut(rest, "::") {
+		if n := l.member(file, scope, name); n == nil || n.Kind != graph.KindPackage {
+			return nil
+		} else if n.Meta["declaration_only"] == true {
+			base := path.Base(file)
+			file, scope = l.moduleFile(n, base == "lib.rs" || base == "main.rs"), ""
+		} else {
+			scope = joinRustUsePath(scope, name)
+		}
+		if file == "" {
+			return nil
+		}
+	}
+	if scope != "" || !isRustTypeName(name) || l.ambiguous || l.member(file, scope, name) != nil {
+		return nil
+	}
+	for _, use := range l.shared.usesOf(l.out, file)[scope] {
+		if use.name == name || use.name == "" && !l.known(file, scope, use.source) {
+			return nil
+		}
+	}
+	dir := path.Dir(file)
+	switch path.Base(file) {
+	case "lib.rs", "main.rs", "mod.rs":
+	default:
+		dir = strings.TrimSuffix(file, ".rs")
+	}
+	var only *graph.Node
+	for _, n := range named(name) {
+		if n == nil || n.Language != "rust" || n.RepoPrefix != l.repo || n.Meta["rust_block_local"] == true || n.Meta["synthetic"] == true ||
+			n.Kind != graph.KindType && n.Kind != graph.KindInterface || !strings.HasPrefix(n.FilePath, dir+"/") {
+			continue
+		}
+		if only != nil && only.ID != n.ID {
+			return nil
+		}
+		only = n
+	}
+	if only == nil {
+		return nil
+	}
+	scope, _ = only.Meta["scope_mod"].(string)
+	if more {
+		name += "::" + rest
+	}
+	return l.declared(only.FilePath, scope, name, false)
 }
 
 func (l *rustValueLookup) rustValuePath(caller *graph.Node, raw string, provider func(string, string) *graph.Node) *graph.Node {
@@ -423,7 +648,7 @@ func (l *rustValueLookup) rustValuePathThrough(caller *graph.Node, raw string, p
 			}
 			item = joinRustUsePath(strings.Join(parts, "::"), raw)
 		}
-		return l.lookup(file, "", item, false)
+		return l.fromRoot(file, item, false)
 	}
 	if n := l.member(caller.FilePath, scope, head); n != nil && n.Kind == graph.KindPackage {
 		return l.lookup(caller.FilePath, scope, raw, false)
@@ -456,7 +681,7 @@ func (cr *CrossRepoResolver) rustCrossRepoValue(e *graph.Edge, raw string) *grap
 	if caller == nil || caller.Language != "rust" {
 		return nil
 	}
-	l := rustValueLookup{get: cr.requireGetNode, out: cr.cachedOutEdges, byName: cr.cachedFindNodesByName, kind: e.Kind, typeRef: e.Meta["rust_type_reference"] == true}
+	l := rustValueLookup{get: cr.requireGetNode, nodes: cr.graph.GetFileNodes, out: cr.cachedOutEdges, shared: &cr.rustValueProviders, kind: e.Kind, typeRef: e.Meta["rust_type_reference"] == true}
 	l.library = func(file, name string) string {
 		entry, _ := cr.rustValueProviders.lookup(l.get, l.repo, file, name)
 		return entry
@@ -466,7 +691,7 @@ func (cr *CrossRepoResolver) rustCrossRepoValue(e *graph.Edge, raw string) *grap
 		// reachable foreign library just as a local crate:: module can.
 		if mixed {
 			if entry, _ := cr.rustValueProviders.lookup(l.get, caller.RepoPrefix, caller.FilePath, head); entry != "" {
-				target := l.lookup(entry, "", item, true)
+				target := l.fromRoot(entry, item, true)
 				if target == nil || !rustValueSameProject(caller, target) || !cr.crossWorkspaceEligible(cr.callerWorkspaceID(e), candidateWorkspaceID(target), head) {
 					return nil
 				}
@@ -487,7 +712,7 @@ func (cr *CrossRepoResolver) rustCrossRepoValue(e *graph.Edge, raw string) *grap
 			entry = rustValueLibrary(pkg)
 		}
 		l.repo = lib.repo
-		target := l.lookup(entry, "", item, true)
+		target := l.fromRoot(entry, item, true)
 		if target == nil || !rustValueSameProject(caller, target) || !cr.crossWorkspaceEligible(cr.callerWorkspaceID(e), candidateWorkspaceID(target), "") {
 			return nil
 		}

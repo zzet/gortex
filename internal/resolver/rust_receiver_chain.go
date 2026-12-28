@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -259,7 +260,7 @@ func (idx *rustScopeIndex) rustQualifiedType(node *graph.Node, written string) s
 		if hasSeg && idx.typeAliases != nil && idx.typeAliases.foreign[rustAliasKey{file: node.FilePath, name: head}] {
 			return path
 		}
-		if hasSeg {
+		if hasSeg && !idx.startsAtLibrary(node, head) {
 			return "crate::" + path
 		}
 		return path
@@ -270,6 +271,9 @@ func (idx *rustScopeIndex) rustQualifiedType(node *graph.Node, written string) s
 		case "crate", "self", "super":
 			return path
 		}
+		if idx.startsAtLibrary(node, head) {
+			return path
+		}
 		return "crate::" + path
 	}
 	_, module := rustFactoryModule(node)
@@ -277,6 +281,16 @@ func (idx *rustScopeIndex) rustQualifiedType(node *graph.Node, written string) s
 		return "crate::" + module + "::" + path
 	}
 	return path
+}
+
+// startsAtLibrary reports whether the first name of a path is another crate of
+// this repository, and not a module of node's own crate.
+func (idx *rustScopeIndex) startsAtLibrary(node *graph.Node, head string) bool {
+	from := idx.crateModuleOf(node)
+	if crate, library := idx.libraryCrate(node.RepoPrefix, head); !library || crate == from.crate {
+		return false
+	}
+	return !idx.hasModule(node.RepoPrefix, from.crate, head) && !idx.hasModule(node.RepoPrefix, from.crate, joinRustUsePath(from.module, head))
 }
 
 // rustFieldWalkIdentity walks exact qualified identities from the
@@ -301,6 +315,13 @@ func (idx *rustScopeIndex) rustFieldWalkIdentity(caller *graph.Node, fields []st
 // from currentType (resolved in ctx, the producing declaration), plus
 // the declaring field node. Falls back to the unambiguous base index.
 func (idx *rustScopeIndex) rustFieldRawType(ctx *graph.Node, currentType, field, variant string) (string, *graph.Node) {
+	if tuple := strings.TrimSpace(currentType); strings.HasPrefix(tuple, "(") && strings.HasSuffix(tuple, ")") {
+		parts := rustSplitTopLevelArgs(tuple[1 : len(tuple)-1])
+		if place, err := strconv.Atoi(field); err == nil && variant == "" && place < len(parts) {
+			return parts[place], nil
+		}
+		return "", nil
+	}
 	if qualified := idx.rustQualifiedType(ctx, currentType); qualified != "" {
 		key := rustFieldIdentityKey{repo: ctx.RepoPrefix, crate: rustCrateOf(ctx.FilePath), owner: qualified, variant: variant, field: field}
 		if e, ok := idx.fieldByIdentity[key]; ok {

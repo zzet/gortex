@@ -7229,9 +7229,12 @@ func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveS
 		if raw == "" {
 			raw = graph.UnresolvedName(e.To)
 		}
-		if target := r.rustValueTarget(e, raw); target != nil {
+		if target, proven := r.rustValueTarget(e, raw); target != nil {
 			bindRustValue(e, raw, target)
 			e.Origin, e.Confidence = graph.OriginASTResolved, 0.9
+			if !proven {
+				e.Origin, e.Confidence = graph.OriginASTInferred, 0.7
+			}
 			e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
 			stats.Resolved++
 		} else {

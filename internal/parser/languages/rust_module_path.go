@@ -31,6 +31,9 @@ func recordRustModulePath(meta map[string]any, def *sitter.Node, src []byte) {
 				meta["rust_cfg_not_test"] = true
 			}
 		case "cfg_attr":
+			if !rustCfgAttrMayMoveModule(args) {
+				continue
+			}
 			// The active path cannot be inferred without the build configuration.
 			meta["rust_mount_blocked"] = true
 			return

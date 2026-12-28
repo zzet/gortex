@@ -8,6 +8,8 @@ import "strings"
 var rustStdMethodNames = func() map[string]bool {
 	names := make(map[string]bool)
 	for _, group := range []string{
+		// Associated functions, called as `Vec::new()`
+		"new with_capacity from_fn from_utf8 from_raw_parts now try_new current ",
 		// Option, Result
 		"and and_then as_deref as_deref_mut as_mut as_ref cloned copied err expect expect_err filter flatten " +
 			"get_or_insert get_or_insert_with insert inspect inspect_err into_err into_ok is_err is_err_and is_none " +

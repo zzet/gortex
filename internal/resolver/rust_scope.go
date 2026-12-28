@@ -381,6 +381,8 @@ type rustScopeIndex struct {
 	// localModules holds every (crate, module) prefix a declaration
 	// or method file lives under, for extern-prelude shadowing.
 	localModules map[rustCrateModule]struct{}
+	otherModules map[rustOwnerKey]bool             // answers of hasModule that localModules lacks
+	moduleNames  map[rustNameKey][]rustCrateModule // the places of the modules of a name
 	// declTried records owner names already census- or exact-read
 	// for declarations (see ownerDecls).
 	declTried    map[rustOwnerKey]bool
@@ -389,6 +391,8 @@ type rustScopeIndex struct {
 	// normalized source) so exportingModule is one lookup, built
 	// once after moduleExports is final.
 	exportBySource map[rustExportSourceKey]rustExportSource
+	moduleGlobs    map[rustModuleExportKey][]rustModuleExport // the `pub use x::*` of a module; name is empty
+	canonical      map[rustOwnerQuery]rustOwnerAnswer
 
 	methodsByName  map[rustNameKey][]*graph.Node
 	inferred       bool                         // the current call was answered by onlyOwnerMethod
@@ -1095,29 +1099,85 @@ func (idx *rustScopeIndex) typeAliasAt(caller *graph.Node, path string, imported
 // outside it or belongs to another type, that method is meant.
 func (idx *rustScopeIndex) onlyOwnerMethod(caller *graph.Node, path, name string, imported bool) *graph.Node {
 	owner := rustUseBindingName(path)
+	answer := idx.ownerAnswer(caller, path, owner, imported)
+	written := strings.Contains(path, "::")
+	if answer.owner != nil {
+		return nil // the type is known and has no such method
+	}
+	if !idx.ownsType(caller.RepoPrefix, owner) {
+		return idx.onlyTraitMethodOn(caller, owner, name)
+	}
+	if written && !answer.here || !written && !imported && rustPreludeTypes[owner] {
+		return nil // the name is not from here
+	}
 	from := idx.crateModuleOf(caller)
-	var hit, local *graph.Node
-	hits, locals := 0, 0
+	at := from
+	if written {
+		at = answer.lost
+	}
+	var hits []*graph.Node
 	for _, n := range idx.methodsByOwner[rustOwnerKey{repo: caller.RepoPrefix, owner: owner}] {
-		if n.Name != name {
-			continue
-		}
-		hit, hits = n, hits+1
-		if idx.crateModuleOf(n).crate == from.crate {
-			local, locals = n, locals+1
+		if n.Name == name {
+			hits = append(hits, n)
 		}
 	}
-	if hits > 1 && locals == 1 {
-		hit, hits = local, 1
+	narrow := func(keep func(cm rustCrateModule) bool) {
+		if some := slices.DeleteFunc(slices.Clone(hits), func(n *graph.Node) bool { return !keep(idx.crateModuleOf(n)) }); len(hits) > 1 && len(some) != 0 {
+			hits = some
+		}
 	}
-	if hits != 1 || idx.rustNameFromOutside(caller, path, owner, imported) ||
-		!imported && path == owner && idx.globMayGive(caller, idx.crateModuleOf(hit).crate == from.crate) {
+	narrow(func(cm rustCrateModule) bool { return cm.crate == at.crate })
+	if written {
+		// A module re-exports mostly what the modules below it have.
+		narrow(func(cm rustCrateModule) bool { return cm.crate == at.crate && rustModuleContains(at.module, cm.module) })
+	}
+	if len(hits) != 1 {
+		return nil
+	}
+	hit := hits[0]
+	crate := idx.crateModuleOf(hit).crate
+	if written && crate != at.crate && answer.outsideGlob || !written && !imported && idx.globMayGive(caller, crate == from.crate) {
 		return nil
 	}
 	// Nothing outside a test, a binary or an example can name its types.
 	if _, test := rustIntegrationTestRoot(hit.FilePath); (test || rustNamedTypeInBinary(rustCrateOf(hit.FilePath), hit.FilePath)) &&
-		hit.FilePath != caller.FilePath && idx.crateModuleOf(hit).crate != from.crate {
+		hit.FilePath != caller.FilePath && crate != from.crate {
 		return nil
+	}
+	return hit
+}
+
+// The standard library's types that need no import.
+var rustPreludeTypes = map[string]bool{"Box": true, "Option": true, "Result": true, "String": true, "Vec": true}
+
+// ownsType reports whether a type of this name belongs to the repository. A
+// macro can hold its declaration (`pin_project! { pub struct BufReader … }`),
+// but only the crate of a type can write `impl BufReader` or implement a
+// trait of another library for it.
+func (idx *rustScopeIndex) ownsType(repo, owner string) bool {
+	return len(idx.ownerDecls(repo, owner)) != 0 ||
+		slices.ContainsFunc(idx.methodsByOwner[rustOwnerKey{repo: repo, owner: owner}], func(n *graph.Node) bool {
+			trait, _ := n.Meta["rust_impl_trait"].(string)
+			return trait == "" || !strings.Contains(trait, "<") && len(idx.ownerDecls(repo, rustBaseTypeName(trait))) == 0
+		})
+}
+
+// onlyTraitMethodOn answers a call on a type of another library. It has
+// methods in this repository only from traits that are declared here, and a
+// name that the standard library's types lack is not one of its own.
+func (idx *rustScopeIndex) onlyTraitMethodOn(caller *graph.Node, owner, name string) *graph.Node {
+	if rustStdMethodNames[name] {
+		return nil
+	}
+	var hit *graph.Node
+	for _, n := range idx.methodsByOwner[rustOwnerKey{repo: caller.RepoPrefix, owner: owner}] {
+		if n.Name != name {
+			continue
+		}
+		if hit != nil && hit.ID != n.ID {
+			return nil
+		}
+		hit = n
 	}
 	return hit
 }
@@ -1152,7 +1212,7 @@ func (idx *rustScopeIndex) globMayGive(caller *graph.Node, ownCrate bool) bool {
 				return true
 			}
 			onlyOutside = false
-		} else if _, local := idx.localModules[rustCrateModule{crate: from.crate, module: joinRustUsePath(from.module, head)}]; local {
+		} else if idx.hasModule(caller.RepoPrefix, from.crate, joinRustUsePath(from.module, head)) {
 			onlyOutside = false
 		}
 	}
@@ -1186,19 +1246,6 @@ func (idx *rustScopeIndex) globsEndAt(caller *graph.Node, source string) bool {
 		return false
 	}
 	return !idx.globModules[at]
-}
-
-// rustNameFromOutside reports whether a type name is known to mean something
-// else than the repository's type of that name: a type of another library,
-// or a declaration that the path does lead to and that has no such method.
-func (idx *rustScopeIndex) rustNameFromOutside(caller *graph.Node, path, owner string, imported bool) bool {
-	if len(idx.ownerDecls(caller.RepoPrefix, owner)) == 0 {
-		return true
-	}
-	if _, ok := idx.canonicalOwner(caller, path, owner, imported); ok {
-		return true
-	}
-	return strings.Contains(path, "::") // a written path that leads nowhere
 }
 
 // A named library can live under a directory unrelated to its Cargo name.

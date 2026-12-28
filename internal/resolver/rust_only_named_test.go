@@ -26,6 +26,9 @@ func TestRustCallByNameOnly(t *testing.T) {
 		{"a glob of a module without the type", map[string]string{"src/cell.rs": cell, "src/far.rs": "pub fn far() {}\n", "src/user.rs": "use crate::far::*;\npub fn go() {\n    Cell::turn(&c);\n}\n"}, ""},
 		{"a glob that goes on to another module", map[string]string{"src/cell.rs": cell, "src/far.rs": "pub use made::up::*;\n", "src/user.rs": "use crate::far::*;\npub fn go() {\n    Cell::turn(&c);\n}\n"}, "src/cell.rs::Cell.turn"},
 		{"a glob from outside", map[string]string{"src/cell.rs": cell, "src/user.rs": "use gtk::*;\npub fn go() {\n    Cell::turn(&c);\n}\n"}, ""},
+		{"an own type that lacks the method", map[string]string{"src/cell.rs": cell, "src/user.rs": "pub struct Held(crate::cell::Cell);\nimpl std::ops::Deref for Held {\n    type Target = crate::cell::Cell;\n    fn deref(&self) -> &crate::cell::Cell { &self.0 }\n}\npub fn go(held: &Held) {\n    held.turn();\n}\n"}, "src/cell.rs::Cell.turn"},
+		{"a type of another library that is not known here", map[string]string{"src/cell.rs": cell, "src/user.rs": "use gtk::Wheel;\npub fn go(wheel: &Wheel) {\n    wheel.turn();\n}\n"}, ""},
+		{"a shared pointer", map[string]string{"src/cell.rs": cell, "src/user.rs": "use std::sync::Arc;\npub fn go(held: Arc<dyn std::any::Any>) {\n    held.turn();\n}\n"}, "src/cell.rs::Cell.turn"},
 		{"a written path that leads nowhere", map[string]string{"src/cell.rs": cell, "src/user.rs": "pub fn go() {\n    gtk::Cell::turn(&c);\n}\n"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

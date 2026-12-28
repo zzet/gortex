@@ -28,6 +28,7 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates,
 	var batch []graph.EdgeReindex
 	var aliases *rustTypeAliasIndex
 	aliasesBuilt := false
+	written := rustWrittenTypes{g: g}
 	for e := range stream {
 		if e == nil || mounts.collect(e) {
 			continue
@@ -60,6 +61,10 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates,
 			aliasesBuilt = true
 		}
 		target := rustNamedTypeInScope(g, aliases, caller, path)
+		inferred := false
+		if target == nil {
+			target, inferred = written.owner(e, caller, path, isEnum || isStruct)
+		}
 		if target == nil || (isStruct && target.Meta["type_flavor"] != "struct") {
 			continue
 		}
@@ -94,6 +99,9 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates,
 		e.To = target.ID
 		e.Origin = graph.OriginASTResolved
 		e.Confidence = 0.9
+		if inferred {
+			e.Origin, e.Confidence = graph.OriginASTInferred, 0.7
+		}
 		e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
 		batch = append(batch, graph.EdgeReindex{Edge: e, OldTo: oldTo})
 	}
@@ -106,6 +114,39 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates,
 	// logic above has had first claim on every lead it can prove.
 	resolved += resolveRustImportedVariantReferences(g, cands)
 	return resolved
+}
+
+// rustWrittenTypes finds a type by its written path through modules and
+// re-exports, for paths that don't name the declaring module.
+type rustWrittenTypes struct {
+	g      graph.Store
+	shared rustCargoProviders
+}
+
+func (w *rustWrittenTypes) owner(e *graph.Edge, caller *graph.Node, raw string, whole bool) (*graph.Node, bool) {
+	if expanded, _ := e.Meta["rust_value_path"].(string); expanded != "" {
+		raw = expanded
+		if !whole {
+			raw = raw[:max(strings.LastIndex(raw, "::"), 0)]
+		}
+	}
+	l := rustValueLookup{get: w.g.GetNode, nodes: w.g.GetFileNodes, out: w.g.GetOutEdges, shared: &w.shared, repo: caller.RepoPrefix, kind: e.Kind, typeRef: true}
+	l.library = func(file, name string) string {
+		entry, _ := w.shared.lookup(l.get, caller.RepoPrefix, file, name)
+		return entry
+	}
+	target := l.choose(e, caller, raw, func(head, item string) *graph.Node {
+		if entry := l.library(caller.FilePath, head); entry != "" {
+			return l.fromRoot(entry, item, true)
+		}
+		return nil
+	})
+	if target != nil || e.Meta["rust_value_globs"] != nil {
+		return target, false
+	}
+	return l.onlyBelow(caller, raw, func(name string) []*graph.Node {
+		return w.g.FindNodesByNameInRepo(name, caller.RepoPrefix)
+	}), true
 }
 
 // A type annotation and pattern can point to the same declaration on one

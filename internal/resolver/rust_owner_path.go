@@ -40,7 +40,8 @@ import (
 // Library names are resolved lazily (see libraryCrate): no manifest
 // enumeration happens for passes that never spell an external path.
 
-const rustOwnerPathDepthLimit = 32
+// A path that leads through more places than this proves nothing.
+const rustOwnerPathPlaces = 512
 
 type rustCrateModule struct {
 	crate  string
@@ -55,6 +56,7 @@ type rustModuleExportKey struct {
 }
 
 type rustModuleExport struct {
+	private   bool // a glob that only the module and those below it see
 	source    string
 	extern    bool // source is an extern crate name, not a use path
 	public    bool // package-wide visibility proven at the source edge
@@ -270,6 +272,7 @@ func (idx *rustScopeIndex) ownerDecls(repo, name string) []*graph.Node {
 // file or an inline module.
 func (idx *rustScopeIndex) buildRustOwnerPathIndexes(g graph.Store) {
 	idx.moduleExports = make(map[rustModuleExportKey]rustModuleExport)
+	idx.moduleGlobs = make(map[rustModuleExportKey][]rustModuleExport)
 	idx.localModules = make(map[rustCrateModule]struct{})
 
 	registerModule := func(cm rustCrateModule) {
@@ -318,25 +321,18 @@ func (idx *rustScopeIndex) buildRustOwnerPathIndexes(g graph.Store) {
 		for key, entry := range aliases.externs {
 			addExport(rustImportScope{repo: key.repo, file: key.file}, key.name, entry, true)
 		}
-		for key, entry := range aliases.globExports {
-			// Register the glob at the declaring file's module (plus
-			// its inline scope) under the "*" name; the walk below
-			// rewrites through it when no exact export matches.
+		for key, entries := range aliases.globExports {
+			// Register the globs at the declaring file's module (plus
+			// its inline scope); the walk goes through them when no
+			// exact export matches.
 			node := &graph.Node{RepoPrefix: key.repo, FilePath: key.file}
 			if key.inline != "" {
 				node.Meta = map[string]any{"scope_mod": key.inline}
 			}
 			cm := idx.crateModuleOf(node)
-			mkey := rustModuleExportKey{repo: key.repo, crate: cm.crate, module: cm.module, name: "*"}
-			current, exists := idx.moduleExports[mkey]
-			if exists && (current.ambiguous || entry.ambiguous || current.extern || current.source != entry.source) {
-				current.ambiguous = true
-				idx.moduleExports[mkey] = current
-				continue
-			}
-			idx.moduleExports[mkey] = rustModuleExport{
-				source: entry.source,
-				public: entry.public || (exists && current.public),
+			module := rustModuleExportKey{repo: key.repo, crate: cm.crate, module: cm.module}
+			for _, entry := range entries {
+				idx.moduleGlobs[module] = append(idx.moduleGlobs[module], rustModuleExport{source: entry.source, public: entry.public, private: entry.private})
 			}
 		}
 	}
@@ -453,13 +449,57 @@ func rustModuleContains(outer, inner string) bool {
 	return outer == "" || inner == outer || strings.HasPrefix(inner, outer+"::")
 }
 
+// hasModule reports whether a crate has a module. A save has read only the
+// declarations that it needs, and a module may hold nothing but re-exports.
+func (idx *rustScopeIndex) hasModule(repo, crate, module string) bool {
+	if _, ok := idx.localModules[rustCrateModule{crate: crate, module: module}]; ok || idx.store == nil || module == "" {
+		return ok
+	}
+	key := rustOwnerKey{repo: repo, owner: crate + "\x00" + module}
+	found, seen := idx.otherModules[key]
+	if seen {
+		return found
+	}
+	if root, ok := strings.CutPrefix(crate, "src:"); ok {
+		stem := path.Join(root, "src", strings.ReplaceAll(module, "::", "/"))
+		found = idx.store.GetNode(stem+".rs") != nil || idx.store.GetNode(stem+"/mod.rs") != nil
+	}
+	if !found {
+		at := rustCrateModule{crate: crate, module: rustParentModule(module)}
+		found = slices.Contains(idx.modulesNamed(repo, rustUseBindingName(module)), at)
+	}
+	if idx.otherModules == nil {
+		idx.otherModules = make(map[rustOwnerKey]bool)
+	}
+	idx.otherModules[key] = found
+	return found
+}
+
+// modulesNamed returns where the repository declares modules of a name.
+func (idx *rustScopeIndex) modulesNamed(repo, name string) []rustCrateModule {
+	key := rustNameKey{repo: repo, name: name}
+	places, seen := idx.moduleNames[key]
+	if seen {
+		return places
+	}
+	for _, n := range idx.store.FindNodesByNameInRepo(name, repo) {
+		if n.Kind == graph.KindPackage && n.Language == "rust" {
+			places = append(places, idx.crateModuleOf(n))
+		}
+	}
+	if idx.moduleNames == nil {
+		idx.moduleNames = make(map[rustNameKey][]rustCrateModule)
+	}
+	idx.moduleNames[key] = places
+	return places
+}
+
 // declaredIn reports whether a module of the crate declares name itself, as
 // a type (the last segment of a path) or as a submodule. Such a name comes
 // before the ones that a glob brings in.
 func (idx *rustScopeIndex) declaredIn(repo, crate, module, name string, last bool) bool {
 	if !last {
-		_, local := idx.localModules[rustCrateModule{crate: crate, module: joinRustUsePath(module, name)}]
-		return local
+		return idx.hasModule(repo, crate, joinRustUsePath(module, name))
 	}
 	return slices.ContainsFunc(idx.ownerDecls(repo, name), func(n *graph.Node) bool {
 		return idx.crateModuleOf(n) == rustCrateModule{crate: crate, module: module}
@@ -477,14 +517,54 @@ func (idx *rustScopeIndex) canonicalOwner(caller *graph.Node, path, owner string
 	if idx == nil || caller == nil || owner == "" {
 		return rustCanonicalOwner{}, false
 	}
+	hit := idx.ownerAnswer(caller, path, owner, imported).owner
+	if hit == nil {
+		return rustCanonicalOwner{}, false
+	}
+	return *hit, true
+}
+
+// rustOwnerAnswer is where a path leads: to a declaration, or into a module
+// of this repository that is not known to have the name. A macro can declare
+// it there (`cfg_rt! { pub use builder::Builder; }`).
+type rustOwnerAnswer struct {
+	owner       *rustCanonicalOwner
+	lost        rustCrateModule
+	here        bool // the path stays in this repository
+	outsideGlob bool // but a glob on it brings in names of another library
+	kept        bool // a crate on it has the name for itself only
+}
+
+func (idx *rustScopeIndex) ownerAnswer(caller *graph.Node, path, owner string, imported bool) rustOwnerAnswer {
+	key := rustOwnerQuery{repo: caller.RepoPrefix, from: idx.crateModuleOf(caller), path: path, owner: owner, imported: imported}
+	answer, seen := idx.canonical[key]
+	if !seen {
+		answer = idx.walkOwnerPath(caller, path, owner, imported)
+		if idx.canonical == nil {
+			idx.canonical = make(map[rustOwnerQuery]rustOwnerAnswer)
+		}
+		idx.canonical[key] = answer
+	}
+	return answer
+}
+
+// rustOwnerQuery is all that an answer of canonicalOwner depends on.
+type rustOwnerQuery struct {
+	repo        string
+	from        rustCrateModule
+	path, owner string
+	imported    bool
+}
+
+func (idx *rustScopeIndex) walkOwnerPath(caller *graph.Node, path, owner string, imported bool) rustOwnerAnswer {
 	segments := splitRustModulePath(strings.ReplaceAll(path, "/", "::"))
 	if len(segments) == 0 || segments[len(segments)-1] != owner {
-		return rustCanonicalOwner{}, false
+		return rustOwnerAnswer{}
 	}
 	repo := caller.RepoPrefix
 	callerCM := idx.crateModuleOf(caller)
 	crateKey, module := callerCM.crate, callerCM.module
-	crossed := false
+	crossed, outside := false, false
 	queue := segments
 
 	switch {
@@ -500,7 +580,7 @@ func (idx *rustScopeIndex) canonicalOwner(caller *graph.Node, path, owner string
 		queue = segments
 		for len(queue) > 0 && queue[0] == "super" {
 			if module == "" {
-				return rustCanonicalOwner{}, false
+				return rustOwnerAnswer{}
 			}
 			module, queue = rustParentModule(module), queue[1:]
 		}
@@ -514,6 +594,7 @@ func (idx *rustScopeIndex) canonicalOwner(caller *graph.Node, path, owner string
 				module, queue = joinRustUsePath(base, path), nil
 			} else {
 				// Crate-root-relative source (`stats::Stats`).
+				outside = !idx.hasModule(repo, crateKey, segments[0])
 				module, queue = segments[0], segments[1:]
 			}
 			break
@@ -521,110 +602,237 @@ func (idx *rustScopeIndex) canonicalOwner(caller *graph.Node, path, owner string
 		// A submodule of the caller's own module shadows the extern
 		// prelude for paths spelled in that module.
 		local := joinRustUsePath(module, segments[0])
-		if _, isLocal := idx.localModules[rustCrateModule{crate: crateKey, module: local}]; isLocal {
+		if idx.hasModule(repo, crateKey, local) {
 			module, queue = local, segments[1:]
 		} else if target, ok := idx.libraryCrate(repo, segments[0]); ok {
 			crateKey, module, crossed, queue = target, "", true, segments[1:]
 		} else {
 			// Module-relative path written inside the caller's module.
+			outside = true
 			module, queue = local, segments[1:]
 		}
 	}
 
-	seen := make(map[string]struct{})
-	for depth := 0; len(queue) > 0; depth++ {
-		if depth >= rustOwnerPathDepthLimit {
-			return rustCanonicalOwner{}, false
+	walk := rustOwnerWalk{idx: idx, repo: repo, from: callerCM, seen: make(map[string]bool)}
+	hit := walk.follow(crateKey, module, crossed, queue)
+	if walk.ambiguous || walk.unread {
+		return rustOwnerAnswer{}
+	}
+	walk.owner, walk.here = hit, walk.here && !outside && !walk.kept
+	return walk.rustOwnerAnswer
+}
+
+// rustOwnerWalk follows one path through the re-exports of the modules it
+// names. Each place is visited once.
+type rustOwnerWalk struct {
+	idx       *rustScopeIndex
+	repo      string
+	from      rustCrateModule // of the caller
+	seen      map[string]bool
+	open      map[string]bool // globs that the walk is in, with the name it wants
+	ambiguous bool            // two declarations answer to the path
+	unread    bool            // so may a library whose source is not known
+	rustOwnerAnswer
+}
+
+func (w *rustOwnerWalk) follow(crate, module string, crossed bool, queue []string) *rustCanonicalOwner {
+	idx := w.idx
+	for len(queue) > 0 {
+		state := crate + "\x00" + module + "\x00" + strings.Join(queue, "::")
+		if w.seen[state] || len(w.seen) >= rustOwnerPathPlaces {
+			return nil
 		}
-		state := crateKey + "\x00" + module + "\x00" + strings.Join(queue, "::")
-		if _, dup := seen[state]; dup {
-			return rustCanonicalOwner{}, false
-		}
-		seen[state] = struct{}{}
+		w.seen[state] = true
 		seg := queue[0]
-		exp, found := idx.moduleExports[rustModuleExportKey{repo: repo, crate: crateKey, module: module, name: seg}]
-		declared := !found && idx.declaredIn(repo, crateKey, module, seg, len(queue) == 1)
-		if !found && !declared && !crossed && rustModuleContains(module, callerCM.module) {
-			exp, found = idx.moduleImport(rustModuleExportKey{repo: repo, crate: crateKey, module: module, name: seg})
+		key := rustModuleExportKey{repo: w.repo, crate: crate, module: module, name: seg}
+		exp, found := idx.moduleExports[key]
+		declared := !found && idx.declaredIn(w.repo, crate, module, seg, len(queue) == 1)
+		if !found && !declared && !crossed && rustModuleContains(module, w.from.module) {
+			exp, found = idx.moduleImport(key)
+		}
+		if !found && !declared && crossed {
+			if _, own := idx.moduleImport(key); own {
+				w.kept = true
+				return nil
+			}
 		}
 		if !found && !declared {
-			// A re-exported glob at this module (`pub use crate::other::*`
-			// in builder.rs) makes the prefix's names reachable here:
-			// rewrite the module prefix and retry the same segment.
-			if glob, ok := idx.moduleExports[rustModuleExportKey{repo: repo, crate: crateKey, module: module, name: "*"}]; ok {
-				if glob.ambiguous || crossed && !glob.public {
-					return rustCanonicalOwner{}, false
+			// The globs of this module (`pub use shapes::*`) make the names of
+			// other modules reachable here. Rust allows only one of them to
+			// have the name, so one that has it is proof beside a glob on a
+			// library that nothing is known about.
+			key.name = ""
+			var hit *rustCanonicalOwner
+			for _, glob := range idx.moduleGlobs[key] {
+				if crossed && !glob.public || glob.private && !rustModuleContains(module, w.from.module) {
+					continue
 				}
-				next, nextCrate, nextCrossed, ok := idx.resolveExportPrefix(repo, crateKey, module, crossed, glob.source)
-				if !ok {
-					return rustCanonicalOwner{}, false
+				// To find the first name of a glob's own path, that glob is no
+				// help: it would ask for the same name again.
+				open := crate + "\x00" + module + "\x00" + glob.source + "\x00" + seg
+				if w.open[open] {
+					continue
 				}
-				crateKey, module, crossed = nextCrate, next, nextCrossed
-				continue
+				if w.open == nil {
+					w.open = make(map[string]bool)
+				}
+				w.open[open] = true
+				got := w.throughGlob(crate, module, crossed, glob.source, queue)
+				delete(w.open, open)
+				if w.ambiguous || got != nil && hit != nil && got.declID != hit.declID {
+					w.ambiguous = true
+					return nil
+				}
+				if got != nil {
+					hit = got
+				}
+			}
+			if hit != nil {
+				return hit
 			}
 		}
 		if !found {
 			module, queue = joinRustUsePath(module, seg), queue[1:]
 			continue
 		}
-		if exp.ambiguous || crossed && !exp.public {
-			return rustCanonicalOwner{}, false
+		if exp.ambiguous {
+			w.ambiguous = true
+			return nil
+		}
+		if crossed && !exp.public {
+			w.kept = true
+			return nil
 		}
 		if exp.extern {
-			target, ok := idx.libraryCrate(repo, exp.source)
+			target, ok := idx.libraryCrate(w.repo, exp.source)
 			if !ok {
-				return rustCanonicalOwner{}, false
+				return nil
 			}
-			crateKey, module, crossed, queue = target, "", true, queue[1:]
+			crate, module, crossed, queue = target, "", true, queue[1:]
 			continue
 		}
-		nextModule, nextCrate, nextCrossed, ok := idx.resolveExportPrefix(repo, crateKey, module, crossed, exp.source)
-		if !ok {
-			return rustCanonicalOwner{}, false
+		nextModule, nextCrate, nextCrossed, ok := idx.resolveExportPrefix(w.repo, crate, module, crossed, exp.source)
+		if !ok || idx.sourceOutside(w.repo, crate, module, exp.source) {
+			w.here = false
+			return nil
 		}
 		// The source can name a re-export again (`pub use builder::Arg` of a
 		// crate whose lib.rs has `pub use arg::Arg`), so walk it from the root.
-		crateKey, module, crossed, queue = nextCrate, "", nextCrossed, append(splitRustModulePath(nextModule), queue[1:]...)
+		crate, module, crossed, queue = nextCrate, "", nextCrossed, append(splitRustModulePath(nextModule), queue[1:]...)
 	}
+	hit := w.declaration(crate, module, crossed)
+	w.lost = rustCrateModule{crate: crate, module: rustParentModule(module)}
+	w.here = hit == nil && (w.lost.module == "" || idx.hasModule(w.repo, crate, w.lost.module))
+	return hit
+}
+
+// throughGlob follows the rest of a path into the module that a glob names. A
+// name that is no library starts in the glob's own module, where an import or
+// another glob can give it (`use super::*; use shapes::*;`).
+func (w *rustOwnerWalk) throughGlob(crate, module string, crossed bool, source string, queue []string) *rustCanonicalOwner {
+	segments := splitRustModulePath(strings.ReplaceAll(source, "/", "::"))
+	if len(segments) == 0 {
+		return nil
+	}
+	if _, library := w.idx.libraryCrate(w.repo, segments[0]); !library && !rustCrateKeyword(segments[0]) {
+		if segments[0] == queue[0] {
+			return nil // the glob can't give the first name of its own path
+		}
+		if w.idx.headOutside(w.repo, crate, module, segments[0]) && !w.idx.moduleAbove(w.repo, crate, module, segments[0]) {
+			w.outsideGlob = true
+			return nil
+		}
+		return w.follow(crate, module, crossed, append(slices.Clone(segments), queue...))
+	}
+	next, nextCrate, nextCrossed, ok := w.idx.resolveExportPrefix(w.repo, crate, module, crossed, source)
+	if !ok {
+		return nil
+	}
+	if next == "" && nextCrate != crate && !w.idx.knownCrate(nextCrate) {
+		w.unread = true
+	}
+	return w.follow(nextCrate, next, nextCrossed, queue)
+}
+
+// moduleAbove reports whether a module above this one has a module of the name.
+func (idx *rustScopeIndex) moduleAbove(repo, crate, module, name string) bool {
+	for module != "" {
+		module = rustParentModule(module)
+		if idx.hasModule(repo, crate, joinRustUsePath(module, name)) {
+			return true
+		}
+	}
+	return false
+}
+
+// knownCrate reports whether any declaration of the crate has been read. Of
+// some libraries only the manifest is known.
+func (idx *rustScopeIndex) knownCrate(crate string) bool {
+	if _, ok := idx.localModules[rustCrateModule{crate: crate}]; ok {
+		return true
+	}
+	root, ok := strings.CutPrefix(crate, "src:")
+	return ok && idx.store != nil && idx.store.GetNode(path.Join(root, "src", "lib.rs")) != nil
+}
+
+// sourceOutside reports whether a re-export's source starts at a library that
+// this repository does not have.
+func (idx *rustScopeIndex) sourceOutside(repo, crate, module, source string) bool {
+	head, _, qualified := strings.Cut(strings.ReplaceAll(source, "/", "::"), "::")
+	return qualified && !rustCrateKeyword(head) && idx.headOutside(repo, crate, module, head)
+}
+
+// headOutside reports whether a module knows no module, library or import of
+// the name.
+func (idx *rustScopeIndex) headOutside(repo, crate, module, head string) bool {
+	if idx.hasModule(repo, crate, joinRustUsePath(module, head)) {
+		return false
+	}
+	if _, library := idx.libraryCrate(repo, head); library {
+		return false
+	}
+	key := rustModuleExportKey{repo: repo, crate: crate, module: module, name: head}
+	_, exported := idx.moduleExports[key]
+	_, imported := idx.moduleImport(key)
+	return !exported && !imported
+}
+
+// declaration confirms a walked path against an actual declaration in that
+// crate and module. A second one at the same place is ambiguous.
+func (w *rustOwnerWalk) declaration(crate, module string, crossed bool) *rustCanonicalOwner {
 	if module == "" {
-		return rustCanonicalOwner{}, false
+		return nil
 	}
-	name := rustUseBindingName(module)
-	declModule := ""
-	if i := strings.LastIndex(module, "::"); i >= 0 {
-		declModule = module[:i]
-	}
-	// Confirm against an actual declaration in the landed crate and
-	// module. A second declaration at the same crate+module+name is
-	// ambiguity, and fails closed.
+	name, declModule := rustUseBindingName(module), rustParentModule(module)
 	declsInCrate := 0
 	var match *graph.Node
-	for _, decl := range idx.ownerDecls(repo, name) {
-		cm := idx.crateModuleOf(decl)
-		if cm.crate != crateKey {
+	for _, decl := range w.idx.ownerDecls(w.repo, name) {
+		cm := w.idx.crateModuleOf(decl)
+		if cm.crate != crate {
 			continue
 		}
 		declsInCrate++
 		if cm.module == declModule {
 			if match != nil && match.ID != decl.ID {
-				return rustCanonicalOwner{}, false
+				w.ambiguous = true
+				return nil
 			}
 			match = decl
 		}
 	}
 	if match == nil {
-		return rustCanonicalOwner{}, false
+		return nil
 	}
 	if crossed {
 		if vis, _ := match.Meta["visibility"].(string); vis == "private" || vis == "internal" {
-			return rustCanonicalOwner{}, false
+			return nil
 		}
 	}
-	return rustCanonicalOwner{
-		crate: crateKey, callerCrate: callerCM.crate, module: declModule,
+	return &rustCanonicalOwner{
+		crate: crate, callerCrate: w.from.crate, module: declModule,
 		name: name, declFile: match.FilePath, declID: match.ID, declsInCrate: declsInCrate,
 		crossed: crossed,
-	}, true
+	}
 }
 
 // canonOwnerMatches reports whether method node n is an impl method

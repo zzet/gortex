@@ -17,6 +17,8 @@ type rustValueUses struct {
 	seen        map[string]bool
 	consts      map[rustVariantFunction]string
 	locals      map[rustVariantFunction]string
+	types       map[rustVariantFunction]string
+	members     map[string]bool
 	blockConsts map[rustVariantByteRange]map[string]*sitter.Node
 	result      *parser.ExtractionResult
 }
@@ -139,7 +141,7 @@ func (v *rustValueUses) scope(n *sitter.Node) *rustValueScope {
 				if !rustInactiveValueUse(item, v.src) {
 					globs = m.collectUse(item.ChildByFieldName("argument"), "", globs)
 				}
-			case "mod_item", "struct_item", "enum_item", "type_item", "const_item", "static_item", "function_item":
+			case "mod_item", "struct_item", "enum_item", "union_item", "type_item", "const_item", "static_item", "function_item":
 				m.decls[m.text(item.ChildByFieldName("name"))] = item.Type()
 			}
 		}
@@ -283,6 +285,7 @@ func (v *rustValueUses) emit(n *sitter.Node, kind graph.EdgeKind, owner string, 
 	}
 	resolved, globs := v.path(n, raw)
 	if resolved == "" {
+		v.emitLocalType(n, raw, kind, owner, line)
 		return true
 	}
 	if kind == graph.EdgeReferences {
@@ -434,6 +437,63 @@ func (v *rustValueUses) localConstTarget(n *sitter.Node, name string) (string, b
 	key := rustVariantFunction{name: name, start: int(item.StartPoint().Row) + 1, end: int(item.EndPoint().Row) + 1}
 	id := v.locals[key]
 	return id, id != ""
+}
+
+// emitLocalType links a use of a type that a block around it declares: the
+// type itself, and the variant or constant the path names.
+func (v *rustValueUses) emitLocalType(n *sitter.Node, raw string, kind graph.EdgeKind, owner string, line int) {
+	head, member, qualified := strings.Cut(raw, "::")
+	var item *sitter.Node
+	for p := n.Parent(); p != nil && p.Type() != "mod_item" && item == nil; p = p.Parent() {
+		if p.Type() != "block" || v.scope(p).decls[head] == "" {
+			continue
+		}
+		for decl := range p.NamedChildren() {
+			switch decl.Type() {
+			case "struct_item", "enum_item", "union_item":
+				if name := decl.ChildByFieldName("name"); name != nil && name.Content(v.src) == head {
+					item = decl
+				}
+			}
+		}
+		if item == nil {
+			return // an alias, a function or a module
+		}
+	}
+	if item == nil {
+		return
+	}
+	if v.types == nil {
+		v.types = make(map[rustVariantFunction]string)
+		v.members = make(map[string]bool)
+		for _, decl := range v.result.Nodes {
+			switch decl.Kind {
+			case graph.KindType:
+				v.types[rustVariantFunction{name: decl.Name, start: decl.StartLine, end: decl.EndLine}] = decl.ID
+			case graph.KindVariable, graph.KindConstant:
+				v.members[decl.ID] = true
+			}
+		}
+	}
+	id := v.types[rustVariantFunction{name: head, start: int(item.StartPoint().Row) + 1, end: int(item.EndPoint().Row) + 1}]
+	if id == "" {
+		return
+	}
+	targets := []string{id}
+	if qualified && v.members[id+"."+member] {
+		targets = append(targets, id+"."+member)
+	}
+	for _, to := range targets {
+		key := owner + "\x00local_type\x00" + to + "\x00" + strconv.Itoa(line) + "\x00" + string(kind)
+		if v.seen == nil || v.seen[key] {
+			continue
+		}
+		v.seen[key] = true
+		v.result.Edges = append(v.result.Edges, &graph.Edge{
+			From: owner, To: to, Kind: kind,
+			FilePath: v.result.Nodes[0].FilePath, Line: line, Origin: graph.OriginASTResolved,
+		})
+	}
 }
 
 func rustValueSite(owner, path, globs string, line int, kind graph.EdgeKind) string {

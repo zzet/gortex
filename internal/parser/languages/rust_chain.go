@@ -2,6 +2,7 @@ package languages
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -170,6 +171,12 @@ func (b rustReceiverBindings) lookup(site *sitter.Node, name string) (typ, chain
 				if l.typeRaw != "" || l.value == nil {
 					return l.explicit, "", site
 				}
+				if l.part != "" {
+					if chain := rustScopedCallChain(l.value, b.src); chain != "" {
+						return "", chain + "." + l.part + "#field", l.value
+					}
+					return "", "", site
+				}
 				if t := b.fallible[name]; t != "" {
 					return t, "", site
 				}
@@ -277,4 +284,41 @@ func plainRustTypeName(value string) bool {
 		}
 	}
 	return true
+}
+
+// rustTupleLets returns one binding for each plain name of a tuple pattern:
+// `let (mut app, _) = open();`.
+func rustTupleLets(decl, pattern *sitter.Node, typ string, value *sitter.Node, src []byte) []rustDeferredLet {
+	types := rustTupleElems(typ)
+	if value != nil && value.Type() != "tuple_expression" {
+		value = rustStripExpr(value)
+	}
+	var lets []rustDeferredLet
+	place := 0
+	for i := range int(pattern.ChildCount()) {
+		name := pattern.Child(i)
+		if name.Type() == "," {
+			place++
+			continue
+		}
+		if name.Type() == "remaining_field_pattern" {
+			break // the places behind `..` are unknown
+		}
+		if name.Type() == "mut_pattern" {
+			name = name.NamedChild(int(name.NamedChildCount()) - 1)
+		}
+		if name == nil || name.Type() != "identifier" {
+			continue
+		}
+		let := rustDeferredLet{decl: decl, name: name.Content(src), value: value, part: strconv.Itoa(place)}
+		if place < len(types) {
+			let.typeRaw, let.explicit = types[place], rustReceiverType(types[place])
+		}
+		if value != nil && value.Type() == "tuple_expression" {
+			// `let (a, b) = (A::new(), B::new());`
+			let.value, let.part = value.NamedChild(place), ""
+		}
+		lets = append(lets, let)
+	}
+	return lets
 }

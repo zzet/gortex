@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -78,6 +79,11 @@ const qRustAll = `
     pattern: (identifier) @lvar.name
     type: (_)? @lvar.type
     value: (_)? @lvar.value) @lvar.def
+
+  (let_declaration
+    pattern: (tuple_pattern) @ltup.pattern
+    type: (_)? @ltup.type
+    value: (_)? @ltup.value) @ltup.def
 
   (call_expression
     function: (identifier) @call.name) @call.expr
@@ -168,6 +174,7 @@ type rustDeferredLet struct {
 	typeRaw  string       // verbatim explicit-annotation source (pre-canonicalization), "" if none
 	typeLine int          // 1-based line of the explicit annotation (0 if none)
 	value    *sitter.Node // RHS expression node, or nil
+	part     string       // place in a tuple pattern ("0", "1"), "" for a plain name
 }
 
 // rustFuncDef buffers a function/method definition node for the post-emit
@@ -218,7 +225,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	containers := make(rustContainerIDs)      // container start row → minted node id
 
 	var calls []rustDeferredCall
-	var lets []rustDeferredLet
+	var lets, tupleLets []rustDeferredLet
 	var funcDefs []rustFuncDef
 	var impls []*sitter.Node
 	var implBlockEdges []*graph.Edge // edges sourced at an impl block's target type
@@ -347,6 +354,17 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				d.value = v.Node
 			}
 			lets = append(lets, d)
+
+		case m.Captures["ltup.def"] != nil:
+			var typ string
+			if t, ok := m.Captures["ltup.type"]; ok {
+				typ = t.Text
+			}
+			var value *sitter.Node
+			if v, ok := m.Captures["ltup.value"]; ok {
+				value = v.Node
+			}
+			tupleLets = append(tupleLets, rustTupleLets(m.Captures["ltup.def"].Node, m.Captures["ltup.pattern"].Node, typ, value, src)...)
 
 		case m.Captures["callm.expr"] != nil:
 			expr := m.Captures["callm.expr"]
@@ -483,6 +501,16 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		l := &lets[i]
 		key := rustReceiverKey{l.decl.Parent().StartByte(), l.name}
 		locals[key] = append(locals[key], l)
+	}
+	for i := range tupleLets {
+		l := &tupleLets[i]
+		key := rustReceiverKey{l.decl.Parent().StartByte(), l.name}
+		// The bindings of a name stay in source order.
+		at := len(locals[key])
+		for at > 0 && locals[key][at-1].decl.StartByte() > l.decl.StartByte() {
+			at--
+		}
+		locals[key] = slices.Insert(locals[key], at, l)
 	}
 
 	// Emit a cross-file type-usage edge for every `let x: Type = ...`
@@ -2069,8 +2097,8 @@ func stampRustReturnType(meta map[string]any, raw string) {
 	if rt := normalizeRustTypeName(raw); rt != "" {
 		meta["return_type"] = rt
 	}
-	if strings.Contains(raw, "<") {
-		// Verbatim generic return (Result<T, E>, Option<T>, Box<T>) so a
+	if strings.Contains(raw, "<") || strings.HasPrefix(strings.TrimSpace(raw), "(") {
+		// Verbatim generic or tuple return (Result<T, E>, Option<T>, Box<T>) so a
 		// receiver chain can unwrap the wrapper from declarations instead
 		// of guessing from the stripped base name.
 		meta["rust_return_raw"] = strings.TrimSpace(raw)

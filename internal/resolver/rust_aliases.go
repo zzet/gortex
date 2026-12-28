@@ -22,6 +22,7 @@ type rustExportAliasKey struct {
 }
 
 type rustAliasEntry struct {
+	private   bool // a glob that only the module and those below it see
 	source    string
 	file      string
 	ambiguous bool
@@ -57,9 +58,9 @@ type rustTypeAliasIndex struct {
 	foreign    map[rustAliasKey]bool // imported libraries, keyed by file and crate name
 	// globExports records file-root (or inline-module) re-exported
 	// globs (`pub use crate::other::*`) by declaring file and inline
-	// scope; the prefix is the entry source. Private globs are not
-	// recorded: they do not make names reachable at this module's path.
-	globExports map[rustGlobExportKey]rustAliasEntry
+	// scope, and the private ones, which serve only the module itself and
+	// those below it; the prefix is the entry source.
+	globExports map[rustGlobExportKey][]rustAliasEntry
 	// externs records `extern crate <source> as <alias>` bindings by the
 	// file declaring them, so a qualified path can cross a facade crate
 	// (`grep::printer::Stats` -> the grep_printer crate) instead of
@@ -99,7 +100,7 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 		local:       make(map[rustAliasKey]rustAliasEntry),
 		exported:    make(map[rustExportAliasKey]rustAliasEntry),
 		externs:     make(map[rustAliasKey]rustAliasEntry),
-		globExports: make(map[rustGlobExportKey]rustAliasEntry),
+		globExports: make(map[rustGlobExportKey][]rustAliasEntry),
 	}
 	idx.examples = &rustExampleCache{}
 	idx.evidence = rustExampleEvidence{get: g.GetNode, out: g.GetOutEdges}
@@ -274,18 +275,18 @@ func (idx *rustTypeAliasIndex) addImportPage(g graph.Store, page []*graph.Edge, 
 			if inline != "" || edge.Meta["rust_use_non_root"] != true {
 				idx.addReceiverGlob(rustImportScope{repo, edge.From, inline}, source, edge)
 			}
-			if edge.Meta["reexport"] == true && source != "" && !strings.Contains(source, "//") {
+			if (inline != "" || edge.Meta["rust_use_non_root"] != true) && source != "" && !strings.Contains(source, "//") {
 				// A re-exported glob (`pub use crate::other::*`) makes
-				// the prefix's names reachable at this module's path.
+				// the prefix's names reachable at this module's path, any
+				// other one only inside the module and those below it.
 				// Record the prefix (without the trailing `::*`), with
 				// package-wide visibility only for a genuine `pub`.
-				prefix := normalizeRustUsePath(strings.TrimSuffix(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(source), ";")), "::*"))
-				if prefix != "" && !strings.ContainsAny(prefix, "/*{# \t\n\r") {
-					entry := rustAliasEntry{source: prefix, file: edge.From}
-					if edge.Meta["rust_public_use"] == true {
-						entry.public = true
+				key := rustGlobExportKey{repo: repo, file: edge.From, inline: inline}
+				for _, use := range expandRustUseTree("", normalizeRustUsePath(source)) {
+					prefix, isGlob := strings.CutSuffix(use.source, "::*")
+					if isGlob && prefix != "" && !strings.ContainsAny(prefix, "/*{# \t\n\r") {
+						idx.globExports[key] = append(idx.globExports[key], rustAliasEntry{source: prefix, file: edge.From, public: edge.Meta["rust_public_use"] == true, private: edge.Meta["reexport"] != true})
 					}
-					addRustAlias(idx.globExports, rustGlobExportKey{repo: repo, file: edge.From, inline: inline}, entry)
 				}
 			}
 		}
