@@ -17,7 +17,7 @@ type pyScope struct {
 	names  map[string]*pyName
 	// outer sends a name declared `global` or `nonlocal` to its scope.
 	outer map[string]*pyScope
-	// modules holds the dotted modules the file imports without an alias,
+	// modules holds the dotted modules the file imports, with or without an alias,
 	// parent packages included: `import a.b.c` adds `a.b` and `a.b.c`. All
 	// scopes of a file share it.
 	modules map[string]bool
@@ -436,6 +436,11 @@ func (w *pyScopeWalk) imports(n *sitter.Node, s *pyScope) {
 		case "aliased_import":
 			if p, a := c.ChildByFieldName("name"), c.ChildByFieldName("alias"); p != nil && a != nil {
 				path, name = p.Content(w.src), a.Content(w.src)
+				// `import a.b as c` loads a.b too, though it binds only c.
+				head, _, _ := strings.Cut(path, ".")
+				for m := path; len(m) > len(head); m = m[:strings.LastIndexByte(m, '.')] {
+					s.modules[m] = true
+				}
 			}
 		}
 		if name == "" {
