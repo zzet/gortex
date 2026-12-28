@@ -48,7 +48,7 @@ func TestUnresolvedSQLiteScanPageAmortisesWarmCacheWithByteBound(t *testing.T) {
 	if !done || len(page) != 1 {
 		t.Fatalf("page done=%v rows=%d, want true/1", done, len(page))
 	}
-	// Phase 1 requests EdgeImports (empty+exhausted); phase 2 fetches the EdgeCalls edge.
+	// Phase 1 requests EdgeImports/EdgeReExports (empty+exhausted); phase 2 fetches the EdgeCalls edge.
 	if store.calls != 2 {
 		t.Fatalf("pager calls=%d, want 2", store.calls)
 	}

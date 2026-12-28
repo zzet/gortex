@@ -10,6 +10,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/parser/languages"
 )
 
 func edgeMatchesScanKinds(edge *graph.Edge, kinds []graph.EdgeKind) bool {
@@ -103,10 +104,10 @@ type callBeforeImportPagedStore struct {
 func (s *callBeforeImportPagedStore) EdgesWithUnresolvedTarget() iter.Seq[*graph.Edge] {
 	var calls, pads, imports []*graph.Edge
 	for e := range s.Store.EdgesWithUnresolvedTarget() {
-		switch e.From {
-		case s.callerFn:
+		switch {
+		case e.From == s.callerFn:
 			calls = append(calls, e)
-		case s.callerFile:
+		case e.From == s.callerFile || isImportPhaseEdgeKind(e.Kind):
 			imports = append(imports, e)
 		default:
 			pads = append(pads, e)
@@ -318,6 +319,44 @@ func TestResolveAll_ImportTargetReachability(t *testing.T) {
 			callerFile:   "app/caller.php",
 			callerFn:     "app/caller.php::run",
 			wantImportTo: "pkg/Handler.php::Handler",
+			// Both app/ (caller's own dir) and pkg/ (from the non-file PHP
+			// class import target) are reachable, so *.handle has two
+			// reachable candidates and must stay unresolved. Under the old
+			// KindFile filter, pkg/ was dropped and reachability narrowed
+			// solely to app/Decoy.php::Decoy.handle.
+			wantCallTo: "",
+			seed: func(store graph.Store, callsFirst bool) {
+				const (
+					callerFile  = "app/caller.php"
+					callerFn    = "app/caller.php::run"
+					handlerFile = "pkg/Handler.php"
+					handlerType = "pkg/Handler.php::Handler"
+					handlerCall = "pkg/Handler.php::Handler.handle"
+					decoyFile   = "app/Decoy.php"
+					decoyCall   = "app/Decoy.php::Decoy.handle"
+				)
+				store.AddBatch([]*graph.Node{
+					{ID: callerFile, Kind: graph.KindFile, Name: "caller.php", FilePath: callerFile, Language: "php"},
+					{ID: callerFn, Kind: graph.KindFunction, Name: "run", FilePath: callerFile, Language: "php"},
+					{ID: handlerFile, Kind: graph.KindFile, Name: "Handler.php", FilePath: handlerFile, Language: "php"},
+					{ID: handlerType, Kind: graph.KindType, Name: "Handler", FilePath: handlerFile, Language: "php", Meta: map[string]any{MetaScopeNamespace: `App\Log`}},
+					{ID: handlerCall, Kind: graph.KindMethod, Name: "handle", FilePath: handlerFile, Language: "php", Meta: map[string]any{"receiver": "Handler"}},
+					{ID: decoyFile, Kind: graph.KindFile, Name: "Decoy.php", FilePath: decoyFile, Language: "php"},
+					{ID: decoyCall, Kind: graph.KindMethod, Name: "handle", FilePath: decoyFile, Language: "php", Meta: map[string]any{"receiver": "Decoy"}},
+				}, nil)
+				addEdgesInOrder(
+					store,
+					&graph.Edge{From: callerFn, To: graph.UnresolvedMarker + "*.handle", Kind: graph.EdgeCalls, FilePath: callerFile, Line: 10},
+					&graph.Edge{From: callerFile, To: graph.UnresolvedMarker + "import::App/Log/Handler", Kind: graph.EdgeImports, FilePath: callerFile, Line: 2, Meta: map[string]any{"fqn": `App\Log\Handler`}},
+					callsFirst,
+				)
+			},
+		},
+		{
+			name:         "non_file_symbol_narrows_out_other_dir",
+			callerFile:   "app/caller.php",
+			callerFn:     "app/caller.php::run",
+			wantImportTo: "pkg/Handler.php::Handler",
 			wantCallTo:   "pkg/Handler.php::Handler.handle",
 			seed: func(store graph.Store, callsFirst bool) {
 				const (
@@ -394,7 +433,7 @@ func TestResolveAll_ImportTargetReachability(t *testing.T) {
 						callEdge := findOutEdgeByLine(store, sc.callerFn, 10)
 						if sc.wantCallTo == "" {
 							if callEdge == nil || !graph.IsUnresolvedTarget(callEdge.To) {
-								t.Fatalf("ambiguous call resolved to %+v (spurious dep:: go.mod root-dir narrowing?)", callEdge)
+								t.Fatalf("ambiguous call resolved to %+v, want unresolved", callEdge)
 							}
 						} else {
 							if callEdge == nil || callEdge.To != sc.wantCallTo {
@@ -408,11 +447,198 @@ func TestResolveAll_ImportTargetReachability(t *testing.T) {
 	}
 }
 
+func TestResolveAll_BarrelReExportOrderDeterminism(t *testing.T) {
+	t.Setenv("GORTEX_BACKEND_RESOLVER", "0")
+
+	const (
+		callerFile = "app/app.ts"
+		callerFn   = "app/app.ts::run"
+		barrelFile = "lib/index.ts"
+		targetFn   = "lib/foo.ts::foo"
+	)
+
+	files := map[string]string{
+		"lib/foo.ts":     "export function foo() { return 1 }\n",
+		"lib/index.ts":   "export { foo } from './foo'\n",
+		"decoy/decoy.ts": "export function foo() { return 2 }\n",
+		"app/app.ts":     "import { foo } from '../lib/index'\nexport function run() { return foo() }\n",
+	}
+
+	ts := languages.NewTypeScriptExtractor()
+	var nodes []*graph.Node
+	var callEdges, importEdges, reExportEdges, otherEdges []*graph.Edge
+	for _, path := range []string{"lib/foo.ts", "lib/index.ts", "decoy/decoy.ts", "app/app.ts"} {
+		res, err := ts.Extract(path, []byte(files[path]))
+		if err != nil {
+			t.Fatalf("ts extract %s: %v", path, err)
+		}
+		nodes = append(nodes, res.Nodes...)
+		for _, e := range res.Edges {
+			switch {
+			case e.Kind == graph.EdgeReExports:
+				reExportEdges = append(reExportEdges, e)
+			case e.Kind == graph.EdgeImports:
+				importEdges = append(importEdges, e)
+			case e.From == callerFn && e.Kind == graph.EdgeCalls:
+				callEdges = append(callEdges, e)
+			default:
+				otherEdges = append(otherEdges, e)
+			}
+		}
+	}
+	if len(reExportEdges) == 0 || len(importEdges) == 0 || len(callEdges) == 0 {
+		t.Fatalf("unexpected extraction counts: calls=%d imports=%d reexports=%d", len(callEdges), len(importEdges), len(reExportEdges))
+	}
+
+	cloneEdges := func(in []*graph.Edge) []*graph.Edge {
+		out := make([]*graph.Edge, 0, len(in))
+		for _, e := range in {
+			c := *e
+			if e.Meta != nil {
+				m := make(map[string]any, len(e.Meta))
+				for k, v := range e.Meta {
+					m[k] = v
+				}
+				c.Meta = m
+			}
+			out = append(out, &c)
+		}
+		return out
+	}
+
+	stores := []string{"memory", "sqlite"}
+	pageSizes := []int{1, resolvePendingPageRows}
+	edgeOrders := []string{"calls_before_reexports", "reexports_before_calls"}
+
+	for _, storeKind := range stores {
+		for _, pageSize := range pageSizes {
+			for _, edgeOrder := range edgeOrders {
+				name := fmt.Sprintf("%s/page_%d/%s", storeKind, pageSize, edgeOrder)
+				t.Run(name, func(t *testing.T) {
+					var store graph.Store
+					switch storeKind {
+					case "memory":
+						store = graph.New()
+					case "sqlite":
+						s, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+						if err != nil {
+							t.Fatalf("open sqlite store: %v", err)
+						}
+						t.Cleanup(func() { _ = s.Close() })
+						store = s
+					default:
+						t.Fatalf("unknown storeKind %q", storeKind)
+					}
+
+					store.AddBatch(nodes, nil)
+					if edgeOrder == "calls_before_reexports" {
+						// Put caller's EdgeCalls on earlier SQLite rowids than
+						// EdgeImports and the barrel's EdgeReExports.
+						store.AddBatch(nil, cloneEdges(callEdges))
+						store.AddBatch(nil, cloneEdges(otherEdges))
+						store.AddBatch(nil, cloneEdges(importEdges))
+						store.AddBatch(nil, cloneEdges(reExportEdges))
+					} else {
+						store.AddBatch(nil, cloneEdges(importEdges))
+						store.AddBatch(nil, cloneEdges(reExportEdges))
+						store.AddBatch(nil, cloneEdges(otherEdges))
+						store.AddBatch(nil, cloneEdges(callEdges))
+					}
+					if storeKind == "memory" && edgeOrder == "calls_before_reexports" {
+						store = &callBeforeImportPagedStore{
+							Store:      store,
+							callerFn:   callerFn,
+							callerFile: callerFile,
+						}
+					}
+
+					if edgeOrder == "calls_before_reexports" && pageSize == 1 {
+						// Verify the stream itself (native SQLite pager and
+						// memory legacy spool) emits every EdgeImports and
+						// EdgeReExports edge in phase 1 before any EdgeCalls.
+						stream := newUnresolvedEdgeStream(store)
+						stream.pageRows = pageSize
+						sawNonImport := false
+						seenImports, seenReExports, seenCalls := 0, 0, 0
+						for {
+							page, done, err := stream.nextPage()
+							if err != nil {
+								stream.close()
+								t.Fatalf("stream.nextPage: %v", err)
+							}
+							for _, e := range page {
+								if isImportPhaseEdgeKind(e.Kind) {
+									if !stream.lastPageImports {
+										stream.close()
+										t.Fatalf("import-phase edge %s arrived with lastPageImports=false", e.Kind)
+									}
+									if sawNonImport {
+										stream.close()
+										t.Fatalf("import-phase edge %s arrived after non-import edge", e.Kind)
+									}
+									if e.Kind == graph.EdgeReExports {
+										seenReExports++
+									} else {
+										seenImports++
+									}
+								} else {
+									if stream.lastPageImports {
+										stream.close()
+										t.Fatalf("non-import edge %s arrived with lastPageImports=true", e.Kind)
+									}
+									sawNonImport = true
+									if e.Kind == graph.EdgeCalls {
+										seenCalls++
+									}
+								}
+							}
+							if done {
+								break
+							}
+						}
+						stream.close()
+						if seenImports == 0 || seenReExports == 0 || seenCalls == 0 {
+							t.Fatalf("stream missing edge classes: imports=%d reexports=%d calls=%d", seenImports, seenReExports, seenCalls)
+						}
+					}
+
+					r := New(store)
+					r.pendingPageRows = pageSize
+					r.ResolveAll()
+
+					var callEdge *graph.Edge
+					for _, e := range store.GetOutEdges(callerFn) {
+						if e != nil && e.Kind == graph.EdgeCalls {
+							callEdge = e
+							break
+						}
+					}
+					if callEdge == nil || callEdge.To != targetFn {
+						t.Fatalf("call edge resolved to %+v, want %q", callEdge, targetFn)
+					}
+					// Ensure barrel EdgeReExports edges actually resolved too.
+					var foundResolvedReExport bool
+					for _, from := range []string{barrelFile, barrelFile + "::foo"} {
+						for _, e := range store.GetOutEdges(from) {
+							if e != nil && e.Kind == graph.EdgeReExports && !graph.IsUnresolvedTarget(e.To) {
+								foundResolvedReExport = true
+							}
+						}
+					}
+					if !foundResolvedReExport {
+						t.Fatalf("expected barrel EdgeReExports edge from %s to resolve", barrelFile)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestUnresolvedLegacySpool_StrictImportsPhaseBoundary(t *testing.T) {
-	check := func(t *testing.T, nImports, nCalls, pageRows int, expectSpill bool) {
+	check := func(t *testing.T, nImports, nReExports, nCalls, pageRows int, expectSpill bool) {
 		t.Helper()
 		store := graph.New()
-		edges := make([]*graph.Edge, 0, nImports+nCalls)
+		edges := make([]*graph.Edge, 0, nImports+nReExports+nCalls)
 		for i := range nCalls {
 			edges = append(edges, &graph.Edge{
 				From: fmt.Sprintf("fn-%05d", i), To: graph.UnresolvedMarker + "missing",
@@ -423,6 +649,12 @@ func TestUnresolvedLegacySpool_StrictImportsPhaseBoundary(t *testing.T) {
 			edges = append(edges, &graph.Edge{
 				From: fmt.Sprintf("file-%05d.py", i), To: graph.UnresolvedMarker + "pyrel::mod",
 				Kind: graph.EdgeImports, FilePath: fmt.Sprintf("file-%05d.py", i), Line: 1,
+			})
+		}
+		for i := range nReExports {
+			edges = append(edges, &graph.Edge{
+				From: fmt.Sprintf("barrel-%05d.ts", i), To: graph.UnresolvedMarker + "import::./mod",
+				Kind: graph.EdgeReExports, FilePath: fmt.Sprintf("barrel-%05d.ts", i), Line: 1,
 			})
 		}
 		store.AddBatch(nil, edges)
@@ -439,7 +671,7 @@ func TestUnresolvedLegacySpool_StrictImportsPhaseBoundary(t *testing.T) {
 		}
 
 		sawNonImports := false
-		totalImports, totalCalls := 0, 0
+		totalImports, totalReExports, totalCalls := 0, 0, 0
 		for {
 			page, done, err := stream.nextPage()
 			if err != nil {
@@ -450,8 +682,13 @@ func TestUnresolvedLegacySpool_StrictImportsPhaseBoundary(t *testing.T) {
 			}
 			pageImports, pageCalls := 0, 0
 			for _, e := range page {
-				if e.Kind == graph.EdgeImports {
+				if isImportPhaseEdgeKind(e.Kind) {
 					pageImports++
+					if e.Kind == graph.EdgeReExports {
+						totalReExports++
+					} else {
+						totalImports++
+					}
 				} else {
 					pageCalls++
 				}
@@ -469,23 +706,22 @@ func TestUnresolvedLegacySpool_StrictImportsPhaseBoundary(t *testing.T) {
 				sawNonImports = true
 			}
 			if sawNonImports && pageImports > 0 {
-				t.Fatal("saw EdgeImports page after non-import page")
+				t.Fatal("saw EdgeImports/EdgeReExports page after non-import page")
 			}
-			totalImports += pageImports
 			totalCalls += pageCalls
 			if done {
 				break
 			}
 		}
-		if totalImports != nImports || totalCalls != nCalls {
-			t.Fatalf("replayed imports=%d calls=%d, want %d/%d", totalImports, totalCalls, nImports, nCalls)
+		if totalImports != nImports || totalReExports != nReExports || totalCalls != nCalls {
+			t.Fatalf("replayed imports=%d reexports=%d calls=%d, want %d/%d/%d", totalImports, totalReExports, totalCalls, nImports, nReExports, nCalls)
 		}
 	}
 
 	t.Run("inline", func(t *testing.T) {
-		check(t, 5, 11, 3, false)
+		check(t, 5, 4, 11, 3, false)
 	})
 	t.Run("spilled", func(t *testing.T) {
-		check(t, resolvePendingPageRows+13, resolvePendingPageRows+19, 257, true)
+		check(t, resolvePendingPageRows+13, 17, resolvePendingPageRows+19, 257, true)
 	})
 }

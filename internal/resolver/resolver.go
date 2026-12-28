@@ -46,11 +46,16 @@ const (
 	unresolvedPhaseNonImports
 )
 
+func isImportPhaseEdgeKind(kind graph.EdgeKind) bool {
+	return kind == graph.EdgeImports || kind == graph.EdgeReExports
+}
+
 // unresolvedEdgeStream keeps ResolveAll's raw pending corpus outside Go's
 // retained heap. SQLite uses a stable rowid high-water/keyset scan; legacy
-// stores use the early-stoppable iterator and retain at most one bounded page.
-// Both backends replay all pending EdgeImports pages before any non-import page
-// so import-derived reachability does not depend on shard order or page boundaries.
+// stores use the early-stoppable iterator and retain at most one bounded page
+// per bucket. Both backends replay all pending EdgeImports and EdgeReExports
+// pages before any non-import page so import-derived reachability and barrel
+// re-export evidence do not depend on shard order or page boundaries.
 type unresolvedEdgeStream struct {
 	ctx             context.Context
 	pager           graph.UnresolvedEdgePager
@@ -141,7 +146,7 @@ func (s *unresolvedEdgeStream) nextPagerPage() ([]*graph.Edge, bool, error) {
 	for {
 		if s.phase == unresolvedPhaseImports {
 			importScan := s.scan
-			importScan.Kinds = []graph.EdgeKind{graph.EdgeImports}
+			importScan.Kinds = []graph.EdgeKind{graph.EdgeImports, graph.EdgeReExports}
 			page, err := s.pager.ReadUnresolvedEdgePage(
 				s.ctx, importScan, s.afterID, maxRows, resolvePendingPageBytes,
 			)
@@ -155,7 +160,7 @@ func (s *unresolvedEdgeStream) nextPagerPage() ([]*graph.Edge, bool, error) {
 			// phase 2 visits any non-import row that slips through here.
 			var imports []*graph.Edge
 			for _, edge := range page.Edges {
-				if edge != nil && edge.Kind == graph.EdgeImports {
+				if edge != nil && isImportPhaseEdgeKind(edge.Kind) {
 					imports = append(imports, edge)
 				}
 			}
@@ -178,9 +183,9 @@ func (s *unresolvedEdgeStream) nextPagerPage() ([]*graph.Edge, bool, error) {
 			continue
 		}
 
-		// Phase 2: non-import edges only. Filter out EdgeImports in Go so
-		// imports that remained unresolved after phase 1 are neither
-		// re-processed nor double-counted.
+		// Phase 2: non-import edges only. Filter out import-phase kinds in Go
+		// so EdgeImports and EdgeReExports that remained unresolved after
+		// phase 1 are neither re-processed nor double-counted.
 		page, err := s.pager.ReadUnresolvedEdgePage(
 			s.ctx, s.scan, s.afterID, maxRows, resolvePendingPageBytes,
 		)
@@ -193,7 +198,7 @@ func (s *unresolvedEdgeStream) nextPagerPage() ([]*graph.Edge, bool, error) {
 		s.afterID = page.NextID
 		nonImports := make([]*graph.Edge, 0, len(page.Edges))
 		for _, edge := range page.Edges {
-			if edge != nil && edge.Kind != graph.EdgeImports {
+			if edge != nil && !isImportPhaseEdgeKind(edge.Kind) {
 				nonImports = append(nonImports, edge)
 			}
 		}
@@ -2315,12 +2320,13 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			return resolveError(err)
 		}
 		if sawImportsPhase && !pendingStream.lastPageImports {
-			// Clear caches that can retain pre-resolution EdgeImports targets
-			// loaded during phase 1: goImportsByFile records filePathDir(e.To)
-			// from callerOutEdges, and clearImportEvidence drops importOutByFile,
-			// importsByCaller, and requireNodeByID. reachabilityFiles never
-			// stores files with unresolved imports, and importAdjacency is
-			// already invalidated per file via importDirtyFiles/importEdgeGen.
+			// Clear caches that can retain pre-resolution EdgeImports or
+			// EdgeReExports targets loaded during phase 1: goImportsByFile
+			// records filePathDir(e.To) from callerOutEdges, and
+			// clearImportEvidence drops importOutByFile, importsByCaller, and
+			// requireNodeByID. reachabilityFiles never stores files with
+			// unresolved imports, and importAdjacency is already invalidated
+			// per file via importDirtyFiles/importEdgeGen.
 			r.goImportsByFile.Clear()
 			r.clearImportEvidence()
 			sawImportsPhase = false

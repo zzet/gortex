@@ -53,7 +53,7 @@ func TestResolveAllContextStopsBeforeReadinessAndTailsOnPagerCancel(t *testing.T
 	if ready {
 		t.Fatal("canceled resolve published compute readiness")
 	}
-	// Phase 1 scans EdgeImports (empty+exhausted), phase 2 yields the call
+	// Phase 1 scans EdgeImports/EdgeReExports (empty+exhausted), phase 2 yields the call
 	// edge, then cancels on the next page read.
 	if store.pageCalls != 3 {
 		t.Fatalf("pager calls = %d, want 3", store.pageCalls)

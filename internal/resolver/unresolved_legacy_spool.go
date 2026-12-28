@@ -150,9 +150,11 @@ func (b *unresolvedSpoolBucket) nextRecords(maxRows, maxBytes int) ([]unresolved
 // unresolvedLegacySpool gives stores without a native high-water pager the
 // same stable pass boundary without a pointer snapshot. The initial predicate
 // iterator is drained into compact identities before mutations begin; replay
-// rehydrates each bounded page with one batched site lookup. EdgeImports
-// records are partitioned into their own bucket and replayed ahead of all
-// non-import records with a strict phase/page boundary.
+// rehydrates each bounded page with one batched site lookup. EdgeImports and
+// EdgeReExports records are partitioned into their own bucket and replayed
+// ahead of all non-import records with a strict phase/page boundary. Because
+// the two buckets buffer independently, the spool holds up to two inline pages
+// (one per bucket) and may open up to two temp files.
 type unresolvedLegacySpool struct {
 	imports unresolvedSpoolBucket
 	rest    unresolvedSpoolBucket
@@ -181,7 +183,7 @@ func newUnresolvedLegacySpoolContext(ctx context.Context, store graph.Store) (*u
 			FilePath: edge.FilePath, Line: edge.Line,
 		}
 		var err error
-		if record.Kind == graph.EdgeImports {
+		if isImportPhaseEdgeKind(record.Kind) {
 			err = spool.imports.append(record, "gortex-unresolved-imports-*")
 		} else {
 			err = spool.rest.append(record, "gortex-unresolved-*")

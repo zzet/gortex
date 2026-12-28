@@ -194,7 +194,7 @@ func TestResolveAllRefreshesCurrentPageAfterSameResolverInterleave(t *testing.T)
 	if generationAfterHook <= generationBeforeHook {
 		t.Fatalf("incremental interleave generation=%d after %d, want an actual cache clear", generationAfterHook, generationBeforeHook)
 	}
-	// Phase 1 scans EdgeImports (empty+exhausted); phase 2 fetches the non-import page.
+	// Phase 1 scans EdgeImports/EdgeReExports (empty+exhausted); phase 2 fetches the non-import page.
 	if store.beginCalls != 1 || store.pageCalls != 2 {
 		t.Fatalf("unresolved scan calls=begin:%d page:%d, want 1/2", store.beginCalls, store.pageCalls)
 	}
