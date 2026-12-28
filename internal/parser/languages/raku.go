@@ -15,6 +15,9 @@ import (
 // callables. A `unit` form declares the rest of the file. Imports use `use`,
 // `need`, or `import`. A call has its parenthesis right behind the name, so
 // `if (...)` is none.
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
 	rakuTypeRe     = regexp.MustCompile(`(?m)^[ \t]*(?:(?:my|our|unit)\s+)*(class|grammar|role|module|package|enum|subset)\s+([A-Za-z_]\w*(?:(?:::|[-'])\w+)*)`)
 	rakuCallableRe = regexp.MustCompile(`(?m)^[ \t]*(?:(?:my|our|unit|multi|proto|only)\s+)*(sub|submethod|method|token|rule|regex)\s+[!^]?([A-Za-z_]\w*(?:[-']\w+)*)`)

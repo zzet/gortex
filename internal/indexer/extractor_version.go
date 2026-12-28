@@ -73,9 +73,11 @@ var extractorVersions = map[string]int{
 	"solidity":   3,  // a declaration after a blank line starts at its own line (was: names that only start like a sized type, such as interestRate or internalTransfer, keep their variable and calls (was: unversioned, the implicit baseline 1))
 	"clojure":    2,  // definitions and namespaces with metadata before the name, such as `(defn ^:private f [x] x)`, are indexed (was: unversioned, the implicit baseline 1)
 	"racket":     2,  // a definition ends at its closing parenthesis, `struct` gives a type, and every module of a `require` is imported (was: unversioned, the implicit baseline 1)
-	"objc":       3,  // the same method in a second @implementation gets its own node and keeps its calls
-	"objcpp":     3,  // .mm files run the Objective-C extractor: a repeated method in a second @implementation gets its own node
+	"objc":       4,  // a declaration after a blank line starts at its own line (was: the same method in a second @implementation gets its own node and keeps its calls)
+	"objcpp":     4,  // a declaration after a blank line starts at its own line (was: .mm files run the Objective-C extractor: a repeated method in a second @implementation gets its own node)
 	"vim":        2,  // calls of user functions are recorded, and local variables are no file-level variables (was: unversioned, the implicit baseline 1)
+	"ballerina":  2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"raku":       2,  // a declaration after a blank line starts at its own line; calls are recorded, a `unit` declaration reaches to the end of the file, and POD is no code (was: unversioned, the implicit baseline 1)
 	"makefile":   2,  // the same recipe call eight lines apart keeps both call edges
 	"batch":      2,  // a jump behind `if`, `else`, `do`, `&` or `|` is linked, and labels match without regard to case (was: unversioned, the implicit baseline 1)
 	"protobuf":   2,  // messages and enums declared inside a message are indexed, under the name of the message around them
@@ -83,7 +85,6 @@ var extractorVersions = map[string]int{
 	"sql":        4,  // retain schema-qualified routine identity and overloads for SQL call sites (was: split qualified quoted table names)
 	"nelua":      1,  // initial Tree-sitter extractor
 	"julia":      3,  // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
-	"raku":       2,  // calls are recorded, a `unit` declaration reaches to the end of the file, and POD is no code (was: unversioned, the implicit baseline 1)
 	"r":          2,  // an R6Class without a class name takes the name it is assigned to (was: unversioned, the implicit baseline 1)
 	"noir":       3,  // a declaration after a blank line starts at its own line (was: a second `fn` with the same short name in a file, such as `new` in two `impl` blocks, gets its own node (was: unversioned, the implicit baseline 1))
 	"fortran":    2,  // a definition ends at its own `end`, so calls after the first `end if` or `end do` keep their caller, and more header and call forms are read (was: unversioned, the implicit baseline 1)
@@ -208,6 +209,14 @@ var extractorSaltExtLang = map[string]string{
 	".hxx":    "cpp",
 	".metal":  "cpp",
 	".cs":     "csharp",
+
+	".bal":      "ballerina",
+	".raku":     "raku",
+	".rakumod":  "raku",
+	".rakutest": "raku",
+	".p6":       "raku",
+	".pm6":      "raku",
+
 	// Razor templates are extracted by the C# extractor over their
 	// embedded code blocks, so a C# extraction fix has to re-flag them
 	// too — otherwise the same stale extraction survives on exactly the
@@ -304,11 +313,6 @@ var extractorSaltExtLang = map[string]string{
 	".xsjs":       "javascript",
 	".xsjslib":    "javascript",
 
-	".raku":     "raku",
-	".rakumod":  "raku",
-	".rakutest": "raku",
-	".p6":       "raku",
-	".pm6":      "raku",
 	".cls":     "apex",
 	".trigger": "apex",
 	".apex":    "apex",

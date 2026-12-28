@@ -413,7 +413,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		// A lowercase .h file's extractor is chosen from its content, so its
 		// salt carries every header language's bumped version: a C++ or
 		// Objective-C extractor bump must reach an unchanged header too.
-		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@9|objc@3"; got != want {
+		if got, want := merkleSaltFor("include/widget.h"), merkleSaltFor("plain.c")+"|cpp@9|objc@4"; got != want {
 			t.Errorf("ambiguous lowercase header extractor salt = %q, want %q", got, want)
 		}
 		if got := merkleSaltFor("README.zzz"); got != "" {
@@ -804,6 +804,29 @@ func TestCMakeApexVVersionsReachUnchangedFiles(t *testing.T) {
 		"classes/Vault.cls":      "apex@2",
 		"triggers/Vault.trigger": "apex@2",
 		"vault.v":                "v@2",
+	} {
+		lang, _, _ := strings.Cut(want, "@")
+		if got := ExtractorLangForFile(path); got != lang {
+			t.Fatalf("language of %s: got %q, want %q", path, got, lang)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|"+want) {
+			t.Fatalf("salt of %s: got %q, want %q", path, got, want)
+		}
+		if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, lang)); !reflect.DeepEqual(got, []string{lang}) {
+			t.Fatalf("an index without a %s version must restage %s only: got %v", lang, lang, got)
+		}
+	}
+}
+
+func TestObjCBallerinaRakuVersionsReachUnchangedFiles(t *testing.T) {
+	for path, want := range map[string]string{
+		"Vault.m":           "objc@4",
+		"Vault.mm":          "objcpp@4",
+		"vault.bal":         "ballerina@2",
+		"lib/Vault.rakumod": "raku@2",
+		"bin/vault.raku":    "raku@2",
+		"t/vault.rakutest":  "raku@2",
+		"lib/Old.pm6":       "raku@2",
 	} {
 		lang, _, _ := strings.Cut(want, "@")
 		if got := ExtractorLangForFile(path); got != lang {
