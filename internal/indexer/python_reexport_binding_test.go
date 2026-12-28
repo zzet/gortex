@@ -3,20 +3,25 @@
 package indexer
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser/languages"
 )
 
@@ -215,9 +220,11 @@ def cycle_qual():
 // A save that changes what a package's __init__.py re-exports leaves the
 // calls and import bindings bound through it as a fresh index of the same tree
 // does (#3062): a re-export removed or retargeted at either level of a chain,
-// an __init__.py deleted, a caller saved first so its binding was reused, and
-// a re-export source written as an absolute module. A save that leaves the
-// re-exports as they were keeps the calls where they are.
+// shadowed by a definition of the same name, an __init__.py deleted, a caller
+// saved first so its binding was reused, and a re-export source written as an
+// absolute module. The edges must match a fresh index field by field, not
+// only by target. A save that leaves the re-exports as they were keeps the
+// calls where they are.
 func TestPythonReexportChangedBySaveMatchesFreshIndex(t *testing.T) {
 	base := map[string]string{
 		"pkg/__init__.py":     "from .sub import fetch\n",
@@ -226,7 +233,10 @@ func TestPythonReexportChangedBySaveMatchesFreshIndex(t *testing.T) {
 		"pkg/sub/api.py":      "def get(url):\n    return url\n",
 		"tests/test_use.py": "from pkg import fetch\nimport pkg\n\n\n" +
 			"def use():\n    return fetch(\"u\")\n\n\ndef qual():\n    return pkg.fetch(\"u\")\n",
+		// A relative import, whose call the resolver marks as resolved.
+		"pkg/rel.py": "from .sub import fetch\n\n\ndef relcall():\n    return fetch(\"r\")\n",
 	}
+	const shadow = "\n\ndef fetch(url):\n    return url\n"
 	const gone = "" // a step that deletes the file
 	type step map[string]string
 	cases := []struct {
@@ -238,6 +248,8 @@ func TestPythonReexportChangedBySaveMatchesFreshIndex(t *testing.T) {
 		{name: "removed below", steps: []step{{"pkg/sub/__init__.py": "# fetch is gone\n"}}, moves: true},
 		{name: "retargeted below", steps: []step{{"pkg/sub/__init__.py": "from .api import get as fetch\n"}}, moves: true},
 		{name: "removed above", steps: []step{{"pkg/__init__.py": "# fetch is gone\n"}}, moves: true},
+		{name: "shadowed below", steps: []step{{"pkg/sub/__init__.py": base["pkg/sub/__init__.py"] + shadow}}, moves: true},
+		{name: "shadowed above", steps: []step{{"pkg/__init__.py": base["pkg/__init__.py"] + shadow}}, moves: true},
 		{name: "deleted below", steps: []step{{"pkg/sub/__init__.py": gone}}, moves: true},
 		{name: "caller saved first", steps: []step{
 			{"tests/test_use.py": base["tests/test_use.py"] + "# saved\n"},
@@ -247,21 +259,7 @@ func TestPythonReexportChangedBySaveMatchesFreshIndex(t *testing.T) {
 			steps: []step{{"pkg/sub/__init__.py": "from .api import get as fetch\n"}}, moves: true},
 		{name: "re-exports unchanged", steps: []step{{"pkg/sub/__init__.py": "# a comment\nfrom .impl import load as fetch\n"}}},
 	}
-	refs := func(store graph.Store) []string {
-		out := []string{}
-		for _, from := range []string{"repo/tests/test_use.py::use", "repo/tests/test_use.py::qual"} {
-			for _, to := range pythonCallTargets(store, from) {
-				out = append(out, from+" -> "+to)
-			}
-		}
-		for _, e := range store.GetOutEdges("repo/tests/test_use.py") {
-			if e.Kind == graph.EdgeImports {
-				out = append(out, "import -> "+e.To)
-			}
-		}
-		sort.Strings(out)
-		return out
-	}
+	refs := pythonReferenceState
 	for _, tc := range cases {
 		for _, storeKind := range []string{"memory", "sqlite"} {
 			for _, batch := range []bool{false, true} {
@@ -275,8 +273,9 @@ func TestPythonReexportChangedBySaveMatchesFreshIndex(t *testing.T) {
 					}
 					store, idx := indexPythonRepo(t, storeKind, dir)
 					before := refs(store)
-					require.Contains(t, before, "repo/tests/test_use.py::use -> repo/pkg/sub/impl.py::load")
-					require.Contains(t, before, "repo/tests/test_use.py::qual -> repo/pkg/sub/impl.py::load")
+					for _, from := range []string{"repo/tests/test_use.py::use", "repo/tests/test_use.py::qual", "repo/pkg/rel.py::relcall"} {
+						require.Equal(t, []string{"repo/pkg/sub/impl.py::load"}, pythonCallTargets(store, from), from)
+					}
 					for _, st := range tc.steps {
 						rels := slices.Sorted(maps.Keys(st))
 						for _, rel := range rels {
@@ -340,9 +339,103 @@ func TestPythonReexportChangeNeedsAChangedReexport(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, []string{"get", "load"}, change.Names, "a star import may shadow any of them")
 
+	def := &graph.Node{ID: init + "::load", Kind: graph.KindFunction, Name: "load", FilePath: init}
+	change, ok = pythonReexportChange(init, file(init, was), append(file(init, maps.Clone(was)), def))
+	require.True(t, ok)
+	assert.Equal(t, []string{"load"}, change.Names, "a definition of the name, which the resolver prefers")
+	_, ok = pythonReexportChange(init, append(file(init, was), def), append(file(init, maps.Clone(was)), def))
+	assert.False(t, ok, "the same definition before and after")
+
 	change, ok = pythonReexportChange(init, file(init, was), nil)
 	require.True(t, ok, "deleted")
 	assert.Equal(t, init, change.Init.ID)
+}
+
+// pythonReferenceState lists every call and import edge of the Python files
+// with the fields a save could leave behind. It leaves out parked_prev_to,
+// which graph.RecordParkedPrevTo writes for any parked reference and which
+// SQLite keeps on one that stays unresolved.
+func pythonReferenceState(store graph.Store) []string {
+	out := []string{}
+	for _, e := range store.AllEdges() {
+		if (e.Kind != graph.EdgeCalls && e.Kind != graph.EdgeImports) || filepath.Ext(e.FilePath) != ".py" {
+			continue
+		}
+		meta := make([]string, 0, len(e.Meta))
+		for _, k := range slices.Sorted(maps.Keys(e.Meta)) {
+			if k != "parked_prev_to" {
+				meta = append(meta, fmt.Sprintf("%s=%v", k, e.Meta[k]))
+			}
+		}
+		out = append(out, fmt.Sprintf("%s -%s-> %s origin=%q tier=%q label=%q confidence=%.2f cross_repo=%v meta=%v",
+			e.From, e.Kind, e.To, e.Origin, e.Tier, e.ConfidenceLabel, e.Confidence, e.CrossRepo, meta))
+	}
+	sort.Strings(out)
+	return out
+}
+
+// A save whose prepared read no longer matches the file is applied by the
+// fallback, which reparses the file on its own (indexFile). It parks the
+// references bound through the changed re-export too.
+func TestPythonReexportChangeInTheFallbackSave(t *testing.T) {
+	files := map[string]string{
+		"pkg/__init__.py":     "from .sub import fetch\n",
+		"pkg/sub/__init__.py": "from .impl import load as fetch\n",
+		"pkg/sub/impl.py":     "def load(url):\n    return url\n",
+		"tests/test_use.py":   "from pkg import fetch\n\n\ndef use():\n    return fetch(\"u\")\n",
+	}
+	const sub = "pkg/sub/__init__.py"
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		t.Run(storeKind, func(t *testing.T) {
+			dir := t.TempDir()
+			for rel, body := range files {
+				writeFileMk(t, filepath.Join(dir, rel), body)
+			}
+			store, idx := indexPythonRepo(t, storeKind, dir)
+			require.Equal(t, []string{"repo/pkg/sub/impl.py::load"}, pythonCallTargets(store, "repo/tests/test_use.py::use"))
+			fs, err := source.NewFilesystemSource(dir)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, fs.Close()) })
+			moving := &movedOnSecondRead{ContentSource: fs, path: sub}
+			idx.SetContentSource(moving)
+			core, logs := observer.New(zap.InfoLevel)
+			idx.logger = zap.New(core)
+
+			writeFileMk(t, filepath.Join(dir, sub), "# fetch is gone\n")
+			_, err = idx.IncrementalReindexPaths(dir, []string{sub})
+			require.NoError(t, err)
+			idx.SetContentSource(nil)
+			fallbacks := logs.FilterMessage("indexer: reconcile phase complete").
+				FilterField(zap.String("phase", "chunk_fallback_parse_apply")).All()
+			require.Len(t, fallbacks, 1, "the save went through the fallback")
+
+			fresh, _ := indexPythonRepo(t, storeKind, dir)
+			assert.Equal(t, pythonReferenceState(fresh), pythonReferenceState(store))
+		})
+	}
+}
+
+// movedOnSecondRead serves path with a line appended on its second read, so
+// the prepared read of a save no longer matches the file.
+type movedOnSecondRead struct {
+	source.ContentSource
+	path  string
+	reads atomic.Int32
+}
+
+func (s *movedOnSecondRead) Open(p string) (io.ReadCloser, source.FileMeta, error) {
+	rc, meta, err := s.ContentSource.Open(p)
+	if err != nil || p != s.path || s.reads.Add(1) != 2 {
+		return rc, meta, err
+	}
+	data, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		return nil, meta, err
+	}
+	data = append(data, "\n# moved on\n"...)
+	meta.Size = int64(len(data))
+	return io.NopCloser(bytes.NewReader(data)), meta, nil
 }
 
 func indexPythonRepo(t *testing.T, storeKind, dir string) (graph.Store, *Indexer) {

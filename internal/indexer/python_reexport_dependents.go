@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -11,7 +12,10 @@ import (
 
 // pythonReexportChange is how a save changed the re-exports of a Python
 // package's __init__.py (graph.PyReexportsMeta on its file node), with the
-// re-exports it had before. A save that leaves them as they were has none.
+// re-exports it had before. A name counts as changed when its re-export was
+// removed or retargeted, or when the functions and classes of that name the
+// file defines changed: the resolver prefers such a definition to the
+// re-export. A save that leaves both as they were has none.
 func pythonReexportChange(file string, prior, fresh []*graph.Node) (resolver.PythonReexportChange, bool) {
 	if path.Base(file) != "__init__.py" {
 		return resolver.PythonReexportChange{}, false
@@ -23,6 +27,7 @@ func pythonReexportChange(file string, prior, fresh []*graph.Node) (resolver.Pyt
 	}
 	freshReexports := pythonReexportsOf(after)
 	starChanged := priorReexports[graph.PyReexportStar] != freshReexports[graph.PyReexportStar]
+	priorDefs, freshDefs := pythonModuleDefinitions(prior, file), pythonModuleDefinitions(fresh, file)
 	var names []string
 	for name, was := range priorReexports {
 		if name == graph.PyReexportStar {
@@ -30,7 +35,8 @@ func pythonReexportChange(file string, prior, fresh []*graph.Node) (resolver.Pyt
 		}
 		// A star import added next to the re-exports, or taken away, can make
 		// any of them ambiguous, or no longer.
-		if now, ok := freshReexports[name]; starChanged || !ok || now != was {
+		if now, ok := freshReexports[name]; starChanged || !ok || now != was ||
+			!slices.Equal(priorDefs[name], freshDefs[name]) {
 			names = append(names, name)
 		}
 	}
@@ -71,6 +77,22 @@ func pythonFileNode(nodes []*graph.Node, file string) *graph.Node {
 		}
 	}
 	return nil
+}
+
+// pythonModuleDefinitions maps each name to the IDs of the functions and
+// classes of that name that file defines, the definitions the resolver
+// matches in a module before its re-exports.
+func pythonModuleDefinitions(nodes []*graph.Node, file string) map[string][]string {
+	defs := map[string][]string{}
+	for _, n := range nodes {
+		if n != nil && (n.Kind == graph.KindFunction || n.Kind == graph.KindType) && n.FilePath == file {
+			defs[n.Name] = append(defs[n.Name], n.ID)
+		}
+	}
+	for _, ids := range defs {
+		sort.Strings(ids)
+	}
+	return defs
 }
 
 func pythonReexportsOf(n *graph.Node) map[string]any {
