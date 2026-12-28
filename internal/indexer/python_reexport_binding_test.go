@@ -876,3 +876,27 @@ func TestPythonReexportEachSaveMatchesFreshIndex(t *testing.T) {
 		}
 	}
 }
+
+// An explicit eviction reads no file again, so it parks nothing: a direct call
+// on the line of a re-exported one keeps its edge.
+func TestPythonReexportEvictFileKeepsEveryReference(t *testing.T) {
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		t.Run(storeKind, func(t *testing.T) {
+			dir := t.TempDir()
+			for rel, body := range map[string]string{
+				"pkg/__init__.py":     "",
+				"pkg/sub/__init__.py": "from .impl import load as fetch\n",
+				"pkg/sub/impl.py":     "def load(url):\n    return url\n",
+				"app/use.py":          "from pkg.sub import fetch\nfrom pkg.sub.impl import load\n\n\ndef use():\n    return fetch(\"u\") + load(\"v\")\n",
+			} {
+				writeFileMk(t, filepath.Join(dir, rel), body)
+			}
+			store, idx := indexPythonRepo(t, storeKind, dir)
+			init := filepath.Join(dir, "pkg/sub/__init__.py")
+			require.NoError(t, os.Remove(init))
+			idx.EvictFile(init)
+			assert.Contains(t, pythonCallTargets(store, "repo/app/use.py::use"), "repo/pkg/sub/impl.py::load")
+			assert.Empty(t, idx.pythonReexportReaders)
+		})
+	}
+}

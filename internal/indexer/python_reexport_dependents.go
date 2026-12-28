@@ -441,6 +441,11 @@ func (idx *Indexer) ownGraphPath(file string) bool {
 	return idx.repoPrefix == "" || strings.HasPrefix(file, idx.repoPrefix+"/")
 }
 
+// An explicit eviction (EvictFile) reads no file again, so it doesn't park:
+// moving an edge that stands for more than one reference would lose the
+// others, and nothing would read their file back. Its references stay as
+// they are until a save decides them, as before.
+
 // readersOfPythonReexports returns the absolute paths of the files
 // notePythonReexportReaders kept that are still on disk, and has them read
 // again whatever their fingerprints say, without their prior links, like the

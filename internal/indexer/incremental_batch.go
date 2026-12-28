@@ -3708,7 +3708,7 @@ type forcedFileEviction struct {
 // sidecar and mtime is removed and returns the exact invalidation frontier for
 // the resolver/semantic/derived tail.
 func (idx *Indexer) evictFileIncrementalRaw(relPath string) forcedFileEviction {
-	batch := &reparsePendingEnrichmentBatch{deferResolverCatchup: true}
+	batch := &reparsePendingEnrichmentBatch{deferResolverCatchup: true, readsNoFiles: true}
 	result := &IndexResult{}
 	if idx == nil || relPath == "" {
 		return forcedFileEviction{result: result, batch: batch}
@@ -3947,7 +3947,9 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 			}
 		}
 		parked = append(parked, idx.parkModuleDependents(deletionJSModuleDeltas(graphPaths), markerBatch.priorJSForwardersOf(), markerBatch)...)
-		parked = append(parked, idx.parkPythonReexportDependents(deletedReexports, markerBatch)...)
+		if markerBatch == nil || !markerBatch.readsNoFiles {
+			parked = append(parked, idx.parkPythonReexportDependents(deletedReexports, markerBatch)...)
+		}
 		for _, stage := range stages {
 			parked = append(parked, stage.bindingCallers...)
 		}

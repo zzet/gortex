@@ -329,6 +329,10 @@ func (b *reparsePendingEnrichmentBatch) recordCatchupErr(err error) {
 }
 
 type reparsePendingEnrichmentBatch struct {
+	// readsNoFiles marks an explicit eviction (evictFileIncrementalRaw),
+	// which reads no file again: the Python re-export park, whose files only
+	// a pass reads again, is left out of it (python_reexport_dependents.go).
+	readsNoFiles bool
 	// overtaken and bodyOvertaken serve a point attempt whose file changed
 	// again before its version check (incrementalPathMode.overtaken).
 	overtaken     func() bool
