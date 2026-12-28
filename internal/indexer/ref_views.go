@@ -882,7 +882,7 @@ func (m *RefViewManager) runDetached(
 	if admissionErr != nil {
 		closingCtx, cancel := context.WithTimeout(context.Background(), m.writerBudget)
 		defer cancel()
-		m.completeBuild(closingCtx, build, store_sqlite.ViewGenerationFailed, 0, admissionErr.Error())
+		m.endFailed(closingCtx, build, view, admissionErr)
 		return RefViewResult{}, admissionErr
 	}
 	go func() {
@@ -893,7 +893,7 @@ func (m *RefViewManager) runDetached(
 		release, err := m.gate.Acquire(buildCtx, ViewBuildInteractive)
 		if err != nil {
 			waitErr := fmt.Errorf("indexer: wait for ref-view build admission: %w", err)
-			m.completeBuild(buildCtx, build, store_sqlite.ViewGenerationFailed, 0, waitErr.Error())
+			m.endFailed(buildCtx, build, view, waitErr)
 			if errors.Is(err, ErrViewBuildQueueFull) {
 				viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewDeferred)
 				m.logger.Debug("ref view manager: build deferred by admission capacity",
@@ -1125,7 +1125,14 @@ func (m *RefViewManager) runBuild(
 		if errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
 			return m.superseded(ctx, build, generationID, view, published), nil
 		}
-		return RefViewResult{}, err
+		failure := fmt.Errorf("indexer: adopt the built ref view: %w", err)
+		// An error can also follow a commit that did happen. The claim is still
+		// open only if it did not, so only then is the generation nobody's.
+		if m.endFailed(ctx, build, view, failure) {
+			m.supersedeGeneration(ctx, build, generationID)
+		}
+		viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewFailed)
+		return RefViewResult{RefViewID: view.RefViewID, State: store_sqlite.RefViewFailed, Built: true}, failure
 	}
 	if outcome.DisplacedGenerationID > 0 && outcome.DisplacedDisposition == store_sqlite.RefViewGenerationDispositionSuperseded {
 		m.enqueueRetirement(outcome.DisplacedGenerationID)
@@ -1167,17 +1174,31 @@ func (m *RefViewManager) superseded(
 // answer into an error. Both are detached from the request for the reason
 // completeBuild gives — a cancellation is exactly when they matter most.
 func (m *RefViewManager) supersede(ctx context.Context, build store_sqlite.RefViewBuild, generationID int64) {
-	ctx = closingContext(ctx)
-	if generationID > 0 {
-		if err := m.store.MarkPayloadGenerationSuperseded(ctx, generationID); err != nil {
-			m.logger.Debug("ref view manager: could not supersede an unadopted generation",
-				zap.String("ref_view", build.RefViewID),
-				zap.Int64("generation", generationID), zap.Error(err))
-		} else {
-			defer m.enqueueRetirement(generationID)
-		}
+	if m.markSuperseded(ctx, build, generationID) {
+		defer m.enqueueRetirement(generationID)
 	}
 	m.completeBuild(ctx, build, store_sqlite.ViewGenerationSuperseded, generationID, "")
+}
+
+// supersedeGeneration retires a generation whose claim is already closed.
+func (m *RefViewManager) supersedeGeneration(ctx context.Context, build store_sqlite.RefViewBuild, generationID int64) {
+	if m.markSuperseded(ctx, build, generationID) {
+		m.enqueueRetirement(generationID)
+	}
+}
+
+// markSuperseded reports whether the generation is now one to retire.
+func (m *RefViewManager) markSuperseded(ctx context.Context, build store_sqlite.RefViewBuild, generationID int64) bool {
+	if generationID <= 0 {
+		return false
+	}
+	if err := m.store.MarkPayloadGenerationSuperseded(closingContext(ctx), generationID); err != nil {
+		m.logger.Debug("ref view manager: could not supersede an unadopted generation",
+			zap.String("ref_view", build.RefViewID),
+			zap.Int64("generation", generationID), zap.Error(err))
+		return false
+	}
+	return true
 }
 
 func (m *RefViewManager) enqueueRetirement(generationID int64) {
@@ -1200,14 +1221,14 @@ func (m *RefViewManager) enqueueRetirement(generationID int64) {
 // The write itself is still best effort. A lost guard means the attempt is no
 // longer this worker's to close — the row went with its ref view, or the claim
 // was reclaimed — and either way the answer this selection gives is already
-// decided by the time it runs.
+// decided by the time it runs. The return value says whether this call closed it.
 func (m *RefViewManager) completeBuild(
 	ctx context.Context,
 	build store_sqlite.RefViewBuild,
 	state store_sqlite.ViewGenerationState,
 	generationID int64,
 	buildError string,
-) {
+) bool {
 	err := m.catalog.CompleteRefViewBuild(closingContext(ctx), store_sqlite.CompleteRefViewBuildRequest{
 		BuildID:      build.BuildID,
 		BuildToken:   build.BuildToken,
@@ -1220,6 +1241,24 @@ func (m *RefViewManager) completeBuild(
 		m.logger.Warn("ref view manager: could not close a build attempt",
 			zap.String("build", build.BuildID), zap.Error(err))
 	}
+	return err == nil
+}
+
+// endFailed closes an attempt that ended without a generation to serve, and
+// records the cause on its view: no build stands behind the view any more, so it
+// must not go on saying that it is being built. An attempt that this worker no
+// longer holds says nothing about the view, and false is returned.
+func (m *RefViewManager) endFailed(
+	ctx context.Context,
+	build store_sqlite.RefViewBuild,
+	view store_sqlite.RefView,
+	cause error,
+) bool {
+	if !m.completeBuild(ctx, build, store_sqlite.ViewGenerationFailed, 0, cause.Error()) {
+		return false
+	}
+	m.recordFailure(ctx, view, cause)
+	return true
 }
 
 // failed records why a selection could not be served and hands the cause back.
@@ -1236,6 +1275,16 @@ func (m *RefViewManager) failed(
 	view store_sqlite.RefView,
 	cause error,
 ) (RefViewResult, error) {
+	m.recordFailure(ctx, view, cause)
+	viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewFailed)
+	return RefViewResult{
+		RefViewID: view.RefViewID,
+		State:     store_sqlite.RefViewFailed,
+	}, cause
+}
+
+// recordFailure is the write failed describes.
+func (m *RefViewManager) recordFailure(ctx context.Context, view store_sqlite.RefView, cause error) {
 	recordCtx, cancel := context.WithTimeout(closingContext(ctx), m.writerBudget)
 	defer cancel()
 	err := m.catalog.FailRefView(recordCtx, store_sqlite.FailRefViewRequest{
@@ -1248,11 +1297,6 @@ func (m *RefViewManager) failed(
 		m.logger.Warn("ref view manager: could not record a failed selection",
 			zap.String("ref_view", view.RefViewID), zap.Error(err))
 	}
-	viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewFailed)
-	return RefViewResult{
-		RefViewID: view.RefViewID,
-		State:     store_sqlite.RefViewFailed,
-	}, cause
 }
 
 // closingContext is what a selection's closing writes run under: the request's
