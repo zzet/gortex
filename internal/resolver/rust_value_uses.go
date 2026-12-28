@@ -322,11 +322,12 @@ func (l *rustValueLookup) reexported(file, scope, item string, throughGlobs, pub
 		if !use.reexport && !l.private || public && use.crateOnly {
 			continue
 		}
-		if use.name == "" {
+		switch use.name {
+		case "":
 			if throughGlobs {
 				globs = append(globs, joinRustUsePath(use.source, item))
 			}
-		} else if use.name == name {
+		case name:
 			source := joinRustUsePath(use.source, rest)
 			if named != "" && named != source {
 				l.ambiguous = true

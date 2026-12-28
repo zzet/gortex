@@ -1135,6 +1135,9 @@ func (idx *rustScopeIndex) onlyOwnerMethod(caller *graph.Node, path, name string
 		return nil
 	}
 	hit := hits[0]
+	if written && idx.isMissing(caller.RepoPrefix, answer.lost, hit) {
+		return nil // the type is gone, and a namesake elsewhere is another one
+	}
 	crate := idx.crateModuleOf(hit).crate
 	if written && crate != at.crate && answer.outsideGlob || !written && !imported && idx.globMayGive(caller, crate == from.crate) {
 		return nil

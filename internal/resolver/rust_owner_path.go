@@ -475,6 +475,28 @@ func (idx *rustScopeIndex) hasModule(repo, crate, module string) bool {
 	return found
 }
 
+// isMissing reports whether a module where a path got lost certainly lacks the type
+// of a method found elsewhere: its file hides no names (rust_hidden_names), and the
+// module has no glob. A crate without its root file has no names. Of a binary, and of
+// a module that is not a file in the usual place, nothing is known.
+func (idx *rustScopeIndex) isMissing(repo string, at rustCrateModule, method *graph.Node) bool {
+	root, ok := strings.CutPrefix(at.crate, "src:")
+	if !ok || idx.store == nil || len(idx.moduleGlobs[rustModuleExportKey{repo: repo, crate: at.crate, module: at.module}]) != 0 {
+		return false
+	}
+	stem := strings.ReplaceAll(at.module, "::", "/")
+	names := []string{stem + ".rs", stem + "/mod.rs"}
+	if at.module == "" {
+		names = []string{"lib.rs"}
+	}
+	for _, name := range names {
+		if file := idx.store.GetNode(path.Join(root, "src", name)); file != nil {
+			return file.FilePath != method.FilePath && file.Meta["rust_hidden_names"] != true
+		}
+	}
+	return at.module == "" && idx.store.GetNode(path.Join(root, "src", "main.rs")) == nil
+}
+
 // modulesNamed returns where the repository declares modules of a name.
 func (idx *rustScopeIndex) modulesNamed(repo, name string) []rustCrateModule {
 	key := rustNameKey{repo: repo, name: name}

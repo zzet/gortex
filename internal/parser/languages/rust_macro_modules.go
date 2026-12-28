@@ -29,6 +29,9 @@ type rustMacroModule struct {
 // belongs to that (opaque) body, not to this file's surface.
 func emitRustMacroModules(root *sitter.Node, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
 	walkRustNodes(root, func(n *sitter.Node) bool {
+		if n.Type() == "attribute_item" && strings.Contains(n.Content(src), "proc_macro") {
+			noteRustHiddenNames(result)
+		}
 		if n.Type() != "macro_invocation" {
 			return true
 		}
@@ -38,6 +41,9 @@ func emitRustMacroModules(root *sitter.Node, filePath, fileID string, src []byte
 		}
 		if mn := n.ChildByFieldName("macro"); mn != nil && rustMacroNeverDeclaresModule(mn.Content(src)) {
 			return true // stringify!/quote! carry tokens as data, not items
+		}
+		if outer := parent.Parent(); outer == nil || outer.Type() == "mod_item" {
+			noteRustHiddenNames(result)
 		}
 		var mods []rustMacroModule
 		for i := 0; i < int(n.ChildCount()); i++ {
@@ -80,6 +86,22 @@ func emitRustMacroModules(root *sitter.Node, filePath, fileID string, src []byte
 		}
 		return true
 	})
+}
+
+// noteRustHiddenNames records on the file node that a type which the file does not
+// show may still be meant by a path into it: a macro stands where items do and can
+// declare or re-export any name, or the file declares procedural macros, and those
+// have the names of traits elsewhere. In any other file the name is missing.
+func noteRustHiddenNames(result *parser.ExtractionResult) {
+	for _, n := range result.Nodes {
+		if n.Kind == graph.KindFile {
+			if n.Meta == nil {
+				n.Meta = map[string]any{}
+			}
+			n.Meta["rust_hidden_names"] = true
+			return
+		}
+	}
 }
 
 // rustMacroNeverDeclaresModule reports macros whose token trees are data
