@@ -45,6 +45,7 @@ func (p RefViewBuildProgress) String() string {
 
 // refViewRun is a build this manager started and has not finished.
 type refViewRun struct {
+	key     store_sqlite.RefViewBuildKey
 	attempt *buildAttempt
 	family  string
 	claimed time.Time
@@ -64,6 +65,28 @@ func (m *RefViewManager) noteRun(token string, run refViewRun) func() {
 		defer m.runsMu.Unlock()
 		delete(m.runs, token)
 	}
+}
+
+// buildKey is the slot that a build's claim takes.
+func buildKey(build store_sqlite.RefViewBuild) store_sqlite.RefViewBuildKey {
+	return store_sqlite.RefViewBuildKey{
+		RefViewID: build.RefViewID, DesiredTree: build.DesiredTree,
+		BaseGenerationID: build.BaseGenerationID, BuildFingerprint: build.BuildFingerprint,
+	}
+}
+
+// abandonedBefore is the last sign of life below which the claim on key counts as
+// abandoned. A build of this manager is never abandoned, however long it waits
+// without a stamp, and for its key the answer is 0, which turns the check off.
+func (m *RefViewManager) abandonedBefore(key store_sqlite.RefViewBuildKey) int64 {
+	m.runsMu.Lock()
+	defer m.runsMu.Unlock()
+	for _, run := range m.runs {
+		if run.key == key {
+			return 0
+		}
+	}
+	return time.Now().Unix() - int64(m.buildLiveness/time.Second)
 }
 
 // progress says where the build behind a token stands, nil when it has just ended

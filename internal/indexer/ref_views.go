@@ -91,6 +91,10 @@ const (
 	// last_progress and nothing else, and a real build over a large tree
 	// outlasts the window comfortably. Well under the window, so a stamp
 	// delayed behind the store's writer still lands inside it.
+	//
+	// A build that waits for the lane writes no stamps. The copy of a committed
+	// base gives way to every queued write, so they would keep interrupting the
+	// copy that the build waits for. abandonedBefore keeps its claim instead.
 	refViewBuildHeartbeat = 30 * time.Second
 
 	// refViewBuildGrace is how long a selection that claimed a build waits for
@@ -702,12 +706,13 @@ func (m *RefViewManager) coalesced(
 	if view.DesiredTree != resolved.TreeOID || view.DesiredBuildFingerprint != fingerprint {
 		return RefViewResult{}, false, nil
 	}
-	build, inFlight, err := m.catalog.InFlightRefViewBuild(ctx, store_sqlite.RefViewBuildKey{
+	key := store_sqlite.RefViewBuildKey{
 		RefViewID:        view.RefViewID,
 		DesiredTree:      resolved.TreeOID,
 		BaseGenerationID: base.generationID,
 		BuildFingerprint: fingerprint,
-	}, time.Now().Unix()-int64(m.buildLiveness/time.Second))
+	}
+	build, inFlight, err := m.catalog.InFlightRefViewBuild(ctx, key, m.abandonedBefore(key))
 	if err != nil || !inFlight {
 		return RefViewResult{}, false, err
 	}
@@ -830,8 +835,7 @@ func (m *RefViewManager) startBuild(
 	var claimed store_sqlite.RefViewBuild
 	err := m.withWriter(ctx, func(writeCtx context.Context) error {
 		var claimErr error
-		claimed, claimErr = m.catalog.ClaimRefViewBuild(
-			writeCtx, attempt, now-int64(m.buildLiveness/time.Second))
+		claimed, claimErr = m.catalog.ClaimRefViewBuild(writeCtx, attempt, m.abandonedBefore(buildKey(attempt)))
 		return claimErr
 	})
 	if err != nil {
@@ -890,11 +894,11 @@ func (m *RefViewManager) runDetached(
 	family := m.laneFamily(buildCtx, req.FamilyID, base)
 	buildCtx = m.gate.withAttempt(buildCtx, "ref_view", view.RefViewID, nil)
 	claimed := time.Now()
-	forget := m.noteRun(build.BuildToken, refViewRun{attempt: attemptFrom(buildCtx), family: family, claimed: claimed})
+	forget := m.noteRun(build.BuildToken, refViewRun{
+		key: buildKey(build), attempt: attemptFrom(buildCtx), family: family, claimed: claimed,
+	})
 	go func() {
 		defer releaseBuild()
-		stop := m.heartbeat(buildCtx, build)
-		defer stop()
 		defer forget()
 		release, err := m.gate.AcquireForFamily(buildCtx, ViewBuildInteractive, family)
 		if err != nil {
@@ -922,6 +926,7 @@ func (m *RefViewManager) runDetached(
 			Kind: "ref_view", Root: req.RepoDir, Reason: view.RefViewID,
 			Priority: viewBuildPriorityLabel(ViewBuildInteractive),
 		})()
+		defer m.heartbeat(buildCtx, build)()
 		m.logBuildStarted(build, claimed)
 		started := time.Now()
 		result, err := m.runBuild(buildCtx, req, view, build, base, resolved, identity)
@@ -1011,15 +1016,16 @@ func (m *RefViewManager) heartbeat(ctx context.Context, build store_sqlite.RefVi
 		ticker := time.NewTicker(m.buildHeartbeat)
 		defer ticker.Stop()
 		for {
+			// The first stamp comes at once: the claim may be as old as the wait.
+			err := m.catalog.TouchRefViewBuild(ctx, build.BuildID, build.BuildToken, time.Now().Unix())
+			if err != nil && !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
+				m.logger.Debug("ref view manager: could not stamp a build's progress",
+					zap.String("build", build.BuildID), zap.Error(err))
+			}
 			select {
 			case <-done:
 				return
 			case <-ticker.C:
-				err := m.catalog.TouchRefViewBuild(ctx, build.BuildID, build.BuildToken, time.Now().Unix())
-				if err != nil && !errors.Is(err, store_sqlite.ErrCatalogStaleGuard) {
-					m.logger.Debug("ref view manager: could not stamp a build's progress",
-						zap.String("build", build.BuildID), zap.Error(err))
-				}
 			}
 		}
 	}()

@@ -283,3 +283,47 @@ func TestRefViewAnswersSayHowFarTheBuildIs(t *testing.T) {
 	require.Equal(t, "ready", ended["outcome"])
 	require.Contains(t, ended, "duration")
 }
+
+// The copy of a committed base gives way to every queued write, and the build waits
+// for that copy: a build that writes while it waits keeps itself from starting.
+func TestRefViewBuildThatWaitsWritesNothingAndKeepsItsClaim(t *testing.T) {
+	f := newRefViewFixture(t)
+	first, _ := f.commitTree(builderTreeB(), "B")
+	second, _ := f.commitTree(map[string]string{"other.go": "package a\n\nfunc Other() {}\n"}, "C")
+	f.setRef("refs/heads/feature", first)
+	ctx := context.Background()
+
+	gate := NewViewBuildGate()
+	manager := f.managerTuned(t, nil, func(cfg *RefViewManagerConfig) {
+		cfg.Gate, cfg.buildHeartbeat, cfg.buildLiveness = gate, 20*time.Millisecond, time.Second
+	})
+	defer func() { _ = manager.Close() }()
+	waiting, err := manager.EnsureRefView(ctx, f.request("refs/heads/feature"))
+	require.NoError(t, err)
+	require.Equal(t, store_sqlite.RefViewBuilding, waiting.State)
+	require.Eventually(t, func() bool { return gate.Stats().InteractiveQueued == 1 }, 10*time.Second, 10*time.Millisecond)
+
+	written := f.store.WALWriteMark()
+	time.Sleep(2100 * time.Millisecond) // Longer than a claim without a sign of life lasts.
+	require.Equal(t, written, f.store.WALWriteMark(), "a waiting build wrote to the store")
+
+	again, err := manager.EnsureRefView(ctx, f.request("refs/heads/feature"))
+	require.NoError(t, err)
+	require.Equal(t, waiting.BuildToken, again.BuildToken, "a second build took the claim of a waiting one")
+
+	// The ref moves away and back, so the selection has to claim again.
+	f.setRef("refs/heads/feature", second)
+	moved, err := manager.EnsureRefView(ctx, f.request("refs/heads/feature"))
+	require.NoError(t, err)
+	require.NotEqual(t, waiting.BuildToken, moved.BuildToken)
+	f.setRef("refs/heads/feature", first)
+	back, err := manager.EnsureRefView(ctx, f.request("refs/heads/feature"))
+	require.NoError(t, err)
+	require.Equal(t, waiting.BuildToken, back.BuildToken, "a second build took the claim of a waiting one")
+
+	gate.Open()
+	require.Eventually(t, func() bool {
+		view, err := manager.EnsureRefView(ctx, f.request("refs/heads/feature"))
+		return err == nil && view.State == store_sqlite.RefViewReady
+	}, 30*time.Second, 20*time.Millisecond)
+}
