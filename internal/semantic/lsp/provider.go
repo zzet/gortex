@@ -3156,20 +3156,42 @@ func (p *Provider) languageIDFor(absPath string) string {
 // changeDocument sends textDocument/didChange with a full-text replace
 // and bumps the document's version monotonically.
 func (p *Provider) changeDocument(absPath, newText string) error {
-	p.docMu.Lock()
-	v := p.docVersions[absPath] + 1
-	p.docVersions[absPath] = v
-	if p.sourceCache == nil {
-		p.sourceCache = map[string][]byte{}
+	client, err := p.requestClient()
+	if err != nil {
+		return err
 	}
-	p.sourceCache[absPath] = []byte(newText)
-	p.docMu.Unlock()
-	return p.notifyCurrentClient("textDocument/didChange", DidChangeTextDocumentParams{
-		TextDocument: VersionedTextDocumentIdentifier{
-			URI:     pathToURI(absPath),
-			Version: v,
-		},
-		ContentChanges: []TextDocumentContentChangeEvent{{Text: newText}},
+	// Allocate versions in wire order, then expose the version and text only
+	// after writing the notification. A request that sampled the old version
+	// and sends after this change will see the new version at its final check.
+	// Do not hold docMu during I/O: the message pump needs it for diagnostics.
+	return client.notifyPrepared("textDocument/didChange", func() (any, func()) {
+		p.docMu.RLock()
+		previous := p.docVersions[absPath]
+		p.docMu.RUnlock()
+		v := previous + 1
+		params := DidChangeTextDocumentParams{
+			TextDocument: VersionedTextDocumentIdentifier{
+				URI:     pathToURI(absPath),
+				Version: v,
+			},
+			ContentChanges: []TextDocumentContentChangeEvent{{Text: newText}},
+		}
+		return params, func() {
+			p.lifetimeMu.Lock()
+			defer p.lifetimeMu.Unlock()
+			p.docMu.Lock()
+			defer p.docMu.Unlock()
+			// A concurrent close or reconnect cleared this document while
+			// the old transport was writing. Do not revive its bookkeeping.
+			if p.closed || p.client != client || p.docVersions[absPath] != previous {
+				return
+			}
+			p.docVersions[absPath] = v
+			if p.sourceCache == nil {
+				p.sourceCache = map[string][]byte{}
+			}
+			p.sourceCache[absPath] = []byte(newText)
+		}
 	})
 }
 
