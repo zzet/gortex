@@ -171,25 +171,12 @@ func (e *OCamlExtractor) extractTypeDef(
 			continue
 		}
 
-		name := ""
-		for j, _nc := 0, int(child.NamedChildCount()); j < _nc; j++ {
-			part := child.NamedChild(j)
-			if part != nil && (part.Type() == "type_constructor" || part.Type() == "type_variable") {
-				name = part.Content(src)
-				break
-			}
-		}
-
-		if name == "" {
-			// Try first named child as name.
-			if child.NamedChildCount() > 0 {
-				name = child.NamedChild(0).Content(src)
-			}
-		}
-
-		if name == "" {
+		// The type's parameters come before its name, as in `'a tree`.
+		nameNode := child.ChildByFieldName("name")
+		if nameNode == nil {
 			continue
 		}
+		name := nameNode.Content(src)
 
 		qualName := name
 		if modulePrefix != "" {
