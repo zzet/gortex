@@ -1375,6 +1375,9 @@ Every view-aware response says which view answered, in the same `freshness` bloc
 | `view_fingerprint` | identity of the content that answered — the authority half of every `gortex-view://` URI in the same response |
 | `requested_ref` / `resolved_ref` / `resolved_commit` / `resolved_tree` | the ref or object id the selector named, and what it resolved to when the request was served (`resolved_ref` is empty for a `commit` selector) |
 | `build_token` | an in-progress build the caller can poll |
+| `build_phase` | what the build of a ref view does: `warmup` (it waits until the daemon has warmed up), `queued` (it waits for the builds before it) or `running` |
+| `build_place` | its place in line while `queued`, counting the build that runs now; `1` is next. A checkout with newer demand can still go first |
+| `build_since` | when it got its turn, or, while it waits, when it began to wait (RFC 3339, UTC) |
 | `retry_after` | poll hint, in whole seconds |
 | `degraded_capabilities` | capabilities this view does not serve completely that the request did not require — each with the state it was found in |
 | `base_scoped` | capabilities a base-scoped engine answered while a routed view served the request |
@@ -1449,6 +1452,8 @@ Every refusal on the view path carries a stable code as the first token of the m
 | `source_object_missing` | the source bytes a result points at are gone from the object store |
 
 A ref view that is rebuilding while already serving an older generation answers with that generation rather than refusing, marked `exact: false` with the `view_building` reason and the build token to poll — so the answer is never mistaken for the requested tree.
+
+If there is no older generation, the refusal says the same in its message, for example `ref view refview-… is building as build <id> (number 3 in the build queue, waiting since 2026-01-01T00:00:00Z); retry after 2s`. The id is the `build_token` in the daemon log: `ref view manager: build waits for the daemon to warm up`, `build started` and `build ended`, each with the ref and the commit, the last one also with `outcome`, `duration` and the error, if any. A build does not survive its process. The next start logs the ones it found unfinished, and the next request for the view starts a new build with a new id.
 
 ### Tools
 

@@ -614,6 +614,7 @@ func NewCheckoutLifecycle(cfg CheckoutLifecycleConfig) (*CheckoutLifecycle, erro
 	if l.store != nil {
 		l.store.OnGenerationRetired(l.logRetiredGeneration)
 	}
+	l.endInterruptedRefViewBuilds()
 
 	rcfg := cfg.Reconcile
 	if rcfg.AvailabilityGrace <= 0 || rcfg.RemovalGrace <= 0 {

@@ -573,7 +573,10 @@ janitor.
 **Builds wait for warmup.** A warm restart brings everything back at once: the
 warmup tail re-resolves the graph while every automatic checkout the catalog
 remembers wants its two layers built, all through one store writer. Build work
-is therefore held until warmup completes. Nothing else is: registration,
+is therefore held until warmup completes, or until the committed base of the
+build's own repository family is published: worktrees and ref views of a ready
+family do not wait for other repositories. A ref view whose graph has no
+published base waits for the end of warmup. Nothing else is held: registration,
 catalog seeding, route reads and serving a generation that is already published
 never consult the gate. A repository answers graph calls once warmup registers
 it; until then its sessions get `repo_loading` (see
@@ -582,7 +585,8 @@ because its primary was not registered yet is started when that primary
 registers, not at the janitor's next pass. Held work is not dropped either — a coordinator cycle
 reschedules onto the gate's own wake, and a ref view's build keeps its claim, so
 the selection that made it still gets a token to poll and later selections
-coalesce onto the same one.
+coalesce onto the same one. The answer says
+[what the build waits for](mcp.md#freshness-rider).
 
 ### Contract analysis in linked worktrees
 
