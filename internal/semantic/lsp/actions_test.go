@@ -525,16 +525,18 @@ func TestFixAllInFile_DocumentVersions(t *testing.T) {
 			{[2]int{1, 1}, "XaBc"},
 			{[2]int{0, 1}, "XaBc"},
 		} {
-			got, res := fixAllAgainst(t, "abc", func(text, uri string) []CodeActionOrCommand {
+			got, res, err := fixAllWhileSaving(t, "abc", func(text, uri string) []CodeActionOrCommand {
 				if text != "abc" {
 					return nil
 				}
 				return []CodeActionOrCommand{action("A", entry(uri, tc.versions[0], 0, 0, "X"), entry(uri, tc.versions[1], 1, 2, "B"))}
-			})
+			}, nil)
 			require.Equal(t, tc.want, got, "versions %v", tc.versions)
 			if tc.want == "abc" {
+				require.ErrorIs(t, err, errOtherVersion)
 				require.Zero(t, res.AppliedActions)
-				require.Equal(t, 1, res.Iterations)
+			} else {
+				require.NoError(t, err)
 			}
 		}
 	})
@@ -736,5 +738,103 @@ func TestFixAllInFile_ErrorKeepsTouchedFiles(t *testing.T) {
 		got, readErr := os.ReadFile(other)
 		require.NoError(t, readErr)
 		require.Equal(t, "saved\n", string(got))
+	})
+}
+
+// TestFixAllInFile_SimulatedTextWhileAsking checks that edits the server
+// computed for a simulated text (preview_edit, simulate_chain) are not written
+// to the file, which still holds the text from before.
+func TestFixAllInFile_SimulatedTextWhileAsking(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		edited     string
+		takenBack  bool
+		everyRound bool
+	}{
+		{name: "requested file", edited: "main.go"},
+		{name: "requested file, taken back", edited: "main.go", takenBack: true},
+		{name: "another open file, taken back", edited: "other.go", takenBack: true},
+		{name: "in every round", edited: "main.go", takenBack: true, everyRound: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const text, simulated = "drop\nkeep\n", "// simulated\ndrop\nkeep\n"
+			dir := t.TempDir()
+			edited := filepath.Join(dir, tc.edited)
+			for _, name := range []string{"main.go", "other.go"} {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644))
+			}
+			server := newFakeLSPServer()
+			server.readsOn = true
+			p, cleanup := providerWithFakeServer(t, server, []string{"go"})
+			defer cleanup()
+			push := func(content string) { assert.NoError(t, p.changeDocument(edited, content)) }
+			asked := 0
+			server.handle("textDocument/codeAction", func(json.RawMessage) (any, *jsonRPCError) {
+				answerFor, _ := p.sentText(edited)
+				newText := "keep"
+				if asked++; asked == 1 || tc.everyRound {
+					push(simulated)
+					answerFor, newText = []byte(simulated), "harm"
+					if tc.takenBack {
+						push(text)
+					}
+				}
+				for i, line := range strings.Split(string(answerFor), "\n") {
+					if line == "drop" {
+						return []CodeActionOrCommand{quickFix(pathToURI(edited), "A", i, 0, 4, newText)}, nil
+					}
+				}
+				return nil, nil
+			})
+			require.NoError(t, p.EnsureFileOpen(dir, tc.edited))
+			res, err := p.FixAllInFile(FixAllOptions{AbsPath: filepath.Join(dir, "main.go"), DiagnosticTimeout: time.Millisecond})
+			got, readErr := os.ReadFile(edited)
+			require.NoError(t, readErr)
+			require.NotContains(t, string(got), "harm", "an edit made for the simulated text was written to the file")
+			if tc.everyRound {
+				require.ErrorIs(t, err, errOtherVersion)
+				require.Equal(t, text, string(got))
+				require.Empty(t, res.FilesTouched)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "keep\nkeep\n", string(got))
+			require.Equal(t, 1, res.AppliedActions)
+		})
+	}
+}
+
+// TestFixAllInFile_NamesOtherVersion checks that edits naming another version
+// than the server was sent are left out, and that a run which could write none
+// of its edits for that reason does not pass for a clean file.
+func TestFixAllInFile_NamesOtherVersion(t *testing.T) {
+	fix := func(uri string, version int) CodeActionOrCommand {
+		return CodeActionOrCommand{Title: "A", Kind: CodeActionKindQuickFix, Edit: &WorkspaceEdit{DocumentChanges: []TextDocumentEdit{{
+			TextDocument: VersionedTextDocumentIdentifier{URI: uri, Version: version},
+			Edits:        []TextEdit{{Range: Range{End: Position{Character: 3}}, NewText: "new"}},
+		}}}}
+	}
+	t.Run("once", func(t *testing.T) {
+		asked := 0
+		got, res := fixAllAgainst(t, "old\n", func(text, uri string) []CodeActionOrCommand {
+			if text != "old\n" {
+				return nil
+			}
+			if asked++; asked == 1 {
+				return []CodeActionOrCommand{fix(uri, 7)}
+			}
+			return []CodeActionOrCommand{fix(uri, 1)}
+		})
+		require.Equal(t, "new\n", got)
+		require.Equal(t, 1, res.AppliedActions)
+		require.Equal(t, 3, res.Iterations)
+	})
+	t.Run("always", func(t *testing.T) {
+		got, res, err := fixAllWhileSaving(t, "old\n", func(_, uri string) []CodeActionOrCommand {
+			return []CodeActionOrCommand{fix(uri, 7)}
+		}, nil)
+		require.ErrorIs(t, err, errOtherVersion)
+		require.Equal(t, "old\n", got)
+		require.Zero(t, res.AppliedActions)
 	})
 }

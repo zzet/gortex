@@ -605,6 +605,7 @@ type Indexer struct {
 	fileMtimePersistenceDirty atomic.Bool
 	lastIndexTime             time.Time
 	totalDetected             int
+	walkedGoModules           atomic.Pointer[goNestedModules] // of the last full walk
 	mtimeMu                   sync.RWMutex
 
 	// contractCache memoizes the contract-extractor output per file.
@@ -3540,6 +3541,13 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	}
 	idx.warnIfWalkAdmittedNothing(absRoot, len(files))
 	reporter.Report("walking files", len(files), len(files))
+	walked := newGoNestedModules()
+	for _, file := range files {
+		if strings.HasSuffix(file.path, ".go") {
+			walked.add(absRoot, idx.relKey(file.path))
+		}
+	}
+	idx.walkedGoModules.Store(walked)
 	// Capture raw content identities while the parser already owns each source
 	// buffer. A nil collector keeps the disabled path allocation-free.
 	merkleBaseline := newMerkleBaselineCollector(idx.merkleEnabled(), len(files))
@@ -10901,7 +10909,8 @@ func (idx *Indexer) lookupVarTypeForContract(
 
 func parseFirstNonErrorReturnType(sig string) string {
 	sig = strings.TrimSpace(sig)
-	if !strings.HasPrefix(sig, "func") {
+	// JavaScript and TypeScript headers start with `function`.
+	if !strings.HasPrefix(sig, "func") || strings.HasPrefix(sig, "function") {
 		return ""
 	}
 	sig = strings.TrimSpace(strings.TrimPrefix(sig, "func"))

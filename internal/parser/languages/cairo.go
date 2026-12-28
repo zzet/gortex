@@ -14,13 +14,16 @@ import (
 // not change how we capture it; the regex for `fn` tolerates
 // leading whitespace only, so attributes on a prior line are simply
 // ignored.
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
-	cairoFnRe     = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?fn\s+([A-Za-z_]\w*)`)
-	cairoStructRe = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?struct\s+([A-Za-z_]\w*)`)
-	cairoEnumRe   = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?enum\s+([A-Za-z_]\w*)`)
-	cairoTraitRe  = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?trait\s+([A-Za-z_]\w*)`)
-	cairoModRe    = regexp.MustCompile(`(?m)^\s*(?:pub\s+)?mod\s+([A-Za-z_]\w*)`)
-	cairoUseRe    = regexp.MustCompile(`(?m)^\s*use\s+([\w:]+)`)
+	cairoFnRe     = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?fn\s+([A-Za-z_]\w*)`)
+	cairoStructRe = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?struct\s+([A-Za-z_]\w*)`)
+	cairoEnumRe   = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?enum\s+([A-Za-z_]\w*)`)
+	cairoTraitRe  = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?trait\s+([A-Za-z_]\w*)`)
+	cairoModRe    = regexp.MustCompile(`(?m)^[ \t]*(?:pub\s+)?mod\s+([A-Za-z_]\w*)`)
+	cairoUseRe    = regexp.MustCompile(`(?m)^[ \t]*use\s+([\w:]+)`)
 )
 
 // CairoExtractor extracts StarkNet Cairo source using regex.

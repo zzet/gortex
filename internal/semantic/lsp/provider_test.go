@@ -27,9 +27,12 @@ import (
 
 type fakeLSPServer struct {
 	handlers map[string]func(params json.RawMessage) (any, *jsonRPCError)
+	readsOn  bool // keep reading while a handler runs
 
 	mu       sync.Mutex
 	notifLog []string
+
+	writeMu sync.Mutex // one framed response at a time
 }
 
 func newFakeLSPServer() *fakeLSPServer {
@@ -84,30 +87,41 @@ func (f *fakeLSPServer) run(in *bufio.Reader, out io.Writer) {
 			continue
 		}
 
-		resp := jsonRPCResponse{JSONRPC: "2.0", ID: req.ID}
-		if h, ok := f.handlers[req.Method]; ok {
-			result, errResp := h(req.Params)
-			if errResp != nil {
-				resp.Error = errResp
-			} else if result != nil {
-				raw, err := json.Marshal(result)
-				if err != nil {
-					resp.Error = &jsonRPCError{Code: -32603, Message: "marshal: " + err.Error()}
-				} else {
-					resp.Result = raw
-				}
-			}
+		if f.readsOn {
+			go f.answer(req.ID, req.Method, req.Params, out)
 		} else {
-			resp.Result = json.RawMessage("null")
+			f.answer(req.ID, req.Method, req.Params, out)
 		}
-
-		data, err := json.Marshal(resp)
-		if err != nil {
-			continue
-		}
-		fmt.Fprintf(out, "Content-Length: %d\r\n\r\n", len(data))
-		_, _ = out.Write(data)
 	}
+}
+
+// answer runs the handler for one request and writes its framed response.
+func (f *fakeLSPServer) answer(id int64, method string, params json.RawMessage, out io.Writer) {
+	resp := jsonRPCResponse{JSONRPC: "2.0", ID: id}
+	if h, ok := f.handlers[method]; ok {
+		result, errResp := h(params)
+		if errResp != nil {
+			resp.Error = errResp
+		} else if result != nil {
+			raw, err := json.Marshal(result)
+			if err != nil {
+				resp.Error = &jsonRPCError{Code: -32603, Message: "marshal: " + err.Error()}
+			} else {
+				resp.Result = raw
+			}
+		}
+	} else {
+		resp.Result = json.RawMessage("null")
+	}
+
+	data, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	fmt.Fprintf(out, "Content-Length: %d\r\n\r\n", len(data))
+	_, _ = out.Write(data)
 }
 
 // providerWithFakeServer returns a Provider whose internal client is wired to a

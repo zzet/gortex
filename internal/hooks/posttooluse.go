@@ -37,7 +37,8 @@ type postHookInput struct {
 
 // runPostToolUse parses the PostToolUse payload and appends graph
 // enrichment as additionalContext when the tool was a Grep / Glob / Read
-// that touched the indexed graph. Other tools fall through to a no-op —
+// that touched the indexed graph, or an edit that left calls behind. Other
+// tools fall through to a no-op —
 // PostToolUse must never block the run.
 //
 // The handler is shape-aware:
@@ -49,6 +50,8 @@ type postHookInput struct {
 //     a follow-up tool call.
 //   - Read: look up the file's symbol count and importer count so the
 //     agent knows where the file lives before deciding to act.
+//   - Edit / Write: when the edit changed how many arguments a Go function
+//     takes, name the calls that no longer match (see postEdit).
 //
 // Every graph lookup goes over the daemon's AF_UNIX MCP socket (see
 // fileSummaryViaDaemon), the same channel the PreToolUse file-indexed
@@ -67,6 +70,11 @@ func runPostToolUseWithOrigin(data []byte, fromBash bool) {
 	}
 	input.fromBash = fromBash
 	if input.HookEventName != "PostToolUse" {
+		return
+	}
+	// The matcher sends every native edit here. One that postEdit cannot
+	// speak to costs no daemon probe and no telemetry record.
+	if nativeEditOutsideGo(input) {
 		return
 	}
 	if isCommitBatch(input.ToolName, input.ToolInput) {
@@ -134,6 +142,8 @@ func postToolContext(input postHookInput) string {
 		return postGlob(input)
 	case "Read":
 		return postRead(input)
+	case "Edit", "Write", "MultiEdit":
+		return postEdit(input)
 	}
 	return ""
 }
