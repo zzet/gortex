@@ -3121,6 +3121,10 @@ func (l *CheckoutLifecycle) buildCoordinator(
 	if parked != nil {
 		viewmetrics.Count(viewmetrics.CheckoutUnparkedTotal)
 	}
+	if !l.idle.used(checkout.CheckoutID).IsZero() {
+		// The question that started it came before it.
+		coordinator.used.Store(true)
+	}
 	if owners := ownerRead.Owners(); len(owners) == 1 {
 		if family, found, err := l.catalog.GetRepositoryFamily(ctx, checkout.FamilyID); err == nil && found {
 			root, _ := checkoutRootFileInfo(checkout.RootPath)

@@ -515,7 +515,9 @@ type Indexer struct {
 	// handle is disqualified, because nothing would then bound what the drain
 	// writes.
 	passCorpusFilter func(*graph.Graph) error
-	passCloneFilter  *declaredCloneFilter
+	// offLane is set while a sparse build runs its pass outside the build lane.
+	offLane         *offLanePass
+	passCloneFilter *declaredCloneFilter
 
 	// The mutation lane owns retry state. Both local and master resolvers can
 	// read the immutable snapshot without looking it up again by checkout root.
@@ -3736,9 +3738,20 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		memoryBudget = processIndexMemoryAdmission
 	}
 	memoryAdmissionStarted := time.Now()
-	memoryLease, err := memoryBudget.acquire(ctx, memoryWeight)
-	if err != nil {
-		return nil, err
+	// Outside the build lane only a pass goes on that is held in memory and gets
+	// that memory at once. Any other one waits for it, and writes, in the lane.
+	var memoryLease *indexMemoryAdmissionLease
+	reserved := false
+	if idx.offLane != nil && shadowTaken {
+		memoryLease, reserved = memoryBudget.reserveOffLane(memoryWeight, idx.offLane.stop)
+	}
+	if !reserved {
+		if err := idx.offLane.enter(ctx); err != nil {
+			return nil, err
+		}
+		if memoryLease, err = memoryBudget.acquire(ctx, memoryWeight); err != nil {
+			return nil, err
+		}
 	}
 	// Logged after both admissions so a request cancelled while it waits
 	// is not reported as a started index.

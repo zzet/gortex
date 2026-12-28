@@ -809,6 +809,9 @@ type CheckoutCoordinator struct {
 	// checkout needs, as far as the last cycle that looked could tell; false
 	// until the first one did.
 	commitLayerCurrent atomic.Bool
+	// used is whether somebody has asked about this checkout, or edited it
+	// through Gortex, since the daemon started.
+	used atomic.Bool
 	// commitLayerDone withdraws the note of a commit layer this checkout has
 	// to build, nil without one (noteCommitLayer).
 	commitLayerMu   sync.Mutex
@@ -869,6 +872,9 @@ type CheckoutCoordinator struct {
 	// build. The next one is not stopped (resolveCommitLayerWithBudget).
 	// Guarded by cycleMu.
 	commitStopped bool
+	// commitPassInLane keeps the next commit build in the lane: the last one had
+	// to make room for a build that waited for memory. Guarded by cycleMu.
+	commitPassInLane bool
 
 	// laneYields counts consecutive yields for diagnostics. Ordinary polls
 	// arm with zero regardless of this count. Guarded by mu.
@@ -1799,18 +1805,28 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 	defer c.cycleMu.Unlock()
 	// A hint changes only read-only preparation admission; live reentry still
 	// confirms route, source and immutable ancestry before any payload mutation.
-	earlyImport := priority == ViewBuildBackground && c.importPreparationHint(ctx)
+	var earlyImport, save bool
+	if priority == ViewBuildBackground {
+		earlyImport, save = c.workingTreeHint(ctx)
+	}
 	laneQueued := time.Now()
 	laneBefore := c.gate.Stats()
 	kind := "poll"
-	if through != 0 {
+	var demand chan struct{}
+	switch {
+	case through != 0:
 		kind = "refresh_ticket"
-	} else if selection {
+	case save:
+		// Only its place in the queue is that of an edit. The rest of the
+		// cycle stays as it is without a ticket.
+		kind, demand = "save", make(chan struct{}, 1)
+		demand <- struct{}{}
+	case selection:
 		kind = "selection"
 	}
 	ctx = c.gate.withAttempt(ctx, kind, c.checkoutID, c.selectionRequests())
 	laneCtx, finishQueue := c.mutationYieldableQueue(ctx, priority)
-	release, err := c.gate.AcquireAdmittedForFamily(laneCtx, priority, nil, c.ticketDemand.Load, c.familyID)
+	release, err := c.gate.AcquireAdmittedForFamily(laneCtx, priority, demand, c.ticketDemand.Load, c.familyID)
 	if finishQueue() && ctx.Err() == nil {
 		if release != nil {
 			release()
@@ -1874,17 +1890,19 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 	}
 	if priority == ViewBuildBackground {
 		// Always armed: a background cycle gives the lane up to every
-		// interactive build, however often it has yielded. Its work is
-		// bounded so it still completes between edits (a large working tree
-		// is built in batches that survive a yield), whereas a cycle that
-		// stopped yielding held other checkouts' edits for its whole build
-		// (live: 95 s and 313 s behind a 389-file working tree).
+		// interactive build. The build of a working tree does so however
+		// often it has yielded: it is bounded and still completes between
+		// edits (a large working tree is built in batches that survive a
+		// yield), whereas a cycle that stopped yielding held other checkouts'
+		// edits for its whole build (live: 95 s and 313 s behind a 389-file
+		// working tree). A commit layer is one long build, so past
+		// maxViewBuildYields it finishes one part before it gives way.
 		if earlyImport {
 			// Keep one cancellation lineage while private work is off lane.
 			// Ordinary fallback re-arms this same lineage on live reentry.
 			ctx, laneYield = privateImportLaneContext(ctx)
 		} else {
-			ctx, laneYield = armBackgroundLaneYield(ctx, c.gate, 0)
+			ctx, laneYield = armBackgroundLaneYield(ctx, c.gate, c.commitLayerYields())
 		}
 		defer laneYield.close()
 		defer c.gate.letLaneGo(attemptFrom(ctx))
@@ -2108,6 +2126,15 @@ func (c *CheckoutCoordinator) backgroundLaneYields() int {
 	return c.laneYields
 }
 
+// commitLayerYields is backgroundLaneYields for a cycle that has a commit layer
+// to build, and 0 for any other.
+func (c *CheckoutCoordinator) commitLayerYields() int {
+	if c.commitLayerCurrent.Load() {
+		return 0
+	}
+	return c.backgroundLaneYields()
+}
+
 // resetBackgroundLaneYields records a background cycle that ran to an outcome.
 func (c *CheckoutCoordinator) resetBackgroundLaneYields() {
 	c.mu.Lock()
@@ -2132,6 +2159,10 @@ func (c *CheckoutCoordinator) yieldedCycle(ctx context.Context, out CheckoutCycl
 	c.laneYields++
 	yields := c.laneYields
 	c.mu.Unlock()
+	policy := "always_preemptible"
+	if c.commitLayerYields() >= maxViewBuildYields {
+		policy = "after_one_part"
+	}
 	if out.Err != nil && !errors.Is(out.Err, context.Canceled) {
 		// Not necessarily the cancel itself (a wrapped build error, say);
 		// logged so a real failure hidden behind the yield stays visible.
@@ -2147,7 +2178,7 @@ func (c *CheckoutCoordinator) yieldedCycle(ctx context.Context, out CheckoutCycl
 		zap.String("checkout", c.checkoutID),
 		zap.String("yielded_to", laneYieldedToInteractive),
 		zap.Int("consecutive_yields", yields),
-		zap.String("yield_policy", "always_preemptible"),
+		zap.String("yield_policy", policy),
 		zap.Bool("dirty_built", out.DirtyBuilt),
 		zap.Bool("commit_built", out.CommitBuilt))
 	c.logger.Info("checkout coordinator: background build yielded to interactive demand", fields...)
@@ -3688,7 +3719,7 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 	defer func() {
 		switch {
 		case err == nil:
-			c.commitStopped = false
+			c.commitStopped, c.commitPassInLane = false, false
 		case byteMutationOwnCancellation(ctx, err):
 			c.commitStopped = true
 		}
@@ -3774,38 +3805,7 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		prevProgress = flight.progressSeq
 		resumedGenID = flight.generationID
 		flight.resumes++
-		targetCheck := c.commitTargetCheck(targetTree)
-		ancestry := flight.ancestry
-		expectedDepRev := identity.DependencyRevision
-		checkResumedReady = func(checkCtx context.Context) error {
-			if err := targetCheck(checkCtx); err != nil {
-				return err
-			}
-			rev, revErr := c.cohort.revision(checkCtx)
-			if revErr != nil {
-				if checkCtx.Err() != nil {
-					return checkCtx.Err()
-				}
-				rev = c.cohort.degradedRevision(dependencyCohortRefusalReason(revErr))
-			}
-			if rev != expectedDepRev {
-				return fmt.Errorf("%w: built for %s, now %s", errDependencyRevisionChanged, expectedDepRev, rev)
-			}
-			if !commitAncestryUnchanged(c.store, ancestry, nil) {
-				return fmt.Errorf("%w: ancestor changed before resumed commit publish", errBaseMoved)
-			}
-			moved, baseErr := c.baseMovedUnderCycle(checkCtx, base)
-			if checkCtx.Err() != nil {
-				return checkCtx.Err()
-			}
-			if baseErr != nil {
-				return baseErr
-			}
-			if moved {
-				return fmt.Errorf("%w: base moved before resumed commit publish", errBaseMoved)
-			}
-			return c.validateCheckoutOwnership(checkCtx)
-		}
+		checkResumedReady = c.commitInputsCheck(base, identity, flight.ancestry)
 	}
 	defer func() {
 		if flight != nil {
@@ -3819,6 +3819,14 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		allowAdoptGen = c.walRetryCommitGen
 		c.walRetryCommitGen, c.walRetryCommitKey = 0, ""
 	}
+	var offLane *offLanePass
+	if flight == nil && allowAdoptGen == 0 {
+		var finished func()
+		if offLane, finished, err = c.leaveLaneForCommitPass(ctx, base, identity, baseReader); err != nil {
+			return 0, false, err
+		}
+		defer finished()
+	}
 	// A refusal for want of log space throws the whole layer away, so one that a
 	// ticket waits for waits for the log as well. The layer for uncommitted
 	// changes keeps the short wait there: it is quick to build again.
@@ -3826,6 +3834,7 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		checkNeeded:            c.commitTargetCheck(targetTree),
 		checkResumedReady:      checkResumedReady,
 		resumeSlot:             &flight,
+		offLane:                offLane,
 		allowAdoptGen:          allowAdoptGen,
 		closureBudgetChanges:   budgetChanges,
 		rejectTruncatedClosure: requireComplete,
@@ -3864,6 +3873,10 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		}
 		return 0, false, err
 	}
+	// A layer that needed no pass can be ready with the lane still given back.
+	if err := offLane.enter(ctx); err != nil {
+		return 0, false, err
+	}
 	if flight == nil && resumedGenID > 0 && resumedGenID != generationID {
 		c.deferRetire(resumedGenID, "stale suspended commit flight replaced")
 	}
@@ -3875,6 +3888,41 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		c.logger.Warn("checkout coordinator: commit layer closure truncated", fields...)
 	}
 	return generationID, false, nil
+}
+
+// commitInputsCheck confirms, with the lane held, that nothing a commit layer is
+// built from has moved while its build was not in the lane.
+func (c *CheckoutCoordinator) commitInputsCheck(base primaryBase, identity GenerationIdentity, ancestry []commitAncestryStamp) func(context.Context) error {
+	targetCheck := c.commitTargetCheck(identity.TreeOID)
+	return func(ctx context.Context) error {
+		if err := targetCheck(ctx); err != nil {
+			return err
+		}
+		rev, revErr := c.cohort.revision(ctx)
+		if revErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			rev = c.cohort.degradedRevision(dependencyCohortRefusalReason(revErr))
+		}
+		if rev != identity.DependencyRevision {
+			return fmt.Errorf("%w: built for %s, now %s", errDependencyRevisionChanged, identity.DependencyRevision, rev)
+		}
+		if !commitAncestryUnchanged(c.store, ancestry, nil) {
+			return fmt.Errorf("%w: ancestor changed during the commit build", errBaseMoved)
+		}
+		moved, baseErr := c.baseMovedUnderCycle(ctx, base)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if baseErr != nil {
+			return baseErr
+		}
+		if moved {
+			return fmt.Errorf("%w: base moved during the commit build", errBaseMoved)
+		}
+		return c.validateCheckoutOwnership(ctx)
+	}
 }
 
 // Each build calls this check serially at dispatch and phase boundaries.
