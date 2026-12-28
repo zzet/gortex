@@ -66,8 +66,10 @@ var extractorVersions = map[string]int{
 	"twig":       2,  // a tag that opens with a whitespace control modifier, as in `{%- block content -%}`, keeps its block, macro and imports (was: unversioned, the implicit baseline 1)
 	"solidity":   2,  // names that only start like a sized type, such as interestRate or internalTransfer, keep their variable and calls (was: unversioned, the implicit baseline 1)
 	"clojure":    2,  // definitions and namespaces with metadata before the name, such as `(defn ^:private f [x] x)`, are indexed (was: unversioned, the implicit baseline 1)
-	"objc":       3,  // the same method in a second @implementation gets its own node and keeps its calls
-	"objcpp":     3,  // .mm files run the Objective-C extractor: a repeated method in a second @implementation gets its own node
+	"objc":       4,  // a declaration after a blank line starts at its own line (was: the same method in a second @implementation gets its own node and keeps its calls)
+	"objcpp":     4,  // a declaration after a blank line starts at its own line (was: .mm files run the Objective-C extractor: a repeated method in a second @implementation gets its own node)
+	"ballerina":  2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"raku":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"makefile":   2,  // the same recipe call eight lines apart keeps both call edges
 	"protobuf":   2,  // messages and enums declared inside a message are indexed, under the name of the message around them
 	"sql":        4,  // retain schema-qualified routine identity and overloads for SQL call sites (was: split qualified quoted table names)
@@ -183,6 +185,14 @@ var extractorSaltExtLang = map[string]string{
 	".hxx":    "cpp",
 	".metal":  "cpp",
 	".cs":     "csharp",
+
+	".bal":      "ballerina",
+	".raku":     "raku",
+	".rakumod":  "raku",
+	".rakutest": "raku",
+	".p6":       "raku",
+	".pm6":      "raku",
+
 	// Razor templates are extracted by the C# extractor over their
 	// embedded code blocks, so a C# extraction fix has to re-flag them
 	// too — otherwise the same stale extraction survives on exactly the

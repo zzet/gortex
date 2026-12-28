@@ -12,13 +12,16 @@ import (
 // dispatch (`multi`, `proto`, `only`), and `sub` / `method` for
 // callables. `unit` forms declare a file-level module. Imports use
 // `use`, `need`, or `import`.
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
-	rakuSubRe    = regexp.MustCompile(`(?m)^\s*(?:multi\s+|proto\s+|only\s+)?sub\s+(\w[\w-]*)`)
-	rakuMethodRe = regexp.MustCompile(`(?m)^\s*(?:multi\s+|proto\s+|only\s+)?method\s+(\w[\w-]*)`)
-	rakuClassRe  = regexp.MustCompile(`(?m)^\s*(?:unit\s+)?class\s+([\w:]+)`)
-	rakuRoleRe   = regexp.MustCompile(`(?m)^\s*(?:unit\s+)?role\s+([\w:]+)`)
-	rakuModuleRe = regexp.MustCompile(`(?m)^\s*(?:unit\s+)?module\s+([\w:]+)`)
-	rakuUseRe    = regexp.MustCompile(`(?m)^\s*(?:use|need|import)\s+([\w:]+)`)
+	rakuSubRe    = regexp.MustCompile(`(?m)^[ \t]*(?:multi\s+|proto\s+|only\s+)?sub\s+(\w[\w-]*)`)
+	rakuMethodRe = regexp.MustCompile(`(?m)^[ \t]*(?:multi\s+|proto\s+|only\s+)?method\s+(\w[\w-]*)`)
+	rakuClassRe  = regexp.MustCompile(`(?m)^[ \t]*(?:unit\s+)?class\s+([\w:]+)`)
+	rakuRoleRe   = regexp.MustCompile(`(?m)^[ \t]*(?:unit\s+)?role\s+([\w:]+)`)
+	rakuModuleRe = regexp.MustCompile(`(?m)^[ \t]*(?:unit\s+)?module\s+([\w:]+)`)
+	rakuUseRe    = regexp.MustCompile(`(?m)^[ \t]*(?:use|need|import)\s+([\w:]+)`)
 )
 
 // RakuExtractor extracts Raku source using regex.
