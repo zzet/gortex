@@ -2,6 +2,7 @@ package trigram
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"math/bits"
@@ -124,7 +125,7 @@ func GrepRegexpPathsBounded(
 		}
 		paths = kept
 	}
-	return grepPathsBoundedMatch(ctx, root, paths, re.MatchString, limit, maxFiles)
+	return grepPathsBoundedMatch(ctx, root, paths, re.Match, limit, maxFiles)
 }
 
 func grepPathsBounded(
@@ -138,9 +139,10 @@ func grepPathsBounded(
 	if query == "" {
 		return nil, BoundedSearchStats{CandidateFiles: len(paths), Incomplete: ctx.Err() != nil}
 	}
+	needle := []byte(query)
 	return grepPathsBoundedMatch(
 		ctx, root, paths,
-		func(text string) bool { return strings.Contains(text, query) },
+		func(text []byte) bool { return bytes.Contains(text, needle) },
 		limit, maxFiles,
 	)
 }
@@ -152,7 +154,7 @@ func grepPathsBoundedMatch(
 	ctx context.Context,
 	root string,
 	paths []string,
-	match func(string) bool,
+	match func([]byte) bool,
 	limit int,
 	maxFiles int,
 ) ([]Match, BoundedSearchStats) {
@@ -207,11 +209,10 @@ func grepPathsBoundedMatch(
 				cancelled = true
 				break
 			}
-			text := scanner.Text()
-			if !match(text) {
+			if !match(scanner.Bytes()) {
 				continue
 			}
-			matches = append(matches, Match{Path: rel, Line: line, Text: text})
+			matches = append(matches, Match{Path: rel, Line: line, Text: scanner.Text()})
 			if limit > 0 && len(matches) >= limit {
 				stats.Incomplete = true
 				_ = f.Close()
