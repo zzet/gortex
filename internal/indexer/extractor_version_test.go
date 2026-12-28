@@ -325,6 +325,11 @@ func TestStaleLangsDetection(t *testing.T) {
 			snapshotJSON(t, map[string]int{"ocaml": 1})); !reflect.DeepEqual(got, []string{"ocaml"}) {
 			t.Errorf("snapshot stored at the unversioned ocaml baseline = %v, want [ocaml]", got)
 		}
+		// Version 2 was one of two changes, and either store misses the other.
+		if got := ExtractorVersionStaleLangs(
+			snapshotJSON(t, map[string]int{"ocaml": 2})); !reflect.DeepEqual(got, []string{"ocaml"}) {
+			t.Errorf("snapshot stored at the previous ocaml version = %v, want [ocaml]", got)
+		}
 		if got := extractorVersionsSnapshot()[postExtractionPolicySnapshotKey]; got != postExtractionPolicyVersion {
 			t.Errorf("persisted policy epoch = %d, want %d", got, postExtractionPolicyVersion)
 		}
@@ -335,7 +340,7 @@ func TestStaleLangsDetection(t *testing.T) {
 				t.Errorf("global policy salt for %s = %q, want %q", path, got, policySalt)
 			}
 		}
-		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@3"; got != want {
+		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@4"; got != want {
 			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
 		}
 		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@4"; got != want {
@@ -347,23 +352,25 @@ func TestStaleLangsDetection(t *testing.T) {
 			t.Errorf("snapshot stored before named export evidence = %v, want [javascript typescript]", got)
 		}
 		for path, want := range map[string]string{
-			"model.js":     policySalt + "|javascript@14",
-			"model.ts":     policySalt + "|typescript@23",
-			"model.tsx":    policySalt + "|typescript@23",
-			"model.mts":    policySalt + "|typescript@23",
-			"model.cts":    policySalt + "|typescript@23",
-			"App.vue":      policySalt + "|vue@10",
-			"App.svelte":   policySalt + "|svelte@9",
-			"App.astro":    policySalt + "|astro@9",
-			"model.py":     policySalt + "|python@16",
-			"model.pyi":    policySalt + "|python@16",
+			"model.js":     policySalt + "|javascript@15",
+			"model.ts":     policySalt + "|typescript@24",
+			"model.tsx":    policySalt + "|typescript@24",
+			"model.mts":    policySalt + "|typescript@24",
+			"model.cts":    policySalt + "|typescript@24",
+			"App.vue":      policySalt + "|vue@11",
+			"App.svelte":   policySalt + "|svelte@10",
+			"App.astro":    policySalt + "|astro@10",
+			"model.py":     policySalt + "|python@17",
+			"model.pyi":    policySalt + "|python@17",
 			"Model.java":   policySalt + "|java@9",
 			"Client.kt":    policySalt + "|kotlin@5",
 			"app.dart":     policySalt + "|dart@3",
 			"Client.swift": policySalt + "|swift@4",
 			"Client.scala": policySalt + "|scala@5",
-			"index.htm":    policySalt + "|html@4",
+			"index.htm":    policySalt + "|html@5",
 			"_helpers.tpl": policySalt + "|helm@2",
+			"model.ml":     policySalt + "|ocaml@3",
+			"model.mli":    policySalt + "|ocaml@3",
 			"app.json5":    policySalt + "|json@3",
 		} {
 			if got := merkleSaltFor(path); got != want {
@@ -422,7 +429,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		// the leaf salt stays empty and Merkle mode misses the calls-edge
 		// fix the same way the mtime path would.
 		for _, path := range []string{"src/lib.ml", "src/lib.mli"} {
-			if got, want := merkleSaltFor(path), policySalt+"|ocaml@2"; got != want {
+			if got, want := merkleSaltFor(path), policySalt+"|ocaml@3"; got != want {
 				t.Errorf("OCaml extractor salt for %s = %q, want %q", path, got, want)
 			}
 		}
