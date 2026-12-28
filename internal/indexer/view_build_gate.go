@@ -204,6 +204,10 @@ type ViewBuildGate struct {
 	totalWait   time.Duration
 	maxWait     time.Duration
 
+	// repairsRest is when the next type-check repair may start, whichever
+	// checkout asks for it (checkout_typecheck_repair.go).
+	repairsRest time.Time
+
 	// activeSince and holder describe the active build (Stats).
 	activeSince time.Time
 	holder      *ViewBuildLaneHolder
@@ -346,7 +350,7 @@ func (g *ViewBuildGate) AcquirePromotable(ctx context.Context, priority ViewBuil
 // order is arrival. rank must not block or take a lock that is held while
 // calling into the gate.
 func (g *ViewBuildGate) AcquireRanked(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64) (func(), error) {
-	return g.acquireRanked(ctx, priority, demand, rank, nil, "", false)
+	return g.acquireRanked(ctx, priority, demand, rank, nil, "", false, false)
 }
 
 // AcquireForFamily is Acquire for a build that belongs to a repository family.
@@ -360,7 +364,7 @@ func (g *ViewBuildGate) AcquireForFamily(ctx context.Context, priority ViewBuild
 
 // AcquireRankedForFamily is AcquireRanked with a family eligibility bypass.
 func (g *ViewBuildGate) AcquireRankedForFamily(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, family string) (func(), error) {
-	return g.acquireRanked(ctx, priority, demand, rank, nil, family, false)
+	return g.acquireRanked(ctx, priority, demand, rank, nil, family, false, false)
 }
 
 // AcquireAdmittedForFamily is AcquireRankedForFamily for a caller that must
@@ -368,16 +372,28 @@ func (g *ViewBuildGate) AcquireRankedForFamily(ctx context.Context, priority Vie
 // family is not eligible now, or when its readiness is revoked while it queues
 // behind another build.
 func (g *ViewBuildGate) AcquireAdmittedForFamily(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, family string) (func(), error) {
-	return g.acquireRanked(ctx, priority, demand, rank, nil, family, true)
+	return g.acquireRanked(ctx, priority, demand, rank, nil, family, true, false)
+}
+
+// errRepairNotAllowed reports that the lane is taken, wanted or resting from
+// the last type-check repair.
+var errRepairNotAllowed = errors.New("indexer: no type-check repair may start now")
+
+// acquireRepair takes the lane for a type-check repair or fails with
+// errRepairNotAllowed. A repair never queues: two checkouts can find the lane
+// free at the same moment, and the second would follow the first without the
+// rest between them.
+func (g *ViewBuildGate) acquireRepair(ctx context.Context, family string) (func(), error) {
+	return g.acquireRanked(ctx, ViewBuildBackground, nil, nil, nil, family, true, true)
 }
 
 // acquireRetirement carries offered-debt age across bounded service turns.
 // It competes within the background queue, never as interactive demand.
 func (g *ViewBuildGate) acquireRetirement(ctx context.Context, debtAge time.Duration) (func(), error) {
-	return g.acquireRanked(ctx, ViewBuildBackground, nil, nil, &debtAge, "", false)
+	return g.acquireRanked(ctx, ViewBuildBackground, nil, nil, &debtAge, "", false, false)
 }
 
-func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, retirementAge *time.Duration, family string, admittedOnly bool) (func(), error) {
+func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPriority, demand <-chan struct{}, rank func() int64, retirementAge *time.Duration, family string, admittedOnly, repair bool) (func(), error) {
 	if g == nil {
 		return func() {}, nil
 	}
@@ -409,6 +425,10 @@ func (g *ViewBuildGate) acquireRanked(ctx context.Context, priority ViewBuildPri
 	if admittedOnly && !eligible {
 		g.mu.Unlock()
 		return nil, ErrFamilyNotAdmitted
+	}
+	if repair && !g.repairAllowedLocked(time.Now()) {
+		g.mu.Unlock()
+		return nil, errRepairNotAllowed
 	}
 	idle := !g.active && eligible && !g.waitsForKeptLocked(attempt)
 	canWait := len(g.interactive) < g.interactiveLimit
@@ -1272,3 +1292,25 @@ var admittedChannel = func() chan struct{} {
 	close(ch)
 	return ch
 }()
+
+// repairAllowed reports whether a type-check repair may start: the lane is free,
+// not kept for another build (keepLaneFor), and the rest after the last repair is
+// over.
+func (g *ViewBuildGate) repairAllowed(now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.repairAllowedLocked(now)
+}
+
+func (g *ViewBuildGate) repairAllowedLocked(now time.Time) bool {
+	return !g.active && g.keptFor == nil && len(g.interactive) == 0 && len(g.background) == 0 && !now.Before(g.repairsRest)
+}
+
+// restRepairs lets no type-check repair start before until.
+func (g *ViewBuildGate) restRepairs(until time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if until.After(g.repairsRest) {
+		g.repairsRest = until
+	}
+}

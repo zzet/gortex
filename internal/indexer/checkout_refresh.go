@@ -480,6 +480,7 @@ func (c *CheckoutCoordinator) enqueueCheckoutRefresh(request *checkoutRefreshReq
 		request.record.MarkAt(PublicationTicketEnqueued, request.admittedAt)
 	}
 	c.refreshMu.Unlock()
+	c.interruptTypecheckRepair()
 	// A ticket is demand: its cycle starts now rather than after a quiet
 	// window. It still completes only through completeCheckoutRefreshTickets'
 	// verification against a sample taken after it was admitted.

@@ -108,6 +108,10 @@ func (c *CheckoutCoordinator) withLogWait(ctx context.Context) context.Context {
 func (y *backgroundLaneYield) fire() {
 	y.mu.Lock()
 	defer y.mu.Unlock()
+	if y.next != nil {
+		y.next.fire()
+		return
+	}
 	if y.committed || y.yielded || y.paused {
 		return
 	}
