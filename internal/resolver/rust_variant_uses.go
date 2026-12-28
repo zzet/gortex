@@ -101,6 +101,10 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates,
 	if resolved > 0 {
 		g.ReindexEdges(withRustShapeSiteUpdates(g, batch))
 	}
+	// Imported variants (bare, aliased, globbed or cross-crate) are a
+	// separate pass over the same candidate stream, after the shape
+	// logic above has had first claim on every lead it can prove.
+	resolved += resolveRustImportedVariantReferences(g, cands)
 	return resolved
 }
 

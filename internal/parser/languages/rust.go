@@ -623,6 +623,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	emitRustReferenceForms(root, funcRanges, fileID, filePath, src, result)
 	module := collectRustStdModule(root, funcRanges, src)
 	emitRustVariantUses(root, fileID, filePath, module, result)
+	emitRustVariantImportedUses(root, fileID, filePath, module, result)
 	emitRustStdCalls(root, funcRanges, filePath, module, result)
 
 	captureValueRefCandidates(result, root, filePath, src)
