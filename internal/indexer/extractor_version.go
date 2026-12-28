@@ -80,6 +80,7 @@ var extractorVersions = map[string]int{
 	"raku":       2,  // a declaration after a blank line starts at its own line; calls are recorded, a `unit` declaration reaches to the end of the file, and POD is no code (was: unversioned, the implicit baseline 1)
 	"makefile":   3,  // a make call with options or NAME=value settings before the target is a call to it; every target of a rule such as `clean distclean:` and `export` or `override` variables are indexed (was: the same recipe call eight lines apart keeps both call edges)
 	"batch":      2,  // a jump behind `if`, `else`, `do`, `&` or `|` is linked, and labels match without regard to case (was: unversioned, the implicit baseline 1)
+	"autohotkey": 2,  // functions of every form have a node and the right end, hotkeys and labels keep their calls, and comments and strings give neither nodes nor calls (was: unversioned, the implicit baseline 1)
 	"protobuf":   2,  // messages and enums declared inside a message are indexed, under the name of the message around them
 	"cmake":      2,  // a declaration after a blank line starts at its own line; calls of functions and macros are recorded, and text in strings and bracket comments is no code (was: unversioned, the implicit baseline 1)
 	"sql":        4,  // retain schema-qualified routine identity and overloads for SQL call sites (was: split qualified quoted table names)
@@ -188,6 +189,9 @@ var extractorSaltExtLang = map[string]string{
 	".tact":   "tact",
 	".cairo":  "cairo",
 	".move":   "move",
+	".ahk":    "autohotkey",
+	".ahkl":   "autohotkey",
+	".ah2":    "autohotkey",
 	".thrift": "thrift",
 	".rkt":    "racket",
 	".rktl":   "racket",
