@@ -259,11 +259,9 @@ For an automated license-aware report, run a tool such as
 - `github.com/charmbracelet/x/cellbuf` @ v0.0.15
 - `github.com/charmbracelet/x/exp/golden` @ v0.0.0-20241011142426-46044092ad91
 - `github.com/charmbracelet/x/term` @ v0.2.2
-- `github.com/chewxy/math32` @ v1.11.2
 - `github.com/clipperhouse/displaywidth` @ v0.11.0
 - `github.com/clipperhouse/stringish` @ v0.1.1
 - `github.com/clipperhouse/uax29/v2` @ v2.7.0
-- `github.com/coder/hnsw` @ v0.6.1
 - `github.com/cpuguy83/go-md2man/v2` @ v2.0.6
 - `github.com/daulet/tokenizers` @ v1.27.0
 - `github.com/davalillo/tree-sitter-mql5` @ v0.2.0
@@ -300,7 +298,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/google/go-querystring` @ v1.2.0
 - `github.com/google/jsonschema-go` @ v0.4.3
 - `github.com/google/pprof` @ v0.0.0-20260802141513-ef3492d7dac3
-- `github.com/google/renameio` @ v1.0.1
 - `github.com/google/uuid` @ v1.6.0
 - `github.com/gortexhq/gcx-go` @ v0.1.0
 - `github.com/gortexhq/go-tree-sitter` @ v0.25.1 (fork of `github.com/tree-sitter/go-tree-sitter` v0.25.0)
@@ -402,8 +399,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/viant/toolbox` @ v0.34.6-0.20221112031702-3e7cdde7f888
 - `github.com/viant/xreflect` @ v0.0.0-20230303201326-f50afb0feb0d
 - `github.com/viant/xunsafe` @ v0.9.2
-- `github.com/viterin/partial` @ v1.1.0
-- `github.com/viterin/vek` @ v0.4.3
 - `github.com/xo/terminfo` @ v0.0.0-20220910002029-abceb7e1c41e
 - `github.com/yalue/onnxruntime_go` @ v1.32.0
 - `github.com/yosida95/uritemplate/v3` @ v3.0.2
