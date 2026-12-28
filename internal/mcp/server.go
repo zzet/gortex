@@ -440,7 +440,7 @@ type Server struct {
 	// no receipt-history scan when there is no batch gap to repair.
 	batchRepairCandidates atomic.Int64
 	// diffImpactBudget overrides defaultDiffImpactBudget on test servers;
-	// zero selects defaultDiffImpactBudget.
+	// zero selects the default, and a negative value exhausts the budget immediately.
 	diffImpactBudget time.Duration
 	// mutationReceiptAfterFunc replaces retention scheduling in deterministic
 	// tests. Nil uses time.AfterFunc with the unchanged retention windows.
