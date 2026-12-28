@@ -78,7 +78,7 @@ var extractorVersions = map[string]int{
 	"vim":        2,  // calls of user functions are recorded, and local variables are no file-level variables (was: unversioned, the implicit baseline 1)
 	"ballerina":  2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"raku":       2,  // a declaration after a blank line starts at its own line; calls are recorded, a `unit` declaration reaches to the end of the file, and POD is no code (was: unversioned, the implicit baseline 1)
-	"makefile":   3,  // every target of a rule such as `clean distclean:` and `export` or `override` variables are indexed (was: the same recipe call eight lines apart keeps both call edges)
+	"makefile":   3,  // a make call with options or NAME=value settings before the target is a call to it; every target of a rule such as `clean distclean:` and `export` or `override` variables are indexed (was: the same recipe call eight lines apart keeps both call edges)
 	"batch":      2,  // a jump behind `if`, `else`, `do`, `&` or `|` is linked, and labels match without regard to case (was: unversioned, the implicit baseline 1)
 	"protobuf":   2,  // messages and enums declared inside a message are indexed, under the name of the message around them
 	"cmake":      2,  // a declaration after a blank line starts at its own line; calls of functions and macros are recorded, and text in strings and bracket comments is no code (was: unversioned, the implicit baseline 1)
