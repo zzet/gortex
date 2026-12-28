@@ -124,9 +124,8 @@ func (l *CheckoutLifecycle) endInterruptedRefViewBuilds() {
 	}
 	for _, build := range builds {
 		l.logger.Info("checkout lifecycle: ended a ref view build that an earlier process left",
-			zap.String("ref_view", build.RefViewID), zap.String("ref", build.DesiredRef),
-			zap.String("commit", build.DesiredCommit), zap.String("build_token", build.BuildToken),
-			zap.Time("claimed", time.Unix(build.CreatedAt, 0)), zap.Time("last_progress", time.Unix(build.LastProgress, 0)))
+			append(buildFields(build), zap.Time("claimed", time.Unix(build.CreatedAt, 0)),
+				zap.Time("last_progress", time.Unix(build.LastProgress, 0)))...)
 	}
 }
 

@@ -11,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/gitstate"
@@ -219,4 +221,65 @@ func TestRefViewClaimEndsWhenAdoptionFails(t *testing.T) {
 	for _, generation := range f.generations() {
 		require.Equal(t, store_sqlite.ViewGenerationSuperseded, generation.State, "nothing will adopt it: %+v", generation)
 	}
+}
+
+// Every answer that names a build says what the build waits for, and the log says
+// what became of it.
+func TestRefViewAnswersSayHowFarTheBuildIs(t *testing.T) {
+	f := newRefViewFixture(t)
+	commit, _ := f.commitTree(builderTreeB(), "B")
+	f.setRef("refs/heads/feature", commit)
+	ctx := context.Background()
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	gate, inBuild, finish := NewViewBuildGate(), make(chan struct{}), make(chan struct{})
+	manager := f.managerTuned(t, func() { close(inBuild); <-finish }, func(cfg *RefViewManagerConfig) {
+		cfg.Gate, cfg.Logger, cfg.buildGrace = gate, zap.New(core), time.Millisecond
+	})
+	defer func() { _ = manager.Close() }()
+	ask := func() RefViewBuildProgress {
+		t.Helper()
+		result, err := manager.EnsureRefView(ctx, f.request("refs/heads/feature"))
+		require.NoError(t, err)
+		require.NotEmpty(t, result.BuildToken)
+		require.NotNil(t, result.Progress)
+		return *result.Progress
+	}
+	before := time.Now()
+	warmup := ask()
+	require.Equal(t, RefViewBuildWarmup, warmup.Phase)
+	require.WithinRange(t, warmup.Since, before, time.Now())
+	require.Eventually(t, func() bool { return gate.Stats().InteractiveQueued == 1 }, 10*time.Second, 10*time.Millisecond)
+
+	// A build of a ready family has the lane when warmup ends.
+	require.True(t, gate.MarkFamilyReady("other", 0))
+	release, err := gate.AcquireForFamily(ctx, ViewBuildInteractive, "other")
+	require.NoError(t, err)
+	require.Equal(t, warmup, ask(), "a selection that joins the build says the same")
+	gate.Open()
+	require.Equal(t, RefViewBuildProgress{Phase: RefViewBuildQueued, Place: 2, Since: warmup.Since}, ask())
+
+	release()
+	<-inBuild
+	running := ask()
+	require.Equal(t, RefViewBuildRunning, running.Phase)
+	require.Zero(t, running.Place)
+	require.GreaterOrEqual(t, running.Since.UnixMilli(), warmup.Since.UnixMilli())
+	close(finish)
+	viewID := f.viewID("refs/heads/feature")
+	f.awaitBuildState(viewID, store_sqlite.ViewGenerationReady)
+	require.NoError(t, manager.Close())
+
+	token := f.builds(viewID)[0].BuildToken
+	for _, message := range []string{"build waits for the daemon to warm up", "build started", "build ended"} {
+		lines := logs.FilterMessage("ref view manager: " + message).All()
+		require.Len(t, lines, 1, message)
+		fields := lines[0].ContextMap()
+		require.Equal(t, "refs/heads/feature", fields["ref"], message)
+		require.Equal(t, commit, fields["commit"], message)
+		require.Equal(t, token, fields["build_token"], message)
+	}
+	ended := logs.FilterMessage("ref view manager: build ended").All()[0].ContextMap()
+	require.Equal(t, "ready", ended["outcome"])
+	require.Contains(t, ended, "duration")
 }

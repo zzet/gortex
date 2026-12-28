@@ -178,6 +178,10 @@ type RefViewResult struct {
 	// superseded and the retry will claim a new one.
 	BuildToken string
 
+	// Progress says what the build behind BuildToken waits for or since when it
+	// runs. nil when there is no token or nothing is known about it.
+	Progress *RefViewBuildProgress
+
 	// Built reports that a build pass finished inside this call. It is the
 	// difference between "the view was already current" and "the view was made
 	// current", and it stays true for a build whose result was superseded —
@@ -290,6 +294,10 @@ type RefViewManager struct {
 	leases          *graphview.LeaseManager
 	extractors      string
 	resolverVersion string
+
+	// runs are the builds of this manager that have not ended, by build token.
+	runsMu sync.Mutex
+	runs   map[string]refViewRun
 
 	// identityMu guards the per-target identity keys below.
 	//
@@ -706,12 +714,7 @@ func (m *RefViewManager) coalesced(
 	viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewCoalesced)
 	m.logger.Debug("ref view manager: selection coalesced onto a running build off the read pool",
 		zap.String("ref_view", view.RefViewID), zap.String("build_token", build.BuildToken))
-	return RefViewResult{
-		RefViewID:  view.RefViewID,
-		Resolved:   resolved,
-		State:      store_sqlite.RefViewBuilding,
-		BuildToken: build.BuildToken,
-	}, true, nil
+	return m.building(view, build, resolved), true, nil
 }
 
 // desire records what this selection resolved to and re-reads the row.
@@ -839,12 +842,7 @@ func (m *RefViewManager) startBuild(
 			m.logger.Debug("ref view manager: selection coalesced onto a running build",
 				zap.String("ref_view", view.RefViewID),
 				zap.String("build_token", claimed.BuildToken))
-			return RefViewResult{
-				RefViewID:  view.RefViewID,
-				Resolved:   resolved,
-				State:      store_sqlite.RefViewBuilding,
-				BuildToken: claimed.BuildToken,
-			}, nil
+			return m.building(view, claimed, resolved), nil
 		}
 		return RefViewResult{}, err
 	}
@@ -890,15 +888,19 @@ func (m *RefViewManager) runDetached(
 		return RefViewResult{}, admissionErr
 	}
 	family := m.laneFamily(buildCtx, req.FamilyID, base)
+	buildCtx = m.gate.withAttempt(buildCtx, "ref_view", view.RefViewID, nil)
+	claimed := time.Now()
+	forget := m.noteRun(build.BuildToken, refViewRun{attempt: attemptFrom(buildCtx), family: family, claimed: claimed})
 	go func() {
 		defer releaseBuild()
 		stop := m.heartbeat(buildCtx, build)
 		defer stop()
-		buildCtx := m.gate.withAttempt(buildCtx, "ref_view", view.RefViewID, nil)
+		defer forget()
 		release, err := m.gate.AcquireForFamily(buildCtx, ViewBuildInteractive, family)
 		if err != nil {
 			waitErr := fmt.Errorf("indexer: wait for ref-view build admission: %w", err)
 			m.endFailed(buildCtx, build, view, waitErr)
+			m.logBuildEnded(build, claimed, RefViewResult{}, waitErr)
 			if errors.Is(err, ErrViewBuildQueueFull) {
 				viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewDeferred)
 				m.logger.Debug("ref view manager: build deferred by admission capacity",
@@ -920,15 +922,17 @@ func (m *RefViewManager) runDetached(
 			Kind: "ref_view", Root: req.RepoDir, Reason: view.RefViewID,
 			Priority: viewBuildPriorityLabel(ViewBuildInteractive),
 		})()
+		m.logBuildStarted(build, claimed)
+		started := time.Now()
 		result, err := m.runBuild(buildCtx, req, view, build, base, resolved, identity)
+		m.logBuildEnded(build, started, result, err)
 		attemptFrom(buildCtx).finishRef(result, err)
 		done <- outcome{result: result, err: err}
 	}()
 
 	if !m.gate.AdmittedForFamily(family) {
 		viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewDeferred)
-		m.logger.Debug("ref view manager: build deferred until the daemon has warmed up",
-			zap.String("ref_view", view.RefViewID), zap.String("build_token", build.BuildToken))
+		m.logger.Info("ref view manager: build waits for the daemon to warm up", buildFields(build)...)
 		return m.building(view, build, resolved), nil
 	}
 	grace := time.NewTimer(m.buildGrace)
@@ -970,8 +974,8 @@ func (m *RefViewManager) laneFamily(ctx context.Context, familyID string, base p
 	return familyID
 }
 
-// building is the answer a selection gives when the pass it claimed is still
-// running: the token to poll, and the state the selector resolved to.
+// building is the answer a selection gives while a pass is still to finish: the
+// token to poll, how far that build is, and the state the selector resolved to.
 func (m *RefViewManager) building(
 	view store_sqlite.RefView,
 	build store_sqlite.RefViewBuild,
@@ -982,6 +986,7 @@ func (m *RefViewManager) building(
 		Resolved:   resolved,
 		State:      store_sqlite.RefViewBuilding,
 		BuildToken: build.BuildToken,
+		Progress:   m.progress(build.BuildToken),
 	}
 }
 
