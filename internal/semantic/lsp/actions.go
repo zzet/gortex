@@ -98,6 +98,11 @@ type FixAllResult struct {
 // files were written. The next iteration retries from disk. A save detected
 // on the last iteration is reported as an error.
 //
+// The edits also have to be for the text this iteration asked about. If the
+// server was sent another text of one of the files before the answers were in
+// (preview_edit and simulate_chain do that without touching disk), the batch is
+// skipped. An action whose edits name another version of a file is left out.
+//
 // An error can come after files were changed, by an earlier iteration or
 // earlier in the same one. The result returned with it lists them.
 //
@@ -152,14 +157,14 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 			result.FinalDiagnostics = d
 		}
 	}()
-	var changed error // set when the last iteration ran into a concurrent save
+	var changed error // set when the last iteration's edits were for another text
 
 	for iter := 0; iter < opts.MaxIterations; iter++ {
 		result.Iterations = iter + 1
 		if p.sendSaved(opts.AbsPath) {
 			_ = p.WaitForDiagnostics(opts.Context, opts.AbsPath, opts.DiagnosticTimeout)
 		}
-		batch := workspaceEditBatch{sent: p.sentText, texts: map[string][]byte{}}
+		batch := workspaceEditBatch{versions: p.sentVersions(), sent: p.sentText, texts: map[string][]byte{}}
 		batch.text(opts.AbsPath) // before the request, as the answer is for this text
 		// Snapshot diagnostics for this iteration.
 		diags, _ := p.LastDiagnostics(opts.AbsPath)
@@ -217,19 +222,28 @@ func (p *Provider) FixAllInFile(opts FixAllOptions) (*FixAllResult, error) {
 				applied++
 			}
 		}
-		files, err := writeWorkspaceEdit(batch.workspaceEdit(), batch.texts, opts.PathGuard)
+		var files []string
+		err = p.sameVersions(&batch)
+		if err == nil {
+			files, err = writeWorkspaceEdit(batch.workspaceEdit(), batch.texts, opts.PathGuard)
+		}
 		for _, f := range files {
 			touched[f] = true
 			_ = p.changeDocument(f, mustReadFile(f))
 		}
 		changed = nil
-		if errors.Is(err, errTextChanged) {
+		if errors.Is(err, errTextChanged) || errors.Is(err, errOtherVersion) {
 			changed = err
 			for path := range batch.texts {
 				p.sendSaved(path)
 			}
 		} else if err != nil {
 			return result, fmt.Errorf("apply workspace edit: %w", err)
+		} else if applied == 0 && batch.refused != nil {
+			// Ask again instead of calling the file clean. Nothing was sent, so
+			// there are no new diagnostics to wait for.
+			changed = batch.refused
+			continue
 		} else if applied == 0 {
 			// No work this iteration — converge.
 			break
@@ -253,6 +267,27 @@ func (p *Provider) sentText(absPath string) ([]byte, bool) {
 	return text, ok
 }
 
+// sentVersions returns the version of every open document as the server was
+// sent it last.
+func (p *Provider) sentVersions() map[string]int {
+	p.docMu.RLock()
+	defer p.docMu.RUnlock()
+	return maps.Clone(p.docVersions)
+}
+
+// sameVersions returns an error if the server was sent another text of a file
+// in the batch since batch.versions was taken, even one that was taken back
+// since. A file opened in between (version 1) was sent as it is on disk.
+func (p *Provider) sameVersions(batch *workspaceEditBatch) error {
+	now := p.sentVersions()
+	for _, path := range slices.Sorted(maps.Keys(batch.texts)) {
+		if before, open := batch.versions[path]; now[path] != before && (open || now[path] > 1) {
+			return fmt.Errorf("%s: %w", path, errOtherVersion)
+		}
+	}
+	return nil
+}
+
 // sendSaved sends the server the text of a file it knows if the file holds
 // something else by now, and reports whether it did.
 func (p *Provider) sendSaved(absPath string) bool {
@@ -264,16 +299,19 @@ func (p *Provider) sendSaved(absPath string) bool {
 // workspaceEditBatch collects the edits of several code actions that were
 // computed for the same text, so they can be written in one step.
 type workspaceEditBatch struct {
-	sent  func(absPath string) ([]byte, bool) // see Provider.sentText
-	files map[string]TextDocumentEdit         // absPath → the edits taken so far
-	texts map[string][]byte                   // absPath → the text the edits refer to
+	versions map[string]int                      // Provider.sentVersions before the request
+	sent     func(absPath string) ([]byte, bool) // see Provider.sentText
+	files    map[string]TextDocumentEdit         // absPath → the edits taken so far
+	texts    map[string][]byte                   // absPath → the text the edits refer to
+	refused  error                               // set when an action named another version of a file
 }
 
 // add takes all edits of one action into the batch. It takes none and returns
 // false when the action changes no text, alone or together with the batch, when
 // one of its edits overlaps an edit already in the batch, or when the edits of
 // one file name different document versions, because their positions then refer
-// to different texts.
+// to different texts. The same goes for an edit that names another version than
+// the server had been sent when it was asked.
 func (b *workspaceEditBatch) add(edit WorkspaceEdit) bool {
 	docs := edit.DocumentChanges
 	if len(docs) == 0 {
@@ -293,6 +331,10 @@ func (b *workspaceEditBatch) add(edit WorkspaceEdit) bool {
 		doc.Edits = b.realEdits(path, doc.Edits)
 		if len(doc.Edits) == 0 {
 			continue
+		}
+		if _, ok := commonVersion(b.versions[path], doc.TextDocument.Version); !ok {
+			b.refused = fmt.Errorf("%s: %w", path, errOtherVersion)
+			return false
 		}
 		joined, ok := joinEdits(own[path], doc)
 		if !ok {
@@ -511,6 +553,10 @@ func WriteWorkspaceEdit(edit WorkspaceEdit) ([]string, error) {
 // errTextChanged says that a file no longer holds the text the edits were
 // computed for. Files written before that was noticed stay changed.
 var errTextChanged = errors.New("the file changed while edits were being collected, so the rest of them were not written")
+
+// errOtherVersion says that the server computed edits for another text of a file
+// than the one it was asked about.
+var errOtherVersion = errors.New("the edits are for another version of the file, so they were not written")
 
 // writeWorkspaceEdit is WriteWorkspaceEdit with guard, when non-nil, run
 // again on each file immediately before it is written — on the file's
