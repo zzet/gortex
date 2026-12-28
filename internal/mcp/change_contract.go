@@ -1067,6 +1067,13 @@ func (s *Server) assembleEnvelope(ctx context.Context, p *prediction, violations
 	return env
 }
 
+func changeLoweringError(ctx context.Context, err error) (*mcp.CallToolResult, error) {
+	if ctxErr := requestContextError(ctx, err); ctxErr != nil {
+		return nil, ctxErr
+	}
+	return mcp.NewToolResultError(err.Error()), nil
+}
+
 func (s *Server) handleChangeContract(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	if s == nil || s.graph == nil {
 		return mcp.NewToolResultError("change_contract: server not fully initialised"), nil
@@ -1076,16 +1083,26 @@ func (s *Server) handleChangeContract(ctx context.Context, req mcp.CallToolReque
 	gaps := s.laggingMutationReceipts(ctx)
 	p, err := s.lowerChange(ctx, req)
 	if err != nil {
-		if ctxErr := requestContextError(ctx, err); ctxErr != nil {
-			return nil, ctxErr
-		}
-		return mcp.NewToolResultError(err.Error()), nil
+		return changeLoweringError(ctx, err)
 	}
 	if req.GetBool("ack", false) {
 		return s.handleRiskAck(ctx, req, p)
 	}
+	behind := takeRequestFreshness(&req).requireFresh &&
+		s.labelRelations(ctx, gaps, p.changedIDs, p.touchedFiles).state != ""
 	if err := s.awaitConsumerFreshness(ctx, req, "relations", p.changedIDs, p.touchedFiles, time.Time{}); err != nil {
 		return nil, err
+	}
+	// The change had to be read to learn what to wait for. If an edit in that
+	// scope was unpublished then and is published now, that read is out of
+	// date: take new evidence and read again. Otherwise the label still says
+	// what the answer lacks.
+	if behind && s.freshnessFor(ctx, "relations", p.changedIDs, p.touchedFiles).state == "" {
+		ctx = s.captureToolFreshness(ctx)
+		gaps = s.laggingMutationReceipts(ctx)
+		if p, err = s.lowerChange(ctx, req); err != nil {
+			return changeLoweringError(ctx, err)
+		}
 	}
 	violations := s.evaluateChange(ctx, p)
 	env := s.assembleEnvelope(ctx, p, violations)
