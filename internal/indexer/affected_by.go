@@ -372,6 +372,10 @@ type symbolShape struct {
 	kind  graph.NodeKind
 	shape string
 	ids   []string // of its declarations, in the order of the source
+	// returns holds what return_type says of each declaration with a header
+	// signature. The type step fills it in after the file is stored where the
+	// extractor leaves it empty, so an empty one says nothing.
+	returns []string
 }
 
 // sameDeclarations reports whether a name still stands for the same declarations to its
@@ -380,6 +384,11 @@ type symbolShape struct {
 func sameDeclarations(old, now symbolShape) bool {
 	if now.kind != old.kind || now.shape != old.shape {
 		return false
+	}
+	for i := range min(len(old.returns), len(now.returns)) {
+		if before, after := old.returns[i], now.returns[i]; before != "" && after != "" && before != after {
+			return false
+		}
 	}
 	if len(old.ids) < 2 || slices.Equal(old.ids, now.ids) {
 		return true
@@ -495,23 +504,18 @@ func symbolShapeFor(g graph.Store, n *graph.Node) string {
 // Where the signature is the declared header, its text is left out: parameter
 // names, defaults, modifiers and spacing change nothing a caller binds to. The
 // parameter count stands in for it, since not every parameter has a node (a
-// destructured one has none), and so does return_type, through which chained
-// calls resolve.
+// destructured one has none). symbolShape.returns has the return type, through
+// which chained calls resolve.
 func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 	if n == nil {
 		return ""
 	}
 	var b strings.Builder
 	sig, _ := n.Meta["signature"].(string)
-	count, counted := n.Meta[graph.MetaParamCount]
-	headerSignature := counted && declparams.Supports(n.Language)
+	headerSignature := hasHeaderSignature(n)
 	if headerSignature {
 		b.WriteString("|n:")
-		b.WriteString(strconv.Itoa(metaToInt(count)))
-		if returnType, _ := n.Meta["return_type"].(string); returnType != "" {
-			b.WriteString("|rt:")
-			b.WriteString(withoutSpace(returnType))
-		}
+		b.WriteString(strconv.Itoa(metaToInt(n.Meta[graph.MetaParamCount])))
 	} else {
 		b.WriteString(sig)
 	}
@@ -629,6 +633,12 @@ func symbolShapeFromAdjacency(n *graph.Node, adj symbolShapeAdjacency) string {
 	}
 	writeReExportShape(&b, n, adj)
 	return b.String()
+}
+
+// hasHeaderSignature reports whether the signature of n is its declared header.
+func hasHeaderSignature(n *graph.Node) bool {
+	_, counted := n.Meta[graph.MetaParamCount]
+	return counted && declparams.Supports(n.Language)
 }
 
 // withoutSpace drops the spacing of a type, which is stored as written.
@@ -836,6 +846,11 @@ func semanticShapeSet(nodes []*graph.Node, adj symbolShapeAdjacency) map[string]
 		shape.kind = node.Kind
 		shape.shape += symbolShapeFromAdjacency(node, adj) + "\n"
 		shape.ids = append(shape.ids, node.ID)
+		returnType := ""
+		if hasHeaderSignature(node) {
+			returnType, _ = node.Meta["return_type"].(string)
+		}
+		shape.returns = append(shape.returns, withoutSpace(returnType))
 		shapes[key] = shape
 	}
 	return shapes

@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/semantic"
 )
 
 // Six languages store the declared header as the signature. An edit of the
@@ -204,4 +206,39 @@ func TestAffectedBy_FunctionToArrowKeepsCallerBound(t *testing.T) {
 	require.Contains(t, after.Meta["signature"], "=>")
 	require.Equal(t, before.Kind, after.Kind)
 	require.Equal(t, "a.js::load", callTargetFrom(t, store, fnNodeID(t, store, "b.js", "run")))
+}
+
+// The type step stamps return types that the extractor leaves empty. A save
+// that changes nothing about such a function must not resolve its callers again.
+func TestAffectedBy_ReturnTypeOfTheTypeStepIsNoChange(t *testing.T) {
+	for _, tc := range []struct{ name, def, caller, call, before, after, function string }{
+		{"python", "a.py", "b.py", "from a import load\n\ndef run():\n    return load(1)\n",
+			"def load(a) -> str:\n    return a\n", "def load(a) -> str:\n    return a\n\n\ndef more():\n    return 1\n", "load"},
+		{"python with another parameter name", "a.py", "b.py", "from a import load\n\ndef run():\n    return load(1)\n",
+			"def load(a) -> str:\n    return a\n", "def load(b) -> str:\n    return b\n", "load"},
+		{"typescript", "a.ts", "b.ts", "import { load } from './a'\n\nexport function run() { return load(1) }\n",
+			"export function load(a: number): string { return '' }\n", "export function load(a: number): string { return '' }\n\nexport function more() { return 1 }\n", "load"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			defPath := filepath.Join(dir, tc.def)
+			writeFile(t, defPath, tc.before)
+			writeFile(t, filepath.Join(dir, tc.caller), tc.call)
+			idx, store := newSQLiteIndexer(t)
+			obs := &affectedByBoundObservation{}
+			idx.incrementalCatchupHook = obs.record
+			_, err := idx.Index(dir)
+			require.NoError(t, err)
+			node := store.GetNode(tc.def + "::" + tc.function)
+			require.NotNil(t, node)
+			require.NotContains(t, node.Meta, "return_type", "the extractor stamps this type itself: take another one")
+			semantic.EnrichNodeMeta(node, "return_type", "str", "types")
+			store.AddNode(node)
+
+			bumpMtime(t, defPath, tc.after)
+			_, err = idx.IncrementalReindexPaths(dir, []string{defPath})
+			require.NoError(t, err)
+			require.Empty(t, obs.resolvedSet())
+		})
+	}
 }
