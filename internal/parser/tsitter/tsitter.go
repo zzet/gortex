@@ -636,6 +636,22 @@ func (p *Parser) Reset() {
 	}
 }
 
+// maxReadBytes is the most that one read hands to the parser. The binding
+// copies every read and keeps the copies until the parse returns, and the lexer
+// reads again after jumping back, so handing over the whole rest of the source
+// made memory and time grow with the square of the file size.
+const maxReadBytes = 4 << 10
+
+// sourceReader serves src to the parser at most maxReadBytes at a time.
+func sourceReader(src []byte) func(int, ts.Point) []byte {
+	return func(offset int, _ ts.Point) []byte {
+		if offset >= len(src) {
+			return nil
+		}
+		return src[offset:min(offset+maxReadBytes, len(src))]
+	}
+}
+
 // ParseCtx parses src under ctx's deadline, returning a *Tree the
 // caller must Close. Cancellation is polled via a ProgressCallback;
 // exact-to-the-byte interruption isn't guaranteed — tree-sitter calls
@@ -655,12 +671,7 @@ func (p *Parser) ParseCtx(ctx context.Context, old *Tree, src []byte) (*Tree, er
 			return false
 		},
 	}
-	tree := p.inner.ParseWithOptions(func(offset int, _ ts.Point) []byte {
-		if offset >= len(src) {
-			return nil
-		}
-		return src[offset:]
-	}, oldTree, opts)
+	tree := p.inner.ParseWithOptions(sourceReader(src), oldTree, opts)
 	if tree == nil {
 		if cancelled {
 			if err := ctx.Err(); err != nil {
