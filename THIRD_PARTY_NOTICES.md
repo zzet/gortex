@@ -299,6 +299,7 @@ For an automated license-aware report, run a tool such as
 - `github.com/google/jsonschema-go` @ v0.4.3
 - `github.com/google/pprof` @ v0.0.0-20260802141513-ef3492d7dac3
 - `github.com/google/uuid` @ v1.6.0
+- `github.com/gortexhq/fsnotify` @ v1.10.2 (fork of `github.com/fsnotify/fsnotify` v1.10.1)
 - `github.com/gortexhq/gcx-go` @ v0.1.0
 - `github.com/gortexhq/go-tree-sitter` @ v0.25.1 (fork of `github.com/tree-sitter/go-tree-sitter` v0.25.0)
 - `github.com/gortexhq/tree-sitter-dart` @ v0.1.0

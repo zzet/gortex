@@ -523,6 +523,8 @@ github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50 h1:PlNWJRxu5APSV0pWqf
 github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50/go.mod h1:yUo1AMMpsPIDFGuwDK8nLcf8+vvAd5l2O6JDZ6hpwrM=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
+github.com/gortexhq/fsnotify v1.10.2 h1:6sevf1AB5UUQBYAhIHsmtSQ8doSZFf0okvgf7CB0a+Q=
+github.com/gortexhq/fsnotify v1.10.2/go.mod h1:DiOrh+Jx9qQwgkmNdOV4802gNvCqIb4W/Y62FYZSbMc=
 github.com/gortexhq/gcx-go v0.1.0 h1:yUemJwpe8Xqf8u5Q5ADIztHVrGsGc050iMnuSXMxp0k=
 github.com/gortexhq/gcx-go v0.1.0/go.mod h1:v7V2WPXVVMdQ2Pzbt+g1FemHSAu04W/c+OYZDGWO0Ts=
 github.com/gortexhq/go-tree-sitter v0.25.1 h1:ckg04AioqS8/uLLj+CAnp9H2bAbjOHsovvFoPO4ho64=
