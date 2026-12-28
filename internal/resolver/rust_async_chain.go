@@ -267,11 +267,9 @@ func rustAsyncPathModule(anchor *graph.Node, path string) (string, string, bool)
 	case "self":
 		return crate, join(module, strings.Join(modSegs, "::")), true
 	case "super":
-		parent := module
+		parent := ""
 		if i := strings.LastIndex(module, "::"); i >= 0 {
 			parent = module[:i]
-		} else {
-			parent = ""
 		}
 		return crate, join(parent, strings.Join(modSegs, "::")), true
 	}
