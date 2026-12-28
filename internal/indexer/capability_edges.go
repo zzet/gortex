@@ -170,6 +170,10 @@ func synthesizeCapabilityEdgesScoped(g graph.Store, changedPrefixes map[string]b
 
 // synthesizeCapabilityEdgesScopedContext is synthesizeCapabilityEdgesScoped with cancellation; an exact-file run is not interrupted.
 func synthesizeCapabilityEdgesScopedContext(ctx context.Context, g graph.Store, changedPrefixes map[string]bool, changedFiles ...string) (readsEnv, execProc, fieldAccess int, err error) {
+	return synthesizeCapabilityEdgesScopedWithLowerContext(ctx, g, nil, changedPrefixes, changedFiles...)
+}
+
+func synthesizeCapabilityEdgesScopedWithLowerContext(ctx context.Context, g graph.Store, lower *lowerLayerMutations, changedPrefixes map[string]bool, changedFiles ...string) (readsEnv, execProc, fieldAccess int, err error) {
 	if g == nil {
 		return 0, 0, 0, ctx.Err()
 	}
@@ -345,7 +349,13 @@ func synthesizeCapabilityEdgesScopedContext(ctx context.Context, g graph.Store, 
 		}
 	}
 
-	for _, s := range indirectMutationEdges(g) {
+	var indirect []indirectMutSpec
+	if lower != nil {
+		indirect = indirectMutationEdgesWithLower(g, lower)
+	} else {
+		indirect = indirectMutationEdges(g)
+	}
+	for _, s := range indirect {
 		if add(s.from, s.to, graph.EdgeAccessesField, graph.OriginASTInferred, s.file, s.line,
 			map[string]any{"access": "write", "indirect": true, "via": s.via}) {
 			fieldAccess++

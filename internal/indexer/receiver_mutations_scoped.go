@@ -24,8 +24,14 @@ func indirectMutationEdgesForMethods(
 // field set is unchanged cannot change any caller's summary — callers read a
 // callee only through that set — so it need not expand. When an expanding root
 // reaches it, its set can change through that call, and its callers join too.
+type receiverMutationReader interface {
+	GetNodesByIDs(ids []string) map[string]*graph.Node
+	GetOutEdgesByNodeIDs(ids []string) map[string][]*graph.Edge
+	FindNodesByNames(names []string) map[string][]*graph.Node
+}
+
 func indirectMutationEdgesForRoots(
-	g graph.Store,
+	g receiverMutationReader,
 	seedMethods []*graph.Node,
 	expandFrom map[string]struct{},
 ) ([]indirectMutSpec, map[string]*graph.Node) {
@@ -70,7 +76,13 @@ func indirectMutationEdgesForRoots(
 	// Receiver-call dependants are the only unchanged sources whose mutation
 	// summary can change when a seed method changes.
 	for len(frontier) > 0 {
-		incoming := g.GetInEdgesByNodeIDs(frontier)
+		inReader, ok := g.(interface {
+			GetInEdgesByNodeIDs(ids []string) map[string][]*graph.Edge
+		})
+		if !ok {
+			break
+		}
+		incoming := inReader.GetInEdgesByNodeIDs(frontier)
 		candidateIDs := make([]string, 0)
 		seenCandidates := make(map[string]struct{})
 		for _, target := range frontier {
@@ -331,7 +343,7 @@ func indirectMutationEdgesForRoots(
 // read of names like store, mu or logger returned thousands of rows (one
 // capability pass measured 4.4 s in that read), and a delta answers the
 // repository-scoped read from its stack's cache.
-func receiverFieldsByName(g graph.Store, methods map[string]*graph.Node, names []string) map[string][]*graph.Node {
+func receiverFieldsByName(g receiverMutationReader, methods map[string]*graph.Node, names []string) map[string][]*graph.Node {
 	if len(names) == 0 {
 		return nil
 	}

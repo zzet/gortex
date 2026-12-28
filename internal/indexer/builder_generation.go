@@ -1339,6 +1339,8 @@ func (b *SparseGenerationBuilder) runPass(
 	if methodsBelow != nil {
 		idx.resolver.SetLowerLayerMethodLookup(methodsBelow.find)
 	}
+	mutationsBelow := layerMutationLookupBelow(ctx, req, plan)
+	idx.lowerLayerMutations = mutationsBelow
 	if b.Embedder != nil {
 		idx.SetEmbedder(b.Embedder)
 	}
@@ -1356,6 +1358,9 @@ func (b *SparseGenerationBuilder) runPass(
 	}
 	if err := methodsBelow.err(); err != nil {
 		return contextSeparation{}, fmt.Errorf("indexer: read the methods below the layer: %w", err)
+	}
+	if err := mutationsBelow.err(); err != nil {
+		return contextSeparation{}, fmt.Errorf("indexer: read receiver mutations below the layer: %w", err)
 	}
 	if idx.resolver != nil {
 		report.LayerFieldLookupCapHit = idx.resolver.LayerFieldLookupCapHit()
