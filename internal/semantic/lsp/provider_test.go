@@ -27,10 +27,12 @@ import (
 
 type fakeLSPServer struct {
 	handlers map[string]func(params json.RawMessage) (any, *jsonRPCError)
-	readsOn  bool // keep reading while a handler runs; one request at a time
+	readsOn  bool // keep reading while a handler runs
 
 	mu       sync.Mutex
 	notifLog []string
+
+	writeMu sync.Mutex // one framed response at a time
 }
 
 func newFakeLSPServer() *fakeLSPServer {
@@ -116,6 +118,8 @@ func (f *fakeLSPServer) answer(id int64, method string, params json.RawMessage, 
 	if err != nil {
 		return
 	}
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
 	fmt.Fprintf(out, "Content-Length: %d\r\n\r\n", len(data))
 	_, _ = out.Write(data)
 }

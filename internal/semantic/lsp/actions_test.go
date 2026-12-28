@@ -771,16 +771,17 @@ func TestFixAllInFile_SimulatedTextWhileAsking(t *testing.T) {
 			asked := 0
 			server.handle("textDocument/codeAction", func(json.RawMessage) (any, *jsonRPCError) {
 				answerFor, _ := p.sentText(edited)
+				newText := "keep"
 				if asked++; asked == 1 || tc.everyRound {
 					push(simulated)
-					answerFor = []byte(simulated)
+					answerFor, newText = []byte(simulated), "harm"
 					if tc.takenBack {
 						push(text)
 					}
 				}
 				for i, line := range strings.Split(string(answerFor), "\n") {
 					if line == "drop" {
-						return []CodeActionOrCommand{quickFix(pathToURI(edited), "A", i, 0, 4, "keep")}, nil
+						return []CodeActionOrCommand{quickFix(pathToURI(edited), "A", i, 0, 4, newText)}, nil
 					}
 				}
 				return nil, nil
@@ -789,6 +790,7 @@ func TestFixAllInFile_SimulatedTextWhileAsking(t *testing.T) {
 			res, err := p.FixAllInFile(FixAllOptions{AbsPath: filepath.Join(dir, "main.go"), DiagnosticTimeout: time.Millisecond})
 			got, readErr := os.ReadFile(edited)
 			require.NoError(t, readErr)
+			require.NotContains(t, string(got), "harm", "an edit made for the simulated text was written to the file")
 			if tc.everyRound {
 				require.ErrorIs(t, err, errOtherVersion)
 				require.Equal(t, text, string(got))
