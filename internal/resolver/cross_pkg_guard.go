@@ -929,6 +929,7 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 	if len(jobs) == 0 {
 		return 0
 	}
+	r.cppIncludeMemo, r.cppFileMemo = nil, nil
 	var liveJobs resolveJobLiveness
 	if r.validateLiveness {
 		edges := make([]*graph.Edge, 0, len(jobs))
@@ -1033,6 +1034,9 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		// Same shape for a receiverless call bound through `using static`:
 		// the directive is the scope evidence, never an import edge.
 		if r.csharpUsingStaticGuardKeep(j.edge, callerFile, target) {
+			continue
+		}
+		if r.cppQualifierGuardKeep(j.edge, target) {
 			continue
 		}
 		// Not reachable — revert to the unresolved placeholder and
