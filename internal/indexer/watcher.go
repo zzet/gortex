@@ -2019,7 +2019,7 @@ func (w *Watcher) reconcileInitialReplayEvents(events map[string]fswatcher.Watch
 				continue
 			}
 		}
-		if _, ok := w.indexer.effectiveLanguage(path, nil); !ok && kind != ChangeDeleted && kind != ChangeRenamed {
+		if kind != ChangeDeleted && kind != ChangeRenamed && !w.supportsFile(path) {
 			continue
 		}
 		if _, replay := unchanged[path]; replay {
@@ -2076,7 +2076,7 @@ func (w *Watcher) matchingInitialReplayReceipts(
 		if err != nil || before.IsDir() {
 			continue
 		}
-		if _, supported := w.indexer.effectiveLanguage(path, nil); !supported {
+		if !w.supportsFile(path) {
 			continue
 		}
 		relPath := w.indexer.relKey(path)
@@ -2903,17 +2903,19 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 		}
 	}
 
-	// Only process files with a detectable language — an extension
-	// the registry knows, or an unknown-extension script the shebang
-	// fallback can place.
-	if _, ok := w.indexer.effectiveLanguage(path, nil); !ok {
-		// Still handle remove for previously indexed files.
-		if kind != ChangeDeleted && kind != ChangeRenamed {
-			return
-		}
+	// Removals must still evict previously indexed files.
+	if kind != ChangeDeleted && kind != ChangeRenamed && !w.supportsFile(path) {
+		return
 	}
 
 	w.scheduleNativeEvent(path, kind)
+}
+
+// supportsFile matches the scoped walk after exclusion and confinement checks.
+// Root go.mod and go.work affect the graph even without a language extractor.
+func (w *Watcher) supportsFile(path string) bool {
+	adm := w.indexer.admitUnexcludedWalkFile(path, -1)
+	return adm.admit || adm.manifest
 }
 
 // scheduleNativeEvent holds echoes before storm accounting and rechecks tool
@@ -2976,7 +2978,7 @@ func (w *Watcher) mutationAdmissionPath(ctx context.Context, filePath string) (s
 	if w.isExcluded(absPath) {
 		return "", nil
 	}
-	if _, ok := w.indexer.effectiveLanguage(absPath, nil); !ok {
+	if !w.supportsFile(absPath) {
 		return "", nil
 	}
 	select {
