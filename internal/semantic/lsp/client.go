@@ -518,10 +518,21 @@ func (c *Client) writeFrameLocked(data []byte, shutdown bool) error {
 		return err
 	}
 	header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(data))
-	if _, err := io.WriteString(c.stdin, header); err != nil {
+	// A partial frame cannot be recovered on this stream. Fence further
+	// sends and wake pending callers before releasing writeMu; Shutdown
+	// still owns transport closure and the reader/writer join.
+	if n, err := io.WriteString(c.stdin, header); err != nil || n != len(header) {
+		c.markClosed()
+		if err == nil {
+			err = io.ErrShortWrite
+		}
 		return err
 	}
-	if _, err := c.stdin.Write(data); err != nil {
+	if n, err := c.stdin.Write(data); err != nil || n != len(data) {
+		c.markClosed()
+		if err == nil {
+			err = io.ErrShortWrite
+		}
 		return err
 	}
 	return nil
