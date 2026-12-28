@@ -545,8 +545,8 @@ github.com/gortexhq/tree-sitter-protobuf v0.1.0 h1:hvJXSZIooGv6heyb8PkFHruVnyp3d
 github.com/gortexhq/tree-sitter-protobuf v0.1.0/go.mod h1:fdQGaCGfq6J8K6XWaOqkti27QJbvMCXK339po3mwRY0=
 github.com/gortexhq/tree-sitter-sql v0.1.0 h1:RlhO40jz8Iq8tX7OtkdWoatvsRcyGvQ/uZYcK2AFir0=
 github.com/gortexhq/tree-sitter-sql v0.1.0/go.mod h1:16mo0LajNOlE5CL5F9RvXKByD9mckgaEPPe/ZY8OXRE=
-github.com/gortexhq/tree-sitter-swift v0.1.1-0.20260424235305-8dde3a3327dd h1:82S6uDIeYXz7D9M3slSz8X/XOLeSeo4Vg05pyeB5mp8=
-github.com/gortexhq/tree-sitter-swift v0.1.1-0.20260424235305-8dde3a3327dd/go.mod h1:Bpuob78uHdoBdIicliHC7bu2o/FW6TffFe9Yw4J3P9E=
+github.com/gortexhq/tree-sitter-swift v0.1.1-0.20261227224825-d70100e1adf9 h1:zY2EbQqfTjhwDVqwBZThtXOX9zqpA4+L+zU/bUJmfwM=
+github.com/gortexhq/tree-sitter-swift v0.1.1-0.20261227224825-d70100e1adf9/go.mod h1:Bpuob78uHdoBdIicliHC7bu2o/FW6TffFe9Yw4J3P9E=
 github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs4luLUK2k=
 github.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
 github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
