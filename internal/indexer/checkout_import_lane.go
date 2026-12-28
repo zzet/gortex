@@ -210,11 +210,16 @@ func (c *CheckoutCoordinator) prepareImportPlan(ctx context.Context, commit int6
 }
 
 func (g *ViewBuildGate) acquireImportPreparation(ctx context.Context) (func(), error) {
+	return g.acquirePlace(ctx, &g.importPreparation)
+}
+
+// acquirePlace waits for the one place there is for a kind of work outside the lane.
+func (g *ViewBuildGate) acquirePlace(ctx context.Context, place *chan struct{}) (func(), error) {
 	g.mu.Lock()
-	if g.importPreparation == nil {
-		g.importPreparation = make(chan struct{}, 1)
+	if *place == nil {
+		*place = make(chan struct{}, 1)
 	}
-	slot := g.importPreparation
+	slot := *place
 	g.mu.Unlock()
 	select {
 	case slot <- struct{}{}:

@@ -109,7 +109,9 @@ func TestACommitIsTakenInWhileSavesElsewhereGoOn(t *testing.T) {
 		builderWriteTree(t, f.worktree, targetTree)
 		builderGit(t, f.worktree, "add", "-A")
 		builderGit(t, f.worktree, "commit", "-m", "target")
-		return f, f.newCoordinator(t, idle)
+		c := f.newCoordinator(t, idle)
+		c.commitPassInLane = true // outside it no save waits for the pass
+		return f, c
 	}
 	// saveInEveryTurn queues an interactive build at the start of each turn.
 	saveInEveryTurn := func(t *testing.T, c *CheckoutCoordinator) (served chan error) {

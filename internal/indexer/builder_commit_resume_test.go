@@ -2500,6 +2500,7 @@ func TestCommitBuildYieldDuringPassAbandonsSafely(t *testing.T) {
 		builderGit(t, f.worktree, "commit", "-m", "target")
 
 		c := f.newCoordinator(t, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1})
+		c.commitPassInLane = true // a pass from outside is not stopped while it is written
 		// Cancel during pass via progress reporter seam before shadow drain completes.
 		var yielded atomic.Bool
 		var passCtx context.Context
@@ -2541,6 +2542,7 @@ func TestCommitBuildYieldDuringPassAbandonsSafely(t *testing.T) {
 		builderGit(t, f.worktree, "commit", "-m", "target")
 
 		c := f.newCoordinator(t, CheckoutCoordinatorConfig{Debounce: time.Hour, PollInterval: -1})
+		c.commitPassInLane = true // a pass from outside is not stopped while it is written
 		var yielded atomic.Bool
 		var passCtx context.Context
 		c.cycleBarrier = func(ctx context.Context) { passCtx = ctx }
