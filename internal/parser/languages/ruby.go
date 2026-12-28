@@ -28,11 +28,12 @@ const qRubyAll = `
   (module
     name: (constant) @mod.name) @mod.def
 
+  ; a method name can also be a setter or an operator: value=, ==, []
   (method
-    name: (identifier) @method.name) @method.def
+    name: (_) @method.name) @method.def
 
   (singleton_method
-    name: (identifier) @singleton.name) @singleton.def
+    name: (_) @singleton.name) @singleton.def
 
   (call
     method: (identifier) @req.method

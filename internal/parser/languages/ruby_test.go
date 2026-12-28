@@ -203,6 +203,39 @@ end
 	assert.True(t, names["class_method"])
 }
 
+func TestRubyExtractor_SetterAndOperatorMethods(t *testing.T) {
+	src := []byte(`
+class Money
+  def amount=(value)
+    @amount = normalize(value)
+  end
+  def ==(other) = other.amount == amount
+  def <=>(other) = amount <=> other.amount
+  def [](key); end
+  def []=(key, value); end
+  def +@; self end
+  def self.[](code); end
+  def self.default=(money); end
+end
+`)
+	result, err := NewRubyExtractor().Extract("money.rb", src)
+	require.NoError(t, err)
+
+	var names []string
+	for _, n := range nodesOfKind(result.Nodes, graph.KindMethod) {
+		names = append(names, n.Name)
+	}
+	assert.ElementsMatch(t, []string{"amount=", "==", "<=>", "[]", "[]=", "+@", "[]", "default="}, names)
+
+	var callers []string
+	for _, e := range edgesOfKind(result.Edges, graph.EdgeCalls) {
+		if e.To == "unresolved::normalize" {
+			callers = append(callers, e.From)
+		}
+	}
+	assert.Equal(t, []string{"money.rb::Money.amount="}, callers)
+}
+
 func TestRubyExtractor_DocAndVisibility(t *testing.T) {
 	src := []byte(`# Greeter handles welcomes.
 class Greeter
