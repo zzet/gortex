@@ -190,7 +190,11 @@ func (r *pendingTextRoot) read(ctx context.Context, relative string, afterRead f
 	// still have to be detected, rather than lending authority to mixed bytes.
 	key := pathkey.MutationKey(filepath.Join(r.root, relative))
 	if !mutationPathAdmitted(ctx, key) {
-		release, err := acquireMutationPathKey(ctx, key)
+		meta := mutationLockMetaFrom(ctx)
+		if meta.operation == "" {
+			meta.operation = "pending_text_read"
+		}
+		release, err := acquireMutationPathKeyWithMeta(ctx, key, meta)
 		if err != nil {
 			return nil, physicalReadEvidence{}, err
 		}

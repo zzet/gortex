@@ -85,6 +85,10 @@ const (
 	// resolving the current edit's target. The current edit has not written.
 	ErrCodeSymbolEditPending ErrorCode = "symbol_edit_pending"
 
+	// ErrCodeFileLockBusy reports that an exclusive file lock is held past half
+	// its max hold budget. The call did not write and can be retried shortly.
+	ErrCodeFileLockBusy ErrorCode = "file_lock_busy"
+
 	// ErrCodeFileNotIndexed — no symbols are indexed for the requested
 	// file (new / ignored / unsupported language). Recoverable.
 	ErrCodeFileNotIndexed ErrorCode = "file_not_indexed"
