@@ -146,3 +146,15 @@ func dirCoverageViaDaemon(path string, timeout time.Duration) (daemon.DirCoverag
 	}
 	return result, true
 }
+
+// symbolCallersViaDaemon asks the daemon which lines call the named functions
+// of path. The path is resolved daemon-side for the reason
+// fileCoverageViaDaemon documents.
+func symbolCallersViaDaemon(path string, symbols []daemon.CalledSymbol, timeout time.Duration) (daemon.SymbolCallersResult, bool) {
+	var result daemon.SymbolCallersResult
+	if err := controlRoundTrip(daemon.ControlSymbolCallers,
+		daemon.SymbolCallersParams{Path: path, Symbols: symbols}, &result, timeout); err != nil {
+		return daemon.SymbolCallersResult{}, false
+	}
+	return result, true
+}

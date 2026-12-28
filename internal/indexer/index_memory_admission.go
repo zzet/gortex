@@ -42,6 +42,8 @@ type indexMemoryAdmissionBudget struct {
 	bypasses   int
 	admissions uint64
 	queued     uint64
+	// offLane ends the pass that has memory from reserveOffLane.
+	offLane func()
 }
 
 type indexMemoryAdmissionWaiter struct {
@@ -51,9 +53,10 @@ type indexMemoryAdmissionWaiter struct {
 }
 
 type indexMemoryAdmissionLease struct {
-	budget *indexMemoryAdmissionBudget
-	weight int64
-	once   sync.Once
+	budget  *indexMemoryAdmissionBudget
+	weight  int64
+	offLane bool
+	once    sync.Once
 }
 
 type indexMemoryAdmissionStats struct {
@@ -184,6 +187,9 @@ func (budget *indexMemoryAdmissionBudget) acquire(
 	budget.waiters = append(budget.waiters, waiter)
 	budget.queued++
 	budget.grantWaitersLocked()
+	if !waiter.granted && budget.offLane != nil {
+		budget.offLane()
+	}
 	budget.mu.Unlock()
 
 	select {
@@ -215,6 +221,27 @@ func (budget *indexMemoryAdmissionBudget) acquire(
 		budget.mu.Unlock()
 		return nil, ctx.Err()
 	}
+}
+
+// reserveOffLane is acquire for the one pass outside the build lane. That pass
+// needs the lane before it can give its memory back, and whoever has the lane
+// may be the one that waits for memory. So it does not wait here (false: not at
+// once), and stop ends it as soon as another pass has to wait.
+func (budget *indexMemoryAdmissionBudget) reserveOffLane(weight int64, stop func()) (*indexMemoryAdmissionLease, bool) {
+	if budget == nil || budget.capacity <= 0 || weight <= 0 {
+		return nil, true
+	}
+	weight = min(weight, budget.capacity)
+	budget.mu.Lock()
+	defer budget.mu.Unlock()
+	if len(budget.waiters) > 0 || weight > budget.capacity-budget.used {
+		return nil, false
+	}
+	budget.used += weight
+	budget.admissions++
+	budget.peak = max(budget.peak, budget.used)
+	budget.offLane = stop
+	return &indexMemoryAdmissionLease{budget: budget, weight: weight, offLane: true}, true
 }
 
 // grantWaitersLocked admits the FIFO head when it fits. While it does not fit,
@@ -286,6 +313,11 @@ func (lease *indexMemoryAdmissionLease) Release() {
 		return
 	}
 	lease.once.Do(func() {
+		if lease.offLane {
+			lease.budget.mu.Lock()
+			lease.budget.offLane = nil
+			lease.budget.mu.Unlock()
+		}
 		lease.budget.release(lease.weight)
 	})
 }

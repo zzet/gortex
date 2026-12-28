@@ -141,6 +141,29 @@ func goBareNameReference(edge *graph.Edge, source *graph.Node, target string) bo
 	return false
 }
 
+// GoBareNameReference reports whether an unresolved edge is a Go bare-name
+// reference, one whose lookups ignore the kinds GoBareNameIgnores names. source
+// is the node the edge starts at. A caller that collects candidate files for a
+// later pass uses the two together to leave out files that pass never picks
+// from.
+func GoBareNameReference(edge *graph.Edge, source *graph.Node) bool {
+	return edge != nil && goBareNameReference(edge, source, graph.UnresolvedName(edge.To))
+}
+
+// GoBareNameSource reports whether an edge starts at the placeholder of a Go
+// bare name. Nothing looks such a source up: it moves to what the reference of
+// the same spelling at its line resolved to (placeholderSourceIndex), so it
+// means none of the kinds GoBareNameIgnores names either.
+func GoBareNameSource(edge *graph.Edge) bool {
+	return edge != nil && graph.PlaceholderSourceKind(edge.Kind) && strings.HasSuffix(edge.FilePath, ".go") &&
+		isGoIdentifier(graph.UnresolvedName(edge.From))
+}
+
+// GoBareNameIgnores reports whether kind is one of goBareNameIgnoredKinds.
+func GoBareNameIgnores(kind graph.NodeKind) bool {
+	return slices.Contains(goBareNameIgnoredKinds, kind)
+}
+
 // isGoIdentifier reports a nonempty name of ASCII letters, digits and
 // underscores: no selector, qualifier or placeholder prefix.
 func isGoIdentifier(name string) bool {

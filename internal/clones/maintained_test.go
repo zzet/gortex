@@ -1,6 +1,7 @@
 package clones
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"sort"
@@ -172,7 +173,7 @@ func TestStratifiedIndexDetectPairsWithStatsEquivalence(t *testing.T) {
 			for _, item := range items {
 				index.Add(item)
 			}
-			gotPairs, gotBuckets, gotBucketItems := index.DetectPairsWithStats(DefaultThreshold)
+			gotPairs, gotBuckets, gotBucketItems := index.DetectPairsWithStats(context.Background(), DefaultThreshold)
 			if !reflect.DeepEqual(wantPairs, gotPairs) {
 				t.Fatalf("retained detection differs from batch\nwant=%v\n got=%v", wantPairs, gotPairs)
 			}

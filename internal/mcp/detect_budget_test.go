@@ -608,7 +608,7 @@ func TestDetectEnvelopeGoldenShapes(t *testing.T) {
 		stack := newViewStack(t)
 		root := stack.worktreeRoot
 		require.NoError(t, os.MkdirAll(root, 0o755))
-		checkoutMutationGit(t, root, "init")
+		stack.initWorktreeGit(t)
 		checkoutMutationGit(t, root, "config", "user.name", "Gortex Test")
 		checkoutMutationGit(t, root, "config", "user.email", "test@gortex.invalid")
 		path := filepath.Join(root, "edit.go")

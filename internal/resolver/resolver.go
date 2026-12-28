@@ -659,6 +659,9 @@ type Resolver struct {
 	// ambiguity check against the layer beneath a sparse layer build. It is
 	// installed for that pass only (SetLowerLayerFieldLookup).
 	lowerLayerFields *lowerLayerFieldState
+	// lowerLayerMethods, when set, answers which other methods of a name the
+	// layer beneath a sparse layer build has (SetLowerLayerMethodLookup).
+	lowerLayerMethods *lowerLayerMethodState
 
 	// Shared by parallel resolution workers and the subsequent guard jobs.
 	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
@@ -855,8 +858,9 @@ type Resolver struct {
 	// SetWorkspaceMembership before ResolveAll runs.
 	workspaceMembers WorkspaceMembership
 
-	goModules                 map[string]string // tracked repo prefix → root go.mod module path
+	goModules                 map[string]string // folder of a go.mod in the graph → module path
 	goModulePaths             goModulePathIndex
+	goModuleRepos             goModuleRepos
 	goModuleReplacements      map[string][]GoModuleReplacement
 	goModuleReplacementLookup func() map[string][]GoModuleReplacement
 	crossWorkspaceLookup      CrossWorkspaceDepLookup
@@ -6137,8 +6141,10 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 	var foreignFallback *graph.Node
 	for _, c := range candidates {
 		crossRepo := callerRepo != "" && c.RepoPrefix != "" && c.RepoPrefix != callerRepo
-		if crossRepo && (modules[c.RepoPrefix] != "" || trackedImport) {
-			continue // a cross-repo module identity cannot fall back to a directory guess
+		if crossRepo {
+			if _, module := goModuleOf(modules, c.RepoPrefix, r.dirFor(c.FilePath)); module != "" || trackedImport {
+				continue // a cross-repo module identity cannot fall back to a directory guess
+			}
 		}
 		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod && c.Kind != graph.KindType && c.Kind != graph.KindInterface {
 			continue
@@ -7566,6 +7572,8 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		stats.Unresolved++
 		return
 	}
+
+	rawCandidates = r.withMethodsBelow(e, methodName, rawCandidates)
 
 	// Pass 0: import-reachability filter. Drop candidates whose package
 	// the caller's file does not import (or sit in). This collapses

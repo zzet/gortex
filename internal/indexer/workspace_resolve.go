@@ -1047,7 +1047,7 @@ func (mi *MultiIndexer) resolveIncomingGoModules(repo string) error {
 }
 
 func (mi *MultiIndexer) resolveIncomingGoModulesTracked(repo string) (bool, error) {
-	if mi.graph == nil || len(mi.graph.RepoPrefixes()) < 2 || mi.trackedGoModules()[repo] == "" {
+	if mi.graph == nil || len(mi.graph.RepoPrefixes()) < 2 || !hasGoModule(mi.trackedGoModules(), repo) {
 		return false, nil
 	}
 	cr := mi.newCrossRepoResolver()
@@ -1235,7 +1235,7 @@ func (mi *MultiIndexer) postPublishGoModulesForRecovery(ctx context.Context, idx
 	if idx.deferResolve.Load() {
 		return total, nil // the batch's shared pass owns resolution
 	}
-	if mi.graph != nil && len(mi.graph.RepoPrefixes()) >= 2 && mi.trackedGoModules()[prefix] != "" {
+	if mi.graph != nil && len(mi.graph.RepoPrefixes()) >= 2 && hasGoModule(mi.trackedGoModules(), prefix) {
 		cr := mi.newCrossRepoResolver()
 		res, err := cr.ResolveGoModuleIncomingForScope(prefix)
 		total.Merge(res)

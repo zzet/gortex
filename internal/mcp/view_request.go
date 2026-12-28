@@ -2793,6 +2793,7 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 	// the whole read is over and the pin is still held.
 	s.markBaseCorpusChange(view)
 	fields := viewRiderFields(view)
+	applyProvenFreshness(res, fields)
 	res = mergeFreshnessResultMeta(res, fields)
 	if res != nil && res.Meta != nil {
 		if combined, ok := res.Meta.AdditionalFields["freshness"].(map[string]any); ok {

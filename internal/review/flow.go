@@ -408,7 +408,7 @@ func mainAndRelocate(ctx context.Context, g graph.Reader, gen LLMGen, opts Optio
 	for _, c := range cands {
 		rule := ruleForFile(opts.Rules, c.File)
 		f := candidateToFinding(c, rule)
-		anchor := LocateFinding(ctx, gen, plan.view, &f, c.Snippet)
+		anchor := LocateFinding(ctx, gen, plan.view.packView(), &f, c.Snippet)
 		if !anchor.Located() {
 			dropped++
 			continue

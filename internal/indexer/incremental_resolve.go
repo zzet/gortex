@@ -174,6 +174,20 @@ func poisonUnresolvedJSReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge) {
 	}
 }
 
+// pythonImportSeenKey marks that a caller had a call through the import path of
+// qualifier q. No reference has an empty name, so no lookup takes the mark for
+// a binding.
+func pythonImportSeenKey(e *graph.Edge, q bindingQualifier) reuseKey {
+	return reuseKey{from: e.From, kind: e.Kind, qualifier: q.reuseKey()}
+}
+
+// notePythonImport records the import path of a prior call, bound or not.
+func notePythonImport(reuse map[reuseKey]*reuseVal, e *graph.Edge) {
+	if e.Kind == graph.EdgeCalls && stringMeta(e.Meta, "py_import_path") != "" {
+		poisonReuse(reuse, pythonImportSeenKey(e, edgeBindingQualifier(e)))
+	}
+}
+
 // recordReuseEdge records one resolved out-edge under its reuse keys.
 // includeSemanticMeta keeps the bind's confirmation provenance; only a
 // caller that later strips or prunes it per stage passes true.
@@ -378,7 +392,27 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 	if name == "" {
 		return nil
 	}
-	v := reuse[reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: edgeBindingQualifier(e).reuseKey(), name: name}]
+	q := edgeBindingQualifier(e)
+	key := reuseKey{from: e.From, kind: e.Kind, recv: recv, qualifier: q.reuseKey(), name: name}
+	v, known := reuse[key]
+	if !known && q.pythonImport != "" {
+		// The type check adds the method that `Class.method()` calls as a link
+		// of its own, without the import path. It still holds if the caller
+		// used the same import before.
+		if _, same := reuse[pythonImportSeenKey(e, q)]; same {
+			q.pythonImport, q.pythonAttr = "", false
+			key.qualifier = q.reuseKey()
+			v = reuse[key]
+		}
+	}
+	if !known && recv != "" {
+		// The type check also adds the method of a call that the rules for names
+		// have left open, without the receiver type of the call. The method has it.
+		key.recv = ""
+		if added := reuse[key]; added != nil && added.origin == graph.OriginLSPResolved && stringMeta(added.target.Meta, "receiver") == recv {
+			v = added
+		}
+	}
 	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v.semanticMeta) || slices.Contains(v.openAt, e.Line)) {
 		return nil
 	}
@@ -513,6 +547,7 @@ func captureIncrementalState(g graph.Store, graphPath string) (reuse map[reuseKe
 			if e == nil || e.To == "" || canonicalPartialForeignEdge(n, e) {
 				continue
 			}
+			notePythonImport(reuse, e)
 			if graph.IsUnresolvedTarget(e.To) {
 				prior := *e
 				priorUnresolved = append(priorUnresolved, &prior)
@@ -859,7 +894,7 @@ func edgeReceiverType(e *graph.Edge) string {
 // an unresolved target has been replaced by a symbol ID.
 type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
-	storeBinding, refContext, csharpReceiver          string
+	storeBinding, refContext, staticReceiver          string
 	rustParentGlob                                    bool
 	// Resolution replaces the extern target with a node ID. Keep the Python
 	// import path so a different module's same-named symbol gets a fresh lookup.
@@ -880,7 +915,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
-		csharpReceiver:   csharpReceiver(e),
+		staticReceiver:   staticReceiver(e),
 		pythonImport:     stringMeta(e.Meta, "py_import_path"),
 		pythonAttr:       e.Meta["py_import_attr"] == true,
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
@@ -888,13 +923,20 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 	}
 }
 
-// csharpReceiver returns what stands before the member in a C# call, if the file does not
-// tell its type. That may be the name of a class. StringAssert.AreEqual of the repository
-// and Assert.AreEqual of a library are then two calls, and only the first has a target.
-func csharpReceiver(e *graph.Edge) string {
-	switch path.Ext(e.FilePath) {
-	case ".cs", ".razor", ".cshtml":
+// staticReceiver separates same-named methods when the extractor knows the
+// receiver spelling but not its type. JS and TS also stamp receiver_name on
+// local variables: renaming one must not discard a confirmed call.
+func staticReceiver(e *graph.Edge) string {
+	if e.Meta == nil {
+		return ""
+	}
+	switch ExtractorLangForFile(e.FilePath) {
+	case "csharp", "java", "kotlin", "python":
 		return stringMeta(e.Meta, "receiver_name")
+	case "ruby":
+		return stringMeta(e.Meta, "recv_const")
+	case "php":
+		return stringMeta(e.Meta, "scope_kind")
 	}
 	return ""
 }
@@ -908,7 +950,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.csharpReceiver, q.pythonImport} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}

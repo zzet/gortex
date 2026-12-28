@@ -58,6 +58,16 @@ type RepoMetadata struct {
 	// needs this remembered flag to know a vanished root was a
 	// worktree and may be garbage-collected.
 	IsWorktree bool
+	// fullIndex is the LastIndexTime of the last pass over the whole
+	// repository. Zero if that was this one.
+	fullIndex time.Time
+}
+
+func (m *RepoMetadata) fullIndexTime() time.Time {
+	if m.fullIndex.IsZero() {
+		return m.LastIndexTime
+	}
+	return m.fullIndex
 }
 
 // repositoryUntrackState is the process-local continuation for one
@@ -144,6 +154,7 @@ type MultiIndexer struct {
 	goModuleReplacements          map[string][]resolver.GoModuleReplacement
 	goModuleFiles                 map[string]goModuleFileStamp
 	goModuleRoots                 map[string]string
+	goModuleNested                map[string]*goNestedModules
 	goModuleReplacementGeneration uint64
 	goModuleStampedAt             time.Time
 	goModuleRules                 map[string][]resolver.CrossWorkspaceDepRule
@@ -3508,7 +3519,7 @@ func (idx *Indexer) installGoResolverContext() {
 		// so read them at callback time. The cold cache uses the shared
 		// tracked snapshot once this repository owns its identity and avoids
 		// rereading/cloning the manifest on every resolution.
-		return cold.lookupModules(mi, idx.repoPrefix, idx.rootPath)
+		return mi.withUnpublishedGoModules(idx, cold.lookupModules(mi, idx.repoPrefix, idx.rootPath))
 	})
 	idx.resolver.SetGoModuleReplacementLookup(func() map[string][]resolver.GoModuleReplacement {
 		// Cold resolution precedes publication of this caller's root; the
@@ -3536,8 +3547,9 @@ func (idx *Indexer) installGoResolverContext() {
 	})
 }
 
-// trackedGoModules caches root identities by config revision and root go.mod
-// stat. Configured roots keep cold-shadow imports recognizable before publish.
+// trackedGoModules caches module identities by config revision and go.mod stat,
+// keyed by the go.mod's folder in the graph. Configured roots keep cold-shadow
+// imports recognizable before publish.
 func (mi *MultiIndexer) trackedGoModules() map[string]string {
 	view := mi.goModuleSnapshotView()
 	return view.modules
@@ -3594,19 +3606,21 @@ func (mi *MultiIndexer) goModuleSnapshotView() goModuleSnapshotView {
 			roots[config.ResolvePrefix(entry)] = entry.Path
 		}
 	}
-	for prefix, meta := range mi.AllMetadata() {
+	metadata := mi.AllMetadata()
+	for prefix, meta := range metadata {
 		if meta != nil && meta.RootPath != "" {
 			roots[prefix] = meta.RootPath
 		}
 	}
-	files := make(map[string]goModuleFileStamp, len(roots))
-	for prefix, root := range roots {
-		files[prefix] = goModuleRootStamp(root)
+	folders := mi.goModuleFoldersLocked(roots, metadata)
+	files := make(map[string]goModuleFileStamp, len(folders))
+	for folder, dir := range folders {
+		files[folder] = goModuleRootStamp(dir)
 	}
 	if mi.goModuleCache != nil && mi.goModuleRevision == revision && mi.goModuleRepoCount == count && maps.Equal(mi.goModuleFiles, files) && !goModuleStampsRacy(mi.goModuleFiles, mi.goModuleStampedAt) {
 		return mi.currentGoModuleSnapshotViewLocked()
 	}
-	modules := readTrackedGoModules(roots)
+	modules := readTrackedGoModules(folders)
 	replacements := mi.readGoModuleReplacements(roots)
 	sameReplacements := maps.EqualFunc(replacements, mi.goModuleReplacements, slices.Equal[[]resolver.GoModuleReplacement])
 	if !goModuleRootsEqual(files, mi.goModuleFiles) {
@@ -3656,13 +3670,14 @@ func goModuleStampsRacy(files map[string]goModuleFileStamp, stampedAt time.Time)
 	return false
 }
 
-func readTrackedGoModules(roots map[string]string) map[string]string {
-	modules := make(map[string]string, len(roots))
-	for prefix, root := range roots {
-		if module := readGoModModule(root); module != "" {
-			modules[prefix] = module
+func readTrackedGoModules(folders map[string]string) map[string]string {
+	modules := make(map[string]string, len(folders))
+	for folder, dir := range folders {
+		if name := readGoModModule(dir); name != "" {
+			modules[folder] = name
 		}
 	}
+	dropUnusableGoModules(modules)
 	return modules
 }
 
@@ -4075,6 +4090,7 @@ func (mi *MultiIndexer) incrementalEvictRepoRaw(repoPrefix, path string) (nodesR
 	fileMtimes := idx.publishFileMtimes()
 	mi.mu.Lock()
 	mi.repos[repoPrefix] = &RepoMetadata{
+		fullIndex:     meta.fullIndexTime(),
 		RepoPrefix:    repoPrefix,
 		RootPath:      meta.RootPath,
 		Identity:      meta.Identity,
@@ -4132,11 +4148,7 @@ func (mi *MultiIndexer) incrementalReindexRepoRawMode(repoPrefix string, paths [
 		finishTopologyMutation(topology.changed || topology.unknown, topology.repoFrontier())
 	}()
 
-	if touchesGoModule(paths) {
-		mi.goModuleMu.Lock()
-		mi.goModuleChecked = time.Time{}
-		mi.goModuleMu.Unlock()
-	}
+	mi.noteSavedGoModules(idx, repoPrefix, meta, paths)
 	var own *catchupWork
 	result, err := idx.applyAndRunCatchup(meta.RootPath, paths, mode, topology, func(work *catchupWork) *catchupRun {
 		own = work
@@ -4150,7 +4162,7 @@ func (mi *MultiIndexer) incrementalReindexRepoRawMode(repoPrefix string, paths [
 	}
 	if result.catchupParked {
 		// The parked tail publishes the metadata again with its own counts.
-		mi.publishIncrementalRepoMetadata(repoPrefix, idx, result)
+		mi.publishIncrementalRepoMetadata(repoPrefix, idx, result, len(paths) == 0)
 	}
 	if edits := mode.sourceEditReads; edits != nil && own != nil {
 		edits.tailErr = own.batch.resolution.catchupErr
@@ -4165,8 +4177,9 @@ func (mi *MultiIndexer) incrementalReindexRepoRawMode(repoPrefix string, paths [
 }
 
 // publishIncrementalRepoMetadata records one incremental pass's counts and
-// file mtimes as the repository's live metadata.
-func (mi *MultiIndexer) publishIncrementalRepoMetadata(repoPrefix string, idx *Indexer, result *IndexResult) {
+// file mtimes as the repository's live metadata. wholeRepo is set for a pass
+// that walked the repository instead of naming its files.
+func (mi *MultiIndexer) publishIncrementalRepoMetadata(repoPrefix string, idx *Indexer, result *IndexResult, wholeRepo bool) {
 	fileMtimes := idx.publishFileMtimes()
 	mi.mu.Lock()
 	defer mi.mu.Unlock()
@@ -4174,7 +4187,12 @@ func (mi *MultiIndexer) publishIncrementalRepoMetadata(repoPrefix string, idx *I
 	if meta == nil {
 		return
 	}
+	var fullIndex time.Time
+	if !wholeRepo {
+		fullIndex = meta.fullIndexTime()
+	}
 	mi.repos[repoPrefix] = &RepoMetadata{
+		fullIndex:     fullIndex,
 		RepoPrefix:    repoPrefix,
 		RootPath:      meta.RootPath,
 		Identity:      meta.Identity,
@@ -4210,7 +4228,7 @@ func (mi *MultiIndexer) startRepoCatchup(repoPrefix string, idx *Indexer, work *
 			run.frontier = tail.crossRepoFrontier
 		}
 		mtimes := work.batch.publicationStamps().beginPatchLap(patchMtimes)
-		mi.publishIncrementalRepoMetadata(repoPrefix, idx, result)
+		mi.publishIncrementalRepoMetadata(repoPrefix, idx, result, work.wholeRepo)
 		mtimes.end()
 
 		work.batch.includeParentRebinds(&result.DerivedInvalidation)

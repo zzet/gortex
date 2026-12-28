@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"bytes"
 	"regexp"
 	"strings"
 
@@ -54,6 +55,7 @@ func (e *CobolExtractor) Extensions() []string {
 }
 
 func (e *CobolExtractor) Extract(filePath string, src []byte) (*parser.ExtractionResult, error) {
+	src = cobolBlankComments(src)
 	lines := strings.Split(string(src), "\n")
 	result := &parser.ExtractionResult{}
 
@@ -208,6 +210,56 @@ func (e *CobolExtractor) addCall(result *parser.ExtractionResult, from, to, file
 		From: from, To: to, Kind: graph.EdgeCalls,
 		FilePath: filePath, Line: line,
 	})
+}
+
+// cobolBlankComments returns src with its comments replaced by spaces, so that
+// a commented-out COPY, CALL or PERFORM is not taken for a statement. Offsets
+// and line numbers stay the same. A comment is a whole line with '*' or '/' in
+// the indicator column (col 7) or with '*' as its first character, or the rest
+// of a line after `*>` outside a literal.
+func cobolBlankComments(src []byte) []byte {
+	out := bytes.Clone(src)
+	for start := 0; start < len(out); {
+		end := len(out)
+		if i := bytes.IndexByte(out[start:], '\n'); i >= 0 {
+			end = start + i
+		}
+		line := out[start:end]
+		if i := cobolCommentStart(line); i >= 0 {
+			for ; i < len(line); i++ {
+				if line[i] != '\r' {
+					line[i] = ' '
+				}
+			}
+		}
+		start = end + 1
+	}
+	return out
+}
+
+// cobolCommentStart returns the index at which the comment of a line starts,
+// or -1 when the line has none.
+func cobolCommentStart(line []byte) int {
+	if len(line) >= 7 && (line[6] == '*' || line[6] == '/') {
+		return 0
+	}
+	if bytes.HasPrefix(bytes.TrimLeft(line, " \t"), []byte("*")) {
+		return 0
+	}
+	var quote byte
+	for i, c := range line {
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '*' && i+1 < len(line) && line[i+1] == '>':
+			return i
+		}
+	}
+	return -1
 }
 
 // cobolStripLine returns the meaningful content of a COBOL source line:

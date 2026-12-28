@@ -296,6 +296,8 @@ func TestCrossRepoResolveAll_OnlyDeclarationGetsItsLink(t *testing.T) {
 		{"java call", "java", ".java", "*.Refresh", graph.KindMethod, "", main, second},
 		{"java call on an own type", "java", ".java", "*.Refresh", graph.KindMethod, "Page", main, second},
 		{"java call on an outside type", "java", ".java", "*.Refresh", graph.KindMethod, "Logger", open, open},
+		{"python function", "python", ".py", "Refresh", graph.KindFunction, "", open, open},
+		{"python function of a module", "python", ".py", "*.Refresh", graph.KindFunction, "", second, second},
 		{"python function named like a method", "python", ".py", "Refresh", graph.KindMethod, "", open, open},
 		{"typescript member call", "typescript", ".ts", "*.Refresh", graph.KindMethod, "", open, open},
 		{"go function", "go", ".go", "Refresh", graph.KindFunction, "", open, open},
@@ -741,6 +743,77 @@ func TestCrossRepoResolveAll_PythonObjectMethodCallSkipsFunctions(t *testing.T) 
 				want = target
 			}
 			assert.Equal(t, want, edge.To)
+		})
+	}
+}
+
+// A call whose receiver type has the name of several types goes to the method of the
+// one that the caller's file declares, or that is in a folder which the file is in or
+// imports from. If that doesn't leave exactly one, the call stays open.
+func TestCrossRepoResolveAll_MethodOfVisibleType(t *testing.T) {
+	const caller = "repo/ui/use"
+	for _, tc := range []struct {
+		name, lang, ext string
+		types           []string // files that declare the type Server with the method Halt
+		imports         []string
+		want            string
+	}{
+		{"one type", "go", ".go", []string{"repo/a/a"}, nil, "repo/a/a"},
+		{"no import of either", "go", ".go", []string{"repo/a/a", "repo/b/b"}, nil, ""},
+		{"import of another folder", "go", ".go", []string{"repo/a/a", "repo/b/b"}, []string{"repo/c/c"}, ""},
+		{"import of one", "go", ".go", []string{"repo/a/a", "repo/b/b"}, []string{"repo/b/b"}, "repo/b/b"},
+		{"import of both", "go", ".go", []string{"repo/a/a", "repo/b/b"}, []string{"repo/a/a", "repo/b/b"}, ""},
+		{"own folder", "go", ".go", []string{"repo/a/a", "repo/ui/ui"}, nil, "repo/ui/ui"},
+		{"own folder for each platform", "go", ".go", []string{"repo/a/a", "repo/ui/ui_linux", "repo/ui/ui_windows"}, nil, "repo/ui/ui_linux"},
+		{"python import of one", "python", ".py", []string{"repo/a/a", "repo/b/b"}, []string{"repo/b/b"}, "repo/b/b"},
+		{"python own file", "python", ".py", []string{"repo/ui/other", "repo/ui/use"}, nil, "repo/ui/use"},
+		{"python two files of a folder", "python", ".py", []string{"repo/b/b", "repo/b/c"}, []string{"repo/b/b"}, ""},
+		{"java import of the type", "java", ".java", []string{"repo/b/Server", "repo/b/Token", "repo/ui/Token"}, []string{"external::b/Server"}, "repo/b/Server"},
+		{"java import of a nested type", "java", ".java", []string{"repo/b/Server", "repo/b/Token"}, []string{"external::b/Token/Server"}, "repo/b/Token"},
+		{"java import of another member", "java", ".java", []string{"repo/b/Server", "repo/b/Token"}, []string{"external::b/Token/other"}, ""},
+		{"two types of another repository", "go", ".go", []string{"lib/a/a", "lib/b/b"}, []string{"lib/c/c"}, ""},
+		{"import of one from another repository", "go", ".go", []string{"lib/a/a", "lib/b/b"}, []string{"lib/b/b"}, "lib/b/b"},
+		{"own types come first", "go", ".go", []string{"repo/a/a", "repo/b/b", "lib/b/b"}, []string{"lib/b/b"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := graph.New()
+			add := func(file, name string, kind graph.NodeKind, line int, meta map[string]any) string {
+				repo, _, _ := strings.Cut(file, "/")
+				path := file + tc.ext
+				g.AddNode(&graph.Node{ID: path, Kind: graph.KindFile, Name: path, FilePath: path, Language: tc.lang, RepoPrefix: repo})
+				id := path + "::" + name
+				g.AddNode(&graph.Node{ID: id, Kind: kind, Name: name[strings.Index(name, ".")+1:], FilePath: path, StartLine: line, Language: tc.lang, RepoPrefix: repo, Meta: meta})
+				return id
+			}
+			use := add(caller, "Use", graph.KindFunction, 1, nil)
+			for _, file := range tc.types {
+				add(file, "Server.Halt", graph.KindMethod, 5, map[string]any{"receiver": "Server"})
+				overload := add(file, "Server.Halt_L9", graph.KindMethod, 9, map[string]any{"receiver": "Server"})
+				g.GetNode(overload).Name = "Halt"
+			}
+			for i, file := range tc.imports {
+				if strings.HasPrefix(file, "external::") {
+					g.AddEdge(&graph.Edge{From: caller + tc.ext, To: file, Kind: graph.EdgeImports, FilePath: caller + tc.ext, Line: i + 1})
+					continue
+				}
+				add(file, "Other", graph.KindFunction, 1, nil)
+				repo, _, _ := strings.Cut(file, "/")
+				g.AddEdge(&graph.Edge{From: caller + tc.ext, To: file + tc.ext, Kind: graph.EdgeImports, FilePath: caller + tc.ext, Line: i + 1, CrossRepo: repo != "repo"})
+			}
+			g.AddEdge(&graph.Edge{From: use, To: "unresolved::*.Halt", Kind: graph.EdgeCalls, FilePath: caller + tc.ext, Line: 20, Meta: map[string]any{"receiver_type": "Server"}})
+
+			NewCrossRepo(g).ResolveAll()
+			want := "unresolved::*.Halt"
+			if tc.want != "" {
+				want = tc.want + tc.ext + "::Server.Halt"
+			}
+			var got []string
+			for _, e := range g.GetOutEdges(use) {
+				if e.Kind == graph.EdgeCalls {
+					got = append(got, e.To)
+				}
+			}
+			assert.Equal(t, []string{want}, got)
 		})
 	}
 }

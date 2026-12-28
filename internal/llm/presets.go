@@ -131,6 +131,18 @@ var gatewayPresets = map[string]CustomProvider{
 		SchemaMode:    "json_schema",
 		PromptProfile: "frontier",
 	},
+	// HaryAI (https://haryai.com/en/docs/api) is a third-party
+	// OpenAI-compatible gateway; model ids are bare (list: GET /v1/models,
+	// needs the key). The default model reasons by default, which can spend
+	// the whole 192-token expand budget before any JSON; "none" turns that off.
+	"haryai": {
+		BaseURL:         "https://api.haryai.com/v1",
+		Model:           "gpt-6-luna",
+		APIKeyEnv:       "HARYAI_API_KEY",
+		SchemaMode:      "json_schema",
+		PromptProfile:   "frontier",
+		ReasoningEffort: "none",
+	},
 	// Hopscotch (https://docs.hopscotchlabs.ai/integrations/overview) is an
 	// OpenAI-compatible LLM router; model ids are pinned "provider/model"
 	// (a bare id is rejected; list: GET /v1/models, needs the key).

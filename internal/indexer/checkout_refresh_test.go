@@ -924,6 +924,30 @@ func TestCheckoutMutationConcurrentAdmissionIsBoundedByCaller(t *testing.T) {
 	}
 }
 
+// The caller's deadline can also end in a catalog read before or after the wait
+// for the lock. Only that end is busy: a moved checkout stays stale, and a limit
+// of a single step is not the caller's.
+func TestCheckoutMutationDeadlineInAnyStepIsBusy(t *testing.T) {
+	f, _, l := newCheckoutMutationFixture(t)
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	m, err := l.BeginCheckoutMutation(expired, f.checkoutID, f.worktree, f.route().RouteEpoch)
+	if m != nil {
+		m.Close()
+		t.Fatal("admitted after the deadline")
+	}
+	if !errors.Is(err, ErrCheckoutMutationBusy) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the end of the caller's deadline is not reported as busy: %v", err)
+	}
+	stale := fmt.Errorf("%w: %w", ErrCheckoutMutationStale, context.DeadlineExceeded)
+	if errors.Is(checkoutMutationDeadlineBusy(expired, stale), ErrCheckoutMutationBusy) {
+		t.Fatal("a moved checkout is reported as busy")
+	}
+	if errors.Is(checkoutMutationDeadlineBusy(t.Context(), context.DeadlineExceeded), ErrCheckoutMutationBusy) {
+		t.Fatal("a step's own limit is reported as the caller's")
+	}
+}
+
 func BenchmarkCheckoutRefreshAdmission(b *testing.B) {
 	f, c, l := newCheckoutMutationFixture(b)
 	checkout, _, err := l.catalog.GetCheckout(context.Background(), f.checkoutID)

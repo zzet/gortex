@@ -75,6 +75,10 @@ func (r *Resolver) SetIncrementalSkip(priorUnresolved []*graph.Edge) {
 // binds it to the caller's own file while an annotation-typed call with the
 // same bare receiver type may stay unresolved, so an unresolved annotated
 // call must not make a self call of the same name look like a carry-over.
+//
+// A Python call keeps the import it goes through (py_import_path, as the
+// saved-binding reuse key does): an open `session.post()` says nothing about
+// `post()` imported from requests, or about `requests.post()` (#3045).
 func (r *Resolver) edgeShape(e *graph.Edge) string {
 	name := graph.UnresolvedName(e.To)
 	if !strings.HasSuffix(e.FilePath, ".go") {
@@ -83,6 +87,12 @@ func (r *Resolver) edgeShape(e *graph.Edge) string {
 	recv := edgeReceiverType(e)
 	if self, _ := e.Meta["receiver_self"].(bool); self {
 		recv += "\x1fself"
+	}
+	if imp, _ := e.Meta["py_import_path"].(string); imp != "" {
+		recv += "\x1fpy:" + imp
+		if attr, _ := e.Meta["py_import_attr"].(bool); attr {
+			recv += "\x1fattr"
+		}
 	}
 	return e.From + "\x1f" + string(e.Kind) + "\x1f" + recv + "\x1f" + name
 }

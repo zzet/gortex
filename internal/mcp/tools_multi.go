@@ -13,6 +13,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"go.uber.org/zap"
 
+	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/pathkey"
@@ -33,7 +34,7 @@ func (s *Server) registerMultiRepoTools() {
 			mcp.WithDescription("Add a repository to the tracked workspace at runtime. Indexes immediately and persists to config."),
 			mcp.WithString("path", mcp.Required(), mcp.Description("Absolute path to repository. From an agent session it must be a git repository root outside home's hidden directories and system trees.")),
 			mcp.WithString("name", mcp.Description("Optional repo prefix override")),
-			mcp.WithBoolean("as_worktree", mcp.Description("Track a linked git worktree as an independent instance (derived `<base>@<workspace>` prefix) even when its repo is already tracked elsewhere. Auto-detected when the worktree's .gortex.yaml declares a different workspace; set this to force it.")),
+			mcp.WithBoolean("as_worktree", mcp.Description("Track a linked git worktree as an independent instance (derived `<base>@<workspace>` prefix, from the workspace its .gortex.yaml declares or else its branch). Required when its repo is already tracked or configured: such a worktree is served automatically over that checkout, so the track is refused without this.")),
 			mcp.WithBoolean("force", mcp.Description("Track even when the path is the home directory, a non-repository ancestor of it, or a filesystem root (refused by default to avoid an unbounded crawl); records allow_broad_root on the entry. Operator channel only — refused for agent sessions, since the tracked-root set is the file-access boundary.")),
 		),
 		s.handleTrackRepository,
@@ -154,6 +155,17 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 			}
 		}
 	}
+	// A linked worktree of a family that is already tracked or configured is
+	// served automatically over that family. Refuse to build it a separate
+	// graph unless as_worktree asks for one, the same rule `gortex track`
+	// applies, for agent sessions and the operator channel alike (#935). A
+	// worktree that is itself tracked or configured is not refused, so a
+	// re-track still reads its current state.
+	if !entry.AsWorktree {
+		if refusal := s.linkedWorktreeTrackRefusal(ctx, absPath); refusal != "" {
+			return mcp.NewToolResultError(refusal), nil
+		}
+	}
 	key := trackRequestKey(absPath, entry)
 	if result, err, found := s.storedTrackOutcome(ctx, req, path, entry, key); found {
 		return result, err
@@ -244,6 +256,34 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 			"detail": "initial index is still running server-side and is no longer bound to this request; call track again to read the tracked result",
 		})
 	}
+}
+
+// linkedWorktreeTrackRefusal returns why absPath must not be tracked as a
+// separate graph, or "" when it may be: absPath is a linked worktree whose
+// family is represented by a tracked or configured root, and absPath is not
+// itself one of those roots. The refusal names as_worktree and, when the view
+// can be explained, its current state.
+func (s *Server) linkedWorktreeTrackRefusal(ctx context.Context, absPath string) string {
+	target := pathkey.CanonicalExistingRoot(absPath)
+	if !indexer.ResolveWorktree(target).IsWorktree {
+		return ""
+	}
+	roots := agents.FamilyRepoRoots(s.trackedRepoRoots(), s.multiIndexer.ConfiguredRepoRoots())
+	family := agents.LinkedWorktreeFamily(target, roots)
+	if family == "" {
+		return ""
+	}
+	refusal := agents.LinkedWorktreeTrackRefusal(target, family, "as_worktree: true")
+	if s.lifecycle != nil {
+		if view, err := s.lifecycle.ExplainView(ctx, target); err == nil {
+			route := "none"
+			if view.Route != nil {
+				route = view.Route.State
+			}
+			refusal += "\n" + agents.ExplainViewSummary(view.CheckoutState, view.EffectiveMode, route, view.Reason)
+		}
+	}
+	return refusal
 }
 
 // agentTrackRootRefusal is the extra root policy for an agent session's track
