@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -19,12 +18,13 @@ import (
 func TestGoRootPackageUsesRelinkAfterASave(t *testing.T) {
 	const declared = "package root\n\ntype R struct{}\n\nfunc F() {}\n"
 	base := map[string]string{
-		"r.go":     declared,
-		"b.go":     "package root\n\nfunc B() {}\n",
-		"cmd/m.go": goSelectorUse("main", "example.com/root"),
-		"cmd/s.go": "package main\n\nimport _ \"example.com/root/sub\"\n",
-		"sub/s.go": "package sub\n",
-		"out/m.go": goSelectorUse("main", "github.com/o/root"), // an outside package with the same last path part
+		"r.go":      declared,
+		"r_test.go": goSelectorUse("root_test", "example.com/root"),
+		"b.go":      "package root\n\nfunc B() {}\n",
+		"cmd/m.go":  goSelectorUse("main", "example.com/root"),
+		"cmd/s.go":  "package main\n\nimport _ \"example.com/root/sub\"\n",
+		"sub/s.go":  "package sub\n\ntype R struct{}\n\nfunc F() {}\n", // the same names in another package
+		"out/m.go":  goSelectorUse("main", "github.com/o/root"),        // an outside package with the same last path part
 	}
 	type step map[string]string // file -> body, "" deletes the file
 	for i := range maxGuessedImporters + 1 {
@@ -66,16 +66,16 @@ func TestGoRootPackageUsesRelinkAfterASave(t *testing.T) {
 				require.NoError(t, err)
 			}
 			_, fresh := fnValueSQLiteMultiIndexer(t, dir)
-			require.Equal(t, usesOutsideRoot(fresh), usesOutsideRoot(store))
+			require.Equal(t, rootImporterLinks(fresh), rootImporterLinks(store))
 		})
 	}
 }
 
-// usesOutsideRoot counts the links of the files that are not in the root folder.
-func usesOutsideRoot(g graph.Store) map[string]int {
+// rootImporterLinks counts the links of every file that is not in the root package itself.
+func rootImporterLinks(g graph.Store) map[string]int {
 	got := map[string]int{}
 	for _, e := range g.AllEdges() {
-		if strings.Contains(strings.TrimPrefix(e.FilePath, "repo/"), "/") {
+		if e.FilePath != "" && e.FilePath != "repo/r.go" && e.FilePath != "repo/b.go" {
 			got[fmt.Sprint(e.Kind, " ", e.From, " -> ", e.To, " ", e.Origin, " ", e.Confidence)]++
 		}
 	}

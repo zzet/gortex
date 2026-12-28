@@ -507,7 +507,13 @@ func (r *Resolver) tryResolvePreservedGoSelector(e *graph.Edge, funcName string,
 	caller := r.callerRepoPrefix(e)
 	if !r.resolveGoModuleExtern(&probe, importPath, caller, gate.filterNodes(candidates), stats) {
 		if !r.bindGoRootPackage(&probe, importPath, caller, candidates, gate) {
-			return false
+			if r.goModules[caller] != "" || trackedGoImport(r.goModulePaths, importPath) {
+				return false
+			}
+			// No file of the root package has the name now. By its name alone, the
+			// use would go to another package and stay there.
+			stats.Unresolved++
+			return true
 		}
 		stats.Resolved++
 	}
