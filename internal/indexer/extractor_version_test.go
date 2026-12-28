@@ -623,6 +623,21 @@ func TestClojureExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 }
 
+func TestRacketExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"dir/file.rkt", "dir/file.rktl", "dir/file.rktd", "dir/file.scrbl"} {
+		if got := ExtractorLangForFile(path); got != "racket" {
+			t.Fatalf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|racket@2") {
+			t.Fatalf("salt of %s: got %q", path, got)
+		}
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "racket"))
+	if !reflect.DeepEqual(got, []string{"racket"}) {
+		t.Fatalf("an index without a racket version must restage racket only: got %v", got)
+	}
+}
+
 func TestJupyterExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	for _, path := range []string{"nb/analysis.ipynb", "export.dbc"} {
 		if got := ExtractorLangForFile(path); got != "jupyter" {
