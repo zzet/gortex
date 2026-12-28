@@ -928,8 +928,8 @@ func (w *Watcher) startNativeAttempt(
 		// This does not reduce the inotify watch count on Linux: the
 		// backend's recursive walk adds a watch per subdirectory without
 		// consulting the filter (fswatcher watcher_linux_inotify.go), and
-		// the filter is applied only on the event path. Cutting the watch
-		// count needs a change upstream.
+		// the filter is applied only on the event path. Skipping excluded
+		// folders in that walk would cut the count.
 		opts = append(opts, fswatcher.WithPath(root.reported, fswatcher.WithPathFilter(filter)))
 	}
 	w.watchRoots.Store(&roots)
