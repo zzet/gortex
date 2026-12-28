@@ -11,8 +11,7 @@ import (
 	"github.com/zzet/gortex/internal/graphpath"
 )
 
-// SymbolCallers lists the files and lines that call the named functions of
-// one file.
+// SymbolCallers lists the files that call the named functions of one file.
 //
 // The PostToolUse hook tells an agent its edit broke these calls, so it is
 // answered only from the graph of Path's own working copy: a fallback graph
@@ -67,10 +66,15 @@ func (c *realController) SymbolCallers(ctx context.Context, p daemon.SymbolCalle
 				continue
 			}
 			for _, e := range reader.GetInEdges(n.ID) {
-				rel, ok := callSiteFile(e, prefix)
-				if ok && !slices.Contains(lines[rel], e.Line) {
-					lines[rel] = append(lines[rel], e.Line)
+				rel, ok := callSiteFile(e, prefix, symbol.Receiver != "")
+				if !ok {
+					continue
 				}
+				verified := lines[rel]
+				if e.EffectiveOrigin() == graph.OriginLSPResolved && !slices.Contains(verified, e.Line) {
+					verified = append(verified, e.Line)
+				}
+				lines[rel] = verified
 			}
 		}
 		files := make([]string, 0, len(lines))
@@ -81,9 +85,9 @@ func (c *realController) SymbolCallers(ctx context.Context, p daemon.SymbolCalle
 		for _, rel := range files {
 			slices.Sort(lines[rel])
 			out.Files = append(out.Files, daemon.CallingFile{
-				Symbol: symbol,
-				Path:   filepath.Join(root, filepath.FromSlash(rel)),
-				Lines:  lines[rel],
+				Symbol:   symbol,
+				Path:     filepath.Join(root, filepath.FromSlash(rel)),
+				Verified: lines[rel],
 			})
 		}
 	}
@@ -104,12 +108,22 @@ func declaresSymbol(n *graph.Node, prefix string, symbol daemon.CalledSymbol) bo
 
 // callSiteFile returns the repository-relative file of a call edge, or false
 // for an edge that is no direct, resolved call from the same repository.
-func callSiteFile(e *graph.Edge, prefix string) (string, bool) {
+//
+// A method call also needs evidence of its receiver's type. The resolver binds
+// a call to the only method of that name in reach on the name alone, so with a
+// single Close in the repository resp.Body.Close() lands on it. Those bindings
+// are ast_inferred, whatever receiver_type they carry, or have no origin.
+func callSiteFile(e *graph.Edge, prefix string, method bool) (string, bool) {
 	if e == nil || e.Kind != graph.EdgeCalls || e.FilePath == "" || e.Line <= 0 || e.IsSpeculative() {
 		return "", false
 	}
 	switch e.EffectiveOrigin() {
-	case graph.OriginLSPResolved, graph.OriginASTResolved, graph.OriginASTInferred:
+	case graph.OriginLSPResolved:
+	case graph.OriginASTResolved, graph.OriginASTInferred:
+		receiver, _ := e.Meta["receiver_type"].(string)
+		if method && (e.Origin != graph.OriginASTResolved || receiver == "") {
+			return "", false
+		}
 	default:
 		return "", false
 	}

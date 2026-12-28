@@ -236,7 +236,7 @@ const (
 	// any sample small enough for a hook's budget is decided by what it
 	// happened to pick.
 	ControlDirCoverage = "dir_coverage"
-	// ControlSymbolCallers answers which lines call the named functions of one
+	// ControlSymbolCallers answers which files call the named functions of one
 	// file. The PostToolUse hook asks it after an edit changed how many
 	// arguments a function takes, then counts the arguments at each call
 	// itself. It lives here for the reasons ControlFileCoverage does, and it
@@ -1438,12 +1438,12 @@ type SymbolCallersResult struct {
 	Files []CallingFile `json:"files,omitempty"`
 }
 
-// CallingFile is one file that calls Symbol. Lines are the call lines as last
-// indexed, so they lag a file edited since.
+// CallingFile is one file that calls Symbol. Verified lists the call lines a
+// language server resolved, as last indexed, so they lag a file edited since.
 type CallingFile struct {
-	Symbol CalledSymbol `json:"symbol"`
-	Path   string       `json:"path"`
-	Lines  []int        `json:"lines"`
+	Symbol   CalledSymbol `json:"symbol"`
+	Path     string       `json:"path"`
+	Verified []int        `json:"verified,omitempty"`
 }
 
 // EnrichChurnParams is the payload for ControlEnrichChurn.

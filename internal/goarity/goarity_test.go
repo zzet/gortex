@@ -104,9 +104,9 @@ func TestCalls(t *testing.T) {
 			"package main\nimport \"example.com/y/demo\"\nfunc f() { demo.Greet() }", nil},
 		{"import shadowed by a local", greet, false,
 			"package main\nimport \"example.com/x/demo\"\nvar _ = demo.X\nfunc f(demo T) { demo.Greet() }", nil},
-		{"method calls, not method expressions", closer, true,
+		{"method calls and method expressions", closer, true,
 			"package demo\nfunc f(a, b *File) {\n\ta.Close()\n\tb.c.Close(1)\n\t(*File).Close(a)\n\tFile.Close(a)\n\tClose()\n}",
-			[]Call{{Line: 3}, {Line: 4, Args: 1}}},
+			[]Call{{Line: 3, Typed: true, OnValue: true}, {Line: 4, Args: 1, OnValue: true}, {Line: 5, Args: 1}, {Line: 6, Args: 1}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -118,4 +118,71 @@ func TestCalls(t *testing.T) {
 
 	_, err := Calls([]byte("package demo\nfunc f( {"), greet, true)
 	require.Error(t, err)
+}
+
+func TestCallsKnowTheReceiver(t *testing.T) {
+	callee := Callee{Func: Func{Receiver: "File", Name: "Close"}, Package: "demo", ImportPath: "example.com/x/demo",
+		Constructors: map[string]int{"Open": 0, "Pair": 1}}
+	cases := []struct {
+		name, body     string
+		typed, onValue bool
+	}{
+		{"parameter", "func f(v *demo.File) { v.Close() }", true, true},
+		{"generic parameter", "func f(v *demo.File[int]) { v.Close() }", true, true},
+		{"closure parameter", "func f() { func(v demo.File) { v.Close() }(x) }", true, true},
+		{"variable", "func f() { var v demo.File; v.Close() }", true, true},
+		{"package variable", "var v = &demo.File{}\nfunc f() { v.Close() }", true, true},
+		{"literal", "func f() { v := &demo.File{}; v.Close() }", true, true},
+		{"new", "func f() { v := new(demo.File); v.Close() }", true, true},
+		{"assertion", "func f(a any) { v, ok := a.(*demo.File); _ = ok; v.Close() }", true, true},
+		{"constructor", "func f() { v, err := demo.Open(); _ = err; v.Close() }", true, true},
+		{"called on a constructor", "func f() { demo.Open().Close() }", true, true},
+		{"second result", "func f() { _, v := demo.Pair(); v.Close() }", true, true},
+		{"other result", "func f() { v, _ := demo.Pair(); v.Close() }", false, true},
+		{"unknown function", "func f() { v := demo.Find(); v.Close() }", false, true},
+		{"constructor of another package", "func f() { v := os.Open(); v.Close() }", false, true},
+		{"same name in another package", "func f(v *os.File) { v.Close() }", false, true},
+		{"same name in this package", "func f(v *File) { v.Close() }", false, true},
+		{"embedding type", "func f(v *demo.Big) { v.Close() }", false, true},
+		{"slice element", "func f(v []demo.File) { v[0].Close() }", false, true},
+		{"variadic", "func f(v ...demo.File) { v.Close() }", false, true},
+		{"range", "func f(vs []demo.File) { for _, v := range vs { v.Close() } }", false, true},
+		{"shadowed", "func f(v *demo.File) { { v := os.Stdin; v.Close() } }", false, true},
+		{"same name in another function", "func g() { v := demo.Open(); _ = v }\nfunc f() { v := os.Find(); v.Close() }", false, true},
+		{"field", "func f(v holder) { v.file.Close() }", false, true},
+		{"method expression", "func f(v *demo.File) { (*demo.File).Close(v) }", false, false},
+		{"package-level name of another package", "func f() { demo.Default.Close() }", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "package main\nimport (\n\"os\"\n\"example.com/x/demo\"\n)\n" + tc.body
+			got, err := Calls([]byte(src), callee, false)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Equal(t, tc.typed, got[0].Typed, "typed")
+			assert.Equal(t, tc.onValue, got[0].OnValue, "on a value")
+		})
+	}
+
+	t.Run("a local type hides the package's", func(t *testing.T) {
+		for body, want := range map[string]bool{
+			"type File struct{}\nfunc f(v File) { v.Close() }":             true,
+			"func f() { type File struct{}; var v File; v.Close() }":       false,
+			"func f[File closer](v File) { v.Close() }":                    false,
+			"func f() { Open := func() T { return T{} }; Open().Close() }": false,
+		} {
+			got, err := Calls([]byte("package demo\n"+body), callee, true)
+			require.NoError(t, err)
+			require.Len(t, got, 1, body)
+			assert.Equal(t, want, got[0].Typed, body)
+		}
+	})
+}
+
+func TestChangesListConstructors(t *testing.T) {
+	const rest = "\nfunc New() *T { return nil }\nfunc Open() (n, m int, t T, err error) { return }\nfunc Other() *U { return nil }\nfunc (T) Clone() T { return T{} }"
+	got, err := Changes([]byte("package p\nfunc (T) M() {}"+rest), []byte("package p\nfunc (T) M(n int) {}"+rest))
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, map[string]int{"New": 0, "Open": 2}, got[0].Constructors)
 }

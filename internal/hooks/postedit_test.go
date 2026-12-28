@@ -32,10 +32,20 @@ func editRepo(t *testing.T, files map[string]string) string {
 	return root
 }
 
-// stubCallers answers every symbol with the given calling files and counts how
-// often the daemon was asked.
+// setBudget replaces the time limit, which a loaded CI runner under -race can
+// overrun.
+func setBudget(t *testing.T, budget time.Duration) {
+	t.Helper()
+	prev := postEditBudget
+	postEditBudget = budget
+	t.Cleanup(func() { postEditBudget = prev })
+}
+
+// stubCallers answers every symbol with the given calling files and their
+// verified lines, and counts how often the daemon was asked.
 func stubCallers(t *testing.T, root string, files map[string][]int) *int {
 	t.Helper()
+	setBudget(t, time.Minute)
 	asked := 0
 	prev := symbolCallersFn
 	symbolCallersFn = func(_ string, symbols []daemon.CalledSymbol, _ time.Duration) (daemon.SymbolCallersResult, bool) {
@@ -44,7 +54,7 @@ func stubCallers(t *testing.T, root string, files map[string][]int) *int {
 		for _, symbol := range symbols {
 			for name, lines := range files {
 				out.Files = append(out.Files, daemon.CallingFile{
-					Symbol: symbol, Path: filepath.Join(root, filepath.FromSlash(name)), Lines: lines,
+					Symbol: symbol, Path: filepath.Join(root, filepath.FromSlash(name)), Verified: lines,
 				})
 			}
 		}
@@ -121,14 +131,30 @@ func TestPostEditIsSilent(t *testing.T) {
 		stubCallers(t, root, map[string][]int{"main.go": {3}})
 		symbolCallersFn = func(string, []daemon.CalledSymbol, time.Duration) (daemon.SymbolCallersResult, bool) {
 			return daemon.SymbolCallersResult{Files: []daemon.CallingFile{{
-				Symbol: daemon.CalledSymbol{Name: "Greet"}, Path: filepath.Join(root, "main.go"), Lines: []int{3},
+				Symbol: daemon.CalledSymbol{Name: "Greet"}, Path: filepath.Join(root, "main.go"), Verified: []int{3},
 			}}}, true
 		}
 		assert.Empty(t, postEdit(editInput(root, "greet.go", greetBefore)))
 	})
+	t.Run("budget spent on the last file", func(t *testing.T) {
+		root := editRepo(t, map[string]string{"greet.go": greetAfter, "main.go": broken})
+		stubCallers(t, root, map[string][]int{"main.go": {3}})
+		setBudget(t, time.Second)
+		prev := readCallerFn
+		t.Cleanup(func() { readCallerFn = prev })
+		read := 0
+		readCallerFn = func(file string) ([]byte, bool) {
+			read++
+			time.Sleep(postEditBudget + 10*time.Millisecond)
+			return prev(file)
+		}
+		assert.Empty(t, postEdit(editInput(root, "greet.go", greetBefore)))
+		assert.Equal(t, 1, read, "the limit must run out in the file, not before it")
+	})
 	t.Run("budget spent", func(t *testing.T) {
 		root := editRepo(t, map[string]string{"greet.go": greetAfter, "main.go": broken})
 		stubCallers(t, root, map[string][]int{"main.go": {3}})
+		setBudget(t, 20*time.Millisecond)
 		answer := symbolCallersFn
 		symbolCallersFn = func(p string, s []daemon.CalledSymbol, d time.Duration) (daemon.SymbolCallersResult, bool) {
 			time.Sleep(d + 10*time.Millisecond)
@@ -138,25 +164,86 @@ func TestPostEditIsSilent(t *testing.T) {
 	})
 }
 
-// A method call names no type, so only calls the graph resolved may be named.
-func TestPostEditMethodCallsFollowTheGraph(t *testing.T) {
+func TestPostEditWordsASpread(t *testing.T) {
+	root := editRepo(t, map[string]string{
+		"sum.go":  "package main\n\nfunc Sum(ns []int) {}\n",
+		"main.go": "package main\n\nfunc f(xs []int) {\n\tSum(xs...)\n\tSum(xs)\n}\n",
+	})
+	stubCallers(t, root, map[string][]int{"main.go": nil})
+	assert.Empty(t, postEdit(editInput(root, "sum.go", "package main\n\nfunc Sum(ns []string) {}\n")))
+	assert.Equal(t, "[Gortex] Sum now takes 1 argument; 1 call doesn't match: main.go:4 (passes a spread)\n",
+		postEdit(editInput(root, "sum.go", "package main\n\nfunc Sum(ns ...int) {}\n")))
+}
+
+// The graph knows a receiver by its bare type name, so the file has to show the
+// type, or a language server must have resolved the call.
+func TestPostEditMethodCallsNeedAKnownReceiver(t *testing.T) {
 	const (
-		before = "package main\n\ntype A struct{}\n\nfunc (A) Do() {}\n"
-		after  = "package main\n\ntype A struct{}\n\nfunc (A) Do(n int) {}\n"
-		caller = "package main\n\nfunc f(a A, b B) {\n\ta.Do()\n\tb.Do()\n}\n"
+		before = "package store\n\ntype Client struct{}\n\nfunc Dial() (*Client, error) { return nil, nil }\n\nfunc (c *Client) Do() {}\n"
+		after  = "package store\n\ntype Client struct{}\n\nfunc Dial() (*Client, error) { return nil, nil }\n\nfunc (c *Client) Do(n int) {}\n"
+		head   = "package web\n\nimport (\n\t\"net/http\"\n\n\t\"example.com/demo/store\"\n)\n\n"
 	)
-	root := editRepo(t, map[string]string{"a.go": after, "main.go": caller})
+	cases := []struct {
+		name, body string
+		verified   []int
+		want       string
+	}{
+		{"declared type", "func f(c *store.Client) { c.Do() }", nil, "web/web.go:9 (passes 0)"},
+		{"constructor", "func f() { c, _ := store.Dial(); c.Do() }", nil, "web/web.go:9 (passes 0)"},
+		{"same type name in another package", "func f(c *http.Client) { c.Do(nil, nil) }", nil, ""},
+		{"unknown receiver", "func f() { c := open(); c.Do() }", nil, ""},
+		{"unknown receiver, verified", "func f() { c := open(); c.Do() }", []int{9}, "web/web.go:9 (passes 0)"},
+		{"field, verified", "func f(h holder) { h.c.Do() }", []int{9}, "web/web.go:9 (passes 0)"},
+		{"another line verified", "func f() { c := open(); c.Do() }", []int{8}, ""},
+		{"two on a line, one declared", "func f(a *store.Client, b other) { a.Do(1); b.Do() }", nil, ""},
+		{"two on a line, one broken", "func f(a *store.Client, b other) { a.Do(); b.Do() }", nil, "web/web.go:9 (passes 0)"},
+		{"two on a line, line verified", "func f(a holder, b other) { a.c.Do(1); b.Do() }", []int{9}, ""},
+		{"method expression", "func f(c *store.Client) { (*store.Client).Do(c, 1) }", []int{9}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := editRepo(t, map[string]string{"store/store.go": after, "web/web.go": head + tc.body + "\n"})
+			stubCallers(t, root, map[string][]int{"web/web.go": tc.verified})
+			want := ""
+			if tc.want != "" {
+				want = "[Gortex] Client.Do now takes 1 argument; 1 call doesn't match: " + tc.want + "\n"
+			}
+			assert.Equal(t, want, postEdit(editInput(root, "store/store.go", before)))
+		})
+	}
 
-	stubCallers(t, root, map[string][]int{"main.go": {4}})
-	assert.Equal(t, "[Gortex] A.Do now takes 1 argument; 1 call doesn't match: main.go:4 (passes 0)\n",
-		postEdit(editInput(root, "a.go", before)))
+	t.Run("verified lines of the edited file have moved", func(t *testing.T) {
+		tail := "\nfunc f(h holder) { h.c.Do() }\n"
+		root := editRepo(t, map[string]string{"store/store.go": after + tail})
+		stubCallers(t, root, map[string][]int{"store/store.go": {9}})
+		assert.Empty(t, postEdit(editInput(root, "store/store.go", before+tail)))
+	})
+}
 
-	// In the edited file recorded lines may have moved, so a mixed set of
-	// same-named calls cannot be told apart.
-	mixed := after + "\nfunc f(a A, b B) {\n\ta.Do()\n\tb.Do()\n}\n"
-	require.NoError(t, os.WriteFile(filepath.Join(root, "a.go"), []byte(mixed), 0o644))
-	stubCallers(t, root, map[string][]int{"a.go": {8}})
-	assert.Empty(t, postEdit(editInput(root, "a.go", before)))
+// Every native edit starts the hook, so one outside Go must cost nothing more.
+func TestRunPostToolUseLeavesOtherFilesAlone(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "effectiveness.jsonl")
+	t.Setenv("GORTEX_HOOK_EFFECTIVENESS_LOG", log)
+	probes := 0
+	prev := daemonReachableFn
+	daemonReachableFn = func() bool { probes++; return false }
+	t.Cleanup(func() { daemonReachableFn = prev })
+	run := func(tool, file string) {
+		runPostToolUse(mustJSON(t, map[string]any{
+			"hook_event_name": "PostToolUse", "tool_name": tool, "cwd": t.TempDir(),
+			"tool_input": map[string]any{"file_path": file},
+		}))
+	}
+	for _, tool := range []string{"Edit", "Write", "MultiEdit"} {
+		run(tool, "/r/README.md")
+		run(tool, "")
+	}
+	assert.Zero(t, probes)
+	assert.NoFileExists(t, log)
+
+	run("Edit", "/r/a.go")
+	assert.Equal(t, 1, probes)
+	assert.FileExists(t, log)
 }
 
 func TestPostEditCapsTheList(t *testing.T) {
@@ -226,10 +313,11 @@ func TestRunPostToolUseEditOverTheSocket(t *testing.T) {
 	symbol := daemon.CalledSymbol{Name: "Greet"}
 	ctrl := &callersController{fakeController: &fakeController{}, result: daemon.SymbolCallersResult{
 		Answered: true,
-		Files:    []daemon.CallingFile{{Symbol: symbol, Path: filepath.Join(root, "main.go"), Lines: []int{3}}},
+		Files:    []daemon.CallingFile{{Symbol: symbol, Path: filepath.Join(root, "main.go"), Verified: []int{3}}},
 	}}
 	startTestDaemon(t, ctrl)
 	withDaemonReachable(t, true)
+	setBudget(t, time.Minute)
 
 	file := filepath.Join(root, "greet.go")
 	payload := mustJSON(t, map[string]any{

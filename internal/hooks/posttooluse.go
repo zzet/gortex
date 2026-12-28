@@ -72,6 +72,11 @@ func runPostToolUseWithOrigin(data []byte, fromBash bool) {
 	if input.HookEventName != "PostToolUse" {
 		return
 	}
+	// The matcher sends every native edit here. One that postEdit cannot
+	// speak to costs no daemon probe and no telemetry record.
+	if nativeEditOutsideGo(input) {
+		return
+	}
 	if isCommitBatch(input.ToolName, input.ToolInput) {
 		response, _ := input.ToolResponse.(map[string]any)
 		observeHookBatch("claude", HookInput{

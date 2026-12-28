@@ -25,7 +25,7 @@ func TestControlSymbolCallersDispatch(t *testing.T) {
 	raw, err := json.Marshal(params)
 	require.NoError(t, err)
 	want := SymbolCallersResult{Answered: true, Files: []CallingFile{
-		{Symbol: params.Symbols[0], Path: "/r/b.go", Lines: []int{3, 9}},
+		{Symbol: params.Symbols[0], Path: "/r/b.go", Verified: []int{3, 9}},
 	}}
 	ctrl := &callersController{result: want}
 	s := New(t.TempDir()+"/sock", "test", nil)

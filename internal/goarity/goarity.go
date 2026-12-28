@@ -61,6 +61,9 @@ type Change struct {
 	Func
 	Package string
 	New     Arity
+	// Constructors maps the functions of the new version that return Receiver
+	// to which of their results it is.
+	Constructors map[string]int
 }
 
 // Changes lists, in source order, the functions whose arity differs between
@@ -87,7 +90,8 @@ func Changes(before, after []byte) ([]Change, error) {
 			continue
 		}
 		if was, existed := old[fn]; existed && was != arity {
-			out = append(out, Change{Func: fn, Package: newFile.Name.Name, New: arity})
+			out = append(out, Change{Func: fn, Package: newFile.Name.Name, New: arity,
+				Constructors: constructors(newFile, fn.Receiver)})
 		}
 	}
 	return out, nil
@@ -119,12 +123,38 @@ func declared(decl ast.Decl) (Func, Arity, bool) {
 	return out, arity, true
 }
 
-// typeName strips pointers, parentheses and type arguments off a named type.
+// constructors finds the functions of file that return the named type.
+func constructors(file *ast.File, typ string) map[string]int {
+	out := make(map[string]int)
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if typ == "" || !ok || fn.Recv != nil || fn.Type.Results == nil {
+			continue
+		}
+		i := 0
+		for _, field := range fn.Type.Results.List {
+			if typeName(field.Type) == typ {
+				out[fn.Name.Name] = i
+				break
+			}
+			i += max(1, len(field.Names))
+		}
+	}
+	return out
+}
+
+// typeName returns the name of a type declared in the same package, or "".
 func typeName(expr ast.Expr) string {
+	if id, ok := namedType(expr).(*ast.Ident); ok {
+		return id.Name
+	}
+	return ""
+}
+
+// namedType strips pointers, parentheses and type arguments off a named type.
+func namedType(expr ast.Expr) ast.Expr {
 	for {
 		switch e := expr.(type) {
-		case *ast.Ident:
-			return e.Name
 		case *ast.StarExpr:
 			expr = e.X
 		case *ast.ParenExpr:
@@ -134,7 +164,7 @@ func typeName(expr ast.Expr) string {
 		case *ast.IndexListExpr:
 			expr = e.X
 		default:
-			return ""
+			return expr
 		}
 	}
 }
@@ -148,6 +178,13 @@ type Call struct {
 	// Unclear reports a call whose only argument is itself a call. That inner
 	// call may return several values, so its argument count is unknown.
 	Unclear bool
+	// Typed reports a method call whose receiver the file itself shows to be
+	// of the callee's type.
+	Typed bool
+	// OnValue reports a method call on what is certainly a value. Otherwise
+	// it may be a method expression such as (*T).M(recv, x), which passes the
+	// receiver as an argument.
+	OnValue bool
 }
 
 // Callee is the function calls are matched against.
@@ -157,6 +194,8 @@ type Callee struct {
 	// packages import it by.
 	Package    string
 	ImportPath string
+	// Constructors is Change.Constructors.
+	Constructors map[string]int
 }
 
 // Calls returns the calls in src that are written the way a call to callee
@@ -164,7 +203,7 @@ type Callee struct {
 //
 // A function call is identified by its package, so the answer is exact. A
 // method call names no type, so every call to a method of that name is
-// returned and the caller must narrow them.
+// returned, and only the Typed ones are known to reach callee.
 func Calls(src []byte, callee Callee, samePackage bool) ([]Call, error) {
 	fset := token.NewFileSet()
 	// Object resolution stays on: it tells a local variable that shadows the
@@ -175,6 +214,7 @@ func Calls(src []byte, callee Callee, samePackage bool) ([]Call, error) {
 	}
 	imports := importNames(file, callee)
 	bare := samePackage && file.Name.Name == callee.Package
+	recv := receivers{callee: callee, imports: imports, bare: bare, topLevel: topLevelDecls(file)}
 
 	matches := func(fun ast.Expr) bool {
 		switch f := fun.(type) {
@@ -189,9 +229,7 @@ func Calls(src []byte, callee Callee, samePackage bool) ([]Call, error) {
 			if callee.Receiver == "" {
 				return isIdent && x.Obj == nil && imports[x.Name]
 			}
-			// T.M(recv, …) and (*T).M(recv, …) take the receiver as an
-			// argument, so counting them as method calls would be off by one.
-			return typeName(f.X) != callee.Receiver
+			return true
 		}
 		return false
 	}
@@ -199,8 +237,16 @@ func Calls(src []byte, callee Callee, samePackage bool) ([]Call, error) {
 	var out []Call
 	ast.Inspect(file, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
-		if !ok || !matches(calledExpr(call.Fun)) {
+		if !ok {
 			return true
+		}
+		fun := calledExpr(call.Fun)
+		if !matches(fun) {
+			return true
+		}
+		var typed, onValue bool
+		if sel, ok := fun.(*ast.SelectorExpr); ok && callee.Receiver != "" {
+			typed, onValue = recv.typed(sel.X, 0), isValue(sel.X)
 		}
 		_, nested := singleArg(call).(*ast.CallExpr)
 		out = append(out, Call{
@@ -208,10 +254,133 @@ func Calls(src []byte, callee Callee, samePackage bool) ([]Call, error) {
 			Args:    len(call.Args),
 			Spread:  call.Ellipsis.IsValid(),
 			Unclear: nested,
+			Typed:   typed,
+			OnValue: onValue,
 		})
 		return true
 	})
 	return out, nil
+}
+
+// receivers recognises, within one file, expressions of the callee's type.
+type receivers struct {
+	callee  Callee
+	imports map[string]bool
+	bare    bool
+	// topLevel holds the types and functions the file declares outside any
+	// function. One declared inside hides the package's own.
+	topLevel map[any]bool
+}
+
+// names returns the name expr refers to, and whether it is written the way the
+// file refers to a declaration of the callee's package.
+func (r receivers) names(expr ast.Expr) (string, bool) {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e.Name, r.bare && (e.Obj == nil || r.topLevel[e.Obj.Decl])
+	case *ast.SelectorExpr:
+		x, ok := e.X.(*ast.Ident)
+		return e.Sel.Name, ok && x.Obj == nil && r.imports[x.Name]
+	}
+	return "", false
+}
+
+func (r receivers) isType(expr ast.Expr) bool {
+	name, ok := r.names(namedType(expr))
+	return ok && name == r.callee.Receiver
+}
+
+// typed reports whether result i of expr has the callee's receiver type. Only
+// a type written in the file, or a constructor known to return it, is proof.
+func (r receivers) typed(expr ast.Expr, i int) bool {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return r.typed(e.X, i)
+	case *ast.StarExpr:
+		return r.typed(e.X, i)
+	case *ast.UnaryExpr:
+		return e.Op == token.AND && r.typed(e.X, i)
+	case *ast.CompositeLit:
+		return i == 0 && e.Type != nil && r.isType(e.Type)
+	case *ast.TypeAssertExpr:
+		return i == 0 && e.Type != nil && r.isType(e.Type)
+	case *ast.CallExpr:
+		if fn, ok := e.Fun.(*ast.Ident); ok && fn.Name == "new" && fn.Obj == nil && len(e.Args) == 1 {
+			return i == 0 && r.isType(e.Args[0])
+		}
+		name, ok := r.names(calledExpr(e.Fun))
+		result, known := r.callee.Constructors[name]
+		return ok && known && result == i
+	case *ast.Ident:
+		if e.Obj == nil || e.Obj.Kind != ast.Var {
+			return false
+		}
+		switch decl := e.Obj.Decl.(type) {
+		case *ast.Field:
+			return r.isType(decl.Type)
+		case *ast.ValueSpec:
+			if decl.Type != nil {
+				return r.isType(decl.Type)
+			}
+			for n, name := range decl.Names {
+				if name.Name == e.Name {
+					return r.assigned(decl.Values, len(decl.Names), n)
+				}
+			}
+		case *ast.AssignStmt:
+			for n, left := range decl.Lhs {
+				if id, ok := left.(*ast.Ident); ok && id.Name == e.Name {
+					return r.assigned(decl.Rhs, len(decl.Lhs), n)
+				}
+			}
+		}
+	}
+	return false
+}
+
+// assigned is typed for the nth of count variables initialised from values.
+func (r receivers) assigned(values []ast.Expr, count, n int) bool {
+	switch len(values) {
+	case count:
+		return r.typed(values[n], 0)
+	case 1:
+		return r.typed(values[0], n)
+	}
+	return false
+}
+
+func topLevelDecls(file *ast.File) map[any]bool {
+	out := make(map[any]bool)
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			out[d] = true
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				out[spec] = true
+			}
+		}
+	}
+	return out
+}
+
+// isValue reports whether syntax alone shows expr to be a value, not a type.
+func isValue(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e.Obj != nil && e.Obj.Kind == ast.Var
+	case *ast.SelectorExpr:
+		return isValue(e.X)
+	case *ast.ParenExpr:
+		return isValue(e.X)
+	case *ast.StarExpr:
+		return isValue(e.X)
+	case *ast.IndexExpr:
+		return isValue(e.X)
+	case *ast.CallExpr, *ast.CompositeLit, *ast.TypeAssertExpr, *ast.UnaryExpr:
+		return true
+	}
+	return false
 }
 
 // calledExpr strips parentheses and explicit type arguments off a callee.

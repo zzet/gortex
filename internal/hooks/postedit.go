@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,17 +16,30 @@ import (
 	"github.com/zzet/gortex/internal/goarity"
 )
 
+// postEditBudget bounds everything postEdit does. Past it the hook says
+// nothing: a partial list would read as a complete one. Tests widen it.
+var postEditBudget = 300 * time.Millisecond
+
 const (
-	// postEditBudget bounds everything postEdit does. Past it the hook says
-	// nothing: a partial list would read as a complete one.
-	postEditBudget = 300 * time.Millisecond
 	// postEditMaxFileBytes skips sources too large to parse in that budget.
 	postEditMaxFileBytes = 1 << 20
 	postEditMaxSites     = 10
 )
 
-// symbolCallersFn is the seam tests stub.
-var symbolCallersFn = symbolCallersViaDaemon
+// nativeEditOutsideGo reports a native edit postEdit has nothing to say about.
+func nativeEditOutsideGo(input postHookInput) bool {
+	switch input.ToolName {
+	case "Edit", "Write", "MultiEdit":
+		return filepath.Ext(mapString(input.ToolInput, "file_path")) != ".go"
+	}
+	return false
+}
+
+// symbolCallersFn and readCallerFn are seams tests stub.
+var (
+	symbolCallersFn = symbolCallersViaDaemon
+	readCallerFn    = readGoSource
+)
 
 // postEdit names the calls an edit broke by changing how many arguments a Go
 // function takes.
@@ -75,7 +89,7 @@ func postEdit(input postHookInput) string {
 	importPath := goImportPath(filepath.Dir(file))
 	var b strings.Builder
 	for i, c := range changes {
-		callee := goarity.Callee{Func: c.Func, Package: c.Package, ImportPath: importPath}
+		callee := goarity.Callee{Func: c.Func, Package: c.Package, ImportPath: importPath, Constructors: c.Constructors}
 		var sites []string
 		for _, caller := range callers.Files {
 			if caller.Symbol != symbols[i] {
@@ -88,8 +102,12 @@ func postEdit(input postHookInput) string {
 				if call.Unclear || c.New.Accepts(call) {
 					continue
 				}
-				sites = append(sites, fmt.Sprintf("%s:%d (passes %d)",
-					hookLabel(displayPath(input.CWD, caller.Path)), call.Line, call.Args))
+				passes := strconv.Itoa(call.Args)
+				if call.Spread {
+					passes = "a spread"
+				}
+				sites = append(sites, fmt.Sprintf("%s:%d (passes %s)",
+					hookLabel(displayPath(input.CWD, caller.Path)), call.Line, passes))
 			}
 		}
 		if len(sites) == 0 {
@@ -106,36 +124,39 @@ func postEdit(input postHookInput) string {
 		fmt.Fprintf(&b, "[Gortex] %s now takes %s; %s: %s%s\n",
 			hookLabel(c.String()), c.New, subject, strings.Join(sites, ", "), more)
 	}
+	// The last file may have been the slow one.
+	if time.Now().After(deadline) {
+		return ""
+	}
 	return b.String()
 }
 
 // callsIn returns the calls to callee in one calling file as it is on disk.
 //
-// A function call is identified by its package. A method call is not, so it is
-// tied to the lines the graph resolved: either the file still has as many
-// calls of that name as the graph recorded, or, in a file this edit did not
-// shift, the call sits on a recorded line.
+// A function call is identified by its package. A method call names no type,
+// and the graph knows its receiver only by a bare type name, which another
+// package may share. So it counts when the file itself shows the receiver's
+// type, or when a language server resolved it: then its line must hold no
+// other call of that name, and the file must not be the one this edit shifted.
 func callsIn(caller daemon.CallingFile, callee goarity.Callee, edited string) []goarity.Call {
-	src, ok := readGoSource(caller.Path)
+	src, ok := readCallerFn(caller.Path)
 	if !ok {
 		return nil
 	}
-	calls, err := goarity.Calls(src, callee, sameDir(caller.Path, edited))
+	beside := sameDir(caller.Path, edited)
+	calls, err := goarity.Calls(src, callee, beside)
 	if err != nil || callee.Receiver == "" {
 		return calls
 	}
-	lines := make(map[int]bool)
+	onLine := make(map[int]int)
 	for _, call := range calls {
-		lines[call.Line] = true
+		onLine[call.Line]++
 	}
-	if len(lines) == len(caller.Lines) {
-		return calls
-	}
-	if filepath.Base(caller.Path) == filepath.Base(edited) && sameDir(caller.Path, edited) {
-		return nil
-	}
+	shifted := beside && filepath.Base(caller.Path) == filepath.Base(edited)
 	return slices.DeleteFunc(calls, func(call goarity.Call) bool {
-		return !slices.Contains(caller.Lines, call.Line)
+		verified := !shifted && call.OnValue && onLine[call.Line] == 1 &&
+			slices.Contains(caller.Verified, call.Line)
+		return !call.Typed && !verified
 	})
 }
 
