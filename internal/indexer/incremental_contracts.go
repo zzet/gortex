@@ -193,10 +193,10 @@ func (idx *Indexer) isIncrementalContractManifest(absPath string) bool {
 		return false
 	}
 	relPath = filepath.ToSlash(relPath)
-	base := path.Base(relPath)
 	// A nested go.mod is a module of its own. Saving, deleting or restoring it
 	// has to relink its importers, the same as the one at the root (#3467).
-	return base == "go.mod" || base == "go.work"
+	// Keep go.work at the repository root to match committed_typecheck.go.
+	return path.Base(relPath) == "go.mod" || relPath == "go.work"
 }
 
 // coChangeLinks reads the links the git history gives a file, in both
@@ -256,8 +256,8 @@ func (idx *Indexer) refreshIncrementalContractManifests(files []string) (Derived
 				return plan, append(failed, absPath)
 			}
 		}
-		switch path.Base(filepath.ToSlash(relPath)) {
-		case "go.mod":
+		switch rel := filepath.ToSlash(relPath); {
+		case path.Base(rel) == "go.mod":
 			if idx.config.Coverage.IsEnabled("modules") {
 				dependencies := idx.storedGoModDependencies(graphPath)
 				coChange := idx.coChangeLinks(graphPath)
@@ -266,7 +266,7 @@ func (idx *Indexer) refreshIncrementalContractManifests(files []string) (Derived
 				idx.graph.AddBatch(nil, coChange)
 				plan.Files = append(plan.Files, idx.restoreGoModDependencies(graphPath, src, dependencies)...)
 			}
-		case "go.work":
+		case rel == "go.work":
 			// The Go semantic loader consumes go.work from disk when an affected
 			// source frontier runs; no synthetic module-contract rows are emitted.
 		default:
