@@ -6138,13 +6138,9 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 		return
 	}
 
-	if !trackedImport {
-		if c := r.goRootPackageByClause(e, importPath, callerRepo, candidates, goOwnership); c != nil {
-			e.To = c.ID
-			e.CrossRepo = false
-			stats.Resolved++
-			return
-		}
+	if r.bindGoRootPackage(e, importPath, callerRepo, candidates, goOwnership) {
+		stats.Resolved++
+		return
 	}
 
 	// Pass 2: classify the import path. "stdlib::" when the path looks

@@ -167,6 +167,8 @@ import (
 // function, and to no other one of the name.
 // A member of a Rust impl block or a Swift extension belongs to the type in
 // another file that the block names, if only one type fits.
+// A Go use of a root package without a go.mod keeps its import path, so a save
+// that moves the declaration to another file of the package links it again.
 const ResolutionSemanticsVersion = 41
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
