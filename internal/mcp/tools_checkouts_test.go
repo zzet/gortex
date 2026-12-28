@@ -578,7 +578,7 @@ func TestSetPrimaryCheckoutPreviewsBeforeItMoves(t *testing.T) {
 	ctx := context.Background()
 	before := f.families(t, map[string]any{}).Families[0]
 
-	worktreePrefix, status := trackRepoPrefix(t, f.srv, map[string]any{"path": f.worktree})
+	worktreePrefix, status := trackRepoPrefix(t, f.srv, map[string]any{"path": f.worktree, "as_worktree": true})
 	require.Equal(t, "tracked", status)
 	require.NotEqual(t, f.prefix, worktreePrefix, "the worktree gets a corpus of its own")
 
