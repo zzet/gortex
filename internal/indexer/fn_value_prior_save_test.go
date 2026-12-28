@@ -159,12 +159,17 @@ func TestSaveLinksNoFieldUseToAMethodOfTheSameName(t *testing.T) {
 // given.
 func fnValueSQLiteMultiIndexer(t *testing.T, root string, types ...*semantic.Manager) (*MultiIndexer, graph.Store) {
 	t.Helper()
+	_, store := newSQLiteIndexer(t)
+	return fnValueMultiIndexer(t, root, store, types...), store
+}
+
+func fnValueMultiIndexer(t *testing.T, root string, store graph.Store, types ...*semantic.Manager) *MultiIndexer {
+	t.Helper()
 	cfg := &config.GlobalConfig{Repos: []config.RepoEntry{{Name: "repo", Path: root}}}
 	cfg.SetConfigPath(filepath.Join(t.TempDir(), "config.yaml"))
 	require.NoError(t, cfg.Save())
 	manager, err := config.NewConfigManager(cfg.ConfigPath())
 	require.NoError(t, err)
-	_, store := newSQLiteIndexer(t)
 	mi := NewMultiIndexer(store, newTestRegistry(), search.NewNull(), manager, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
 	for _, m := range types {
@@ -173,7 +178,7 @@ func fnValueSQLiteMultiIndexer(t *testing.T, root string, types ...*semantic.Man
 	results, err := mi.IndexAll()
 	require.NoError(t, err)
 	require.Empty(t, results["repo"].FailedFiles)
-	return mi, store
+	return mi
 }
 
 func TestFnValueExternalTestPackageAcrossIndexPaths(t *testing.T) {

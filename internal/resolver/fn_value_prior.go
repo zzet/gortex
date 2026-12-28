@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"fmt"
+	"go/token"
 	"maps"
 	"slices"
 	"sort"
@@ -456,6 +457,9 @@ func (p *FnValuePrior) reusableRegistrations(g graph.Store, candidates []*graph.
 	elsewhere := make(map[string][]int) // functions of other files, with the candidates
 	for i, edge := range candidates {
 		name, _ := edge.Meta[metaFnValueName].(string)
+		if edge.Meta["fn_value_offset"] != nil {
+			continue // the current check found a value, even if the prior saw a field
+		}
 		regs, ok := p.reusable(edge, name, changed)
 		if !ok {
 			continue
@@ -467,7 +471,7 @@ func (p *FnValuePrior) reusableRegistrations(g graph.Store, candidates []*graph.
 		for _, reg := range regs {
 			if !isFnValueRegistration(reg) {
 				reads = append(reads, fnValueRegistrationIdentity(edge, reg.To))
-			} else if _, here := now[name][reg.To]; !here {
+			} else if _, here := now[name][reg.To]; !here || isUngatedGoFnValue(edge) && !token.IsExported(name) {
 				elsewhere[reg.To] = append(elsewhere[reg.To], i)
 			}
 		}
@@ -475,8 +479,10 @@ func (p *FnValuePrior) reusableRegistrations(g graph.Store, candidates []*graph.
 	if len(elsewhere) > 0 {
 		nodes := g.GetNodesByIDs(slices.Collect(maps.Keys(elsewhere)))
 		for id, indexes := range elsewhere {
-			if nodes[id] == nil {
-				for _, i := range indexes {
+			for _, i := range indexes {
+				edge := candidates[i]
+				name, _ := edge.Meta[metaFnValueName].(string)
+				if nodes[id] == nil || isUngatedGoFnValue(edge) && !token.IsExported(name) && !goPackages.samePackage(edge.FilePath, nodes[id]) {
 					delete(reusable, i)
 				}
 			}
@@ -553,12 +559,15 @@ func republishFnValueRegistration(prior, candidate *graph.Edge) *graph.Edge {
 	for k, v := range prior.Meta {
 		meta[k] = v
 	}
+	// A compiler pass may have moved the registration off a field read
+	// to the first real method value the extractor coalesced with it.
+	delta, _ := metaIntValue(meta["fn_value_offset"])
 	return &graph.Edge{
 		From:            candidate.From,
 		To:              prior.To,
 		Kind:            graph.EdgeReferences,
 		FilePath:        candidate.FilePath,
-		Line:            candidate.Line,
+		Line:            candidate.Line + delta,
 		Confidence:      prior.Confidence,
 		ConfidenceLabel: prior.ConfidenceLabel,
 		Origin:          prior.Origin,
@@ -585,11 +594,8 @@ func ResolveFnValuesAgain(g graph.Store, names map[string]map[string]struct{}) i
 	var candidates []*graph.Edge
 	for _, id := range from {
 		for _, edge := range outByNode[id] {
-			if edge == nil || edge.Kind != graph.EdgeReferences || edge.Meta["via"] != fnValueCandidateVia {
-				continue
-			}
-			name, _ := edge.Meta[metaFnValueName].(string)
-			if _, again := names[id][name]; again && !isFnValueNonTarget(name) {
+			name := pendingFnValueName(edge)
+			if _, again := names[id][name]; name != "" && again {
 				candidates = append(candidates, edge)
 			}
 		}
@@ -621,20 +627,12 @@ func ResolveFnValueCallbacksForFiles(g graph.Store, files []string, prior *FnVal
 	outByNode := g.GetOutEdgesByNodeIDs(ids)
 	for _, id := range ids {
 		for _, edge := range outByNode[id] {
-			if edge == nil || edge.Meta == nil || edge.Kind != graph.EdgeReferences {
+			if pendingFnValueName(edge) == "" {
 				continue
 			}
-			if _, ok := inFiles[edge.FilePath]; !ok {
-				continue
+			if _, ok := inFiles[edge.FilePath]; ok {
+				candidates = append(candidates, edge)
 			}
-			if via, _ := edge.Meta["via"].(string); via != fnValueCandidateVia {
-				continue
-			}
-			name, _ := edge.Meta[metaFnValueName].(string)
-			if name == "" || isFnValueNonTarget(name) {
-				continue
-			}
-			candidates = append(candidates, edge)
 		}
 	}
 	return resolveFnValueCandidates(g, candidates, prior, goPackagesFromRows(g, files, outByNode))

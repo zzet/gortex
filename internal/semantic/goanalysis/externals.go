@@ -415,6 +415,11 @@ func (e *externalsAttribution) claimByLineAndNameKind(callerID, name string, exp
 		if !isStubTarget(edge.To) {
 			continue
 		}
+		// A bare name or a coalesced method value has its own binding
+		// even when an external field is read on the same line.
+		if edge.Meta["fn_ref_form"] == "bare" || edge.Meta["fn_value_offset"] != nil {
+			continue
+		}
 		if !stubTargetTrailingNameMatches(edge.To, name) {
 			continue
 		}

@@ -1083,7 +1083,8 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// replaces the repo atomically; the provider mirrors it in a small indexed
 	// map for the in-memory backend and compatibility lookup path.
 	passPaths = newGraphPathsForPackages(absRoot, repoPrefix, pkgs, closure, fset)
-	bindings := buildSemanticBindingTypesWithPaths(pkgs, fset, passPaths)
+	var fields goFieldSelectors
+	bindings := buildSemanticBindingTypesWithPaths(pkgs, fset, passPaths, &fields)
 	if checkoutPass {
 		// A generation handle's binding rows describe the files it carries.
 		// Every other file's rows compose from the layers beneath, keyed by
@@ -1179,6 +1180,7 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 	// per-use linear scan over a file's node slice was a flat 28.8s per
 	// profiling window on a large module.
 	funcIndexByFile = buildFileFuncIndexes(nodesByFile)
+	fields = fields.inFunctions(funcIndexByFile)
 	applyProjectionDur = time.Since(projectionStart)
 
 	// Build the compiler-object → graph-node map used by later phases.
@@ -1384,6 +1386,10 @@ func (p *Provider) enrichRepoContext(ctx context.Context, g graph.Store, repoPre
 		}); err != nil {
 			return nil, err
 		}
+	}
+
+	if err := fields.apply(ctx, g, resolveSlices); err != nil {
+		return nil, err
 	}
 
 	// Phase 2: Apply the detached package plans. Candidate lookup and mutation
@@ -1673,7 +1679,8 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 	}
 
 	filePathsMemo := newGraphPathsForPackages(absRoot, repoPrefix, pkgs, nil, fset)
-	rows := buildSemanticBindingTypesWithPaths(pkgs, fset, filePathsMemo)
+	var fields goFieldSelectors
+	rows := buildSemanticBindingTypesWithPaths(pkgs, fset, filePathsMemo, &fields)
 	loadedSet := make(map[string]struct{}, len(requestedFiles))
 	for _, filePath := range requestedFiles {
 		loadedSet[filePath] = struct{}{}
@@ -1717,6 +1724,12 @@ func (p *Provider) EnrichFilesContext(ctx context.Context, g graph.Store, repoPr
 		}
 		if bindErr != nil {
 			return nil, fmt.Errorf("persist semantic binding types for %d files: %w", len(loadedFiles), bindErr)
+		}
+	}
+	if len(fields) > 0 {
+		funcs := buildFileFuncIndexes(g.GetFileNodesByPaths(requestedFiles))
+		if err := fields.inFunctions(funcs).apply(ctx, g, &resolveLockSlices{mu: g.ResolveMutex()}); err != nil {
+			return nil, err
 		}
 	}
 	if !persistentBindings {
@@ -1882,10 +1895,10 @@ func envPositiveInt(key string, def int) int {
 }
 
 func buildSemanticBindingTypes(pkgs []*packages.Package, fset *token.FileSet, absRoot, repoPrefix string) []graph.SemanticBindingType {
-	return buildSemanticBindingTypesWithPaths(pkgs, fset, newGraphPathsForPackages(absRoot, repoPrefix, pkgs, nil, fset))
+	return buildSemanticBindingTypesWithPaths(pkgs, fset, newGraphPathsForPackages(absRoot, repoPrefix, pkgs, nil, fset), nil)
 }
 
-func buildSemanticBindingTypesWithPaths(pkgs []*packages.Package, fset *token.FileSet, paths *graphPaths) []graph.SemanticBindingType {
+func buildSemanticBindingTypesWithPaths(pkgs []*packages.Package, fset *token.FileSet, paths *graphPaths, fields *goFieldSelectors) []graph.SemanticBindingType {
 	if paths == nil {
 		return nil
 	}
@@ -1912,8 +1925,20 @@ func buildSemanticBindingTypesWithPaths(pkgs []*packages.Package, fset *token.Fi
 			if graphPath == "" {
 				continue
 			}
+			var callee ast.Expr
+			var funcEnd token.Pos
+			seen := make(map[string]int)
 			ast.Inspect(file, func(node ast.Node) bool {
 				switch decl := node.(type) {
+				case *ast.FuncDecl:
+					funcEnd = decl.End()
+					clear(seen)
+				case *ast.CallExpr:
+					callee = decl.Fun
+				case *ast.SelectorExpr:
+					if fields != nil && decl != callee && decl.Pos() < funcEnd {
+						fields.record(seen, graphPath, decl, pkg.TypesInfo, fset)
+					}
 				case *ast.AssignStmt:
 					line := fset.Position(decl.Pos()).Line
 					add(graph.SemanticBindingSite{RepoPrefix: repoPrefix, FilePath: graphPath, Line: line}, typeNameFromAssign(decl, pkg.TypesInfo))
