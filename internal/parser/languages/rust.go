@@ -484,6 +484,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		emitRustTypeUseEdges(ownerID, l.typeRaw, filePath, l.typeLine, result)
 	}
 
+	sharedCallNames := rustSharedCallNames(calls)
 	assertedArc := emitRustAssertedFields(root, funcRanges, filePath, src, result)
 	parentGlobNames, parentGlob := rustParentGlobImports(root, src)
 	for _, c := range calls {
@@ -552,9 +553,12 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		}
 		// Preserve the full scoped path (e.g. "Foo::new",
 		// "crate::util::helper") for the Rust scope resolver — the
-		// extractor's call target keeps only the trailing segment.
+		// extractor's call target normally keeps only the trailing segment.
 		if c.path != "" && strings.Contains(c.path, "::") {
 			edge.Meta = map[string]any{"rust_path": c.path}
+			if sharedCallNames[rustCallSite{c.line, c.name}] {
+				edge.To = graph.UnresolvedMarker + c.path
+			}
 		} else if c.isBareCall {
 			edge.Meta = map[string]any{"rust_bare_call": true}
 			if parentGlob && !c.localBinding && !parentGlobNames[c.name] {
@@ -712,8 +716,11 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 	if doc != "" {
 		meta["doc"] = doc
 	}
+	stampRustModuleRestriction(meta, def.Node, src)
 	if p := def.Node.Parent(); p != nil && p.Type() == "source_file" {
 		meta["rust_root_function"] = true
+	} else if p != nil && p.Type() == "block" {
+		meta["rust_block_function"] = true
 	}
 	// Parity with the impl-method and trait-method paths, which have
 	// always stamped return_type — a free function is just as worth
@@ -1697,6 +1704,7 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 	// tell a transparent forward from a private `use`. A plain `use`
 	// carries no tag and never forwards a name to a downstream consumer.
 	if def := m.Captures["use.def"]; def != nil {
+		stampRustModuleRestriction(edge.Meta, def.Node, src)
 		if !rustAtFileRoot(def.Node) {
 			stampRustUseScope(edge.Meta, def.Node, src)
 			edge.Meta["rust_use_non_root"] = true

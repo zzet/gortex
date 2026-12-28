@@ -13,10 +13,14 @@ import (
 type rustImportReadCounter struct {
 	graph.Store
 	pointReads int
+	readsByID  map[string]int
 }
 
 func (s *rustImportReadCounter) GetNode(id string) *graph.Node {
 	s.pointReads++
+	if s.readsByID != nil {
+		s.readsByID[id]++
+	}
 	return s.Store.GetNode(id)
 }
 
@@ -94,6 +98,12 @@ extern crate c;
 use b::parse;
 use b::{parse as decode, Parser};
 use std::sync::Arc;
+mod left { mod tests {} }
+mod right {
+    pub mod tests { pub fn new() {} }
+    pub mod helpers {}
+}
+fn mixed() { crate::right::tests::new(); b::Parser::new(); b::Ledger::new(); }
 fn bare() { parse(); }
 fn qualified() { b::parse(); }
 fn alias() { decode(); }
@@ -125,6 +135,25 @@ fn fixture() { control(); }`
 					cr.ResolveFilesAndIncoming([]string{caller})
 				}
 				ResolveRustScopeCalls(g)
+				// The same-line calls must remain distinct and only the imported
+				// paths may leave the caller's repository.
+				type call struct {
+					path, target string
+					crossRepo    bool
+				}
+				var mixed []call
+				for _, e := range g.GetOutEdges(caller + "::mixed") {
+					if e.Kind == graph.EdgeCalls {
+						path, _ := e.Meta["rust_path"].(string)
+						mixed = append(mixed, call{path, e.To, e.CrossRepo})
+					}
+				}
+				require.ElementsMatch(t, []call{
+					{"crate::right::tests::new", caller + "::new", false},
+					{"b::Parser::new", "b/src/lib.rs::Parser.new", true},
+					{"b::Ledger::new", "b/src/lib.rs::Ledger.new", true},
+				}, mixed)
+
 				for fn, want := range map[string]string{
 					"bare":      "b/src/lib.rs::parse",
 					"qualified": "b/src/lib.rs::parse",

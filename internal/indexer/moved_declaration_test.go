@@ -80,10 +80,10 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		{"moved, declared again, and the moved one changes", files{"src/lib.rs": lib("first"), "src/first.rs": rs, "src/second.rs": rsNone, "src/user.rs": rsUser},
 			[]files{{"src/first.rs": rsNone, "src/second.rs": rs, "src/lib.rs": lib("second")}, {"src/first.rs": rs}, {"src/second.rs": rs2}},
 			[]string{"3 src/second.rs::area, 4 src/second.rs::area", "", ""}},
-		// The use line leads to the one that the crate exports. A path call has no such line.
+		// Both the import and the crate-qualified call follow the named re-export.
 		{"moved to two places, declared again", files{"src/lib.rs": lib("first"), "src/first.rs": rs, "src/second.rs": rsNone, "src/third.rs": rsNone, "src/user.rs": rsUser},
 			[]files{{"src/first.rs": rsNone, "src/second.rs": rs, "src/third.rs": rs, "src/lib.rs": lib("second")}, {"src/first.rs": rs}},
-			[]string{"3 src/second.rs::area, 4 open", "3 src/second.rs::area, 4 src/first.rs::area"}},
+			[]string{"3 src/second.rs::area, 4 src/second.rs::area", ""}},
 		{"beside another type of the name, in one save", two,
 			[]files{{"src/a.rs": inner, "src/a/inner.rs": conf}, {"src/pad1.rs": "pub fn more() {}\n"}},
 			[]string{"3 src/a/inner.rs::Config.load, 4 open, 5 src/a/inner.rs::Config.new, 6 open, 6 open", ""}},

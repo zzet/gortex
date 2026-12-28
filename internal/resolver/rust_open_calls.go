@@ -24,7 +24,7 @@ import (
 // take a single candidate for proof, so what they read has to be complete:
 //
 //   - methods, functions and parameters: all of the calling repository that have
-//     the name of one of the calls. No rule looks up another name.
+//     names seeded by these calls. Additional lookups use the backing store.
 //   - traits: all of the repository, with what they extend, if one of those
 //     methods is declared in a trait. Otherwise no trait has a method to offer.
 //   - imports: all of the repository's Rust files. They name the foreign crates,
@@ -48,12 +48,15 @@ func openRustPathCall(e *graph.Edge) (path []string, name string) {
 	return path[:len(path)-1], path[len(path)-1]
 }
 
-// leadsTo reports whether the path of a call can lead to the target that the rules
-// of idx have just found. They go by names, and a link stays: a new spawn would
-// collect the thread::spawn of every unchanged file, and a type that is gone for a
-// while would lose its calls to one of another crate. If modules are given, the path has
-// to name the module of the target, written in one of them.
+// leadsTo checks owner-based method matches. Module calls have already
+// followed the actual declarations and imports, including renamed exports.
 func (rows *rustCallRows) leadsTo(target *graph.Node, idx *rustScopeIndex, caller *graph.Node, path []string, name string, modules []string) bool {
+	if idx.lastReason == "module_path" {
+		return true // re-exports may have changed the terminal spelling
+	}
+	if target.Name != name {
+		return false
+	}
 	exactly := len(modules) > 0
 	if path[0] == "Self" {
 		path = strings.Split(rustBaseTypeName(nodeReceiverType(caller)), "::")
@@ -79,11 +82,7 @@ func (rows *rustCallRows) leadsTo(target *graph.Node, idx *rustScopeIndex, calle
 	if exactly && !slices.ContainsFunc(modules, func(from string) bool { return rows.pathNames(path, from, caller, target) }) {
 		return false
 	}
-	if rustStandardCrate(path[0]) || rustCrateKeyword(path[0]) && rustAliasCrate(caller.FilePath) != rustAliasCrate(target.FilePath) {
-		return false
-	}
-	module := path[len(path)-1]
-	return idx.lastReason != "module_path" || rustCrateKeyword(module) || rustDeclaredIn(target, module) || rows.reexported(target, caller, module, name)
+	return !rustStandardCrate(path[0]) && (!rustCrateKeyword(path[0]) || rustAliasCrate(caller.FilePath) == rustAliasCrate(target.FilePath))
 }
 
 // pathNames reports whether path, written in the module from of the caller's crate, names
@@ -133,30 +132,6 @@ func rustDeclaredIn(n *graph.Node, module string) bool {
 	inline, _ := n.Meta["scope_mod"].(string)
 	modules := strings.Split(strings.ReplaceAll(strings.TrimSuffix(n.FilePath, ".rs"), "-", "_"), "/")
 	return slices.Contains(append(modules, strings.Split(inline, "::")...), module)
-}
-
-// reexported reports whether the file of a module in the caller's crate re-exports
-// the function from where it is, by its name or along with everything there.
-func (rows *rustCallRows) reexported(fn, caller *graph.Node, module, name string) bool {
-	if rows.exports == nil {
-		rows.exports = make(map[string][]*graph.Edge)
-		for _, e := range rows.edges[graph.EdgeImports] {
-			if e.Meta["reexport"] == true {
-				_, file := rustTraitCrateAndModule(e.From)
-				in := rustUseBindingName(file)
-				rows.exports[in] = append(rows.exports[in], e)
-			}
-		}
-	}
-	for _, e := range rows.exports[module] {
-		if rustAliasCrate(e.From) != rustAliasCrate(caller.FilePath) {
-			continue
-		}
-		if rustReexports(e, fn, name, rows.libraries.member(rows.GetNode, fn)) {
-			return true
-		}
-	}
-	return false
 }
 
 // rustReexports reports whether the import e re-exports n from where it is.
@@ -302,10 +277,8 @@ func rustDeclarations(store graph.Store, repo string, names []string) ([]*graph.
 // to the store behind it, and nothing is written.
 type rustCallRows struct {
 	graph.Store
-	nodes   map[graph.NodeKind][]*graph.Node
-	edges   map[graph.EdgeKind][]*graph.Edge
-	exports map[string][]*graph.Edge // re-exports by the module of their file; filled when asked for
-
+	nodes     map[graph.NodeKind][]*graph.Node
+	edges     map[graph.EdgeKind][]*graph.Edge
 	libraries rustLibraryNames
 }
 
