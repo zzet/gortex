@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zzet/gortex/internal/thirdparty/fsnotify"
+	"github.com/gortexhq/fsnotify"
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/gitstate"
