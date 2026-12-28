@@ -167,7 +167,7 @@ func (idx *Indexer) parkPythonReexportDependents(changes []resolver.PythonReexpo
 	// A deletion parks before the batch's own files are read, so a caller
 	// saved in it sees these references open: they are no carry-over.
 	batch.recordPythonReexportNames(parked)
-	idx.notePythonReexportReaders(callers)
+	idx.notePythonReexportReaders(callers, parked)
 	batch.recordExportsChanged()
 	batch.recordDropped(idx.applyParkingReindexes(moves))
 	return appendUniqueSorted(nil, callers...)
@@ -271,7 +271,7 @@ func (idx *Indexer) wakePythonReexportDependents(changes []resolver.PythonReexpo
 			}
 		}
 	}
-	idx.notePythonReexportReaders(append(callers, readers...))
+	idx.notePythonReexportReaders(append(callers, readers...), names)
 	if len(moves) > 0 {
 		batch.recordExportsChanged()
 		batch.recordDropped(idx.applyParkingReindexes(moves))
@@ -425,7 +425,8 @@ func stringValue(v any) string {
 // or two names re-exporting it), and the stamps of only one of them, so
 // moving that edge cannot stand for the others. Read again, the file has
 // every reference back and decides its links as a fresh index does.
-func (idx *Indexer) notePythonReexportReaders(files []string) {
+func (idx *Indexer) notePythonReexportReaders(files []string, names map[string]struct{}) {
+	noted := false
 	for _, file := range files {
 		if file == "" || !idx.ownGraphPath(file) { // another repository's save decides its own
 			continue
@@ -434,7 +435,15 @@ func (idx *Indexer) notePythonReexportReaders(files []string) {
 			idx.pythonReexportReaders = make(map[string]struct{})
 		}
 		idx.pythonReexportReaders[file] = struct{}{}
+		noted = true
 	}
+	if !noted || len(names) == 0 {
+		return
+	}
+	if idx.pythonReexportRereadNames == nil {
+		idx.pythonReexportRereadNames = make(map[string]struct{}, len(names))
+	}
+	maps.Copy(idx.pythonReexportRereadNames, names)
 }
 
 func (idx *Indexer) ownGraphPath(file string) bool {
@@ -448,8 +457,9 @@ func (idx *Indexer) ownGraphPath(file string) bool {
 
 // readersOfPythonReexports returns the absolute paths of the files
 // notePythonReexportReaders kept that are still on disk, and has them read
-// again whatever their fingerprints say, without their prior links, like the
-// importers of a deleted file (deletion_importers.go).
+// again whatever their fingerprints say, like the batch's own importers of a
+// deleted file (savedImporters): they keep their reuse, except for the names
+// the saves parked or woke (pythonReexportRereadNamesFor).
 func (idx *Indexer) readersOfPythonReexports() []string {
 	kept := idx.pythonReexportReaders
 	idx.pythonReexportReaders = nil
@@ -470,11 +480,29 @@ func (idx *Indexer) readersOfPythonReexports() []string {
 	if len(readers) == 0 {
 		return nil
 	}
-	forced := maps.Clone(readers)
-	maps.Copy(forced, idx.forcedReparse)
-	idx.forcedReparse = forced
+	if idx.pythonReexportRereads == nil {
+		idx.pythonReexportRereads = make(map[string]struct{}, len(readers))
+	}
+	maps.Copy(idx.pythonReexportRereads, readers)
 	required := maps.Clone(readers)
 	maps.Copy(required, idx.passMustRead)
 	idx.passMustRead = required
 	return slices.Sorted(maps.Keys(readers))
+}
+
+// pythonReexportRereadNamesFor returns, for a reader read again in this pass,
+// the names whose earlier links and open references it must not keep: one
+// edge stood for several references on a line, so its earlier binding may
+// belong to another of them, and its open row may hide one that is no
+// carry-over. Its other links stay. Nil for any other file.
+func (idx *Indexer) pythonReexportRereadNamesFor(absPath string) map[string]struct{} {
+	if _, reread := idx.pythonReexportRereads[filepath.Clean(absPath)]; !reread {
+		return nil
+	}
+	return idx.pythonReexportRereadNames
+}
+
+// endPythonReexportRereads forgets the pass's readers and names.
+func (idx *Indexer) endPythonReexportRereads() {
+	idx.pythonReexportReaders, idx.pythonReexportRereads, idx.pythonReexportRereadNames = nil, nil, nil
 }

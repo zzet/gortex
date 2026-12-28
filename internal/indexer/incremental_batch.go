@@ -395,15 +395,18 @@ func (idx *Indexer) reindexIncrementalStalePass(
 	var plan DerivedInvalidationPlan
 	var reparsed, failed, versionChanged []string
 	var read []string // the files of the pass, also those that a stop has left out
-	defer func() { idx.pythonReexportReaders = nil }()
+	defer idx.endPythonReexportRereads()
 	for start, withImporters := 0, false; ; {
 		if idx.passStopped != nil && idx.passStopped() {
 			read = append(read, files...)
 			files, start = slices.DeleteFunc(slices.Clone(files[start:]), idx.leaveUnread), 0
 		}
-		if start == len(files) && !withImporters {
-			withImporters = true
-			files = append(files[:start:start], idx.importersOfAddedFiles(append(read, files...))...)
+		if start == len(files) {
+			if !withImporters {
+				withImporters = true
+				files = append(files[:start:start], idx.importersOfAddedFiles(append(read, files...))...)
+			}
+			// Also after the last round: a file it read can park, too.
 			for _, reader := range idx.readersOfPythonReexports() {
 				if !slices.Contains(files[start:], reader) {
 					files = append(files, reader)
@@ -1086,6 +1089,10 @@ func (idx *Indexer) commitIncrementalStages(
 		pruneJSReuseForStage(stage.graphPath, stage.reuse, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result), nuxtCheck)
 		dropReuseOfAddedNames(stage.reuse, addedNames)
 		stage.priorPending = pendingWithoutAddedNames(stage.priorPending, addedNames)
+		if names := idx.pythonReexportRereadNamesFor(stage.absPath); len(names) > 0 {
+			dropReuseOfAddedNames(stage.reuse, names)
+			stage.priorPending = pendingWithoutAddedNames(stage.priorPending, names)
+		}
 	}
 	markerBatch.reopenFiles(reopened)
 

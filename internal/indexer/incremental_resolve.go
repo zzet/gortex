@@ -238,7 +238,7 @@ func carryPythonReexportWaits(edges []*graph.Edge, waits map[reuseKey]*reuseVal)
 // binding, so they stay out of the reuse a save may drop, and are handed to
 // carryPythonReexportWaits on their own. A file that isn't Python has none.
 func takePythonReexportWaits(graphPath string, reuse map[reuseKey]*reuseVal) map[reuseKey]*reuseVal {
-	if !strings.HasSuffix(graphPath, ".py") {
+	if !pythonSourcePath(graphPath) {
 		return nil
 	}
 	var waits map[reuseKey]*reuseVal

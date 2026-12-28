@@ -877,6 +877,76 @@ func TestPythonReexportEachSaveMatchesFreshIndex(t *testing.T) {
 	}
 }
 
+// A file read again for a re-export keeps its other links: only the names
+// the save parked or woke are decided anew. Here the caller also has method
+// calls bound through an instance and through self of a class with a base,
+// and after the re-export goes and comes back, all its links are as before.
+func TestPythonReexportReaderKeepsItsOtherLinks(t *testing.T) {
+	const sub = "from .impl import load as fetch\n"
+	files := map[string]string{
+		"pkg/__init__.py":     "",
+		"pkg/sub/__init__.py": sub,
+		"pkg/sub/impl.py":     "def load(url):\n    return url\n",
+		"app/use.py": "from pkg.sub import fetch\n\n\nclass Base:\n    def select(self):\n        return self\n\n    def where(self):\n        return self\n\n\n" +
+			"class Query(Base):\n    def run(self):\n        return self.select().where()\n\n\n" +
+			"def use():\n    q = Query()\n    q.select().where()\n    return fetch(\"u\")\n",
+	}
+	ofCaller := func(store graph.Store) []string {
+		return slices.DeleteFunc(pythonReferenceState(store), func(line string) bool {
+			return !strings.HasPrefix(line, "repo/app/use.py")
+		})
+	}
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		for _, batch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/batch=%v", storeKind, batch), func(t *testing.T) {
+				dir := t.TempDir()
+				for rel, body := range files {
+					writeFileMk(t, filepath.Join(dir, rel), body)
+				}
+				store, idx := indexPythonRepo(t, storeKind, dir)
+				before := ofCaller(store)
+				for _, body := range []string{"# fetch is gone\n", sub} {
+					writeFileMk(t, filepath.Join(dir, "pkg/sub/__init__.py"), body)
+					if batch {
+						_, err := idx.IncrementalReindexPaths(dir, []string{"pkg/sub/__init__.py"})
+						require.NoError(t, err)
+					} else {
+						require.NoError(t, idx.IndexFile(filepath.Join(dir, "pkg/sub/__init__.py")))
+					}
+				}
+				assert.Equal(t, before, ofCaller(store))
+			})
+		}
+	}
+}
+
+// An __init__.py read in the pass's last round, as the importer of an added
+// file, can park too; the files it parks are still read in that pass.
+func TestPythonReexportReadersOfTheLastRound(t *testing.T) {
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		t.Run(storeKind, func(t *testing.T) {
+			dir := t.TempDir()
+			for rel, body := range map[string]string{
+				"pkg/__init__.py":     "",
+				"pkg/sub/__init__.py": "from .impl import load as fetch\nfrom pkg.later import thing\n",
+				"pkg/sub/impl.py":     "def load(url):\n    return url\n",
+				"app/use.py":          "from pkg.sub import fetch\nfrom pkg.sub.impl import load\n\n\ndef use():\n    return fetch(\"u\") + load(\"v\")\n",
+			} {
+				writeFileMk(t, filepath.Join(dir, rel), body)
+			}
+			store, idx := indexPythonRepo(t, storeKind, dir)
+			writeFileMk(t, filepath.Join(dir, "pkg/later.py"), "thing = 1\n")
+			writeFileMk(t, filepath.Join(dir, "pkg/sub/__init__.py"), "from pkg.later import thing\n")
+			_, err := idx.IncrementalReindexPaths(dir, []string{"pkg/later.py"})
+			require.NoError(t, err)
+			_, err = idx.IncrementalReindexPaths(dir, []string{"pkg/sub/__init__.py"})
+			require.NoError(t, err)
+			fresh, _ := indexPythonRepo(t, storeKind, dir)
+			assert.Equal(t, pythonReferenceState(fresh), pythonReferenceState(store))
+		})
+	}
+}
+
 // An explicit eviction reads no file again, so it parks nothing: a direct call
 // on the line of a re-exported one keeps its edge.
 func TestPythonReexportEvictFileKeepsEveryReference(t *testing.T) {

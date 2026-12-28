@@ -725,6 +725,12 @@ type Indexer struct {
 	// a save parked or woke for a Python re-export, until
 	// readersOfPythonReexports takes them (python_reexport_dependents.go).
 	pythonReexportReaders map[string]struct{}
+	// pythonReexportRereads are the readers taken so far in this pass
+	// (absolute, cleaned), and pythonReexportRereadNames the names those saves
+	// parked or woke: such a reader keeps its reuse, except for these names
+	// (pythonReexportRereadNamesFor).
+	pythonReexportRereads     map[string]struct{}
+	pythonReexportRereadNames map[string]struct{}
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
@@ -6234,6 +6240,10 @@ func (idx *Indexer) indexFile(
 	}
 	if idx.forceReparseDropsResolutions(absPath) {
 		reuseIdx, priorUnresolved = nil, nil
+	}
+	if names := idx.pythonReexportRereadNamesFor(absPath); len(names) > 0 {
+		dropReuseOfAddedNames(reuseIdx, names)
+		priorUnresolved = pendingWithoutAddedNames(priorUnresolved, names)
 	}
 
 	// We hold a usable result: evict the old state now, then add the
