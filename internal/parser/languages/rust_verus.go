@@ -349,7 +349,7 @@ func verusIsStructLitBrace(toks []verusTok, i, lo int) bool {
 		return false
 	}
 	prev := &toks[i-1]
-	if !isRustCapitalized(prev.text) && !(i >= 2 && toks[i-2].text == "::") {
+	if !isRustCapitalized(prev.text) && (i < 2 || toks[i-2].text != "::") {
 		return false
 	}
 	return verusLooksStructLit(toks, i)
@@ -696,7 +696,7 @@ func (p *verusProjector) scanClauseEnd(lo, depth int) int {
 			continue
 		}
 		if t.text == "where" || t.text == ";" || verusIsContractKw(t.text) &&
-			!(j > lo && (toks[j-1].text == "::" || toks[j-1].text == ".")) {
+			(j <= lo || toks[j-1].text != "::" && toks[j-1].text != ".") {
 			return j
 		}
 	}
