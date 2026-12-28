@@ -68,6 +68,7 @@ var extractorVersions = map[string]int{
 	"clojure":    2,  // definitions and namespaces with metadata before the name, such as `(defn ^:private f [x] x)`, are indexed (was: unversioned, the implicit baseline 1)
 	"objc":       3,  // the same method in a second @implementation gets its own node and keeps its calls
 	"objcpp":     3,  // .mm files run the Objective-C extractor: a repeated method in a second @implementation gets its own node
+	"autohotkey": 2,  // functions of every form have a node and the right end, hotkeys and labels keep their calls, and comments and strings give neither nodes nor calls (was: unversioned, the implicit baseline 1)
 	"makefile":   2,  // the same recipe call eight lines apart keeps both call edges
 	"protobuf":   2,  // messages and enums declared inside a message are indexed, under the name of the message around them
 	"sql":        4,  // retain schema-qualified routine identity and overloads for SQL call sites (was: split qualified quoted table names)
@@ -166,6 +167,9 @@ var extractorSaltExtLang = map[string]string{
 	".tk":     "tcl",
 	".itcl":   "tcl",
 	".tact":   "tact",
+	".ahk":    "autohotkey",
+	".ahkl":   "autohotkey",
+	".ah2":    "autohotkey",
 	".thrift": "thrift",
 	".rs":     "rust",
 	".c":      "c",

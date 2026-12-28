@@ -664,3 +664,18 @@ func TestFortranExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		t.Fatalf("an index without a Fortran version must restage Fortran only: got %v", got)
 	}
 }
+
+func TestAutoHotkeyExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, ext := range languages.NewAutoHotkeyExtractor().Extensions() {
+		path := "dir/file" + ext
+		if got := ExtractorLangForFile(path); got != "autohotkey" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|autohotkey@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "autohotkey")); !reflect.DeepEqual(got, []string{"autohotkey"}) {
+		t.Fatalf("an index without an autohotkey version must restage autohotkey only: got %v", got)
+	}
+}
