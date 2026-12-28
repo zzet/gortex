@@ -31,6 +31,8 @@ func freshLabelCalls() map[string]struct {
 		"change.edit_plan":  {"change", map[string]any{"operation": "edit_plan", "target": target}},
 		"change.impact":     {"change", map[string]any{"operation": "impact", "target": target}},
 		"change.guards":     {"change", map[string]any{"operation": "guards", "target": target}},
+		"change.tests":      {"change", map[string]any{"operation": "tests", "target": target}},
+		"search.symbols":    {"search", map[string]any{"operation": "symbols", "query": "Target"}},
 		"relations.callers": {"relations", map[string]any{"operation": "callers", "target": target}},
 		"relations.usages":  {"relations", map[string]any{"operation": "usages", "target": target}},
 	}
@@ -48,8 +50,12 @@ func freshLabelArgs(args map[string]any, wait time.Duration) map[string]any {
 // setPendingTarget reports an edit of the target's file whose relations are
 // not published. The returned func ends that state.
 func setPendingTarget(s *Server, failed bool) (settle func()) {
+	return setPendingFile(s, "repo/target.go", failed)
+}
+
+func setPendingFile(s *Server, file string, failed bool) (settle func()) {
 	watcher := s.currentWatcher().(*explicitTierWatcher)
-	path := s.multiIndexer.ResolveFilePath("repo/target.go")
+	path := s.multiIndexer.ResolveFilePath(file)
 	state := indexer.MutationTierState{Generation: 1, AckAt: time.Now(), FileGraphAt: time.Now(), Failed: failed}
 	watcher.mu.Lock()
 	defer watcher.mu.Unlock()
@@ -167,6 +173,7 @@ func TestRelationConsumersKeepTheirDispatchSlotUnlessTheyWait(t *testing.T) {
 	calls := map[string]map[string]any{
 		"verify":    freshLabelCalls()["change.verify"].args,
 		"edit_plan": freshLabelCalls()["change.edit_plan"].args,
+		"tests":     freshLabelCalls()["change.tests"].args,
 		"contract":  {"operation": "contract", "target": map[string]any{"symbol": freshLabelTarget}},
 	}
 	var released atomic.Int32

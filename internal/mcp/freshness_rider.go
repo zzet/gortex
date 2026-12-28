@@ -943,6 +943,17 @@ func freshnessTargets(name string, req mcp.CallToolRequest) (scope string, ids, 
 		if len(ids) > 0 {
 			return "relations", ids, nil
 		}
+	case "get_test_targets":
+		// Tests reach a symbol through other functions, so an edit without a
+		// direct link to it can change the answer. Like the searches above, a
+		// require_fresh answer covers the whole graph.
+		if requestBoolArg(&req, requireFreshArgName) {
+			return "relations", nil, nil
+		}
+		ids = splitSymbolIDField(req.GetString("ids", ""))
+		if len(ids) > 0 {
+			return "relations", ids, nil
+		}
 	case "get_callers", "find_usages", "get_call_chain", "trace_call_chain", "get_dependencies", "get_dependents", "find_implementations", "walk_graph":
 		for _, key := range []string{"id", "symbol_id", "start_id"} {
 			if id := req.GetString(key, ""); id != "" {
@@ -1078,6 +1089,10 @@ func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest,
 			return slices.ContainsFunc(witness.prefixes, func(prefix string) bool { return strings.HasPrefix(file, prefix+"/") })
 		}
 		_, ids, files := freshnessTargets(req.Params.Name, req)
+		if req.Params.Name == "get_test_targets" {
+			// It waits for the whole graph, but answers about these symbols.
+			ids = splitSymbolIDField(req.GetString("ids", ""))
+		}
 		for _, id := range ids {
 			file := graph.IDFile(id)
 			if file == "" || !inScope(file) {
@@ -2005,7 +2020,7 @@ func dropLargestFields(fields map[string]any, budget int) ([]byte, bool) {
 // waitsForLabelledVerdict names the relation consumers that still answer, with
 // a pending label, when their require_fresh wait expires.
 func waitsForLabelledVerdict(name string) bool {
-	return name == "verify_change" || name == "get_edit_plan"
+	return name == "verify_change" || name == "get_edit_plan" || name == "get_test_targets"
 }
 
 // withConsumerWaitDeadline fixes one deadline for the wait before such a
