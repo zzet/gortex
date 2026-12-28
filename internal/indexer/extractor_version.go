@@ -58,13 +58,15 @@ var extractorVersions = map[string]int{
 	"ruby":       3,  // HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order)
 	"tcl":        2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"tact":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"cairo":      2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"move":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"stata":      2,  // a program is a function also when `capture program drop` comes before it, and calls of the programs in a file are recorded (was: unversioned, the implicit baseline 1)
 	"swift":      4,  // dotted generic calls with value arguments emit call edges (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls)
 	"java":       8,  // records have a type node, component fields and compact constructors, and their members and implements clause belong to them (was: contract shapes: a JAX-RS parameter bound to the path, query, headers or context is not the request body (was: constructors, fields and methods of enums and records belong to their own type rather than an outer class (was: methods of a top-level record carry their record as the receiver (was: a type name with a leading underscore (`@_Internal`) passes the case test; parameter scope evidence and class ownership of extends/implements references; HTTP client consumers record host/external metadata and skip unresolved dynamic root calls))))
 	"kotlin":     5,  // a function type (`(Int) -> Unit`) is no type name, so it emits no type link (was: receivers that name a parameter or a constructor property carry its declared type, and bare calls in an extension function carry the extended type (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls; a class's or object's bare supertypes and `by` delegations emit declared implements edges))
 	"dart":       3,  // HTTP consumers record host/external metadata and skip unresolved dynamic root calls (was: a type's `implements` clause emits declared implements edges)
 	"twig":       2,  // a tag that opens with a whitespace control modifier, as in `{%- block content -%}`, keeps its block, macro and imports (was: unversioned, the implicit baseline 1)
-	"solidity":   2,  // names that only start like a sized type, such as interestRate or internalTransfer, keep their variable and calls (was: unversioned, the implicit baseline 1)
+	"solidity":   3,  // a declaration after a blank line starts at its own line (was: names that only start like a sized type, such as interestRate or internalTransfer, keep their variable and calls (was: unversioned, the implicit baseline 1))
 	"clojure":    2,  // definitions and namespaces with metadata before the name, such as `(defn ^:private f [x] x)`, are indexed (was: unversioned, the implicit baseline 1)
 	"objc":       3,  // the same method in a second @implementation gets its own node and keeps its calls
 	"objcpp":     3,  // .mm files run the Objective-C extractor: a repeated method in a second @implementation gets its own node
@@ -74,7 +76,7 @@ var extractorVersions = map[string]int{
 	"nelua":      1,  // initial Tree-sitter extractor
 	"julia":      3,  // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
 	"r":          2,  // an R6Class without a class name takes the name it is assigned to (was: unversioned, the implicit baseline 1)
-	"noir":       2,  // a second `fn` with the same short name in a file, such as `new` in two `impl` blocks, gets its own node (was: unversioned, the implicit baseline 1)
+	"noir":       3,  // a declaration after a blank line starts at its own line (was: a second `fn` with the same short name in a file, such as `new` in two `impl` blocks, gets its own node (was: unversioned, the implicit baseline 1))
 	"fortran":    2,  // a definition ends at its own `end`, so calls after the first `end if` or `end do` keep their caller, and more header and call forms are read (was: unversioned, the implicit baseline 1)
 	"ocaml":      2,  // function applications emit calls edges: extractCalls matched an "application" node the bundled grammar never produces, so no OCaml function had any (was: unversioned, the implicit baseline 1)
 	"javascript": 14, // the actions of a curried Zustand store (`create<T>()(...)`) belong to the store (was: contract shapes: Next.js pages under src/pages give routes (was: a top-level declaration keeps its plain ID and is kept beside a nested function of the same name (was: a named class expression is a type with its own methods and parent, and the methods of a class expression no longer belong to the class around it (was: a route with an inline handler belongs to that handler; routes and HTTP calls in comments are no contracts; Vue SFC default-import value/JSX reference capture, lexical Pinia store action binding and in-place EdgeCalls upgrade, ParseChecked verdict; HTTP consumers record host/external metadata and skip unresolved dynamic root calls; optional env-var consumer reads record has_default for ?? / || fallbacks; known constructor receivers encode into unresolved To so same-line Buffer.from/Array.from survive staging; module export lists, CommonJS exports, require-bound locals and lexical shadowing for exact call binding))))
@@ -166,6 +168,8 @@ var extractorSaltExtLang = map[string]string{
 	".tk":     "tcl",
 	".itcl":   "tcl",
 	".tact":   "tact",
+	".cairo":  "cairo",
+	".move":   "move",
 	".thrift": "thrift",
 	".rs":     "rust",
 	".c":      "c",

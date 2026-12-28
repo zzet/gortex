@@ -562,7 +562,7 @@ func TestSolidityExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	if got := ExtractorLangForFile("src/Vault.sol"); got != "solidity" {
 		t.Fatalf("language of a .sol file: got %q", got)
 	}
-	if got := merkleSaltFor("src/Vault.sol"); !strings.Contains(got, "|solidity@2") {
+	if got := merkleSaltFor("src/Vault.sol"); !strings.Contains(got, "|solidity@3") {
 		t.Fatalf("salt of a .sol file: got %q", got)
 	}
 	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "solidity"))
@@ -662,5 +662,25 @@ func TestFortranExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "fortran"))
 	if !reflect.DeepEqual(got, []string{"fortran"}) {
 		t.Fatalf("an index without a Fortran version must restage Fortran only: got %v", got)
+	}
+}
+
+func TestContractLanguageVersionsReachUnchangedFiles(t *testing.T) {
+	for path, want := range map[string]string{
+		"dir/file.sol":   "solidity@3",
+		"dir/file.move":  "move@2",
+		"dir/file.cairo": "cairo@2",
+		"dir/file.nr":    "noir@3",
+	} {
+		lang, _, _ := strings.Cut(want, "@")
+		if got := ExtractorLangForFile(path); got != lang {
+			t.Fatalf("language of %s: got %q, want %q", path, got, lang)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|"+want) {
+			t.Fatalf("salt of %s: got %q, want %q", path, got, want)
+		}
+		if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, lang)); !reflect.DeepEqual(got, []string{lang}) {
+			t.Fatalf("an index without a %s version must restage %s only: got %v", lang, lang, got)
+		}
 	}
 }
