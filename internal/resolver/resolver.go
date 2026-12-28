@@ -840,8 +840,9 @@ type Resolver struct {
 	// SetWorkspaceMembership before ResolveAll runs.
 	workspaceMembers WorkspaceMembership
 
-	goModules                 map[string]string // tracked repo prefix → root go.mod module path
+	goModules                 map[string]string // folder of a go.mod in the graph → module path
 	goModulePaths             goModulePathIndex
+	goModuleRepos             goModuleRepos
 	goModuleReplacements      map[string][]GoModuleReplacement
 	goModuleReplacementLookup func() map[string][]GoModuleReplacement
 	crossWorkspaceLookup      CrossWorkspaceDepLookup
@@ -6078,8 +6079,10 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 	var foreignFallback *graph.Node
 	for _, c := range candidates {
 		crossRepo := callerRepo != "" && c.RepoPrefix != "" && c.RepoPrefix != callerRepo
-		if crossRepo && (modules[c.RepoPrefix] != "" || trackedImport) {
-			continue // a cross-repo module identity cannot fall back to a directory guess
+		if crossRepo {
+			if _, module := goModuleOf(modules, c.RepoPrefix, r.dirFor(c.FilePath)); module != "" || trackedImport {
+				continue // a cross-repo module identity cannot fall back to a directory guess
+			}
 		}
 		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod && c.Kind != graph.KindType && c.Kind != graph.KindInterface {
 			continue
