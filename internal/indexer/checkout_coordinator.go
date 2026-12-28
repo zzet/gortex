@@ -2426,7 +2426,8 @@ func (c *CheckoutCoordinator) reconcile(ctx context.Context) CheckoutCycle {
 	// reconcileDirtySlot keeps the working-tree layer sitting on it. A
 	// dependent whose OWN tree moved builds its delta against the base it is
 	// pinned to, or a committed layer on it, rather than the family's current
-	// base (chooseCommitBase). That keeps its reuse cache across its own commits.
+	// base (chooseCommitBase). That keeps its reuse cache across its own commits,
+	// until its branch has caught up with the current base.
 	//
 	// pinRoutedBase refuses in the legacy regime and whenever anything but the
 	// base moved, so both fall through to the paths they always took.
