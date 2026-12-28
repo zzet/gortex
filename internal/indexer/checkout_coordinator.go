@@ -872,6 +872,9 @@ type CheckoutCoordinator struct {
 	// build. The next one is not stopped (resolveCommitLayerWithBudget).
 	// Guarded by cycleMu.
 	commitStopped bool
+	// commitPassInLane keeps the next commit build in the lane: the last one had
+	// to make room for a build that waited for memory. Guarded by cycleMu.
+	commitPassInLane bool
 
 	// laneYields counts consecutive yields for diagnostics. Ordinary polls
 	// arm with zero regardless of this count. Guarded by mu.
@@ -3716,7 +3719,7 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 	defer func() {
 		switch {
 		case err == nil:
-			c.commitStopped = false
+			c.commitStopped, c.commitPassInLane = false, false
 		case byteMutationOwnCancellation(ctx, err):
 			c.commitStopped = true
 		}
@@ -3802,38 +3805,7 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		prevProgress = flight.progressSeq
 		resumedGenID = flight.generationID
 		flight.resumes++
-		targetCheck := c.commitTargetCheck(targetTree)
-		ancestry := flight.ancestry
-		expectedDepRev := identity.DependencyRevision
-		checkResumedReady = func(checkCtx context.Context) error {
-			if err := targetCheck(checkCtx); err != nil {
-				return err
-			}
-			rev, revErr := c.cohort.revision(checkCtx)
-			if revErr != nil {
-				if checkCtx.Err() != nil {
-					return checkCtx.Err()
-				}
-				rev = c.cohort.degradedRevision(dependencyCohortRefusalReason(revErr))
-			}
-			if rev != expectedDepRev {
-				return fmt.Errorf("%w: built for %s, now %s", errDependencyRevisionChanged, expectedDepRev, rev)
-			}
-			if !commitAncestryUnchanged(c.store, ancestry, nil) {
-				return fmt.Errorf("%w: ancestor changed before resumed commit publish", errBaseMoved)
-			}
-			moved, baseErr := c.baseMovedUnderCycle(checkCtx, base)
-			if checkCtx.Err() != nil {
-				return checkCtx.Err()
-			}
-			if baseErr != nil {
-				return baseErr
-			}
-			if moved {
-				return fmt.Errorf("%w: base moved before resumed commit publish", errBaseMoved)
-			}
-			return c.validateCheckoutOwnership(checkCtx)
-		}
+		checkResumedReady = c.commitInputsCheck(base, identity, flight.ancestry)
 	}
 	defer func() {
 		if flight != nil {
@@ -3847,6 +3819,14 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		allowAdoptGen = c.walRetryCommitGen
 		c.walRetryCommitGen, c.walRetryCommitKey = 0, ""
 	}
+	var offLane *offLanePass
+	if flight == nil && allowAdoptGen == 0 {
+		var finished func()
+		if offLane, finished, err = c.leaveLaneForCommitPass(ctx, base, identity, baseReader); err != nil {
+			return 0, false, err
+		}
+		defer finished()
+	}
 	// A refusal for want of log space throws the whole layer away, so one that a
 	// ticket waits for waits for the log as well. The layer for uncommitted
 	// changes keeps the short wait there: it is quick to build again.
@@ -3854,6 +3834,7 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		checkNeeded:            c.commitTargetCheck(targetTree),
 		checkResumedReady:      checkResumedReady,
 		resumeSlot:             &flight,
+		offLane:                offLane,
 		allowAdoptGen:          allowAdoptGen,
 		closureBudgetChanges:   budgetChanges,
 		rejectTruncatedClosure: requireComplete,
@@ -3892,6 +3873,10 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		}
 		return 0, false, err
 	}
+	// A layer that needed no pass can be ready with the lane still given back.
+	if err := offLane.enter(ctx); err != nil {
+		return 0, false, err
+	}
 	if flight == nil && resumedGenID > 0 && resumedGenID != generationID {
 		c.deferRetire(resumedGenID, "stale suspended commit flight replaced")
 	}
@@ -3903,6 +3888,41 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 		c.logger.Warn("checkout coordinator: commit layer closure truncated", fields...)
 	}
 	return generationID, false, nil
+}
+
+// commitInputsCheck confirms, with the lane held, that nothing a commit layer is
+// built from has moved while its build was not in the lane.
+func (c *CheckoutCoordinator) commitInputsCheck(base primaryBase, identity GenerationIdentity, ancestry []commitAncestryStamp) func(context.Context) error {
+	targetCheck := c.commitTargetCheck(identity.TreeOID)
+	return func(ctx context.Context) error {
+		if err := targetCheck(ctx); err != nil {
+			return err
+		}
+		rev, revErr := c.cohort.revision(ctx)
+		if revErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			rev = c.cohort.degradedRevision(dependencyCohortRefusalReason(revErr))
+		}
+		if rev != identity.DependencyRevision {
+			return fmt.Errorf("%w: built for %s, now %s", errDependencyRevisionChanged, identity.DependencyRevision, rev)
+		}
+		if !commitAncestryUnchanged(c.store, ancestry, nil) {
+			return fmt.Errorf("%w: ancestor changed during the commit build", errBaseMoved)
+		}
+		moved, baseErr := c.baseMovedUnderCycle(ctx, base)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if baseErr != nil {
+			return baseErr
+		}
+		if moved {
+			return fmt.Errorf("%w: base moved during the commit build", errBaseMoved)
+		}
+		return c.validateCheckoutOwnership(ctx)
+	}
 }
 
 // Each build calls this check serially at dispatch and phase boundaries.
