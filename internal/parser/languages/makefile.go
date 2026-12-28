@@ -131,6 +131,8 @@ func (e *MakefileExtractor) Extract(filePath string, src []byte) (*parser.Extrac
 //	$(MAKE) <target>   →  emit edge to <target>
 //	${MAKE} <target>   →  same
 //	make <target>      →  same
+//	                       (options and NAME=value settings before
+//	                       <target> are skipped)
 //	<bare-cmd>         →  emit edge to <bare-cmd> when it matches
 //	                       another target name
 //
@@ -235,18 +237,14 @@ func makeRecipeCallTarget(cmd string, targets map[string]int) string {
 		return ""
 	}
 	// `$(MAKE) <target>` / `${MAKE} <target>` / `make <target>`.
-	for _, prefix := range []string{"$(MAKE)", "${MAKE}", "make"} {
-		if strings.HasPrefix(cmd, prefix) {
-			rest := strings.TrimSpace(cmd[len(prefix):])
-			// First whitespace-delimited token after the prefix.
-			tok := firstWord(rest)
-			if tok != "" {
-				if _, ok := targets[tok]; ok {
-					return tok
-				}
-			}
-			return ""
+	words := strings.Fields(cmd)
+	switch words[0] {
+	case "$(MAKE)", "${MAKE}", "make":
+		goal := firstMakeGoal(words[1:])
+		if _, ok := targets[goal]; ok {
+			return goal
 		}
+		return ""
 	}
 	// Bare command — emit edge only when it matches an existing
 	// target. This avoids `grep`, `git`, etc. producing unresolved
@@ -260,6 +258,32 @@ func makeRecipeCallTarget(cmd string, targets map[string]int) string {
 	}
 	if _, ok := targets[tok]; ok {
 		return tok
+	}
+	return ""
+}
+
+// makeValueOptionRe matches the options that can take the next word as their
+// value. `-C` and `-f` also move the call to another directory or Makefile.
+var makeValueOptionRe = regexp.MustCompile(`^(?:-[A-Za-z]*[CfIoWE]|--(?:directory|file|makefile|include-dir|old-file|assume-old|new-file|assume-new|what-if|eval)(?:=|$))`)
+
+// firstMakeGoal returns the first word of a make command line that is neither
+// an option nor a NAME=value setting. It returns "" when a word can't be read
+// on its own, so that a value is never taken for a target.
+func firstMakeGoal(args []string) string {
+	for _, arg := range args {
+		switch {
+		case makeValueOptionRe.MatchString(arg),
+			strings.Count(arg, `"`)%2 != 0,
+			strings.Count(arg, "'")%2 != 0,
+			strings.Count(arg, "(") != strings.Count(arg, ")"),
+			strings.Count(arg, "{") != strings.Count(arg, "}"):
+			return ""
+		case strings.HasPrefix(arg, "-"), strings.Contains(arg, "="):
+			continue
+		case strings.Trim(arg, "0123456789.") == "": // the 4 of `-j 4`
+			continue
+		}
+		return arg
 	}
 	return ""
 }
