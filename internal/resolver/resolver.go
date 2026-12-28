@@ -412,9 +412,11 @@ type Resolver struct {
 	// guard checks one batch of calls.
 	cppIncludeMemo map[string]cppIncludeSet
 	cppFileMemo    map[string]bool
-	// pythonInitMemo memoizes Python package __init__ lookups for re-export
-	// following; it is replaced whenever dirIndex is built, grown or cleared.
+	// pythonInitMemo and pythonDottedMemo memoize Python package __init__ and
+	// dotted-module lookups; both are replaced whenever dirIndex is built,
+	// grown or cleared.
 	pythonInitMemo       *sync.Map
+	pythonDottedMemo     *sync.Map
 	neluaByBase          map[string][]graph.FileNodeIdentity
 	buildPendingDirIndex func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
@@ -3506,6 +3508,7 @@ func (r *Resolver) buildDirIndexes() {
 	r.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.pythonInitMemo = &sync.Map{}
+	r.pythonDottedMemo = &sync.Map{}
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 		dir := filePathDir(file.FilePath)
 		r.indexNeluaModule(file)
@@ -3528,6 +3531,7 @@ func (r *Resolver) clearDirIndexes() {
 	r.dirIndex = nil
 	r.lastDirIndex = nil
 	r.pythonInitMemo = nil
+	r.pythonDottedMemo = nil
 	r.neluaByBase = nil
 	r.buildPendingDirIndex = nil
 	r.receiverTypeIdxByDir = nil

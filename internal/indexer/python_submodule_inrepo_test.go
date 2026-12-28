@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // End-to-end Flask-shaped fixture covering #2970:
@@ -179,14 +180,16 @@ def locate_app(module_name, app_name=None):
 				jsonMissFresh := pythonCallTargets(store, repo+"tests/test_json.py::test_missing_sub")
 				assertTargets("fresh index")
 
-				// Save examples/tutorial/flaskr/auth.py and tests/test_json.py and
-				// confirm their call targets match a fresh index identically.
+				// Structurally edit examples/tutorial/flaskr/auth.py and tests/test_json.py
+				// (adding a new function above the calls so incremental save reaches reuse)
+				// and confirm their call targets match a fresh index identically.
+				const structuralPrefix = "def added_before_save():\n    return 1\n\n\n"
 				authPath := filepath.Join(dir, "examples/tutorial/flaskr/auth.py")
-				writeFileMk(t, authPath, "# saved\n"+authSrc)
+				writeFileMk(t, authPath, structuralPrefix+authSrc)
 				require.NoError(t, idx.IndexFile(authPath))
 
 				jsonTestPath := filepath.Join(dir, "tests/test_json.py")
-				writeFileMk(t, jsonTestPath, "# saved\n"+jsonTestSrc)
+				writeFileMk(t, jsonTestPath, structuralPrefix+jsonTestSrc)
 				require.NoError(t, idx.IndexFile(jsonTestPath))
 
 				assertTargets("after save")
@@ -272,5 +275,120 @@ def call_flask_from():
 		targets := pythonCallTargets(store, "repo/integrations/flask.py::"+fn)
 		require.Len(t, targets, 1, fn)
 		assert.NotContains(t, targets[0], "unresolved::", "%s must keep its outside target, got %s", fn, targets[0])
+	}
+}
+
+// Structural save reuse must distinguish Meta["py_attr_path"]:
+//   - pkg.json.dumps() and pkg.dumps() in one function must not share a reuse key
+//   - editing flask.json.dumps() to flask.dumps() must not carry over the old target
+//   - lookupReuseVal keeps py_attr_path separated (including the type-check fallback).
+func TestPythonAttrPathStructuralSaveReuse(t *testing.T) {
+	t.Run("unit/lookupReuseVal separates py_attr_path", func(t *testing.T) {
+		old := &graph.Edge{
+			From: "tests/test_json.py::use", To: "src/flask/json/__init__.py::dumps",
+			Kind: graph.EdgeCalls, FilePath: "tests/test_json.py", Line: 5,
+			Meta: map[string]any{"py_import_path": "flask", "py_attr_path": "json"},
+		}
+		target := &graph.Node{ID: old.To, Name: "dumps"}
+		reuse := map[reuseKey]*reuseVal{}
+		notePythonImport(reuse, old)
+		recordReuseEdge(reuse, old, target, false)
+
+		same := &graph.Edge{
+			From: old.From, To: "unresolved::extern::flask::dumps",
+			Kind: graph.EdgeCalls, FilePath: old.FilePath, Line: 9,
+			Meta: map[string]any{"py_import_path": "flask", "py_attr_path": "json"},
+		}
+		require.NotNil(t, lookupReuseVal(reuse, same), "same py_attr_path may reuse prior resolution")
+
+		bare := &graph.Edge{
+			From: old.From, To: "unresolved::extern::flask::dumps",
+			Kind: graph.EdgeCalls, FilePath: old.FilePath, Line: 10,
+			Meta: map[string]any{"py_import_path": "flask"},
+		}
+		require.Nil(t, lookupReuseVal(reuse, bare), "missing py_attr_path must not reuse submodule binding")
+
+		other := &graph.Edge{
+			From: old.From, To: "unresolved::extern::flask::dumps",
+			Kind: graph.EdgeCalls, FilePath: old.FilePath, Line: 11,
+			Meta: map[string]any{"py_import_path": "flask", "py_attr_path": "other"},
+		}
+		require.Nil(t, lookupReuseVal(reuse, other), "different py_attr_path must not reuse prior binding")
+
+		// Type-checked method edge without py_import_path is reused only when the
+		// caller keeps the exact same (py_import_path, py_attr_path) qualifier.
+		typeReuse := map[reuseKey]*reuseVal{}
+		priorCall := &graph.Edge{
+			From: "tests/test_cls.py::use", To: "unresolved::extern::pkg::method",
+			Kind: graph.EdgeCalls, FilePath: "tests/test_cls.py", Line: 5,
+			Meta: map[string]any{"py_import_path": "pkg", "py_attr_path": "Cls"},
+		}
+		typedLink := &graph.Edge{
+			From: "tests/test_cls.py::use", To: "pkg/mod.py::Cls.method",
+			Kind: graph.EdgeCalls, FilePath: "tests/test_cls.py", Line: 5,
+		}
+		notePythonImport(typeReuse, priorCall)
+		recordReuseEdge(typeReuse, typedLink, &graph.Node{ID: typedLink.To, Name: "method"}, false)
+
+		require.NotNil(t, lookupReuseVal(typeReuse, priorCall), "same py_attr_path keeps type-checked method link")
+		changedAttr := &graph.Edge{
+			From: priorCall.From, To: priorCall.To, Kind: priorCall.Kind, FilePath: priorCall.FilePath, Line: 8,
+			Meta: map[string]any{"py_import_path": "pkg", "py_attr_path": "Other"},
+		}
+		require.Nil(t, lookupReuseVal(typeReuse, changedAttr), "changed py_attr_path must not reuse type-checked link")
+	})
+
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		t.Run(storeKind+"/same function pkg.json.dumps and pkg.dumps", func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileMk(t, filepath.Join(dir, "src/flask/__init__.py"), "")
+			writeFileMk(t, filepath.Join(dir, "src/flask/json/__init__.py"), "def dumps(obj):\n    return str(obj)\n")
+			const src = `import flask
+
+
+def use():
+    a = flask.json.dumps({})
+    b = flask.dumps({})
+    return a, b
+`
+			callerPath := filepath.Join(dir, "tests/test_reuse.py")
+			writeFileMk(t, callerPath, src)
+
+			store, idx := indexPythonRepoWithPrefix(t, storeKind, dir, "flask")
+			want := []string{
+				"flask/src/flask/json/__init__.py::dumps",
+				"unresolved::extern::flask::dumps",
+			}
+			assert.ElementsMatch(t, want, pythonCallTargets(store, "flask/tests/test_reuse.py::use"), "fresh index")
+
+			// Structural save: add a new function above use() so reuse is consulted.
+			writeFileMk(t, callerPath, "import flask\n\n\ndef extra():\n    return 1\n\n\ndef use():\n    a = flask.json.dumps({})\n    b = flask.dumps({})\n    return a, b\n")
+			require.NoError(t, idx.IndexFile(callerPath))
+			assert.ElementsMatch(t, want, pythonCallTargets(store, "flask/tests/test_reuse.py::use"), "after structural save")
+		})
+
+		t.Run(storeKind+"/edit flask.json.dumps to flask.dumps", func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileMk(t, filepath.Join(dir, "src/flask/__init__.py"), "")
+			writeFileMk(t, filepath.Join(dir, "src/flask/json/__init__.py"), "def dumps(obj):\n    return str(obj)\n")
+			callerPath := filepath.Join(dir, "tests/test_edit.py")
+			writeFileMk(t, callerPath, "import flask\n\n\ndef use():\n    return flask.json.dumps({})\n")
+
+			store, idx := indexPythonRepoWithPrefix(t, storeKind, dir, "flask")
+			assert.Equal(t,
+				[]string{"flask/src/flask/json/__init__.py::dumps"},
+				pythonCallTargets(store, "flask/tests/test_edit.py::use"),
+				"fresh index",
+			)
+
+			// Structural save changing flask.json.dumps -> flask.dumps must not carry over the old target.
+			writeFileMk(t, callerPath, "import flask\n\n\ndef extra():\n    return 1\n\n\ndef use():\n    return flask.dumps({})\n")
+			require.NoError(t, idx.IndexFile(callerPath))
+			assert.Equal(t,
+				[]string{"unresolved::extern::flask::dumps"},
+				pythonCallTargets(store, "flask/tests/test_edit.py::use"),
+				"after edit to flask.dumps",
+			)
+		})
 	}
 }

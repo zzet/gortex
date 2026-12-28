@@ -204,6 +204,11 @@ const pythonFirstPartyImportMeta = "py_first_party_import"
 // count, as Python takes an installed package before it (`flask/app.py` with
 // examples for flask). A standard-library top-level name, a relative or
 // slash-shaped path, and a call without the directory index return neither.
+type pythonDottedImportResult struct {
+	to         string
+	firstParty bool
+}
+
 func (r *Resolver) resolvePythonDottedImport(module, callerRepo string) (to string, firstParty bool) {
 	if strings.HasPrefix(module, ".") || !isDottedPythonModule(module) || !r.ensurePendingDirIndex() {
 		return "", false
@@ -211,6 +216,14 @@ func (r *Resolver) resolvePythonDottedImport(module, callerRepo string) (to stri
 	top, _, _ := strings.Cut(module, ".")
 	if top == "" || isPythonStdlibTop(top) {
 		return "", false
+	}
+	memo := r.pythonDottedMemo
+	key := callerRepo + "\x00" + module
+	if memo != nil {
+		if v, ok := memo.Load(key); ok {
+			res := v.(pythonDottedImportResult)
+			return res.to, res.firstParty
+		}
 	}
 	stem := strings.ReplaceAll(module, ".", "/")
 	for _, root := range []string{"", "src"} {
@@ -222,9 +235,15 @@ func (r *Resolver) resolvePythonDottedImport(module, callerRepo string) (to stri
 			break // src/ is a package itself, not an import root
 		}
 		if file != "" {
+			if memo != nil {
+				memo.Store(key, pythonDottedImportResult{to: file, firstParty: true})
+			}
 			return file, true
 		}
 		firstParty = true
+	}
+	if memo != nil {
+		memo.Store(key, pythonDottedImportResult{firstParty: firstParty})
 	}
 	return "", firstParty
 }
@@ -275,10 +294,13 @@ func (r *Resolver) pythonDirIsPackage(dir, callerRepo string) bool {
 
 // pythonDirKey is the directory-index key of the repo-relative folder dir.
 func pythonDirKey(dir, callerRepo string) string {
-	if callerRepo != "" {
-		return callerRepo + "/" + dir
+	if callerRepo == "" {
+		return dir
 	}
-	return dir
+	if dir == "" || dir == "." {
+		return callerRepo
+	}
+	return callerRepo + "/" + dir
 }
 
 // nestedInNamesake reports whether c is defined inside another node of the same

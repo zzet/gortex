@@ -612,6 +612,24 @@ func TestResolveExtern_PythonCallInRepoNarrowCheck(t *testing.T) {
 		assert.Zero(t, stats.External)
 	})
 
+	t.Run("in-repo prefixed root-level single-file module stays unresolved", func(t *testing.T) {
+		e := &graph.Edge{
+			From: "repo/tests/test_use.py::test_it", To: "unresolved::extern::mymod.missing::missing",
+			Kind: graph.EdgeCalls, FilePath: "repo/tests/test_use.py", Line: 5,
+		}
+		r := seedPythonExternGraphWithFiles(t, "repo/tests/test_use.py", "repo",
+			[]string{"repo/mymod.py"}, nil, e)
+
+		file, firstParty := r.resolvePythonDottedImport("mymod", "repo")
+		assert.Equal(t, "repo/mymod.py", file)
+		assert.True(t, firstParty)
+
+		stats := resolvePyExtern(r, e)
+		assert.Equal(t, "unresolved::extern::mymod.missing::missing", e.To)
+		assert.Equal(t, 1, stats.Unresolved)
+		assert.Zero(t, stats.External)
+	})
+
 	t.Run("negative: json/ package keeps stdlib json target", func(t *testing.T) {
 		e := &graph.Edge{
 			From: "tests/test_use.py::test_it", To: "unresolved::extern::json::dumps",
