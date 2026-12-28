@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"sync"
 	"time"
 
@@ -169,21 +170,32 @@ type repositoryCleanupState struct {
 	finalized     bool
 }
 
+const (
+	defaultAbandonedRepoRestoreBaseBackoff = time.Second
+	defaultAbandonedRepoRestoreMaxBackoff  = 60 * time.Second
+)
+
 type abandonedRepoRestore struct {
-	identity store_sqlite.RepositoryCleanupIdentity
-	meta     *RepoMetadata
+	identity         store_sqlite.RepositoryCleanupIdentity
+	meta             *RepoMetadata
+	generation       uint64
+	failures         int
+	nextRetry        time.Time
+	pausedMissingDir bool
 }
 
 type repositoryCleanupRuntime struct {
-	mu              sync.Mutex
-	ctx             context.Context
-	cancel          context.CancelFunc
-	wake            chan struct{}
-	done            chan struct{}
-	waiters         sync.WaitGroup
-	states          map[string]*repositoryCleanupState
-	pendingRestores map[string]abandonedRepoRestore
-	closed          bool
+	mu               sync.Mutex
+	ctx              context.Context
+	cancel           context.CancelFunc
+	wake             chan struct{}
+	done             chan struct{}
+	waiters          sync.WaitGroup
+	states           map[string]*repositoryCleanupState
+	pendingRestores  map[string]abandonedRepoRestore
+	reopenedFamilies map[string]struct{}
+	restoreSeq       uint64
+	closed           bool
 }
 
 func (r *repositoryCleanupRuntime) signal() {
@@ -278,6 +290,12 @@ func (l *CheckoutLifecycle) pendingRepositoryCleanup(ctx context.Context, graphI
 		delete(runtime.pendingRestores, identity.RepoPrefix)
 		if len(runtime.pendingRestores) == 0 {
 			runtime.pendingRestores = nil
+		}
+	}
+	if identity.FamilyID != "" && runtime.reopenedFamilies != nil {
+		delete(runtime.reopenedFamilies, identity.FamilyID)
+		if len(runtime.reopenedFamilies) == 0 {
+			runtime.reopenedFamilies = nil
 		}
 	}
 	state.initialized = true
@@ -508,21 +526,87 @@ func (l *CheckoutLifecycle) cleanupRetryInterval() time.Duration {
 	return time.Second
 }
 
-// actionable reports whether any state or failed abandoned-repo restore is
-// ready for another pass. A held state is not: nothing it waits on changes
-// before the release signals the runtime, so counting it would only re-arm the
-// retry timer for the whole hold.
+func (l *CheckoutLifecycle) cleanupNow() time.Time {
+	if l != nil && l.repositoryCleanupClock != nil {
+		return l.repositoryCleanupClock()
+	}
+	return time.Now()
+}
+
+func (l *CheckoutLifecycle) abandonedRepoRestoreBaseInterval() time.Duration {
+	if l != nil && l.repositoryCleanupRetryInterval > 0 {
+		return l.repositoryCleanupRetryInterval
+	}
+	return defaultAbandonedRepoRestoreBaseBackoff
+}
+
+func (l *CheckoutLifecycle) abandonedRepoRestoreMaxInterval() time.Duration {
+	if l != nil && l.abandonedRepoRestoreMaxBackoff > 0 {
+		return l.abandonedRepoRestoreMaxBackoff
+	}
+	return defaultAbandonedRepoRestoreMaxBackoff
+}
+
+// abandonedRepoRestoreBackoff computes exponential backoff starting at base
+// (default 1s) and doubling per consecutive failure up to maxBackoff (default 60s).
+func abandonedRepoRestoreBackoff(base, maxBackoff time.Duration, failures int) time.Duration {
+	if base <= 0 {
+		base = defaultAbandonedRepoRestoreBaseBackoff
+	}
+	if maxBackoff <= 0 {
+		maxBackoff = defaultAbandonedRepoRestoreMaxBackoff
+	}
+	if maxBackoff < base {
+		maxBackoff = base
+	}
+	delay := base
+	for i := 1; i < failures && delay < maxBackoff; i++ {
+		if delay > maxBackoff/2 {
+			delay = maxBackoff
+			break
+		}
+		delay *= 2
+	}
+	if delay > maxBackoff {
+		return maxBackoff
+	}
+	return delay
+}
+
+// actionable reports whether any cleanup state or due abandoned-repo restore is
+// ready to run now. Held cleanup states, backed-off restores, and restores
+// paused on a missing checkout directory are not immediately actionable.
 func (r *repositoryCleanupRuntime) actionable(held func(graphID string) bool) bool {
+	cleanupReady, restoreDue, _ := r.workStatus(held, time.Now())
+	return cleanupReady || restoreDue
+}
+
+// workStatus separates cleanup-journal work from backed-off abandoned-repo
+// restores so a restore waiting on backoff or paused on a missing checkout
+// directory never wakes journal Resume or spins on a 1s timer.
+func (r *repositoryCleanupRuntime) workStatus(
+	held func(graphID string) bool,
+	now time.Time,
+) (cleanupReady bool, restoreDue bool, nextRestoreWait time.Duration) {
 	r.mu.Lock()
-	hasRestores := len(r.pendingRestores) > 0
+	for _, item := range r.pendingRestores {
+		if item.pausedMissingDir {
+			continue
+		}
+		if !now.Before(item.nextRetry) {
+			restoreDue = true
+			continue
+		}
+		wait := item.nextRetry.Sub(now)
+		if wait > 0 && (nextRestoreWait == 0 || wait < nextRestoreWait) {
+			nextRestoreWait = wait
+		}
+	}
 	states := make([]*repositoryCleanupState, 0, len(r.states))
 	for _, state := range r.states {
 		states = append(states, state)
 	}
 	r.mu.Unlock()
-	if hasRestores {
-		return true
-	}
 	for _, state := range states {
 		if held(state.graphID) {
 			continue
@@ -531,10 +615,77 @@ func (r *repositoryCleanupRuntime) actionable(held func(graphID string) bool) bo
 		ready := channelClosed(state.attemptDone) && (!state.initialized || channelClosed(state.waitReady))
 		state.mu.Unlock()
 		if ready {
-			return true
+			cleanupReady = true
+			break
 		}
 	}
-	return false
+	return cleanupReady, restoreDue, nextRestoreWait
+}
+
+func (r *repositoryCleanupRuntime) takeReadyReopenedFamilies() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.reopenedFamilies) == 0 {
+		return nil
+	}
+	activeRestoreFamilies := make(map[string]struct{}, len(r.pendingRestores))
+	for _, item := range r.pendingRestores {
+		if !item.pausedMissingDir && item.identity.FamilyID != "" {
+			activeRestoreFamilies[item.identity.FamilyID] = struct{}{}
+		}
+	}
+	var ready []string
+	for familyID := range r.reopenedFamilies {
+		if _, busy := activeRestoreFamilies[familyID]; busy {
+			continue
+		}
+		ready = append(ready, familyID)
+		delete(r.reopenedFamilies, familyID)
+	}
+	if len(r.reopenedFamilies) == 0 {
+		r.reopenedFamilies = nil
+	}
+	return ready
+}
+
+func (l *CheckoutLifecycle) recordReopenedFamily(familyID string) {
+	if l == nil || familyID == "" {
+		return
+	}
+	l.repositoryCleanupMu.Lock()
+	runtime := l.repositoryCleanup
+	l.repositoryCleanupMu.Unlock()
+	if runtime == nil {
+		return
+	}
+	runtime.mu.Lock()
+	if !runtime.closed {
+		if runtime.reopenedFamilies == nil {
+			runtime.reopenedFamilies = make(map[string]struct{})
+		}
+		runtime.reopenedFamilies[familyID] = struct{}{}
+	}
+	runtime.mu.Unlock()
+}
+
+func (l *CheckoutLifecycle) clearReopenedFamily(familyID string) {
+	if l == nil || familyID == "" {
+		return
+	}
+	l.repositoryCleanupMu.Lock()
+	runtime := l.repositoryCleanup
+	l.repositoryCleanupMu.Unlock()
+	if runtime == nil {
+		return
+	}
+	runtime.mu.Lock()
+	if runtime.reopenedFamilies != nil {
+		delete(runtime.reopenedFamilies, familyID)
+		if len(runtime.reopenedFamilies) == 0 {
+			runtime.reopenedFamilies = nil
+		}
+	}
+	runtime.mu.Unlock()
 }
 
 func (l *CheckoutLifecycle) runRepositoryCleanup(runtime *repositoryCleanupRuntime) {
@@ -546,6 +697,32 @@ func (l *CheckoutLifecycle) runRepositoryCleanup(runtime *repositoryCleanupRunti
 			timer.Stop()
 		}
 	}()
+	resetTimer := func(d time.Duration) {
+		if d <= 0 {
+			if timer != nil {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+			}
+			retry = nil
+			return
+		}
+		if timer == nil {
+			timer = time.NewTimer(d)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(d)
+		}
+		retry = timer.C
+	}
 	for {
 		select {
 		case <-runtime.ctx.Done():
@@ -556,42 +733,59 @@ func (l *CheckoutLifecycle) runRepositoryCleanup(runtime *repositoryCleanupRunti
 		if runtime.ctx.Err() != nil {
 			return
 		}
-		if !runtime.actionable(l.repositoryCleanupHeldFor) {
+		cleanupReady, restoreDue, nextRestoreWait := runtime.workStatus(l.repositoryCleanupHeldFor, l.cleanupNow())
+		if !cleanupReady && !restoreDue {
+			resetTimer(nextRestoreWait)
 			continue
 		}
-		// Retry the existing journal, not a second independent cleanup engine.
-		resumeErr := l.rec.Resume(runtime.ctx)
-		_, transitionErr := l.resumeModeTransitions(runtime.ctx)
-		pending, finishErr := l.finalizeRepositoryCleanups(runtime.ctx, "")
-		restorePending, restoreErr := l.retryAbandonedRepoRestores(runtime.ctx, runtime)
+		var (
+			resumeErr     error
+			transitionErr error
+			finishErr     error
+			pending       bool
+		)
+		if cleanupReady {
+			// Retry the existing journal, not a second independent cleanup engine.
+			resumeErr = l.rec.Resume(runtime.ctx)
+			_, transitionErr = l.resumeModeTransitions(runtime.ctx)
+			pending, finishErr = l.finalizeRepositoryCleanups(runtime.ctx, "")
+		}
 		if runtime.ctx.Err() != nil {
 			return
 		}
-		if err := errors.Join(resumeErr, transitionErr, finishErr, restoreErr); err != nil && !onlyRepositoryCleanupPending(err) {
+		_, restoreDueNow, _ := runtime.workStatus(l.repositoryCleanupHeldFor, l.cleanupNow())
+		if restoreDue || restoreDueNow {
+			l.retryAbandonedRepoRestores(runtime.ctx, runtime)
+		}
+		if runtime.ctx.Err() != nil {
+			return
+		}
+		for _, familyID := range runtime.takeReadyReopenedFamilies() {
+			if runtime.ctx.Err() != nil {
+				return
+			}
+			_ = l.reconcileFamilyNow(runtime.ctx, familyID, "")
+		}
+		if runtime.ctx.Err() != nil {
+			return
+		}
+		if err := errors.Join(resumeErr, transitionErr, finishErr); err != nil && !onlyRepositoryCleanupPending(err) {
 			l.logger.Warn("repository cleanup remains pending", zap.Error(err))
 		}
-		if pending || restorePending || resumeErr != nil || transitionErr != nil || finishErr != nil || restoreErr != nil {
-			// One bounded repair timer for I/O failures or a completing transition.
-			// Reader/producer drain normally wakes promptly without polling SQL.
-			interval := l.cleanupRetryInterval()
-			if timer == nil {
-				timer = time.NewTimer(interval)
-			} else {
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				timer.Reset(interval)
-			}
-			retry = timer.C
-		} else {
-			if timer != nil {
-				timer.Stop()
-			}
-			retry = nil
+		var nextWait time.Duration
+		if pending || resumeErr != nil || transitionErr != nil || finishErr != nil {
+			nextWait = l.cleanupRetryInterval()
 		}
+		_, moreDue, restoreWait := runtime.workStatus(l.repositoryCleanupHeldFor, l.cleanupNow())
+		if moreDue {
+			resetTimer(nextWait)
+			runtime.signal()
+			continue
+		}
+		if restoreWait > 0 && (nextWait == 0 || restoreWait < nextWait) {
+			nextWait = restoreWait
+		}
+		resetTimer(nextWait)
 	}
 }
 
@@ -660,7 +854,7 @@ func (l *CheckoutLifecycle) finalizeRepositoryCleanupState(ctx context.Context, 
 				if abandoned {
 					restoreIdentity = identity
 					restoreMeta = meta
-					shouldRestore = !hasBareTransfer && meta != nil
+					shouldRestore = !hasBareTransfer && identity.RepoPrefix != ""
 					return true, nil
 				}
 			}
@@ -713,6 +907,7 @@ func (l *CheckoutLifecycle) finalizeRepositoryCleanupState(ctx context.Context, 
 		return true, nil
 	}()
 	if err == nil && shouldRestore {
+		l.recordReopenedFamily(restoreIdentity.FamilyID)
 		l.restoreAbandonedRepoTracking(ctx, restoreIdentity, restoreMeta)
 	}
 	return finished, err
@@ -752,8 +947,8 @@ func (l *CheckoutLifecycle) reopenRepositoryAdmission(
 	}
 	owner := repositoryCleanupOwner(identity)
 	l.repositoryAdmissionMu.Lock()
-	defer l.repositoryAdmissionMu.Unlock()
 	if l.repositoryAdmissionsClosed {
+		l.repositoryAdmissionMu.Unlock()
 		return false, true, graphview.ErrRepositoryAdmissionsStopped
 	}
 	hasBareTransfer = l.bareOwnerAdmissions[identity.GraphID] != nil
@@ -771,6 +966,7 @@ func (l *CheckoutLifecycle) reopenRepositoryAdmission(
 			return l.dedicatedBaseCleanupRuntime.RegisterDedicatedBaseOwner(owner.GraphID, baseOwner)
 		}
 		if err := l.leases.ReopenRepositoryCleanup(drain, prepare); err != nil {
+			l.repositoryAdmissionMu.Unlock()
 			return hasBareTransfer, true, err
 		}
 		delete(l.repositoryClosing, identity.GraphID)
@@ -780,6 +976,10 @@ func (l *CheckoutLifecycle) reopenRepositoryAdmission(
 		l.releaseRepositoryWithdrawnLocked(owner)
 	} else if l.repositoryOwners[identity.GraphID] == owner {
 		l.releaseRepositoryWithdrawnLocked(owner)
+	}
+	l.repositoryAdmissionMu.Unlock()
+	if identity.RepoPrefix != "" {
+		dedicatedBaseAdvanceTriggerFor(l.mi).forgetAccepted(identity.RepoPrefix)
 	}
 	return hasBareTransfer, true, nil
 }
@@ -871,34 +1071,116 @@ func (l *CheckoutLifecycle) abandonUnpurgedCleanupStateLocked(
 	return identity, abandonedMeta, hasBareTransfer, true, nil
 }
 
+type abandonedRestoreOutcome uint8
+
+const (
+	abandonedRestoreDone abandonedRestoreOutcome = iota
+	abandonedRestoreRetryable
+	abandonedRestoreMissingDir
+)
+
+func restoreRootPath(identity store_sqlite.RepositoryCleanupIdentity, meta *RepoMetadata) string {
+	if meta != nil && meta.RootPath != "" {
+		return meta.RootPath
+	}
+	return identity.RootPath
+}
+
+// requestRepublishIfUnpublished asks the running daemon's shared committed-base
+// publisher to republish a ready, unpublished dedicated graph when its owner
+// checkout is steady-ready, indexed in MultiIndexer, and has at least one
+// committed-base consumer (dependent checkout or ref view). Publication runs
+// off-goroutine on InitialBasePublisher's serial worker and stays fenced by
+// DedicatedBaseRuntime and catalog guards if a newer withdrawal starts.
+func (l *CheckoutLifecycle) requestRepublishIfUnpublished(ctx context.Context, graphID, reason string) bool {
+	if l == nil || l.catalog == nil || l.mi == nil || graphID == "" {
+		return false
+	}
+	if l.repositoryAdmissionClosedForGraph(graphID) {
+		return false
+	}
+	dg, found, err := l.catalog.GetDedicatedGraph(ctx, graphID)
+	if err != nil || !found || dg.State != store_sqlite.DedicatedGraphReady || dg.ActiveGenerationID != 0 || dg.RepoPrefix == "" {
+		return false
+	}
+	if l.mi.GetIndexer(dg.RepoPrefix) == nil {
+		return false
+	}
+	owner, found, err := l.catalog.GetCheckout(ctx, dg.OwnerCheckoutID)
+	if err != nil || !found ||
+		owner.State != store_sqlite.CheckoutStateReady ||
+		owner.DesiredMode != store_sqlite.CheckoutModeDedicated ||
+		owner.EffectiveMode != store_sqlite.CheckoutModeDedicated ||
+		owner.ActiveIntentTransitionID != "" ||
+		owner.HeadTree == "" {
+		return false
+	}
+	consumers, err := l.dedicatedBaseConsumers(ctx, dg)
+	if err != nil || !consumers {
+		return false
+	}
+	return l.requestDedicatedBase(dg.RepoPrefix, reason)
+}
+
 // restoreAbandonedRepoTracking re-registers a repository in MultiIndexer and
 // reattaches its watcher after an in-process rolled-back untrack was abandoned,
 // so the visible repository continues to serve live metadata and incremental
-// updates rather than a frozen unindexed snapshot. If ReconcileRepoCtx fails
-// after the withdrawal hold has already been released, the restore is queued
-// onto the cleanup runtime's retry loop until it succeeds or is superseded.
+// updates rather than a frozen unindexed snapshot. Transient ReconcileRepoCtx
+// failures retry with exponential backoff; a missing checkout directory pauses
+// retries until checkout reconciliation observes the directory ready again.
 func (l *CheckoutLifecycle) restoreAbandonedRepoTracking(
 	ctx context.Context,
 	identity store_sqlite.RepositoryCleanupIdentity,
 	abandonedMeta *RepoMetadata,
 ) {
-	retryable, err := l.tryRestoreAbandonedRepoTracking(ctx, identity, abandonedMeta)
-	if err == nil || !retryable {
+	if l == nil || identity.RepoPrefix == "" {
 		return
 	}
-	l.scheduleAbandonedRepoRestore(identity, abandonedMeta)
+	if abandonedMeta == nil {
+		l.requestRepublishIfUnpublished(ctx, identity.GraphID, "dedicated graph reopened after cleanup refusal")
+		return
+	}
+	outcome, err := l.tryRestoreAbandonedRepoTracking(ctx, identity, abandonedMeta)
+	if ctx.Err() != nil {
+		return
+	}
+	switch outcome {
+	case abandonedRestoreRetryable:
+		delay := abandonedRepoRestoreBackoff(
+			l.abandonedRepoRestoreBaseInterval(),
+			l.abandonedRepoRestoreMaxInterval(),
+			1,
+		)
+		l.logger.Warn("checkout lifecycle: restore repository tracking after cleanup refusal failed",
+			zap.String("prefix", identity.RepoPrefix),
+			zap.String("root", restoreRootPath(identity, abandonedMeta)),
+			zap.Int("attempt", 1),
+			zap.Duration("retry_in", delay),
+			zap.Error(err))
+		l.scheduleAbandonedRepoRestore(identity, abandonedMeta, delay, false)
+	case abandonedRestoreMissingDir:
+		l.logger.Warn("checkout lifecycle: deferring repository tracking restore while checkout directory is absent",
+			zap.String("prefix", identity.RepoPrefix),
+			zap.String("root", restoreRootPath(identity, abandonedMeta)),
+			zap.Error(err))
+		l.scheduleAbandonedRepoRestore(identity, abandonedMeta, 0, true)
+	}
 }
 
 func (l *CheckoutLifecycle) tryRestoreAbandonedRepoTracking(
 	ctx context.Context,
 	identity store_sqlite.RepositoryCleanupIdentity,
 	abandonedMeta *RepoMetadata,
-) (retryable bool, err error) {
+) (abandonedRestoreOutcome, error) {
 	if l == nil || l.mi == nil || abandonedMeta == nil || identity.RepoPrefix == "" {
-		return false, nil
+		return abandonedRestoreDone, nil
+	}
+	if ctx.Err() != nil {
+		return abandonedRestoreRetryable, ctx.Err()
 	}
 	if l.mi.GetMetadata(identity.RepoPrefix) != nil {
-		return false, nil
+		l.requestRepublishIfUnpublished(ctx, identity.GraphID, "dedicated graph reopened after cleanup refusal")
+		return abandonedRestoreDone, nil
 	}
 	l.repositoryAdmissionMu.Lock()
 	stopped := l.repositoryAdmissionsClosed
@@ -906,36 +1188,33 @@ func (l *CheckoutLifecycle) tryRestoreAbandonedRepoTracking(
 	owner, hasOwner := l.repositoryOwners[identity.GraphID]
 	l.repositoryAdmissionMu.Unlock()
 	if stopped || closing {
-		return false, nil
+		return abandonedRestoreDone, nil
 	}
 	if hasOwner && identity.CheckoutID != "" && owner != repositoryCleanupOwner(identity) {
-		return false, nil
+		return abandonedRestoreDone, nil
 	}
 	if l.catalog != nil && identity.GraphID != "" {
 		dg, found, gErr := l.catalog.GetDedicatedGraph(ctx, identity.GraphID)
 		if gErr != nil {
-			return true, gErr
+			return abandonedRestoreRetryable, gErr
 		}
 		if !found || dg.State != store_sqlite.DedicatedGraphReady || dg.RepoPrefix != identity.RepoPrefix ||
 			(identity.CheckoutID != "" && dg.OwnerCheckoutID != identity.CheckoutID) {
-			return false, nil
+			return abandonedRestoreDone, nil
 		}
 	}
 	if l.rec != nil && identity.GraphID != "" {
 		pending, pErr := l.rec.RepositoryCleanupPending(ctx, identity.GraphID, identity.CheckoutID, identity.Incarnation, identity.FamilyID)
 		if pErr != nil {
-			return true, pErr
+			return abandonedRestoreRetryable, pErr
 		}
 		if pending {
-			return false, nil
+			return abandonedRestoreDone, nil
 		}
 	}
-	rootPath := abandonedMeta.RootPath
+	rootPath := restoreRootPath(identity, abandonedMeta)
 	if rootPath == "" {
-		rootPath = identity.RootPath
-	}
-	if rootPath == "" {
-		return false, nil
+		return abandonedRestoreDone, nil
 	}
 	entry := config.RepoEntry{Path: rootPath, Name: identity.RepoPrefix}
 	if l.cfgMgr != nil {
@@ -950,26 +1229,40 @@ func (l *CheckoutLifecycle) tryRestoreAbandonedRepoTracking(
 		_, err := l.mi.ReconcileRepoCtx(ctx, entry, abandonedMeta.FileMtimes)
 		return err
 	}
+	var err error
 	if hook := l.restoreAbandonedRepoHook; hook != nil {
 		err = hook(ctx, entry, abandonedMeta.FileMtimes, runReconcile)
 	} else {
 		err = runReconcile()
 	}
 	if err != nil {
-		l.logger.Warn("checkout lifecycle: restore repository tracking after cleanup refusal failed",
-			zap.String("prefix", identity.RepoPrefix), zap.String("root", rootPath), zap.Error(err))
-		return true, err
+		if ctx.Err() != nil {
+			return abandonedRestoreRetryable, err
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			return abandonedRestoreMissingDir, err
+		}
+		return abandonedRestoreRetryable, err
+	}
+	if identity.GraphID != "" && l.repositoryAdmissionClosedForGraph(identity.GraphID) {
+		return abandonedRestoreDone, nil
 	}
 	l.attachWatcherContext(ctx, identity.RepoPrefix)
 	l.notifyTrackedSetChanged()
-	return false, nil
+	l.requestRepublishIfUnpublished(ctx, identity.GraphID, "reopened dedicated graph restored after cleanup refusal")
+	return abandonedRestoreDone, nil
 }
 
 func (l *CheckoutLifecycle) scheduleAbandonedRepoRestore(
 	identity store_sqlite.RepositoryCleanupIdentity,
 	abandonedMeta *RepoMetadata,
+	delay time.Duration,
+	pausedMissingDir bool,
 ) {
 	if l == nil || abandonedMeta == nil || identity.RepoPrefix == "" {
+		return
+	}
+	if identity.GraphID != "" && l.repositoryAdmissionClosedForGraph(identity.GraphID) {
 		return
 	}
 	runtime, err := l.repositoryCleanupRuntime()
@@ -977,17 +1270,99 @@ func (l *CheckoutLifecycle) scheduleAbandonedRepoRestore(
 		return
 	}
 	runtime.mu.Lock()
-	if runtime.closed {
+	if runtime.closed || (identity.GraphID != "" && runtime.states[identity.GraphID] != nil) {
 		runtime.mu.Unlock()
 		return
 	}
 	if runtime.pendingRestores == nil {
 		runtime.pendingRestores = make(map[string]abandonedRepoRestore)
 	}
-	runtime.pendingRestores[identity.RepoPrefix] = abandonedRepoRestore{
-		identity: identity,
-		meta:     abandonedMeta,
+	runtime.restoreSeq++
+	entry := abandonedRepoRestore{
+		identity:         identity,
+		meta:             abandonedMeta,
+		generation:       runtime.restoreSeq,
+		pausedMissingDir: pausedMissingDir,
 	}
+	if !pausedMissingDir {
+		entry.failures = 1
+		entry.nextRetry = l.cleanupNow().Add(delay)
+	}
+	runtime.pendingRestores[identity.RepoPrefix] = entry
+	runtime.mu.Unlock()
+	if !pausedMissingDir {
+		runtime.signal()
+	}
+}
+
+func (l *CheckoutLifecycle) pendingAbandonedRepoMtimes(prefix string) map[string]int64 {
+	if l == nil || prefix == "" {
+		return nil
+	}
+	l.repositoryCleanupMu.Lock()
+	runtime := l.repositoryCleanup
+	l.repositoryCleanupMu.Unlock()
+	if runtime == nil {
+		return nil
+	}
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	if item, ok := runtime.pendingRestores[prefix]; ok && item.meta != nil && len(item.meta.FileMtimes) > 0 {
+		out := make(map[string]int64, len(item.meta.FileMtimes))
+		for k, v := range item.meta.FileMtimes {
+			out[k] = v
+		}
+		return out
+	}
+	return nil
+}
+
+func (l *CheckoutLifecycle) clearPendingAbandonedRepoRestore(prefix string) {
+	if l == nil || prefix == "" {
+		return
+	}
+	l.repositoryCleanupMu.Lock()
+	runtime := l.repositoryCleanup
+	l.repositoryCleanupMu.Unlock()
+	if runtime == nil {
+		return
+	}
+	runtime.mu.Lock()
+	if runtime.pendingRestores != nil {
+		delete(runtime.pendingRestores, prefix)
+		if len(runtime.pendingRestores) == 0 {
+			runtime.pendingRestores = nil
+		}
+	}
+	runtime.mu.Unlock()
+}
+
+func (l *CheckoutLifecycle) resumePausedAbandonedRepoRestore(prefix string) {
+	if l == nil || prefix == "" {
+		return
+	}
+	l.repositoryCleanupMu.Lock()
+	runtime := l.repositoryCleanup
+	l.repositoryCleanupMu.Unlock()
+	if runtime == nil {
+		return
+	}
+	runtime.mu.Lock()
+	if runtime.closed {
+		runtime.mu.Unlock()
+		return
+	}
+	item, ok := runtime.pendingRestores[prefix]
+	if !ok || !item.pausedMissingDir {
+		runtime.mu.Unlock()
+		return
+	}
+	runtime.restoreSeq++
+	item.generation = runtime.restoreSeq
+	item.pausedMissingDir = false
+	item.failures = 0
+	item.nextRetry = time.Time{}
+	runtime.pendingRestores[prefix] = item
 	runtime.mu.Unlock()
 	runtime.signal()
 }
@@ -995,44 +1370,90 @@ func (l *CheckoutLifecycle) scheduleAbandonedRepoRestore(
 func (l *CheckoutLifecycle) retryAbandonedRepoRestores(
 	ctx context.Context,
 	runtime *repositoryCleanupRuntime,
-) (bool, error) {
+) {
 	if runtime == nil {
-		return false, nil
+		return
 	}
+	now := l.cleanupNow()
 	runtime.mu.Lock()
 	if len(runtime.pendingRestores) == 0 {
 		runtime.mu.Unlock()
-		return false, nil
+		return
 	}
 	items := make([]abandonedRepoRestore, 0, len(runtime.pendingRestores))
 	for _, item := range runtime.pendingRestores {
+		if item.pausedMissingDir || now.Before(item.nextRetry) {
+			continue
+		}
 		items = append(items, item)
 	}
 	runtime.mu.Unlock()
 
-	var pending bool
-	var errs []error
 	for _, item := range items {
 		if ctx.Err() != nil {
-			return true, ctx.Err()
+			return
 		}
-		retryable, err := l.tryRestoreAbandonedRepoTracking(ctx, item.identity, item.meta)
-		if retryable && err != nil {
-			pending = true
-			errs = append(errs, err)
-			continue
+		outcome, err := l.tryRestoreAbandonedRepoTracking(ctx, item.identity, item.meta)
+		if ctx.Err() != nil {
+			return
 		}
-		runtime.mu.Lock()
-		if cur, ok := runtime.pendingRestores[item.identity.RepoPrefix]; ok &&
-			cur.identity == item.identity && cur.meta == item.meta {
-			delete(runtime.pendingRestores, item.identity.RepoPrefix)
+		switch outcome {
+		case abandonedRestoreRetryable:
+			var (
+				attempt int
+				delay   time.Duration
+				updated bool
+			)
+			runtime.mu.Lock()
+			if cur, ok := runtime.pendingRestores[item.identity.RepoPrefix]; ok && cur.generation == item.generation {
+				cur.failures++
+				attempt = cur.failures
+				delay = abandonedRepoRestoreBackoff(
+					l.abandonedRepoRestoreBaseInterval(),
+					l.abandonedRepoRestoreMaxInterval(),
+					cur.failures,
+				)
+				cur.nextRetry = l.cleanupNow().Add(delay)
+				runtime.pendingRestores[item.identity.RepoPrefix] = cur
+				updated = true
+			}
+			runtime.mu.Unlock()
+			if updated {
+				l.logger.Warn("checkout lifecycle: restore repository tracking after cleanup refusal failed",
+					zap.String("prefix", item.identity.RepoPrefix),
+					zap.String("root", restoreRootPath(item.identity, item.meta)),
+					zap.Int("attempt", attempt),
+					zap.Duration("retry_in", delay),
+					zap.Error(err))
+			}
+		case abandonedRestoreMissingDir:
+			var paused bool
+			runtime.mu.Lock()
+			if cur, ok := runtime.pendingRestores[item.identity.RepoPrefix]; ok && cur.generation == item.generation {
+				cur.pausedMissingDir = true
+				cur.failures = 0
+				cur.nextRetry = time.Time{}
+				runtime.pendingRestores[item.identity.RepoPrefix] = cur
+				paused = true
+			}
+			runtime.mu.Unlock()
+			if paused {
+				l.logger.Warn("checkout lifecycle: deferring repository tracking restore while checkout directory is absent",
+					zap.String("prefix", item.identity.RepoPrefix),
+					zap.String("root", restoreRootPath(item.identity, item.meta)),
+					zap.Error(err))
+			}
+		default:
+			runtime.mu.Lock()
+			if cur, ok := runtime.pendingRestores[item.identity.RepoPrefix]; ok && cur.generation == item.generation {
+				delete(runtime.pendingRestores, item.identity.RepoPrefix)
+				if len(runtime.pendingRestores) == 0 {
+					runtime.pendingRestores = nil
+				}
+			}
+			runtime.mu.Unlock()
 		}
-		if len(runtime.pendingRestores) == 0 {
-			runtime.pendingRestores = nil
-		}
-		runtime.mu.Unlock()
 	}
-	return pending, errors.Join(errs...)
 }
 
 // cancelRepositoryGraphCleanup durably reopens graph admission and releases
@@ -1074,6 +1495,7 @@ func (l *CheckoutLifecycle) cancelRepositoryGraphCleanup(ctx context.Context, gr
 			}
 			runtime.mu.Unlock()
 			if !hasBareTransfer {
+				l.recordReopenedFamily(identity.FamilyID)
 				l.restoreAbandonedRepoTracking(ctx, identity, abandonedMeta)
 			}
 			return nil
@@ -1158,6 +1580,7 @@ func (l *CheckoutLifecycle) cancelRepositoryGraphCleanup(ctx context.Context, gr
 		abandonedMeta, _ = l.mi.abandonUnpurgedRepositoryUntrack(identity.RepoPrefix, nil)
 	}
 	if !hasBareTransfer {
+		l.recordReopenedFamily(identity.FamilyID)
 		l.restoreAbandonedRepoTracking(ctx, identity, abandonedMeta)
 	}
 	return nil

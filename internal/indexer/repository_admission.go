@@ -55,18 +55,27 @@ var repositoryAlreadyDrained = func() <-chan struct{} { done := make(chan struct
 
 func (l *CheckoutLifecycle) closeRepositoryPublisher(identity store_sqlite.RepositoryCleanupIdentity, expected *graphview.RepositoryDrain) (<-chan struct{}, error) {
 	l.repositoryAdmissionMu.Lock()
-	defer l.repositoryAdmissionMu.Unlock()
 	if expected == nil || l.repositoryClosing[identity.GraphID] != expected || l.repositoryOwners[identity.GraphID] != repositoryCleanupOwner(identity) {
+		l.repositoryAdmissionMu.Unlock()
 		return nil, graphview.ErrRepositoryDrainInvalid
 	}
 	runtime := l.dedicatedBaseCleanupRuntime
 	if runtime == nil {
+		l.repositoryAdmissionMu.Unlock()
+		if identity.RepoPrefix != "" {
+			dedicatedBaseAdvanceTriggerFor(l.mi).forgetAccepted(identity.RepoPrefix)
+		}
 		return repositoryAlreadyDrained, nil
 	}
 	// Registration/finalization use this same lock. The bounded runtime hook
 	// must run inside it so a stale callback cannot close a replacement slot
 	// after the handle check but before the tuple-only runtime close call.
-	return runtime.CloseDedicatedBaseOwner(identity.GraphID, store_sqlite.DedicatedBaseOwner{CheckoutID: identity.CheckoutID, Incarnation: identity.Incarnation})
+	drain, err := runtime.CloseDedicatedBaseOwner(identity.GraphID, store_sqlite.DedicatedBaseOwner{CheckoutID: identity.CheckoutID, Incarnation: identity.Incarnation})
+	l.repositoryAdmissionMu.Unlock()
+	if err == nil && identity.RepoPrefix != "" {
+		dedicatedBaseAdvanceTriggerFor(l.mi).forgetAccepted(identity.RepoPrefix)
+	}
+	return drain, err
 }
 
 func (l *CheckoutLifecycle) stopRepositoryPublishers() <-chan struct{} {
@@ -341,6 +350,21 @@ func (l *CheckoutLifecycle) RepositoryAdmissionClosed(prefix string) bool {
 		}
 	}
 	return false
+}
+
+func (l *CheckoutLifecycle) repositoryAdmissionClosedForGraph(graphID string) bool {
+	if l == nil {
+		return true
+	}
+	l.repositoryAdmissionMu.Lock()
+	defer l.repositoryAdmissionMu.Unlock()
+	if l.repositoryAdmissionsClosed {
+		return true
+	}
+	if graphID == "" {
+		return false
+	}
+	return l.repositoryClosing[graphID] != nil || l.bareOwnerAdmissions[graphID] != nil
 }
 
 // RepositoriesBeingRemoved lists the prefixes whose removal has started and

@@ -222,6 +222,18 @@ func (t *DedicatedBaseAdvanceTrigger) close() {
 	}
 }
 
+// forgetAccepted clears any memoized accepted commit for repoPrefix so a
+// withdrawn and reopened dedicated graph will not drop a subsequent
+// observation of that same commit as an already-published repeat.
+func (t *DedicatedBaseAdvanceTrigger) forgetAccepted(repoPrefix string) {
+	if t == nil || repoPrefix == "" {
+		return
+	}
+	t.mu.Lock()
+	delete(t.accepted, repoPrefix)
+	t.mu.Unlock()
+}
+
 // HeadChanged reports that one working copy's resolved HEAD has moved to
 // commitOID, and that the move has been reconciled into the generation-0
 // corpus.

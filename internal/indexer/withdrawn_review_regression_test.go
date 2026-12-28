@@ -6,14 +6,19 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/contracts"
@@ -1086,7 +1091,7 @@ func TestRefusalRestoreRetriesWhenReconcileFails(t *testing.T) {
 		// Cleanup runtime must retry until the third attempt restores metadata & indexer.
 		require.Eventually(t, func() bool {
 			return f.mi.GetMetadata("retry-restore") != nil && f.mi.GetIndexer("retry-restore") != nil
-		}, 2*time.Second, 20*time.Millisecond, "cleanup runtime must retry failed abandoned-repo restore")
+		}, 10*time.Second, 20*time.Millisecond, "cleanup runtime must retry failed abandoned-repo restore")
 		require.GreaterOrEqual(t, attempts.Load(), int32(3))
 	})
 
@@ -1161,7 +1166,7 @@ func TestRefusalRestoreRetriesWhenReconcileFails(t *testing.T) {
 			_, queued := rt.pendingRestores["retry-superseded"]
 			rt.mu.Unlock()
 			return queued && attempts.Load() >= 2
-		}, 2*time.Second, 15*time.Millisecond, "failed restore must be queued for cleanup-runtime retry")
+		}, 10*time.Second, 15*time.Millisecond, "failed restore must be queued for cleanup-runtime retry")
 
 		// Explicit Untrack closes the graph again and purges the repository; the
 		// pending restore retry must see the closing/deleted graph and drop out
@@ -1179,5 +1184,918 @@ func TestRefusalRestoreRetriesWhenReconcileFails(t *testing.T) {
 		_, stillQueued := rt.pendingRestores["retry-superseded"]
 		rt.mu.Unlock()
 		assert.False(t, stillQueued, "superseded restore retry must be cleared once graph is untracked")
+	})
+}
+
+// TestDaemonRepublishesReopenedGraphWithoutRestart verifies that when an
+// unpurged automatic cleanup is refused/abandoned and the dedicated graph is
+// reopened in DedicatedGraphReady (active_generation_id=0), the running daemon's
+// InitialBasePublisher automatically republishes a new committed base without
+// a restart and without a manual PublishRepo call.
+func TestDaemonRepublishesReopenedGraphWithoutRestart(t *testing.T) {
+	t.Run("recovers_and_republishes_via_daemon_publisher", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		t.Cleanup(f.close)
+		installStartupPublisherRuntime(t, f)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		root := f.gitRepoWithDependent("daemon-repub-recover")
+		reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, reg.CatalogErr)
+
+		publisher := startupPublisher(t, f)
+		publisher.Schedule(reg.Prefix)
+		publisher.BeginDraining()
+		require.NoError(t, publisher.Wait(ctx))
+
+		dg, found, err := f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Positive(t, dg.ActiveGenerationID)
+		gen1 := dg.ActiveGenerationID
+
+		checkout := f.checkoutOf(reg.Prefix)
+		payload, err := json.Marshal(map[string]any{
+			"kind":        "forget_checkout",
+			"checkout_id": checkout.CheckoutID,
+			"incarnation": checkout.Incarnation,
+			"family_id":   checkout.FamilyID,
+			"graph_id":    reg.GraphID,
+			"cause":       reconcile.CauseReconcileRemoval,
+		})
+		require.NoError(t, err)
+		cleanupID := "forget-checkout:" + checkout.CheckoutID + ":" + checkout.Incarnation
+		require.NoError(t, f.catalog.UpsertCleanupEntry(ctx, store_sqlite.CleanupEntry{
+			CleanupID:       cleanupID,
+			OpaqueTargetIDs: string(payload),
+			Reason:          "forget_checkout",
+			Phase:           store_sqlite.CleanupPhasePending,
+		}))
+
+		finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+		require.NoError(t, err)
+		defer finish()
+
+		f.lc.repositoryCleanupMu.Lock()
+		rt := f.lc.repositoryCleanup
+		f.lc.repositoryCleanupMu.Unlock()
+		require.NotNil(t, rt)
+		rt.mu.Lock()
+		st := rt.states[reg.GraphID]
+		rt.mu.Unlock()
+		require.NotNil(t, st)
+		select {
+		case <-st.waitReady:
+		case <-time.After(10 * time.Second):
+			t.Fatal("cleanup producers never drained")
+		}
+
+		db, err := sql.Open("sqlite", f.store.Path())
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		_, err = db.ExecContext(ctx, `CREATE TRIGGER test_daemon_repub_abort
+			BEFORE DELETE ON nodes WHEN OLD.repo_prefix = '`+reg.Prefix+`' AND OLD.view_gen = 0
+			BEGIN SELECT RAISE(ABORT, 'simulated interruption before base purge'); END`)
+		require.NoError(t, err)
+		require.ErrorContains(t, f.lc.releaseRepositoryGraph(ctx, reg.GraphID), "simulated interruption before base purge")
+		_, err = db.ExecContext(ctx, `DROP TRIGGER test_daemon_repub_abort`)
+		require.NoError(t, err)
+
+		// Refuse cleanup -> reopens graph as Ready with ActiveGenerationID=0,
+		// then ReconcileFamily recovers checkout Unavailable -> Ready.
+		require.NoError(t, f.lc.rec.Resume(ctx))
+		_, err = f.lc.ReconcileFamily(ctx, checkout.FamilyID)
+		require.NoError(t, err)
+
+		// WITHOUT calling PublishRepo manually, the daemon publisher must
+		// automatically republish and adopt a new committed base generation.
+		require.Eventually(t, func() bool {
+			g, ok, gErr := f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+			return gErr == nil && ok && g.State == store_sqlite.DedicatedGraphReady && g.ActiveGenerationID > gen1
+		}, 15*time.Second, 25*time.Millisecond,
+			"running daemon must automatically republish reopened dedicated graph without manual PublishRepo or restart")
+
+		dg, found, err = f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+		require.NoError(t, err)
+		require.True(t, found)
+		pub, pubFound, err := f.catalog.DedicatedBasePublication(ctx, reg.GraphID)
+		require.NoError(t, err)
+		require.True(t, pubFound)
+		assert.Equal(t, "adopted", pub.AttemptState)
+		assert.Equal(t, dg.ActiveGenerationID, pub.Claim.GenerationID)
+	})
+
+	t.Run("runtime_resume_refusal_reconciles_and_republishes_without_manual_calls", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		t.Cleanup(f.close)
+		f.lc.repositoryCleanupRetryInterval = 20 * time.Millisecond
+		installStartupPublisherRuntime(t, f)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		root := f.gitRepoWithDependent("daemon-repub-runtime")
+		reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, reg.CatalogErr)
+
+		publisher := startupPublisher(t, f)
+		publisher.Schedule(reg.Prefix)
+		publisher.BeginDraining()
+		require.NoError(t, publisher.Wait(ctx))
+
+		dg, found, err := f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Positive(t, dg.ActiveGenerationID)
+		gen1 := dg.ActiveGenerationID
+
+		checkout := f.checkoutOf(reg.Prefix)
+		payload, err := json.Marshal(map[string]any{
+			"kind":        "forget_checkout",
+			"checkout_id": checkout.CheckoutID,
+			"incarnation": checkout.Incarnation,
+			"family_id":   checkout.FamilyID,
+			"graph_id":    reg.GraphID,
+			"cause":       reconcile.CauseReconcileRemoval,
+		})
+		require.NoError(t, err)
+		cleanupID := "forget-checkout:" + checkout.CheckoutID + ":" + checkout.Incarnation
+		require.NoError(t, f.catalog.UpsertCleanupEntry(ctx, store_sqlite.CleanupEntry{
+			CleanupID:       cleanupID,
+			OpaqueTargetIDs: string(payload),
+			Reason:          "forget_checkout",
+			Phase:           store_sqlite.CleanupPhasePending,
+		}))
+
+		finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+		require.NoError(t, err)
+
+		f.lc.repositoryCleanupMu.Lock()
+		rt := f.lc.repositoryCleanup
+		f.lc.repositoryCleanupMu.Unlock()
+		require.NotNil(t, rt)
+		rt.mu.Lock()
+		st := rt.states[reg.GraphID]
+		rt.mu.Unlock()
+		require.NotNil(t, st)
+		select {
+		case <-st.waitReady:
+		case <-time.After(10 * time.Second):
+			t.Fatal("cleanup producers never drained")
+		}
+
+		// Signal the background cleanup runtime: NO manual Resume, NO manual
+		// ReconcileFamily, NO manual PublishRepo.
+		finish()
+
+		require.Eventually(t, func() bool {
+			g, ok, gErr := f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+			if gErr != nil || !ok || g.State != store_sqlite.DedicatedGraphReady || g.ActiveGenerationID <= gen1 {
+				return false
+			}
+			co, coOK, coErr := f.catalog.GetCheckout(ctx, checkout.CheckoutID)
+			return coErr == nil && coOK && co.State == store_sqlite.CheckoutStateReady
+		}, 15*time.Second, 25*time.Millisecond,
+			"background cleanup runtime must automatically refuse, recover, and republish without manual calls or restart")
+	})
+
+	t.Run("reopen_while_checkout_already_ready_republishes_automatically", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		t.Cleanup(f.close)
+		installStartupPublisherRuntime(t, f)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		root := f.gitRepoWithDependent("daemon-repub-ready")
+		reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, reg.CatalogErr)
+
+		publisher := startupPublisher(t, f)
+		publisher.Schedule(reg.Prefix)
+		publisher.BeginDraining()
+		require.NoError(t, publisher.Wait(ctx))
+
+		dg, found, err := f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Positive(t, dg.ActiveGenerationID)
+		gen1 := dg.ActiveGenerationID
+
+		finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+		require.NoError(t, err)
+		defer finish()
+
+		f.lc.repositoryCleanupMu.Lock()
+		rt := f.lc.repositoryCleanup
+		f.lc.repositoryCleanupMu.Unlock()
+		require.NotNil(t, rt)
+		rt.mu.Lock()
+		st := rt.states[reg.GraphID]
+		rt.mu.Unlock()
+		require.NotNil(t, st)
+		select {
+		case <-st.waitReady:
+		case <-time.After(10 * time.Second):
+			t.Fatal("cleanup producers never drained")
+		}
+
+		// Cancel cleanup directly while owner checkout is still CheckoutStateReady
+		// (no journal entry pending). Must reopen and republish automatically.
+		require.NoError(t, cleanupHooks{l: f.lc}.CancelGraphCleanup(ctx, reg.GraphID))
+
+		require.Eventually(t, func() bool {
+			g, ok, gErr := f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+			return gErr == nil && ok && g.State == store_sqlite.DedicatedGraphReady && g.ActiveGenerationID > gen1
+		}, 15*time.Second, 25*time.Millisecond,
+			"reopening a graph whose owner checkout is already Ready must automatically republish")
+	})
+
+	t.Run("rewithdrawal_blocks_reopened_republish", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		t.Cleanup(f.close)
+		installStartupPublisherRuntime(t, f)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		root := f.gitRepoWithDependent("daemon-repub-rewithdraw")
+		reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, reg.CatalogErr)
+
+		// Publish initial base synchronously while publisher queue is still held
+		// (not yet draining), so we can deterministically queue a reopen republish
+		// request and then immediately withdraw before the worker runs it.
+		publisher := startupPublisher(t, f)
+		initial := publisher.PublishRepo(ctx, reg.Prefix)
+		require.NoError(t, initial.Err)
+		require.Positive(t, initial.GenerationID)
+
+		finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+		require.NoError(t, err)
+		defer finish()
+
+		f.lc.repositoryCleanupMu.Lock()
+		rt := f.lc.repositoryCleanup
+		f.lc.repositoryCleanupMu.Unlock()
+		require.NotNil(t, rt)
+		rt.mu.Lock()
+		st := rt.states[reg.GraphID]
+		rt.mu.Unlock()
+		require.NotNil(t, st)
+		select {
+		case <-st.waitReady:
+		case <-time.After(10 * time.Second):
+			t.Fatal("cleanup producers never drained")
+		}
+
+		// Reopen queues RequestBase onto publisher (still held before BeginDraining).
+		require.NoError(t, cleanupHooks{l: f.lc}.CancelGraphCleanup(ctx, reg.GraphID))
+		require.Positive(t, publisher.Pending(), "reopen must have queued a republish request")
+
+		// Immediately start a newer withdrawal (Untrack) while holding a reader pin
+		// so the graph stays DedicatedGraphClosing when the publisher drains.
+		pin := f.lc.ViewLeases().AcquireBaseCorpus(reg.Prefix)
+		require.True(t, pin.OwnerPinned())
+		out, err := f.lc.Untrack(ctx, root)
+		if err != nil {
+			require.ErrorIs(t, err, ErrRepositoryCleanupPending)
+		}
+		require.True(t, out.Pending)
+
+		// Now release the publisher queue: the queued reopen republish MUST skip
+		// and NEVER publish a generation for the newly withdrawn graph.
+		publisher.BeginDraining()
+		require.NoError(t, publisher.Wait(ctx))
+		outcomes := publisher.Outcomes()
+		require.NotEmpty(t, outcomes)
+		last := outcomes[len(outcomes)-1]
+		assert.Zero(t, last.GenerationID, "withdrawn graph must never publish a generation")
+		assert.NotEmpty(t, last.Skipped, "queued reopen republish must skip once a newer withdrawal closed the graph")
+
+		dg, found, err := f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, store_sqlite.DedicatedGraphClosing, dg.State)
+		assert.Zero(t, dg.ActiveGenerationID)
+
+		pin.Release()
+		finishRepositoryCleanup(t, f.lc, reg.Prefix)
+	})
+
+	t.Run("advance_trigger_forgets_accepted_commit_across_reopen", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		t.Cleanup(f.close)
+		installStartupPublisherRuntime(t, f)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		root := f.gitRepoWithDependent("daemon-repub-trigger")
+		reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, reg.CatalogErr)
+
+		publisher := startupPublisher(t, f)
+		trigger := publisher.AdvanceTrigger()
+		require.NotNil(t, trigger)
+
+		checkout := f.checkoutOf(reg.Prefix)
+		require.NotEmpty(t, checkout.HeadCommit)
+		trigger.HeadChanged(reg.Prefix, root, checkout.HeadCommit)
+		require.NoError(t, publisher.Wait(ctx))
+
+		trigger.mu.Lock()
+		acceptedBefore := trigger.accepted[reg.Prefix]
+		trigger.mu.Unlock()
+		require.Equal(t, checkout.HeadCommit, acceptedBefore)
+
+		// Withdraw & reopen: trigger must clear accepted[prefix] so the same
+		// commit is not later dropped as an already-published repeat.
+		finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+		require.NoError(t, err)
+		defer finish()
+
+		f.lc.repositoryCleanupMu.Lock()
+		rt := f.lc.repositoryCleanup
+		f.lc.repositoryCleanupMu.Unlock()
+		require.NotNil(t, rt)
+		rt.mu.Lock()
+		st := rt.states[reg.GraphID]
+		rt.mu.Unlock()
+		require.NotNil(t, st)
+		select {
+		case <-st.waitReady:
+		case <-time.After(10 * time.Second):
+			t.Fatal("cleanup producers never drained")
+		}
+
+		require.NoError(t, cleanupHooks{l: f.lc}.CancelGraphCleanup(ctx, reg.GraphID))
+		trigger.mu.Lock()
+		acceptedAfter := trigger.accepted[reg.Prefix]
+		trigger.mu.Unlock()
+		assert.Empty(t, acceptedAfter, "withdrawal/reopen must clear trigger's memoized accepted commit")
+	})
+}
+
+// TestAbandonedRepoRestoreBackoffSchedule verifies the exponential backoff
+// helper's exact doubling sequence, cap, overflow immunity, and workStatus
+// separation between cleanup states and backed-off/paused restores.
+func TestAbandonedRepoRestoreBackoffSchedule(t *testing.T) {
+	want := []time.Duration{
+		1 * time.Second,
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		32 * time.Second,
+		60 * time.Second,
+		60 * time.Second,
+		60 * time.Second,
+	}
+	for i, expected := range want {
+		got := abandonedRepoRestoreBackoff(0, 0, i+1)
+		assert.Equal(t, expected, got, "failure %d backoff mismatch", i+1)
+	}
+	assert.Equal(t, time.Second, abandonedRepoRestoreBackoff(0, 0, 0))
+	assert.Equal(t, 60*time.Second, abandonedRepoRestoreBackoff(time.Second, 60*time.Second, 1_000_000))
+	assert.Equal(t, 5*time.Second, abandonedRepoRestoreBackoff(5*time.Second, 2*time.Second, 3))
+
+	now := time.Now()
+	rt := &repositoryCleanupRuntime{
+		pendingRestores: map[string]abandonedRepoRestore{
+			"paused": {pausedMissingDir: true},
+			"future": {failures: 2, nextRetry: now.Add(4 * time.Second)},
+		},
+	}
+	notHeld := func(string) bool { return false }
+	cleanupReady, restoreDue, wait := rt.workStatus(notHeld, now)
+	assert.False(t, cleanupReady, "restore-only runtime must not report cleanupReady (no unnecessary rec.Resume)")
+	assert.False(t, restoreDue, "future backoff must not be due early")
+	assert.Equal(t, 4*time.Second, wait)
+
+	cleanupReady, restoreDue, wait = rt.workStatus(notHeld, now.Add(4*time.Second))
+	assert.False(t, cleanupReady)
+	assert.True(t, restoreDue, "restore must become due once nextRetry is reached")
+	assert.Zero(t, wait)
+
+	delete(rt.pendingRestores, "future")
+	cleanupReady, restoreDue, wait = rt.workStatus(notHeld, now.Add(time.Hour))
+	assert.False(t, cleanupReady)
+	assert.False(t, restoreDue, "paused missing-dir restore must never become due on timer")
+	assert.Zero(t, wait)
+}
+
+// TestRefusalRestoreExponentialBackoffAndMissingDir verifies that:
+//  1. Transient ReconcileRepoCtx errors back off exponentially instead of
+//     spinning every 1s (and log at most one warning per attempt without
+//     running unrelated journal resumes),
+//  2. A missing checkout directory pauses retries instead of looping forever,
+//     and recovers cleanly once the directory returns and becomes Ready again,
+//  3. Shutdown cleanly interrupts any pending backoff timer without blocking.
+func TestRefusalRestoreExponentialBackoffAndMissingDir(t *testing.T) {
+	t.Run("exponential_backoff_and_single_warning_per_attempt", func(t *testing.T) {
+		core, logs := observer.New(zapcore.WarnLevel)
+		f := newLifecycleFixture(t, zap.New(core))
+		t.Cleanup(f.close)
+		f.lc.repositoryCleanupRetryInterval = 30 * time.Millisecond
+		ctx := context.Background()
+
+		root := f.gitRepo("backoff-restore")
+		reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: "backoff-restore"}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, reg.CatalogErr)
+
+		checkout := f.checkoutOf("backoff-restore")
+		payload, err := json.Marshal(map[string]any{
+			"kind":        "forget_checkout",
+			"checkout_id": checkout.CheckoutID,
+			"incarnation": checkout.Incarnation,
+			"family_id":   checkout.FamilyID,
+			"graph_id":    reg.GraphID,
+			"cause":       reconcile.CauseReconcileRemoval,
+		})
+		require.NoError(t, err)
+		cleanupID := "forget-checkout:" + checkout.CheckoutID + ":" + checkout.Incarnation
+		require.NoError(t, f.catalog.UpsertCleanupEntry(ctx, store_sqlite.CleanupEntry{
+			CleanupID:       cleanupID,
+			OpaqueTargetIDs: string(payload),
+			Reason:          "forget_checkout",
+			Phase:           store_sqlite.CleanupPhasePending,
+		}))
+
+		finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+		require.NoError(t, err)
+		defer finish()
+
+		f.lc.repositoryCleanupMu.Lock()
+		rt := f.lc.repositoryCleanup
+		f.lc.repositoryCleanupMu.Unlock()
+		require.NotNil(t, rt)
+		rt.mu.Lock()
+		st := rt.states[reg.GraphID]
+		rt.mu.Unlock()
+		require.NotNil(t, st)
+		select {
+		case <-st.waitReady:
+		case <-time.After(10 * time.Second):
+			t.Fatal("cleanup producers never drained")
+		}
+
+		db, err := sql.Open("sqlite", f.store.Path())
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		_, err = db.ExecContext(ctx, `CREATE TRIGGER test_backoff_abort
+			BEFORE DELETE ON nodes WHEN OLD.repo_prefix = 'backoff-restore' AND OLD.view_gen = 0
+			BEGIN SELECT RAISE(ABORT, 'simulated purge abort'); END`)
+		require.NoError(t, err)
+		require.ErrorContains(t, f.lc.releaseRepositoryGraph(ctx, reg.GraphID), "simulated purge abort")
+		_, err = db.ExecContext(ctx, `DROP TRIGGER test_backoff_abort`)
+		require.NoError(t, err)
+
+		var (
+			tsMu       sync.Mutex
+			timestamps []time.Time
+		)
+		f.lc.restoreAbandonedRepoHook = func(_ context.Context, _ config.RepoEntry, _ map[string]int64, next func() error) error {
+			tsMu.Lock()
+			timestamps = append(timestamps, time.Now())
+			n := len(timestamps)
+			tsMu.Unlock()
+			if n <= 4 {
+				return context.DeadlineExceeded
+			}
+			return next()
+		}
+
+		require.NoError(t, f.lc.rec.Resume(ctx))
+
+		require.Eventually(t, func() bool {
+			return f.mi.GetMetadata("backoff-restore") != nil && f.mi.GetIndexer("backoff-restore") != nil
+		}, 10*time.Second, 20*time.Millisecond, "backed-off restore must eventually succeed")
+
+		tsMu.Lock()
+		ts := append([]time.Time(nil), timestamps...)
+		tsMu.Unlock()
+		require.GreaterOrEqual(t, len(ts), 5)
+		// Expected gaps with 30ms base: 30ms, 60ms, 120ms, 240ms.
+		// Verify backoff grows substantially (gap[3] >= 150ms and gap[3] > gap[0]*3).
+		gap0 := ts[1].Sub(ts[0])
+		gap2 := ts[3].Sub(ts[2])
+		gap3 := ts[4].Sub(ts[3])
+		assert.GreaterOrEqual(t, gap0, 20*time.Millisecond, "first retry must wait at least base backoff")
+		assert.Greater(t, gap2, gap0, "third retry backoff must exceed first retry backoff")
+		assert.GreaterOrEqual(t, gap3, 150*time.Millisecond, "fourth retry backoff must reflect exponential doubling")
+		assert.Empty(t, logs.FilterMessage("repository cleanup remains pending").All(),
+			"restore retry failures must not log duplicate 'repository cleanup remains pending' warnings")
+	})
+
+	t.Run("missing_checkout_directory_pauses_retries_and_recovers_when_ready", func(t *testing.T) {
+		core, logs := observer.New(zapcore.WarnLevel)
+		f := newLifecycleFixture(t, zap.New(core))
+		t.Cleanup(f.close)
+		f.lc.repositoryCleanupRetryInterval = 20 * time.Millisecond
+		installStartupPublisherRuntime(t, f)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		root := f.gitRepoWithDependent("missing-dir-restore")
+		reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, reg.CatalogErr)
+
+		publisher := startupPublisher(t, f)
+		publisher.Schedule(reg.Prefix)
+		publisher.BeginDraining()
+		require.NoError(t, publisher.Wait(ctx))
+		dg, found, err := f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+		require.NoError(t, err)
+		require.True(t, found)
+		gen1 := dg.ActiveGenerationID
+		require.Positive(t, gen1)
+
+		checkout := f.checkoutOf(reg.Prefix)
+		payload, err := json.Marshal(map[string]any{
+			"kind":        "forget_checkout",
+			"checkout_id": checkout.CheckoutID,
+			"incarnation": checkout.Incarnation,
+			"family_id":   checkout.FamilyID,
+			"graph_id":    reg.GraphID,
+			"cause":       reconcile.CauseReconcileRemoval,
+		})
+		require.NoError(t, err)
+		cleanupID := "forget-checkout:" + checkout.CheckoutID + ":" + checkout.Incarnation
+		require.NoError(t, f.catalog.UpsertCleanupEntry(ctx, store_sqlite.CleanupEntry{
+			CleanupID:       cleanupID,
+			OpaqueTargetIDs: string(payload),
+			Reason:          "forget_checkout",
+			Phase:           store_sqlite.CleanupPhasePending,
+		}))
+
+		finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+		require.NoError(t, err)
+		defer finish()
+
+		f.lc.repositoryCleanupMu.Lock()
+		rt := f.lc.repositoryCleanup
+		f.lc.repositoryCleanupMu.Unlock()
+		require.NotNil(t, rt)
+		rt.mu.Lock()
+		st := rt.states[reg.GraphID]
+		rt.mu.Unlock()
+		require.NotNil(t, st)
+		select {
+		case <-st.waitReady:
+		case <-time.After(10 * time.Second):
+			t.Fatal("cleanup producers never drained")
+		}
+
+		db, err := sql.Open("sqlite", f.store.Path())
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		_, err = db.ExecContext(ctx, `CREATE TRIGGER test_missing_dir_abort
+			BEFORE DELETE ON nodes WHEN OLD.repo_prefix = '`+reg.Prefix+`' AND OLD.view_gen = 0
+			BEGIN SELECT RAISE(ABORT, 'simulated purge abort'); END`)
+		require.NoError(t, err)
+		require.ErrorContains(t, f.lc.releaseRepositoryGraph(ctx, reg.GraphID), "simulated purge abort")
+		_, err = db.ExecContext(ctx, `DROP TRIGGER test_missing_dir_abort`)
+		require.NoError(t, err)
+
+		// Move the checkout directory aside so real ReconcileRepoCtx hits fs.ErrNotExist.
+		backupRoot := root + ".gone"
+		require.NoError(t, os.Rename(root, backupRoot))
+		t.Cleanup(func() {
+			if _, err := os.Stat(backupRoot); err == nil {
+				_ = os.Rename(backupRoot, root)
+			}
+		})
+
+		var attempts atomic.Int32
+		f.lc.restoreAbandonedRepoHook = func(_ context.Context, _ config.RepoEntry, _ map[string]int64, next func() error) error {
+			attempts.Add(1)
+			return next()
+		}
+
+		require.NoError(t, f.lc.rec.Resume(ctx))
+		require.Equal(t, int32(1), attempts.Load(), "initial restore attempt must observe missing directory")
+		warnCountAfterInitial := logs.Len()
+
+		// Wait multiple retry intervals (250ms >> 20ms) and prove no retry spin occurs.
+		time.Sleep(250 * time.Millisecond)
+		assert.Equal(t, int32(1), attempts.Load(), "missing checkout directory must pause retries instead of spinning")
+		assert.Equal(t, warnCountAfterInitial, logs.Len(), "missing checkout directory must not keep emitting warnings")
+
+		// Restore the directory on disk and run ReconcileFamily: checkout recovers
+		// to Ready, restores MultiIndexer tracking, and republishes the base.
+		require.NoError(t, os.Rename(backupRoot, root))
+		_, err = f.lc.ReconcileFamily(ctx, checkout.FamilyID)
+		require.NoError(t, err)
+
+		assert.NotNil(t, f.mi.GetMetadata(reg.Prefix), "recovering checkout must restore MultiIndexer metadata")
+		assert.NotNil(t, f.mi.GetIndexer(reg.Prefix), "recovering checkout must restore per-repo Indexer")
+		assert.True(t, f.watcher.isAttached(reg.Prefix), "recovering checkout must reattach watcher")
+		require.Eventually(t, func() bool {
+			g, ok, gErr := f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+			return gErr == nil && ok && g.State == store_sqlite.DedicatedGraphReady && g.ActiveGenerationID > gen1
+		}, 15*time.Second, 25*time.Millisecond,
+			"recovering checkout after missing directory must also republish committed base")
+	})
+
+	t.Run("backoff_caps_at_max_interval", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		t.Cleanup(f.close)
+		f.lc.repositoryCleanupRetryInterval = 20 * time.Millisecond
+		f.lc.abandonedRepoRestoreMaxBackoff = 60 * time.Millisecond
+		ctx := context.Background()
+
+		root := f.gitRepo("backoff-cap")
+		reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: "backoff-cap"}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, reg.CatalogErr)
+
+		checkout := f.checkoutOf("backoff-cap")
+		payload, err := json.Marshal(map[string]any{
+			"kind":        "forget_checkout",
+			"checkout_id": checkout.CheckoutID,
+			"incarnation": checkout.Incarnation,
+			"family_id":   checkout.FamilyID,
+			"graph_id":    reg.GraphID,
+			"cause":       reconcile.CauseReconcileRemoval,
+		})
+		require.NoError(t, err)
+		cleanupID := "forget-checkout:" + checkout.CheckoutID + ":" + checkout.Incarnation
+		require.NoError(t, f.catalog.UpsertCleanupEntry(ctx, store_sqlite.CleanupEntry{
+			CleanupID:       cleanupID,
+			OpaqueTargetIDs: string(payload),
+			Reason:          "forget_checkout",
+			Phase:           store_sqlite.CleanupPhasePending,
+		}))
+
+		finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+		require.NoError(t, err)
+		defer finish()
+
+		f.lc.repositoryCleanupMu.Lock()
+		rt := f.lc.repositoryCleanup
+		f.lc.repositoryCleanupMu.Unlock()
+		require.NotNil(t, rt)
+		rt.mu.Lock()
+		st := rt.states[reg.GraphID]
+		rt.mu.Unlock()
+		require.NotNil(t, st)
+		select {
+		case <-st.waitReady:
+		case <-time.After(10 * time.Second):
+			t.Fatal("cleanup producers never drained")
+		}
+
+		db, err := sql.Open("sqlite", f.store.Path())
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		_, err = db.ExecContext(ctx, `CREATE TRIGGER test_cap_abort
+			BEFORE DELETE ON nodes WHEN OLD.repo_prefix = 'backoff-cap' AND OLD.view_gen = 0
+			BEGIN SELECT RAISE(ABORT, 'simulated purge abort'); END`)
+		require.NoError(t, err)
+		require.ErrorContains(t, f.lc.releaseRepositoryGraph(ctx, reg.GraphID), "simulated purge abort")
+		_, err = db.ExecContext(ctx, `DROP TRIGGER test_cap_abort`)
+		require.NoError(t, err)
+
+		var attempts atomic.Int32
+		f.lc.restoreAbandonedRepoHook = func(_ context.Context, _ config.RepoEntry, _ map[string]int64, next func() error) error {
+			if attempts.Add(1) <= 5 {
+				return context.DeadlineExceeded
+			}
+			return next()
+		}
+
+		start := time.Now()
+		require.NoError(t, f.lc.rec.Resume(ctx))
+		require.Eventually(t, func() bool {
+			return f.mi.GetMetadata("backoff-cap") != nil && f.mi.GetIndexer("backoff-cap") != nil
+		}, 10*time.Second, 20*time.Millisecond)
+		elapsed := time.Since(start)
+		// Expected total backoff for 5 failures (20+40+60+60+60 = 240ms), whereas
+		// uncapped doubling would be 20+40+80+160+320 = 620ms.
+		assert.GreaterOrEqual(t, elapsed, 180*time.Millisecond, "backoff must respect capped schedule")
+		assert.Equal(t, int32(6), attempts.Load())
+	})
+
+	t.Run("missing_dir_mid_backoff_pauses_and_recovers_when_returned", func(t *testing.T) {
+		core, logs := observer.New(zapcore.WarnLevel)
+		f := newLifecycleFixture(t, zap.New(core))
+		t.Cleanup(f.close)
+		f.lc.repositoryCleanupRetryInterval = 20 * time.Millisecond
+		ctx := context.Background()
+
+		root := f.gitRepo("mid-backoff-missing")
+		reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: "mid-backoff-missing"}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, reg.CatalogErr)
+
+		checkout := f.checkoutOf("mid-backoff-missing")
+		finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+		require.NoError(t, err)
+		defer finish()
+
+		f.lc.repositoryCleanupMu.Lock()
+		rt := f.lc.repositoryCleanup
+		f.lc.repositoryCleanupMu.Unlock()
+		require.NotNil(t, rt)
+		rt.mu.Lock()
+		st := rt.states[reg.GraphID]
+		rt.mu.Unlock()
+		require.NotNil(t, st)
+		select {
+		case <-st.waitReady:
+		case <-time.After(10 * time.Second):
+			t.Fatal("cleanup producers never drained")
+		}
+
+		db, err := sql.Open("sqlite", f.store.Path())
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		_, err = db.ExecContext(ctx, `CREATE TRIGGER test_mid_missing_abort
+			BEFORE DELETE ON nodes WHEN OLD.repo_prefix = 'mid-backoff-missing' AND OLD.view_gen = 0
+			BEGIN SELECT RAISE(ABORT, 'simulated purge abort'); END`)
+		require.NoError(t, err)
+		require.ErrorContains(t, f.lc.releaseRepositoryGraph(ctx, reg.GraphID), "simulated purge abort")
+		_, err = db.ExecContext(ctx, `DROP TRIGGER test_mid_missing_abort`)
+		require.NoError(t, err)
+
+		backupRoot := root + ".gone"
+		t.Cleanup(func() {
+			if _, err := os.Stat(backupRoot); err == nil {
+				_ = os.Rename(backupRoot, root)
+			}
+		})
+
+		// Attempt 1 fails transiently; then the directory actually vanishes on
+		// disk before attempt 2, so real ReconcileRepoCtx returns fs.ErrNotExist
+		// mid-backoff and transitions the entry to pausedMissingDir.
+		var attempts atomic.Int32
+		f.lc.restoreAbandonedRepoHook = func(_ context.Context, _ config.RepoEntry, _ map[string]int64, next func() error) error {
+			if attempts.Add(1) == 1 {
+				if err := os.Rename(root, backupRoot); err != nil {
+					return err
+				}
+				return context.DeadlineExceeded
+			}
+			return next()
+		}
+
+		require.NoError(t, cleanupHooks{l: f.lc}.CancelGraphCleanup(ctx, reg.GraphID))
+
+		require.Eventually(t, func() bool {
+			rt.mu.Lock()
+			item, ok := rt.pendingRestores["mid-backoff-missing"]
+			rt.mu.Unlock()
+			return ok && item.pausedMissingDir
+		}, 10*time.Second, 15*time.Millisecond, "mid-backoff real ErrNotExist must transition restore entry to pausedMissingDir")
+
+		warnsAtPause := logs.Len()
+		time.Sleep(200 * time.Millisecond)
+		assert.Equal(t, int32(2), attempts.Load(), "paused entry must not spin after mid-backoff ErrNotExist")
+		assert.Equal(t, warnsAtPause, logs.Len(), "paused entry must not emit further warnings")
+
+		// Restore directory on disk and reconcile: tracking recovers cleanly.
+		require.NoError(t, os.Rename(backupRoot, root))
+		_, err = f.lc.ReconcileFamily(ctx, checkout.FamilyID)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			return f.mi.GetMetadata("mid-backoff-missing") != nil && f.mi.GetIndexer("mid-backoff-missing") != nil
+		}, 10*time.Second, 20*time.Millisecond, "ReconcileFamily after directory returns must restore tracking")
+	})
+
+	t.Run("paused_missing_dir_resumes_on_ready_confirmed_reconcile", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		t.Cleanup(f.close)
+		f.lc.repositoryCleanupRetryInterval = 20 * time.Millisecond
+		ctx := context.Background()
+
+		root := f.gitRepo("ready-confirmed-resume")
+		reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: "ready-confirmed-resume"}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, reg.CatalogErr)
+
+		checkout := f.checkoutOf("ready-confirmed-resume")
+		finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+		require.NoError(t, err)
+		defer finish()
+
+		f.lc.repositoryCleanupMu.Lock()
+		rt := f.lc.repositoryCleanup
+		f.lc.repositoryCleanupMu.Unlock()
+		require.NotNil(t, rt)
+		rt.mu.Lock()
+		st := rt.states[reg.GraphID]
+		rt.mu.Unlock()
+		require.NotNil(t, st)
+		select {
+		case <-st.waitReady:
+		case <-time.After(10 * time.Second):
+			t.Fatal("cleanup producers never drained")
+		}
+
+		db, err := sql.Open("sqlite", f.store.Path())
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		_, err = db.ExecContext(ctx, `CREATE TRIGGER test_ready_resume_abort
+			BEFORE DELETE ON nodes WHEN OLD.repo_prefix = 'ready-confirmed-resume' AND OLD.view_gen = 0
+			BEGIN SELECT RAISE(ABORT, 'simulated purge abort'); END`)
+		require.NoError(t, err)
+		require.ErrorContains(t, f.lc.releaseRepositoryGraph(ctx, reg.GraphID), "simulated purge abort")
+		_, err = db.ExecContext(ctx, `DROP TRIGGER test_ready_resume_abort`)
+		require.NoError(t, err)
+
+		// Attempt 1 hits fs.ErrNotExist while checkout stays CheckoutStateReady,
+		// parking the restore with pausedMissingDir=true (no timer armed).
+		var attempts atomic.Int32
+		f.lc.restoreAbandonedRepoHook = func(_ context.Context, _ config.RepoEntry, _ map[string]int64, next func() error) error {
+			if attempts.Add(1) == 1 {
+				return fs.ErrNotExist
+			}
+			return next()
+		}
+		require.NoError(t, cleanupHooks{l: f.lc}.CancelGraphCleanup(ctx, reg.GraphID))
+		require.Equal(t, int32(1), attempts.Load())
+		time.Sleep(150 * time.Millisecond)
+		assert.Equal(t, int32(1), attempts.Load(), "paused missing-dir restore must stay idle")
+
+		// ReconcileFamily sees CheckoutStateReady (ActionReadyConfirmed) and calls
+		// resumePausedAbandonedRepoRestore -> restores MultiIndexer without waiting.
+		_, err = f.lc.ReconcileFamily(ctx, checkout.FamilyID)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			return f.mi.GetMetadata("ready-confirmed-resume") != nil && f.mi.GetIndexer("ready-confirmed-resume") != nil
+		}, 10*time.Second, 20*time.Millisecond, "ActionReadyConfirmed must resume paused missing-dir restore")
+		assert.Equal(t, int32(2), attempts.Load())
+	})
+
+	t.Run("shutdown_interrupts_pending_backoff_cleanly", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		f.lc.repositoryCleanupRetryInterval = 30 * time.Second
+		ctx := context.Background()
+
+		root := f.gitRepo("backoff-shutdown")
+		reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root, Name: "backoff-shutdown"}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, reg.CatalogErr)
+
+		finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+		require.NoError(t, err)
+		defer finish()
+
+		f.lc.repositoryCleanupMu.Lock()
+		rt := f.lc.repositoryCleanup
+		f.lc.repositoryCleanupMu.Unlock()
+		require.NotNil(t, rt)
+		rt.mu.Lock()
+		st := rt.states[reg.GraphID]
+		rt.mu.Unlock()
+		require.NotNil(t, st)
+		select {
+		case <-st.waitReady:
+		case <-time.After(10 * time.Second):
+			t.Fatal("cleanup producers never drained")
+		}
+
+		db, err := sql.Open("sqlite", f.store.Path())
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		_, err = db.ExecContext(ctx, `CREATE TRIGGER test_shutdown_backoff_abort
+			BEFORE DELETE ON nodes WHEN OLD.repo_prefix = 'backoff-shutdown' AND OLD.view_gen = 0
+			BEGIN SELECT RAISE(ABORT, 'simulated purge abort'); END`)
+		require.NoError(t, err)
+		require.ErrorContains(t, f.lc.releaseRepositoryGraph(ctx, reg.GraphID), "simulated purge abort")
+		_, err = db.ExecContext(ctx, `DROP TRIGGER test_shutdown_backoff_abort`)
+		require.NoError(t, err)
+
+		f.lc.restoreAbandonedRepoHook = func(_ context.Context, _ config.RepoEntry, _ map[string]int64, _ func() error) error {
+			return context.DeadlineExceeded
+		}
+		require.NoError(t, cleanupHooks{l: f.lc}.CancelGraphCleanup(ctx, reg.GraphID))
+
+		rt.mu.Lock()
+		_, queued := rt.pendingRestores["backoff-shutdown"]
+		rt.mu.Unlock()
+		require.True(t, queued, "restore must be queued on 30s backoff timer")
+
+		// Close must interrupt the 30s timer immediately and join cleanly.
+		done := make(chan struct{})
+		go func() {
+			f.close()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("lifecycle Close stalled waiting on 30s pending restore backoff timer")
+		}
+		select {
+		case <-rt.done:
+		default:
+			t.Fatal("cleanup runtime goroutine must have exited on Close")
+		}
 	})
 }

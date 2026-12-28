@@ -215,6 +215,8 @@ type CheckoutLifecycle struct {
 	repositoryCleanupHeld          map[string]string
 	repositoryCleanupReleased      bool
 	repositoryCleanupRetryInterval time.Duration
+	abandonedRepoRestoreMaxBackoff time.Duration
+	repositoryCleanupClock         func() time.Time
 	// restoreAbandonedRepoHook intercepts ReconcileRepoCtx in
 	// restoreAbandonedRepoTracking for failure-injection tests; nil in production.
 	restoreAbandonedRepoHook func(ctx context.Context, entry config.RepoEntry, mtimes map[string]int64, next func() error) error
@@ -2433,6 +2435,7 @@ func (l *CheckoutLifecycle) probeDirFor(ctx context.Context, familyID, fallback 
 }
 
 func (l *CheckoutLifecycle) reconcileCatalogFamily(ctx context.Context, familyID, fallback string) (reconcile.FamilyReport, error) {
+	l.clearReopenedFamily(familyID)
 	return l.rec.ReconcileFamilyCandidates(ctx, familyID, l.probeDirFor(ctx, familyID, fallback)...)
 }
 
@@ -2486,6 +2489,11 @@ func (l *CheckoutLifecycle) applyCoordinators(ctx context.Context, report reconc
 		if checkout.EffectiveMode != store_sqlite.CheckoutModeAutomatic {
 			l.stopCoordinator(entry.CheckoutID, checkout.Incarnation, false)
 			l.withdrawStaleRoute(ctx, entry.CheckoutID)
+			if checkout.EffectiveMode == store_sqlite.CheckoutModeDedicated {
+				if prefix := l.prefixForCheckout(ctx, entry.CheckoutID); prefix != "" {
+					l.resumePausedAbandonedRepoRestore(prefix)
+				}
+			}
 			continue
 		}
 		if l.coordinatorAdmitted(checkout, entry.Action) {
@@ -2512,7 +2520,20 @@ func (l *CheckoutLifecycle) recoverCheckout(ctx context.Context, checkoutID stri
 	prefix := l.prefixForCheckout(ctx, checkoutID)
 	if prefix != "" && checkout.EffectiveMode == store_sqlite.CheckoutModeDedicated {
 		meta, idx := l.mi.GetMetadata(prefix), l.mi.GetIndexer(prefix)
-		_, err = l.mi.ReconcileRepoCtx(ctx, config.RepoEntry{Path: checkout.RootPath, Name: prefix}, l.mi.FileMtimes(prefix))
+		entry := config.RepoEntry{Path: checkout.RootPath, Name: prefix}
+		if l.cfgMgr != nil {
+			if existing := l.cfgMgr.Global().FindRepoByPath(checkout.RootPath); existing != nil {
+				entry = *existing
+				if entry.Name == "" {
+					entry.Name = prefix
+				}
+			}
+		}
+		priorMtimes := l.mi.FileMtimes(prefix)
+		if len(priorMtimes) == 0 {
+			priorMtimes = l.pendingAbandonedRepoMtimes(prefix)
+		}
+		_, err = l.mi.ReconcileRepoCtx(ctx, entry, priorMtimes)
 		// ReconcileRepoCtx restores a missing registration; an already registered
 		// identity is deliberately a no-op there. Its stable mutation owner performs
 		// the actual full-tree catch-up for this retained live registration.
@@ -2529,9 +2550,16 @@ func (l *CheckoutLifecycle) recoverCheckout(ctx context.Context, checkoutID stri
 			return errors.Join(err, stateErr)
 		}
 		l.attachWatcherContext(ctx, prefix)
+		l.clearPendingAbandonedRepoRestore(prefix)
+		if meta == nil {
+			l.notifyTrackedSetChanged()
+		}
 	}
 	if err := l.catalog.UpdateCheckoutRecoveryState(ctx, checkoutID, checkout.Incarnation, store_sqlite.CheckoutStateReconciling, store_sqlite.CheckoutStateReady, "", l.clock().Unix()); err != nil {
 		return err
+	}
+	if prefix != "" && checkout.EffectiveMode == store_sqlite.CheckoutModeDedicated {
+		l.requestRepublishIfUnpublished(ctx, GraphIDFor(prefix), "dedicated checkout recovered with unpublished base")
 	}
 	return nil
 }
