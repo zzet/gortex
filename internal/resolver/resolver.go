@@ -844,7 +844,8 @@ type Resolver struct {
 	// SetWorkspaceMembership before ResolveAll runs.
 	workspaceMembers WorkspaceMembership
 
-	goModules                 map[string]string // folder of a go.mod in the graph → module path
+	goModules                 map[string]string                 // folder of a go.mod in the graph → module path
+	publishedGoModules        atomic.Pointer[map[string]string] // goModules for readers without the lock
 	goModulePaths             goModulePathIndex
 	goModuleRepos             goModuleRepos
 	goModuleReplacements      map[string][]GoModuleReplacement
