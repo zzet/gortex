@@ -6265,7 +6265,7 @@ func (idx *Indexer) indexFile(
 	if idx.forceReparseDropsResolutions(absPath) {
 		reuseIdx, priorUnresolved = nil, nil
 	}
-	if names := idx.pythonReexportRereadNamesFor(absPath); len(names) > 0 {
+	if names := idx.pythonReexportRereadNamesFor(absPath, result.Edges); len(names) > 0 {
 		dropReuseOfNames(reuseIdx, names)
 		priorUnresolved = pendingWithoutAddedNames(priorUnresolved, names)
 	}

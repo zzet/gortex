@@ -92,8 +92,11 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 		// The same refusals as the out-edge reuse (commitIncrementalStages):
 		// a using-stamp change re-prices every visibility-narrowed binding of
 		// the file, and a forced re-parse (the importer of a deleted file)
-		// must not short-cut its resolution. Both drop the stage's reuse.
-		if stage.reuse == nil ||
+		// must not short-cut its resolution. Both drop the stage's reuse. A
+		// reader of a changed Python re-export keeps its reuse, but one edge
+		// stood for several references of a line there, so a binding carried
+		// by position could belong to another of them.
+		if stage.reuse == nil || stage.pythonReexportReread ||
 			csharpVisibilityStampForNodes(stage.priorNodes) != csharpVisibilityStampForNodes(stage.result.Nodes) {
 			continue
 		}

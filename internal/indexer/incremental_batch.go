@@ -58,8 +58,12 @@ type incrementalBatchStage struct {
 	abSnap                 *affectedBySnapshot
 	reuse                  map[reuseKey]*reuseVal
 	reexportWaits          map[reuseKey]*reuseVal // takePythonReexportWaits: kept apart from reuse
-	priorPending           []*graph.Edge
-	bytes                  int64
+	// pythonReexportReread marks a reader of a changed re-export read again
+	// (pythonReexportRereadNamesFor): it keeps its reuse, but carries no
+	// prior binding by position (stagePriorBindings).
+	pythonReexportReread bool
+	priorPending         []*graph.Edge
+	bytes                int64
 	// jsExportDelta caches jsModuleExportDelta for the stage, computed once
 	// for the batch hazard guard and the structural commit.
 	jsExportDelta         jsModuleDelta
@@ -1090,7 +1094,8 @@ func (idx *Indexer) commitIncrementalStages(
 		added.dropReuse(stage.reuse)
 		added.dropReuseOfMoreReferences(stage.reuse, extractionEdges(stage.result))
 		stage.priorPending = pendingWithoutAddedNames(stage.priorPending, added.owners)
-		if names := idx.pythonReexportRereadNamesFor(stage.absPath); len(names) > 0 {
+		if names := idx.pythonReexportRereadNamesFor(stage.absPath, extractionEdges(stage.result)); len(names) > 0 {
+			stage.pythonReexportReread = true
 			dropReuseOfNames(stage.reuse, names)
 			stage.priorPending = pendingWithoutAddedNames(stage.priorPending, names)
 		}

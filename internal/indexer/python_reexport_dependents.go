@@ -491,15 +491,42 @@ func (idx *Indexer) readersOfPythonReexports() []string {
 }
 
 // pythonReexportRereadNamesFor returns, for a reader read again in this pass,
-// the names whose earlier links and open references it must not keep: one
-// edge stood for several references on a line, so its earlier binding may
-// belong to another of them, and its open row may hide one that is no
-// carry-over. Its other links stay. Nil for any other file.
-func (idx *Indexer) pythonReexportRereadNamesFor(absPath string) map[string]struct{} {
-	if _, reread := idx.pythonReexportRereads[filepath.Clean(absPath)]; !reread {
+// the names whose earlier links and open references it must not keep: the
+// names the saves parked or woke, and every name the file's fresh references
+// spell on a line with one of them. One edge stood for the references of a
+// line that land on one definition, so its earlier binding may belong to
+// another of them, and its open row may hide one that is no carry-over. The
+// line's references are then resolved together, as in a fresh index. Its
+// other links stay. Nil for any other file.
+func (idx *Indexer) pythonReexportRereadNamesFor(absPath string, fresh []*graph.Edge) map[string]struct{} {
+	if _, reread := idx.pythonReexportRereads[filepath.Clean(absPath)]; !reread || len(idx.pythonReexportRereadNames) == 0 {
 		return nil
 	}
-	return idx.pythonReexportRereadNames
+	type site struct {
+		from string
+		line int
+	}
+	refName := func(e *graph.Edge) string {
+		if e == nil || (e.Kind != graph.EdgeCalls && e.Kind != graph.EdgeImports) || !graph.IsUnresolvedTarget(e.To) {
+			return ""
+		}
+		return reuseIdentifier(graph.UnresolvedName(e.To))
+	}
+	lines := make(map[site]struct{})
+	for _, e := range fresh {
+		if _, named := idx.pythonReexportRereadNames[refName(e)]; named {
+			lines[site{e.From, e.Line}] = struct{}{}
+		}
+	}
+	names := maps.Clone(idx.pythonReexportRereadNames)
+	for _, e := range fresh {
+		if _, shared := lines[site{e.From, e.Line}]; shared {
+			if name := refName(e); name != "" {
+				names[name] = struct{}{}
+			}
+		}
+	}
+	return names
 }
 
 // dropReuseOfNames drops the earlier links of these names from reuse.
