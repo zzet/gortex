@@ -104,6 +104,12 @@ func (r *Resolver) isSwiftPackage(manifest string) bool {
 	return known
 }
 
+// rustBinTargetFile reports a file under src/bin/, which belongs to a binary crate
+// and not to the library crate that crate:: names in a src/ file.
+func rustBinTargetFile(file string) bool {
+	return strings.Contains("/"+file, "/src/bin/")
+}
+
 // rustTypeOfPath picks the type that an impl block of member's file takes from
 // path (see linkRustOuterOwners). A type declared right in the module of the
 // path comes first. Failing that, a path without a glob names a type that the
