@@ -157,6 +157,13 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 
 	for _, change := range changes {
 		node := g.GetNode(change.SymbolID)
+		// Whole Rust trait declarations are handled here; struct/enum
+		// proposals only record derived-trait findings and fall through
+		// to the shape check below.
+		handled, derivesChecked := result.checkRustWholeDeclaration(g, node, change.NewSignature, cache)
+		if handled {
+			continue
+		}
 		if node == nil {
 			// Report error for missing symbol, continue checking others
 			result.Errors = append(result.Errors, fmt.Sprintf("symbol not found: %s", change.SymbolID))
@@ -167,7 +174,7 @@ func VerifyChanges(g graph.Reader, engine *query.Engine, changes []SignatureChan
 			continue
 		}
 		if !HasCallSignature(node) {
-			result.addUnknown(fmt.Sprintf("%s: %s", node.ID, UnsupportedSignature(node)))
+			result.addUnknown(fmt.Sprintf("%s: %s", node.ID, rustUnsupportedSignatureMessage(node, derivesChecked)))
 			continue
 		}
 
