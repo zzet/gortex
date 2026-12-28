@@ -177,6 +177,9 @@ func (s *Server) primaryCheckoutHint(path string, entry config.RepoEntry) string
 	}
 	target := pathkey.CanonicalExistingRoot(path)
 	info := indexer.ResolveWorktree(target)
+	if !info.IsWorktree {
+		return ""
+	}
 	roots := agents.FamilyRepoRoots(s.trackedRepoRoots(), s.multiIndexer.ConfiguredRepoRoots())
 	if agents.LinkedWorktreeFamily(target, roots) != "" {
 		return ""
