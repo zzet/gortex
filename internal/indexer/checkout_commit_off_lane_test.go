@@ -18,6 +18,13 @@ import (
 // offLaneFixture is a checkout with a commit to take in over a published base.
 func offLaneFixture(t *testing.T) (*commitResumeFixture, *CheckoutCoordinator) {
 	t.Helper()
+	return offLaneFixtureWithCompilers(t, "2")
+}
+
+// The default number of compilers depends on the memory of the computer.
+func offLaneFixtureWithCompilers(t *testing.T, compilers string) (*commitResumeFixture, *CheckoutCoordinator) {
+	t.Helper()
+	t.Setenv("GORTEX_GOTYPES_CONCURRENCY", compilers)
 	t.Setenv("GORTEX_ENRICH_MIN_NODES", "1")
 	baseTree, targetTree := admissionTreePair(4)
 	targetTree["guide.md"] = "# Guide\n\nHow the pivot is called.\n"
@@ -193,8 +200,7 @@ func TestTheCommitPassMakesRoomForABuildInTheLane(t *testing.T) {
 
 // With one compiler at a time an edit elsewhere would end the pass's type check.
 func TestTheCommitPassStaysInTheLaneWithOneCompiler(t *testing.T) {
-	t.Setenv("GORTEX_GOTYPES_CONCURRENCY", "1")
-	_, c := offLaneFixture(t)
+	_, c := offLaneFixtureWithCompilers(t, "1")
 	turns := uint64(0)
 	c.builder.commitStageReached = func(_ context.Context, stage commitBuildStage) {
 		if stage == commitStagePassDone {
