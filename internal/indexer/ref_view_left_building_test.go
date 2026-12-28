@@ -137,6 +137,13 @@ func TestRefViewBuildOfAKilledProcessEndsAtTheNextStart(t *testing.T) {
 		State: view.State, LastResolved: view.LastResolved, LastSelected: view.LastSelected,
 	}))
 	require.Equal(t, view, f.view(viewID))
+	// Killed between marking the view and claiming its build.
+	unclaimed, err := f.catalog.GetOrCreateRefView(ctx, store_sqlite.RefView{
+		RefViewID: "refview-unclaimed", GraphID: f.graphID, SelectorKind: string(gitstate.ViewSelectorGitRef),
+		SelectorValue: "refs/heads/other", EnrichmentProfile: defaultEnrichmentProfile,
+		State: store_sqlite.RefViewBuilding, ExactView: true,
+	})
+	require.NoError(t, err)
 	f.reopen()
 
 	mi := NewMultiIndexer(f.store, builderRegistry(), search.NewNull(), nil, zap.NewNop())
@@ -151,6 +158,7 @@ func TestRefViewBuildOfAKilledProcessEndsAtTheNextStart(t *testing.T) {
 	require.Equal(t, store_sqlite.RefViewReady, next.State)
 	require.Equal(t, store_sqlite.RefViewFailed, started.State)
 	require.NotEmpty(t, started.LastError)
+	require.Equal(t, store_sqlite.RefViewFailed, f.view(unclaimed.RefViewID).State)
 	old, found, err := f.catalog.GetRefViewBuild(ctx, rows[0].BuildID)
 	require.NoError(t, err)
 	require.True(t, found)
