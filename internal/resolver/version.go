@@ -162,6 +162,7 @@ import (
 // A method call whose receiver type has the name of several types binds only to the
 // one that its file declares, imports or shares a folder with. A bare Python name
 // never binds to a function of a file that isn't imported.
+// Rust links retain their qualified owner and import scope.
 const ResolutionSemanticsVersion = 41
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two

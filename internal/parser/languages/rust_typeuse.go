@@ -169,10 +169,15 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 		case "impl_item":
 			// `impl Foo`, `impl Trait for Foo` — both the trait (if
 			// present) and the implementing type are inheritance refs.
+			ty := n.ChildByFieldName("type")
 			if tr := n.ChildByFieldName("trait"); tr != nil {
+				start := len(result.Edges)
 				emitRef(owner(line), tr.Content(src), "inherit", line)
+				if ty != nil && rustAtFileRoot(n) {
+					recordRustImplOwner(result.Edges, start, n, tr, ty, src, line)
+				}
 			}
-			if ty := n.ChildByFieldName("type"); ty != nil {
+			if ty != nil {
 				emitRef(owner(line), ty.Content(src), "inherit", line)
 			}
 
@@ -209,7 +214,9 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 			// scoped_identifier in `function` position; descending here
 			// would double-count, so skip a scoped node that is a call's
 			// function child.
-			if isRustCalleePath(n) {
+			// The impl arm already emitted the inheritance reference. A
+			// second row at this site would overwrite its owner metadata.
+			if p := n.Parent(); isRustCalleePath(n) || p != nil && p.Type() == "impl_item" {
 				break
 			}
 			if name := rustPathAccessType(n, src); name != "" {
@@ -271,6 +278,42 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 		}
 		return true
 	})
+}
+
+// An impl in a different file has no local type node to own an implements
+// edge. Keep its two paths on the file's existing trait reference instead.
+// This also represents empty impls, without creating dangling graph nodes.
+func recordRustImplOwner(edges []*graph.Edge, start int, impl, trait, ty *sitter.Node, src []byte, line int) {
+	switch ty.Type() {
+	case "type_identifier", "scoped_type_identifier", "generic_type":
+	default:
+		return // references, pointers and slices do not implement for T
+	}
+	if strings.Contains(string(src[impl.StartByte():trait.StartByte()]), "!") {
+		return // negative impl
+	}
+	owner, _, _ := strings.Cut(ty.Content(src), "<")
+	owner = strings.Join(strings.Fields(owner), "")
+	for _, param := range rustTypeParams(impl, src) {
+		if param["name"] == owner {
+			return // blanket impl
+		}
+	}
+	traitPath, _, _ := strings.Cut(trait.Content(src), "<")
+	traitPath = strings.Join(strings.Fields(traitPath), "")
+	if len(edges) > start {
+		edge := edges[start]
+		edge.Meta["rust_impl_trait"], edge.Meta["rust_impl_owner"] = traitPath, owner
+		return
+	}
+	// Same-trait impls on one line share the reference identity.
+	for i := start - 1; i >= 0 && edges[i].Line == line; i-- {
+		if edges[i].Meta["rust_impl_trait"] == traitPath {
+			prior, _ := edges[i].Meta["rust_impl_owner"].(string)
+			edges[i].Meta["rust_impl_owner"] = prior + "\n" + owner
+			return
+		}
+	}
 }
 
 // rustDeclaredTypeParams returns the set of type-parameter names declared

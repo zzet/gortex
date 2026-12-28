@@ -1459,6 +1459,12 @@ func (e *RustExtractor) emitStruct(m parser.QueryResult, filePath, fileID string
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
 	}
+	if findEnclosingRustContainer(def.Node, "block") != nil {
+		meta["rust_block_local"] = true
+	}
+	if def.Node.ChildByFieldName("body") == nil {
+		meta["rust_unit_struct"] = true
+	}
 	meta["type_flavor"] = "struct"
 	emitRustDeclaration(result, def.Node, src, annotationSeen, &graph.Node{
 		ID: id, Kind: graph.KindType, Name: name,
@@ -1903,6 +1909,7 @@ func (e *RustExtractor) emitTraitMethodNode(traitName, name string, def *parser.
 		// surface and invites the dead-code pass to over-reach.
 		"visibility": rustEnclosingTraitVisibility(def.Node, src),
 	}
+	meta["rust_trait_has_default"] = def.Node.ChildByFieldName("body") != nil
 	applyRustFnQualifiers(meta, def.Node, src)
 	applyRustScopeMod(meta, def.Node, src)
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {

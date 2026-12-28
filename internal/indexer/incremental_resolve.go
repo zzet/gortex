@@ -195,7 +195,8 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 	var semMeta map[string]any
 	if includeSemanticMeta {
 		semMeta = reuseSemanticMeta(e)
-	} else if strings.HasSuffix(e.FilePath, ".go") && (e.Meta["go_selector"] != nil || e.Meta["go_import"] != nil) {
+	} else if e.Meta["via"] == "rust_test_mount" ||
+		strings.HasSuffix(e.FilePath, ".go") && (e.Meta["go_selector"] != nil || e.Meta["go_import"] != nil) {
 		semMeta = reuseSemanticMeta(e)
 		for _, key := range reuseSemanticMetaKeys {
 			delete(semMeta, key)

@@ -19,7 +19,7 @@ func rustVariantReferenceCandidate(e graph.FrameworkCensusEdge) bool {
 	return strings.HasPrefix(name, rustVariantPrefix) || strings.HasPrefix(name, rustStructPrefix)
 }
 
-func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates) int {
+func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates, mounts *rustMountFiles) int {
 	stream := g.EdgesByKind(graph.EdgeReferences)
 	if cands != nil {
 		stream = frameworkEdgeSeq(cands.refs)
@@ -28,7 +28,7 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates)
 	var aliases *rustTypeAliasIndex
 	aliasesBuilt := false
 	for e := range stream {
-		if e == nil {
+		if e == nil || mounts.collect(e) {
 			continue
 		}
 		name := graph.UnresolvedName(e.To)

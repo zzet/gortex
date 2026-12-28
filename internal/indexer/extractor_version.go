@@ -43,7 +43,7 @@ var extractorVersions = map[string]int{
 	"cobol":      2,  // COPY, CALL and PERFORM in a comment are no imports or calls (was: unversioned, the implicit baseline 1)
 	"php":        9,  // a constructor parameter with only `readonly` or `final` is a promoted property (was: nullable types lose the leading `?` in full names (was: the methods of an anonymous class declared inside a function or method are indexed, and several anonymous classes on one line stay apart (was: `new Foo` records the full name of the class it constructs, so its constructor call no longer ends at a class of the same name in another namespace (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: framework edges and attribute args are emitted in a stable order; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept; class/interface inheritance now emits typed structural edges)))))
 	"csharp":     31, // a comparison with a constant (`count is 5`) is no type reference, and an enum value no longer takes the attributes of its member (was: partial fragments store their own outgoing rows, because an older index dropped a duplicate parent row and cannot rebuild it from the merged node (was: `partial` types carry their namespace, enclosing types and arity, so only parts of one type merge; nested types carry the name of the type around them))
-	"rust":       15, // refresh Rust declaration, call and reference evidence
+	"rust":       16, // refresh Rust declaration, call and reference evidence
 	"vbnet":      3,  // a call through a receiver keeps its edge inside a member of the same name, as `_conn.Dispose()` inside `Dispose` (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
 	"dfm":        2,  // a control after a collection with items keeps its parent instead of becoming a form of its own (was: unversioned, the implicit baseline 1)
 	"css":        2,  // an @import path ends at its own quote or `)` (was: unversioned, the implicit baseline 1)
@@ -96,7 +96,7 @@ var extractorVersions = map[string]int{
 	// once on upgrade instead of keeping the old, unredacted signatures.
 	"yaml":       4, // Ansible: a task with async, poll or another task keyword beside its module keeps the module call (was: contract shapes: only a Compose service's environment block gives environment variables, not every later KEY=value)
 	"graphql":    2, // contract shapes: arguments of a field are not query fields
-	"toml":       4, // Cargo manifest and target evidence for Rust references
+	"toml":       5, // Cargo test target discovery and path mounts (was: Cargo manifest and target evidence for Rust references)
 	"json":       3, // JSON5 keys written without quotes or in single quotes are top-level keys too
 	"hcl":        2,
 	"properties": 2,
@@ -129,7 +129,7 @@ var extractorVersions = map[string]int{
 var extractorRestateVersions = map[string]int{
 	"csharp": 30, // re-read partial fragments so each part records the outgoing rows an older merge collapsed
 	"go":     18, // re-derive Go calls with package-clause evidence so foo and foo_test stay separate (was: drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again)
-	"rust":   15, // replace Rust links from the previous resolution rules
+	"rust":   16, // replace Rust links from the previous resolution rules
 }
 
 // extractorSaltExtLang maps a freshness extension key to the language

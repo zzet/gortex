@@ -6234,6 +6234,18 @@ func (idx *Indexer) indexFile(
 		// (priorUnresolved). Together this makes a save re-resolve only the
 		// references it actually changed instead of the whole file.
 		reuseIdx, priorUnresolved, priorVis = captureIncrementalState(idx.graph, graphPath)
+		if markerBatch != nil {
+			// The captured prior resolutions carry mount provenance for
+			// every mount edge reuse can represent; its presence is the
+			// trigger for re-deriving this file's mount rows in the
+			// derived tail, recorded here in the prior read itself.
+			for _, v := range reuseIdx {
+				if v != nil && v.semanticMeta["via"] == "rust_test_mount" {
+					markerBatch.rustMount = true
+					break
+				}
+			}
+		}
 		// The declaration surface the incoming leg compares against: which
 		// stub keys this save leaves with identical declarations.
 		priorDeclarations = resolver.DeclarationSurfaceOf(idx.graph.GetFileNodes(graphPath))
@@ -6316,6 +6328,7 @@ func (idx *Indexer) indexFile(
 	}
 
 	idx.applyRepoPrefix(result.Nodes, result.Edges)
+	carryRustTestMountFiles(graphPath, priorNodes, result.Nodes)
 	evictExisting(result.Nodes)
 
 	// Reuse prior resolutions for edges whose source-side shape is unchanged
@@ -11416,12 +11429,9 @@ func (idx *Indexer) extractOneModuleManifestSource(
 			manifestNode.Meta = map[string]any{"php_autoload_roots": encodeComposerAutoloadRoots(roots)}
 		}
 	}
-	// The TOML extractor stamps the same name on its own node for this file.
-	// This node replaces it, so carry the name the Rust resolver reads.
+	// Preserve the same Cargo targets as the TOML extractor on replacement.
 	if filepath.Base(relPath) == "Cargo.toml" {
-		if name := modules.CargoLibraryName(src); name != "" {
-			manifestNode.Meta = map[string]any{"cargo_library_name": name}
-		}
+		modules.ApplyCargoTargets(manifestNode, src)
 	}
 	allNodes := append([]*graph.Node{manifestNode}, nodes...)
 	idx.applyRepoPrefix(allNodes, edges)
