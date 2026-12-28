@@ -3,6 +3,7 @@ package indexer
 import (
 	"encoding/json"
 	"fmt"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -192,7 +193,10 @@ func (idx *Indexer) isIncrementalContractManifest(absPath string) bool {
 		return false
 	}
 	relPath = filepath.ToSlash(relPath)
-	return relPath == "go.mod" || relPath == "go.work"
+	base := path.Base(relPath)
+	// A nested go.mod is a module of its own. Saving, deleting or restoring it
+	// has to relink its importers, the same as the one at the root (#3467).
+	return base == "go.mod" || base == "go.work"
 }
 
 // coChangeLinks reads the links the git history gives a file, in both
@@ -252,13 +256,13 @@ func (idx *Indexer) refreshIncrementalContractManifests(files []string) (Derived
 				return plan, append(failed, absPath)
 			}
 		}
-		switch filepath.ToSlash(relPath) {
+		switch path.Base(filepath.ToSlash(relPath)) {
 		case "go.mod":
 			if idx.config.Coverage.IsEnabled("modules") {
 				dependencies := idx.storedGoModDependencies(graphPath)
 				coChange := idx.coChangeLinks(graphPath)
 				idx.graph.EvictFile(graphPath)
-				idx.extractOneModuleManifestSource("go.mod", src, modules.ParseGoMod, readGoModModulePath)
+				idx.extractOneModuleManifestSource(relPath, src, modules.ParseGoMod, readGoModModulePath)
 				idx.graph.AddBatch(nil, coChange)
 				plan.Files = append(plan.Files, idx.restoreGoModDependencies(graphPath, src, dependencies)...)
 			}

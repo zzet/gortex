@@ -684,11 +684,11 @@ func TestWatcherManifestAdmission(t *testing.T) {
 		events[path] = fswatcher.WatchEvent{Path: path, Types: []fswatcher.EventType{fswatcher.EventCreate}}
 		got, err := w.mutationAdmissionPath(t.Context(), path)
 		require.NoError(t, err)
-		assert.Equal(t, name == "go.mod" || name == "go.work", got != "", name)
+		assert.Equal(t, name == "go.mod" || name == "go.work" || name == "nested/go.mod", got != "", name)
 	}
 	require.NoError(t, w.reconcileInitialReplayEvents(events))
 	assert.True(t, idx.IsTracked("go.mod"))
 	assert.True(t, idx.IsTracked("go.work"))
-	assert.False(t, idx.IsTracked("nested/go.mod"))
+	assert.True(t, idx.IsTracked("nested/go.mod"))
 	assert.False(t, idx.IsTracked("unknown.blob"))
 }
