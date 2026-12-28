@@ -135,6 +135,30 @@ impl serde::Serialize for X {
 	require.Contains(t, modified.Detail, "unresolved Rust trait override Display.fmt")
 }
 
+func TestChangeSessionRustTraitMove(t *testing.T) {
+	const source = `trait Gate { fn ready(&self) -> bool; }
+struct Book;
+impl Book { fn ready(&self) -> u8 { 1 } }
+fn run(book: &Book) -> u8 { book.ready() }`
+	file, err := languages.NewRustExtractor().Extract("lib.rs", []byte(source))
+	require.NoError(t, err)
+	defer file.Tree.Release()
+	g := graph.New()
+	g.AddBatch(file.Nodes, file.Edges)
+	resolver.ResolveRustScopeCalls(g)
+
+	// The parameters still match. Only verification against the proposed
+	// trait can catch that the implementation returns the wrong type.
+	const id = "lib.rs::Book.ready"
+	const proposal = "impl Gate for Book { fn ready(&self) -> u8 { 1 } }"
+	match := analysis.CompareSignature(g, g.GetNode(id), proposal)
+	check := gateServer(t, g).changeCheckFor(t.Context(), g, id, proposal, match, changeWitness{}, true, nil, &changeWork{})
+	require.Equal(t, changeIncompatible, check.State, check.Detail)
+	require.Len(t, check.Sites, 1)
+	require.Equal(t, "interface_violation", check.Sites[0].Kind)
+	require.Equal(t, "lib.rs::Gate.ready", check.Sites[0].SymbolID)
+}
+
 func TestChangeSessionRustShape(t *testing.T) {
 	const id = "src/lib.rs::Event"
 	const old = "enum Event { Stop, Wait }"
