@@ -44,6 +44,9 @@ import (
 // otherwise. The mutex is coarse; finer locking is a later optimization.
 type realController struct {
 	mu sync.Mutex
+
+	// orphanPurge reads the optional immutable startup maintenance snapshot.
+	orphanPurge func() *daemon.OrphanPurgeStatus
 	// graph is assigned once when the controller is constructed and never
 	// reassigned, so reading it requires no synchronisation — and must not
 	// take mu. Taking mu for a handle that cannot change bought nothing and
@@ -1243,7 +1246,12 @@ func (c *realController) status(ctx context.Context, waitForAggregate bool) (dae
 	// mem and the runtime block were sampled before the mutex was taken —
 	// see the note at the top of status.
 
+	var orphanPurge *daemon.OrphanPurgeStatus
+	if c.orphanPurge != nil {
+		orphanPurge = c.orphanPurge()
+	}
 	resp := daemon.StatusResponse{
+		OrphanPurge:        orphanPurge,
 		TrackedRepos:       tracked,
 		MemoryBytes:        mem.Alloc,
 		SearchBackend:      table.searchBackend,

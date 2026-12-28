@@ -230,3 +230,41 @@ func TestDrainUnreferencedBaseRepoRowsPreservesCrossGenerationIncomingEdge(t *te
 	require.Empty(t, other.GetOutEdges(untrackBoundarySpare),
 		"final purge must remove cross-generation edges targeting the departed repository")
 }
+
+func TestStartupOrphanBaseDrainReportsBulkAndMissingIndexDeferral(t *testing.T) {
+	s, _, kept := seedLargeBaseDrainFixture(t, 901)
+	progress := func(string, int) { t.Error("a deferred drain reported committed progress") }
+	ctx := t.Context()
+
+	old := s.bulkWindowOpen.Swap(true)
+	t.Cleanup(func() { s.bulkWindowOpen.Store(old) })
+	require.ErrorIs(t, s.DrainStartupOrphanBaseRowsContext(ctx, "provider", progress), ErrStartupOrphanDeferred)
+	require.ErrorIs(t, s.PurgeStartupOrphanContext(ctx, "provider"), ErrStartupOrphanDeferred)
+	require.NoError(t, s.DrainUnreferencedBaseRepoRowsContext(ctx, "provider"), "confirmed drain fallback is unchanged")
+	s.bulkWindowOpen.Store(old)
+
+	_, err := s.writerDB.ExecContext(ctx, "DROP INDEX edges_by_to")
+	require.NoError(t, err)
+	require.ErrorIs(t, s.DrainStartupOrphanBaseRowsContext(ctx, "provider", progress), ErrStartupOrphanDeferred)
+	require.ErrorIs(t, s.PurgeStartupOrphanContext(ctx, "provider"), ErrStartupOrphanDeferred)
+	require.NoError(t, s.DrainUnreferencedBaseRepoRowsContext(ctx, "provider"), "confirmed missing-index fallback is unchanged")
+	require.NotNil(t, s.GetNode(kept))
+}
+
+func TestStartupOrphanFinalSweepDefersLargeResidue(t *testing.T) {
+	s := openPurgeStore(t)
+	const prefix = "gone"
+	nodes := make([]*graph.Node, purgeEdgeChunkRows+1)
+	for i := range nodes {
+		name := fmt.Sprintf("Old%05d", i)
+		nodes[i] = &graph.Node{
+			ID: "gone/main.go::" + name, Name: name, Kind: graph.KindFunction,
+			FilePath: "gone/main.go", RepoPrefix: prefix,
+		}
+	}
+	require.NoError(t, s.AddBatchChecked(nodes, nil))
+	err := s.PurgeStartupOrphanContext(t.Context(), prefix)
+	require.ErrorIs(t, err, ErrStartupOrphanDeferred)
+	require.ErrorContains(t, err, "final residue exceeds")
+	require.Len(t, s.GetRepoNodes(prefix), len(nodes), "deferred final transaction must leave the entire residue intact")
+}

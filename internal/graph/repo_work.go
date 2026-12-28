@@ -25,6 +25,8 @@ const (
 	// one record keyed by the empty repository prefix; Passes lists the
 	// repository prefixes whose changes they still have to cover.
 	RepoWorkGlobalPasses RepoWorkKind = "global_passes_pending"
+	// RepoWorkStartupOrphan is the durable fence for generic orphan cleanup.
+	RepoWorkStartupOrphan RepoWorkKind = "startup_orphan_cleanup"
 )
 
 // Phases of a RepoWorkRetrack record. They decide how a restart recovers.

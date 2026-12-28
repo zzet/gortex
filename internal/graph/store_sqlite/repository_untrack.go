@@ -53,6 +53,9 @@ func (s *Store) purgeRepoWithRestubsContext(ctx context.Context, prefix string, 
 		return false, err
 	}
 	defer s.writeMu.Unlock()
+	if s.StartupOrphanPending(prefix) {
+		return false, ErrStartupOrphanDeferred
+	}
 
 	current, err := s.PayloadInputRevisionContext(ctx)
 	if err != nil {

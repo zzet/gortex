@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,9 @@ import (
 // releases writeMu so waiting edit writes do not sit behind a multi-second
 // whole-repo delete.
 const basePurgeNodeChunkSize = 900
+
+// ErrStartupOrphanDeferred leaves generic orphan residue for later maintenance.
+var ErrStartupOrphanDeferred = errors.New("store_sqlite: startup orphan purge deferred")
 
 type baseDrainChunkHook struct {
 	fn func(prefix, phase string, count int)
@@ -70,10 +74,32 @@ func notifyBaseDrainChunk(prefix, phase string, count int) {
 // or failure mid-drain leaves every surviving consumer reference intact and
 // idempotent for the next retry without dropping parked Go calls.
 func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix string) error {
-	if prefix == "" || s.viewGen != baseViewGeneration || s.bulkWindowOpen.Load() {
+	if s.bulkWindowOpen.Load() {
+		return nil
+	}
+	return s.drainUnreferencedBaseRepoRows(ctx, prefix, nil, false)
+}
+
+// DrainStartupOrphanBaseRowsContext reports the existing bounded base drain's
+// committed chunks. The caller must fence the prefix through the final purge.
+func (s *Store) DrainStartupOrphanBaseRowsContext(ctx context.Context, prefix string, committed func(string, int)) error {
+	return s.drainUnreferencedBaseRepoRows(ctx, prefix, committed, true)
+}
+
+func (s *Store) drainUnreferencedBaseRepoRows(ctx context.Context, prefix string, committed func(string, int), startup bool) error {
+	report := func(phase string, count int) {
+		if committed != nil {
+			committed(phase, count)
+		}
+		notifyBaseDrainChunk(prefix, phase, count)
+	}
+	if prefix == "" || s.viewGen != baseViewGeneration {
 		return nil
 	}
 	shouldDrain, err := s.shouldDrainBaseRepoRows(ctx, prefix)
+	if !startup && errors.Is(err, ErrStartupOrphanDeferred) {
+		return nil
+	}
 	if err != nil || !shouldDrain {
 		return err
 	}
@@ -91,11 +117,14 @@ func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix
 			return err
 		}
 		nextAfter, deleted, stop, err := s.drainBaseRepoOutgoingEdgesStep(ctx, prefix, afterID)
+		if !startup && errors.Is(err, ErrStartupOrphanDeferred) {
+			break
+		}
 		if err != nil {
 			return err
 		}
 		if deleted > 0 {
-			notifyBaseDrainChunk(prefix, "outgoing_edges", deleted)
+			report("outgoing_edges", deleted)
 		}
 		if stop {
 			break
@@ -116,11 +145,14 @@ func (s *Store) DrainUnreferencedBaseRepoRowsContext(ctx context.Context, prefix
 			return err
 		}
 		nextAfter, deleted, stop, err := s.drainBaseRepoUnreferencedNodesStep(ctx, prefix, afterID, keptFileSentinels)
+		if !startup && errors.Is(err, ErrStartupOrphanDeferred) {
+			break
+		}
 		if err != nil {
 			return err
 		}
 		if deleted > 0 {
-			notifyBaseDrainChunk(prefix, "unreferenced_nodes", deleted)
+			report("unreferenced_nodes", deleted)
 		}
 		if stop {
 			break
@@ -136,7 +168,7 @@ func (s *Store) shouldDrainBaseRepoRows(ctx context.Context, prefix string) (boo
 	}
 	defer s.writeMu.Unlock()
 	if s.bulkWindowOpen.Load() {
-		return false, nil
+		return false, fmt.Errorf("%w: bulk window active", ErrStartupOrphanDeferred)
 	}
 	conn, release, err := s.activeWriteConnLocked(ctx)
 	if err != nil {
@@ -153,7 +185,7 @@ func (s *Store) shouldDrainBaseRepoRows(ctx context.Context, prefix string) (boo
 		return false, err
 	}
 	if idxCount != 2 {
-		return false, nil
+		return false, fmt.Errorf("%w: edge indexes unavailable", ErrStartupOrphanDeferred)
 	}
 	rows, err := conn.QueryContext(ctx,
 		`SELECT id FROM nodes WHERE repo_prefix = ? AND view_gen = 0 ORDER BY id LIMIT ?`,
@@ -179,7 +211,7 @@ func (s *Store) drainBaseRepoOutgoingEdgesStep(ctx context.Context, prefix, afte
 	}
 	defer s.writeMu.Unlock()
 	if s.bulkWindowOpen.Load() {
-		return afterID, 0, true, nil
+		return afterID, 0, false, fmt.Errorf("%w: bulk window active", ErrStartupOrphanDeferred)
 	}
 	owner, err := s.beginOwnedWrite(ctx)
 	if err != nil {
@@ -195,7 +227,7 @@ func (s *Store) drainBaseRepoOutgoingEdgesStep(ctx context.Context, prefix, afte
 		return afterID, 0, false, err
 	}
 	if !hasIndexes {
-		return afterID, 0, true, nil
+		return afterID, 0, false, fmt.Errorf("%w: edge indexes unavailable", ErrStartupOrphanDeferred)
 	}
 	ids, err := baseRepoNodeIDsAfterTx(ctx, owner.tx, prefix, afterID, basePurgeNodeChunkSize)
 	if err != nil {
@@ -250,7 +282,7 @@ func (s *Store) drainBaseRepoUnreferencedNodesStep(
 	}
 	defer s.writeMu.Unlock()
 	if s.bulkWindowOpen.Load() {
-		return afterID, 0, true, nil
+		return afterID, 0, false, fmt.Errorf("%w: bulk window active", ErrStartupOrphanDeferred)
 	}
 	owner, err := s.beginOwnedWrite(ctx)
 	if err != nil {
@@ -266,7 +298,7 @@ func (s *Store) drainBaseRepoUnreferencedNodesStep(
 		return afterID, 0, false, err
 	}
 	if !hasIndexes {
-		return afterID, 0, true, nil
+		return afterID, 0, false, fmt.Errorf("%w: edge indexes unavailable", ErrStartupOrphanDeferred)
 	}
 	nodes, err := baseRepoNodeMetaAfterTx(ctx, owner.tx, prefix, afterID, basePurgeNodeChunkSize)
 	if err != nil {

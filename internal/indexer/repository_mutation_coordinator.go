@@ -1008,7 +1008,7 @@ func (mi *MultiIndexer) detachRepositoryMutationCoordinator(
 	}
 	expected.mu.Lock()
 	defer expected.mu.Unlock()
-	if expected.bareOwner != nil {
+	if expected.bareOwner != nil || expected.cleanupReservation != nil {
 		return false
 	}
 	delete(mi.repositoryMutations, repoPrefix)
@@ -1333,8 +1333,12 @@ const (
 	// IncrementalReindexPaths has no entry of its own on purpose: it COALESCES
 	// through coordinateRepositoryReindex, so the execution that writes is the
 	// lane worker, which names OutputEntryRepositoryReconcileLane below.
-	OutputEntryDeferredPasses          OutputMutationEntry = "indexer.MultiIndexer.withDeferredRepositoryMutation"
-	OutputEntryRepositoryTopology      OutputMutationEntry = "indexer.MultiIndexer.coordinateRepositoryTopologyMutation"
+	OutputEntryDeferredPasses     OutputMutationEntry = "indexer.MultiIndexer.withDeferredRepositoryMutation"
+	OutputEntryRepositoryTopology OutputMutationEntry = "indexer.MultiIndexer.coordinateRepositoryTopologyMutation"
+	// Startup orphan purge removes payload without a live source root. Its
+	// receipt governs the legacy output prefix; store claim checks separately
+	// govern bounded removal of residual rows in any view.
+	OutputEntryStartupOrphanPurge      OutputMutationEntry = "indexer.MultiIndexer.PurgeUnownedStartupPrefix"
 	OutputEntryIndexRepo               OutputMutationEntry = "indexer.MultiIndexer.IndexRepo"
 	OutputEntryIncrementalDiscoverRepo OutputMutationEntry = "indexer.MultiIndexer.incrementalDiscoverRepo"
 	OutputEntryGitWatcherFinalize      OutputMutationEntry = "indexer.GitWatcher.finalizeReconcile"
@@ -1390,6 +1394,7 @@ var outputMutationEntryKinds = map[OutputMutationEntry]OutputGenerationKind{
 	OutputEntryReresolveFileScoped:     OutputGenerationLegacy,
 	OutputEntryDeferredPasses:          OutputGenerationLegacy,
 	OutputEntryRepositoryTopology:      OutputGenerationLegacy,
+	OutputEntryStartupOrphanPurge:      OutputGenerationLegacy,
 	OutputEntryIndexRepo:               OutputGenerationLegacy,
 	OutputEntryIncrementalDiscoverRepo: OutputGenerationLegacy,
 	OutputEntryGitWatcherFinalize:      OutputGenerationLegacy,
