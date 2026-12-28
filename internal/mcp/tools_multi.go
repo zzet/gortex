@@ -34,7 +34,7 @@ func (s *Server) registerMultiRepoTools() {
 			mcp.WithDescription("Add a repository to the tracked workspace at runtime. Indexes immediately and persists to config."),
 			mcp.WithString("path", mcp.Required(), mcp.Description("Absolute path to repository. From an agent session it must be a git repository root outside home's hidden directories and system trees.")),
 			mcp.WithString("name", mcp.Description("Optional repo prefix override")),
-			mcp.WithBoolean("as_worktree", mcp.Description("Track a linked git worktree as an independent instance (derived `<base>@<workspace>` prefix) even when its repo is already tracked elsewhere. Auto-detected when the worktree's .gortex.yaml declares a different workspace; set this to force it.")),
+			mcp.WithBoolean("as_worktree", mcp.Description("Track a linked git worktree as an independent instance (derived `<base>@<workspace>` prefix, from the workspace its .gortex.yaml declares or else its branch). Required when its repo is already tracked or configured: such a worktree is served automatically over that checkout, so the track is refused without this.")),
 			mcp.WithBoolean("force", mcp.Description("Track even when the path is the home directory, a non-repository ancestor of it, or a filesystem root (refused by default to avoid an unbounded crawl); records allow_broad_root on the entry. Operator channel only — refused for agent sessions, since the tracked-root set is the file-access boundary.")),
 		),
 		s.handleTrackRepository,
@@ -158,7 +158,9 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 	// A linked worktree of a family that is already tracked or configured is
 	// served automatically over that family. Refuse to build it a separate
 	// graph unless as_worktree asks for one, the same rule `gortex track`
-	// applies, for agent sessions and the operator channel alike (#935).
+	// applies, for agent sessions and the operator channel alike (#935). A
+	// worktree that is itself tracked or configured is not refused, so a
+	// re-track still reads its current state.
 	if !entry.AsWorktree {
 		if refusal := s.linkedWorktreeTrackRefusal(ctx, absPath); refusal != "" {
 			return mcp.NewToolResultError(refusal), nil
@@ -258,8 +260,9 @@ func (s *Server) handleTrackRepository(ctx context.Context, req mcp.CallToolRequ
 
 // linkedWorktreeTrackRefusal returns why absPath must not be tracked as a
 // separate graph, or "" when it may be: absPath is a linked worktree whose
-// family is represented by a tracked or configured root. The refusal names
-// as_worktree and, when the view can be explained, its current state.
+// family is represented by a tracked or configured root, and absPath is not
+// itself one of those roots. The refusal names as_worktree and, when the view
+// can be explained, its current state.
 func (s *Server) linkedWorktreeTrackRefusal(ctx context.Context, absPath string) string {
 	target := pathkey.CanonicalExistingRoot(absPath)
 	if !indexer.ResolveWorktree(target).IsWorktree {

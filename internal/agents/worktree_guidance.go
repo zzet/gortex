@@ -56,19 +56,19 @@ func PendingAutomaticCheckout(cwd string, trackedRoots []string) bool {
 }
 
 // LinkedWorktreeFamily returns the root among roots that represents target's
-// Git family, or "" when none does. target itself never counts as its own
-// representative. A linked worktree whose family is represented is served
-// automatically over that root, so `gortex track` and the MCP
-// track_repository tool both refuse to build it a separate graph unless one is
-// asked for explicitly. Callers check that target is a linked worktree first.
+// Git family, or "" when none does. A linked worktree whose family is
+// represented is served automatically over that root, so `gortex track` and
+// the MCP track_repository tool both refuse to build it a separate graph
+// unless one is asked for explicitly. When target is itself among roots it is
+// already tracked or configured, a track of it creates no new graph, and the
+// result is "". Callers check that target is a linked worktree first.
 func LinkedWorktreeFamily(target string, roots []string) string {
-	var others []string
 	for _, root := range roots {
-		if !pathkey.SamePathIdentity(pathkey.CanonicalExistingRoot(root), target) {
-			others = append(others, root)
+		if pathkey.SamePathIdentity(pathkey.CanonicalExistingRoot(root), target) {
+			return ""
 		}
 	}
-	_, family := AutomaticCheckoutFamily(target, others)
+	_, family := AutomaticCheckoutFamily(target, roots)
 	return family
 }
 

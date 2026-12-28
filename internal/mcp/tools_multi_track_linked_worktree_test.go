@@ -124,3 +124,58 @@ func TestTrackRepositoryLinkedWorktreeGuardScope(t *testing.T) {
 		require.False(t, res.IsError, "an unrelated repository was refused: %s", extractTextFromContent(t, res.Content))
 	})
 }
+
+// A worktree that was tracked with as_worktree is itself tracked, so a later
+// track of it without the flag creates no new graph and is not refused: it
+// answers as a re-track did before the guard.
+func TestTrackRepositoryRetracksATrackedLinkedWorktree(t *testing.T) {
+	srv, _, wt, before := linkedWorktreeFixture(t)
+	prefix, status := trackRepoPrefix(t, srv, map[string]any{"path": wt, "as_worktree": true})
+	require.Equal(t, "tracked", status)
+	require.Len(t, srv.multiIndexer.AllMetadata(), before+1)
+
+	require.NotEmpty(t, prefix)
+
+	res := callTrackRepository(t, srv, context.Background(), map[string]any{"path": wt})
+	require.False(t, res.IsError, "a re-track of a tracked worktree was refused: %s", extractTextFromContent(t, res.Content))
+	require.Equal(t, "repository already tracked", extractTextFromContent(t, res.Content))
+	require.Len(t, srv.multiIndexer.AllMetadata(), before+1, "a re-track registered another corpus")
+}
+
+// When the checkout's view can be explained, the refusal ends with the same
+// explain-view line `gortex track` prints.
+func TestTrackRepositoryRefusalShowsTheView(t *testing.T) {
+	f := newCheckoutAdminFixture(t)
+	res := callTrackRepository(t, f.srv, context.Background(), map[string]any{"path": f.worktree})
+	require.True(t, res.IsError, "a linked worktree of a tracked family was tracked without as_worktree")
+	text := extractTextFromContent(t, res.Content)
+	require.Contains(t, text, "is a linked worktree of")
+	require.Contains(t, text, "\nexplain-view: checkout_state=")
+	require.Contains(t, text, "effective_mode=automatic")
+}
+
+// A family represented only by a configured root that has not been loaded yet
+// still counts: a linked worktree of it is refused like one of a loaded root.
+func TestTrackRepositoryRefusesLinkedWorktreeOfConfiguredUnloadedFamily(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available in PATH")
+	}
+	canon := filepath.Join(t.TempDir(), "pending")
+	gitInitWorktreeRepo(t, canon)
+	wt := filepath.Join(t.TempDir(), "pending-feature")
+	gitInit(t, canon, "worktree", "add", "-q", "-b", "feature", wt)
+	srv, mi := newWorktreeMCPServer(t)
+
+	// Declare the canonical checkout in the config without loading it.
+	gc := srv.configManager.Global()
+	gc.Repos = append(gc.Repos, config.RepoEntry{Path: canon})
+	require.NoError(t, gc.Save())
+	require.NoError(t, srv.configManager.Reload())
+	require.Contains(t, mi.ConfiguredRepoRoots(), canon)
+	require.Empty(t, mi.AllMetadata(), "the configured root was loaded")
+
+	res := callTrackRepository(t, srv, context.Background(), map[string]any{"path": wt})
+	require.True(t, res.IsError, "a linked worktree of a configured family was tracked without as_worktree")
+	require.Contains(t, extractTextFromContent(t, res.Content), "is a linked worktree of")
+	require.Empty(t, mi.AllMetadata(), "the refused track still registered a corpus")
+}
