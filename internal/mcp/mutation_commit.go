@@ -1080,6 +1080,9 @@ func (s *Server) commitFileMutation(
 			writer = s.observedBatchFileWriter(operation.observation, writeFileAt(target, writer))
 			return nil, s.writeAcknowledgedBatchFile(ctx, writer, absPath, data, perm)
 		case batchForwardRemove:
+			if err := s.guardMutationWithinRepo(ctx, absPath, true); err != nil {
+				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)
+			}
 			target, err := agentWriteTarget(ctx, absPath)
 			if err != nil {
 				return nil, fmt.Errorf("%w: %w", errMutationNotApplied, err)

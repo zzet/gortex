@@ -16,8 +16,9 @@ import (
 	"github.com/zzet/gortex/internal/pathkey"
 )
 
-// gitConfigReadLimit bounds how much of one git config file is parsed.
-const gitConfigReadLimit = 256 << 10
+// gitConfigReadLimit bounds how much of one git config file is parsed. A clone
+// with thousands of branches has a config of several hundred kilobytes.
+const gitConfigReadLimit = 16 << 20
 
 // gitConfigMaxFiles bounds how many config files one include chain may visit.
 const gitConfigMaxFiles = 32

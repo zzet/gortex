@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -144,11 +145,12 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	crossRepo := architectureCrossRepo(reader)
+	repos, _ := s.sessionWorkspaceRepoSet(ctx)
+	crossRepo := architectureCrossRepo(reader, repos)
 
 	// 7. Contracts — count by type and role, plus a per-workspace
 	// rollup. The full contract list lives behind `contracts list`.
-	contractsSection := architectureContracts(s.contractRegistry)
+	contractsSection := architectureContracts(s.contractRegistry, repos)
 
 	out := map[string]any{
 		"summary":      summary,
@@ -178,14 +180,22 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		out["hierarchy"] = architectureHierarchy(s.graph, communities, resolution)
+		out["hierarchy"] = architectureHierarchy(nodeSubset{s.graph, s.scopeNodes(ctx, s.graph.AllNodes())}, communities, resolution)
 	}
 
 	return s.respondJSONOrTOON(ctx, req, out)
 }
 
+// nodeSubset is a reader whose AllNodes returns only nodes.
+type nodeSubset struct {
+	graph.Reader
+	nodes []*graph.Node
+}
+
+func (r nodeSubset) AllNodes() []*graph.Node { return r.nodes }
+
 // architectureHierarchy shapes the graph at the caller's requested resolution.
-func architectureHierarchy(g graph.Store, cr *analysis.CommunityResult, level analysis.ResolutionLevel) map[string]any {
+func architectureHierarchy(g graph.Reader, cr *analysis.CommunityResult, level analysis.ResolutionLevel) map[string]any {
 	view := analysis.BuildHierarchy(g, level, cr)
 
 	nodes := make([]map[string]any, 0, len(view.Nodes))
@@ -493,7 +503,7 @@ func architectureProcesses(pr *analysis.ProcessResult, inScope map[string]bool, 
 // per-edge GetNode pair — typically ~286k edge rows + thousands
 // of GetNode round-trips on a disk backend for <100 rows of output). Falls
 // back to the AllEdges-driven loop on backends that don't.
-func architectureCrossRepo(g graph.Reader) []crossRepoRow {
+func architectureCrossRepo(g graph.Reader, repos map[string]bool) []crossRepoRow {
 	type key struct {
 		kind, fromRepo, toRepo string
 	}
@@ -520,6 +530,9 @@ func architectureCrossRepo(g graph.Reader) []crossRepoRow {
 	}
 	rows := make([]crossRepoRow, 0, len(counts))
 	for k, c := range counts {
+		if repos != nil && (!repos[k.fromRepo] || !repos[k.toRepo]) {
+			continue
+		}
 		rows = append(rows, crossRepoRow{
 			Kind: k.kind, FromRepo: k.fromRepo, ToRepo: k.toRepo, Count: c,
 		})
@@ -539,7 +552,7 @@ func architectureCrossRepo(g graph.Reader) []crossRepoRow {
 	return rows
 }
 
-func architectureContracts(registry *contracts.Registry) map[string]any {
+func architectureContracts(registry *contracts.Registry, repos map[string]bool) map[string]any {
 	out := map[string]any{
 		"total":        0,
 		"by_type":      map[string]int{},
@@ -550,6 +563,9 @@ func architectureContracts(registry *contracts.Registry) map[string]any {
 		return out
 	}
 	all := registry.All()
+	if repos != nil {
+		all = slices.DeleteFunc(all, func(c contracts.Contract) bool { return !repos[c.RepoPrefix] })
+	}
 	byType := map[string]int{}
 	byRole := map[string]int{}
 	byWS := map[string]int{}

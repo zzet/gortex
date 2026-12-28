@@ -225,6 +225,26 @@ func TestSourceToolsWithholdValuesMarkedOutsideTheLines(t *testing.T) {
 	require.NotContains(t, read(context.Background(), srv.handleGetEditingContext, map[string]any{"path": "wide.go", "compress_bodies": true, "keep": "key"}), "inertFixture")
 }
 
+// JSON with comments is redacted like JSON: a line that holds only a value is
+// withheld when the line above it names a secret.
+func TestNodeSourceWithholdsValuesBelowTheirKeyInEveryJSONFile(t *testing.T) {
+	names := []string{"plain.json", "comments.jsonc", "five.json5"}
+	repo := t.TempDir()
+	for _, name := range names {
+		body := "{\n  \"client_secret\":\n    \"inertFixture-01\",\n  \"port\": 8080\n}\n"
+		require.NoError(t, os.WriteFile(filepath.Join(repo, name), []byte(body), 0o600))
+	}
+	srv := newSymlinkTestServer(t, repo)
+	for _, name := range names {
+		n := srv.graph.GetNode(name + "::port")
+		require.NotNil(t, n, name)
+		got, withheld := srv.maybeRedactNodeSource(n, false, "    \"inertFixture-01\",\n  \"port\": 8080")
+		require.True(t, withheld, name)
+		require.NotContains(t, got, "inertFixture", name)
+		require.Contains(t, got, "8080", name)
+	}
+}
+
 // get_cfg shows the text of each statement.
 func TestGetCFGWithholdsSecrets(t *testing.T) {
 	repo := t.TempDir()
