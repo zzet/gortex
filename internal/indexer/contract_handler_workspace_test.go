@@ -24,20 +24,20 @@ func TestContractHandlerCandidatesStayWithinTheContractWorkspace(t *testing.T) {
 	}
 	class := `App\Http\Controllers\UserController`
 	byName := map[string][]*graph.Node{"UserController": {controller("a", "wa"), controller("z", "wb")}, "index": {action("a", "wa"), action("z", "wb")}}
-	got := idx.resolveInnermostHandlerFromCandidates("[UserController::class, 'index']", "", "a", "a/routes", class, byName)
+	got := idx.resolveInnermostHandlerFromCandidates("[UserController::class, 'index']", "", "a", "a/routes", class, "", byName)
 	require.NotNil(t, got, "another workspace's namesake does not make the controller ambiguous")
 	require.Equal(t, action("a", "wa").ID, got.ID)
 	byName["UserController"] = append(byName["UserController"], controller("c", "wa"))
-	require.Nil(t, idx.resolveInnermostHandlerFromCandidates("[UserController::class, 'index']", "", "a", "a/routes", class, byName), "a namesake in the same workspace still does")
+	require.Nil(t, idx.resolveInnermostHandlerFromCandidates("[UserController::class, 'index']", "", "a", "a/routes", class, "", byName), "a namesake in the same workspace still does")
 
 	wrap := &graph.Node{ID: "a/auth.go::WithAuth", Name: "WithAuth", Kind: graph.KindFunction, FilePath: "a/auth.go", RepoPrefix: "a"}
 	list := &graph.Node{ID: "z/list.go::H.List", Name: "List", Kind: graph.KindMethod, FilePath: "z/list.go", RepoPrefix: "z"}
 	trail := map[string][]*graph.Node{"WithAuth": {wrap}, "List": {list}}
-	got = idx.resolveInnermostHandlerFromCandidates("WithAuth(h.List)", "", "a", "a", "", trail)
+	got = idx.resolveInnermostHandlerFromCandidates("WithAuth(h.List)", "", "a", "a", "", "", trail)
 	require.NotNil(t, got)
 	require.Equal(t, wrap.ID, got.ID, "the trail resolves as the workspace alone resolves it")
 	idx.contractRepoWorkspaces = map[string]string{"z": "wa"}
-	got = idx.resolveInnermostHandlerFromCandidates("WithAuth(h.List)", "", "a", "a", "", trail)
+	got = idx.resolveInnermostHandlerFromCandidates("WithAuth(h.List)", "", "a", "a", "", "", trail)
 	require.Equal(t, list.ID, got.ID, "a declaration row names its workspace through its repo")
 }
 

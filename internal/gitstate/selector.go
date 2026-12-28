@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/zzet/gortex/internal/gitcmd"
@@ -22,6 +23,10 @@ var ErrRefNotAvailableLocally = errors.New("gitstate: ref or object is not avail
 // commit and cannot be peeled to one: a tree, a blob, or a tag whose target is
 // neither.
 var ErrRefNotCommit = errors.New("gitstate: selector does not resolve to a commit")
+
+// ErrCommitAmbiguous reports that an abbreviated commit id is shared by more
+// than one commit in the local object store.
+var ErrCommitAmbiguous = errors.New("gitstate: abbreviated commit id is ambiguous")
 
 // ViewSelectorKind names the two ways a view selector points at committed
 // state. The values match the wire vocabulary the API layer validates against.
@@ -131,6 +136,82 @@ func resolveCommitSelector(ctx context.Context, dir, oid string) (ResolvedSelect
 		return ResolvedSelector{}, fmt.Errorf("gitstate: commit %s: %w", oid, err)
 	}
 	return ResolvedSelector{CommitOID: oid, TreeOID: tree}, nil
+}
+
+// ExpandCommitOID returns the full id of the one local commit whose id starts
+// with prefix. A value as long as a full id is returned as is, without running
+// git. 41 to 63 digits are a prefix too: a SHA-256 repository can hold a match,
+// and in a SHA-1 repository nothing does.
+//
+// Only object ids are consulted. `rev-parse <prefix>` would prefer a branch or
+// tag of that name, so the match goes through --disambiguate, which lists
+// objects. Two commits sharing the prefix are refused, never chosen between.
+func ExpandCommitOID(ctx context.Context, repoDir, prefix string) (string, error) {
+	if isOID(prefix) && (len(prefix) == 40 || len(prefix) == 64) {
+		return prefix, nil
+	}
+	if len(prefix) < 4 || len(prefix) > 64 || strings.Trim(prefix, "0123456789abcdef") != "" {
+		return "", fmt.Errorf("gitstate: %q is not an abbreviated object id", prefix)
+	}
+	dir, err := absDir(repoDir)
+	if err != nil {
+		return "", fmt.Errorf("gitstate: resolve %q: %w", repoDir, err)
+	}
+	out, err := runLocalGit(ctx, dir, "rev-parse", "--disambiguate="+prefix)
+	if err != nil {
+		return "", fmt.Errorf("gitstate: expand commit %s in %s: %w", prefix, dir, err)
+	}
+	objects := strings.Fields(string(out))
+	if len(objects) == 0 {
+		return "", fmt.Errorf("gitstate: commit %s in %s: %w", prefix, dir, ErrRefNotAvailableLocally)
+	}
+	var commits []string
+	for _, oid := range objects {
+		kind, err := objectType(ctx, dir, oid)
+		if err != nil {
+			return "", fmt.Errorf("gitstate: inspect object %s in %s: %w", oid, dir, err)
+		}
+		if kind == "commit" {
+			commits = append(commits, oid)
+		}
+	}
+	switch len(commits) {
+	case 0:
+		return "", fmt.Errorf("gitstate: object %s: %w", prefix, ErrRefNotCommit)
+	case 1:
+		return commits[0], nil
+	default:
+		return "", fmt.Errorf("%w: %s matches %s", ErrCommitAmbiguous, prefix, strings.Join(commits, ", "))
+	}
+}
+
+// PathInHEAD reports whether the commit HEAD names holds path. The path itself
+// need not exist: git runs in its nearest existing directory. A directory
+// outside any repository, or one with no commit yet, holds nothing.
+func PathInHEAD(ctx context.Context, path string) (bool, error) {
+	dir := filepath.Dir(path)
+	for {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false, fmt.Errorf("gitstate: no existing directory above %s", path)
+		}
+		dir = parent
+	}
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return false, fmt.Errorf("gitstate: locate %s: %w", path, err)
+	}
+	out, err := runLocalGit(ctx, dir, "--literal-pathspecs", "ls-tree", "--name-only", "-z", "HEAD", "--", filepath.ToSlash(rel))
+	if err != nil {
+		if localGitExitCode(err) == 128 {
+			return false, nil
+		}
+		return false, fmt.Errorf("gitstate: look up %s in HEAD: %w", path, err)
+	}
+	return len(out) > 0, nil
 }
 
 // peelToCommit resolves oid to the commit it names, following an annotated tag

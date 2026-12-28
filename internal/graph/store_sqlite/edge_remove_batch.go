@@ -14,7 +14,7 @@ import (
 // JOIN pins that order: when the planner statistics were taken while the
 // store was tiny, a plain JOIN scans the generation per identity instead.
 //
-// The generation is the sixth and last column of that key, so binding it after
+// The generation is the first column of that key; binding it after
 // the five identity columns completes the seek instead of demoting it to a
 // filter. Callers bind it once, after the VALUES arguments.
 func edgeExactDeleteByIdentitySQL(values string) string {
@@ -24,10 +24,10 @@ WHERE id IN (
     SELECT e.id
     FROM wanted AS w
     CROSS JOIN edges AS e
-      ON e.from_id = w.from_id
-     AND e.to_id = w.to_id
+      ON e.from_key = (SELECT key FROM symbol_ids WHERE text = w.from_id)
+     AND e.to_key = (SELECT key FROM symbol_ids WHERE text = w.to_id)
      AND e.kind = w.kind
-     AND e.file_path = w.file_path
+     AND e.file_key = (SELECT key FROM edge_paths WHERE text = w.file_path)
      AND e.line = w.line
      AND e.view_gen = ?
 )`
@@ -48,17 +48,9 @@ func (s *Store) RemoveEdgesExact(edges []*graph.Edge) int {
 	}
 	keys := make([]key, 0, len(edges))
 	seen := make(map[key]struct{}, len(edges))
-	receipt := newSQLiteMutationReceiptAccumulator()
 	for _, edge := range edges {
 		if edge == nil {
 			continue
-		}
-		// Resolution binds nothing to or through a row whose source is no
-		// node, so the file that records it describes its removal in full.
-		if edge.FilePath == "" || !graph.DetachedEdgeSource(edge.From) {
-			receipt = nil
-		} else if receipt != nil {
-			receipt.changedFiles[edge.FilePath] = struct{}{}
 		}
 		k := key{edge.From, edge.To, string(edge.Kind), edge.FilePath, edge.Line}
 		if _, duplicate := seen[k]; duplicate {
@@ -121,10 +113,16 @@ func (s *Store) RemoveEdgesExact(edges []*graph.Edge) int {
 	committed = true
 	changed := removed > 0
 	s.finishAnalysisMutationLocked(changed)
-	if changed && receipt != nil {
-		s.mergeMutationReceiptLocked(receipt)
-	} else if changed {
-		s.markMutationReceiptsIncompleteLocked()
+	if changed {
+		if files, only := graph.SelfContainedRemovalFiles(edges); only {
+			delta := newSQLiteMutationReceiptAccumulator()
+			for _, file := range files {
+				delta.changedFiles[file] = struct{}{}
+			}
+			s.mergeMutationReceiptLocked(delta)
+		} else {
+			s.markMutationReceiptsIncompleteLocked()
+		}
 	}
 	return removed
 }

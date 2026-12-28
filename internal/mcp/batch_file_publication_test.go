@@ -15,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/platform"
 )
 
 func TestBatchFilePublicationBindsOnlyOriginalCommittedObservation(t *testing.T) {
@@ -122,7 +123,7 @@ func TestBatchFileObservationRealHandlerCommitAndFailedWriter(t *testing.T) {
 			require.Equal(t, hex.EncodeToString(sum[:]), status["after_sha256"])
 			require.Equal(t, "after\n", readAtomicBatchFixture(t, file))
 			require.Equal(t, true, status["writer_return_observed"])
-			manifest, err := os.ReadFile(batchManifestPath(transactionID))
+			manifest, err := platform.ReadFile(batchManifestPath(transactionID))
 			require.NoError(t, err)
 			require.NotContains(t, string(manifest), refs[0].Receipt, "timing is not durable transaction authority")
 		})

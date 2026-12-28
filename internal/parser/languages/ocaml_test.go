@@ -99,6 +99,33 @@ type user = {
 	require.GreaterOrEqual(t, len(types), 2)
 }
 
+func TestOCamlExtractor_ParameterizedTypeNames(t *testing.T) {
+	src := []byte(`
+type 'a tree = Leaf | Node of 'a * 'a tree
+type 'a queue = 'a list
+type ('k, 'v) table = ('k * 'v) list
+type +'a box = 'a
+type _ expr = Int : int -> int expr
+
+module Store = struct
+  type 'a t = 'a list
+end
+`)
+	result, err := NewOCamlExtractor().Extract("types.ml", src)
+	require.NoError(t, err)
+
+	var ids []string
+	for _, n := range nodesOfKind(result.Nodes, graph.KindType) {
+		if n.Name != "Store" {
+			ids = append(ids, n.ID)
+		}
+	}
+	assert.ElementsMatch(t, []string{
+		"types.ml::tree", "types.ml::queue", "types.ml::table",
+		"types.ml::box", "types.ml::expr", "types.ml::Store.t",
+	}, ids)
+}
+
 func TestOCamlExtractor_Module(t *testing.T) {
 	src := []byte(`
 module Config = struct
@@ -146,4 +173,122 @@ let max_count = 100
 
 	vars := nodesOfKind(result.Nodes, graph.KindVariable)
 	require.GreaterOrEqual(t, len(vars), 2)
+}
+
+// TestOCamlExtractor_FunctionCalls reproduces zzet/gortex#2764: extractCalls
+// only accepted nodes of type "application", but the bundled grammar names the
+// function-application node "application_expression", so the check never
+// matched and OCaml functions never received any calls edges.
+func TestOCamlExtractor_FunctionCalls(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want string // expected callee of the calls edge emitted from b.ml::run
+	}{
+		{
+			name: "qualified call",
+			src:  "let run x = A.load x 2\n",
+			want: "unresolved::*.load",
+		},
+		{
+			name: "unqualified call after open",
+			src:  "open A\n\nlet run x =\n  load x 2\n",
+			want: "unresolved::load",
+		},
+		{
+			name: "call inside nested let",
+			src:  "open A\n\nlet run x =\n  let y = load x 2 in\n  y\n",
+			want: "unresolved::load",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewOCamlExtractor()
+			result, err := e.Extract("b.ml", []byte(tc.src))
+			require.NoError(t, err)
+
+			var targets []string
+			for _, ed := range edgesOfKind(result.Edges, graph.EdgeCalls) {
+				if ed.From == "b.ml::run" {
+					targets = append(targets, ed.To)
+				}
+			}
+			require.NotEmpty(t, targets, "OCaml function application should produce a calls edge from run")
+			assert.Contains(t, targets, tc.want, "expected a calls edge from run to load")
+		})
+	}
+}
+
+// TestOCamlExtractor_FunctionCalls_ApplicationShape pins what the
+// application_expression nodes yield once #2764 is fixed, so the fix neither
+// drops nor duplicates call sites: one application is one edge to its callee,
+// an application nested in an argument contributes its own edge, and `open M`
+// keeps its imports edge beside the calls.
+func TestOCamlExtractor_FunctionCalls_ApplicationShape(t *testing.T) {
+	cases := []struct {
+		name        string
+		src         string
+		wantCalls   []string // every calls edge from b.ml::run: no more, no fewer
+		wantImports []string // every imports edge in the file
+	}{
+		{
+			name:      "multi-argument application is one call",
+			src:       "let run x = f x 1 2\n",
+			wantCalls: []string{"unresolved::f"},
+		},
+		{
+			name:      "nested application is not itself a callee",
+			src:       "let run x = (f x) 2\n",
+			wantCalls: []string{"unresolved::f"},
+		},
+		{
+			name:      "application nested in an argument is its own call",
+			src:       "let run x = f (g x)\n",
+			wantCalls: []string{"unresolved::f", "unresolved::g"},
+		},
+		{
+			name:        "open keeps its imports edge beside the call",
+			src:         "open A\n\nlet run x =\n  load x 2\n",
+			wantCalls:   []string{"unresolved::load"},
+			wantImports: []string{"unresolved::import::A"},
+		},
+		{
+			name:      "qualified call names its last path segment",
+			src:       "let run x = A.load x\n",
+			wantCalls: []string{"unresolved::*.load"},
+		},
+		{
+			name:      "nested module path names its last segment",
+			src:       "let run x = A.B.load x\n",
+			wantCalls: []string{"unresolved::*.load"},
+		},
+		{
+			name:      "constructor application is not a call",
+			src:       "let run x = Some (f x)\n",
+			wantCalls: []string{"unresolved::f"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewOCamlExtractor()
+			result, err := e.Extract("b.ml", []byte(tc.src))
+			require.NoError(t, err)
+
+			var calls, imports []string
+			for _, ed := range result.Edges {
+				switch ed.Kind {
+				case graph.EdgeCalls:
+					if ed.From == "b.ml::run" {
+						calls = append(calls, ed.To)
+					}
+				case graph.EdgeImports:
+					imports = append(imports, ed.To)
+				}
+			}
+			assert.ElementsMatch(t, tc.wantCalls, calls, "calls edges from run")
+			assert.ElementsMatch(t, tc.wantImports, imports, "imports edges")
+		})
+	}
 }

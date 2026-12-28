@@ -60,7 +60,7 @@ var toolCategoryOverrides = map[string]string{
 	"get_coupling": toolCatAnalysis, "find_clones": toolCatAnalysis,
 	"find_co_changing_symbols": toolCatAnalysis,
 	// review
-	"review": toolCatReview, "review_pack": toolCatReview, "post_review": toolCatReview,
+	"review": toolCatReview, "review_pack": toolCatReview, "review_patch": toolCatReview, "post_review": toolCatReview,
 	"critique_review": toolCatReview, "suppress_finding": toolCatReview,
 	"sibling_diff_context": toolCatReview, "diff_context": toolCatReview,
 	"suggested_review_questions": toolCatReview, "pr_review_context": toolCatReview,
@@ -76,6 +76,7 @@ var toolCategoryOverrides = map[string]string{
 	"compare_with_overlay": toolCatOverlay, "change_contract": toolCatOverlay,
 	"symbols_for_ranges": toolCatOverlay, "verify_change": toolCatOverlay,
 	"explain_change_impact": toolCatOverlay, "detect_changes": toolCatOverlay,
+	"change_session": toolCatOverlay,
 	// workspace
 	"list_repos": toolCatWorkspace, "workspace_info": toolCatWorkspace,
 	"get_active_project": toolCatWorkspace, "set_active_project": toolCatWorkspace,

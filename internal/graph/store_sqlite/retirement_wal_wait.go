@@ -48,6 +48,9 @@ var (
 	// worktree-churn run took a median of 0.4-3 s but up to 28 s, and a log a
 	// reader pins does not reset at all.
 	retirementWALYieldWait = 2 * time.Second
+	// startupWALWaitCap bounds each wait of a WithStartupWALWait caller,
+	// however long checkpoints run.
+	startupWALWaitCap = 5 * time.Minute
 )
 
 // retirementWALMark is the log size at which a retirement chunk waits for the
@@ -89,7 +92,8 @@ type retirementWALYieldKey struct{}
 // over the mark then stops the pass at the chunk boundary with
 // ErrPayloadSweepBudgetExhausted, its fence in place, for the deferred sweep
 // to resume. A log a reader pins would otherwise hold that caller for up to
-// retirementWALWaitEditingMax per chunk.
+// retirementWALWaitEditingMax per chunk. An announced write stops the pass the
+// same way, at once (yieldToEditWriters).
 func WithRetirementWALYield(ctx context.Context) context.Context {
 	return context.WithValue(ctx, retirementWALYieldKey{}, true)
 }
@@ -196,17 +200,109 @@ func (s *Store) awaitWarmupWAL(ctx context.Context, maxWait time.Duration) error
 		s.walReclaim.cycle.withdrawalWaiting.Add(1)
 		defer s.walReclaim.cycle.withdrawalWaiting.Add(-1)
 	}
-	if err := s.waitForWALReclaim(ctx, maxWait, ready); err != nil {
+	var err error
+	if startup := startupWALWaitOf(ctx); startup != nil {
+		err = s.waitForStartupWAL(ctx, maxWait, startup.editWaiting, ready)
+	} else {
+		err = s.waitForWALReclaim(ctx, maxWait, ready)
+	}
+	if err != nil {
 		if ctx.Err() == nil {
-			// Name the reclaim's last attempt, so a refusal says what kept
-			// the log over its mark (a reader, an edit burst, a busy lane).
-			st := s.WALReclaimStats()
-			return fmt.Errorf("%w (wal_bytes=%d mark=%d reclaim_last=%s/%s): %w",
-				ErrWarmupWALPressure, s.retirementLogBytes(), mark, st.LastOutcome, st.LastReason, err)
+			return fmt.Errorf("%w (wal_bytes=%d mark=%d %s): %w",
+				ErrWarmupWALPressure, s.retirementLogBytes(), mark, s.walReclaimActivity(), err)
 		}
 		return ctx.Err()
 	}
 	return nil
+}
+
+// walReclaimActivity says what kept the log over its mark: the attempt that
+// runs now and its age, else the last finished one (a reader, an edit burst, a
+// busy lane), and the longest-active reader.
+func (s *Store) walReclaimActivity() string {
+	return fmt.Sprintf("%s reader=%q", s.walReclaimAttemptActivity(), s.walBoundOldestReader(time.Now()))
+}
+
+func (s *Store) walReclaimAttemptActivity() string {
+	c := &s.backgroundCheckpoint
+	c.mu.Lock()
+	active := c.active
+	c.mu.Unlock()
+	if active != nil {
+		kind := "checkpoint"
+		if active.reclaim {
+			kind = "reclaim"
+		}
+		return fmt.Sprintf("running=%s age=%s", kind, time.Since(active.started).Round(time.Millisecond))
+	}
+	st := s.WALReclaimStats()
+	return fmt.Sprintf("reclaim_last=%s/%s", st.LastOutcome, st.LastReason)
+}
+
+func (s *Store) checkpointRunning() bool {
+	c := &s.backgroundCheckpoint
+	if c.foregroundReserved.Load() {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.active != nil
+}
+
+type startupWALWaitKey struct{}
+
+type startupWALWait struct{ editWaiting func() bool }
+
+// WithStartupWALWait marks ctx for the AwaitWarmupWAL of a startup reconcile, of
+// a checkout's background build or of its commit layer. A refusal there throws
+// away the whole reconcile or build, so while a checkpoint runs the wait goes
+// on: a slow disk needed 57 s for one copy. Only time in which none runs counts
+// towards the usual limit, and startupWALWaitCap bounds the whole.
+//
+// The reconcile holds its repository's lane meanwhile, and the build holds the
+// build lane. An announced edit, or one editWaiting reports queued for that
+// lane, therefore ends the wait and lets the caller write its next chunk over
+// the mark instead of refusing it.
+func WithStartupWALWait(ctx context.Context, editWaiting func() bool) context.Context {
+	return context.WithValue(ctx, startupWALWaitKey{}, &startupWALWait{editWaiting: editWaiting})
+}
+
+// startupWALWaitOf is what WithStartupWALWait put into ctx, nil without it.
+func startupWALWaitOf(ctx context.Context) *startupWALWait {
+	wait, _ := ctx.Value(startupWALWaitKey{}).(*startupWALWait)
+	return wait
+}
+
+func (s *Store) waitForStartupWAL(ctx context.Context, maxIdle time.Duration, editWaiting, ready func() bool) error {
+	started := time.Now()
+	last, idle := started, time.Duration(0)
+	warned := false
+	poll := time.NewTicker(retirementWALWaitPoll)
+	defer poll.Stop()
+	for {
+		if ready() || s.foldWriteIntents.Load() > 0 || (editWaiting != nil && editWaiting()) {
+			return nil
+		}
+		if idle >= maxIdle || time.Since(started) >= startupWALWaitCap {
+			return context.DeadlineExceeded
+		}
+		if !warned && time.Since(started) >= maxIdle {
+			warned = true
+			log.Printf("store_sqlite: WARN background work still waits for the wal reclaim waited=%s max_wait=%s wal_bytes=%d %s",
+				time.Since(started).Round(time.Millisecond), startupWALWaitCap, s.retirementLogBytes(), s.walReclaimActivity())
+		}
+		s.RequestWALReclaim()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-poll.C:
+		}
+		now := time.Now()
+		if !s.checkpointRunning() {
+			idle += now.Sub(last)
+		}
+		last = now
+	}
 }
 
 // warmupWALReady is shared by producers and the reclaim loop: a valid
@@ -277,15 +373,25 @@ var (
 	retirementEditYieldPoll = time.Millisecond
 )
 
-// yieldToEditWriters runs before a retirement chunk, holding nothing.
-func (s *Store) yieldToEditWriters(ctx context.Context) {
+// yieldToEditWriters runs before a retirement chunk, holding no store lock.
+//
+// A WithRetirementWALYield caller stops instead of waiting: the announced write
+// may be a checkout refresh that waits for the lane this caller holds, or for
+// the very cycle it runs in. Such a write stays announced until the caller is
+// done, so every chunk would wait retirementEditYieldMax in vain, and the pass
+// its whole budget, with every other build behind the lane.
+func (s *Store) yieldToEditWriters(ctx context.Context) error {
 	if s.coreless() || !s.writeWanted() {
-		return
+		return nil
 	}
 	s.walReclaim.cycle.retirementEditYields.Add(1)
+	if yield, _ := ctx.Value(retirementWALYieldKey{}).(bool); yield {
+		return fmt.Errorf("%w: a write is waiting", ErrPayloadSweepBudgetExhausted)
+	}
 	if !yieldToEditWritersWhile(ctx, s.writeWanted, retirementEditYieldMax) {
 		s.walReclaim.cycle.retirementEditYieldTimeouts.Add(1)
 	}
+	return nil
 }
 
 // A checkout's own refresh ticket must not stand down the build it awaits.

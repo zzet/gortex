@@ -40,11 +40,23 @@ func daemonDownNoticeOnce(sessionID string) string {
 	if sessionStatePath(sessionID) == "" {
 		return ""
 	}
-	st := loadSessionState(sessionID)
-	if st.DaemonDownNotified {
+	// The marker is never cleared, so a set marker needs no lock. Otherwise
+	// decide under the session lock, so two hook processes cannot both see
+	// the marker unset and both emit the notice.
+	if loadSessionState(sessionID).DaemonDownNotified {
 		return ""
 	}
-	st.DaemonDownNotified = true
-	saveSessionState(sessionID, st)
+	notify := false
+	updateSessionState(sessionID, func(st *sessionState) bool {
+		if st.DaemonDownNotified {
+			return false
+		}
+		st.DaemonDownNotified = true
+		notify = true
+		return true
+	})
+	if !notify {
+		return ""
+	}
 	return daemonDownNotice
 }

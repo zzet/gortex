@@ -30,12 +30,12 @@ func TestSweepPlanLocks(t *testing.T) {
 			name:     "get_node_by_qual",
 			query:    `SELECT ` + lookupNodeCols + ` FROM nodes WHERE qual_name = ? AND qual_name <> '' AND view_gen = ? ORDER BY id LIMIT 1`,
 			planArgs: []any{"pkg.Handler", baseViewGeneration},
-			want:     []string{"nodes_by_qual (qual_name=?)"},
+			want:     []string{"nodes_by_qual (qual_name=? AND view_gen=?)"},
 			forbid:   []string{"SCAN nodes"},
 		},
 		{
 			// edgeExactDeleteByIdentitySQL: the IN-over-JOIN shape drives
-			// from the VALUES list into the edges primary key. The prior
+			// from the VALUES list into the logical edge key. The prior
 			// correlated EXISTS scanned all edges per chunk. The trailing
 			// generation binding completes that key rather than filtering
 			// after it, so the seek gains a column instead of losing one.
@@ -43,7 +43,7 @@ func TestSweepPlanLocks(t *testing.T) {
 			query: edgeExactDeleteByIdentitySQL("(?,?,?,?,?),(?,?,?,?,?),(?,?,?,?,?)"),
 			args:  16,
 			want: []string{
-				"SEARCH e USING COVERING INDEX sqlite_autoindex_edges_1 (from_id=? AND to_id=? AND kind=? AND file_path=? AND line=? AND view_gen=?)",
+				"SEARCH e USING COVERING INDEX edges_by_from_line_kind (view_gen=? AND from_key=? AND line=? AND kind=? AND to_key=? AND file_key=?)",
 			},
 			forbid: []string{"SCAN edges", "SCAN e"},
 		},
@@ -87,15 +87,15 @@ CROSS JOIN nodes AS n
 JOIN requested_languages AS l ON l.language = n.language
 CROSS JOIN edges AS e
 WHERE n.file_path = f.file_path
-  AND e.from_id = n.id
+  AND e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id)
   AND +n.repo_prefix = ?
   AND e.kind NOT IN (?, ?, ?, ?, ?, ?)
   AND n.view_gen = ? AND e.view_gen = n.view_gen
-ORDER BY e.from_id, e.to_id, e.kind, e.file_path, e.line`,
+ORDER BY (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), e.kind, (SELECT text FROM edge_paths WHERE key = e.file_key), e.line`,
 			args: 10,
 			want: []string{
 				"SEARCH n USING INDEX nodes_by_file (file_path=? AND view_gen=?)",
-				"SEARCH e USING INDEX edges_by_from", "(view_gen=? AND from_id=?",
+				"SEARCH e USING INDEX edges_by_from", "(view_gen=? AND from_key=?",
 			},
 			forbid: []string{"nodes_by_repo", "SCAN n", "SCAN e"},
 		},
@@ -116,38 +116,37 @@ JOIN requested_languages AS l ON l.language = n.language
 CROSS JOIN edges AS e
 JOIN requested_kinds AS k ON k.kind = e.kind
 WHERE n.file_path = f.file_path
-  AND e.from_id = n.id
+  AND e.from_key = (SELECT key FROM symbol_ids WHERE text = n.id)
   AND +n.repo_prefix = ?
   AND n.view_gen = ? AND e.view_gen = n.view_gen
-ORDER BY e.from_id, e.to_id, e.kind, e.file_path, e.line`,
+ORDER BY (SELECT text FROM symbol_ids WHERE key = e.from_key), (SELECT text FROM symbol_ids WHERE key = e.to_key), e.kind, (SELECT text FROM edge_paths WHERE key = e.file_key), e.line`,
 			args: 5,
 			want: []string{
 				"SEARCH n USING INDEX nodes_by_file (file_path=? AND view_gen=?)",
-				"SEARCH e USING INDEX edges_by_from", "(view_gen=? AND from_id=?",
+				"SEARCH e USING INDEX edges_by_from", "(view_gen=? AND from_key=?",
 			},
 			forbid: []string{"nodes_by_repo", "SCAN n", "SCAN e"},
 		},
 		{
 			// store.go stmtOutEdges: the adjacency read declares a total
 			// order so first-match callers agree across backends. It has to
-			// stay free — the ORDER BY leads with edges_by_from_line's second
-			// column and breaks ties on the rowid that index already carries,
-			// so the walk itself satisfies it. A sorter here would tax every
-			// out-edge lookup in the daemon.
+			// stay free — edges_by_from_line_kind yields the rows by line, and
+			// GetOutEdges orders the few rows of one line by id. A sorter here
+			// would tax every out-edge lookup in the daemon.
 			name:   "out_edges_ordered",
-			query:  `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_id = ? AND view_gen = ? ORDER BY line, id`,
+			query:  `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_key = (SELECT key FROM symbol_ids WHERE text = ?) AND view_gen = ? ORDER BY line`,
 			args:   2,
-			want:   []string{"SEARCH edges USING INDEX edges_by_from_line (view_gen=? AND from_id=?)"},
+			want:   []string{"SEARCH edges USING INDEX edges_by_from_line_kind (view_gen=? AND from_key=?)"},
 			forbid: []string{"SCAN edges", "TEMP B-TREE"},
 		},
 		{
 			// store.go stmtInEdges: same contract on the reverse adjacency,
-			// riding edges_by_to's (view_gen, to_id, kind) prefix plus the
+			// riding edges_by_to's (view_gen, to_key, kind) prefix plus the
 			// rowid.
 			name:   "in_edges_ordered",
-			query:  `SELECT ` + lookupEdgeCols + ` FROM edges WHERE to_id = ? AND view_gen = ? ORDER BY kind, id`,
+			query:  `SELECT ` + lookupEdgeCols + ` FROM edges WHERE to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND view_gen = ? ORDER BY kind, id`,
 			args:   2,
-			want:   []string{"SEARCH edges USING INDEX edges_by_to (view_gen=? AND to_id=?)"},
+			want:   []string{"SEARCH edges USING INDEX edges_by_to (view_gen=? AND to_key=?)"},
 			forbid: []string{"SCAN edges", "TEMP B-TREE"},
 		},
 	}
@@ -177,11 +176,10 @@ ORDER BY e.from_id, e.to_id, e.kind, e.file_path, e.line`,
 
 // TestAdjacencyPlanLocksDuringBulkLoad pins the OTHER regime the adjacency
 // reads run in. BeginBulkLoad drops every index in bulkDroppableIndexes for the
-// head of a proven cold load — including edges_by_from_line and edges_by_to,
-// the two the ordered locks above depend on — and rebuilds them at FlushBulk.
-// A read served inside that window therefore cannot get its ORDER BY for free:
-// the out-edge lookup falls back to the edges UNIQUE key and the in-edge lookup
-// to the always-live generation index, and both pay a per-call TEMP B-TREE sort.
+// head of a proven cold load, including edges_by_to, and rebuilds them at
+// FlushBulk. The logical edge key edges_by_from_line_kind stays, so an out-edge
+// lookup keeps its plan. An in-edge lookup falls back to the always-live generation
+// index and pays a per-call TEMP B-TREE sort.
 //
 // That is the accepted trade-off, not a regression: the window is a cold load
 // with no interactive readers, and per-row index maintenance across a
@@ -200,21 +198,19 @@ func TestAdjacencyPlanLocksDuringBulkLoad(t *testing.T) {
 		forbid []string
 	}{
 		{
-			// stmtOutEdges: from_id still probes the edges UNIQUE key's
-			// leading column, so the lookup stays a search; only the order
-			// has to be built.
+			// stmtOutEdges: the logical edge key serves the seek and the order.
 			name:   "out_edges_ordered_bulk_load",
-			query:  `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_id = ? AND view_gen = ? ORDER BY line, id`,
-			want:   []string{"SEARCH edges USING INDEX sqlite_autoindex_edges_1 (from_id=?)", "USE TEMP B-TREE FOR ORDER BY"},
-			forbid: []string{"SCAN edges"},
+			query:  `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_key = (SELECT key FROM symbol_ids WHERE text = ?) AND view_gen = ? ORDER BY line`,
+			want:   []string{"SEARCH edges USING INDEX edges_by_from_line_kind (view_gen=? AND from_key=?)"},
+			forbid: []string{"SCAN edges", "TEMP B-TREE"},
 		},
 		{
-			// stmtInEdges: nothing left indexes to_id, so the reverse
-			// adjacency falls back to the always-live generation index plus
-			// a sort.
+			// stmtInEdges: nothing left indexes to_key, so the reverse
+			// adjacency falls back to the edges of the generation, through
+			// either always-live index that leads with it, plus a sort.
 			name:   "in_edges_ordered_bulk_load",
-			query:  `SELECT ` + lookupEdgeCols + ` FROM edges WHERE to_id = ? AND view_gen = ? ORDER BY kind, id`,
-			want:   []string{"SEARCH edges USING INDEX edges_by_generation (view_gen=?)", "USE TEMP B-TREE FOR ORDER BY"},
+			query:  `SELECT ` + lookupEdgeCols + ` FROM edges WHERE to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND view_gen = ? ORDER BY kind, id`,
+			want:   []string{" (view_gen=?)", "USE TEMP B-TREE FOR ORDER BY"},
 			forbid: []string{"SCAN edges"},
 		},
 	}
@@ -363,7 +359,7 @@ func TestPreparedStatementPlansNeverScanBigTables(t *testing.T) {
 		// WHERE repo_prefix = ?: SEARCH nodes_by_repo_kind (repo_prefix=?)
 		// on the production snapshot; the 1.2k-row fixture prefers a scan.
 		`FROM nodes WHERE repo_prefix = ?`,
-		// Repo edges via LIST SUBQUERY + edges_by_from_line probe on the
+		// Repo edges via LIST SUBQUERY + edges_by_from_line_kind probe on the
 		// production snapshot; fixture-size regime flip.
 		`FROM edges e`,
 	}
@@ -461,17 +457,17 @@ func TestSweepWarnPlanLocks(t *testing.T) {
 		},
 		{
 			name:     "fnvalue_bare_range",
-			query:    "SELECT id FROM edges WHERE to_id >= 'unresolved::fnvalue::' AND to_id < 'unresolved::fnvalue:;' AND view_gen = ?",
+			query:    fnValueEdgesSQL("", `target.text >= 'unresolved::fnvalue::' AND target.text < 'unresolved::fnvalue:;'`),
 			planArgs: []any{baseViewGeneration},
-			want:     []string{"edges_by_to (view_gen=? AND to_id>? AND to_id<?)"},
+			want:     []string{"(text>? AND text<?)", "edges_by_to (view_gen=? AND to_key=?)"},
 			forbid:   []string{"SCAN edges USING COVERING INDEX edges_by_unresolved"},
 		},
 		{
 			name:     "fnvalue_prefixed_partial",
-			query:    "SELECT id FROM edges WHERE to_id LIKE '%::unresolved::fnvalue::%' AND view_gen = ?",
+			query:    generationSelectiveFnvaluePlanQuery,
 			planArgs: []any{baseViewGeneration},
-			want:     []string{"edges_fnvalue_prefixed"},
-			forbid:   []string{"edges_by_unresolved"},
+			want:     []string{symbolFnValueIndexName, "edges_by_to (view_gen=? AND to_key=?)"},
+			forbid:   []string{"SCAN edges", "edges_by_unresolved"},
 		},
 	}
 	for _, tc := range cases {

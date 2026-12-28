@@ -150,3 +150,97 @@ func TestSharedExtendsVisitsBoundedParents(t *testing.T) {
 	require.Equal(t, "src/auth", Resolve(m, "~/auth"))
 	require.Equal(t, len(files), tree.reads)
 }
+
+func TestLoadTreeMissingListsAbsentParents(t *testing.T) {
+	const generated = "web/.svelte-kit/tsconfig.json"
+	cases := []struct {
+		name  string
+		files map[string]string
+		want  []MissingParent
+	}{
+		{
+			name:  "generated config is absent",
+			files: map[string]string{"web/tsconfig.json": `{"extends":"./.svelte-kit/tsconfig.json"}`},
+			want:  []MissingParent{{Config: "web/tsconfig.json", Parent: generated}},
+		},
+		{
+			name: "generated config is present",
+			files: map[string]string{
+				"web/tsconfig.json": `{"extends":"./.svelte-kit/tsconfig.json"}`,
+				generated:           `{"compilerOptions":{"paths":{"$lib/*":["../src/lib/*"]}}}`,
+			},
+		},
+		{
+			name: "parent of a parent, named without its suffix",
+			files: map[string]string{
+				"tsconfig.json": `{"extends":"./base.json"}`,
+				"base.json":     `{"extends":"./generated"}`,
+			},
+			want: []MissingParent{{Config: "tsconfig.json", Parent: "generated.json"}},
+		},
+		{
+			name: "each scope that extends it",
+			files: map[string]string{
+				"a/tsconfig.json": `{"extends":"../generated.json"}`,
+				"b/tsconfig.json": `{"extends":"../generated.json"}`,
+			},
+			want: []MissingParent{
+				{Config: "a/tsconfig.json", Parent: "generated.json"},
+				{Config: "b/tsconfig.json", Parent: "generated.json"},
+			},
+		},
+		{
+			name:  "child sets both options itself",
+			files: map[string]string{"tsconfig.json": `{"extends":"./generated.json","compilerOptions":{"baseUrl":".","paths":{"~/*":["app/*"]}}}`},
+		},
+		{
+			name:  "package specifier and path outside the root",
+			files: map[string]string{"tsconfig.json": `{"extends":["@nuxt/tsconfig","../shared.json"]}`},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, missing := LoadTreeMissing(memTree{files: tc.files})
+			require.Equal(t, tc.want, missing)
+		})
+	}
+}
+
+// TestMissesFollowsTheAliasLookup: a missing parent concerns the files whose
+// lookup reaches the config that extends it, and no others.
+func TestMissesFollowsTheAliasLookup(t *testing.T) {
+	const paths = `{"compilerOptions":{"paths":{"~/*":["./src/*"]}}}`
+	files := map[string]string{
+		"tsconfig.json":                 `{"extends":"./generated.json"}`,
+		"packages/own/tsconfig.json":    paths,
+		"packages/plain/tsconfig.json":  `{"compilerOptions":{"strict":true}}`,
+		"packages/child/tsconfig.json":  `{"extends":"../../tsconfig.json"}`,
+		"packages/nested/tsconfig.json": `{"extends":"./generated.json","compilerOptions":{"paths":{"~/*":["./src/*"]}}}`,
+	}
+	coll, missing := LoadTreeMissing(memTree{files: files})
+	configsFor := func(file string) []string {
+		var configs []string
+		for _, parent := range missing {
+			if coll.Misses(parent, file) {
+				configs = append(configs, parent.Config)
+			}
+		}
+		return configs
+	}
+	for file, want := range map[string][]string{
+		"app.ts":                     {"tsconfig.json"},
+		"packages/own/src/app.ts":    nil,
+		"packages/plain/src/app.ts":  {"tsconfig.json"}, // no alias options: the lookup goes on to the root
+		"packages/child/src/app.ts":  {"packages/child/tsconfig.json", "tsconfig.json"},
+		"packages/nested/src/app.ts": {"packages/nested/tsconfig.json"}, // paths without a baseUrl
+		"packages/owner/app.ts":      {"tsconfig.json"},
+	} {
+		require.Equal(t, want, configsFor(file), file)
+	}
+
+	// The lookup itself agrees once the generated config exists.
+	files["generated.json"] = `{"compilerOptions":{"paths":{"~/*":["./root/*"]}}}`
+	coll = LoadTree(memTree{files: files})
+	require.Equal(t, "packages/own/src/x", Resolve(coll.FindForFile("packages/own/src"), "~/x"))
+	require.Equal(t, "root/x", Resolve(coll.FindForFile("packages/plain/src"), "~/x"))
+}

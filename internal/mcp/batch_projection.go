@@ -9,14 +9,17 @@ import (
 
 // Preparations live only on the original transaction's stack. The existing
 // bounded projection registry is the sole owner of admitted file graphs.
-func (s *Server) prepareBatchProjections(ctx context.Context, buffers map[string]*batchFileBuffer, paths []string) map[string]*preparedFileProjection {
+// With gate set, the workers also return each surviving file's parse-gate
+// verdict from the projection they built, so the batch parses every file once.
+func (s *Server) prepareBatchProjections(ctx context.Context, buffers map[string]*batchFileBuffer, paths []string, gate bool) (map[string]*preparedFileProjection, map[string]parseGateResult) {
 	if len(paths) > projectionMaxFiles {
-		return nil
+		return nil, nil
 	}
 	lap := s.beginAcknowledgementLap(ctx, editAckParseGate)
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	results := make([]*preparedFileProjection, len(paths))
+	verdicts := make(map[string]parseGateResult, len(paths))
 	jobs := make(chan int)
 	var workers sync.WaitGroup
 	var budgetMu sync.Mutex
@@ -37,15 +40,23 @@ func (s *Server) prepareBatchProjections(ctx context.Context, buffers map[string
 					buffer := buffers[path]
 					var candidate *preparedFileProjection
 					parserOwned := false
+					var verdict *parseGateResult
 					if buffer.existsAfter {
 						built, projection := s.buildFileProjection(workCtx, path, buffer.content)
 						candidate = built
 						parserOwned = projection != nil
+						if gate {
+							result := projectedParseGate(buffer.relPath, batchGateBefore(buffer), buffer.content, projection)
+							verdict = &result
+						}
 					} else {
 						candidate = s.buildRemovalProjection(workCtx, buffer.relPath, path)
 					}
 					budgetMu.Lock()
 					parsed = parsed || parserOwned
+					if verdict != nil {
+						verdicts[path] = *verdict // a verdict is about the bytes, so it holds even past the caps
+					}
 					if candidate != nil && candidate.entry != nil {
 						preparedBytes += candidate.entry.size
 						projectedFiles++
@@ -80,13 +91,13 @@ feed:
 		s.noteAcknowledgementParser(ctx, "not_applicable_text_splice")
 	}
 	if exceeded || workCtx.Err() != nil {
-		return nil
+		return nil, verdicts
 	}
 	prepared := make(map[string]*preparedFileProjection, len(paths))
 	preparedBytes = 0
 	for i, path := range paths {
 		if ctx.Err() != nil {
-			return nil
+			return nil, verdicts
 		}
 		buffer := buffers[path]
 		candidate := results[i]
@@ -94,12 +105,12 @@ feed:
 		if candidate != nil && candidate.entry != nil {
 			preparedBytes += candidate.entry.size
 			if preparedBytes > projectionMaxBytes {
-				return nil
+				return nil, verdicts
 			}
 		}
 		prepared[path] = results[i] // stable original frontier order, independent of workers
 	}
-	return prepared
+	return prepared, verdicts
 }
 
 // Called only after every forward effect and directory sync has succeeded,
@@ -115,6 +126,9 @@ func (s *Server) publishBatchProjections(ctx context.Context, state *batchTransa
 		holdProjectionForAcknowledgement(projectionAcknowledgementFrom(ctx, s), pendingFileProjections, member.Entry)
 	}
 	_ = pendingFileProjections.publishCohort(members) // cache refusal never changes disk authority
+	for _, file := range receipt.Files {
+		pendingFileProjections.noteUnpublishedToolWrite(pathkey.MutationKey(file.Path), sequence)
+	}
 }
 
 // One deadline covers the complete readback frontier, never the durable writer.
@@ -146,9 +160,10 @@ type batchProjectionFileView struct {
 
 type batchProjectionResponse struct {
 	batchAcknowledgementResponse
-	CommitSeq    uint64                    `json:"commit_seq,omitempty"`
-	FileViews    []batchProjectionFileView `json:"file_views,omitempty"`
-	RecoveryHint string                    `json:"recovery_hint,omitempty"`
+	CommitSeq         uint64                    `json:"commit_seq,omitempty"`
+	FileViews         []batchProjectionFileView `json:"file_views,omitempty"`
+	RecoveryHint      string                    `json:"recovery_hint,omitempty"`
+	PublicationStatus string                    `json:"publication_status,omitempty"`
 }
 
 func (r batchProjectionResponse) referenceLine() string {
@@ -159,10 +174,12 @@ func (r batchProjectionResponse) referenceLine() string {
 	return line
 }
 
+const batchReplayHint = "Replay identical changes with the same transaction_id to recover the original transaction."
+
 func (s *Server) batchProjectionResponse(receipt batchTransactionReceipt) batchProjectionResponse {
 	response := batchProjectionResponse{batchAcknowledgementResponse: s.batchAcknowledgementResponse(receipt)}
-	if receipt.GraphStatus == "untracked" || (receipt.Status == "prepared" && receipt.DiskStatus == "unknown") {
-		response.RecoveryHint = "Replay identical changes with the same transaction_id to recover the original transaction."
+	if receipt.admissionRefused || receipt.GraphStatus == "untracked" || (receipt.Status == "prepared" && receipt.DiskStatus == "unknown") {
+		response.RecoveryHint = batchReplayHint
 	}
 	if value, ok := s.batchTransactions.Load(receipt.TransactionID); ok {
 		if state, ok := value.(*batchTransactionState); ok {

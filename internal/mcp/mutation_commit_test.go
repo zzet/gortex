@@ -609,6 +609,9 @@ func TestMutationStatusMarksTerminalGraphStatus(t *testing.T) {
 		{"failed is terminal and says so", false,
 			mutationReindexOutcome{Err: errors.New("context deadline exceeded")},
 			mutationGraphFailed, true, "Waiting will not change it"},
+		{"superseded is terminal and not a failure", false,
+			mutationReindexOutcome{Err: fmt.Errorf("%w: file changed", indexer.ErrCheckoutRefreshSuperseded)},
+			mutationGraphSuperseded, true, "not a failure"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -664,6 +667,7 @@ func TestMutationLedgerEvictsOldestPastCap(t *testing.T) {
 
 func TestGraphStatusForCoversEveryOutcome(t *testing.T) {
 	require.Equal(t, mutationGraphFailed, graphStatusFor(mutationReindexOutcome{Err: context.Canceled}))
+	require.Equal(t, mutationGraphSuperseded, graphStatusFor(mutationReindexOutcome{Err: fmt.Errorf("%w: file changed", indexer.ErrCheckoutRefreshSuperseded)}))
 	require.Equal(t, mutationGraphPending, graphStatusFor(mutationReindexOutcome{Pending: true}))
 	require.Equal(t, mutationGraphFresh, graphStatusFor(mutationReindexOutcome{Reindexed: true}))
 	require.Equal(t, mutationGraphStale, graphStatusFor(mutationReindexOutcome{}))

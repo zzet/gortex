@@ -2,6 +2,9 @@ package indexer
 
 import (
 	"context"
+	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -89,4 +92,70 @@ func contractCaptureReceiptFacts(ctx context.Context, options ContractFollowupCa
 		}
 	}
 	return facts, ctx.Err()
+}
+
+// contractMissingReceipts is the refusal of a capture whose census holds files
+// without a usable boundary receipt. repos names their repositories, for the
+// scheduler to ask for the rebuild of their receipts.
+type contractMissingReceipts struct {
+	error
+	repos []string
+}
+
+func (e *contractMissingReceipts) Unwrap() error { return e.error }
+
+// contractMissingReceiptsError refuses a capture whose census holds files
+// without a usable boundary receipt. It counts them and explains one, so the
+// log names a repository and a file to look at; it never lists them.
+func contractMissingReceiptsError(ctx context.Context, store *store_sqlite.Store, witnesses []graph.ContractInputWitness, files []ContractFollowupFile) error {
+	var example ContractFollowupFile
+	missing, repos, affected := 0, make(map[string]bool), make(map[string]bool)
+	for _, file := range files {
+		repos[file.RepoPrefix] = true
+		if file.SourceFingerprint != "" {
+			continue
+		}
+		if missing == 0 {
+			example = file
+		}
+		missing++
+		affected[file.RepoPrefix] = true
+	}
+	return &contractMissingReceipts{repos: slices.Sorted(maps.Keys(affected)), error: fmt.Errorf("%w: %d of %d files in %d of %d repositories have no usable boundary receipt, for example %q in repository %q: %s",
+		graph.ErrContractProjectionIncomplete, missing, len(files), len(affected), len(repos), example.Path, example.RepoPrefix,
+		contractMissingReceiptReason(ctx, store, witnesses, example.RepoPrefix, example.Path))}
+}
+
+// contractMissingReceiptReason says why the census did not use a receipt for
+// one file. It reads that file's rows in the generations the census selected.
+func contractMissingReceiptReason(ctx context.Context, store *store_sqlite.Store, witnesses []graph.ContractInputWitness, repo, path string) string {
+	baselineVersion := ""
+	for _, w := range witnesses {
+		if w.State.RepoPrefix != repo {
+			continue
+		}
+		handle := store.AtGeneration(w.GenerationID)
+		row, _, err := handle.ContractBoundaryReceiptContext(ctx, repo, w.State.CheckoutID, path)
+		if err != nil {
+			return fmt.Sprintf("its receipt cannot be read: %v", err)
+		}
+		if row != nil {
+			return fmt.Sprintf("its receipt has version %q, this release reads %q", row.Version, contractBoundaryReceiptVersion)
+		}
+		baseline, err := handle.ContractBoundaryReceiptBaselineContext(ctx, repo, w.State.CheckoutID)
+		if err != nil {
+			return fmt.Sprintf("the receipt baseline of its repository cannot be read: %v", err)
+		}
+		if baseline != nil && baselineVersion == "" {
+			baselineVersion = baseline.Version
+		}
+	}
+	switch baselineVersion {
+	case contractBoundaryReceiptVersion:
+		return "it has no receipt although the receipt baseline of its repository is current; the file may be gone from the disk"
+	case "":
+		return "it has no receipt and its repository has no receipt baseline"
+	default:
+		return fmt.Sprintf("it has no receipt and the receipt baseline of its repository has version %q, this release reads %q", baselineVersion, contractBoundaryReceiptVersion)
+	}
 }

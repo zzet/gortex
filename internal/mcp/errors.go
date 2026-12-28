@@ -132,6 +132,10 @@ const (
 	// their own code for "you passed nonsense".
 	ErrCodeInvalidArgument ErrorCode = "invalid_argument"
 
+	// ErrCodeBudgetTooSmall — max_bytes or max_tokens cannot hold the part of
+	// an answer that must not be cut. The error data carries the size needed.
+	ErrCodeBudgetTooSmall ErrorCode = "budget_too_small"
+
 	// ErrCodeToolBlockedByMode — the call was refused because the
 	// session's runtime mode forbids it (an editing tool while the
 	// session is in planning mode). Switch with set_planning_mode.

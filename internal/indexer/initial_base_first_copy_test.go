@@ -57,7 +57,7 @@ func TestInitialBasePublisherJoinFirstCopyAttempts(t *testing.T) {
 // attempt yields, not after the retries or the re-parse that follow.
 func TestClaimedBaseSettlesTheFirstCopyAttemptWhenItYields(t *testing.T) {
 	b, req, claim, _ := claimedCopyFixture(t)
-	b.copyRetryBackoff = shortCopyRetryBackoff
+	b.copyRetryBackoff, b.copyRetryQuiet = shortCopyRetryBackoff, time.Millisecond
 	indexGenerationZero(t, b, req)
 	probe := &initialYieldCopyProbe{err: &store_sqlite.GenerationCopyYield{QueuedWriters: 1}}
 	var settledAfter atomic.Int64

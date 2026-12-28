@@ -10,12 +10,13 @@ import (
 
 // Mathematica / Wolfram Language. Functions are defined by pattern
 // assignment: `name[x_, y_] := body` (SetDelayed) or `name[x_] = body`
-// (Set). We also recognise the FullForm `SetDelayed[name, ...]`. Package
+// (Set), but not by a comparison such as `name[x] == 2`. We also
+// recognise the FullForm `SetDelayed[name, ...]`. Package
 // loading uses `Get["Pkg`"]`, `Needs["Pkg`"]` or the shorthand
 // `<< Pkg\“. Bodies are expressions, not blocks, so we emit the
 // definition as a single-line node.
 var (
-	wolframFuncRe = regexp.MustCompile(`(?m)^\s*([A-Za-z$][\w$]*)\s*\[[^\]]*\]\s*:?=`)
+	wolframFuncRe = regexp.MustCompile(`(?m)^\s*([A-Za-z$][\w$]*)\s*\[[^\]]*\]\s*:?=(?:[^=]|$)`)
 	// FullForm: SetDelayed[name, body]
 	wolframSetDelRe = regexp.MustCompile(`\bSetDelayed\[\s*([A-Za-z$][\w$]*)\b`)
 	// Get / Needs take a string context ending in backtick:

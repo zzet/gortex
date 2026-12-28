@@ -30,6 +30,9 @@ type PayloadRetirementProgress struct {
 	// ReleasedSupersededBase names a ref-view parent superseded by this
 	// catalog removal, or zero when no new retirement work was created.
 	ReleasedSupersededBase int64
+	// Companions are the other generations removed in the same transaction
+	// (WithRetirementCompanions).
+	Companions []RetiredCompanion
 }
 
 // RetirePayloadGenerationQuantum performs at most one 16-row payload
@@ -144,6 +147,22 @@ func (s *Store) retirementQuantum() time.Duration {
 		return s.retirementQuantumOverride
 	}
 	return payloadRetirementQuantumDuration
+}
+
+// wideQuantumBudget is how long a wide quantum keeps deleting:
+// payloadWideQuantumBudget unless a test has raised it.
+func (s *Store) wideQuantumBudget() time.Duration {
+	if s.wideQuantumOverride > 0 {
+		return s.wideQuantumOverride
+	}
+	return payloadWideQuantumBudget
+}
+
+// SetRetirementQuantumForTest replaces both time budgets of this store's
+// quanta, so that a test in another package can count transactions without
+// depending on the speed of its machine. Call it before anything is retired.
+func (s *Store) SetRetirementQuantumForTest(d time.Duration) {
+	s.retirementQuantumOverride, s.wideQuantumOverride = d, d
 }
 
 func (s *Store) retirementQuantumAdmission(ctx context.Context) error {

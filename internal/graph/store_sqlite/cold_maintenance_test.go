@@ -2,6 +2,7 @@ package store_sqlite
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -36,6 +37,16 @@ func coldMaintenanceExec(t testing.TB, s *Store, query string, args ...any) {
 	}
 }
 
+// coldMaintenanceWriter lets writeTextEdges create its trigger on the pinned
+// connection.
+type coldMaintenanceWriter struct{ s *Store }
+
+func (w coldMaintenanceWriter) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	w.s.writeMu.Lock()
+	defer w.s.writeMu.Unlock()
+	return w.s.execActiveWriteLocked(ctx, query, args...)
+}
+
 func coldMaintenanceCount(t testing.TB, s *Store, want int, query string, args ...any) {
 	t.Helper()
 	var got int
@@ -55,7 +66,8 @@ func coldMaintenanceNode(t testing.TB, s *Store, repo, id string, gen int) {
 
 func coldMaintenanceEdge(t testing.TB, s *Store, from, to string, gen int) {
 	t.Helper()
-	coldMaintenanceExec(t, s, `INSERT INTO edges (from_id, to_id, kind, view_gen)
+	writeTextEdges(t, coldMaintenanceWriter{s})
+	coldMaintenanceExec(t, s, `INSERT INTO edges_text (from_id, to_id, kind, view_gen)
 		VALUES (?, ?, 'calls', ?)`, from, to, gen)
 }
 
@@ -198,9 +210,10 @@ func coldMaintenanceCorpus(t testing.TB, s *Store, nodes, edges int) {
 		VALUES(0) UNION ALL SELECT n + 1 FROM seq WHERE n + 1 < ?)
 		INSERT INTO nodes (id, kind, name, file_path, repo_prefix, view_gen, workspace_id, project_id)
 		SELECT printf('large::%d', n), 'function', printf('fn%d', n), 'large/fixture.go', 'large', 0, 'large', 'large' FROM seq`, nodes)
+	writeTextEdges(t, coldMaintenanceWriter{s})
 	coldMaintenanceExec(t, s, `WITH RECURSIVE seq(n) AS (
 		VALUES(0) UNION ALL SELECT n + 1 FROM seq WHERE n + 1 < ?)
-		INSERT INTO edges (from_id, to_id, kind, view_gen)
+		INSERT INTO edges_text (from_id, to_id, kind, view_gen)
 		SELECT printf('large::%d', n % ?), printf('large::%d', (n % ? + n / ? + 1) % ?), 'calls', 0 FROM seq`,
 		edges, nodes, nodes, nodes, nodes)
 }
@@ -269,12 +282,13 @@ func TestColdMaintenanceRepoIndexAvailableDuringBulk(t *testing.T) {
 		{"target::a", "missing-target", 17},
 		{"missing-source", "shared", 17},
 	} {
-		coldMaintenanceExec(t, s, `INSERT INTO edges (from_id, to_id, kind, view_gen) VALUES (?, ?, 'calls', ?)`, edge.from, edge.to, edge.generation)
+		writeTextEdges(t, coldMaintenanceWriter{s})
+		coldMaintenanceExec(t, s, `INSERT INTO edges_text (from_id, to_id, kind, view_gen) VALUES (?, ?, 'calls', ?)`, edge.from, edge.to, edge.generation)
 	}
 	const edgeCountSQL = `SELECT COUNT(*) FROM edges
-	 WHERE view_gen = ?2 AND from_id IN (
+	 WHERE view_gen = ?2 AND from_key IN (SELECT key FROM symbol_ids WHERE text IN (
 	     SELECT id FROM nodes WHERE repo_prefix = ?1 AND view_gen = ?2
-	 )`
+	 ))`
 	prepared := false
 	for _, query := range s.preparedSQL {
 		if strings.Join(strings.Fields(query), " ") == strings.Join(strings.Fields(edgeCountSQL), " ") {
@@ -418,7 +432,7 @@ func BenchmarkColdBulkRepoMaintenance(b *testing.B) {
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					coldMaintenanceCount(b, s, 1, `SELECT COUNT(*) FROM nodes WHERE repo_prefix = ? AND view_gen = ?`, "target", 0)
-					coldMaintenanceCount(b, s, 1, `SELECT COUNT(*) FROM edges
+					coldMaintenanceCount(b, s, 1, `SELECT COUNT(*) FROM edges_text
 						WHERE view_gen = ?2 AND from_id IN (
 							SELECT id FROM nodes WHERE repo_prefix = ?1 AND view_gen = ?2
 						)`, "target", 0)

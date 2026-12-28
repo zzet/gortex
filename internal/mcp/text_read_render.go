@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/zzet/gortex/internal/graphpath"
 	"github.com/zzet/gortex/internal/graphview"
 )
 
@@ -216,6 +218,10 @@ func explicitRequestViewSelector(ctx context.Context) graphview.Selector {
 	sel := view.requestedSelector
 	if sel.Kind == "" || sel.Kind == graphview.SelectorAuto {
 		return graphview.Selector{}
+	}
+	if sel.Kind == graphview.SelectorCommit && view.rider != nil && strings.HasPrefix(view.rider.ResolvedCommit, sel.Value) {
+		// A continuation names the commit that answered, not its abbreviation.
+		sel.Value = view.rider.ResolvedCommit
 	}
 	return sel
 }
@@ -1051,7 +1057,11 @@ func (s *Server) renderReadFileText(ctx context.Context, result map[string]any, 
 
 // respondSearchText renders search_text / search.text results in line-addressable
 // text mode when negotiated, or delegates verbatim to respondScopedJSONOrTOON.
-func (s *Server) respondSearchText(ctx context.Context, req mcp.CallToolRequest, resp map[string]any, matches []enrichedTextMatch, resolved ResolvedScope) (*mcp.CallToolResult, error) {
+func (s *Server) respondSearchText(ctx context.Context, req mcp.CallToolRequest, resp map[string]any, matches []enrichedTextMatch, resolved ResolvedScope, paths []string) (*mcp.CallToolResult, error) {
+	if len(matches) == 0 && slices.ContainsFunc(paths, graphpath.IsGlob) {
+		note, _ := resp["scope_note"].(string)
+		resp["scope_note"] = strings.TrimSpace(note + " Bare globs match basenames; use **/ to span directories in a path. Index exclusions still apply.")
+	}
 	if !s.useTextReadFormat(ctx, req) {
 		return s.respondScopedJSONOrTOON(ctx, req, resp, resolved)
 	}

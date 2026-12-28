@@ -12,17 +12,20 @@ import (
 // Objective-C / Objective-C++ is C-derived with `@` directives for
 // class, protocol, and implementation declarations. Methods use a
 // keyword-argument selector syntax: `- (ret)fooWith:(T)a andBar:(T)b`.
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
-	objcInterfaceRe = regexp.MustCompile(`(?m)^\s*@interface\s+(\w+)`)
+	objcInterfaceRe = regexp.MustCompile(`(?m)^[ \t]*@interface\s+(\w+)`)
 	// objcSuperRe captures the superclass of `@interface X : Super` (group 1).
 	objcSuperRe    = regexp.MustCompile(`@interface\s+\w+\s*:\s*(\w+)`)
-	objcProtocolRe = regexp.MustCompile(`(?m)^\s*@protocol\s+(\w+)`)
-	objcImplRe     = regexp.MustCompile(`(?m)^\s*@implementation\s+(\w+)`)
-	objcMethodRe   = regexp.MustCompile(`(?m)^\s*([-+])\s*\(\s*[^)]*\)\s*([A-Za-z_]\w*(?:\s*:\s*\([^)]*\)\s*\w+(?:\s+[A-Za-z_]\w*\s*:\s*\([^)]*\)\s*\w+)*)?)`)
-	objcFuncRe     = regexp.MustCompile(`(?m)^\s*(?:static\s+|extern\s+|inline\s+)*[A-Za-z_][\w\s\*]*?\s+([A-Za-z_]\w*)\s*\([^)]*\)\s*\{`)
-	objcImportQRe  = regexp.MustCompile(`(?m)^\s*#import\s+"([^"]+)"`)
-	objcImportARe  = regexp.MustCompile(`(?m)^\s*#import\s+<([^>]+)>`)
-	objcAtImportRe = regexp.MustCompile(`(?m)^\s*@import\s+([\w.]+)`)
+	objcProtocolRe = regexp.MustCompile(`(?m)^[ \t]*@protocol\s+(\w+)`)
+	objcImplRe     = regexp.MustCompile(`(?m)^[ \t]*@implementation\s+(\w+)`)
+	objcMethodRe   = regexp.MustCompile(`(?m)^[ \t]*([-+])\s*\(\s*[^)]*\)\s*([A-Za-z_]\w*(?:\s*:\s*\([^)]*\)\s*\w+(?:\s+[A-Za-z_]\w*\s*:\s*\([^)]*\)\s*\w+)*)?)`)
+	objcFuncRe     = regexp.MustCompile(`(?m)^[ \t]*(?:static\s+|extern\s+|inline\s+)*[A-Za-z_][\w\s\*]*?\s+([A-Za-z_]\w*)\s*\([^)]*\)\s*\{`)
+	objcImportQRe  = regexp.MustCompile(`(?m)^[ \t]*#import\s+"([^"]+)"`)
+	objcImportARe  = regexp.MustCompile(`(?m)^[ \t]*#import\s+<([^>]+)>`)
+	objcAtImportRe = regexp.MustCompile(`(?m)^[ \t]*@import\s+([\w.]+)`)
 )
 
 // ObjCExtractor extracts Objective-C / Objective-C++ source using regex.
@@ -32,9 +35,7 @@ func NewObjCExtractor() *ObjCExtractor { return &ObjCExtractor{} }
 
 // objcSuperclass returns the superclass named on the `@interface` line that
 // contains the byte at pos (the class name), or "" for a class with no
-// superclass (a category declaration). pos is the name offset rather than the
-// match start because the interface regex's leading `\s*` can span a preceding
-// blank line.
+// superclass (a category declaration).
 func objcSuperclass(src []byte, pos int) string {
 	start := pos
 	for start > 0 && src[start-1] != '\n' {
@@ -144,20 +145,13 @@ func (e *ObjCExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	// Methods: build a selector name and capture the +/- class-vs-instance
 	// marker and the return type.
-	for _, m := range objcMethodRe.FindAllSubmatchIndex(src, -1) {
-		if m[4] < 0 {
+	methodDecls := objcMethodDecls(src, lines, filePath)
+	for _, decl := range methodDecls {
+		if !decl.first || seen[decl.id] {
 			continue
 		}
-		sel := objcBuildSelector(string(src[m[4]:m[5]]))
-		if sel == "" {
-			continue
-		}
-		id := filePath + "::" + sel
-		if seen[id] {
-			continue
-		}
+		m, sel, id, line := decl.match, decl.selector, decl.id, decl.line
 		seen[id] = true
-		line := lineAt(src, m[0])
 		meta := map[string]any{}
 		if string(src[m[2]:m[3]]) == "+" {
 			meta["is_static"] = true // class method
@@ -260,7 +254,7 @@ func (e *ObjCExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	// Message-send call edges: attribute each [recv selector:...] to the method
 	// whose body it appears in. This is the no-LSP call graph for Objective-C.
-	methodRanges := objcMethodRanges(src, lines, filePath)
+	methodRanges := objcMethodRanges(lines, methodDecls)
 	for _, ms := range objcMessageSends(src) {
 		from := objcEnclosing(methodRanges, ms.line)
 		if from == "" {

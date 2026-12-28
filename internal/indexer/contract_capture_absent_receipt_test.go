@@ -126,6 +126,7 @@ func TestContractCaptureLeavesAnOlderBaselineToTheRebuild(t *testing.T) {
 	require.NoError(t, err)
 	suspects, err := absentReceiptCapture(t, f)
 	require.NotErrorIs(t, err, graph.ErrContractProjectionStale, "an older baseline is not waited on: %v", err)
+	require.ErrorContains(t, err, `1 of 3 files in 1 of 1 repositories have no usable boundary receipt, for example "fixture/helper.go" in repository "fixture": it has no receipt and the receipt baseline of its repository has version "older"`)
 	require.Empty(t, suspects, "a missing row under an older baseline is not reported as absent")
 	require.False(t, repair.r.absentRow(t.Context(), store, "fixture", helper), "the repair does not take it either")
 }
@@ -140,6 +141,30 @@ func TestContractCaptureReportsAnAbsentRowOnlyForAFileOnDisk(t *testing.T) {
 	require.NoError(t, os.Remove(filepath.Join(f.root, "helper.go")))
 	suspects, err := absentReceiptCapture(t, f)
 	require.ErrorIs(t, err, graph.ErrContractProjectionIncomplete)
+	require.ErrorContains(t, err, `for example "fixture/helper.go" in repository "fixture": it has no receipt although the receipt baseline of its repository is current`)
+	require.Empty(t, suspects)
+}
+
+// A release can change the receipt version and read only some languages again.
+// Every other file then keeps its earlier receipt, and the capture refuses.
+// The refusal counts those files and names one with both versions; it does not
+// list them.
+func TestContractCaptureNamesAReceiptOfAnEarlierVersion(t *testing.T) {
+	f := newRouteConstantFixture(t)
+	paths := []string{"fixture/consts.go", "fixture/helper.go"}
+	for _, path := range paths {
+		row, _, err := f.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", path)
+		require.NoError(t, err)
+		require.NotNil(t, row)
+		row.Version, row.Accepted, row.Previous = "contract-boundary-v2", false, nil
+		rows := []graph.ContractBoundaryReceipt{*row}
+		require.NoError(t, f.store.SetContractBoundaryReceiptsContext(t.Context(), rows))
+		require.NoError(t, f.store.AcceptContractBoundaryReceiptsContext(t.Context(), rows))
+	}
+	suspects, err := absentReceiptCapture(t, f)
+	require.ErrorIs(t, err, graph.ErrContractProjectionIncomplete)
+	require.EqualError(t, err, graph.ErrContractProjectionIncomplete.Error()+
+		`: 2 of 3 files in 1 of 1 repositories have no usable boundary receipt, for example "fixture/consts.go" in repository "fixture": its receipt has version "contract-boundary-v2", this release reads "`+contractBoundaryReceiptVersion+`"`)
 	require.Empty(t, suspects)
 }
 
@@ -164,6 +189,7 @@ func TestContractLinkedCaptureReportsAnAbsentPrimaryRowAndRefuses(t *testing.T) 
 		snapshot.Release()
 	}
 	require.ErrorIs(t, err, graph.ErrContractProjectionIncomplete, "a linked capture keeps its earlier refusal")
+	require.ErrorContains(t, err, `the main checkout has no boundary receipt for 1 file(s), for example "fixture/helper.go" in repository "fixture"`)
 	require.Equal(t, [][]string{{helper}}, suspects, "a linked capture still reports the row to the primary repair")
 	suspects, err = absentReceiptCapture(t, f)
 	require.ErrorIs(t, err, graph.ErrContractProjectionStale)

@@ -150,7 +150,7 @@ func editProbeStatusTiers(body map[string]any) *editProbeLiveTiers {
 		out.Tiers = map[string]string{}
 		for _, tier := range []string{"file_graph", "relations", "derived"} {
 			value, ok := states[tier].(string)
-			if !ok || value != "fresh" && value != "pending" && value != "failed" && value != "partial" {
+			if !ok || value != "fresh" && value != "pending" && value != "failed" && value != "superseded" && value != "partial" {
 				out.State, out.Reason = "invalid", "unknown live tier state"
 				return out
 			}

@@ -14,7 +14,7 @@ import (
 )
 
 func TestEditConsumerGCXBusyKeepsNamedWitnessOpen(t *testing.T) {
-	const busy = "expensive analysis already running; retry after it completes"
+	const busy = `expensive analysis already running ("dead_code", started 0s ago); retry after 5s`
 	const dead = `{"dead_code":[],"total":0,"truncated":false}`
 	const nativeDead = "GCX1 tool=analyze.dead_code fields=id,kind,name,path,line,reason count=0\n"
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

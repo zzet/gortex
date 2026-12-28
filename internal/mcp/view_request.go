@@ -9,9 +9,11 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -86,6 +88,12 @@ type requestView struct {
 	// core reader falls back to the base corpus.
 	checkoutRouteBuilding bool
 	checkoutRouteBehind   bool
+	// olderThanTextLook is set when a text search was answered from files that
+	// the checkout's first look after a restart or a park found, and this view
+	// was selected before it. selectedAgain marks the view that took its place
+	// (searchAgainAfterFirstLook).
+	olderThanTextLook atomic.Bool
+	selectedAgain     bool
 	// Whole-checkout pending reads must bind the projections that justified
 	// selection before their withdrawn stack can claim exactness.
 	pendingGraphProjectionKeys []string
@@ -385,17 +393,19 @@ var viewSelectorFields = map[string]bool{
 	"kind": true, "graph_id": true, "checkout_id": true, "value": true, "path": true,
 }
 
-// viewSelectorSchema is the single public schema for the request-level view
-// selector. Each branch mirrors ParseSelector's field ownership, so clients
-// can construct a valid selector without guessing which identifiers combine.
-func viewSelectorSchema() map[string]any {
-	kind := func(value string) map[string]any {
-		return map[string]any{"type": "string", "const": value}
-	}
-	text := func(description string) map[string]any {
-		return map[string]any{"type": "string", "minLength": 1, "description": description}
+// viewSelectorSchemaFor lists the accepted fields once by default. Only an
+// explicit full_schema request expands ParseSelector's per-kind constraints.
+func viewSelectorSchemaFor(spec facadeOperationSpec, full bool) map[string]any {
+	// Even open subscription schemas have a closed view object. Only
+	// change_session rejects freshness controls inside that object.
+	var freshness map[string]any
+	if spec.Legacy != changeToolName {
+		freshness = requestFreshnessSchemaProperties(false)
 	}
 	object := func(properties map[string]any, required ...string) map[string]any {
+		for name, property := range freshness {
+			properties[name] = property
+		}
 		schema := map[string]any{
 			"type":                 "object",
 			"properties":           properties,
@@ -406,14 +416,39 @@ func viewSelectorSchema() map[string]any {
 		}
 		return schema
 	}
+	if !full {
+		properties := make(map[string]any, len(viewSelectorFields)+len(freshness))
+		for name := range viewSelectorFields {
+			properties[name] = map[string]any{"type": "string"}
+		}
+		properties["kind"].(map[string]any)["enum"] = []graphview.SelectorKind{
+			graphview.SelectorAuto, graphview.SelectorBase, graphview.SelectorWorktree, graphview.SelectorGitRef, graphview.SelectorCommit,
+		}
+		schema := object(properties)
+		schema["description"] = `Default auto. Kind rules: capabilities(domain,operation,detail:"full_schema").`
+		return schema
+	}
+
+	kind := func(value string) map[string]any {
+		return map[string]any{"type": "string", "const": value}
+	}
+	text := func(description string) map[string]any {
+		return map[string]any{"type": "string", "minLength": 1, "description": description}
+	}
+	description := "Select the graph view for this request; omit it (or use auto) to resolve from the session workspace."
+	base := "Dedicated graph identifier. Reads its indexed graph."
+	if freshness != nil {
+		description += " Dedicated checkout CWDs read the indexed corpus; require_exact alone does not require working-copy freshness."
+		base += " Omit require_fresh and wait_deadline to accept the indexed graph. Strict working-copy freshness is unavailable for committed bases."
+	}
 	return map[string]any{
 		"type":        "object",
-		"description": "Select the graph view for this request; omit it (or use auto) to resolve from the session workspace. Dedicated checkout CWDs read the indexed corpus; require_exact alone does not require working-copy freshness.",
+		"description": description,
 		"oneOf": []any{
 			object(map[string]any{"kind": kind(string(graphview.SelectorAuto))}),
 			object(map[string]any{
 				"kind":     kind(string(graphview.SelectorBase)),
-				"graph_id": text("Dedicated graph identifier. Reads its indexed graph; omit require_fresh and wait_deadline to accept that graph. Strict working-copy freshness is unavailable for committed bases."),
+				"graph_id": text(base),
 			}, "kind", "graph_id"),
 			object(map[string]any{
 				"kind":        kind(string(graphview.SelectorWorktree)),
@@ -431,14 +466,14 @@ func viewSelectorSchema() map[string]any {
 			object(map[string]any{
 				"kind":     kind(string(graphview.SelectorCommit)),
 				"graph_id": text("Optional dedicated graph identifier."),
-				"value":    text("Full lowercase Git object identifier."),
+				"value":    text("Lowercase Git commit id: full, or an unambiguous prefix of at least 7 digits."),
 			}, "kind", "value"),
 		},
 	}
 }
 
-// compactViewSelectorSchema keeps tools/list bounded. The exact conditional
-// selector contract is available per operation through capabilities.
+// compactViewSelectorSchema keeps tools/list bounded. capabilities publishes
+// typed view fields with schema and per-kind constraints with full_schema.
 func compactViewSelectorSchema() map[string]any {
 	return map[string]any{"type": "object"}
 }
@@ -477,6 +512,9 @@ func takeViewSelector(req *mcp.CallToolRequest) (graphview.Selector, error) {
 	if raw == nil {
 		return auto, nil
 	}
+	if err := liftViewFreshnessArgs(req, raw); err != nil {
+		return graphview.Selector{}, err
+	}
 	obj, ok := raw.(map[string]any)
 	if !ok {
 		return graphview.Selector{}, graphview.NewViewError(graphview.CodeInvalidViewSelector,
@@ -484,9 +522,12 @@ func takeViewSelector(req *mcp.CallToolRequest) (graphview.Selector, error) {
 	}
 	fields := make(map[string]string, len(obj))
 	for name, value := range obj {
+		if _, lifted := requestFreshnessArgKeys[name]; lifted {
+			continue
+		}
 		if !viewSelectorFields[name] {
 			return graphview.Selector{}, graphview.NewViewError(graphview.CodeInvalidViewSelector,
-				fmt.Sprintf("the view argument has no field %q", name))
+				fmt.Sprintf("the view argument has no field %q; it takes kind, graph_id, checkout_id, path, and value", name))
 		}
 		text, ok := value.(string)
 		if !ok {
@@ -506,6 +547,32 @@ func takeViewSelector(req *mcp.CallToolRequest) (graphview.Selector, error) {
 		}
 	}
 	return graphview.ParseSelectorWithPath(fields["kind"], fields["graph_id"], fields["checkout_id"], fields["value"], fields["path"])
+}
+
+// liftViewFreshnessArgs moves freshness knobs written inside view to the top
+// level of the request. They describe the view, so callers put them there, but
+// every reader after this point looks at the request, and view is gone by then.
+// A knob that disagrees with one sent elsewhere is refused rather than ranked.
+func liftViewFreshnessArgs(req *mcp.CallToolRequest, view any) error {
+	fields, _ := view.(map[string]any)
+	args := req.GetArguments()
+	for _, name := range requestFreshnessArgNames {
+		value, present := fields[name]
+		if !present || value == nil {
+			continue
+		}
+		if name == requireExactArgName || name == requireFreshArgName {
+			if _, ok := value.(bool); !ok {
+				return graphview.NewViewError(graphview.CodeInvalidViewSelector, fmt.Sprintf("%s must be a boolean", name))
+			}
+		}
+		if other, sent := requestRawArg(req, name); sent && other != nil && !reflect.DeepEqual(other, value) {
+			return graphview.NewViewError(graphview.CodeSelectorConflict,
+				fmt.Sprintf("view.%s disagrees with the request's own %s; send it once", name, name))
+		}
+		args[name] = value
+	}
+	return nil
 }
 
 // requestViewPolicy carries the operation-level guarantees that affect view
@@ -2412,7 +2479,8 @@ func (s *Server) materializeRequestView(
 	}
 	// A query of a routed worktree is a use: a primary base advance left
 	// pending for this checkout's next use is applied now (a no-op when
-	// nothing is pending).
+	// nothing is pending), and a worktree that nothing has watched since the
+	// daemon started is looked at again. This answer waits for neither.
 	if s.lifecycle != nil {
 		s.lifecycle.NoteCheckoutUse(checkout.CheckoutID, "view requested")
 	}
@@ -2725,7 +2793,20 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 	// the whole read is over and the pin is still held.
 	s.markBaseCorpusChange(view)
 	fields := viewRiderFields(view)
+	applyProvenFreshness(res, fields)
 	res = mergeFreshnessResultMeta(res, fields)
+	if res != nil && res.Meta != nil {
+		if combined, ok := res.Meta.AdditionalFields["freshness"].(map[string]any); ok {
+			if fresh, ok := combined["fresh"].(bool); ok && !fresh {
+				if cur, ok := fields["fresh"].(bool); ok && cur {
+					fields["fresh"] = false
+					if reason, _ := combined["fresh_reason"].(string); reason != "" {
+						fields["fresh_reason"] = reason
+					}
+				}
+			}
+		}
+	}
 	text, ok := singleTextContent(res)
 	if !ok || text == "" {
 		return res
@@ -2750,6 +2831,8 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 		for name, value := range fields {
 			rider[name] = value
 		}
+		reconcileFreshnessConsistency(rider)
+		res = syncReconciledFreshnessMeta(res, rider)
 		asObj["freshness"] = rider
 		body, err := json.Marshal(asObj)
 		if err != nil {

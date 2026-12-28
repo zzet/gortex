@@ -13,6 +13,7 @@ import (
 	"github.com/zzet/gortex/internal/contracts"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/reach"
 	"go.uber.org/zap"
 )
 
@@ -31,6 +32,9 @@ func detectDiffError(err error, repoRoot string) *mcp.CallToolResult {
 	}
 	return mcp.NewToolResultError(err.Error())
 }
+
+const detectWaitOptions = `require_fresh:true, freshness_scope:"relations" and a future RFC3339 wait_deadline`
+const detectWaitHint = "For current symbols, repeat this call with " + detectWaitOptions + "."
 
 func (s *Server) registerAnalysisTools() {
 	s.addTool(
@@ -63,14 +67,16 @@ func (s *Server) registerAnalysisTools() {
 
 	s.addTool(
 		mcp.NewTool("detect_changes",
-			mcp.WithDescription("Map Git changes to symbols and analyze impact. Check changed_files and file_changes even when changed_symbols is empty. Ignored files are excluded; only unstaged and all include untracked files."),
-			mcp.WithString("scope", mcp.Description("unstaged (default), staged, all, or compare")),
+			mcp.WithDescription("Map Git changes to symbols and impact; wait using after_receipt or after_transaction. Check changed_files even without symbols. Only unstaged/all include untracked; ignored files are excluded."),
+			mcp.WithString("scope", mcp.Description("unstaged, staged, all, or compare. Defaults to compare with base_ref, otherwise unstaged.")),
 			mcp.WithString("path", mcp.Description("One literal file in the selected working tree (either path of a rename).")),
-			mcp.WithString("base_ref", mcp.Description("Branch/commit for compare scope (default: main)")),
+			mcp.WithString("base_ref", mcp.Description("Branch/commit for compare scope (default: main). Omit scope or set it to compare.")),
 			mcp.WithString("repo", mcp.Description("Repository prefix or path (multi-repo mode); defaults to the lone tracked repo or the session's cwd-bound repo")),
 			mcp.WithBoolean("summary_only", mcp.Description("Return only by_depth_counts and drop the per-depth row lists — the cheapest blast-radius shape.")),
-			mcp.WithNumber("offset", mcp.Description("Skip this many affected rows (depth order) before returning by_depth — pairs with limit to page a large blast radius.")),
+			mcp.WithNumber("offset", mcp.Description("Skip affected rows in depth order; page by_depth with limit.")),
 			mcp.WithNumber("limit", mcp.Description("Max affected rows to return in by_depth (default 100). by_depth_counts always reports the full per-depth totals.")),
+			mcp.WithString("after_receipt", mcp.Description("Wait for mutation_receipt or reindex_receipt (5s or wait_deadline).")),
+			mcp.WithString("after_transaction", mcp.Description("Wait for a batch transaction_id instead.")),
 			mcp.WithString("answer_deadline", mcp.Description("Opt-in RFC3339 deadline: past it, return a partial (complete:false, files_pending:true) and cancel. Set after wait_deadline.")),
 			withCompactParam(),
 		),
@@ -92,7 +98,7 @@ func (s *Server) registerAnalysisTools() {
 			mcp.WithString("query", mcp.Description("Literal substring (case-sensitive) to search for — or a regular expression when regexp=true.")),
 			mcp.WithBoolean("regexp", mcp.Description("Treat query as a regular expression instead of a literal substring. An invalid pattern is returned as a tool error. Default false.")),
 			mcp.WithNumber("limit", mcp.Description("Max matching lines to return (default 100, capped at 1000). A bound result sets _truncated_by_limit.")),
-			mcp.WithString("path", mcp.Description("Restrict matches to one or more sub-paths (comma-separated) -- a monorepo-service slice. Anchored, slash-segment-boundary prefixes relative to the repo root.")),
+			mcp.WithString("path", mcp.Description(searchPathDescription)),
 			mcp.WithString("repo", mcp.Description("Restrict matches to a single repository prefix.")),
 			mcp.WithString("project", mcp.Description("Restrict matches to repositories in a specific project.")),
 			mcp.WithString("workspace", mcp.Description("Restrict matches to the active workspace slug; daemon sessions may only name their own workspace.")),
@@ -390,6 +396,25 @@ func (s *Server) handleDetectChanges(ctx context.Context, req mcp.CallToolReques
 	if err != nil {
 		return NewStructuredErrorResult(StructuredError{ErrorCode: ErrCodeInvalidArgument, Message: err.Error()}), nil
 	}
+	if detectPublicationRequested(req) {
+		publication, _ := ctx.Value(detectPublicationKey{}).(*detectPublication)
+		if publication == nil {
+			// Embedded handlers can run without request middleware. Never wait
+			// through an already selected reader on that path.
+			if requestViewFromContext(ctx) != nil {
+				return invalidDetectPublication("publication must be awaited before view selection"), nil
+			}
+			var refusal *mcp.CallToolResult
+			publication, refusal = s.prepareDetectPublication(ctx, req, takeRequestFreshness(&req))
+			if refusal != nil {
+				return refusal, nil
+			}
+			ctx = context.WithValue(ctx, detectPublicationKey{}, publication)
+		}
+		if target != publication.target || !s.detectPublicationScopeCurrent(ctx) {
+			return invalidDetectPublication("selected repository or checkout changed during the publication wait"), nil
+		}
+	}
 	if result, answered := s.detectChangesByDeadline(ctx, req, target); answered {
 		return result, nil
 	}
@@ -445,14 +470,17 @@ func checkoutGraphStatus(ctx context.Context, pending bool, freshnessErr error) 
 }
 
 func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, target detectTarget) (*mcp.CallToolResult, error) {
-	scope := req.GetString("scope", "unstaged")
-	baseRef := req.GetString("base_ref", "main")
+	scope, baseRef := target.scope, target.baseRef
 	repoRoot, repoPrefix := target.root, target.prefix
 	budget := newDetectBudget(ctx)
 	control := checkoutControlFromContext(ctx)
 	checkoutScoped := control != nil && control.CheckoutScoped
+	publication, _ := ctx.Value(detectPublicationKey{}).(*detectPublication)
 	var freshness requestFreshness
-	if !checkoutScoped {
+	if publication != nil {
+		freshness = publication.freshness
+		budget.add(detectPhaseFreshness, publication.waited)
+	} else if !checkoutScoped {
 		// Capture the admitted deadline before Git discovery or diffing can outlast it.
 		freshness = takeRequestFreshness(&req)
 	}
@@ -464,10 +492,16 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	var freshnessErr error
 	var label relationFreshness
 	var keys []string
-	var deadline time.Time
+	var relationsBy time.Time
 	var diff *analysis.DiffResult
 	var err error
-	if checkoutScoped {
+	if publication != nil && publication.status != mutationGraphFresh {
+		// The requested write did not publish. Only Git can answer.
+		pending = publication.status == mutationGraphPending
+		if !pending {
+			freshnessErr = fmt.Errorf("requested publication %s", publication.status)
+		}
+	} else if checkoutScoped {
 		started := time.Now()
 		pending, freshnessErr = s.mutationFreshnessSummaryForRepos(ctx, repoPrefix)
 		budget.record(detectPhaseFreshness, started)
@@ -482,11 +516,21 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		// Keep untracked paths out of relation waits, while retaining both
 		// sides of a tracked rename.
 		keys = detectFreshnessKeys(repoPrefix, diff)
-		deadline = budget.bound(relationWaitDeadline(ctx, freshness))
+		// The walk's own relation wait (detectCompute) ends at the same time.
+		relationsBy = relationWaitDeadline(ctx, freshness)
 		if len(keys) > 0 {
-			label = s.awaitRelationFreshness(ctx, nil, keys, deadline)
+			label = s.awaitRelationFreshness(ctx, nil, keys, budget.bound(relationsBy))
 			if freshness.requireFresh && label.state != "" {
 				return label.requireFreshError(), nil
+			}
+		}
+		if freshness.requireFresh {
+			// The witnesses taken before the handler predate this wait: an edit
+			// published during it would void them, although the read below
+			// starts from the graph that holds it.
+			var release func()
+			if ctx, release = s.captureExplicitFreshness(ctx, req); release != nil {
+				defer release()
 			}
 		}
 	}
@@ -496,8 +540,10 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			return detectDiffError(err, repoRoot), nil
 		}
 	}
-	var unjoined []string
+	graphStatus, graphDetail := checkoutGraphStatus(ctx, pending, freshnessErr)
+	var unjoined, symbolIDs []string
 	respond := func(result map[string]any) (*mcp.CallToolResult, error) {
+		result["impact_seed_ids"] = symbolIDs
 		if target.file != "" {
 			result["target_file"] = target.file
 		}
@@ -515,8 +561,12 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			result["barrier_wait_ms"] = label.waited.Milliseconds()
 			label.apply(result)
 			budget.add(detectPhaseFreshness, label.waited)
+			if label.state == "pending" {
+				result["detail"] = detectWaitHint
+			}
 		}
 		result["timings_ms"] = budget.timingsMS()
+		publication.apply(result, graphStatus == "pending" || label.state == "pending")
 		var res *mcp.CallToolResult
 		var err error
 		if isCompact(req) {
@@ -527,25 +577,46 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			res, err = s.respondJSONOrTOON(ctx, req, result)
 		}
 		res = label.decorate(res)
+		if err == nil && !checkoutScoped && freshness.requireFresh && !isCompact(req) && label.state == "" && result["complete"] == true {
+			res = s.proveConsumerFreshness(ctx, req, freshness, symbolIDs, keys, label.waited, res)
+		}
 		s.logDetect(repoPrefix, scope, result, budget)
 		return res, err
 	}
 	reader := s.readerFor(ctx)
-	graphStatus, graphDetail := checkoutGraphStatus(ctx, pending, freshnessErr)
 	if graphStatus != "ready" {
 		// Git can still report file changes, but stale/base symbols must not
 		// impersonate the selected checkout's changed symbols or impact.
 		reader = nil
 	}
 
+	comp := &detectComputation{diff: diff}
+	var coalesced bool
+	var coalescedAge time.Duration
 	if reader != nil {
-		joined, rest, err := s.detectLower(ctx, budget, reader, repoPrefix, diff)
+		// The symbol join and impact walk are shared with identical calls
+		// already running (detect_singleflight.go).
+		key, shareable := s.detectFlightKeyFor(ctx, checkoutScoped, repoRoot, repoPrefix, scope, baseRef, freshness.requireFresh, diff)
+		var err error
+		comp, coalesced, coalescedAge, err = s.detectComputeShared(ctx, budget, key, shareable, detectComputeInput{
+			reader: reader, repoPrefix: repoPrefix, diff: diff,
+			canonical: !checkoutScoped, keys: keys, relationsBy: relationsBy, freshness: freshness,
+		})
 		if err != nil {
 			return detectDiffError(err, repoRoot), nil
 		}
-		diff, unjoined = joined, rest
+		diff = comp.diff
 	}
+	unjoined = comp.unjoined
 	loweringTruncated := len(unjoined) > 0
+	// Only a call that joined another's computation says so; the caller that
+	// started it answers exactly as an unshared call does.
+	markCoalesced := func(result map[string]any) {
+		if coalesced {
+			result["coalesced"] = true
+			result["coalesced_age_ms"] = coalescedAge.Milliseconds()
+		}
+	}
 
 	changedFiles := diff.ChangedFiles
 	if changedFiles == nil {
@@ -558,11 +629,13 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	if fileChanges == nil {
 		fileChanges = []analysis.FileChange{}
 	}
-	// Run impact analysis strictly on tracked changed symbols: untracked files
-	// are reported in changed_files/file_changes/changed_symbols but never
-	// seed impact traversal or relation-freshness waits.
-	change := diffPrediction(repoPrefix, diff)
-	symbolIDs := change.impactIDs
+	// Without a graph reader the Git diff is file-only, so there are no seeds.
+	// Untracked files and symbols stay in the inventory but never seed the
+	// impact walk or relation-freshness waits.
+	symbolIDs = comp.impactIDs
+	if symbolIDs == nil {
+		symbolIDs = []string{}
+	}
 	counts := func(affected int) map[string]int {
 		return map[string]int{
 			"repos":        1,
@@ -573,6 +646,9 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 		}
 	}
 	if graphStatus != "ready" {
+		if graphStatus == "pending" && !requestBoolArg(&req, requireFreshArgName) {
+			graphDetail += ". " + detectWaitHint
+		}
 		return respond(map[string]any{
 			"changed_symbols": []any{}, "changed_files": changedFiles, "file_changes": fileChanges,
 			"risk": "UNKNOWN", "complete": false, "graph_status": graphStatus,
@@ -615,7 +691,11 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			result["risk"] = "UNKNOWN"
 			result["complete"] = false
 			result["summary"] = fmt.Sprintf("%d changed file(s); symbol mapping stopped at its time budget before any symbol was joined — see unjoined_files", len(changedFiles))
+			if coalesced && comp.waitCut {
+				result["summary"] = fmt.Sprintf("%d changed file(s); this call joined an identical detect still running, which did not finish before this call's deadline — see unjoined_files", len(changedFiles))
+			}
 		}
+		markCoalesced(result)
 		return respond(result)
 	}
 
@@ -643,25 +723,29 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			detectResult["risk"] = "UNKNOWN"
 			detectResult["summary"] = "symbol mapping stopped at its time budget before all tracked files were joined — see unjoined_files"
 		}
+		markCoalesced(detectResult)
 		return respond(detectResult)
 	}
 	if !checkoutScoped {
-		// The walk reads the changed symbols' callers, and an edit outside
-		// the diff (a staged or compare scope leaves the working tree out)
-		// can be changing those. They share what is left of the budget.
-		label = label.merge(s.awaitRelationFreshness(ctx, symbolIDs, keys, deadline))
+		// The walk waited for edits that can change the changed symbols'
+		// callers (detectCompute). A call that joined another's walk also
+		// labels what is lagging now, in its own scope.
+		label = label.merge(comp.walkLabel)
+		if coalesced {
+			label = label.merge(s.freshnessFor(ctx, "relations", symbolIDs, keys))
+		}
 		if freshness.requireFresh && label.state != "" {
 			return label.requireFreshError(), nil
 		}
 	}
-
-	walkCtx, waits := withImpactCoordinationWaits(impactWalkContext(ctx, freshness))
-	impact, enrichment, err := s.analyzeDiffImpactBudget(walkCtx, budget, change)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+	impact, enrichment := comp.impact, comp.enrichment
+	if impact == nil {
+		// Only a require_fresh walk stops before impact, and the label check
+		// above has refused it; keep the refusal if that ever changes.
+		return label.requireFreshError(), nil
 	}
 	if !checkoutScoped {
-		if waits.cutShort() && ctx.Err() == nil {
+		if comp.cutShort && ctx.Err() == nil {
 			label = label.publicationPending()
 		}
 		if impact.Pending {
@@ -705,6 +789,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 	if len(impact.Boundaries) > 0 {
 		detectResult["boundaries"] = impact.Boundaries[:min(detectMaxBoundaries, len(impact.Boundaries))]
 	}
+	markCoalesced(detectResult)
 	applyImpactDepthPaging(detectResult, impact.ByDepth,
 		req.GetBool("summary_only", false),
 		req.GetInt("offset", 0),
@@ -774,6 +859,9 @@ func (s *Server) logDetect(repo, scope string, result map[string]any, budget *de
 			zap.Any("counts", result["counts"]),
 			zap.Strings("budget_hits", budget.budgetHits()),
 			zap.Any("timings_ms", timings),
+			zap.Any("coalesced", result["coalesced"]),
+			zap.Int64("flights_started", s.detectFlights.started.Load()),
+			zap.Int64("calls_coalesced", s.detectFlights.coalesced.Load()),
 		)
 	}
 }
@@ -894,6 +982,7 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	// Wait briefly for the edits these symbols' relations depend on, then
 	// answer; whatever is still lagging is labelled, not refused.
 	freshness := takeRequestFreshness(&req)
+	started := time.Now()
 	label := s.awaitImpactRelationFreshness(ctx, ids, freshness)
 	if freshness.requireFresh && label.state != "" {
 		return label.requireFreshError(), nil
@@ -908,11 +997,32 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	communities, processes := s.tryImpactAnalysisSnapshots()
 	walkCtx := impactWalkContext(impactCtx, freshness)
 	impactReader := s.readerFor(walkCtx)
+	known, unknown := splitUnresolvedImpactIDs(impactReader, ids)
+	// A save can take a symbol away and bring it back, so an id that is missing
+	// is looked up again once no save is running.
+	if len(unknown) > 0 && reach.AwaitMutations(walkCtx) {
+		if ids, ambiguous = s.resolveImpactTargets(ctx, ids); ambiguous != nil {
+			return s.symbolDisambiguationResult(ctx, req, "explain_change_impact", ambiguous.name, ambiguous.candidates)
+		}
+		impactReader = s.readerFor(walkCtx)
+		known, unknown = splitUnresolvedImpactIDs(impactReader, ids)
+	}
 	// An id still waiting on a pending edit is labelled by the barrier, not
-	// reported as unknown.
+	// reported as unknown. Neither is one that a running save or the limit kept
+	// from being read.
 	var unresolved []string
-	if label.state == "" {
-		ids, unresolved = splitUnresolvedImpactIDs(impactReader, ids)
+	if label.state == "" && !waits.cutShort() && impactCtx.Err() == nil {
+		ids, unresolved = known, unknown
+	}
+	if !freshness.requireFresh && !freshness.hasDeadline {
+		// A save holds the gate for seconds. Beyond the usual wait, read what is
+		// there and say that a save was running. The last part of the deadline
+		// is spent only on a walk that found no callers.
+		deadline := started.Add(relationFreshnessWait)
+		if retry := time.Now().Add(reach.HeldRetryWait); retry.After(deadline) {
+			deadline = retry
+		}
+		walkCtx = reach.WithCoordinationDeadline(walkCtx, deadline)
 	}
 	if impactTargetFileFromContext(ctx) == "" {
 		if refusal := refuseBindingImpactTargets(walkCtx, impactReader, ids); refusal != nil {
@@ -931,6 +1041,19 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 	}
 	if freshness.requireFresh && (label.publishing || label.catchingUp) {
 		return label.requireFreshError(), nil
+	}
+
+	// Contract impact — if any of the changed symbols is referenced
+	// as a request/response body by a declared contract, surface the
+	// full list so the reviewer sees "this struct backs N routes"
+	// before the edit lands. Live validate pass runs on the affected
+	// contracts so existing breaking drift is reported alongside the
+	// pending-change blast radius.
+	ci := s.computeContractImpactContext(impactCtx, ids)
+	if ci == nil && impactCtx.Err() != nil {
+		if refusal := shortenImpactAtLimit(ctx, impact); refusal != nil {
+			return refusal, nil
+		}
 	}
 
 	result := map[string]any{
@@ -983,24 +1106,15 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		}
 	}
 
-	// Contract impact — if any of the changed symbols is referenced
-	// as a request/response body by a declared contract, surface the
-	// full list so the reviewer sees "this struct backs N routes"
-	// before the edit lands. Live validate pass runs on the affected
-	// contracts so existing breaking drift is reported alongside the
-	// pending-change blast radius.
-	if impactCtx.Err() == nil {
-		ci := s.computeContractImpactContext(impactCtx, ids)
-		if status := contractConsumerStatusFromContext(impactCtx); status != nil && status.consulted {
-			result["contract_analysis"] = optionalContractFacts(status)
-		}
-		if ci != nil {
-			result["contract_impact"] = ci
-			if ci.Breaking > 0 && (impact.Risk == analysis.RiskLow || impact.Risk == analysis.RiskMedium) {
-				impact.Risk = analysis.RiskHigh
-				impact.RefreshSummary()
-				result["contract_risk_upgrade"] = "risk raised to HIGH — type is a contract boundary with breaking drift"
-			}
+	if status := contractConsumerStatusFromContext(ctx); status != nil && status.consulted {
+		result["contract_analysis"] = optionalContractFacts(status)
+	}
+	if ci != nil {
+		result["contract_impact"] = ci
+		if ci.Breaking > 0 && (impact.Risk == analysis.RiskLow || impact.Risk == analysis.RiskMedium) {
+			impact.Risk = analysis.RiskHigh
+			impact.RefreshSummary()
+			result["contract_risk_upgrade"] = "risk raised to HIGH — type is a contract boundary with breaking drift"
 		}
 	}
 	if len(unresolved) > 0 && impact.Risk == analysis.RiskLow {
@@ -1027,6 +1141,8 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		}
 	}
 
+	s.fitImpactResult(ctx, req, result, label, max(0, req.GetInt("offset", 0)))
+
 	var res *mcp.CallToolResult
 	switch {
 	case s.isGCX(ctx, req):
@@ -1041,6 +1157,38 @@ func (s *Server) handleEnhancedChangeImpact(ctx context.Context, req mcp.CallToo
 		res, err = s.respondJSONOrTOON(ctx, req, result)
 	}
 	return label.decorate(res), err
+}
+
+// shortenImpactAtLimit marks an impact whose own limit ran out before its
+// contract section was done. While the request itself is still live it also
+// drops the read errors that limit left behind: the marked answer already says
+// it is partial, and the middleware would replace it with the bare error.
+// A request that requires contracts gets the refusal returned here instead.
+func shortenImpactAtLimit(ctx context.Context, impact *analysis.ImpactResult) *mcp.CallToolResult {
+	impact.Truncated, impact.LowerBound = true, true
+	if impact.Risk == analysis.RiskLow {
+		impact.Risk = analysis.RiskMedium
+	}
+	impact.RefreshSummary()
+	if ctx.Err() != nil {
+		return nil
+	}
+	dropContractCoreDeadline(ctx)
+	contractAnalysisFromContext(ctx).dropDeadline()
+	status := contractConsumerStatusFromContext(ctx)
+	if status == nil || !status.consulted {
+		return nil
+	}
+	status.state, status.reason, status.fresh = graphview.StateIncomplete, "deadline_exceeded", false
+	if status.mode != contractConsumerRequired {
+		return nil
+	}
+	return NewStructuredErrorResult(StructuredError{
+		ErrorCode: ErrorCode(graphview.CodeRequiredCapabilityIncomplete),
+		Message:   "the time limit of the impact analysis ran out before its graph.contracts section was done; retry",
+		Retriable: true,
+		Data:      map[string]any{"capability": graphview.CapContracts, "state": status.state, "reason": status.reason},
+	})
 }
 
 // A single observed community proves locality only when every member is

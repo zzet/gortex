@@ -39,6 +39,19 @@ func TestReplaceFileReplacesAnExistingDestination(t *testing.T) {
 	}
 }
 
+func TestReadFileReturnsContentAndReportsAMissingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(path, []byte("content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := ReadFile(path); err != nil || string(data) != "content" {
+		t.Fatalf("ReadFile = %q, %v", data, err)
+	}
+	if _, err := ReadFile(path + ".missing"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadFile of a missing file = %v, want os.ErrNotExist", err)
+	}
+}
+
 // TestReplaceFileSurvivesConcurrentReplacers commits the same destination from
 // many goroutines at once. On Windows a replace whose destination another
 // goroutine is replacing or reading fails with a sharing violation, so every

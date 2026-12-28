@@ -41,16 +41,16 @@ func TestSQLiteReindexEdgesKindChangeRemovesOldIdentity(t *testing.T) {
 
 	var oldRows, newRows, sourceRows int
 	require.NoError(t, store.db.QueryRow(`
-SELECT COUNT(*) FROM edges
+SELECT COUNT(*) FROM edges_text
 WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ?`,
 		edge.From, oldTo, string(oldKind), edge.FilePath, edge.Line,
 	).Scan(&oldRows))
 	require.NoError(t, store.db.QueryRow(`
-SELECT COUNT(*) FROM edges
+SELECT COUNT(*) FROM edges_text
 WHERE from_id = ? AND to_id = ? AND kind = ? AND file_path = ? AND line = ?`,
 		edge.From, edge.To, string(edge.Kind), edge.FilePath, edge.Line,
 	).Scan(&newRows))
-	require.NoError(t, store.db.QueryRow(`SELECT COUNT(*) FROM edges WHERE from_id = ?`, edge.From).Scan(&sourceRows))
+	require.NoError(t, store.db.QueryRow(`SELECT COUNT(*) FROM edges_text WHERE from_id = ?`, edge.From).Scan(&sourceRows))
 	require.Zero(t, oldRows, "old unresolved Reads identity must be deleted")
 	require.Equal(t, 1, newRows, "new References identity must exist exactly once")
 	require.Equal(t, 1, sourceRows, "kind change must not leave a duplicate source row")

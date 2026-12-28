@@ -67,6 +67,7 @@ func TestProxyStdioHelper(t *testing.T) {
 type proxyStdioDispatcher struct {
 	mu       sync.Mutex
 	methods  []string
+	callCWD  string // _meta.cwd of the last tools/call
 	writers  map[string]func([]byte) error
 	sessions atomic.Int32
 }
@@ -88,6 +89,9 @@ func (d *proxyStdioDispatcher) Dispatch(ctx context.Context, sess *daemon.Sessio
 		Method string          `json:"method"`
 		Params struct {
 			Notifications json.RawMessage `json:"notifications"`
+			Meta          struct {
+				CWD string `json:"cwd"`
+			} `json:"_meta"`
 		} `json:"params"`
 	}
 	if err := json.Unmarshal(frame, &request); err != nil {
@@ -95,6 +99,9 @@ func (d *proxyStdioDispatcher) Dispatch(ctx context.Context, sess *daemon.Sessio
 	}
 	d.mu.Lock()
 	d.methods = append(d.methods, request.Method)
+	if request.Method == "tools/call" {
+		d.callCWD = request.Params.Meta.CWD
+	}
 	write := d.writers[sess.ID]
 	d.mu.Unlock()
 	if len(request.ID) == 0 {
@@ -139,6 +146,12 @@ func (d *proxyStdioDispatcher) Dispatch(ctx context.Context, sess *daemon.Sessio
 		return nil, ctx.Err()
 	}
 	return json.Marshal(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result})
+}
+
+func (d *proxyStdioDispatcher) lastCallCWD() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.callCWD
 }
 
 func (d *proxyStdioDispatcher) snapshot() []string {
@@ -195,12 +208,20 @@ type proxyStdioDriver struct {
 
 func startProxyStdioDriver(t *testing.T, socket string) *proxyStdioDriver {
 	t.Helper()
+	return startProxyStdioDriverIn(t, socket, "")
+}
+
+// startProxyStdioDriverIn starts the process in dir, or in the test's own
+// directory when dir is empty.
+func startProxyStdioDriverIn(t *testing.T, socket, dir string) *proxyStdioDriver {
+	t.Helper()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(executable, "-test.run=^TestProxyStdioHelper$")
 	cmd.Env = append(os.Environ(), "GORTEX_TEST_PROXY_STDIO_SOCKET="+socket)
+	cmd.Dir = dir
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

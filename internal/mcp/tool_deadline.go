@@ -21,6 +21,7 @@ import (
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/localizationauth"
 	"github.com/zzet/gortex/internal/viewmetrics"
 )
 
@@ -122,7 +123,9 @@ func boundHandler[Req, Res any](
 	panicked func(recovered any) (Res, error),
 ) func(context.Context, Req) (Res, error) {
 	return func(ctx context.Context, req Req) (Res, error) {
-		timeout := s.toolCallTimeout()
+		// A tool call carries its budget class (runBoundToolHandler); long
+		// calls get the long bound, everything else the default one.
+		timeout := toolCallBudgetTimeout(ctx, s.toolCallTimeout())
 		if timeout <= 0 {
 			return h(ctx, req)
 		}
@@ -192,10 +195,7 @@ func boundHandler[Req, Res any](
 
 		select {
 		case got := <-done:
-			// A continuation may have finished at the same time its handler
-			// budget expired. The ready result cannot authorize a session
-			// transition after the child deadline, even with a live parent.
-			if kind == "tool" && name == "explore" && localizationContinuationChildExpired(ctx, callCtx) {
+			if kind == "tool" && finishedToolResultExpired(ctx, callCtx, name) {
 				if err := ctx.Err(); err != nil {
 					var zero Res
 					return zero, err
@@ -573,6 +573,21 @@ func abandonedToolMessage(name string, timeout time.Duration, verdict mutationCo
 	return base
 }
 
+// When both select arms are ready, localization still guards its session
+// transition. Batch hooks only observe the race: suppress a late receipt,
+// never replace the result that an unhooked caller would have received.
+func finishedToolResultExpired(parent, child context.Context, name string) bool {
+	switch name {
+	case "explore":
+		return localizationContinuationChildExpired(parent, child)
+	case "edit", "batch_edit":
+		if window, _ := parent.Value(batchReceiptKey{}).(*batchReplyWindow); window != nil {
+			window.late = receiptDeadlineExpired(child)
+		}
+	}
+	return false
+}
+
 func (s *Server) boundToolHandler(h mcpserver.ToolHandlerFunc) mcpserver.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if s != nil && measuredSourceEdit(req) {
@@ -589,6 +604,20 @@ func (s *Server) boundToolHandler(h mcpserver.ToolHandlerFunc) mcpserver.ToolHan
 }
 
 func (s *Server) runAcknowledgedEdit(ctx context.Context, req mcp.CallToolRequest, h mcpserver.ToolHandlerFunc) (result *mcp.CallToolResult, err error) {
+	// Strip the reserved hook argument before validation, logging and facade
+	// lowering. Only the accepted outer reply may publish, never a detached
+	// committer that finishes after the deadline response.
+	if req.Params.Name == "edit" || req.Params.Name == "batch_edit" {
+		if claim := localizationauth.TakeBatch(req.Params.Name, req.GetArguments()); claim != nil {
+			window := &batchReplyWindow{}
+			ctx = context.WithValue(ctx, batchReceiptKey{}, window)
+			defer func() {
+				if err == nil {
+					window.publishBatchReceipt(ctx, claim, result)
+				}
+			}()
+		}
+	}
 	if s.editAckConfigErr != nil {
 		return mcp.NewToolResultError(s.editAckConfigErr.Error()), nil
 	}
@@ -615,18 +644,40 @@ func (s *Server) runAcknowledgedEdit(ctx context.Context, req mcp.CallToolReques
 	return s.runBoundToolHandler(ctx, req, actual)
 }
 
-func (s *Server) runBoundToolHandler(ctx context.Context, req mcp.CallToolRequest, h mcpserver.ToolHandlerFunc) (*mcp.CallToolResult, error) {
+func (s *Server) runBoundToolHandler(ctx context.Context, req mcp.CallToolRequest, h mcpserver.ToolHandlerFunc) (result *mcp.CallToolResult, err error) {
 	name := req.Params.Name
+	started := time.Now()
+	budget := s.ToolBudget(name, req.GetArguments())
+	ctx = withToolCallBudget(ctx, budget)
 	ctx = s.withMutationPublicationStamps(ctx, name)
 	ctx, batchID, err := s.prepareBatchDeadline(ctx, &req)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	// One latency row per call, written here where every outcome is known.
+	var queryLog *queryLogger
+	if s != nil {
+		queryLog = s.queryLog
+	}
+	ctx, call := queryLog.beginToolCall(ctx)
+	if call != nil {
+		limit := toolCallBudgetTimeout(ctx, s.toolCallTimeout())
+		defer func() { queryLog.finishToolCall(s, ctx, req, call, result, err, started, budget, limit) }()
+	}
+	if budget == daemon.MCPToolBudgetLong {
+		// Long calls report progress at least every longCallProgressInterval
+		// so the client's idle timer stays alive and the user sees a status.
+		var stop func()
+		ctx, stop = startCallProgress(ctx, req, s.progressSender())
+		defer stop()
+	}
 	return boundHandler(s, "tool", name, (func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error))(h),
 		func(stuck int64, timeout time.Duration) (*mcp.CallToolResult, error) {
+			call.setOutcome(daemon.MCPToolOutcomeRefused)
 			return mcp.NewToolResultError(busyMessage("tool calls", stuck, timeout)), nil
 		},
 		func(timeout time.Duration, note *mutationCommitNote, retained *requestViewPin) (*mcp.CallToolResult, error) {
+			call.setOutcome(daemon.MCPToolOutcomeTimeout)
 			wait := indexer.PublicationWaitFrom(ctx)
 			requestID := fmt.Sprintf("%d-%d", os.Getpid(), deadlineRequestSequence.Add(1))
 			diagnostic, _ := json.Marshal(struct {

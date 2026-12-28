@@ -182,6 +182,12 @@ func TestDaemonStopReapedBeforeCaptureCleansOnlyPinnedStaleRuntime(t *testing.T)
 	original, exit, wait, _ := ownedStopTarget(t)
 	require.NoError(t, exit())
 	require.NoError(t, wait()) // Deliberately reap BEFORE the CLI/native capture.
+	// Windows keeps an exited process readable by PID until the last handle to
+	// it closes, which can be a moment after Wait returns.
+	require.Eventually(t, func() bool {
+		_, err := platform.CaptureProcessIdentity(original.process.PID())
+		return errors.Is(err, os.ErrProcessDone)
+	}, 10*time.Second, 5*time.Millisecond, "the reaped process must be gone before the capture")
 	stale, err := captureDaemonStopTarget(original.process.PID())
 	require.NoError(t, err)
 	require.Equal(t, original.process.PID(), stale.absentPID)

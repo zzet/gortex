@@ -14,6 +14,7 @@ import (
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/pathkey"
+	"github.com/zzet/gortex/internal/platform"
 )
 
 const batchTransactionDirEnv = "GORTEX_BATCH_TRANSACTION_DIR"
@@ -80,7 +81,7 @@ func readBatchManifest(transactionID string) (batchTransactionReceipt, bool, err
 }
 
 func readBatchJournal(transactionID string) (batchTransactionReceipt, *physicalBatchJournal, bool, error) {
-	payload, err := os.ReadFile(batchManifestPath(transactionID))
+	payload, err := platform.ReadFile(batchManifestPath(transactionID))
 	if errors.Is(err, os.ErrNotExist) {
 		return batchTransactionReceipt{}, nil, false, nil
 	}
@@ -294,7 +295,7 @@ func readBatchBackup(receipt batchTransactionReceipt, file batchTransactionFile)
 	if file.Backup == "" || filepath.Base(file.Backup) != file.Backup {
 		return nil, fmt.Errorf("invalid backup name for %s", file.RelativePath)
 	}
-	payload, err := os.ReadFile(filepath.Join(batchTransactionDir(receipt.TransactionID), file.Backup))
+	payload, err := platform.ReadFile(filepath.Join(batchTransactionDir(receipt.TransactionID), file.Backup))
 	if err != nil {
 		return nil, err
 	}

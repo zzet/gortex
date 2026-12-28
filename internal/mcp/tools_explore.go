@@ -3077,43 +3077,44 @@ func shapeExploreRetrievalQuery(task, semanticQuery string) string {
 	return compact
 }
 
-// handleExplore is the one-shot localization verb: free text in, a ranked
-// neighborhood (symbols + source + call paths + file map + completeness
-// cue) out, bounded by a token budget, in a single response.
-func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	task := strings.TrimSpace(req.GetString("task", ""))
-	if task == "" {
-		return mcp.NewToolResultError("task is required"), nil
-	}
+// exploreSelection is the ranked evidence for a task before any rendering, and
+// before anything about it is recorded in the session.
+type exploreSelection struct {
+	engine     *query.Engine
+	opts       query.QueryOptions
+	ringOpts   query.QueryOptions
+	queryClass rerank.QueryClass
+	artifacts  exploreArtifactLane
+	// targets starts with the artifact targets. It is empty when nothing
+	// matched.
+	targets      []exploreTarget
+	rankedPool   []*rerank.Candidate
+	protectedIDs map[string]struct{}
+}
+
+// selectExploreTargets ranks and hydrates the targets of a task inside
+// the resolved scope.
+func (s *Server) selectExploreTargets(
+	ctx context.Context,
+	resolved ResolvedScope,
+	task string,
+	localize bool,
+	maxSymbols int,
+	sourceWindowHits *localizationSourceWindowHitCollector,
+) (*exploreSelection, *mcp.CallToolResult, error) {
 	// Classify artifact intent from the untouched task. Query shaping below is
 	// intentionally optimized for source symbols and may discard the exact
 	// paths, keys, flags, and environment names needed by config/CI searches.
 	artifactIntent := classifyExploreArtifactIntent(task)
-	localize := req.GetBool("localize", false)
-	var sourceWindowHits *localizationSourceWindowHitCollector
-	if localize {
-		sourceWindowHits = &localizationSourceWindowHitCollector{}
-	}
 	// The same ranked spans, derived once, applied to source candidate paths.
 	// Ordinary exploration keeps the zero value and so corroborates nothing.
 	var pathProbes explorePathProbes
 	if localize {
 		pathProbes = newExplorePathProbes(task)
 	}
-	maxSymbols := clampInt(req.GetInt("max_symbols", exploreDefaultMaxSymbols), 1, exploreMaxMaxSymbols)
-	defaultBudget := exploreDefaultBudgetTokens
-	if localize {
-		defaultBudget = localizationDefaultBudgetTokens
-	}
-	budget := clampInt(req.GetInt("token_budget", defaultBudget), exploreMinBudgetTokens, exploreMaxBudgetTokens)
-
-	resolved, errResult := s.resolveScope(ctx, req, IntentLocate)
-	if errResult != nil {
-		return errResult, nil
-	}
 	eng := s.engineFor(ctx)
 	if eng == nil {
-		return mcp.NewToolResultError("no indexed repository is available; run index_repository first"), nil
+		return nil, mcp.NewToolResultError("no indexed repository is available; run index_repository first"), nil
 	}
 	opts := query.QueryOptions{
 		WorkspaceID: resolved.WorkspaceID,
@@ -3246,7 +3247,7 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 			unscopedOpts := query.QueryOptions{SkipInnerRerank: true}
 			unscoped = eng.GatherSymbolCandidatesContext(ctx, retrievalQuery, fetch, unscopedOpts, rctx)
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if pipeline := eng.Rerank(); pipeline != nil {
 				unscoped = pipeline.Rerank(searchQuery, unscoped, rctx)
@@ -3378,23 +3379,10 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 		cands, protectedSyntacticAnchors, protectedImplementationID,
 	)
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(cands) == 0 && len(artifactLane.targets) == 0 {
-		if localize {
-			return s.completeEmptyLocalization(ctx, task, budget), nil
-		}
-		if explicitJSONRequested(req) {
-			payload := s.buildExploreTaskEnvelope(task, nil, budget, explicitBudget(ctx, req), parseFields(req.GetString("fields", "")), nil)
-			body, err := json.Marshal(payload)
-			if err != nil {
-				return mcp.NewToolResultError("encode explore task result: " + err.Error()), nil
-			}
-			return mcp.NewToolResultText(string(body)), nil
-		}
-		return mcp.NewToolResultText(fmt.Sprintf(
-			"EXPLORE — %s\n\nNo ranked symbols matched this request. Widen the wording, use search(operation:\"text\", query:\"<literal>\") for a literal lead, or search(operation:\"files\", query:\"<filename>\") for a path lead.",
-			truncateOneLine(task, 200))), nil
+		return &exploreSelection{}, nil, nil
 	}
 
 	ringOpts := query.QueryOptions{
@@ -3506,6 +3494,64 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 	// structured responses can reserve a source body without a broad read.
 	targets = s.materializeExploreStructuralSource(ctx, task, targets, opts)
 
+	return &exploreSelection{
+		engine: eng, opts: opts, ringOpts: ringOpts, queryClass: queryClass, artifacts: artifactLane,
+		targets: targets, rankedPool: localizationRankedPool, protectedIDs: protectedFinalCandidateIDs,
+	}, nil, nil
+}
+
+// handleExplore is the one-shot localization verb: free text in, a ranked
+// neighborhood (symbols + source + call paths + file map + completeness
+// cue) out, bounded by a token budget, in a single response.
+func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	task := strings.TrimSpace(req.GetString("task", ""))
+	if task == "" {
+		return mcp.NewToolResultError("task is required"), nil
+	}
+	localize := req.GetBool("localize", false)
+	var sourceWindowHits *localizationSourceWindowHitCollector
+	if localize {
+		sourceWindowHits = &localizationSourceWindowHitCollector{}
+	}
+	maxSymbols := clampInt(req.GetInt("max_symbols", exploreDefaultMaxSymbols), 1, exploreMaxMaxSymbols)
+	defaultBudget := exploreDefaultBudgetTokens
+	if localize {
+		defaultBudget = localizationDefaultBudgetTokens
+	}
+	budget := clampInt(req.GetInt("token_budget", defaultBudget), exploreMinBudgetTokens, exploreMaxBudgetTokens)
+
+	resolved, errResult := s.resolveScope(ctx, req, IntentLocate)
+	if errResult != nil {
+		return errResult, nil
+	}
+	selection, errResult, err := s.selectExploreTargets(ctx, resolved, task, localize, maxSymbols, sourceWindowHits)
+	if err != nil || errResult != nil {
+		return errResult, err
+	}
+	if result, again, err := s.searchAgainAfterFirstLook(ctx, req, s.handleExplore); again {
+		return result, err
+	}
+	if len(selection.targets) == 0 {
+		if localize {
+			return s.completeEmptyLocalization(ctx, task, budget), nil
+		}
+		if explicitJSONRequested(req) {
+			payload := s.buildExploreTaskEnvelope(task, nil, budget, explicitBudget(ctx, req), parseFields(req.GetString("fields", "")), nil)
+			body, err := json.Marshal(payload)
+			if err != nil {
+				return mcp.NewToolResultError("encode explore task result: " + err.Error()), nil
+			}
+			return mcp.NewToolResultText(string(body)), nil
+		}
+		return mcp.NewToolResultText(fmt.Sprintf(
+			"EXPLORE — %s\n\nNo ranked symbols matched this request. Widen the wording, use search(operation:\"text\", query:\"<literal>\") for a literal lead, or search(operation:\"files\", query:\"<filename>\") for a path lead.",
+			truncateOneLine(task, 200))), nil
+	}
+	eng, opts, ringOpts := selection.engine, selection.opts, selection.ringOpts
+	queryClass, artifactLane, artifactTargets := selection.queryClass, selection.artifacts, selection.artifacts.targets
+	localizationRankedPool, protectedFinalCandidateIDs := selection.rankedPool, selection.protectedIDs
+	targets := selection.targets
+
 	declarationScope := s.localizationNodeScopeWithTests(ctx, opts, false)
 	if !localize {
 		if err := ctx.Err(); err != nil {
@@ -3525,7 +3571,7 @@ func (s *Server) handleExplore(ctx context.Context, req mcp.CallToolRequest) (*m
 		return mcp.NewToolResultText(s.renderExploreTask(task, targets, budget, outlineProvider)), nil
 	}
 	declarations := newLocalizationFileDeclarationCache(ctx, eng.Reader(), declarationScope)
-	symbolTargets = targets[len(artifactTargets):]
+	symbolTargets := targets[len(artifactTargets):]
 	// An implementation-intent query expands abstract seeds into their
 	// concrete implementors before terminality is judged, so the envelope
 	// carries the code that changes and answer_ready can see it.

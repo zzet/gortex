@@ -59,7 +59,7 @@ func (p *foldQuantumProbe) GetFileNodes(path string) []*graph.Node {
 	}
 	if p.cancelAt == "node" && len(nodes) > 0 {
 		first := *nodes[0]
-		first.Meta = map[string]any{"cancel": foldQuantumCancelStringer{p.cancel}}
+		first.Meta = map[string]any{"cancel": foldQuantumCancelOnRender{p.cancel}}
 		nodes = slices.Clone(nodes)
 		nodes[0] = &first
 	}
@@ -97,11 +97,11 @@ func (p *foldQuantumProbe) RecordedEdgesAt(paths []string) []*graph.Edge {
 	return rows
 }
 
-type foldQuantumCancelStringer struct{ cancel context.CancelFunc }
+type foldQuantumCancelOnRender struct{ cancel context.CancelFunc }
 
-func (s foldQuantumCancelStringer) String() string {
+func (s foldQuantumCancelOnRender) MarshalText() ([]byte, error) {
 	s.cancel()
-	return "cancelled during node rendering"
+	return []byte("cancelled during node rendering"), nil
 }
 
 // A single real stored file has more identities than a path quantum. Cancel

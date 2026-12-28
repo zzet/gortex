@@ -1,6 +1,10 @@
 package resolver
 
-import "github.com/zzet/gortex/internal/graph"
+import (
+	"strings"
+
+	"github.com/zzet/gortex/internal/graph"
+)
 
 // Incremental single-file resolve: skip re-resolving a file's references that
 // were already unresolved before the edit.
@@ -64,10 +68,33 @@ func (r *Resolver) SetIncrementalSkip(priorUnresolved []*graph.Edge) {
 // kind, receiver type, referenced name — independent of line number and of
 // whether the edge is currently resolved. The captured prior edges and the
 // freshly re-parsed ones run through the same function, so an unchanged
-// reference produces the same key and is recognised as a carry-over.
+// reference produces the same key and is recognised as a carry-over. A Go name
+// keeps the form it is written in: an open `x.run()` says nothing about `run()`.
+//
+// A Python self./cls. call (receiver_self) gets its own shape: typed Pass 1
+// binds it to the caller's own file while an annotation-typed call with the
+// same bare receiver type may stay unresolved, so an unresolved annotated
+// call must not make a self call of the same name look like a carry-over.
+//
+// A Python call keeps the import it goes through (py_import_path, as the
+// saved-binding reuse key does): an open `session.post()` says nothing about
+// `post()` imported from requests, or about `requests.post()` (#3045).
 func (r *Resolver) edgeShape(e *graph.Edge) string {
-	name := identifierFromTarget(graph.UnresolvedName(e.To))
-	return e.From + "\x1f" + string(e.Kind) + "\x1f" + edgeReceiverType(e) + "\x1f" + name
+	name := graph.UnresolvedName(e.To)
+	if !strings.HasSuffix(e.FilePath, ".go") {
+		name = identifierFromTarget(name)
+	}
+	recv := edgeReceiverType(e)
+	if self, _ := e.Meta["receiver_self"].(bool); self {
+		recv += "\x1fself"
+	}
+	if imp, _ := e.Meta["py_import_path"].(string); imp != "" {
+		recv += "\x1fpy:" + imp
+		if attr, _ := e.Meta["py_import_attr"].(bool); attr {
+			recv += "\x1fattr"
+		}
+	}
+	return e.From + "\x1f" + string(e.Kind) + "\x1f" + recv + "\x1f" + name
 }
 
 // incrementalSkipped reports whether an unresolved edge should be left for the

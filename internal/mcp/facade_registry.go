@@ -432,7 +432,7 @@ func facadeOperationSpecs() []facadeOperationSpec {
 		"inline": "inline_symbol", "move": "move_symbol", "rename": "rename_symbol",
 	})
 	addFacadeGroup(&specs, "review", facadeEffectRead, map[string]string{
-		"critique": "critique_review", "diff_context": "diff_context", "pack": "review_pack",
+		"critique": "critique_review", "diff_context": "diff_context", "pack": "review_pack", "patch": "review_patch",
 		"pr_context": "pr_review_context", "questions": "suggested_review_questions", "run": "review",
 		"sibling_context": "sibling_diff_context",
 	})
@@ -474,7 +474,7 @@ func facadeOperationSpecs() []facadeOperationSpec {
 		"track": "track_repository", "untrack": "untrack_repository",
 	})
 	addFacadeGroup(&specs, "session", facadeEffectSessionWrite, map[string]string{
-		"agents": "agent_registry", "cursor": "nav", "planning_mode": "set_planning_mode", "proxy_disable": "proxy_disable",
+		"agents": "agent_registry", "change": "change_session", "cursor": "nav", "planning_mode": "set_planning_mode", "proxy_disable": "proxy_disable",
 		"proxy_enable": "proxy_enable", "subscribe_daemon_health": "subscribe_daemon_health",
 		"subscribe_diagnostics": "subscribe_diagnostics", "subscribe_graph_invalidated": "subscribe_graph_invalidated",
 		"subscribe_stale_refs": "subscribe_stale_refs", "subscribe_workspace_readiness": "subscribe_workspace_readiness",

@@ -61,11 +61,11 @@ func TestEvictEdgesFromSourcesByKindsIsScopedSetOrientedAndCancellable(t *testin
 	for _, generation := range []int64{baseViewGeneration, 17} {
 		plan := sqliteExplainPlan(t, store.db, `
 DELETE FROM edges
-WHERE from_id IN (SELECT CAST(value AS TEXT) FROM json_each(?))
+WHERE from_key IN (SELECT key FROM symbol_ids WHERE text IN (SELECT CAST(value AS TEXT) FROM json_each(?)))
   AND kind IN (SELECT CAST(value AS TEXT) FROM json_each(?))
   AND view_gen = ?`, `["changed"]`, `["accesses_field"]`, generation)
-		if !strings.Contains(plan, "edges_by_from (view_gen=? AND from_id=? AND kind=?)") {
-			t.Fatalf("generation %d: scoped eviction must seek the (view_gen, from_id, kind) index; plan:\n%s", generation, plan)
+		if !strings.Contains(plan, "edges_by_from (view_gen=? AND from_key=? AND kind=?)") {
+			t.Fatalf("generation %d: scoped eviction must seek the (view_gen, from_key, kind) index; plan:\n%s", generation, plan)
 		}
 		if strings.Contains(plan, "SCAN edges") {
 			t.Fatalf("generation %d: scoped eviction scanned the edge table; plan:\n%s", generation, plan)

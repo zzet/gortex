@@ -32,6 +32,8 @@ func TestParseSelectorAccepts(t *testing.T) {
 		{"sha256 commit", "commit", "", "", strings.Repeat("0", 64), Selector{Kind: SelectorCommit, Value: strings.Repeat("0", 64)}},
 		{"mixed hex commit", "commit", "", "", "0123456789abcdef0123456789abcdef01234567", Selector{Kind: SelectorCommit, Value: "0123456789abcdef0123456789abcdef01234567"}},
 		{"branch in a named graph", "git_ref", "graph-1", "", "refs/heads/main", Selector{Kind: SelectorGitRef, GraphID: "graph-1", Value: "refs/heads/main"}},
+		{"abbreviated commit", "commit", "", "", "0123456", Selector{Kind: SelectorCommit, Value: "0123456"}},
+		{"git_commit spelling", "git_commit", "", "", strings.Repeat("a", 40), Selector{Kind: SelectorCommit, Value: strings.Repeat("a", 40)}},
 		{"commit in a named graph", "commit", "graph-1", "", strings.Repeat("a", 40), Selector{Kind: SelectorCommit, GraphID: "graph-1", Value: strings.Repeat("a", 40)}},
 	}
 	for _, tc := range tests {
@@ -104,9 +106,9 @@ func TestParseSelectorRejects(t *testing.T) {
 
 		{"empty commit id", "commit", "", "", "", CodeInvalidViewSelector},
 		{"uppercase commit id", "commit", "", "", strings.ToUpper(oid), CodeInvalidViewSelector},
-		{"39 hex digits", "commit", "", "", strings.Repeat("a", 39), CodeInvalidViewSelector},
-		{"41 hex digits", "commit", "", "", strings.Repeat("a", 41), CodeInvalidViewSelector},
-		{"63 hex digits", "commit", "", "", strings.Repeat("a", 63), CodeInvalidViewSelector},
+		{"commit prefix too short", "commit", "", "", strings.Repeat("a", 6), CodeInvalidViewSelector},
+		{"65 hex digits", "commit", "", "", strings.Repeat("a", 65), CodeInvalidViewSelector},
+		{"non hex prefix", "commit", "", "", "feature", CodeInvalidViewSelector},
 		{"non hex digit", "commit", "", "", strings.Repeat("a", 39) + "g", CodeInvalidViewSelector},
 		{"ref name as a commit", "commit", "", "", "refs/heads/main", CodeInvalidViewSelector},
 		{"padded commit id", "commit", "", "", " " + oid, CodeInvalidViewSelector},

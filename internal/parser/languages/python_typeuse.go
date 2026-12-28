@@ -339,8 +339,11 @@ func isPythonTypeName(name string) bool {
 	return true
 }
 
-// isPyCapitalized reports whether the first rune is an uppercase letter.
+// isPyCapitalized reports whether a name starts with an uppercase letter
+// once its leading underscores are dropped, so the module-private
+// `_Entry` and `__Entry` count as class names like `Entry` does.
 func isPyCapitalized(name string) bool {
+	name = strings.TrimLeft(name, "_")
 	if name == "" {
 		return false
 	}

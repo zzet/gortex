@@ -211,7 +211,7 @@ func buildBundlePlan(opts BundleOptions) (*bundlePlan, []DetectorResult) {
 	langCounts := make(map[string]langCount)
 	for ti, t := range opts.Targets {
 		c := langCounts[t.Language]
-		if IsTestPath(t.AbsPath) {
+		if t.isTest() {
 			isTest[ti] = true
 			c.test++
 		} else {

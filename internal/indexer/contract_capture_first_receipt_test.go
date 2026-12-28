@@ -88,6 +88,7 @@ func TestContractCaptureKeepsRefusingASettledFirstReceiptAsIncomplete(t *testing
 	require.True(t, f.store.ContractReceiptWriteStates("fixture", "", []string{owner})[owner].Settled)
 	err := firstReceiptCapture(t, f, &suspects)
 	require.ErrorIs(t, err, graph.ErrContractProjectionIncomplete)
+	require.ErrorContains(t, err, `the boundary receipt of file "fixture/consts.go" in repository "fixture" has no usable accepted content (accepted=false, settled=true, generation=0, checkout="")`)
 	require.NotErrorIs(t, err, graph.ErrContractProjectionStale)
 	require.Empty(t, suspects, "a settled row is no repair's")
 }

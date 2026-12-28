@@ -112,8 +112,8 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		terminalPending := func(selected context.Context, request mcp.CallToolRequest, failure error) (*mcp.CallToolResult, error) {
 			legacy, _ := s.legacyToolName(&request)
 			// Auditing a complete-response replay does not add a data-free
-			// pending response to symbol metadata or caller traversals.
-			if callerOwnsProjectionFacts || legacy == "get_symbol" || legacy == "get_callers" || legacy == "get_call_chain" {
+			// pending response to symbol metadata, usages or caller traversals.
+			if callerOwnsProjectionFacts || legacy == "get_symbol" || legacy == "get_callers" || legacy == "get_call_chain" || legacy == "find_usages" {
 				return nil, nil
 			}
 			pending, err := s.lateStormTransitionPending(selected, request, failure)
@@ -186,6 +186,10 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		args, _ := req.Params.Arguments.(map[string]any)
 		plainFacadeCatalog := req.Params.Name == "capabilities" &&
 			(req.Params.Arguments == nil || args != nil && len(args) == 0)
+		// Source search picks its lane from the query before the facade runs.
+		if refusal := liftSearchTargetQuery(req.Params.Name, args); refusal != nil {
+			return refusal, nil
+		}
 		freshness := takeRequestFreshness(&req)
 		if freshness.err != nil {
 			return mcp.NewToolResultError(freshness.err.Error()), nil
@@ -254,6 +258,14 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// A facade call is lowered to its legacy name once here; both of the
 		// gates below read that name rather than resolving it twice.
 		legacyName, _ := s.legacyToolName(&req)
+		var change changeView // zero for every other tool
+		if legacyName == changeToolName {
+			var changeErr error
+			if change, changeErr = s.changeRequestView(ctx, req, selector); changeErr != nil {
+				return changeErrorResult(ctx, "", changeErr)
+			}
+			selector = change.selector
+		}
 		ctx = withPendingSymbolCapture(ctx, legacyName)
 		auditedProjectionRead := auditedProjectionReadRetry(legacyName, req)
 		controlOperation := checkoutControlOperationName(legacyName)
@@ -261,8 +273,8 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if batchContinuation {
 			controlOperation = "mutation_status"
 		}
-		if controlOperation != "" {
-			control, controlErr := s.resolveCheckoutControlScope(ctx, selector, &req)
+		if controlOperation != "" && !change.unbound {
+			control, controlErr := s.resolveCheckoutControlScope(change.from(ctx), selector, &req)
 			if controlErr != nil {
 				return mcp.NewToolResultError(controlErr.Error()), nil
 			}
@@ -271,13 +283,23 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// Catalog authority that needs no view at all: a recovery or receipt
 		// read that must stay reachable while publication is pending, and the
 		// tools that must not be hostage to the binding they exist to fix.
-		viewless := plainFacadeCatalog || catalogOnlyCheckoutControl(controlOperation) || viewlessCatalogTool(legacyName)
-		if !plainFacadeCatalog && controlOperation != "mutation_status" && legacyName != "explain_view" {
-			excluded, err := s.checkBareOwnerSelection(ctx, selector, req, bareFences)
+		viewless := plainFacadeCatalog || change.unbound || catalogOnlyCheckoutControl(controlOperation) || viewlessCatalogTool(legacyName)
+		if !plainFacadeCatalog && !change.unbound && controlOperation != "mutation_status" && legacyName != "explain_view" {
+			excluded, err := s.checkBareOwnerSelection(change.from(ctx), selector, req, bareFences)
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
 			ctx = withBareOwnerExclusions(ctx, excluded)
+		}
+		if controlOperation == "detect_changes" && detectPublicationRequested(req) {
+			publication, refusal := s.prepareDetectPublication(ctx, req, freshness)
+			if refusal != nil {
+				return refusal, nil
+			}
+			ctx = context.WithValue(ctx, detectPublicationKey{}, publication)
+			// An explicit route wait spends only what remains of the same bound.
+			freshness = publication.freshness
+			viewless = viewless || publication.status != mutationGraphFresh
 		}
 		ctx = s.withMutationPublicationStamps(ctx, req.Params.Name)
 		byteCtx, byteView, releaseByte, byteRefusal := s.prepareByteEditAuthority(ctx, &req, selector, freshness, capabilities)
@@ -294,16 +316,17 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				// Only this selection may serve a linked checkout's withdrawn
 				// working tree, and only to the reads that bind projections.
 				selectCtx := s.withLinkedPendingRead(ctx, &req, legacyName, freshness, capabilities)
-				view, viewErr = s.resolveRequestView(selectCtx, selector, s.requestViewPolicy(&req, freshness))
+				view, viewErr = s.resolveRequestView(change.from(selectCtx), selector, s.requestViewPolicy(&req, freshness))
 			}
 			if viewErr != nil {
 				control := checkoutControlFromContext(ctx)
-				if controlOperation != "detect_changes" || control == nil || !control.CheckoutScoped {
+				if controlOperation != "detect_changes" && controlOperation != changeToolName || control == nil || !control.CheckoutScoped {
 					return mcp.NewToolResultError(viewErr.Error()), nil
 				}
-				// A pending graph cannot certify symbol impact. The detect handler
-				// can still report this checkout's Git file changes, explicitly
-				// incomplete, without substituting the primary's working tree.
+				// A pending graph cannot certify symbol impact. The detect and
+				// change handlers can still report this checkout's Git file
+				// changes, explicitly incomplete, without substituting the
+				// primary's working tree.
 				view, _ = viewFallback(false, graphview.NewViewRider(control.Selector), viewErr)
 				view.rider.CheckoutID = control.Checkout.CheckoutID
 				view.rider.GraphID = control.GraphID
@@ -312,6 +335,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		if view != nil {
 			view.selectedAutomatically = selector.Kind == graphview.SelectorAuto
 			view.requestedSelector = selector
+			view.sourceCapabilities = capabilities
 			ctx = withRequestView(ctx, view)
 			defer view.close()
 		}
@@ -330,6 +354,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// Publishing is a no-op when no firewall frame is above us (an
 		// unbounded call).
 		noteRetainedRequest(ctx, view, scope)
+		ctx = withConsumerWaitDeadline(ctx, legacyName, freshness)
 		if refusal := s.awaitWatchedFreshness(ctx, legacyName, req, freshness); refusal != nil {
 			return refusal, nil
 		}
@@ -485,7 +510,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				}
 			}
 		}
-		if view != nil && view.sourceFallback != nil {
+		for view != nil && view.sourceFallback != nil {
 			view = view.sourceFallback
 			ctx = withRequestView(ctx, view)
 		}
@@ -649,7 +674,12 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 		// remind the agent that what it already holds is citeable
 		// (momentum.go). No-op for non-read tools and error results.
 		if hErr == nil {
-			res = s.maybeAttachMomentumNote(ctx, req.Params.Name, res)
+			// Keep facade counting, but route both file-read entry points alike.
+			momentumTool := req.Params.Name
+			if legacyName == "read_file" {
+				momentumTool = legacyName
+			}
+			res = s.maybeAttachMomentumNote(ctx, momentumTool, res)
 			res = separateExplicitJSONDiagnostics(req, res)
 			fitReq := s.normalizeFacadeFitRequest(req)
 			_, reserved := ctx.Value(toolFreshnessBudgetKey{}).(toolFreshnessBudget)
@@ -657,7 +687,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			if activeView == nil {
 				activeView = view
 			}
-			if reserved || (activeView != nil && activeView.rider != nil && (isRoutedPaginatedTool(fitReq.Params.Name) || activeView.textReadResponse)) || (warming && isTextReadResp) {
+			if reserved || reviewPackWithTiers(fitReq) || (activeView != nil && activeView.rider != nil && (isRoutedPaginatedTool(fitReq.Params.Name) || activeView.textReadResponse)) || (warming && isTextReadResp) {
 				res = s.fitToolFreshnessBudgetForServer(ctx, fitReq, res)
 			}
 			res = fitExplicitWrappedTextBudget(ctx, req, res)
@@ -995,25 +1025,28 @@ func separateExplicitJSONDiagnostics(req mcp.CallToolRequest, res *mcp.CallToolR
 	}
 	out := *res
 	out.Content = kept
-	res = &out
-	if len(extracted) > 0 {
-		var combined []string
-		if res.Meta != nil && res.Meta.AdditionalFields != nil {
-			switch prev := res.Meta.AdditionalFields["diagnostics"].(type) {
-			case []string:
-				combined = append(combined, prev...)
-			case []any:
-				for _, item := range prev {
-					if s, ok := item.(string); ok {
-						combined = append(combined, s)
-					}
+	return appendResultDiagnostics(&out, extracted...)
+}
+
+func appendResultDiagnostics(res *mcp.CallToolResult, diagnostics ...string) *mcp.CallToolResult {
+	if len(diagnostics) == 0 {
+		return res
+	}
+	var combined []string
+	if res.Meta != nil && res.Meta.AdditionalFields != nil {
+		switch prev := res.Meta.AdditionalFields["diagnostics"].(type) {
+		case []string:
+			combined = append(combined, prev...)
+		case []any:
+			for _, v := range prev {
+				if s, ok := v.(string); ok {
+					combined = append(combined, s)
 				}
 			}
 		}
-		combined = append(combined, extracted...)
-		res = mergeResultMeta(res, map[string]any{"diagnostics": combined})
 	}
-	return res
+	combined = append(combined, diagnostics...)
+	return mergeResultMeta(res, map[string]any{"diagnostics": combined})
 }
 
 // refuseWithdrawnExactness is require_exact's post-handler half: it refuses an

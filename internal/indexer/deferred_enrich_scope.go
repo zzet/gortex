@@ -18,6 +18,20 @@ func (idx *Indexer) markPendingEnrichFull() {
 	idx.deferredEnrichMu.Unlock()
 }
 
+// enrichedLangs returns the languages of langs that a semantic provider covers.
+func (idx *Indexer) enrichedLangs(langs map[string]struct{}) map[string]struct{} {
+	if len(langs) == 0 || !idx.semanticProvidersPresent() {
+		return nil
+	}
+	covered := make(map[string]struct{}, len(langs))
+	for lang := range langs {
+		if idx.semanticMgr.ProviderForLanguage(lang) != nil {
+			covered[lang] = struct{}{}
+		}
+	}
+	return covered
+}
+
 // markPendingEnrichFiles merges a known repo-scoped frontier. The complete set
 // is dispatched to a batch-capable provider in one call; it is never expanded
 // into an N+1 loop of per-file provider calls.

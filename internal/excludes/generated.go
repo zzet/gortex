@@ -37,7 +37,12 @@ func IsGenerated(p string) bool {
 	if p == "" {
 		return false
 	}
-	base := strings.ToLower(path.Base(filepathToSlash(p)))
+	norm := filepathToSlash(p)
+	base := strings.ToLower(path.Base(norm))
+	// SQLx offline query metadata, not arbitrary JSON or hand-written queries.
+	if strings.HasPrefix(base, "query-") && strings.HasSuffix(base, ".json") && len(base) > len("query-.json") {
+		return path.Base(path.Dir(norm)) == ".sqlx"
+	}
 	for _, suf := range generatedSuffixes {
 		if strings.HasSuffix(base, suf) {
 			return true

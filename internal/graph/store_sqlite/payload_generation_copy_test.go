@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -32,7 +35,7 @@ const copyFixtureRepo = "gortex"
 // the managed-generation seam, so its destination must be a generation the
 // catalog is actually holding open — an ad-hoc view_gen integer is refused,
 // which is the point.
-func reservedGeneration(t *testing.T, store *Store, layer string) int64 {
+func reservedGeneration(t testing.TB, store *Store, layer string) int64 {
 	t.Helper()
 	generationID, _, err := store.BeginPayloadGeneration(context.Background(), PayloadGenerationRequest{
 		OwnerKind: "ref_view", GraphID: "graph-copy", LayerID: layer,
@@ -362,7 +365,7 @@ func TestCopyPayloadGenerationScopesToOneRepository(t *testing.T) {
 	// No edge may land at the destination without the source node that scoped
 	// it: an orphan is an edge whose repository was never copied.
 	var orphans int64
-	if err := store.db.QueryRow(`SELECT COUNT(*) FROM edges e WHERE e.`+viewGenColumnName+` = ?
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM edges_text e WHERE e.`+viewGenColumnName+` = ?
  AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = e.from_id AND n.`+viewGenColumnName+` = e.`+viewGenColumnName+`)`,
 		destination).Scan(&orphans); err != nil {
 		t.Fatal(err)
@@ -397,11 +400,196 @@ func TestCopyPayloadGenerationScopesToOneRepository(t *testing.T) {
 	}
 }
 
+func TestCopyPayloadGenerationTakesTheLinksWhoseSourceHasNoSymbol(t *testing.T) {
+	prefixes := []string{"app", "app/sub", "app-web"}
+	links := func(prefix string) []*graph.Edge {
+		file := prefix + "/ext.swift"
+		return []*graph.Edge{
+			{From: file, To: file + "::P", Kind: graph.EdgeDefines, FilePath: file, Line: 1},
+			{From: file + "::Int", To: "unresolved::P", Kind: graph.EdgeReferences, FilePath: file, Line: 2},
+			{From: file + "::Int", To: file + "::P", Kind: graph.EdgeReferences, FilePath: file, Line: 3},
+			{From: prefix + "/unresolved::Gone", To: file + "::P", Kind: graph.EdgeCalls, FilePath: file, Line: 4},
+		}
+	}
+	render := func(edges []*graph.Edge) []string {
+		out := make([]string, 0, len(edges))
+		for _, edge := range edges {
+			out = append(out, fmt.Sprintf("%s|%s|%s|%s|%d", edge.From, edge.To, edge.Kind, edge.FilePath, edge.Line))
+		}
+		sort.Strings(out)
+		return out
+	}
+	store := openCatalogStore(t)
+	base := store.AtGeneration(baseViewGeneration)
+	for _, prefix := range prefixes {
+		file := prefix + "/ext.swift"
+		stale := &graph.Edge{From: prefix + "/gone.swift::Int", To: "unresolved::P", Kind: graph.EdgeReferences, FilePath: prefix + "/gone.swift", Line: 1}
+		if err := base.AddBatchChecked([]*graph.Node{
+			{ID: file, Kind: graph.KindFile, Name: "ext.swift", FilePath: file, RepoPrefix: prefix},
+			{ID: file + "::P", Kind: graph.KindInterface, Name: "P", FilePath: file, RepoPrefix: prefix},
+		}, append(links(prefix), stale)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, prefix := range prefixes {
+		destination := reservedGeneration(t, store, "sourceless-"+prefix)
+		if _, err := store.CopyPayloadGeneration(context.Background(), baseViewGeneration, destination, prefix); err != nil {
+			t.Fatalf("copy %q: %v", prefix, err)
+		}
+		handle := store.AtGeneration(destination)
+		want := render(links(prefix))
+		if got := render(handle.AllEdges()); !slices.Equal(got, want) {
+			t.Fatalf("copy of %q holds other links:\ngot=%q\nwant=%q", prefix, got, want)
+		}
+		if rows := rawGenerationRowCount(t, store, "edges", destination); rows != int64(len(want)) {
+			t.Fatalf("copy of %q holds %d link rows, want %d", prefix, rows, len(want))
+		}
+	}
+}
+
+func BenchmarkCopyPayloadGenerationOfOneRepository(b *testing.B) {
+	const symbols, links, files, sourceless = 4000, 30000, 64, 320
+	store := openCatalogStore(b)
+	base := store.AtGeneration(baseViewGeneration)
+	for _, prefix := range []string{"app", "app/sub", "app-web", "other"} {
+		nodes, edges := bulkFixture(symbols, links)
+		for _, node := range nodes {
+			node.ID, node.FilePath, node.RepoPrefix = prefix+"/"+node.ID, prefix+"/"+node.FilePath, prefix
+		}
+		for i, edge := range edges {
+			edge.From, edge.To, edge.FilePath, edge.Line = prefix+"/"+edge.From, prefix+"/"+edge.To, prefix+"/"+edge.FilePath, i
+		}
+		for i := range files {
+			file := fmt.Sprintf("%s/pkg/f%d.go", prefix, i)
+			nodes = append(nodes, &graph.Node{ID: file, Kind: graph.KindFile, Name: file, FilePath: file, RepoPrefix: prefix})
+		}
+		for i := range sourceless {
+			file := fmt.Sprintf("%s/pkg/f%d.go", prefix, i%files)
+			edges = append(edges, &graph.Edge{From: fmt.Sprintf("%s::Ext%d", file, i), To: "unresolved::P", Kind: graph.EdgeReferences, FilePath: file, Line: i})
+		}
+		if err := base.AddBatchChecked(nodes, edges); err != nil {
+			b.Fatal(err)
+		}
+	}
+	var counts GenerationCopyCounts
+	for i := 0; b.Loop(); i++ {
+		b.StopTimer()
+		destination := reservedGeneration(b, store, "bench-"+strconv.Itoa(i))
+		b.StartTimer()
+		var err error
+		if counts, err = store.CopyPayloadGeneration(context.Background(), baseViewGeneration, destination, "app"); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(rawGenerationRowCount(b, store, "edges", baseViewGeneration)), "links-in-store")
+	b.ReportMetric(float64(counts.Rows), "rows-copied")
+}
+
+// Given two repositories that call the same function of the standard library
+// and the same function of a dependency, which no repository owns, when one of
+// them is copied, then the copy holds both functions, their links to their
+// module and the links this repository's files gave them, also for a function
+// that is only passed as an argument. The other repository's links stay behind,
+// and so do the functions only it uses.
+func TestCopyPayloadGenerationTakesTheSharedSymbolsItsLinksNeed(t *testing.T) {
+	const otherRepo = "other-repo"
+	store := openCatalogStore(t)
+	base := store.AtGeneration(baseViewGeneration)
+	shared := func(id, file string, kind graph.NodeKind) *graph.Node {
+		return &graph.Node{ID: id, Kind: kind, Name: id[strings.LastIndex(id, ":")+1:], FilePath: file, Language: "go"}
+	}
+	if err := base.AddBatchChecked([]*graph.Node{
+		shared("ext::go:errors::New", "external::go:errors", graph.KindFunction),
+		shared("ext::go:os::Exit", "external::go:os", graph.KindFunction),
+		shared("dep::example.com/lib::Norm", "", graph.KindFunction),
+		shared("dep::example.com/lib::Strict", "", graph.KindFunction),
+		shared("dep::example.com/lib::Loose", "", graph.KindFunction),
+		shared("module::go:stdlib", "", graph.KindModule),
+		shared("module::go:example.com/lib", "", graph.KindModule),
+	}, []*graph.Edge{
+		{From: "ext::go:errors::New", To: "module::go:stdlib", Kind: graph.EdgeDependsOnModule, FilePath: "external::go:errors"},
+		{From: "ext::go:os::Exit", To: "module::go:stdlib", Kind: graph.EdgeDependsOnModule, FilePath: "external::go:os"},
+		{From: "dep::example.com/lib::Norm", To: "module::go:example.com/lib", Kind: graph.EdgeMemberOf},
+		{From: "dep::example.com/lib::Strict", To: "module::go:example.com/lib", Kind: graph.EdgeMemberOf},
+		{From: "dep::example.com/lib::Loose", To: "module::go:example.com/lib", Kind: graph.EdgeMemberOf},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, repo := range []string{copyFixtureRepo, otherRepo} {
+		seedGenerationZero(t, store, repo, 64, 128)
+		file := repo + "/pkg/f0.go"
+		caller := file + "::Sym0"
+		edges := []*graph.Edge{
+			{From: caller, To: "ext::go:errors::New", Kind: graph.EdgeCalls, FilePath: file, Line: 1000},
+			{From: caller, To: "dep::example.com/lib::Norm", Kind: graph.EdgeCalls, FilePath: file, Line: 1001},
+			{From: "dep::example.com/lib::Norm", To: caller, Kind: graph.EdgeArgOf, FilePath: file, Line: 1001},
+			{From: repo + "/unresolved::*.Close", To: caller, Kind: graph.EdgeArgOf, FilePath: file, Line: 1002},
+		}
+		argument := "dep::example.com/lib::Strict"
+		if repo == otherRepo {
+			argument = "dep::example.com/lib::Loose"
+			edges = append(edges, &graph.Edge{From: caller, To: "ext::go:os::Exit", Kind: graph.EdgeCalls, FilePath: file, Line: 1003})
+		}
+		edges = append(edges, &graph.Edge{From: argument, To: caller, Kind: graph.EdgeArgOf, FilePath: file, Line: 1004})
+		if err := base.AddBatchChecked([]*graph.Node{{
+			ID: file, Kind: graph.KindFile, Name: "f0.go", FilePath: file, RepoPrefix: repo, Language: "go",
+		}}, edges); err != nil {
+			t.Fatal(err)
+		}
+	}
+	destination := reservedGeneration(t, store, "shared")
+
+	counts, err := store.CopyPayloadGeneration(context.Background(), baseViewGeneration, destination, copyFixtureRepo)
+	if err != nil {
+		t.Fatalf("CopyPayloadGeneration: %v", err)
+	}
+
+	rows := func(query string) []string {
+		t.Helper()
+		found, err := store.db.Query(query, destination)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer found.Close()
+		var out []string
+		for found.Next() {
+			var row string
+			if err := found.Scan(&row); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, row)
+		}
+		if err := found.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	assert.Equal(t, []string{
+		"dep::example.com/lib::Norm", "dep::example.com/lib::Strict", "ext::go:errors::New",
+		"module::go:example.com/lib", "module::go:stdlib",
+	}, rows(`SELECT id FROM nodes WHERE view_gen = ? AND repo_prefix = '' ORDER BY id`))
+	assert.Equal(t, []string{
+		"dep::example.com/lib::Norm arg_of gortex/pkg/f0.go::Sym0",
+		"dep::example.com/lib::Norm member_of module::go:example.com/lib",
+		"dep::example.com/lib::Strict arg_of gortex/pkg/f0.go::Sym0",
+		"dep::example.com/lib::Strict member_of module::go:example.com/lib",
+		"ext::go:errors::New depends_on_module module::go:stdlib",
+		"gortex/unresolved::*.Close arg_of gortex/pkg/f0.go::Sym0",
+	}, rows(`SELECT from_id || ' ' || kind || ' ' || to_id FROM edges_text WHERE view_gen = ? AND from_id NOT LIKE 'gortex/pkg/%' ORDER BY 1`))
+	callers := store.AtGeneration(destination).GetInEdges("ext::go:errors::New")
+	if assert.Len(t, callers, 1) {
+		assert.Equal(t, "gortex/pkg/f0.go::Sym0", callers[0].From)
+	}
+	owned := store.AtGeneration(baseViewGeneration)
+	assert.EqualValues(t, len(owned.GetRepoNodes(copyFixtureRepo)), counts.Nodes, "the index state counts the repository's own nodes")
+	assert.EqualValues(t, len(owned.GetRepoEdges(copyFixtureRepo)), counts.Edges, "the index state counts the repository's own edges")
+}
+
 // rawGenerationRowCount counts one table's rows at one generation with NO
 // repository predicate at all. That is deliberate: every repository-aware read
 // path re-applies the copy's own scope, so a scope that widened would be
 // invisible to all of them.
-func rawGenerationRowCount(t *testing.T, store *Store, table string, generationID int64) int64 {
+func rawGenerationRowCount(t testing.TB, store *Store, table string, generationID int64) int64 {
 	t.Helper()
 	var rows int64
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM `+table+` WHERE `+viewGenColumnName+` = ?`, generationID).Scan(&rows); err != nil {

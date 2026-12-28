@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -59,15 +60,19 @@ func (r *Resolver) DropDeclaredLanguageGuesses(rows []*graph.Edge) int {
 		seen[key] = struct{}{}
 		pairs = append(pairs, guessedPair{typeID: e.From, ifaceID: e.To})
 	}
-	return r.dropGuessedPairs(pairs)
+	return r.dropGuessedPairs(pairs, false)
 }
 
 // dropGuessesInScope is the cleanup for the whole and scoped inference passes:
 // every guess in repos that the guess no longer makes, limited to pairs with
-// a side in scope when a scope is given.
+// a side in scope when a scope is given. Only a scope given checks the methods.
 func (r *Resolver) dropGuessesInScope(repos []string, scopeTypes, scopeIfaces map[string]bool) int {
 	var pairs []guessedPair
+	var scoped []*graph.Edge
 	for row := range graph.EdgesInScopeSeq(r.graph, repos, nil, graph.EdgeImplements) {
+		if row.Edge != nil && (scopeTypes[row.Edge.From] || scopeIfaces[row.Edge.To]) && isMethodSetGuess(row.Edge) {
+			scoped = append(scoped, row.Edge)
+		}
 		if !isRemovableMethodSetGuess(row.Edge) || row.Source == nil || row.Target == nil {
 			continue
 		}
@@ -79,43 +84,127 @@ func (r *Resolver) dropGuessesInScope(repos []string, scopeTypes, scopeIfaces ma
 		}
 		pairs = append(pairs, guessedPair{typeID: row.Edge.From, ifaceID: row.Edge.To})
 	}
-	return r.dropGuessedPairs(pairs)
+	return r.dropGuessedPairs(pairs, false) + r.dropOutdatedGuesses(scoped)
 }
 
 // dropGuessesAtFrontier is the cleanup for the per-save pass: the guesses
 // leaving or entering a frontier node.
 func (r *Resolver) dropGuessesAtFrontier(ids []string) int {
-	var rows []*graph.Edge
+	var rows, inferred []*graph.Edge
 	for _, byNode := range []map[string][]*graph.Edge{r.graph.GetOutEdgesByNodeIDs(ids), r.graph.GetInEdgesByNodeIDs(ids)} {
 		for _, id := range ids {
 			for _, e := range byNode[id] {
 				if isRemovableMethodSetGuess(e) {
 					rows = append(rows, e)
 				}
+				if isMethodSetGuess(e) {
+					inferred = append(inferred, e)
+				}
 			}
 		}
 	}
-	return r.DropDeclaredLanguageGuesses(rows)
+	return r.DropDeclaredLanguageGuesses(rows) + r.dropOutdatedGuesses(inferred)
+}
+
+// dropOutdatedGuesses removes the guesses among rows the guess no longer
+// makes because the interface asks for a method the type does not have. The
+// row is recorded at the type, so a save that changed only the interface's
+// file or the file of the type's method did not evict it.
+//
+// A compiler may have confirmed a guess before that save, and nothing takes
+// the confirmation back. It is removed only from a Go type that embeds
+// nothing, which has no other way to come by the method.
+func (r *Resolver) dropOutdatedGuesses(rows []*graph.Edge) int {
+	if len(rows) == 0 {
+		return 0
+	}
+	typeSet, ifaceSet := make(map[string]struct{}), make(map[string]struct{})
+	for _, e := range rows {
+		typeSet[e.From], ifaceSet[e.To] = struct{}{}, struct{}{}
+	}
+	typeIDs := sortedIDSet(typeSet)
+	typeNodes := r.graph.GetNodesByIDs(typeIDs)
+	repos := make(map[string]struct{})
+	for _, n := range typeNodes {
+		if n != nil {
+			repos[n.RepoPrefix] = struct{}{}
+		}
+	}
+	methods := r.frontierMemberMethodSets(typeIDs, repos, implementsByMethodSet)
+	ifaces := r.graph.GetNodesByIDs(sortedIDSet(ifaceSet))
+	missesOne := func(typeID string, required []string) bool {
+		owned := methods[typeID]
+		return slices.ContainsFunc(required, func(name string) bool {
+			if owned == nil {
+				return true
+			}
+			_, has := owned.methods[name]
+			return !has
+		})
+	}
+	var guesses, confirmed []guessedPair
+	seen := make(map[guessedPair]struct{}, len(rows))
+	for _, e := range rows {
+		pair := guessedPair{typeID: e.From, ifaceID: e.To}
+		typ, iface := typeNodes[e.From], ifaces[e.To]
+		if _, dup := seen[pair]; dup || typ == nil || iface == nil {
+			continue
+		}
+		// The guess links only within one repository.
+		if typ.RepoPrefix != iface.RepoPrefix || !missesOne(e.From, interfaceMethodNames(iface.Meta)) {
+			continue
+		}
+		if isRemovableMethodSetGuess(e) {
+			guesses = append(guesses, pair)
+		} else if typ.Language == "go" {
+			confirmed = append(confirmed, pair)
+		} else {
+			continue
+		}
+		seen[pair] = struct{}{}
+	}
+	return r.dropGuessedPairs(guesses, false) + r.dropGuessedPairs(r.pairsWithoutParents(confirmed), true)
+}
+
+// pairsWithoutParents is the pairs whose type embeds or extends nothing.
+func (r *Resolver) pairsWithoutParents(pairs []guessedPair) []guessedPair {
+	if len(pairs) == 0 {
+		return nil
+	}
+	typeSet := make(map[string]struct{}, len(pairs))
+	for _, p := range pairs {
+		typeSet[p.typeID] = struct{}{}
+	}
+	out := r.graph.GetOutEdgesByNodeIDs(sortedIDSet(typeSet))
+	return slices.DeleteFunc(pairs, func(p guessedPair) bool {
+		return slices.ContainsFunc(out[p.typeID], func(e *graph.Edge) bool {
+			return e != nil && (e.Kind == graph.EdgeExtends || e.Kind == graph.EdgeComposes)
+		})
+	})
 }
 
 type guessedPair struct {
 	typeID, ifaceID string
 }
 
-func isRemovableMethodSetGuess(e *graph.Edge) bool {
+func isMethodSetGuess(e *graph.Edge) bool {
 	if e == nil || e.Kind != graph.EdgeImplements || e.Meta == nil {
 		return false
 	}
-	if via, _ := e.Meta["via"].(string); via != MetaViaMethodSetInference {
-		return false
-	}
-	return graph.OriginRank(e.Origin) < graph.OriginRank(graph.OriginLSPDispatch)
+	via, _ := e.Meta["via"].(string)
+	return via == MetaViaMethodSetInference
+}
+
+// isRemovableMethodSetGuess reports a guess no compiler confirmed.
+func isRemovableMethodSetGuess(e *graph.Edge) bool {
+	return isMethodSetGuess(e) && graph.OriginRank(e.Origin) < graph.OriginRank(graph.OriginLSPDispatch)
 }
 
 // dropGuessedPairs removes each pair's guessed implements edge, unless another
 // implements edge links the pair, and then the overrides links between the
-// pair's methods when no structural parent edge between the two is left.
-func (r *Resolver) dropGuessedPairs(pairs []guessedPair) int {
+// pair's methods when no structural parent edge between the two is left. With
+// disproved set, a compiler's confirmation does not keep the implements edge.
+func (r *Resolver) dropGuessedPairs(pairs []guessedPair, disproved bool) int {
 	if len(pairs) == 0 {
 		return 0
 	}
@@ -134,7 +223,7 @@ func (r *Resolver) dropGuessedPairs(pairs []guessedPair) int {
 			if e == nil || e.To != p.ifaceID {
 				continue
 			}
-			if e.Kind == graph.EdgeImplements && !isRemovableMethodSetGuess(e) {
+			if e.Kind == graph.EdgeImplements && !isRemovableMethodSetGuess(e) && !disproved {
 				linked = true
 			}
 			if e.Kind == graph.EdgeExtends || e.Kind == graph.EdgeComposes {

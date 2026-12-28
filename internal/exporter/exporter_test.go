@@ -259,3 +259,11 @@ func TestExporters_Smoke(t *testing.T) {
 	assert.True(t, strings.HasPrefix(graphmlBuf.String(), `<?xml`))
 	assert.Contains(t, graphmlBuf.String(), "<graphml")
 }
+
+// What an edge remembers of an earlier target is for the passes over the graph.
+func TestExportLeavesOutTheFormerTarget(t *testing.T) {
+	meta := map[string]any{"receiver_type": "Rect", graph.FormerTargetMeta: map[string]any{"to": "area.go::Rect.Width"}}
+	if got := metaToJSON(meta); got != `{"receiver_type":"Rect"}` {
+		t.Errorf("exported %s", got)
+	}
+}

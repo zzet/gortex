@@ -26,6 +26,7 @@ func WALReclaimStatusFrom(st store_sqlite.WALReclaimStats) *WALReclaimStatus {
 		BoundParks:              st.BoundParks,
 		BoundResets:             st.BoundResets,
 		BoundMisses:             st.BoundMisses,
+		BoundPaced:              st.BoundPaced,
 		BoundParkWait:           walHistogramStatus(st.BoundParkWait),
 		BoundBytes:              st.BoundBytes,
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -48,10 +47,9 @@ const (
 // The error names the paths that can.
 var ErrUntrackBlocked = errors.New("indexer: this checkout cannot be untracked on its own")
 
-// ErrCheckoutTargetNotRoot reports a destructive target inside a tracked
-// repository that cannot be resolved up to an enclosing checkout root (for
-// example, `forget` of a subdirectory, `untrack` of a missing subpath, a path
-// behind a nested `.git` marker, or a symlink that escapes the repository).
+// ErrCheckoutTargetNotRoot reports a destructive target below the root of a
+// tracked repository. `untrack` and `forget` act only on a checkout root or a
+// prefix, never on the repository around a path.
 var ErrCheckoutTargetNotRoot = errors.New("indexer: path does not directly name a tracked checkout root")
 
 // resolveDestructiveAfterLivePrefixHook, when non-nil, is invoked in tests
@@ -110,10 +108,9 @@ type destructiveTarget struct {
 //
 // Registered checkouts — including automatic worktrees nested inside a primary
 // repository's `.worktrees/` directory — take precedence over ancestor corpus
-// containment. Strict descendants never climb up to an ancestor repository when
-// the target path is absent on disk, crosses a separate `.git` boundary, or is
-// resolved for explicit forget.
-func (l *CheckoutLifecycle) resolveDestructiveTarget(ctx context.Context, pathOrPrefix string, allowDescendant bool) (destructiveTarget, error) {
+// containment. A path below a root is refused rather than resolved up to it:
+// it may be a folder that was tracked on its own until a moment ago.
+func (l *CheckoutLifecycle) resolveDestructiveTarget(ctx context.Context, pathOrPrefix string) (destructiveTarget, error) {
 	if l == nil || l.mi == nil || pathOrPrefix == "" {
 		return destructiveTarget{}, nil
 	}
@@ -176,18 +173,14 @@ func (l *CheckoutLifecycle) resolveDestructiveTarget(ctx context.Context, pathOr
 		!matchesCheckoutRoot(liveRoot, catCheckout.RootPath)))
 	if useLive {
 		if !matchesCheckoutRoot(pathOrPrefix, liveRoot) {
-			if err := validateDescendantTarget(pathOrPrefix, liveRoot, allowDescendant); err != nil {
-				return destructiveTarget{}, err
-			}
+			return destructiveTarget{}, notCheckoutRoot(pathOrPrefix, liveRoot)
 		}
 		checkout, err := l.checkoutForPrefix(ctx, livePrefix)
 		return destructiveTarget{prefix: livePrefix, checkout: checkout}, err
 	}
 	if hasCat {
 		if !matchesCheckoutRoot(pathOrPrefix, catCheckout.RootPath) {
-			if err := validateDescendantTarget(pathOrPrefix, catCheckout.RootPath, allowDescendant); err != nil {
-				return destructiveTarget{}, err
-			}
+			return destructiveTarget{}, notCheckoutRoot(pathOrPrefix, catCheckout.RootPath)
 		}
 		prefix, err := l.ownedPrefixOfCheckout(ctx, catCheckout.CheckoutID)
 		if err != nil {
@@ -295,50 +288,11 @@ func matchesCheckoutRoot(path, root string) bool {
 	return pathkey.EqualPaths(pathkey.CanonicalPath(path), pathkey.CanonicalPath(cleanRoot))
 }
 
-func validateDescendantTarget(path, root string, allowDescendant bool) error {
-	if !allowDescendant {
-		return fmt.Errorf("%w: %s is inside %s; pass the checkout root or prefix directly",
-			ErrCheckoutTargetNotRoot, path, root)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("%w: %s does not exist on disk", ErrCheckoutTargetNotRoot, path)
-	}
-	canonCur := pathkey.CanonicalPath(path)
-	if !info.IsDir() {
-		canonCur = filepath.Dir(canonCur)
-	}
-	canonRoot := pathkey.CanonicalPath(root)
-	if !pathkey.HasPathPrefix(canonCur, canonRoot) {
-		return fmt.Errorf("%w: %s resolves outside checkout root %s",
-			ErrCheckoutTargetNotRoot, path, root)
-	}
-	if hasSeparateGitBoundary(canonCur, canonRoot) {
-		return fmt.Errorf("%w: %s crosses a separate .git boundary inside %s",
-			ErrCheckoutTargetNotRoot, path, root)
-	}
-	return nil
-}
-
-// hasSeparateGitBoundary reports whether canonical dir canonCur, at or below
-// canonRoot, crosses a directory holding its own `.git` marker before reaching canonRoot.
-func hasSeparateGitBoundary(canonCur, canonRoot string) bool {
-	for cur := canonCur; ; {
-		if pathkey.EqualPaths(cur, canonRoot) {
-			return false
-		}
-		if !pathkey.HasPathPrefix(cur, canonRoot) {
-			return true
-		}
-		if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil || !errors.Is(err, os.ErrNotExist) {
-			return true
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return true
-		}
-		cur = parent
-	}
+// notCheckoutRoot refuses a path below root. It names the root, so the caller
+// can repeat the command there.
+func notCheckoutRoot(path, root string) error {
+	return fmt.Errorf("%w: %s is inside %s; pass the checkout root or prefix directly",
+		ErrCheckoutTargetNotRoot, path, root)
 }
 
 // PreviewUntrack decides what untracking one path or prefix would do, and
@@ -356,7 +310,7 @@ func (l *CheckoutLifecycle) previewUntrack(ctx context.Context, pathOrPrefix str
 	if l == nil || l.mi == nil {
 		return UntrackPreview{}, errors.New("indexer: checkout lifecycle is not wired")
 	}
-	resolved, err := l.resolveDestructiveTarget(ctx, pathOrPrefix, !forget)
+	resolved, err := l.resolveDestructiveTarget(ctx, pathOrPrefix)
 	if err != nil {
 		return UntrackPreview{}, err
 	}

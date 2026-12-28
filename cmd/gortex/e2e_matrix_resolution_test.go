@@ -759,11 +759,11 @@ func e2eResolutionOutputs() []e2eResolutionOutput {
 			Why: "provenance rides on the edge's own origin/tier/confidence columns; a restub clears them and a same-target rebind restores them",
 			Query: "SELECT from_id||' -'||kind||'-> '||to_id||' @'||file_path||':'||line||" +
 				"' origin='||origin||' tier='||tier||' conf='||CAST(confidence AS TEXT)||' label='||confidence_label " +
-				"FROM edges WHERE view_gen=0" + e2eResolutionPrimaryEdgeScope + " AND (origin<>'' OR tier<>'' OR confidence<>0 OR confidence_label<>'')"},
+				"FROM edges_text WHERE view_gen=0" + e2eResolutionPrimaryEdgeScope + " AND (origin<>'' OR tier<>'' OR confidence<>0 OR confidence_label<>'')"},
 		{ID: "incoming_edges_from_context_files", Derived: true,
 			Why: "a resolver-bound reference edge whose target lives in a file the pass only read as context",
 			Query: "SELECT from_id||' -'||kind||'-> '||to_id||' @'||file_path||':'||line " +
-				"FROM edges WHERE view_gen=0" + e2eResolutionPrimaryEdgeScope + " AND kind IN (" + e2eResolutionResolvedEdgeKinds + ")"},
+				"FROM edges_text WHERE view_gen=0" + e2eResolutionPrimaryEdgeScope + " AND kind IN (" + e2eResolutionResolvedEdgeKinds + ")"},
 		{ID: "ref_fact_sidecar_rows", Derived: true,
 			Why: "the resolved-reference sidecar, replaced set-wise per (repo_prefix, file)",
 			Query: "SELECT from_id||' -'||kind||'-> '||to_id||' ref='||ref_name||' line='||CAST(line AS TEXT)||" +
@@ -772,7 +772,7 @@ func e2eResolutionOutputs() []e2eResolutionOutput {
 		{ID: "unresolved_fact_degradation", Derived: true,
 			Why: "an unresolved or external terminal must not advertise a tier it no longer earns",
 			Query: "SELECT from_id||' -'||kind||'-> '||to_id||' origin='||origin||' tier='||tier||' conf='||CAST(confidence AS TEXT) " +
-				"FROM edges WHERE view_gen=0" + e2eResolutionPrimaryEdgeScope + " AND (to_id LIKE 'unresolved::%' OR to_id LIKE '%::unresolved::%' OR to_id LIKE 'external::%' OR to_id LIKE '%::external::%')"},
+				"FROM edges_text WHERE view_gen=0" + e2eResolutionPrimaryEdgeScope + " AND (to_id LIKE 'unresolved::%' OR to_id LIKE '%::unresolved::%' OR to_id LIKE 'external::%' OR to_id LIKE '%::external::%')"},
 		{ID: "pathless_resolver_stubs", Derived: true,
 			Why:   "builtin and external stubs carry no file path and so belong to no file's change set",
 			Query: "SELECT id||' kind='||kind||' name='||name||' lang='||language FROM nodes WHERE view_gen=0" + e2eResolutionPrimaryRepoScope + " AND file_path=''"},
@@ -798,7 +798,7 @@ func e2eResolutionOutputs() []e2eResolutionOutput {
 		{ID: "capability_dataflow_framework_edges", Derived: true,
 			Why: "capability, dataflow and framework-synthesised edges are produced after resolution and are not re-derived by a reused payload",
 			Query: "SELECT from_id||' -'||kind||'-> '||to_id||' @'||file_path||':'||line||' origin='||origin " +
-				"FROM edges WHERE view_gen=0" + e2eResolutionPrimaryEdgeScope + " AND kind IN (" + e2eResolutionDerivedEdgeKinds + ")"},
+				"FROM edges_text WHERE view_gen=0" + e2eResolutionPrimaryEdgeScope + " AND kind IN (" + e2eResolutionDerivedEdgeKinds + ")"},
 
 		// Support projections. Not part of the ten, but gate 1 asks for
 		// identities, locations, visibility, ownership and declarations too.
@@ -809,10 +809,10 @@ func e2eResolutionOutputs() []e2eResolutionOutput {
 		{ID: "structural_edges",
 			Why: "the extractor's own containment edges, so a lost definition cannot hide in an unqueried kind",
 			Query: "SELECT from_id||' -'||kind||'-> '||to_id||' @'||file_path||':'||CAST(line AS TEXT) " +
-				"FROM edges WHERE view_gen=0" + e2eResolutionPrimaryEdgeScope + " AND kind IN (" + e2eResolutionStructuralEdgeKinds + ")"},
+				"FROM edges_text WHERE view_gen=0" + e2eResolutionPrimaryEdgeScope + " AND kind IN (" + e2eResolutionStructuralEdgeKinds + ")"},
 		{ID: "other_edges",
 			Why: "the catch-all: any edge kind none of the other projections claim, so no kind escapes the oracle",
-			Query: "SELECT from_id||' -'||kind||'-> '||to_id||' @'||file_path||':'||CAST(line AS TEXT) FROM edges WHERE view_gen=0" + e2eResolutionPrimaryEdgeScope +
+			Query: "SELECT from_id||' -'||kind||'-> '||to_id||' @'||file_path||':'||CAST(line AS TEXT) FROM edges_text WHERE view_gen=0" + e2eResolutionPrimaryEdgeScope +
 				" AND kind NOT IN (" + e2eResolutionResolvedEdgeKinds + ") AND kind NOT IN (" + e2eResolutionDerivedEdgeKinds + ") AND kind NOT IN (" + e2eResolutionStructuralEdgeKinds + ")"},
 		{ID: "files_inventory",
 			Why:   "which files the generation claims, and the extraction errors it recorded for them",
@@ -863,7 +863,7 @@ func e2eResolutionNonServedArms() []e2eResolutionNonServedArm {
 	const repo = issue767FixturePrefix
 	return []e2eResolutionNonServedArm{
 		{Table: "nodes", Select: "SELECT 'node gen'||CAST(view_gen AS TEXT)||' '||id||' kind='||kind FROM nodes WHERE view_gen<>0 AND repo_prefix='" + repo + "'"},
-		{Table: "edges", Select: "SELECT 'edge gen'||CAST(view_gen AS TEXT)||' '||from_id||' -'||kind||'-> '||to_id FROM edges WHERE view_gen<>0 AND from_id LIKE '" + repo + "%'"},
+		{Table: "edges_text", Select: "SELECT 'edge gen'||CAST(view_gen AS TEXT)||' '||from_id||' -'||kind||'-> '||to_id FROM edges_text WHERE view_gen<>0 AND from_id LIKE '" + repo + "%'"},
 		{Table: "ref_facts", Select: "SELECT 'ref_fact gen'||CAST(view_gen AS TEXT)||' '||from_id||' -'||kind||'-> '||to_id||' ref='||ref_name FROM ref_facts WHERE view_gen<>0 AND repo_prefix='" + repo + "'"},
 		{Table: "files", Select: "SELECT 'file gen'||CAST(view_gen AS TEXT)||' '||file_path||' nodes='||CAST(node_count AS TEXT) FROM files WHERE view_gen<>0 AND repo_prefix='" + repo + "'"},
 		{Table: "file_index_failures", Select: "SELECT 'index_failure gen'||CAST(view_gen AS TEXT)||' '||file_path||' denied='||CAST(permission_denied AS TEXT) FROM file_index_failures WHERE view_gen<>0 AND repo_prefix='" + repo + "'"},
@@ -1496,7 +1496,7 @@ func e2eResolutionEdgeRow(t *testing.T, db *sql.DB, from, to, kind string) strin
 	t.Helper()
 	rows := e2eResolutionRows(t, db,
 		"SELECT from_id||' -'||kind||'-> '||to_id||' @'||file_path||':'||CAST(line AS TEXT)||' origin='||origin||' tier='||tier||' conf='||CAST(confidence AS TEXT)||' label='||confidence_label "+
-			"FROM edges WHERE view_gen=0 AND from_id=? AND to_id=? AND kind=?", from, to, kind)
+			"FROM edges_text WHERE view_gen=0 AND from_id=? AND to_id=? AND kind=?", from, to, kind)
 	return strings.Join(rows, " | ")
 }
 
@@ -1620,7 +1620,7 @@ func e2eResolutionStageCold(t *testing.T, rec *e2eResolutionRecorder, f *issue76
 	rec.assert("real_imported_consumer_binds_its_own_module", realBind != "",
 		"consumer→producer calls edge in the served generation: %q", realBind)
 
-	decoyBind := e2eResolutionRows(t, db, "SELECT from_id||' -'||kind||'-> '||to_id FROM edges WHERE view_gen=0 AND to_id=? AND from_id LIKE ?",
+	decoyBind := e2eResolutionRows(t, db, "SELECT from_id||' -'||kind||'-> '||to_id FROM edges_text WHERE view_gen=0 AND to_id=? AND from_id LIKE ?",
 		e2eResolutionDecoyProduceID, issue767FixturePrefix+"/consumer/%")
 	// The same-named symbol the consumer must NOT be bound to has to exist, or
 	// "nothing binds to it" is a fact about an empty directory. It does exist
@@ -1633,7 +1633,7 @@ func e2eResolutionStageCold(t *testing.T, rec *e2eResolutionRecorder, f *issue76
 		decoyBind, decoyProduce, realBind)
 
 	decoyOwner := e2eResolutionRows(t, db, "SELECT repo_prefix||' '||file_path FROM nodes WHERE view_gen=0 AND id=?", e2eResolutionDecoyProduceID)
-	crossModule := e2eResolutionRows(t, db, "SELECT from_id||' -'||kind||'-> '||to_id FROM edges WHERE view_gen=0 AND to_id LIKE ? AND from_id NOT LIKE ?",
+	crossModule := e2eResolutionRows(t, db, "SELECT from_id||' -'||kind||'-> '||to_id FROM edges_text WHERE view_gen=0 AND to_id LIKE ? AND from_id NOT LIKE ?",
 		issue767FixturePrefix+"/decoy/%", issue767FixturePrefix+"/decoy/%")
 	// The nested module's own source file has to BE in the graph, or "nothing
 	// crosses into it" is true of an empty directory rather than of a module
@@ -1643,7 +1643,7 @@ func e2eResolutionStageCold(t *testing.T, rec *e2eResolutionRecorder, f *issue76
 		"nested module owner %v; its own indexed nodes (the control: the directory is not simply empty) %v; edges crossing into it from outside: %v",
 		decoyOwner, decoyNodes, crossModule)
 
-	vendorBind := e2eResolutionRows(t, db, "SELECT from_id||' -'||kind||'-> '||to_id FROM edges WHERE view_gen=0 AND to_id LIKE ? AND from_id NOT LIKE ?",
+	vendorBind := e2eResolutionRows(t, db, "SELECT from_id||' -'||kind||'-> '||to_id FROM edges_text WHERE view_gen=0 AND to_id LIKE ? AND from_id NOT LIKE ?",
 		issue767FixturePrefix+"/vendor/%", issue767FixturePrefix+"/vendor/%")
 	vendorNodes := e2eResolutionRows(t, db, "SELECT id FROM nodes WHERE view_gen=0 AND id LIKE ?", issue767FixturePrefix+"/vendor/%")
 	// "No bind into vendor" is only an observation while there is something an
@@ -1815,7 +1815,7 @@ func e2eResolutionStageCold(t *testing.T, rec *e2eResolutionRecorder, f *issue76
 	//
 	// The decoy symbol's presence is part of the assertion: without it the
 	// second half would be a fact about an absent file.
-	mixedBinds := e2eResolutionRows(t, db, "SELECT from_id||' -'||kind||'-> '||to_id FROM edges WHERE view_gen=0 AND from_id LIKE ? AND kind IN ("+e2eResolutionResolvedEdgeKinds+")",
+	mixedBinds := e2eResolutionRows(t, db, "SELECT from_id||' -'||kind||'-> '||to_id FROM edges_text WHERE view_gen=0 AND from_id LIKE ? AND kind IN ("+e2eResolutionResolvedEdgeKinds+")",
 		issue767FixturePrefix+"/mixed/%")
 	mixedDecoyNode := e2eResolutionRows(t, db, "SELECT id||' lang='||language FROM nodes WHERE view_gen=0 AND id=?", e2eResolutionMixedDecoyID)
 	namedBind, decoyBinds := e2eResolutionMixedVerdict(mixedBinds, e2eResolutionMixedNamedBind, e2eResolutionMixedDecoyPfx)
@@ -1946,7 +1946,7 @@ func e2eResolutionStageWithdraw(t *testing.T, rec *e2eResolutionRecorder, f *iss
 	f.settle()
 
 	surviving := e2eResolutionRows(t, db,
-		"SELECT to_id||' origin='||origin||' tier='||tier||' conf='||CAST(confidence AS TEXT) FROM edges WHERE view_gen=0 AND from_id=? AND kind='calls'", e2eResolutionConsumeID)
+		"SELECT to_id||' origin='||origin||' tier='||tier||' conf='||CAST(confidence AS TEXT) FROM edges_text WHERE view_gen=0 AND from_id=? AND kind='calls'", e2eResolutionConsumeID)
 	var dishonest, rebound []string
 	for _, row := range surviving {
 		target, _, _ := strings.Cut(row, " origin=")
@@ -1973,7 +1973,7 @@ func e2eResolutionStageRestore(t *testing.T, rec *e2eResolutionRecorder, f *issu
 	e2eResolutionAwaitNodeLine(f, db, e2eResolutionProduceID, e2eResolutionProduceLine(e2eResolutionProducerRestored))
 	f.settle()
 	got := e2eResolutionEdgeRow(t, db, e2eResolutionConsumeID, e2eResolutionProduceID, "calls")
-	outgoing := e2eResolutionRows(t, db, "SELECT to_id||' origin='||origin||' tier='||tier FROM edges WHERE view_gen=0 AND from_id=? AND kind='calls'", e2eResolutionConsumeID)
+	outgoing := e2eResolutionRows(t, db, "SELECT to_id||' origin='||origin||' tier='||tier FROM edges_text WHERE view_gen=0 AND from_id=? AND kind='calls'", e2eResolutionConsumeID)
 	rec.assert("rebind_restores_exact_identity", got == want && got != "",
 		"incoming edge after restoring the definition %q; before the withdrawal %q; every outgoing call the consumer now holds: %v", got, want, outgoing)
 }
@@ -1985,9 +1985,9 @@ func e2eResolutionStageRestore(t *testing.T, rec *e2eResolutionRecorder, f *issu
 // masquerade as a cross-repository one.
 func e2eResolutionStageCrossRepository(t *testing.T, rec *e2eResolutionRecorder, f *issue767Fixture, db *sql.DB) {
 	t.Helper()
-	outward := e2eResolutionRows(t, db, "SELECT from_id||' -'||kind||'-> '||to_id||' cross='||CAST(cross_repo AS TEXT) FROM edges WHERE view_gen=0 AND from_id LIKE ? AND to_id LIKE ?",
+	outward := e2eResolutionRows(t, db, "SELECT from_id||' -'||kind||'-> '||to_id||' cross='||CAST(cross_repo AS TEXT) FROM edges_text WHERE view_gen=0 AND from_id LIKE ? AND to_id LIKE ?",
 		issue767FixturePrefix+"/%", e2eResolutionOtherRepoName+"/%")
-	inward := e2eResolutionRows(t, db, "SELECT from_id||' -'||kind||'-> '||to_id||' cross='||CAST(cross_repo AS TEXT) FROM edges WHERE view_gen=0 AND from_id LIKE ? AND to_id LIKE ?",
+	inward := e2eResolutionRows(t, db, "SELECT from_id||' -'||kind||'-> '||to_id||' cross='||CAST(cross_repo AS TEXT) FROM edges_text WHERE view_gen=0 AND from_id LIKE ? AND to_id LIKE ?",
 		e2eResolutionOtherRepoName+"/%", issue767FixturePrefix+"/%")
 	otherIndexed := e2eResolutionRows(t, db, "SELECT id FROM nodes WHERE view_gen=0 AND repo_prefix=?", e2eResolutionOtherRepoName)
 	if len(otherIndexed) == 0 {
@@ -2023,7 +2023,7 @@ func e2eResolutionDynamicEdgeRows(t *testing.T, db *sql.DB, from string) []strin
 	t.Helper()
 	return e2eResolutionRows(t, db,
 		"SELECT from_id||' -'||kind||'-> '||to_id||' origin='||origin||' tier='||tier "+
-			"FROM edges WHERE view_gen=0 AND from_id=? AND kind IN ("+e2eResolutionResolvedEdgeKinds+")", from)
+			"FROM edges_text WHERE view_gen=0 AND from_id=? AND kind IN ("+e2eResolutionResolvedEdgeKinds+")", from)
 }
 
 // e2eResolutionDynamicEdgeParts splits a rendered edge row into its edge kind, its

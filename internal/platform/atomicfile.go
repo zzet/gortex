@@ -86,6 +86,25 @@ func removeFileWith(op func() error, path string, classify func(error) transient
 	return mutateFileWith("remove", path, nil, op, classify, budget, delay, maxDelay)
 }
 
+// ReadFile reads the whole file at path, absorbing transient Windows sharing
+// refusals: a file that is being replaced at that instant, or that a scanner
+// holds, cannot be opened until the other handle is closed. A missing file is
+// not transient and fails at once. On POSIX no error is transient, so the read
+// runs exactly once.
+func ReadFile(path string) ([]byte, error) {
+	return readFileWithin(path, transientRetryBudget, transientRetryDelay, transientRetryMaxDelay)
+}
+
+func readFileWithin(path string, budget, delay, maxDelay time.Duration) ([]byte, error) {
+	var data []byte
+	err := retryTransientWithin(func() error {
+		var readErr error
+		data, readErr = os.ReadFile(path) //nolint:gosec // the caller owns the path
+		return readErr
+	}, budget, delay, maxDelay)
+	return data, err
+}
+
 // ReplaceFileGuarded renames two entries in the pinned directory only after
 // guard approves that attempt, including every retry after a sharing delay.
 func ReplaceFileGuarded(dir *os.Root, oldname, newname string, guard func() error) error {
@@ -197,12 +216,7 @@ func ConsumeFile(path string) ([]byte, bool) {
 		return nil, false
 	}
 	defer release()
-	var data []byte
-	err := retryTransientWithin(func() error {
-		var readErr error
-		data, readErr = os.ReadFile(path) //nolint:gosec // the caller owns the path
-		return readErr
-	}, claimProbeBudget, claimProbeDelay, claimProbeDelay)
+	data, err := readFileWithin(path, claimProbeBudget, claimProbeDelay, claimProbeDelay)
 	if err != nil {
 		return nil, false
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/parser/nuxtimports"
 	"github.com/zzet/gortex/internal/parser/tsalias"
 	"github.com/zzet/gortex/internal/resolver"
@@ -28,9 +29,11 @@ import (
 type resolutionInputs struct {
 	boundary gitstate.CheckoutBoundary // immutable root identity, shared by saves of this snapshot
 	aliases  *tsalias.Collection
-	nuxt     *nuxtimports.Collection
-	reads    map[string]string
-	digest   string
+	// missingParents are the extended configs the tree does not hold.
+	missingParents []tsalias.MissingParent
+	nuxt           *nuxtimports.Collection
+	reads          map[string]string
+	digest         string
 	// stats lets a save skip rereading an input whose size and mtime have not
 	// moved since it was read. Each stat is taken before its read, so a
 	// rewrite after the stat only costs a reread. Shared snapshots are
@@ -333,7 +336,8 @@ func newResolutionTree(root string, dir *os.Root, proof *buildContentProof) *res
 
 // load runs both loaders over t.paths and digests every read they made.
 func (t *resolutionTree) load() *resolutionInputs {
-	current := &resolutionInputs{boundary: t.boundary, aliases: tsalias.LoadTree(t), nuxt: nuxtimports.LoadTree(t), reads: t.reads, stats: t.stats}
+	aliases, missing := tsalias.LoadTreeMissing(t)
+	current := &resolutionInputs{boundary: t.boundary, aliases: aliases, missingParents: missing, nuxt: nuxtimports.LoadTree(t), reads: t.reads, stats: t.stats}
 	h := newFingerprintHasher()
 	for _, rel := range slices.Sorted(maps.Keys(current.reads)) {
 		writeFingerprintString(h, rel)
@@ -408,7 +412,7 @@ type resolutionCompletion struct {
 	failed                []string // absolute paths; empty on a failure of unknown extent
 	dropped               []string // graph paths from partially applied invalidation reindexes requiring re-extraction
 	retryResolveFiles     []string // graph paths from refused binding writes retried by resolution without re-extraction
-	retryScoped           bool     // true when catchupErr is a scoped refusal captured in pendingResolutionRetry
+	retryScoped           bool     // true when pendingResolutionRetry and failed hold all that a refused or stopped pass left
 	alwaysSuppressRefusal bool     // true on full index / eviction: suppress post-parse ErrReindexWriteRefused while surfacing DB invalidation errors
 	returnRefusal         bool     // true on watcher point/storm retry and forced single-file ReresolveFile
 	catchupErr            error    // interrupted whole-pass or refused-write catch-up error
@@ -901,10 +905,57 @@ func workingResolutionInputs(root string, proof *buildContentProof) *resolutionI
 	return inputs
 }
 
+// missingParentsOf lists the extended configs the tree of this build lacks and
+// a JS/TS file the plan writes would look its aliases up in. It reads the inputs the
+// build's resolution loaded and loads none itself: a pass that never asked for
+// them resolved nothing through a config.
+func (idx *Indexer) missingParentsOf(plan buildPlan) []tsalias.MissingParent {
+	inputs := idx.deltaResolution
+	if idx.contentSrc.Load() != nil {
+		idx.resolutionMu.Lock()
+		inputs = idx.sourceResolution
+		idx.resolutionMu.Unlock()
+	}
+	if inputs == nil {
+		return nil
+	}
+	var out []tsalias.MissingParent
+	for _, missing := range inputs.missingParents {
+		if slices.ContainsFunc(plan.indexed, func(rel string) bool {
+			_, readOnly := plan.declared[rel]
+			return !readOnly && closureJSTSPath(rel) && inputs.aliases.Misses(missing, rel)
+		}) {
+			out = append(out, missing)
+		}
+	}
+	return out
+}
+
+// treeLacksExtendedConfig reports whether an index of the whole committed tree
+// would be marked with graphview.ReasonExtendedConfigMissing: whether one of its
+// JS/TS files looks its aliases up in a config whose parent the tree lacks.
+func treeLacksExtendedConfig(ctx context.Context, repoDir, treeOID string) (bool, error) {
+	src, err := source.NewGitTreeSource(ctx, repoDir, treeOID)
+	if err != nil {
+		return false, err
+	}
+	defer src.Close() //nolint:errcheck // the source is read-only; a close failure cannot lose work
+	tree := sourceManifestTree{rootPath: repoDir, src: src}
+	aliases, missing := tsalias.LoadTreeMissing(tree)
+	lacks := false
+	tree.Files(func(rel string) {
+		lacks = lacks || closureJSTSPath(rel) && slices.ContainsFunc(missing, func(parent tsalias.MissingParent) bool {
+			return aliases.Misses(parent, rel)
+		})
+	})
+	return lacks, ctx.Err()
+}
+
 func resolutionInputsForTree(tree manifestTree) *resolutionInputs {
 	if tree.sourced() {
 		src, _ := tree.(tsalias.Tree)
-		return &resolutionInputs{aliases: tsalias.LoadTree(src), nuxt: nuxtimports.LoadTree(src)}
+		aliases, missing := tsalias.LoadTreeMissing(src)
+		return &resolutionInputs{aliases: aliases, missingParents: missing, nuxt: nuxtimports.LoadTree(src)}
 	}
 	proven, _ := tree.(provenManifestTree)
 	return workingResolutionInputs(tree.root(), proven.proof)

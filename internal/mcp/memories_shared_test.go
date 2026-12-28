@@ -25,7 +25,7 @@ func newMemoryTestServer(t *testing.T) *Server {
 		sessions:   newSessionMap(),
 		toolScopes: newScopeRegistry(),
 	}
-	s.memories = newMemoryManager("", "")
+	s.memories = newMemoryManager("", "", nil)
 	return s
 }
 

@@ -499,8 +499,40 @@ func underSkippedDir(rel string) bool {
 // multi-target aliases with the same probe set, and order their scopes the
 // same way.
 func LoadTree(t Tree) *Collection {
+	collection, _ := LoadTreeMissing(t)
+	return collection
+}
+
+// MissingParent is a config the tree lacks although a scope config extends it
+// by a relative path, directly or through another parent. The options it would
+// have supplied are unknown, so an alias it declares does not resolve.
+type MissingParent struct {
+	Config string // the scope config, a repo-relative slash path
+	Parent string // the missing file, likewise
+}
+
+// Misses reports whether imports in file could resolve through the options the
+// missing parent would supply. FindForFile decides: the nearest config that
+// sets alias options answers alone, so such a config below p.Config rules the
+// parent out. A nearer config without alias options has no scope, and the
+// lookup passes it by.
+func (c *Collection) Misses(p MissingParent, file string) bool {
+	dir := path.Dir(p.Config)
+	if dir == "." {
+		dir = ""
+	} else if !strings.HasPrefix(file, dir+"/") {
+		return false
+	}
+	nearest := c.FindForFile(path.Dir(file))
+	return nearest == nil || len(nearest.DirPrefix) <= len(dir)
+}
+
+// LoadTreeMissing is LoadTree plus the missing parents of the scope configs.
+// A parent the reader does not need (the child already sets both options) or
+// does not follow (a package specifier, a path outside the root) is not listed.
+func LoadTreeMissing(t Tree) (*Collection, []MissingParent) {
 	if t == nil {
-		return nil
+		return nil, nil
 	}
 	var scopes []*Map
 	configs := configReader{tree: t, docs: make(map[string]*configDocument)}
@@ -516,7 +548,7 @@ func LoadTree(t Tree) *Collection {
 			scopes = append(scopes, m)
 		}
 	})
-	return NewCollection(scopes)
+	return NewCollection(scopes), configs.missing
 }
 
 // Load walks repoRoot for tsconfig.json / jsconfig.json files and
@@ -712,6 +744,7 @@ func (t dirTree) Exists(rel string) bool {
 // parseConfig resolves inherited options and probes targets in the same tree.
 func (r *configReader) parseConfig(rel, dirPrefix string) *Map {
 	var co configOptions
+	r.scope = rel
 	r.inherit(rel, 0, make(map[string]int), &co)
 	if co.baseURL == "" && co.paths == nil {
 		return nil
@@ -767,6 +800,9 @@ type configDocument struct {
 type configReader struct {
 	tree Tree
 	docs map[string]*configDocument // nil for a missing file
+
+	scope   string // the scope config being parsed
+	missing []MissingParent
 }
 
 func (r *configReader) read(rel string) *configDocument {
@@ -788,12 +824,16 @@ func (r *configReader) read(rel string) *configDocument {
 // Visit in precedence order: the child first, then parents right to left.
 // A shallower revisit can reach ancestors cut off by the depth limit.
 func (r *configReader) inherit(rel string, depth int, visited map[string]int, effective *configOptions) {
-	if prev, seen := visited[rel]; depth >= 32 || seen && prev <= depth {
+	prev, seen := visited[rel]
+	if depth >= 32 || seen && prev <= depth {
 		return
 	}
 	visited[rel] = depth
 	raw := r.read(rel)
 	if raw == nil {
+		if depth > 0 && !seen {
+			r.missing = append(r.missing, MissingParent{Config: r.scope, Parent: rel})
+		}
 		return
 	}
 	if effective.baseURL == "" && raw.CompilerOptions.BaseURL != nil {

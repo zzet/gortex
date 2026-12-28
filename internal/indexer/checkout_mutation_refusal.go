@@ -163,6 +163,7 @@ func (l *CheckoutLifecycle) forgetMutationRefusal(checkoutID string) {
 
 // Read identity on both sides of the route: do not join an old incarnation
 // to a replacement's route. Errors are unknown, never a healthy verdict.
+// A pending route can carry a refusal, but is not healthy either.
 func (l *CheckoutLifecycle) currentMutationRefusalRoute(ctx context.Context, checkoutID, root string) (store_sqlite.Checkout, store_sqlite.CheckoutRoute, bool) {
 	var noCheckout store_sqlite.Checkout
 	var noRoute store_sqlite.CheckoutRoute
@@ -174,7 +175,8 @@ func (l *CheckoutLifecycle) currentMutationRefusalRoute(ctx context.Context, che
 		return noCheckout, noRoute, false
 	}
 	route, found, err := l.catalog.GetCheckoutRoute(ctx, checkoutID)
-	if err != nil || !found || route.RouteEpoch <= 0 || route.State != store_sqlite.RouteActive || route.CommitGenerationID <= 0 || route.DirtyGenerationID <= 0 {
+	routed := route.State == store_sqlite.RouteActive && route.CommitGenerationID > 0 && route.DirtyGenerationID > 0
+	if err != nil || !found || route.RouteEpoch <= 0 || (!routed && route.State != store_sqlite.RoutePending) {
 		return noCheckout, noRoute, false
 	}
 	again, found, err := l.catalog.GetCheckout(ctx, checkoutID)
@@ -272,6 +274,9 @@ func (l *CheckoutLifecycle) CheckoutMutationState(ctx context.Context, checkoutI
 		slot.revision++
 		l.mutationRefusalEpoch++
 		slot.mark = nil
+	}
+	if route.State != store_sqlite.RouteActive {
+		return "", ""
 	}
 	return "ready", ""
 }

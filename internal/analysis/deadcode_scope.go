@@ -81,10 +81,7 @@ func deadCodeMethodEvidence(g graph.Reader, candidates []*graph.Node, incoming m
 	var methodIDs []string
 	usage := incomingUsageKinds(graph.KindMethod)
 	for _, n := range candidates {
-		if n == nil || n.Kind != graph.KindMethod || graph.IsStub(n.ID) {
-			continue
-		}
-		if external, _ := n.Meta["external"].(bool); external {
+		if n == nil || n.Kind != graph.KindMethod || graph.IsExternalOrStub(n) {
 			continue
 		}
 		if generated, _ := n.Meta["generated"].(bool); generated {

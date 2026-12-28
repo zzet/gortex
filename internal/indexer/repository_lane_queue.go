@@ -105,6 +105,14 @@ func (c *repositoryMutationCoordinator) enqueueLaneLocked(priority repositoryLan
 	return waiter
 }
 
+// editQueued reports an edit waiting for the lane, or a source edit whose
+// drain has not started yet (it may still wait for a topology batch).
+func (c *repositoryMutationCoordinator) editQueued() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sourceEditPending || c.laneQueues[repositoryLaneInteractive].first != nil
+}
+
 // acquireLane takes the lane for a caller already counted as waiting for it,
 // or returns ctx's error having taken nothing. A grant that races the
 // cancellation is handed on exactly once.

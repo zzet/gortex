@@ -30,12 +30,12 @@ func (a *repoPendingAdmission) Error() string {
 // registered yet. It returns the refusal to send, or nil to let the frame
 // through to the server.
 //
-// While the repository is loading, the connection metadata and the tools that
-// explain or wait for the load answer; every graph-backed call, resource read
-// and mutation gets repo_loading. Once the load has ended failed or missing,
-// every tool call except the bootstrap tools and explain_view gets the
-// non-retryable repo_unavailable with the reason; the daemon retries the load
-// in the background, so no tracking change is needed.
+// While the repository is loading, the connection metadata, the repository
+// list and the tools that explain or wait for the load answer; every
+// graph-backed call, resource read and mutation gets repo_loading. Once the
+// load has ended failed or missing, every tool call except the bootstrap tools
+// and explain_view gets the non-retryable repo_unavailable with the reason; the
+// daemon retries the load in the background, so no tracking change is needed.
 func (d *mcpDispatcher) pendingRepoRefusal(sess *daemon.Session, frame []byte, pending *repoPendingAdmission) []byte {
 	rec := pending.load
 	method := peekFrameMethod(frame)
@@ -69,6 +69,8 @@ func (d *mcpDispatcher) pendingRepoRefusal(sess *daemon.Session, frame []byte, p
 		switch {
 		case legacy == "index_health":
 			return d.loadingIndexHealth(frame, rec)
+		case legacy == "list_repos":
+			return loadingRepoList(frame, rec)
 		case loadingAdmittedTool(legacy):
 			if rec.State == indexer.RepoLoadIdentityPending && (legacy == "track_repository" || legacy == "index_repository") {
 				return d.repoLoadingError(sess, frame, rec)
@@ -242,17 +244,39 @@ func (d *mcpDispatcher) loadingIndexHealth(inbound []byte, rec indexer.RepoLoad)
 }
 
 func loadingIndexHealthFrame(inbound []byte, rec indexer.RepoLoad, phase string, percent int, message, reason string) []byte {
-	repos := []map[string]any{}
-	if rec.Root != "" && rec.State != indexer.RepoLoadIdentityPending {
-		entry := map[string]any{"repo": rec.Prefix, "path": rec.Root, "state": string(rec.State), "since": rec.Since}
-		if stage, done, total, rebuildPercent, ok := rec.RebuildProgress(); ok {
-			entry["phase"], entry["percent"], entry["files_done"], entry["files_total"] = stage, rebuildPercent, done, total
-		}
-		repos = append(repos, entry)
-	}
-	payload, _ := json.Marshal(map[string]any{
-		"status": "loading", "phase": phase, "percent": percent, "repos": repos, "message": message, "reason": reason,
+	return jsonRPCTextFrame(inbound, map[string]any{
+		"status": "loading", "phase": phase, "percent": percent, "repos": loadingRepoEntries(rec), "message": message, "reason": reason,
 	})
+}
+
+// loadingRepoList answers list_repos for a loading session. Like
+// loadingIndexHealth it reads the load record alone: the session has no
+// workspace yet, so it sees its own repository and no other.
+func loadingRepoList(inbound []byte, rec indexer.RepoLoad) []byte {
+	names, loading := []string{}, loadingRepoEntries(rec)
+	if len(loading) > 0 {
+		names = append(names, rec.Label())
+	}
+	return jsonRPCTextFrame(inbound, map[string]any{"mode": "loading", "repos": names, "loading": loading})
+}
+
+// loadingRepoEntries is the one repository a loading session may see, with its
+// load state, or nothing while the repository's identity is pending.
+func loadingRepoEntries(rec indexer.RepoLoad) []map[string]any {
+	if rec.Root == "" || rec.State == indexer.RepoLoadIdentityPending {
+		return []map[string]any{}
+	}
+	entry := map[string]any{"repo": rec.Prefix, "path": rec.Root, "state": string(rec.State), "since": rec.Since}
+	if stage, done, total, percent, ok := rec.RebuildProgress(); ok {
+		entry["phase"], entry["percent"], entry["files_done"], entry["files_total"] = stage, percent, done, total
+	}
+	return []map[string]any{entry}
+}
+
+// jsonRPCTextFrame builds a tool result paired to inbound's id, with payload
+// as its JSON text.
+func jsonRPCTextFrame(inbound []byte, payload map[string]any) []byte {
+	text, _ := json.Marshal(payload)
 	var req struct {
 		ID json.RawMessage `json:"id"`
 	}
@@ -261,7 +285,7 @@ func loadingIndexHealthFrame(inbound []byte, rec indexer.RepoLoad, phase string,
 		"jsonrpc": "2.0",
 		"id":      req.ID,
 		"result": map[string]any{
-			"content": []map[string]any{{"type": "text", "text": string(payload)}},
+			"content": []map[string]any{{"type": "text", "text": string(text)}},
 		},
 	})
 	return out

@@ -399,12 +399,11 @@ func TestWALBoundNeverParksAnAnnouncedEdit(t *testing.T) {
 	require.Zero(t, autocheckpoint, "the edit's commit never runs SQLite's commit-hook checkpoint")
 	require.Equal(t, parks, walBoundProbe(s).parks, "the edit's lock must not wait on the bound")
 
-	// The announcement released the waiting writers, and inside the edit
-	// session that followed they do not wait again.
-	waitCommits(4)
-	require.Equal(t, parks, walBoundProbe(s).parks, "no background writer waits inside an edit session")
-	load.finish()
+	// The announcement released the waiting writers; with the edit done they
+	// wait again.
+	waitParked(2)
 	unpin()
+	load.finish()
 	require.NoError(t, load.firstErr())
 
 	callsMu.Lock()
@@ -422,7 +421,9 @@ func TestWALBoundNeverParksAnAnnouncedEdit(t *testing.T) {
 	}
 }
 
-func TestWALBoundIsOffInsideAnEditSession(t *testing.T) {
+// An edit cycle on the build lane releases the waiting writers. Once it ends
+// they wait again, although the copy still counts the checkout as edited.
+func TestWALBoundHoldsRightAfterAnEdit(t *testing.T) {
 	setWALBoundTiming(t, time.Minute, time.Minute)
 	s, path := openWALBoundStore(t)
 	var busy atomic.Bool
@@ -433,23 +434,19 @@ func TestWALBoundIsOffInsideAnEditSession(t *testing.T) {
 	defer load.finish()
 	defer unpin() // first, so a failed case never leaves writers waiting on the pinned log
 	load.startWriters(1, 0, func(k int) (int64, error) { return boundChurnWrite(s, k) })
-	require.Eventually(t, func() bool { return walBoundProbe(s).waiting == 1 }, 20*time.Second, time.Millisecond,
-		"outside an edit session the background writer waits on the bound")
+	waiting := func() bool { return walBoundProbe(s).waiting == 1 }
+	require.Eventually(t, waiting, 20*time.Second, time.Millisecond)
 
-	// An edit cycle holds the lane, then lets it go: the store is now in an
-	// edit session for walCopyEditSession.
 	busy.Store(true)
-	require.Eventually(t, func() bool { return walBoundProbe(s).waiting == 0 }, 20*time.Second, time.Millisecond)
-	busy.Store(false)
-	require.True(t, s.walCopy.editing(time.Now()))
-
-	parks := walBoundProbe(s).parks
 	from := load.commits.Load()
 	require.Eventually(t, func() bool { return load.commits.Load() >= from+4 }, 20*time.Second, time.Millisecond)
-	require.GreaterOrEqual(t, s.retirementLogBytes(), int64(walBoundCaseBytes), "the log is still over the bound")
-	got := walBoundProbe(s)
-	require.Equal(t, parks, got.parks, "inside an edit session no background writer waits")
-	require.False(t, got.boundAttempt, "inside an edit session the reclaim classifies as it did before the bound")
+	require.False(t, walBoundProbe(s).boundAttempt, "the reclaim keeps yielding to a running edit")
+	busy.Store(false)
+	require.Eventually(t, waiting, 20*time.Second, time.Millisecond)
+	require.True(t, s.walCopy.editing(time.Now()))
+	require.True(t, walBoundProbe(s).boundAttempt, "the reclaim serves the waiting writer")
+	unpin()
+	require.Eventually(t, func() bool { return walBoundProbe(s).resets > 0 }, 20*time.Second, time.Millisecond)
 	load.finish()
 	require.NoError(t, load.firstErr())
 }
@@ -822,13 +819,7 @@ func TestWALBoundAdmissionDoesNoIOForEdits(t *testing.T) {
 	require.Equal(t, reads, walBoundProbe(s).logReads, "an announced write reads nothing")
 	release()
 
-	// The announcement started an edit session.
-	require.True(t, s.walCopy.editing(time.Now()))
-	lockOnce()
-	require.Equal(t, reads, walBoundProbe(s).logReads, "inside an edit session the hook reads nothing")
-
-	// An interactive read on its own (no edit session).
-	s.walCopy.lastBusy.Store(0)
+	// An interactive read on its own.
 	endRead := s.AnnounceInteractiveRead()
 	lockOnce()
 	require.Equal(t, reads, walBoundProbe(s).logReads, "an interactive read reads nothing")

@@ -41,10 +41,11 @@ type SubGraph struct {
 	// of distinct globally hidden sites. Independent of Truncated /
 	// LowerBound traversal-completeness indicators.
 	CountsLowerBound bool `json:"counts_lower_bound,omitempty"`
-	// NameOnlyCandidates counts call sites that name this symbol but never
-	// bound to it — the calls parked on a bare-name `unresolved::`
-	// placeholder because no receiver-type evidence tied them here (or
-	// because the cross-package guard reverted a weak guess). They are
+	// NameOnlyCandidates counts places that name this symbol but never
+	// bound to it — the calls, and for find_usages the reads and writes too,
+	// parked on a bare-name `unresolved::` placeholder because no
+	// receiver-type evidence tied them here (or because the cross-package
+	// guard reverted a weak guess). They are
 	// NOT usages: each may belong to a different same-named symbol. But a
 	// zero-or-thin edge list beside a non-zero count is an honestly
 	// uncertain answer ("1 verified, 22 unverified") where the count's
@@ -52,12 +53,13 @@ type SubGraph struct {
 	// to get the rows themselves. Exact even when the rows are capped.
 	NameOnlyCandidates int `json:"name_only_candidates,omitempty"`
 	// SuppressionCaveat is attached by the adaptive text_matched default
-	// (find_usages / get_callers) when HeuristicSuppressed > 0 AND the
+	// (find_usages / get_callers) when HeuristicSuppressed > 0: one sentence
+	// that says how many rows are hidden and how to get them. When the
 	// target's file was re-parsed on the live watch path without re-running
-	// semantic enrichment — so the resolver-verified edges that triggered
-	// suppression may be below the tier the enrichment pass would mint, and
-	// the hidden name-only usages could be the real ones. Empty (omitted)
-	// otherwise. Independent of Caveat, which only fires for a zero-edge
+	// semantic enrichment, it is a warning instead: the resolver-verified
+	// edges that triggered suppression may be below the tier the enrichment
+	// pass would mint, and the hidden name-only usages could be the real
+	// ones. Independent of Caveat, which only fires for a zero-edge
 	// result — and since suppression only runs when a stronger edge exists,
 	// the two never coexist.
 	SuppressionCaveat string `json:"suppression_caveat,omitempty"`
@@ -525,13 +527,30 @@ func (sg *SubGraph) ApplyUsageSelection(minTier string) {
 	sg.SuppressRedundantTextMatches()
 }
 
-// SuppressionCaveatMessage returns the rider text for bound rows hidden by
-// adaptive selection when the target may be pending re-enrichment.
-func SuppressionCaveatMessage(hidden int) string {
-	return fmt.Sprintf(
-		"%d candidate row(s) omitted by adaptive selection pending re-verification; "+
-			"pass min_tier:\"text_matched\" to see them",
-		hidden)
+// suppressionPendingPhrase marks a SuppressionCaveat as the warning. Older
+// daemons write it too, so an answer merged from several daemons keeps it.
+const suppressionPendingPhrase = "pending re-verification"
+
+// SuppressionCaveatMessage returns the sentence for bound rows hidden by
+// adaptive selection. pending makes it the warning for a target that may be
+// pending re-enrichment.
+func SuppressionCaveatMessage(hidden int, pending bool) string {
+	if pending {
+		return fmt.Sprintf(
+			"%d candidate row(s) omitted by adaptive selection "+suppressionPendingPhrase+"; "+
+				"pass min_tier:\"text_matched\" to see them",
+			hidden)
+	}
+	matches, them := "matches", "them"
+	if hidden == 1 {
+		matches, them = "match", "it"
+	}
+	return fmt.Sprintf("%d weaker %s left out; min_tier:\"text_matched\" shows %s", hidden, matches, them)
+}
+
+// SuppressionPending reports whether caveat is that warning.
+func SuppressionPending(caveat string) bool {
+	return strings.Contains(caveat, suppressionPendingPhrase)
 }
 
 // SuppressRedundantTextMatches applies the adaptive default (no explicit

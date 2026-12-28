@@ -500,3 +500,13 @@ func TestPRReviewContext_GCXAndBudget(t *testing.T) {
 		require.NotEmpty(t, toolText(res))
 	})
 }
+
+// A changed field has no arguments to verify, so it must not turn the
+// verify_change gate into a warning.
+func TestPRReviewVerifySkipsNonCallables(t *testing.T) {
+	g := graph.New()
+	g.AddNode(&graph.Node{ID: "a::f", Kind: graph.KindFunction, Name: "f", Language: "go", Meta: map[string]any{"signature": "func f()"}})
+	g.AddNode(&graph.Node{ID: "a::T.x", Kind: graph.KindField, Name: "x", Language: "go", Meta: map[string]any{"signature": "x int"}})
+	require.Equal(t, []analysis.SignatureChange{{SymbolID: "a::f", NewSignature: "func f()"}},
+		changedSymbolsToSignatureChanges(g, []analysis.ChangedSymbol{{ID: "a::f"}, {ID: "a::T.x"}, {ID: "a::gone"}}))
+}

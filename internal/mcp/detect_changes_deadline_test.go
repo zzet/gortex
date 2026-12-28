@@ -27,7 +27,7 @@ func TestDetectChangesAnswersByDeadline(t *testing.T) {
 	stack := newViewStack(t)
 	root := stack.worktreeRoot
 	require.NoError(t, os.MkdirAll(root, 0o755))
-	checkoutMutationGit(t, root, "init")
+	stack.initWorktreeGit(t)
 	path := filepath.Join(root, "edit.go")
 	require.NoError(t, os.WriteFile(path, []byte("package sample\n\nfunc Before() {}\n"), 0o644))
 	checkoutMutationGit(t, root, "add", ".")
@@ -64,6 +64,7 @@ func TestDetectChangesAnswersByDeadline(t *testing.T) {
 	require.Less(t, took, 2*time.Second, "the answer waited for git")
 	require.Equal(t, true, payload["files_pending"])
 	require.Equal(t, "pending", payload["graph_status"])
+	require.Equal(t, []any{}, payload["impact_seed_ids"])
 	require.Equal(t, false, payload["complete"])
 	require.Empty(t, payload["changed_files"])
 	require.Equal(t, full["repo_root"], payload["repo_root"], "the early answer names a different tree than the full one")

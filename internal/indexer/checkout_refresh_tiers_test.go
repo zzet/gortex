@@ -129,13 +129,24 @@ func TestCheckoutRefreshTicketStampsPublicationTiers(t *testing.T) {
 	}
 	requireCheckoutDerivedFresh(t, "const batch while helper.go owes semantic data", batch.Ticket.TierState())
 
+	// A newer save of the same file overtakes the ticket: superseded, not failed.
+	overtaken := queueCheckoutSourceEdit(t, f, l, "package fixture\n\nfunc OvertakenHelper() {}\n")
+	builderWriteFile(t, f.worktree, "helper.go", "package fixture\n\nfunc NewerHelper() {}\n")
+	c.cycle(t.Context())
+	if result := awaitCheckoutRefresh(t, overtaken); !errors.Is(result.Err, ErrCheckoutRefreshSuperseded) {
+		t.Fatalf("overtaken ticket: %+v", result)
+	}
+	if tiers := overtaken.Ticket.TierState(); !tiers.Superseded || tiers.Failed || !tiers.FileGraphAt.IsZero() || !tiers.RelationsAt.IsZero() || !tiers.DerivedAt.IsZero() {
+		t.Fatalf("an overtaken ticket reports superseded tiers and no stamps: %+v", tiers)
+	}
+
 	stopped := queueCheckoutSourceEdit(t, f, l, "package fixture\nfunc StoppedTieredHelper() {}\n")
 	_ = c.Close()
 	if result := awaitCheckoutRefresh(t, stopped); !errors.Is(result.Err, ErrCheckoutRefreshStopped) {
 		t.Fatalf("stopped ticket: %+v", result)
 	}
 	failed := stopped.Ticket.TierState()
-	if !failed.Failed || failed.AckAt.IsZero() || !failed.FileGraphAt.IsZero() || !failed.RelationsAt.IsZero() || !failed.DerivedAt.IsZero() {
+	if !failed.Failed || failed.Superseded || failed.AckAt.IsZero() || !failed.FileGraphAt.IsZero() || !failed.RelationsAt.IsZero() || !failed.DerivedAt.IsZero() {
 		t.Fatalf("a ticket ended without publication reports failed tiers and no stamps: %+v", failed)
 	}
 }

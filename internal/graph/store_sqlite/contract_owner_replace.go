@@ -13,6 +13,25 @@ var _ graph.ContractOwnerReplacer = (*Store)(nil)
 // invalidation performed inside ReplaceContractOwners' existing transaction.
 func (s *Store) ContractOwnerScalarLivenessGuaranteed() bool { return true }
 
+// contractOwnerFileEdgesDeleteSQL deletes the ownership edges of one repository
+// recorded in its changed files.
+const contractOwnerFileEdgesDeleteSQL = `
+WITH owner_files(file_path) AS (
+    SELECT CAST(value AS TEXT) FROM json_each(?)
+)
+DELETE FROM edges` + edgesByFileHint + `
+WHERE kind IN (?, ?, ?)
+  AND file_key IN (SELECT key FROM edge_paths WHERE text IN (SELECT file_path FROM owner_files))
+  AND view_gen = ?
+  AND EXISTS (
+      SELECT 1 FROM nodes AS source
+      WHERE source.id = (SELECT text FROM symbol_ids WHERE key = edges.from_key) AND source.repo_prefix = ? AND source.view_gen = ?
+  )
+  AND EXISTS (
+      SELECT 1 FROM nodes AS target
+      WHERE target.id = (SELECT text FROM symbol_ids WHERE key = edges.to_key) AND target.kind = ? AND target.view_gen = ?
+  )`
+
 // ReplaceContractOwners atomically replaces only the contract-ownership rows
 // emitted by an exact repository/file frontier. Canonical contract IDs may be
 // shared by several repositories, so stale edge deletion is guarded by both
@@ -57,25 +76,12 @@ func (s *Store) ReplaceContractOwners(replacement graph.ContractOwnerReplacement
 		result.NodesChanged = invalidated
 	}
 	if hasFiles {
-		removed, execErr := countEdgeWrite(tx.Exec(`
-WITH owner_files(file_path) AS (
-    SELECT CAST(value AS TEXT) FROM json_each(?)
-)
-DELETE FROM edges
-WHERE kind IN (?, ?, ?)
-  AND file_path IN (SELECT file_path FROM owner_files)
-  AND view_gen = ?
-  AND EXISTS (
-      SELECT 1 FROM nodes AS source
-      WHERE source.id = edges.from_id AND source.repo_prefix = ? AND source.view_gen = ?
-  )
-  AND EXISTS (
-      SELECT 1 FROM nodes AS target
-      WHERE target.id = edges.to_id AND target.kind = ? AND target.view_gen = ?
-  )`, filesJSON,
-			string(graph.EdgeProvides), string(graph.EdgeConsumes), string(graph.EdgeHandlesRoute),
-			s.viewGen,
-			replacement.RepoPrefix, s.viewGen, string(graph.KindContract), s.viewGen))
+		removed, execErr := countEdgeWrite(readIndexed(contractOwnerFileEdgesDeleteSQL, func(query string) (sql.Result, error) {
+			return tx.Exec(query, filesJSON,
+				string(graph.EdgeProvides), string(graph.EdgeConsumes), string(graph.EdgeHandlesRoute),
+				s.viewGen,
+				replacement.RepoPrefix, s.viewGen, string(graph.KindContract), s.viewGen)
+		}))
 		if execErr != nil {
 			return graph.ContractOwnerReplaceResult{}, execErr
 		}
@@ -115,26 +121,22 @@ WITH touched(id) AS (
     WHERE node.kind = ?
       AND NOT EXISTS (
           SELECT 1 FROM edges AS owner
-          WHERE owner.to_id = node.id AND owner.kind IN (?, ?, ?)
+          WHERE owner.to_key = (SELECT key FROM symbol_ids WHERE text = node.id) AND owner.kind IN (?, ?, ?)
             AND owner.view_gen = ?
       )
 )`
-		removed, execErr := countEdgeWrite(tx.Exec(orphanContractIDs+`
-DELETE FROM edges
-WHERE (from_id IN (SELECT id FROM orphan)
-    OR to_id IN (SELECT id FROM orphan))
-  AND view_gen = ?`,
+		doomedJSON, err := selectIDSetJSONTx(tx, orphanContractIDs+`SELECT id FROM orphan`,
 			prunableJSON, s.viewGen, string(graph.KindContract),
 			string(graph.EdgeProvides), string(graph.EdgeConsumes), string(graph.EdgeHandlesRoute),
-			s.viewGen, s.viewGen))
-		if execErr != nil {
-			return graph.ContractOwnerReplaceResult{}, execErr
+			s.viewGen)
+		if err != nil {
+			return graph.ContractOwnerReplaceResult{}, err
 		}
-		rows, rowsErr := removed.RowsAffected()
-		if rowsErr != nil {
-			return graph.ContractOwnerReplaceResult{}, rowsErr
+		incident, err := deleteEdgesIncidentToSetTx(tx, `WITH doomed(id) AS (SELECT CAST(value AS TEXT) FROM json_each(?))`, "doomed", []any{doomedJSON}, s.viewGen)
+		if err != nil {
+			return graph.ContractOwnerReplaceResult{}, err
 		}
-		result.EdgesRemoved += int(rows)
+		result.EdgesRemoved += int(incident)
 
 		orphanRows, err := tx.Query(orphanContractIDs+`SELECT id FROM orphan`,
 			prunableJSON, s.viewGen, string(graph.KindContract),
@@ -169,12 +171,12 @@ WHERE (from_id IN (SELECT id FROM orphan)
 		if frozenJSON == "" {
 			frozenJSON = "[]"
 		}
-		removed, execErr = countNodeWrite(tx.Exec(`DELETE FROM nodes
+		removed, execErr := countNodeWrite(tx.Exec(`DELETE FROM nodes
 WHERE id IN (SELECT CAST(value AS TEXT) FROM json_each(?)) AND view_gen = ?`, frozenJSON, s.viewGen))
 		if execErr != nil {
 			return graph.ContractOwnerReplaceResult{}, execErr
 		}
-		rows, rowsErr = removed.RowsAffected()
+		rows, rowsErr := removed.RowsAffected()
 		if rowsErr != nil {
 			return graph.ContractOwnerReplaceResult{}, rowsErr
 		}

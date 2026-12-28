@@ -172,13 +172,13 @@ func (idx *Indexer) pointResolutionInputsUnchanged(filePath string) bool {
 //
 // relPath / src are the pre-repo-prefix path and the (transformed) content;
 // the persisted file_path is repo-prefixed so it matches the graph node ids.
-// The file's prior row is deleted first so a reindex replaces it cleanly.
+// The write is one upsert, so it replaces the file's prior row.
 func (idx *Indexer) persistFileMeta(relPath string, src []byte, result *parser.ExtractionResult) {
 	row, ok := idx.prepareFileMeta(relPath, src, result)
 	if !ok {
 		return
 	}
-	persistFileMetaRows(idx.graph, idx.repoPrefix, []graph.FileMetaRow{row})
+	idx.persistFileMetaRows(idx.graph, []graph.FileMetaRow{row})
 }
 
 func (idx *Indexer) prepareFileMeta(relPath string, src []byte, result *parser.ExtractionResult) (graph.FileMetaRow, bool) {
@@ -208,19 +208,18 @@ func (idx *Indexer) prepareFileMeta(relPath string, src []byte, result *parser.E
 	}, true
 }
 
-func persistFileMetaRows(target graph.Store, repoPrefix string, rows []graph.FileMetaRow) {
+// persistFileMetaRows replaces the metadata rows of the files in rows. There is
+// one row per file, so the upsert is the whole replacement. A failure leaves
+// the prior rows in place and is logged.
+func (idx *Indexer) persistFileMetaRows(target graph.Store, rows []graph.FileMetaRow) {
 	fw, ok := target.(graph.FileMetaWriter)
 	if !ok || len(rows) == 0 {
 		return
 	}
-	files := make([]string, 0, len(rows))
-	for _, row := range rows {
-		if row.FilePath != "" {
-			files = append(files, row.FilePath)
-		}
+	if err := fw.SetFileMetas(idx.repoPrefix, rows); err != nil {
+		idx.logger.Warn("indexer: persist file metadata failed; keeping the prior rows",
+			zap.String("repo", idx.repoPrefix), zap.Int("files", len(rows)), zap.Error(err))
 	}
-	_ = fw.DeleteFileMetasByFiles(repoPrefix, files)
-	_ = fw.SetFileMetas(repoPrefix, rows)
 }
 
 // setReparsePendingEnrichment sets or clears
@@ -242,12 +241,81 @@ func (b *reparsePendingEnrichmentBatch) recordResolveStats(stats *resolver.Resol
 	if stats == nil || b == nil {
 		return
 	}
+	b.recordParentRebinds(stats)
 	if len(stats.DroppedFiles) != 0 || stats.WriteRefused {
 		b.resolution.retryResolveFiles = append(b.resolution.retryResolveFiles, stats.DroppedFiles...)
 		if b.resolution.catchupErr == nil {
 			b.resolution.catchupErr = fmt.Errorf("%w: binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
 		}
 	}
+}
+
+// Parent bindings can change in unchanged files, after extraction built its
+// hierarchy frontier. Carry the successfully applied resolver observations to
+// the same mutation's derived pass rather than widening every save.
+func (b *reparsePendingEnrichmentBatch) recordParentRebinds(stats *resolver.ResolveStats) {
+	if b == nil || stats == nil {
+		return
+	}
+	if len(stats.ReboundParentTypes) > 0 {
+		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.ReboundParentTypes...)
+		b.reboundCSharpParent = b.reboundCSharpParent || stats.ReboundCSharpParent
+	}
+	if len(stats.PartialTypeIDs) > 0 {
+		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, stats.PartialTypeIDs...)
+		b.reboundCSharpParent = true
+	}
+}
+
+// A refused pass may never reach the outgoing parent-target comparison (even
+// its first write can be refused). The next resolver sees the replacement
+// rows, not the original bindings. Keep the indeterminate children in the
+// same hierarchy frontier so the saved retry plan re-infers their rows.
+// Only snapshots belonging to the refused pass are affected.
+func (b *reparsePendingEnrichmentBatch) retainUncertainParentBindings(files []string, stats *resolver.ResolveStats) {
+	if stats == nil || (!stats.WriteRefused && len(stats.DroppedFiles) == 0) {
+		return
+	}
+	b.retainParentBindingsForInference(files, false)
+}
+
+// Whole-repository fallback does not use the scoped parent comparator. In
+// that exceptional case every recorded child in this batch is indeterminate;
+// a refused scoped pass retains only the attempted files.
+func (b *reparsePendingEnrichmentBatch) retainParentBindingsForInference(files []string, wholeRepo bool) {
+	if b == nil || len(b.priorParentBindings) == 0 {
+		return
+	}
+	paths := make(map[string]bool, len(files))
+	for _, file := range files {
+		paths[file] = true
+	}
+	var children []string
+	for id, prior := range b.priorParentBindings {
+		if wholeRepo || paths[prior.File] {
+			children = append(children, id)
+			if prior.CanonicalID != "" && prior.CanonicalID != id {
+				children = append(children, prior.CanonicalID)
+			}
+			b.reboundCSharpParent = b.reboundCSharpParent || prior.CSharp
+		}
+	}
+	if len(children) > 0 {
+		b.reboundParentTypes = appendUniqueSorted(b.reboundParentTypes, children...)
+	}
+}
+
+func (b *reparsePendingEnrichmentBatch) includeParentRebinds(plan *DerivedInvalidationPlan) {
+	if b == nil || plan == nil || len(b.reboundParentTypes) == 0 {
+		return
+	}
+	plan.TypeIDs = appendUniqueSorted(plan.TypeIDs, b.reboundParentTypes...)
+	plan.Flags |= DerivedInvalidatesDeclarations
+	plan.CSharpHierarchyChanged = plan.CSharpHierarchyChanged || b.reboundCSharpParent
+	// Prior hierarchy rows are republished for the whole plan or not at all.
+	// Rebound children and indeterminate parents after a refusal or fallback need
+	// inference, so do not reuse those rows.
+	plan.HierarchyUnchanged = nil
 }
 
 func (b *reparsePendingEnrichmentBatch) resolutionWriteRefused() bool {
@@ -283,7 +351,21 @@ type reparsePendingEnrichmentBatch struct {
 	// npmConsumerFiles are unchanged importers parked by this mutation.
 	npmConsumerFiles []string
 	bindingCallers   []string
-	resolution       resolutionCompletion
+	// exportsChanged records that a module of this mutation exports something
+	// else than before, so its callers' names can bind elsewhere now.
+	exportsChanged bool
+	// methodOwners are the types of other files this mutation gave a method to
+	// or took one from: what they implement is to be inferred again.
+	methodOwners        []string
+	reboundParentTypes  []string
+	reboundCSharpParent bool
+	priorParentBindings map[string]resolver.PriorParentBinding
+	priorCSharpPartials []resolver.PriorCSharpPartial
+	// rebindPartialNames are canonical partial names whose incoming references
+	// must be rebound after a deferred catch-up. The deletion path reconciles
+	// immediately, but the name pass waits until the catch-up resolves.
+	rebindPartialNames []string
+	resolution         resolutionCompletion
 	// resolutionFenced records that this mutation already cleared the stored
 	// alias digest (resolution_inputs.go ensureResolutionFenced), so later
 	// binding writers of the same mutation need not fence again.
@@ -300,6 +382,9 @@ type reparsePendingEnrichmentBatch struct {
 	// to the deferred resolver catch-up (resolver_scope.go).
 	deferredPriorDeclarations map[string]resolver.DeclarationSurface
 	deferredPriorPending      []*graph.Edge
+	// deletedNames are the stub keys of what each deleted file declared
+	// (withDeletedNames).
+	deletedNames map[string]resolver.DeclarationSurface
 	// First structural observation is independent of declaration eligibility:
 	// a C# visibility change or an empty pending set must still mark the file.
 	deferredResolverFiles map[string]struct{}

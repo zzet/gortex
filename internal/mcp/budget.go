@@ -158,7 +158,19 @@ func parseFields(raw string) []string {
 // Returns the trimmed payload (always ≤ maxBytes when there's at
 // least one droppable row) and a flag indicating whether trimming
 // occurred. Unchanged when payload was already under the cap.
+//
+// When the last section cannot absorb the whole cut, rows are dropped from
+// the other sections too (trimGCXSections).
 func trimGCXBytes(payload []byte, maxBytes int) ([]byte, bool) {
+	out, trimmed := trimGCXLastSection(payload, maxBytes)
+	if maxBytes <= 0 || len(out) <= maxBytes || !bytes.Contains(payload, []byte("\nGCX1 tool=")) {
+		return out, trimmed
+	}
+	out = trimGCXSections(payload, maxBytes, false)
+	return out, len(out) < len(payload)
+}
+
+func trimGCXLastSection(payload []byte, maxBytes int) ([]byte, bool) {
 	if maxBytes <= 0 || len(payload) <= maxBytes {
 		return payload, false
 	}

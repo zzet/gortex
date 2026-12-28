@@ -161,13 +161,17 @@ func MarkParkedRead(ctx context.Context) {
 
 // beginSettledRead takes the read gates of scope and reports whether relations
 // the read may cross are parked, after the wait WithParkedWait asks for. No
-// mutation runs while the gates are held.
-func beginSettledRead(ctx context.Context, g graph.Store, scope []string) (release func(), parked, ok bool) {
+// mutation runs while the gates are held. walkHeld is observedTopologyRead's;
+// parked also describes the answer it found when ok is false.
+func beginSettledRead(ctx context.Context, g graph.Store, scope []string, walkHeld func() bool) (release func(), parked, ok bool) {
 	for {
 		settled := awaitUnparked(ctx, g, scope)
-		release, ok = observedTopologyRead(ctx, scope)
+		release, ok = observedTopologyRead(ctx, scope, walkHeld)
 		if !ok {
-			return nil, false, false
+			if parked = topologyParked(g, scope); parked {
+				MarkParkedRead(ctx)
+			}
+			return nil, parked, false
 		}
 		if parked = topologyParked(g, scope); !parked {
 			return release, false, true

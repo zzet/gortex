@@ -236,6 +236,31 @@ func TestEffectiveExclude_LinkedWorktreeUsesCommonDirInfoExclude(t *testing.T) {
 		"the per-worktree info/ directory is not consulted")
 }
 
+// A linked worktree's `.git` file points at a per-worktree gitdir that has no
+// config of its own; git reads the shared config in the common dir.
+func TestEffectiveExclude_LinkedWorktreeHonoursCommonConfigCoreExcludesFile(t *testing.T) {
+	main := t.TempDir()
+	mkGitRepo(t, main)
+	ignoreFile := filepath.Join(main, "common-ignore")
+	require.NoError(t, os.WriteFile(ignoreFile, []byte("/from-common-config/\n"), 0o644))
+	setCoreExcludesFile(t, main, ignoreFile)
+
+	gitDir := filepath.Join(main, ".git", "worktrees", "wt")
+	require.NoError(t, os.MkdirAll(gitDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(gitDir, "commondir"), []byte("../..\n"), 0o644))
+	worktree := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(worktree, ".git"),
+		[]byte("gitdir: "+gitDir+"\n"), 0o644))
+
+	got, ok := coreExcludesFileSetting(worktree)
+	require.True(t, ok, "core.excludesFile from common config must be seen")
+	require.Equal(t, ignoreFile, got)
+
+	cm := newTestConfigManager(t)
+	cm.LoadWorkspaceConfig("r", worktree)
+	require.True(t, excludeMatcher(t, cm, "r").MatchRel("from-common-config/x.go"))
+}
+
 // `respect_gitignore: false` opts out of the whole layer, the extra sources
 // included: the flag says "do not read git's ignore files", not "read fewer".
 func TestEffectiveExclude_RespectGitignoreFalseSkipsExtraSources(t *testing.T) {
@@ -362,6 +387,28 @@ func TestCoreExcludesFileSetting(t *testing.T) {
 	got, ok = coreExcludesFileSetting(root)
 	require.True(t, ok)
 	assert.Equal(t, filepath.Join(root, "second"), got)
+}
+
+// Git section names are not case-sensitive, and its documentation writes
+// `includeIf` in camel case.
+func TestCoreExcludesFile_SectionNameCase(t *testing.T) {
+	for name, config := range map[string]string{
+		"core":      "[Core]\n\texcludesFile = case-ignore\n",
+		"include":   "[Include]\n\tpath = extra.cfg\n",
+		"includeIf": "[includeIf \"gitdir:/Some/Path/\"]\n\tpath = extra.cfg\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			mkGitRepo(t, root)
+			require.NoError(t, os.WriteFile(filepath.Join(root, ".git", "config"), []byte(config), 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(root, ".git", "extra.cfg"),
+				[]byte("[core]\n\texcludesFile = case-ignore\n"), 0o644))
+
+			got, ok := coreExcludesFileSetting(root)
+			require.True(t, ok)
+			assert.Equal(t, filepath.Join(root, "case-ignore"), got)
+		})
+	}
 }
 
 // A self-referential include chain must terminate rather than spin.

@@ -136,7 +136,7 @@ func checkBulkToolPlans(t *testing.T, s *Store, phase string, writer *sql.Conn) 
 				{"search_repo_name", `SELECT ` + lookupNodeCols + ` FROM nodes WHERE name = ? AND repo_prefix = ? AND view_gen = ?`, []any{name, "repo", generation}, 1},
 				{"source_id", `SELECT ` + lookupNodeCols + ` FROM nodes WHERE id = ? AND view_gen = ?`, []any{id, generation}, 1},
 				{"source_file", `SELECT ` + lookupNodeCols + ` FROM nodes WHERE file_path = ? AND view_gen = ?`, []any{file, generation}, 1},
-				{"usages_incoming", `SELECT ` + lookupEdgeCols + ` FROM edges WHERE to_id = ? AND view_gen = ? ORDER BY kind, id`, []any{"repo/f0.go::Symbol0", generation}, 255},
+				{"usages_incoming", `SELECT ` + lookupEdgeCols + ` FROM edges WHERE to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND view_gen = ? ORDER BY kind, id`, []any{"repo/f0.go::Symbol0", generation}, 255},
 				{"search_fts", `SELECT symbol_fts.node_id, bm25(symbol_fts)
 FROM symbol_fts
 JOIN symbol_fts_rowid ON symbol_fts_rowid.fts_rowid = symbol_fts.rowid AND symbol_fts_rowid.view_gen = ?
@@ -268,7 +268,7 @@ func TestBulkUnindexedGraphScan(t *testing.T) {
 		{"SCAN n", true}, {"SCAN e", true},
 		{"SCAN nodes USING COVERING INDEX nodes_by_name", false},
 		{"SEARCH edges USING INDEX edges_by_generation (view_gen=?)", false},
-		{"SEARCH nodes USING PRIMARY KEY (id=? AND view_gen=?)", false},
+		{"SEARCH nodes USING PRIMARY KEY (view_gen=? AND id=?)", false},
 		{"SCAN symbol_fts VIRTUAL TABLE INDEX 32:rM3", false},
 	} {
 		if got := bulkUnindexedGraphScan(tc.detail); got != tc.want {

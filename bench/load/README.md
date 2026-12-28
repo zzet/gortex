@@ -9,8 +9,9 @@ This Go command measures a **new private daemon**, using its public socket
 protocol. It never attaches to an existing daemon. A manifest's source roots
 are read-only inputs: each scenario clones the pinned commits into fresh owned
 directories. Configuration, HOME/XDG directories, store, socket, and process
-group are private. Edit scenarios call the public `edit.file` operation; their
-acknowledgement latency and subsequent indexed visibility are separate samples.
+group are private. Edit scenarios use public MCP operations; acknowledgement
+latency and subsequent indexed visibility are separate samples. For simultaneous
+guarded text batches, see [Guarded batch admission](#guarded-batch-admission).
 
 The harness and its synthetic fixtures are checked in. Corpora, daemon binaries,
 runtime state, measurements and profiles belong outside the repository.
@@ -945,6 +946,144 @@ publication. Cold startup polls readiness while the boot-time configured repos
 index; queryability and enrichment are separate observed upper bounds with a
 recorded polling interval. Older daemons without `loaded_roots` retain their
 legacy receipt and must still pass source-backed per-root checks.
+
+## Guarded batch admission
+
+`batch-admission` measures one public `edit.batch` per MCP session on real
+linked worktrees. It has its own report, not an agent-loop or edit-probe score.
+It needs no manifest. Build the harness **once** from a clean, pinned revision.
+Use that executable with two unmodified product builds: A (the approved recovery
+base, or its landed revision) and B (the candidate). The harness records both
+executables' SHA-256, Git revision, Go version and CGO setting. Use `--git-sha`
+(product) or `--harness-sha` only to supply a missing VCS stamp. Dirty stamps
+and contradictory revisions are rejected.
+
+Example on Linux, with the two products already in `/private/bin`:
+
+```sh
+go build -trimpath -buildvcs=true -o /private/bin/load ./bench/load
+scratch=/private/batch-results
+mkdir -p "$scratch"
+batch() {
+  product=$1; shift
+  /private/bin/load batch-admission --binary "/private/bin/$product" \
+    --scratch "$scratch" --hardware "$(lscpu | grep 'Model name'); $(grep MemTotal /proc/meminfo); $(findmnt -no SOURCE -T "$scratch")" \
+    --filesystem "$(findmnt -no FSTYPE,SOURCE -T "$scratch")" \
+    --affinity "$(grep Cpus_allowed_list /proc/self/status)" \
+    --edit-ack local --setup-timeout 2m --deadline 45s --call-timeout 12s --poll 25ms "$@"
+}
+# Warm the host cache for each arm. Discard these two reports.
+for product in gortex-A gortex-B; do
+  batch "$product" --agents 1 --files 1 --topology independent --state first
+done
+# Alternate ABBA and BAAB. Each invocation prints its report path on stderr.
+for product in gortex-A gortex-B gortex-B gortex-A gortex-B gortex-A gortex-A gortex-B; do
+  batch "$product"
+done
+```
+
+Run the same blocks with `batch "$product" --routed` to explicitly require
+`graph.syntax` (routed v1 control). Keep the primary `run --scenario edit`,
+linked read `worktree-startup` and single-file `agent-loop --edit-step file`
+controls separate. Repeat blocks with the same hardware, affinity, storage,
+ACK policy (`local` or `full`) and deadlines. Pool individual observations by
+product, matrix cell and observed starting route, retaining failures and
+reporting sample counts. Don't take percentiles of run means. With nearest-rank
+percentiles, p95 is the maximum below 20 samples and p99 below 100. Label tmpfs
+separately. Also run native Windows disk-backed blocks for the no-stamp path;
+for example, in PowerShell with clean native binaries on C: and NTFS scratch:
+
+```powershell
+$cpu = (Get-CimInstance Win32_Processor).Name
+$ram = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+$mask = (Get-Process -Id $PID).ProcessorAffinity
+function Invoke-Batch($arm) {
+  C:\private\bin\load.exe batch-admission --binary "C:\private\bin\gortex-$arm.exe" `
+    --scratch C:\private\batch-results --filesystem 'NTFS disk C:' `
+    --hardware "$cpu; $ram bytes RAM; disk C:" --affinity "mask $mask" `
+    --edit-ack local --setup-timeout 2m --deadline 45s --call-timeout 12s --poll 25ms @args
+}
+# Discard the warm-ups, then alternate ABBA and BAAB.
+foreach ($arm in 'A','B') {
+  Invoke-Batch $arm --agents 1 --files 1 --topology independent --state first
+}
+foreach ($arm in 'A','B','B','A','B','A','A','B') { Invoke-Batch $arm }
+```
+
+Each state (`--state first|active|both`) has 12 cells: 1 or 10 equal-size Go
+files × 1, 8 or 32 agents × `shared` or `independent`. Every cell starts a new
+private daemon with just the primary, eager activation and a 32-coordinator
+limit. Sessions initialize there before worktree creation. After the initial
+inventory, the harness samples the registry gauge, adds one link or a separate
+link per agent, and waits for the full gauge increase **and** distinct live
+checkout IDs at the expected roots. It targets those IDs explicitly. Every
+agent owns disjoint files and unique markers even in a shared checkout.
+Score edit latency with one worktree per agent. Cells with multiple agents in
+a shared checkout have `stress: true`; keep them out of the scored population.
+
+Creation through registration is a separate observed upper bound. First edit
+uses no linked graph warmup. The catalog observation immediately before the
+burst, its age at each wire send, and already-active misses are recorded; a
+route can still change in that gap. Active cells require a published dirty
+generation on every link. A failed setup is a cell error, not a zero-latency
+sample. There is no publication gate.
+
+`report.json` (schema 2) includes raw status and catalog evidence, the burst's
+change in route-wait counters, and summaries by observed starting route. Each cell's
+`agent-NN.json` retains requests, replies, wire times and errors. The report
+keeps the offered denominator, first-try confirmed commits, refusal reasons,
+resends, ambiguous outcomes and timeouts, final failures, unresolved observations
+and verified completions. A new cause inside a recognized no-write admission
+refusal counts as `unclassified`. The trial keeps the original text in
+`unclassified_messages` and backs off before resending within the same deadline.
+A physical proof conflict is terminal. Native permission is counted separately;
+the harness never uses a native writer. Unknown delivery goes to status, not a
+resend. Missing admission permits no write. Only prepared/unknown or
+committed/untracked status for the original checkout permits an identical
+same-ID replay. There is no restore edit. An explicit `graph_status: superseded`
+ends polling. The disk confirmation still counts, but the publication counts
+as `superseded_publications`, not a verified completion, timeout or failure.
+
+Use `first_send_to_confirmation` for edit latency: it includes refused attempts,
+backoff and status reconciliation. `successful_rpc_to_disk_ack` measures only
+the final successful edit RPC. After confirmation, source reads and publication
+probes run independently. Report the first exact
+source declaration per target separately from ACK to a fresh shared ticket
+and an exact indexed marker set. Status-only confirmations do not invent ACK
+latencies. Poll times are upper bounds, not daemon completion timestamps.
+Verify the after-images and unchanged primary, preserve raw artifacts, and
+inspect the status counters for lock waits, hold times and Git activity plus
+shared ticket IDs before attributing a regression. The command exits nonzero
+on setup errors, incomplete work or failed evidence checks.
+
+Each cell's `burst_metrics` brackets the agents and any concurrent neighbour
+edit, excluding setup, idle edits and shutdown. Store and WAL sizes are reported
+at both endpoints (`start_store_bytes`, `end_store_bytes`, `start_wal_bytes`,
+`end_wal_bytes`) and as peaks over those samples and 500 ms polls. In first-edit
+cells, indexing the new worktrees can still contribute writes during the burst.
+Daemon write deltas are process-wide, not just database writes: Linux reports
+`diskio_written_bytes` and `syscall_written_bytes`, macOS reports
+`diskio_written_bytes` and `logical_written_bytes`. Unavailable metrics have a
+null value and a reason.
+
+The cell’s `burst_requests` counts agent attempts by kind, including `status`,
+`read.source`, `search_symbols` and the optional `lane.status` watcher. It
+separates unsent MCP attempts, dispatcher busy or tool refusals, other call
+failures and successful source answers that didn't match yet (`not_exact`).
+These are request counts, not evidence that an edit is safe to repeat.
+
+`--neighbour` adds one more linked checkout with one agent that makes
+single-file edits (`edit.file`) while the batches run, each after the last one
+is in the index, and five more on the idle daemon afterwards. The cell's
+`neighbour` block has the disk ACK, exact read-back and publication times of
+both phases. Its own `burst_requests` and `idle_requests` keep neighbour traffic
+separate from the batch agents. Its markers start with `Neighbour`.
+The lane watcher uses `--poll` (default 25 ms), like status and read-back
+polling. For each observed build-lane hold, `held_ms` is the last value seen
+and `at_most_ms` adds the time to the next sample. The extra checkout needs a
+coordinator slot, so 32
+independent agents can't have a neighbour. The sampling and the extra edits are
+load of their own; don't pool these cells with runs without the option.
 
 ## Agent development loop
 

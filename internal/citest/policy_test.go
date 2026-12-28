@@ -32,7 +32,7 @@ func TestPolicyMCPAndStoreIndependentBudgets(t *testing.T) {
 				if part.Group != "mcp" && part.Group != "store" {
 					continue
 				}
-				if len(parts) != 1 || row.Partition != part.Group {
+				if len(parts) != 1 {
 					t.Errorf("%s: %s shares its job budget in %q", row.OS, part.Group, row.Partition)
 				}
 				batches, err := planBatches(census, part.Shard, part.Count, 24, testWeights{fallback: 1000})
@@ -62,24 +62,27 @@ func TestPolicyMCPAndStoreIndependentBudgets(t *testing.T) {
 			}
 		}
 		rows := p.SelectedMatrix("example.org/gortex", selected).Include
-		if len(rows) != len(p.Targets)*len(groups) {
-			t.Errorf("selected %v: want one job per package and target, got %v", groups, rows)
-		}
 		for _, row := range rows {
-			if !slices.Contains(groups, row.Partition) {
+			parts, err := ParsePartition(row.Partition, p)
+			if err != nil || len(parts) != 1 || !slices.Contains(groups, parts[0].Group) {
 				t.Errorf("selected %v includes unselected or shared job %q", groups, row.Partition)
 			}
 		}
 		for _, target := range p.Targets {
 			for _, group := range groups {
+				shards := map[int]int{}
 				count := 0
 				for _, row := range rows {
-					if row.OS == target.Runner && row.Partition == group {
-						count++
+					parts, _ := ParsePartition(row.Partition, p)
+					if row.OS == target.Runner && parts[0].Group == group {
+						shards[parts[0].Shard]++
+						count = parts[0].Count
 					}
 				}
-				if count != 1 {
-					t.Errorf("selected %v: %s/%s covered %d times", groups, target.Runner, group, count)
+				for shard := range max(count, 1) {
+					if shards[shard] != 1 {
+						t.Errorf("selected %v: %s/%s shard %d of %d covered %d times", groups, target.Runner, group, shard+1, count, shards[shard])
+					}
 				}
 			}
 		}
@@ -93,7 +96,7 @@ func TestPolicyMCPAndStoreIndependentBudgets(t *testing.T) {
 }
 
 func TestPolicySplitRetainsExecutionLimits(t *testing.T) {
-	if testBudget != 35*time.Minute {
+	if testBudget != 45*time.Minute {
 		t.Fatalf("internal job budget changed: %s", testBudget)
 	}
 	env := []string{"TEST_RACE=false", "TEST_WINDOWS=false"}
@@ -114,7 +117,7 @@ func TestPolicySplitRetainsExecutionLimits(t *testing.T) {
 		t.Fatal("test workflow job missing")
 	}
 	testJob, _, _ = strings.Cut(testJob, "\n  build-native:")
-	if !strings.Contains(testJob, "    timeout-minutes: ${{ matrix.os == 'macos-latest' && (startsWith(matrix.partition, 'indexer:') || matrix.partition == 'indexer-race' || matrix.partition == 'mcp') && 65 || 45 }}\n") {
+	if !strings.Contains(testJob, "    timeout-minutes: ${{ matrix.os == 'macos-latest' && (startsWith(matrix.partition, 'indexer:') || matrix.partition == 'indexer-race' || matrix.partition == 'mcp') && 65 || 55 }}\n") {
 		t.Fatal("only the native macOS indexer and MCP test rows should have a 65-minute outer budget")
 	}
 }
@@ -140,7 +143,7 @@ func TestPartitionBudgetOnlyExtendsNativeMacOSIndexerAndMCPRows(t *testing.T) {
 				Race:          target.GOOS == "linux",
 				Windows:       target.GOOS == "windows",
 			}
-			want := 35 * time.Minute
+			want := testBudget
 			if row.OS == "macos-latest" && slices.Contains([]string{"indexer:1/2", "indexer:2/2", darwinRacePartition, "mcp"}, row.Partition) {
 				want = 55 * time.Minute
 			}
@@ -156,12 +159,12 @@ func TestPartitionBudgetOnlyExtendsNativeMacOSIndexerAndMCPRows(t *testing.T) {
 		edit func(*RunOptions)
 		want time.Duration
 	}{
-		{"wrong platform", "linux", func(*RunOptions) {}, 35 * time.Minute},
-		{"standalone run", "darwin", func(opts *RunOptions) { opts.Target, opts.SelectionFile = "", "" }, 35 * time.Minute},
-		{"race override", "darwin", func(opts *RunOptions) { opts.Race = true }, 35 * time.Minute},
-		{"Windows override", "darwin", func(opts *RunOptions) { opts.Windows = true }, 35 * time.Minute},
-		{"combined alias", "darwin", func(opts *RunOptions) { opts.Partition += "+rest" }, 35 * time.Minute},
-		{"unsharded", "darwin", func(opts *RunOptions) { opts.Partition = "indexer" }, 35 * time.Minute},
+		{"wrong platform", "linux", func(*RunOptions) {}, testBudget},
+		{"standalone run", "darwin", func(opts *RunOptions) { opts.Target, opts.SelectionFile = "", "" }, testBudget},
+		{"race override", "darwin", func(opts *RunOptions) { opts.Race = true }, testBudget},
+		{"Windows override", "darwin", func(opts *RunOptions) { opts.Windows = true }, testBudget},
+		{"combined alias", "darwin", func(opts *RunOptions) { opts.Partition += "+rest" }, testBudget},
+		{"unsharded", "darwin", func(opts *RunOptions) { opts.Partition = "indexer" }, testBudget},
 		{"explicit budget", "darwin", func(opts *RunOptions) { opts.Budget = time.Minute }, time.Minute},
 		{"watcher explicit budget", "darwin", func(opts *RunOptions) {
 			opts.Partition, opts.Budget = darwinRacePartition, time.Minute
@@ -171,11 +174,11 @@ func TestPartitionBudgetOnlyExtendsNativeMacOSIndexerAndMCPRows(t *testing.T) {
 		}, time.Minute},
 		{"MCP alone outside selection", "darwin", func(opts *RunOptions) {
 			opts.Partition, opts.Target, opts.SelectionFile = "mcp", "", ""
-		}, 35 * time.Minute},
+		}, testBudget},
 		{"MCP race override", "darwin", func(opts *RunOptions) {
 			opts.Partition, opts.Race = "mcp", true
-		}, 35 * time.Minute},
-		{"MCP shard", "darwin", func(opts *RunOptions) { opts.Partition = "mcp:1/2" }, 35 * time.Minute},
+		}, testBudget},
+		{"MCP shard", "darwin", func(opts *RunOptions) { opts.Partition = "mcp:1/2" }, testBudget},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := RunOptions{SelectionFile: "test-selection.json", Partition: "indexer:1/2", Target: "macos-latest"}
@@ -197,7 +200,8 @@ func TestPolicyFullLayoutAndInvalidShards(t *testing.T) {
 		t.Fatal(err)
 	}
 	full := p.FullMatrix().Include
-	if len(full) != 19 {
+	// Linux and Windows run ten test jobs each, macOS seven.
+	if len(full) != 27 {
 		t.Fatal(full)
 	}
 	if err := CheckLayout(full, p); err != nil {
@@ -211,9 +215,12 @@ func TestPolicyFullLayoutAndInvalidShards(t *testing.T) {
 	for name, edit := range map[string]func([]MatrixRow) []MatrixRow{
 		"missing shard":   func(rows []MatrixRow) []MatrixRow { return rows[1:] },
 		"duplicate shard": func(rows []MatrixRow) []MatrixRow { return append(rows, rows[0]) },
-		"mixed counts":    func(rows []MatrixRow) []MatrixRow { rows[1].Partition = "indexer:2/3"; return rows },
-		"missing group":   func(rows []MatrixRow) []MatrixRow { return append(rows[:3], rows[4:]...) },
-		"group twice":     func(rows []MatrixRow) []MatrixRow { rows[2].Partition = "mcp+store+mcp"; return rows },
+		"mixed counts":    func(rows []MatrixRow) []MatrixRow { rows[1].Partition = "indexer:2/5"; return rows },
+		"missing group":   func(rows []MatrixRow) []MatrixRow { return append(rows[:6], rows[7:]...) },
+		"group that belongs to rest": func(rows []MatrixRow) []MatrixRow {
+			return append(rows, MatrixRow{"macos-latest", "tstypes"})
+		},
+		"group twice": func(rows []MatrixRow) []MatrixRow { rows[4].Partition = "mcp+store+mcp"; return rows },
 	} {
 		t.Run(name, func(t *testing.T) {
 			rows := append([]MatrixRow{}, full...)
@@ -221,6 +228,35 @@ func TestPolicyFullLayoutAndInvalidShards(t *testing.T) {
 				t.Fatal("invalid layout accepted")
 			}
 		})
+	}
+}
+
+// A group without a job on a runner stays in that runner's rest job, in the
+// plan and in the job itself, so its tests run exactly once on every target.
+func TestPolicyGroupWithoutAJobRunsInRest(t *testing.T) {
+	p, err := LoadPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const module = "example.org/gortex"
+	tstypes := module + p.Groups["tstypes"]
+	for runner, want := range map[string]string{"ubuntu-24.04": "tstypes", "windows-latest": "tstypes", "macos-latest": "rest"} {
+		rows := p.SelectedMatrix(module, map[string][]string{runner: {tstypes}}).Include
+		if !slices.Equal(rows, []MatrixRow{{runner, want}}) {
+			t.Errorf("%s: a tstypes change selects %v, want only %s", runner, rows, want)
+		}
+		large := map[string]string{}
+		for group, suffix := range p.groupsFor(runner) {
+			large[group] = module + suffix
+		}
+		rest := (restFilter{module: module}).restPackages([]string{tstypes}, large, nil, true)
+		if (len(rest) == 1) != (want == "rest") {
+			t.Errorf("%s: rest job runs %v", runner, rest)
+		}
+	}
+	// A run without a target, such as a local one, has no job for it either.
+	if own := p.groupsFor(""); own["tstypes"] != "" || len(own) != 3 {
+		t.Errorf("groups without a target: %v", own)
 	}
 }
 

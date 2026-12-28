@@ -170,8 +170,8 @@ func (s *Server) changeRelationsFor(ctx context.Context, budget *detectBudget, p
 	return rel, nil
 }
 
-// changeSignature is a declaration compared with a proposal. It depends on that
-// declaration alone, so an edit elsewhere does not invalidate it.
+// changeSignature compares a declaration with a proposal in the scope of
+// its declaring file, including that file's imports.
 type changeSignature struct {
 	ID       string                  `json:"id"`
 	View     string                  `json:"view"`
@@ -183,7 +183,7 @@ type changeSignature struct {
 
 // changeSignatureFor compares node with proposed, or reuses the comparison
 // made for the same declaration, file version and proposal.
-func changeSignatureFor(node *graph.Node, path, proposed string, tree *changeObservation, view string, prior []changeSignature, work *changeWork) changeSignature {
+func changeSignatureFor(reader graph.Reader, node *graph.Node, path, proposed string, tree *changeObservation, view string, prior []changeSignature, work *changeWork) changeSignature {
 	indexed, _ := node.Meta["signature"].(string)
 	sig := changeSignature{ID: node.ID, View: view, Content: "head:" + tree.Head, Indexed: indexed, Proposed: proposed}
 	if p, dirty := tree.Paths[path]; dirty {
@@ -197,7 +197,7 @@ func changeSignatureFor(node *graph.Node, path, proposed string, tree *changeObs
 		}
 	}
 	work.Signatures++
-	sig.Match = analysis.CompareSignature(node, proposed)
+	sig.Match = analysis.CompareSignature(reader, node, proposed)
 	return sig
 }
 
@@ -226,9 +226,15 @@ func (s *Server) changeCheckFor(ctx context.Context, reader graph.Reader, id, pr
 		work.VerifiedReused++
 		return prior
 	}
-	if match == analysis.SignatureUnknown {
-		// VerifyChanges would read a missing signature as one without
-		// parameters, and find or miss conflicts by accident.
+	node := reader.GetNode(id)
+	shape := analysis.HasRustTypeShape(node)
+	if node != nil && !shape && !analysis.HasCallSignature(node) {
+		return &changeCheck{State: changeUnverified, Sites: []analysis.ContractViolation{}, Witness: witness,
+			Detail: analysis.UnsupportedSignature(node)}
+	}
+	// Data types have no call signature. Their evidence is the declaration
+	// and its members, not the result of the parameter comparison.
+	if !shape && match == analysis.SignatureUnknown {
 		return &changeCheck{State: changeUnverified, Sites: []analysis.ContractViolation{}, Witness: witness,
 			Detail: "the indexed or the proposed signature is missing or cannot be read"}
 	}
@@ -239,11 +245,14 @@ func (s *Server) changeCheckFor(ctx context.Context, reader graph.Reader, id, pr
 		check.Sites = []analysis.ContractViolation{}
 	}
 	capped := result.CheckedCallers >= analysis.MaxVerifiedCallers-1
-	check.Complete = settled && !capped && ctx.Err() == nil && len(result.Errors) == 0
+	check.Complete = settled && !capped && !result.CallersLowerBound && ctx.Err() == nil && len(result.Errors) == 0
 	switch {
 	case len(result.Violations) > 0:
 		// A known conflict stands whatever else could not be read.
 		check.State = changeIncompatible
+		if shape {
+			check.Detail = strings.Join(result.Errors, "; ")
+		}
 	case len(result.Errors) > 0:
 		check.State, check.Detail = changeUnverified, strings.Join(result.Errors, "; ")
 	case capped:
@@ -262,6 +271,11 @@ func (s *Server) changeCheckFor(ctx context.Context, reader graph.Reader, id, pr
 // an earlier version of declaration is gone. A call that is still there is not
 // fixed: the graph does not say which arguments it passes.
 func changeSiteFixed(reader graph.Reader, declaration *graph.Node, site analysis.ContractViolation) bool {
+	if analysis.HasRustTypeShape(declaration) {
+		// Losing an edge to a removed variant doesn't prove that its uses
+		// were fixed. Keep these sites unconfirmed until checked by Rust.
+		return false
+	}
 	if site.Kind == "receiver_change" {
 		return false // the graph does not know which receivers are addressable
 	}
@@ -281,7 +295,7 @@ func changeSiteFixed(reader graph.Reader, declaration *graph.Node, site analysis
 
 func changeSiteNodeFixed(reader graph.Reader, declaration, node *graph.Node, kind string) bool {
 	if kind == "interface_violation" {
-		return analysis.SameParameters(node, declaration)
+		return analysis.SameParameters(reader, node, declaration)
 	}
 	for _, e := range reader.GetOutEdges(node.ID) {
 		if e.To == declaration.ID {

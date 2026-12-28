@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/platform"
 )
 
 func ackWireMilliseconds(value float64) *float64 { return &value }
@@ -111,6 +111,12 @@ func TestMutationStatusAcknowledgementSharesRPCAndPreservesPublication(t *testin
 	_, err := h(canonicalTimingContext(), editOperationRequest("write_file", ""))
 	require.NoError(t, err)
 	require.Len(t, records, 2)
+	// An edit returns before its ticket completes, and the completion adds the
+	// last phase to the edit's timeline. Both looks below come after it.
+	s.mutationReceipts.Range(func(_, value any) bool {
+		<-value.(*mutationReceipt).done
+		return true
+	})
 	var firstRPC string
 	for _, record := range records {
 		timeline, _ := retainedMutationPublication(record)
@@ -175,7 +181,7 @@ func TestAtomicBatchResponseAndStatusExposeOnlyBoundedTimingReference(t *testing
 	require.Eventually(t, func() bool {
 		return state.snapshot().GraphStatus == "fresh"
 	}, time.Second, time.Millisecond)
-	manifest, err := os.ReadFile(batchManifestPath("wire-batch"))
+	manifest, err := platform.ReadFile(batchManifestPath("wire-batch"))
 	require.NoError(t, err)
 	require.NotContains(t, string(manifest), id)
 	require.NotContains(t, string(manifest), "acknowledgement")

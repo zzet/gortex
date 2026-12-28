@@ -223,11 +223,17 @@ func TestShadowReplacementRetiresLateIncomingEdges(t *testing.T) {
 	s.AddBatch(nil, edges)
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var once, releaseOnce sync.Once
+	deletes := 0 // fires in the batch after the one that holds nodes[0]
+	var releaseOnce sync.Once
 	unpark := func() { releaseOnce.Do(func() { close(release) }) }
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	shadowDeleteObserver.Store(&shadowDeleteProbe{fire: func(string) { once.Do(func() { close(entered); <-release }) }})
+	shadowDeleteObserver.Store(&shadowDeleteProbe{fire: func(string) {
+		if deletes++; deletes == 257 {
+			close(entered)
+			<-release
+		}
+	}})
 	shadowDeleteTrigger(t, s, "edges", "CAST(OLD.id AS TEXT)")
 	done := make(chan error, 1)
 	wrote := make(chan struct{})
@@ -262,7 +268,7 @@ func TestShadowReplacementRetiresLateIncomingEdges(t *testing.T) {
 	}
 	writerStarted = true
 	go func() {
-		s.AddEdge(&graph.Edge{From: survivor.ID, To: nodes[599].ID, Kind: graph.EdgeCalls, Line: 9999})
+		s.AddEdge(&graph.Edge{From: survivor.ID, To: nodes[0].ID, Kind: graph.EdgeCalls, Line: 9999})
 		close(wrote)
 	}()
 	// Positively witness an actual sibling drain writer queued before releasing
@@ -432,9 +438,15 @@ func TestShadowReplacementTracksRetargetBehindPhysicalCursor(t *testing.T) {
 			var originalID int64
 			require.NoError(t, s.db.QueryRow(`SELECT id FROM edges WHERE view_gen=? AND line=9999`, s.viewGen).Scan(&originalID))
 			entered, release := make(chan struct{}), make(chan struct{})
-			var once, releaseOnce sync.Once
+			deletes := 0 // fires in the batch after the one that holds nodes[0]
+			var releaseOnce sync.Once
 			unpark := func() { releaseOnce.Do(func() { close(release) }) }
-			shadowDeleteObserver.Store(&shadowDeleteProbe{fire: func(string) { once.Do(func() { close(entered); <-release }) }})
+			shadowDeleteObserver.Store(&shadowDeleteProbe{fire: func(string) {
+				if deletes++; deletes == 357 {
+					close(entered)
+					<-release
+				}
+			}})
 			shadowDeleteTrigger(t, s, "edges", "CAST(OLD.id AS TEXT)")
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
@@ -471,7 +483,7 @@ func TestShadowReplacementTracksRetargetBehindPhysicalCursor(t *testing.T) {
 			}
 			writerStarted = true
 			go func() {
-				stats, err := s.reindexEdgesSetOriented([]graph.EdgeReindex{{OldTo: oldTo, Edge: &graph.Edge{From: survivor.ID, To: nodes[599].ID, Kind: graph.EdgeCalls, Line: 9999}}})
+				stats, err := s.reindexEdgesSetOriented([]graph.EdgeReindex{{OldTo: oldTo, Edge: &graph.Edge{From: survivor.ID, To: nodes[0].ID, Kind: graph.EdgeCalls, Line: 9999}}})
 				if err == nil && stats.updatedRows != 1 {
 					err = fmt.Errorf("not an in-place UPDATE: %+v", stats)
 				}
@@ -578,7 +590,7 @@ func TestShadowEndpointRevisionIgnoresPositiveWritesAndRollback(t *testing.T) {
 	secondSeed.Line = 2
 	checkout.AddEdge(&secondSeed)
 	secondBatch := []graph.EdgeReindex{{OldTo: old, Edge: &graph.Edge{From: seed.From, To: "other::SecondTarget", Kind: seed.Kind, FilePath: seed.FilePath, Line: 2}}}
-	_, err = s.writerDB.Exec(`CREATE TRIGGER reject_test_retarget BEFORE UPDATE OF to_id ON edges BEGIN SELECT RAISE(ABORT,'controlled rollback'); END`)
+	_, err = s.writerDB.Exec(`CREATE TRIGGER reject_test_retarget BEFORE UPDATE OF to_key ON edges BEGIN SELECT RAISE(ABORT,'controlled rollback'); END`)
 	require.NoError(t, err)
 	_, err = s.reindexEdgesSetOriented(batch)
 	require.Error(t, err)
@@ -654,4 +666,47 @@ func TestShadowEvictStepKeepsARealErrorWhenACancelRacesIt(t *testing.T) {
 	require.Zero(t, n)
 	require.ErrorIs(t, err, sentinel)
 	require.NotErrorIs(t, err, context.Canceled)
+}
+
+func TestShadowReplacementDoesNotReadUnrelatedEdges(t *testing.T) {
+	s, nodes := shadowEvictionFixture(t, 3)
+	s.AddEdge(&graph.Edge{From: "other::a", To: nodes[0].ID, Kind: graph.EdgeCalls, Line: 1})
+	// A text generation makes any page that reads this row fail to scan.
+	writeTextEdges(t, s.writerDB)
+	_, err := s.writerDB.Exec(`INSERT INTO edges_text(from_id,to_id,kind,view_gen) VALUES('other::a','other::b','calls','unread')`)
+	require.NoError(t, err)
+	n, e, err := s.EvictRepoForShadowReplacement(t.Context(), "shadow")
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
+	require.Equal(t, 1, e)
+}
+
+func TestShadowReplacementReceiptNamesBothEndpointsAfterCancel(t *testing.T) {
+	n0, n1 := "shadow::N00000", "shadow::N00001"
+	for name, edges := range map[string][]*graph.Edge{
+		"from": {{From: n0, To: n1, Kind: graph.EdgeCalls}, {From: n0, To: "other::x", Kind: graph.EdgeCalls}},
+		"to":   {{From: n1, To: n0, Kind: graph.EdgeCalls}, {From: "other::x", To: n0, Kind: graph.EdgeCalls}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer SetShadowEvictBatchRowsForTest(1)()
+			s, _ := shadowEvictionFixture(t, 2)
+			s.AddBatch(nil, edges)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			deletes := 0
+			shadowDeleteObserver.Store(&shadowDeleteProbe{fire: func(string) {
+				if deletes++; deletes == 2 {
+					cancel()
+				}
+			}})
+			shadowDeleteTrigger(t, s, "edges", "CAST(OLD.id AS TEXT)")
+			token := s.BeginMutationReceipt()
+			_, removed, err := s.EvictRepoForShadowReplacement(ctx, "shadow")
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, 1, removed)
+			receipt := s.EndMutationReceipt(token)
+			require.Contains(t, receipt.TargetIDs, n0)
+			require.Contains(t, receipt.TargetIDs, n1)
+		})
+	}
 }

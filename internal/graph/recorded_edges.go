@@ -122,3 +122,27 @@ func (p overlaidRecordedEdges) RecordedEdgesAt(paths []string) []*Edge {
 	}
 	return out
 }
+
+// EdgesRecordedAt reads the edges recorded in paths, and reports whether g can
+// serve them. The in-memory graph has no index by recording file and scans its
+// dataflow edges; it leaves the other kinds out.
+func EdgesRecordedAt(g Store, paths []string) ([]*Edge, bool) {
+	if reader, ok := RecordedEdgesOf(g); ok {
+		return reader.RecordedEdgesAt(paths), true
+	}
+	memory, ok := g.(*Graph)
+	if !ok {
+		return nil, false
+	}
+	wanted := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		wanted[path] = struct{}{}
+	}
+	var out []*Edge
+	for edge := range memory.EdgesByKinds([]EdgeKind{EdgeArgOf, EdgeValueFlow, EdgeReturnsTo}) {
+		if _, ok := wanted[edge.FilePath]; ok {
+			out = append(out, edge)
+		}
+	}
+	return out, true
+}

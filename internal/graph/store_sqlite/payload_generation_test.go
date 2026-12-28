@@ -192,7 +192,7 @@ func baseSnapshot(t *testing.T, store *Store) string {
 	var b strings.Builder
 	queries := []string{
 		`SELECT 'node', id, name, qual_name, file_path FROM nodes WHERE view_gen = 0 ORDER BY id`,
-		`SELECT 'edge', from_id, to_id, kind, file_path FROM edges WHERE view_gen = 0 ORDER BY from_id, to_id`,
+		`SELECT 'edge', from_id, to_id, kind, file_path FROM edges_text WHERE view_gen = 0 ORDER BY from_id, to_id`,
 		`SELECT 'file', repo_prefix, file_path, content_hash, size FROM files WHERE view_gen = 0 ORDER BY file_path`,
 		`SELECT 'fts', node_id, repo_prefix, fts_rowid, '' FROM symbol_fts_rowid WHERE view_gen = 0 ORDER BY node_id`,
 	}

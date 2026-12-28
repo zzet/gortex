@@ -256,7 +256,7 @@ func TestGrepText(t *testing.T) {
 	require.NoError(t, err)
 
 	// A literal present in main.go.
-	hits := idx.GrepText("func helper", 0)
+	hits := idx.GrepText(t.Context(), "func helper", 0)
 	require.NotEmpty(t, hits, "func helper should be found")
 	found := false
 	for _, h := range hits {
@@ -267,7 +267,7 @@ func TestGrepText(t *testing.T) {
 	assert.True(t, found, "func helper should be located in main.go")
 
 	// A literal present nowhere.
-	assert.Empty(t, idx.GrepText("nonexistent_zzz_literal", 0))
+	assert.Empty(t, idx.GrepText(t.Context(), "nonexistent_zzz_literal", 0))
 
 	// After an incremental reindex the warm cache is rebuilt, so a
 	// freshly added literal is visible.
@@ -275,7 +275,7 @@ func TestGrepText(t *testing.T) {
 		"package main\n\nfunc main() {}\n\nfunc BrandNew() {}\n")
 	_, err = idx.IncrementalReindexPaths(dir, nil)
 	require.NoError(t, err)
-	assert.NotEmpty(t, idx.GrepText("func BrandNew", 0),
+	assert.NotEmpty(t, idx.GrepText(t.Context(), "func BrandNew", 0),
 		"GrepText must reflect content added by an incremental reindex")
 }
 

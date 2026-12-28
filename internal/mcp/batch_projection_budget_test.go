@@ -80,7 +80,10 @@ func TestBatchProjectionPreparationOverlapsRealExtractions(t *testing.T) {
 		}
 	}()
 	result := make(chan map[string]*preparedFileProjection, 1)
-	go func() { result <- s.prepareBatchProjections(ctx, buffers, []string{a, b}) }()
+	go func() {
+		prepared, _ := s.prepareBatchProjections(ctx, buffers, []string{a, b}, false)
+		result <- prepared
+	}()
 	for range 2 {
 		select {
 		case <-extractor.entered:

@@ -5086,6 +5086,24 @@ func testMutationReceipts(t *testing.T, factory Factory) {
 		t.Fatalf("idempotent replay reported a delta: %+v", replay)
 	}
 
+	// Removing a dataflow edge leaves nothing to resolve; removing any other
+	// kind voids the receipt.
+	flow := &graph.Edge{From: caller.ID, To: callee.ID, Kind: graph.EdgeArgOf, FilePath: "src/c.go", Line: 9}
+	s.AddBatch(nil, []*graph.Edge{flow})
+	token = rs.BeginMutationReceipt()
+	if n := graph.RemoveEdgesExact(s, []*graph.Edge{flow}); n != 1 {
+		t.Fatalf("removed %d dataflow edges, want 1", n)
+	}
+	removal := rs.EndMutationReceipt(token)
+	if !removal.Complete || removal.ResolutionRelevant || !slices.Equal(removal.ChangedFiles, []string{"src/c.go"}) {
+		t.Fatalf("dataflow removal: want a complete receipt naming src/c.go only, got %+v", removal)
+	}
+	token = rs.BeginMutationReceipt()
+	graph.RemoveEdgesExact(s, []*graph.Edge{pending})
+	if removal = rs.EndMutationReceipt(token); removal.Complete {
+		t.Fatalf("removing a call edge reported a complete receipt: %+v", removal)
+	}
+
 	// A token that was never issued (or was already closed) must fail closed:
 	// an empty delta and "nothing happened" have to be distinguishable.
 	if stale := rs.EndMutationReceipt(token); stale.Complete {

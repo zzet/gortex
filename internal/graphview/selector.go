@@ -24,6 +24,14 @@ const (
 	SelectorCommit SelectorKind = "commit"
 )
 
+// selectorGitCommit is accepted as a spelling of SelectorCommit, because the
+// sibling kind is git_ref. A parsed Selector always carries SelectorCommit.
+const selectorGitCommit SelectorKind = "git_commit"
+
+// MinCommitAbbrev is the shortest commit id prefix a selector may name. It is
+// the shortest abbreviation git itself prints by default.
+const MinCommitAbbrev = 7
+
 // Selector is a validated request for a view. Exactly which fields carry
 // meaning depends on Kind; ParseSelector rejects any field the kind does not
 // use, so a Selector value never carries a field that will be silently ignored.
@@ -57,9 +65,11 @@ func ParseSelector(kind, graphID, checkoutID, value string) (Selector, error) {
 //     graphID is optional and names the graph whose corpus the ref composes
 //     over; omitting it leaves the choice to the server, which has to be able
 //     to make it unambiguously.
-//   - commit   — requires value: a full lowercase hex object id, 40 (SHA-1) or
-//     64 (SHA-256) characters. Abbreviated ids are ambiguous and rejected.
-//     graphID is optional, exactly as for git_ref.
+//   - commit   — requires value: a lowercase hex object id, either full, 40
+//     (SHA-1) or 64 (SHA-256) characters, or a prefix of at least
+//     MinCommitAbbrev. The server expands a prefix against the repository's
+//     objects and refuses one that several commits share. graphID is optional,
+//     exactly as for git_ref. git_commit is accepted as another spelling.
 //
 // A missing required field or a malformed value fails with
 // CodeInvalidViewSelector; a field the kind does not use fails with
@@ -70,6 +80,9 @@ func ParseSelectorWithPath(kind, graphID, checkoutID, value, path string) (Selec
 	k := SelectorKind(strings.TrimSpace(kind))
 	if k == "" {
 		k = SelectorAuto
+	}
+	if k == selectorGitCommit {
+		k = SelectorCommit
 	}
 	s := Selector{Kind: k, GraphID: graphID, CheckoutID: checkoutID, Path: path, Value: value}
 
@@ -113,7 +126,8 @@ func ParseSelectorWithPath(kind, graphID, checkoutID, value, path string) (Selec
 			return Selector{}, err
 		}
 	default:
-		return Selector{}, NewViewError(CodeInvalidViewSelector, fmt.Sprintf("unknown selector kind %q", string(k)))
+		return Selector{}, NewViewError(CodeInvalidViewSelector, fmt.Sprintf(
+			"unknown selector kind %q; use auto, base, worktree, git_ref, or commit", string(k)))
 	}
 	return s, nil
 }
@@ -231,15 +245,16 @@ func validateFullRefName(ref string) error {
 	return nil
 }
 
-// validateCommitOID accepts only a full lowercase hex object id: 40 hex digits
-// for SHA-1, 64 for SHA-256.
+// validateCommitOID accepts a lowercase hex object id, full or abbreviated to
+// at least MinCommitAbbrev digits. Whether a prefix names one commit is only
+// known to the repository, so that is checked where the selector is resolved.
 func validateCommitOID(oid string) error {
 	if oid == "" {
 		return NewViewError(CodeInvalidViewSelector, "commit selector requires an object id")
 	}
-	if len(oid) != 40 && len(oid) != 64 {
+	if len(oid) < MinCommitAbbrev || len(oid) > 64 {
 		return NewViewError(CodeInvalidViewSelector,
-			fmt.Sprintf("commit id %q must be a full 40- or 64-character hex object id", oid))
+			fmt.Sprintf("commit id %q must be a hex object id of %d to 64 characters", oid, MinCommitAbbrev))
 	}
 	for i := 0; i < len(oid); i++ {
 		b := oid[i]

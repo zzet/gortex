@@ -464,6 +464,10 @@ func (s *frameworkEdgeBatchStore) NodesByKinds(kinds []graph.NodeKind) []*graph.
 	})
 }
 
+func (s *frameworkEdgeBatchStore) NodesByKindsInLanguage(language string, kinds []graph.NodeKind) []*graph.Node {
+	return nodesByKindsInLanguage(s.Store, language, kinds...)
+}
+
 func (s *frameworkEdgeBatchStore) ScopeBindingNodesSeq(kinds ...graph.NodeKind) iter.Seq[graph.ScopeBindingNode] {
 	return graph.ScopeBindingNodesSeq(s.Store, kinds...)
 }

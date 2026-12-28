@@ -101,7 +101,7 @@ const gitBlobBatch = 32
 // ReadGitBlobs calls visit with the content of each blob, in order, and with
 // nil for one that is larger than maxBytes or that this repository does not
 // hold. Sizes are asked for first, so at most maxBytes of content is held at a
-// time. It never fetches.
+// time. An object ID may be abbreviated as in a diff header. It never fetches.
 func ReadGitBlobs(ctx context.Context, repoRoot string, oids []string, maxBytes int64, visit func(i int, content []byte)) error {
 	if len(oids) == 0 {
 		return nil
@@ -137,7 +137,7 @@ func ReadGitBlobs(ctx context.Context, repoRoot string, oids []string, maxBytes 
 			}
 			header, rest, ok := bytes.Cut(out, []byte("\n"))
 			size := int(sizes[i])
-			if !ok || string(header) != fmt.Sprintf("%s blob %d", oids[i], size) || len(rest) <= size {
+			if !ok || !bytes.HasPrefix(header, []byte(oids[i])) || !bytes.HasSuffix(header, fmt.Appendf(nil, " blob %d", size)) || len(rest) <= size {
 				return errors.New("unexpected git cat-file response")
 			}
 			visit(i, rest[:size:size])
@@ -249,18 +249,29 @@ const (
 
 // CompareSignature compares a proposal with the indexed declaration, using the
 // parameter rules of VerifyChanges. It reads no callers.
-func CompareSignature(node *graph.Node, proposed string) SignatureMatch {
+func CompareSignature(g graph.Reader, node *graph.Node, proposed string) SignatureMatch {
+	if HasRustTypeShape(node) {
+		return compareRustShape(node, proposed)
+	}
 	stored, _ := node.Meta["signature"].(string)
-	stored, proposed = strings.Join(strings.Fields(stored), " "), strings.Join(strings.Fields(proposed), " ")
+	// Rust line comments end at a newline. Collapsing whitespace before
+	// parsing can hide parameters, or equate two different literal values.
+	stored, proposed = strings.TrimSpace(stored), strings.TrimSpace(proposed)
 	if stored == "" || proposed == "" {
 		return SignatureUnknown
 	}
 	if stored == proposed {
 		return SignatureSame
 	}
+	if node.Language != "rust" || (!strings.ContainsAny(stored, `/"!`) && !strings.ContainsAny(proposed, `/"!`)) {
+		if strings.Join(strings.Fields(stored), " ") == strings.Join(strings.Fields(proposed), " ") {
+			return SignatureSame
+		}
+	}
 	var scratch VerifyResult
-	have, haveOK := scratch.contractSignature(node, stored, "indexed")
-	want, wantOK := scratch.contractSignature(node, proposed, "proposed")
+	imports := rustContractImports(g, node, rustImportCache{})
+	have, haveOK := scratch.contractSignature(node, stored, "indexed", imports)
+	want, wantOK := scratch.contractSignature(node, proposed, "proposed", imports)
 	if !haveOK || !wantOK {
 		return SignatureUnknown
 	}
@@ -273,15 +284,16 @@ func CompareSignature(node *graph.Node, proposed string) SignatureMatch {
 // SameParameters reports whether two indexed declarations take the same
 // parameters, whatever their receivers. It is false when either signature is
 // missing or cannot be parsed.
-func SameParameters(a, b *graph.Node) bool {
+func SameParameters(g graph.Reader, a, b *graph.Node) bool {
 	aText, _ := a.Meta["signature"].(string)
 	bText, _ := b.Meta["signature"].(string)
 	if strings.TrimSpace(aText) == "" || strings.TrimSpace(bText) == "" {
 		return false
 	}
 	var scratch VerifyResult
-	aSig, aOK := scratch.contractSignature(a, aText, "indexed")
-	bSig, bOK := scratch.contractSignature(b, bText, "indexed")
+	cache := rustImportCache{}
+	aSig, aOK := scratch.contractSignature(a, aText, "indexed", rustContractImports(g, a, cache))
+	bSig, bOK := scratch.contractSignature(b, bText, "indexed", rustContractImports(g, b, cache))
 	return aOK && bOK && aSig.sameParams(&bSig)
 }
 

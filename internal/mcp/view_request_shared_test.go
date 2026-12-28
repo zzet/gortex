@@ -130,6 +130,40 @@ func newViewStackWithNestedWorktree(t *testing.T) *viewStack {
 	return buildViewStack(t, true, false, true)
 }
 
+// linkViewWorktree writes the files that make root the linked worktree of
+// adminDir: the .git file of the folder, and the commondir of the entry. They
+// also tell a folder inside another repository apart from that repository.
+func linkViewWorktree(t *testing.T, root, adminDir string) {
+	t.Helper()
+	if err := os.MkdirAll(adminDir, 0o755); err != nil {
+		t.Fatalf("mkdir worktree entry: %v", err)
+	}
+	for path, content := range map[string]string{
+		filepath.Join(root, ".git"):          "gitdir: " + adminDir + "\n",
+		filepath.Join(adminDir, "commondir"): "../..\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+}
+
+// initWorktreeGit turns the fixture's worktree into one Git itself can use, on
+// the branch wt without a commit.
+func (v *viewStack) initWorktreeGit(t *testing.T) {
+	t.Helper()
+	checkoutMutationGit(t, v.repoRoot, "init", "--initial-branch=main")
+	admin := filepath.Join(v.repoRoot, ".git", "worktrees", "wt")
+	for name, content := range map[string]string{
+		"HEAD":   "ref: refs/heads/wt\n",
+		"gitdir": filepath.ToSlash(filepath.Join(v.worktreeRoot, ".git")) + "\n",
+	} {
+		if err := os.WriteFile(filepath.Join(admin, name), []byte(content), 0o644); err != nil {
+			t.Fatalf("write worktree entry: %v", err)
+		}
+	}
+}
+
 func buildViewStack(t *testing.T, includeOther, includeSibling, nestInOther bool) *viewStack {
 	t.Helper()
 	base := t.TempDir()
@@ -158,14 +192,6 @@ func buildViewStack(t *testing.T, includeOther, includeSibling, nestInOther bool
 	}
 	if err := os.MkdirAll(worktreeRoot, 0o755); err != nil {
 		t.Fatalf("mkdir worktree: %v", err)
-	}
-	if nestInOther {
-		// A linked worktree carries a .git file, which is what tells a folder
-		// inside the enclosing repository apart from that repository's own files.
-		gitFile := "gitdir: " + filepath.Join(repoRoot, ".git", "worktrees", "wt") + "\n"
-		if err := os.WriteFile(filepath.Join(worktreeRoot, ".git"), []byte(gitFile), 0o644); err != nil {
-			t.Fatalf("write worktree .git file: %v", err)
-		}
 	}
 
 	dbPath := filepath.Join(base, "store.sqlite")
@@ -215,6 +241,9 @@ func buildViewStack(t *testing.T, includeOther, includeSibling, nestInOther bool
 		ConfigManager: cm,
 	})
 	srv.SetMaterializer(&graphview.Materializer{Store: store, Catalog: store.Catalog(), Leases: stack.leases})
+	// The routed worktree here is a plain directory no coordinator can sample,
+	// so a text search must not start one and wait out the bound for it.
+	srv.lifecycle.SetSearchActivationWait(-1)
 	stack.srv = srv
 	// Cancel MCP workers and checkout observers before joining either group.
 	// LIFO cleanup joins both before closing SQLite and removing the temp tree.
@@ -303,6 +332,7 @@ func writeViewDirtyGeneration(t *testing.T, store *store_sqlite.Store, graphID s
 
 func seedViewCatalog(t *testing.T, store *store_sqlite.Store, graphID, repoRoot, worktreeRoot string) {
 	t.Helper()
+	linkViewWorktree(t, worktreeRoot, filepath.Join(repoRoot, ".git", "worktrees", "wt"))
 	ctx := context.Background()
 	catalog := store.Catalog()
 	if err := catalog.UpsertRepositoryFamily(ctx, store_sqlite.RepositoryFamily{

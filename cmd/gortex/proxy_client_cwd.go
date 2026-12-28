@@ -22,6 +22,25 @@ import (
 // it cannot be determined.
 type clientCWDProbe func() string
 
+// followHostCWD narrows probe for a session that was started in launch. A host
+// can start its MCP server in another project than its own directory: an editor
+// that serves several windows from one process, or an agent that was given a
+// directory. The session belongs to that project until the host itself moves.
+// A launch directory outside every Git repository names no project; there the
+// host's directory counts from the start.
+func followHostCWD(launch string, probe clientCWDProbe) clientCWDProbe {
+	start := probe()
+	if start == "" || sameConfiguredDirectory(launch, start) || isAmbiguousLaunchCWD(launch) || gitToplevel(launch) == "" {
+		return probe
+	}
+	return func() string {
+		if cwd := probe(); cwd != start {
+			return cwd
+		}
+		return launch
+	}
+}
+
 // liveClientCWD runs probe and keeps only an absolute, informative directory —
 // the same filter resolveLaunchCWD applies to the launch directory, so a host
 // sitting in `/` or $HOME never displaces the handshake CWD.

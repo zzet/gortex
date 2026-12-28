@@ -26,6 +26,7 @@ func TestNameCandidateIndexMigrationAndBulkLifecycle(t *testing.T) {
 	if _, err := s.writerDB.Exec(`DROP INDEX nodes_name_candidates`); err != nil {
 		t.Fatal(err)
 	}
+	useTextEdges(t, s.writerDB)
 	if _, err := s.writerDB.Exec(`PRAGMA user_version = 29`); err != nil {
 		t.Fatal(err)
 	}
@@ -385,6 +386,7 @@ func TestNameCandidateLengthMigrationRebuildsTheLegacyKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	useTextEdges(t, db)
 	for _, q := range []string{
 		`DROP INDEX nodes_name_candidates`,
 		`CREATE INDEX nodes_name_candidates ON nodes(view_gen, repo_prefix, id, name, kind, file_path, workspace_id, project_id) WHERE name <> ''`,

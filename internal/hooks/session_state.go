@@ -20,6 +20,13 @@ import (
 // Every field must be safe to read as its zero value — a missing or
 // corrupt state file degrades to "fresh session", never an error.
 type sessionState struct {
+	// Sanitization can map two host IDs to one filename. Never use another
+	// session's write history (or outstanding Codex calls) in that case.
+	SessionID string `json:"session_id,omitempty"`
+	// Batch writes are credited only after checking both disk digests. The
+	// hook keeps byte ranges and call fingerprints, never fragments or masks.
+	VerifiedEdits []verifiedBatchFile `json:"verified_edits,omitempty"`
+	CodexBatches  []string            `json:"codex_batches,omitempty"`
 	// GraphConsulted records that the agent has invoked at least one
 	// Gortex MCP tool this session. ModeConsultUnlock keys the
 	// deny→additionalContext downgrade on it.
@@ -45,7 +52,8 @@ type sessionState struct {
 	// about to rewrite. It is what lets a Stop-hook briefing tell this
 	// session's edits apart from a sibling session's on a shared checkout.
 	//
-	// Recorded at PreToolUse, i.e. before the write executes, so a denied
+	// Verified batch edits are recorded at PostToolUse. Other targets are
+	// recorded at PreToolUse, i.e. before the write executes, so a denied
 	// or failed write leaves an entry here that never happened. That is
 	// safe: ownership is only ever tested against files already dirty in
 	// git, and a write that never landed leaves its file clean, so the
@@ -183,7 +191,7 @@ func loadSessionState(sessionID string) sessionState {
 		return sessionState{}
 	}
 	var st sessionState
-	if err := json.Unmarshal(data, &st); err != nil {
+	if err := json.Unmarshal(data, &st); err != nil || (st.SessionID != "" && st.SessionID != sessionID) {
 		return sessionState{}
 	}
 	return st
@@ -220,6 +228,7 @@ func saveSessionState(sessionID string, st sessionState) {
 	if path == "" {
 		return
 	}
+	st.SessionID = sessionID
 	st.UpdatedUnixNano = time.Now().UnixNano()
 	data, err := json.Marshal(st)
 	if err != nil {

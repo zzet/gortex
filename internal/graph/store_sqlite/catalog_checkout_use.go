@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 )
@@ -83,6 +84,28 @@ SELECT u.checkout_id, u.incarnation, u.last_used_at, u.last_dirty_seen_at, u.dir
 // left by an earlier incarnation is replaced. A checkout that is no longer
 // registered is skipped. It returns how many rows it wrote.
 func (c *Catalog) RecordCheckoutUse(ctx context.Context, uses map[string]int64) (int, error) {
+	return c.recordCheckoutUse(ctx, uses, c.withTx)
+}
+
+// ErrWriterBusy reports a write that was not made because another write holds
+// the store.
+var ErrWriterBusy = errors.New("store_sqlite: another write holds the store")
+
+// RecordCheckoutUseUnlessBusy is RecordCheckoutUse for a record that can wait:
+// while another write holds the store it returns ErrWriterBusy at once. Queuing
+// for its turn would make the copy of a committed base start over
+// (withInitialCopyTx).
+func (c *Catalog) RecordCheckoutUseUnlessBusy(ctx context.Context, uses map[string]int64) (int, error) {
+	return c.recordCheckoutUse(ctx, uses, func(ctx context.Context, fn func(tx *sql.Tx) error) error {
+		if !c.store.writeMu.TryLock() {
+			return ErrWriterBusy
+		}
+		defer c.store.writeMu.Unlock()
+		return c.txLocked(ctx, fn)
+	})
+}
+
+func (c *Catalog) recordCheckoutUse(ctx context.Context, uses map[string]int64, withTx func(context.Context, func(tx *sql.Tx) error) error) (int, error) {
 	if len(uses) == 0 {
 		return 0, nil
 	}
@@ -95,7 +118,7 @@ func (c *Catalog) RecordCheckoutUse(ctx context.Context, uses map[string]int64) 
 	}
 	sort.Strings(ids)
 	written := 0
-	err := c.withTx(ctx, func(tx *sql.Tx) error {
+	err := withTx(ctx, func(tx *sql.Tx) error {
 		written = 0
 		for _, id := range ids {
 			result, err := tx.ExecContext(ctx, `

@@ -102,10 +102,9 @@ func TestContractDependencyBaselineSchedulesTheMissingPhysicalNamespace(t *testi
 			t.Fatal("missing physical namespaces had no baseline producer", ctx.Err())
 		}
 	}
-	// Both baseline slots are occupied by witnessed producers; the third
-	// missing namespace could not start. Their completion announces itself,
-	// the actor captures its inputs again, and the namespace still pending
-	// gets its producer once capacity is available.
+	// Both baseline slots are occupied by witnessed producers; the producer
+	// of the third missing namespace waits for one. Each announces itself when
+	// it ends, and the actor captures its inputs again.
 	resumeOnce.Do(func() { close(resume) })
 	complete := scheduleUntilAttached(t, ctx, coordinator, materializer, repos, "a-certified")
 	require.True(t, complete.State.Accepted)

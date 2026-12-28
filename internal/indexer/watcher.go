@@ -217,6 +217,8 @@ type Watcher struct {
 	excludePolicyMu            sync.Mutex
 	excludePolicyPatterns      []string
 	excludePolicyMatcher       *excludes.Matcher
+	excludePolicyReused        bool        // the backend filter reuses the matcher; a check is scheduled
+	excludePolicyCheck         *time.Timer // that check; guarded by mu, holds one asyncWork token
 	events                     chan GraphChangeEvent
 	history                    []GraphChangeEvent
 	historyMu                  sync.Mutex
@@ -239,6 +241,9 @@ type Watcher struct {
 	mu                     sync.Mutex
 	stopping               bool
 	asyncWork              sync.WaitGroup
+	stopCtx                context.Context
+	cancelStop             context.CancelFunc
+	treeReindex            func(context.Context) (*IndexResult, error)
 	readAhead              pointReadAhead
 	catchupDrain           // finishes parked catch-ups (watcher_catchup.go)
 	// patchMu serialises per-path patchGraph invocations so the
@@ -720,7 +725,10 @@ func NewWatcher(idx *Indexer, cfg config.WatchConfig, logger *zap.Logger) (*Watc
 		patterns = excludes.Builtin
 	}
 
+	stopCtx, cancelStop := context.WithCancel(context.Background())
 	return &Watcher{
+		stopCtx:           stopCtx,
+		cancelStop:        cancelStop,
 		indexer:           idx,
 		config:            cfg,
 		excludes:          excludes.NewWithIncludes(patterns, cfg.Include),
@@ -1109,7 +1117,13 @@ func (w *Watcher) startNativeAttempt(
 func (w *Watcher) Start(paths []string) (retErr error) {
 	loopLaunched := false
 	defer func() {
-		if retErr == nil || loopLaunched {
+		if retErr == nil {
+			if idx := w.currentMutationIndexer(); idx != nil && idx.unreadAfterStop.Load() {
+				w.triggerFullTreeReconcile("unread-after-stop", true)
+			}
+			return
+		}
+		if loopLaunched {
 			return
 		}
 		if w.startFailureBeforeSignal != nil {
@@ -2000,7 +2014,7 @@ func (w *Watcher) reconcileInitialReplayEvents(events map[string]fswatcher.Watch
 				continue
 			}
 		}
-		if _, ok := w.indexer.effectiveLanguage(path, nil); !ok && kind != ChangeDeleted && kind != ChangeRenamed {
+		if kind != ChangeDeleted && kind != ChangeRenamed && !w.supportsFile(path) {
 			continue
 		}
 		if _, replay := unchanged[path]; replay {
@@ -2057,7 +2071,7 @@ func (w *Watcher) matchingInitialReplayReceipts(
 		if err != nil || before.IsDir() {
 			continue
 		}
-		if _, supported := w.indexer.effectiveLanguage(path, nil); !supported {
+		if !w.supportsFile(path) {
 			continue
 		}
 		relPath := w.indexer.relKey(path)
@@ -2123,16 +2137,20 @@ func (w *Watcher) matchingInitialReplayReceipts(
 
 // Stop halts the watcher and cleans up resources.
 func (w *Watcher) Stop() error {
-	// Close global admission first. Every point timer and auxiliary reconcile
-	// drainer takes an asyncWork token while holding this same gate, so no Add
-	// can race the Wait below. A timer whose Stop succeeds hands its token back
-	// here; a callback that is already runnable retains ownership until return.
+	// Close global admission first. Every point timer, exclude-policy check
+	// and auxiliary reconcile drainer takes an asyncWork token while holding
+	// this same gate, so no Add can race the Wait below. A timer whose Stop
+	// succeeds hands its token back here; a callback that is already runnable
+	// retains ownership until return.
 	w.mu.Lock()
 	w.stopping = true
 	for _, timer := range w.pending {
 		if timer.Stop() {
 			w.asyncWork.Done()
 		}
+	}
+	if w.excludePolicyCheck != nil && w.excludePolicyCheck.Stop() {
+		w.asyncWork.Done()
 	}
 	w.pending = make(map[string]*time.Timer)
 	w.pendingGeneration = make(map[string]uint64)
@@ -2156,6 +2174,9 @@ func (w *Watcher) Stop() error {
 	w.eventTimes = nil
 	w.stormMu.Unlock()
 
+	if w.cancelStop != nil {
+		w.cancelStop()
+	}
 	close(w.done)
 
 	// Wait for any background live-watcher promotion goroutine to exit before
@@ -2595,7 +2616,7 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 
 	if w.logger != nil {
 		if expected {
-			w.logger.Info("watcher: live watcher promoted — scheduling catch-up reconcile",
+			w.logger.Info("watcher: scheduling catch-up reconcile",
 				zap.String("reason", reason),
 				zap.String("root", w.indexer.rootPath))
 		} else {
@@ -2625,12 +2646,18 @@ func (w *Watcher) triggerFullTreeReconcile(reason string, expected bool) {
 			w.reconcileMu.Unlock()
 
 			var err error
-			if fn != nil {
+			switch {
+			case fn != nil:
 				fn()
-			} else if w.batchReindex != nil {
+			case w.treeReindex != nil:
+				_, err = w.treeReindex(w.stopCtx)
+			case w.batchReindex != nil:
 				_, err = w.batchReindex(nil)
-			} else {
-				_, err = w.indexer.IncrementalReindexPaths(w.indexer.rootPath, nil)
+			default:
+				_, err = w.indexer.reconcileTreeUntil(w.stopCtx)
+			}
+			if errors.Is(err, errReindexStopped) {
+				return
 			}
 			if err != nil && w.logger != nil {
 				w.logger.Warn("watcher: overflow reconcile failed",
@@ -2874,17 +2901,19 @@ func (w *Watcher) handleEvent(event fswatcher.WatchEvent) {
 		}
 	}
 
-	// Only process files with a detectable language — an extension
-	// the registry knows, or an unknown-extension script the shebang
-	// fallback can place.
-	if _, ok := w.indexer.effectiveLanguage(path, nil); !ok {
-		// Still handle remove for previously indexed files.
-		if kind != ChangeDeleted && kind != ChangeRenamed {
-			return
-		}
+	// Removals must still evict previously indexed files.
+	if kind != ChangeDeleted && kind != ChangeRenamed && !w.supportsFile(path) {
+		return
 	}
 
 	w.scheduleNativeEvent(path, kind)
+}
+
+// supportsFile matches the scoped walk after exclusion and confinement checks.
+// Root go.mod and go.work affect the graph even without a language extractor.
+func (w *Watcher) supportsFile(path string) bool {
+	adm := w.indexer.admitUnexcludedWalkFile(path, -1)
+	return adm.admit || adm.manifest
 }
 
 // scheduleNativeEvent holds echoes before storm accounting and rechecks tool
@@ -2947,7 +2976,7 @@ func (w *Watcher) mutationAdmissionPath(ctx context.Context, filePath string) (s
 	if w.isExcluded(absPath) {
 		return "", nil
 	}
-	if _, ok := w.indexer.effectiveLanguage(absPath, nil); !ok {
+	if !w.supportsFile(absPath) {
 		return "", nil
 	}
 	select {
@@ -4536,8 +4565,11 @@ func (w *Watcher) patchGraphWithReceiptStateRawSource(
 	// A startup replay that already checked a receipt still forces its original
 	// exact path, and a watcher retry re-runs a failed attempt in full.
 	// Otherwise the persisted hash/size/version gate identifies a duplicate;
-	// only its checked source proof may restore the prior witness.
-	if kind == ChangeModified && !receiptChecked && !preparation.isRetry() && !idx.hasPendingResolutionRetry() {
+	// only its checked source proof may restore the prior witness. A created
+	// event qualifies too: a folder copied or checked out just before the index
+	// read it still delivers one per file. A file that is new, or was deleted
+	// since, has no receipt and is indexed below.
+	if (kind == ChangeModified || kind == ChangeCreated) && !receiptChecked && !preparation.isRetry() && !idx.hasPendingResolutionRetry() {
 		duplicate, content := idx.pointDuplicateSourceContent(ctx, path)
 		if duplicate {
 			if observe != nil && content != nil {
@@ -5188,6 +5220,58 @@ func (w *Watcher) perFolderIgnores() *excludes.Hierarchical {
 		root = w.indexer.rootPath
 	}
 	return idx.perFolderIgnores(root)
+}
+
+// excludePolicyReuse is how long the backend filter reuses one check of the
+// exclude policy. A check stats every ignore file of the chain, which costs
+// more than matching the path.
+const excludePolicyReuse = 50 * time.Millisecond
+
+// recentExcludeMatcher is currentExcludeMatcher for the backend filter, which
+// runs on every raw event, those below ignored trees too. The first event
+// checks the policy, and the events of the next excludePolicyReuse reuse the
+// result.
+//
+// A policy change in that window cannot hide a file for good: every reuse is
+// followed by the scheduled check, without waiting for another event. It
+// finds the change and starts the full reconcile, which reads the tree after
+// the change.
+func (w *Watcher) recentExcludeMatcher() *excludes.Matcher {
+	if w.currentExcludePatterns == nil {
+		return w.excludes
+	}
+	w.excludePolicyMu.Lock()
+	if w.excludePolicyReused {
+		m := w.excludePolicyMatcher
+		w.excludePolicyMu.Unlock()
+		return m
+	}
+	w.excludePolicyMu.Unlock()
+
+	m := w.currentExcludeMatcher()
+	w.excludePolicyMu.Lock()
+	schedule := !w.excludePolicyReused
+	w.excludePolicyReused = true
+	w.excludePolicyMu.Unlock()
+	if schedule {
+		w.mu.Lock()
+		if !w.stopping {
+			w.asyncWork.Add(1)
+			w.excludePolicyCheck = time.AfterFunc(excludePolicyReuse, w.recheckExcludePolicy)
+		}
+		w.mu.Unlock()
+	}
+	return m
+}
+
+// recheckExcludePolicy ends a reuse window. It ends the window before the
+// check, so an event that reused the old result is always checked after.
+func (w *Watcher) recheckExcludePolicy() {
+	defer w.asyncWork.Done()
+	w.excludePolicyMu.Lock()
+	w.excludePolicyReused = false
+	w.excludePolicyMu.Unlock()
+	w.currentExcludeMatcher()
 }
 
 // currentExcludeMatcher refreshes only when ConfigManager's immutable merged

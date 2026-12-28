@@ -119,7 +119,20 @@ func TestDiffResultNarrow(t *testing.T) {
 	require.Empty(t, full.Narrow(map[string]bool{}, nil).ChangedFiles)
 }
 
+func TestCompareSignatureRustMultiline(t *testing.T) {
+	g, id := indexedRustCallee(t, "fn map<T: Clone>(input: Vec<T>) {}", "map")
+	n := g.GetNode(id)
+	const proposed = `fn map<T: // bound
+    Clone>(input: Vec<T>, // first
+    fallback: T)`
+	require.Equal(t, SignatureDifferent, CompareSignature(g, n, proposed))
+	require.Equal(t, SignatureParameters, CompareSignature(g, n, "fn map<T: Clone>(// first\n    input: Vec<T>)"))
+	n.Meta["signature"] = `fn map(input: Tag<{"a  b"}>)`
+	require.Equal(t, SignatureDifferent, CompareSignature(g, n, `fn map(input: Tag<{"a b"}>)`))
+}
+
 func TestCompareSignature(t *testing.T) {
+	g := graph.New()
 	node := func(signature string) *graph.Node {
 		return &graph.Node{ID: "a.go::F", Name: "F", Kind: graph.KindFunction, FilePath: "a.go", Language: "go",
 			Meta: map[string]any{"signature": signature}}
@@ -133,9 +146,9 @@ func TestCompareSignature(t *testing.T) {
 		{"func F(a int) error", "func F(a int, b string) error", SignatureDifferent},
 		{"", "func F()", SignatureUnknown},
 	} {
-		require.Equal(t, tc.want, CompareSignature(node(tc.indexed), tc.proposed), "%s against %s", tc.proposed, tc.indexed)
+		require.Equal(t, tc.want, CompareSignature(g, node(tc.indexed), tc.proposed), "%s against %s", tc.proposed, tc.indexed)
 	}
-	require.True(t, SameParameters(node("func (a *A) F(x int)"), node("func (b B) F(y int) error")), "receivers may differ")
-	require.False(t, SameParameters(node("func F(a int)"), node("func F(a string)")))
-	require.False(t, SameParameters(node(""), node("func F()")), "a missing signature is not an empty one")
+	require.True(t, SameParameters(g, node("func (a *A) F(x int)"), node("func (b B) F(y int) error")), "receivers may differ")
+	require.False(t, SameParameters(g, node("func F(a int)"), node("func F(a string)")))
+	require.False(t, SameParameters(g, node(""), node("func F()")), "a missing signature is not an empty one")
 }

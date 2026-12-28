@@ -13,15 +13,18 @@ import (
 // `fun` (possibly with `get` / receiver prefixes), `receive(...)`,
 // and `init(...)` are methods / functions. `import "file";`
 // declares dependencies.
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
-	tactContractRe = regexp.MustCompile(`(?m)^\s*contract\s+([A-Za-z_]\w*)`)
-	tactTraitRe    = regexp.MustCompile(`(?m)^\s*trait\s+([A-Za-z_]\w*)`)
-	tactMessageRe  = regexp.MustCompile(`(?m)^\s*message(?:\s*\([^)]*\))?\s+([A-Za-z_]\w*)`)
-	tactStructRe   = regexp.MustCompile(`(?m)^\s*struct\s+([A-Za-z_]\w*)`)
-	tactFunRe      = regexp.MustCompile(`(?m)^\s*(?:get\s+|extends\s+|virtual\s+|override\s+|abstract\s+)*fun\s+([A-Za-z_]\w*)`)
-	tactReceiveRe  = regexp.MustCompile(`(?m)^(\s*)receive\s*\(`)
-	tactInitRe     = regexp.MustCompile(`(?m)^(\s*)init\s*\(`)
-	tactImportRe   = regexp.MustCompile(`(?m)^\s*import\s+"([^"]+)"`)
+	tactContractRe = regexp.MustCompile(`(?m)^[ \t]*contract\s+([A-Za-z_]\w*)`)
+	tactTraitRe    = regexp.MustCompile(`(?m)^[ \t]*trait\s+([A-Za-z_]\w*)`)
+	tactMessageRe  = regexp.MustCompile(`(?m)^[ \t]*message(?:\s*\([^)]*\))?\s+([A-Za-z_]\w*)`)
+	tactStructRe   = regexp.MustCompile(`(?m)^[ \t]*struct\s+([A-Za-z_]\w*)`)
+	tactFunRe      = regexp.MustCompile(`(?m)^[ \t]*(?:get\s+|extends\s+|virtual\s+|override\s+|abstract\s+)*fun\s+([A-Za-z_]\w*)`)
+	tactReceiveRe  = regexp.MustCompile(`(?m)^([ \t]*)receive\s*\(`)
+	tactInitRe     = regexp.MustCompile(`(?m)^([ \t]*)init\s*\(`)
+	tactImportRe   = regexp.MustCompile(`(?m)^[ \t]*import\s+"([^"]+)"`)
 )
 
 // TactExtractor extracts TON Tact source using regex.

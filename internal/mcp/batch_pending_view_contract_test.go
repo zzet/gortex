@@ -14,6 +14,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/platform"
 )
 
 // Exercise the durable writer boundary rather than manually constructing a
@@ -106,7 +107,7 @@ func TestBatchPendingViewsRequireCompleteDurableFrontier(t *testing.T) {
 				require.NotEmpty(t, view.ContentSHA256)
 				require.Equal(t, "file current; recorded graph status: pending", view.GraphStatusHint)
 			}
-			journal, err := os.ReadFile(batchManifestPath(receipt.TransactionID))
+			journal, err := platform.ReadFile(batchManifestPath(receipt.TransactionID))
 			require.NoError(t, err)
 			require.NotContains(t, string(journal), "commit_seq", "process-local projection origin is never journal authority")
 			status := callBatchEdit(t, s, map[string]any{"transaction_id": receipt.TransactionID, "status_only": true})

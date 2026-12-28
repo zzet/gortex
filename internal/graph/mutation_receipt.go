@@ -630,6 +630,21 @@ func (g *Graph) markMutationReceiptsIncomplete() {
 	}
 }
 
+// recordChangedFilesForReceipts names files whose change is exactly known and
+// leaves nothing to resolve.
+func (g *Graph) recordChangedFilesForReceipts(files []string) {
+	if g.mutationReceipts.activeCount.Load() == 0 {
+		return
+	}
+	g.mutationReceipts.mu.Lock()
+	defer g.mutationReceipts.mu.Unlock()
+	for _, acc := range g.mutationReceipts.active {
+		for _, file := range files {
+			acc.changedFiles[file] = struct{}{}
+		}
+	}
+}
+
 var (
 	_ MutationReceiptStore   = (*Graph)(nil)
 	_ MutationFanoutRecorder = (*Graph)(nil)

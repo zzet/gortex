@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"context"
 	"fmt"
 	"iter"
 	"path/filepath"
@@ -204,6 +205,14 @@ type FrameworkSynthesizerSelection struct {
 	// the chains that failed before a declaration-preserving save
 	// (WithFactoryChainPrior).
 	factoryChainPrior *FactoryChainPrior
+	sqlPriorNames     []string
+}
+
+// WithSQLCallsitePrior retains the names of SQL declarations that may have
+// disappeared. Removing an overload can make a parked call unambiguous.
+func (s FrameworkSynthesizerSelection) WithSQLCallsitePrior(names []string) FrameworkSynthesizerSelection {
+	s.sqlPriorNames = names
+	return s
 }
 
 // WithFactoryChainPrior returns the selection with the changed files'
@@ -843,7 +852,7 @@ var frameworkSynthFamilyConjunctions = map[string][][]string{
 	SynthExpoModules:     {{"web"}, {"apple", "jvm"}},
 	SynthFabric:          {{"web"}, {"apple", "jvm"}},
 	SynthReactNativePair: {{"apple"}, {"jvm"}},
-	SynthSQLCallsite:     {{"sql"}, {"web", "python"}},
+	SynthSQLCallsite:     {{"sql"}, {"web", "python", "rust"}},
 }
 
 // frameworkSynthEdgePreflights names passes whose necessary edge evidence is
@@ -860,6 +869,7 @@ var frameworkSynthFamilyConjunctions = map[string][][]string{
 // hooks and the hook-name branch is inert too. Pinned by
 // TestRTKQueryExtractorMintsHookWithViaPlaceholder.
 var frameworkSynthEdgePreflights = map[string]func(frameworkEdgeCensus) bool{
+	SynthSQLCallsite:     func(c frameworkEdgeCensus) bool { return c.via[sqlCallsiteVia] },
 	SynthObjectRegistry:  func(c frameworkEdgeCensus) bool { return c.objectRegistryValue },
 	SynthNgRxEffect:      func(c frameworkEdgeCensus) bool { return c.via[ngrxEffectVia] },
 	SynthExpressResolve:  func(c frameworkEdgeCensus) bool { return c.expressHandlerRef },
@@ -891,6 +901,10 @@ func recordFrameworkNodeCandidates(markers map[string]int, n *graph.Node, family
 		markers[frameworkMarkerStrictFamilyPrefix+strict]++
 	}
 	switch language {
+	case "sql":
+		if n.Kind == graph.KindFunction && n.Name != "" {
+			markers[SynthSQLCallsite]++
+		}
 	case "swift":
 		markers[frameworkMarkerSwift]++
 	case "objc", "objective-c", "objectivec":
@@ -1039,6 +1053,11 @@ func shouldRunFrameworkSynthesizer(s FrameworkSynthesizer, scope map[string]bool
 	if frameworkSynthUsesScopedCandidates(s, scope) {
 		present = summary.scoped
 		markers = summary.scopedMarkers
+		// Either a changed declaration or a caller selected by the shared
+		// file-edge gate suffices. The other side is looked up by key.
+		if s.Name() == SynthSQLCallsite {
+			return markers[SynthSQLCallsite] > 0
+		}
 	}
 	if !frameworkSynthNodeGatesPass(s.Name(), present, markers) {
 		return false
@@ -1348,7 +1367,17 @@ func RunFrameworkSynthesizersWithSelection(
 	g graph.Store,
 	selection FrameworkSynthesizerSelection,
 ) FrameworkSynthReport {
-	return runFrameworkSynthesizersScoped(g, nil, nil, false, true, selection)
+	rep, _ := RunFrameworkSynthesizersWithSelectionContext(context.Background(), g, selection)
+	return rep
+}
+
+// RunFrameworkSynthesizersWithSelectionContext is RunFrameworkSynthesizersWithSelection that stops between passes when ctx is cancelled.
+func RunFrameworkSynthesizersWithSelectionContext(
+	ctx context.Context,
+	g graph.Store,
+	selection FrameworkSynthesizerSelection,
+) (FrameworkSynthReport, error) {
+	return runFrameworkSynthesizersScoped(ctx, g, nil, nil, false, true, selection)
 }
 
 // RunFrameworkSynthesizersScoped is RunFrameworkSynthesizers with an armed
@@ -1360,9 +1389,10 @@ func RunFrameworkSynthesizersWithSelection(
 // passes use the changed repositories plus their exact reverse dependency
 // frontier; nil scope retains full/cold whole-graph reconciliation.
 func RunFrameworkSynthesizersScoped(g graph.Store, scope map[string]bool) FrameworkSynthReport {
-	return runFrameworkSynthesizersScoped(
-		g, scope, nil, false, true, AllFrameworkSynthesizers(),
+	rep, _ := runFrameworkSynthesizersScoped(
+		context.Background(), g, scope, nil, false, true, AllFrameworkSynthesizers(),
 	)
+	return rep
 }
 
 // RunFrameworkSynthesizersScopedWithCensus is the full-coverage batch form:
@@ -1376,9 +1406,10 @@ func RunFrameworkSynthesizersScopedWithCensus(
 	scope map[string]bool,
 	censusEligible bool,
 ) FrameworkSynthReport {
-	return runFrameworkSynthesizersScoped(
-		g, scope, nil, censusEligible, true, AllFrameworkSynthesizers(),
+	rep, _ := runFrameworkSynthesizersScoped(
+		context.Background(), g, scope, nil, censusEligible, true, AllFrameworkSynthesizers(),
 	)
+	return rep
 }
 
 // RunFrameworkSynthesizersScopedWithCensusAndSelection is the configurable
@@ -1389,9 +1420,10 @@ func RunFrameworkSynthesizersScopedWithCensusAndSelection(
 	censusEligible bool,
 	selection FrameworkSynthesizerSelection,
 ) FrameworkSynthReport {
-	return runFrameworkSynthesizersScoped(
-		g, scope, nil, censusEligible, true, selection,
+	rep, _ := runFrameworkSynthesizersScoped(
+		context.Background(), g, scope, nil, censusEligible, true, selection,
 	)
+	return rep
 }
 
 // RunFrameworkSynthesizersScopedForFiles is the exact incremental form. The
@@ -1404,9 +1436,10 @@ func RunFrameworkSynthesizersScopedForFiles(
 	filePaths []string,
 	csharpHierarchyChanged bool,
 ) FrameworkSynthReport {
-	return runFrameworkSynthesizersScoped(
-		g, scope, filePaths, false, csharpHierarchyChanged, AllFrameworkSynthesizers(),
+	rep, _ := runFrameworkSynthesizersScoped(
+		context.Background(), g, scope, filePaths, false, csharpHierarchyChanged, AllFrameworkSynthesizers(),
 	)
+	return rep
 }
 
 // RunFrameworkSynthesizersScopedForFilesWithSelection is the configurable
@@ -1418,9 +1451,10 @@ func RunFrameworkSynthesizersScopedForFilesWithSelection(
 	csharpHierarchyChanged bool,
 	selection FrameworkSynthesizerSelection,
 ) FrameworkSynthReport {
-	return runFrameworkSynthesizersScoped(
-		g, scope, filePaths, false, csharpHierarchyChanged, selection,
+	rep, _ := runFrameworkSynthesizersScoped(
+		context.Background(), g, scope, filePaths, false, csharpHierarchyChanged, selection,
 	)
+	return rep
 }
 
 func frameworkScopeForFiles(
@@ -1443,19 +1477,20 @@ func frameworkScopeForFiles(
 }
 
 func runFrameworkSynthesizersScoped(
+	ctx context.Context,
 	g graph.Store,
 	scope map[string]bool,
 	filePaths []string,
 	censusEligible bool,
 	csharpHierarchyChanged bool,
 	selection FrameworkSynthesizerSelection,
-) FrameworkSynthReport {
+) (FrameworkSynthReport, error) {
 	rep := FrameworkSynthReport{}
 	if g == nil {
-		return rep
+		return rep, ctx.Err()
 	}
 	if selection.none() {
-		return rep
+		return rep, ctx.Err()
 	}
 	// A changed-file frontier is always partial, even when a legacy caller lost
 	// its repository prefix (notably the empty-prefix single-repository shape).
@@ -1483,6 +1518,9 @@ func runFrameworkSynthesizersScoped(
 		// cached on first use or streamed (framework_seed_declarations.go).
 		// The seed's time and consumed rows are reported after the loop.
 		genericSeed = newFrameworkDeclaredSeed(g, executionScope, filePaths)
+		if len(selection.sqlPriorNames) > 0 {
+			candidates.scopedMarkers[SynthSQLCallsite]++
+		}
 	} else {
 		// Node declarations are immutable throughout the framework registry.
 		// Share their decoded projections across passes under a hard run-local
@@ -1491,6 +1529,9 @@ func runFrameworkSynthesizersScoped(
 		fullReadCache = newFrameworkFullReadCache()
 	}
 	for _, s := range defaultFrameworkSynthesizers() {
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
 		if !selection.allows(s.Name()) {
 			candidates.streams.releasePass(s.Name(), nil)
 			continue
@@ -1499,11 +1540,12 @@ func runFrameworkSynthesizersScoped(
 		// the changed files' rows) on behalf of every pass that asks next; it
 		// is timed apart so a pass's row is its own work.
 		candidateGated := false
-		if genericSeed != nil && executionScope != nil && frameworkCandidateGatedPasses[s.Name()] {
+		if genericSeed != nil && frameworkCandidateGatedPasses[s.Name()] && candidates.scopedMarkers[s.Name()] == 0 {
 			checkStart := time.Now()
 			has, witness := genericSeed.passCandidate(s.Name())
 			candidateGated = !has
 			if witness != nil {
+				candidates.scopedMarkers[s.Name()]++
 				if rep.CandidateWitness == nil {
 					rep.CandidateWitness = make(map[string]string)
 				}
@@ -1534,6 +1576,11 @@ func runFrameworkSynthesizersScoped(
 				case candidateGated:
 					// The change carries no row this pass selects.
 					rep.CandidateGated = append(rep.CandidateGated, sf.name)
+				case sf.name == SynthSQLCallsite && len(filePaths) > 0:
+					passScope = genericSeed.passStore(sf.name)
+					n = runLegacyFrameworkSynth(passScope, func(store graph.Store) int {
+						return resolveSQLCallsitesForFiles(store, genericSeed.fileNodes, selection.sqlPriorNames)
+					})
 				case sf.name == SynthFnValue && selection.fnValuePrior != nil:
 					passScope = genericSeed.passStore(sf.name)
 					prior := selection.fnValuePrior
@@ -1585,6 +1632,9 @@ func runFrameworkSynthesizersScoped(
 	// The registry consumed or discarded every armed buffer. Release the
 	// shared node snapshot before the independent tail gates and claimers run.
 	candidates.streams = nil
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
 	// Drop coincidental cross-language-family reference/import results before
 	// the claiming resolvers run, so a gated edge cannot be mistaken for a
 	// resolved placeholder downstream. Bridge synthesizers are exempt.
@@ -1593,6 +1643,9 @@ func runFrameworkSynthesizersScoped(
 		rep.Gated = applyFrameworkFamilyGateScopedForFiles(g, executionScope, filePaths)
 	}
 	rep.GateMillis = time.Since(gateStart).Milliseconds()
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
 	// Claiming resolvers run last — after every framework synthesizer has
 	// had its chance to consume a pre-stamped placeholder, but before
 	// external-call synthesis classifies the residual unresolved refs as
@@ -1611,6 +1664,9 @@ func runFrameworkSynthesizersScoped(
 		rep.Per = append(rep.Per, SynthCount{Name: r.Name(), Edges: n})
 		rep.Total += n
 	}
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
 	// Receiver-type gate runs last: it corrects (demotes) already-bound C#
 	// member calls, so it must see the settled call graph.
 	demoteStart := time.Now()
@@ -1628,7 +1684,7 @@ func runFrameworkSynthesizersScoped(
 		rep.GDScriptReceiverGated = DemoteGDScriptReceiverMismatches(g)
 	}
 	rep.DemoteMillis = time.Since(demoteStart).Milliseconds()
-	return rep
+	return rep, nil
 }
 
 // frameworkStrictFamilies enumerates every non-empty languageFamily value.

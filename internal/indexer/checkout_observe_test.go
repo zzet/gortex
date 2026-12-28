@@ -478,6 +478,158 @@ func TestObserveCheckoutPathDeniedDiscoveriesLeaveFamilyCapacity(t *testing.T) {
 	}
 }
 
+// A proven discovery waits for its approval without a slot, so more of them can
+// wait than the family may run. Approval takes a slot: it stops at the bound,
+// also when two callers want the last one, and a refused discovery keeps its
+// proof and goes on once a slot is free.
+func TestObserveCheckoutPathApprovalKeepsFamilyBound(t *testing.T) {
+	lc, _, primary, familyID, _, _ := newCheckoutObservationFixture(t)
+	lc.observationWorkTimeout = checkoutObservationTestWorkBudget
+	base := filepath.Dir(primary)
+	other := filepath.Join(base, "other")
+	if err := os.Mkdir(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	builderGit(t, other, "init", "--initial-branch=main")
+	builderWriteTree(t, other, builderTreeA())
+	builderGit(t, other, "add", "-A")
+	builderGit(t, other, "commit", "-m", "other")
+	tracked, err := lc.Register(t.Context(), config.RepoEntry{Path: other, Name: "other"}, TrackSourceCLI)
+	if err != nil || tracked.CatalogErr != nil {
+		t.Fatalf("register other family: %v %v", err, tracked.CatalogErr)
+	}
+	late := filepath.Join(base, "late")
+	builderGit(t, other, "worktree", "add", "-q", "--detach", late)
+
+	// Each worktree's allocation hangs in Git, ignoring cancellation, until
+	// its own release.
+	type heldWorktree struct {
+		root    string
+		job     *checkoutObservationJob
+		entered chan struct{}
+		enter   sync.Once
+		release func()
+		gate    chan struct{}
+	}
+	held := make([]*heldWorktree, checkoutObservationFamilyCapacity+1)
+	for i := range held {
+		root := filepath.Join(base, fmt.Sprintf("held-%d", i))
+		builderGit(t, primary, "worktree", "add", "-q", "--detach", root)
+		gate := make(chan struct{})
+		held[i] = &heldWorktree{root: pathkey.CanonicalExistingRoot(root), entered: make(chan struct{}), gate: gate,
+			release: sync.OnceFunc(func() { close(gate) })}
+	}
+	defer func() { // Before the fixture's cleanup joins the workers.
+		for _, h := range held {
+			h.release()
+		}
+	}()
+	reconcile.WithHEADSampler(func(ctx context.Context, root string) (gitstate.HEADState, error) {
+		for _, h := range held {
+			if pathkey.EqualPaths(pathkey.CanonicalExistingRoot(root), h.root) {
+				h.enter.Do(func() { close(h.entered) })
+				<-h.gate
+			}
+		}
+		return gitstate.SampleHEAD(ctx, root)
+	})(lc.rec)
+
+	await := func(what string, ready <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ready:
+		case <-time.After(checkoutObservationTestWait):
+			t.Fatalf("%s did not happen", what)
+		}
+	}
+	// Prove one more worktree than the bound, as callers that left before
+	// their proof was ready do.
+	for _, h := range held {
+		target, ok := lc.observationTarget(h.root)
+		if !ok || target.familyID != familyID {
+			t.Fatalf("%s: target %+v ok=%v", h.root, target, ok)
+		}
+		if h.job, err = lc.checkoutObservation(target.root, target, true); err != nil {
+			t.Fatalf("a waiting discovery held a slot: %v", err)
+		}
+		await("proof of "+h.root, h.job.proofReady)
+		if h.job.proofErr != nil || h.job.proof == nil {
+			t.Fatalf("proof of %s failed: %v", h.root, h.job.proofErr)
+		}
+	}
+	// request asks for h until the discovery is approved or the family's bound
+	// refuses it. Any other refusal may precede the approval and is retried.
+	request := func(h *heldWorktree) (refused bool, err error) {
+		for deadline := time.Now().Add(checkoutObservationTestWait); time.Now().Before(deadline); {
+			_, _, err = lc.ObserveCheckoutPath(t.Context(), h.root)
+			switch {
+			case checkoutDiscoveryReason(err) == checkoutDiscoveryFamilyCapacity:
+				return true, nil
+			case channelClosed(h.job.authorized):
+				return false, nil
+			case !errors.Is(err, ErrCheckoutMutationBusy):
+				return false, fmt.Errorf("%s: unexpected answer: %w", h.root, err)
+			}
+		}
+		return false, fmt.Errorf("%s was neither approved nor refused: %w", h.root, err)
+	}
+	last := checkoutObservationFamilyCapacity - 1
+	for _, h := range held[:last] {
+		if refused, err := request(h); refused || err != nil {
+			t.Fatalf("%s was not approved below the bound: refused=%v err=%v", h.root, refused, err)
+		}
+		await("allocation of "+h.root, h.entered)
+	}
+	// Two callers want the last slot at once.
+	var wg sync.WaitGroup
+	var refused [2]bool
+	var errs [2]error
+	for i, h := range held[last:] {
+		wg.Go(func() { refused[i], errs[i] = request(h) })
+	}
+	wg.Wait()
+	if err := errors.Join(errs[:]...); err != nil {
+		t.Fatal(err)
+	}
+	if refused[0] == refused[1] {
+		t.Fatalf("one slot was free for two waiting discoveries: refused=%v", refused)
+	}
+	winner, waiting := held[last], held[last+1]
+	if refused[0] {
+		winner, waiting = waiting, winner
+	}
+	await("allocation of "+winner.root, winner.entered)
+
+	// Refused requests keep the waiting discovery from idling out.
+	waiting.job.lastTouch.Store(time.Now().Add(-lc.observationIdleTTL() / 2).UnixNano())
+	if refused, err := request(waiting); !refused || err != nil {
+		t.Fatalf("the full family's waiting discovery was not refused: %v", err)
+	}
+	if idle := waiting.job.idleFor(); idle >= lc.observationIdleTTL()/4 {
+		t.Fatalf("a refused request left its discovery idle for %s", idle)
+	}
+	if channelClosed(waiting.job.authorized) || channelClosed(waiting.job.done) || channelClosed(waiting.entered) {
+		t.Fatalf("a refused discovery went on: %s", checkoutObservationJobStateForTest(waiting.job))
+	}
+	// The full family refuses only its own paths.
+	if checkout, found, err := observeCheckoutUntilSettled(t, lc, late); err != nil || !found || checkout.FamilyID != tracked.FamilyID {
+		t.Fatalf("another family's worktree was not admitted: %+v found=%v err=%v", checkout, found, err)
+	}
+
+	// One finished allocation frees its slot for the waiting discovery, which
+	// continues from its proof.
+	held[0].release()
+	await("end of the released allocation", held[0].job.done)
+	waiting.release()
+	checkout, found, err := observeCheckoutUntilSettled(t, lc, waiting.root)
+	if err != nil || !found || checkout.FamilyID != familyID || !pathkey.EqualPaths(checkout.RootPath, waiting.root) {
+		t.Fatalf("the waiting worktree was not admitted into the free slot: %+v found=%v err=%v", checkout, found, err)
+	}
+	if job := checkoutObservationJobForTest(lc, waiting.root); job != waiting.job {
+		t.Fatal("the refused discovery was started over")
+	}
+}
+
 func TestObserveCheckoutPathCancellationAndClosingDoNotAllocate(t *testing.T) {
 	lc, catalog, primary, familyID, _, closeFixture := newCheckoutObservationFixture(t)
 	worktree := filepath.Join(filepath.Dir(primary), "canceled")
@@ -900,7 +1052,9 @@ func completedCheckoutObservationForTest(t *testing.T) (*CheckoutLifecycle, *che
 	}
 	// This fixture is an authorized own-CWD observation, without a foreground
 	// timeout race during setup. The retry below exercises the public method.
-	job.authorizeOnce.Do(func() { close(job.authorized) })
+	if err := lc.approveCheckoutObservation(job); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-job.done:
 	case <-time.After(checkoutObservationTestWait):

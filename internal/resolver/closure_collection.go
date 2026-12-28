@@ -39,7 +39,7 @@ func ResolveClosureCollectionCalls(g graph.Store) int {
 
 	dispatchersByField := map[string][]*graph.Node{}
 	registrarsByField := map[string][]*graph.Node{}
-	for _, n := range nodesByKindsOrAll(g, graph.KindMethod, graph.KindFunction) {
+	for _, n := range nodesByKindsInLanguage(g, "swift", graph.KindMethod, graph.KindFunction) {
 		if n == nil || n.Meta == nil {
 			continue
 		}

@@ -14,35 +14,35 @@ import (
 type generationSelectiveIndexDefinition struct {
 	name    string
 	legacy  string
-	scoped  string
 	columns []string
-	partial bool
+	partial bool // whether the legacy index is one
 }
 
 var generationSelectiveIndexDefinitions = []generationSelectiveIndexDefinition{
 	{
 		name:    "nodes_by_kind",
 		legacy:  `CREATE INDEX nodes_by_kind ON nodes(kind)`,
-		scoped:  `CREATE INDEX nodes_by_kind ON nodes(kind, view_gen)`,
-		columns: []string{"kind", "view_gen"},
+		columns: []string{"kind"},
 	},
 	{
 		name:    "edges_fnvalue_prefixed",
 		legacy:  `CREATE INDEX edges_fnvalue_prefixed ON edges(to_id) WHERE to_id LIKE '%::unresolved::fnvalue::%'`,
-		scoped:  `CREATE INDEX edges_fnvalue_prefixed ON edges(view_gen, to_id) WHERE to_id LIKE '%::unresolved::fnvalue::%'`,
-		columns: []string{"view_gen", "to_id"},
+		columns: []string{"to_id"},
 		partial: true,
 	},
 }
 
 var generationSelectiveKindPlanQuery = nodesByKindSQL
-var generationSelectiveFnvaluePlanQuery = `SELECT ` + lookupEdgeCols + ` FROM edges WHERE to_id LIKE '%::unresolved::fnvalue::%' AND view_gen = ?`
+var generationSelectiveFnvaluePlanQuery = fnValueEdgesSQL(` INDEXED BY `+symbolFnValueIndexName, `target.`+symbolFnValuePredicate)
 
 const generationSelectiveKindResultQuery = `SELECT id, meta FROM nodes WHERE kind = ? AND view_gen = ? ORDER BY id`
 const generationSelectiveFnvalueResultQuery = `SELECT id, meta FROM edges WHERE to_id LIKE '%::unresolved::fnvalue::%' AND view_gen = ? ORDER BY id`
 
-func replaceGenerationSelectiveIndexes(t testing.TB, db *sql.DB, scoped bool) {
+// useLegacyGenerationSelectiveIndexes turns db into a store of a version before
+// the 27th.
+func useLegacyGenerationSelectiveIndexes(t testing.TB, db *sql.DB) {
 	t.Helper()
+	useTextEdges(t, db)
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -54,11 +54,7 @@ func replaceGenerationSelectiveIndexes(t testing.TB, db *sql.DB, scoped bool) {
 		}
 	}
 	for _, index := range generationSelectiveIndexDefinitions {
-		ddl := index.legacy
-		if scoped {
-			ddl = index.scoped
-		}
-		if _, err := tx.Exec(ddl); err != nil {
+		if _, err := tx.Exec(index.legacy); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -69,7 +65,14 @@ func replaceGenerationSelectiveIndexes(t testing.TB, db *sql.DB, scoped bool) {
 
 func requireGenerationSelectiveIndexShapes(t testing.TB, db *sql.DB, scoped bool) {
 	t.Helper()
-	for _, definition := range generationSelectiveIndexDefinitions {
+	definitions := generationSelectiveIndexDefinitions
+	if scoped {
+		definitions = []generationSelectiveIndexDefinition{
+			{name: "nodes_by_kind", columns: []string{"kind", "view_gen"}},
+			{name: symbolFnValueIndexName, columns: []string{"key"}, partial: true},
+		}
+	}
+	for _, definition := range definitions {
 		rows, err := db.Query(`PRAGMA index_info(` + quoteSQLiteIdentifier(definition.name) + `)`)
 		if err != nil {
 			t.Fatal(err)
@@ -91,21 +94,14 @@ func requireGenerationSelectiveIndexShapes(t testing.TB, db *sql.DB, scoped bool
 		if err := rows.Close(); err != nil {
 			t.Fatal(err)
 		}
-		wantColumns := definition.columns
-		if !scoped && definition.name == "nodes_by_kind" {
-			wantColumns = []string{"kind"}
-		}
-		if !scoped && definition.name == "edges_fnvalue_prefixed" {
-			wantColumns = []string{"to_id"}
-		}
-		if strings.Join(columns, ",") != strings.Join(wantColumns, ",") {
-			t.Fatalf("%s columns = %v, want %v", definition.name, columns, wantColumns)
+		if strings.Join(columns, ",") != strings.Join(definition.columns, ",") {
+			t.Fatalf("%s columns = %v, want %v", definition.name, columns, definition.columns)
 		}
 		ddl := generationLookupIndexDDL(t, db, definition.name)
 		if gotPartial := strings.Contains(ddl, " WHERE "); gotPartial != definition.partial {
 			t.Fatalf("%s partial = %v, want %v: %s", definition.name, gotPartial, definition.partial, ddl)
 		}
-		if definition.partial && !strings.Contains(ddl, "WHERE to_id LIKE '%::unresolved::fnvalue::%'") {
+		if definition.partial && !strings.Contains(ddl, " LIKE '%::unresolved::fnvalue::%'") {
 			t.Fatalf("%s lost its canonical predicate: %s", definition.name, ddl)
 		}
 	}
@@ -145,7 +141,7 @@ func seedGenerationSelectiveTarget(t testing.TB, db *sql.DB, generation, rows in
 		t.Fatal(err)
 	}
 	defer nodes.Close()
-	edges, err := tx.Prepare(`INSERT INTO edges(from_id, to_id, kind, file_path, line, view_gen, meta) VALUES (?, ?, 'references', ?, ?, ?, ?)`)
+	edges, err := tx.Prepare(`INSERT INTO edges_text(from_id, to_id, kind, file_path, line, view_gen, meta) VALUES (?, ?, 'references', ?, ?, ?, ?)`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +177,7 @@ func seedGenerationSelectiveHistory(t testing.TB, db *sql.DB, firstGeneration, g
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	insert, err := tx.Prepare(`INSERT INTO edges(from_id, to_id, kind, file_path, line, view_gen, meta) VALUES (?, ?, 'references', ?, ?, ?, ?)`)
+	insert, err := tx.Prepare(`INSERT INTO edges_text(from_id, to_id, kind, file_path, line, view_gen, meta) VALUES (?, ?, 'references', ?, ?, ?, ?)`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,8 +224,8 @@ func requireGenerationSelectivePlans(t *testing.T, db *sql.DB) {
 		if !selective || strings.Contains(plan, "SCAN nodes") || strings.Contains(plan, "TEMP B-TREE") {
 			t.Fatalf("kind read lost its exact kind/generation seek:\n%s", plan)
 		}
-		requireGenerationLookupPlan(t, db, generationSelectiveFnvaluePlanQuery, "edges_fnvalue_prefixed", false,
-			[]any{generation}, "view_gen=?")
+		requireGenerationLookupPlan(t, db, generationSelectiveFnvaluePlanQuery, symbolFnValueIndexName, false,
+			[]any{generation}, "edges_by_to (view_gen=? AND to_key=?)")
 	}
 }
 
@@ -247,7 +243,6 @@ func countGenerationSelectiveStoreResults(t testing.TB, store *Store, generation
 
 func TestGenerationSelectiveIndexesBoundGenerationAndHistory(t *testing.T) {
 	db, path := openGenerationLookupDB(t)
-	replaceGenerationSelectiveIndexes(t, db, true)
 	seedGenerationSelectiveTarget(t, db, 0, 128)
 	seedGenerationSelectiveTarget(t, db, 3, 128)
 
@@ -291,7 +286,7 @@ func TestGenerationSelectiveIndexMigration(t *testing.T) {
 			seedGenerationSelectiveTarget(t, db, 0, 128)
 			seedGenerationSelectiveTarget(t, db, 3, 128)
 			replaceGenerationLookupIndexes(t, db, fromVersion >= 26)
-			replaceGenerationSelectiveIndexes(t, db, false)
+			useLegacyGenerationSelectiveIndexes(t, db)
 			requireGenerationLookupFixtureDefinitionsShape(t, db, fromVersion >= 26)
 			requireGenerationSelectiveIndexShapes(t, db, false)
 			beforePayload := generationPayloadDigest(t, db)
@@ -345,7 +340,7 @@ func TestGenerationSelectiveIndexMigrationRollsBackAtomically(t *testing.T) {
 	seedGenerationSelectiveTarget(t, db, 0, 64)
 	seedGenerationSelectiveTarget(t, db, 3, 64)
 	replaceGenerationLookupIndexes(t, db, true)
-	replaceGenerationSelectiveIndexes(t, db, false)
+	useLegacyGenerationSelectiveIndexes(t, db)
 	requireGenerationLookupFixtureDefinitionsShape(t, db, true)
 	requireGenerationSelectiveIndexShapes(t, db, false)
 	beforePayload := generationPayloadDigest(t, db)
@@ -442,14 +437,14 @@ func TestGenerationSelectiveIndexesRespectBulkLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := store.bulkConn.QueryRowContext(ctx,
-		`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='edges_fnvalue_prefixed')`).Scan(&fnvaluePresent); err != nil {
+		`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='symbol_ids_fnvalue')`).Scan(&fnvaluePresent); err != nil {
 		t.Fatal(err)
 	}
 	if kindPresent != 0 {
 		t.Fatal("nodes_by_kind stayed installed during droppable-index bulk window")
 	}
 	if fnvaluePresent != 1 {
-		t.Fatal("edges_fnvalue_prefixed was dropped during bulk window")
+		t.Fatal("symbol_ids_fnvalue was dropped during bulk window")
 	}
 
 	node := &graph.Node{

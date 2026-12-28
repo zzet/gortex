@@ -5,7 +5,6 @@ package mcp
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"testing"
 	"time"
 
@@ -13,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zzet/gortex/internal/graphview"
+	"github.com/zzet/gortex/internal/platform"
 )
 
 // A v2 journal opts recovery into physical authority even when the generation
@@ -55,7 +55,7 @@ func TestNewTextBatchKeepsRoutedAuthority(t *testing.T) {
 			delete(args, "view")
 			written := f.facade(t, f.worktree, shape, args)
 			require.Equal(t, "committed", lifecycleResultPayload(t, written)["disk_status"])
-			data, err := os.ReadFile(batchManifestPath(physicalTestID))
+			data, err := platform.ReadFile(batchManifestPath(physicalTestID))
 			require.NoError(t, err)
 			var routed batchTransactionReceipt
 			require.NoError(t, json.Unmarshal(data, &routed))

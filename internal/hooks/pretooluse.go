@@ -128,7 +128,14 @@ func runPreToolUseForHost(data []byte, gortexPort int, mode Mode, host preToolUs
 	// Gortex MCP write short-circuits at the auto-approve branch under a
 	// permissive permission mode. For a tool that writes nothing this returns
 	// before touching disk, so the no-op contract below still holds.
-	recordSessionWriteTargets(input)
+	if host == preToolUseClaude && isBatchTool(input.ToolName, input.ToolInput) {
+		updatedInput = prepareHookBatch("claude", input)
+		if updatedInput != nil {
+			host = preToolUseClaudeBatch
+		}
+	} else {
+		recordSessionWriteTargets(input)
+	}
 
 	// The installed matcher is deliberately broad so terminal state can stop
 	// any tool. With no marker, tools outside the historical access-policy
@@ -382,11 +389,17 @@ func markGraphConsulted(sessionID string) {
 	if sessionID == "" {
 		return
 	}
-	st := loadSessionState(sessionID)
-	if !st.GraphConsulted {
-		st.GraphConsulted = true
-		saveSessionState(sessionID, st)
+	// The marker is never cleared, so once it is set no lock is needed.
+	if loadSessionState(sessionID).GraphConsulted {
+		return
 	}
+	updateSessionState(sessionID, func(st *sessionState) bool {
+		if st.GraphConsulted {
+			return false
+		}
+		st.GraphConsulted = true
+		return true
+	})
 }
 
 type preToolUseHost uint8
@@ -394,6 +407,7 @@ type preToolUseHost uint8
 const (
 	preToolUseClaude preToolUseHost = iota
 	preToolUseCodex
+	preToolUseClaudeBatch // evidence only; keep Claude's ordinary permission flow
 )
 
 // normalizePreToolUseOutput applies the host-specific rewrite contract without
@@ -422,8 +436,9 @@ func normalizePreToolUseOutput(host preToolUseHost, permissionMode string, outpu
 		switch {
 		case host == preToolUseCodex || isPermissivePermissionMode(permissionMode):
 			normalized.PermissionDecision = "allow"
-		case host == preToolUseClaude && strings.TrimSpace(permissionMode) == "dontAsk":
+		case host == preToolUseClaudeBatch || host == preToolUseClaude && strings.TrimSpace(permissionMode) == "dontAsk":
 			// Claude evaluates its configured permissions on the rewritten input.
+			// A receipt alone must not force a new permission prompt.
 		default:
 			normalized.PermissionDecision = "ask"
 		}
@@ -473,7 +488,11 @@ func nudgeDeny(result enrichResult) enrichResult {
 // consultUnlockReason augments a hard deny reason with the one-line
 // instruction for unlocking fallback file reads under ModeConsultUnlock.
 func consultUnlockReason(reason string) string {
-	const unlock = "\n[Gortex] consult-unlock: query the Gortex graph once (any mcp__gortex__ tool) to unlock fallback file reads for the rest of this session."
+	tool := "any mcp__gortex__ tool"
+	if ActiveAgent() == AgentOhMyPi {
+		tool = "any Gortex MCP tool listed by OMP"
+	}
+	unlock := "\n[Gortex] consult-unlock: query the Gortex graph once (" + tool + ") to unlock fallback file reads for the rest of this session."
 	if reason == "" {
 		return strings.TrimPrefix(unlock, "\n")
 	}
@@ -518,32 +537,53 @@ func adaptiveNudge(input HookInput, isGortexMCP bool, result enrichResult) enric
 	// symbolic enough — reset the streak and let it proceed. Any
 	// advisory context still rides along.
 	if isGortexMCP || !result.deny {
-		st := loadSessionState(input.SessionID)
-		if st.NonSymbolicStreak != 0 {
-			st.NonSymbolicStreak = 0
-			saveSessionState(input.SessionID, st)
-		}
+		resetNonSymbolicStreak(input.SessionID)
 		return enrichResult{context: result.context}
 	}
 
 	// Non-symbolic fallback call: extend the streak.
-	st := loadSessionState(input.SessionID)
-	st.NonSymbolicStreak++
-
-	if st.NonSymbolicStreak >= nudgeThreshold {
-		// Fire the reminder once, then reset so the next identical
-		// call is allowed through — the nudge is per-burst, not
-		// per-call.
-		st.NonSymbolicStreak = 0
-		saveSessionState(input.SessionID, st)
+	if extendNonSymbolicStreak(input.SessionID) {
 		logHookDecision(input.ToolName, "", DecisionNudged, 0, 0)
 		return nudgeDeny(result)
 	}
 
-	// Below threshold — record the streak and let the call through
+	// Below threshold — the streak is recorded; let the call through
 	// with whatever advisory context enrich produced.
-	saveSessionState(input.SessionID, st)
 	return enrichResult{context: result.context}
+}
+
+// resetNonSymbolicStreak clears the session's non-symbolic streak, saving only
+// when it was set. A streak already at zero needs no lock, which keeps the
+// common symbolic call to one read.
+func resetNonSymbolicStreak(sessionID string) {
+	if loadSessionState(sessionID).NonSymbolicStreak == 0 {
+		return
+	}
+	updateSessionState(sessionID, func(st *sessionState) bool {
+		if st.NonSymbolicStreak == 0 {
+			return false
+		}
+		st.NonSymbolicStreak = 0
+		return true
+	})
+}
+
+// extendNonSymbolicStreak counts one more non-symbolic fallback call and
+// reports whether the streak reached nudgeThreshold. At the threshold it
+// resets the streak, so the reminder fires once and the next identical call
+// is allowed through: the nudge is per-burst, not per-call. The count and the
+// decision share one locked update, so concurrent hook processes neither lose
+// a call nor both fire on the same burst.
+func extendNonSymbolicStreak(sessionID string) (nudge bool) {
+	updateSessionState(sessionID, func(st *sessionState) bool {
+		st.NonSymbolicStreak++
+		if st.NonSymbolicStreak >= nudgeThreshold {
+			st.NonSymbolicStreak = 0
+			nudge = true
+		}
+		return true
+	})
+	return nudge
 }
 
 // nudgeReason builds the soft-deny message shown when the adaptive

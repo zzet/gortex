@@ -387,11 +387,11 @@ func (s *Server) gatherExploreArtifactLane(ctx context.Context, intent exploreAr
 		}
 		var matches []trigram.Match
 		if s.multiIndexer != nil && scope.RepoAllow != nil {
-			matches = s.multiIndexer.GrepTextForRepos(probe, scope.RepoAllow, exploreArtifactTextHitLimit)
+			matches = s.multiIndexer.GrepTextForRepos(ctx, probe, scope.RepoAllow, exploreArtifactTextHitLimit)
 		} else if s.multiIndexer != nil {
-			matches = s.multiIndexer.GrepText(probe, exploreArtifactTextHitLimit)
+			matches = s.multiIndexer.GrepText(ctx, probe, exploreArtifactTextHitLimit)
 		} else {
-			matches = s.indexer.GrepText(probe, exploreArtifactTextHitLimit)
+			matches = s.indexer.GrepText(ctx, probe, exploreArtifactTextHitLimit)
 		}
 		matches, _ = s.redactTextMatches(ctx, matches, probe, false, nil)
 		enriched, _ := s.enrichTextMatchesContext(ctx, matches, scope)

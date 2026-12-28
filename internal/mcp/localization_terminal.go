@@ -638,9 +638,10 @@ func (s *localizationTerminalState) interceptAnswerReady(facade, operation strin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.reservation != nil {
-		// One MCP session can carry several agents; a directed read changes no
-		// localization state, so another agent's localize must not refuse it.
-		if localizationDirectedRead(facade, operation, arguments) {
+		// One MCP session can carry several agents; a directed read or a text
+		// search changes no localization state, so another agent's localize must
+		// not refuse it.
+		if localizationDirectedRead(facade, operation, arguments) || (facade == "search" && operation == "text") {
 			return nil, 0
 		}
 		return localizationInProgressResult(), 0
@@ -1600,16 +1601,21 @@ func (s *localizationTerminalState) deferNewUserBoundary(task string) {
 	s.commitLocalizationLocked(newLocalizationOpenCompletion(), fingerprint)
 }
 
+// The holder keeps its reservation until its handler returns, so only a fixed retry hint is possible.
+const localizationInProgressRetryAfterSeconds = 5
+
 func localizationInProgressResult() *mcpgo.CallToolResult {
 	return NewStructuredErrorResult(StructuredError{
 		ErrorCode: ErrCodeLocalizationComplete,
-		Message:   "a localization request is already in progress for this session",
+		Message:   fmt.Sprintf("a localization request is already in progress for this session; retry after %ds", localizationInProgressRetryAfterSeconds),
+		Retriable: true,
 		Data: map[string]any{
 			"completion": map[string]any{
 				"state": "localization_in_progress", "scope": "localization",
 				"required_action": "wait", "allowed_tool_calls": 0,
-				"contract_version": localizationTerminalContractV2,
-				"enforceable":      false,
+				"contract_version":    localizationTerminalContractV2,
+				"enforceable":         false,
+				"retry_after_seconds": localizationInProgressRetryAfterSeconds,
 			},
 			"facade": "explore", "operation": "localize",
 		},
@@ -1663,9 +1669,10 @@ func (s *localizationTerminalState) authorizeWithToken(facade, operation string,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.reservation != nil {
-		// One MCP session can carry several agents; a directed read changes no
-		// localization state, so another agent's localize must not refuse it.
-		if localizationDirectedRead(facade, operation, arguments) {
+		// One MCP session can carry several agents; a directed read or a text
+		// search changes no localization state, so another agent's localize must
+		// not refuse it.
+		if localizationDirectedRead(facade, operation, arguments) || (facade == "search" && operation == "text") {
 			return nil, 0
 		}
 		return localizationInProgressResult(), 0

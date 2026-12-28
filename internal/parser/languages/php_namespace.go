@@ -200,7 +200,8 @@ func (r *phpNameResolver) namespaceAt(line int) string {
 // name is an import if the file imports it, and otherwise names a class in the
 // current namespace. Returns "" when nothing can be said.
 func (r *phpNameResolver) resolve(raw string, line int) string {
-	raw = strings.TrimSpace(raw)
+	// The nullable `?` is not part of the class name.
+	raw = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "?"))
 	if raw == "" {
 		return ""
 	}
@@ -279,9 +280,15 @@ func applyPHPNamespaceIdentity(root *sitter.Node, src []byte, result *parser.Ext
 			// calls before the resolver can choose an unrelated homonym.
 			e.Meta["receiver_type"] = canonicalizePHPTypeRef(rt)
 			if e.Kind == graph.EdgeCalls && strings.HasPrefix(e.To, "unresolved::*.") &&
-				e.Meta["facade"] == nil && e.Meta["via"] != "constructor" {
+				e.Meta["facade"] == nil {
+				constructor := e.Meta["via"] == "constructor"
+				if raw, _ := e.Meta[phpRawTypeRefKey].(string); constructor && raw != "" {
+					rt = raw
+					delete(e.Meta, phpRawTypeRefKey)
+				}
 				fqn := nr.resolve(rt, e.Line)
-				if fqn != rt || strings.Contains(rt, `\`) || nr.namespaceAt(e.Line) != "" || len(nr.imports) > 0 {
+				// `new Foo` names its class exactly, in the global namespace too.
+				if constructor || fqn != rt || strings.Contains(rt, `\`) || nr.namespaceAt(e.Line) != "" || len(nr.imports) > 0 {
 					e.Meta["receiver_fqn"] = fqn
 				}
 			}

@@ -355,8 +355,6 @@ func TestAgedRetirementServesFailedLeavesBesideQueuedBuilds(t *testing.T) {
 	f.activate(live)
 	req := f.request
 	req.BaseGenerationID = parent
-	first := seedRetirementPayload(t, f.store, req, "failed-first", 512, 0)
-	second := seedRetirementPayload(t, f.store, req, "failed-second", 512, 0)
 	l := f.lifecycle(-1)
 	l.owed[parent] = struct{}{}
 	l.deferredRetirementEligibleSince.Store(time.Now().Add(-3 * time.Minute).UnixNano())
@@ -373,7 +371,10 @@ func TestAgedRetirementServesFailedLeavesBesideQueuedBuilds(t *testing.T) {
 	// The sweep has to commit before the producer can observe the handoff.
 	core, logs := observer.New(zap.InfoLevel)
 	l.logger = zap.New(core)
+	var leaves []int64
 	for turn := 0; turn < 2; turn++ {
+		// One leaf per round: a wide quantum takes every small leaf it finds.
+		leaves = append(leaves, seedRetirementPayload(t, f.store, req, fmt.Sprintf("failed-%d", turn), 512, 0))
 		// Observe the first real quantum, then leave fenced continuations to
 		// the normal runner. Adaptive row counts are not a width signal.
 		var requestedWide bool
@@ -404,8 +405,9 @@ func TestAgedRetirementServesFailedLeavesBesideQueuedBuilds(t *testing.T) {
 	release()
 	DeferredRetirementLoop{Sweep: l.SweepDeferredRetirements, Progress: DeferredRetirementProgress}.Run(ctx)
 	require.NoError(t, ctx.Err())
-	requireGenerationRetired(t, f.store, first)
-	requireGenerationRetired(t, f.store, second)
+	for _, leaf := range leaves {
+		requireGenerationRetired(t, f.store, leaf)
+	}
 	require.True(t, l.retirementParkedNow(parent, time.Now()))
 	requireCatalogGenerationPresent(t, f.store, parent)
 

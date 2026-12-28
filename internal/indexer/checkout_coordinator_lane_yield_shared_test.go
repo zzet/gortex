@@ -39,6 +39,8 @@ func startLaneYieldCycle(t *testing.T, gate *ViewBuildGate, laneYields int, work
 		cycleDone:      func(out CheckoutCycle) { outcomes <- out },
 		laneYields:     laneYields,
 	}
+	// The work is that of uncommitted files: no commit layer is missing.
+	c.commitLayerCurrent.Store(true)
 	go func() {
 		defer close(c.done)
 		c.cycle(lifetime)

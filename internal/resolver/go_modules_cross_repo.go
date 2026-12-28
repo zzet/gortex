@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"slices"
@@ -12,7 +13,7 @@ import (
 
 func (cr *CrossRepoResolver) SetGoModules(modules map[string]string) {
 	cr.goModules = maps.Clone(modules)
-	cr.goModulePaths = indexGoModulePaths(modules)
+	cr.goModulePaths, cr.goModuleRepos = indexGoModulePaths(modules), indexGoModuleRepos(modules)
 }
 
 func (cr *CrossRepoResolver) resolveGoExtern(e *graph.Edge, spec string, stats *CrossRepoStats) (demotedGoFile string) {
@@ -21,10 +22,14 @@ func (cr *CrossRepoResolver) resolveGoExtern(e *graph.Edge, spec string, stats *
 		stats.Unresolved++
 		return ""
 	}
-	match := cr.goModuleCandidate(spec[:sep], cr.cachedFindNodesByName(spec[sep+2:]), cr.callerRepoPrefix(e), cr.callerWorkspaceID(e))
+	caller := cr.callerRepoPrefix(e)
+	if caller == "" {
+		caller = cr.goModuleRepos.recording(e)
+	}
+	match := cr.goModuleCandidate(spec[:sep], cr.cachedFindNodesByName(spec[sep+2:]), caller, cr.callerWorkspaceID(e))
 	if match.node == nil {
 		if isStdlibLike(spec[:sep]) && !trackedGoImport(cr.goModulePaths, spec[:sep]) {
-			e.To = graph.StubID(cr.callerRepoPrefix(e), graph.StubKindStdlib, spec[:sep], spec[sep+2:])
+			e.To = graph.StubID(caller, graph.StubKindStdlib, spec[:sep], spec[sep+2:])
 		} else {
 			e.To = "dep::" + spec
 			if e.Meta != nil && e.Meta["go_import"] != nil && e.FilePath != "" {
@@ -43,7 +48,7 @@ func (cr *CrossRepoResolver) resolveGoExtern(e *graph.Edge, spec string, stats *
 	if e.Meta != nil {
 		e.Meta = maps.Clone(e.Meta)
 	}
-	bindGoModuleEdge(e, match.node, match.proven, cr.callerRepoPrefix(e), cr.goModules[cr.callerRepoPrefix(e)], cr.goModuleReplacements)
+	bindGoModuleEdge(e, match.node, match.proven, caller, cr.goModules[caller], cr.goModuleReplacements)
 	stats.Resolved++
 	if e.CrossRepo {
 		stats.CrossRepoEdges++
@@ -192,6 +197,9 @@ func (cr *CrossRepoResolver) retryGoModuleDeps(ctx context.Context, stats *Cross
 		if source != nil {
 			caller = source.RepoPrefix
 		}
+		if caller == "" {
+			caller = cr.goModuleRepos.recording(e)
+		}
 		key := [3]string{importPath, caller, candidateWorkspaceID(source)}
 		admits, known := admitted[key]
 		if !known {
@@ -260,16 +268,16 @@ func (cr *CrossRepoResolver) goModuleIncomingEdgesBounded(nodesByFile map[string
 			if n == nil || n.Language != "go" || n.Name == "" || (n.Kind != graph.KindFunction && n.Kind != graph.KindType && n.Kind != graph.KindInterface) {
 				continue
 			}
-			module := cr.goModules[n.RepoPrefix]
 			dir := filePathDir(n.FilePath)
+			folder, module := goModuleOf(cr.goModules, n.RepoPrefix, dir)
 			if module == "" || (dir != n.RepoPrefix && !strings.HasPrefix(dir, n.RepoPrefix+"/")) {
 				continue
 			}
-			spec := module + strings.TrimPrefix(dir, n.RepoPrefix) + "::" + n.Name
+			spec := module + strings.TrimPrefix(dir, folder) + "::" + n.Name
 			providers[spec] = append(providers[spec], n)
 			keys[graph.UnresolvedMarker+"extern::"+spec] = struct{}{}
 			keys["dep::"+spec] = struct{}{}
-			terminal := externalCallPrefix + "dep::" + module + strings.TrimPrefix(dir, n.RepoPrefix)
+			terminal := externalCallPrefix + "dep::" + module + strings.TrimPrefix(dir, folder)
 			synthetic[terminal] = append(synthetic[terminal], n)
 		}
 	}
@@ -389,8 +397,18 @@ func (cr *CrossRepoResolver) ResolveDeferredGoModuleEdgesChanged(edges []*graph.
 func (cr *CrossRepoResolver) ResolveDeferredGoModuleEdgesForScope(edges []*graph.Edge, scopeRepo string) (GoModulePassResult, error) {
 	stats := &CrossRepoStats{ByRepo: make(map[string]int)}
 	tracker := cr.newGoModuleScopeTracker(scopeRepo)
-	for start := 0; start < len(edges); start += externalCallMutationChunk {
-		end := min(start+externalCallMutationChunk, len(edges))
+	// Binding lib.Get() in lib.Do(lib.Get()) replaces the source of the argument
+	// edge into lib.Do. A later batch would not find that edge any more, so a
+	// batch never splits the edges of one line.
+	byLine := func(a, b *graph.Edge) int {
+		return cmp.Or(strings.Compare(a.FilePath, b.FilePath), cmp.Compare(a.Line, b.Line))
+	}
+	slices.SortFunc(edges, byLine)
+	for start, end := 0, 0; start < len(edges); start = end {
+		end = min(start+externalCallMutationChunk, len(edges))
+		for end < len(edges) && byLine(edges[end-1], edges[end]) == 0 {
+			end++
+		}
 		cr.mu.Lock()
 		prev := cr.goModuleScope
 		cr.goModuleScope = tracker
@@ -402,7 +420,7 @@ func (cr *CrossRepoResolver) ResolveDeferredGoModuleEdgesForScope(edges []*graph
 		Mutated:         stats.Mutated(),
 		Refused:         tracker.refused || stats.WriteRefused,
 		RefusedForScope: tracker.refusedForScope,
-		StillOwed:       cr.goModuleRetry.HasPendingForScope(scopeRepo, tracker.module),
+		StillOwed:       cr.goModuleRetry.HasPendingForScope(scopeRepo, tracker.modules...),
 	}, nil
 }
 
@@ -467,6 +485,9 @@ func (cr *CrossRepoResolver) resolveGoModuleEdgesLocked(edges []*graph.Edge, sta
 		caller := ""
 		if source != nil {
 			caller = source.RepoPrefix
+		}
+		if caller == "" {
+			caller = cr.goModuleRepos.recording(e)
 		}
 		key := [2]string{spec[sep+2:], caller}
 		candidates, known := names[key]
@@ -572,7 +593,7 @@ func (cr *CrossRepoResolver) RetryGoModuleDepsForScope(ctx context.Context, scop
 		Mutated:         stats.Mutated(),
 		Refused:         tracker.refused || stats.WriteRefused,
 		RefusedForScope: tracker.refusedForScope,
-		StillOwed:       cr.goModuleRetry.HasPendingForScope(scopeRepo, tracker.module),
+		StillOwed:       cr.goModuleRetry.HasPendingForScope(scopeRepo, tracker.modules...),
 	}, err
 }
 
@@ -595,7 +616,8 @@ func (cr *CrossRepoResolver) ResolveGoModuleIncomingForRepoChanged(repo string) 
 // and returns a repository-scoped outcome (committed, refused, still owed).
 func (cr *CrossRepoResolver) ResolveGoModuleIncomingForScope(repo string) (GoModulePassResult, error) {
 	var total GoModulePassResult
-	if cr.goModules[repo] == "" {
+	declared := goModulesIn(cr.goModules, repo)
+	if len(declared) == 0 {
 		return total, nil
 	}
 	var ids []string
@@ -631,7 +653,7 @@ func (cr *CrossRepoResolver) ResolveGoModuleIncomingForScope(repo string) (GoMod
 			return total, err
 		}
 	}
-	total.StillOwed = cr.goModuleRetry.HasPendingForScope(repo, cr.goModules[repo])
+	total.StillOwed = cr.goModuleRetry.HasPendingForScope(repo, declared...)
 	return total, nil
 }
 
@@ -639,26 +661,28 @@ func (cr *CrossRepoResolver) ResolveGoModuleIncomingForScope(repo string) (GoMod
 // The compact definition stream avoids loading a whole repo's nodes or edges.
 func (cr *CrossRepoResolver) recheckGoModuleBindings(ctx context.Context, previous map[string]string, stats *CrossRepoStats) error {
 	changed := make(map[string]bool)
-	for repo, module := range previous {
-		if cr.goModules[repo] != module {
+	for folder, module := range previous {
+		if cr.goModules[folder] != module {
 			changed[module] = true
-			changed[cr.goModules[repo]] = true
+			changed[cr.goModules[folder]] = true
 		}
 	}
-	for repo, module := range cr.goModules {
-		if previous[repo] != module {
+	for folder, module := range cr.goModules {
+		if previous[folder] != module {
 			changed[module] = true
-			changed[previous[repo]] = true
+			changed[previous[folder]] = true
 		}
 	}
 	var repos []string
 	if previous == nil {
 		repos = cr.knownRepoPrefixes()
 	}
-	for repo, module := range previous {
+	for folder, module := range previous {
 		for path := range changed {
 			if path != "" && (module == path || strings.HasPrefix(path, module+"/") || strings.HasPrefix(module, path+"/")) {
-				repos = append(repos, repo)
+				if repo, _, _ := strings.Cut(folder, "/"); !slices.Contains(repos, repo) {
+					repos = append(repos, repo)
+				}
 				break
 			}
 		}
@@ -706,13 +730,13 @@ func (cr *CrossRepoResolver) SetGoModuleReplacements(replacements map[string][]G
 
 func (cr *CrossRepoResolver) goModuleCandidate(importPath string, candidates []*graph.Node, caller, workspace string) goModuleMatch {
 	replacement, replaced := goModuleReplacementFor(cr.goModuleReplacements, caller, importPath)
-	if match := goModulePreciseLocal(cr.goModules, importPath, candidates, caller, replacement.Directory); match.node != nil {
+	if match := goModulePreciseLocal(cr.goModules, cr.goModulePaths, importPath, candidates, caller, replacement.Directory); match.node != nil {
 		return match
 	}
 	if replaced {
 		return goModuleMatch{}
 	}
-	return goModuleCandidate(cr.goModules, importPath, candidates, caller, workspace, cr.crossWorkspaceLookup)
+	return goModuleCandidate(cr.goModules, cr.goModulePaths, importPath, candidates, caller, workspace, cr.crossWorkspaceLookup)
 }
 
 // A module-map demotion does not evict either file, so its old parallel survives
@@ -840,12 +864,13 @@ func (cr *CrossRepoResolver) goModuleTrackedPackageAdmits(importPath string, sou
 			return true
 		}
 	}
-	for repo, module := range cr.goModules {
+	for folder, module := range cr.goModules {
 		if module == "" || (importPath != module && !strings.HasPrefix(importPath, module+"/")) {
 			continue
 		}
+		repo, _, _ := strings.Cut(folder, "/")
 		facts := cr.goModuleRepoFacts(repo, repos)
-		if _, indexed := facts.dirs[repo+strings.TrimPrefix(importPath, module)]; indexed && facts.node != nil &&
+		if _, indexed := facts.dirs[folder+strings.TrimPrefix(importPath, module)]; indexed && facts.node != nil &&
 			cr.goModuleProvidersAdmit(importPath, source, []*graph.Node{facts.node}) {
 			return true
 		}
@@ -991,15 +1016,15 @@ func (state *GoModuleDepRetry) HasPending() bool {
 
 // HasPendingForScope reports whether any dropped Go module reindex batch still
 // queued for retry belongs to scopeRepo (as consumer, target, or provider of
-// scopeModule). Unrelated repositories' owed work returns false.
-func (state *GoModuleDepRetry) HasPendingForScope(scopeRepo, scopeModule string) bool {
+// one of scopeModules). Unrelated repositories' owed work returns false.
+func (state *GoModuleDepRetry) HasPendingForScope(scopeRepo string, scopeModules ...string) bool {
 	if state == nil || scopeRepo == "" {
 		return false
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	for _, e := range state.pending {
-		if edgeBelongsToGoModuleScope(e, "", scopeRepo, scopeModule) {
+		if edgeBelongsToGoModuleScope(e, "", scopeRepo, scopeModules) {
 			return true
 		}
 	}
@@ -1026,15 +1051,15 @@ func (r *GoModulePassResult) Merge(other GoModulePassResult) {
 
 type goModuleScopeTracker struct {
 	repo            string
-	module          string
+	modules         []string
 	refused         bool
 	refusedForScope bool
 }
 
 func (cr *CrossRepoResolver) newGoModuleScopeTracker(scopeRepo string) *goModuleScopeTracker {
 	return &goModuleScopeTracker{
-		repo:   scopeRepo,
-		module: cr.goModules[scopeRepo],
+		repo:    scopeRepo,
+		modules: goModulesIn(cr.goModules, scopeRepo),
 	}
 }
 
@@ -1043,7 +1068,7 @@ func (cr *CrossRepoResolver) noteGoModuleRefusalLocked(batch []graph.EdgeReindex
 		return
 	}
 	cr.goModuleScope.refused = true
-	if batchBelongsToGoModuleScope(batch, cr.goModuleScope.repo, cr.goModuleScope.module) {
+	if batchBelongsToGoModuleScope(batch, cr.goModuleScope.repo, cr.goModuleScope.modules) {
 		cr.goModuleScope.refusedForScope = true
 	}
 }
@@ -1059,7 +1084,7 @@ func goModuleSpecMatchesModule(spec, modulePath string) bool {
 	return pkg == modulePath || strings.HasPrefix(pkg, modulePath+"/")
 }
 
-func edgeBelongsToGoModuleScope(e *graph.Edge, oldTo, scopeRepo, scopeModule string) bool {
+func edgeBelongsToGoModuleScope(e *graph.Edge, oldTo, scopeRepo string, scopeModules []string) bool {
 	if e == nil || scopeRepo == "" {
 		return false
 	}
@@ -1069,15 +1094,17 @@ func edgeBelongsToGoModuleScope(e *graph.Edge, oldTo, scopeRepo, scopeModule str
 		(oldTo != "" && graph.RepoPrefixOfID(oldTo) == scopeRepo) {
 		return true
 	}
-	return goModuleSpecMatchesModule(goModuleEdgeSpec(e), scopeModule)
+	return slices.ContainsFunc(scopeModules, func(module string) bool {
+		return goModuleSpecMatchesModule(goModuleEdgeSpec(e), module)
+	})
 }
 
-func batchBelongsToGoModuleScope(batch []graph.EdgeReindex, scopeRepo, scopeModule string) bool {
+func batchBelongsToGoModuleScope(batch []graph.EdgeReindex, scopeRepo string, scopeModules []string) bool {
 	if scopeRepo == "" {
 		return false
 	}
 	for _, row := range batch {
-		if edgeBelongsToGoModuleScope(row.Edge, row.OldTo, scopeRepo, scopeModule) {
+		if edgeBelongsToGoModuleScope(row.Edge, row.OldTo, scopeRepo, scopeModules) {
 			return true
 		}
 	}

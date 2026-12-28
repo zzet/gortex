@@ -2,30 +2,24 @@ package store_sqlite
 
 import (
 	"fmt"
-	"strconv"
 
 	"github.com/zzet/gortex/internal/graph"
 )
 
-// unresolvedFrontierSQL intentionally uses only flat edge columns. The target
-// class is a syntactic diagnostic, not resolver policy: language, repository,
-// reachability, terminal stamps, and candidate quality remain untouched.
+// unresolvedFrontierSQL intentionally uses only flat edge columns and the
+// target's text. The target class is a syntactic diagnostic, not resolver policy:
+// language, repository, reachability, terminal stamps, and candidate quality
+// remain untouched.
 //
-// INDEXED BY keeps the frontier walk on the maintained is_unresolved index.
 // The aggregation is one SQLite query regardless of frontier size. A windowed
 // total preserves the exact pending/group counts while LIMIT defensively caps
 // the number of bucket rows crossing from SQLite into Go.
-const unresolvedFrontierBucketLimit = 128
-
-func unresolvedFrontierSQL(source, generation string) string {
-	return `
+const unresolvedFrontierSQL = `
 WITH pending AS (
     SELECT
         kind,
-        substr(to_id, instr(to_id, 'unresolved::') + length('unresolved::')) AS target_tail
-    FROM ` + source + `
-    WHERE ` + generation + `
-      AND ` + unresolvedEdgePredicate + `
+        substr(target.text, instr(target.text, 'unresolved::') + length('unresolved::')) AS target_tail
+    FROM ` + unresolvedEdgeSource + notFnValuePlaceholder + `
 )
 SELECT
     kind,
@@ -45,8 +39,7 @@ SELECT
 FROM pending
 GROUP BY kind, target_class
 ORDER BY bucket_count DESC, kind, target_class
-LIMIT ` + strconv.Itoa(unresolvedFrontierBucketLimit)
-}
+LIMIT 128`
 
 var _ graph.UnresolvedFrontierCounter = (*Store)(nil)
 
@@ -55,8 +48,7 @@ var _ graph.UnresolvedFrontierCounter = (*Store)(nil)
 // follow-up queries.
 func (s *Store) CountUnresolvedFrontier() (graph.UnresolvedFrontierStats, error) {
 	stats := graph.UnresolvedFrontierStats{QueryCount: 1}
-	source, generation := s.unresolvedScanSource(unresolvedFrontierBaseSource)
-	rows, err := s.db.Query(unresolvedFrontierSQL(source, generation), s.viewGen)
+	rows, err := s.db.Query(unresolvedFrontierSQL, s.viewGen)
 	if err != nil {
 		return stats, fmt.Errorf("count unresolved frontier: %w", err)
 	}

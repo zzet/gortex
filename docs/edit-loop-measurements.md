@@ -434,18 +434,22 @@ has not sampled the store since it opened, the field is absent and text shows
 
 ### Background write bound
 
-Outside an edit session, a background writer (resolve, deferred passes, cold
-drains, generation builds) that is about to take the store's write gate while
-the write-ahead log holds at least the bound waits, holding nothing, until the
-WAL reclaim has reset the log. The reclaim may reset while those writers wait,
-including inside a bulk-load window. An edit never waits: an announced
-mutation, an interactive read, a busy build lane, or any of them within the
-last minute (the edit session) turns the bound off, and a waiting writer
-proceeds as soon as one of them appears. The bound is also off while another
-maintenance job (a VACUUM, a checkpoint, a planner pass) holds the maintenance
-lane. A wait is capped at 10 s; a reader that keeps the log pinned past the
-reclaim's wait, or the cap, ends the wait as a miss, after which nobody waits
-for 30 s and one `wal bound missed` log line names the oldest reader.
+A background writer (resolve, deferred passes, cold drains, generation builds)
+that is about to take the store's write gate while the write-ahead log holds at
+least the bound waits, holding nothing, until the WAL reclaim has reset the log.
+The reclaim may reset while those writers wait, including inside a bulk-load
+window. An edit never waits: an announced mutation, an interactive read or a
+busy build lane lets the waiting writers proceed at once. An edit that has ended
+is no reason to pass the bound, however recent it is. The bound is also off
+while another maintenance job (a VACUUM, a checkpoint, a planner pass) holds the
+maintenance lane.
+
+A wait is capped at 10 s. The cap, or a reader that keeps the log pinned past
+the reclaim's wait, ends it as a miss, and one `wal bound missed` log line names
+the oldest reader. For the next 30 s background writers are then paced instead
+of stopped: they add about 2 MiB/s to the log, and one write waits at most 10 s,
+so very large writes can go a little faster. The first index of a repository
+moves its log into the database file while it loads and is not paced.
 
 The bound defaults to four times `GORTEX_SQLITE_WAL_RECLAIM_MB` (1 GiB at the
 default 256 MiB threshold). `GORTEX_SQLITE_WAL_BOUND_MB` overrides it, clamped
@@ -456,8 +460,8 @@ write gate, not at every commit: one gate hold, which may span several commits,
 commits everything it writes past the bound, as does one transaction larger
 than the bound. On this repository the warm-up peak at the 1 GiB bound was
 1.09-1.46 GB (median 1.12 GB). Daemon status reports `bound_parks`,
-`bound_resets`, `bound_misses`, `bound_park_wait` and `bound_bytes` under
-`storage.wal_reclaim`.
+`bound_resets`, `bound_misses`, `bound_paced`, `bound_park_wait` and
+`bound_bytes` under `storage.wal_reclaim`.
 
 ## Private acknowledgement ownership (transport pending)
 

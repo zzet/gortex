@@ -101,8 +101,10 @@ func TestLaneAdmitsInteractiveBeforeQueuedBackground(t *testing.T) {
 				errs := make(chan error, 2)
 				go func() { errs <- row.background(c, order) }()
 				synctest.Wait() // the background contender is queued first
+				require.False(t, c.editQueued(), "background work is no edit")
 				go func() { errs <- edit(c, order, row.laneOnly) }()
 				synctest.Wait()
+				require.True(t, c.editQueued())
 				require.Equal(t, 2, c.laneStatus("repo", time.Now()).LaneWaiting)
 
 				before := viewmetrics.Read()
@@ -116,6 +118,7 @@ func TestLaneAdmitsInteractiveBeforeQueuedBackground(t *testing.T) {
 				require.GreaterOrEqual(t, laneCounterDelta(before, viewmetrics.Read(), lanePriorityBypassKey), int64(1))
 				require.False(t, c.laneHeld())
 				require.True(t, c.laneQueuesEmpty())
+				require.False(t, c.editQueued())
 			})
 		})
 	}

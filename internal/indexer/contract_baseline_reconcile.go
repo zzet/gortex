@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -22,10 +23,16 @@ import (
 
 // NewContractBaselineReconciler admits bounded contract-only reconstruction of
 // accepted primary sources. Legacy sealed positive payloads require the existing
-// core rebuild path; this constructor never edits their immutable rows.
+// core rebuild path; this constructor never edits their immutable rows. It
+// answers whether a job for the repository runs or waits. It does not when the
+// baseline is current, or when another job would end as the last one did.
 func NewContractBaselineReconciler(options ContractFollowupCaptureOptions) func(context.Context, *graphview.RepoView, string, string) (bool, error) {
 	var jobsMu sync.Mutex
 	jobs := make(map[string]bool)
+	// holds says, by repository, why its last job did not complete the
+	// baseline. Another job is refused while that stands, so a consumer that
+	// asks again after every job does not order the same one forever.
+	holds := make(map[string]contractBaselineHold)
 	slots := make(chan struct{}, 2)
 	return func(ctx context.Context, view *graphview.RepoView, repo, checkout string) (bool, error) {
 		if err := ctx.Err(); err != nil {
@@ -37,12 +44,31 @@ func NewContractBaselineReconciler(options ContractFollowupCaptureOptions) func(
 		if view != nil || checkout != "" {
 			return false, nil
 		}
+		options.BaselineAdmissionMu.Lock()
+		defer options.BaselineAdmissionMu.Unlock()
+		if err := options.Context.Err(); err != nil {
+			return false, err
+		}
+		jobsMu.Lock()
+		running, last := jobs[repo], holds[repo]
+		jobsMu.Unlock()
+		if running {
+			countContractBaseline(viewmetrics.ContractBaselineCoalesced)
+			return true, nil
+		}
+		// No job of this repository runs, and none starts during this
+		// admission: the reads below see what the last one left.
+		if last.stands(ctx, options, repo) {
+			countContractBaseline(viewmetrics.ContractBaselineRefused)
+			return false, nil
+		}
 		// No raw-source pin gates admission: a never-mutated or interrupted
 		// owner has no accepted witness, and refusing on that kept a cold
 		// store's consumers waiting on a producer that never started. The job
 		// runs its census and every write under the repository lanes and
 		// fences on the pending input state instead.
-		baseline, err := options.Store.AtGeneration(0).ContractBoundaryReceiptBaselineContext(ctx, repo, "")
+		live := options.Store.AtGeneration(0)
+		baseline, err := live.ContractBoundaryReceiptBaselineContext(ctx, repo, "")
 		if err != nil {
 			return false, err
 		}
@@ -50,29 +76,24 @@ func NewContractBaselineReconciler(options ContractFollowupCaptureOptions) func(
 			countContractBaseline(viewmetrics.ContractBaselineCurrent)
 			return false, nil
 		}
-		options.BaselineAdmissionMu.Lock()
-		defer options.BaselineAdmissionMu.Unlock()
-		if err := options.Context.Err(); err != nil {
+		before, _, err := live.ContractInputStateContext(ctx, repo, "")
+		if err != nil {
 			return false, err
 		}
 		jobsMu.Lock()
-		if jobs[repo] {
-			jobsMu.Unlock()
-			countContractBaseline(viewmetrics.ContractBaselineCoalesced)
-			return true, nil
-		}
-		select {
-		case slots <- struct{}{}:
-		default:
-			jobsMu.Unlock()
-			// The occupied slots have independently owned jobs that publish a
-			// global change after releasing admission capacity.
-			countContractBaseline(viewmetrics.ContractBaselineSaturated)
-			return true, nil
-		}
 		jobs[repo] = true
 		jobsMu.Unlock()
-		countContractBaseline(viewmetrics.ContractBaselineAdmitted)
+		started := false
+		select {
+		case slots <- struct{}{}:
+			started = true
+			countContractBaseline(viewmetrics.ContractBaselineAdmitted)
+		default:
+			// The job waits for a slot: the jobs that hold them announce their
+			// own repositories only, so a consumer of this one would wait for
+			// an announcement nobody owes it.
+			countContractBaseline(viewmetrics.ContractBaselineSaturated)
+		}
 		lease := options.Materializer.Leases.Acquire(0)
 		options.BaselineJobs.Add(1)
 		go func() {
@@ -85,7 +106,22 @@ func NewContractBaselineReconciler(options ContractFollowupCaptureOptions) func(
 				}
 			}()
 			defer lease.Release()
-			defer func() { <-slots; jobsMu.Lock(); delete(jobs, repo); jobsMu.Unlock() }()
+			failure := errContractBaselineUnfinished // stays when the rebuild panics
+			defer func() {
+				hold := contractBaselineHoldAfter(options, repo, before, last, failure)
+				jobsMu.Lock()
+				defer jobsMu.Unlock()
+				delete(jobs, repo)
+				holds[repo] = hold
+			}()
+			if !started {
+				select {
+				case slots <- struct{}{}:
+				case <-options.Context.Done():
+					return
+				}
+			}
+			defer func() { <-slots }()
 			// A panicking job still releases its slot, lease and waiters above.
 			defer func() {
 				if recovered := recover(); recovered != nil {
@@ -95,18 +131,79 @@ func NewContractBaselineReconciler(options ContractFollowupCaptureOptions) func(
 					}
 				}
 			}()
-			err := reconcilePrimaryContractBaseline(options.Context, options, repo)
-			if err != nil {
+			failure = reconcilePrimaryContractBaseline(options.Context, options, repo)
+			if failure != nil {
 				countContractBaseline(viewmetrics.ContractBaselineFailed)
 			} else {
 				countContractBaseline(viewmetrics.ContractBaselinePublished)
 			}
-			if err != nil && options.Context.Err() == nil && options.Logger != nil {
-				options.Logger.Warn("contract baseline reconstruction refused", zap.String("repo", repo), zap.Error(err))
+			if failure != nil && options.Context.Err() == nil && options.Logger != nil {
+				options.Logger.Warn("contract baseline reconstruction refused", zap.String("repo", repo), zap.Error(failure))
 			}
 		}()
 		return true, nil
 	}
+}
+
+// contractBaselinePause is how long a repository gets no new baseline job
+// after one that failed for no file.
+const contractBaselinePause = time.Minute
+
+// contractBaselineOvertakenMax is how many baseline jobs in a row a save may
+// overtake before the next one waits for the pause too.
+const contractBaselineOvertakenMax = 5
+
+// errContractBaselineUnfinished stands for a job that did not return.
+var errContractBaselineUnfinished = errors.New("contract baseline: the job did not return")
+
+// contractBaselineHold is why a repository's last baseline job did not
+// complete: a file it could not renew, in the state it had then, or, for no
+// file, how many jobs in a row ended so and the end of the pause after them.
+// The zero hold never stands.
+type contractBaselineHold struct {
+	path, state string
+	jobs        int
+	until       time.Time
+}
+
+// stands reports whether another job would end like the last one.
+func (h contractBaselineHold) stands(ctx context.Context, options ContractFollowupCaptureOptions, repo string) bool {
+	if h.path == "" {
+		return time.Now().Before(h.until)
+	}
+	return options.MultiIndexer.contractFileState(ctx, options.Store.AtGeneration(0), repo, h.path) == h.state
+}
+
+// contractBaselineHoldAfter is the hold left by a job that was admitted at the
+// inputs before, after the hold last, and ended with err.
+func contractBaselineHoldAfter(options ContractFollowupCaptureOptions, repo string, before graph.ContractInputState, last contractBaselineHold, err error) contractBaselineHold {
+	var kept *contractBaselineKeptReceiptError
+	var failed *contractBaselineFileError
+	switch {
+	case err == nil:
+		return contractBaselineHold{}
+	case errors.As(err, &kept):
+		return contractBaselineHold{path: kept.Path, state: kept.State}
+	case errors.As(err, &failed):
+		return contractBaselineHold{path: failed.Path, state: options.MultiIndexer.contractFileState(options.Context, options.Store.AtGeneration(0), repo, failed.Path)}
+	}
+	// Such a job has mostly moved the inputs already, and a consumer orders a
+	// job for moved inputs: without a pause they would follow each other.
+	limit := 1
+	switch {
+	case errors.Is(err, graph.ErrContractProjectionStale):
+		// A save overtook the job. The next one starts at once and has less to
+		// do. It has a limit because the stuck repair moves the inputs too, and
+		// repeats that while it fails.
+		limit = contractBaselineOvertakenMax
+	case !before.Accepted:
+		limit = 2 // inputs that were pending before get one more at once
+	}
+	hold := contractBaselineHold{jobs: last.jobs + 1}
+	if hold.jobs >= limit {
+		hold.until = time.Now().Add(contractBaselinePause)
+	}
+	return hold
 }
 
 func reconcilePrimaryContractBaseline(ctx context.Context, options ContractFollowupCaptureOptions, repo string) error {
@@ -183,7 +280,13 @@ func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options 
 			if err != nil {
 				return err
 			}
-			return store.BeginContractInputMutationContext(ctx, previous, pending, work)
+			if err := store.BeginContractInputMutationContext(ctx, previous, pending, work); err != nil {
+				return err
+			}
+			// The fences below compare the whole stored state, and the store sets
+			// the predecessor itself: the inputs above, once they were published.
+			pending, _, err = store.ContractInputStateContext(ctx, repo, "")
+			return err
 		})
 	})
 	if err != nil {
@@ -194,6 +297,9 @@ func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options 
 	}
 	digest := sha256.New()
 	yield := options.Yield
+	// kept is the first file this rebuild leaves without a receipt a capture
+	// can use, because the file could not be read. The others are still renewed.
+	var kept *contractBaselineKeptReceiptError
 	for start := 0; start < len(snapshot.Files); start += 64 {
 		end := min(start+64, len(snapshot.Files))
 		files := snapshot.Files[start:end]
@@ -207,20 +313,56 @@ func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options 
 		}
 		rows := make([]graph.ContractBoundaryReceipt, 0, len(files))
 		reconstructed := make(map[string][]byte, len(files))
+		// exclude writes a failure envelope for path, as the cold and
+		// incremental paths do, so one file cannot hold the whole namespace
+		// header pending.
+		exclude := func(path string, timeout bool) error {
+			row, err := contractCoreStoredReceipt(repo, "", contractFailureEnvelopeChange(path))
+			if err != nil {
+				return contractBaselineFileFailure(ctx, path, err)
+			}
+			if timeout {
+				// Tag the scope only: the payload, and so the envelope's
+				// fingerprint, stays the one every envelope of path has.
+				row.Scope.Causes = appendUniqueSorted(row.Scope.Causes, contractFileParseTimeout)
+			}
+			rows = append(rows, row)
+			reconstructed[path] = row.Payload
+			return nil
+		}
 		for _, file := range files {
 			if err := yield(ctx); err != nil {
 				return err
 			}
-			if row := prior[file.Path]; row != nil && row.Accepted && contractReceiptIsFailureEnvelope(row) && !slices.Contains(row.Scope.Causes, contractFileParseTimeout) {
+			before := prior[file.Path]
+			current := before != nil && before.Version == contractBoundaryReceiptVersion
+			if before != nil && before.Accepted && contractReceiptIsFailureEnvelope(before) && !slices.Contains(before.Scope.Causes, contractFileParseTimeout) {
 				// An accepted failure envelope stays: the file is excluded, and
 				// its envelope is folded as it stands below. A timeout envelope
-				// is parsed again: its cause was load, not the file's bytes.
+				// is parsed again: its cause was load, not the file's bytes. An
+				// envelope of an earlier version is written again, because a
+				// capture reads the current version only.
+				if !current {
+					if err := exclude(file.Path, false); err != nil {
+						return err
+					}
+				}
 				continue
 			}
 			accepted, err := snapshot.ReadAccepted(ctx, file)
-			if errors.Is(err, graph.ErrContractProjectionStale) {
-				// The file moved after the census: its save owns its receipt.
-				// The chunk folds whatever receipt stands for it at write time.
+			if err != nil && ctx.Err() == nil {
+				// The file moved after the census, and its save owns its receipt,
+				// or it cannot be read. The chunk folds whatever receipt stands
+				// for it at write time.
+				moved := errors.Is(err, graph.ErrContractProjectionStale)
+				if current && !moved && !contractReceiptServes(before, file) {
+					// Its receipt has another policy. Only the stuck repair tries
+					// such a rebuild again, after growing pauses.
+					return contractBaselineFileFailure(ctx, file.Path, err)
+				}
+				if !current && (before != nil || !moved) && kept == nil {
+					kept = &contractBaselineKeptReceiptError{Path: file.Path, State: options.MultiIndexer.contractFileState(ctx, store, repo, file.Path), Err: err}
+				}
 				continue
 			}
 			if err != nil {
@@ -236,11 +378,11 @@ func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options 
 			}
 			idx := &Indexer{config: cfg, registry: options.Registry, repoPrefix: repo, workspaceID: file.WorkspaceID, projectID: file.ProjectID, logger: options.Logger}
 			idx.extractionOptions.Store(&opts)
-			if reuseContractBaselineOverflowReceipt(idx, file, accepted, prior[file.Path]) {
+			if reuseContractBaselineOverflowReceipt(idx, file, accepted, before) {
 				idx.Close()
 				continue // Fold the standing bounded Unknown row, not empty facts.
 			}
-			receipt, reused := reuseContractBaselineCurrentReceipt(idx, file, accepted, prior[file.Path])
+			receipt, reused := reuseContractBaselineCurrentReceipt(idx, file, accepted, before)
 			var collectErr error
 			if !reused {
 				receipt, collectErr = collectContractBaselineAcceptedReceipt(ctx, idx, file, accepted)
@@ -262,23 +404,13 @@ func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options 
 				if !eligible {
 					return contractBaselineFileFailure(ctx, file.Path, collectErr)
 				}
-				// The file's own bytes failed to extract: exclude it as the
-				// cold and incremental paths do, so one file cannot hold the
-				// whole namespace header pending.
-				row, err := contractCoreStoredReceipt(repo, "", contractFailureEnvelopeChange(file.Path))
-				if err != nil {
-					return contractBaselineFileFailure(ctx, file.Path, err)
-				}
-				if timeout {
-					// Tag the scope only: the payload, and so the envelope's
-					// fingerprint, stays the one every envelope of path has.
-					row.Scope.Causes = appendUniqueSorted(row.Scope.Causes, contractFileParseTimeout)
+				// The file's own bytes failed to extract.
+				if err := exclude(file.Path, timeout); err != nil {
+					return err
 				}
 				if options.Logger != nil {
 					options.Logger.Warn("contract baseline: file excluded as a failure envelope", zap.String("repo", repo), zap.String("path", file.Path), zap.Error(collectErr))
 				}
-				rows = append(rows, row)
-				reconstructed[file.Path] = row.Payload
 				continue
 			}
 			row, err := contractCoreStoredReceipt(repo, "", contractCoreInputChange{FilePath: file.Path, Current: &receipt, SourceFingerprint: accepted.SourceFingerprint, Uncertainty: uncertainty})
@@ -371,6 +503,11 @@ func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options 
 			if err := store.BeginContractInputMutationContext(ctx, &pending, next, work); err != nil {
 				return err
 			}
+			if kept != nil {
+				// The baseline stays as it was: it cannot certify a receipt
+				// this rebuild did not renew.
+				return store.AcceptContractInputMutationContext(ctx, next)
+			}
 			return store.AcceptContractInputMutationWithBaselineContext(ctx, next, graph.ContractBoundaryReceiptBaseline{RepoPrefix: repo, Version: contractBoundaryReceiptVersion, Fingerprint: hex.EncodeToString(digest.Sum(nil))})
 		})
 		if err == nil && onAccepted != nil {
@@ -379,7 +516,11 @@ func reconcilePrimaryContractBaselineWithAdmission(ctx context.Context, options 
 		return err
 	}
 	for {
-		if err := admit(accept); !errors.Is(err, errContractBaselineParked) {
+		err := admit(accept)
+		if err == nil && kept != nil {
+			return kept
+		}
+		if !errors.Is(err, errContractBaselineParked) {
 			return err
 		}
 		// The catch-up needs the lane, so wait for it without the lane.
@@ -414,6 +555,56 @@ func (e *contractBaselineFileError) Error() string {
 
 func (e *contractBaselineFileError) Unwrap() error { return e.Err }
 
+// contractBaselineKeptReceiptError reports a rebuild that ended, with its
+// inputs accepted, and left Path without a usable receipt. State is the file's
+// state then.
+type contractBaselineKeptReceiptError struct {
+	Path, State string
+	Err         error
+}
+
+func (e *contractBaselineKeptReceiptError) Error() string {
+	return fmt.Sprintf("contract baseline: the receipt of %s could not be renewed: %v", e.Path, e.Err)
+}
+
+func (e *contractBaselineKeptReceiptError) Unwrap() error { return e.Err }
+
+// contractReceiptServes reports whether a capture can use row for file: it has
+// the version and the policy of this release, or it excludes the file.
+func contractReceiptServes(row *graph.ContractBoundaryReceipt, file ContractFollowupFile) bool {
+	if row == nil || row.Version != contractBoundaryReceiptVersion {
+		return false
+	}
+	if contractReceiptIsFailureEnvelope(row) {
+		return true
+	}
+	policy, _ := contractReceiptOverflowPolicy(row)
+	if receipt, _, err := contractCorePriorReceipt(row, true); err == nil && receipt != nil {
+		policy = receipt.Policy
+	}
+	return policy == file.Policy
+}
+
+// contractFileState names the stored row and the disk content of a file, to
+// tell whether either changed since.
+func (mi *MultiIndexer) contractFileState(ctx context.Context, store *store_sqlite.Store, repo, path string) string {
+	rows, err := store.FileMetasByPathsContext(ctx, repo, []string{path})
+	if err != nil {
+		return "no answer from the store"
+	}
+	row, disk := "no row", "unreadable"
+	if meta, found := rows[path]; found {
+		row = meta.ContentHash
+	}
+	if root := mi.repoRootPath(repo); root != "" {
+		rel := filepath.FromSlash(strings.TrimPrefix(path, repo+"/"))
+		if raw, err := readFileWithinRoot(root, filepath.Join(root, rel)); err == nil {
+			disk = contentHashForSource(raw)
+		}
+	}
+	return row + " " + disk
+}
+
 // contractBaselineFileFailure returns the caller's own context error once its
 // context is done, and otherwise err named with path.
 func contractBaselineFileFailure(ctx context.Context, path string, err error) error {
@@ -444,6 +635,13 @@ func (mi *MultiIndexer) beginContractBaseline(repo string) func() {
 
 func (mi *MultiIndexer) contractBaselineActive(repo string) bool {
 	return mi.contractBaselineOwnerCount(repo) > 0
+}
+
+// contractInputsRenewed reports whether repo's contract inputs, should they be
+// pending, are about to be accepted: a rebuild runs, or the stuck repair, which
+// accepts them after a first index, has it ahead.
+func (mi *MultiIndexer) contractInputsRenewed(repo string) bool {
+	return mi.contractBaselineActive(repo) || mi.contractRepair.Load().renews(repo)
 }
 
 func (mi *MultiIndexer) contractBaselineOwnerCount(repo string) int {

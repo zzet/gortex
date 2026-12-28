@@ -115,6 +115,7 @@ var ToolEffects = map[string]ToolEffect{
 	// Volatile MCP/session controls. These are effectful for introspection but
 	// remain available in planning/read-only mode (see durableToolEffects).
 	"agent_registry":                  EffectSessionWrite,
+	"change_session":                  EffectSessionWrite,
 	"nav":                             EffectSessionWrite,
 	"overlay_delete":                  EffectSessionWrite,
 	"overlay_drop":                    EffectSessionWrite,

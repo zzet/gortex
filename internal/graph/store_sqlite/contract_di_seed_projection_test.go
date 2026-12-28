@@ -36,7 +36,7 @@ func TestContractDISeedProjectionKeepsScalarIdentityAndChecksRelevantPayload(t *
 	require.ElementsMatch(t, full.OwnerRows, seeds.OwnerRows)
 	require.Len(t, seeds.OwnerRows, 2)
 	require.Equal(t, target, seeds.Targets[target.ID])
-	_, err = s.writerDB.Exec(`UPDATE edges SET meta=? WHERE from_id=? AND view_gen=0`, []byte("invalid relevant edge metadata"), local.ID)
+	_, err = s.writerDB.Exec(`UPDATE edges SET meta=? WHERE from_key = (SELECT key FROM symbol_ids WHERE text = ?) AND view_gen=0`, []byte("invalid relevant edge metadata"), local.ID)
 	require.NoError(t, err)
 	seeds, err = graph.CompleteContractDISeedProjection(t.Context(), s, "repo")
 	require.Error(t, err)

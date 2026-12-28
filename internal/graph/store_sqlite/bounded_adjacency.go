@@ -127,23 +127,23 @@ func boundedAdjacencyKindList(count int) string {
 // rows that index already produced.
 
 func boundedOutgoingAdjacencySQL(kindCount int) string {
-	return `SELECT from_id, to_id, kind, file_path, line
+	return `SELECT ` + edgeIdentityTexts + `
 FROM edges INDEXED BY edges_by_from
-WHERE from_id = ? AND kind IN (` + boundedAdjacencyKindList(kindCount) + `) AND view_gen = ?
+WHERE from_key = (SELECT key FROM symbol_ids WHERE text = ?) AND kind IN (` + boundedAdjacencyKindList(kindCount) + `) AND view_gen = ?
 LIMIT ?`
 }
 
 func boundedIncomingAdjacencySQL(kindCount int) string {
-	return `SELECT from_id, to_id, kind, file_path, line
+	return `SELECT ` + edgeIdentityTexts + `
 FROM edges INDEXED BY edges_by_to
-WHERE to_id = ? AND kind IN (` + boundedAdjacencyKindList(kindCount) + `) AND view_gen = ?
+WHERE to_key = (SELECT key FROM symbol_ids WHERE text = ?) AND kind IN (` + boundedAdjacencyKindList(kindCount) + `) AND view_gen = ?
 LIMIT ?`
 }
 
 func boundedOutgoingSiteAdjacencySQL(kindCount int) string {
-	return `SELECT from_id, to_id, kind, file_path, line
+	return `SELECT ` + edgeIdentityTexts + `
 FROM edges INDEXED BY edges_by_from_line_kind
-WHERE from_id = ? AND line = ? AND kind IN (` + boundedAdjacencyKindList(kindCount) + `) AND view_gen = ?
+WHERE from_key = (SELECT key FROM symbol_ids WHERE text = ?) AND line = ? AND kind IN (` + boundedAdjacencyKindList(kindCount) + `) AND view_gen = ?
 LIMIT ?`
 }
 

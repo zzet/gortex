@@ -80,9 +80,13 @@ type FileRisk struct {
 	// Symbols counts the changed symbols in this file with impact data;
 	// Uncovered counts how many of them have no covering test. A test
 	// file's own symbols are never counted as uncovered — they are the
-	// coverage.
-	Symbols   int `json:"symbols,omitempty"`
-	Uncovered int `json:"uncovered,omitempty"`
+	// coverage. CoverageIncomplete is true when every uncovered changed
+	// symbol in the file carries a graph coverage_incomplete caveat (e.g.
+	// unresolved callers or weak usage evidence), capping blast-radius
+	// escalation at REVIEW rather than BLOCK.
+	Symbols            int  `json:"symbols,omitempty"`
+	Uncovered          int  `json:"uncovered,omitempty"`
+	CoverageIncomplete bool `json:"coverage_incomplete,omitempty"`
 
 	// RiskDriver explains the symbol that determines a HIGH or CRITICAL tier.
 	// It need not be the symbol with the widest total reach (Affected above).
@@ -141,7 +145,7 @@ func computeVerdict(findings []Finding, fileRisk []FileRisk) Verdict {
 	}
 	for _, fr := range fileRisk {
 		v := FromRisk(analysis.RiskLevel(fr.Risk))
-		if fr.Symbols > 0 && fr.Uncovered == 0 && verdictRank(v) > verdictRank(VerdictReview) {
+		if fr.Symbols > 0 && (fr.Uncovered == 0 || fr.CoverageIncomplete) && verdictRank(v) > verdictRank(VerdictReview) {
 			v = VerdictReview
 		}
 		worst = worseVerdict(worst, v)
@@ -189,6 +193,10 @@ func worseVerdict(a, b Verdict) Verdict {
 // a test function needs no test of its own, so counting one as missing is a
 // demand that can never be met.
 func rankFileRisk(diff *analysis.DiffResult, impact map[string]*analysis.ImpactResult, findings []Finding, repoPrefix string, coverageKnown bool) []FileRisk {
+	return rankFileRiskWithGraph(nil, diff, impact, findings, repoPrefix, coverageKnown)
+}
+
+func rankFileRiskWithGraph(g graph.ZeroEdgeReader, diff *analysis.DiffResult, impact map[string]*analysis.ImpactResult, findings []Finding, repoPrefix string, coverageKnown bool) []FileRisk {
 	// Two vocabularies reach this function and they overlap, so each input is
 	// normalized by its own domain instead of through one shared strip.
 	// ChangedSymbol.FilePath is a graph node key; findings and ChangedFiles are
@@ -217,13 +225,14 @@ func rankFileRisk(diff *analysis.DiffResult, impact map[string]*analysis.ImpactR
 	byFile := map[string]string{}
 	findingCount := map[string]int{}
 	type coverage struct {
-		affected        int
-		inferred        int
-		unverified      bool
-		symbols         int
-		uncovered       int
-		driver          *FileRiskDriver
-		uncoveredByKind map[string]int
+		affected            int
+		inferred            int
+		unverified          bool
+		symbols             int
+		uncovered           int
+		uncoveredIncomplete int
+		driver              *FileRiskDriver
+		uncoveredByKind     map[string]int
 	}
 	coverByFile := map[string]*coverage{}
 
@@ -300,6 +309,9 @@ func rankFileRisk(diff *analysis.DiffResult, impact map[string]*analysis.ImpactR
 					// blast-radius tier — only the coverage debt is dropped.
 					if !analysis.IsTestFile(file) && (ir == nil || len(ir.TestFiles) == 0) {
 						cov.uncovered++
+						if g != nil && cs.ID != "" && graph.ClassifyZeroEdge(g, cs.ID) == graph.ZeroEdgeCoverageIncomplete {
+							cov.uncoveredIncomplete++
+						}
 						if cov.uncoveredByKind == nil {
 							cov.uncoveredByKind = make(map[string]int)
 						}
@@ -343,6 +355,7 @@ func rankFileRisk(diff *analysis.DiffResult, impact map[string]*analysis.ImpactR
 			row.UnverifiedParameterType = cov.unverified
 			row.Symbols = cov.symbols
 			row.Uncovered = cov.uncovered
+			row.CoverageIncomplete = cov.uncovered > 0 && cov.uncoveredIncomplete == cov.uncovered
 			row.RiskDriver = cov.driver
 			if riskRank(risk) >= riskRank(string(analysis.RiskHigh)) {
 				row.UncoveredByKind = cov.uncoveredByKind

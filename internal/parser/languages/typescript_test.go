@@ -1195,14 +1195,14 @@ func TestTSExtractor_NamedFunctionExpression(t *testing.T) {
 			file:    "adapter.ts",
 			src:     "export default isHttpAdapterSupported && function httpAdapter(config: Config) {\n  return config;\n};\n",
 			want:    "httpAdapter",
-			wantSig: "function httpAdapter()",
+			wantSig: "function httpAdapter(config: Config)",
 		},
 		{
 			name:    "const initializer",
 			file:    "wrap.ts",
 			src:     "const wrapped = function inner(a: number) {\n  return a;\n};\n",
 			want:    "inner",
-			wantSig: "function inner()",
+			wantSig: "function inner(a: number)",
 		},
 		{
 			name:    "var initializer",
@@ -1223,7 +1223,7 @@ func TestTSExtractor_NamedFunctionExpression(t *testing.T) {
 			file:    "cjs.ts",
 			src:     "module.exports = function createServer(opts: Options) {\n  return opts;\n};\n",
 			want:    "createServer",
-			wantSig: "function createServer()",
+			wantSig: "function createServer(opts: Options)",
 		},
 		{
 			name:    "tsx grammar",
@@ -1268,4 +1268,27 @@ module.exports = function () {
 	result, err := e.Extract("anon.ts", src)
 	require.NoError(t, err)
 	assert.Empty(t, nodesOfKind(result.Nodes, graph.KindFunction))
+}
+
+func TestTSExtractor_BareDecoratorIsACall(t *testing.T) {
+	// `@name` calls the decorator with its target, the same call that
+	// `@name(...)` already records.
+	src := []byte(`function _sealed(c: any) { return c }
+
+@_sealed
+export class Box {
+  @_sealed
+  m() {}
+}
+`)
+	result, err := NewTypeScriptExtractor().Extract("box.ts", src)
+	require.NoError(t, err)
+
+	n := 0
+	for _, ed := range result.Edges {
+		if ed.Kind == graph.EdgeCalls && ed.From == "box.ts" && ed.To == "unresolved::_sealed" {
+			n++
+		}
+	}
+	assert.Equal(t, 2, n, "class and method decorators are both call sites")
 }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/llm"
@@ -15,6 +16,13 @@ import (
 func TestNew_UnknownProvider(t *testing.T) {
 	if _, err := New(llm.Config{Provider: "bogus"}.ApplyDefaults()); err == nil {
 		t.Fatal("expected error for an unknown provider")
+	}
+}
+
+func TestNew_RetiredPresetNamesItsReplacement(t *testing.T) {
+	_, err := New(llm.Config{Provider: "uberllm"}.ApplyDefaults())
+	if err == nil || !strings.Contains(err.Error(), "martllm") || !strings.Contains(err.Error(), "upgrade-v0.64.15.md") {
+		t.Fatalf("a removed preset must name its replacement and the upgrade guide, got %v", err)
 	}
 }
 

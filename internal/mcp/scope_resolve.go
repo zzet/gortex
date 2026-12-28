@@ -85,6 +85,23 @@ func (s *Server) resolveScopeForRequest(ctx context.Context, req mcp.CallToolReq
 	return s.excludeBareOwnerRepos(ctx, resolved), nil
 }
 
+// resolveRepoScope resolves the scope of one repository prefix, for a caller
+// that reads no scope arguments. It applies the session's boundary as
+// resolveScopeForRequest does; an empty prefix takes the intent's default.
+func (s *Server) resolveRepoScope(ctx context.Context, prefix string, intent ToolIntent) (ResolvedScope, error) {
+	var resolved ResolvedScope
+	var err error
+	if sessWS, sessProj, bound := s.sessionScope(ctx); bound {
+		resolved, err = s.resolveBoundSessionScope(ctx, sessWS, sessProj, "", "", prefix, "", "", nil, intent, prefix != "", false)
+	} else {
+		resolved, err = s.resolveUnboundScope(ctx, "", "", prefix, "", "", nil, intent, prefix != "", false)
+	}
+	if err != nil {
+		return ResolvedScope{}, err
+	}
+	return s.excludeBareOwnerRepos(ctx, resolved), nil
+}
+
 func normalizeToolIntent(intent ToolIntent, toolName string) ToolIntent {
 	switch intent {
 	case IntentLocate, IntentReach, IntentAnalyze:
@@ -404,6 +421,22 @@ func scopeZeroNote(scope ResolvedScope, outside int) string {
 	default:
 		return fmt.Sprintf("0 results within the active scope (%s) — widen with repo:\"*\" or pass an explicit repo:/project:", label)
 	}
+}
+
+// scopeZeroNoteWithRoot adds the searched checkout to the widening guidance. No
+// other field of a request without a view names it, so a zero for text that only
+// a linked worktree holds would read as absence.
+func (s *Server) scopeZeroNoteWithRoot(ctx context.Context, scope ResolvedScope) string {
+	note := scopeZeroNote(scope, -1)
+	if s.multiIndexer == nil || len(scope.RepoAllow) != 1 || requestViewFromContext(ctx) != nil {
+		return note
+	}
+	for repo := range scope.RepoAllow {
+		if root, ok := s.multiIndexer.RepoRoot(repo); ok {
+			note += fmt.Sprintf("; searched the checkout at %s — for a linked worktree pass view:{kind:\"worktree\",path:\"/path/to/worktree\"}", root)
+		}
+	}
+	return note
 }
 
 func withScopeResult(res *mcp.CallToolResult, err error, scope ResolvedScope) (*mcp.CallToolResult, error) {

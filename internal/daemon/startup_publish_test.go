@@ -14,6 +14,10 @@ func TestStartupMetadataControlDoesNotRequireController(t *testing.T) {
 	reply := s.handleControl(context.Background(), nil, ControlRequest{Kind: ControlSearchSymbols})
 	require.Equal(t, ErrRepoLoading, reply.ErrorCode)
 	require.True(t, reply.Retryable)
+	s.StartupProgress = func() string { return "copying edges, 30%" }
+	reply = s.handleControl(context.Background(), nil, ControlRequest{Kind: ControlStatus})
+	require.Equal(t, ErrRepoLoading, reply.ErrorCode)
+	require.Contains(t, reply.ErrorMsg, "copying edges, 30%")
 	require.True(t, s.handleControl(context.Background(), nil, ControlRequest{Kind: ControlShutdown}).OK)
 	require.NoError(t, s.Shutdown())
 }
