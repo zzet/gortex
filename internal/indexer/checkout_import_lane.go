@@ -329,28 +329,39 @@ func (b *SparseGenerationBuilder) importHandleEnrichmentReady(ctx context.Contex
 	return b.importEnrichmentProvidersReady(ctx, req, languages)
 }
 
-// importPreparationHint is sampled outside the physical lane under cycleMu.
-// It recognizes both the first large dirty set and a partial import. It grants
-// no mutation authority: prepareImportPreamble retains/validates the complete
-// ancestry and its live reentry fence confirms route, correction epochs and
-// source; every fallback or route mutation reacquires ordinary admission.
-func (c *CheckoutCoordinator) importPreparationHint(ctx context.Context) bool {
+// workingTreeHint is sampled outside the physical lane under cycleMu, for a
+// cycle that has only a working tree to build: HEAD is what the route says.
+//
+// large recognizes both the first large dirty set and a partial import. It
+// grants no mutation authority: prepareImportPreamble retains/validates the
+// complete ancestry and its live reentry fence confirms route, correction
+// epochs and source; every fallback or route mutation reacquires ordinary
+// admission.
+//
+// save is a small change in a checkout that somebody has asked about. It takes
+// the lane before the background work of other checkouts, like an edit through
+// Gortex. A commit, a branch switch or a pull is never one.
+func (c *CheckoutCoordinator) workingTreeHint(ctx context.Context) (large, save bool) {
 	if c.builder == nil || c.gate == nil || ctx.Err() != nil {
-		return false
+		return false, false
 	}
 	sample, err := c.cycleSample(ctx)
 	if err != nil || sample.HeadTree == "" {
-		return false
+		return false, false
 	}
 	route, found, err := c.catalog.GetCheckoutRoute(ctx, c.checkoutID)
 	if err != nil || !found || route.State != store_sqlite.RouteActive || route.CommitGenerationID <= 0 || route.DirtyGenerationID <= 0 {
-		return false
+		return false, false
 	}
 	commit, found, err := c.catalog.GetViewGeneration(ctx, route.CommitGenerationID)
-	if err != nil || !found || !servableGeneration(commit.State) || commit.OwnerKind != checkoutLayerOwnerKind || commit.GenerationKind != CommitLayerGenerationKind || commit.BaseGenerationID <= 0 || commit.TreeOID != sample.HeadTree {
-		return false
+	if err != nil || !found || !servableGeneration(commit.State) || commit.OwnerKind != checkoutLayerOwnerKind || commit.GenerationKind != CommitLayerGenerationKind || commit.TreeOID != sample.HeadTree {
+		return false, false
 	}
-	return ctx.Err() == nil && (len(sample.Entries) > importInteractivePaths || c.importInProgress(ctx, route.DirtyGenerationID))
+	many := len(sample.Entries) > importInteractivePaths || c.importInProgress(ctx, route.DirtyGenerationID)
+	if ctx.Err() != nil {
+		return false, false
+	}
+	return many && commit.BaseGenerationID > 0, !many && c.used.Load() && c.commitLayerCurrent.Load()
 }
 
 // privateImportLaneContext starts the same cancellable cycle lineage without

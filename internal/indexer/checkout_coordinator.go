@@ -809,6 +809,9 @@ type CheckoutCoordinator struct {
 	// checkout needs, as far as the last cycle that looked could tell; false
 	// until the first one did.
 	commitLayerCurrent atomic.Bool
+	// used is whether somebody has asked about this checkout, or edited it
+	// through Gortex, since the daemon started.
+	used atomic.Bool
 	// commitLayerDone withdraws the note of a commit layer this checkout has
 	// to build, nil without one (noteCommitLayer).
 	commitLayerMu   sync.Mutex
@@ -1799,18 +1802,28 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 	defer c.cycleMu.Unlock()
 	// A hint changes only read-only preparation admission; live reentry still
 	// confirms route, source and immutable ancestry before any payload mutation.
-	earlyImport := priority == ViewBuildBackground && c.importPreparationHint(ctx)
+	var earlyImport, save bool
+	if priority == ViewBuildBackground {
+		earlyImport, save = c.workingTreeHint(ctx)
+	}
 	laneQueued := time.Now()
 	laneBefore := c.gate.Stats()
 	kind := "poll"
-	if through != 0 {
+	var demand chan struct{}
+	switch {
+	case through != 0:
 		kind = "refresh_ticket"
-	} else if selection {
+	case save:
+		// Only its place in the queue is that of an edit. The rest of the
+		// cycle stays as it is without a ticket.
+		kind, demand = "save", make(chan struct{}, 1)
+		demand <- struct{}{}
+	case selection:
 		kind = "selection"
 	}
 	ctx = c.gate.withAttempt(ctx, kind, c.checkoutID, c.selectionRequests())
 	laneCtx, finishQueue := c.mutationYieldableQueue(ctx, priority)
-	release, err := c.gate.AcquireAdmittedForFamily(laneCtx, priority, nil, c.ticketDemand.Load, c.familyID)
+	release, err := c.gate.AcquireAdmittedForFamily(laneCtx, priority, demand, c.ticketDemand.Load, c.familyID)
 	if finishQueue() && ctx.Err() == nil {
 		if release != nil {
 			release()
@@ -1874,17 +1887,19 @@ func (c *CheckoutCoordinator) cycle(ctx context.Context) (walPaused, notStarted 
 	}
 	if priority == ViewBuildBackground {
 		// Always armed: a background cycle gives the lane up to every
-		// interactive build, however often it has yielded. Its work is
-		// bounded so it still completes between edits (a large working tree
-		// is built in batches that survive a yield), whereas a cycle that
-		// stopped yielding held other checkouts' edits for its whole build
-		// (live: 95 s and 313 s behind a 389-file working tree).
+		// interactive build. The build of a working tree does so however
+		// often it has yielded: it is bounded and still completes between
+		// edits (a large working tree is built in batches that survive a
+		// yield), whereas a cycle that stopped yielding held other checkouts'
+		// edits for its whole build (live: 95 s and 313 s behind a 389-file
+		// working tree). A commit layer is one long build, so past
+		// maxViewBuildYields it finishes one part before it gives way.
 		if earlyImport {
 			// Keep one cancellation lineage while private work is off lane.
 			// Ordinary fallback re-arms this same lineage on live reentry.
 			ctx, laneYield = privateImportLaneContext(ctx)
 		} else {
-			ctx, laneYield = armBackgroundLaneYield(ctx, c.gate, 0)
+			ctx, laneYield = armBackgroundLaneYield(ctx, c.gate, c.commitLayerYields())
 		}
 		defer laneYield.close()
 		defer c.gate.letLaneGo(attemptFrom(ctx))
@@ -2108,6 +2123,15 @@ func (c *CheckoutCoordinator) backgroundLaneYields() int {
 	return c.laneYields
 }
 
+// commitLayerYields is backgroundLaneYields for a cycle that has a commit layer
+// to build, and 0 for any other.
+func (c *CheckoutCoordinator) commitLayerYields() int {
+	if c.commitLayerCurrent.Load() {
+		return 0
+	}
+	return c.backgroundLaneYields()
+}
+
 // resetBackgroundLaneYields records a background cycle that ran to an outcome.
 func (c *CheckoutCoordinator) resetBackgroundLaneYields() {
 	c.mu.Lock()
@@ -2132,6 +2156,10 @@ func (c *CheckoutCoordinator) yieldedCycle(ctx context.Context, out CheckoutCycl
 	c.laneYields++
 	yields := c.laneYields
 	c.mu.Unlock()
+	policy := "always_preemptible"
+	if c.commitLayerYields() >= maxViewBuildYields {
+		policy = "after_one_part"
+	}
 	if out.Err != nil && !errors.Is(out.Err, context.Canceled) {
 		// Not necessarily the cancel itself (a wrapped build error, say);
 		// logged so a real failure hidden behind the yield stays visible.
@@ -2147,7 +2175,7 @@ func (c *CheckoutCoordinator) yieldedCycle(ctx context.Context, out CheckoutCycl
 		zap.String("checkout", c.checkoutID),
 		zap.String("yielded_to", laneYieldedToInteractive),
 		zap.Int("consecutive_yields", yields),
-		zap.String("yield_policy", "always_preemptible"),
+		zap.String("yield_policy", policy),
 		zap.Bool("dirty_built", out.DirtyBuilt),
 		zap.Bool("commit_built", out.CommitBuilt))
 	c.logger.Info("checkout coordinator: background build yielded to interactive demand", fields...)
