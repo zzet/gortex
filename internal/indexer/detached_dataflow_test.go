@@ -333,6 +333,27 @@ func extensionOnlySources(lines int, declared bool) map[string]string {
 	return map[string]string{"a/ext.swift": swift, "a/spec.cpp": cpp}
 }
 
+func TestWorkingTreeLayersReplaceLinksOfTypesAFileOnlyExtends(t *testing.T) {
+	tree := map[string]string{
+		"a/ext.swift": extensionOnlySources(0, true)["a/ext.swift"],
+		"a/p.swift":   "protocol P {}\n",
+	}
+	f := newCoordinatorFixtureWithTree(t, tree)
+	c := f.inertCoordinator(t, CheckoutCoordinatorConfig{})
+	c.compaction.quiet = -1
+	coordinatorReconcile(t, c)
+	h := &replayHarness{f: f, c: c, sampleLimit: 40, clean: func(t *testing.T, label string) (graph.Reader, func()) {
+		store := builderOpenStore(t, label)
+		builderIndex(t, store, f.worktree)
+		return store, nil
+	}}
+	o := newReplayOriginals(f.worktree)
+	h.run(t, []replayStep{
+		replayAddFile(o, "a/ext.swift", extensionOnlySources(1, true)["a/ext.swift"]),
+		replayAddFile(o, "a/ext.swift", extensionOnlySources(0, false)["a/ext.swift"]),
+	})
+}
+
 func allEdgeRows(r graph.Reader) []string {
 	var rows []string
 	for _, e := range r.AllEdges() {
