@@ -589,6 +589,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// casts, path / static access, derive attributes) the declaration-only
 	// type-use pass above does not cover. Owner attribution reuses the same
 	// funcRanges line map (file-node fallback).
+	emitRustMacroModules(root, filePath, fileID, src, result, seen)
 	emitRustReferenceForms(root, funcRanges, fileID, filePath, src, result)
 	module := collectRustStdModule(root, funcRanges, src)
 	emitRustVariantUses(root, fileID, filePath, module, result)
@@ -1642,6 +1643,10 @@ func (e *RustExtractor) emitNamed(m parser.QueryResult, kind, filePath, fileID s
 	}
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
+	}
+
+	if findEnclosingRustContainer(def.Node, "block") != nil {
+		meta["rust_block_local"] = true
 	}
 
 	// An associated const belongs to its impl or trait. Emitting it at

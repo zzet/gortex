@@ -65,6 +65,7 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 	// type-param is spelled with the same `type_identifier` node as a real
 	// type, so only the declaration site distinguishes them.
 	typeParams := rustDeclaredTypeParams(root, src)
+	values := rustValueUses{src: src, result: result, seen: seen}
 
 	owner := func(line int) string {
 		if id := findEnclosingFunc(funcRanges, line); id != "" {
@@ -122,11 +123,18 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 		line := int(n.StartPoint().Row) + 1
 		switch n.Type() {
 
+		case "use_declaration":
+			values.emitUseReferences(n, owner(line))
+			return false // the use tree's own segments are not further reads
+
 		case "struct_expression":
-			// `Foo { field: .. }` — the type is the first child.
-			if tn := n.NamedChild(0); tn != nil &&
-				(tn.Type() == "type_identifier" || tn.Type() == "scoped_type_identifier" || tn.Type() == "generic_type") {
-				emitInstantiate(owner(line), tn.Content(src), line)
+			if name := n.ChildByFieldName("name"); name != nil {
+				values.emit(name, graph.EdgeInstantiates, owner(line), line)
+			}
+
+		case "identifier":
+			if rustValueOperand(n) {
+				values.emit(n, graph.EdgeReferences, owner(line), line)
 			}
 
 		case "call_expression":
@@ -151,6 +159,11 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 				// view (EdgeInstantiates); any other associated function is
 				// a static-access reference. The base extractor's call pass
 				// already emits the EdgeCalls for the method itself.
+				if rustVariantScopedClaim(fn, src) {
+					if _, claimed := values.variantPath(fn, fn.Content(src)); claimed {
+						break
+					}
+				}
 				recv := rustScopedReceiverType(fn, src)
 				if recv == "" {
 					break
@@ -218,6 +231,19 @@ func emitRustReferenceForms(root *sitter.Node, funcRanges []funcRange, fileID, f
 			// second row at this site would overwrite its owner metadata.
 			if p := n.Parent(); isRustCalleePath(n) || p != nil && p.Type() == "impl_item" {
 				break
+			}
+			if p := n.Parent(); p != nil && p.Type() == "struct_expression" {
+				break // the literal's values edge carries its exact parent type
+			}
+			// A value operand owns both the member and the type. Tuples,
+			// patterns and local heads still need the variant pass below.
+			if n.Type() == "scoped_identifier" && values.emit(n, graph.EdgeReferences, owner(line), line) {
+				break
+			}
+			if rustVariantScopedClaim(n, src) {
+				if _, claimed := values.variantPath(n, n.Content(src)); claimed {
+					break
+				}
 			}
 			if name := rustPathAccessType(n, src); name != "" {
 				emitRef(owner(line), name, "static_access", line)
