@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -166,6 +167,7 @@ func (idx *Indexer) parkPythonReexportDependents(changes []resolver.PythonReexpo
 	// A deletion parks before the batch's own files are read, so a caller
 	// saved in it sees these references open: they are no carry-over.
 	batch.recordPythonReexportNames(parked)
+	idx.notePythonReexportReaders(callers)
 	batch.recordExportsChanged()
 	batch.recordDropped(idx.applyParkingReindexes(moves))
 	return appendUniqueSorted(nil, callers...)
@@ -190,7 +192,7 @@ func boundThroughChangedReexport(e *graph.Edge, changed map[string]struct{}) boo
 // One the resolver bound to another repository's definition (CrossRepo) is
 // still this repository's to park.
 func (idx *Indexer) ownReference(e *graph.Edge) bool {
-	return idx.repoPrefix == "" || strings.HasPrefix(e.FilePath, idx.repoPrefix+"/")
+	return idx.ownGraphPath(e.FilePath)
 }
 
 // parkPythonReexportReference puts e back on the unresolved target it was
@@ -223,7 +225,7 @@ func (idx *Indexer) wakePythonReexportDependents(changes []resolver.PythonReexpo
 		return nil, nil
 	}
 	var moves []graph.EdgeReindex
-	var callers []string
+	var callers, readers []string
 	var names map[string]struct{}
 	var reexporters map[string][]pythonReexporter
 	for _, ch := range changes {
@@ -233,7 +235,7 @@ func (idx *Indexer) wakePythonReexportDependents(changes []resolver.PythonReexpo
 		if reexporters == nil {
 			reexporters = idx.pythonReexportersByName() // one read for every change
 		}
-		ids, spelled := idx.pythonReexportPlaceholders(ch.Init, ch.Added, reexporters)
+		ids, named, spelled := idx.pythonReexportPlaceholders(ch.Init, ch.Added, reexporters)
 		if names == nil {
 			names = make(map[string]struct{}, len(spelled))
 		}
@@ -241,10 +243,23 @@ func (idx *Indexer) wakePythonReexportDependents(changes []resolver.PythonReexpo
 			names[name] = struct{}{}
 		}
 		changed := map[string]struct{}{ch.Init.ID: {}}
+		spellsName := make(map[string]bool, len(named))
+		for _, id := range named {
+			spellsName[id] = true
+		}
 		refs := graph.InEdgesByNodeIDsOfKinds(idx.graph, ids, []graph.EdgeKind{graph.EdgeCalls, graph.EdgeImports})
 		for _, id := range ids {
 			for _, e := range refs[id] {
-				if !graph.PyReexportWaits(e.To) || !boundThroughChangedReexport(e, changed) || !idx.ownReference(e) {
+				if !graph.PyReexportWaits(e.To) || !idx.ownReference(e) {
+					continue
+				}
+				if !boundThroughChangedReexport(e, changed) {
+					// One that never bound through it, such as a name of a
+					// line whose edge another reference kept, or one added
+					// while it was missing: read again, its file decides it.
+					if spellsName[id] && stringMeta(e.Meta, graph.PyReexportStubMeta) == "" {
+						readers = append(readers, e.FilePath)
+					}
 					continue
 				}
 				if !graph.IsUnresolvedTarget(e.To) {
@@ -256,6 +271,7 @@ func (idx *Indexer) wakePythonReexportDependents(changes []resolver.PythonReexpo
 			}
 		}
 	}
+	idx.notePythonReexportReaders(append(callers, readers...))
 	if len(moves) > 0 {
 		batch.recordExportsChanged()
 		batch.recordDropped(idx.applyParkingReindexes(moves))
@@ -284,7 +300,7 @@ func (b *reparsePendingEnrichmentBatch) recordPythonReexportNames(names map[stri
 // or not (`from pkg.sub import fetch` in other/__init__.py), so the packages
 // that do are followed, as far as the resolver follows re-exports. spelled
 // lists the names found on the way.
-func (idx *Indexer) pythonReexportPlaceholders(init *graph.Node, names []string, reexporters map[string][]pythonReexporter) (ids, spelled []string) {
+func (idx *Indexer) pythonReexportPlaceholders(init *graph.Node, names []string, reexporters map[string][]pythonReexporter) (ids, named, spelled []string) {
 	type exported struct{ dir, name string }
 	dir := idx.repoRelativeDir(init.FilePath)
 	work := make([]exported, 0, len(names))
@@ -300,7 +316,8 @@ func (idx *Indexer) pythonReexportPlaceholders(init *graph.Node, names []string,
 			}
 			seen[w] = true
 			spelled = append(spelled, w.name)
-			ids = append(ids, idx.pythonPackagePlaceholders(w.dir, w.name)...)
+			all, own := idx.pythonPackagePlaceholders(w.dir, w.name)
+			ids, named = append(ids, all...), append(named, own...)
 			for _, r := range reexporters[w.name] {
 				if r.dir != w.dir && pythonReexportSourceIs(r.source, w.dir) {
 					next = append(next, exported{r.dir, r.as})
@@ -309,7 +326,7 @@ func (idx *Indexer) pythonReexportPlaceholders(init *graph.Node, names []string,
 		}
 		work = next
 	}
-	return appendUniqueSorted(nil, ids...), appendUniqueSorted(nil, spelled...)
+	return appendUniqueSorted(nil, ids...), appendUniqueSorted(nil, named...), appendUniqueSorted(nil, spelled...)
 }
 
 // pythonReexporter is one re-export of an __init__.py: the package dir that
@@ -353,24 +370,36 @@ const pythonReexportMaxDepth = 8
 // layout imports `pkg.sub` from `src/pkg/sub`): its extern placeholder, the
 // external terminal the resolver falls back to, and the per-package
 // external-call node that terminal becomes.
-func (idx *Indexer) pythonPackagePlaceholders(dir, name string) []string {
-	ids := []string{graph.UnresolvedMarker + "extern::./" + dir + "::" + name}
+//
+// named are those of them that spell the name with the package
+// (`external-call::dep::pkg.sub.fetch`), which a reference to another
+// package's name cannot wait on; the rest (`external-call::stdlib::pkg` for
+// `pkg.fetch()`) are shared by every name of the package.
+func (idx *Indexer) pythonPackagePlaceholders(dir, name string) (ids, named []string) {
+	named = []string{graph.UnresolvedMarker + "extern::./" + dir + "::" + name}
 	parts := strings.Split(dir, "/")
 	for i := range parts {
 		module := strings.Join(parts[i:], ".")
-		for _, imported := range []string{module, module + "." + name} {
-			ids = append(ids, graph.UnresolvedMarker+"extern::"+imported+"::"+name)
-			for _, eco := range []string{"dep", "stdlib"} {
-				ids = append(ids, eco+"::"+imported+"::"+name, "external-call::"+eco+"::"+imported)
-			}
+		ids = append(ids, graph.UnresolvedMarker+"extern::"+module+"::"+name)
+		for _, eco := range []string{"dep", "stdlib"} {
+			ids = append(ids, eco+"::"+module+"::"+name, "external-call::"+eco+"::"+module)
+		}
+		full := module + "." + name
+		named = append(named, graph.UnresolvedMarker+"extern::"+full+"::"+name)
+		for _, eco := range []string{"dep", "stdlib"} {
+			named = append(named, eco+"::"+full+"::"+name, "external-call::"+eco+"::"+full)
 		}
 	}
+	ids = append(ids, named...)
 	if idx.repoPrefix != "" {
 		for _, id := range ids[:len(ids):len(ids)] {
 			ids = append(ids, idx.repoPrefix+"::"+id)
 		}
+		for _, id := range named[:len(named):len(named)] {
+			named = append(named, idx.repoPrefix+"::"+id)
+		}
 	}
-	return ids
+	return ids, named
 }
 
 // pythonReexportSourceIs reports whether a re-export source
@@ -387,4 +416,60 @@ func pythonReexportSourceIs(src, dir string) bool {
 func stringValue(v any) string {
 	s, _ := v.(string)
 	return s
+}
+
+// notePythonReexportReaders keeps the files of the references a save parked
+// or woke, to be read again from source before the batch ends. The graph
+// keeps one edge for the references of a function that land on one
+// definition on one line (`fetch(x) + load(y)` with fetch re-exporting load,
+// or two names re-exporting it), and the stamps of only one of them, so
+// moving that edge cannot stand for the others. Read again, the file has
+// every reference back and decides its links as a fresh index does.
+func (idx *Indexer) notePythonReexportReaders(files []string) {
+	for _, file := range files {
+		if file == "" || !idx.ownGraphPath(file) { // another repository's save decides its own
+			continue
+		}
+		if idx.pythonReexportReaders == nil {
+			idx.pythonReexportReaders = make(map[string]struct{})
+		}
+		idx.pythonReexportReaders[file] = struct{}{}
+	}
+}
+
+func (idx *Indexer) ownGraphPath(file string) bool {
+	return idx.repoPrefix == "" || strings.HasPrefix(file, idx.repoPrefix+"/")
+}
+
+// readersOfPythonReexports returns the absolute paths of the files
+// notePythonReexportReaders kept that are still on disk, and has them read
+// again whatever their fingerprints say, without their prior links, like the
+// importers of a deleted file (deletion_importers.go).
+func (idx *Indexer) readersOfPythonReexports() []string {
+	kept := idx.pythonReexportReaders
+	idx.pythonReexportReaders = nil
+	if len(kept) == 0 {
+		return nil
+	}
+	prefix := ""
+	if idx.repoPrefix != "" {
+		prefix = idx.repoPrefix + "/"
+	}
+	readers := make(map[string]struct{}, len(kept))
+	for file := range kept {
+		abs := filepath.Clean(filepath.Join(idx.rootPath, filepath.FromSlash(strings.TrimPrefix(file, prefix))))
+		if idx.importerOnDisk(abs) {
+			readers[abs] = struct{}{}
+		}
+	}
+	if len(readers) == 0 {
+		return nil
+	}
+	forced := maps.Clone(readers)
+	maps.Copy(forced, idx.forcedReparse)
+	idx.forcedReparse = forced
+	required := maps.Clone(readers)
+	maps.Copy(required, idx.passMustRead)
+	idx.passMustRead = required
+	return slices.Sorted(maps.Keys(readers))
 }

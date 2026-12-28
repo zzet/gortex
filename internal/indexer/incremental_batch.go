@@ -395,6 +395,7 @@ func (idx *Indexer) reindexIncrementalStalePass(
 	var plan DerivedInvalidationPlan
 	var reparsed, failed, versionChanged []string
 	var read []string // the files of the pass, also those that a stop has left out
+	defer func() { idx.pythonReexportReaders = nil }()
 	for start, withImporters := 0, false; ; {
 		if idx.passStopped != nil && idx.passStopped() {
 			read = append(read, files...)
@@ -403,6 +404,11 @@ func (idx *Indexer) reindexIncrementalStalePass(
 		if start == len(files) && !withImporters {
 			withImporters = true
 			files = append(files[:start:start], idx.importersOfAddedFiles(append(read, files...))...)
+			for _, reader := range idx.readersOfPythonReexports() {
+				if !slices.Contains(files[start:], reader) {
+					files = append(files, reader)
+				}
+			}
 		}
 		if start == len(files) {
 			break

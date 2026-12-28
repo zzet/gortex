@@ -774,6 +774,57 @@ func TestPythonReexportEachSaveMatchesFreshIndex(t *testing.T) {
 				"app/use.py":        "from more import get\n\n\ndef use():\n    return get(\"u\")\n",
 			},
 			steps: []map[string]string{{"pkg/sub/__init__.py": "# fetch is gone\n"}, {"pkg/sub/__init__.py": sub}}},
+		// The graph keeps one edge for the references of a function that land
+		// on one definition on one line, so the file is read again.
+		{name: "a re-exported and a direct call on one line",
+			files: map[string]string{
+				"app/use.py": "from pkg.sub import fetch\nfrom pkg.sub.impl import load\n\n\ndef use():\n    return fetch(\"u\") + load(\"v\")\n",
+			},
+			steps: []map[string]string{{"pkg/sub/__init__.py": "# fetch is gone\n"}, {"pkg/sub/__init__.py": sub}}},
+		{name: "a direct and a re-exported call on one line",
+			files: map[string]string{
+				"app/use.py": "from pkg.sub import fetch\nfrom pkg.sub.impl import load\n\n\ndef use():\n    return load(\"v\") + fetch(\"u\")\n",
+			},
+			steps: []map[string]string{{"pkg/sub/__init__.py": "# fetch is gone\n"}, {"pkg/sub/__init__.py": sub}}},
+		{name: "two names of one definition on one line",
+			files: map[string]string{
+				"pkg/sub/__init__.py": sub + "from .impl import load as get\n",
+				"app/use.py":          "from pkg.sub import fetch, get\n\n\ndef use():\n    return fetch(\"u\") + get(\"v\")\n",
+			},
+			steps: []map[string]string{
+				{"pkg/sub/__init__.py": "# both are gone\n"},
+				{"pkg/sub/__init__.py": sub + "from .impl import load as get\n"},
+				{"pkg/sub/__init__.py": sub},
+				{"pkg/sub/__init__.py": sub + "from .impl import load as get\n"},
+			}},
+		{name: "a re-export cycle on one line",
+			files: map[string]string{
+				"pkg/sub/__init__.py": sub + "from other import get as again\n",
+				"other/__init__.py":   "from pkg.sub import fetch as get\n",
+				"app/use.py":          "from pkg.sub import again\nfrom other import get\n\n\ndef use():\n    return again(\"u\") + get(\"v\")\n",
+			},
+			steps: []map[string]string{
+				{"pkg/sub/__init__.py": "from other import get as again\n"},
+				{"pkg/sub/__init__.py": sub + "from other import get as again\n"},
+			}},
+		// References that never bound through the re-export, added while it
+		// was missing: a new caller file, and a call added to a caller.
+		{name: "a caller file added while it is missing",
+			files: map[string]string{},
+			steps: []map[string]string{
+				{"pkg/sub/__init__.py": "# fetch is gone\n"},
+				{"app/new.py": "from pkg.sub import fetch\n\n\ndef new():\n    return fetch(\"n\")\n"},
+				{"pkg/sub/__init__.py": sub},
+			}},
+		{name: "a call added while it is missing",
+			files: map[string]string{
+				"app/use.py": "from pkg.sub import fetch\n\n\ndef use():\n    return fetch(\"u\")\n",
+			},
+			steps: []map[string]string{
+				{"pkg/sub/__init__.py": "# fetch is gone\n"},
+				{"app/use.py": "from pkg.sub import fetch\n\n\ndef use():\n    return fetch(\"u\")\n\n\ndef more():\n    return fetch(\"m\")\n"},
+				{"pkg/sub/__init__.py": sub},
+			}},
 		// The importer of a deleted module is re-derived: its links are
 		// decided anew, as in a fresh index, while its waiting reference
 		// keeps its stamps for the put-back.

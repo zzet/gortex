@@ -721,6 +721,10 @@ type Indexer struct {
 	// addedFiles are the graph paths that a batch has read and that had no rows
 	// before, until importersOfAddedFiles takes them (added_importers.go).
 	addedFiles []string
+	// pythonReexportReaders are the graph paths of the files whose references
+	// a save parked or woke for a Python re-export, until
+	// readersOfPythonReexports takes them (python_reexport_dependents.go).
+	pythonReexportReaders map[string]struct{}
 	// cloneRecompute names the graph paths whose clone rows a per-file delta
 	// recomputes rather than carries, and cloneChangedBodies collects the
 	// graph paths holding a changed body (clone_carry.go).
