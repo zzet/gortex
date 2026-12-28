@@ -696,6 +696,21 @@ func TestTwigExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 }
 
+func TestRakuExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"dir/file.raku", "dir/file.rakumod", "dir/file.rakutest", "dir/file.p6", "dir/file.pm6"} {
+		if got := ExtractorLangForFile(path); got != "raku" {
+			t.Fatalf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|raku@2") {
+			t.Fatalf("salt of %s: got %q", path, got)
+		}
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "raku"))
+	if !reflect.DeepEqual(got, []string{"raku"}) {
+		t.Fatalf("an index without a raku version must restage raku only: got %v", got)
+	}
+}
+
 func TestCobolExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	for path, lang := range map[string]string{
 		"dir/file.cob": "cobol",
