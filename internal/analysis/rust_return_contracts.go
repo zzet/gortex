@@ -11,7 +11,7 @@ import (
 // A usage label counts sites, not expected types. Only a constraint observed
 // on this particular edge can turn a return change into a caller mismatch.
 func (r *VerifyResult) checkRustReturns(g graph.Reader, node *graph.Node, old, proposed rustparams.ReturnShape) {
-	if old.Value.Key == proposed.Value.Key {
+	if old.Value.Key == proposed.Value.Key && old.Async == proposed.Async {
 		return
 	}
 	knownShape := old.Iterator != "" || proposed.Iterator != "" || old.Value.Tuple > 0 || proposed.Value.Tuple > 0
@@ -30,7 +30,7 @@ func (r *VerifyResult) checkRustReturns(g graph.Reader, node *graph.Node, old, p
 		}
 		// A tuple pattern or for loop is evidence even when both return
 		// types are opaque aliases. A method named map alone is not.
-		if !knownShape && use != "tuple" && use != "for" {
+		if !knownShape && use != "tuple" && use != "for" && !rustIsConditionConsumer(use) {
 			continue
 		}
 		if checked == MaxVerifiedCallers {
@@ -72,6 +72,9 @@ func rustProjectionEvidence(e *graph.Edge) bool {
 }
 
 func rustReturnMismatch(e *graph.Edge, use string, old, proposed rustparams.ReturnShape) (string, bool) {
+	if rustIsConditionConsumer(use) {
+		return rustConditionMismatch(use, proposed)
+	}
 	before, after := old.Value, proposed.Value
 	context := "return"
 	switch use {

@@ -14,6 +14,29 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 )
 
+func TestFacadeVerifyRustConditionReturn(t *testing.T) {
+	file, err := languages.NewRustExtractor().Extract("lib.rs", []byte(`fn allowed() -> bool { true }
+fn run() { if crate::allowed() {} }`))
+	require.NoError(t, err)
+	defer file.Tree.Release()
+	g := graph.New()
+	g.AddBatch(file.Nodes, file.Edges)
+	resolver.ResolveRustScopeCalls(g)
+	req := makeReq("change", map[string]any{
+		"operation": "verify", "source": map[string]any{"changes": []map[string]any{{
+			"symbol_id": "lib.rs::allowed", "new_signature": "fn allowed() -> Result<bool, String>",
+		}}},
+		"output": map[string]any{"compact": true},
+	})
+	res, err := gateServer(t, g).handleFacade(t.Context(), "change", req)
+	require.NoError(t, err)
+	require.False(t, res.IsError, toolResultText(res))
+	text := compactWitnessPayload(t, res)
+	require.Contains(t, text, "return_usage lib.rs::allowed call_sites:1 condition:1")
+	require.Contains(t, text, "verify_v1\tfalse\t1\t0\t1\t0\n")
+	require.Contains(t, text, "violation\t\"caller_mismatch\"\t\"lib.rs::run\"")
+}
+
 func TestFacadeVerifyRustCallerCoverage(t *testing.T) {
 	const known = "lib.rs::Book.decide"
 	const missing = "tests/common.rs::scenario"
