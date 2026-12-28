@@ -1,5 +1,5 @@
 // Package tsitter is a thin compatibility shim over
-// github.com/tree-sitter/go-tree-sitter. Its surface intentionally
+// github.com/gortexhq/go-tree-sitter. Its surface intentionally
 // mirrors the smacker/go-tree-sitter API so that the ~90 language
 // extractors in gortex can be migrated by changing only import paths —
 // method names and signatures stay the same.
@@ -24,7 +24,7 @@ import (
 	"sync"
 	"unsafe"
 
-	ts "github.com/tree-sitter/go-tree-sitter"
+	ts "github.com/gortexhq/go-tree-sitter"
 )
 
 // Language is a parser language. Exposed as an alias so grammar

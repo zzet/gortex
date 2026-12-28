@@ -48,7 +48,7 @@ import "C"
 import (
 	"unsafe"
 
-	ts "github.com/tree-sitter/go-tree-sitter"
+	ts "github.com/gortexhq/go-tree-sitter"
 )
 
 // init fails fast if a tree-sitter upgrade ever changes the TSNode layout

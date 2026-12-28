@@ -222,6 +222,7 @@ require (
 	github.com/charmbracelet/x/ansi v0.12.1
 	github.com/coder/hnsw v0.6.1
 	github.com/davalillo/tree-sitter-mql5 v0.2.1
+	github.com/elixir-lang/tree-sitter-elixir v0.3.6-0.20260702090814-c4f9f5a15dda
 	github.com/fwcd/tree-sitter-kotlin v0.0.0-20260411204054-55622a49bd59
 	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/gofrs/flock v0.13.2
@@ -230,6 +231,7 @@ require (
 	github.com/google/renameio v1.0.1
 	github.com/google/uuid v1.6.0
 	github.com/gortexhq/gcx-go v0.1.0
+	github.com/gortexhq/go-tree-sitter v0.25.1
 	github.com/gortexhq/tree-sitter-dart v0.1.0
 	github.com/gortexhq/tree-sitter-dockerfile v0.1.0
 	github.com/gortexhq/tree-sitter-imba v0.1.0
@@ -259,13 +261,11 @@ require (
 	github.com/tree-sitter-grammars/tree-sitter-lua v0.5.0
 	github.com/tree-sitter-grammars/tree-sitter-toml v0.7.0
 	github.com/tree-sitter-grammars/tree-sitter-yaml v0.7.2
-	github.com/tree-sitter/go-tree-sitter v0.25.0
 	github.com/tree-sitter/tree-sitter-bash v0.25.1
 	github.com/tree-sitter/tree-sitter-c v0.24.2
 	github.com/tree-sitter/tree-sitter-c-sharp v0.24.0
 	github.com/tree-sitter/tree-sitter-cpp v0.23.4
 	github.com/tree-sitter/tree-sitter-css v0.25.0
-	github.com/tree-sitter/tree-sitter-elixir v0.3.5
 	github.com/tree-sitter/tree-sitter-go v0.25.0
 	github.com/tree-sitter/tree-sitter-html v0.23.2
 	github.com/tree-sitter/tree-sitter-java v0.23.5
@@ -326,7 +326,6 @@ require (
 	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mattn/go-localereader v0.0.1 // indirect
-	github.com/mattn/go-pointer v0.0.1 // indirect
 	github.com/mattn/go-runewidth v0.0.27 // indirect
 	github.com/microsoft/onnxruntime/go v0.0.0-20261212055758-f7dc7e6c9ae7 // indirect
 	github.com/muesli/ansi v0.0.0-20230316100256-276c6243b2f6 // indirect
@@ -355,14 +354,6 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
-
-replace github.com/tree-sitter/tree-sitter-elixir => github.com/elixir-lang/tree-sitter-elixir v0.3.5
-
-// In-tree sharded drop-in for github.com/mattn/go-pointer. The upstream
-// guards a single map with one global RWMutex; tree-sitter's
-// Parser.ParseWithOptions hits it on every Parse, capping parser
-// throughput to one goroutine at a time. See internal/thirdparty/go-pointer.
-replace github.com/mattn/go-pointer => ./internal/thirdparty/go-pointer
 
 // Vendored copy of github.com/google/renameio v1.0.1 with an added
 // Windows implementation. Upstream v1.0.1 builds only on non-Windows
