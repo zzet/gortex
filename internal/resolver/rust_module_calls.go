@@ -164,9 +164,17 @@ func (idx *rustScopeIndex) followRustModules(repo string, from rustCallModule, p
 				if use.ambiguous || !idx.moduleCalls.visible(repo, from, at, use.visibility, external) {
 					return rustCallModule{}, false
 				}
-				var imported bool
-				at, imported = idx.followRustModules(repo, at, strings.Split(use.source, "::"), leaf, depth+1)
-				external = external || imported
+				next, imported := idx.followRustModules(repo, at, strings.Split(use.source, "::"), leaf, depth+1)
+				if next.file == "" {
+					// `mod init; pub use crate::init::init;`: the import is a
+					// function, and the module of that name is declared here.
+					child := idx.moduleCalls.child(repo, at, part)
+					if child.decl == nil || !idx.moduleCalls.visible(repo, from, at, rustModuleVisibility(child.decl.Meta), external) {
+						return rustCallModule{}, false
+					}
+					next = child.module
+				}
+				at, external = next, external || imported
 			} else if child := idx.moduleCalls.child(repo, at, part); child.decl != nil {
 				if !idx.moduleCalls.visible(repo, from, at, rustModuleVisibility(child.decl.Meta), external) {
 					return rustCallModule{}, false

@@ -270,6 +270,21 @@ func TestRustMountEvidenceProvenInvisibility(t *testing.T) {
 	require.NotContains(t, calls, "app/src/lib.rs::hidden")
 }
 
+// A function can have the name of the private module it is re-exported from.
+// The call means the function.
+func TestRustMountEvidenceFunctionNamedLikeItsModule(t *testing.T) {
+	g := indexRustMounts(t, map[string]string{
+		"app/Cargo.toml":          "[package]\nname = 'app'\nedition = '2021'\n",
+		"app/src/lib.rs":          "pub mod time;",
+		"app/src/time.rs":         "mod timeout;\npub use timeout::timeout;",
+		"app/src/time/timeout.rs": "pub fn timeout() {}",
+		"app/tests/profile.rs":    "use app::time::timeout;\n#[test] fn short() { timeout(); }\n#[test] fn long() { app::time::timeout(); }",
+	})
+	for _, caller := range []string{"short", "long"} {
+		require.Equal(t, []string{"app/src/time/timeout.rs::timeout"}, mountEvidenceCalls(t, g, "app/tests/profile.rs::"+caller), caller)
+	}
+}
+
 // Competing declarations of one module name are undecidable for the
 // mount index: the generic edge (both decls name the same file, so
 // the generic pass resolves it) is kept, not detached.

@@ -131,7 +131,8 @@ fn run() {
 func TestRustQualifiedFreeFunctionPaths(t *testing.T) {
 	const history = "shop/src/history.rs"
 	files := map[string]string{
-		"shop/src/lib.rs": `mod cases; mod history; pub(crate) mod pricing; mod other;`,
+		"shop/src/lib.rs":   `mod cases; mod history; pub(crate) mod pricing; mod other; mod start; pub use crate::start::{start, stop};`,
+		"shop/src/start.rs": "pub fn start() {}\npub fn stop() {}",
 		history: `
 use crate::{cases, pricing as rates};
 fn apply() {}
@@ -141,6 +142,8 @@ fn replay() {
 }
 fn compare() { rates::compare(); crate::other::compare(); }
 fn facade() { cases::settle(); }
+fn like_its_module() { crate::start(); }
+fn beside_it() { crate::stop(); }
 fn exported_module() { cases::catalog::compare(); }
 fn unknown() { missing::state(); }
 fn wrong_module() { rates::state(); }
@@ -186,6 +189,8 @@ fn sibling() { super::reserve::fence(); }`,
 		for caller, target := range map[string]string{
 			history + "::facade":          cases + "/storage.rs::load",
 			history + "::exported_module": "shop/src/pricing.rs::compare",
+			history + "::like_its_module": "shop/src/start.rs::start",
+			history + "::beside_it":       "shop/src/start.rs::stop",
 			cases + ".rs::book":           fence,
 			cases + ".rs::enclosing":      purchase + "::detail",
 			purchase + "::parent":         cases + ".rs::enclosing",

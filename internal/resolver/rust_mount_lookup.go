@@ -121,7 +121,9 @@ func (idx *rustMountIndex) lookup(caller, m *rustTestModule, p string, depth int
 		idx.expand(m, m.lazyDir, true)
 		m.lazyDir = ""
 	}
-	if decl, declared := idx.decls[m.rustMountSite][head]; declared {
+	// A path that ends here means an item. `mod timeout; pub use timeout::timeout;`
+	// has a module of the same name, and that one is not what is called.
+	if decl, declared := idx.decls[m.rustMountSite][head]; declared && qualified {
 		if idx.isAmbiguous(m.rustMountSite, head) || decl == nil || decl.Meta["rust_mount_blocked"] == true {
 			return nil, false // present but not understood in this context
 		}
