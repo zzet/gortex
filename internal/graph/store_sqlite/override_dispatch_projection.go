@@ -34,6 +34,9 @@ func (s *Store) ScanOverrideDispatchCalls(
 		pageSize = maxOverrideDispatchCallPageSize
 	}
 
+	if !s.mayHaveOverrideDispatchCaller() {
+		return
+	}
 	highWater, ok := s.edgeKindHighWater([]string{string(graph.EdgeCalls)})
 	if !ok || highWater <= 0 {
 		return
@@ -48,6 +51,49 @@ func (s *Store) ScanOverrideDispatchCalls(
 			return
 		}
 	}
+}
+
+// overrideDispatchCallerExistsSQL steps through the distinct kinds of a
+// generation and looks up the caller languages under each, so it reads a few
+// index entries per kind and not the nodes.
+const overrideDispatchCallerExistsSQL = `WITH RECURSIVE kinds(kind) AS (
+  SELECT MIN(kind) FROM nodes INDEXED BY nodes_stats_histogram WHERE view_gen = ?1
+  UNION ALL
+  SELECT (SELECT MIN(n.kind) FROM nodes AS n INDEXED BY nodes_stats_histogram WHERE n.view_gen = ?1 AND n.kind > kinds.kind)
+  FROM kinds WHERE kinds.kind IS NOT NULL
+)
+SELECT EXISTS(
+  SELECT 1 FROM kinds CROSS JOIN nodes AS caller INDEXED BY nodes_stats_histogram
+  WHERE caller.view_gen = ?1 AND caller.kind = kinds.kind AND caller.language IN ('java', 'php')
+)`
+
+// mayHaveOverrideDispatchCaller reports whether the generation holds a Java or
+// PHP node. Without one no call edge can match, and the scan would walk them all
+// to find that out. A cold bulk window drops the index this needs: the answer is
+// then true, and the scan runs.
+func (s *Store) mayHaveOverrideDispatchCaller() bool {
+	rows, release, err := s.queryReadOrActiveBulk(context.Background(), overrideDispatchCallerExistsSQL, s.viewGen)
+	if err != nil {
+		if !isNoSuchIndexErr(err) {
+			panicOnFatal(err)
+		}
+		return true
+	}
+	defer release()
+	defer rows.Close()
+
+	exists := true
+	if rows.Next() {
+		if err := rows.Scan(&exists); err != nil {
+			panicOnFatal(err)
+			return true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		panicOnFatal(err)
+		return true
+	}
+	return exists
 }
 
 // overrideDispatchCallPage must not hold writeMu: a page can walk every call edge of a generation before it fills.
