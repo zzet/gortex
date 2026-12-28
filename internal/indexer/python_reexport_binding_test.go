@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"io"
 	"maps"
@@ -226,13 +227,22 @@ def cycle_qual():
 // only by target. A save that leaves the re-exports as they were keeps the
 // calls where they are.
 func TestPythonReexportChangedBySaveMatchesFreshIndex(t *testing.T) {
+	const callerImports = "from pkg import fetch\nimport pkg\n\n\n"
+	const callerBody = "def use():\n    return fetch(\"u\")\n\n\ndef qual():\n    return pkg.fetch(\"u\")\n"
+	// A function added above the calls: a structural save of the caller,
+	// which takes their earlier links through the reuse path.
+	const structuralCaller = callerImports + "def added():\n    return 1\n\n\n" + callerBody
+	// A re-export that keeps the name, so the reused link matches the call.
+	plain := map[string]string{
+		"pkg/sub/__init__.py": "from .impl import fetch\n",
+		"pkg/sub/impl.py":     "def fetch(url):\n    return url\n",
+	}
 	base := map[string]string{
 		"pkg/__init__.py":     "from .sub import fetch\n",
 		"pkg/sub/__init__.py": "from .impl import load as fetch\n",
 		"pkg/sub/impl.py":     "def load(url):\n    return url\n",
 		"pkg/sub/api.py":      "def get(url):\n    return url\n",
-		"tests/test_use.py": "from pkg import fetch\nimport pkg\n\n\n" +
-			"def use():\n    return fetch(\"u\")\n\n\ndef qual():\n    return pkg.fetch(\"u\")\n",
+		"tests/test_use.py":   callerImports + callerBody,
 		// A relative import, whose call the resolver marks as resolved.
 		"pkg/rel.py": "from .sub import fetch\n\n\ndef relcall():\n    return fetch(\"r\")\n",
 	}
@@ -242,10 +252,11 @@ func TestPythonReexportChangedBySaveMatchesFreshIndex(t *testing.T) {
 	const gone = "" // a step that deletes the file
 	type step map[string]string
 	cases := []struct {
-		name  string
-		base  map[string]string
-		steps []step
-		moves bool // the save changes where the calls go
+		name   string
+		base   map[string]string
+		target string // where the calls go before the saves, if not impl.py::load
+		steps  []step
+		moves  bool // the save changes where the calls go
 	}{
 		{name: "removed below", steps: []step{{"pkg/sub/__init__.py": "# fetch is gone\n"}}, moves: true},
 		{name: "retargeted below", steps: []step{{"pkg/sub/__init__.py": "from .api import get as fetch\n"}}, moves: true},
@@ -260,8 +271,17 @@ func TestPythonReexportChangedBySaveMatchesFreshIndex(t *testing.T) {
 		}, moves: true},
 		{name: "deleted below", steps: []step{{"pkg/sub/__init__.py": gone}}, moves: true},
 		{name: "caller saved first", steps: []step{
-			{"tests/test_use.py": base["tests/test_use.py"] + "# saved\n"},
+			{"tests/test_use.py": structuralCaller},
 			{"pkg/sub/__init__.py": "# fetch is gone\n"},
+		}, moves: true},
+		{name: "plain re-export retargeted", base: plain, target: "repo/pkg/sub/impl.py::fetch",
+			steps: []step{{"pkg/sub/__init__.py": "from .api import get as fetch\n"}}, moves: true},
+		{name: "plain re-export, caller saved first", base: plain, target: "repo/pkg/sub/impl.py::fetch", steps: []step{
+			{"tests/test_use.py": structuralCaller},
+			{"pkg/sub/__init__.py": "# fetch is gone\n"},
+		}, moves: true},
+		{name: "plain re-export, caller saved with it", base: plain, target: "repo/pkg/sub/impl.py::fetch", steps: []step{
+			{"tests/test_use.py": structuralCaller, "pkg/sub/__init__.py": "from .api import get as fetch\n"},
 		}, moves: true},
 		{name: "absolute source", base: map[string]string{"pkg/__init__.py": "from pkg.sub import fetch\n"},
 			steps: []step{{"pkg/sub/__init__.py": "from .api import get as fetch\n"}}, moves: true},
@@ -281,8 +301,9 @@ func TestPythonReexportChangedBySaveMatchesFreshIndex(t *testing.T) {
 					}
 					store, idx := indexPythonRepo(t, storeKind, dir)
 					before := refs(store)
+					target := cmp.Or(tc.target, "repo/pkg/sub/impl.py::load")
 					for _, from := range []string{"repo/tests/test_use.py::use", "repo/tests/test_use.py::qual", "repo/pkg/rel.py::relcall"} {
-						require.Equal(t, []string{"repo/pkg/sub/impl.py::load"}, pythonCallTargets(store, from), from)
+						require.Equal(t, []string{target}, pythonCallTargets(store, from), from)
 					}
 					for _, st := range tc.steps {
 						rels := slices.Sorted(maps.Keys(st))
@@ -387,43 +408,61 @@ func pythonReferenceState(store graph.Store) []string {
 }
 
 // A save whose prepared read no longer matches the file is applied by the
-// fallback, which reparses the file on its own (indexFile). It parks the
-// references bound through the changed re-export too.
+// fallback, which reparses the file on its own (indexFile). A changed
+// __init__.py saved that way parks the references bound through it, and a
+// caller saved that way keeps their stamps for a later change.
 func TestPythonReexportChangeInTheFallbackSave(t *testing.T) {
 	files := map[string]string{
 		"pkg/__init__.py":     "from .sub import fetch\n",
-		"pkg/sub/__init__.py": "from .impl import load as fetch\n",
-		"pkg/sub/impl.py":     "def load(url):\n    return url\n",
+		"pkg/sub/__init__.py": "from .impl import fetch\n",
+		"pkg/sub/impl.py":     "def fetch(url):\n    return url\n",
+		"pkg/sub/api.py":      "def get(url):\n    return url\n",
 		"tests/test_use.py":   "from pkg import fetch\n\n\ndef use():\n    return fetch(\"u\")\n",
 	}
-	const sub = "pkg/sub/__init__.py"
-	for _, storeKind := range []string{"memory", "sqlite"} {
-		t.Run(storeKind, func(t *testing.T) {
-			dir := t.TempDir()
-			for rel, body := range files {
-				writeFileMk(t, filepath.Join(dir, rel), body)
-			}
-			store, idx := indexPythonRepo(t, storeKind, dir)
-			require.Equal(t, []string{"repo/pkg/sub/impl.py::load"}, pythonCallTargets(store, "repo/tests/test_use.py::use"))
-			fs, err := source.NewFilesystemSource(dir)
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, fs.Close()) })
-			moving := &movedOnSecondRead{ContentSource: fs, path: sub}
-			idx.SetContentSource(moving)
-			core, logs := observer.New(zap.InfoLevel)
-			idx.logger = zap.New(core)
+	const sub, caller = "pkg/sub/__init__.py", "tests/test_use.py"
+	type save struct{ rel, body string }
+	cases := []struct {
+		name     string
+		fallback string // the file whose save goes through the fallback
+		saves    []save
+	}{
+		{name: "the __init__ through the fallback", fallback: sub, saves: []save{{sub, "# fetch is gone\n"}}},
+		{name: "the caller through the fallback", fallback: caller, saves: []save{
+			{caller, "from pkg import fetch\n\n\ndef added():\n    return 1\n\n\ndef use():\n    return fetch(\"u\")\n"},
+			{sub, "from .api import get as fetch\n"},
+		}},
+	}
+	for _, tc := range cases {
+		for _, storeKind := range []string{"memory", "sqlite"} {
+			t.Run(tc.name+"/"+storeKind, func(t *testing.T) {
+				dir := t.TempDir()
+				for rel, body := range files {
+					writeFileMk(t, filepath.Join(dir, rel), body)
+				}
+				store, idx := indexPythonRepo(t, storeKind, dir)
+				require.Equal(t, []string{"repo/pkg/sub/impl.py::fetch"}, pythonCallTargets(store, "repo/tests/test_use.py::use"))
+				fs, err := source.NewFilesystemSource(dir)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, fs.Close()) })
+				core, logs := observer.New(zap.InfoLevel)
+				idx.logger = zap.New(core)
+				for _, sv := range tc.saves {
+					if sv.rel == tc.fallback {
+						idx.SetContentSource(&movedOnSecondRead{ContentSource: fs, path: sv.rel})
+					}
+					writeFileMk(t, filepath.Join(dir, sv.rel), sv.body)
+					_, err = idx.IncrementalReindexPaths(dir, []string{sv.rel})
+					require.NoError(t, err)
+					idx.SetContentSource(nil)
+				}
+				fallbacks := logs.FilterMessage("indexer: reconcile phase complete").
+					FilterField(zap.String("phase", "chunk_fallback_parse_apply")).All()
+				require.Len(t, fallbacks, 1, "the save went through the fallback")
 
-			writeFileMk(t, filepath.Join(dir, sub), "# fetch is gone\n")
-			_, err = idx.IncrementalReindexPaths(dir, []string{sub})
-			require.NoError(t, err)
-			idx.SetContentSource(nil)
-			fallbacks := logs.FilterMessage("indexer: reconcile phase complete").
-				FilterField(zap.String("phase", "chunk_fallback_parse_apply")).All()
-			require.Len(t, fallbacks, 1, "the save went through the fallback")
-
-			fresh, _ := indexPythonRepo(t, storeKind, dir)
-			assert.Equal(t, pythonReferenceState(fresh), pythonReferenceState(store))
-		})
+				fresh, _ := indexPythonRepo(t, storeKind, dir)
+				assert.Equal(t, pythonReferenceState(fresh), pythonReferenceState(store))
+			})
+		}
 	}
 }
 
@@ -485,14 +524,15 @@ func pythonCallTargets(store graph.Store, from string) []string {
 	return out
 }
 
-// The save parks only this repository's references: another repository's,
-// and one marked cross-repo, are left to that repository and the cross-repo
-// pass.
+// The save parks only this repository's references, also one bound to
+// another repository's definition; another repository's references are left
+// to that repository's own save.
 func TestPythonReexportParkingKeepsOtherRepositories(t *testing.T) {
 	idx := New(graph.New(), newTestRegistry(), config.Default().Index, zap.NewNop())
 	idx.SetRepoPrefix("repo")
 	assert.True(t, idx.ownReference(&graph.Edge{FilePath: "repo/tests/test_use.py"}))
 	assert.False(t, idx.ownReference(&graph.Edge{FilePath: "other/tests/test_use.py"}))
 	assert.False(t, idx.ownReference(&graph.Edge{FilePath: "repository/tests/test_use.py"}))
-	assert.False(t, idx.ownReference(&graph.Edge{FilePath: "repo/tests/test_use.py", CrossRepo: true}))
+	assert.True(t, idx.ownReference(&graph.Edge{FilePath: "repo/tests/test_use.py", CrossRepo: true}),
+		"bound to another repository's definition, still this repository's reference")
 }

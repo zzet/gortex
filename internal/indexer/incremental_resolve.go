@@ -191,11 +191,23 @@ func notePythonImport(reuse map[reuseKey]*reuseVal, e *graph.Edge) {
 // recordReuseEdge records one resolved out-edge under its reuse keys.
 // includeSemanticMeta keeps the bind's confirmation provenance; only a
 // caller that later strips or prunes it per stage passes true.
+// hasReuseCarriedMeta reports whether e carries one of the markers in
+// reuseCarriedMetaKeys, which a reused bind keeps even when the confirmation
+// provenance is left out.
+func hasReuseCarriedMeta(e *graph.Edge) bool {
+	for _, key := range reuseCarriedMetaKeys {
+		if e.Meta[key] != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.Node, includeSemanticMeta bool) {
 	var semMeta map[string]any
 	if includeSemanticMeta {
 		semMeta = reuseSemanticMeta(e)
-	} else if strings.HasSuffix(e.FilePath, ".go") && (e.Meta["go_selector"] != nil || e.Meta["go_import"] != nil) {
+	} else if hasReuseCarriedMeta(e) {
 		semMeta = reuseSemanticMeta(e)
 		for _, key := range reuseSemanticMetaKeys {
 			delete(semMeta, key)

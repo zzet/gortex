@@ -340,7 +340,9 @@ var reuseSemanticMetaKeys = []string{"confirmed_from_origin", "semantic_source"}
 // verbatim, even when its confirmation provenance is dropped. go_import lets a
 // parked cross-module Go call relink when its provider returns, and go_selector
 // lets a proven same-module call re-enter the module binder after a restub.
-var reuseCarriedMetaKeys = []string{"go_import", "go_selector"}
+// The Python re-export stamps let a later change of the __init__.py the bind
+// went through park it again (#3062).
+var reuseCarriedMetaKeys = []string{"go_import", "go_selector", graph.PyReexportViaMeta, graph.PyReexportStubMeta}
 
 // reuseSemanticMeta is the confirmation provenance and binding markers of a
 // captured bind, nil when it carries neither. A confirmed bind's origin is

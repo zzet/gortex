@@ -15,9 +15,9 @@ import (
 // package's __init__.py (graph.PyReexportsMeta on its file node), with the
 // re-exports it had before. A name counts as changed when its re-export was
 // removed or retargeted, or when a function or class of that name the file
-// defines was added, removed, or changed in what the resolver reads of it
-// (overload stub or not, its lines): the resolver prefers such a definition
-// to the re-export. A save that leaves both as they were has none.
+// defines was added or removed, or became or stopped being an overload stub:
+// the resolver prefers such a definition to the re-export. A save that leaves
+// both as they were has none.
 func pythonReexportChange(file string, prior, fresh []*graph.Node) (resolver.PythonReexportChange, bool) {
 	if path.Base(file) != "__init__.py" {
 		return resolver.PythonReexportChange{}, false
@@ -83,13 +83,13 @@ func pythonFileNode(nodes []*graph.Node, file string) *graph.Node {
 
 // pythonModuleDefinitions maps each name to the functions and classes of that
 // name that file defines, the definitions the resolver matches in a module
-// before its re-exports, each as the ID, overload mark and lines it reads.
+// before its re-exports, each as its ID and overload mark.
 func pythonModuleDefinitions(nodes []*graph.Node, file string) map[string][]string {
 	defs := map[string][]string{}
 	for _, n := range nodes {
 		if n != nil && (n.Kind == graph.KindFunction || n.Kind == graph.KindType) && n.FilePath == file {
 			overload, _ := n.Meta["py_overload"].(bool)
-			defs[n.Name] = append(defs[n.Name], fmt.Sprintf("%s overload=%v lines=%d-%d", n.ID, overload, n.StartLine, n.EndLine))
+			defs[n.Name] = append(defs[n.Name], fmt.Sprintf("%s overload=%v", n.ID, overload))
 		}
 	}
 	for _, ids := range defs {
@@ -112,7 +112,7 @@ func pythonReexportsOf(n *graph.Node) map[string]any {
 // the definitions the changed re-exports led to before the save, by the
 // __init__ files they record (graph.PyReexportViaMeta); a reference that names
 // the definition's own module is left alone, and so is another repository's
-// reference, which that repository and the cross-repo pass decide. A save that
+// reference, which that repository's own save decides. A save that
 // leaves the re-exports as they were finds no change and reads nothing.
 func (idx *Indexer) parkPythonReexportDependents(changes []resolver.PythonReexportChange, batch *reparsePendingEnrichmentBatch) []string {
 	if len(changes) == 0 || idx.resolver == nil || idx.graph == nil {
@@ -168,12 +168,10 @@ func boundThroughChangedReexport(e *graph.Edge, changed map[string]struct{}) boo
 	return false
 }
 
-// ownReference reports whether e is a reference from this repository's files
-// that no cross-repo pass decides.
+// ownReference reports whether e is a reference from this repository's files.
+// One the resolver bound to another repository's definition (CrossRepo) is
+// still this repository's to park.
 func (idx *Indexer) ownReference(e *graph.Edge) bool {
-	if e.CrossRepo {
-		return false
-	}
 	return idx.repoPrefix == "" || strings.HasPrefix(e.FilePath, idx.repoPrefix+"/")
 }
 
