@@ -19,9 +19,14 @@ func (idx *Indexer) GrepTextPathsExcept(ctx context.Context, query string, prefi
 	if len(filters) == 0 {
 		searcher = idx.warmTrigramSearcher()
 	} else if filters.Broad() {
-		// A basename or leading wildcard can select nearly every file. Use
-		// current postings if available, without promoting a scoped search.
-		searcher = idx.prepareTrigramSearcher(false)
+		// Use current postings if warm and bypass a stale cache without
+		// rebuilding it. When cold (no cache yet), count repeated broad-glob
+		// searches toward the demand gate instead of streaming from disk forever.
+		if idx.hasTrigramSearcher() {
+			searcher = idx.prepareTrigramSearcher(false)
+		} else {
+			searcher = idx.warmTrigramSearcher()
+		}
 	}
 	if searcher != nil {
 		return searcher.GrepPathsExcept(ctx, query, filters, excluded, limit)

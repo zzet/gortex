@@ -228,6 +228,17 @@ func (s *toolWriteSet) retire(applied map[string]uint64, done func(rel string) b
 	}
 }
 
+// hasTrigramSearcher reports whether this repo already holds an allocated
+// searcher (warm or stale), without building or rebuilding one.
+func (idx *Indexer) hasTrigramSearcher() bool {
+	if idx == nil {
+		return false
+	}
+	idx.trigramMu.Lock()
+	defer idx.trigramMu.Unlock()
+	return idx.trigramSearcher != nil
+}
+
 // hasWarmTrigramSearcher reports whether this repo already holds a built
 // searcher, without building one. Callers that can stream instead use it
 // to keep a broad fan-out from building an index per repo.
