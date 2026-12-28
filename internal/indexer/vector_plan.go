@@ -52,6 +52,10 @@ func (p *preparedVectorPlan) Release() {
 	p.embeddedText = 0
 }
 
+// embedChunkTimeout bounds one embedding attempt for one chunk of texts. A
+// variable only so tests can shorten it.
+var embedChunkTimeout = 5 * time.Minute
+
 // prepareSearchIndex prepares the vector corpus without mutating either the
 // durable vector store or the active vector backend. The caller decides when
 // publication is safe.
@@ -83,7 +87,6 @@ func (idx *Indexer) prepareVectorPlan(ctx context.Context, nodes []*graph.Node) 
 	const (
 		defaultEmbedMaxSymbols = 100_000
 		embedChunkSize         = 500
-		embedChunkTimeout      = 5 * time.Minute
 	)
 	embedMaxSymbols := defaultEmbedMaxSymbols
 	if idx.embedMaxSymbols > 0 {
