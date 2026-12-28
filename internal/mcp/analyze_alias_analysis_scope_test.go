@@ -335,6 +335,29 @@ func TestGetArchitecture_WorkspaceIsolation(t *testing.T) {
 	assert.Contains(t, text, "beta")
 }
 
+func TestAnalyzeCrossRepo_WorkspaceIsolation(t *testing.T) {
+	srv, paths := twoWorkspaceAnalysisServer(t)
+	idA, idB := callableIDsForRepo(t, srv.graph, "repo-a")[0], callableIDsForRepo(t, srv.graph, "repo-b")[0]
+	srv.graph.AddEdge(&graph.Edge{From: idA, To: idB, Kind: graph.EdgeCrossRepoCalls})
+	args := map[string]any{"kind": "cross_repo"}
+	text, _ := runToolOK(t, srv, sessionCtx("s-alpha", paths["repo-a"]), "analyze", args, srv.handleAnalyze)
+	assert.NotContains(t, text, "repo-b")
+	text, _ = runToolOK(t, srv, context.Background(), "analyze", args, srv.handleAnalyze)
+	assert.Contains(t, text, "repo-b", "a session without a workspace sees all repositories")
+}
+
+func TestPrefetchContext_WorkspaceIsolation(t *testing.T) {
+	srv, paths := twoWorkspaceAnalysisServer(t)
+	idA, idB := callableIDsForRepo(t, srv.graph, "repo-a")[0], callableIDsForRepo(t, srv.graph, "repo-b")[0]
+	srv.graph.AddEdge(&graph.Edge{From: idB, To: idA, Kind: graph.EdgeCalls})
+	srv.graph.AddEdge(&graph.Edge{From: idA, To: idB, Kind: graph.EdgeCalls})
+	args := map[string]any{"recent_symbols": idA, "include_source": true, "limit": 50}
+	text, _ := runToolOK(t, srv, sessionCtx("s-alpha", paths["repo-a"]), "prefetch_context", args, srv.handlePrefetchContext)
+	assert.NotContains(t, text, "repo-b")
+	text, _ = runToolOK(t, srv, context.Background(), "prefetch_context", args, srv.handlePrefetchContext)
+	assert.Contains(t, text, "repo-b", "a session without a workspace sees all repositories")
+}
+
 // explore searches again without the workspace when it finds nothing in it.
 func TestExplore_WorkspaceIsolation(t *testing.T) {
 	srv, paths := twoWorkspaceAnalysisServer(t)

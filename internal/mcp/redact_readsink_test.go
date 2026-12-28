@@ -11,6 +11,8 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/artifacts"
 )
 
 func TestHandleReadFile_Redact(t *testing.T) {
@@ -242,6 +244,21 @@ func TestNodeSourceWithholdsValuesBelowTheirKeyInEveryJSONFile(t *testing.T) {
 		require.True(t, withheld, name)
 		require.NotContains(t, got, "inertFixture", name)
 		require.Contains(t, got, "8080", name)
+	}
+	list := make([]artifacts.Artifact, 0, len(names))
+	for _, name := range names {
+		list = append(list, artifacts.Artifact{ID: "artifact::" + name, Path: name})
+	}
+	srv.artifactsMu.Lock()
+	srv.artifactList = list
+	srv.artifactsMu.Unlock()
+	srv.artifactsOnce.Do(func() {})
+	for _, name := range names {
+		text := toolText(callHandler(t, srv.handleGetArtifact, map[string]any{"id": "artifact::" + name}))
+		require.Contains(t, text, "8080", name)
+		require.NotContains(t, text, "inertFixture", name)
+		text = toolText(callHandler(t, srv.handleSearchText, map[string]any{"query": "inertFixture", "path": name, "format": "json"}))
+		require.NotContains(t, text, "inertFixture-01", name)
 	}
 }
 

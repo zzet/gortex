@@ -98,7 +98,14 @@ func isConfigLeafContent(language, relPath, content string) bool {
 	// A JSON file gets the config redaction too: a credential-named key
 	// (client_secret, api_key, …) holds a credential whether its value sits
 	// on the key's line or the next one.
-	return strings.EqualFold(language, "json") || strings.EqualFold(filepath.Ext(relPath), ".json")
+	if strings.EqualFold(language, "json") {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(relPath)) {
+	case ".json", ".jsonc", ".json5":
+		return true
+	}
+	return false
 }
 
 // redactForRead is maybeRedactConfigLeaf for the read sinks that have no
