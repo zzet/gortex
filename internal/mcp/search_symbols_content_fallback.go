@@ -75,6 +75,7 @@ func (s *Server) searchSymbolsContentFallback(
 	term string,
 	resolved ResolvedScope,
 	scope query.QueryOptions,
+	paths searchPaths,
 ) *searchSymbolsContentFallbackSection {
 	if s == nil || term == "" || ctx.Err() != nil {
 		return nil
@@ -102,15 +103,14 @@ func (s *Server) searchSymbolsContentFallback(
 	// reporting the same notion of "exact".
 	exact := make([]trigram.Match, 0, len(search.matches))
 	for _, match := range search.matches {
-		// The literal backend can stamp the repository onto a hit. Match
-		// the symbol query's repo-relative prefixes, but keep the original
-		// path for scope checks, redaction and declaration lookup.
-		if len(scope.SearchPathPrefixes) > 0 {
-			path := match.Path
-			if relative := exploreSourceLiteralUnprefixedPath(path, search.lookupRepoPrefix); relative != "" {
-				path = relative
+		// Match the search's compiled filters against the relative path, but
+		// retain the original spelling for redaction and declaration lookup.
+		if paths.restricted() {
+			rel := match.Path
+			if repo := search.lookupRepoPrefix; repo != "" {
+				rel = strings.TrimPrefix(rel, repo+"/")
 			}
-			if !pathMatchesAnyPrefix(path, scope.SearchPathPrefixes) {
+			if !paths.match(search.lookupRepoPrefix, rel) {
 				continue
 			}
 		}

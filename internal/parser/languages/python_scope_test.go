@@ -107,6 +107,41 @@ func TestPyScope_ImportStillReachesItsCalls(t *testing.T) {
 	}
 }
 
+// `import a.b` binds `a`, the package. A receiver belongs to the longest
+// module the file imports (#3183).
+func TestPyScope_DottedImportBindsThePackage(t *testing.T) {
+	for _, c := range []struct{ name, src, want string }{
+		{"package", "import os.path\nos.getcwd()\n", "os::getcwd"},
+		{"module", "import os.path\nos.path.join()\n", "os.path::join"},
+		{"package of a deep import", "import xml.dom.minidom\nxml.foo()\n", "xml::foo"},
+		{"parent of a deep import", "import xml.dom.minidom\nxml.dom.foo()\n", "xml.dom::foo"},
+		{"deep import", "import xml.dom.minidom\nxml.dom.minidom.parse()\n", "xml.dom.minidom::parse"},
+		{"attribute of a module", "import os.path\nos.path.sep.join()\n", "os.path::join"},
+		{"attribute of the package", "import os.path\nos.environ.get()\n", "os::get"},
+		{"longer name", "import os.path\nos.pathology.m()\n", "os::m"},
+		{"two modules", "import a.b\nimport a.c\na.b.m()\n", "a.b::m"},
+		{"two modules, the other", "import a.b\nimport a.c\na.c.m()\n", "a.c::m"},
+		{"package after the module", "import a.b\nimport a\na.b.m()\n", "a.b::m"},
+		{"two modules in one statement", "import a.b, c.d\nc.d.m()\n", "c.d::m"},
+		{"two modules in one statement, the first", "import a.b, c.d\na.b.m()\n", "a.b::m"},
+		{"module beside an alias", "import a.b, c.d as x\na.b.m()\n", "a.b::m"},
+		{"alias beside a module", "import a.b, c.d as x\nx.m()\n", "c.d::m"},
+		{"name from a dotted module", "from a.b import c\nc.m()\n", "a.b.c::m"},
+		{"import in a function", "import a.b\ndef f():\n    import a.c\n    a.b.m()\n", "a.b::m"},
+		{"alias", "import a.b as x\nx.m()\n", "a.b::m"},
+		{"alias over the package", "import a.b\nimport c.d as a\na.b.m()\n", "c.d::m"},
+		{"name from another module", "import a.b\nfrom c import a\na.b.m()\n", "c.a::m"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var targets []string
+			for _, to := range pyCallTargets(t, c.src) {
+				targets = append(targets, to)
+			}
+			assert.Equal(t, []string{"unresolved::extern::" + c.want}, targets)
+		})
+	}
+}
+
 // A name in one function says nothing about a class of the module in another.
 func TestPyScope_ClassOfTheFileIsNamedPerScope(t *testing.T) {
 	got := pyCallTargets(t, `class Pos:

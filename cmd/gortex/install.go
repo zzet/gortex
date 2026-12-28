@@ -261,7 +261,7 @@ func runInstall(cmd *cobra.Command, _ []string) (err error) {
 			results = append(results, r)
 		}
 	}
-	prog.StageDone(stageAdapters, fmt.Sprintf("%d adapter(s) configured", len(results)))
+	prog.StageDone(stageAdapters, fmt.Sprintf("%d adapter(s) configured", countConfigured(results)))
 
 	// Ensure the daemon config file exists so --track doesn't
 	// fail with "no config" on first use.

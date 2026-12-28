@@ -97,7 +97,8 @@ type changeTarget struct {
 type changeProposal struct {
 	Target    changeTarget `json:"target"`
 	Signature string       `json:"signature"`
-	Indexed   string       `json:"indexed_signature,omitempty"` // when the proposal was made
+	Indexed   string       `json:"indexed_signature,omitempty"`  // when the proposal was made
+	ShapeHash string       `json:"indexed_shape_hash,omitempty"` // Rust types have no call signature
 	Check     *changeCheck `json:"preflight,omitempty"`
 	// Outcome compares the declaration as it is now with the proposal:
 	// unchanged, matches, parameters_match, differs, missing, pending or
@@ -569,6 +570,7 @@ func (s *Server) changeResolveTargets(ctx context.Context, st *changeState, anch
 		proposal := changeProposal{Target: target, Signature: p.Signature}
 		if node := s.changeNode(ctx, target.ID); node != nil {
 			proposal.Indexed, _ = node.Meta["signature"].(string)
+			proposal.ShapeHash, _ = node.Meta["rust_decl_hash"].(string)
 		}
 		proposals = append(proposals, proposal)
 	}
@@ -948,11 +950,20 @@ func (r *changeRun) checkProposal(ctx context.Context, p *changeProposal, settle
 		kept = &sig
 	}
 	edited := sig.Indexed != p.Indexed
+	if p.ShapeHash != "" || analysis.HasRustTypeShape(node) {
+		current, _ := node.Meta["rust_decl_hash"].(string)
+		edited = current != p.ShapeHash
+	}
 	p.Edited = edited
 	if edited {
 		// The graph now shows the edited declaration. What the proposal would
 		// have broken is only known from before.
-		if p.Check = st.Checks[p.Target.ID]; p.Check == nil {
+		// A partial Rust shape check can still identify broken sites. Keep its
+		// evidence after the edit, but never reuse it as a complete check.
+		if p.ShapeHash == "" {
+			p.Check = st.Checks[p.Target.ID]
+		}
+		if p.Check == nil {
 			p.Check = &changeCheck{State: changeUnverified, Sites: []analysis.ContractViolation{},
 				Detail: "the declaration changed before its callers could be checked"}
 		}

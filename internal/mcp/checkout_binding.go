@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,19 +30,24 @@ const (
 // them.
 var requestFreshnessArgNames = []string{requireExactArgName, requireFreshArgName, waitDeadlineArgName, freshnessScopeArgName}
 
+// freshnessScopeValues is the accepted freshness_scope vocabulary, shared by
+// request validation and the published schema enum.
+var freshnessScopeValues = []string{"file", "relations", "derived"}
+
 // requestFreshnessArgKeys is THE allowlist that makes these knobs callable
 // on every tool. It is the single place the set is enumerated for dispatch:
 // wrapToolArgGuard consults it (arg_schema_guard.go) so a guarded tool's closed
 // schema cannot refuse a knob the request middleware honours, and the tests
 // that pin "callable on every tool" read it too.
 //
-// They are deliberately NOT published into any tool's InputSchema.Properties.
-// Declaring three properties on every registered tool grows every tools/list —
-// the compact facade surface and the agent / localization presets are byte
-// budgeted (tools_list_budget_test.go, facade_tools_test.go) and those budgets
-// do not move for a request-level contract. Discoverability lives once, in the
-// shipped instructions: the views guide (guide.go) and the routing policy the
-// agent profiles render (internal/profiles/bodies.go).
+// They are deliberately NOT published into any tools/list InputSchema.Properties.
+// Declaring them on every registered tool grows every tools/list — the compact
+// facade surface and the agent / localization presets are byte budgeted
+// (tools_list_budget_test.go, facade_tools_test.go) and those budgets do not
+// move for a request-level contract. Capability operation schemas publish them
+// on demand (capabilities(detail:"schema")), and discoverability lives once in
+// the shipped instructions: the views guide (guide.go) and the routing policy
+// the agent profiles render (internal/profiles/bodies.go).
 var requestFreshnessArgKeys = func() map[string]struct{} {
 	keys := make(map[string]struct{}, len(requestFreshnessArgNames))
 	for _, name := range requestFreshnessArgNames {
@@ -49,6 +55,54 @@ var requestFreshnessArgKeys = func() map[string]struct{} {
 	}
 	return keys
 }()
+
+// requestFreshnessPropertySchemas is the schema description of the
+// request-level consistency controls, keyed by the dispatch allowlist names.
+var requestFreshnessPropertySchemas = map[string]map[string]any{
+	requireExactArgName: {
+		"type":        "boolean",
+		"description": "Reject view substitution instead of answering from a fallback.",
+	},
+	requireFreshArgName: {
+		"type":        "boolean",
+		"description": "Wait for the selected worktree route to reflect current filesystem state.",
+	},
+	waitDeadlineArgName: {
+		"type":        "string",
+		"format":      "date-time",
+		"description": "Absolute RFC3339 deadline bounding a require_fresh wait; must be in the future.",
+	},
+	freshnessScopeArgName: {
+		"type":        "string",
+		"enum":        freshnessScopeValues,
+		"description": "Freshness tier a require_fresh wait must certify.",
+	},
+}
+
+// requestFreshnessSchemaProperties returns the schema properties for the
+// request-level consistency controls, in the order of requestFreshnessArgNames.
+// Capability operation schemas publish the descriptions once at the top level
+// and bare type/format/enum entries in the options/arguments envelopes and
+// view branches, keeping the per-operation schema bounded. tools/list stays
+// compact and omits them; see the allowlist comment above.
+func requestFreshnessSchemaProperties(withDescriptions bool) map[string]any {
+	properties := make(map[string]any, len(requestFreshnessArgNames))
+	for _, name := range requestFreshnessArgNames {
+		base, ok := requestFreshnessPropertySchemas[name]
+		if !ok {
+			continue
+		}
+		property := make(map[string]any, len(base))
+		for key, value := range base {
+			if key == "description" && !withDescriptions {
+				continue
+			}
+			property[key] = value
+		}
+		properties[name] = property
+	}
+	return properties
+}
 
 // freshnessArgContainers are the envelopes a facade caller may nest a
 // request-level knob inside. The top level is read first; these mirror the
@@ -178,7 +232,7 @@ func takeRequestFreshness(req *mcp.CallToolRequest) requestFreshness {
 	}
 	if raw, present := requestRawArg(req, freshnessScopeArgName); present {
 		value, ok := raw.(string)
-		if !ok || value != "file" && value != "relations" && value != "derived" {
+		if !ok || !slices.Contains(freshnessScopeValues, value) {
 			freshness.err = graphview.NewViewError(graphview.CodeInvalidViewSelector,
 				"freshness_scope must be file, relations, or derived")
 			return freshness
@@ -724,18 +778,24 @@ func freshnessDeadlineRefusal(deadline time.Time, waited time.Duration) error {
 //
 // The reason is carried verbatim so the refusal text and the fresh_reason a
 // non-exact caller would have received are the same vocabulary.
+//
+// The committed-base refusal names require_exact as the control to drop first.
+// Without it awaitWatchedFreshness still waits for a watched primary's pending
+// edits; without require_fresh nothing waits, and the caller reads a graph that
+// may not hold its own last edit.
 func freshnessExactRefusal(reason string, waited time.Duration) error {
 	if reason == "" {
 		reason = freshReasonRouteWithdrawn
 	}
 	if reason == freshReasonCommittedBaseAdvance {
 		return graphview.NewViewError(graphview.CodeCapabilityUnavailable, fmt.Sprintf(
-			"the selected graph cannot advance its committed base (fresh_reason %q); "+
-				"increasing wait_deadline cannot make it working-copy fresh. "+
-				"Remove require_fresh and wait_deadline to read the indexed graph, "+
-				"select a dedicated graph with view.kind:base and its graph_id, "+
-				"or use an automatic checkout for a fresh working-copy graph; "+
-				"require_exact refused the stale graph, so no fallback was served",
+			"the selected graph cannot advance its committed base (fresh_reason %q), "+
+				"so require_exact together with require_fresh is always refused here and a later wait_deadline cannot help. "+
+				"On a watched primary or dedicated checkout, remove require_exact and keep require_fresh and wait_deadline: "+
+				"callers, usages, impact and symbol search then wait for pending edits. "+
+				"For a ref or commit view, or to read the indexed graph as it is, remove require_fresh and wait_deadline "+
+				"(view.kind:base with a graph_id selects a dedicated graph). "+
+				"Only an automatic checkout can serve both; no fallback was served",
 			reason))
 	}
 	return graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf(

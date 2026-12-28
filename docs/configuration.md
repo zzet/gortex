@@ -506,7 +506,7 @@ Semantic enrichment (`go/types`, LSP). Setup: [lsp.md](lsp.md). Only `skip_embed
 | `semantic.lsp_open_docs` | `string` | `""` | `didOpen`/`didClose` lifecycle: empty (each server spec decides), `on` or `off`. Env: `GORTEX_LSP_OPEN_DOCS`. |
 | `semantic.lsp_max_parallel` | `int` | `0` (per server) | Concurrent requests per LSP server when positive. Env: `GORTEX_LSP_MAX_PARALLEL`. |
 | `semantic.additional_workspace_folders` | `[]string` | `[]` | Extra workspace folders sent in LSP `initialize`. |
-| `semantic.exclude_globs` | `[]string` | `[]` | Extra path globs skipped by enrichment. |
+| `semantic.exclude_globs` | `[]string` | `[]` | Extra path globs skipped by enrichment. Only a standalone `**` spans directories. For example, `src/**.ts` matches files directly in `src`, while `src/**/*.ts` also matches files in subdirectories. |
 | `semantic.providers[]` | `object` | built-in | Custom or overridden provider specs: `name`, `command`, `args`, `languages`, `priority`, `enabled`, `mode`, `daemon`, `max_parallel`, `env`, `connect` (`network`, `address`, `fallback_spawn`). |
 | `semantic.skip_embed` | `[{language, kinds}]` | built-in baseline | `(language, kind)` pairs kept in the graph but not embedded. |
 | `semantic.skip_search` | `[{language, kinds}]` | built-in baseline | `(language, kind)` pairs kept in the graph but left out of the text search index. |

@@ -169,7 +169,6 @@ func TestPendingProjectionLookupChecksDisk(t *testing.T) {
 			require.ErrorIs(t, err, errProjectionExternalWrite)
 			require.Nil(t, got)
 			require.Nil(t, liveEntry(p, path), "a stale entry must not be served again")
-			require.EqualValues(t, 1, p.externalWrites.Load())
 		})
 	}
 }

@@ -71,6 +71,7 @@ func realUserStatePaths() []string {
 	paths := []string{
 		config.DefaultGlobalConfigPath(),
 		filepath.Join(platform.ConfigDir(), "servers.toml"),
+		daemonHTTPTokenFile(),
 		filepath.Join(platform.CacheDir(), "query-log.jsonl"),
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {

@@ -354,6 +354,15 @@ type goDeferredTypeRef struct {
 	kind     graph.EdgeKind
 }
 
+// target names the type by its import path when it is qualified, so that a use
+// links to that package's type and never to another type of the same name.
+func (r goDeferredTypeRef) target(imports map[string]string) string {
+	if importPath := imports[r.pkg]; r.pkg != "" && importPath != "" {
+		return "unresolved::extern::" + importPath + "::" + r.typeName
+	}
+	return "unresolved::" + r.typeName
+}
+
 type goDeferredValueSel struct {
 	field    string
 	receiver string
@@ -1089,10 +1098,8 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			continue
 		}
 		importPath, isImport := imports[c.receiver]
-		if isImport && (paramNamesByFunc[callerID][c.receiver] || recvNameByID[callerID] == c.receiver) {
-			// A parameter or receiver hides a name that is only assumed for the import.
-			isImport = goNameBeforeMajorVersion(importPath) != c.receiver
-		}
+		// In a body, a parameter or receiver hides an import of the same name.
+		isImport = isImport && !paramNamesByFunc[callerID][c.receiver] && recvNameByID[callerID] != c.receiver
 		if isImport {
 			target = "unresolved::extern::" + importPath + "::" + c.method
 			edge := &graph.Edge{
@@ -1199,7 +1206,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			callerID = filePath
 		}
 		result.Edges = append(result.Edges, &graph.Edge{
-			From: callerID, To: "unresolved::" + r.typeName,
+			From: callerID, To: r.target(imports),
 			Kind: r.kind, FilePath: filePath, Line: r.line,
 		})
 	}
@@ -1211,7 +1218,7 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 			callerID = filePath
 		}
 		result.Edges = append(result.Edges, &graph.Edge{
-			From: callerID, To: "unresolved::" + r.typeName,
+			From: callerID, To: r.target(imports),
 			Kind: r.kind, FilePath: filePath, Line: r.line,
 		})
 	}
@@ -1346,7 +1353,48 @@ func (e *GoExtractor) ExtractWithOptions(filePath string, src []byte, opts parse
 		captureGoFrameRoutes(result, root, work, filePath, src)
 	})
 
+	dedupeGoFieldEdges(result)
+
 	return result, nil
+}
+
+// dedupeGoFieldEdges collapses `unresolved::*.field` edges that share
+// (from, to, kind, line) so the graph and the store, which apply opposite
+// keep-first / keep-last rules to such duplicates, agree. The edge carrying
+// receiver_type wins; otherwise the first one stays.
+func dedupeGoFieldEdges(result *parser.ExtractionResult) {
+	type key struct {
+		from, to string
+		kind     graph.EdgeKind
+		line     int
+	}
+	var idx map[key]int // created on the first unresolved::*. edge
+	out := result.Edges[:0]
+	for _, ed := range result.Edges {
+		if !strings.HasPrefix(ed.To, "unresolved::*.") {
+			out = append(out, ed)
+			continue
+		}
+		if idx == nil {
+			idx = map[key]int{}
+		}
+		k := key{ed.From, ed.To, ed.Kind, ed.Line}
+		i, ok := idx[k]
+		if !ok {
+			idx[k] = len(out)
+			out = append(out, ed)
+			continue
+		}
+		if _, has := out[i].Meta["receiver_type"]; !has {
+			if _, typed := ed.Meta["receiver_type"]; typed {
+				out[i] = ed
+			}
+		}
+	}
+	for i := len(out); i < len(result.Edges); i++ {
+		result.Edges[i] = nil
+	}
+	result.Edges = out
 }
 
 // --- Per-match emit helpers -----------------------------------------
@@ -2475,20 +2523,17 @@ func (e *GoExtractor) recordShortVarType(m parser.QueryResult, src []byte, tenv 
 	if valueCap == nil || valueCap.Node == nil {
 		return
 	}
-	// The query pairs every name with every value. In `a, b := NewA(), NewB()`
-	// only those at the same position belong together, and in `x, err := NewFoo()`
-	// only the first name gets the constructed value.
-	paired := namedPosition(m.Captures["svar.name"].Node) == namedPosition(valueCap.Node)
-	if !paired && valueCap.Node.Parent().NamedChildCount() > 1 {
+	// The query pairs every name with every value. Only those at the same
+	// position belong together: in `a, b := NewA(), NewB()` b is not an A, and
+	// in `x, err := NewFoo()` only x gets the constructed value.
+	if namedPosition(m.Captures["svar.name"].Node) != namedPosition(valueCap.Node) {
 		return
 	}
 	if inferred := inferTypeFromGoExpr(valueCap.Node, src); inferred != "" {
 		tenv[name] = inferred
 		delete(ctorByVar, name)
-		if paired {
-			if ctor := goConstructorName(valueCap.Node, src, imports); ctor != "" {
-				ctorByVar[name] = ctor
-			}
+		if ctor := goConstructorName(valueCap.Node, src, imports); ctor != "" {
+			ctorByVar[name] = ctor
 		}
 	}
 }

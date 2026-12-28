@@ -292,7 +292,6 @@ func TestStopBriefingWordingIsInformational(t *testing.T) {
 	briefings := map[string]string{
 		"attributed":   stopHook(t, port, "wording-owned", repoFixtureRoot),
 		"unattributed": stopHook(t, port, "wording-tree", t.TempDir()),
-		"lagging":      stopHook(t, port, "wording-lag", t.TempDir()),
 	}
 	for name, briefing := range briefings {
 		if briefing == "" {
@@ -303,13 +302,14 @@ func TestStopBriefingWordingIsInformational(t *testing.T) {
 				t.Errorf("%s briefing still says %q:\n%s", name, imperative, briefing)
 			}
 		}
-	}
-	for _, name := range []string{"attributed", "unattributed"} {
 		for _, want := range []string{"risk `CRITICAL` (from caller fan-in, not a finding)", "No reply is needed"} {
-			if !strings.Contains(briefings[name], want) {
-				t.Errorf("%s briefing missing %q:\n%s", name, want, briefings[name])
+			if !strings.Contains(briefing, want) {
+				t.Errorf("%s briefing missing %q:\n%s", name, want, briefing)
 			}
 		}
+	}
+	if lagging := stopHook(t, port, "wording-lag", t.TempDir()); lagging != "" {
+		t.Errorf("lagging: Stop must stay silent when relations lag (#2766):\n%s", lagging)
 	}
 }
 

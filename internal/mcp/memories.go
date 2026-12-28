@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/persistence"
 )
@@ -35,6 +37,12 @@ type memoryManager struct {
 	store   persistence.MemoryStore
 	sidecar *persistence.SidecarStore
 	repoKey string
+	// sidecarPath / legacyDir are what an open (or a retry of a failed one)
+	// needs. Empty when the manager was built without a cache dir.
+	sidecarPath string
+	legacyDir   string
+	openErr     error
+	logger      *zap.Logger
 }
 
 // newMemoryManager constructs a manager, lazily loading any existing
@@ -42,30 +50,80 @@ type memoryManager struct {
 // manager. The sidecar lives at <cacheDir>/sidecar.sqlite; any legacy
 // memories.gob.gz under the per-repo cache subdir is imported once,
 // then renamed to *.bak.
-func newMemoryManager(cacheDir, repoPath string) *memoryManager {
+func newMemoryManager(cacheDir, repoPath string, logger *zap.Logger) *memoryManager {
+	mm := &memoryManager{logger: logger}
 	if cacheDir == "" || repoPath == "" {
-		return &memoryManager{}
+		return mm
 	}
-	sidecar, err := persistence.OpenSidecar(persistence.DefaultSidecarPath(cacheDir))
-	if err != nil || sidecar == nil {
-		return &memoryManager{}
+	mm.sidecarPath = persistence.DefaultSidecarPath(cacheDir)
+	mm.repoKey = persistence.RepoCacheKey(repoPath)
+	mm.legacyDir = persistence.MemoriesDir(cacheDir, repoPath)
+	// The error is kept on mm.openErr so the first caller surfaces it.
+	_ = mm.openLocked()
+	return mm
+}
+
+// openLocked makes sure the store is open, retrying an open that failed at
+// construction. OpenSidecar caches only successful opens, so a transient
+// failure (another process holding the file during the rollback→WAL
+// conversion, routine on Windows) otherwise leaves the manager unable to
+// save until the process restarts. Callers hold mm.mu (or are the
+// constructor, before the manager is shared).
+func (mm *memoryManager) openLocked() error {
+	if mm.sidecar == nil && mm.sidecarPath != "" {
+		sidecar, err := persistence.OpenSidecar(mm.sidecarPath)
+		if err != nil || sidecar == nil {
+			if err == nil {
+				err = fmt.Errorf("memories sidecar unavailable at %s", mm.sidecarPath)
+			}
+			if mm.openErr == nil {
+				mm.warn("open memories sidecar failed", zap.String("path", mm.sidecarPath), zap.Error(err))
+			}
+			mm.openErr = err
+			return err
+		}
+		mm.sidecar = sidecar
+		mm.openErr = nil
+		if err := sidecar.MigrateLegacyMemories(mm.repoKey, mm.legacyDir); err != nil {
+			mm.warn(legacyImportFailedMsg, zap.Error(err))
+		}
+		rows, err := sidecar.LoadMemoriesRows(mm.repoKey)
+		if err != nil {
+			mm.warn("load memories failed", zap.Error(err))
+		} else {
+			mm.store.Entries = rows
+		}
+		return nil
 	}
-	return newMemoryManagerFromSidecar(sidecar, persistence.RepoCacheKey(repoPath), persistence.MemoriesDir(cacheDir, repoPath))
+	// A manager that was deliberately built with no cache dir is
+	// in-memory only; one whose open failed reports that failure.
+	return mm.openErr
 }
 
 // newMemoryManagerFromSidecar builds a memory manager bound to an
 // already-open sidecar + repo key, importing legacyDir/memories.gob.gz
 // once. Used by the daemon path where the sidecar is opened once and
 // shared across managers.
-func newMemoryManagerFromSidecar(sidecar *persistence.SidecarStore, repoKey, legacyDir string) *memoryManager {
-	mm := &memoryManager{sidecar: sidecar, repoKey: repoKey}
+func newMemoryManagerFromSidecar(sidecar *persistence.SidecarStore, repoKey, legacyDir string, logger *zap.Logger) *memoryManager {
+	mm := &memoryManager{sidecar: sidecar, repoKey: repoKey, legacyDir: legacyDir, logger: logger}
 	if sidecar != nil {
-		_ = sidecar.MigrateLegacyMemories(repoKey, legacyDir)
-		if rows, err := sidecar.LoadMemoriesRows(repoKey); err == nil {
+		if err := sidecar.MigrateLegacyMemories(repoKey, legacyDir); err != nil {
+			mm.warn(legacyImportFailedMsg, zap.Error(err))
+		}
+		rows, err := sidecar.LoadMemoriesRows(repoKey)
+		if err != nil {
+			mm.warn("load memories failed", zap.Error(err))
+		} else {
 			mm.store.Entries = rows
 		}
 	}
 	return mm
+}
+
+func (mm *memoryManager) warn(msg string, fields ...zap.Field) {
+	if mm.logger != nil {
+		mm.logger.Warn(msg, fields...)
+	}
 }
 
 // allEntries returns a snapshot copy of every stored memory entry, for callers
@@ -135,10 +193,23 @@ type memoryOrigin struct {
 // mistaken for a memory from before origins were recorded.
 const memoryOriginUnbound = "(unbound session)"
 
+type memorySaveOptions struct{ keepConfidence bool }
+
+type memorySaveOption func(*memorySaveOptions)
+
+// keepConfidence makes Save store entry.Confidence as given, including 0.
+func keepConfidence(o *memorySaveOptions) { o.keepConfidence = true }
+
 // Save persists a new entry, returning the generated ID. Defaults
 // for missing fields: Confidence=1.0, Importance=3, Kind="reference",
-// Source="manual".
-func (mm *memoryManager) Save(entry persistence.MemoryEntry) (string, error) {
+// Source="manual". Pass keepConfidence when entry.Confidence was chosen
+// deliberately, so that 0 is stored as 0 rather than defaulted.
+func (mm *memoryManager) Save(entry persistence.MemoryEntry, opts ...memorySaveOption) (string, error) {
+	var o memorySaveOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+
 	mm.mu.Lock()
 	defer mm.mu.Unlock()
 
@@ -156,7 +227,7 @@ func (mm *memoryManager) Save(entry persistence.MemoryEntry) (string, error) {
 	entry.FilePaths = dedupeStrings(entry.FilePaths)
 	entry.Tags = dedupeStrings(normaliseTags(entry.Tags))
 
-	if entry.Confidence == 0 {
+	if entry.Confidence == 0 && !o.keepConfidence {
 		entry.Confidence = 1.0
 	}
 	if entry.Importance == 0 {
@@ -169,10 +240,10 @@ func (mm *memoryManager) Save(entry persistence.MemoryEntry) (string, error) {
 		entry.Source = "manual"
 	}
 
-	mm.store.Entries = append(mm.store.Entries, entry)
 	if err := mm.persistLocked(entry); err != nil {
 		return entry.ID, err
 	}
+	mm.store.Entries = append(mm.store.Entries, entry)
 	mm.trimLocked()
 	return entry.ID, nil
 }
@@ -183,6 +254,9 @@ func (mm *memoryManager) Update(id string, patch MemoryPatch) (persistence.Memor
 	mm.mu.Lock()
 	defer mm.mu.Unlock()
 
+	if err := mm.openLocked(); err != nil {
+		return persistence.MemoryEntry{}, err
+	}
 	idx := mm.findLocked(id)
 	if idx < 0 {
 		return persistence.MemoryEntry{}, fmt.Errorf("memory %q not found", id)
@@ -231,10 +305,10 @@ func (mm *memoryManager) Update(id string, patch MemoryPatch) (persistence.Memor
 		e.AutoLinks = dedupeStrings(append(append([]string{}, e.AutoLinks...), patch.AddLinks...))
 	}
 	e.UpdatedAt = time.Now().UTC()
-	mm.store.Entries[idx] = e
 	if err := mm.persistLocked(e); err != nil {
 		return e, err
 	}
+	mm.store.Entries[idx] = e
 	return e, nil
 }
 
@@ -243,15 +317,20 @@ func (mm *memoryManager) Delete(id string) error {
 	mm.mu.Lock()
 	defer mm.mu.Unlock()
 
+	if err := mm.openLocked(); err != nil {
+		return err
+	}
 	idx := mm.findLocked(id)
 	if idx < 0 {
 		return nil
 	}
-	mm.store.Entries = append(mm.store.Entries[:idx], mm.store.Entries[idx+1:]...)
-	if mm.sidecar == nil {
-		return nil
+	if mm.sidecar != nil {
+		if err := mm.sidecar.DeleteMemory(mm.repoKey, id); err != nil {
+			return err
+		}
 	}
-	return mm.sidecar.DeleteMemory(mm.repoKey, id)
+	mm.store.Entries = append(mm.store.Entries[:idx], mm.store.Entries[idx+1:]...)
+	return nil
 }
 
 // Get returns a single memory by ID, or (zero, false) when not found.
@@ -386,6 +465,9 @@ func (mm *memoryManager) findLocked(id string) int {
 // persistLocked writes a single memory row to the sidecar. No-op for
 // an in-memory-only manager. Callers hold mm.mu.
 func (mm *memoryManager) persistLocked(e persistence.MemoryEntry) error {
+	if err := mm.openLocked(); err != nil {
+		return err
+	}
 	if mm.sidecar == nil {
 		return nil
 	}
@@ -400,9 +482,12 @@ func (mm *memoryManager) trimLocked() {
 		return
 	}
 	if err := mm.sidecar.TrimMemories(mm.repoKey, maxMemoriesCap); err != nil {
+		mm.warn("trim memories failed", zap.Error(err))
 		return
 	}
-	if rows, err := mm.sidecar.LoadMemoriesRows(mm.repoKey); err == nil {
+	if rows, err := mm.sidecar.LoadMemoriesRows(mm.repoKey); err != nil {
+		mm.warn("reload memories after trim failed", zap.Error(err))
+	} else {
 		mm.store.Entries = rows
 	}
 }
@@ -464,7 +549,7 @@ type surfaceHit struct {
 	SymbolIDs    []string  `json:"symbol_ids,omitempty"`
 	FilePaths    []string  `json:"file_paths,omitempty"`
 	Importance   int       `json:"importance,omitempty"`
-	Confidence   float32   `json:"confidence,omitempty"`
+	Confidence   float32   `json:"confidence"`
 	Pinned       bool      `json:"pinned,omitempty"`
 	Score        float32   `json:"score"`
 	UpdatedAt    time.Time `json:"updated_at"`
@@ -555,7 +640,7 @@ func (res *surfaceResult) diagnoseEmptyAnchoredResult(
 //	+0.4  if pinned
 //	+0.3  if updated within the last 30 days
 //	+0.2  if AccessCount > 0 (already proven useful)
-//	*= confidence (when 0 < confidence < 1)
+//	*= confidence (when confidence < 1)
 //
 // Containing files of anchor symbols are added to the file set
 // automatically — a memory anchored to the file usually applies
@@ -673,7 +758,7 @@ func (mm *memoryManager) Surface(opts SurfaceOptions, resolveNode func(string) *
 		if e.AccessCount > 0 {
 			score += 0.2
 		}
-		if e.Confidence > 0 && e.Confidence < 1 {
+		if e.Confidence < 1 {
 			score *= e.Confidence
 		}
 

@@ -69,19 +69,19 @@ const pluginMCPJSON = `{
 }
 `
 
+// PluginHookMarker is the extra argument that tells `gortex hook` the plugin
+// started it. A binary older than the marker ignores it, where an unknown flag
+// would fail every hook.
+const PluginHookMarker = "claude-plugin"
+
 // pluginHooksJSON is the hooks/hooks.json content for the
 // marketplace plugin. Six event bindings (PreToolUse, UserPromptSubmit,
-// SubagentStart, SubagentStop, Stop, SessionStart) all dispatch
-// through ${CLAUDE_PLUGIN_ROOT}/hooks-handlers/gortex-hook.sh
-// — a thin wrapper that locates the gortex binary and invokes
-// `gortex hook`. The wrapper's job is:
-//
-//   - Fail soft when gortex is missing (print to stderr, exit 0) so
-//     a marketplace user without the binary doesn't see hard errors
-//     on every Claude Code action.
-//   - Forward stdin / stderr / argv unchanged so all today's
-//     `gortex hook` event-dispatcher logic in internal/hooks/dispatch.go
-//     keeps working byte-for-byte.
+// SubagentStart, SubagentStop, Stop, SessionStart) are listed here, and
+// pluginHooksWithLocalizationTerminality adds PostToolUse as the seventh.
+// All run `gortex hook` in exec form: with args set, Claude Code starts the
+// binary itself and needs no shell, so the hooks also work on Windows without
+// Git Bash. When gortex is not on PATH Claude Code shows a hook error and
+// carries on.
 //
 // The %s is filled with CurrentPreToolUseMatcher at emit time so the
 // marketplace plugin and the `gortex init` settings.json never drift.
@@ -94,7 +94,8 @@ const pluginHooksJSON = `{
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks-handlers/gortex-hook.sh\"",
+            "command": "gortex",
+            "args": ["hook", "claude-plugin"],
             "timeout": 15,
             "statusMessage": "Enforcing Gortex graph access policy..."
           }
@@ -106,7 +107,8 @@ const pluginHooksJSON = `{
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks-handlers/gortex-hook.sh\"",
+            "command": "gortex",
+            "args": ["hook", "claude-plugin"],
             "timeout": 3,
             "statusMessage": "Starting a fresh Gortex turn..."
           }
@@ -118,7 +120,8 @@ const pluginHooksJSON = `{
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks-handlers/gortex-hook.sh\"",
+            "command": "gortex",
+            "args": ["hook", "claude-plugin"],
             "timeout": 3,
             "statusMessage": "Starting an isolated Gortex subagent turn..."
           }
@@ -130,7 +133,8 @@ const pluginHooksJSON = `{
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks-handlers/gortex-hook.sh\"",
+            "command": "gortex",
+            "args": ["hook", "claude-plugin"],
             "timeout": 3,
             "statusMessage": "Clearing Gortex subagent turn state..."
           }
@@ -142,7 +146,8 @@ const pluginHooksJSON = `{
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks-handlers/gortex-hook.sh\"",
+            "command": "gortex",
+            "args": ["hook", "claude-plugin"],
             "timeout": 45,
             "statusMessage": "Running Gortex post-task diagnostics..."
           }
@@ -154,7 +159,8 @@ const pluginHooksJSON = `{
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks-handlers/gortex-hook.sh\"",
+            "command": "gortex",
+            "args": ["hook", "claude-plugin"],
             "timeout": 3,
             "statusMessage": "Loading Gortex graph orientation..."
           }
@@ -163,32 +169,6 @@ const pluginHooksJSON = `{
     ]
   }
 }
-`
-
-// pluginHookHandler is the bash wrapper script that every hook event
-// invokes. It locates the gortex binary on PATH, runs `gortex hook`
-// with stdin/stderr/argv forwarded, and degrades gracefully when the
-// binary is missing — print one warning to stderr and exit 0 so a
-// missing binary never blocks the user's Claude Code session.
-const pluginHookHandler = `#!/usr/bin/env bash
-# gortex marketplace-plugin hook wrapper.
-# Locates the gortex binary on PATH and forwards the Claude Code hook
-# event to ` + "`gortex hook`" + `. Falls back to a soft-fail (warn-and-exit-0)
-# when gortex is not installed, so a missing binary never blocks the
-# user's session — the marketplace plugin can always be installed in
-# advance of the binary.
-#
-# Install gortex via:  curl -fsSL https://get.gortex.dev | sh
-set -u
-
-if ! command -v gortex >/dev/null 2>&1; then
-  echo "gortex binary not found on PATH — install via 'curl -fsSL https://get.gortex.dev | sh' to enable graph-aware hooks." >&2
-  exit 0
-fi
-
-# GORTEX_HOOK_PLUGIN lets gortex read the posture from GORTEX_HOOK_MODE;
-# hooks installed by ` + "`gortex install`" + ` ignore that variable.
-GORTEX_HOOK_PLUGIN=1 exec gortex hook "$@"
 `
 
 const pluginReadmeBody = `# Gortex — Claude Code Plugin
@@ -220,6 +200,13 @@ it and write only what a plugin cannot: the permission rule for the plugin's
 read-only tools, the CLAUDE.md blocks and the per-repo community skills under
 ` + "`.claude/skills/generated/`" + `. ` + "`gortex doctor`" + ` reports a setup that registers
 Gortex twice.
+
+The hooks start ` + "`gortex`" + ` directly rather than through a shell, so on Windows they
+don't need Git Bash. This needs Claude Code 2.1.139 or newer: older versions run
+plain ` + "`gortex`" + ` instead of ` + "`gortex hook`" + `, so the hooks do nothing and the help
+text ends up in the session. If ` + "`gortex`" + ` is not on PATH, Claude Code shows a hook
+error and carries on. Update the plugin and the binary together: an older binary
+ignores ` + "`GORTEX_HOOK_MODE`" + ` when a newer plugin starts it.
 
 ## Hook posture
 
@@ -369,15 +356,12 @@ func EmitPluginBundle(spec PluginBundleSpec) ([]string, error) {
 		}
 	}
 
-	// 7. hooks/hooks.json + hooks-handlers/gortex-hook.sh
+	// 7. hooks/hooks.json
 	pluginHooks, err := pluginHooksWithLocalizationTerminality(fmt.Appendf(nil, pluginHooksJSON, CurrentPreToolUseMatcher))
 	if err != nil {
 		return nil, err
 	}
 	if err := write("hooks/hooks.json", pluginHooks, 0o644); err != nil {
-		return nil, err
-	}
-	if err := write("hooks-handlers/gortex-hook.sh", []byte(pluginHookHandler), 0o755); err != nil {
 		return nil, err
 	}
 

@@ -96,6 +96,17 @@ func TestScan_RespectsMaxText(t *testing.T) {
 	}
 }
 
+func TestScan_MaxTextKeepsRunesWhole(t *testing.T) {
+	// "é" takes two bytes, so a cap of 4 bytes falls inside the second one.
+	got := Scan([]byte("// TODO: xééé"), defaultTags(), 4)
+	if len(got) != 1 {
+		t.Fatalf("got %d findings, want 1", len(got))
+	}
+	if got[0].Text != "xé" {
+		t.Errorf("Text = %q, want %q", got[0].Text, "xé")
+	}
+}
+
 func TestScan_BytePrefilterPreservesCandidateSemantics(t *testing.T) {
 	src := []byte(`value := "// TODO: marker inside a string"
 	// TODO(alice)[2026-05-01]: fix parser #123
@@ -131,14 +142,29 @@ func TestScan_CandidateStringsOwnTheirStorage(t *testing.T) {
 	}
 	want := got[0]
 
-	// Neither caller mutation nor a subsequent scan reusing the pooled
-	// scanner buffer may alter strings retained by the first Finding.
+	// Neither caller mutation nor a subsequent scan may alter strings
+	// retained by the first Finding.
 	for i := range source {
 		source[i] = 'x'
 	}
 	_ = Scan([]byte("// FIXME(bob): overwrite pooled scanner storage #456\n"), defaultTags(), 200)
 	if got[0] != want {
 		t.Fatalf("finding aliases mutable scanner storage: got %#v, want %#v", got[0], want)
+	}
+}
+
+func TestScan_LongLineDoesNotStopTheScan(t *testing.T) {
+	// A line over 1 MiB, such as minified code, sits between two markers.
+	source := []byte("// TODO: before\r\n" +
+		"var bundle = \"" + repeat("x", 2<<20) + "\"\r\n" +
+		"// FIXME: after\r\n")
+	got := Scan(source, defaultTags(), 200)
+	want := []Finding{
+		{Tag: "TODO", Text: "before", Line: 1},
+		{Tag: "FIXME", Text: "after", Line: 3},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("findings:\n got: %#v\nwant: %#v", got, want)
 	}
 }
 

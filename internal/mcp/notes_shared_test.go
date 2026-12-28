@@ -25,7 +25,7 @@ func newTestServer(t *testing.T) *Server {
 		sessions:   newSessionMap(),
 		toolScopes: newScopeRegistry(),
 	}
-	s.notes = newNotesManager("", "")
+	s.notes = newNotesManager("", "", nil)
 	return s
 }
 

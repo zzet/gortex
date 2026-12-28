@@ -5,12 +5,16 @@ package indexer
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
 
+	"go.uber.org/zap"
+
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/semantic"
+	"github.com/zzet/gortex/internal/semantic/tstypes"
 )
 
 // builderSemanticTreeA: caller.go calls Compute and Extra (core.go) and Helper
@@ -200,10 +204,10 @@ func TestProviderEdgeIntoTheChangeNeedsItsTargetToSurvive(t *testing.T) {
 	changed := map[string]struct{}{builderRepoPrefix + "/core.go": {}}
 	edge := semantic.NewSemanticEdge(builderRepoPrefix+"/caller.go::Run", compute,
 		graph.EdgeCalls, builderRepoPrefix+"/caller.go", 4, "scip-test")
-	if builderSemanticEdgeBelow(edge, changed, map[string]struct{}{}) {
+	if builderSemanticEdgeBelow(edge, changed, map[string]*graph.Node{}) {
 		t.Fatal("a provider edge to a symbol the change removed was excused")
 	}
-	if !builderSemanticEdgeBelow(edge, changed, map[string]struct{}{compute: {}}) {
+	if !builderSemanticEdgeBelow(edge, changed, map[string]*graph.Node{compute: {}}) {
 		t.Fatal("a provider edge to a symbol the change kept was not excused")
 	}
 	if !builderSemanticEdgeBelow(edge, map[string]struct{}{}, nil) {
@@ -212,6 +216,39 @@ func TestProviderEdgeIntoTheChangeNeedsItsTargetToSurvive(t *testing.T) {
 	plain := &graph.Edge{From: edge.From, To: edge.To, Kind: edge.Kind, FilePath: edge.FilePath, Line: edge.Line}
 	if builderSemanticEdgeBelow(plain, map[string]struct{}{}, nil) {
 		t.Fatal("an edge no provider wrote was excused")
+	}
+}
+
+// TestProviderCallThroughAResultNeedsTheResultToHold: a provider call whose
+// receiver was typed through a callable's result is excused only while that
+// callable, where the change touched it, still declares the same result.
+func TestProviderCallThroughAResultNeedsTheResultToHold(t *testing.T) {
+	service := builderRepoPrefix + "/Service.kt"
+	next := service + "::Service.next"
+	edge := semantic.NewSemanticEdge(builderRepoPrefix+"/Run.kt::chained", service+"::Worker.start",
+		graph.EdgeCalls, builderRepoPrefix+"/Run.kt", 2, "kotlin-types")
+	edge.Meta[graph.MetaReceiverResults] = map[string]any{next: "Worker"}
+	returning := func(result string) *graph.Node {
+		return &graph.Node{ID: next, FilePath: service, Meta: map[string]any{"return_type": result}}
+	}
+	changed := map[string]struct{}{service: {}}
+	for _, tc := range []struct {
+		name      string
+		changed   map[string]struct{}
+		survivors map[string]*graph.Node
+		excused   bool
+	}{
+		{"the callable is outside the change", map[string]struct{}{}, nil, true},
+		{"the change kept its result", changed, map[string]*graph.Node{next: returning("Worker"), service + "::Worker.start": {}}, true},
+		{"the change kept a result only the type analysis stamps", changed, map[string]*graph.Node{next: returning(""), service + "::Worker.start": {}}, true},
+		{"the change re-typed its result", changed, map[string]*graph.Node{next: returning("Other"), service + "::Worker.start": {}}, false},
+		{"the change removed it", changed, map[string]*graph.Node{service + "::Worker.start": {}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := builderSemanticEdgeBelow(edge, tc.changed, tc.survivors); got != tc.excused {
+				t.Errorf("excused = %t, want %t", got, tc.excused)
+			}
+		})
 	}
 }
 
@@ -641,5 +678,250 @@ func TestProviderBelowAppliesOnlyToLanguagesNoProviderRechecked(t *testing.T) {
 	}
 	if _, ok := got["go"]; !ok {
 		t.Errorf("a type checker cut short may still have written bindings, but go is missing: %v", got)
+	}
+}
+
+// builderResultTree is Kotlin in which chained calls start on what
+// Service.next returns, beside a call of next itself and a call that does not
+// go through it. Pool declares another next in the same file.
+func builderResultTree() map[string]string {
+	return map[string]string{
+		"Service.kt": `class Worker {
+    fun start() {}
+    fun stop() {}
+}
+
+class Other {
+    fun start() {}
+}
+
+class Service {
+    fun next(): Worker { return Worker() }
+}
+
+class Pool {
+    fun next(): Worker { return Worker() }
+}
+`,
+		"Run.kt": `fun chained(s: Service, w: Worker) {
+    s.next().start()
+    w.stop()
+}
+`,
+	}
+}
+
+// builderResultFixture is a tree in which caller calls start, at line, on
+// what a callable in file returns.
+type builderResultFixture struct {
+	spec                *tstypes.LangSpec
+	lang, file          string
+	tree                func() map[string]string
+	caller, start, line string
+}
+
+// builderKotlinResult is builderResultTree.
+var builderKotlinResult = builderResultFixture{
+	spec: tstypes.KotlinSpec(), lang: "kotlin", file: "Service.kt", tree: builderResultTree,
+	caller: "Run.kt::chained", start: "Service.kt::Worker.start", line: "2",
+}
+
+// builderResultRun runs builderKotlinResult (see builderResultRunOn).
+func builderResultRun(t *testing.T, edit func(string) string) (below, composed map[string]string, report BuildReport) {
+	t.Helper()
+	return builderResultRunOn(t, builderKotlinResult, edit)
+}
+
+// builderResultRunOn indexes fx's tree as the base with fx's type analysis,
+// then builds a commit layer in which fx.file reads edit(fx.file) and no
+// analysis runs, and returns the caller's calls below and in the composed
+// view, each as "<target>@<line>" to its origin.
+func builderResultRunOn(t *testing.T, fx builderResultFixture, edit func(string) string) (below, composed map[string]string, report BuildReport) {
+	t.Helper()
+	builderIsolateGit(t)
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "1")
+	tree := fx.tree()
+	repo := builderTempDir(t, "result")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	builderWriteTree(t, repo, tree)
+	builderGit(t, repo, "add", "-A")
+	builderGit(t, repo, "commit", "-m", "base")
+	baseTree := builderGit(t, repo, "rev-parse", "HEAD^{tree}")
+	store := builderOpenStore(t, "result")
+	manager := semantic.NewManager(semantic.Config{Enabled: true}, zap.NewNop())
+	manager.RegisterProvider(tstypes.NewProvider(fx.spec, zap.NewNop()))
+	t.Cleanup(func() { _ = manager.Close() })
+	builderIndexSemantic(manager)(t, store, repo)
+	caller := builderRepoPrefix + "/" + fx.caller
+	start := builderRepoPrefix + "/" + fx.start
+	below = builderCallSites(store, caller)
+	if below[start+"@"+fx.line] == "" {
+		t.Fatalf("the base has no call from %s to %s (%v); the fixture proves nothing", fx.caller, fx.start, below)
+	}
+
+	tree[fx.file] = edit(tree[fx.file])
+	builderWriteTree(t, repo, tree)
+	builderGit(t, repo, "add", "-A")
+	builderGit(t, repo, "commit", "-m", "target")
+	target := builderGit(t, repo, "rev-parse", "HEAD^{tree}")
+	id, report, err := builderNewBuilder(store).BuildCommitLayer(context.Background(), CommitLayerRequest{
+		Identity: GenerationIdentity{OwnerKind: "dedicated_graph", GraphID: "graph-fixture", LayerID: "result", CheckoutID: "result-checkout"},
+		Base:     store, RepoDir: repo, RootPath: repo, BaseTreeOID: baseTree, TargetTreeOID: target,
+		RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
+	})
+	if err != nil {
+		t.Fatalf("BuildCommitLayer: %v", err)
+	}
+	if _, rechecked := providerRederivedLanguages(&report)[fx.lang]; rechecked {
+		t.Fatalf("a provider re-checked %s; the fixture proves nothing", fx.lang)
+	}
+	return below, builderCallSites(builderComposed(t, store, id), caller), report
+}
+
+// builderCallSites maps "<target>@<line>" of each call that from makes to its
+// origin.
+func builderCallSites(reader graph.Reader, from string) map[string]string {
+	out := map[string]string{}
+	for _, e := range reader.GetOutEdges(from) {
+		if e.Kind == graph.EdgeCalls {
+			out[fmt.Sprintf("%s@%d", e.To, e.Line)] = e.Origin
+		}
+	}
+	return out
+}
+
+// TestCommitThatRetypesAResultDropsTheCallsThroughIt: a commit gives
+// Service.next another result type, and Run.kt, which calls start on that
+// result, is unchanged. The commit layer re-derives Run.kt, where no type
+// analysis runs, so the call has no target, and before this the layer below's
+// link to Worker.start was taken over: both of its ends still exist. The call
+// is open now; the call of next itself and the call that does not go through
+// it keep their links.
+func TestCommitThatRetypesAResultDropsTheCallsThroughIt(t *testing.T) {
+	below, composed, report := builderResultRun(t, func(service string) string {
+		return strings.Replace(service, "class Service {\n    fun next(): Worker { return Worker() }",
+			"class Service {\n    fun next(): Other { return Other() }", 1)
+	})
+	if !slices.Contains(report.ClosurePaths, "Run.kt") {
+		t.Fatalf("Run.kt is not in the closure %v; the fixture proves nothing", report.ClosurePaths)
+	}
+	prefix := builderRepoPrefix + "/Service.kt::"
+	if origin, ok := composed[prefix+"Worker.start@2"]; ok {
+		t.Errorf("chained still calls Worker.start (origin %q) after next returns Other: %v", origin, composed)
+	}
+	if _, open := composed["unresolved::*.start@2"]; !open {
+		t.Errorf("the call of start through next is not open: %v", composed)
+	}
+	for _, kept := range []string{prefix + "Service.next@2", prefix + "Worker.stop@3"} {
+		if composed[kept] != below[kept] {
+			t.Errorf("%s is %q, want %q as below: %v", kept, composed[kept], below[kept], composed)
+		}
+	}
+}
+
+// TestCommitThatKeepsAResultKeepsTheCallsThroughIt: a commit that changes
+// something else than the result type of the callable a call went through
+// leaves chained's links exactly as they were. Where the change makes Run.kt
+// a dependent, the pass's own open stub of the call through next sits beside
+// the link it takes over from below, with or without this rule, so only
+// resolved links are compared.
+func TestCommitThatKeepsAResultKeepsTheCallsThroughIt(t *testing.T) {
+	for _, tc := range []struct{ name, from, to string }{
+		{"a parameter", "fun next(): Worker { return Worker() }\n}\n\nclass Pool",
+			"fun next(n: Int = 0): Worker { return Worker() }\n}\n\nclass Pool"},
+		{"the body", "fun next(): Worker { return Worker() }\n}\n\nclass Pool",
+			"fun next(): Worker { val w = Worker(); return w }\n}\n\nclass Pool"},
+		{"another class's next", "class Pool {\n    fun next(): Worker { return Worker() }",
+			"class Pool {\n    fun next(): Other { return Other() }"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			below, composed, _ := builderResultRun(t, func(service string) string {
+				if !strings.Contains(service, tc.from) {
+					t.Fatalf("the fixture has no %q", tc.from)
+				}
+				return strings.Replace(service, tc.from, tc.to, 1)
+			})
+			maps.DeleteFunc(composed, func(site, _ string) bool { return strings.HasPrefix(site, "unresolved::") })
+			if !maps.Equal(composed, below) {
+				t.Errorf("chained's calls changed:\n below    %v\n composed %v", below, composed)
+			}
+		})
+	}
+}
+
+// TestCommitThatKeepsADocResultKeepsTheCallsThroughIt: next has no native
+// result type and gets Engine from its @return doc comment, which only the
+// type analysis reads. The commit layer re-reads Service.php without it, so
+// the surviving next has no return_type there. That says nothing about the
+// result, so the call through next stays linked. Re-typing size, which Run.php
+// also calls, makes Run.php a dependent, which is where the layer weighs the
+// record against the surviving next.
+func TestCommitThatKeepsADocResultKeepsTheCallsThroughIt(t *testing.T) {
+	fx := builderResultFixture{
+		spec: tstypes.PHPSpec(), lang: "php", file: "Service.php",
+		tree: func() map[string]string {
+			return map[string]string{
+				"Service.php": `<?php
+class Engine {
+    public function start(): void {}
+}
+
+class Other {
+    public function start(): void {}
+}
+
+class Service {
+    /** @return Engine */
+    public function next() { return new Engine(); }
+
+    public function size(): Engine { return new Engine(); }
+}
+`,
+				"Run.php": `<?php
+class Run {
+    public function chained(Service $s): void {
+        $s->next()->start();
+        $s->size();
+    }
+}
+`,
+			}
+		},
+		caller: "Run.php::Run.chained", start: "Service.php::Engine.start", line: "4",
+	}
+	const (
+		body   = "public function next() { return new Engine(); }"
+		result = "public function size(): Engine { return new Engine(); }"
+	)
+	for _, tc := range []struct {
+		name      string
+		edits     map[string]string
+		dependent bool
+	}{
+		{"another method's result", map[string]string{result: "public function size(): Other { return new Other(); }"}, true},
+		{"next's body and another method's result", map[string]string{
+			body:   "public function next() { $e = new Engine(); return $e; }",
+			result: "public function size(): Other { return new Other(); }",
+		}, true},
+		{"next's body", map[string]string{body: "public function next() { $e = new Engine(); return $e; }"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			below, composed, report := builderResultRunOn(t, fx, func(service string) string {
+				for from, to := range tc.edits {
+					if !strings.Contains(service, from) {
+						t.Fatalf("the fixture has no %q", from)
+					}
+					service = strings.Replace(service, from, to, 1)
+				}
+				return service
+			})
+			if got := slices.Contains(report.ClosurePaths, "Run.php"); got != tc.dependent {
+				t.Fatalf("Run.php in the closure %v = %t, want %t; the fixture proves nothing", report.ClosurePaths, got, tc.dependent)
+			}
+			maps.DeleteFunc(composed, func(site, _ string) bool { return strings.HasPrefix(site, "unresolved::") })
+			if !maps.Equal(composed, below) {
+				t.Errorf("chained's calls changed:\n below    %v\n composed %v", below, composed)
+			}
+		})
 	}
 }

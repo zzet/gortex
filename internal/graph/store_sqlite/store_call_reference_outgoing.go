@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -56,22 +57,15 @@ func (s *Store) GetCallReferenceOutEdgesContext(ctx context.Context, ids []strin
 		if err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			edge, err := read.scan(rows)
-			if err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			if edge != nil && (edge.Kind == graph.EdgeCalls || edge.Kind == graph.EdgeReferences) {
-				out[edge.From] = append(out[edge.From], edge)
-			}
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
+		if err := read.sources(rows, out); err != nil {
 			return nil, err
 		}
-		if err := rows.Close(); err != nil {
-			return nil, err
+	}
+	if !indexed {
+		for id, edges := range out {
+			if out[id] = slices.DeleteFunc(edges, func(e *graph.Edge) bool { return e.Kind != graph.EdgeCalls && e.Kind != graph.EdgeReferences }); len(out[id]) == 0 {
+				delete(out, id)
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -85,7 +79,7 @@ func (s *Store) GetCallReferenceOutEdgesContext(ctx context.Context, ids []strin
 
 func callReferenceOutgoingSQL(count int, indexed bool) string {
 	if indexed {
-		return edgesOfSQL(lookupEdgeCols, edgesOfSource, count) + ` AND kind IN (?, ?)`
+		return edgesOfSQL(edgesOfSource.lookupCols(), edgesOfSource, count) + ` AND kind IN (?, ?)`
 	}
-	return `SELECT ` + lookupEdgeCols + ` FROM edges WHERE from_key IN ` + symbolKeysSQL(count) + ` AND view_gen = ?`
+	return `SELECT ` + edgesOfSource.lookupCols() + ` FROM edges WHERE from_key IN ` + symbolKeysSQL(count) + ` AND view_gen = ?`
 }

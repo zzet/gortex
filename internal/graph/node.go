@@ -32,6 +32,10 @@ const (
 	// MetaParamTypeImport preserves a Go parameter's package import, which
 	// normalization drops from the type name used by typed_as.
 	MetaParamTypeImport = "param_type_import"
+	// MetaParamCount is the number of declared parameters. The languages
+	// whose signature is the declared header store it, so that an edit can be
+	// compared without parsing the header.
+	MetaParamCount = "param_count"
 	// MetaGoPackage is the declaring file's package clause on Go files,
 	// functions, methods, types, and parameters with qualified types, not
 	// the imported package.
@@ -370,6 +374,20 @@ const (
 	JSInteropDefaultBinding    = ".default"    // compiled CommonJS default, distinct from module.exports
 	JSInteropMarkerBinding     = ".__esModule" // marks a CommonJS module with __esModule = true
 	JSNamespaceBinding         = "*"
+)
+
+// PyReexportsMeta names the file-node metadata in which a Python package's
+// `__init__.py` records its from-import bindings: the names
+// `from <package> import <name>` and `<package>.<name>` reach through it. It
+// maps each bound name to "<source>#<original name>", where source is an
+// absolute dotted module or PyRelativeReexportSource followed by the
+// file-path stem of a relative one (`./pkg/sub/impl`). A star import
+// (`from .impl import *`) is recorded under PyReexportStar: the names it
+// binds aren't known at extraction.
+const (
+	PyReexportsMeta          = "py_reexports"
+	PyRelativeReexportSource = "./"
+	PyReexportStar           = "*"
 )
 
 // AppendJSBinding encodes one identifier pair. Unrenamed bindings need only

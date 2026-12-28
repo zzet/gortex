@@ -719,6 +719,10 @@ type Store struct {
 	// ending, and so releases its WAL snapshot. Nil reads with no deadline.
 	readCtx context.Context
 
+	// rebindWaits, when set, limits how long this handle's rebinds wait for the
+	// writer in total. Other handles keep their full wait.
+	rebindWaits *rebindWaitLimit
+
 	// Pool selection belongs to this read binding, never to the shared core.
 	backgroundRead bool
 
@@ -3378,7 +3382,12 @@ func (s *Store) GetFileNodesContext(ctx context.Context, filePath string) []*gra
 }
 
 func (s *Store) GetRepoNodes(repoPrefix string) []*graph.Node {
-	return s.queryNodes(s.stmtRepoNodes, repoPrefix, s.viewGen)
+	return s.GetRepoNodesContext(context.Background(), repoPrefix)
+}
+
+// GetRepoNodesContext is GetRepoNodes for graph.RepoNodesContext.
+func (s *Store) GetRepoNodesContext(ctx context.Context, repoPrefix string) []*graph.Node {
+	return s.queryNodesContext(ctx, s.stmtRepoNodes, repoPrefix, s.viewGen)
 }
 
 func (s *Store) GetRepoNodesByLanguage(repoPrefix, language string) []*graph.Node {

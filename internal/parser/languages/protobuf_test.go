@@ -87,3 +87,48 @@ enum Status {
 	require.Len(t, types, 1)
 	assert.Equal(t, "Status", types[0].Name)
 }
+
+func TestProtobufExtractor_NestedTypes(t *testing.T) {
+	src := []byte(`syntax = "proto3";
+
+message Outer {
+  message Inner {
+    enum Kind { NONE = 0; }
+    string name = 1;
+  }
+  enum State { OFF = 0; }
+}
+
+message Other {
+  message Inner {}
+}
+`)
+	result, err := NewProtobufExtractor().Extract("a.proto", src)
+	require.NoError(t, err)
+
+	var types []string
+	for _, n := range nodesOfKind(result.Nodes, graph.KindType) {
+		types = append(types, n.ID)
+		assert.Equal(t, n.ID, "a.proto::"+n.Name)
+	}
+	assert.ElementsMatch(t, []string{
+		"a.proto::Other",
+		"a.proto::Other.Inner",
+		"a.proto::Outer",
+		"a.proto::Outer.Inner",
+		"a.proto::Outer.Inner.Kind",
+		"a.proto::Outer.State",
+	}, types)
+
+	members := map[string]string{}
+	for _, e := range edgesOfKind(result.Edges, graph.EdgeMemberOf) {
+		members[e.From] = e.To
+	}
+	assert.Equal(t, map[string]string{
+		"a.proto::Other.Inner":      "a.proto::Other",
+		"a.proto::Outer.Inner":      "a.proto::Outer",
+		"a.proto::Outer.Inner.Kind": "a.proto::Outer.Inner",
+		"a.proto::Outer.Inner.name": "a.proto::Outer.Inner",
+		"a.proto::Outer.State":      "a.proto::Outer",
+	}, members)
+}
