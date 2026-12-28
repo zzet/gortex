@@ -240,7 +240,8 @@ type ViewBuildGate struct {
 // maxViewBuildYields bounds how many times one piece of background work may
 // give the lane up to interactive demand. Past it, NoteYieldable arms
 // nothing and the work runs to completion, so sustained interactive load
-// cannot livelock a background build that must eventually publish.
+// cannot livelock a background build that must eventually publish. A commit
+// layer build past it finishes one part per turn (armBackgroundLaneYield).
 const maxViewBuildYields = 3
 
 func (g *ViewBuildGate) IsOpen() bool {
@@ -591,10 +592,8 @@ func (g *ViewBuildGate) NoteHolder(holder ViewBuildLaneHolder) func() {
 //
 // The first call in a tenure granted through the starvation path also arms
 // nothing: the holder completes at least that unit, and the call after its
-// commit point arms as usual. Holders that always pass yields=0 (checkout
-// cycles) are never capped by maxViewBuildYields, so this is what makes a
-// background build progress at least once per starvation period however fast
-// interactive demand arrives.
+// commit point arms as usual. This is what makes a background build progress
+// at least once per starvation period however fast interactive demand arrives.
 func (g *ViewBuildGate) NoteYieldable(yields int) (yield <-chan struct{}, withdraw func()) {
 	if g == nil {
 		return nil, func() {}

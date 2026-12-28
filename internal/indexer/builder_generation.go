@@ -969,6 +969,12 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 			enrichmentOwed: !report.CommittedTypecheck.Requested || report.CommittedTypecheck.Preempted,
 			goRederived:    report.CommittedTypecheck.Preempted,
 		}
+		if req.resumeSlot != nil && req.Identity.BaseGenerationID > 0 && (adopted || len(plan.indexed) > 0) {
+			// The pass starts over after a stop, what follows does not.
+			if _, state.resumable = captureCommitAncestry(b.Store, req.Base); state.resumable {
+				endLaneHold(ctx)
+			}
+		}
 		isPublished, err := b.runPostPassStages(ctx, req, generationID, handle, window, emptyInputs, &emptyWritten, nil, &state)
 		report = state.report
 		if err != nil {
