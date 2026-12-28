@@ -2535,7 +2535,7 @@ func (cr *CrossRepoResolver) resolveFunctionCall(e *graph.Edge, funcName string,
 		stats.Unresolved++
 		return
 	}
-	candidates := cr.scopedCandidates(e, funcName)
+	candidates := cppTakingArgs(scopePositionalArgHints(e.Meta), cr.scopedCandidates(e, funcName))
 	if rustCallOnValue(e) {
 		candidates = slices.DeleteFunc(slices.Clone(candidates), func(n *graph.Node) bool { return n.Kind == graph.KindFunction })
 	}
@@ -2903,7 +2903,7 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 		stats.Unresolved++
 		return
 	}
-	candidates := cr.scopedCandidates(e, methodName)
+	candidates := cppTakingArgs(scopePositionalArgHints(e.Meta), cr.scopedCandidates(e, methodName))
 	if len(candidates) == 0 {
 		stats.Unresolved++
 		return

@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -76,5 +77,42 @@ func TestExtractCppSignature_DefaultsVariadicVoid(t *testing.T) {
 	}
 	if voidm["cpp_sig"] != "1" {
 		t.Errorf("e must still carry cpp_sig marker")
+	}
+}
+
+func TestCppCallArgTypes(t *testing.T) {
+	src := `template <typename... T>
+void run(T... rest) {
+  one(/* first */ 1, "two" /* last */);
+  two(std::pair<int, int>(1, 2), x);
+  three(1.5, rest...);
+  four();
+  five("%" PRId64, 1);
+}
+`
+	want := map[string]string{
+		"one":   "int,string",
+		"two":   "std::pair<int  int>,?",
+		"three": "double,...",
+		"four":  "",
+		"five":  "?,int",
+	}
+	res, err := NewCppExtractor().Extract("t.cpp", []byte(src))
+	if err != nil {
+		t.Fatalf("extract: %v", err)
+	}
+	for _, e := range res.Edges {
+		name := strings.TrimPrefix(e.To, "unresolved::")
+		types, ok := want[name]
+		if e.Kind != graph.EdgeCalls || !ok {
+			continue
+		}
+		if got, _ := e.Meta["scope_arg_types"].(string); got != types {
+			t.Errorf("arguments of %s = %q, want %q", name, got, types)
+		}
+		delete(want, name)
+	}
+	if len(want) > 0 {
+		t.Errorf("calls not found: %v", want)
 	}
 }

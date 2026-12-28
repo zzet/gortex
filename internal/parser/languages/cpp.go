@@ -1060,7 +1060,12 @@ func extractCppCallArgTypes(callNode *sitter.Node, src []byte) []string {
 	var out []string
 	for i, _nc := 0, int(args.NamedChildCount()); i < _nc; i++ {
 		arg := args.NamedChild(i)
-		typeName := cppArgTypeHint(arg, src)
+		// The parser puts one half of `"text" MACRO` in an ERROR node.
+		if arg.Type() == "comment" || arg.IsError() {
+			continue
+		}
+		// The list is split at commas, so template arguments must not have any.
+		typeName := strings.ReplaceAll(cppArgTypeHint(arg, src), ",", " ")
 		if typeName == "" {
 			// Positional placeholder so the overload ranker keeps argument
 			// alignment (an unknown arg is compatible with any param). The ADL
@@ -1090,6 +1095,8 @@ func cppArgTypeHint(arg *sitter.Node, src []byte) string {
 		return "bool"
 	case "null", "nullptr":
 		return "null"
+	case "parameter_pack_expansion":
+		return "..."
 	case "new_expression":
 		if t := arg.ChildByFieldName("type"); t != nil {
 			return strings.TrimSpace(t.Content(src))
