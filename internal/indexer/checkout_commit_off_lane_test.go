@@ -339,8 +339,7 @@ func (f *commitResumeFixture) waitForCommitPass(t *testing.T, c *CheckoutCoordin
 	releaseLane, err := f.gate.Acquire(ctx, ViewBuildBackground)
 	require.NoError(t, err)
 	releaseLane()
-	// Give c a moment to reach acquirePlace and block on the full slot.
-	time.Sleep(15 * time.Millisecond)
+	require.Eventually(t, f.gate.commitPassWaiting, 5*time.Second, time.Millisecond, "the commit build did not block on commitPass")
 
 	meanwhile(ctx)
 	placeReleased = true

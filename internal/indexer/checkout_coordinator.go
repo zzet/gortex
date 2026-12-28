@@ -3932,8 +3932,13 @@ func (c *CheckoutCoordinator) resolveCommitLayerWithBudget(
 					return 0, false, err
 				}
 				if reusedGen, ok := c.findReusableCommitLayer(ctx, identity, onlyWhole); ok {
+					// This branch runs only with flight == nil, so there is no
+					// suspended commit flight to abandon.
 					return reusedGen, true, nil
 				}
+				// The layer was retired between the two looks. BuildCommitLayer
+				// runs already back in the lane (with yield.hold() active); that
+				// rare fallback is accepted to avoid restarting the wait.
 			}
 		}
 	}
