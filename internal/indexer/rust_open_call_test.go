@@ -181,7 +181,7 @@ func rustOpenCallCases() []rustOpenCallCase {
 // "while off", in the order of the file names. It returns what is on disk then.
 func saveRustSteps(t *testing.T, files map[string]string, steps []map[string]string, how string) (*startWorkspace, map[string]string) {
 	t.Helper()
-	w := newStartWorkspace(t, files, languages.NewRustExtractor())
+	w := newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
 	markTestSymbolsAndEmitEdges(w.store) // a new index does it before it links these calls
 	return w, w.saveRustSteps(t, files, steps, how)
 }
@@ -257,7 +257,6 @@ func TestSaveLeavesRustPathCallsAlone(t *testing.T) {
 	type files = map[string]string
 	const (
 		pool   = "pub struct Pool;\nimpl Pool {\n    pub fn start() -> Pool { Pool }\n}\n"
-		queue  = "pub struct Queue;\nimpl Queue {\n    pub fn start() -> Queue { Queue }\n}\n"
 		signed = "pub struct Pool;\nimpl Pool {\n    pub fn start() -> u16 { 1 }\n}\n"
 		start  = "use crate::one::Pool;\npub fn run() {\n    Pool::start();\n}\n"
 		parse  = "pub fn run() {\n    crate::text::parse();\n}\n"
@@ -271,10 +270,6 @@ func TestSaveLeavesRustPathCallsAlone(t *testing.T) {
 		confirmed bool // by a language server
 	}{
 		{"a second type gets the name", files{"app/src/one.rs": pool, "app/src/call.rs": start}, []files{{"app/src/two.rs": pool}}, true, false},
-		{"one of two types goes", files{"app/src/one.rs": pool, "app/src/two.rs": pool, "app/src/call.rs": start}, []files{{"app/src/one.rs": "// nothing\n"}}, false, false},
-		{"one of two types has another name for a while", files{"app/src/one.rs": pool, "app/src/two.rs": pool, "app/src/call.rs": start}, []files{{"app/src/one.rs": queue}, {"app/src/one.rs": pool}}, false, false},
-		{"one of two types moves, first into the new file", files{"app/src/one.rs": pool, "app/src/two.rs": pool, "app/src/call.rs": start},
-			[]files{{"app/src/three.rs": pool}, {"app/src/one.rs": "pub use crate::three::Pool;\n"}}, false, false},
 		{"the type implements a trait with the function", files{"app/src/one.rs": pool + "pub trait Start {\n    fn start() -> u8;\n}\n", "app/src/call.rs": start},
 			[]files{{"app/src/two.rs": "use crate::one::{Pool, Start};\nimpl Start for Pool {\n    fn start() -> u8 { 2 }\n}\n"}}, true, false},
 		{"tests get a function of the name", files{"app/src/text.rs": "pub fn parse() {}\n", "app/src/call.rs": parse}, []files{{"app/src/two.rs": inner}}, true, false},
@@ -333,6 +328,48 @@ func TestSaveLeavesRustPathCallsAlone(t *testing.T) {
 				require.Equal(t, before, rustCallRows(t, w.store), "as before the saves")
 			})
 		}
+	}
+}
+
+// An explicit use disambiguates two types with the same name. When its
+// provider disappears the call must not drift to the surviving namesake.
+func TestRustSaveFollowsImportedOwnerAmongHomonyms(t *testing.T) {
+	const pool = "pub struct Pool;\nimpl Pool {\n    pub fn start() -> Pool { Pool }\n}\n"
+	const one = "app/src/one.rs"
+	const call = "app/src/call.rs"
+	for _, how := range []string{"together", "while off"} {
+		t.Run(how, func(t *testing.T) {
+			files := unrelatedRustFiles()
+			files[one], files["app/src/two.rs"] = pool, pool
+			files[call] = "use crate::one::Pool;\npub fn run() {\n    Pool::start();\n}\n"
+			w := newStartWorkspace(t, files, languages.NewRustExtractor())
+			check := func(want string) {
+				t.Helper()
+				var targets []string
+				for _, e := range w.store.GetOutEdges(call + "::run") {
+					if e.Kind == graph.EdgeCalls {
+						if graph.IsUnresolvedTarget(e.To) {
+							targets = append(targets, "open")
+						} else {
+							targets = append(targets, e.To)
+						}
+					}
+				}
+				require.Equal(t, []string{want}, targets)
+			}
+			check(one + "::Pool.start")
+			for _, step := range []struct{ file, body, target string }{
+				{one, "// nothing\n", "open"},
+				{one, pool, one + "::Pool.start"},
+				{one, strings.ReplaceAll(pool, "Pool", "Queue"), "open"},
+				{one, pool, one + "::Pool.start"},
+				{"app/src/three.rs", pool, one + "::Pool.start"},
+				{one, "pub use crate::three::Pool;\n", "app/src/three.rs::Pool.start"},
+			} {
+				files = w.saveRustSteps(t, files, []map[string]string{{step.file: step.body}}, how)
+				check(step.target)
+			}
+		})
 	}
 }
 

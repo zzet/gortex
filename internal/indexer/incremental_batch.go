@@ -556,7 +556,7 @@ func (idx *Indexer) reindexIncrementalChunk(
 		// structural stage whatever its fingerprints say
 		// (deletion_importers.go).
 		forced := idx.forceReparse(filePath) || len(legacyIDs) > 0
-		resolutionStale := idx.inputsStaleForFile(idx.relKey(filePath)) || closureJSTSPath(graphPath) && probeOK && importSurfaceChanged(storedDerived, probe.derived)
+		resolutionStale := idx.inputsStaleForFile(idx.relKey(filePath)) || importsAffectBinding(graphPath) && probeOK && importSurfaceChanged(storedDerived, probe.derived)
 		inert := !resolutionStale && probeOK && storedGraph.semantic != "" &&
 			probe.fingerprints.semantic == storedGraph.semantic &&
 			probe.fingerprints.metadata == storedGraph.metadata &&
@@ -1095,7 +1095,8 @@ func (idx *Indexer) commitIncrementalStages(
 		} else {
 			stripReuseSemanticMeta(stage.reuse)
 		}
-		if stage.reuse == nil || idx.forceReparseDropsResolutions(stage.absPath) {
+		chainsDropped := idx.dropDeletionImporterChains(stage)
+		if chainsDropped || stage.reuse == nil || idx.forceReparseDropsResolutions(stage.absPath) {
 			reopened = append(reopened, stage.graphPath)
 		}
 		pruneJSReuseForStage(stage.graphPath, stage.reuse, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result), nuxtCheck)

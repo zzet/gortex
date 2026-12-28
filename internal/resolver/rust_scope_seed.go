@@ -14,7 +14,9 @@ import (
 //   - module imports (resolveRustModuleImports): the module files a changed
 //     file's crate::, self:: and super:: imports can name, read by ID;
 //   - use aliases and re-exports (rustTypeAliasIndex): the changed files'
-//     imports, and the imports elsewhere that lead into them;
+//     imports, the imports elsewhere that lead into them and the
+//     imports in the files declaring the selected receiver fields or
+//     re-exporting directly imported crate-root names;
 //   - traits (rustTraitTargetIndex): every trait with a name that a supertrait,
 //     an override, a bound, an import, a receiver or a path in the changed
 //     files uses, and every trait that declares a called method;
@@ -69,7 +71,7 @@ func (s *rustScopeSeedNames) addPath(raw string) {
 	s.add(rustUseBindingName(rustTraitPathHead(rustBaseTypeName(raw))))
 }
 
-// call adds the names resolve, resolveStaticReceiverChain and
+// call adds the names resolve, resolveReceiverChain and
 // borrowedFieldTraitMethod look one open call up by.
 func (s *rustScopeSeedNames) call(e *graph.Edge) {
 	s.add(selectorCallName(e.To))
@@ -91,10 +93,19 @@ func (s *rustScopeSeedNames) call(e *graph.Edge) {
 		return
 	}
 	steps := strings.Split(expr, ".")
-	if strings.Contains(steps[0], "::") {
-		addCallPath(steps[0])
+	first := strings.TrimSuffix(steps[0], "?")
+	if root, _ := e.Meta["rust_chain_root"].(string); root != "" {
+		s.addPath(root)
+	} else if fn, ok := strings.CutSuffix(first, "()"); ok {
+		s.add(rustUseBindingName(fn))
+	} else if strings.Contains(first, "::") {
+		addCallPath(first)
 	}
-	s.add(steps[1:]...)
+	// The wrapper and variant markers aren't part of the declaration name.
+	for _, step := range steps[1:] {
+		name, _, _ := strings.Cut(step, "#field")
+		s.add(strings.TrimSuffix(name, "?"))
+	}
 }
 
 // use adds the names an import leads to, and the files its path can name.

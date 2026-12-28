@@ -2267,6 +2267,7 @@ func (mi *MultiIndexer) runMasterResolveNamesForRepo(repoPrefix string, names []
 	master.SetRetryBridgeRepoPrefix(repoPrefix)
 	mt := time.Now()
 	stats := master.ResolveIncomingForNames(names, []string{repoPrefix})
+	mi.reconcileRetargetedTestCalls(master.TakeRetargetedTestCallFiles())
 	mi.logger.Info("DEFERRED-TIMING master.ResolveIncomingForNames",
 		zap.Duration("elapsed", time.Since(mt)),
 		zap.String("repo", repoPrefix),
@@ -2304,6 +2305,7 @@ func (mi *MultiIndexer) runMasterResolveNames(names []string) *resolver.ResolveS
 	sort.Strings(prefixes)
 	mt := time.Now()
 	stats := master.ResolveIncomingForNames(names, prefixes)
+	mi.reconcileRetargetedTestCalls(master.TakeRetargetedTestCallFiles())
 	mi.logger.Info("DEFERRED-TIMING master.ResolveIncomingForNames",
 		zap.Duration("elapsed", time.Since(mt)),
 		zap.Int("names", len(names)),
@@ -2437,7 +2439,10 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 		}
 		incomingRefused = admission.Refused
 		if !incomingRefused {
-			if stats := mi.runMasterResolveFiles(files, true); stats != nil {
+			record := func(stats *resolver.ResolveStats) error {
+				if stats == nil {
+					return nil
+				}
 				incomingRefused = stats.IncomingAdmissionRefused
 				// Kept if a later step fails: the pass that repeats this one
 				// finds these calls bound already.
@@ -2447,6 +2452,18 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 				maps.Copy(mi.startReboundFiles, stats.ReboundFiles)
 				if len(stats.DroppedFiles) != 0 || stats.WriteRefused {
 					return fmt.Errorf("%w: warm binding write did not apply; %d caller edges need retry", resolver.ErrReindexWriteRefused, len(stats.DroppedFiles))
+				}
+				return nil
+			}
+			if err := record(mi.runMasterResolveFiles(files, true)); err != nil {
+				return err
+			}
+			for idx, work := range pending {
+				if incomingRefused {
+					break
+				}
+				if err := record(mi.runMasterResolveNamesForRepo(idx.repoPrefix, work.vanished)); err != nil {
+					return err
 				}
 			}
 		}
@@ -5070,6 +5087,11 @@ func (mi *MultiIndexer) ReconcileRepoCtx(ctx context.Context, entry config.RepoE
 		}
 		if batch != nil {
 			batch.resolution.warm = batchMode.deferResolve && (result.StaleFileCount > 0 || result.DeletedFileCount > 0)
+			if batch.resolution.warm && receipt != nil && receipt.Complete {
+				// Parallel warmup skips the normal receipt tail. A file that now
+				// re-exports a type no longer declares its methods' names.
+				batch.resolution.vanished = vanishedReceiptNames(mi.graph, receipt)
+			}
 			if err := idx.finishResolutionPass(batch.resolution); err != nil {
 				return err
 			}

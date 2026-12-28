@@ -32,6 +32,30 @@ func linksOfFile(g graph.Reader, suffix string) (out []string) {
 	return out
 }
 
+type rustImporterReads struct {
+	*graph.Graph
+	targets []string
+}
+
+func (g *rustImporterReads) GetInEdgesByNodeIDs(ids []string) map[string][]*graph.Edge {
+	g.targets = append(g.targets, ids...)
+	return g.Graph.GetInEdgesByNodeIDs(ids)
+}
+
+func TestRustAddedModulesLimitImporterReads(t *testing.T) {
+	dir := t.TempDir()
+	const user = "app/src/user.rs"
+	builderWriteTree(t, dir, map[string]string{user: "use crate::net::Cell;\nuse crate::ui::form;\n", "other/src/user.rs": "use crate::net::Cell;\n"})
+	g := &rustImporterReads{Graph: graph.New()}
+	for i, target := range []string{"net/Cell", "ui/form", "network/Cell", "other/net/Cell", "ui/format", "form"} {
+		g.AddEdge(&graph.Edge{From: user, FilePath: user, Kind: graph.EdgeImports, Line: i + 1, To: "external::crate/" + target})
+	}
+	g.AddEdge(&graph.Edge{From: "other/src/user.rs", FilePath: "other/src/user.rs", Kind: graph.EdgeImports, To: "external::crate/net/Cell"})
+	idx := &Indexer{graph: g, rootPath: dir, addedFiles: []string{"app/src/net/mod.rs", "app/src/ui/form.rs"}}
+	require.Equal(t, []string{filepath.Join(dir, user)}, idx.importersOfAddedFiles(nil))
+	require.ElementsMatch(t, []string{"external::crate/net/Cell", "external::crate/ui/form"}, g.targets)
+}
+
 // When a file comes back, or is written after its import, a save links what a new index links:
 // the import and every call in the files that import it.
 func TestImportersFollowAnAddedFile(t *testing.T) {

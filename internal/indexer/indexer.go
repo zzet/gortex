@@ -6348,7 +6348,7 @@ func (idx *Indexer) indexFile(
 	// the file — the reuse key carries no visibility evidence, so both the
 	// captured resolutions and the prior-unresolved skip are stale.
 	freshVis := csharpVisibilityStampForNodes(result.Nodes)
-	changedImports := visCaptured && closureJSTSPath(relPath) &&
+	changedImports := visCaptured && importsAffectBinding(relPath) &&
 		importSurfaceChanged(storedDerivedFingerprints(priorNodes), storedDerivedFingerprints(result.Nodes))
 	resolutionStale := idx.inputsStaleForFile(relPath)
 	if resolutionStale || visCaptured && priorVis != freshVis || changedImports {

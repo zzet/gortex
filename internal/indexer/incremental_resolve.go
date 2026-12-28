@@ -892,6 +892,7 @@ func edgeReceiverType(e *graph.Edge) string {
 // an unresolved target has been replaced by a symbol ID.
 type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
+	rustChainRoot                                     string
 	storeBinding, refContext, csharpReceiver          string
 	rustParentGlob                                    bool
 	// Resolution replaces the extern target with a node ID. Keep the Python
@@ -911,6 +912,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		rustPath:         stringMeta(e.Meta, "rust_path"),
 		rustReceiver:     stringMeta(e.Meta, "rust_recv"),
 		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
+		rustChainRoot:    stringMeta(e.Meta, "rust_chain_root"),
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
 		csharpReceiver:   csharpReceiver(e),
@@ -941,9 +943,12 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.csharpReceiver, q.pythonImport} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.csharpReceiver, q.pythonImport} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
+	}
+	if q.rustParentGlob {
+		key = append(key, 'g')
 	}
 	if q.receiverSelf {
 		key = append(key, 's')

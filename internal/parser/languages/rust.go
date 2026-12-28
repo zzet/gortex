@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -131,10 +132,11 @@ func (e *RustExtractor) Extensions() []string { return []string{".rs"} }
 
 type rustDeferredCall struct {
 	name          string
-	receiver      string // selector receiver text (empty for plain/path calls)
-	receiverChain string // qualified factory followed by method names, from the AST
-	selfField     string // parsed, whitespace-independent self-rooted field chain
-	path          string // full scoped_identifier text for path calls (e.g. "Foo::new", "crate::util::helper"); "" otherwise
+	receiver      string       // selector receiver text (empty for plain/path calls)
+	receiverChain string       // receiver followed by method names, from the AST
+	site          *sitter.Node // receiver expression of a selector, not the enclosing call
+	selfField     string       // parsed, whitespace-independent self-rooted field chain
+	path          string       // full scoped_identifier text for path calls (e.g. "Foo::new", "crate::util::helper"); "" otherwise
 	line          int
 	isSelector    bool
 	localBinding  bool // bare call on a lexically bound value
@@ -145,18 +147,18 @@ type rustDeferredCall struct {
 	// ("" for an ordinary call_expression). Recovered sites are token
 	// matches rather than parsed expressions, so consumers that want
 	// only grammar-certain edges can filter on it.
-	viaMacro string
+	viaMacro           string
+	macroReceiverType  string // explicit parameter type of a closure inside a token tree
+	macroReceiverChain string // call chain producing a macro-local binding (e.g. dir.command)
+	macroChainRoot     string // declared type of the chain's root variable
 	// isMacro marks the site as a macro invocation rather than a
 	// function call, so it can bind to a `macro_rules!` node.
 	isMacro bool
 }
 
-// rustDeferredLet buffers a let_declaration for the post-pass type-env
-// build. Tier 0 (explicit type) is processed across all lets first;
-// Tier 1 (`new()` / struct expression on the RHS) only fills in keys
-// the explicit pass did not — same precedence the legacy two-query
-// version produced.
+// rustDeferredLet retains a binding's lexical extent for receiver lookup.
 type rustDeferredLet struct {
+	decl     *sitter.Node
 	name     string
 	line     int
 	explicit string       // normalized type from explicit annotation, "" if none
@@ -295,26 +297,23 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 				}
 				calls = append(calls, c)
 			}
-			for _, mc := range scanRustMacroCalls(inv.Node, src) {
-				calls = append(calls, rustDeferredCall{
-					name:         mc.name,
-					receiver:     mc.receiver,
-					path:         mc.path,
-					line:         mc.line,
-					isSelector:   mc.isSelector,
-					viaMacro:     mc.macroName,
-					isMacro:      mc.isMacro,
-					localBinding: !mc.isSelector && mc.path == "" && !mc.isMacro && rustCallHasLocalBinding(inv.Node, mc.name, src),
-				})
+			start := len(calls)
+			scanRustMacroCalls(inv.Node, src, &calls)
+			for i := start; i < len(calls); i++ {
+				c := &calls[i]
+				if !c.isSelector && c.path == "" && !c.isMacro {
+					c.localBinding = rustCallHasLocalBinding(inv.Node, c.name, src)
+				}
 			}
 
 		case m.Captures["lvar.def"] != nil:
 			d := rustDeferredLet{
+				decl: m.Captures["lvar.def"].Node,
 				name: m.Captures["lvar.name"].Text,
 				line: m.Captures["lvar.def"].StartLine + 1,
 			}
 			if t, ok := m.Captures["lvar.type"]; ok {
-				d.explicit = normalizeRustTypeName(t.Text)
+				d.explicit = rustReceiverType(t.Text)
 				// Keep the verbatim annotation source + its line so the
 				// post-pass can emit a cross-file EdgeTypedAs from the
 				// enclosing function to the named type, mirroring the
@@ -332,6 +331,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["callm.expr"] != nil:
 			expr := m.Captures["callm.expr"]
 			calls = append(calls, rustDeferredCall{
+				site:          m.Captures["callm.receiver"].Node,
 				name:          m.Captures["callm.method"].Text,
 				receiver:      m.Captures["callm.receiver"].Text,
 				receiverChain: rustScopedCallChain(m.Captures["callm.receiver"].Node, src),
@@ -375,6 +375,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		case m.Captures["callgm.expr"] != nil:
 			expr := m.Captures["callgm.expr"]
 			calls = append(calls, rustDeferredCall{
+				site:          m.Captures["callgm.receiver"].Node,
 				name:          m.Captures["callgm.method"].Text,
 				receiver:      m.Captures["callgm.receiver"].Text,
 				receiverChain: rustScopedCallChain(m.Captures["callgm.receiver"].Node, src),
@@ -424,28 +425,6 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		}
 	}
 
-	// Build type environment in the legacy precedence:
-	//   Tier 0 — explicit `let x: Type = ...` annotations (overwrite)
-	//   Tier 1 — RHS inference (`StructExpr {...}`, `Type::new(...)`),
-	//            only when Tier 0 didn't supply a type.
-	tenv := make(typeEnv)
-	for _, l := range lets {
-		if l.explicit != "" {
-			tenv[l.name] = l.explicit
-		}
-	}
-	for _, l := range lets {
-		if _, exists := tenv[l.name]; exists {
-			continue
-		}
-		if l.value == nil {
-			continue
-		}
-		if inferred := inferTypeFromRustExpr(l.value, src); inferred != "" {
-			tenv[l.name] = inferred
-		}
-	}
-
 	// All function/method nodes have been emitted; map call sites to
 	// their enclosing definition.
 	funcRanges := buildFuncRanges(result)
@@ -465,6 +444,15 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		if pm := rustFuncParamTypes(fd.node, fd.owner, src); len(pm) > 0 {
 			paramsByFunc[id] = pm
 		}
+	}
+
+	// Keep lets in source order. A later binding only shadows the earlier
+	// one after its initializer and inside its own block.
+	locals := make(map[rustReceiverKey][]*rustDeferredLet)
+	for i := range lets {
+		l := &lets[i]
+		key := rustReceiverKey{l.decl.Parent().StartByte(), l.name}
+		locals[key] = append(locals[key], l)
 	}
 
 	// Emit a cross-file type-usage edge for every `let x: Type = ...`
@@ -487,6 +475,11 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	sharedCallNames := rustSharedCallNames(calls)
 	assertedArc := emitRustAssertedFields(root, funcRanges, filePath, src, result)
 	parentGlobNames, parentGlob := rustParentGlobImports(root, src)
+	type selectorSite struct {
+		line int
+		name string
+	}
+	selectors := make(map[selectorSite]int)
 	for _, c := range calls {
 		callerID := findEnclosingFunc(funcRanges, c.line)
 		if callerID == "" {
@@ -514,21 +507,23 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			} else if arc := assertedArc[rustAssertArcSite{callerID, c.receiver, c.name, c.line}]; arc != "" && c.viaMacro != "" {
 				edge.To = graph.UnresolvedMarker + "rust_assert_arc/" + arc + "/" + c.name
 				edge.Meta = map[string]any{"via": "rust_assert_arc", "rust_arc_owner": arc, "rust_arc_method": c.name}
-			} else if recvType, ok := lookupRustRecvType(paramsByFunc, fallibleLocals, tenv, callerID, c.receiver); ok {
-				edge.Meta = map[string]any{"receiver_type": recvType}
-			} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
-				chainType := resolveChainType(c.receiver, tenv, result)
-				if chainType == "" && c.receiverChain != "" {
-					edge.Meta = map[string]any{"rust_recv_expr": c.receiverChain}
-				} else {
-					stampFactoryChainReceiver(edge, c.receiver, chainType)
+			} else {
+				bindings := rustReceiverBindings{paramsByFunc[callerID], fallibleLocals[callerID], locals, src}
+				edge.Meta = bindings.selector(c)
+				// A graph edge is keyed by caller, target, kind, file and line.
+				// Keep each receiver until we know if the targets really coincide.
+				if strings.HasPrefix(target, "*.") {
+					site := selectorSite{c.line, c.name}
+					if ordinal := selectors[site]; ordinal != 0 {
+						edge.To = graph.UnresolvedMarker + "rust_recvsel/" + strconv.Itoa(ordinal) + "/" + target
+					}
+					selectors[site]++
 				}
 			}
 			// Record a self/Self receiver so the Rust scope resolver can
 			// bind a `self.method()` selector to the enclosing impl type
 			// without an explicit `receiver_type` hint. Only the
-			// self/Self receivers are stamped — other receivers carry no
-			// extra meta (their binding flows through receiver_type).
+			// self/Self receivers are stamped with rust_recv.
 			if c.receiver == "self" || c.receiver == "Self" {
 				if edge.Meta == nil {
 					edge.Meta = map[string]any{}
@@ -649,16 +644,16 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 		if doc != "" {
 			meta["doc"] = doc
 		}
-		if len(typeParams) == 0 && len(rustTypeParams(def.Node.Parent().Parent(), src)) == 0 {
-			if typ := rustAssertionType(rustRawReturnType(def.Node, src), nil); typ != "" && typ != "Self" {
-				meta["rust_field_return"] = typ
+		if raw := rustRawReturnType(def.Node, src); raw != "" {
+			if len(typeParams) == 0 && len(rustTypeParams(def.Node.Parent().Parent(), src)) == 0 {
+				if typ := rustAssertionType(raw, nil); typ != "" && typ != "Self" {
+					meta["rust_field_return"] = typ
+				}
 			}
-		}
-		if rt := extractRustReturnType(def.Node, src); rt != "" {
-			meta["return_type"] = rt
-		}
-		if rt := rustRawReturnType(def.Node, src); rt == "Self" || rt == implType {
-			meta["rust_returns_self"] = true
+			stampRustReturnType(meta, raw)
+			if t := rustStripRefType(raw); t == "Self" || t == implType {
+				meta["rust_returns_self"] = true
+			}
 		}
 		if len(typeParams) > 0 {
 			meta["type_params"] = typeParams
@@ -683,6 +678,7 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 		// cannot, since inferOverrides needs both endpoints to be local type
 		// nodes and an external type has none.
 		if traitBase := rustImplTraitName(def.Node, src); traitBase != "" {
+			meta["rust_impl_trait"] = def.Node.Parent().Parent().ChildByFieldName("trait").Content(src)
 			result.Edges = append(result.Edges, &graph.Edge{
 				From: id, To: "unresolved::" + traitBase + "." + name,
 				Kind: graph.EdgeOverrides, FilePath: filePath, Line: startLine1,
@@ -725,8 +721,8 @@ func (e *RustExtractor) emitFunction(m parser.QueryResult, filePath, fileID stri
 	// Parity with the impl-method and trait-method paths, which have
 	// always stamped return_type — a free function is just as worth
 	// filtering by what it returns.
-	if rt := extractRustReturnType(def.Node, src); rt != "" {
-		meta["return_type"] = rt
+	if raw := rustRawReturnType(def.Node, src); raw != "" {
+		stampRustReturnType(meta, raw)
 	}
 	if len(typeParams) > 0 {
 		meta["type_params"] = typeParams
@@ -1113,7 +1109,7 @@ func emitRustThrowsEdges(funcNode *sitter.Node, src []byte, fromID, filePath str
 
 // rustRawReturnType returns the verbatim return-type text of a Rust
 // function_item, including generic parameters. Unlike
-// extractRustReturnType, it does not normalize the type — preserves
+// stampRustReturnType, it does not normalize the type — preserves
 // Result<T, E> shape so the throws extractor can read both arguments.
 func rustRawReturnType(node *sitter.Node, src []byte) string {
 	if node == nil {
@@ -1439,8 +1435,8 @@ func (e *RustExtractor) emitForeignFunction(m parser.QueryResult, filePath, file
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
 	}
-	if rt := extractRustReturnType(def.Node, src); rt != "" {
-		meta["return_type"] = rt
+	if raw := rustRawReturnType(def.Node, src); raw != "" {
+		stampRustReturnType(meta, raw)
 	}
 	emitRustDeclaration(result, def.Node, src, annotationSeen, &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
@@ -1708,9 +1704,15 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 		if !rustAtFileRoot(def.Node) {
 			stampRustUseScope(edge.Meta, def.Node, src)
 			edge.Meta["rust_use_non_root"] = true
+			if p := def.Node.Parent(); p != nil && p.Type() == "declaration_list" {
+				applyRustScopeMod(edge.Meta, def.Node, src)
+			}
 		}
 		if v := rustVisibility(def.Node, src); v == VisibilityPublic || v == VisibilityInternal {
 			edge.Meta["reexport"] = true
+			if v == VisibilityPublic && rustAtFileRoot(def.Node) {
+				edge.Meta["rust_public_use"] = true
+			}
 		}
 	}
 	result.Edges = append(result.Edges, edge)
@@ -1923,8 +1925,11 @@ func (e *RustExtractor) emitTraitMethodNode(traitName, name string, def *parser.
 	if doc := ExtractDocAbove(src, def.StartLine, DocLangSlashSlash); doc != "" {
 		meta["doc"] = doc
 	}
-	if rt := extractRustReturnType(def.Node, src); rt != "" {
-		meta["return_type"] = rt
+	if raw := rustRawReturnType(def.Node, src); raw != "" {
+		stampRustReturnType(meta, raw)
+		if rustStripRefType(raw) == "Self" {
+			meta["rust_returns_self"] = true
+		}
 	}
 	if tps := rustTypeParams(def.Node, src); len(tps) > 0 {
 		meta["type_params"] = tps
@@ -1957,34 +1962,38 @@ func rustDeclName(decl *sitter.Node, src []byte) string {
 	return nameNode.Content(src)
 }
 
-// extractRustReturnType walks a function_item node to find the return type after `->`.
-func extractRustReturnType(node *sitter.Node, src []byte) string {
-	if node == nil {
-		return ""
-	}
-	// In tree-sitter-rust, function_item has children: fn, name, parameters, ->, type, block.
-	// Look for a type child after "->".
-	pastArrow := false
-	for i, _nc := 0, int(node.ChildCount()); i < _nc; i++ {
-		child := node.Child(i)
-		text := string(src[child.StartByte():child.EndByte()])
-		if text == "->" {
-			pastArrow = true
-			continue
-		}
-		if pastArrow {
-			if child.Type() == "block" {
-				return ""
-			}
-			// This should be the return type node.
-			rawType := string(src[child.StartByte():child.EndByte()])
-			if rt := normalizeRustTypeName(rawType); rt != "" {
-				return rt
-			}
-			return ""
+// Preserve the receiver's qualified path when the short return_type would
+// lose it. The next selector must resolve in the callee's module.
+// rustStripRefType strips a leading &, lifetime, and mut from a return
+// type spelling ("&mut Self" -> "Self", "&'a mut T" -> "T").
+func rustStripRefType(raw string) string {
+	t := strings.TrimSpace(raw)
+	t = strings.TrimPrefix(t, "&mut ")
+	t = strings.TrimPrefix(t, "&")
+	t = strings.TrimSpace(t)
+	if strings.HasPrefix(t, "'") {
+		if i := strings.IndexAny(t, " \t"); i >= 0 {
+			t = strings.TrimSpace(t[i:])
+			t = strings.TrimPrefix(t, "mut ")
+			t = strings.TrimSpace(t)
 		}
 	}
-	return ""
+	return t
+}
+
+func stampRustReturnType(meta map[string]any, raw string) {
+	if rt := normalizeRustTypeName(raw); rt != "" {
+		meta["return_type"] = rt
+	}
+	if strings.Contains(raw, "<") {
+		// Verbatim generic return (Result<T, E>, Option<T>, Box<T>) so a
+		// receiver chain can unwrap the wrapper from declarations instead
+		// of guessing from the stripped base name.
+		meta["rust_return_raw"] = strings.TrimSpace(raw)
+	}
+	if rt := rustReceiverType(raw); rt != "" && rt != meta["return_type"] {
+		meta["rust_chain_return"] = rt
+	}
 }
 
 // normalizeRustTypeName strips references, generics, and module paths from a Rust type.
@@ -2044,7 +2053,7 @@ func rustFuncParamTypes(fn *sitter.Node, ownerType string, src []byte) map[strin
 			if pat == nil || ty == nil {
 				continue
 			}
-			if t := normalizeRustTypeName(ty.Content(src)); t != "" {
+			if t := rustReceiverType(ty.Content(src)); t != "" {
 				out[pat.Content(src)] = t
 			}
 		}
@@ -2053,24 +2062,6 @@ func rustFuncParamTypes(fn *sitter.Node, ownerType string, src []byte) map[strin
 		return nil
 	}
 	return out
-}
-
-// lookupRustRecvType resolves a selector-call receiver name to a type,
-// checking the caller's parameters and proven fallible locals before the
-// file-wide legacy let environment.
-func lookupRustRecvType(paramsByFunc, fallibleLocals map[string]map[string]string, tenv typeEnv, callerID, name string) (string, bool) {
-	if callerID != "" {
-		if scope, ok := paramsByFunc[callerID]; ok {
-			if t, ok := scope[name]; ok {
-				return t, true
-			}
-		}
-	}
-	if t, ok := fallibleLocals[callerID][name]; ok {
-		return t, true
-	}
-	t, ok := tenv[name]
-	return t, ok
 }
 
 // rustConcreteTypeName reports whether name can seed the local type
@@ -2129,11 +2120,7 @@ func inferTypeFromRustExpr(node *sitter.Node, src []byte) string {
 		// where the qualifier may instead be a generic parameter.
 		if node.NamedChildCount() > 0 {
 			name := node.NamedChild(0).Content(src)
-			// Strip module path.
-			if idx := strings.LastIndex(name, "::"); idx >= 0 {
-				name = name[idx+2:]
-			}
-			if len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z' {
+			if plainRustTypeName(rustLastPathSegment(name)) {
 				return name
 			}
 		}
@@ -2153,11 +2140,7 @@ func inferTypeFromRustExpr(node *sitter.Node, src []byte) string {
 					method := funcText[idx+2:]
 					if rustSelfReturningCtor(method) {
 						typePart := funcText[:idx]
-						// Take last path segment as the type name.
-						if j := strings.LastIndex(typePart, "::"); j >= 0 {
-							typePart = typePart[j+2:]
-						}
-						if rustConcreteTypeName(typePart) {
+						if rustConcreteTypeName(rustLastPathSegment(typePart)) {
 							return typePart
 						}
 					}
