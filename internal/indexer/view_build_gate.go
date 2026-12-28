@@ -1297,8 +1297,8 @@ var admittedChannel = func() chan struct{} {
 }()
 
 // repairAllowed reports whether a type-check repair may start: the lane is free,
-// not kept for another build (keepLaneFor), and the rest after the last repair is
-// over.
+// not kept for another build (keepLaneFor), no commit build is on its way back
+// into it, and the rest after the last repair is over.
 func (g *ViewBuildGate) repairAllowed(now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -1306,7 +1306,7 @@ func (g *ViewBuildGate) repairAllowed(now time.Time) bool {
 }
 
 func (g *ViewBuildGate) repairAllowedLocked(now time.Time) bool {
-	return !g.active && g.keptFor == nil && len(g.interactive) == 0 && len(g.background) == 0 && !now.Before(g.repairsRest)
+	return !g.active && g.keptFor == nil && len(g.commitPass) == 0 && len(g.interactive) == 0 && len(g.background) == 0 && !now.Before(g.repairsRest)
 }
 
 // restRepairs lets no type-check repair start before until.

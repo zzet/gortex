@@ -264,3 +264,38 @@ func TestTheCommitPassStoppedWhileItIsWrittenLeavesNothing(t *testing.T) {
 	require.NoError(t, f.askForLane(t.Context()))
 	require.True(t, runOneBackgroundCycle(t, c).CommitBuilt)
 }
+
+// A type-check repair never queues for the lane, and an edit of its own checkout
+// ends it only while it has the lane. So it does not leave it.
+func TestATypecheckRepairStaysInTheLane(t *testing.T) {
+	// With one compiler every commit pass stays in the lane.
+	t.Setenv("GORTEX_GOTYPES_CONCURRENCY", "2")
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	release := f.holdSlots(t)
+	b.buildRefused(t)
+	release()
+	before, during := f.gate.Stats().AdmittedBackground, uint64(0)
+	b.duringRepair(func(context.Context) { during = f.gate.Stats().AdmittedBackground })
+	out := b.poll(t)
+	require.NoError(t, out.Err)
+	require.True(t, out.Recomposed)
+	require.Equal(t, before+1, during, "the repair left the lane")
+}
+
+// The lane looks free while a commit build elsewhere runs its pass outside it. A
+// repair that took it would keep that build from its first row.
+func TestATypecheckRepairWaitsForACommitPassOutsideTheLane(t *testing.T) {
+	f := newTypecheckRepairFixture(t)
+	b := f.checkout(t, "alpha")
+	release := f.holdSlots(t)
+	b.buildRefused(t)
+	release()
+	passDone, err := f.gate.acquirePlace(t.Context(), &f.gate.commitPass)
+	require.NoError(t, err)
+	require.True(t, idle(b.poll(t)), "a repair started beside a commit pass")
+	passDone()
+	out := b.poll(t)
+	require.NoError(t, out.Err)
+	require.True(t, out.Recomposed)
+}
