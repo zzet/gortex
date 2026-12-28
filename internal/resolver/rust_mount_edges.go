@@ -123,8 +123,8 @@ func (idx *rustMountIndex) reconcile(delta *rustMountDelta, site rustMountSite, 
 		mods := idx.modules[site]
 		for _, m := range mods {
 			item, known := idx.lookup(m, m, k.expr, 0)
-			if item != nil && !((k.kind == graph.EdgeReferences && item.Kind != graph.KindType && item.Kind != graph.KindInterface) ||
-				(k.kind == graph.EdgeCalls && item.Kind != graph.KindFunction && item.Kind != graph.KindMethod)) {
+			if item != nil && (k.kind != graph.EdgeReferences || item.Kind == graph.KindType || item.Kind == graph.KindInterface) &&
+				(k.kind != graph.EdgeCalls || item.Kind == graph.KindFunction || item.Kind == graph.KindMethod) {
 				wanted[item.ID] = append(wanted[item.ID], m.root.file)
 				continue
 			}
@@ -154,7 +154,7 @@ func (idx *rustMountIndex) reconcile(delta *rustMountDelta, site rustMountSite, 
 		// mount-created copies — unless current mounts prove exclusion,
 		// or no package ancestor still has test roots (disabled
 		// target, evicted owners: stale controls still drop).
-		if mountOnly && !(len(mods) > 0 && proven && !unknown) && idx.hasActivePackageAncestor(site.file) {
+		if mountOnly && (len(mods) == 0 || !proven || unknown) && idx.hasActivePackageAncestor(site.file) {
 			var stale []*graph.Edge
 			for _, e := range group {
 				auto, _ := e.Meta[rustMountAutonomous].(string)
