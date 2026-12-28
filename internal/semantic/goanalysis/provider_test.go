@@ -1017,11 +1017,15 @@ func TestEnrichImplementsUsesOneInboundBatchWithoutKindScan(t *testing.T) {
 
 	pkg := types.NewPackage("example.com/repo", "repo")
 	interfaceObj := types.NewTypeName(token.NoPos, pkg, "Service", nil)
-	types.NewNamed(interfaceObj, types.NewInterfaceType(nil, nil).Complete(), nil)
+	run := func(pkg *types.Package, recv *types.Var) *types.Func {
+		return types.NewFunc(token.NoPos, pkg, "Run", types.NewSignatureType(recv, nil, nil, nil, nil, false))
+	}
+	types.NewNamed(interfaceObj, types.NewInterfaceType([]*types.Func{run(pkg, nil)}, nil).Complete(), nil)
 	// The concrete type is type-checked by the same load, so go/types verifies
 	// the pair; an unchecked source would stay heuristic.
 	concreteObj := types.NewTypeName(token.NoPos, types.NewPackage("example.com/other", "other"), "Implementation", nil)
-	types.NewNamed(concreteObj, types.NewStruct(nil, nil), nil)
+	concrete := types.NewNamed(concreteObj, types.NewStruct(nil, nil), nil)
+	concrete.AddMethod(run(concreteObj.Pkg(), types.NewVar(token.NoPos, nil, "", concrete)))
 	provider := newTestProvider(t)
 
 	confirmed := provider.enrichImplements(store, map[types.Object]string{interfaceObj: interfaceID, concreteObj: concreteID},
