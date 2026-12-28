@@ -459,14 +459,18 @@ func (c *Client) Notify(method string, params any) error {
 
 // notifyPrepared builds a notification in wire order and commits its local
 // bookkeeping only after the full frame was written, before a subsequent
-// request can acquire the writer. prepare and commit must not perform I/O.
-func (c *Client) notifyPrepared(method string, prepare func() (any, func())) error {
+// request can acquire the writer. prepare and commit must not perform I/O
+// and may only take locks that are never held when acquiring writeMu.
+func (c *Client) notifyPrepared(method string, prepare func() (any, func() error, error)) error {
 	if err := c.checkFrameAdmission(false); err != nil {
 		return err
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	params, commit := prepare()
+	params, commit, err := prepare()
+	if err != nil {
+		return err
+	}
 	data, err := json.Marshal(jsonRPCNotification{JSONRPC: "2.0", Method: method, Params: params})
 	if err != nil {
 		return err
@@ -474,8 +478,7 @@ func (c *Client) notifyPrepared(method string, prepare func() (any, func())) err
 	if err := c.writeFrameLocked(data, false); err != nil {
 		return err
 	}
-	commit()
-	return nil
+	return commit()
 }
 
 // send writes a JSON-RPC message using the LSP content-length framing.

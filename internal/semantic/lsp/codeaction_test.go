@@ -307,9 +307,87 @@ func TestChangeDocumentDoesNotPublishToReplacementClient(t *testing.T) {
 	body := make([]byte, length)
 	_, err = io.ReadFull(serverIn, body)
 	require.NoError(t, err)
-	require.NoError(t, <-changed)
+	require.ErrorIs(t, <-changed, errDocumentChangedWhileSending)
 	p.docMu.RLock()
 	defer p.docMu.RUnlock()
 	require.Equal(t, 2, p.docVersions[path])
 	require.Equal(t, "replacement", string(p.sourceCache[path]))
+}
+
+// The first change queued behind didOpen must use the next version, and
+// no sent text may escape before the opening frame is complete.
+func TestOpenDocumentPublishesBeforeNextChange(t *testing.T) {
+	c, serverIn, _, cleanup := newPipedClient(t)
+	defer cleanup()
+	p := NewProvider("fake", nil, []string{"go"}, false, 0, zap.NewNop())
+	p.client = c
+	root := t.TempDir()
+	path := filepath.Join(root, "x.go")
+	require.NoError(t, os.WriteFile(path, []byte("disk text"), 0o600))
+	opened := make(chan error, 1)
+	go func() { opened <- p.openDocument(root, "x.go") }()
+	header, err := serverIn.ReadString('\n')
+	require.NoError(t, err)
+	var length int
+	_, err = fmt.Sscanf(header, "Content-Length: %d", &length)
+	require.NoError(t, err)
+	_, err = serverIn.ReadString('\n')
+	require.NoError(t, err)
+	p.docMu.RLock()
+	beforeVersion := p.docVersions[path]
+	_, beforeText := p.sourceCache[path]
+	p.docMu.RUnlock()
+
+	changed := make(chan error, 1)
+	go func() { changed <- p.changeDocument(path, "simulated") }()
+	body := make([]byte, length)
+	_, err = io.ReadFull(serverIn, body)
+	require.NoError(t, err)
+	var openFrame struct {
+		Method string
+		Params DidOpenTextDocumentParams
+	}
+	require.NoError(t, json.Unmarshal(body, &openFrame))
+	require.Equal(t, "textDocument/didOpen", openFrame.Method)
+	require.Equal(t, 1, openFrame.Params.TextDocument.Version)
+	require.Equal(t, "disk text", openFrame.Params.TextDocument.Text)
+	body, ok := readFramed(serverIn)
+	require.True(t, ok)
+	var changeFrame struct {
+		Method string
+		Params DidChangeTextDocumentParams
+	}
+	require.NoError(t, json.Unmarshal(body, &changeFrame))
+	require.Equal(t, "textDocument/didChange", changeFrame.Method)
+	require.NoError(t, <-opened)
+	require.NoError(t, <-changed)
+	require.Equal(t, 0, beforeVersion)
+	require.False(t, beforeText, "didOpen text advertised before writing the frame")
+	require.Equal(t, 2, changeFrame.Params.TextDocument.Version)
+	require.Equal(t, "simulated", changeFrame.Params.ContentChanges[0].Text)
+	p.docMu.RLock()
+	defer p.docMu.RUnlock()
+	require.Equal(t, 2, p.docVersions[path])
+	require.Equal(t, "simulated", string(p.sourceCache[path]))
+}
+
+// An optimistic open claim is not an open document. A change that reaches
+// the writer before didOpen must not emit version 1 on the wire.
+func TestChangeDocumentRejectsUnsentOpenClaim(t *testing.T) {
+	c, _, _, cleanup := newPipedClient(t)
+	defer cleanup()
+	p := NewProvider("fake", nil, []string{"go"}, false, 0, zap.NewNop())
+	p.client = c
+	path := filepath.Join(t.TempDir(), "x.go")
+	p.openDocs[path] = true
+	changed := make(chan error, 1)
+	go func() { changed <- p.changeDocument(path, "simulated") }()
+	select {
+	case err := <-changed:
+		require.ErrorContains(t, err, "document not open")
+	case <-time.After(codeActionWaitTimeout):
+		t.Fatal("change tried to send before didOpen")
+	}
+	require.Zero(t, p.docVersions[path])
+	require.Nil(t, p.sourceCache[path])
 }
