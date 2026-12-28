@@ -778,18 +778,24 @@ func freshnessDeadlineRefusal(deadline time.Time, waited time.Duration) error {
 //
 // The reason is carried verbatim so the refusal text and the fresh_reason a
 // non-exact caller would have received are the same vocabulary.
+//
+// The committed-base refusal names require_exact as the control to drop first.
+// Without it awaitWatchedFreshness still waits for a watched primary's pending
+// edits; without require_fresh nothing waits, and the caller reads a graph that
+// may not hold its own last edit.
 func freshnessExactRefusal(reason string, waited time.Duration) error {
 	if reason == "" {
 		reason = freshReasonRouteWithdrawn
 	}
 	if reason == freshReasonCommittedBaseAdvance {
 		return graphview.NewViewError(graphview.CodeCapabilityUnavailable, fmt.Sprintf(
-			"the selected graph cannot advance its committed base (fresh_reason %q); "+
-				"increasing wait_deadline cannot make it working-copy fresh. "+
-				"Remove require_fresh and wait_deadline to read the indexed graph, "+
-				"select a dedicated graph with view.kind:base and its graph_id, "+
-				"or use an automatic checkout for a fresh working-copy graph; "+
-				"require_exact refused the stale graph, so no fallback was served",
+			"the selected graph cannot advance its committed base (fresh_reason %q), "+
+				"so require_exact together with require_fresh is always refused here and a later wait_deadline cannot help. "+
+				"On a watched primary or dedicated checkout, remove require_exact and keep require_fresh and wait_deadline: "+
+				"callers, usages, impact and symbol search then wait for pending edits. "+
+				"For a ref or commit view, or to read the indexed graph as it is, remove require_fresh and wait_deadline "+
+				"(view.kind:base with a graph_id selects a dedicated graph). "+
+				"Only an automatic checkout can serve both; no fallback was served",
 			reason))
 	}
 	return graphview.NewViewError(graphview.CodeViewBuilding, fmt.Sprintf(

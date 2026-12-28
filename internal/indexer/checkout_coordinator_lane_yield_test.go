@@ -119,9 +119,9 @@ func TestABackgroundCycleDoesNotYieldPastItsCommitPoint(t *testing.T) {
 	}
 }
 
-// A checkout cycle never becomes non-preemptible, however often it has
-// yielded: past maxViewBuildYields it still gives the lane up to a waiting
-// interactive build within one safe point. (Its work is bounded instead — a
+// A cycle that builds uncommitted files never becomes non-preemptible, however
+// often it has yielded: past maxViewBuildYields it still gives the lane up to a
+// waiting interactive build within one safe point. (Its work is bounded instead — a
 // large working tree is built in batches that survive a yield — so it still
 // completes between edits.) Live, a cycle at the old bound held another
 // checkout's edits for 95 s and 313 s.
@@ -234,6 +234,7 @@ func TestBackgroundYieldLogReportsActualPolicy(t *testing.T) {
 		lifetime:   t.Context(),
 		laneYields: maxViewBuildYields + 2,
 	}
+	c.commitLayerCurrent.Store(true)
 	out := c.yieldedCycle(t.Context(), CheckoutCycle{Err: context.Canceled}, cycleAdmission{})
 	if out.Err != nil || !out.Rescheduled || out.YieldedTo != laneYieldedToInteractive {
 		t.Fatalf("yieldedCycle = %+v, want rescheduled yield without error", out)

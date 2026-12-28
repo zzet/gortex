@@ -408,6 +408,10 @@ type Resolver struct {
 	logger                      *zap.Logger
 	dirIndex                    map[string][]graph.FileNodeIdentity
 	lastDirIndex                map[string][]graph.FileNodeIdentity
+	// cppIncludeMemo and cppFileMemo hold what cppIncludes found out while the
+	// guard checks one batch of calls.
+	cppIncludeMemo map[string]cppIncludeSet
+	cppFileMemo    map[string]bool
 	// pythonInitMemo memoizes Python package __init__ lookups for re-export
 	// following; it is replaced whenever dirIndex is built, grown or cleared.
 	pythonInitMemo       *sync.Map
@@ -643,6 +647,9 @@ type Resolver struct {
 	// ambiguity check against the layer beneath a sparse layer build. It is
 	// installed for that pass only (SetLowerLayerFieldLookup).
 	lowerLayerFields *lowerLayerFieldState
+	// lowerLayerMethods, when set, answers which other methods of a name the
+	// layer beneath a sparse layer build has (SetLowerLayerMethodLookup).
+	lowerLayerMethods *lowerLayerMethodState
 
 	// Shared by parallel resolution workers and the subsequent guard jobs.
 	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
@@ -851,8 +858,10 @@ type Resolver struct {
 	// SetWorkspaceMembership before ResolveAll runs.
 	workspaceMembers WorkspaceMembership
 
-	goModules                 map[string]string // tracked repo prefix → root go.mod module path
+	goModules                 map[string]string                 // folder of a go.mod in the graph → module path
+	publishedGoModules        atomic.Pointer[map[string]string] // goModules for readers without the lock
 	goModulePaths             goModulePathIndex
+	goModuleRepos             goModuleRepos
 	goModuleReplacements      map[string][]GoModuleReplacement
 	goModuleReplacementLookup func() map[string][]GoModuleReplacement
 	crossWorkspaceLookup      CrossWorkspaceDepLookup
@@ -6089,8 +6098,10 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 	var foreignFallback *graph.Node
 	for _, c := range candidates {
 		crossRepo := callerRepo != "" && c.RepoPrefix != "" && c.RepoPrefix != callerRepo
-		if crossRepo && (modules[c.RepoPrefix] != "" || trackedImport) {
-			continue // a cross-repo module identity cannot fall back to a directory guess
+		if crossRepo {
+			if _, module := goModuleOf(modules, c.RepoPrefix, r.dirFor(c.FilePath)); module != "" || trackedImport {
+				continue // a cross-repo module identity cannot fall back to a directory guess
+			}
 		}
 		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod && c.Kind != graph.KindType && c.Kind != graph.KindInterface {
 			continue
@@ -6732,6 +6743,11 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		e.Confidence = 0.9
 		e.Meta["resolution"] = "rust_parent_glob"
 		stats.Resolved++
+		return
+	}
+
+	if qualifier := scopeMetaString(e.Meta, MetaScopeQualifier); qualifier != "" {
+		r.resolveCppQualifiedCall(e, candidates, stats)
 		return
 	}
 
@@ -7518,6 +7534,8 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		stats.Unresolved++
 		return
 	}
+
+	rawCandidates = r.withMethodsBelow(e, methodName, rawCandidates)
 
 	// Pass 0: import-reachability filter. Drop candidates whose package
 	// the caller's file does not import (or sit in). This collapses

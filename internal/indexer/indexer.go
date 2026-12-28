@@ -515,7 +515,9 @@ type Indexer struct {
 	// handle is disqualified, because nothing would then bound what the drain
 	// writes.
 	passCorpusFilter func(*graph.Graph) error
-	passCloneFilter  *declaredCloneFilter
+	// offLane is set while a sparse build runs its pass outside the build lane.
+	offLane         *offLanePass
+	passCloneFilter *declaredCloneFilter
 
 	// The mutation lane owns retry state. Both local and master resolvers can
 	// read the immutable snapshot without looking it up again by checkout root.
@@ -603,6 +605,7 @@ type Indexer struct {
 	fileMtimePersistenceDirty atomic.Bool
 	lastIndexTime             time.Time
 	totalDetected             int
+	walkedGoModules           atomic.Pointer[goNestedModules] // of the last full walk
 	mtimeMu                   sync.RWMutex
 
 	// contractCache memoizes the contract-extractor output per file.
@@ -3557,6 +3560,13 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	}
 	idx.warnIfWalkAdmittedNothing(absRoot, len(files))
 	reporter.Report("walking files", len(files), len(files))
+	walked := newGoNestedModules()
+	for _, file := range files {
+		if strings.HasSuffix(file.path, ".go") {
+			walked.add(absRoot, idx.relKey(file.path))
+		}
+	}
+	idx.walkedGoModules.Store(walked)
 	// Capture raw content identities while the parser already owns each source
 	// buffer. A nil collector keeps the disabled path allocation-free.
 	merkleBaseline := newMerkleBaselineCollector(idx.merkleEnabled(), len(files))
@@ -3755,9 +3765,20 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 		memoryBudget = processIndexMemoryAdmission
 	}
 	memoryAdmissionStarted := time.Now()
-	memoryLease, err := memoryBudget.acquire(ctx, memoryWeight)
-	if err != nil {
-		return nil, err
+	// Outside the build lane only a pass goes on that is held in memory and gets
+	// that memory at once. Any other one waits for it, and writes, in the lane.
+	var memoryLease *indexMemoryAdmissionLease
+	reserved := false
+	if idx.offLane != nil && shadowTaken {
+		memoryLease, reserved = memoryBudget.reserveOffLane(memoryWeight, idx.offLane.stop)
+	}
+	if !reserved {
+		if err := idx.offLane.enter(ctx); err != nil {
+			return nil, err
+		}
+		if memoryLease, err = memoryBudget.acquire(ctx, memoryWeight); err != nil {
+			return nil, err
+		}
 	}
 	// Logged after both admissions so a request cancelled while it waits
 	// is not reported as a started index.
@@ -6109,8 +6130,8 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			evictExisting(nil)
-			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesInto(legacyCarried, sharedNodes), coChange...))
-			idx.indexSharedAnnotations([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
+			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesTouching(legacyCarried, sharedNodes), coChange...))
+			idx.indexSharedNodes([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
 			endReplace()
 			endFileReplace()
 			flushRenamedRequireCallers()
@@ -6144,8 +6165,8 @@ func (idx *Indexer) indexFile(
 				return err
 			}
 			evictExisting(nil)
-			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesInto(legacyCarried, sharedNodes), coChange...))
-			idx.indexSharedAnnotations([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
+			idx.graph.AddBatch(append([]*graph.Node{n}, sharedNodes...), append(edgesTouching(legacyCarried, sharedNodes), coChange...))
+			idx.indexSharedNodes([]*incrementalBatchStage{{sharedNodes: sharedNodes}})
 			endReplace()
 			endFileReplace()
 			flushRenamedRequireCallers()
@@ -6230,6 +6251,8 @@ func (idx *Indexer) indexFile(
 	var priorUnresolved []*graph.Edge
 	var priorDeclarations resolver.DeclarationSurface
 	var priorVis csharpVisibilityStamp
+	added := newAddedDeclarations(idx.graph, idx.repoPrefix, idx.resolver.GoModules)
+	added.addFile(graphPath, priorNodes, result.Nodes, result.Edges)
 	visCaptured := false
 	if (resolve || deferredResolverCatchup) && !idx.deferGlobalPasses.Load() && !skipped {
 		snapshotStarted := time.Now()
@@ -6246,6 +6269,7 @@ func (idx *Indexer) indexFile(
 			}
 		}
 		reuseIdx, priorUnresolved, priorVis = captureIncrementalStateSrc(idx.graph, graphPath, captureSrc)
+		added.dropReuse(reuseIdx)
 		// The declaration surface the incoming leg compares against: which
 		// stub keys this save leaves with identical declarations.
 		priorDeclarations = resolver.DeclarationSurfaceOf(idx.graph.GetFileNodes(graphPath))
@@ -6364,14 +6388,13 @@ func (idx *Indexer) indexFile(
 		markerBatch.reopenFiles([]string{graphPath})
 	}
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
-	addedNames := make(map[string]struct{})
-	collectAddedNames(addedNames, priorNodes, result.Nodes)
-	dropReuseOfAddedNames(reuseIdx, addedNames)
-	priorUnresolved = pendingWithoutAddedNames(priorUnresolved, addedNames)
-	markerBatch.reopenAddedNames([]string{graphPath}, addedNames)
+	added.dropReuseOfMoreReferences(reuseIdx, result.Edges)
+	priorUnresolved = pendingWithoutAddedNames(priorUnresolved, added.owners)
+	markerBatch.reopenAddedNames([]string{graphPath}, added.owners)
 	var lineReuse map[lineReuseKey]*reuseVal
 	if idx.isDeletionImporter(absPath) && len(reuseIdx) > 0 && fileLinesUnchanged(priorNodes, result.Nodes) {
 		lineReuse = idx.deletionImporterLines[filepath.Clean(absPath)]
+		added.dropLineReuse(lineReuse)
 	}
 	if reused := applyResolvedOutEdgesRestoring(idx.graph, result.Edges, reuseIdx, newNodeIDs, lineReuse); reused > 0 {
 		idx.logger.Debug("indexer: reused prior resolutions",
@@ -6518,7 +6541,10 @@ func (idx *Indexer) indexFile(
 			// rebuild before its incremental update.
 			if len(oldFuncIDs) > 0 || len(newCloneFuncs) > 0 {
 				if idx.cloneIndex != nil && idx.cloneIndex.Ready() {
-					idx.cloneIndex.EvictFuncs(idx.graph, oldFuncIDs)
+					if err := idx.cloneIndex.EvictFuncs(idx.graph, oldFuncIDs); err != nil {
+						idx.logger.Warn("delete of evicted clone rows failed; old rows stay",
+							zap.String("repo", idx.repoPrefix), zap.Error(err))
+					}
 					idx.cloneIndex.UpdateFuncs(idx.graph, idx.repoPrefix, newCloneFuncs, idx.cloneThreshold())
 				} else if idx.cloneIndex != nil {
 					// Never turn the first edit after a warm restart into a hidden
@@ -6999,22 +7025,30 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 	}
 	evicted := make(map[string]struct{}, len(nodes))
 	refIDs := make([]string, 0, len(nodes))
+	var ownerIDs []string
 	for _, n := range nodes {
 		if n == nil {
 			continue
 		}
 		evicted[n.ID] = struct{}{}
-		if n.Kind == graph.KindFile || (n.Name != "" && graph.IsReferenceableSymbol(n.Kind)) {
+		if graph.IsCodeownersOwner(n) {
+			ownerIDs = append(ownerIDs, n.ID)
+		}
+		if n.Kind == graph.KindFile || n.Kind == graph.KindLicense || (n.Name != "" && graph.IsReferenceableSymbol(n.Kind)) {
 			refIDs = append(refIDs, n.ID)
 		}
 	}
-	if len(refIDs) == 0 {
+	if len(refIDs) == 0 && len(ownerIDs) == 0 {
 		return nil, nil, nil, nil
 	}
 	// Fetch the whole changed file's incoming adjacency in one bounded store
 	// operation. On SQLite this is chunked under the parameter limit; more
 	// importantly, it avoids one transaction/query per definition in the file.
 	inEdges := idx.graph.GetInEdgesByNodeIDs(refIDs)
+	var ownerEdges map[string][]*graph.Edge
+	if len(ownerIDs) > 0 {
+		ownerEdges = idx.graph.GetOutEdgesByNodeIDs(ownerIDs)
+	}
 	npmConsumers, err := restubTrackedNpmImportsFromView(idx.graph, evicted, inEdges)
 	if err != nil {
 		return nil, nil, nil, err
@@ -7035,15 +7069,15 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 	rustMoves := resolver.NewRustMoves(idx.graph, result, resolver.RustRenames(map[string]*parser.ExtractionResult{graphPath: result}))
 	marks := resolver.NewTargetMarks(nodes, extractionNodes(result))
 	for _, n := range nodes {
-		if isSharedAnnotationNode(n) {
+		if isSharedNode(n) {
 			statedAt := ""
 			if _, stated := survivingIDs[n.ID]; stated {
 				statedAt = graphPath
 			}
-			links, owner := carrySharedAnnotation(n, inEdges[n.ID], func(e *graph.Edge) bool {
-				_, fromEvicted := evicted[e.From]
-				return !fromEvicted && e.FilePath != graphPath
-			}, statedAt)
+			links, owner := carrySharedNode(n, sharedNodeLinks(n, inEdges, ownerEdges), func(end string, e *graph.Edge) bool {
+				_, endEvicted := evicted[end]
+				return !endEvicted && e.FilePath != graphPath
+			}, statedAt, idx.graph.GetNode)
 			if len(links) > 0 {
 				carried = append(carried, links...)
 				if owner != nil && sharedNodes != nil {
@@ -10924,7 +10958,8 @@ func (idx *Indexer) lookupVarTypeForContract(
 
 func parseFirstNonErrorReturnType(sig string) string {
 	sig = strings.TrimSpace(sig)
-	if !strings.HasPrefix(sig, "func") {
+	// JavaScript and TypeScript headers start with `function`.
+	if !strings.HasPrefix(sig, "func") || strings.HasPrefix(sig, "function") {
 		return ""
 	}
 	sig = strings.TrimSpace(strings.TrimPrefix(sig, "func"))

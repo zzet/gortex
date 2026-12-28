@@ -226,7 +226,7 @@ func (e *RExtractor) extractRClassSystems(src []byte, filePath string, res *pars
 			case "R6Class", "setRefClass":
 				cls := rFirstPositional(args)
 				if cls == "" {
-					cls = rBindingName(n, src) // fall back to the LHS binding
+					cls = rAssignedName(n, src) // fall back to the name it is assigned to
 				}
 				emitType(cls, line, rClassSystemName(callee))
 			}
@@ -457,6 +457,27 @@ func rBindingName(bin *sitter.Node, src []byte) string {
 		return lhs.Content(src)
 	}
 	return ""
+}
+
+// rAssignedName returns the identifier that value is assigned to, as in
+// `x <- value`, `x = value` or `value -> x`, or "" when value is not the whole
+// assigned expression.
+func rAssignedName(value *sitter.Node, src []byte) string {
+	bin := value.Parent()
+	if bin == nil || bin.Type() != "binary_operator" || bin.ChildCount() != 3 {
+		return ""
+	}
+	var target *sitter.Node
+	switch bin.Child(1).Type() {
+	case "<-", "<<-", "=":
+		target = bin.Child(0)
+	case "->", "->>":
+		target = bin.Child(2)
+	}
+	if target == nil || target.Type() != "identifier" {
+		return ""
+	}
+	return target.Content(src)
 }
 
 // rBindingValueType returns the type of the RHS value of an assignment.

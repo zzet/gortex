@@ -929,6 +929,7 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 	if len(jobs) == 0 {
 		return 0
 	}
+	r.cppIncludeMemo, r.cppFileMemo = nil, nil
 	var liveJobs resolveJobLiveness
 	if r.validateLiveness {
 		edges := make([]*graph.Edge, 0, len(jobs))
@@ -1001,6 +1002,9 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		callerFile := r.edgeCallerFile(j.edge)
 		callerNode := r.cachedGetNode(j.edge.From)
 		target := r.cachedGetNode(j.newTo)
+		if target == nil {
+			target = r.methodBelow(j.oldTo, j.newTo)
+		}
 		if callerFile == "" || target == nil {
 			continue
 		}
@@ -1030,6 +1034,9 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		// Same shape for a receiverless call bound through `using static`:
 		// the directive is the scope evidence, never an import edge.
 		if r.csharpUsingStaticGuardKeep(j.edge, callerFile, target) {
+			continue
+		}
+		if r.cppQualifierGuardKeep(j.edge, target) {
 			continue
 		}
 		// Not reachable — revert to the unresolved placeholder and
@@ -1393,20 +1400,22 @@ func (r *Resolver) loneMemberDefnKeep(target *graph.Node, e *graph.Edge, oldTo, 
 			}
 		}
 	}
-	n := 0
+	// A member call can only bind to a method; count functions too only
+	// for Java's static-member model (its bare calls).
+	counts := func(c *graph.Node) bool {
+		return c.Language == target.Language &&
+			(c.Kind == graph.KindMethod || target.Language == "java" && c.Kind == graph.KindFunction)
+	}
+	var only *graph.Node
 	for _, c := range r.cachedFindNodesByNameInRepo(name, repo) {
-		if c.Language != target.Language {
-			continue
-		}
-		// A member call can only bind to a method; count functions too only
-		// for Java's static-member model (its bare calls).
-		if c.Kind == graph.KindMethod || (target.Language == "java" && c.Kind == graph.KindFunction) {
-			if n++; n > 1 {
+		if counts(c) {
+			if only != nil {
 				return false
 			}
+			only = c
 		}
 	}
-	return n == 1
+	return only != nil && !slices.ContainsFunc(r.methodsBelow(name), func(c *graph.Node) bool { return c.ID != only.ID && counts(c) })
 }
 
 // loneMemberLang reports whether a lone in-repo method definition is safe to

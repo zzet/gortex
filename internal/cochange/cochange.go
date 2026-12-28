@@ -106,8 +106,10 @@ func MineContext(ctx context.Context, root string, opts Options) (Result, error)
 	// %x00 emits a NUL before each commit record; --name-only appends
 	// the changed file list. The format body is empty — we only need
 	// the file lists, grouped per commit by the NUL separator.
+	// core.quotePath=false keeps a non-ASCII name as it is instead of
+	// quoting and escaping it, so it still matches its file node.
 	out, err := mineCommandOutput(ctx, func() ([]byte, error) {
-		return gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Background), root, "log", "--no-merges",
+		return gitcmd.Run(gitcmd.WithClass(ctx, gitcmd.Background), root, "-c", "core.quotePath=false", "log", "--no-merges",
 			"-n", strconv.Itoa(opts.MaxCommits), "--name-only", "--format=%x00")
 	})
 	if err != nil {

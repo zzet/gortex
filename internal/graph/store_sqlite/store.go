@@ -3382,7 +3382,12 @@ func (s *Store) GetFileNodesContext(ctx context.Context, filePath string) []*gra
 }
 
 func (s *Store) GetRepoNodes(repoPrefix string) []*graph.Node {
-	return s.queryNodes(s.stmtRepoNodes, repoPrefix, s.viewGen)
+	return s.GetRepoNodesContext(context.Background(), repoPrefix)
+}
+
+// GetRepoNodesContext is GetRepoNodes for graph.RepoNodesContext.
+func (s *Store) GetRepoNodesContext(ctx context.Context, repoPrefix string) []*graph.Node {
+	return s.queryNodesContext(ctx, s.stmtRepoNodes, repoPrefix, s.viewGen)
 }
 
 func (s *Store) GetRepoNodesByLanguage(repoPrefix, language string) []*graph.Node {

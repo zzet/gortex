@@ -230,14 +230,8 @@ CGO_CFLAGS="-O2 -g -fno-strict-aliasing" CGO_CXXFLAGS="-O2 -g -fno-strict-aliasi
 sudo mv gortex /usr/local/bin/
 ```
 
-Or without cloning:
-
-```bash
-CGO_CFLAGS="-O2 -g -fno-strict-aliasing" CGO_CXXFLAGS="-O2 -g -fno-strict-aliasing" \
-  go install github.com/zzet/gortex/cmd/gortex@latest
-```
-
-`go install` drops the binary into `$(go env GOBIN)` (default `~/go/bin`) — make sure that's on your `PATH`.
+`go install github.com/zzet/gortex/cmd/gortex@latest` works from the first release whose `go.mod` has no `replace`
+line. Go refuses to install an earlier release this way. It needs the same C toolchain and flags as the build above.
 
 ## Telemetry
 

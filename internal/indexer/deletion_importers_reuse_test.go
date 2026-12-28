@@ -1605,6 +1605,66 @@ fn main() {
 	}
 }
 
+// TestDeletionImporterAddedDeclarationDoesNotRestoreLineReuse deletes a file
+// the caller uses and, in the same batch, adds a method that may take over a
+// confirmed call. The added declaration opens that call; line reuse must not
+// bind the old target again.
+func TestDeletionImporterAddedDeclarationDoesNotRestoreLineReuse(t *testing.T) {
+	t.Setenv("GORTEX_ENRICH_MIN_NODES", "0")
+	builderIsolateGit(t)
+	repo := builderTempDir(t, "go-added-decl-delete")
+	builderGit(t, repo, "init", "--initial-branch=main")
+	before := map[string]string{
+		"go.mod":       "module example.com/p\n\ngo 1.22\n",
+		"gone/gone.go": "package gone\n\nfunc Gone() int { return 1 }\n",
+		"p.go": "package p\n\nimport \"example.com/p/gone\"\n\n" +
+			"type Inner struct{}\n\nfunc (Inner) Close() error { return nil }\n\n" +
+			"type Outer struct{ Inner }\n\n" +
+			"func Use(w any) error {\n\t_ = gone.Gone()\n\treturn w.(Outer).Close()\n}\n",
+	}
+	builderWriteTree(t, repo, before)
+
+	store := builderOpenStore(t, "go-added-decl")
+	idx := newGoDeletionTestIndexer(t, store)
+	_, err := idx.Index(repo)
+	require.NoError(t, err)
+
+	useID := builderRepoPrefix + "/p.go::Use"
+	innerClose := builderRepoPrefix + "/p.go::Inner.Close"
+	confirmed := false
+	for _, edge := range callEdgesFrom(store, useID) {
+		if strings.HasPrefix(edge, innerClose+" lsp_resolved ") {
+			confirmed = true
+		}
+	}
+	require.True(t, confirmed, "fresh index must confirm Use -> Inner.Close")
+
+	after := "package p\n\nimport \"example.com/p/gone\"\n\n" +
+		"type Inner struct{}\n\nfunc (Inner) Close() error { return nil }\n\n" +
+		"type Outer struct{ Inner }\n\nfunc (Outer) Close() error { return nil }\n\n" +
+		"func Use(w any) error {\n\t_ = gone.Gone()\n\treturn w.(Outer).Close()\n}\n"
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "p.go"), []byte(after), 0o644))
+	require.NoError(t, os.Remove(filepath.Join(repo, "gone/gone.go")))
+	_, err = idx.IncrementalReindexPaths(repo, []string{"p.go", "gone/gone.go"})
+	require.NoError(t, err)
+
+	clean := builderOpenStore(t, "go-added-decl-clean")
+	cleanIdx := newGoDeletionTestIndexer(t, clean)
+	_, err = cleanIdx.Index(repo)
+	require.NoError(t, err)
+
+	for _, edge := range callEdgesFrom(store, useID) {
+		require.False(t, strings.HasPrefix(edge, innerClose+" lsp_resolved "),
+			"line reuse must not restore the confirmed Inner.Close bind")
+	}
+	// A fresh index may confirm Outer.Close. The save is allowed to leave the
+	// call open, but it must not put the old confirmed target back.
+	for _, edge := range callEdgesFrom(clean, useID) {
+		require.False(t, strings.HasPrefix(edge, innerClose+" lsp_resolved "),
+			"a fresh index must not keep Inner.Close once Outer declares Close")
+	}
+}
+
 func callEdgesFrom(store graph.Store, from string) []string {
 	var out []string
 	for _, edge := range store.GetOutEdges(from) {

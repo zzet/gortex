@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -83,9 +85,9 @@ const installPSScript = "irm https://get.gortex.dev/install.ps1 | iex"
 
 // upgradeInstructions returns the command that updates gortex for the detected
 // install method, honouring a version pin where the method supports it, and
-// whether the upgrade is a manual step (no scripted command). cosign + SHA256
-// verification is preserved: brew/scoop/the installer script all verify, and
-// `go install` builds from the verified module proxy.
+// whether the upgrade is a manual step that --run must not execute. A manual
+// step with no command means the method is unknown. cosign + SHA256
+// verification is preserved: brew/scoop/the installer script all verify.
 func upgradeInstructions(m InstallMethod, pinVersion string) (command string, manual bool) {
 	switch m {
 	case InstallBrew:
@@ -93,11 +95,18 @@ func upgradeInstructions(m InstallMethod, pinVersion string) (command string, ma
 	case InstallScoop:
 		return "scoop update gortex", false
 	case InstallGoInstall:
-		v := pinVersion
-		if v == "" {
-			v = "latest"
+		// `go install <pkg>@<version>` always fails for this module: go.mod
+		// has replace directives (issue #3385). A binary in the Go bin dir
+		// comes from `make install` in a checkout, and gortex can't tell
+		// where that checkout is, so the update is a manual step there.
+		if pinVersion == "" || pinVersion == "latest" {
+			return "git pull && make install", true
 		}
-		return "go install " + upgradeModulePath + "@" + v, false
+		ref := pinVersion
+		if semver.IsValid(normalizeSemver(ref)) {
+			ref = normalizeSemver(ref)
+		}
+		return "git fetch --tags && git checkout " + ref + " && make install", true
 	case InstallScript:
 		return "curl -fsSL https://get.gortex.dev | sh", false
 	case InstallScriptPS:
@@ -113,8 +122,6 @@ func upgradeInstructions(m InstallMethod, pinVersion string) (command string, ma
 		return "", true
 	}
 }
-
-const upgradeModulePath = "github.com/zzet/gortex/cmd/gortex"
 
 // tagFromReleaseLocation extracts the version tag from a GitHub
 // /releases/latest redirect Location (…/releases/tag/v0.49.0 → v0.49.0).
@@ -221,7 +228,7 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	}
 
 	command, manual := upgradeInstructions(method, pin)
-	if manual {
+	if manual && command == "" {
 		fmt.Fprintf(out, "Installed via an unrecognised method — download the latest release from:\n  %s/releases/latest\n", upgradeRepoURL)
 		return nil
 	}
@@ -230,6 +237,20 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(out, "Upgrading gortex %s → %s (install method: %s)\n", version, target, method)
 	} else {
 		fmt.Fprintf(out, "Upgrading gortex (install method: %s)\n", method)
+	}
+
+	if manual {
+		releaseInstall := "curl -fsSL https://get.gortex.dev | sh"
+		if runtime.GOOS == "windows" {
+			releaseInstall = installPSScript
+		}
+		fmt.Fprintf(out, "This gortex was built from source. In your gortex checkout, run:\n  %s\n", command)
+		fmt.Fprintf(out, "Or install a release build instead:\n  %s\n", releaseInstall)
+		if upgradeRun {
+			return errors.New("--run can't update a gortex built from source: run the command above in your gortex checkout")
+		}
+		upgradeFollowUps(out, false, false)
+		return nil
 	}
 
 	migrated := false
@@ -261,7 +282,8 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 // validateUpgradePin rejects a pin the install method can't take safely. The
 // PowerShell installer receives the pin spliced into a command string, so only
 // a well-formed release tag (or "latest") may reach it; other methods pass the
-// pin as an argv element (go install also accepts branches and commits).
+// pin as an argv element or only print it (a source build can check out any
+// git ref).
 func validateUpgradePin(method InstallMethod, pin string) error {
 	if method == InstallScriptPS && pin != "" && pin != "latest" && !semver.IsValid(normalizeSemver(pin)) {
 		return fmt.Errorf("invalid version %q: expected a release tag such as v0.64.0", pin)
@@ -274,7 +296,7 @@ func validateUpgradePin(method InstallMethod, pin string) error {
 // splitting it on whitespace would hand `|` and `sh` to curl as extra
 // hostnames (issue #281). The PowerShell installer is a PowerShell pipeline,
 // so it runs through powershell.exe — always present on Windows 10+, unlike sh.
-// Plain-argv methods (go install / brew / scoop) keep direct execution so no
+// Plain-argv methods (brew / scoop) keep direct execution so no
 // shell is spawned when one isn't needed.
 func upgradeExecCommand(ctx context.Context, method InstallMethod, command string) *exec.Cmd {
 	if method == InstallScriptPS {
