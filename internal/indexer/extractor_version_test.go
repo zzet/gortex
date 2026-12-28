@@ -341,22 +341,31 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@3"; got != want {
 			t.Errorf("Ruby extractor salt = %q, want %q", got, want)
 		}
+		// Unchanged files also need the import binding on their parent edges.
+		previous := snapshotJSON(t, map[string]int{
+			"javascript": 14, "typescript": 23, "python": 16, "go": 23,
+			"vue": 10, "svelte": 9, "astro": 9,
+		})
+		wantStale := []string{"astro", "go", "javascript", "python", "svelte", "typescript", "vue"}
+		if got := ExtractorVersionStaleLangs(previous); !reflect.DeepEqual(got, wantStale) {
+			t.Errorf("snapshot without parent import bindings = %v, want %v", got, wantStale)
+		}
 		// Previous JS/TS rows lack evidence of directly named exports.
 		if got := ExtractorVersionStaleLangs(
 			snapshotJSON(t, map[string]int{"javascript": 2, "typescript": 3})); !reflect.DeepEqual(got, []string{"javascript", "typescript"}) {
 			t.Errorf("snapshot stored before named export evidence = %v, want [javascript typescript]", got)
 		}
 		for path, want := range map[string]string{
-			"model.js":     policySalt + "|javascript@14",
-			"model.ts":     policySalt + "|typescript@23",
-			"model.tsx":    policySalt + "|typescript@23",
-			"model.mts":    policySalt + "|typescript@23",
-			"model.cts":    policySalt + "|typescript@23",
-			"App.vue":      policySalt + "|vue@10",
-			"App.svelte":   policySalt + "|svelte@9",
-			"App.astro":    policySalt + "|astro@9",
-			"model.py":     policySalt + "|python@16",
-			"model.pyi":    policySalt + "|python@16",
+			"model.js":     policySalt + "|javascript@15",
+			"model.ts":     policySalt + "|typescript@24",
+			"model.tsx":    policySalt + "|typescript@24",
+			"model.mts":    policySalt + "|typescript@24",
+			"model.cts":    policySalt + "|typescript@24",
+			"App.vue":      policySalt + "|vue@11",
+			"App.svelte":   policySalt + "|svelte@10",
+			"App.astro":    policySalt + "|astro@10",
+			"model.py":     policySalt + "|python@17",
+			"model.pyi":    policySalt + "|python@17",
 			"Model.java":   policySalt + "|java@8",
 			"Client.kt":    policySalt + "|kotlin@6",
 			"app.dart":     policySalt + "|dart@3",

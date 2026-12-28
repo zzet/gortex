@@ -3,6 +3,7 @@ package languages
 import (
 	"strings"
 
+	"github.com/zzet/gortex/internal/graph"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 
@@ -65,10 +66,10 @@ type pyScopes struct {
 	classes map[string]int       // class definitions per name, nested ones too
 }
 
-func buildPyScopes(root *sitter.Node, src []byte) *pyScopes {
+func buildPyScopes(root *sitter.Node, src []byte, parents map[uintptr][]*graph.Edge) *pyScopes {
 	scopes := &pyScopes{module: newPyScope(nil, pyFunctionScope), calls: map[uintptr]*pyScope{}, classes: map[string]int{}}
 	if root != nil {
-		(&pyScopeWalk{src: src, calls: scopes.calls, classes: scopes.classes}).children(root, scopes.module)
+		(&pyScopeWalk{src: src, calls: scopes.calls, classes: scopes.classes, parents: parents}).children(root, scopes.module)
 	}
 	return scopes
 }
@@ -202,6 +203,7 @@ type pyScopeWalk struct {
 	src     []byte
 	calls   map[uintptr]*pyScope
 	classes map[string]int
+	parents map[uintptr][]*graph.Edge
 }
 
 func (w *pyScopeWalk) children(n *sitter.Node, s *pyScope) {
@@ -231,6 +233,7 @@ func (w *pyScopeWalk) visit(n *sitter.Node, s *pyScope) {
 		w.visit(n.ChildByFieldName("body"), inner)
 		return
 	case "class_definition":
+		stampPythonParentImports(w.parents[n.Id()], s)
 		if name := n.ChildByFieldName("name"); name != nil {
 			w.classes[name.Content(w.src)]++
 			w.targets(name, s, pyValue{class: true})

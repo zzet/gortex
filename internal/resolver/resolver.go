@@ -7355,6 +7355,12 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 		candidates = narrowed
 	}
 
+	if spec, _ := e.Meta[graph.ParentImportMeta].(string); spec != "" && len(candidates) > 1 {
+		if narrowed := r.importedParentTypes(e.FilePath, callerRepo, spec, candidates); len(narrowed) > 0 {
+			candidates = narrowed
+		}
+	}
+
 	// Land the edge on the canonical type/interface definition. The
 	// ranker prefers a real, exported, top-level, non-test definition
 	// over same-named rivals (external stubs, test/mock defs, private or
@@ -7368,6 +7374,35 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 		return
 	}
 	stats.Unresolved++
+}
+
+// Rank only types in the explicitly imported module when possible. An
+// external, missing or moved module must not discard the ordinary fallback.
+func (r *Resolver) importedParentTypes(file, repo, spec string, candidates []*graph.Node) []*graph.Node {
+	var matches func(string) bool
+	switch {
+	case isJSTSPath(file):
+		target := resolveJSTSImportTarget(r.requireGetNode, r.pathAlias, file, spec)
+		if target == "" {
+			return nil
+		}
+		matches = func(path string) bool { return path == target }
+	case isPythonSourcePath(file):
+		matches = func(path string) bool { return pythonModuleFileMatches(path, spec) }
+	case strings.HasSuffix(file, ".go"):
+		matches = func(path string) bool {
+			return r.goImportPathMatchesDir(repo, spec, filePathDir(path))
+		}
+	default:
+		return nil
+	}
+	var narrowed []*graph.Node
+	for _, c := range candidates {
+		if (c.Kind == graph.KindType || c.Kind == graph.KindInterface) && matches(c.FilePath) {
+			narrowed = append(narrowed, c)
+		}
+	}
+	return narrowed
 }
 
 // resolveFieldRef lands an EdgeWrites/EdgeReads edge on a KindField
