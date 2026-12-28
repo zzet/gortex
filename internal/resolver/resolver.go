@@ -840,7 +840,7 @@ type Resolver struct {
 	// SetWorkspaceMembership before ResolveAll runs.
 	workspaceMembers WorkspaceMembership
 
-	goModules                 map[string]string // tracked repo prefix → root go.mod module path
+	goModules                 map[string]string // folder of a go.mod in the graph → module path
 	goModulePaths             goModulePathIndex
 	goModuleReplacements      map[string][]GoModuleReplacement
 	goModuleReplacementLookup func() map[string][]GoModuleReplacement
@@ -6054,7 +6054,12 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 	}
 	// A configured module may not be visible in this repository's cold
 	// shadow yet. Preserve its symbol for the whole-store cross-repo pass.
-	if r.pendingGoModuleExtern(e) {
+	// The shadow has the package if a nested module of the repository owns it,
+	// unless that is a copy of a module that another repository has in its root.
+	ownPackage := func(c *graph.Node) bool {
+		return c.RepoPrefix == callerRepo && goPackageLevelKind(c.Kind) && goOwnership.ownership(c.ID, c.RepoPrefix, c.FilePath, c) == GoPackageOwnershipExact
+	}
+	if r.pendingGoModuleExtern(e) && (r.goModulePaths.root(r.goModulePaths.longest(importPath)) || !slices.ContainsFunc(candidates, ownPackage)) {
 		r.noteDeferredGoModuleEdge(e)
 		stats.Unresolved++
 		return
@@ -6078,8 +6083,10 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 	var foreignFallback *graph.Node
 	for _, c := range candidates {
 		crossRepo := callerRepo != "" && c.RepoPrefix != "" && c.RepoPrefix != callerRepo
-		if crossRepo && (modules[c.RepoPrefix] != "" || trackedImport) {
-			continue // a cross-repo module identity cannot fall back to a directory guess
+		if crossRepo {
+			if _, module := goModuleOf(modules, c.RepoPrefix, r.dirFor(c.FilePath)); module != "" || trackedImport {
+				continue // a cross-repo module identity cannot fall back to a directory guess
+			}
 		}
 		if c.Kind != graph.KindFunction && c.Kind != graph.KindMethod && c.Kind != graph.KindType && c.Kind != graph.KindInterface {
 			continue

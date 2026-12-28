@@ -377,7 +377,7 @@ func (mi *MultiIndexer) goModuleAffectedByRepositoryUntrack(repoPrefix string) b
 func (mi *MultiIndexer) hasRepositoryUntrackModuleMetadata(repoPrefix string) bool {
 	mi.goModuleMu.Lock()
 	stamp := mi.goModuleFiles[repoPrefix]
-	hadModule := mi.goModuleCache[repoPrefix] != "" || stamp.modified != 0
+	hadModule := hasGoModule(mi.goModuleCache, repoPrefix) || stamp.modified != 0
 	mi.goModuleMu.Unlock()
 	hadRules := mi.configMgr != nil && len(mi.configMgr.GetRepoConfig(repoPrefix).CrossWorkspaceDeps) > 0
 	return hadModule || hadRules

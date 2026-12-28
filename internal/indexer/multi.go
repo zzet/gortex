@@ -18,6 +18,7 @@ import (
 
 	"go.uber.org/zap"
 	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/module"
 
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/contracts"
@@ -144,6 +145,7 @@ type MultiIndexer struct {
 	goModuleReplacements          map[string][]resolver.GoModuleReplacement
 	goModuleFiles                 map[string]goModuleFileStamp
 	goModuleRoots                 map[string]string
+	goModuleNested                map[string]goNestedModules
 	goModuleReplacementGeneration uint64
 	goModuleStampedAt             time.Time
 	goModuleRules                 map[string][]resolver.CrossWorkspaceDepRule
@@ -3512,8 +3514,9 @@ func (idx *Indexer) installGoResolverContext() {
 	})
 }
 
-// trackedGoModules caches root identities by config revision and root go.mod
-// stat. Configured roots keep cold-shadow imports recognizable before publish.
+// trackedGoModules caches module identities by config revision and go.mod stat,
+// keyed by the go.mod's folder in the graph. Configured roots keep cold-shadow
+// imports recognizable before publish.
 func (mi *MultiIndexer) trackedGoModules() map[string]string {
 	view := mi.goModuleSnapshotView()
 	return view.modules
@@ -3570,19 +3573,21 @@ func (mi *MultiIndexer) goModuleSnapshotView() goModuleSnapshotView {
 			roots[config.ResolvePrefix(entry)] = entry.Path
 		}
 	}
-	for prefix, meta := range mi.AllMetadata() {
+	metadata := mi.AllMetadata()
+	for prefix, meta := range metadata {
 		if meta != nil && meta.RootPath != "" {
 			roots[prefix] = meta.RootPath
 		}
 	}
-	files := make(map[string]goModuleFileStamp, len(roots))
-	for prefix, root := range roots {
-		files[prefix] = goModuleRootStamp(root)
+	folders := mi.goModuleFoldersLocked(roots, metadata)
+	files := make(map[string]goModuleFileStamp, len(folders))
+	for folder, dir := range folders {
+		files[folder] = goModuleRootStamp(dir)
 	}
 	if mi.goModuleCache != nil && mi.goModuleRevision == revision && mi.goModuleRepoCount == count && maps.Equal(mi.goModuleFiles, files) && !goModuleStampsRacy(mi.goModuleFiles, mi.goModuleStampedAt) {
 		return mi.currentGoModuleSnapshotViewLocked()
 	}
-	modules := readTrackedGoModules(roots)
+	modules := readTrackedGoModules(folders)
 	replacements := mi.readGoModuleReplacements(roots)
 	sameReplacements := maps.EqualFunc(replacements, mi.goModuleReplacements, slices.Equal[[]resolver.GoModuleReplacement])
 	if !goModuleRootsEqual(files, mi.goModuleFiles) {
@@ -3632,12 +3637,14 @@ func goModuleStampsRacy(files map[string]goModuleFileStamp, stampedAt time.Time)
 	return false
 }
 
-func readTrackedGoModules(roots map[string]string) map[string]string {
-	modules := make(map[string]string, len(roots))
-	for prefix, root := range roots {
-		if module := readGoModModule(root); module != "" {
-			modules[prefix] = module
+func readTrackedGoModules(folders map[string]string) map[string]string {
+	modules := make(map[string]string, len(folders))
+	for folder, dir := range folders {
+		name := readGoModModule(dir)
+		if name == "" || strings.Contains(folder, "/") && module.CheckPath(name) != nil {
+			continue // another repository can't import a nested module with such a path
 		}
+		modules[folder] = name
 	}
 	return modules
 }
@@ -4111,6 +4118,7 @@ func (mi *MultiIndexer) incrementalReindexRepoRawMode(repoPrefix string, paths [
 	if touchesGoModule(paths) {
 		mi.goModuleMu.Lock()
 		mi.goModuleChecked = time.Time{}
+		mi.noteNestedGoModulesLocked(repoPrefix, meta.RootPath, paths)
 		mi.goModuleMu.Unlock()
 	}
 	var own *catchupWork
