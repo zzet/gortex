@@ -332,6 +332,27 @@ func TestFieldUsesFindATypeDeclaredInALaterSave(t *testing.T) {
 	}
 }
 
+// When a type moves in two saves (old file first), a field use in another
+// package that declares its own struct with the same field name must move back
+// to the relocated type's field, while the local struct's own use stays put.
+func TestMovedFieldUsesInAnotherPackageWithOwnStruct(t *testing.T) {
+	files := map[string]string{
+		"go.mod":                "module example.test/shapes\n\ngo 1.24\n",
+		"pkg/shapes/box.go":     movedFieldType,
+		"pkg/shapes/methods.go": movedFieldMethods,
+		"pkg/shapes/use.go":     "package shapes\n\nfunc Use(b *Box) int { return b.Size }\n",
+		"app/crate.go":          "package app\n\ntype Crate struct{ Size int }\n\nfunc Room(c Crate) int { return c.Size }\n",
+		"app/app.go":            "package app\n\nimport \"example.test/shapes/pkg/shapes\"\n\nfunc Run(b *shapes.Box) int { return b.Size }\n",
+	}
+	r := newLinkRepo(t, files)
+	r.save(map[string]string{movedFieldFrom: linkOther})
+	r.save(map[string]string{movedFieldTo: movedFieldType})
+	r.requireEdge("repo/app/app.go::Run -reads-> repo/pkg/shapes/moved.go::Box.Size")
+	r.requireEdge("repo/app/crate.go::Room -reads-> repo/app/crate.go::Crate.Size")
+	r.requireEdge("repo/pkg/shapes/methods.go::Box.Area -reads-> repo/pkg/shapes/moved.go::Box.Size")
+	r.requireEdge("repo/pkg/shapes/use.go::Use -reads-> repo/pkg/shapes/moved.go::Box.Size")
+}
+
 // A use that the type check confirmed stays with its target when a save adds a
 // field that it may mean as well.
 func TestAddedFieldLeavesConfirmedUses(t *testing.T) {

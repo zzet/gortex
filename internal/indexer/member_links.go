@@ -338,7 +338,7 @@ func usesOfAddedFields(g graph.Store, evicted map[string]struct{}, fresh []*grap
 		if m.owner == "" || slices.ContainsFunc(lookup, func(name string) bool { return !fits(n.RepoPrefix, name) }) {
 			continue
 		}
-		for _, key := range []member{m, {m.dir, "", m.name}, {"", m.owner, m.name}, {m.dir, m.owner, ""}} {
+		for _, key := range []member{m, {m.dir, "", m.name}, {"", m.owner, m.name}, {m.dir, m.owner, ""}, {"", "", m.name}} {
 			added[key] = true
 		}
 		names[n.RepoPrefix] = append(names[n.RepoPrefix], lookup...)
@@ -366,7 +366,7 @@ func usesOfAddedFields(g graph.Store, evicted map[string]struct{}, fresh []*grap
 				if n.Kind == graph.KindField || n.Kind == graph.KindMethod {
 					from = ""
 					_, replaced := evicted[n.ID]
-					if !replaced && !added[m] && (n.Kind == graph.KindMethod || added[member{m.dir, "", m.name}] || added[member{"", m.owner, m.name}]) {
+					if !replaced && !added[m] && (n.Kind == graph.KindMethod || added[member{"", "", m.name}]) {
 						others[n.ID] = m
 					}
 				}
@@ -407,7 +407,7 @@ func usesOfAddedFields(g graph.Store, evicted map[string]struct{}, fresh []*grap
 		to := others[id]
 		for _, edge := range in[id] {
 			use := member{dirOf(edge.FilePath), edgeReceiverType(edge), to.name}
-			if use.owner == "" || !added[use] && !added[member{to.dir, use.owner, use.name}] ||
+			if use.owner == "" || !added[use] && !added[member{to.dir, use.owner, use.name}] && !added[member{"", use.owner, use.name}] ||
 				!strings.HasSuffix(edge.FilePath, ".go") || !callerSurvives(edge) || graph.ResolvedBy(edge.EffectiveOrigin()) == "lsp" {
 				continue
 			}
