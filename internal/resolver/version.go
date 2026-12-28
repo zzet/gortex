@@ -165,7 +165,8 @@ import (
 // A Go import or call into a nested module of another tracked repository binds by
 // that module's go.mod, and an argument's link into another repository is marked
 // as crossing repositories.
-const ResolutionSemanticsVersion = 42
+// A qualified C++ call binds to the namespace or class written in front of it.
+const ResolutionSemanticsVersion = 43
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

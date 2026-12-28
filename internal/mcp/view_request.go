@@ -2921,10 +2921,15 @@ func viewRiderFields(view *requestView) map[string]any {
 		"resolved_commit":  view.rider.ResolvedCommit,
 		"resolved_tree":    view.rider.ResolvedTree,
 		"build_token":      view.rider.BuildToken,
+		"build_phase":      view.rider.BuildPhase,
+		"build_since":      view.rider.BuildSince,
 	} {
 		if value != "" {
 			fields[name] = value
 		}
+	}
+	if view.rider.BuildPlace > 0 {
+		fields["build_place"] = view.rider.BuildPlace
 	}
 	if view.rider.RetryAfter > 0 {
 		fields["retry_after"] = view.rider.RetryAfter

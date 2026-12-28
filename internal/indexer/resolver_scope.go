@@ -126,8 +126,8 @@ func (b *reparsePendingEnrichmentBatch) withDeletedNames(prior map[string]resolv
 // reopenAddedNames drops references with these names from the recorded evidence
 // if an earlier body of one of the files recorded any. A body that joins a
 // waiting catch-up keeps the first evidence of its file, but the links it drops
-// are its own (dropReuseOfAddedNames), and nothing may keep those open.
-func (b *reparsePendingEnrichmentBatch) reopenAddedNames(files []string, added map[string]struct{}) {
+// are its own (addedDeclarations.dropReuse), and nothing may keep those open.
+func (b *reparsePendingEnrichmentBatch) reopenAddedNames(files []string, added map[string][]goTypeKey) {
 	if b == nil || !slices.ContainsFunc(files, func(file string) bool {
 		_, recorded := b.deferredResolverFiles[file]
 		return recorded

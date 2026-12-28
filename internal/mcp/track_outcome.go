@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/zzet/gortex/internal/agents"
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/pathkey"
 )
 
 const trackOutcomeRetention = 10 * time.Minute
@@ -159,5 +161,31 @@ func (s *Server) trackRepositoryOutcome(ctx context.Context, req mcp.CallToolReq
 	if cached {
 		payload["detail"] = "repository already tracked; returning the stored final track outcome"
 	}
+	if hint := s.primaryCheckoutHint(path, entry); hint != "" {
+		payload["primary_checkout"] = hint
+	}
 	return s.respondJSONOrTOON(ctx, req, payload)
+}
+
+// primaryCheckoutHint is the sentence `gortex track` prints when the path
+// being tracked becomes its Git family's first tracked checkout (#3466). A
+// family that already has one, and a track that asks for a separate graph,
+// gets none: the CLI says nothing there either.
+func (s *Server) primaryCheckoutHint(path string, entry config.RepoEntry) string {
+	if entry.AsWorktree || s.multiIndexer == nil {
+		return ""
+	}
+	target := pathkey.CanonicalExistingRoot(path)
+	info := indexer.ResolveWorktree(target)
+	if !info.IsWorktree {
+		return ""
+	}
+	roots := agents.FamilyRepoRoots(s.trackedRepoRoots(), s.multiIndexer.ConfiguredRepoRoots())
+	if agents.LinkedWorktreeFamily(target, roots) != "" {
+		return ""
+	}
+	if pathkey.SamePathIdentity(info.MainRepoPath, target) {
+		return target + " will become this Git family's tracked primary checkout (its repository is bare, so there is no main checkout). Prefer the worktree on the default branch."
+	}
+	return target + " will become this Git family's tracked primary checkout. Prefer tracking the default-branch checkout instead (main checkout: " + info.MainRepoPath + ")."
 }

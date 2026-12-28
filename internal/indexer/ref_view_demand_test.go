@@ -64,39 +64,6 @@ func demandingManager(t *testing.T, f *refViewFixture) (*RefViewManager, *demand
 	return manager, demands
 }
 
-// publishCommittedBase gives the fixture's dedicated graph a published base
-// generation, the way InitialBasePublisher.publish would: a servable dedicated
-// generation owned by the graph's own owner checkout, named by the graph's
-// active pointer. It is written through the catalog's own API — graphBase
-// validates ownership, kind, state and tree, so a row that does not satisfy all
-// four would be refused rather than served.
-func publishCommittedBase(t *testing.T, f *refViewFixture) int64 {
-	t.Helper()
-	ctx := context.Background()
-	id, err := f.catalog.CreateViewGeneration(ctx, store_sqlite.ViewGeneration{
-		OwnerKind:         checkoutLayerOwnerKind,
-		GraphID:           f.graphID,
-		CheckoutID:        f.checkoutID,
-		GenerationKind:    "dedicated",
-		TreeOID:           f.treeA,
-		ConfigHash:        "demand-config",
-		ExtractorVersions: "demand-extractors",
-		ResolverVersion:   "demand-resolver",
-		State:             store_sqlite.ViewGenerationBuilding,
-		CreatedAt:         time.Now().Unix(),
-	})
-	require.NoError(t, err)
-	require.Positive(t, id)
-	require.NoError(t, f.catalog.PublishViewGeneration(ctx, id, time.Now().Unix()))
-
-	graph, found, err := f.catalog.GetDedicatedGraph(ctx, f.graphID)
-	require.NoError(t, err)
-	require.True(t, found)
-	graph.ActiveGenerationID = id
-	require.NoError(t, f.catalog.UpsertDedicatedGraph(ctx, graph))
-	return id
-}
-
 // TestARefViewOnAnUnpublishedFamilyAsksForTheCommittedBaseOnce is the demand
 // itself.
 //
