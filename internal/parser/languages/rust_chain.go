@@ -100,7 +100,6 @@ func rustScopedCallChain(node *sitter.Node, src []byte) string {
 				term := fn.Content(src) + "()"
 				if tryNext {
 					term += "?"
-					tryNext = false
 				}
 				hops = append(hops, term)
 			default:
