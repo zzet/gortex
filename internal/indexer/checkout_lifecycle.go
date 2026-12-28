@@ -1062,10 +1062,18 @@ func (l *CheckoutLifecycle) recordCheckout(
 	root = pathkey.CanonicalExistingRoot(root)
 	inv, err := gitstate.Inventory(ctx, root)
 	if err != nil {
-		// A directory git does not administer has no family to belong to.
-		// It is still indexed and served; it simply has no lifecycle
-		// identity, which is what the catalog says by holding no row.
-		return checkoutIdentity{}, nil
+		// A configured checkout can be offline at restart. Leave its
+		// existing identity for the lifecycle sweep to reconcile.
+		if seeding && ctx.Err() == nil {
+			if _, statErr := os.Stat(root); errors.Is(statErr, os.ErrNotExist) {
+				return checkoutIdentity{}, nil
+			}
+		}
+		// A plain directory has no checkout identity but is still indexed.
+		if gitcmd.RepositoryMissing(ctx, root, err) {
+			return checkoutIdentity{}, nil
+		}
+		return checkoutIdentity{}, err
 	}
 	record := recordForRoot(inv, root)
 	if record == nil || record.AdminName == "" {
