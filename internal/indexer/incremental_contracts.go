@@ -257,7 +257,7 @@ func (idx *Indexer) refreshIncrementalContractManifests(files []string) (Derived
 			}
 		}
 		switch rel := filepath.ToSlash(relPath); {
-		case path.Base(rel) == "go.mod":
+		case rel == "go.mod":
 			if idx.config.Coverage.IsEnabled("modules") {
 				dependencies := idx.storedGoModDependencies(graphPath)
 				coChange := idx.coChangeLinks(graphPath)
@@ -266,6 +266,12 @@ func (idx *Indexer) refreshIncrementalContractManifests(files []string) (Derived
 				idx.graph.AddBatch(nil, coChange)
 				plan.Files = append(plan.Files, idx.restoreGoModDependencies(graphPath, src, dependencies)...)
 			}
+		case path.Base(rel) == "go.mod":
+			// A fresh index only reads the root go.mod into module/contract nodes
+			// (rootManifests in indexer.go); nested go.mod files are resolved from
+			// disk via go_module_nested.go. Still record the receipt and invalidate
+			// imports/contracts so saving, deleting or restoring one relinks its
+			// importers (#3467) without inventing edges a fresh index omits.
 		case rel == "go.work":
 			// The Go semantic loader consumes go.work from disk when an affected
 			// source frontier runs; no synthetic module-contract rows are emitted.

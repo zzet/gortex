@@ -644,7 +644,11 @@ func TestWatcherGoModLinksMatchFreshIndex(t *testing.T) {
 			}
 			idx := fresh()
 			const dep = "module::go:example.org/lib@v1.0.0"
-			require.Len(t, idx.graph.GetInEdges(dep), 2, "both manifest and import depend on the module")
+			if tc.dir == "" {
+				require.Len(t, idx.graph.GetInEdges(dep), 2, "both manifest and import depend on the module")
+			} else {
+				require.Empty(t, idx.graph.GetInEdges(dep), "a fresh index only reads root go.mod into module nodes")
+			}
 			w, err := NewWatcher(idx, config.WatchConfig{DebounceMs: 1}, zap.NewNop())
 			require.NoError(t, err)
 			// Inject backend events directly so no second notification can hide a dropped save.
@@ -675,7 +679,11 @@ func TestWatcherGoModLinksMatchFreshIndex(t *testing.T) {
 				}, 3*time.Second, 5*time.Millisecond, "%s: waiting for go.mod relations", step.name)
 				require.Equal(t, goModLinks(fresh().graph), goModLinks(idx.graph), step.name)
 			}
-			require.Len(t, idx.graph.GetInEdges(dep), 1, "only the manifest still depends on the module")
+			if tc.dir == "" {
+				require.Len(t, idx.graph.GetInEdges(dep), 1, "only the manifest still depends on the module")
+			} else {
+				require.Empty(t, idx.graph.GetInEdges(dep), "saving a nested go.mod must not add module edges a fresh index omits")
+			}
 		})
 	}
 }
