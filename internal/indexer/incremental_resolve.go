@@ -212,12 +212,15 @@ func notePythonReexportWait(reuse map[reuseKey]*reuseVal, e *graph.Edge) {
 // placeholder of one that waited for a re-export that reference's stamps, so a
 // caller saved, or reparsed, while the re-export is missing still wakes when
 // it comes back.
-func carryPythonReexportWaits(edges []*graph.Edge, reuse map[reuseKey]*reuseVal) {
+func carryPythonReexportWaits(edges []*graph.Edge, waits map[reuseKey]*reuseVal) {
+	if len(waits) == 0 {
+		return
+	}
 	for _, e := range edges {
 		if e == nil || !graph.IsUnresolvedTarget(e.To) || e.Meta[graph.PyReexportViaMeta] != nil {
 			continue
 		}
-		v := reuse[pythonReexportWaitKey(e.From, e.Kind, e.To)]
+		v := waits[pythonReexportWaitKey(e.From, e.Kind, e.To)]
 		if v == nil {
 			continue
 		}
@@ -231,10 +234,13 @@ func carryPythonReexportWaits(edges []*graph.Edge, reuse map[reuseKey]*reuseVal)
 }
 
 // takePythonReexportWaits removes the re-export stamps notePythonReexportWait
-// recorded from reuse and returns them. A save that drops its earlier links
-// still owes a waiting reference its stamps, which record no binding, so it
-// takes them before and puts them back after (putPythonReexportWaits).
-func takePythonReexportWaits(reuse map[reuseKey]*reuseVal) map[reuseKey]*reuseVal {
+// recorded from reuse and returns them, right after capture: they record no
+// binding, so they stay out of the reuse a save may drop, and are handed to
+// carryPythonReexportWaits on their own. A file that isn't Python has none.
+func takePythonReexportWaits(graphPath string, reuse map[reuseKey]*reuseVal) map[reuseKey]*reuseVal {
+	if !strings.HasSuffix(graphPath, ".py") {
+		return nil
+	}
 	var waits map[reuseKey]*reuseVal
 	for key, val := range reuse {
 		if key.qualifier == pythonReexportWaitQualifier {
@@ -246,17 +252,6 @@ func takePythonReexportWaits(reuse map[reuseKey]*reuseVal) map[reuseKey]*reuseVa
 		}
 	}
 	return waits
-}
-
-func putPythonReexportWaits(reuse, waits map[reuseKey]*reuseVal) map[reuseKey]*reuseVal {
-	if len(waits) == 0 {
-		return reuse
-	}
-	if reuse == nil {
-		reuse = make(map[reuseKey]*reuseVal, len(waits))
-	}
-	maps.Copy(reuse, waits)
-	return reuse
 }
 
 // hasReuseCarriedMeta reports whether e carries one of the markers in
@@ -704,7 +699,6 @@ func applyResolvedOutEdges(g graph.Store, edges []*graph.Edge, idx map[reuseKey]
 		applyReuseVal(m.edge, m.val)
 		retargeted = append(retargeted, graph.EdgeReindex{Edge: m.edge, OldTo: oldTo})
 	}
-	carryPythonReexportWaits(edges, idx)
 	// As in applyResolvedOutEdgesFromView.
 	resolver.RepointPlaceholderSourcesInBatch(edges, retargeted)
 	return len(retargeted)

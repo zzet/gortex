@@ -57,6 +57,7 @@ type incrementalBatchStage struct {
 	edgeRefreshes          []graph.EdgeReindex
 	abSnap                 *affectedBySnapshot
 	reuse                  map[reuseKey]*reuseVal
+	reexportWaits          map[reuseKey]*reuseVal // takePythonReexportWaits: kept apart from reuse
 	priorPending           []*graph.Edge
 	bytes                  int64
 	// jsExportDelta caches jsModuleExportDelta for the stage, computed once
@@ -1038,7 +1039,7 @@ func (idx *Indexer) commitIncrementalStages(
 		stage.reuse, stage.priorPending = captureIncrementalStateFromView(
 			stage.priorNodes, view.outByNode, view.nodesByID,
 		)
-		waits := takePythonReexportWaits(stage.reuse)
+		stage.reexportWaits = takePythonReexportWaits(stage.graphPath, stage.reuse)
 		if stage.resolutionStale {
 			stage.reuse, stage.priorPending = nil, nil
 			stage.metadataOnly = false
@@ -1076,7 +1077,6 @@ func (idx *Indexer) commitIncrementalStages(
 		if stage.reuse == nil || idx.forceReparseDropsResolutions(stage.absPath) {
 			reopened = append(reopened, stage.graphPath)
 		}
-		stage.reuse = putPythonReexportWaits(stage.reuse, waits)
 		pruneJSReuseForStage(stage.graphPath, stage.reuse, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result), nuxtCheck)
 		dropReuseOfAddedNames(stage.reuse, addedNames)
 		stage.priorPending = pendingWithoutAddedNames(stage.priorPending, addedNames)
@@ -1173,6 +1173,7 @@ func (idx *Indexer) commitIncrementalStages(
 	}
 	for _, stage := range structural {
 		applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing)
+		carryPythonReexportWaits(stage.result.Edges, stage.reexportWaits)
 		keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 		if !idx.deferGlobalPasses.Load() {
 			stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
@@ -1186,6 +1187,7 @@ func (idx *Indexer) commitIncrementalStages(
 			stage.metadataOnly = false
 			structural = append(structural, stage)
 			applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing)
+			carryPythonReexportWaits(stage.result.Edges, stage.reexportWaits)
 			keepMethodOwners(stage.result.Edges, stage.reuse, func([]string) map[string]struct{} { return existing })
 			if !idx.deferGlobalPasses.Load() {
 				stage.abSnap = snapshotAffectedByFromView(stage.priorNodes, view)
@@ -1491,7 +1493,6 @@ func applyResolvedOutEdgesFromView(
 	// from-side placeholder move a batch triggers has to happen here too: the
 	// dataflow edges the extractor keyed from its placeholder at the same site
 	// take the bound source, as in a whole index.
-	carryPythonReexportWaits(edges, reuse)
 	resolver.RepointPlaceholderSourcesInBatch(edges, retargeted)
 	return reused
 }
@@ -1538,6 +1539,7 @@ func prepareMetadataRefreshFromView(
 		return true
 	}
 	applyResolvedOutEdgesFromView(stage.result.Edges, stage.reuse, existing)
+	carryPythonReexportWaits(stage.result.Edges, stage.reexportWaits)
 	for _, edge := range stage.result.Edges {
 		if edge != nil && priorByID[edge.From] == nil {
 			return false

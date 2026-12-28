@@ -723,3 +723,105 @@ func TestPythonReexportWayBackSurvivesACarriedCatchup(t *testing.T) {
 		})
 	}
 }
+
+// The stamps of a waiting reference leave the reuse right after capture, so
+// a save that drops its reuse leaves it nil, and only Python files have any.
+func TestPythonReexportWaitsStayApartFromReuse(t *testing.T) {
+	waiting := &graph.Edge{From: "repo/t.py::use", To: "external-call::dep::pkg", Kind: graph.EdgeCalls,
+		Meta: map[string]any{graph.PyReexportViaMeta: "repo/pkg/__init__.py", graph.PyReexportStubMeta: "unresolved::extern::pkg::fetch"}}
+	reuse := map[reuseKey]*reuseVal{}
+	notePythonReexportWait(reuse, waiting)
+	require.Len(t, reuse, 1)
+
+	assert.Nil(t, takePythonReexportWaits("repo/t.go", maps.Clone(reuse)), "not a Python file")
+	waits := takePythonReexportWaits("repo/t.py", reuse)
+	assert.Len(t, waits, 1)
+	assert.Empty(t, reuse, "the reuse keeps no wait")
+
+	fresh := &graph.Edge{From: "repo/t.py::use", To: "unresolved::extern::pkg::fetch", Kind: graph.EdgeCalls}
+	carryPythonReexportWaits([]*graph.Edge{fresh}, waits)
+	assert.Equal(t, "repo/pkg/__init__.py", fresh.Meta[graph.PyReexportViaMeta])
+	carryPythonReexportWaits([]*graph.Edge{fresh}, nil) // no waits: nothing to read
+}
+
+// Every step of these equals a fresh index of the same tree (#3460 and the
+// review of #3418): a re-export through a package that isn't above the saved
+// one, removed and put back; and a file with a waiting reference whose other
+// import is deleted, so its links are decided anew.
+func TestPythonReexportEachSaveMatchesFreshIndex(t *testing.T) {
+	const gone = ""
+	const sub = "from .impl import load as fetch\n"
+	base := map[string]string{
+		"pkg/__init__.py":     "",
+		"pkg/sub/__init__.py": sub,
+		"pkg/sub/impl.py":     "def load(url):\n    return url\n",
+	}
+	cases := []struct {
+		name  string
+		files map[string]string
+		steps []map[string]string
+	}{
+		{name: "re-exported by a package not above",
+			files: map[string]string{
+				"other/__init__.py": "from pkg.sub import fetch\n",
+				"app/use.py":        "from other import fetch\n\n\ndef use():\n    return fetch(\"u\")\n",
+			},
+			steps: []map[string]string{{"pkg/sub/__init__.py": "# fetch is gone\n"}, {"pkg/sub/__init__.py": sub}}},
+		{name: "re-exported by a package not above, aliased, then from it again",
+			files: map[string]string{
+				"other/__init__.py": "from pkg.sub import fetch as get\n",
+				"more/__init__.py":  "from other import get\n",
+				"app/use.py":        "from more import get\n\n\ndef use():\n    return get(\"u\")\n",
+			},
+			steps: []map[string]string{{"pkg/sub/__init__.py": "# fetch is gone\n"}, {"pkg/sub/__init__.py": sub}}},
+		// The importer of a deleted module is re-derived: its links are
+		// decided anew, as in a fresh index, while its waiting reference
+		// keeps its stamps for the put-back.
+		{name: "a waiting file's other import deleted",
+			files: map[string]string{
+				"pkg/extra.py": "def more():\n    return 1\n",
+				"app/use.py":   "from pkg.extra import more\nfrom pkg.sub import fetch\n\n\ndef use():\n    return fetch(\"u\") + more()\n",
+			},
+			steps: []map[string]string{
+				{"pkg/sub/__init__.py": "# fetch is gone\n"},
+				{"pkg/extra.py": gone},
+				{"pkg/extra.py": "def more():\n    return 1\n"},
+				{"pkg/sub/__init__.py": sub},
+			}},
+	}
+	for _, tc := range cases {
+		for _, storeKind := range []string{"memory", "sqlite"} {
+			for _, batch := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/batch=%v", tc.name, storeKind, batch), func(t *testing.T) {
+					dir := t.TempDir()
+					files := maps.Clone(base)
+					maps.Copy(files, tc.files)
+					for rel, body := range files {
+						writeFileMk(t, filepath.Join(dir, rel), body)
+					}
+					store, idx := indexPythonRepo(t, storeKind, dir)
+					for i, st := range tc.steps {
+						rels := slices.Sorted(maps.Keys(st))
+						for _, rel := range rels {
+							if st[rel] == gone {
+								require.NoError(t, os.Remove(filepath.Join(dir, rel)))
+							} else {
+								writeFileMk(t, filepath.Join(dir, rel), st[rel])
+							}
+						}
+						if batch || slices.Contains(slices.Collect(maps.Values(st)), gone) {
+							_, err := idx.IncrementalReindexPaths(dir, rels)
+							require.NoError(t, err)
+						} else {
+							for _, rel := range rels {
+								require.NoError(t, idx.IndexFile(filepath.Join(dir, rel)))
+							}
+						}
+						fresh, _ := indexPythonRepo(t, storeKind, dir)
+						assert.Equal(t, pythonReferenceState(fresh), pythonReferenceState(store), "after step %d", i+1)
+					}
+				})
+			}
+		}
+	}
+}

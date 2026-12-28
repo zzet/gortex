@@ -6221,7 +6221,7 @@ func (idx *Indexer) indexFile(
 		// (priorUnresolved). Together this makes a save re-resolve only the
 		// references it actually changed instead of the whole file.
 		reuseIdx, priorUnresolved, priorVis = captureIncrementalState(idx.graph, graphPath)
-		reexportWaits = takePythonReexportWaits(reuseIdx)
+		reexportWaits = takePythonReexportWaits(graphPath, reuseIdx)
 		// The declaration surface the incoming leg compares against: which
 		// stub keys this save leaves with identical declarations.
 		priorDeclarations = resolver.DeclarationSurfaceOf(idx.graph.GetFileNodes(graphPath))
@@ -6335,7 +6335,6 @@ func (idx *Indexer) indexFile(
 	if reuseIdx == nil {
 		markerBatch.reopenFiles([]string{graphPath})
 	}
-	reuseIdx = putPythonReexportWaits(reuseIdx, reexportWaits)
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
 	addedNames := make(map[string]struct{})
 	collectAddedNames(addedNames, priorNodes, result.Nodes)
@@ -6346,6 +6345,7 @@ func (idx *Indexer) indexFile(
 		idx.logger.Debug("indexer: reused prior resolutions",
 			zap.Int("edges", reused), zap.String("file", graphPath))
 	}
+	carryPythonReexportWaits(result.Edges, reexportWaits)
 	keepMethodOwners(result.Edges, reuseIdx, func(ids []string) map[string]struct{} {
 		existing := graph.LookupExistingNodeIDs(idx.graph, ids)
 		for _, id := range ids {

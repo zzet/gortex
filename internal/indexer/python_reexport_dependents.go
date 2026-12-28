@@ -225,11 +225,15 @@ func (idx *Indexer) wakePythonReexportDependents(changes []resolver.PythonReexpo
 	var moves []graph.EdgeReindex
 	var callers []string
 	var names map[string]struct{}
+	var reexporters map[string][]pythonReexporter
 	for _, ch := range changes {
 		if ch.Init == nil || len(ch.Added) == 0 {
 			continue
 		}
-		ids, spelled := idx.pythonReexportPlaceholders(ch.Init, ch.Added)
+		if reexporters == nil {
+			reexporters = idx.pythonReexportersByName() // one read for every change
+		}
+		ids, spelled := idx.pythonReexportPlaceholders(ch.Init, ch.Added, reexporters)
 		if names == nil {
 			names = make(map[string]struct{}, len(spelled))
 		}
@@ -276,15 +280,13 @@ func (b *reparsePendingEnrichmentBatch) recordPythonReexportNames(names map[stri
 // one of names in init's package can sit on. A caller spells it after the
 // package it imports from (graph extern placeholders: `pkg.sub`, `pkg.sub.name`
 // for `from pkg.sub import name`, or `./pkg/sub` for a relative import), and
-// that package can be one above re-exporting the name from init's, so the
-// packages that do are followed up, as far as the resolver follows
-// re-exports. spelled lists the names found on the way.
-func (idx *Indexer) pythonReexportPlaceholders(init *graph.Node, names []string) (ids, spelled []string) {
+// that package can be another one re-exporting the name from init's, above it
+// or not (`from pkg.sub import fetch` in other/__init__.py), so the packages
+// that do are followed, as far as the resolver follows re-exports. spelled
+// lists the names found on the way.
+func (idx *Indexer) pythonReexportPlaceholders(init *graph.Node, names []string, reexporters map[string][]pythonReexporter) (ids, spelled []string) {
 	type exported struct{ dir, name string }
-	dir := path.Dir(init.FilePath)
-	if idx.repoPrefix != "" {
-		dir = strings.TrimPrefix(dir, idx.repoPrefix+"/")
-	}
+	dir := idx.repoRelativeDir(init.FilePath)
 	work := make([]exported, 0, len(names))
 	for _, name := range names {
 		work = append(work, exported{dir, name})
@@ -299,20 +301,47 @@ func (idx *Indexer) pythonReexportPlaceholders(init *graph.Node, names []string)
 			seen[w] = true
 			spelled = append(spelled, w.name)
 			ids = append(ids, idx.pythonPackagePlaceholders(w.dir, w.name)...)
-			// Any package above can re-export it, not only the parent
-			// (`from .sub.inner import fetch` in pkg/__init__.py).
-			for above := path.Dir(w.dir); above != "." && above != "/"; above = path.Dir(above) {
-				for name, v := range pythonReexportsOf(idx.graph.GetNode(idx.prefixPath(above + "/__init__.py"))) {
-					src, orig, _ := strings.Cut(stringValue(v), "#")
-					if orig == w.name && pythonReexportSourceIs(src, w.dir) {
-						next = append(next, exported{above, name})
-					}
+			for _, r := range reexporters[w.name] {
+				if r.dir != w.dir && pythonReexportSourceIs(r.source, w.dir) {
+					next = append(next, exported{r.dir, r.as})
 				}
 			}
 		}
 		work = next
 	}
 	return appendUniqueSorted(nil, ids...), appendUniqueSorted(nil, spelled...)
+}
+
+// pythonReexporter is one re-export of an __init__.py: the package dir that
+// re-exports, the name it re-exports as, and the source it re-exports from.
+type pythonReexporter struct{ dir, as, source string }
+
+// pythonReexportersByName indexes the re-exports of the repository's
+// __init__.py files by the name they re-export from their source, in one
+// read of the file nodes that carry graph.PyReexportsMeta.
+func (idx *Indexer) pythonReexportersByName() map[string][]pythonReexporter {
+	out := make(map[string][]pythonReexporter)
+	for _, n := range graph.ReadRepoNodesByKindsWithMetaKey(idx.graph, idx.repoPrefix, "", []graph.NodeKind{graph.KindFile}, graph.PyReexportsMeta) {
+		if path.Base(n.FilePath) != "__init__.py" {
+			continue
+		}
+		dir := idx.repoRelativeDir(n.FilePath)
+		for as, v := range pythonReexportsOf(n) {
+			source, orig, _ := strings.Cut(stringValue(v), "#")
+			if as != graph.PyReexportStar && orig != "" {
+				out[orig] = append(out[orig], pythonReexporter{dir: dir, as: as, source: source})
+			}
+		}
+	}
+	return out
+}
+
+func (idx *Indexer) repoRelativeDir(file string) string {
+	dir := path.Dir(file)
+	if idx.repoPrefix != "" {
+		dir = strings.TrimPrefix(dir, idx.repoPrefix+"/")
+	}
+	return dir
 }
 
 // pythonReexportMaxDepth is how many packages up the placeholders are

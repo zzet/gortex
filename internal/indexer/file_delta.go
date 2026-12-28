@@ -1020,6 +1020,7 @@ func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, 
 	}
 
 	reuse, _, priorVis := captureIncrementalState(g, graphPath)
+	waits := takePythonReexportWaits(graphPath, reuse)
 	if priorVis != csharpVisibilityStampForNodes(freshNodes) {
 		// A using-stamp change re-prices visibility-narrowed resolutions —
 		// a metadata-only refresh could keep verdicts the new usings
@@ -1028,6 +1029,7 @@ func metadataEdgeRefreshesWithNuxt(g graph.Store, graphPath string, priorNodes, 
 	}
 	pruneJSReuseForStage(graphPath, reuse, priorNodes, freshNodes, freshEdges, hasNuxtBinding)
 	applyResolvedOutEdges(g, freshEdges, reuse, newIDs)
+	carryPythonReexportWaits(freshEdges, waits)
 
 	for _, edge := range freshEdges {
 		if edge != nil && priorByID[edge.From] == nil {
