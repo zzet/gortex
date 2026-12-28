@@ -75,6 +75,7 @@ var extractorVersions = map[string]int{
 	"makefile":   2,  // the same recipe call eight lines apart keeps both call edges
 	"batch":      2,  // a jump behind `if`, `else`, `do`, `&` or `|` is linked, and labels match without regard to case (was: unversioned, the implicit baseline 1)
 	"protobuf":   2,  // messages and enums declared inside a message are indexed, under the name of the message around them
+	"cmake":      2,  // calls of functions and macros are recorded, and text in strings and bracket comments is no code (was: unversioned, the implicit baseline 1)
 	"sql":        4,  // retain schema-qualified routine identity and overloads for SQL call sites (was: split qualified quoted table names)
 	"nelua":      1,  // initial Tree-sitter extractor
 	"julia":      3,  // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
@@ -208,6 +209,7 @@ var extractorSaltExtLang = map[string]string{
 	".cshtml": "csharp",
 	".css":    "css",
 	".php":    "php",
+	".cmake":  "cmake",
 	".vb":     "vbnet",
 	".vim":    "vim",
 	".vimrc":  "vim",
@@ -317,6 +319,8 @@ func extractorVersionExtension(rel string) string {
 	switch base {
 	case "Makefile", "GNUmakefile", "makefile":
 		return ".mk"
+	case "CMakeLists.txt":
+		return ".cmake"
 	}
 	ext := filepath.Ext(rel)
 	switch ext {
