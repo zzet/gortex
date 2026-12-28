@@ -112,6 +112,9 @@ func TestMakefileExtractor_MakeCallWithOptions(t *testing.T) {
 		"make --file other.mk build":             false,
 		"$(MAKE) FLAGS=\"-O2 build\" clean":      false,
 		"$(MAKE) DEPS=$(filter-out build x) all": false,
+		"$(MAKE) -s; build -f out":               false,
+		"$(MAKE) -s| build":                      false,
+		"$(MAKE) V=1&& build":                    false,
 		"make-docs --fast build":                 false,
 	} {
 		src := "all:\n\t" + cmd + "\n\nbuild:\n\tgo build ./...\n"
