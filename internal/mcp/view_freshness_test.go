@@ -5,6 +5,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -1142,6 +1143,49 @@ func TestDedicatedCWDExactnessOnlyRequiresFreshnessWhenRequested(t *testing.T) {
 		}
 		require.Empty(t, waiter.observed(), "a dedicated base cannot admit a working-copy refresh")
 	}
+}
+
+// The refusal of require_exact with require_fresh must send the caller to the
+// combination that waits for its edits. Dropping require_fresh instead answers
+// at once from a graph that may not hold them yet.
+func TestExactFreshRefusalNamesTheControlThatKeepsTheWait(t *testing.T) {
+	stack := newViewStack(t)
+	stack.srv.multiIndexer.CompleteStartupRelations() // the fixture ends its batch as an unfinished startup
+	edited := filepath.Join(stack.repoRoot, "edit.go")
+	pending := indexer.MutationTierState{Generation: 1, AckAt: time.Now(), FileGraphAt: time.Now()}
+	watcher := &watchedTierFixture{paths: map[string]indexer.MutationTierState{edited: pending}}
+	stack.srv.SetWatcher(watcher)
+	call := func(args map[string]any) (*mcplib.CallToolResult, graph.Reader) {
+		t.Helper()
+		args["id"] = "repo/edit.go::Old"
+		var served graph.Reader
+		res, err := stack.callWithView(t, stack.repoRoot, "get_callers", args, captureReader(stack.srv, &served))
+		require.NoError(t, err)
+		return res, served
+	}
+
+	res, served := call(freshArgs(map[string]any{requireExactArgName: true}, time.Minute))
+	assertToolError(t, res, graphview.CodeCapabilityUnavailable)
+	require.Nil(t, served)
+	text := viewResultText(t, res)
+	require.Contains(t, text, "remove require_exact and keep require_fresh and wait_deadline")
+	require.Contains(t, text, "For a ref or commit view, or to read the indexed graph as it is, remove require_fresh")
+
+	// Following the first advice waits for the edit...
+	res, served = call(freshArgs(nil, 60*time.Millisecond))
+	require.True(t, res.IsError, "the pending edit was not waited for: %s", viewResultText(t, res))
+	require.Contains(t, viewResultText(t, res), "edit.go")
+	require.Nil(t, served)
+
+	// ...and answers once its relations are published.
+	pending.RelationsAt = time.Now()
+	watcher.mu.Lock()
+	watcher.paths[edited] = pending
+	watcher.mu.Unlock()
+	res, served = call(freshArgs(nil, 10*time.Second))
+	require.False(t, res.IsError, viewResultText(t, res))
+	require.NotNil(t, served)
+	require.NotEqual(t, freshReasonCommittedBaseAdvance, resultFreshness(t, res)["fresh_reason"], viewResultText(t, res))
 }
 
 func TestDedicatedReadFacadeSeparatesSourceAndGraphFreshness(t *testing.T) {

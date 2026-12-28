@@ -425,7 +425,9 @@ commit has a different `go.mod`, `go.sum` or `go.work` than the new commit, in
 any folder. When that rules out a layer that was close enough, the daemon log
 and `recent_attempts` in the JSON status say so, except for another checkout's
 layer from a different configuration, which is passed over without a record.
-Every route flip is a
+A checkout stays on the base its layer was built over when the primary moves on;
+its next commit after merging the new main is built over the new base, once that
+is at least as close and as complete as the old one. Every route flip is a
 compare-and-set on the route's epoch, so a coordinator that loses the race
 supersedes what it built and reschedules.
 `gortex repos set-primary` moves the primary; every automatic

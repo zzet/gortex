@@ -828,15 +828,23 @@ func (v *OverlaidView) GetFileNodes(filePath string) []*Node {
 // and the optional detached identity rows in this repository. File and
 // node-identity ownership remain independent.
 func (v *OverlaidView) GetRepoNodes(repoPrefix string) []*Node {
+	return v.GetRepoNodesContext(context.Background(), repoPrefix)
+}
+
+// GetRepoNodesContext is GetRepoNodes for RepoNodesContext.
+func (v *OverlaidView) GetRepoNodesContext(ctx context.Context, repoPrefix string) []*Node {
 	if v.base == nil {
 		return nil
 	}
-	baseNodes := v.base.GetRepoNodes(repoPrefix)
+	baseNodes := RepoNodesContext(ctx, v.base, repoPrefix)
 	if v.layer == nil {
 		return baseNodes
 	}
 	out := make([]*Node, 0, len(baseNodes))
-	for _, n := range baseNodes {
+	for i, n := range baseNodes {
+		if i%4096 == 0 && ctx.Err() != nil {
+			return out
+		}
 		if !v.baseNodeVisible(n) {
 			// The layer speaks for this identity. Re-emitted IDs come
 			// back below from the layer's own per-file list (with the
