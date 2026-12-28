@@ -273,6 +273,7 @@ For an automated license-aware report, run a tool such as
 - `github.com/dustin/go-humanize` @ v1.0.1
 - `github.com/edsrzf/mmap-go` @ v1.2.0
 - `github.com/eliben/go-sentencepiece` @ v0.7.0
+- `github.com/elixir-lang/tree-sitter-elixir` @ v0.3.6-0.20260702090814-c4f9f5a15dda (the upstream commit after v0.3.5 that gives the module its own path; same generated parser)
 - `github.com/erikgeiser/coninput` @ v0.0.0-20211004153227-1c3628e74d0f
 - `github.com/erkkah/margaid` @ v0.3.0
 - `github.com/felixge/fgprof` @ v0.9.5
@@ -302,6 +303,7 @@ For an automated license-aware report, run a tool such as
 - `github.com/google/renameio` @ v1.0.1
 - `github.com/google/uuid` @ v1.6.0
 - `github.com/gortexhq/gcx-go` @ v0.1.0
+- `github.com/gortexhq/go-tree-sitter` @ v0.25.1 (fork of `github.com/tree-sitter/go-tree-sitter` v0.25.0)
 - `github.com/gortexhq/tree-sitter-dart` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-dockerfile` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-markdown` @ v0.1.0
@@ -382,7 +384,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/tree-sitter/tree-sitter-c-sharp` @ v0.23.5
 - `github.com/tree-sitter/tree-sitter-cpp` @ v0.23.4
 - `github.com/tree-sitter/tree-sitter-css` @ v0.25.0
-- `github.com/tree-sitter/tree-sitter-elixir` @ v0.3.5
 - `github.com/tree-sitter/tree-sitter-embedded-template` @ v0.25.0
 - `github.com/tree-sitter/tree-sitter-go` @ v0.25.0
 - `github.com/tree-sitter/tree-sitter-html` @ v0.23.2
