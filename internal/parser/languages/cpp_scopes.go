@@ -1,8 +1,10 @@
 package languages
 
 import (
+	"bytes"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
@@ -27,14 +29,29 @@ type cppScope struct {
 // maxCppNesting bounds the copies of the open scopes that every #if keeps.
 const maxCppNesting = 1000
 
+// cppNamespace is the namespace that a scope opens: a::b, or "" for an anonymous
+// one and a scope of another kind.
+type cppNamespace struct {
+	name   string
+	inline bool
+}
+
 // cppScopes holds the scopes of one file in the order in which they open. They
-// are read only when the tree has an error in a type.
+// are read only when the tree has an error.
 type cppScopes struct {
-	src    []byte
-	read   bool
-	scopes []cppScope
+	src        []byte
+	read       bool
+	scopes     []cppScope
+	namespaces map[int]cppNamespace // what is known of the scopes, by index
 	// loose are the functions emitAfterBody found that aren't linked to a type.
 	loose []*graph.Node
+}
+
+func (s *cppScopes) load() {
+	if !s.read {
+		s.read = true
+		s.scopes = readCppScopes(s.src)
+	}
 }
 
 // bodyEnd returns the offset of the brace that closes the body of a type, or 0
@@ -43,10 +60,7 @@ func (s *cppScopes) bodyEnd(typeNode, body *sitter.Node) int {
 	if !typeNode.HasError() {
 		return 0
 	}
-	if !s.read {
-		s.read = true
-		s.scopes = readCppScopes(s.src)
-	}
+	s.load()
 	open := int(body.StartByte())
 	i := sort.Search(len(s.scopes), func(i int) bool { return s.scopes[i].open >= open })
 	if i == len(s.scopes) || s.scopes[i].open != open {
@@ -79,6 +93,48 @@ func (s *cppScopes) typeAround(at int) string {
 		i = scope.parent
 	}
 	return ""
+}
+
+// namespaceAt returns the namespace around offset at, and the same without the
+// inline ones, like enclosingCppNamespace. Both are "" if a brace is missing or
+// an #if leaves the end of a namespace unclear, and if s is nil because the tree
+// has no error.
+func (s *cppScopes) namespaceAt(at int) (full, visible string) {
+	if s == nil {
+		return "", ""
+	}
+	s.load()
+	var parts, visibleParts []string
+	i := sort.Search(len(s.scopes), func(i int) bool { return s.scopes[i].open >= at }) - 1
+	for i >= 0 {
+		scope, ns := s.scope(i), s.namespace(i)
+		if scope.end == 0 || scope.unclear && ns.name != "" {
+			return "", ""
+		}
+		if scope.end > at && ns.name != "" {
+			parts = append(parts, ns.name)
+			if !ns.inline {
+				visibleParts = append(visibleParts, ns.name)
+			}
+		}
+		i = scope.parent
+	}
+	slices.Reverse(parts)
+	slices.Reverse(visibleParts)
+	return strings.Join(parts, "::"), strings.Join(visibleParts, "::")
+}
+
+// namespace returns the namespace that the scope with index i opens.
+func (s *cppScopes) namespace(i int) cppNamespace {
+	ns, ok := s.namespaces[i]
+	if !ok {
+		ns = cppNamespaceOfHead(s.src[s.scopes[i].head:s.scopes[i].open])
+		if s.namespaces == nil {
+			s.namespaces = make(map[int]cppNamespace)
+		}
+		s.namespaces[i] = ns
+	}
+	return ns
 }
 
 // readCppScopes pairs the braces outside comments, literals and preprocessor
@@ -265,6 +321,58 @@ func cppTypeOfHead(head []byte) string {
 		}
 	}
 	return name
+}
+
+// cppNamespaceOfHead reads the namespace that the text before an opening brace
+// declares.
+func cppNamespaceOfHead(head []byte) cppNamespace {
+	inline := false
+	for i := skipCppSpaceComments(head, 0); i < len(head); i = skipCppSpaceComments(head, i) {
+		c := head[i]
+		switch {
+		case isCppIdentStart(c):
+			j := i + 1
+			for j < len(head) && isCppIdentByte(head[j]) {
+				j++
+			}
+			word := string(head[i:j])
+			if word == "namespace" {
+				return cppNamespace{name: cppNamespaceName(head[j:]), inline: inline}
+			}
+			i, inline = j, word == "inline"
+		case c == '#':
+			i = skipCppDirective(head, i)
+		case c == '"' || c == '\'':
+			i = skipCppQuoted(head, i, c)
+		default:
+			i++
+		}
+	}
+	return cppNamespace{}
+}
+
+// cppNamespaceName returns the name in the text between `namespace` and its {,
+// which may also have comments, attributes and macros.
+func cppNamespaceName(text []byte) string {
+	for i := skipCppSpaceComments(text, 0); i < len(text); i = skipCppSpaceComments(text, i) {
+		if !isCppIdentStart(text[i]) {
+			end := bytes.Index(text[i:], []byte("]]"))
+			if end < 0 {
+				return ""
+			}
+			i += end + 2
+			continue
+		}
+		end := i
+		for end < len(text) && (isCppIdentByte(text[end]) || text[end] == ':') {
+			end++
+		}
+		if name := string(text[i:end]); !strings.HasSuffix(name, "inline") { // a::inline b
+			return name
+		}
+		return ""
+	}
+	return ""
 }
 
 // skipCppAngles skips the template parameters or arguments whose < is at i.
