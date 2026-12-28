@@ -502,6 +502,15 @@ func (idx *Indexer) pythonReexportRereadNamesFor(absPath string) map[string]stru
 	return idx.pythonReexportRereadNames
 }
 
+// dropReuseOfNames drops the earlier links of these names from reuse.
+func dropReuseOfNames(reuse map[reuseKey]*reuseVal, names map[string]struct{}) {
+	for key := range reuse {
+		if _, ok := names[key.name]; ok {
+			poisonReuse(reuse, key)
+		}
+	}
+}
+
 // endPythonReexportRereads forgets the pass's readers and names.
 func (idx *Indexer) endPythonReexportRereads() {
 	idx.pythonReexportReaders, idx.pythonReexportRereads, idx.pythonReexportRereadNames = nil, nil, nil

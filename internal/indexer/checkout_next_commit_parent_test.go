@@ -25,6 +25,7 @@ type nextCommitCheckout struct {
 	f    *committedBaseFixture
 	c    *CheckoutCoordinator
 	root string
+	gate *ViewBuildGate // of the coordinator reopen makes
 }
 
 func newNextCommitCheckout(t *testing.T, f *committedBaseFixture, name string) *nextCommitCheckout {
@@ -90,7 +91,7 @@ func (b *nextCommitCheckout) reopen(t *testing.T) {
 		RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
 		Store: b.f.store, Builder: b.f.generationBuilder(), Leases: b.f.leases,
 		Config: config.Default().Index, ConfigSections: dedicatedBaseConfigSections(config.Default()),
-		Logger: zap.NewNop(), Debounce: time.Hour, PollInterval: -1,
+		Logger: zap.NewNop(), Debounce: time.Hour, debounceDemand: true, PollInterval: -1, Gate: b.gate,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -298,6 +299,62 @@ func TestNextCommitUnderAPinKeepsTheReplacedBase(t *testing.T) {
 	out, row := b.settle(t)
 	if !out.Recomposed || row.BaseGenerationID != advanced || b.c.PinnedBaseGeneration() != 0 {
 		t.Fatalf("the release did not move the checkout to %d: %+v over %d", advanced, out, row.BaseGenerationID)
+	}
+	assertViewIsItsOwnTree(t, f, b.c.checkoutID, b.root)
+}
+
+// A branch that merges the new main is close to the new base and far from the
+// old one. Its next layer moves over with it, and the checkout releases its pin
+// on the old base. That base can still be needed: the new one is often a delta
+// over it.
+func TestABranchThatMergedMainLeavesTheReplacedBase(t *testing.T) {
+	f := newCommittedBaseFixture(t)
+	b := newNextCommitCheckout(t, f, "alpha")
+	b.write(t, "Branch", 0, 3, "Helper()")
+	b.commit(t, "a branch")
+	first := b.build(t)
+	replaced := first.BaseGenerationID
+
+	for i := range 40 {
+		builderWriteFile(t, f.primary, fmt.Sprintf("Main%03d.go", i),
+			fmt.Sprintf("package fixture\n\nfunc Main%03d() { Helper() }\n", i))
+	}
+	advanced, _ := f.advanceCommittedBase(t, "advanced.go", "Advanced")
+	if out, _ := b.settle(t); out.CommitBuilt || b.c.PinnedBaseGeneration() != replaced {
+		t.Fatalf("the advance alone moved the checkout: %+v", out)
+	}
+
+	builderGit(t, b.root, "merge", "-q", "--no-edit", builderGit(t, f.primary, "rev-parse", "HEAD"))
+	row := b.build(t)
+	if row.BaseGenerationID != advanced || b.c.PinnedBaseGeneration() != 0 {
+		t.Fatalf("built over %d with pin %d, want the current base %d", row.BaseGenerationID, b.c.PinnedBaseGeneration(), advanced)
+	}
+	if row.CoveredFiles >= 20 {
+		t.Fatalf("the layer covers %d files, want the branch's own", row.CoveredFiles)
+	}
+	assertViewIsItsOwnTree(t, f, b.c.checkoutID, b.root)
+}
+
+// Being near the new main is no reason to give up a parent that is much nearer.
+func TestACloseOwnLayerBeatsTheCurrentBase(t *testing.T) {
+	f := newCommittedBaseFixture(t)
+	b := newNextCommitCheckout(t, f, "alpha")
+	for i := range 40 {
+		builderWriteFile(t, f.primary, fmt.Sprintf("Main%03d.go", i),
+			fmt.Sprintf("package fixture\n\nfunc Main%03d() { Helper() }\n", i))
+	}
+	builderGit(t, f.primary, "add", "-A")
+	builderGit(t, f.primary, "commit", "-m", "main moves, its base is not published yet")
+	builderGit(t, b.root, "merge", "-q", "--no-edit", builderGit(t, f.primary, "rev-parse", "HEAD"))
+	b.write(t, "Branch", 0, 20, "Helper()")
+	b.commit(t, "a branch over the new main")
+	first := b.build(t)
+	f.advanceCommittedBase(t, "advanced.go", "Advanced")
+
+	b.write(t, "Next", 0, 1, "Branch000()")
+	b.commit(t, "the next commit")
+	if row := b.build(t); row.BaseGenerationID != first.GenerationID {
+		t.Fatalf("built over %d, want the checkout's own layer %d", row.BaseGenerationID, first.GenerationID)
 	}
 	assertViewIsItsOwnTree(t, f, b.c.checkoutID, b.root)
 }

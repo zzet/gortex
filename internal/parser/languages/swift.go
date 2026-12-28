@@ -60,6 +60,14 @@ const qSwiftAll = `
     (navigation_expression
       (navigation_suffix (simple_identifier) @callm.name)) @callm.nav) @callm.expr
 
+  ; The grammar can bind a call's arguments to an operator expression that
+  ; ends in the callee: x + y.map { }, !a.contains { }, .b.c(), copy.append(x).
+  (call_expression
+    . [(prefix_expression) (additive_expression) (multiplicative_expression)
+       (comparison_expression) (equality_expression) (conjunction_expression)
+       (disjunction_expression) (nil_coalescing_expression) (range_expression)
+       (infix_expression) (bitwise_operation)] @callx.head) @callx.expr
+
   ; A dotted generic call with value arguments, e.g. obj.f<T>(x: 1),
   ; can parse as two comparisons. Reuse the member call's captures.
   (comparison_expression
@@ -198,6 +206,9 @@ func (e *SwiftExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 
 		case m.Captures["call.expr"] != nil:
 			expr := m.Captures["call.expr"]
+			if swiftArgsOnNextLine(expr.Node) {
+				break
+			}
 			calls = append(calls, swiftDeferredCall{
 				name: m.Captures["call.name"].Text,
 				line: expr.StartLine + 1,
@@ -209,6 +220,9 @@ func (e *SwiftExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 				break
 			}
 			expr := m.Captures["callm.expr"]
+			if swiftArgsOnNextLine(expr.Node) {
+				break
+			}
 			recv := ""
 			if nav := m.Captures["callm.nav"]; nav != nil && nav.Node != nil && nav.Node.NamedChildCount() > 0 {
 				recv = strings.TrimSpace(nav.Node.NamedChild(0).Content(src))
@@ -219,6 +233,17 @@ func (e *SwiftExtractor) Extract(filePath string, src []byte) (*parser.Extractio
 				isMember: true,
 				receiver: recv,
 			})
+
+		case m.Captures["callx.expr"] != nil:
+			expr := m.Captures["callx.expr"]
+			if name, recv, isMember, ok := swiftWrappedCallee(m.Captures["callx.head"].Node, src); ok {
+				calls = append(calls, swiftDeferredCall{
+					name:     name,
+					line:     expr.StartLine + 1,
+					isMember: isMember,
+					receiver: recv,
+				})
+			}
 
 		case m.Captures["ctor.expr"] != nil:
 			expr := m.Captures["ctor.expr"]

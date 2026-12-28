@@ -36,10 +36,7 @@ func TestSystemdExecArgQuoting(t *testing.T) {
 	if got := systemdExecArg("/opt/$HOME/my dir/gortex"); got != `"/opt/$$HOME/my dir/gortex"` {
 		t.Fatalf("dollar+space path not escaped/quoted: %q", got)
 	}
-	unit, err := renderSystemdUnit("/opt/100%d/$app dir/gortex", "/tmp/daemon.log", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	unit := renderSystemdUnit("/opt/100%d/$app dir/gortex", "/tmp/daemon.log", nil)
 	wantLine := `ExecStart="/opt/100%%d/$$app dir/gortex" daemon start`
 	if !strings.Contains(unit, wantLine) {
 		t.Fatalf("unit missing expected ExecStart line %q:\n%s", wantLine, unit)

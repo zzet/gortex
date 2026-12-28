@@ -262,8 +262,8 @@ type SemanticConfig struct {
 	// indexed for graph queries but *not* embedded into the vector
 	// search. Design tokens (CSS custom properties), terraform
 	// resource blocks, YAML/TOML/shell config variables are usually
-	// searched by literal name, so paying the embedding + HNSW cost
-	// buys nothing. See excludes.DefaultSkipEmbed for the baseline.
+	// searched by literal name, so paying the cost of embedding and vector
+	// search buys nothing. See excludes.DefaultSkipEmbed for the baseline.
 	SkipEmbed []SkipEmbedRule `mapstructure:"skip_embed" yaml:"skip_embed,omitempty"`
 
 	// SkipSearch lists (language, kind) combinations that should be

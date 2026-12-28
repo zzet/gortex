@@ -22,5 +22,5 @@ func requirePublishedVectorStats(
 	require.NotNil(t, hybrid.VectorIndex())
 	require.Equal(t, wantVectorCount, hybrid.VectorIndex().Count())
 	require.Equal(t, wantChunks, hybrid.VectorIndex().HasChunks())
-	require.Zero(t, hybrid.VectorSizeBytes(), "multi-repo publication must never retain a repo-local heap HNSW")
+	require.Zero(t, hybrid.VectorSizeBytes(), "multi-repo publication must never retain a repo-local heap copy of the vectors")
 }

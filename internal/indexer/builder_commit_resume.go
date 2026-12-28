@@ -80,7 +80,9 @@ type commitBuildState struct {
 	report                      BuildReport
 	separation                  contextSeparation
 	enrichmentOwed, goRederived bool
-	onDiskSep                   *onDiskSeparationState
+	// resumable: a stop after the current stage loses nothing.
+	resumable bool
+	onDiskSep *onDiskSeparationState
 }
 
 // commitBuildFlight owns one live suspended commit-layer build across
@@ -391,6 +393,14 @@ func (b *SparseGenerationBuilder) runPostPassStages(
 	onProgress func(),
 	s *commitBuildState,
 ) (bool, error) {
+	stageDone := func() {
+		if onProgress != nil {
+			onProgress()
+		}
+		if s.resumable {
+			endLaneHold(ctx)
+		}
+	}
 	if s.stage == commitStagePassDone {
 		if b.commitStageReached != nil {
 			b.commitStageReached(ctx, commitStagePassDone)
@@ -432,9 +442,7 @@ func (b *SparseGenerationBuilder) runPostPassStages(
 		} else {
 			s.stage = commitStageEnriched
 		}
-		if onProgress != nil {
-			onProgress()
-		}
+		stageDone()
 	}
 
 	if s.stage == commitStageEnriched || s.stage == commitStageSeparating {
@@ -478,9 +486,7 @@ func (b *SparseGenerationBuilder) runPostPassStages(
 		}
 		s.onDiskSep = nil
 		s.stage = commitStageSeparated
-		if onProgress != nil {
-			onProgress()
-		}
+		stageDone()
 	}
 
 	if s.stage == commitStageSeparated {
@@ -514,9 +520,7 @@ func (b *SparseGenerationBuilder) runPostPassStages(
 		}
 		s.report.Work.mark("separate_masks_producers")
 		s.stage = commitStageMetadataWritten
-		if onProgress != nil {
-			onProgress()
-		}
+		stageDone()
 	}
 
 	if s.stage == commitStageMetadataWritten {
