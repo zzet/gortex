@@ -54,7 +54,9 @@ func resolveRustTestMounts(g graph.Store, files rustMountFiles) int {
 		}
 	}
 	var delta rustMountDelta
-	for id, edges := range graph.OutEdgesByNodeIDsOfKinds(g, ids, kinds) {
+	out := graph.OutEdgesByNodeIDsOfKinds(g, ids, kinds)
+	idx.loadTargets(out)
+	for id, edges := range out {
 		idx.reconcile(&delta, callers[id], edges)
 	}
 	// A basename-only match in a different integration target cannot
@@ -184,6 +186,19 @@ func (idx *rustMountIndex) reconcile(delta *rustMountDelta, site rustMountSite, 
 	}
 }
 
+// loadTargets reads the targets that expression asks for in one go.
+func (idx *rustMountIndex) loadTargets(byCaller map[string][]*graph.Edge) {
+	wanted := make(map[string]struct{})
+	for _, edges := range byCaller {
+		for _, e := range edges {
+			if e.Meta["via"] == nil && e.Meta["rust_path"] == nil && e.Meta["rust_recv"] == nil && graph.UnresolvedName(e.To) == "" {
+				wanted[e.To] = struct{}{}
+			}
+		}
+	}
+	idx.targets = idx.g.GetNodesByIDs(slices.Collect(maps.Keys(wanted)))
+}
+
 func (idx *rustMountIndex) expression(e *graph.Edge) string {
 	if e.Meta["via"] == rustTestMountVia {
 		expr, _ := e.Meta["rust_mount_expr"].(string)
@@ -206,7 +221,11 @@ func (idx *rustMountIndex) expression(e *graph.Edge) string {
 	}
 	name := graph.UnresolvedName(e.To)
 	if name == "" {
-		if item := idx.g.GetNode(e.To); item != nil {
+		item := idx.targets[e.To]
+		if item == nil {
+			item = idx.g.GetNode(e.To)
+		}
+		if item != nil {
 			name = item.Name
 		}
 	}

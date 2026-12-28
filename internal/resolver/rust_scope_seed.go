@@ -56,6 +56,8 @@ type rustScopeSeedNames struct {
 	fileIDs map[string]struct{}
 	// wrapped holds the methods called on a field of a wrapper type.
 	wrapped map[string]struct{}
+	// steps holds the names in receivers, after the first: only these can be fields.
+	steps map[string]struct{}
 }
 
 func (s *rustScopeSeedNames) add(names ...string) {
@@ -69,6 +71,12 @@ func (s *rustScopeSeedNames) add(names ...string) {
 // addPath adds the last name of a type or trait path.
 func (s *rustScopeSeedNames) addPath(raw string) {
 	s.add(rustUseBindingName(rustTraitPathHead(rustBaseTypeName(raw))))
+}
+
+func (s *rustScopeSeedNames) step(name string) {
+	if s.steps != nil {
+		s.steps[name] = struct{}{}
+	}
 }
 
 // call adds the names resolve, resolveReceiverChain and
@@ -94,6 +102,7 @@ func (s *rustScopeSeedNames) call(e *graph.Edge) {
 			s.addPath(desc.owner)
 			for _, hop := range desc.hops {
 				s.add(hop.name)
+				s.step(hop.name)
 			}
 		}
 	}
@@ -113,7 +122,9 @@ func (s *rustScopeSeedNames) call(e *graph.Edge) {
 	// The wrapper and variant markers aren't part of the declaration name.
 	for _, step := range steps[1:] {
 		name, _, _ := strings.Cut(step, "#field")
-		s.add(strings.TrimSuffix(name, "?"))
+		name = strings.TrimSuffix(name, "?")
+		s.add(name)
+		s.step(name)
 	}
 }
 
@@ -182,6 +193,7 @@ func rustScopeSeedNodes(d *frameworkDeclaredSeed) []*graph.Node {
 
 	seed := rustScopeSeedNames{
 		names: map[string]struct{}{}, fileIDs: map[string]struct{}{}, wrapped: map[string]struct{}{},
+		steps: map[string]struct{}{},
 	}
 	repos := map[string]struct{}{}
 	ownFields := map[rustFieldOwner]struct{}{}
@@ -276,13 +288,15 @@ func rustScopeSeedNodes(d *frameworkDeclaredSeed) []*graph.Node {
 	read(traits, append([]graph.NodeKind{graph.KindMethod, graph.KindFunction, graph.KindField}, rustScopeUnreadKinds...))
 
 	// A changed file's own field is the one its impl blocks mean: a field of
-	// a type with the same name elsewhere must not take its place.
+	// a type with the same name elsewhere must not take its place. A field that
+	// no receiver goes through is not needed, and nor are its file's imports.
 	out = slices.DeleteFunc(out, func(n *graph.Node) bool {
 		if n.Kind != graph.KindField {
 			return false
 		}
 		_, own := ownFields[rustFieldOwnerOf(n)]
-		return own
+		_, step := seed.steps[n.Name]
+		return own || !step
 	})
 	if len(seed.fileIDs) > 0 {
 		for _, n := range d.store.GetNodesByIDs(sortedKeys(seed.fileIDs)) {

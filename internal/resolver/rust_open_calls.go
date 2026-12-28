@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 
@@ -167,14 +168,23 @@ func rustUseBrings(e *graph.Edge, n *graph.Node, name, library string) bool {
 func (r *Resolver) linkOpenRustPathCalls(waiting []*graph.Edge, batch []graph.EdgeReindex, stats *ResolveStats) []graph.EdgeReindex {
 	names := make(map[string]map[string]struct{}) // by repository
 	calls := make(map[string][]*graph.Edge)
+	added := sync.OnceValue(r.rustMethodsAddedBySave)
 	for _, e := range waiting {
 		if e == nil || e.Kind != graph.EdgeCalls || !graph.IsUnresolvedTarget(e.To) ||
 			!strings.HasSuffix(e.FilePath, ".rs") || e.Meta["rust_macro"] != nil || graph.RestubConfined(e) {
 			continue
 		}
 		_, name := openRustPathCall(e)
-		if name == "" && !rustScopeEdgeCandidate(e) {
-			continue
+		if name == "" {
+			// Only a method that the save added can be linked to it, see below.
+			if !rustScopeEdgeCandidate(e) {
+				continue
+			}
+			if methods := added(); methods != nil {
+				if _, ok := methods[selectorCallName(e.To)]; !ok {
+					continue
+				}
+			}
 		}
 		caller := r.cachedGetNode(e.From)
 		if caller == nil || caller.Language != "rust" {
@@ -265,6 +275,26 @@ func (r *Resolver) addedBySave(n *graph.Node) bool {
 		return len(r.priorDeclarations) == 0 && slices.Contains(r.incomingFiles, n.FilePath)
 	}
 	return !slices.ContainsFunc(graph.UnresolvedNameCandidateIDs(n), func(key string) bool { return before.declares(key, n.ID) })
+}
+
+// rustMethodsAddedBySave returns the names of the methods that addedBySave holds
+// for. It returns nil if the pass does not follow a save.
+func (r *Resolver) rustMethodsAddedBySave() map[string]struct{} {
+	if len(r.priorDeclarations) == 0 {
+		return nil
+	}
+	methods := make(map[string]struct{})
+	for file := range r.priorDeclarations {
+		if !strings.HasSuffix(file, ".rs") {
+			continue
+		}
+		for _, n := range r.graph.GetFileNodes(file) {
+			if n.Kind == graph.KindMethod && r.addedBySave(n) {
+				methods[n.Name] = struct{}{}
+			}
+		}
+	}
+	return methods
 }
 
 // reposOf returns the repositories of the frontier's files.

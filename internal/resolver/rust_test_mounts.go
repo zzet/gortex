@@ -33,6 +33,7 @@ type rustMountIndex struct {
 	g       graph.Store
 	probed  map[string]bool
 	nodes   map[string][]*graph.Node
+	targets map[string]*graph.Node // of the calls to reconcile
 	imports map[string][]*graph.Edge
 	files   map[string]string // indexed Rust file -> repository
 	decls   map[rustMountSite]map[string]*graph.Node
