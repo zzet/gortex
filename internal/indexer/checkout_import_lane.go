@@ -340,7 +340,9 @@ func (b *SparseGenerationBuilder) importHandleEnrichmentReady(ctx context.Contex
 //
 // save is a small change in a checkout that somebody has asked about. It takes
 // the lane before the background work of other checkouts, like an edit through
-// Gortex. A commit, a branch switch or a pull is never one.
+// Gortex. A commit, a branch switch or a pull is never one, and neither is what
+// the first look after a start finds: the question that woke the checkout does
+// not wait for it.
 func (c *CheckoutCoordinator) workingTreeHint(ctx context.Context) (large, save bool) {
 	if c.builder == nil || c.gate == nil || ctx.Err() != nil {
 		return false, false
@@ -361,7 +363,7 @@ func (c *CheckoutCoordinator) workingTreeHint(ctx context.Context) (large, save 
 	if ctx.Err() != nil {
 		return false, false
 	}
-	return many && commit.BaseGenerationID > 0, !many && c.used.Load() && c.commitLayerCurrent.Load()
+	return many && commit.BaseGenerationID > 0, !many && c.used.Load() && !c.textUnchecked.Load() && c.commitLayerCurrent.Load()
 }
 
 // privateImportLaneContext starts the same cancellable cycle lineage without
