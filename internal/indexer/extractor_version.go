@@ -56,6 +56,7 @@ var extractorVersions = map[string]int{
 	"haskell":    2,  // two instances of one class in a file each keep their own node (was: unversioned, the implicit baseline 1)
 	"imba":       1,  // initial Tree-sitter extractor
 	"ruby":       4,  // signatures are the declared header with its real parameter list; keep calls on different constants apart when reusing a target (was: HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order))
+	"perl":       2,  // POD, comments and the text after `__END__` are no code, a package ends where the next one starts, and each keeps its own `new` (was: unversioned, the implicit baseline 1)
 	"tcl":        2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"tact":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"stata":      2,  // a program is a function also when `capture program drop` comes before it, and calls of the programs in a file are recorded (was: unversioned, the implicit baseline 1)
@@ -165,6 +166,10 @@ var extractorSaltExtLang = map[string]string{
 	".tpl":    "helm",
 	".java":   "java",
 	".rb":     "ruby",
+	".pl":     "perl",
+	".pm":     "perl",
+	".t":      "perl",
+	".pod":    "perl",
 	".tcl":    "tcl",
 	".tk":     "tcl",
 	".itcl":   "tcl",
