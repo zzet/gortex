@@ -226,8 +226,9 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		{"a type and its unit tests, first the old file back", files{"src/lib.rs": "pub mod far;\npub mod user;\n", "src/far.rs": rsNone, "src/user.rs": conf + unit("super::*")},
 			[]files{{"src/user.rs": unit("super::*")}, {"src/far.rs": conf}, {"src/user.rs": conf + unit("super::*")}, {"src/far.rs": rsNone}},
 			[]string{"12 open, 17 open, 6 open, 6 open, 7 open",
-				// super::* cannot bring in a sibling module's Config.
-				"",
+				// super::* cannot bring in a sibling module's Config. The impl blocks
+				// that stayed name the only Config there is.
+				"12 src/far.rs::Config.new, 17 src/far.rs::Config.load, 6 open, 6 open, 7 open",
 				"17 open, 17 src/user.rs::Config.new, 18 src/user.rs::Config.new, 23 src/user.rs::Config.new, 28 src/user.rs::Config.load",
 				"17 open, 17 src/user.rs::Config.new, 18 src/user.rs::Config.new, 23 src/user.rs::Config.new, 28 src/user.rs::Config.load"}},
 		// The type changes in the same move, and nobody saves the file with the call.
@@ -256,8 +257,8 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 			[]string{"3 src/b.rs::area", "", "3 src/a.rs::area"}},
 		{"a method goes and comes back, a function has its name", files{"src/lib.rs": "pub mod cell;\npub mod user;\n", "src/cell.rs": cell + testTurn, "src/user.rs": "pub fn go() {\n    cells()[0].turn();\n}\n"},
 			[]files{{"src/cell.rs": only("Cell", "") + testTurn}, {"src/cell.rs": cell + testTurn}, {"src/cell.rs": only("Cell", "") + testTurn}, {"src/user.rs": "pub fn go() {\n    cells()[0].turn();\n}\n// more\n"}},
-			// No declaration of cells proves the type of the indexed value.
-			[]string{"2 open, 2 open", "", "", ""}},
+			// Nothing declares cells, so only the name tells the method, and only while there is one.
+			[]string{"2 open, 2 open", "2 open, 2 src/cell.rs::Cell.turn", "2 open, 2 open", ""}},
 		{"csharp: two lines above overloads that are two lines apart", files{"src/T.cs": sharp(""), "src/user.cs": "class User {\n    void Go(T t) {\n        t.F(1);\n        t.F(1, 2);\n        t.F(1, 2, 3);\n    }\n}\n"},
 			[]files{{"src/pad0.rs": "// more\n"}, {"src/T.cs": sharp("    //\n    //\n")}, {"src/T.cs": sharp("    //\n    //\n    //\n")}, {"src/T.cs": sharp("")}},
 			[]string{"3 src/T.cs::T.F, 4 src/T.cs::T.F_L4, 5 src/T.cs::T.F_L6", "3 src/T.cs::T.F, 4 src/T.cs::T.F_L6, 5 src/T.cs::T.F_L8", "3 src/T.cs::T.F, 4 src/T.cs::T.F_L7, 5 src/T.cs::T.F_L9", "3 src/T.cs::T.F, 4 src/T.cs::T.F_L4, 5 src/T.cs::T.F_L6"}},
@@ -339,8 +340,8 @@ func TestRustCallsWithoutTheirMethodStayOpenAmongRepositories(t *testing.T) {
 			files[function] = "pub fn turn() {}\n"
 			w := newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
 			turn := func() (to string) {
-				// There is no declaration of cells() or its element type.
-				// A unique method name cannot prove this second receiver.
+				// There is no declaration of cells() or its element type. Only
+				// the name tells the method, and never the function.
 				var unknown []string
 				for _, e := range w.store.GetOutEdges("app/src/user.rs::unknown") {
 					if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.To, "turn") {
@@ -348,7 +349,7 @@ func TestRustCallsWithoutTheirMethodStayOpenAmongRepositories(t *testing.T) {
 					}
 				}
 				require.Len(t, unknown, 1)
-				require.True(t, graph.IsUnresolvedTarget(unknown[0]), unknown[0])
+				require.NotEqual(t, function+"::turn", unknown[0])
 				for _, e := range w.store.GetOutEdges("app/src/user.rs::go") {
 					if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.To, "turn") {
 						to += e.To

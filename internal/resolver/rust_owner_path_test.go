@@ -172,9 +172,10 @@ fn shadow(Book: Plain) { let b = Book; b.decide(); }`,
 	addRustDispatchManifest(t, g, "app/Cargo.toml", "app")
 	rustResolveExternalThenScope(t, g)
 	requireEdge(t, g, file+"::positive", "app/src/lib.rs::Decide.decide", graph.EdgeCalls, "an implemented default on a unit struct")
-	for _, fn := range []string{"unrelated", "not_a_unit", "shadow"} {
+	for _, fn := range []string{"unrelated", "not_a_unit"} {
 		requireEdge(t, g, file+"::"+fn, "unresolved::*.decide", graph.EdgeCalls, "a same-named method alone does not establish a trait implementation")
 	}
+	requireRustOnlyNamed(t, g, file+"::shadow", "app/src/lib.rs::Decide.decide")
 }
 
 func TestRustOwnerWorkspaceMemberFacade(t *testing.T) {

@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -180,6 +181,7 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 			continue
 		}
 		var targetID string
+		idx.inferred, idx.receiver = false, ""
 		if expr, ok := rustReceiverChain(e); ok {
 			targetID = idx.resolveReceiverChain(g, e, caller, expr)
 		} else if targetID = idx.borrowedFieldTraitMethod(g, e, caller); targetID != "" {
@@ -188,6 +190,9 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 			targetID = idx.resolveRustAsyncChain(e, caller, expr)
 		} else {
 			targetID = idx.resolve(e, caller)
+		}
+		if targetID == "" {
+			targetID = idx.onlyNamed(e, caller)
 		}
 		if targetID == "" || targetID == e.To {
 			continue
@@ -371,6 +376,7 @@ type rustScopeIndex struct {
 	// (rust_owner_path.go); crateByLibrary is its lazy per-pass
 	// library-name cache, filled on first demand only.
 	moduleExports  map[rustModuleExportKey]rustModuleExport
+	moduleImports  map[rustModuleExportKey]rustModuleExport // built on first use
 	crateByLibrary map[rustOwnerLibraryKey]string
 	// localModules holds every (crate, module) prefix a declaration
 	// or method file lives under, for extern-prelude shadowing.
@@ -384,6 +390,11 @@ type rustScopeIndex struct {
 	// once after moduleExports is final.
 	exportBySource map[rustExportSourceKey]rustExportSource
 
+	methodsByName  map[rustNameKey][]*graph.Node
+	inferred       bool                         // the current call was answered by onlyOwnerMethod
+	receiver       string                       // the type that the current chain ended at without a target
+	scopeGlobs     map[rustImportScope][]string // heads of the bare globs of a module
+	globModules    map[rustCrateModule]bool     // modules with a glob
 	lastOrigin     string
 	lastConfidence float64
 	lastReason     string
@@ -435,6 +446,7 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 		typeAliases:       typeAliases,
 		moduleCalls:       rustModuleCalls{g: g},
 		freeFuncsByName:   map[rustNameKey][]*graph.Node{},
+		methodsByName:     map[rustNameKey][]*graph.Node{},
 		paramsByOwner:     map[string]map[string]struct{}{},
 		fieldTypesByOwner: map[rustFieldKey]string{},
 		fieldByIdentity:   map[rustFieldIdentityKey]*rustFieldIdentityEntry{},
@@ -446,6 +458,8 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 		if n == nil || n.Language != "rust" {
 			continue
 		}
+		idx.methodsByName[rustNameKey{repo: n.RepoPrefix, name: n.Name}] = append(
+			idx.methodsByName[rustNameKey{repo: n.RepoPrefix, name: n.Name}], n)
 		if n.Meta != nil {
 			if traitDecl, _ := n.Meta["trait_decl"].(string); traitDecl == "true" {
 				// Concrete trait identity is indexed after extends resolution;
@@ -658,7 +672,7 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 		}
 		currentType, method = inner, nil
 	}
-	for _, token := range tokens {
+	for i, token := range tokens {
 		if token == "" {
 			return ""
 		}
@@ -697,7 +711,13 @@ func (idx *rustScopeIndex) resolveReceiverChain(g graph.Reader, e *graph.Edge, c
 				hopCtx = caller
 			}
 			found := idx.chainMethodOn(hopCtx, currentType, token, lookup)
+			if found == nil && token == "clone" && i < len(tokens)-1 {
+				continue // a derived Clone has no method here; the type stays
+			}
 			if found == nil || derivedDefault && !rustMethodOwnerDerivesDefault(g, found) {
+				if i == len(tokens)-1 {
+					idx.receiver = currentType
+				}
 				return ""
 			}
 			derivedDefault = false
@@ -941,6 +961,9 @@ func (idx *rustScopeIndex) resolveCall(e *graph.Edge, caller *graph.Node) string
 }
 
 func (idx *rustScopeIndex) set(origin string, conf float64, reason string) {
+	if idx.inferred {
+		origin, conf, reason = graph.OriginASTInferred, min(conf, 0.7), "only_owner"
+	}
 	idx.lastOrigin = origin
 	idx.lastConfidence = conf
 	idx.lastReason = reason
@@ -957,25 +980,42 @@ func (idx *rustScopeIndex) ownerPath(caller *graph.Node, owner string) (string, 
 		return owner, false, true
 	}
 	head, tail, qualified := strings.Cut(owner, "::")
-	if scope := rustNodeImportScope(caller); scope.inline != "" {
+	if use, found := aliases.blockUses[rustBlockUseKey{caller.RepoPrefix, caller.FilePath, caller.Name, caller.StartLine, head}]; found {
+		return joinRustUsePath(use.source, tail), true, !use.ambiguous
+	}
+	// A file-root import is not inherited by a child module. Only a chain of
+	// direct, unshadowed super globs can bring it into scope (`mod tests`
+	// with a `mod render` inside, each with `use super::*`).
+	scope, up := rustNodeImportScope(caller), ""
+	for scope.inline != "" {
 		if use, found := aliases.inlineUses[rustScopedOwner{scope, head}]; found {
-			return joinRustUsePath(use.source, tail), true, !use.ambiguous
+			return joinRustUsePath(rustUseSeenFromChild(use.source, up), tail), true, !use.ambiguous
 		}
-		// A file-root import is not inherited by a child module. Only
-		// a direct, unshadowed super glob can bring it into scope.
-		if strings.Contains(scope.inline, "::") || idx.globPrefix(caller, head) != "super" {
+		if idx.globPrefixIn(scope, head) != "super" {
+			if _, declared := idx.globTypes[rustScopedOwner{scope, head}]; declared {
+				return up + owner, false, true
+			}
 			return owner, false, true
 		}
+		scope.inline, up = rustParentModule(scope.inline), up+"super::"
 	}
 	use, imported := aliases.rootUses[rustAliasKey{repo: caller.RepoPrefix, file: caller.FilePath, name: head}]
 	if imported && use.ambiguous {
 		return "", true, false
 	}
+	use.source = rustUseSeenFromChild(use.source, up)
 	if !qualified {
 		// A Self result belongs to this impl. A re-export elsewhere in
 		// the crate must not move its next hop to a sibling module.
 		if !imported && rustBaseTypeName(nodeReceiverType(caller)) == owner {
 			return owner, false, true
+		}
+		// So does a type that the file declares itself: two parent modules
+		// that both re-export it make only the re-export ambiguous.
+		if !imported && slices.ContainsFunc(idx.ownerDecls(caller.RepoPrefix, owner), func(n *graph.Node) bool {
+			return n.FilePath == caller.FilePath && rustNodeImportScope(n).inline == ""
+		}) {
+			return up + owner, false, true
 		}
 		path, aliased, ok := aliases.resolve(caller, owner)
 		// Follow actual renames (Pattern -> RegexLiteral -> Literal),
@@ -991,14 +1031,174 @@ func (idx *rustScopeIndex) ownerPath(caller *graph.Node, owner string) (string, 
 	return owner, false, true
 }
 
+// rustUseSeenFromChild rewrites the source of a use declaration for a module
+// below the one that has it; up holds one "super::" per level.
+func rustUseSeenFromChild(source, up string) string {
+	head, rest, _ := strings.Cut(source, "::")
+	switch {
+	case up != "" && head == "super":
+		return up + source
+	case up != "" && head == "self":
+		return up + rest
+	}
+	return source
+}
+
 func (idx *rustScopeIndex) ownerMethod(caller *graph.Node, owner, name string) (string, bool) {
 	path, aliased, ok := idx.ownerPath(caller, rustBaseTypeName(owner))
+	for range rustAliasDepthLimit {
+		alias := idx.typeAliasAt(caller, path, aliased)
+		if !ok || alias == nil {
+			break
+		}
+		target, _ := alias.Meta["aliases"].(string)
+		caller = alias
+		path, _, ok = idx.ownerPath(alias, rustBaseTypeName(target))
+		aliased = true
+	}
 	if ok {
 		if method := idx.uniqueMethod(caller, path, name, "", aliased); method != nil {
 			return method.ID, aliased
 		}
+		if method := idx.onlyOwnerMethod(caller, path, name, aliased); method != nil {
+			idx.inferred = true
+			return method.ID, aliased
+		}
 	}
 	return "", aliased
+}
+
+// typeAliasAt returns the `type Error = error::Error<…>` declaration that a
+// path leads to, if it is one.
+func (idx *rustScopeIndex) typeAliasAt(caller *graph.Node, path string, imported bool) *graph.Node {
+	owner := rustUseBindingName(path)
+	alias := func(n *graph.Node) bool { return n.Meta["type_flavor"] == "alias" && n.Meta["rust_in_impl"] != true }
+	decls := idx.ownerDecls(caller.RepoPrefix, owner)
+	if !slices.ContainsFunc(decls, alias) {
+		return nil
+	}
+	canon, ok := idx.canonicalOwner(caller, path, owner, imported)
+	if !ok {
+		return nil
+	}
+	i := slices.IndexFunc(decls, func(n *graph.Node) bool { return n.ID == canon.declID && alias(n) })
+	if i < 0 {
+		return nil
+	}
+	return decls[i]
+}
+
+// onlyOwnerMethod answers a Type::method call whose path was not followed to
+// a declaration (a re-export inside an inline module, two globs in a scope,
+// a type alias). Code that compiles names some type there. When the
+// repository has one such method, and nothing says that the name comes from
+// outside it or belongs to another type, that method is meant.
+func (idx *rustScopeIndex) onlyOwnerMethod(caller *graph.Node, path, name string, imported bool) *graph.Node {
+	owner := rustUseBindingName(path)
+	from := idx.crateModuleOf(caller)
+	var hit, local *graph.Node
+	hits, locals := 0, 0
+	for _, n := range idx.methodsByOwner[rustOwnerKey{repo: caller.RepoPrefix, owner: owner}] {
+		if n.Name != name {
+			continue
+		}
+		hit, hits = n, hits+1
+		if idx.crateModuleOf(n).crate == from.crate {
+			local, locals = n, locals+1
+		}
+	}
+	if hits > 1 && locals == 1 {
+		hit, hits = local, 1
+	}
+	if hits != 1 || idx.rustNameFromOutside(caller, path, owner, imported) ||
+		!imported && path == owner && idx.globMayGive(caller, idx.crateModuleOf(hit).crate == from.crate) {
+		return nil
+	}
+	// Nothing outside a test, a binary or an example can name its types.
+	if _, test := rustIntegrationTestRoot(hit.FilePath); (test || rustNamedTypeInBinary(rustCrateOf(hit.FilePath), hit.FilePath)) &&
+		hit.FilePath != caller.FilePath && idx.crateModuleOf(hit).crate != from.crate {
+		return nil
+	}
+	return hit
+}
+
+// globMayGive reports whether a bare name of the caller's module can come from
+// a glob instead of the repository's declaration: from another library here,
+// which competes with a type of the caller's own crate, or from outside when
+// the module has no other glob. A glob that is known to lack it says the same.
+func (idx *rustScopeIndex) globMayGive(caller *graph.Node, ownCrate bool) bool {
+	aliases := idx.typeAliases
+	if aliases == nil {
+		return false
+	}
+	if idx.scopeGlobs == nil {
+		idx.scopeGlobs = map[rustImportScope][]string{}
+		for head, scopes := range aliases.bareGlobs {
+			for _, scope := range scopes {
+				idx.scopeGlobs[scope] = append(idx.scopeGlobs[scope], head)
+			}
+		}
+	}
+	scope := rustNodeImportScope(caller)
+	from := idx.crateModuleOf(caller)
+	use, inside := aliases.globs[scope]
+	if inside && !use.ambiguous && len(idx.scopeGlobs[scope]) == 0 && idx.globsEndAt(caller, use.source) {
+		return true
+	}
+	onlyOutside := !inside && len(idx.scopeGlobs[scope]) != 0
+	for _, head := range idx.scopeGlobs[scope] {
+		if _, library := idx.libraryCrate(caller.RepoPrefix, head); library {
+			if ownCrate {
+				return true
+			}
+			onlyOutside = false
+		} else if _, local := idx.localModules[rustCrateModule{crate: from.crate, module: joinRustUsePath(from.module, head)}]; local {
+			onlyOutside = false
+		}
+	}
+	return onlyOutside
+}
+
+// globsEndAt reports whether the one glob of the caller's module leads to a
+// module of its crate that has no glob of its own. A name that was not found
+// there comes from a macro, or from nowhere while a type is being moved, and
+// not from a type elsewhere.
+func (idx *rustScopeIndex) globsEndAt(caller *graph.Node, source string) bool {
+	if idx.globModules == nil {
+		idx.globModules = map[rustCrateModule]bool{}
+		add := func(scope rustImportScope) {
+			cm := idx.fileCrateModule(scope.repo, scope.file)
+			idx.globModules[rustCrateModule{crate: cm.crate, module: joinRustUsePath(cm.module, scope.inline)}] = true
+		}
+		for scope := range idx.typeAliases.globs {
+			add(scope)
+		}
+		for scope := range idx.scopeGlobs {
+			add(scope)
+		}
+	}
+	at := idx.crateModuleOf(caller)
+	if source == "super" {
+		at.module = rustParentModule(at.module)
+	} else if module, ok := strings.CutPrefix(source, "crate::"); ok {
+		at.module = module
+	} else {
+		return false
+	}
+	return !idx.globModules[at]
+}
+
+// rustNameFromOutside reports whether a type name is known to mean something
+// else than the repository's type of that name: a type of another library,
+// or a declaration that the path does lead to and that has no such method.
+func (idx *rustScopeIndex) rustNameFromOutside(caller *graph.Node, path, owner string, imported bool) bool {
+	if len(idx.ownerDecls(caller.RepoPrefix, owner)) == 0 {
+		return true
+	}
+	if _, ok := idx.canonicalOwner(caller, path, owner, imported); ok {
+		return true
+	}
+	return strings.Contains(path, "::") // a written path that leads nowhere
 }
 
 // A named library can live under a directory unrelated to its Cargo name.
@@ -1038,6 +1238,9 @@ func (idx *rustScopeIndex) matchesLibrary(n *graph.Node, root, module, prefix st
 // imports and declarations are available, regardless of import order.
 func (idx *rustTypeAliasIndex) addReceiverGlob(scope rustImportScope, source string, edge *graph.Edge) {
 	prefix, direct := strings.CutSuffix(source, "::*")
+	if direct && isRustTypeName(rustUseBindingName(prefix)) {
+		return // `Constraint::*` brings in variants, never a type
+	}
 	head, _, _ := strings.Cut(strings.TrimPrefix(prefix, "::"), "::")
 	if direct && head != "" && head != "crate" && head != "self" && head != "super" &&
 		!strings.ContainsAny(prefix, "/*{# \t\n\r") && !edge.CrossRepo &&
@@ -1097,10 +1300,13 @@ func (idx *rustScopeIndex) indexGlobTypes(g graph.Store) {
 // Apply only a single anchored module glob, below named imports and local
 // declarations. Let the usual qualified-path lookup enforce crate boundaries.
 func (idx *rustScopeIndex) globPrefix(caller *graph.Node, owner string) string {
+	return idx.globPrefixIn(rustNodeImportScope(caller), owner)
+}
+
+func (idx *rustScopeIndex) globPrefixIn(scope rustImportScope, owner string) string {
 	if idx.globTypes == nil {
 		return ""
 	}
-	scope := rustNodeImportScope(caller)
 	use, ok := idx.typeAliases.globs[scope]
 	if !ok || use.ambiguous {
 		return ""
@@ -1336,6 +1542,7 @@ func (idx *rustScopeIndex) unitReceiverMethod(caller *graph.Node, spelling, name
 	if !ok {
 		return ""
 	}
+	idx.receiver = spelling
 	decl := idx.store.GetNode(owner.declID)
 	if decl == nil || decl.Meta["rust_unit_struct"] != true || decl.Meta["rust_block_local"] == true {
 		return ""

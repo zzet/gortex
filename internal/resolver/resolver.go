@@ -7544,6 +7544,9 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		if target := r.rustLocalReceiverMethod(e, methodName); target != nil {
 			e.To, e.Origin, e.Confidence = target.ID, graph.OriginASTResolved, 0.95
 			stats.Resolved++
+		} else if target := r.rustOnlyMethodNamed(e, methodName); target != nil {
+			e.To, e.Origin, e.Confidence = target.ID, graph.OriginASTInferred, 0.6
+			stats.Resolved++
 		} else {
 			stats.Unresolved++
 		}

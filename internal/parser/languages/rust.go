@@ -1793,6 +1793,8 @@ func (e *RustExtractor) emitUse(m parser.QueryResult, filePath, fileID string, s
 			edge.Meta["reexport"] = true
 			if v == VisibilityPublic && rustAtFileRoot(def.Node) {
 				edge.Meta["rust_public_use"] = true
+			} else if v == VisibilityInternal {
+				edge.Meta["rust_crate_use"] = true
 			}
 		}
 	}

@@ -163,9 +163,9 @@ func requireRustCallsFollowed(t *testing.T, w *startWorkspace, files map[string]
 	}
 	require.ElementsMatch(t, []string{
 		"app/src/calls.rs::typed", "app/src/calls.rs::chained", "app/src/calls.rs::path",
-		"app/src/calls.rs::inline", "app/tests/arg.rs::chained",
-	}, longCallers, "only the five calls with a proven receiver: %v", calls)
-	require.Contains(t, strings.Join(calls, "\n"), "::guessed -> open long ")
+		"app/src/calls.rs::inline", "app/tests/arg.rs::chained", "app/src/calls.rs::guessed",
+	}, longCallers, "the five calls with a proven receiver, and the one that only the name tells: %v", calls)
+	require.Regexp(t, "::guessed -> [^ ]*::Arg.long ast_inferred(\n|$)", strings.Join(calls, "\n"))
 	require.Equal(t, calls, rustLinkRows(t, w.store, graph.EdgeCalls), "a new index of the same files")
 	if !tests {
 		return
@@ -188,8 +188,9 @@ func TestRustMissingReceiverDoesNotBindFreeFunction(t *testing.T) {
 	}{{away, "open long"}, {append(away, map[string]string{"app/src/arg.rs": rustArg + test}), "app/src/arg.rs::Arg.long"}} {
 		w, _ := saveRustSteps(t, rustArgFiles(), tc.steps, "together")
 		links := strings.Join(rustLinkRows(t, w.store, graph.EdgeCalls), "\n")
-		require.Contains(t, links, "::typed -> "+tc.to+" ")
-		require.Contains(t, links, "::guessed -> open long ")
+		for _, caller := range []string{"typed", "guessed"} {
+			require.Contains(t, links, "::"+caller+" -> "+tc.to+" ")
+		}
 		require.NotContains(t, links, " -> app/src/arg.rs::long ")
 	}
 }

@@ -63,8 +63,10 @@ func rustUsesDefaultModuleFile(n *sitter.Node, src []byte) bool {
 	}
 	for _, item := range rustCollectAttributes(n) {
 		name, _ := rustAttributeNameAndArgs(item.NamedChild(0), src)
-		if name != "cfg" {
-			return false // path and cfg_attr can redirect the module file
+		switch name {
+		case "cfg", "allow", "expect", "warn", "deny", "forbid", "macro_use", "doc", "deprecated":
+		default:
+			return false // path, cfg_attr and macros can redirect the module file
 		}
 	}
 	return true

@@ -128,7 +128,7 @@ pub fn f(pats: &[Glob]) { for (i, p) in pats.iter().enumerate() { p.regex(); } }
 pub fn g(p: Glob, xs: &[u8]) { for p in xs { p.regex(); } }`,
 	})
 	require.Contains(t, callTargetsFromRust(g, "src/lib.rs::f"), "src/lib.rs::Glob.regex")
-	assert.NotContains(t, callTargetsFromRust(g, "src/lib.rs::g"), "src/lib.rs::Glob.regex")
+	requireRustOnlyNamed(t, g, "src/lib.rs::g", "src/lib.rs::Glob.regex")
 }
 
 // self.config.binary walks qualified field identities, so the searcher
@@ -252,7 +252,7 @@ impl Error {
 		}
 	}
 	assert.Equal(t, 1, count, "only the Box variant may credit Error.is_partial")
-	assert.NotContains(t, callTargetsFromRust(g, "src/lib.rs::Error.shadowed"), "src/lib.rs::Error.is_partial")
+	requireRustOnlyNamed(t, g, "src/lib.rs::Error.shadowed", "src/lib.rs::Error.is_partial")
 }
 
 // Custom Option/Result-shaped enums and unknown iterator adapters do
@@ -272,7 +272,18 @@ pub fn f(pats: &[Glob]) {
     for p in pats.iter().map(|q| q) { p.regex(); }
 }`,
 	})
-	assert.NotContains(t, callTargetsFromRust(g, "src/lib.rs::f"), "src/lib.rs::Glob.regex")
+	requireRustOnlyNamed(t, g, "src/lib.rs::f", "src/lib.rs::Glob.regex")
+}
+
+// requireRustOnlyNamed checks that nothing about the receiver proves a call.
+// The name alone may link it, and the link says so.
+func requireRustOnlyNamed(t *testing.T, g graph.Store, from, to string) {
+	t.Helper()
+	for _, e := range g.GetOutEdges(from) {
+		if e.Kind == graph.EdgeCalls && e.To == to {
+			require.Equal(t, graph.OriginASTInferred, e.Origin, "%s: %v", from, e.Meta)
+		}
+	}
 }
 
 // A bare factory in a child inline module reaches the file-root factory

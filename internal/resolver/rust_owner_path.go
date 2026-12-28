@@ -266,9 +266,8 @@ func (idx *rustScopeIndex) ownerDecls(repo, name string) []*graph.Node {
 
 // buildRustOwnerPathIndexes precomputes the module-export table from
 // the alias index and the local-module set used for extern-prelude
-// shadowing. Only file-root re-exports participate:
-// exported/publicUses/externs are all built from root edges, so an
-// inline-module `pub use` can neither prove nor poison a module path.
+// shadowing. Every re-export counts for the module that has it, be it a
+// file or an inline module.
 func (idx *rustScopeIndex) buildRustOwnerPathIndexes(g graph.Store) {
 	idx.moduleExports = make(map[rustModuleExportKey]rustModuleExport)
 	idx.localModules = make(map[rustCrateModule]struct{})
@@ -292,11 +291,13 @@ func (idx *rustScopeIndex) buildRustOwnerPathIndexes(g graph.Store) {
 		}
 	}
 
-	addExport := func(repo, file, name string, entry rustAliasEntry, public, extern bool) {
-		if file == "" || name == "" || entry.source == "" {
+	addExport := func(scope rustImportScope, name string, entry rustAliasEntry, extern bool) {
+		repo, public := scope.repo, entry.public
+		if scope.file == "" || name == "" || entry.source == "" {
 			return
 		}
-		cm := idx.fileCrateModule(repo, file)
+		cm := idx.fileCrateModule(repo, scope.file)
+		cm.module = joinRustUsePath(cm.module, scope.inline)
 		key := rustModuleExportKey{repo: repo, crate: cm.crate, module: cm.module, name: name}
 		current, exists := idx.moduleExports[key]
 		if exists && (current.ambiguous || entry.ambiguous || current.extern != extern || current.source != entry.source) {
@@ -311,16 +312,11 @@ func (idx *rustScopeIndex) buildRustOwnerPathIndexes(g graph.Store) {
 	}
 
 	if aliases := idx.typeAliases; aliases != nil {
-		// Genuine `pub use` at a file root first so a later pub(crate)
-		// entry for the same name merges instead of replacing it.
-		for key, entry := range aliases.publicUses {
-			addExport(key.repo, key.file, key.name, entry, true, false)
-		}
-		for key, entry := range aliases.exported {
-			addExport(key.repo, entry.file, key.name, entry, false, false)
+		for key, entry := range aliases.moduleUses {
+			addExport(key.rustImportScope, key.name, entry, false)
 		}
 		for key, entry := range aliases.externs {
-			addExport(key.repo, key.file, key.name, entry, entry.public, true)
+			addExport(rustImportScope{repo: key.repo, file: key.file}, key.name, entry, true)
 		}
 		for key, entry := range aliases.globExports {
 			// Register the glob at the declaring file's module (plus
@@ -428,6 +424,48 @@ func (idx *rustScopeIndex) resolveExportPrefix(repo, crateKey, module string, cr
 	}
 }
 
+// moduleImport returns what a module imports under a name. A private import
+// serves the module itself and the modules below it (`use super::Arg`).
+func (idx *rustScopeIndex) moduleImport(key rustModuleExportKey) (rustModuleExport, bool) {
+	if idx.moduleImports == nil {
+		idx.moduleImports = make(map[rustModuleExportKey]rustModuleExport)
+		add := func(scope rustImportScope, name string, use rustAliasEntry) {
+			cm := idx.fileCrateModule(scope.repo, scope.file)
+			key := rustModuleExportKey{repo: scope.repo, crate: cm.crate, module: joinRustUsePath(cm.module, scope.inline), name: name}
+			current, twice := idx.moduleImports[key]
+			idx.moduleImports[key] = rustModuleExport{source: use.source, ambiguous: use.ambiguous || twice && current.source != use.source}
+		}
+		if aliases := idx.typeAliases; aliases != nil {
+			for key, use := range aliases.rootUses {
+				add(rustImportScope{repo: key.repo, file: key.file}, key.name, use)
+			}
+			for key, use := range aliases.inlineUses {
+				add(key.rustImportScope, key.name, use)
+			}
+		}
+	}
+	use, found := idx.moduleImports[key]
+	return use, found
+}
+
+// rustModuleContains reports whether inner is the module outer or below it.
+func rustModuleContains(outer, inner string) bool {
+	return outer == "" || inner == outer || strings.HasPrefix(inner, outer+"::")
+}
+
+// declaredIn reports whether a module of the crate declares name itself, as
+// a type (the last segment of a path) or as a submodule. Such a name comes
+// before the ones that a glob brings in.
+func (idx *rustScopeIndex) declaredIn(repo, crate, module, name string, last bool) bool {
+	if !last {
+		_, local := idx.localModules[rustCrateModule{crate: crate, module: joinRustUsePath(module, name)}]
+		return local
+	}
+	return slices.ContainsFunc(idx.ownerDecls(repo, name), func(n *graph.Node) bool {
+		return idx.crateModuleOf(n) == rustCrateModule{crate: crate, module: module}
+	})
+}
+
 // canonicalOwner resolves an owner path to the type declaration it
 // names, following facade extern aliases and module re-exports.
 // imported paths come from ownerPath's alias expansion: their head
@@ -505,7 +543,11 @@ func (idx *rustScopeIndex) canonicalOwner(caller *graph.Node, path, owner string
 		seen[state] = struct{}{}
 		seg := queue[0]
 		exp, found := idx.moduleExports[rustModuleExportKey{repo: repo, crate: crateKey, module: module, name: seg}]
-		if !found {
+		declared := !found && idx.declaredIn(repo, crateKey, module, seg, len(queue) == 1)
+		if !found && !declared && !crossed && rustModuleContains(module, callerCM.module) {
+			exp, found = idx.moduleImport(rustModuleExportKey{repo: repo, crate: crateKey, module: module, name: seg})
+		}
+		if !found && !declared {
 			// A re-exported glob at this module (`pub use crate::other::*`
 			// in builder.rs) makes the prefix's names reachable here:
 			// rewrite the module prefix and retry the same segment.
@@ -540,7 +582,9 @@ func (idx *rustScopeIndex) canonicalOwner(caller *graph.Node, path, owner string
 		if !ok {
 			return rustCanonicalOwner{}, false
 		}
-		crateKey, module, crossed, queue = nextCrate, nextModule, nextCrossed, queue[1:]
+		// The source can name a re-export again (`pub use builder::Arg` of a
+		// crate whose lib.rs has `pub use arg::Arg`), so walk it from the root.
+		crateKey, module, crossed, queue = nextCrate, "", nextCrossed, append(splitRustModulePath(nextModule), queue[1:]...)
 	}
 	if module == "" {
 		return rustCanonicalOwner{}, false
@@ -600,7 +644,11 @@ func (idx *rustScopeIndex) canonOwnerMatches(c rustCanonicalOwner, n *graph.Node
 		return false
 	}
 	cm := idx.crateModuleOf(n)
-	if cm.crate != c.crate {
+	traitImpl, _ := n.Meta["rust_impl_trait"].(string)
+	hasTrait := traitImpl != ""
+	// Only the type's own crate has inherent impls. An own trait can be
+	// implemented for a type of another crate (`impl FromTermwiz for Style`).
+	if cm.crate != c.crate && !hasTrait {
 		return false
 	}
 	vis, _ := n.Meta["visibility"].(string)
@@ -610,8 +658,6 @@ func (idx *rustScopeIndex) canonOwnerMatches(c rustCanonicalOwner, n *graph.Node
 	if vis == "internal" && c.crossed && cm.crate != c.callerCrate {
 		return false
 	}
-	traitImpl, _ := n.Meta["rust_impl_trait"].(string)
-	hasTrait := traitImpl != ""
 	// A crate-wide re-export is not proof that an impl in a sibling
 	// module names this declaration. A split impl can prove it with
 	// a use in its own scope, even beside other types of the name.
@@ -637,7 +683,7 @@ func (idx *rustScopeIndex) canonOwnerMatches(c rustCanonicalOwner, n *graph.Node
 			}
 		}
 	}
-	if c.declsInCrate <= 1 {
+	if c.declsInCrate <= 1 || cm.crate != c.crate {
 		return true
 	}
 	return cm.module == c.module || n.FilePath == c.declFile

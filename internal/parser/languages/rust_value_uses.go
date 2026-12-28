@@ -326,7 +326,12 @@ func (v *rustValueUses) emit(n *sitter.Node, kind graph.EdgeKind, owner string, 
 	key := rustValueSite(owner, resolved, globs, line, kind)
 	if !v.seen[key] {
 		v.seen[key] = true
-		if parent, _, shape := rustVariantPathShape(resolved); shape {
+		below := resolved
+		for strings.HasPrefix(below, "super::") {
+			below = strings.TrimPrefix(below, "super::")
+		}
+		if _, _, shape := rustVariantPathShape(below); shape {
+			parent, _, _ := splitRustLastPath(resolved)
 			spelling, _, qualified := splitRustLastPath(raw)
 			if !qualified {
 				spelling = parent // a directly imported variant

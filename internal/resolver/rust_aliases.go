@@ -47,7 +47,9 @@ type rustTypeAliasIndex struct {
 	opaqueUses map[rustAliasKey]bool
 	rootUses   map[rustAliasKey]rustAliasEntry
 	inlineUses map[rustScopedOwner]rustAliasEntry
-	publicUses map[rustAliasKey]rustAliasEntry // file-root pub use, excluding restricted visibility
+	blockUses  map[rustBlockUseKey]rustAliasEntry // `use` inside a function body
+	publicUses map[rustAliasKey]rustAliasEntry    // file-root pub use, excluding restricted visibility
+	moduleUses map[rustScopedOwner]rustAliasEntry // re-exports by the module that has them
 	globs      map[rustImportScope]rustAliasEntry
 	bareGlobs  map[string][]rustImportScope // possible workspace competitors, by path head
 	local      map[rustAliasKey]rustAliasEntry
@@ -63,6 +65,14 @@ type rustTypeAliasIndex struct {
 	// (`grep::printer::Stats` -> the grep_printer crate) instead of
 	// treating the alias segment as a module of the facade.
 	externs map[rustAliasKey]rustAliasEntry
+}
+
+// rustBlockUseKey names a binding of one function; start tells two functions
+// of the same name in a file apart.
+type rustBlockUseKey struct {
+	repo, file, function string
+	start                int
+	name                 string
 }
 
 type rustGlobExportKey struct {
@@ -289,6 +299,20 @@ func (idx *rustTypeAliasIndex) addImportPage(g graph.Store, page []*graph.Edge, 
 					addRustAlias(idx.publicUses, rustAliasKey{repo, edge.From, use.local}, rustAliasEntry{source: use.source})
 				}
 			}
+			if edge.Meta["reexport"] == true && edge.Meta["rust_use_scope_kind"] != "fn" {
+				if idx.moduleUses == nil {
+					idx.moduleUses = make(map[rustScopedOwner]rustAliasEntry)
+				}
+				inline, _ := edge.Meta["scope_mod"].(string)
+				for _, use := range uses {
+					key := rustScopedOwner{rustImportScope{repo, edge.From, inline}, use.local}
+					public := idx.moduleUses[key].public || edge.Meta["rust_crate_use"] != true
+					addRustAlias(idx.moduleUses, key, rustAliasEntry{source: use.source, file: edge.From})
+					entry := idx.moduleUses[key]
+					entry.public = public
+					idx.moduleUses[key] = entry
+				}
+			}
 			if edge.Meta["reexport"] == true && len(uses) != 0 {
 				// The raw edge path of a grouped use (`pub(crate) use
 				// crate::flags::{hiargs::HiArgs, …}`) names only the
@@ -316,6 +340,16 @@ func (idx *rustTypeAliasIndex) addImportPage(g graph.Store, page []*graph.Edge, 
 				absolute := strings.HasPrefix(source, "::") || rustAbsoluteUseGroupItem.MatchString(source)
 				for _, binding := range uses {
 					addRustAlias(idx.inlineUses, rustScopedOwner{scope, binding.local}, rustAliasEntry{source: binding.source, ambiguous: absolute})
+				}
+			}
+			if edge.Meta["rust_use_scope_kind"] == "fn" && len(uses) != 0 {
+				if idx.blockUses == nil {
+					idx.blockUses = make(map[rustBlockUseKey]rustAliasEntry)
+				}
+				function, _ := edge.Meta["rust_use_scope_name"].(string)
+				start, _ := metaIntValue(edge.Meta["rust_use_scope_start"])
+				for _, binding := range uses {
+					addRustAlias(idx.blockUses, rustBlockUseKey{repo, edge.From, function, start, binding.local}, rustAliasEntry{source: binding.source})
 				}
 			}
 			idx.uses[key] = append(idx.uses[key], uses...)

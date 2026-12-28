@@ -357,6 +357,7 @@ func (idx *rustScopeIndex) resolveRustAsyncChain(e *graph.Edge, caller *graph.No
 	}
 	target := idx.rustAsyncNextMethod(caller, current, terminal)
 	if target == nil {
+		idx.receiver = current.path
 		return ""
 	}
 	idx.set(graph.OriginASTResolved, 0.9, "async_chain")
