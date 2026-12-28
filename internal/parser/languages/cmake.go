@@ -16,6 +16,9 @@ import (
 // declares variables; `include(...)` and `add_subdirectory(...)`
 // are imports. Any other command is a call of a function or a macro,
 // unless it is one of CMake's own.
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
 	cmakeFunctionRe      = regexp.MustCompile(`(?mi)^[ \t]*function\s*\(\s*([A-Za-z_][\w-]*)`)
 	cmakeMacroRe         = regexp.MustCompile(`(?mi)^[ \t]*macro\s*\(\s*([A-Za-z_][\w-]*)`)

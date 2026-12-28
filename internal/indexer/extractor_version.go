@@ -62,6 +62,8 @@ var extractorVersions = map[string]int{
 	"tact":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"cairo":      2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"move":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"apex":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"v":          2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"stata":      2,  // a program is a function also when `capture program drop` comes before it, and calls of the programs in a file are recorded (was: unversioned, the implicit baseline 1)
 	"swift":      4,  // dotted generic calls with value arguments emit call edges (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls)
 	"java":       9,  // untyped class calls keep the receiver name for incremental resolution (was: records have a type node, component fields and compact constructors, and their members and implements clause belong to them (was: contract shapes: a JAX-RS parameter bound to the path, query, headers or context is not the request body (was: constructors, fields and methods of enums and records belong to their own type rather than an outer class (was: methods of a top-level record carry their record as the receiver (was: a type name with a leading underscore (`@_Internal`) passes the case test; parameter scope evidence and class ownership of extends/implements references; HTTP client consumers record host/external metadata and skip unresolved dynamic root calls)))))
@@ -77,7 +79,7 @@ var extractorVersions = map[string]int{
 	"makefile":   2,  // the same recipe call eight lines apart keeps both call edges
 	"batch":      2,  // a jump behind `if`, `else`, `do`, `&` or `|` is linked, and labels match without regard to case (was: unversioned, the implicit baseline 1)
 	"protobuf":   2,  // messages and enums declared inside a message are indexed, under the name of the message around them
-	"cmake":      2,  // calls of functions and macros are recorded, and text in strings and bracket comments is no code (was: unversioned, the implicit baseline 1)
+	"cmake":      2,  // a declaration after a blank line starts at its own line; calls of functions and macros are recorded, and text in strings and bracket comments is no code (was: unversioned, the implicit baseline 1)
 	"sql":        4,  // retain schema-qualified routine identity and overloads for SQL call sites (was: split qualified quoted table names)
 	"nelua":      1,  // initial Tree-sitter extractor
 	"julia":      3,  // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
@@ -307,6 +309,11 @@ var extractorSaltExtLang = map[string]string{
 	".rakutest": "raku",
 	".p6":       "raku",
 	".pm6":      "raku",
+	".cls":     "apex",
+	".trigger": "apex",
+	".apex":    "apex",
+	".v":       "v",
+	".vsh":     "v",
 }
 
 // ExtractorLangForFile returns the primary extractor-staleness language key for a
