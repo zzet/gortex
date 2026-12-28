@@ -109,17 +109,9 @@ func emitRustAsyncSpawns(ownerID string, body *sitter.Node, src []byte, filePath
 	})
 }
 
-func walkRustNodes(n *sitter.Node, visit func(*sitter.Node) bool) {
-	if n == nil {
-		return
-	}
-	if !visit(n) {
-		return
-	}
-	for i, _nc := 0, int(n.NamedChildCount()); i < _nc; i++ {
-		walkRustNodes(n.NamedChild(i), visit)
-	}
-}
+// walkRustNodes visits n and its named descendants in source order; a visit that
+// returns false skips the descendants of that node.
+func walkRustNodes(n *sitter.Node, visit func(*sitter.Node) bool) { n.WalkNamed(visit) }
 
 func rustCallTargetName(call *sitter.Node, src []byte) string {
 	fn := call.ChildByFieldName("function")

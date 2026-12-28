@@ -205,6 +205,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	defer tree.Close()
 
 	root := tree.RootNode()
+	root.IndexNamed() // the passes below walk the whole tree many times
 	checked, parseErrors := parser.ParseErrorVerdict(root)
 	if projSrc != nil && (!checked || parseErrors != 0) {
 		vIncomplete = true
@@ -531,8 +532,11 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	}
 
 	sharedCallNames := rustSharedCallNames(calls)
-	assertedArc := emitRustAssertedFields(root, funcRanges, filePath, src, result)
-	applyRustProjections(calls, root, src)
+	// Each of the passes below walks the whole tree; none keeps a node, so the
+	// next one reuses its wrappers.
+	var assertedArc map[rustAssertArcSite]string
+	root.WithScratch(func() { assertedArc = emitRustAssertedFields(root, funcRanges, filePath, src, result) })
+	root.WithScratch(func() { applyRustProjections(calls, root, src) })
 	parentGlobNames, parentGlob := rustParentGlobImports(root, src)
 	type selectorSite struct {
 		line int
@@ -666,12 +670,14 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 	// casts, path / static access, derive attributes) the declaration-only
 	// type-use pass above does not cover. Owner attribution reuses the same
 	// funcRanges line map (file-node fallback).
-	emitRustMacroModules(root, filePath, fileID, src, result, seen)
-	emitRustReferenceForms(root, funcRanges, fileID, filePath, src, result)
-	module := collectRustStdModule(root, funcRanges, src)
-	emitRustVariantUses(root, fileID, filePath, module, result)
-	emitRustVariantImportedUses(root, fileID, filePath, module, result)
-	emitRustStdCalls(root, funcRanges, filePath, module, result)
+	root.WithScratch(func() { emitRustMacroModules(root, filePath, fileID, src, result, seen) })
+	root.WithScratch(func() { emitRustReferenceForms(root, funcRanges, fileID, filePath, src, result) })
+	root.WithScratch(func() {
+		module := collectRustStdModule(root, funcRanges, src) // keeps the nodes of the functions
+		root.WithScratch(func() { emitRustVariantUses(root, fileID, filePath, module, result) })
+		root.WithScratch(func() { emitRustVariantImportedUses(root, fileID, filePath, module, result) })
+		root.WithScratch(func() { emitRustStdCalls(root, funcRanges, filePath, module, result) })
+	})
 
 	// Verus metadata: stamp mode/contract clauses (recovered from
 	// the original token trees) onto the nodes the ordinary walk
@@ -691,8 +697,8 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		fileNode.Meta["parse_health"] = "partial"
 	}
 
-	captureValueRefCandidates(result, root, filePath, src)
-	captureFnValueCandidates(result, root, filePath, src)
+	root.WithScratch(func() { captureValueRefCandidates(result, root, filePath, src) })
+	root.WithScratch(func() { captureFnValueCandidates(result, root, filePath, src) })
 	return result, nil
 }
 
