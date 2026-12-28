@@ -149,3 +149,20 @@ func TestFSharpExtractor_TypeNameAfterRecovery(t *testing.T) {
 		})
 	}
 }
+
+// A conditional directive inside a block comment is part of the comment and
+// must not take the declaration around it.
+func TestFSharpExtractor_DirectiveInsideBlockComment(t *testing.T) {
+	src := []byte("module M\n\nlet v =\n(*\n#if DEBUG\n()\n#endif\n*)\n    42\n")
+
+	res, err := NewFSharpExtractor().Extract("m.fs", src)
+	require.NoError(t, err)
+
+	var names []string
+	for _, n := range res.Nodes {
+		if n.Kind == graph.KindFunction {
+			names = append(names, n.Name)
+		}
+	}
+	assert.Equal(t, []string{"v"}, names)
+}

@@ -3,7 +3,7 @@ package languages
 import (
 	"regexp"
 
-	fsharpforest "github.com/alexaandru/go-sitter-forest/fsharp"
+	fsharp "github.com/gortexhq/tree-sitter-fsharp/bindings/go"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
@@ -25,7 +25,7 @@ type FSharpExtractor struct {
 
 func NewFSharpExtractor() *FSharpExtractor {
 	return &FSharpExtractor{
-		forest: forest.New("fsharp", []string{".fs", ".fsi", ".fsx"}, fsharpforest.GetLanguage, fsharpforest.GetQuery),
+		forest: forest.New("fsharp", []string{".fs", ".fsi", ".fsx"}, fsharp.Language, nil),
 	}
 }
 

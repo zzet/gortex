@@ -19,7 +19,6 @@ import (
 	dforest "github.com/alexaandru/go-sitter-forest/d"
 	elispforest "github.com/alexaandru/go-sitter-forest/elisp"
 	fortranforest "github.com/alexaandru/go-sitter-forest/fortran"
-	fsharpforest "github.com/alexaandru/go-sitter-forest/fsharp"
 	gdscriptforest "github.com/alexaandru/go-sitter-forest/gdscript"
 	groovyforest "github.com/alexaandru/go-sitter-forest/groovy"
 	hareforest "github.com/alexaandru/go-sitter-forest/hare"
@@ -46,6 +45,7 @@ import (
 	vimforest "github.com/alexaandru/go-sitter-forest/vim"
 	zigforest "github.com/alexaandru/go-sitter-forest/zig"
 	erlanggrammar "github.com/gortexhq/tree-sitter-erlang/bindings/go"
+	fsharpgrammar "github.com/gortexhq/tree-sitter-fsharp/bindings/go"
 	rescriptgrammar "github.com/gortexhq/tree-sitter-rescript/bindings/go"
 
 	"github.com/zzet/gortex/internal/parser"
@@ -251,7 +251,7 @@ contract Greeter with T {
 (defvar greeting "hi")
 (defmacro when-bind (b &rest body) (list 'let b body))
 `},
-		{"fsharp", fsharpforest.GetLanguage, `module M
+		{"fsharp", fsharpgrammar.Language, `module M
 open System
 type Point = { x: int; y: int }
 let hello () = printfn "hi"
