@@ -434,7 +434,8 @@ func containsIdentifierBounded(text, query []byte) bool {
 		if leftOK && rightOK {
 			return true
 		}
-		offset = start + len(query)
+		// A rejected occurrence can overlap a valid one. Advance only one byte.
+		offset = start + 1
 	}
 	return false
 }
