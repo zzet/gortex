@@ -305,8 +305,8 @@ const launchdPlistTemplate = `<?xml version="1.0" encoding="UTF-8"?>
 // malformed, unloadable plist.
 //
 // Unit files are rendered with fmt, not text/template: executing a template
-// looks fields up by reflection, which makes the linker keep every exported
-// method of every reachable type (see scripts/ci-dumpdep).
+// looks methods up by name through reflection, which makes the linker keep
+// every exported method of every reachable type.
 func renderLaunchdPlist(label, exe, logPath string, env []serviceEnvVar) string {
 	var vars strings.Builder
 	for _, e := range env {
