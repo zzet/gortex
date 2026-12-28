@@ -186,6 +186,11 @@ func (r *Resolver) pythonCallModuleInRepo(e *graph.Edge, importPath, callerRepo 
 // pypi.
 const pythonFirstPartyImportMeta = "py_first_party_import"
 
+type pythonDottedImportResult struct {
+	to         string
+	firstParty bool
+}
+
 // resolvePythonDottedImport binds the statement-level import edge of a dotted
 // Python module (`import a.b`, `from a.b import f`) to the module's file in
 // the caller's repository: `a/b/__init__.py` or `a/b.py`, preferred in that
@@ -204,11 +209,6 @@ const pythonFirstPartyImportMeta = "py_first_party_import"
 // count, as Python takes an installed package before it (`flask/app.py` with
 // examples for flask). A standard-library top-level name, a relative or
 // slash-shaped path, and a call without the directory index return neither.
-type pythonDottedImportResult struct {
-	to         string
-	firstParty bool
-}
-
 func (r *Resolver) resolvePythonDottedImport(module, callerRepo string) (to string, firstParty bool) {
 	if strings.HasPrefix(module, ".") || !isDottedPythonModule(module) || !r.ensurePendingDirIndex() {
 		return "", false
