@@ -338,7 +338,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		if got, want := merkleSaltFor("schema.ex"), policySalt+"|elixir@3"; got != want {
 			t.Errorf("Elixir extractor salt = %q, want %q", got, want)
 		}
-		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@3"; got != want {
+		if got, want := merkleSaltFor("model.rb"), policySalt+"|ruby@4"; got != want {
 			t.Errorf("Ruby extractor salt = %q, want %q", got, want)
 		}
 		// Previous JS/TS rows lack evidence of directly named exports.
@@ -357,7 +357,7 @@ func TestStaleLangsDetection(t *testing.T) {
 			"App.astro":    policySalt + "|astro@9",
 			"model.py":     policySalt + "|python@16",
 			"model.pyi":    policySalt + "|python@16",
-			"Model.java":   policySalt + "|java@8",
+			"Model.java":   policySalt + "|java@9",
 			"Client.kt":    policySalt + "|kotlin@5",
 			"app.dart":     policySalt + "|dart@3",
 			"Client.swift": policySalt + "|swift@4",
