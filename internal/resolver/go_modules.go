@@ -21,7 +21,7 @@ func (r *Resolver) SetGoModules(modules map[string]string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.goModules = maps.Clone(modules)
-	r.goModulePaths = indexGoModulePaths(modules)
+	r.goModulePaths, r.goModuleRepos = indexGoModulePaths(modules), indexGoModuleRepos(modules)
 }
 
 // SetCrossWorkspaceDepLookup installs the same boundary policy used by the
@@ -49,7 +49,7 @@ func (r *Resolver) refreshGoModules() {
 	if r.goModuleLookup != nil {
 		modules := r.goModuleLookup()
 		if !maps.Equal(modules, r.goModules) {
-			r.goModulePaths = indexGoModulePaths(modules)
+			r.goModulePaths, r.goModuleRepos = indexGoModulePaths(modules), indexGoModuleRepos(modules)
 		}
 		r.goModules = modules
 	}
@@ -107,7 +107,24 @@ func (r *Resolver) pendingGoModuleExtern(e *graph.Edge) bool {
 // It is all there is when e's source names none, as an argument does that is
 // the result of a call into another module.
 func (r *Resolver) recordingRepo(e *graph.Edge) string {
-	if prefix := graph.RepoPrefixOfID(e.FilePath); r.goModules[prefix] != "" {
+	return r.goModuleRepos.recording(e)
+}
+
+// goModuleRepos are the repositories with a go.mod, in the root or below.
+type goModuleRepos map[string]bool
+
+func indexGoModuleRepos(modules map[string]string) goModuleRepos {
+	repos := make(goModuleRepos)
+	for folder, module := range modules {
+		if repo, _, _ := strings.Cut(folder, "/"); module != "" {
+			repos[repo] = true
+		}
+	}
+	return repos
+}
+
+func (repos goModuleRepos) recording(e *graph.Edge) string {
+	if prefix := graph.RepoPrefixOfID(e.FilePath); repos[prefix] {
 		return prefix
 	}
 	return ""
@@ -124,23 +141,27 @@ func (r *Resolver) resolveGoModuleExtern(e *graph.Edge, importPath, callerRepo s
 	if !strings.HasSuffix(e.FilePath, ".go") {
 		return false
 	}
-	replacement, replaced := goModuleReplacementFor(r.goModuleReplacements, callerRepo, importPath)
-	match := goModulePreciseLocal(r.goModules, importPath, candidates, callerRepo, replacement.Directory)
+	own := callerRepo
+	if own == "" {
+		own = r.recordingRepo(e)
+	}
+	replacement, replaced := goModuleReplacementFor(r.goModuleReplacements, own, importPath)
+	match := goModulePreciseLocal(r.goModules, r.goModulePaths, importPath, candidates, own, replacement.Directory)
 	if match.node == nil && replaced {
 		return false
 	}
 	if match.node == nil && r.pendingGoModuleExtern(e) {
 		var remote []*graph.Node
 		for _, candidate := range candidates {
-			if candidate.RepoPrefix != callerRepo {
+			if candidate.RepoPrefix != own {
 				remote = append(remote, candidate)
 			}
 		}
 		match = goModuleCandidate(r.goModules, r.goModulePaths, importPath, remote,
-			callerRepo, candidateWorkspaceID(r.cachedGetNode(e.From)), r.crossWorkspaceLookup)
+			own, candidateWorkspaceID(r.cachedGetNode(e.From)), r.crossWorkspaceLookup)
 	} else if match.node == nil {
 		match = goModuleCandidate(r.goModules, r.goModulePaths, importPath, candidates,
-			callerRepo, candidateWorkspaceID(r.cachedGetNode(e.From)), r.crossWorkspaceLookup)
+			own, candidateWorkspaceID(r.cachedGetNode(e.From)), r.crossWorkspaceLookup)
 	}
 	if match.node == nil {
 		return false
@@ -281,8 +302,9 @@ func (r *Resolver) goFolderInRepo(repo, folder string) bool {
 	return false
 }
 
-func goModulePreciseLocal(modules map[string]string, importPath string, candidates []*graph.Node, callerRepo, replacementDir string) goModuleMatch {
+func goModulePreciseLocal(modules map[string]string, paths goModulePathIndex, importPath string, candidates []*graph.Node, callerRepo, replacementDir string) goModuleMatch {
 	ownModule := modules[callerRepo]
+	nestedDir := paths.nestedDir(importPath, callerRepo)
 	ownDir := ""
 	ownSelector := ownModule != "" && (importPath == ownModule || strings.HasPrefix(importPath, ownModule+"/"))
 	if ownSelector {
@@ -298,6 +320,9 @@ func goModulePreciseLocal(modules map[string]string, importPath string, candidat
 			}
 			ownDir = callerRepo + rel
 		}
+	}
+	if nestedDir != "" {
+		ownSelector, ownDir = true, nestedDir
 	}
 	var exact, fallback *graph.Node
 	exactCount := 0
@@ -337,7 +362,7 @@ func goModulePreciseLocal(modules map[string]string, importPath string, candidat
 }
 
 func goModuleCandidate(modules map[string]string, paths goModulePathIndex, importPath string, candidates []*graph.Node, callerRepo, sourceWS string, lookup CrossWorkspaceDepLookup) goModuleMatch {
-	if match := goModulePreciseLocal(modules, importPath, candidates, callerRepo, ""); match.node != nil {
+	if match := goModulePreciseLocal(modules, paths, importPath, candidates, callerRepo, ""); match.node != nil {
 		return match
 	}
 	own := paths.nested(importPath, callerRepo)
@@ -551,6 +576,26 @@ func (paths goModulePathIndex) nested(importPath, repo string) string {
 		}
 	}
 	return ""
+}
+
+// nestedDir returns the folder of importPath's package if it belongs to a nested
+// module of repo. A copy of a module that a repository has in its root doesn't
+// count: without a replace directive, an import doesn't mean the copy.
+func (paths goModulePathIndex) nestedDir(importPath, repo string) string {
+	module := paths.nested(importPath, repo)
+	if module == "" || module != paths.longest(importPath) || paths.root(module) {
+		return ""
+	}
+	dir := ""
+	for _, folder := range paths[module] {
+		if strings.HasPrefix(folder, repo+"/") {
+			if dir != "" {
+				return "" // declared twice
+			}
+			dir = folder + strings.TrimPrefix(importPath, module)
+		}
+	}
+	return dir
 }
 
 func trackedGoImport(paths goModulePathIndex, importPath string) bool {

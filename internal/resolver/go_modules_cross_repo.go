@@ -13,7 +13,7 @@ import (
 
 func (cr *CrossRepoResolver) SetGoModules(modules map[string]string) {
 	cr.goModules = maps.Clone(modules)
-	cr.goModulePaths = indexGoModulePaths(modules)
+	cr.goModulePaths, cr.goModuleRepos = indexGoModulePaths(modules), indexGoModuleRepos(modules)
 }
 
 func (cr *CrossRepoResolver) resolveGoExtern(e *graph.Edge, spec string, stats *CrossRepoStats) (demotedGoFile string) {
@@ -22,7 +22,11 @@ func (cr *CrossRepoResolver) resolveGoExtern(e *graph.Edge, spec string, stats *
 		stats.Unresolved++
 		return ""
 	}
-	match := cr.goModuleCandidate(spec[:sep], cr.cachedFindNodesByName(spec[sep+2:]), cr.callerRepoPrefix(e), cr.callerWorkspaceID(e))
+	caller := cr.callerRepoPrefix(e)
+	if caller == "" {
+		caller = cr.goModuleRepos.recording(e)
+	}
+	match := cr.goModuleCandidate(spec[:sep], cr.cachedFindNodesByName(spec[sep+2:]), caller, cr.callerWorkspaceID(e))
 	if match.node == nil {
 		if isStdlibLike(spec[:sep]) && !trackedGoImport(cr.goModulePaths, spec[:sep]) {
 			e.To = graph.StubID(cr.callerRepoPrefix(e), graph.StubKindStdlib, spec[:sep], spec[sep+2:])
@@ -192,6 +196,9 @@ func (cr *CrossRepoResolver) retryGoModuleDeps(ctx context.Context, stats *Cross
 		caller := ""
 		if source != nil {
 			caller = source.RepoPrefix
+		}
+		if caller == "" {
+			caller = cr.goModuleRepos.recording(e)
 		}
 		key := [3]string{importPath, caller, candidateWorkspaceID(source)}
 		admits, known := admitted[key]
@@ -479,6 +486,9 @@ func (cr *CrossRepoResolver) resolveGoModuleEdgesLocked(edges []*graph.Edge, sta
 		if source != nil {
 			caller = source.RepoPrefix
 		}
+		if caller == "" {
+			caller = cr.goModuleRepos.recording(e)
+		}
 		key := [2]string{spec[sep+2:], caller}
 		candidates, known := names[key]
 		if !known {
@@ -720,7 +730,7 @@ func (cr *CrossRepoResolver) SetGoModuleReplacements(replacements map[string][]G
 
 func (cr *CrossRepoResolver) goModuleCandidate(importPath string, candidates []*graph.Node, caller, workspace string) goModuleMatch {
 	replacement, replaced := goModuleReplacementFor(cr.goModuleReplacements, caller, importPath)
-	if match := goModulePreciseLocal(cr.goModules, importPath, candidates, caller, replacement.Directory); match.node != nil {
+	if match := goModulePreciseLocal(cr.goModules, cr.goModulePaths, importPath, candidates, caller, replacement.Directory); match.node != nil {
 		return match
 	}
 	if replaced {

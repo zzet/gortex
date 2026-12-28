@@ -842,6 +842,7 @@ type Resolver struct {
 
 	goModules                 map[string]string // folder of a go.mod in the graph → module path
 	goModulePaths             goModulePathIndex
+	goModuleRepos             goModuleRepos
 	goModuleReplacements      map[string][]GoModuleReplacement
 	goModuleReplacementLookup func() map[string][]GoModuleReplacement
 	crossWorkspaceLookup      CrossWorkspaceDepLookup
@@ -6054,12 +6055,7 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 	}
 	// A configured module may not be visible in this repository's cold
 	// shadow yet. Preserve its symbol for the whole-store cross-repo pass.
-	// The shadow has the package if a nested module of the repository owns it,
-	// unless that is a copy of a module that another repository has in its root.
-	ownPackage := func(c *graph.Node) bool {
-		return c.RepoPrefix == callerRepo && goPackageLevelKind(c.Kind) && goOwnership.ownership(c.ID, c.RepoPrefix, c.FilePath, c) == GoPackageOwnershipExact
-	}
-	if r.pendingGoModuleExtern(e) && (r.goModulePaths.root(r.goModulePaths.longest(importPath)) || !slices.ContainsFunc(candidates, ownPackage)) {
+	if r.pendingGoModuleExtern(e) {
 		r.noteDeferredGoModuleEdge(e)
 		stats.Unresolved++
 		return

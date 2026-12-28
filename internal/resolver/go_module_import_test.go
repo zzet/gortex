@@ -130,3 +130,43 @@ func TestMethodCallLeavesOtherRepositoryStdlib(t *testing.T) {
 		t.Fatalf("the method call leads to %s, want it open", row.To)
 	}
 }
+
+// A field passed as an argument has no node that names its repository. The file
+// does, also when the repository has no go.mod in its root.
+func TestGoArgumentStaysInItsCheckoutWithoutARootModule(t *testing.T) {
+	const spec = "example.net/api"
+	modules := map[string]string{"app/api": spec, "app@task/api": spec}
+	for _, route := range []string{"master", "cross-repo"} {
+		t.Run(route, func(t *testing.T) {
+			g := graph.New()
+			var nodes []*graph.Node
+			for _, repo := range []string{"app", "app@task"} {
+				for _, name := range []string{"main.go", "api/api.go"} {
+					id := repo + "/" + name
+					nodes = append(nodes, &graph.Node{ID: id, Name: name, Kind: graph.KindFile, RepoPrefix: repo, FilePath: id, Language: "go"})
+				}
+				id := repo + "/api/api.go"
+				nodes = append(nodes, &graph.Node{ID: id + "::Take", Name: "Take", Kind: graph.KindFunction, RepoPrefix: repo, FilePath: id, Language: "go"})
+			}
+			g.AddBatch(nodes, nil)
+			for _, repo := range []string{"app", "app@task"} {
+				g.AddEdge(&graph.Edge{From: repo + "/unresolved::*.Size", To: "unresolved::extern::" + spec + "::Take", Kind: graph.EdgeArgOf, FilePath: repo + "/main.go", Line: 5})
+			}
+			if route == "master" {
+				r := New(g)
+				r.SetGoModules(modules)
+				r.ResolveAll()
+			} else {
+				cr := NewCrossRepo(g)
+				cr.SetGoModules(modules)
+				cr.ResolveAll()
+			}
+			for e := range g.EdgesByKind(graph.EdgeArgOf) {
+				repo, _, _ := strings.Cut(e.FilePath, "/")
+				if n := g.GetNode(e.To); n != nil && n.RepoPrefix != repo {
+					t.Errorf("an argument in %s leads to %s", repo, e.To)
+				}
+			}
+		})
+	}
+}
