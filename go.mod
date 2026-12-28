@@ -159,7 +159,6 @@ require (
 	github.com/alexaandru/go-sitter-forest/rbs v1.9.1
 	github.com/alexaandru/go-sitter-forest/rego v1.9.0
 	github.com/alexaandru/go-sitter-forest/requirements v1.9.1
-	github.com/alexaandru/go-sitter-forest/rescript v1.9.1
 	github.com/alexaandru/go-sitter-forest/robot v1.9.4
 	github.com/alexaandru/go-sitter-forest/roc v1.9.6
 	github.com/alexaandru/go-sitter-forest/ron v1.9.0
@@ -239,6 +238,7 @@ require (
 	github.com/gortexhq/tree-sitter-nelua v0.1.2
 	github.com/gortexhq/tree-sitter-org-mode v0.1.0
 	github.com/gortexhq/tree-sitter-protobuf v0.1.0
+	github.com/gortexhq/tree-sitter-rescript v0.1.0
 	github.com/gortexhq/tree-sitter-sql v0.1.0
 	github.com/gortexhq/tree-sitter-swift v0.1.1-0.20261227224825-d70100e1adf9
 	github.com/jackc/pgx/v5 v5.14.0

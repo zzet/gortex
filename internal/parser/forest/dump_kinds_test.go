@@ -38,7 +38,6 @@ import (
 	powershellforest "github.com/alexaandru/go-sitter-forest/powershell"
 	pugforest "github.com/alexaandru/go-sitter-forest/pug"
 	racketforest "github.com/alexaandru/go-sitter-forest/racket"
-	rescriptforest "github.com/alexaandru/go-sitter-forest/rescript"
 	solidityforest "github.com/alexaandru/go-sitter-forest/solidity"
 	tactforest "github.com/alexaandru/go-sitter-forest/tact"
 	tclforest "github.com/alexaandru/go-sitter-forest/tcl"
@@ -47,6 +46,7 @@ import (
 	vimforest "github.com/alexaandru/go-sitter-forest/vim"
 	zigforest "github.com/alexaandru/go-sitter-forest/zig"
 	erlanggrammar "github.com/gortexhq/tree-sitter-erlang/bindings/go"
+	rescriptgrammar "github.com/gortexhq/tree-sitter-rescript/bindings/go"
 
 	"github.com/zzet/gortex/internal/parser"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
@@ -293,7 +293,7 @@ block content
   <p>Hi {{ $name }}</p>
 @endsection
 `},
-		{"rescript", rescriptforest.GetLanguage, `module M = {
+		{"rescript", rescriptgrammar.Language, `module M = {
   type point = { x: int, y: int }
   let hello = () => Js.log("hi")
   let add = (a, b) => a + b
