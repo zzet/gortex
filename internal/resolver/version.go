@@ -165,6 +165,8 @@ import (
 // Rust links retain their qualified owner and import scope.
 // A bare Kotlin call of a function that the file imports by name binds to that
 // function, and to no other one of the name.
+// A member of a Rust impl block or a Swift extension belongs to the type in
+// another file that the block names, if only one type fits.
 const ResolutionSemanticsVersion = 41
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two

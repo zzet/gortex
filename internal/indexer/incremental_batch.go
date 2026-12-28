@@ -2462,15 +2462,17 @@ func planIncomingRestub(
 	var carried []*graph.Edge
 	var renamedCallerSet map[string]struct{}
 	carriedSeen := make(map[*graph.Edge]struct{})
-	var freshNodes []*graph.Node
+	var priorNodes, freshNodes []*graph.Node
 	saved := make(map[string]*parser.ExtractionResult, len(stages))
 	for _, stage := range stages {
+		priorNodes = append(priorNodes, stage.priorNodes...)
 		freshNodes = append(freshNodes, extractionNodes(stage.result)...)
 		saved[stage.graphPath] = stage.result
 	}
-	typeOwners := newGoTypeOwners(g, evicted, freshNodes)
+	typeOwners := newGoTypeOwners(g, evicted, priorNodes, freshNodes)
 	stated := statedSharedAnnotations(stages)
 	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
+	reindexes = append(reindexes, typeOwners.membersOfNamesakes()...)
 	reindexes = append(reindexes, usesOfAddedFields(g, evicted, freshNodes, callerSurvives)...)
 	rustRenames := resolver.RustRenames(saved)
 	frontiers := make([]restubFrontier, len(stages))
@@ -2715,7 +2717,7 @@ func planIncomingRestub(
 					// it holds while the identity does, whatever its contract.
 					// A tests edge follows its call instead: when that is
 					// decided again, so is the edge.
-					if _, survives := frontier.survivingIDs[node.ID]; survives {
+					if _, survives := frontier.survivingIDs[node.ID]; survives && !typeOwners.movedInFile(edge, node) {
 						if _, duplicate := carriedSeen[edge]; !duplicate && (edge.Kind != graph.EdgeTests || !restub) {
 							carriedSeen[edge] = struct{}{}
 							carried = append(carried, edge)

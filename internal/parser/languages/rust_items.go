@@ -138,6 +138,9 @@ func emitRustTypeAlias(def *sitter.Node, name, filePath, fileID string, src []by
 		"visibility":  rustVisibility(def, src),
 		"type_flavor": "alias",
 	}
+	if findEnclosingRustContainer(def, "impl_item") != nil {
+		meta["rust_in_impl"] = true // no path leads to it, unlike to a type of the module
+	}
 	if t := def.ChildByFieldName("type"); t != nil {
 		target := strings.TrimSpace(t.Content(src))
 		meta["aliases"] = target

@@ -610,6 +610,7 @@ type Resolver struct {
 	rustReexports map[string][]string // the paths that a file re-exports, under the same lock
 	rustLibraries rustLibraryNames    // under the same lock
 	rustExamples  rustExampleCache    // Cargo example target keys, cleared with the lookup caches
+	swiftPackages map[string]bool     // manifests looked for, under the same lock
 
 	nodesByName     map[string][]*graph.Node
 	nodesByQualName map[string][]*graph.Node
@@ -5851,6 +5852,8 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		r.resolvePythonRelativeImport(e, strings.TrimPrefix(target, "pyrel::"), stats)
 	case strings.HasPrefix(target, "import::"):
 		r.resolveImport(e, strings.TrimPrefix(target, "import::"), stats)
+	case ownedInOtherFile(e):
+		r.resolveMemberOwner(e, target, stats)
 	case strings.HasPrefix(target, "extern::"):
 		// Package-qualified call (json.NewEncoder): the parser attached
 		// the full import path + symbol so we don't have to guess a

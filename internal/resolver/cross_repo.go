@@ -2166,6 +2166,9 @@ func (cr *CrossRepoResolver) resolveEdge(e *graph.Edge, stats *CrossRepoStats, b
 		} else {
 			stats.Unresolved++
 		}
+	case ownedInOtherFile(e):
+		// A member belongs to a type of its own repository, or to none.
+		stats.Unresolved++
 	case e.Kind == graph.EdgeExtends || e.Kind == graph.EdgeImplements || e.Kind == graph.EdgeComposes:
 		// Type-hierarchy edges never resolve to a function/method.
 		// CrossRepoResolver has no type-only resolution path, and a

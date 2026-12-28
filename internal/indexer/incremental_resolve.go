@@ -339,14 +339,14 @@ func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) 
 func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
 	fresh, _ = storedExtractionIdentities(fresh, nil)
 	type declaration struct {
-		kind           graph.NodeKind
-		receiver, name string
+		kind                  graph.NodeKind
+		receiver, name, place string
 	}
 	counts := make(map[declaration]int)
 	count := func(nodes []*graph.Node, step int) {
 		for _, n := range nodes {
 			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
-				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name}] += step
+				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name, typePlace(n)}] += step
 			}
 		}
 	}
@@ -355,6 +355,18 @@ func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
 	for d, n := range counts {
 		if n > 0 {
 			names[d.name] = struct{}{}
+		}
+	}
+	// Two types of a name can also swap their places, and with them their IDs.
+	places := make(map[string]string)
+	for _, n := range prior {
+		if namesItsOwner(n) {
+			places[n.ID] = typePlace(n)
+		}
+	}
+	for _, n := range fresh {
+		if place, known := places[n.ID]; known && place != typePlace(n) {
+			names[n.Name] = struct{}{}
 		}
 	}
 }
@@ -903,6 +915,7 @@ type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
 	rustChainRoot                                     string
 	storeBinding, refContext, csharpReceiver          string
+	swiftImports                                      string
 	rustParentGlob                                    bool
 	// Resolution replaces the extern target with a node ID. Keep the Python
 	// import path so a different module's same-named symbol gets a fresh lookup.
@@ -925,6 +938,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
 		csharpReceiver:   csharpReceiver(e),
+		swiftImports:     stringMeta(e.Meta, "swift_imports"),
 		pythonImport:     stringMeta(e.Meta, "py_import_path"),
 		pythonAttr:       e.Meta["py_import_attr"] == true,
 		rustParentGlob:   e.Meta["rust_parent_glob"] == true,
@@ -958,7 +972,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.csharpReceiver, q.pythonImport} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.rustChainRoot, q.storeBinding, q.refContext, q.csharpReceiver, q.pythonImport, q.swiftImports} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}
