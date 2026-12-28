@@ -103,6 +103,7 @@ var extractorVersions = map[string]int{
 	"markdown":   4,  // link syntax inside a code span is literal and emits no edge; a link around an image keeps its own target, so badge links reach the page they point to (was: relative path links are marked so the resolver binds them to the linked file)
 	"orgmode":    2,  // an explicit relative file: link is marked so the resolver binds it to the linked file (was: unversioned, the implicit baseline 1)
 
+	"shader":       2, // calls are recorded with their function, a declaration has its own start and end, HLSL resources and interface blocks are indexed, and comments give nothing (was: unversioned, the implicit baseline 1)
 	"coffeescript": 2, // a function whose default value has parentheses, such as `f = (a, b = (1)) -> a`, is a function, and `f = (g (x) -> x)` is not (was: unversioned, the implicit baseline 1)
 
 	// Config files: node metadata (signatures, search signatures) now has
@@ -194,6 +195,19 @@ var extractorSaltExtLang = map[string]string{
 	".tact":   "tact",
 	".cairo":  "cairo",
 	".move":   "move",
+	".glsl":   "shader",
+	".vert":   "shader",
+	".frag":   "shader",
+	".geom":   "shader",
+	".comp":   "shader",
+	".tesc":   "shader",
+	".tese":   "shader",
+	".hlsl":   "shader",
+	".fx":     "shader",
+	".fxh":    "shader",
+	".hlsli":  "shader",
+	".vsh":    "shader",
+	".psh":    "shader",
 	".ahk":    "autohotkey",
 	".ahkl":   "autohotkey",
 	".ah2":    "autohotkey",
