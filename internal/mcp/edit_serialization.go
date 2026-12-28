@@ -37,8 +37,9 @@ var mutationPathLocks = struct {
 }{byPath: make(map[string]*mutationPathLock)}
 
 type mutationPathLock struct {
-	token chan struct{}
-	refs  int
+	token      chan struct{}
+	refs       int
+	lastCommit uint64
 }
 
 // mutationReindexOutcome is the complete freshness state produced after a disk
@@ -274,6 +275,34 @@ func acquireMutationPaths(ctx context.Context, paths []string) (context.Context,
 			}
 		})
 	}, nil
+}
+
+// The path lock already spans all sessions and remains registered while a
+// deferred projection retains a reference. Record physical commits even when
+// they have no projection, so an older parse can never replace a newer save.
+func noteProjectionPathCommit(path string, sequence uint64) {
+	mutationPathLocks.Lock()
+	defer mutationPathLocks.Unlock()
+	if entry := mutationPathLocks.byPath[path]; entry != nil && entry.lastCommit < sequence {
+		entry.lastCommit = sequence
+	}
+}
+
+func retainProjectionPathCommit(path string, sequence uint64) *mutationPathLock {
+	mutationPathLocks.Lock()
+	defer mutationPathLocks.Unlock()
+	entry := mutationPathLocks.byPath[path]
+	if entry == nil || entry.lastCommit != sequence {
+		return nil
+	}
+	entry.refs++
+	return entry
+}
+
+func projectionPathCommitCurrent(path string, entry *mutationPathLock, sequence uint64) bool {
+	mutationPathLocks.Lock()
+	defer mutationPathLocks.Unlock()
+	return mutationPathLocks.byPath[path] == entry && entry.lastCommit == sequence
 }
 
 func releaseMutationPathRef(path string, entry *mutationPathLock) {

@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"path/filepath"
+	"time"
 	"weak"
 
 	"github.com/zeebo/blake3"
@@ -53,6 +54,73 @@ func (s *Server) publishCommittedFileProjection(ctx context.Context, record *mut
 	record.fileReason = reason
 	record.readbackExact = exact
 	record.mu.Unlock()
+	if entry == nil && prepared.late != nil {
+		s.publishLateCommittedFileProjection(record, prepared)
+	}
+}
+
+// A late parse is useful only for the very same committed file bytes, with
+// the original checkout/index owner. Acquire the same path lease as writers;
+// never restore a prior save when the newest save has no projection.
+func (s *Server) publishLateCommittedFileProjection(record *mutationCommitRecord, prepared *preparedFileProjection) {
+	record.mu.RLock()
+	sequence, committed := record.commitSeq, record.disk == mutationDiskCommitted
+	record.mu.RUnlock()
+	path, key := prepared.latePath, prepared.key
+	if !committed || pathkey.MutationKey(path) != key {
+		return
+	}
+	stamp, err := statDiskStamp(path)
+	if err != nil || stamp.info == nil || !stamp.info.Mode().IsRegular() {
+		return
+	}
+	retained := retainProjectionPathCommit(key, sequence)
+	if retained == nil {
+		return
+	}
+	registry := pendingFileProjections
+	go func() {
+		defer releaseMutationPathRef(key, retained)
+		projection := <-prepared.late
+		if projection == nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		unlock, err := acquireMutationPathKey(ctx, key)
+		if err != nil {
+			return
+		}
+		defer unlock()
+		if !projectionPathCommitCurrent(key, retained, sequence) ||
+			pathkey.MutationKey(path) != key ||
+			s.pickIndexerForPath(prepared.lateOwnerPath) != prepared.lateIndexer {
+			return
+		}
+		before, err := statDiskStamp(path)
+		if err != nil || !stamp.matches(before) {
+			return
+		}
+		files, err := source.NewFilesystemSource(filepath.Dir(path))
+		if err != nil {
+			return
+		}
+		raw, _, readErr := files.ReadRegularFile(ctx, filepath.Base(path), 1<<20)
+		files.Close()
+		after, statErr := statDiskStamp(path)
+		if readErr != nil || statErr != nil || !stamp.matches(after) ||
+			blake3.Sum256(raw) != prepared.rawHash || pathkey.MutationKey(path) != key {
+			return
+		}
+		entry := newProjectionEntry(path, prepared.lateIndexer.RepoPrefix(), projection, raw, 0, diskStamp{})
+		entry.contentSHA256 = prepared.contentSHA256
+		entry.size += 128
+		reason := publishPhysicalProjectionIn(registry, record, entry, after, nil)
+		record.mu.Lock()
+		record.fileReason = reason
+		record.readbackExact = true
+		record.mu.Unlock()
+	}()
 }
 
 func (record *mutationCommitRecord) attachFileProjection(response map[string]any) {
@@ -157,12 +225,16 @@ func observeProjectionLiveness(entry *projectionEntry, diagnostic *acknowledgeme
 // Bind accepted file facts to exactly this physical execution. Tombstones
 // carry no syntax verdict because no candidate source bytes were parsed.
 func publishPhysicalProjection(record *mutationCommitRecord, entry *projectionEntry, stamp diskStamp, ack *projectionAcknowledgement) string {
+	return publishPhysicalProjectionIn(pendingFileProjections, record, entry, stamp, ack)
+}
+
+func publishPhysicalProjectionIn(registry *pendingProjections, record *mutationCommitRecord, entry *projectionEntry, stamp diskStamp, ack *projectionAcknowledgement) string {
 	record.mu.RLock()
 	sequence := record.commitSeq
 	record.mu.RUnlock()
 	entry = entry.committedCopy(sequence, stamp)
-	holdProjectionForAcknowledgement(ack, pendingFileProjections, entry)
-	if err := pendingFileProjections.publish(entry); err != nil {
+	holdProjectionForAcknowledgement(ack, registry, entry)
+	if err := registry.publish(entry); err != nil {
 		if refusal, ok := err.(projectionRefusal); ok {
 			return string(refusal)
 		}
