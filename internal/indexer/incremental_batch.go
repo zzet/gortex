@@ -1038,6 +1038,7 @@ func (idx *Indexer) commitIncrementalStages(
 		stage.reuse, stage.priorPending = captureIncrementalStateFromView(
 			stage.priorNodes, view.outByNode, view.nodesByID,
 		)
+		waits := takePythonReexportWaits(stage.reuse)
 		if stage.resolutionStale {
 			stage.reuse, stage.priorPending = nil, nil
 			stage.metadataOnly = false
@@ -1075,6 +1076,7 @@ func (idx *Indexer) commitIncrementalStages(
 		if stage.reuse == nil || idx.forceReparseDropsResolutions(stage.absPath) {
 			reopened = append(reopened, stage.graphPath)
 		}
+		stage.reuse = putPythonReexportWaits(stage.reuse, waits)
 		pruneJSReuseForStage(stage.graphPath, stage.reuse, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result), nuxtCheck)
 		dropReuseOfAddedNames(stage.reuse, addedNames)
 		stage.priorPending = pendingWithoutAddedNames(stage.priorPending, addedNames)
@@ -1440,6 +1442,7 @@ func captureIncrementalStateFromView(
 				continue
 			}
 			notePythonImport(reuse, edge)
+			notePythonReexportWait(reuse, edge)
 			if graph.IsUnresolvedTarget(edge.To) {
 				prior := *edge
 				priorPending = append(priorPending, &prior)
@@ -1488,6 +1491,7 @@ func applyResolvedOutEdgesFromView(
 	// from-side placeholder move a batch triggers has to happen here too: the
 	// dataflow edges the extractor keyed from its placeholder at the same site
 	// take the bound source, as in a whole index.
+	carryPythonReexportWaits(edges, reuse)
 	resolver.RepointPlaceholderSourcesInBatch(edges, retargeted)
 	return reused
 }
@@ -1709,6 +1713,11 @@ func (idx *Indexer) commitStructuralIncrementalBatch(
 	}
 	bindingCallers = append(bindingCallers, idx.parkModuleDependents(changedDeltas, priorForwarders, markerBatch)...)
 	bindingCallers = append(bindingCallers, idx.parkPythonReexportDependents(reexportChanges, markerBatch)...)
+	woken, spelled := idx.wakePythonReexportDependents(reexportChanges, markerBatch)
+	bindingCallers = append(bindingCallers, woken...)
+	// The batch's own open references to a name a re-export brings back are
+	// no carry-over either, like those to a name declared anew.
+	priorPending = pendingWithoutAddedNames(priorPending, spelled)
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
 	sameRepoRenamed := filterSameRepoPaths(idx.repoPrefix, renamedCallers)
 	var rebound []string

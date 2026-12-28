@@ -385,6 +385,13 @@ type reparsePendingEnrichmentBatch struct {
 	// deletedNames are the stub keys of what each deleted file declared
 	// (withDeletedNames).
 	deletedNames map[string]resolver.DeclarationSurface
+	// pythonReexportAdded holds the names a reference can spell for what
+	// this mutation's __init__.py files re-export or define anew
+	// (wakePythonReexportDependents), and those of the references it parks
+	// for a changed or deleted re-export (parkPythonReexportDependents): an
+	// open reference to one is no carry-over, so the deferred catch-up does
+	// not skip it.
+	pythonReexportAdded map[string]struct{}
 	// First structural observation is independent of declaration eligibility:
 	// a C# visibility change or an empty pending set must still mark the file.
 	deferredResolverFiles map[string]struct{}

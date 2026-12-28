@@ -394,6 +394,14 @@ const (
 	PyReexportStubMeta = "py_reexport_stub"
 )
 
+// PyReexportWaits reports whether a reference on target to is bound to no
+// definition: still on its placeholder, or on an external terminal or
+// external-call node. One parked off a re-export keeps its stamps while it
+// waits, so a save that puts the re-export back finds it (#3062).
+func PyReexportWaits(to string) bool {
+	return IsUnresolvedTarget(to) || isExternalTargetID(to)
+}
+
 // AppendJSBinding encodes one identifier pair. Unrenamed bindings need only
 // one identifier; JS identifiers cannot contain whitespace or a colon.
 func AppendJSBinding(b *strings.Builder, local, original string) {

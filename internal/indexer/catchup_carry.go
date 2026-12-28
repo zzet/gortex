@@ -533,6 +533,7 @@ func (b *reparsePendingEnrichmentBatch) takeCarriedEvidence(from *reparsePending
 	b.deferredPriorDeclarations = from.deferredPriorDeclarations
 	b.deferredPriorPending = from.deferredPriorPending
 	b.deletedNames = from.deletedNames
+	b.pythonReexportAdded = from.pythonReexportAdded
 	b.deferredResolverFiles = from.deferredResolverFiles
 	b.deferredAffectedFiles = from.deferredAffectedFiles
 	b.npmConsumerFiles = from.npmConsumerFiles

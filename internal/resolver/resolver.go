@@ -5765,6 +5765,27 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 	// Resolution processes the edge now, whichever path binds it or leaves
 	// it unresolved: it no longer waits as a parked reference.
 	graph.ClearParkedPrevTo(e)
+	// A reference parked off a re-export keeps the re-export's stamps while
+	// it waits (graph.PyReexportWaits), so a save that puts the re-export
+	// back finds it (#3062). A bind through re-exports stamps its own; a bind
+	// to a definition any other way drops them.
+	if via, ok := e.Meta[graph.PyReexportViaMeta].(string); ok && graph.IsUnresolvedTarget(e.To) {
+		stub := e.Meta[graph.PyReexportStubMeta]
+		delete(e.Meta, graph.PyReexportViaMeta)
+		delete(e.Meta, graph.PyReexportStubMeta)
+		defer func() {
+			if !graph.PyReexportWaits(e.To) {
+				return
+			}
+			if e.Meta == nil {
+				e.Meta = make(map[string]any, 2)
+			}
+			e.Meta[graph.PyReexportViaMeta] = via
+			if stub != nil {
+				e.Meta[graph.PyReexportStubMeta] = stub
+			}
+		}()
+	}
 	var priorBinding, priorModule string
 	if e.Meta != nil {
 		if v, ok := e.Meta[graph.JSPendingBindingMeta]; ok {

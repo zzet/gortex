@@ -6,12 +6,14 @@ import (
 
 // PythonReexportChange is a save's change to the re-exports of one package
 // __init__ module: its file node (as saved, or as it was for a deleted file),
-// its re-exports before the save (graph.PyReexportsMeta) and the names whose
-// re-export changed.
+// its re-exports before the save (graph.PyReexportsMeta), the names whose
+// re-export changed or went away (Names), and the names the saved file
+// re-exports anew or differently (Added).
 type PythonReexportChange struct {
 	Init  *graph.Node
 	Prior map[string]any
 	Names []string
+	Added []string
 }
 
 // PythonReexportPriorTargets returns the definitions the changed names led to

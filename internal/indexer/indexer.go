@@ -6207,7 +6207,7 @@ func (idx *Indexer) indexFile(
 	// reverse graph on a transient parse failure. A failure that yields no
 	// symbols is not the same as a symbol genuinely deleted from source.
 	var abSnap *affectedBySnapshot
-	var reuseIdx map[reuseKey]*reuseVal
+	var reuseIdx, reexportWaits map[reuseKey]*reuseVal
 	var priorUnresolved []*graph.Edge
 	var priorDeclarations resolver.DeclarationSurface
 	var priorVis csharpVisibilityStamp
@@ -6221,6 +6221,7 @@ func (idx *Indexer) indexFile(
 		// (priorUnresolved). Together this makes a save re-resolve only the
 		// references it actually changed instead of the whole file.
 		reuseIdx, priorUnresolved, priorVis = captureIncrementalState(idx.graph, graphPath)
+		reexportWaits = takePythonReexportWaits(reuseIdx)
 		// The declaration surface the incoming leg compares against: which
 		// stub keys this save leaves with identical declarations.
 		priorDeclarations = resolver.DeclarationSurfaceOf(idx.graph.GetFileNodes(graphPath))
@@ -6334,6 +6335,7 @@ func (idx *Indexer) indexFile(
 	if reuseIdx == nil {
 		markerBatch.reopenFiles([]string{graphPath})
 	}
+	reuseIdx = putPythonReexportWaits(reuseIdx, reexportWaits)
 	pruneJSReuseForStage(graphPath, reuseIdx, priorNodes, result.Nodes, result.Edges, idx.nuxtBindingChecker())
 	addedNames := make(map[string]struct{})
 	collectAddedNames(addedNames, priorNodes, result.Nodes)
@@ -6376,6 +6378,8 @@ func (idx *Indexer) indexFile(
 	}
 	if change, ok := pythonReexportChange(graphPath, priorNodes, result.Nodes); ok {
 		bindingCallers = append(bindingCallers, idx.parkPythonReexportDependents([]resolver.PythonReexportChange{change}, markerBatch)...)
+		woken, _ := idx.wakePythonReexportDependents([]resolver.PythonReexportChange{change}, markerBatch)
+		bindingCallers = append(bindingCallers, woken...)
 	}
 	bindingCallers = append(bindingCallers, idx.parkReturnedImports(graphPath, priorNodes, result.Nodes, markerBatch)...)
 	idx.rebindParkedCalls(bindingCallers, markerBatch)

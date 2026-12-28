@@ -185,7 +185,9 @@ func (b *reparsePendingEnrichmentBatch) takeDeferredResolverEvidence() (map[stri
 		return nil, nil
 	}
 	prior, pending := b.withDeletedNames(b.deferredPriorDeclarations), b.deferredPriorPending
+	pending = pendingWithoutAddedNames(pending, b.pythonReexportAdded)
 	b.deferredPriorDeclarations, b.deferredPriorPending, b.deletedNames = nil, nil, nil
+	b.pythonReexportAdded = nil
 	b.deferredResolverFiles = nil
 	if len(prior) == 0 {
 		prior = nil

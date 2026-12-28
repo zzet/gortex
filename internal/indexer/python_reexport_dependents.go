@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -14,43 +15,55 @@ import (
 // pythonReexportChange is how a save changed the re-exports of a Python
 // package's __init__.py (graph.PyReexportsMeta on its file node), with the
 // re-exports it had before. A name counts as changed when its re-export was
-// removed or retargeted, or when a function or class of that name the file
-// defines was added or removed, or became or stopped being an overload stub:
-// the resolver prefers such a definition to the re-export. A save that leaves
-// both as they were has none.
+// added, removed or retargeted, or when a function or class of that name the
+// file defines was added or removed, or became or stopped being an overload
+// stub: the resolver prefers such a definition to the re-export. The names
+// the file re-exported before are parked (Names), the ones it re-exports now
+// wake the references parked for them (Added); a new or restored file has
+// only the latter. A save that leaves both as they were has none.
 func pythonReexportChange(file string, prior, fresh []*graph.Node) (resolver.PythonReexportChange, bool) {
 	if path.Base(file) != "__init__.py" {
 		return resolver.PythonReexportChange{}, false
 	}
 	before, after := pythonFileNode(prior, file), pythonFileNode(fresh, file)
-	priorReexports := pythonReexportsOf(before)
-	if len(priorReexports) == 0 {
-		return resolver.PythonReexportChange{}, false // nothing was bound through it
-	}
-	freshReexports := pythonReexportsOf(after)
+	priorReexports, freshReexports := pythonReexportsOf(before), pythonReexportsOf(after)
+	// A star import added next to the re-exports, or taken away, can make
+	// any of them ambiguous, or no longer.
 	starChanged := priorReexports[graph.PyReexportStar] != freshReexports[graph.PyReexportStar]
 	priorDefs, freshDefs := pythonModuleDefinitions(prior, file), pythonModuleDefinitions(fresh, file)
-	var names []string
-	for name, was := range priorReexports {
-		if name == graph.PyReexportStar {
-			continue
-		}
-		// A star import added next to the re-exports, or taken away, can make
-		// any of them ambiguous, or no longer.
-		if now, ok := freshReexports[name]; starChanged || !ok || now != was ||
-			!slices.Equal(priorDefs[name], freshDefs[name]) {
+	changed := func(name string) bool {
+		was, had := priorReexports[name]
+		now, has := freshReexports[name]
+		return starChanged || had != has || now != was || !slices.Equal(priorDefs[name], freshDefs[name])
+	}
+	var names, added []string
+	for name := range priorReexports {
+		if name != graph.PyReexportStar && changed(name) {
 			names = append(names, name)
 		}
 	}
-	if len(names) == 0 {
+	for name := range freshReexports {
+		if name != graph.PyReexportStar && changed(name) {
+			added = append(added, name)
+		}
+	}
+	// A name defined anew can be one a reference waits for, parked when its
+	// re-export was removed.
+	for name, defs := range freshDefs {
+		if _, reexported := freshReexports[name]; !reexported && !slices.Equal(priorDefs[name], defs) {
+			added = append(added, name)
+		}
+	}
+	if len(names) == 0 && len(added) == 0 {
 		return resolver.PythonReexportChange{}, false
 	}
 	sort.Strings(names)
+	sort.Strings(added)
 	init := after
 	if init == nil {
 		init = before // deleted
 	}
-	return resolver.PythonReexportChange{Init: init, Prior: priorReexports, Names: names}, true
+	return resolver.PythonReexportChange{Init: init, Prior: priorReexports, Names: names, Added: added}, true
 }
 
 // pythonDeletedReexportChanges are the re-export changes of the __init__.py
@@ -134,6 +147,7 @@ func (idx *Indexer) parkPythonReexportDependents(changes []resolver.PythonReexpo
 	refs := graph.InEdgesByNodeIDsOfKinds(idx.graph, ids, []graph.EdgeKind{graph.EdgeCalls, graph.EdgeImports})
 	var moves []graph.EdgeReindex
 	var callers []string
+	parked := make(map[string]struct{})
 	for _, id := range ids {
 		for _, e := range refs[id] {
 			if !boundThroughChangedReexport(e, changed) || !idx.ownReference(e) {
@@ -143,11 +157,15 @@ func (idx *Indexer) parkPythonReexportDependents(changes []resolver.PythonReexpo
 			parkPythonReexportReference(e)
 			moves = append(moves, graph.EdgeReindex{Edge: e, OldTo: old})
 			callers = append(callers, e.FilePath)
+			parked[reuseIdentifier(graph.UnresolvedName(e.To))] = struct{}{}
 		}
 	}
 	if len(moves) == 0 {
 		return nil
 	}
+	// A deletion parks before the batch's own files are read, so a caller
+	// saved in it sees these references open: they are no carry-over.
+	batch.recordPythonReexportNames(parked)
 	batch.recordExportsChanged()
 	batch.recordDropped(idx.applyParkingReindexes(moves))
 	return appendUniqueSorted(nil, callers...)
@@ -176,14 +194,168 @@ func (idx *Indexer) ownReference(e *graph.Edge) bool {
 }
 
 // parkPythonReexportReference puts e back on the unresolved target it was
-// extracted with, without the provenance of the bind.
+// extracted with, without the provenance of the bind. It keeps the re-export
+// stamps, by which a later save that puts the re-export back wakes it
+// (wakePythonReexportDependents).
 func parkPythonReexportReference(e *graph.Edge) {
 	stub := stringMeta(e.Meta, graph.PyReexportStubMeta)
 	graph.RecordParkedPrevTo(e)
 	e.CrossRepo = false
 	delete(e.Meta, "resolution")
-	delete(e.Meta, graph.PyReexportViaMeta)
-	delete(e.Meta, graph.PyReexportStubMeta)
+	delete(e.Meta, "external_call")
 	e.Origin, e.Tier, e.ConfidenceLabel, e.Confidence = "", "", "", 0
 	e.To = stub
+}
+
+// wakePythonReexportDependents returns the files of the references parked for
+// a re-export a save puts back or changes (#3062): the calls and import
+// bindings that wait for one of the names (graph.PyReexportWaits) and carry
+// the __init__ in graph.PyReexportViaMeta. One the catch-up left on an
+// external terminal is parked on its placeholder again, so that the catch-up
+// of this save binds it as a fresh index does. It also returns the names
+// such a reference can spell, the packages above included (`get` for `from
+// .sub import fetch as get`), and keeps them for the batch's deferred
+// catch-up (pythonReexportAdded): an open reference to one in the batch's
+// own files is no carry-over. A save that re-exports nothing new reads
+// nothing.
+func (idx *Indexer) wakePythonReexportDependents(changes []resolver.PythonReexportChange, batch *reparsePendingEnrichmentBatch) ([]string, map[string]struct{}) {
+	if idx.graph == nil {
+		return nil, nil
+	}
+	var moves []graph.EdgeReindex
+	var callers []string
+	var names map[string]struct{}
+	for _, ch := range changes {
+		if ch.Init == nil || len(ch.Added) == 0 {
+			continue
+		}
+		ids, spelled := idx.pythonReexportPlaceholders(ch.Init, ch.Added)
+		if names == nil {
+			names = make(map[string]struct{}, len(spelled))
+		}
+		for _, name := range spelled {
+			names[name] = struct{}{}
+		}
+		changed := map[string]struct{}{ch.Init.ID: {}}
+		refs := graph.InEdgesByNodeIDsOfKinds(idx.graph, ids, []graph.EdgeKind{graph.EdgeCalls, graph.EdgeImports})
+		for _, id := range ids {
+			for _, e := range refs[id] {
+				if !graph.PyReexportWaits(e.To) || !boundThroughChangedReexport(e, changed) || !idx.ownReference(e) {
+					continue
+				}
+				if !graph.IsUnresolvedTarget(e.To) {
+					old := e.To
+					parkPythonReexportReference(e)
+					moves = append(moves, graph.EdgeReindex{Edge: e, OldTo: old})
+				}
+				callers = append(callers, e.FilePath)
+			}
+		}
+	}
+	if len(moves) > 0 {
+		batch.recordExportsChanged()
+		batch.recordDropped(idx.applyParkingReindexes(moves))
+	}
+	batch.recordPythonReexportNames(names)
+	return appendUniqueSorted(nil, callers...), names
+}
+
+// recordPythonReexportNames keeps names for the batch's deferred catch-up
+// (pythonReexportAdded).
+func (b *reparsePendingEnrichmentBatch) recordPythonReexportNames(names map[string]struct{}) {
+	if b == nil || len(names) == 0 {
+		return
+	}
+	if b.pythonReexportAdded == nil {
+		b.pythonReexportAdded = make(map[string]struct{}, len(names))
+	}
+	maps.Copy(b.pythonReexportAdded, names)
+}
+
+// pythonReexportPlaceholders returns the placeholders a reference waiting on
+// one of names in init's package can sit on. A caller spells it after the
+// package it imports from (graph extern placeholders: `pkg.sub`, `pkg.sub.name`
+// for `from pkg.sub import name`, or `./pkg/sub` for a relative import), and
+// that package can be one above re-exporting the name from init's, so the
+// packages that do are followed up, as far as the resolver follows
+// re-exports. spelled lists the names found on the way.
+func (idx *Indexer) pythonReexportPlaceholders(init *graph.Node, names []string) (ids, spelled []string) {
+	type exported struct{ dir, name string }
+	dir := path.Dir(init.FilePath)
+	if idx.repoPrefix != "" {
+		dir = strings.TrimPrefix(dir, idx.repoPrefix+"/")
+	}
+	work := make([]exported, 0, len(names))
+	for _, name := range names {
+		work = append(work, exported{dir, name})
+	}
+	seen := make(map[exported]bool)
+	for depth := 0; len(work) > 0 && depth < pythonReexportMaxDepth; depth++ {
+		var next []exported
+		for _, w := range work {
+			if seen[w] {
+				continue
+			}
+			seen[w] = true
+			spelled = append(spelled, w.name)
+			ids = append(ids, idx.pythonPackagePlaceholders(w.dir, w.name)...)
+			// Any package above can re-export it, not only the parent
+			// (`from .sub.inner import fetch` in pkg/__init__.py).
+			for above := path.Dir(w.dir); above != "." && above != "/"; above = path.Dir(above) {
+				for name, v := range pythonReexportsOf(idx.graph.GetNode(idx.prefixPath(above + "/__init__.py"))) {
+					src, orig, _ := strings.Cut(stringValue(v), "#")
+					if orig == w.name && pythonReexportSourceIs(src, w.dir) {
+						next = append(next, exported{above, name})
+					}
+				}
+			}
+		}
+		work = next
+	}
+	return appendUniqueSorted(nil, ids...), appendUniqueSorted(nil, spelled...)
+}
+
+// pythonReexportMaxDepth is how many packages up the placeholders are
+// followed, the resolver's bound on a re-export chain.
+const pythonReexportMaxDepth = 8
+
+// pythonPackagePlaceholders lists where a reference to name imported from
+// the package at dir can wait, under every dotted tail of its path (a src/
+// layout imports `pkg.sub` from `src/pkg/sub`): its extern placeholder, the
+// external terminal the resolver falls back to, and the per-package
+// external-call node that terminal becomes.
+func (idx *Indexer) pythonPackagePlaceholders(dir, name string) []string {
+	ids := []string{graph.UnresolvedMarker + "extern::./" + dir + "::" + name}
+	parts := strings.Split(dir, "/")
+	for i := range parts {
+		module := strings.Join(parts[i:], ".")
+		for _, imported := range []string{module, module + "." + name} {
+			ids = append(ids, graph.UnresolvedMarker+"extern::"+imported+"::"+name)
+			for _, eco := range []string{"dep", "stdlib"} {
+				ids = append(ids, eco+"::"+imported+"::"+name, "external-call::"+eco+"::"+imported)
+			}
+		}
+	}
+	if idx.repoPrefix != "" {
+		for _, id := range ids[:len(ids):len(ids)] {
+			ids = append(ids, idx.repoPrefix+"::"+id)
+		}
+	}
+	return ids
+}
+
+// pythonReexportSourceIs reports whether a re-export source
+// (graph.PyReexportsMeta: `./<dir>` relative, or a dotted module) names the
+// package at dir.
+func pythonReexportSourceIs(src, dir string) bool {
+	if stem, ok := strings.CutPrefix(src, graph.PyRelativeReexportSource); ok {
+		return stem == dir
+	}
+	p := strings.ReplaceAll(src, ".", "/")
+	return p != "" && (dir == p || strings.HasSuffix(dir, "/"+p))
+}
+
+func stringValue(v any) string {
+	s, _ := v.(string)
+	return s
 }
