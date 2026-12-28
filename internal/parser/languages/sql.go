@@ -92,7 +92,7 @@ func (e *SQLExtractor) walkDDL(node *sitter.Node, src []byte, filePath, fileID s
 		switch child.Type() {
 		case "create_table":
 			e.extractCreateTable(child, src, filePath, fileID, seen, result)
-		case "create_view":
+		case "create_view", "create_materialized_view":
 			e.extractCreateView(child, src, filePath, fileID, seen, result)
 		case "create_function", "create_procedure":
 			e.extractCreateFunction(child, src, filePath, fileID, seen, result)
