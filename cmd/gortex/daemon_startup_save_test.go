@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -28,10 +29,14 @@ func TestFileSavedBeforeWatcherStartReachesGraph(t *testing.T) {
 				require.NoError(t, err)
 				body = append(body, []byte("\nfunc savedDuringStart() {}\n")...)
 				require.NoError(t, os.WriteFile(file, body, 0o644))
-				// FSEvents can still deliver a save made a moment before
-				// its stream starts. Leave time, as warmup does on a real
-				// repository, so the save is surely before the watcher.
-				time.Sleep(time.Second)
+				// No watcher exists yet, so there is no stream to wait for.
+				// A new FSEvents stream can still report a save made just
+				// before it: seen without a wait, not from 50 ms on. The
+				// other backends report only what follows their start. Too
+				// short a wait hides a regression, it never fails the test.
+				if runtime.GOOS == "darwin" {
+					time.Sleep(300 * time.Millisecond)
+				}
 				saved = true
 			})
 			var mw *indexer.MultiWatcher
