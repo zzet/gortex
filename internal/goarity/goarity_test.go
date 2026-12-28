@@ -186,3 +186,28 @@ func TestChangesListConstructors(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, map[string]int{"New": 0, "Open": 2}, got[0].Constructors)
 }
+
+// The hook reads files in the middle of an edit, when a variable may lead back
+// to itself.
+func TestCallsStopAtCircularVariables(t *testing.T) {
+	callee := Callee{Func: Func{Receiver: "File", Name: "Close"}, Package: "demo"}
+	cases := []struct {
+		name, vars string
+		typed      bool
+	}{
+		{"itself", "var a = a", false},
+		{"each other", "var a = b\nvar b = a", false},
+		{"three", "var a = b\nvar b = &c\nvar c = (a)", false},
+		{"swapped in one line", "var a, b = b, a", false},
+		{"a chain that ends", "var a = b\nvar b = c\nvar c = &File{}", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Calls([]byte("package demo\n"+tc.vars+"\nfunc f() { a.Close(); a.Close() }"), callee, true)
+			require.NoError(t, err)
+			require.Len(t, got, 2)
+			assert.Equal(t, tc.typed, got[0].Typed)
+			assert.Equal(t, tc.typed, got[1].Typed, "an earlier call must not change the answer")
+		})
+	}
+}

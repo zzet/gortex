@@ -246,7 +246,7 @@ func Calls(src []byte, callee Callee, samePackage bool) ([]Call, error) {
 		}
 		var typed, onValue bool
 		if sel, ok := fun.(*ast.SelectorExpr); ok && callee.Receiver != "" {
-			typed, onValue = recv.typed(sel.X, 0), isValue(sel.X)
+			typed, onValue = recv.typed(sel.X, 0, map[any]bool{}), isValue(sel.X)
 		}
 		_, nested := singleArg(call).(*ast.CallExpr)
 		out = append(out, Call{
@@ -292,14 +292,17 @@ func (r receivers) isType(expr ast.Expr) bool {
 
 // typed reports whether result i of expr has the callee's receiver type. Only
 // a type written in the file, or a constructor known to return it, is proof.
-func (r receivers) typed(expr ast.Expr, i int) bool {
+//
+// seen holds the variables already followed to their initialiser. A file caught
+// in the middle of an edit may define two by each other, or one by itself.
+func (r receivers) typed(expr ast.Expr, i int, seen map[any]bool) bool {
 	switch e := expr.(type) {
 	case *ast.ParenExpr:
-		return r.typed(e.X, i)
+		return r.typed(e.X, i, seen)
 	case *ast.StarExpr:
-		return r.typed(e.X, i)
+		return r.typed(e.X, i, seen)
 	case *ast.UnaryExpr:
-		return e.Op == token.AND && r.typed(e.X, i)
+		return e.Op == token.AND && r.typed(e.X, i, seen)
 	case *ast.CompositeLit:
 		return i == 0 && e.Type != nil && r.isType(e.Type)
 	case *ast.TypeAssertExpr:
@@ -312,9 +315,10 @@ func (r receivers) typed(expr ast.Expr, i int) bool {
 		result, known := r.callee.Constructors[name]
 		return ok && known && result == i
 	case *ast.Ident:
-		if e.Obj == nil || e.Obj.Kind != ast.Var {
+		if e.Obj == nil || e.Obj.Kind != ast.Var || seen[e.Obj] {
 			return false
 		}
+		seen[e.Obj] = true
 		switch decl := e.Obj.Decl.(type) {
 		case *ast.Field:
 			return r.isType(decl.Type)
@@ -324,13 +328,13 @@ func (r receivers) typed(expr ast.Expr, i int) bool {
 			}
 			for n, name := range decl.Names {
 				if name.Name == e.Name {
-					return r.assigned(decl.Values, len(decl.Names), n)
+					return r.assigned(decl.Values, len(decl.Names), n, seen)
 				}
 			}
 		case *ast.AssignStmt:
 			for n, left := range decl.Lhs {
 				if id, ok := left.(*ast.Ident); ok && id.Name == e.Name {
-					return r.assigned(decl.Rhs, len(decl.Lhs), n)
+					return r.assigned(decl.Rhs, len(decl.Lhs), n, seen)
 				}
 			}
 		}
@@ -339,12 +343,12 @@ func (r receivers) typed(expr ast.Expr, i int) bool {
 }
 
 // assigned is typed for the nth of count variables initialised from values.
-func (r receivers) assigned(values []ast.Expr, count, n int) bool {
+func (r receivers) assigned(values []ast.Expr, count, n int, seen map[any]bool) bool {
 	switch len(values) {
 	case count:
-		return r.typed(values[n], 0)
+		return r.typed(values[n], 0, seen)
 	case 1:
-		return r.typed(values[0], n)
+		return r.typed(values[0], n, seen)
 	}
 	return false
 }
