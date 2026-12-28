@@ -731,3 +731,18 @@ func TestFortranExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		t.Fatalf("an index without a Fortran version must restage Fortran only: got %v", got)
 	}
 }
+
+func TestVimExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, path := range []string{"dir/file.vim", "dir/file.vimrc", "dir/file.gvimrc", "dir/file.nvim"} {
+		if got := ExtractorLangForFile(path); got != "vim" {
+			t.Fatalf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|vim@2") {
+			t.Fatalf("salt of %s: got %q", path, got)
+		}
+	}
+	got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "vim"))
+	if !reflect.DeepEqual(got, []string{"vim"}) {
+		t.Fatalf("an index without a vim version must restage vim only: got %v", got)
+	}
+}

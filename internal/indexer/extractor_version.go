@@ -71,6 +71,7 @@ var extractorVersions = map[string]int{
 	"racket":     2,  // a definition ends at its closing parenthesis, `struct` gives a type, and every module of a `require` is imported (was: unversioned, the implicit baseline 1)
 	"objc":       3,  // the same method in a second @implementation gets its own node and keeps its calls
 	"objcpp":     3,  // .mm files run the Objective-C extractor: a repeated method in a second @implementation gets its own node
+	"vim":        2,  // calls of user functions are recorded, and local variables are no file-level variables (was: unversioned, the implicit baseline 1)
 	"makefile":   2,  // the same recipe call eight lines apart keeps both call edges
 	"batch":      2,  // a jump behind `if`, `else`, `do`, `&` or `|` is linked, and labels match without regard to case (was: unversioned, the implicit baseline 1)
 	"protobuf":   2,  // messages and enums declared inside a message are indexed, under the name of the message around them
@@ -208,6 +209,10 @@ var extractorSaltExtLang = map[string]string{
 	".css":    "css",
 	".php":    "php",
 	".vb":     "vbnet",
+	".vim":    "vim",
+	".vimrc":  "vim",
+	".gvimrc": "vim",
+	".nvim":   "vim",
 	".dfm":    "dfm",
 	".fmx":    "dfm",
 	".do":     "stata",
