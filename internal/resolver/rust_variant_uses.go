@@ -78,7 +78,7 @@ func resolveRustVariantReferences(g graph.Store, cands *frameworkPassCandidates,
 					continue
 				}
 				memberNode := g.GetNode(owner.ID + "." + variant)
-				if memberNode == nil || (memberNode.Kind != graph.KindConstant && !(memberNode.Kind == graph.KindVariable && memberNode.Meta["kind"] != "enum_variant")) {
+				if memberNode == nil || (memberNode.Kind != graph.KindConstant && (memberNode.Kind != graph.KindVariable || memberNode.Meta["kind"] == "enum_variant")) {
 					continue
 				}
 				target = memberNode

@@ -35,7 +35,7 @@ func (l *rustValueLookup) member(file, scope, name string) *graph.Node {
 		if module != scope || n.Meta["rust_block_local"] == true {
 			continue
 		}
-		if n.Kind != graph.KindPackage && n.Kind != graph.KindType && n.Kind != graph.KindConstant && n.Kind != graph.KindInterface && !(n.Kind == graph.KindVariable && n.Meta["decl"] == "static") {
+		if n.Kind != graph.KindPackage && n.Kind != graph.KindType && n.Kind != graph.KindConstant && n.Kind != graph.KindInterface && (n.Kind != graph.KindVariable || n.Meta["decl"] != "static") {
 			continue
 		}
 		if found != nil && found.ID != n.ID {
