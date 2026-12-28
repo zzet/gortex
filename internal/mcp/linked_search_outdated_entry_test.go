@@ -5,6 +5,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -230,13 +231,21 @@ type lateProjectionExtractor struct {
 	routeRelease      chan struct{}
 	diskPath          string
 	done              chan struct{}
+	beforeWait        func()
+	failLate          bool
 }
 
 func (e *lateProjectionExtractor) Extract(path string, src []byte) (*parser.ExtractionResult, error) {
 	if bytes.Contains(src, []byte("LateProjection")) {
 		if e.projectionHeld.CompareAndSwap(false, true) {
+			if e.beforeWait != nil {
+				e.beforeWait()
+			}
 			<-e.projectionRelease
 			defer close(e.done)
+			if e.failLate {
+				return nil, errors.New("late parse failed")
+			}
 		} else if current, err := os.ReadFile(e.diskPath); err == nil && bytes.Contains(current, []byte("LateProjection")) {
 			<-e.routeRelease
 		}
@@ -245,7 +254,7 @@ func (e *lateProjectionExtractor) Extract(path string, src []byte) (*parser.Extr
 }
 
 func TestLinkedLateProjectionBeforeRoute(t *testing.T) {
-	for _, change := range []string{"none", "newer save", "same bytes saved again", "outside", "refused save"} {
+	for _, change := range []string{"none", "newer save", "same bytes saved again", "outside", "refused save", "route first", "failed extraction"} {
 		t.Run(change, func(t *testing.T) {
 			linkedPendingEnv(t)
 			registry := pendingFileProjections
@@ -253,6 +262,7 @@ func TestLinkedLateProjectionBeforeRoute(t *testing.T) {
 				projectionRelease: make(chan struct{}),
 				routeRelease:      make(chan struct{}),
 				done:              make(chan struct{}),
+				failLate:          change == "failed extraction",
 			}
 			f := newRealCheckoutMutationFixtureWithRegistry(t, func(registry *parser.Registry) {
 				var found bool
@@ -263,26 +273,17 @@ func TestLinkedLateProjectionBeforeRoute(t *testing.T) {
 			e.diskPath = filepath.Join(f.worktree, "edit.go")
 			release := sync.OnceFunc(func() { close(e.projectionRelease) })
 			t.Cleanup(release)
-			t.Cleanup(func() { close(e.routeRelease) })
+			releaseRoute := sync.OnceFunc(func() { close(e.routeRelease) })
+			t.Cleanup(releaseRoute)
 			f.srv.mutationReindexWait = 20 * time.Millisecond
 			ctx, cancel := context.WithTimeout(WithSessionCWD(guardE2ESession(t, f.srv, "late-projection"), f.worktree), 30*time.Second)
 			defer cancel()
 			var outsideDone chan error
 			if change == "refused save" {
 				outsideDone = make(chan error, 1)
-				go func() {
-					ticker := time.NewTicker(time.Millisecond)
-					defer ticker.Stop()
-					for !e.projectionHeld.Load() {
-						select {
-						case <-ctx.Done():
-							outsideDone <- ctx.Err()
-							return
-						case <-ticker.C:
-						}
-					}
+				e.beforeWait = func() {
 					outsideDone <- os.WriteFile(e.diskPath, []byte("package repo\n\nfunc OutsideSave() {}\n"), 0o644)
-				}()
+				}
 			}
 			saved := guardE2ECall(t, f.srv, ctx, 2, "edit_file", map[string]any{
 				"path": "repo/edit.go", "old_string": "New", "new_string": "LateProjection", "format": "json",
@@ -315,6 +316,9 @@ func TestLinkedLateProjectionBeforeRoute(t *testing.T) {
 					}, 3*time.Second, 10*time.Millisecond)
 					newestSequence = liveEntry(registry, e.diskPath).commitSeq
 				}
+			case "route first":
+				releaseRoute()
+				f.awaitMutation(t, f.worktree, saved)
 			case "outside":
 				require.NoError(t, os.WriteFile(e.diskPath, []byte("package repo\n\nfunc OutsideSave() {}\n"), 0o644))
 			}
@@ -348,6 +352,12 @@ func TestLinkedLateProjectionBeforeRoute(t *testing.T) {
 				})
 				require.False(t, source.IsError, viewResultText(t, source))
 				require.Contains(t, viewResultText(t, source), "func LateProjection")
+			case "route first", "failed extraction":
+				require.Nil(t, liveEntry(registry, e.diskPath))
+				if change == "failed extraction" {
+					releaseRoute()
+					f.awaitMutation(t, f.worktree, saved)
+				}
 			case "same bytes saved again":
 				require.Never(t, func() bool {
 					entry := liveEntry(registry, e.diskPath)
@@ -364,6 +374,65 @@ func TestLinkedLateProjectionBeforeRoute(t *testing.T) {
 					return err == nil && !bytes.Contains(raw, []byte("LateProjection")) &&
 						entry.rawHash == candidateHash
 				}, 500*time.Millisecond, 10*time.Millisecond)
+			}
+		})
+	}
+}
+
+// Keep the bytes, inode, timestamp, and registry unchanged while advancing
+// only the physical commit sequence. This isolates the sequence guard from
+// hash readback and registry supersession (which cannot reject this entry).
+func TestLateProjectionPublicationOwnership(t *testing.T) {
+	for _, scenario := range []string{"current", "new sequence", "new owner", "completed graph"} {
+		t.Run(scenario, func(t *testing.T) {
+			linkedPendingEnv(t)
+			original, root := setupTestServer(t)
+			srv := &Server{indexer: original.indexer}
+			path := filepath.Join(root, "main.go")
+			raw, err := os.ReadFile(path)
+			require.NoError(t, err)
+			projection, err := original.indexer.ProjectSource(t.Context(), path, raw)
+			require.NoError(t, err)
+			key := pathkey.MutationKey(path)
+			unlock, err := acquireMutationPathKey(t.Context(), key)
+			require.NoError(t, err)
+			unlockOnce := sync.OnceFunc(unlock)
+			t.Cleanup(unlockOnce)
+			noteProjectionPathCommit(key, 1)
+			late := make(chan *indexer.Projection, 1)
+			record := &mutationCommitRecord{disk: mutationDiskCommitted, commitSeq: 1, graph: mutationGraphPending, graphRecorded: true}
+			prepared := &preparedFileProjection{
+				key: key, rawHash: blake3.Sum256(raw), latePath: path,
+				lateOwnerPath: path, lateIndexer: original.indexer, late: late,
+			}
+			srv.publishLateCommittedFileProjection(record, prepared)
+			switch scenario {
+			case "new sequence":
+				noteProjectionPathCommit(key, 2)
+			case "new owner":
+				srv.indexer = nil
+			case "completed graph":
+				record.mu.Lock()
+				record.graph = mutationGraphFresh
+				record.mu.Unlock()
+			}
+			late <- projection
+			unlockOnce()
+			require.Eventually(t, func() bool {
+				mutationPathLocks.Lock()
+				defer mutationPathLocks.Unlock()
+				return mutationPathLocks.byPath[key] == nil
+			}, 3*time.Second, 10*time.Millisecond)
+			entry := liveEntry(pendingFileProjections, path)
+			if scenario == "current" {
+				require.NotNil(t, entry)
+				record.mu.RLock()
+				defer record.mu.RUnlock()
+				require.Same(t, entry, record.fileProjection.Value())
+				require.True(t, record.readbackExact)
+				require.Empty(t, record.fileReason)
+			} else {
+				require.Nil(t, entry)
 			}
 		})
 	}

@@ -7,6 +7,7 @@ import (
 	"weak"
 
 	"github.com/zeebo/blake3"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/indexer/source"
 	"github.com/zzet/gortex/internal/pathkey"
 )
@@ -65,6 +66,7 @@ func (s *Server) publishCommittedFileProjection(ctx context.Context, record *mut
 func (s *Server) publishLateCommittedFileProjection(record *mutationCommitRecord, prepared *preparedFileProjection) {
 	record.mu.RLock()
 	sequence, committed := record.commitSeq, record.disk == mutationDiskCommitted
+	checkoutID, incarnation := record.checkoutID, record.checkoutIncarnation
 	record.mu.RUnlock()
 	path, key := prepared.latePath, prepared.key
 	if !committed || pathkey.MutationKey(path) != key {
@@ -85,15 +87,38 @@ func (s *Server) publishLateCommittedFileProjection(record *mutationCommitRecord
 		if projection == nil {
 			return
 		}
+		record.mu.RLock()
+		finished := record.graphRecorded && record.graph != mutationGraphPending
+		record.mu.RUnlock()
+		if finished {
+			return
+		}
+		// Build the immutable layer and name index before acquiring the
+		// writer's lease. The original hash is checked again under the lease.
+		entry := newProjectionEntryFromHash(path, prepared.lateIndexer.RepoPrefix(), projection, prepared.rawHash, 0, diskStamp{})
+		entry.contentSHA256 = prepared.contentSHA256
+		entry.size += 128
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
+		if checkoutID != "" {
+			if s.materializer == nil || s.materializer.Catalog == nil {
+				return
+			}
+			checkout, found, err := s.materializer.Catalog.GetCheckout(ctx, checkoutID)
+			if err != nil || !found || checkout.State != store_sqlite.CheckoutStateReady || checkout.Incarnation != incarnation {
+				return
+			}
+			if _, inside := relativeWithinRoot(checkout.RootPath, path); !inside {
+				return
+			}
+		}
 		unlock, err := acquireMutationPathKey(ctx, key)
 		if err != nil {
 			return
 		}
 		defer unlock()
 		if !projectionPathCommitCurrent(key, retained, sequence) ||
-			pathkey.MutationKey(path) != key ||
+			entry.key != key || pathkey.MutationKey(path) != key ||
 			s.pickIndexerForPath(prepared.lateOwnerPath) != prepared.lateIndexer {
 			return
 		}
@@ -112,14 +137,14 @@ func (s *Server) publishLateCommittedFileProjection(record *mutationCommitRecord
 			blake3.Sum256(raw) != prepared.rawHash || pathkey.MutationKey(path) != key {
 			return
 		}
-		entry := newProjectionEntry(path, prepared.lateIndexer.RepoPrefix(), projection, raw, 0, diskStamp{})
-		entry.contentSHA256 = prepared.contentSHA256
-		entry.size += 128
-		reason := publishPhysicalProjectionIn(registry, record, entry, after, nil)
 		record.mu.Lock()
-		record.fileReason = reason
-		record.readbackExact = true
-		record.mu.Unlock()
+		defer record.mu.Unlock()
+		// Serialize with receipt completion as well as physical writers.
+		if (record.graphRecorded && record.graph != mutationGraphPending) ||
+			record.checkoutID != checkoutID || record.checkoutIncarnation != incarnation {
+			return
+		}
+		record.publishFileProjectionLocked(registry, entry.committedCopy(sequence, after))
 	}()
 }
 
@@ -234,22 +259,32 @@ func publishPhysicalProjectionIn(registry *pendingProjections, record *mutationC
 	record.mu.RUnlock()
 	entry = entry.committedCopy(sequence, stamp)
 	holdProjectionForAcknowledgement(ack, registry, entry)
-	if err := registry.publish(entry); err != nil {
-		if refusal, ok := err.(projectionRefusal); ok {
-			return string(refusal)
-		}
-		return "projection_refused"
-	}
 	record.mu.Lock()
-	record.fileProjection = weak.Make(entry)
-	record.mu.Unlock()
-	if !entry.tombstone {
-		if !entry.parseChecked {
-			return "syntax_unknown"
+	defer record.mu.Unlock()
+	return record.publishFileProjectionLocked(registry, entry)
+}
+
+// The registry does not acquire receipt locks. Publish the immutable entry
+// and its receipt facts while holding record.mu, so readers cannot observe a
+// new pointer with the old refusal or read-back status.
+func (record *mutationCommitRecord) publishFileProjectionLocked(registry *pendingProjections, entry *projectionEntry) string {
+	reason := ""
+	if err := registry.publish(entry); err != nil {
+		reason = "projection_refused"
+		if refusal, ok := err.(projectionRefusal); ok {
+			reason = string(refusal)
 		}
-		if entry.parseErrors > 0 {
-			return "parse_errors"
+	} else {
+		record.fileProjection = weak.Make(entry)
+		if !entry.tombstone {
+			if !entry.parseChecked {
+				reason = "syntax_unknown"
+			} else if entry.parseErrors > 0 {
+				reason = "parse_errors"
+			}
 		}
 	}
-	return ""
+	record.fileReason = reason
+	record.readbackExact = true
+	return reason
 }
