@@ -163,6 +163,8 @@ import (
 // one that its file declares, imports or shares a folder with. A bare Python name
 // never binds to a function of a file that isn't imported.
 // Rust links retain their qualified owner and import scope.
+// A bare Kotlin call of a function that the file imports by name binds to that
+// function, and to no other one of the name.
 const ResolutionSemanticsVersion = 41
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two

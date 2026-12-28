@@ -7561,6 +7561,9 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		stats.Unresolved++
 		return
 	}
+	if r.resolveKotlinImport(e, rawCandidates, stats) {
+		return
+	}
 
 	rawCandidates = r.withMethodsBelow(e, methodName, rawCandidates)
 

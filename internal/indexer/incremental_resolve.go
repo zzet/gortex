@@ -370,6 +370,9 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 	if e.Meta != nil && (e.Meta["via"] == "store-factory" || e.Meta["ref_context"] == "vue_import") {
 		return nil
 	}
+	if kotlinImportedCall(e) {
+		return nil // the import may be new, and the captured link made without it
+	}
 	ambient := e.Meta[graph.JSAmbientShadowMeta]
 	if ambient != nil && ambient != graph.JSShadowModule {
 		return nil
@@ -831,8 +834,14 @@ func rustImportedCall(e *graph.Edge) bool {
 	return e.Kind == graph.EdgeCalls && (e.Meta["resolution"] == "rust_use" || e.CrossRepo && (e.Meta["rust_bare_call"] == true || e.Meta["rust_path"] != nil))
 }
 
+// kotlinImportedCall reports a Kotlin call of a name that its file imports. The
+// import decides its target, and an edit can change the import alone.
+func kotlinImportedCall(e *graph.Edge) bool {
+	return e.Meta["kotlin_import"] != nil
+}
+
 func reusableResolvedEdge(e *graph.Edge) bool {
-	if e == nil || e.To == "" || rustImportedCall(e) {
+	if e == nil || e.To == "" || rustImportedCall(e) || kotlinImportedCall(e) {
 		return false
 	}
 	if _, exact := e.Meta[graph.JSBindingNameMeta]; exact {
