@@ -1110,12 +1110,9 @@ func (s *Server) handleChangeContract(ctx context.Context, req mcp.CallToolReque
 	// date: take new evidence and read again. Otherwise the label still says
 	// what the answer lacks.
 	if behind && s.freshnessFor(ctx, "relations", p.changedIDs, p.touchedFiles).state == "" {
-		if pinned, release := s.captureExplicitFreshness(ctx, req); release != nil {
-			defer release()
-			ctx = pinned
-		}
-		ctx = s.captureToolFreshness(ctx)
-		gaps = s.laggingMutationReceipts(ctx)
+		var release func()
+		ctx, gaps, release = s.renewReadEvidence(ctx, req)
+		defer release()
 		if p, err = s.lowerChange(ctx, req); err != nil {
 			return changeLoweringError(ctx, err)
 		}
