@@ -446,7 +446,7 @@ jobs:
       # artifacts. Append .sig + .pem files to the same release so
       # verification instructions in README point at a single URL set.
       - name: Upload signatures to release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           files: |
             dist/*.sig
