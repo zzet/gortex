@@ -748,6 +748,21 @@ func TestTclAndTactExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 }
 
+func TestAdaExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, ext := range languages.NewAdaExtractor().Extensions() {
+		path := "dir/file" + ext
+		if got := ExtractorLangForFile(path); got != "ada" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|ada@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "ada")); !reflect.DeepEqual(got, []string{"ada"}) {
+		t.Fatalf("an index without an ada version must restage ada only: got %v", got)
+	}
+}
+
 // TestFortranExtractorVersionReachesUnchangedFiles pins that every Fortran file
 // name carries the version, so an existing index reads them again once.
 func TestFortranExtractorVersionReachesUnchangedFiles(t *testing.T) {

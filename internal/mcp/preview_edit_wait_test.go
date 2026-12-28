@@ -96,9 +96,11 @@ func TestPreviewEditClaimsNoFreshnessWithoutProof(t *testing.T) {
 	})
 	t.Run("incomplete simulation", func(t *testing.T) {
 		s, _, _, args := previewWaitFixture(t)
-		s.diffImpactBudget = time.Nanosecond
+		s.diffImpactBudget = -1 // Start with the walk budget exhausted, without racing a timer.
 		res := callPreviewWait(t, s, args(20*time.Second))
-		require.Equal(t, false, resultJSON(t, res)["complete"], resultText(res))
+		payload := resultJSON(t, res)
+		require.Equal(t, false, payload["complete"], resultText(res))
+		require.Contains(t, payload["incomplete_reasons"], "step analysis deadline reached")
 		requireContractNotFresh(t, res)
 	})
 	t.Run("wait expired", func(t *testing.T) {
