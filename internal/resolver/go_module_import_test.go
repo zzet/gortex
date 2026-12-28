@@ -170,3 +170,34 @@ func TestGoArgumentStaysInItsCheckoutWithoutARootModule(t *testing.T) {
 		})
 	}
 }
+
+// The flag is the same whichever pass links the argument.
+func TestGoArgumentIntoOtherRepositoryIsCrossRepo(t *testing.T) {
+	const spec = "example.net/api"
+	modules := map[string]string{"app": "example.org/app", "lib/api": spec}
+	for _, route := range []string{"master", "cross-repo"} {
+		t.Run(route, func(t *testing.T) {
+			g := graph.New()
+			g.AddBatch([]*graph.Node{
+				{ID: "app/main.go", Name: "main.go", Kind: graph.KindFile, RepoPrefix: "app", FilePath: "app/main.go", Language: "go"},
+				{ID: "lib/api/api.go", Name: "api.go", Kind: graph.KindFile, RepoPrefix: "lib", FilePath: "lib/api/api.go", Language: "go"},
+				{ID: "lib/api/api.go::Take", Name: "Take", Kind: graph.KindFunction, RepoPrefix: "lib", FilePath: "lib/api/api.go", Language: "go"},
+			}, nil)
+			g.AddEdge(&graph.Edge{From: "app/unresolved::*.Size", To: "unresolved::extern::" + spec + "::Take", Kind: graph.EdgeArgOf, FilePath: "app/main.go", Line: 5})
+			if route == "master" {
+				r := New(g)
+				r.SetGoModules(modules)
+				r.ResolveAll()
+			} else {
+				cr := NewCrossRepo(g)
+				cr.SetGoModules(modules)
+				cr.ResolveAll()
+			}
+			for e := range g.EdgesByKind(graph.EdgeArgOf) {
+				if e.To != "lib/api/api.go::Take" || !e.CrossRepo {
+					t.Errorf("the argument leads to %s, cross-repo %v", e.To, e.CrossRepo)
+				}
+			}
+		})
+	}
+}

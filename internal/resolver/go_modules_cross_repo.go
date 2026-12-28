@@ -29,7 +29,7 @@ func (cr *CrossRepoResolver) resolveGoExtern(e *graph.Edge, spec string, stats *
 	match := cr.goModuleCandidate(spec[:sep], cr.cachedFindNodesByName(spec[sep+2:]), caller, cr.callerWorkspaceID(e))
 	if match.node == nil {
 		if isStdlibLike(spec[:sep]) && !trackedGoImport(cr.goModulePaths, spec[:sep]) {
-			e.To = graph.StubID(cr.callerRepoPrefix(e), graph.StubKindStdlib, spec[:sep], spec[sep+2:])
+			e.To = graph.StubID(caller, graph.StubKindStdlib, spec[:sep], spec[sep+2:])
 		} else {
 			e.To = "dep::" + spec
 			if e.Meta != nil && e.Meta["go_import"] != nil && e.FilePath != "" {
@@ -48,7 +48,7 @@ func (cr *CrossRepoResolver) resolveGoExtern(e *graph.Edge, spec string, stats *
 	if e.Meta != nil {
 		e.Meta = maps.Clone(e.Meta)
 	}
-	bindGoModuleEdge(e, match.node, match.proven, cr.callerRepoPrefix(e), cr.goModules[cr.callerRepoPrefix(e)], cr.goModuleReplacements)
+	bindGoModuleEdge(e, match.node, match.proven, caller, cr.goModules[caller], cr.goModuleReplacements)
 	stats.Resolved++
 	if e.CrossRepo {
 		stats.CrossRepoEdges++

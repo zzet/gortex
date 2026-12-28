@@ -166,7 +166,7 @@ func (r *Resolver) resolveGoModuleExtern(e *graph.Edge, importPath, callerRepo s
 	if match.node == nil {
 		return false
 	}
-	bindGoModuleEdge(e, match.node, match.proven, callerRepo, r.goModules[callerRepo], r.goModuleReplacements)
+	bindGoModuleEdge(e, match.node, match.proven, own, r.goModules[own], r.goModuleReplacements)
 	stats.Resolved++
 	return true
 }
