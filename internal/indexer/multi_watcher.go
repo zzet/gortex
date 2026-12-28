@@ -772,6 +772,23 @@ func (mw *MultiWatcher) Start() error {
 	return nil
 }
 
+// CatchUpStartedWatchers compares every started repository with the disk once
+// more. The daemon compares its repositories long before it starts their
+// watchers, so a file saved in between reached neither (#2933). Like a watcher
+// promoted from the poller, this runs once live events are flowing.
+func (mw *MultiWatcher) CatchUpStartedWatchers(reason string) {
+	mw.mu.Lock()
+	defer mw.mu.Unlock()
+	if mw.stopped {
+		return
+	}
+	for prefix, w := range mw.watchers {
+		if mw.started[prefix] {
+			w.triggerFullTreeReconcile(reason, true)
+		}
+	}
+}
+
 func (mw *MultiWatcher) startForwarderLocked(prefix string, w *Watcher) *watcherForwarder {
 	if w == nil || mw.stopped {
 		return nil
