@@ -2,6 +2,7 @@ package languages
 
 import (
 	"bytes"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -17,7 +18,7 @@ import (
 // callable shapes. Package declarations, type declarations, and
 // `with` import clauses stay regex.
 var (
-	adaPackageRe = regexp.MustCompile(`(?im)^[ \t]*(?:private\s+)?package\s+(?:body\s+)?([\w.]+)`)
+	adaPackageRe = regexp.MustCompile(`(?im)^[ \t]*(?:private[ \t]+)?package\s+(?:body\s+)?([\w.]+)`)
 	adaTypeRe    = regexp.MustCompile(`(?im)^[ \t]*(?:sub)?type\s+(\w+)\s+is`)
 	// A quoted name is a project file imported by a .gpr file.
 	adaWithRe = regexp.MustCompile(`(?i)\b(?:limited\s+)?(?:private\s+)?with\s+((?:[\w.]+|"[^"\n]+")(?:\s*,\s*(?:[\w.]+|"[^"\n]+"))*)\s*;`)
@@ -45,7 +46,8 @@ func (e *AdaExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 		return nil, err
 	}
 
-	src = adaBlankComments(src)
+	// Only a project file has quoted names in its context clauses.
+	src = adaBlankTrivia(src, !strings.EqualFold(filepath.Ext(filePath), ".gpr"))
 	starts := lineStartOffsets(src)
 	seen := make(map[string]bool)
 	for _, n := range res.Nodes {
@@ -97,21 +99,32 @@ func (e *AdaExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 	return res, nil
 }
 
-// adaBlankComments returns a copy of src with every `--` comment replaced by
-// spaces, so offsets and lines stay the same. A `--` inside a string is kept.
-func adaBlankComments(src []byte) []byte {
+// adaBlankTrivia returns a copy of src with every `--` comment and every
+// preprocessor line, such as `#if Debug then`, replaced by spaces, so offsets
+// and lines stay the same. With blankStrings the text of strings goes too.
+func adaBlankTrivia(src []byte, blankStrings bool) []byte {
 	out := bytes.Clone(src)
+	lineStart := true // only spaces so far on this line
 	for i := 0; i < len(out); i++ {
+		first := lineStart
+		lineStart = out[i] == '\n' || first && (out[i] == ' ' || out[i] == '\t' || out[i] == '\r')
 		switch {
 		case out[i] == '\'' && i+2 < len(out) && out[i+2] == '\'':
 			i += 2 // a character literal, such as '"'
 		case out[i] == '"':
 			for i++; i < len(out) && out[i] != '"' && out[i] != '\n'; i++ {
+				if blankStrings {
+					out[i] = ' '
+				}
 			}
-		case out[i] == '-' && i+1 < len(out) && out[i+1] == '-':
-			for ; i < len(out) && out[i] != '\n' && out[i] != '\r'; i++ {
+			if i < len(out) && out[i] == '\n' {
+				i-- // no closing quote, so the next line starts as usual
+			}
+		case first && out[i] == '#', out[i] == '-' && i+1 < len(out) && out[i+1] == '-':
+			for ; i < len(out) && out[i] != '\n'; i++ {
 				out[i] = ' '
 			}
+			i--
 		}
 	}
 	return out

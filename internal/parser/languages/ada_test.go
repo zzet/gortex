@@ -125,9 +125,38 @@ end A;
 `))
 }
 
+func TestAdaExtractor_ImportsBetweenPreprocessorLines(t *testing.T) {
+	assert.Equal(t, map[string]int{"GNAT.IO": 2, "Ada.Text_IO": 4, "Interfaces": 6}, adaImports(t, "a.adb", `#if Debug then
+with GNAT.IO;
+  #else
+with Ada.Text_IO;
+#end if;
+with Interfaces;
+procedure A is
+   Mask : Integer := 16#FF#;
+   #if Debug then
+   procedure Log with Inline;
+   #end if;
+begin
+   null;
+end A;
+`))
+}
+
+func TestAdaExtractor_ClauseInStringIsNoImport(t *testing.T) {
+	assert.Equal(t, map[string]int{"Ada.Text_IO": 1}, adaImports(t, "a.adb", `with Ada.Text_IO;
+procedure A is
+   Q : String := "a; with Foo;";
+begin
+   null;
+end A;
+`))
+}
+
 func TestAdaExtractor_PrivatePackageAndStartLine(t *testing.T) {
 	for name, src := range map[string]string{
 		"private child":      "with Ada.Text_IO;\n\nprivate package Shapes.Impl is\nend Shapes.Impl;\n",
+		"private section":    "package Shapes is\nprivate\n   package Shapes.Impl is\n   end Shapes.Impl;\nend Shapes;\n",
 		"after a blank line": "with Ada.Text_IO;\n\npackage Shapes.Impl is\nend Shapes.Impl;\n",
 	} {
 		res, err := NewAdaExtractor().Extract("a.ads", []byte(src))
