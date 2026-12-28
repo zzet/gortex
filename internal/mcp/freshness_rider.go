@@ -15,7 +15,6 @@ import (
 	wire "github.com/gortexhq/gcx-go"
 	"github.com/mark3labs/mcp-go/mcp"
 
-	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/indexer"
@@ -1995,10 +1994,27 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 		for i := range ids {
 			ids[i] = s.resolveSymbolID(ctx, ids[i])
 		}
-		daemon.ReleaseMCPDispatchSlot(ctx)
 	}
 	started := time.Now()
 	deadline := freshness.effectiveDeadline(started, ctx)
+	// end closes a wait that did not reach its scope. Labelled consumers record
+	// how it ended and go on to their handler.
+	end := func(label relationFreshness) *mcp.CallToolResult {
+		label.waited = recordProjectedWatchedWait(ctx, time.Since(started))
+		if !labelled {
+			return label.requireFreshError()
+		}
+		reason := freshnessWaitEnd(ctx, false)
+		if label.state == "failed" {
+			reason = "graph_failed"
+		}
+		if view != nil {
+			view.mu.Lock()
+			view.freshness = &requestFreshnessOutcome{reason: reason, deadline: deadline, waited: label.waited}
+			view.mu.Unlock()
+		}
+		return nil
+	}
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -2013,29 +2029,17 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 			return nil
 		}
 		if label.state == "failed" || !time.Now().Before(deadline) {
-			label.waited = recordProjectedWatchedWait(ctx, time.Since(started))
-			if labelled {
-				reason := freshReasonDeadlineExceeded
-				if label.state == "failed" {
-					reason = "graph_failed"
-				}
-				if view != nil {
-					view.mu.Lock()
-					view.freshness = &requestFreshnessOutcome{reason: reason, deadline: deadline, waited: label.waited}
-					view.mu.Unlock()
-				}
-				return nil
-			}
-			return label.requireFreshError()
+			return end(label)
+		}
+		if labelled {
+			// Only a call that has to wait gives its dispatch slot back. With
+			// nothing pending, the handler's walk stays under the cap.
+			releaseDispatchSlot(ctx)
 		}
 		select {
 		case <-ticker.C:
 		case <-ctx.Done():
-			if labelled {
-				return nil // the handler reports the cancellation
-			}
-			label.waited = recordProjectedWatchedWait(ctx, time.Since(started))
-			return label.requireFreshError()
+			return end(label)
 		}
 	}
 }

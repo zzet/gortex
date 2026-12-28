@@ -4,6 +4,7 @@ package mcp
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -157,4 +158,55 @@ func TestVerifyWaitsOneBudget(t *testing.T) {
 
 	require.Equal(t, t.Context(), withConsumerWaitDeadline(t.Context(), "get_callers", freshness))
 	require.Equal(t, t.Context(), withConsumerWaitDeadline(t.Context(), "verify_change", requestFreshness{}))
+}
+
+// A call gives its dispatch slot back only when it has to wait, so that the
+// walk of every other call stays under the dispatch cap.
+func TestRelationConsumersKeepTheirDispatchSlotUnlessTheyWait(t *testing.T) {
+	t.Setenv("GORTEX_TOOLS", "facade-v1")
+	calls := map[string]map[string]any{
+		"verify":    freshLabelCalls()["change.verify"].args,
+		"edit_plan": freshLabelCalls()["change.edit_plan"].args,
+		"contract":  {"operation": "contract", "target": map[string]any{"symbol": freshLabelTarget}},
+	}
+	var released atomic.Int32
+	prev := releaseDispatchSlot
+	t.Cleanup(func() { releaseDispatchSlot = prev })
+	releaseDispatchSlot = func(ctx context.Context) bool {
+		released.Add(1)
+		return prev(ctx)
+	}
+	for name, args := range calls {
+		t.Run(name, func(t *testing.T) {
+			s, _, _ := explicitFreshnessFixture(t)
+			call := func(wait time.Duration) int32 {
+				t.Helper()
+				released.Store(0)
+				res := callFacadeThroughMiddleware(t, s, t.Context(), "change", freshLabelArgs(args, wait))
+				require.False(t, res.IsError, resultText(res))
+				return released.Load()
+			}
+			require.Zero(t, call(20*time.Second), "nothing is pending")
+			setPendingTarget(s, true)
+			require.Zero(t, call(20*time.Second), "a failed edit is not waited for")
+			setPendingTarget(s, false)
+			require.NotZero(t, call(250*time.Millisecond), "a wait must not hold the slot")
+		})
+	}
+}
+
+func TestVerifyWaitRecordsItsCancellation(t *testing.T) {
+	s, viewCtx, _ := explicitFreshnessFixture(t)
+	setPendingTarget(s, false)
+	ctx, cancel := context.WithCancel(viewCtx)
+	time.AfterFunc(100*time.Millisecond, cancel)
+	req := mcp.CallToolRequest{}
+	req.Params.Name = "verify_change"
+	req.Params.Arguments = map[string]any{"changes": `[{"symbol_id":"` + freshLabelTarget + `","new_signature":"func Target()"}]`, "require_fresh": true}
+	require.Nil(t, s.awaitWatchedFreshness(ctx, "verify_change", req, takeRequestFreshness(&req)))
+	outcome := requestViewFromContext(ctx).freshnessOutcome()
+	require.NotNil(t, outcome)
+	require.False(t, outcome.fresh)
+	require.Equal(t, freshReasonInterrupted, outcome.reason)
+	require.GreaterOrEqual(t, outcome.waited, 50*time.Millisecond)
 }
