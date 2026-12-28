@@ -1583,11 +1583,18 @@ func (c *CheckoutCoordinator) admissionWait() <-chan struct{} {
 // It runs on the coordinator loop, so the reads are bound to the lifetime:
 // Close cancels them instead of waiting behind a slow catalog.
 func (c *CheckoutCoordinator) familyBasePublished() bool {
-	if c == nil || c.catalog == nil || c.familyID == "" {
+	if c == nil {
 		return false
 	}
-	ctx := c.lifetimeContext()
-	graphs, err := c.catalog.ListDedicatedGraphs(ctx, c.familyID)
+	return familyBasePublished(c.lifetimeContext(), c.catalog, c.familyID)
+}
+
+// familyBasePublished is the read behind the method, for any build of a family.
+func familyBasePublished(ctx context.Context, catalog *store_sqlite.Catalog, familyID string) bool {
+	if catalog == nil || familyID == "" {
+		return false
+	}
+	graphs, err := catalog.ListDedicatedGraphs(ctx, familyID)
 	if err != nil {
 		return false
 	}
@@ -1595,7 +1602,7 @@ func (c *CheckoutCoordinator) familyBasePublished() bool {
 		if !dedicated.IsPrimaryBase {
 			continue
 		}
-		base, err := graphBase(ctx, c.catalog, dedicated)
+		base, err := graphBase(ctx, catalog, dedicated)
 		return err == nil && base.generationID > 0
 	}
 	return false

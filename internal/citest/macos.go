@@ -81,7 +81,7 @@ func macOSPathRule(name string) string {
 		// pathguard and view_paths canonicalise macOS /tmp and /var, which
 		// are symlinks into /private.
 		return "path keys and case folding"
-	case strings.HasPrefix(name, "internal/thirdparty/fswatcher/") || strings.HasPrefix(name, "internal/thirdparty/fsnotify/"):
+	case strings.HasPrefix(name, "internal/thirdparty/fswatcher/"):
 		return "file watcher backend"
 	case path.Dir(name) == "internal/indexer" && watcherFamily.MatchString(base):
 		return "file watcher"
