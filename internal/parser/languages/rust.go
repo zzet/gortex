@@ -2044,9 +2044,16 @@ func stampRustReturnType(meta map[string]any, raw string) {
 // normalizeRustTypeName strips references, generics, and module paths from a Rust type.
 func normalizeRustTypeName(t string) string {
 	t = strings.TrimSpace(t)
-	// Remove reference prefixes.
-	t = strings.TrimPrefix(t, "&mut ")
-	t = strings.TrimPrefix(t, "&")
+	// Remove reference prefixes, with their lifetime if any: &'a mut T.
+	if rest, ok := strings.CutPrefix(t, "&"); ok {
+		t = strings.TrimSpace(rest)
+		if strings.HasPrefix(t, "'") {
+			if i := strings.IndexAny(t, " \t\r\n"); i > 0 {
+				t = strings.TrimSpace(t[i:])
+			}
+		}
+		t = strings.TrimSpace(strings.TrimPrefix(t, "mut "))
+	}
 	// Remove generics.
 	if idx := strings.Index(t, "<"); idx > 0 {
 		t = t[:idx]
