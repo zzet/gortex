@@ -237,6 +237,8 @@ func TestPythonReexportChangedBySaveMatchesFreshIndex(t *testing.T) {
 		"pkg/rel.py": "from .sub import fetch\n\n\ndef relcall():\n    return fetch(\"r\")\n",
 	}
 	const shadow = "\n\ndef fetch(url):\n    return url\n"
+	const overloaded = "from typing import overload\n" + "from .impl import load as fetch\n\n\n" +
+		"@overload\ndef fetch(url: int) -> int: ...\n"
 	const gone = "" // a step that deletes the file
 	type step map[string]string
 	cases := []struct {
@@ -250,6 +252,12 @@ func TestPythonReexportChangedBySaveMatchesFreshIndex(t *testing.T) {
 		{name: "removed above", steps: []step{{"pkg/__init__.py": "# fetch is gone\n"}}, moves: true},
 		{name: "shadowed below", steps: []step{{"pkg/sub/__init__.py": base["pkg/sub/__init__.py"] + shadow}}, moves: true},
 		{name: "shadowed above", steps: []step{{"pkg/__init__.py": base["pkg/__init__.py"] + shadow}}, moves: true},
+		// A lone @overload stub doesn't shadow the re-export; the same
+		// definition without the decorator does, under the same node ID.
+		{name: "overload stub made a definition", steps: []step{
+			{"pkg/sub/__init__.py": overloaded},
+			{"pkg/sub/__init__.py": base["pkg/sub/__init__.py"] + shadow},
+		}, moves: true},
 		{name: "deleted below", steps: []step{{"pkg/sub/__init__.py": gone}}, moves: true},
 		{name: "caller saved first", steps: []step{
 			{"tests/test_use.py": base["tests/test_use.py"] + "# saved\n"},
@@ -345,6 +353,10 @@ func TestPythonReexportChangeNeedsAChangedReexport(t *testing.T) {
 	assert.Equal(t, []string{"load"}, change.Names, "a definition of the name, which the resolver prefers")
 	_, ok = pythonReexportChange(init, append(file(init, was), def), append(file(init, maps.Clone(was)), def))
 	assert.False(t, ok, "the same definition before and after")
+	stub := &graph.Node{ID: def.ID, Kind: def.Kind, Name: def.Name, FilePath: init, Meta: map[string]any{"py_overload": true}}
+	change, ok = pythonReexportChange(init, append(file(init, was), stub), append(file(init, maps.Clone(was)), def))
+	require.True(t, ok)
+	assert.Equal(t, []string{"load"}, change.Names, "an overload stub made a definition, under the same ID")
 
 	change, ok = pythonReexportChange(init, file(init, was), nil)
 	require.True(t, ok, "deleted")

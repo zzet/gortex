@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"fmt"
 	"path"
 	"slices"
 	"sort"
@@ -13,9 +14,10 @@ import (
 // pythonReexportChange is how a save changed the re-exports of a Python
 // package's __init__.py (graph.PyReexportsMeta on its file node), with the
 // re-exports it had before. A name counts as changed when its re-export was
-// removed or retargeted, or when the functions and classes of that name the
-// file defines changed: the resolver prefers such a definition to the
-// re-export. A save that leaves both as they were has none.
+// removed or retargeted, or when a function or class of that name the file
+// defines was added, removed, or changed in what the resolver reads of it
+// (overload stub or not, its lines): the resolver prefers such a definition
+// to the re-export. A save that leaves both as they were has none.
 func pythonReexportChange(file string, prior, fresh []*graph.Node) (resolver.PythonReexportChange, bool) {
 	if path.Base(file) != "__init__.py" {
 		return resolver.PythonReexportChange{}, false
@@ -79,14 +81,15 @@ func pythonFileNode(nodes []*graph.Node, file string) *graph.Node {
 	return nil
 }
 
-// pythonModuleDefinitions maps each name to the IDs of the functions and
-// classes of that name that file defines, the definitions the resolver
-// matches in a module before its re-exports.
+// pythonModuleDefinitions maps each name to the functions and classes of that
+// name that file defines, the definitions the resolver matches in a module
+// before its re-exports, each as the ID, overload mark and lines it reads.
 func pythonModuleDefinitions(nodes []*graph.Node, file string) map[string][]string {
 	defs := map[string][]string{}
 	for _, n := range nodes {
 		if n != nil && (n.Kind == graph.KindFunction || n.Kind == graph.KindType) && n.FilePath == file {
-			defs[n.Name] = append(defs[n.Name], n.ID)
+			overload, _ := n.Meta["py_overload"].(bool)
+			defs[n.Name] = append(defs[n.Name], fmt.Sprintf("%s overload=%v lines=%d-%d", n.ID, overload, n.StartLine, n.EndLine))
 		}
 	}
 	for _, ids := range defs {
