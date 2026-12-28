@@ -130,6 +130,10 @@ type RefViewRequest struct {
 	// GraphID is the dedicated graph whose corpus the view composes over.
 	GraphID string
 
+	// FamilyID is the repository family of that graph. A build of a family that
+	// is ready need not wait for the end of warmup (laneFamily). Empty waits.
+	FamilyID string
+
 	// SelectorKind and SelectorValue are the committed state the view pins.
 	// Only the two resolvable kinds are accepted here: a worktree or base
 	// selector names something that already has a route.
@@ -857,7 +861,7 @@ func (m *RefViewManager) startBuild(
 // What the request keeps is the wait: past the grace it answers with the token
 // and the build publishes for whoever selects next.
 //
-// A build the warmup gate is holding is that same shape with the wait removed.
+// A build that warmup is holding is that same shape with the wait removed.
 // The pass parks before it starts, so it looks to everything else exactly like
 // a slow one: the claim is held and heartbeaten, later selections coalesce
 // onto its token, and the publish happens when builds are admitted. What the
@@ -885,12 +889,13 @@ func (m *RefViewManager) runDetached(
 		m.endFailed(closingCtx, build, view, admissionErr)
 		return RefViewResult{}, admissionErr
 	}
+	family := m.laneFamily(buildCtx, req.FamilyID, base)
 	go func() {
 		defer releaseBuild()
 		stop := m.heartbeat(buildCtx, build)
 		defer stop()
 		buildCtx := m.gate.withAttempt(buildCtx, "ref_view", view.RefViewID, nil)
-		release, err := m.gate.Acquire(buildCtx, ViewBuildInteractive)
+		release, err := m.gate.AcquireForFamily(buildCtx, ViewBuildInteractive, family)
 		if err != nil {
 			waitErr := fmt.Errorf("indexer: wait for ref-view build admission: %w", err)
 			m.endFailed(buildCtx, build, view, waitErr)
@@ -920,7 +925,7 @@ func (m *RefViewManager) runDetached(
 		done <- outcome{result: result, err: err}
 	}()
 
-	if !m.gate.Admitted() {
+	if !m.gate.AdmittedForFamily(family) {
 		viewmetrics.Count(viewmetrics.RefViewSelectionTotal, viewmetrics.RefViewDeferred)
 		m.logger.Debug("ref view manager: build deferred until the daemon has warmed up",
 			zap.String("ref_view", view.RefViewID), zap.String("build_token", build.BuildToken))
@@ -938,6 +943,31 @@ func (m *RefViewManager) runDetached(
 	m.logger.Debug("ref view manager: selection answered while its build runs on",
 		zap.String("ref_view", view.RefViewID), zap.String("build_token", build.BuildToken))
 	return m.building(view, build, resolved), nil
+}
+
+// laneFamily is the family a build asks for the lane with. Empty means that it
+// waits for the end of warmup.
+//
+// Only a build over a published base may go earlier. A ready family says that its
+// primary graph has one; this view may be of another graph of the family, and
+// without a published base it would read the corpus that warmup still writes.
+//
+// A base published before this process started sent no adoption event, so
+// readiness is read from the catalog here, as a checkout's loop does it
+// (admissionWait). A repository without worktrees has no such loop.
+func (m *RefViewManager) laneFamily(ctx context.Context, familyID string, base primaryBase) string {
+	if familyID == "" || base.generationID <= 0 {
+		return ""
+	}
+	if !m.gate.AdmittedForFamily(familyID) {
+		// The epoch comes before the catalog read: a primary that is replaced
+		// in between refuses the mark.
+		epoch := m.gate.FamilyReadinessEpoch(familyID)
+		if familyBasePublished(ctx, m.catalog, familyID) {
+			m.gate.MarkFamilyReady(familyID, epoch)
+		}
+	}
+	return familyID
 }
 
 // building is the answer a selection gives when the pass it claimed is still

@@ -69,6 +69,48 @@ func TestRefViewOfAReadyFamilyIsBuiltDuringWarmup(t *testing.T) {
 		"the view waits for the end of warmup although its family is ready: %+v, gate %+v", result, gate.Stats())
 }
 
+// After a restart no event says that the base is published: it was published
+// before. The build has to find that out itself.
+func TestRefViewFindsItsFamilyReadyFromTheCatalog(t *testing.T) {
+	f := newRefViewFixture(t)
+	commit, _ := f.commitTree(builderTreeB(), "B")
+	f.setRef("refs/heads/feature", commit)
+	publishCommittedBase(t, f)
+
+	gate := NewViewBuildGate()
+	manager := f.managerTuned(t, nil, func(cfg *RefViewManagerConfig) { cfg.Gate, cfg.buildGrace = gate, time.Minute })
+	defer func() { _ = manager.Close() }()
+	request := f.request("refs/heads/feature")
+	request.FamilyID = f.familyID
+	result, err := manager.EnsureRefView(context.Background(), request)
+	require.NoError(t, err)
+	require.Equal(t, store_sqlite.RefViewReady, result.State)
+	require.False(t, gate.Admitted())
+}
+
+// Without a published base of its own, a view is built over the corpus that
+// warmup still writes. It waits, whatever its family says.
+func TestRefViewOverAnUnpublishedBaseWaitsForWarmup(t *testing.T) {
+	f := newRefViewFixture(t)
+	commit, _ := f.commitTree(builderTreeB(), "B")
+	f.setRef("refs/heads/feature", commit)
+
+	gate := NewViewBuildGate()
+	require.True(t, gate.MarkFamilyReady(f.familyID, gate.FamilyReadinessEpoch(f.familyID)))
+	manager := f.managerTuned(t, nil, func(cfg *RefViewManagerConfig) { cfg.Gate = gate })
+	defer func() { _ = manager.Close() }()
+	request := f.request("refs/heads/feature")
+	request.FamilyID = f.familyID
+	result, err := manager.EnsureRefView(context.Background(), request)
+	require.NoError(t, err)
+	require.Equal(t, store_sqlite.RefViewBuilding, result.State)
+	require.Eventually(t, func() bool { return gate.Stats().InteractiveQueued == 1 }, 10*time.Second, 10*time.Millisecond)
+	require.False(t, gate.Stats().Active)
+
+	gate.Open()
+	f.awaitBuildState(result.RefViewID, store_sqlite.ViewGenerationReady)
+}
+
 // A killed process leaves its claim behind. The next process must not hand out
 // that build id: nothing works on it.
 func TestRefViewBuildOfAKilledProcessEndsAtTheNextStart(t *testing.T) {
