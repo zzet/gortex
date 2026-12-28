@@ -130,6 +130,11 @@ func TestRecordCheckoutDistinguishesMissingAndBrokenGit(t *testing.T) {
 	require.NoError(t, os.Mkdir(filepath.Join(root, ".git"), 0o755))
 	assert.ErrorIs(t, record(t.Context()), gitstate.ErrInventoryUnavailable)
 
+	// The marker can also be above the directory being tracked.
+	root = filepath.Join(root, "nested")
+	require.NoError(t, os.Mkdir(root, 0o755))
+	assert.ErrorIs(t, record(t.Context()), gitstate.ErrInventoryUnavailable)
+
 	root = t.TempDir()
 	writeFile(t, filepath.Join(root, ".git"), "gitdir: missing\n")
 	_, err := f.lc.recordCheckout(t.Context(), "repo", root, TrackSourceConfig, true)
