@@ -2002,13 +2002,30 @@ func dropLargestFields(fields map[string]any, budget int) ([]byte, bool) {
 	return nil, false
 }
 
+// waitsForLabelledVerdict names the relation consumers that still answer, with
+// a pending label, when their require_fresh wait expires.
+func waitsForLabelledVerdict(name string) bool {
+	return name == "verify_change" || name == "get_edit_plan"
+}
+
+// withConsumerWaitDeadline fixes one deadline for the wait before such a
+// consumer's handler and the one inside it, so that a request without a
+// wait_deadline does not wait its default budget twice.
+func withConsumerWaitDeadline(ctx context.Context, name string, freshness requestFreshness) context.Context {
+	if !freshness.requireFresh || !waitsForLabelledVerdict(name) {
+		return ctx
+	}
+	return context.WithValue(ctx, freshSymbolDeadlineKey{}, freshness.effectiveDeadline(time.Now(), ctx))
+}
+
 func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp.CallToolRequest, freshness requestFreshness) *mcp.CallToolResult {
 	// These relation consumers own their scoped wait after lowering targets.
-	// An expired request yields their labelled verdict, not a pre-handler refusal.
-	switch name {
-	case "verify_change", "get_edit_plan", "change_contract", "preview_edit":
+	if name == "change_contract" || name == "preview_edit" {
 		return nil
 	}
+	// An expired request yields these consumers' labelled verdict, not a
+	// pre-handler refusal.
+	labelled := waitsForLabelledVerdict(name)
 	view := requestViewFromContext(ctx)
 	if !freshness.requireFresh || view != nil && view.readsOwnCheckout() {
 		return nil
@@ -2025,14 +2042,47 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 	if freshness.scope != "" {
 		scope = freshness.scope
 	}
+	if labelled {
+		for i := range ids {
+			ids[i] = s.resolveSymbolID(ctx, ids[i])
+		}
+	}
 	started := time.Now()
 	deadline := freshness.effectiveDeadline(started, ctx)
+	// A facade call can wait in the middleware and again before its leaf. The
+	// second outcome replaces the first, so it carries the time of both.
+	waitedSoFar := func() time.Duration {
+		waited := time.Since(started)
+		total := recordProjectedWatchedWait(ctx, waited)
+		if prior := view.freshnessOutcome(); prior != nil {
+			total = max(total, prior.waited+waited)
+		}
+		return total
+	}
+	// end closes a wait that did not reach its scope. Labelled consumers record
+	// how it ended and go on to their handler.
+	end := func(label relationFreshness) *mcp.CallToolResult {
+		label.waited = waitedSoFar()
+		if !labelled {
+			return label.requireFreshError()
+		}
+		reason := freshnessWaitEnd(ctx, false)
+		if label.state == "failed" {
+			reason = "graph_failed"
+		}
+		if view != nil {
+			view.mu.Lock()
+			view.freshness = &requestFreshnessOutcome{reason: reason, deadline: deadline, waited: label.waited}
+			view.mu.Unlock()
+		}
+		return nil
+	}
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		label := s.freshnessFor(ctx, scope, ids, files)
 		if label.state == "" {
-			waited := recordProjectedWatchedWait(ctx, time.Since(started))
+			waited := waitedSoFar()
 			if view != nil {
 				view.mu.Lock()
 				view.freshness = &requestFreshnessOutcome{fresh: true, deadline: deadline, waited: waited}
@@ -2041,14 +2091,17 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 			return nil
 		}
 		if label.state == "failed" || !time.Now().Before(deadline) {
-			label.waited = recordProjectedWatchedWait(ctx, time.Since(started))
-			return label.requireFreshError()
+			return end(label)
+		}
+		if labelled {
+			// Only a call that has to wait gives its dispatch slot back. With
+			// nothing pending, the handler's walk stays under the cap.
+			releaseDispatchSlot(ctx)
 		}
 		select {
 		case <-ticker.C:
 		case <-ctx.Done():
-			label.waited = recordProjectedWatchedWait(ctx, time.Since(started))
-			return label.requireFreshError()
+			return end(label)
 		}
 	}
 }
