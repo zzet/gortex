@@ -392,6 +392,18 @@ func TestChangeDocumentRejectsUnsentOpenClaim(t *testing.T) {
 	require.Nil(t, p.sourceCache[path])
 }
 
+// Wait for a caller to actually join the blocked flight, rather than
+// guessing when it was scheduled.
+func waitForJoinedDocumentFlight(t *testing.T, p *Provider, path string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		p.docMu.RLock()
+		defer p.docMu.RUnlock()
+		flight := p.docFlights[path]
+		return flight != nil && flight.joined > 0
+	}, codeActionWaitTimeout, time.Millisecond, "caller did not join the document flight")
+}
+
 // A second caller must not observe success until the first didOpen has
 // actually reached the wire; otherwise its ensuing edit can be lost.
 func TestEnsureFileOpenWaitsForInFlightOpen(t *testing.T) {
@@ -412,10 +424,11 @@ func TestEnsureFileOpenWaitsForInFlightOpen(t *testing.T) {
 	require.NoError(t, err)
 	second := make(chan error, 1)
 	go func() { second <- p.EnsureFileOpen(root, "x.go") }()
+	waitForJoinedDocumentFlight(t, p, filepath.Join(root, "x.go"))
 	select {
 	case err := <-second:
 		t.Fatalf("second open returned before first frame finished: %v", err)
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 	body := make([]byte, length)
 	_, err = io.ReadFull(serverIn, body)
@@ -532,20 +545,22 @@ func TestOpenCloseOpenWireOrder(t *testing.T) {
 	n := readHeader()
 	closed := make(chan error, 1)
 	go func() { closed <- p.closeDocument(path) }()
+	waitForJoinedDocumentFlight(t, p, path)
 	select {
 	case err := <-closed:
 		t.Fatalf("close finished before didOpen: %v", err)
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 	require.Equal(t, "textDocument/didOpen", readMethod(n))
 	wait(first)
 	n = readHeader()
 	reopened := make(chan error, 1)
 	go func() { reopened <- p.EnsureFileOpen(root, "x.go") }()
+	waitForJoinedDocumentFlight(t, p, path)
 	select {
 	case err := <-reopened:
 		t.Fatalf("open finished before didClose: %v", err)
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 	require.Equal(t, "textDocument/didClose", readMethod(n))
 	wait(closed)
@@ -568,6 +583,52 @@ func TestDeadClientCannotSatisfyCachedOpen(t *testing.T) {
 	require.ErrorIs(t, p.openDocumentOnce(path), errDocumentChangedWhileSending)
 }
 
+// The on-demand MCP calls pass the file's containing directory, not the
+// workspace root. A restart after a dead connection must retain the latter.
+func TestEnsureFileOpenRestartsAtBoundWorkspace(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	path := filepath.Join(sub, "x.go")
+	require.NoError(t, os.WriteFile(path, []byte("package x"), 0o600))
+
+	server, addr := newFakeLSPSocketServer(t, "tcp")
+	initialized := make(chan InitializeParams, 1)
+	server.mu.Lock()
+	server.handler = func(method string, params json.RawMessage) (any, bool) {
+		if method == "initialize" {
+			var init InitializeParams
+			if err := json.Unmarshal(params, &init); err != nil {
+				return nil, false
+			}
+			initialized <- init
+		}
+		return server.defaultHandler(method, params)
+	}
+	server.mu.Unlock()
+	p := passiveProvider(t, "tcp", addr, false)
+	defer func() { require.NoError(t, p.Close()) }()
+	p.setBoundRoot(root)
+	dead := &Client{done: make(chan struct{})}
+	dead.markClosed()
+	p.client = dead
+	p.openDocs[path] = true
+	p.docVersions[path] = 1
+
+	require.NoError(t, p.EnsureFileOpen(sub, "x.go"))
+	select {
+	case init := <-initialized:
+		require.Equal(t, pathToURI(root), init.RootURI)
+	case <-time.After(codeActionWaitTimeout):
+		t.Fatal("replacement server did not initialize")
+	}
+	require.Equal(t, root, *p.boundRoot.Load())
+	require.NotSame(t, dead, p.Client())
+	p.docMu.RLock()
+	defer p.docMu.RUnlock()
+	require.Equal(t, 1, p.docVersions[path])
+}
+
 // The first owner's actual I/O error is shared with its concurrent waiter;
 // a failed open must not be mistaken for a successful or retryable claim.
 type blockedOpenWriter struct {
@@ -587,6 +648,73 @@ func (w *blockedOpenWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 func (*blockedOpenWriter) Close() error { return nil }
+
+// A write interrupted by a connection replacement is safe to retry on the
+// new stream; a write error on the current client still reaches its callers.
+func TestOpenDocumentRetriesWriteFailureAfterReplacement(t *testing.T) {
+	w := &blockedOpenWriter{entered: make(chan struct{}), release: make(chan struct{}), err: fmt.Errorf("old stream closed")}
+	old := &Client{stdin: w, done: make(chan struct{})}
+	replacement, newIn, _, cleanup := newPipedClient(t)
+	defer cleanup()
+	p := NewProvider("fake", nil, []string{"go"}, false, 0, zap.NewNop())
+	p.client = old
+	root := t.TempDir()
+	path := filepath.Join(root, "x.go")
+	require.NoError(t, os.WriteFile(path, []byte("disk text"), 0o600))
+	result := make(chan error, 1)
+	go func() { result <- p.EnsureFileOpen(root, "x.go") }()
+	defer func() {
+		select {
+		case <-w.release:
+		default:
+			close(w.release)
+		}
+	}()
+	select {
+	case <-w.entered:
+	case <-time.After(codeActionWaitTimeout):
+		t.Fatal("old write did not start")
+	}
+	p.lifetimeMu.Lock()
+	p.docMu.Lock()
+	p.client = replacement
+	p.docVersions = map[string]int{}
+	p.openDocs = map[string]bool{}
+	p.docFlights = nil
+	p.sourceCache = nil
+	p.docMu.Unlock()
+	p.lifetimeMu.Unlock()
+	close(w.release)
+	// Read the retry concurrently so a missing retry produces a bounded
+	// assertion failure rather than waiting on the replacement pipe forever.
+	frames := make(chan []byte, 1)
+	go func() {
+		frame, _ := readFramed(newIn)
+		frames <- frame
+	}()
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-time.After(codeActionWaitTimeout):
+		t.Fatal("replacement open did not finish")
+	}
+	select {
+	case frame := <-frames:
+		var notification struct {
+			Method string
+			Params DidOpenTextDocumentParams
+		}
+		require.NoError(t, json.Unmarshal(frame, &notification))
+		require.Equal(t, "textDocument/didOpen", notification.Method)
+		require.Equal(t, pathToURI(path), notification.Params.TextDocument.URI)
+	case <-time.After(codeActionWaitTimeout):
+		t.Fatal("replacement did not receive didOpen")
+	}
+	p.docMu.RLock()
+	defer p.docMu.RUnlock()
+	require.Equal(t, 1, p.docVersions[path])
+	require.Empty(t, p.docFlights)
+}
 
 func TestConcurrentEnsureFileOpenSharesWriteFailure(t *testing.T) {
 	broken := fmt.Errorf("failed didOpen body")
@@ -613,10 +741,11 @@ func TestConcurrentEnsureFileOpenSharesWriteFailure(t *testing.T) {
 	}
 	second := make(chan error, 1)
 	go func() { second <- p.EnsureFileOpen(root, "x.go") }()
+	waitForJoinedDocumentFlight(t, p, path)
 	select {
 	case err := <-second:
 		t.Fatalf("open waiter returned prematurely: %v", err)
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 	close(w.release)
 	for _, result := range []chan error{first, second} {

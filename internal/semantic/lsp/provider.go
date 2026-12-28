@@ -3078,6 +3078,7 @@ type documentFlight struct {
 	closing bool
 	done    chan struct{}
 	err     error
+	joined  int // total callers admitted to wait for this flight, guarded by docMu
 }
 
 func (p *Provider) finishDocumentFlight(path string, flight *documentFlight, err error) {
@@ -3116,7 +3117,13 @@ func (p *Provider) openDocument(repoRoot, relPath string) error {
 	if !errors.Is(err, errDocumentChangedWhileSending) {
 		return err
 	}
-	if err := p.ensureClient(repoRoot); err != nil {
+	// EnsureFileOpen callers may pass the document's directory. A retry
+	// must restart the server at its previously bound workspace root.
+	workspaceRoot := repoRoot
+	if bound := p.boundRoot.Load(); bound != nil {
+		workspaceRoot = *bound
+	}
+	if err := p.ensureClient(workspaceRoot); err != nil {
 		return err
 	}
 	return p.openDocumentOnce(absPath)
@@ -3150,6 +3157,7 @@ func (p *Provider) openDocumentOnce(absPath string) (err error) {
 		p.docMu.Lock()
 		flight := p.docFlights[absPath]
 		if flight != nil && flight.client == client {
+			flight.joined++
 			p.docMu.Unlock()
 			p.lifetimeMu.Unlock()
 			err := waitDocumentFlight(ctx, flight)
@@ -3185,7 +3193,7 @@ func (p *Provider) openDocumentOnce(absPath string) (err error) {
 			return err
 		}
 		langID := p.languageIDFor(absPath)
-		return client.notifyPrepared("textDocument/didOpen", func() (any, func() error, error) {
+		err = client.notifyPrepared("textDocument/didOpen", func() (any, func() error, error) {
 			p.lifetimeMu.Lock()
 			p.docMu.RLock()
 			current := !p.closed && p.client == client && p.docFlights[absPath] == flight
@@ -3199,6 +3207,15 @@ func (p *Provider) openDocumentOnce(absPath string) (err error) {
 			}
 			return params, func() error { return p.commitSentDocument(client, absPath, 0, content) }, nil
 		})
+		if err != nil && !errors.Is(err, errDocumentChangedWhileSending) {
+			p.lifetimeMu.Lock()
+			replaced := !p.closed && p.client != client
+			p.lifetimeMu.Unlock()
+			if replaced {
+				return fmt.Errorf("%s: %w: %w", absPath, errDocumentChangedWhileSending, err)
+			}
+		}
+		return err
 	}
 }
 
@@ -3286,6 +3303,7 @@ func (p *Provider) closeDocument(absPath string) (err error) {
 		p.docMu.Lock()
 		flight := p.docFlights[absPath]
 		if flight != nil && flight.client == client {
+			flight.joined++
 			p.docMu.Unlock()
 			p.lifetimeMu.Unlock()
 			err := waitDocumentFlight(ctx, flight)
