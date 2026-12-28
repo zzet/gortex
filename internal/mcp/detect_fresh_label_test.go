@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -156,10 +157,28 @@ func TestDetectClaimsNoFreshnessWithoutProof(t *testing.T) {
 	t.Run("partial sent at answer_deadline", func(t *testing.T) {
 		s, _, _, _ := detectLabelFixture(t)
 		release := make(chan struct{})
-		stubDetectImpact(t, impact(func() { <-release }, false))
+		walking, walked := make(chan struct{}), make(chan struct{})
+		var enter, leave, freed sync.Once
+		free := func() { freed.Do(func() { close(release) }) }
+		t.Cleanup(free)
+		stubDetectImpact(t, impact(func() {
+			enter.Do(func() { close(walking) })
+			<-release
+			leave.Do(func() { close(walked) })
+		}, false))
 		res, fields := callDetectLabel(t, s, detectFreshArgs(map[string]any{
 			"answer_deadline": time.Now().Add(1500 * time.Millisecond).Format(time.RFC3339Nano)}))
-		close(release)
+		// The partial is sent while the run it left behind is still in the
+		// stub. That unrouted run has no view to hand off, so nothing counts
+		// it: join its walk here, or cleanup puts the stub back while the run
+		// reads it.
+		select {
+		case <-walking:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the run left behind never reached the impact walk")
+		}
+		free()
+		<-walked
 		require.Equal(t, true, resultJSON(t, res)["files_pending"], resultText(res))
 		requireDetectNotFresh(t, fields)
 	})
