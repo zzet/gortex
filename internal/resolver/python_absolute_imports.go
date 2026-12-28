@@ -153,6 +153,33 @@ func (r *Resolver) pythonModuleInRepo(e *graph.Edge, module string) bool {
 	}
 }
 
+// pythonCallModuleInRepo reports whether an unresolved Python call names a
+// module indexed under an import root of the caller's repository ("" or "src").
+// Unlike pythonModuleInRepo (used for per-name import edges), it never matches
+// arbitrary directories, non-package folders, sibling files beside the caller,
+// or standard-library top-level names — so `logging.getLogger()` beside
+// `src/flask/logging.py`, `json.dumps()` in a repo with `json/`, and
+// `flask.Flask()` in a repo with `integrations/flask.py` keep their outside
+// targets.
+func (r *Resolver) pythonCallModuleInRepo(e *graph.Edge, importPath, callerRepo string) bool {
+	if e.Kind != graph.EdgeCalls || !isPythonSourcePath(e.FilePath) || !isDottedPythonModule(importPath) {
+		return false
+	}
+	if _, firstParty := r.resolvePythonDottedImport(importPath, callerRepo); firstParty {
+		return true
+	}
+	// `from mod import name; name()` carries `importPath == "mod.name"`. When
+	// `mod` is a single-file module (`mod.py` or `src/mod.py`) rather than a
+	// package directory with `__init__.py`, check the parent module `mod`.
+	if name := pythonImportedName(importPath); name != "" {
+		parent := importPath[:len(importPath)-len(name)-1]
+		if _, firstParty := r.resolvePythonDottedImport(parent, callerRepo); firstParty {
+			return true
+		}
+	}
+	return false
+}
+
 // pythonFirstPartyImportMeta marks the external stub of a Python statement-level
 // import whose module is in the caller's repository but no single file
 // defines (resolvePythonDottedImport), so module attribution leaves it off
@@ -364,6 +391,39 @@ func (r *Resolver) resolvePythonModuleExtern(e *graph.Edge, importPath, symbol, 
 		return true
 	}
 	if !isDottedPythonModule(importPath) {
+		return false
+	}
+	if attrPath, _ := e.Meta["py_attr_path"].(string); attrPath != "" {
+		if !isDottedPythonModule(attrPath) {
+			return false
+		}
+		subMod := importPath + "." + attrPath
+		// Only try the submodule reading when importPath.attrPath maps to an
+		// indexed module file, and skip the `from a.b import f` reading so
+		// `pkg.Cls.method()` never binds to class Cls and outside chains like
+		// `datetime.datetime.now()` keep their original classification.
+		file, _ := r.resolvePythonDottedImport(subMod, callerRepo)
+		if file == "" {
+			return false
+		}
+		candidates, err := r.cachedFindExternNodesByName(symbol, e)
+		if err != nil {
+			return false
+		}
+		if match := matchPythonModuleNode(candidates, func(fp string) bool {
+			return fp == file
+		}, callerRepo); match != nil {
+			r.bindPythonModuleExtern(e, match, callerRepo, stats)
+			return true
+		}
+		if path.Base(file) == "__init__.py" {
+			if initNode := r.cachedGetNode(file); initNode != nil {
+				if match := r.pythonReexportedNode(e, []*graph.Node{initNode}, symbol, callerRepo); match != nil {
+					r.bindPythonModuleExtern(e, match, callerRepo, stats)
+					return true
+				}
+			}
+		}
 		return false
 	}
 	type reading struct{ module, name string }

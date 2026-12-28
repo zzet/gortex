@@ -2,6 +2,7 @@ package languages
 
 import (
 	"strings"
+	"unicode"
 
 	"github.com/zzet/gortex/internal/graph"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
@@ -119,23 +120,55 @@ func (s *pyScope) lookup(name string) *pyName {
 	return nil
 }
 
-// lookupImport returns the module path behind a call's receiver or name. Only
-// the first part of a dotted receiver (`os.path`) is a name; the parts after
-// it count as far as the file imports them as a module.
-func (s *pyScope) lookupImport(receiver string) (string, bool) {
-	head, _, _ := strings.Cut(receiver, ".")
+// lookupImport returns the module path behind a call's receiver or name, plus
+// any trailing dotted attribute segments after the matched import prefix (for
+// example "json" for `import flask; flask.json.dumps()` or `import flask as f;
+// f.json.dumps()`). Only the first part of a dotted receiver (`os.path`) is a
+// name; the parts after it count as far as the file imports them as a module.
+func (s *pyScope) lookupImport(receiver string) (importPath, attrPath string, ok bool) {
+	head, rest, _ := strings.Cut(receiver, ".")
 	n := s.lookup(head)
 	if n == nil || n.importPath == "" {
-		return "", false
+		return "", "", false
 	}
 	if n.importPath == head {
 		for m := receiver; len(m) > len(head); m = m[:strings.LastIndexByte(m, '.')] {
 			if s.modules[m] {
-				return m, true
+				if len(m) < len(receiver) {
+					tail := receiver[len(m)+1:]
+					if pyIsDottedIdent(tail) {
+						return m, tail, true
+					}
+				}
+				return m, "", true
 			}
 		}
 	}
-	return n.importPath, true
+	if pyIsDottedIdent(rest) {
+		return n.importPath, rest, true
+	}
+	return n.importPath, "", true
+}
+
+func pyIsDottedIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, part := range strings.Split(s, ".") {
+		if part == "" {
+			return false
+		}
+		for i, r := range part {
+			if i == 0 {
+				if r != '_' && !unicode.IsLetter(r) {
+					return false
+				}
+			} else if r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // isRelativeImport reports whether a relative import binds the receiver.

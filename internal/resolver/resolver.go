@@ -6151,6 +6151,14 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 		return
 	}
 
+	// An unresolved Python call whose module is indexed under an import root
+	// of the caller's repository stays unresolved rather than becoming a
+	// stdlib:: or dep:: external call stub.
+	if r.pythonCallModuleInRepo(e, importPath, callerRepo) {
+		stats.Unresolved++
+		return
+	}
+
 	// Pass 2: classify the import path. "stdlib::" when the path looks
 	// like a Go stdlib package (no dot in the first segment and not a
 	// known module vendor prefix). "dep::" otherwise. Callers can treat

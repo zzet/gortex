@@ -417,11 +417,15 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 		} else if c.isAttr {
 			// Module-qualified call (requests.get, np.array, os.path.join):
 			// attach the import path so resolver can classify externally.
-			if importPath, ok := scope.lookupImport(c.receiver); ok {
+			if importPath, attrPath, ok := scope.lookupImport(c.receiver); ok {
+				meta := map[string]any{"py_import_path": importPath}
+				if attrPath != "" {
+					meta["py_attr_path"] = attrPath
+				}
 				edge := &graph.Edge{
 					From: callerID, To: "unresolved::extern::" + importPath + "::" + c.name,
 					Kind: graph.EdgeCalls, FilePath: filePath, Line: c.line,
-					Meta: map[string]any{"py_import_path": importPath},
+					Meta: meta,
 				}
 				stampReturnUsage(edge, c.returnUsage)
 				result.Edges = append(result.Edges, edge)
@@ -488,7 +492,7 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			stampReturnUsage(edge, c.returnUsage)
 			result.Edges = append(result.Edges, edge)
 			continue
-		} else if importPath, ok := scope.lookupImport(c.name); ok {
+		} else if importPath, _, ok := scope.lookupImport(c.name); ok {
 			// A plain call through an absolute import uses the same extern
 			// stub as a qualified call (array() and np.array()).
 			edge := &graph.Edge{
