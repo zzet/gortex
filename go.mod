@@ -227,7 +227,6 @@ require (
 	github.com/gofrs/flock v0.13.2
 	github.com/gomlx/go-huggingface v0.4.53
 	github.com/google/go-github/v88 v88.0.0
-	github.com/google/renameio v1.0.1
 	github.com/google/uuid v1.6.0
 	github.com/gortexhq/gcx-go v0.1.0
 	github.com/gortexhq/tree-sitter-dart v0.1.0
@@ -319,6 +318,7 @@ require (
 	github.com/gomlx/onnx-gomlx v0.5.45 // indirect
 	github.com/google/go-querystring v1.2.0 // indirect
 	github.com/google/jsonschema-go v0.4.3 // indirect
+	github.com/google/renameio v1.0.1 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
