@@ -557,6 +557,9 @@ func (s *Server) awaitCheckoutFreshness(
 		fresh, reason, retry, ticketAbandoned := awaitFreshnessTicket(ctx, ticket, deadline)
 		if !retry {
 			trace.noteTicketEnd(fresh)
+			if fresh && !s.awaitPriorCheckoutReceipts(ctx, ticket, deadline) {
+				return false, freshnessWaitEnd(ctx, false)
+			}
 			return fresh, reason
 		}
 		abandoned = ticketAbandoned
@@ -569,6 +572,37 @@ func (s *Server) awaitCheckoutFreshness(
 			return false, freshnessWaitEnd(ctx, abandoned)
 		}
 	}
+}
+
+// A refresh can settle several tickets in one cycle. The reader can wake
+// before the goroutines recording earlier edits have stored their results.
+// Wait for those receipts before the handler snapshots pending files. Only
+// the coordinator's admission sequence orders the tickets, not the SQLite
+// generation that was published.
+func (s *Server) awaitPriorCheckoutReceipts(ctx context.Context, read *indexer.CheckoutRefreshTicket, deadline time.Time) bool {
+	settled := true
+	s.mutationReceipts.Range(func(_, value any) bool {
+		r, ok := value.(*mutationReceipt)
+		if !ok || !r.checkoutScoped || r.checkoutID != read.CheckoutID || r.checkoutIncarnation != read.Incarnation ||
+			r.generation >= read.Ticket.Generation {
+			return true
+		}
+		select {
+		case <-r.done:
+			return true
+		default:
+		}
+		wait, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		select {
+		case <-r.done:
+			return true
+		case <-wait.Done():
+			settled = false
+			return false
+		}
+	})
+	return settled
 }
 
 // awaitFreshnessTicket blocks on one admitted ticket. The third return says the

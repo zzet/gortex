@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -422,6 +423,49 @@ func TestRequireFreshReportsAnUnavailableCoordinator(t *testing.T) {
 	require.Equal(t, false, rider["fresh"], "rider = %v", rider)
 	require.Equal(t, freshReasonCoordinatorUnavailable, rider["fresh_reason"], "rider = %v", rider)
 	require.Len(t, waiter.observed(), 1, "a terminal refusal must not be retried until the deadline")
+}
+
+// A read ticket can report before the earlier edit receipt is recorded.
+// Model both deliveries independently, without relying on scheduling luck.
+func TestRequireFreshWaitsForEarlierCheckoutReceipts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		checkout := store_sqlite.Checkout{
+			CheckoutID: "wt", Incarnation: "current", RootPath: "root",
+			State: store_sqlite.CheckoutStateReady, EffectiveMode: store_sqlite.CheckoutModeAutomatic,
+		}
+		s := &Server{freshnessWaiter: &fakeFreshnessWaiter{
+			answer: func(_ int, checkoutID, root string) (*indexer.CheckoutRefreshTicket, error) {
+				ticket := settledTicket(checkoutID, root, 2)
+				ticket.Incarnation = checkout.Incarnation
+				return ticket, nil
+			},
+		}}
+		pending := func(id, incarnation string, generation uint64) *mutationReceipt {
+			r := newMutationReceipt("edit.go", "repo")
+			r.checkoutScoped, r.checkoutID, r.checkoutIncarnation = true, id, incarnation
+			r.generation = generation
+			s.mutationReceipts.Store(r.id, r)
+			return r
+		}
+		earlier := pending("wt", "current", 1)
+		pending("wt", "current", 3)
+		pending("other", "current", 1)
+		pending("wt", "old", 1)
+
+		fresh, reason := s.awaitCheckoutFreshness(t.Context(), checkout, time.Now().Add(time.Second))
+		require.False(t, fresh)
+		require.Equal(t, freshReasonDeadlineExceeded, reason)
+
+		answer := make(chan bool, 1)
+		go func() {
+			fresh, _ := s.awaitCheckoutFreshness(t.Context(), checkout, time.Now().Add(time.Second))
+			answer <- fresh
+		}()
+		synctest.Wait()
+		require.Empty(t, answer)
+		close(earlier.done)
+		require.True(t, <-answer, "a later edit or another checkout must not block the read")
+	})
 }
 
 // A superseded ticket means the tree moved while the coordinator sampled it.
