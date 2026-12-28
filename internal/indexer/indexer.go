@@ -5423,29 +5423,7 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 			coldManifests.contractsReady = true
 		}
 
-		// Test-edge pass — runs once the call graph is final. Skipped
-		// under deferGlobalPasses so a batch caller can fold this into
-		// one global pass after the per-repo loop.
 		if !idx.deferGlobalPasses.Load() {
-			reporter.Report("test edge pass", 0, 0)
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			marked, emitted, err := markTestSymbolsAndEmitEdgesContext(ctx, idx.graph)
-			if err != nil {
-				return nil, err
-			}
-			if marked > 0 || emitted > 0 {
-				idx.logger.Info("test edges emitted",
-					zap.Int("test_symbols", marked),
-					zap.Int("edges", emitted),
-				)
-			}
-			// The graph-wide projection above already covers every test
-			// caller ResolveAll noted on the retarget frontier; discard it
-			// so the first warm save does not re-project the whole test
-			// corpus under ResolveMutex for nothing.
-			idx.resolver.TakeRetargetedTestCallFiles()
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -5511,6 +5489,27 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 					zap.Any("per_synthesizer", rep.Per),
 				)
 			}
+			// Project tests after framework resolution: a qualified Rust call
+			// can still be unresolved until the Rust scope pass runs.
+			reporter.Report("test edge pass", 0, 0)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			marked, emitted, err := markTestSymbolsAndEmitEdgesContext(ctx, idx.graph)
+			if err != nil {
+				return nil, err
+			}
+			if marked > 0 || emitted > 0 {
+				idx.logger.Info("test edges emitted",
+					zap.Int("test_symbols", marked),
+					zap.Int("edges", emitted),
+				)
+			}
+			// The graph-wide projection above already covers every test
+			// caller ResolveAll noted on the retarget frontier; discard it
+			// so the first warm save does not re-project the whole test
+			// corpus under ResolveMutex for nothing.
+			idx.resolver.TakeRetargetedTestCallFiles()
 			// External-call placeholder synthesis (opt-in) — runs after
 			// the resolver and stub passes so only genuinely un-indexed
 			// external targets are left to materialise.

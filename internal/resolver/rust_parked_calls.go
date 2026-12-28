@@ -54,6 +54,9 @@ func (r *Resolver) followParkedRustCall(e *graph.Edge, stats *ResolveStats) bool
 			continue
 		}
 		added = added || guess && n.ID != prev && r.addedBySave(n)
+		if r.rustExampleMismatch(caller.RepoPrefix, caller.FilePath, n.FilePath) {
+			continue // an example target is not a crate the call can follow into
+		}
 		if rustBaseTypeName(nodeReceiverType(n)) != owner {
 			continue
 		}

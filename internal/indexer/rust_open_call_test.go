@@ -60,6 +60,86 @@ func openRustPathCalls(g graph.Store) []string {
 	return slices.Compact(names)
 }
 
+func TestRustStandaloneTestEdges(t *testing.T) {
+	root := t.TempDir()
+	api := filepath.Join(root, "src", "api.rs")
+	testFile := filepath.Join(root, "tests", "it.rs")
+	writeFileMk(t, filepath.Join(root, "Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+	writeFileMk(t, filepath.Join(root, "src", "lib.rs"), "pub mod api;\npub fn shared() {}\n")
+	writeFileMk(t, api, "// added later\n")
+	writeFileMk(t, testFile, "#[test]\nfn t() { app::shared(); app::api::later(); }\n")
+
+	g := graph.New()
+	idx := newTestIndexer(g)
+	t.Cleanup(idx.Close)
+	idx.Registry().Register(languages.NewRustExtractor())
+	idx.Registry().Register(languages.NewTOMLExtractor())
+	_, err := idx.IndexCtx(t.Context(), root)
+	require.NoError(t, err)
+	const caller = "tests/it.rs::t"
+	const shared = "src/lib.rs::shared"
+	const later = "src/api.rs::later"
+	require.NotNil(t, findEdge(g, graph.EdgeCalls, caller, shared))
+	require.NotNil(t, findEdge(g, graph.EdgeTests, caller, shared))
+	require.Nil(t, findEdge(g, graph.EdgeTests, caller, later))
+
+	// Only the definition changes. The incoming resolver must revisit
+	// coverage of the caller without needing to parse the test again.
+	bumpMtime(t, api, "pub fn later() {}\n")
+	result, err := idx.IncrementalReindexPaths(root, []string{api})
+	require.NoError(t, err)
+	require.NotContains(t, result.ReparsedFiles, testFile)
+	require.NotNil(t, findEdge(g, graph.EdgeCalls, caller, later))
+	require.NotNil(t, findEdge(g, graph.EdgeTests, caller, later))
+	require.NotNil(t, findEdge(g, graph.EdgeTests, caller, shared))
+}
+
+func TestRustExampleManifestOnlySave(t *testing.T) {
+	const pkg = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
+	const declared = "\n[[example]]\nname = \"tool\"\npath = \"tools/demo.rs\"\n"
+	const manual = "autoexamples = false\n"
+	files := map[string]string{
+		"app/Cargo.toml":              pkg,
+		"app/tools/demo.rs":           "pub struct Tool;\nimpl Tool { pub fn run() {} }\nfn main() { Tool::run(); }\n#[test]\nfn tool() { app::shared(); Tool::run(); }\n",
+		"app/src/lib.rs":              "pub fn shared() {}\npub fn caller() { Tool::run(); }\n",
+		"app/tests/it.rs":             "#[test]\nfn t() { app::shared(); }\n",
+		"app/examples/tour/main.rs":   "fn main() { Worker::check(); }\n",
+		"app/examples/tour/worker.rs": "pub struct Worker;\nimpl Worker { pub fn check() {} }\n",
+		"app/src/unrelated.rs":        "pub fn unrelated() {}\n",
+	}
+	w := newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
+	manifest := filepath.Join(w.repos[0].Path, "Cargo.toml")
+	// Changing target membership rereads demo.rs, including its inline
+	// test. The integration test in it.rs is an unchanged library caller.
+	checkTests := func(g graph.Store, body string) {
+		t.Helper()
+		want := []string{
+			"app/tests/it.rs::t -> app/src/lib.rs::shared",
+			"app/tools/demo.rs::tool -> app/src/lib.rs::shared",
+			"app/tools/demo.rs::tool -> app/tools/demo.rs::Tool.run",
+		}
+		var got []string
+		for edge := range g.EdgesByKind(graph.EdgeTests) {
+			got = append(got, edge.From+" -> "+edge.To)
+		}
+		require.ElementsMatch(t, want, got, body)
+	}
+	checkTests(w.store, pkg)
+	// Adding a target must revoke an old link. Removing it must reopen
+	// the pending name as well, even though no Rust source was saved.
+	for _, body := range []string{pkg + declared, pkg, pkg + manual, pkg, pkg + manual + declared, pkg} {
+		files["app/Cargo.toml"] = body
+		bumpMtime(t, manifest, body)
+		_, err := w.mi.IncrementalReindexRepo("app", []string{manifest})
+		require.NoError(t, err)
+		fresh := newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
+		require.Equal(t, rustCallRows(t, fresh.store), rustCallRows(t, w.store), body)
+		checkTests(fresh.store, body)
+		checkTests(w.store, body)
+		require.Contains(t, linksOfFile(w.store, "tools/demo.rs"), "3 calls app/tools/demo.rs::Tool.run")
+	}
+}
+
 // requireSameRustDecisions opens every path call of a store and decides them
 // all twice: as a save does, which reads the rows that the calls need, and as an
 // index does, which reads the whole graph.

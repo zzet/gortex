@@ -192,6 +192,9 @@ func resolveRustScopeCalls(g graph.Store, cands *frameworkPassCandidates) int {
 		if targetID == "" || targetID == e.To {
 			continue
 		}
+		if idx.exampleBlocked(caller, targetID) {
+			continue
+		}
 		oldTo := e.To
 		e.To = targetID
 		e.Origin = idx.lastOrigin
@@ -253,6 +256,9 @@ func resolveRustTraitOverrides(g graph.Store, idx *rustScopeIndex) int {
 		}
 		target := idx.uniqueTraitMethod(from, trait, method)
 		if target == "" || target == e.To {
+			continue
+		}
+		if idx.exampleBlocked(from, target) {
 			continue
 		}
 		oldTo := e.To
@@ -318,6 +324,13 @@ func rustScopeEdgeCandidate(e *graph.Edge) bool {
 // provenance of the most recent resolve() call so the edge-rewrite loop
 // can stamp it without resolve() returning a struct.
 type rustScopeIndex struct {
+	// examples, getNode and outEdges carry the Cargo example target guard
+	// (see rust_cargo_targets.go). All may be nil in small hand-built
+	// indexes, where the guard falls back to path shape.
+	examples *rustExampleCache
+	getNode  func(string) *graph.Node
+	outEdges func(string) []*graph.Edge
+
 	// methodsByOwner: (repo, ownerType) → method nodes of that type.
 	methodsByOwner map[rustOwnerKey][]*graph.Node
 	// A glob needs a declaration, not just an impl with a matching name.
@@ -408,7 +421,13 @@ func buildRustScopeIndex(g graph.Store, snap *frameworkNodeSnapshot) (*rustScope
 	typeAliases := newRustTypeAliasIndex(g)
 	traitTargets := newRustTraitTargetIndex(g)
 	extendsResolved := resolveRustTraitExtendsWithIndex(g, traitTargets, typeAliases)
+	examples := &rustExampleCache{}
+	getNode := g.GetNode
+	g = &rustScopeStore{Store: g, cache: examples}
 	idx := &rustScopeIndex{
+		examples:          examples,
+		getNode:           getNode,
+		outEdges:          g.GetOutEdges,
 		methodsByOwner:    map[rustOwnerKey][]*graph.Node{},
 		store:             g,
 		traitTargets:      traitTargets,
@@ -771,8 +790,24 @@ func rustMethodOwnerDerivesDefault(g graph.Reader, method *graph.Node) bool {
 	return false
 }
 
-// resolve records provenance for a successful, unambiguous Rust call binding.
+// resolve is resolveCall with the Cargo example guard: a call binds only
+// into the caller's own example target, never into another target by name.
+// When the plain rules fail solely because an unreachable example
+// declaration made a method name ambiguous, recoverExampleAmbiguity (in
+// rust_cargo_targets.go) makes the narrow reachable-only selection.
 func (idx *rustScopeIndex) resolve(e *graph.Edge, caller *graph.Node) string {
+	id := idx.resolveCall(e, caller)
+	if id != "" {
+		if idx.exampleBlocked(caller, id) {
+			return ""
+		}
+		return id
+	}
+	return idx.recoverExampleAmbiguity(e, caller)
+}
+
+// resolveCall records provenance for a successful, unambiguous Rust call binding.
+func (idx *rustScopeIndex) resolveCall(e *graph.Edge, caller *graph.Node) string {
 	repo := caller.RepoPrefix
 
 	// Selector self/Self call: bind to a method of the caller's owner

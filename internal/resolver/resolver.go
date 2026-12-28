@@ -609,6 +609,7 @@ type Resolver struct {
 	targetMarks   map[string]map[string]string
 	rustReexports map[string][]string // the paths that a file re-exports, under the same lock
 	rustLibraries rustLibraryNames    // under the same lock
+	rustExamples  rustExampleCache    // Cargo example target keys, cleared with the lookup caches
 
 	nodesByName     map[string][]*graph.Node
 	nodesByQualName map[string][]*graph.Node
@@ -3799,6 +3800,7 @@ func (r *Resolver) clearLookupCache() {
 	r.clearNamesMiss()
 	r.clearTargetMarks()
 	r.clearImportEvidence()
+	r.rustExamples.Clear()
 	r.csharpNSMu.Lock()
 	r.csharpNSByFile = nil
 	r.csharpNSMu.Unlock()
@@ -6705,6 +6707,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		}
 		candidates = functions
 	}
+	// An example target is its own crate: its declarations are candidates
+	// only for calls from the same target, never by name from the library,
+	// another example or test, or an external crate.
+	candidates = r.dropRustExampleCandidates(callerRepo, e.FilePath, candidates)
 	if isJSTSCall {
 		switch jsLexical {
 		case graph.JSLexicalLocal:
@@ -7246,6 +7252,7 @@ func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveS
 	if !aliased {
 		candidates = r.cachedFindNodesByNameInRepoForEdge(name, callerRepo, e)
 	}
+	candidates = r.dropRustExampleCandidates(callerRepo, e.FilePath, candidates)
 	if len(candidates) == 0 {
 		stats.Unresolved++
 		return
@@ -7322,6 +7329,7 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 	if !aliased {
 		candidates = r.cachedFindNodesByNameInRepoForEdge(name, callerRepo, e)
 	}
+	candidates = r.dropRustExampleCandidates(callerRepo, e.FilePath, candidates)
 	if len(candidates) == 0 {
 		stats.Unresolved++
 		return
@@ -7545,6 +7553,11 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		if r.applyBuiltinIfKnown(e, methodName, stats) {
 			return
 		}
+		stats.Unresolved++
+		return
+	}
+	rawCandidates = r.dropRustExampleCandidates(r.callerRepoPrefix(e), e.FilePath, rawCandidates)
+	if len(rawCandidates) == 0 {
 		stats.Unresolved++
 		return
 	}

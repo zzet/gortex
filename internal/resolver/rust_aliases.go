@@ -40,6 +40,9 @@ func rustNodeImportScope(n *graph.Node) rustImportScope {
 }
 
 type rustTypeAliasIndex struct {
+	examples *rustExampleCache
+	evidence rustExampleEvidence
+
 	uses       map[rustAliasKey][]rustUseBinding // keyed by repo and file; name is empty
 	opaqueUses map[rustAliasKey]bool
 	rootUses   map[rustAliasKey]rustAliasEntry
@@ -88,6 +91,8 @@ func newRustTypeAliasIndexWithPath(g graph.Store, usePath func(*graph.Edge) stri
 		externs:     make(map[rustAliasKey]rustAliasEntry),
 		globExports: make(map[rustGlobExportKey]rustAliasEntry),
 	}
+	idx.examples = &rustExampleCache{}
+	idx.evidence = rustExampleEvidence{get: g.GetNode, out: g.GetOutEdges}
 	names := make(rustLibraryNames)
 	var page []*graph.Edge
 	for edge := range g.EdgesByKind(graph.EdgeImports) {
@@ -396,6 +401,14 @@ func (idx *rustTypeAliasIndex) resolveAt(repo, file, name string) (string, bool,
 		}
 		if !exists {
 			entry, exists = idx.exported[rustExportAliasKey{repo: repo, crate: crate, name: lookup}]
+			// A re-export in an example target is private to that target:
+			// a pub use there exports nothing to the library, another
+			// example, or a test — but a file that mounts the re-export's
+			// module (demo.rs `mod common;`, common.rs `pub use ...`)
+			// reaches it under its own example.
+			if exists && rustExampleMismatch(idx.examples, idx.evidence, repo, file, entry.file) {
+				exists = false
+			}
 			if exists && entry.ambiguous {
 				return "", changed, false
 			}
