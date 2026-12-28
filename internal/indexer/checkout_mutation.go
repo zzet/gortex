@@ -522,6 +522,7 @@ func (m *CheckoutMutation) Refresh(ctx context.Context) (out CheckoutCycle, err 
 		return out, ErrCheckoutMutationPending
 	}
 	m.route, m.fresh = route, true
+	m.coordinator.holdTypecheckRepair()
 	return out, nil
 }
 
@@ -837,6 +838,7 @@ func (c *CheckoutCoordinator) admitSourceMutation() bool {
 	if c.queuedMutationYield != nil {
 		c.queuedMutationYield()
 	}
+	c.interruptTypecheckRepair()
 	return true
 }
 

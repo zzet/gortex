@@ -25,6 +25,7 @@ type nextCommitCheckout struct {
 	f    *committedBaseFixture
 	c    *CheckoutCoordinator
 	root string
+	gate *ViewBuildGate // of the coordinator reopen makes
 }
 
 func newNextCommitCheckout(t *testing.T, f *committedBaseFixture, name string) *nextCommitCheckout {
@@ -90,7 +91,7 @@ func (b *nextCommitCheckout) reopen(t *testing.T) {
 		RepoPrefix: builderRepoPrefix, WorkspaceID: builderRepoPrefix, ProjectID: builderRepoPrefix,
 		Store: b.f.store, Builder: b.f.generationBuilder(), Leases: b.f.leases,
 		Config: config.Default().Index, ConfigSections: dedicatedBaseConfigSections(config.Default()),
-		Logger: zap.NewNop(), Debounce: time.Hour, PollInterval: -1,
+		Logger: zap.NewNop(), Debounce: time.Hour, debounceDemand: true, PollInterval: -1, Gate: b.gate,
 	})
 	if err != nil {
 		t.Fatal(err)
