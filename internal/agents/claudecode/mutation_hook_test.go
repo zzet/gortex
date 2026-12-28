@@ -28,7 +28,7 @@ func TestInstallMutationPostToolUseInEveryHookMode(t *testing.T) {
 					}
 				}
 			}
-			for _, unrelated := range []string{"Edit", "Write", "mcp__other__edit_file", "mcp__gortex__preview_edit"} {
+			for _, unrelated := range []string{"Bash", "NotebookEdit", "mcp__other__edit_file", "mcp__gortex__preview_edit"} {
 				if matcher.MatchString(unrelated) {
 					t.Errorf("mutation observer matched unrelated tool %s", unrelated)
 				}

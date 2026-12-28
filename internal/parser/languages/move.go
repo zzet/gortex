@@ -12,11 +12,14 @@ import (
 // and structs are type nodes; `fun` / `public fun` / `entry fun` are
 // functions; `use X::Y::Z` is an import (we keep the full path as
 // the unresolved key so downstream resolution has maximum context).
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
-	moveModuleRe = regexp.MustCompile(`(?m)^\s*module\s+(?:[\w]+::)?([A-Za-z_]\w*)\s*\{`)
-	moveFunRe    = regexp.MustCompile(`(?m)^\s*(?:public(?:\([a-z]+\))?\s+)?(?:entry\s+)?fun\s+([A-Za-z_]\w*)`)
-	moveStructRe = regexp.MustCompile(`(?m)^\s*(?:public\s+)?struct\s+([A-Za-z_]\w*)`)
-	moveUseRe    = regexp.MustCompile(`(?m)^\s*use\s+([\w:]+)`)
+	moveModuleRe = regexp.MustCompile(`(?m)^[ \t]*module\s+(?:[\w]+::)?([A-Za-z_]\w*)\s*\{`)
+	moveFunRe    = regexp.MustCompile(`(?m)^[ \t]*(?:public(?:\([a-z]+\))?\s+)?(?:entry\s+)?fun\s+([A-Za-z_]\w*)`)
+	moveStructRe = regexp.MustCompile(`(?m)^[ \t]*(?:public\s+)?struct\s+([A-Za-z_]\w*)`)
+	moveUseRe    = regexp.MustCompile(`(?m)^[ \t]*use\s+([\w:]+)`)
 )
 
 // MoveExtractor extracts Move (Sui / Aptos) source using regex.

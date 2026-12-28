@@ -54,7 +54,9 @@ func (s *Server) publishCommittedFileProjection(ctx context.Context, record *mut
 	record.mu.Lock()
 	record.fileReason = reason
 	record.readbackExact = exact
+	sequence := record.commitSeq
 	record.mu.Unlock()
+	pendingFileProjections.noteUnpublishedToolWrite(prepared.key, sequence)
 	if entry == nil && prepared.late != nil {
 		s.publishLateCommittedFileProjection(record, prepared)
 	}
@@ -82,7 +84,7 @@ func (s *Server) publishLateCommittedFileProjection(record *mutationCommitRecord
 	}
 	registry := pendingFileProjections
 	go func() {
-		defer releaseMutationPathRef(key, retained)
+		defer releaseProjectionPathCommit(key, retained)
 		projection := <-prepared.late
 		if projection == nil {
 			return

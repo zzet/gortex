@@ -108,6 +108,10 @@ func (c *CheckoutCoordinator) withLogWait(ctx context.Context) context.Context {
 func (y *backgroundLaneYield) fire() {
 	y.mu.Lock()
 	defer y.mu.Unlock()
+	if y.next != nil {
+		y.next.fire()
+		return
+	}
 	if y.committed || y.yielded || y.paused {
 		return
 	}
@@ -115,11 +119,39 @@ func (y *backgroundLaneYield) fire() {
 		y.wanted = true
 		return
 	}
+	y.stopLocked()
+}
+
+func (y *backgroundLaneYield) stopLocked() {
 	y.yielded = true
 	if y.cancelCause != nil {
 		y.cancelCause(errBackgroundLaneYield)
 	} else if y.cancel != nil {
 		y.cancel()
+	}
+}
+
+func (y *backgroundLaneYield) following() *backgroundLaneYield {
+	y.mu.Lock()
+	defer y.mu.Unlock()
+	return y.next
+}
+
+// hold lets work that has left the lane finish the part it is at once it is back
+// (endLaneHold).
+func (y *backgroundLaneYield) hold() {
+	y.mu.Lock()
+	y.held = true
+	y.mu.Unlock()
+}
+
+// giveUp cancels work that has left the lane, which fire no longer does. Work
+// that is back in the lane has a next yield and goes on.
+func (y *backgroundLaneYield) giveUp() {
+	y.mu.Lock()
+	defer y.mu.Unlock()
+	if y.next == nil && !y.yielded {
+		y.stopLocked()
 	}
 }
 

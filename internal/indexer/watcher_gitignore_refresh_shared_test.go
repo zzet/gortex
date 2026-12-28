@@ -53,3 +53,10 @@ func awaitGitignoreReconcile(t *testing.T, reconciled <-chan error) {
 		t.Fatal("policy-change reconcile did not finish")
 	}
 }
+
+// awaitBackendExclusion waits until the backend filter drops path. The filter
+// may reuse a policy check for excludePolicyReuse.
+func awaitBackendExclusion(t *testing.T, filter *watcherExcludeFilter, path, message string) {
+	t.Helper()
+	require.Eventually(t, func() bool { return !filter.ShouldInclude(path) }, 30*time.Second, 5*time.Millisecond, message)
+}

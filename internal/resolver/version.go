@@ -159,7 +159,13 @@ import (
 // when a sibling defines a function with the same name.
 // While a layer is built, a method counts as the only one of its name only if the
 // layer below has no other one in a file that the build leaves to it.
-const ResolutionSemanticsVersion = 40
+// A method call whose receiver type has the name of several types binds only to the
+// one that its file declares, imports or shares a folder with. A bare Python name
+// never binds to a function of a file that isn't imported.
+// A Go import or call into a nested module of another tracked repository binds by
+// that module's go.mod, and an argument's link into another repository is marked
+// as crossing repositories.
+const ResolutionSemanticsVersion = 42
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

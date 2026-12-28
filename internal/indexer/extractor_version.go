@@ -41,48 +41,62 @@ var extractorVersions = map[string]int{
 	//   "go": 2,
 	"c":          4,  // member calls through structs declared in a header or named by a typedef are function-pointer calls (was: generated parser projection covers all strictly detected table sizes); never below generatedParserProjectionPolicyVersion
 	"cobol":      2,  // COPY, CALL and PERFORM in a comment are no imports or calls (was: unversioned, the implicit baseline 1)
-	"php":        9,  // a constructor parameter with only `readonly` or `final` is a promoted property (was: nullable types lose the leading `?` in full names (was: the methods of an anonymous class declared inside a function or method are indexed, and several anonymous classes on one line stay apart (was: `new Foo` records the full name of the class it constructs, so its constructor call no longer ends at a class of the same name in another namespace (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: framework edges and attribute args are emitted in a stable order; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept; class/interface inheritance now emits typed structural edges)))))
+	"php":        10, // keep parent:: and self:: calls apart when reusing a target; a constructor parameter with only `readonly` or `final` is a promoted property (was: nullable types lose the leading `?` in full names (was: the methods of an anonymous class declared inside a function or method are indexed, and several anonymous classes on one line stay apart (was: `new Foo` records the full name of the class it constructs, so its constructor call no longer ends at a class of the same name in another namespace (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls (was: framework edges and attribute args are emitted in a stable order; re-resolve so implements edges guessed from method names are dropped; only declared ones are kept; class/interface inheritance now emits typed structural edges)))))
 	"csharp":     31, // a comparison with a constant (`count is 5`) is no type reference, and an enum value no longer takes the attributes of its member (was: partial fragments store their own outgoing rows, because an older index dropped a duplicate parent row and cannot rebuild it from the merged node (was: `partial` types carry their namespace, enclosing types and arity, so only parts of one type merge; nested types carry the name of the type around them))
 	"rust":       15, // refresh Rust declaration, call and reference evidence
 	"vbnet":      3,  // a call through a receiver keeps its edge inside a member of the same name, as `_conn.Dispose()` inside `Dispose` (was: re-resolve so implements edges guessed from method names are dropped; only declared ones are kept)
 	"dfm":        2,  // a control after a collection with items keeps its parent instead of becoming a form of its own (was: unversioned, the implicit baseline 1)
 	"css":        2,  // an @import path ends at its own quote or `)` (was: unversioned, the implicit baseline 1)
 	"scala":      5,  // a trait keeps every overload of a method, not only the first (was: tree-sitter-scala v0.26.15 parses `val a, List(b) = …` as one val_definition instead of an ERROR (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls; explicitly instantiated generic calls emit call edges))
-	"python":     16, // calls through relative imports carry the source module and original name (was: absolute imports and calls through them retain their import path for reuse after a save (was: `import a.b` binds the package `a`, so `a.f()` no longer names `a.b` (was: an `__init__.py` records the names it re-exports, so a call through the package reaches the definition (was: imports, parameters and variables apply to their own scope, and a receiver of a built-in type is recorded, a relative import (`from .util import f`) carries the repository prefix its file has, and `@overload` functions and methods are marked (was: self./cls. method calls mark their receiver as the caller's own class (was: a bare `@name` decorator the file defines or imports is a call to it (was: a call that names a class of the same file declaring the method (`Pos.from_dict(d)`) binds to that method; leading underscores don't hide class names, so `_Entry(...)` and `_Entry` annotations emit type edges; parameter annotations record shadowing and imported qualifiers; HTTP client consumers record host/external metadata from URL literals and same-file constants, keep interpolated path parameters, and skip unresolved dynamic root calls; os.environ.get / os.getenv reads that handle an unset var on the spot (or, ==, in, is) count as defaulted; optional env-var consumer reads record has_default and cover os.environ.get / single quotes; each name in `from X import a, b` gets its own imports edge, so import lines reach find_usages and rename; decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler)))))))
+	"python":     17, // signatures are the declared header with its real parameter list; untyped class calls keep the receiver name for incremental resolution; calls through relative imports carry the source module and original name (was: absolute imports and calls through them retain their import path for reuse after a save (was: `import a.b` binds the package `a`, so `a.f()` no longer names `a.b` (was: an `__init__.py` records the names it re-exports, so a call through the package reaches the definition (was: imports, parameters and variables apply to their own scope, and a receiver of a built-in type is recorded, a relative import (`from .util import f`) carries the repository prefix its file has, and `@overload` functions and methods are marked (was: self./cls. method calls mark their receiver as the caller's own class (was: a bare `@name` decorator the file defines or imports is a call to it (was: a call that names a class of the same file declaring the method (`Pos.from_dict(d)`) binds to that method; leading underscores don't hide class names, so `_Entry(...)` and `_Entry` annotations emit type edges; parameter annotations record shadowing and imported qualifiers; HTTP client consumers record host/external metadata from URL literals and same-file constants, keep interpolated path parameters, and skip unresolved dynamic root calls; os.environ.get / os.getenv reads that handle an unset var on the spot (or, ==, in, is) count as defaulted; optional env-var consumer reads record has_default and cover os.environ.get / single quotes; each name in `from X import a, b` gets its own imports edge, so import lines reach find_usages and rename; decorated functions carry decorated_from_line so a route on a decorator line attributes to its handler)))))))
 	"go":         23, // only the first name of `x, err := NewFoo()` takes the constructed type, and a parameter or receiver hides any import of its name (was: contract shapes: a bare `{}` names no response type instead of panicking (was: SQL calls keep quoted table names whole and read the query's escapes (was: a value passed twice in one call records every position it is passed at (was: field reads that share a line keep the typed one, and composite literals and type assertions of a qualified type keep its import path (was: executes_process links of calls the go-types check confirmed, and Go files, functions and methods record their package clause so foo and foo_test stay separate (was: a bare name is no reference to a method of the same name; calls on a variable keep the constructor its type is guessed from; parameter types retain package, imported qualifier and receiver generic evidence; method signatures preserve the receiver as written, without an extra pair of parentheses; a method whose receiver type is parenthesized (`func (t *(T)) M()`) gets the same ID and receiver as the plain form; one-line Go types (`type Status string`) no longer carry the next struct's fields as their contract shape, and a type in a grouped `type ( ... )` block spans only its own spec; HTTP consumers record host/external metadata and skip unresolved dynamic root calls; re-derive go-types output: constants of an iota block map to their enum-member nodes, so their uses are linked; a method's named receiver and named results get their own nodes; a function-local var x is no package variable; grouped package-level var ( ... ) blocks emit a variable node per name; re-derive go-types output: one call/reference edge per use line, nested modules of the main build loaded; implements confirmed only for verified pairs, owner-qualified external field nodes, no external nodes for in-repo replace targets))))))
 	"cpp":        9,  // a function that the parser puts into a type whose braces close before it is no member of that type (was: bare calls in a method are marked, and classes and structs record all their bases (was: method declarations no longer count as function-pointer fields, and function-pointer receivers take their type from the enclosing function (was: functions in a struct body and member templates are methods of their type; Unreal reflection/export macros and delegates, multi-base export heads, a definition replaces its forward declaration; explicit C++ dispatch for .C and .H)))
 	"thrift":     2,  // fallback namespace selection orders scopes instead of depending on map iteration
-	"elixir":     3,  // every clause of a function records its calls, including `, do:` clauses, and same-named functions of separate top-level `defimpl` or `defprotocol` blocks keep their own node (was: Phoenix plug and HEEx component edges are emitted in a stable order)
+	"elixir":     4,  // signatures are the declared header with its real parameter list; every clause of a function records its calls, including `, do:` clauses, and same-named functions of separate top-level `defimpl` or `defprotocol` blocks keep their own node (was: Phoenix plug and HEEx component edges are emitted in a stable order)
 	"haskell":    2,  // two instances of one class in a file each keep their own node (was: unversioned, the implicit baseline 1)
+	"elisp":      2,  // a definition no longer ends at its docstring, and `cl-defun` and similar forms are indexed (was: unversioned, the implicit baseline 1)
 	"imba":       1,  // initial Tree-sitter extractor
-	"ruby":       3,  // HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order)
+	"ruby":       4,  // setter and operator methods such as `value=`, `==` and `[]` have a node, so calls inside them have a caller; signatures are the declared header with its real parameter list; keep calls on different constants apart when reusing a target (was: HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order))
+	"perl":       2,  // POD, comments and the text after `__END__` are no code, a package ends where the next one starts, and each keeps its own `new` (was: unversioned, the implicit baseline 1)
 	"tcl":        2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"tact":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"cairo":      2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"move":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"apex":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"v":          2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"stata":      2,  // a program is a function also when `capture program drop` comes before it, and calls of the programs in a file are recorded (was: unversioned, the implicit baseline 1)
 	"swift":      4,  // dotted generic calls with value arguments emit call edges (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls)
-	"java":       8,  // records have a type node, component fields and compact constructors, and their members and implements clause belong to them (was: contract shapes: a JAX-RS parameter bound to the path, query, headers or context is not the request body (was: constructors, fields and methods of enums and records belong to their own type rather than an outer class (was: methods of a top-level record carry their record as the receiver (was: a type name with a leading underscore (`@_Internal`) passes the case test; parameter scope evidence and class ownership of extends/implements references; HTTP client consumers record host/external metadata and skip unresolved dynamic root calls))))
-	"kotlin":     5,  // a function type (`(Int) -> Unit`) is no type name, so it emits no type link (was: receivers that name a parameter or a constructor property carry its declared type, and bare calls in an extension function carry the extended type (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls; a class's or object's bare supertypes and `by` delegations emit declared implements edges))
+	"java":       9,  // untyped class calls keep the receiver name for incremental resolution (was: records have a type node, component fields and compact constructors, and their members and implements clause belong to them (was: contract shapes: a JAX-RS parameter bound to the path, query, headers or context is not the request body (was: constructors, fields and methods of enums and records belong to their own type rather than an outer class (was: methods of a top-level record carry their record as the receiver (was: a type name with a leading underscore (`@_Internal`) passes the case test; parameter scope evidence and class ownership of extends/implements references; HTTP client consumers record host/external metadata and skip unresolved dynamic root calls)))))
+	"kotlin":     6,  // untyped class calls keep the receiver name for incremental resolution; a function type (`(Int) -> Unit`) is no type name, so it emits no type link (was: receivers that name a parameter or a constructor property carry its declared type, and bare calls in an extension function carry the extended type (was: HTTP client consumers record host/external metadata and skip unresolved dynamic root calls; a class's or object's bare supertypes and `by` delegations emit declared implements edges))
 	"dart":       3,  // HTTP consumers record host/external metadata and skip unresolved dynamic root calls (was: a type's `implements` clause emits declared implements edges)
 	"twig":       2,  // a tag that opens with a whitespace control modifier, as in `{%- block content -%}`, keeps its block, macro and imports (was: unversioned, the implicit baseline 1)
-	"solidity":   2,  // names that only start like a sized type, such as interestRate or internalTransfer, keep their variable and calls (was: unversioned, the implicit baseline 1)
+	"ada":        2,  // every form of a context clause is an import and an aspect is none, private packages have a node, and a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"solidity":   3,  // a declaration after a blank line starts at its own line (was: names that only start like a sized type, such as interestRate or internalTransfer, keep their variable and calls (was: unversioned, the implicit baseline 1))
 	"clojure":    2,  // definitions and namespaces with metadata before the name, such as `(defn ^:private f [x] x)`, are indexed (was: unversioned, the implicit baseline 1)
-	"objc":       3,  // the same method in a second @implementation gets its own node and keeps its calls
-	"objcpp":     3,  // .mm files run the Objective-C extractor: a repeated method in a second @implementation gets its own node
-	"makefile":   2,  // the same recipe call eight lines apart keeps both call edges
+	"racket":     2,  // a definition ends at its closing parenthesis, `struct` gives a type, and every module of a `require` is imported (was: unversioned, the implicit baseline 1)
+	"objc":       4,  // a declaration after a blank line starts at its own line (was: the same method in a second @implementation gets its own node and keeps its calls)
+	"objcpp":     4,  // a declaration after a blank line starts at its own line (was: .mm files run the Objective-C extractor: a repeated method in a second @implementation gets its own node)
+	"vim":        2,  // calls of user functions are recorded, and local variables are no file-level variables (was: unversioned, the implicit baseline 1)
+	"ballerina":  2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"raku":       2,  // a declaration after a blank line starts at its own line; calls are recorded, a `unit` declaration reaches to the end of the file, and POD is no code (was: unversioned, the implicit baseline 1)
+	"makefile":   3,  // a make call with options or NAME=value settings before the target is a call to it; every target of a rule such as `clean distclean:` and `export` or `override` variables are indexed (was: the same recipe call eight lines apart keeps both call edges)
+	"batch":      2,  // a jump behind `if`, `else`, `do`, `&` or `|` is linked, and labels match without regard to case (was: unversioned, the implicit baseline 1)
+	"autohotkey": 2,  // functions of every form have a node and the right end, hotkeys and labels keep their calls, and comments and strings give neither nodes nor calls (was: unversioned, the implicit baseline 1)
 	"protobuf":   2,  // messages and enums declared inside a message are indexed, under the name of the message around them
+	"cmake":      2,  // a declaration after a blank line starts at its own line; calls of functions and macros are recorded, and text in strings and bracket comments is no code (was: unversioned, the implicit baseline 1)
 	"sql":        4,  // retain schema-qualified routine identity and overloads for SQL call sites (was: split qualified quoted table names)
 	"nelua":      1,  // initial Tree-sitter extractor
 	"julia":      3,  // callee and macro decoding from CST children (chained/parametric callees, Base.@time, Base.:(==)), macro/operator exports, member_of for module consts and nested modules, @doc and public metadata (was: bespoke tree-sitter extractor replaced the regex extractor)
 	"r":          2,  // an R6Class without a class name takes the name it is assigned to (was: unversioned, the implicit baseline 1)
-	"noir":       2,  // a second `fn` with the same short name in a file, such as `new` in two `impl` blocks, gets its own node (was: unversioned, the implicit baseline 1)
+	"noir":       3,  // a declaration after a blank line starts at its own line (was: a second `fn` with the same short name in a file, such as `new` in two `impl` blocks, gets its own node (was: unversioned, the implicit baseline 1))
 	"fortran":    2,  // a definition ends at its own `end`, so calls after the first `end if` or `end do` keep their caller, and more header and call forms are read (was: unversioned, the implicit baseline 1)
-	"ocaml":      2,  // function applications emit calls edges: extractCalls matched an "application" node the bundled grammar never produces, so no OCaml function had any (was: unversioned, the implicit baseline 1)
-	"javascript": 14, // the actions of a curried Zustand store (`create<T>()(...)`) belong to the store (was: contract shapes: Next.js pages under src/pages give routes (was: a top-level declaration keeps its plain ID and is kept beside a nested function of the same name (was: a named class expression is a type with its own methods and parent, and the methods of a class expression no longer belong to the class around it (was: a route with an inline handler belongs to that handler; routes and HTTP calls in comments are no contracts; Vue SFC default-import value/JSX reference capture, lexical Pinia store action binding and in-place EdgeCalls upgrade, ParseChecked verdict; HTTP consumers record host/external metadata and skip unresolved dynamic root calls; optional env-var consumer reads record has_default for ?? / || fallbacks; known constructor receivers encode into unresolved To so same-line Buffer.from/Array.from survive staging; module export lists, CommonJS exports, require-bound locals and lexical shadowing for exact call binding))))
-	"typescript": 23, // the parts of a union in which each part has its own parentheses are linked (was: the actions of a curried Zustand store (`create<T>()(...)`) belong to the store (was: contract shapes: Next.js pages under src/pages give routes, and a union drops every trailing `| null` / `| undefined` (was: a named class expression is a type with its own methods and parent, and the methods of a class expression no longer belong to the class around it (was: Qt translation files (.ts) are read as XML; a bare `@name` decorator is a call to it (was: a route with an inline handler belongs to that handler; routes and HTTP calls in comments are no contracts; parameter annotations record optionality, wrapped types and shadowing; Vue SFC default-import value/JSX reference capture, lexical Pinia store action binding and in-place EdgeCalls upgrade; HTTP consumers record host/external metadata and skip unresolved dynamic root calls; an exported class with @Component is detected as an Angular component; optional env-var consumer reads record has_default for ?? / || fallbacks; gRPC import detection is limited to TS/JS files and picks the TSX grammar for any-case .tsx; a comment between a decorator and its class member no longer drops the decorator; decorated methods carry decorated_from_line so a route on a decorator line attributes to its handler; known constructor receivers encode into unresolved To; named-import/unshadowed-global evidence for .static builtins; same export and shadowing evidence as JavaScript, plus ambient function declarations)))))
-	"vue":        10, // the parts of a union in which each part has its own parentheses are linked (was: comments, regular expressions and nested markup text in a `{...}` group no longer hide the template calls after them (was: an apostrophe in the markup text no longer hides the template calls after it (was: embedded scripts: a top-level declaration keeps its plain ID and is kept beside a nested function of the same name (was: embedded scripts: a named class expression is a type with its own methods and parent, and the methods of a class expression no longer belong to the class around it (was: embedded TypeScript: a bare `@name` decorator is a call to it; embedded TypeScript parameter evidence and optionality; embedded script parse-check verdict propagation, <script lang="tsx"> TSX grammar routing, and <script setup> Pinia/Vue-import reference extraction; embedded JS/TS export bindings (normal script) and shared script-tag parsing)))))
-	"svelte":     9,  // the parts of a union in which each part has its own parentheses are linked (was: comments, regular expressions and nested markup text in a `{...}` group no longer hide the template calls after them (was: an apostrophe in the markup text no longer hides the template calls after it (was: embedded scripts: a top-level declaration keeps its plain ID and is kept beside a nested function of the same name (was: embedded scripts: a named class expression is a type with its own methods and parent, and the methods of a class expression no longer belong to the class around it (was: embedded TypeScript: a bare `@name` decorator is a call to it; embedded TypeScript parameter evidence and optionality)))))
-	"astro":      9,  // the parts of a union in which each part has its own parentheses are linked (was: comments, regular expressions and nested markup text in a `{...}` group no longer hide the template calls after them (was: an apostrophe in the markup text no longer hides the template calls after it (was: embedded scripts: a top-level declaration keeps its plain ID and is kept beside a nested function of the same name (was: embedded scripts: a named class expression is a type with its own methods and parent, and the methods of a class expression no longer belong to the class around it (was: embedded TypeScript: a bare `@name` decorator is a call to it; embedded TypeScript parameter evidence and optionality)))))
-	"html":       4,  // attributes written without quotes, such as href=style.css, give their import and anchor (was: embedded scripts: a top-level declaration keeps its plain ID and is kept beside a nested function of the same name)
+	"ocaml":      3,  // signatures are the declared header with its real parameter list; a type with parameters such as `'a tree` is named `tree`, not `'a` (was: function applications emit calls edges: extractCalls matched an "application" node the bundled grammar never produces, so no OCaml function had any (was: unversioned, the implicit baseline 1))
+	"javascript": 15, // signatures are the declared header with its real parameter list, and class methods have one; the actions of a curried Zustand store (`create<T>()(...)`) belong to the store (was: contract shapes: Next.js pages under src/pages give routes (was: a top-level declaration keeps its plain ID and is kept beside a nested function of the same name (was: a named class expression is a type with its own methods and parent, and the methods of a class expression no longer belong to the class around it (was: a route with an inline handler belongs to that handler; routes and HTTP calls in comments are no contracts; Vue SFC default-import value/JSX reference capture, lexical Pinia store action binding and in-place EdgeCalls upgrade, ParseChecked verdict; HTTP consumers record host/external metadata and skip unresolved dynamic root calls; optional env-var consumer reads record has_default for ?? / || fallbacks; known constructor receivers encode into unresolved To so same-line Buffer.from/Array.from survive staging; module export lists, CommonJS exports, require-bound locals and lexical shadowing for exact call binding))))
+	"typescript": 24, // signatures are the declared header with its real parameter list, and class and interface methods have one; the parts of a union in which each part has its own parentheses are linked (was: the actions of a curried Zustand store (`create<T>()(...)`) belong to the store (was: contract shapes: Next.js pages under src/pages give routes, and a union drops every trailing `| null` / `| undefined` (was: a named class expression is a type with its own methods and parent, and the methods of a class expression no longer belong to the class around it (was: Qt translation files (.ts) are read as XML; a bare `@name` decorator is a call to it (was: a route with an inline handler belongs to that handler; routes and HTTP calls in comments are no contracts; parameter annotations record optionality, wrapped types and shadowing; Vue SFC default-import value/JSX reference capture, lexical Pinia store action binding and in-place EdgeCalls upgrade; HTTP consumers record host/external metadata and skip unresolved dynamic root calls; an exported class with @Component is detected as an Angular component; optional env-var consumer reads record has_default for ?? / || fallbacks; gRPC import detection is limited to TS/JS files and picks the TSX grammar for any-case .tsx; a comment between a decorator and its class member no longer drops the decorator; decorated methods carry decorated_from_line so a route on a decorator line attributes to its handler; known constructor receivers encode into unresolved To; named-import/unshadowed-global evidence for .static builtins; same export and shadowing evidence as JavaScript, plus ambient function declarations)))))
+	"vue":        11, // embedded JS/TS signatures carry the real parameter list; the parts of a union in which each part has its own parentheses are linked (was: comments, regular expressions and nested markup text in a `{...}` group no longer hide the template calls after them (was: an apostrophe in the markup text no longer hides the template calls after it (was: embedded scripts: a top-level declaration keeps its plain ID and is kept beside a nested function of the same name (was: embedded scripts: a named class expression is a type with its own methods and parent, and the methods of a class expression no longer belong to the class around it (was: embedded TypeScript: a bare `@name` decorator is a call to it; embedded TypeScript parameter evidence and optionality; embedded script parse-check verdict propagation, <script lang="tsx"> TSX grammar routing, and <script setup> Pinia/Vue-import reference extraction; embedded JS/TS export bindings (normal script) and shared script-tag parsing)))))
+	"svelte":     10, // embedded JS/TS signatures carry the real parameter list; the parts of a union in which each part has its own parentheses are linked (was: comments, regular expressions and nested markup text in a `{...}` group no longer hide the template calls after them (was: an apostrophe in the markup text no longer hides the template calls after it (was: embedded scripts: a top-level declaration keeps its plain ID and is kept beside a nested function of the same name (was: embedded scripts: a named class expression is a type with its own methods and parent, and the methods of a class expression no longer belong to the class around it (was: embedded TypeScript: a bare `@name` decorator is a call to it; embedded TypeScript parameter evidence and optionality)))))
+	"astro":      10, // embedded JS/TS signatures carry the real parameter list; the parts of a union in which each part has its own parentheses are linked (was: comments, regular expressions and nested markup text in a `{...}` group no longer hide the template calls after them (was: an apostrophe in the markup text no longer hides the template calls after it (was: embedded scripts: a top-level declaration keeps its plain ID and is kept beside a nested function of the same name (was: embedded scripts: a named class expression is a type with its own methods and parent, and the methods of a class expression no longer belong to the class around it (was: embedded TypeScript: a bare `@name` decorator is a call to it; embedded TypeScript parameter evidence and optionality)))))
+	"html":       5,  // embedded JavaScript signatures carry the real parameter list; attributes written without quotes, such as href=style.css, give their import and anchor (was: embedded scripts: a top-level declaration keeps its plain ID and is kept beside a nested function of the same name)
 	"jupyter":    2,  // a cell with a malformed source no longer costs the notebook its other cells (was: unversioned, the implicit baseline 1)
 	"quarto":     2,  // a raw `{=html}` block, a block with Pandoc attributes and an escaped chunk are no functions (was: unversioned, the implicit baseline 1)
 	"helm":       2,  // an include after an inner `{{ end }}` is called by the define around it, and actions quoted in a comment are not calls (was: unversioned, the implicit baseline 1)
@@ -130,6 +144,8 @@ var extractorRestateVersions = map[string]int{
 	"csharp": 30, // re-read partial fragments so each part records the outgoing rows an older merge collapsed
 	"go":     18, // re-derive Go calls with package-clause evidence so foo and foo_test stay separate (was: drop stored calls and argument links of older resolver rules; links an earlier upgrade left without their go-types mark are checked again)
 	"rust":   15, // replace Rust links from the previous resolution rules
+	"php":    10, // drop calls on parent that an earlier save bound to self
+	"ruby":   4,  // drop calls an earlier save bound to a method on a different constant
 }
 
 // extractorSaltExtLang maps a freshness extension key to the language
@@ -141,6 +157,8 @@ var extractorSaltExtLang = map[string]string{
 	".go":     "go",
 	".hs":     "haskell",
 	".lhs":    "haskell",
+	".el":     "elisp",
+	".elc":    "elisp",
 	".py":     "python",
 	".pyi":    "python",
 	".js":     "javascript",
@@ -160,13 +178,30 @@ var extractorSaltExtLang = map[string]string{
 	".htm":    "html",
 	".qmd":    "quarto",
 	".tpl":    "helm",
+	".ada":    "ada",
+	".adb":    "ada",
+	".ads":    "ada",
+	".gpr":    "ada",
 	".java":   "java",
 	".rb":     "ruby",
+	".pl":     "perl",
+	".pm":     "perl",
+	".t":      "perl",
+	".pod":    "perl",
 	".tcl":    "tcl",
 	".tk":     "tcl",
 	".itcl":   "tcl",
 	".tact":   "tact",
+	".cairo":  "cairo",
+	".move":   "move",
+	".ahk":    "autohotkey",
+	".ahkl":   "autohotkey",
+	".ah2":    "autohotkey",
 	".thrift": "thrift",
+	".rkt":    "racket",
+	".rktl":   "racket",
+	".rktd":   "racket",
+	".scrbl":  "racket",
 	".rs":     "rust",
 	".c":      "c",
 	".cob":    "cobol",
@@ -183,6 +218,14 @@ var extractorSaltExtLang = map[string]string{
 	".hxx":    "cpp",
 	".metal":  "cpp",
 	".cs":     "csharp",
+
+	".bal":      "ballerina",
+	".raku":     "raku",
+	".rakumod":  "raku",
+	".rakutest": "raku",
+	".p6":       "raku",
+	".pm6":      "raku",
+
 	// Razor templates are extracted by the C# extractor over their
 	// embedded code blocks, so a C# extraction fix has to re-flag them
 	// too — otherwise the same stale extraction survives on exactly the
@@ -191,7 +234,12 @@ var extractorSaltExtLang = map[string]string{
 	".cshtml": "csharp",
 	".css":    "css",
 	".php":    "php",
+	".cmake":  "cmake",
 	".vb":     "vbnet",
+	".vim":    "vim",
+	".vimrc":  "vim",
+	".gvimrc": "vim",
+	".nvim":   "vim",
 	".dfm":    "dfm",
 	".fmx":    "dfm",
 	".do":     "stata",
@@ -204,6 +252,8 @@ var extractorSaltExtLang = map[string]string{
 	".wls":    "mathematica",
 	".nb":     "mathematica",
 	".sol":    "solidity",
+	".bat":    "batch",
+	".cmd":    "batch",
 	".clj":    "clojure",
 	".cljs":   "clojure",
 	".cljc":   "clojure",
@@ -271,6 +321,12 @@ var extractorSaltExtLang = map[string]string{
 	".tres":       "godot_resource",
 	".xsjs":       "javascript",
 	".xsjslib":    "javascript",
+
+	".cls":     "apex",
+	".trigger": "apex",
+	".apex":    "apex",
+	".v":       "v",
+	".vsh":     "v",
 }
 
 // ExtractorLangForFile returns the primary extractor-staleness language key for a
@@ -294,6 +350,8 @@ func extractorVersionExtension(rel string) string {
 	switch base {
 	case "Makefile", "GNUmakefile", "makefile":
 		return ".mk"
+	case "CMakeLists.txt":
+		return ".cmake"
 	}
 	ext := filepath.Ext(rel)
 	switch ext {

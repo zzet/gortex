@@ -38,7 +38,8 @@ var mutationPathLocks = struct {
 
 type mutationPathLock struct {
 	token      chan struct{}
-	refs       int
+	refs       int // tool holders and waiters
+	retained   int // deferred publications preserving commit order
 	lastCommit uint64
 }
 
@@ -295,7 +296,7 @@ func retainProjectionPathCommit(path string, sequence uint64) *mutationPathLock 
 	if entry == nil || entry.lastCommit != sequence {
 		return nil
 	}
-	entry.refs++
+	entry.retained++
 	return entry
 }
 
@@ -305,11 +306,32 @@ func projectionPathCommitCurrent(path string, entry *mutationPathLock, sequence 
 	return mutationPathLocks.byPath[path] == entry && entry.lastCommit == sequence
 }
 
+// mutationPathBusy reports whether a tool holds or waits for the lock of an
+// already-captured path identity. A tool keeps the lock from its disk write
+// until the projection of the bytes is published or refused.
+func mutationPathBusy(path string) bool {
+	mutationPathLocks.Lock()
+	defer mutationPathLocks.Unlock()
+	entry := mutationPathLocks.byPath[path]
+	return entry != nil && entry.refs != 0
+}
+
 func releaseMutationPathRef(path string, entry *mutationPathLock) {
 	mutationPathLocks.Lock()
 	defer mutationPathLocks.Unlock()
 	entry.refs--
-	if entry.refs == 0 && mutationPathLocks.byPath[path] == entry {
+	deleteUnusedMutationPathLocked(path, entry)
+}
+
+func releaseProjectionPathCommit(path string, entry *mutationPathLock) {
+	mutationPathLocks.Lock()
+	defer mutationPathLocks.Unlock()
+	entry.retained--
+	deleteUnusedMutationPathLocked(path, entry)
+}
+
+func deleteUnusedMutationPathLocked(path string, entry *mutationPathLock) {
+	if entry.refs == 0 && entry.retained == 0 && mutationPathLocks.byPath[path] == entry {
 		delete(mutationPathLocks.byPath, path)
 	}
 }

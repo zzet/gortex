@@ -99,6 +99,33 @@ type user = {
 	require.GreaterOrEqual(t, len(types), 2)
 }
 
+func TestOCamlExtractor_ParameterizedTypeNames(t *testing.T) {
+	src := []byte(`
+type 'a tree = Leaf | Node of 'a * 'a tree
+type 'a queue = 'a list
+type ('k, 'v) table = ('k * 'v) list
+type +'a box = 'a
+type _ expr = Int : int -> int expr
+
+module Store = struct
+  type 'a t = 'a list
+end
+`)
+	result, err := NewOCamlExtractor().Extract("types.ml", src)
+	require.NoError(t, err)
+
+	var ids []string
+	for _, n := range nodesOfKind(result.Nodes, graph.KindType) {
+		if n.Name != "Store" {
+			ids = append(ids, n.ID)
+		}
+	}
+	assert.ElementsMatch(t, []string{
+		"types.ml::tree", "types.ml::queue", "types.ml::table",
+		"types.ml::box", "types.ml::expr", "types.ml::Store.t",
+	}, ids)
+}
+
 func TestOCamlExtractor_Module(t *testing.T) {
 	src := []byte(`
 module Config = struct

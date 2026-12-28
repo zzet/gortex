@@ -466,6 +466,8 @@ func (e *PythonExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 				} else if strings.Contains(c.receiver, ".") || strings.Contains(c.receiver, "(") {
 					stampFactoryChainReceiver(edge, c.receiver,
 						resolveChainType(c.receiver, scoped.flatten(ownerFunc), result))
+				} else if c.receiver != "" && isUpperASCII(c.receiver[0]) && c.recvNode.Type() == "identifier" {
+					edge.Meta = map[string]any{"receiver_name": c.receiver}
 				}
 			}
 			// Absolute module calls took the extern path above, and a
@@ -579,12 +581,10 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 		node := &graph.Node{
 			ID: id, Kind: graph.KindMethod, Name: name,
 			FilePath: filePath, StartLine: startLine1, EndLine: def.EndLine + 1,
-			Language: "python", Meta: map[string]any{
-				"receiver":   className,
-				"signature":  "def " + name + "(...)",
-				"visibility": visibility,
-			},
+			Language: "python", Meta: headerMeta("python", pyFunctionHeader(def.Node, src), def.Node, src),
 		}
+		node.Meta["receiver"] = className
+		node.Meta["visibility"] = visibility
 		if doc != "" {
 			node.Meta["doc"] = doc
 		}
@@ -616,10 +616,8 @@ func (e *PythonExtractor) emitFunction(m parser.QueryResult, filePath, fileID st
 	if !ok {
 		return
 	}
-	meta := map[string]any{
-		"signature":  "def " + name + "(...)",
-		"visibility": visibility,
-	}
+	meta := headerMeta("python", pyFunctionHeader(def.Node, src), def.Node, src)
+	meta["visibility"] = visibility
 	if doc != "" {
 		meta["doc"] = doc
 	}

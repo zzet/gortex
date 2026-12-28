@@ -5,6 +5,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zzet/gortex/internal/config"
+	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/reconcile"
@@ -106,4 +108,35 @@ func TestAFailedCheckoutReadKeepsTheCoordinator(t *testing.T) {
 	})
 
 	assert.True(t, f.lc.hasCoordinator(checkoutID), "the coordinator was stopped")
+}
+
+func TestRecordCheckoutDistinguishesMissingAndBrokenGit(t *testing.T) {
+	builderIsolateGit(t)
+	f := newLifecycleFixture(t)
+	defer f.close()
+
+	root := t.TempDir()
+	record := func(ctx context.Context) error {
+		_, err := f.lc.recordCheckout(ctx, "repo", root, TrackSourceCLI, false)
+		return err
+	}
+	require.NoError(t, record(t.Context()))
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	assert.ErrorIs(t, record(cancelled), context.Canceled)
+
+	// Git can print the same diagnostic for an empty .git as for a plain directory.
+	require.NoError(t, os.Mkdir(filepath.Join(root, ".git"), 0o755))
+	assert.ErrorIs(t, record(t.Context()), gitstate.ErrInventoryUnavailable)
+
+	// The marker can also be above the directory being tracked.
+	root = filepath.Join(root, "nested")
+	require.NoError(t, os.Mkdir(root, 0o755))
+	assert.ErrorIs(t, record(t.Context()), gitstate.ErrInventoryUnavailable)
+
+	root = t.TempDir()
+	writeFile(t, filepath.Join(root, ".git"), "gitdir: missing\n")
+	_, err := f.lc.recordCheckout(t.Context(), "repo", root, TrackSourceConfig, true)
+	assert.ErrorIs(t, err, gitstate.ErrInventoryUnavailable)
 }
