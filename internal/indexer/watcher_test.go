@@ -659,7 +659,12 @@ func TestWatcherGoModLinksMatchFreshIndex(t *testing.T) {
 			writeTestFile(t, path, step.body)
 		}
 		w.handleEvent(fswatcher.WatchEvent{Path: path, Types: []fswatcher.EventType{step.event}})
-		waitForEvent(t, w, 3*time.Second)
+		ev := waitForEvent(t, w, 3*time.Second)
+		// The change can be announced while relation resolution is parked.
+		// A successful ticket retires from TierState, a failed one stays visible.
+		require.Eventually(t, func() bool {
+			return w.TierState(ev.FilePath).Generation == 0
+		}, 3*time.Second, 5*time.Millisecond, "%s: waiting for go.mod relations", step.name)
 		require.Equal(t, goModLinks(fresh().graph), goModLinks(idx.graph), step.name)
 	}
 	require.Len(t, idx.graph.GetInEdges(dep), 1, "only the manifest still depends on the module")
