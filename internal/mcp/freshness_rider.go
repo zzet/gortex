@@ -1997,10 +1997,20 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 	}
 	started := time.Now()
 	deadline := freshness.effectiveDeadline(started, ctx)
+	// A facade call can wait in the middleware and again before its leaf. The
+	// second outcome replaces the first, so it carries the time of both.
+	waitedSoFar := func() time.Duration {
+		waited := time.Since(started)
+		total := recordProjectedWatchedWait(ctx, waited)
+		if prior := view.freshnessOutcome(); prior != nil {
+			total = max(total, prior.waited+waited)
+		}
+		return total
+	}
 	// end closes a wait that did not reach its scope. Labelled consumers record
 	// how it ended and go on to their handler.
 	end := func(label relationFreshness) *mcp.CallToolResult {
-		label.waited = recordProjectedWatchedWait(ctx, time.Since(started))
+		label.waited = waitedSoFar()
 		if !labelled {
 			return label.requireFreshError()
 		}
@@ -2020,7 +2030,7 @@ func (s *Server) awaitWatchedFreshness(ctx context.Context, name string, req mcp
 	for {
 		label := s.freshnessFor(ctx, scope, ids, files)
 		if label.state == "" {
-			waited := recordProjectedWatchedWait(ctx, time.Since(started))
+			waited := waitedSoFar()
 			if view != nil {
 				view.mu.Lock()
 				view.freshness = &requestFreshnessOutcome{fresh: true, deadline: deadline, waited: waited}
