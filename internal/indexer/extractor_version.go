@@ -58,6 +58,9 @@ var extractorVersions = map[string]int{
 	"ruby":       3,  // HTTP client consumers keep interpolated path parameters, record host/external metadata, and skip unresolved dynamic root calls (was: Rails callback edges are emitted in a stable action order)
 	"tcl":        2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"tact":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"apex":       2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"cmake":      2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
+	"v":          2,  // a declaration after a blank line starts at its own line (was: unversioned, the implicit baseline 1)
 	"stata":      2,  // a program is a function also when `capture program drop` comes before it, and calls of the programs in a file are recorded (was: unversioned, the implicit baseline 1)
 	"swift":      4,  // dotted generic calls with value arguments emit call edges (was: HTTP consumers record host/external metadata and skip unresolved dynamic root calls)
 	"java":       8,  // records have a type node, component fields and compact constructors, and their members and implements clause belong to them (was: contract shapes: a JAX-RS parameter bound to the path, query, headers or context is not the request body (was: constructors, fields and methods of enums and records belong to their own type rather than an outer class (was: methods of a top-level record carry their record as the receiver (was: a type name with a leading underscore (`@_Internal`) passes the case test; parameter scope evidence and class ownership of extends/implements references; HTTP client consumers record host/external metadata and skip unresolved dynamic root calls))))
@@ -271,6 +274,13 @@ var extractorSaltExtLang = map[string]string{
 	".tres":       "godot_resource",
 	".xsjs":       "javascript",
 	".xsjslib":    "javascript",
+
+	".cls":     "apex",
+	".trigger": "apex",
+	".apex":    "apex",
+	".cmake":   "cmake",
+	".v":       "v",
+	".vsh":     "v",
 }
 
 // ExtractorLangForFile returns the primary extractor-staleness language key for a
@@ -294,6 +304,8 @@ func extractorVersionExtension(rel string) string {
 	switch base {
 	case "Makefile", "GNUmakefile", "makefile":
 		return ".mk"
+	case "CMakeLists.txt":
+		return ".cmake"
 	}
 	ext := filepath.Ext(rel)
 	switch ext {

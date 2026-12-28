@@ -664,3 +664,24 @@ func TestFortranExtractorVersionReachesUnchangedFiles(t *testing.T) {
 		t.Fatalf("an index without a Fortran version must restage Fortran only: got %v", got)
 	}
 }
+
+func TestCMakeApexVVersionsReachUnchangedFiles(t *testing.T) {
+	for path, want := range map[string]string{
+		"CMakeLists.txt":         "cmake@2",
+		"cmake/utils.cmake":      "cmake@2",
+		"classes/Vault.cls":      "apex@2",
+		"triggers/Vault.trigger": "apex@2",
+		"vault.v":                "v@2",
+	} {
+		lang, _, _ := strings.Cut(want, "@")
+		if got := ExtractorLangForFile(path); got != lang {
+			t.Fatalf("language of %s: got %q, want %q", path, got, lang)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|"+want) {
+			t.Fatalf("salt of %s: got %q, want %q", path, got, want)
+		}
+		if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, lang)); !reflect.DeepEqual(got, []string{lang}) {
+			t.Fatalf("an index without a %s version must restage %s only: got %v", lang, lang, got)
+		}
+	}
+}

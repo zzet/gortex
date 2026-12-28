@@ -14,14 +14,17 @@ import (
 // declare build targets (modelled as function nodes); `set(NAME ...)`
 // declares variables; `include(...)` and `add_subdirectory(...)`
 // are imports.
+//
+// The indentation is matched with [ \t], not \s: \s also takes the line breaks
+// of blank lines before a declaration, which would move its start line up.
 var (
-	cmakeFunctionRe      = regexp.MustCompile(`(?mi)^\s*function\s*\(\s*([A-Za-z_][\w-]*)`)
-	cmakeMacroRe         = regexp.MustCompile(`(?mi)^\s*macro\s*\(\s*([A-Za-z_][\w-]*)`)
-	cmakeIncludeRe       = regexp.MustCompile(`(?mi)^\s*include\s*\(\s*([^)\s]+)`)
-	cmakeAddSubdirRe     = regexp.MustCompile(`(?mi)^\s*add_subdirectory\s*\(\s*([^)\s]+)`)
-	cmakeSetRe           = regexp.MustCompile(`(?mi)^\s*set\s*\(\s*([A-Za-z_][\w]*)`)
-	cmakeAddLibraryRe    = regexp.MustCompile(`(?mi)^\s*add_library\s*\(\s*([A-Za-z_][\w-]*)`)
-	cmakeAddExecutableRe = regexp.MustCompile(`(?mi)^\s*add_executable\s*\(\s*([A-Za-z_][\w-]*)`)
+	cmakeFunctionRe      = regexp.MustCompile(`(?mi)^[ \t]*function\s*\(\s*([A-Za-z_][\w-]*)`)
+	cmakeMacroRe         = regexp.MustCompile(`(?mi)^[ \t]*macro\s*\(\s*([A-Za-z_][\w-]*)`)
+	cmakeIncludeRe       = regexp.MustCompile(`(?mi)^[ \t]*include\s*\(\s*([^)\s]+)`)
+	cmakeAddSubdirRe     = regexp.MustCompile(`(?mi)^[ \t]*add_subdirectory\s*\(\s*([^)\s]+)`)
+	cmakeSetRe           = regexp.MustCompile(`(?mi)^[ \t]*set\s*\(\s*([A-Za-z_][\w]*)`)
+	cmakeAddLibraryRe    = regexp.MustCompile(`(?mi)^[ \t]*add_library\s*\(\s*([A-Za-z_][\w-]*)`)
+	cmakeAddExecutableRe = regexp.MustCompile(`(?mi)^[ \t]*add_executable\s*\(\s*([A-Za-z_][\w-]*)`)
 )
 
 // CMakeExtractor extracts CMake source using regex.
