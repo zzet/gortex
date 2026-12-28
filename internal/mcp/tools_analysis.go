@@ -577,7 +577,7 @@ func (s *Server) detectChanges(ctx context.Context, req mcp.CallToolRequest, tar
 			res, err = s.respondJSONOrTOON(ctx, req, result)
 		}
 		res = label.decorate(res)
-		if err == nil && !checkoutScoped && freshness.requireFresh && label.state == "" && result["complete"] == true {
+		if err == nil && !checkoutScoped && freshness.requireFresh && !isCompact(req) && label.state == "" && result["complete"] == true {
 			res = s.proveConsumerFreshness(ctx, req, freshness, symbolIDs, keys, label.waited, res)
 		}
 		s.logDetect(repoPrefix, scope, result, budget)

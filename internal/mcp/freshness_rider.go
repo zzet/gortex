@@ -1046,8 +1046,8 @@ func (s *Server) decorateToolFreshnessChecked(ctx context.Context, name string, 
 	// A disk-drift or missing-file rider must not be joined to a fresh claim.
 	// Keep the producer's internal zero state unchanged; only an opted-in
 	// successful response renders its explicit equivalent.
-	if scope != "" && label.state == "" && res != nil && !res.IsError && res == beforeFileRiders {
-		label = s.explicitFreshness(ctx, req, label)
+	if scope != "" && label.state == "" && !isCompact(req) && res != nil && !res.IsError && res == beforeFileRiders {
+		label = s.explicitFreshness(ctx, req, label, explicitFreshnessIDs(name, req, ids), files)
 		if label.state != "" {
 			fields := make(map[string]any)
 			label.apply(fields)
@@ -1068,8 +1068,23 @@ func (s *Server) normalizeFacadeFitRequest(req mcp.CallToolRequest) mcp.CallTool
 	return req
 }
 
-func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest, label relationFreshness) relationFreshness {
-	if label.state != "" || !requestBoolArg(&req, requireFreshArgName) || isCompact(req) {
+// explicitFreshnessIDs names the symbols a read tool's explicit label answers
+// for: get_test_targets waits for the whole graph, but answers about the
+// symbols it was asked for.
+func explicitFreshnessIDs(name string, req mcp.CallToolRequest, ids []string) []string {
+	if name == "get_test_targets" {
+		return splitSymbolIDField(req.GetString("ids", ""))
+	}
+	return ids
+}
+
+// explicitFreshness answers "fresh" for ids and files, the targets the caller
+// read, when every target lies in a canonical repository whose witness taken
+// before the read still holds. The caller supplies the targets and decides
+// whether its answer can carry the label (compact text cannot): reading them
+// from the shared arguments here would apply another tool's keys.
+func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest, label relationFreshness, ids, files []string) relationFreshness {
+	if label.state != "" || !requestBoolArg(&req, requireFreshArgName) {
 		return label
 	}
 	// Absence of a local receipt is not proof for another checkout, a source
@@ -1087,11 +1102,6 @@ func (s *Server) explicitFreshness(ctx context.Context, req mcp.CallToolRequest,
 		}
 		inScope := func(file string) bool {
 			return slices.ContainsFunc(witness.prefixes, func(prefix string) bool { return strings.HasPrefix(file, prefix+"/") })
-		}
-		_, ids, files := freshnessTargets(req.Params.Name, req)
-		if req.Params.Name == "get_test_targets" {
-			// It waits for the whole graph, but answers about these symbols.
-			ids = splitSymbolIDField(req.GetString("ids", ""))
 		}
 		for _, id := range ids {
 			file := graph.IDFile(id)
@@ -1138,7 +1148,7 @@ func (s *Server) proveConsumerFreshness(ctx context.Context, req mcp.CallToolReq
 	if freshness.scope == "derived" {
 		scope = freshness.scope // the weaker tier cannot answer for it
 	}
-	label := s.explicitFreshness(ctx, req, s.freshnessFor(ctx, scope, ids, files))
+	label := s.explicitFreshness(ctx, req, s.freshnessFor(ctx, scope, ids, files), ids, files)
 	if label.state != "fresh" || res == nil || res.IsError {
 		return res
 	}
@@ -1199,8 +1209,10 @@ func (s *Server) canonicalFreshnessPrefixes(ctx context.Context) []string {
 // Capture accepted source witnesses for the actual canonical reader before
 // the read. Projection, editor layers and other checkout/ref readers retain
 // their existing scope and cannot borrow these canonical publication facts.
+// Whether the answer can carry the label (compact text cannot) is decided
+// where the label is claimed: compact is not an option of every tool.
 func (s *Server) captureExplicitFreshness(ctx context.Context, req mcp.CallToolRequest) (context.Context, func()) {
-	if !requestBoolArg(&req, requireFreshArgName) || isCompact(req) || s.materializer == nil || s.materializer.Leases == nil || s.multiIndexer == nil {
+	if !requestBoolArg(&req, requireFreshArgName) || s.materializer == nil || s.materializer.Leases == nil || s.multiIndexer == nil {
 		return ctx, nil
 	}
 	prefixes := s.canonicalFreshnessPrefixes(ctx)
@@ -1323,7 +1335,9 @@ func (s *Server) reserveToolFreshnessBudget(ctx context.Context, name string, re
 		if snapshot, ok := ctx.Value(toolFreshnessSnapshotKey{}).(toolFreshnessSnapshot); ok {
 			label = s.freshnessFor(ctx, scope, ids, files, snapshot.receipts)
 		}
-		label = s.explicitFreshness(ctx, req, label)
+		if !isCompact(req) {
+			label = s.explicitFreshness(ctx, req, label, explicitFreshnessIDs(name, req, ids), files)
+		}
 	}
 	var reserve int
 	if isTextRead {
