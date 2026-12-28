@@ -132,6 +132,8 @@ func (e *RustExtractor) Extensions() []string { return []string{".rs"} }
 // --- Deferred match buffers ----------------------------------------
 
 type rustDeferredCall struct {
+	projection rustCallProjection
+
 	name          string
 	receiver      string       // selector receiver text (empty for plain/path calls)
 	receiverChain string       // receiver followed by method names, from the AST
@@ -475,6 +477,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 
 	sharedCallNames := rustSharedCallNames(calls)
 	assertedArc := emitRustAssertedFields(root, funcRanges, filePath, src, result)
+	applyRustProjections(calls, root, src)
 	parentGlobNames, parentGlob := rustParentGlobImports(root, src)
 	type selectorSite struct {
 		line int
@@ -533,6 +536,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 			}
 			stampRustReturnUsage(edge, c.callContext, src)
 			stampRustMacroOrigin(edge, c)
+			stampRustCallProjection(edge, c.projection)
 			result.Edges = append(result.Edges, edge)
 			continue
 		}
@@ -563,6 +567,7 @@ func (e *RustExtractor) Extract(filePath string, src []byte) (*parser.Extraction
 		}
 		stampRustReturnUsage(edge, c.callContext, src)
 		stampRustMacroOrigin(edge, c)
+		stampRustCallProjection(edge, c.projection)
 		result.Edges = append(result.Edges, edge)
 	}
 
