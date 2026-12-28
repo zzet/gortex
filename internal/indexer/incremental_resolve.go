@@ -405,6 +405,14 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 			v = reuse[key]
 		}
 	}
+	if !known && recv != "" {
+		// The type check also adds the method of a call that the rules for names
+		// have left open, without the receiver type of the call. The method has it.
+		key.recv = ""
+		if added := reuse[key]; added != nil && added.origin == graph.OriginLSPResolved && stringMeta(added.target.Meta, "receiver") == recv {
+			v = added
+		}
+	}
 	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v.semanticMeta) || slices.Contains(v.openAt, e.Line)) {
 		return nil
 	}
