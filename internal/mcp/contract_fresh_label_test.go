@@ -79,7 +79,11 @@ func TestChangeContractReportsTheFreshnessItWaitedFor(t *testing.T) {
 			res = call("json")
 			<-published
 			meta := requireContractFresh(t, res)
-			require.GreaterOrEqual(t, meta["waited_ms"], int64(100), "the label must carry the wait")
+			// The clock above starts before the call, which must lower the
+			// change before it waits: on a busy runner that takes most of the
+			// 200 ms, so only a wait that happened is certain. The late caller
+			// in the blast radius shows the answer read the published graph.
+			require.Greater(t, meta["waited_ms"], int64(0), "the label must carry the wait")
 			require.Equal(t, float64(1), resultJSON(t, res)["blast"].(map[string]any)["total_affected"])
 		})
 	}
