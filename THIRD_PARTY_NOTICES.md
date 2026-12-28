@@ -308,7 +308,7 @@ For an automated license-aware report, run a tool such as
 - `github.com/gortexhq/tree-sitter-org-mode` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-protobuf` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-sql` @ v0.1.0
-- `github.com/gortexhq/tree-sitter-swift` @ v0.1.1-0.20260424235305-8dde3a3327dd
+- `github.com/gortexhq/tree-sitter-swift` @ v0.1.1-0.20261227224825-d70100e1adf9
 - `github.com/hashicorp/golang-lru/v2` @ v2.0.7
 - `github.com/inconshreveable/mousetrap` @ v1.1.0
 - `github.com/jackc/pgpassfile` @ v1.0.0

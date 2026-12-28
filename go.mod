@@ -239,7 +239,7 @@ require (
 	github.com/gortexhq/tree-sitter-org-mode v0.1.0
 	github.com/gortexhq/tree-sitter-protobuf v0.1.0
 	github.com/gortexhq/tree-sitter-sql v0.1.0
-	github.com/gortexhq/tree-sitter-swift v0.1.1-0.20260424235305-8dde3a3327dd
+	github.com/gortexhq/tree-sitter-swift v0.1.1-0.20261227224825-d70100e1adf9
 	github.com/jackc/pgx/v5 v5.14.0
 	github.com/jedib0t/go-pretty/v6 v6.10.0
 	github.com/knights-analytics/hugot v0.9.1
