@@ -166,8 +166,7 @@ func (r FileReplacement) returningFiles() []string {
 
 // replaceDetachedEdgesTx does the same for the edges recorded in the files
 // whose source is no node of theirs: a dataflow edge that starts at a symbol of
-// another file, at a call's placeholder or the stub it was moved to, or at a
-// name under the file that declares no symbol, such as an extended type. The
+// another file, or at a call's placeholder or the stub it was moved to. The
 // eviction goes by node and so misses them. ownNodes selects the files' nodes;
 // what leaves those is replaceOutgoingEdgesTx's. Any other edge recorded here
 // can belong to a pass that would not write it again.

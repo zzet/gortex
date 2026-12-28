@@ -141,7 +141,6 @@ func (s *Store) RemoveEdgesExact(edges []*graph.Edge) int {
 	return removed
 }
 
-// anyNodeTx reports whether any of the ids is a node of this generation.
 func (s *Store) anyNodeTx(tx *sql.Tx, ids []string) (bool, error) {
 	ids = dedupeNonEmpty(ids)
 	for start := 0; start < len(ids); start += lookupChunkSize {

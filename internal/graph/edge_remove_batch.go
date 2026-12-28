@@ -32,20 +32,17 @@ func RemoveEdgesExact(store Store, edges []*Edge) int {
 	return removed
 }
 
-// SourceUnderRecordingFile reports whether an edge source is named under the
-// file that records the edge. Such a name can be a symbol of the file, or
-// declare none, as a type the file only extends.
+// SourceUnderRecordingFile reports whether from is named under filePath.
 func SourceUnderRecordingFile(from, filePath string) bool {
 	return filePath != "" && strings.HasPrefix(from, filePath+"::")
 }
 
 // SelfContainedRemovalFiles returns the recording files of edges when each is a
-// dataflow edge, has a source that is no node, or has a source named under its
-// recording file. unproven lists the sources of the last group: the answer
-// holds only if the caller finds that none of them is a node. Removing such an
-// edge leaves nothing to resolve: no name is bound to it or through it, and its
-// recording file is the whole change. A mutation receipt can therefore describe
-// the removal exactly instead of being voided.
+// dataflow edge or has a source that is no node. Removing one leaves nothing to
+// resolve: no name is bound to it or through it, and its recording file is the
+// whole change. A mutation receipt can therefore describe the removal exactly
+// instead of being voided. A source named under its recording file counts too:
+// unproven lists those, and the caller must find that none of them is a node.
 func SelfContainedRemovalFiles(edges []*Edge) (files, unproven []string, only bool) {
 	for _, edge := range edges {
 		if edge == nil {
