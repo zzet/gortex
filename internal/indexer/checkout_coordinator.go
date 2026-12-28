@@ -6505,6 +6505,11 @@ func withChainDepth(base LayerBase, parent int64, depth int) LayerBase {
 var _ LayerBase = commitLayerBase{}
 var _ graph.RefFactsReader = commitLayerBase{}
 
+// GetRepoNodesContext is GetRepoNodes for graph.RepoNodesContext.
+func (b commitLayerBase) GetRepoNodesContext(ctx context.Context, repoPrefix string) []*graph.Node {
+	return graph.RepoNodesContext(ctx, b.Reader, repoPrefix)
+}
+
 // GetFileNodesByPaths answers the batched read from the composed view one path
 // at a time. The closure asks it once per build with the change set's paths,
 // so the loop is bounded by the change rather than by the repository.
