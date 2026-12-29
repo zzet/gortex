@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 
@@ -21,6 +22,8 @@ type deferredLSPStore interface {
 }
 
 const (
+	// Bump when changing the wire representation or its page and row limits.
+	lspCheckpointFormat   = 1
 	lspCheckpointPageRows = 512
 	// Bound the snapshot even if a provider leaves an unusually large queue.
 	// The in-process spool keeps all rows; persist the next questions first.
@@ -36,8 +39,9 @@ type lspCheckpointKey struct {
 }
 
 type lspCheckpointHeader struct {
-	Rows int
-	Next *lspCheckpointKey
+	Format int
+	Rows   int
+	Next   *lspCheckpointKey
 }
 
 type lspCheckpointQuestion struct {
@@ -67,10 +71,12 @@ func (s *deferredLSPSpool) checkpoint(ctx context.Context, next *deferredLSPWork
 	n := min(count, lspCheckpointMaxRows)
 	var start *deferredLSPWorkKey
 	if count > n {
+		// Above the cap the window moves with the cursor. New rows enter at
+		// its tail, so even a short advance can rewrite every saved page.
 		start = next
 	}
 	it := s.iterator(start)
-	header := lspCheckpointHeader{Rows: n}
+	header := lspCheckpointHeader{Format: lspCheckpointFormat, Rows: n}
 	if next != nil {
 		header.Next = &lspCheckpointKey{FilePath: next.filePath, Line: next.line, From: next.from, Kind: next.kind, Target: next.target}
 	}
@@ -127,6 +133,9 @@ func restoreLSPPages(ctx context.Context, s *deferredLSPSpool, pages [][]byte) (
 	if err := json.Unmarshal(pages[0], &h); err != nil {
 		return nil, err
 	}
+	if h.Format != lspCheckpointFormat {
+		return nil, fmt.Errorf("unsupported deferred LSP checkpoint format %d", h.Format)
+	}
 	if h.Rows <= 0 || h.Rows > lspCheckpointMaxRows || len(pages) != 1+(h.Rows+lspCheckpointPageRows-1)/lspCheckpointPageRows {
 		return nil, fmt.Errorf("invalid deferred LSP checkpoint: %d rows in %d pages", h.Rows, len(pages))
 	}
@@ -166,14 +175,33 @@ func restoreLSPPages(ctx context.Context, s *deferredLSPSpool, pages [][]byte) (
 
 // restore installs a checkpoint only after all pages decode and commit to the
 // private spool. A failed restore never exposes part of the old queue.
-func (c *LSPContinuation) restore(ctx context.Context, g graph.Store) error {
+func (c *LSPContinuation) restore(ctx context.Context, g graph.Store, logger *zap.Logger) error {
 	store, ok := g.(deferredLSPStore)
 	if !ok || c.spool != nil {
 		return nil
 	}
+	// This is a cache, not a prerequisite for resolving the graph. A canceled
+	// reader, however, has not proved anything about the saved pages.
+	discard := func(cause error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+			return cause
+		}
+		logger.Warn("resolver: discarding unreadable deferred LSP checkpoint", zap.Error(cause))
+		if err := store.SaveDeferredLSP(ctx, nil); err != nil {
+			logger.Warn("resolver: clearing deferred LSP checkpoint failed", zap.Error(err))
+		}
+		c.persisted = false
+		return ctx.Err()
+	}
 	pages, err := store.LoadDeferredLSP(ctx)
-	if err != nil || len(pages) == 0 {
-		return err
+	if err != nil {
+		return discard(err)
+	}
+	if len(pages) == 0 {
+		return nil
 	}
 	s, err := newDeferredLSPSpool()
 	if err != nil {
@@ -182,7 +210,7 @@ func (c *LSPContinuation) restore(ctx context.Context, g graph.Store) error {
 	next, err := restoreLSPPages(ctx, s, pages)
 	if err != nil {
 		s.close()
-		return fmt.Errorf("restore deferred LSP questions: %w", err)
+		return discard(err)
 	}
 	c.spool = s
 	c.cursorSet = next != nil
@@ -193,31 +221,35 @@ func (c *LSPContinuation) restore(ctx context.Context, g graph.Store) error {
 	return nil
 }
 
-func (r *Resolver) saveLSPCheckpoint(ctx context.Context) error {
+// A checkpoint failure must not turn committed edge writes into a failed
+// resolve. The continuation still owns the working spool for the next pass.
+func (r *Resolver) saveLSPCheckpoint(ctx context.Context) {
 	c := r.lspContinuation
 	if c == nil || r.lspHelper == nil || (!c.persisted && r.lspDeferredSpool == nil) {
-		return nil
+		return
 	}
 	store, ok := r.graph.(deferredLSPStore)
 	if !ok {
-		return nil
+		return
 	}
 	var next *deferredLSPWorkKey
 	if r.lspDeferredCursorSet {
 		next = &r.lspDeferredCursor
 	}
 	pages, omitted, err := r.lspDeferredSpool.checkpoint(ctx, next)
-	if err != nil {
-		return err
-	}
 	if omitted > 0 {
 		r.logger.Warn("resolver: deferred LSP checkpoint row limit", zap.Int("in_process_only", omitted))
 	}
-	if err := store.SaveDeferredLSP(ctx, pages); err != nil {
-		return fmt.Errorf("save deferred LSP questions: %w", err)
+	if err == nil {
+		err = store.SaveDeferredLSP(ctx, pages)
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			r.logger.Warn("resolver: saving deferred LSP checkpoint failed", zap.Error(err))
+		}
+		return
 	}
 	c.persisted = len(pages) > 0
-	return nil
 }
 
 // lockWholePass serializes both entry points across graph-lock yields. Load
@@ -232,7 +264,7 @@ func (r *Resolver) lockWholePass(ctx context.Context) error {
 	if err := c.acquire(ctx); err != nil {
 		return err
 	}
-	if err := c.restore(ctx, r.graph); err != nil {
+	if err := c.restore(ctx, r.graph, r.logger); err != nil {
 		c.mu.Lock()
 		close(c.busy)
 		c.busy = nil
@@ -287,5 +319,6 @@ func (r *Resolver) ResumeStartupLSP(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return r.saveLSPCheckpoint(ctx)
+	r.saveLSPCheckpoint(ctx)
+	return ctx.Err()
 }

@@ -2204,8 +2204,16 @@ func (mi *MultiIndexer) ResumeStartupLSP(ctx context.Context) error {
 		HasDeferredLSP(context.Context) (bool, error)
 	}); ok {
 		pending, err := store.HasDeferredLSP(ctx)
-		if err != nil || !pending {
-			return err
+		if err == nil && !pending {
+			return nil
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// The probe is only an optimization. Let the normal loader
+			// diagnose an unreadable checkpoint and clear it if necessary.
+			mi.logger.Warn("startup resolve: deferred LSP checkpoint probe failed", zap.Error(err))
 		}
 	}
 	master := mi.newMasterResolver(true)

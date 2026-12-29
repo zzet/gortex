@@ -4,6 +4,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
@@ -78,7 +80,7 @@ func addStartupLSPCalls(store graph.Store, file string, names ...string) {
 	var edges []*graph.Edge
 	for i, name := range names {
 		nodes = append(nodes, &graph.Node{ID: "repo/target.ts::Real" + name, Kind: graph.KindFunction, Name: "Real" + name, FilePath: "repo/target.ts", StartLine: 52 + i, RepoPrefix: "repo", Language: "typescript"})
-		edges = append(edges, &graph.Edge{From: caller, To: "unresolved::" + name, Kind: graph.EdgeCalls, FilePath: file, Line: 2 + i})
+		edges = append(edges, &graph.Edge{From: caller, To: "unresolved::" + name, Kind: graph.EdgeCalls, FilePath: file, Line: 2 + i, Meta: map[string]any{"details": map[string]any{"count": 2.5, "args": []any{"item", map[string]any{"weight": 0.125}}}}})
 	}
 	store.AddBatch(nodes, edges)
 }
@@ -170,6 +172,7 @@ func TestStartupLSPResumesAfterReopen(t *testing.T) {
 		require.NotNil(t, e, "missing call to %s", target)
 		require.Equal(t, line, e.Line)
 		require.Equal(t, graph.OriginLSPResolved, e.Origin)
+		require.Equal(t, map[string]any{"count": 2.5, "args": []any{"item", map[string]any{"weight": 0.125}}}, e.Meta["details"])
 		require.NotNil(t, findEdge(store, graph.EdgeTests, caller, target), "test projection missed %s", target)
 	}
 
@@ -230,6 +233,95 @@ func TestStartupLSPResumesAfterReopen(t *testing.T) {
 		requireAnswer(store, 3, "Bound")
 		requireAnswer(store, 4, "Late")
 		require.NotNil(t, findEdge(store, graph.EdgeCalls, caller, "unresolved::Replacement"))
+	})
+}
+
+type checkpointFaultStore struct {
+	*store_sqlite.Store
+	loadErr, saveErr error
+}
+
+func (s *checkpointFaultStore) LoadDeferredLSP(ctx context.Context) ([][]byte, error) {
+	if s.loadErr != nil {
+		return nil, s.loadErr
+	}
+	return s.Store.LoadDeferredLSP(ctx)
+}
+
+func (s *checkpointFaultStore) SaveDeferredLSP(ctx context.Context, pages [][]byte) error {
+	if s.saveErr != nil {
+		return s.saveErr
+	}
+	return s.Store.SaveDeferredLSP(ctx, pages)
+}
+
+func TestStartupLSPBadCheckpointDoesNotBlockMaster(t *testing.T) {
+	for _, fault := range []string{"corrupt page", "older format", "read error", "cleanup refused"} {
+		t.Run(fault, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "graph.sqlite")
+			ctx := t.Context()
+			t.Setenv(resolver.LSPResolvePassBudgetEnv, "1ns")
+			withStartupLSP(t, path, func(mi *MultiIndexer, store *store_sqlite.Store, h *startupLSPAnswers) {
+				addStartupLSPCalls(store, "repo/caller.ts", "Early", "Late")
+				require.NoError(t, mi.runMasterResolve(nil, true))
+				require.Equal(t, []string{"Early"}, h.asked)
+				pages, err := store.LoadDeferredLSP(ctx)
+				require.NoError(t, err)
+				require.Len(t, pages, 2)
+				switch fault {
+				case "corrupt page", "cleanup refused":
+					pages[1] = pages[1][:len(pages[1])/2]
+				case "older format":
+					// Pre-versioning header, otherwise valid. The old row count alone
+					// must not be enough to accept an incompatible page layout.
+					pages[0] = []byte(`{"Rows":1}`)
+				}
+				require.NoError(t, store.SaveDeferredLSP(ctx, pages))
+			})
+			t.Setenv(resolver.LSPResolvePassBudgetEnv, "off")
+			withStartupLSP(t, path, func(mi *MultiIndexer, store *store_sqlite.Store, h *startupLSPAnswers) {
+				core, logs := observer.New(zap.WarnLevel)
+				mi.logger = zap.New(core)
+				switch fault {
+				case "read error":
+					mi.graph = &checkpointFaultStore{Store: store, loadErr: errors.New("missing page")}
+				case "cleanup refused":
+					mi.graph = &checkpointFaultStore{Store: store, saveErr: resolver.ErrReindexWriteRefused}
+				}
+				require.NoError(t, mi.runMasterResolve(nil, true))
+				require.Equal(t, []string{"Late"}, h.asked)
+				e := findEdge(store, graph.EdgeCalls, "repo/caller.ts::run", "repo/target.ts::RealLate")
+				require.NotNil(t, e)
+				assert.Equal(t, graph.OriginLSPResolved, e.Origin)
+				require.NotEmpty(t, logs.FilterMessageSnippet("unreadable deferred LSP checkpoint").All())
+				pending, err := store.HasDeferredLSP(ctx)
+				require.NoError(t, err)
+				require.Equal(t, fault == "cleanup refused", pending)
+				if fault == "cleanup refused" {
+					require.NotEmpty(t, logs.FilterMessageSnippet("clearing deferred LSP checkpoint failed").All())
+				}
+			})
+		})
+	}
+}
+
+func TestStartupLSPSaveFailureKeepsWorkingQueue(t *testing.T) {
+	t.Setenv(resolver.LSPResolvePassBudgetEnv, "1ns")
+	withStartupLSP(t, filepath.Join(t.TempDir(), "graph.sqlite"), func(mi *MultiIndexer, store *store_sqlite.Store, h *startupLSPAnswers) {
+		core, logs := observer.New(zap.WarnLevel)
+		mi.logger = zap.New(core)
+		mi.graph = &checkpointFaultStore{Store: store, saveErr: resolver.ErrReindexWriteRefused}
+		addStartupLSPCalls(store, "repo/caller.ts", "Early", "Bound")
+		require.NoError(t, mi.runMasterResolve(nil, true))
+		require.Equal(t, []string{"Early"}, h.asked)
+		require.NotNil(t, findEdge(store, graph.EdgeCalls, "repo/caller.ts::run", "repo/target.ts::RealEarly"))
+		require.NotNil(t, findEdge(store, graph.EdgeCalls, "repo/caller.ts::run", "repo/caller.ts::Wrong"))
+		require.NotEmpty(t, logs.FilterMessageSnippet("saving deferred LSP checkpoint failed").All())
+		// Only the in-process spool can supply this already-bound question.
+		mi.graph = store
+		require.NoError(t, mi.runMasterResolve(nil, true))
+		require.Equal(t, []string{"Early", "Bound"}, h.asked)
+		require.NotNil(t, findEdge(store, graph.EdgeCalls, "repo/caller.ts::run", "repo/target.ts::RealBound"))
 	})
 }
 

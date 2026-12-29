@@ -3205,10 +3205,8 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	total.PendingAfter = pendingAfter
 	// The guard may have reverted a heuristic bind and refreshed its spool
 	// record. Only checkpoint once those writes have settled.
-	if err := r.saveLSPCheckpoint(ctx); err != nil {
-		return total, err
-	}
-	return total, nil
+	r.saveLSPCheckpoint(ctx)
+	return total, ctx.Err()
 }
 
 // filterPendingByScope keeps only the pending edges a scoped ResolveAll must

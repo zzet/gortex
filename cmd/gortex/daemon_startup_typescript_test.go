@@ -88,6 +88,26 @@ func serveTypeScriptFixture(ln net.Listener, root string) <-chan struct{} {
 	return closed
 }
 
+func newStartupTypeScriptFixture(t *testing.T, root string) (*lsp.Router, *lsp.ServerSpec, <-chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	closed := serveTypeScriptFixture(ln, root)
+	router := lsp.NewRouter(root, zap.NewNop())
+	t.Cleanup(func() {
+		_ = router.Close()
+		_ = ln.Close()
+		<-closed
+	})
+	spec := &lsp.ServerSpec{
+		Name: "startup-ts-fixture", Languages: []string{"typescript"}, Extensions: []string{".ts"},
+		Connect: &lsp.ConnectSpec{Network: "tcp", Address: ln.Addr().String()},
+	}
+	router.RegisterSpec(spec)
+
+	return router, spec, closed
+}
+
 // Warmup stops the router-backed TypeScript server its resolver helper
 // started once the startup resolve is done, instead of leaving it idle until
 // the reaper's timeout. A helper-owned pool (pool size above one) and eager
@@ -112,20 +132,7 @@ func TestWarmupClosesStartupTypeScriptServers(t *testing.T) {
 			root, err := filepath.EvalSymlinks(root)
 			require.NoError(t, err)
 
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, err)
-			closed := serveTypeScriptFixture(ln, root)
-			router := lsp.NewRouter(root, zap.NewNop())
-			t.Cleanup(func() {
-				_ = router.Close()
-				_ = ln.Close()
-				<-closed
-			})
-			spec := &lsp.ServerSpec{
-				Name: "startup-ts-fixture", Languages: []string{"typescript"}, Extensions: []string{".ts"},
-				Connect: &lsp.ConnectSpec{Network: "tcp", Address: ln.Addr().String()},
-			}
-			router.RegisterSpec(spec)
+			router, spec, closed := newStartupTypeScriptFixture(t, root)
 
 			// Stand in for the startup resolve: the helper registered for the
 			// checkout asks the router-backed server one definition.
@@ -173,6 +180,73 @@ func TestWarmupClosesStartupTypeScriptServers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWarmupResumesStartupLSPAfterReadyBeforeServerClose(t *testing.T) {
+	t.Setenv("GORTEX_LSP_POOL_SIZE", "1")
+	dir := t.TempDir()
+	root := filepath.Join(dir, "web")
+	require.NoError(t, os.MkdirAll(root, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "main.ts"), []byte("export function run() {\n  first();\n  second();\n}\n"), 0o600))
+	root, err := filepath.EvalSymlinks(root)
+	require.NoError(t, err)
+	cm, err := config.NewConfigManager(filepath.Join(dir, "config.yaml"))
+	require.NoError(t, err)
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Path: root, Name: "web"}})
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewTypeScriptExtractor())
+	previous := buildStartupResolverHelper
+	t.Cleanup(func() { buildStartupResolverHelper = previous })
+	start := func(clean bool) {
+		t.Helper()
+		router, spec, closed := newStartupTypeScriptFixture(t, root)
+		buildStartupResolverHelper = func(r *lsp.Router, absRoot string, _ int, logger *zap.Logger) (resolver.LSPHelper, []string) {
+			return serverstack.BuildResolverLSPHelper(r, spec, absRoot, 1, logger), []string{"typescript-language-server"}
+		}
+		g, err := store_sqlite.Open(filepath.Join(dir, "store.sqlite"))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, g.Close()) }()
+		registry := lsp.NewResolverHelperRegistry()
+		mi := indexer.NewMultiIndexer(g, reg, search.NewNull(), cm, zap.NewNop())
+		mi.SetResolverLSPHelper(registry)
+		defer func() { require.NoError(t, mi.Close(context.Background())) }()
+		state := &daemonState{graph: g, multiIndexer: mi, configManager: cm, lspRouter: router, resolverLSPRegistry: registry}
+		ready := false
+		watcher, timings := warmupDaemonState(state, zap.NewNop(), func() {
+			ready = true
+			if clean {
+				// The pending question has not been consumed and the lazy server
+				// has not even been started when the daemon advertises readiness.
+				pending, err := g.HasDeferredLSP(t.Context())
+				require.NoError(t, err)
+				require.True(t, pending)
+				require.Empty(t, router.Stats())
+			}
+		})
+		if watcher != nil {
+			defer watcher.Stop()
+		}
+		require.NoError(t, timings.err)
+		require.NoError(t, timings.resolveErr)
+		require.True(t, ready)
+		if clean {
+			require.Zero(t, timings.reposChanged)
+			require.Zero(t, timings.filesReindexed)
+		}
+		pending, err := g.HasDeferredLSP(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, !clean, pending)
+		require.Empty(t, router.Stats(), "the lookup must not restart a server after the shutdown step")
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the fixture did not see its startup connection close")
+		}
+	}
+	t.Setenv(resolver.LSPResolvePassBudgetEnv, "1ns")
+	start(false)
+	t.Setenv(resolver.LSPResolvePassBudgetEnv, "off")
+	start(true)
 }
 
 func TestCloseStartupTypeScriptServersWithoutRouter(t *testing.T) {
