@@ -675,6 +675,26 @@ func javaHasModifier(decl *sitter.Node, name string) bool {
 	return false
 }
 
+// javaParamCount counts formal and spread parameters on a Java method
+// declaration, including zero (#3576).
+func javaParamCount(methodNode *sitter.Node) (int, bool) {
+	params := javaFormalParameters(methodNode)
+	if params == nil {
+		return 0, false
+	}
+	count := 0
+	for i, n := 0, int(params.NamedChildCount()); i < n; i++ {
+		decl := params.NamedChild(i)
+		if decl == nil {
+			continue
+		}
+		if decl.Type() == "formal_parameter" || decl.Type() == "spread_parameter" {
+			count++
+		}
+	}
+	return count, true
+}
+
 func (e *JavaExtractor) emitInterface(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen, annotationSeen map[string]bool) {
 	name := m.Captures["iface.name"].Text
 	def := m.Captures["iface.def"]
@@ -927,6 +947,9 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 		if javaHasModifier(def.Node, "static") {
 			node.Meta["is_static"] = true
 		}
+		if count, ok := javaParamCount(def.Node); ok {
+			node.Meta[graph.MetaParamCount] = count
+		}
 		isSpringBeanMethod := def.Node != nil && javaMethodHasAnnotation(def.Node, src, "Bean")
 		if def.Node != nil {
 			if rt := extractJavaMethodReturnType(def.Node, src); rt != "" {
@@ -1040,6 +1063,12 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 			flatNode.Meta = map[string]any{}
 		}
 		flatNode.Meta["is_static"] = true
+	}
+	if count, ok := javaParamCount(def.Node); ok {
+		if flatNode.Meta == nil {
+			flatNode.Meta = map[string]any{}
+		}
+		flatNode.Meta[graph.MetaParamCount] = count
 	}
 	result.Nodes = append(result.Nodes, flatNode)
 	result.Edges = append(result.Edges, &graph.Edge{

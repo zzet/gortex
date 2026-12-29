@@ -529,21 +529,52 @@ type overridePair struct {
 	child, parent *graph.Node
 }
 
-// matchOverrideOverloads pairs each child method with the parent method of
-// the same name it overrides (#3576). Parameter types decide first, then the
-// number of parameters, then declaration order, so two indexes of the same
-// source choose the same parent. A child whose parameters are known never
-// takes a parent already taken by a better match.
-func matchOverrideOverloads(store graph.Store, children, parents []*graph.Node) []overridePair {
-	if len(children) == 0 || len(parents) == 0 {
+// overrideParamShape holds the parameter signature used to pair overloads.
+type overrideParamShape struct {
+	types string
+	count int
+	known bool
+}
+
+// isNonOverridableStaticMethod reports whether a method is a static method in
+// a language where static methods cannot be overridden. Objective-C `+`
+// methods and Swift `class func` both set is_static and can be overridden, so
+// this is limited to Java for now (#3576).
+func isNonOverridableStaticMethod(node *graph.Node) bool {
+	if node == nil || node.Language != "java" {
+		return false
+	}
+	static, _ := node.Meta["is_static"].(bool)
+	return static
+}
+
+func isNonOverridableStaticMethodInfo(row graph.MemberMethodInfo) bool {
+	return row.Language == "java" && row.IsStatic
+}
+
+// loadOverrideParamShapes batches param_of lookups for the given methods in
+// one round trip. Only called for names that have overloads on at least one
+// side of a type pair (#3576).
+func loadOverrideParamShapes(store graph.Store, methods []*graph.Node) map[string]overrideParamShape {
+	if len(methods) == 0 {
 		return nil
 	}
-	ids := make([]string, 0, len(children)+len(parents))
-	for _, method := range children {
+	ids := make([]string, 0, len(methods))
+	seen := make(map[string]struct{}, len(methods))
+	byID := make(map[string]*graph.Node, len(methods))
+	for _, method := range methods {
+		if method == nil || method.ID == "" {
+			continue
+		}
+		if _, dup := seen[method.ID]; dup {
+			continue
+		}
+		seen[method.ID] = struct{}{}
 		ids = append(ids, method.ID)
+		byID[method.ID] = method
 	}
-	for _, method := range parents {
-		ids = append(ids, method.ID)
+	if len(ids) == 0 {
+		return nil
 	}
 	incoming := store.GetInEdgesByNodeIDs(ids)
 	paramIDs := make([]string, 0)
@@ -554,21 +585,16 @@ func matchOverrideOverloads(store graph.Store, children, parents []*graph.Node) 
 			}
 		}
 	}
-	params := store.GetNodesByIDs(paramIDs)
-
-	type shape struct {
-		types string
-		count int
-		known bool
+	var params map[string]*graph.Node
+	if len(paramIDs) > 0 {
+		params = store.GetNodesByIDs(paramIDs)
 	}
-	shapes := make(map[string]shape, len(ids))
-	shapeOf := func(method *graph.Node) shape {
-		if got, ok := shapes[method.ID]; ok {
-			return got
-		}
+	shapes := make(map[string]overrideParamShape, len(ids))
+	missingMetaIDs := make([]string, 0)
+	for _, id := range ids {
 		positions := make([]int, 0)
 		byPos := make(map[int]string)
-		for _, edge := range incoming[method.ID] {
+		for _, edge := range incoming[id] {
 			if edge == nil || edge.Kind != graph.EdgeParamOf {
 				continue
 			}
@@ -589,14 +615,51 @@ func matchOverrideOverloads(store graph.Store, children, parents []*graph.Node) 
 		for i, pos := range positions {
 			parts[i] = byPos[pos]
 		}
-		got := shape{types: strings.Join(parts, ","), count: len(positions), known: len(positions) > 0}
+		got := overrideParamShape{types: strings.Join(parts, ","), count: len(positions), known: len(positions) > 0}
 		if !got.known {
-			if count, ok := metaIntValue(method.Meta[graph.MetaParamCount]); ok {
-				got = shape{count: count, known: true}
+			method := byID[id]
+			if method.Meta != nil {
+				if count, ok := metaIntValue(method.Meta[graph.MetaParamCount]); ok {
+					got = overrideParamShape{count: count, known: true}
+				}
+			} else {
+				missingMetaIDs = append(missingMetaIDs, id)
 			}
 		}
-		shapes[method.ID] = got
-		return got
+		shapes[id] = got
+	}
+	if len(missingMetaIDs) > 0 {
+		full := store.GetNodesByIDs(missingMetaIDs)
+		for _, id := range missingMetaIDs {
+			node := full[id]
+			if node == nil {
+				continue
+			}
+			if count, ok := metaIntValue(node.Meta[graph.MetaParamCount]); ok {
+				shapes[id] = overrideParamShape{count: count, known: true}
+			}
+		}
+	}
+	return shapes
+}
+
+// matchOverrideOverloads pairs each child method with the parent method of
+// the same name it overrides (#3576). A single method on each side pairs
+// directly without reading parameters. Otherwise parameter types decide first,
+// then parameter count alone, then declaration order, skipping pairs whose
+// counts are both known and differ.
+func matchOverrideOverloads(children, parents []*graph.Node, shapes map[string]overrideParamShape) []overridePair {
+	if len(children) == 0 || len(parents) == 0 {
+		return nil
+	}
+	if len(children) == 1 && len(parents) == 1 {
+		if children[0].ID == parents[0].ID {
+			return nil
+		}
+		return []overridePair{{child: children[0], parent: parents[0]}}
+	}
+	shapeOf := func(method *graph.Node) overrideParamShape {
+		return shapes[method.ID]
 	}
 
 	order := func(methods []*graph.Node) []*graph.Node {
@@ -615,7 +678,7 @@ func matchOverrideOverloads(store graph.Store, children, parents []*graph.Node) 
 	children, parents = order(children), order(parents)
 
 	taken := make(map[string]bool, len(parents))
-	claim := func(child *graph.Node, want func(shape) bool) *graph.Node {
+	claim := func(child *graph.Node, want func(overrideParamShape) bool, same func(parent, child overrideParamShape) bool) *graph.Node {
 		childShape := shapeOf(child)
 		if !want(childShape) {
 			return nil
@@ -624,19 +687,20 @@ func matchOverrideOverloads(store graph.Store, children, parents []*graph.Node) 
 			if taken[parent.ID] || parent.ID == child.ID {
 				continue
 			}
-			if want(shapeOf(parent)) && shapeOf(parent) == childShape {
+			parentShape := shapeOf(parent)
+			if want(parentShape) && same(parentShape, childShape) {
 				return parent
 			}
 		}
 		return nil
 	}
 	pairs := make([]overridePair, 0, len(children))
-	assign := func(want func(shape) bool) {
+	assign := func(want func(overrideParamShape) bool, same func(parent, child overrideParamShape) bool) {
 		for _, child := range children {
 			if taken[child.ID] {
 				continue
 			}
-			parent := claim(child, want)
+			parent := claim(child, want, same)
 			if parent == nil {
 				continue
 			}
@@ -645,11 +709,16 @@ func matchOverrideOverloads(store graph.Store, children, parents []*graph.Node) 
 			pairs = append(pairs, overridePair{child: child, parent: parent})
 		}
 	}
-	// Types first, then the count, and only among methods whose parameters
-	// are known. A method with no recorded parameters falls through to
-	// declaration order below.
-	assign(func(s shape) bool { return s.known && s.types != "" })
-	assign(func(s shape) bool { return s.known })
+	// Types first, then parameter count alone, only among methods whose
+	// parameters are known.
+	assign(
+		func(s overrideParamShape) bool { return s.known && s.types != "" },
+		func(p, c overrideParamShape) bool { return p.count == c.count && p.types == c.types },
+	)
+	assign(
+		func(s overrideParamShape) bool { return s.known },
+		func(p, c overrideParamShape) bool { return p.count == c.count },
+	)
 	childLeft := make([]*graph.Node, 0)
 	parentLeft := make([]*graph.Node, 0)
 	for _, method := range children {
@@ -666,6 +735,10 @@ func matchOverrideOverloads(store graph.Store, children, parents []*graph.Node) 
 		if childLeft[i].ID == parentLeft[i].ID {
 			continue
 		}
+		cs, ps := shapeOf(childLeft[i]), shapeOf(parentLeft[i])
+		if cs.known && ps.known && cs.count != ps.count {
+			continue
+		}
 		pairs = append(pairs, overridePair{child: childLeft[i], parent: parentLeft[i]})
 	}
 	return pairs
@@ -678,8 +751,8 @@ func collectOverrideMethods(store graph.Store, repos []string) map[string]map[st
 		if method == nil || owner == nil || method.Kind != graph.KindMethod {
 			continue
 		}
-		// A static method belongs to the type but overrides nothing (#3576).
-		if static, _ := method.Meta["is_static"].(bool); static {
+		// A Java static method belongs to the type and overrides nothing (#3576).
+		if isNonOverridableStaticMethod(method) {
 			continue
 		}
 		methods := byType[owner.ID]
@@ -693,24 +766,14 @@ func collectOverrideMethods(store graph.Store, repos []string) map[string]map[st
 }
 
 // collectOverrideMethodsProjected builds the same per-name method lists from
-// the compact member-method projection, then fills in the fields the
-// projection leaves out (the static flag and the parameter count) from the
-// stored nodes. A static method is dropped: it overrides nothing (#3576).
+// the compact member-method projection without loading full method nodes. A
+// Java static method is dropped: it overrides nothing (#3576).
 func collectOverrideMethodsProjected(store graph.Store) (map[string]map[string][]*graph.Node, bool) {
 	projector, ok := store.(graph.MemberMethodsByType)
 	if !ok {
 		return nil, false
 	}
 	rowsByType := projector.MemberMethodsByType()
-	ids := make([]string, 0)
-	for _, rows := range rowsByType {
-		for _, row := range rows {
-			if row.MethodID != "" {
-				ids = append(ids, row.MethodID)
-			}
-		}
-	}
-	stored := store.GetNodesByIDs(ids)
 	byType := make(map[string]map[string][]*graph.Node, len(rowsByType))
 	for typeID, rows := range rowsByType {
 		methods := make(map[string][]*graph.Node)
@@ -720,16 +783,13 @@ func collectOverrideMethodsProjected(store graph.Store) (map[string]map[string][
 				continue
 			}
 			seen[row.MethodID] = true
-			node := stored[row.MethodID]
-			if node != nil {
-				if static, _ := node.Meta["is_static"].(bool); static {
-					continue
-				}
-			} else {
-				node = &graph.Node{
-					ID: row.MethodID, Kind: graph.KindMethod, Name: row.Name,
-					FilePath: row.FilePath, StartLine: row.StartLine, RepoPrefix: row.RepoPrefix,
-				}
+			if isNonOverridableStaticMethodInfo(row) {
+				continue
+			}
+			node := &graph.Node{
+				ID: row.MethodID, Kind: graph.KindMethod, Name: row.Name,
+				FilePath: row.FilePath, StartLine: row.StartLine, RepoPrefix: row.RepoPrefix,
+				Language: row.Language,
 			}
 			methods[row.Name] = append(methods[row.Name], node)
 		}
@@ -880,18 +940,39 @@ func (r *Resolver) inferOverridesByRepo(scope map[string]bool) int {
 		}
 		sort.Strings(names)
 		origin := overrideOrigin(parentOrigin)
+		var overloadedNames []string
+		var overloadMethods []*graph.Node
 		for _, name := range names {
+			children := childMethods[name]
 			parents := parentMethods[name]
-			if len(parents) == 0 {
+			if len(children) == 0 || len(parents) == 0 {
 				continue
 			}
-			for _, child := range matchOverrideOverloads(r.graph, childMethods[name], parents) {
-				if child.parent == nil || child.parent.ID == child.child.ID {
+			if len(children) == 1 && len(parents) == 1 {
+				if parents[0].ID == children[0].ID {
 					continue
 				}
-				candidates = append(candidates, overrideCandidate{from: child.child, to: child.parent, origin: origin})
+				candidates = append(candidates, overrideCandidate{from: children[0], to: parents[0], origin: origin})
 				if len(candidates) == inferenceMutationBatchSize {
 					flush()
+				}
+				continue
+			}
+			overloadedNames = append(overloadedNames, name)
+			overloadMethods = append(overloadMethods, children...)
+			overloadMethods = append(overloadMethods, parents...)
+		}
+		if len(overloadedNames) > 0 {
+			shapes := loadOverrideParamShapes(r.graph, overloadMethods)
+			for _, name := range overloadedNames {
+				for _, pair := range matchOverrideOverloads(childMethods[name], parentMethods[name], shapes) {
+					if pair.parent == nil || pair.parent.ID == pair.child.ID {
+						continue
+					}
+					candidates = append(candidates, overrideCandidate{from: pair.child, to: pair.parent, origin: origin})
+					if len(candidates) == inferenceMutationBatchSize {
+						flush()
+					}
 				}
 			}
 		}
