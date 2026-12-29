@@ -141,7 +141,7 @@ func TestLeidenPartitionIsDeterministic(t *testing.T) {
 	for i := 0; i < 19; i++ {
 		got := DetectCommunitiesLeiden(build())
 		if len(got.NodeToComm) != len(first.NodeToComm) {
-			t.Fatalf("run %d: %d communities, first run had %d", i+2, len(got.NodeToComm), len(first.NodeToComm))
+			t.Fatalf("run %d: %d assigned nodes, first run had %d", i+2, len(got.NodeToComm), len(first.NodeToComm))
 		}
 		for node, comm := range first.NodeToComm {
 			if got.NodeToComm[node] != comm {

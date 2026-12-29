@@ -46,15 +46,22 @@ const changedFractionFullRecompute = 0.5
 // run: the data an incremental re-run needs to re-seed from. It is
 // deliberately distinct from CommunityResult, which carries only
 // renumbered "community-N" ids and omits singletons.
+// leidenNeighbor is one entry in a node's sorted undirected adjacency
+// slice. Keeping id and weight together removes the separate nbrOrder
+// string copy and the per-edge map lookup (#3564).
+type leidenNeighbor struct {
+	id     string
+	weight float64
+}
+
 type leidenPartition struct {
 	// comm maps an original symbol-node id to its stable raw
 	// community key (an arbitrary member id, not "community-N").
 	comm map[string]string
 	// neighbors is the weighted undirected adjacency the partition
-	// was computed on (symbol nodes only, edgeWeight-weighted).
-	neighbors map[string]map[string]float64
-	// nbrOrder lists each node's neighbours in sorted-id order.
-	nbrOrder map[string][]string
+	// was computed on (symbol nodes only, edgeWeight-weighted),
+	// sorted by neighbour id.
+	neighbors map[string][]leidenNeighbor
 	// degree is the weighted degree per symbol node.
 	degree map[string]float64
 	// totalWeight is the sum of edge weights (each undirected edge
@@ -71,11 +78,10 @@ type leidenPartition struct {
 // exactly the same graph the full path would have built.
 type leidenGraph struct {
 	symbolNodes map[string]bool
-	neighbors   map[string]map[string]float64
-	// nbrOrder lists each node's neighbours in sorted-id order. It is
-	// built once, because the move loop is the hot part and Go map
-	// order would otherwise change the partition between runs (#3564).
-	nbrOrder    map[string][]string
+	// neighbors holds each node's neighbours once, sorted by id, so
+	// degree sums, move gains and wake-ups walk a fixed order without
+	// keeping a second string copy of every adjacency list (#3564).
+	neighbors   map[string][]leidenNeighbor
 	degree      map[string]float64
 	totalWeight float64
 }
@@ -128,15 +134,6 @@ func buildLeidenGraph(g graph.Store, pace *Pace) *leidenGraph {
 		weights[edgeKey{e.To, e.From}] += w
 	}
 
-	neighbors := make(map[string]map[string]float64)
-	for k, w := range weights {
-		pace.Tick()
-		if neighbors[k.a] == nil {
-			neighbors[k.a] = make(map[string]float64)
-		}
-		neighbors[k.a][k.b] = w
-	}
-
 	var totalWeight float64
 	for _, w := range weights {
 		totalWeight += w
@@ -147,30 +144,30 @@ func buildLeidenGraph(g graph.Store, pace *Pace) *leidenGraph {
 		return nil
 	}
 
-	// Sort each neighbour list once. Degree sums, move gains and queue
-	// wakeups then walk a fixed order, so fractional weights and ties
-	// resolve the same way on every run (#3564).
-	nbrOrder := make(map[string][]string, len(neighbors))
-	degree := make(map[string]float64)
-	for id := range symbolNodes {
+	// Store each neighbour list once as a slice sorted by id. Degree
+	// sums, move gains and queue wake-ups then walk a fixed order
+	// without keeping both a map and a duplicate string slice (#3564).
+	neighbors := make(map[string][]leidenNeighbor)
+	for k, w := range weights {
 		pace.Tick()
-		nbrs := neighbors[id]
-		if len(nbrs) == 0 {
-			continue
+		neighbors[k.a] = append(neighbors[k.a], leidenNeighbor{id: k.b, weight: w})
+	}
+	weights = nil
+
+	degree := make(map[string]float64, len(neighbors))
+	for id, nbrs := range neighbors {
+		pace.Tick()
+		sort.Slice(nbrs, func(i, j int) bool {
+			return nbrs[i].id < nbrs[j].id
+		})
+		for _, e := range nbrs {
+			degree[id] += e.weight
 		}
-		order := make([]string, 0, len(nbrs))
-		for nbr, w := range nbrs {
-			order = append(order, nbr)
-			degree[id] += w
-		}
-		sort.Strings(order)
-		nbrOrder[id] = order
 	}
 
 	return &leidenGraph{
 		symbolNodes: symbolNodes,
 		neighbors:   neighbors,
-		nbrOrder:    nbrOrder,
 		degree:      degree,
 		totalWeight: totalWeight,
 	}
@@ -506,11 +503,11 @@ func incrementalLeiden(
 	}
 	boundary := make(map[string]bool)
 	for id := range movable {
-		for nbr := range lg.neighbors[id] {
-			if nbr == id || movable[nbr] {
+		for _, e := range lg.neighbors[id] {
+			if e.id == id || movable[e.id] {
 				continue
 			}
-			boundary[nbr] = true
+			boundary[e.id] = true
 		}
 	}
 
@@ -528,7 +525,7 @@ func incrementalLeiden(
 		finalComm[id] = c
 	}
 	leidenRestrictedLocalMoves(
-		movableIDs, movable, lg.neighbors, lg.nbrOrder, lg.degree, lg.totalWeight, finalComm, pace,
+		movableIDs, movable, lg.neighbors, lg.degree, lg.totalWeight, finalComm, pace,
 	)
 
 	// Everything else (unchanged, non-boundary) already carries its
@@ -538,7 +535,6 @@ func incrementalLeiden(
 		partition: &leidenPartition{
 			comm:        finalComm,
 			neighbors:   lg.neighbors,
-			nbrOrder:    lg.nbrOrder,
 			degree:      lg.degree,
 			totalWeight: lg.totalWeight,
 			symbolNodes: lg.symbolNodes,
@@ -555,12 +551,10 @@ func incrementalLeiden(
 // pass, so a movable node settles into the modularity-best community
 // available to it given the frozen anchors.
 //
-// Determinism is stronger here than in leidenFastLocalMoves: the
-// work queue is seeded in the caller's sorted order, candidate
-// communities are evaluated in sorted-key order (so an exact gain
-// tie always resolves to the same community), and woken neighbours
-// are enqueued in sorted-key order. The incremental path asserts
-// reproducibility, so it cannot lean on map iteration order.
+// Like leidenFastLocalMoves, the work queue is seeded in the caller's
+// sorted order, ties break to the smallest community id without
+// sorting candidates, and woken neighbours are enqueued in sorted
+// order.
 //
 // The community-membership / sigmaTot bookkeeping spans the whole
 // graph (anchors included) because a movable node's gain depends on
@@ -568,8 +562,7 @@ func incrementalLeiden(
 func leidenRestrictedLocalMoves(
 	movableIDs []string,
 	movable map[string]bool,
-	neighbors map[string]map[string]float64,
-	nbrOrder map[string][]string,
+	neighbors map[string][]leidenNeighbor,
 	degree map[string]float64,
 	totalWeight float64,
 	comm map[string]string,
@@ -601,32 +594,28 @@ func leidenRestrictedLocalMoves(
 
 		currentComm := comm[id]
 		commWeights := make(map[string]float64)
-		for _, nbr := range nbrOrder[id] {
-			commWeights[comm[nbr]] += neighbors[id][nbr]
+		var selfLoop float64
+		for _, e := range neighbors[id] {
+			commWeights[comm[e.id]] += e.weight
+			if e.id == id {
+				selfLoop = e.weight
+			}
 		}
 		ki := degree[id]
-		kiIn := commWeights[currentComm]
-		if loop, ok := neighbors[id][id]; ok {
-			kiIn -= loop
-		}
+		kiIn := commWeights[currentComm] - selfLoop
 		removeDelta := kiIn - (sigmaTot[currentComm]-ki)*ki/(2*totalWeight)
 
-		// Evaluate candidate communities in sorted-key order so a
-		// gain tie is broken identically on every run.
-		candidates := make([]string, 0, len(commWeights))
-		for c := range commWeights {
-			candidates = append(candidates, c)
-		}
-		sort.Strings(candidates)
-
+		// Highest gain wins; equal gains break to the smallest
+		// community id without allocating or sorting a slice.
+		// bestComm != currentComm keeps a zero-gain tie in place.
 		bestComm := currentComm
 		bestGain := 0.0
-		for _, c := range candidates {
+		for c, wc := range commWeights {
 			if c == currentComm {
 				continue
 			}
-			gain := commWeights[c] - sigmaTot[c]*ki/(2*totalWeight) - removeDelta
-			if gain > bestGain {
+			gain := wc - sigmaTot[c]*ki/(2*totalWeight) - removeDelta
+			if gain > bestGain || (gain == bestGain && bestComm != currentComm && c < bestComm) {
 				bestGain = gain
 				bestComm = c
 			}
@@ -644,12 +633,12 @@ func leidenRestrictedLocalMoves(
 		// re-examining them is wasted work. The order was fixed when
 		// the graph was built, so the queue evolves the same way
 		// every run (#3564).
-		for _, nbr := range nbrOrder[id] {
-			if nbr == id || !movable[nbr] || inQueue[nbr] {
+		for _, e := range neighbors[id] {
+			if e.id == id || !movable[e.id] || inQueue[e.id] {
 				continue
 			}
-			queue = append(queue, nbr)
-			inQueue[nbr] = true
+			queue = append(queue, e.id)
+			inQueue[e.id] = true
 		}
 	}
 }
