@@ -1,6 +1,8 @@
 package store_sqlite
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -31,4 +33,19 @@ func TestFilteredEdgeCountsApplyTheStructuralReadFilter(t *testing.T) {
 	fanOuts, err := s.EntryPointFanOuts([]string{from}, graph.OutlineEdgeFilter{})
 	require.NoError(t, err)
 	require.Equal(t, map[string]int{from: 1}, fanOuts)
+}
+
+// However the driver words an interrupt, the error of a count whose call ended
+// has the reason, so its caller doesn't read the edges instead.
+func TestFilteredEdgeCountsReportAnEndedCall(t *testing.T) {
+	s, _ := openTempStore(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	bound := s.BindReadContext(ctx).(*Store)
+	require.ErrorIs(t, bound.endedRead(errors.New("interrupted (9)")), context.Canceled)
+	require.NoError(t, bound.endedRead(nil))
+	_, err := bound.CountEdgesAmong([]string{"a"}, graph.OutlineEdgeFilter{})
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = bound.EntryPointFanOuts([]string{"a"}, graph.OutlineEdgeFilter{})
+	require.ErrorIs(t, err, context.Canceled)
 }

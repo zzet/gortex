@@ -3,6 +3,7 @@ package store_sqlite
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 
 	"github.com/zzet/gortex/internal/graph"
 )
@@ -15,8 +16,12 @@ var _ graph.FilteredEdgeCounter = (*Store)(nil)
 // that names a text missing from the dictionary; these counts don't, but only a
 // damaged store has one.
 //
-// A bulk load can drop the indexes that the counts name. The count then fails
-// and its caller reads the edges, which is slower.
+// A bulk load can drop the indexes that the counts name. outlineRows then runs
+// the count without the hints.
+//
+// The set of hidden keys costs the same for every scope: 1 to 4 ms with 300 to
+// 20,000 hidden nodes. A probe for each edge avoids that, but takes twice as long
+// as the set from about 300 ids on.
 func edgeCountCTEs(ids []string, generation int64, filter graph.OutlineEdgeFilter) (ctes string, cteArgs []any, predicate string, predicateArgs []any) {
 	data, _ := json.Marshal(ids)
 	ctes = `WITH asked AS MATERIALIZED (
@@ -63,7 +68,17 @@ func (s *Store) EntryPointFanOuts(ids []string, filter graph.OutlineEdgeFilter) 
 		out[id] = n
 		return nil
 	})
-	return out, err
+	return out, s.endedRead(err)
+}
+
+// endedRead adds the reason why the read context ended to an error of its query,
+// so a caller can tell an ended call from a failed count however the driver
+// reports the interrupt.
+func (s *Store) endedRead(err error) error {
+	if ended := s.readContext().Err(); err != nil && ended != nil {
+		return errors.Join(ended, err)
+	}
+	return err
 }
 
 func (s *Store) CountEdgesAmong(ids []string, filter graph.OutlineEdgeFilter) (int, error) {
@@ -83,5 +98,5 @@ func (s *Store) CountEdgesAmong(ids []string, filter graph.OutlineEdgeFilter) (i
 	err := scanOutlineQuery(s.readContext(), s.readPool(), outlineQuery{sql: query, args: args}, func(rows *sql.Rows) error {
 		return rows.Scan(&total)
 	})
-	return total, err
+	return total, s.endedRead(err)
 }

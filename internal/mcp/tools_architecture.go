@@ -87,11 +87,18 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 	var totalNodesScoped int
 	if needScoped {
 		scoped = s.scopedNodesLight(ctx)
+		if pathPrefix != "" {
+			// The sections below then walk only what the prefix keeps.
+			var kept []*graph.Node
+			for _, n := range scoped {
+				if graphpath.HasPrefix(n.FilePath, pathPrefix) {
+					kept = append(kept, n)
+				}
+			}
+			scoped = kept
+		}
 		inScope = make(map[string]bool, len(scoped))
 		for _, n := range scoped {
-			if !graphpath.HasPrefix(n.FilePath, pathPrefix) {
-				continue
-			}
 			inScope[n.ID] = true
 		}
 		totalNodesScoped = len(inScope)
