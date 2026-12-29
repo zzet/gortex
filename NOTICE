@@ -16,6 +16,13 @@ Bundled (vendored) dependencies:
 
 ------------------------------------------------------------------------
 
+Modified grammar packages: github.com/gortexhq/sitter-repairs holds tree-sitter
+grammars with changes to their external scanners. Each folder names the grammar's
+upstream and carries its licence, and the licence of the Go packaging it is based
+on (alexaandru/go-sitter-forest, MIT) where there is one.
+
+------------------------------------------------------------------------
+
 External Go-module dependencies are fetched at build time via `go build`
 and not vendored in this repository. Their licenses are available in the
 module cache (`go env GOMODCACHE`) and listed in THIRD_PARTY_NOTICES.md.
