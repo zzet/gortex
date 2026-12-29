@@ -23,9 +23,6 @@ import (
 	gdscriptforest "github.com/alexaandru/go-sitter-forest/gdscript"
 	groovyforest "github.com/alexaandru/go-sitter-forest/groovy"
 	hareforest "github.com/alexaandru/go-sitter-forest/hare"
-	haskellforest "github.com/alexaandru/go-sitter-forest/haskell"
-	jinjaforest "github.com/alexaandru/go-sitter-forest/jinja"
-	juliaforest "github.com/alexaandru/go-sitter-forest/julia"
 	liquidforest "github.com/alexaandru/go-sitter-forest/liquid"
 	matlabforest "github.com/alexaandru/go-sitter-forest/matlab"
 	moveforest "github.com/alexaandru/go-sitter-forest/move"
@@ -46,6 +43,9 @@ import (
 	vimforest "github.com/alexaandru/go-sitter-forest/vim"
 	zigforest "github.com/alexaandru/go-sitter-forest/zig"
 	erlanggrammar "github.com/gortexhq/tree-sitter-erlang/bindings/go"
+	haskellgrammar "github.com/gortexhq/tree-sitter-haskell/bindings/go"
+	jinjagrammar "github.com/gortexhq/tree-sitter-jinja/bindings/go"
+	juliagrammar "github.com/gortexhq/tree-sitter-julia/bindings/go"
 	rescriptgrammar "github.com/gortexhq/tree-sitter-rescript/bindings/go"
 
 	"github.com/zzet/gortex/internal/parser"
@@ -67,7 +67,7 @@ func TestDumpGrammarKinds(t *testing.T) {
 add(A, B) -> A + B.
 multiply(A, B) -> A * B.
 `},
-		{"haskell", haskellforest.GetLanguage, `module M where
+		{"haskell", haskellgrammar.Language, `module M where
 import Data.List
 data Color = Red | Green
 type Name = String
@@ -198,7 +198,7 @@ endmacro()
            DISPLAY 'hi'.
            STOP RUN.
 `},
-		{"julia", juliaforest.GetLanguage, `module M
+		{"julia", juliagrammar.Language, `module M
 using LinearAlgebra
 struct Point x::Int; y::Int end
 function hello() println("hi") end
@@ -265,7 +265,7 @@ func hello():
 func add(a: int, b: int) -> int:
     return a + b
 `},
-		{"jinja", jinjaforest.GetLanguage, `{% extends 'base.html' %}
+		{"jinja", jinjagrammar.Language, `{% extends 'base.html' %}
 {% block content %}
   {% macro greet(name) %}Hi, {{ name }}{% endmacro %}
   {{ greet('world') }}

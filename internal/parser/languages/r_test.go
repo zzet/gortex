@@ -171,3 +171,19 @@ all <- list(R6Class(public = list()))
 	}
 	assert.ElementsMatch(t, []string{"Counter", "Timer", "Queue", "Stack"}, classes)
 }
+
+// `return` reads like a call but is control flow, so it is not a link.
+func TestRExtractor_ReturnIsNotACall(t *testing.T) {
+	src := []byte(`area <- function(r) {
+  return(round(pi * r^2))
+}
+`)
+	result, err := NewRExtractor().Extract("a.R", src)
+	require.NoError(t, err)
+
+	var targets []string
+	for _, e := range edgesOfKind(result.Edges, graph.EdgeCalls) {
+		targets = append(targets, e.To)
+	}
+	assert.Equal(t, []string{"unresolved::round"}, targets)
+}
