@@ -279,17 +279,42 @@ func cppTakingArgs(args []string, candidates []*graph.Node) []*graph.Node {
 	if count == 0 {
 		return candidates
 	}
+	const takes, needsMore, takesFewer = 0, 1, 2
+	// The counts are enough here, and this runs for every call.
+	compare := func(c *graph.Node) int {
+		if c == nil || c.Meta["cpp_sig"] == nil || (c.Kind != graph.KindFunction && c.Kind != graph.KindMethod) {
+			return takes
+		}
+		if !pack && count < cppMetaInt(c.Meta, "cpp_req_params") {
+			return needsMore
+		}
+		if c.Meta["cpp_variadic"] != nil {
+			return takes
+		}
+		params := 0
+		if types, _ := c.Meta["cpp_param_types"].(string); types != "" {
+			params = strings.Count(types, ",") + 1
+		}
+		if count > params {
+			return takesFewer
+		}
+		return takes
+	}
+	last := takes
+	if !slices.ContainsFunc(candidates, func(c *graph.Node) bool {
+		before := last
+		last = compare(c)
+		return last == takesFewer || last < before
+	}) {
+		return candidates // none to drop or to move
+	}
 	var taking, tooFew []*graph.Node
 	for _, c := range candidates {
-		sig, ok := parseCppCandidate(c)
-		switch {
-		case !ok || (c.Kind != graph.KindFunction && c.Kind != graph.KindMethod):
+		switch compare(c) {
+		case takes:
 			taking = append(taking, c)
-		case !sig.variadic && count > len(sig.paramTypes):
-		case !pack && count < sig.reqParams:
+		case needsMore:
 			tooFew = append(tooFew, c)
-		default:
-			taking = append(taking, c)
 		}
 	}
 	return append(taking, tooFew...)

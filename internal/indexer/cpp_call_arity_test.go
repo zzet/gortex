@@ -46,6 +46,29 @@ func TestCppCallEndsInAFunctionThatTakesItsArguments(t *testing.T) {
 			want: nothing,
 		},
 		{
+			name: "function of a library, and one outside the namespace",
+			files: map[string]string{
+				"include/net/socket.h": "namespace net {\ninline void send(int fd) {}\n}\n",
+				"tools/compat.h":       "inline void send(int fd, const char* buf) {}\n",
+				"src/app.cc":           "#include \"../include/net/socket.h\"\n#include \"../tools/compat.h\"\n\nvoid run(int fd, const char* buf) { net::send(fd, buf); }\n",
+			},
+			want: nothing,
+		},
+		{
+			name: "literal for a class made from const char*",
+			files: map[string]string{
+				"main.cc": "namespace io {\nclass Path {\n public:\n  Path(const char* p) {}\n};\nvoid open(std::FILE* f) {}\nvoid open(Path p) {}\n}\nvoid run() { io::open(\"a.txt\"); }\n",
+			},
+			want: "main.cc::open_L7",
+		},
+		{
+			name: "annotated parameters",
+			files: map[string]string{
+				"main.cc": "void copy(_In_reads_(n) const int* src, size_t n, int* dst) {}\nvoid run(int* from, int* to) { copy(from, 2, to); }\n",
+			},
+			want: "main.cc::copy",
+		},
+		{
 			name: "class hidden by a macro",
 			files: map[string]string{
 				"gtest.h": "namespace testing {\nclass GTEST_API_ RE {\n public:\n  RE(const ::std::string& regex) { Init(regex.c_str()); }\n  RE(const char* regex) { Init(regex); }\n" +

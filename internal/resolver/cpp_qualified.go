@@ -58,8 +58,10 @@ func (r *Resolver) resolveCppQualifiedCall(e *graph.Edge, candidates []*graph.No
 	args := scopePositionalArgHints(e.Meta)
 	if len(fits) > 0 {
 		if fits = cppTakingArgs(args, fits); len(fits) == 0 {
-			// One elsewhere fits less well, but takes the arguments.
+			// One elsewhere fits less well, but takes the arguments. Something
+			// has to tie it to the scope, as the right one may be in a library.
 			fits, _ = r.cppQualifiedCandidates(e, scope, cppTakingArgs(args, candidates))
+			fits = selectNodes(fits, func(c *graph.Node) bool { return r.cppSharesPartOf(scope.name, c) })
 			proven = false
 		}
 		if missed := cppTakingArgs(args, r.cppMissedMembers(e, scope.class, candidates, fits)); len(missed) > 0 {
@@ -134,7 +136,13 @@ func (r *Resolver) cppTakesLiterals(e *graph.Edge, args []string, n *graph.Node)
 		if arg != "string" && arg != "null" && !cppArithmetic[arg] {
 			continue
 		}
-		class := sig.paramTypes[i]
+		class, shape := cppParamAt(sig, i)
+		if shape.isPointer {
+			if !r.cppMayConvertLiteral(e, arg, class, shape) {
+				return false
+			}
+			continue
+		}
 		named := r.cachedFindNodesByNameInRepoForEdge(class, r.callerRepoPrefix(e), e)
 		if !slices.ContainsFunc(named, func(c *graph.Node) bool { return c.Kind == graph.KindType }) {
 			continue
@@ -146,7 +154,8 @@ func (r *Resolver) cppTakesLiterals(e *graph.Edge, args []string, n *graph.Node)
 				continue
 			}
 			constructors++
-			takes = takes || r.cppMayConvertLiteral(e, arg, constructor.paramTypes[0])
+			paramType, param := cppParamAt(constructor, 0)
+			takes = takes || r.cppMayConvertLiteral(e, arg, paramType, param)
 		}
 		if constructors > 0 && !takes {
 			return false
@@ -157,7 +166,11 @@ func (r *Resolver) cppTakesLiterals(e *graph.Edge, args []string, n *graph.Node)
 
 // cppMayConvertLiteral reports whether a literal can become a paramType without
 // a constructor.
-func (r *Resolver) cppMayConvertLiteral(e *graph.Edge, literal, paramType string) bool {
+func (r *Resolver) cppMayConvertLiteral(e *graph.Edge, literal, paramType string, param cppShape) bool {
+	if param.isPointer {
+		// The character type can be wchar_t or a template's Char as well.
+		return literal == "null" || literal == "string" && strings.Contains(strings.ToLower(paramType), "char")
+	}
 	if cppArithmetic[paramType] {
 		return cppArithmetic[literal]
 	}
@@ -259,6 +272,18 @@ func (r *Resolver) cppLikeliest(e *graph.Edge, qualifier string, fits []*graph.N
 		return named, true
 	}
 	return fits, len(fits) == 1 && !missing(fits[0], r.cppProjectHeaders(fits[0])...)
+}
+
+// cppSharesPartOf reports whether a part of qualifier also names the namespace,
+// the class or the path of n, or the path of a project header n's file includes.
+func (r *Resolver) cppSharesPartOf(qualifier string, n *graph.Node) bool {
+	parts := strings.Split(qualifier, "::")
+	in := func(names []string) bool {
+		return slices.ContainsFunc(names, func(name string) bool { return name != "" && slices.Contains(parts, name) })
+	}
+	return in([]string{cppClassOf(n)}) || in(cppPathParts(cppPathInRepo(n, n.FilePath))) ||
+		cppHasNamespace(n, func(ns string) bool { return in(strings.Split(ns, "::")) }) ||
+		slices.ContainsFunc(r.cppProjectHeaders(n), func(header string) bool { return in(cppPathParts(header)) })
 }
 
 // cppPathInRepo returns file without the name of the repository of n, which says

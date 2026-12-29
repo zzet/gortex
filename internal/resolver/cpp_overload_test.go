@@ -148,6 +148,30 @@ func TestCppTakingArgs(t *testing.T) {
 	}
 }
 
+func TestCppMayConvertLiteral(t *testing.T) {
+	r := New(graph.New())
+	value, ptr := cppShape{}, cppShape{isPointer: true}
+	for _, tc := range []struct {
+		literal, param string
+		shape          cppShape
+		want           bool
+	}{
+		{"string", "char", ptr, true},
+		{"string", "wchar_t", ptr, true},
+		{"string", "Char", ptr, true}, // of a template
+		{"string", "char", value, false},
+		{"string", "FILE", ptr, false},
+		{"null", "FILE", ptr, true},
+		{"null", "int", value, false},
+		{"int", "double", value, true},
+		{"int", "int", ptr, false},
+	} {
+		if got := r.cppMayConvertLiteral(&graph.Edge{}, tc.literal, tc.param, tc.shape); got != tc.want {
+			t.Errorf("%s to %s (pointer: %v) = %v, want %v", tc.literal, tc.param, tc.shape.isPointer, got, tc.want)
+		}
+	}
+}
+
 func TestResolveCppOverload_Pack(t *testing.T) {
 	one := cppFn("f::process#int", "int", "v", 1)
 	two := cppFn("f::process#two", "int,int", "v,v", 2)

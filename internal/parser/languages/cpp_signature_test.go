@@ -80,6 +80,13 @@ func TestExtractCppSignature_DefaultsVariadicVoid(t *testing.T) {
 	}
 }
 
+func TestExtractCppSignature_AnnotatedParameters(t *testing.T) {
+	m := cppNodeMeta(t, "void copy(_In_reads_(n) const int* src, size_t n, int* dst) { }\n", "t.cpp::copy")
+	if m["cpp_param_types"] != "int,unsigned,int" {
+		t.Errorf("copy param types = %v, want int,unsigned,int", m["cpp_param_types"])
+	}
+}
+
 func TestCppCallArgTypes(t *testing.T) {
 	src := `template <typename... T>
 void run(T... rest) {
