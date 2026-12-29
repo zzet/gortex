@@ -126,6 +126,8 @@ import these modules, please
 			got = append(got, fmt.Sprintf("%s:%d", strings.TrimPrefix(ed.To, "unresolved::import::"), ed.Line))
 		}
 	}
+	// Two known limits are kept here: `b` after `import a;` is not found, and
+	// `these` inside the """ string is read as an import.
 	assert.ElementsMatch(t, []string{
 		"std/os:1", "std/strutils:1", "../shared:1",
 		"a:2", "system/io:3", "x:4", "w:5", "m:6",
