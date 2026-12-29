@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"database/sql"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -10,7 +11,56 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 )
+
+func TestStartupLSPResumesDrainedPagesBeforeNewHead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "graph.sqlite")
+	const target = "src/target.ts::Target"
+	addCall := func(g graph.Store, path, name string) {
+		g.AddBatch([]*graph.Node{
+			{ID: path, Name: filepath.Base(path), Kind: graph.KindFile, FilePath: path, Language: "typescript"},
+			{ID: path + "::run", Name: "run", Kind: graph.KindFunction, FilePath: path, StartLine: 1, EndLine: 5, Language: "typescript"},
+		}, []*graph.Edge{{From: path + "::run", To: "unresolved::" + name, Kind: graph.EdgeCalls, FilePath: path, Line: 2}})
+	}
+	for i, want := range []string{"Early", "Late", "Inserted"} {
+		g, err := store_sqlite.Open(path)
+		require.NoError(t, err)
+		switch i {
+		case 0:
+			g.AddNode(&graph.Node{ID: target, Kind: graph.KindFunction, Name: "Target", FilePath: "src/target.ts", StartLine: 50, Language: "typescript"})
+			addCall(g, "src/b.ts", "Early")
+			addCall(g, "src/z.ts", "Late")
+		case 1:
+			// The second master must not start over at the new sorted head.
+			addCall(g, "src/a.ts", "Inserted")
+		}
+		clock := &switchedClock{t0: time.Now()}
+		h := &flippingLSPHelper{clock: clock, flipAfter: 1, defPath: "src/target.ts", defLine: 50}
+		r := New(g)
+		r.SetSinglePass(true)
+		r.SetLSPHelper(h)
+		r.SetLSPResolvePassBudget(15 * time.Second)
+		r.lspSpoolPageRows = 1
+		r.lspNow = clock.now
+		if i < 2 {
+			_, err = r.ResolveAllContext(t.Context())
+		} else {
+			err = r.ResumeStartupLSP(t.Context())
+		}
+		require.NoError(t, err)
+		require.Equal(t, []string{want}, h.calls)
+		if i == 2 {
+			for _, file := range []string{"src/a.ts", "src/b.ts", "src/z.ts"} {
+				edges := g.GetOutEdges(file + "::run")
+				require.Len(t, edges, 1)
+				assert.Equal(t, target, edges[0].To)
+				assert.Equal(t, graph.OriginLSPResolved, edges[0].Origin)
+			}
+		}
+		require.NoError(t, g.Close())
+	}
+}
 
 // switchedClock returns t0 while un-flipped. Once flipped, every call
 // advances a cumulative two hours — so the very next cutoff check after the
