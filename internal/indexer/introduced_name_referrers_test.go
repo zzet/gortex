@@ -248,6 +248,86 @@ func TestIndexFile_IntroducedNameKeepsConfirmedLinks(t *testing.T) {
 	assert.True(t, kept, "the confirmed link keeps its target and origin")
 }
 
+// A link the full index's type check decided carries semantic_source, and it
+// stays when a same-named method appears elsewhere, even with no receiver
+// type recorded: the catch-up has no type check to decide it again with.
+// The test harness runs no type check, so the test makes the links itself.
+func TestIndexFile_IntroducedNameKeepsTypedLinks(t *testing.T) {
+	cases := []struct {
+		name, source, method, saved, added string
+		files                              map[string]string
+		want                               map[string]string // caller -> its typed target
+		register                           func(*parser.Registry)
+	}{
+		{
+			name: "php", source: "php-types", method: "writeError", saved: "src/Other.php",
+			added: "<?php\nclass Other {\n    public function writeError(string $m): void {}\n}\n",
+			files: map[string]string{
+				"src/IOInterface.php": "<?php\ninterface IOInterface { public function writeError(string $m): void; }\n",
+				"src/Event.php":       "<?php\nclass Event { public function writeError(string $m): void {} }\n",
+				"src/Command.php": "<?php\nclass Command\n{\n    private IOInterface $io;\n" +
+					"    public function getIO(): IOInterface { return $this->io; }\n\n" +
+					"    public function chain(): void { $this->getIO()->writeError(\"chain\"); }\n\n" +
+					"    /** @param Event $event */\n    public function documented($event): void { $event->writeError(\"documented\"); }\n}\n",
+				"src/Other.php": "<?php\nclass Other {}\n",
+			},
+			want: map[string]string{
+				"src/Command.php::Command.chain":      "src/IOInterface.php::IOInterface.writeError",
+				"src/Command.php::Command.documented": "src/Event.php::Event.writeError",
+			},
+			register: func(reg *parser.Registry) { reg.Register(languages.NewPHPExtractor()) },
+		},
+		{
+			name: "java", source: "java-types", method: "label", saved: "src/shop/Other.java",
+			added: "package shop;\n\npublic class Other {\n    public String label() { return \"other\"; }\n}\n",
+			files: map[string]string{
+				"src/shop/Box.java":    "package shop;\n\npublic class Box {\n    public Box(int n) {}\n    public String label() { return \"box\"; }\n}\n",
+				"src/shop/Tag.java":    "package shop;\n\npublic class Tag {\n    public String label() { return \"tag\"; }\n}\n",
+				"src/shop/Caller.java": "package shop;\n\npublic class Caller {\n    public String run() { return new Box(0).label(); }\n}\n",
+				"src/shop/Other.java":  "package shop;\n\npublic class Other {}\n",
+			},
+			want:     map[string]string{"src/shop/Caller.java::Caller.run": "src/shop/Box.java::Box.label"},
+			register: func(reg *parser.Registry) { reg.Register(languages.NewJavaExtractor()) },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for rel, src := range tc.files {
+				path := filepath.Join(dir, rel)
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+				writeFile(t, path, src)
+			}
+			idx, g := introducedNameIndex(t, dir, tc.register)
+			for from, to := range tc.want {
+				var call *graph.Edge
+				for _, e := range g.GetOutEdges(from) {
+					if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.To, "."+tc.method) {
+						call = e
+					}
+				}
+				require.NotNil(t, call, "%s calls %s", from, tc.method)
+				// Without a type check the call may be open or bound by name:
+				// link it the way the type check does.
+				oldTo := call.To
+				call.To = to
+				if call.Meta == nil {
+					call.Meta = map[string]any{}
+				}
+				call.Meta["semantic_source"] = tc.source
+				graph.ApplyEdgeReindexes(g, []graph.EdgeReindex{{Edge: call, OldTo: oldTo}})
+				require.Contains(t, introducedNameCalls(g, []string{from}), from+" -> "+to)
+			}
+
+			writeFile(t, filepath.Join(dir, tc.saved), tc.added)
+			require.NoError(t, idx.IndexFile(filepath.Join(dir, tc.saved)))
+			for from, to := range tc.want {
+				assert.Contains(t, introducedNameCalls(g, []string{from}), from+" -> "+to, "the typed link stays")
+			}
+		})
+	}
+}
+
 func registerPython(reg *parser.Registry) { reg.Register(languages.NewPythonExtractor()) }
 
 func registerGo(reg *parser.Registry) { reg.Register(languages.NewGoExtractor()) }
@@ -372,12 +452,13 @@ func introducedNameStoreCalls(store graph.Store) []string {
 	return out
 }
 
-// A call through a subclass name binds to the method the subclass inherits,
-// and a call through a PHP property to the method of the type its doc comment
-// names. A save that adds an unrelated method of that name elsewhere leaves
-// both, as main does: the catch-up can't walk an inheritance chain or follow a
-// property's type to decide them again (Flask's `SomeView.as_view(...)`).
-func TestIndexFile_IntroducedNameLeavesCallsThroughASubclass(t *testing.T) {
+// A static call names its class (`SystemUtils.isAtLeast()`), a call through a
+// subclass name binds to the method the subclass inherits, and a call through
+// a PHP property to the method of the type its doc comment names. A save that
+// adds an unrelated method of that name elsewhere leaves them all, as main
+// does: the catch-up can't walk an inheritance chain or follow a property's
+// type to decide them again (Flask's `SomeView.as_view(...)`).
+func TestIndexFile_IntroducedNameLeavesCallsOnAKnownClass(t *testing.T) {
 	cases := []struct {
 		name, saved, added, caller, inherited string
 		files                                 map[string]string
@@ -431,6 +512,50 @@ func TestIndexFile_IntroducedNameLeavesCallsThroughASubclass(t *testing.T) {
 					"    public function __construct(IOInterface $io) { $this->io = $io; }\n" +
 					"    public function run(): void { $this->io->writeError(\"run\"); }\n}\n",
 				"src/Other.php": "<?php\nclass Other {}\n",
+			},
+		},
+		{
+			name: "java static call on its own class", saved: "src/shop/Other.java", caller: "src/shop/Caller.java", inherited: "src/shop/SystemUtils.java::SystemUtils.isAtLeast",
+			added: "package shop;\n\npublic class Other {\n    boolean isAtLeast(int v) { return false; }\n}\n",
+			files: map[string]string{
+				"src/shop/SystemUtils.java": "package shop;\n\npublic class SystemUtils {\n    static boolean isAtLeast(int v) { return v > 1; }\n}\n",
+				"src/shop/Caller.java":      "package shop;\n\npublic class Caller {\n    boolean run() { return SystemUtils.isAtLeast(2); }\n}\n",
+				"src/shop/Other.java":       "package shop;\n\npublic class Other {}\n",
+			},
+		},
+		{
+			name: "php static call on its own class", saved: "src/Other.php", caller: "src/use.php", inherited: "src/Utils.php::Utils.pick",
+			added: "<?php\nclass Other {\n    public function pick($v) { return 0; }\n}\n",
+			files: map[string]string{
+				"src/Utils.php": "<?php\nclass Utils {\n    public static function pick($v) { return $v; }\n}\n",
+				"src/use.php":   "<?php\nfunction use_it() { return Utils::pick(1); }\n",
+				"src/Other.php": "<?php\nclass Other {}\n",
+			},
+		},
+		{
+			name: "python class method on its own class", saved: "other.py", caller: "utils.py", inherited: "utils.py::Utils.pick",
+			added: "class Other:\n    def pick(self, v):\n        return 0\n",
+			files: map[string]string{
+				"utils.py": "class Utils:\n    @classmethod\n    def pick(cls, v):\n        return v\n\n\ndef use_it():\n    return Utils.pick(1)\n",
+				"other.py": "x = 1\n",
+			},
+		},
+		{
+			name: "typescript static call on its own class", saved: "svc/other.ts", caller: "svc/use.ts", inherited: "svc/utils.ts::Utils.pick",
+			added: "export class Other {\n  pick(v: number) { return 0 }\n}\n",
+			files: map[string]string{
+				"svc/utils.ts": "export class Utils {\n  static pick(v: number) { return v }\n}\n",
+				"svc/use.ts":   "import { Utils } from './utils'\n\nexport function useIt() { return Utils.pick(1) }\n",
+				"svc/other.ts": "export const x = 1\n",
+			},
+		},
+		{
+			name: "csharp static call on its own class", saved: "src/Other.cs", caller: "src/Use.cs", inherited: "src/Utils.cs::Utils.Pick",
+			added: "namespace Shop {\n    public class Other {\n        public int Pick(int v) { return 0; }\n    }\n}\n",
+			files: map[string]string{
+				"src/Utils.cs": "namespace Shop {\n    public class Utils {\n        public static int Pick(int v) { return v; }\n    }\n}\n",
+				"src/Use.cs":   "namespace Shop {\n    public class Use {\n        public int Run() { return Utils.Pick(1); }\n    }\n}\n",
+				"src/Other.cs": "namespace Shop {\n    public class Other {}\n}\n",
 			},
 		},
 	}

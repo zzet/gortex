@@ -156,9 +156,9 @@ const introducedNameReadChunk = 64
 
 // introducedNameCall reports whether e is a call the step decides again: a
 // call on an object bound to target, from a file of this repository outside
-// the batch, not marked cross-repo and not confirmed by a language server. A
-// call from another repository is that repository's to decide, with the
-// cross-repo pass after it.
+// the batch, not marked cross-repo, not confirmed by a language server and
+// not decided from types (typedLink). A call from another repository is that
+// repository's to decide, with the cross-repo pass after it.
 //
 // A call whose receiver is a known class, by its recorded type or a class name
 // it is called through, is decided again only when that class gained a method
@@ -166,7 +166,7 @@ const introducedNameReadChunk = 64
 // method the class inherits, and the catch-up can't walk the inheritance chain
 // to find it again: `Index.as_view()` bound to `View.as_view` would end open.
 func (idx *Indexer) introducedNameCall(e *graph.Edge, target *graph.Node, added, batchFiles map[string]struct{}) bool {
-	if e == nil || target == nil || e.To != target.ID || e.FilePath == "" || e.Kind != graph.EdgeCalls || e.CrossRepo || confirmedLink(e) {
+	if e == nil || target == nil || e.To != target.ID || e.FilePath == "" || e.Kind != graph.EdgeCalls || e.CrossRepo || confirmedLink(e) || typedLink(e) {
 		return false
 	}
 	if _, own := builderRelPath(idx.repoPrefix, e.FilePath); !own {
@@ -266,6 +266,13 @@ func callOnObject(e *graph.Edge, target *graph.Node) bool {
 // parks it.
 func confirmedLink(e *graph.Edge) bool {
 	return e.Origin == graph.OriginLSPResolved || e.Origin == graph.OriginLSPDispatch
+}
+
+// typedLink reports a link a type check decided in the full index
+// (`semantic_source`, such as `php-types`), whatever the receiver recorded: the
+// catch-up has no type check to decide it again with.
+func typedLink(e *graph.Edge) bool {
+	return stringMeta(e.Meta, "semantic_source") != ""
 }
 
 func edgeOrderKey(e *graph.Edge) string {
