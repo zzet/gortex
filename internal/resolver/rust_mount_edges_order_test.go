@@ -8,6 +8,18 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 )
 
+// Two external globs with no local anchor used to ask each other for
+// their own prefixes up to the alias depth limit (over 2^31 paths).
+func TestRustMountUnknownGlobPrefixes(t *testing.T) {
+	m := &rustTestModule{rustMountSite: rustMountSite{file: "tests/check.rs"}}
+	m.root = m
+	src := &rustMountSource{globs: []string{"external::tools", "other"}}
+	idx := rustMountIndex{sources: map[rustMountSite]*rustMountSource{m.rustMountSite: src}}
+	item, known := idx.lookup(m, "check")
+	require.Nil(t, item)
+	require.False(t, known, "unknown imports cannot disprove an existing binding")
+}
+
 // With several wanted targets and several spare rows, which spare (with
 // its own Meta) lands on which target must not depend on map iteration
 // order: the smallest target takes the first spare, and so on.

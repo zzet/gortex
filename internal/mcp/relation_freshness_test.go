@@ -73,6 +73,31 @@ func TestChangeToolsUnresolvedIDDoesNotWidenBarrier(t *testing.T) {
 	require.Less(t, payload["barrier_wait_ms"], float64(100))
 }
 
+func TestImpactWaitNamesWorkspaceRelationsWithoutPendingFiles(t *testing.T) {
+	s := newViewStack(t).srv
+	impact := func() *mcpgo.CallToolResult {
+		return callChangeTool(t, s.handleEnhancedChangeImpact, "explain_change_impact", map[string]any{
+			"ids": "repo/edit.go::Old", "require_fresh": true, "freshness_scope": "relations",
+			"wait_deadline": time.Now().Add(50 * time.Millisecond).Format(time.RFC3339Nano),
+		})
+	}
+	checkPending := func() {
+		t.Helper()
+		res := impact()
+		require.True(t, res.IsError)
+		text := freshnessToolResultText(res)
+		require.Contains(t, text, "relations: pending (0 files)")
+		require.Contains(t, text, "workspace relations are waiting for startup or repository recovery")
+	}
+	checkPending()
+	s.multiIndexer.CompleteStartupRelations()
+	finish := s.multiIndexer.BeginRecoveryRelations()
+	checkPending()
+	finish()
+	res := impact()
+	require.False(t, res.IsError, freshnessToolResultText(res))
+}
+
 func TestChangeToolsRequireFreshWaitsUntilWaitDeadline(t *testing.T) {
 	s, root := newRelationFixture(t)
 	target := pendingFreshnessReceipt(s, "receipt-target", "", filepath.Join(root, "target.go"), 1)

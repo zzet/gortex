@@ -702,10 +702,11 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 	if len(snapshots) > 0 {
 		gapCount += len(snapshots[0])
 	}
+	if scope != "file" && (startup || snapshot.startup) {
+		label.workspacePending = true
+		label.state = "pending"
+	}
 	if gapCount == 0 {
-		if scope != "file" && (startup || snapshot.startup) {
-			label.state = "pending"
-		}
 		return label // idle reads do not resolve seeds or enumerate incoming edges
 	}
 	inScope := s.relationScope(ctx, ids, files)
@@ -862,14 +863,6 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		}
 	}
 	slices.Sort(label.files)
-	if len(snapshots) > 0 {
-		if snapshot, ok := ctx.Value(toolFreshnessSnapshotKey{}).(toolFreshnessSnapshot); ok {
-			startup = startup || snapshot.startup
-		}
-	}
-	if label.state == "" && scope != "file" && startup {
-		label.state = "pending"
-	}
 	return label
 }
 
@@ -2161,6 +2154,8 @@ func (f relationFreshness) apply(result map[string]any) {
 		result["reason"] = "store_busy"
 	} else if f.state == "pending" && f.publishing {
 		result["reason"] = "publication_in_flight"
+	} else if f.state == "pending" && f.workspacePending && len(f.files) == 0 {
+		result["reason"] = "workspace_relations_pending"
 	}
 	scope := f.scope
 	if scope == "" {

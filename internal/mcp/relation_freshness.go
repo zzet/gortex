@@ -31,6 +31,7 @@ const maxLabelledPendingFiles = 16
 // relationFreshness labels an answer read from graph relations while edits in
 // its scope are still being published. The zero value is a fresh scope.
 type relationFreshness struct {
+	workspacePending  bool   // the shared startup or recovery resolve has not published
 	backgroundMissing bool   // this request could not obtain background admission
 	projected         bool   // current request served an exact file-local projection
 	storeBusy         bool   // selected store sections were unavailable
@@ -370,8 +371,13 @@ func (f relationFreshness) line() string {
 // requireFreshError is the answer to a require_fresh call whose wait ended
 // with relations in its scope still lagging.
 func (f relationFreshness) requireFreshError() *mcp.CallToolResult {
-	message := fmt.Sprintf("require_fresh: %s after waiting %d ms: %s",
-		f.line(), f.waited.Milliseconds(), strings.Join(f.files[:min(maxLabelledPendingFiles, len(f.files))], ", "))
+	message := fmt.Sprintf("require_fresh: %s after waiting %d ms", f.line(), f.waited.Milliseconds())
+	if len(f.files) != 0 {
+		message += ": " + strings.Join(f.files[:min(maxLabelledPendingFiles, len(f.files))], ", ")
+	}
+	if f.workspacePending {
+		message += "; workspace relations are waiting for startup or repository recovery to finish"
+	}
 	if f.state == "failed" {
 		message += "; " + mutationFreshnessRecoveryHint()
 	}
@@ -455,6 +461,7 @@ func (f relationFreshness) merge(other relationFreshness) relationFreshness {
 	if f.scope == "" {
 		f.scope = other.scope
 	}
+	f.workspacePending = f.workspacePending || other.workspacePending
 	f.waited += other.waited
 	if other.state == "" {
 		return f
