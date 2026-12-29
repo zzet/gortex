@@ -59,7 +59,7 @@ func TestRustMountPendingBindsAfterChange(t *testing.T) {
 				"app/src/b.rs":        "pub fn f() {}\n",
 				"app/src/consumer.rs": "pub fn call() { crate::model::f(); }\n",
 			})
-			require.Empty(t, rustMountParityCalls(s.idx.graph, caller), "call starts open")
+			require.Equal(t, []string{"unresolved::f"}, rustMountParityCalls(s.idx.graph, caller), "call starts open")
 
 			s.save(lib, tc.after)
 			require.Equal(t, []string{"app/src/a.rs::f"}, rustMountParityCalls(s.idx.graph, caller))
