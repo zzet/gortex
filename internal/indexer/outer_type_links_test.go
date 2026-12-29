@@ -247,6 +247,12 @@ func TestSavesKeepMembersWithTheTypeInAnotherFile(t *testing.T) {
 		{"rust/moved, old file first", rust, []files{{rType: reexport}, {"app/src/types/queue.rs": rust[rType]}}},
 		{"rust/only the re-export goes and comes back", rustOwnerFiles(files{rType: reexport, "app/src/types/queue.rs": rust[rType]}), []files{
 			{rType: "mod queue;\n"}, {rAside: "// note\n" + rust[rAside]}, {rType: reexport}}},
+		{"rust/only the glob re-export goes and comes back", rustOwnerFiles(files{rType: "mod queue;\npub use queue::*;\n", "app/src/types/queue.rs": rust[rType]}), []files{
+			{rType: "mod queue;\n"}, {rAside: "// note\n" + rust[rAside]}, {rType: "mod queue;\npub use queue::*;\n"}}},
+		{"rust/the glob re-export names another module", rustOwnerFiles(files{rType: "mod a;\nmod b;\npub use a::*;\n", "app/src/types/a.rs": rust[rType], "app/src/types/b.rs": rust[rType]}), []files{
+			{rType: "mod a;\nmod b;\npub use b::*;\n"}, {rType: "mod a;\nmod b;\npub use a::*;\n"}}},
+		{"rust/a first grouped glob re-export appears", rustOwnerFiles(files{rType: "mod queue;\n", "app/src/types/queue.rs": rust[rType] + "pub struct Line;\n"}), []files{
+			{rType: "mod queue;\npub use queue::{*, Line};\n"}, {rType: "mod queue;\npub use queue::{Line, *};\n"}}},
 		{"rust/the re-export names another module", rustOwnerFiles(files{rType: "mod a;\nmod b;\npub use a::Queue;\n", "app/src/types/a.rs": rust[rType], "app/src/types/b.rs": rust[rType]}), []files{
 			{rType: "mod a;\nmod b;\npub use b::Queue;\n"}, {rType: "mod a;\nmod b;\npub use heapless::Queue;\n"}}},
 		{"rust/use names a library, then the type", rust, []files{
