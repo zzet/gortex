@@ -229,7 +229,8 @@ func RustGlobReexportSignature(file *graph.Node) string {
 
 // RustGlobOwnerNames finds type names whose owner paths might change after a
 // root glob changes. Re-exports can be transitive, so types in the changed
-// crate are candidates. An unchanged save does no scan.
+// crate are candidates. The crate key is path-based, as in member-owner
+// resolution. An unchanged save does no scan.
 // files maps each changed file path to its repository.
 func RustGlobOwnerNames(g graph.Store, files map[string]string) map[string][]string {
 	if len(files) == 0 {
