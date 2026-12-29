@@ -135,3 +135,36 @@ safeHead (x:_) = Just x
 	}
 	assert.ElementsMatch(t, []string{"area", "name", "sq", "safeHead"}, names)
 }
+
+func TestHaskellExtractor_ExpressionAnnotationsAreNoFunctions(t *testing.T) {
+	src := []byte(`module M where
+
+f env = go env (1 :: Int)
+  where
+    go e n = e
+
+-- g = go (2 :: Char)
+h :: Int -> Int
+h x = fromIntegral (x :: Int) + (3 :: Integer) + (4 :: Double)
+
+k s = let n = (read s :: Int) in n
+  where str = "(1 :: Text)"
+
+m = foo
+  (1
+    :: Int)
+  (Just 2 :: Maybe Int)
+
+class C a where
+  c1 :: a -> Int
+  c1 _ = (0 :: Int)
+`)
+	result, err := NewHaskellExtractor().Extract("M.hs", src)
+	require.NoError(t, err)
+
+	var names []string
+	for _, f := range nodesOfKind(result.Nodes, graph.KindFunction) {
+		names = append(names, f.Name)
+	}
+	assert.ElementsMatch(t, []string{"f", "go", "h", "k", "c1"}, names)
+}
