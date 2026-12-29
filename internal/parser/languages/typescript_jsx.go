@@ -290,16 +290,13 @@ func markFunctionComponent(meta map[string]any, name string, body, root *sitter.
 // expression sits directly under class_heritage). Returns "" when the
 // class has no extends base.
 func jsxClassExtendsName(classNode *sitter.Node, src []byte) string {
+	return lastDottedSegment(jsxClassExtendsPath(classNode, src))
+}
+
+func jsxClassExtendsPath(classNode *sitter.Node, src []byte) string {
 	heritage := findChildByType(classNode, "class_heritage")
 	if heritage == nil {
 		return ""
-	}
-	lastSeg := func(s string) string {
-		s = strings.TrimSpace(s)
-		if i := strings.LastIndexByte(s, '.'); i >= 0 {
-			s = s[i+1:]
-		}
-		return s
 	}
 	for i, _nc := 0, int(heritage.NamedChildCount()); i < _nc; i++ {
 		c := heritage.NamedChild(i)
@@ -308,11 +305,11 @@ func jsxClassExtendsName(classNode *sitter.Node, src []byte) string {
 		}
 		if c.Type() == "extends_clause" {
 			if val := c.ChildByFieldName("value"); val != nil {
-				return lastSeg(val.Content(src))
+				return val.Content(src)
 			}
 		}
 		if c.Type() == "identifier" || c.Type() == "member_expression" {
-			return lastSeg(c.Content(src))
+			return c.Content(src)
 		}
 	}
 	return ""

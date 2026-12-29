@@ -613,6 +613,8 @@ type Resolver struct {
 	targetMarks   map[string]map[string]string
 	rustReexports map[string][]string // the paths that a file re-exports, under the same lock
 	rustLibraries rustLibraryNames    // under the same lock
+	rustExamples  rustExampleCache    // Cargo example target keys, cleared with the lookup caches
+	swiftPackages map[string]bool     // manifests looked for, under the same lock
 
 	nodesByName     map[string][]*graph.Node
 	nodesByQualName map[string][]*graph.Node
@@ -655,12 +657,13 @@ type Resolver struct {
 	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
 	goRootPathProof sync.Map // goRootPath -> func() bool, cleared after each pass
 
-	// Page-local JS/TS binding and file evidence. Adjacency is prefetched
+	// Page-local JS/TS and Rust import evidence. Adjacency is prefetched
 	// for callers and loaded on demand for barrels outside that frontier.
-	importsByCaller map[string]*callerImportEvidence
-	importOutByFile map[string][]*graph.Edge
-	requireNodeByID map[string]*graph.Node
-	importFilesMu   sync.RWMutex
+	importsByCaller    map[string]*callerImportEvidence
+	importOutByFile    map[string][]*graph.Edge
+	requireNodeByID    map[string]*graph.Node
+	rustValueProviders rustCargoProviders
+	importFilesMu      sync.RWMutex
 
 	// csharpNSByFile memoises each C# file's visible namespaces (usings
 	// + own namespace chain). Built lazily inside the parallel resolve
@@ -3804,6 +3807,7 @@ func (r *Resolver) clearLookupCache() {
 	r.clearNamesMiss()
 	r.clearTargetMarks()
 	r.clearImportEvidence()
+	r.rustExamples.Clear()
 	r.csharpNSMu.Lock()
 	r.csharpNSByFile = nil
 	r.csharpNSMu.Unlock()
@@ -5854,6 +5858,8 @@ func (r *Resolver) resolveEdge(e *graph.Edge, stats *ResolveStats) (oldTo string
 		r.resolvePythonRelativeImport(e, strings.TrimPrefix(target, "pyrel::"), stats)
 	case strings.HasPrefix(target, "import::"):
 		r.resolveImport(e, strings.TrimPrefix(target, "import::"), stats)
+	case ownedInOtherFile(e):
+		r.resolveMemberOwner(e, target, stats)
 	case strings.HasPrefix(target, "extern::"):
 		// Package-qualified call (json.NewEncoder): the parser attached
 		// the full import path + symbol so we don't have to guess a
@@ -6140,13 +6146,9 @@ func (r *Resolver) resolveExtern(e *graph.Edge, spec string, stats *ResolveStats
 		return
 	}
 
-	if !trackedImport {
-		if c := r.goRootPackageByClause(e, importPath, callerRepo, candidates, goOwnership); c != nil {
-			e.To = c.ID
-			e.CrossRepo = false
-			stats.Resolved++
-			return
-		}
+	if r.bindGoRootPackage(e, importPath, callerRepo, candidates, goOwnership) {
+		stats.Resolved++
+		return
 	}
 
 	// Pass 2: classify the import path. "stdlib::" when the path looks
@@ -6245,6 +6247,21 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 	callerWorkspace := r.callerWorkspaceID(e)
 	goOwnership := r.goImportGateForEdge(e, importPath)
 	ambiguousQualName := false
+	// A grouped Rust use can reach a sibling crate whose package and
+	// checkout names differ. Only an explicit Cargo path can prove it.
+	if raw, ok := e.Meta["rust_source_use_path"].(string); ok && callerRepo != "" {
+		head, _, _ := strings.Cut(strings.TrimPrefix(raw, "::"), "::")
+		if head != "" && !rustCrateKeyword(head) && !rustStandardCrate(head) {
+			if entry, _ := r.rustValueProviders.lookupProvider(r.requireGetNode, callerRepo, e.FilePath, head, true); entry != "" {
+				target := r.requireGetNode(entry)
+				if target != nil && r.externWorkspaceEligible(e, target, head) {
+					e.To, e.CrossRepo = target.ID, true
+					stats.Resolved++
+					return
+				}
+			}
+		}
+	}
 
 	// JS/TS relative + tsconfig-path-alias / baseUrl import: resolve the
 	// specifier onto the in-repo file (or exported symbol) it names. The
@@ -6697,6 +6714,10 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 		}
 		candidates = functions
 	}
+	// An example target is its own crate: its declarations are candidates
+	// only for calls from the same target, never by name from the library,
+	// another example or test, or an external crate.
+	candidates = r.dropRustExampleCandidates(callerRepo, e.FilePath, candidates)
 	if isJSTSCall {
 		switch jsLexical {
 		case graph.JSLexicalLocal:
@@ -7217,6 +7238,23 @@ func pickTopLevelValueCallee(candidates []*graph.Node, funcName, callerDir strin
 // match here would be a name-only guess; CrossRepoResolver handles the
 // genuine cross-repo case with import-reachability evidence.
 func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveStats) {
+	if raw, ok := e.Meta["rust_value_path"].(string); ok {
+		if raw == "" {
+			raw = graph.UnresolvedName(e.To)
+		}
+		if target, proven := r.rustValueTarget(e, raw); target != nil {
+			bindRustValue(e, raw, target)
+			e.Origin, e.Confidence = graph.OriginASTResolved, 0.9
+			if !proven {
+				e.Origin, e.Confidence = graph.OriginASTInferred, 0.7
+			}
+			e.ConfidenceLabel = graph.ConfidenceLabelFor(e.Kind, e.Confidence)
+			stats.Resolved++
+		} else {
+			stats.Unresolved++
+		}
+		return // no basename or function fallback for a value path
+	}
 	callerRepo := r.callerRepoPrefix(e)
 	if e.Kind == graph.EdgeInstantiates {
 		if target := r.imbaImportedType(e.FilePath, name); target != nil && target.RepoPrefix == callerRepo {
@@ -7229,6 +7267,7 @@ func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveS
 	if !aliased {
 		candidates = r.cachedFindNodesByNameInRepoForEdge(name, callerRepo, e)
 	}
+	candidates = r.dropRustExampleCandidates(callerRepo, e.FilePath, candidates)
 	if len(candidates) == 0 {
 		stats.Unresolved++
 		return
@@ -7305,6 +7344,7 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 	if !aliased {
 		candidates = r.cachedFindNodesByNameInRepoForEdge(name, callerRepo, e)
 	}
+	candidates = r.dropRustExampleCandidates(callerRepo, e.FilePath, candidates)
 	if len(candidates) == 0 {
 		stats.Unresolved++
 		return
@@ -7327,6 +7367,12 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 		candidates = narrowed
 	}
 
+	if spec, _ := e.Meta[graph.ParentImportMeta].(string); spec != "" && len(candidates) > 1 {
+		if narrowed := r.importedParentTypes(e.FilePath, callerRepo, spec, candidates); len(narrowed) > 0 {
+			candidates = narrowed
+		}
+	}
+
 	// Land the edge on the canonical type/interface definition. The
 	// ranker prefers a real, exported, top-level, non-test definition
 	// over same-named rivals (external stubs, test/mock defs, private or
@@ -7340,6 +7386,35 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 		return
 	}
 	stats.Unresolved++
+}
+
+// Rank only types in the explicitly imported module when possible. An
+// external, missing or moved module must not discard the ordinary fallback.
+func (r *Resolver) importedParentTypes(file, repo, spec string, candidates []*graph.Node) []*graph.Node {
+	var matches func(string) bool
+	switch {
+	case isJSTSPath(file):
+		target := resolveJSTSImportTarget(r.requireGetNode, r.pathAlias, file, spec)
+		if target == "" {
+			return nil
+		}
+		matches = func(path string) bool { return path == target }
+	case isPythonSourcePath(file):
+		matches = func(path string) bool { return pythonModuleFileMatches(path, spec) }
+	case strings.HasSuffix(file, ".go"):
+		matches = func(path string) bool {
+			return r.goImportPathMatchesDir(repo, spec, filePathDir(path))
+		}
+	default:
+		return nil
+	}
+	var narrowed []*graph.Node
+	for _, c := range candidates {
+		if (c.Kind == graph.KindType || c.Kind == graph.KindInterface) && matches(c.FilePath) {
+			narrowed = append(narrowed, c)
+		}
+	}
+	return narrowed
 }
 
 // resolveFieldRef lands an EdgeWrites/EdgeReads edge on a KindField
@@ -7479,9 +7554,23 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 		}
 		return
 	}
-	if _, ok := rustStaticReceiverChain(e); ok {
-		// Rust scope resolution walks the typed chain. A name match here
-		// would preempt that pass and could credit the wrong method to a test.
+	if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.FilePath, ".rs") {
+		// Only a unique local owner is conclusive here. Leave aliases,
+		// trait bounds and chains to Rust scope, never to locality guesses.
+		if target := r.rustLocalReceiverMethod(e, methodName); target != nil {
+			e.To, e.Origin, e.Confidence = target.ID, graph.OriginASTResolved, 0.95
+			stats.Resolved++
+		} else if target := r.rustOnlyMethodNamed(e, methodName); target != nil {
+			e.To, e.Origin, e.Confidence = target.ID, graph.OriginASTInferred, 0.6
+			stats.Resolved++
+		} else {
+			stats.Unresolved++
+		}
+		return
+	}
+	if _, ok := rustAsyncReceiverExpr(e); ok {
+		// Rust scope resolution proves the awaited chain hop by hop. A
+		// name match here could credit a same-named decoy method.
 		stats.Unresolved++
 		return
 	}
@@ -7518,6 +7607,14 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 			return
 		}
 		stats.Unresolved++
+		return
+	}
+	rawCandidates = r.dropRustExampleCandidates(r.callerRepoPrefix(e), e.FilePath, rawCandidates)
+	if len(rawCandidates) == 0 {
+		stats.Unresolved++
+		return
+	}
+	if r.resolveKotlinImport(e, rawCandidates, stats) {
 		return
 	}
 

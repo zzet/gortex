@@ -111,6 +111,34 @@ func TestIndex_PackageWorkspaceMembership(t *testing.T) {
 	}
 }
 
+func TestIndex_PackageWorkspacePreservesIndexedNPMManifest(t *testing.T) {
+	dir := t.TempDir()
+	writeWorkspaceFile(t, dir, "package.json", `{"name":"root","workspaces":["packages/*"]}`)
+	writeWorkspaceFile(t, dir, "packages/ui/package.json", `{"name":"ui"}`)
+	g := graph.New()
+	idx := New(g, parser.NewRegistry(), config.Default().Index, zap.NewNop())
+	idx.SetRootPath(dir)
+	idx.SetRepoPrefix("web")
+	const member = "web/packages/ui/package.json"
+	g.AddNode(&graph.Node{
+		ID: member, Kind: graph.KindFile, Name: "package.json", FilePath: member,
+		RepoPrefix: "web", Language: "json", StartLine: 1, EndLine: 7,
+		Meta: map[string]any{"package_name": "ui"},
+	})
+	idx.extractPackageWorkspace()
+	indexed := g.GetNode(member)
+	require.NotNil(t, indexed)
+	require.Equal(t, 7, indexed.EndLine)
+	require.Equal(t, "ui", indexed.Meta["package_name"])
+	root := "web/" + modules.WorkspaceRootNodeID(modules.WorkspaceNPM, ".")
+	for _, e := range g.GetInEdges(member) {
+		if e.Kind == graph.EdgePackageWorkspaceMember && e.From == root {
+			return
+		}
+	}
+	t.Fatalf("missing membership edge %s -> %s", root, member)
+}
+
 // TestIndex_PackageWorkspaceRootNode verifies the synthetic
 // workspace-root node carries the expected kind and meta and that
 // every membership edge originates from it.

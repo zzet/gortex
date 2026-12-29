@@ -31,7 +31,6 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		inner    = "mod inner;\npub use inner::Config;\n"
 		split    = "use crate::x::Config;\nimpl Config {\n    pub fn new() -> Self {\n        Config\n    }\n    pub fn load(&self) -> u8 {\n        1\n    }\n}\n"
 		useSplit = "use crate::x::Config;\npub fn go(c: Config) {\n    c.load();\n    Config::load(&c);\n    crate::x::Config::new();\n}\n"
-		staysInA = "3 src/a.rs::Config.load, 4 src/a.rs::Config.new, 5 src/a.rs::Config.new, 6 open, 6 src/a.rs::Config.new"
 		// The functions of two files and the calls of the one that the crate exports.
 		rs, rs2, rsNone = "pub fn area(w: u16) -> u16 {\n    w\n}\n", "pub fn area(w: u16, h: u16) -> u16 {\n    w * h\n}\n", "// nothing\n"
 		pyNone          = "# nothing\n"
@@ -40,6 +39,15 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 	use := func(module string) string {
 		return "use " + module + "::Config;\npub fn go(c: Config) {\n    c.load();\n    Config::new();\n    " + module + "::Config::new();\n    Config::new().load();\n}\n"
 	}
+	// Both Config::new calls use the imported owner. The last call's
+	// declared Self return supplies the receiver of load, even beside a twin.
+	configCalls := func(file string) string {
+		return fmt.Sprintf("3 %[1]s::Config.load, 4 %[1]s::Config.new, 5 %[1]s::Config.new, 6 %[1]s::Config.load, 6 %[1]s::Config.new", file)
+	}
+	useOneCalls := func(file string) string {
+		return fmt.Sprintf("3 %[1]s::Config.load, 4 %[1]s::Config.new, 5 %[1]s::Config.load, 5 %[1]s::Config.new", file)
+	}
+	staysInA := configCalls("src/a.rs")
 	lib := func(from string) string {
 		return "pub mod first;\npub mod second;\npub mod third;\npub mod user;\npub use " + from + "::area;\n"
 	}
@@ -70,7 +78,34 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 	const useBox = "class User {\n    void One(Box b) {\n        b.Go(1);\n    }\n}\nclass Mine {\n    public int Go(int x) { return 9; }\n}\n"
 	const inside = "mod tests {\n    use super::*;\n    fn works(c: &Config) {\n        Config::load(c);\n    }\n}\n"
 	const testTurn = "mod tests {\n    fn turn() {}\n}\n"
+	links := func(store graph.Store) string {
+		var out []string
+		for e := range store.EdgesByKind(graph.EdgeCalls) {
+			if strings.HasPrefix(filepath.Base(e.FilePath), "user.") {
+				to := strings.TrimPrefix(e.To, "app/")
+				if graph.IsUnresolvedTarget(e.To) {
+					to = "open"
+				}
+				out = append(out, fmt.Sprintf("%d %s", e.Line, to))
+			}
+		}
+		slices.Sort(out)
+		return strings.Join(out, ", ")
+	}
 	two := files{"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\n", "src/a.rs": conf, "src/b.rs": twin, "src/user.rs": use("crate::a")}
+	moveBoth := files{"src/a.rs": inner, "src/b.rs": inner, "src/a/inner.rs": conf, "src/b/inner.rs": twin}
+	t.Run("fresh index of both re-exports", func(t *testing.T) {
+		// The two inner::Config paths are relative to different modules.
+		// The explicit import from a selects its constructor and Self result.
+		tree := make(files)
+		for _, set := range []files{two, moveBoth} {
+			for name, body := range set {
+				tree["app/"+name] = body
+			}
+		}
+		w := newStartWorkspace(t, tree, languages.NewRustExtractor())
+		require.Equal(t, configCalls("src/a/inner.rs"), links(w.store))
+	})
 	for _, tc := range []struct {
 		name  string
 		files files
@@ -80,29 +115,29 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		{"moved, declared again, and the moved one changes", files{"src/lib.rs": lib("first"), "src/first.rs": rs, "src/second.rs": rsNone, "src/user.rs": rsUser},
 			[]files{{"src/first.rs": rsNone, "src/second.rs": rs, "src/lib.rs": lib("second")}, {"src/first.rs": rs}, {"src/second.rs": rs2}},
 			[]string{"3 src/second.rs::area, 4 src/second.rs::area", "", ""}},
-		// The use line leads to the one that the crate exports. A path call has no such line.
+		// Both the import and the crate-qualified call follow the named re-export.
 		{"moved to two places, declared again", files{"src/lib.rs": lib("first"), "src/first.rs": rs, "src/second.rs": rsNone, "src/third.rs": rsNone, "src/user.rs": rsUser},
 			[]files{{"src/first.rs": rsNone, "src/second.rs": rs, "src/third.rs": rs, "src/lib.rs": lib("second")}, {"src/first.rs": rs}},
-			[]string{"3 src/second.rs::area, 4 open", "3 src/second.rs::area, 4 src/first.rs::area"}},
+			[]string{"3 src/second.rs::area, 4 src/second.rs::area", ""}},
 		{"beside another type of the name, in one save", two,
 			[]files{{"src/a.rs": inner, "src/a/inner.rs": conf}, {"src/pad1.rs": "pub fn more() {}\n"}},
-			[]string{"3 src/a/inner.rs::Config.load, 4 open, 5 src/a/inner.rs::Config.new, 6 open, 6 open", ""}},
+			[]string{configCalls("src/a/inner.rs"), ""}},
 		{"beside another type of the name, first the old file", two,
 			[]files{{"src/a.rs": inner}, {"src/a/inner.rs": conf}},
-			[]string{"3 open, 4 open, 5 open, 6 open, 6 open", "3 src/a/inner.rs::Config.load, 4 open, 5 src/a/inner.rs::Config.new, 6 open, 6 open"}},
+			[]string{"3 open, 4 open, 5 open, 6 open, 6 open", configCalls("src/a/inner.rs")}},
 		{"beside another type of the name, first the new file", two,
 			[]files{{"src/a/inner.rs": conf}, {"src/a.rs": inner}},
-			[]string{"3 src/a.rs::Config.load, 4 open, 5 src/a.rs::Config.new, 6 open, 6 open", "3 src/a/inner.rs::Config.load, 4 open, 5 src/a/inner.rs::Config.new, 6 open, 6 open"}},
+			[]string{staysInA, configCalls("src/a/inner.rs")}},
 		{"beside another type of the name, only whole paths", files{"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\n", "src/a.rs": conf, "src/b.rs": twin,
 			"src/user.rs": "pub fn go() {\n    crate::a::Config::new();\n}\npub fn more(c: crate::a::Config) {\n    crate::a::Config::load(&c);\n}\n"},
 			[]files{{"src/a.rs": inner, "src/a/inner.rs": conf}, {"src/lib.rs": "pub mod a;\npub mod b;\npub mod user;\npub mod pad1;\n"}, {"src/a/inner.rs": conf + "pub fn x() {}\n"}, {"src/b.rs": rsNone}},
 			[]string{"2 src/a/inner.rs::Config.new, 5 src/a/inner.rs::Config.load", "", "", ""}},
 		{"a crate to another folder", files{"one/Cargo.toml": toml, "one/src/lib.rs": conf, "two/src/lib.rs": "pub mod user;\n", "two/src/user.rs": useOne},
 			[]files{{"one/src/lib.rs": ""}, {"crates/one/Cargo.toml": toml, "crates/one/src/lib.rs": conf}},
-			[]string{"3 open, 4 open, 5 open, 5 open", "3 crates/one/src/lib.rs::Config.load, 4 crates/one/src/lib.rs::Config.new, 5 crates/one/src/lib.rs::Config.new, 5 open"}},
+			[]string{"3 open, 4 open, 5 open, 5 open", useOneCalls("crates/one/src/lib.rs")}},
 		{"to another crate, exported from the old one", files{"one/Cargo.toml": toml, "one/src/lib.rs": conf, "core/Cargo.toml": cargo("core"), "core/src/lib.rs": rsNone, "two/src/lib.rs": "pub mod user;\n", "two/src/user.rs": useOne},
 			[]files{{"one/src/lib.rs": "pub use core::Config;\n", "core/src/lib.rs": conf}},
-			[]string{"3 core/src/lib.rs::Config.load, 4 core/src/lib.rs::Config.new, 5 core/src/lib.rs::Config.new, 5 open"}},
+			[]string{useOneCalls("core/src/lib.rs")}},
 		// The name of a crate is in its manifest and can be another one than that of its folder.
 		{"to a new crate with a longer name than its folder", files{"app/Cargo.toml": cargo("app"), "app/src/lib.rs": "pub mod config;\npub mod user;\npub use config::Config;\n", "app/src/config.rs": conf, "app/src/user.rs": use("crate")},
 			[]files{{"app/src/config.rs": "pub use my_settings::Config;\n", "crates/settings/Cargo.toml": cargo("my-settings"), "crates/settings/src/lib.rs": conf}},
@@ -121,15 +156,14 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 			[]string{"3 open, 4 open, 5 open, 6 open, 6 open"}},
 		{"the other one of two goes, in a crate with a longer name than its folder", files{"crates/one/Cargo.toml": cargo("my-one"), "crates/one/src/lib.rs": "pub mod a;\npub mod b;\n", "crates/one/src/a.rs": conf, "crates/one/src/b.rs": twin, "two/Cargo.toml": cargo("two"), "two/src/lib.rs": "pub mod user;\n", "two/src/user.rs": use("my_one::a")},
 			[]files{{"crates/one/src/b.rs": rsNone}},
-			[]string{"3 crates/one/src/a.rs::Config.load, 4 crates/one/src/a.rs::Config.new, 5 crates/one/src/a.rs::Config.new, 6 crates/one/src/a.rs::Config.new, 6 open"}},
+			[]string{configCalls("crates/one/src/a.rs")}},
 		{"the other one of two goes, in a member of a workspace with another name than its folder", files{"Cargo.toml": "[workspace]\nmembers = [\"crates/*\", \"two\"]\n", "crates/one/Cargo.toml": cargo("options"), "crates/one/src/lib.rs": "pub mod a;\npub mod b;\n", "crates/one/src/a.rs": conf, "crates/one/src/b.rs": twin, "two/Cargo.toml": cargo("two"), "two/src/lib.rs": "pub mod user;\n", "two/src/user.rs": use("options::a")},
 			[]files{{"crates/one/src/b.rs": rsNone}},
-			[]string{"3 crates/one/src/a.rs::Config.load, 4 crates/one/src/a.rs::Config.new, 5 crates/one/src/a.rs::Config.new, 6 crates/one/src/a.rs::Config.new, 6 open"}},
+			[]string{configCalls("crates/one/src/a.rs")}},
 		{"another name and a new method, exported under the old name", files{"src/lib.rs": "pub mod a;\npub mod user;\npub use a::Config;\n", "src/a.rs": conf, "src/user.rs": use("crate")},
 			[]files{{"src/a.rs": strings.ReplaceAll(conf, "Config", "Settings") + "impl Settings {\n    pub fn more(&self) {}\n}\n", "src/lib.rs": "pub mod a;\npub mod user;\npub use a::Settings as Config;\n"}},
-			// A new index leaves the calls open that name such a type in their path, and since
-			// #2980 also a call on what such a call returns.
-			[]string{"3 src/a.rs::Settings.load, 4 open, 5 open, 6 open, 6 open"}},
+			// The use line names the alias. The absolute path does not use it.
+			[]string{"3 src/a.rs::Settings.load, 4 src/a.rs::Settings.new, 5 open, 6 src/a.rs::Settings.load, 6 src/a.rs::Settings.new"}},
 		{"another type with its only method appears while it is away", files{"src/lib.rs": "pub mod a;\npub mod user;\n", "src/a.rs": only("Config", ""), "src/user.rs": "use crate::a::Config;\npub fn go() {\n    Config::new();\n    crate::a::Config::new();\n}\n"},
 			[]files{{"src/a.rs": "mod inner;\npub use inner::Config;\n" + only("Other", "    pub fn load(&self) {}\n")}, {"src/a/inner.rs": only("Config", "")}},
 			[]string{"3 open, 4 open", "3 src/a/inner.rs::Config.new, 4 src/a/inner.rs::Config.new"}},
@@ -153,27 +187,27 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		{"away from a file that exports another module, while another crate gets a type of the name", files{"one/Cargo.toml": toml, "one/src/lib.rs": "pub mod a;\npub mod user;\n", "one/src/a.rs": conf, "one/src/user.rs": use("crate::a"), "two/Cargo.toml": cargo("two"), "two/src/lib.rs": rsNone},
 			[]files{{"one/src/a.rs": "pub use crate::user::*;\n"}, {"two/src/lib.rs": twin}, {"one/src/a.rs": conf}},
 			[]string{"3 open, 4 open, 5 open, 6 open, 6 open", "", "3 one/src/a.rs::Config.load, 4 one/src/a.rs::Config.new, 5 one/src/a.rs::Config.new, 6 one/src/a.rs::Config.load, 6 one/src/a.rs::Config.new"}},
-		// The deletion sends two calls to the third crate, as in a new index.
+		// The unrelated third crate is never the target of an import from one.
 		{"a crate to another folder, beside a third one with another type of the name", files{"one/Cargo.toml": toml, "one/src/lib.rs": conf, "two/src/lib.rs": "pub mod user;\n", "two/src/user.rs": useOne, "three/Cargo.toml": cargo("three"), "three/src/lib.rs": twin},
 			[]files{{"one/src/lib.rs": ""}, {"crates/one/Cargo.toml": toml, "crates/one/src/lib.rs": conf}},
-			[]string{"3 open, 4 three/src/lib.rs::Config.new, 5 open, 5 three/src/lib.rs::Config.new", "3 crates/one/src/lib.rs::Config.load, 4 three/src/lib.rs::Config.new, 5 open, 5 three/src/lib.rs::Config.new"}},
+			[]string{"3 open, 4 open, 5 open, 5 open", useOneCalls("crates/one/src/lib.rs")}},
 		{"a trait method gets another signature, the calling file has a function of the name", files{"src/lib.rs": "pub mod a;\npub mod x;\npub mod user;\n", "src/x.rs": "pub struct X;\n", "src/a.rs": "pub trait Parse { fn parse(&self); }\nimpl Parse for crate::x::X {\n    fn parse(&self) {}\n}\n",
 			"src/user.rs": "use crate::a::Parse;\npub fn go(x: &Parse) {\n    x.parse();\n    build().parse();\n}\npub fn parse() {}\n"},
 			[]files{{"src/pad1.rs": rsNone}, {"src/a.rs": "pub trait Parse { fn parse(&self, deep: bool); }\nimpl Parse for crate::x::X {\n    fn parse(&self, deep: bool) {}\n}\n"}, {"src/a.rs": "pub trait Parse { fn parse(&self, deep: bool); }\n"}, {"src/a.rs": "pub trait Parse {}\n"}},
-			[]string{"3 src/a.rs::Parse.parse, 4 open, 4 open", "", "3 src/a.rs::Parse.parse, 4 open, 4 src/a.rs::Parse.parse", "3 open, 4 open, 4 open"}},
+			[]string{"3 src/a.rs::Parse.parse, 4 open, 4 open", "", "", "3 open, 4 open, 4 open"}},
 		{"two of one name to mod.rs in one save", two,
 			[]files{{"src/a.rs": "", "src/b.rs": "", "src/a/mod.rs": conf, "src/b/mod.rs": twin}},
-			[]string{"3 src/a/mod.rs::Config.load, 4 open, 5 src/a/mod.rs::Config.new, 6 open, 6 open"}},
+			[]string{configCalls("src/a/mod.rs")}},
 		{"two of one name to mod.rs in one save, and their callers read again", two,
 			[]files{{"src/a.rs": deleted, "src/b.rs": deleted, "src/a/mod.rs": conf, "src/b/mod.rs": twin}, {"src/a.rs": conf, "src/b.rs": twin, "src/a/mod.rs": deleted, "src/b/mod.rs": deleted}},
-			[]string{"3 src/a/mod.rs::Config.load, 4 open, 5 src/a/mod.rs::Config.new, 6 open, 6 open", "3 src/a.rs::Config.load, 4 open, 5 src/a.rs::Config.new, 6 open, 6 open"}},
+			[]string{configCalls("src/a/mod.rs"), staysInA}},
 		{"two of one name behind re-exports in one save", two,
-			[]files{{"src/a.rs": inner, "src/b.rs": inner, "src/a/inner.rs": conf, "src/b/inner.rs": twin}},
-			[]string{"3 src/a/inner.rs::Config.load, 4 open, 5 src/a/inner.rs::Config.new, 6 open, 6 open"}},
+			[]files{moveBoth},
+			[]string{configCalls("src/a/inner.rs")}},
 		{"two of one name to mod.rs, first the old files", two,
 			[]files{{"src/b.rs": "", "src/a.rs": ""}, {"src/a/mod.rs": conf, "src/b/mod.rs": twin}},
-			[]string{"3 open, 4 open, 5 open, 6 open, 6 open", "3 src/a/mod.rs::Config.load, 4 open, 5 src/a/mod.rs::Config.new, 6 open, 6 open"}},
-		// The path names the module of the type that stays, so what was open is not any more.
+			[]string{"3 open, 4 open, 5 open, 6 open, 6 open", configCalls("src/a/mod.rs")}},
+		// The imported owner stays the same when the unrelated twin changes.
 		{"the other one of two goes, its file exports the first", two, []files{{"src/b.rs": "pub use crate::a::Config;\n"}}, []string{staysInA}},
 		{"the other one of two goes", two, []files{{"src/b.rs": deleted}}, []string{staysInA}},
 		{"the other one of two gets another name", two, []files{{"src/b.rs": strings.ReplaceAll(twin, "Config", "Options")}}, []string{staysInA}},
@@ -192,8 +226,10 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		{"a type and its unit tests, first the old file back", files{"src/lib.rs": "pub mod far;\npub mod user;\n", "src/far.rs": rsNone, "src/user.rs": conf + unit("super::*")},
 			[]files{{"src/user.rs": unit("super::*")}, {"src/far.rs": conf}, {"src/user.rs": conf + unit("super::*")}, {"src/far.rs": rsNone}},
 			[]string{"12 open, 17 open, 6 open, 6 open, 7 open",
-				"12 src/far.rs::Config.new, 17 src/far.rs::Config.load, 6 open, 6 src/far.rs::Config.new, 7 src/far.rs::Config.new",
-				"17 open, 17 open, 18 open, 23 open, 28 src/far.rs::Config.load",
+				// super::* cannot bring in a sibling module's Config. The impl blocks
+				// that stayed name the only Config there is.
+				"12 src/far.rs::Config.new, 17 src/far.rs::Config.load, 6 open, 6 open, 7 open",
+				"17 open, 17 src/user.rs::Config.new, 18 src/user.rs::Config.new, 23 src/user.rs::Config.new, 28 src/user.rs::Config.load",
 				"17 open, 17 src/user.rs::Config.new, 18 src/user.rs::Config.new, 23 src/user.rs::Config.new, 28 src/user.rs::Config.load"}},
 		// The type changes in the same move, and nobody saves the file with the call.
 		{"a type that gets another field, first the new file", beside,
@@ -221,6 +257,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 			[]string{"3 src/b.rs::area", "", "3 src/a.rs::area"}},
 		{"a method goes and comes back, a function has its name", files{"src/lib.rs": "pub mod cell;\npub mod user;\n", "src/cell.rs": cell + testTurn, "src/user.rs": "pub fn go() {\n    cells()[0].turn();\n}\n"},
 			[]files{{"src/cell.rs": only("Cell", "") + testTurn}, {"src/cell.rs": cell + testTurn}, {"src/cell.rs": only("Cell", "") + testTurn}, {"src/user.rs": "pub fn go() {\n    cells()[0].turn();\n}\n// more\n"}},
+			// Nothing declares cells, so only the name tells the method, and only while there is one.
 			[]string{"2 open, 2 open", "2 open, 2 src/cell.rs::Cell.turn", "2 open, 2 open", ""}},
 		{"csharp: two lines above overloads that are two lines apart", files{"src/T.cs": sharp(""), "src/user.cs": "class User {\n    void Go(T t) {\n        t.F(1);\n        t.F(1, 2);\n        t.F(1, 2, 3);\n    }\n}\n"},
 			[]files{{"src/pad0.rs": "// more\n"}, {"src/T.cs": sharp("    //\n    //\n")}, {"src/T.cs": sharp("    //\n    //\n    //\n")}, {"src/T.cs": sharp("")}},
@@ -245,7 +282,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 		// The deletion reads app.rs again. Its own load is as before.
 		{"rust: a type is back in its file, the new file goes, and a file that uses it has a method named like one of its", files{"src/lib.rs": "pub mod app;\npub mod user;\n", "src/user.rs": conf + inside, "src/app.rs": "use crate::user::Config;\npub struct App(u8);\nimpl App {\n    fn load(&mut self) {\n        self.0 = 0;\n    }\n}\npub fn go() -> Config {\n    Config { v: 1 }\n}\n"},
 			[]files{{"src/user.rs": inner + inside}, {"src/user/inner.rs": "use super::*;\n" + conf}, {"src/user.rs": conf + inside}, {"src/user/inner.rs": deleted}},
-			[]string{"6 open", "6 src/user/inner.rs::Config.load", "15 open", "15 src/user.rs::Config.load"}},
+			[]string{"6 open", "6 src/user/inner.rs::Config.load", "15 src/user.rs::Config.load", ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tree := make(files)
@@ -256,21 +293,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 				tree[fmt.Sprintf("app/src/pad%d.rs", i)] = fmt.Sprintf("pub fn pad%d() {}\n", i)
 			}
 			w := newStartWorkspace(t, tree, languages.NewRustExtractor(), languages.NewPythonExtractor(), languages.NewGoExtractor(), languages.NewTOMLExtractor(), languages.NewCSharpExtractor())
-			links := func() string {
-				var out []string
-				for e := range w.store.EdgesByKind(graph.EdgeCalls) {
-					if strings.HasPrefix(filepath.Base(e.FilePath), "user.") {
-						to := strings.TrimPrefix(e.To, "app/")
-						if graph.IsUnresolvedTarget(e.To) {
-							to = "open"
-						}
-						out = append(out, fmt.Sprintf("%d %s", e.Line, to))
-					}
-				}
-				slices.Sort(out)
-				return strings.Join(out, ", ")
-			}
-			last := links()
+			last := links(w.store)
 			for i, step := range tc.steps {
 				var paths []string
 				for _, name := range slices.Sorted(maps.Keys(step)) {
@@ -297,7 +320,7 @@ func TestCallsAfterTheirTargetsMoved(t *testing.T) {
 				if tc.want[i] != "" {
 					last = tc.want[i]
 				}
-				require.Equal(t, last, links(), "after save %d", i+1)
+				require.Equal(t, last, links(w.store), "after save %d", i+1)
 			}
 		})
 	}
@@ -311,12 +334,22 @@ func TestRustCallsWithoutTheirMethodStayOpenAmongRepositories(t *testing.T) {
 		t.Run(function, func(t *testing.T) {
 			files := map[string]string{
 				"app/src/lib.rs": "pub mod cell;\npub mod side;\npub mod user;\n", "app/src/cell.rs": with, "app/src/side.rs": "// nothing\n",
-				"app/src/user.rs": "extern crate lib;\npub fn go() {\n    cells()[0].turn();\n}\n",
+				"app/src/user.rs": "extern crate lib;\nuse crate::cell::Cell;\npub fn go(cell: &Cell) { cell.turn(); }\npub fn unknown() { cells()[0].turn(); }\n",
 				"lib/Cargo.toml":  "[package]\nname = \"lib\"\n", "lib/src/lib.rs": "// nothing\n",
 			}
 			files[function] = "pub fn turn() {}\n"
 			w := newStartWorkspace(t, files, languages.NewRustExtractor(), languages.NewTOMLExtractor())
 			turn := func() (to string) {
+				// There is no declaration of cells() or its element type. Only
+				// the name tells the method, and never the function.
+				var unknown []string
+				for _, e := range w.store.GetOutEdges("app/src/user.rs::unknown") {
+					if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.To, "turn") {
+						unknown = append(unknown, e.To)
+					}
+				}
+				require.Len(t, unknown, 1)
+				require.NotEqual(t, function+"::turn", unknown[0])
 				for _, e := range w.store.GetOutEdges("app/src/user.rs::go") {
 					if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.To, "turn") {
 						to += e.To
@@ -388,41 +421,63 @@ func TestCheckedCallsAfterALineAboveTheirOverload(t *testing.T) {
 	}
 }
 
-// The type checker for Rust knows the type of Change { by: 1 }, but not that of a field.
+// The method files survive, but the field providing the receiver type
+// disappears. The saved graph must make the same choices as a fresh one.
 func TestOpenRustCallsBesideACheckedOneAfterADeletion(t *testing.T) {
-	w := newStartWorkspace(t, map[string]string{
+	const cellBody = "pub struct Cell { pub fg: crate::color::Color }\n"
+	files := map[string]string{
 		"app/src/lib.rs":   "pub mod cell;\npub mod color;\npub mod user;\n",
-		"app/src/cell.rs":  "pub struct Cell { pub fg: crate::color::Color }\n",
+		"app/src/cell.rs":  cellBody,
 		"app/src/color.rs": "pub struct Color(pub u8);\nimpl Color {\n    pub fn turn(self) {}\n}\n",
-		"app/src/user.rs": "use crate::cell::Cell;\npub fn go(cell: Cell) {\n    cell.fg.turn();\n    Change { by: 1 }.turn();\n    cell.fg.turn();\n}\n" +
+		"app/src/user.rs": "use crate::cell::Cell;\npub fn go(cell: Cell) {\n    cell.fg.turn();\n    Change { by: 1 }.turn();\n    cell.fg.turn();\n    unknown().turn();\n}\n" +
 			"pub struct Change { pub by: u8 }\nimpl Change {\n    pub fn turn(self) {}\n}\n",
-	}, languages.NewRustExtractor())
-	const caller, checked = "app/src/user.rs::go", "app/src/user.rs::Change.turn"
-	var open string
-	var calls []*graph.Edge
-	for _, e := range w.store.GetOutEdges(caller) {
-		if e.Kind == graph.EdgeCalls {
-			require.True(t, graph.IsUnresolvedTarget(e.To))
-			open = e.To
-			if e.Line == 4 {
-				e.To, e.Origin, e.Confidence = checked, graph.OriginASTResolved, 0.95
-			}
-			calls = append(calls, e)
-		}
 	}
-	require.Len(t, calls, 3)
-	require.True(t, w.store.RemoveEdge(caller, open, graph.EdgeCalls))
-	w.store.AddBatch(nil, calls)
+	w := newStartWorkspace(t, files, languages.NewRustExtractor())
+	const caller = "app/src/user.rs::go"
+	const colorTurn = "app/src/color.rs::Color.turn"
+	const changeTurn = "app/src/user.rs::Change.turn"
+	targets := func(store graph.Store) map[int]string {
+		byLine := make(map[int]string)
+		for _, e := range store.GetOutEdges(caller) {
+			if e.Kind == graph.EdgeCalls && strings.HasSuffix(e.To, "turn") {
+				byLine[e.Line] = e.To
+			}
+		}
+		return byLine
+	}
+	initial := targets(w.store)
+	require.Equal(t, colorTurn, initial[3], "field-proven link must bind")
+	require.Equal(t, changeTurn, initial[4], "literal-proven link must bind")
+	require.Equal(t, colorTurn, initial[5], "field-proven link must bind")
+	require.True(t, graph.IsUnresolvedTarget(initial[6]), initial[6])
+	open := initial[6]
 
 	gone := filepath.Join(w.repos[0].Path, "src/cell.rs")
 	require.NoError(t, os.Remove(gone))
 	_, err := w.mi.IncrementalReindexRepo("app", []string{gone})
 	require.NoError(t, err)
-	got := map[int]string{}
-	for _, e := range w.store.GetOutEdges(caller) {
-		if e.Kind == graph.EdgeCalls {
-			got[e.Line] = e.To
-		}
-	}
-	require.Equal(t, map[int]string{3: open, 4: checked, 5: open}, got)
+	delete(files, "app/src/cell.rs")
+	fresh := targets(newStartWorkspace(t, files, languages.NewRustExtractor()).store)
+	require.True(t, graph.IsUnresolvedTarget(fresh[3]), "fresh field call: %v", fresh)
+	require.Equal(t, changeTurn, fresh[4])
+	require.True(t, graph.IsUnresolvedTarget(fresh[5]), "fresh field call: %v", fresh)
+	require.Equal(t, open, fresh[6])
+	require.Equal(t, fresh, targets(w.store), "a deleted field cannot prove the method's receiver")
+
+	bumpMtime(t, gone, cellBody)
+	_, err = w.mi.IncrementalReindexRepo("app", []string{gone})
+	require.NoError(t, err)
+	restored := targets(w.store)
+	require.Equal(t, colorTurn, restored[3], "restored field evidence must rebind")
+	require.Equal(t, changeTurn, restored[4])
+	require.Equal(t, colorTurn, restored[5], "restored field evidence must rebind")
+	require.Equal(t, open, restored[6])
+
+	// The importer can also be explicitly saved in the deletion batch.
+	user := filepath.Join(w.repos[0].Path, "src/user.rs")
+	bumpMtime(t, user, files["app/src/user.rs"])
+	require.NoError(t, os.Remove(gone))
+	_, err = w.mi.IncrementalReindexRepo("app", []string{user, gone})
+	require.NoError(t, err)
+	require.Equal(t, fresh, targets(w.store))
 }
