@@ -156,11 +156,11 @@ func TestRequireFreshErrorNamesStartupRelationsBlocker(t *testing.T) {
 	label := s.freshnessFor(ctx, "relations", []string{id}, nil)
 	require.Equal(t, "pending", label.state)
 	require.Empty(t, label.files)
-	require.True(t, label.crossRepoPending)
+	require.True(t, label.workspacePending)
 
 	fields := map[string]any{}
 	label.apply(fields)
-	require.Equal(t, "cross_repo_relations_pending", fields["reason"])
+	require.Equal(t, "workspace_relations_pending", fields["reason"])
 	require.Equal(t, 0, fields["pending_file_count"])
 
 	// A deadline already passed labels with the current elapsed time and
@@ -170,7 +170,7 @@ func TestRequireFreshErrorNamesStartupRelationsBlocker(t *testing.T) {
 	require.Equal(t, "pending", waited.state)
 	text := resultText(waited.requireFreshError())
 	require.Contains(t, text, "after waiting")
-	require.Contains(t, text, "waiting for cross-repository relations from startup or recovery")
+	require.Contains(t, text, "waiting for workspace relations from startup or recovery")
 	require.False(t, strings.HasSuffix(text, ": ") || strings.HasSuffix(text, ":") || strings.HasSuffix(text, ";"), text)
 
 	// File scope measures the file tier only; the relations blocker does
@@ -178,7 +178,7 @@ func TestRequireFreshErrorNamesStartupRelationsBlocker(t *testing.T) {
 	require.Empty(t, s.freshnessFor(ctx, "file", nil, []string{"target.go"}).state)
 }
 
-func TestRequireFreshErrorNamesCrossRepoRelationsFromSnapshot(t *testing.T) {
+func TestRequireFreshErrorNamesWorkspaceRelationsFromSnapshot(t *testing.T) {
 	s, _ := newRelationFixture(t)
 	mi := &indexer.MultiIndexer{}
 	s.multiIndexer = mi
@@ -194,13 +194,13 @@ func TestRequireFreshErrorNamesCrossRepoRelationsFromSnapshot(t *testing.T) {
 	label := s.freshnessFor(captured, "relations", []string{id}, nil, []*mutationReceipt{})
 	require.Equal(t, "pending", label.state)
 	require.Empty(t, label.files)
-	require.True(t, label.crossRepoPending)
+	require.True(t, label.workspacePending)
 
 	fields := map[string]any{}
 	label.apply(fields)
-	require.Equal(t, "cross_repo_relations_pending", fields["reason"])
+	require.Equal(t, "workspace_relations_pending", fields["reason"])
 	text := resultText(label.requireFreshError())
-	require.Contains(t, text, "cross-repository relations")
+	require.Contains(t, text, "workspace relations")
 	require.False(t, strings.HasSuffix(text, ": ") || strings.HasSuffix(text, ":"), text)
 
 	require.Empty(t, s.freshnessFor(t.Context(), "relations", []string{id}, nil).state)
@@ -216,11 +216,11 @@ func TestRequireFreshErrorKeepsFileBackedAndFailedBlockers(t *testing.T) {
 	pending := s.freshnessFor(t.Context(), "relations", nil, []string{"caller.go"})
 	require.Equal(t, "pending", pending.state)
 	require.Equal(t, []string{"caller.go"}, pending.files)
-	require.False(t, pending.crossRepoPending)
+	require.False(t, pending.workspacePending)
 	pending.waited = 41 * time.Millisecond
 	text := resultText(pending.requireFreshError())
 	require.Contains(t, text, "after waiting 41 ms: caller.go")
-	require.NotContains(t, text, "cross-repository relations")
+	require.NotContains(t, text, "workspace relations")
 	require.True(t, strings.HasSuffix(text, "caller.go"), text)
 
 	failed := s.freshnessFor(t.Context(), "relations", nil, []string{"other.go"})
@@ -230,7 +230,7 @@ func TestRequireFreshErrorKeepsFileBackedAndFailedBlockers(t *testing.T) {
 	text = resultText(failed.requireFreshError())
 	require.Contains(t, text, "other.go")
 	require.Contains(t, text, "terminally failed generations do not recover by waiting")
-	require.NotContains(t, text, "cross-repository relations")
+	require.NotContains(t, text, "workspace relations")
 	require.NotContains(t, text, ": ;")
 }
 
@@ -239,21 +239,21 @@ func TestRequireFreshErrorMergedLabelsKeepBlockers(t *testing.T) {
 		return relationFreshness{scope: "relations", state: "pending", files: []string{"caller.go"}, waited: 5 * time.Millisecond}
 	}
 
-	merged := fileLabel().merge(relationFreshness{scope: "relations", state: "pending", crossRepoPending: true, waited: 7 * time.Millisecond})
+	merged := fileLabel().merge(relationFreshness{scope: "relations", state: "pending", workspacePending: true, waited: 7 * time.Millisecond})
 	require.Equal(t, 12*time.Millisecond, merged.waited)
 	require.Equal(t, []string{"caller.go"}, merged.files)
-	require.True(t, merged.crossRepoPending)
+	require.True(t, merged.workspacePending)
 	text := resultText(merged.requireFreshError())
 	require.Contains(t, text, "after waiting 12 ms")
 	require.Contains(t, text, "caller.go")
-	require.Contains(t, text, "cross-repository relations")
+	require.Contains(t, text, "workspace relations")
 
 	// A pending label with no known blocker at all ends at the elapsed
 	// time — no trailing colon, list separator, or guessed cause.
 	bare := relationFreshness{scope: "relations", state: "pending", waited: 9 * time.Millisecond}
 	text = resultText(bare.requireFreshError())
 	require.True(t, strings.HasSuffix(text, "after waiting 9 ms"), text)
-	require.NotContains(t, text, "cross-repository relations")
+	require.NotContains(t, text, "workspace relations")
 }
 
 func TestMutationIDsAreEpochSeeded(t *testing.T) {

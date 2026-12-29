@@ -705,7 +705,7 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 	if gapCount == 0 {
 		if scope != "file" && (startup || snapshot.startup) {
 			label.state = "pending"
-			label.crossRepoPending = true
+			label.workspacePending = true
 		}
 		return label // idle reads do not resolve seeds or enumerate incoming edges
 	}
@@ -869,7 +869,7 @@ func (s *Server) freshnessFor(ctx context.Context, scope string, ids, files []st
 		}
 	}
 	if scope != "file" && startup {
-		label.crossRepoPending = true
+		label.workspacePending = true
 		if label.state == "" {
 			label.state = "pending"
 		}
@@ -2165,11 +2165,8 @@ func (f relationFreshness) apply(result map[string]any) {
 		result["reason"] = "store_busy"
 	} else if f.state == "pending" && f.publishing {
 		result["reason"] = "publication_in_flight"
-	} else if f.state == "pending" && len(f.files) == 0 && f.crossRepoPending {
-		// With no lagging file to name, the unpublished cross-repository
-		// relations are the whole blocker; with files, pending_files and
-		// file_reason already name the file-backed blockers.
-		result["reason"] = "cross_repo_relations_pending"
+	} else if f.state == "pending" && len(f.files) == 0 && f.workspacePending {
+		result["reason"] = "workspace_relations_pending"
 	}
 	scope := f.scope
 	if scope == "" {

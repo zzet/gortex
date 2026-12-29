@@ -36,7 +36,7 @@ type relationFreshness struct {
 	storeBusy         bool   // selected store sections were unavailable
 	publishing        bool   // a graph publication kept the walk waiting until its deadline
 	catchingUp        bool   // the impact walk may cross relations a recent edit still owes
-	crossRepoPending  bool   // cross-repository relations from startup or recovery have not published
+	workspacePending  bool   // workspace relations from startup or recovery have not published
 	fileReason        string // an observed reason the request deferred a file projection
 	scope             string
 	state             string   // Empty is fresh internally; explicit responses may render fresh or unknown.
@@ -368,11 +368,7 @@ func (f relationFreshness) line() string {
 	return fmt.Sprintf("%s: %s (%d files)", scope, f.state, len(f.files))
 }
 
-// requireFreshError is the answer to a require_fresh call whose wait ended
-// with relations in its scope still lagging. Every known blocker is named:
-// the lagging files when there are any, a failed generation's recovery,
-// cross-repository relations still unpublished from startup or recovery, a
-// publication that held the walk, or relations recent edits still owe.
+// requireFreshError names the blockers that remained when the wait ended.
 func (f relationFreshness) requireFreshError() *mcp.CallToolResult {
 	message := fmt.Sprintf("require_fresh: %s after waiting %d ms",
 		f.line(), f.waited.Milliseconds())
@@ -382,8 +378,8 @@ func (f relationFreshness) requireFreshError() *mcp.CallToolResult {
 	if f.state == "failed" {
 		message += "; " + mutationFreshnessRecoveryHint()
 	}
-	if f.crossRepoPending {
-		message += "; waiting for cross-repository relations from startup or recovery"
+	if f.workspacePending {
+		message += "; waiting for workspace relations from startup or recovery"
 	}
 	if f.publishing {
 		message += "; a graph publication held the impact walk's read until its deadline"
@@ -466,7 +462,7 @@ func (f relationFreshness) merge(other relationFreshness) relationFreshness {
 		f.scope = other.scope
 	}
 	f.waited += other.waited
-	f.crossRepoPending = f.crossRepoPending || other.crossRepoPending
+	f.workspacePending = f.workspacePending || other.workspacePending
 	if other.state == "" {
 		return f
 	}
