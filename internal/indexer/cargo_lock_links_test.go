@@ -112,6 +112,14 @@ func cargoLockTestLock(ownName, ownVersion, deps string, pkgs map[string]string)
 // A lock-only change falls back from the chained builder. The direct
 // generation must also replace the unchanged manifest's dependency link.
 func TestDirtyChildCargoLockRebindsManifest(t *testing.T) {
+	for _, member := range []string{".", "crates/app"} {
+		t.Run(member, func(t *testing.T) {
+			testDirtyCargoLock(t, member)
+		})
+	}
+}
+
+func testDirtyCargoLock(t *testing.T, member string) {
 	builderIsolateGit(t)
 	dir := builderTempDir(t, "cargo-lock")
 	store := builderOpenStore(t, "cargo-lock")
@@ -119,23 +127,28 @@ func TestDirtyChildCargoLockRebindsManifest(t *testing.T) {
 	lock := func(version string) string {
 		return cargoLockTestLock("app", "0.1.0", ` "serde"`, map[string]string{"serde": version})
 	}
-	builderWriteTree(t, dir, map[string]string{
-		"Cargo.toml": "[package]\nname = 'app'\nversion = '0.1.0'\n[dependencies]\nserde = '1'\n",
-		"Cargo.lock": lock("1.0.200"),
-		"src/lib.rs": "pub fn f() {}\n",
-	})
+	manifest := cargoJoin(member, "Cargo.toml")
+	tree := map[string]string{
+		manifest:                        "[package]\nname = 'app'\nversion = '0.1.0'\n[dependencies]\nserde = '1'\n",
+		"Cargo.lock":                    lock("1.0.200"),
+		cargoJoin(member, "src/lib.rs"): "pub fn f() {}\n",
+	}
+	if member != "." {
+		tree["Cargo.toml"] = "[workspace]\nmembers = ['crates/*']\n"
+	}
+	builderWriteTree(t, dir, tree)
 	builderGit(t, dir, "add", "-A")
 	builderGit(t, dir, "commit", "-q", "-m", "base")
 	builderIndex(t, store, dir)
 	chains := newDirtyChainBuilder(t, builderNewBuilder(store), store, dir, true)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "src", "lib.rs"), []byte("pub fn changed() {}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, member, "src", "lib.rs"), []byte("pub fn changed() {}\n"), 0o644))
 	chains.build()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "Cargo.lock"), []byte(lock("1.0.201")), 0o644))
 	_, report, chain := chains.build()
 	require.Equal(t, dirtyChainFallbackDependencyManifestChanged, report.ChainFallbackReason)
 	view := dirtyChainComposed(t, store, chain)
 	var locked []string
-	for _, e := range view.GetOutEdges(builderRepoPrefix + "/Cargo.toml::serde") {
+	for _, e := range view.GetOutEdges(builderRepoPrefix + "/" + manifest + "::serde") {
 		if e.Kind == graph.EdgeReferences {
 			locked = append(locked, e.To)
 		}

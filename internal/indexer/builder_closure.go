@@ -747,89 +747,76 @@ func (w *closureWalk) collectManifests(out map[string]struct{}) {
 	}
 }
 
-// collectCargoLockDependents offers the manifests of every workspace
-// whose Cargo.lock is in the change set as dependents. Membership is
-// derived from the workspace root manifest's own claims over the
-// manifests indexed (or changed) under the lock's directory — never
-// from surviving edges to lock entries, which a first-added lock
-// does not have and a version bump replaces. The base file index is
-// the builder's own once-per-build scan, built only on a lock delta.
+// A lock change can move a manifest link even when that manifest has
+// never had a lock. Keep the affected manifests as payload, not just
+// read-only context. Only workspace locks require looking for members.
 func (w *closureWalk) collectCargoLockDependents(dependents map[string]struct{}) {
-	lockDirs := make(map[string]struct{})
-	var seedManifests []string
+	var workspaces map[string]modules.CargoWorkspaceInfo
 	for graphPath := range w.seeds {
+		rel, owned := builderRelPath(w.req.RepoPrefix, graphPath)
+		if !owned || path.Base(rel) != "Cargo.lock" {
+			continue
+		}
+		dir := path.Dir(rel)
+		manifest := cargoJoin(dir, "Cargo.toml")
+		dependents[builderGraphPath(w.req.RepoPrefix, manifest)] = struct{}{}
+		if info := modules.ParseCargoWorkspaceInfo(w.readTargetManifest(manifest)); info.HasWorkspace {
+			if workspaces == nil {
+				workspaces = make(map[string]modules.CargoWorkspaceInfo)
+			}
+			workspaces[dir] = info
+		}
+	}
+	if len(workspaces) == 0 {
+		return
+	}
+	// New/edited manifests are already change seeds. Of the unchanged
+	// ones, admit candidates under a changed lock. The linker resolves
+	// ownership from the nearest claiming workspace, including exclusions.
+	w.buildDirIndexes()
+	examined := make(map[string]modules.CargoWorkspaceInfo)
+	for graphPath := range w.fileIndex {
+		if path.Base(graphPath) != "Cargo.toml" {
+			continue
+		}
 		rel, owned := builderRelPath(w.req.RepoPrefix, graphPath)
 		if !owned {
 			continue
 		}
-		switch path.Base(rel) {
-		case "Cargo.lock":
-			lockDirs[path.Dir(rel)] = struct{}{}
-		case "Cargo.toml":
-			seedManifests = append(seedManifests, rel)
+		dir := path.Dir(rel)
+		if _, root := workspaces[dir]; root {
+			continue
 		}
-	}
-	if len(lockDirs) == 0 {
-		return
-	}
-	w.buildDirIndexes()
-	for dir := range lockDirs {
-		candidates := make(map[string]struct{})
-		rootRel := "Cargo.toml"
-		if dir != "." {
-			rootRel = dir + "/Cargo.toml"
-		}
-		candidates[rootRel] = struct{}{}
-		for graphPath := range w.fileIndex {
-			rel, owned := builderRelPath(w.req.RepoPrefix, graphPath)
-			if !owned || path.Base(rel) != "Cargo.toml" {
-				continue
+		for parent := path.Dir(dir); ; parent = path.Dir(parent) {
+			if info, ok := workspaces[parent]; ok && modules.CargoWorkspaceClaims(info, cargoRelDir(parent, dir)) {
+				if !w.insideNestedCargoWorkspace(dir, parent, examined) {
+					dependents[graphPath] = struct{}{}
+				}
+				break
 			}
-			if relDir := path.Dir(rel); relDir == dir || strings.HasPrefix(relDir, dir+"/") {
-				candidates[rel] = struct{}{}
-			}
-		}
-		for _, rel := range seedManifests {
-			if relDir := path.Dir(rel); relDir == dir || strings.HasPrefix(relDir, dir+"/") {
-				candidates[rel] = struct{}{}
-			}
-		}
-		for rel := range candidates {
-			if w.cargoRootDirForTarget(rel) == dir {
-				dependents[builderGraphPath(w.req.RepoPrefix, rel)] = struct{}{}
+			if parent == "." {
+				break
 			}
 		}
 	}
 }
 
-// cargoRootDirForTarget finds the workspace root directory of the
-// manifest at rel in the TARGET state, by the same ancestor-claim
-// walk the linker uses: itself when it roots a workspace, else the
-// nearest ancestor workspace claiming its directory, else itself.
-func (w *closureWalk) cargoRootDirForTarget(rel string) string {
-	dir := path.Dir(rel)
-	src := w.readTargetManifest(rel)
-	if src == nil {
-		return dir
-	}
-	if modules.ParseCargoWorkspaceInfo(src).HasWorkspace {
-		return dir
-	}
-	for anc := path.Dir(dir); ; anc = path.Dir(anc) {
-		ancRel := "Cargo.toml"
-		if anc != "." {
-			ancRel = anc + "/Cargo.toml"
+func (w *closureWalk) insideNestedCargoWorkspace(dir, root string, seen map[string]modules.CargoWorkspaceInfo) bool {
+	for at := dir; at != root; at = path.Dir(at) {
+		manifest := cargoJoin(at, "Cargo.toml")
+		if _, indexed := w.fileIndex[builderGraphPath(w.req.RepoPrefix, manifest)]; !indexed {
+			continue
 		}
-		if asrc := w.readTargetManifest(ancRel); asrc != nil {
-			info := modules.ParseCargoWorkspaceInfo(asrc)
-			if info.HasWorkspace && modules.CargoWorkspaceClaims(info, cargoRelDir(anc, dir)) {
-				return anc
-			}
+		info, ok := seen[at]
+		if !ok {
+			info = modules.ParseCargoWorkspaceInfo(w.readTargetManifest(manifest))
+			seen[at] = info
 		}
-		if anc == "." {
-			return dir
+		if info.HasWorkspace && (at == dir || modules.CargoWorkspaceClaims(info, cargoRelDir(at, dir))) {
+			return true
 		}
 	}
+	return false
 }
 
 // readTargetManifest reads one manifest from the target state,
