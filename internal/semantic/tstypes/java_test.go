@@ -653,3 +653,41 @@ public class App {
 	caller := nodeByNameKind(t, g, "main", graph.KindMethod)
 	assertUntouched(t, g, caller.ID, "foo", "java-types")
 }
+
+// The resolver links a call on a receiver of a known type to the first overload. The
+// number of arguments names another one here, so the call moves there. A link that the
+// resolver made to the only method of a type stays.
+func TestJava_FirstOverloadMovesToTheOneThatFits(t *testing.T) {
+	for _, tc := range []struct {
+		name, resolution, want string
+	}{
+		{"first overload", graph.ResolutionFirstOverload, "a/Range.java::Range.has_L5"},
+		{"certain link", "", "a/Range.java::Range.has"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, dir := buildFixture(t, map[string]string{
+				"a/Range.java": "package a;\n\npublic class Range {\n    public boolean has(int c) { return true; }\n    public boolean has(int c, int d) { return true; }\n}\n",
+				"b/App.java":   "package b;\n\nimport a.Range;\n\npublic class App {\n    public void handle(Range r) {\n        r.has(1, 2);\n    }\n}\n",
+			})
+			edges := callEdgesNamed(g, "b/App.java::App.handle", "has")
+			if len(edges) != 1 {
+				t.Fatalf("want one call, got %v", edges)
+			}
+			e, open := edges[0], edges[0].To
+			e.To, e.Origin, e.Confidence = "a/Range.java::Range.has", graph.OriginASTResolved, 0.85
+			if tc.resolution != "" {
+				if e.Meta == nil {
+					e.Meta = map[string]any{}
+				}
+				e.Meta["resolution"] = tc.resolution
+			}
+			g.ReindexEdge(e, open)
+			if _, err := NewProvider(JavaSpec(), zap.NewNop()).Enrich(g, dir); err != nil {
+				t.Fatal(err)
+			}
+			if callEdgeTo(g, "b/App.java::App.handle", tc.want) == nil {
+				t.Fatalf("want a call to %s, got %v", tc.want, g.GetOutEdges("b/App.java::App.handle"))
+			}
+		})
+	}
+}

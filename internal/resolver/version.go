@@ -179,7 +179,9 @@ import (
 // project depend far less on how many processors index it.
 // A class extends the parent of that name in its own file, before one of another file, and never
 // itself.
-const ResolutionSemanticsVersion = 46
+// A call on a value whose type declares the method more than once binds to that type, not
+// to a class near the caller.
+const ResolutionSemanticsVersion = 47
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

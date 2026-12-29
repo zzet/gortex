@@ -766,6 +766,11 @@ const (
 // edge-returning surface drops these unless the caller opts in.
 const MetaSpeculative = "speculative"
 
+// ResolutionFirstOverload is the value of Meta["resolution"] on a call whose receiver
+// type is known to declare several methods of the name. The link goes to the first one
+// declared; a type analysis that finds the overload may change it.
+const ResolutionFirstOverload = "first_overload"
+
 // DI-container binding contract (full shape documented in
 // internal/parser/languages/di_container.go): container extractors emit
 // EdgeProvides with these Meta keys; the resolver's provides-index and

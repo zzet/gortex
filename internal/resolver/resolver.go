@@ -7953,23 +7953,23 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 			return
 		}
 		// Pass 2: exact type match, any directory, over the UNFILTERED
-		// candidate set with a uniqueness guard (so a same-named type in
-		// another package is never mis-picked).
-		var exact *graph.Node
+		// candidate set. Overloads are one method. Of several types with this
+		// name, the caller's file must see exactly one (so a same-named type
+		// in another package is never mis-picked).
+		var named []*graph.Node
 		for _, c := range rawCandidates {
 			if c.Kind == graph.KindMethod && nodeReceiverType(c) == receiverType {
-				typeHasMethod = true
-				if exact != nil && exact.ID != c.ID {
-					exact = nil
-					break
-				}
-				exact = c
+				named = append(named, c)
 			}
 		}
-		if exact != nil {
+		typeHasMethod = len(named) > 0
+		if exact := r.methodOfVisibleType(e, named); exact != nil {
 			e.To = exact.ID
 			e.Confidence = 0.85
 			e.Origin = graph.OriginASTResolved
+			if len(named) > 1 {
+				e.Meta["resolution"] = graph.ResolutionFirstOverload
+			}
 			stats.Resolved++
 			return
 		}
