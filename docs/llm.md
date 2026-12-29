@@ -183,6 +183,7 @@ A gateway preset is a built-in, ready-made custom provider for a well-known Open
 |--------|----------|---------------|-----|-------------|
 | `aigrow` | `https://aigrow.gg/v1` | `gpt-6.1-sol` | `AIGROW_API_KEY` | `frontier` |
 | `airub` | `https://api.airub.ru/v1` | `gpt-5.4-mini` | `AIRUB_API_KEY` | `frontier` |
+| `anubis-router` | `https://api.anubisrouter.com/v1` | `anthropic/claude-haiku-5.5` | `ANUBIS_ROUTER_API_KEY` | `frontier` |
 | `api-route` | `https://global.api-route.com/v1` | `gpt-6.1-sol` | `API_ROUTE_API_KEY` | `frontier` |
 | `atlara` | `https://api.atlara.ai/v1` | `deepseek/deepseek-v4-flash` | `ATLARA_API_KEY` | `frontier` |
 | `brocoding` | `https://brocod.ing/v1` | `deepseek-v4.1` | `BROCODING_API_KEY` | `frontier` |
@@ -222,7 +223,7 @@ without a common structured-output schema across group models.
 
 The `kunavo` preset uses `schema_mode: prompt`. The tool-call response schema can leave the `args` object open, which [Claude structured outputs through Kunavo](https://kunavo.com/docs/chat#json-output) reject even with `strict: false`. Gortex puts the schema in the prompt and extracts JSON from the reply.
 
-The `hopscotch` preset uses `schema_mode: prompt` for the same reason: with `json_schema`, its default `anthropic/claude-haiku-5-5` returned HTTP 400 on the tool-call schema (`additionalProperties` must be set to `false` on every object).
+The `hopscotch` preset uses `schema_mode: prompt` for the same reason: with `json_schema`, its default `anthropic/claude-haiku-5-5` returned HTTP 400 on the tool-call schema (`additionalProperties` must be set to `false` on every object). The `anubis-router` preset has the same kind of default model, so it uses `prompt` too.
 
 Hopscotch also serves embeddings through the same base URL and key. Pass `--embeddings-url https://api.hopscotchlabs.ai/v1 --embeddings-model cohere/embed-english-v3.0` (or set `embedding.provider: api` with that `api_url` and `api_model`) and put the Hopscotch key in `GORTEX_EMBEDDINGS_API_KEY`. Embedding model ids are the ones in `GET /v1/models` whose `uniblock.endpoint_families` includes `embeddings`.
 

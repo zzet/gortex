@@ -75,6 +75,12 @@ func TestConfig_ActiveCustom_PresetResolution(t *testing.T) {
 		t.Errorf("airub preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(arb))
 	}
 
+	anu := Config{Provider: "anubis-router"}
+	cp, ok = anu.ActiveCustom()
+	if !ok || cp.BaseURL != "https://api.anubisrouter.com/v1" || cp.Model != "anthropic/claude-haiku-5.5" || cp.APIKeyEnv != "ANUBIS_ROUTER_API_KEY" || cp.SchemaMode != "prompt" || cp.ReasoningEffort != "" || ProfileFor(anu) != ProfileFrontier {
+		t.Errorf("anubis-router preset: %+v ok=%v profile=%v", cp, ok, ProfileFor(anu))
+	}
+
 	route := Config{Provider: "api-route"}
 	cp, ok = route.ActiveCustom()
 	if !ok || cp.BaseURL != "https://global.api-route.com/v1" || cp.Model != "gpt-6.1-sol" || cp.APIKeyEnv != "API_ROUTE_API_KEY" || cp.SchemaMode != "json_schema" || ProfileFor(route) != ProfileFrontier {
