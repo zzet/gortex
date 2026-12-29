@@ -93,6 +93,7 @@ type nodeArena struct {
 	ci     int      // index of the current chunk within chunks
 	used   int      // slots used in chunks[ci]
 	named  namedIndex
+	wide   map[uintptr]*wideNode // by node id, for nodes with many children
 }
 
 // nodeArenaMark identifies one allocation cursor within an arena. Marks are
@@ -237,7 +238,7 @@ func putArena(a *nodeArena) {
 		return
 	}
 	a.reset()
-	a.kinds = nil
+	a.kinds, a.wide = nil, nil
 	a.trimRetained(arenaPoolRetainBytes)
 	if uintptr(cap(a.named.nodes))*unsafe.Sizeof(Node{}) > arenaPoolRetainBytes {
 		a.named = namedIndex{}
@@ -377,7 +378,7 @@ func (n *Node) Child(i int) *Node {
 	if i < 0 {
 		return nil
 	}
-	c, ok := childDirect(n.inner, i)
+	c, ok := n.childAt(i, false)
 	if !ok {
 		return nil
 	}
@@ -390,7 +391,7 @@ func (n *Node) NamedChild(i int) *Node {
 	if i < 0 {
 		return nil
 	}
-	c, ok := namedChildDirect(n.inner, i)
+	c, ok := n.childAt(i, true)
 	if !ok {
 		return nil
 	}
