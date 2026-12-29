@@ -15,6 +15,7 @@ import (
 
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/indexer/source"
+	"github.com/zzet/gortex/internal/modules"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/resolver"
 )
@@ -404,6 +405,13 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	// cost the whole generation its module identity for the sake of whichever
 	// source file happened to sort earlier.
 	clock := newPhaseClock(&report.PlanSteps)
+	// Cargo lock deltas rebind unchanged manifests: the workspace
+	// manifests a lock delta touches are dependents from the start,
+	// so the manifest admission below classifies them dependent
+	// (payload claimed) instead of declared context (withheld).
+	dependents := make(map[string]struct{})
+	walk.knownDependents = dependents
+	walk.collectCargoLockDependents(dependents)
 	manifests := make(map[string]struct{})
 	walk.collectManifests(manifests)
 	if err := ctx.Err(); err != nil {
@@ -444,7 +452,6 @@ func (b *SparseGenerationBuilder) affectedClosureContext(
 	// what bounds the walk at ONE hop in each direction: a declared file's own
 	// references are never output, so the files IT resolves into are never
 	// read.
-	dependents := make(map[string]struct{})
 	declared := make(map[string]struct{})
 	clock.lap("closure_manifests")
 	targetEvidence := walk.collectIntroduced(present, dependents, declared)
@@ -738,6 +745,112 @@ func (w *closureWalk) collectManifests(out map[string]struct{}) {
 		}
 		out[builderGraphPath(w.req.RepoPrefix, manifest.path)] = struct{}{}
 	}
+}
+
+// collectCargoLockDependents offers the manifests of every workspace
+// whose Cargo.lock is in the change set as dependents. Membership is
+// derived from the workspace root manifest's own claims over the
+// manifests indexed (or changed) under the lock's directory — never
+// from surviving edges to lock entries, which a first-added lock
+// does not have and a version bump replaces. The base file index is
+// the builder's own once-per-build scan, built only on a lock delta.
+func (w *closureWalk) collectCargoLockDependents(dependents map[string]struct{}) {
+	lockDirs := make(map[string]struct{})
+	var seedManifests []string
+	for graphPath := range w.seeds {
+		rel, owned := builderRelPath(w.req.RepoPrefix, graphPath)
+		if !owned {
+			continue
+		}
+		switch path.Base(rel) {
+		case "Cargo.lock":
+			lockDirs[path.Dir(rel)] = struct{}{}
+		case "Cargo.toml":
+			seedManifests = append(seedManifests, rel)
+		}
+	}
+	if len(lockDirs) == 0 {
+		return
+	}
+	w.buildDirIndexes()
+	for dir := range lockDirs {
+		candidates := make(map[string]struct{})
+		rootRel := "Cargo.toml"
+		if dir != "." {
+			rootRel = dir + "/Cargo.toml"
+		}
+		candidates[rootRel] = struct{}{}
+		for graphPath := range w.fileIndex {
+			rel, owned := builderRelPath(w.req.RepoPrefix, graphPath)
+			if !owned || path.Base(rel) != "Cargo.toml" {
+				continue
+			}
+			if relDir := path.Dir(rel); relDir == dir || strings.HasPrefix(relDir, dir+"/") {
+				candidates[rel] = struct{}{}
+			}
+		}
+		for _, rel := range seedManifests {
+			if relDir := path.Dir(rel); relDir == dir || strings.HasPrefix(relDir, dir+"/") {
+				candidates[rel] = struct{}{}
+			}
+		}
+		for rel := range candidates {
+			if w.cargoRootDirForTarget(rel) == dir {
+				dependents[builderGraphPath(w.req.RepoPrefix, rel)] = struct{}{}
+			}
+		}
+	}
+}
+
+// cargoRootDirForTarget finds the workspace root directory of the
+// manifest at rel in the TARGET state, by the same ancestor-claim
+// walk the linker uses: itself when it roots a workspace, else the
+// nearest ancestor workspace claiming its directory, else itself.
+func (w *closureWalk) cargoRootDirForTarget(rel string) string {
+	dir := path.Dir(rel)
+	src := w.readTargetManifest(rel)
+	if src == nil {
+		return dir
+	}
+	if modules.ParseCargoWorkspaceInfo(src).HasWorkspace {
+		return dir
+	}
+	for anc := path.Dir(dir); ; anc = path.Dir(anc) {
+		ancRel := "Cargo.toml"
+		if anc != "." {
+			ancRel = anc + "/Cargo.toml"
+		}
+		if asrc := w.readTargetManifest(ancRel); asrc != nil {
+			info := modules.ParseCargoWorkspaceInfo(asrc)
+			if info.HasWorkspace && modules.CargoWorkspaceClaims(info, cargoRelDir(anc, dir)) {
+				return anc
+			}
+		}
+		if anc == "." {
+			return dir
+		}
+	}
+}
+
+// readTargetManifest reads one manifest from the target state,
+// recording the read in the content proof like extractInto does.
+func (w *closureWalk) readTargetManifest(rel string) []byte {
+	reader, _, err := w.req.Target.Open(rel)
+	if err != nil {
+		if proof := w.req.contentProof; proof.active() {
+			proof.recordRead(proof.abs(rel), nil, err)
+		}
+		return nil
+	}
+	src, err := io.ReadAll(reader)
+	_ = reader.Close()
+	if proof := w.req.contentProof; proof.active() {
+		proof.recordRead(proof.abs(rel), src, err)
+	}
+	if err != nil {
+		return nil
+	}
+	return src
 }
 
 // collectIntroduced extracts the changed and added files from the target state
