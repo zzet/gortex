@@ -817,7 +817,7 @@ func (s *Store) reclaimWALAttempt(cfg walReclaimConfig, ckptDB *sql.DB, walPath 
 		now, size := time.Now(), s.walReclaimPolicyBytes(walPath)
 		overCeiling := size >= cfg.ceilingBytes
 		requested := pressure && s.walReclaimRequested(now, size, cfg)
-		if cfg.ceilingBytes <= 0 || !(overCeiling || requested) || !s.leaseOverrideDue(now) {
+		if cfg.ceilingBytes <= 0 || (!overCeiling && !requested) || !s.leaseOverrideDue(now) {
 			return walReclaimResult{outcome: walReclaimSkipped, reason: "checkpoint_lease"}
 		}
 		// In an idle gap, retain the cancellable bulk completion policy. If
