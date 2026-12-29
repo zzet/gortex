@@ -49,21 +49,21 @@ func newAddedDeclarations(g graph.Store, repoPrefix string, ownModules func() ma
 }
 
 // addFile notes every name that fresh declares more often than prior does for
-// one kind and receiver. It ignores IDs, because some contain a line and change
-// when the declaration only moves. Of several declarations with one ID, such as
-// a field and a method of the same name in Rust, the store has only the last
-// one, so only that one counts in fresh. graphPath is the file's path in the
-// store; the fresh nodes and edges may still lack the repository prefix.
+// one kind, receiver and place. It ignores IDs, because some contain a line and
+// change when the declaration only moves. Of several declarations with one ID,
+// such as a field and a method of the same name in Rust, the store has only the
+// last one, so only that one counts in fresh. graphPath is the file's path in
+// the store; the fresh nodes and edges may still lack the repository prefix.
 func (a *addedDeclarations) addFile(graphPath string, prior, fresh []*graph.Node, freshEdges []*graph.Edge) {
 	type declaration struct {
-		kind           graph.NodeKind
-		receiver, name string
+		kind                  graph.NodeKind
+		receiver, name, place string
 	}
 	counts := make(map[declaration]int)
 	count := func(nodes []*graph.Node, step int) {
 		for _, n := range nodes {
 			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
-				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name}] += step
+				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name, typePlace(n)}] += step
 			}
 		}
 	}
@@ -80,6 +80,21 @@ func (a *addedDeclarations) addFile(graphPath string, prior, fresh []*graph.Node
 			owners = append(owners, owner)
 		}
 		a.owners[d.name] = owners
+	}
+	// Two types of a name can also swap their places, and with them their IDs.
+	places := make(map[string]string)
+	for _, n := range prior {
+		if namesItsOwner(n) {
+			_, id, _ := strings.Cut(n.ID, "::")
+			places[id] = typePlace(n)
+		}
+	}
+	for _, n := range stored {
+		_, id, _ := strings.Cut(n.ID, "::")
+		place, known := places[id]
+		if _, noted := a.owners[n.Name]; known && !noted && place != typePlace(n) {
+			a.owners[n.Name] = nil
+		}
 	}
 	if isGo {
 		a.embeds.addFile(graphPath, fresh, freshEdges)
