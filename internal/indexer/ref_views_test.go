@@ -224,6 +224,76 @@ func TestRefViewAliasQueuedClaimHasOneOwner(t *testing.T) {
 	require.Len(t, f.generations(), 1)
 }
 
+func TestRefViewAliasTakesOverAfterQueuedOwnerCancellation(t *testing.T) {
+	f := newRefViewFixture(t)
+	publishCommittedBase(t, f)
+	commit, _ := f.commitTree(builderTreeB(), "target")
+	f.setRef("refs/heads/feature", commit)
+	ctx := t.Context()
+
+	// Hold the open lane so the owner cannot build, but the alias still
+	// waits for its result rather than immediately returning for warmup.
+	gate := NewViewBuildGate()
+	gate.Open()
+	release, err := gate.Acquire(ctx, ViewBuildInteractive)
+	require.NoError(t, err)
+	release = sync.OnceFunc(release)
+	defer release()
+	owner := f.certifiedManager(nil, func(cfg *RefViewManagerConfig) {
+		cfg.Gate, cfg.buildGrace = gate, time.Millisecond
+	})
+	alias := f.certifiedManager(nil, func(cfg *RefViewManagerConfig) {
+		cfg.Gate, cfg.buildGrace = gate, time.Minute
+	})
+	defer func() { _ = owner.Close() }()
+	defer func() { _ = alias.Close() }()
+	queued, err := owner.EnsureRefView(ctx, f.request("refs/heads/feature"))
+	require.NoError(t, err)
+	require.NotEmpty(t, queued.BuildToken)
+
+	exact := f.commitRequest(commit)
+	var waited RefViewResult
+	var waitErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		waited, waitErr = alias.EnsureRefView(ctx, exact)
+	}()
+	// The selection and its detached waiter are both admitted only after
+	// the alias joins the flight. A poll must name the same claim.
+	require.Eventually(t, func() bool {
+		alias.lifetime.mu.Lock()
+		defer alias.lifetime.mu.Unlock()
+		return alias.lifetime.active == 2
+	}, 15*time.Second, 5*time.Millisecond)
+	poll, err := owner.EnsureRefView(ctx, exact)
+	require.NoError(t, err)
+	require.Equal(t, queued.BuildToken, poll.BuildToken)
+	require.NoError(t, owner.Close())
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("alias kept waiting on the cancelled claim")
+	}
+	// Superseded means retry without a token, not a physical build failure.
+	require.NoError(t, waitErr)
+	require.Equal(t, store_sqlite.RefViewBuilding, waited.State)
+	require.Empty(t, waited.BuildToken)
+	require.False(t, waited.Built)
+	require.Zero(t, waited.GenerationID)
+	require.Empty(t, f.generations())
+
+	release()
+	ready := f.selectReady(alias, exact)
+	require.True(t, ready.Built)
+	require.Equal(t, waited.RefViewID, ready.RefViewID)
+	require.Equal(t, commit, ready.Resolved.CommitOID)
+	claims := f.builds(ready.RefViewID)
+	require.Len(t, claims, 1)
+	require.NotEqual(t, queued.BuildToken, claims[0].BuildToken)
+	require.Equal(t, ready.GenerationID, claims[0].GenerationID)
+}
+
 func TestRefViewAliasClaimEndsWhenAdoptionFails(t *testing.T) {
 	f := newRefViewFixture(t)
 	publishCommittedBase(t, f)
