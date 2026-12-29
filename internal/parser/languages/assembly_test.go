@@ -198,6 +198,28 @@ main:	# see src/*.S
 	assert.Equal(t, []string{"f.S -> f.S::main@5"}, asmLinks(t, src, graph.EdgeDefines))
 }
 
+func TestAssemblyExtractor_BlockCommentOpenerInLineComment(t *testing.T) {
+	src := `main:	@ see arch/*/entry.S
+	call one
+	mov r0, r1 @see arch/*/entry.S
+	call two
+	mov r0, r1 #see arch/*/entry.S
+	call three
+	mov r0, #4 /*
+	call unused
+	*/
+	call four@PLT /*
+	call unused
+	*/
+`
+	assert.Equal(t, []string{
+		"f.S::main -> unresolved::one@2",
+		"f.S::main -> unresolved::two@4",
+		"f.S::main -> unresolved::three@6",
+		"f.S::main -> unresolved::four@10",
+	}, asmLinks(t, src, graph.EdgeCalls))
+}
+
 func TestAssemblyExtractor_NameLists(t *testing.T) {
 	src := `global main:function, helper ; and, more
 extern printf, puts:proc, _exit

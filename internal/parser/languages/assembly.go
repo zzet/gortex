@@ -154,10 +154,26 @@ func asmNames(list []byte) []string {
 	return names
 }
 
+// asmStartsHashComment reports whether src[i] is a `#` or `@` that starts a
+// line comment.
+func asmStartsHashComment(src []byte, i int, lineStart bool) bool {
+	if src[i] != '#' && src[i] != '@' {
+		return false
+	}
+	if lineStart {
+		return true
+	}
+	if src[i-1] != ' ' && src[i-1] != '\t' {
+		return false
+	}
+	return src[i] == '@' || i+1 == len(src) || src[i+1] != '-' && (src[i+1] < '0' || src[i+1] > '9')
+}
+
 // asmMaskBlockComments returns src with `/* ... */` comments replaced by
-// spaces, line breaks kept. Text after `;`, `//` or `#` (at the start of a
-// line or before a space, as `#4` is a number) is left alone, since a `/*`
-// there (as in a path) opens no comment in most dialects.
+// spaces, line breaks kept. Text after `;`, `//`, `#` or `@` is left alone,
+// since a `/*` there (as in a path) opens no comment in most dialects. `#`
+// and `@` only count at the start of a line or after a space, unlike in
+// `foo@PLT`, and `#` not before a digit or `-`, as `#4` is a number.
 func asmMaskBlockComments(src []byte) []byte {
 	if !bytes.Contains(src, []byte("/*")) {
 		return src
@@ -171,7 +187,7 @@ func asmMaskBlockComments(src []byte) []byte {
 			continue
 		case c == ' ' || c == '\t':
 			continue
-		case c == ';' || c == '#' && (lineStart || bytes.HasPrefix(src[i:], []byte("# "))) || bytes.HasPrefix(src[i:], []byte("//")):
+		case c == ';' || asmStartsHashComment(src, i, lineStart) || bytes.HasPrefix(src[i:], []byte("//")):
 			end := bytes.IndexByte(src[i:], '\n')
 			if end < 0 {
 				return out
