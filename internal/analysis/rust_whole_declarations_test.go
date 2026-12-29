@@ -320,8 +320,10 @@ func TestVerifyChanges_RustDeriveRemoval(t *testing.T) {
 	require.Len(t, rustWholeViolations(r, "derive_removal"), 1, "%+v", r.Violations)
 	require.Empty(t, deriveErrors(r), "%v", r.Errors)
 
-	// Retained derives (either order) record nothing, and the fallthrough
-	// note says the derives were checked rather than nothing was checked.
+	// Retained derives (either order) record nothing. An exact
+	// restatement is a clean no-op; a reordered or split restatement
+	// still falls through to the shape note saying the derives were
+	// checked rather than nothing was checked.
 	for _, proposal := range []string{
 		"#[derive(Debug, Clone)]\npub struct Point { pub x: u8 }",
 		"#[derive(Clone, Debug)]\npub struct Point { pub x: u8 }",
@@ -332,7 +334,7 @@ func TestVerifyChanges_RustDeriveRemoval(t *testing.T) {
 		require.Empty(t, deriveErrors(r), proposal)
 		require.NotContains(t, strings.Join(r.Errors, "\n"), "nothing was checked", proposal)
 		joined := strings.Join(r.Errors, "\n")
-		require.True(t, strings.Contains(joined, "derived traits in the proposal were checked") || strings.Contains(joined, "shape verification incomplete"), proposal)
+		require.True(t, r.Clean || strings.Contains(joined, "derived traits in the proposal were checked") || strings.Contains(joined, "shape verification incomplete"), proposal)
 	}
 
 	// A generic-bound use cannot be proven from call edges: removing the
