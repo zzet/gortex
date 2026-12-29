@@ -84,9 +84,10 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 
 	var scoped []*graph.Node
 	var inScope map[string]bool
-	var totalNodesScoped int
+	var totalNodesScoped, sessionNodes int
 	if needScoped {
 		scoped = s.scopedNodesLight(ctx)
+		sessionNodes = len(scoped)
 		if pathPrefix != "" {
 			// The sections below then walk only what the prefix keeps.
 			var kept []*graph.Node
@@ -104,6 +105,7 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 		totalNodesScoped = len(inScope)
 	} else {
 		totalNodesScoped = reader.NodeCount()
+		sessionNodes = totalNodesScoped
 	}
 
 	// The sections below are separate whole-scope passes; check between
@@ -112,7 +114,7 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 		return nil, err
 	}
 	// 1. Summary — language mix + node/edge counts.
-	summary := architectureSummary(scoped, inScope, totalNodesScoped, reader)
+	summary := architectureSummary(scoped, inScope, totalNodesScoped, sessionNodes, reader)
 
 	availability := s.ensureAnalysis()
 	var communities *analysis.CommunityResult
@@ -228,7 +230,7 @@ func architectureHierarchy(g graph.Store, cr *analysis.CommunityResult, level an
 // signal that every node is in scope — the helper short-circuits
 // the lang count through Stats() and the edge count through
 // EdgeCount() rather than materialising the whole graph over cgo.
-func architectureSummary(allScoped []*graph.Node, inScope map[string]bool, totalNodes int, g graph.Reader) map[string]any {
+func architectureSummary(allScoped []*graph.Node, inScope map[string]bool, totalNodes, sessionNodes int, g graph.Reader) map[string]any {
 	langCounts := map[string]int{}
 	if inScope == nil {
 		// Unbound session + no path-prefix — pull the aggregate from
@@ -268,13 +270,9 @@ func architectureSummary(allScoped []*graph.Node, inScope map[string]bool, total
 		primary = languages[0].Name
 	}
 
-	unscopedCount := totalNodes
-	if inScope != nil {
-		unscopedCount = len(allScoped)
-	}
 	return map[string]any{
 		"total_nodes":          totalNodes,
-		"total_nodes_unscoped": unscopedCount,
+		"total_nodes_unscoped": sessionNodes,
 		"total_edges":          totalEdges,
 		"primary_language":     primary,
 		"languages":            languages,

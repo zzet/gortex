@@ -158,6 +158,7 @@ func TestArchitecture_PathPrefixFilter(t *testing.T) {
 	summary := out["summary"].(map[string]any)
 	// vendor/x.go is excluded; only the 4 original p/ nodes.
 	assert.EqualValues(t, 4, summary["total_nodes"].(float64))
+	assert.EqualValues(t, 5, summary["total_nodes_unscoped"].(float64), "the session's nodes, before the prefix")
 }
 
 func TestArchitecture_EmptyGraphIsSafe(t *testing.T) {
