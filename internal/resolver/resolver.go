@@ -513,10 +513,10 @@ type Resolver struct {
 	logger                      *zap.Logger
 	dirIndex                    map[string][]graph.FileNodeIdentity
 	lastDirIndex                map[string][]graph.FileNodeIdentity
-	// cppIncludeMemo and cppFileMemo hold what cppIncludes found out while the
-	// guard checks one batch of calls.
-	cppIncludeMemo map[string]cppIncludeSet
-	cppFileMemo    map[string]bool
+	// cppIncludeMemo and cppFileMemo hold what cppIncludes found out in one pass,
+	// or while the guard checks one batch of calls.
+	cppIncludeMemo sync.Map // file path -> cppIncludeSet
+	cppFileMemo    sync.Map // file path -> bool
 	// pythonInitMemo memoizes Python package __init__ lookups for re-export
 	// following; it is replaced whenever dirIndex is built, grown or cleared.
 	pythonInitMemo       *sync.Map
@@ -1100,6 +1100,8 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	r.goImportsByFile.Clear()
 	r.goRootPathProof.Clear()
 	r.declSpansByFile.Clear()
+	r.cppIncludeMemo.Clear()
+	r.cppFileMemo.Clear()
 	r.clearImportEvidence()
 	if oldMu != nil {
 		oldMu.Unlock()
@@ -4147,6 +4149,8 @@ func (r *Resolver) clearPassIndexes() {
 	r.goImportsByFile.Clear()
 	r.goRootPathProof.Clear()
 	r.declSpansByFile.Clear()
+	r.cppIncludeMemo.Clear()
+	r.cppFileMemo.Clear()
 	r.passLSPHelper = nil
 	r.clearGoPackageOwnership()
 	r.clearImportEvidence()
@@ -6967,6 +6971,12 @@ func (r *Resolver) resolveFunctionCall(e *graph.Edge, funcName string, stats *Re
 	if len(own) > 0 {
 		candidates = own
 	}
+	args := scopePositionalArgHints(e.Meta)
+	if candidates = cppTakingArgs(args, candidates); len(candidates) == 0 {
+		stats.Unresolved++
+		return
+	}
+	own = cppTakingArgs(args, own)
 
 	// Per-language scope-based static resolver. Consulted before the
 	// generic locality cascade so C file-static / C++ namespace +
@@ -7826,6 +7836,10 @@ func (r *Resolver) resolveMethodCall(e *graph.Edge, methodName string, stats *Re
 	}
 
 	rawCandidates = r.withMethodsBelow(e, methodName, rawCandidates)
+	if rawCandidates = cppTakingArgs(scopePositionalArgHints(e.Meta), rawCandidates); len(rawCandidates) == 0 {
+		stats.Unresolved++
+		return
+	}
 
 	// Pass 0: import-reachability filter. Drop candidates whose package
 	// the caller's file does not import (or sit in). This collapses

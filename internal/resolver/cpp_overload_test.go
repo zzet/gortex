@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -116,5 +117,68 @@ func TestResolveCppOverload_NoSignatureDegrade(t *testing.T) {
 	b := &graph.Node{ID: "y", Kind: graph.KindFunction, Name: "process"}
 	if got := ResolveCppOverload([]string{"int"}, []*graph.Node{a, b}); got != nil {
 		t.Errorf("no signature metadata must degrade to nil, got %v", got)
+	}
+}
+
+func TestCppTakingArgs(t *testing.T) {
+	none := cppFn("f::process#none", "", "", 0)
+	one := cppFn("f::process#int", "int", "v", 1)
+	three := cppFn("f::process#three", "int,int,int", "v,v,v", 3)
+	optional := cppFn("f::process#optional", "int,int", "v,v", 1)
+	variadic := cppFn("f::process#variadic", "int", "v", 1)
+	variadic.Meta["cpp_variadic"] = true
+	unknown := &graph.Node{ID: "f::process", Kind: graph.KindFunction, Name: "process"}
+	all := []*graph.Node{none, one, three, optional, variadic, unknown}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []*graph.Node
+	}{
+		{"none, or a call without recorded arguments", nil, all},
+		{"one, with too few for the last", []string{"?"}, []*graph.Node{one, optional, variadic, unknown, three}},
+		{"two", []string{"?", "int"}, []*graph.Node{optional, variadic, unknown, three}},
+		{"four", []string{"?", "?", "?", "?"}, []*graph.Node{variadic, unknown}},
+		{"a pack may be empty", []string{"...", "?"}, []*graph.Node{one, three, optional, variadic, unknown}},
+		{"only a pack", []string{"..."}, all},
+	} {
+		if got := cppTakingArgs(tc.args, all); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestCppMayConvertLiteral(t *testing.T) {
+	r := New(graph.New())
+	value, ptr := cppShape{}, cppShape{isPointer: true}
+	for _, tc := range []struct {
+		literal, param string
+		shape          cppShape
+		want           bool
+	}{
+		{"string", "char", ptr, true},
+		{"string", "wchar_t", ptr, true},
+		{"string", "Char", ptr, true}, // of a template
+		{"string", "char", value, false},
+		{"string", "FILE", ptr, false},
+		{"null", "FILE", ptr, true},
+		{"null", "int", value, false},
+		{"int", "double", value, true},
+		{"int", "int", ptr, false},
+	} {
+		if got := r.cppMayConvertLiteral(&graph.Edge{}, tc.literal, tc.param, tc.shape); got != tc.want {
+			t.Errorf("%s to %s (pointer: %v) = %v, want %v", tc.literal, tc.param, tc.shape.isPointer, got, tc.want)
+		}
+	}
+}
+
+func TestResolveCppOverload_Pack(t *testing.T) {
+	one := cppFn("f::process#int", "int", "v", 1)
+	two := cppFn("f::process#two", "int,int", "v,v", 2)
+	if got := ResolveCppOverload([]string{"int", "..."}, []*graph.Node{one, two}); got != nil {
+		t.Errorf("process(1, args...) fits both, got %v", got)
+	}
+	if got := ResolveCppOverload([]string{"int", "int", "..."}, []*graph.Node{one, two}); got != two {
+		t.Errorf("process(1, 2, args...) should pick process(int, int), got %v", got)
 	}
 }
