@@ -47,6 +47,85 @@ func TestSearchPathFilters(t *testing.T) {
 	}
 }
 
+func TestExpandBraces_FlatAlternatives(t *testing.T) {
+	for _, tc := range []struct {
+		pattern string
+		want    []string
+	}{
+		{"src/{api,web}/*.{go,js}", []string{"src/api/*.go", "src/api/*.js", "src/web/*.go", "src/web/*.js"}},
+		{"{a/b,c/d}/x.go", []string{"a/b/x.go", "c/d/x.go"}},
+		{"src/{api, web}/*.go", []string{"src/api/*.go", "src/web/*.go"}},
+		{"*.{go,js}", []string{"*.go", "*.js"}},
+		// No brace group outside a bracket class: unchanged, so literal
+		// [id] paths, bracket classes (commas included) and plain commas
+		// keep their existing meaning.
+		{"routes/[id]", []string{"routes/[id]"}},
+		{"routes/[id]/*.ts", []string{"routes/[id]/*.ts"}},
+		{"src/[a,b]/*.go", []string{"src/[a,b]/*.go"}},
+		{"a[{]b", []string{"a[{]b"}},
+		{"plain/x.go", []string{"plain/x.go"}},
+		// No comma: ordinary literal text, not a group.
+		{"src/{id}", []string{"src/{id}"}},
+		{"src/{}", []string{"src/{}"}},
+	} {
+		got, err := ExpandBraces(tc.pattern)
+		require.NoError(t, err, tc.pattern)
+		require.Equal(t, tc.want, got, tc.pattern)
+	}
+
+	for _, tc := range []struct{ pattern, wantErr string }{
+		{"src/{api,{web}}", "nested"},
+		{"src/{api,,web}", "empty"},
+		{"src/{api,}", "empty"},
+		{"src/{api,web", "unclosed"},
+		{"src/api}", "unmatched"},
+		{strings.Repeat("{a,b}", 7), "exceeds"},
+		{strings.Repeat("{a,b}", 300), "too large"},
+	} {
+		_, err := ExpandBraces(tc.pattern)
+		require.Error(t, err, tc.pattern)
+		require.Contains(t, err.Error(), tc.wantErr, tc.pattern)
+	}
+}
+
+func TestExpandCSVAndPaths(t *testing.T) {
+	// CSV strings split (brace/bracket-aware) and expand.
+	got, err := ExpandCSV("src/{api,web}/*.go, docs/[a,b].md, plain/x.go")
+	require.NoError(t, err)
+	require.Equal(t, []string{"src/api/*.go", "src/web/*.go", "docs/[a,b].md", "plain/x.go"}, got)
+
+	// Literal entries expand groups but never comma-split.
+	got, err = ExpandPaths([]string{"a,b", "src/{api,web}"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"a,b", "src/api", "src/web"}, got)
+}
+
+func TestSearchPathFilters_BraceAlternatives(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, name string
+		match, walk   bool
+	}{
+		{"src/{api,web}/*.go", "src/api/a.go", true, true},
+		{"src/{api,web}/*.go", "src/web/a.go", true, true},
+		{"src/{api,web}/*.{go,js}", "src/web/a.js", true, true},
+		{"src/{api,web}/*.go", "src/other/a.go", false, false},
+		{"src/{api,web}/*.go", "src/web/deep/a.go", false, false},
+		{"src/{api,web}/*.{go,js}", "src/api/a.txt", false, true},
+		{"src/{api,web}", "src/api/x/y.go", true, true},
+		{"src/{api,web}", "src/webx/y.go", false, false},
+	} {
+		t.Run(tc.pattern+"/"+tc.name, func(t *testing.T) {
+			// Expansion happens once at the input boundary; CompileFilters
+			// only ever sees the expanded spellings.
+			expanded, err := ExpandBraces(tc.pattern)
+			require.NoError(t, err)
+			filters := CompileFilters(expanded)
+			require.Equal(t, tc.match, filters.Match(tc.name))
+			require.Equal(t, tc.walk, filters.MayContain(Dir(tc.name)))
+		})
+	}
+}
+
 func TestMatchGlobSegments(t *testing.T) {
 	pattern := []string{"pkg", "**", "[ab]?.go"}
 	for _, input := range []string{"pkg/a1.go", "pkg/x/y/b2.go"} {

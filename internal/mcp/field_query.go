@@ -179,9 +179,11 @@ func applyFieldFilters(nodes []*graph.Node, fq fieldQuery) []*graph.Node {
 	return out
 }
 
-const searchPathDescription = "Comma-separated files, directories or globs (OR). Same rules as the find_files / search.files glob: *_test.go at any depth, dir/* recursive, ** spans directories."
+const searchPathDescription = "Comma-separated files, directories or globs (OR), including flat brace alternatives (e.g. \"src/{api,web}/*.{go,js}\"; nested, empty or malformed groups are refused). Same rules as the find_files / search.files glob: *_test.go at any depth, dir/* recursive, ** spans directories."
 
 // Reject invalid or oversized patterns before any search lane scans candidates.
+// Callers pass already-expanded paths: expansion happens once, at the
+// input boundary in resolvePathFilter.
 func validateSearchPaths(paths []string) error {
 	for _, raw := range paths {
 		if !graphpath.IsGlob(raw) {
@@ -394,24 +396,39 @@ func (s *Server) mapAbsolutePathFilters(ctx context.Context, view viewPathRoot, 
 }
 
 func (s *Server) resolvePathFilter(ctx context.Context, req mcp.CallToolRequest, fq fieldQuery) pathFilterResult {
-	var rawPaths []string
-	for p := range strings.SplitSeq(req.GetString("path", ""), ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			rawPaths = append(rawPaths, p)
-		}
+	// Expand once here, before absolute mapping/view classification:
+	// each expanded spelling keeps the boundary/wildcard/literal rules
+	// it would have had written out. Malformed groups refuse the filter.
+	rawPaths, err := graphpath.ExpandCSV(req.GetString("path", ""))
+	if err != nil {
+		return pathFilterResult{fq: fq, err: err}
 	}
 	fqIdx := -1
 	if p := strings.TrimSpace(fq.Path); p != "" {
-		fqIdx, rawPaths = len(rawPaths), append(rawPaths, p)
-		// The path filter handles globs; don't also require the literal
-		// wildcard spelling as a substring in applyFieldFilters.
-		if graphpath.IsGlob(p) {
-			fqIdx, fq.Path = -1, ""
+		// Inline path: is one literal token — expand its groups, but a
+		// plain comma in it is not a list separator.
+		pieces, err := graphpath.ExpandBraces(p)
+		if err != nil {
+			return pathFilterResult{fq: fq, err: err}
 		}
+		// The path filter handles globs, brace alternatives and comma
+		// lists; don't also require their literal spelling as a
+		// substring in applyFieldFilters. A single plain literal piece
+		// keeps the substring clause (and its relaxation semantics).
+		if len(pieces) == 1 && !graphpath.IsGlob(pieces[0]) {
+			fqIdx = len(rawPaths)
+		} else {
+			fq.Path = ""
+		}
+		rawPaths = append(rawPaths, pieces...)
 	}
 	if scopeArg := strings.TrimSpace(req.GetString("scope", "")); scopeArg != "" {
 		if sc, ok := s.lookupScope(scopeArg); ok {
-			rawPaths = append(rawPaths, sc.Paths...)
+			pieces, err := graphpath.ExpandPaths(sc.Paths)
+			if err != nil {
+				return pathFilterResult{fq: fq, err: err}
+			}
+			rawPaths = append(rawPaths, pieces...)
 		}
 	}
 	view := requestViewPathRoot(ctx)

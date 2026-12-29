@@ -34,7 +34,7 @@ func (s *Server) registerFindFilesTool() {
 				"kind:file (which cannot return file nodes). Returns repo-relative paths with the repo prefix and "+
 				"language, ready to hand to get_file_summary / read_file. Pass format:\"gcx\" for the compact wire format."),
 			mcp.WithString("query", mcp.Description("Filename or path substring to match (case-insensitive). Ranked basename-exact > prefix > substring > path-substring.")),
-			mcp.WithString("glob", mcp.Description("Path glob over the repo-relative path. `*` stays within a segment, `**` crosses segments anywhere, `dir/*` is a directory prefix (whole subtree), a bare basename pattern like `*_test.go` matches basenames. ANDed with `query` when both are given.")),
+			mcp.WithString("glob", mcp.Description("Path glob over the repo-relative path. `*` stays within a segment, `**` crosses segments anywhere, `dir/*` is a directory prefix (whole subtree), a bare basename pattern like `*_test.go` matches basenames, and flat brace alternatives like `*.{go,js}` or `src/{api,web}/*.go` expand (nested, empty or malformed groups are refused). ANDed with `query` when both are given.")),
 			mcp.WithBoolean("fuzzy", mcp.Description("Also accept fuzzy subsequence matches of `query` against the basename (e.g. \"tcgo\" matches \"tools_coding.go\"). Lowest-ranked. Default false.")),
 			mcp.WithString("path", mcp.Description(searchPathDescription)),
 			mcp.WithString("repo", mcp.Description("Restrict to a single repository prefix.")),
@@ -90,17 +90,24 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 	if query == "" && glob == "" {
 		return mcp.NewToolResultError("find_files: pass `query` (a filename/path substring) and/or `glob` (a path glob)"), nil
 	}
-	// Compile and bound the glob before anything walks the file set: the
-	// matcher runs per candidate, ahead of `limit`, so pattern size is a
-	// multiplier on the whole scan rather than on one call. The counts come
-	// off the normalised pattern, because that is what the matcher sees —
-	// reading them off the raw string let a native-separator glob count as
-	// one segment here and expand to many at match time.
-	compiledGlob := graphpath.CompileGlob(glob)
-	if compiledGlob.TooComplex() {
-		return mcp.NewToolResultError(fmt.Sprintf(
-			"find_files: `glob` is too large (%d bytes, %d segments); the limits are %d bytes and %d segments",
-			len(glob), compiledGlob.SegmentCount(), graphpath.MaxGlobBytes, graphpath.MaxGlobSegments)), nil
+	// Expand braces, compile and bound each spelling before any walk:
+	// the matcher runs per candidate ahead of `limit`, so pattern size
+	// multiplies the whole scan. Counts come off the normalised pattern.
+	var compiledGlobs []graphpath.Glob
+	if glob != "" {
+		expandedGlobs, err := graphpath.ExpandBraces(glob)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("find_files: invalid `glob` %q: %v", glob, err)), nil
+		}
+		for _, expanded := range expandedGlobs {
+			compiled := graphpath.CompileGlob(expanded)
+			if compiled.TooComplex() {
+				return mcp.NewToolResultError(fmt.Sprintf(
+					"find_files: `glob` is too large (%d bytes, %d segments); the limits are %d bytes and %d segments",
+					len(expanded), compiled.SegmentCount(), graphpath.MaxGlobBytes, graphpath.MaxGlobSegments)), nil
+			}
+			compiledGlobs = append(compiledGlobs, compiled)
+		}
 	}
 	fuzzy := req.GetBool("fuzzy", false)
 	if debug {
@@ -206,7 +213,14 @@ func (s *Server) handleFindFiles(ctx context.Context, req mcp.CallToolRequest) (
 
 		score := 0
 		if glob != "" {
-			if !compiledGlob.Match(rel) {
+			globMatched := false
+			for _, compiledGlob := range compiledGlobs {
+				if compiledGlob.Match(rel) {
+					globMatched = true
+					break
+				}
+			}
+			if !globMatched {
 				continue
 			}
 			score += 5
