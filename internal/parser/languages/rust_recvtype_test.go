@@ -33,6 +33,20 @@ fn search(args: &HiArgs) -> bool { args.has_implicit_path() }
 	assert.Equal(t, "HiArgs", recvTypeOfCall(result.Edges, "main.rs::search"))
 }
 
+// A lifetime on a reference is not part of the receiver's type name.
+func TestRsExtractor_LifetimeReferenceReceiverType(t *testing.T) {
+	for _, param := range []string{"&'a HiArgs", "&'a mut HiArgs", "&'static HiArgs"} {
+		src := []byte(`struct HiArgs {}
+impl HiArgs { fn has_implicit_path(&self) -> bool { true } }
+fn search<'a>(args: ` + param + `) -> bool { args.has_implicit_path() }
+`)
+		e := NewRustExtractor()
+		result, err := e.Extract("main.rs", src)
+		require.NoError(t, err)
+		assert.Equal(t, "HiArgs", recvTypeOfCall(result.Edges, "main.rs::search"), param)
+	}
+}
+
 // A self selector call binds to the enclosing impl type via the self scope.
 func TestRsExtractor_SelfReceiverType(t *testing.T) {
 	src := []byte(`struct Foo {}

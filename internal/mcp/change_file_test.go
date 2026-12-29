@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,6 +82,53 @@ func TestChangeFileDetectScopesBeforeFreshnessAndImpact(t *testing.T) {
 	assertTarget("compare")
 	res := changeFileCall(t, s, "detect", "target.go", map[string]any{"scope": "compare", "base_ref": "no-such-ref"})
 	require.True(t, res.IsError, "a failed diff cannot establish a clean file")
+}
+
+func TestChangeFileRustVerus(t *testing.T) {
+	s, root := newRelationFixture(t)
+	const checked = `verus! {
+    pub open spec fn agrees(x: u64) -> bool {
+        x =~= 1
+    }
+    spec fn check(x: u64) -> bool { agrees(x) }
+}`
+	const unsupported = "verus!(spec fn hidden() -> bool { true });"
+	writeUnindexed(t, root, "lib.rs", checked)
+	writeUnindexed(t, root, "other.rs", unsupported)
+	checkoutMutationGit(t, root, "add", ".")
+	checkoutMutationGit(t, root, "commit", "-qm", "initial declarations")
+	paths := []string{
+		writeUnindexed(t, root, "lib.rs", strings.Replace(checked, "=~= 1", "=~= 2", 1)),
+		writeUnindexed(t, root, "other.rs", strings.Replace(unsupported, "true", "false", 1)),
+	}
+	_, err := s.indexer.IncrementalReindexPaths(root, paths)
+	require.NoError(t, err)
+	call := func(op, file string) map[string]any {
+		t.Helper()
+		res := changeFileCall(t, s, op, file, nil)
+		require.False(t, res.IsError, toolResultText(res))
+		return unmarshalResult(t, res)
+	}
+	detected := call("detect", "lib.rs")
+	require.Contains(t, detected["impact_seed_ids"], "lib.rs::agrees")
+	require.Contains(t, fmt.Sprint(detected["by_depth"]), "lib.rs::check")
+	require.NotContains(t, detected, "partial_files")
+
+	res := callChangeTool(t, s.handleVerifyChange, "verify_change", map[string]any{
+		"changes": `[{"symbol_id":"lib.rs::agrees","new_signature":"fn agrees(x: u64, limit: u64) -> bool"}]`,
+	})
+	var verified analysis.VerifyResult
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(res)), &verified))
+	require.Len(t, verified.Violations, 1, "%+v", verified)
+	require.Equal(t, "lib.rs::check", verified.Violations[0].SymbolID)
+
+	for _, op := range []string{"impact", "detect"} {
+		partial := call(op, "other.rs")
+		require.Equal(t, false, partial["complete"], op)
+		require.Equal(t, "UNKNOWN", partial["risk"], op)
+		require.Contains(t, partial["partial_files"], "other.rs")
+		require.Contains(t, partial["summary"], "Verus")
+	}
 }
 
 func TestChangeFileDetectUntrackedBeyondCap(t *testing.T) {

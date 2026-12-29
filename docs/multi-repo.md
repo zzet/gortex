@@ -425,7 +425,9 @@ commit has a different `go.mod`, `go.sum` or `go.work` than the new commit, in
 any folder. When that rules out a layer that was close enough, the daemon log
 and `recent_attempts` in the JSON status say so, except for another checkout's
 layer from a different configuration, which is passed over without a record.
-Every route flip is a
+A checkout stays on the base its layer was built over when the primary moves on;
+its next commit after merging the new main is built over the new base, once that
+is at least as close and as complete as the old one. Every route flip is a
 compare-and-set on the route's epoch, so a coordinator that loses the race
 supersedes what it built and reschedules.
 `gortex repos set-primary` moves the primary; every automatic
@@ -571,7 +573,10 @@ janitor.
 **Builds wait for warmup.** A warm restart brings everything back at once: the
 warmup tail re-resolves the graph while every automatic checkout the catalog
 remembers wants its two layers built, all through one store writer. Build work
-is therefore held until warmup completes. Nothing else is: registration,
+is therefore held until warmup completes, or until the committed base of the
+build's own repository family is published: worktrees and ref views of a ready
+family do not wait for other repositories. A ref view whose graph has no
+published base waits for the end of warmup. Nothing else is held: registration,
 catalog seeding, route reads and serving a generation that is already published
 never consult the gate. A repository answers graph calls once warmup registers
 it; until then its sessions get `repo_loading` (see
@@ -580,7 +585,8 @@ because its primary was not registered yet is started when that primary
 registers, not at the janitor's next pass. Held work is not dropped either — a coordinator cycle
 reschedules onto the gate's own wake, and a ref view's build keeps its claim, so
 the selection that made it still gets a token to poll and later selections
-coalesce onto the same one.
+coalesce onto the same one. The answer says
+[what the build waits for](mcp.md#freshness-rider).
 
 ### Contract analysis in linked worktrees
 
@@ -792,9 +798,9 @@ Scoped tool responses carry a `scope_applied` meta field plus a one-line widen h
   - Entry lookup respects `exports` keys, wildcard subpaths and `null` blocks. It probes the selected `import`/`default` target first, then a `types` condition when that file is not indexed. Without `exports`, it tries `types`, `main` and directory indexes. Unsupported-condition subpaths never guess a directory target.
   - Bare calls use the caller file's named import binding, including its local alias, not another same-named function anywhere in the provider. A per-binding import links to a symbol marked public by the extractor; otherwise it stays at `external::<specifier>::<name>` with its `npm_import` marker and creates no call binding. Linked imports retain their specifier, survive provider eviction as external imports, and are rechecked by whole-graph resolution.
   - **Limits:** Build-output-only entries, such as `main` and `types` pointing into excluded `dist/`, stay external unless an indexed target is declared. Gortex does not infer `src/` from `dist/`. The importing repository's own packages, `npm:` aliases and workspace paths that escape the repository are not linked by this pass. Sibling dependencies declared with `file:`, `link:` or `portal:` are not supported. Default-import bare calls have no exact binding evidence yet and stay unresolved. After an upgrade, JavaScript and TypeScript files are re-extracted once (extractor version 2), so existing imports acquire the specifier and alias metadata; their links appear after that pass. Namespace member calls, CommonJS `require` calls and package re-exports are not linked by this npm import pass. Export targets without `./` are accepted leniently, as in workspace resolution, even though Node rejects them. Call binding is file-scoped: a parameter or local callable with the imported name can bind to the import.
-  - Go package-selector calls such as `library.Hello()` use tracked roots' `go.mod` module paths, not checkout names. An import of `example.org/library/sub` can bind to `<provider>/sub/file.go::Hello` even when the provider prefix is `b`.
+  - Go package-selector calls such as `library.Hello()` use the module paths in tracked repositories' `go.mod` files, not checkout names. An import of `example.org/library/sub` can bind to `<provider>/sub/file.go::Hello` even when the provider prefix is `b`. A nested module's path doesn't have to start with the root module's: `k8s.io/api/core/v1` binds to `<provider>/staging/src/k8s.io/api/core/v1`.
   - Precise own-module, vendor and staging paths take priority. Otherwise the longest matching module path wins. A primary/non-worktree checkout wins a tie with dedicated worktree copies; ties between independent primary checkouts are refused. Cross-workspace calls still require the caller's `cross_workspace_deps` declaration.
   - A cross-repo module binding carries confidence `0.6` and origin `ast_inferred`. It is a source hint, not proof that the tracked checkout matches the required version. The edge retains its symbol-bearing import identity so provider edits and full reindexes can rebind it without editing the caller. Module-map changes re-check existing bindings.
-  - **Limits:** Only root `go.mod` identities are used; nested modules and `go.work` selection are not resolved. Required versions and module/version replacements are not verified. A local `replace` whose destination is untracked prevents module-path binding instead of selecting another checkout with the same module name. Tracked local replacements remain source hints, not full Go build-list resolution. Calls on values typed from another module, such as `client.Do()` for a `library.Client`, can remain `unresolved::*.Do`; receiver-type linking is not implemented here.
+  - **Limits:** `go.work` selection is not resolved. Nested modules in `testdata`, `vendor` and folders that start with `.` or `_` are ignored, as the go command does. Required versions and module/version replacements are not verified. A local `replace` whose destination is untracked prevents module-path binding instead of selecting another checkout with the same module name. Tracked local replacements remain source hints, not full Go build-list resolution. Calls on values typed from another module, such as `client.Do()` for a `library.Client`, can remain `unresolved::*.Do`; receiver-type linking is not implemented here.
 - **Impact analysis** — `explain_change_impact`, `verify_change`, and `get_test_targets` follow cross-repo edges automatically, grouping results by repository.
 - **Shared repos** — the same repo can appear in multiple projects with different reference tags. It's indexed once and shared across projects.

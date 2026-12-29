@@ -71,6 +71,6 @@ func TestNoirSaveOfRepeatedFnMatchesAFreshIndex(t *testing.T) {
 
 func TestNoirExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	require.Equal(t, "noir", ExtractorLangForFile("src/main.nr"))
-	require.Contains(t, merkleSaltFor("src/main.nr"), "|noir@2")
+	require.Contains(t, merkleSaltFor("src/main.nr"), "|noir@3")
 	require.Contains(t, ExtractorVersionStaleLangs(snapshotJSON(t, nil, "noir")), "noir")
 }

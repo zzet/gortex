@@ -2686,7 +2686,8 @@ func (g *Graph) addNodeLocked(s *shard, n *Node) {
 // keepSharedNodeCopy reports that prev, not n, stays the row of a shared
 // registry node two different files emit: an annotation
 // (`annotation::<lang>::<name>`, Meta["synthetic"]) or a string literal
-// (`string::error_msg::…`, `string::log_message::…`, KindString). A
+// (`string::error_msg::…`, `string::log_message::…`, KindString), a license
+// (`license::<spdx>`) or a CODEOWNERS owner (`team::<owner>`). A
 // declaration's ID embeds its file, so only such nodes arrive from several
 // files, each copy stamped with its own file and line; parse workers add them
 // in whatever order they finish, so "the last add wins" made the stored copy —
@@ -2702,7 +2703,7 @@ func keepSharedNodeCopy(prev, n *Node) bool {
 	if prev.Kind != n.Kind {
 		return false
 	}
-	if n.Kind != KindString {
+	if n.Kind != KindString && n.Kind != KindLicense && n.Kind != KindTeam {
 		prevSynthetic, _ := prev.Meta["synthetic"].(bool)
 		nSynthetic, _ := n.Meta["synthetic"].(bool)
 		if !prevSynthetic || !nSynthetic {
@@ -4516,11 +4517,12 @@ func (g *Graph) StructuralParentEdges() []StructuralParentEdgeRow {
 			continue
 		}
 		out = append(out, StructuralParentEdgeRow{
-			FromID:   from.ID,
-			ToID:     to.ID,
-			FromKind: from.Kind,
-			ToKind:   to.Kind,
-			Origin:   e.Origin,
+			FromID:       from.ID,
+			ToID:         to.ID,
+			FromKind:     from.Kind,
+			ToKind:       to.Kind,
+			FromLanguage: from.Language,
+			Origin:       e.Origin,
 		})
 	}
 	return out

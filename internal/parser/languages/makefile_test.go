@@ -97,3 +97,38 @@ func TestMakefileExtractor_RecipeCallEdges(t *testing.T) {
 		}
 	}
 }
+
+func TestMakefileExtractor_MakeCallWithOptions(t *testing.T) {
+	for cmd, linked := range map[string]bool{
+		"$(MAKE) --no-print-directory build":     true,
+		"$(MAKE) V=1 build":                      true,
+		"${MAKE} -s CC=gcc FLAGS=\"-O2\" build":  true,
+		"make -j4 build":                         true,
+		"make -j 4 build":                        true,
+		"$(MAKE) -C sub build":                   false,
+		"$(MAKE) -sC sub build":                  false,
+		"$(MAKE) --directory=sub build":          false,
+		"make -f other.mk build":                 false,
+		"make --file other.mk build":             false,
+		"$(MAKE) FLAGS=\"-O2 build\" clean":      false,
+		"$(MAKE) DEPS=$(filter-out build x) all": false,
+		"$(MAKE) -s; build -f out":               false,
+		"$(MAKE) -s| build":                      false,
+		"$(MAKE) V=1&& build":                    false,
+		"make-docs --fast build":                 false,
+	} {
+		src := "all:\n\t" + cmd + "\n\nbuild:\n\tgo build ./...\n"
+		result, err := NewMakefileExtractor().Extract("Makefile", []byte(src))
+		require.NoError(t, err)
+
+		calls := edgesOfKind(result.Edges, graph.EdgeCalls)
+		if !linked {
+			assert.Empty(t, calls, cmd)
+			continue
+		}
+		if assert.Len(t, calls, 1, cmd) {
+			assert.Equal(t, "Makefile::all", calls[0].From, cmd)
+			assert.Equal(t, "Makefile::build", calls[0].To, cmd)
+		}
+	}
+}

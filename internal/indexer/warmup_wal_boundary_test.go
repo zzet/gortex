@@ -24,7 +24,7 @@ func TestWarmupWALBoundaryRefusesBeforeChunkReadsOrWrites(t *testing.T) {
 		return context.Canceled
 	}
 	_, reparsed, failed, _ := idx.reindexIncrementalStalePass(
-		[]string{"must-not-read.go"}, &reparsePendingEnrichmentBatch{}, false,
+		[]string{"must-not-read.go"}, &reparsePendingEnrichmentBatch{}, false, nil,
 	)
 	require.Equal(t, 1, calls)
 	require.ErrorIs(t, idx.contractRestatementErr, context.Canceled)

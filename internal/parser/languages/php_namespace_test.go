@@ -236,3 +236,19 @@ class C extends User {}
 	assert.Equal(t, `App\Web\User`, fqn,
 		"a function import must not qualify a class reference")
 }
+
+// `?` marks a type as nullable and is not part of the class name.
+func TestPHPNamespace_NullableTypeFullName(t *testing.T) {
+	_, edges := phpExtract(t, "src/Web/C.php", `<?php
+namespace App\Http;
+
+class C {
+    public function show(?\App\Models\User $u): void {
+        $u->save();
+    }
+}
+`)
+	fqn, found := phpTargetFQN(edges, graph.EdgeTypedAs, "User")
+	require.True(t, found)
+	assert.Equal(t, `App\Models\User`, fqn)
+}

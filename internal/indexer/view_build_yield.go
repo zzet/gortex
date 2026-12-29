@@ -43,7 +43,10 @@ type backgroundLaneYield struct {
 	withdraw    func()
 	committed   bool
 	yielded     bool
-	paused      bool // Set only by the watcher abort while a captured payload is checked.
+	// held: the work finishes the part it is at before it gives way. wanted: an
+	// interactive build has asked meanwhile (endLaneHold).
+	held, wanted bool
+	paused       bool // Set only by the watcher abort while a captured payload is checked.
 	// next is a rearmed yield sharing this cycle's cancellation context. Old
 	// contexts still reach the current commit point through this delegation.
 	next *backgroundLaneYield
@@ -56,20 +59,29 @@ type buildCommitPointKey struct{}
 
 // armBackgroundLaneYield arms cooperative preemption for the background work
 // holding gate's lane. It returns ctx unchanged and a nil yield (whose methods
-// are no-ops) when the gate arms nothing: the holder is interactive, the work
-// has already yielded maxViewBuildYields times, or the caller does not hold
-// the lane. Otherwise the returned context is canceled when an interactive
-// build starts waiting, and it carries the commit point a build reaches
-// through reachBuildCommitPoint. The caller must call close when its cycle
-// ends.
+// are no-ops) when the gate arms nothing: the holder is interactive, or the
+// caller does not hold the lane. Otherwise the returned context is canceled when
+// an interactive build starts waiting, and it carries the commit point a build
+// reaches through reachBuildCommitPoint. The caller must call close when its
+// cycle ends.
+//
+// Work that has yielded maxViewBuildYields times, or that got this turn only by
+// waiting too long, first finishes a part that a later turn can go on from
+// (endLaneHold). Stopped before that, it would start over every time.
 func armBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, yields int) (context.Context, *backgroundLaneYield) {
-	yield, withdraw := gate.NoteYieldable(yields)
+	held := yields >= maxViewBuildYields
+	yield, withdraw := gate.NoteYieldable(0)
+	if yield == nil {
+		// The first call of a turn won by waiting arms nothing, the second does.
+		held = true
+		yield, withdraw = gate.NoteYieldable(0)
+	}
 	if yield == nil {
 		withdraw()
 		return ctx, nil
 	}
 	ctx, cancelCause := context.WithCancelCause(ctx)
-	y := &backgroundLaneYield{cancelCause: cancelCause, withdraw: withdraw, stop: make(chan struct{})}
+	y := &backgroundLaneYield{cancelCause: cancelCause, withdraw: withdraw, held: held, stop: make(chan struct{})}
 	go func() {
 		select {
 		case <-yield:
@@ -91,18 +103,55 @@ func (c *CheckoutCoordinator) withLogWait(ctx context.Context) context.Context {
 	})
 }
 
-// fire cancels the holder's work unless its yield is paused or committed.
+// fire cancels the holder's work unless its yield is paused or committed. Work
+// that is held is canceled when the hold ends.
 func (y *backgroundLaneYield) fire() {
 	y.mu.Lock()
 	defer y.mu.Unlock()
+	if y.next != nil {
+		y.next.fire()
+		return
+	}
 	if y.committed || y.yielded || y.paused {
 		return
 	}
+	if y.held {
+		y.wanted = true
+		return
+	}
+	y.stopLocked()
+}
+
+func (y *backgroundLaneYield) stopLocked() {
 	y.yielded = true
 	if y.cancelCause != nil {
 		y.cancelCause(errBackgroundLaneYield)
 	} else if y.cancel != nil {
 		y.cancel()
+	}
+}
+
+func (y *backgroundLaneYield) following() *backgroundLaneYield {
+	y.mu.Lock()
+	defer y.mu.Unlock()
+	return y.next
+}
+
+// hold lets work that has left the lane finish the part it is at once it is back
+// (endLaneHold).
+func (y *backgroundLaneYield) hold() {
+	y.mu.Lock()
+	y.held = true
+	y.mu.Unlock()
+}
+
+// giveUp cancels work that has left the lane, which fire no longer does. Work
+// that is back in the lane has a next yield and goes on.
+func (y *backgroundLaneYield) giveUp() {
+	y.mu.Lock()
+	defer y.mu.Unlock()
+	if y.next == nil && !y.yielded {
+		y.stopLocked()
 	}
 }
 
@@ -129,6 +178,22 @@ func (y *backgroundLaneYield) commit() bool {
 		y.withdraw()
 	}
 	return true
+}
+
+// endLaneHold is called by a build that has finished a part which a later turn
+// goes on from: from here it gives way again, at once if it was asked to.
+func endLaneHold(ctx context.Context) {
+	y, _ := ctx.Value(buildCommitPointKey{}).(*backgroundLaneYield)
+	for y != nil {
+		y.mu.Lock()
+		y.held = false
+		wanted, next := y.wanted, y.next
+		y.mu.Unlock()
+		if wanted {
+			y.fire()
+		}
+		y = next
+	}
 }
 
 // Yielded reports whether the work was canceled to give the lane up.
@@ -171,12 +236,19 @@ func rearmBackgroundLaneYield(ctx context.Context, gate *ViewBuildGate, previous
 	if previous == nil || !previous.commit() {
 		return previous, ctx.Err()
 	}
+	previous.mu.Lock()
+	held := previous.held
+	previous.mu.Unlock()
 	yield, withdraw := gate.NoteYieldable(0)
+	if yield == nil && held {
+		yield, withdraw = gate.NoteYieldable(0)
+	}
 	if yield == nil {
 		withdraw()
 		return previous, nil
 	}
 	next := &backgroundLaneYield{
+		held:        held,
 		cancel:      previous.cancel,
 		cancelCause: previous.cancelCause,
 		withdraw:    withdraw,
@@ -213,6 +285,8 @@ func reachBuildCommitPoint(ctx context.Context) {
 	}
 	if y, _ := ctx.Value(buildCommitPointKey{}).(*backgroundLaneYield); y != nil {
 		y.commit()
+		// What the same cycle builds after this layer is not held.
+		endLaneHold(ctx)
 	}
 	if a, _ := ctx.Value(byteMutationAttemptKey{}).(*byteMutationAttempt); a != nil {
 		a.commit()

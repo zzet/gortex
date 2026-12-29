@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 
 	"github.com/go-viper/mapstructure/v2"
-	"github.com/google/renameio"
 	"gopkg.in/yaml.v3"
 
 	"github.com/zzet/gortex/internal/llm"
@@ -28,8 +27,8 @@ var (
 	// repository view is published (see repoView).
 	globalConfigMu sync.Mutex
 	// globalConfigWriteFile is a test seam around atomic replacement. Production
-	// always points at renameio.WriteFile.
-	globalConfigWriteFile = renameio.WriteFile
+	// always points at platform.WriteFileAtomic.
+	globalConfigWriteFile = platform.WriteFileAtomic
 
 	// projectNameRe matches valid project names: alphanumeric, hyphens, underscores.
 	projectNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)

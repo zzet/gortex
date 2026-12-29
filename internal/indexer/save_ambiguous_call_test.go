@@ -44,6 +44,7 @@ func ambiguousCallIndexer(t *testing.T, repos ...config.RepoEntry) (*MultiIndexe
 	reg.Register(languages.NewKotlinExtractor())
 	reg.Register(languages.NewJavaExtractor())
 	reg.Register(languages.NewScalaExtractor())
+	reg.Register(languages.NewPythonExtractor())
 	mi := NewMultiIndexer(store, reg, search.NewNull(), manager, zap.NewNop())
 	t.Cleanup(func() { require.NoError(t, mi.Close(context.Background())) })
 	_, err = mi.IndexAll()
@@ -321,4 +322,74 @@ func TestSaveMovesTheValueOfAMethod(t *testing.T) {
 	r.save(map[string]string{"fill.go": linkOther, "moved.go": fill})
 	r.requireEdge("repo/use.go::Use -references-> repo/moved.go::Box.Fill")
 	r.requireFresh()
+}
+
+// Two folders have a type of the same name, and the caller's file imports one of them
+// or neither. An index, a start and a save of the caller agree that a type which the
+// file can't see isn't meant, and that a bare Python name is no function of another file.
+func TestSaveAndStartDoNotGuessBetweenTypesOfOneName(t *testing.T) {
+	for _, tc := range []struct {
+		name, caller, file, text, save string
+		files                          map[string]string
+		// The line of each call and its target after a start and after a save, "" if it stays open.
+		want map[int]string
+	}{
+		{
+			name: "go", caller: "repo/run/run.go::Run", file: "run/run.go",
+			text: "package run\n\nimport \"example.org/missing\"\n\nfunc Run() {\n\ts := missing.NewServer()\n\ts.Halt()\n}\n",
+			save: "\nfunc Added() {}\n",
+			files: map[string]string{
+				"go.mod":         "module example.com/app\n\ngo 1.22\n",
+				"fake/server.go": "package fake\n\ntype Server struct{}\n\nfunc (*Server) Halt() {}\n",
+				"real/server.go": "package real\n\ntype Server struct{}\n\nfunc (*Server) Halt() {}\n",
+			},
+			want: map[int]string{7: ""},
+		},
+		{
+			name: "python", caller: "repo/tests/test_run.py::test_run", file: "tests/test_run.py",
+			text: "from pkg.nodes import Node\n\n\ndef test_run(session: Session):\n    n = Node()\n    n.attach(1)\n    session.flush_all()\n    meth(n)\n",
+			save: "\n\ndef added():\n    pass\n",
+			files: map[string]string{
+				"pkg/__init__.py":   "",
+				"pkg/nodes.py":      "class Node:\n    def attach(self, x):\n        return x\n",
+				"other/nodes.py":    "class Node:\n    def attach(self, x):\n        return -x\n",
+				"other/session.py":  "class Session:\n    def flush_all(self):\n        return 1\n",
+				"more/session.py":   "class Session:\n    def flush_all(self):\n        return 2\n",
+				"other/dispatch.py": "def meth(x):\n    return x\n",
+			},
+			want: map[int]string{6: "repo/pkg/nodes.py::Node.attach", 7: "", 8: ""},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for file, text := range tc.files {
+				writeFileMk(t, filepath.Join(root, filepath.FromSlash(file)), text)
+			}
+			path := filepath.Join(root, filepath.FromSlash(tc.file))
+			writeFileMk(t, path, tc.text)
+			mi, store := ambiguousCallIndexer(t, config.RepoEntry{Name: "repo", Path: root})
+			check := func(t *testing.T) {
+				t.Helper()
+				got := callTargets(store, tc.caller)
+				for line, want := range tc.want {
+					require.Contains(t, got, line)
+					if want == "" {
+						require.True(t, graph.IsUnresolvedTarget(got[line]), "line %d bound to %s", line, got[line])
+					} else {
+						require.Equal(t, want, got[line])
+					}
+				}
+			}
+			t.Run("save", func(t *testing.T) {
+				writeFile(t, path, tc.text+tc.save)
+				_, err := mi.IncrementalReindexRepo("repo", []string{path})
+				require.NoError(t, err)
+				check(t)
+			})
+			t.Run("start", func(t *testing.T) {
+				require.NoError(t, mi.RunPreEnrichResolve(t.Context(), nil, nil))
+				check(t)
+			})
+		})
+	}
 }

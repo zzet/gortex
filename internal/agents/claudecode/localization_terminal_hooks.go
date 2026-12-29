@@ -33,7 +33,10 @@ const (
 		pluginMCPToolPrefix + "edit_file|" +
 		pluginMCPToolPrefix + "write_file|" +
 		pluginMCPToolPrefix + "edit_symbol|" +
-		pluginMCPToolPrefix + "batch_edit"
+		pluginMCPToolPrefix + "batch_edit|" +
+		// Native edits are watched in every mode too: the hook names the calls
+		// an edit broke, which is a finding rather than graph enrichment.
+		"Edit|Write|MultiEdit"
 )
 
 func desiredPostToolUseMatcher(mode string) string {

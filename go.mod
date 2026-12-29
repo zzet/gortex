@@ -6,8 +6,6 @@ require (
 	github.com/alexaandru/go-sitter-forest/ada v1.9.0
 	github.com/alexaandru/go-sitter-forest/agda v1.9.0
 	github.com/alexaandru/go-sitter-forest/aiken v1.9.0
-	github.com/alexaandru/go-sitter-forest/al v1.9.14
-	github.com/alexaandru/go-sitter-forest/apex v1.9.8
 	github.com/alexaandru/go-sitter-forest/asciidoc v1.9.2
 	github.com/alexaandru/go-sitter-forest/astro v1.9.3
 	github.com/alexaandru/go-sitter-forest/awk v1.9.2
@@ -15,7 +13,6 @@ require (
 	github.com/alexaandru/go-sitter-forest/bibtex v1.9.3
 	github.com/alexaandru/go-sitter-forest/bicep v1.9.1
 	github.com/alexaandru/go-sitter-forest/bitbake v1.9.1
-	github.com/alexaandru/go-sitter-forest/blade v1.9.3
 	github.com/alexaandru/go-sitter-forest/c3 v1.9.25
 	github.com/alexaandru/go-sitter-forest/caddy v1.9.0
 	github.com/alexaandru/go-sitter-forest/capnp v1.9.0
@@ -23,15 +20,11 @@ require (
 	github.com/alexaandru/go-sitter-forest/cel v1.9.0
 	github.com/alexaandru/go-sitter-forest/circom v1.9.1
 	github.com/alexaandru/go-sitter-forest/clarity v1.9.5
-	github.com/alexaandru/go-sitter-forest/clojure v1.9.1
-	github.com/alexaandru/go-sitter-forest/cmake v1.9.5
-	github.com/alexaandru/go-sitter-forest/cobol v1.9.1
 	github.com/alexaandru/go-sitter-forest/commonlisp v1.9.1
 	github.com/alexaandru/go-sitter-forest/cooklang v1.9.0
 	github.com/alexaandru/go-sitter-forest/crystal v1.9.29
 	github.com/alexaandru/go-sitter-forest/cuda v1.9.1
 	github.com/alexaandru/go-sitter-forest/cue v1.9.1
-	github.com/alexaandru/go-sitter-forest/d v1.9.0
 	github.com/alexaandru/go-sitter-forest/dataweave v1.9.0
 	github.com/alexaandru/go-sitter-forest/dbml v1.9.0
 	github.com/alexaandru/go-sitter-forest/desktop v1.9.4
@@ -45,23 +38,17 @@ require (
 	github.com/alexaandru/go-sitter-forest/editorconfig v1.9.2
 	github.com/alexaandru/go-sitter-forest/effekt v1.9.0
 	github.com/alexaandru/go-sitter-forest/eiffel v1.9.4
-	github.com/alexaandru/go-sitter-forest/elisp v1.9.0
 	github.com/alexaandru/go-sitter-forest/elm v1.9.1
 	github.com/alexaandru/go-sitter-forest/elvish v1.9.0
-	github.com/alexaandru/go-sitter-forest/erlang v1.9.7
 	github.com/alexaandru/go-sitter-forest/fennel v1.9.1
 	github.com/alexaandru/go-sitter-forest/firrtl v1.9.0
 	github.com/alexaandru/go-sitter-forest/fish v1.9.2
-	github.com/alexaandru/go-sitter-forest/fortran v1.9.13
-	github.com/alexaandru/go-sitter-forest/fsharp v1.9.3
-	github.com/alexaandru/go-sitter-forest/gdscript v1.9.6
 	github.com/alexaandru/go-sitter-forest/gdshader v1.9.0
 	github.com/alexaandru/go-sitter-forest/gherkin v1.9.0
 	github.com/alexaandru/go-sitter-forest/git_config v1.9.3
 	github.com/alexaandru/go-sitter-forest/gitattributes v1.9.1
 	github.com/alexaandru/go-sitter-forest/gitcommit v1.9.4
 	github.com/alexaandru/go-sitter-forest/gitignore v1.9.0
-	github.com/alexaandru/go-sitter-forest/gleam v1.9.9
 	github.com/alexaandru/go-sitter-forest/glimmer v1.9.0
 	github.com/alexaandru/go-sitter-forest/glsl v1.9.1
 	github.com/alexaandru/go-sitter-forest/gn v1.9.0
@@ -79,7 +66,6 @@ require (
 	github.com/alexaandru/go-sitter-forest/hack v1.9.1
 	github.com/alexaandru/go-sitter-forest/haml v1.9.9
 	github.com/alexaandru/go-sitter-forest/hare v1.9.0
-	github.com/alexaandru/go-sitter-forest/haskell v1.9.2
 	github.com/alexaandru/go-sitter-forest/haxe v1.9.0
 	github.com/alexaandru/go-sitter-forest/heex v1.9.3
 	github.com/alexaandru/go-sitter-forest/hjson v1.9.0
@@ -93,13 +79,11 @@ require (
 	github.com/alexaandru/go-sitter-forest/ispc v1.9.1
 	github.com/alexaandru/go-sitter-forest/janet v1.9.2
 	github.com/alexaandru/go-sitter-forest/jasmin v1.9.0
-	github.com/alexaandru/go-sitter-forest/jinja v1.9.6
 	github.com/alexaandru/go-sitter-forest/jq v1.9.1
 	github.com/alexaandru/go-sitter-forest/json5 v1.9.0
 	github.com/alexaandru/go-sitter-forest/jsonc v1.9.0
 	github.com/alexaandru/go-sitter-forest/jsonnet v1.9.1
 	github.com/alexaandru/go-sitter-forest/jule v1.9.4
-	github.com/alexaandru/go-sitter-forest/julia v1.9.10
 	github.com/alexaandru/go-sitter-forest/just v1.9.6
 	github.com/alexaandru/go-sitter-forest/kcl v1.9.3
 	github.com/alexaandru/go-sitter-forest/kconfig v1.9.2
@@ -109,7 +93,6 @@ require (
 	github.com/alexaandru/go-sitter-forest/latex v1.9.2
 	github.com/alexaandru/go-sitter-forest/ledger v1.9.5
 	github.com/alexaandru/go-sitter-forest/linkerscript v1.9.0
-	github.com/alexaandru/go-sitter-forest/liquid v1.9.3
 	github.com/alexaandru/go-sitter-forest/llvm v1.9.2
 	github.com/alexaandru/go-sitter-forest/luau v1.9.1
 	github.com/alexaandru/go-sitter-forest/matlab v1.9.4
@@ -118,22 +101,18 @@ require (
 	github.com/alexaandru/go-sitter-forest/mlir v1.9.1
 	github.com/alexaandru/go-sitter-forest/moonbit v1.9.26
 	github.com/alexaandru/go-sitter-forest/motoko v1.9.0
-	github.com/alexaandru/go-sitter-forest/move v1.9.3
 	github.com/alexaandru/go-sitter-forest/mustache v1.9.0
 	github.com/alexaandru/go-sitter-forest/nftables v1.9.0
 	github.com/alexaandru/go-sitter-forest/nickel v1.9.2
 	github.com/alexaandru/go-sitter-forest/nim v1.9.1
 	github.com/alexaandru/go-sitter-forest/ninja v1.9.0
-	github.com/alexaandru/go-sitter-forest/nix v1.9.4
 	github.com/alexaandru/go-sitter-forest/norg v1.9.0
 	github.com/alexaandru/go-sitter-forest/nu v1.9.34
-	github.com/alexaandru/go-sitter-forest/objc v1.9.1
 	github.com/alexaandru/go-sitter-forest/ocamllex v1.9.2
 	github.com/alexaandru/go-sitter-forest/odin v1.9.2
 	github.com/alexaandru/go-sitter-forest/pascal v1.9.2
 	github.com/alexaandru/go-sitter-forest/passwd v1.9.0
 	github.com/alexaandru/go-sitter-forest/pem v1.9.0
-	github.com/alexaandru/go-sitter-forest/perl v1.9.9
 	github.com/alexaandru/go-sitter-forest/pgn v1.9.0
 	github.com/alexaandru/go-sitter-forest/pioasm v1.9.1
 	github.com/alexaandru/go-sitter-forest/pkl v1.9.6
@@ -141,26 +120,21 @@ require (
 	github.com/alexaandru/go-sitter-forest/po v1.9.0
 	github.com/alexaandru/go-sitter-forest/poe_filter v1.9.2
 	github.com/alexaandru/go-sitter-forest/pony v1.9.0
-	github.com/alexaandru/go-sitter-forest/powershell v1.9.5
 	github.com/alexaandru/go-sitter-forest/prisma v1.9.2
 	github.com/alexaandru/go-sitter-forest/promql v1.9.1
 	github.com/alexaandru/go-sitter-forest/properties v1.9.2
 	github.com/alexaandru/go-sitter-forest/prql v1.9.1
 	github.com/alexaandru/go-sitter-forest/psv v1.9.0
-	github.com/alexaandru/go-sitter-forest/pug v1.9.1
 	github.com/alexaandru/go-sitter-forest/puppet v1.9.1
 	github.com/alexaandru/go-sitter-forest/purescript v1.9.0
 	github.com/alexaandru/go-sitter-forest/qbe v1.9.0
 	github.com/alexaandru/go-sitter-forest/ql v1.9.0
 	github.com/alexaandru/go-sitter-forest/quint v1.9.1
-	github.com/alexaandru/go-sitter-forest/r v1.9.6
-	github.com/alexaandru/go-sitter-forest/racket v1.9.1
 	github.com/alexaandru/go-sitter-forest/ralph v1.9.0
 	github.com/alexaandru/go-sitter-forest/razor v1.9.3
 	github.com/alexaandru/go-sitter-forest/rbs v1.9.1
 	github.com/alexaandru/go-sitter-forest/rego v1.9.0
 	github.com/alexaandru/go-sitter-forest/requirements v1.9.1
-	github.com/alexaandru/go-sitter-forest/rescript v1.9.1
 	github.com/alexaandru/go-sitter-forest/robot v1.9.4
 	github.com/alexaandru/go-sitter-forest/roc v1.9.6
 	github.com/alexaandru/go-sitter-forest/ron v1.9.0
@@ -171,7 +145,6 @@ require (
 	github.com/alexaandru/go-sitter-forest/smithy v1.9.2
 	github.com/alexaandru/go-sitter-forest/sml v1.9.1
 	github.com/alexaandru/go-sitter-forest/snakemake v1.9.2
-	github.com/alexaandru/go-sitter-forest/solidity v1.9.3
 	github.com/alexaandru/go-sitter-forest/soql v1.9.6
 	github.com/alexaandru/go-sitter-forest/sosl v1.9.4
 	github.com/alexaandru/go-sitter-forest/sourcepawn v1.9.2
@@ -185,8 +158,6 @@ require (
 	github.com/alexaandru/go-sitter-forest/svelte v1.9.2
 	github.com/alexaandru/go-sitter-forest/sxhkdrc v1.9.1
 	github.com/alexaandru/go-sitter-forest/systemverilog v1.9.6
-	github.com/alexaandru/go-sitter-forest/tact v1.9.5
-	github.com/alexaandru/go-sitter-forest/tcl v1.9.4
 	github.com/alexaandru/go-sitter-forest/templ v1.9.6
 	github.com/alexaandru/go-sitter-forest/tera v1.9.3
 	github.com/alexaandru/go-sitter-forest/textproto v1.9.0
@@ -196,14 +167,12 @@ require (
 	github.com/alexaandru/go-sitter-forest/todotxt v1.9.0
 	github.com/alexaandru/go-sitter-forest/tsv v1.9.0
 	github.com/alexaandru/go-sitter-forest/turtle v1.9.0
-	github.com/alexaandru/go-sitter-forest/twig v1.9.0
 	github.com/alexaandru/go-sitter-forest/typespec v1.9.6
 	github.com/alexaandru/go-sitter-forest/typst v1.9.7
 	github.com/alexaandru/go-sitter-forest/usd v1.9.0
 	github.com/alexaandru/go-sitter-forest/vala v1.9.0
 	github.com/alexaandru/go-sitter-forest/vento v1.9.1
 	github.com/alexaandru/go-sitter-forest/vhdl v1.9.5
-	github.com/alexaandru/go-sitter-forest/vim v1.9.4
 	github.com/alexaandru/go-sitter-forest/vrl v1.9.0
 	github.com/alexaandru/go-sitter-forest/vue v1.9.0
 	github.com/alexaandru/go-sitter-forest/wgsl v1.9.1
@@ -219,28 +188,39 @@ require (
 	github.com/charmbracelet/bubbles v1.0.1
 	github.com/charmbracelet/bubbletea v1.3.11
 	github.com/charmbracelet/lipgloss v1.1.1
-	github.com/charmbracelet/x/ansi v0.12.1
-	github.com/coder/hnsw v0.6.1
+	github.com/charmbracelet/x/ansi v0.12.2
 	github.com/davalillo/tree-sitter-mql5 v0.2.1
+	github.com/elixir-lang/tree-sitter-elixir v0.3.6-0.20260702090814-c4f9f5a15dda
 	github.com/fwcd/tree-sitter-kotlin v0.0.0-20260411204054-55622a49bd59
-	github.com/go-viper/mapstructure/v2 v2.5.0
+	github.com/gdamore/tree-sitter-d v0.9.1
+	github.com/gleam-lang/tree-sitter-gleam v1.1.1-0.20260918091344-fa6d0d94804f
+	github.com/go-viper/mapstructure/v2 v2.6.0
 	github.com/gofrs/flock v0.13.2
 	github.com/gomlx/go-huggingface v0.4.53
 	github.com/google/go-github/v88 v88.0.0
-	github.com/google/renameio v1.0.1
 	github.com/google/uuid v1.6.0
+	github.com/gortexhq/fsnotify v1.10.2
+	github.com/gortexhq/fswatcher/v2 v2.1.1
 	github.com/gortexhq/gcx-go v0.1.0
+	github.com/gortexhq/go-tree-sitter v0.25.1
 	github.com/gortexhq/tree-sitter-dart v0.1.0
 	github.com/gortexhq/tree-sitter-dockerfile v0.1.0
+	github.com/gortexhq/tree-sitter-erlang v0.1.0
+	github.com/gortexhq/tree-sitter-fsharp v0.1.0
+	github.com/gortexhq/tree-sitter-haskell v0.1.0
 	github.com/gortexhq/tree-sitter-imba v0.1.0
+	github.com/gortexhq/tree-sitter-jinja v0.1.0
+	github.com/gortexhq/tree-sitter-julia v0.1.0
 	github.com/gortexhq/tree-sitter-markdown v0.1.0
 	github.com/gortexhq/tree-sitter-nelua v0.1.2
 	github.com/gortexhq/tree-sitter-org-mode v0.1.0
 	github.com/gortexhq/tree-sitter-protobuf v0.1.0
+	github.com/gortexhq/tree-sitter-r v0.1.0
+	github.com/gortexhq/tree-sitter-rescript v0.1.0
 	github.com/gortexhq/tree-sitter-sql v0.1.0
-	github.com/gortexhq/tree-sitter-swift v0.1.1-0.20260424235305-8dde3a3327dd
-	github.com/jackc/pgx/v5 v5.13.0
-	github.com/jedib0t/go-pretty/v6 v6.9.6
+	github.com/gortexhq/tree-sitter-swift v0.1.1-0.20261227224825-d70100e1adf9
+	github.com/jackc/pgx/v5 v5.14.0
+	github.com/jedib0t/go-pretty/v6 v6.10.0
 	github.com/knights-analytics/hugot v0.9.1
 	github.com/ledongthuc/pdf v0.0.0-20250511090121-5959a4027728
 	github.com/mark3labs/mcp-go v1.10.0
@@ -259,25 +239,23 @@ require (
 	github.com/tree-sitter-grammars/tree-sitter-lua v0.5.0
 	github.com/tree-sitter-grammars/tree-sitter-toml v0.7.0
 	github.com/tree-sitter-grammars/tree-sitter-yaml v0.7.2
-	github.com/tree-sitter/go-tree-sitter v0.25.0
 	github.com/tree-sitter/tree-sitter-bash v0.25.1
 	github.com/tree-sitter/tree-sitter-c v0.24.2
 	github.com/tree-sitter/tree-sitter-c-sharp v0.24.0
 	github.com/tree-sitter/tree-sitter-cpp v0.23.4
 	github.com/tree-sitter/tree-sitter-css v0.25.0
-	github.com/tree-sitter/tree-sitter-elixir v0.3.5
 	github.com/tree-sitter/tree-sitter-go v0.25.0
 	github.com/tree-sitter/tree-sitter-html v0.23.2
 	github.com/tree-sitter/tree-sitter-java v0.23.5
 	github.com/tree-sitter/tree-sitter-javascript v0.25.0
-	github.com/tree-sitter/tree-sitter-ocaml v0.26.0
-	github.com/tree-sitter/tree-sitter-php v0.25.2
+	github.com/tree-sitter/tree-sitter-ocaml v0.26.1-0.20260919125042-3b2e14e0697d
+	github.com/tree-sitter/tree-sitter-php v0.26.0
 	github.com/tree-sitter/tree-sitter-python v0.25.0
 	github.com/tree-sitter/tree-sitter-ruby v0.23.1
 	github.com/tree-sitter/tree-sitter-rust v0.24.2
 	github.com/tree-sitter/tree-sitter-scala v0.26.15
 	github.com/tree-sitter/tree-sitter-typescript v0.23.2
-	github.com/yalue/onnxruntime_go v1.38.0
+	github.com/yalue/onnxruntime_go v1.38.1
 	github.com/zeebo/blake3 v0.3.0
 	go.uber.org/zap v1.28.0
 	golang.org/x/image v0.49.0
@@ -300,7 +278,6 @@ require (
 	github.com/charmbracelet/colorprofile v0.4.3 // indirect
 	github.com/charmbracelet/x/cellbuf v0.0.15 // indirect
 	github.com/charmbracelet/x/term v0.2.2 // indirect
-	github.com/chewxy/math32 v1.11.2 // indirect
 	github.com/clipperhouse/displaywidth v0.11.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/dlclark/regexp2 v1.12.0 // indirect
@@ -323,11 +300,10 @@ require (
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/knights-analytics/ortgenai v0.3.6 // indirect
-	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
+	github.com/lucasb-eyer/go-colorful v1.5.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mattn/go-localereader v0.0.1 // indirect
-	github.com/mattn/go-pointer v0.0.1 // indirect
-	github.com/mattn/go-runewidth v0.0.27 // indirect
+	github.com/mattn/go-runewidth v0.0.34 // indirect
 	github.com/microsoft/onnxruntime/go v0.0.0-20261212055758-f7dc7e6c9ae7 // indirect
 	github.com/muesli/ansi v0.0.0-20230316100256-276c6243b2f6 // indirect
 	github.com/muesli/cancelreader v0.2.2 // indirect
@@ -341,8 +317,6 @@ require (
 	github.com/spf13/afero v1.15.0 // indirect
 	github.com/spf13/cast v1.10.0 // indirect
 	github.com/subosito/gotenv v1.6.0 // indirect
-	github.com/viterin/partial v1.1.0 // indirect
-	github.com/viterin/vek v0.4.3 // indirect
 	github.com/xo/terminfo v1.0.0 // indirect
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
 	github.com/zeebo/assert v1.3.0 // indirect
@@ -355,18 +329,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
-
-replace github.com/tree-sitter/tree-sitter-elixir => github.com/elixir-lang/tree-sitter-elixir v0.3.5
-
-// In-tree sharded drop-in for github.com/mattn/go-pointer. The upstream
-// guards a single map with one global RWMutex; tree-sitter's
-// Parser.ParseWithOptions hits it on every Parse, capping parser
-// throughput to one goroutine at a time. See internal/thirdparty/go-pointer.
-replace github.com/mattn/go-pointer => ./internal/thirdparty/go-pointer
-
-// Vendored copy of github.com/google/renameio v1.0.1 with an added
-// Windows implementation. Upstream v1.0.1 builds only on non-Windows
-// platforms (tempfile.go / writefile.go are `+build !windows`), which
-// blocked the Windows build because github.com/coder/hnsw imports it
-// unconditionally. See internal/thirdparty/renameio.
-replace github.com/google/renameio => ./internal/thirdparty/renameio

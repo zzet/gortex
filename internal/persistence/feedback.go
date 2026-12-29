@@ -49,7 +49,14 @@ type FeedbackStore struct {
 // The path is folded to Unicode NFC before hashing so a repo whose path
 // contains non-ASCII characters keys to the same directory whether the
 // caller passes a decomposed (macOS) or precomposed (Linux / git) form.
+//
+// A relative path gives a key that depends on the working folder. For rows
+// of no single repository pass DaemonScope or GlobalMemoryScope, whose keys
+// are always the same.
 func RepoCacheKey(repoPath string) string {
+	if key, ok := sharedKeys[repoPath]; ok {
+		return key
+	}
 	abs, err := filepath.Abs(repoPath)
 	if err != nil {
 		abs = repoPath

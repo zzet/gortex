@@ -21,7 +21,7 @@ func RustHarnessKind(name string) string {
 	switch last {
 	case "bench":
 		return "rust:bench"
-	case "test", "rstest", "test_case", "googletest":
+	case "test", "rstest", "test_case", "googletest", "quickcheck", "proptest":
 		return "rust:test"
 	}
 	if strings.HasSuffix(last, "_test") {

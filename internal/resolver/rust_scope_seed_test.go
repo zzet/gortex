@@ -138,6 +138,8 @@ func TestRustScopeSaveReadsEveryDeclarationOfAName(t *testing.T) {
 		caller := function(file, "caller")
 		nodes := []*graph.Node{
 			caller, function("demo/src/a.rs", "channel"), function("demo/src/z.rs", "channel"), method("demo/src/z.rs", "Zone", "new"),
+			frameworkTestNode("demo", file, file, graph.KindFile, file, "rust", nil),
+			frameworkTestNode("demo", "demo/src/z.rs", "demo/src/z.rs::Zone", graph.KindType, "Zone", "rust", map[string]any{"visibility": "public"}),
 		}
 		for i := range others {
 			path := fmt.Sprintf("demo/src/m%05d.rs", i)
@@ -145,7 +147,7 @@ func TestRustScopeSaveReadsEveryDeclarationOfAName(t *testing.T) {
 		}
 		store := open(t)
 		store.AddBatch(nodes, []*graph.Edge{
-			{From: caller.ID, To: "unresolved::new", Kind: graph.EdgeCalls, FilePath: file, Line: 1, Meta: map[string]any{"rust_path": "Zone::new"}},
+			{From: caller.ID, To: "unresolved::new", Kind: graph.EdgeCalls, FilePath: file, Line: 1, Meta: map[string]any{"rust_path": "crate::z::Zone::new"}},
 			{From: caller.ID, To: "unresolved::channel", Kind: graph.EdgeCalls, FilePath: file, Line: 2, Meta: map[string]any{"rust_path": "a::channel"}},
 		})
 		rep := resolveRustAfterSave(store, file)
@@ -207,5 +209,38 @@ func TestRustScopeSaveSeesAnArcImplementationElsewhere(t *testing.T) {
 		require.Contains(t, links(file), open)
 		delete(files, "demo/src/wide.rs")
 		require.Contains(t, links(file), "calls:4 demo/src/user.rs::Holder.run -> demo/src/user.rs::Job.fire")
+	})
+}
+
+func TestRustScopeSaveRefinesProvisionalOverride(t *testing.T) {
+	rustSeedStores(t, func(t *testing.T, open func(*testing.T) graph.Store) {
+		g := rustSeedGraph(t, open(t))
+		const from = "demo/src/user.rs::Square.area"
+		const want = "demo/src/shapes.rs::Area.area"
+		var edge *graph.Edge
+		for _, e := range g.GetOutEdges(from) {
+			if e.Kind == graph.EdgeOverrides {
+				edge = e
+				break
+			}
+		}
+		require.NotNil(t, edge)
+		require.Equal(t, "unresolved::Area.area", edge.To)
+		old := edge.To
+		edge.To = want
+		edge.Origin = graph.OriginASTInferred
+		edge.Meta = map[string]any{graph.MetaRustOverrideFallback: old}
+		g.ReindexEdges([]graph.EdgeReindex{{Edge: edge, OldTo: old}})
+		resolveRustAfterSave(g, "demo/src/user.rs")
+		var actual []*graph.Edge
+		for _, e := range g.GetOutEdges(from) {
+			if e.Kind == graph.EdgeOverrides {
+				actual = append(actual, e)
+			}
+		}
+		require.Len(t, actual, 1)
+		require.Equal(t, want, actual[0].To)
+		require.Equal(t, "trait_override", actual[0].Meta["rust_resolution"])
+		require.NotContains(t, actual[0].Meta, graph.MetaRustOverrideFallback)
 	})
 }

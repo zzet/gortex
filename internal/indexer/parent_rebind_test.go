@@ -14,6 +14,73 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 )
 
+// A change to the import alone must move both the parent and the method
+// it overrides. The unedited checkout must keep its own choice of parent.
+func TestImportedParentWithDuplicateName(t *testing.T) {
+	const jsBase = "export class Base { run() { return 1; } }\n"
+	const jsSub = "import { Base } from './b2';\nexport class Sub extends Base { run() { return 3; } }\n"
+	for _, tc := range []struct {
+		lang, child, path, base, sub, method string
+		kind                                 graph.EdgeKind
+	}{
+		{"typescript", "sub.ts", "b2.ts", jsBase, jsSub, "run", graph.EdgeExtends},
+		{"javascript", "sub.js", "b2.js", jsBase, jsSub, "run", graph.EdgeExtends},
+		{"python", "sub.py", "b2.py", "class Base:\n    def run(self): return 1\n",
+			"from b2 import Base\nclass Sub(Base):\n    def run(self): return 3\n", "run", graph.EdgeExtends},
+		{"go", "sub.go", "b2/base.go", "package base\ntype Base struct{}\nfunc (Base) Run() {}\n",
+			"package sub\nimport base \"example.org/m/b2\"\ntype Sub struct { base.Base }\nfunc (Sub) Run() {}\n", "Run", graph.EdgeComposes},
+	} {
+		first := func(s string) string { return strings.Replace(s, "b2", "b1", 1) }
+		tree := map[string]string{tc.path: tc.base, first(tc.path): tc.base, tc.child: tc.sub}
+		if tc.lang == "go" {
+			tree["go.mod"] = "module example.org/m\n\ngo 1.23\n"
+		}
+		check := func(t *testing.T, g graph.Reader, file string) {
+			t.Helper()
+			parent, child := "repo/"+file+"::Base", "repo/"+tc.child+"::Sub"
+			for _, pair := range []struct {
+				kind     graph.EdgeKind
+				from, to string
+			}{
+				{tc.kind, child, parent},
+				{graph.EdgeOverrides, child + "." + tc.method, parent + "." + tc.method},
+			} {
+				var targets []string
+				for _, e := range g.GetOutEdgesByNodeIDs([]string{pair.from})[pair.from] {
+					if e.Kind == pair.kind {
+						targets = append(targets, e.To)
+					}
+				}
+				require.Equalf(t, []string{pair.to}, targets, "%s %s", pair.from, pair.kind)
+			}
+		}
+		t.Run(tc.lang+"/primary", func(t *testing.T) {
+			r := newLinkRepo(t, tree)
+			check(t, r.store, tc.path)
+			// An unresolved import must fall back to the usual name ranking.
+			r.save(map[string]string{tc.child: strings.Replace(tc.sub, "b2", "missing", 1)})
+			check(t, r.store, first(tc.path))
+			r.save(map[string]string{tc.child: tc.sub})
+			check(t, r.store, tc.path)
+			r.save(map[string]string{tc.child: first(tc.sub)})
+			check(t, r.store, first(tc.path))
+			r.save(map[string]string{tc.child: tc.sub})
+			check(t, r.store, tc.path)
+		})
+		t.Run(tc.lang+"/linked", func(t *testing.T) {
+			f, _, l := mcpChainFixture(t, tree, false)
+			mcpEdit(t, l, f, func() {
+				builderWriteFile(t, f.worktree, tc.child, first(tc.sub))
+			})
+			view := chainMaterialize(t, f)
+			defer view.Close()
+			check(t, view.Reader, first(tc.path))
+			check(t, kindParityClean(t, "imported-parent", f.worktree, builderIndex), first(tc.path))
+			check(t, f.store, tc.path)
+		})
+	}
+}
+
 func TestMovedParentRebindsDerivedHierarchy(t *testing.T) {
 	const (
 		base    = "export class Base { run() { return 1; } }\n"

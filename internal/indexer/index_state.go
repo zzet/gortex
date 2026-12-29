@@ -191,15 +191,23 @@ func (idx *Indexer) persistExtractorVersion(lang string) {
 // keep their stored versions (persistRepoIndexState).
 func (idx *Indexer) reconcileRepoIndexState(ctx context.Context, rootAbs string, versionsApplied bool) {
 	prevFP := ""
+	var readErr error
 	if r, ok := graph.Store(idx.graph).(graph.RepoIndexStateReader); ok {
-		if prev, found, _ := r.GetRepoIndexState(idx.repoPrefix); found {
+		prev, found, err := r.GetRepoIndexState(idx.repoPrefix)
+		readErr = err
+		if err == nil && found {
 			prevFP = prev.WorkspaceFP
 		}
 	}
 	nodes, edges := idx.repoNodeEdgeCount()
-	if versionsApplied {
+	switch {
+	case readErr != nil:
+		// Writing now would replace the stored fingerprint with an empty one.
+		idx.logger.Warn("read repo index state failed; skipping the freshness write",
+			zap.String("repo", idx.repoPrefix), zap.Error(readErr))
+	case versionsApplied:
 		idx.persistFullRepoIndexState(nil, rootAbs, prevFP, nodes, edges)
-	} else {
+	default:
 		idx.persistRepoIndexState(nil, rootAbs, prevFP, nodes, edges)
 	}
 	// The per-commit / HEAD-move incremental path — git-watcher and poller

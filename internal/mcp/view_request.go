@@ -2793,6 +2793,7 @@ func (s *Server) attachViewRider(ctx context.Context, res *mcp.CallToolResult) *
 	// the whole read is over and the pin is still held.
 	s.markBaseCorpusChange(view)
 	fields := viewRiderFields(view)
+	applyProvenFreshness(res, fields)
 	res = mergeFreshnessResultMeta(res, fields)
 	if res != nil && res.Meta != nil {
 		if combined, ok := res.Meta.AdditionalFields["freshness"].(map[string]any); ok {
@@ -2920,10 +2921,15 @@ func viewRiderFields(view *requestView) map[string]any {
 		"resolved_commit":  view.rider.ResolvedCommit,
 		"resolved_tree":    view.rider.ResolvedTree,
 		"build_token":      view.rider.BuildToken,
+		"build_phase":      view.rider.BuildPhase,
+		"build_since":      view.rider.BuildSince,
 	} {
 		if value != "" {
 			fields[name] = value
 		}
+	}
+	if view.rider.BuildPlace > 0 {
+		fields["build_place"] = view.rider.BuildPlace
 	}
 	if view.rider.RetryAfter > 0 {
 		fields["retry_after"] = view.rider.RetryAfter
