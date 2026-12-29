@@ -499,24 +499,31 @@ func TestRustMountReexportAndDependencySaves(t *testing.T) {
 
 // A glob re-export of a workspace dependency: removing the glob leaves
 // the consumer's crate::Row open, restoring it binds again — for a plain
-// dependency name and for a renamed (alias) one alike.
+// dependency, a renamed one and a re-export through a second crate.
 func TestRustMountGlobDependencyRebindsConsumer(t *testing.T) {
 	const lib = "app/src/lib.rs"
 	const manifest = "app/Cargo.toml"
 	const field = "app/src/consumer.rs::Holder.row"
 	const pkg = rustMountParityManifest + "[dependencies]\n"
-	for _, tc := range []struct{ name, dep, glob string }{
+	for _, tc := range []struct{ name, dep, glob, forwarded string }{
 		{name: "plain dependency", dep: "shared = {path='../shared'}\n", glob: "shared"},
 		{name: "renamed dependency", dep: "shared_alias = {package='shared',path='../shared'}\n", glob: "shared_alias"},
+		{name: "two crate hops", dep: "b = {path='../b'}\n", glob: "b", forwarded: "shared"},
+		{name: "renamed second hop", dep: "b = {path='../b'}\n", glob: "b", forwarded: "c_alias"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newRustMountSaveParity(t, map[string]string{
+			files := map[string]string{
 				manifest:              pkg + tc.dep,
 				lib:                   "pub use " + tc.glob + "::*;\nmod consumer;\n",
 				"app/src/consumer.rs": "pub struct Holder {\n    pub row: crate::Row,\n}\n",
 				"shared/Cargo.toml":   "[package]\nname='shared'\n",
 				"shared/src/lib.rs":   "pub struct Row;\n",
-			})
+			}
+			if tc.forwarded != "" {
+				files["b/Cargo.toml"] = "[package]\nname='b'\n[dependencies]\n" + tc.forwarded + " = {package='shared',path='../shared'}\n"
+				files["b/src/lib.rs"] = "pub use " + tc.forwarded + "::*;\n"
+			}
+			s := newRustMountSaveParity(t, files)
 			require.Equal(t, []string{"shared/src/lib.rs::Row"}, rustMountScopeTypedTargets(t, s.idx.graph, field),
 				"glob re-export binds crate::Row through the dependency")
 			s.checkTypedParity(field)

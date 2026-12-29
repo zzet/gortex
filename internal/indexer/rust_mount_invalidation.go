@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"iter"
 	"maps"
 	"path"
 	"slices"
@@ -13,9 +14,10 @@ import (
 // A changed module or Cargo alias selects paths through that name. A
 // re-export selects type uses of the exported names ("*" for a glob).
 type rustMountChange struct {
-	module  string
-	paths   []string
-	exports map[string]bool
+	module     string
+	paths      []string
+	exports    map[string]bool
+	priorGlobs string // the declaring file already has its new import edges
 }
 
 // rustMountDecl is the mount evidence one declaration carries. It is a
@@ -144,40 +146,65 @@ func rustPathThroughModule(written, module string) bool {
 	return false
 }
 
-// rustMountDescendantFiles walks the module declarations actually
-// present in the graph from roots to every descendant mount file.
-// Reachability is bounded by the visited set; no directory scan occurs.
-func rustMountDescendantFiles(g graph.Reader, roots []string) []string {
-	seen := make(map[string]struct{})
-	out := make([]string, 0, len(roots))
-	queue := append([]string(nil), roots...)
-	for len(queue) > 0 {
-		file := queue[0]
-		queue = queue[1:]
-		if file == "" {
-			continue
-		}
-		if _, ok := seen[file]; ok {
-			continue
-		}
-		seen[file] = struct{}{}
-		out = append(out, file)
-		for _, n := range g.GetFileNodes(file) {
-			if n == nil || n.Kind != graph.KindPackage || n.Language != "rust" || n.Meta["type_flavor"] != "module" || n.Meta["rust_block_local"] == true {
+// rustMountNodes visits each indexed file once, using the same read for
+// discovering its children and for collecting candidate declarations. A
+// glob can cross Cargo packages at each hop; follow those heads only on
+// glob changes, using the exporting file's own dependency names.
+func (idx *Indexer) rustMountNodes(declaring string, change rustMountChange) iter.Seq[*graph.Node] {
+	return func(yield func(*graph.Node) bool) {
+		glob := change.exports["*"]
+		seen := make(map[string]bool)
+		queue := slices.Clip(change.paths)
+		for len(queue) != 0 {
+			file := queue[0]
+			queue = queue[1:]
+			if file == "" || seen[file] {
 				continue
 			}
-			scope, _ := n.Meta["scope_mod"].(string)
-			for _, cand := range rustMountTargetCandidates(n, scope) {
-				if _, dup := seen[cand]; dup {
+			seen[file] = true
+			for _, n := range idx.graph.GetFileNodes(file) {
+				if n == nil || n.Language != "rust" {
 					continue
 				}
-				if g.GetNode(cand) != nil {
-					queue = append(queue, cand)
+				switch n.Kind {
+				case graph.KindFile:
+					if glob {
+						prior := ""
+						if file == declaring {
+							prior = change.priorGlobs
+						}
+						queue = idx.appendRustGlobLibraries(queue, file, prior, resolver.RustGlobReexportSignature(n))
+					}
+				case graph.KindPackage:
+					if (change.exports == nil || glob) && n.Meta["type_flavor"] == "module" && n.Meta["rust_block_local"] != true {
+						scope, _ := n.Meta["scope_mod"].(string)
+						queue = append(queue, rustMountTargetCandidates(n, scope)...)
+					}
+				case graph.KindType, graph.KindInterface, graph.KindFunction:
+					if !yield(n) {
+						return
+					}
 				}
 			}
 		}
 	}
-	return out
+}
+
+func (idx *Indexer) appendRustGlobLibraries(paths []string, file, prior, current string) []string {
+	seen := make(map[string]bool)
+	for _, sig := range []string{prior, current} {
+		for source := range strings.Lines(sig) {
+			head, _, _ := strings.Cut(strings.TrimSpace(source), "::")
+			if head == "" || head == "crate" || head == "self" || head == "super" || seen[head] {
+				continue
+			}
+			seen[head] = true
+			if entry := resolver.RustCargoLibraryForFile(idx.graph, idx.repoPrefix, file, head); entry != "" {
+				paths = append(paths, entry)
+			}
+		}
+	}
+	return paths
 }
 
 // A changed re-export can invalidate an already bound edge even when
@@ -198,30 +225,12 @@ func (idx *Indexer) appendRustExportChanges(changes []rustMountChange, file stri
 	}
 	oldGlob, newGlob := resolver.RustGlobReexportSignature(old), resolver.RustGlobReexportSignature(now)
 	if oldGlob != newGlob {
-		// The set of names behind a glob isn't in its declaration. Walk
-		// the indexed mounts of this crate, not every file in the repo —
-		// plus the roots of any dependency crates the old or new glob
-		// names, whose types live outside this crate's mounts. Each
-		// external head resolves once across both signatures.
 		root := rustCrateRoot(file)
-		paths := []string{file, path.Join(root, "lib.rs"), path.Join(root, "main.rs")}
-		seenHeads := make(map[string]struct{})
-		for _, sig := range []string{oldGlob, newGlob} {
-			for source := range strings.Lines(sig) {
-				head, _, _ := strings.Cut(strings.TrimSpace(source), "::")
-				if head == "" || head == "crate" || head == "self" || head == "super" {
-					continue
-				}
-				if _, done := seenHeads[head]; done {
-					continue
-				}
-				seenHeads[head] = struct{}{}
-				if entry := resolver.RustCargoLibraryForFile(idx.graph, idx.repoPrefix, file, head); entry != "" {
-					paths = append(paths, entry)
-				}
-			}
-		}
-		return append(changes, rustMountChange{exports: map[string]bool{"*": true}, paths: paths})
+		return append(changes, rustMountChange{
+			paths:      []string{file, path.Join(root, "lib.rs"), path.Join(root, "main.rs")},
+			exports:    map[string]bool{"*": true},
+			priorGlobs: oldGlob,
+		})
 	}
 	before, after := resolver.RustReexportedNames(old), resolver.RustReexportedNames(now)
 	names := make(map[string]bool)
@@ -313,45 +322,33 @@ func (idx *Indexer) parkRustMountLinks(graphPath string, prior, fresh []*graph.N
 		}
 	}
 	for _, change := range changes {
-		paths := change.paths
-		if change.exports == nil || change.exports["*"] {
-			paths = rustMountDescendantFiles(idx.graph, paths)
-		}
-		for _, p := range paths {
-			for _, n := range idx.graph.GetFileNodes(p) {
-				if n == nil {
-					continue
-				}
-				if n.Kind != graph.KindType && n.Kind != graph.KindInterface && n.Kind != graph.KindFunction {
-					continue
-				}
-				if change.exports != nil && (n.Kind == graph.KindFunction || !change.exports["*"] && !change.exports[n.Name]) {
-					continue
-				}
-				if byID[n.ID] == nil {
-					byID[n.ID] = n
-					ids = append(ids, n.ID)
-				}
-				for _, sid := range graph.UnresolvedNameCandidateIDs(n) {
-					addStub(sid)
-				}
-				if n.Kind == graph.KindFunction {
-					continue
-				}
-				// Same-line references to namesakes park under their full path.
-				prefix := n.RepoPrefix
-				if prefix == "" {
-					prefix = graph.RepoPrefixOfID(n.ID)
-				}
-				if change.module == "" {
-					addStub(graph.UnresolvedMarker + "crate::" + n.Name)
-					continue
-				}
-				for _, form := range rustMountStubForms(graphPath, change.module, n.Name) {
-					addStub(graph.UnresolvedMarker + form)
-					if prefix != "" {
-						addStub(prefix + "::" + graph.UnresolvedMarker + form)
-					}
+		for n := range idx.rustMountNodes(graphPath, change) {
+			if change.exports != nil && (n.Kind == graph.KindFunction || !change.exports["*"] && !change.exports[n.Name]) {
+				continue
+			}
+			if byID[n.ID] == nil {
+				byID[n.ID] = n
+				ids = append(ids, n.ID)
+			}
+			for _, sid := range graph.UnresolvedNameCandidateIDs(n) {
+				addStub(sid)
+			}
+			if n.Kind == graph.KindFunction {
+				continue
+			}
+			// Same-line references to namesakes park under their full path.
+			prefix := n.RepoPrefix
+			if prefix == "" {
+				prefix = graph.RepoPrefixOfID(n.ID)
+			}
+			if change.module == "" {
+				addStub(graph.UnresolvedMarker + "crate::" + n.Name)
+				continue
+			}
+			for _, form := range rustMountStubForms(graphPath, change.module, n.Name) {
+				addStub(graph.UnresolvedMarker + form)
+				if prefix != "" {
+					addStub(prefix + "::" + graph.UnresolvedMarker + form)
 				}
 			}
 		}
