@@ -52,6 +52,11 @@ type rustMountIndex struct {
 	methodCache  map[string]rustMethodResult  // owner ID + step -> impl method verdict
 	traitImpls   map[string]map[string]bool   // root + trait ID -> implementing owner IDs
 	pathSources  map[string]bool              // files containing #[path] and their ancestor directories
+	// Paths looked for behind globs, of the search under way.
+	globAnswers map[rustGlobPath]rustGlobAnswer
+	globTargets map[rustGlob]rustGlobAnswer // final
+	globFound   map[rustGlob]rustGlobAnswer // of the rounds under way
+	globRound   *rustGlobRound
 }
 
 // cfgExcluded reports whether a module decl is compiled out in this
