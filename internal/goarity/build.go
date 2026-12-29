@@ -32,7 +32,7 @@ var ports = strings.Fields(`linux/amd64 linux/386 linux/arm linux/arm64 linux/lo
 	dragonfly/amd64 solaris/amd64 illumos/amd64 aix/ppc64 plan9/amd64 plan9/386 plan9/arm`)
 
 // maxCustomTags bounds the combinations BuildTogether tries. Files that name
-// more tags than this count as never built together.
+// more tags than this count as built together, so that no broken call is hidden.
 const maxCustomTags = 3
 
 // BuildTogether reports whether some build includes both files, so that a
@@ -41,7 +41,7 @@ const maxCustomTags = 3
 func BuildTogether(a, b Source) bool {
 	custom, releases, needsCgo := mentionedTags(a, b)
 	if len(custom) > maxCustomTags {
-		return false
+		return true
 	}
 	for _, port := range ports {
 		goos, goarch, _ := strings.Cut(port, "/")

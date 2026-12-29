@@ -33,7 +33,7 @@ func TestBuildTogether(t *testing.T) {
 		{"custom tag", "a.go", "//go:build llama", "b.go", none, true},
 		{"custom tag negated", "a.go", "//go:build llama", "b.go", "//go:build !llama", false},
 		{"two custom tags", "a.go", "//go:build llama", "b.go", "//go:build onnx && !cuda", true},
-		{"more custom tags than are tried", "a.go", "//go:build a && b", "b.go", "//go:build c && d", false},
+		{"more custom tags than are tried", "a.go", "//go:build a && b", "b.go", "//go:build c && d", true},
 		{"old syntax", "a.go", "// +build linux", "b.go", "// +build windows", false},
 		{"release", "a.go", "//go:build go1.22", "b.go", "//go:build !go1.22", false},
 		{"releases that cannot both hold", "a.go", "//go:build go1.25", "b.go", "//go:build !go1.21", false},
