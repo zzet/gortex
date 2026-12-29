@@ -43,6 +43,14 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 	})
 
+	t.Run("missing_annotation_sites", func(t *testing.T) {
+		old := snapshotJSON(t, map[string]int{"csharp": 31, "kotlin": 7, "rust": 17, "swift": 6})
+		want := []string{"csharp", "kotlin", "rust", "swift"}
+		if got := ExtractorVersionStaleLangs(old); !reflect.DeepEqual(got, want) {
+			t.Errorf("stale languages before annotation fixes = %v, want %v", got, want)
+		}
+	})
+
 	t.Run("rust_asserted_fields_upgrade", func(t *testing.T) {
 		old := snapshotJSON(t, map[string]int{"rust": 3, "toml": 2})
 		if got, want := ExtractorVersionStaleLangs(old), []string{"rust", "toml"}; !reflect.DeepEqual(got, want) {
@@ -372,9 +380,9 @@ func TestStaleLangsDetection(t *testing.T) {
 			"model.py":     policySalt + "|python@19",
 			"model.pyi":    policySalt + "|python@19",
 			"Model.java":   policySalt + "|java@9",
-			"Client.kt":    policySalt + "|kotlin@7",
+			"Client.kt":    policySalt + "|kotlin@8",
 			"app.dart":     policySalt + "|dart@3",
-			"Client.swift": policySalt + "|swift@6",
+			"Client.swift": policySalt + "|swift@7",
 			"Client.scala": policySalt + "|scala@5",
 			"index.htm":    policySalt + "|html@5",
 			"_helpers.tpl": policySalt + "|helm@2",
@@ -401,7 +409,7 @@ func TestStaleLangsDetection(t *testing.T) {
 		}
 
 		for _, path := range []string{"src/Handler.cs", "Views/Page.razor", "Views/Page.cshtml"} {
-			want := policySalt + "|csharp@31"
+			want := policySalt + "|csharp@32"
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("C# extractor salt for %s = %q, want %q", path, got, want)
 			}
