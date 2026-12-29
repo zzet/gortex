@@ -26,6 +26,16 @@ import (
 // upgrade point; the parent SIGKILLs it there, then reopens the store and
 // requires the result to equal an uninterrupted upgrade of the same store.
 
+func lastGraphConversionVersion() int {
+	var last int
+	for _, m := range schemaMigrations {
+		if m.convertsGraph {
+			last = max(last, m.version)
+		}
+	}
+	return last
+}
+
 func TestUpgradeKillPointSeamsFireInOrder(t *testing.T) {
 	path := seedOlderStore(t, 40, 50)
 	var points []string
@@ -44,14 +54,16 @@ func TestUpgradeKillPointSeamsFireInOrder(t *testing.T) {
 	require.NoError(t, s.Close())
 
 	want := []string{fmt.Sprintf("%s@40", upgradeBackupCopied)}
-	for v := 41; v < generationRowsTogetherSchemaVersion; v++ {
-		want = append(want, fmt.Sprintf("%s@%d", upgradeInStep, v))
-	}
-	// Conversion targets the final store version, but completes the last
-	// graph step before any later in-place migrations run.
-	want = append(want, fmt.Sprintf("convert@%d", currentSchemaVersion))
-	for v := edgeTextsOnceSchemaVersion; v <= currentSchemaVersion; v++ {
-		want = append(want, fmt.Sprintf("%s@%d", upgradeInStep, v))
+	last := lastGraphConversionVersion()
+	for _, m := range pendingBetween(40, currentSchemaVersion, schemaMigrations) {
+		if m.convertsGraph {
+			if m.version != last {
+				continue
+			}
+			// One conversion targets the final layout at the last graph step.
+			want = append(want, fmt.Sprintf("convert@%d", currentSchemaVersion))
+		}
+		want = append(want, fmt.Sprintf("%s@%d", upgradeInStep, m.version))
 	}
 	want = append(want,
 		fmt.Sprintf("%s@%d", upgradeIndexRecreation, currentSchemaVersion),
@@ -128,8 +140,9 @@ type upgradeKillPoint struct {
 // during index recreation and just before the stamp.
 func upgradeKillPoints(stored int) []upgradeKillPoint {
 	pending := pendingBetween(stored, currentSchemaVersion, schemaMigrations)
+	last := lastGraphConversionVersion()
 	pending = slices.DeleteFunc(pending, func(m schemaMigration) bool {
-		return m.convertsGraph && m.version < edgeTextsOnceSchemaVersion
+		return m.convertsGraph && m.version < last
 	})
 	if len(pending) == 0 {
 		return nil
@@ -347,8 +360,9 @@ func TestUpgradeKillPointsRecoverEveryFixture(t *testing.T) {
 	// The conversion does the same from every fixture; its own kill points run
 	// on the newest one that still needs it.
 	converts := ""
+	last := lastGraphConversionVersion()
 	for _, source := range sources {
-		if source.version < edgeTextsOnceSchemaVersion {
+		if source.version < last {
 			converts = source.name
 		}
 	}
