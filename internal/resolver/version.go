@@ -166,7 +166,18 @@ import (
 // that module's go.mod, and an argument's link into another repository is marked
 // as crossing repositories.
 // A qualified C++ call binds to the namespace or class written in front of it.
-const ResolutionSemanticsVersion = 43
+// Rust links retain their qualified owner and import scope.
+// A bare Kotlin call of a function that the file imports by name binds to that
+// function, and to no other one of the name.
+// A member of a Rust impl block or a Swift extension belongs to the type in
+// another file that the block names, if only one type fits.
+// A Go use of a root package without a go.mod keeps its import path, so a save
+// that moves the declaration to another file of the package links it again.
+// A save binds the callers waiting on a name that more references wait on than one
+// admission takes; a layer built before that has them unresolved.
+// Every import edge is resolved before any other edge, so the links of a
+// project no longer depend on how many processors index it.
+const ResolutionSemanticsVersion = 45
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

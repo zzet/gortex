@@ -195,6 +195,32 @@ func (idx *Indexer) linksOfDeletionImporter(stage *incrementalBatchStage) map[re
 	return stage.reuse
 }
 
+// A field or a factory along a Rust receiver chain can disappear even
+// when the method file survives. Recheck just these chains in a deletion
+// importer, including one the batch was already going to read. Direct
+// links still have the move-window protection of linksOfDeletionImporter.
+func (idx *Indexer) dropDeletionImporterChains(stage *incrementalBatchStage) bool {
+	if len(stage.reuse) == 0 || !strings.HasSuffix(stage.graphPath, ".rs") {
+		return false
+	}
+	if _, imported := idx.deletionImporters[stage.graphPath]; !imported {
+		if _, saved := idx.savedImporters[filepath.Clean(stage.absPath)]; !saved {
+			return false
+		}
+	}
+	before := len(stage.reuse)
+	for _, e := range extractionEdges(stage.result) {
+		if e.Kind != graph.EdgeCalls || e.Meta["rust_recv_expr"] == nil {
+			continue
+		}
+		delete(stage.reuse, reuseKey{
+			from: e.From, kind: e.Kind, recv: edgeReceiverType(e),
+			qualifier: edgeBindingQualifier(e).reuseKey(), name: reuseIdentifier(graph.UnresolvedName(e.To)),
+		})
+	}
+	return len(stage.reuse) != before
+}
+
 // withoutEdgesRecordedAt drops, from an in-edge index, the edges recorded at
 // the given graph paths.
 func withoutEdgesRecordedAt(in map[string][]*graph.Edge, paths map[string]struct{}) map[string][]*graph.Edge {

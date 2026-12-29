@@ -338,6 +338,9 @@ type reparsePendingEnrichmentBatch struct {
 	overtaken     func() bool
 	bodyOvertaken bool
 	bodyRead      fileReadVersion // of the last single-file apply
+	// csharpDependentsResolved is set once reresolveCSharpGlobalUsingDependents
+	// ran a pass over the changed files too, before their catch-up.
+	csharpDependentsResolved bool
 	// endBookkeeping ends the open bookkeeping lap (openBookkeepingLap).
 	endBookkeeping func()
 
@@ -378,6 +381,10 @@ type reparsePendingEnrichmentBatch struct {
 	// JSLexicalRequire call edges were restubbed to their local name and need
 	// outgoing re-resolution plus dataflow/ref-facts refresh.
 	renamedRequireCallers []string
+	// rustMount records that the current indexFile fallback's prior
+	// capture held Rust #[path] mount edges. Consumed and cleared by
+	// reindexIncrementalFallback into its derived plan.
+	rustMount             bool
 	byFile                map[string]bool
 	deferResolverCatchup  bool
 	deferredAffectedFiles map[string]struct{}

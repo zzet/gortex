@@ -98,8 +98,6 @@ github.com/alexaandru/go-sitter-forest/elm v1.9.1 h1:2JNTMY4VwoudSqhGDVGSjnZgwPG
 github.com/alexaandru/go-sitter-forest/elm v1.9.1/go.mod h1:nqEGl7ZrlC6McSs5p6N/1IPEKhetnIoZtiYgvs4DRN4=
 github.com/alexaandru/go-sitter-forest/elvish v1.9.0 h1:RMki3Izb+v5JHzOSPVz6IhNljWiFtjWtR7oXqxnz8NY=
 github.com/alexaandru/go-sitter-forest/elvish v1.9.0/go.mod h1:K72ZbOVfMmdUu/Qo84Xi+8hQiKZlA88m72BNTXgGDN8=
-github.com/alexaandru/go-sitter-forest/erlang v1.9.7 h1:NwCErr9f/X9OW1HXYQzi/83fGKyPmz+ow9NXneUr94A=
-github.com/alexaandru/go-sitter-forest/erlang v1.9.7/go.mod h1:w44gyZikbQBpzX7/RJqNxsLzMrLqn4Tvh9r649ml9xI=
 github.com/alexaandru/go-sitter-forest/fennel v1.9.1 h1:s6byegNp6Tk6q2SlVoqwysoscBv92r90Q8hudnJsosI=
 github.com/alexaandru/go-sitter-forest/fennel v1.9.1/go.mod h1:2FolQK6HEjzSzK7Mj2n2U6tVg7g52BpAltDf+vUkEOE=
 github.com/alexaandru/go-sitter-forest/firrtl v1.9.0 h1:fcMgVIOLJbuNDXED6JGhOtkYh81m4su8XFyDV5ti4hY=
@@ -322,8 +320,6 @@ github.com/alexaandru/go-sitter-forest/rego v1.9.0 h1:v635o0H5JhKuqWW4CtPhI/EfC1
 github.com/alexaandru/go-sitter-forest/rego v1.9.0/go.mod h1:gC9ZTOwVFhZh3lo0QRjXMvLEX/njmE2S0+AE2FE5EiQ=
 github.com/alexaandru/go-sitter-forest/requirements v1.9.1 h1:zL/0aefWb4OprzXzqT9x+/HAAxi1A8LN3wBqRSTHWZU=
 github.com/alexaandru/go-sitter-forest/requirements v1.9.1/go.mod h1:qtiiF0CzJVb+5lSkU/n87lyfJrvl6Ag9ApSO1NnrPoQ=
-github.com/alexaandru/go-sitter-forest/rescript v1.9.1 h1:CSQxOKVuAKmKnjev0hkz0tqV6X5E2GDxZtC2i3d2JHI=
-github.com/alexaandru/go-sitter-forest/rescript v1.9.1/go.mod h1:vX3Zlf4vVE3/Yk2gvAl3TYAFEu97WzPX7BtCb5SUWnM=
 github.com/alexaandru/go-sitter-forest/robot v1.9.4 h1:fVYDvYn7AeMONcxnv1LrtlAbKyvELIGECRMkTXPCnnI=
 github.com/alexaandru/go-sitter-forest/robot v1.9.4/go.mod h1:uHKDqWm3I50SVfJgGRjx68jZJA258Pxz7/1FBRxySyQ=
 github.com/alexaandru/go-sitter-forest/roc v1.9.6 h1:N/KkqVjvwF1e6gj5Nz5AfM7KzFVksH8Z3F9Ab9s8yy4=
@@ -525,6 +521,8 @@ github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
 github.com/gortexhq/fsnotify v1.10.2 h1:6sevf1AB5UUQBYAhIHsmtSQ8doSZFf0okvgf7CB0a+Q=
 github.com/gortexhq/fsnotify v1.10.2/go.mod h1:DiOrh+Jx9qQwgkmNdOV4802gNvCqIb4W/Y62FYZSbMc=
+github.com/gortexhq/fswatcher/v2 v2.1.1 h1:3XY1luriz2qNykDi2+OYIywdYnRoKjHIiU9+6Uj8lG0=
+github.com/gortexhq/fswatcher/v2 v2.1.1/go.mod h1:IXM9bQybzU6ntFCn2nHSzGJ3lhxqxZcyvcdoNyB4+4E=
 github.com/gortexhq/gcx-go v0.1.0 h1:yUemJwpe8Xqf8u5Q5ADIztHVrGsGc050iMnuSXMxp0k=
 github.com/gortexhq/gcx-go v0.1.0/go.mod h1:v7V2WPXVVMdQ2Pzbt+g1FemHSAu04W/c+OYZDGWO0Ts=
 github.com/gortexhq/go-tree-sitter v0.25.1 h1:ckg04AioqS8/uLLj+CAnp9H2bAbjOHsovvFoPO4ho64=
@@ -533,6 +531,8 @@ github.com/gortexhq/tree-sitter-dart v0.1.0 h1:ShxyK3TIz902Ija4wk/7NUbvOupKJCLfV
 github.com/gortexhq/tree-sitter-dart v0.1.0/go.mod h1:CHEa22goijYsI5qbnWlOfRd/I44RLtXx+dEebBbVmD4=
 github.com/gortexhq/tree-sitter-dockerfile v0.1.0 h1:JP3lyPGZWeWH6oVozJEMPh8vnUuGExi5JpMrIQQ/NEw=
 github.com/gortexhq/tree-sitter-dockerfile v0.1.0/go.mod h1:LPGXdkH3QCZP15EoC14/aesNE2KpuDDlc60qtpQR0l8=
+github.com/gortexhq/tree-sitter-erlang v0.1.0 h1:JBp0vfh4nC+527M5/7XB3ggF5qmtUnJiwGJVL4ejYbk=
+github.com/gortexhq/tree-sitter-erlang v0.1.0/go.mod h1:x9/CW4ppz9S6MXuzkKD3FGIIvVG/7wlaWLW1W/A0ibs=
 github.com/gortexhq/tree-sitter-imba v0.1.0 h1:LJlYS8Y2mdgzC51ACFHtbkPvUecLNAKifQQO4hLUonI=
 github.com/gortexhq/tree-sitter-imba v0.1.0/go.mod h1:kjbq0xn3hpYBqNQzc3d7DKhLK4iTk/HMaMpP9b6H3gk=
 github.com/gortexhq/tree-sitter-markdown v0.1.0 h1:9pSy8udXugLRMi+D/SVOwhH2hTpnaTsIMwJXtouROwc=
@@ -543,6 +543,8 @@ github.com/gortexhq/tree-sitter-org-mode v0.1.0 h1:b1d1bRCnjC+eoq5SwdTPyjy8hekxi
 github.com/gortexhq/tree-sitter-org-mode v0.1.0/go.mod h1:iBupoh864LltTJrP5vLE0kfD61Rw1cQp3rrT3yiLh9k=
 github.com/gortexhq/tree-sitter-protobuf v0.1.0 h1:hvJXSZIooGv6heyb8PkFHruVnyp3dydJpFQWDzHL41A=
 github.com/gortexhq/tree-sitter-protobuf v0.1.0/go.mod h1:fdQGaCGfq6J8K6XWaOqkti27QJbvMCXK339po3mwRY0=
+github.com/gortexhq/tree-sitter-rescript v0.1.0 h1:/3XiEFz6M+7smuaDmndgQTEZe175/oKa8ZRcx4kNH1I=
+github.com/gortexhq/tree-sitter-rescript v0.1.0/go.mod h1:252cn+jxGTyGXdWnxLZIXk9bAkXXRFnnYdgiQSVLKBc=
 github.com/gortexhq/tree-sitter-sql v0.1.0 h1:RlhO40jz8Iq8tX7OtkdWoatvsRcyGvQ/uZYcK2AFir0=
 github.com/gortexhq/tree-sitter-sql v0.1.0/go.mod h1:16mo0LajNOlE5CL5F9RvXKByD9mckgaEPPe/ZY8OXRE=
 github.com/gortexhq/tree-sitter-swift v0.1.1-0.20261227224825-d70100e1adf9 h1:zY2EbQqfTjhwDVqwBZThtXOX9zqpA4+L+zU/bUJmfwM=

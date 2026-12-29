@@ -107,6 +107,9 @@ func (s *Server) awaitScopedFreshnessMode(ctx context.Context, scope string, ids
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	for {
+		if hook := s.freshnessWaitHook; hook != nil {
+			hook()
+		}
 		select {
 		case <-ticker.C:
 			// Optional impact reads may answer with the last observed pending

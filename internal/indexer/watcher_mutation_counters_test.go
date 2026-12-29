@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gortexhq/fswatcher/v2"
 	"github.com/stretchr/testify/require"
-	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
 )
 
 func mutationCounterFixture(t *testing.T) *Watcher {

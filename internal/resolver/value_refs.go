@@ -104,6 +104,12 @@ func resolveValueRefs(g graph.Store, scope map[string]bool) int {
 				if !isDistinctiveValueName(n.Name) {
 					continue
 				}
+				// A block-local declarator is not a file-scope choice:
+				// including it would let a sibling function's local win
+				// the nearest-preceding pick for an unrelated reader.
+				if n.Meta["rust_block_local"] == true {
+					continue
+				}
 				m := constsByFile[n.FilePath]
 				if m == nil {
 					m = map[string][]*graph.Node{}

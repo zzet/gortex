@@ -44,11 +44,19 @@ func emitTSReferenceForms(root *sitter.Node, src []byte, filePath, fileID string
 		if ownerID == "" || name == "" {
 			return
 		}
+		base := name
+		if kind == graph.EdgeExtends || kind == graph.EdgeImplements {
+			name = lastDottedSegment(base)
+		}
 		key := ownerID + "\x00" + string(kind) + "\x00" + name + "\x00" + strconv.Itoa(line)
 		if seen[key] {
 			return
 		}
 		seen[key] = true
+		meta := map[string]any{"ref_context": refContext}
+		if base != name {
+			meta["base_path"] = base
+		}
 		result.Edges = append(result.Edges, &graph.Edge{
 			From:     ownerID,
 			To:       "unresolved::" + name,
@@ -56,7 +64,7 @@ func emitTSReferenceForms(root *sitter.Node, src []byte, filePath, fileID string
 			FilePath: filePath,
 			Line:     line,
 			Origin:   graph.OriginASTResolved,
-			Meta:     map[string]any{"ref_context": refContext},
+			Meta:     meta,
 		})
 	}
 	ownerFor := func(line int) string {
@@ -307,9 +315,9 @@ func emitTSInterfaceHeritageRefs(ifaceNode *sitter.Node, src []byte, filePath st
 	}
 }
 
-// tsHeritageName returns the bare base-type name from a heritage node —
+// tsHeritageName returns the written base-type name from a heritage node —
 // an identifier / type_identifier (`Base`), a member / nested expression
-// (`React.Component` → `Component`), or a generic_type (`W<Foo>` → `W`).
+// (`React.Component`), or a generic_type (`W<Foo>` → `W`).
 // Returns "" when the name is a primitive (defensive — a heritage base
 // is never `string`, but the gate keeps the contract uniform).
 func tsHeritageName(n *sitter.Node, src []byte) string {
@@ -326,10 +334,7 @@ func tsHeritageName(n *sitter.Node, src []byte) string {
 	case "member_expression", "nested_type_identifier", "nested_identifier":
 		// `React.Component` / `ns.Base` — the last segment is the type.
 		txt := strings.TrimSpace(n.Content(src))
-		if i := strings.LastIndex(txt, "."); i >= 0 {
-			txt = txt[i+1:]
-		}
-		if isTSPrimitive(txt) || !isTSTypeName(txt) {
+		if name := lastDottedSegment(txt); isTSPrimitive(name) || !isTSTypeName(name) {
 			return ""
 		}
 		return txt

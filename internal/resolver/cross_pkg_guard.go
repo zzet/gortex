@@ -999,6 +999,9 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		if !isBareNameCallTarget(j.oldTo) {
 			continue
 		}
+		if j.edge.Meta["rust_value_path"] != nil {
+			continue // found along the written path, never by name alone
+		}
 		callerFile := r.edgeCallerFile(j.edge)
 		callerNode := r.cachedGetNode(j.edge.From)
 		target := r.cachedGetNode(j.newTo)
@@ -1034,6 +1037,11 @@ func (r *Resolver) guardCrossPackageCallEdges(jobs []reindexJob, closure map[str
 		// Same shape for a receiverless call bound through `using static`:
 		// the directive is the scope evidence, never an import edge.
 		if r.csharpUsingStaticGuardKeep(j.edge, callerFile, target) {
+			continue
+		}
+		// The import of a root package in a repository without a go.mod
+		// stays external, so it proves nothing here. Ask the rule again.
+		if r.goRootPackageGuardKeep(j.edge, target) {
 			continue
 		}
 		if r.cppQualifierGuardKeep(j.edge, target) {
@@ -1642,6 +1650,20 @@ func (r *Resolver) buildImportClosureForCallerFiles(files []string) map[string]m
 				unknown = append(unknown, file)
 			}
 		}
+	}
+	// A file node's ID is its path. The file-scoped projection reads the whole
+	// list of files again for every page, which takes minutes for the callers of
+	// a common name, so it is left to a file whose node has another ID.
+	if len(unknown) > 0 {
+		placements := graph.NodePlacementsByIDs(r.graph, unknown)
+		unknown = slices.DeleteFunc(slices.Clone(unknown), func(file string) bool {
+			at, found := placements[file]
+			if !found || at.Kind != graph.KindFile || at.FilePath != file {
+				return false
+			}
+			seed(file)
+			return true
+		})
 	}
 	if len(unknown) > 0 {
 		for node := range graph.NodesInScopeSeq(r.graph, nil, unknown, graph.KindFile) {

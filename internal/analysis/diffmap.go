@@ -113,7 +113,10 @@ type DiffResult struct {
 	// collapsed directory contributes 1 (git --no-empty-directory guarantees
 	// at least one non-ignored file inside it).
 	UntrackedAtLeast int `json:"untracked_at_least,omitempty"`
-	matchSpans       []MatchSpan
+	// PartialFiles have an indexed file node but incomplete declarations.
+	// Keep them separate from a cancelled join and from unindexed files.
+	PartialFiles []string `json:"partial_files,omitempty"`
+	matchSpans   []MatchSpan
 }
 
 // WriteIdentity writes everything the symbol join reads from the diff. Two
@@ -1028,6 +1031,16 @@ func mapDiffSpans(
 			return nil, err
 		}
 		nodes := joinFileNodesContext(ctx, g, repoPrefix, file)
+		if strings.HasSuffix(file, ".rs") {
+			for _, node := range nodes {
+				if node.Kind == graph.KindFile {
+					if node.Meta["rust_verus_incomplete"] == true {
+						result.PartialFiles = append(result.PartialFiles, file)
+					}
+					break
+				}
+			}
+		}
 		nodesByFile[file] = nodes
 		lookedUpIndexed[file] = len(nodes) > 0
 		if err := ctx.Err(); err != nil {

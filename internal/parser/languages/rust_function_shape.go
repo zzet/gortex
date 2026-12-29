@@ -109,17 +109,9 @@ func emitRustAsyncSpawns(ownerID string, body *sitter.Node, src []byte, filePath
 	})
 }
 
-func walkRustNodes(n *sitter.Node, visit func(*sitter.Node) bool) {
-	if n == nil {
-		return
-	}
-	if !visit(n) {
-		return
-	}
-	for i, _nc := 0, int(n.NamedChildCount()); i < _nc; i++ {
-		walkRustNodes(n.NamedChild(i), visit)
-	}
-}
+// walkRustNodes visits n and its named descendants in source order; a visit that
+// returns false skips the descendants of that node.
+func walkRustNodes(n *sitter.Node, visit func(*sitter.Node) bool) { n.WalkNamed(visit) }
 
 func rustCallTargetName(call *sitter.Node, src []byte) string {
 	fn := call.ChildByFieldName("function")
@@ -270,12 +262,16 @@ func emitRustTypeUseEdges(ownerID, typeText, filePath string, line int, result *
 }
 
 func emitRustGenericParamNodes(ownerID string, funcNode *sitter.Node, src []byte, filePath string, result *parser.ExtractionResult) {
+	index := 0
 	visitRustTypeParams(funcNode, src, func(decl *sitter.Node, tp map[string]string) {
 		name := tp["name"]
 		start, end := decl.StartPoint(), decl.EndPoint()
 		line := int(start.Row) + 1
 		gpID := ownerID + "#tparam:" + name
-		meta := map[string]any{}
+		// Declaration order, so consumers can align a type's
+		// arguments with these parameters without guessing.
+		meta := map[string]any{"rust_tparam_index": index}
+		index++
 		if b := tp["bound"]; b != "" {
 			meta["bound"] = b
 		}

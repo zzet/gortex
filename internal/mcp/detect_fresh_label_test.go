@@ -84,20 +84,16 @@ func TestDetectReportsTheFreshnessItWaitedFor(t *testing.T) {
 	watcher.mu.Lock()
 	watcher.paths = map[string]indexer.MutationTierState{edited: state}
 	watcher.mu.Unlock()
-	published := make(chan struct{})
-	go func() {
-		defer close(published)
-		time.Sleep(200 * time.Millisecond)
+	onFreshnessWait(s, func() {
 		mutate()
 		watcher.mu.Lock()
+		defer watcher.mu.Unlock()
 		state.RelationsAt = time.Now()
 		watcher.paths[edited] = state
-		watcher.mu.Unlock()
-	}()
+	})
 	_, fields = callDetectLabel(t, s, detectFreshArgs(nil))
-	<-published
 	require.Equal(t, true, fields["fresh"], "%v", fields)
-	require.GreaterOrEqual(t, fields["waited_ms"], float64(100), "the label must carry the wait")
+	require.GreaterOrEqual(t, fields["waited_ms"], float64(freshnessPollMS), "the label must carry the wait")
 }
 
 func TestDetectFreshnessReachesEveryOutput(t *testing.T) {

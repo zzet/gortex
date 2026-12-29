@@ -127,7 +127,7 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 				if _, ok := priorBindingKinds[edge.Kind]; !ok {
 					continue
 				}
-				if edge.To == "" || graph.IsUnresolvedTarget(edge.To) || graph.IsStub(edge.To) || rustImportedCall(edge) {
+				if edge.To == "" || graph.IsUnresolvedTarget(edge.To) || graph.IsStub(edge.To) || rustImportedCall(edge) || kotlinImportedCall(edge) {
 					continue
 				}
 				// Prior lexical shadows, module shadows, and local require() bindings
@@ -187,6 +187,9 @@ func stagePriorBindings(g graph.Store, stages []*incrementalBatchStage, view inc
 			seen[key] = struct{}{}
 			if edge.Meta[graph.JSLexicalBindingMeta] != nil || edge.Meta[graph.JSAmbientShadowMeta] != nil {
 				continue
+			}
+			if kotlinImportedCall(edge) {
+				continue // Kotlin has no import nodes for sameImports to compare
 			}
 			from := fresh[edge.From]
 			if from == nil {
@@ -358,6 +361,16 @@ func reuseSemanticMeta(edge *graph.Edge) map[string]any {
 		return nil
 	}
 	var out map[string]any
+	// A body-only edit must retain all target memberships and the original
+	// binding evidence that can outlive the last test mount.
+	if edge.Meta["via"] == "rust_test_mount" {
+		out = make(map[string]any)
+		for _, key := range [...]string{"via", "rust_mount_expr", "rust_test_targets", "rust_mount_autonomous", "rust_resolution", "resolution"} {
+			if value, ok := edge.Meta[key]; ok {
+				out[key] = value
+			}
+		}
+	}
 	for _, keys := range [][]string{reuseSemanticMetaKeys, reuseCarriedMetaKeys} {
 		for _, key := range keys {
 			if value, ok := edge.Meta[key]; ok {

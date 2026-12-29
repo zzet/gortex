@@ -438,7 +438,8 @@ fn main() {
 	require.NotNil(t, getOrderNode, "expected a node for get_order")
 	assert.Equal(t, "Order", getOrderNode.Meta["return_type"])
 
-	// Verify chain resolution: svc.get_order() should resolve to Order.
+	// Resolution of the intermediate result belongs to the scope pass.
+	// Extraction must retain the typed root and the actual call chain.
 	calls := edgesOfKind(result.Edges, graph.EdgeCalls)
 	var totalCall *graph.Edge
 	for _, c := range calls {
@@ -449,7 +450,8 @@ fn main() {
 	}
 	require.NotNil(t, totalCall, "expected a call edge to total")
 	require.NotNil(t, totalCall.Meta, "expected Meta on total call edge")
-	assert.Equal(t, "Order", totalCall.Meta["receiver_type"])
+	assert.Equal(t, "UserService", totalCall.Meta["rust_chain_root"])
+	assert.Equal(t, "svc.get_order", totalCall.Meta["rust_recv_expr"])
 }
 
 func TestRsExtractor_DocAndVisibility(t *testing.T) {

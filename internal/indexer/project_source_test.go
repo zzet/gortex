@@ -304,6 +304,31 @@ func TestProjectSourceRefusals(t *testing.T) {
 		// The caller hears back at the deadline, not when the parse ends.
 		require.Less(t, time.Since(started), parse/2)
 	})
+	t.Run("admitted late write parse survives ack deadline", func(t *testing.T) {
+		const parse = 1500 * time.Millisecond
+		registry := parser.NewRegistry()
+		registry.Register(slowGoExtractor{delay: parse})
+		idx := New(graph.New(), registry, config.Default().Index, zap.NewNop())
+		t.Cleanup(idx.Close)
+		idx.SetRootPath(dir)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		started := time.Now()
+		projection, late, err := idx.ProjectWriteWithLate(ctx, filepath.Join(dir, "f.go"), goSource)
+		require.ErrorIs(t, err, ErrProjectionDeadline)
+		require.Nil(t, projection)
+		require.NotNil(t, late)
+		require.Less(t, time.Since(started), parse/2)
+		cancel()
+		select {
+		case result := <-late:
+			require.NotNil(t, result)
+			require.NotEmpty(t, result.Nodes)
+			require.NotEmpty(t, result.ContentHash)
+		case <-time.After(parse * 2):
+			t.Fatal("admitted extraction was discarded")
+		}
+	})
 	t.Run("no parse slot", func(t *testing.T) {
 		idx := newProjectionTestIndexer(t, graph.New(), config.Default().Index)
 		idx.SetRootPath(dir)

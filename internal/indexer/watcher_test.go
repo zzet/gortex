@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gortexhq/fswatcher/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -20,7 +21,6 @@ import (
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
-	"github.com/zzet/gortex/internal/thirdparty/fswatcher"
 )
 
 func setupWatcher(t *testing.T) (string, *Indexer, *Watcher) {
@@ -621,53 +621,71 @@ func TestWatcherExcludeFilterDropsIgnoredTrees(t *testing.T) {
 func TestWatcherGoModLinksMatchFreshIndex(t *testing.T) {
 	const original = "module example.com/app\n\ngo 1.22\n\nrequire example.org/lib v1.0.0\n"
 	const updated = original + "require golang.org/x/sync v0.7.0\n"
-	root := t.TempDir()
-	path := filepath.Join(root, "go.mod")
-	writeTestFile(t, path, original)
-	writeTestFile(t, filepath.Join(root, "main.go"), goModImporter("app", "sub", "example.org/lib/core/sub"))
-
-	fresh := func() *Indexer {
-		t.Helper()
-		idx := New(graph.New(), newTestRegistry(), config.Default().Index, zap.NewNop())
-		_, err := idx.Index(root)
-		require.NoError(t, err)
-		idx.ResolveAll()
-		return idx
-	}
-	idx := fresh()
-	const dep = "module::go:example.org/lib@v1.0.0"
-	require.Len(t, idx.graph.GetInEdges(dep), 2, "both manifest and import depend on the module")
-	w, err := NewWatcher(idx, config.WatchConfig{DebounceMs: 1}, zap.NewNop())
-	require.NoError(t, err)
-	// Inject backend events directly so no second notification can hide a dropped save.
-	t.Cleanup(func() { w.signalStopped(); require.NoError(t, w.Stop()) })
-
-	for _, step := range []struct {
-		name  string
-		event fswatcher.EventType
-		body  string
+	for _, tc := range []struct {
+		name string
+		dir  string
 	}{
-		{"add requirement", fswatcher.EventMod, updated},
-		{"delete", fswatcher.EventRemove, ""},
-		{"restore", fswatcher.EventCreate, updated},
-		// The import now belongs to the module itself, not the parent dependency.
-		{"change module path", fswatcher.EventMod, strings.Replace(updated, "example.com/app", "example.org/lib/core", 1)},
+		{"root", ""},
+		{"nested", "nested"},
 	} {
-		if step.event == fswatcher.EventRemove {
-			require.NoError(t, os.Remove(path))
-		} else {
-			writeTestFile(t, path, step.body)
-		}
-		w.handleEvent(fswatcher.WatchEvent{Path: path, Types: []fswatcher.EventType{step.event}})
-		ev := waitForEvent(t, w, 3*time.Second)
-		// The change can be announced while relation resolution is parked.
-		// A successful ticket retires from TierState, a failed one stays visible.
-		require.Eventually(t, func() bool {
-			return w.TierState(ev.FilePath).Generation == 0
-		}, 3*time.Second, 5*time.Millisecond, "%s: waiting for go.mod relations", step.name)
-		require.Equal(t, goModLinks(fresh().graph), goModLinks(idx.graph), step.name)
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, tc.dir, "go.mod")
+			writeFileMk(t, path, original)
+			writeFileMk(t, filepath.Join(root, tc.dir, "main.go"), goModImporter("app", "sub", "example.org/lib/core/sub"))
+
+			fresh := func() *Indexer {
+				t.Helper()
+				idx := New(graph.New(), newTestRegistry(), config.Default().Index, zap.NewNop())
+				_, err := idx.Index(root)
+				require.NoError(t, err)
+				idx.ResolveAll()
+				return idx
+			}
+			idx := fresh()
+			const dep = "module::go:example.org/lib@v1.0.0"
+			if tc.dir == "" {
+				require.Len(t, idx.graph.GetInEdges(dep), 2, "both manifest and import depend on the module")
+			} else {
+				require.Empty(t, idx.graph.GetInEdges(dep), "a fresh index only reads root go.mod into module nodes")
+			}
+			w, err := NewWatcher(idx, config.WatchConfig{DebounceMs: 1}, zap.NewNop())
+			require.NoError(t, err)
+			// Inject backend events directly so no second notification can hide a dropped save.
+			t.Cleanup(func() { w.signalStopped(); require.NoError(t, w.Stop()) })
+
+			for _, step := range []struct {
+				name  string
+				event fswatcher.EventType
+				body  string
+			}{
+				{"add requirement", fswatcher.EventMod, updated},
+				{"delete", fswatcher.EventRemove, ""},
+				{"restore", fswatcher.EventCreate, updated},
+				// The import now belongs to the module itself, not the parent dependency.
+				{"change module path", fswatcher.EventMod, strings.Replace(updated, "example.com/app", "example.org/lib/core", 1)},
+			} {
+				if step.event == fswatcher.EventRemove {
+					require.NoError(t, os.Remove(path))
+				} else {
+					writeFileMk(t, path, step.body)
+				}
+				w.handleEvent(fswatcher.WatchEvent{Path: path, Types: []fswatcher.EventType{step.event}})
+				ev := waitForEvent(t, w, 3*time.Second)
+				// The change can be announced while relation resolution is parked.
+				// A successful ticket retires from TierState, a failed one stays visible.
+				require.Eventually(t, func() bool {
+					return w.TierState(ev.FilePath).Generation == 0
+				}, 3*time.Second, 5*time.Millisecond, "%s: waiting for go.mod relations", step.name)
+				require.Equal(t, goModLinks(fresh().graph), goModLinks(idx.graph), step.name)
+			}
+			if tc.dir == "" {
+				require.Len(t, idx.graph.GetInEdges(dep), 1, "only the manifest still depends on the module")
+			} else {
+				require.Empty(t, idx.graph.GetInEdges(dep), "saving a nested go.mod must not add module edges a fresh index omits")
+			}
+		})
 	}
-	require.Len(t, idx.graph.GetInEdges(dep), 1, "only the manifest still depends on the module")
 }
 
 func TestWatcherManifestAdmission(t *testing.T) {
@@ -678,17 +696,18 @@ func TestWatcherManifestAdmission(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { w.signalStopped(); require.NoError(t, w.Stop()) })
 	events := make(map[string]fswatcher.WatchEvent)
-	for _, name := range []string{"go.mod", "go.work", "nested/go.mod", "unknown.blob"} {
+	for _, name := range []string{"go.mod", "go.work", "nested/go.mod", "nested/go.work", "unknown.blob"} {
 		path := filepath.Join(root, name)
 		writeFileMk(t, path, "go 1.22\n")
 		events[path] = fswatcher.WatchEvent{Path: path, Types: []fswatcher.EventType{fswatcher.EventCreate}}
 		got, err := w.mutationAdmissionPath(t.Context(), path)
 		require.NoError(t, err)
-		assert.Equal(t, name == "go.mod" || name == "go.work", got != "", name)
+		assert.Equal(t, name == "go.mod" || name == "go.work" || name == "nested/go.mod", got != "", name)
 	}
 	require.NoError(t, w.reconcileInitialReplayEvents(events))
 	assert.True(t, idx.IsTracked("go.mod"))
 	assert.True(t, idx.IsTracked("go.work"))
-	assert.False(t, idx.IsTracked("nested/go.mod"))
+	assert.True(t, idx.IsTracked("nested/go.mod"))
+	assert.False(t, idx.IsTracked("nested/go.work"))
 	assert.False(t, idx.IsTracked("unknown.blob"))
 }

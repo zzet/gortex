@@ -12,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
 	"github.com/zzet/gortex/internal/graphview"
 	"github.com/zzet/gortex/internal/search"
 	"go.uber.org/zap"
@@ -119,6 +120,53 @@ func TestContractBaselineRepairsStaleReceiptsFromAcceptedCore(t *testing.T) {
 				return
 			}
 			require.Error(t, err)
+		})
+	}
+}
+
+// A cleanup that drained some of a repository's contract rows can still be
+// refused after a restart, and the checkout stays. The next contract request
+// writes the missing rows again, and the answer equals a cold build.
+func TestContractBaselineRebuildsRowsAnAbandonedRemovalDrained(t *testing.T) {
+	files := map[string]string{"routes.go": jobRoutes, "consts.go": jobConsts, "helper.go": jobHelper}
+	cold := contractIDs(coldContracts(t, files))
+	tables := []string{
+		"generation_contract_boundary_baseline", "generation_contract_boundary_receipt", "generation_contract_boundary_keys",
+		"generation_contract_input_state", "generation_contract_work",
+	}
+	for steps := 1; steps <= len(tables); steps++ {
+		t.Run(tables[steps-1], func(t *testing.T) {
+			f := newContractJobFixture(t, files)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := 0
+			restore := store_sqlite.SetBaseDrainChunkHookForTest(func(string, string, int) {
+				if done++; done == steps {
+					cancel()
+				}
+			})
+			defer restore()
+			require.ErrorIs(t, f.store.DrainRepoContractRowsContext(ctx, "fixture"), context.Canceled)
+			restore()
+			require.Equal(t, steps, done)
+
+			var admission sync.Mutex
+			var jobs sync.WaitGroup
+			f.options.BaselineAdmissionMu, f.options.BaselineJobs = &admission, &jobs
+			admitted, err := NewContractBaselineReconciler(f.options)(t.Context(), nil, "fixture", "")
+			require.NoError(t, err)
+			require.True(t, admitted, "the repository has no baseline, so a job rebuilds it")
+			jobs.Wait()
+			report, err := f.job(nil, nil)
+			require.NoError(t, err)
+			require.True(t, report.Published)
+			require.Equal(t, cold, contractIDs(f.contracts()))
+			for name := range files {
+				row, _, err := f.store.ContractBoundaryReceiptContext(t.Context(), "fixture", "", "fixture/"+name)
+				require.NoError(t, err)
+				require.NotNil(t, row, name)
+				require.True(t, row.Accepted, name)
+			}
 		})
 	}
 }
