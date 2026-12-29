@@ -31,6 +31,9 @@ type rustCallChild struct {
 type rustModuleCalls struct {
 	g        graph.Reader
 	children map[rustAliasKey]rustCallChild
+	// Parallel type lookup reads immutable per-file evidence rather than
+	// sharing the mutable caches used by a single-threaded call walk.
+	evidence func(file string) *rustMountEvidence
 	// decls indexes one file's module declarations by scope and name; a nil
 	// node marks a name declared more than once in that scope.
 	decls     map[rustAliasKey]map[rustModuleUseKey]*graph.Node
@@ -264,7 +267,12 @@ type rustModuleFileUses struct {
 }
 
 func (c *rustModuleCalls) use(at rustCallModule, name string) (rustModuleUse, bool) {
-	u, ok := c.fileUses(at.file).named[rustModuleUseKey{scope: at.scope, name: name}]
+	key := rustModuleUseKey{scope: at.scope, name: name}
+	if c.evidence != nil {
+		u, ok := c.evidence(at.file).uses[key]
+		return u, ok
+	}
+	u, ok := c.fileUses(at.file).named[key]
 	return u, ok
 }
 
@@ -375,40 +383,7 @@ func (c *rustModuleCalls) moduleDecl(repo string, at rustCallModule, name string
 		if c.g.GetNode(at.file+"::"+name) == nil {
 			return nil, false
 		}
-		decls = make(map[rustModuleUseKey]*graph.Node)
-		for _, n := range c.g.GetFileNodes(at.file) {
-			// A module declared inside a function body is local to that
-			// body, however its scope_mod reads: it neither competes
-			// with a module-scope declaration nor binds from outside.
-			if n.Kind != graph.KindPackage || n.Language != "rust" || n.RepoPrefix != repo || n.Meta["rust_block_local"] == true {
-				continue
-			}
-			scope, _ := n.Meta["scope_mod"].(string)
-			key := rustModuleUseKey{scope: scope, name: n.Name}
-			if prior, ok := decls[key]; ok {
-				// Competing declarations decide the name only when every
-				// one is file-backed, agrees on visibility, and denotes
-				// the same known file: cfg branches naming one #[path]
-				// target are decidable whichever branch the build took.
-				// Inline bodies merge in this file and blocked redirects
-				// may denote anything, so neither shortcuts.
-				conflict := true
-				if prior != nil && prior == n {
-					conflict = false
-				} else if prior != nil {
-					at := rustCallModule{file: at.file, scope: scope}
-					module := c.declModule(repo, at, n.Name, prior)
-					conflict = prior.Meta["declaration_only"] != true || n.Meta["declaration_only"] != true ||
-						rustModuleVisibility(prior.Meta) != rustModuleVisibility(n.Meta) ||
-						module.file == "" || module != c.declModule(repo, at, n.Name, n)
-				}
-				if conflict {
-					decls[key] = nil
-				}
-				continue
-			}
-			decls[key] = n
-		}
+		decls = c.fileModuleDecls(repo, at.file, c.g.GetFileNodes(at.file))
 		if c.decls == nil {
 			c.decls = make(map[rustAliasKey]map[rustModuleUseKey]*graph.Node)
 		}
@@ -416,6 +391,35 @@ func (c *rustModuleCalls) moduleDecl(repo string, at rustCallModule, name string
 	}
 	decl, declared = decls[rustModuleUseKey{scope: at.scope, name: name}]
 	return decl, declared
+}
+
+func (c *rustModuleCalls) fileModuleDecls(repo, file string, nodes []*graph.Node) map[rustModuleUseKey]*graph.Node {
+	decls := make(map[rustModuleUseKey]*graph.Node)
+	for _, n := range nodes {
+		if n.Kind != graph.KindPackage || n.Language != "rust" || n.RepoPrefix != repo || n.Meta["rust_block_local"] == true {
+			continue
+		}
+		scope, _ := n.Meta["scope_mod"].(string)
+		key := rustModuleUseKey{scope: scope, name: n.Name}
+		prior, ok := decls[key]
+		if !ok {
+			decls[key] = n
+			continue
+		}
+		if prior == nil || prior.ID == n.ID {
+			continue
+		}
+		// Different cfg branches may agree on one file. Inline bodies
+		// and unknown destinations cannot establish that agreement.
+		at := rustCallModule{file: file, scope: scope}
+		module := c.declModule(repo, at, n.Name, prior)
+		if prior.Meta["declaration_only"] != true || n.Meta["declaration_only"] != true ||
+			rustModuleVisibility(prior.Meta) != rustModuleVisibility(n.Meta) ||
+			module.file == "" || module != c.declModule(repo, at, n.Name, n) {
+			decls[key] = nil
+		}
+	}
+	return decls
 }
 
 // declModule resolves one declaration to the module it denotes in at's
@@ -457,6 +461,9 @@ func (c *rustModuleCalls) declModule(repo string, at rustCallModule, name string
 }
 
 func (c *rustModuleCalls) child(repo string, at rustCallModule, name string) rustCallChild {
+	if c.evidence != nil {
+		return c.evidence(at.file).children[rustModuleUseKey{scope: at.scope, name: name}]
+	}
 	key := at.key(repo, name)
 	if child, ok := c.children[key]; ok {
 		return child

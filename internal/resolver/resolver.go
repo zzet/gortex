@@ -769,15 +769,7 @@ type Resolver struct {
 	importOutByFile    map[string][]*graph.Edge
 	requireNodeByID    map[string]*graph.Node
 	rustValueProviders rustCargoProviders
-	// Pass-local caches for qualified Rust type-use resolution
-	// (rust_type_paths.go): parsed use bindings per file+scope and
-	// mount-resolved type modules, keyed by caller file+scope+written
-	// path. sync.Map so parallel workers read without a shared lock;
-	// entries are built once per pass and cleared with the import
-	// evidence.
-	rustParsedImports sync.Map // file+"\x00"+scope -> []rustUseBinding
-	rustMountCache    sync.Map // root+"\x00"+caller file+scope+"\x00"+raw+"\x00"+kinds -> rustMountTypeResult
-	importFilesMu     sync.RWMutex
+	importFilesMu      sync.RWMutex
 
 	// csharpNSByFile memoises each C# file's visible namespaces (usings
 	// + own namespace chain). Built lazily inside the parallel resolve

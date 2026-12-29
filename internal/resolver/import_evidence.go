@@ -1911,8 +1911,6 @@ func (r *Resolver) clearImportEvidence() {
 	r.requireNodeByID = nil
 	r.importFilesMu.Unlock()
 	r.rustValueProviders.clear()
-	r.rustParsedImports.Clear()
-	r.rustMountCache.Clear()
 }
 
 func (r *Resolver) requireGetNode(id string) *graph.Node {

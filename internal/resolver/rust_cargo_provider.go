@@ -74,7 +74,7 @@ type rustCargoProviders struct {
 	uses          sync.Map // file -> func() map[string][]rustUseItem
 	roots         sync.Map // rustValuePlace -> rustValueRoot
 	answers       sync.Map // rustValuePlace -> rustValueAnswer
-	mountEvidence sync.Map // repo+"\x00"+file -> func() *rustMountEvidence (rust_type_paths.go)
+	mountEvidence sync.Map // rustAliasKey{repo, file} -> func() *rustMountEvidence
 }
 
 type rustCargoDirectory struct {
