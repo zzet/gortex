@@ -669,24 +669,30 @@ func sourceReader(src []byte) func(int, ts.Point) []byte {
 // caller must Close. Cancellation is polled via a ProgressCallback;
 // exact-to-the-byte interruption isn't guaranteed — tree-sitter calls
 // the callback at its own cadence. A tree nested too deeply is not
-// returned; the error is ErrTooDeep.
+// returned; the error is ErrTooDeep. A parse that stops moving forward ends
+// with ErrStalled.
 func (p *Parser) ParseCtx(ctx context.Context, old *Tree, src []byte) (*Tree, error) {
 	var oldTree *ts.Tree
 	if old != nil {
 		oldTree = old.inner
 	}
-	cancelled := false
+	cancelled, stalled := false, false
+	progress := newProgress(len(src))
 	opts := &ts.ParseOptions{
-		ProgressCallback: func(_ ts.ParseState) bool {
+		ProgressCallback: func(state ts.ParseState) bool {
 			if ctx.Err() != nil {
 				cancelled = true
 				return true // true aborts the parse
 			}
-			return false
+			stalled = !progress.moved(state.CurrentByteOffset)
+			return stalled
 		},
 	}
 	tree := p.inner.ParseWithOptions(sourceReader(src), oldTree, opts)
 	if tree == nil {
+		if stalled {
+			return nil, ErrStalled
+		}
 		if cancelled {
 			if err := ctx.Err(); err != nil {
 				return nil, err
