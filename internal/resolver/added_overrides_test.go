@@ -43,3 +43,40 @@ func TestNearerMethodIsAskedPerLanguageOfTheCaller(t *testing.T) {
 		require.Equal(t, want, calls[0].To, file)
 	}
 }
+
+// The save unlinks the call after it has counted what waits. If another name of the file
+// is over the limit, the pages come to the call as well.
+func TestCallOfANearerMethodIsLinkedPastTheIncomingLimit(t *testing.T) {
+	for _, single := range []bool{false, true} {
+		g := graph.New()
+		method := func(id, name, file, receiver string) *graph.Node {
+			return &graph.Node{ID: id, Name: name, FilePath: file, Language: "typescript", Kind: graph.KindMethod, Meta: map[string]any{"receiver": receiver}}
+		}
+		class := func(file, name string) *graph.Node {
+			return &graph.Node{ID: file + "::" + name, Name: name, FilePath: file, Language: "typescript", Kind: graph.KindType}
+		}
+		edges := []*graph.Edge{
+			{From: "Box.ts::Box", To: "Token.ts::Token", Kind: graph.EdgeExtends, FilePath: "Box.ts", Line: 1},
+			{From: "Run.ts::run", To: "Token.ts::Token.mark", Kind: graph.EdgeCalls, FilePath: "Run.ts", Line: 2,
+				Origin: graph.OriginASTResolved, Confidence: 0.85, Meta: map[string]any{"receiver_type": "Box"}},
+		}
+		for line := range graph.MaxIncomingSourceCandidateRows + 1 {
+			edges = append(edges, &graph.Edge{From: "Many.ts::many", To: graph.UnresolvedMarker + "*.size", Kind: graph.EdgeCalls, FilePath: "Many.ts", Line: line})
+		}
+		g.AddBatch([]*graph.Node{
+			class("Token.ts", "Token"), method("Token.ts::Token.mark", "mark", "Token.ts", "Token"),
+			class("Box.ts", "Box"), method("Box.ts::Box.mark", "mark", "Box.ts", "Box"), method("Box.ts::Box.size", "size", "Box.ts", "Box"),
+			{ID: "Run.ts::run", Name: "run", FilePath: "Run.ts", Language: "typescript", Kind: graph.KindFunction},
+			{ID: "Many.ts::many", Name: "many", FilePath: "Many.ts", Language: "typescript", Kind: graph.KindFunction},
+		}, edges)
+		r := New(g)
+		if single {
+			r.ResolveFileAndIncoming("Box.ts")
+		} else {
+			r.ResolveFilesAndIncoming([]string{"Box.ts"})
+		}
+		calls := g.GetOutEdges("Run.ts::run")
+		require.Len(t, calls, 1)
+		require.Equal(t, "Box.ts::Box.mark", calls[0].To, "single %v", single)
+	}
+}

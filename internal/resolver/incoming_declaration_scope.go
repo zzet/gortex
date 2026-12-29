@@ -120,6 +120,7 @@ var surfacePositionalMetaKeys = map[string]struct{}{
 	"alloc_in_loop":       {},
 	"recursion_in_loop":   {},
 	// body-derived texts and signatures
+	"clone_body":  {},
 	"clone_sig":   {},
 	"body":        {},
 	"body_hash":   {},

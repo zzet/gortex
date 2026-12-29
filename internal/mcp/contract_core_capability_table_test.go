@@ -311,6 +311,7 @@ func contractCoreUnprobedCapabilities() []contractCoreCapName {
 		{"GoMethodReceiverBatchRebinder", capOf[graph.GoMethodReceiverBatchRebinder]},
 		{"GoMethodReceiverRebinder", capOf[graph.GoMethodReceiverRebinder]},
 		{"ImportAdjacencyProjector", capOf[graph.ImportAdjacencyProjector]},
+		{"InEdgePageReader", capOf[graph.InEdgePageReader]},
 		{"IncomingSourceNodeChecker", capOf[graph.IncomingSourceNodeChecker]},
 		{"InEdgeIdentityBatchReader", capOf[graph.InEdgeIdentityBatchReader]},
 		{"LanguageKindNodesReader", capOf[graph.LanguageKindNodesReader]},

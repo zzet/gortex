@@ -155,7 +155,8 @@ type ViewBuildGate struct {
 	importPreparation chan struct{}
 	// commitPass bounds the first parts of commit builds outside the lane. A
 	// large import has its own place, so neither waits for the other.
-	commitPass chan struct{}
+	commitPass        chan struct{}
+	commitPassWaiters int
 
 	open   bool
 	opened chan struct{}

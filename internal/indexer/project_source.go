@@ -79,7 +79,7 @@ func (idx *Indexer) CanProjectPath(path string) bool {
 // cannot finish within projectionBuildDeadline, return one of the
 // ErrProjection errors.
 func (idx *Indexer) ProjectSource(ctx context.Context, absPath string, src []byte) (*Projection, error) {
-	return idx.projectSource(ctx, absPath, src, false)
+	return idx.projectSource(ctx, absPath, src, false, nil)
 }
 
 // ProjectWrite is ProjectSource for bytes a tool is about to write to
@@ -87,10 +87,28 @@ func (idx *Indexer) ProjectSource(ctx context.Context, absPath string, src []byt
 // write, which then does not parse the same bytes again; the patch parses as
 // before when the file holds other bytes by then.
 func (idx *Indexer) ProjectWrite(ctx context.Context, absPath string, src []byte) (*Projection, error) {
-	return idx.projectSource(ctx, absPath, src, true)
+	return idx.projectSource(ctx, absPath, src, true, nil)
 }
 
-func (idx *Indexer) projectSource(ctx context.Context, absPath string, src []byte, handoff bool) (*Projection, error) {
+// ProjectWriteWithLate returns a bounded acknowledgement and, on a build
+// deadline, the admitted parse's eventual file facts. The caller may use those
+// facts only after its own disk commit and ownership checks succeed.
+func (idx *Indexer) ProjectWriteWithLate(ctx context.Context, absPath string, src []byte) (*Projection, <-chan *Projection, error) {
+	late := make(chan *Projection, 1)
+	projection, err := idx.projectSource(ctx, absPath, src, true, late)
+	if !errors.Is(err, ErrProjectionDeadline) {
+		return projection, nil, err
+	}
+	return projection, late, err
+}
+
+func (idx *Indexer) projectSource(ctx context.Context, absPath string, src []byte, handoff bool, late chan *Projection) (*Projection, error) {
+	transferred := false
+	defer func() {
+		if late != nil && !transferred {
+			close(late)
+		}
+	}()
 	started := time.Now()
 	if idx == nil || idx.registry == nil {
 		return nil, fmt.Errorf("indexer source projection is unavailable")
@@ -134,66 +152,93 @@ func (idx *Indexer) projectSource(ctx context.Context, absPath string, src []byt
 		err    error
 	}
 	done := make(chan extraction, 1)
+	parseCtx := ctx
+	stopParse := func() {}
+	if late != nil {
+		// Admission is still subject to the 200 ms budget. Once admitted,
+		// preserve an already-running parse independently of the RPC ack.
+		parseCtx, stopParse = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	}
 	go func() {
 		defer rawLease.Release()
+		defer stopParse()
 		result, err := idx.extractSourceWith(
-			ctx, rawLease, nil,
+			parseCtx, rawLease, nil,
 			absPath, relPath, language, extractor, transformed,
 		)
 		done <- extraction{result, err}
 	}()
-	var built extraction
-	select {
-	case built = <-done:
-	case <-ctx.Done():
-		go func() {
-			if late := <-done; late.result != nil {
-				late.result.ReleaseTree()
-			}
-		}()
-		return nil, ErrProjectionDeadline
-	}
-	switch {
-	case built.err != nil && ctx.Err() != nil:
-		return nil, ErrProjectionDeadline
-	case built.err != nil:
-		return nil, fmt.Errorf("%w: %v", ErrProjectionRefused, built.err)
-	}
-	result := built.result
-	if !extractionDispositionFor(result).omitSecondarySourceScans() {
-		idx.applyCoverageDomains(relPath, language, transformed, result)
-	}
-	if handoff {
-		// The patch takes the extraction, tree included; the projection
-		// continues on a copy.
-		result = idx.offerProjectedExtraction(absPath, relPath, language, extractor, opts, isolated, transformed, result)
-	}
-	defer result.ReleaseTree()
-	idx.applyRepoPrefix(result.Nodes, result.Edges)
-	parseErrors := 0
-	for _, n := range result.Nodes {
-		if n != nil && n.Kind == graph.KindFile {
-			parseErrors, _ = n.Meta["parse_errors"].(int)
-			break
+	finish := func(built extraction, allowHandoff bool) (*Projection, error) {
+		if built.err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrProjectionRefused, built.err)
 		}
+		result := built.result
+		if !extractionDispositionFor(result).omitSecondarySourceScans() {
+			idx.applyCoverageDomains(relPath, language, transformed, result)
+		}
+		if allowHandoff {
+			// The patch takes the extraction, tree included; the projection
+			// continues on a copy.
+			result = idx.offerProjectedExtraction(absPath, relPath, language, extractor, opts, isolated, transformed, result)
+		}
+		defer result.ReleaseTree()
+		idx.applyRepoPrefix(result.Nodes, result.Edges)
+		parseErrors := 0
+		for _, n := range result.Nodes {
+			if n != nil && n.Kind == graph.KindFile {
+				parseErrors, _ = n.Meta["parse_errors"].(int)
+				break
+			}
+		}
+		if result.ParseChecked && result.ParseErrors >= 0 {
+			parseErrors = result.ParseErrors
+		}
+		return &Projection{
+			GraphPath:    idx.prefixPath(relPath),
+			Language:     language,
+			ContentHash:  contentHashForSource(transformed),
+			ContentSize:  len(transformed),
+			Nodes:        result.Nodes,
+			Edges:        result.Edges,
+			ParseErrors:  parseErrors,
+			ParseChecked: result.ParseChecked && result.ParseErrors >= 0,
+			BuildTime:    time.Since(started),
+		}, nil
 	}
-	if result.ParseChecked && result.ParseErrors >= 0 {
-		parseErrors = result.ParseErrors
-	}
-	if time.Since(started) > projectionBuildDeadline {
+	select {
+	case built := <-done:
+		if built.err != nil {
+			if ctx.Err() != nil {
+				return nil, ErrProjectionDeadline
+			}
+			return nil, fmt.Errorf("%w: %v", ErrProjectionRefused, built.err)
+		}
+		projection, err := finish(built, handoff)
+		if time.Since(started) > projectionBuildDeadline || (late != nil && ctx.Err() != nil) {
+			if late != nil && projection != nil {
+				late <- projection
+			}
+			return nil, ErrProjectionDeadline
+		}
+		return projection, err
+	case <-ctx.Done():
+		if late == nil {
+			go func() {
+				if built := <-done; built.result != nil {
+					built.result.ReleaseTree()
+				}
+			}()
+		} else {
+			transferred = true
+			go func() {
+				defer close(late)
+				if projection, err := finish(<-done, false); err == nil {
+					late <- projection
+				}
+			}()
+		}
 		return nil, ErrProjectionDeadline
 	}
-	return &Projection{
-		GraphPath:    idx.prefixPath(relPath),
-		Language:     language,
-		ContentHash:  contentHashForSource(transformed),
-		ContentSize:  len(transformed),
-		Nodes:        result.Nodes,
-		Edges:        result.Edges,
-		ParseErrors:  parseErrors,
-		ParseChecked: result.ParseChecked && result.ParseErrors >= 0,
-		BuildTime:    time.Since(started),
-	}, nil
 }
 
 // DiffProjectedNodes lists how a projection's nodes differ from the nodes the
