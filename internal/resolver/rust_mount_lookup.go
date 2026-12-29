@@ -1,6 +1,8 @@
 package resolver
 
 import (
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -91,31 +93,57 @@ func (idx *rustMountIndex) source(site rustMountSite) *rustMountSource {
 	return src
 }
 
+// rustMountPlace is what a path leads to: a module, or an item declared in one.
+type rustMountPlace struct {
+	asker  *rustTestModule // whose view decides what is visible further on
+	module *rustTestModule
+	item   *graph.Node
+	// The path crossed into another crate through a re-export, so what it
+	// ends at has to be public.
+	public bool
+}
+
 // The bool is "proven": this context was fully understood, so absence
 // can refuse other edges. False is "unknown here" (unattributed use,
 // competing decl, unexpandable wildcard, depth limit), never "absent".
-func (idx *rustMountIndex) lookup(caller, m *rustTestModule, p string, depth int) (*graph.Node, bool) {
+func (idx *rustMountIndex) lookup(caller, m *rustTestModule, p string) (*graph.Node, bool) {
+	// An answer from inside a circle of globs can lack what the rest of the
+	// circle adds, so it is good for one search only. typeMethod starts a
+	// search of its own inside another one.
+	outer := idx.globAnswers
+	idx.globAnswers = nil
+	defer func() { idx.globAnswers = outer }()
+	places, known := idx.search(caller, m, p, 0)
+	if len(places) == 0 {
+		return nil, known
+	}
+	return places[0].item, known
+}
+
+// search follows a path from m. A path that ends in "::" asks for the module or
+// type itself and can have several answers, any other one asks for an item.
+func (idx *rustMountIndex) search(asker, m *rustTestModule, p string, depth int) ([]rustMountPlace, bool) {
 	if m == nil || depth >= rustAliasDepthLimit {
 		return nil, false
 	}
 	if p == "" {
-		return nil, true
+		return []rustMountPlace{{asker: asker, module: m}}, true
 	}
 	head, tail, qualified := strings.Cut(p, "::")
 	if unit, ok := strings.CutSuffix(head, "#unit"); ok {
-		decl, known := idx.lookup(caller, m, unit, depth+1)
-		if decl == nil || decl.Meta["rust_unit_struct"] != true {
+		decl, known := idx.search(asker, m, unit, depth+1)
+		if len(decl) == 0 || decl[0].item == nil || decl[0].item.Meta["rust_unit_struct"] != true {
 			return nil, known
 		}
 		head = unit
 	}
 	switch head {
 	case "crate":
-		return idx.lookup(caller, m.root, tail, depth+1)
+		return idx.search(asker, m.root, tail, depth+1)
 	case "self":
-		return idx.lookup(caller, m, tail, depth+1)
+		return idx.search(asker, m, tail, depth+1)
 	case "super":
-		return idx.lookup(caller, m.parent, tail, depth+1)
+		return idx.search(asker, m.parent, tail, depth+1)
 	}
 	if m.lazyDir != "" {
 		idx.expand(m, m.lazyDir, true)
@@ -130,102 +158,241 @@ func (idx *rustMountIndex) lookup(caller, m *rustTestModule, p string, depth int
 		if rustDeclCfgExcluded(decl, m.root) {
 			return nil, true // compiled out in this context
 		}
-		if !m.visible(caller, decl) {
+		if !m.visible(asker, decl) {
 			return nil, true
 		}
 		child := m.children[head]
 		if child == nil {
 			return nil, false // file missing/cyclic in this mount: undecidable
 		}
-		return idx.lookup(caller, child, tail, depth+1)
+		return idx.search(asker, child, tail, depth+1)
 	}
 	src := idx.source(m.rustMountSite)
 	if item, found := src.items[head]; found {
 		if item == nil {
 			return nil, false // conflicting items share this name here
 		}
-		if !m.visible(caller, item) {
+		if !m.visible(asker, item) {
 			return nil, true
 		}
+		place := rustMountPlace{asker: asker, module: m, item: item}
 		if !qualified {
-			return item, true
+			return []rustMountPlace{place}, true
 		}
-		if item.Kind != graph.KindType {
-			return nil, true
-		}
-		var method *graph.Node
-		for step := range strings.SplitSeq(tail, ".") {
-			if method != nil && (method.Meta["rust_returns_self"] != true || method.Meta["is_async"] == true) {
-				return nil, true
-			}
-			cand, state := idx.typeMethod(item, step, m)
-			if state == rustMethodUnknown {
-				return nil, false
-			}
-			if cand == nil {
-				return nil, true
-			}
-			if !m.visible(caller, cand) {
-				return nil, true
-			}
-			method = cand
-		}
-		return method, true
+		return idx.members(place, tail)
 	}
 	if binding, found := src.imports[head]; found {
 		if binding.ambiguous {
 			return nil, false
 		}
-		if caller.root != m.root && !src.exports[head] {
+		if asker.root != m.root && !src.exports[head] {
 			return nil, true
+		}
+		next := joinRustUsePath(binding.source, tail)
+		if strings.HasSuffix(p, "::") {
+			next += "::"
 		}
 		// A re-export can name a public item inside a private module.
-		item, anchored := idx.lookup(m, m, joinRustUsePath(binding.source, tail), depth+1)
-		if item != nil && caller.root != m.root && item.Meta["visibility"] != "public" {
-			return nil, true
+		places, known := idx.search(m, m, next, depth+1)
+		if asker.root != m.root {
+			return publicRustMountPlaces(places, known, p)
 		}
-		return item, anchored
+		return places, known
 	}
 	if head != "" && head == m.root.libName {
-		return idx.lookup(caller, m.root.library, tail, depth+1)
+		return idx.search(asker, m.root.library, tail, depth+1)
 	}
 	if len(src.globs) != 0 || src.globBlocked {
-		var found *graph.Node
-		ambiguous, allKnown, eligible := false, !src.globBlocked, false
-		for _, glob := range src.globs {
-			if caller.root != m.root && !src.globPub[glob] {
-				continue // a private glob does not re-export across crates
-			}
-			eligible = true
-			// Enter through the glob's own module (like named imports):
-			// the glob's module may be private while its pub use
-			// re-exports the item. The item itself must be public
-			// when viewed from another crate.
-			item, known := idx.lookup(m, m, joinRustUsePath(glob, p), depth+1)
-			if item != nil && caller.root != m.root && item.Meta["visibility"] != "public" {
-				item, known = nil, true
-			}
-			allKnown = allKnown && known
-			if item != nil && found == nil {
-				found = item
-			} else if item != nil && item.ID != found.ID {
-				ambiguous = true
-			}
-		}
-		if ambiguous {
-			return nil, false
-		}
-		if found != nil {
-			return found, true
-		}
-		if eligible {
-			return nil, allKnown
-		}
-		if src.globBlocked && caller.root == m.root {
-			return nil, false
-		}
+		return idx.searchGlobs(asker.root != m.root, m, p, depth)
 	}
 	return nil, false
+}
+
+// members follows the rest of a path into a type.
+func (idx *rustMountIndex) members(place rustMountPlace, tail string) ([]rustMountPlace, bool) {
+	if place.item.Kind != graph.KindType || strings.HasSuffix(tail, "::") {
+		return nil, true
+	}
+	if tail == "" {
+		return []rustMountPlace{place}, true
+	}
+	var method *graph.Node
+	for step := range strings.SplitSeq(tail, ".") {
+		if method != nil && (method.Meta["rust_returns_self"] != true || method.Meta["is_async"] == true) {
+			return nil, true
+		}
+		cand, state := idx.typeMethod(place.item, step, place.module)
+		if state == rustMethodUnknown {
+			return nil, false
+		}
+		if cand == nil || !place.module.visible(place.asker, cand) {
+			return nil, true
+		}
+		method = cand
+	}
+	place.item = method
+	return []rustMountPlace{place}, true
+}
+
+// publicRustMountPlaces drops the items that another crate can't see. Of a
+// module or type it only notes that what the path ends at has to be public.
+func publicRustMountPlaces(places []rustMountPlace, known bool, p string) ([]rustMountPlace, bool) {
+	var kept []rustMountPlace
+	for _, place := range places {
+		if strings.HasSuffix(p, "::") {
+			place.public = true
+		} else if place.item != nil && place.item.Meta["visibility"] != "public" {
+			continue
+		}
+		kept = append(kept, place)
+	}
+	return kept, known || len(kept) < len(places)
+}
+
+// rustGlobPath is a path that is looked for behind the globs of a module.
+type rustGlobPath struct {
+	m       *rustTestModule
+	path    string
+	foreign bool // asked from another crate
+}
+
+type rustGlobAnswer struct {
+	places []rustMountPlace
+	known  bool
+}
+
+// searchGlobs looks for p behind the globs of m. Modules that glob-import each
+// other form circles, and many routes lead to the same module. One search asks
+// each module only once: a module that is still being asked counts as unknown,
+// and in a round it answers with what it gave in the rounds before.
+func (idx *rustMountIndex) searchGlobs(foreign bool, m *rustTestModule, p string, depth int) ([]rustMountPlace, bool) {
+	answers, round := &idx.globAnswers, idx.globRound
+	if round != nil {
+		answers = &round.answers
+	}
+	key := rustGlobPath{m: m, path: p, foreign: foreign}
+	if answer, asked := (*answers)[key]; asked {
+		return answer.places, answer.known
+	}
+	if *answers == nil {
+		*answers = make(map[rustGlobPath]rustGlobAnswer)
+	}
+	if round != nil {
+		(*answers)[key] = rustGlobAnswer{places: round.before[key]}
+	} else {
+		(*answers)[key] = rustGlobAnswer{}
+	}
+	places, known := idx.askGlobs(foreign, m, p, depth)
+	if round != nil && len(places) > len(round.before[key]) {
+		round.before[key], round.grew = places, true
+	}
+	(*answers)[key] = rustGlobAnswer{places: places, known: known}
+	return places, known
+}
+
+func (idx *rustMountIndex) askGlobs(foreign bool, m *rustTestModule, p string, depth int) ([]rustMountPlace, bool) {
+	src := idx.source(m.rustMountSite)
+	var found []rustMountPlace
+	allKnown, eligible := !src.globBlocked, false
+	for _, glob := range src.globs {
+		if foreign && !src.globPub[glob] {
+			continue // a private glob does not re-export across crates
+		}
+		eligible = true
+		// The glob's module may be private while its pub use re-exports the
+		// item. The item itself must be public when viewed from another crate.
+		targets, known := idx.globTarget(m, glob)
+		allKnown = allKnown && known
+		for _, target := range targets {
+			var places []rustMountPlace
+			if target.item != nil {
+				places, known = idx.members(target, p)
+			} else {
+				// The path stays as it is and each module is asked for it
+				// once, so this needs no limit of its own.
+				places, known = idx.search(target.asker, target.module, p, depth)
+			}
+			if target.public || foreign {
+				places, known = publicRustMountPlaces(places, known, p)
+			}
+			allKnown = allKnown && known
+			for _, place := range places {
+				// `use super as up;` names a module, never an item.
+				if (place.item != nil || strings.HasSuffix(p, "::")) && !slices.Contains(found, place) {
+					found = append(found, place)
+				}
+			}
+		}
+	}
+	if strings.HasSuffix(p, "::") {
+		return found, eligible && allKnown
+	}
+	for _, place := range found {
+		if place.item.ID != found[0].item.ID {
+			return nil, false // several globs give the name
+		}
+	}
+	if len(found) != 0 {
+		return found[:1], true
+	}
+	return nil, eligible && allKnown
+}
+
+type rustGlob struct {
+	m      *rustTestModule
+	prefix string
+}
+
+// rustGlobRound is one round of following globs to their targets.
+type rustGlobRound struct {
+	answers map[rustGlobPath]rustGlobAnswer
+	asked   map[rustGlob]bool
+	before  map[rustGlobPath][]rustMountPlace // the most places of any round so far
+	grew    bool                              // something was found that no round before had
+}
+
+// globTarget returns the modules and types that a glob of m names. The first
+// name of its path can come from another glob (`use super::*; use shapes::*;`),
+// also in a circle. So the targets are followed in rounds until none is added,
+// and are final then. A glob on another library has none.
+func (idx *rustMountIndex) globTarget(m *rustTestModule, prefix string) ([]rustMountPlace, bool) {
+	glob := rustGlob{m: m, prefix: prefix}
+	if target, final := idx.globTargets[glob]; final {
+		return target.places, target.known
+	}
+	if idx.globRound != nil {
+		return idx.followGlob(glob)
+	}
+	idx.globFound = make(map[rustGlob]rustGlobAnswer)
+	before := make(map[rustGlobPath][]rustMountPlace)
+	for grew := true; grew; grew = idx.globRound.grew {
+		idx.globRound = &rustGlobRound{asked: make(map[rustGlob]bool), before: before}
+		idx.followGlob(glob)
+	}
+	if idx.globTargets == nil {
+		idx.globTargets = make(map[rustGlob]rustGlobAnswer)
+	}
+	maps.Copy(idx.globTargets, idx.globFound)
+	idx.globRound, idx.globFound = nil, nil
+	return idx.globTargets[glob].places, idx.globTargets[glob].known
+}
+
+// followGlob asks for the target of a glob once per round. While that is under
+// way it answers with the targets of the round before.
+func (idx *rustMountIndex) followGlob(glob rustGlob) ([]rustMountPlace, bool) {
+	round, before := idx.globRound, idx.globFound[glob]
+	if round.asked[glob] {
+		return before.places, before.known
+	}
+	round.asked[glob] = true
+	idx.globFound[glob] = rustGlobAnswer{places: before.places}
+	places, known := idx.search(glob.m, glob.m, glob.prefix+"::", 0)
+	if len(places) < len(before.places) {
+		places = before.places // so the rounds always end
+	}
+	round.grew = round.grew || len(places) > len(before.places)
+	idx.globFound[glob] = rustGlobAnswer{places: places, known: known}
+	return places, known
 }
 
 type rustMethodState int
@@ -316,7 +483,7 @@ func (idx *rustMountIndex) typeMethod(owner *graph.Node, step string, ownerModul
 				}
 				from = modules[0]
 			}
-			resolved, known := idx.lookup(from, from, binding.source, 0)
+			resolved, known := idx.lookup(from, from, binding.source)
 			if !known {
 				plausible = true
 			} else if resolved != nil && resolved.ID == owner.ID {
@@ -385,12 +552,12 @@ func (idx *rustMountIndex) traitImplsFor(root *rustTestModule, id string) map[st
 			traitPath, _ := e.Meta["rust_impl_trait"].(string)
 			modules := idx.libraryModules(root, rustMountSite{file: e.FilePath})
 			for _, m := range modules {
-				decl, known := idx.lookup(m, m, traitPath, 0)
+				decl, known := idx.lookup(m, m, traitPath)
 				if known && (decl == nil || decl.ID != id) {
 					continue
 				}
 				for path := range strings.SplitSeq(paths, "\n") {
-					owner, resolved := idx.lookup(m, m, path, 0)
+					owner, resolved := idx.lookup(m, m, path)
 					if !known || !resolved || len(modules) != 1 {
 						owners[rustUseBindingName(path)] = true
 					} else if owner != nil && owner.Kind == graph.KindType {

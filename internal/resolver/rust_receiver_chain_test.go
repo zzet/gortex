@@ -28,6 +28,29 @@ func rustAnyCallTarget(g graph.Store, suffix string) []string {
 	return out
 }
 
+func TestRustReceiverChain_SameNameRecordPattern(t *testing.T) {
+	const file = "crates/nu-cmd-extra/src/extra/formats/to/html/mod.rs"
+	g := rustReceiverChainGraph(t, map[string]string{file: `pub struct Record;
+pub enum Value { Record { val: Record }, Empty }
+impl Record { pub fn render(&self) {} }
+impl Value { pub fn render(&self) {} }
+pub fn html(row: &Value) {
+    if let Value::Record { val: row, .. } = row {
+        row.render();
+    } else {
+        row.render();
+    }
+}`})
+	got := map[int]string{}
+	for _, edge := range g.GetOutEdges(file + "::html") {
+		if edge.Kind == graph.EdgeCalls {
+			got[edge.Line] = edge.To
+		}
+	}
+	require.Equal(t, file+"::Record.render", got[7])
+	require.Equal(t, file+"::Value.render", got[9])
+}
+
 func TestRustReceiverChainLongBuilder(t *testing.T) {
 	const file = "app/src/lib.rs"
 	const body = `struct Builder;

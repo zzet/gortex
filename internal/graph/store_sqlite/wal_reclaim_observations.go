@@ -59,6 +59,17 @@ func (s *Store) reclaimDemandCause(r *walReclaimResult) error {
 		}
 		return nil
 	}
+	if r != nil && r.warmupShrink && s.walShrinkOwed() {
+		// The announced refresh may be the one that waits for this shrink. An
+		// edit's own announcement and a parked writer still win.
+		switch {
+		case s.writeMu.waiting() > 0:
+			return walParkedDemand
+		case s.foldWriteIntents.Load() > 0:
+			return walIntentDemand
+		}
+		return nil
+	}
 	return s.writeDemandCause()
 }
 

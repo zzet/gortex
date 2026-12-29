@@ -4517,11 +4517,12 @@ func (g *Graph) StructuralParentEdges() []StructuralParentEdgeRow {
 			continue
 		}
 		out = append(out, StructuralParentEdgeRow{
-			FromID:   from.ID,
-			ToID:     to.ID,
-			FromKind: from.Kind,
-			ToKind:   to.Kind,
-			Origin:   e.Origin,
+			FromID:       from.ID,
+			ToID:         to.ID,
+			FromKind:     from.Kind,
+			ToKind:       to.Kind,
+			FromLanguage: from.Language,
+			Origin:       e.Origin,
 		})
 	}
 	return out

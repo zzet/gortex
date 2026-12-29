@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -209,6 +210,46 @@ func TestOverrideDispatchCallProjectionReadsInsideABulkLoad(t *testing.T) {
 	}
 	if after := collectOverrideDispatchRows(s, nil, 1); len(inside) != 2 || !reflect.DeepEqual(inside, after) {
 		t.Fatalf("inside the load %#v, after it %#v", inside, after)
+	}
+}
+
+// Without a Java or PHP node the scan is skipped, as it would walk every call edge
+// of the generation. Another generation's nodes do not count.
+func TestOverrideDispatchCallProjectionSkipsGenerationsWithoutCallers(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	seed := func(s *Store, language string) {
+		caller := &graph.Node{ID: "repo::" + language, Kind: graph.KindMethod, Language: language, RepoPrefix: "repo"}
+		s.AddBatch([]*graph.Node{{ID: "repo::file", Kind: graph.KindFile, Language: "yaml", RepoPrefix: "repo"}, caller}, []*graph.Edge{
+			{From: caller.ID, To: "unresolved::*.run", Kind: graph.EdgeCalls, FilePath: "a", Line: 1},
+		})
+	}
+	check := func(s *Store, want bool) {
+		t.Helper()
+		if got := s.mayHaveOverrideDispatchCaller(); got != want {
+			t.Fatalf("may have a caller: got %v, want %v", got, want)
+		}
+		if rows := collectOverrideDispatchRows(s, nil, 1); (len(rows) > 0) != want {
+			t.Fatalf("scan returned %#v", rows)
+		}
+	}
+
+	derived := s.AtGeneration(1)
+	check(s, false)
+	seed(s, "python")
+	seed(derived, "php")
+	check(s, false)
+	check(derived, true)
+	seed(s, "java")
+	check(s, true)
+
+	for _, step := range strings.Split(capabilityGenerationPlan(t, s, overrideDispatchCallerExistsSQL, s.viewGen), "\n") {
+		if strings.Contains(step, "nodes_stats_histogram") && !strings.Contains(step, "SEARCH") {
+			t.Fatalf("the check reads all nodes: %s", step)
+		}
 	}
 }
 

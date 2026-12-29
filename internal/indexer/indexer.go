@@ -6259,7 +6259,7 @@ func (idx *Indexer) indexFile(
 	if idx.isAddedImporter(absPath) {
 		added.addStored(idx.addedNodes)
 	}
-	added.addFile(graphPath, priorNodes, result.Nodes, result.Edges)
+	addedKeys := added.addFile(graphPath, priorNodes, result.Nodes, result.Edges)
 	visCaptured := false
 	if (resolve || deferredResolverCatchup) && !idx.deferGlobalPasses.Load() && !skipped {
 		snapshotStarted := time.Now()
@@ -6452,7 +6452,7 @@ func (idx *Indexer) indexFile(
 		bindingCallers = append(bindingCallers, idx.parkModuleDependents([]jsModuleDelta{delta}, markerBatch.priorJSForwardersOf(), markerBatch)...)
 	}
 	bindingCallers = append(bindingCallers, idx.parkReturnedImports(graphPath, priorNodes, result.Nodes, markerBatch)...)
-	bindingCallers = append(bindingCallers, idx.parkRustMountCallLinks(graphPath, priorNodes, result.Nodes, markerBatch)...)
+	bindingCallers = append(bindingCallers, idx.filesOverridingAdded(graphPath, priorNodes, result.Nodes)...)
 	idx.rebindParkedCalls(bindingCallers, markerBatch)
 	// No subsequent stage reads source bytes or the parse tree. Release both
 	// here instead of retaining them through resolver/enrichment work; the
@@ -6593,6 +6593,7 @@ func (idx *Indexer) indexFile(
 			// signature delta so a body-only edit fans out to nothing.
 			affectedStarted := time.Now()
 			markerBatch.recordDropped(idx.reresolveAffectedBy(graphPath, abSnap, result.Nodes))
+			markerBatch.recordResolveStats(idx.rebindIntroducedNamesNow(addedKeys, []string{graphPath}, markerBatch))
 			affectedDuration = time.Since(affectedStarted)
 
 			// Incremental semantic enrichment for this single file. Mirrors the
@@ -6643,6 +6644,7 @@ func (idx *Indexer) indexFile(
 			result:    result,
 			abSnap:    abSnap,
 		}}))
+		markerBatch.recordAddedDeclarations(addedKeys)
 		// Nothing has tried the references of this body yet. A body that joins
 		// this catch-up must not take them for ones that had stayed unresolved.
 		markerBatch.recordDeferredResolverEvidence(idx.resolver.EvidenceScoping(), []string{graphPath}, nil, nil)
@@ -7159,6 +7161,17 @@ func (idx *Indexer) restubIncomingRefsForReplacement(graphPath string, result *p
 			}
 			if graph.IsUnresolvedTarget(e.To) {
 				continue // already a pending stub
+			}
+			if rustOverride(e) {
+				if _, survives := survivingIDs[n.ID]; survives {
+					if _, dup := carriedSeen[e]; !dup {
+						carriedSeen[e] = struct{}{}
+						carried = append(carried, e)
+					}
+				} else if move := openRustOverride(idx.graph, e, n); move != nil {
+					batch = append(batch, *move)
+				}
+				continue
 			}
 			if graph.EdgeKeptByOtherFile(e.Kind) {
 				if _, survives := survivingIDs[n.ID]; survives && !typeOwners.movedInFile(e, n) {

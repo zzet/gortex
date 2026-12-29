@@ -448,8 +448,8 @@ func rustExistingTraitBase(g graph.Reader, e *graph.Edge) (string, bool) {
 		}
 		return "", true
 	}
-	if e.Kind == graph.EdgeOverrides && graph.IsUnresolvedTarget(e.To) {
-		name := graph.UnresolvedName(e.To)
+	if target := graph.RustOverrideOpenTarget(e); target != "" {
+		name := graph.UnresolvedName(target)
 		if i := strings.LastIndex(name, "."); i > 0 {
 			name = name[:i]
 		}

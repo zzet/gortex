@@ -490,3 +490,14 @@ impl Bag for M {
 	require.False(t, r.Clean)
 	require.Contains(t, strings.Join(r.Errors, "\n"), "associated item Item declaration changed")
 }
+
+func TestRustWholeTraitFallbackIsNotProvedImplementation(t *testing.T) {
+	g := graph.New()
+	trait := &graph.Node{ID: "lib.rs::Store", Kind: graph.KindInterface, Name: "Store", Language: "rust"}
+	decl := &graph.Node{ID: trait.ID + ".run", Kind: graph.KindMethod, Name: "run", Language: "rust"}
+	impl := &graph.Node{ID: "other.rs::A.run", Kind: graph.KindMethod, Name: "run", Language: "rust"}
+	g.AddBatch([]*graph.Node{trait, decl, impl}, []*graph.Edge{{From: impl.ID, To: decl.ID, Kind: graph.EdgeOverrides, Origin: graph.OriginASTInferred, Meta: map[string]any{graph.MetaRustOverrideFallback: "unresolved::Store.run"}}})
+	groups, signals := collectRustTraitImpls(g, trait, map[string]*graph.Node{"run": decl})
+	require.Empty(t, groups)
+	require.True(t, signals.ambiguous)
+}
