@@ -1344,6 +1344,18 @@ func generationReadProbes() []genProbe {
 			}
 			return out
 		}},
+		{name: "FilteredEdgeCounts", run: func(t *testing.T, s *Store) []string {
+			filter := graph.OutlineEdgeFilter{ExcludeNodeKinds: []graph.NodeKind{graph.KindContract}}
+			fanOuts, err := s.EntryPointFanOuts(genReadProbeIDs(), filter)
+			if err != nil {
+				t.Fatalf("EntryPointFanOuts: %v", err)
+			}
+			among, err := s.CountEdgesAmong(genReadProbeIDs(), filter)
+			if err != nil {
+				t.Fatalf("CountEdgesAmong: %v", err)
+			}
+			return append(sortedCountTokens("entry", fanOuts), fmt.Sprintf("among=%d", among))
+		}},
 		{name: "NodeFanCounts", run: func(t *testing.T, s *Store) []string {
 			rows := s.NodeFanCounts(genReadProbeIDs(), []graph.EdgeKind{graph.EdgeCalls}, []graph.EdgeKind{graph.EdgeCalls})
 			out := make([]string, 0, len(rows))
@@ -2346,6 +2358,7 @@ func generationCapabilityChecklist() []capabilityCase {
 		{iface: (*graph.ScopedOutlineNodeReader)(nil), probe: "ScopedOutlineNodes"},
 		{iface: (*graph.ScopedOutlineAggregator)(nil), probe: "ScopedOutlineCounts"},
 		{iface: (*graph.FilteredScopedOutlineAggregator)(nil), probe: "ScopedOutlineCountsFiltered"},
+		{iface: (*graph.FilteredEdgeCounter)(nil), probe: "FilteredEdgeCounts"},
 		{iface: (*graph.FileImporters)(nil), probe: "FileImporters"},
 		{iface: (*graph.FileIndexFailureReader)(nil), skip: "v21 generation-keyed sidecar; read/write isolation and recovery covered by TestFileIndexFailuresPersistAndScope"},
 		{iface: (*graph.FileIndexFailureWriter)(nil), skip: "v21 generation-keyed sidecar; read/write isolation and recovery covered by TestFileIndexFailuresPersistAndScope"},

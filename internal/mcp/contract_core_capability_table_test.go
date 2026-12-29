@@ -156,6 +156,7 @@ func contractCoreCapabilityTable() []contractCoreCapRow {
 		{"local:GetOutEdgesByNodeIDsContext", capOf[memoContextEdgeReader], capDropped, capReasonEdges},
 		{"local:ImpactSitesInRepoContext", capOf[impactSiteReader], capDropped, "only the base narrowing uses the physical recording-site projection"},
 		{"NodeDegreeAggregator", capOf[graph.NodeDegreeAggregator], capDropped, capReasonEdges + " (degrees count hidden endpoints; callers walk filtered edges)"},
+		{"FilteredEdgeCounter", capOf[graph.FilteredEdgeCounter], capDropped, "served only by edgeCounterFor, which supplies this wrapper's exact exclusions"},
 		{"NodeDegreeByKinds", capOf[graph.NodeDegreeByKinds], capDropped, capReasonEdges + " (degrees count hidden endpoints)"},
 		{"EdgeKindCounter", capOf[graph.EdgeKindCounter], capDropped, capReasonEdges + " (counts include hidden kinds, endpoints and spring.Bean calls)"},
 		{"InEdgeCounter", capOf[graph.InEdgeCounter], capWrapper, "requested kind counts recomputed through filtered kind iterators"},

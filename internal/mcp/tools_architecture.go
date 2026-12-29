@@ -84,19 +84,28 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 
 	var scoped []*graph.Node
 	var inScope map[string]bool
-	var totalNodesScoped int
+	var totalNodesScoped, sessionNodes int
 	if needScoped {
 		scoped = s.scopedNodesLight(ctx)
+		sessionNodes = len(scoped)
+		if pathPrefix != "" {
+			// The sections below then walk only what the prefix keeps.
+			var kept []*graph.Node
+			for _, n := range scoped {
+				if graphpath.HasPrefix(n.FilePath, pathPrefix) {
+					kept = append(kept, n)
+				}
+			}
+			scoped = kept
+		}
 		inScope = make(map[string]bool, len(scoped))
 		for _, n := range scoped {
-			if !graphpath.HasPrefix(n.FilePath, pathPrefix) {
-				continue
-			}
 			inScope[n.ID] = true
 		}
 		totalNodesScoped = len(inScope)
 	} else {
 		totalNodesScoped = reader.NodeCount()
+		sessionNodes = totalNodesScoped
 	}
 
 	// The sections below are separate whole-scope passes; check between
@@ -105,7 +114,7 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 		return nil, err
 	}
 	// 1. Summary — language mix + node/edge counts.
-	summary := architectureSummary(scoped, inScope, totalNodesScoped, reader)
+	summary := architectureSummary(scoped, inScope, totalNodesScoped, sessionNodes, reader)
 
 	availability := s.ensureAnalysis()
 	var communities *analysis.CommunityResult
@@ -126,7 +135,7 @@ func (s *Server) handleGetArchitecture(ctx context.Context, req mcp.CallToolRequ
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	entries := architectureEntryPoints(inScope, reader, topEntryPoints)
+	entries := architectureEntryPoints(scoped, inScope, reader, topEntryPoints)
 
 	// 5. Processes — analysis.DiscoverProcesses output, trimmed.
 	processes := architectureProcesses(discovered, inScope, topProcesses)
@@ -221,7 +230,7 @@ func architectureHierarchy(g graph.Store, cr *analysis.CommunityResult, level an
 // signal that every node is in scope — the helper short-circuits
 // the lang count through Stats() and the edge count through
 // EdgeCount() rather than materialising the whole graph over cgo.
-func architectureSummary(allScoped []*graph.Node, inScope map[string]bool, totalNodes int, g graph.Reader) map[string]any {
+func architectureSummary(allScoped []*graph.Node, inScope map[string]bool, totalNodes, sessionNodes int, g graph.Reader) map[string]any {
 	langCounts := map[string]int{}
 	if inScope == nil {
 		// Unbound session + no path-prefix — pull the aggregate from
@@ -261,13 +270,9 @@ func architectureSummary(allScoped []*graph.Node, inScope map[string]bool, total
 		primary = languages[0].Name
 	}
 
-	unscopedCount := totalNodes
-	if inScope != nil {
-		unscopedCount = len(allScoped)
-	}
 	return map[string]any{
 		"total_nodes":          totalNodes,
-		"total_nodes_unscoped": unscopedCount,
+		"total_nodes_unscoped": sessionNodes,
 		"total_edges":          totalEdges,
 		"primary_language":     primary,
 		"languages":            languages,
@@ -355,17 +360,8 @@ func architectureHotspots(hotspots []analysis.HotspotEntry, inScope map[string]b
 // layer via NodesByKindsScanner. The legacy code path walked the full
 // scoped-nodes slice every call just to keep the callable subset.
 //
-// Uses NodeDegreeAggregator when the backend implements it (one
-// batched in/out count instead of 2N GetInEdges/GetOutEdges
-// round-trips on a disk backend — the per-node loop was the entire
-// wall-clock cost of this section on large repos). Both capability
-// probes miss on an overlay view, which takes the per-node walks over
-// the overlaid edge relation instead.
-func architectureEntryPoints(inScope map[string]bool, g graph.Reader, top int) []map[string]any {
-	type entryCandidate struct {
-		node   *graph.Node
-		fanOut int
-	}
+// rankEntryPoints counts the edges of the pool.
+func architectureEntryPoints(scoped []*graph.Node, inScope map[string]bool, g graph.Reader, top int) []map[string]any {
 	// Pre-filter on kind Go-side first. When inScope is nil pull
 	// only function/method via the kind scanner; otherwise project
 	// the same subset out of the supplied scope set.
@@ -383,61 +379,13 @@ func architectureEntryPoints(inScope map[string]bool, g graph.Reader, top int) [
 			}
 		}
 	} else {
-		// Materialise the callable subset out of the in-scope node
-		// id set. The caller's scoped slice already lives in memory,
-		// so this stays cheap — but the inScope map carries bools,
-		// not nodes, so we re-resolve via GetNode for each id.
-		pool = make([]*graph.Node, 0, len(inScope))
-		for id := range inScope {
-			n := g.GetNode(id)
-			if n == nil {
-				continue
+		for _, n := range scoped {
+			if inScope[n.ID] && (n.Kind == graph.KindFunction || n.Kind == graph.KindMethod) {
+				pool = append(pool, n)
 			}
-			if n.Kind != graph.KindFunction && n.Kind != graph.KindMethod {
-				continue
-			}
-			pool = append(pool, n)
 		}
 	}
-	cands := make([]entryCandidate, 0, len(pool))
-	if agg, ok := g.(graph.NodeDegreeAggregator); ok && len(pool) > 0 {
-		ids := make([]string, 0, len(pool))
-		byID := make(map[string]*graph.Node, len(pool))
-		for _, n := range pool {
-			ids = append(ids, n.ID)
-			byID[n.ID] = n
-		}
-		for _, r := range agg.NodeDegreeCounts(ids, nil) {
-			if r.InCount > 0 || r.OutCount == 0 {
-				continue
-			}
-			n := byID[r.NodeID]
-			if n == nil {
-				continue
-			}
-			cands = append(cands, entryCandidate{node: n, fanOut: r.OutCount})
-		}
-	} else {
-		for _, n := range pool {
-			if len(g.GetInEdges(n.ID)) > 0 {
-				continue
-			}
-			out := len(g.GetOutEdges(n.ID))
-			if out == 0 {
-				continue
-			}
-			cands = append(cands, entryCandidate{node: n, fanOut: out})
-		}
-	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].fanOut != cands[j].fanOut {
-			return cands[i].fanOut > cands[j].fanOut
-		}
-		return cands[i].node.ID < cands[j].node.ID
-	})
-	if len(cands) > top {
-		cands = cands[:top]
-	}
+	cands := rankEntryPoints(g, pool, top)
 	out := make([]map[string]any, 0, len(cands))
 	for _, c := range cands {
 		out = append(out, map[string]any{
@@ -488,11 +436,9 @@ func architectureProcesses(pr *analysis.ProcessResult, inScope map[string]bool, 
 // (from_repo, to_repo, kind) → count rollup. Empty list when no
 // cross-repo edges exist (single-repo mode).
 //
-// Picks the CrossRepoEdgeAggregator capability when the backend
-// implements it (one server-side aggregate replaces the AllEdges +
-// per-edge GetNode pair — typically ~286k edge rows + thousands
-// of GetNode round-trips on a disk backend for <100 rows of output). Falls
-// back to the AllEdges-driven loop on backends that don't.
+// Picks the CrossRepoEdgeAggregator capability when the reader has it. The
+// contract-core wrapper and an overlay don't, so for them it reads the edges of
+// these kinds, which are few, and never every edge in the store.
 func architectureCrossRepo(g graph.Reader) []crossRepoRow {
 	type key struct {
 		kind, fromRepo, toRepo string
@@ -503,12 +449,8 @@ func architectureCrossRepo(g graph.Reader) []crossRepoRow {
 			counts[key{kind: string(r.Kind), fromRepo: r.FromRepo, toRepo: r.ToRepo}] = r.Count
 		}
 	} else {
-		// Fallback for readers without the cross-repo aggregate: counting
-		// every repository pair is a whole-corpus question, so the scan stays.
-		for _, e := range g.AllEdges() {
-			if _, isCross := graph.BaseKindForCrossRepo(e.Kind); !isCross {
-				continue
-			}
+		for e := range edgesByKinds(g, graph.EdgeCrossRepoCalls, graph.EdgeCrossRepoImplements,
+			graph.EdgeCrossRepoExtends, graph.EdgeCrossRepoMotivates) {
 			from := g.GetNode(e.From)
 			to := g.GetNode(e.To)
 			if from == nil || to == nil {

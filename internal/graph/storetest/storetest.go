@@ -157,6 +157,7 @@ func RunConformance(t *testing.T, factory Factory, semantics Semantics) {
 	t.Run("DeadCodeOwnBindings", func(t *testing.T) { testDeadCodeOwnBindings(t, factory) })
 	t.Run("IfaceImplementsScanner", func(t *testing.T) { testIfaceImplementsScanner(t, factory) })
 	t.Run("NodeDegreeAggregator", func(t *testing.T) { testNodeDegreeAggregator(t, factory) })
+	t.Run("FilteredEdgeCounter", func(t *testing.T) { testFilteredEdgeCounter(t, factory) })
 	t.Run("NodeFanAggregator", func(t *testing.T) { testNodeFanAggregator(t, factory) })
 	t.Run("FileImporters", func(t *testing.T) { testFileImporters(t, factory) })
 	t.Run("InEdgeCounter", func(t *testing.T) { testInEdgeCounter(t, factory) })
