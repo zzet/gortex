@@ -207,6 +207,8 @@ type BuildRequest struct {
 
 	// contractFullCensus is set only by the claimed complete-snapshot producer.
 	contractFullCensus bool
+	// initialCopyWitness spans source planning, every page and the ready transition.
+	initialCopyWitness *store_sqlite.PayloadInputWitness
 	// importBatch marks the one-file quantum of a large working-tree import.
 	importBatch bool
 	// prePublishBarrier runs before lane reentry and the final freshness fence.
@@ -785,7 +787,7 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 	attemptFrom(ctx).payload(req.Identity, generationID, adopted)
 	flight, leader, ready, err := b.Store.JoinPayloadBuildFlight(ctx, generationID, adopted)
 	if err != nil {
-		if failed != nil && errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) {
+		if failed != nil && (errors.Is(err, store_sqlite.ErrInterruptedWithdrawal) || errors.Is(err, store_sqlite.ErrInitialCopyAbandoned)) {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), generationAbandonTimeout)
 			defer cancel()
 			err = errors.Join(err, failed(cleanupCtx, err))
@@ -899,6 +901,9 @@ func (b *SparseGenerationBuilder) buildReservedGenerationWithCallbacks(ctx conte
 		// and a prepared build learns its plan inside prepare, so both keep
 		// the window.
 		openWindow := func(ctx context.Context) error {
+			if req.initialCopyWitness != nil {
+				return nil // each step releases the writer, including the checkpoint lease
+			}
 			if prepare != nil || adopted || len(plan.indexed) > 0 || len(plan.deleted) > 0 {
 				return window.openSettling(ctx)
 			}

@@ -1,0 +1,203 @@
+package store_sqlite
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+// Only the ownership masks and input manifests refuse generation zero. The
+// same registries also contain contracts and derivation stamps, which can be
+// present there. Index state is the caller's final step, and the FTS maps
+// must travel with their documents under newly allocated docids.
+var initialSidecarTables = slices.DeleteFunc(payloadSweepTables(), func(table string) bool {
+	switch table {
+	case "repo_index_state",
+		"generation_file_masks", "generation_node_tombstones", "generation_edge_sources", "generation_producer_completeness",
+		"generation_input_manifest", "generation_input_manifest_meta":
+		return true
+	}
+	return slices.ContainsFunc(generationFTSDocidMaps, func(m ftsDocidMap) bool { return m.ids == table })
+})
+
+// The cursor owns no live statement. A step may share its immutable SQL with
+// the previous cursor, but never writes into that cursor's key slice.
+type initialSidecarCursor struct {
+	table int
+	page  *initialSidecarPage
+	after []any
+}
+
+func (c initialSidecarCursor) operation() string {
+	if c.table < len(initialSidecarTables) {
+		return initialSidecarTables[c.table]
+	}
+	if i := c.table - len(initialSidecarTables); i < len(generationFTSDocidMaps) {
+		return generationFTSDocidMaps[i].fts
+	}
+	return ""
+}
+
+func (c initialSidecarCursor) step(ctx context.Context, tx *sql.Tx, to int64, repo string, limit int) (next initialSidecarCursor, moved GenerationCopyCounts, done bool, err error) {
+	if limit <= 0 {
+		return c, moved, false, fmt.Errorf("%w: initial sidecar page limit must be positive", ErrCatalogInvalidValue)
+	}
+	next = c
+	switch {
+	case c.table < len(initialSidecarTables):
+		if next.page == nil {
+			next.page, err = describeInitialSidecar(ctx, tx, initialSidecarTables[c.table])
+			if err != nil {
+				return c, moved, false, err
+			}
+		}
+		moved.Rows, next.after, err = next.page.copy(ctx, tx, to, repo, c.after, limit)
+	case c.table < len(initialSidecarTables)+len(generationFTSDocidMaps):
+		m := generationFTSDocidMaps[c.table-len(initialSidecarTables)]
+		moved.Rows, next.after, err = copyInitialFTSPage(ctx, tx, m, to, repo, c.after, limit)
+	default:
+		return c, moved, true, nil
+	}
+	if err != nil {
+		return c, GenerationCopyCounts{}, false, fmt.Errorf("store_sqlite: copy initial %s page: %w", c.operation(), err)
+	}
+	if next.after == nil {
+		next = initialSidecarCursor{table: c.table + 1}
+	}
+	return next, moved, next.table == len(initialSidecarTables)+len(generationFTSDocidMaps), nil
+}
+
+type initialSidecarPage struct {
+	first, resume, last string
+	keyCount            int
+	scoped              bool
+}
+
+// The primary key is the paging order except where repo_prefix does not
+// follow view_gen. Seek those tables through their repository indexes, using
+// the trailing primary key of a WITHOUT ROWID index to break ties.
+func describeInitialSidecar(ctx context.Context, tx *sql.Tx, table string) (*initialSidecarPage, error) {
+	columns, err := generationCopyColumns(ctx, tx, table)
+	if err != nil {
+		return nil, err
+	}
+	gen := slices.Index(columns, viewGenColumnName)
+	if gen < 0 {
+		return nil, fmt.Errorf("store_sqlite: %s is not generation-keyed", table)
+	}
+	p := &initialSidecarPage{scoped: slices.Contains(columns, "repo_prefix")}
+	from := " FROM " + table
+	var keys []string
+	switch table {
+	case "clone_shingles", "vectors", "churn_enrichment", "coverage_enrichment", "release_enrichment", "blame_enrichment":
+		from += " INDEXED BY " + strings.TrimSuffix(table, "_enrichment") + "_by_repo"
+		keys = []string{"node_id"}
+	case "constant_values":
+		from += " INDEXED BY constant_values_by_file"
+		keys = []string{"file_path", "node_id"}
+	case "generation_contract_work":
+		from += " INDEXED BY generation_contract_work_scope"
+		keys = []string{"checkout_id", "token"}
+	case "generation_contract_boundary_keys":
+		from += " INDEXED BY contract_boundary_keys_file"
+		keys = []string{"checkout_id", "file_path", "key_kind", "lookup_key"}
+	default:
+		keys, err = chainFoldKeys(ctx, tx, table)
+		if err != nil {
+			return nil, err
+		}
+		if keys[0] == "repo_prefix" {
+			keys = keys[1:]
+		}
+	}
+	scope := ""
+	if p.scoped {
+		// The enrichment indexes are partial. Initial copies always name a
+		// nonempty repository; make that explicit to SQLite's planner.
+		scope = " AND repo_prefix = ? AND repo_prefix <> ''"
+	}
+	insert := "INSERT INTO " + table + " (" + strings.Join(columns, ", ") + ") SELECT "
+	columns[gen] = "?"
+	insert += strings.Join(columns, ", ") + from + " WHERE view_gen = 0" + scope
+	if len(keys) == 0 { // at most one row per (generation, repository)
+		p.first = insert + " LIMIT ?"
+		return p, nil
+	}
+	p.keyCount = len(keys)
+	key := strings.Join(keys, ", ")
+	order := " ORDER BY " + key + " LIMIT ?"
+	p.first = insert + order
+	p.resume = insert + " AND (" + key + ") > (" + inPlaceholders(len(keys)) + ")" + order
+	p.last = "SELECT " + key + from + " WHERE view_gen = ?" + scope + " ORDER BY " + strings.Join(keys, " DESC, ") + " DESC LIMIT 1"
+	return p, nil
+}
+
+func (p *initialSidecarPage) copy(ctx context.Context, tx *sql.Tx, to int64, repo string, after []any, limit int) (int64, []any, error) {
+	args := make([]any, 1, 3+len(after))
+	args[0] = to
+	if p.scoped {
+		args = append(args, repo)
+	}
+	scope := args
+	query := p.first
+	if after != nil {
+		query = p.resume
+		args = append(args, after...)
+	}
+	result, err := tx.ExecContext(ctx, query, append(args, limit)...)
+	if err != nil {
+		return 0, nil, err
+	}
+	moved, err := result.RowsAffected()
+	if err != nil || moved < int64(limit) || p.keyCount == 0 {
+		return moved, nil, err
+	}
+	// The empty, exclusively held destination now contains a prefix of this
+	// index. Its last key is a single reverse seek, not another source walk.
+	last := make([]any, p.keyCount)
+	targets := make([]any, p.keyCount)
+	for i := range last {
+		targets[i] = &last[i]
+	}
+	if err := tx.QueryRowContext(ctx, p.last, scope...).Scan(targets...); err != nil {
+		return 0, nil, err
+	}
+	return moved, last, nil
+}
+
+// Page the maps, not the virtual tables. A file can have many content docids
+// and the repository index orders them by file first, not by docid alone.
+func copyInitialFTSPage(ctx context.Context, tx *sql.Tx, m ftsDocidMap, to int64, repo string, after []any, limit int) (int64, []any, error) {
+	index, key := "symbol_fts_rowid_by_repo", "fts_rowid"
+	if m.ids == "content_fts_rowid" {
+		index, key = "content_fts_rowid_by_repo_file", "file_path, fts_rowid"
+	}
+	query := "SELECT fts_rowid FROM " + m.ids + " INDEXED BY " + index + " WHERE view_gen = 0 AND repo_prefix = ?"
+	args := []any{repo}
+	if after != nil {
+		query += " AND (" + key + ") > (" + inPlaceholders(len(after)) + ")"
+		args = append(args, after...)
+	}
+	docids, err := readDocidsTx(ctx, tx, query+" ORDER BY "+key+" LIMIT ?", append(args, limit)...)
+	if err != nil {
+		return 0, nil, err
+	}
+	// Advance past every map entry, even one whose document is missing.
+	var last []any
+	if len(docids) == limit {
+		id := docids[len(docids)-1]
+		if m.ids == "content_fts_rowid" {
+			var path string
+			if err := tx.QueryRowContext(ctx, "SELECT file_path FROM content_fts_rowid WHERE fts_rowid = ?", id).Scan(&path); err != nil {
+				return 0, nil, err
+			}
+			last = []any{path, id}
+		} else {
+			last = []any{id}
+		}
+	}
+	moved, err := copyFTSDocidsTx(ctx, tx, m, to, docids)
+	return moved, last, err
+}

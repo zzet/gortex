@@ -22,6 +22,8 @@ type sqliteWriteGate struct {
 	// stage) watches it and yields as soon as a writer queues.
 	waiters        atomic.Int32
 	reclaimWaiters atomic.Int32 // maintenance queues are not foreground writer demand
+	// Only sample contended foreground operations during an initial copy.
+	copyWaiter atomic.Pointer[initialCopyWaiter]
 	// holder is the current hold, recorded only while the hold watchdog runs.
 	holder atomic.Pointer[holdRecord]
 	// onRelease runs at every Unlock while the gate is still held (the
@@ -132,6 +134,8 @@ func (g *sqliteWriteGate) lockContext(ctx context.Context, foreground bool) erro
 	waiters := &g.waiters
 	if !foreground {
 		waiters = &g.reclaimWaiters
+	} else if sample := g.copyWaiter.Load(); sample != nil {
+		defer sample.queued()()
 	}
 	waiters.Add(1)
 	defer waiters.Add(-1)

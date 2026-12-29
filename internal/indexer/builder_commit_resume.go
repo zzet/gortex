@@ -563,7 +563,16 @@ func (b *SparseGenerationBuilder) runPostPassStages(
 			return false, err
 		}
 		markPayloadPhase(ctx, generationID, PublicationPayloadFlushed)
-		if err := b.Store.PublishPayloadGeneration(ctx, generationID, time.Now().Unix()); err != nil {
+		var err error
+		if req.initialCopyWitness != nil {
+			err = b.Store.PublishPayloadGenerationWithInputWitness(ctx, generationID, time.Now().Unix(), req.initialCopyWitness)
+			if errors.Is(err, store_sqlite.ErrPayloadInputChanged) {
+				err = fmt.Errorf("%w: %w", store_sqlite.ErrInitialCopyAbandoned, err)
+			}
+		} else {
+			err = b.Store.PublishPayloadGeneration(ctx, generationID, time.Now().Unix())
+		}
+		if err != nil {
 			return false, fmt.Errorf("indexer: publish generation %d: %w", generationID, err)
 		}
 		s.report.Work.mark("publish")

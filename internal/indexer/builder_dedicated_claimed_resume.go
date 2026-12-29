@@ -27,11 +27,10 @@ import (
 // reservation already holds a complete payload the build resumes after the
 // payload step instead of producing it again. Complete means the generation's
 // own index state names the reserved commit with the reserved extractor
-// versions: the copy moves generation zero's repo_index_state row in the same
-// transaction as the rows (it is a per-generation sidecar), and a re-parse
-// writes it at the end of its pass, so a generation carrying it holds the whole
-// payload. A reservation holding a partial payload keeps the established
-// recovery (a full re-derivation over it).
+// versions. The native copier additionally keeps a durable building producer
+// until guarded publication. A leader finding it on restart rejects the whole
+// reservation in JoinPayloadBuildFlight: the process-local cursor and witness
+// cannot be recovered, even if all the payload rows landed.
 
 // claimedBaseResumeRoute is the source-plan route of a resumed build.
 const claimedBaseResumeRoute = "resume_claimed_payload"

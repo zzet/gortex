@@ -155,6 +155,10 @@ type GenerationCopyCounts = store_sqlite.GenerationCopyCounts
 // seconds. That wait is no attempt and holds nothing either, and it takes at
 // most claimedBaseCopyInputsWaitLimit.
 func (b *SparseGenerationBuilder) BuildClaimedDedicatedBase(ctx context.Context, request ClaimedDedicatedBaseRequest) (int64, BuildReport, error) {
+	return b.buildClaimedBaseWithRetry(ctx, request, "")
+}
+
+func (b *SparseGenerationBuilder) buildClaimedBaseWithRetry(ctx context.Context, request ClaimedDedicatedBaseRequest, refused string) (int64, BuildReport, error) {
 	generationID := request.Claim.GenerationID
 	retryBackoff := claimedBaseCopyRetryBackoff
 	if b != nil && b.copyRetryBackoff != nil {
@@ -173,7 +177,6 @@ func (b *SparseGenerationBuilder) BuildClaimedDedicatedBase(ctx context.Context,
 		inputsWaitLeft = b.copyInputsWaitLimit
 	}
 	attempts := 0
-	var refused string // why no copy is tried any more
 	for {
 		generation, report, err := b.buildClaimedDedicatedBase(ctx, request, refused)
 		if errors.Is(err, errBaseHeldByCommitLayer) {
@@ -525,6 +528,26 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 		// Asked before the plan reads the inputs: whoever accepts them in
 		// between is still seen as renewing them, and the plan is made again.
 		renewed := request.InputsRenewed != nil && request.InputsRenewed()
+		// InputsRenewed may itself finish accepting the baseline. Start
+		// watching after that callback but before trusting any source read.
+		if native, ok := copier.(*store_sqlite.Store); ok && copyRefused == "" {
+			// Don't install triggers for an already dirty or absent corpus.
+			// The plan repeats this cheap probe under the witness.
+			if _, copyRefused = cleanInitialCopyState(native, req.RepoPrefix); copyRefused == "" {
+				witness, err := native.CaptureInitialCopyWitness(ctx, req.RepoPrefix)
+				if err != nil {
+					return 0, BuildReport{}, err
+				}
+				req.initialCopyWitness = witness
+				defer func() {
+					if req.initialCopyWitness != nil {
+						if err := witness.ReleaseInitialCopyWitness(native); err != nil {
+							b.Logger.Warn("release initial copy witness", zap.Int64("generation", claim.GenerationID), zap.Error(err))
+						}
+					}
+				}()
+			}
+		}
 		takeCopy, zeroState, why = b.claimedBaseCopyPlan(ctx, handle, request.RootPath, req.RepoPrefix,
 			identity.TreeOID, identity.ExtractorVersions, hasCopier, copyRefused)
 		if renewed && why == copyRefusedByPendingInputs {
@@ -535,8 +558,16 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 	if !resume && request.HeldBy != nil && len(request.HeldBy()) > 0 {
 		return 0, BuildReport{}, errBaseHeldByCommitLayer
 	}
-	if takeCopy {
-		route = b.prepareCopiedDedicatedBase(copier, req.RepoPrefix, claim.GenerationID, handle, zeroState)
+	if !takeCopy {
+		if req.initialCopyWitness != nil {
+			witness := req.initialCopyWitness
+			req.initialCopyWitness = nil
+			if err := witness.ReleaseInitialCopyWitness(b.Store); err != nil {
+				return 0, BuildReport{}, err
+			}
+		}
+	} else {
+		route = b.prepareCopiedDedicatedBase(copier, req.RepoPrefix, claim.GenerationID, handle, zeroState, req.initialCopyWitness)
 		// The copy route re-derives the whole generation from generation zero
 		// and has just proved the reservation carries no rows of its own, which
 		// is exactly the property the runner's recovery gate protects: an
@@ -582,9 +613,12 @@ func (b *SparseGenerationBuilder) buildClaimedDedicatedBase(ctx context.Context,
 	// real gate waiters and ordinary mutations, not that dependent ticket.
 	ctx = withInitialDrainCooperation(ctx, b.Store.CompetingWriteWanted)
 
-	// One bracket, both routes. See generationBulkWindow for why it is opened
-	// from inside the payload preparation and closed from out here.
+	// A stepped copy must hand the writer back between transactions and
+	// leave checkpoints free to reclaim WAL space while it waits.
 	loader, _ := b.generationBulkLoader(request)
+	if req.initialCopyWitness != nil && request.BulkLoad == nil {
+		loader = nil
+	}
 	if resume {
 		// The generation already holds its payload; a bulk window opens only
 		// over an empty generation.
@@ -1066,14 +1100,11 @@ func (b *SparseGenerationBuilder) claimedBaseCopyPlan(
 		return false, none, "the reserved generation carries interrupted contract input"
 	}
 	inputsPending := false
-	state, found, err := b.Store.AtGeneration(generationZero).GetRepoIndexState(repoPrefix)
+	state, reason := cleanInitialCopyState(b.Store, repoPrefix)
+	if reason != "" {
+		return false, none, reason
+	}
 	switch {
-	case err != nil:
-		return false, none, "generation zero index provenance is unreadable"
-	case !found || state.IndexedSHA == "":
-		return false, none, "generation zero recorded no index provenance"
-	case state.Dirty:
-		return false, none, "generation zero indexed a dirty working tree"
 	case state.ExtractorVersions == "" || extractorVersions == "":
 		return false, none, "generation zero recorded no extractor versions"
 	case state.ExtractorVersions != extractorVersions:
@@ -1118,6 +1149,19 @@ func (b *SparseGenerationBuilder) claimedBaseCopyPlan(
 		return false, none, copyRefusedByPendingInputs
 	}
 	return true, state, "the working tree is clean at the reserved tree"
+}
+
+func cleanInitialCopyState(store *store_sqlite.Store, repoPrefix string) (graph.RepoIndexState, string) {
+	state, found, err := store.AtGeneration(generationZero).GetRepoIndexState(repoPrefix)
+	switch {
+	case err != nil:
+		return graph.RepoIndexState{}, "generation zero index provenance is unreadable"
+	case !found || state.IndexedSHA == "":
+		return graph.RepoIndexState{}, "generation zero recorded no index provenance"
+	case state.Dirty:
+		return graph.RepoIndexState{}, "generation zero indexed a dirty working tree"
+	}
+	return state, ""
 }
 
 // claimedBaseWorkingTreeState answers "what commit is this checkout on, and is
@@ -1211,29 +1255,30 @@ func (b *SparseGenerationBuilder) generationZeroPathsOutsideTree(
 // masks are not derived from the plan either: writeMasks reads the generation's
 // own file inventory and node set back out of the handle, so the copied payload
 // produces exactly the replacement claims its own rows justify.
-// The whole write happens inside the generation-scoped bulk-load bracket that
-// the build opened just before calling this preparation, and the bracket is
-// opened there rather than here because the RE-PARSE route needs the same one
-// and has no preparation of its own to hang it on. Everything the bracket has
-// to be true of is argued on generationBulkWindow; what matters here is only
-// that a copy is one write and it is inside it.
-//
-// Everything after the copy — enrichment, context separation, masks and
-// producer states — runs inside the same window, and the publication runs
-// outside it, on the shared lifecycle the re-parse route uses too, so the two
-// routes finish identically.
+// The native copier commits private pages without a long-lived bulk lease.
+// Publication uses the same witness that admitted each of those pages.
 func (b *SparseGenerationBuilder) prepareCopiedDedicatedBase(
 	copier GenerationPayloadCopier,
 	repoPrefix string,
 	generationID int64,
 	handle *store_sqlite.Store,
 	zeroState graph.RepoIndexState,
+	witness *store_sqlite.PayloadInputWitness,
 ) generationPayloadPreparation {
 	return func(ctx context.Context) (source.ContentSource, buildPlan, BuildReport, error) {
 		var counts GenerationCopyCounts
 		var err error
 		if native, ok := copier.(*store_sqlite.Store); ok {
-			counts, err = native.CopyPayloadGenerationCooperatively(ctx, generationZero, generationID, repoPrefix)
+			counts, err = native.CopyPayloadGenerationCooperatively(ctx, generationID, witness, func(y *store_sqlite.GenerationCopyYield) {
+				firstCopySettled(ctx)()
+				b.Logger.Info("initial committed base copy yielded a page",
+					zap.Int64("generation", generationID), zap.String("operation", y.Operation),
+					zap.String("queued_operation", y.Writer), zap.Int("queued_writers", y.QueuedWriters),
+					zap.Int("committed_steps", y.Steps), zap.Int64("committed_rows", y.Rows))
+			})
+			if errors.Is(err, store_sqlite.ErrPayloadInputChanged) || errors.Is(err, store_sqlite.ErrWarmupWALPressure) {
+				return nil, buildPlan{}, BuildReport{}, fmt.Errorf("%w: %w", store_sqlite.ErrInitialCopyAbandoned, err)
+			}
 		} else {
 			counts, err = copier.CopyPayloadGeneration(ctx, generationZero, generationID, repoPrefix)
 		}

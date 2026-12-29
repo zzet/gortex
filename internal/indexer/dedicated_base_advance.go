@@ -187,16 +187,20 @@ func untilClosing[T any](p *dedicatedBasePublisher, ask func() T) func() T {
 	}
 }
 
+func (p *dedicatedBasePublisher) initialBaseRequest(observation dedicatedBaseObservation, claim store_sqlite.DedicatedBaseBuildClaim) ClaimedDedicatedBaseRequest {
+	return ClaimedDedicatedBaseRequest{
+		Claim: claim, RootPath: observation.RootPath, WorkspaceID: observation.WorkspaceID,
+		ProjectID: observation.ProjectID, PrePublish: observation.PrePublish,
+		HeldBy: untilClosing(p, observation.HeldBy), InputsRenewed: untilClosing(p, observation.InputsRenewed),
+	}
+}
+
 // buildObservedClaim dispatches by the reservation actually returned by the
 // catalog. A cached or coalesced claim can name a different valid parent than
 // the caller proposed. Never splice the observed active reader under that claim.
 func (p *dedicatedBasePublisher) buildObservedClaim(ctx context.Context, observation dedicatedBaseObservation, claim store_sqlite.DedicatedBaseBuildClaim, leases *graphview.LeaseManager) (int64, BuildReport, error) {
 	if claim.BaseGenerationID == 0 {
-		return observation.Builder.BuildClaimedDedicatedBase(ctx, ClaimedDedicatedBaseRequest{
-			Claim: claim, RootPath: observation.RootPath, WorkspaceID: observation.WorkspaceID,
-			ProjectID: observation.ProjectID, PrePublish: observation.PrePublish,
-			HeldBy: untilClosing(p, observation.HeldBy), InputsRenewed: untilClosing(p, observation.InputsRenewed),
-		})
+		return observation.Builder.BuildClaimedDedicatedBase(ctx, p.initialBaseRequest(observation, claim))
 	}
 	if leases == nil {
 		return 0, BuildReport{}, fmt.Errorf("%w: initial runtime cannot consume a claimed delta", store_sqlite.ErrDedicatedBaseCandidate)

@@ -426,6 +426,32 @@ func (p *dedicatedBasePublisher) ensureObserved(ctx context.Context, observe fun
 	}
 	release() // No graph observation gate across physical work or follower waits.
 	id, report, err := p.buildObservedClaim(ctx, observation, out.Claim, leases)
+	if errors.Is(err, store_sqlite.ErrInitialCopyAbandoned) && ctx.Err() == nil && out.Claim.BaseGenerationID == 0 {
+		// The flight failed its generation before waking followers. Rebind
+		// once under the original desire and active-pointer guards. Never
+		// re-index over partial pages, or retry on a new owner or desire.
+		observation.Builder.Logger.Info("discarding interrupted or stale initial copy",
+			zap.Int64("generation", out.Claim.GenerationID), zap.Error(err))
+		if _, err := rand.Read(token[:]); err != nil {
+			return out, fmt.Errorf("indexer: generate replacement base token: %w", err)
+		}
+		claimRequest.AttemptToken = hex.EncodeToString(token[:])
+		claimRequest.BaseGenerationID, claimRequest.LayerID, claimRequest.LowerViewFingerprint = 0, "", ""
+		fresh, claimErr := catalog.ClaimDedicatedBaseBuild(ctx, claimRequest)
+		if claimErr != nil {
+			return out, claimErr
+		}
+		if fresh.GenerationID == out.Claim.GenerationID {
+			return out, err
+		}
+		out.Claim = fresh
+		if fresh.BaseGenerationID != 0 {
+			id, report, err = p.buildObservedClaim(ctx, observation, fresh, leases)
+		} else {
+			request := p.initialBaseRequest(observation, fresh)
+			id, report, err = observation.Builder.buildClaimedBaseWithRetry(ctx, request, "the previous initial copy lost its source or cursor")
+		}
+	}
 	out.Report = report
 	if err != nil {
 		// A canceled flight follower does not own the physical attempt. Never

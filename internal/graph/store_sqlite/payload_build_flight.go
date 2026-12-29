@@ -103,10 +103,12 @@ func (s *Store) JoinPayloadBuildFlight(
 	// arrived here after an adopter already wrote and left. Keep this in the
 	// same catalog read as the lifecycle check.
 	var lifecycle ViewGenerationState
-	var interrupted bool
+	var interrupted, lostCopy bool
 	readErr := s.db.QueryRowContext(ctx, `SELECT state, EXISTS(
- SELECT 1 FROM generation_producer_completeness WHERE view_gen=generation_id AND state=? AND reason=?)
- FROM view_generations WHERE generation_id=?`, string(ProducerStateBuilding), withdrawalReason, generationID).Scan(&lifecycle, &interrupted)
+ SELECT 1 FROM generation_producer_completeness WHERE view_gen=generation_id AND state=? AND reason=?),
+ EXISTS(SELECT 1 FROM generation_producer_completeness WHERE view_gen=generation_id AND producer=? AND state=?)
+ FROM view_generations WHERE generation_id=?`, string(ProducerStateBuilding), withdrawalReason,
+		initialCopyProducer, string(ProducerStateBuilding), generationID).Scan(&lifecycle, &interrupted, &lostCopy)
 	if readErr != nil && !errors.Is(readErr, sql.ErrNoRows) {
 		flight.Complete(readErr)
 		return nil, false, false, readErr
@@ -125,6 +127,15 @@ func (s *Store) JoinPayloadBuildFlight(
 		flight.Complete(nil)
 		return nil, false, true, nil
 	case ViewGenerationBuilding:
+		if lostCopy {
+			// The only valid cursor and repository witness died with the flight.
+			err = s.Catalog().FailViewGeneration(ctx, generationID, ErrInitialCopyAbandoned.Error(), ViewGenerationBuilding)
+			if err == nil {
+				err = ErrInitialCopyAbandoned
+			}
+			flight.Complete(err)
+			return nil, false, false, err
+		}
 		if interrupted {
 			// Leave the reservation alone while a fresh attempt would still
 			// be refused. Never rebuild a frontier from the surviving subset.

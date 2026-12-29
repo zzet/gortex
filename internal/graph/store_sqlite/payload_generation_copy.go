@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -115,17 +116,6 @@ const generationCopyFTSChunk = 100
 // write gate is held for the length of a payload the caller has already
 // decided to write in one piece.
 func (s *Store) CopyPayloadGeneration(ctx context.Context, from, to int64, repoPrefix string) (GenerationCopyCounts, error) {
-	return s.copyPayloadGeneration(ctx, from, to, repoPrefix, false)
-}
-
-// CopyPayloadGenerationCooperatively preserves the atomic copy, but rolls it
-// back if another writer queues. Initial-base callers may then reparse through
-// bounded write batches; retrying an entire copy indefinitely could starve it.
-func (s *Store) CopyPayloadGenerationCooperatively(ctx context.Context, from, to int64, repoPrefix string) (GenerationCopyCounts, error) {
-	return s.copyPayloadGeneration(ctx, from, to, repoPrefix, true)
-}
-
-func (s *Store) copyPayloadGeneration(ctx context.Context, from, to int64, repoPrefix string, cooperative bool) (GenerationCopyCounts, error) {
 	var counts GenerationCopyCounts
 	if ctx == nil {
 		return counts, fmt.Errorf("%w: nil context", ErrCatalogInvalidValue)
@@ -161,23 +151,6 @@ func (s *Store) copyPayloadGeneration(ctx context.Context, from, to int64, repoP
 		return counts, err
 	}
 
-	if cooperative {
-		err := s.withInitialCopyTx(ctx, destination, func(step context.Context, tx *sql.Tx) error {
-			empty, err := generationPayloadEmptyTx(step, tx, to)
-			if err != nil {
-				return err
-			}
-			if !empty {
-				return fmt.Errorf("%w: generation %d", ErrGenerationBulkLoadPopulated, to)
-			}
-			counts, err = copyGenerationPayloadTx(step, tx, from, to, repoPrefix)
-			return err
-		})
-		if err != nil {
-			return GenerationCopyCounts{}, err
-		}
-		return counts, nil
-	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	tx, err := destination.beginWriteContext(ctx)
@@ -440,33 +413,38 @@ func copyGenerationSharedTx(ctx context.Context, tx *sql.Tx, from, to int64, rep
 	return total, nil
 }
 
+// Both the atomic copy and the page cursor substitute the generation,
+// omit physical edge IDs and carry every writable column.
+func generationCopyInsert(ctx context.Context, tx *sql.Tx, table, alias string) (string, error) {
+	cols, err := generationCopyColumns(ctx, tx, table)
+	if err != nil {
+		return "", err
+	}
+	if !slices.Contains(cols, viewGenColumnName) {
+		return "", fmt.Errorf("store_sqlite: %s is not generation-keyed, so a generation copy cannot scope it", table)
+	}
+	if table == "edges" {
+		cols = slices.DeleteFunc(cols, func(col string) bool { return col == "id" })
+	}
+	insert := "INSERT INTO " + table + " (" + strings.Join(cols, ", ") + ") SELECT "
+	for i, col := range cols {
+		if col == viewGenColumnName {
+			cols[i] = "?1"
+		} else {
+			cols[i] = alias + "." + col
+		}
+	}
+	return insert + strings.Join(cols, ", "), nil
+}
+
 // copyGenerationSelectionTx copies the rows of one table that fromSQL selects
 // under alias. The destination is the statement's first parameter.
 func copyGenerationSelectionTx(ctx context.Context, tx *sql.Tx, table, alias, fromSQL string, to, from int64, repoPrefix string) (int64, error) {
-	columns, err := generationCopyColumns(ctx, tx, table)
+	insert, err := generationCopyInsert(ctx, tx, table, alias)
 	if err != nil {
 		return 0, err
 	}
-	insert := make([]string, 0, len(columns))
-	projection := make([]string, 0, len(columns))
-	generationKeyed := false
-	for _, column := range columns {
-		if table == "edges" && column == "id" {
-			continue
-		}
-		insert = append(insert, column)
-		if column == viewGenColumnName {
-			generationKeyed = true
-			projection = append(projection, "?1")
-			continue
-		}
-		projection = append(projection, alias+"."+column)
-	}
-	if !generationKeyed {
-		return 0, fmt.Errorf("store_sqlite: %s is not generation-keyed, so a generation copy cannot scope it", table)
-	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO `+table+` (`+strings.Join(insert, ", ")+`)
-SELECT `+strings.Join(projection, ", ")+fromSQL, to, from, repoPrefix)
+	result, err := tx.ExecContext(ctx, insert+fromSQL, to, from, repoPrefix)
 	noteTableRows(table, result, err)
 	if err != nil {
 		return 0, fmt.Errorf("store_sqlite: copy %s from generation %d to %d: %w", table, from, to, err)
