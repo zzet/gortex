@@ -2070,7 +2070,7 @@ func (s *Server) validateFacadeInput(spec facadeOperationSpec, input map[string]
 			facadeSelectorPresent(target["file"]) && facadeSelectorPresent(target["query"]) {
 			return NewStructuredErrorResult(StructuredError{
 				ErrorCode: ErrCodeInvalidArgument,
-				Message:   "target must contain exactly one selector; for search.text, send the needle as query and the file as options.path",
+				Message:   "target must contain exactly one selector; for search.text, move query to the top level and keep target.file, or pass the file as options.path",
 				Data: map[string]any{
 					"field":     "target",
 					"selectors": []string{"file", "query"},

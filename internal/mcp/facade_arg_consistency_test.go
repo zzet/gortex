@@ -88,6 +88,7 @@ func TestSearchTextFileQueryTargetPointsAtQueryAndPath(t *testing.T) {
 	require.Equal(t, ErrCodeInvalidArgument, refused.ErrorCode)
 	require.Contains(t, refused.Message, "target must contain exactly one selector")
 	require.Contains(t, refused.Message, "query")
+	require.Contains(t, refused.Message, "target.file")
 	require.Contains(t, refused.Message, "options.path")
 	require.NotContains(t, refused.Message, needle)
 	require.NotContains(t, refused.Message, file)
