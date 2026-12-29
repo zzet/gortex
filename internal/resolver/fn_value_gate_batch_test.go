@@ -26,6 +26,35 @@ func (s *fnValueNameBatchRecordingStore) FindNodesByNames(names []string) map[st
 	return s.Store.FindNodesByNames(names)
 }
 
+func TestResolveFnValueCallbacksBatchesUngatedMissesAcrossFiles(t *testing.T) {
+	g := graph.New()
+	g.AddBatch([]*graph.Node{
+		{ID: "a.go::run", Kind: graph.KindFunction, Name: "run", FilePath: "a.go"},
+		{ID: "b.go::run", Kind: graph.KindFunction, Name: "run", FilePath: "b.go"},
+		{ID: "a.go::handle", Kind: graph.KindFunction, Name: "handle", FilePath: "a.go"},
+		{ID: "b.go::run.handle", Kind: graph.KindLocal, Name: "handle", FilePath: "b.go"},
+	}, nil)
+	for _, file := range []string{"a.go", "b.go"} {
+		for _, name := range []string{"handle", "missing"} {
+			e := fnValueCandidateEdge(file+"::run", name, file, 10)
+			e.Meta["fn_value_ungated"] = true
+			g.AddEdge(e)
+		}
+	}
+	store := &fnValueNameBatchRecordingStore{Store: g}
+	if got := runLegacyFrameworkSynth(store, ResolveFnValueCallbacks); got != 2 {
+		t.Fatalf("got %d registrations, want local and same-package bindings", got)
+	}
+	for _, from := range []string{"a.go::run", "b.go::run"} {
+		if boundCallbackEdge(g, from, "a.go::handle") == nil {
+			t.Errorf("missing handler from %s", from)
+		}
+	}
+	if store.findByNameCalls != 0 || store.findByNamesCalls != 1 || len(store.batchedNames) != 2 {
+		t.Fatalf("point lookups %v, batches %d, names %v", store.exactNames, store.findByNamesCalls, store.batchedNames)
+	}
+}
+
 func TestResolveFnValueCallbacksBatchesOnlyTheCertainGlobalNameLookups(t *testing.T) {
 	base := graph.New()
 	source := &graph.Node{

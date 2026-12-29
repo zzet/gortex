@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -159,13 +160,11 @@ func resolveFnValueCandidates(g graph.Store, candidates []*graph.Edge, prior *Fn
 	fnValueResolved.Add(int64(len(candidates)))
 
 	sameFileTarget := newFnValueSameFileTargetLookup(g, candidates)
-	// Resolve global names lazily. Most candidates bind within their file, so a
-	// pass-wide FindNodesByNames prefetch decodes and retains a much larger node
-	// set than the gate uses. The memo still collapses repeated positive and
-	// negative lookups to one bounded store query per distinct global name.
+	// Only prefetch names that need a global lookup. Other names (such
+	// as self members) still share the same positive and negative memo.
 	var examples rustExampleCache
 	nameMemo := make(map[string][]*graph.Node)
-	prefetchCertainFnValueNames(g, candidates, nameMemo)
+	prefetchCertainFnValueNames(g, candidates, sameFileTarget, nameMemo)
 	for _, edge := range candidates {
 		name, _ := edge.Meta[metaFnValueName].(string)
 		// Resolution scope depends on the captured form. A special form's
@@ -651,36 +650,44 @@ func isFnValueNonTarget(name string) bool {
 	return false
 }
 
-// prefetchCertainFnValueNames reads, in one batch, the names the gate is
-// certain to look up across the repository: a gate-skipping value and a
-// member of a named receiver type. Every other candidate binds in its own
-// file first and reads its name lazily only if that fails (an ungated
-// fallback, a self member), so the batch holds exactly the rows the per-name
-// reads would have decoded, in one round trip instead of one per name.
-func prefetchCertainFnValueNames(g graph.Store, candidates []*graph.Edge, memo map[string][]*graph.Node) {
+// prefetchCertainFnValueNames includes an ungated plain name only after
+// its same-file lookup fails. A bare Go name cannot bind a local method.
+func prefetchCertainFnValueNames(g graph.Store, candidates []*graph.Edge, sameFileTarget func(string, string, bool) string, memo map[string][]*graph.Node) {
 	var names []string
-	seen := make(map[string]struct{})
 	for _, edge := range candidates {
 		name, _ := edge.Meta[metaFnValueName].(string)
-		if name == "" {
+		if _, seen := memo[name]; seen || name == "" {
 			continue
 		}
 		recvHint, _ := edge.Meta["fn_ref_recv_hint"].(string)
 		skipGate, _ := edge.Meta["skip_gate"].(bool)
-		if !skipGate && (recvHint == "" || recvHint == "<self>") {
-			continue
+		if !skipGate {
+			switch recvHint {
+			case "<self>":
+				continue // a global lookup depends on the caller's receiver
+			case "":
+				ungated, _ := edge.Meta["fn_value_ungated"].(bool)
+				form, _ := edge.Meta["fn_ref_form"].(string)
+				if !ungated || sameFileTarget(edge.FilePath, name, form == fnRefFormBare) != "" {
+					continue
+				}
+			}
 		}
-		if _, dup := seen[name]; dup {
-			continue
-		}
-		seen[name] = struct{}{}
+		memo[name] = nil // also cache misses
 		names = append(names, name)
 	}
-	if len(names) == 0 {
-		return
+	// The edge facade forwards node reads, but hides the optional name
+	// index filter. Keep any underlying scoped or delta view intact.
+	if batch, ok := g.(*frameworkEdgeBatchStore); ok {
+		g = batch.Store
 	}
-	found := g.FindNodesByNames(names)
-	for _, name := range names {
-		memo[name] = found[name]
+	// Only functions and methods can bind. Exclude high-volume collisions
+	// on the name index before SQLite fetches their full rows.
+	exclude := []graph.NodeKind{graph.KindLocal, graph.KindParam, graph.KindField, graph.KindImport,
+		graph.KindVariable, graph.KindConstant, graph.KindType, graph.KindInterface}
+	for chunk := range slices.Chunk(names, 512) {
+		for name, nodes := range graph.FindNodesByNamesExcludingKinds(g, chunk, exclude) {
+			memo[name] = nodes
+		}
 	}
 }
