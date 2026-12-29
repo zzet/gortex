@@ -206,7 +206,6 @@ var extractorSaltExtLang = map[string]string{
 	".fx":     "shader",
 	".fxh":    "shader",
 	".hlsli":  "shader",
-	".vsh":    "shader",
 	".psh":    "shader",
 	".ahk":    "autohotkey",
 	".ahkl":   "autohotkey",

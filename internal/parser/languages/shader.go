@@ -27,7 +27,9 @@ var (
 	shaderResourceRe = regexp.MustCompile(`(?m)^[ \t]*[A-Za-z_]\w*(?:\s*<[^>\n]*>)?\s+(\w+)\s*(?:\[\w*\]\s*)?:\s*register\s*\(`)
 	shaderIncludeRe  = regexp.MustCompile(`(?m)^[ \t]*#[ \t]*include\s+(?:"([^"\n]+)"|<([^>\n]+)>)`)
 	shaderMacroRe    = regexp.MustCompile(`(?m)^[ \t]*#[ \t]*define\s+(\w+)\(`)
-	shaderCallRe     = regexp.MustCompile(`\b([A-Za-z_]\w*)\s*\(`)
+	// A line with nothing but a macro, such as CBUFFER_END.
+	shaderMacroLineRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
+	shaderCallRe      = regexp.MustCompile(`\b([A-Za-z_]\w*)\s*\(`)
 )
 
 const shaderQualifiers = `flat|smooth|noperspective|centroid|sample|patch|invariant|precise|coherent|volatile|restrict|readonly|writeonly|highp|mediump|lowp|const|static|extern|shared`
@@ -41,7 +43,7 @@ func (e *ShaderExtractor) Language() string { return "shader" }
 func (e *ShaderExtractor) Extensions() []string {
 	return []string{
 		".glsl", ".vert", ".frag", ".geom", ".comp", ".tesc", ".tese",
-		".hlsl", ".fx", ".fxh", ".hlsli", ".vsh", ".psh",
+		".hlsl", ".fx", ".fxh", ".hlsli", ".psh",
 	}
 }
 
@@ -95,7 +97,7 @@ func (e *ShaderExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			continue
 		}
 		defined[name] = true
-		funcs = append(funcs, shaderFunc{name: name, start: m[0], at: m[2], end: ahkClose(src, params+body[1]-1)})
+		funcs = append(funcs, shaderFunc{name: name, start: shaderHeaderStart(src, m[0], m[2]), at: m[2], end: ahkClose(src, params+body[1]-1)})
 	}
 	for i := range funcs {
 		f := &funcs[i]
@@ -167,7 +169,8 @@ func (e *ShaderExtractor) Extract(filePath string, src []byte) (*parser.Extracti
 			continue
 		}
 		// `texture.Sample(…)` calls a method of a built-in type.
-		if before := bytes.TrimRight(src[:m[2]], " \t"); bytes.HasSuffix(before, []byte(".")) {
+		before := bytes.TrimRight(src[:m[2]], " \t")
+		if bytes.HasSuffix(before, []byte(".")) || shaderAttribute(src, len(before)-1, m[1]-1) {
 			continue
 		}
 		result.Edges = append(result.Edges, &graph.Edge{
@@ -185,8 +188,51 @@ type shaderFunc struct {
 	start, at, end int
 }
 
+// shaderHeaderStart returns where the header of a function starts, given its
+// match from start to the name. A macro line above it, such as CBUFFER_END,
+// matches like a return type but is no part of the header.
+func shaderHeaderStart(src []byte, start, name int) int {
+	for {
+		nl := bytes.IndexByte(src[start:name], '\n')
+		if nl < 0 {
+			return start
+		}
+		line := bytes.TrimSpace(src[start : start+nl])
+		rest := src[start+nl+1 : name]
+		blank := len(bytes.TrimSpace(rest[:max(bytes.IndexByte(rest, '\n'), 0)])) == 0 && bytes.IndexByte(rest, '\n') >= 0
+		if len(line) > 0 && !blank && !shaderMacroLineRe.Match(line) || len(bytes.TrimSpace(rest)) == 0 {
+			return start
+		}
+		start += nl + 1
+	}
+}
+
+// shaderAttribute reports whether the name with its parenthesis at open is an
+// attribute, as in `[unroll(4)] for (…)`, given the offset before the name. An
+// index such as `weights[slot(i)]` is none.
+func shaderAttribute(src []byte, before, open int) bool {
+	if before < 0 || src[before] != '[' {
+		return false
+	}
+	after := bytes.TrimLeft(src[ahkClose(src, open):], " \t\r\n")
+	if len(after) == 0 || after[0] != ']' {
+		return false
+	}
+	after = bytes.TrimLeft(after[1:], " \t\r\n")
+	if len(after) == 0 || !isShaderWord(after[0]) && after[0] != '[' && after[0] != '{' {
+		return false
+	}
+	// `a[f(i)][j]` is followed by a bracket too, but has a value in front.
+	prev := bytes.TrimRight(src[:before], " \t\r\n")
+	return after[0] != '[' || len(prev) == 0 || !isShaderWord(prev[len(prev)-1]) && prev[len(prev)-1] != ']'
+}
+
+func isShaderWord(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+}
+
 // shaderBuiltinTypeRe matches the constructors of the built-in types.
-var shaderBuiltinTypeRe = regexp.MustCompile(`^(?:[biud]?vec[234]|d?mat[234](?:x[234])?|(?:float|half|double|int|uint|bool|min16float|min16u?int|min10float|min12int|u?int16_t|u?int64_t|float16_t)(?:[1-4](?:x[1-4])?)?)$`)
+var shaderBuiltinTypeRe = regexp.MustCompile(`^(?:[biud]?vec[234]|d?mat[234](?:x[234])?|(?:float|half|fixed|double|int|uint|bool|min16float|min16u?int|min10float|min12int|u?int16_t|u?int64_t|float16_t)(?:[1-4](?:x[1-4])?)?|[iu]?sampler(?:1D|2D|3D|Cube|2DRect|2DMS|Buffer)(?:Array)?(?:Shadow)?)$`)
 
 // shaderBuiltinFuncRe matches the families of built-in functions with many variants.
 var shaderBuiltinFuncRe = regexp.MustCompile(`^(?:(?:texture|shadow)(?:1D|2D|3D|Cube|2DRect)?(?:Array|Proj|Lod|Grad|Bias|Fetch|Offsets?|Size|Samples|Gather|QueryLod|QueryLevels|EXT|ARB)*|texelFetch(?:Offset)?|image(?:Load|Store|Size|Samples|Atomic\w+)|atomic(?:Counter\w*|Add|Min|Max|And|Or|Xor|Exchange|CompSwap)|subgroup[A-Z]\w*|Interlocked[A-Z]\w*|Wave(?:Is|Get|Active|All|Read|Prefix|Multi)\w*)$`)

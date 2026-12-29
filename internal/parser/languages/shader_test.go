@@ -218,3 +218,46 @@ void main() { x = blur(uv); }
 	assert.Contains(t, symbols, "function main 8-8")
 	assert.Equal(t, []string{"blurSlow>tap:6", "main>blur:8"}, calls)
 }
+
+func TestShaderExtractor_AttributesInABodyAreNoCalls(t *testing.T) {
+	_, calls := shaderOutline(t, "a.hlsl", `float4 Blur(float2 uv) {
+    float4 c = 0;
+    [unroll(4)] for (int i = 0; i < 4; i++) c += Tap(uv, i);
+    [loop][unroll( 8 )]
+    for (int j = 0; j < 8; j++) c += weights[Slot(j)] * grid[0][Row(j)][Col(j)];
+    if (uv.x > 0) [call_attr(1)] { c += table[Pick(1)]; }
+    return c;
+}
+`)
+	assert.Equal(t, []string{"Blur>Tap:3", "Blur>Slot:5", "Blur>Row:5", "Blur>Col:5", "Blur>Pick:6"}, calls)
+}
+
+func TestShaderExtractor_MoreConstructors(t *testing.T) {
+	_, calls := shaderOutline(t, "a.frag", `vec4 f(vec2 p) {
+    fixed4 a = fixed4(1, 0, 0, fixed(1));
+    return texture(sampler2DShadow(t, s), p) + texture(sampler3D(t, s), p) + texture(isampler2D(t, s), p) +
+        texture(sampler2DArray(t, s), p) + samplerFor(p);
+}
+`)
+	assert.Equal(t, []string{"f>samplerFor:4"}, calls)
+}
+
+func TestShaderExtractor_HeaderStart(t *testing.T) {
+	symbols, _ := shaderOutline(t, "a.hlsl", `CBUFFER_START(UnityPerMaterial)
+    float4 _Color;
+CBUFFER_END
+
+float4 frag(v2f i) : SV_Target { return _Color; }
+ENDHLSL_BLOCK
+float4 next(v2f i) { return _Color; }
+
+static
+float4
+split(v2f i) { return _Color; }
+[numthreads(8, 8, 1)]
+void CSMain() { }
+`)
+	assert.ElementsMatch(t, []string{
+		"function frag 5-5", "function next 7-7", "function split 9-11", "function CSMain 12-13",
+	}, symbols)
+}
