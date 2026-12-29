@@ -3,11 +3,21 @@
 package mcp
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
+	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/indexer"
+	"github.com/zzet/gortex/internal/parser"
+	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/query"
 	"github.com/zzet/gortex/internal/search/rerank"
 )
@@ -165,4 +175,78 @@ func TestRefinementPrefersConcreteAnchorOwnerOverForwarder(t *testing.T) {
 	require.Equal(t, implementation.node.ID, explorePreferredRefinementSymbol(
 		"replacement implementation for --replace", []exploreTarget{wrapper, implementation},
 	))
+}
+
+// An anchor that names no indexed symbol falls back to a case-sensitive scan
+// of the source, so the scan has to use the spelling the task used.
+func TestSyntacticAnchorSourceFallbackKeepsTaskSpelling(t *testing.T) {
+	root := t.TempDir()
+	source := `package hooks
+
+func wireHooks(on func(string)) {
+	on("buildMutationBriefing")
+}
+
+func parseArgs(on func(string)) {
+	on("--replace")
+}
+
+func readNotes(on func(string)) {
+	on("TODO.md")
+}
+
+func observeWire(on func(string)) {
+	on("Wire::sendFrame")
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(root, "hooks.go"), []byte(source), 0o644))
+
+	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	registry := parser.NewRegistry()
+	languages.RegisterAll(registry)
+	idx := indexer.New(store, registry, config.IndexConfig{}, zap.NewNop())
+	_, err = idx.IndexCtx(context.Background(), root)
+	require.NoError(t, err)
+	engine := query.NewEngine(store)
+	engine.SetSearchProvider(idx.Search)
+
+	for _, tc := range []struct {
+		name, task, owner string
+	}{
+		{"camel case", "where does buildMutationBriefing run", "wireHooks"},
+		{"two spellings of one name", "where do buildMutationBriefing and BuildMutationBriefing run", "wireHooks"},
+		{"qualified name", "where is Wire::sendFrame observed", "observeWire"},
+		{"flag", "why does --replace fail", "parseArgs"},
+		{"file name", "who reads TODO.md at startup", "readNotes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core, logs := observer.New(zap.DebugLevel)
+			server := pinExploreSourceLiteralRecallBudget(
+				&Server{graph: store, engine: engine, indexer: idx, logger: zap.New(core)},
+			)
+
+			candidates, protected := server.gatherExploreSyntacticAnchorCandidatesCollecting(
+				context.Background(), tc.task, nil, engine, query.QueryOptions{}, nil, nil,
+			)
+
+			scans := logs.FilterMessageSnippet("explore source literal recall").All()
+			require.Len(t, scans, 1, "symbol search must miss the anchor")
+			require.EqualValues(t, 1, scans[0].ContextMap()["attempted_terms"], "one spelling, one scan")
+			require.Len(t, candidates, 1)
+			require.Equal(t, tc.owner, candidates[0].Node.Name)
+			require.Equal(t, map[int]string{0: candidates[0].Node.ID}, protected)
+			require.Positive(t, candidates[0].Signals[exploreSourceLiteralSignal])
+		})
+	}
+}
+
+func TestSyntacticAnchorPathMatchIgnoresCase(t *testing.T) {
+	anchors := exploreSyntacticAnchors("fix the open item in TODO.md")
+	require.Len(t, anchors, 1)
+	for _, path := range []string{"TODO.md", "docs/todo.md", "docs/Todo.MD"} {
+		require.True(t, exploreSyntacticAnchorMatchesPath(anchors[0], &graph.Node{FilePath: path}), path)
+	}
+	require.False(t, exploreSyntacticAnchorMatchesPath(anchors[0], &graph.Node{FilePath: "docs/old-todo.md"}))
 }

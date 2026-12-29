@@ -29,9 +29,11 @@ const (
 // prose query shaping poorly, but often name the missing implementation more
 // precisely than the surrounding natural language.
 type exploreSyntacticAnchor struct {
-	task          string
-	intent        exploreQueryIntent
-	query         string
+	task   string
+	intent exploreQueryIntent
+	query  string
+	// source keeps the spelling the task used: the source scan that takes it is
+	// case-sensitive. Everything else compares it case-insensitively.
 	source        string
 	terms         []string
 	compact       string
@@ -169,7 +171,7 @@ func newExploreSyntacticAnchor(raw string) (exploreSyntacticAnchor, bool) {
 	}
 	return exploreSyntacticAnchor{
 		query:         query,
-		source:        strings.ToLower(raw),
+		source:        raw,
 		terms:         terms,
 		compact:       compact,
 		qualifiedName: qualifiedName,
