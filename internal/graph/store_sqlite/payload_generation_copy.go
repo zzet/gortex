@@ -57,11 +57,9 @@ const generationCopyFTSChunk = 100
 //
 // # What it copies
 //
-// Every generation-keyed table, enumerated from the schema rather than listed
-// here: `nodes`, `edges`, the sidecar registry and the ownership-mask registry
-// (both through payloadSweepTables, which is the same enumeration the
-// retirement sweep walks, so a sidecar added later is copied without a second
-// edit), and the two FTS5 projections through their docid maps. Every table's
+// Every payload table: `nodes`, `edges`, the registries enumerated by
+// payloadCopyTables, and the two FTS5 projections through their docid maps.
+// Generation-local resolver checkpoints are not payload. Every table's
 // column list is read back from the schema itself (pragma_table_xinfo, hidden
 // = 0), so a promoted column added by a migration rides along and a GENERATED
 // column — which cannot be written — is skipped.
@@ -240,7 +238,7 @@ func copyGenerationPayloadTx(ctx context.Context, tx *sql.Tx, from, to int64, re
 	for _, docidMap := range generationFTSDocidMaps {
 		skip[docidMap.ids] = struct{}{}
 	}
-	for _, table := range payloadSweepTables() {
+	for _, table := range payloadCopyTables() {
 		if _, deferred := skip[table]; deferred {
 			continue
 		}

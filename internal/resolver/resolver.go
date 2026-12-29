@@ -2066,20 +2066,10 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	if err := ctx.Err(); err != nil {
 		return &ResolveStats{}, err
 	}
-	continuation := r.lspContinuation
-	if continuation != nil && r.lspHelper != nil {
-		if err := continuation.acquire(ctx); err != nil {
-			return &ResolveStats{}, err
-		}
+	if err := r.lockWholePass(ctx); err != nil {
+		return &ResolveStats{}, err
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	defer r.finishLSPSpoolLocked()
-	if continuation != nil && r.lspHelper != nil {
-		r.lspDeferredSpool = continuation.spool
-		r.lspDeferredCursor, r.lspDeferredCursorSet = continuation.cursor, continuation.cursorSet
-		defer continuation.release(r)
-	}
+	defer r.unlockWholePass()
 	if _, durable := r.graph.(graph.InEdgePageReader); durable {
 		restore := r.incomingBacklog.settle(false, r.scope)
 		defer func() {
@@ -2826,7 +2816,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 		r.OnComputeDone()
 	}
 
-	lspResult, err := r.runDeferredLSP(ctx, total)
+	lspResult, err := r.runDeferredLSP(ctx, total, false)
 	if err != nil {
 		return resolveError(err)
 	}
@@ -3213,6 +3203,11 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 	}
 	total.PendingBefore = pendingBefore
 	total.PendingAfter = pendingAfter
+	// The guard may have reverted a heuristic bind and refreshed its spool
+	// record. Only checkpoint once those writes have settled.
+	if err := r.saveLSPCheckpoint(ctx); err != nil {
+		return total, err
+	}
 	return total, nil
 }
 

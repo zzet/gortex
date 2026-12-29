@@ -47,8 +47,13 @@ func TestUpgradeKillPointSeamsFireInOrder(t *testing.T) {
 	for v := 41; v < generationRowsTogetherSchemaVersion; v++ {
 		want = append(want, fmt.Sprintf("%s@%d", upgradeInStep, v))
 	}
-	want = append(want, // one conversion does the work of the last two steps
-		fmt.Sprintf("convert@%d", edgeTextsOnceSchemaVersion), fmt.Sprintf("%s@%d", upgradeInStep, edgeTextsOnceSchemaVersion),
+	// The conversion targets the final schema but completes the last
+	// graph-layout step. Additive migrations after it still fire separately.
+	want = append(want, fmt.Sprintf("convert@%d", currentSchemaVersion))
+	for v := edgeTextsOnceSchemaVersion; v <= currentSchemaVersion; v++ {
+		want = append(want, fmt.Sprintf("%s@%d", upgradeInStep, v))
+	}
+	want = append(want,
 		fmt.Sprintf("%s@%d", upgradeIndexRecreation, currentSchemaVersion),
 		fmt.Sprintf("%s@%d", upgradeBeforeStamp, currentSchemaVersion))
 	require.Equal(t, want, points)
@@ -118,13 +123,23 @@ type upgradeKillPoint struct {
 	label   string
 }
 
+func lastGraphConversionVersion() int {
+	for i := len(schemaMigrations) - 1; i >= 0; i-- {
+		if schemaMigrations[i].convertsGraph {
+			return schemaMigrations[i].version
+		}
+	}
+	return 0
+}
+
 // upgradeKillPoints lists where an upgrade from stored is killed: after
 // the backup copy, inside the first, middle and last pending step,
 // during index recreation and just before the stamp.
 func upgradeKillPoints(stored int) []upgradeKillPoint {
 	pending := pendingBetween(stored, currentSchemaVersion, schemaMigrations)
+	conversion := lastGraphConversionVersion()
 	pending = slices.DeleteFunc(pending, func(m schemaMigration) bool {
-		return m.convertsGraph && m.version < currentSchemaVersion // the last such step converts for all of them
+		return m.convertsGraph && m.version < conversion // the last such step converts for all of them
 	})
 	if len(pending) == 0 {
 		return nil
@@ -343,7 +358,7 @@ func TestUpgradeKillPointsRecoverEveryFixture(t *testing.T) {
 	// on the newest one that still needs it.
 	converts := ""
 	for _, source := range sources {
-		if source.version < currentSchemaVersion {
+		if source.version < lastGraphConversionVersion() {
 			converts = source.name
 		}
 	}

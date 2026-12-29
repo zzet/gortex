@@ -110,6 +110,7 @@ type LSPContinuation struct {
 	spool     *deferredLSPSpool
 	cursor    deferredLSPWorkKey
 	cursorSet bool
+	persisted bool
 }
 
 // SetLSPContinuation hands unanswered questions between single-pass masters
@@ -253,27 +254,37 @@ func (s *deferredLSPSpool) append(edges []deferredLSPEdge) error {
 	if s == nil || len(edges) == 0 {
 		return nil
 	}
+	return s.appendRecords(len(edges), func(i int) lspSpoolRecord {
+		de := edges[i]
+		if de.edge == nil {
+			return lspSpoolRecord{}
+		}
+		return lspSpoolRecord{key: deferredLSPWorkKeyFor(de), currentTo: de.edge.To, carried: de.carried, payload: snapshotPersistedEdge(de.edge)}
+	})
+}
+
+func (s *deferredLSPSpool) appendRecords(count int, record func(int) lspSpoolRecord) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	const chunkSize = 400
-	for start := 0; start < len(edges); start += chunkSize {
+	for start := 0; start < count; start += chunkSize {
 		end := start + chunkSize
-		if end > len(edges) {
-			end = len(edges)
+		if end > count {
+			end = count
 		}
 		values := make([]string, 0, end-start)
 		args := make([]any, 0, (end-start)*13)
-		for _, deferred := range edges[start:end] {
-			if deferred.edge == nil {
+		for i := start; i < end; i++ {
+			rec := record(i)
+			if !rec.payload.valid {
 				continue
 			}
-			key := deferredLSPWorkKeyFor(deferred)
-			payload := snapshotPersistedEdge(deferred.edge)
+			key, payload := rec.key, rec.payload
 			values = append(values, "(?,?,?,?,?,?,?,?,?,?,?,?,?)")
 			args = append(args, key.filePath, key.line, key.from, string(key.kind), key.target,
-				deferred.edge.To, boolInt(deferred.carried), payload.confidence,
+				rec.currentTo, boolInt(rec.carried), payload.confidence,
 				payload.confidenceLabel, payload.origin, payload.tier, boolInt(payload.crossRepo), payload.meta)
 		}
 		if len(values) == 0 {
@@ -297,12 +308,17 @@ ON CONFLICT(file_path,line,from_id,kind,target) DO UPDATE SET
 	return tx.Commit()
 }
 
+func (s *deferredLSPSpool) pendingCount() (int, error) {
+	var count int
+	err := s.db.QueryRow("SELECT COUNT(*) FROM work WHERE missed=0").Scan(&count)
+	return count, err
+}
+
 func (s *deferredLSPSpool) count() int {
 	if s == nil {
 		return 0
 	}
-	var count int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM work WHERE missed=0`).Scan(&count)
+	count, _ := s.pendingCount()
 	return count
 }
 

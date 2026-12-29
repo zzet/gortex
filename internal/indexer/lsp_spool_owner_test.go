@@ -3,6 +3,7 @@
 package indexer
 
 import (
+	"context"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -67,6 +68,21 @@ func (h *startupLSPAnswers) Definition(path string, line int, name string) (stri
 	return "repo/target.ts", 50 + line, true
 }
 
+func addStartupLSPCalls(store graph.Store, file string, names ...string) {
+	caller := file + "::run"
+	nodes := []*graph.Node{
+		{ID: file, Kind: graph.KindFile, Name: filepath.Base(file), FilePath: file, RepoPrefix: "repo", Language: "typescript"},
+		{ID: caller, Kind: graph.KindFunction, Name: "run", FilePath: file, StartLine: 1, EndLine: 9, RepoPrefix: "repo", Language: "typescript"},
+		{ID: file + "::Wrong", Kind: graph.KindFunction, Name: "Bound", FilePath: file, StartLine: 20, RepoPrefix: "repo", Language: "typescript"},
+	}
+	var edges []*graph.Edge
+	for i, name := range names {
+		nodes = append(nodes, &graph.Node{ID: "repo/target.ts::Real" + name, Kind: graph.KindFunction, Name: "Real" + name, FilePath: "repo/target.ts", StartLine: 52 + i, RepoPrefix: "repo", Language: "typescript"})
+		edges = append(edges, &graph.Edge{From: caller, To: "unresolved::" + name, Kind: graph.EdgeCalls, FilePath: file, Line: 2 + i})
+	}
+	store.AddBatch(nodes, edges)
+}
+
 func TestStartupLSPResumesAcrossMasters(t *testing.T) {
 	files := lspSpoolFiles(t)
 	store, err := store_sqlite.Open(filepath.Join(t.TempDir(), "graph.sqlite"))
@@ -78,17 +94,7 @@ func TestStartupLSPResumesAcrossMasters(t *testing.T) {
 	mi.SetResolverLSPHelper(h)
 	const caller = "repo/caller.ts::run"
 	const wrong = "repo/caller.ts::Wrong"
-	nodes := []*graph.Node{
-		{ID: "repo/caller.ts", Kind: graph.KindFile, Name: "caller.ts", FilePath: "repo/caller.ts", RepoPrefix: "repo", Language: "typescript"},
-		{ID: caller, Kind: graph.KindFunction, Name: "run", FilePath: "repo/caller.ts", StartLine: 1, EndLine: 9, RepoPrefix: "repo", Language: "typescript"},
-		{ID: wrong, Kind: graph.KindFunction, Name: "Bound", FilePath: "repo/caller.ts", StartLine: 20, RepoPrefix: "repo", Language: "typescript"},
-	}
-	var edges []*graph.Edge
-	for i, name := range []string{"Early", "Miss", "Bound", "Late", "Gone"} {
-		nodes = append(nodes, &graph.Node{ID: "repo/target.ts::Real" + name, Kind: graph.KindFunction, Name: "Real" + name, FilePath: "repo/target.ts", StartLine: 52 + i, RepoPrefix: "repo", Language: "typescript"})
-		edges = append(edges, &graph.Edge{From: caller, To: "unresolved::" + name, Kind: graph.EdgeCalls, FilePath: "repo/caller.ts", Line: 2 + i})
-	}
-	store.AddBatch(nodes, edges)
+	addStartupLSPCalls(store, "repo/caller.ts", "Early", "Miss", "Bound", "Late", "Gone")
 	at := func(line int) *graph.Edge {
 		for _, e := range store.GetOutEdges(caller) {
 			if e.Line == line && e.Kind == graph.EdgeCalls {
@@ -136,6 +142,128 @@ func TestStartupLSPResumesAcrossMasters(t *testing.T) {
 	}
 	assert.Equal(t, wrong, at(6).To)
 	assert.Empty(t, files(), "draining the queue must delete the temporary spool")
+}
+
+// Close both the owner and the store before the next simulated startup.
+func withStartupLSP(t *testing.T, path string, run func(*MultiIndexer, *store_sqlite.Store, *startupLSPAnswers)) {
+	t.Helper()
+	store, err := store_sqlite.Open(path)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, store.Close()) }()
+	mi := NewMultiIndexer(store, nil, nil, nil, zap.NewNop())
+	defer func() { assert.NoError(t, mi.Close(t.Context())) }()
+	h := &startupLSPAnswers{}
+	mi.SetResolverLSPHelper(h)
+	run(mi, store, h)
+}
+
+func TestStartupLSPResumesAfterReopen(t *testing.T) {
+	files := lspSpoolFiles(t)
+	path := filepath.Join(t.TempDir(), "graph.sqlite")
+	t.Setenv(resolver.LSPResolvePassBudgetEnv, "1ns")
+	const file = "repo/caller.test.ts"
+	const caller = file + "::run"
+	requireAnswer := func(store graph.Store, line int, name string) {
+		t.Helper()
+		target := "repo/target.ts::Real" + name
+		e := findEdge(store, graph.EdgeCalls, caller, target)
+		require.NotNil(t, e, "missing call to %s", target)
+		require.Equal(t, line, e.Line)
+		require.Equal(t, graph.OriginLSPResolved, e.Origin)
+		require.NotNil(t, findEdge(store, graph.EdgeTests, caller, target), "test projection missed %s", target)
+	}
+
+	withStartupLSP(t, path, func(mi *MultiIndexer, store *store_sqlite.Store, h *startupLSPAnswers) {
+		addStartupLSPCalls(store, file, "Early", "Bound", "Late", "Gone")
+		require.NoError(t, mi.runMasterResolve(nil, true))
+		require.Equal(t, []string{"Early"}, h.asked)
+		requireAnswer(store, 2, "Early")
+		require.NotNil(t, findEdge(store, graph.EdgeCalls, caller, file+"::Wrong"))
+		require.NotNil(t, findEdge(store, graph.EdgeCalls, caller, "unresolved::Late"))
+	})
+	require.Empty(t, files(), "the next owner must not depend on the temporary spool")
+
+	withStartupLSP(t, path, func(mi *MultiIndexer, store *store_sqlite.Store, h *startupLSPAnswers) {
+		requireAnswer(store, 2, "Early")
+		// Replace one unanswered call at the same site. Neither its obsolete
+		// lookup nor a fresh scan of the new name belongs in a clean restart.
+		gone := findEdge(store, graph.EdgeCalls, caller, "unresolved::Gone")
+		require.NotNil(t, gone)
+		old := gone.To
+		gone.To = "unresolved::Replacement"
+		require.Empty(t, graph.ApplyEdgeReindexes(store, []graph.EdgeReindex{{Edge: gone, OldTo: old}}))
+
+		mi.SetResolverLSPHelper(nil)
+		require.NoError(t, mi.ResumeStartupLSP(t.Context()))
+		mi.SetResolverLSPHelper(h)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.ErrorIs(t, mi.ResumeStartupLSP(ctx), context.Canceled)
+		require.NoError(t, mi.ResumeStartupLSP(t.Context()))
+		require.Equal(t, []string{"Bound"}, h.asked)
+		requireAnswer(store, 3, "Bound")
+		require.Nil(t, findEdge(store, graph.EdgeCalls, caller, file+"::Wrong"))
+	})
+
+	t.Setenv(resolver.LSPResolvePassBudgetEnv, "off")
+	withStartupLSP(t, path, func(mi *MultiIndexer, store *store_sqlite.Store, h *startupLSPAnswers) {
+		// The changed file is unrelated to the remaining lookup.
+		store.AddNode(&graph.Node{ID: "repo/delta.ts::Delta", Kind: graph.KindFunction, Name: "Delta", FilePath: "repo/delta.ts", RepoPrefix: "repo", Language: "typescript"})
+		ready := false
+		require.NoError(t, mi.RunPreEnrichResolveFiles(t.Context(), []string{"repo/delta.ts"}, func() {
+			ready = true
+			require.Empty(t, h.asked, "saved lookups must wait for readiness")
+		}))
+		require.True(t, ready)
+		require.Equal(t, []string{"Late"}, h.asked)
+		requireAnswer(store, 4, "Late")
+		require.Empty(t, files())
+	})
+
+	withStartupLSP(t, path, func(mi *MultiIndexer, store *store_sqlite.Store, h *startupLSPAnswers) {
+		pages, err := store.LoadDeferredLSP(t.Context())
+		require.NoError(t, err)
+		require.Empty(t, pages)
+		require.NoError(t, mi.ResumeStartupLSP(t.Context()))
+		require.Empty(t, h.asked)
+		requireAnswer(store, 2, "Early")
+		requireAnswer(store, 3, "Bound")
+		requireAnswer(store, 4, "Late")
+		require.NotNil(t, findEdge(store, graph.EdgeCalls, caller, "unresolved::Replacement"))
+	})
+}
+
+// Refuse the exact pass's incoming preflight without a 16k-edge fixture.
+// Keep the real SQLite projection, reindex and checkpoint capabilities.
+type startupLSPRefusalStore struct {
+	*store_sqlite.Store
+	refused bool
+}
+
+func (s *startupLSPRefusalStore) GetInEdgeIdentitiesByNodeIDs(ids []string) map[string][]graph.EdgeIdentity {
+	if !s.refused && len(ids) > 0 {
+		s.refused = true
+		return map[string][]graph.EdgeIdentity{ids[0]: make([]graph.EdgeIdentity, graph.MaxIncomingSourceCandidateRows+1)}
+	}
+	return s.Store.GetInEdgeIdentitiesByNodeIDs(ids)
+}
+
+func TestStartupLSPExactFallbackUsesOneBudget(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "graph.sqlite")
+	t.Setenv(resolver.LSPResolvePassBudgetEnv, "1ns")
+	withStartupLSP(t, path, func(mi *MultiIndexer, store *store_sqlite.Store, h *startupLSPAnswers) {
+		addStartupLSPCalls(store, "repo/caller.ts", "Early", "Bound", "Late")
+		require.NoError(t, mi.runMasterResolve(nil, true))
+		require.Equal(t, []string{"Early"}, h.asked)
+	})
+	withStartupLSP(t, path, func(mi *MultiIndexer, store *store_sqlite.Store, h *startupLSPAnswers) {
+		refusal := &startupLSPRefusalStore{Store: store}
+		mi.graph = refusal
+		require.NoError(t, mi.RunPreEnrichResolveFiles(t.Context(), []string{"repo/target.ts"}, nil))
+		require.True(t, refusal.refused)
+		require.Equal(t, []string{"Bound"}, h.asked)
+		require.NotNil(t, findEdge(store, graph.EdgeCalls, "repo/caller.ts::run", "unresolved::Late"))
+	})
 }
 
 func TestMultiIndexerCloseDiscardsPendingLSP(t *testing.T) {

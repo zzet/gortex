@@ -19,7 +19,7 @@ type deferredLSPPhase struct {
 }
 
 // runDeferredLSP processes the spool under one shared attempt budget.
-func (r *Resolver) runDeferredLSP(ctx context.Context, total *ResolveStats) (deferredLSPPhase, error) {
+func (r *Resolver) runDeferredLSP(ctx context.Context, total *ResolveStats, resumeOnly bool) (deferredLSPPhase, error) {
 	continuation := r.lspContinuation
 	var lspResult deferredLSPPhase
 	defer func() {
@@ -190,6 +190,11 @@ func (r *Resolver) runDeferredLSP(ctx context.Context, total *ResolveStats) (def
 			}
 		}
 		for {
+			// A restart-only pass has no terminal stamping phase to exclude
+			// keys from. Leave the untouched suffix in place instead of scanning it.
+			if resumeOnly && (lspResult.budgetExhausted || ctx.Err() != nil) {
+				break
+			}
 			spoolReadStart := time.Now()
 			records, done, err := iterator.next(lspPageRows)
 			lspResult.spoolReadDur += time.Since(spoolReadStart)
@@ -204,6 +209,10 @@ func (r *Resolver) runDeferredLSP(ctx context.Context, total *ResolveStats) (def
 			if lspResult.budgetExhausted || lspCutoffTripped() {
 				if !lspResult.budgetExhausted {
 					lspResult.phaseCutoff = true
+				}
+				if resumeOnly {
+					r.lspDeferredCursor, r.lspDeferredCursorSet = records[0].key, true
+					break
 				}
 				if drainRecordsPage(records, nil, false) && !done {
 					drainRemaining()
@@ -226,6 +235,10 @@ func (r *Resolver) runDeferredLSP(ctx context.Context, total *ResolveStats) (def
 			// inside the batch resolver.
 			if lspCutoffTripped() {
 				lspResult.phaseCutoff = true
+				if resumeOnly {
+					r.lspDeferredCursor, r.lspDeferredCursorSet = records[0].key, true
+					break
+				}
 				if drainRecordsPage(records, stale, true) && !done {
 					drainRemaining()
 				}
@@ -270,7 +283,7 @@ func (r *Resolver) runDeferredLSP(ctx context.Context, total *ResolveStats) (def
 			// one batch; successful heuristic resolutions already cleared it.
 			terminalClears := make([]graph.EdgeReindex, 0, len(pageResult.retry))
 			termClones := make([]graph.Edge, 0, len(edges))
-			origTerm := make([]*graph.Edge, 0, len(pageResult.retry))
+			origTerm := make([]deferredLSPEdge, 0, len(pageResult.retry))
 			for i, edge := range edges {
 				key := origKeys[i]
 				if _, retry := pageResult.retry[key]; !retry || edge.edge == nil || !edgeTerminalFlag(edge.edge) {
@@ -280,7 +293,7 @@ func (r *Resolver) runDeferredLSP(ctx context.Context, total *ResolveStats) (def
 				c.Meta = maps.Clone(edge.edge.Meta)
 				clearEdgeTerminal(&c)
 				termClones = append(termClones, c)
-				origTerm = append(origTerm, edge.edge)
+				origTerm = append(origTerm, pageResult.retry[key])
 				terminalClears = append(terminalClears, graph.EdgeReindex{Edge: &termClones[len(termClones)-1], OldTo: edge.edge.To})
 			}
 			if len(terminalClears) > 0 {
@@ -289,9 +302,15 @@ func (r *Resolver) runDeferredLSP(ctx context.Context, total *ResolveStats) (def
 					return lspResult, total.bindingWriteError()
 				}
 				for i, orig := range origTerm {
-					orig.Meta = termClones[i].Meta
+					orig.edge.Meta = termClones[i].Meta
 				}
 				r.noteImportEdgeReindexes(terminalClears)
+				// The next startup compares the exact snapshot, including Meta.
+				if continuation != nil {
+					if err := r.lspDeferredSpool.append(origTerm); err != nil {
+						return lspResult, err
+					}
+				}
 			}
 
 			completed := append([]deferredLSPWorkKey(nil), stale...)
@@ -329,7 +348,11 @@ func (r *Resolver) runDeferredLSP(ctx context.Context, total *ResolveStats) (def
 				break
 			}
 		}
-		if r.lspDeferredSpool.count() == 0 {
+		pending, err := r.lspDeferredSpool.pendingCount()
+		if err != nil {
+			return lspResult, err
+		}
+		if pending == 0 {
 			r.closeLSPSpoolLocked()
 		}
 	}

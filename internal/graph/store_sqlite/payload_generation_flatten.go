@@ -54,7 +54,7 @@ func payloadRowTables(ctx context.Context, tx *sql.Tx) ([]payloadTableShape, err
 		skip[m.ids] = struct{}{}
 	}
 	names := []string{"nodes", "edges"}
-	for _, table := range payloadSweepTables() {
+	for _, table := range payloadCopyTables() {
 		if _, skipped := skip[table]; skipped {
 			continue
 		}
