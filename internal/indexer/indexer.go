@@ -383,12 +383,12 @@ type Indexer struct {
 	// it so a delayed idle/LRU callback cannot release a searcher that was
 	// re-touched after the budget selected its previous lease for eviction.
 	trigramLease uint64
-	// trigramDirty is protected by trigramMu: the repo-relative paths an
-	// incremental pass has changed since the live searcher was built. A
-	// warm search applies them one file at a time instead of rebuilding
-	// the whole corpus, which is what an index-generation bump used to
-	// force after a single edit.
-	trigramDirty map[string]struct{}
+	// trigramDirty holds the repo-relative paths an incremental pass has
+	// changed since the live searcher was built. A warm search applies them
+	// one file at a time instead of rebuilding the whole corpus, which is
+	// what an index-generation bump used to force after a single edit. It
+	// has its own lock, so a save never waits for trigramMu (grep_dirty.go).
+	trigramDirty trigramDirtySet
 	// trigramRefreshing is set while a background refresh of the searcher
 	// runs, so bounded searches start one at a time (grep_bounded.go).
 	trigramRefreshing atomic.Bool
@@ -5624,6 +5624,10 @@ func (idx *Indexer) indexCtxRaw(ctx context.Context, root string) (result *Index
 	idx.indexGen.Add(1)
 	// This pass names no files, so nothing can patch the text index. Drop it:
 	// kept, the next edit would patch its own file and mark the rest current.
+	// The budget forgets it first. Searches go on meanwhile, and one between
+	// the two calls may leave an entry without an index, never an index that
+	// the budget does not count.
+	idx.trigramBudget().forget(idx)
 	idx.releaseTrigramSearcher()
 	// The persisted counters are what the planner-statistics freshness check
 	// measures growth with, and on the direct-SQLite path this is the only

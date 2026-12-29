@@ -110,25 +110,13 @@ func (idx *Indexer) boundedTrigramSearcher(ctx context.Context) (*trigram.Search
 	route := boundedRouteNoIndex
 	if idx.trigramSearcher != nil {
 		route = boundedRouteOutdated
-	}
-	// Changed files are noted only while a searcher is live.
-	if idx.canPatchTrigramLocked() && len(idx.trigramDirty) <= boundedPatchLimit {
-		for rel := range idx.trigramDirty {
-			if ctx.Err() != nil {
-				// The files patched so far stay patched; the next search
-				// goes on with the rest.
-				idx.trigramMu.Unlock()
-				return nil, route
-			}
-			idx.trigramSearcher.Update(rel)
-			delete(idx.trigramDirty, rel)
+		if idx.patchTrigramLocked(ctx, gen, boundedPatchLimit) {
+			return idx.useTrigramSearcherAndUnlock(), boundedRoutePatchedIndex
 		}
-		idx.trigramGen = gen
-		return idx.useTrigramSearcherAndUnlock(), boundedRoutePatchedIndex
 	}
 	idx.trigramMu.Unlock()
 
-	if idx.trigramBudget().earnsBuild(idx) {
+	if ctx.Err() == nil && idx.trigramBudget().earnsBuild(idx) {
 		idx.refreshTrigramInBackground()
 	}
 	return nil, route

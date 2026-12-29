@@ -31,6 +31,8 @@ func TestFullReindexIsNotHiddenByALaterPatch(t *testing.T) {
 	writeTestFile(t, filepath.Join(dir, "main.go"), "package main\n\nfunc ChangedByCheckout() {}\n")
 	_, err = idx.Index(dir)
 	require.NoError(t, err)
+	require.Zero(t, idx.trigramBudgetOverride.live(), "the budget must not count an index that is gone")
+	require.Zero(t, idx.trigramBudgetOverride.stats().Bytes)
 	writeTestFile(t, filepath.Join(dir, "other.go"), "package main\n\nfunc EditedLater() {}\n")
 	idx.noteTrigramDirty("other.go")
 	idx.indexGen.Add(1)

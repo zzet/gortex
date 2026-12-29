@@ -61,7 +61,7 @@ func TestGrepLiteralBoundedStopsPatchingAtItsDeadline(t *testing.T) {
 	require.Empty(t, matches)
 	require.True(t, incomplete)
 	require.Equal(t, boundedRouteOutdated, route)
-	require.Contains(t, idx.trigramDirty, "main.go")
+	require.Equal(t, 1, idx.trigramDirty.size())
 	require.False(t, idx.hasWarmTrigramSearcher())
 
 	requireLiteral(t, idx, "Renamed", boundedRoutePatchedIndex, "main.go", 3)
