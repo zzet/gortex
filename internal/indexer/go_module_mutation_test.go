@@ -107,6 +107,29 @@ func TestGoModuleRestoreRelinksUnchangedCaller(t *testing.T) {
 	}
 }
 
+func TestGoModuleCommentOnlySavePreservesLinks(t *testing.T) {
+	for _, backend := range []string{"memory", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			mi, g, repos := goModuleLifecycleFixture(t, backend)
+			writeFile(t, filepath.Join(repos[0].Path, "go.mod"), "module example.org/caller\nrequire example.org/library v1.0.0\n")
+			for _, entry := range []config.RepoEntry{repos[1], repos[0]} {
+				_, err := mi.TrackRepoCtx(t.Context(), entry)
+				require.NoError(t, err)
+			}
+			imports := goImportTargets(g, "a/main.go")
+			require.Len(t, imports, 1)
+			require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, g).To)
+
+			manifest := filepath.Join(repos[1].Path, "go.mod")
+			writeFile(t, manifest, "module example.org/library\n// Used by the caller.\n")
+			_, err := mi.IncrementalReindexRepo("b", []string{manifest})
+			require.NoError(t, err)
+			require.Equal(t, imports, goImportTargets(g, "a/main.go"))
+			require.Equal(t, "b/lib.go::Hello", goModuleLifecycleCall(t, g).To)
+		})
+	}
+}
+
 func TestGoModuleBatchHonorsUntrackedReplace(t *testing.T) {
 	for _, backend := range []string{"memory", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
