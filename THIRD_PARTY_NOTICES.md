@@ -79,7 +79,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/firrtl` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/fish` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/fortran` @ v1.9.13
-- `github.com/alexaandru/go-sitter-forest/fsharp` @ v1.9.3
 - `github.com/alexaandru/go-sitter-forest/gdscript` @ v1.9.6
 - `github.com/alexaandru/go-sitter-forest/gdshader` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/gherkin` @ v1.9.0
@@ -300,6 +299,7 @@ For an automated license-aware report, run a tool such as
 - `github.com/gortexhq/tree-sitter-dart` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-dockerfile` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-erlang` @ v0.1.0
+- `github.com/gortexhq/tree-sitter-fsharp` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-haskell` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-jinja` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-julia` @ v0.1.0

@@ -388,9 +388,9 @@ func TestStaleLangsDetection(t *testing.T) {
 			"app.resi":     policySalt + "|rescript@2",
 			"app.erl":      policySalt + "|erlang@2",
 			"app.hrl":      policySalt + "|erlang@2",
-			"app.fs":       policySalt + "|fsharp@2",
-			"app.fsi":      policySalt + "|fsharp@2",
-			"app.fsx":      policySalt + "|fsharp@2",
+			"app.fs":       policySalt + "|fsharp@3",
+			"app.fsi":      policySalt + "|fsharp@3",
+			"app.fsx":      policySalt + "|fsharp@3",
 		} {
 			if got := merkleSaltFor(path); got != want {
 				t.Errorf("extractor salt for %s = %q, want %q", path, got, want)
