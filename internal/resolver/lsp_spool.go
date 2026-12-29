@@ -35,9 +35,8 @@ type lspSpoolRecord struct {
 // INSERT ... ON CONFLICT preserves exact dedup while sorted keyset pages bound
 // both current work and budget-skipped retries.
 type deferredLSPSpool struct {
-	db      *sql.DB
-	path    string
-	durable bool
+	db   *sql.DB
+	path string
 }
 
 func newDeferredLSPSpool() (*deferredLSPSpool, error) {
@@ -50,25 +49,15 @@ func newDeferredLSPSpool() (*deferredLSPSpool, error) {
 		_ = os.Remove(path)
 		return nil, err
 	}
-	s, err := openLSPSpool(path, false)
-	if err != nil {
-		removeLSPSpoolFiles(path)
-	}
-	return s, err
-}
-
-func openLSPSpool(path string, durable bool) (*deferredLSPSpool, error) {
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
+		_ = os.Remove(path)
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	// A startup spool has a stable name. Keep the writer lock between pages,
-	// including while the resolver yields its graph lock to an edit.
-	if _, err = db.Exec(`PRAGMA locking_mode=EXCLUSIVE;
-PRAGMA journal_mode=WAL;
+	if _, err = db.Exec(`PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
-CREATE TABLE IF NOT EXISTS work (
+CREATE TABLE work (
   file_path TEXT NOT NULL,
   line INTEGER NOT NULL,
   from_id TEXT NOT NULL,
@@ -76,7 +65,6 @@ CREATE TABLE IF NOT EXISTS work (
   target TEXT NOT NULL,
   current_to TEXT NOT NULL,
   carried INTEGER NOT NULL DEFAULT 0,
-  missed INTEGER NOT NULL DEFAULT 0,
   confidence REAL NOT NULL,
   confidence_label TEXT NOT NULL,
   origin TEXT NOT NULL,
@@ -86,75 +74,20 @@ CREATE TABLE IF NOT EXISTS work (
   PRIMARY KEY(file_path, line, from_id, kind, target)
 ) WITHOUT ROWID;`); err != nil {
 		_ = db.Close()
+		_ = os.Remove(path)
 		return nil, err
 	}
-	return &deferredLSPSpool{db: db, path: path, durable: durable}, nil
+	return &deferredLSPSpool{db: db, path: path}, nil
 }
 
 func (s *deferredLSPSpool) close() {
 	if s == nil {
 		return
 	}
-	keep := false
 	if s.db != nil {
-		if s.durable {
-			// A failed read is not proof the queue is empty.
-			var pending bool
-			keep = s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM work WHERE missed=0)").Scan(&pending) != nil || pending
-		}
 		_ = s.db.Close()
 	}
-	if !keep {
-		removeLSPSpoolFiles(s.path)
-	}
-}
-
-// A fresh master can regenerate unresolved questions, but not checks of
-// links a heuristic already bound. Keep both in the same store-local queue.
-// An ordinary per-repository resolver still owns only a temporary spool.
-func (r *Resolver) openStartupLSPSpoolLocked(create bool) error {
-	if !r.singlePass || r.lspHelper == nil || r.lspDeferredSpool != nil {
-		return nil
-	}
-	store, ok := r.graph.(interface{ Path() string })
-	if !ok || store.Path() == "" || strings.Contains(store.Path(), ":memory:") {
-		return nil
-	}
-	path := store.Path() + ".lsp-v1.sqlite"
-	flags := os.O_RDWR
-	if create {
-		flags |= os.O_CREATE
-	}
-	f, err := os.OpenFile(path, flags, 0600)
-	if !create && os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	s, err := openLSPSpool(path, true)
-	if err != nil {
-		return err
-	}
-	if _, err = s.db.Exec(`CREATE TABLE IF NOT EXISTS resume (
-  slot INTEGER PRIMARY KEY, file_path TEXT, line INTEGER, from_id TEXT, kind TEXT, target TEXT
-)`); err != nil {
-		s.close()
-		return err
-	}
-	var key deferredLSPWorkKey
-	err = s.db.QueryRow("SELECT file_path,line,from_id,kind,target FROM resume WHERE slot=1").Scan(&key.filePath, &key.line, &key.from, &key.kind, &key.target)
-	if err != nil && err != sql.ErrNoRows {
-		s.close()
-		return err
-	}
-	r.lspDeferredCursor, r.lspDeferredCursorSet = key, err == nil
-	r.lspDeferredSpool = s
-	r.lspSpoolOpen.Store(true)
-	return nil
+	removeLSPSpoolFiles(s.path)
 }
 
 func removeLSPSpoolFiles(path string) {
@@ -163,8 +96,10 @@ func removeLSPSpoolFiles(path string) {
 	_ = os.Remove(path + "-shm")
 }
 
-// SetSinglePass releases the spool after ResolveAll. A disk-backed startup
-// master leaves unasked questions beside the store for its successor.
+// SetSinglePass tells the resolver that its owner drops it after one
+// ResolveAll. Questions for the language servers that are left then have no
+// next pass to wait for, so their temporary database goes with the pass,
+// however it ends.
 func (r *Resolver) SetSinglePass(on bool) {
 	r.singlePass = on
 }
@@ -198,20 +133,10 @@ func (r *Resolver) closeLSPSpoolLocked() {
 	r.lspSpoolOpen.Store(false)
 }
 
-// Release a startup queue even on cancellation or a refused graph write.
-// The cursor is a scheduling hint; the live rows are the retry authority.
+// finishLSPSpoolLocked runs at the end of every ResolveAll, also a stopped or
+// failed one: a database that no later pass will read must not stay behind.
 func (r *Resolver) finishLSPSpoolLocked() {
-	s := r.lspDeferredSpool
-	if s == nil {
-		return
-	}
-	if s.durable && r.lspDeferredCursorSet {
-		k := r.lspDeferredCursor
-		if _, err := s.db.Exec("INSERT OR REPLACE INTO resume VALUES (1,?,?,?,?,?)", k.filePath, k.line, k.from, string(k.kind), k.target); err != nil {
-			r.logger.Warn("resolver: saving deferred LSP cursor", zap.Error(err))
-		}
-	}
-	if r.singlePass || s.count() == 0 {
+	if r.lspDeferredSpool != nil && (r.singlePass || r.lspDeferredSpool.count() == 0) {
 		r.closeLSPSpoolLocked()
 	}
 }
@@ -291,7 +216,6 @@ func (s *deferredLSPSpool) append(edges []deferredLSPEdge) error {
   confidence,confidence_label,origin,tier,cross_repo,meta
 ) VALUES ` + strings.Join(values, ",") + `
 ON CONFLICT(file_path,line,from_id,kind,target) DO UPDATE SET
-  missed=CASE WHEN current_to=excluded.current_to THEN missed ELSE 0 END,
   current_to=excluded.current_to, carried=excluded.carried,
   confidence=excluded.confidence, confidence_label=excluded.confidence_label,
   origin=excluded.origin, tier=excluded.tier, cross_repo=excluded.cross_repo,
@@ -309,7 +233,7 @@ func (s *deferredLSPSpool) count() int {
 		return 0
 	}
 	var count int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM work WHERE missed=0`).Scan(&count)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM work`).Scan(&count)
 	return count
 }
 
@@ -320,7 +244,7 @@ func (s *deferredLSPSpool) hasForScope(scope map[string]struct{}) bool {
 	if len(scope) == 0 {
 		return s.count() > 0
 	}
-	rows, err := s.db.Query(`SELECT from_id, current_to, kind, file_path, line FROM work WHERE missed=0`)
+	rows, err := s.db.Query(`SELECT from_id, current_to, kind, file_path, line FROM work`)
 	if err != nil {
 		return false
 	}
@@ -366,7 +290,6 @@ func (it *deferredLSPSpoolIter) next(limit int) ([]lspSpoolRecord, bool, error) 
 	}
 	for {
 		where, args := it.bounds()
-		where = unaskedLSPRows(where)
 		args = append(args, limit)
 		rows, err := it.spool.db.Query(`SELECT
   file_path,line,from_id,kind,target,current_to,carried,
@@ -474,7 +397,7 @@ func (s *deferredLSPSpool) keysPage(after, before *deferredLSPWorkKey, limit int
 		appendKey(before)
 	}
 	args = append(args, limit)
-	rows, err := s.db.Query(`SELECT file_path,line,from_id,kind,target FROM work `+unaskedLSPRows(where)+`
+	rows, err := s.db.Query(`SELECT file_path,line,from_id,kind,target FROM work `+where+`
 ORDER BY file_path,line,from_id,kind,target LIMIT ?`, args...)
 	if err != nil {
 		return nil, false, err
@@ -560,20 +483,6 @@ func (s *deferredLSPSpool) refreshRevertedEdges(reverts []lspSpoolRevert) error 
 		}
 	}
 	return nil
-}
-
-// A failed lookup can still be in the next master's unresolved scan. Do
-// not put it back ahead of the waiting tail. A changed target reopens the
-// lookup on append, and draining the queue discards all misses with it.
-func (s *deferredLSPSpool) markMissed(keys []deferredLSPWorkKey) error {
-	return s.mutateKeys("UPDATE work SET missed=1 WHERE ", "", keys)
-}
-
-func unaskedLSPRows(bounds string) string {
-	if bounds == "" {
-		return "WHERE missed=0"
-	}
-	return bounds + " AND missed=0"
 }
 
 func (s *deferredLSPSpool) deleteKeys(keys []deferredLSPWorkKey) error {

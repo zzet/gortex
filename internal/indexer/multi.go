@@ -2437,21 +2437,6 @@ func (mi *MultiIndexer) runPreEnrichResolve(ctx context.Context, scope map[strin
 	return nil
 }
 
-// ResumeStartupLSP runs the deferred batch alone on a clean or exact-delta
-// start. Never promote a saved question to a whole-graph resolve.
-func (mi *MultiIndexer) ResumeStartupLSP(ctx context.Context) error {
-	if mi.resolverLSPHelper == nil || mi.graph == nil {
-		return nil
-	}
-	master := mi.newMasterResolver(true)
-	err := master.ResumeStartupLSP(ctx)
-	files := master.TakeRetargetedTestCallFiles()
-	if ctx.Err() != nil {
-		return mi.preserveCanceledTestProjection(ctx, files, nil)
-	}
-	return errors.Join(err, mi.reconcileRetargetedTestCallsContext(ctx, files))
-}
-
 // RunPreEnrichResolveFiles preserves an exact warm-reconcile frontier through
 // same-repository and cross-repository resolution. A restart that reparsed one
 // file must not promote that delta to every unresolved edge in its repository.
@@ -2535,12 +2520,6 @@ func (mi *MultiIndexer) RunPreEnrichResolveFiles(ctx context.Context, files []st
 	}
 	if onComputeDone != nil {
 		onComputeDone()
-	}
-	// The fallback already spent this start's LSP budget in ResolveAll.
-	if !incomingRefused {
-		if err := mi.ResumeStartupLSP(ctx); err != nil {
-			return err
-		}
 	}
 	// A legacy workspace stamp may change the eligibility of unresolved edges
 	// anywhere in the graph, not only in this exact file frontier. Project-only

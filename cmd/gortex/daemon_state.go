@@ -1378,22 +1378,6 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		})
 	}
 
-	// References are resolved (or unchanged and already resolved on the warm
-	// path): the graph is queryable. Flip ready before the multi-minute
-	// enrichment so clients can start issuing queries immediately. Everything
-	// below runs in the background after ready and finishes at MarkEnriched.
-	if resolveOK && ctx.Err() == nil {
-		state.multiIndexer.CompleteStartupLinks()
-		if markReady != nil {
-			markReady()
-		}
-		if !anyChanged {
-			if err := state.multiIndexer.ResumeStartupLSP(ctx); err != nil {
-				logger.Warn("daemon: resume deferred LSP questions", zap.Error(err))
-			}
-		}
-	}
-
 	// The startup resolve is done with its TypeScript language servers; free
 	// them before enrichment instead of after the idle reaper's timeout.
 	closeStartupTypeScriptServers(state.lspRouter, startupTypeScriptWorkspaces, startupTypeScriptCloseWait, logger)
@@ -1405,6 +1389,16 @@ func warmupDaemonStateContext(ctx context.Context, state *daemonState, logger *z
 		return nil, timings
 	}
 
+	// References are resolved (or unchanged and already resolved on the warm
+	// path): the graph is queryable. Flip ready before the multi-minute
+	// enrichment so clients can start issuing queries immediately. Everything
+	// below runs in the background after ready and finishes at MarkEnriched.
+	if resolveOK {
+		state.multiIndexer.CompleteStartupLinks()
+		if markReady != nil {
+			markReady()
+		}
+	}
 	killpoint.Reached("deferred_passes")
 
 	// Drain deferred per-repo passes (semantic enrich / contract
