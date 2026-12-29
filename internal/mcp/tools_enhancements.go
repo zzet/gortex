@@ -46,9 +46,9 @@ func (s *Server) registerEnhancementTools() {
 	// verify_change
 	s.addTool(
 		mcp.NewTool("verify_change",
-			mcp.WithDescription("Checks parameters against direct callers and implementors. Flags Go pointer/value receiver changes. Reports return usage; checks Rust tuple/iterator consumers."),
+			mcp.WithDescription("Checks parameters at callers and implementors, Go receiver changes and Rust tuple, iterator and Boolean consumers. Reports return usage."),
 			mcp.WithString("changes", mcp.Required(), mcp.Description("JSON array of {symbol_id, new_signature} objects")),
-			mcp.WithBoolean("compact", mcp.Description("One-line-per-violation text output")),
+			mcp.WithBoolean("compact", mcp.Description("One-line-per-violation text output; batches and new Rust declarations add per-item lines")),
 		),
 		s.handleVerifyChange,
 	)
@@ -2869,6 +2869,10 @@ func (r scaffoldReader) ScaffoldNodeSource(node *graph.Node) (string, int, int, 
 	return strings.Join(lines[start-1:end], "\n"), start, end, nil
 }
 
+func (r scaffoldReader) ServedNodeSource(node *graph.Node, source string) string {
+	return r.s.redactNodeForRead(node, source)
+}
+
 func (s *Server) handleScaffold(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	exampleID, err := req.RequireString("id")
 	if err != nil {
@@ -2890,8 +2894,15 @@ func (s *Server) handleScaffold(ctx context.Context, req mcp.CallToolRequest) (*
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
+	shown := func(edits []analysis.ScaffoldEdit) []analysis.ScaffoldEdit {
+		edits = slices.Clone(edits)
+		for i := range edits {
+			edits[i].Code = s.redactForRead("", edits[i].FilePath, edits[i].Shown)
+		}
+		return edits
+	}
 	resp := map[string]any{
-		"edits":   result.Edits,
+		"edits":   shown(result.Edits),
 		"notes":   result.Notes,
 		"dry_run": dryRun,
 	}
@@ -2961,7 +2972,7 @@ func (s *Server) handleScaffold(ctx context.Context, req mcp.CallToolRequest) (*
 			}
 		}
 		finish()
-		resp["edits"], resp["notes"] = current.Edits, current.Notes
+		resp["edits"], resp["notes"] = shown(current.Edits), current.Notes
 		resp["applied"] = true
 	}
 

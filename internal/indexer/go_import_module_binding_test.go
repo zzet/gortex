@@ -71,14 +71,14 @@ func TestGoImportBindsOnlyToItsModule(t *testing.T) {
 			want:  "internal/mcp/server.go",
 		},
 		{
-			name: "module replaced by a local folder", spec: "github.com/google/renameio",
+			name: "module replaced by a local folder", spec: "example.test/atomicfile",
 			files: map[string]string{
-				"go.mod":                              root + "\nreplace github.com/google/renameio => ./internal/thirdparty/renameio\n",
-				"internal/renameio/other.go":          "package renameio\n",
-				"internal/thirdparty/renameio/go.mod": "module github.com/google/renameio\n\ngo 1.23\n",
-				"internal/thirdparty/renameio/a.go":   "package renameio\n",
+				"go.mod":                                root + "\nreplace example.test/atomicfile => ./internal/thirdparty/atomicfile\n",
+				"internal/atomicfile/other.go":          "package atomicfile\n",
+				"internal/thirdparty/atomicfile/go.mod": "module example.test/atomicfile\n\ngo 1.23\n",
+				"internal/thirdparty/atomicfile/a.go":   "package atomicfile\n",
 			},
-			want: "internal/thirdparty/renameio/a.go",
+			want: "internal/thirdparty/atomicfile/a.go",
 		},
 		{
 			name: "package of a module replaced by a local folder", spec: "example.test/lib/config",

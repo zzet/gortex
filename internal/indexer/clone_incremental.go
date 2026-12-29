@@ -302,15 +302,18 @@ func (ci *incrementalCloneIndex) Pending() bool {
 // sidecar. Called with the OLD function ids of a file just before that
 // file's fresh nodes are added (UpdateFuncs), so a re-index is an
 // evict-then-add of only the edited file's bodies.
-func (ci *incrementalCloneIndex) EvictFuncs(g graph.Store, ids []string) {
+//
+// The error is that of the persisted delete: the in-memory eviction has
+// happened by then, but the old rows are still in the store.
+func (ci *incrementalCloneIndex) EvictFuncs(g graph.Store, ids []string) error {
 	if ci == nil || len(ids) == 0 {
-		return
+		return nil
 	}
 	ci.mu.Lock()
 	defer ci.mu.Unlock()
 	if !ci.readyLocked() {
 		ci.pending = true
-		return
+		return nil
 	}
 	for _, id := range ids {
 		sh, ok := ci.shingles[id]
@@ -329,8 +332,9 @@ func (ci *incrementalCloneIndex) EvictFuncs(g graph.Store, ids []string) {
 		ci.corpus--
 	}
 	if w, ok := g.(graph.CloneShingleWriter); ok {
-		_ = w.DeleteCloneShingles(ids)
+		return w.DeleteCloneShingles(ids)
 	}
+	return nil
 }
 
 // UpdateFuncs banks the freshly-parsed function/method nodes of one file

@@ -8,39 +8,6 @@ import (
 	"github.com/zzet/gortex/internal/resolver"
 )
 
-// declarationKey is a declaration's kind, receiver, name and language: what
-// addedDeclarations counts per file.
-type declarationKey struct {
-	kind                     graph.NodeKind
-	receiver, name, language string
-}
-
-// addedDeclarations returns every (kind, receiver, name, language) fresh declares more
-// often than prior does. It does not compare IDs, because some contain a line
-// and change when the declaration only moves. Of several declarations with one
-// ID, such as a field and a method of the same name in Rust, the store has
-// only the last one, so only that one counts in fresh.
-func addedDeclarations(prior, fresh []*graph.Node) []declarationKey {
-	fresh, _ = storedExtractionIdentities(fresh, nil)
-	counts := make(map[declarationKey]int)
-	count := func(nodes []*graph.Node, step int) {
-		for _, n := range nodes {
-			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
-				counts[declarationKey{n.Kind, stringMeta(n.Meta, "receiver"), n.Name, n.Language}] += step
-			}
-		}
-	}
-	count(prior, -1)
-	count(fresh, 1)
-	var added []declarationKey
-	for d, n := range counts {
-		if n > 0 {
-			added = append(added, d)
-		}
-	}
-	return added
-}
-
 // introducedName is one method name a batch added a declaration of, with the
 // calls elsewhere that are bound to another method of that name: the ones the
 // new method may take over (#2948).

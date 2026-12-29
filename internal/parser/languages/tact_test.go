@@ -85,3 +85,43 @@ func TestTactExtractor_EmptyInput(t *testing.T) {
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
 }
+
+func TestTactExtractor_StartLineAfterBlankLines(t *testing.T) {
+	src := []byte(`import "@stdlib/deploy";
+
+import "./owner";
+
+struct Account {
+    balance: Int;
+}
+
+contract Wallet {
+
+    init() {
+    }
+
+    receive() {
+    }
+
+
+    get fun balance(): Int {
+        return 0;
+    }
+}
+`)
+	res, err := NewTactExtractor().Extract("wallet.tact", src)
+	require.NoError(t, err)
+
+	start := map[string]int{}
+	for _, n := range res.Nodes {
+		if n.Kind != graph.KindFile {
+			start[n.Name] = n.StartLine
+		}
+	}
+	assert.Equal(t, map[string]int{"Account": 5, "Wallet": 9, "init": 11, "receive": 14, "balance": 18}, start)
+	for _, e := range res.Edges {
+		if e.To == "unresolved::import::./owner" {
+			assert.Equal(t, 3, e.Line)
+		}
+	}
+}

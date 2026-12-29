@@ -9,6 +9,8 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/zzet/gortex/internal/graph"
 )
 
 // navResult unmarshals a nav response payload.
@@ -229,3 +231,21 @@ func TestNav_StaleCursorReset(t *testing.T) {
 	require.True(t, result.IsError)
 	assert.Contains(t, toolResultText(result), "cursor is unset")
 }
+
+// Members of a type that isn't indexed all name it alike. Those in the same
+// file are siblings, those in another one may mean another type.
+func TestNav_SiblingsOfAnOpenParentStayInTheFile(t *testing.T) {
+	g := graph.New()
+	for _, m := range [][2]string{{"a.swift", "show"}, {"a.swift", "hide"}, {"b.swift", "draw"}} {
+		id := m[0] + "::UIView." + m[1]
+		g.AddNode(&graph.Node{ID: id, Name: m[1], Kind: graph.KindMethod, FilePath: m[0], Language: "swift"})
+		g.AddEdge(&graph.Edge{From: id, To: "unresolved::UIView", Kind: graph.EdgeMemberOf, FilePath: m[0]})
+	}
+	siblings := navSiblings(navGraph{g}, "a.swift::UIView.show")
+	require.Len(t, siblings, 1)
+	require.Equal(t, "a.swift::UIView.hide", siblings[0].ID)
+}
+
+type navGraph struct{ *graph.Graph }
+
+func (g navGraph) GetSymbol(id string) *graph.Node { return g.GetNode(id) }

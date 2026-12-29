@@ -26,7 +26,7 @@ import (
 // pass run under the bulk-load shadow swap dropped the vector index on the
 // floor. During a bulk index idx.graph points at the in-memory shadow, which
 // does not implement graph.VectorSearcher — so the embedded vectors only ever
-// reached the in-process HNSW and never the sqlite `vectors` table. They were
+// reached the in-process index and never the sqlite `vectors` table. They were
 // lost on the next daemon restart, forcing a full (paid) re-embed every time.
 //
 // The fix prepares an immutable vector plan while the shadow is live, then
@@ -73,7 +73,7 @@ def store(value):
 	embs := store.GetEmbeddings(allIDs)
 	require.NotEmpty(t, embs,
 		"embedded vectors must be persisted to the sqlite backend under the bulk loader "+
-			"(regression: vectors lived only in the in-process HNSW and were lost on restart)")
+			"(regression: vectors lived only in the in-process index and were lost on restart)")
 	assertDelegatedVectorPublication(t, idx)
 }
 

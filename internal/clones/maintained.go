@@ -1,6 +1,9 @@
 package clones
 
-import "sort"
+import (
+	"context"
+	"sort"
+)
 
 // StratifiedIndex is the incrementally maintained counterpart of
 // DetectPairsStratifiedWithStats. Where the batch path re-partitions
@@ -49,13 +52,14 @@ func NewStratifiedIndex() *StratifiedIndex {
 // cross-class pair deduplication, and deterministic ordering as
 // DetectPairsStratifiedWithStats, but does not repartition items or rebuild
 // temporary LSH indexes.
-func (s *StratifiedIndex) DetectPairsWithStats(threshold float64) (pairs []Pair, skippedBuckets, skippedBucketItems int) {
+// Once ctx ends it returns the pairs found so far.
+func (s *StratifiedIndex) DetectPairsWithStats(ctx context.Context, threshold float64) (pairs []Pair, skippedBuckets, skippedBucketItems int) {
 	if s == nil {
 		return nil, 0, 0
 	}
 	seen := make(map[[2]string]struct{})
 	for _, ix := range s.classes {
-		classPairs, sb, sbi := ix.detectPairsWithStats(threshold)
+		classPairs, sb, sbi := ix.detectPairsWithStats(ctx, threshold)
 		skippedBuckets += sb
 		skippedBucketItems += sbi
 		for _, p := range classPairs {

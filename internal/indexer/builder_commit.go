@@ -42,6 +42,8 @@ type CommitLayerRequest struct {
 	// resumeSlot carries an in-process suspended commitBuildFlight across
 	// cooperative background lane yields. Ref-view builds leave it nil.
 	resumeSlot **commitBuildFlight
+	// offLane is set for a build that has left the build lane.
+	offLane *offLanePass
 	// allowAdoptGen names a pre-pass WAL-refused reservation retained by the
 	// same coordinator in this process (#2135).
 	allowAdoptGen int64
@@ -111,6 +113,7 @@ func (b *SparseGenerationBuilder) BuildCommitLayer(
 		checkNeeded:            req.checkNeeded,
 		checkResumedReady:      req.checkResumedReady,
 		resumeSlot:             req.resumeSlot,
+		offLane:                req.offLane,
 		allowAdoptGen:          req.allowAdoptGen,
 		closureBudgetChanges:   req.closureBudgetChanges,
 		rejectTruncatedClosure: req.rejectTruncatedClosure,

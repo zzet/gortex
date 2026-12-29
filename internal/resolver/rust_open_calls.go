@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"go.uber.org/zap"
 
@@ -24,12 +25,12 @@ import (
 // take a single candidate for proof, so what they read has to be complete:
 //
 //   - methods, functions and parameters: all of the calling repository that have
-//     the name of one of the calls. No rule looks up another name.
+//     names seeded by these calls. Additional lookups use the backing store.
 //   - traits: all of the repository, with what they extend, if one of those
 //     methods is declared in a trait. Otherwise no trait has a method to offer.
 //   - imports: all of the repository's Rust files. They name the foreign crates,
 //     and an alias can lead through any file that re-exports the name.
-//   - fields: none. They serve calls through a value, which are not decided here.
+//   - fields: names used in a receiver chain, as in the scoped Rust pass.
 //
 // A failed read decides nothing.
 
@@ -48,12 +49,15 @@ func openRustPathCall(e *graph.Edge) (path []string, name string) {
 	return path[:len(path)-1], path[len(path)-1]
 }
 
-// leadsTo reports whether the path of a call can lead to the target that the rules
-// of idx have just found. They go by names, and a link stays: a new spawn would
-// collect the thread::spawn of every unchanged file, and a type that is gone for a
-// while would lose its calls to one of another crate. If modules are given, the path has
-// to name the module of the target, written in one of them.
+// leadsTo checks owner-based method matches. Module calls have already
+// followed the actual declarations and imports, including renamed exports.
 func (rows *rustCallRows) leadsTo(target *graph.Node, idx *rustScopeIndex, caller *graph.Node, path []string, name string, modules []string) bool {
+	if idx.lastReason == "module_path" {
+		return true // re-exports may have changed the terminal spelling
+	}
+	if target.Name != name {
+		return false
+	}
 	exactly := len(modules) > 0
 	if path[0] == "Self" {
 		path = strings.Split(rustBaseTypeName(nodeReceiverType(caller)), "::")
@@ -79,11 +83,7 @@ func (rows *rustCallRows) leadsTo(target *graph.Node, idx *rustScopeIndex, calle
 	if exactly && !slices.ContainsFunc(modules, func(from string) bool { return rows.pathNames(path, from, caller, target) }) {
 		return false
 	}
-	if rustStandardCrate(path[0]) || rustCrateKeyword(path[0]) && rustAliasCrate(caller.FilePath) != rustAliasCrate(target.FilePath) {
-		return false
-	}
-	module := path[len(path)-1]
-	return idx.lastReason != "module_path" || rustCrateKeyword(module) || rustDeclaredIn(target, module) || rows.reexported(target, caller, module, name)
+	return !rustStandardCrate(path[0]) && (!rustCrateKeyword(path[0]) || rustAliasCrate(caller.FilePath) == rustAliasCrate(target.FilePath))
 }
 
 // pathNames reports whether path, written in the module from of the caller's crate, names
@@ -135,30 +135,6 @@ func rustDeclaredIn(n *graph.Node, module string) bool {
 	return slices.Contains(append(modules, strings.Split(inline, "::")...), module)
 }
 
-// reexported reports whether the file of a module in the caller's crate re-exports
-// the function from where it is, by its name or along with everything there.
-func (rows *rustCallRows) reexported(fn, caller *graph.Node, module, name string) bool {
-	if rows.exports == nil {
-		rows.exports = make(map[string][]*graph.Edge)
-		for _, e := range rows.edges[graph.EdgeImports] {
-			if e.Meta["reexport"] == true {
-				_, file := rustTraitCrateAndModule(e.From)
-				in := rustUseBindingName(file)
-				rows.exports[in] = append(rows.exports[in], e)
-			}
-		}
-	}
-	for _, e := range rows.exports[module] {
-		if rustAliasCrate(e.From) != rustAliasCrate(caller.FilePath) {
-			continue
-		}
-		if rustReexports(e, fn, name, rows.libraries.member(rows.GetNode, fn)) {
-			return true
-		}
-	}
-	return false
-}
-
 // rustReexports reports whether the import e re-exports n from where it is.
 func rustReexports(e *graph.Edge, n *graph.Node, name, library string) bool {
 	return e.Meta["reexport"] == true && rustUseBrings(e, n, name, library)
@@ -192,10 +168,23 @@ func rustUseBrings(e *graph.Edge, n *graph.Node, name, library string) bool {
 func (r *Resolver) linkOpenRustPathCalls(waiting []*graph.Edge, batch []graph.EdgeReindex, stats *ResolveStats) []graph.EdgeReindex {
 	names := make(map[string]map[string]struct{}) // by repository
 	calls := make(map[string][]*graph.Edge)
+	added := sync.OnceValue(r.rustMethodsAddedBySave)
 	for _, e := range waiting {
-		_, name := openRustPathCall(e)
-		if name == "" || graph.RestubConfined(e) {
+		if e == nil || e.Kind != graph.EdgeCalls || !graph.IsUnresolvedTarget(e.To) ||
+			!strings.HasSuffix(e.FilePath, ".rs") || e.Meta["rust_macro"] != nil || graph.RestubConfined(e) {
 			continue
+		}
+		_, name := openRustPathCall(e)
+		if name == "" {
+			// Only a method that the save added can be linked to it, see below.
+			if !rustScopeEdgeCandidate(e) {
+				continue
+			}
+			if methods := added(); methods != nil {
+				if _, ok := methods[selectorCallName(e.To)]; !ok {
+					continue
+				}
+			}
 		}
 		caller := r.cachedGetNode(e.From)
 		if caller == nil || caller.Language != "rust" {
@@ -208,7 +197,12 @@ func (r *Resolver) linkOpenRustPathCalls(waiting []*graph.Edge, batch []graph.Ed
 		if names[repo] == nil {
 			names[repo] = make(map[string]struct{})
 		}
-		names[repo][name] = struct{}{}
+		if name != "" {
+			names[repo][name] = struct{}{}
+		} else {
+			seed := rustScopeSeedNames{names: names[repo]}
+			seed.call(e)
+		}
 		calls[repo] = append(calls[repo], e)
 	}
 	if len(calls) == 0 {
@@ -230,16 +224,27 @@ func (r *Resolver) linkOpenRustPathCalls(waiting []*graph.Edge, batch []graph.Ed
 		}
 		for _, e := range calls[repo] {
 			caller := r.cachedGetNode(e.From)
-			to := idx.resolve(e, caller)
+			var to string
+			if expr, chain := rustReceiverChain(e); chain {
+				to = idx.resolveReceiverChain(rows, e, caller, expr)
+			} else {
+				to = idx.resolve(e, caller)
+			}
 			target := r.cachedGetNode(to)
 			if target == nil {
 				continue
 			}
-			var modules []string
-			if graph.LastLink(e).ID == "" && !r.addedBySave(target) {
-				modules = r.rustNamesFrom(caller)
-			}
-			if path, name := openRustPathCall(e); !rows.leadsTo(target, idx, caller, path, name, modules) {
+			if path, name := openRustPathCall(e); name != "" {
+				var modules []string
+				if graph.LastLink(e).ID == "" && !r.addedBySave(target) {
+					modules = r.rustNamesFrom(caller)
+				}
+				if !rows.leadsTo(target, idx, caller, path, name, modules) {
+					continue
+				}
+			} else if target.Kind != graph.KindMethod || !r.addedBySave(target) {
+				// A missing method can reappear after its former caller was
+				// re-parsed. Losing a homonym is not evidence for a new link.
 				continue
 			}
 			move := graph.EdgeReindex{Edge: e, OldTo: e.To}
@@ -272,6 +277,26 @@ func (r *Resolver) addedBySave(n *graph.Node) bool {
 	return !slices.ContainsFunc(graph.UnresolvedNameCandidateIDs(n), func(key string) bool { return before.declares(key, n.ID) })
 }
 
+// rustMethodsAddedBySave returns the names of the methods that addedBySave holds
+// for. It returns nil if the pass does not follow a save.
+func (r *Resolver) rustMethodsAddedBySave() map[string]struct{} {
+	if len(r.priorDeclarations) == 0 {
+		return nil
+	}
+	methods := make(map[string]struct{})
+	for file := range r.priorDeclarations {
+		if !strings.HasSuffix(file, ".rs") {
+			continue
+		}
+		for _, n := range r.graph.GetFileNodes(file) {
+			if n.Kind == graph.KindMethod && r.addedBySave(n) {
+				methods[n.Name] = struct{}{}
+			}
+		}
+	}
+	return methods
+}
+
 // reposOf returns the repositories of the frontier's files.
 func (f incrementalFileFrontier) reposOf() map[string]struct{} {
 	repos := make(map[string]struct{})
@@ -302,10 +327,8 @@ func rustDeclarations(store graph.Store, repo string, names []string) ([]*graph.
 // to the store behind it, and nothing is written.
 type rustCallRows struct {
 	graph.Store
-	nodes   map[graph.NodeKind][]*graph.Node
-	edges   map[graph.EdgeKind][]*graph.Edge
-	exports map[string][]*graph.Edge // re-exports by the module of their file; filled when asked for
-
+	nodes     map[graph.NodeKind][]*graph.Node
+	edges     map[graph.EdgeKind][]*graph.Edge
 	libraries rustLibraryNames
 }
 

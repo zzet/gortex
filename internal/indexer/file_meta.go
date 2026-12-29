@@ -374,6 +374,10 @@ type reparsePendingEnrichmentBatch struct {
 	// JSLexicalRequire call edges were restubbed to their local name and need
 	// outgoing re-resolution plus dataflow/ref-facts refresh.
 	renamedRequireCallers []string
+	// rustMount records that the current indexFile fallback's prior
+	// capture held Rust #[path] mount edges. Consumed and cleared by
+	// reindexIncrementalFallback into its derived plan.
+	rustMount             bool
 	byFile                map[string]bool
 	deferResolverCatchup  bool
 	deferredAffectedFiles map[string]struct{}

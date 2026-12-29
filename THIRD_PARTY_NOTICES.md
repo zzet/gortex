@@ -259,11 +259,9 @@ For an automated license-aware report, run a tool such as
 - `github.com/charmbracelet/x/cellbuf` @ v0.0.15
 - `github.com/charmbracelet/x/exp/golden` @ v0.0.0-20241011142426-46044092ad91
 - `github.com/charmbracelet/x/term` @ v0.2.2
-- `github.com/chewxy/math32` @ v1.11.2
 - `github.com/clipperhouse/displaywidth` @ v0.11.0
 - `github.com/clipperhouse/stringish` @ v0.1.1
 - `github.com/clipperhouse/uax29/v2` @ v2.7.0
-- `github.com/coder/hnsw` @ v0.6.1
 - `github.com/cpuguy83/go-md2man/v2` @ v2.0.6
 - `github.com/daulet/tokenizers` @ v1.27.0
 - `github.com/davalillo/tree-sitter-mql5` @ v0.2.0
@@ -273,6 +271,7 @@ For an automated license-aware report, run a tool such as
 - `github.com/dustin/go-humanize` @ v1.0.1
 - `github.com/edsrzf/mmap-go` @ v1.2.0
 - `github.com/eliben/go-sentencepiece` @ v0.7.0
+- `github.com/elixir-lang/tree-sitter-elixir` @ v0.3.6-0.20260702090814-c4f9f5a15dda (the upstream commit after v0.3.5 that gives the module its own path; same generated parser)
 - `github.com/erikgeiser/coninput` @ v0.0.0-20211004153227-1c3628e74d0f
 - `github.com/erkkah/margaid` @ v0.3.0
 - `github.com/felixge/fgprof` @ v0.9.5
@@ -299,16 +298,18 @@ For an automated license-aware report, run a tool such as
 - `github.com/google/go-querystring` @ v1.2.0
 - `github.com/google/jsonschema-go` @ v0.4.3
 - `github.com/google/pprof` @ v0.0.0-20260802141513-ef3492d7dac3
-- `github.com/google/renameio` @ v1.0.1
 - `github.com/google/uuid` @ v1.6.0
+- `github.com/gortexhq/fsnotify` @ v1.10.2 (fork of `github.com/fsnotify/fsnotify` v1.10.1)
+- `github.com/gortexhq/fswatcher/v2` @ v2.1.1 (fork of `github.com/sgtdi/fswatcher/v2` v2.1.0)
 - `github.com/gortexhq/gcx-go` @ v0.1.0
+- `github.com/gortexhq/go-tree-sitter` @ v0.25.1 (fork of `github.com/tree-sitter/go-tree-sitter` v0.25.0)
 - `github.com/gortexhq/tree-sitter-dart` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-dockerfile` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-markdown` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-org-mode` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-protobuf` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-sql` @ v0.1.0
-- `github.com/gortexhq/tree-sitter-swift` @ v0.1.1-0.20260424235305-8dde3a3327dd
+- `github.com/gortexhq/tree-sitter-swift` @ v0.1.1-0.20261227224825-d70100e1adf9
 - `github.com/hashicorp/golang-lru/v2` @ v2.0.7
 - `github.com/inconshreveable/mousetrap` @ v1.1.0
 - `github.com/jackc/pgpassfile` @ v1.0.0
@@ -360,7 +361,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/sahilm/fuzzy` @ v0.1.3
 - `github.com/santhosh-tekuri/jsonschema/v6` @ v6.0.2
 - `github.com/schollz/progressbar/v3` @ v3.19.0
-- `github.com/sgtdi/fswatcher` @ v1.3.0
 - `github.com/sourcegraph/conc` @ v0.3.1-0.20240121214520-5f936abd7ae8
 - `github.com/spf13/afero` @ v1.15.0
 - `github.com/spf13/cast` @ v1.10.0
@@ -382,7 +382,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/tree-sitter/tree-sitter-c-sharp` @ v0.23.5
 - `github.com/tree-sitter/tree-sitter-cpp` @ v0.23.4
 - `github.com/tree-sitter/tree-sitter-css` @ v0.25.0
-- `github.com/tree-sitter/tree-sitter-elixir` @ v0.3.5
 - `github.com/tree-sitter/tree-sitter-embedded-template` @ v0.25.0
 - `github.com/tree-sitter/tree-sitter-go` @ v0.25.0
 - `github.com/tree-sitter/tree-sitter-html` @ v0.23.2
@@ -390,7 +389,7 @@ For an automated license-aware report, run a tool such as
 - `github.com/tree-sitter/tree-sitter-javascript` @ v0.25.0
 - `github.com/tree-sitter/tree-sitter-json` @ v0.24.8
 - `github.com/tree-sitter/tree-sitter-ocaml` @ v0.25.0
-- `github.com/tree-sitter/tree-sitter-php` @ v0.24.2
+- `github.com/tree-sitter/tree-sitter-php` @ v0.26.0
 - `github.com/tree-sitter/tree-sitter-python` @ v0.25.0
 - `github.com/tree-sitter/tree-sitter-ruby` @ v0.23.1
 - `github.com/tree-sitter/tree-sitter-rust` @ v0.24.2
@@ -401,8 +400,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/viant/toolbox` @ v0.34.6-0.20221112031702-3e7cdde7f888
 - `github.com/viant/xreflect` @ v0.0.0-20230303201326-f50afb0feb0d
 - `github.com/viant/xunsafe` @ v0.9.2
-- `github.com/viterin/partial` @ v1.1.0
-- `github.com/viterin/vek` @ v0.4.3
 - `github.com/xo/terminfo` @ v0.0.0-20220910002029-abceb7e1c41e
 - `github.com/yalue/onnxruntime_go` @ v1.32.0
 - `github.com/yosida95/uritemplate/v3` @ v3.0.2

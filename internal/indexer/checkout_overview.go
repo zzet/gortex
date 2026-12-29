@@ -736,6 +736,11 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		out.PrimaryGraphID = primary.GraphID
 	}
 
+	refusal := VerifyCheckoutFolder(l.cfgMgr, checkout)
+	if refusal != nil {
+		checkout.State = store_sqlite.CheckoutStateUnavailable
+		out.CheckoutState = string(checkout.State)
+	}
 	if checkout.State != store_sqlite.CheckoutStateReady {
 		// Grace is read-only and never exact. Prefer the family's primary even
 		// when this checkout used to be dedicated; if the missing checkout owns
@@ -750,6 +755,10 @@ func (l *CheckoutLifecycle) ExplainView(ctx context.Context, path string) (ViewB
 		}
 		out.Reason = "the checkout is " + string(checkout.State) + ", so its graph is available only as a read-only fallback"
 		out.Chain = append(out.Chain, "state is "+string(checkout.State)+": no checkout-specific layers are composed")
+		if refusal != nil {
+			out.Reason += ": " + refusal.Error()
+			out.Chain = append(out.Chain, refusal.Error())
+		}
 		return applyUnavailable(out), nil
 	}
 

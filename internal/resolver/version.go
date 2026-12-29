@@ -157,7 +157,23 @@ import (
 // or a deletion of one part leaves the links of the others.
 // Python calls through a relative import bind to the imported module even
 // when a sibling defines a function with the same name.
-const ResolutionSemanticsVersion = 39
+// While a layer is built, a method counts as the only one of its name only if the
+// layer below has no other one in a file that the build leaves to it.
+// A method call whose receiver type has the name of several types binds only to the
+// one that its file declares, imports or shares a folder with. A bare Python name
+// never binds to a function of a file that isn't imported.
+// A Go import or call into a nested module of another tracked repository binds by
+// that module's go.mod, and an argument's link into another repository is marked
+// as crossing repositories.
+// A qualified C++ call binds to the namespace or class written in front of it.
+// Rust links retain their qualified owner and import scope.
+// A bare Kotlin call of a function that the file imports by name binds to that
+// function, and to no other one of the name.
+// A member of a Rust impl block or a Swift extension belongs to the type in
+// another file that the block names, if only one type fits.
+// A Go use of a root package without a go.mod keeps its import path, so a save
+// that moves the declaration to another file of the package links it again.
+const ResolutionSemanticsVersion = 44
 
 // resolverVersionDomain versions the ENCODING below, not the contract. Two
 // fingerprints that disagree about how the preimage is rendered must not be

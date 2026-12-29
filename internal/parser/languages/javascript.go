@@ -29,7 +29,7 @@ const qJSAll = `
   (lexical_declaration
     (variable_declarator
       name: (identifier) @arrow.name
-      value: (arrow_function))) @arrow.def
+      value: (arrow_function) @arrow.body) @arrow.binding) @arrow.def
 
   (class_declaration
     name: (identifier) @class.name) @class.def
@@ -174,9 +174,9 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	// post-pass can disambiguate generic pub/sub method names (emit / on
 	// / send) and infer the broker transport.
 	var importPaths []string
-	// namedImports maps local named-import bindings to their module path
+	// namedImports maps local named-import bindings to their module and export
 	// so bare static receivers (`Buffer.from`) can carry import evidence.
-	namedImports := map[string]string{}
+	namedImports := map[string]jsNamedImport{}
 	// seenIDs: per-file node-ID collision set so two declarations sharing a
 	// base ID (a redefined function, a class method redeclared) both survive
 	// as distinct nodes instead of one overwriting the other.
@@ -563,7 +563,27 @@ func (e *JavaScriptExtractor) Extract(filePath string, src []byte) (*parser.Extr
 	captureExpressInlineHandlers(result, root, filePath, src)
 	captureReactContextRefs(result, root, filePath, src)
 	captureVueSFCImportRefs(result, root, filePath, fileID, src)
+	stampJSParentImports(result.Edges, namedImports)
 	return result, nil
+}
+
+// Imports can follow the class in the source. Wait until both the bindings
+// and the heritage edges have been collected before pairing them up.
+func stampJSParentImports(edges []*graph.Edge, namedImports map[string]jsNamedImport) {
+	if len(namedImports) == 0 {
+		return
+	}
+	for _, edge := range edges {
+		if edge.Meta == nil || (edge.Kind != graph.EdgeExtends && edge.Kind != graph.EdgeImplements) {
+			continue
+		}
+		// A binding for Base says nothing about ns.Base or a different
+		// export imported as Base. Keep normal ranking for those cases.
+		name := graph.UnresolvedName(edge.To)
+		if binding, ok := namedImports[name]; ok && binding.original == name && edge.Meta["base_path"] == nil {
+			edge.Meta[graph.ParentImportMeta] = binding.path
+		}
+	}
 }
 
 // --- Per-match emit helpers -----------------------------------------
@@ -595,7 +615,7 @@ func (e *JavaScriptExtractor) emitNamedFunction(nameCap, def *parser.CapturedNod
 	node := &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "javascript", Meta: map[string]any{"signature": fmt.Sprintf("function %s()", name)},
+		Language: "javascript", Meta: headerMeta("javascript", jsFunctionHeader(def.Node, src), def.Node, src),
 	}
 	result.Nodes = append(result.Nodes, node)
 	result.Edges = append(result.Edges, &graph.Edge{
@@ -618,10 +638,11 @@ func (e *JavaScriptExtractor) emitArrow(m parser.QueryResult, filePath, fileID s
 	if !ok {
 		return
 	}
+	arrowBody := m.Captures["arrow.body"].Node
 	node := &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "javascript", Meta: map[string]any{"signature": fmt.Sprintf("const %s = () =>", name)},
+		Language: "javascript", Meta: headerMeta("javascript", jsArrowBindingHeader(def.Node, m.Captures["arrow.binding"].Node, arrowBody, src), arrowBody, src),
 	}
 	result.Nodes = append(result.Nodes, node)
 	result.Edges = append(result.Edges, &graph.Edge{
@@ -668,11 +689,16 @@ func (e *JavaScriptExtractor) emitClass(name, id string, def *parser.CapturedNod
 	// Class component: a React-family base (Component / PureComponent) or
 	// a Web-Components base (HTMLElement / LitElement) makes this a
 	// component — heritage is the signal, so no JSX walk is needed.
-	if ext := jsxClassExtendsName(def.Node, src); ext != "" {
+	base := jsxClassExtendsPath(def.Node, src)
+	if ext := lastDottedSegment(base); ext != "" {
+		evidence := map[string]any{"ref_context": graph.RefContextInherit}
+		if ext != base {
+			evidence["base_path"] = base
+		}
 		result.Edges = append(result.Edges, &graph.Edge{
 			From: id, To: "unresolved::" + ext, Kind: graph.EdgeExtends,
 			FilePath: filePath, Line: def.StartLine + 1, Origin: graph.OriginASTResolved,
-			Meta: map[string]any{"ref_context": graph.RefContextInherit},
+			Meta: evidence,
 		})
 		if ui, ck := classHeritageComponentUI(ext, def.Node, src); ui != "" {
 			meta["ui_component"] = ui
@@ -720,7 +746,7 @@ func (e *JavaScriptExtractor) emitMethod(m parser.QueryResult, filePath, fileID 
 	node := &graph.Node{
 		ID: methodID, Kind: graph.KindMethod, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "javascript",
+		Language: "javascript", Meta: headerMeta("javascript", jsFunctionHeader(def.Node, src), def.Node, src),
 	}
 	if body := tsFunctionBody(def.Node); body != nil {
 		StampFunctionMetrics(node, body, "javascript")
@@ -755,6 +781,7 @@ func (e *JavaScriptExtractor) emitClassArrowField(m parser.QueryResult, filePath
 		Language: "javascript",
 	}
 	if arrow := def.Node.ChildByFieldName("value"); arrow != nil {
+		node.Meta = headerMeta("javascript", declHeader(def.Node, arrow, src)+" "+jsArrowHeader(arrow, src), arrow, src)
 		if body := tsFunctionBody(arrow); body != nil {
 			StampFunctionMetrics(node, body, "javascript")
 		}
@@ -803,7 +830,7 @@ func (e *JavaScriptExtractor) emitObjectLiteralMethod(m parser.QueryResult, file
 	node := &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "javascript", Meta: map[string]any{"signature": fmt.Sprintf("%s()", name)},
+		Language: "javascript", Meta: headerMeta("javascript", jsObjectMethodHeader(def.Node, m.Captures["method.name"].Node, name, src), def.Node, src),
 	}
 	if storeFactory != "" {
 		node.Meta["store_factory"] = storeFactory
@@ -850,10 +877,11 @@ func (e *JavaScriptExtractor) emitObjectArrowField(m parser.QueryResult, filePat
 		name = owner + "." + member
 	}
 	id = fmt.Sprintf("%s::%s@%d", filePath, name, def.StartLine+1)
+	value := def.Node.ChildByFieldName("value")
 	node := &graph.Node{
 		ID: id, Kind: graph.KindFunction, Name: name,
 		FilePath: filePath, StartLine: def.StartLine + 1, EndLine: def.EndLine + 1,
-		Language: "javascript", Meta: map[string]any{"signature": fmt.Sprintf("%s: () =>", name)},
+		Language: "javascript", Meta: headerMeta("javascript", name+": "+jsArrowHeader(value, src), value, src),
 	}
 	if storeFactory != "" {
 		node.Meta["store_factory"] = storeFactory
