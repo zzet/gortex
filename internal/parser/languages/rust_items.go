@@ -70,6 +70,11 @@ func emitRustModule(def *sitter.Node, name, filePath, fileID string, src []byte,
 		meta["declaration_only"] = true
 		if rustUsesDefaultModuleFile(def, src) {
 			meta["rust_default_module_file"] = true
+		} else if parent := def.Parent(); parent != nil && parent.Type() == "source_file" && !rustModuleMayMove(def, src) {
+			// Another branch redirects the name, not this declaration. Keep
+			// the per-branch evidence separate from the all-branches flag
+			// used by parent glob imports.
+			meta["rust_branch_default_file"] = true
 		}
 	}
 	recordRustModulePath(meta, def, src)

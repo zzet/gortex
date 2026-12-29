@@ -242,9 +242,9 @@ func TestRustConditionalModuleBranchParentPreserved(t *testing.T) {
 	const lib = "crates/app/src/lib.rs"
 	g, _, _ := extractRustFixture(t, map[string]string{
 		lib:                           "#[cfg(unix)]\nmod imp;\n#[cfg(windows)]\n#[path = \"windows.rs\"]\nmod imp;\nmod other;\nfn call() { imp::f(); }\n",
-		"crates/app/src/imp.rs":       "pub mod child;\npub fn f() { crate::other::g(); }\n",
+		"crates/app/src/imp.rs":       "pub mod child;\npub fn f() { crate::other::g(); }\npub fn sibling() { super::other::g(); }\n",
 		"crates/app/src/imp/child.rs": "pub fn run() { crate::other::g(); }\n",
-		"crates/app/src/windows.rs":   "pub fn f() {}\n",
+		"crates/app/src/windows.rs":   "pub fn f() {}\npub fn g() {}\n",
 		"crates/app/src/other.rs":     "pub fn g() {}\n",
 	})
 	New(g).ResolveAll()
@@ -252,6 +252,7 @@ func TestRustConditionalModuleBranchParentPreserved(t *testing.T) {
 
 	const gTarget = "crates/app/src/other.rs::g"
 	require.Equal(t, []string{gTarget}, callTargetsFromRust(g, "crates/app/src/imp.rs::f"))
+	require.Equal(t, []string{gTarget}, callTargetsFromRust(g, "crates/app/src/imp.rs::sibling"))
 	require.Equal(t, []string{gTarget}, callTargetsFromRust(g, "crates/app/src/imp/child.rs::run"))
 	outward := callTargetsFromRust(g, lib+"::call")
 	require.Len(t, outward, 1)

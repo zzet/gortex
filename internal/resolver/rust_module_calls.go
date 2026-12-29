@@ -375,6 +375,8 @@ func (m rustCallModule) root() bool {
 }
 
 func (m rustCallModule) dir() string {
+	// The physical file determines the base, even inside an inline module.
+	m.scope = ""
 	if m.root() || path.Base(m.file) == "mod.rs" {
 		return path.Dir(m.file)
 	}
@@ -497,7 +499,7 @@ func (c *rustModuleCalls) declModule(repo string, at rustCallModule, name string
 			return rustCallModule{file: file.FilePath}
 		}
 		return rustCallModule{}
-	case decl.Meta["rust_default_module_file"] == true:
+	case decl.Meta["rust_default_module_file"] == true || decl.Meta["rust_branch_default_file"] == true:
 		stem := path.Join(at.dir(), name)
 		files := c.g.GetNodesByIDs([]string{stem + ".rs", stem + "/mod.rs"})
 		if len(files) != 1 {
