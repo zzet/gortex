@@ -3148,7 +3148,10 @@ func missingImplementationPairs(objToNode map[types.Object]string, nodesByID map
 // (implementsInterface). Only the first list adds missing edges: a
 // method-set superset between two interfaces is not a declared relation,
 // and an instantiation match would link every type with a matching method
-// to a single-method generic interface.
+// to a single-method generic interface. An interface that every type
+// satisfies (`interface{}`, `any`) gets no pairs at all: they would say
+// nothing, and each such interface would add one edge per type of the
+// repository. The method-set inference leaves it out as well.
 func verifiedImplementationPairs(objToNode map[types.Object]string, nodesByID map[string]*graph.Node) (pairs, confirmOnly []implementationPair) {
 	// Collect interfaces and the types to check against them. Method names
 	// form a cheap, lossless prefilter: exact go/types checks still decide
@@ -3184,8 +3187,10 @@ func verifiedImplementationPairs(objToNode map[types.Object]string, nodesByID ma
 			if !implementsInterfaceNode(nodesByID, nodeID) {
 				continue
 			}
-			named, _ := types.Unalias(typ).(*types.Named)
-			ifaces = append(ifaces, ifaceEntry{nodeID: nodeID, named: named, iface: iface.Complete()})
+			if iface = iface.Complete(); !iface.Empty() {
+				named, _ := types.Unalias(typ).(*types.Named)
+				ifaces = append(ifaces, ifaceEntry{nodeID: nodeID, named: named, iface: iface})
+			}
 			sources = append(sources, sourceEntry{nodeID: nodeID, typ: typ, pointer: pointer,
 				methodNames: implementationMethodNames(typ, pointer), isInterface: true})
 			continue
@@ -3203,7 +3208,8 @@ func verifiedImplementationPairs(objToNode map[types.Object]string, nodesByID ma
 
 	// Index each method name to the sources that expose it on T or *T. For
 	// every interface, seed exact checks from its rarest required method.
-	// Empty interfaces still require checking every source.
+	// A constraint without methods (`~int | ~string`) still requires checking
+	// every source.
 	byMethod := make(map[string][]int)
 	allSourceIndexes := make([]int, len(sources))
 	for sourceIndex, source := range sources {
