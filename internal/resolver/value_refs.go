@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"iter"
+	"slices"
 	"sort"
 	"strings"
 
@@ -82,48 +83,40 @@ func resolveValueRefs(g graph.Store, scope map[string]bool) int {
 	if len(candidates) == 0 {
 		return 0
 	}
-	candidateFiles := make(map[string]struct{}, len(candidates))
-	for _, e := range candidates {
-		if e.FilePath != "" {
-			candidateFiles[e.FilePath] = struct{}{}
-		}
-	}
 	// constsByFile records every file-scope constant/variable declarator of a
 	// distinctive name (a name may have several — a try/except import, a
 	// `#[cfg]` const, an `#ifdef #define`); localsByFile records the
 	// param/field/local declarators that may shadow a read in their own scope.
 	constsByFile := map[string]map[string][]*graph.Node{}
 	localsByFile := map[string]map[string][]*graph.Node{}
-	for f := range candidateFiles {
-		for _, n := range g.GetFileNodes(f) {
-			if n == nil || n.FilePath == "" {
+	for n := range valueRefDeclarations(g, candidates) {
+		if n == nil || n.FilePath == "" {
+			continue
+		}
+		switch n.Kind {
+		case graph.KindConstant, graph.KindVariable:
+			if !isDistinctiveValueName(n.Name) {
 				continue
 			}
-			switch n.Kind {
-			case graph.KindConstant, graph.KindVariable:
-				if !isDistinctiveValueName(n.Name) {
-					continue
-				}
-				// A block-local declarator is not a file-scope choice:
-				// including it would let a sibling function's local win
-				// the nearest-preceding pick for an unrelated reader.
-				if n.Meta["rust_block_local"] == true {
-					continue
-				}
-				m := constsByFile[n.FilePath]
-				if m == nil {
-					m = map[string][]*graph.Node{}
-					constsByFile[n.FilePath] = m
-				}
-				m[n.Name] = append(m[n.Name], n)
-			case graph.KindParam, graph.KindField, graph.KindLocal:
-				m := localsByFile[n.FilePath]
-				if m == nil {
-					m = map[string][]*graph.Node{}
-					localsByFile[n.FilePath] = m
-				}
-				m[n.Name] = append(m[n.Name], n)
+			// A block-local declarator is not a file-scope choice:
+			// including it would let a sibling function's local win
+			// the nearest-preceding pick for an unrelated reader.
+			if n.Meta["rust_block_local"] == true {
+				continue
 			}
+			m := constsByFile[n.FilePath]
+			if m == nil {
+				m = map[string][]*graph.Node{}
+				constsByFile[n.FilePath] = m
+			}
+			m[n.Name] = append(m[n.Name], n)
+		case graph.KindParam, graph.KindField, graph.KindLocal:
+			m := localsByFile[n.FilePath]
+			if m == nil {
+				m = map[string][]*graph.Node{}
+				localsByFile[n.FilePath] = m
+			}
+			m[n.Name] = append(m[n.Name], n)
 		}
 	}
 	if len(constsByFile) == 0 {
@@ -197,6 +190,42 @@ func resolveValueRefs(g graph.Store, scope map[string]bool) int {
 		g.ReindexEdges(reindex)
 	}
 	return resolved
+}
+
+// valueRefDeclarations keeps all definitions and potential shadows of the
+// requested names. A repeated read must not duplicate a conditional definition.
+func valueRefDeclarations(g graph.Store, candidates []*graph.Edge) iter.Seq[*graph.Node] {
+	if batch, ok := g.(*frameworkEdgeBatchStore); ok {
+		g = batch.Store // only edge writes are staged
+	}
+	if finder, ok := g.(graph.FileNameNodeFinder); ok {
+		seen := make(map[graph.FileSymbolNameRow]struct{})
+		var keys []graph.FileSymbolNameRow
+		for _, e := range candidates {
+			name, _ := e.Meta["name"].(string)
+			key := graph.FileSymbolNameRow{FilePath: e.FilePath, Name: name}
+			if _, ok := seen[key]; ok || e.FilePath == "" || !isDistinctiveValueName(name) {
+				continue
+			}
+			seen[key] = struct{}{}
+			keys = append(keys, key)
+		}
+		return slices.Values(finder.FindNodesByFileAndName(keys))
+	}
+	return func(yield func(*graph.Node) bool) {
+		seen := make(map[string]bool)
+		for _, e := range candidates {
+			if e.FilePath == "" || seen[e.FilePath] {
+				continue
+			}
+			seen[e.FilePath] = true
+			for _, n := range g.GetFileNodes(e.FilePath) {
+				if !yield(n) {
+					return
+				}
+			}
+		}
+	}
 }
 
 // valueRefCandidateEdges returns the extractor-emitted placeholder read edges

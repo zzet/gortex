@@ -70,6 +70,30 @@ const (
 	lookupQualifiedEdgeCols = qualifiedEdgeColsLight + `, e.meta, e.resolve_terminal, e.resolve_terminal_reason, e.semantic_source`
 )
 
+var _ graph.FileNameNodeFinder = (*Store)(nil)
+
+// FindNodesByFileAndName matches the exact pairs on the name index before
+// reading wide node rows. Keep file_path a filter on that covering index,
+// not a separate scan of the same file for each requested name.
+func (s *Store) FindNodesByFileAndName(pairs []graph.FileSymbolNameRow) []*graph.Node {
+	var out []*graph.Node
+	for chunk := range slices.Chunk(pairs, lookupChunkSize/2) {
+		args := make([]any, 0, 2*len(chunk)+2)
+		for _, key := range chunk {
+			args = append(args, key.FilePath, key.Name)
+		}
+		args = append(args, s.viewGen, s.viewGen)
+		q := `WITH wanted(path, symbol) AS (VALUES (?,?)` + strings.Repeat(",(?,?)", len(chunk)-1) + `)
+SELECT ` + lookupNodeCols + ` FROM ` + nodesByIDSource + `
+WHERE view_gen = ? AND id IN (
+    SELECT n.id FROM wanted CROSS JOIN nodes n
+    WHERE n.view_gen = ? AND n.name = wanted.symbol AND +n.file_path = wanted.path
+) ORDER BY id`
+		out = append(out, s.queryNodesSQL(q, args...)...)
+	}
+	return out
+}
+
 // The guard excludes ordinary flat/gob metadata; legacy JSON is also readable.
 const jsModuleExpr = `CASE WHEN substr(meta,1,1)=x'7b' AND json_valid(CAST(meta AS TEXT)) THEN json_extract(CAST(meta AS TEXT), '$.` + graph.JSBindingModuleMeta + `') END`
 

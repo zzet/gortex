@@ -154,6 +154,7 @@ var editDeltaAbsentCapabilities = map[string]string{
 	"graph.FileMetaReader":                                 "per-repository ledger read (index state, file metadata, mtimes, failures, receipts): absent, the engine treats nothing as recorded and takes its conservative path; a delta forces its explicit paths",
 	"graph.FileMetaRepoReplacer":                           "whole-repository or administrative operation (full index, repository reset, untrack or cleanup, warm start, vector corpus, bulk load windows, WAL maintenance); not on a file delta's per-save path",
 	"graph.FileMtimeReader":                                "per-repository ledger read (index state, file metadata, mtimes, failures, receipts): absent, the engine treats nothing as recorded and takes its conservative path; a delta forces its explicit paths",
+	"graph.FileNameNodeFinder":                             "value reads fall back to GetFileNodes on the composed delta, preserving staged declarations and shadows",
 	"graph.FileReceiptPager":                               "poller receipt paging of the primary's watcher; a delta receives its paths from the coordinator",
 	"graph.FnValuePlaceholderScanner":                      "whole-graph pass (ResolveAll, a cold warm-up, a whole-repository derived rebuild); a delta resolves and re-derives by its receipt frontier",
 	"graph.FrameworkCensusEdgeSequencer":                   "read accelerator: without it the caller takes the Store/Reader form, which DeltaWriter answers through the composed view (a cost, not a different answer)",

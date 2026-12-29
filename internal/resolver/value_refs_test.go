@@ -160,6 +160,47 @@ func TestValueRefConditionalDef(t *testing.T) {
 	assert.Equal(t, true, e.Meta["conditional_def"])
 }
 
+func TestValueRefExactPairsKeepShadowsAndConditionalDefinitions(t *testing.T) {
+	g := openFnValueProjectionSQLite(t, "value-refs")
+	g.AddBatch([]*graph.Node{
+		{ID: "a.go::Limit@2", Kind: graph.KindConstant, Name: "Limit", FilePath: "a.go", StartLine: 2},
+		{ID: "a.go::Limit@9", Kind: graph.KindVariable, Name: "Limit", FilePath: "a.go", StartLine: 9},
+		{ID: "a.go::read", Kind: graph.KindFunction, Name: "read", FilePath: "a.go"},
+		{ID: "a.go::shadow", Kind: graph.KindFunction, Name: "shadow", FilePath: "a.go"},
+		{ID: "a.go::shadow.Limit", Kind: graph.KindParam, Name: "Limit", FilePath: "a.go"},
+		{ID: "b.go::Limit", Kind: graph.KindConstant, Name: "Limit", FilePath: "b.go"},
+		{ID: "b.go::Other", Kind: graph.KindConstant, Name: "Other", FilePath: "b.go"},
+		{ID: "b.go::read", Kind: graph.KindFunction, Name: "read", FilePath: "b.go"},
+		{ID: "b.go::generated", Kind: graph.KindFunction, Name: "generated", FilePath: "b.go", Meta: map[string]any{"generated": true}},
+	}, nil)
+	valueRefCandidate(g, "a.go::read", "Limit", "a.go", 5)
+	valueRefCandidate(g, "a.go::read", "Limit", "a.go", 10)
+	valueRefCandidate(g, "a.go::shadow", "Limit", "a.go", 11)
+	valueRefCandidate(g, "b.go::read", "Other", "b.go", 4)
+	valueRefCandidate(g, "b.go::generated", "Other", "b.go", 5)
+
+	// A cross-product query would also return b.go's Limit.
+	rows := g.FindNodesByFileAndName([]graph.FileSymbolNameRow{
+		{FilePath: "a.go", Name: "Limit"}, {FilePath: "b.go", Name: "Other"},
+	})
+	var ids []string
+	for _, n := range rows {
+		ids = append(ids, n.ID)
+	}
+	require.ElementsMatch(t, []string{"a.go::Limit@2", "a.go::Limit@9", "a.go::shadow.Limit", "b.go::Other"}, ids)
+	require.Equal(t, 3, runLegacyFrameworkSynth(g, ResolveValueRefs))
+	for _, target := range []string{"a.go::Limit@2", "a.go::Limit@9"} {
+		e := readsEdge(g, "a.go::read", target)
+		require.NotNil(t, e)
+		assert.Equal(t, true, e.Meta["conditional_def"])
+		assert.Nil(t, readsEdge(g, "a.go::shadow", target))
+	}
+	other := readsEdge(g, "b.go::read", "b.go::Other")
+	require.NotNil(t, other)
+	assert.NotContains(t, other.Meta, "conditional_def")
+	assert.Nil(t, readsEdge(g, "b.go::generated", "b.go::Other"))
+}
+
 type valueRefProjectionTestStore struct {
 	graph.Store
 	candidates        []*graph.Edge
