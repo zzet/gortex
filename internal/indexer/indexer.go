@@ -6259,7 +6259,7 @@ func (idx *Indexer) indexFile(
 	if idx.isAddedImporter(absPath) {
 		added.addStored(idx.addedNodes)
 	}
-	added.addFile(graphPath, priorNodes, result.Nodes, result.Edges)
+	addedKeys := added.addFile(graphPath, priorNodes, result.Nodes, result.Edges)
 	visCaptured := false
 	if (resolve || deferredResolverCatchup) && !idx.deferGlobalPasses.Load() && !skipped {
 		snapshotStarted := time.Now()
@@ -6592,6 +6592,7 @@ func (idx *Indexer) indexFile(
 			// signature delta so a body-only edit fans out to nothing.
 			affectedStarted := time.Now()
 			markerBatch.recordDropped(idx.reresolveAffectedBy(graphPath, abSnap, result.Nodes))
+			markerBatch.recordResolveStats(idx.rebindIntroducedNamesNow(addedKeys, []string{graphPath}, markerBatch))
 			affectedDuration = time.Since(affectedStarted)
 
 			// Incremental semantic enrichment for this single file. Mirrors the
@@ -6642,6 +6643,7 @@ func (idx *Indexer) indexFile(
 			result:    result,
 			abSnap:    abSnap,
 		}}))
+		markerBatch.recordAddedDeclarations(addedKeys)
 		// Nothing has tried the references of this body yet. A body that joins
 		// this catch-up must not take them for ones that had stayed unresolved.
 		markerBatch.recordDeferredResolverEvidence(idx.resolver.EvidenceScoping(), []string{graphPath}, nil, nil)

@@ -106,7 +106,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/hack` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/haml` @ v1.9.9
 - `github.com/alexaandru/go-sitter-forest/hare` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/haskell` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/haxe` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/heex` @ v1.9.3
 - `github.com/alexaandru/go-sitter-forest/hjson` @ v1.9.0
@@ -120,13 +119,11 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/ispc` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/janet` @ v1.9.2
 - `github.com/alexaandru/go-sitter-forest/jasmin` @ v1.9.0
-- `github.com/alexaandru/go-sitter-forest/jinja` @ v1.9.6
 - `github.com/alexaandru/go-sitter-forest/jq` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/json5` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/jsonc` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/jsonnet` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/jule` @ v1.9.4
-- `github.com/alexaandru/go-sitter-forest/julia` @ v1.9.10
 - `github.com/alexaandru/go-sitter-forest/just` @ v1.9.6
 - `github.com/alexaandru/go-sitter-forest/kcl` @ v1.9.3
 - `github.com/alexaandru/go-sitter-forest/kconfig` @ v1.9.2
@@ -180,7 +177,6 @@ For an automated license-aware report, run a tool such as
 - `github.com/alexaandru/go-sitter-forest/qbe` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/ql` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/quint` @ v1.9.1
-- `github.com/alexaandru/go-sitter-forest/r` @ v1.9.6
 - `github.com/alexaandru/go-sitter-forest/racket` @ v1.9.1
 - `github.com/alexaandru/go-sitter-forest/ralph` @ v1.9.0
 - `github.com/alexaandru/go-sitter-forest/razor` @ v1.9.3
@@ -304,9 +300,13 @@ For an automated license-aware report, run a tool such as
 - `github.com/gortexhq/tree-sitter-dart` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-dockerfile` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-erlang` @ v0.1.0
+- `github.com/gortexhq/tree-sitter-haskell` @ v0.1.0
+- `github.com/gortexhq/tree-sitter-jinja` @ v0.1.0
+- `github.com/gortexhq/tree-sitter-julia` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-markdown` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-org-mode` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-protobuf` @ v0.1.0
+- `github.com/gortexhq/tree-sitter-r` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-rescript` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-sql` @ v0.1.0
 - `github.com/gortexhq/tree-sitter-swift` @ v0.1.1-0.20261227224825-d70100e1adf9
