@@ -213,6 +213,37 @@ func TestTheCommitPassKeepsASelectionsInteractiveTurn(t *testing.T) {
 	require.True(t, interactive, "the selected build queued again as background work")
 }
 
+func TestCancelPromotedSelectionBeforeCommitPass(t *testing.T) {
+	_, c := offLaneFixture(t)
+	g := c.gate
+	release, err := g.Acquire(t.Context(), ViewBuildBackground)
+	require.NoError(t, err)
+	defer release()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.cycle(ctx)
+	}()
+	defer func() { cancel(); <-done }()
+	require.Eventually(t, func() bool { return g.Stats().BackgroundQueued == 1 }, 10*time.Second, time.Millisecond)
+	c.PrioritizeSelection()
+	require.Equal(t, 1, g.Stats().InteractiveQueued)
+	cancel()
+	<-done
+
+	stats := g.Stats()
+	require.Zero(t, stats.BackgroundQueued)
+	require.Zero(t, stats.InteractiveQueued)
+	require.EqualValues(t, 1, stats.CanceledInteractive)
+	require.Zero(t, stats.CanceledBackground)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	require.Zero(t, g.promotableQueued)
+	require.Zero(t, g.flipsQueued)
+}
+
 // With one compiler at a time an edit elsewhere would end the pass's type check.
 func TestTheCommitPassStaysInTheLaneWithOneCompiler(t *testing.T) {
 	_, c := offLaneFixtureWithCompilers(t, "1")

@@ -201,6 +201,34 @@ func TestViewBuildGateCountsABuildUnderAFlipGrant(t *testing.T) {
 	release()
 }
 
+func TestViewBuildGateRefusesRepairForKeptLaneOrQueuedFlip(t *testing.T) {
+	g := openTestViewBuildGate()
+	refused := func() {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		_, err := g.acquireRepair(ctx, "")
+		require.ErrorIs(t, err, errRepairNotAllowed)
+	}
+
+	kept := &buildAttempt{}
+	g.keepLaneFor(kept)
+	refused()
+	g.letLaneGo(kept)
+
+	release, err := g.Acquire(t.Context(), ViewBuildBackground)
+	require.NoError(t, err)
+	flip := queueFlipFor(t, g, nil, "")
+	refused()
+	require.Equal(t, 1, flipsQueued(g))
+	release()
+	semanticMotionReceive(t, flip.granted)()
+
+	release, err = g.acquireRepair(t.Context(), "")
+	require.NoError(t, err)
+	release()
+}
+
 // A flip that is cancelled or loses its family's admission leaves the queue
 // without a stale claim on the next grant.
 func TestViewBuildGateDropsAbandonedFlips(t *testing.T) {
