@@ -85,3 +85,35 @@ func TestClassExtendsTheParentInItsFile(t *testing.T) {
 		})
 	}
 }
+
+// In Python, the binding that stands last before the subclass decides its
+// parent: an import below a local class rebinds the name, and another class
+// below that import binds it back (#3509).
+func TestPythonParentFollowsLatestBinding(t *testing.T) {
+	const (
+		other = "class Base:\n    pass\n"
+		local = "class Base:\n    pass\n"
+		imp   = "\nfrom app2 import Base\n"
+		sub   = "\nclass Top(Base):\n    pass\n"
+	)
+	for _, tc := range []struct {
+		name, src, want string
+	}{
+		{"import after the class", local + imp + sub, "repo/app2.py::Base"},
+		{"class, import, class", local + imp + "\n" + local + sub, "repo/app/a.py::Base"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newLinkRepo(t, map[string]string{
+				"app2.py":  other,
+				"app/a.py": tc.src,
+			})
+			var got []string
+			for _, e := range r.store.GetOutEdges("repo/app/a.py::Top") {
+				if e.Kind == graph.EdgeExtends {
+					got = append(got, e.To)
+				}
+			}
+			require.Equal(t, []string{tc.want}, got)
+		})
+	}
+}
