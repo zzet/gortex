@@ -3056,28 +3056,11 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 			return
 		}
 	}
-	ambiguousKindMethod := cr.ambiguousAcrossRepos(candidates, graph.KindMethod, callerWS, reachable)
-	if ambiguousKindMethod {
-		stats.Unresolved++
+	if only, several := cr.onlyReachableDeclaration(e, candidates, graph.KindMethod, callerWS, reachable); only != nil {
+		cr.bindByName(e, only, callerRepo, stats)
 		return
-	}
-	for _, c := range candidates {
-		if c.Kind != graph.KindMethod {
-			continue
-		}
-		if !reachable(c.RepoPrefix) {
-			continue
-		}
-		if !cr.crossWorkspaceEligible(callerWS, candidateWorkspaceID(c), "") {
-			continue
-		}
-		e.To = c.ID
-		stats.Resolved++
-		if isCrossRepoHop(callerRepo, c.RepoPrefix) {
-			e.CrossRepo = true
-			stats.CrossRepoEdges++
-			stats.ByRepo[c.RepoPrefix]++
-		}
+	} else if several {
+		stats.Unresolved++
 		return
 	}
 	// A Python attribute call on an object never lands on a free function
@@ -3098,53 +3081,65 @@ func (cr *CrossRepoResolver) resolveMethodCall(e *graph.Edge, methodName string,
 			return
 		}
 	}
-	ambiguousKindFunction := cr.ambiguousAcrossRepos(candidates, graph.KindFunction, callerWS, reachable)
-	for _, c := range candidates {
-		if ambiguousKindFunction || c.Kind != graph.KindFunction {
-			continue
-		}
-		// A standard library function the other repository calls is a node of
-		// that repository, but b.WriteString() is not its io.WriteString.
-		if graph.IsStdlibStub(c.ID) {
-			continue
-		}
-		if !reachable(c.RepoPrefix) {
-			continue
-		}
-		if !cr.crossWorkspaceEligible(callerWS, candidateWorkspaceID(c), "") {
-			continue
-		}
-		e.To = c.ID
-		stats.Resolved++
-		if isCrossRepoHop(callerRepo, c.RepoPrefix) {
-			e.CrossRepo = true
-			stats.CrossRepoEdges++
-			stats.ByRepo[c.RepoPrefix]++
-		}
+	if only, _ := cr.onlyReachableDeclaration(e, candidates, graph.KindFunction, callerWS, reachable); only != nil {
+		cr.bindByName(e, only, callerRepo, stats)
 		return
 	}
 
 	stats.Unresolved++
 }
 
-// ambiguousAcrossRepos reports whether name-only candidates of the kind that
-// pass the reachability and workspace gates live in more than one repo, in
-// which case binding to the first would be a guess.
-func (cr *CrossRepoResolver) ambiguousAcrossRepos(candidates []*graph.Node, kind graph.NodeKind, callerWS string, reachable func(string) bool) bool {
-	first := ""
-	seen := false
+// bindByName links a call to a declaration that only its name points to.
+func (cr *CrossRepoResolver) bindByName(e *graph.Edge, target *graph.Node, callerRepo string, stats *CrossRepoStats) {
+	e.To = target.ID
+	stats.Resolved++
+	if isCrossRepoHop(callerRepo, target.RepoPrefix) {
+		e.CrossRepo = true
+		stats.CrossRepoEdges++
+		stats.ByRepo[target.RepoPrefix]++
+	}
+}
+
+// onlyReachableDeclaration returns the one declaration of the kind among the
+// candidates that pass the reachability and workspace gates. If there are several,
+// in one repository or in more, the name does not tell which of them the call means:
+// then the result is nil and several is true. Overloads are one declaration (see
+// onlyDeclaration).
+//
+// Of several methods in one repository, a call gets the only one in a folder that
+// its file imports from. A field access gets none: what it names is a field.
+func (cr *CrossRepoResolver) onlyReachableDeclaration(e *graph.Edge, candidates []*graph.Node, kind graph.NodeKind, callerWS string, reachable func(string) bool) (only *graph.Node, several bool) {
+	excluded := func(c *graph.Node) bool {
+		return c.Kind != kind || !reachable(c.RepoPrefix) ||
+			!cr.crossWorkspaceEligible(callerWS, candidateWorkspaceID(c), "")
+	}
+	var first *graph.Node
 	for _, c := range candidates {
-		if c.Kind != kind || !reachable(c.RepoPrefix) ||
-			!cr.crossWorkspaceEligible(callerWS, candidateWorkspaceID(c), "") {
+		if excluded(c) {
 			continue
 		}
-		if !seen {
-			first, seen = c.RepoPrefix, true
-		} else if c.RepoPrefix != first {
-			return true
+		if first == nil {
+			first = c
+		} else if c.RepoPrefix != first.RepoPrefix {
+			return nil, true
 		}
 	}
-	return false
+	if first == nil {
+		return nil, false
+	}
+	only, _ = onlyDeclaration(candidates, func(c *graph.Node) bool {
+		// A standard library function the other repository calls is a node of
+		// that repository, but b.WriteString() is not its io.WriteString.
+		return excluded(c) || kind == graph.KindFunction && graph.IsStdlibStub(c.ID)
+	})
+	if only == nil && kind == graph.KindMethod && (e.Kind == graph.EdgeCalls || e.Kind == graph.EdgeArgOf) {
+		imported := cr.importedDirsByFile[cr.callerFileID(e)]
+		only, _ = onlyDeclaration(candidates, func(c *graph.Node) bool {
+			_, in := imported[filePathDir(c.FilePath)]
+			return !in || excluded(c)
+		})
+	}
+	return only, only == nil
 }
 
 // hotCacheNameSpace keeps cross-repo global name buckets from colliding with
