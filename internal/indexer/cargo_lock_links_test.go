@@ -192,6 +192,44 @@ func TestCargoLinkDeltaOnePackageChanged(t *testing.T) {
 	require.Equal(t, []*graph.Edge{next}, add)
 }
 
+func TestCargoLinkRefreshMemberStructuralGuard(t *testing.T) {
+	root := t.TempDir()
+	const member = "ws/crates/foo/Cargo.toml"
+	const manifest = "[package]\nname = 'foo'\nversion = '0.1.0'\n[dependencies]\nserde = '1'\n"
+	writeWorkspaceFile(t, root, "ws/Cargo.toml", "[workspace]\nmembers = ['crates/*']\n")
+	writeWorkspaceFile(t, root, member, manifest)
+	writeWorkspaceFile(t, root, "ws/crates/foo/src/lib.rs", "pub fn f() {}\n")
+	writeWorkspaceFile(t, root, "ws/Cargo.lock", cargoLockTestLock("foo", "0.1.0", ` "serde"`, map[string]string{"serde": "1.0.200"}))
+	mi := buildCargoLinks(t, root)
+	idx := mi.GetIndexer("repo")
+	const manifestPath = "repo/" + member
+	const lockPath = "repo/ws/Cargo.lock"
+	from := manifestPath + "::serde"
+	want := []string{lockPath + "::package:serde@1.0.200"}
+	require.Equal(t, want, cargoLinkedEntries(t, mi.graph, from))
+	abs := filepath.Join(root, member)
+	writeWorkspaceFile(t, root, member, manifest+"itoa = '1'\n")
+	// Observe the outer window alone, not the structural commit or the
+	// delta window. Neither of those covers the interval between them.
+	seq, _ := idx.StructuralReplaceState()
+	end := idx.beginCargoLinkRefresh([]string{abs})
+	for _, file := range []string{manifestPath, lockPath} {
+		_, open, _ := idx.StructuralReplaceOpenFor([]string{file})
+		assert.True(t, open, file)
+	}
+	_, other, _ := idx.StructuralReplaceOpenFor([]string{"repo/other/Cargo.lock"})
+	assert.False(t, other)
+	end()
+	for _, file := range []string{manifestPath, lockPath} {
+		_, open, _ := idx.StructuralReplaceOpenFor([]string{file})
+		require.False(t, open, file)
+		require.True(t, idx.StructuralReplaceTouchedSince(seq, []string{file}), file)
+	}
+	_, err := mi.IncrementalReindexRepo("repo", []string{abs})
+	require.NoError(t, err)
+	require.Equal(t, want, cargoLinkedEntries(t, mi.graph, from))
+}
+
 // The require_fresh guard watches begin windows (not beginFiles):
 // the pre-eviction capture window and the delta window must both
 // name the affected manifests and the lock, so a fresh read can

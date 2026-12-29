@@ -88,14 +88,19 @@ func (idx *Indexer) beginCargoLinkRefresh(files []string) func() {
 		return func() {}
 	}
 	resolved := idx.cargoRootsForTouched(files, newCargoRefreshCache())
-	var paths []string
+	// A member-only edit evicts its links before the refresh runs. Guard
+	// both endpoints across that gap, even without a membership change.
+	paths := make([]string, 0, len(resolved.manifests)+len(resolved.roots))
+	for _, rel := range resolved.manifests {
+		paths = append(paths, idx.prefixPath(rel))
+	}
 	for root := range resolved.roots {
+		paths = append(paths, idx.prefixPath(cargoJoin(root, "Cargo.lock")))
 		_, lock := resolved.lockTouched[root]
 		_, manifest := resolved.rootTouched[root]
 		if !lock && !manifest {
 			continue
 		}
-		paths = append(paths, idx.prefixPath(cargoJoin(root, "Cargo.lock")))
 		previous := idx.previousCargoLinkManifests(root)
 		if len(previous) == 0 {
 			continue
