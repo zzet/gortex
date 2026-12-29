@@ -96,7 +96,10 @@ func (r *warmupRegistry) startDemand(ctx context.Context, dir string, settled bo
 		return r.loads[dir] != 0 || r.relistCancel[dir] != nil ||
 			(r.active != nil && r.active.loadDir == dir) || (r.ctx != nil && r.ctx.Err() != nil)
 	}
-	if r.demand[dir] != nil || blocked() || (!settled && len(r.demand) != 0) {
+	if r.demand[dir] != nil || blocked() {
+		return nil, nil
+	}
+	if !settled && (len(r.demand) != 0 || len(r.kept) >= maxDemandAhead) {
 		return nil, nil
 	}
 	ctx, cancel := context.WithCancel(ctx)

@@ -5,9 +5,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -260,6 +262,23 @@ func TestDemandClosureLeavesTargetedListingInFlight(t *testing.T) {
 	outcome := p.PrepareCheckoutClosure(t.Context(), root, []string{filepath.Join(root, "helper", "helper.go")}, cachedScope)
 	require.Equal(t, demandClosureBusy, outcome)
 	require.Zero(t, passLists(), "do not cancel and duplicate the targeted listing")
+}
+
+func TestBurstClosureListingSkipsFullQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var r warmupRegistry
+		for i := range maxDemandAhead {
+			r.keep(t.Context(), strconv.Itoa(i), "", preparedClosure{})
+		}
+
+		// Waiting for a turn would advance the virtual clock to the deadline.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, release := r.startDemand(ctx, "burst", false)
+		require.NoError(t, ctx.Err())
+		require.Nil(t, release, "the burst should get busy, not a slot")
+		require.Empty(t, r.demand)
+	})
 }
 
 func TestDemandClosureYieldsToForeground(t *testing.T) {
