@@ -32,7 +32,7 @@ func (r *Resolver) rustMountEvidenceFor(repo, file string) *rustMountEvidence {
 				types:    make(map[rustModuleUseKey]*graph.Node),
 			}
 			for k, decl := range decls {
-				child := rustCallChild{decl: decl}
+				child := rustCallChild{decl: decl, competing: decl == nil}
 				if decl != nil {
 					at := rustCallModule{file: file, scope: k.scope}
 					child.module = calls.declModule(repo, at, k.name, decl)
