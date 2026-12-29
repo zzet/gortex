@@ -494,6 +494,21 @@ func TestShaderExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	}
 }
 
+func TestNixExtractorVersionReachesUnchangedFiles(t *testing.T) {
+	for _, ext := range languages.NewNixExtractor().Extensions() {
+		path := "dir/file" + ext
+		if got := ExtractorLangForFile(path); got != "nix" {
+			t.Errorf("language of %s: got %q", path, got)
+		}
+		if got := merkleSaltFor(path); !strings.Contains(got, "|nix@2") {
+			t.Errorf("salt of %s: got %q", path, got)
+		}
+	}
+	if got := ExtractorVersionStaleLangs(snapshotJSON(t, nil, "nix")); !reflect.DeepEqual(got, []string{"nix"}) {
+		t.Fatalf("an index without a nix version must restage nix only: got %v", got)
+	}
+}
+
 func TestDelphiFormExtractorVersionReachesUnchangedFiles(t *testing.T) {
 	for path, lang := range map[string]string{
 		"dir/file.dfm": "dfm",

@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -84,4 +85,91 @@ func TestNixExtractor_EmptyInput(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, res.Nodes, 1)
 	assert.Equal(t, graph.KindFile, res.Nodes[0].Kind)
+}
+
+// nixFacts returns what an extraction defines and links, as "kind name@line".
+func nixFacts(t *testing.T, src string) []string {
+	t.Helper()
+	res, err := NewNixExtractor().Extract("f.nix", []byte(src))
+	require.NoError(t, err)
+	var facts []string
+	for _, n := range res.Nodes {
+		if n.Kind != graph.KindFile {
+			facts = append(facts, fmt.Sprintf("%s %s@%d", n.Kind, n.Name, n.StartLine))
+		}
+	}
+	for _, ed := range res.Edges {
+		if ed.Kind != graph.EdgeDefines {
+			facts = append(facts, fmt.Sprintf("%s %s@%d", ed.Kind, ed.To, ed.Line))
+		}
+	}
+	return facts
+}
+
+func TestNixExtractor_StringsAndCommentsDefineNothing(t *testing.T) {
+	got := nixFacts(t, `{ pkgs }:
+pkgs.stdenv.mkDerivation {
+  # old = 1;
+  /* also_old = 2;
+  fetchurl "https://example.com/old" */
+  buildPhase = ''
+    export HOME=$TMPDIR
+    CGO_ENABLED=0
+    echo ''${NOT_CODE} ''' # still = text
+    PATH=${pkgs.go}/bin
+    with nothing;
+  '';
+  message = "
+    fake=1 \" also_fake=2
+  ";
+  version = "1";
+}
+`)
+	assert.Equal(t, []string{
+		"variable buildPhase@6",
+		"variable message@13",
+		"variable version@16",
+	}, got)
+}
+
+func TestNixExtractor_CodeInStringsStaysCode(t *testing.T) {
+	got := nixFacts(t, `{
+  script = "run ${
+    let
+      inner = { x = "}"; };
+    in import ./run.nix inner
+  } $${
+    fake = 1;
+  }";
+  x'' = 1;
+  after = import "${src}/lib.nix";
+}
+`)
+	assert.Equal(t, []string{
+		"variable script@2",
+		"variable inner@4",
+		"variable after@10",
+		"imports unresolved::import::./run.nix@5",
+		"imports unresolved::import::${src}/lib.nix@10",
+	}, got)
+}
+
+func TestNixExtractor_BindingLineAndComparison(t *testing.T) {
+	got := nixFacts(t, `let
+
+  a = 1;
+
+  f = x: x;
+in
+  assert
+    a == 1;
+  f a
+`)
+	assert.Equal(t, []string{"function f@5", "variable a@3"}, got)
+}
+
+func TestNixExtractor_UnfinishedText(t *testing.T) {
+	for _, src := range []string{`a = "`, `a = ''`, `a = ''x''\`, `a = "\`, `a = "${`, `a = 1; /*`, `a = 1; #`, `a = 1; }}`} {
+		assert.Equal(t, []string{"variable a@1"}, nixFacts(t, src), src)
+	}
 }
