@@ -211,3 +211,36 @@ func TestRustScopeSaveSeesAnArcImplementationElsewhere(t *testing.T) {
 		require.Contains(t, links(file), "calls:4 demo/src/user.rs::Holder.run -> demo/src/user.rs::Job.fire")
 	})
 }
+
+func TestRustScopeSaveRefinesProvisionalOverride(t *testing.T) {
+	rustSeedStores(t, func(t *testing.T, open func(*testing.T) graph.Store) {
+		g := rustSeedGraph(t, open(t))
+		const from = "demo/src/user.rs::Square.area"
+		const want = "demo/src/shapes.rs::Area.area"
+		var edge *graph.Edge
+		for _, e := range g.GetOutEdges(from) {
+			if e.Kind == graph.EdgeOverrides {
+				edge = e
+				break
+			}
+		}
+		require.NotNil(t, edge)
+		require.Equal(t, "unresolved::Area.area", edge.To)
+		old := edge.To
+		edge.To = want
+		edge.Origin = graph.OriginASTInferred
+		edge.Meta = map[string]any{graph.MetaRustOverrideFallback: old}
+		g.ReindexEdges([]graph.EdgeReindex{{Edge: edge, OldTo: old}})
+		resolveRustAfterSave(g, "demo/src/user.rs")
+		var actual []*graph.Edge
+		for _, e := range g.GetOutEdges(from) {
+			if e.Kind == graph.EdgeOverrides {
+				actual = append(actual, e)
+			}
+		}
+		require.Len(t, actual, 1)
+		require.Equal(t, want, actual[0].To)
+		require.Equal(t, "trait_override", actual[0].Meta["rust_resolution"])
+		require.NotContains(t, actual[0].Meta, graph.MetaRustOverrideFallback)
+	})
+}

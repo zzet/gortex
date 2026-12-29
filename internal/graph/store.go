@@ -2421,20 +2421,22 @@ type MemberMethodsByType interface {
 // StructuralParentEdgeRow is one tuple returned by StructuralParentEdges.
 // FromID / ToID are the child / parent node IDs verbatim. FromKind /
 // ToKind let the consumer apply the (Type | Interface) gate without a
-// follow-up GetNode. Origin is the edge's resolution-tier label, which
-// drives override-edge origin selection in InferOverrides.
+// follow-up GetNode. FromLanguage identifies the child's language.
+// Origin is the edge's resolution-tier label, which drives override-edge
+// origin selection in InferOverrides.
 type StructuralParentEdgeRow struct {
-	FromID   string
-	ToID     string
-	FromKind NodeKind
-	ToKind   NodeKind
-	Origin   string
+	FromID       string
+	ToID         string
+	FromKind     NodeKind
+	ToKind       NodeKind
+	FromLanguage string
+	Origin       string
 }
 
 // StructuralParentEdges is an optional capability backends MAY
 // implement to return every EdgeExtends / EdgeImplements / EdgeComposes
 // edge whose endpoints are both KindType / KindInterface, projected as
-// (FromID, ToID, FromKind, ToKind, Origin) in one backend round-trip.
+// (FromID, ToID, FromKind, ToKind, FromLanguage, Origin) in one backend round-trip.
 // Replaces the InferOverrides Pass 2 pattern of g.AllEdges() followed
 // by per-edge GetNode(e.From) + GetNode(e.To) to apply the kind gate.
 // On a disk backend the AllEdges scan materialises every edge (~286k

@@ -295,3 +295,11 @@ func TestCompareSignature_RustTraitMove(t *testing.T) {
 	assert.Equal(t, SignatureSame, CompareSignature(g, node, "fn handle(&self, n: u8) -> bool"))
 	assert.Equal(t, SignatureParameters, CompareSignature(g, node, "fn handle(&self, x: u8) -> bool"))
 }
+
+func TestRustExistingTraitBaseRetainsFallbackSpelling(t *testing.T) {
+	g := graph.New()
+	e := &graph.Edge{Kind: graph.EdgeOverrides, To: "different.rs::Runner.run", Meta: map[string]any{graph.MetaRustOverrideFallback: "unresolved::Runner.run"}}
+	base, ok := rustExistingTraitBase(g, e)
+	require.True(t, ok)
+	require.Equal(t, "Runner", base)
+}

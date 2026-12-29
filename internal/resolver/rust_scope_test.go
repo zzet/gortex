@@ -637,3 +637,42 @@ func TestRustScope_QualifiedTraitPathBindsImplMethod(t *testing.T) {
 	require.NotContains(t, targets, "src/text.rs::fmt")
 	require.Contains(t, targets, "src/meters.rs::Meters.fmt")
 }
+
+func TestRustScopeRefinesOverrideFallback(t *testing.T) {
+	for _, target := range []string{"lib.rs::Runner.run", "lib.rs::Other.run"} {
+		t.Run(target, func(t *testing.T) {
+			g := buildRustGraph(t, map[string]string{"lib.rs": `trait Runner { fn run(&self); }
+trait Other { fn run(&self); }
+struct Worker;
+impl Runner for Worker { fn run(&self) {} }
+`})
+			const from = "lib.rs::Worker.run"
+			var open *graph.Edge
+			for _, e := range g.GetOutEdges(from) {
+				if e.Kind == graph.EdgeOverrides {
+					open = e
+					break
+				}
+			}
+			require.NotNil(t, open)
+			require.Equal(t, "unresolved::Runner.run", open.To)
+			old := open.To
+			open.To = target
+			open.Origin = graph.OriginASTInferred
+			open.Meta = map[string]any{"rust_override_fallback": old}
+			g.ReindexEdges([]graph.EdgeReindex{{Edge: open, OldTo: old}})
+			ResolveRustScopeCalls(g)
+			var actual []*graph.Edge
+			for _, e := range g.GetOutEdges(from) {
+				if e.Kind == graph.EdgeOverrides {
+					actual = append(actual, e)
+				}
+			}
+			require.Len(t, actual, 1)
+			require.Equal(t, "lib.rs::Runner.run", actual[0].To)
+			require.Equal(t, graph.OriginASTResolved, actual[0].Origin)
+			require.Equal(t, "trait_override", actual[0].Meta["rust_resolution"])
+			require.NotContains(t, actual[0].Meta, "rust_override_fallback")
+		})
+	}
+}

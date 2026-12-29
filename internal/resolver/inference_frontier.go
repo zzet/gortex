@@ -267,6 +267,7 @@ func (r *Resolver) InferOverridesForFrontier(frontier map[string]bool) int {
 	}
 	endpoints := r.graph.GetNodesByIDs(endpointIDs)
 	var rows []parentRow
+	var rustParents []rustOverrideParent
 	methodRepos := make(map[string]struct{}, len(repoSet))
 	for repo := range repoSet {
 		methodRepos[repo] = struct{}{}
@@ -284,13 +285,24 @@ func (r *Resolver) InferOverridesForFrontier(frontier map[string]bool) int {
 		if !relevantOverrideParent(row, frontier) {
 			continue
 		}
+		if source.Language == "rust" {
+			if source.Kind == graph.KindType && target.Kind == graph.KindInterface {
+				rustParents = append(rustParents, rustOverrideParent{edge.From, edge.To})
+			}
+			continue
+		}
 		methodRepos[target.RepoPrefix] = struct{}{}
 		rows = append(rows, parentRow{from: edge.From, to: edge.To, origin: edge.Origin})
 		typeIDSet[edge.From] = struct{}{}
 		typeIDSet[edge.To] = struct{}{}
 	}
 	if len(rows) == 0 {
-		return 0
+		if len(rustParents) == 0 {
+			return 0
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.bindRustOverrideParents(rustParents)
 	}
 	typeIDs := make([]string, 0, len(typeIDSet))
 	for id := range typeIDSet {
@@ -370,7 +382,7 @@ func (r *Resolver) InferOverridesForFrontier(frontier map[string]bool) int {
 		}
 	}
 	flush()
-	return added
+	return added + r.bindRustOverrideParents(rustParents)
 }
 
 func sortedFrontierIDs(frontier map[string]bool) []string {

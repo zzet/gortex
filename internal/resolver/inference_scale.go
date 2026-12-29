@@ -688,7 +688,14 @@ func (r *Resolver) inferOverridesByRepo(scope map[string]bool) int {
 		added += r.flushOverrideCandidates(candidates)
 		candidates = make([]overrideCandidate, 0, inferenceMutationBatchSize)
 	}
-	visitParent := func(fromID, toID, parentOrigin string) {
+	var rustParents []rustOverrideParent
+	visitParent := func(fromID, toID, parentOrigin, language string, fromKind, toKind graph.NodeKind) {
+		if language == "rust" {
+			if fromKind == graph.KindType && toKind == graph.KindInterface && fromID != toID {
+				rustParents = append(rustParents, rustOverrideParent{fromID, toID})
+			}
+			return
+		}
 		if fromID == toID {
 			return
 		}
@@ -721,10 +728,10 @@ func (r *Resolver) inferOverridesByRepo(scope map[string]bool) int {
 					(row.ToKind != graph.KindType && row.ToKind != graph.KindInterface) {
 					continue
 				}
-				visitParent(row.FromID, row.ToID, row.Origin)
+				visitParent(row.FromID, row.ToID, row.Origin, row.FromLanguage, row.FromKind, row.ToKind)
 			}
 			flush()
-			return added
+			return added + r.bindRustOverrideParents(rustParents)
 		}
 	}
 	for row := range graph.EdgesInScopeSeq(r.graph, repos, nil,
@@ -732,8 +739,8 @@ func (r *Resolver) inferOverridesByRepo(scope map[string]bool) int {
 		if !relevantOverrideParent(row, scope) {
 			continue
 		}
-		visitParent(row.Edge.From, row.Edge.To, row.Edge.Origin)
+		visitParent(row.Edge.From, row.Edge.To, row.Edge.Origin, row.Source.Language, row.Source.Kind, row.Target.Kind)
 	}
 	flush()
-	return added
+	return added + r.bindRustOverrideParents(rustParents)
 }
