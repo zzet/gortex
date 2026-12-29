@@ -100,6 +100,31 @@ func incrementalFilePaths(filePaths []string) []string {
 	return paths
 }
 
+// Two Rust paths with the same leaf, owner and line must keep distinct
+// targets while pending. Probe the declaration's module path as well as
+// the ordinary name buckets. These are lookup keys, not binding proof:
+// resolution still checks the caller's imports and module declarations.
+func declarationStubKeys(n *graph.Node) []string {
+	keys := graph.UnresolvedNameCandidateIDs(n)
+	if n.Language != "rust" || (n.Kind != graph.KindType && n.Kind != graph.KindInterface) {
+		return keys
+	}
+	_, module := rustFactoryModule(n)
+	name := joinRustUsePath(module, n.Name)
+	add := func(path string) {
+		stub := graph.UnresolvedMarker + path
+		keys = append(keys, stub)
+		if n.RepoPrefix != "" {
+			keys = append(keys, n.RepoPrefix+"::"+stub)
+		}
+	}
+	add("crate::" + name)
+	if module != "" {
+		add(name)
+	}
+	return keys
+}
+
 // incomingStubKeys is the deduplicated stub-key set an incoming leg reads for
 // nodes, followed by extra.
 func incomingStubKeys(nodes iter.Seq[*graph.Node], extra []string) []string {
@@ -122,7 +147,7 @@ func incomingStubKeys(nodes iter.Seq[*graph.Node], extra []string) []string {
 		// The four name-owned forms are one contract: a member reference
 		// parked under a wildcard form must be found by the same walk as a
 		// bare one, or it stays pending until the next whole-graph resolve.
-		for _, key := range graph.UnresolvedNameCandidateIDs(node) {
+		for _, key := range declarationStubKeys(node) {
 			appendKey(key)
 		}
 	}

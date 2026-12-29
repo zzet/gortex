@@ -769,7 +769,15 @@ type Resolver struct {
 	importOutByFile    map[string][]*graph.Edge
 	requireNodeByID    map[string]*graph.Node
 	rustValueProviders rustCargoProviders
-	importFilesMu      sync.RWMutex
+	// Pass-local caches for qualified Rust type-use resolution
+	// (rust_type_paths.go): parsed use bindings per file+scope and
+	// mount-resolved type modules, keyed by caller file+scope+written
+	// path. sync.Map so parallel workers read without a shared lock;
+	// entries are built once per pass and cleared with the import
+	// evidence.
+	rustParsedImports sync.Map // file+"\x00"+scope -> []rustUseBinding
+	rustMountCache    sync.Map // root+"\x00"+caller file+scope+"\x00"+raw+"\x00"+kinds -> rustMountTypeResult
+	importFilesMu     sync.RWMutex
 
 	// csharpNSByFile memoises each C# file's visible namespaces (usings
 	// + own namespace chain). Built lazily inside the parallel resolve
@@ -5679,18 +5687,7 @@ func (r *Resolver) resolveIncomingLocked(filePath string, stats *ResolveStats) {
 	if len(defNodes) == 0 {
 		return
 	}
-	seen := make(map[string]struct{}, len(defNodes))
-	var stubKeys []string
-	for _, n := range defNodes {
-		if n == nil || n.Name == "" || !graph.IsReferenceableSymbol(n.Kind) {
-			continue
-		}
-		if _, dup := seen[n.Name]; dup {
-			continue
-		}
-		seen[n.Name] = struct{}{}
-		stubKeys = append(stubKeys, graph.UnresolvedNameCandidateIDs(n)...)
-	}
+	stubKeys := incomingStubKeys(slices.Values(defNodes), nil)
 	if len(stubKeys) == 0 {
 		return
 	}
@@ -7436,6 +7433,11 @@ func pickTopLevelValueCallee(candidates []*graph.Node, funcName, callerDir strin
 // match here would be a name-only guess; CrossRepoResolver handles the
 // genuine cross-repo case with import-reachability evidence.
 func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveStats) {
+	if rawPath, _ := e.Meta["rust_type_path"].(string); rawPath != "" {
+		if r.bindRustQualifiedTypePath(e, rawPath, stats) {
+			return
+		}
+	}
 	if raw, ok := e.Meta["rust_value_path"].(string); ok {
 		if raw == "" {
 			raw = graph.UnresolvedName(e.To)
@@ -7537,6 +7539,15 @@ func (r *Resolver) resolveTypeRef(e *graph.Edge, name string, stats *ResolveStat
 	// carries no usable package qualifier once it reaches here — strip
 	// the `*.` and resolve on the bare type name.
 	name = strings.TrimPrefix(name, "*.")
+	// Rust type-use edges carry their written path as evidence; bind
+	// through proven Rust module scope before any basename ranking can
+	// award the edge to an unrelated same-named type. See
+	// rust_type_paths.go.
+	if rawPath, _ := e.Meta["rust_type_path"].(string); rawPath != "" {
+		if r.bindRustQualifiedTypePath(e, rawPath, stats) {
+			return
+		}
+	}
 	callerRepo := r.callerRepoPrefix(e)
 	candidates, aliased := r.phpAliasTypeCandidates(e, name, callerRepo)
 	if !aliased {

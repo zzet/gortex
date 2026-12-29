@@ -39,7 +39,7 @@ func newDeclarationsOf(paths []string, nodesByFile map[string][]*graph.Node, bef
 				if n == nil || n.Name == "" || callable != (n.Kind == graph.KindFunction || n.Kind == graph.KindMethod) || !callable && !declaresType(n) {
 					continue
 				}
-				keys := slices.DeleteFunc(graph.UnresolvedNameCandidateIDs(n), func(key string) bool {
+				keys := slices.DeleteFunc(declarationStubKeys(n), func(key string) bool {
 					_, declared := surface[key]
 					return declared || !callable && strings.Contains(key, graph.UnresolvedMarker+"*.")
 				})

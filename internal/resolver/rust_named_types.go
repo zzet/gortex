@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/zzet/gortex/internal/graph"
@@ -10,6 +11,16 @@ import (
 // rustNamedTypeInScope uses the declared module and explicit import or library
 // re-export paths. It never falls back to a repository-wide basename.
 func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *graph.Node, raw string) *graph.Node {
+	return rustNamedTypeInScopeKinds(g, aliases, caller, raw, g.FindNodesByNameInRepo, graph.KindType)
+}
+
+// rustNamedTypeInScopeKinds is rustNamedTypeInScope over an explicit
+// candidate finder and node kinds. Existing callers keep the
+// KindType-only restriction above; the qualified type-use pass
+// (rust_type_paths.go) passes the resolver's cached finder — so a
+// pass over many edges queries each name once — and admits traits,
+// which type positions also name.
+func rustNamedTypeInScopeKinds(g graph.Store, aliases *rustTypeAliasIndex, caller *graph.Node, raw string, find func(name, repo string) []*graph.Node, kinds ...graph.NodeKind) *graph.Node {
 	crate, module := rustFactoryModule(caller)
 	if rustNamedTypeInBinary(crate, caller.FilePath) {
 		return nil
@@ -81,8 +92,8 @@ func rustNamedTypeInScope(g graph.Store, aliases *rustTypeAliasIndex, caller *gr
 	}
 	name := rustUseBindingName(raw)
 	var owner *graph.Node
-	for _, n := range g.FindNodesByNameInRepo(name, caller.RepoPrefix) {
-		if n == nil || n.Kind != graph.KindType || n.Language != "rust" {
+	for _, n := range find(name, caller.RepoPrefix) {
+		if n == nil || n.Language != "rust" || !slices.Contains(kinds, n.Kind) {
 			continue
 		}
 		nodeCrate, nodeModule := rustFactoryModule(n)
