@@ -774,6 +774,18 @@ func TestPythonReexportEachSaveMatchesFreshIndex(t *testing.T) {
 				"app/use.py":        "from more import get\n\n\ndef use():\n    return get(\"u\")\n",
 			},
 			steps: []map[string]string{{"pkg/sub/__init__.py": "# fetch is gone\n"}, {"pkg/sub/__init__.py": sub}}},
+		{name: "re-exported by a stub package",
+			files: map[string]string{
+				"other/__init__.pyi": "from pkg.sub import fetch\n",
+				"app/use.py":         "from other import fetch\n\n\ndef use():\n    return fetch(\"u\")\n",
+			},
+			steps: []map[string]string{{"pkg/sub/__init__.py": "# fetch is gone\n"}, {"pkg/sub/__init__.py": sub}}},
+		{name: "a stub package's re-export removed and put back",
+			files: map[string]string{
+				"other/__init__.pyi": "from pkg.sub import fetch\n",
+				"app/use.py":         "from other import fetch\n\n\ndef use():\n    return fetch(\"u\")\n",
+			},
+			steps: []map[string]string{{"other/__init__.pyi": "# fetch is gone\n"}, {"other/__init__.pyi": "from pkg.sub import fetch\n"}}},
 		// The graph keeps one edge for the references of a function that land
 		// on one definition on one line, so the file is read again.
 		{name: "a re-exported and a direct call on one line",
@@ -943,6 +955,32 @@ func TestPythonReexportReadersOfTheLastRound(t *testing.T) {
 			require.NoError(t, err)
 			fresh, _ := indexPythonRepo(t, storeKind, dir)
 			assert.Equal(t, pythonReferenceState(fresh), pythonReferenceState(store))
+		})
+	}
+}
+
+// When a point attempt is overtaken, the body it read proves the saved file's
+// ticket. A reader of the changed re-export, read alone in a later chunk, is
+// not the saved file, and its read must not stand in for the body.
+func TestPythonReexportReaderIsNotTheBodyRead(t *testing.T) {
+	for _, storeKind := range []string{"memory", "sqlite"} {
+		t.Run(storeKind, func(t *testing.T) {
+			dir := t.TempDir()
+			for rel, body := range map[string]string{
+				"pkg/__init__.py":     "",
+				"pkg/sub/__init__.py": "from .impl import load as fetch\n",
+				"pkg/sub/impl.py":     "def load(url):\n    return url\n",
+				"app/use.py":          "from pkg.sub import fetch\n\n\ndef use():\n    return fetch(\"u\")\n",
+			} {
+				writeFileMk(t, filepath.Join(dir, rel), body)
+			}
+			_, idx := indexPythonRepo(t, storeKind, dir)
+			init := filepath.Join(dir, "pkg/sub/__init__.py")
+			writeFileMk(t, init, "# fetch is gone\n")
+			mb := &reparsePendingEnrichmentBatch{overtaken: func() bool { return false }}
+			idx.reindexIncrementalFilesBatched([]string{init}, nil, mb, false)
+			require.NotNil(t, mb.bodyRead.info)
+			assert.Equal(t, "__init__.py", mb.bodyRead.info.Name())
 		})
 	}
 }

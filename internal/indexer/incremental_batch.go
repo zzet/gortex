@@ -733,8 +733,11 @@ func (idx *Indexer) reindexIncrementalChunk(
 		}
 	}
 	if markerBatch != nil && markerBatch.overtaken != nil && len(receipts) == 1 {
-		// The importer of an added file is not the file that was saved.
-		if _, forced := idx.forcedReparse[receipts[0].absPath]; !forced {
+		// The importer of an added file is not the file that was saved, and
+		// neither is the reader of a changed re-export.
+		_, forced := idx.forcedReparse[receipts[0].absPath]
+		_, reread := idx.pythonReexportRereads[filepath.Clean(receipts[0].absPath)]
+		if !forced && !reread {
 			markerBatch.bodyRead = receipts[0].readVersion
 		}
 	}
