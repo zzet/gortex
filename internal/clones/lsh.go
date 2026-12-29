@@ -1,6 +1,7 @@
 package clones
 
 import (
+	"context"
 	"hash/fnv"
 	"runtime"
 	"sort"
@@ -381,16 +382,16 @@ func DetectPairsStreamingWithStats(items []Item, threshold float64, emit func(Pa
 	for _, it := range items {
 		ix.Add(it.ID, it.Sig)
 	}
-	return ix.detectPairsStreamingWithStats(threshold, emit)
+	return ix.detectPairsStreamingWithStats(context.Background(), threshold, emit)
 }
 
 // detectPairsWithStats runs detection over an already-populated Index. It is
 // the retained-index counterpart of DetectPairsWithStats and lets the
 // stratified incremental index reuse its live per-class buckets during the
 // global pass instead of building a second temporary LSH.
-func (ix *Index) detectPairsWithStats(threshold float64) (pairs []Pair, skippedBuckets, skippedBucketItems int) {
+func (ix *Index) detectPairsWithStats(ctx context.Context, threshold float64) (pairs []Pair, skippedBuckets, skippedBucketItems int) {
 	var mu sync.Mutex
-	skippedBuckets, skippedBucketItems = ix.detectPairsStreamingWithStats(threshold, func(p Pair) {
+	skippedBuckets, skippedBucketItems = ix.detectPairsStreamingWithStats(ctx, threshold, func(p Pair) {
 		mu.Lock()
 		pairs = append(pairs, p)
 		mu.Unlock()
@@ -409,7 +410,7 @@ func (ix *Index) detectPairsWithStats(threshold float64) (pairs []Pair, skippedB
 
 // detectPairsStreamingWithStats is the worker pipeline shared by fresh batch
 // indexes and retained indexes. ix is read-only for the duration of the walk.
-func (ix *Index) detectPairsStreamingWithStats(threshold float64, emit func(Pair)) (skippedBuckets, skippedBucketItems int) {
+func (ix *Index) detectPairsStreamingWithStats(ctx context.Context, threshold float64, emit func(Pair)) (skippedBuckets, skippedBucketItems int) {
 	if threshold <= 0 {
 		threshold = DefaultThreshold
 	}
@@ -453,7 +454,7 @@ func (ix *Index) detectPairsStreamingWithStats(threshold float64, emit func(Pair
 
 	skippedBuckets, skippedBucketItems = ix.EmitCandidatesTo(func(p Pair) bool {
 		candCh <- p
-		return true
+		return ctx.Err() == nil
 	})
 	close(candCh)
 	wg.Wait()

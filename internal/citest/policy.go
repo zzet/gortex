@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -73,6 +74,31 @@ func (p Policy) partitionsFor(runner string) []string {
 	return p.Partitions
 }
 
+// groupsFor maps the groups that have jobs of their own on a runner to their
+// packages. A group that the runner's partitions do not name runs in its rest
+// job. Without a known runner, only the groups with a job on every runner
+// count, so a local rest run leaves nothing out that one of them would run.
+func (p Policy) groupsFor(runner string) map[string]string {
+	if p.targetGOOS(runner) == "" {
+		common := maps.Clone(p.Groups)
+		for _, t := range p.Targets {
+			own := p.groupsFor(t.Runner)
+			maps.DeleteFunc(common, func(group, _ string) bool { return own[group] == "" })
+		}
+		return common
+	}
+	out := map[string]string{}
+	for _, spec := range p.partitionsFor(runner) {
+		for _, text := range strings.Split(spec, "+") {
+			group, _, _ := strings.Cut(text, ":")
+			if suffix := p.Groups[group]; suffix != "" {
+				out[group] = suffix
+			}
+		}
+	}
+	return out
+}
+
 type MatrixRow struct {
 	OS        string `json:"os"`
 	Partition string `json:"partition"`
@@ -86,7 +112,7 @@ func LoadPolicy() (Policy, error) {
 	if err := json.Unmarshal(policyJSON, &p); err != nil {
 		return p, err
 	}
-	if len(p.Targets) != 3 || len(p.Partitions) == 0 || len(p.Groups) != 3 {
+	if len(p.Targets) != 3 || len(p.Partitions) == 0 {
 		return p, fmt.Errorf("invalid CI policy")
 	}
 	seen := set{}
@@ -154,7 +180,7 @@ func (p Policy) SelectedMatrix(module string, byTarget map[string][]string) Matr
 	for _, t := range p.Targets {
 		groups := set{}
 		large := set{}
-		for g, suffix := range p.Groups {
+		for g, suffix := range p.groupsFor(t.Runner) {
 			name := module + suffix
 			large.add(name)
 			if slices.Contains(byTarget[t.Runner], name) {
@@ -236,7 +262,13 @@ func CheckLayout(rows []MatrixRow, p Policy) error {
 	}
 	for os, groups := range byOS {
 		darwin := slices.ContainsFunc(p.Targets, func(t Target) bool { return t.Runner == os && t.GOOS == "darwin" })
-		expected := len(p.Groups) + 1
+		own := p.groupsFor(os)
+		for group := range groups {
+			if p.Groups[group] != "" && own[group] == "" {
+				return fmt.Errorf("%s runs %s in its rest job", os, group)
+			}
+		}
+		expected := len(own) + 1
 		if darwin {
 			expected++
 		} else if len(groups[darwinRacePartition]) != 0 {

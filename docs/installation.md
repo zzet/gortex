@@ -230,8 +230,8 @@ CGO_CFLAGS="-O2 -g -fno-strict-aliasing" CGO_CXXFLAGS="-O2 -g -fno-strict-aliasi
 sudo mv gortex /usr/local/bin/
 ```
 
-`go install github.com/zzet/gortex/cmd/gortex@latest` does not work: `go.mod` has `replace` lines, and Go refuses to
-install such a module without a checkout.
+`go install github.com/zzet/gortex/cmd/gortex@latest` works from the first release whose `go.mod` has no `replace`
+line. Go refuses to install an earlier release this way. It needs the same C toolchain and flags as the build above.
 
 ## Telemetry
 

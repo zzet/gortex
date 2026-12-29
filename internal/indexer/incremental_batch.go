@@ -1026,13 +1026,13 @@ func (idx *Indexer) commitIncrementalStages(
 	}()
 
 	nuxtCheck := idx.nuxtBindingChecker()
-	addedNames := make(map[string]struct{})
+	added := newAddedDeclarations(idx.graph, idx.repoPrefix, idx.resolver.GoModules)
 	stagedFiles := make([]string, 0, len(stages))
 	for _, stage := range stages {
-		collectAddedNames(addedNames, stage.priorNodes, extractionNodes(stage.result))
+		added.addFile(stage.graphPath, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result))
 		stagedFiles = append(stagedFiles, stage.graphPath)
 	}
-	markerBatch.reopenAddedNames(stagedFiles, addedNames)
+	markerBatch.reopenAddedNames(stagedFiles, added.owners)
 	var reopened []string
 	for _, stage := range stages {
 		stage.reuse, stage.priorPending = captureIncrementalStateFromView(
@@ -1076,8 +1076,9 @@ func (idx *Indexer) commitIncrementalStages(
 			reopened = append(reopened, stage.graphPath)
 		}
 		pruneJSReuseForStage(stage.graphPath, stage.reuse, stage.priorNodes, extractionNodes(stage.result), extractionEdges(stage.result), nuxtCheck)
-		dropReuseOfAddedNames(stage.reuse, addedNames)
-		stage.priorPending = pendingWithoutAddedNames(stage.priorPending, addedNames)
+		added.dropReuse(stage.reuse)
+		added.dropReuseOfMoreReferences(stage.reuse, extractionEdges(stage.result))
+		stage.priorPending = pendingWithoutAddedNames(stage.priorPending, added.owners)
 	}
 	markerBatch.reopenFiles(reopened)
 
@@ -2436,7 +2437,12 @@ func planIncomingRestub(
 		saved[stage.graphPath] = stage.result
 	}
 	typeOwners := newGoTypeOwners(g, evicted, priorNodes, freshNodes)
-	stated := statedSharedAnnotations(stages)
+	stated := statedSharedNodes(stages)
+	sharedSurvives := func(end string, edge *graph.Edge) bool {
+		_, endEvicted := evicted[end]
+		_, siteReparsed := reparsed[edge.FilePath]
+		return !endEvicted && !siteReparsed
+	}
 	reindexes = append(reindexes, typeOwners.linksToAddedTypes()...)
 	reindexes = append(reindexes, typeOwners.membersOfNamesakes()...)
 	reindexes = append(reindexes, usesOfAddedFields(g, evicted, freshNodes, callerSurvives)...)
@@ -2465,8 +2471,8 @@ func planIncomingRestub(
 		}
 		var replay unchangedLocalArgumentReplay
 		for _, node := range stage.priorNodes {
-			if isSharedAnnotationNode(node) {
-				if links, owner := carrySharedAnnotation(node, view.inByNode[node.ID], callerSurvives, stated[node.ID]); len(links) > 0 {
+			if isSharedNode(node) {
+				if links, owner := carrySharedNode(node, sharedNodeLinks(node, view.inByNode, view.outByNode), sharedSurvives, stated[node.ID], g.GetNode); len(links) > 0 {
 					carried = append(carried, links...)
 					if owner != nil {
 						stage.sharedNodes = append(stage.sharedNodes, owner)
@@ -3874,7 +3880,7 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 			shared = append(shared, stage.sharedNodes...)
 			deletedPartials = append(deletedPartials, resolver.CollectPriorCSharpPartials(stage.priorNodes, view.outByNode, view.partialParentOutByNode)...)
 		}
-		sharedLinks := edgesInto(carried, shared)
+		sharedLinks := edgesTouching(carried, shared)
 		if len(carried) > len(sharedLinks) {
 			idx.logger.Error("indexer: deletion restub carried in-edges with no re-state path",
 				zap.String("repo", idx.repoPrefix),
@@ -3902,7 +3908,7 @@ func (idx *Indexer) evictDeletedFilesBatchedWithCallers(
 		nodes, edges := evictFilesBatched(idx.graph, graphPaths)
 		if len(shared) > 0 {
 			idx.graph.AddBatch(shared, sharedLinks)
-			idx.indexSharedAnnotations(stages)
+			idx.indexSharedNodes(stages)
 		}
 		if len(deletedPartials) > 0 && idx.resolver != nil {
 			affected, rebindNames, reconcileErr := idx.resolver.ReconcileCSharpPartialTypes(deletedPartials)

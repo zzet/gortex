@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/zzet/gortex/internal/gitstate"
 	"github.com/zzet/gortex/internal/graph"
@@ -23,7 +24,9 @@ const editDeltaSharedEmitterExtractions = 64
 // The kept copy was the smallest emitter before the edit, so every other
 // emitter the edit did not touch sorts after it, and the first file in path
 // order that emits the row is the answer. A file is read only when its bytes
-// contain the row's text, and parsed only then. Rows no file emits any more
+// contain the row's text, and parsed only then. The files of a license or of a
+// CODEOWNERS owner are read from its links instead: an owner's name is in
+// CODEOWNERS, not in the files. Rows no file emits any more
 // are left to the payload, which removes them.
 func (b *SparseGenerationBuilder) editDeltaSharedEmitters(
 	ctx context.Context, req BuildRequest, idx *Indexer, dw *graph.DeltaWriter, plan buildPlan,
@@ -39,29 +42,32 @@ func (b *SparseGenerationBuilder) editDeltaSharedEmitters(
 	for _, rel := range plan.deleted {
 		changed[rel] = struct{}{}
 	}
-	var candidates []string
-	for n := range dw.View().NodesByKind(graph.KindFile) {
-		if n == nil || n.RepoPrefix != req.RepoPrefix {
-			continue
+	// A scan of every file, so only for a row that is looked up by its text.
+	files := sync.OnceValue(func() []string {
+		var candidates []string
+		for n := range dw.View().NodesByKind(graph.KindFile) {
+			if n == nil || n.RepoPrefix != req.RepoPrefix {
+				continue
+			}
+			graphPath := n.FilePath
+			if graphPath == "" {
+				graphPath = n.ID
+			}
+			if dw.CoversPath(graphPath) {
+				continue
+			}
+			rel, owned := builderRelPath(req.RepoPrefix, graphPath)
+			if !owned {
+				continue
+			}
+			if _, skip := changed[rel]; skip {
+				continue
+			}
+			candidates = append(candidates, rel)
 		}
-		graphPath := n.FilePath
-		if graphPath == "" {
-			graphPath = n.ID
-		}
-		if dw.CoversPath(graphPath) {
-			continue
-		}
-		rel, owned := builderRelPath(req.RepoPrefix, graphPath)
-		if !owned {
-			continue
-		}
-		if _, skip := changed[rel]; skip {
-			continue
-		}
-		candidates = append(candidates, rel)
-	}
-	sort.Strings(candidates)
-	candidates = slices.Compact(candidates)
+		sort.Strings(candidates)
+		return slices.Compact(candidates)
+	})
 
 	prefix := ""
 	if req.RepoPrefix != "" {
@@ -70,6 +76,12 @@ func (b *SparseGenerationBuilder) editDeltaSharedEmitters(
 	extractions := 0
 	emitters := make(map[string]struct{})
 	for _, row := range lost {
+		if row.Kind == graph.KindLicense || row.Kind == graph.KindTeam {
+			if rel := smallestLinkedFile(dw, req.RepoPrefix, row, changed); rel != "" {
+				emitters[rel] = struct{}{}
+			}
+			continue
+		}
 		needle := row.Name
 		if value, ok := row.Meta["value"].(string); ok && value != "" {
 			needle = value
@@ -78,7 +90,7 @@ func (b *SparseGenerationBuilder) editDeltaSharedEmitters(
 			return nil, &editDeltaRefusedError{reason: "shared row " + row.ID + " has no text to find its emitters by"}
 		}
 		rawID := strings.TrimPrefix(row.ID, prefix)
-		for _, rel := range candidates {
+		for _, rel := range files() {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -114,6 +126,29 @@ func (b *SparseGenerationBuilder) editDeltaSharedEmitters(
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// smallestLinkedFile is the smallest unchanged file that states the license or
+// owner row, or empty when none does.
+func smallestLinkedFile(dw *graph.DeltaWriter, repoPrefix string, row *graph.Node, changed map[string]struct{}) string {
+	links := dw.View().GetInEdges(row.ID)
+	if row.Kind == graph.KindTeam {
+		links = dw.View().GetOutEdges(row.ID)
+	}
+	smallest := ""
+	for _, e := range links {
+		if e == nil || !statesSharedNode(e) || dw.CoversPath(e.FilePath) {
+			continue
+		}
+		rel, owned := builderRelPath(repoPrefix, e.FilePath)
+		if !owned {
+			continue
+		}
+		if _, skip := changed[rel]; !skip && (smallest == "" || rel < smallest) {
+			smallest = rel
+		}
+	}
+	return smallest
 }
 
 // editDeltaReadSource reads an unchanged file of the checkout from disk, the

@@ -86,6 +86,8 @@ type reuseVal struct {
 	// module index and later export deltas read.
 	jsBindingName   string
 	jsBindingModule string
+	// lines is on how many lines the file had this bind under the plain key.
+	lines int
 }
 
 // reuseResolutionTag reads the provenance tag a reuse must carry —
@@ -207,11 +209,13 @@ func recordReuseEdge(reuse map[reuseKey]*reuseVal, e *graph.Edge, target *graph.
 	} else if cur, seen := reuse[k]; seen {
 		if cur != nil && reuseBindDiffers(cur, e, semMeta) {
 			poisonReuse(reuse, k) // ambiguous -> never reuse
+		} else if cur != nil {
+			cur.lines++
 		}
 	} else {
 		reuse[k] = &reuseVal{
 			to: e.To, target: target, confidence: e.Confidence, confLabel: e.ConfidenceLabel,
-			origin: e.Origin, tier: e.Tier, resolution: reuseResolutionTag(e), semanticMeta: semMeta,
+			origin: e.Origin, tier: e.Tier, resolution: reuseResolutionTag(e), semanticMeta: semMeta, lines: 1,
 		}
 	}
 	if e.Kind != graph.EdgeCalls || e.Meta == nil {
@@ -298,26 +302,13 @@ func reuseBindDiffers(cur *reuseVal, e *graph.Edge, semMeta map[string]any) bool
 		cur.origin != e.Origin || cur.tier != e.Tier || !maps.Equal(cur.semanticMeta, semMeta)
 }
 
-// dropReuseOfAddedNames makes the resolver decide every reference whose name
-// gained a declaration in the reparse. The captured target may have been a
-// guess: a call to a method its type did not declare yet binds to another
-// type's method of that name.
-func dropReuseOfAddedNames(reuse map[reuseKey]*reuseVal, added map[string]struct{}) {
-	if len(added) == 0 {
-		return
-	}
-	for key := range reuse {
-		if _, ok := added[key.name]; ok {
-			poisonReuse(reuse, key)
-		}
-	}
-}
-
-// pendingWithoutAddedNames does the same for the references that were open
-// before the reparse. The forward pass skips what looks like one of them, by
-// name and whatever stands before it: an open `s.get()` would keep a
-// `requests.get()` open whose link dropReuseOfAddedNames has just dropped.
-func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) []*graph.Edge {
+// pendingWithoutAddedNames makes the resolver decide again about the references
+// that were open before the reparse and whose name gained a declaration, as
+// addedDeclarations.dropReuse does for the linked ones. The forward pass skips
+// what looks like one of them, by name and whatever stands before it: an open
+// `s.get()` would keep a `requests.get()` open whose link dropReuse has just
+// dropped.
+func pendingWithoutAddedNames(pending []*graph.Edge, added map[string][]goTypeKey) []*graph.Edge {
 	if len(added) == 0 {
 		return pending
 	}
@@ -328,46 +319,6 @@ func pendingWithoutAddedNames(pending []*graph.Edge, added map[string]struct{}) 
 		_, ok := added[reuseIdentifier(graph.UnresolvedName(e.To))]
 		return ok
 	})
-}
-
-// collectAddedNames adds to names every name that fresh declares more often
-// than prior does for one kind and receiver. It does not compare IDs, because
-// some contain a line and change when the declaration only moves. Of several
-// declarations with one ID, such as a field and a method of the same name in
-// Rust, the store has only the last one, so only that one counts in fresh.
-func collectAddedNames(names map[string]struct{}, prior, fresh []*graph.Node) {
-	fresh, _ = storedExtractionIdentities(fresh, nil)
-	type declaration struct {
-		kind                  graph.NodeKind
-		receiver, name, place string
-	}
-	counts := make(map[declaration]int)
-	count := func(nodes []*graph.Node, step int) {
-		for _, n := range nodes {
-			if n != nil && n.Name != "" && graph.IsReferenceableSymbol(n.Kind) {
-				counts[declaration{n.Kind, stringMeta(n.Meta, "receiver"), n.Name, typePlace(n)}] += step
-			}
-		}
-	}
-	count(prior, -1)
-	count(fresh, 1)
-	for d, n := range counts {
-		if n > 0 {
-			names[d.name] = struct{}{}
-		}
-	}
-	// Two types of a name can also swap their places, and with them their IDs.
-	places := make(map[string]string)
-	for _, n := range prior {
-		if namesItsOwner(n) {
-			places[n.ID] = typePlace(n)
-		}
-	}
-	for _, n := range fresh {
-		if place, known := places[n.ID]; known && place != typePlace(n) {
-			names[n.Name] = struct{}{}
-		}
-	}
 }
 
 // lookupReuseVal finds the captured resolution a freshly extracted pending
@@ -415,6 +366,14 @@ func lookupReuseVal(reuse map[reuseKey]*reuseVal, e *graph.Edge) *reuseVal {
 			q.pythonImport, q.pythonAttr = "", false
 			key.qualifier = q.reuseKey()
 			v = reuse[key]
+		}
+	}
+	if !known && recv != "" {
+		// The type check also adds the method of a call that the rules for names
+		// have left open, without the receiver type of the call. The method has it.
+		key.recv = ""
+		if added := reuse[key]; added != nil && added.origin == graph.OriginLSPResolved && stringMeta(added.target.Meta, "receiver") == recv {
+			v = added
 		}
 	}
 	if v != nil && (otherGoForm(e, v.target) || goReuseFormMismatch(e, v.semanticMeta) || slices.Contains(v.openAt, e.Line)) {
@@ -888,6 +847,12 @@ func edgeReceiverType(e *graph.Edge) string {
 	if e.Meta["scope_kind"] == "unqualified" {
 		return "cpp:bare"
 	}
+	// `fmt::format()` and `text::format()` are different functions, and
+	// `using namespace` decides which `detail::format()` is meant.
+	if q, _ := e.Meta["scope_qualifier"].(string); q != "" {
+		around, _ := e.Meta["scope_lookup"].(string)
+		return "cpp::" + q + "|" + around
+	}
 	return ""
 }
 
@@ -895,7 +860,7 @@ func edgeReceiverType(e *graph.Edge) string {
 // an unresolved target has been replaced by a symbol ID.
 type bindingQualifier struct {
 	factory, rustPath, rustReceiver, rustReceiverExpr string
-	storeBinding, refContext, csharpReceiver          string
+	storeBinding, refContext, staticReceiver          string
 	swiftImports                                      string
 	rustParentGlob                                    bool
 	// Resolution replaces the extern target with a node ID. Keep the Python
@@ -917,7 +882,7 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 		rustReceiverExpr: stringMeta(e.Meta, "rust_recv_expr"),
 		storeBinding:     stringMeta(e.Meta, "store_binding"),
 		refContext:       stringMeta(e.Meta, "ref_context"),
-		csharpReceiver:   csharpReceiver(e),
+		staticReceiver:   staticReceiver(e),
 		swiftImports:     stringMeta(e.Meta, "swift_imports"),
 		pythonImport:     stringMeta(e.Meta, "py_import_path"),
 		pythonAttr:       e.Meta["py_import_attr"] == true,
@@ -926,13 +891,20 @@ func edgeBindingQualifier(e *graph.Edge) bindingQualifier {
 	}
 }
 
-// csharpReceiver returns what stands before the member in a C# call, if the file does not
-// tell its type. That may be the name of a class. StringAssert.AreEqual of the repository
-// and Assert.AreEqual of a library are then two calls, and only the first has a target.
-func csharpReceiver(e *graph.Edge) string {
-	switch path.Ext(e.FilePath) {
-	case ".cs", ".razor", ".cshtml":
+// staticReceiver separates same-named methods when the extractor knows the
+// receiver spelling but not its type. JS and TS also stamp receiver_name on
+// local variables: renaming one must not discard a confirmed call.
+func staticReceiver(e *graph.Edge) string {
+	if e.Meta == nil {
+		return ""
+	}
+	switch ExtractorLangForFile(e.FilePath) {
+	case "csharp", "java", "kotlin", "python":
 		return stringMeta(e.Meta, "receiver_name")
+	case "ruby":
+		return stringMeta(e.Meta, "recv_const")
+	case "php":
+		return stringMeta(e.Meta, "scope_kind")
 	}
 	return ""
 }
@@ -946,7 +918,7 @@ func (q bindingQualifier) reuseKey() string {
 	}
 	var scratch [128]byte
 	key := scratch[:0]
-	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.csharpReceiver, q.pythonImport, q.swiftImports} {
+	for _, field := range [...]string{q.factory, q.rustPath, q.rustReceiver, q.rustReceiverExpr, q.storeBinding, q.refContext, q.staticReceiver, q.pythonImport, q.swiftImports} {
 		key = binary.AppendUvarint(key, uint64(len(field)))
 		key = append(key, field...)
 	}

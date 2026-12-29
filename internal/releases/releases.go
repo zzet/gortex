@@ -77,15 +77,14 @@ func ListTagsOnBranch(repoRoot, branch string) []string {
 // OS) and are repo-relative. Errors return nil so the enrichment
 // loop can continue past tags with broken refs.
 func FilesAtTag(repoRoot, tag string) []string {
-	out, err := gitcmd.Run(context.Background(), repoRoot, "ls-tree", "-r", "--name-only", tag)
+	// -z prints each path as it is. Without it git quotes and escapes a
+	// non-ASCII name, which then matches no file node.
+	out, err := gitcmd.Run(context.Background(), repoRoot, "ls-tree", "-r", "-z", "--name-only", tag)
 	if err != nil {
 		return nil
 	}
 	var files []string
-	scanner := bufio.NewScanner(bytes.NewReader(out))
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	for scanner.Scan() {
-		f := strings.TrimSpace(scanner.Text())
+	for _, f := range strings.Split(string(out), "\x00") {
 		if f != "" {
 			files = append(files, f)
 		}

@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	ts "github.com/tree-sitter/go-tree-sitter"
+	ts "github.com/gortexhq/go-tree-sitter"
 	sitter "github.com/zzet/gortex/internal/parser/tsitter"
 )
 

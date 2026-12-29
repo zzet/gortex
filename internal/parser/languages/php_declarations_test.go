@@ -62,6 +62,26 @@ class Service {
 	assert.True(t, memberOf, "promoted property needs a member_of edge to its class")
 }
 
+// A constructor parameter is promoted by `readonly` or `final` alone, too.
+func TestPHPDeclarations_PromotedByReadonlyOrFinalAlone(t *testing.T) {
+	nodes := phpNodesByName(t, `<?php
+class Service {
+    public function __construct(
+        readonly LoggerInterface $logger,
+        final Repository $repo,
+        public final string $label = "",
+    ) {}
+}
+`)
+	for name, typ := range map[string]string{"logger": "LoggerInterface", "repo": "Repository", "label": "string"} {
+		require.Contains(t, nodes, name, "promoted property %s must be a field", name)
+		assert.Equal(t, graph.KindField, nodes[name].Kind, name)
+		assert.Equal(t, typ, nodes[name].Meta["field_type"], name)
+		assert.Equal(t, "public", nodes[name].Meta["visibility"], name)
+	}
+	assert.Equal(t, true, nodes["logger"].Meta["readonly"])
+}
+
 func TestPHPDeclarations_MemberModifiersRecorded(t *testing.T) {
 	nodes := phpNodesByName(t, `<?php
 abstract class Base {

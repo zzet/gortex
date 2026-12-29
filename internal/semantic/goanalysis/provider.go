@@ -333,6 +333,12 @@ func committedEnv(ctx context.Context) []string {
 // pass hands the overlay to the go command.
 func (p *Provider) ReadsCommittedTree() bool { return true }
 
+// CommittedPassLeavesRoom reports that more than one compiler program may run.
+func (p *Provider) CommittedPassLeavesRoom() bool {
+	gate, _ := p.admissionGates()
+	return cap(gate) > 1
+}
+
 // acquireHeavy admits one compiler program.
 //
 // A committed tree's pass (a dedicated base, its advance, a commit layer)
