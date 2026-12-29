@@ -653,6 +653,28 @@ func javaVisibility(decl *sitter.Node, src []byte, defaultVis string) string {
 	return defaultVis
 }
 
+// javaHasModifier reports whether a declaration carries the named modifier,
+// for example static. A static method belongs to the type but overrides
+// nothing (#3576).
+func javaHasModifier(decl *sitter.Node, name string) bool {
+	if decl == nil {
+		return false
+	}
+	for i, count := 0, int(decl.ChildCount()); i < count; i++ {
+		child := decl.Child(i)
+		if child == nil || child.Type() != "modifiers" {
+			continue
+		}
+		for j, n := 0, int(child.ChildCount()); j < n; j++ {
+			tok := child.Child(j)
+			if tok != nil && tok.Type() == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (e *JavaExtractor) emitInterface(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen, annotationSeen map[string]bool) {
 	name := m.Captures["iface.name"].Text
 	def := m.Captures["iface.def"]
@@ -902,6 +924,9 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 				"visibility":  javaVisibility(def.Node, src, VisibilityPackage),
 			},
 		}
+		if javaHasModifier(def.Node, "static") {
+			node.Meta["is_static"] = true
+		}
 		isSpringBeanMethod := def.Node != nil && javaMethodHasAnnotation(def.Node, src, "Bean")
 		if def.Node != nil {
 			if rt := extractJavaMethodReturnType(def.Node, src); rt != "" {
@@ -1003,9 +1028,18 @@ func (e *JavaExtractor) emitMethod(m parser.QueryResult, filePath, fileID string
 		switch enclosing.Type() {
 		case "interface_declaration", "enum_declaration", "record_declaration":
 			if recv := javaIdentifierName(enclosing, src); recv != "" {
-				flatNode.Meta = map[string]any{"receiver": recv}
+				if flatNode.Meta == nil {
+					flatNode.Meta = map[string]any{}
+				}
+				flatNode.Meta["receiver"] = recv
 			}
 		}
+	}
+	if javaHasModifier(def.Node, "static") {
+		if flatNode.Meta == nil {
+			flatNode.Meta = map[string]any{}
+		}
+		flatNode.Meta["is_static"] = true
 	}
 	result.Nodes = append(result.Nodes, flatNode)
 	result.Edges = append(result.Edges, &graph.Edge{
