@@ -220,6 +220,10 @@ func projectFile(ctx context.Context, idx *indexer.Indexer, absPath string, raw 
 }
 
 func newProjectionEntry(absPath, repoPrefix string, projection *indexer.Projection, raw []byte, commitSeq uint64, disk diskStamp) *projectionEntry {
+	return newProjectionEntryFromHash(absPath, repoPrefix, projection, blake3.Sum256(raw), commitSeq, disk)
+}
+
+func newProjectionEntryFromHash(absPath, repoPrefix string, projection *indexer.Projection, rawHash [32]byte, commitSeq uint64, disk diskStamp) *projectionEntry {
 	layer := graph.NewOverlayLayer()
 	layer.MarkFile(projection.GraphPath, false)
 	layer.SetFileMeta(repoPrefix, projection.GraphPath, graph.FileMetaRow{
@@ -242,7 +246,7 @@ func newProjectionEntry(absPath, repoPrefix string, projection *indexer.Projecti
 		commitSeq:       commitSeq,
 		sourceCommitSeq: commitSeq,
 		hash:            projection.ContentHash,
-		rawHash:         blake3.Sum256(raw),
+		rawHash:         rawHash,
 		disk:            disk,
 		language:        projection.Language,
 		layer:           layer,
