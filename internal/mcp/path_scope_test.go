@@ -158,6 +158,16 @@ func TestResolvePathFilter_BraceSources(t *testing.T) {
 	litReq.Params.Arguments = map[string]any{"path": "src/{id}"}
 	require.Equal(t, []string{"src/{id}"}, srv.resolvePathFilter(context.Background(), litReq, fieldQuery{}).paths)
 
+	// A stored scope holding a template path stays usable as-is.
+	require.NoError(t, srv.scopeStoreOrInit().put(SavedScope{
+		Name: "tmpl", Repos: []string{"r"}, Paths: []string{"tmpl/{{cookiecutter.project_slug}}"},
+	}))
+	tmplReq := mcplib.CallToolRequest{}
+	tmplReq.Params.Arguments = map[string]any{"scope": "tmpl"}
+	pf = srv.resolvePathFilter(context.Background(), tmplReq, fieldQuery{})
+	require.NoError(t, pf.err)
+	require.Equal(t, []string{"tmpl/{{cookiecutter.project_slug}}"}, pf.paths)
+
 	// Malformed and explosive groups refuse the whole filter from every
 	// source, rather than narrowing silently.
 	for _, bad := range []string{
@@ -175,6 +185,27 @@ func TestResolvePathFilter_BraceSources(t *testing.T) {
 	scopeReq := mcplib.CallToolRequest{}
 	scopeReq.Params.Arguments = map[string]any{"scope": "broken"}
 	require.Error(t, srv.resolvePathFilter(context.Background(), scopeReq, fieldQuery{}).err)
+
+	// The 256 cap binds the union of sources: 192 explicit + 64 inline
+	// expansions pass; one more explicit entry refuses.
+	exactReq := mcplib.CallToolRequest{}
+	exactReq.Params.Arguments = map[string]any{"path": strings.Repeat("x,", 191) + "x"}
+	pf = srv.resolvePathFilter(context.Background(), exactReq, fieldQuery{Path: strings.Repeat("{a,b}", 6)})
+	require.NoError(t, pf.err)
+	require.Len(t, pf.paths, 256)
+	overReq := mcplib.CallToolRequest{}
+	overReq.Params.Arguments = map[string]any{"path": strings.Repeat("x,", 192) + "x"}
+	pf = srv.resolvePathFilter(context.Background(), overReq, fieldQuery{Path: strings.Repeat("{a,b}", 6)})
+	require.Error(t, pf.err)
+	require.Contains(t, pf.err.Error(), "256")
+
+	// A stored scope alone can push an exactly-256 input over the cap:
+	// the same 192 + 64 plus the grouped scope's two paths refuses.
+	scopedReq := mcplib.CallToolRequest{}
+	scopedReq.Params.Arguments = map[string]any{"path": strings.Repeat("x,", 191) + "x", "scope": "grouped"}
+	pf = srv.resolvePathFilter(context.Background(), scopedReq, fieldQuery{Path: strings.Repeat("{a,b}", 6)})
+	require.Error(t, pf.err)
+	require.Contains(t, pf.err.Error(), "256")
 }
 
 // pathScopeServer builds a single-repo server with symbols spread

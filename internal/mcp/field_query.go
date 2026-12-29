@@ -179,7 +179,7 @@ func applyFieldFilters(nodes []*graph.Node, fq fieldQuery) []*graph.Node {
 	return out
 }
 
-const searchPathDescription = "Comma-separated files, directories or globs (OR), including flat brace alternatives (e.g. \"src/{api,web}/*.{go,js}\"; nested, empty or malformed groups are refused). Same rules as the find_files / search.files glob: *_test.go at any depth, dir/* recursive, ** spans directories."
+const searchPathDescription = "Comma-separated files, dirs or globs (OR); flat {a,b} groups expand (no brace escapes). *_test.go any depth, dir/* recursive, ** spans directories."
 
 // Reject invalid or oversized patterns before any search lane scans candidates.
 // Callers pass already-expanded paths: expansion happens once, at the
@@ -430,6 +430,11 @@ func (s *Server) resolvePathFilter(ctx context.Context, req mcp.CallToolRequest,
 			}
 			rawPaths = append(rawPaths, pieces...)
 		}
+	}
+	// Each source is individually bounded above (256/64/256); this one
+	// check binds their union to the same total before any matching.
+	if len(rawPaths) > graphpath.MaxExpandedPaths {
+		return pathFilterResult{fq: fq, err: fmt.Errorf("too many expanded paths: exceeds %d across path, inline path: and scope", graphpath.MaxExpandedPaths)}
 	}
 	view := requestViewPathRoot(ctx)
 	absRepos, err := s.mapAbsolutePathFilters(ctx, view, rawPaths)

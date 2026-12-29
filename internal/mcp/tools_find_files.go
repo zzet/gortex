@@ -34,7 +34,7 @@ func (s *Server) registerFindFilesTool() {
 				"kind:file (which cannot return file nodes). Returns repo-relative paths with the repo prefix and "+
 				"language, ready to hand to get_file_summary / read_file. Pass format:\"gcx\" for the compact wire format."),
 			mcp.WithString("query", mcp.Description("Filename or path substring to match (case-insensitive). Ranked basename-exact > prefix > substring > path-substring.")),
-			mcp.WithString("glob", mcp.Description("Path glob over the repo-relative path. `*` stays within a segment, `**` crosses segments anywhere, `dir/*` is a directory prefix (whole subtree), a bare basename pattern like `*_test.go` matches basenames, and flat brace alternatives like `*.{go,js}` or `src/{api,web}/*.go` expand (nested, empty or malformed groups are refused). ANDed with `query` when both are given.")),
+			mcp.WithString("glob", mcp.Description("Path glob over repo-relative path: `*` within a segment, `**` crosses segments, `dir/*` is the subtree, bare `*_test.go` matches basenames; flat {a,b} groups expand (no escapes). ANDed with `query`.")),
 			mcp.WithBoolean("fuzzy", mcp.Description("Also accept fuzzy subsequence matches of `query` against the basename (e.g. \"tcgo\" matches \"tools_coding.go\"). Lowest-ranked. Default false.")),
 			mcp.WithString("path", mcp.Description(searchPathDescription)),
 			mcp.WithString("repo", mcp.Description("Restrict to a single repository prefix.")),

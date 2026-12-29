@@ -67,6 +67,11 @@ func TestExpandBraces_FlatAlternatives(t *testing.T) {
 		// No comma: ordinary literal text, not a group.
 		{"src/{id}", []string{"src/{id}"}},
 		{"src/{}", []string{"src/{}"}},
+		{"{{name}}/x.py", []string{"{{name}}/x.py"}},
+		{"tmpl/{{cookiecutter.project_slug}}/setup.py", []string{"tmpl/{{cookiecutter.project_slug}}/setup.py"}},
+		{"a}b.go", []string{"a}b.go"}},
+		{"a{b.go", []string{"a{b.go"}},
+		{"{", []string{"{"}},
 	} {
 		got, err := ExpandBraces(tc.pattern)
 		require.NoError(t, err, tc.pattern)
@@ -78,7 +83,6 @@ func TestExpandBraces_FlatAlternatives(t *testing.T) {
 		{"src/{api,,web}", "empty"},
 		{"src/{api,}", "empty"},
 		{"src/{api,web", "unclosed"},
-		{"src/api}", "unmatched"},
 		{strings.Repeat("{a,b}", 7), "exceeds"},
 		{strings.Repeat("{a,b}", 300), "too large"},
 	} {
@@ -98,6 +102,30 @@ func TestExpandCSVAndPaths(t *testing.T) {
 	got, err = ExpandPaths([]string{"a,b", "src/{api,web}"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"a,b", "src/api", "src/web"}, got)
+
+	// Ceilings: 256 total paths pass, 257 refuse, per list kind.
+	got, err = ExpandCSV(strings.Repeat("a,", 255) + "a")
+	require.NoError(t, err)
+	require.Len(t, got, 256)
+	_, err = ExpandCSV(strings.Repeat("a,", 256) + "a")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "exceeds 256")
+	many := make([]string, 257)
+	for i := range many {
+		many[i] = "a"
+	}
+	_, err = ExpandPaths(many)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "exceeds 256")
+
+	// Reviewer case: four 64-expansions pass (256), five refuse (320).
+	entry := strings.Repeat("{a,b}", 6)
+	got, err = ExpandCSV(strings.Join([]string{entry, entry, entry, entry}, ","))
+	require.NoError(t, err)
+	require.Len(t, got, 256)
+	_, err = ExpandCSV(strings.Join([]string{entry, entry, entry, entry, entry}, ","))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "exceeds 256")
 }
 
 func TestSearchPathFilters_BraceAlternatives(t *testing.T) {

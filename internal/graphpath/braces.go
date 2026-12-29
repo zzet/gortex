@@ -8,6 +8,9 @@ import (
 // MaxBraceExpansions bounds the combinations one pattern expands to.
 const MaxBraceExpansions = 64
 
+// MaxExpandedPaths bounds the total paths one expanded list may hold.
+const MaxExpandedPaths = 256
+
 // scanClass returns the index past the bracket class at i; a ']' right
 // after '[' or '[^' is a literal member.
 func scanClass(p string, i int) int {
@@ -25,8 +28,10 @@ func scanClass(p string, i int) int {
 }
 
 // ExpandBraces expands flat comma groups ({api,web}) per combination.
-// Brace-free patterns and comma-free groups (literal {id}) stay as-is;
-// nested/empty/malformed/oversized/over-cap expansions refuse.
+// Brace-free patterns, lone '}' and comma-free groups — literal {id},
+// {{name}} at any depth — stay as-is. A nested group inside an actual
+// comma group, empty alternatives, unclosed comma groups and
+// oversized/over-cap expansions refuse.
 func ExpandBraces(pattern string) ([]string, error) {
 	if !strings.ContainsAny(pattern, "{}") {
 		return []string{pattern}, nil
@@ -48,29 +53,43 @@ func ExpandBraces(pattern string) ([]string, error) {
 			i = j
 		case '{':
 			var alts []string
-			comma := false
-			start, j := i+1, i+1
+			comma, nested := false, false
+			depth, start, j := 1, i+1, i+1
 		scan:
 			for ; j < len(pattern); j++ {
 				switch pattern[j] {
 				case '[':
 					j = scanClass(pattern, j) - 1
 				case '{':
-					return nil, fmt.Errorf("invalid braces in %q: nested groups unsupported", pattern)
+					depth++
+					nested = true
 				case ',':
-					comma, alts = true, append(alts, pattern[start:j])
-					start = j + 1
+					if depth == 1 {
+						comma, alts = true, append(alts, pattern[start:j])
+						start = j + 1
+					}
 				case '}':
-					break scan
+					depth--
+					if depth == 0 {
+						break scan
+					}
 				}
 			}
 			if j >= len(pattern) {
-				return nil, fmt.Errorf("invalid braces in %q: unclosed '{'", pattern)
+				if comma {
+					return nil, fmt.Errorf("invalid braces in %q: unclosed '{'", pattern)
+				}
+				add(pattern[i:])
+				i = len(pattern)
+				continue
 			}
 			if !comma {
 				add(pattern[i : j+1])
 				i = j + 1
 				continue
+			}
+			if nested {
+				return nil, fmt.Errorf("invalid braces in %q: nested groups unsupported", pattern)
 			}
 			alts = append(alts, pattern[start:j])
 			for k := range alts {
@@ -88,11 +107,9 @@ func ExpandBraces(pattern string) ([]string, error) {
 				}
 			}
 			results, i = expanded, j+1
-		case '}':
-			return nil, fmt.Errorf("invalid braces in %q: unmatched '}'", pattern)
 		default:
 			j := i
-			for j < len(pattern) && pattern[j] != '{' && pattern[j] != '}' && pattern[j] != '[' {
+			for j < len(pattern) && pattern[j] != '{' && pattern[j] != '[' {
 				j++
 			}
 			add(pattern[i:j])
@@ -115,6 +132,9 @@ func ExpandCSV(s string) ([]string, error) {
 		}
 		alts, err := ExpandBraces(piece)
 		out = append(out, alts...)
+		if err == nil && len(out) > MaxExpandedPaths {
+			err = fmt.Errorf("too many expanded paths: exceeds %d", MaxExpandedPaths)
+		}
 		return err
 	}
 	for i := 0; i < len(s); {
@@ -157,6 +177,9 @@ func ExpandPaths(paths []string) ([]string, error) {
 			return nil, err
 		}
 		out = append(out, alts...)
+		if len(out) > MaxExpandedPaths {
+			return nil, fmt.Errorf("too many expanded paths: exceeds %d", MaxExpandedPaths)
+		}
 	}
 	return out, nil
 }
