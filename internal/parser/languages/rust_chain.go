@@ -140,12 +140,45 @@ func rustReceiverType(raw string) string {
 }
 
 // Self in an annotation denotes the concrete enclosing impl target, not a
-// globally named type. A trait or nested free function has no such target.
-func rustReceiverTypeInFunction(raw string, fn *sitter.Node, src []byte) string {
-	if rustStripRefType(raw) == "Self" {
-		return rustImplMethodReceiver(fn, src)
+// globally named type. Closures inherit a method's Self only until another
+// function, impl or trait boundary.
+func rustReceiverTypeInFunction(annotation, site *sitter.Node, src []byte) string {
+	value := annotation
+	for value != nil && value.Type() == "reference_type" {
+		value = value.ChildByFieldName("type")
 	}
-	return rustReceiverType(raw)
+	if value == nil || value.Content(src) != "Self" {
+		return rustReceiverType(annotation.Content(src))
+	}
+	for n := site; n != nil; n = n.Parent() {
+		switch n.Type() {
+		case "impl_item", "trait_item":
+			return ""
+		case "function_item":
+			parent := n.Parent()
+			if parent == nil || parent.Type() != "declaration_list" {
+				return ""
+			}
+			impl := parent.Parent()
+			if impl == nil || impl.Type() != "impl_item" {
+				return ""
+			}
+			// Method IDs can hang off a slice's element or a pointer's
+			// pointee. That name is not evidence of the receiver's type.
+			ty := impl.ChildByFieldName("type")
+			for ty != nil && ty.Type() == "reference_type" {
+				ty = ty.ChildByFieldName("type")
+			}
+			if ty != nil {
+				switch ty.Type() {
+				case "type_identifier", "scoped_type_identifier", "generic_type":
+					return rustReceiverType(ty.Content(src))
+				}
+			}
+			return ""
+		}
+	}
+	return ""
 }
 
 type rustReceiverKey struct {
@@ -205,8 +238,7 @@ func (b rustReceiverBindings) lookup(site *sitter.Node, name string) (typ, chain
 					// entire parameter. Only a simple typed name proves it.
 					if pattern.Type() == "identifier" {
 						if ty := param.ChildByFieldName("type"); ty != nil {
-							fn := findEnclosingRustContainer(n, "function_item")
-							return rustReceiverTypeInFunction(ty.Content(b.src), fn, b.src), "", site
+							return rustReceiverTypeInFunction(ty, n, b.src), "", site
 						}
 					}
 					return "", "", site

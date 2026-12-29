@@ -355,11 +355,12 @@ impl Book { pub fn for_approval(&self) {} }`,
 func TestRustScope_SelfAndClosureParameterReceivers(t *testing.T) {
 	const file = "app/src/lib.rs"
 	g := buildRustGraph(t, map[string]string{file: `
-struct Rect;
+struct Rect { field: Other }
 struct Other;
 
 impl Rect {
     fn right(&self) {}
+    fn len(&self) -> usize { 0 }
     fn by_self(other: Self) { other.right(); }
     fn by_ref(other: &Self) { other.right(); }
     fn by_closure() { let _f = |other: &Self| { other.right(); }; }
@@ -378,16 +379,37 @@ fn untyped(other: Other) {
     let _f = |other| { other.right(); };
 }
 fn destructured(other: Other) {
+    // The type of the tuple does not prove the type of an individual binding.
     let _f = |(other,): (Rect,)| { other.right(); };
 }
 fn captured(other: Other) {
     let _f = |unrelated: Rect| { other.right(); };
 }
+trait DefaultRight {
+    fn right(&self);
+    fn by_trait(other: &Self) { other.right(); }
+}
+trait SliceRight { fn by_slice(other: &Self); fn total(other: &Self) -> usize; }
+impl SliceRight for [Rect] {
+    fn by_slice(other: &Self) { other.right(); }
+    fn total(other: &Self) -> usize { other.len() }
+}
+impl Rect {
+    fn outer() {
+        fn nested() { let _f = |other: &Self| { other.right(); }; }
+    }
+}
+fn struct_pattern(other: Other) {
+    let _f = |Rect { field: other, .. }: Rect| { other.right(); };
+}
+fn typed_async() {
+    let _f = async |other: &Rect| { other.right(); };
+}
 `})
 	New(g).ResolveAll()
 	NewCrossRepo(g).ResolveAll()
 	ResolveRustScopeCalls(g)
-	for _, caller := range []string{"Rect.by_self", "Rect.by_ref", "Rect.by_closure", "typed"} {
+	for _, caller := range []string{"Rect.by_self", "Rect.by_ref", "Rect.by_closure", "typed", "typed_async"} {
 		t.Run(caller, func(t *testing.T) {
 			require.Contains(t, callTargetsFromRust(g, file+"::"+caller), file+"::Rect.right")
 			require.NotContains(t, callTargetsFromRust(g, file+"::"+caller), file+"::Other.right")
@@ -403,7 +425,7 @@ fn captured(other: Other) {
 		require.Contains(t, targets, file+"::Rect.right")
 		require.Contains(t, targets, file+"::Other.right")
 	})
-	for _, caller := range []string{"untyped", "destructured"} {
+	for _, caller := range []string{"untyped", "destructured", "DefaultRight.by_trait", "Rect.by_slice", "nested", "struct_pattern"} {
 		t.Run(caller, func(t *testing.T) {
 			targets := callTargetsFromRust(g, file+"::"+caller)
 			require.Contains(t, targets, "unresolved::*.right")
@@ -411,6 +433,11 @@ fn captured(other: Other) {
 			require.NotContains(t, targets, file+"::Rect.right")
 		})
 	}
+	t.Run("slice_len", func(t *testing.T) {
+		targets := callTargetsFromRust(g, file+"::Rect.total")
+		require.Contains(t, targets, "unresolved::*.len")
+		require.NotContains(t, targets, file+"::Rect.len")
+	})
 	t.Run("captured", func(t *testing.T) {
 		require.Contains(t, callTargetsFromRust(g, file+"::captured"), file+"::Other.right")
 	})
