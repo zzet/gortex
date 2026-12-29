@@ -95,6 +95,7 @@ func (idx *Indexer) beginCargoLinkRefresh(files []string) func() {
 		if !lock && !manifest {
 			continue
 		}
+		paths = append(paths, idx.prefixPath(cargoJoin(root, "Cargo.lock")))
 		previous := idx.previousCargoLinkManifests(root)
 		if len(previous) == 0 {
 			continue
@@ -107,9 +108,23 @@ func (idx *Indexer) beginCargoLinkRefresh(files []string) func() {
 			paths = append(paths, idx.prefixPath(rel))
 		}
 	}
-	end := idx.structuralReplace.beginFiles(paths)
+	end := idx.beginCargoReplace(paths)
 	return func() {
 		idx.cargoPreviousLinks = nil
+		end()
+	}
+}
+
+// Fresh relation reads check the structural window, while attribution
+// checks per-file epochs. Keep both active for the same set of files.
+func (idx *Indexer) beginCargoReplace(paths []string) func() {
+	if len(paths) == 0 {
+		return func() {} // begin() with no paths would block every file
+	}
+	end := idx.structuralReplace.begin(paths...)
+	endFiles := idx.structuralReplace.beginFiles(paths)
+	return func() {
+		endFiles()
 		end()
 	}
 }
@@ -382,7 +397,7 @@ func (idx *Indexer) refreshCargoLinksForRoot(rootDir string, group *cargoFileGro
 	if len(removals) == 0 && len(additions) == 0 {
 		return
 	}
-	defer idx.structuralReplace.beginFiles(affected)()
+	defer idx.beginCargoReplace(append(affected, lockGraphPath))()
 	graph.RemoveEdgesExact(idx.graph, removals)
 	if len(additions) != 0 {
 		idx.graph.AddBatch(nil, additions)
@@ -491,7 +506,42 @@ func (idx *Indexer) computeCargoLinkDelta(member cargoMemberInfo, rootParsed *mo
 			})
 		}
 	}
-	return removals, additions
+	return filterUnchangedCargoEdges(removals, additions)
+}
+
+// Subtract the intersection using only live edges: a link already
+// evicted with the old lock still needs to be added. Two declarations
+// sharing an anchor can also propose the same addition.
+func filterUnchangedCargoEdges(removals, additions []*graph.Edge) ([]*graph.Edge, []*graph.Edge) {
+	if len(additions) == 0 || len(removals) == 0 && len(additions) == 1 {
+		return removals, additions
+	}
+	type key struct {
+		from, to string
+		kind     graph.EdgeKind
+	}
+	id := func(e *graph.Edge) key { return key{e.From, e.To, e.Kind} }
+	wanted := make(map[key]bool, len(additions))
+	for _, e := range additions {
+		wanted[id(e)] = true
+	}
+	remove := removals[:0]
+	for _, e := range removals {
+		k := id(e)
+		if _, keep := wanted[k]; keep {
+			wanted[k] = false
+		} else {
+			remove = append(remove, e)
+		}
+	}
+	add := additions[:0]
+	for _, e := range additions {
+		if k := id(e); wanted[k] {
+			add = append(add, e)
+			delete(wanted, k)
+		}
+	}
+	return remove, add
 }
 
 func cargoRootWorkspaceDeps(parsed, rootParsed *modules.CargoParsedManifest) map[string]modules.CargoDepDecl {

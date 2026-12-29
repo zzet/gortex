@@ -17,6 +17,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/modules"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
 	"github.com/zzet/gortex/internal/search"
@@ -114,6 +115,139 @@ func benchmarkCargoLockRefresh(b *testing.B, deps int) {
 		require.NoError(b, err)
 		checkBinding(versions[next])
 	}
+}
+
+// setupCargoLinkIndexer indexes a one-package app workspace (serde,
+// locked at 1.0.200) and returns the indexer and repo root.
+func setupCargoLinkIndexer(t *testing.T) (*MultiIndexer, string) {
+	t.Helper()
+	root := t.TempDir()
+	writeWorkspaceFile(t, root, "app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1\"\n")
+	writeWorkspaceFile(t, root, "app/Cargo.lock", cargoLockTestLock("app", "0.1.0", " \"serde 1.0.200 ("+cargoLockTestRegistry+")\"", map[string]string{"serde": "1.0.200"}))
+	writeWorkspaceFile(t, root, "app/src/lib.rs", "pub fn app() {}\n")
+	return buildCargoLinks(t, root), root
+}
+
+func buildCargoLinks(t *testing.T, root string) *MultiIndexer {
+	t.Helper()
+	cm := newTestConfigManager(t)
+	cm.Global().ReplaceRepos([]config.RepoEntry{{Path: root, Name: "repo"}})
+	reg := parser.NewRegistry()
+	reg.Register(languages.NewRustExtractor())
+	reg.Register(languages.NewTOMLExtractor())
+	mi := NewMultiIndexer(openTestSqlite(t), reg, search.NewNull(), cm, zap.NewNop())
+	_, err := mi.IndexAll()
+	require.NoError(t, err)
+	mi.ResetBatch()
+	return mi
+}
+
+func cargoLinkedEntries(t *testing.T, g graph.Store, from string) []string {
+	t.Helper()
+	var out []string
+	for _, e := range g.GetOutEdges(from) {
+		if e != nil && e.Kind == graph.EdgeReferences && strings.Contains(e.To, "::package:") {
+			out = append(out, e.To)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// An unchanged manifest against an unchanged lock produces an empty
+// delta: stored links that the lock still proves are neither
+// removed nor rewritten.
+func TestCargoLinkDeltaUnchangedEdgesFiltered(t *testing.T) {
+	mi, _ := setupCargoLinkIndexer(t)
+	idx := mi.GetIndexer("repo")
+	require.NotNil(t, idx)
+	require.Equal(t, []string{"repo/app/Cargo.lock::package:serde@1.0.200"},
+		cargoLinkedEntries(t, mi.graph, "repo/app/Cargo.toml::serde"))
+
+	cache := newCargoRefreshCache()
+	src := cache.read(idx, "app/Cargo.toml")
+	require.NotNil(t, src)
+	member := cargoMemberInfo{rel: "app/Cargo.toml", src: src, parsed: cache.parsed(idx, "app/Cargo.toml", src)}
+	pkgs := cache.lockPackages(idx, "app/Cargo.lock")
+	require.NotEmpty(t, pkgs)
+	entryIDs := modules.CargoLockEntryIDs(idx.prefixPath("app/Cargo.lock"), pkgs)
+	removals, additions := idx.computeCargoLinkDelta(member, member.parsed,
+		modules.NewCargoLockIndex(pkgs), entryIDs, idx.prefixPath("app/Cargo.lock")+"::package:", true)
+	assert.Empty(t, removals, "unchanged stored links must not be scheduled for removal")
+	assert.Empty(t, additions, "links the lock already proves must not be rewritten")
+}
+
+// Changing one locked version must not rewrite another live link, even
+// when the anchor is shared by two dependency declarations.
+func TestCargoLinkDeltaOnePackageChanged(t *testing.T) {
+	edge := func(pkg string) *graph.Edge {
+		return &graph.Edge{From: "app/Cargo.toml::[dependencies]", To: "app/Cargo.lock::package:" + pkg, Kind: graph.EdgeReferences}
+	}
+	old, next := edge("serde@1.0.200"), edge("serde@1.0.201")
+	remove, add := filterUnchangedCargoEdges(
+		[]*graph.Edge{edge("itoa@1.0.15"), old},
+		[]*graph.Edge{next, edge("itoa@1.0.15"), edge("serde@1.0.201")},
+	)
+	require.Equal(t, []*graph.Edge{old}, remove)
+	require.Equal(t, []*graph.Edge{next}, add)
+}
+
+// The require_fresh guard watches begin windows (not beginFiles):
+// the pre-eviction capture window and the delta window must both
+// name the affected manifests and the lock, so a fresh read can
+// never observe the half-relinked state between lock eviction and
+// the new links landing.
+func TestCargoLinkRefreshStructuralGuard(t *testing.T) {
+	mi, root := setupCargoLinkIndexer(t)
+	idx := mi.GetIndexer("repo")
+	require.NotNil(t, idx)
+	manifestGP := "repo/app/Cargo.toml"
+	lockGP := "repo/app/Cargo.lock"
+	lockAbs := filepath.Join(root, "app", "Cargo.lock")
+
+	seqBefore, _, _ := idx.StructuralReplaceOpenFor([]string{manifestGP})
+	end := idx.beginCargoLinkRefresh([]string{lockAbs})
+	_, openManifest, _ := idx.StructuralReplaceOpenFor([]string{manifestGP})
+	assert.True(t, openManifest, "pre-eviction window names the previously linked manifest")
+	_, openLock, _ := idx.StructuralReplaceOpenFor([]string{lockGP})
+	assert.True(t, openLock, "pre-eviction window names the lock")
+	end()
+	_, openManifest, _ = idx.StructuralReplaceOpenFor([]string{manifestGP})
+	assert.False(t, openManifest)
+	assert.True(t, idx.StructuralReplaceTouchedSince(seqBefore, []string{manifestGP}))
+
+	// Exercise the delta alone: a batch's pre-eviction window would
+	// otherwise mask a missing window around the writes. With no change
+	// the refresh must leave both files untouched.
+	seqBefore, _ = idx.StructuralReplaceState()
+	idx.refreshCargoLinksForTouched([]string{lockAbs})
+	require.False(t, idx.StructuralReplaceTouchedSince(seqBefore, []string{manifestGP, lockGP}))
+	idx.graph.RemoveEdge(manifestGP+"::serde", lockGP+"::package:serde@1.0.200", graph.EdgeReferences)
+	require.Empty(t, cargoLinkedEntries(t, mi.graph, manifestGP+"::serde"))
+	seqBefore, _ = idx.StructuralReplaceState()
+	idx.refreshCargoLinksForTouched([]string{lockAbs})
+	for _, file := range []string{manifestGP, lockGP} {
+		require.True(t, idx.StructuralReplaceTouchedSince(seqBefore, []string{file}), file)
+		_, open, _ := idx.StructuralReplaceOpenFor([]string{file})
+		require.False(t, open, file)
+	}
+	require.Equal(t, []string{lockGP + "::package:serde@1.0.200"}, cargoLinkedEntries(t, mi.graph, manifestGP+"::serde"))
+
+	writeWorkspaceFile(t, root, "app/Cargo.lock", cargoLockTestLock("app", "0.1.0", " \"serde 1.0.201 ("+cargoLockTestRegistry+")\"", map[string]string{"serde": "1.0.201"}))
+	_, err := mi.IncrementalReindexRepo("repo", []string{lockAbs})
+	require.NoError(t, err)
+	assert.Equal(t, []string{lockGP + "::package:serde@1.0.201"},
+		cargoLinkedEntries(t, mi.graph, "repo/app/Cargo.toml::serde"))
+
+	// A comment-only manifest save still leaves the binding intact.
+	manifestAbs := filepath.Join(root, "app", "Cargo.toml")
+	orig, err := os.ReadFile(manifestAbs)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(manifestAbs, append(orig, []byte("# note\n")...), 0o644))
+	_, err = mi.IncrementalReindexRepo("repo", []string{manifestAbs})
+	require.NoError(t, err)
+	assert.Equal(t, []string{lockGP + "::package:serde@1.0.201"},
+		cargoLinkedEntries(t, mi.graph, "repo/app/Cargo.toml::serde"))
 }
 
 func cargoLockTestLock(ownName, ownVersion, deps string, pkgs map[string]string) string {
@@ -291,20 +425,6 @@ serde = "1.0"
 		return out
 	}
 
-	build := func(root string) *MultiIndexer {
-		t.Helper()
-		cm := newTestConfigManager(t)
-		cm.Global().ReplaceRepos([]config.RepoEntry{{Path: root, Name: "repo"}})
-		reg := parser.NewRegistry()
-		reg.Register(languages.NewRustExtractor())
-		reg.Register(languages.NewTOMLExtractor())
-		mi := NewMultiIndexer(openTestSqlite(t), reg, search.NewNull(), cm, zap.NewNop())
-		_, err := mi.IndexAll()
-		require.NoError(t, err)
-		mi.ResetBatch()
-		return mi
-	}
-
 	for _, entry := range []string{"batch", "file"} {
 		t.Run(entry, func(t *testing.T) {
 			root := t.TempDir()
@@ -313,7 +433,7 @@ serde = "1.0"
 				tree[rel] = body
 				writeWorkspaceFile(t, root, rel, body)
 			}
-			mi := build(root)
+			mi := buildCargoLinks(t, root)
 			save := func(rel, body string) {
 				t.Helper()
 				writeWorkspaceFile(t, root, rel, body)
@@ -332,7 +452,7 @@ serde = "1.0"
 				for rel, body := range tree {
 					writeWorkspaceFile(t, freshRoot, rel, body)
 				}
-				require.Equal(t, collect(build(freshRoot).graph), collect(mi.graph))
+				require.Equal(t, collect(buildCargoLinks(t, freshRoot).graph), collect(mi.graph))
 			}
 
 			joined := strings.Join(collect(mi.graph), "\n")
