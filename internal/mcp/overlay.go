@@ -458,6 +458,9 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 			ctx = withDiffContextTrimHint(ctx)
 		}
 		ctx = withExplicitBudget(ctx, req)
+		if req.Params.Name == "explore" && explicitBudget(ctx, req) > 0 {
+			ctx = withExploreTaskBudgetMarker(ctx)
+		}
 		ctx, req = s.reserveToolFreshnessBudget(ctx, req.Params.Name, req)
 		// A fresh relation read reads only while no indexed file is half
 		// replaced, and is voided if a replacement began or ended during it
@@ -691,6 +694,7 @@ func (s *Server) wrapToolHandlerMode(h mcpserver.ToolHandlerFunc, injectOverlay 
 				res = s.fitToolFreshnessBudgetForServer(ctx, fitReq, res)
 			}
 			res = fitExplicitWrappedTextBudget(ctx, req, res)
+			res = guardExploreTaskExplicitBudget(ctx, req, res)
 		}
 		return res, hErr
 	}))))
@@ -799,6 +803,25 @@ func explicitBudget(ctx context.Context, req mcp.CallToolRequest) int {
 		return recorded
 	}
 	return explicitBudgetFromReq(req)
+}
+
+// exploreTaskBudgetMarkerKey carries the request-local *bool set only by a
+// capped non-localize explore(task) leaf; replays/localize never set it.
+type exploreTaskBudgetMarkerKey struct{}
+
+func withExploreTaskBudgetMarker(ctx context.Context) context.Context {
+	return context.WithValue(ctx, exploreTaskBudgetMarkerKey{}, new(bool))
+}
+
+func markCappedExploreTask(ctx context.Context) {
+	if marker, ok := ctx.Value(exploreTaskBudgetMarkerKey{}).(*bool); ok && marker != nil {
+		*marker = true
+	}
+}
+
+func cappedExploreTaskMarked(ctx context.Context) bool {
+	marker, ok := ctx.Value(exploreTaskBudgetMarkerKey{}).(*bool)
+	return ok && marker != nil && *marker
 }
 
 // ensureExplicitJSONPayload guarantees Content[0] is valid JSON on non-error
@@ -996,6 +1019,28 @@ func fitExplicitWrappedTextBudget(ctx context.Context, req mcp.CallToolRequest, 
 		return rebuildTextResult(res, string(wrapped))
 	}
 	return res
+}
+
+// guardExploreTaskExplicitBudget refuses a marked capped task reply whose
+// decorated content bytes exceed the caller's cap, at its actual size.
+func guardExploreTaskExplicitBudget(ctx context.Context, req mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult {
+	if res == nil || res.IsError || !cappedExploreTaskMarked(ctx) {
+		return res
+	}
+	budget := explicitBudget(ctx, req)
+	if budget <= 0 {
+		return res
+	}
+	total := 0
+	for _, item := range res.Content {
+		if tc, ok := mcp.AsTextContent(item); ok {
+			total += len(tc.Text)
+		}
+	}
+	if total <= budget {
+		return res
+	}
+	return responseBudgetError(total, budget)
 }
 
 // separateExplicitJSONDiagnostics moves ephemeral appended diagnostic text
