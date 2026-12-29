@@ -1203,6 +1203,24 @@ func (l *CheckoutLifecycle) hasPausedAbandonedRepoRestoreForFamily(familyID stri
 	return false
 }
 
+func (l *CheckoutLifecycle) cleanupRuntimeContext() (context.Context, bool) {
+	if l == nil {
+		return nil, false
+	}
+	runtime, err := l.repositoryCleanupRuntime()
+	if err != nil {
+		return nil, false
+	}
+	runtime.mu.Lock()
+	closed := runtime.closed
+	runtimeCtx := runtime.ctx
+	runtime.mu.Unlock()
+	if closed || runtimeCtx == nil || runtimeCtx.Err() != nil {
+		return nil, false
+	}
+	return runtimeCtx, true
+}
+
 // restoreAbandonedRepoTracking re-registers a repository in MultiIndexer and
 // reattaches its watcher after an in-process rolled-back untrack was abandoned,
 // so the visible repository continues to serve live metadata and incremental
@@ -1218,15 +1236,9 @@ func (l *CheckoutLifecycle) restoreAbandonedRepoTracking(
 		return
 	}
 	if abandonedMeta == nil {
-		republishCtx := ctx
-		if republishCtx == nil || republishCtx.Err() != nil {
-			runtime, err := l.repositoryCleanupRuntime()
-			if err != nil {
-				return
-			}
-			republishCtx = runtime.ctx
+		if republishCtx, ok := l.cleanupRuntimeContext(); ok {
+			l.requestRepublishIfUnpublished(republishCtx, identity.GraphID, "dedicated graph reopened after cleanup refusal")
 		}
-		l.requestRepublishIfUnpublished(republishCtx, identity.GraphID, "dedicated graph reopened after cleanup refusal")
 		return
 	}
 	outcome, err := l.tryRestoreAbandonedRepoTracking(ctx, identity, abandonedMeta)
@@ -1278,7 +1290,9 @@ func (l *CheckoutLifecycle) tryRestoreAbandonedRepoTracking(
 		return abandonedRestoreRetryable, ctx.Err()
 	}
 	if l.mi.GetMetadata(identity.RepoPrefix) != nil {
-		l.requestRepublishIfUnpublished(ctx, identity.GraphID, "dedicated graph reopened after cleanup refusal")
+		if republishCtx, ok := l.cleanupRuntimeContext(); ok {
+			l.requestRepublishIfUnpublished(republishCtx, identity.GraphID, "dedicated graph reopened after cleanup refusal")
+		}
 		return abandonedRestoreDone, nil
 	}
 	l.repositoryAdmissionMu.Lock()
@@ -1348,7 +1362,9 @@ func (l *CheckoutLifecycle) tryRestoreAbandonedRepoTracking(
 	}
 	l.attachWatcherContext(ctx, identity.RepoPrefix)
 	l.notifyTrackedSetChanged()
-	l.requestRepublishIfUnpublished(ctx, identity.GraphID, "reopened dedicated graph restored after cleanup refusal")
+	if republishCtx, ok := l.cleanupRuntimeContext(); ok {
+		l.requestRepublishIfUnpublished(republishCtx, identity.GraphID, "reopened dedicated graph restored after cleanup refusal")
+	}
 	return abandonedRestoreDone, nil
 }
 
@@ -1487,6 +1503,12 @@ func (l *CheckoutLifecycle) clearPendingAbandonedRepoRestore(prefix string) {
 	runtime.mu.Unlock()
 }
 
+type pausedAbandonedRestoreCandidate struct {
+	prefix     string
+	generation uint64
+	rootPath   string
+}
+
 func (l *CheckoutLifecycle) resumePausedAbandonedRepoRestore(prefix string) {
 	if l == nil || prefix == "" || !l.hasPausedAbandonedRepoRestore() {
 		return
@@ -1504,6 +1526,24 @@ func (l *CheckoutLifecycle) resumePausedAbandonedRepoRestore(prefix string) {
 	}
 	item, ok := runtime.pendingRestores[prefix]
 	if !ok || !item.pausedMissingDir {
+		runtime.mu.Unlock()
+		return
+	}
+	gen := item.generation
+	rootPath := restoreRootPath(item.identity, item.meta)
+	runtime.mu.Unlock()
+
+	if checkoutRootMissing(rootPath) {
+		return
+	}
+
+	runtime.mu.Lock()
+	if runtime.closed {
+		runtime.mu.Unlock()
+		return
+	}
+	item, ok = runtime.pendingRestores[prefix]
+	if !ok || !item.pausedMissingDir || item.generation != gen {
 		runtime.mu.Unlock()
 		return
 	}
@@ -1529,7 +1569,7 @@ func (l *CheckoutLifecycle) resumePausedAbandonedRepoRestoreForCheckout(ctx cont
 		return
 	}
 	var (
-		resumed           bool
+		candidates        []pausedAbandonedRestoreCandidate
 		needsPrefixLookup bool
 	)
 	runtime.mu.Lock()
@@ -1538,26 +1578,54 @@ func (l *CheckoutLifecycle) resumePausedAbandonedRepoRestoreForCheckout(ctx cont
 			if !item.pausedMissingDir {
 				continue
 			}
-			if item.identity.CheckoutID == checkoutID {
-				runtime.restoreSeq++
-				item.generation = runtime.restoreSeq
-				item.pausedMissingDir = false
-				item.failures = 0
-				item.nextRetry = time.Time{}
-				runtime.pendingRestores[prefix] = item
-				resumed = true
-			} else if item.identity.CheckoutID == "" {
+			switch item.identity.CheckoutID {
+			case checkoutID:
+				candidates = append(candidates, pausedAbandonedRestoreCandidate{
+					prefix:     prefix,
+					generation: item.generation,
+					rootPath:   restoreRootPath(item.identity, item.meta),
+				})
+			case "":
 				needsPrefixLookup = true
 			}
 		}
-		if resumed {
-			l.syncPausedAbandonedRepoRestoreCountLocked(runtime)
-		}
 	}
 	runtime.mu.Unlock()
-	if resumed {
-		runtime.signal()
-		return
+
+	if len(candidates) > 0 {
+		ready := candidates[:0]
+		for _, cand := range candidates {
+			if !checkoutRootMissing(cand.rootPath) {
+				ready = append(ready, cand)
+			}
+		}
+		var resumed bool
+		if len(ready) > 0 {
+			runtime.mu.Lock()
+			if !runtime.closed {
+				for _, cand := range ready {
+					item, ok := runtime.pendingRestores[cand.prefix]
+					if !ok || !item.pausedMissingDir || item.generation != cand.generation {
+						continue
+					}
+					runtime.restoreSeq++
+					item.generation = runtime.restoreSeq
+					item.pausedMissingDir = false
+					item.failures = 0
+					item.nextRetry = time.Time{}
+					runtime.pendingRestores[cand.prefix] = item
+					resumed = true
+				}
+				if resumed {
+					l.syncPausedAbandonedRepoRestoreCountLocked(runtime)
+				}
+			}
+			runtime.mu.Unlock()
+		}
+		if resumed {
+			runtime.signal()
+			return
+		}
 	}
 	if needsPrefixLookup {
 		if prefix := l.prefixForCheckout(ctx, checkoutID); prefix != "" {

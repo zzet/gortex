@@ -2319,12 +2319,15 @@ func TestRound7ReviewRegressions(t *testing.T) {
 
 		reqCtx, cancelReq := context.WithCancel(ctx)
 		var attempts atomic.Int32
+		var retryCtxErr atomic.Pointer[error]
 		f.lc.restoreAbandonedRepoHook = func(hCtx context.Context, _ config.RepoEntry, _ map[string]int64, next func() error) error {
 			if attempts.Add(1) == 1 {
 				cancelReq()
 				return hCtx.Err()
 			}
-			require.NoError(t, hCtx.Err(), "runtime retry must run on runtime's context, not cancelled caller context")
+			if err := hCtx.Err(); err != nil {
+				retryCtxErr.CompareAndSwap(nil, &err)
+			}
 			return next()
 		}
 
@@ -2332,9 +2335,17 @@ func TestRound7ReviewRegressions(t *testing.T) {
 		require.ErrorIs(t, reqCtx.Err(), context.Canceled)
 
 		require.Eventually(t, func() bool {
+			if retryCtxErr.Load() != nil {
+				return true
+			}
 			return f.mi.GetMetadata("cancelled-caller-ctx") != nil && f.mi.GetIndexer("cancelled-caller-ctx") != nil
 		}, 10*time.Second, 20*time.Millisecond,
 			"cancelled caller context must still hand off restore to the cleanup runtime")
+		if gotErr := retryCtxErr.Load(); gotErr != nil {
+			require.NoError(t, *gotErr, "runtime retry must run on runtime's context, not cancelled caller context")
+		}
+		require.NotNil(t, f.mi.GetMetadata("cancelled-caller-ctx"))
+		require.NotNil(t, f.mi.GetIndexer("cancelled-caller-ctx"))
 		assert.GreaterOrEqual(t, attempts.Load(), int32(2))
 
 		// Verify shutdown still prevents queueing after Close.
@@ -2712,5 +2723,191 @@ func TestRound7ReviewRegressions(t *testing.T) {
 				watcher.isAttached("no-janitor-missing")
 		}, 10*time.Second, 25*time.Millisecond,
 			"family retry timer must recover parked missing-dir restore automatically when directory returns")
+	})
+
+	t.Run("cancelled_caller_context_after_reconcile_still_republishes_base", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		t.Cleanup(f.close)
+		installStartupPublisherRuntime(t, f)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		root := f.gitRepoWithDependent("cancelled-tail-repub")
+		reg, err := f.lc.Register(ctx, config.RepoEntry{Path: root}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, reg.CatalogErr)
+
+		publisher := startupPublisher(t, f)
+		publisher.Schedule(reg.Prefix)
+		publisher.BeginDraining()
+		require.NoError(t, publisher.Wait(ctx))
+
+		dg, found, err := f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+		require.NoError(t, err)
+		require.True(t, found)
+		gen1 := dg.ActiveGenerationID
+		require.Positive(t, gen1)
+
+		finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+		require.NoError(t, err)
+		defer finish()
+
+		f.lc.repositoryCleanupMu.Lock()
+		rt := f.lc.repositoryCleanup
+		f.lc.repositoryCleanupMu.Unlock()
+		require.NotNil(t, rt)
+		rt.mu.Lock()
+		st := rt.states[reg.GraphID]
+		rt.mu.Unlock()
+		require.NotNil(t, st)
+		select {
+		case <-st.waitReady:
+		case <-time.After(10 * time.Second):
+			t.Fatal("cleanup producers never drained")
+		}
+
+		db, err := sql.Open("sqlite", f.store.Path())
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		_, err = db.ExecContext(ctx, `CREATE TRIGGER test_cancelled_tail_repub_abort
+			BEFORE DELETE ON nodes WHEN OLD.repo_prefix = '`+reg.Prefix+`' AND OLD.view_gen = 0
+			BEGIN SELECT RAISE(ABORT, 'simulated purge abort'); END`)
+		require.NoError(t, err)
+		require.ErrorContains(t, f.lc.releaseRepositoryGraph(ctx, reg.GraphID), "simulated purge abort")
+		_, err = db.ExecContext(ctx, `DROP TRIGGER test_cancelled_tail_repub_abort`)
+		require.NoError(t, err)
+		require.Nil(t, f.mi.GetMetadata(reg.Prefix))
+
+		reqCtx, cancelReq := context.WithCancel(ctx)
+		f.lc.restoreAbandonedRepoHook = func(_ context.Context, _ config.RepoEntry, _ map[string]int64, next func() error) error {
+			runErr := next()
+			cancelReq()
+			return runErr
+		}
+
+		require.NoError(t, cleanupHooks{l: f.lc}.CancelGraphCleanup(reqCtx, reg.GraphID))
+		require.ErrorIs(t, reqCtx.Err(), context.Canceled)
+		require.NotNil(t, f.mi.GetMetadata(reg.Prefix))
+		require.NotNil(t, f.mi.GetIndexer(reg.Prefix))
+
+		require.Eventually(t, func() bool {
+			g, ok, gErr := f.catalog.GetDedicatedGraph(ctx, reg.GraphID)
+			return gErr == nil && ok && g.State == store_sqlite.DedicatedGraphReady && g.ActiveGenerationID > gen1
+		}, 3*time.Second, 25*time.Millisecond,
+			"post-reconcile republish tail must fall back to cleanup runtime context when caller context ends")
+	})
+
+	t.Run("disjoint_missing_restore_root_stays_parked_when_catalog_root_ready", func(t *testing.T) {
+		f := newLifecycleFixture(t)
+		t.Cleanup(f.close)
+		f.lc.repositoryCleanupRetryInterval = 20 * time.Millisecond
+		ctx := context.Background()
+
+		catalogRoot := f.gitRepo("disjoint-catalog-root")
+		altRoot := filepath.Join(t.TempDir(), "disjoint-symlink-root")
+		require.NoError(t, os.Symlink(catalogRoot, altRoot))
+		reg, err := f.lc.Register(ctx, config.RepoEntry{Path: catalogRoot, Name: "disjoint-root"}, TrackSourceCLI)
+		require.NoError(t, err)
+		require.NoError(t, reg.CatalogErr)
+
+		checkout := f.checkoutOf("disjoint-root")
+		require.Equal(t, store_sqlite.CheckoutStateReady, checkout.State)
+
+		// Point the live RepoMetadata root at altRoot so restoreRootPath prefers
+		// meta.RootPath over the catalog checkout's RootPath when the two disagree.
+		f.mi.mu.Lock()
+		require.NotNil(t, f.mi.repos["disjoint-root"])
+		f.mi.repos["disjoint-root"].RootPath = altRoot
+		f.mi.mu.Unlock()
+
+		finish, err := cleanupHooks{l: f.lc}.BeginGraphCleanupAttempt(ctx, reg.GraphID, reconcile.CauseReconcileRemoval)
+		require.NoError(t, err)
+		defer finish()
+
+		f.lc.repositoryCleanupMu.Lock()
+		rt := f.lc.repositoryCleanup
+		f.lc.repositoryCleanupMu.Unlock()
+		require.NotNil(t, rt)
+		rt.mu.Lock()
+		st := rt.states[reg.GraphID]
+		rt.mu.Unlock()
+		require.NotNil(t, st)
+		select {
+		case <-st.waitReady:
+		case <-time.After(10 * time.Second):
+			t.Fatal("cleanup producers never drained")
+		}
+
+		db, err := sql.Open("sqlite", f.store.Path())
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		_, err = db.ExecContext(ctx, `CREATE TRIGGER test_disjoint_root_abort
+			BEFORE DELETE ON nodes WHEN OLD.repo_prefix = 'disjoint-root' AND OLD.view_gen = 0
+			BEGIN SELECT RAISE(ABORT, 'simulated purge abort'); END`)
+		require.NoError(t, err)
+		require.ErrorContains(t, f.lc.releaseRepositoryGraph(ctx, reg.GraphID), "simulated purge abort")
+		_, err = db.ExecContext(ctx, `DROP TRIGGER test_disjoint_root_abort`)
+		require.NoError(t, err)
+		require.Nil(t, f.mi.GetMetadata("disjoint-root"))
+
+		// Remove altRoot while catalogRoot stays present and Ready on disk.
+		backupAlt := altRoot + ".gone"
+		require.NoError(t, os.Rename(altRoot, backupAlt))
+		t.Cleanup(func() {
+			if _, statErr := os.Stat(backupAlt); statErr == nil {
+				_ = os.Rename(backupAlt, altRoot)
+			}
+		})
+
+		var attempts atomic.Int32
+		f.lc.restoreAbandonedRepoHook = func(_ context.Context, _ config.RepoEntry, _ map[string]int64, next func() error) error {
+			attempts.Add(1)
+			return next()
+		}
+
+		require.NoError(t, cleanupHooks{l: f.lc}.CancelGraphCleanup(ctx, reg.GraphID))
+		require.True(t, f.lc.hasPausedAbandonedRepoRestore(), "missing meta.RootPath must park the restore")
+
+		// Wait long enough for runRepositoryCleanup's reopenedFamilies pass and
+		// run an explicit ReconcileFamily + prefix-lookup fallback check: while
+		// altRoot is still missing, Ready catalogRoot must NOT unpark or spin.
+		time.Sleep(150 * time.Millisecond)
+		_, err = f.lc.ReconcileFamily(ctx, checkout.FamilyID)
+		require.NoError(t, err)
+		f.lc.resumePausedAbandonedRepoRestore("disjoint-root")
+
+		// Also exercise the item.identity.CheckoutID == "" prefix-lookup branch.
+		rt.mu.Lock()
+		if cur, ok := rt.pendingRestores["disjoint-root"]; ok {
+			savedID := cur.identity.CheckoutID
+			cur.identity.CheckoutID = ""
+			rt.pendingRestores["disjoint-root"] = cur
+			rt.mu.Unlock()
+			f.lc.resumePausedAbandonedRepoRestoreForCheckout(ctx, checkout.CheckoutID)
+			rt.mu.Lock()
+			if cur2, ok2 := rt.pendingRestores["disjoint-root"]; ok2 {
+				cur2.identity.CheckoutID = savedID
+				rt.pendingRestores["disjoint-root"] = cur2
+			}
+		}
+		rt.mu.Unlock()
+		time.Sleep(80 * time.Millisecond)
+
+		assert.True(t, f.lc.hasPausedAbandonedRepoRestore(),
+			"restore must remain parked while restoreRootPath is still missing")
+		assert.Equal(t, int32(1), attempts.Load(),
+			"Ready catalog root must not tight-loop resume/park when meta.RootPath disagrees and is still missing")
+
+		// Once altRoot returns on disk, reconciling the Ready checkout resumes
+		// and completes the restore cleanly.
+		require.NoError(t, os.Rename(backupAlt, altRoot))
+		_, err = f.lc.ReconcileFamily(ctx, checkout.FamilyID)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			return f.mi.GetMetadata("disjoint-root") != nil && f.mi.GetIndexer("disjoint-root") != nil
+		}, 10*time.Second, 20*time.Millisecond,
+			"parked restore must resume once meta.RootPath exists again")
+		assert.False(t, f.lc.hasPausedAbandonedRepoRestore())
+		assert.Equal(t, int32(2), attempts.Load())
 	})
 }
