@@ -69,11 +69,12 @@ type reuseVal struct {
 	origin     string
 	tier       string
 	// resolution is the C# visibility tag (extension_method or
-	// using_static) when the captured bind carries one. It rides the reuse
-	// because the visibility restub (restubCSharpExtensionBinds) finds the
-	// edges to re-price BY this tag: a reused bind that lost it would never
-	// be re-priced again. Every other resolver-authored tag is left to the
-	// fresh resolve, as before.
+	// using_static) or graph.ResolutionFirstOverload when the captured bind
+	// carries one. The first two ride the reuse because the visibility restub
+	// (restubCSharpExtensionBinds) finds the edges to re-price BY this tag: a
+	// reused bind that lost it would never be re-priced again. The third lets
+	// a type analysis name another overload later. Every other
+	// resolver-authored tag is left to the fresh resolve, as before.
 	resolution string
 	// semanticMeta is the provenance a semantic confirmation stamped on the
 	// captured bind (confirmed_from_origin, semantic_source) plus the
@@ -90,14 +91,14 @@ type reuseVal struct {
 	lines int
 }
 
-// reuseResolutionTag reads the provenance tag a reuse must carry —
-// exactly the two the visibility restub consumes, nothing else.
+// reuseResolutionTag reads the provenance tag a reuse must carry: the two
+// that the visibility restub consumes and the one of an open overload.
 func reuseResolutionTag(e *graph.Edge) string {
 	if e == nil || e.Meta == nil {
 		return ""
 	}
 	switch res, _ := e.Meta["resolution"].(string); res {
-	case "extension_method", "using_static":
+	case "extension_method", "using_static", graph.ResolutionFirstOverload:
 		return res
 	}
 	return ""

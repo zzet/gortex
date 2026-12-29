@@ -762,6 +762,7 @@ type Resolver struct {
 	goImportsByFile sync.Map // file path -> func() goFileImports, cleared after each pass
 	goRootPathProof sync.Map // goRootPath -> func() bool, cleared after each pass
 	declSpansByFile sync.Map // file path -> []declSpan, cleared after each pass
+	javaImports     sync.Map // file path -> func() []string, cleared after each pass
 
 	// Page-local JS/TS and Rust import evidence. Adjacency is prefetched
 	// for callers and loaded on demand for barrels outside that frontier.
@@ -1098,6 +1099,7 @@ func (r *Resolver) SetGraph(g graph.Store) {
 	r.pendingTailRetryScopes = nil
 	r.pendingAttribFiles = nil
 	r.goImportsByFile.Clear()
+	r.javaImports.Clear()
 	r.goRootPathProof.Clear()
 	r.declSpansByFile.Clear()
 	r.cppIncludeMemo.Clear()
@@ -2422,6 +2424,7 @@ func (r *Resolver) ResolveAllContext(ctx context.Context) (retStats *ResolveStat
 			// unresolved imports, and importAdjacency is already invalidated
 			// per file via importDirtyFiles/importEdgeGen.
 			r.goImportsByFile.Clear()
+			r.javaImports.Clear()
 			r.clearImportEvidence()
 			sawImportsPhase = false
 		} else if len(pending) > 0 && pendingStream.lastPageImports {
@@ -4147,6 +4150,7 @@ func (r *Resolver) buildPassIndexes() (clear func()) {
 
 func (r *Resolver) clearPassIndexes() {
 	r.goImportsByFile.Clear()
+	r.javaImports.Clear()
 	r.goRootPathProof.Clear()
 	r.declSpansByFile.Clear()
 	r.cppIncludeMemo.Clear()

@@ -76,15 +76,16 @@ func TestIncrementalSave_GlobalUsingStaticEditReresolvesReceiverlessBinds(t *tes
 		"the swap changed every dependent's visibility — Caller.cs must re-bind to H2")
 }
 
-// TestReuseResolutionTag_CarriesOnlyTheVisibilityTags (PR #797 review
-// P2): the reuse re-stamps exactly the two tags the visibility restub
-// consumes. Every other resolver-authored tag (scope, import_closure,
-// value_callee, useClass_binding, import_binding) is left to the fresh
-// resolve, as before — this change is C#-visibility-only.
-func TestReuseResolutionTag_CarriesOnlyTheVisibilityTags(t *testing.T) {
+// TestReuseResolutionTag_CarriesOnlyWhatALaterPassReads (PR #797 review
+// P2): the reuse re-stamps the two tags the visibility restub consumes, and the
+// tag of an open overload. Every other resolver-authored tag (scope,
+// import_closure, value_callee, useClass_binding, import_binding) is left to
+// the fresh resolve, as before.
+func TestReuseResolutionTag_CarriesOnlyWhatALaterPassReads(t *testing.T) {
 	for tag, want := range map[string]string{
 		"extension_method": "extension_method",
 		"using_static":     "using_static",
+		"first_overload":   "first_overload",
 		"scope":            "",
 		"import_closure":   "",
 		"value_callee":     "",

@@ -2405,17 +2405,27 @@ func (cr *CrossRepoResolver) methodOfVisibleType(e *graph.Edge, methods []*graph
 
 // methodOfVisibleType is CrossRepoResolver.methodOfVisibleType inside a repository.
 func (r *Resolver) methodOfVisibleType(e *graph.Edge, methods []*graph.Node) *graph.Node {
-	return methodSeenFrom(r.cachedGetNode(e.From), e.FilePath, methods, r.reachableDirsByFile[e.FilePath], func() []string {
-		var imports []string
-		if strings.HasSuffix(e.FilePath, ".java") {
-			for _, i := range r.graph.GetOutEdges(e.FilePath) {
-				if imported, external := strings.CutPrefix(i.To, "external::"); external && i.Kind == graph.EdgeImports {
+	return methodSeenFrom(r.cachedGetNode(e.From), e.FilePath, methods, r.reachableDirsByFile[e.FilePath], func() []string { return r.javaImportsOf(e.FilePath) })
+}
+
+// javaImportsOf returns the paths that a Java file imports, as org/acme/Type. It reads
+// them from the graph once in a pass.
+func (r *Resolver) javaImportsOf(file string) []string {
+	if !strings.HasSuffix(file, ".java") {
+		return nil
+	}
+	get, ok := r.javaImports.Load(file)
+	if !ok {
+		get, _ = r.javaImports.LoadOrStore(file, sync.OnceValue(func() (imports []string) {
+			for _, e := range r.graph.GetOutEdges(file) {
+				if imported, external := strings.CutPrefix(e.To, "external::"); external && e.Kind == graph.EdgeImports {
 					imports = append(imports, imported)
 				}
 			}
-		}
-		return imports
-	})
+			return imports
+		}))
+	}
+	return get.(func() []string)()
 }
 
 // methodSeenFrom is methodOfVisibleType for a caller in file. The file imports from
